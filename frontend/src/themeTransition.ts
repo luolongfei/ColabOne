@@ -2,6 +2,7 @@ export const COLABONE_THEME_TRANSITION_MS = 1000;
 export const COLABONE_THEME_TRANSITION_EASING = "cubic-bezier(0.3, 0.08, 0.5, 1)";
 export const COLABONE_THEME_TRANSITION_CLASS = "co-theme-transitioning";
 export const COLABONE_THEME_HIDE_TOOLTIPS_CLASS = "co-vt-hide-tooltips";
+export const COLABONE_THEME_VT_OPACITY_VAR = "--co-vt-opacity";
 
 // Analytical cubic-bezier(0.3, 0.08, 0.5, 1) evaluator used when sampling
 // multi-keyframe circular reveals so center migration and radius expansion
@@ -68,9 +69,15 @@ export interface ViewTransitionLike {
   skipTransition?: () => void;
 }
 
+export interface AnimationLike {
+  cancel?: () => void;
+}
+
 export interface TransitionDocumentLike {
   visibilityState?: string;
   documentElement: {
+    clientWidth?: number;
+    clientHeight?: number;
     classList: {
       add: (cls: string) => void;
       remove: (cls: string) => void;
@@ -83,7 +90,7 @@ export interface TransitionDocumentLike {
     animate?: (
       keyframes: Keyframe[] | PropertyIndexedKeyframes | null,
       options?: KeyframeAnimationOptions,
-    ) => unknown;
+    ) => AnimationLike | unknown;
   };
   startViewTransition?: (
     cb: () => void | Promise<void>,
@@ -138,7 +145,19 @@ export function computeCircularRevealRadius(
 export function buildCircularRevealKeyframes(
   origin: ThemeTransitionPoint,
   endRadius: number,
+  viewport?: ViewportSize,
 ): [string, string] {
+  if (viewport && viewport.width > 0 && viewport.height > 0) {
+    const round3 = (n: number) => Math.round(n * 1000) / 1000;
+    const refDiag = Math.hypot(viewport.width, viewport.height) / Math.SQRT2;
+    const xPct = round3((origin.x / viewport.width) * 100);
+    const yPct = round3((origin.y / viewport.height) * 100);
+    const rPct = refDiag > 0 ? round3((endRadius / refDiag) * 100) : 150;
+    return [
+      `circle(0% at ${xPct}% ${yPct}%)`,
+      `circle(${rPct}% at ${xPct}% ${yPct}%)`,
+    ];
+  }
   const x = Math.round(origin.x * 100) / 100;
   const y = Math.round(origin.y * 100) / 100;
   return [
@@ -153,6 +172,7 @@ export function isTopRightCornerOrigin(
 ): boolean {
   const rightGap = viewport.width - origin.x;
   return (
+    origin.x >= viewport.width * 0.45 &&
     rightGap >= 0 &&
     rightGap <= Math.max(340, viewport.width * 0.28) &&
     origin.y >= 0 &&
@@ -161,24 +181,37 @@ export function isTopRightCornerOrigin(
 }
 
 /**
- * Builds the clip-path animation frames for the circular theme reveal.
+ * Builds percentage-based clip-path animation frames for the circular theme reveal.
+ *
+ * Using percentage lengths (circle(R% at X% Y%)) bypasses Chromium/WebView2's
+ * first-click CompositeClipPathAnimation DPR coordinate scaling bug on HiDPI
+ * screens while preserving exact CSS geometry.
  *
  * When triggered from the top-right navbar toggle button, the circle starts at
  * the exact click point and monotonically glides its center into the top-right
- * corner (W, 0) as it opens, forming a clean corner arc flush with both the top
- * and right edges (no dangling semicircle belly curving back up on the right).
- * Because ||dC/dr|| <= 0.92 everywhere, every edge strictly expands monotonically.
+ * corner (100%, 0%) as it opens, forming a clean corner arc flush with both the
+ * top and right edges. Because ||dC/dr|| <= 0.92 everywhere, every edge expands
+ * strictly outward.
  */
 export function buildCircularRevealAnimation(
   origin: ThemeTransitionPoint,
   viewport: ViewportSize,
   fallbackEasing: string = COLABONE_THEME_TRANSITION_EASING,
 ): { keyframes: Keyframe[]; easing: string } {
-  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const round3 = (n: number) => Math.round(n * 1000) / 1000;
+  const width = Math.max(1, viewport.width);
+  const height = Math.max(1, viewport.height);
+  const refDiag = Math.hypot(width, height) / Math.SQRT2;
+  const toCirclePercent = (r: number, cx: number, cy: number): string => {
+    const rPct = r <= 0 ? 0 : round3((r / refDiag) * 100);
+    const xPct = round3((cx / width) * 100);
+    const yPct = round3((cy / height) * 100);
+    return `circle(${rPct}% at ${xPct}% ${yPct}%)`;
+  };
 
   if (!isTopRightCornerOrigin(origin, viewport)) {
     const endRadius = computeCircularRevealRadius(origin, viewport);
-    const [from, to] = buildCircularRevealKeyframes(origin, endRadius);
+    const [from, to] = buildCircularRevealKeyframes(origin, endRadius, viewport);
     return {
       keyframes: [
         { offset: 0, clipPath: from },
@@ -195,7 +228,23 @@ export function buildCircularRevealAnimation(
   const endRadius = computeCircularRevealRadius(corner, viewport);
 
   if (distToCorner < 1) {
-    const [from, to] = buildCircularRevealKeyframes(corner, endRadius);
+    const [from, to] = buildCircularRevealKeyframes(corner, endRadius, viewport);
+    return {
+      keyframes: [
+        { offset: 0, clipPath: from },
+        { offset: 1, clipPath: to },
+      ],
+      easing: fallbackEasing,
+    };
+  }
+
+  if (distToCorner > endRadius * 0.44) {
+    const centeredRadius = computeCircularRevealRadius(origin, viewport);
+    const [from, to] = buildCircularRevealKeyframes(
+      origin,
+      centeredRadius,
+      viewport,
+    );
     return {
       keyframes: [
         { offset: 0, clipPath: from },
@@ -209,7 +258,7 @@ export function buildCircularRevealAnimation(
   // Choosing span = distToCorner / 0.46 guarantees ||dC/dr|| <= 0.92 < 1 so
   // the revealing circle strictly expands in all directions while snapping smoothly
   // into a crisp top-right corner arc during the opening sweep.
-  const migrateSpan = Math.min(endRadius * 0.65, distToCorner / 0.46);
+  const migrateSpan = distToCorner / 0.46;
   const steps = 28;
   const keyframes: Keyframe[] = [];
 
@@ -219,16 +268,43 @@ export function buildCircularRevealAnimation(
     const r = progress * endRadius;
     const u = migrateSpan > 0 ? Math.min(1, r / migrateSpan) : 1;
     const m = 1 - (1 - u) * (1 - u);
-    const cx = round2(origin.x + dx * m);
-    const cy = round2(origin.y + dy * m);
-    const radius = i === 0 ? 0 : i === steps ? endRadius : round2(r);
+    const cx = origin.x + dx * m;
+    const cy = origin.y + dy * m;
+    const radius = i === 0 ? 0 : i === steps ? endRadius : r;
     keyframes.push({
       offset,
-      clipPath: `circle(${radius}px at ${cx}px ${cy}px)`,
+      clipPath: toCirclePercent(radius, cx, cy),
     });
   }
 
   return { keyframes, easing: "linear" };
+}
+
+function resolveViewportSize(
+  doc: TransitionDocumentLike | undefined,
+): ViewportSize {
+  const winWidth = typeof window !== "undefined" ? window.innerWidth : 0;
+  const winHeight = typeof window !== "undefined" ? window.innerHeight : 0;
+  const docWidth = doc?.documentElement?.clientWidth ?? 0;
+  const docHeight = doc?.documentElement?.clientHeight ?? 0;
+  return {
+    width: Math.max(winWidth, docWidth) || 1280,
+    height: Math.max(winHeight, docHeight) || 800,
+  };
+}
+
+function runFallbackCommit(
+  commit: () => void | Promise<void>,
+  onDone: () => void,
+): void {
+  try {
+    const result = commit();
+    void Promise.resolve(result)
+      .catch(() => {})
+      .finally(onDone);
+  } catch {
+    onDone();
+  }
 }
 
 let activeTransitionSeq = 0;
@@ -247,10 +323,7 @@ export function runColabOneThemeTransition(options: {
     (typeof document !== "undefined"
       ? (document as unknown as TransitionDocumentLike)
       : undefined);
-  const viewport = options.viewport ?? {
-    width: typeof window !== "undefined" ? window.innerWidth : 1280,
-    height: typeof window !== "undefined" ? window.innerHeight : 800,
-  };
+  const viewport = options.viewport ?? resolveViewportSize(doc);
   const durationMs = options.durationMs ?? COLABONE_THEME_TRANSITION_MS;
   const easing = options.easing ?? COLABONE_THEME_TRANSITION_EASING;
 
@@ -260,7 +333,7 @@ export function runColabOneThemeTransition(options: {
     typeof doc.startViewTransition !== "function" ||
     typeof doc.documentElement?.animate !== "function"
   ) {
-    void Promise.resolve(options.commit()).finally(() => {
+    runFallbackCommit(options.commit, () => {
       options.onReady?.();
     });
     return;
@@ -273,6 +346,10 @@ export function runColabOneThemeTransition(options: {
   const seq = activeTransitionSeq;
   const root = doc.documentElement;
   let notifiedReady = false;
+  let commitInvoked = false;
+  let finishedSettled = false;
+  let activeAnimation: AnimationLike | null = null;
+
   const notifyReady = () => {
     if (notifiedReady) return;
     notifiedReady = true;
@@ -288,15 +365,22 @@ export function runColabOneThemeTransition(options: {
   try {
     transition = doc.startViewTransition(async () => {
       root.classList.add(COLABONE_THEME_TRANSITION_CLASS);
+      commitInvoked = true;
       await options.commit();
       // Force synchronous style/layout flush so CSS variables and Ant Design
       // CSS-in-JS styles commit immediately with transition: none before capture.
       void root.offsetHeight;
     });
   } catch {
-    root.classList.remove(COLABONE_THEME_TRANSITION_CLASS);
-    root.classList.remove(COLABONE_THEME_HIDE_TOOLTIPS_CLASS);
-    void Promise.resolve(options.commit()).finally(notifyReady);
+    if (seq === activeTransitionSeq) {
+      root.classList.remove(COLABONE_THEME_TRANSITION_CLASS);
+      root.classList.remove(COLABONE_THEME_HIDE_TOOLTIPS_CLASS);
+    }
+    if (!commitInvoked) {
+      runFallbackCommit(options.commit, notifyReady);
+    } else {
+      notifyReady();
+    }
     return;
   }
 
@@ -308,7 +392,7 @@ export function runColabOneThemeTransition(options: {
     }
     rafId = 0;
     if (seq === activeTransitionSeq) {
-      root.style?.removeProperty("--co-vt-opacity");
+      root.style?.removeProperty(COLABONE_THEME_VT_OPACITY_VAR);
     }
   };
   // WebView2/Chromium on Windows can stall compositor ticks for a standalone
@@ -316,12 +400,19 @@ export function runColabOneThemeTransition(options: {
   // motionless and all other CSS transitions are frozen. Pumping an imperceptible
   // opacity toggle via rAF guarantees a live BeginMainFrame every vsync.
   const startCompositorPump = () => {
-    if (typeof requestAnimationFrame !== "function" || !root.style) return;
+    if (
+      finishedSettled ||
+      seq !== activeTransitionSeq ||
+      typeof requestAnimationFrame !== "function" ||
+      !root.style
+    ) {
+      return;
+    }
     const step = () => {
-      if (seq !== activeTransitionSeq) return;
+      if (finishedSettled || seq !== activeTransitionSeq) return;
       frameTick += 1;
       root.style?.setProperty(
-        "--co-vt-opacity",
+        COLABONE_THEME_VT_OPACITY_VAR,
         frameTick % 2 === 0 ? "1" : "0.999",
       );
       rafId = requestAnimationFrame(step);
@@ -329,18 +420,23 @@ export function runColabOneThemeTransition(options: {
     rafId = requestAnimationFrame(step);
   };
 
+  transition.updateCallbackDone?.catch(() => {});
+
   transition.ready
     .then(() => {
-      if (seq !== activeTransitionSeq) {
+      if (finishedSettled || seq !== activeTransitionSeq) {
         notifyReady();
         return;
       }
-      root.animate?.(plan.keyframes, {
+      const anim = root.animate?.(plan.keyframes, {
         duration: durationMs,
         easing: plan.easing,
         fill: "both",
         pseudoElement: "::view-transition-new(root)",
       });
+      if (anim && typeof anim === "object" && "cancel" in anim) {
+        activeAnimation = anim as AnimationLike;
+      }
       startCompositorPump();
       notifyReady();
     })
@@ -353,7 +449,12 @@ export function runColabOneThemeTransition(options: {
   transition.finished
     .catch(() => {})
     .finally(() => {
+      finishedSettled = true;
       stopCompositorPump();
+      if (seq !== activeTransitionSeq) {
+        activeAnimation?.cancel?.();
+      }
+      activeAnimation = null;
       notifyReady();
       if (seq === activeTransitionSeq) {
         root.classList.remove(COLABONE_THEME_TRANSITION_CLASS);

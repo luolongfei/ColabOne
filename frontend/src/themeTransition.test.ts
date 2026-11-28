@@ -2,8 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import {
   COLABONE_THEME_HIDE_TOOLTIPS_CLASS,
   COLABONE_THEME_TRANSITION_CLASS,
-  COLABONE_THEME_TRANSITION_MS,
   COLABONE_THEME_TRANSITION_EASING,
+  COLABONE_THEME_TRANSITION_MS,
+  COLABONE_THEME_VT_OPACITY_VAR,
   buildCircularRevealAnimation,
   buildCircularRevealKeyframes,
   computeCircularRevealRadius,
@@ -11,19 +12,35 @@ import {
   resolveThemeTransitionOrigin,
   runColabOneThemeTransition,
   type TransitionDocumentLike,
+  type ViewportSize,
 } from "./themeTransition";
 
-function parseCircle(clipPath: string): { r: number; x: number; y: number } {
-  const match = clipPath.match(
-    /^circle\(([\d.]+)px at ([\d.]+)px ([\d.]+)px\)$/,
-  );
+function parsePercentCircle(
+  clipPath: string,
+  viewport: ViewportSize,
+): {
+  r: number;
+  x: number;
+  y: number;
+  rPct: number;
+  xPct: number;
+  yPct: number;
+} {
+  const match = clipPath.match(/^circle\(([\d.]+)% at ([\d.]+)% ([\d.]+)%\)$/);
   if (!match) {
-    throw new Error(`Invalid circle clipPath: ${clipPath}`);
+    throw new Error(`Invalid percentage circle clipPath: ${clipPath}`);
   }
+  const rPct = Number(match[1]);
+  const xPct = Number(match[2]);
+  const yPct = Number(match[3]);
+  const refDiag = Math.hypot(viewport.width, viewport.height) / Math.SQRT2;
   return {
-    r: Number(match[1]),
-    x: Number(match[2]),
-    y: Number(match[3]),
+    rPct,
+    xPct,
+    yPct,
+    r: (rPct / 100) * refDiag,
+    x: (xPct / 100) * viewport.width,
+    y: (yPct / 100) * viewport.height,
   };
 }
 
@@ -58,16 +75,22 @@ describe("themeTransition circular reveal helpers", () => {
     });
   });
 
-  it("computes an end radius that reaches past the farthest viewport corner", () => {
+  it("computes an end radius that reaches past the farthest viewport corner using percentage units", () => {
     const origin = { x: 1420, y: 30 };
     const viewport = { width: 1600, height: 900 };
     const radius = computeCircularRevealRadius(origin, viewport);
     const farCornerDist = Math.hypot(1420, 870);
     expect(radius).toBeGreaterThanOrEqual(Math.ceil(farCornerDist));
-    expect(buildCircularRevealKeyframes(origin, radius)).toEqual([
-      `circle(0px at 1420px 30px)`,
-      `circle(${radius}px at 1420px 30px)`,
-    ]);
+
+    const [from, to] = buildCircularRevealKeyframes(origin, radius, viewport);
+    const startCircle = parsePercentCircle(from, viewport);
+    const endCircle = parsePercentCircle(to, viewport);
+    expect(startCircle.r).toBe(0);
+    expect(startCircle.x).toBeCloseTo(1420, 1);
+    expect(startCircle.y).toBeCloseTo(30, 1);
+    expect(endCircle.r).toBeGreaterThanOrEqual(Math.ceil(farCornerDist));
+    expect(endCircle.x).toBeCloseTo(1420, 1);
+    expect(endCircle.y).toBeCloseTo(30, 1);
   });
 
   it("smoothly glides top-right toggle reveals into a clean corner arc with strict monotonicity", () => {
@@ -79,19 +102,28 @@ describe("themeTransition circular reveal helpers", () => {
     expect(plan.easing).toBe("linear");
     expect(plan.keyframes.length).toBeGreaterThan(10);
 
-    const first = parseCircle(String(plan.keyframes[0].clipPath));
-    const last = parseCircle(
-      String(plan.keyframes[plan.keyframes.length - 1].clipPath),
+    const first = parsePercentCircle(
+      String(plan.keyframes[0].clipPath),
+      viewport,
     );
-    expect(first).toEqual({ r: 0, x: 1710, y: 32 });
-    expect(last.x).toBe(1920);
-    expect(last.y).toBe(0);
+    const last = parsePercentCircle(
+      String(plan.keyframes[plan.keyframes.length - 1].clipPath),
+      viewport,
+    );
+    expect(first.r).toBe(0);
+    expect(first.x).toBeCloseTo(1710, 1);
+    expect(first.y).toBeCloseTo(32, 1);
+    expect(last.xPct).toBe(100);
+    expect(last.yPct).toBe(0);
     expect(last.r).toBeGreaterThanOrEqual(Math.ceil(Math.hypot(1920, 1080)));
 
-    // Strict geometric monotonicity: every consecutive circle must fully contain the previous circle (||ΔC|| <= Δr).
+    // Strict geometric monotonicity: every consecutive circle must fully contain the previous circle.
     let prev = first;
     for (let i = 1; i < plan.keyframes.length; i += 1) {
-      const cur = parseCircle(String(plan.keyframes[i].clipPath));
+      const cur = parsePercentCircle(
+        String(plan.keyframes[i].clipPath),
+        viewport,
+      );
       const dCenter = Math.hypot(cur.x - prev.x, cur.y - prev.y);
       const dRadius = cur.r - prev.r;
       expect(dRadius).toBeGreaterThan(0);
@@ -99,12 +131,15 @@ describe("themeTransition circular reveal helpers", () => {
       prev = cur;
     }
 
-    // By the early-mid sweep (~25% time), the arc is already anchored cleanly at the top-right corner.
-    const quarterFrame = parseCircle(
-      String(plan.keyframes[Math.round(plan.keyframes.length * 0.35)].clipPath),
+    // By the early-mid sweep (~35% time), the arc is already anchored cleanly at the top-right corner.
+    const quarterFrame = parsePercentCircle(
+      String(
+        plan.keyframes[Math.round(plan.keyframes.length * 0.35)].clipPath,
+      ),
+      viewport,
     );
-    expect(quarterFrame.x).toBe(1920);
-    expect(quarterFrame.y).toBe(0);
+    expect(quarterFrame.xPct).toBe(100);
+    expect(quarterFrame.yPct).toBe(0);
   });
 
   it("keeps non-corner origins (e.g. Settings segmented control) centered symmetrically on click point", () => {
@@ -115,14 +150,19 @@ describe("themeTransition circular reveal helpers", () => {
     const plan = buildCircularRevealAnimation(origin, viewport);
     expect(plan.easing).toBe(COLABONE_THEME_TRANSITION_EASING);
     expect(plan.keyframes).toHaveLength(2);
-    expect(parseCircle(String(plan.keyframes[0].clipPath))).toEqual({
-      r: 0,
-      x: 240,
-      y: 660,
-    });
-    const end = parseCircle(String(plan.keyframes[1].clipPath));
-    expect(end.x).toBe(240);
-    expect(end.y).toBe(660);
+    const start = parsePercentCircle(
+      String(plan.keyframes[0].clipPath),
+      viewport,
+    );
+    expect(start.r).toBe(0);
+    expect(start.x).toBeCloseTo(240, 1);
+    expect(start.y).toBeCloseTo(660, 1);
+    const end = parsePercentCircle(
+      String(plan.keyframes[1].clipPath),
+      viewport,
+    );
+    expect(end.x).toBeCloseTo(240, 1);
+    expect(end.y).toBeCloseTo(660, 1);
     expect(end.r).toBeGreaterThanOrEqual(
       Math.ceil(Math.hypot(1440 - 240, 660)),
     );
@@ -130,6 +170,7 @@ describe("themeTransition circular reveal helpers", () => {
 
   it("expands ::view-transition-new(root) outward over ~1s and cleans up transitioning class", async () => {
     const classes = new Set<string>();
+    const properties = new Map<string, string>();
     const animate = vi.fn();
     let resolveReady!: () => void;
     let resolveFinished!: () => void;
@@ -149,6 +190,10 @@ describe("themeTransition circular reveal helpers", () => {
         classList: {
           add: (c) => classes.add(c),
           remove: (c) => classes.delete(c),
+        },
+        style: {
+          setProperty: (name, value) => properties.set(name, value),
+          removeProperty: (name) => properties.delete(name),
         },
         offsetHeight: 900,
         animate,
@@ -185,9 +230,9 @@ describe("themeTransition circular reveal helpers", () => {
     expect(onReady).toHaveBeenCalledTimes(1);
     const [keyframes, animOpts] = animate.mock.calls[0];
     expect(Array.isArray(keyframes)).toBe(true);
-    expect(keyframes[0].clipPath).toBe("circle(0px at 1420px 30px)");
+    expect(keyframes[0].clipPath).toBe("circle(0% at 88.75% 3.333%)");
     expect(keyframes[keyframes.length - 1].clipPath).toMatch(
-      /^circle\(\d+px at 1600px 0px\)$/,
+      /^circle\([\d.]+% at 100% 0%\)$/,
     );
     expect(animOpts).toMatchObject({
       duration: COLABONE_THEME_TRANSITION_MS,
@@ -202,6 +247,7 @@ describe("themeTransition circular reveal helpers", () => {
     await Promise.resolve();
     expect(classes.has(COLABONE_THEME_TRANSITION_CLASS)).toBe(false);
     expect(classes.has(COLABONE_THEME_HIDE_TOOLTIPS_CLASS)).toBe(false);
+    expect(properties.has(COLABONE_THEME_VT_OPACITY_VAR)).toBe(false);
   });
 
   it("handles rapid overlapping toggles without clearing active transitioning class prematurely", async () => {
@@ -282,5 +328,89 @@ describe("themeTransition circular reveal helpers", () => {
       },
     });
     expect(calls).toBe(1);
+  });
+
+  it("does not double-commit if startViewTransition throws after callback and never leaks rAF if finished settles before ready", async () => {
+    let commitCalls = 0;
+    const classes = new Set<string>();
+    runColabOneThemeTransition({
+      doc: {
+        visibilityState: "visible",
+        documentElement: {
+          classList: {
+            add: (c) => classes.add(c),
+            remove: (c) => classes.delete(c),
+          },
+          animate: vi.fn(),
+        },
+        startViewTransition: (cb) => {
+          void cb();
+          throw new Error("aborted after callback");
+        },
+      },
+      commit: () => {
+        commitCalls += 1;
+      },
+    });
+    expect(commitCalls).toBe(1);
+    expect(classes.size).toBe(0);
+
+    const rafMock = vi.fn(() => 1);
+    vi.stubGlobal("requestAnimationFrame", rafMock);
+    const animate = vi.fn();
+    let resolveReady!: () => void;
+    const ready = new Promise<void>((r) => {
+      resolveReady = r;
+    });
+    const finished = Promise.resolve();
+
+    try {
+      runColabOneThemeTransition({
+        doc: {
+          visibilityState: "visible",
+          documentElement: {
+            classList: {
+              add: (c) => classes.add(c),
+              remove: (c) => classes.delete(c),
+            },
+            style: {
+              setProperty: vi.fn(),
+              removeProperty: vi.fn(),
+            },
+            animate,
+          },
+          startViewTransition: (cb) => {
+            void cb();
+            return { ready, finished };
+          },
+        },
+        viewport: { width: 1280, height: 800 },
+        origin: { x: 1180, y: 28 },
+        commit: () => {},
+      });
+
+      await Promise.resolve();
+      await Promise.resolve();
+      resolveReady();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(animate).not.toHaveBeenCalled();
+      expect(rafMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("avoids will-change: clip-path on ::view-transition-new(root) to prevent Chromium first-click DPR scaling glitches", async () => {
+    const fsSpecifier = "node:fs";
+    const { readFileSync } = (await import(
+      /* @vite-ignore */ fsSpecifier
+    )) as {
+      readFileSync: (path: URL, encoding: string) => string;
+    };
+    const css = readFileSync(new URL("./style.css", import.meta.url), "utf8");
+    expect(css).not.toContain("will-change: clip-path");
+    expect(css).toContain("opacity: var(--co-vt-opacity, 1);");
   });
 });
