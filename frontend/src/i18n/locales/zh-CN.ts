@@ -1652,6 +1652,10 @@ export const zhCNMessages = {
   "comfy.fashionPosePreset_pose_30": "轻快小步跳跃抓拍",
   "comfy.specsDetailTitle": "硬件与依赖规格",
   "comfy.viewOutputsShort": "查看结果",
+  "comfy.latestCompletedText": "{time} 已完成「{name}」",
+  "comfy.latestCompletedCount": "共 {count} 件作品",
+  "comfy.latestCompletedViewBtn": "点击查看",
+  "comfy.latestCompletedDismissAria": "关闭完成提示",
   "comfy.preflightVramInsufficient":
     "当前 GPU 显存不足（需 {required} GB，当前 {available} GB），请切换至推荐机型（{gpu}）",
   "comfy.preflightVramInsufficientShare":

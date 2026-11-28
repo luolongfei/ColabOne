@@ -1699,6 +1699,10 @@ export const enUSMessages: ColabOneMessages = {
   "comfy.fashionPosePreset_pose_30": "Kids Playful Hop",
   "comfy.specsDetailTitle": "Hardware & Dependency Specs",
   "comfy.viewOutputsShort": "View Outputs",
+  "comfy.latestCompletedText": "Completed \"{name}\" at {time}",
+  "comfy.latestCompletedCount": "{count} outputs",
+  "comfy.latestCompletedViewBtn": "View Output",
+  "comfy.latestCompletedDismissAria": "Dismiss completion banner",
   "comfy.preflightVramInsufficient":
     "Insufficient GPU VRAM (requires {required} GB, current {available} GB). Switch to recommended GPU ({gpu}).",
   "comfy.preflightVramInsufficientShare":

@@ -1651,6 +1651,10 @@ export const zhHKMessages: ColabOneMessages = {
   "comfy.fashionPosePreset_pose_30": "輕快小步跳躍抓拍",
   "comfy.specsDetailTitle": "硬件與依賴規格",
   "comfy.viewOutputsShort": "檢視結果",
+  "comfy.latestCompletedText": "{time} 已完成「{name}」",
+  "comfy.latestCompletedCount": "共 {count} 件作品",
+  "comfy.latestCompletedViewBtn": "點擊查看",
+  "comfy.latestCompletedDismissAria": "關閉完成提示",
   "comfy.preflightVramInsufficient":
     "目前 GPU 顯存不足（需 {required} GB，目前 {available} GB），請切換至建議機型（{gpu}）",
   "comfy.preflightVramInsufficientShare":

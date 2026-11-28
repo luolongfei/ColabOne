@@ -1987,6 +1987,8 @@ onBeforeUnmount(() => {
   background: var(--co-surface);
   overflow-x: auto;
   overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
 }
 
 .co-gal-filmstrip-track {
@@ -1995,6 +1997,7 @@ onBeforeUnmount(() => {
   justify-content: safe center;
   gap: 8px;
   min-width: max-content;
+  padding: 2px 0;
 }
 
 .co-gal-thumb {

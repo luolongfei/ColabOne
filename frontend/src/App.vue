@@ -11876,6 +11876,7 @@ onUnmounted(() => {
 }
 
 .co-release-item {
+  flex-shrink: 0;
   padding: 12px 14px;
   border-radius: 12px;
   border: 1px solid var(--co-border-secondary);

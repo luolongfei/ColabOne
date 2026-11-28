@@ -1141,6 +1141,8 @@ defineExpose({
   font-size: 12px;
   color: var(--co-text);
   overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 2px;
   white-space: nowrap;
   scrollbar-width: thin;
 }
@@ -1257,8 +1259,9 @@ defineExpose({
     grid-row: 2;
     width: 100%;
     box-sizing: border-box;
-    padding: 4px 8px;
+    padding: 5px 8px 6px;
     overflow-x: auto;
+    overflow-y: hidden;
     white-space: nowrap;
     word-break: normal;
     scrollbar-width: thin;
@@ -1309,8 +1312,9 @@ defineExpose({
     grid-row: 2;
     width: 100%;
     box-sizing: border-box;
-    padding: 4px 8px;
+    padding: 5px 8px 6px;
     overflow-x: auto;
+    overflow-y: hidden;
     white-space: nowrap;
     word-break: normal;
     scrollbar-width: thin;

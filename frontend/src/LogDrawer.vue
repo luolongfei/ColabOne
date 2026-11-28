@@ -616,6 +616,7 @@ onUnmounted(() => {
 }
 
 .co-log-entry {
+  flex-shrink: 0;
   padding: 10px 12px;
   border-radius: 10px;
   background: var(--co-subtle);

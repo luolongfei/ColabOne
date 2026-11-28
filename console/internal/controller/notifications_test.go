@@ -739,3 +739,318 @@ func TestControllerNotificationStartReuseCancelAndLocalization(t *testing.T) {
 		t.Fatalf("expected ja-JP localized cu_limit notification, got %+v", cuReq)
 	}
 }
+
+func TestControllerNotificationComfyCompletionReliabilityAndChannels(t *testing.T) {
+	h := newTestHarness(t, false)
+	h.ctrl.mu.Lock()
+	h.ctrl.settings["auto_drive"] = false
+	h.ctrl.mu.Unlock()
+
+	var (
+		sysMu   sync.Mutex
+		sysReqs []notifier.ColabOneSystemNotificationRequest
+	)
+	var (
+		barkMu     sync.Mutex
+		barkBodies []string
+	)
+	barkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		barkMu.Lock()
+		barkBodies = append(barkBodies, string(raw))
+		barkMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":200,"message":"success"}`))
+	}))
+	defer barkSrv.Close()
+
+	var (
+		focusedMu sync.Mutex
+		isFocused bool
+	)
+	h.ctrl.SetSystemNotificationHooks(ColabOneSystemNotificationHooks{
+		Supported: func() bool { return true },
+		IsWindowFocused: func() bool {
+			focusedMu.Lock()
+			defer focusedMu.Unlock()
+			return isFocused
+		},
+		Send: func(ctx context.Context, req notifier.ColabOneSystemNotificationRequest) error {
+			sysMu.Lock()
+			sysReqs = append(sysReqs, req)
+			sysMu.Unlock()
+			return nil
+		},
+	})
+
+	// Configure Settings: notify_task=true, notify_gpu=false, System + Bark enabled.
+	if _, err := h.ctrl.Command(context.Background(), "notifications.save", map[string]any{
+		"notify_gpu":                 false,
+		"notify_task":                true,
+		"notify_alert":               true,
+		"system_only_when_unfocused": true,
+		"remote_only_when_unfocused": false,
+		"system":                     map[string]any{"enabled": true},
+		"bark": map[string]any{
+			"enabled":      true,
+			"endpoint_url": barkSrv.URL + "/BARK_TEST_KEY_WF",
+			"group":        "ColabOne",
+		},
+	}); err != nil {
+		t.Fatalf("notifications.save failed: %v", err)
+	}
+
+	pngBytes := makeTinyTestPNGBytes(t)
+	inspectOutID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	primaryOutID := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	primaryOut2ID := "cccccccccccccccccccccccccccccccc"
+
+	h.provider.addManagedSession("ep-wf-1", "G4", "STANDARD", true)
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		if strings.HasPrefix(path, "comfyui/outputs/"+primaryOutID+"/asset") {
+			return map[string]any{
+				"id":       primaryOutID,
+				"filename": "01_正面标准站姿.png",
+				"mime":     "image/png",
+				"size":     len(pngBytes),
+				"offset":   0,
+				"eof":      true,
+				"data":     base64.StdEncoding.EncodeToString(pngBytes),
+			}, nil
+		}
+		if strings.HasPrefix(path, "comfyui/outputs/"+primaryOut2ID+"/asset") {
+			t.Errorf("notification preview must select hero shot 01 before newer shot 06 in reverse-chronological list_outputs")
+		}
+		if strings.HasPrefix(path, "comfyui/outputs/"+inspectOutID+"/asset") {
+			t.Errorf("notification preview must prefer primary deliverable over inspect cutout image")
+		}
+		return map[string]any{"ok": true}, nil
+	}
+
+	findSys := func(id string) *notifier.ColabOneSystemNotificationRequest {
+		sysMu.Lock()
+		defer sysMu.Unlock()
+		for i := range sysReqs {
+			if sysReqs[i].ID == id {
+				cp := sysReqs[i]
+				return &cp
+			}
+		}
+		return nil
+	}
+	barkCount := func() int {
+		barkMu.Lock()
+		defer barkMu.Unlock()
+		return len(barkBodies)
+	}
+
+	// 1. Running workflow survives a transient synthetic "disconnected" blip without losing EventOutputReady,
+	// resolves workflow name from model_id -> workflows, uses created_at fallback when task_id is absent,
+	// skips inspect cutout image for preview/count, and delivers to BOTH System and Bark!
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state": "ready",
+			"id":    "ep-wf-1",
+			"gpu":   map[string]any{"name": "G4"},
+			"idle":  map[string]any{"server_time": 2000.0},
+			"tasks": []any{
+				map[string]any{
+					"id":         "wf-blip-1",
+					"kind":       "comfyui_run",
+					"model_id":   "builtin-fashion-tryon",
+					"state":      "running",
+					"created_at": 1990.0,
+					"message":    "生成中",
+				},
+			},
+		},
+		"workflows": []map[string]any{
+			{"id": "builtin-fashion-tryon", "name": "AI 模特换装棚拍"},
+		},
+		"comfy_outputs": []any{},
+	})
+
+	// Synthetic disconnected state from MonitorOnce (no "tasks" key) must NOT wipe taskActivity.
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state": "disconnected",
+			"id":    "ep-wf-1",
+		},
+	})
+
+	// Connection recovers after workflow completed; outputs lack task_id & workflow_name so created_at + model_id fallback must work.
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state": "ready",
+			"id":    "ep-wf-1",
+			"gpu":   map[string]any{"name": "G4"},
+			"idle":  map[string]any{"server_time": 2030.0},
+			"tasks": []any{
+				map[string]any{
+					"id":              "wf-blip-1",
+					"kind":            "comfyui_run",
+					"model_id":        "builtin-fashion-tryon",
+					"state":           "completed",
+					"created_at":      1990.0,
+					"finished_at":     2028.0,
+					"elapsed_seconds": 38.0,
+					"message":         "已完成",
+				},
+			},
+		},
+		"workflows": []map[string]any{
+			{"id": "builtin-fashion-tryon", "name": "AI 模特换装棚拍"},
+		},
+		// Ordered newest-first just like server/comfyui.py list_outputs().
+		"comfy_outputs": []any{
+			map[string]any{
+				"id":         primaryOut2ID,
+				"filename":   "06_完整背面展示.png",
+				"mime":       "image/png",
+				"extension":  "png",
+				"size":       len(pngBytes),
+				"created_at": 2025.0,
+			},
+			map[string]any{
+				"id":         primaryOutID,
+				"filename":   "01_正面标准站姿.png",
+				"mime":       "image/png",
+				"extension":  "png",
+				"size":       len(pngBytes),
+				"created_at": 2015.0,
+			},
+			map[string]any{
+				"id":         inspectOutID,
+				"filename":   "00_抠衣质检_正面主图.png",
+				"mime":       "image/png",
+				"extension":  "png",
+				"size":       len(pngBytes),
+				"created_at": 2005.0,
+			},
+		},
+	})
+
+	waitForCondition(t, 3*time.Second, func() bool {
+		return findSys("output-ready-wf-blip-1") != nil && barkCount() >= 1
+	}, "output ready notification after transient disconnect across system and bark")
+
+	gotSys := findSys("output-ready-wf-blip-1")
+	if gotSys == nil || !strings.Contains(gotSys.Title, "AI 模特换装棚拍") {
+		t.Fatalf("expected resolved workflow title in system notification, got %+v", gotSys)
+	}
+	if !strings.Contains(gotSys.Body, "2 件") {
+		t.Fatalf("expected primary deliverable count 2 (excluding inspect cutout), got body=%q", gotSys.Body)
+	}
+	if len(gotSys.ImageBytes) == 0 {
+		t.Fatalf("expected preview image bytes attached from primary deliverable")
+	}
+
+	// 2. When window is focused, Bark still fires (RemoteOnlyWhenUnfocused=false) while System suppresses (SystemOnlyWhenUnfocused=true).
+	focusedMu.Lock()
+	isFocused = true
+	focusedMu.Unlock()
+	barkBefore := barkCount()
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state": "ready",
+			"id":    "ep-wf-1",
+			"tasks": []any{
+				map[string]any{"id": "wf-focused-2", "kind": "comfyui_run", "model_id": "builtin-fashion-tryon", "state": "running", "created_at": 2100.0},
+			},
+		},
+	})
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state": "ready",
+			"id":    "ep-wf-1",
+			"tasks": []any{
+				map[string]any{"id": "wf-focused-2", "kind": "comfyui_run", "model_id": "builtin-fashion-tryon", "state": "completed", "created_at": 2100.0, "finished_at": 2115.0},
+			},
+		},
+		"comfy_outputs": []any{},
+	})
+	waitForCondition(t, 2*time.Second, func() bool { return barkCount() == barkBefore+1 }, "bark notification while desktop focused")
+	time.Sleep(60 * time.Millisecond)
+	if findSys("output-ready-wf-focused-2") != nil {
+		t.Fatal("system notification must respect SystemOnlyWhenUnfocused=true when focused")
+	}
+
+	// 3. Workflow auto-release hits a transient disconnect poll right as the VM shuts down,
+	// then drops the session before MonitorOnce observes task state "completed" ->
+	// EventOutputReady (CategoryTask) STILL fires even though notify_gpu=false, and STILL
+	// resolves workflow title + elapsed time from the captured task snapshot even when
+	// auto_release.exported only carries {id, filename} (matching real Drive export payloads).
+	focusedMu.Lock()
+	isFocused = false
+	focusedMu.Unlock()
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state": "releasing",
+			"id":    "ep-wf-1",
+			"gpu":   map[string]any{"name": "G4"},
+			"idle":  map[string]any{"server_time": 2245.0},
+			"comfyui": map[string]any{
+				"auto_release": map[string]any{
+					"enabled": false,
+					"state":   "releasing",
+					"task_id": "wf-autorelease-3",
+					"exported": []any{
+						map[string]any{
+							"id":       primaryOut2ID,
+							"filename": "06_完整背面展示.png",
+						},
+					},
+				},
+			},
+			"tasks": []any{
+				map[string]any{
+					"id":         "wf-autorelease-3",
+					"kind":       "comfyui_run",
+					"model_id":   "builtin-fashion-tryon",
+					"state":      "running",
+					"created_at": 2200.0,
+				},
+			},
+		},
+	})
+	// First poll during shutdown fails with connection refused -> synthetic disconnect must preserve auto_release metadata.
+	h.ctrl.mu.Lock()
+	h.ctrl.lastAuth = nowUnixFloat()
+	h.ctrl.lastHeartbeat = nowUnixFloat()
+	h.ctrl.mu.Unlock()
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		return nil, errors.New("connection reset by peer")
+	}
+	h.ctrl.MonitorOnce(context.Background())
+
+	barkBeforeAR := barkCount()
+	// Next heartbeat notices Colab already unassigned the VM -> EventOutputReady still fires!
+	h.ctrl.mu.Lock()
+	h.ctrl.lastAuth = nowUnixFloat()
+	h.ctrl.lastHeartbeat = 0
+	h.ctrl.mu.Unlock()
+	h.provider.heartbeatFn = func(ctx context.Context, endpoint string) error {
+		h.provider.Clear("ep-wf-1")
+		return nil
+	}
+	h.ctrl.MonitorOnce(context.Background())
+	waitForCondition(t, 3*time.Second, func() bool {
+		return findSys("output-ready-wf-autorelease-3") != nil && barkCount() > barkBeforeAR
+	}, "output ready notification on workflow auto-release VM drop after disconnect")
+	gotAR := findSys("output-ready-wf-autorelease-3")
+	if gotAR == nil || !strings.Contains(gotAR.Title, "AI 模特换装棚拍") {
+		t.Fatalf("expected auto-release output notification with workflow title, got %+v", gotAR)
+	}
+	barkMu.Lock()
+	lastBark := ""
+	if len(barkBodies) > 0 {
+		lastBark = barkBodies[len(barkBodies)-1]
+	}
+	barkMu.Unlock()
+	if !strings.Contains(lastBark, "45") || !strings.Contains(lastBark, "06_完整背面展示.png") {
+		t.Fatalf("expected Bark auto-release notification to retain elapsed duration and filename from snapshot, got %q", lastBark)
+	}
+	if !isNotificationImageOutput(map[string]any{"id": primaryOut2ID, "filename": "06_完整背面展示.png"}) {
+		t.Fatal("expected filename extension fallback in isNotificationImageOutput for Drive export records")
+	}
+}

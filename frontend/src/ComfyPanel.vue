@@ -99,6 +99,7 @@ import {
   PhWarningCircle,
   PhWaveform,
   PhWifiSlash,
+  PhX,
 } from "@phosphor-icons/vue";
 import {
   colabOneCommand,
@@ -125,6 +126,14 @@ import {
   isColabOneInspectOutput,
   type ColabOneOutputGroup,
 } from "./colabOneOutputGallery";
+import {
+  findColabOneGroupForCompletedBanner,
+  formatColabOneCompletionClockTime,
+  pickColabOnePreferredOutputItemId,
+  resolveColabOneLatestCompletedWorkflow,
+  resolveColabOneTaskCompletedAt,
+  type ColabOneCompletedWorkflowRecord,
+} from "./colabOneWorkflowCompletionBanner";
 import { colabOneWorkflowShareId } from "./colabOneWorkflowShare";
 import {
   formatColabOneDuration,
@@ -6717,6 +6726,254 @@ const outputs = computed(() => props.state.comfy_outputs || []);
 const groupedOutputs = computed<ColabOneOutputGroup[]>(() =>
   groupColabOneOutputs(outputs.value),
 );
+
+const COLABONE_DISMISSED_COMPLETED_BANNER_STORAGE_KEY =
+  "colabone.comfy.dismissedCompletedBanner";
+
+const observedRunningRunTaskIds = new Set<string>();
+const sessionLatestCompletedWorkflow =
+  ref<ColabOneCompletedWorkflowRecord | null>(null);
+
+function completionBannerScopePrefix(): string {
+  if (isShareMode.value) {
+    return `share:${colabOneWorkflowShareId.value || "guest"}`;
+  }
+  const email = String(props.state.account?.email || "")
+    .trim()
+    .toLowerCase();
+  return email ? `acct:${email}` : "acct:local";
+}
+
+function readDismissedCompletionBannerMap(): Record<string, string> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.sessionStorage.getItem(
+      COLABONE_DISMISSED_COMPLETED_BANNER_STORAGE_KEY,
+    );
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "string" && v) {
+          out[k] = v;
+        }
+      }
+      return out;
+    }
+  } catch {
+    // Ignore corrupted or unavailable storage.
+  }
+  return {};
+}
+
+function readDismissedCompletionBannerKey(scope: string): string {
+  return readDismissedCompletionBannerMap()[scope] || "";
+}
+
+function writeDismissedCompletionBannerKey(scope: string, scopedKey: string) {
+  if (typeof window === "undefined") return;
+  try {
+    const map = readDismissedCompletionBannerMap();
+    if (scopedKey) {
+      map[scope] = scopedKey;
+    } else {
+      delete map[scope];
+    }
+    const keys = Object.keys(map);
+    if (keys.length === 0) {
+      window.sessionStorage.removeItem(
+        COLABONE_DISMISSED_COMPLETED_BANNER_STORAGE_KEY,
+      );
+    } else {
+      if (keys.length > 24) {
+        for (const oldKey of keys.slice(0, keys.length - 24)) {
+          delete map[oldKey];
+        }
+      }
+      window.sessionStorage.setItem(
+        COLABONE_DISMISSED_COMPLETED_BANNER_STORAGE_KEY,
+        JSON.stringify(map),
+      );
+    }
+  } catch {
+    // Ignore storage quota or private browsing errors.
+  }
+}
+
+const initialCompletedBannerScope = completionBannerScopePrefix();
+const dismissedCompletionBannerKey = ref(
+  readDismissedCompletionBannerKey(initialCompletedBannerScope),
+);
+const lastCompletedBannerAccountScope = ref(initialCompletedBannerScope);
+const lastCompletedBannerRuntimeId = ref(
+  String(props.state.runtime.id || "").trim(),
+);
+
+watch(
+  () => [
+    completionBannerScopePrefix(),
+    String(props.state.runtime.id || "").trim(),
+  ] as const,
+  ([nextScope, nextRuntimeId]) => {
+    if (nextScope !== lastCompletedBannerAccountScope.value) {
+      lastCompletedBannerAccountScope.value = nextScope;
+      observedRunningRunTaskIds.clear();
+      sessionLatestCompletedWorkflow.value = null;
+      dismissedCompletionBannerKey.value =
+        readDismissedCompletionBannerKey(nextScope);
+    }
+    if (
+      nextRuntimeId &&
+      lastCompletedBannerRuntimeId.value &&
+      nextRuntimeId !== lastCompletedBannerRuntimeId.value
+    ) {
+      observedRunningRunTaskIds.clear();
+      sessionLatestCompletedWorkflow.value = null;
+    }
+    if (nextRuntimeId) {
+      lastCompletedBannerRuntimeId.value = nextRuntimeId;
+    }
+  },
+);
+
+watch(
+  () => props.state.runtime.tasks,
+  (tasks) => {
+    if (!tasks?.length) return;
+    for (const task of tasks) {
+      if (task.kind !== "comfyui_run" || !task.id) continue;
+      if (task.state === "running") {
+        observedRunningRunTaskIds.add(task.id);
+      } else if (task.state === "failed" || task.state === "cancelled") {
+        observedRunningRunTaskIds.delete(task.id);
+      } else if (
+        task.state === "completed" &&
+        observedRunningRunTaskIds.has(task.id)
+      ) {
+        observedRunningRunTaskIds.delete(task.id);
+        const matchedGroup = groupedOutputs.value.find(
+          (g) => g.taskId && g.taskId === task.id,
+        );
+        const completedAt = resolveColabOneTaskCompletedAt(
+          task,
+          matchedGroup?.createdAt || Date.now() / 1000,
+        );
+        const wf = workflows.value.find((w) => w.id === task.model_id);
+        const rawName = matchedGroup?.workflowName || wf?.name || "";
+        const outputCount = matchedGroup
+          ? matchedGroup.primaryCount > 0
+            ? matchedGroup.primaryCount
+            : matchedGroup.items.length
+          : 0;
+        const idAnchor = task.id || matchedGroup?.id || "latest";
+        sessionLatestCompletedWorkflow.value = {
+          key: `${idAnchor}:${Math.floor(completedAt)}`,
+          taskId: task.id,
+          groupId: matchedGroup?.id || "",
+          workflowId: task.model_id || matchedGroup?.workflowId || "",
+          workflowName: rawName,
+          completedAt,
+          outputCount,
+        };
+      }
+    }
+  },
+  { immediate: true },
+);
+
+watch(groupedOutputs, (groups) => {
+  const current = sessionLatestCompletedWorkflow.value;
+  if (!current || current.groupId) return;
+  const matched = findColabOneGroupForCompletedBanner(current, groups);
+  const taskMatches = Boolean(
+    matched && current.taskId && matched.taskId === current.taskId,
+  );
+  const workflowHeuristicMatches = Boolean(
+    matched &&
+      (!current.taskId || !matched.taskId) &&
+      current.workflowId &&
+      matched.workflowId === current.workflowId &&
+      matched.createdAt >= current.completedAt - 120,
+  );
+  if (matched && (taskMatches || workflowHeuristicMatches)) {
+    sessionLatestCompletedWorkflow.value = {
+      ...current,
+      groupId: matched.id,
+      outputCount:
+        matched.primaryCount > 0 ? matched.primaryCount : matched.items.length,
+    };
+  }
+});
+
+const latestCompletedWorkflowRecord =
+  computed<ColabOneCompletedWorkflowRecord | null>(() =>
+    resolveColabOneLatestCompletedWorkflow({
+      tasks: props.state.runtime.tasks,
+      groupedOutputs: groupedOutputs.value,
+      workflows: workflows.value,
+      sessionLatest: sessionLatestCompletedWorkflow.value,
+      defaultWorkflowName: t("comfy.defaultWorkflowName"),
+    }),
+  );
+
+const latestCompletedBanner = computed(() => {
+  const record = latestCompletedWorkflowRecord.value;
+  if (!record) return null;
+  const scope = completionBannerScopePrefix();
+  const scopedKey = `${scope}::${record.key}`;
+  if (
+    dismissedCompletionBannerKey.value &&
+    dismissedCompletionBannerKey.value === scopedKey
+  ) {
+    return null;
+  }
+  const timeText = formatColabOneCompletionClockTime(
+    record.completedAt,
+    effectiveClockNow.value,
+  );
+  if (!timeText) return null;
+  const workflowLabel = record.workflowName
+    ? tb(record.workflowName)
+    : t("comfy.defaultWorkflowName");
+  return {
+    ...record,
+    scope,
+    scopedKey,
+    timeText,
+    workflowLabel,
+    summaryText: t("comfy.latestCompletedText", {
+      time: timeText,
+      name: workflowLabel,
+    }),
+    countText:
+      record.outputCount > 1
+        ? t("comfy.latestCompletedCount", { count: record.outputCount })
+        : "",
+  };
+});
+
+function dismissLatestCompletedBanner() {
+  const banner = latestCompletedBanner.value;
+  if (!banner) return;
+  dismissedCompletionBannerKey.value = banner.scopedKey;
+  writeDismissedCompletionBannerKey(banner.scope, banner.scopedKey);
+}
+
+async function openLatestCompletedOutput() {
+  const record = latestCompletedWorkflowRecord.value;
+  openOutputsDrawer();
+  await nextTick();
+  if (disposed) return;
+  const targetGroup = findColabOneGroupForCompletedBanner(
+    record,
+    groupedOutputs.value,
+  );
+  if (targetGroup && targetGroup.items.length > 0) {
+    const itemId = pickColabOnePreferredOutputItemId(targetGroup);
+    openOutputGallery(targetGroup, itemId, "stage");
+  }
+}
 const resolvedWebConsoleState = computed<ColabOneWebConsoleState>(
   () => props.webConsoleState || createColabOneDefaultWebConsoleState(),
 );
@@ -9964,6 +10221,59 @@ defineExpose({
         </div>
       </div>
 
+      <!-- Latest completed workflow banner (in the progress bar slot) -->
+      <div
+        v-else-if="latestCompletedBanner"
+        class="co-comfy-task-banner co-comfy-completed-banner"
+        role="status"
+        aria-live="polite"
+        data-testid="comfy-latest-completed-banner"
+      >
+        <div class="co-comfy-completed-main">
+          <span class="co-comfy-completed-icon" aria-hidden="true">
+            <PhCheckCircle :size="17" weight="duotone" />
+          </span>
+          <span
+            class="co-comfy-completed-text"
+            data-testid="comfy-latest-completed-text"
+          >
+            {{ latestCompletedBanner.summaryText }}
+          </span>
+          <ATag
+            v-if="latestCompletedBanner.countText"
+            color="success"
+            :bordered="false"
+            class="co-comfy-meta-tag"
+            data-testid="comfy-latest-completed-count"
+          >
+            {{ latestCompletedBanner.countText }}
+          </ATag>
+        </div>
+        <div class="co-comfy-completed-actions">
+          <AButton
+            type="primary"
+            ghost
+            size="small"
+            class="co-comfy-completed-view-btn"
+            data-testid="comfy-latest-completed-view-btn"
+            @click="openLatestCompletedOutput"
+          >
+            <template #icon><PhImage :size="14" /></template>
+            {{ t("comfy.latestCompletedViewBtn") }}
+          </AButton>
+          <button
+            type="button"
+            class="co-comfy-completed-dismiss"
+            :aria-label="t('comfy.latestCompletedDismissAria')"
+            :title="t('comfy.latestCompletedDismissAria')"
+            data-testid="comfy-latest-completed-dismiss-btn"
+            @click="dismissLatestCompletedBanner"
+          >
+            <PhX :size="13" weight="bold" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
       <!-- Post-workflow auto-release status alert (releasing / sync failure kept alive) -->
       <AAlert
         v-if="workflowAutoReleaseErrorVisible"
@@ -10107,6 +10417,64 @@ defineExpose({
             >
               {{ t("comfy.cancelTask") }}
             </AButton>
+          </div>
+        </div>
+      </div>
+
+      <!-- Guest Latest Completed Workflow Banner -->
+      <div
+        v-else-if="latestCompletedBanner"
+        class="co-comfy-share-task-card"
+        data-testid="comfy-share-completed-card"
+      >
+        <div
+          class="co-comfy-task-banner co-comfy-completed-banner"
+          role="status"
+          aria-live="polite"
+          data-testid="comfy-latest-completed-banner"
+        >
+          <div class="co-comfy-completed-main">
+            <span class="co-comfy-completed-icon" aria-hidden="true">
+              <PhCheckCircle :size="17" weight="duotone" />
+            </span>
+            <span
+              class="co-comfy-completed-text"
+              data-testid="comfy-latest-completed-text"
+            >
+              {{ latestCompletedBanner.summaryText }}
+            </span>
+            <ATag
+              v-if="latestCompletedBanner.countText"
+              color="success"
+              :bordered="false"
+              class="co-comfy-meta-tag"
+              data-testid="comfy-latest-completed-count"
+            >
+              {{ latestCompletedBanner.countText }}
+            </ATag>
+          </div>
+          <div class="co-comfy-completed-actions">
+            <AButton
+              type="primary"
+              ghost
+              size="small"
+              class="co-comfy-completed-view-btn"
+              data-testid="comfy-latest-completed-view-btn"
+              @click="openLatestCompletedOutput"
+            >
+              <template #icon><PhImage :size="14" /></template>
+              {{ t("comfy.latestCompletedViewBtn") }}
+            </AButton>
+            <button
+              type="button"
+              class="co-comfy-completed-dismiss"
+              :aria-label="t('comfy.latestCompletedDismissAria')"
+              :title="t('comfy.latestCompletedDismissAria')"
+              data-testid="comfy-latest-completed-dismiss-btn"
+              @click="dismissLatestCompletedBanner"
+            >
+              <PhX :size="13" weight="bold" aria-hidden="true" />
+            </button>
           </div>
         </div>
       </div>
@@ -13979,6 +14347,93 @@ defineExpose({
   align-items: center;
   gap: 14px;
   flex-wrap: wrap;
+}
+
+.co-comfy-completed-banner {
+  padding: 10px 12px;
+  gap: 10px 12px;
+  justify-content: space-between;
+  background: color-mix(in srgb, var(--co-success) 7%, var(--co-subtle));
+  border-color: color-mix(
+    in srgb,
+    var(--co-success) 28%,
+    var(--co-border-secondary)
+  );
+}
+
+.co-comfy-completed-main {
+  display: flex;
+  align-items: center;
+  flex: 1 1 240px;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.co-comfy-completed-main :deep(.ant-tag) {
+  margin-inline-end: 0;
+}
+
+.co-comfy-completed-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--co-success);
+  flex-shrink: 0;
+}
+
+.co-comfy-completed-text {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--co-text);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.co-comfy-completed-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.co-comfy-completed-view-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 500;
+}
+
+.co-comfy-completed-dismiss {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--co-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    color 140ms ease,
+    border-color 140ms ease,
+    background-color 140ms ease;
+}
+
+.co-comfy-completed-dismiss:hover,
+.co-comfy-completed-dismiss:focus-visible {
+  color: var(--co-text);
+  background: var(--co-surface);
+  border-color: var(--co-border);
+  outline: none;
+}
+
+.co-comfy-completed-dismiss:focus-visible {
+  box-shadow: 0 0 0 2px var(--co-focus-ring);
 }
 
 .co-comfy-task-info {

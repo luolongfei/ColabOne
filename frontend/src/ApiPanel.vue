@@ -2200,6 +2200,7 @@ onUnmounted(() => {
 }
 
 .co-api-request-row {
+  flex-shrink: 0;
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--co-border-secondary);

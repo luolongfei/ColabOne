@@ -1253,6 +1253,7 @@ function libraryCompactText(mod: ColabOneMigrationModuleSummary): string {
 }
 
 .co-mig-module-item {
+  flex-shrink: 0;
   display: flex;
   align-items: flex-start;
   gap: 10px;

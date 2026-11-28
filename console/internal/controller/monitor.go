@@ -855,22 +855,32 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 				gpu           string
 				wasReady      bool
 				wasWorkflowAR bool
+				outputNotif   *pendingControllerNotification
 			}
 			var droppedInstances []droppedInstanceInfo
 			var pendingLogs []pendingActivityLog
 			c.mu.Lock()
 			if !c.opBusy.Load() && c.opGen.Load() == sessionsOpGen {
+				notifLocale := c.effectiveNotificationLocaleLocked()
 				for ep, st := range c.instanceStates {
 					if _, exists := sessions[ep]; !exists {
 						if st != nil && st.Runtime != nil {
 							wasReady := asString(st.Runtime["state"]) == "ready"
 							wasWorkflowAR := isRuntimeWorkflowAutoReleasing(st.Runtime)
+							var outNotif *pendingControllerNotification
+							if wasWorkflowAR {
+								if pn, ok := c.buildWorkflowAutoReleaseOutputNotificationLocked(ep, st.Runtime, st.ComfyOutputs, st.Workflows, notifLocale); ok {
+									pnCopy := pn
+									outNotif = &pnCopy
+								}
+							}
 							if wasReady || wasWorkflowAR {
 								droppedInstances = append(droppedInstances, droppedInstanceInfo{
 									ep:            ep,
 									gpu:           firstNonEmpty(asString(asMap(st.Runtime["gpu"])["name"]), asString(c.settings["gpu"])),
 									wasReady:      wasReady,
 									wasWorkflowAR: wasWorkflowAR,
+									outputNotif:   outNotif,
 								})
 							}
 						}
@@ -889,6 +899,7 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 						c.remoteWorkflowVersions = make(map[string]float64)
 						c.taskActivity = make(map[string]taskActivitySig)
 						c.taskLogCursor = make(map[string]int64)
+						clear(c.autoReleaseTasks)
 						clear(c.notifiedTasks)
 						pendingLogs = c.updateLocked(map[string]any{
 							"runtime":              map[string]any{"state": "stopped"},
@@ -907,6 +918,9 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 			c.flushActivityLogs(pendingLogs)
 			sort.Slice(droppedInstances, func(i, j int) bool { return droppedInstances[i].ep < droppedInstances[j].ep })
 			for _, d := range droppedInstances {
+				if d.outputNotif != nil {
+					c.emitPendingNotifications([]pendingControllerNotification{*d.outputNotif})
+				}
 				if d.wasWorkflowAR {
 					c.log("远端实例已完成作品同步至 Google 云盘并自动释放", "云盘", "info")
 					c.notifyGPUAutoReleasedForEndpoint(d.ep, d.gpu, "workflow_sync", "", nil)
@@ -966,16 +980,31 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 						wasWorkflowAutoReleasing := false
 						wasReadyBeforeDrop := false
 						droppedGPU := ""
+						var droppedOutNotif *pendingControllerNotification
 						c.mu.Lock()
 						if !c.opBusy.Load() && c.opGen.Load() == activeOpGen {
+							notifLocale := c.effectiveNotificationLocaleLocked()
 							if prevRT := asMap(c.data["runtime"]); prevRT != nil {
 								wasReadyBeforeDrop = asString(prevRT["state"]) == "ready"
 								wasWorkflowAutoReleasing = isRuntimeWorkflowAutoReleasing(prevRT)
 								droppedGPU = firstNonEmpty(asString(asMap(prevRT["gpu"])["name"]), asString(c.settings["gpu"]))
+								if wasWorkflowAutoReleasing {
+									if pn, ok := c.buildWorkflowAutoReleaseOutputNotificationLocked(
+										activeEP,
+										prevRT,
+										asAnySlice(c.data["comfy_outputs"]),
+										asMapSlice(c.data["workflows"]),
+										notifLocale,
+									); ok {
+										pnCopy := pn
+										droppedOutNotif = &pnCopy
+									}
+								}
 							}
 							c.lastHeartbeat = 0
 							clear(c.instanceStates)
 							clear(c.upgradeAttempted)
+							clear(c.autoReleaseTasks)
 							clear(c.notifiedTasks)
 							c.taskActivity = make(map[string]taskActivitySig)
 							c.taskLogCursor = make(map[string]int64)
@@ -990,6 +1019,9 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 						}
 						c.mu.Unlock()
 						c.flushActivityLogs(pendingLogs)
+						if droppedOutNotif != nil {
+							c.emitPendingNotifications([]pendingControllerNotification{*droppedOutNotif})
+						}
 						if wasWorkflowAutoReleasing {
 							c.log("远端实例已完成作品同步至 Google 云盘并自动释放", "云盘", "info")
 							c.notifyGPUAutoReleasedForEndpoint(activeEP, droppedGPU, "workflow_sync", "", nil)
@@ -1007,22 +1039,34 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 							wasReadyBeforeDrop := false
 							droppedGPU := ""
 							dropped := false
+							var droppedOutNotif *pendingControllerNotification
 							c.mu.Lock()
 							if !c.opBusy.Load() && c.opGen.Load() == activeOpGen {
 								c.lastHeartbeat = 0
 								if activeEP != "" {
 									if _, stillOwned := remainingSessions[activeEP]; !stillOwned {
 										dropped = true
+										notifLocale := c.effectiveNotificationLocaleLocked()
 										prevRT := asMap(c.data["runtime"])
+										prevOutputs := asAnySlice(c.data["comfy_outputs"])
+										prevWorkflows := asMapSlice(c.data["workflows"])
 										if prevRT == nil || (asString(prevRT["id"]) != "" && asString(prevRT["id"]) != activeEP) {
 											if st, ok := c.instanceStates[activeEP]; ok && st != nil {
 												prevRT = st.Runtime
+												prevOutputs = st.ComfyOutputs
+												prevWorkflows = st.Workflows
 											}
 										}
 										if prevRT != nil {
 											wasReadyBeforeDrop = asString(prevRT["state"]) == "ready"
 											wasWorkflowAutoReleasing = isRuntimeWorkflowAutoReleasing(prevRT)
 											droppedGPU = firstNonEmpty(asString(asMap(prevRT["gpu"])["name"]), asString(c.settings["gpu"]))
+											if wasWorkflowAutoReleasing {
+												if pn, ok := c.buildWorkflowAutoReleaseOutputNotificationLocked(activeEP, prevRT, prevOutputs, prevWorkflows, notifLocale); ok {
+													pnCopy := pn
+													droppedOutNotif = &pnCopy
+												}
+											}
 										}
 										delete(c.instanceStates, activeEP)
 										delete(c.upgradeAttempted, activeEP)
@@ -1035,6 +1079,9 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 							}
 							c.mu.Unlock()
 							if dropped {
+								if droppedOutNotif != nil {
+									c.emitPendingNotifications([]pendingControllerNotification{*droppedOutNotif})
+								}
 								if wasWorkflowAutoReleasing {
 									c.log("远端实例已完成作品同步至 Google 云盘并自动释放", "云盘", "info")
 									c.notifyGPUAutoReleasedForEndpoint(activeEP, droppedGPU, "workflow_sync", "", nil)
@@ -1157,11 +1204,9 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 						var pendingLogs []pendingActivityLog
 						c.mu.Lock()
 						if !c.opBusy.Load() && c.opGen.Load() == activeOpGen {
+							discRT := buildSyntheticDisconnectedRuntime(ep, asMap(c.data["runtime"]))
 							pendingLogs = c.updateWithSessionsLocked(map[string]any{
-								"runtime": map[string]any{
-									"state": "disconnected",
-									"id":    ep,
-								},
+								"runtime": discRT,
 							}, curSessions, ep)
 						}
 						c.mu.Unlock()
@@ -1298,6 +1343,29 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 	}
 }
 
+func buildSyntheticDisconnectedRuntime(ep string, prevRT map[string]any) map[string]any {
+	rt := map[string]any{
+		"state": "disconnected",
+		"id":    ep,
+	}
+	if prevRT == nil {
+		return rt
+	}
+	if gpu := asMap(prevRT["gpu"]); len(gpu) > 0 {
+		rt["gpu"] = deepCopyMap(gpu)
+	}
+	if isRuntimeWorkflowAutoReleasing(prevRT) {
+		if comfy := asMap(prevRT["comfyui"]); comfy != nil {
+			if ar := asMap(comfy["auto_release"]); ar != nil {
+				rt["comfyui"] = map[string]any{
+					"auto_release": deepCopyMap(ar),
+				}
+			}
+		}
+	}
+	return rt
+}
+
 func (c *ColabOneController) markSecondaryDisconnected(ep string, expectedOpGen uint64) {
 	loc := c.effectiveNotificationLocale()
 	var pending *pendingControllerNotification
@@ -1313,10 +1381,7 @@ func (c *ColabOneController) markSecondaryDisconnected(ep string, expectedOpGen 
 			asString(asMap(prevRT["gpu"])["name"]),
 			asString(c.settings["gpu"]),
 		)
-		st.Runtime = map[string]any{
-			"state": "disconnected",
-			"id":    ep,
-		}
+		st.Runtime = buildSyntheticDisconnectedRuntime(ep, prevRT)
 		if prevState == "ready" {
 			pn := c.buildGPUDisconnectedNotification(ep, gpuName, loc)
 			pending = &pn
@@ -1332,6 +1397,7 @@ func (c *ColabOneController) handleSecondarySessionDropped(ep string, expectedOp
 	wasReady := false
 	wasWorkflowAR := false
 	droppedGPU := ""
+	var droppedOutNotif *pendingControllerNotification
 	c.mu.Lock()
 	if c.opBusy.Load() || c.opGen.Load() != expectedOpGen {
 		c.mu.Unlock()
@@ -1341,12 +1407,27 @@ func (c *ColabOneController) handleSecondarySessionDropped(ep string, expectedOp
 		wasReady = asString(st.Runtime["state"]) == "ready"
 		wasWorkflowAR = isRuntimeWorkflowAutoReleasing(st.Runtime)
 		droppedGPU = firstNonEmpty(asString(asMap(st.Runtime["gpu"])["name"]), asString(c.settings["gpu"]))
+		if wasWorkflowAR {
+			if pn, ok := c.buildWorkflowAutoReleaseOutputNotificationLocked(
+				ep,
+				st.Runtime,
+				st.ComfyOutputs,
+				st.Workflows,
+				c.effectiveNotificationLocaleLocked(),
+			); ok {
+				pnCopy := pn
+				droppedOutNotif = &pnCopy
+			}
+		}
 	}
 	delete(c.instanceStates, ep)
 	delete(c.upgradeAttempted, ep)
 	c.pruneNotifiedTasksForEndpointLocked(ep, nil)
 	c.mu.Unlock()
 
+	if droppedOutNotif != nil {
+		c.emitPendingNotifications([]pendingControllerNotification{*droppedOutNotif})
+	}
 	if wasWorkflowAR {
 		c.log("远端实例已完成作品同步至 Google 云盘并自动释放", "云盘", "info")
 		c.notifyGPUAutoReleasedForEndpoint(ep, droppedGPU, "workflow_sync", "", nil)

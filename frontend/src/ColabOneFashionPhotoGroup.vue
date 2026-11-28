@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import {
   Modal as AModal,
   Select as ASelect,
@@ -7,6 +7,8 @@ import {
   Tag as ATag,
 } from "ant-design-vue";
 import {
+  PhCaretLeft,
+  PhCaretRight,
   PhImage,
   PhMagnifyingGlassPlus,
   PhPlus,
@@ -61,19 +63,34 @@ const fileInputRef = ref<HTMLInputElement | null>(null);
 const isDragging = ref(false);
 const previewSlotKey = ref<string | null>(null);
 
+const previewableEntries = computed(() =>
+  props.items
+    .map((item, idx) => ({ item, idx }))
+    .filter(({ item }) => Boolean(item.previewUrl) && !item.uploading),
+);
+
 const previewEntry = computed(() => {
   if (!previewSlotKey.value) return null;
-  const idx = props.items.findIndex((item) => item.key === previewSlotKey.value);
-  if (idx < 0) return null;
-  const item = props.items[idx];
-  if (!item.previewUrl) return null;
-  const roleObj = roleOptions.value.find((opt) => opt.id === item.role);
+  const navIdx = previewableEntries.value.findIndex(
+    (entry) => entry.item.key === previewSlotKey.value,
+  );
+  if (navIdx < 0) return null;
+  const current = previewableEntries.value[navIdx];
+  const roleObj = roleOptions.value.find((opt) => opt.id === current.item.role);
   return {
-    item,
-    idx,
-    roleLabel: roleObj?.label || item.role,
+    item: current.item,
+    idx: current.idx,
+    navIdx,
+    total: previewableEntries.value.length,
+    roleLabel: roleObj?.label || current.item.role,
   };
 });
+
+const canSwitchPreview = computed(() => previewableEntries.value.length > 1);
+
+let previewTouchStartX = 0;
+let previewTouchStartY = 0;
+let previewTouchTracking = false;
 
 function openPreview(item: ColabOneFashionPhotoItem) {
   if (!item.previewUrl || item.uploading) return;
@@ -81,8 +98,120 @@ function openPreview(item: ColabOneFashionPhotoItem) {
 }
 
 function closePreview() {
+  previewTouchTracking = false;
   previewSlotKey.value = null;
 }
+
+function stepPreview(delta: -1 | 1) {
+  const list = previewableEntries.value;
+  if (list.length <= 1 || !previewEntry.value) return;
+  const nextIdx = (previewEntry.value.navIdx + delta + list.length) % list.length;
+  previewSlotKey.value = list[nextIdx].item.key;
+}
+
+function selectPreviewKey(key: string) {
+  if (previewableEntries.value.some((entry) => entry.item.key === key)) {
+    previewSlotKey.value = key;
+  }
+}
+
+const previewThumbsRef = ref<HTMLElement | null>(null);
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
+
+function onPreviewKeydown(ev: KeyboardEvent) {
+  if (ev.defaultPrevented) return;
+  if (!previewEntry.value || previewableEntries.value.length <= 1) return;
+  if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+  const target = ev.target as HTMLElement | null;
+  if (
+    target &&
+    (target.tagName === "INPUT" ||
+      target.tagName === "TEXTAREA" ||
+      target.tagName === "SELECT" ||
+      target.isContentEditable)
+  ) {
+    return;
+  }
+  if (ev.key === "ArrowLeft") {
+    ev.preventDefault();
+    stepPreview(-1);
+  } else if (ev.key === "ArrowRight") {
+    ev.preventDefault();
+    stepPreview(1);
+  }
+}
+
+function onPreviewTouchStart(ev: TouchEvent) {
+  if (previewableEntries.value.length <= 1 || ev.touches.length !== 1) {
+    previewTouchTracking = false;
+    return;
+  }
+  const touch = ev.touches[0];
+  previewTouchStartX = touch.clientX;
+  previewTouchStartY = touch.clientY;
+  previewTouchTracking = true;
+}
+
+function onPreviewTouchEnd(ev: TouchEvent) {
+  if (!previewTouchTracking || ev.changedTouches.length === 0) return;
+  previewTouchTracking = false;
+  const touch = ev.changedTouches[0];
+  const dx = touch.clientX - previewTouchStartX;
+  const dy = touch.clientY - previewTouchStartY;
+  if (Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+    stepPreview(dx < 0 ? 1 : -1);
+  }
+}
+
+function onPreviewTouchCancel() {
+  previewTouchTracking = false;
+}
+
+function bindPreviewKeydown(bind: boolean) {
+  if (typeof window === "undefined") return;
+  window.removeEventListener("keydown", onPreviewKeydown);
+  if (bind) {
+    window.addEventListener("keydown", onPreviewKeydown);
+  }
+}
+
+watch(
+  () => Boolean(previewEntry.value),
+  (isOpen) => {
+    bindPreviewKeydown(isOpen);
+    if (!isOpen) {
+      previewTouchTracking = false;
+    }
+  },
+);
+
+watch(
+  [previewThumbsRef, () => previewEntry.value?.item.key],
+  async ([container, activeKey]) => {
+    if (!container || !activeKey) return;
+    await nextTick();
+    const activeBtn = container.querySelector<HTMLElement>(
+      ".co-fashion-preview-thumb-btn.is-active",
+    );
+    activeBtn?.scrollIntoView?.({
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+      inline: "nearest",
+      block: "nearest",
+    });
+  },
+  { flush: "post" },
+);
+
+onBeforeUnmount(() => {
+  bindPreviewKeydown(false);
+});
 
 watch(previewEntry, (entry) => {
   if (!entry && previewSlotKey.value !== null) {
@@ -538,7 +667,11 @@ function onRoleChange(slotKey: string, val: unknown) {
       :title="t('comfy.fashionPreviewPhotoTitle')"
       @cancel="closePreview"
     >
-      <div v-if="previewEntry" class="co-fashion-preview-modal">
+      <div
+        v-if="previewEntry"
+        class="co-fashion-preview-modal"
+        :data-testid="`fashion-preview-modal-${group}`"
+      >
         <div class="co-fashion-preview-meta">
           <ATag color="blue" :bordered="false">
             {{
@@ -554,13 +687,85 @@ function onRoleChange(slotKey: string, val: unknown) {
           >
             {{ previewEntry.item.filename }}
           </span>
+          <span
+            v-if="canSwitchPreview"
+            class="co-fashion-preview-counter"
+            data-testid="fashion-preview-counter"
+          >
+            {{
+              t("outputGallery.counter", {
+                current: previewEntry.navIdx + 1,
+                total: previewEntry.total,
+              })
+            }}
+          </span>
         </div>
-        <div class="co-fashion-preview-stage">
+        <div
+          class="co-fashion-preview-stage"
+          :class="{ 'has-nav': canSwitchPreview }"
+          @touchstart.passive="onPreviewTouchStart"
+          @touchend.passive="onPreviewTouchEnd"
+          @touchcancel.passive="onPreviewTouchCancel"
+        >
+          <button
+            v-if="canSwitchPreview"
+            type="button"
+            class="co-fashion-preview-nav is-prev"
+            :title="t('outputGallery.prevItem')"
+            :aria-label="t('outputGallery.prevItem')"
+            data-testid="fashion-preview-prev"
+            @click="stepPreview(-1)"
+          >
+            <PhCaretLeft :size="20" weight="bold" aria-hidden="true" />
+          </button>
           <img
             :src="previewEntry.item.previewUrl"
             :alt="previewEntry.item.filename"
+            draggable="false"
             class="co-fashion-preview-full-img"
+            data-testid="fashion-preview-img"
           />
+          <button
+            v-if="canSwitchPreview"
+            type="button"
+            class="co-fashion-preview-nav is-next"
+            :title="t('outputGallery.nextItem')"
+            :aria-label="t('outputGallery.nextItem')"
+            data-testid="fashion-preview-next"
+            @click="stepPreview(1)"
+          >
+            <PhCaretRight :size="20" weight="bold" aria-hidden="true" />
+          </button>
+        </div>
+        <div
+          v-if="canSwitchPreview"
+          ref="previewThumbsRef"
+          class="co-fashion-preview-thumbs"
+          :aria-label="t('comfy.fashionPreviewPhotoTitle')"
+          data-testid="fashion-preview-thumbs"
+        >
+          <button
+            v-for="entry in previewableEntries"
+            :key="entry.item.key"
+            type="button"
+            class="co-fashion-preview-thumb-btn"
+            :class="{ 'is-active': entry.item.key === previewEntry.item.key }"
+            :aria-label="`#${entry.idx + 1}: ${entry.item.filename}`"
+            :aria-current="entry.item.key === previewEntry.item.key ? 'true' : undefined"
+            :title="entry.item.filename"
+            :data-testid="`fashion-preview-thumb-${entry.item.key}`"
+            @click="selectPreviewKey(entry.item.key)"
+          >
+            <img
+              :src="entry.item.previewUrl"
+              :alt="entry.item.filename"
+              draggable="false"
+              class="co-fashion-preview-thumb-img"
+            />
+            <span class="co-fashion-preview-thumb-num">
+              {{ entry.idx === 0 ? t("comfy.fashionPrimaryTag") : `#${entry.idx + 1}` }}
+            </span>
+          </button>
         </div>
       </div>
     </AModal>
@@ -805,9 +1010,25 @@ function onRoleChange(slotKey: string, val: unknown) {
   font-size: 12px;
   color: var(--co-muted);
   word-break: break-all;
+  min-width: 0;
+  flex: 1 1 120px;
+}
+
+.co-fashion-preview-counter {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  color: var(--co-secondary-text);
+  background: var(--co-subtle);
+  border: 1px solid var(--co-border);
 }
 
 .co-fashion-preview-stage {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -815,16 +1036,145 @@ function onRoleChange(slotKey: string, val: unknown) {
   border-radius: var(--co-radius, 10px);
   border: 1px solid var(--co-border);
   padding: 12px;
+  min-height: 220px;
   max-height: 70vh;
-  overflow: auto;
+  overflow: hidden;
+  touch-action: pan-y;
+}
+
+.co-fashion-preview-stage.has-nav {
+  padding-left: 52px;
+  padding-right: 52px;
 }
 
 .co-fashion-preview-full-img {
   max-width: 100%;
-  max-height: 64vh;
+  max-height: 62vh;
   object-fit: contain;
   border-radius: 6px;
   display: block;
+  user-select: none;
+}
+
+.co-fashion-preview-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 36px;
+  height: 36px;
+  border-radius: 9999px;
+  border: 1px solid var(--co-border);
+  background: color-mix(in srgb, var(--co-surface) 92%, transparent);
+  color: var(--co-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 2;
+  backdrop-filter: blur(6px);
+  box-shadow: 0 2px 8px color-mix(in srgb, #000000 18%, transparent);
+  transition:
+    color 140ms ease,
+    border-color 140ms ease,
+    background-color 140ms ease,
+    transform 140ms ease;
+}
+
+.co-fashion-preview-nav.is-prev {
+  left: 10px;
+}
+
+.co-fashion-preview-nav.is-next {
+  right: 10px;
+}
+
+.co-fashion-preview-nav:hover,
+.co-fashion-preview-nav:focus-visible {
+  color: var(--co-accent);
+  border-color: var(--co-accent);
+  background: var(--co-surface);
+  outline: none;
+}
+
+.co-fashion-preview-nav:focus-visible {
+  box-shadow: 0 0 0 2px var(--co-focus-ring);
+}
+
+.co-fashion-preview-thumbs {
+  display: flex;
+  align-items: center;
+  justify-content: safe center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  padding: 2px 2px 4px;
+}
+
+.co-fashion-preview-thumb-btn {
+  position: relative;
+  flex: 0 0 auto;
+  width: 50px;
+  height: 50px;
+  padding: 0;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 2px solid var(--co-border);
+  background: var(--co-track);
+  cursor: pointer;
+  opacity: 0.72;
+  transition:
+    opacity 140ms ease,
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.co-fashion-preview-thumb-btn:hover,
+.co-fashion-preview-thumb-btn:focus-visible {
+  opacity: 1;
+  border-color: var(--co-accent);
+  outline: none;
+}
+
+.co-fashion-preview-thumb-btn.is-active {
+  opacity: 1;
+  border-color: var(--co-accent);
+  box-shadow: 0 0 0 2px var(--co-focus-ring);
+}
+
+.co-fashion-preview-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.co-fashion-preview-thumb-num {
+  position: absolute;
+  left: 2px;
+  bottom: 2px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #ffffff;
+  background: color-mix(in srgb, #000000 66%, transparent);
+}
+
+@media (max-width: 520px) {
+  .co-fashion-preview-stage.has-nav {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+
+  .co-fashion-preview-nav {
+    width: 38px;
+    height: 38px;
+    background: color-mix(in srgb, var(--co-surface) 84%, transparent);
+  }
 }
 
 .co-fashion-thumb-fallback {

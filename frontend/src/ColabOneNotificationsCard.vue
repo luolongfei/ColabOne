@@ -2218,7 +2218,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
   color: #7c3aed;
 }
 
-:global(:root[data-theme="dark"]) .co-sr-icon.is-violet {
+:root[data-theme="dark"] .co-sr-icon.is-violet {
   background: rgba(139, 92, 246, 0.18);
   color: #a78bfa;
 }

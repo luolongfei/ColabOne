@@ -423,11 +423,86 @@ func isNotificationImageOutput(item map[string]any) bool {
 		return true
 	}
 	ext := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(asString(item["extension"])), "."))
+	if ext == "" {
+		if fname := strings.TrimSpace(asString(item["filename"])); fname != "" {
+			ext = strings.ToLower(strings.TrimPrefix(filepath.Ext(fname), "."))
+		}
+	}
 	switch ext {
 	case "png", "jpg", "jpeg", "webp", "gif":
 		return true
 	}
 	return false
+}
+
+func isNotificationInspectOutput(item map[string]any) bool {
+	if item == nil {
+		return false
+	}
+	if v, ok := item["is_inspect"].(bool); ok {
+		return v
+	}
+	name := strings.ToLower(strings.TrimSpace(asString(item["filename"])))
+	if name == "" {
+		return false
+	}
+	return strings.Contains(name, "抠衣质检") ||
+		strings.Contains(name, "rmbg_inspect_") ||
+		strings.Contains(name, "00_inspect_") ||
+		strings.Contains(name, "_inspect_")
+}
+
+func isBetterNotificationPreviewCandidate(cand, current map[string]any) bool {
+	if current == nil {
+		return true
+	}
+	if cand == nil {
+		return false
+	}
+	nameA := strings.ToLower(strings.TrimSpace(asString(cand["filename"])))
+	nameB := strings.ToLower(strings.TrimSpace(asString(current["filename"])))
+	if nameA != "" && nameB != "" && nameA != nameB {
+		return nameA < nameB
+	}
+	createdA, okA := asFloat(cand["created_at"])
+	createdB, okB := asFloat(current["created_at"])
+	if okA && okB && createdA != createdB {
+		return createdA < createdB
+	}
+	return strings.TrimSpace(asString(cand["id"])) < strings.TrimSpace(asString(current["id"]))
+}
+
+func normalizeNotificationWorkflowName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "AI 模特换装棚拍（仅非商用）" {
+		return "AI 模特换装棚拍"
+	}
+	return trimmed
+}
+
+func (c *ColabOneController) resolveWorkflowNameLocked(workflowID string, extraWorkflows []map[string]any) string {
+	wfID := strings.TrimSpace(workflowID)
+	if wfID == "" {
+		return ""
+	}
+	for _, list := range [][]map[string]any{extraWorkflows, asMapSlice(c.data["workflows"])} {
+		for _, wf := range list {
+			if wf == nil {
+				continue
+			}
+			if strings.TrimSpace(asString(wf["id"])) == wfID {
+				if name := normalizeNotificationWorkflowName(asString(wf["name"])); name != "" {
+					return name
+				}
+			}
+		}
+	}
+	if wf, ok := c.customWorkflows[wfID]; ok && wf != nil {
+		if name := normalizeNotificationWorkflowName(asString(wf["name"])); name != "" {
+			return name
+		}
+	}
+	return ""
 }
 
 func formatLocationSummaryForNotification(loc map[string]any) string {
@@ -1096,6 +1171,7 @@ func (c *ColabOneController) buildTaskNotificationLocked(
 	serverTime float64,
 	outputs []any,
 	prevOutputs []any,
+	workflows []map[string]any,
 	loc string,
 ) (pendingControllerNotification, bool) {
 	tid := asString(task["id"])
@@ -1124,6 +1200,9 @@ func (c *ColabOneController) buildTaskNotificationLocked(
 			// Fallback for older remote servers that do not attach task_id on outputs.
 			if len(matched) == 0 && len(outputs) > 0 {
 				startedAt, hasStarted := asFloat(task["started_at"])
+				if !hasStarted || math.IsNaN(startedAt) || math.IsInf(startedAt, 0) || startedAt <= 0 {
+					startedAt, hasStarted = asFloat(task["created_at"])
+				}
 				if hasStarted && !math.IsNaN(startedAt) && !math.IsInf(startedAt, 0) && startedAt > 0 {
 					upperBound := math.Inf(1)
 					if !math.IsNaN(serverTime) && !math.IsInf(serverTime, 0) && serverTime > 0 {
@@ -1170,22 +1249,43 @@ func (c *ColabOneController) buildTaskNotificationLocked(
 				}
 			}
 			var previewOut map[string]any
+			var fallbackPreviewOut map[string]any
 			workflowName := ""
+			primaryCount := 0
 			for _, item := range matched {
+				isInspect := isNotificationInspectOutput(item)
+				if !isInspect {
+					primaryCount++
+				}
 				if workflowName == "" {
-					workflowName = strings.TrimSpace(asString(item["workflow_name"]))
+					workflowName = normalizeNotificationWorkflowName(asString(item["workflow_name"]))
 				}
-				if previewOut == nil && isNotificationImageOutput(item) {
-					previewOut = item
+				if isNotificationImageOutput(item) {
+					if !isInspect {
+						if isBetterNotificationPreviewCandidate(item, previewOut) {
+							previewOut = item
+						}
+					} else if isBetterNotificationPreviewCandidate(item, fallbackPreviewOut) {
+						fallbackPreviewOut = item
+					}
 				}
+			}
+			if previewOut == nil {
+				previewOut = fallbackPreviewOut
 			}
 			if workflowName == "" {
-				workflowName = strings.TrimSpace(asString(task["workflow_name"]))
+				workflowName = normalizeNotificationWorkflowName(asString(task["workflow_name"]))
 			}
 			if workflowName == "" {
-				workflowName = strings.TrimSpace(asString(task["label"]))
+				workflowName = normalizeNotificationWorkflowName(asString(task["label"]))
 			}
-			count := len(matched)
+			if workflowName == "" {
+				workflowName = c.resolveWorkflowNameLocked(asString(task["model_id"]), workflows)
+			}
+			count := primaryCount
+			if count == 0 {
+				count = len(matched)
+			}
 			title := notifyLocalePick(loc, "作品生成已完成", "作品生成已完成", "作品生成已完成", "Output Ready", "作品の生成が完了しました", "작품 생성 완료")
 			if workflowName != "" {
 				title = fmt.Sprintf(
@@ -1254,12 +1354,31 @@ func (c *ColabOneController) buildTaskNotificationLocked(
 		// Workflow / output failed
 		errFallback := notifyLocalePick(loc, "工作流执行失败", "工作流執行失敗", "工作流執行失敗", "Workflow execution failed", "ワークフローの実行に失敗しました", "워크플로 실행에 실패했습니다")
 		errSummary := truncateRunes(SafeMessage(firstNonEmpty(tErr, tMsg, errFallback)), 240)
-		fields := []notifier.ColabOneNotificationField{
-			{
-				Label: notifyLocalePick(loc, "错误信息", "錯誤訊息", "錯誤訊息", "Error", "エラー", "오류"),
-				Value: errSummary,
-			},
+		failedWorkflowName := normalizeNotificationWorkflowName(asString(task["workflow_name"]))
+		if failedWorkflowName == "" {
+			failedWorkflowName = normalizeNotificationWorkflowName(asString(task["label"]))
 		}
+		if failedWorkflowName == "" {
+			failedWorkflowName = c.resolveWorkflowNameLocked(asString(task["model_id"]), workflows)
+		}
+		failedTitle := notifyLocalePick(loc, "作品生成失败", "作品生成失敗", "作品生成失敗", "Workflow Generation Failed", "作品の生成に失敗しました", "작품 생성 실패")
+		if failedWorkflowName != "" {
+			failedTitle = fmt.Sprintf(
+				notifyLocalePick(loc, "作品生成失败：%s", "作品生成失敗：%s", "作品生成失敗：%s", "Workflow Failed: %s", "作品の生成に失敗しました：%s", "작품 생성 실패: %s"),
+				truncateRunes(failedWorkflowName, 48),
+			)
+		}
+		fields := make([]notifier.ColabOneNotificationField, 0, 3)
+		if failedWorkflowName != "" {
+			fields = append(fields, notifier.ColabOneNotificationField{
+				Label: notifyLocalePick(loc, "工作流", "工作流", "工作流", "Workflow", "ワークフロー", "워크플로"),
+				Value: failedWorkflowName,
+			})
+		}
+		fields = append(fields, notifier.ColabOneNotificationField{
+			Label: notifyLocalePick(loc, "错误信息", "錯誤訊息", "錯誤訊息", "Error", "エラー", "오류"),
+			Value: errSummary,
+		})
 		if elapsedText != "" {
 			fields = append(fields, notifier.ColabOneNotificationField{
 				Label: notifyLocalePick(loc, "已耗时", "已耗時", "已耗時", "Elapsed", "経過時間", "경과 시간"),
@@ -1273,7 +1392,7 @@ func (c *ColabOneController) buildTaskNotificationLocked(
 				Category:    notifier.CategoryAlert,
 				Severity:    notifier.SeverityError,
 				DedupeKey:   "output.failed:" + endpoint + ":" + tid,
-				Title:       notifyLocalePick(loc, "作品生成失败", "作品生成失敗", "作品生成失敗", "Workflow Generation Failed", "作品の生成に失敗しました", "작품 생성 실패"),
+				Title:       failedTitle,
 				Subtitle:    notifyLocalePick(loc, "ComfyUI 工作流执行异常，需要检查", "ComfyUI 工作流執行異常，需要檢查", "ComfyUI 工作流執行異常，需要檢查", "ComfyUI workflow encountered an error", "ComfyUI ワークフローでエラーが発生しました", "ComfyUI 워크플로에서 오류가 발생했습니다"),
 				Body:        errSummary,
 				Fields:      fields,
@@ -1397,6 +1516,167 @@ func (c *ColabOneController) buildTaskNotificationLocked(
 	}
 
 	return pendingControllerNotification{}, false
+}
+
+type autoReleaseTaskSnapshot struct {
+	task       map[string]any
+	serverTime float64
+}
+
+func selectWorkflowAutoReleaseTask(rt map[string]any, arTaskID string) map[string]any {
+	tasks := asMapSlice(rt["tasks"])
+	var targetTask map[string]any
+	for _, task := range tasks {
+		if task == nil {
+			continue
+		}
+		kind := asString(task["kind"])
+		if kind != "comfyui_run" && kind != "comfy_run" && kind != "comfyui" {
+			continue
+		}
+		tid := strings.TrimSpace(asString(task["id"]))
+		if tid == "" {
+			continue
+		}
+		if arTaskID != "" && tid == arTaskID {
+			return task
+		}
+		if arTaskID == "" && asString(task["state"]) == "running" {
+			targetTask = task
+		}
+	}
+	return targetTask
+}
+
+func (c *ColabOneController) captureAutoReleaseTaskSnapshotLocked(ep string, rt map[string]any, syntheticDisconnect bool) {
+	if ep == "" || rt == nil {
+		return
+	}
+	if isRuntimeWorkflowAutoReleasing(rt) {
+		comfy := asMap(rt["comfyui"])
+		ar := asMap(comfy["auto_release"])
+		arTaskID := strings.TrimSpace(asString(ar["task_id"]))
+		if targetTask := selectWorkflowAutoReleaseTask(rt, arTaskID); targetTask != nil {
+			if c.autoReleaseTasks == nil {
+				c.autoReleaseTasks = make(map[string]autoReleaseTaskSnapshot)
+			}
+			idle := asMap(rt["idle"])
+			serverTime, _ := asFloat(idle["server_time"])
+			c.autoReleaseTasks[ep] = autoReleaseTaskSnapshot{
+				task:       deepCopyMap(targetTask),
+				serverTime: serverTime,
+			}
+		}
+		return
+	}
+	if !syntheticDisconnect {
+		delete(c.autoReleaseTasks, ep)
+	}
+}
+
+func (c *ColabOneController) buildWorkflowAutoReleaseOutputNotificationLocked(
+	endpoint string,
+	prevRT map[string]any,
+	prevOutputs []any,
+	workflows []map[string]any,
+	loc string,
+) (pendingControllerNotification, bool) {
+	if prevRT == nil {
+		return pendingControllerNotification{}, false
+	}
+	comfy := asMap(prevRT["comfyui"])
+	ar := asMap(comfy["auto_release"])
+	arTaskID := strings.TrimSpace(asString(ar["task_id"]))
+
+	targetTask := selectWorkflowAutoReleaseTask(prevRT, arTaskID)
+	idle := asMap(prevRT["idle"])
+	serverTime, _ := asFloat(idle["server_time"])
+	if targetTask == nil && endpoint != "" {
+		if snap, ok := c.autoReleaseTasks[endpoint]; ok && snap.task != nil {
+			snapID := strings.TrimSpace(asString(snap.task["id"]))
+			if arTaskID == "" || snapID == "" || snapID == arTaskID {
+				targetTask = snap.task
+				if serverTime <= 0 && snap.serverTime > 0 {
+					serverTime = snap.serverTime
+				}
+			}
+		}
+	}
+
+	tid := arTaskID
+	if targetTask != nil {
+		if taskID := strings.TrimSpace(asString(targetTask["id"])); taskID != "" {
+			tid = taskID
+		}
+	}
+	if tid == "" {
+		return pendingControllerNotification{}, false
+	}
+
+	notifyKey := endpoint + ":" + tid + ":completed"
+	if c.notifiedTasks[notifyKey] {
+		return pendingControllerNotification{}, false
+	}
+
+	syntheticTask := map[string]any{
+		"id":    tid,
+		"kind":  "comfyui_run",
+		"state": "completed",
+	}
+	if targetTask != nil {
+		for k, v := range targetTask {
+			syntheticTask[k] = v
+		}
+		syntheticTask["state"] = "completed"
+	}
+
+	combinedOutputs := make([]any, 0, len(prevOutputs)+len(asAnySlice(ar["exported"])))
+	seenOutIDs := make(map[string]bool, len(prevOutputs))
+	for _, raw := range prevOutputs {
+		if m := asMap(raw); m != nil {
+			if oid := strings.TrimSpace(asString(m["id"])); oid != "" {
+				seenOutIDs[oid] = true
+			}
+			combinedOutputs = append(combinedOutputs, m)
+		}
+	}
+	for _, rawExp := range asAnySlice(ar["exported"]) {
+		exp := asMap(rawExp)
+		if exp == nil {
+			continue
+		}
+		oid := strings.TrimSpace(asString(exp["id"]))
+		if oid != "" && seenOutIDs[oid] {
+			continue
+		}
+		item := deepCopyMap(exp)
+		if strings.TrimSpace(asString(item["task_id"])) == "" {
+			item["task_id"] = tid
+		}
+		if oid != "" {
+			seenOutIDs[oid] = true
+		}
+		combinedOutputs = append(combinedOutputs, item)
+	}
+
+	pn, ok := c.buildTaskNotificationLocked(
+		endpoint,
+		syntheticTask,
+		"comfyui_run",
+		"completed",
+		asString(syntheticTask["message"]),
+		"",
+		serverTime,
+		combinedOutputs,
+		nil,
+		workflows,
+		loc,
+	)
+	if !ok {
+		return pendingControllerNotification{}, false
+	}
+	c.notifiedTasks[notifyKey] = true
+	return pn, true
 }
 
 func firstNonEmpty(values ...string) string {

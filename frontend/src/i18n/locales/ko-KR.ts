@@ -1681,6 +1681,10 @@ export const koKRMessages: ColabOneMessages = {
   "comfy.fashionPosePreset_pose_30": "키즈 경쾌한 폴짝 스냅",
   "comfy.specsDetailTitle": "하드웨어 및 종속성 사양",
   "comfy.viewOutputsShort": "결과 보기",
+  "comfy.latestCompletedText": "{time}에 「{name}」 워크플로 완료",
+  "comfy.latestCompletedCount": "총 {count}개 작품",
+  "comfy.latestCompletedViewBtn": "결과 보기",
+  "comfy.latestCompletedDismissAria": "완료 배너 닫기",
   "comfy.preflightVramInsufficient":
     "GPU VRAM이 부족합니다(필요 {required} GB, 현재 {available} GB). 권장 GPU({gpu})로 전환하세요.",
   "comfy.preflightVramInsufficientShare":

@@ -841,9 +841,40 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			return nil, err
 		}
 		c.log("请求运行 ComfyUI 工作流："+wfID, "ComfyUI", "info")
+		runEP := c.activeEndpoint()
 		res, err := c.remote(ctx, "POST", "comfyui/run", req, "", 0)
 		if err != nil {
 			return nil, err
+		}
+		if resMap := asMap(res); resMap != nil {
+			if tid := strings.TrimSpace(asString(resMap["id"])); tid != "" {
+				kind := strings.TrimSpace(asString(resMap["kind"]))
+				if kind == "" {
+					kind = "comfyui_run"
+				}
+				seededSig := taskActivitySig{
+					Kind:    kind,
+					State:   "running",
+					Bucket:  -1,
+					Message: asString(resMap["message"]),
+				}
+				curActiveEP := c.activeEndpoint()
+				c.mu.Lock()
+				if runEP == "" || curActiveEP == runEP {
+					if _, exists := c.taskActivity[tid]; !exists {
+						c.taskActivity[tid] = seededSig
+					}
+				} else if st, ok := c.instanceStates[runEP]; ok && st != nil {
+					if st.TaskActivity == nil {
+						st.TaskActivity = make(map[string]taskActivitySig)
+					}
+					if _, exists := st.TaskActivity[tid]; !exists {
+						st.TaskActivity[tid] = seededSig
+					}
+					st.TaskActivitySeeded = true
+				}
+				c.mu.Unlock()
+			}
 		}
 		if err := c.RefreshRemote(ctx, ""); err != nil {
 			c.log("远端已受理 ComfyUI 工作流任务，但刷新状态失败（将自动重试）："+errTypeName(err), "ComfyUI", "warning")

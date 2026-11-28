@@ -1888,6 +1888,7 @@ onBeforeUnmount(() => {
 }
 
 .co-os-group-card {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2300,6 +2301,7 @@ onBeforeUnmount(() => {
 }
 
 .co-os-share-card {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;

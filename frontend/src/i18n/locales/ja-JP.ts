@@ -1684,6 +1684,10 @@ export const jaJPMessages: ColabOneMessages = {
   "comfy.fashionPosePreset_pose_30": "キッズ軽やかステップジャンプ",
   "comfy.specsDetailTitle": "ハードウェアと依存仕様",
   "comfy.viewOutputsShort": "結果を見る",
+  "comfy.latestCompletedText": "{time} に「{name}」が完了しました",
+  "comfy.latestCompletedCount": "全 {count} 件",
+  "comfy.latestCompletedViewBtn": "クリックして表示",
+  "comfy.latestCompletedDismissAria": "完了バナーを閉じる",
   "comfy.preflightVramInsufficient":
     "GPU VRAM が不足しています（必要 {required} GB、現在 {available} GB）。推奨 GPU（{gpu}）に切り替えてください。",
   "comfy.preflightVramInsufficientShare":

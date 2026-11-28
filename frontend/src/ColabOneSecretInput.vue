@@ -541,9 +541,9 @@ defineExpose({ hide, focus });
 
 .co-secret-copy-btn.ant-btn.ant-btn-default.is-copied:not(:disabled),
 .co-secret-copy-btn.ant-btn.ant-btn-default.is-copied:hover:not(:disabled),
-:global(:root[data-theme="dark"])
+:root[data-theme="dark"]
   .co-secret-copy-btn.ant-btn.ant-btn-default.is-copied:not(:disabled),
-:global(:root[data-theme="dark"])
+:root[data-theme="dark"]
   .co-secret-copy-btn.ant-btn.ant-btn-default.is-copied:hover:not(:disabled) {
   color: var(--co-success-text);
   background: var(--co-success-bg);

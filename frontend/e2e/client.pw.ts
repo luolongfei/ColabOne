@@ -4834,12 +4834,16 @@ test("theme toggle expands a ~1s circular arc reveal from the click point in bot
   expect(darkAnim.pseudoElement).toBe("::view-transition-new(root)");
   expect(darkAnim.duration).toBe(1000);
   expect(darkAnim.fill).toBe("both");
-  expect(darkAnim.clipPath[0]).toMatch(
-    new RegExp(`^circle\\(0px at ${clickX}(?:\\.\\d+)?px ${clickY}(?:\\.\\d+)?px\\)$`),
+  const darkStartMatch = darkAnim.clipPath[0].match(
+    /^circle\(0% at ([\d.]+)% ([\d.]+)%\)$/,
   );
+  expect(darkStartMatch).not.toBeNull();
+  const vp = page.viewportSize()!;
+  expect(Number(darkStartMatch![1])).toBeCloseTo((clickX / vp.width) * 100, 1);
+  expect(Number(darkStartMatch![2])).toBeCloseTo((clickY / vp.height) * 100, 1);
   const darkEnd = darkAnim.clipPath[darkAnim.clipPath.length - 1];
-  const darkEndMatch = darkEnd.match(/^circle\((\d+)px at 1280px 0px\)$/);
-  expect(Number(darkEndMatch?.[1] ?? 0)).toBeGreaterThan(1000);
+  const darkEndMatch = darkEnd.match(/^circle\(([\d.]+)% at 100% 0%\)$/);
+  expect(Number(darkEndMatch?.[1] ?? 0)).toBeGreaterThan(100);
 
   // Dark -> Light immediately (proves clicks are not blocked mid-transition and
   // both directions expand outward into a clean top-right corner arc).
@@ -4854,10 +4858,11 @@ test("theme toggle expands a ~1s circular arc reveal from the click point in bot
   expect(lightAnim.pseudoElement).toBe("::view-transition-new(root)");
   expect(lightAnim.duration).toBe(1000);
   expect(lightAnim.fill).toBe("both");
-  expect(lightAnim.clipPath[0]).toMatch(/^circle\(0px at /);
-  expect(lightAnim.clipPath[lightAnim.clipPath.length - 1]).toMatch(
-    /^circle\(\d+px at 1280px 0px\)$/,
+  expect(lightAnim.clipPath[0]).toMatch(/^circle\(0% at [\d.]+% [\d.]+%\)$/);
+  const lightEndMatch = lightAnim.clipPath[lightAnim.clipPath.length - 1].match(
+    /^circle\(([\d.]+)% at 100% 0%\)$/,
   );
+  expect(Number(lightEndMatch?.[1] ?? 0)).toBeGreaterThan(100);
 
   // Dark -> System (when WebView2 PreferredColorScheme echoes dark into prefers-color-scheme
   // while the real OS theme reported by SystemAppearance is light) must STILL run the circular arc.
@@ -10472,4 +10477,648 @@ test("outputs drawer streams large Drive videos without downloading and displays
   ]);
   expect(previewCalls).toEqual(["cccccccccccccccccccccccccccccccc"]);
   expect(legacyAssetCalls).toHaveLength(0);
+});
+
+test("Fashion Try-On pose queue keeps horizontal scrollbar visible on overflow and supports direct drag-to-scroll on desktop and mobile", async ({
+  page,
+  browser,
+}) => {
+  const comfyCatalog = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
+      "utf8",
+    ),
+  );
+  await mock(page, true);
+  await page.evaluate((cat: any) => {
+    const s = (window as any).__state;
+    s.workflows = cat.templates;
+    s.tts_engines = cat.tts_engines;
+  }, comfyCatalog);
+
+  await navItem(page, "ComfyUI").click();
+  const fashionCard = page.locator(
+    '.co-comfy-workflow-item[data-workflow-entry-key="fashion-tryon-h3"]',
+  );
+  await expect(fashionCard).toBeVisible();
+  await fashionCard.click();
+
+  const paramDrawer = page.locator(
+    ".co-comfy-param-drawer-root .ant-drawer-content",
+  );
+  await expect(paramDrawer).toBeVisible();
+
+  const queueStrip = paramDrawer.getByTestId("comfy-fashion-pose-queue");
+  const scrollbar = paramDrawer.getByTestId("comfy-fashion-pose-scrollbar");
+  const thumb = paramDrawer.getByTestId("comfy-fashion-pose-scrollbar-thumb");
+
+  // 1. Default 6-pose pack overflows horizontally; always-visible scrollbar appears immediately.
+  await expect(queueStrip).toBeVisible();
+  await expect(scrollbar).toBeVisible();
+  await expect(thumb).toBeVisible();
+  const initialOverflow = await queueStrip.evaluate((el) => ({
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+    scrollLeft: el.scrollLeft,
+  }));
+  expect(initialOverflow.scrollWidth).toBeGreaterThan(initialOverflow.clientWidth);
+  expect(initialOverflow.scrollLeft).toBe(0);
+
+  // 2. Switching through all quick pack presets (including non-overflowing <-> overflowing
+  // transitions) toggles the scrollbar cleanly and keeps every card's icon & text strictly
+  // contained inside its own card border box (zero vertical/horizontal spillover).
+  const assertAllPoseCardsContained = async () => {
+    const violations = await paramDrawer.evaluate((drawerEl) => {
+      const issues: string[] = [];
+      const cards = drawerEl.querySelectorAll<HTMLElement>(".co-pose-shot-card");
+      cards.forEach((card, idx) => {
+        const cr = card.getBoundingClientRect();
+        if (cr.width <= 0 || cr.height <= 0) {
+          issues.push(`card[${idx}] has empty rect`);
+          return;
+        }
+        const parts = card.querySelectorAll<HTMLElement>(
+          ".co-pose-shot-top, .co-pose-shot-body, .co-pose-shot-visual, .co-pose-shot-label, .co-pose-shot-view",
+        );
+        parts.forEach((part) => {
+          const pr = part.getBoundingClientRect();
+          if (
+            pr.top < cr.top - 0.5 ||
+            pr.bottom > cr.bottom + 0.5 ||
+            pr.left < cr.left - 0.5 ||
+            pr.right > cr.right + 0.5
+          ) {
+            issues.push(
+              `card[${idx}] ${part.className} spilled outside card rect (${JSON.stringify({
+                card: { t: cr.top, b: cr.bottom, l: cr.left, r: cr.right },
+                part: { t: pr.top, b: pr.bottom, l: pr.left, r: pr.right },
+              })})`,
+            );
+          }
+        });
+      });
+      const tabsEl = drawerEl.querySelector<HTMLElement>(".co-pose-tabs");
+      if (tabsEl && tabsEl.scrollHeight - tabsEl.clientHeight > 1) {
+        issues.push(
+          `tabs vertical overflow: scrollHeight=${tabsEl.scrollHeight} clientHeight=${tabsEl.clientHeight}`,
+        );
+      }
+      return issues;
+    });
+    expect(violations).toEqual([]);
+  };
+
+  await assertAllPoseCardsContained();
+  await paramDrawer.getByTestId("comfy-fashion-pack-hero_1").click();
+  await expect(scrollbar).toHaveCount(0);
+  await assertAllPoseCardsContained();
+  await paramDrawer.getByTestId("comfy-fashion-pack-full_6").click();
+  await expect(scrollbar).toBeVisible();
+  await assertAllPoseCardsContained();
+  await paramDrawer.getByTestId("comfy-fashion-pack-core_4").click();
+  await assertAllPoseCardsContained();
+  await paramDrawer.getByTestId("comfy-fashion-pack-hero_1").click();
+  await expect(scrollbar).toHaveCount(0);
+  await paramDrawer.getByTestId("comfy-fashion-pack-kids_4").click();
+  await assertAllPoseCardsContained();
+  await paramDrawer.getByTestId("comfy-fashion-pose-clear").click();
+  await expect(scrollbar).toHaveCount(0);
+  await paramDrawer.getByTestId("comfy-fashion-pack-full_6").click();
+  await expect(scrollbar).toBeVisible();
+  await assertAllPoseCardsContained();
+
+  // 3. Clicking the right side of the scrollbar track jumps scrollLeft forward.
+  const barBox = await scrollbar.boundingBox();
+  expect(barBox).not.toBeNull();
+  await page.mouse.click(
+    barBox!.x + barBox!.width * 0.85,
+    barBox!.y + barBox!.height / 2,
+  );
+  const afterTrackClick = await queueStrip.evaluate((el) => el.scrollLeft);
+  expect(afterTrackClick).toBeGreaterThan(80);
+  await expect
+    .poll(async () => Number(await scrollbar.getAttribute("aria-valuenow")))
+    .toBeGreaterThan(30);
+
+  // 4. Dragging the scrollbar thumb all the way left returns scrollLeft back to 0.
+  const thumbBox = await thumb.boundingBox();
+  expect(thumbBox).not.toBeNull();
+  await page.mouse.move(
+    thumbBox!.x + thumbBox!.width / 2,
+    thumbBox!.y + thumbBox!.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(barBox!.x + 4, thumbBox!.y + thumbBox!.height / 2, {
+    steps: 8,
+  });
+  await page.mouse.up();
+  await expect
+    .poll(() => queueStrip.evaluate((el) => el.scrollLeft))
+    .toBeLessThan(10);
+
+  // 5. Direct grab-and-drag on pose cards scrolls horizontally without accidentally entering edit mode.
+  const secondCard = paramDrawer.getByTestId("comfy-fashion-shot-1");
+  const cardBox = await secondCard.boundingBox();
+  expect(cardBox).not.toBeNull();
+  await page.mouse.move(
+    cardBox!.x + cardBox!.width / 2,
+    cardBox!.y + cardBox!.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(
+    cardBox!.x + cardBox!.width / 2 - 220,
+    cardBox!.y + cardBox!.height / 2,
+    { steps: 10 },
+  );
+  await page.mouse.up();
+  const afterCardDrag = await queueStrip.evaluate((el) => el.scrollLeft);
+  expect(afterCardDrag).toBeGreaterThan(150);
+  await expect(secondCard).toHaveAttribute("aria-pressed", "false");
+
+  // 6. Plain click on a pose card enters replace mode, and clicking a preset replaces it.
+  const fifthCard = paramDrawer.getByTestId("comfy-fashion-shot-4");
+  await fifthCard.click();
+  await expect(fifthCard).toHaveAttribute("aria-pressed", "true");
+  await paramDrawer.getByTestId("comfy-fashion-preset-pose_16").click();
+  await expect(fifthCard).toHaveAttribute("aria-pressed", "false");
+  await expect(fifthCard).toContainText("自然迈步迎面抓拍");
+
+  // 6b. Dark theme keeps the scrollbar rail and thumb visibly contrasted without polluting html root.
+  await page.evaluate(() => {
+    document.documentElement.setAttribute("data-theme", "dark");
+  });
+  await expect
+    .poll(() => thumb.evaluate((el) => getComputedStyle(el).backgroundColor))
+    .toContain("255, 255, 255");
+  await expect
+    .poll(() =>
+      scrollbar
+        .locator(".co-pose-queue-scrollbar-rail")
+        .evaluate((el) => getComputedStyle(el).backgroundColor),
+    )
+    .toContain("255, 255, 255");
+  const darkRootBg = await page.evaluate(
+    () => getComputedStyle(document.documentElement).backgroundColor,
+  );
+  expect(darkRootBg).toBe("rgb(11, 12, 14)");
+
+  // 7. Mobile touch viewport (390x844, hasTouch + isMobile): real touch drag on pose cards,
+  // touch drag on always-visible scrollbar, and tap-to-replace pose shots cleanly.
+  const mobileCtx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+    locale: "zh-CN",
+  });
+  try {
+    const mobilePage = await mobileCtx.newPage();
+    const cdp = await mobileCtx.newCDPSession(mobilePage);
+    await mock(mobilePage, true);
+    await mobilePage.evaluate((cat: any) => {
+      const s = (window as any).__state;
+      s.workflows = cat.templates;
+      s.tts_engines = cat.tts_engines;
+    }, comfyCatalog);
+
+    await mobilePage
+      .getByTestId("mobile-bottom-nav")
+      .getByRole("button", { name: "ComfyUI", exact: true })
+      .tap();
+    const mobileFashionCard = mobilePage.locator(
+      '.co-comfy-workflow-item[data-workflow-entry-key="fashion-tryon-h3"]',
+    );
+    await expect(mobileFashionCard).toBeVisible();
+    await mobileFashionCard.tap();
+
+    const mobileDrawer = mobilePage.locator(
+      ".co-comfy-param-drawer-root .ant-drawer-content",
+    );
+    await expect(mobileDrawer).toBeVisible();
+
+    const mobileQueue = mobileDrawer.getByTestId("comfy-fashion-pose-queue");
+    const mobileScrollbar = mobileDrawer.getByTestId(
+      "comfy-fashion-pose-scrollbar",
+    );
+    const mobileThumb = mobileDrawer.getByTestId(
+      "comfy-fashion-pose-scrollbar-thumb",
+    );
+    await mobileQueue.scrollIntoViewIfNeeded();
+    await expect(mobileScrollbar).toBeVisible();
+    await expect(mobileThumb).toBeVisible();
+
+    const mobileDocOverflow = await mobilePage.evaluate(
+      () =>
+        document.documentElement.scrollWidth -
+        document.documentElement.clientWidth,
+    );
+    expect(mobileDocOverflow).toBeLessThanOrEqual(1);
+
+    const touchDrag = async (
+      startX: number,
+      startY: number,
+      endX: number,
+      endY: number,
+      steps = 10,
+    ) => {
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchStart",
+        touchPoints: [{ x: Math.round(startX), y: Math.round(startY), id: 1 }],
+      });
+      for (let i = 1; i <= steps; i += 1) {
+        const ratio = i / steps;
+        await cdp.send("Input.dispatchTouchEvent", {
+          type: "touchMove",
+          touchPoints: [
+            {
+              x: Math.round(startX + (endX - startX) * ratio),
+              y: Math.round(startY + (endY - startY) * ratio),
+              id: 1,
+            },
+          ],
+        });
+        await mobilePage.waitForTimeout(16);
+      }
+      await mobilePage.waitForTimeout(80);
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchEnd",
+        touchPoints: [],
+      });
+    };
+
+    // Real touch swipe directly on pose cards scrolls horizontally without toggling edit mode.
+    const mobileCard1 = mobileDrawer.getByTestId("comfy-fashion-shot-1");
+    const mCardBox = await mobileCard1.boundingBox();
+    expect(mCardBox).not.toBeNull();
+    await touchDrag(
+      mCardBox!.x + mCardBox!.width * 0.8,
+      mCardBox!.y + mCardBox!.height / 2,
+      mCardBox!.x - 140,
+      mCardBox!.y + mCardBox!.height / 2,
+      10,
+    );
+    await expect
+      .poll(() => mobileQueue.evaluate((el) => el.scrollLeft))
+      .toBeGreaterThan(80);
+    await expect(mobileCard1).toHaveAttribute("aria-pressed", "false");
+
+    // Touch dragging the always-visible scrollbar thumb right then back left scrubs scrollLeft cleanly.
+    const mBarBox = await mobileScrollbar.boundingBox();
+    const mThumbBox = await mobileThumb.boundingBox();
+    expect(mBarBox).not.toBeNull();
+    expect(mThumbBox).not.toBeNull();
+    await touchDrag(
+      mThumbBox!.x + mThumbBox!.width / 2,
+      mThumbBox!.y + mThumbBox!.height / 2,
+      mBarBox!.x + mBarBox!.width - 6,
+      mThumbBox!.y + mThumbBox!.height / 2,
+      8,
+    );
+    const mobileMaxScrolled = await mobileQueue.evaluate((el) => el.scrollLeft);
+    expect(mobileMaxScrolled).toBeGreaterThan(200);
+
+    const mThumbRightBox = await mobileThumb.boundingBox();
+    expect(mThumbRightBox).not.toBeNull();
+    await touchDrag(
+      mThumbRightBox!.x + mThumbRightBox!.width / 2,
+      mThumbRightBox!.y + mThumbRightBox!.height / 2,
+      mBarBox!.x + 4,
+      mThumbRightBox!.y + mThumbRightBox!.height / 2,
+      8,
+    );
+    await expect
+      .poll(() => mobileQueue.evaluate((el) => el.scrollLeft))
+      .toBeLessThan(15);
+
+    // Let any compositor fling momentum settle, then verify tapping a shot card selects it
+    // cleanly for replacement (without triggering nearby promote/remove buttons) and replaces it.
+    await mobilePage.waitForTimeout(350);
+    await mobileCard1.tap();
+    await expect(mobileCard1).toHaveAttribute("aria-pressed", "true");
+    await mobileDrawer.getByTestId("comfy-fashion-preset-pose_16").tap();
+    await expect(mobileCard1).toHaveAttribute("aria-pressed", "false");
+    await expect(mobileCard1).toContainText("自然迈步迎面抓拍");
+  } finally {
+    await mobileCtx.close();
+  }
+});
+
+test("Reference photo lightbox supports left/right switching and latest completed workflow banner deep-links into Outputs gallery", async ({
+  page,
+}) => {
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const comfyCatalog = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
+      "utf8",
+    ),
+  );
+  await mock(page, true);
+  await page.evaluate((cat: any) => {
+    const s = (window as any).__state;
+    s.workflows = cat.templates;
+    s.tts_engines = cat.tts_engines;
+    s.comfy_outputs = [];
+    const origCall = (window as any).mygo.call;
+    (window as any).mygo.call = async (method: string, ...args: any[]) => {
+      if (method === "ColabOneDesktop.OutputPreviewURL") {
+        const id = String(args[0] ?? "");
+        return `http://127.0.0.1:49998/media/test-secret/outputs/${id}`;
+      }
+      if (
+        method === "ColabOneDesktop.Command" &&
+        args[0]?.action === "comfyui.upload"
+      ) {
+        const name = String(args[0]?.payload?.filename || "ref.png");
+        return JSON.stringify({ name });
+      }
+      return origCall(method, ...args);
+    };
+  }, comfyCatalog);
+
+  await page.route(
+    "http://127.0.0.1:49998/media/test-secret/outputs/*",
+    async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        body: tinyPng,
+      });
+    },
+  );
+
+  await navItem(page, "ComfyUI").click();
+
+  // 1. Open Fashion Try-On drawer and upload 3 model reference photos.
+  const fashionCard = page.locator(
+    '.co-comfy-workflow-item[data-workflow-entry-key="fashion-tryon-h3"]',
+  );
+  await expect(fashionCard).toBeVisible();
+  await fashionCard.click();
+
+  const paramDrawer = page.locator(
+    ".co-comfy-param-drawer-root .ant-drawer-content",
+  );
+  await expect(paramDrawer).toBeVisible();
+
+  const modelGroup = paramDrawer.getByTestId("comfy-fashion-group-model");
+  await modelGroup.locator('input[type="file"]').setInputFiles([
+    { name: "model-1.png", mimeType: "image/png", buffer: tinyPng },
+    { name: "model-2.png", mimeType: "image/png", buffer: tinyPng },
+    { name: "model-3.png", mimeType: "image/png", buffer: tinyPng },
+  ]);
+  await expect(modelGroup.locator(".co-fashion-card")).toHaveCount(3);
+
+  // Open full-size lightbox on photo #1 and verify left/right button + keyboard + thumbnail switching.
+  await modelGroup
+    .locator(".co-fashion-card")
+    .nth(0)
+    .locator(".co-fashion-thumb-trigger")
+    .click();
+  const modelPreviewModal = page.getByTestId("fashion-preview-modal-model");
+  await expect(modelPreviewModal).toBeVisible();
+  await expect(modelPreviewModal.getByTestId("fashion-preview-counter")).toHaveText(
+    "1 / 3",
+  );
+  await expect(modelPreviewModal.locator(".co-fashion-preview-filename")).toHaveText(
+    "model-1.png",
+  );
+
+  await modelPreviewModal.getByTestId("fashion-preview-next").click();
+  await expect(modelPreviewModal.getByTestId("fashion-preview-counter")).toHaveText(
+    "2 / 3",
+  );
+  await expect(modelPreviewModal.locator(".co-fashion-preview-filename")).toHaveText(
+    "model-2.png",
+  );
+
+  await page.keyboard.press("ArrowRight");
+  await expect(modelPreviewModal.getByTestId("fashion-preview-counter")).toHaveText(
+    "3 / 3",
+  );
+  await expect(modelPreviewModal.locator(".co-fashion-preview-filename")).toHaveText(
+    "model-3.png",
+  );
+
+  // Wraps around cleanly on next, and steps back cleanly on prev.
+  await page.keyboard.press("ArrowRight");
+  await expect(modelPreviewModal.getByTestId("fashion-preview-counter")).toHaveText(
+    "1 / 3",
+  );
+  await modelPreviewModal.getByTestId("fashion-preview-prev").click();
+  await expect(modelPreviewModal.getByTestId("fashion-preview-counter")).toHaveText(
+    "3 / 3",
+  );
+
+  // Clicking thumbnail #2 jumps straight to photo #2.
+  await modelPreviewModal
+    .getByTestId("fashion-preview-thumbs")
+    .locator(".co-fashion-preview-thumb-btn")
+    .nth(1)
+    .click();
+  await expect(modelPreviewModal.getByTestId("fashion-preview-counter")).toHaveText(
+    "2 / 3",
+  );
+  await expect(modelPreviewModal.locator(".co-fashion-preview-filename")).toHaveText(
+    "model-2.png",
+  );
+
+  await page.keyboard.press("Escape");
+  await expect(modelPreviewModal).toHaveCount(0);
+
+  // 2. Upload 2 pose reference photos in Pose Studio and verify lightbox left/right switching too.
+  await paramDrawer.getByTestId("comfy-fashion-pose-tab-reference").click();
+  const poseStudio = paramDrawer.getByTestId("comfy-fashion-pose-studio");
+  await poseStudio.locator('input[type="file"]').setInputFiles([
+    { name: "pose-a.png", mimeType: "image/png", buffer: tinyPng },
+    { name: "pose-b.png", mimeType: "image/png", buffer: tinyPng },
+  ]);
+  await expect(poseStudio.locator(".co-pose-ref-thumb-btn")).toHaveCount(2);
+  await poseStudio.locator(".co-pose-ref-thumb-btn").nth(0).click();
+
+  const posePreviewModal = page.getByTestId("pose-ref-preview-modal");
+  await expect(posePreviewModal).toBeVisible();
+  await expect(posePreviewModal.getByTestId("pose-ref-preview-counter")).toHaveText(
+    "1 / 2",
+  );
+  await expect(posePreviewModal.locator(".co-pose-preview-filename")).toHaveText(
+    "pose-a.png",
+  );
+  await posePreviewModal.getByTestId("pose-ref-preview-next").click();
+  await expect(posePreviewModal.getByTestId("pose-ref-preview-counter")).toHaveText(
+    "2 / 2",
+  );
+  await expect(posePreviewModal.locator(".co-pose-preview-filename")).toHaveText(
+    "pose-b.png",
+  );
+  await page.keyboard.press("ArrowLeft");
+  await expect(posePreviewModal.getByTestId("pose-ref-preview-counter")).toHaveText(
+    "1 / 2",
+  );
+
+  await page.keyboard.press("Escape");
+  await expect(posePreviewModal).toHaveCount(0);
+
+  // Close parameter drawer to test the workflow page completion banner.
+  await paramDrawer.locator(".ant-drawer-close").click();
+  await expect(paramDrawer).not.toBeVisible();
+
+  // 3. Running task shows progress bar; completion replaces that exact slot with the latest completed banner.
+  const nowSec = Math.floor(Date.now() / 1000);
+  const completedAtSec = nowSec;
+  const expectedClock = await page.evaluate((sec: number) => {
+    const d = new Date(sec * 1000);
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }, completedAtSec);
+
+  await page.evaluate((ts: number) => {
+    const s = (window as any).__state;
+    s.runtime.tasks = [
+      {
+        id: "task-fashion-e2e-1",
+        kind: "comfyui_run",
+        model_id: "fashion-tryon-h3",
+        state: "running",
+        progress: 0.45,
+        message: "正在生成第 2/6 张姿势",
+        created_at: ts - 20,
+      },
+    ];
+  }, completedAtSec);
+
+  await expect(page.locator(".co-comfy-task-banner")).toBeVisible();
+  await expect(page.getByTestId("comfy-latest-completed-banner")).toHaveCount(0);
+
+  await page.evaluate((ts: number) => {
+    const s = (window as any).__state;
+    s.runtime.tasks = [
+      {
+        id: "task-fashion-e2e-1",
+        kind: "comfyui_run",
+        model_id: "fashion-tryon-h3",
+        state: "completed",
+        progress: 1,
+        message: "已完成",
+        created_at: ts - 20,
+        finished_at: ts,
+        elapsed_seconds: 20,
+      },
+    ];
+    s.comfy_outputs = [
+      {
+        id: "11111111111111111111111111111111",
+        workflow_id: "fashion-tryon-h3",
+        workflow_name: "AI 模特换装棚拍",
+        filename: "00_抠衣质检_正面主图.png",
+        extension: "png",
+        mime: "image/png",
+        kind: "image",
+        size: 1200,
+        created_at: ts - 5,
+        elapsed: 4,
+        task_id: "task-fashion-e2e-1",
+      },
+      {
+        id: "22222222222222222222222222222222",
+        workflow_id: "fashion-tryon-h3",
+        workflow_name: "AI 模特换装棚拍",
+        filename: "01_正面标准站姿.png",
+        extension: "png",
+        mime: "image/png",
+        kind: "image",
+        size: 2400,
+        created_at: ts - 2,
+        elapsed: 8,
+        task_id: "task-fashion-e2e-1",
+      },
+      {
+        id: "33333333333333333333333333333333",
+        workflow_id: "fashion-tryon-h3",
+        workflow_name: "AI 模特换装棚拍",
+        filename: "02_轻提裙摆.png",
+        extension: "png",
+        mime: "image/png",
+        kind: "image",
+        size: 2600,
+        created_at: ts,
+        elapsed: 8,
+        task_id: "task-fashion-e2e-1",
+      },
+    ];
+  }, completedAtSec);
+
+  const completedBanner = page.getByTestId("comfy-latest-completed-banner");
+  await expect(completedBanner).toBeVisible();
+  await expect(
+    completedBanner.getByTestId("comfy-latest-completed-text"),
+  ).toContainText(`${expectedClock} 已完成「AI 模特换装棚拍」`);
+  await expect(
+    completedBanner.getByTestId("comfy-latest-completed-count"),
+  ).toHaveText("共 2 件作品");
+
+  // 4. Clicking "点击查看" opens BOTH the Outputs drawer and the Output Gallery modal on the first deliverable.
+  await completedBanner.getByTestId("comfy-latest-completed-view-btn").click();
+  const outputsDrawer = page.locator(
+    ".co-comfy-outputs-drawer-root .ant-drawer-content",
+  );
+  await expect(outputsDrawer).toBeVisible();
+  const galleryModal = page.getByTestId("output-gallery-modal");
+  await expect(galleryModal).toBeVisible();
+  await expect(galleryModal).toContainText("01_正面标准站姿.png");
+
+  // Close gallery modal and outputs drawer, then verify dismiss works and reappears on a newer run.
+  await galleryModal.getByTestId("output-gallery-close").click();
+  await expect(galleryModal).not.toBeVisible();
+  await outputsDrawer.locator(".ant-drawer-close").click();
+  await expect(outputsDrawer).not.toBeVisible();
+
+  await completedBanner.getByTestId("comfy-latest-completed-dismiss-btn").click();
+  await expect(completedBanner).toHaveCount(0);
+
+  // Switching away to Settings and back to ComfyUI keeps the dismissed banner hidden.
+  await navItem(page, "设置").click();
+  await navItem(page, "ComfyUI").click();
+  await expect(completedBanner).toHaveCount(0);
+
+  // Newer run completes: banner reappears with updated workflow info.
+  const newerSec = completedAtSec + 3;
+  await page.evaluate((ts: number) => {
+    const s = (window as any).__state;
+    s.runtime.tasks = [
+      {
+        id: "task-digital-human-e2e-2",
+        kind: "comfyui_run",
+        model_id: "digital-human-infinitetalk",
+        state: "completed",
+        progress: 1,
+        message: "已完成",
+        created_at: ts - 15,
+        finished_at: ts,
+        elapsed_seconds: 15,
+      },
+    ];
+    s.comfy_outputs = [
+      {
+        id: "44444444444444444444444444444444",
+        workflow_id: "digital-human-infinitetalk",
+        workflow_name: "口播数字人",
+        filename: "avatar_talk.mp4",
+        extension: "mp4",
+        mime: "video/mp4",
+        kind: "video",
+        size: 512000,
+        created_at: ts,
+        elapsed: 15,
+        task_id: "task-digital-human-e2e-2",
+      },
+      ...s.comfy_outputs,
+    ];
+  }, newerSec);
+  await expect(completedBanner).toBeVisible();
+  await expect(
+    completedBanner.getByTestId("comfy-latest-completed-text"),
+  ).toContainText("口播数字人");
 });

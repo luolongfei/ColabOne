@@ -1407,6 +1407,10 @@ function handleOpenReleasePage(url?: string) {
   scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
 }
 
+.co-update-notes-body > * {
+  flex-shrink: 0;
+}
+
 .co-update-notes-body::-webkit-scrollbar-thumb {
   background: rgba(148, 163, 184, 0.32);
 }

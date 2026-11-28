@@ -1334,6 +1334,7 @@ function entrySubtitle(entry: ColabOneStudioWorkflowEntry): string {
 }
 
 .co-ws-wf-item {
+  flex-shrink: 0;
   display: flex;
   align-items: flex-start;
   gap: 10px;
@@ -1583,6 +1584,7 @@ function entrySubtitle(entry: ColabOneStudioWorkflowEntry): string {
 }
 
 .co-ws-share-card {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;

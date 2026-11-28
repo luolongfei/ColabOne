@@ -87,6 +87,11 @@
   --co-code-selection: rgba(96, 165, 250, 0.3);
   --co-code-scrollbar: rgba(255, 255, 255, 0.24);
   --co-code-scrollbar-hover: rgba(255, 255, 255, 0.48);
+  --co-scrollbar-rail: rgba(15, 23, 42, 0.09);
+  --co-scrollbar-rail-hover: rgba(15, 23, 42, 0.14);
+  --co-scrollbar-thumb: rgba(100, 116, 139, 0.56);
+  --co-scrollbar-thumb-hover: rgba(71, 85, 105, 0.78);
+  --co-scrollbar-thumb-active: rgba(51, 65, 85, 0.9);
   /* ColabOne top-bar brand version badge tokens (Light) */
   --co-version-bg: rgba(15, 23, 42, 0.045);
   --co-version-border: rgba(15, 23, 42, 0.085);
@@ -189,6 +194,11 @@
   --co-code-selection: rgba(96, 165, 250, 0.28);
   --co-code-scrollbar: rgba(255, 255, 255, 0.22);
   --co-code-scrollbar-hover: rgba(255, 255, 255, 0.5);
+  --co-scrollbar-rail: rgba(255, 255, 255, 0.11);
+  --co-scrollbar-rail-hover: rgba(255, 255, 255, 0.16);
+  --co-scrollbar-thumb: rgba(255, 255, 255, 0.36);
+  --co-scrollbar-thumb-hover: rgba(255, 255, 255, 0.52);
+  --co-scrollbar-thumb-active: rgba(255, 255, 255, 0.68);
   /* ColabOne top-bar brand version badge tokens (Dark) */
   --co-version-bg: rgba(255, 255, 255, 0.06);
   --co-version-border: rgba(255, 255, 255, 0.11);

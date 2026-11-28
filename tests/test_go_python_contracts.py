@@ -1934,5 +1934,23 @@ def test_fashion_pose_catalog_python_frontend_contracts():
     )
 
 
+def test_frontend_scoped_css_dark_root_and_scroll_card_invariants():
+    src_dir = ROOT / "frontend" / "src"
+    bad_global_root_re = re.compile(
+        r""":global\(\s*:root\[data-theme=["'][^"']+["']\]\s*\)\s+[^\s{,]+""",
+    )
+    broken_files = []
+    for vue_path in sorted(src_dir.glob("*.vue")):
+        text = vue_path.read_text(encoding="utf-8")
+        if bad_global_root_re.search(text):
+            broken_files.append(vue_path.name)
+    assert broken_files == [], (
+        "Vue <style scoped> drops trailing selectors after :global(:root[data-theme=...]); "
+        f"use `:root[data-theme=\"dark\"] .selector` or CSS tokens instead: {broken_files}"
+    )
 
+    pose_studio = (src_dir / "ColabOneFashionPoseStudio.vue").read_text(encoding="utf-8")
+    assert "min-height: max-content;" in pose_studio
+    assert "scrollbar-width: none;" in pose_studio
+    assert "box-shadow: inset 0 -1px 0 var(--co-border);" in pose_studio
 

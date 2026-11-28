@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   Modal as AModal,
   Select as ASelect,
@@ -8,6 +8,8 @@ import {
   Tag as ATag,
 } from "ant-design-vue";
 import {
+  PhCaretLeft,
+  PhCaretRight,
   PhImage,
   PhMagnifyingGlassPlus,
   PhPlus,
@@ -34,6 +36,13 @@ import {
   type ColabOneFashionPoseShot,
   type ColabOneFashionPoseShotView,
 } from "./colabOneFashionPoseCatalog";
+import {
+  COLABONE_HORIZONTAL_SCROLL_DRAG_THRESHOLD_PX,
+  computeColabOneHorizontalScrollMetrics,
+  computeColabOneStripDragScrollLeft,
+  computeColabOneThumbDragScrollLeft,
+  computeColabOneTrackClickScrollLeft,
+} from "./colabOneHorizontalScroll";
 import { t } from "./i18n";
 
 export interface ColabOneFashionPoseRefItem {
@@ -79,6 +88,456 @@ const isDragging = ref(false);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const previewRefKey = ref<string | null>(null);
 
+// Always-visible horizontal scrollbar & direct drag-to-scroll state for the shot queue strip.
+const queueStripRef = ref<HTMLElement | null>(null);
+const queueScrollbarTrackRef = ref<HTMLElement | null>(null);
+const queueScrollbarRailRef = ref<HTMLElement | null>(null);
+const queueScrollLeft = ref(0);
+const queueScrollWidth = ref(0);
+const queueClientWidth = ref(0);
+const queueTrackWidth = ref(0);
+const isQueueStripDragging = ref(false);
+const isQueueThumbDragging = ref(false);
+
+let queueMetricsRaf: number | null = null;
+let queueActiveTimer: ReturnType<typeof setTimeout> | null = null;
+let suppressClickTimer: ReturnType<typeof setTimeout> | null = null;
+let suppressNextStripClick = false;
+
+let stripDragPointerId: number | null = null;
+let stripDragStartX = 0;
+let stripDragStartScrollLeft = 0;
+let stripDragActivated = false;
+
+let thumbDragPointerId: number | null = null;
+let thumbDragStartX = 0;
+let thumbDragStartScrollLeft = 0;
+let thumbDragMaxOffset = 0;
+let thumbDragMaxScroll = 0;
+
+const queueStripDomId = computed(() => `${props.studioId}-queue`);
+
+const queueScrollMetrics = computed(() =>
+  computeColabOneHorizontalScrollMetrics({
+    scrollLeft: queueScrollLeft.value,
+    scrollWidth: queueScrollWidth.value,
+    clientWidth: queueClientWidth.value,
+    trackWidth: queueTrackWidth.value,
+  }),
+);
+
+const hasQueueOverflow = computed(() => queueScrollMetrics.value.hasOverflow);
+
+const queueThumbStyle = computed(() => ({
+  width: `${queueScrollMetrics.value.thumbWidth}px`,
+  transform: `translate3d(${queueScrollMetrics.value.thumbOffset}px, 0, 0)`,
+}));
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
+
+function clearSuppressStripClick() {
+  suppressNextStripClick = false;
+  if (suppressClickTimer !== null) {
+    clearTimeout(suppressClickTimer);
+    suppressClickTimer = null;
+  }
+}
+
+function armSuppressStripClick() {
+  clearSuppressStripClick();
+  suppressNextStripClick = true;
+  suppressClickTimer = setTimeout(() => {
+    suppressNextStripClick = false;
+    suppressClickTimer = null;
+  }, 80);
+}
+
+function syncQueueScrollMetrics() {
+  const stripEl = queueStripRef.value;
+  if (!stripEl) {
+    queueScrollLeft.value = 0;
+    queueScrollWidth.value = 0;
+    queueClientWidth.value = 0;
+    queueTrackWidth.value = 0;
+    return;
+  }
+  queueScrollLeft.value = stripEl.scrollLeft;
+  queueScrollWidth.value = stripEl.scrollWidth;
+  queueClientWidth.value = stripEl.clientWidth;
+  const railWidth = queueScrollbarRailRef.value?.clientWidth || 0;
+  queueTrackWidth.value = railWidth > 0 ? railWidth : stripEl.clientWidth;
+}
+
+function scheduleQueueMetricsSync() {
+  if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+    syncQueueScrollMetrics();
+    return;
+  }
+  if (queueMetricsRaf !== null) {
+    window.cancelAnimationFrame(queueMetricsRaf);
+  }
+  queueMetricsRaf = window.requestAnimationFrame(() => {
+    queueMetricsRaf = null;
+    syncQueueScrollMetrics();
+  });
+}
+
+function attachStripWindowListeners() {
+  if (typeof window === "undefined") return;
+  window.addEventListener("pointermove", onQueueStripPointerMove);
+  window.addEventListener("pointerup", onQueueStripPointerUp);
+  window.addEventListener("pointercancel", onQueueStripPointerCancel);
+}
+
+function detachStripWindowListeners() {
+  if (typeof window === "undefined") return;
+  window.removeEventListener("pointermove", onQueueStripPointerMove);
+  window.removeEventListener("pointerup", onQueueStripPointerUp);
+  window.removeEventListener("pointercancel", onQueueStripPointerCancel);
+}
+
+function attachThumbWindowListeners() {
+  if (typeof window === "undefined") return;
+  window.addEventListener("pointermove", onQueueScrollbarPointerMove);
+  window.addEventListener("pointerup", onQueueScrollbarPointerUp);
+  window.addEventListener("pointercancel", onQueueScrollbarPointerUp);
+}
+
+function detachThumbWindowListeners() {
+  if (typeof window === "undefined") return;
+  window.removeEventListener("pointermove", onQueueScrollbarPointerMove);
+  window.removeEventListener("pointerup", onQueueScrollbarPointerUp);
+  window.removeEventListener("pointercancel", onQueueScrollbarPointerUp);
+}
+
+function releaseQueueStripDrag(pointerId?: number, suppressClick = false) {
+  const stripEl = queueStripRef.value;
+  const activePointerId = pointerId ?? stripDragPointerId;
+  detachStripWindowListeners();
+  if (stripDragActivated && suppressClick) {
+    armSuppressStripClick();
+  }
+  if (stripEl && activePointerId !== null) {
+    try {
+      if (stripEl.hasPointerCapture?.(activePointerId)) {
+        stripEl.releasePointerCapture(activePointerId);
+      }
+    } catch {
+      // Ignore synthetic or detached pointer capture errors.
+    }
+  }
+  stripDragPointerId = null;
+  stripDragActivated = false;
+  isQueueStripDragging.value = false;
+}
+
+function releaseQueueThumbDrag(pointerId?: number) {
+  const trackEl = queueScrollbarTrackRef.value;
+  const activePointerId = pointerId ?? thumbDragPointerId;
+  detachThumbWindowListeners();
+  if (trackEl && activePointerId !== null) {
+    try {
+      if (trackEl.hasPointerCapture?.(activePointerId)) {
+        trackEl.releasePointerCapture(activePointerId);
+      }
+    } catch {
+      // Ignore synthetic or detached pointer capture errors.
+    }
+  }
+  thumbDragPointerId = null;
+  isQueueThumbDragging.value = false;
+}
+
+function cancelAllQueueDrags() {
+  releaseQueueStripDrag(undefined, false);
+  releaseQueueThumbDrag(undefined);
+  clearSuppressStripClick();
+}
+
+function scrollShotCardIntoView(idx: number) {
+  const stripEl = queueStripRef.value;
+  if (!stripEl) return;
+  const cardEl = stripEl.querySelector<HTMLElement>(
+    `[data-testid="comfy-fashion-shot-${idx}"]`,
+  );
+  if (!cardEl || typeof cardEl.scrollIntoView !== "function") return;
+  cardEl.scrollIntoView({
+    behavior: prefersReducedMotion() ? "auto" : "smooth",
+    inline: "nearest",
+    block: "nearest",
+  });
+}
+
+function onQueueStripPointerDown(ev: PointerEvent) {
+  if (ev.pointerType === "touch") return;
+  if (ev.button !== 0 || stripDragPointerId !== null) return;
+  const stripEl = queueStripRef.value;
+  if (!stripEl) return;
+  syncQueueScrollMetrics();
+  if (!hasQueueOverflow.value) return;
+  const target = ev.target as Element | null;
+  if (target?.closest(".co-pose-mini-btn")) return;
+
+  stripDragPointerId = ev.pointerId;
+  stripDragStartX = ev.clientX;
+  stripDragStartScrollLeft = stripEl.scrollLeft;
+  stripDragActivated = false;
+  attachStripWindowListeners();
+}
+
+function onQueueStripPointerMove(ev: PointerEvent) {
+  if (stripDragPointerId === null || ev.pointerId !== stripDragPointerId) return;
+  const stripEl = queueStripRef.value;
+  if (!stripEl) {
+    releaseQueueStripDrag(ev.pointerId, false);
+    return;
+  }
+  if (ev.pointerType === "mouse" && ev.buttons === 0) {
+    releaseQueueStripDrag(ev.pointerId, stripDragActivated);
+    return;
+  }
+
+  const dx = ev.clientX - stripDragStartX;
+  if (!stripDragActivated) {
+    if (Math.abs(dx) < COLABONE_HORIZONTAL_SCROLL_DRAG_THRESHOLD_PX) return;
+    stripDragActivated = true;
+    isQueueStripDragging.value = true;
+    try {
+      stripEl.setPointerCapture?.(ev.pointerId);
+    } catch {
+      // Ignore environments without pointer capture support.
+    }
+  }
+
+  const maxScroll = Math.max(0, stripEl.scrollWidth - stripEl.clientWidth);
+  stripEl.scrollLeft = computeColabOneStripDragScrollLeft({
+    startScrollLeft: stripDragStartScrollLeft,
+    deltaX: dx,
+    maxScroll,
+  });
+  syncQueueScrollMetrics();
+}
+
+function onQueueStripPointerUp(ev: PointerEvent) {
+  if (stripDragPointerId === null || ev.pointerId !== stripDragPointerId) return;
+  releaseQueueStripDrag(ev.pointerId, true);
+}
+
+function onQueueStripPointerCancel(ev: PointerEvent) {
+  if (stripDragPointerId === null || ev.pointerId !== stripDragPointerId) return;
+  releaseQueueStripDrag(ev.pointerId, false);
+}
+
+function onQueueStripLostPointerCapture() {
+  if (stripDragPointerId !== null) {
+    releaseQueueStripDrag(undefined, true);
+  }
+}
+
+function onQueueStripClickCapture(ev: MouseEvent) {
+  if (!suppressNextStripClick) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  clearSuppressStripClick();
+}
+
+function onQueueScrollbarTrackPointerDown(ev: PointerEvent) {
+  if (ev.pointerType === "mouse" && ev.button !== 0) return;
+  if (thumbDragPointerId !== null) return;
+  const stripEl = queueStripRef.value;
+  const trackEl = queueScrollbarTrackRef.value;
+  const railEl = queueScrollbarRailRef.value;
+  if (!stripEl || !trackEl || !railEl) return;
+
+  syncQueueScrollMetrics();
+  const metrics = queueScrollMetrics.value;
+  if (!metrics.hasOverflow) return;
+
+  ev.preventDefault();
+  const railRect = railEl.getBoundingClientRect();
+  const clickOffsetX = ev.clientX - railRect.left;
+  const target = ev.target as Element | null;
+  const hitThumb =
+    Boolean(target?.closest(".co-pose-queue-scrollbar-thumb")) ||
+    (clickOffsetX >= metrics.thumbOffset &&
+      clickOffsetX <= metrics.thumbOffset + metrics.thumbWidth);
+
+  if (!hitThumb) {
+    stripEl.scrollLeft = computeColabOneTrackClickScrollLeft({
+      clickOffsetX,
+      thumbWidth: metrics.thumbWidth,
+      trackWidth: metrics.trackWidth,
+      maxScroll: metrics.maxScroll,
+    });
+    syncQueueScrollMetrics();
+  }
+
+  thumbDragPointerId = ev.pointerId;
+  thumbDragStartX = ev.clientX;
+  thumbDragStartScrollLeft = stripEl.scrollLeft;
+  thumbDragMaxOffset = queueScrollMetrics.value.maxThumbOffset;
+  thumbDragMaxScroll = queueScrollMetrics.value.maxScroll;
+  isQueueThumbDragging.value = true;
+  attachThumbWindowListeners();
+
+  try {
+    trackEl.setPointerCapture?.(ev.pointerId);
+  } catch {
+    // Ignore environments without pointer capture support.
+  }
+}
+
+function onQueueScrollbarPointerMove(ev: PointerEvent) {
+  if (thumbDragPointerId === null || ev.pointerId !== thumbDragPointerId) return;
+  const stripEl = queueStripRef.value;
+  if (!stripEl) {
+    releaseQueueThumbDrag(ev.pointerId);
+    return;
+  }
+  if (ev.pointerType === "mouse" && ev.buttons === 0) {
+    releaseQueueThumbDrag(ev.pointerId);
+    return;
+  }
+
+  stripEl.scrollLeft = computeColabOneThumbDragScrollLeft({
+    startScrollLeft: thumbDragStartScrollLeft,
+    deltaX: ev.clientX - thumbDragStartX,
+    maxThumbOffset: thumbDragMaxOffset,
+    maxScroll: thumbDragMaxScroll,
+  });
+  syncQueueScrollMetrics();
+}
+
+function onQueueScrollbarPointerUp(ev: PointerEvent) {
+  if (thumbDragPointerId === null || ev.pointerId !== thumbDragPointerId) return;
+  releaseQueueThumbDrag(ev.pointerId);
+}
+
+function onQueueScrollbarLostPointerCapture() {
+  if (thumbDragPointerId !== null) {
+    releaseQueueThumbDrag(undefined);
+  }
+}
+
+function onQueueScrollbarKeydown(ev: KeyboardEvent) {
+  if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+  const stripEl = queueStripRef.value;
+  if (!stripEl) return;
+  syncQueueScrollMetrics();
+  const { hasOverflow, maxScroll } = queueScrollMetrics.value;
+  if (!hasOverflow) return;
+
+  const step = 154;
+  const page = Math.max(step, Math.round(stripEl.clientWidth * 0.8));
+  let nextLeft: number | null = null;
+  if (ev.key === "ArrowLeft") {
+    nextLeft = Math.max(0, stripEl.scrollLeft - step);
+  } else if (ev.key === "ArrowRight") {
+    nextLeft = Math.min(maxScroll, stripEl.scrollLeft + step);
+  } else if (ev.key === "PageUp") {
+    nextLeft = Math.max(0, stripEl.scrollLeft - page);
+  } else if (ev.key === "PageDown") {
+    nextLeft = Math.min(maxScroll, stripEl.scrollLeft + page);
+  } else if (ev.key === "Home") {
+    nextLeft = 0;
+  } else if (ev.key === "End") {
+    nextLeft = maxScroll;
+  }
+  if (nextLeft === null) return;
+  ev.preventDefault();
+  stripEl.scrollLeft = nextLeft;
+  syncQueueScrollMetrics();
+}
+
+watch(
+  queueStripRef,
+  (el, _, onCleanup) => {
+    if (!el) {
+      cancelAllQueueDrags();
+      syncQueueScrollMetrics();
+      return;
+    }
+    syncQueueScrollMetrics();
+    scheduleQueueMetricsSync();
+    if (typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver(() => {
+        syncQueueScrollMetrics();
+      });
+      observer.observe(el);
+      onCleanup(() => observer.disconnect());
+    }
+  },
+  { flush: "post" },
+);
+
+watch(
+  queueScrollbarRailRef,
+  (rail) => {
+    if (rail) {
+      syncQueueScrollMetrics();
+    }
+  },
+  { flush: "post" },
+);
+
+watch(
+  () => props.shots,
+  async (next, prev) => {
+    await nextTick();
+    syncQueueScrollMetrics();
+    scheduleQueueMetricsSync();
+    const appendedAtEnd =
+      Array.isArray(prev) &&
+      next.length === prev.length + 1 &&
+      prev.every((shot, i) => next[i] === shot);
+    if (appendedAtEnd && queueStripRef.value) {
+      const stripEl = queueStripRef.value;
+      const maxScroll = Math.max(0, stripEl.scrollWidth - stripEl.clientWidth);
+      if (maxScroll > 0) {
+        if (typeof stripEl.scrollTo === "function") {
+          stripEl.scrollTo({
+            left: maxScroll,
+            behavior: prefersReducedMotion() ? "auto" : "smooth",
+          });
+        } else {
+          stripEl.scrollLeft = maxScroll;
+        }
+        syncQueueScrollMetrics();
+      }
+    }
+  },
+);
+
+onMounted(() => {
+  syncQueueScrollMetrics();
+  scheduleQueueMetricsSync();
+  if (typeof window !== "undefined") {
+    window.addEventListener("resize", syncQueueScrollMetrics, { passive: true });
+  }
+});
+
+onBeforeUnmount(() => {
+  cancelAllQueueDrags();
+  bindRefPreviewKeydown(false);
+  if (queueMetricsRaf !== null && typeof window !== "undefined") {
+    window.cancelAnimationFrame(queueMetricsRaf);
+    queueMetricsRaf = null;
+  }
+  if (queueActiveTimer !== null) {
+    clearTimeout(queueActiveTimer);
+    queueActiveTimer = null;
+  }
+  if (typeof window !== "undefined") {
+    window.removeEventListener("resize", syncQueueScrollMetrics);
+  }
+});
+
 const poseRefByKey = computed(() => {
   const map = new Map<string, ColabOneFashionPoseRefItem>();
   for (const item of props.poseRefItems) {
@@ -91,15 +550,143 @@ const uploadingRefItems = computed(() =>
   props.poseRefItems.filter((item) => item.uploading),
 );
 
+const previewableRefEntries = computed(() => {
+  const ordered: Array<{ item: ColabOneFashionPoseRefItem; shotIdx: number }> = [];
+  const seen = new Set<string>();
+  props.shots.forEach((shot, shotIdx) => {
+    if (shot.kind !== "reference" || seen.has(shot.slot_key)) return;
+    const item = poseRefByKey.value.get(shot.slot_key);
+    if (!item || !item.previewUrl || item.uploading) return;
+    seen.add(shot.slot_key);
+    ordered.push({ item, shotIdx });
+  });
+  for (const item of props.poseRefItems) {
+    if (seen.has(item.key) || !item.previewUrl || item.uploading) continue;
+    seen.add(item.key);
+    ordered.push({ item, shotIdx: -1 });
+  }
+  return ordered;
+});
+
 const previewEntry = computed(() => {
   if (!previewRefKey.value) return null;
-  const item = poseRefByKey.value.get(previewRefKey.value);
-  if (!item || !item.previewUrl) return null;
-  const shotIdx = props.shots.findIndex(
-    (s) => s.kind === "reference" && s.slot_key === item.key,
+  const navIdx = previewableRefEntries.value.findIndex(
+    (entry) => entry.item.key === previewRefKey.value,
   );
-  return { item, shotIdx };
+  if (navIdx < 0) return null;
+  const current = previewableRefEntries.value[navIdx];
+  return {
+    item: current.item,
+    shotIdx: current.shotIdx,
+    navIdx,
+    total: previewableRefEntries.value.length,
+  };
 });
+
+const canSwitchRefPreview = computed(() => previewableRefEntries.value.length > 1);
+
+let refPreviewTouchStartX = 0;
+let refPreviewTouchStartY = 0;
+let refPreviewTouchTracking = false;
+
+function stepRefPreview(delta: -1 | 1) {
+  const list = previewableRefEntries.value;
+  if (list.length <= 1 || !previewEntry.value) return;
+  const nextIdx = (previewEntry.value.navIdx + delta + list.length) % list.length;
+  previewRefKey.value = list[nextIdx].item.key;
+}
+
+function selectRefPreviewKey(slotKey: string) {
+  if (previewableRefEntries.value.some((entry) => entry.item.key === slotKey)) {
+    previewRefKey.value = slotKey;
+  }
+}
+
+const refPreviewThumbsRef = ref<HTMLElement | null>(null);
+
+function onRefPreviewKeydown(ev: KeyboardEvent) {
+  if (ev.defaultPrevented) return;
+  if (!previewEntry.value || previewableRefEntries.value.length <= 1) return;
+  if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+  const target = ev.target as HTMLElement | null;
+  if (
+    target &&
+    (target.tagName === "INPUT" ||
+      target.tagName === "TEXTAREA" ||
+      target.tagName === "SELECT" ||
+      target.isContentEditable)
+  ) {
+    return;
+  }
+  if (ev.key === "ArrowLeft") {
+    ev.preventDefault();
+    stepRefPreview(-1);
+  } else if (ev.key === "ArrowRight") {
+    ev.preventDefault();
+    stepRefPreview(1);
+  }
+}
+
+function onRefPreviewTouchStart(ev: TouchEvent) {
+  if (previewableRefEntries.value.length <= 1 || ev.touches.length !== 1) {
+    refPreviewTouchTracking = false;
+    return;
+  }
+  const touch = ev.touches[0];
+  refPreviewTouchStartX = touch.clientX;
+  refPreviewTouchStartY = touch.clientY;
+  refPreviewTouchTracking = true;
+}
+
+function onRefPreviewTouchEnd(ev: TouchEvent) {
+  if (!refPreviewTouchTracking || ev.changedTouches.length === 0) return;
+  refPreviewTouchTracking = false;
+  const touch = ev.changedTouches[0];
+  const dx = touch.clientX - refPreviewTouchStartX;
+  const dy = touch.clientY - refPreviewTouchStartY;
+  if (Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+    stepRefPreview(dx < 0 ? 1 : -1);
+  }
+}
+
+function onRefPreviewTouchCancel() {
+  refPreviewTouchTracking = false;
+}
+
+function bindRefPreviewKeydown(bind: boolean) {
+  if (typeof window === "undefined") return;
+  window.removeEventListener("keydown", onRefPreviewKeydown);
+  if (bind) {
+    window.addEventListener("keydown", onRefPreviewKeydown);
+  }
+}
+
+watch(
+  () => Boolean(previewEntry.value),
+  (isOpen) => {
+    bindRefPreviewKeydown(isOpen);
+    if (!isOpen) {
+      refPreviewTouchTracking = false;
+    }
+  },
+);
+
+watch(
+  [refPreviewThumbsRef, () => previewEntry.value?.item.key],
+  async ([container, activeKey]) => {
+    if (!container || !activeKey) return;
+    await nextTick();
+    const activeBtn = container.querySelector<HTMLElement>(
+      ".co-pose-preview-thumb-btn.is-active",
+    );
+    activeBtn?.scrollIntoView?.({
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+      inline: "nearest",
+      block: "nearest",
+    });
+  },
+  { flush: "post" },
+);
 
 watch(previewEntry, (entry) => {
   if (!entry && previewRefKey.value !== null) {
@@ -110,10 +697,24 @@ watch(previewEntry, (entry) => {
 watch(
   () => props.active,
   (isActive) => {
+    if (queueActiveTimer !== null) {
+      clearTimeout(queueActiveTimer);
+      queueActiveTimer = null;
+    }
     if (!isActive) {
       isDragging.value = false;
       previewRefKey.value = null;
+      cancelAllQueueDrags();
       exitEditMode();
+    } else {
+      void nextTick(() => {
+        syncQueueScrollMetrics();
+        scheduleQueueMetricsSync();
+      });
+      queueActiveTimer = setTimeout(() => {
+        queueActiveTimer = null;
+        syncQueueScrollMetrics();
+      }, 320);
     }
   },
 );
@@ -341,6 +942,12 @@ function applyPack(packId: ColabOneFashionPosePackId) {
   if (props.disabled) return;
   exitEditMode();
   emitShots(buildColabOneFashionPackShots(packId));
+  void nextTick(() => {
+    if (queueStripRef.value) {
+      queueStripRef.value.scrollLeft = 0;
+    }
+    syncQueueScrollMetrics();
+  });
 }
 
 function clearAllShots() {
@@ -365,6 +972,7 @@ function selectShotForEdit(idx: number) {
     return;
   }
   editingShotIndex.value = idx;
+  scrollShotCardIntoView(idx);
   const target = props.shots[idx];
   if (!target) return;
   if (target.kind === "text") {
@@ -505,6 +1113,7 @@ function openRefPreview(slotKey: string) {
 }
 
 function closeRefPreview() {
+  refPreviewTouchTracking = false;
   previewRefKey.value = null;
 }
 
@@ -635,117 +1244,182 @@ function applyTextChip(chip: string) {
       >
         {{ t("comfy.fashionPoseQueueEmptyHint") }}
       </div>
-      <div v-else class="co-pose-queue-strip" data-testid="comfy-fashion-pose-queue">
+      <div
+        v-else
+        class="co-pose-queue-scroller"
+        :class="{
+          'is-overflowing': hasQueueOverflow,
+          'is-dragging': isQueueStripDragging || isQueueThumbDragging,
+        }"
+      >
         <div
-          v-for="(shot, idx) in shots"
-          :key="`${shot.kind}-${idx}-${shot.kind === 'preset' ? shot.preset_id : shot.kind === 'reference' ? shot.slot_key : shot.prompt.slice(0, 12)}`"
-          class="co-pose-shot-card"
+          class="co-pose-queue-stage"
           :class="{
-            'is-editing': editingShotIndex === idx,
-            'is-hero': idx === 0,
+            'can-scroll-left': queueScrollMetrics.canScrollLeft,
+            'can-scroll-right': queueScrollMetrics.canScrollRight,
           }"
-          role="button"
-          tabindex="0"
-          :aria-pressed="editingShotIndex === idx"
-          :data-testid="`comfy-fashion-shot-${idx}`"
-          @click="selectShotForEdit(idx)"
-          @keydown.self.enter.prevent="selectShotForEdit(idx)"
-          @keydown.self.space.prevent="selectShotForEdit(idx)"
         >
-          <div class="co-pose-shot-top">
-            <div class="co-pose-shot-meta">
-              <span class="co-pose-shot-num" :class="{ 'is-hero': idx === 0 }">
-                #{{ String(idx + 1).padStart(2, "0") }}
-                <template v-if="idx === 0">{{ t("comfy.fashionPoseHeroShort") }}</template>
-              </span>
-              <span class="co-pose-shot-source" :class="`is-${shot.kind}`">
-                {{ sourceLabel(shot.kind) }}
-              </span>
-              <span
-                v-if="shot.kind === 'reference' && shot.borrow_scene_lighting"
-                class="co-pose-shot-light-tag"
-                :title="t('comfy.fashionPoseBorrowLightingLabel')"
-              >
-                <PhSun :size="11" weight="bold" aria-hidden="true" />
-              </span>
-            </div>
-            <div class="co-pose-shot-actions">
+          <div
+            :id="queueStripDomId"
+            ref="queueStripRef"
+            class="co-pose-queue-strip"
+            :class="{
+              'is-draggable': hasQueueOverflow,
+              'is-dragging': isQueueStripDragging,
+            }"
+            data-testid="comfy-fashion-pose-queue"
+            @scroll.passive="syncQueueScrollMetrics"
+            @pointerdown="onQueueStripPointerDown"
+            @lostpointercapture="onQueueStripLostPointerCapture"
+            @click.capture="onQueueStripClickCapture"
+            @dragstart.prevent
+          >
+            <div
+              v-for="(shot, idx) in shots"
+              :key="`${shot.kind}-${idx}-${shot.kind === 'preset' ? shot.preset_id : shot.kind === 'reference' ? shot.slot_key : shot.prompt.slice(0, 12)}`"
+              class="co-pose-shot-card"
+              :class="{
+                'is-editing': editingShotIndex === idx,
+                'is-hero': idx === 0,
+              }"
+              role="button"
+              tabindex="0"
+              :aria-pressed="editingShotIndex === idx"
+              :data-testid="`comfy-fashion-shot-${idx}`"
+              @click="selectShotForEdit(idx)"
+              @keydown.self.enter.prevent="selectShotForEdit(idx)"
+              @keydown.self.space.prevent="selectShotForEdit(idx)"
+            >
+              <div class="co-pose-shot-top">
+                <div class="co-pose-shot-meta">
+                  <span class="co-pose-shot-num" :class="{ 'is-hero': idx === 0 }">
+                    #{{ String(idx + 1).padStart(2, "0") }}
+                    <template v-if="idx === 0">{{ t("comfy.fashionPoseHeroShort") }}</template>
+                  </span>
+                  <span class="co-pose-shot-source" :class="`is-${shot.kind}`">
+                    {{ sourceLabel(shot.kind) }}
+                  </span>
+                  <span
+                    v-if="shot.kind === 'reference' && shot.borrow_scene_lighting"
+                    class="co-pose-shot-light-tag"
+                    :title="t('comfy.fashionPoseBorrowLightingLabel')"
+                  >
+                    <PhSun :size="11" weight="bold" aria-hidden="true" />
+                  </span>
+                </div>
+                <div class="co-pose-shot-actions">
+                  <button
+                    v-if="idx > 0"
+                    type="button"
+                    class="co-pose-mini-btn"
+                    :disabled="disabled"
+                    :title="t('comfy.fashionPosePromoteTitle')"
+                    @click.stop="promoteShot(idx)"
+                  >
+                    {{ t("comfy.fashionPromoteBtn") }}
+                  </button>
+                  <button
+                    type="button"
+                    class="co-pose-mini-btn is-danger"
+                    :disabled="disabled"
+                    :title="t('comfy.fashionPoseRemoveShotTitle')"
+                    :aria-label="`${t('comfy.fashionPoseRemoveShotTitle')} #${idx + 1}`"
+                    @click.stop="removeShot(idx)"
+                  >
+                    <PhX :size="11" weight="bold" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+
               <button
-                v-if="idx > 0"
                 type="button"
-                class="co-pose-mini-btn"
+                class="co-pose-shot-body"
+                tabindex="-1"
                 :disabled="disabled"
-                :title="t('comfy.fashionPosePromoteTitle')"
-                @click.stop="promoteShot(idx)"
+                @click.stop="selectShotForEdit(idx)"
               >
-                {{ t("comfy.fashionPromoteBtn") }}
-              </button>
-              <button
-                type="button"
-                class="co-pose-mini-btn is-danger"
-                :disabled="disabled"
-                :title="t('comfy.fashionPoseRemoveShotTitle')"
-                :aria-label="`${t('comfy.fashionPoseRemoveShotTitle')} #${idx + 1}`"
-                @click.stop="removeShot(idx)"
-              >
-                <PhX :size="11" weight="bold" aria-hidden="true" />
+                <span v-if="shot.kind === 'preset' && shotSvgSpec(shot)" class="co-pose-shot-visual">
+                  <svg viewBox="0 0 48 56" class="co-pose-svg co-pose-svg-sm" aria-hidden="true">
+                    <rect
+                      v-for="(r, ri) in shotSvgSpec(shot)!.rects || []"
+                      :key="`r-${ri}`"
+                      :x="r.x"
+                      :y="r.y"
+                      :width="r.width"
+                      :height="r.height"
+                      :rx="r.rx || 0"
+                      :stroke-dasharray="r.dashed ? '3 2' : undefined"
+                      :stroke-opacity="r.muted ? 0.35 : 1"
+                    />
+                    <circle
+                      v-for="(c, ci) in shotSvgSpec(shot)!.circles"
+                      :key="`c-${ci}`"
+                      :cx="c.cx"
+                      :cy="c.cy"
+                      :r="c.r"
+                      :stroke-dasharray="c.dashed ? '2.5 2' : undefined"
+                    />
+                    <path
+                      v-for="(p, pi) in shotSvgSpec(shot)!.paths"
+                      :key="`p-${pi}`"
+                      :d="p.d"
+                      :stroke-dasharray="p.dashed ? '2.5 2' : undefined"
+                      :stroke-opacity="p.muted ? 0.45 : 1"
+                    />
+                  </svg>
+                </span>
+                <span v-else-if="shot.kind === 'reference'" class="co-pose-shot-visual is-photo">
+                  <img
+                    v-if="poseRefByKey.get(shot.slot_key)?.previewUrl"
+                    :src="poseRefByKey.get(shot.slot_key)!.previewUrl"
+                    :alt="shotDisplayLabel(shot, idx)"
+                    class="co-pose-shot-photo-img"
+                    draggable="false"
+                  />
+                  <PhImage v-else :size="15" weight="duotone" aria-hidden="true" />
+                </span>
+                <span v-else class="co-pose-shot-visual is-text">
+                  <PhTextT :size="15" weight="bold" aria-hidden="true" />
+                </span>
+
+                <span class="co-pose-shot-copy">
+                  <span class="co-pose-shot-label" :title="shotDisplayLabel(shot, idx)">
+                    {{ shotDisplayLabel(shot, idx) }}
+                  </span>
+                  <span class="co-pose-shot-view">
+                    {{ viewLabel(shotDisplayView(shot)) }}
+                  </span>
+                </span>
               </button>
             </div>
           </div>
+        </div>
 
-          <div class="co-pose-shot-body">
-            <div v-if="shot.kind === 'preset' && shotSvgSpec(shot)" class="co-pose-shot-visual">
-              <svg viewBox="0 0 48 56" class="co-pose-svg co-pose-svg-sm" aria-hidden="true">
-                <rect
-                  v-for="(r, ri) in shotSvgSpec(shot)!.rects || []"
-                  :key="`r-${ri}`"
-                  :x="r.x"
-                  :y="r.y"
-                  :width="r.width"
-                  :height="r.height"
-                  :rx="r.rx || 0"
-                  :stroke-dasharray="r.dashed ? '3 2' : undefined"
-                  :stroke-opacity="r.muted ? 0.35 : 1"
-                />
-                <circle
-                  v-for="(c, ci) in shotSvgSpec(shot)!.circles"
-                  :key="`c-${ci}`"
-                  :cx="c.cx"
-                  :cy="c.cy"
-                  :r="c.r"
-                  :stroke-dasharray="c.dashed ? '2.5 2' : undefined"
-                />
-                <path
-                  v-for="(p, pi) in shotSvgSpec(shot)!.paths"
-                  :key="`p-${pi}`"
-                  :d="p.d"
-                  :stroke-dasharray="p.dashed ? '2.5 2' : undefined"
-                  :stroke-opacity="p.muted ? 0.45 : 1"
-                />
-              </svg>
-            </div>
-            <div v-else-if="shot.kind === 'reference'" class="co-pose-shot-visual is-photo">
-              <img
-                v-if="poseRefByKey.get(shot.slot_key)?.previewUrl"
-                :src="poseRefByKey.get(shot.slot_key)!.previewUrl"
-                :alt="shotDisplayLabel(shot, idx)"
-                class="co-pose-shot-photo-img"
-                draggable="false"
-              />
-              <PhImage v-else :size="15" weight="duotone" aria-hidden="true" />
-            </div>
-            <div v-else class="co-pose-shot-visual is-text">
-              <PhTextT :size="15" weight="bold" aria-hidden="true" />
-            </div>
-
-            <div class="co-pose-shot-copy">
-              <div class="co-pose-shot-label" :title="shotDisplayLabel(shot, idx)">
-                {{ shotDisplayLabel(shot, idx) }}
-              </div>
-              <div class="co-pose-shot-view">
-                {{ viewLabel(shotDisplayView(shot)) }}
-              </div>
-            </div>
+        <div
+          v-if="hasQueueOverflow"
+          ref="queueScrollbarTrackRef"
+          class="co-pose-queue-scrollbar"
+          :class="{ 'is-dragging': isQueueThumbDragging }"
+          role="scrollbar"
+          aria-orientation="horizontal"
+          :aria-label="t('comfy.fashionPoseStudioTitle')"
+          :aria-controls="queueStripDomId"
+          :aria-valuenow="queueScrollMetrics.percent"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          tabindex="0"
+          data-testid="comfy-fashion-pose-scrollbar"
+          @pointerdown="onQueueScrollbarTrackPointerDown"
+          @lostpointercapture="onQueueScrollbarLostPointerCapture"
+          @keydown="onQueueScrollbarKeydown"
+        >
+          <div ref="queueScrollbarRailRef" class="co-pose-queue-scrollbar-rail">
+            <div
+              class="co-pose-queue-scrollbar-thumb"
+              :class="{ 'is-dragging': isQueueThumbDragging }"
+              :style="queueThumbStyle"
+              data-testid="comfy-fashion-pose-scrollbar-thumb"
+            />
           </div>
         </div>
       </div>
@@ -1191,7 +1865,11 @@ function applyTextChip(chip: string) {
       :title="t('comfy.fashionPoseRefPreviewTitle')"
       @cancel="closeRefPreview"
     >
-      <div v-if="previewEntry" class="co-pose-preview-modal">
+      <div
+        v-if="previewEntry"
+        class="co-pose-preview-modal"
+        data-testid="pose-ref-preview-modal"
+      >
         <div class="co-pose-preview-meta">
           <ATag v-if="previewEntry.shotIdx >= 0" color="blue" :bordered="false">
             #{{ String(previewEntry.shotIdx + 1).padStart(2, "0") }}
@@ -1199,13 +1877,85 @@ function applyTextChip(chip: string) {
           <span class="co-pose-preview-filename" :title="previewEntry.item.filename">
             {{ previewEntry.item.filename }}
           </span>
+          <span
+            v-if="canSwitchRefPreview"
+            class="co-pose-preview-counter"
+            data-testid="pose-ref-preview-counter"
+          >
+            {{
+              t("outputGallery.counter", {
+                current: previewEntry.navIdx + 1,
+                total: previewEntry.total,
+              })
+            }}
+          </span>
         </div>
-        <div class="co-pose-preview-stage">
+        <div
+          class="co-pose-preview-stage"
+          :class="{ 'has-nav': canSwitchRefPreview }"
+          @touchstart.passive="onRefPreviewTouchStart"
+          @touchend.passive="onRefPreviewTouchEnd"
+          @touchcancel.passive="onRefPreviewTouchCancel"
+        >
+          <button
+            v-if="canSwitchRefPreview"
+            type="button"
+            class="co-pose-preview-nav is-prev"
+            :title="t('outputGallery.prevItem')"
+            :aria-label="t('outputGallery.prevItem')"
+            data-testid="pose-ref-preview-prev"
+            @click="stepRefPreview(-1)"
+          >
+            <PhCaretLeft :size="20" weight="bold" aria-hidden="true" />
+          </button>
           <img
             :src="previewEntry.item.previewUrl"
             :alt="previewEntry.item.filename"
+            draggable="false"
             class="co-pose-preview-full-img"
+            data-testid="pose-ref-preview-img"
           />
+          <button
+            v-if="canSwitchRefPreview"
+            type="button"
+            class="co-pose-preview-nav is-next"
+            :title="t('outputGallery.nextItem')"
+            :aria-label="t('outputGallery.nextItem')"
+            data-testid="pose-ref-preview-next"
+            @click="stepRefPreview(1)"
+          >
+            <PhCaretRight :size="20" weight="bold" aria-hidden="true" />
+          </button>
+        </div>
+        <div
+          v-if="canSwitchRefPreview"
+          ref="refPreviewThumbsRef"
+          class="co-pose-preview-thumbs"
+          :aria-label="t('comfy.fashionPoseRefPreviewTitle')"
+          data-testid="pose-ref-preview-thumbs"
+        >
+          <button
+            v-for="(entry, tIdx) in previewableRefEntries"
+            :key="entry.item.key"
+            type="button"
+            class="co-pose-preview-thumb-btn"
+            :class="{ 'is-active': entry.item.key === previewEntry.item.key }"
+            :aria-label="`#${entry.shotIdx >= 0 ? entry.shotIdx + 1 : tIdx + 1}: ${entry.item.filename}`"
+            :aria-current="entry.item.key === previewEntry.item.key ? 'true' : undefined"
+            :title="entry.item.filename"
+            :data-testid="`pose-ref-preview-thumb-${entry.item.key}`"
+            @click="selectRefPreviewKey(entry.item.key)"
+          >
+            <img
+              :src="entry.item.previewUrl"
+              :alt="entry.item.filename"
+              draggable="false"
+              class="co-pose-preview-thumb-img"
+            />
+            <span class="co-pose-preview-thumb-num">
+              #{{ String(entry.shotIdx >= 0 ? entry.shotIdx + 1 : tIdx + 1).padStart(2, "0") }}
+            </span>
+          </button>
         </div>
       </div>
     </AModal>
@@ -1329,6 +2079,9 @@ function applyTextChip(chip: string) {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .co-pose-queue-empty {
@@ -1341,16 +2094,149 @@ function applyTextChip(chip: string) {
   text-align: center;
 }
 
+.co-pose-queue-scroller {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.co-pose-queue-stage {
+  position: relative;
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.co-pose-queue-stage::before,
+.co-pose-queue-stage::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 18px;
+  pointer-events: none;
+  z-index: 2;
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+
+.co-pose-queue-stage::before {
+  left: 0;
+  background: linear-gradient(90deg, var(--co-subtle) 0%, transparent 100%);
+}
+
+.co-pose-queue-stage::after {
+  right: 0;
+  background: linear-gradient(270deg, var(--co-subtle) 0%, transparent 100%);
+}
+
+.co-pose-queue-stage.can-scroll-left::before,
+.co-pose-queue-stage.can-scroll-right::after {
+  opacity: 1;
+}
+
 .co-pose-queue-strip {
   display: flex;
   align-items: stretch;
   gap: 8px;
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
   overflow-x: auto;
-  padding-bottom: 4px;
+  overflow-y: hidden;
+  padding: 2px;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.co-pose-queue-strip::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .co-pose-queue-strip.is-draggable,
+  .co-pose-queue-strip.is-draggable .co-pose-shot-card,
+  .co-pose-queue-strip.is-draggable .co-pose-shot-body {
+    cursor: grab;
+  }
+
+  .co-pose-queue-strip.is-dragging,
+  .co-pose-queue-strip.is-dragging .co-pose-shot-card,
+  .co-pose-queue-strip.is-dragging .co-pose-shot-body {
+    cursor: grabbing;
+  }
+}
+
+.co-pose-queue-scrollbar {
+  position: relative;
+  width: 100%;
+  padding: 5px 0 2px;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  outline: none;
+}
+
+.co-pose-queue-scrollbar-rail {
+  position: relative;
+  width: 100%;
+  height: 8px;
+  border-radius: 9999px;
+  background: var(--co-scrollbar-rail, rgba(15, 23, 42, 0.09));
+  overflow: hidden;
+  transition:
+    background-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.co-pose-queue-scrollbar:hover .co-pose-queue-scrollbar-rail,
+.co-pose-queue-scrollbar.is-dragging .co-pose-queue-scrollbar-rail {
+  background: var(--co-scrollbar-rail-hover, rgba(15, 23, 42, 0.14));
+}
+
+.co-pose-queue-scrollbar:focus-visible .co-pose-queue-scrollbar-rail {
+  box-shadow: 0 0 0 2px var(--co-focus-ring);
+}
+
+.co-pose-queue-scrollbar-thumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  border-radius: 9999px;
+  background: var(--co-scrollbar-thumb, rgba(100, 116, 139, 0.56));
+  cursor: grab;
+  will-change: transform;
+  transition: background-color 140ms ease;
+}
+
+.co-pose-queue-scrollbar:hover .co-pose-queue-scrollbar-thumb {
+  background: var(--co-scrollbar-thumb-hover, rgba(71, 85, 105, 0.78));
+}
+
+.co-pose-queue-scrollbar-thumb.is-dragging,
+.co-pose-queue-scrollbar.is-dragging .co-pose-queue-scrollbar-thumb {
+  cursor: grabbing;
+  background: var(--co-scrollbar-thumb-active, rgba(51, 65, 85, 0.9));
 }
 
 .co-pose-shot-card {
   width: 146px;
+  min-height: max-content;
+  box-sizing: border-box;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -1361,6 +2247,9 @@ function applyTextChip(chip: string) {
   border: 1px solid var(--co-border);
   background: var(--co-surface);
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
   transition:
     border-color 150ms ease,
     box-shadow 150ms ease,
@@ -1382,6 +2271,7 @@ function applyTextChip(chip: string) {
   align-items: center;
   justify-content: space-between;
   gap: 4px;
+  flex-shrink: 0;
 }
 
 .co-pose-shot-meta {
@@ -1457,7 +2347,23 @@ function applyTextChip(chip: string) {
   display: flex;
   align-items: center;
   gap: 7px;
+  flex-shrink: 0;
+  width: 100%;
   min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  appearance: none;
+  outline: none;
+}
+
+.co-pose-shot-body:disabled {
+  cursor: not-allowed;
 }
 
 .co-pose-shot-visual {
@@ -1472,6 +2378,10 @@ function applyTextChip(chip: string) {
   justify-content: center;
   flex-shrink: 0;
   overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
 }
 
 .co-pose-shot-visual.is-text {
@@ -1483,6 +2393,9 @@ function applyTextChip(chip: string) {
   height: 100%;
   object-fit: cover;
   display: block;
+  pointer-events: none;
+  -webkit-user-drag: none;
+  -webkit-touch-callout: none;
 }
 
 .co-pose-shot-copy {
@@ -1490,11 +2403,15 @@ function applyTextChip(chip: string) {
   flex-direction: column;
   gap: 1px;
   min-width: 0;
+  flex: 1;
+  overflow: hidden;
 }
 
 .co-pose-shot-label {
+  display: block;
   font-size: 12px;
   font-weight: 500;
+  line-height: 1.35;
   color: var(--co-text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1502,8 +2419,13 @@ function applyTextChip(chip: string) {
 }
 
 .co-pose-shot-view {
+  display: block;
   font-size: 11px;
+  line-height: 1.3;
   color: var(--co-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .co-pose-mode-banner {
@@ -1546,7 +2468,15 @@ function applyTextChip(chip: string) {
   display: flex;
   align-items: center;
   gap: 4px;
-  border-bottom: 1px solid var(--co-border);
+  box-shadow: inset 0 -1px 0 var(--co-border);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.co-pose-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .co-pose-tab {
@@ -1561,7 +2491,9 @@ function applyTextChip(chip: string) {
   border-bottom: 2px solid transparent;
   background: transparent;
   cursor: pointer;
-  margin-bottom: -1px;
+  margin-bottom: 0;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition:
     color 140ms ease,
     border-color 140ms ease;
@@ -1634,6 +2566,8 @@ function applyTextChip(chip: string) {
 .co-pose-preset-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-content: start;
+  grid-auto-rows: max-content;
   gap: 8px;
   max-height: 256px;
   overflow-y: auto;
@@ -1658,6 +2592,9 @@ function applyTextChip(chip: string) {
   flex-direction: column;
   align-items: center;
   gap: 5px;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
   padding: 9px 6px 8px;
   border-radius: var(--co-radius, 10px);
   border: 1px solid var(--co-border);
@@ -1705,6 +2642,7 @@ function applyTextChip(chip: string) {
   stroke-linecap: round;
   stroke-linejoin: round;
   display: block;
+  flex-shrink: 0;
 }
 
 .co-pose-svg-sm {
@@ -2112,6 +3050,7 @@ function applyTextChip(chip: string) {
 .co-pose-preview-meta {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
 }
@@ -2122,23 +3061,218 @@ function applyTextChip(chip: string) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 120px;
+}
+
+.co-pose-preview-counter {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  color: var(--co-secondary-text);
+  background: var(--co-subtle);
+  border: 1px solid var(--co-border);
 }
 
 .co-pose-preview-stage {
+  position: relative;
+  min-height: 220px;
   max-height: 70vh;
-  overflow: auto;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
   background: var(--co-subtle);
+  border: 1px solid var(--co-border);
   border-radius: 10px;
   padding: 12px;
+  touch-action: pan-y;
+}
+
+.co-pose-preview-stage.has-nav {
+  padding-left: 52px;
+  padding-right: 52px;
 }
 
 .co-pose-preview-full-img {
   max-width: 100%;
-  max-height: 66vh;
+  max-height: 62vh;
   object-fit: contain;
   border-radius: 6px;
+  display: block;
+  user-select: none;
+}
+
+.co-pose-preview-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 36px;
+  height: 36px;
+  border-radius: 9999px;
+  border: 1px solid var(--co-border);
+  background: color-mix(in srgb, var(--co-surface) 92%, transparent);
+  color: var(--co-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 2;
+  backdrop-filter: blur(6px);
+  box-shadow: 0 2px 8px color-mix(in srgb, #000000 18%, transparent);
+  transition:
+    color 140ms ease,
+    border-color 140ms ease,
+    background-color 140ms ease;
+}
+
+.co-pose-preview-nav.is-prev {
+  left: 10px;
+}
+
+.co-pose-preview-nav.is-next {
+  right: 10px;
+}
+
+.co-pose-preview-nav:hover,
+.co-pose-preview-nav:focus-visible {
+  color: var(--co-accent);
+  border-color: var(--co-accent);
+  background: var(--co-surface);
+  outline: none;
+}
+
+.co-pose-preview-nav:focus-visible {
+  box-shadow: 0 0 0 2px var(--co-focus-ring);
+}
+
+.co-pose-preview-thumbs {
+  display: flex;
+  align-items: center;
+  justify-content: safe center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  padding: 2px 2px 4px;
+}
+
+.co-pose-preview-thumb-btn {
+  position: relative;
+  flex: 0 0 auto;
+  width: 50px;
+  height: 50px;
+  padding: 0;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 2px solid var(--co-border);
+  background: var(--co-track);
+  cursor: pointer;
+  opacity: 0.72;
+  transition:
+    opacity 140ms ease,
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.co-pose-preview-thumb-btn:hover,
+.co-pose-preview-thumb-btn:focus-visible {
+  opacity: 1;
+  border-color: var(--co-accent);
+  outline: none;
+}
+
+.co-pose-preview-thumb-btn.is-active {
+  opacity: 1;
+  border-color: var(--co-accent);
+  box-shadow: 0 0 0 2px var(--co-focus-ring);
+}
+
+.co-pose-preview-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.co-pose-preview-thumb-num {
+  position: absolute;
+  left: 2px;
+  bottom: 2px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #ffffff;
+  background: color-mix(in srgb, #000000 66%, transparent);
+}
+
+@media (max-width: 520px) {
+  .co-pose-preview-stage.has-nav {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+
+  .co-pose-preview-nav {
+    width: 38px;
+    height: 38px;
+    background: color-mix(in srgb, var(--co-surface) 84%, transparent);
+  }
+}
+
+@container (max-width: 380px) {
+  .co-pose-mode-banner {
+    flex-wrap: wrap;
+  }
+
+  .co-pose-tab {
+    padding: 7px 8px;
+    font-size: 12px;
+  }
+
+  .co-pose-ref-controls {
+    flex-wrap: wrap;
+  }
+
+  .co-pose-text-composer {
+    flex-direction: column;
+  }
+
+  .co-pose-text-side {
+    width: 100%;
+    flex-direction: row;
+  }
+
+  .co-pose-text-view-select {
+    width: 112px;
+    flex-shrink: 0;
+  }
+}
+
+@media (pointer: coarse) {
+  .co-pose-queue-scrollbar {
+    padding: 7px 0 4px;
+  }
+
+  .co-pose-queue-scrollbar-rail {
+    height: 9px;
+  }
+
+  .co-pose-shot-card {
+    gap: 8px;
+  }
+
+  .co-pose-mini-btn {
+    min-width: 22px;
+    min-height: 20px;
+    padding: 3px 5px;
+  }
 }
 </style>

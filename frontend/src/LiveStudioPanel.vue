@@ -5719,6 +5719,7 @@ onUnmounted(() => {
 }
 
 .co-live-product-item {
+  flex-shrink: 0;
   padding: 10px 11px;
   border-radius: var(--co-radius);
   border: 1px solid var(--co-border-secondary);

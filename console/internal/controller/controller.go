@@ -95,6 +95,7 @@ type ColabOneController struct {
 	remoteWorkflowVersions  map[string]float64
 	taskActivity            map[string]taskActivitySig
 	taskLogCursor           map[string]int64
+	autoReleaseTasks        map[string]autoReleaseTaskSnapshot
 	lastAuth                float64
 	lastConfig              float64
 	lastHeartbeat           float64
@@ -302,6 +303,7 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 		remoteWorkflowVersions: make(map[string]float64),
 		taskActivity:           make(map[string]taskActivitySig),
 		taskLogCursor:          make(map[string]int64),
+		autoReleaseTasks:       make(map[string]autoReleaseTaskSnapshot),
 		expectedServiceRev:     bundler.ServiceRevision(),
 		upgradeAttempted:       make(map[string]bool),
 		stop:                   NewColabOneEvent(),
@@ -725,7 +727,7 @@ func (c *ColabOneController) saveActiveToCacheWithSessionsLocked(sessions map[st
 		tcCopy[k] = v
 	}
 	entry.TaskLogCursor = tcCopy
-	if rtState == "ready" || len(c.taskActivity) > 0 {
+	if rtState == "ready" || rtState == "releasing" || len(c.taskActivity) > 0 {
 		entry.TaskActivitySeeded = true
 	}
 }
@@ -808,7 +810,7 @@ func (c *ColabOneController) activateCachedWithSessionsLocked(endpoint string, s
 					}
 					tcCopy[tid] = cursor
 				}
-				if len(taCopy) > 0 || asString(entry.Runtime["state"]) == "ready" {
+				if len(taCopy) > 0 || asString(entry.Runtime["state"]) == "ready" || asString(entry.Runtime["state"]) == "releasing" {
 					entry.TaskActivitySeeded = true
 				}
 			}
@@ -1441,6 +1443,7 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 	clear(c.upgradeAttempted)
 	clear(c.taskActivity)
 	clear(c.taskLogCursor)
+	clear(c.autoReleaseTasks)
 	clear(c.notifiedTasks)
 	clear(c.lastAuthNotifyAt)
 	c.pendingNotifications = nil
@@ -1629,6 +1632,14 @@ func (c *ColabOneController) updateWithSessionsLocked(values map[string]any, ses
 		if outputsForNotify == nil {
 			outputsForNotify = prevOutputsForNotify
 		}
+		workflowsForNotify := asMapSlice(values["workflows"])
+		if len(workflowsForNotify) == 0 {
+			workflowsForNotify = asMapSlice(c.data["workflows"])
+		}
+
+		_, hasTasksKey := rt["tasks"]
+		syntheticDisconnect := newState == "disconnected" && !hasTasksKey
+		c.captureAutoReleaseTaskSnapshotLocked(newEP, rt, syntheticDisconnect)
 
 		tasks := asMapSlice(rt["tasks"])
 		activeTaskIDs := make(map[string]bool, len(tasks))
@@ -1673,11 +1684,11 @@ func (c *ColabOneController) updateWithSessionsLocked(values map[string]any, ses
 			c.taskActivity[tid] = sig
 
 			wasPreviouslyActive := exists && prevSig.State != "completed" && prevSig.State != "failed" && prevSig.State != "cancelled"
-			fastFinishOnLiveRT := !exists && sameEndpoint && prevState == "ready"
+			fastFinishOnLiveRT := !exists && sameEndpoint && (prevState == "ready" || prevState == "releasing")
 			if (tState == "completed" || tState == "failed") && (wasPreviouslyActive || fastFinishOnLiveRT) {
 				notifyKey := newEP + ":" + tid + ":" + tState
 				if !c.notifiedTasks[notifyKey] {
-					if pn, ok := c.buildTaskNotificationLocked(newEP, task, tKind, tState, tMsg, asString(task["error"]), serverTime, outputsForNotify, prevOutputsForNotify, notifLocale); ok {
+					if pn, ok := c.buildTaskNotificationLocked(newEP, task, tKind, tState, tMsg, asString(task["error"]), serverTime, outputsForNotify, prevOutputsForNotify, workflowsForNotify, notifLocale); ok {
 						c.notifiedTasks[notifyKey] = true
 						c.pendingNotifications = append(c.pendingNotifications, pn)
 					}
@@ -1728,18 +1739,20 @@ func (c *ColabOneController) updateWithSessionsLocked(values map[string]any, ses
 			)
 		}
 
-		nextCursors := make(map[string]int64, len(activeTaskIDs))
-		nextActivity := make(map[string]taskActivitySig, len(activeTaskIDs))
-		for tid := range activeTaskIDs {
-			nextCursors[tid] = c.taskLogCursor[tid]
-			if sig, ok := c.taskActivity[tid]; ok {
-				nextActivity[tid] = sig
+		if !syntheticDisconnect {
+			nextCursors := make(map[string]int64, len(activeTaskIDs))
+			nextActivity := make(map[string]taskActivitySig, len(activeTaskIDs))
+			for tid := range activeTaskIDs {
+				nextCursors[tid] = c.taskLogCursor[tid]
+				if sig, ok := c.taskActivity[tid]; ok {
+					nextActivity[tid] = sig
+				}
 			}
-		}
-		c.taskLogCursor = nextCursors
-		c.taskActivity = nextActivity
-		if newEP != "" {
-			c.pruneNotifiedTasksForEndpointLocked(newEP, activeTaskIDs)
+			c.taskLogCursor = nextCursors
+			c.taskActivity = nextActivity
+			if newEP != "" {
+				c.pruneNotifiedTasksForEndpointLocked(newEP, activeTaskIDs)
+			}
 		}
 	}
 
@@ -2776,7 +2789,8 @@ func (c *ColabOneController) refreshRemote(ctx context.Context, endpoint string,
 		}, curSessions, activeEP)
 	}
 	c.mu.Unlock()
-	if curStillOwned && asString(rt["state"]) == "ready" {
+	rtState := asString(rt["state"])
+	if curStillOwned && (rtState == "ready" || rtState == "releasing") {
 		c.recordSyncedRemoteOutputs(rt, comfyOutputs)
 	}
 	c.flushActivityLogs(pendingLogs)
@@ -2784,7 +2798,13 @@ func (c *ColabOneController) refreshRemote(ctx context.Context, endpoint string,
 }
 
 func (c *ColabOneController) pruneNotifiedTasksForEndpointLocked(ep string, activeTaskIDs map[string]bool) {
-	if ep == "" || len(c.notifiedTasks) == 0 {
+	if ep == "" {
+		return
+	}
+	if activeTaskIDs == nil {
+		delete(c.autoReleaseTasks, ep)
+	}
+	if len(c.notifiedTasks) == 0 {
 		return
 	}
 	prefix := ep + ":"
@@ -2836,6 +2856,9 @@ func (c *ColabOneController) processSecondaryRuntimeNotificationsLocked(
 
 	idle := asMap(nextRT["idle"])
 	serverTime, _ := asFloat(idle["server_time"])
+	_, hasTasksKey := nextRT["tasks"]
+	syntheticDisconnect := newState == "disconnected" && !hasTasksKey
+	c.captureAutoReleaseTaskSnapshotLocked(ep, nextRT, syntheticDisconnect)
 	tasks := asMapSlice(nextRT["tasks"])
 	seeded := entry.TaskActivitySeeded
 	activeTaskIDs := make(map[string]bool, len(tasks))
@@ -2880,32 +2903,34 @@ func (c *ColabOneController) processSecondaryRuntimeNotificationsLocked(
 			continue
 		}
 		wasPreviouslyActive := exists && prevSig.State != "completed" && prevSig.State != "failed" && prevSig.State != "cancelled"
-		fastFinishOnLiveRT := !exists && prevState == "ready"
+		fastFinishOnLiveRT := !exists && (prevState == "ready" || prevState == "releasing")
 		if (tState == "completed" || tState == "failed") && (wasPreviouslyActive || fastFinishOnLiveRT) {
 			notifyKey := ep + ":" + tid + ":" + tState
 			if !c.notifiedTasks[notifyKey] {
-				if pn, ok := c.buildTaskNotificationLocked(ep, task, tKind, tState, tMsg, asString(task["error"]), serverTime, outputs, prevOutputs, notifLocale); ok {
+				if pn, ok := c.buildTaskNotificationLocked(ep, task, tKind, tState, tMsg, asString(task["error"]), serverTime, outputs, prevOutputs, entry.Workflows, notifLocale); ok {
 					c.notifiedTasks[notifyKey] = true
 					c.pendingNotifications = append(c.pendingNotifications, pn)
 				}
 			}
 		}
 	}
-	if newState == "ready" || len(tasks) > 0 {
+	if newState == "ready" || newState == "releasing" || len(tasks) > 0 {
 		entry.TaskActivitySeeded = true
 	}
 
-	nextCursors := make(map[string]int64, len(activeTaskIDs))
-	nextActivity := make(map[string]taskActivitySig, len(activeTaskIDs))
-	for tid := range activeTaskIDs {
-		nextCursors[tid] = entry.TaskLogCursor[tid]
-		if sig, ok := entry.TaskActivity[tid]; ok {
-			nextActivity[tid] = sig
+	if !syntheticDisconnect {
+		nextCursors := make(map[string]int64, len(activeTaskIDs))
+		nextActivity := make(map[string]taskActivitySig, len(activeTaskIDs))
+		for tid := range activeTaskIDs {
+			nextCursors[tid] = entry.TaskLogCursor[tid]
+			if sig, ok := entry.TaskActivity[tid]; ok {
+				nextActivity[tid] = sig
+			}
 		}
+		entry.TaskLogCursor = nextCursors
+		entry.TaskActivity = nextActivity
+		c.pruneNotifiedTasksForEndpointLocked(ep, activeTaskIDs)
 	}
-	entry.TaskLogCursor = nextCursors
-	entry.TaskActivity = nextActivity
-	c.pruneNotifiedTasksForEndpointLocked(ep, activeTaskIDs)
 }
 
 func isStartCancellationOrCloseError(err error) bool {
@@ -4007,6 +4032,7 @@ func (c *ColabOneController) releaseEndpoint(ctx context.Context, force bool, sk
 		c.remoteWorkflowVersions = make(map[string]float64)
 		c.taskActivity = make(map[string]taskActivitySig)
 		c.taskLogCursor = make(map[string]int64)
+		clear(c.autoReleaseTasks)
 		clear(c.notifiedTasks)
 		pendingLogs := c.updateLocked(map[string]any{
 			"runtime":       map[string]any{"state": "stopped"},
