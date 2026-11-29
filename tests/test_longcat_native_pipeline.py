@@ -8004,6 +8004,101 @@ def test_avatar_engines_shared_wheels_and_worker_env(tmp_path, monkeypatch):
     _ = ae_mod
 
 
+def test_longcat_optional_onnxruntime_vsr_pins_dynamic_timeout_and_weight_reclamation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify onnxruntime-gpu is optional, SeedVR2/FlashVSR pin huggingface_hub/transformers,
+    non_distill_cfg timeout scales dynamically beyond 7200s, and unused VSR/avatar weights reclaim cleanly."""
+    import shutil
+    import types
+    from server import avatar_engines as ae_mod
+    from server.avatar_engines import ColabOneAvatarEngineManager
+
+    # 1. onnxruntime-gpu is optional (not blocking core LongCat venv install).
+    assert not any(p.startswith("onnxruntime") for p in ae_mod._LONGCAT16_CORE_PACKAGES)
+    assert any(p.startswith("onnxruntime-gpu") for p in ae_mod._LONGCAT16_OPTIONAL_PACKAGES)
+
+    # 2. VSR extra packages pin upper bounds against Colab's transformers 5.x / huggingface_hub 1.x.
+    assert any("huggingface_hub" in p and "<1" in p for p in ae_mod._SEEDVR2_EXTRA_PACKAGES)
+    assert any("transformers" in p and "<5" in p for p in ae_mod._SEEDVR2_EXTRA_PACKAGES)
+    assert any("huggingface_hub" in p and "<1" in p for p in ae_mod._FLASHVSR_EXTRA_PACKAGES)
+
+    # 3. Dynamic timeout scales well above 7200s for 4-segment non_distill_cfg (50 steps/seg).
+    captured_timeouts: list[int] = []
+
+    def _fake_streaming(cmd, task, *, work_dir, log_path, env, progress_range, timeout, inactivity_timeout, stage_label):
+        captured_timeouts.append(int(timeout))
+        # Write expected manifest so run_longcat16 returns cleanly.
+        cfg_idx = cmd.index("--config") + 1
+        cfg = json.loads(Path(cmd[cfg_idx]).read_text(encoding="utf-8"))
+        manifest = Path(cfg["output_manifest_path"])
+        out_vid = Path(cfg["output_video_path"])
+        out_vid.write_bytes(b"fake-ffv1")
+        manifest.write_text(
+            json.dumps({"output_video_path": str(out_vid), "frame_count": 300, "elapsed_sec": 12.0}),
+            encoding="utf-8",
+        )
+        return 0
+
+    mgr = ColabOneAvatarEngineManager(tmp_path / "remote")
+    monkeypatch.setattr(mgr, "_run_streaming_worker", _fake_streaming)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    fake_py = tmp_path / "venv" / "bin" / "python"
+    fake_py.parent.mkdir(parents=True, exist_ok=True)
+    fake_py.write_text("", encoding="utf-8")
+    runtime_paths = {
+        "python": fake_py,
+        "repo_dir": tmp_path / "repo",
+        "weights_dir": tmp_path / "w_avatar",
+        "base_weights_dir": tmp_path / "w_base",
+        "compile_cache_dir": tmp_path / "compile_cache",
+    }
+    mgr.run_longcat16(
+        ColabOneTask("comfyui_run", "timeout-scale"),
+        config={
+            "exact_frames": 300,
+            "sampling_mode": "non_distill_cfg",
+            "num_inference_steps": 50,
+            "output_video_path": str(work_dir / "stage2.mkv"),
+            "output_manifest_path": str(work_dir / "manifest.json"),
+        },
+        runtime_paths=runtime_paths,
+        work_dir=work_dir,
+    )
+    assert len(captured_timeouts) == 1
+    assert captured_timeouts[0] > 20000, f"expected dynamic timeout > 20000s, got {captured_timeouts[0]}"
+
+    # 4. reclaim_unused_weights evicts unused VSR weights + sibling SeedVR2 DiT while keeping requested weights.
+    wdir = mgr.weights_dir
+    (wdir / "longcat16_avatar").mkdir(parents=True, exist_ok=True)
+    (wdir / "longcat16_avatar" / "dit.bin").write_bytes(b"A" * 4096)
+    (wdir / "flashvsr_plus").mkdir(parents=True, exist_ok=True)
+    (wdir / "flashvsr_plus" / "model.bin").write_bytes(b"F" * 4096)
+    (wdir / "seedvr2").mkdir(parents=True, exist_ok=True)
+    (wdir / "seedvr2" / "seedvr2_ema_7b_fp16.safetensors").write_bytes(b"S" * 4096)
+    (wdir / "seedvr2" / "seedvr2_ema_7b_sharp_fp16.safetensors").write_bytes(b"H" * 4096)
+
+    calls = {"n": 0}
+
+    def _low_disk(_path):
+        calls["n"] += 1
+        free = 1 * 1024**3 if calls["n"] <= 3 else 100 * 1024**3
+        return types.SimpleNamespace(total=200 * 1024**3, used=200 * 1024**3 - free, free=free)
+
+    monkeypatch.setattr(shutil, "disk_usage", _low_disk)
+    reclaimed = mgr.reclaim_unused_weights(
+        required_free_bytes=50 * 1024**3,
+        keep_longcat=True,
+        keep_upscale_mode="seedvr2_7b_sharp",
+    )
+    assert reclaimed > 0
+    assert (wdir / "longcat16_avatar" / "dit.bin").exists()
+    assert (wdir / "seedvr2" / "seedvr2_ema_7b_sharp_fp16.safetensors").exists()
+    assert not (wdir / "seedvr2" / "seedvr2_ema_7b_fp16.safetensors").exists()
+    assert not (wdir / "flashvsr_plus").exists()
+
+
 
 
 

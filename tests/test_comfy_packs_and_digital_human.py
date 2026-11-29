@@ -6954,6 +6954,162 @@ def test_digital_human_runner_propagates_task_id_on_real_store_and_omits_on_lega
         runtime.comfy.state = "stopped"
 
 
+def test_sageattention_restores_task_message_and_infinitetalk_concat_sets_bt709(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify ensure_sageattention_wheels_shared restores task.message after build failure,
+    and InfiniteTalk Stage 4 concat preserves BT.709 color metadata."""
+    from server import comfy_packs
+    from server.digital_human import ColabOneDigitalHumanRunner
+    import types
+
+    # 1. SageAttention restores task.message after a failed build instead of leaving stale build copy.
+    task = ColabOneTask("comfyui_run", "sage-restore")
+    task.message = "正在准备渲染环境"
+
+    def _boom_cmd(cmd, task, log_path, env=None, stopping=None):
+        if "wheel" in cmd:
+            raise RuntimeError("simulated nvcc failure")
+
+    fake_caps = {
+        "gpu_name": "NVIDIA A100-SXM4-80GB",
+        "vram_mib": 81920,
+        "cc_major": 8,
+        "cc_minor": 0,
+        "torch_version": "2.8.0+cu128",
+        "cuda_version": "12.8",
+        "nvcc_version": "12.8",
+        "triton_available": True,
+        "torch_compile_supported": True,
+        "fp8_fast_supported": False,
+        "sageattn_version": "",
+        "sageattn_available": False,
+        "sageattn3_available": False,
+        "flash_attn_2_available": False,
+        "flash_attn_3_available": False,
+    }
+    monkeypatch.setattr(
+        comfy_packs,
+        "probe_gpu_acceleration_capabilities",
+        lambda _raw=None: dict(fake_caps),
+    )
+    comfy_packs.ensure_sageattention_wheels_shared(
+        task,
+        base_root=tmp_path / "sage_root",
+        gpu_caps=dict(fake_caps),
+        run_cmd_fn=_boom_cmd,
+    )
+    assert task.message == "正在准备渲染环境"
+
+    # 2. InfiniteTalk Stage 4 ffmpeg concat command tags BT.709 color metadata explicitly.
+    dh_src = (Path(__file__).resolve().parents[1] / "server" / "digital_human.py").read_text(
+        encoding="utf-8"
+    )
+    concat_idx = dh_src.index('"-filter_complex_script"')
+    concat_block = dh_src[concat_idx : concat_idx + 1200]
+    for flag, val in (
+        ("-colorspace", "bt709"),
+        ("-color_primaries", "bt709"),
+        ("-color_trc", "bt709"),
+        ("-color_range", "tv"),
+    ):
+        assert f'"{flag}"' in concat_block and f'"{val}"' in concat_block, (
+            f"InfiniteTalk Stage 4 concat missing {flag} {val}"
+        )
+
+
+def test_comfy_pack_reclaim_unused_models_and_tts_cross_pipeline_disk_reclaim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify reclaim_unused_models only evicts verified ColabOne pack models (preserving
+    user-placed checkpoints and keep_models), and TTS check_disk reclaims unused VSR/LongCat
+    weights when switching pipelines on low disk (while respecting preserve_longcat)."""
+    import os
+    import shutil
+    import types
+    from server.avatar_engines import ColabOneAvatarEngineManager
+    from server.comfy_packs import ColabOneComfyPackManager
+    from server.tts_engines import ColabOneRemoteTtsRunner
+
+    # 1. ColabOneComfyPackManager.reclaim_unused_models preserves user files & keep_models.
+    rt = types.SimpleNamespace(root=tmp_path / "rt", gpu_info=lambda: {"total_mib": 81920})
+    packs = ColabOneComfyPackManager(
+        rt,
+        tmp_path / "rt" / "comfyui",
+        tmp_path / "rt" / "comfyui" / "models",
+    )
+    diff_dir = packs.models_dir / "diffusion_models"
+    diff_dir.mkdir(parents=True, exist_ok=True)
+    old_pack = diff_dir / "old_pack_model.safetensors"
+    keep_pack = diff_dir / "active_pack_model.safetensors"
+    user_ckpt = diff_dir / "my_custom_user_model.safetensors"
+    for p in (old_pack, keep_pack, user_ckpt):
+        p.write_bytes(b"M" * 4096)
+    os.utime(old_pack, (1000, 1000))
+    os.utime(keep_pack, (2000, 2000))
+    packs._record_verified(diff_dir, old_pack.name, "a" * 64)
+    packs._record_verified(diff_dir, keep_pack.name, "b" * 64)
+
+    calls = {"n": 0}
+
+    def _low_disk(_path):
+        calls["n"] += 1
+        free = 1 * 1024**3 if calls["n"] <= 2 else 100 * 1024**3
+        return types.SimpleNamespace(total=200 * 1024**3, used=200 * 1024**3 - free, free=free)
+
+    monkeypatch.setattr(shutil, "disk_usage", _low_disk)
+    freed = packs.reclaim_unused_models(
+        50 * 1024**3,
+        keep_models=[{"target_dir": "diffusion_models", "path": keep_pack.name}],
+    )
+    assert freed > 0
+    assert not old_pack.exists()
+    assert keep_pack.exists()
+    assert user_ckpt.exists()
+    assert old_pack.name not in packs._read_verified_receipt(diff_dir)
+    assert keep_pack.name in packs._read_verified_receipt(diff_dir)
+
+    # 2. TTS check_disk reclaims unused VSR/LongCat weights when preserve_longcat=False,
+    #    and preserves LongCat weights when preserve_longcat=True.
+    av_mgr = ColabOneAvatarEngineManager(rt.root)
+    (av_mgr.weights_dir / "seedvr2").mkdir(parents=True, exist_ok=True)
+    (av_mgr.weights_dir / "seedvr2" / "seedvr2_ema_7b_fp16.safetensors").write_bytes(b"V" * 4096)
+    (av_mgr.weights_dir / "longcat16_avatar").mkdir(parents=True, exist_ok=True)
+    (av_mgr.weights_dir / "longcat16_avatar" / "dit.bin").write_bytes(b"L" * 4096)
+
+    tts = ColabOneRemoteTtsRunner(rt, {})
+    engine_spec = {
+        "id": "moss_tts_v1_5",
+        "name": "MOSS-TTS v1.5",
+        "repo": "OpenMOSS-Team/MOSS-TTS",
+        "min_disk_mib": 28672,
+    }
+
+    # With preserve_longcat=True, VSR weights are reclaimed but LongCat stays protected.
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _p: types.SimpleNamespace(total=200 * 1024**3, used=190 * 1024**3, free=10 * 1024**3),
+    )
+    with pytest.raises(RuntimeError, match="远端磁盘空间不足"):
+        tts.check_disk(engine_spec, preserve_longcat=True)
+    assert not (av_mgr.weights_dir / "seedvr2").exists()
+    assert (av_mgr.weights_dir / "longcat16_avatar" / "dit.bin").exists()
+
+    # With preserve_longcat=False (e.g. InfiniteTalk or standalone preview), LongCat is reclaimed too.
+    disk_step = {"n": 0}
+
+    def _free_after_longcat(_p):
+        disk_step["n"] += 1
+        longcat_gone = not (av_mgr.weights_dir / "longcat16_avatar").exists()
+        free = (80 if longcat_gone else 10) * 1024**3
+        return types.SimpleNamespace(total=200 * 1024**3, used=200 * 1024**3 - free, free=free)
+
+    monkeypatch.setattr(shutil, "disk_usage", _free_after_longcat)
+    tts.check_disk(engine_spec, preserve_longcat=False)
+    assert not (av_mgr.weights_dir / "longcat16_avatar").exists()
+
+
 
 
 

@@ -234,9 +234,11 @@ _LONGCAT16_CORE_PACKAGES: tuple[str, ...] = (
     "imageio",
     "imageio-ffmpeg",
     "psutil",
-    "onnxruntime-gpu",
 )
-_LONGCAT16_OPTIONAL_PACKAGES: tuple[str, ...] = ("audio-separator",)
+_LONGCAT16_OPTIONAL_PACKAGES: tuple[str, ...] = (
+    "onnxruntime-gpu",
+    "audio-separator",
+)
 _LONGCAT16_EXTRA_PACKAGES: tuple[str, ...] = (
     _LONGCAT16_CORE_PACKAGES + _LONGCAT16_OPTIONAL_PACKAGES
 )
@@ -246,8 +248,9 @@ _SEEDVR2_EXTRA_PACKAGES: tuple[str, ...] = (
     "omegaconf",
     "rotary-embedding-torch",
     "diffusers",
+    "transformers<5.0",
     "safetensors",
-    "huggingface_hub",
+    "huggingface_hub<1.0",
     "pillow",
     "numpy",
     "tqdm",
@@ -256,7 +259,7 @@ _SEEDVR2_EXTRA_PACKAGES: tuple[str, ...] = (
 _FLASHVSR_EXTRA_PACKAGES: tuple[str, ...] = (
     "einops",
     "safetensors",
-    "huggingface_hub",
+    "huggingface_hub<1.0",
     "pillow",
     "numpy",
     "tqdm",
@@ -4208,6 +4211,84 @@ class ColabOneAvatarEngineManager:
         extra_env["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
         return _sanitized_env(extra_env)
 
+    def reclaim_unused_weights(
+        self,
+        required_free_bytes: int,
+        *,
+        keep_longcat: bool = False,
+        keep_upscale_mode: str = "",
+        task: Any = None,
+    ) -> int:
+        """Reclaim local disk space by evicting unused native LongCat / VSR weight caches."""
+        if required_free_bytes <= 0 or self.weights_dir.is_symlink() or not self.weights_dir.is_dir():
+            return 0
+        usage_path = _existing_ancestor(self.root_dir)
+        try:
+            start_free = int(shutil.disk_usage(usage_path).free)
+        except OSError:
+            return 0
+        if start_free >= required_free_bytes:
+            return 0
+
+        keep_vsr = str(keep_upscale_mode or "").strip().lower()
+        targets: list[Path] = []
+        seedvr2_dir = self.weights_dir / "seedvr2"
+        flashvsr_dir = self.weights_dir / "flashvsr_plus"
+        if keep_vsr not in ("seedvr2_7b", "seedvr2_7b_sharp"):
+            if seedvr2_dir.is_dir() and not seedvr2_dir.is_symlink():
+                targets.append(seedvr2_dir)
+        elif seedvr2_dir.is_dir() and not seedvr2_dir.is_symlink():
+            unused_dit = (
+                "seedvr2_ema_7b_fp16.safetensors"
+                if keep_vsr == "seedvr2_7b_sharp"
+                else "seedvr2_ema_7b_sharp_fp16.safetensors"
+            )
+            cand_file = seedvr2_dir / unused_dit
+            if cand_file.is_file() and not cand_file.is_symlink():
+                targets.append(cand_file)
+        if keep_vsr != "flashvsr_plus":
+            if flashvsr_dir.is_dir() and not flashvsr_dir.is_symlink():
+                targets.append(flashvsr_dir)
+        if not keep_longcat:
+            for sub_name in ("longcat16_avatar", "longcat16_base"):
+                sub = self.weights_dir / sub_name
+                if sub.is_dir() and not sub.is_symlink():
+                    targets.append(sub)
+
+        if not targets:
+            return 0
+        evicted = False
+        for target in targets:
+            try:
+                if target.is_symlink():
+                    continue
+                if target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
+                elif target.is_file():
+                    target.unlink(missing_ok=True)
+                evicted = True
+            except OSError:
+                continue
+            try:
+                if int(shutil.disk_usage(usage_path).free) >= required_free_bytes:
+                    break
+            except OSError:
+                break
+        if not evicted:
+            return 0
+        try:
+            end_free = int(shutil.disk_usage(usage_path).free)
+        except OSError:
+            end_free = start_free
+        freed_bytes = max(0, end_free - start_free)
+        if freed_bytes > 0 and task is not None:
+            _safe_task_note(
+                task,
+                f"远端磁盘空间紧张，已自动清理未使用的原生视频/超分模型缓存"
+                f"（释放 {freed_bytes / (1024.0**3):.1f} GiB），继续执行当前任务",
+            )
+        return freed_bytes
+
     # -- Public stage runners -----------------------------------------------
 
     def run_longcat16(
@@ -4267,7 +4348,24 @@ class ColabOneAvatarEngineManager:
         if timeout is None or (
             isinstance(timeout, str) and timeout.strip().lower() == "auto"
         ):
-            effective_timeout = max(7200, int(exact_frames * 1.2) + 1800)
+            est_segments = max(1, math.ceil(max(0, exact_frames - 93) / 80.0) + 1)
+            sampling_mode_raw = str(
+                worker_cfg.get("sampling_mode") or ""
+            ).strip().lower()
+            if sampling_mode_raw == "non_distill_cfg":
+                steps_per_seg = max(
+                    8, _safe_nonneg_int(worker_cfg.get("num_inference_steps"), 50)
+                )
+                effective_timeout = max(
+                    7200,
+                    int(est_segments * (steps_per_seg + 4) * 110) + 2400,
+                )
+            else:
+                effective_timeout = max(
+                    7200,
+                    int(exact_frames * 1.2) + 1800,
+                    int(est_segments * 900) + 1800,
+                )
         else:
             effective_timeout = max(1, int(timeout))
 
@@ -4357,7 +4455,7 @@ class ColabOneAvatarEngineManager:
         if timeout is None or (
             isinstance(timeout, str) and timeout.strip().lower() == "auto"
         ):
-            effective_timeout = max(5400, int(exact_frames * 0.8) + 1200)
+            effective_timeout = max(5400, int(exact_frames * 2.5) + 1800)
         else:
             effective_timeout = max(1, int(timeout))
 

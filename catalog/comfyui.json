@@ -621,6 +621,7 @@
       "supports_custom_speakers": false,
       "pip_packages": [
         "voxcpm",
+        "transformers>=4.36.2,<5",
         "soundfile",
         "pyloudnorm",
         "huggingface-hub"

@@ -431,9 +431,31 @@ def main():
             from qwen_tts import Qwen3TTSModel
 
             use_cuda = torch.cuda.is_available()
+            native_bf16 = False
+            if use_cuda:
+                cap_major = 0
+                cap_checked = False
+                cap_fn = getattr(torch.cuda, "get_device_capability", None)
+                if callable(cap_fn):
+                    try:
+                        cap_major = int(cap_fn()[0])
+                        cap_checked = True
+                    except Exception:
+                        pass
+                if not cap_checked or cap_major >= 8:
+                    bf16_fn = getattr(torch.cuda, "is_bf16_supported", None)
+                    if callable(bf16_fn):
+                        try:
+                            native_bf16 = bool(bf16_fn(including_emulation=False))
+                        except TypeError:
+                            native_bf16 = bool(bf16_fn())
+                        except Exception:
+                            native_bf16 = cap_checked and cap_major >= 8
+                    else:
+                        native_bf16 = cap_checked and cap_major >= 8
             dtype = (
                 torch.bfloat16
-                if (use_cuda and torch.cuda.is_bf16_supported())
+                if native_bf16
                 else (torch.float16 if use_cuda else torch.float32)
             )
             device = "cuda:0" if use_cuda else "cpu"

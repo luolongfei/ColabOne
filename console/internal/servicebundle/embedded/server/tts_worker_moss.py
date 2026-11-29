@@ -171,23 +171,42 @@ MOSS_TTS_V1_5_WORKER_BODY: str = textwrap.dedent(
 
 
     def _load_moss_model(auto_model_cls, local_dir: str, attn_impl: str, dtype, device: str):
-        try:
-            model = auto_model_cls.from_pretrained(
-                local_dir,
-                trust_remote_code=True,
-                attn_implementation=attn_impl,
-                dtype=dtype,
-            )
-        except TypeError:
-            model = auto_model_cls.from_pretrained(
-                local_dir,
-                trust_remote_code=True,
-                attn_implementation=attn_impl,
-                torch_dtype=dtype,
-            )
-        model = model.to(device)
-        model.eval()
-        return model
+        candidates = [attn_impl]
+        if attn_impl == "flash_attention_2":
+            candidates.append("sdpa")
+        last_exc = None
+        for idx, impl in enumerate(candidates):
+            try:
+                try:
+                    model = auto_model_cls.from_pretrained(
+                        local_dir,
+                        trust_remote_code=True,
+                        attn_implementation=impl,
+                        dtype=dtype,
+                    )
+                except TypeError:
+                    model = auto_model_cls.from_pretrained(
+                        local_dir,
+                        trust_remote_code=True,
+                        attn_implementation=impl,
+                        torch_dtype=dtype,
+                    )
+                model = model.to(device)
+                model.eval()
+                return model
+            except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                last_exc = exc
+                if idx + 1 < len(candidates):
+                    print(
+                        f"[colabone-tts] moss_tts_v1_5 attn={impl} failed ({exc}); "
+                        f"falling back to {candidates[idx + 1]}",
+                        flush=True,
+                    )
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("Failed to load MOSS-TTS model")
 
 
     def _normalize_moss_audio(audio):

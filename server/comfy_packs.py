@@ -1849,6 +1849,27 @@ def _checkout_sageattention_source(
         stopping=stopping,
         run_cmd_fn=run_cmd_fn,
     )
+    if run_cmd_fn is None:
+        gitmodules = src_dir / ".gitmodules"
+        if gitmodules.is_file() and not gitmodules.is_symlink():
+            _invoke_run_cmd_compat(
+                [
+                    "git",
+                    "-C",
+                    str(src_dir),
+                    "submodule",
+                    "update",
+                    "--init",
+                    "--recursive",
+                    "--depth",
+                    "1",
+                ],
+                task,
+                build_log,
+                env={},
+                stopping=stopping,
+                run_cmd_fn=run_cmd_fn,
+            )
 
 
 def ensure_sageattention_wheels_shared(
@@ -1978,6 +1999,78 @@ def ensure_sageattention_wheels_shared(
 
     installed_any = False
     source_checked_out = False
+
+    def _neg_cache_marker(variant: str) -> Path:
+        return local_cache_dir / f".build-failed-{variant}.json"
+
+    def _is_build_marked_failed(variant: str) -> bool:
+        if run_cmd_fn is not None:
+            return False
+        if (cache_key, variant) in _SAGEATTN_FAILED_BUILDS:
+            return True
+        marker = _neg_cache_marker(variant)
+        try:
+            if marker.is_file() and not marker.is_symlink():
+                _SAGEATTN_FAILED_BUILDS.add((cache_key, variant))
+                return True
+        except OSError:
+            pass
+        return False
+
+    def _mark_build_failed(variant: str, reason: str = "") -> None:
+        if run_cmd_fn is not None:
+            return
+        _SAGEATTN_FAILED_BUILDS.add((cache_key, variant))
+        try:
+            _ensure_dir(local_cache_root, "加速包缓存根目录")
+            _ensure_dir(local_cache_dir, "加速包缓存目录")
+            marker = _neg_cache_marker(variant)
+            if not marker.is_symlink():
+                atomic_json(
+                    marker,
+                    {
+                        "cache_key": cache_key,
+                        "variant": variant,
+                        "commit": SAGEATTN_COMMIT,
+                        "reason": str(reason or "")[:400],
+                        "failed_at": time.time(),
+                    },
+                )
+        except Exception:
+            pass
+
+    def _clear_build_failed(variant: str) -> None:
+        if run_cmd_fn is not None:
+            return
+        _SAGEATTN_FAILED_BUILDS.discard((cache_key, variant))
+        try:
+            marker = _neg_cache_marker(variant)
+            if marker.exists() and not marker.is_symlink():
+                marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _check_live_build_prereqs() -> str | None:
+        if run_cmd_fn is not None:
+            return None
+        torch_cuda_str = str(caps.get("cuda_version") or "").strip()
+        torch_cuda_tuple = _parse_version_tuple(torch_cuda_str)
+        if (
+            len(nvcc_tuple) >= 2
+            and len(torch_cuda_tuple) >= 2
+            and nvcc_tuple[0] != torch_cuda_tuple[0]
+        ):
+            return (
+                f"系统 nvcc（CUDA {nvcc_version}）与 PyTorch（CUDA {torch_cuda_str}）主版本不一致"
+            )
+        missing_tools = [
+            pkg
+            for pkg in ("setuptools", "wheel")
+            if not _has_module_spec(pkg)
+        ]
+        if missing_tools:
+            return f"宿主环境缺少构建依赖（{', '.join(missing_tools)}）"
+        return None
 
     def _build_wheel_into_cache(
         src_path: Path,
@@ -2131,6 +2224,8 @@ def ensure_sageattention_wheels_shared(
         )
 
     global _SAGEATTN_INSTALL_GENERATION
+    prev_task_message = getattr(task, "message", None) if task is not None else None
+    sage_task_messages: set[str] = set()
     while not _SAGEATTN_WHEEL_LOCK.acquire(timeout=0.25):
         _check_task()
     try:
@@ -2219,10 +2314,7 @@ def ensure_sageattention_wheels_shared(
                                     wheel_path=wheel_path,
                                 )
                                 installed_any = True
-                                if run_cmd_fn is None:
-                                    _SAGEATTN_FAILED_BUILDS.discard(
-                                        (cache_key, "sage2")
-                                    )
+                                _clear_build_failed("sage2")
                             else:
                                 cached_sage2_installed = False
                                 force_mirror_sage2 = True
@@ -2244,26 +2336,27 @@ def ensure_sageattention_wheels_shared(
 
                     if not cached_sage2_installed:
                         min_nvcc = _min_nvcc_for_sage2(cc_major, cc_minor)
+                        prereq_issue = _check_live_build_prereqs()
                         if not nvcc_present or nvcc_tuple[:2] < min_nvcc:
                             _note(
                                 f"未检测到满足 sm_{cc_major}{cc_minor} 要求的 nvcc"
                                 f"（需要 CUDA >= {min_nvcc[0]}.{min_nvcc[1]}），跳过 SageAttention 2 源码构建"
                             )
-                        elif (
-                            run_cmd_fn is None
-                            and (cache_key, "sage2") in _SAGEATTN_FAILED_BUILDS
-                        ):
+                        elif prereq_issue is not None:
                             _note(
-                                f"本次会话中 SageAttention 2（sm_{cc_major}{cc_minor}）源码构建曾失败，跳过重复构建"
+                                f"{prereq_issue}，跳过 SageAttention 2 源码构建（将自动回退）"
+                            )
+                        elif _is_build_marked_failed("sage2"):
+                            _note(
+                                f"当前环境 SageAttention 2（sm_{cc_major}{cc_minor}）源码构建曾失败，跳过重复构建"
                             )
                         else:
                             building_sage2 = True
                             _ensure_dir(local_cache_root, "加速包缓存根目录")
                             _ensure_dir(local_cache_dir, "加速包缓存目录")
-                            _set_task_attr(
-                                task,
-                                message=f"构建 SageAttention 2 加速包 · sm_{cc_major}{cc_minor}",
-                            )
+                            build_msg = f"构建 SageAttention 2 加速包 · sm_{cc_major}{cc_minor}"
+                            sage_task_messages.add(build_msg)
+                            _set_task_attr(task, message=build_msg)
                             _note(
                                 f"正在为 sm_{cc_major}{cc_minor} 构建 SageAttention 2 加速包（首次构建后将缓存复用）"
                             )
@@ -2287,10 +2380,7 @@ def ensure_sageattention_wheels_shared(
                                     force=force_mirror_sage2,
                                 )
                                 installed_any = True
-                                if run_cmd_fn is None:
-                                    _SAGEATTN_FAILED_BUILDS.discard(
-                                        (cache_key, "sage2")
-                                    )
+                                _clear_build_failed("sage2")
                                 _note(
                                     f"SageAttention 2 加速包构建并安装完成（sm_{cc_major}{cc_minor}）"
                                 )
@@ -2300,8 +2390,7 @@ def ensure_sageattention_wheels_shared(
                                         built_wheel.unlink(missing_ok=True)
                                     except OSError:
                                         pass
-                                if run_cmd_fn is None:
-                                    _SAGEATTN_FAILED_BUILDS.add((cache_key, "sage2"))
+                                _mark_build_failed("sage2", "module unavailable after install")
                                 _note(
                                     f"SageAttention 2 加速包安装后未检测到可用模块（sm_{cc_major}{cc_minor}），将自动回退",
                                     level="warning",
@@ -2309,8 +2398,8 @@ def ensure_sageattention_wheels_shared(
                 except Exception as exc:
                     if _is_cancelled_exception(exc):
                         raise
-                    if building_sage2 and run_cmd_fn is None:
-                        _SAGEATTN_FAILED_BUILDS.add((cache_key, "sage2"))
+                    if building_sage2:
+                        _mark_build_failed("sage2", str(exc))
                     _note(
                         f"SageAttention 加速包构建或安装跳过，将自动回退：{exc}",
                         level="warning",
@@ -2381,10 +2470,7 @@ def ensure_sageattention_wheels_shared(
                                     wheel_path=sage3_wheel,
                                 )
                                 installed_any = True
-                                if run_cmd_fn is None:
-                                    _SAGEATTN_FAILED_BUILDS.discard(
-                                        (cache_key, "sage3")
-                                    )
+                                _clear_build_failed("sage3")
                             else:
                                 cached_sage3_installed = False
                                 force_mirror_sage3 = True
@@ -2405,30 +2491,31 @@ def ensure_sageattention_wheels_shared(
                                 )
 
                     if not cached_sage3_installed:
+                        prereq_issue = _check_live_build_prereqs()
                         if not nvcc_present or nvcc_tuple[:2] < (12, 8):
                             _note(
                                 f"未检测到满足 Blackwell sm_{cc_major}{cc_minor} 要求的 nvcc"
                                 "（需要 CUDA >= 12.8），跳过 SageAttention 3 源码构建"
                             )
+                        elif prereq_issue is not None:
+                            _note(
+                                f"{prereq_issue}，跳过 SageAttention 3 源码构建（已启用 SageAttention 2）"
+                            )
                         elif len(torch_tuple) >= 2 and torch_tuple[:2] < (2, 8):
                             _note(
                                 f"当前 PyTorch {caps.get('torch_version')} 低于 2.8，跳过 SageAttention 3 源码构建（已启用 SageAttention 2）"
                             )
-                        elif (
-                            run_cmd_fn is None
-                            and (cache_key, "sage3") in _SAGEATTN_FAILED_BUILDS
-                        ):
+                        elif _is_build_marked_failed("sage3"):
                             _note(
-                                f"本次会话中 SageAttention 3（sm_{cc_major}{cc_minor}）源码构建曾失败，跳过重复构建"
+                                f"当前环境 SageAttention 3（sm_{cc_major}{cc_minor}）源码构建曾失败，跳过重复构建"
                             )
                         else:
                             building_sage3 = True
                             _ensure_dir(local_cache_root, "加速包缓存根目录")
                             _ensure_dir(local_cache_dir, "加速包缓存目录")
-                            _set_task_attr(
-                                task,
-                                message=f"构建 SageAttention 3 加速包 · sm_{cc_major}{cc_minor}",
-                            )
+                            build_msg = f"构建 SageAttention 3 加速包 · sm_{cc_major}{cc_minor}"
+                            sage_task_messages.add(build_msg)
+                            _set_task_attr(task, message=build_msg)
                             _note(
                                 f"正在为 Blackwell sm_{cc_major}{cc_minor} 构建 SageAttention 3 加速包（首次构建后将缓存复用）"
                             )
@@ -2459,10 +2546,7 @@ def ensure_sageattention_wheels_shared(
                                     force=force_mirror_sage3,
                                 )
                                 installed_any = True
-                                if run_cmd_fn is None:
-                                    _SAGEATTN_FAILED_BUILDS.discard(
-                                        (cache_key, "sage3")
-                                    )
+                                _clear_build_failed("sage3")
                                 _note(
                                     f"SageAttention 3 加速包构建并安装完成（sm_{cc_major}{cc_minor}）"
                                 )
@@ -2472,8 +2556,7 @@ def ensure_sageattention_wheels_shared(
                                         built_sage3.unlink(missing_ok=True)
                                     except OSError:
                                         pass
-                                if run_cmd_fn is None:
-                                    _SAGEATTN_FAILED_BUILDS.add((cache_key, "sage3"))
+                                _mark_build_failed("sage3", "module unavailable after install")
                                 _note(
                                     f"SageAttention 3 加速包安装后未检测到可用模块（sm_{cc_major}{cc_minor}），将自动回退",
                                     level="warning",
@@ -2481,8 +2564,8 @@ def ensure_sageattention_wheels_shared(
                 except Exception as exc:
                     if _is_cancelled_exception(exc):
                         raise
-                    if building_sage3 and run_cmd_fn is None:
-                        _SAGEATTN_FAILED_BUILDS.add((cache_key, "sage3"))
+                    if building_sage3:
+                        _mark_build_failed("sage3", str(exc))
                     _note(
                         f"SageAttention 加速包构建或安装跳过，将自动回退：{exc}",
                         level="warning",
@@ -2499,6 +2582,13 @@ def ensure_sageattention_wheels_shared(
             with _SAGEATTN_GEN_LOCK:
                 _SAGEATTN_INSTALL_GENERATION += 1
     finally:
+        if (
+            task is not None
+            and isinstance(prev_task_message, str)
+            and prev_task_message
+            and getattr(task, "message", None) in sage_task_messages
+        ):
+            _set_task_attr(task, message=prev_task_message)
         _SAGEATTN_WHEEL_LOCK.release()
 
     caps["installed_any"] = installed_any
@@ -2760,6 +2850,111 @@ class ColabOneComfyPackManager:
             except OSError:
                 continue
         return total
+
+    def reclaim_unused_models(
+        self,
+        required_free_bytes: int,
+        *,
+        keep_models: list[dict] | tuple[dict, ...] = (),
+        task=None,
+    ) -> int:
+        """Reclaim local disk by evicting oldest verified ComfyUI pack models not in keep_models.
+
+        Only removes files explicitly recorded in ColabOne's ``verified.json`` receipt under
+        allowlisted ``COMFY_MODEL_SUBDIRS`` so user-placed checkpoints are never touched.
+        """
+        if (
+            required_free_bytes <= 0
+            or self.models_dir.is_symlink()
+            or not self.models_dir.is_dir()
+        ):
+            return 0
+        try:
+            start_free = int(shutil.disk_usage(self.models_dir).free)
+        except OSError:
+            return 0
+        if start_free >= required_free_bytes:
+            return 0
+
+        keep_targets: set[Path] = set()
+        for item in keep_models or ():
+            try:
+                keep_targets.add(self.model_target_path(_as_dict(item)))
+            except Exception:
+                continue
+
+        candidates: list[tuple[float, Path, Path, str]] = []
+        for subdir_name in COMFY_MODEL_SUBDIRS:
+            subdir = self.models_dir / subdir_name
+            if subdir.is_symlink() or not subdir.is_dir():
+                continue
+            receipt = self._read_verified_receipt(subdir)
+            for filename in receipt:
+                if (
+                    not filename
+                    or "/" in filename
+                    or "\\" in filename
+                    or filename in (".", "..")
+                ):
+                    continue
+                target = subdir / filename
+                if target in keep_targets or target.is_symlink() or not target.is_file():
+                    continue
+                try:
+                    mtime = float(target.stat().st_mtime)
+                except OSError:
+                    mtime = 0.0
+                candidates.append((mtime, subdir, target, filename))
+        if not candidates:
+            return 0
+        candidates.sort(key=lambda entry: entry[0])
+
+        evicted_any = False
+        for _mtime, subdir, target, filename in candidates:
+            try:
+                if target.is_symlink() or not target.is_file():
+                    continue
+                target.unlink(missing_ok=True)
+                evicted_any = True
+                for suffix in (".part",):
+                    part_p = target.with_name(target.name + suffix)
+                    if part_p.exists() and not part_p.is_symlink():
+                        part_p.unlink(missing_ok=True)
+                    meta_p = metadata_path(part_p)
+                    if meta_p.exists() and not meta_p.is_symlink():
+                        meta_p.unlink(missing_ok=True)
+                with self.lock:
+                    receipt_path = subdir / "verified.json"
+                    if not receipt_path.is_symlink():
+                        receipt = self._read_verified_receipt(subdir)
+                        if filename in receipt:
+                            receipt.pop(filename, None)
+                            atomic_json(receipt_path, receipt)
+            except OSError:
+                continue
+            try:
+                if int(shutil.disk_usage(self.models_dir).free) >= required_free_bytes:
+                    break
+            except OSError:
+                break
+
+        if not evicted_any:
+            return 0
+        try:
+            end_free = int(shutil.disk_usage(self.models_dir).free)
+        except OSError:
+            end_free = start_free
+        freed_bytes = max(0, end_free - start_free)
+        note_fn = getattr(task, "note", None) if task is not None else None
+        if freed_bytes > 0 and callable(note_fn):
+            try:
+                note_fn(
+                    f"远端磁盘空间紧张，已自动清理未使用的 ComfyUI 工作流模型缓存"
+                    f"（释放 {freed_bytes / (1024.0**3):.1f} GiB），继续执行当前任务"
+                )
+            except Exception:
+                pass
+        return freed_bytes
 
     def check_preflight(self, workflow_template: dict) -> None:
         wf = _as_dict(workflow_template)

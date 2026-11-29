@@ -4565,6 +4565,65 @@ class ColabOneDigitalHumanRunner:
                     base_seed = 42
         base_seed = max(0, base_seed)
 
+        def _reclaim_remote_disk_caches(
+            required_mib: int,
+            *,
+            keep_longcat: bool,
+            keep_upscale_mode: str = "",
+        ) -> None:
+            if required_mib <= 0:
+                return
+            needed_bytes = int(required_mib) * 1024 * 1024
+            keep_tts: list[str] = []
+            if audio_source == "tts":
+                if tts_engine:
+                    keep_tts.append(tts_engine)
+                if not ref_audio_path and voice_preset and voice_preset != "custom":
+                    keep_tts.append("voxcpm2")
+            reclaim_tts_fn = (
+                getattr(self.tts_runner, "reclaim_unused_model_cache", None)
+                if self.tts_runner is not None
+                else None
+            )
+            if callable(reclaim_tts_fn):
+                try:
+                    reclaim_tts_fn(
+                        needed_bytes,
+                        keep_engine_ids=keep_tts,
+                        task=task,
+                    )
+                except Exception:
+                    pass
+            av_eng = avatar_engines
+            if av_eng is None:
+                try:
+                    av_eng = self.get_avatar_engines()
+                except Exception:
+                    av_eng = None
+            if av_eng is not None:
+                reclaim_av_fn = getattr(av_eng, "reclaim_unused_weights", None)
+                if callable(reclaim_av_fn):
+                    try:
+                        reclaim_av_fn(
+                            needed_bytes,
+                            keep_longcat=keep_longcat,
+                            keep_upscale_mode=keep_upscale_mode,
+                            task=task,
+                        )
+                    except Exception:
+                        pass
+            if packs is not None:
+                reclaim_pack_fn = getattr(packs, "reclaim_unused_models", None)
+                if callable(reclaim_pack_fn):
+                    try:
+                        reclaim_pack_fn(
+                            needed_bytes,
+                            keep_models=list(wf.get("models") or []),
+                            task=task,
+                        )
+                    except Exception:
+                        pass
+
         # Verify ffmpeg availability and GPU/disk preflight before touching GPU state or TTS.
         ffmpeg_bin = self._ffmpeg_binary()
         packs = getattr(self.manager, "packs", None)
@@ -4575,18 +4634,48 @@ class ColabOneDigitalHumanRunner:
             avatar_engines = self.get_avatar_engines()
             check_preflight_fn = getattr(avatar_engines, "check_preflight", None)
             if callable(check_preflight_fn):
-                res_pf = _call_avatar_check_preflight(
-                    check_preflight_fn,
-                    min_vram_mib=int(wf.get("min_vram_mib") or 49152),
-                    min_disk_mib=int(wf.get("min_disk_mib") or 73728),
-                    upscale_mode=native_preset["upscale_engine"],
-                    sampling_mode=native_preset["sampling_mode"],
-                    vocal_separation=native_preset["vocal_separation"],
-                )
+                def _run_native_pf() -> Any:
+                    return _call_avatar_check_preflight(
+                        check_preflight_fn,
+                        min_vram_mib=int(wf.get("min_vram_mib") or 49152),
+                        min_disk_mib=int(wf.get("min_disk_mib") or 73728),
+                        upscale_mode=native_preset["upscale_engine"],
+                        sampling_mode=native_preset["sampling_mode"],
+                        vocal_separation=native_preset["vocal_separation"],
+                    )
+
+                try:
+                    res_pf = _run_native_pf()
+                except RuntimeError as pf_exc:
+                    if "磁盘空间不足" not in str(pf_exc):
+                        raise
+                    est_mib = _estimate_uncached_native_disk_mib(
+                        avatar_engines, native_preset, None
+                    )
+                    _reclaim_remote_disk_caches(
+                        max(est_mib, int(wf.get("min_disk_mib") or 73728)),
+                        keep_longcat=True,
+                        keep_upscale_mode=native_preset["upscale_engine"],
+                    )
+                    res_pf = _run_native_pf()
                 if isinstance(res_pf, dict):
                     native_preflight_info = res_pf
         elif packs is not None and callable(getattr(packs, "check_preflight", None)):
-            packs.check_preflight(wf)
+            try:
+                packs.check_preflight(wf)
+            except RuntimeError as pf_exc:
+                if "磁盘空间不足" not in str(pf_exc):
+                    raise
+                try:
+                    avatar_engines = self.get_avatar_engines()
+                except Exception:
+                    avatar_engines = None
+                _reclaim_remote_disk_caches(
+                    int(wf.get("min_disk_mib") or 46080),
+                    keep_longcat=False,
+                    keep_upscale_mode="",
+                )
+                packs.check_preflight(wf)
 
         tts_allow_unavailable = (
             getattr(self.tts_runner, "synth_fn", None) is not None
@@ -4622,9 +4711,31 @@ class ColabOneDigitalHumanRunner:
                             preflight_kwargs["ref_audio_path"] = ref_audio_path
                         if _accepts_preflight_kw("voice_preset"):
                             preflight_kwargs["voice_preset"] = voice_preset
+                        if _accepts_preflight_kw("preserve_longcat"):
+                            preflight_kwargs["preserve_longcat"] = (
+                                video_backend == "longcat_avatar_native"
+                            )
                 except (TypeError, ValueError):
                     pass
-                preflight_fn(engine_spec, **preflight_kwargs)
+                try:
+                    preflight_fn(engine_spec, **preflight_kwargs)
+                except RuntimeError as tts_pf_exc:
+                    if (
+                        preflight_attr != "check_disk"
+                        or "磁盘空间不足" not in str(tts_pf_exc)
+                    ):
+                        raise
+                    est_tts_mib = int(engine_spec.get("min_disk_mib") or 0) + 12288
+                    _reclaim_remote_disk_caches(
+                        max(est_tts_mib, 32768),
+                        keep_longcat=(video_backend == "longcat_avatar_native"),
+                        keep_upscale_mode=(
+                            native_preset["upscale_engine"]
+                            if native_preset is not None
+                            else ""
+                        ),
+                    )
+                    preflight_fn(engine_spec, **preflight_kwargs)
 
         runtime_root_raw = getattr(
             getattr(self.manager, "runtime", None), "root", tempfile.gettempdir()
@@ -4681,6 +4792,26 @@ class ColabOneDigitalHumanRunner:
                         )
                     except OSError:
                         free_disk_mib = None
+                if free_disk_mib is not None and free_disk_mib < combined_disk_mib:
+                    _reclaim_remote_disk_caches(
+                        combined_disk_mib,
+                        keep_longcat=True,
+                        keep_upscale_mode=native_preset["upscale_engine"],
+                    )
+                    disk_probe_root = getattr(avatar_engines, "root_dir", None)
+                    usage_path = _existing_disk_ancestor(
+                        Path(disk_probe_root)
+                        if isinstance(disk_probe_root, (str, os.PathLike))
+                        else runtime_root
+                    )
+                    try:
+                        refreshed_free_mib = int(
+                            shutil.disk_usage(usage_path).free
+                        ) // (1024 * 1024)
+                        if refreshed_free_mib > free_disk_mib:
+                            free_disk_mib = refreshed_free_mib
+                    except OSError:
+                        pass
                 if free_disk_mib is not None and free_disk_mib < combined_disk_mib:
                     if uncached_tts_mib > 0:
                         tts_label = str(
@@ -4889,6 +5020,18 @@ class ColabOneDigitalHumanRunner:
                         f"配音完成后无法检测远端磁盘空间（{exc}），LongCat-Video-Avatar 1.6 至少需要 "
                         f"{native_required_disk_mib / 1024.0:.1f} GiB 可用磁盘空间"
                     ) from None
+                if post_free_bytes < native_required_disk_mib * 1024 * 1024:
+                    _reclaim_remote_disk_caches(
+                        native_required_disk_mib,
+                        keep_longcat=True,
+                        keep_upscale_mode=native_preset["upscale_engine"],
+                    )
+                    try:
+                        post_free_bytes = max(
+                            post_free_bytes, int(shutil.disk_usage(usage_path).free)
+                        )
+                    except OSError:
+                        pass
                 if post_free_bytes < native_required_disk_mib * 1024 * 1024:
                     post_free_mib = post_free_bytes // (1024 * 1024)
                     raise RuntimeError(
@@ -5734,6 +5877,14 @@ class ColabOneDigitalHumanRunner:
                     *encode_args,
                     "-pix_fmt",
                     "yuv420p",
+                    "-colorspace",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-color_range",
+                    "tv",
                     *cfr_args,
                     "-r",
                     str(output_fps),

@@ -3040,6 +3040,269 @@ def test_ming_worker_per_request_work_dir_stale_removal_and_frame_validation(
         )
 
 
+def test_ming_istft_fp32_patch_and_anchor_and_speakable_text_guards(tmp_path, monkeypatch):
+    """Regression coverage for PyTorch BComplex32 ISTFT crash, Ming anchor threshold/empty frag,
+    punctuation-only speakable guard, VoxCPM2 transformers<5 pin, MOSS flash_attn fallback,
+    and Ampere+ BF16 emulation guard."""
+    rt = _make_mock_runtime(tmp_path)
+    runner = ColabOneRemoteTtsRunner(rt, sample_eight_tts_engines_by_id())
+    ming_ns: dict[str, Any] = {}
+    exec(compile(runner.build_worker_script("ming_3_tts"), "worker_ming_istft.py", "exec"), ming_ns)
+
+    # 1. _patch_ming_istft_fp32 promotes bfloat16 tensors/window to float32/complex64 with autocast off.
+    class _FakeTensor:
+        def __init__(self, dtype: str = "bf16", device_type: str = "cuda") -> None:
+            self.dtype = dtype
+            self.device = types.SimpleNamespace(type=device_type)
+
+        def transpose(self, _a: int, _b: int):
+            return _FakeTensor(self.dtype, self.device.type)
+
+        def float(self):
+            return _FakeTensor("f32", self.device.type)
+
+        def chunk(self, _n: int, dim: int = 1):
+            return (_FakeTensor(self.dtype, self.device.type), _FakeTensor(self.dtype, self.device.type))
+
+        def to(self, device=None, dtype=None):
+            dev_t = getattr(device, "type", self.device.type) if device is not None else self.device.type
+            return _FakeTensor(dtype or self.dtype, dev_t)
+
+        def __mul__(self, other):
+            if self.dtype != "f32" or getattr(other, "dtype", None) != "f32":
+                raise NotImplementedError('"mul_cuda" not implemented for BComplex32')
+            return _FakeTensor("f32", self.device.type)
+
+        def unsqueeze(self, _dim: int):
+            return self
+
+    autocast_events: list[tuple[str, bool]] = []
+
+    class _FakeAutocast:
+        def __init__(self, device_type: str = "cuda", enabled: bool = True) -> None:
+            self.device_type = device_type
+            self.enabled = enabled
+
+        def __enter__(self):
+            autocast_events.append((self.device_type, self.enabled))
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    seen_istft: list[dict[str, Any]] = []
+
+    class _FakeISTFT:
+        def __init__(self) -> None:
+            self._buffers = {"window": _FakeTensor("bf16")}
+            self.window = self._buffers["window"]
+
+        def forward(self, spec, audio_buffer=None, window_buffer=None, streaming=False, last_chunk=False):
+            seen_istft.append(
+                {
+                    "spec_dtype": spec.dtype,
+                    "window_dtype": self._buffers["window"].dtype,
+                    "audio_buf_dtype": getattr(audio_buffer, "dtype", None),
+                    "win_buf_dtype": getattr(window_buffer, "dtype", None),
+                }
+            )
+            return _FakeTensor("f32"), audio_buffer, window_buffer
+
+        def __call__(self, *args, **kwargs):
+            return self.forward(*args, **kwargs)
+
+    class _FakeISTFTHead:
+        def __init__(self) -> None:
+            self.out = lambda x: _FakeTensor("bf16")
+            self.istft = _FakeISTFT()
+
+        def forward(self, x, **_kw):
+            raise AssertionError("original unpatched ISTFTHead.forward must be replaced")
+
+    fake_istft_mod = types.SimpleNamespace(ISTFT=_FakeISTFT, ISTFTHead=_FakeISTFTHead)
+    fake_ming_pkg = types.SimpleNamespace(istft=fake_istft_mod)
+    monkeypatch.setitem(sys.modules, "ming_tiny", fake_ming_pkg)
+    monkeypatch.setitem(sys.modules, "ming_tiny.istft", fake_istft_mod)
+
+    fake_torch = types.SimpleNamespace(
+        float32="f32",
+        complex64="c64",
+        complex128="c128",
+        autocast=_FakeAutocast,
+        exp=lambda t: t,
+        clip=lambda t, max=1e2: t,
+        cos=lambda t: t,
+        sin=lambda t: t,
+        complex=lambda r, im: _FakeTensor("c64", r.device.type),
+    )
+
+    ming_ns["_patch_ming_istft_fp32"](fake_torch)
+    patched_istft_fwd = _FakeISTFT.forward
+    patched_head_fwd = _FakeISTFTHead.forward
+    # Idempotent when called a second time.
+    ming_ns["_patch_ming_istft_fp32"](fake_torch)
+    assert _FakeISTFT.forward is patched_istft_fwd
+    assert _FakeISTFTHead.forward is patched_head_fwd
+
+    head = _FakeISTFTHead()
+    audio_out, pred_out, _ab, _wb = head.forward(
+        _FakeTensor("bf16"),
+        audio_buffer=_FakeTensor("bf16"),
+        window_buffer=_FakeTensor("bf16"),
+    )
+    assert audio_out.dtype == "f32"
+    assert pred_out.dtype == "f32"
+    assert seen_istft == [
+        {
+            "spec_dtype": "c64",
+            "window_dtype": "f32",
+            "audio_buf_dtype": "f32",
+            "win_buf_dtype": "f32",
+        }
+    ]
+    assert all(enabled is False for _dev, enabled in autocast_events)
+
+    # 2. _needs_ming_reference_anchor triggers above 24 chars on multi-segment voice_design (catches 25..48 chars).
+    assert ming_ns["_needs_ming_reference_anchor"](
+        [
+            {"text": "今天天气真好，我们一起聊聊这个话题的完整细节吧，非常有意思。"},
+            {"text": "第二段继续保持稳定音色。"},
+        ],
+        "",
+        "清亮女声",
+        "",
+    ) is True
+    # _lock_ming_seg0_anchor falls back to (out_wav, seg_text) if first_frag.text is empty.
+    fake_output = types.SimpleNamespace(
+        sample_rate=44100,
+        segments=[types.SimpleNamespace(waveform=[0.1, -0.1], sample_rate=44100, text="   ")],
+    )
+    anchor_wav, locked_text = ming_ns["_lock_ming_seg0_anchor"](
+        fake_output,
+        "seg0.wav",
+        "完整的首段口播内容测试",
+        tmp_path,
+        44100,
+    )
+    assert anchor_wav == "seg0.wav"
+    assert locked_text == "完整的首段口播内容测试"
+
+    # 3. _has_speakable_text rejects punctuation-only / whitespace-only inputs.
+    from server import tts_engines as tts_mod
+
+    assert tts_mod._has_speakable_text("...") is False
+    assert tts_mod._has_speakable_text("？！，。— ") is False
+    assert tts_mod._has_speakable_text("   ") is False
+    assert tts_mod._has_speakable_text("你好！") is True
+    assert tts_mod._has_speakable_text("OK.") is True
+
+    # 4. Catalog pins transformers<5 for voxcpm2 so Colab's transformers 5.x never breaks LlamaTokenizerFast.
+    real_catalog = ComfyCatalog.model_validate_json(
+        (Path(__file__).resolve().parents[1] / "catalog" / "comfyui.json").read_text(encoding="utf-8")
+    )
+    vox_spec = next(e for e in real_catalog.tts_engines if e.id == "voxcpm2")
+    assert any("transformers" in p and "<5" in p for p in vox_spec.pip_packages)
+
+    # 5. MOSS-TTS _load_moss_model falls back from flash_attention_2 to sdpa cleanly.
+    moss_ns: dict[str, Any] = {}
+    exec(compile(runner.build_worker_script("moss_tts_v1_5"), "worker_moss_fb.py", "exec"), moss_ns)
+    tried_impls: list[str] = []
+
+    class _FakeAutoModel:
+        @classmethod
+        def from_pretrained(cls, _local_dir, **kw):
+            tried_impls.append(kw["attn_implementation"])
+            if kw["attn_implementation"] == "flash_attention_2":
+                raise RuntimeError("flash_attn binary ABI mismatch")
+            return types.SimpleNamespace(to=lambda _d: types.SimpleNamespace(eval=lambda: None))
+
+    moss_ns["_load_moss_model"](_FakeAutoModel, "/tmp/moss", "flash_attention_2", "bf16", "cuda")
+    assert tried_impls == ["flash_attention_2", "sdpa"]
+
+    # 6. No raw torch.cuda.is_bf16_supported() bypass in tts_engines or live_worker_tts.
+    repo_root = Path(__file__).resolve().parents[1]
+    for rel in ("server/tts_engines.py", "server/live_worker_tts.py"):
+        src = (repo_root / rel).read_text(encoding="utf-8")
+        # Every occurrence of is_bf16_supported must sit inside an Ampere+/including_emulation guard.
+        for idx, line in enumerate(src.splitlines(), 1):
+            if "is_bf16_supported()" in line:
+                ctx = "\n".join(src.splitlines()[max(0, idx - 6) : idx + 2])
+                assert "including_emulation=False" in ctx or "get_device_capability" in ctx, (
+                    f"{rel}:{idx} calls bare is_bf16_supported() without Ampere+ emulation guard"
+                )
+
+
+def test_hf_shared_xet_blobs_cache_detection_and_lru_reclamation(tmp_path, monkeypatch):
+    """Verify _has_hf_repo_cache recognizes huggingface_hub >= 1.x shared `_hf_cache/blobs/`
+    symlinks while blocking escapes outside `_hf_cache`, and verify LRU eviction preserves
+    kept engines + referenced shared blobs while pruning orphaned shared blobs."""
+    import os
+    import shutil
+
+    rt = _make_mock_runtime(tmp_path)
+    engines = sample_eight_tts_engines_by_id()
+    runner = ColabOneRemoteTtsRunner(rt, engines)
+    hf_cache = runner.engines_dir / "_hf_cache"
+    shared_blobs = hf_cache / "blobs" / "ab"
+    shared_blobs.mkdir(parents=True, exist_ok=True)
+
+    # 1. Seed fish_drama3 with huggingface_hub 1.x shared blob symlink inside _hf_cache/blobs/.
+    drama_repo = engines["fish_drama3"]["repo"]
+    drama_rev = engines["fish_drama3"]["revision"]
+    drama_dir = hf_cache / ("models--" + drama_repo.replace("/", "--"))
+    drama_snap = drama_dir / "snapshots" / drama_rev
+    drama_snap.mkdir(parents=True, exist_ok=True)
+    shared_target = shared_blobs / "deadbeef_drama_weights"
+    shared_target.write_bytes(b"X" * 4096)
+    (drama_snap / "model.safetensors").symlink_to(shared_target)
+    assert runner._has_hf_repo_cache(drama_repo, drama_rev) is True
+
+    # 2. Escape symlink pointing outside _hf_cache MUST be rejected.
+    escape_file = tmp_path / "outside_model.safetensors"
+    escape_file.write_bytes(b"E" * 1024)
+    moss_repo = engines["moss_tts_v1_5"]["repo"]
+    moss_rev = engines["moss_tts_v1_5"]["revision"]
+    moss_dir = hf_cache / ("models--" + moss_repo.replace("/", "--"))
+    moss_snap = moss_dir / "snapshots" / moss_rev
+    moss_snap.mkdir(parents=True, exist_ok=True)
+    (moss_snap / "model.safetensors").symlink_to(escape_file)
+    assert runner._has_hf_repo_cache(moss_repo, moss_rev) is False
+
+    # 3. Seed an older unused repo (voxcpm2) with its own shared blob + an already-kept repo (ming_3_tts).
+    vox_repo = engines["voxcpm2"]["repo"]
+    vox_dir = hf_cache / ("models--" + vox_repo.replace("/", "--"))
+    vox_snap = vox_dir / "snapshots" / "rev1"
+    vox_snap.mkdir(parents=True, exist_ok=True)
+    vox_blob = shared_blobs / "orphan_vox_blob"
+    vox_blob.write_bytes(b"V" * 8192)
+    (vox_snap / "weights.bin").symlink_to(vox_blob)
+    os.utime(vox_dir, (1000, 1000))
+    os.utime(moss_dir, (2000, 2000))
+    os.utime(drama_dir, (3000, 3000))
+
+    # Simulate low free disk space so eviction runs.
+    disk_calls = {"n": 0}
+
+    def _fake_disk_usage(_path):
+        disk_calls["n"] += 1
+        free = 1 * 1024**3 if disk_calls["n"] <= 2 else 100 * 1024**3
+        return types.SimpleNamespace(total=200 * 1024**3, used=200 * 1024**3 - free, free=free)
+
+    monkeypatch.setattr(shutil, "disk_usage", _fake_disk_usage)
+
+    reclaimed = runner.reclaim_unused_model_cache(
+        required_free_bytes=50 * 1024**3,
+        keep_engine_ids=("fish_drama3",),
+    )
+    assert reclaimed > 0
+    # Oldest unused repo evicted; kept repo and its shared blob preserved; orphan shared blob pruned.
+    assert not vox_dir.exists()
+    assert not vox_blob.exists()
+    assert drama_dir.exists()
+    assert shared_target.exists()
+
+
+
 
 
 

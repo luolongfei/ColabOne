@@ -955,7 +955,7 @@ def _is_inline_tag_unit(unit: str) -> bool:
 def _has_speakable_text(text: str) -> bool:
     cleaned = _PINYIN_TAG_RE.sub(r"\1", text)
     cleaned = _NON_SPEAKABLE_INLINE_TAG_RE.sub("", cleaned)
-    return bool(cleaned.strip())
+    return any(ch.isalnum() for ch in cleaned)
 
 
 def _split_by_units(text: str, max_chars: int) -> list[str]:
@@ -3189,6 +3189,47 @@ _WORKER_COMMON_HEADER = textwrap.dedent(
         ]
 
 
+    def _supports_native_bf16(torch_mod) -> bool:
+        \"\"\"Return True only on Ampere+ CUDA GPUs with native (non-emulated) BF16.\"\"\"
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is None or not callable(getattr(cuda_mod, "is_available", None)):
+            return False
+        try:
+            if not cuda_mod.is_available():
+                return False
+        except Exception:
+            return False
+        cap_checked = False
+        major = 0
+        cap_fn = getattr(cuda_mod, "get_device_capability", None)
+        if callable(cap_fn):
+            try:
+                major = int(cap_fn()[0])
+                cap_checked = True
+            except TypeError:
+                try:
+                    major = int(cap_fn(0)[0])
+                    cap_checked = True
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        if cap_checked and major < 8:
+            return False
+        bf16_fn = getattr(cuda_mod, "is_bf16_supported", None)
+        if callable(bf16_fn):
+            try:
+                return bool(bf16_fn(including_emulation=False))
+            except TypeError:
+                try:
+                    return bool(bf16_fn())
+                except Exception:
+                    return cap_checked and major >= 8
+            except Exception:
+                return cap_checked and major >= 8
+        return cap_checked and major >= 8
+
+
     def _release_warm_state(state: dict) -> None:
         \"\"\"Evict any previously cached model/bundle in `state` before loading a different key.\"\"\"
         if not state:
@@ -3828,7 +3869,7 @@ _QWEN3_TTS_WORKER_BODY = textwrap.dedent(
         device_map = "cuda:0" if use_cuda else "cpu"
         dtype = (
             torch.bfloat16
-            if (use_cuda and torch.cuda.is_bf16_supported())
+            if _supports_native_bf16(torch)
             else (torch.float16 if use_cuda else torch.float32)
         )
 
@@ -4496,7 +4537,7 @@ _FISH_S2_PRO_WORKER_BODY = textwrap.dedent(
             device = "cuda" if use_cuda else "cpu"
             dtype = (
                 torch.bfloat16
-                if (use_cuda and torch.cuda.is_bf16_supported())
+                if _supports_native_bf16(torch)
                 else (torch.float16 if use_cuda else torch.float32)
             )
             dtype_label = (
@@ -4919,11 +4960,7 @@ _INDEXTTS2_WORKER_BODY = textwrap.dedent(
                 raise FileNotFoundError(f"在 {model_dir} 中未找到 IndexTTS2 配置文件 config.yaml")
 
             use_cuda = bool(getattr(torch, "cuda", None) is not None and torch.cuda.is_available())
-            use_bf16 = bool(
-                use_cuda
-                and callable(getattr(torch.cuda, "is_bf16_supported", None))
-                and torch.cuda.is_bf16_supported()
-            )
+            use_bf16 = _supports_native_bf16(torch)
             init_sig = inspect.signature(IndexTTSClass.__init__)
             supports_bf16_arg = "use_bf16" in init_sig.parameters
             init_kwargs = {
@@ -5364,6 +5401,8 @@ class ColabOneWarmTtsWorker:
                 proc.stdin.flush()
 
             deadline = time.monotonic() + max(5.0, float(timeout))
+            last_noted_at = 0.0
+            last_noted_line = ""
             while True:
                 try:
                     _check_cancelled()
@@ -5436,6 +5475,21 @@ class ColabOneWarmTtsWorker:
                         log_stream.flush()
                     except OSError:
                         pass
+                stripped_line = cleaned.strip()
+                if task is not None and stripped_line:
+                    now_mono = time.monotonic()
+                    is_seg_done = (
+                        stripped_line.startswith("[colabone-tts]")
+                        and "segment " in stripped_line
+                        and stripped_line.endswith(" done")
+                    )
+                    if is_seg_done or (
+                        now_mono - last_noted_at >= 5.0
+                        and stripped_line != last_noted_line
+                    ):
+                        last_noted_at = now_mono
+                        last_noted_line = stripped_line
+                        _safe_task_note(task, stripped_line[:250])
         except (BrokenPipeError, OSError, ValueError):
             self.close()
             _check_cancelled()
@@ -5661,8 +5715,19 @@ class ColabOneRemoteTtsRunner:
         if snapshots_dir.is_symlink() or not snapshots_dir.is_dir():
             return False
         try:
+            hf_cache_resolved = hf_cache.resolve(strict=True)
             model_dir_resolved = model_dir.resolve(strict=True)
         except OSError:
+            return False
+        shared_blobs_dir = hf_cache / "blobs"
+        allow_shared_blobs = not shared_blobs_dir.is_symlink()
+        shared_blobs_resolved = hf_cache_resolved / "blobs"
+
+        def _is_contained_cache_target(resolved: Path) -> bool:
+            if resolved.is_relative_to(model_dir_resolved):
+                return True
+            if allow_shared_blobs and resolved.is_relative_to(shared_blobs_resolved):
+                return True
             return False
 
         def _snapshot_has_weights(snap_dir: Path) -> bool:
@@ -5682,7 +5747,8 @@ class ColabOneRemoteTtsRunner:
                             continue
                         try:
                             resolved = fpath.resolve(strict=True)
-                            resolved.relative_to(model_dir_resolved)
+                            if not _is_contained_cache_target(resolved):
+                                return False
                             if not resolved.is_file() or resolved.stat().st_size <= 0:
                                 return False
                             has_weight_file = True
@@ -5695,7 +5761,8 @@ class ColabOneRemoteTtsRunner:
                 for root_p, idx_path in index_files:
                     try:
                         idx_resolved = idx_path.resolve(strict=True)
-                        idx_resolved.relative_to(model_dir_resolved)
+                        if not _is_contained_cache_target(idx_resolved):
+                            return False
                         if not idx_resolved.is_file() or idx_resolved.stat().st_size <= 0:
                             return False
                         idx_data = json.loads(
@@ -5720,7 +5787,8 @@ class ColabOneRemoteTtsRunner:
                             return False
                         try:
                             shard_resolved = (root_p / shard_rel).resolve(strict=True)
-                            shard_resolved.relative_to(model_dir_resolved)
+                            if not _is_contained_cache_target(shard_resolved):
+                                return False
                             if (
                                 not shard_resolved.is_file()
                                 or shard_resolved.stat().st_size <= 0
@@ -5819,6 +5887,166 @@ class ColabOneRemoteTtsRunner:
             return vox_mib if vox_mib > 0 else _VOXCPM2_BOOTSTRAP_DISK_MIB
         return _VOXCPM2_BOOTSTRAP_DISK_MIB
 
+    def reclaim_unused_model_cache(
+        self,
+        required_free_bytes: int,
+        *,
+        keep_engine_ids: Sequence[str] = (),
+        task: Any = None,
+    ) -> int:
+        """Reclaim local disk space by evicting oldest unused HF model caches in `_hf_cache`.
+
+        Only removes re-downloadable Hugging Face model snapshots/blobs for TTS engines
+        not in ``keep_engine_ids``. Never touches user outputs, voice previews, preset
+        anchors, venvs, or any blob still referenced by a kept engine.
+        """
+        if required_free_bytes <= 0 or self.engines_dir.is_symlink():
+            return 0
+        hf_cache = self.engines_dir / "_hf_cache"
+        if hf_cache.is_symlink() or not hf_cache.is_dir():
+            return 0
+        try:
+            start_free = int(shutil.disk_usage(hf_cache).free)
+        except OSError:
+            return 0
+        if start_free >= required_free_bytes:
+            return 0
+
+        keep_set = {str(eid).strip() for eid in keep_engine_ids if str(eid).strip()}
+        keep_model_dirs: set[str] = set()
+        for eid in keep_set:
+            spec = self.engines_by_id.get(eid)
+            if not isinstance(spec, dict):
+                continue
+            for repo_key in ("repo", "aux_repo", "custom_voice_repo"):
+                repo_val = str(spec.get(repo_key) or "").strip()
+                if repo_val and "/" in repo_val:
+                    keep_model_dirs.add("models--" + repo_val.replace("/", "--"))
+
+        # Release warm worker if it holds an engine we may evict.
+        try:
+            with self._warm_state_lock:
+                warm_eid = (
+                    self._warm_worker.engine_id
+                    if self._warm_worker is not None
+                    else ""
+                )
+            if warm_eid and warm_eid not in keep_set:
+                self.release_warm_worker(reason="disk_cache_eviction")
+        except Exception:
+            pass
+
+        candidates: list[tuple[float, Path]] = []
+        try:
+            for entry in hf_cache.iterdir():
+                if (
+                    entry.is_symlink()
+                    or not entry.is_dir()
+                    or not entry.name.startswith("models--")
+                    or entry.name in keep_model_dirs
+                ):
+                    continue
+                try:
+                    mtime = float(entry.stat().st_mtime)
+                except OSError:
+                    mtime = 0.0
+                candidates.append((mtime, entry))
+        except OSError:
+            return 0
+        if not candidates:
+            return 0
+
+        candidates.sort(key=lambda item: item[0])
+
+        def _prune_unreferenced_shared_blobs() -> None:
+            shared_blobs = hf_cache / "blobs"
+            if shared_blobs.is_symlink() or not shared_blobs.is_dir():
+                return
+            try:
+                shared_resolved = shared_blobs.resolve(strict=True)
+            except OSError:
+                return
+            referenced: set[Path] = set()
+            try:
+                for repo_dir in hf_cache.iterdir():
+                    if (
+                        repo_dir.is_symlink()
+                        or not repo_dir.is_dir()
+                        or not repo_dir.name.startswith("models--")
+                    ):
+                        continue
+                    for sub_name in ("blobs", "snapshots"):
+                        sub = repo_dir / sub_name
+                        if sub.is_symlink() or not sub.is_dir():
+                            continue
+                        for root_str, _dirs, files in os.walk(sub, followlinks=False):
+                            root_p = Path(root_str)
+                            for fname in files:
+                                fp = root_p / fname
+                                if fp.is_symlink():
+                                    try:
+                                        tgt = fp.resolve(strict=True)
+                                        if tgt.is_relative_to(shared_resolved):
+                                            referenced.add(tgt)
+                                    except (OSError, ValueError):
+                                        pass
+            except OSError:
+                return
+
+            try:
+                for root_str, _dirs, files in os.walk(shared_blobs, followlinks=False):
+                    root_p = Path(root_str)
+                    for fname in files:
+                        if fname.endswith(".refs") or fname.endswith(".lock"):
+                            continue
+                        fp = root_p / fname
+                        if fp.is_symlink():
+                            continue
+                        try:
+                            fp_resolved = fp.resolve(strict=True)
+                        except OSError:
+                            continue
+                        if fp_resolved not in referenced:
+                            try:
+                                fp.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            refs_file = root_p / f"{fname}.refs"
+                            if refs_file.exists() and not refs_file.is_symlink():
+                                try:
+                                    refs_file.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+            except OSError:
+                pass
+
+        evicted_names: list[str] = []
+        for _mtime, repo_dir in candidates:
+            shutil.rmtree(repo_dir, ignore_errors=True)
+            evicted_names.append(repo_dir.name)
+            _prune_unreferenced_shared_blobs()
+            try:
+                cur_free = int(shutil.disk_usage(hf_cache).free)
+            except OSError:
+                break
+            if cur_free >= required_free_bytes:
+                break
+
+        if not evicted_names:
+            return 0
+        try:
+            end_free = int(shutil.disk_usage(hf_cache).free)
+        except OSError:
+            end_free = start_free
+        freed_bytes = max(0, end_free - start_free)
+        if freed_bytes > 0 and task is not None:
+            _safe_task_note(
+                task,
+                f"远端磁盘空间紧张，已自动清理未使用的 TTS 模型缓存"
+                f"（释放 {freed_bytes / (1024.0**3):.1f} GiB），继续执行当前任务",
+            )
+        return freed_bytes
+
     def check_disk(
         self,
         engine: dict[str, Any],
@@ -5827,6 +6055,7 @@ class ColabOneRemoteTtsRunner:
         ref_audio_path: Path | str | None = None,
         voice_preset: str = "",
         preset: dict[str, Any] | None = None,
+        preserve_longcat: bool = False,
     ) -> None:
         if self.engines_dir.is_symlink():
             raise ValueError("TTS 引擎目录不能是符号链接")
@@ -5860,6 +6089,40 @@ class ColabOneRemoteTtsRunner:
                 f"无法检测远端磁盘空间，{label} 需要至少 {required_mib} MiB 可用磁盘空间"
             )
         required_bytes = required_mib * 1024 * 1024
+        if free_bytes < required_bytes:
+            keep_ids = [str(engine.get("id") or "").strip()]
+            if bootstrap_needed_mib > 0:
+                keep_ids.append("voxcpm2")
+            self.reclaim_unused_model_cache(
+                required_bytes,
+                keep_engine_ids=keep_ids,
+            )
+            try:
+                free_bytes = int(shutil.disk_usage(usage_path).free)
+            except OSError:
+                pass
+        if free_bytes < required_bytes:
+            runtime_root = getattr(self.runtime, "root", None)
+            if isinstance(runtime_root, (str, os.PathLike)) and str(runtime_root).strip():
+                try:
+                    from server.avatar_engines import ColabOneAvatarEngineManager
+
+                    av_mgr = ColabOneAvatarEngineManager(Path(runtime_root))
+                    av_mgr.reclaim_unused_weights(
+                        required_bytes,
+                        keep_longcat=True,
+                        keep_upscale_mode="",
+                    )
+                    free_bytes = int(shutil.disk_usage(usage_path).free)
+                    if free_bytes < required_bytes and not preserve_longcat:
+                        av_mgr.reclaim_unused_weights(
+                            required_bytes,
+                            keep_longcat=False,
+                            keep_upscale_mode="",
+                        )
+                        free_bytes = int(shutil.disk_usage(usage_path).free)
+                except Exception:
+                    pass
         if free_bytes < required_bytes:
             free_mib = free_bytes // (1024 * 1024)
             req_gib = required_mib / 1024.0
@@ -6397,7 +6660,9 @@ class ColabOneRemoteTtsRunner:
             marker_payload = dict(expected_fingerprint)
             marker_payload["ready_at"] = time.time()
             atomic_json(marker_path, marker_payload)
-            _safe_task_note(task, f"远端 TTS 引擎环境就绪：{engine_name}")
+            ready_msg = f"远端 TTS 引擎环境就绪：{engine_name}"
+            _safe_task_update(task, message=ready_msg)
+            _safe_task_note(task, ready_msg)
             return env_dir
 
     def _prepare_ref_audio_wav(
@@ -6658,6 +6923,7 @@ class ColabOneRemoteTtsRunner:
                         generated_wav = Path(segment_wavs[0][1])
                 else:
                     env_dir = self.ensure_engine_env(task, vox_engine, hf_token="")
+                    _safe_task_update(task, message=gen_msg)
                     worker_python = str(
                         self._require_venv_python(env_dir / ".venv", label="VoxCPM2")
                     )
@@ -8725,6 +8991,7 @@ class ColabOneRemoteTtsRunner:
             )
         else:
             env_dir = self.ensure_engine_env(task, engine, hf_token="")
+            _safe_task_update(task, message=start_msg)
             worker_python = str(
                 self._require_venv_python(env_dir / ".venv", label=engine_name)
             )

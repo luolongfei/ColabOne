@@ -284,7 +284,7 @@ MING_3_TTS_WORKER_BODY: str = textwrap.dedent(
             len(segments) > 1
             and _select_ming_task(seg0_text, "", "", voice_prompt, emotion_prompt)[0]
             == "voice_design"
-            and len(seg0_text) > 48
+            and len(seg0_text) > 24
         ):
             return True
         return False
@@ -410,12 +410,13 @@ MING_3_TTS_WORKER_BODY: str = textwrap.dedent(
                     else getattr(first_frag, "text", None)
                 )
                 frag_text = str(frag_text_raw).strip() if frag_text_raw else ""
-                work_dir.mkdir(parents=True, exist_ok=True)
-                seg0_anchor_wav = work_dir / "ming_seg0_anchor.wav"
-                _remove_stale_ming_file(seg0_anchor_wav)
-                _write_pcm16_wav(str(seg0_anchor_wav), frag_waveform, frag_sr)
-                if _is_valid_ming_wav(seg0_anchor_wav):
-                    return str(seg0_anchor_wav), (frag_text or seg_text)
+                if frag_text:
+                    work_dir.mkdir(parents=True, exist_ok=True)
+                    seg0_anchor_wav = work_dir / "ming_seg0_anchor.wav"
+                    _remove_stale_ming_file(seg0_anchor_wav)
+                    _write_pcm16_wav(str(seg0_anchor_wav), frag_waveform, frag_sr)
+                    if _is_valid_ming_wav(seg0_anchor_wav):
+                        return str(seg0_anchor_wav), frag_text
         return out_wav, seg_text
 
 
@@ -446,6 +447,136 @@ MING_3_TTS_WORKER_BODY: str = textwrap.dedent(
         if isinstance(output, (str, Path, os.PathLike, bool)):
             return None, default_sr
         return output, default_sr
+
+
+    def _patch_ming_istft_fp32(torch_mod) -> None:
+        \"\"\"Keep Ming-3.0-TTS ISTFTHead/ISTFT complex math in FP32/complex64.
+
+        PyTorch 2.10+ promotes ``1j * bfloat16`` to experimental ``BComplex32``
+        whose CUDA ``mul`` and cuFFT ``irfft`` kernels are unimplemented, and
+        ``.to(dtype=bfloat16)`` also downcasts ``ISTFT.window`` to bfloat16.
+        \"\"\"
+        try:
+            from ming_tiny import istft as _ming_istft
+        except Exception:
+            return
+
+        from contextlib import nullcontext as _nullcontext
+
+        def _fp32_autocast(tensor):
+            autocast_fn = getattr(torch_mod, "autocast", None)
+            if not callable(autocast_fn):
+                return _nullcontext()
+            dev_type = getattr(getattr(tensor, "device", None), "type", None) or "cuda"
+            try:
+                return autocast_fn(device_type=dev_type, enabled=False)
+            except Exception:
+                return _nullcontext()
+
+        istft_cls = getattr(_ming_istft, "ISTFT", None)
+        if istft_cls is not None:
+            orig_istft_fwd = getattr(istft_cls, "forward", None)
+            if callable(orig_istft_fwd) and not getattr(
+                orig_istft_fwd, "_colabone_istft_fp32_patched", False
+            ):
+                def _safe_istft_forward(
+                    self,
+                    spec,
+                    audio_buffer=None,
+                    window_buffer=None,
+                    streaming=False,
+                    last_chunk=False,
+                ):
+                    with _fp32_autocast(spec):
+                        c64 = getattr(torch_mod, "complex64", None)
+                        c128 = getattr(torch_mod, "complex128", None)
+                        if (
+                            c64 is not None
+                            and getattr(spec, "dtype", None) not in (c64, c128)
+                            and hasattr(spec, "to")
+                        ):
+                            spec = spec.to(dtype=c64)
+                        f32 = getattr(torch_mod, "float32", None)
+                        win = getattr(self, "window", None)
+                        if (
+                            win is not None
+                            and f32 is not None
+                            and hasattr(win, "to")
+                            and getattr(win, "dtype", None) != f32
+                        ):
+                            win_f32 = win.to(device=spec.device, dtype=f32)
+                            if (
+                                hasattr(self, "_buffers")
+                                and isinstance(self._buffers, dict)
+                                and "window" in self._buffers
+                            ):
+                                self._buffers["window"] = win_f32
+                            else:
+                                self.window = win_f32
+                        if (
+                            audio_buffer is not None
+                            and f32 is not None
+                            and hasattr(audio_buffer, "to")
+                            and getattr(audio_buffer, "dtype", None) != f32
+                        ):
+                            audio_buffer = audio_buffer.to(dtype=f32)
+                        if (
+                            window_buffer is not None
+                            and f32 is not None
+                            and hasattr(window_buffer, "to")
+                            and getattr(window_buffer, "dtype", None) != f32
+                        ):
+                            window_buffer = window_buffer.to(dtype=f32)
+                        return orig_istft_fwd(
+                            self,
+                            spec,
+                            audio_buffer=audio_buffer,
+                            window_buffer=window_buffer,
+                            streaming=streaming,
+                            last_chunk=last_chunk,
+                        )
+
+                _safe_istft_forward._colabone_istft_fp32_patched = True  # type: ignore[attr-defined]
+                istft_cls.forward = _safe_istft_forward
+
+        head_cls = getattr(_ming_istft, "ISTFTHead", None)
+        if head_cls is not None:
+            orig_head_fwd = getattr(head_cls, "forward", None)
+            if callable(orig_head_fwd) and not getattr(
+                orig_head_fwd, "_colabone_istft_fp32_patched", False
+            ):
+                def _safe_head_forward(
+                    self,
+                    x,
+                    audio_buffer=None,
+                    window_buffer=None,
+                    streaming=False,
+                    last_chunk=False,
+                ):
+                    x_pred = self.out(x)
+                    with _fp32_autocast(x_pred):
+                        x_pred_f32 = x_pred.transpose(1, 2).float()
+                        mag, p = x_pred_f32.chunk(2, dim=1)
+                        mag = torch_mod.exp(mag)
+                        mag = torch_mod.clip(mag, max=1e2)
+                        cos_p = torch_mod.cos(p)
+                        sin_p = torch_mod.sin(p)
+                        complex_fn = getattr(torch_mod, "complex", None)
+                        if callable(complex_fn):
+                            spec = complex_fn(mag * cos_p, mag * sin_p)
+                        else:
+                            spec = mag * (cos_p + 1j * sin_p)
+                        audio, audio_buffer, window_buffer = self.istft(
+                            spec,
+                            audio_buffer=audio_buffer,
+                            window_buffer=window_buffer,
+                            streaming=streaming,
+                            last_chunk=last_chunk,
+                        )
+                    return audio.unsqueeze(1), x_pred_f32, audio_buffer, window_buffer
+
+                _safe_head_forward._colabone_istft_fp32_patched = True  # type: ignore[attr-defined]
+                head_cls.forward = _safe_head_forward
 
 
     def _patch_ming_torchaudio_save() -> None:
@@ -505,6 +636,7 @@ MING_3_TTS_WORKER_BODY: str = textwrap.dedent(
 
         _patch_torchaudio_load_soundfile()
         _patch_ming_torchaudio_save()
+        _patch_ming_istft_fp32(torch)
 
         use_cuda = torch.cuda.is_available()
         device = "cuda:0" if use_cuda else "cpu"

@@ -960,7 +960,7 @@ const visibleFields = computed(() => {
       }
       if (
         f.key === "pipeline.emotion_prompt" &&
-        (engine.id === "moss_tts_v1_5" || engine.id === "voxcpm2")
+        engine.id === "moss_tts_v1_5"
       ) {
         return false;
       }
@@ -3063,8 +3063,7 @@ const currentVoicePrefetchScopeKey = computed(() => {
   const engine = selectedTtsEngine.value;
   if (!wf || !engine || !isTtsAudioSource.value) return "";
   const voicePromptVisible = engine.supports_voice_design !== false;
-  const emotionPromptVisible =
-    engine.id !== "moss_tts_v1_5" && engine.id !== "voxcpm2";
+  const emotionPromptVisible = engine.id !== "moss_tts_v1_5";
   return JSON.stringify([
     wf.id,
     engine.id,
@@ -3134,7 +3133,7 @@ const voicePreviewPrefetchActive = computed(() => {
 const voicePreviewCanOfflinePlay = computed(() => {
   if (hasUploadedVoicePreviewRefAudio.value) return false;
   const presetId = selectedVoicePresetId.value;
-  if (!presetId || presetId === "custom") return false;
+  if (!presetId) return false;
   return Boolean(readyVoicePresetMap.value[presetId]);
 });
 const activeVoicePreviewTask = computed(() => {
@@ -3252,13 +3251,12 @@ function computeVoicePreviewSignature(params: {
   emotionRefMarker: string;
 }): string {
   return JSON.stringify([
-    params.workflowId,
     params.engineId,
     params.voicePresetId,
     params.previewText,
     params.voicePrompt,
     params.emotionPrompt,
-    params.refText,
+    params.refAudioMarker ? params.refText : "",
     params.refAudioMarker,
     params.emotionRefMarker,
   ]);
@@ -3280,7 +3278,7 @@ const currentVoicePreviewSignature = computed(() => {
     engine && engine.supports_voice_design !== false,
   );
   const emotionPromptVisible = Boolean(
-    engine && engine.id !== "moss_tts_v1_5" && engine.id !== "voxcpm2",
+    engine && engine.id !== "moss_tts_v1_5",
   );
   return computeVoicePreviewSignature({
     workflowId: wf?.id || "",
@@ -3503,8 +3501,7 @@ function markVoicePresetReadyInCurrentScope(
 
 function buildVoicePreviewPromptsForEngine(engine: ComfyTtsEngineSpec) {
   const voicePromptVisible = engine.supports_voice_design !== false;
-  const emotionPromptVisible =
-    engine.id !== "moss_tts_v1_5" && engine.id !== "voxcpm2";
+  const emotionPromptVisible = engine.id !== "moss_tts_v1_5";
   return {
     voicePrompt: voicePromptVisible
       ? String(fieldValues.value["pipeline.voice_prompt"] ?? "").trim()
@@ -3547,6 +3544,14 @@ async function refreshLocalReadyVoicePresets() {
     voice_prompt: voicePrompt,
     emotion_prompt: emotionPrompt,
   }));
+  if (engine.supports_voice_design !== false && voicePrompt) {
+    items.push({
+      voice_preset: "custom",
+      preview_text: customText,
+      voice_prompt: voicePrompt,
+      emotion_prompt: emotionPrompt,
+    });
+  }
   const gen = ++voicePreviewLookupGen;
   try {
     const res = (await colabOneCommand("comfyui.tts.preview.cache.lookup", {
@@ -3813,7 +3818,7 @@ async function tryPlayLocalOrCachedVoicePreview(
   presetId: string,
   opts: { autoPlay: boolean; triggerPrefetch: boolean; reqGen?: number },
 ): Promise<"played" | "miss" | "handled_or_superseded"> {
-  if (hasUploadedVoicePreviewRefAudio.value || !presetId || presetId === "custom") {
+  if (hasUploadedVoicePreviewRefAudio.value || !presetId) {
     return "miss";
   }
   const wf = selectedWorkflow.value;
@@ -4422,7 +4427,8 @@ async function triggerVoicePreview() {
   if (
     !hasUploadedVoicePreviewRefAudio.value &&
     selectedVoicePresetId.value &&
-    selectedVoicePresetId.value !== "custom"
+    (selectedVoicePresetId.value !== "custom" ||
+      engine.supports_voice_design !== false)
   ) {
     const lookupGen = ++voicePreviewReqGen;
     voicePreviewLookingUp.value = true;
@@ -4474,29 +4480,27 @@ async function triggerVoicePreview() {
   const previewText =
     voicePreviewText.value.trim() || voicePreviewDefaultText.value;
   const voicePromptVisible = engine.supports_voice_design !== false;
-  const emotionPromptVisible =
-    engine.id !== "moss_tts_v1_5" && engine.id !== "voxcpm2";
+  const emotionPromptVisible = engine.id !== "moss_tts_v1_5";
   const voicePrompt = voicePromptVisible
     ? String(fieldValues.value["pipeline.voice_prompt"] ?? "").trim()
     : "";
   const emotionPrompt = emotionPromptVisible
     ? String(fieldValues.value["pipeline.emotion_prompt"] ?? "").trim()
     : "";
-  const refText = String(
-    fieldValues.value["pipeline.voice_ref_text"] ?? "",
-  ).trim();
+  const hasVoiceRefAudio = Boolean(
+    uploadedInputIds.value["pipeline.voice_ref_audio"] ||
+      pendingUploads.value["pipeline.voice_ref_audio"] ||
+      draftMediaMeta.value["pipeline.voice_ref_audio"],
+  );
+  const refText = hasVoiceRefAudio
+    ? String(fieldValues.value["pipeline.voice_ref_text"] ?? "").trim()
+    : "";
   const emotionRefField = wf.fields.find(
     (f) => f.key === "pipeline.emotion_ref_audio",
   );
   const emotionRefVisible = Boolean(
     emotionRefField &&
       isWorkflowFieldVisible(emotionRefField, fieldValues.value),
-  );
-
-  const hasVoiceRefAudio = Boolean(
-    uploadedInputIds.value["pipeline.voice_ref_audio"] ||
-      pendingUploads.value["pipeline.voice_ref_audio"] ||
-      draftMediaMeta.value["pipeline.voice_ref_audio"],
   );
   const cloneOnlyMissingVoiceRef = voiceRefRequired.value && !hasVoiceRefAudio;
   if (cloneOnlyMissingVoiceRef) {
@@ -5229,7 +5233,8 @@ function onFieldValueUpdate(
   } else if (
     field.key === "pipeline.voice_prompt" ||
     field.key === "pipeline.emotion_prompt" ||
-    field.key === "pipeline.voice_ref_text"
+    (field.key === "pipeline.voice_ref_text" &&
+      hasUploadedVoicePreviewRefAudio.value)
   ) {
     if (
       activeVoicePreviewTaskId.value ||
@@ -6387,7 +6392,7 @@ function resetFields() {
 const MAX_IMAGE_INPUT_BYTES = 16 * 1024 ** 2;
 const MAX_AUDIO_INPUT_BYTES = 64 * 1024 ** 2;
 const IMAGE_EXT_RE = /[^/\\]\.(png|jpe?g|webp)$/i;
-const AUDIO_EXT_RE = /\.(wav|mp3|flac|ogg|m4a)$/i;
+const AUDIO_EXT_RE = /[^/\\]\.(wav|mp3|flac|ogg|m4a)$/i;
 
 interface ColabOneMediaUploadResult {
   ok: boolean;
