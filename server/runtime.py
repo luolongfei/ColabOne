@@ -1073,6 +1073,7 @@ class ColabOneRuntime:
                 "comfyui_live_studio",
                 "comfyui_fashion_tryon",
                 "comfyui_fashion_pose_studio",
+                "comfyui_fashion_pose_3d",
                 "comfyui_share_guard",
                 "idle_release_modes",
                 "comfyui_workflow_queue",

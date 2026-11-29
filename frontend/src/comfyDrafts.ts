@@ -7,6 +7,7 @@ import {
 import {
   COLABONE_FASHION_GARMENT_ROLES_KEY,
   COLABONE_FASHION_MODEL_ROLES_KEY,
+  COLABONE_FASHION_POSE_3D_SLOT_KEYS,
   COLABONE_FASHION_POSE_REF_SLOT_KEYS,
   COLABONE_FASHION_POSE_SHOTS_KEY,
   COLABONE_VOICE_PRESET_ID_RE,
@@ -633,17 +634,19 @@ export function mergeColabOneWorkflowDraftFields(
         continue;
       }
       if (field.key === COLABONE_FASHION_POSE_SHOTS_KEY) {
-        const activePoseRefKeys = COLABONE_FASHION_POSE_REF_SLOT_KEYS.filter(
-          (slotKey) =>
-            Boolean(
-              validMedia &&
-                hasOwn(validMedia, slotKey) &&
-                validMedia[slotKey]?.filename,
-            ),
+        const activePoseMediaKeys = [
+          ...COLABONE_FASHION_POSE_REF_SLOT_KEYS,
+          ...COLABONE_FASHION_POSE_3D_SLOT_KEYS,
+        ].filter((slotKey) =>
+          Boolean(
+            validMedia &&
+              hasOwn(validMedia, slotKey) &&
+              validMedia[slotKey]?.filename,
+          ),
         );
         merged[field.key] = pruneColabOneFashionPoseShotsForMedia(
           raw,
-          activePoseRefKeys,
+          activePoseMediaKeys,
         );
         continue;
       }

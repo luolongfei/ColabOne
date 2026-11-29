@@ -10031,3 +10031,65 @@ func TestReleaseModesPersistenceConfigureAndCUAutoRelease(t *testing.T) {
 		}
 	})
 }
+
+func TestControllerFashionPose3dCapabilityGuard(t *testing.T) {
+	// 1) Mixed-type JSON arrays in pipeline.pose_shots and inputs["pipeline.pose_3d_*"] are both detected.
+	if !requestUsesFashionPose3d(map[string]any{
+		"overrides": map[string]any{
+			"pipeline.pose_shots": `[123, "bad", {"kind": "pose3d", "slot_key": "pipeline.pose_3d_1"}]`,
+		},
+	}) {
+		t.Fatalf("expected mixed-type pose_shots array containing pose3d to be detected")
+	}
+	if !requestUsesFashionPose3d(map[string]any{
+		"inputs": map[string]any{
+			"pipeline.pose_3d_12": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		},
+	}) {
+		t.Fatalf("expected pipeline.pose_3d_12 input to be detected")
+	}
+	if requestUsesFashionPose3d(map[string]any{
+		"overrides": map[string]any{
+			"pipeline.pose_shots": `[{"kind":"preset","preset_id":"pose_1"}]`,
+		},
+	}) {
+		t.Fatalf("expected preset-only pose_shots not to require pose_3d capability")
+	}
+
+	// 2) When a ready remote lacks both comfyui_fashion_pose_3d and comfyui_fashion_pose_studio,
+	//    comfyui.run must surface the specific 3D upgrade hint (not the generic pose_studio hint).
+	h := newTestHarness(t, false)
+	defer h.ctrl.Close()
+
+	h.ctrl.builtinWFsOnce.Do(func() {})
+	h.ctrl.cachedBuiltinWFs = []map[string]any{
+		{
+			"id":       "fashion-tryon-h3",
+			"pipeline": map[string]any{"kind": "fashion_tryon"},
+		},
+	}
+
+	h.ctrl.mu.Lock()
+	h.ctrl.data["runtime"] = map[string]any{
+		"state":        "ready",
+		"id":           "rt-pose3d-cap",
+		"capabilities": []any{"comfyui", "comfyui_fashion_tryon"},
+	}
+	h.ctrl.mu.Unlock()
+
+	_, err := h.ctrl.Command(context.Background(), "comfyui.run", map[string]any{
+		"workflow_id": "fashion-tryon-h3",
+		"overrides": map[string]any{
+			"pipeline.pose_shots": `[{"kind":"pose3d","slot_key":"pipeline.pose_3d_1","view":"front","note":""}]`,
+		},
+		"inputs": map[string]any{
+			"pipeline.pose_3d_1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		},
+	})
+	if err == nil {
+		t.Fatalf("expected capability error for fashion pose3d on legacy remote")
+	}
+	if err.Error() != colabOneFashionPose3dUpgradeHint {
+		t.Fatalf("expected pose3d upgrade hint %q, got %q", colabOneFashionPose3dUpgradeHint, err.Error())
+	}
+}

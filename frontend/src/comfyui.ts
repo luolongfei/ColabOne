@@ -1,7 +1,9 @@
 import { colabOneCommand } from "./api";
 import {
+  COLABONE_FASHION_MAX_POSE_3D,
   COLABONE_FASHION_MAX_POSE_REFS,
   COLABONE_FASHION_MAX_POSE_SHOTS,
+  COLABONE_FASHION_POSE_3D_SLOT_KEYS,
   COLABONE_FASHION_POSE_REF_SLOT_KEYS,
   COLABONE_FASHION_POSE_SHOTS_KEY,
   parseColabOneFashionPoseShots,
@@ -599,7 +601,27 @@ export function buildColabOneWorkflowOverrides(
       }
     } else {
       if (typeof rawValue === "string") {
-        overrides[field.key] = rawValue.trim();
+        const trimmedStr = rawValue.trim();
+        if (field.key === COLABONE_FASHION_POSE_SHOTS_KEY && trimmedStr) {
+          // Strip frontend-only 3D rig JSON (`pose_data`) from wire overrides so comfyui.run
+          // payloads and queued task records stay compact (~15x smaller) while local drafts
+          // retain full lossless 3D joint state for re-editing.
+          const parsedShots = parseColabOneFashionPoseShots(trimmedStr);
+          if (parsedShots !== null) {
+            const wireShots = parsedShots.map((shot) => {
+              if (shot.kind === "pose3d" && "pose_data" in shot) {
+                const { pose_data: _omitted, ...rest } = shot;
+                return rest;
+              }
+              return shot;
+            });
+            overrides[field.key] = serializeColabOneFashionPoseShots(wireShots);
+          } else {
+            overrides[field.key] = trimmedStr;
+          }
+        } else {
+          overrides[field.key] = trimmedStr;
+        }
       } else if (typeof rawValue === "number" && Number.isFinite(rawValue)) {
         overrides[field.key] = String(normalizeZero(rawValue));
       } else {
@@ -1666,8 +1688,10 @@ export function isColabOneVoiceRefTextRequired(
 }
 
 export {
+  COLABONE_FASHION_MAX_POSE_3D,
   COLABONE_FASHION_MAX_POSE_REFS,
   COLABONE_FASHION_MAX_POSE_SHOTS,
+  COLABONE_FASHION_POSE_3D_SLOT_KEYS,
   COLABONE_FASHION_POSE_REF_SLOT_KEYS,
   COLABONE_FASHION_POSE_SHOTS_KEY,
   parseColabOneFashionPoseShots,
@@ -1716,6 +1740,7 @@ export const COLABONE_FASHION_MANAGED_FIELD_KEYS: ReadonlySet<string> =
     COLABONE_FASHION_GARMENT_ROLES_KEY,
     COLABONE_FASHION_POSE_SHOTS_KEY,
     ...COLABONE_FASHION_POSE_REF_SLOT_KEYS,
+    ...COLABONE_FASHION_POSE_3D_SLOT_KEYS,
     "pipeline.shot_pack",
     ...COLABONE_FASHION_POSE_TOGGLE_KEYS,
     "pipeline.custom_pose_prompts",
@@ -1967,6 +1992,21 @@ export function pickColabOneNextFashionPoseRefSlotKeys(
   const occupied = new Set<string>(occupiedSlotKeys);
   const picked: string[] = [];
   for (const key of COLABONE_FASHION_POSE_REF_SLOT_KEYS) {
+    if (picked.length >= count) break;
+    if (!occupied.has(key)) {
+      picked.push(key);
+    }
+  }
+  return picked;
+}
+
+export function pickColabOneNextFashionPose3dSlotKeys(
+  occupiedSlotKeys: readonly string[],
+  count: number,
+): string[] {
+  const occupied = new Set<string>(occupiedSlotKeys);
+  const picked: string[] = [];
+  for (const key of COLABONE_FASHION_POSE_3D_SLOT_KEYS) {
     if (picked.length >= count) break;
     if (!occupied.has(key)) {
       picked.push(key);

@@ -753,6 +753,32 @@ func TestColabOneDesktopShareRuntimeOnlyMediaAndControllerGuards(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("fashion-tryon-h3 pose studio with comfyui_fashion_pose_studio failed: %v", err)
 	}
+	// Remote with comfyui_fashion_pose_studio but lacking comfyui_fashion_pose_3d must reject pose3d / pose_3d_1.
+	if _, err := ctrl.Command(ctx, "comfyui.run", map[string]any{
+		"workflow_id": "fashion-tryon-h3",
+		"overrides":   map[string]any{"pipeline.pose_shots": `[{"kind":"pose3d","slot_key":"pipeline.pose_3d_1","view":"front"}]`},
+		"inputs":      map[string]any{"pipeline.pose_3d_1": "0123456789abcdef0123456789abcdef"},
+	}); err == nil || !strings.Contains(err.Error(), "3D 人偶摆姿") {
+		t.Fatalf("fashion-tryon-h3 pose3d without comfyui_fashion_pose_3d expected upgrade hint, got %v", err)
+	}
+	mu.Lock()
+	caps = append(caps, "comfyui_fashion_pose_3d")
+	mu.Unlock()
+	ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":        "ready",
+			"id":           "ep-test",
+			"protocol":     7,
+			"capabilities": caps,
+		},
+	})
+	if _, err := ctrl.Command(ctx, "comfyui.run", map[string]any{
+		"workflow_id": "fashion-tryon-h3",
+		"overrides":   map[string]any{"pipeline.pose_shots": `[{"kind":"pose3d","slot_key":"pipeline.pose_3d_1","view":"front"}]`},
+		"inputs":      map[string]any{"pipeline.pose_3d_1": "0123456789abcdef0123456789abcdef"},
+	}); err != nil {
+		t.Fatalf("fashion-tryon-h3 pose3d with comfyui_fashion_pose_3d failed: %v", err)
+	}
 
 	// (e) TTS preview: skip_local_cache=true writes nothing to disk; >512 KiB cached hit with has_ref_audio
 	// does NOT write a preset-only requestKey into tts-preview-cache/index.json!

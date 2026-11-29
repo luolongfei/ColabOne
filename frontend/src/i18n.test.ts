@@ -4990,4 +4990,56 @@ describe("Guest output share locale isolation and cold-load bootstrap", () => {
     );
   });
 
+  it("translates 3D mannequin pose progress labels and guest share capability hints across all 6 locales", () => {
+    const cjkLeakRe = /[\u3400-\u9FFF\uF900-\uFAFF\u3000-\u303F\uFF01-\uFF5E]/;
+    const samples = [
+      "3D 姿势",
+      "3D 人偶姿势 1",
+      "第 1/2 张 · 3D 姿势 · Runway Stride",
+      "第 1/2 张 · 3D 姿势 · Runway Stride · 排队中（第 2 位）· 已用 5 秒",
+      "由内置 3D 人偶摆姿工作台渲染生成的姿态与景别参考图（第 1 张）。",
+      "宿主机当前算力版本暂不支持 AI 模特换装棚拍工作流，请联系分享者升级算力服务后再试",
+      "宿主机当前算力版本暂不支持姿势工作台与姿势参考图功能，请联系分享者升级算力服务后再试",
+      "宿主机当前算力版本暂不支持 3D 人偶摆姿功能，请联系分享者升级算力服务后再试",
+    ];
+
+    for (const loc of ALL_LOCALES) {
+      setColabOneLocale(loc, { persist: false, syncNative: false });
+      for (const sample of samples) {
+        const out = translateColabOneBackendText(sample, loc);
+        expect(tb(sample), `tb parity for ${loc}: ${sample}`).toBe(out);
+        if (loc === "zh-CN") {
+          expect(out).toBe(sample);
+          continue;
+        }
+        expect(out, `${loc} must translate "${sample}"`).not.toBe(sample);
+        if (loc === "en-US" || loc === "ko-KR") {
+          expect(
+            cjkLeakRe.test(out),
+            `CJK/fullwidth leak in ${loc}: "${sample}" => "${out}"`,
+          ).toBe(false);
+        }
+      }
+    }
+
+    // Verify exact labeled 3D progress translation in en-US and regional zh-HK wording
+    expect(
+      translateColabOneBackendText(
+        "第 1/2 张 · 3D 姿势 · Runway Stride · 排队中（第 2 位）· 已用 5 秒",
+        "en-US",
+      ),
+    ).toBe("Shot 1/2 · 3D Pose · Runway Stride · Queued (#2) · 5s elapsed");
+    expect(
+      translateColabOneBackendText(
+        "由内置 3D 人偶摆姿工作台渲染生成的姿态与景别参考图（第 1 张）。",
+        "zh-HK",
+      ),
+    ).toContain("內置");
+    expect(
+      translateColabOneBackendText(
+        "由内置 3D 人偶摆姿工作台渲染生成的姿态与景别参考图（第 1 张）。",
+        "zh-HK",
+      ),
+    ).toContain("生成");
+  });
 });

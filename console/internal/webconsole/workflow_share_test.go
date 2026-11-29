@@ -2417,18 +2417,18 @@ func TestWorkflowShareRuntimeOnlyMediaTTSIsolationErrorSanitizationAndI18n(t *te
 	)
 
 	var (
-		mu                   sync.Mutex
-		runtimeState         = "ready"
-		shareMediaCalled     bool
-		hostMediaCalled      bool
-		assetChunkSource     = "runtime"
-		lastAssetPayload     map[string]any
-		lastDeletePayload    map[string]any
-		lastTTSPreviewPl     map[string]any
-		lastTTSAssetPl       map[string]any
-		cacheLookupCalls     int
-		cacheReadCalls       int
-		bridgeErrToReturn    error
+		mu                sync.Mutex
+		runtimeState      = "ready"
+		shareMediaCalled  bool
+		hostMediaCalled   bool
+		assetChunkSource  = "runtime"
+		lastAssetPayload  map[string]any
+		lastDeletePayload map[string]any
+		lastTTSPreviewPl  map[string]any
+		lastTTSAssetPl    map[string]any
+		cacheLookupCalls  int
+		cacheReadCalls    int
+		bridgeErrToReturn error
 	)
 
 	outputBytes := []byte("runtime-only-video")
@@ -3299,14 +3299,14 @@ func TestWorkflowShareQueuePrivacyIsolationClearAndAutoRelease(t *testing.T) {
 	hostDownloadID := "70000000000000000000000000000007"
 
 	var (
-		mu                  sync.Mutex
-		capabilities        = []string{"comfyui", "comfyui_share_guard", "comfyui_workflow_queue"}
-		autoRelease         = map[string]any{"enabled": false, "state": "idle"}
-		comfyQueueRunning   = 1
-		comfyQueuePending   = 0
-		wfQueueLimit        = 10
-		wfQueuePending      = 4
-		tasks               = []map[string]any{}
+		mu                    sync.Mutex
+		capabilities          = []string{"comfyui", "comfyui_share_guard", "comfyui_workflow_queue"}
+		autoRelease           = map[string]any{"enabled": false, "state": "idle"}
+		comfyQueueRunning     = 1
+		comfyQueuePending     = 0
+		wfQueueLimit          = 10
+		wfQueuePending        = 4
+		tasks                 = []map[string]any{}
 		cancelledTaskIDs      = []string{}
 		queueClearPayloads    = [][]string{}
 		queueClearInjectExtra = false
@@ -3834,12 +3834,12 @@ func TestWorkflowShareQueuedTaskNeverStealsFallbackOutputs(t *testing.T) {
 	guestExplicitOutID := "eeee5555555555555555555555555555"
 
 	var (
-		mu             sync.Mutex
-		nextRunTaskID  = queuedTaskID
-		nextRunState   = "queued"
-		snapCaps       = []string{"comfyui", "comfyui_share_guard", "comfyui_workflow_queue"}
-		snapTasks      = []map[string]any{}
-		snapOutputs    = []map[string]any{}
+		mu            sync.Mutex
+		nextRunTaskID = queuedTaskID
+		nextRunState  = "queued"
+		snapCaps      = []string{"comfyui", "comfyui_share_guard", "comfyui_workflow_queue"}
+		snapTasks     = []map[string]any{}
+		snapOutputs   = []map[string]any{}
 	)
 	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
 		ConfigDir:  t.TempDir(),
@@ -3991,3 +3991,138 @@ func TestWorkflowShareQueuedTaskNeverStealsFallbackOutputs(t *testing.T) {
 	}
 }
 
+func TestWorkflowShareFashionPose3dCapabilityAndInputs(t *testing.T) {
+	dir := t.TempDir()
+	vault := newMemoryVault()
+	clock := newFakeClock(time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC))
+
+	var mu sync.Mutex
+	snapCaps := []string{"comfyui", "comfyui_share_guard", "comfyui_fashion_tryon"}
+	runCalls := 0
+	const ownedInputID = "11111111111111111111111111111111"
+	const unownedInputID = "22222222222222222222222222222222"
+
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir:  dir,
+		Vault:      vault,
+		FrontendFS: sampleFrontendFS,
+		Now:        clock.Now,
+		CallBridge: func(_ context.Context, action string, payload map[string]any) (string, error) {
+			switch action {
+			case "snapshot":
+				mu.Lock()
+				capsCopy := append([]string(nil), snapCaps...)
+				mu.Unlock()
+				b, _ := json.Marshal(map[string]any{
+					"runtime": map[string]any{
+						"state":        "ready",
+						"id":           "rt-share-pose3d",
+						"capabilities": capsCopy,
+					},
+					"workflows": []map[string]any{
+						{
+							"id":   "fashion-tryon-h3",
+							"name": "AI 模特换装棚拍",
+							"pipeline": map[string]any{
+								"kind": "fashion_tryon",
+							},
+							"fields": []map[string]any{
+								{"key": "pipeline.pose_shots", "field_type": "text"},
+								{"key": "pipeline.pose_3d_1", "field_type": "image"},
+							},
+						},
+					},
+					"comfy_outputs": []any{},
+				})
+				return string(b), nil
+			case "comfyui.input.upload":
+				return fmt.Sprintf(`{"id":%q,"filename":"pose3d_1.png"}`, ownedInputID), nil
+			case "comfyui.run":
+				mu.Lock()
+				runCalls++
+				mu.Unlock()
+				return `{"id":"33333333333333333333333333333333","state":"running","created_at":1780000000}`, nil
+			default:
+				return `{"ok":true}`, nil
+			}
+		},
+	})
+	defer wc.Close()
+
+	share, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
+		Label:       "Fashion 3D Pose Share",
+		WorkflowIDs: []string{"fashion-tryon-h3"},
+		TTLMode:     WorkflowShareTTLForever,
+	})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+	host := "127.0.0.1:3233"
+	cookie := activateShareCookie(t, wc.Handler(), host, extractShareKeyFromURL(t, share.URL))
+
+	// Upload a 3D mannequin PNG via guest share input endpoint so the share owns ownedInputID.
+	upRec := doShareCommand(t, wc.Handler(), host, cookie, "comfyui.input.upload", map[string]any{
+		"filename": "pose3d_1.png",
+		"data":     "data:image/png;base64,iVBORw0KGgo=",
+	}, nil)
+	if upRec.Code != http.StatusOK {
+		t.Fatalf("guest pose3d upload failed: %d %s", upRec.Code, upRec.Body.String())
+	}
+
+	// 1) Host lacks comfyui_fashion_pose_3d (and pose_studio): returns HTTP 400 with guest-safe 3D message.
+	recLegacy := doShareCommand(t, wc.Handler(), host, cookie, "comfyui.run", map[string]any{
+		"workflow_id": "fashion-tryon-h3",
+		"overrides": map[string]any{
+			"pipeline.pose_shots": `[{"kind":"pose3d","slot_key":"pipeline.pose_3d_1","view":"front","note":""}]`,
+		},
+		"inputs": map[string]any{
+			"pipeline.pose_3d_1": ownedInputID,
+		},
+	}, nil)
+	if recLegacy.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when host lacks comfyui_fashion_pose_3d, got %d %s", recLegacy.Code, recLegacy.Body.String())
+	}
+	if !strings.Contains(recLegacy.Body.String(), "宿主机当前算力版本暂不支持 3D 人偶摆姿功能，请联系分享者升级算力服务后再试") {
+		t.Fatalf("expected guest-safe 3D capability error, got %s", recLegacy.Body.String())
+	}
+	if strings.Contains(recLegacy.Body.String(), "立即热更新") {
+		t.Fatalf("guest error must never leak host hot-update instructions: %s", recLegacy.Body.String())
+	}
+
+	// 2) Unowned pipeline.pose_3d_1 input is rejected with 403 even when host supports all capabilities.
+	mu.Lock()
+	snapCaps = []string{"comfyui", "comfyui_share_guard", "comfyui_fashion_tryon", "comfyui_fashion_pose_studio", "comfyui_fashion_pose_3d"}
+	mu.Unlock()
+	recUnowned := doShareCommand(t, wc.Handler(), host, cookie, "comfyui.run", map[string]any{
+		"workflow_id": "fashion-tryon-h3",
+		"overrides": map[string]any{
+			"pipeline.pose_shots": `[{"kind":"pose3d","slot_key":"pipeline.pose_3d_1","view":"front","note":""}]`,
+		},
+		"inputs": map[string]any{
+			"pipeline.pose_3d_1": unownedInputID,
+		},
+	}, nil)
+	if recUnowned.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unowned pose_3d input, got %d %s", recUnowned.Code, recUnowned.Body.String())
+	}
+
+	// 3) Owned pipeline.pose_3d_1 with full capabilities succeeds and forwards to comfyui.run.
+	recOK := doShareCommand(t, wc.Handler(), host, cookie, "comfyui.run", map[string]any{
+		"workflow_id": "fashion-tryon-h3",
+		"overrides": map[string]any{
+			"pipeline.pose_shots": `[{"kind":"pose3d","slot_key":"pipeline.pose_3d_1","view":"front","note":""}]`,
+		},
+		"inputs": map[string]any{
+			"pipeline.pose_3d_1": ownedInputID,
+		},
+	}, nil)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid guest pose3d run, got %d %s", recOK.Code, recOK.Body.String())
+	}
+	mu.Lock()
+	gotRuns := runCalls
+	mu.Unlock()
+	if gotRuns != 1 {
+		t.Fatalf("expected exactly 1 forwarded comfyui.run call, got %d", gotRuns)
+	}
+}

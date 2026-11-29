@@ -2819,7 +2819,7 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^第 (\d+)\/(\d+) 张 · (参考姿势 · [^·]+?) · (.+)$/s,
+    re: /^第 (\d+)\/(\d+) 张 · ((?:参考姿势|3D 姿势) · [^·]+?) · (.+)$/s,
     format: (m, loc) => {
       const idx = m[1]!;
       const total = m[2]!;
@@ -2841,7 +2841,7 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^第 (\d+)\/(\d+) 张 · (参考姿势 · [^·]+)$/,
+    re: /^第 (\d+)\/(\d+) 张 · ((?:参考姿势|3D 姿势) · [^·]+)$/,
     format: (m, loc) => {
       const idx = m[1]!;
       const total = m[2]!;
@@ -2937,6 +2937,83 @@ const PATTERN_RULES: PatternRule[] = [
           return `参考画像ポーズ ${idx}`;
         case "ko-KR":
           return `참고 이미지 포즈 ${idx}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^3D 人偶姿势 (\d+)$/,
+    format: (m, loc) => {
+      const idx = m[1]!;
+      switch (loc) {
+        case "en-US":
+          return `3D Mannequin Pose ${idx}`;
+        case "zh-TW":
+        case "zh-HK":
+          return `3D 人偶姿勢 ${idx}`;
+        case "ja-JP":
+          return `3D マネキンポーズ ${idx}`;
+        case "ko-KR":
+          return `3D 마네킹 포즈 ${idx}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^3D 姿势 · (.+)$/,
+    format: (m, loc) => {
+      const name = m[1]!;
+      switch (loc) {
+        case "en-US":
+          return `3D Pose · ${name}`;
+        case "zh-TW":
+        case "zh-HK":
+          return `3D 姿勢 · ${name}`;
+        case "ja-JP":
+          return `3D ポーズ · ${name}`;
+        case "ko-KR":
+          return `3D 포즈 · ${name}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^3D 人偶姿势图 (\d+)$/,
+    format: (m, loc) => {
+      const idx = m[1]!;
+      switch (loc) {
+        case "en-US":
+          return `3D Mannequin Pose ${idx}`;
+        case "zh-TW":
+        case "zh-HK":
+          return `3D 人偶姿勢圖 ${idx}`;
+        case "ja-JP":
+          return `3D マネキンポーズ画像 ${idx}`;
+        case "ko-KR":
+          return `3D 마네킹 포즈 이미지 ${idx}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^由内置 3D 人偶摆姿工作台渲染生成的姿态与景别参考图（第 (\d+) 张）。$/,
+    format: (m, loc) => {
+      const idx = m[1]!;
+      switch (loc) {
+        case "en-US":
+          return `Pose and framing reference rendered by the built-in 3D mannequin workbench (slot #${idx}).`;
+        case "zh-TW":
+          return `由內建 3D 人偶擺姿工作台渲染產生的姿態與景別參考圖（第 ${idx} 張）。`;
+        case "zh-HK":
+          return `由內置 3D 人偶擺姿工作台渲染生成的姿態與景別參考圖（第 ${idx} 張）。`;
+        case "ja-JP":
+          return `内蔵の 3D マネキンポージングスタジオでレンダリングされたポーズ・構図参考画像（${idx} 枚目）。`;
+        case "ko-KR":
+          return `내장 3D 마네킹 포징 스튜디오에서 렌더링한 포즈 및 구도 참고 이미지 (${idx}번).`;
         default:
           return m[0];
       }
@@ -3205,7 +3282,7 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|输入图片)「(.+?)」不能是符号链接$/,
+    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|3D 人偶姿势图|输入图片)「(.+?)」不能是符号链接$/,
     format: (m, loc) => {
       const label = translateFashionImageLabel(m[1]!, m[2]!, loc);
       switch (loc) {
@@ -3225,7 +3302,7 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|输入图片)「(.+?)」文件不存在或已失效，请重新上传$/,
+    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|3D 人偶姿势图|输入图片)「(.+?)」文件不存在或已失效，请重新上传$/,
     format: (m, loc) => {
       const label = translateFashionImageLabel(m[1]!, m[2]!, loc);
       switch (loc) {
@@ -3245,7 +3322,7 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|输入图片)「(.+?)」仅支持 PNG、JPEG 或 WebP 图片格式（当前为 (.+?)）$/,
+    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|3D 人偶姿势图|输入图片)「(.+?)」仅支持 PNG、JPEG 或 WebP 图片格式（当前为 (.+?)）$/,
     format: (m, loc) => {
       const label = translateFashionImageLabel(m[1]!, m[2]!, loc);
       const rawExt = m[3]!;
@@ -3277,7 +3354,7 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|输入图片)「(.+?)」图片文件为空，请重新上传$/,
+    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|3D 人偶姿势图|输入图片)「(.+?)」图片文件为空，请重新上传$/,
     format: (m, loc) => {
       const label = translateFashionImageLabel(m[1]!, m[2]!, loc);
       switch (loc) {
@@ -3297,7 +3374,7 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|输入图片)「(.+?)」文件不可读取，请重新上传$/,
+    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|3D 人偶姿势图|输入图片)「(.+?)」文件不可读取，请重新上传$/,
     format: (m, loc) => {
       const label = translateFashionImageLabel(m[1]!, m[2]!, loc);
       switch (loc) {
@@ -3317,7 +3394,7 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|输入图片)「(.+?)」仅支持有效的 PNG、JPEG 或 WebP 图片文件$/,
+    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|3D 人偶姿势图|输入图片)「(.+?)」仅支持有效的 PNG、JPEG 或 WebP 图片文件$/,
     format: (m, loc) => {
       const label = translateFashionImageLabel(m[1]!, m[2]!, loc);
       switch (loc) {
@@ -3337,7 +3414,7 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|输入图片)「(.+?)」(?:图片)?尺寸无效(，请重新上传)?$/,
+    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|3D 人偶姿势图|输入图片)「(.+?)」(?:图片)?尺寸无效(，请重新上传)?$/,
     format: (m, loc) => {
       const label = translateFashionImageLabel(m[1]!, m[2]!, loc);
       const reupload = Boolean(m[3]);
@@ -3368,7 +3445,7 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|输入图片)「(.+?)」(?:图片)?分辨率超过上限（最多 1600 万像素）$/,
+    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|3D 人偶姿势图|输入图片)「(.+?)」(?:图片)?分辨率超过上限（最多 1600 万像素）$/,
     format: (m, loc) => {
       const label = translateFashionImageLabel(m[1]!, m[2]!, loc);
       switch (loc) {
@@ -3388,7 +3465,7 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|输入图片)「(.+?)」(?:图片)?已损坏或无法解码，请重新上传有效的 PNG、JPEG 或 WebP 图片$/,
+    re: /^(模特参考图|服装参考图|棚拍场景参考图|姿势参考图|3D 人偶姿势图|输入图片)「(.+?)」(?:图片)?已损坏或无法解码，请重新上传有效的 PNG、JPEG 或 WebP 图片$/,
     format: (m, loc) => {
       const label = translateFashionImageLabel(m[1]!, m[2]!, loc);
       switch (loc) {
@@ -20118,6 +20195,21 @@ function translateFashionImageLabel(
           return `ポーズ参考画像「${filename}」`;
         case "ko-KR":
           return `포즈 참고 이미지 "${filename}"`;
+        default:
+          return `${kind}「${filename}」`;
+      }
+    case "3D 人偶姿势图":
+      switch (loc) {
+        case "en-US":
+          return `3D mannequin pose render "${filename}"`;
+        case "zh-TW":
+          return `3D 人偶姿勢圖「${filename}」`;
+        case "zh-HK":
+          return `3D 人偶姿勢圖「${filename}」`;
+        case "ja-JP":
+          return `3D マネキンポーズ画像「${filename}」`;
+        case "ko-KR":
+          return `3D 마네킹 포즈 이미지 "${filename}"`;
         default:
           return `${kind}「${filename}」`;
       }

@@ -1,7 +1,12 @@
 import type { ColabOneMessageKey } from "./i18n/locales/zh-CN";
+import {
+  normalizeColabOnePose3DState,
+  type ColabOnePose3DState,
+} from "./colabOnePose3DTypes";
 
 export const COLABONE_FASHION_MAX_POSE_SHOTS = 12;
 export const COLABONE_FASHION_MAX_POSE_REFS = 6;
+export const COLABONE_FASHION_MAX_POSE_3D = 12;
 export const COLABONE_FASHION_POSE_SHOTS_KEY = "pipeline.pose_shots";
 
 export const COLABONE_FASHION_POSE_REF_SLOT_KEYS = [
@@ -11,6 +16,21 @@ export const COLABONE_FASHION_POSE_REF_SLOT_KEYS = [
   "pipeline.pose_ref_4",
   "pipeline.pose_ref_5",
   "pipeline.pose_ref_6",
+] as const;
+
+export const COLABONE_FASHION_POSE_3D_SLOT_KEYS = [
+  "pipeline.pose_3d_1",
+  "pipeline.pose_3d_2",
+  "pipeline.pose_3d_3",
+  "pipeline.pose_3d_4",
+  "pipeline.pose_3d_5",
+  "pipeline.pose_3d_6",
+  "pipeline.pose_3d_7",
+  "pipeline.pose_3d_8",
+  "pipeline.pose_3d_9",
+  "pipeline.pose_3d_10",
+  "pipeline.pose_3d_11",
+  "pipeline.pose_3d_12",
 ] as const;
 
 export const COLABONE_FASHION_POSE_VIEW_IDS = [
@@ -89,6 +109,14 @@ export type ColabOneFashionPoseShot =
       view: ColabOneFashionPoseShotView;
       note: string;
       borrow_scene_lighting: boolean;
+    }
+  | {
+      kind: "pose3d";
+      slot_key: string;
+      view: ColabOneFashionPoseShotView;
+      note: string;
+      label?: string;
+      pose_data?: ColabOnePose3DState;
     }
   | {
       kind: "text";
@@ -570,6 +598,7 @@ export const COLABONE_FASHION_POSE_PRESET_BY_ID: ReadonlyMap<
 > = new Map(COLABONE_FASHION_POSE_PRESETS.map((p) => [p.id, p]));
 
 const ALLOWED_POSE_REF_SLOTS = new Set<string>(COLABONE_FASHION_POSE_REF_SLOT_KEYS);
+const ALLOWED_POSE_3D_SLOTS = new Set<string>(COLABONE_FASHION_POSE_3D_SLOT_KEYS);
 const ALLOWED_POSE_VIEWS = new Set<string>(COLABONE_FASHION_POSE_VIEW_IDS);
 
 function parseBoolLite(val: unknown, fallback: boolean): boolean {
@@ -654,6 +683,35 @@ export function sanitizeColabOneFashionPoseShot(
       view,
       note,
       borrow_scene_lighting,
+    };
+  }
+  if (kind === "pose3d") {
+    const slotKey = typeof rec.slot_key === "string" ? rec.slot_key.trim() : "";
+    if (!ALLOWED_POSE_3D_SLOTS.has(slotKey)) {
+      return null;
+    }
+    const rawView = typeof rec.view === "string" ? rec.view.trim().toLowerCase() : "auto";
+    const view: ColabOneFashionPoseShotView = ALLOWED_POSE_VIEWS.has(rawView)
+      ? (rawView as ColabOneFashionPoseShotView)
+      : "auto";
+    const note = (typeof rec.note === "string" ? rec.note : "")
+      .replace(/[\r\n]+/g, " ")
+      .slice(0, 500);
+    const label = (typeof rec.label === "string" ? rec.label : "")
+      .replace(/[\r\n]+/g, " ")
+      .trim()
+      .slice(0, 20);
+    const poseData =
+      rec.pose_data && typeof rec.pose_data === "object" && !Array.isArray(rec.pose_data)
+        ? normalizeColabOnePose3DState(rec.pose_data)
+        : undefined;
+    return {
+      kind: "pose3d",
+      slot_key: slotKey,
+      view,
+      note,
+      ...(label ? { label } : {}),
+      ...(poseData ? { pose_data: poseData } : {}),
     };
   }
   if (kind === "text") {
@@ -748,7 +806,9 @@ export function resolveColabOneFashionPoseShotsFromValues(
         ? activePoseRefSlotKeys
         : new Set<string>(activePoseRefSlotKeys);
     return parsedStructured.filter(
-      (shot) => shot.kind !== "reference" || activeSet.has(shot.slot_key),
+      (shot) =>
+        (shot.kind !== "reference" && shot.kind !== "pose3d") ||
+        activeSet.has(shot.slot_key),
     );
   }
 
@@ -806,11 +866,17 @@ export function pruneColabOneFashionPoseShotsForMedia(
       ? validPoseRefSlotKeys
       : new Set<string>(validPoseRefSlotKeys);
   const kept = parsed.filter(
-    (shot) => shot.kind !== "reference" || validSet.has(shot.slot_key),
+    (shot) =>
+      (shot.kind !== "reference" && shot.kind !== "pose3d") ||
+      validSet.has(shot.slot_key),
   );
-  // If every single item was a stale reference photo that is no longer persisted,
+  // If every single item was a stale media-backed pose that is no longer persisted,
   // reset to "" so opening a text-only draft gracefully falls back to the default pack.
-  if (kept.length === 0 && parsed.length > 0 && parsed.every((s) => s.kind === "reference")) {
+  if (
+    kept.length === 0 &&
+    parsed.length > 0 &&
+    parsed.every((s) => s.kind === "reference" || s.kind === "pose3d")
+  ) {
     return "";
   }
   return serializeColabOneFashionPoseShots(kept);

@@ -6103,12 +6103,15 @@ describe("unified digital human workflow helpers", () => {
         "pipeline.scene_preset",
         "pipeline.aspect_preset",
       ]);
-      expect(primary.length).toBe(24);
+      expect(primary.length).toBe(36);
       expect(COLABONE_FASHION_MANAGED_FIELD_KEYS.has("pipeline.pose_shots")).toBe(true);
       expect(COLABONE_FASHION_MANAGED_FIELD_KEYS.has("pipeline.shot_pack")).toBe(true);
       expect(COLABONE_FASHION_MANAGED_FIELD_KEYS.has("pipeline.custom_pose_prompts")).toBe(true);
       for (const refKey of COLABONE_FASHION_POSE_REF_SLOT_KEYS) {
         expect(COLABONE_FASHION_MANAGED_FIELD_KEYS.has(refKey)).toBe(true);
+      }
+      for (let i = 1; i <= 12; i += 1) {
+        expect(COLABONE_FASHION_MANAGED_FIELD_KEYS.has(`pipeline.pose_3d_${i}`)).toBe(true);
       }
       expect(advanced.length).toBeGreaterThanOrEqual(15);
       expect(

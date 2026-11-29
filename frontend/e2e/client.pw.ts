@@ -11181,3 +11181,95 @@ test("Reference photo lightbox supports left/right switching and latest complete
   await expect(galleryModal).toBeVisible();
   await expect(galleryModal).toContainText("avatar_jump.mp4");
 });
+
+test("Fashion Pose Studio 3D articulated mannequin workbench supports desktop and mobile posing, finger gestures, and lossless re-editing", async ({
+  page,
+}) => {
+  const comfyCatalog = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
+      "utf8",
+    ),
+  );
+  await mock(page, true);
+  await page.evaluate((cat: any) => {
+    const s = (window as any).__state;
+    s.workflows = cat.templates;
+    s.tts_engines = cat.tts_engines;
+    s.comfy_outputs = [];
+  }, comfyCatalog);
+
+  await navItem(page, "ComfyUI").click();
+
+  const fashionCard = page.locator(
+    '.co-comfy-workflow-item[data-workflow-entry-key="fashion-tryon-h3"]',
+  );
+  await expect(fashionCard).toBeVisible();
+  await fashionCard.click();
+
+  const paramDrawer = page.locator(
+    ".co-comfy-param-drawer-root .ant-drawer-content",
+  );
+  await expect(paramDrawer).toBeVisible();
+
+  // Switch to the 2nd "3D 人偶摆姿" tab and open the lazy-loaded 3D workbench modal.
+  await paramDrawer.getByTestId("comfy-fashion-pose-tab-pose3d").click();
+  const pose3dPanel = paramDrawer.getByTestId("comfy-fashion-pose-panel-pose3d");
+  await expect(pose3dPanel).toBeVisible();
+
+  await pose3dPanel.getByTestId("comfy-fashion-pose3d-open-btn").click();
+  const canvasHost = page.getByTestId("pose3d-canvas-host");
+  await expect(canvasHost).toBeVisible({ timeout: 15000 });
+
+  // Switch to child body proportions, apply a starter pose, mirror, set peace hand gesture, and save.
+  await page.getByTestId("pose3d-body-child").click();
+  await expect(page.getByTestId("pose3d-body-child")).toHaveClass(/is-active/);
+  await page.getByTestId("pose3d-preset-kids_wave").click();
+  await page.getByTestId("pose3d-mirror-btn").click();
+
+  await page.getByTestId("pose3d-tab-hands").click();
+  await page.getByTestId("pose3d-hand-preset-peace").click();
+
+  await page.getByTestId("pose3d-mode-fk").click();
+  await expect(page.getByTestId("pose3d-mode-fk")).toHaveClass(/is-active/);
+  await page.getByTestId("pose3d-mode-ik").click();
+  await expect(page.getByTestId("pose3d-mode-ik")).toHaveClass(/is-active/);
+
+  await page.getByTestId("pose3d-tab-output").click();
+  await page.locator("#co-pose3d-label-input").fill("童模比耶挥手");
+  await page.locator("#co-pose3d-note-input").fill("右手轻比耶，开心自然微笑");
+
+  await page.getByTestId("pose3d-confirm-btn").click();
+  await expect(canvasHost).toHaveCount(0);
+
+  // Verify the saved 3D pose appears in the pose3d list and queue strip with rendered preview image.
+  const savedRow = pose3dPanel.getByTestId("comfy-fashion-pose3d-row-pipeline.pose_3d_1");
+  await expect(savedRow).toBeVisible();
+  await expect(savedRow).toContainText("童模比耶挥手");
+  await expect(savedRow.locator("img.co-pose-ref-thumb-img")).toBeVisible();
+
+  const queueStrip = paramDrawer.getByTestId("comfy-fashion-pose-queue");
+  await expect(queueStrip).toContainText("3D 人偶");
+  await expect(queueStrip).toContainText("童模比耶挥手");
+
+  // Re-open via "重新摆姿" and confirm saved child body proportions are restored losslessly,
+  // and pressing Escape closes ONLY the 3D modal while keeping the Parameter Drawer open underneath.
+  await pose3dPanel.getByTestId("comfy-fashion-pose3d-repose-pipeline.pose_3d_1").click();
+  await expect(canvasHost).toBeVisible();
+  await expect(page.getByTestId("pose3d-body-child")).toHaveClass(/is-active/);
+  await page.keyboard.press("Escape");
+  await expect(canvasHost).toHaveCount(0);
+  await expect(paramDrawer).toBeVisible();
+
+  // Verify mobile fullscreen workbench layout (< 900px) renders mobile confirm CTA cleanly.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await pose3dPanel.getByTestId("comfy-fashion-pose3d-quick-male").click();
+  await expect(canvasHost).toBeVisible();
+  await expect(page.getByTestId("pose3d-body-male")).toHaveClass(/is-active/);
+  await expect(page.getByTestId("pose3d-confirm-mobile-btn")).toBeVisible();
+  await page.getByTestId("pose3d-confirm-mobile-btn").click();
+  await expect(canvasHost).toHaveCount(0);
+  await expect(
+    pose3dPanel.getByTestId("comfy-fashion-pose3d-row-pipeline.pose_3d_2"),
+  ).toBeVisible();
+});

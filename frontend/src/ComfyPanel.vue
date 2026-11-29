@@ -33,6 +33,7 @@ import ColabOneFashionPhotoGroup, {
 import ColabOneFashionPoseStudio, {
   type ColabOneFashionPoseRefItem,
 } from "./ColabOneFashionPoseStudio.vue";
+import type { ColabOnePose3DConfirmPayload } from "./ColabOnePose3DModal.vue";
 import {
   inferColabOneFashionPoseView,
   type ColabOneFashionPoseShot,
@@ -163,9 +164,11 @@ import {
 import {
   COLABONE_DIGITAL_HUMAN_GROUP_KEY,
   COLABONE_FASHION_MANAGED_FIELD_KEYS,
+  COLABONE_FASHION_MAX_POSE_3D,
   COLABONE_FASHION_MAX_POSE_REFS,
   COLABONE_FASHION_MAX_POSE_SHOTS,
   COLABONE_FASHION_MAX_REFS_PER_GROUP,
+  COLABONE_FASHION_POSE_3D_SLOT_KEYS,
   COLABONE_FASHION_POSE_REF_SLOT_KEYS,
   COLABONE_FASHION_POSE_SHOTS_KEY,
   buildColabOneStudioWorkflowEntries,
@@ -192,6 +195,7 @@ import {
   parseColabOneFashionPhotoMeta,
   parseWorkflowImportJSON,
   partitionWorkflowFields,
+  pickColabOneNextFashionPose3dSlotKeys,
   pickColabOneNextFashionPoseRefSlotKeys,
   pickColabOneNextFashionSlotKeys,
   pruneColabOneFashionPoseShotsForMedia,
@@ -815,13 +819,18 @@ const fashionGroupUploadChains: Record<
   garment: Promise.resolve(),
 };
 const reservedPoseRefTokens = new Map<string, symbol>();
-let poseRefUploadChain: Promise<void> = Promise.resolve();
+const reservedPose3dTokens = new Map<string, symbol>();
+let poseMediaMutationChain: Promise<void> = Promise.resolve();
+const pose3dSavingCount = ref(0);
+const pose3dSaving = computed(() => pose3dSavingCount.value > 0);
+const pose3dSavedSeq = ref(0);
 const fashionPoseResetSeq = ref(0);
 let fashionBatchErrorSeq = 0;
 const hasUploadingField = computed(
   () =>
     Object.values(uploadingFields.value).some(Boolean) ||
-    Object.keys(reservedFashionNames.value).length > 0,
+    Object.keys(reservedFashionNames.value).length > 0 ||
+    pose3dSaving.value,
 );
 const uploadGen: Record<string, number> = {};
 const submittingRun = ref(false);
@@ -1013,6 +1022,7 @@ function clearAllReservedFashionSlots() {
   reservedFashionTokens.model.clear();
   reservedFashionTokens.garment.clear();
   reservedPoseRefTokens.clear();
+  reservedPose3dTokens.clear();
   fashionPoseResetSeq.value += 1;
   if (Object.keys(reservedFashionNames.value).length > 0) {
     reservedFashionNames.value = {};
@@ -1024,6 +1034,18 @@ function releaseReservedPoseRefSlot(slotKey: string, token: symbol) {
     return;
   }
   reservedPoseRefTokens.delete(slotKey);
+  if (slotKey in reservedFashionNames.value) {
+    const next = { ...reservedFashionNames.value };
+    delete next[slotKey];
+    reservedFashionNames.value = next;
+  }
+}
+
+function releaseReservedPose3dSlot(slotKey: string, token: symbol) {
+  if (reservedPose3dTokens.get(slotKey) !== token) {
+    return;
+  }
+  reservedPose3dTokens.delete(slotKey);
   if (slotKey in reservedFashionNames.value) {
     const next = { ...reservedFashionNames.value };
     delete next[slotKey];
@@ -1053,11 +1075,63 @@ function activePoseRefSlotKeys(): string[] {
   );
 }
 
+function settledPose3dSlotKeys(): string[] {
+  return COLABONE_FASHION_POSE_3D_SLOT_KEYS.filter(
+    (key) =>
+      !isFashionSlotUploading(key) &&
+      (Boolean(uploadedInputIds.value[key]) ||
+        Boolean(pendingUploads.value[key]) ||
+        Boolean(draftMediaMeta.value[key]) ||
+        Boolean(localPreviews.value[key])),
+  );
+}
+
+function activePose3dSlotKeys(): string[] {
+  return COLABONE_FASHION_POSE_3D_SLOT_KEYS.filter(
+    (key) =>
+      isFashionSlotUploading(key) ||
+      Boolean(uploadedInputIds.value[key]) ||
+      Boolean(pendingUploads.value[key]) ||
+      Boolean(draftMediaMeta.value[key]) ||
+      Boolean(localPreviews.value[key]),
+  );
+}
+
+function activePoseMediaSlotKeys(): string[] {
+  return [...activePoseRefSlotKeys(), ...activePose3dSlotKeys()];
+}
+
+function settledPoseMediaSlotKeys(): string[] {
+  return [...settledPoseRefSlotKeys(), ...settledPose3dSlotKeys()];
+}
+
 const fashionPoseRefItems = computed<ColabOneFashionPoseRefItem[]>(() => {
   if (!isFashionTryOnWorkflow.value) {
     return [];
   }
   return activePoseRefSlotKeys().map((key) => ({
+    key,
+    filename:
+      uploadedNames.value[key] ||
+      uploadingNames.value[key] ||
+      reservedFashionNames.value[key] ||
+      pendingUploads.value[key]?.filename ||
+      draftMediaMeta.value[key]?.filename ||
+      String(fieldValues.value[key] || "") ||
+      key,
+    previewUrl: localPreviews.value[key],
+    uploading: isFashionSlotUploading(key),
+    uploadedRemote: Boolean(uploadedInputIds.value[key]),
+    hasPending: Boolean(pendingUploads.value[key]),
+    hasDraft: Boolean(draftMediaMeta.value[key]),
+  }));
+});
+
+const fashionPose3dItems = computed<ColabOneFashionPoseRefItem[]>(() => {
+  if (!isFashionTryOnWorkflow.value) {
+    return [];
+  }
+  return activePose3dSlotKeys().map((key) => ({
     key,
     filename:
       uploadedNames.value[key] ||
@@ -1081,13 +1155,58 @@ const fashionPoseShots = computed<ColabOneFashionPoseShot[]>(() => {
   }
   return resolveColabOneFashionPoseShotsFromValues(
     fieldValues.value,
-    activePoseRefSlotKeys(),
+    activePoseMediaSlotKeys(),
   );
 });
+
+function isFashionPoseNoteOnlyUpdate(
+  prevShots: readonly ColabOneFashionPoseShot[],
+  nextShots: readonly ColabOneFashionPoseShot[],
+): boolean {
+  if (prevShots.length !== nextShots.length) return false;
+  let noteChanged = false;
+  for (let i = 0; i < prevShots.length; i += 1) {
+    const a = prevShots[i];
+    const b = nextShots[i];
+    if (a.kind !== b.kind) return false;
+    if (a.kind === "preset" && b.kind === "preset") {
+      if (a.preset_id !== b.preset_id) return false;
+    } else if (a.kind === "text" && b.kind === "text") {
+      if (a.prompt !== b.prompt || a.view !== b.view) return false;
+    } else if (a.kind === "reference" && b.kind === "reference") {
+      if (
+        a.slot_key !== b.slot_key ||
+        a.view !== b.view ||
+        Boolean(a.borrow_scene_lighting) !== Boolean(b.borrow_scene_lighting)
+      ) {
+        return false;
+      }
+      if ((a.note || "") !== (b.note || "")) {
+        noteChanged = true;
+      }
+    } else if (a.kind === "pose3d" && b.kind === "pose3d") {
+      if (
+        a.slot_key !== b.slot_key ||
+        a.view !== b.view ||
+        (a.label || "") !== (b.label || "") ||
+        JSON.stringify(a.pose_data ?? null) !==
+          JSON.stringify(b.pose_data ?? null)
+      ) {
+        return false;
+      }
+      if ((a.note || "") !== (b.note || "")) {
+        noteChanged = true;
+      }
+    }
+  }
+  return noteChanged;
+}
 
 function handleFashionUpdatePoseShots(nextShots: ColabOneFashionPoseShot[]) {
   const wf = selectedWorkflow.value;
   if (!wf || !isFashionTryOnWorkflow.value || submittingRun.value) return;
+  const prevShots = fashionPoseShots.value;
+  const noteOnlyEdit = isFashionPoseNoteOnlyUpdate(prevShots, nextShots);
   ++draftRestoreGen;
   const serialized = serializeColabOneFashionPoseShots(nextShots);
   fieldValues.value[COLABONE_FASHION_POSE_SHOTS_KEY] = serialized;
@@ -1105,14 +1224,25 @@ function handleFashionUpdatePoseShots(nextShots: ColabOneFashionPoseShot[]) {
       fieldValues.value[toggleKey] = true;
     }
   }
-  const referencedSlots = new Set<string>();
+  const referencedRefSlots = new Set<string>();
+  const referenced3dSlots = new Set<string>();
   for (const shot of nextShots) {
     if (shot.kind === "reference") {
-      referencedSlots.add(shot.slot_key);
+      referencedRefSlots.add(shot.slot_key);
+    } else if (shot.kind === "pose3d") {
+      referenced3dSlots.add(shot.slot_key);
     }
   }
   for (const slotKey of settledPoseRefSlotKeys()) {
-    if (!referencedSlots.has(slotKey)) {
+    if (!referencedRefSlots.has(slotKey)) {
+      const slotField = wf.fields.find((f) => f.key === slotKey);
+      if (slotField) {
+        clearMediaField(slotField);
+      }
+    }
+  }
+  for (const slotKey of settledPose3dSlotKeys()) {
+    if (!referenced3dSlots.has(slotKey)) {
       const slotField = wf.fields.find((f) => f.key === slotKey);
       if (slotField) {
         clearMediaField(slotField);
@@ -1120,7 +1250,245 @@ function handleFashionUpdatePoseShots(nextShots: ColabOneFashionPoseShot[]) {
     }
   }
   draftDirty = true;
-  scheduleDraftSave(true);
+  scheduleDraftSave(!noteOnlyEdit);
+}
+
+async function handleFashionSavePose3d(payload: ColabOnePose3DConfirmPayload) {
+  const wf = selectedWorkflow.value;
+  if (!wf || !isFashionTryOnWorkflow.value || submittingRun.value) {
+    return;
+  }
+  const loadGen = draftLoadGen;
+  const targetWfId = wf.id;
+  const snapshotShots = fashionPoseShots.value;
+  const requestedEditIdx =
+    payload.editingIndex !== null &&
+    payload.editingIndex >= 0 &&
+    payload.editingIndex < snapshotShots.length
+      ? payload.editingIndex
+      : null;
+  const replaceTargetSignature =
+    payload.editingTargetSignature !== undefined
+      ? payload.editingTargetSignature
+      : requestedEditIdx !== null
+        ? JSON.stringify(snapshotShots[requestedEditIdx])
+        : null;
+  const replaceTargetSlotKey =
+    payload.editingTargetSlotKey !== undefined
+      ? payload.editingTargetSlotKey
+      : requestedEditIdx !== null && snapshotShots[requestedEditIdx]?.kind === "pose3d"
+        ? snapshotShots[requestedEditIdx].slot_key
+        : null;
+
+  const resolveEditIndex = (shots: readonly ColabOneFashionPoseShot[]): number => {
+    if (
+      requestedEditIdx === null &&
+      replaceTargetSignature === null &&
+      !replaceTargetSlotKey
+    ) {
+      return -1;
+    }
+    if (
+      requestedEditIdx !== null &&
+      requestedEditIdx >= 0 &&
+      requestedEditIdx < shots.length &&
+      (replaceTargetSignature === null ||
+        JSON.stringify(shots[requestedEditIdx]) === replaceTargetSignature)
+    ) {
+      return requestedEditIdx;
+    }
+    if (replaceTargetSignature !== null) {
+      const bySig = shots.findIndex(
+        (s) => JSON.stringify(s) === replaceTargetSignature,
+      );
+      if (bySig >= 0) return bySig;
+    }
+    if (replaceTargetSlotKey) {
+      const bySlot = shots.findIndex(
+        (s) => s.kind === "pose3d" && s.slot_key === replaceTargetSlotKey,
+      );
+      if (bySlot >= 0) return bySlot;
+    }
+    return -1;
+  };
+
+  pose3dSavingCount.value += 1;
+  const runSave = async () => {
+    if (
+      disposed ||
+      loadGen !== draftLoadGen ||
+      selectedWorkflowId.value !== targetWfId ||
+      submittingRun.value
+    ) {
+      return;
+    }
+    const currentShots = resolveColabOneFashionPoseShotsFromValues(
+      fieldValues.value,
+      activePoseMediaSlotKeys(),
+    );
+    const editIdx = resolveEditIndex(currentShots);
+
+    if (editIdx < 0 && currentShots.length >= COLABONE_FASHION_MAX_POSE_SHOTS) {
+      emit(
+        "notify",
+        t("comfy.fashionPoseQueueFullToast", {
+          max: COLABONE_FASHION_MAX_POSE_SHOTS,
+        }),
+        "info",
+      );
+      return;
+    }
+
+    // Always prefer a fresh free pose_3d slot first so the previous pose remains
+    // completely intact if remote upload fails; only fall back to atomic in-place
+    // replacement when all 12 pose_3d slots are already occupied.
+    const occupied = Array.from(
+      new Set<string>([
+        ...activePose3dSlotKeys(),
+        ...reservedPose3dTokens.keys(),
+      ]),
+    );
+    let targetSlot = pickColabOneNextFashionPose3dSlotKeys(occupied, 1)[0] || "";
+    let reusedInPlace = false;
+    if (!targetSlot && editIdx >= 0) {
+      const existingShot = currentShots[editIdx];
+      if (existingShot && existingShot.kind === "pose3d") {
+        const sameSlotCount = currentShots.filter(
+          (s) => s.kind === "pose3d" && s.slot_key === existingShot.slot_key,
+        ).length;
+        if (
+          sameSlotCount === 1 &&
+          !isFashionSlotUploading(existingShot.slot_key) &&
+          !reservedPose3dTokens.has(existingShot.slot_key)
+        ) {
+          targetSlot = existingShot.slot_key;
+          reusedInPlace = true;
+        }
+      }
+    }
+    if (!targetSlot) {
+      emit(
+        "notify",
+        t("comfy.fashionMaxFullToast", { max: COLABONE_FASHION_MAX_POSE_3D }),
+        "info",
+      );
+      return;
+    }
+
+    const slotField = wf.fields.find((f) => f.key === targetSlot);
+    if (!slotField) return;
+    if (!payload.blob || payload.blob.size <= 0) {
+      reportError(t("comfy.errEmptyFile"));
+      return;
+    }
+
+    const file = new File([payload.blob], payload.filename || "pose3d.png", {
+      type: "image/png",
+    });
+    const token = Symbol(targetSlot);
+    reservedPose3dTokens.set(targetSlot, token);
+    reservedFashionNames.value = {
+      ...reservedFashionNames.value,
+      [targetSlot]: file.name,
+    };
+    try {
+      const res = await handleMediaFile(slotField, file, {
+        silentNotice: true,
+        uploadBeforeCommit: reusedInPlace,
+      });
+      if (
+        disposed ||
+        loadGen !== draftLoadGen ||
+        selectedWorkflowId.value !== targetWfId
+      ) {
+        return;
+      }
+      releaseReservedPose3dSlot(targetSlot, token);
+      if (!res.ok) {
+        if (res.error) {
+          reportError(res.error);
+        }
+        if (!reusedInPlace) {
+          const liveShotsNow = resolveColabOneFashionPoseShotsFromValues(
+            fieldValues.value,
+            activePoseMediaSlotKeys(),
+          );
+          const referenced = liveShotsNow.some(
+            (s) => s.kind === "pose3d" && s.slot_key === targetSlot,
+          );
+          if (!referenced) {
+            clearMediaField(slotField);
+          }
+        }
+        return;
+      }
+
+      if (!settledPose3dSlotKeys().includes(targetSlot)) {
+        return;
+      }
+
+      const liveShots = [
+        ...resolveColabOneFashionPoseShotsFromValues(
+          fieldValues.value,
+          activePoseMediaSlotKeys(),
+        ),
+      ];
+      const newShot: ColabOneFashionPoseShot = {
+        kind: "pose3d",
+        slot_key: targetSlot,
+        view: payload.view,
+        note: payload.note,
+        ...(payload.label ? { label: payload.label } : {}),
+        pose_data: payload.poseData,
+      };
+      const existingSlotIdx = liveShots.findIndex(
+        (s) => s.kind === "pose3d" && s.slot_key === targetSlot,
+      );
+      const resolvedLiveEditIdx =
+        existingSlotIdx >= 0 ? existingSlotIdx : resolveEditIndex(liveShots);
+      if (resolvedLiveEditIdx >= 0) {
+        liveShots[resolvedLiveEditIdx] = newShot;
+      } else if (liveShots.length < COLABONE_FASHION_MAX_POSE_SHOTS) {
+        liveShots.push(newShot);
+      } else {
+        emit(
+          "notify",
+          t("comfy.fashionPoseQueueFullToast", {
+            max: COLABONE_FASHION_MAX_POSE_SHOTS,
+          }),
+          "info",
+        );
+        if (!reusedInPlace) {
+          clearMediaField(slotField);
+        }
+        return;
+      }
+
+      handleFashionUpdatePoseShots(liveShots);
+      pose3dSavedSeq.value += 1;
+      if (res.uploaded) {
+        emit("notify", t("comfy.pose3dSavedToast"), "success");
+      } else if (res.staged) {
+        emit("notify", t("comfy.pose3dStagedToast"), "info");
+      }
+      if (res.error) {
+        reportError(res.error);
+      } else {
+        emit("clearError");
+      }
+    } finally {
+      releaseReservedPose3dSlot(targetSlot, token);
+    }
+  };
+
+  const chained = poseMediaMutationChain.then(runSave, runSave).finally(() => {
+    pose3dSavingCount.value = Math.max(0, pose3dSavingCount.value - 1);
+  });
+  poseMediaMutationChain = chained.then(
+    () => undefined,
+    () => undefined,
+  );
+  return chained;
 }
 
 async function handleFashionAddPoseRefFiles(
@@ -1306,7 +1674,7 @@ async function handleFashionAddPoseRefFiles(
             // 1/6 pose-ref quota or shows a ghost entry in the preview lightbox.
             const liveShotsNow = resolveColabOneFashionPoseShotsFromValues(
               fieldValues.value,
-              activePoseRefSlotKeys(),
+              activePoseMediaSlotKeys(),
             );
             const referencedInShots = liveShotsNow.some(
               (s) => s.kind === "reference" && s.slot_key === slotKey,
@@ -1333,7 +1701,7 @@ async function handleFashionAddPoseRefFiles(
           const liveShots = [
             ...resolveColabOneFashionPoseShotsFromValues(
               fieldValues.value,
-              activePoseRefSlotKeys(),
+              activePoseMediaSlotKeys(),
             ),
           ];
           let placed = false;
@@ -1472,8 +1840,8 @@ async function handleFashionAddPoseRefFiles(
     }
   };
 
-  const chained = poseRefUploadChain.then(runBatch, runBatch);
-  poseRefUploadChain = chained.then(
+  const chained = poseMediaMutationChain.then(runBatch, runBatch);
+  poseMediaMutationChain = chained.then(
     () => undefined,
     () => undefined,
   );
@@ -1638,7 +2006,7 @@ function pruneFashionPhotoRoles(
   if (typeof currentPoseRaw === "string" && currentPoseRaw.trim()) {
     const nextPoseRaw = pruneColabOneFashionPoseShotsForMedia(
       currentPoseRaw,
-      activePoseRefSlotKeys(),
+      activePoseMediaSlotKeys(),
     );
     if (currentPoseRaw !== nextPoseRaw) {
       fieldValues.value[COLABONE_FASHION_POSE_SHOTS_KEY] = nextPoseRaw;
@@ -4923,6 +5291,7 @@ async function hydrateDraftMediaField(
     disposed ||
     loadGen !== draftLoadGen ||
     selectedWorkflowId.value !== wf.id ||
+    uploadingFields.value[fieldKey] ||
     (uploadGen[fieldKey] ?? 0) !== mediaGen
   ) {
     return;
@@ -5139,6 +5508,41 @@ async function restoreWorkflowDraft(
       ),
       colabOneLocaleCode.value,
     );
+  }
+
+  if (wf.pipeline?.kind === "fashion_tryon") {
+    const restoredShots = resolveColabOneFashionPoseShotsFromValues(
+      mergedFields,
+      Object.keys(validMedia),
+    );
+    const referencedPoseSlots = new Set<string>();
+    for (const shot of restoredShots) {
+      if (shot.kind === "reference" || shot.kind === "pose3d") {
+        referencedPoseSlots.add(shot.slot_key);
+      }
+    }
+    for (const key of Object.keys(validMedia)) {
+      const isPoseSlot =
+        COLABONE_FASHION_POSE_REF_SLOT_KEYS.includes(
+          key as (typeof COLABONE_FASHION_POSE_REF_SLOT_KEYS)[number],
+        ) ||
+        COLABONE_FASHION_POSE_3D_SLOT_KEYS.includes(
+          key as (typeof COLABONE_FASHION_POSE_3D_SLOT_KEYS)[number],
+        );
+      if (isPoseSlot && !referencedPoseSlots.has(key)) {
+        delete validMedia[key];
+        const orphanSourceId = nextDraftMediaSourceIds[key] || wf.id;
+        delete nextDraftMediaSourceIds[key];
+        const field = wf.fields.find((f) => f.key === key);
+        mergedFields[key] =
+          field && field.default !== undefined && field.default !== null
+            ? String(field.default)
+            : "";
+        void deleteColabOneWorkflowDraftMedia(orphanSourceId, key).catch(
+          () => {},
+        );
+      }
+    }
   }
 
   const nextUploadedNames: Record<string, string> = {};
@@ -5852,7 +6256,7 @@ watch(
       pruneFashionPhotoRoles(wf, { persist: false });
       const loadGen = draftLoadGen;
       for (const key of Object.keys(draftMediaMeta.value)) {
-        if (!pendingUploads.value[key]) {
+        if (!pendingUploads.value[key] && !uploadingFields.value[key]) {
           void hydrateDraftMediaField(wf, key, loadGen, { keepPreview: true });
         }
       }
@@ -6006,7 +6410,7 @@ function readFileAsBase64(file: File): Promise<string> {
 async function handleMediaFile(
   field: WorkflowField,
   file: File,
-  opts?: { silentNotice?: boolean },
+  opts?: { silentNotice?: boolean; uploadBeforeCommit?: boolean },
 ): Promise<ColabOneMediaUploadResult> {
   if (submittingRun.value || uploadingFields.value[field.key]) {
     return { ok: false };
@@ -6073,13 +6477,19 @@ async function handleMediaFile(
       nextPreviewUrl = URL.createObjectURL(file);
     }
 
-    // Immediately persist media into local workflow draft (both online & offline)
+    // Persist media into local workflow draft (or defer until remote upload succeeds
+    // when atomically replacing an occupied slot online so failures never split-brain).
     const isBuiltinDh = targetWf
       ? isColabOneBuiltinDigitalHumanWorkflow(targetWf)
       : false;
+    // Freeze online decision at entry for uploadBeforeCommit so gpuReady flipping false->true
+    // mid-disk-save cannot trigger an unguarded remote upload after local state was overwritten.
+    const gpuReadyAtStart = gpuReady.value;
+    const deferLocalCommit = Boolean(opts?.uploadBeforeCommit) && gpuReadyAtStart;
     let savedDraftMeta: ColabOneWorkflowDraftMediaMeta | null = null;
     let draftSaveErr: unknown = null;
-    if (targetWorkflowId) {
+    const persistDraftMediaNow = async () => {
+      if (!targetWorkflowId) return;
       const mediaEpoch = bumpDraftMediaEpoch(targetWorkflowId, field.key);
       const saveMediaTask = async () => {
         if (getDraftMediaEpoch(targetWorkflowId, field.key) !== mediaEpoch) {
@@ -6098,27 +6508,12 @@ async function handleMediaFile(
       } catch (draftErr) {
         draftSaveErr = draftErr;
       }
-    }
-    if (
-      disposed ||
-      loadGen !== draftLoadGen ||
-      uploadGen[field.key] !== gen ||
-      selectedWorkflowId.value !== targetWorkflowId
-    ) {
-      if (nextPreviewUrl) URL.revokeObjectURL(nextPreviewUrl);
-      return { ok: false };
-    }
-
-    const effectiveFilename = savedDraftMeta?.filename || file.name;
-    const draftErrText = draftSaveErr
-      ? t("comfy.errSaveDraft", {
-          detail: formatDraftErrorDetail(draftSaveErr),
-        })
-      : undefined;
-    if (savedDraftMeta) {
+    };
+    const commitSavedDraftStage = (meta: ColabOneWorkflowDraftMediaMeta) => {
+      const stagedName = meta.filename || file.name;
       draftMediaMeta.value = {
         ...draftMediaMeta.value,
-        [field.key]: savedDraftMeta,
+        [field.key]: meta,
       };
       delete draftMediaSourceIds.value[field.key];
       revokeLocalPreview(field.key);
@@ -6127,23 +6522,51 @@ async function handleMediaFile(
         nextPreviewUrl = "";
       }
       pendingUploads.value[field.key] = {
-        filename: effectiveFilename,
+        filename: stagedName,
         data,
         kind,
       };
       delete uploadedInputIds.value[field.key];
-      fieldValues.value[field.key] = effectiveFilename;
-      uploadedNames.value[field.key] = effectiveFilename;
+      fieldValues.value[field.key] = stagedName;
+      uploadedNames.value[field.key] = stagedName;
       setDraftStatus("saved");
       draftDirty = true;
       flushDraftSave(targetWf);
+    };
+
+    if (!deferLocalCommit) {
+      await persistDraftMediaNow();
+      if (
+        disposed ||
+        loadGen !== draftLoadGen ||
+        uploadGen[field.key] !== gen ||
+        selectedWorkflowId.value !== targetWorkflowId
+      ) {
+        if (nextPreviewUrl) URL.revokeObjectURL(nextPreviewUrl);
+        return { ok: false };
+      }
+      if (savedDraftMeta) {
+        commitSavedDraftStage(savedDraftMeta);
+      }
     }
 
-    let shouldStageOffline = !gpuReady.value;
-    if (gpuReady.value) {
+    const resolveEffectiveFilename = () => savedDraftMeta?.filename || file.name;
+    const resolveDraftErrText = () =>
+      draftSaveErr
+        ? t("comfy.errSaveDraft", {
+            detail: formatDraftErrorDetail(draftSaveErr),
+          })
+        : undefined;
+
+    const attemptOnlineUpload = opts?.uploadBeforeCommit
+      ? gpuReadyAtStart
+      : gpuReady.value;
+    let shouldStageOffline = !attemptOnlineUpload;
+    if (attemptOnlineUpload) {
       const uploadRuntimeId = props.state.runtime.id;
+      const uploadFilename = resolveEffectiveFilename();
       const res = await colabOneCommand("comfyui.input.upload", {
-        filename: effectiveFilename,
+        filename: uploadFilename,
         data,
       });
       if (
@@ -6158,6 +6581,21 @@ async function handleMediaFile(
       if (props.state.runtime.id !== uploadRuntimeId) {
         if (!savedDraftMeta) {
           if (!gpuReady.value) {
+            if (deferLocalCommit) {
+              await persistDraftMediaNow();
+              if (
+                disposed ||
+                loadGen !== draftLoadGen ||
+                uploadGen[field.key] !== gen ||
+                selectedWorkflowId.value !== targetWorkflowId
+              ) {
+                if (nextPreviewUrl) URL.revokeObjectURL(nextPreviewUrl);
+                return { ok: false };
+              }
+              if (savedDraftMeta) {
+                commitSavedDraftStage(savedDraftMeta);
+              }
+            }
             // Runtime went offline mid-upload (e.g. Guest Share Mode with no local
             // draft media): stage into pendingUploads with its local preview instead
             // of discarding the photo silently.
@@ -6165,7 +6603,7 @@ async function handleMediaFile(
           } else {
             if (nextPreviewUrl) URL.revokeObjectURL(nextPreviewUrl);
             const interruptedErr = t("comfy.errUploadNamedFailed", {
-              name: effectiveFilename,
+              name: uploadFilename,
             });
             if (!opts?.silentNotice) {
               reportError(interruptedErr);
@@ -6182,62 +6620,108 @@ async function handleMediaFile(
         if (!assetId) {
           throw new Error(t("comfy.errUploadNoId"));
         }
-        if (!savedDraftMeta && draftMediaMeta.value[field.key]) {
-          const nextMeta = { ...draftMediaMeta.value };
-          delete nextMeta[field.key];
-          draftMediaMeta.value = nextMeta;
-          delete draftMediaSourceIds.value[field.key];
-          if (targetWorkflowId) {
-            const delEpoch = bumpDraftMediaEpoch(targetWorkflowId, field.key);
-            const delTask = async () => {
-              if (getDraftMediaEpoch(targetWorkflowId, field.key) !== delEpoch) {
-                return;
+        let runtimeChangedAfterDraftSave = false;
+        if (deferLocalCommit) {
+          await persistDraftMediaNow();
+          if (
+            disposed ||
+            loadGen !== draftLoadGen ||
+            uploadGen[field.key] !== gen ||
+            selectedWorkflowId.value !== targetWorkflowId
+          ) {
+            if (nextPreviewUrl) URL.revokeObjectURL(nextPreviewUrl);
+            return { ok: false };
+          }
+          if (props.state.runtime.id !== uploadRuntimeId) {
+            runtimeChangedAfterDraftSave = true;
+            if (savedDraftMeta) {
+              // Disk draft now holds the new PNG; commit it cleanly as staged so
+              // pose_shots stays atomic with disk media and re-uploads on run.
+              commitSavedDraftStage(savedDraftMeta);
+              shouldStageOffline = true;
+            } else if (!gpuReady.value) {
+              shouldStageOffline = true;
+            } else {
+              if (nextPreviewUrl) URL.revokeObjectURL(nextPreviewUrl);
+              const interruptedErr = t("comfy.errUploadNamedFailed", {
+                name: uploadFilename,
+              });
+              if (!opts?.silentNotice) {
+                reportError(interruptedErr);
               }
-              await deleteColabOneWorkflowDraftMedia(
-                targetWorkflowId,
-                field.key,
-              );
+              return { ok: false, error: interruptedErr };
+            }
+          } else if (savedDraftMeta) {
+            draftMediaMeta.value = {
+              ...draftMediaMeta.value,
+              [field.key]: savedDraftMeta,
             };
-            void (isBuiltinDh
-              ? enqueueDigitalHumanPersist(delTask)
-              : delTask()
-            ).catch(() => {});
+            delete draftMediaSourceIds.value[field.key];
+            setDraftStatus("saved");
           }
         }
-        if (nextPreviewUrl) {
-          revokeLocalPreview(field.key);
-          localPreviews.value[field.key] = nextPreviewUrl;
-          nextPreviewUrl = "";
-        }
-        uploadedInputIds.value[field.key] = assetId;
-        const nextFieldVal = res?.filename || effectiveFilename;
-        const fieldChanged = fieldValues.value[field.key] !== nextFieldVal;
-        fieldValues.value[field.key] = nextFieldVal;
-        uploadedNames.value[field.key] = effectiveFilename;
-        delete pendingUploads.value[field.key];
-        if (fieldChanged || !savedDraftMeta) {
-          draftDirty = true;
-          flushDraftSave(targetWf);
-        }
-        if (!opts?.silentNotice) {
-          if (draftErrText) {
-            emit(
-              "notify",
-              t("comfy.noticeUploadedRemote", { name: effectiveFilename }),
-              "success",
-            );
-            reportError(draftErrText);
-          } else {
-            setNoticeKey("comfy.noticeUploadedRemote", {
-              name: effectiveFilename,
-            });
+        if (!runtimeChangedAfterDraftSave) {
+          const effectiveFilename = resolveEffectiveFilename();
+          const draftErrText = resolveDraftErrText();
+          if (!savedDraftMeta && draftMediaMeta.value[field.key]) {
+            const nextMeta = { ...draftMediaMeta.value };
+            delete nextMeta[field.key];
+            draftMediaMeta.value = nextMeta;
+            delete draftMediaSourceIds.value[field.key];
+            if (targetWorkflowId) {
+              const delEpoch = bumpDraftMediaEpoch(targetWorkflowId, field.key);
+              const delTask = async () => {
+                if (getDraftMediaEpoch(targetWorkflowId, field.key) !== delEpoch) {
+                  return;
+                }
+                await deleteColabOneWorkflowDraftMedia(
+                  targetWorkflowId,
+                  field.key,
+                );
+              };
+              void (isBuiltinDh
+                ? enqueueDigitalHumanPersist(delTask)
+                : delTask()
+              ).catch(() => {});
+            }
           }
+          if (nextPreviewUrl) {
+            revokeLocalPreview(field.key);
+            localPreviews.value[field.key] = nextPreviewUrl;
+            nextPreviewUrl = "";
+          }
+          uploadedInputIds.value[field.key] = assetId;
+          const nextFieldVal = res?.filename || effectiveFilename;
+          const fieldChanged = fieldValues.value[field.key] !== nextFieldVal;
+          fieldValues.value[field.key] = nextFieldVal;
+          uploadedNames.value[field.key] = effectiveFilename;
+          delete pendingUploads.value[field.key];
+          if (fieldChanged || !savedDraftMeta || deferLocalCommit) {
+            draftDirty = true;
+            flushDraftSave(targetWf);
+          }
+          if (!opts?.silentNotice) {
+            if (draftErrText) {
+              emit(
+                "notify",
+                t("comfy.noticeUploadedRemote", { name: effectiveFilename }),
+                "success",
+              );
+              reportError(draftErrText);
+            } else {
+              setNoticeKey("comfy.noticeUploadedRemote", {
+                name: effectiveFilename,
+              });
+            }
+          }
+          return { ok: true, uploaded: true, error: draftErrText };
         }
-        return { ok: true, uploaded: true, error: draftErrText };
       }
     }
 
     if (shouldStageOffline) {
+      const effectiveFilename = resolveEffectiveFilename();
+      const draftErrText = resolveDraftErrText();
       if (!savedDraftMeta) {
         if (draftMediaMeta.value[field.key]) {
           const nextMeta = { ...draftMediaMeta.value };
@@ -6309,6 +6793,19 @@ async function handleMediaFile(
       const nextNames = { ...uploadingNames.value };
       delete nextNames[field.key];
       uploadingNames.value = nextNames;
+      if (
+        !disposed &&
+        loadGen === draftLoadGen &&
+        selectedWorkflowId.value === targetWorkflowId &&
+        targetWf &&
+        draftMediaMeta.value[field.key] &&
+        !uploadedInputIds.value[field.key] &&
+        !pendingUploads.value[field.key]
+      ) {
+        void hydrateDraftMediaField(targetWf, field.key, loadGen, {
+          keepPreview: true,
+        });
+      }
     }
   }
 }
@@ -6729,7 +7226,7 @@ async function runWorkflow() {
     isColabOneFashionCustomPosesEmpty(
       wf,
       fieldValues.value,
-      settledPoseRefSlotKeys(),
+      settledPoseMediaSlotKeys(),
     )
   ) {
     reportError(t("comfy.fashionPoseEmptyError"));
@@ -6759,11 +7256,35 @@ async function runWorkflow() {
     const visibleFieldKeySet = new Set(
       visibleFields.value.map((field) => field.key),
     );
-    const activeFields = wf.fields.filter(
-      (field) =>
-        visibleFieldKeySet.has(field.key) ||
-        field.key === "pipeline.audio_source",
-    );
+    const referencedPoseMediaSlots = new Set<string>();
+    if (isFashionTryOnWorkflow.value) {
+      for (const shot of fashionPoseShots.value) {
+        if (shot.kind === "reference" || shot.kind === "pose3d") {
+          referencedPoseMediaSlots.add(shot.slot_key);
+        }
+      }
+    }
+    const activeFields = wf.fields.filter((field) => {
+      if (
+        !visibleFieldKeySet.has(field.key) &&
+        field.key !== "pipeline.audio_source"
+      ) {
+        return false;
+      }
+      if (isFashionTryOnWorkflow.value) {
+        const isPoseSlot =
+          COLABONE_FASHION_POSE_REF_SLOT_KEYS.includes(
+            field.key as (typeof COLABONE_FASHION_POSE_REF_SLOT_KEYS)[number],
+          ) ||
+          COLABONE_FASHION_POSE_3D_SLOT_KEYS.includes(
+            field.key as (typeof COLABONE_FASHION_POSE_3D_SLOT_KEYS)[number],
+          );
+        if (isPoseSlot && !referencedPoseMediaSlots.has(field.key)) {
+          return false;
+        }
+      }
+      return true;
+    });
     const activeFieldKeys = new Set(activeFields.map((field) => field.key));
 
     // Ensure any active draft-backed media field is hydrated before uploading
@@ -9665,6 +10186,8 @@ function hasVisibleAntOverlay(): boolean {
   const overlays = document.querySelectorAll<HTMLElement>(
     [
       ".ant-modal-wrap",
+      ".co-pose3d-backdrop",
+      '[role="dialog"][aria-modal="true"]',
       ".ant-popconfirm:not(.ant-popover-hidden)",
       ".ant-popover:not(.ant-popover-hidden)",
       ".ant-dropdown:not(.ant-dropdown-hidden)",
@@ -9690,7 +10213,9 @@ function hasVisibleAntOverlay(): boolean {
 
 function hasVisibleAntModal(): boolean {
   if (typeof document === "undefined") return false;
-  const modals = document.querySelectorAll<HTMLElement>(".ant-modal-wrap");
+  const modals = document.querySelectorAll<HTMLElement>(
+    '.ant-modal-wrap, .co-pose3d-backdrop, [role="dialog"][aria-modal="true"]',
+  );
   for (const el of modals) {
     if (/\bant-[\w-]+-leave(?:-active|-to)?\b/.test(el.className)) {
       continue;
@@ -11982,12 +12507,17 @@ defineExpose({
                 <ColabOneFashionPoseStudio
                   :shots="fashionPoseShots"
                   :pose-ref-items="fashionPoseRefItems"
+                  :pose-3d-items="fashionPose3dItems"
+                  :aspect-preset="String(fieldValues['pipeline.aspect_preset'] || '3x4_2k')"
+                  :pose-3d-saving="pose3dSaving"
+                  :pose-3d-saved-seq="pose3dSavedSeq"
                   :disabled="submittingRun"
                   :active="paramDrawerOpen"
                   :reset-seq="fashionPoseResetSeq"
                   studio-id="co-fashion-pose-studio"
                   @update:shots="handleFashionUpdatePoseShots"
                   @add-ref-files="handleFashionAddPoseRefFiles"
+                  @save-pose3d="handleFashionSavePose3d"
                 />
               </template>
               <ComfyWorkflowField

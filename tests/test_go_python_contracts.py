@@ -244,6 +244,7 @@ def test_server_app_boots_offline_with_protocol_7_and_auth_contract(tmp_path, mo
             "comfyui_live_studio",
             "comfyui_fashion_tryon",
             "comfyui_fashion_pose_studio",
+            "comfyui_fashion_pose_3d",
             "comfyui_share_guard",
             "idle_release_modes",
             "comfyui_workflow_queue",
@@ -1891,8 +1892,10 @@ def test_web_capabilities_origin_bind_mode_lan_urls_parity():
 def test_fashion_pose_catalog_python_frontend_contracts():
     from server.fashion_tryon import (
         COLABONE_FASHION_BUILTIN_POSES,
+        COLABONE_FASHION_MAX_POSE_3D,
         COLABONE_FASHION_MAX_POSE_REFS,
         COLABONE_FASHION_MAX_POSE_SHOTS,
+        COLABONE_FASHION_POSE_3D_SLOT_KEYS,
         COLABONE_FASHION_POSE_REF_SLOT_KEYS,
         COLABONE_FASHION_POSE_SHOTS_KEY,
     )
@@ -1911,9 +1914,13 @@ def test_fashion_pose_catalog_python_frontend_contracts():
     # 1. Limits and slot keys stay identical between Python, TS, and catalog/comfyui.json.
     assert f"COLABONE_FASHION_MAX_POSE_SHOTS = {COLABONE_FASHION_MAX_POSE_SHOTS}" in pose_catalog_ts
     assert f"COLABONE_FASHION_MAX_POSE_REFS = {COLABONE_FASHION_MAX_POSE_REFS}" in pose_catalog_ts
+    assert f"COLABONE_FASHION_MAX_POSE_3D = {COLABONE_FASHION_MAX_POSE_3D}" in pose_catalog_ts
     assert f'COLABONE_FASHION_POSE_SHOTS_KEY = "{COLABONE_FASHION_POSE_SHOTS_KEY}"' in pose_catalog_ts
     assert COLABONE_FASHION_POSE_SHOTS_KEY in fashion_field_keys
     for slot_key in COLABONE_FASHION_POSE_REF_SLOT_KEYS:
+        assert f'"{slot_key}"' in pose_catalog_ts
+        assert slot_key in fashion_field_keys
+    for slot_key in COLABONE_FASHION_POSE_3D_SLOT_KEYS:
         assert f'"{slot_key}"' in pose_catalog_ts
         assert slot_key in fashion_field_keys
 

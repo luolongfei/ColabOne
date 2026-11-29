@@ -42,6 +42,11 @@ export default defineConfig({
               priority: 35,
             },
             {
+              name: "vendor-three",
+              test: matchNonCss(/[\\/]node_modules[\\/]three[\\/]/),
+              priority: 32,
+            },
+            {
               name: "vendor-icons",
               test: matchNonCss(/[\\/]node_modules[\\/]@phosphor-icons[\\/]/),
               priority: 30,

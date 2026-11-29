@@ -1,0 +1,521 @@
+import * as THREE from "three";
+import { describe, expect, it } from "vitest";
+import {
+  COLABONE_FASHION_MAX_POSE_3D,
+  COLABONE_FASHION_POSE_3D_SLOT_KEYS,
+  COLABONE_FASHION_POSE_SHOTS_KEY,
+  parseColabOneFashionPoseShots,
+  pruneColabOneFashionPoseShotsForMedia,
+  resolveColabOneFashionPoseShotsFromValues,
+  serializeColabOneFashionPoseShots,
+} from "./colabOneFashionPoseCatalog";
+import {
+  COLABONE_POSE_3D_BODY_PRESETS,
+  COLABONE_POSE_3D_CAMERA_PRESETS,
+  COLABONE_POSE_3D_HAND_PRESETS,
+} from "./colabOnePose3DPresets";
+import { ColabOnePose3DRig } from "./colabOnePose3DRig";
+import {
+  applyColabOneHandGestureJoints,
+  clampColabOneJointRotation,
+  COLABONE_POSE_3D_JOINT_IDS,
+  COLABONE_POSE_3D_JOINT_META,
+  compactColabOnePose3DState,
+  createDefaultColabOnePose3DState,
+  getColabOneFingerJointIds,
+  getColabOneHandFingerCurl,
+  getColabOneHandSpread,
+  inferColabOnePose3DView,
+  mirrorColabOnePose3DState,
+  normalizeColabOnePose3DState,
+  resolveColabOnePose3DAspect,
+  setColabOneHandFingerCurl,
+  setColabOneHandSpread,
+  unwrapAndClampColabOneJointRotation,
+} from "./colabOnePose3DTypes";
+import {
+  buildColabOneWorkflowOverrides,
+  COLABONE_FASHION_MANAGED_FIELD_KEYS,
+  pickColabOneNextFashionPose3dSlotKeys,
+} from "./comfyui";
+
+describe("ColabOne 3D Articulated Mannequin Pose Engine", () => {
+  it("defines a complete 51-joint anatomical skeleton including 30 finger phalanges", () => {
+    expect(COLABONE_POSE_3D_JOINT_IDS.length).toBe(51);
+    const leftFingers = COLABONE_POSE_3D_JOINT_IDS.filter(
+      (id) => COLABONE_POSE_3D_JOINT_META[id].isFinger && COLABONE_POSE_3D_JOINT_META[id].side === "left",
+    );
+    const rightFingers = COLABONE_POSE_3D_JOINT_IDS.filter(
+      (id) => COLABONE_POSE_3D_JOINT_META[id].isFinger && COLABONE_POSE_3D_JOINT_META[id].side === "right",
+    );
+    expect(leftFingers.length).toBe(15);
+    expect(rightFingers.length).toBe(15);
+
+    for (const id of COLABONE_POSE_3D_JOINT_IDS) {
+      const meta = COLABONE_POSE_3D_JOINT_META[id];
+      expect(meta.limits.x[0]).toBeLessThanOrEqual(meta.limits.x[1]);
+      expect(meta.limits.y[0]).toBeLessThanOrEqual(meta.limits.y[1]);
+      expect(meta.limits.z[0]).toBeLessThanOrEqual(meta.limits.z[1]);
+      if (meta.parent !== null) {
+        expect(COLABONE_POSE_3D_JOINT_META[meta.parent]).toBeDefined();
+      }
+    }
+  });
+
+  it("clamps rotations to anatomical limits and round-trips compact state cleanly", () => {
+    // Knees cannot hyperextend negatively
+    const clampedKnee = clampColabOneJointRotation("leftShin", [-1.2, 5, -5]);
+    expect(clampedKnee[0]).toBe(0);
+    expect(clampedKnee[1]).toBeLessThanOrEqual(0.4);
+    expect(clampedKnee[2]).toBeGreaterThanOrEqual(-0.2);
+
+    const raw = createDefaultColabOnePose3DState("female");
+    raw.joints.head = [0.234567, -0.456789, 0.123456];
+    const compact = compactColabOnePose3DState(raw);
+    const parsed = normalizeColabOnePose3DState(JSON.parse(JSON.stringify(compact)));
+    expect(parsed.bodyType).toBe("female");
+    expect(parsed.joints.head).toEqual([0.235, -0.457, 0.123]);
+  });
+
+  it("mirrors poses symmetrically across left/right as an involution", () => {
+    const pose = COLABONE_POSE_3D_BODY_PRESETS.find((p) => p.id === "three_quarter_left")!.build("female");
+    const mirrored = mirrorColabOnePose3DState(pose);
+    expect(mirrored.joints.hips?.[1]).toBeCloseTo(-(pose.joints.hips?.[1] ?? 0), 3);
+    expect(mirrored.joints.rightUpperArm?.[2]).toBeCloseTo(-(pose.joints.leftUpperArm?.[2] ?? 0), 3);
+    expect(mirrored.joints.rightIndex1?.[2]).toBeCloseTo(-(pose.joints.leftIndex1?.[2] ?? 0), 3);
+
+    const twice = mirrorColabOnePose3DState(mirrored);
+    expect(twice.joints.hips).toEqual(pose.joints.hips);
+    expect(twice.joints.leftUpperArm).toEqual(pose.joints.leftUpperArm);
+    expect(twice.joints.leftIndex2).toEqual(pose.joints.leftIndex2);
+  });
+
+  it("controls individual finger curl, spread, and all 10 hand gesture presets cleanly", () => {
+    let state = createDefaultColabOnePose3DState("female");
+    state = setColabOneHandFingerCurl(state, "left", "index", 0.85);
+    expect(getColabOneHandFingerCurl(state, "left", "index")).toBeGreaterThan(0.75);
+
+    state = setColabOneHandFingerCurl(state, "right", "thumb", 0.9);
+    expect(getColabOneHandFingerCurl(state, "right", "thumb")).toBeGreaterThan(0.75);
+
+    state = setColabOneHandSpread(state, "left", 0.8);
+    expect(getColabOneHandSpread(state, "left")).toBeGreaterThan(0.65);
+
+    for (const preset of COLABONE_POSE_3D_HAND_PRESETS) {
+      const applied = applyColabOneHandGestureJoints(state, "both", preset.leftJoints);
+      const [lIdx1] = getColabOneFingerJointIds("left", "index");
+      const [rIdx1] = getColabOneFingerJointIds("right", "index");
+      // Left and right Z flexion should be opposite sign when mirrored onto both hands
+      expect((applied.joints[lIdx1]?.[2] ?? 0) + (applied.joints[rIdx1]?.[2] ?? 0)).toBeCloseTo(0, 2);
+    }
+  });
+
+  it("infers front, side, back, and close-up detail views accurately from 3D orientation and camera", () => {
+    const front = createDefaultColabOnePose3DState("female");
+    expect(inferColabOnePose3DView(front)).toBe("front");
+
+    const backCam = createDefaultColabOnePose3DState("female");
+    backCam.camera.azimuth = Math.PI;
+    expect(inferColabOnePose3DView(backCam)).toBe("back");
+
+    const sideCam = createDefaultColabOnePose3DState("female");
+    sideCam.camera.azimuth = Math.PI / 2;
+    expect(inferColabOnePose3DView(sideCam)).toBe("side");
+
+    const backTorso = COLABONE_POSE_3D_BODY_PRESETS.find((p) => p.id === "back_glance")!.build("female");
+    expect(inferColabOnePose3DView(backTorso)).toBe("back");
+
+    const closeup = COLABONE_POSE_3D_BODY_PRESETS.find((p) => p.id === "chin_rest_closeup")!.build("female");
+    expect(inferColabOnePose3DView(closeup)).toBe("detail");
+  });
+
+  it("builds all 3 body types, solves 2-bone arm/leg IK accurately without inverting joints, and snaps to ground", () => {
+    const rig = new ColabOnePose3DRig("female");
+    try {
+      for (const bt of ["female", "male", "child"] as const) {
+        const s = createDefaultColabOnePose3DState(bt);
+        rig.applyState(s);
+        expect(rig.joints.size).toBe(51);
+        expect(rig.selectableMeshes.length).toBeGreaterThan(70);
+      }
+
+      // Test Left Arm 2-bone IK reaching a front-raised hand target
+      const base = createDefaultColabOnePose3DState("female");
+      const armTarget = new THREE.Vector3(0.24, 1.32, 0.28);
+      const solvedArm = rig.solveLimbIK(base, "leftArm", armTarget);
+      rig.applyState(solvedArm);
+      const achievedHand = rig.getJointWorldPosition("leftHand");
+      expect(achievedHand.distanceTo(armTarget)).toBeLessThan(0.03);
+      // Elbow flexion must stay anatomically negative or near-zero
+      expect(solvedArm.joints.leftForearm?.[0] ?? 0).toBeLessThanOrEqual(0.09);
+
+      // Test Right Leg 2-bone IK lifting foot forward-up
+      const legTarget = new THREE.Vector3(-0.14, 0.32, 0.34);
+      const solvedLeg = rig.solveLimbIK(base, "rightLeg", legTarget);
+      rig.applyState(solvedLeg);
+      const achievedFoot = rig.getJointWorldPosition("rightFoot");
+      expect(achievedFoot.distanceTo(legTarget)).toBeLessThan(0.035);
+      // Knee flexion must never go negative (no backward hyperextension)
+      expect(solvedLeg.joints.rightShin?.[0] ?? 0).toBeGreaterThanOrEqual(0);
+
+      // Test ground snap places lowest foot cleanly near y = 0
+      const floating = createDefaultColabOnePose3DState("female");
+      floating.rootPosition = [0, 0.35, 0];
+      const grounded = rig.snapStateToGround(floating);
+      rig.applyState(grounded);
+      const box = new THREE.Box3().setFromObject(rig.root);
+      expect(Math.abs(box.min.y)).toBeLessThan(0.015);
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  it("validates all 12 body starter presets, camera presets, and aspect ratio helpers", () => {
+    expect(COLABONE_POSE_3D_BODY_PRESETS.length).toBe(12);
+    expect(COLABONE_POSE_3D_HAND_PRESETS.length).toBe(10);
+    expect(COLABONE_POSE_3D_CAMERA_PRESETS.length).toBe(12);
+    for (const preset of COLABONE_POSE_3D_BODY_PRESETS) {
+      const built = preset.build("female");
+      const norm = normalizeColabOnePose3DState(built);
+      expect(norm.version).toBe(1);
+      expect(norm.presetId).toBe(preset.id);
+    }
+    expect(resolveColabOnePose3DAspect("3x4_2k")).toMatchObject({ exportWidth: 960, exportHeight: 1280 });
+    expect(resolveColabOnePose3DAspect("1x1_2k")).toMatchObject({ exportWidth: 1024, exportHeight: 1024 });
+    expect(resolveColabOnePose3DAspect("2x3_2k")).toMatchObject({ exportWidth: 864, exportHeight: 1296 });
+  });
+
+  it("integrates pose3d shots with 12 independent slots, catalog hiding, and media pruning", () => {
+    expect(COLABONE_FASHION_MAX_POSE_3D).toBe(12);
+    expect(COLABONE_FASHION_POSE_3D_SLOT_KEYS.length).toBe(12);
+    for (const key of COLABONE_FASHION_POSE_3D_SLOT_KEYS) {
+      expect(COLABONE_FASHION_MANAGED_FIELD_KEYS.has(key)).toBe(true);
+    }
+
+    const picked = pickColabOneNextFashionPose3dSlotKeys(
+      ["pipeline.pose_3d_1", "pipeline.pose_3d_2"],
+      2,
+    );
+    expect(picked).toEqual(["pipeline.pose_3d_3", "pipeline.pose_3d_4"]);
+
+    const poseData = createDefaultColabOnePose3DState("child");
+    const serialized = serializeColabOneFashionPoseShots([
+      {
+        kind: "pose3d",
+        slot_key: "pipeline.pose_3d_1",
+        view: "front",
+        note: "轻提裙摆",
+        label: "童模挥手",
+        pose_data: poseData,
+      },
+      { kind: "preset", preset_id: "pose_1" },
+    ]);
+    const parsed = parseColabOneFashionPoseShots(serialized);
+    expect(parsed).toHaveLength(2);
+    expect(parsed![0]).toMatchObject({
+      kind: "pose3d",
+      slot_key: "pipeline.pose_3d_1",
+      view: "front",
+      note: "轻提裙摆",
+      label: "童模挥手",
+    });
+    expect(parsed![0].kind === "pose3d" && parsed![0].pose_data?.bodyType).toBe("child");
+
+    // Active media includes pipeline.pose_3d_1 -> preserved
+    const resolvedWithMedia = resolveColabOneFashionPoseShotsFromValues(
+      { [COLABONE_FASHION_POSE_SHOTS_KEY]: serialized },
+      ["pipeline.pose_3d_1"],
+    );
+    expect(resolvedWithMedia).toHaveLength(2);
+
+    // Missing media -> pose3d shot pruned cleanly while preset remains
+    const pruned = pruneColabOneFashionPoseShotsForMedia(serialized, []);
+    const reparsed = parseColabOneFashionPoseShots(pruned);
+    expect(reparsed).toEqual([{ kind: "preset", preset_id: "pose_1" }]);
+
+    // If ONLY stale pose3d shots existed and all media vanished => resets to "" for default pack fallback
+    const only3d = serializeColabOneFashionPoseShots([
+      { kind: "pose3d", slot_key: "pipeline.pose_3d_1", view: "front", note: "" },
+    ]);
+    expect(pruneColabOneFashionPoseShotsForMedia(only3d, [])).toBe("");
+  });
+
+  it("grounds all 36 body preset x bodyType combinations on y=0 and verifies anatomical FK placement", () => {
+    const rig = new ColabOnePose3DRig("female");
+    try {
+      for (const bt of ["female", "male", "child"] as const) {
+        // Neutral standing pose rests flush on the ground plane
+        const neutral = createDefaultColabOnePose3DState(bt);
+        expect(neutral.presetId).toBeUndefined();
+        rig.applyState(neutral);
+        const neutralBox = new THREE.Box3().setFromObject(rig.root);
+        expect(Math.abs(neutralBox.min.y), `neutral ${bt} ground`).toBeLessThan(0.015);
+
+        // Every body preset across all 3 body types rests flush on y=0
+        for (const preset of COLABONE_POSE_3D_BODY_PRESETS) {
+          const s = preset.build(bt);
+          rig.applyState(s);
+          const box = new THREE.Box3().setFromObject(rig.root);
+          expect(Math.abs(box.min.y), `${preset.id} (${bt}) minY=${box.min.y}`).toBeLessThan(0.025);
+        }
+      }
+
+      // Crossed arms places both hands in front of the torso (z > 0)
+      const crossed = COLABONE_POSE_3D_BODY_PRESETS.find((p) => p.id === "crossed_arms")!.build("female");
+      rig.applyState(crossed);
+      expect(rig.getJointWorldPosition("leftHand").z).toBeGreaterThan(0.05);
+      expect(rig.getJointWorldPosition("rightHand").z).toBeGreaterThan(0.05);
+
+      // Hands on hips places both hands near hip height and not behind back
+      const hipsPose = COLABONE_POSE_3D_BODY_PRESETS.find((p) => p.id === "hands_on_hips")!.build("female");
+      rig.applyState(hipsPose);
+      const lHandHips = rig.getJointWorldPosition("leftHand");
+      const rHandHips = rig.getJointWorldPosition("rightHand");
+      expect(lHandHips.z).toBeGreaterThan(-0.1);
+      expect(rHandHips.z).toBeGreaterThan(-0.1);
+      expect(lHandHips.y).toBeGreaterThan(0.75);
+      expect(rHandHips.y).toBeGreaterThan(0.75);
+
+      // Chin-rest close-up brings left hand close to the head/jaw
+      const chinPose = COLABONE_POSE_3D_BODY_PRESETS.find((p) => p.id === "chin_rest_closeup")!.build("female");
+      rig.applyState(chinPose);
+      const chinHead = rig.getJointWorldPosition("head");
+      const chinHand = rig.getJointWorldPosition("leftHand");
+      expect(chinHand.distanceTo(chinHead)).toBeLessThan(0.28);
+
+      // Hand presets: pinch_skirt & heart_pinch bring thumb tip close to index tip; orchid brings thumb near middle
+      const base = createDefaultColabOnePose3DState("female");
+      for (const gestureId of ["pinch_skirt", "heart_pinch"] as const) {
+        const preset = COLABONE_POSE_3D_HAND_PRESETS.find((h) => h.id === gestureId)!;
+        rig.applyState(applyColabOneHandGestureJoints(base, "left", preset.leftJoints));
+        const thumbPos = rig.getJointWorldPosition("leftThumb3");
+        const indexPos = rig.getJointWorldPosition("leftIndex3");
+        expect(thumbPos.distanceTo(indexPos), `${gestureId} thumb-index dist`).toBeLessThan(0.06);
+      }
+      const orchid = COLABONE_POSE_3D_HAND_PRESETS.find((h) => h.id === "orchid")!;
+      rig.applyState(applyColabOneHandGestureJoints(base, "left", orchid.leftJoints));
+      expect(
+        rig.getJointWorldPosition("leftThumb3").distanceTo(rig.getJointWorldPosition("leftMiddle3")),
+      ).toBeLessThan(0.06);
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  it("places head gaze handle in front of head, avoids look-at pitch jump, and preserves >90deg Euler branches", () => {
+    const rig = new ColabOnePose3DRig("female");
+    try {
+      const base = createDefaultColabOnePose3DState("female");
+      rig.applyState(base);
+      const headPos = rig.getJointWorldPosition("head");
+      const out = new THREE.Vector3();
+      const returned = rig.getHeadGazeHandleWorldPosition(out);
+      expect(returned).toBe(out);
+      // Must be in front of the head (never buried at origin/hips)
+      expect(out.y).toBeGreaterThan(1.3);
+      expect(out.z).toBeGreaterThan(headPos.z + 0.15);
+
+      // Dragging gaze directly on the resting handle produces zero pitch jump
+      const lookResting = rig.solveHeadLookAt(base, out.clone());
+      expect(Math.abs(lookResting.joints.head?.[0] ?? 0)).toBeLessThan(0.05);
+      expect(Math.abs(lookResting.joints.neck?.[0] ?? 0)).toBeLessThan(0.05);
+
+      // Dual-branch Euler unwrapping preserves back_glance (|hips.y| > 90 deg) without clamping to +-90 deg
+      const back = COLABONE_POSE_3D_BODY_PRESETS.find((p) => p.id === "back_glance")!.build("female");
+      const hipsRot = back.joints.hips!;
+      const eulerFromQuat = new THREE.Euler().setFromQuaternion(
+        new THREE.Quaternion().setFromEuler(new THREE.Euler(hipsRot[0], hipsRot[1], hipsRot[2], "XYZ")),
+        "XYZ",
+      );
+      const unwrapped = unwrapAndClampColabOneJointRotation(
+        "hips",
+        [eulerFromQuat.x, eulerFromQuat.y, eulerFromQuat.z],
+        hipsRot,
+      );
+      expect(Math.abs(unwrapped[1])).toBeGreaterThan(2.2);
+      expect(Math.abs(unwrapped[0])).toBeLessThan(0.5);
+
+      // NaN/Infinity camera values normalize to safe default ranges instead of 0
+      const broken = normalizeColabOnePose3DState({
+        bodyType: "female",
+        camera: {
+          azimuth: Number.NaN,
+          polar: Number.POSITIVE_INFINITY,
+          distance: Number.NaN,
+          target: [Number.NaN, Number.NaN, Number.NaN],
+          fov: Number.NaN,
+        },
+      });
+      expect(broken.camera.fov).toBeGreaterThanOrEqual(20);
+      expect(broken.camera.distance).toBeGreaterThanOrEqual(0.4);
+      expect(broken.camera.polar).toBeGreaterThanOrEqual(0.12);
+
+      // Switching bodyType clears stale selectedJoint so re-selecting cleanly re-highlights
+      rig.setSelectedJoint("head");
+      rig.applyState(createDefaultColabOnePose3DState("male"));
+      expect(() => rig.setSelectedJoint("head")).not.toThrow();
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  it("solves oblique head gaze without roll distortion, keeps hand close-up clear of torso, and handles collinear IK poles", () => {
+    const rig = new ColabOnePose3DRig("female");
+    try {
+      // 1. Oblique head look-at (sideways + upward): strictly idempotent over 10 continuous drag frames (no roll runaway)
+      //    and stable looking straight down (no left/right oscillation).
+      const base = createDefaultColabOnePose3DState("female");
+      rig.applyState(base);
+      const eyeStart = rig.joints
+        .get("head")!
+        .localToWorld(new THREE.Vector3(0, 0.11 * 0.9, 0));
+      const obliqueTarget = eyeStart.clone().add(new THREE.Vector3(0.7, 0.45, 0.25));
+      let looked = base;
+      for (let i = 0; i < 10; i += 1) {
+        looked = rig.solveHeadLookAt(looked, obliqueTarget);
+      }
+      rig.applyState(looked);
+      const headQuat = rig.joints.get("head")!.getWorldQuaternion(new THREE.Quaternion());
+      const headForward = new THREE.Vector3(0, 0, 1).applyQuaternion(headQuat).normalize();
+      const headUp = new THREE.Vector3(0, 1, 0).applyQuaternion(headQuat).normalize();
+      const desiredDir = obliqueTarget.clone().sub(eyeStart).normalize();
+      expect(headForward.dot(desiredDir)).toBeGreaterThan(0.95);
+      expect(headUp.y).toBeGreaterThan(0.8);
+
+      // Straight downward gaze must not oscillate left/right across repeated frames
+      const downTarget = eyeStart.clone().add(new THREE.Vector3(0, -1.0, 0.001));
+      let downState = base;
+      for (let i = 0; i < 6; i += 1) {
+        downState = rig.solveHeadLookAt(downState, downTarget);
+        expect(Math.abs(downState.joints.head?.[1] ?? 0)).toBeLessThan(0.1);
+      }
+
+      // 2. Hand close-up camera stays unobstructed across all 12 presets x 3 body types x both hands,
+      //    keeps a front-facing view on default standing pose (never flipping behind the mannequin),
+      //    and remains clear even on behind-the-back poses.
+      const ray = new THREE.Raycaster();
+      const verifyHandCam = (pose: ReturnType<typeof createDefaultColabOnePose3DState>, label: string, expectFront = false) => {
+        rig.applyState(pose);
+        for (const side of ["left", "right"] as const) {
+          const cam = rig.getHandCloseUpCamera(side);
+          const target = new THREE.Vector3(...cam.target);
+          const sinP = Math.sin(cam.polar);
+          const camPos = new THREE.Vector3(
+            target.x + cam.distance * sinP * Math.sin(cam.azimuth),
+            target.y + cam.distance * Math.cos(cam.polar),
+            target.z + cam.distance * sinP * Math.cos(cam.azimuth),
+          );
+          expect(camPos.y, `${label} ${side} above floor`).toBeGreaterThanOrEqual(0.11);
+          if (expectFront) {
+            expect(Math.abs(cam.azimuth), `${label} ${side} front hemisphere`).toBeLessThan(Math.PI * 0.55);
+          }
+          const prefix = side === "left" ? "left" : "right";
+          const occluders = rig.selectableMeshes.filter((m) => {
+            const j = String(m.userData.jointId || "");
+            return (
+              j !== `${prefix}Hand` &&
+              !j.startsWith(`${prefix}Thumb`) &&
+              !j.startsWith(`${prefix}Index`) &&
+              !j.startsWith(`${prefix}Middle`) &&
+              !j.startsWith(`${prefix}Ring`) &&
+              !j.startsWith(`${prefix}Pinky`)
+            );
+          });
+          ray.set(camPos, target.clone().sub(camPos).normalize());
+          ray.near = 0.01;
+          ray.far = Math.max(0.02, cam.distance - 0.025);
+          expect(ray.intersectObjects(occluders, false).length, `${label} ${side} unobstructed`).toBe(0);
+        }
+      };
+
+      for (const bt of ["female", "male", "child"] as const) {
+        verifyHandCam(createDefaultColabOnePose3DState(bt), `default-${bt}`, true);
+        for (const preset of COLABONE_POSE_3D_BODY_PRESETS) {
+          verifyHandCam(preset.build(bt), `${preset.id}-${bt}`);
+        }
+      }
+      const behindBack = createDefaultColabOnePose3DState("female");
+      behindBack.joints.leftUpperArm = [0.6, -1.2, 0.3];
+      behindBack.joints.leftForearm = [-1.4, -0.5, 0];
+      verifyHandCam(behindBack, "behind-back-female");
+
+      // 3. Collinear worldPoleHint never produces NaN or zero-basis snap
+      rig.applyState(base);
+      const shoulderPos = rig.getJointWorldPosition("leftUpperArm");
+      const handTarget = shoulderPos.clone().add(new THREE.Vector3(0.18, -0.26, 0.22));
+      const collinearHint = shoulderPos.clone().lerp(handTarget, 0.5);
+      const solved = rig.solveLimbIK(base, "leftArm", handTarget, collinearHint);
+      rig.applyState(solved);
+      expect(rig.getJointWorldPosition("leftHand").distanceTo(handTarget)).toBeLessThan(0.03);
+      for (const val of solved.joints.leftUpperArm ?? [0, 0, 0]) {
+        expect(Number.isFinite(val)).toBe(true);
+      }
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  it("strips frontend-only pose_data when serializing comfyui.run overrides while keeping shot metadata", () => {
+    const poseData = COLABONE_POSE_3D_BODY_PRESETS[0]!.build("female");
+    const serialized = serializeColabOneFashionPoseShots([
+      {
+        kind: "pose3d",
+        slot_key: "pipeline.pose_3d_1",
+        view: "front",
+        note: "自然站姿",
+        label: "正面站姿",
+        pose_data: poseData,
+      },
+      { kind: "preset", preset_id: "pose_1" },
+    ]);
+    const wf = {
+      id: "fashion-tryon-h3",
+      name: "Fashion",
+      description: "",
+      source: "builtin" as const,
+      min_vram_mib: 16384,
+      node_count: 10,
+      fields: [
+        {
+          key: COLABONE_FASHION_POSE_SHOTS_KEY,
+          node_id: "pipeline",
+          input_name: "pose_shots",
+          label: "Pose Shots",
+          field_type: "text" as const,
+          default: "",
+        },
+        {
+          key: "pipeline.pose_3d_1",
+          node_id: "pipeline",
+          input_name: "pose_3d_1",
+          label: "3D Pose 1",
+          field_type: "image" as const,
+          default: "",
+        },
+      ],
+    };
+    const { overrides, inputs } = buildColabOneWorkflowOverrides(
+      wf,
+      {
+        [COLABONE_FASHION_POSE_SHOTS_KEY]: serialized,
+        "pipeline.pose_3d_1": "pose3d_1.png",
+      },
+      wf.fields,
+      { uploadedInputIds: { "pipeline.pose_3d_1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } },
+    );
+    expect(inputs["pipeline.pose_3d_1"]).toBe("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    const wireRaw = String(overrides[COLABONE_FASHION_POSE_SHOTS_KEY] || "");
+    expect(wireRaw).not.toContain("pose_data");
+    const wireParsed = JSON.parse(wireRaw);
+    expect(wireParsed).toEqual([
+      {
+        kind: "pose3d",
+        slot_key: "pipeline.pose_3d_1",
+        view: "front",
+        note: "自然站姿",
+        label: "正面站姿",
+      },
+      { kind: "preset", preset_id: "pose_1" },
+    ]);
+  });
+});

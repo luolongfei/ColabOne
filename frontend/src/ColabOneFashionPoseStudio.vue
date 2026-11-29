@@ -1,5 +1,13 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  shallowRef,
+  watch,
+} from "vue";
 import {
   Modal as AModal,
   Select as ASelect,
@@ -10,8 +18,10 @@ import {
 import {
   PhCaretLeft,
   PhCaretRight,
+  PhCube,
   PhImage,
   PhMagnifyingGlassPlus,
+  PhPencilSimple,
   PhPlus,
   PhSpinnerGap,
   PhSun,
@@ -21,6 +31,7 @@ import {
   PhX,
 } from "@phosphor-icons/vue";
 import {
+  COLABONE_FASHION_MAX_POSE_3D,
   COLABONE_FASHION_MAX_POSE_REFS,
   COLABONE_FASHION_MAX_POSE_SHOTS,
   COLABONE_FASHION_POSE_CATEGORIES,
@@ -37,6 +48,12 @@ import {
   type ColabOneFashionPoseShotView,
 } from "./colabOneFashionPoseCatalog";
 import {
+  createDefaultColabOnePose3DState,
+  type ColabOnePose3DBodyType,
+  type ColabOnePose3DState,
+} from "./colabOnePose3DTypes";
+import type { ColabOnePose3DConfirmPayload } from "./ColabOnePose3DModal.vue";
+import {
   COLABONE_HORIZONTAL_SCROLL_DRAG_THRESHOLD_PX,
   computeColabOneHorizontalScrollMetrics,
   computeColabOneStripDragScrollLeft,
@@ -44,6 +61,18 @@ import {
   computeColabOneTrackClickScrollLeft,
 } from "./colabOneHorizontalScroll";
 import { t } from "./i18n";
+
+const loadPose3DModal = () => import("./ColabOnePose3DModal.vue");
+type ColabOnePose3DModalComponent = Awaited<
+  ReturnType<typeof loadPose3DModal>
+>["default"];
+const loadedPose3DModal = shallowRef<ColabOnePose3DModalComponent | null>(null);
+const pose3dModalLoading = ref(false);
+const pose3dModalLoadError = ref("");
+let pose3dOpenGen = 0;
+let pose3dEditingTargetSignature: string | null = null;
+let pose3dEditingTargetSlotKey: string | null = null;
+let awaitingPose3dSave = false;
 
 export interface ColabOneFashionPoseRefItem {
   key: string;
@@ -59,12 +88,20 @@ const props = withDefaults(
   defineProps<{
     shots: ColabOneFashionPoseShot[];
     poseRefItems: ColabOneFashionPoseRefItem[];
+    pose3dItems?: ColabOneFashionPoseRefItem[];
+    aspectPreset?: string;
+    pose3dSaving?: boolean;
+    pose3dSavedSeq?: number;
     disabled?: boolean;
     active?: boolean;
     resetSeq?: number;
     studioId?: string;
   }>(),
   {
+    pose3dItems: () => [],
+    aspectPreset: "3x4_2k",
+    pose3dSaving: false,
+    pose3dSavedSeq: 0,
     disabled: false,
     active: true,
     resetSeq: 0,
@@ -75,9 +112,10 @@ const props = withDefaults(
 const emit = defineEmits<{
   "update:shots": [shots: ColabOneFashionPoseShot[]];
   "add-ref-files": [files: File[], replaceIndex: number | null];
+  "save-pose3d": [payload: ColabOnePose3DConfirmPayload];
 }>();
 
-type PoseStudioTab = "library" | "reference" | "text";
+type PoseStudioTab = "library" | "pose3d" | "reference" | "text";
 
 const activeTab = ref<PoseStudioTab>("library");
 const activeCategory = ref<ColabOneFashionPoseCategoryId>("all");
@@ -87,6 +125,14 @@ const textView = ref<ColabOneFashionPoseShotView>("auto");
 const isDragging = ref(false);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const previewRefKey = ref<string | null>(null);
+
+// 3D Mannequin Modal Workbench state (lazy-loaded on first open)
+const pose3dModalOpen = ref(false);
+const pose3dModalInitialState = ref<ColabOnePose3DState | null>(null);
+const pose3dModalInitialView = ref<ColabOneFashionPoseShotView>("auto");
+const pose3dModalInitialNote = ref("");
+const pose3dModalInitialLabel = ref("");
+const pose3dModalEditingIndex = ref<number | null>(null);
 
 // Always-visible horizontal scrollbar & direct drag-to-scroll state for the shot queue strip.
 const queueStripRef = ref<HTMLElement | null>(null);
@@ -507,6 +553,16 @@ function isSameFashionPoseShot(
       Boolean(a.borrow_scene_lighting) === Boolean(b.borrow_scene_lighting)
     );
   }
+  if (a.kind === "pose3d" && b.kind === "pose3d") {
+    return (
+      a.slot_key === b.slot_key &&
+      a.view === b.view &&
+      (a.note || "") === (b.note || "") &&
+      (a.label || "") === (b.label || "") &&
+      JSON.stringify(a.pose_data ?? null) ===
+        JSON.stringify(b.pose_data ?? null)
+    );
+  }
   if (a.kind === "text" && b.kind === "text") {
     return a.prompt === b.prompt && a.view === b.view;
   }
@@ -580,24 +636,53 @@ const poseRefByKey = computed(() => {
   return map;
 });
 
+const pose3dByKey = computed(() => {
+  const map = new Map<string, ColabOneFashionPoseRefItem>();
+  for (const item of props.pose3dItems || []) {
+    map.set(item.key, item);
+  }
+  return map;
+});
+
 const uploadingRefItems = computed(() =>
   props.poseRefItems.filter((item) => item.uploading),
 );
 
 const previewableRefEntries = computed(() => {
-  const ordered: Array<{ item: ColabOneFashionPoseRefItem; shotIdx: number }> = [];
+  const ordered: Array<{
+    item: ColabOneFashionPoseRefItem;
+    shotIdx: number;
+    displayLabel: string;
+  }> = [];
   const seen = new Set<string>();
   props.shots.forEach((shot, shotIdx) => {
-    if (shot.kind !== "reference" || seen.has(shot.slot_key)) return;
-    const item = poseRefByKey.value.get(shot.slot_key);
-    if (!item || !item.previewUrl || item.uploading) return;
-    seen.add(shot.slot_key);
-    ordered.push({ item, shotIdx });
+    if (shot.kind === "reference" && !seen.has(shot.slot_key)) {
+      const item = poseRefByKey.value.get(shot.slot_key);
+      if (!item || !item.previewUrl || item.uploading) return;
+      seen.add(shot.slot_key);
+      ordered.push({ item, shotIdx, displayLabel: item.filename });
+      return;
+    }
+    if (shot.kind === "pose3d" && !seen.has(shot.slot_key)) {
+      const item = pose3dByKey.value.get(shot.slot_key);
+      if (!item || !item.previewUrl || item.uploading) return;
+      seen.add(shot.slot_key);
+      ordered.push({
+        item,
+        shotIdx,
+        displayLabel: shotDisplayLabel(shot, shotIdx),
+      });
+    }
   });
   for (const item of props.poseRefItems) {
     if (seen.has(item.key) || !item.previewUrl || item.uploading) continue;
     seen.add(item.key);
-    ordered.push({ item, shotIdx: -1 });
+    ordered.push({ item, shotIdx: -1, displayLabel: item.filename });
+  }
+  for (const item of props.pose3dItems || []) {
+    if (seen.has(item.key) || !item.previewUrl || item.uploading) continue;
+    seen.add(item.key);
+    ordered.push({ item, shotIdx: -1, displayLabel: item.filename });
   }
   return ordered;
 });
@@ -612,6 +697,7 @@ const previewEntry = computed(() => {
   return {
     item: current.item,
     shotIdx: current.shotIdx,
+    displayLabel: current.displayLabel,
     navIdx,
     total: previewableRefEntries.value.length,
   };
@@ -738,6 +824,10 @@ watch(
     if (!isActive) {
       isDragging.value = false;
       previewRefKey.value = null;
+      pose3dOpenGen += 1;
+      pose3dModalLoading.value = false;
+      awaitingPose3dSave = false;
+      pose3dModalOpen.value = false;
       cancelAllQueueDrags();
       exitEditMode();
     } else {
@@ -761,6 +851,21 @@ watch(
     textView.value = "auto";
     isDragging.value = false;
     previewRefKey.value = null;
+    pose3dOpenGen += 1;
+    pose3dModalLoading.value = false;
+    pose3dModalLoadError.value = "";
+    awaitingPose3dSave = false;
+    pose3dModalOpen.value = false;
+  },
+);
+
+watch(
+  () => props.pose3dSavedSeq,
+  () => {
+    if (!awaitingPose3dSave) return;
+    awaitingPose3dSave = false;
+    pose3dModalOpen.value = false;
+    exitEditMode();
   },
 );
 
@@ -778,6 +883,8 @@ watch(
   (disabled) => {
     if (disabled) {
       isDragging.value = false;
+      pose3dOpenGen += 1;
+      pose3dModalLoading.value = false;
     }
   },
 );
@@ -804,6 +911,52 @@ const referenceShotEntries = computed(() =>
         idx: number;
       } => entry.shot.kind === "reference",
     ),
+);
+
+const pose3dShotEntries = computed(() =>
+  props.shots
+    .map((shot, idx) => ({ shot, idx }))
+    .filter(
+      (
+        entry,
+      ): entry is {
+        shot: Extract<ColabOneFashionPoseShot, { kind: "pose3d" }>;
+        idx: number;
+      } => entry.shot.kind === "pose3d",
+    ),
+);
+
+const canAppendNewPose3d = computed(
+  () =>
+    !props.disabled &&
+    !props.pose3dSaving &&
+    !pose3dModalLoading.value &&
+    props.shots.length < COLABONE_FASHION_MAX_POSE_SHOTS &&
+    (props.pose3dItems?.length || 0) < COLABONE_FASHION_MAX_POSE_3D,
+);
+
+const canReplaceUniquePose3dSlot = computed(() => {
+  const shot = editingShot.value;
+  if (!shot || shot.kind !== "pose3d") return false;
+  const item = pose3dByKey.value.get(shot.slot_key);
+  if (item?.uploading) return false;
+  let count = 0;
+  for (const s of props.shots) {
+    if (s.kind === "pose3d" && s.slot_key === shot.slot_key) {
+      count += 1;
+    }
+  }
+  return count === 1;
+});
+
+const canAddMorePose3d = computed(
+  () =>
+    !props.disabled &&
+    !props.pose3dSaving &&
+    !pose3dModalLoading.value &&
+    canAddMoreShots.value &&
+    ((props.pose3dItems?.length || 0) < COLABONE_FASHION_MAX_POSE_3D ||
+      canReplaceUniquePose3dSlot.value),
 );
 
 const textShotEntries = computed(() =>
@@ -933,6 +1086,7 @@ function viewLabel(view: ColabOneFashionPoseShotView): string {
 }
 
 function sourceLabel(kind: ColabOneFashionPoseShot["kind"]): string {
+  if (kind === "pose3d") return t("comfy.fashionPoseSourcePose3d");
   if (kind === "reference") return t("comfy.fashionPoseSourceReference");
   if (kind === "text") return t("comfy.fashionPoseSourceText");
   return t("comfy.fashionPoseSourcePreset");
@@ -946,6 +1100,9 @@ function shotDisplayLabel(shot: ColabOneFashionPoseShot, idx: number): string {
   if (shot.kind === "preset") {
     const preset = COLABONE_FASHION_POSE_PRESET_BY_ID.get(shot.preset_id);
     return preset ? presetLabel(preset) : shot.preset_id;
+  }
+  if (shot.kind === "pose3d") {
+    return shot.label?.trim() || t("comfy.pose3dShotFallbackLabel", { index: idx + 1 });
   }
   if (shot.kind === "reference") {
     const refItem = poseRefByKey.value.get(shot.slot_key);
@@ -1014,6 +1171,8 @@ function selectShotForEdit(idx: number) {
     textDraft.value = target.prompt;
     textView.value = target.view || "auto";
     activeTab.value = "text";
+  } else if (target.kind === "pose3d") {
+    activeTab.value = "pose3d";
   } else if (target.kind === "reference") {
     activeTab.value = "reference";
   } else {
@@ -1083,6 +1242,161 @@ function updateReferenceShot(
   emitShots(next);
 }
 
+function updatePose3dShot(
+  idx: number,
+  patch: Partial<Pick<Extract<ColabOneFashionPoseShot, { kind: "pose3d" }>, "view" | "note" | "label">>,
+) {
+  if (props.disabled) return;
+  const current = props.shots[idx];
+  if (!current || current.kind !== "pose3d") return;
+  const next = [...props.shots];
+  next[idx] = { ...current, ...patch };
+  emitShots(next);
+}
+
+async function openPose3dWorkbench(opts?: {
+  editingIdx?: number | null;
+  bodyType?: ColabOnePose3DBodyType;
+}) {
+  if (props.disabled || props.pose3dSaving || pose3dModalLoading.value) return;
+  const targetIdx =
+    opts && "editingIdx" in opts ? opts.editingIdx ?? null : editingShotIndex.value;
+  let openTargetSig: string | null = null;
+  let openTargetSlotKey: string | null = null;
+  let nextInitialState: ColabOnePose3DState;
+  let nextInitialView: ColabOneFashionPoseShotView = "auto";
+  let nextInitialNote = "";
+  let nextInitialLabel = "";
+  let isEditingExisting = false;
+
+  if (targetIdx !== null && targetIdx >= 0 && targetIdx < props.shots.length) {
+    const existing = props.shots[targetIdx];
+    isEditingExisting = true;
+    openTargetSig = existing ? JSON.stringify(existing) : null;
+    if (existing && existing.kind === "pose3d") {
+      if (pose3dByKey.value.get(existing.slot_key)?.uploading) return;
+      const sameSlotCount = props.shots.filter(
+        (s) => s.kind === "pose3d" && s.slot_key === existing.slot_key,
+      ).length;
+      if (
+        (props.pose3dItems?.length || 0) >= COLABONE_FASHION_MAX_POSE_3D &&
+        sameSlotCount !== 1
+      ) {
+        return;
+      }
+      openTargetSlotKey = existing.slot_key;
+      nextInitialState =
+        existing.pose_data ?? createDefaultColabOnePose3DState("female");
+      nextInitialView = existing.view || "auto";
+      nextInitialNote = existing.note || "";
+      nextInitialLabel = existing.label || "";
+    } else {
+      if ((props.pose3dItems?.length || 0) >= COLABONE_FASHION_MAX_POSE_3D) {
+        return;
+      }
+      nextInitialState = createDefaultColabOnePose3DState(
+        opts?.bodyType || "female",
+      );
+    }
+  } else {
+    if (!canAppendNewPose3d.value) return;
+    nextInitialState = createDefaultColabOnePose3DState(
+      opts?.bodyType || "female",
+    );
+  }
+
+  pose3dModalLoadError.value = "";
+  const openGen = ++pose3dOpenGen;
+  const cachedModal = loadedPose3DModal.value;
+  if (!cachedModal) {
+    pose3dModalLoading.value = true;
+    try {
+      const mod = await loadPose3DModal();
+      if (
+        isStudioUnmounted ||
+        !props.active ||
+        props.disabled ||
+        props.pose3dSaving ||
+        openGen !== pose3dOpenGen
+      ) {
+        return;
+      }
+      loadedPose3DModal.value = mod.default;
+    } catch {
+      if (!isStudioUnmounted && openGen === pose3dOpenGen) {
+        pose3dModalLoadError.value = t("comfy.pose3dLoadFailed");
+      }
+      return;
+    } finally {
+      if (openGen === pose3dOpenGen) {
+        pose3dModalLoading.value = false;
+      }
+    }
+  }
+  if (
+    isStudioUnmounted ||
+    !props.active ||
+    props.disabled ||
+    props.pose3dSaving ||
+    openGen !== pose3dOpenGen
+  ) {
+    return;
+  }
+
+  // Re-resolve the live shot index after async chunk load so queue mutations cannot target a shifted shot
+  let resolvedIdx: number | null = null;
+  if (isEditingExisting) {
+    if (
+      targetIdx !== null &&
+      targetIdx >= 0 &&
+      targetIdx < props.shots.length &&
+      openTargetSig !== null &&
+      JSON.stringify(props.shots[targetIdx]) === openTargetSig
+    ) {
+      resolvedIdx = targetIdx;
+    } else if (openTargetSig !== null) {
+      const bySig = props.shots.findIndex((s) => JSON.stringify(s) === openTargetSig);
+      if (bySig >= 0) resolvedIdx = bySig;
+    }
+    if (resolvedIdx === null && openTargetSlotKey) {
+      const bySlot = props.shots.findIndex(
+        (s) => s.kind === "pose3d" && s.slot_key === openTargetSlotKey,
+      );
+      if (bySlot >= 0) resolvedIdx = bySlot;
+    }
+    if (resolvedIdx === null) {
+      // The shot was removed while loading the workbench chunk; abort safely instead of clobbering another shot
+      return;
+    }
+  } else if (!canAppendNewPose3d.value) {
+    return;
+  }
+
+  pose3dModalEditingIndex.value = resolvedIdx;
+  pose3dEditingTargetSignature = openTargetSig;
+  pose3dEditingTargetSlotKey = openTargetSlotKey;
+  pose3dModalInitialState.value = nextInitialState;
+  pose3dModalInitialView.value = nextInitialView;
+  pose3dModalInitialNote.value = nextInitialNote;
+  pose3dModalInitialLabel.value = nextInitialLabel;
+  awaitingPose3dSave = false;
+  pose3dModalOpen.value = true;
+}
+
+function closePose3dModal() {
+  awaitingPose3dSave = false;
+  pose3dModalOpen.value = false;
+}
+
+function onPose3dModalConfirm(payload: ColabOnePose3DConfirmPayload) {
+  awaitingPose3dSave = true;
+  emit("save-pose3d", {
+    ...payload,
+    editingTargetSignature: pose3dEditingTargetSignature,
+    editingTargetSlotKey: pose3dEditingTargetSlotKey,
+  });
+}
+
 function openRefPicker() {
   if (!canAddMoreRefs.value) return;
   fileInputRef.value?.click();
@@ -1142,7 +1456,7 @@ function onDrop(ev: DragEvent) {
 }
 
 function openRefPreview(slotKey: string) {
-  const item = poseRefByKey.value.get(slotKey);
+  const item = poseRefByKey.value.get(slotKey) ?? pose3dByKey.value.get(slotKey);
   if (!item?.previewUrl || item.uploading) return;
   previewRefKey.value = slotKey;
 }
@@ -1311,7 +1625,7 @@ function applyTextChip(chip: string) {
           >
             <div
               v-for="(shot, idx) in shots"
-              :key="`${shot.kind}-${idx}-${shot.kind === 'preset' ? shot.preset_id : shot.kind === 'reference' ? shot.slot_key : shot.prompt.slice(0, 12)}`"
+              :key="`${shot.kind}-${idx}-${shot.kind === 'preset' ? shot.preset_id : shot.kind === 'reference' || shot.kind === 'pose3d' ? shot.slot_key : shot.prompt.slice(0, 12)}`"
               class="co-pose-shot-card"
               :class="{
                 'is-editing': editingShotIndex === idx,
@@ -1403,6 +1717,16 @@ function applyTextChip(chip: string) {
                     />
                   </svg>
                 </span>
+                <span v-else-if="shot.kind === 'pose3d'" class="co-pose-shot-visual is-photo is-pose3d">
+                  <img
+                    v-if="pose3dByKey.get(shot.slot_key)?.previewUrl"
+                    :src="pose3dByKey.get(shot.slot_key)!.previewUrl"
+                    :alt="shotDisplayLabel(shot, idx)"
+                    class="co-pose-shot-photo-img"
+                    draggable="false"
+                  />
+                  <PhCube v-else :size="15" weight="duotone" aria-hidden="true" />
+                </span>
                 <span v-else-if="shot.kind === 'reference'" class="co-pose-shot-visual is-photo">
                   <img
                     v-if="poseRefByKey.get(shot.slot_key)?.previewUrl"
@@ -1485,7 +1809,7 @@ function applyTextChip(chip: string) {
       </div>
     </div>
 
-    <!-- 3-Tab Mode Selector -->
+    <!-- 4-Tab Mode Selector -->
     <div class="co-pose-tabs" role="tablist">
       <button
         type="button"
@@ -1498,6 +1822,21 @@ function applyTextChip(chip: string) {
       >
         <PhUsersThree :size="14" weight="duotone" aria-hidden="true" />
         <span>{{ t("comfy.fashionPoseTabLibrary", { count: COLABONE_FASHION_POSE_PRESETS.length }) }}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="co-pose-tab"
+        :class="{ 'is-active': activeTab === 'pose3d' }"
+        :aria-selected="activeTab === 'pose3d'"
+        data-testid="comfy-fashion-pose-tab-pose3d"
+        @click="activeTab = 'pose3d'"
+      >
+        <PhCube :size="14" weight="duotone" aria-hidden="true" />
+        <span>{{ t("comfy.fashionPoseTabPose3d") }}</span>
+        <span v-if="pose3dShotEntries.length > 0" class="co-pose-tab-badge">
+          {{ pose3dShotEntries.length }}
+        </span>
       </button>
       <button
         type="button"
@@ -1606,7 +1945,218 @@ function applyTextChip(chip: string) {
       </div>
     </div>
 
-    <!-- Tab 2: Pose Reference Photos -->
+    <!-- Tab 2: Interactive 3D Articulated Mannequin Posing -->
+    <div
+      v-else-if="activeTab === 'pose3d'"
+      class="co-pose-panel"
+      data-testid="comfy-fashion-pose-panel-pose3d"
+    >
+      <button
+        type="button"
+        class="co-pose-ref-dropzone co-pose-3d-launch-card"
+        :disabled="!canAddMorePose3d"
+        data-testid="comfy-fashion-pose3d-open-btn"
+        @click="openPose3dWorkbench()"
+      >
+        <span class="co-pose-ref-drop-icon co-pose-3d-launch-icon" aria-hidden="true">
+          <PhCube :size="18" weight="duotone" />
+        </span>
+        <span class="co-pose-ref-drop-copy">
+          <strong class="co-pose-ref-drop-title">
+            {{
+              editingShot !== null && editingShotIndex !== null
+                ? editingShot.kind === "pose3d"
+                  ? t("comfy.pose3dLaunchEditTitle", {
+                      index: String(editingShotIndex + 1).padStart(2, "0"),
+                    })
+                  : t("comfy.pose3dLaunchReplaceTitle", {
+                      index: String(editingShotIndex + 1).padStart(2, "0"),
+                    })
+                : t("comfy.pose3dLaunchNewTitle")
+            }}
+          </strong>
+          <span class="co-pose-ref-drop-sub">
+            {{
+              t("comfy.pose3dLaunchDesc", {
+                count: pose3dShotEntries.length,
+                max: COLABONE_FASHION_MAX_POSE_3D,
+              })
+            }}
+          </span>
+        </span>
+        <span class="co-pose-ref-drop-cta" aria-hidden="true">
+          <PhSpinnerGap v-if="pose3dModalLoading" :size="14" class="co-pose-spin" />
+          <PhPlus v-else :size="14" weight="bold" />
+        </span>
+      </button>
+
+      <!-- Quick body-proportion launchers -->
+      <div class="co-pose-chips-row">
+        <span class="co-pose-chips-label">{{ t("comfy.pose3dQuickStartLabel") }}</span>
+        <button
+          type="button"
+          class="co-pose-chip-btn"
+          :disabled="!canAppendNewPose3d"
+          data-testid="comfy-fashion-pose3d-quick-female"
+          @click="openPose3dWorkbench({ editingIdx: null, bodyType: 'female' })"
+        >
+          {{ t("comfy.pose3dBody_female") }}
+        </button>
+        <button
+          type="button"
+          class="co-pose-chip-btn"
+          :disabled="!canAppendNewPose3d"
+          data-testid="comfy-fashion-pose3d-quick-male"
+          @click="openPose3dWorkbench({ editingIdx: null, bodyType: 'male' })"
+        >
+          {{ t("comfy.pose3dBody_male") }}
+        </button>
+        <button
+          type="button"
+          class="co-pose-chip-btn"
+          :disabled="!canAppendNewPose3d"
+          data-testid="comfy-fashion-pose3d-quick-child"
+          @click="openPose3dWorkbench({ editingIdx: null, bodyType: 'child' })"
+        >
+          {{ t("comfy.pose3dBody_child") }}
+        </button>
+      </div>
+
+      <p
+        v-if="pose3dModalLoadError"
+        class="co-pose-3d-load-err"
+        role="alert"
+        data-testid="comfy-fashion-pose3d-load-error"
+      >
+        {{ pose3dModalLoadError }}
+      </p>
+
+      <!-- Posed 3D shots list -->
+      <div v-if="pose3dShotEntries.length > 0" class="co-pose-ref-list">
+        <div
+          v-for="{ shot, idx } in pose3dShotEntries"
+          :key="`${shot.slot_key}-${idx}`"
+          class="co-pose-ref-row"
+          :class="{ 'is-editing': editingShotIndex === idx }"
+          :data-testid="`comfy-fashion-pose3d-row-${shot.slot_key}`"
+        >
+          <button
+            type="button"
+            class="co-pose-ref-thumb-btn"
+            :disabled="!pose3dByKey.get(shot.slot_key)?.previewUrl"
+            :title="t('comfy.fashionPreviewClickHint')"
+            @click="openRefPreview(shot.slot_key)"
+          >
+            <img
+              v-if="pose3dByKey.get(shot.slot_key)?.previewUrl"
+              :src="pose3dByKey.get(shot.slot_key)!.previewUrl"
+              :alt="shotDisplayLabel(shot, idx)"
+              class="co-pose-ref-thumb-img"
+              draggable="false"
+            />
+            <PhCube v-else :size="18" weight="duotone" aria-hidden="true" />
+            <span
+              v-if="pose3dByKey.get(shot.slot_key)?.previewUrl"
+              class="co-pose-ref-zoom"
+              aria-hidden="true"
+            >
+              <PhMagnifyingGlassPlus :size="12" weight="bold" />
+            </span>
+          </button>
+
+          <div class="co-pose-ref-fields">
+            <div class="co-pose-ref-row-head">
+              <div class="co-pose-ref-name-wrap">
+                <span class="co-pose-shot-num">#{{ String(idx + 1).padStart(2, "0") }}</span>
+                <span class="co-pose-ref-filename" :title="shotDisplayLabel(shot, idx)">
+                  {{ shotDisplayLabel(shot, idx) }}
+                </span>
+              </div>
+              <div class="co-pose-3d-row-actions">
+                <button
+                  type="button"
+                  class="co-pose-mini-btn co-pose-3d-repose-btn"
+                  :disabled="
+                    disabled ||
+                    pose3dSaving ||
+                    pose3dModalLoading ||
+                    Boolean(pose3dByKey.get(shot.slot_key)?.uploading)
+                  "
+                  :data-testid="`comfy-fashion-pose3d-repose-${shot.slot_key}`"
+                  @click="openPose3dWorkbench({ editingIdx: idx })"
+                >
+                  <PhPencilSimple :size="11" weight="bold" aria-hidden="true" />
+                  <span>{{ t("comfy.pose3dReposeBtn") }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="co-pose-mini-btn is-danger"
+                  :disabled="disabled"
+                  :title="t('comfy.fashionRemovePhotoTitle')"
+                  @click="removeShot(idx)"
+                >
+                  <PhX :size="12" weight="bold" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            <div class="co-pose-ref-controls">
+              <ASelect
+                :value="shot.view"
+                size="small"
+                class="co-pose-ref-view-select"
+                :disabled="disabled"
+                :dropdown-match-select-width="false"
+                @update:value="
+                  (val) =>
+                    typeof val === 'string' &&
+                    updatePose3dShot(idx, {
+                      view: val as ColabOneFashionPoseShotView,
+                    })
+                "
+              >
+                <ASelectOption
+                  v-for="opt in viewOptions"
+                  :key="opt.id"
+                  :value="opt.id"
+                >
+                  {{ opt.label }}
+                </ASelectOption>
+              </ASelect>
+
+              <input
+                type="text"
+                class="co-pose-ref-note-input"
+                maxlength="500"
+                :value="shot.note"
+                :disabled="disabled"
+                :placeholder="t('comfy.pose3dShotNotePlaceholder')"
+                @input="
+                  (ev) =>
+                    updatePose3dShot(idx, {
+                      note: (ev.target as HTMLInputElement).value,
+                    })
+                "
+                @blur="
+                  (ev) => {
+                    const trimmed = (ev.target as HTMLInputElement).value.trim();
+                    if (trimmed !== shot.note) {
+                      updatePose3dShot(idx, { note: trimmed });
+                    }
+                  }
+                "
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <p class="co-pose-ref-foot-hint">
+        {{ t("comfy.pose3dStudioFootHint") }}
+      </p>
+    </div>
+
+    <!-- Tab 3: Pose Reference Photos -->
     <div
       v-else-if="activeTab === 'reference'"
       class="co-pose-panel"
@@ -1909,8 +2459,8 @@ function applyTextChip(chip: string) {
           <ATag v-if="previewEntry.shotIdx >= 0" color="blue" :bordered="false">
             #{{ String(previewEntry.shotIdx + 1).padStart(2, "0") }}
           </ATag>
-          <span class="co-pose-preview-filename" :title="previewEntry.item.filename">
-            {{ previewEntry.item.filename }}
+          <span class="co-pose-preview-filename" :title="previewEntry.displayLabel">
+            {{ previewEntry.displayLabel }}
           </span>
           <span
             v-if="canSwitchRefPreview"
@@ -1945,7 +2495,7 @@ function applyTextChip(chip: string) {
           </button>
           <img
             :src="previewEntry.item.previewUrl"
-            :alt="previewEntry.item.filename"
+            :alt="previewEntry.displayLabel"
             draggable="false"
             class="co-pose-preview-full-img"
             data-testid="pose-ref-preview-img"
@@ -1975,15 +2525,15 @@ function applyTextChip(chip: string) {
             type="button"
             class="co-pose-preview-thumb-btn"
             :class="{ 'is-active': entry.item.key === previewEntry.item.key }"
-            :aria-label="`#${entry.shotIdx >= 0 ? entry.shotIdx + 1 : tIdx + 1}: ${entry.item.filename}`"
+            :aria-label="`#${entry.shotIdx >= 0 ? entry.shotIdx + 1 : tIdx + 1}: ${entry.displayLabel}`"
             :aria-current="entry.item.key === previewEntry.item.key ? 'true' : undefined"
-            :title="entry.item.filename"
+            :title="entry.displayLabel"
             :data-testid="`pose-ref-preview-thumb-${entry.item.key}`"
             @click="selectRefPreviewKey(entry.item.key)"
           >
             <img
               :src="entry.item.previewUrl"
-              :alt="entry.item.filename"
+              :alt="entry.displayLabel"
               draggable="false"
               class="co-pose-preview-thumb-img"
             />
@@ -1994,6 +2544,22 @@ function applyTextChip(chip: string) {
         </div>
       </div>
     </AModal>
+
+    <!-- Lazy-Loaded 3D Articulated Mannequin Workbench Modal (stays mounted once loaded for clean focus restoration) -->
+    <component
+      :is="loadedPose3DModal"
+      v-if="loadedPose3DModal"
+      :open="pose3dModalOpen"
+      :initial-state="pose3dModalInitialState"
+      :initial-view="pose3dModalInitialView"
+      :initial-note="pose3dModalInitialNote"
+      :initial-label="pose3dModalInitialLabel"
+      :editing-index="pose3dModalEditingIndex"
+      :aspect-preset="aspectPreset"
+      :saving="pose3dSaving"
+      @close="closePose3dModal"
+      @confirm="onPose3dModalConfirm"
+    />
   </div>
 </template>
 
@@ -3312,6 +3878,49 @@ function applyTextChip(chip: string) {
     width: 112px;
     flex-shrink: 0;
   }
+}
+
+.co-pose-3d-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.co-pose-3d-repose-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  color: var(--co-accent-strong);
+}
+
+.co-pose-shot-source.is-pose3d {
+  background: color-mix(in srgb, #0d9488 14%, transparent);
+  color: #0f766e;
+}
+
+:root[data-theme="dark"] .co-pose-shot-source.is-pose3d {
+  background: color-mix(in srgb, #14b8a6 20%, transparent);
+  color: #5eead4;
+}
+
+.co-pose-3d-launch-icon {
+  color: #0d9488;
+}
+
+:root[data-theme="dark"] .co-pose-3d-launch-icon {
+  color: #2dd4bf;
+}
+
+.co-pose-3d-load-err {
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--co-danger, #dc2626);
+  background: color-mix(in srgb, var(--co-danger, #dc2626) 9%, transparent);
 }
 
 @media (pointer: coarse) {

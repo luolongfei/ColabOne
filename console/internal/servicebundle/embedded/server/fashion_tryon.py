@@ -592,6 +592,7 @@ COLABONE_FASHION_POSE_BY_ID: dict[str, dict[str, Any]] = {
 
 COLABONE_FASHION_MAX_POSE_SHOTS = 12
 COLABONE_FASHION_MAX_POSE_REFS = 6
+COLABONE_FASHION_MAX_POSE_3D = 12
 COLABONE_FASHION_POSE_SHOTS_KEY = "pipeline.pose_shots"
 COLABONE_FASHION_POSE_REF_SLOT_KEYS: tuple[str, ...] = (
     "pipeline.pose_ref_1",
@@ -601,6 +602,9 @@ COLABONE_FASHION_POSE_REF_SLOT_KEYS: tuple[str, ...] = (
     "pipeline.pose_ref_5",
     "pipeline.pose_ref_6",
 )
+COLABONE_FASHION_POSE_3D_SLOT_KEYS: tuple[str, ...] = tuple(
+    f"pipeline.pose_3d_{idx}" for idx in range(1, COLABONE_FASHION_MAX_POSE_3D + 1)
+)
 COLABONE_FASHION_POSE_VIEW_IDS: frozenset[str] = frozenset(
     {"auto", "front", "side", "back", "detail"}
 )
@@ -609,6 +613,7 @@ _POSE_VIEW_BACK_ASCII_RE = re.compile(r"(?:^|[^a-z])(?:back|rear)(?:$|[^a-z])")
 _POSE_VIEW_DETAIL_ASCII_RE = re.compile(r"(?:^|[^a-z])(?:closeup|close-up|detail|macro|waist-up)(?:$|[^a-z])")
 _POSE_VIEW_SIDE_ASCII_RE = re.compile(r"(?:^|[^a-z])(?:side|profile|three-quarter|over-the-shoulder)(?:$|[^a-z])")
 _LABEL_MIDDOT_RE = re.compile(r"[·•]+")
+_LABEL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 COLABONE_RMBG3_GARMENT_MATTE_INSTRUCTION = (
     "Generate a detailed grayscale alpha matte isolating ONLY the main clothing garment "
@@ -930,6 +935,7 @@ def plan_colabone_fashion_shots(
 
     if has_structured:
         allowed_ref_slots = set(COLABONE_FASHION_POSE_REF_SLOT_KEYS)
+        allowed_pose3d_slots = set(COLABONE_FASHION_POSE_3D_SLOT_KEYS)
         shots: list[dict[str, Any]] = []
         for item in parsed_items[:64]:
             if len(shots) >= COLABONE_FASHION_MAX_POSE_SHOTS:
@@ -981,7 +987,12 @@ def plan_colabone_fashion_shots(
                     inferred_view if inferred_view in ("back", "detail") else "auto"
                 )
                 raw_stem = Path(ref_filename).stem if ref_filename else ""
-                clean_label_stem = re.sub(r"\s+", " ", _LABEL_MIDDOT_RE.sub(" ", raw_stem)).strip()
+                clean_label_stem = re.sub(
+                    r"\s+",
+                    " ",
+                    _LABEL_MIDDOT_RE.sub(" ", _LABEL_CONTROL_RE.sub(" ", raw_stem)),
+                ).strip()
+                display_label_stem = clean_label_stem[:16].strip()
                 base_label = clean_label_stem or f"参考图姿势 {idx}"
                 short_stem = _format_numbered_shot_stem(idx, base_label[:12], f"参考姿势{idx}")
                 prompt_parts = [
@@ -999,7 +1010,66 @@ def plan_colabone_fashion_shots(
                         "borrow_scene_lighting": borrow_lighting,
                         "pose_note": note,
                         "filename_stem": short_stem,
-                        "label": f"参考图姿势 {idx}" if not clean_label_stem else f"参考姿势 · {clean_label_stem[:16]}",
+                        "label": f"参考图姿势 {idx}" if not display_label_stem else f"参考姿势 · {display_label_stem}",
+                        "view": effective_view,
+                        "prompt": " ".join(prompt_parts),
+                    }
+                )
+                continue
+
+            if kind == "pose3d":
+                raw_slot_key = item.get("slot_key")
+                slot_key = raw_slot_key.strip() if isinstance(raw_slot_key, str) else ""
+                if slot_key not in allowed_pose3d_slots:
+                    continue
+                if input_map is not None and slot_key not in input_map:
+                    continue
+                raw_view_obj = item.get("view")
+                raw_view = raw_view_obj.strip().lower() if isinstance(raw_view_obj, str) else "auto"
+                if raw_view not in COLABONE_FASHION_POSE_VIEW_IDS:
+                    raw_view = "auto"
+                raw_note = item.get("note")
+                note = raw_note.strip()[:COLABONE_FASHION_MAX_USER_PROMPT_CHARS] if isinstance(raw_note, str) else ""
+                raw_label = item.get("label")
+                clean_custom_label = (
+                    re.sub(
+                        r"\s+",
+                        " ",
+                        _LABEL_MIDDOT_RE.sub(" ", _LABEL_CONTROL_RE.sub(" ", raw_label)),
+                    )
+                    .strip()[:20]
+                    .strip()
+                    if isinstance(raw_label, str)
+                    else ""
+                )
+                display_custom_label = clean_custom_label[:16].strip()
+                inferred_view = (
+                    raw_view
+                    if raw_view != "auto"
+                    else _infer_pose_view_from_text(f"{clean_custom_label} {note}", "auto")
+                )
+                effective_view = inferred_view if raw_view != "auto" else (
+                    inferred_view if inferred_view in ("back", "detail") else "auto"
+                )
+                base_label = clean_custom_label or f"3D姿势{idx}"
+                short_stem = _format_numbered_shot_stem(idx, base_label[:12], f"3D姿势{idx}")
+                prompt_parts = [
+                    "Commercial fashion lookbook portrait faithfully matching the exact 3D body posture, "
+                    "torso twist, shoulder and hip angles, limb placement, finger and hand gesture, "
+                    "head turn, gaze direction, and camera framing shown by the articulated 3D mannequin guide, "
+                    "rendered as the real living model with natural anatomical proportions."
+                ]
+                if note:
+                    prompt_parts.append(f"Pose & styling refinement note: {note}.")
+                shots.append(
+                    {
+                        "id": f"pose3d_{idx}",
+                        "kind": "pose3d",
+                        "pose_3d_slot": slot_key,
+                        "borrow_scene_lighting": False,
+                        "pose_note": note,
+                        "filename_stem": short_stem,
+                        "label": f"3D 人偶姿势 {idx}" if not display_custom_label else f"3D 姿势 · {display_custom_label}",
                         "view": effective_view,
                         "prompt": " ".join(prompt_parts),
                     }
@@ -1031,7 +1101,7 @@ def plan_colabone_fashion_shots(
                 )
 
         if not shots:
-            raise ValueError("出图姿势清单不能为空，请至少选择 1 个姿势、上传姿势参考图或填写文字描述")
+            raise ValueError("出图姿势清单不能为空，请至少选择 1 个姿势、使用 3D 人偶摆姿、上传姿势参考图或填写文字描述")
         return shots
 
     custom_raw = str(overrides.get("pipeline.custom_pose_prompts") or "").strip()
@@ -1563,6 +1633,7 @@ def build_minimax_h3_tryon_prompt_text(
     scene_pics = by_role.get("scene_ref", [])
     pose_ref_pics = by_role.get("pose_ref", [])
     pose_ref_lighting_pics = by_role.get("pose_ref_lighting", [])
+    pose_3d_pics = by_role.get("pose_3d", [])
 
     model_desc = _fmt_pics(model_pics, COLABONE_FASHION_MODEL_ROLE_HINTS)
     garment_front_desc = _fmt_pics(garment_front_pics, COLABONE_FASHION_GARMENT_ROLE_HINTS)
@@ -1570,6 +1641,7 @@ def build_minimax_h3_tryon_prompt_text(
     garment_detail_desc = _fmt_pics(garment_detail_pics, None)
     pose_ref_desc = _fmt_pics(pose_ref_pics, None)
     pose_ref_lighting_desc = _fmt_pics(pose_ref_lighting_pics, None)
+    pose_3d_desc = _fmt_pics(pose_3d_pics, None)
 
     if hero_pics:
         if pose_ref_lighting_pics:
@@ -1684,6 +1756,13 @@ def build_minimax_h3_tryon_prompt_text(
                 f"POSE & FRAMING REFERENCE ONLY (HARD ISOLATION): Strictly replicate the body posture, limb positions, hand gesture, head turn angle, gaze direction, and camera framing/crop shown in {pose_ref_desc}. "
                 f"COMPLETELY IGNORE AND DISCARD the reference person's face, identity, hairstyle, body size/proportions, clothing, accessories, background, and lighting from {pose_ref_desc}. "
                 f"Naturally adapt this pose to the exact height, age appearance, and body proportions of {model_desc} in the unified studio scene above."
+            )
+
+        if pose_3d_pics:
+            parts.append(
+                f"3D MANNEQUIN POSE & FRAMING GUIDE ONLY (HARD ISOLATION): Strictly replicate the exact body posture, torso twist, shoulder and hip tilt, limb placement, elbow and knee bend angles, individual finger and hand gesture, head turn, gaze direction, and camera framing/crop demonstrated by the articulated 3D mannequin in {pose_3d_desc}. "
+                f"COMPLETELY DISCARD AND REPLACE the mannequin's neutral matte surface, visible ball joints, featureless head, sculpted segments, and studio viewport backdrop from {pose_3d_desc}—"
+                f"render ONLY the real living model from {model_desc} wearing ONLY the target garment in the unified studio scene above, naturally adapting the pose to the model's exact height, age appearance, and real anatomical proportions with lifelike skin, hair, and five natural fingers."
             )
 
     parts.append(f"POSE & COMPOSITION: {shot['prompt']}")
@@ -2200,6 +2279,8 @@ class ColabOneFashionTryOnRunner:
         shots = plan_colabone_fashion_shots(overrides, input_map=input_map)
         used_pose_ref_slots: list[str] = []
         seen_pose_slots: set[str] = set()
+        used_pose_3d_slots: list[str] = []
+        seen_pose_3d_slots: set[str] = set()
         for shot in shots:
             pslot = str(shot.get("pose_ref_slot") or "").strip()
             if pslot and pslot in input_map and pslot not in seen_pose_slots:
@@ -2207,6 +2288,12 @@ class ColabOneFashionTryOnRunner:
                 used_pose_ref_slots.append(pslot)
                 pfn, pfp = input_map[pslot]
                 _validate_fashion_image_input(pfp, f"姿势参考图「{pfn}」")
+            p3d_slot = str(shot.get("pose_3d_slot") or "").strip()
+            if p3d_slot and p3d_slot in input_map and p3d_slot not in seen_pose_3d_slots:
+                seen_pose_3d_slots.add(p3d_slot)
+                used_pose_3d_slots.append(p3d_slot)
+                p3d_fn, p3d_fp = input_map[p3d_slot]
+                _validate_fashion_image_input(p3d_fp, f"3D 人偶姿势图「{p3d_fn}」")
         width, height = resolve_colabone_fashion_dimensions(
             str(overrides.get("pipeline.aspect_preset") or "3x4_2k")
         )
@@ -2428,6 +2515,18 @@ class ColabOneFashionTryOnRunner:
                         uploaded_io_inputs.append(uploaded_pname)
                         uploaded_pose_refs[pslot] = uploaded_pname
 
+                uploaded_pose_3d: dict[str, str] = {}
+                for p3d_idx, p3d_slot in enumerate(used_pose_3d_slots, 1):
+                    task.check()
+                    p3d_fn, p3d_fp = input_map[p3d_slot]
+                    up_p3d_fn, up_p3d_fp = _prepare_opaque_rgb_upload(
+                        p3d_fn, p3d_fp, stem=f"pose_3d_{p3d_idx:02d}", work_dir=work_dir
+                    )
+                    uploaded_p3d_name = self.comfy._upload_input_file(up_p3d_fn, up_p3d_fp)
+                    if uploaded_p3d_name:
+                        uploaded_io_inputs.append(uploaded_p3d_name)
+                        uploaded_pose_3d[p3d_slot] = uploaded_p3d_name
+
                 back_garments = [g for g in uploaded_garments if g["role"] == "back"]
                 detail_garments = [g for g in uploaded_garments if g["role"] == "detail"]
                 front_like_garments = [
@@ -2450,6 +2549,8 @@ class ColabOneFashionTryOnRunner:
                     borrow_scene_lighting = bool(shot.get("borrow_scene_lighting"))
                     pose_ref_slot = str(shot.get("pose_ref_slot") or "").strip()
                     pose_ref_comfy_name = uploaded_pose_refs.get(pose_ref_slot) if pose_ref_slot else None
+                    pose_3d_slot = str(shot.get("pose_3d_slot") or "").strip()
+                    pose_3d_comfy_name = uploaded_pose_3d.get(pose_3d_slot) if pose_3d_slot else None
 
                     ref_list: list[str] = []
                     ref_roles: list[tuple[int, str, str]] = []
@@ -2484,6 +2585,13 @@ class ColabOneFashionTryOnRunner:
                         _push_ref(
                             pose_ref_comfy_name,
                             "pose_ref_lighting" if borrow_scene_lighting else "pose_ref",
+                            shot_view if shot_view in ("front", "side", "back", "detail") else "auto",
+                        )
+
+                    if pose_3d_comfy_name:
+                        _push_ref(
+                            pose_3d_comfy_name,
+                            "pose_3d",
                             shot_view if shot_view in ("front", "side", "back", "detail") else "auto",
                         )
 

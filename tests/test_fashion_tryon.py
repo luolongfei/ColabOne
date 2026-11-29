@@ -17,9 +17,11 @@ from server.fashion_tryon import (
     COLABONE_FASHION_BF16_THRESHOLD_MIB,
     COLABONE_FASHION_BUILTIN_POSES,
     COLABONE_FASHION_GARMENT_SLOT_KEYS,
+    COLABONE_FASHION_MAX_POSE_3D,
     COLABONE_FASHION_MAX_POSE_SHOTS,
     COLABONE_FASHION_MAX_REFS_PER_GROUP,
     COLABONE_FASHION_MODEL_SLOT_KEYS,
+    COLABONE_FASHION_POSE_3D_SLOT_KEYS,
     COLABONE_FASHION_POSE_BY_ID,
     COLABONE_FASHION_POSE_REF_SLOT_KEYS,
     COLABONE_FASHION_POSE_SHOTS_KEY,
@@ -73,10 +75,13 @@ def test_catalog_contains_valid_non_commercial_fashion_tryon_template():
         "pipeline.garment_photo_roles",
         COLABONE_FASHION_POSE_SHOTS_KEY,
         *COLABONE_FASHION_POSE_REF_SLOT_KEYS,
+        *COLABONE_FASHION_POSE_3D_SLOT_KEYS,
         "pipeline.scene_preset",
         "pipeline.shot_pack",
         "pipeline.aspect_preset",
     ]
+    assert COLABONE_FASHION_MAX_POSE_3D == 12
+    assert len(COLABONE_FASHION_POSE_3D_SLOT_KEYS) == 12
     by_key = {f.key: f for f in tpl.fields}
     assert by_key["1.image"].required is True
     assert by_key["2.image"].required is True
@@ -86,6 +91,8 @@ def test_catalog_contains_valid_non_commercial_fashion_tryon_template():
     assert by_key[COLABONE_FASHION_POSE_SHOTS_KEY].default == ""
     assert by_key["pipeline.pose_ref_1"].required is False
     assert by_key["pipeline.pose_ref_6"].required is False
+    assert by_key["pipeline.pose_3d_1"].required is False
+    assert by_key["pipeline.pose_3d_12"].required is False
     assert by_key["pipeline.scene_preset"].default == "studio_light_gray"
     assert by_key["pipeline.shot_pack"].default == "full_6"
     assert by_key["pipeline.aspect_preset"].default == "3x4_2k"
@@ -1572,6 +1579,221 @@ def test_pose_view_word_boundaries_and_middot_label_sanitization(tmp_path):
     assert sanitized_shots[0]["pose_note"] == ""
     assert sanitized_shots[0]["view"] == "auto"
     assert "bad" not in sanitized_shots[0]["prompt"]
+
+
+def test_pose_3d_planning_prompt_isolation_and_runner_flow(tmp_path):
+    p3d_1 = tmp_path / "pose3d_1.png"
+    p3d_1.write_bytes(_make_png(128, 160, (185, 180, 174)))
+    p3d_2 = tmp_path / "pose3d_2.png"
+    p3d_2.write_bytes(_make_png(128, 160, (180, 175, 168)))
+
+    shots = plan_colabone_fashion_shots(
+        {
+            COLABONE_FASHION_POSE_SHOTS_KEY: json.dumps(
+                [
+                    {
+                        "kind": "pose3d",
+                        "slot_key": "pipeline.pose_3d_1",
+                        "view": "front",
+                        "note": "右手手指轻提裙摆边缘",
+                        "label": "轻提裙摆 · 精调",
+                        "pose_data": {"version": 1, "bodyType": "female", "joints": {"head": [0, 0.2, 0]}},
+                    },
+                    {
+                        "kind": "pose3d",
+                        "slot_key": "pipeline.pose_3d_12",
+                        "view": "back",
+                        "note": "",
+                        "label": "回眸背面",
+                    },
+                    {
+                        # Invalid slot key outside 1..12 must be ignored.
+                        "kind": "pose3d",
+                        "slot_key": "pipeline.pose_3d_99",
+                        "view": "front",
+                    },
+                ]
+            )
+        },
+        input_map={
+            "pipeline.pose_3d_1": ("pose3d_1.png", p3d_1),
+            "pipeline.pose_3d_12": ("pose3d_2.png", p3d_2),
+        },
+    )
+    assert len(shots) == 2
+    assert shots[0]["kind"] == "pose3d"
+    assert shots[0]["pose_3d_slot"] == "pipeline.pose_3d_1"
+    assert shots[0]["view"] == "front"
+    assert shots[0]["label"] == "3D 姿势 · 轻提裙摆 精调"
+    assert shots[0]["label"].count("·") == 1
+    assert "右手手指轻提裙摆边缘" in shots[0]["prompt"]
+    assert "pose_data" not in shots[0]
+    assert shots[1]["pose_3d_slot"] == "pipeline.pose_3d_12"
+    assert shots[1]["view"] == "back"
+
+    # Prompt builder uses dedicated 3D mannequin hard-isolation instructions.
+    prompt_3d = build_minimax_h3_tryon_prompt_text(
+        shot=shots[0],
+        ref_roles=[
+            (1, "model", "front"),
+            (2, "garment_front", "front"),
+            (3, "pose_3d", "front"),
+        ],
+        scene_preset="studio_light_gray",
+        garment_notes="",
+        keep_accessories=False,
+        styling_match="auto_match",
+        color_fidelity="strict",
+        custom_style_prompt="",
+    )
+    assert "3D MANNEQUIN POSE & FRAMING GUIDE ONLY (HARD ISOLATION)" in prompt_3d
+    assert "Picture 3" in prompt_3d
+    assert "individual finger and hand gesture" in prompt_3d
+    assert "COMPLETELY DISCARD AND REPLACE the mannequin" in prompt_3d
+
+    # Full runner uploads pose_3d slots, anchors hero on front 3D shot, switches to garment_back on back 3D shot, and cleans up.
+    model_p = tmp_path / "model.png"
+    model_p.write_bytes(_make_png(128, 160, (220, 190, 170)))
+    garment_front_p = tmp_path / "garment_front.png"
+    garment_front_p.write_bytes(_make_png(128, 160, (40, 80, 140)))
+    garment_back_p = tmp_path / "garment_back.png"
+    garment_back_p.write_bytes(_make_png(128, 160, (35, 75, 135)))
+
+    store = ColabOneComfyWorkflowStore(tmp_path / "store")
+    io_in = tmp_path / "comfy_in"
+    io_in.mkdir()
+    captured_graphs: list[dict] = []
+
+    def _fake_upload(fname: str, fpath: Path) -> str:
+        dest = io_in / fname
+        dest.write_bytes(fpath.read_bytes())
+        return fname
+
+    def _fake_exec(task, wf, graph, *, progress_range, segment_label, save_to_store, output_dir):
+        captured_graphs.append(graph)
+        out_p = output_dir / f"gen_{len(captured_graphs)}.png"
+        out_p.write_bytes(_make_png(128, 160, (100, 120, 140)))
+        return [{"path": str(out_p), "prompt_id": f"pid-{len(captured_graphs)}"}]
+
+    comfy = SimpleNamespace(
+        runtime=SimpleNamespace(),
+        store=store,
+        _upload_input_file=_fake_upload,
+        _execute_single_prompt=_fake_exec,
+        is_running=lambda: True,
+        comfy_dir=tmp_path,
+    )
+    runner = ColabOneFashionTryOnRunner(comfy)
+    runner.ensure_ready = MagicMock(
+        return_value=(
+            "int8",
+            {
+                "minimax_dit": "dit.safetensors",
+                "minimax_clip": "clip.safetensors",
+                "minimax_vae": "vae.safetensors",
+            },
+        )
+    )
+    runner._free_comfy_vram = MagicMock()
+    runner._cleanup_comfy_io_inputs = MagicMock(
+        side_effect=lambda names: [
+            (io_in / n).unlink(missing_ok=True) for n in names
+        ]
+    )
+    runner._cleanup_comfy_io_output = MagicMock()
+
+    task = SimpleNamespace(
+        id="task-pose3d",
+        outputs=[],
+        progress=0.0,
+        lock=None,
+        check=lambda: None,
+        note=lambda msg, level="info": None,
+    )
+    wf = {"id": "fashion-tryon-h3", "name": "AI 模特换装棚拍"}
+    req = WorkflowRunRequest(
+        workflow_id="fashion-tryon-h3",
+        overrides={
+            "pipeline.garment_cleanup": "off",
+            "pipeline.garment_photo_roles": json.dumps(
+                {"order": ["2.image", "pipeline.garment_photo_2"], "roles": {"2.image": "front", "pipeline.garment_photo_2": "back"}}
+            ),
+            COLABONE_FASHION_POSE_SHOTS_KEY: json.dumps(
+                [
+                    {"kind": "pose3d", "slot_key": "pipeline.pose_3d_1", "view": "front", "note": "轻提裙摆"},
+                    {"kind": "pose3d", "slot_key": "pipeline.pose_3d_12", "view": "back", "note": "回眸"},
+                ]
+            ),
+        },
+        inputs={
+            "1.image": "a" * 32,
+            "2.image": "b" * 32,
+            "pipeline.garment_photo_2": "c" * 32,
+            "pipeline.pose_3d_1": "d" * 32,
+            "pipeline.pose_3d_12": "e" * 32,
+        },
+    )
+    records = runner.run(
+        task,
+        wf,
+        req,
+        [
+            ("1.image", "model.png", model_p),
+            ("2.image", "garment_front.png", garment_front_p),
+            ("pipeline.garment_photo_2", "garment_back.png", garment_back_p),
+            ("pipeline.pose_3d_1", "pose3d_1.png", p3d_1),
+            ("pipeline.pose_3d_12", "pose3d_2.png", p3d_2),
+        ],
+    )
+    assert len(records) == 2
+    assert len(captured_graphs) == 2
+    shot1_cond = next(
+        v["inputs"]
+        for v in captured_graphs[0].values()
+        if v.get("class_type") == "MiniMaxH3ImageConditioning"
+    )
+    shot2_cond = next(
+        v["inputs"]
+        for v in captured_graphs[1].values()
+        if v.get("class_type") == "MiniMaxH3ImageConditioning"
+    )
+    assert "3D MANNEQUIN POSE & FRAMING GUIDE ONLY (HARD ISOLATION)" in shot1_cond["prompt"]
+    assert "3D MANNEQUIN POSE & FRAMING GUIDE ONLY (HARD ISOLATION)" in shot2_cond["prompt"]
+    assert "BACK VIEW GARMENT FIDELITY" in shot2_cond["prompt"]
+    assert list(io_in.iterdir()) == []
+
+
+def test_fashion_pose3d_label_sanitizes_control_chars_and_trailing_space():
+    shots = plan_colabone_fashion_shots(
+        {
+            COLABONE_FASHION_POSE_SHOTS_KEY: json.dumps(
+                [
+                    {
+                        "kind": "pose3d",
+                        "slot_key": "pipeline.pose_3d_1",
+                        "view": "front",
+                        "label": "\x00\x07\x1b\x7f\u0085",
+                    },
+                    {
+                        "kind": "pose3d",
+                        "slot_key": "pipeline.pose_3d_2",
+                        "view": "front",
+                        "label": "abcdefghijklmno pqrst",
+                    },
+                ]
+            )
+        },
+        input_map={
+            "pipeline.pose_3d_1": ("p1.png", Path("/tmp/p1.png")),
+            "pipeline.pose_3d_2": ("p2.png", Path("/tmp/p2.png")),
+        },
+    )
+    assert len(shots) == 2
+    assert shots[0]["label"] == "3D 人偶姿势 1"
+    assert shots[1]["label"] == "3D 姿势 · abcdefghijklmno"
+    assert not shots[1]["label"].endswith(" ")
+
+
 
 
 

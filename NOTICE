@@ -36,6 +36,8 @@ Desktop language switcher flag icons are sourced from flag-icons (v7.6.0, https:
 
 Desktop code block syntax highlighting uses Shiki (@shikijs/core, @shikijs/engine-javascript, @shikijs/langs, @shikijs/themes, v4.6.0, https://github.com/shikijs/shiki), Copyright (c) 2021 Pine Wu and Copyright (c) 2023 Anthony Fu, licensed under the MIT License. See third_party/SOURCES.md.
 
+Desktop interactive 3D pose mannequin workbench uses Three.js (three 0.187.0, https://github.com/mrdoob/three.js), Copyright (c) 2010-2026 three.js authors, licensed under the MIT License. See third_party/SOURCES.md.
+
 Desktop shell, native WebView host, typed IPC bindings, and single-binary packaging use MyGo (github.com/egoist/mygo v0.10.0 and mygo-runtime 0.10.0, https://github.com/egoist/mygo), Copyright (c) 2026 MyGo contributors, licensed under the MIT License. See third_party/SOURCES.md.
 
 Desktop-to-Colab Jupyter kernel WebSocket RPC uses coder/websocket (github.com/coder/websocket, v1.8.15, https://github.com/coder/websocket), Copyright (c) 2025 Coder, licensed under the ISC License. See third_party/SOURCES.md.

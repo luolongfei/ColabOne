@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -20,6 +21,7 @@ const (
 	colabOneLongCatNativeUpgradeHint     = "当前远端实例服务版本较旧，暂不支持原生 LongCat-Video-Avatar 1.6 管线，请先点击「热更新服务」或重新启动 GPU 实例"
 	colabOneFashionTryonUpgradeHint      = "当前远端服务版本暂不支持 AI 模特换装棚拍工作流，请先点击顶部「立即热更新」升级远端服务后再试"
 	colabOneFashionPoseStudioUpgradeHint = "当前远端服务版本暂不支持姿势工作台与姿势参考图功能，请先点击顶部「立即热更新」升级远端服务后再试"
+	colabOneFashionPose3dUpgradeHint     = "当前远端服务版本暂不支持 3D 人偶摆姿功能，请先点击顶部「立即热更新」升级远端服务后再试"
 	colabOneWorkflowQueueUpgradeHint     = "当前远端服务版本暂不支持工作流排队，请点击顶部提示热更新远端服务"
 	colabOneTtsPreviewChunkBytes         = 512 * 1024
 	colabOneMaxTtsPreviewBytes           = 16 * 1024 * 1024
@@ -37,8 +39,35 @@ func requestUsesFashionPoseStudio(req map[string]any) bool {
 	}
 	if inputs := asMap(req["inputs"]); inputs != nil {
 		for k, v := range inputs {
-			if strings.HasPrefix(k, "pipeline.pose_ref_") && strings.TrimSpace(asString(v)) != "" {
+			if (strings.HasPrefix(k, "pipeline.pose_ref_") || strings.HasPrefix(k, "pipeline.pose_3d_")) && strings.TrimSpace(asString(v)) != "" {
 				return true
+			}
+		}
+	}
+	return false
+}
+
+func requestUsesFashionPose3d(req map[string]any) bool {
+	if inputs := asMap(req["inputs"]); inputs != nil {
+		for k, v := range inputs {
+			if strings.HasPrefix(k, "pipeline.pose_3d_") && strings.TrimSpace(asString(v)) != "" {
+				return true
+			}
+		}
+	}
+	if overrides := asMap(req["overrides"]); overrides != nil {
+		raw := strings.TrimSpace(asString(overrides["pipeline.pose_shots"]))
+		if raw != "" {
+			var items []json.RawMessage
+			if err := json.Unmarshal([]byte(raw), &items); err == nil {
+				for _, rawItem := range items {
+					var shot struct {
+						Kind string `json:"kind"`
+					}
+					if json.Unmarshal(rawItem, &shot) == nil && strings.EqualFold(strings.TrimSpace(shot.Kind), "pose3d") {
+						return true
+					}
+				}
 			}
 		}
 	}
@@ -834,6 +863,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		}
 		if c.builtinTemplatePipelineKind(wfID) == "fashion_tryon" && c.readyRemoteLacksCapability("comfyui_fashion_tryon") {
 			return nil, errors.New(colabOneFashionTryonUpgradeHint)
+		}
+		if c.builtinTemplatePipelineKind(wfID) == "fashion_tryon" && requestUsesFashionPose3d(req) && c.readyRemoteLacksCapability("comfyui_fashion_pose_3d") {
+			return nil, errors.New(colabOneFashionPose3dUpgradeHint)
 		}
 		if c.builtinTemplatePipelineKind(wfID) == "fashion_tryon" && requestUsesFashionPoseStudio(req) && c.readyRemoteLacksCapability("comfyui_fashion_pose_studio") {
 			return nil, errors.New(colabOneFashionPoseStudioUpgradeHint)

@@ -59,47 +59,47 @@ const (
 )
 
 const (
-	workflowShareKeyPrefix             = "co_wf_"
-	workflowShareHMACContext           = "colabone:wf_share:v1:"
-	workflowShareSwitchRoutePath       = "/share/switch"
-	workflowShareSwitchHMACContext     = "colabone:wf_share_switch:v1:"
-	workflowShareSwitchTokenTTL        = 5 * time.Minute
-	workflowShareCrockfordAlphabet     = "0123456789abcdefghjkmnpqrstvwxyz"
-	workflowShareIDLen                 = 12
-	workflowShareNonceBytes            = 16
-	workflowShareTagBytes              = 16
-	workflowShareHMACKeyBytes          = 32
-	workflowShareFileVersion           = 1
-	workflowShareSessionsVersion       = 1
-	maxWorkflowShareLabelRunes         = 80
-	maxWorkflowShareTitleRunes         = 80
-	maxWorkflowShareWorkflowIDs        = 64
-	maxWorkflowShareRecords            = 256
-	maxWorkflowShareSessions           = 256
-	maxWorkflowShareSessionsPerShare   = 32
-	maxWorkflowShareInputsTracked      = 2048
-	maxWorkflowShareInputsPerShare     = 256
-	maxWorkflowShareTasksTracked       = 256
-	maxWorkflowSharePreviewsPerShare   = 128
-	maxWorkflowShareOutputsTracked     = 4096
-	maxWorkflowShareCreateBodyBytes    = int64(64 << 10)
-	maxWorkflowShareUploadBodyBytes    = int64(96 << 20)
-	maxWorkflowShareConcurrentUploads  = 2
-	maxGuestOverrideStringRunes        = 200000
-	workflowShareTaskRetention         = 2 * time.Minute
-	workflowShareRateLimitMaxPerIP     = 5
-	workflowShareRateLimitMaxGlobal    = 25
-	workflowShareRateLimitWindow       = 5 * time.Minute
+	workflowShareKeyPrefix            = "co_wf_"
+	workflowShareHMACContext          = "colabone:wf_share:v1:"
+	workflowShareSwitchRoutePath      = "/share/switch"
+	workflowShareSwitchHMACContext    = "colabone:wf_share_switch:v1:"
+	workflowShareSwitchTokenTTL       = 5 * time.Minute
+	workflowShareCrockfordAlphabet    = "0123456789abcdefghjkmnpqrstvwxyz"
+	workflowShareIDLen                = 12
+	workflowShareNonceBytes           = 16
+	workflowShareTagBytes             = 16
+	workflowShareHMACKeyBytes         = 32
+	workflowShareFileVersion          = 1
+	workflowShareSessionsVersion      = 1
+	maxWorkflowShareLabelRunes        = 80
+	maxWorkflowShareTitleRunes        = 80
+	maxWorkflowShareWorkflowIDs       = 64
+	maxWorkflowShareRecords           = 256
+	maxWorkflowShareSessions          = 256
+	maxWorkflowShareSessionsPerShare  = 32
+	maxWorkflowShareInputsTracked     = 2048
+	maxWorkflowShareInputsPerShare    = 256
+	maxWorkflowShareTasksTracked      = 256
+	maxWorkflowSharePreviewsPerShare  = 128
+	maxWorkflowShareOutputsTracked    = 4096
+	maxWorkflowShareCreateBodyBytes   = int64(64 << 10)
+	maxWorkflowShareUploadBodyBytes   = int64(96 << 20)
+	maxWorkflowShareConcurrentUploads = 2
+	maxGuestOverrideStringRunes       = 200000
+	workflowShareTaskRetention        = 2 * time.Minute
+	workflowShareRateLimitMaxPerIP    = 5
+	workflowShareRateLimitMaxGlobal   = 25
+	workflowShareRateLimitWindow      = 5 * time.Minute
 )
 
 var (
-	workflowShareIDRe          = regexp.MustCompile(`^[0-9a-hjkmnp-tv-z]{12}$`)
-	workflowShareWorkflowIDRe  = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,80}$`)
-	workflowShareVoicePresetRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
-	guestHostUnixPathRe        = regexp.MustCompile(`(?:^|[\s"'(\[:=])/(?:content|home|Users|tmp|var|etc|root|opt|mnt|proc|sys|Volumes)/`)
-	guestHostWinPathRe         = regexp.MustCompile(`(?i)(?:^|[\s"'(\[:=])[a-z]:\\`)
-	guestSensitiveTokenRe      = regexp.MustCompile(`(?i)\b(?:hf_[a-z0-9]{8,}|ya29\.[a-z0-9._-]{8,}|co_wf_[a-z0-9._-]{8,}|co_gal_[a-z0-9._-]{8,}|co_web_[a-z0-9._-]{8,}|sk-[a-z0-9_-]{12,}|bearer\s+[a-z0-9._~+/-]{8,})`)
-	builtinDigitalHumanIDs     = []string{"digital-human-infinitetalk", "digital-human-longcat"}
+	workflowShareIDRe            = regexp.MustCompile(`^[0-9a-hjkmnp-tv-z]{12}$`)
+	workflowShareWorkflowIDRe    = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,80}$`)
+	workflowShareVoicePresetRe   = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	guestHostUnixPathRe          = regexp.MustCompile(`(?:^|[\s"'(\[:=])/(?:content|home|Users|tmp|var|etc|root|opt|mnt|proc|sys|Volumes)/`)
+	guestHostWinPathRe           = regexp.MustCompile(`(?i)(?:^|[\s"'(\[:=])[a-z]:\\`)
+	guestSensitiveTokenRe        = regexp.MustCompile(`(?i)\b(?:hf_[a-z0-9]{8,}|ya29\.[a-z0-9._-]{8,}|co_wf_[a-z0-9._-]{8,}|co_gal_[a-z0-9._-]{8,}|co_web_[a-z0-9._-]{8,}|sk-[a-z0-9_-]{12,}|bearer\s+[a-z0-9._~+/-]{8,})`)
+	builtinDigitalHumanIDs       = []string{"digital-human-infinitetalk", "digital-human-longcat"}
 	guestAllowedTtsPreviewFields = []string{
 		"preview_id",
 		"cached",
@@ -113,7 +113,7 @@ var (
 		"sha256",
 		"data",
 	}
-	guestAllowedOutputFields   = []string{
+	guestAllowedOutputFields = []string{
 		"id",
 		"workflow_id",
 		"workflow_name",
@@ -3236,6 +3236,21 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, http.StatusBadRequest, err.Error())
 			return
 		}
+		if strings.EqualFold(strings.TrimSpace(shareAsString(rt["state"])), "ready") &&
+			strings.EqualFold(strings.TrimSpace(shareAsString(shareAsMap(targetWF["pipeline"])["kind"])), "fashion_tryon") {
+			if !runtimeExplicitlySupportsCapability(rt, "comfyui_fashion_tryon") {
+				writeJSONError(rw, http.StatusBadRequest, "宿主机当前算力版本暂不支持 AI 模特换装棚拍工作流，请联系分享者升级算力服务后再试")
+				return
+			}
+			if guestRequestUsesFashionPose3d(cleanPayload) && !runtimeExplicitlySupportsCapability(rt, "comfyui_fashion_pose_3d") {
+				writeJSONError(rw, http.StatusBadRequest, "宿主机当前算力版本暂不支持 3D 人偶摆姿功能，请联系分享者升级算力服务后再试")
+				return
+			}
+			if guestRequestUsesFashionPoseStudio(cleanPayload) && !runtimeExplicitlySupportsCapability(rt, "comfyui_fashion_pose_studio") {
+				writeJSONError(rw, http.StatusBadRequest, "宿主机当前算力版本暂不支持姿势工作台与姿势参考图功能，请联系分享者升级算力服务后再试")
+				return
+			}
+		}
 		// Always mark guest workflow runs with skip_auto_release so they can never
 		// trigger or disarm host workflow_auto_release (controller strips this flag
 		// automatically when targeting older remotes without comfyui_share_guard).
@@ -3691,6 +3706,52 @@ func runtimeExplicitlySupportsCapability(rt map[string]any, capName string) bool
 	for _, raw := range caps {
 		if strings.TrimSpace(shareAsString(raw)) == capName {
 			return true
+		}
+	}
+	return false
+}
+
+func guestRequestUsesFashionPoseStudio(payload map[string]any) bool {
+	if overrides := shareAsMap(payload["overrides"]); overrides != nil {
+		if strings.TrimSpace(shareAsString(overrides["pipeline.pose_shots"])) != "" {
+			return true
+		}
+		if strings.EqualFold(strings.TrimSpace(shareAsString(overrides["pipeline.shot_pack"])), "kids_4") {
+			return true
+		}
+	}
+	if inputs := shareAsMap(payload["inputs"]); inputs != nil {
+		for k, v := range inputs {
+			if (strings.HasPrefix(k, "pipeline.pose_ref_") || strings.HasPrefix(k, "pipeline.pose_3d_")) && strings.TrimSpace(shareAsString(v)) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func guestRequestUsesFashionPose3d(payload map[string]any) bool {
+	if inputs := shareAsMap(payload["inputs"]); inputs != nil {
+		for k, v := range inputs {
+			if strings.HasPrefix(k, "pipeline.pose_3d_") && strings.TrimSpace(shareAsString(v)) != "" {
+				return true
+			}
+		}
+	}
+	if overrides := shareAsMap(payload["overrides"]); overrides != nil {
+		raw := strings.TrimSpace(shareAsString(overrides["pipeline.pose_shots"]))
+		if raw != "" {
+			var items []json.RawMessage
+			if err := json.Unmarshal([]byte(raw), &items); err == nil {
+				for _, rawItem := range items {
+					var shot struct {
+						Kind string `json:"kind"`
+					}
+					if json.Unmarshal(rawItem, &shot) == nil && strings.EqualFold(strings.TrimSpace(shot.Kind), "pose3d") {
+						return true
+					}
+				}
+			}
 		}
 	}
 	return false
