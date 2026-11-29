@@ -16,13 +16,14 @@ import (
 )
 
 const (
-	colabOneTtsPreviewUpgradeHint   = "当前远端服务版本暂不支持 TTS 音色试听，请先点击顶部「立即热更新」升级远端服务后再试"
-	colabOneLongCatNativeUpgradeHint = "当前远端实例服务版本较旧，暂不支持原生 LongCat-Video-Avatar 1.6 管线，请先点击「热更新服务」或重新启动 GPU 实例"
+	colabOneTtsPreviewUpgradeHint        = "当前远端服务版本暂不支持 TTS 音色试听，请先点击顶部「立即热更新」升级远端服务后再试"
+	colabOneLongCatNativeUpgradeHint     = "当前远端实例服务版本较旧，暂不支持原生 LongCat-Video-Avatar 1.6 管线，请先点击「热更新服务」或重新启动 GPU 实例"
 	colabOneFashionTryonUpgradeHint      = "当前远端服务版本暂不支持 AI 模特换装棚拍工作流，请先点击顶部「立即热更新」升级远端服务后再试"
 	colabOneFashionPoseStudioUpgradeHint = "当前远端服务版本暂不支持姿势工作台与姿势参考图功能，请先点击顶部「立即热更新」升级远端服务后再试"
-	colabOneTtsPreviewChunkBytes    = 512 * 1024
-	colabOneMaxTtsPreviewBytes      = 16 * 1024 * 1024
-	colabOneMaxTtsPreviewChunks     = 256
+	colabOneWorkflowQueueUpgradeHint     = "当前远端服务版本暂不支持工作流排队，请点击顶部提示热更新远端服务"
+	colabOneTtsPreviewChunkBytes         = 512 * 1024
+	colabOneMaxTtsPreviewBytes           = 16 * 1024 * 1024
+	colabOneMaxTtsPreviewChunks          = 256
 )
 
 func requestUsesFashionPoseStudio(req map[string]any) bool {
@@ -846,7 +847,11 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if err != nil {
 			return nil, err
 		}
+		taskState := "running"
 		if resMap := asMap(res); resMap != nil {
+			if st := strings.TrimSpace(asString(resMap["state"])); st != "" {
+				taskState = st
+			}
 			if tid := strings.TrimSpace(asString(resMap["id"])); tid != "" {
 				kind := strings.TrimSpace(asString(resMap["kind"]))
 				if kind == "" {
@@ -854,7 +859,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 				}
 				seededSig := taskActivitySig{
 					Kind:    kind,
-					State:   "running",
+					State:   taskState,
 					Bucket:  -1,
 					Message: asString(resMap["message"]),
 				}
@@ -877,10 +882,90 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			}
 		}
 		if err := c.RefreshRemote(ctx, ""); err != nil {
-			c.log("远端已受理 ComfyUI 工作流任务，但刷新状态失败（将自动重试）："+errTypeName(err), "ComfyUI", "warning")
+			if taskState == "queued" {
+				c.log("远端已将 ComfyUI 工作流加入等待队列，但刷新状态失败（将自动重试）："+errTypeName(err), "ComfyUI", "warning")
+			} else {
+				c.log("远端已受理 ComfyUI 工作流任务，但刷新状态失败（将自动重试）："+errTypeName(err), "ComfyUI", "warning")
+			}
 			return res, nil
 		}
-		c.log("远端已受理 ComfyUI 工作流任务", "ComfyUI", "info")
+		if taskState == "queued" {
+			c.log("远端已将 ComfyUI 工作流加入等待队列", "ComfyUI", "info")
+		} else {
+			c.log("远端已受理 ComfyUI 工作流任务", "ComfyUI", "info")
+		}
+		return res, nil
+
+	case "comfyui.queue.clear":
+		if len(c.vaultSessions()) == 0 {
+			return nil, errors.New("请先启动远端 GPU 实例")
+		}
+		c.mu.Lock()
+		rt := deepCopyMap(asMap(c.data["runtime"]))
+		c.mu.Unlock()
+		if asString(rt["state"]) != "ready" {
+			return nil, errors.New("请先启动远端 GPU 实例")
+		}
+		if caps := asAnySlice(rt["capabilities"]); len(caps) > 0 && !c.hasRemoteCapability("comfyui_workflow_queue") {
+			return nil, errors.New(colabOneWorkflowQueueUpgradeHint)
+		}
+		var reqBody any
+		hasScopedIDs := false
+		scopedCount := 0
+		if rawIDs, hasIDs := payload["task_ids"]; hasIDs && rawIDs != nil {
+			var strIDs []string
+			switch v := rawIDs.(type) {
+			case []string:
+				strIDs = v
+			case []any:
+				strIDs = make([]string, 0, len(v))
+				for _, item := range v {
+					s, ok := item.(string)
+					if !ok {
+						return nil, errors.New("任务 ID 不合法")
+					}
+					strIDs = append(strIDs, s)
+				}
+			default:
+				return nil, errors.New("任务 ID 列表格式不合法")
+			}
+			if len(strIDs) > 32 {
+				return nil, errors.New("单次最多指定 32 个排队任务 ID")
+			}
+			seen := make(map[string]struct{}, len(strIDs))
+			validatedIDs := make([]string, 0, len(strIDs))
+			for _, raw := range strIDs {
+				tid := strings.TrimSpace(raw)
+				if !reHex32ID.MatchString(tid) {
+					return nil, errors.New("任务 ID 不合法")
+				}
+				if _, dup := seen[tid]; dup {
+					continue
+				}
+				seen[tid] = struct{}{}
+				validatedIDs = append(validatedIDs, tid)
+			}
+			hasScopedIDs = true
+			scopedCount = len(validatedIDs)
+			// Always forward an explicit task_ids array (including empty []) so an
+			// explicit empty whitelist is a safe remote no-op instead of clearing all.
+			reqBody = map[string]any{"task_ids": validatedIDs}
+		}
+		res, err := c.remote(ctx, "POST", "comfyui/queue/clear", reqBody, "", 30*time.Second)
+		if err != nil {
+			if isMissingRemoteRoute404(err) {
+				return nil, errors.New(colabOneWorkflowQueueUpgradeHint)
+			}
+			return nil, err
+		}
+		if hasScopedIDs {
+			if scopedCount > 0 {
+				c.log("已清空指定 ComfyUI 排队任务", "ComfyUI", "info")
+			}
+		} else {
+			c.log("已清空 ComfyUI 工作流等待队列", "ComfyUI", "info")
+		}
+		_ = c.RefreshRemote(ctx, "")
 		return res, nil
 
 	case "comfyui.auto_release":
@@ -2285,6 +2370,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			return nil, err
 		}
 		c.log("已向远端发送任务取消指令", "远端", "info")
+		_ = c.RefreshRemote(ctx, "")
 		return res, nil
 
 	case "error.clear":

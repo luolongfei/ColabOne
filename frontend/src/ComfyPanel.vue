@@ -46,6 +46,7 @@ import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
 import ColabOneSecretInput from "./ColabOneSecretInput.vue";
 import ColabOneSkeleton from "./ColabOneSkeleton.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
+import ColabOneWorkflowQueuePanel from "./ColabOneWorkflowQueuePanel.vue";
 import ComfyWorkflowField from "./ComfyWorkflowField.vue";
 import LiveStudioPanel from "./LiveStudioPanel.vue";
 import {
@@ -64,6 +65,7 @@ import {
   PhCalendarBlank,
   PhCaretDown,
   PhCaretRight,
+  PhCaretUp,
   PhCheck,
   PhCheckCircle,
   PhClock,
@@ -85,6 +87,7 @@ import {
   PhPlay,
   PhPlus,
   PhPower,
+  PhQueue,
   PhSelectionAll,
   PhShareNetwork,
   PhShieldCheck,
@@ -130,6 +133,11 @@ import {
   pickColabOnePreferredOutputItemId,
   type ColabOneCompletedWorkflowRecord,
 } from "./colabOneWorkflowCompletionBanner";
+import {
+  getColabOneQueuedWorkflowTasks,
+  resolveColabOneQueueAheadCount,
+  resolveColabOneWorkflowQueueView,
+} from "./colabOneWorkflowQueue";
 import { colabOneWorkflowShareId } from "./colabOneWorkflowShare";
 import {
   formatColabOneDuration,
@@ -356,6 +364,22 @@ const comfyRunTask = computed(() =>
     ? activeTask.value
     : undefined,
 );
+const queuedWorkflowTasks = computed(() =>
+  props.state.runtime.state === "stopped"
+    ? []
+    : getColabOneQueuedWorkflowTasks(props.state.runtime.tasks),
+);
+const taskSummaryById = computed(() => {
+  const map = new Map<string, string>();
+  for (const item of props.state.runtime.tasks || []) {
+    if (!item?.id) continue;
+    const summary = typeof item.summary === "string" ? item.summary.trim() : "";
+    if (summary) {
+      map.set(item.id, summary);
+    }
+  }
+  return map;
+});
 const comfyTtsPreviewTask = computed(() =>
   activeTask.value && activeTask.value.kind === "comfyui_tts_preview"
     ? activeTask.value
@@ -377,9 +401,16 @@ const queuePending = computed(() => comfy.value?.queue_pending || 0);
 const queueBusy = computed(
   () =>
     comfyRunning.value &&
-    (queueRunning.value > 0 || queuePending.value > 0 || !!comfyRunTask.value),
+    (queueRunning.value > 0 ||
+      queuePending.value > 0 ||
+      !!comfyRunTask.value ||
+      queuedWorkflowTasks.value.length > 0),
 );
-const hasActiveRunTask = computed(() => gpuReady.value && !!comfyRunTask.value);
+const hasActiveRunTask = computed(
+  () =>
+    gpuReady.value &&
+    (!!comfyRunTask.value || queuedWorkflowTasks.value.length > 0),
+);
 
 const engineStatus = computed(() => {
   if (!gpuReady.value) {
@@ -2771,8 +2802,50 @@ const engineActionBlocked = computed(
     Boolean(activeVoicePreviewTaskId.value) ||
     voicePreviewFetchingAsset.value ||
     !!props.state.operation ||
-    !!activeTask.value,
+    !!activeTask.value ||
+    queuedWorkflowTasks.value.length > 0,
 );
+const workflowQueueView = computed(() =>
+  resolveColabOneWorkflowQueueView({
+    state: props.state,
+    isShareMode: isShareMode.value,
+    shareBusyOther: Boolean(props.shareBusyOther),
+    comfyStarting: comfyStarting.value,
+    submittingRun: submittingRun.value,
+    hasUploadingField: hasUploadingField.value,
+    localBusy:
+      busy.value ||
+      voicePreviewLookingUp.value ||
+      voicePreviewSubmitting.value ||
+      Boolean(activeVoicePreviewTaskId.value) ||
+      voicePreviewFetchingAsset.value,
+    hasLocalOperation: Boolean(props.state.operation),
+  }),
+);
+const workflowQueueSupported = computed(() => workflowQueueView.value.supported);
+const workflowQueueLimit = computed(() => workflowQueueView.value.limit);
+const workflowQueuePendingCount = computed(
+  () => workflowQueueView.value.globalPendingCount,
+);
+const drawerRunQueueBadgeCount = computed(() =>
+  isShareMode.value
+    ? queuedWorkflowTasks.value.length
+    : workflowQueuePendingCount.value,
+);
+const willEnqueueOnSubmit = computed(
+  () => workflowQueueView.value.willEnqueueOnSubmit,
+);
+const canSubmitWorkflowRun = computed(() => workflowQueueView.value.canSubmit);
+const guestFirstQueuedAheadCount = computed(() => {
+  const first = queuedWorkflowTasks.value[0];
+  if (!first) return 0;
+  return resolveColabOneQueueAheadCount(
+    first,
+    0,
+    Boolean(comfyRunTask.value) ||
+      workflowQueueView.value.hasOtherRunningWorkflow,
+  );
+});
 const displayedVoicePreviewStatus = computed(
   () =>
     voicePreviewStatus.value ||
@@ -5105,7 +5178,8 @@ async function restoreWorkflowDraft(
 }
 
 const runButtonDisabledTooltip = computed(() => {
-  if (!gpuReady.value) {
+  const reason = workflowQueueView.value.blockReason;
+  if (reason === "not_ready") {
     if (isShareMode.value) {
       return t("workflowShare.guestOfflineBannerTitle");
     }
@@ -5113,16 +5187,32 @@ const runButtonDisabledTooltip = computed(() => {
       ? t("api.gpuStartingTooltip")
       : t("api.startGpuFirstTooltip");
   }
-  if (isShareMode.value && props.shareBusyOther) {
-    return t("workflowShare.guestBusyOtherBannerTitle");
+  if (reason === "host_auto_release") {
+    return t("workflowShare.guestQueueHostAutoReleaseBlocked");
   }
-  if (hasUploadingField.value) {
+  if (reason === "uploading") {
     return t("comfy.runBlockedUploading");
   }
-  if (comfyStarting.value || submittingRun.value) {
+  if (reason === "starting" || reason === "submitting") {
     return "";
   }
-  if (engineActionBlocked.value) {
+  if (reason === "queue_full") {
+    return t("comfy.queueBlockedFull", { limit: workflowQueueLimit.value });
+  }
+  if (reason === "busy_legacy") {
+    if (
+      !isShareMode.value &&
+      props.state.runtime.upgrade_available &&
+      Boolean(comfyRunTask.value)
+    ) {
+      return t("comfy.queueBlockedUpgrade");
+    }
+    return t("comfy.runBlockedBusy");
+  }
+  if (reason === "busy_exclusive") {
+    if (isShareMode.value && props.shareBusyOther) {
+      return t("workflowShare.guestBusyOtherBannerTitle");
+    }
     return t("comfy.runBlockedBusy");
   }
   return "";
@@ -6506,42 +6596,91 @@ async function stopComfy() {
 }
 
 const cancellingTaskId = ref<string | null>(null);
+const clearingQueue = ref(false);
+const hostTaskQueueExpanded = ref(false);
+const outputsQueueStripExpanded = ref(false);
+const drawerQueuePopoverOpen = ref(false);
 
-async function cancelActiveTask() {
-  const currentTask = comfyTask.value;
-  if (!currentTask || cancellingTaskId.value !== null) return;
-  cancellingTaskId.value = currentTask.id;
+watch(
+  [
+    () => queuedWorkflowTasks.value.length,
+    () => Boolean(comfyRunTask.value),
+    () => workflowQueueSupported.value,
+  ] as const,
+  ([count, hasRunning, supported]) => {
+    if (count === 0) {
+      hostTaskQueueExpanded.value = false;
+      outputsQueueStripExpanded.value = false;
+    }
+    if (!supported || (count === 0 && !hasRunning)) {
+      drawerQueuePopoverOpen.value = false;
+    }
+  },
+);
+
+async function cancelTaskById(taskId: string) {
+  const tid = String(taskId || "").trim();
+  if (!tid || cancellingTaskId.value !== null || clearingQueue.value) return;
+  const wasQueued = queuedWorkflowTasks.value.some((item) => item.id === tid);
+  cancellingTaskId.value = tid;
   try {
-    await colabOneCommand("task.cancel", { id: currentTask.id });
+    await colabOneCommand("task.cancel", { id: tid });
     emit("sync");
-    setNoticeKey("comfy.noticeCancelRequested");
+    setNoticeKey(
+      wasQueued ? "comfy.noticeQueueRemoved" : "comfy.noticeCancelRequested",
+    );
   } catch (e) {
     reportError(e);
   } finally {
-    if (cancellingTaskId.value === currentTask.id) {
+    if (cancellingTaskId.value === tid) {
       cancellingTaskId.value = null;
     }
   }
 }
 
+async function clearWaitingQueue() {
+  if (clearingQueue.value || cancellingTaskId.value !== null) return;
+  if (queuedWorkflowTasks.value.length === 0) return;
+  clearingQueue.value = true;
+  try {
+    await colabOneCommand("comfyui.queue.clear", {});
+    emit("sync");
+    setNoticeKey("comfy.noticeQueueCleared");
+    drawerQueuePopoverOpen.value = false;
+    outputsQueueStripExpanded.value = false;
+    hostTaskQueueExpanded.value = false;
+  } catch (e) {
+    reportError(e);
+  } finally {
+    clearingQueue.value = false;
+  }
+}
+
+async function cancelActiveTask() {
+  const currentTask = comfyTask.value;
+  if (!currentTask) return;
+  await cancelTaskById(currentTask.id);
+}
+
 async function runWorkflow() {
-  if (
-    submittingRun.value ||
-    hasUploadingField.value ||
-    engineActionBlocked.value ||
-    (isShareMode.value && props.shareBusyOther)
-  ) {
+  if (!canSubmitWorkflowRun.value) {
     return;
   }
   if (!gpuReady.value || comfyStarting.value) return;
-  if (workflowNeedsComfyServer.value && !comfyRunning.value) {
+  if (
+    workflowNeedsComfyServer.value &&
+    !comfyRunning.value &&
+    !willEnqueueOnSubmit.value
+  ) {
     await startComfy();
     return;
   }
   if (!selectedWorkflow.value) {
     return;
   }
+  const willEnqueueBeforeSubmit = willEnqueueOnSubmit.value;
   mobileAutoReleasePopoverOpen.value = false;
+  drawerQueuePopoverOpen.value = false;
   cancelVoicePreviewPrefetch();
 
   const wf = selectedWorkflow.value;
@@ -6718,7 +6857,11 @@ async function runWorkflow() {
       { uploadedInputIds: uploadedInputIds.value },
     );
 
-    await colabOneCommand("comfyui.run", {
+    const runRes = await colabOneCommand<{
+      id?: string;
+      state?: string;
+      queue_position?: number;
+    }>("comfyui.run", {
       workflow_id: wf.id,
       overrides,
       inputs,
@@ -6729,9 +6872,32 @@ async function runWorkflow() {
     if (disposed || props.state.runtime.id !== targetRuntimeId) {
       return;
     }
-    paramDrawerOpen.value = false;
+    const wasQueued =
+      typeof runRes?.state === "string" && runRes.state.trim()
+        ? runRes.state.trim() === "queued"
+        : willEnqueueBeforeSubmit;
+    if (!wasQueued) {
+      paramDrawerOpen.value = false;
+    }
     emit("sync");
-    setNoticeKey("comfy.noticeRunSubmitted", { name: tb(wf.name) });
+    if (wasQueued) {
+      const pos =
+        typeof runRes?.queue_position === "number" &&
+        Number.isFinite(runRes.queue_position) &&
+        runRes.queue_position > 0
+          ? Math.floor(runRes.queue_position)
+          : 0;
+      if (pos > 0) {
+        setNoticeKey("comfy.noticeQueued", {
+          name: tb(wf.name),
+          position: pos,
+        });
+      } else {
+        setNoticeKey("comfy.noticeQueuedSimple", { name: tb(wf.name) });
+      }
+    } else {
+      setNoticeKey("comfy.noticeRunSubmitted", { name: tb(wf.name) });
+    }
   } catch (e) {
     if (!disposed) {
       reportError(e);
@@ -6777,7 +6943,27 @@ function resolveTargetGroupForCompletedOutput(
   if (target.taskId) {
     const byTask = groups.find((g) => g.taskId && g.taskId === target.taskId);
     if (byTask) return byTask;
+    if (target.batchTaskIds && target.batchTaskIds.length > 0) {
+      for (let i = target.batchTaskIds.length - 1; i >= 0; i -= 1) {
+        const batchTaskId = target.batchTaskIds[i];
+        if (!batchTaskId) continue;
+        const byBatchTask = groups.find(
+          (g) => g.taskId && g.taskId === batchTaskId,
+        );
+        if (byBatchTask) return byBatchTask;
+      }
+    }
     return null;
+  }
+  if (target.batchTaskIds && target.batchTaskIds.length > 0) {
+    for (let i = target.batchTaskIds.length - 1; i >= 0; i -= 1) {
+      const batchTaskId = target.batchTaskIds[i];
+      if (!batchTaskId) continue;
+      const byBatchTask = groups.find(
+        (g) => g.taskId && g.taskId === batchTaskId,
+      );
+      if (byBatchTask) return byBatchTask;
+    }
   }
   if (target.groupId) {
     return null;
@@ -6812,6 +6998,21 @@ async function openCompletedOutput(
   openOutputsDrawer();
   await nextTick();
   if (disposed || !outputsDrawerOpen.value || !target) return;
+  if ((target.batchTaskCount ?? 0) > 1) {
+    const batchIds = (target.batchTaskIds || []).filter(Boolean);
+    const allBatchGroupsLoaded =
+      batchIds.length > 0
+        ? batchIds.every((id) =>
+            groupedOutputs.value.some((g) => g.taskId === id),
+          )
+        : Boolean(
+            resolveTargetGroupForCompletedOutput(target, groupedOutputs.value),
+          );
+    if (!allBatchGroupsLoaded) {
+      emit("sync");
+    }
+    return;
+  }
   if (tryOpenCompletedOutputGroup(target, groupedOutputs.value)) {
     return;
   }
@@ -7921,6 +8122,11 @@ const autoReleaseSwitchTooltip = computed(() => {
   }
   if (!props.state.setup.drive) {
     return t("comfy.autoReleaseNeedDriveTooltip");
+  }
+  if (workflowQueueSupported.value && queuedWorkflowTasks.value.length > 0) {
+    return workflowAutoReleaseEnabled.value
+      ? t("comfy.autoReleaseQueueArmedHint")
+      : t("comfy.autoReleaseBatchTooltip");
   }
   if (workflowAutoReleaseEnabled.value) {
     return t("comfy.autoReleaseArmedTooltip");
@@ -9593,6 +9799,28 @@ watch(
   },
 );
 
+function hasVisibleAntPopconfirm(): boolean {
+  if (typeof document === "undefined") return false;
+  const popconfirms = document.querySelectorAll<HTMLElement>(
+    ".ant-popconfirm:not(.ant-popover-hidden)",
+  );
+  for (const el of popconfirms) {
+    if (/\bant-[\w-]+-leave(?:-active|-to)?\b/.test(el.className)) {
+      continue;
+    }
+    const style = window.getComputedStyle(el);
+    if (
+      style.display !== "none" &&
+      style.visibility !== "hidden" &&
+      style.pointerEvents !== "none" &&
+      el.getBoundingClientRect().height > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function handlePanelKeydown(e: KeyboardEvent) {
   if (e.key !== "Escape") return;
   if (
@@ -9613,6 +9841,14 @@ function handlePanelKeydown(e: KeyboardEvent) {
   if (mobileAutoReleasePopoverOpen.value) {
     e.stopImmediatePropagation();
     mobileAutoReleasePopoverOpen.value = false;
+    return;
+  }
+  if (drawerQueuePopoverOpen.value) {
+    if (hasVisibleAntPopconfirm()) {
+      return;
+    }
+    e.stopImmediatePropagation();
+    drawerQueuePopoverOpen.value = false;
     return;
   }
   if (hasVisibleAntOverlay()) {
@@ -9671,6 +9907,7 @@ watch(
 
 watch(paramDrawerOpen, (open) => {
   if (!open) {
+    drawerQueuePopoverOpen.value = false;
     pauseParamDrawerMedia();
     cancelVoicePreviewPrefetch();
     flushDraftSave();
@@ -9732,6 +9969,7 @@ defineExpose({
   openCompletedOutput,
   closeOutputsDrawer,
   outputsCount: computed(() => groupedOutputs.value.length),
+  queuedCount: computed(() => queuedWorkflowTasks.value.length),
   hasActiveRun: computed(() =>
     Boolean(comfyRunTask.value || submittingRun.value),
   ),
@@ -9787,7 +10025,12 @@ defineExpose({
                 :color="queueBusy ? 'processing' : 'default'"
                 class="co-comfy-queue-tag co-sk-reveal"
               >
-                {{ t("comfy.queueCounts", { running: queueRunning, pending: queuePending }) }}
+                {{
+                  t("comfy.queueCounts", {
+                    running: queueRunning,
+                    pending: queuePending + workflowQueuePendingCount,
+                  })
+                }}
               </ATag>
             </template>
           </div>
@@ -10020,11 +10263,63 @@ defineExpose({
             size="small"
             danger
             :loading="Boolean(comfyTask && cancellingTaskId === comfyTask.id)"
-            :disabled="cancellingTaskId !== null"
+            :disabled="cancellingTaskId !== null || clearingQueue"
             @click="cancelActiveTask"
           >
-            {{ t("comfy.cancelTask") }}
+            {{
+              comfyRunTask && queuedWorkflowTasks.length > 0
+                ? t("comfy.queueStopCurrent")
+                : t("comfy.cancelTask")
+            }}
           </AButton>
+        </div>
+
+        <!-- Inline Collapsible Queued Workflow Strip (Host Banner) -->
+        <div
+          v-if="comfyRunTask && queuedWorkflowTasks.length > 0"
+          class="co-comfy-queue-strip"
+          data-testid="comfy-host-queue-strip"
+        >
+          <button
+            type="button"
+            class="co-comfy-queue-strip-toggle"
+            :aria-expanded="hostTaskQueueExpanded"
+            data-testid="comfy-host-queue-strip-toggle"
+            @click="hostTaskQueueExpanded = !hostTaskQueueExpanded"
+          >
+            <span class="co-comfy-queue-strip-title">
+              <PhQueue :size="14" weight="duotone" aria-hidden="true" />
+              <span>{{
+                t("comfy.queuePendingStripTitle", {
+                  count: queuedWorkflowTasks.length,
+                })
+              }}</span>
+            </span>
+            <span class="co-comfy-queue-strip-action">
+              <span>{{
+                hostTaskQueueExpanded
+                  ? t("comfy.queueCollapse")
+                  : t("comfy.queueExpand")
+              }}</span>
+              <PhCaretUp v-if="hostTaskQueueExpanded" :size="12" weight="bold" />
+              <PhCaretDown v-else :size="12" weight="bold" />
+            </span>
+          </button>
+          <div v-if="hostTaskQueueExpanded" class="co-comfy-queue-strip-body">
+            <ColabOneWorkflowQueuePanel
+              :running-task="comfyRunTask"
+              :queued-tasks="queuedWorkflowTasks"
+              :workflows="workflows"
+              :limit="workflowQueueLimit"
+              :global-pending-count="workflowQueuePendingCount"
+              :cancelling-task-id="cancellingTaskId"
+              :clearing-queue="clearingQueue"
+              :show-running-section="false"
+              :compact="true"
+              @cancel-task="cancelTaskById"
+              @clear-queue="clearWaitingQueue"
+            />
+          </div>
         </div>
 
         <!-- Running Workflow Auto-Release After Cloud Sync Toggle Strip -->
@@ -10077,7 +10372,22 @@ defineExpose({
             >
               {{ t("comfy.autoReleaseTagArmed") }}
             </ATag>
-            <span v-else class="co-comfy-autorelease-hint">
+            <span
+              v-if="
+                workflowAutoReleaseEnabled &&
+                !workflowAutoReleaseDriveDisconnected &&
+                workflowAutoReleaseState !== 'syncing' &&
+                workflowAutoReleaseState !== 'releasing' &&
+                queuedWorkflowTasks.length > 0
+              "
+              class="co-comfy-autorelease-hint"
+            >
+              {{ t("comfy.autoReleaseQueueArmedHint") }}
+            </span>
+            <span
+              v-else-if="!workflowAutoReleaseEnabled && !workflowAutoReleaseDriveDisconnected && workflowAutoReleaseState !== 'syncing' && workflowAutoReleaseState !== 'releasing'"
+              class="co-comfy-autorelease-hint"
+            >
               {{
                 state.setup.drive
                   ? t("comfy.autoReleaseStripHintReady")
@@ -10155,13 +10465,13 @@ defineExpose({
 
     <!-- Guest Shared Workflow Workspace -->
     <div v-if="isShareMode" class="co-comfy-share-workspace">
-      <!-- Active Guest Task Progress Card -->
+      <!-- Active Guest Task Progress & Waiting Queue Card -->
       <div
-        v-if="comfyTask"
+        v-if="comfyTask || queuedWorkflowTasks.length > 0"
         class="co-comfy-share-task-card"
         data-testid="comfy-share-task-card"
       >
-        <div class="co-comfy-task-banner" role="status">
+        <div v-if="comfyTask" class="co-comfy-task-banner" role="status">
           <div class="co-comfy-task-info">
             <div class="co-comfy-task-head">
               <div class="co-comfy-task-head-main">
@@ -10249,12 +10559,51 @@ defineExpose({
               size="small"
               danger
               :loading="Boolean(comfyTask && cancellingTaskId === comfyTask.id)"
-              :disabled="cancellingTaskId !== null"
+              :disabled="cancellingTaskId !== null || clearingQueue"
               @click="cancelActiveTask"
             >
-              {{ t("comfy.cancelTask") }}
+              {{
+                comfyRunTask && queuedWorkflowTasks.length > 0
+                  ? t("comfy.queueStopCurrent")
+                  : t("comfy.cancelTask")
+              }}
             </AButton>
           </div>
+        </div>
+
+        <div
+          v-if="queuedWorkflowTasks.length > 0"
+          class="co-comfy-share-queue-box"
+          :class="{ 'has-running-above': Boolean(comfyTask) }"
+          data-testid="comfy-share-queue-box"
+        >
+          <p
+            v-if="!comfyTask && guestFirstQueuedAheadCount > 0"
+            class="co-comfy-share-queue-ahead"
+            data-testid="comfy-share-queue-ahead"
+          >
+            <PhQueue :size="14" weight="duotone" aria-hidden="true" />
+            <span>{{
+              t("workflowShare.guestQueueAheadBanner", {
+                ahead: guestFirstQueuedAheadCount,
+              })
+            }}</span>
+          </p>
+          <ColabOneWorkflowQueuePanel
+            :running-task="comfyRunTask"
+            :queued-tasks="queuedWorkflowTasks"
+            :workflows="workflows"
+            :limit="workflowQueueLimit"
+            :global-pending-count="workflowQueuePendingCount"
+            :is-share-mode="true"
+            :has-other-running-workflow="workflowQueueView.hasOtherRunningWorkflow"
+            :cancelling-task-id="cancellingTaskId"
+            :clearing-queue="clearingQueue"
+            :show-running-section="false"
+            :compact="true"
+            @cancel-task="cancelTaskById"
+            @clear-queue="clearWaitingQueue"
+          />
         </div>
       </div>
 
@@ -10543,14 +10892,22 @@ defineExpose({
                   class="co-comfy-outputs-trigger"
                   :class="{
                     'is-active': outputsDrawerOpen,
-                    'is-running': !!(comfyRunTask || submittingRun),
+                    'is-running': !!(
+                      comfyRunTask ||
+                      submittingRun ||
+                      queuedWorkflowTasks.length > 0
+                    ),
                   }"
                   @click="openOutputsDrawer"
                 >
                   <template #icon><PhImage :size="15" /></template>
                   <span>{{ t("comfy.openOutputsBtn") }}</span>
                   <ABadge
-                    v-if="comfyRunTask || submittingRun"
+                    v-if="
+                      comfyRunTask ||
+                      submittingRun ||
+                      queuedWorkflowTasks.length > 0
+                    "
                     status="processing"
                     class="co-comfy-outputs-pulse"
                   />
@@ -11935,12 +12292,67 @@ defineExpose({
                   />
                 </AButton>
               </APopover>
+              <APopover
+                v-if="
+                  workflowQueueSupported &&
+                  (Boolean(comfyRunTask) || queuedWorkflowTasks.length > 0)
+                "
+                v-model:open="drawerQueuePopoverOpen"
+                trigger="click"
+                placement="topLeft"
+                :z-index="1030"
+                :destroy-tooltip-on-hide="true"
+              >
+                <template #title>
+                  <span>{{ t("comfy.queueTitle") }}</span>
+                </template>
+                <template #content>
+                  <ColabOneWorkflowQueuePanel
+                    :running-task="comfyRunTask"
+                    :queued-tasks="queuedWorkflowTasks"
+                    :workflows="workflows"
+                    :limit="workflowQueueLimit"
+                    :global-pending-count="workflowQueuePendingCount"
+                    :is-share-mode="isShareMode"
+                    :has-other-running-workflow="
+                      workflowQueueView.hasOtherRunningWorkflow
+                    "
+                    :cancelling-task-id="cancellingTaskId"
+                    :clearing-queue="clearingQueue"
+                    :running-elapsed-text="comfyTaskElapsedText"
+                    :running-percent="comfyTaskPercent"
+                    @cancel-task="cancelTaskById"
+                    @clear-queue="clearWaitingQueue"
+                  />
+                </template>
+                <AButton
+                  class="co-comfy-drawer-queue-btn"
+                  :class="{ 'is-empty-queue': queuedWorkflowTasks.length === 0 }"
+                  :aria-label="t('comfy.queueTitle')"
+                  :aria-expanded="drawerQueuePopoverOpen"
+                  data-testid="comfy-drawer-queue-trigger"
+                >
+                  <template #icon>
+                    <PhQueue :size="15" weight="duotone" />
+                  </template>
+                  <span v-if="queuedWorkflowTasks.length > 0">
+                    {{
+                      t("comfy.queueBadge", {
+                        count: queuedWorkflowTasks.length,
+                      })
+                    }}
+                  </span>
+                  <span v-else class="co-comfy-drawer-queue-label">{{
+                    t("comfy.queueTitle")
+                  }}</span>
+                </AButton>
+              </APopover>
               <AButton
-                v-if="comfyRunTask || comfyTask"
+                v-else-if="comfyTask"
                 danger
                 class="co-comfy-drawer-cancel-btn"
-                :loading="Boolean(comfyTask && cancellingTaskId === comfyTask.id)"
-                :disabled="cancellingTaskId !== null"
+                :loading="Boolean(cancellingTaskId === comfyTask.id)"
+                :disabled="cancellingTaskId !== null || clearingQueue"
                 @click="cancelActiveTask"
               >
                 {{ t("comfy.cancelTask") }}
@@ -11981,19 +12393,18 @@ defineExpose({
                     type="primary"
                     class="co-comfy-drawer-run-btn"
                     :loading="submittingRun || comfyStarting"
-                    :disabled="
-                      !gpuReady ||
-                      (isShareMode && Boolean(props.shareBusyOther)) ||
-                      comfyStarting ||
-                      submittingRun ||
-                      hasUploadingField ||
-                      engineActionBlocked
-                    "
+                    :disabled="!canSubmitWorkflowRun"
+                    data-testid="comfy-drawer-run-btn"
                     @click="runWorkflow"
                   >
                     <template #icon>
+                      <PhQueue
+                        v-if="willEnqueueOnSubmit"
+                        :size="15"
+                        weight="duotone"
+                      />
                       <PhSparkle
-                        v-if="comfyRunning || !workflowNeedsComfyServer"
+                        v-else-if="comfyRunning || !workflowNeedsComfyServer"
                         :size="15"
                       />
                       <PhPlay v-else :size="14" weight="fill" />
@@ -12003,11 +12414,19 @@ defineExpose({
                         ? t("comfy.runWorkflow")
                         : comfyStarting
                           ? t("comfy.preparingBtn")
-                          : workflowNeedsComfyServer && !comfyRunning
+                          : !willEnqueueOnSubmit &&
+                              workflowNeedsComfyServer &&
+                              !comfyRunning
                             ? t("comfy.startComfyFirst")
                             : submittingRun
                               ? t("common.submitting")
-                              : t("comfy.runWorkflow")
+                              : willEnqueueOnSubmit
+                                ? drawerRunQueueBadgeCount > 0
+                                  ? t("comfy.addToQueueWithCount", {
+                                      count: drawerRunQueueBadgeCount,
+                                    })
+                                  : t("comfy.addToQueue")
+                                : t("comfy.runWorkflow")
                     }}
                   </AButton>
                 </ColabOneTooltip>
@@ -12446,7 +12865,12 @@ defineExpose({
         </div>
 
         <div
-          v-else-if="!outputs.length && !comfyRunTask && !submittingRun"
+          v-else-if="
+            !outputs.length &&
+            !comfyRunTask &&
+            !submittingRun &&
+            queuedWorkflowTasks.length === 0
+          "
           class="co-comfy-gallery-empty-wrap"
         >
           <AEmpty :description="t('comfy.emptyOutputs')">
@@ -12557,6 +12981,65 @@ defineExpose({
               </div>
             </div>
           </article>
+
+          <!-- Compact Collapsible Waiting Queue Strip (Outputs Drawer) -->
+          <div
+            v-if="queuedWorkflowTasks.length > 0"
+            class="co-comfy-outputs-queue-strip"
+            data-testid="comfy-outputs-queue-strip"
+          >
+            <button
+              type="button"
+              class="co-comfy-queue-strip-toggle"
+              :aria-expanded="outputsQueueStripExpanded"
+              data-testid="comfy-outputs-queue-strip-toggle"
+              @click="outputsQueueStripExpanded = !outputsQueueStripExpanded"
+            >
+              <span class="co-comfy-queue-strip-title">
+                <PhQueue :size="15" weight="duotone" aria-hidden="true" />
+                <span>{{
+                  t("comfy.queuePendingStripTitle", {
+                    count: queuedWorkflowTasks.length,
+                  })
+                }}</span>
+              </span>
+              <span class="co-comfy-queue-strip-action">
+                <span>{{
+                  outputsQueueStripExpanded
+                    ? t("comfy.queueCollapse")
+                    : t("comfy.queueExpand")
+                }}</span>
+                <PhCaretUp
+                  v-if="outputsQueueStripExpanded"
+                  :size="12"
+                  weight="bold"
+                />
+                <PhCaretDown v-else :size="12" weight="bold" />
+              </span>
+            </button>
+            <div
+              v-if="outputsQueueStripExpanded"
+              class="co-comfy-queue-strip-body"
+            >
+              <ColabOneWorkflowQueuePanel
+                :running-task="comfyRunTask"
+                :queued-tasks="queuedWorkflowTasks"
+                :workflows="workflows"
+                :limit="workflowQueueLimit"
+                :global-pending-count="workflowQueuePendingCount"
+                :is-share-mode="isShareMode"
+                :has-other-running-workflow="
+                  workflowQueueView.hasOtherRunningWorkflow
+                "
+                :cancelling-task-id="cancellingTaskId"
+                :clearing-queue="clearingQueue"
+                :show-running-section="false"
+                :compact="true"
+                @cancel-task="cancelTaskById"
+                @clear-queue="clearWaitingQueue"
+              />
+            </div>
+          </div>
 
           <template v-for="group in groupedOutputs" :key="group.id">
             <!-- Grouped Multi-Output Album Card -->
@@ -12724,6 +13207,14 @@ defineExpose({
                     }}</strong>
                   </ColabOneTooltip>
                 </div>
+
+                <p
+                  v-if="group.taskId && taskSummaryById.get(group.taskId)"
+                  class="co-comfy-output-summary"
+                  data-testid="comfy-output-task-summary"
+                >
+                  {{ tb(taskSummaryById.get(group.taskId) || "") }}
+                </p>
 
                 <ColabOneTooltip
                   v-if="formatOutputCreatedAt(group.createdAt)"
@@ -13404,6 +13895,14 @@ defineExpose({
                     {{ item.filename }}
                   </small>
                 </ColabOneTooltip>
+
+                <p
+                  v-if="item.task_id && taskSummaryById.get(item.task_id)"
+                  class="co-comfy-output-summary"
+                  data-testid="comfy-output-task-summary"
+                >
+                  {{ tb(taskSummaryById.get(item.task_id) || "") }}
+                </p>
 
                 <ColabOneTooltip
                   v-if="formatOutputCreatedAt(item.created_at)"
@@ -16892,6 +17391,13 @@ defineExpose({
     white-space: nowrap;
   }
 
+  .co-comfy-drawer-queue-btn {
+    height: 36px;
+    flex-shrink: 0;
+    padding-inline: 8px !important;
+    white-space: nowrap;
+  }
+
   .co-comfy-param-drawer-footer-right {
     flex: 1 1 0;
     min-width: 0;
@@ -16969,5 +17475,134 @@ defineExpose({
   .co-comfy-reset-btn {
     padding-inline: 6px !important;
   }
+}
+
+/* Workflow FIFO Queue Strips, Badges & Batch Output Summaries */
+.co-comfy-queue-strip {
+  flex: 1 0 100%;
+  border-radius: 8px;
+  border: 1px solid var(--co-border-secondary);
+  background: var(--co-surface);
+  overflow: hidden;
+}
+
+.co-comfy-outputs-queue-strip {
+  grid-column: 1 / -1;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  overflow: hidden;
+}
+
+.co-comfy-queue-strip-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--co-text);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.16s ease;
+}
+
+.co-comfy-queue-strip-toggle:hover {
+  background: var(--co-soft-hover);
+}
+
+.co-comfy-queue-strip-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: var(--co-text);
+}
+
+.co-comfy-queue-strip-title :deep(svg) {
+  color: var(--co-accent);
+  flex: 0 0 auto;
+}
+
+.co-comfy-queue-strip-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--co-accent);
+  font-weight: 500;
+}
+
+.co-comfy-queue-strip-body {
+  padding: 0 12px 10px;
+  border-top: 1px solid var(--co-border-secondary);
+  padding-top: 10px;
+}
+
+.co-comfy-share-queue-box {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.co-comfy-share-queue-box.has-running-above {
+  margin-top: 10px;
+}
+
+.co-comfy-share-queue-ahead {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--co-secondary-text);
+}
+
+.co-comfy-share-queue-ahead :deep(svg) {
+  color: var(--co-accent);
+  flex: 0 0 auto;
+}
+
+.co-comfy-drawer-queue-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+@media (max-width: 520px) {
+  .co-comfy-drawer-queue-btn.is-empty-queue {
+    width: 36px;
+    min-width: 36px;
+    padding-inline: 0 !important;
+    justify-content: center;
+    gap: 0;
+  }
+
+  .co-comfy-drawer-queue-btn.is-empty-queue .co-comfy-drawer-queue-label {
+    display: none;
+  }
+
+  .co-comfy-drawer-queue-btn.is-empty-queue :deep(.ant-btn-icon) {
+    margin-inline-end: 0 !important;
+  }
+}
+
+.co-comfy-output-summary {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--co-secondary-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

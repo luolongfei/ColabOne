@@ -207,12 +207,16 @@ class ColabOneComfyWorkflowStore:
         on_workflow_delete=None,
         on_output_change=None,
         on_output_delete=None,
+        protected_inputs_provider=None,
+        protected_workflows_provider=None,
     ):
         self.root = Path(root)
         self.on_workflow_change = on_workflow_change
         self.on_workflow_delete = on_workflow_delete
         self.on_output_change = on_output_change
         self.on_output_delete = on_output_delete
+        self.protected_inputs_provider = protected_inputs_provider
+        self.protected_workflows_provider = protected_workflows_provider
         self.lock = threading.RLock()
 
         self.workflows_dir = self.root / "workflows"
@@ -279,11 +283,13 @@ class ColabOneComfyWorkflowStore:
                 ext = path.suffix.lstrip(".").lower()
                 if not _ASSET_ID_RE.fullmatch(path.stem) or ext not in ALLOWED_INPUT_EXTENSIONS:
                     continue
+                st = path.stat()
                 inputs_index[path.stem] = {
                     "id": path.stem,
                     "filename": path.name,
                     "path": path,
-                    "size": path.stat().st_size,
+                    "size": st.st_size,
+                    "last_used": float(st.st_mtime),
                 }
             except OSError:
                 continue
@@ -345,6 +351,8 @@ class ColabOneComfyWorkflowStore:
         return copy.deepcopy(item)
 
     def delete_workflow(self, workflow_id: str) -> None:
+        from server.runtime import ColabOneConflictError
+
         with self.lock:
             if workflow_id in self.builtins:
                 raise ValueError("内置工作流模板不可删除")
@@ -354,6 +362,23 @@ class ColabOneComfyWorkflowStore:
                 raise ValueError("工作流编号不合法")
             if workflow_id not in self.custom_workflows:
                 raise KeyError(workflow_id)
+            provider = self.protected_workflows_provider
+            if callable(provider):
+                try:
+                    raw_protected = provider() or ()
+                    protected = {
+                        str(item).strip()
+                        for item in raw_protected
+                        if isinstance(item, str) and item.strip()
+                    }
+                except Exception:
+                    raise ColabOneConflictError(
+                        "该工作流正在运行或排队中，请先停止或移出队列后再删除"
+                    ) from None
+                if workflow_id in protected:
+                    raise ColabOneConflictError(
+                        "该工作流正在运行或排队中，请先停止或移出队列后再删除"
+                    )
             trash = self.workflows_dir / ".trash"
             _ensure_dir(trash, "回收目录")
             path = self.workflows_dir / f"{workflow_id}.json"
@@ -380,15 +405,66 @@ class ColabOneComfyWorkflowStore:
             data = raw
             stored_ext = ext
         with self.lock:
-            used = sum(
-                p.stat().st_size
-                for p in self.inputs_dir.iterdir()
-                if p.is_file() and not p.is_symlink()
-            )
+            used = 0
+            disk_files: list[tuple[Path, os.stat_result]] = []
+            for p in self.inputs_dir.iterdir():
+                try:
+                    if p.is_symlink() or not p.is_file():
+                        continue
+                    st = p.stat()
+                except OSError:
+                    continue
+                used += st.st_size
+                if not p.name.startswith("."):
+                    disk_files.append((p, st))
             if used + len(data) > MAX_TOTAL_INPUT_BYTES:
-                raise ValueError(
-                    "本次实例的输入素材已达 512 MB 上限，请复用已有素材或重新启动实例"
-                )
+                protected: set[str] = set()
+                provider = self.protected_inputs_provider
+                if callable(provider):
+                    try:
+                        raw_protected = provider() or ()
+                        protected = {
+                            str(item).strip()
+                            for item in raw_protected
+                            if isinstance(item, str) and item.strip()
+                        }
+                    except Exception:
+                        protected = {p.stem for p, _ in disk_files}
+                evictable: list[tuple[float, str, Path, str, int]] = []
+                for p, st in disk_files:
+                    ident = p.stem
+                    if ident in protected:
+                        continue
+                    idx_entry = self.inputs_index.get(ident)
+                    if isinstance(idx_entry, dict) and idx_entry.get("last_used") is not None:
+                        try:
+                            last_used = float(idx_entry["last_used"])
+                        except (TypeError, ValueError):
+                            last_used = float(st.st_mtime)
+                    else:
+                        last_used = float(st.st_mtime)
+                    evictable.append((last_used, p.name, p, ident, st.st_size))
+                evictable.sort(key=lambda item: (item[0], item[1]))
+                max_reclaimable = sum(item[4] for item in evictable)
+                if used - max_reclaimable + len(data) > MAX_TOTAL_INPUT_BYTES:
+                    raise ValueError(
+                        "本次实例的输入素材已达 512 MB 上限，请复用已有素材或重新启动实例"
+                    )
+                for _, _, evict_path, evict_id, evict_size in evictable:
+                    if used + len(data) <= MAX_TOTAL_INPUT_BYTES:
+                        break
+                    try:
+                        if evict_path.is_symlink():
+                            continue
+                        evict_path.unlink(missing_ok=True)
+                    except OSError:
+                        continue
+                    self.inputs_index.pop(evict_id, None)
+                    used = max(0, used - evict_size)
+                if used + len(data) > MAX_TOTAL_INPUT_BYTES:
+                    raise ValueError(
+                        "本次实例的输入素材已达 512 MB 上限，请复用已有素材或重新启动实例"
+                    )
             identity = uuid.uuid4().hex
             stored_name = f"{identity}.{stored_ext}"
             path = self.inputs_dir / stored_name
@@ -408,8 +484,36 @@ class ColabOneComfyWorkflowStore:
                 "filename": stored_name,
                 "path": path,
                 "size": len(data),
+                "last_used": time.time(),
             }
             return {"id": identity, "filename": stored_name, "size": len(data)}
+
+    @store_locked
+    def touch_inputs(self, identities) -> None:
+        if not identities:
+            return
+        now = time.time()
+        for identity in identities:
+            if not isinstance(identity, str) or not _ASSET_ID_RE.fullmatch(identity):
+                continue
+            entry = self.inputs_index.get(identity)
+            if isinstance(entry, dict):
+                entry["last_used"] = now
+                continue
+            for ext in sorted(ALLOWED_INPUT_EXTENSIONS):
+                candidate = self.inputs_dir / f"{identity}.{ext}"
+                try:
+                    if candidate.is_file() and not candidate.is_symlink():
+                        self.inputs_index[identity] = {
+                            "id": identity,
+                            "filename": candidate.name,
+                            "path": candidate,
+                            "size": candidate.stat().st_size,
+                            "last_used": now,
+                        }
+                        break
+                except OSError:
+                    continue
 
     @store_locked
     def input_file(self, identity: str) -> tuple[str, Path]:
@@ -423,6 +527,7 @@ class ColabOneComfyWorkflowStore:
                 and not path.is_symlink()
                 and path.parent == self.inputs_dir
             ):
+                entry["last_used"] = time.time()
                 return str(entry["filename"]), path
             self.inputs_index.pop(identity, None)
         for ext in sorted(ALLOWED_INPUT_EXTENSIONS):
@@ -433,6 +538,7 @@ class ColabOneComfyWorkflowStore:
                     "filename": candidate.name,
                     "path": candidate,
                     "size": candidate.stat().st_size,
+                    "last_used": time.time(),
                 }
                 return candidate.name, candidate
         raise ValueError("输入文件已失效，请重新上传")
@@ -2720,7 +2826,10 @@ class ColabOneComfyManager:
 
         hf_token = str(getattr(req, "hf_token", "") or "")
         try:
-            wf = self.store.get_workflow(req.workflow_id)
+            try:
+                wf = self.store.get_workflow(req.workflow_id)
+            except KeyError:
+                raise RuntimeError("工作流已被删除或不存在") from None
             resolved_inputs: list[tuple[str, str, Path]] = []
             for field_key, input_id in (req.inputs or {}).items():
                 fname, fpath = self.store.input_file(input_id)

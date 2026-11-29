@@ -885,6 +885,7 @@ def test_comfy_run_route_uploads_inputs_saves_output_and_snapshot_hides_canvas_t
             "comfyui_fashion_pose_studio",
             "comfyui_share_guard",
             "idle_release_modes",
+            "comfyui_workflow_queue",
         ]
         assert snap["runtime"]["comfyui"]["running"] is True
         assert any(w["id"] == "wf-e2e" for w in snap["workflows"])
@@ -1915,21 +1916,33 @@ def test_comfyui_native_pack_reset_save_output_7arg_log_fd_skip_auto_release_and
             f"Leaked fd(s) on non-regular log path: opened={opened_fds}, closed={closed_fds}"
         )
 
-    # 4. skip_auto_release isolates guest workflow runs from host-armed auto_release.
+    # 4. skip_auto_release isolates guest workflow runs from host-armed auto_release,
+    #    and blocks new guest runs once host has armed auto_release.
+    from server.runtime import ColabOneConflictError
+
     runtime.comfy.store.save_workflow(
         {"id": "wf-guest-iso", "name": "Guest Iso", "workflow": sample_api_workflow()}
     )
     monkeypatch.setattr(runtime.drive, "available", lambda: True)
     finalize_calls: list[str] = []
-    monkeypatch.setattr(
-        runtime,
-        "_finalize_comfyui_workflow_auto_release",
-        lambda t: finalize_calls.append(t.id),
-    )
+    export_calls: list[str] = []
+    orig_finalize_batch = runtime._finalize_workflow_batch_auto_release
+    orig_export_outputs = runtime._export_outputs_for_auto_release
 
-    armed = runtime.set_comfyui_auto_release(True)
-    assert armed["enabled"] is True
-    assert armed["state"] == "armed"
+    def _spy_finalize_batch(note_task, *args, **kwargs):
+        finalize_calls.append(note_task.id if note_task is not None else "")
+        return orig_finalize_batch(note_task, *args, **kwargs)
+
+    def _spy_export_outputs(task, *args, **kwargs):
+        export_calls.append(task.id if task is not None else "")
+        return orig_export_outputs(task, *args, **kwargs)
+
+    monkeypatch.setattr(
+        runtime, "_finalize_workflow_batch_auto_release", _spy_finalize_batch
+    )
+    monkeypatch.setattr(
+        runtime, "_export_outputs_for_auto_release", _spy_export_outputs
+    )
 
     gate = threading.Event()
     started_ev = threading.Event()
@@ -1950,14 +1963,24 @@ def test_comfyui_native_pack_reset_save_output_7arg_log_fd_skip_auto_release_and
     )
     assert started_ev.wait(timeout=3.0)
 
-    # Host re-arming auto_release while a guest skip_auto_release task runs must NOT bind to guest task.
+    # Host arming auto_release while a guest skip_auto_release task runs must NOT bind to guest task.
     rearmed = runtime.set_comfyui_auto_release(True)
+    assert rearmed["enabled"] is True
+    assert rearmed["state"] == "armed"
     assert rearmed["task_id"] == ""
+
+    # While host auto_release is armed, new guest submissions are blocked from enqueuing.
+    with pytest.raises(ColabOneConflictError, match="自动释放"):
+        runtime.run_comfyui_workflow(
+            WorkflowRunRequest(workflow_id="wf-guest-iso", skip_auto_release=True)
+        )
+
     gate.set()
 
     done_guest = wait_task(runtime, snap_guest)
     assert done_guest.state == "completed", done_guest.error
     assert finalize_calls == []
+    assert export_calls == []
     ar_after = runtime.workflow_auto_release_status()
     assert ar_after["enabled"] is True
     assert ar_after["state"] == "armed"
@@ -1965,20 +1988,31 @@ def test_comfyui_native_pack_reset_save_output_7arg_log_fd_skip_auto_release_and
     assert runtime._pending_workflow_auto_release is False
     assert runtime.quiescing is False
 
-    # A failing guest run with skip_auto_release=True must also leave host's armed auto_release intact.
-    monkeypatch.setattr(
-        runtime.comfy,
-        "run_workflow",
-        lambda task, req: (_ for _ in ()).throw(RuntimeError("guest fail")),
-    )
+    # A failing guest run that started before host arms auto_release must also leave host's armed auto_release intact.
+    runtime.set_comfyui_auto_release(False)
+    fail_gate = threading.Event()
+    fail_started = threading.Event()
+
+    def _guest_fail_wf(task, req):
+        fail_started.set()
+        fail_gate.wait(timeout=3.0)
+        raise RuntimeError("guest fail")
+
+    monkeypatch.setattr(runtime.comfy, "run_workflow", _guest_fail_wf)
     snap_fail = runtime.run_comfyui_workflow(
         WorkflowRunRequest(workflow_id="wf-guest-iso", skip_auto_release=True)
     )
+    assert fail_started.wait(timeout=3.0)
+    runtime.set_comfyui_auto_release(True)
+    fail_gate.set()
     done_fail = wait_task(runtime, snap_fail)
     assert done_fail.state == "failed"
+    assert finalize_calls == []
+    assert export_calls == []
     ar_after_fail = runtime.workflow_auto_release_status()
     assert ar_after_fail["enabled"] is True
     assert ar_after_fail["state"] == "armed"
+    runtime.set_comfyui_auto_release(False)
 
     # 5. TTS preview persists and emits explicit has_ref_audio & has_emotion_ref boolean flags.
     def _write_short_wav(path: Path, sr: int = 24000) -> None:

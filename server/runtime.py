@@ -214,25 +214,317 @@ class ColabOneCancelledError(RuntimeError):
     pass
 
 
+COLABONE_WORKFLOW_QUEUE_MAX_PENDING = 10
+_WORKFLOW_TASK_ID_RE = re.compile(r"^[a-f0-9]{32}$")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+_FASHION_MODEL_INPUT_KEYS = frozenset(
+    {
+        "1.image",
+        "pipeline.model_photo_2",
+        "pipeline.model_photo_3",
+        "pipeline.model_photo_4",
+        "pipeline.model_photo_5",
+        "pipeline.model_photo_6",
+        "pipeline.model_extra_photo_1",
+        "pipeline.model_extra_photo_2",
+    }
+)
+_FASHION_GARMENT_INPUT_KEYS = frozenset(
+    {
+        "2.image",
+        "pipeline.garment_photo_2",
+        "pipeline.garment_photo_3",
+        "pipeline.garment_photo_4",
+        "pipeline.garment_photo_5",
+        "pipeline.garment_photo_6",
+        "pipeline.garment_detail_photo",
+        "pipeline.garment_back_photo",
+    }
+)
+_FASHION_SHOT_PACK_COUNTS = {
+    "hero_1": 1,
+    "core_4": 4,
+    "kids_4": 4,
+    "full_6": 6,
+}
+_SUMMARY_NON_PROMPT_KEYS = frozenset(
+    {
+        "model",
+        "model_name",
+        "precision",
+        "quantization",
+        "device",
+        "load_device",
+        "base_precision",
+        "attention_mode",
+        "sampler_name",
+        "scheduler",
+        "filename_prefix",
+    }
+)
+
+
+def _clean_single_line(text: str) -> str:
+    no_ctrl = _CONTROL_CHARS_RE.sub(" ", str(text or ""))
+    return re.sub(r"\s+", " ", no_ctrl).strip()
+
+
+def _trim_single_line(text: str, max_chars: int) -> str:
+    cleaned = _clean_single_line(text)
+    if not cleaned:
+        return ""
+    if len(cleaned) > max_chars:
+        return cleaned[:max_chars].rstrip() + "…"
+    return cleaned
+
+
+def _count_fashion_poses(overrides: dict, inputs: dict) -> int:
+    raw_pose_shots = overrides.get("pipeline.pose_shots")
+    if raw_pose_shots:
+        try:
+            from server.fashion_tryon import plan_colabone_fashion_shots
+
+            dummy_inputs = {
+                str(k): (str(v), Path(str(v)))
+                for k, v in (inputs or {}).items()
+                if isinstance(k, str) and isinstance(v, str) and v.strip()
+            }
+            shots = plan_colabone_fashion_shots(overrides, dummy_inputs)
+            if shots:
+                return len(shots)
+        except Exception:
+            parsed = raw_pose_shots
+            if isinstance(parsed, str):
+                try:
+                    parsed = json.loads(parsed.strip())
+                except Exception:
+                    parsed = None
+            if isinstance(parsed, list):
+                valid = [item for item in parsed[:12] if isinstance(item, dict)]
+                if valid:
+                    return len(valid)
+
+    for custom_key in ("pipeline.custom_pose_prompts", "pipeline.custom_poses"):
+        raw_custom = overrides.get(custom_key)
+        if isinstance(raw_custom, str) and raw_custom.strip():
+            lines = [ln.strip() for ln in raw_custom.splitlines() if ln.strip()]
+            if lines:
+                return min(12, len(lines))
+        elif isinstance(raw_custom, list):
+            items = [str(x).strip() for x in raw_custom if str(x).strip()]
+            if items:
+                return min(12, len(items))
+
+    pack = str(
+        overrides.get("pipeline.shot_pack")
+        or overrides.get("pipeline.pose_preset")
+        or "full_6"
+    ).strip().lower()
+    if pack in _FASHION_SHOT_PACK_COUNTS:
+        return _FASHION_SHOT_PACK_COUNTS[pack]
+    if pack == "custom":
+        count = 0
+        for idx in range(1, 7):
+            val = overrides.get(f"pipeline.pose_{idx}_enabled", True)
+            if isinstance(val, str):
+                enabled = val.strip().lower() not in ("false", "0", "no", "off")
+            else:
+                enabled = bool(val)
+            if enabled:
+                count += 1
+        return count
+    return 6
+
+
+def _build_workflow_task_summary(
+    wf: dict | WorkflowTemplate | None, req: WorkflowRunRequest
+) -> str:
+    wf_dict = (
+        wf.model_dump()
+        if hasattr(wf, "model_dump")
+        else (wf if isinstance(wf, dict) else {})
+    )
+    pipeline = wf_dict.get("pipeline")
+    if hasattr(pipeline, "model_dump"):
+        pipeline = pipeline.model_dump()
+    pipeline_kind = (
+        str(pipeline.get("kind") or "").strip().lower()
+        if isinstance(pipeline, dict)
+        else ""
+    )
+    overrides = dict(getattr(req, "overrides", None) or {})
+    inputs = dict(getattr(req, "inputs", None) or {})
+    token_secret = str(getattr(req, "hf_token", "") or "")
+
+    summary = ""
+    if pipeline_kind == "fashion_tryon":
+        garment_count = sum(
+            1
+            for k, v in inputs.items()
+            if k in _FASHION_GARMENT_INPUT_KEYS and isinstance(v, str) and v.strip()
+        )
+        model_count = sum(
+            1
+            for k, v in inputs.items()
+            if k in _FASHION_MODEL_INPUT_KEYS and isinstance(v, str) and v.strip()
+        )
+        pose_count = _count_fashion_poses(overrides, inputs)
+        parts: list[str] = []
+        if garment_count > 0:
+            parts.append(f"服装 {garment_count} 张")
+        if model_count > 0:
+            parts.append(f"模特 {model_count} 张")
+        if pose_count > 0:
+            parts.append(f"{pose_count} 姿势")
+        summary = " · ".join(parts)
+    elif pipeline_kind == "digital_human":
+        audio_source = str(overrides.get("pipeline.audio_source") or "").strip().lower()
+        if audio_source == "audio":
+            summary = "上传音频"
+        else:
+            raw_script = _scrub_secret_text(
+                str(overrides.get("pipeline.script_text") or ""), token_secret
+            )
+            script_snippet = _trim_single_line(raw_script, 24)
+            if script_snippet:
+                summary = script_snippet
+            elif isinstance(inputs.get("2.audio"), str) and inputs["2.audio"].strip():
+                summary = "上传音频"
+            elif inputs:
+                summary = f"已选 {len(inputs)} 个素材"
+    else:
+        raw_fields = wf_dict.get("fields") or []
+        if not raw_fields and isinstance(wf_dict.get("workflow"), dict):
+            try:
+                raw_fields = [
+                    f.model_dump() for f in extract_workflow_fields(wf_dict["workflow"])
+                ]
+            except Exception:
+                raw_fields = []
+        norm_fields = [
+            (f.model_dump() if hasattr(f, "model_dump") else dict(f))
+            for f in raw_fields
+            if isinstance(f, dict) or hasattr(f, "model_dump")
+        ]
+
+        def _is_negative_field(key: str, input_name: str, label: str) -> bool:
+            low_k = key.lower()
+            low_n = input_name.lower()
+            low_l = label.lower()
+            return (
+                "negative" in low_k
+                or "negative" in low_n
+                or "negative" in low_l
+                or "反向" in label
+                or "负向" in label
+            )
+
+        matched_text = ""
+        preferred_candidates: list[str] = []
+        fallback_candidates: list[str] = []
+        for fld in norm_fields:
+            fkey = str(fld.get("key") or "").strip()
+            ftype = str(fld.get("field_type") or "").strip().lower()
+            fname = str(fld.get("input_name") or "").strip()
+            flabel = str(fld.get("label") or "").strip()
+            if ftype not in ("textarea", "text") or not fkey:
+                continue
+            if _is_negative_field(fkey, fname, flabel):
+                continue
+            raw_val = overrides.get(fkey)
+            if not isinstance(raw_val, str):
+                continue
+            if not _clean_single_line(raw_val):
+                continue
+            scrubbed_val = _clean_single_line(_scrub_secret_text(raw_val, token_secret))
+            if not scrubbed_val:
+                continue
+            fname_l = fname.lower()
+            if ftype == "textarea" or any(
+                tok in fname_l for tok in ("positive", "prompt", "text")
+            ):
+                preferred_candidates.append(scrubbed_val)
+            else:
+                fallback_candidates.append(scrubbed_val)
+
+        if preferred_candidates:
+            matched_text = preferred_candidates[0]
+        elif fallback_candidates:
+            matched_text = fallback_candidates[0]
+        else:
+            for k, val in overrides.items():
+                if not isinstance(val, str):
+                    continue
+                input_name = k.split(".", 1)[1] if "." in k else k
+                if _is_negative_field(k, input_name, ""):
+                    continue
+                if input_name.lower() in _SUMMARY_NON_PROMPT_KEYS:
+                    continue
+                if not _clean_single_line(val):
+                    continue
+                scrubbed_val = _clean_single_line(_scrub_secret_text(val, token_secret))
+                if scrubbed_val:
+                    matched_text = scrubbed_val
+                    break
+
+        if matched_text:
+            summary = _trim_single_line(matched_text, 28)
+        elif inputs:
+            summary = f"已选 {len(inputs)} 个素材"
+
+    if not summary:
+        return ""
+    scrubbed = _scrub_secret_text(summary, token_secret)
+    scrubbed = _clean_single_line(scrubbed)
+    if len(scrubbed) > 120:
+        scrubbed = scrubbed[:119].rstrip() + "…"
+    return scrubbed
+
+
 class ColabOneTask:
-    def __init__(self, kind, model_id=""):
+    def __init__(
+        self,
+        kind,
+        model_id="",
+        initial_state="running",
+        workflow_name="",
+        summary="",
+        guest_share=False,
+    ):
         self.id = uuid.uuid4().hex
         self.kind, self.model_id = kind, model_id
-        self.state, self.progress, self.error = "running", 0, ""
+        self.state, self.progress, self.error = initial_state, 0, ""
         self.message = ""
+        self.workflow_name = str(workflow_name or "")
+        self.summary = str(summary or "")
+        self.guest_share = bool(guest_share)
         self.cancel = threading.Event()
         self.cancel_hook = None
         self.events = []
         self.lock = threading.RLock()
         self.created_at = time.time()
         self._started_monotonic = time.monotonic()
+        self.started_at: float | None = (
+            self.created_at if initial_state == "running" else None
+        )
+        self._run_started_monotonic: float | None = (
+            self._started_monotonic if initial_state == "running" else None
+        )
         self.finished_at: float | None = None
         self.elapsed_seconds: float | None = None
         self.transfer = None
         self.logs = []
         self.log_seq = 0
         self.outputs = []
-        self.skip_auto_release = False
+        self.skip_auto_release = bool(guest_share)
+
+    def mark_running(self) -> None:
+        with self.lock:
+            self.state = "running"
+            self.started_at = time.time()
+            self._run_started_monotonic = time.monotonic()
+            self.elapsed_seconds = None
 
     def note(self, message, level="info"):
         with self.lock:
@@ -287,7 +579,36 @@ class ColabOneTask:
         if self.cancel.is_set():
             raise ColabOneCancelledError("操作已取消")
 
-    def snapshot(self):
+    def _done_payload_locked(self, transfer_snap=None) -> dict:
+        payload = {
+            k: getattr(self, k)
+            for k in (
+                "id",
+                "kind",
+                "model_id",
+                "state",
+                "progress",
+                "error",
+                "message",
+                "created_at",
+                "finished_at",
+                "elapsed_seconds",
+            )
+        }
+        if self.started_at is not None:
+            payload["started_at"] = self.started_at
+        if self.workflow_name:
+            payload["workflow_name"] = self.workflow_name
+        if self.summary:
+            payload["summary"] = self.summary
+        if self.guest_share:
+            payload["guest_share"] = True
+        payload["logs"] = list(self.logs)
+        if transfer_snap is not None:
+            payload["download"] = transfer_snap
+        return payload
+
+    def snapshot(self, queue_position: int = 0):
         with self.lock:
             value = {
                 k: getattr(self, k)
@@ -302,13 +623,31 @@ class ColabOneTask:
                     "created_at",
                 )
             }
-            value["elapsed_seconds"] = (
-                self.elapsed_seconds
-                if self.elapsed_seconds is not None
-                else round(max(0.0, time.monotonic() - self._started_monotonic), 3)
-            )
+            if self.state == "queued":
+                value["elapsed_seconds"] = 0.0
+            else:
+                base_mono = (
+                    self._run_started_monotonic
+                    if self._run_started_monotonic is not None
+                    else self._started_monotonic
+                )
+                value["elapsed_seconds"] = (
+                    self.elapsed_seconds
+                    if self.elapsed_seconds is not None
+                    else round(max(0.0, time.monotonic() - base_mono), 3)
+                )
+            if self.started_at is not None:
+                value["started_at"] = self.started_at
             if self.finished_at is not None:
                 value["finished_at"] = self.finished_at
+            if self.workflow_name:
+                value["workflow_name"] = self.workflow_name
+            if self.summary:
+                value["summary"] = self.summary
+            if self.state == "queued" and queue_position > 0:
+                value["queue_position"] = int(queue_position)
+            if self.guest_share:
+                value["guest_share"] = True
             value["logs"] = list(self.logs)
             transfer = self.transfer
         if transfer:
@@ -342,6 +681,11 @@ class ColabOneRuntime:
         }
         self._pending_workflow_auto_release = False
         self._workflow_auto_release_grace_seconds = 3.0
+        self._workflow_queue: list[dict[str, object]] = []
+        self._workflow_worker_active = False
+        self._comfy_stopping = False
+        self._active_workflow_task_id = ""
+        self._active_workflow_input_ids: set[str] = set()
         self._unassign_lock = threading.Lock()
         self._unassigned = False
         self._live_starting = False
@@ -404,6 +748,8 @@ class ColabOneRuntime:
 
         self.public_api = ColabOnePublicGateway(self)
         self.comfy = ColabOneComfyManager(self)
+        self.comfy.store.protected_inputs_provider = self._protected_workflow_input_ids
+        self.comfy.store.protected_workflows_provider = self._protected_workflow_ids
         self.live = ColabOneLiveStudioManager(self.root, self.catalog, runtime=self)
         if (root / "models.json").exists():
             try:
@@ -487,6 +833,51 @@ class ColabOneRuntime:
             except Exception:
                 pass
 
+    def _protected_workflow_input_ids(self) -> set[str]:
+        with self.lock:
+            protected: set[str] = set(self._active_workflow_input_ids)
+            for item in self._workflow_queue:
+                for ident in item.get("input_ids") or ():
+                    if isinstance(ident, str) and ident:
+                        protected.add(ident)
+            return protected
+
+    def _protected_workflow_ids(self) -> set[str]:
+        with self.lock:
+            protected: set[str] = set()
+            for item in self._workflow_queue:
+                if not isinstance(item, dict):
+                    continue
+                req = item.get("req")
+                wf_id = getattr(req, "workflow_id", "") if req is not None else ""
+                if isinstance(wf_id, str) and wf_id.strip():
+                    protected.add(wf_id.strip())
+                task = item.get("task")
+                if (
+                    task is not None
+                    and isinstance(task.model_id, str)
+                    and task.model_id.strip()
+                ):
+                    protected.add(task.model_id.strip())
+            active_tid = self._active_workflow_task_id
+            if active_tid:
+                active_task = self.tasks.get(active_tid)
+                if (
+                    active_task is not None
+                    and isinstance(active_task.model_id, str)
+                    and active_task.model_id.strip()
+                ):
+                    protected.add(active_task.model_id.strip())
+            for existing in self.tasks.values():
+                if existing.kind != "comfyui_run":
+                    continue
+                with existing.lock:
+                    st = existing.state
+                    mid = existing.model_id
+                if st in ("running", "queued") and isinstance(mid, str) and mid.strip():
+                    protected.add(mid.strip())
+            return protected
+
     def busy(
         self,
         *,
@@ -499,12 +890,24 @@ class ColabOneRuntime:
         with self.lock:
             if self._live_starting and not _ignore_live_starting:
                 return True
+            if any(
+                _ignore_task_id is None
+                or (
+                    isinstance(item, dict)
+                    and item.get("task") is not None
+                    and item["task"].id != _ignore_task_id
+                )
+                for item in self._workflow_queue
+            ):
+                return True
             tasks = list(self.tasks.values())
-        if any(
-            t.state == "running" and (_ignore_task_id is None or t.id != _ignore_task_id)
-            for t in tasks
-        ):
-            return True
+        for t in tasks:
+            if _ignore_task_id is not None and t.id == _ignore_task_id:
+                continue
+            with t.lock:
+                st = t.state
+            if st in ("running", "queued"):
+                return True
         if self.comfy.is_running():
             try:
                 if _use_cached_queue or already_locked:
@@ -612,14 +1015,10 @@ class ColabOneRuntime:
             loaded = self.loaded
             active_options = self.active_options.copy()
             location = copy.deepcopy(self.location)
-            quiescing = self.quiescing
             idle_minutes = self.idle_minutes
             release_mode = getattr(self, "release_mode", "idle")
             deadline = self.deadline
-            dirty_count = len(self._dirty_seq)
-            tasks = list(self.tasks.values())
         comfy_status = dict(self.comfy.status())
-        comfy_status["auto_release"] = self.workflow_auto_release_status()
         comfy_running = bool(comfy_status.get("running"))
         live_status = dict(self.live.status())
         live_running = bool(live_status.get("running"))
@@ -633,7 +1032,6 @@ class ColabOneRuntime:
             active_engine = "comfyui"
         else:
             active_engine = None
-        idle = self.idle_status(_use_cached_queue=True)
         cached = self.telemetry.latest(max_age=2.5) if telemetry_alive else None
         if cached is not None:
             resources = cached
@@ -641,6 +1039,24 @@ class ColabOneRuntime:
         else:
             gpu = self.gpu_info()
             resources = self.telemetry.sample(self.root, gpu_override=gpu)
+        with self.lock:
+            quiescing = self.quiescing
+            dirty_count = len(self._dirty_seq)
+            auto_release_snap = copy.deepcopy(self._workflow_auto_release)
+            queue_positions = {
+                item["task"].id: idx
+                for idx, item in enumerate(self._workflow_queue, 1)
+                if isinstance(item, dict) and item.get("task") is not None
+            }
+            workflow_queue_pending = len(self._workflow_queue)
+            task_snapshots = [
+                t.snapshot(queue_position=queue_positions.get(t.id, 0))
+                for t in self.tasks.values()
+            ]
+        comfy_status["auto_release"] = auto_release_snap
+        comfy_status["workflow_queue_limit"] = COLABONE_WORKFLOW_QUEUE_MAX_PENDING
+        comfy_status["workflow_queue_pending"] = workflow_queue_pending
+        idle = self.idle_status(_use_cached_queue=True)
         return {
             "protocol": 7,
             "service_revision": self.service_revision,
@@ -659,6 +1075,7 @@ class ColabOneRuntime:
                 "comfyui_fashion_pose_studio",
                 "comfyui_share_guard",
                 "idle_release_modes",
+                "comfyui_workflow_queue",
             ],
             "comfyui": comfy_status,
             "live_studio": live_status,
@@ -675,7 +1092,7 @@ class ColabOneRuntime:
             "idle_remaining": idle["remaining_seconds"],
             "idle_minutes": idle_minutes,
             "release_mode": release_mode,
-            "tasks": [t.snapshot() for t in tasks],
+            "tasks": task_snapshots,
             "drive": self.drive.status(dirty_count),
             "deadline": deadline,
         }
@@ -810,7 +1227,7 @@ class ColabOneRuntime:
             finished_ids = [
                 tid
                 for tid, existing in self.tasks.items()
-                if existing.state != "running"
+                if existing.state not in ("running", "queued")
             ]
             while len(finished_ids) >= 50:
                 self.tasks.pop(finished_ids.pop(0), None)
@@ -856,8 +1273,13 @@ class ColabOneRuntime:
                     if final_progress is not None:
                         t.progress = final_progress
                     t.finished_at = time.time()
+                    base_mono = (
+                        t._run_started_monotonic
+                        if t._run_started_monotonic is not None
+                        else t._started_monotonic
+                    )
                     t.elapsed_seconds = round(
-                        max(0.0, time.monotonic() - t._started_monotonic), 3
+                        max(0.0, time.monotonic() - base_mono), 3
                     )
                     t.state = final_state
                     if transfer is not None:
@@ -868,73 +1290,113 @@ class ColabOneRuntime:
                                 "failed": "下载失败：" + t.error,
                             }.get(t.state, t.state)
                         )
-                    done_payload = {
-                        k: getattr(t, k)
-                        for k in (
-                            "id",
-                            "kind",
-                            "model_id",
-                            "state",
-                            "progress",
-                            "error",
-                            "message",
-                            "created_at",
-                            "finished_at",
-                            "elapsed_seconds",
-                        )
-                    }
-                    done_payload["logs"] = list(t.logs)
-                    if transfer_snap is not None:
-                        done_payload["download"] = transfer_snap
+                    done_payload = t._done_payload_locked(transfer_snap)
                     t.emit("done", done_payload)
-                should_trigger_auto_release = False
-                if kind == "comfyui_run" and not getattr(t, "skip_auto_release", False):
-                    if final_state == "completed":
-                        with self.lock:
-                            should_trigger_auto_release = bool(
+                if (
+                    kind == "comfyui_run"
+                    and final_state != "completed"
+                    and not getattr(t, "skip_auto_release", False)
+                ):
+                    with self.lock:
+                        bound_tid = self._workflow_auto_release.get("task_id")
+                        if bound_tid == t.id or (
+                            bound_tid == ""
+                            and (
                                 self._pending_workflow_auto_release
-                                and self._workflow_auto_release.get("enabled")
-                                and self._workflow_auto_release.get("task_id") in ("", t.id)
+                                or self._workflow_auto_release.get("enabled")
                             )
-                    else:
-                        with self.lock:
-                            bound_tid = self._workflow_auto_release.get("task_id")
-                            if bound_tid == t.id or (
-                                bound_tid == ""
-                                and (
-                                    self._pending_workflow_auto_release
-                                    or self._workflow_auto_release.get("enabled")
-                                )
+                        ):
+                            cur_ar_state = str(
+                                self._workflow_auto_release.get("state") or ""
+                            )
+                            if (
+                                self._pending_workflow_auto_release
+                                or self._workflow_auto_release.get("enabled")
+                                or cur_ar_state in ("armed", "syncing", "releasing")
                             ):
-                                cur_ar_state = str(
-                                    self._workflow_auto_release.get("state") or ""
+                                self._pending_workflow_auto_release = False
+                                self._workflow_auto_release["enabled"] = False
+                                self._workflow_auto_release["state"] = "skipped"
+                                self._workflow_auto_release["error"] = ""
+                                self._workflow_auto_release["message"] = (
+                                    "工作流已取消，已保留当前实例"
+                                    if final_state == "cancelled"
+                                    else "工作流未成功完成，已保留当前实例"
                                 )
-                                if (
-                                    self._pending_workflow_auto_release
-                                    or self._workflow_auto_release.get("enabled")
-                                    or cur_ar_state in ("armed", "syncing", "releasing")
-                                ):
-                                    self._pending_workflow_auto_release = False
-                                    self._workflow_auto_release["enabled"] = False
-                                    self._workflow_auto_release["state"] = "skipped"
-                                    self._workflow_auto_release["error"] = ""
-                                    self._workflow_auto_release["message"] = (
-                                        "工作流已取消，已保留当前实例"
-                                        if final_state == "cancelled"
-                                        else "工作流未成功完成，已保留当前实例"
-                                    )
-                                    self._workflow_auto_release["updated_at"] = (
-                                        time.time()
-                                    )
-                if should_trigger_auto_release:
-                    threading.Thread(
-                        target=self._execute_pending_workflow_auto_release,
-                        args=(t.id,),
-                        daemon=True,
-                    ).start()
+                                self._workflow_auto_release["updated_at"] = time.time()
 
         threading.Thread(target=run, daemon=True).start()
         return t.snapshot()
+
+    def cancel_task(self, task_id: str) -> dict:
+        with self.lock:
+            task = self.tasks.get(task_id)
+            if task is None:
+                raise KeyError(task_id)
+            with task.lock:
+                if task.state == "queued":
+                    self._workflow_queue = [
+                        item
+                        for item in self._workflow_queue
+                        if not (isinstance(item, dict) and item.get("task") is task)
+                    ]
+                    task.cancel.set()
+                    task.state = "cancelled"
+                    task.finished_at = time.time()
+                    task.elapsed_seconds = 0.0
+                    task.message = "已移出等待队列"
+                    done_payload = task._done_payload_locked()
+                    task.emit("done", done_payload)
+                    return task.snapshot()
+        task.request_cancel()
+        return task.snapshot()
+
+    def _cancel_workflow_queue_locked(
+        self, target_ids: set[str] | None = None
+    ) -> list[str]:
+        cancelled_ids: list[str] = []
+        now = time.time()
+        remaining: list[dict[str, object]] = []
+        for item in self._workflow_queue:
+            task = item.get("task") if isinstance(item, dict) else None
+            if task is None:
+                continue
+            if target_ids is not None and task.id not in target_ids:
+                remaining.append(item)
+                continue
+            with task.lock:
+                if task.state != "queued":
+                    continue
+                task.cancel.set()
+                task.state = "cancelled"
+                task.finished_at = now
+                task.elapsed_seconds = 0.0
+                task.message = "已移出等待队列"
+                done_payload = task._done_payload_locked()
+                task.emit("done", done_payload)
+                cancelled_ids.append(task.id)
+        self._workflow_queue = remaining
+        return cancelled_ids
+
+    def clear_comfyui_workflow_queue(
+        self, task_ids: list[str] | None = None
+    ) -> dict:
+        target_ids: set[str] | None = None
+        if task_ids is not None:
+            if not isinstance(task_ids, (list, tuple)):
+                raise ValueError("任务编号列表格式不合法")
+            if len(task_ids) > 32:
+                raise ValueError("单次最多移出 32 个排队任务")
+            target_ids = set()
+            for raw_id in task_ids:
+                if not isinstance(raw_id, str) or not _WORKFLOW_TASK_ID_RE.fullmatch(
+                    raw_id
+                ):
+                    raise ValueError("任务编号格式不合法")
+                target_ids.add(raw_id)
+        with self.lock:
+            cancelled_ids = self._cancel_workflow_queue_locked(target_ids=target_ids)
+        return {"ok": True, "cancelled_ids": cancelled_ids}
 
     def download(self, model_id, token="", threads=16, load=False, options=None):
         if threads not in (16, 32):
@@ -2334,48 +2796,56 @@ class ColabOneRuntime:
             t_lock = getattr(task, "lock", None)
             if t_lock is not None:
                 with t_lock:
-                    return task.state == "running"
-            return task.state == "running"
+                    return task.state in ("running", "queued")
+            return task.state in ("running", "queued")
 
         with self._comfy_lifecycle_lock:
-            if self.live.is_running():
-                self._stop_comfy_process_locked()
-                with self.lock:
-                    self.last_active = time.time()
-                return
             with self.lock:
-                comfy_tasks = [
-                    t
-                    for t in self.tasks.values()
-                    if _is_task_running(t)
-                    and t.kind
-                    in (
-                        "comfyui_start",
-                        "comfyui_run",
-                        "comfyui_tts_preview",
-                        "live_build_pack",
-                    )
-                ]
-            for t in comfy_tasks:
-                try:
-                    t.request_cancel()
-                except Exception:
-                    pass
-            self.comfy.stop_server()
-            deadline = time.monotonic() + 10
-            while any(_is_task_running(t) for t in comfy_tasks):
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.05)
-            if comfy_tasks and self.comfy.is_running():
+                prev_comfy_stopping = self._comfy_stopping
+                self._comfy_stopping = True
+            try:
+                self.clear_comfyui_workflow_queue()
                 if self.live.is_running():
                     self._stop_comfy_process_locked()
-                else:
-                    self.comfy.stop_server()
-            if any(_is_task_running(t) for t in comfy_tasks):
-                raise ColabOneConflictError("ComfyUI 任务仍在停止，请稍后重试")
-            with self.lock:
-                self.last_active = time.time()
+                    with self.lock:
+                        self.last_active = time.time()
+                    return
+                with self.lock:
+                    comfy_tasks = [
+                        t
+                        for t in self.tasks.values()
+                        if _is_task_running(t)
+                        and t.kind
+                        in (
+                            "comfyui_start",
+                            "comfyui_run",
+                            "comfyui_tts_preview",
+                            "live_build_pack",
+                        )
+                    ]
+                for t in comfy_tasks:
+                    try:
+                        t.request_cancel()
+                    except Exception:
+                        pass
+                self.comfy.stop_server()
+                deadline = time.monotonic() + 10
+                while any(_is_task_running(t) for t in comfy_tasks):
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
+                if comfy_tasks and self.comfy.is_running():
+                    if self.live.is_running():
+                        self._stop_comfy_process_locked()
+                    else:
+                        self.comfy.stop_server()
+                if any(_is_task_running(t) for t in comfy_tasks):
+                    raise ColabOneConflictError("ComfyUI 任务仍在停止，请稍后重试")
+                with self.lock:
+                    self.last_active = time.time()
+            finally:
+                with self.lock:
+                    self._comfy_stopping = prev_comfy_stopping
 
     def free_comfyui(self):
         with self._comfy_lifecycle_lock:
@@ -2438,19 +2908,48 @@ class ColabOneRuntime:
                 self._workflow_auto_release["enabled"] = False
                 self._pending_workflow_auto_release = False
                 if cur_state == "releasing":
+                    has_exported = bool(self._workflow_auto_release.get("exported"))
                     self._workflow_auto_release["state"] = "idle"
                     self._workflow_auto_release["task_id"] = ""
                     self._workflow_auto_release["error"] = ""
                     self._workflow_auto_release["message"] = (
                         "输出作品已同步至 Google 云盘，已按设置取消自动释放"
+                        if has_exported
+                        else "已按设置取消自动释放，当前实例已保留"
                     )
-                elif cur_state != "syncing":
+                elif cur_state != "syncing" or not self._workflow_worker_active:
                     self._workflow_auto_release["state"] = "idle"
                     self._workflow_auto_release["task_id"] = ""
                     self._workflow_auto_release["error"] = ""
-                    self._workflow_auto_release["message"] = ""
+                    self._workflow_auto_release["message"] = (
+                        "已按设置取消自动释放，当前实例已保留"
+                        if cur_state == "syncing"
+                        else ""
+                    )
                 self._workflow_auto_release["updated_at"] = time.time()
             return copy.deepcopy(self._workflow_auto_release)
+
+    def _clear_disarmed_syncing_locked(self) -> None:
+        if (
+            not self._workflow_auto_release.get("enabled")
+            and str(self._workflow_auto_release.get("state") or "") == "syncing"
+        ):
+            self._pending_workflow_auto_release = False
+            self._workflow_auto_release["state"] = "idle"
+            self._workflow_auto_release["task_id"] = ""
+            self._workflow_auto_release["error"] = ""
+            self._workflow_auto_release["message"] = (
+                "已按设置取消自动释放，当前实例已保留"
+            )
+            self._workflow_auto_release["updated_at"] = time.time()
+
+    def _is_batch_export_aborted(self, cancel_task=None) -> bool:
+        if cancel_task is not None and cancel_task.cancel.is_set():
+            return True
+        if self.stopping.is_set():
+            return True
+        with self.lock:
+            return bool(self.quiescing or self._comfy_stopping)
 
     def _abort_workflow_auto_release(
         self,
@@ -2472,44 +2971,148 @@ class ColabOneRuntime:
         if note_text and task is not None:
             task.note(note_text, note_level)
 
-    def _finalize_comfyui_workflow_auto_release(self, task) -> None:
+    def _is_host_auto_release_active_locked(self) -> bool:
+        return bool(
+            self._workflow_auto_release.get("enabled")
+            or self._pending_workflow_auto_release
+            or str(self._workflow_auto_release.get("state") or "")
+            in ("armed", "syncing", "releasing")
+        )
+
+    def _has_non_workflow_blocker_locked(self) -> bool:
+        if self._live_starting:
+            return True
+        for existing in self.tasks.values():
+            with existing.lock:
+                st = existing.state
+                kind = existing.kind
+            if st in ("running", "queued") and kind != "comfyui_run":
+                return True
+        return False
+
+    def _has_canvas_queue_busy_locked(self) -> bool:
+        if self._workflow_worker_active:
+            return False
+        for existing in self.tasks.values():
+            with existing.lock:
+                if existing.kind == "comfyui_run" and existing.state == "running":
+                    return True
+        if self.comfy.is_running():
+            try:
+                cached_fn = getattr(self.comfy, "queue_counts_cached", None)
+                counts = (
+                    cached_fn()
+                    if callable(cached_fn)
+                    else self.comfy.queue_counts()
+                )
+                if sum(counts) > 0:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _lookup_comfy_workflow(self, workflow_id: str) -> dict:
+        if hasattr(self.comfy.store, "get_workflow"):
+            wf = self.comfy.store.get_workflow(workflow_id)
+            if wf is None:
+                raise KeyError("工作流不存在")
+            return wf
+        for item in self.comfy.store.list_workflows():
+            if isinstance(item, dict) and item.get("id") == workflow_id:
+                return item
+        raise KeyError("工作流不存在")
+
+    def _evict_finished_tasks_locked(self) -> None:
+        finished_ids = [
+            tid
+            for tid, existing in self.tasks.items()
+            if existing.state not in ("running", "queued")
+        ]
+        while len(finished_ids) >= 50:
+            self.tasks.pop(finished_ids.pop(0), None)
+
+    def _finalize_task_locked(
+        self,
+        task: ColabOneTask,
+        *,
+        final_state: str,
+        final_progress: float | None = None,
+        final_error: str = "",
+    ) -> None:
+        self.last_active = time.time()
+        with task.lock:
+            if final_error:
+                task.error = final_error
+            if final_progress is not None:
+                task.progress = final_progress
+            task.finished_at = time.time()
+            base_mono = (
+                task._run_started_monotonic
+                if task._run_started_monotonic is not None
+                else task._started_monotonic
+            )
+            task.elapsed_seconds = round(max(0.0, time.monotonic() - base_mono), 3)
+            task.state = final_state
+            done_payload = task._done_payload_locked()
+            task.emit("done", done_payload)
+
+    def _export_outputs_for_auto_release(
+        self,
+        task,
+        outputs: list[dict],
+        exported_output_ids: set[str],
+        exported_records: list[dict],
+        *,
+        cancel_task=None,
+        update_task_status: bool = True,
+    ) -> str:
+        pending = [
+            dict(o)
+            for o in outputs
+            if isinstance(o, dict)
+            and str(o.get("id") or "")
+            and str(o.get("id") or "") not in exported_output_ids
+        ]
+        if not pending:
+            return "ok"
+
+        if self._is_batch_export_aborted(cancel_task):
+            return "cancelled"
+
         with self.lock:
             if not self._workflow_auto_release.get("enabled"):
-                return
-            bound_tid = str(self._workflow_auto_release.get("task_id") or "")
-            if bound_tid and bound_tid != task.id:
-                return
-            self._workflow_auto_release["task_id"] = task.id
+                return "disarmed"
+            if task is not None:
+                self._workflow_auto_release["task_id"] = task.id
             self._workflow_auto_release["state"] = "syncing"
             self._workflow_auto_release["error"] = ""
-            self._workflow_auto_release["exported"] = []
+            self._workflow_auto_release["exported"] = list(exported_records)
             self._workflow_auto_release["message"] = (
                 "工作流已完成，正在同步并导出作品到 Google 云盘…"
+                if update_task_status
+                else "正在将已生成的输出作品同步并导出到 Google 云盘…"
             )
             self._workflow_auto_release["updated_at"] = time.time()
 
-        with task.lock:
-            outputs = [dict(o) for o in task.outputs if isinstance(o, dict) and o.get("id")]
-
-        if not outputs:
-            self._abort_workflow_auto_release(
-                task,
-                state="failed",
-                error="本次工作流未产生可同步的输出作品，已保留当前实例",
-                note_level="warning",
+        if task is not None:
+            if update_task_status and cancel_task is task:
+                task.update(
+                    progress=0.98,
+                    message="工作流已完成，正在同步并导出作品到 Google 云盘…",
+                    monotonic_progress=True,
+                )
+            task.note(
+                "工作流已完成，开始将输出作品同步并导出到 Google 云盘"
+                if update_task_status
+                else "开始将已生成的输出作品同步并导出到 Google 云盘"
             )
-            return
-
-        task.update(
-            progress=0.98,
-            message="工作流已完成，正在同步并导出作品到 Google 云盘…",
-            monotonic_progress=True,
-        )
-        task.note("工作流已完成，开始将输出作品同步并导出到 Google 云盘")
         try:
             self.touch(hold_seconds=300)
         except Exception:
             pass
+
+        if self._is_batch_export_aborted(cancel_task):
+            return "cancelled"
 
         if not self.drive.available():
             self._abort_workflow_auto_release(
@@ -2518,38 +3121,36 @@ class ColabOneRuntime:
                 error="Google 云盘连接已断开，未能同步输出作品，已保留当前实例",
                 note_level="error",
             )
-            return
+            with self.lock:
+                self._workflow_auto_release["exported"] = list(exported_records)
+            return "failed"
 
-        exported_records: list[dict] = []
-        total_outputs = len(outputs)
-        for idx, item in enumerate(outputs, 1):
-            if task.cancel.is_set():
-                self._abort_workflow_auto_release(
-                    task,
-                    state="skipped",
-                    message="已取消自动同步释放，已保留当前实例",
-                    note_level="warning",
-                )
-                return
+        total_outputs = len(pending)
+        for idx, item in enumerate(pending, 1):
+            if self._is_batch_export_aborted(cancel_task):
+                return "cancelled"
             with self.lock:
                 still_enabled = bool(self._workflow_auto_release.get("enabled"))
             if not still_enabled:
                 with self.lock:
                     self._pending_workflow_auto_release = False
                     self._workflow_auto_release["state"] = "idle"
+                    self._workflow_auto_release["task_id"] = ""
                     self._workflow_auto_release["error"] = ""
-                    self._workflow_auto_release["exported"] = exported_records
+                    self._workflow_auto_release["exported"] = list(exported_records)
                     self._workflow_auto_release["message"] = (
                         "已按设置取消自动释放，当前实例已保留"
                     )
                     self._workflow_auto_release["updated_at"] = time.time()
-                task.note("已按设置取消自动释放，当前实例已保留")
-                return
+                if task is not None:
+                    task.note("已按设置取消自动释放，当前实例已保留")
+                return "disarmed"
             oid = str(item.get("id") or "")
             fname = str(item.get("filename") or oid)
-            task.update(
-                message=f"正在导出作品到 Google 云盘 ({idx}/{total_outputs}) · {fname}"
-            )
+            if task is not None and update_task_status and cancel_task is task:
+                task.update(
+                    message=f"正在导出作品到 Google 云盘 ({idx}/{total_outputs}) · {fname}"
+                )
             with self.lock:
                 self._workflow_auto_release["message"] = (
                     f"正在导出作品到 Google 云盘 ({idx}/{total_outputs}) · {fname}"
@@ -2558,130 +3159,812 @@ class ColabOneRuntime:
             try:
                 res = self.export_comfy_output_to_drive(oid)
             except Exception as exc:
+                if self._is_batch_export_aborted(cancel_task):
+                    return "cancelled"
                 self._abort_workflow_auto_release(
                     task,
                     state="failed",
-                    error=f"作品导出到 Google 云盘失败（{exc}），已保留当前实例",
+                    error=f"作品导出到 Google 云盘失败（{_scrub_secret_text(str(exc) or type(exc).__name__)}），已保留当前实例",
                     note_level="error",
                 )
-                return
+                with self.lock:
+                    self._workflow_auto_release["exported"] = list(exported_records)
+                return "failed"
+            exported_output_ids.add(oid)
             exported_records.append(res)
+            with self.lock:
+                self._workflow_auto_release["exported"] = list(exported_records)
+                self._workflow_auto_release["updated_at"] = time.time()
 
-        if task.cancel.is_set():
+        if self._is_batch_export_aborted(cancel_task):
+            return "cancelled"
+        with self.lock:
+            if not self._workflow_auto_release.get("enabled"):
+                self._pending_workflow_auto_release = False
+                self._workflow_auto_release["state"] = "idle"
+                self._workflow_auto_release["task_id"] = ""
+                self._workflow_auto_release["error"] = ""
+                self._workflow_auto_release["exported"] = list(exported_records)
+                self._workflow_auto_release["message"] = (
+                    "已按设置取消自动释放，当前实例已保留"
+                )
+                self._workflow_auto_release["updated_at"] = time.time()
+                if task is not None:
+                    task.note("已按设置取消自动释放，当前实例已保留")
+                return "disarmed"
+        return "ok"
+
+    def _finalize_workflow_batch_auto_release(
+        self,
+        note_task,
+        batch_host_outputs: list[dict],
+        exported_output_ids: set[str],
+        exported_records: list[dict],
+        *,
+        cancel_task=None,
+        batch_had_completed_host_task: bool = False,
+    ) -> str:
+        if self._is_batch_export_aborted(cancel_task):
+            return "cancelled"
+        with self.lock:
+            if not self._workflow_auto_release.get("enabled"):
+                return "disarmed"
+
+        if not batch_host_outputs and batch_had_completed_host_task:
+            self._abort_workflow_auto_release(
+                note_task,
+                state="failed",
+                error="本次工作流未产生可同步的输出作品，已保留当前实例",
+                note_level="error",
+            )
+            return "failed"
+
+        if batch_host_outputs:
+            export_res = self._export_outputs_for_auto_release(
+                note_task,
+                batch_host_outputs,
+                exported_output_ids,
+                exported_records,
+                cancel_task=cancel_task,
+            )
+            if export_res != "ok":
+                return export_res
+
+        if self._is_batch_export_aborted(cancel_task):
+            return "cancelled"
+        with self.lock:
+            if not self._workflow_auto_release.get("enabled"):
+                self._pending_workflow_auto_release = False
+                self._workflow_auto_release["state"] = "idle"
+                self._workflow_auto_release["task_id"] = ""
+                self._workflow_auto_release["error"] = ""
+                self._workflow_auto_release["exported"] = list(exported_records)
+                self._workflow_auto_release["message"] = (
+                    "已按设置取消自动释放，当前实例已保留"
+                )
+                self._workflow_auto_release["updated_at"] = time.time()
+                if note_task is not None:
+                    note_task.note("已按设置取消自动释放，当前实例已保留")
+                return "disarmed"
+            self._workflow_auto_release["state"] = "syncing"
+            self._workflow_auto_release["error"] = ""
+            self._workflow_auto_release["exported"] = list(exported_records)
+            self._workflow_auto_release["message"] = "正在同步工作区记录到 Google 云盘…"
+            self._workflow_auto_release["updated_at"] = time.time()
+
+        if note_task is not None and cancel_task is note_task:
+            note_task.update(
+                progress=0.98,
+                message="正在同步工作区记录到 Google 云盘…",
+                monotonic_progress=True,
+            )
+        try:
+            self.touch(hold_seconds=300)
+        except Exception:
+            pass
+
+        if self._is_batch_export_aborted(cancel_task):
+            return "cancelled"
+
+        if batch_host_outputs:
+            try:
+                with self.sync_lock:
+                    if self._is_batch_export_aborted(cancel_task):
+                        return "cancelled"
+                    if not self.drive.available():
+                        self._abort_workflow_auto_release(
+                            note_task,
+                            state="failed",
+                            error="Google 云盘连接已断开，工作区同步未完成，已保留当前实例",
+                            note_level="error",
+                        )
+                        with self.lock:
+                            self._workflow_auto_release["exported"] = list(
+                                exported_records
+                            )
+                        return "failed"
+                    if not self.drive_restored:
+                        if not self._restore_from_drive():
+                            self._abort_workflow_auto_release(
+                                note_task,
+                                state="failed",
+                                error="Google 云盘历史数据恢复未完成，已取消自动释放并保留当前实例",
+                                note_level="error",
+                            )
+                            with self.lock:
+                                self._workflow_auto_release["exported"] = list(
+                                    exported_records
+                                )
+                            return "failed"
+                    if not self._sync_to_drive():
+                        self._abort_workflow_auto_release(
+                            note_task,
+                            state="failed",
+                            error="工作区同步到 Google 云盘失败，已保留当前实例",
+                            note_level="error",
+                        )
+                        with self.lock:
+                            self._workflow_auto_release["exported"] = list(
+                                exported_records
+                            )
+                        return "failed"
+            except Exception as exc:
+                if self._is_batch_export_aborted(cancel_task):
+                    return "cancelled"
+                self._abort_workflow_auto_release(
+                    note_task,
+                    state="failed",
+                    error=f"工作区同步到 Google 云盘失败（{_scrub_secret_text(str(exc) or type(exc).__name__)}），已保留当前实例",
+                    note_level="error",
+                )
+                with self.lock:
+                    self._workflow_auto_release["exported"] = list(exported_records)
+                return "failed"
+
+            output_dirty_keys = {f"comfy_output:{o['id']}" for o in batch_host_outputs}
+            with self.lock:
+                still_dirty = output_dirty_keys.intersection(self._dirty_seq.keys())
+                if still_dirty:
+                    self._pending_workflow_auto_release = False
+                    self._workflow_auto_release["enabled"] = False
+                    self._workflow_auto_release["state"] = "failed"
+                    self._workflow_auto_release["error"] = (
+                        "仍有输出作品尚未完成云盘同步，已保留当前实例"
+                    )
+                    self._workflow_auto_release["message"] = ""
+                    self._workflow_auto_release["exported"] = list(exported_records)
+                    self._workflow_auto_release["updated_at"] = time.time()
+                    if note_task is not None:
+                        note_task.note(
+                            "仍有输出作品尚未完成云盘同步，已保留当前实例", "error"
+                        )
+                    return "failed"
+        else:
+            # Zero host outputs produced in an all-failed batch:
+            # best-effort workspace sync, then proceed to auto-release to avoid burning CU overnight.
+            try:
+                with self.sync_lock:
+                    if self._is_batch_export_aborted(cancel_task):
+                        return "cancelled"
+                    if self.drive.available():
+                        if not self.drive_restored:
+                            self._restore_from_drive()
+                        if self.drive_restored:
+                            self._sync_to_drive()
+            except Exception:
+                pass
+
+        if self._is_batch_export_aborted(cancel_task):
+            return "cancelled"
+        with self.lock:
+            if not self._workflow_auto_release.get("enabled"):
+                has_exported = bool(exported_records)
+                self._pending_workflow_auto_release = False
+                self._workflow_auto_release["state"] = "idle"
+                self._workflow_auto_release["task_id"] = ""
+                self._workflow_auto_release["error"] = ""
+                self._workflow_auto_release["exported"] = list(exported_records)
+                disarm_msg = (
+                    "输出作品已同步至 Google 云盘，已按设置取消自动释放"
+                    if has_exported
+                    else "已按设置取消自动释放，当前实例已保留"
+                )
+                self._workflow_auto_release["message"] = disarm_msg
+                self._workflow_auto_release["updated_at"] = time.time()
+                if note_task is not None:
+                    note_task.note(disarm_msg)
+                return "disarmed"
+        return "ready"
+
+    def _finalize_comfyui_workflow_auto_release(self, task) -> None:
+        with self.lock:
+            bound_tid = str(self._workflow_auto_release.get("task_id") or "")
+            if not self._workflow_auto_release.get("enabled") or bound_tid not in (
+                "",
+                task.id,
+            ):
+                return
+        with task.lock:
+            outputs = [
+                dict(o) for o in task.outputs if isinstance(o, dict) and o.get("id")
+            ]
+        exported_ids: set[str] = set()
+        exported_records: list[dict] = []
+        outcome = self._finalize_workflow_batch_auto_release(
+            task,
+            outputs,
+            exported_ids,
+            exported_records,
+            cancel_task=task,
+            batch_had_completed_host_task=True,
+        )
+        if outcome == "ready":
+            with self.lock:
+                bound_tid = str(self._workflow_auto_release.get("task_id") or "")
+                if self._workflow_auto_release.get("enabled") and bound_tid in (
+                    "",
+                    task.id,
+                ):
+                    self._workflow_auto_release["task_id"] = task.id
+                    self._workflow_auto_release["state"] = "releasing"
+                    self._workflow_auto_release["error"] = ""
+                    self._workflow_auto_release["exported"] = list(exported_records)
+                    self._workflow_auto_release["message"] = (
+                        "输出作品已同步至 Google 云盘，正在安全释放实例…"
+                        if exported_records
+                        else "工作流队列已结束，正在安全释放实例…"
+                    )
+                    self._workflow_auto_release["updated_at"] = time.time()
+                    self._pending_workflow_auto_release = True
+        elif outcome == "cancelled":
             self._abort_workflow_auto_release(
                 task,
                 state="skipped",
                 message="已取消自动同步释放，已保留当前实例",
                 note_level="warning",
             )
-            return
-        with self.lock:
-            if not self._workflow_auto_release.get("enabled"):
-                self._pending_workflow_auto_release = False
-                self._workflow_auto_release["state"] = "idle"
-                self._workflow_auto_release["error"] = ""
-                self._workflow_auto_release["exported"] = exported_records
-                self._workflow_auto_release["message"] = (
-                    "已按设置取消自动释放，当前实例已保留"
-                )
-                self._workflow_auto_release["updated_at"] = time.time()
-                task.note("已按设置取消自动释放，当前实例已保留")
-                return
 
-        task.update(message="正在同步工作区记录到 Google 云盘…")
-        with self.lock:
-            self._workflow_auto_release["message"] = "正在同步工作区记录到 Google 云盘…"
-            self._workflow_auto_release["updated_at"] = time.time()
+    def _pop_next_workflow_locked(self) -> dict | None:
+        if not self._workflow_queue:
+            return None
+        next_item = self._workflow_queue.pop(0)
+        next_task: ColabOneTask = next_item["task"]
+        next_task.mark_running()
+        with next_task.lock:
+            next_task.message = ""
+        self._active_workflow_task_id = next_task.id
+        self._active_workflow_input_ids = set(next_item.get("input_ids") or ())
+        if (
+            not next_item.get("skip_auto_release", False)
+            and self._workflow_auto_release.get("enabled")
+        ):
+            self._workflow_auto_release["task_id"] = next_task.id
+        return next_item
+
+    def _run_workflow_worker(self, first_item: dict) -> None:
+        current: dict | None = first_item
+        batch_had_completed_host_task = False
+        batch_had_failed_host_task = False
+        batch_had_cancelled_host_task = False
+        batch_had_non_cancelled_host_task = False
+        batch_host_outputs: list[dict] = []
+        batch_host_output_ids: set[str] = set()
+        batch_exported_output_ids: set[str] = set()
+        batch_exported_records: list[dict] = []
+        last_host_task: ColabOneTask | None = None
+        should_trigger_auto_release = False
+        release_task_id = ""
+        worker_released = False
+
+        def _release_worker_locked() -> None:
+            nonlocal worker_released
+            self._workflow_worker_active = False
+            self._active_workflow_task_id = ""
+            self._active_workflow_input_ids = set()
+            worker_released = True
+
+        def _record_host_outcome(state_value: str) -> None:
+            nonlocal batch_had_completed_host_task
+            nonlocal batch_had_failed_host_task
+            nonlocal batch_had_cancelled_host_task
+            nonlocal batch_had_non_cancelled_host_task
+            if state_value == "completed":
+                batch_had_completed_host_task = True
+                batch_had_non_cancelled_host_task = True
+            elif state_value == "failed":
+                batch_had_failed_host_task = True
+                batch_had_non_cancelled_host_task = True
+            elif state_value == "cancelled":
+                batch_had_cancelled_host_task = True
 
         try:
-            with self.sync_lock:
-                if not self.drive.available():
-                    self._abort_workflow_auto_release(
-                        task,
-                        state="failed",
-                        error="Google 云盘连接已断开，工作区同步未完成，已保留当前实例",
-                        note_level="error",
+            while current is not None:
+                task: ColabOneTask = current["task"]
+                req: WorkflowRunRequest = current["req"]
+                raw_token_secret = str(current.get("raw_token_secret") or "")
+                token_secret = str(getattr(req, "hf_token", "") or "")
+                skip_auto_release = bool(current.get("skip_auto_release", False))
+                if not skip_auto_release:
+                    last_host_task = task
+
+                final_state = "failed"
+                final_progress: float | None = None
+                final_error = ""
+                per_task_export_cancelled = False
+
+                try:
+                    task.check()
+                    with self.lock:
+                        stopping_now = bool(
+                            self.quiescing
+                            or self.stopping.is_set()
+                            or self._comfy_stopping
+                        )
+                    if stopping_now:
+                        raise ColabOneCancelledError("实例正在停止，已取消工作流执行")
+                    self._stop_live_for_exclusive_gpu("comfyui_run", task=task)
+                    self.comfy.run_workflow(task, req)
+                    task.check()
+                    final_state = "completed"
+                    final_progress = 1
+                except ColabOneCancelledError:
+                    final_state = "cancelled"
+                except Exception as exc:
+                    final_state = "failed"
+                    raw_msg = str(exc) or type(exc).__name__
+                    scrubbed = _scrub_secret_text(
+                        raw_msg, raw_token_secret, token_secret
                     )
-                    return
-                if not self.drive_restored:
-                    if not self._restore_from_drive():
-                        self._abort_workflow_auto_release(
+                    if len(scrubbed) > 500:
+                        final_error = f"{scrubbed[:140]} ... {scrubbed[-355:]}"
+                    else:
+                        final_error = scrubbed
+
+                # Unconditionally harvest outputs for non-guest tasks, even if run_workflow()
+                # raised an Exception or ColabOneCancelledError after saving partial outputs.
+                if not skip_auto_release:
+                    with task.lock:
+                        task_outputs = [
+                            dict(o)
+                            for o in task.outputs
+                            if isinstance(o, dict) and o.get("id")
+                        ]
+                    newly_harvested: list[dict] = []
+                    for rec in task_outputs:
+                        oid = str(rec.get("id") or "")
+                        if oid and oid not in batch_host_output_ids:
+                            batch_host_output_ids.add(oid)
+                            batch_host_outputs.append(rec)
+                            newly_harvested.append(rec)
+
+                    if final_state != "cancelled" and newly_harvested:
+                        with self.lock:
+                            ar_enabled = bool(self._workflow_auto_release.get("enabled"))
+                        if ar_enabled:
+                            try:
+                                export_outcome = self._export_outputs_for_auto_release(
+                                    task,
+                                    newly_harvested,
+                                    batch_exported_output_ids,
+                                    batch_exported_records,
+                                    cancel_task=task,
+                                    update_task_status=(final_state == "completed"),
+                                )
+                            except Exception as exc:
+                                scrubbed_exp = _scrub_secret_text(
+                                    str(exc) or type(exc).__name__,
+                                    raw_token_secret,
+                                    token_secret,
+                                )
+                                self._abort_workflow_auto_release(
+                                    task,
+                                    state="failed",
+                                    error=f"作品导出到 Google 云盘失败（{scrubbed_exp}），已保留当前实例",
+                                    note_level="error",
+                                )
+                                export_outcome = "failed"
+                            if export_outcome == "cancelled":
+                                per_task_export_cancelled = True
+                                if final_state == "completed":
+                                    final_state = "cancelled"
+                                    final_progress = None
+                            elif final_state == "completed" and task.cancel.is_set():
+                                per_task_export_cancelled = True
+                                final_state = "cancelled"
+                                final_progress = None
+
+                need_batch_finalize = False
+                effective_completed = batch_had_completed_host_task or (
+                    not skip_auto_release and final_state == "completed"
+                )
+                effective_non_cancelled = batch_had_non_cancelled_host_task or (
+                    not skip_auto_release and final_state in ("completed", "failed")
+                )
+                effective_cancelled = batch_had_cancelled_host_task or (
+                    not skip_auto_release and final_state == "cancelled"
+                )
+
+                with self.lock:
+                    if self._comfy_stopping or self.quiescing or self.stopping.is_set():
+                        self._cancel_workflow_queue_locked()
+                        self._clear_disarmed_syncing_locked()
+                        if self._is_host_auto_release_active_locked():
+                            self._pending_workflow_auto_release = False
+                            self._workflow_auto_release["enabled"] = False
+                            self._workflow_auto_release["state"] = "skipped"
+                            self._workflow_auto_release["error"] = ""
+                            self._workflow_auto_release["message"] = (
+                                "工作流已取消，已保留当前实例"
+                                if final_state == "cancelled"
+                                else "ComfyUI 已停止，已保留当前实例"
+                            )
+                            self._workflow_auto_release["updated_at"] = time.time()
+                        if not skip_auto_release:
+                            _record_host_outcome(final_state)
+                        self._finalize_task_locked(
                             task,
+                            final_state=final_state,
+                            final_progress=final_progress,
+                            final_error=final_error,
+                        )
+                        _release_worker_locked()
+                        current = None
+                        break
+
+                    if self._workflow_queue:
+                        if (
+                            self._workflow_auto_release.get("enabled")
+                            and str(self._workflow_auto_release.get("state") or "")
+                            == "syncing"
+                        ):
+                            self._workflow_auto_release["state"] = "armed"
+                            self._workflow_auto_release["message"] = ""
+                            self._workflow_auto_release["updated_at"] = time.time()
+                        else:
+                            self._clear_disarmed_syncing_locked()
+                        if not skip_auto_release:
+                            _record_host_outcome(final_state)
+                        self._finalize_task_locked(
+                            task,
+                            final_state=final_state,
+                            final_progress=final_progress,
+                            final_error=final_error,
+                        )
+                        current = self._pop_next_workflow_locked()
+                        continue
+
+                    if final_state == "cancelled" and not skip_auto_release:
+                        if self._is_host_auto_release_active_locked():
+                            self._pending_workflow_auto_release = False
+                            self._workflow_auto_release["enabled"] = False
+                            self._workflow_auto_release["state"] = "skipped"
+                            self._workflow_auto_release["error"] = ""
+                            self._workflow_auto_release["message"] = (
+                                "工作流已取消，已保留当前实例"
+                            )
+                            self._workflow_auto_release["updated_at"] = time.time()
+                        else:
+                            self._clear_disarmed_syncing_locked()
+                        _record_host_outcome("cancelled")
+                        self._finalize_task_locked(task, final_state="cancelled")
+                        _release_worker_locked()
+                        current = None
+                        break
+
+                    if not effective_non_cancelled:
+                        if effective_cancelled and self._workflow_auto_release.get(
+                            "enabled"
+                        ):
+                            self._pending_workflow_auto_release = False
+                            self._workflow_auto_release["enabled"] = False
+                            self._workflow_auto_release["state"] = "skipped"
+                            self._workflow_auto_release["error"] = ""
+                            self._workflow_auto_release["message"] = (
+                                "工作流已取消，已保留当前实例"
+                            )
+                            self._workflow_auto_release["updated_at"] = time.time()
+                        else:
+                            self._clear_disarmed_syncing_locked()
+                        if not skip_auto_release:
+                            _record_host_outcome(final_state)
+                        self._finalize_task_locked(
+                            task,
+                            final_state=final_state,
+                            final_progress=final_progress,
+                            final_error=final_error,
+                        )
+                        _release_worker_locked()
+                        current = None
+                        break
+
+                    if per_task_export_cancelled:
+                        if self._is_host_auto_release_active_locked():
+                            self._pending_workflow_auto_release = False
+                            self._workflow_auto_release["enabled"] = False
+                            self._workflow_auto_release["state"] = "skipped"
+                            self._workflow_auto_release["error"] = ""
+                            self._workflow_auto_release["exported"] = list(
+                                batch_exported_records
+                            )
+                            self._workflow_auto_release["message"] = (
+                                "已取消自动同步释放，已保留当前实例"
+                            )
+                            self._workflow_auto_release["updated_at"] = time.time()
+                        else:
+                            self._clear_disarmed_syncing_locked()
+                        if not skip_auto_release:
+                            _record_host_outcome(final_state)
+                        self._finalize_task_locked(
+                            task,
+                            final_state=final_state,
+                            final_progress=final_progress,
+                            final_error=final_error,
+                        )
+                        _release_worker_locked()
+                        current = None
+                        break
+
+                    if not self._workflow_auto_release.get("enabled"):
+                        self._clear_disarmed_syncing_locked()
+                        if not skip_auto_release:
+                            _record_host_outcome(final_state)
+                        self._finalize_task_locked(
+                            task,
+                            final_state=final_state,
+                            final_progress=final_progress,
+                            final_error=final_error,
+                        )
+                        _release_worker_locked()
+                        current = None
+                        break
+
+                    need_batch_finalize = True
+
+                if need_batch_finalize:
+                    note_task = task if not skip_auto_release else last_host_task
+                    cancel_watch_task = (
+                        task
+                        if (final_state == "completed" and not skip_auto_release)
+                        else None
+                    )
+                    try:
+                        outcome = self._finalize_workflow_batch_auto_release(
+                            note_task,
+                            batch_host_outputs,
+                            batch_exported_output_ids,
+                            batch_exported_records,
+                            cancel_task=cancel_watch_task,
+                            batch_had_completed_host_task=effective_completed,
+                        )
+                    except Exception as exc:
+                        scrubbed_fin = _scrub_secret_text(
+                            str(exc) or type(exc).__name__,
+                            raw_token_secret,
+                            token_secret,
+                        )
+                        self._abort_workflow_auto_release(
+                            note_task,
                             state="failed",
-                            error="Google 云盘历史数据恢复未完成，已取消自动释放并保留当前实例",
+                            error=f"自动同步释放收尾异常（{scrubbed_fin}），已保留当前实例",
                             note_level="error",
                         )
-                        return
-                if not self._sync_to_drive():
-                    self._abort_workflow_auto_release(
-                        task,
-                        state="failed",
-                        error="工作区同步到 Google 云盘失败，已保留当前实例",
-                        note_level="error",
-                    )
-                    return
-        except Exception as exc:
-            self._abort_workflow_auto_release(
-                task,
-                state="failed",
-                error=f"工作区同步到 Google 云盘失败（{exc}），已保留当前实例",
-                note_level="error",
-            )
-            return
+                        outcome = "failed"
 
-        output_dirty_keys = {f"comfy_output:{o['id']}" for o in outputs}
-        with self.lock:
-            still_dirty = output_dirty_keys.intersection(self._dirty_seq.keys())
-            if still_dirty:
-                self._pending_workflow_auto_release = False
-                self._workflow_auto_release["enabled"] = False
-                self._workflow_auto_release["state"] = "failed"
-                self._workflow_auto_release["error"] = (
-                    "仍有输出作品尚未完成云盘同步，已保留当前实例"
-                )
-                self._workflow_auto_release["message"] = ""
-                self._workflow_auto_release["exported"] = exported_records
-                self._workflow_auto_release["updated_at"] = time.time()
-                task.note("仍有输出作品尚未完成云盘同步，已保留当前实例", "error")
-                return
-            if task.cancel.is_set():
-                self._pending_workflow_auto_release = False
-                self._workflow_auto_release["enabled"] = False
-                self._workflow_auto_release["state"] = "skipped"
-                self._workflow_auto_release["error"] = ""
-                self._workflow_auto_release["exported"] = exported_records
-                self._workflow_auto_release["message"] = (
-                    "已取消自动同步释放，已保留当前实例"
-                )
-                self._workflow_auto_release["updated_at"] = time.time()
-                task.note("已取消自动同步释放，已保留当前实例", "warning")
-                return
-            if not self._workflow_auto_release.get("enabled"):
-                self._pending_workflow_auto_release = False
-                self._workflow_auto_release["state"] = "idle"
-                self._workflow_auto_release["error"] = ""
-                self._workflow_auto_release["exported"] = exported_records
-                self._workflow_auto_release["message"] = (
-                    "输出作品已同步至 Google 云盘，已按设置取消自动释放"
-                )
-                self._workflow_auto_release["updated_at"] = time.time()
-                task.note("输出作品已同步至 Google 云盘，已按设置取消自动释放")
-                return
-            self._workflow_auto_release["state"] = "releasing"
-            self._workflow_auto_release["error"] = ""
-            self._workflow_auto_release["exported"] = exported_records
-            self._workflow_auto_release["message"] = (
-                "输出作品已同步至 Google 云盘，正在安全释放实例…"
-            )
-            self._workflow_auto_release["updated_at"] = time.time()
-            self._pending_workflow_auto_release = True
+                    if outcome == "cancelled" and cancel_watch_task is not None:
+                        final_state = "cancelled"
+                        final_progress = None
 
-        task.update(
-            progress=0.99,
-            message="输出作品已同步至 Google 云盘，即将自动释放实例…",
-            monotonic_progress=True,
-        )
-        task.note("全部输出作品已同步并导出至 Google 云盘，即将自动安全释放 GPU 实例")
+                    with self.lock:
+                        if self._comfy_stopping or self.quiescing or self.stopping.is_set():
+                            self._cancel_workflow_queue_locked()
+                            self._clear_disarmed_syncing_locked()
+                            if self._is_host_auto_release_active_locked():
+                                self._pending_workflow_auto_release = False
+                                self._workflow_auto_release["enabled"] = False
+                                self._workflow_auto_release["state"] = "skipped"
+                                self._workflow_auto_release["error"] = ""
+                                self._workflow_auto_release["exported"] = list(
+                                    batch_exported_records
+                                )
+                                self._workflow_auto_release["message"] = (
+                                    "已取消自动同步释放，已保留当前实例"
+                                )
+                                self._workflow_auto_release["updated_at"] = time.time()
+                            if not skip_auto_release:
+                                _record_host_outcome(final_state)
+                            self._finalize_task_locked(
+                                task,
+                                final_state=final_state,
+                                final_progress=final_progress,
+                                final_error=final_error,
+                            )
+                            _release_worker_locked()
+                            current = None
+                            break
+
+                        if self._workflow_queue:
+                            if self._workflow_auto_release.get("enabled"):
+                                self._workflow_auto_release["state"] = "armed"
+                                self._workflow_auto_release["exported"] = list(
+                                    batch_exported_records
+                                )
+                                self._workflow_auto_release["message"] = ""
+                                self._workflow_auto_release["updated_at"] = time.time()
+                            else:
+                                self._clear_disarmed_syncing_locked()
+                            if not skip_auto_release:
+                                _record_host_outcome(final_state)
+                            self._finalize_task_locked(
+                                task,
+                                final_state=final_state,
+                                final_progress=final_progress,
+                                final_error=final_error,
+                            )
+                            current = self._pop_next_workflow_locked()
+                            continue
+
+                        if outcome == "cancelled" or (
+                            cancel_watch_task is not None
+                            and cancel_watch_task.cancel.is_set()
+                        ):
+                            if cancel_watch_task is not None:
+                                final_state = "cancelled"
+                                final_progress = None
+                            self._pending_workflow_auto_release = False
+                            self._workflow_auto_release["enabled"] = False
+                            self._workflow_auto_release["state"] = "skipped"
+                            self._workflow_auto_release["error"] = ""
+                            self._workflow_auto_release["exported"] = list(
+                                batch_exported_records
+                            )
+                            self._workflow_auto_release["message"] = (
+                                "已取消自动同步释放，已保留当前实例"
+                            )
+                            self._workflow_auto_release["updated_at"] = time.time()
+                            if note_task is not None:
+                                note_task.note(
+                                    "已取消自动同步释放，已保留当前实例", "warning"
+                                )
+                            if not skip_auto_release:
+                                _record_host_outcome(final_state)
+                            self._finalize_task_locked(
+                                task,
+                                final_state=final_state,
+                                final_progress=final_progress,
+                                final_error=final_error,
+                            )
+                            _release_worker_locked()
+                            current = None
+                            break
+
+                        if outcome == "ready" and self._workflow_auto_release.get(
+                            "enabled"
+                        ):
+                            release_task_id = (
+                                last_host_task.id
+                                if last_host_task is not None
+                                else task.id
+                            )
+                            has_exported = bool(batch_exported_records)
+                            self._workflow_auto_release["task_id"] = release_task_id
+                            self._workflow_auto_release["state"] = "releasing"
+                            self._workflow_auto_release["error"] = ""
+                            self._workflow_auto_release["exported"] = list(
+                                batch_exported_records
+                            )
+                            self._workflow_auto_release["message"] = (
+                                "输出作品已同步至 Google 云盘，正在安全释放实例…"
+                                if has_exported
+                                else "工作流队列已结束，正在安全释放实例…"
+                            )
+                            self._workflow_auto_release["updated_at"] = time.time()
+                            self._pending_workflow_auto_release = True
+                            should_trigger_auto_release = True
+                            if note_task is not None:
+                                if final_state == "completed" and note_task is task:
+                                    task.update(
+                                        progress=0.99,
+                                        message=(
+                                            "输出作品已同步至 Google 云盘，即将自动释放实例…"
+                                            if has_exported
+                                            else "工作流队列已结束，即将自动释放实例…"
+                                        ),
+                                        monotonic_progress=True,
+                                    )
+                                note_task.note(
+                                    "全部输出作品已同步并导出至 Google 云盘，即将自动安全释放 GPU 实例"
+                                    if has_exported
+                                    else "工作流队列已结束，即将自动安全释放 GPU 实例"
+                                )
+                        elif outcome == "ready" and not self._workflow_auto_release.get(
+                            "enabled"
+                        ):
+                            self._pending_workflow_auto_release = False
+                            if (
+                                str(self._workflow_auto_release.get("state") or "")
+                                != "failed"
+                            ):
+                                has_exported = bool(batch_exported_records)
+                                self._workflow_auto_release["state"] = "idle"
+                                self._workflow_auto_release["task_id"] = ""
+                                self._workflow_auto_release["error"] = ""
+                                self._workflow_auto_release["exported"] = list(
+                                    batch_exported_records
+                                )
+                                self._workflow_auto_release["message"] = (
+                                    "输出作品已同步至 Google 云盘，已按设置取消自动释放"
+                                    if has_exported
+                                    else "已按设置取消自动释放，当前实例已保留"
+                                )
+                                self._workflow_auto_release["updated_at"] = time.time()
+                        else:
+                            self._clear_disarmed_syncing_locked()
+
+                        if not skip_auto_release:
+                            _record_host_outcome(final_state)
+                        self._finalize_task_locked(
+                            task,
+                            final_state=final_state,
+                            final_progress=final_progress,
+                            final_error=final_error,
+                        )
+                        _release_worker_locked()
+                        current = None
+                        break
+        finally:
+            if not worker_released:
+                with self.lock:
+                    if current is not None:
+                        cur_task = current.get("task")
+                        if cur_task is not None:
+                            with cur_task.lock:
+                                still_active = cur_task.state in ("running", "queued")
+                            if still_active:
+                                self._finalize_task_locked(
+                                    cur_task,
+                                    final_state="failed",
+                                    final_error="工作流队列执行异常，任务已中止",
+                                )
+                    self._clear_disarmed_syncing_locked()
+                    if self._workflow_queue:
+                        if (
+                            self._comfy_stopping
+                            or self.quiescing
+                            or self.stopping.is_set()
+                        ):
+                            self._cancel_workflow_queue_locked()
+                            _release_worker_locked()
+                        else:
+                            replacement_item = self._pop_next_workflow_locked()
+                            if replacement_item is not None:
+                                self._workflow_worker_active = True
+                                try:
+                                    threading.Thread(
+                                        target=self._run_workflow_worker,
+                                        args=(replacement_item,),
+                                        daemon=True,
+                                    ).start()
+                                except Exception:
+                                    rep_task = replacement_item.get("task")
+                                    if rep_task is not None:
+                                        self._finalize_task_locked(
+                                            rep_task,
+                                            final_state="failed",
+                                            final_error="无法重启工作流队列执行线程",
+                                        )
+                                    self._cancel_workflow_queue_locked()
+                                    _release_worker_locked()
+                            else:
+                                _release_worker_locked()
+                    elif self._workflow_worker_active:
+                        _release_worker_locked()
+
+        if should_trigger_auto_release:
+            threading.Thread(
+                target=self._execute_pending_workflow_auto_release,
+                args=(release_task_id,),
+                daemon=True,
+            ).start()
 
     def _trigger_remote_unassign(self) -> bool:
         with self._unassign_lock:
@@ -2759,18 +4042,86 @@ class ColabOneRuntime:
         has_remote_addr = bool(os.environ.get("TBE_RUNTIME_ADDR", ""))
         unassigned = self._trigger_remote_unassign()
         with self.lock:
+            has_exported = bool(self._workflow_auto_release.get("exported"))
             self._workflow_auto_release["enabled"] = False
             if has_remote_addr and not unassigned:
                 self._workflow_auto_release["state"] = "releasing"
                 self._workflow_auto_release["message"] = (
                     "输出作品已同步至 Google 云盘，正在重试释放实例…"
+                    if has_exported
+                    else "工作流队列已结束，正在重试释放实例…"
                 )
             else:
                 self._workflow_auto_release["state"] = "released"
                 self._workflow_auto_release["message"] = (
                     "输出作品已同步至 Google 云盘，实例已完成自动释放"
+                    if has_exported
+                    else "工作流队列已结束，实例已完成自动释放"
                 )
             self._workflow_auto_release["updated_at"] = time.time()
+
+    def _enqueue_workflow_locked(
+        self,
+        *,
+        req: WorkflowRunRequest,
+        raw_token_secret: str,
+        skip_auto_release: bool,
+        want_auto_release: bool,
+        workflow_name: str,
+        summary: str,
+        input_ids: tuple[str, ...],
+    ) -> dict:
+        if len(self._workflow_queue) >= COLABONE_WORKFLOW_QUEUE_MAX_PENDING:
+            raise ColabOneConflictError(
+                f"工作流等待队列已满（最多 {COLABONE_WORKFLOW_QUEUE_MAX_PENDING} 项），请等待部分任务完成或移出后再提交"
+            )
+        if not skip_auto_release and want_auto_release:
+            if not self.drive.available():
+                raise ValueError(
+                    "当前实例尚未连接 Google 云盘，请先完成云盘授权与挂载"
+                )
+            cur_ar_state = str(self._workflow_auto_release.get("state") or "idle")
+            was_enabled = bool(self._workflow_auto_release.get("enabled"))
+            self._pending_workflow_auto_release = False
+            self._workflow_auto_release["enabled"] = True
+            if not was_enabled and cur_ar_state not in (
+                "syncing",
+                "releasing",
+                "released",
+            ):
+                self._workflow_auto_release["state"] = "armed"
+                self._workflow_auto_release["error"] = ""
+                self._workflow_auto_release["message"] = ""
+                self._workflow_auto_release["exported"] = []
+            elif cur_ar_state in ("idle", "failed", "skipped"):
+                self._workflow_auto_release["state"] = "armed"
+                self._workflow_auto_release["error"] = ""
+                self._workflow_auto_release["message"] = ""
+            self._workflow_auto_release["updated_at"] = time.time()
+
+        self._evict_finished_tasks_locked()
+        task = ColabOneTask(
+            "comfyui_run",
+            req.workflow_id,
+            initial_state="queued",
+            workflow_name=workflow_name,
+            summary=summary,
+            guest_share=skip_auto_release,
+        )
+        task.skip_auto_release = skip_auto_release
+        task.message = "排队等待执行"
+        self.tasks[task.id] = task
+        self._workflow_queue.append(
+            {
+                "task": task,
+                "req": req,
+                "raw_token_secret": raw_token_secret,
+                "skip_auto_release": skip_auto_release,
+                "input_ids": input_ids,
+            }
+        )
+        self.last_active = time.time()
+        return task.snapshot(queue_position=len(self._workflow_queue))
 
     def run_comfyui_workflow(self, request_data: dict | WorkflowRunRequest):
         raw_token_secret = (
@@ -2797,21 +4148,85 @@ class ColabOneRuntime:
             if skip_auto_release
             else bool(getattr(req, "auto_release_after_sync", False))
         )
+        input_ids = tuple(
+            sorted(
+                {
+                    str(asset_id).strip()
+                    for asset_id in (req.inputs or {}).values()
+                    if isinstance(asset_id, str) and asset_id.strip()
+                }
+            )
+        )
+
+        with self.lock:
+            if self.quiescing or self.stopping.is_set():
+                raise ColabOneConflictError("实例正在准备释放")
+            if self._comfy_stopping:
+                raise ColabOneConflictError("ComfyUI 引擎正在停止，请稍后再试")
+            if skip_auto_release and self._is_host_auto_release_active_locked():
+                raise ColabOneConflictError(
+                    "宿主机已开启任务完成后自动释放算力，暂不可新入队"
+                )
+            if self._has_non_workflow_blocker_locked():
+                raise ColabOneConflictError("请等待当前任务完成，或先停止它")
+
+        wf = self._lookup_comfy_workflow(req.workflow_id)
+        workflow_name = str(wf.get("name") or req.workflow_id).strip()[:160]
+        summary = _build_workflow_task_summary(wf, req)
+
+        def _verify_and_touch_inputs() -> None:
+            for asset_id in input_ids:
+                self.comfy.store.input_file(asset_id)
+            touch_fn = getattr(self.comfy.store, "touch_inputs", None)
+            if callable(touch_fn) and input_ids:
+                touch_fn(input_ids)
+
+        store_lock = getattr(self.comfy.store, "lock", None)
+
+        # Fast-path enqueue if a workflow worker is already active (avoid blocking on _comfy_lifecycle_lock).
+        with store_lock if store_lock is not None else nullcontext():
+            wf = self._lookup_comfy_workflow(req.workflow_id)
+            workflow_name = str(wf.get("name") or req.workflow_id).strip()[:160]
+            summary = _build_workflow_task_summary(wf, req)
+            _verify_and_touch_inputs()
+            with self.lock:
+                if self.quiescing or self.stopping.is_set():
+                    raise ColabOneConflictError("实例正在准备释放")
+                if self._comfy_stopping:
+                    raise ColabOneConflictError("ComfyUI 引擎正在停止，请稍后再试")
+                if skip_auto_release and self._is_host_auto_release_active_locked():
+                    raise ColabOneConflictError(
+                        "宿主机已开启任务完成后自动释放算力，暂不可新入队"
+                    )
+                if self._has_non_workflow_blocker_locked():
+                    raise ColabOneConflictError("请等待当前任务完成，或先停止它")
+                if self._workflow_worker_active:
+                    return self._enqueue_workflow_locked(
+                        req=req,
+                        raw_token_secret=raw_token_secret,
+                        skip_auto_release=skip_auto_release,
+                        want_auto_release=want_auto_release,
+                        workflow_name=workflow_name,
+                        summary=summary,
+                        input_ids=input_ids,
+                    )
+
         self._refresh_comfy_queue_if_needed()
         with self.lock:
             if self.quiescing or self.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
-            if self.busy():
+            if self._comfy_stopping:
+                raise ColabOneConflictError("ComfyUI 引擎正在停止，请稍后再试")
+            if skip_auto_release and self._is_host_auto_release_active_locked():
+                raise ColabOneConflictError(
+                    "宿主机已开启任务完成后自动释放算力，暂不可新入队"
+                )
+            if (
+                self._has_non_workflow_blocker_locked()
+                or self._has_canvas_queue_busy_locked()
+            ):
                 raise ColabOneConflictError("请等待当前任务完成，或先停止它")
-            if hasattr(self.comfy.store, "get_workflow"):
-                if self.comfy.store.get_workflow(req.workflow_id) is None:
-                    raise KeyError("工作流不存在")
-            else:
-                if not any(
-                    w.get("id") == req.workflow_id
-                    for w in self.comfy.store.list_workflows()
-                ):
-                    raise KeyError("工作流不存在")
+
         self._stop_live_for_exclusive_gpu("comfyui_run")
         with self._comfy_lifecycle_lock:
             if callable(
@@ -2819,150 +4234,130 @@ class ColabOneRuntime:
             ):
                 self.comfy.tts.cancel_prefetch_and_release_warm_worker("comfyui_run")
             self._refresh_comfy_queue_if_needed()
-            with self.lock:
-                if self.quiescing or self.stopping.is_set():
-                    raise ColabOneConflictError("实例正在准备释放")
-                if self.busy():
-                    raise ColabOneConflictError("请等待当前任务完成，或先停止它")
-                if hasattr(self.comfy.store, "get_workflow"):
-                    if self.comfy.store.get_workflow(req.workflow_id) is None:
-                        raise KeyError("工作流不存在")
-                else:
-                    if not any(
-                        w.get("id") == req.workflow_id
-                        for w in self.comfy.store.list_workflows()
-                    ):
-                        raise KeyError("工作流不存在")
-                prev_auto_release = copy.deepcopy(self._workflow_auto_release)
-                prev_pending_auto_release = self._pending_workflow_auto_release
-                if not skip_auto_release:
-                    arm_requested = want_auto_release or bool(
-                        self._workflow_auto_release.get("enabled")
-                    )
-                    if arm_requested:
-                        if not self.drive.available():
-                            raise ValueError(
-                                "当前实例尚未连接 Google 云盘，请先完成云盘授权与挂载"
-                            )
-                        self._pending_workflow_auto_release = False
-                        self._workflow_auto_release["enabled"] = True
-                        self._workflow_auto_release["state"] = "armed"
-                        self._workflow_auto_release["task_id"] = ""
-                        self._workflow_auto_release["error"] = ""
-                        self._workflow_auto_release["message"] = ""
-                        self._workflow_auto_release["exported"] = []
-                        self._workflow_auto_release["updated_at"] = time.time()
-                    elif str(self._workflow_auto_release.get("state") or "") in (
-                        "failed",
-                        "skipped",
-                    ):
-                        self._pending_workflow_auto_release = False
-                        self._workflow_auto_release["state"] = "idle"
-                        self._workflow_auto_release["task_id"] = ""
-                        self._workflow_auto_release["error"] = ""
-                        self._workflow_auto_release["message"] = ""
-                        self._workflow_auto_release["exported"] = []
-                        self._workflow_auto_release["updated_at"] = time.time()
-                token_secret = getattr(req, "hf_token", "") or ""
-
-                def _execute(task):
-                    if skip_auto_release:
-                        with task.lock:
-                            task.skip_auto_release = True
-                    else:
-                        with self.lock:
-                            if (
-                                self._workflow_auto_release.get("enabled")
-                                and self._workflow_auto_release.get("task_id") in ("", task.id)
-                            ):
-                                self._workflow_auto_release["task_id"] = task.id
-                    try:
-                        self._stop_live_for_exclusive_gpu("comfyui_run", task=task)
-                        result = self.comfy.run_workflow(task, req)
-                        task.check()
-                        if not skip_auto_release:
-                            self._finalize_comfyui_workflow_auto_release(task)
-                        task.check()
-                    except ColabOneCancelledError:
-                        if not skip_auto_release:
-                            with self.lock:
-                                if (
-                                    self._workflow_auto_release.get("task_id")
-                                    in ("", task.id)
-                                    and (
-                                        self._pending_workflow_auto_release
-                                        or self._workflow_auto_release.get("enabled")
-                                        or str(
-                                            self._workflow_auto_release.get("state") or ""
-                                        )
-                                        in ("armed", "syncing", "releasing")
-                                    )
-                                ):
-                                    self._pending_workflow_auto_release = False
-                                    self._workflow_auto_release["enabled"] = False
-                                    self._workflow_auto_release["state"] = "skipped"
-                                    self._workflow_auto_release["error"] = ""
-                                    self._workflow_auto_release["message"] = (
-                                        "工作流已取消，已保留当前实例"
-                                    )
-                                    self._workflow_auto_release["updated_at"] = time.time()
-                        raise
-                    except Exception as exc:
-                        if not skip_auto_release:
-                            with self.lock:
-                                if (
-                                    self._workflow_auto_release.get("task_id")
-                                    in ("", task.id)
-                                    and (
-                                        self._pending_workflow_auto_release
-                                        or self._workflow_auto_release.get("enabled")
-                                        or str(
-                                            self._workflow_auto_release.get("state") or ""
-                                        )
-                                        in ("armed", "syncing", "releasing")
-                                    )
-                                ):
-                                    self._pending_workflow_auto_release = False
-                                    self._workflow_auto_release["enabled"] = False
-                                    self._workflow_auto_release["state"] = "skipped"
-                                    self._workflow_auto_release["error"] = ""
-                                    self._workflow_auto_release["message"] = (
-                                        "工作流未成功完成，已保留当前实例"
-                                    )
-                                    self._workflow_auto_release["updated_at"] = time.time()
-                        raw_msg = str(exc) or type(exc).__name__
-                        scrubbed = _scrub_secret_text(
-                            raw_msg, raw_token_secret, token_secret
+            with store_lock if store_lock is not None else nullcontext():
+                wf = self._lookup_comfy_workflow(req.workflow_id)
+                workflow_name = str(wf.get("name") or req.workflow_id).strip()[:160]
+                summary = _build_workflow_task_summary(wf, req)
+                _verify_and_touch_inputs()
+                with self.lock:
+                    if self.quiescing or self.stopping.is_set():
+                        raise ColabOneConflictError("实例正在准备释放")
+                    if self._comfy_stopping:
+                        raise ColabOneConflictError("ComfyUI 引擎正在停止，请稍后再试")
+                    if skip_auto_release and self._is_host_auto_release_active_locked():
+                        raise ColabOneConflictError(
+                            "宿主机已开启任务完成后自动释放算力，暂不可新入队"
                         )
-                        if scrubbed != raw_msg:
-                            raise RuntimeError(scrubbed) from None
-                        raise
-                    return result
+                    if self._has_non_workflow_blocker_locked():
+                        raise ColabOneConflictError("请等待当前任务完成，或先停止它")
+                    if self._workflow_worker_active:
+                        return self._enqueue_workflow_locked(
+                            req=req,
+                            raw_token_secret=raw_token_secret,
+                            skip_auto_release=skip_auto_release,
+                            want_auto_release=want_auto_release,
+                            workflow_name=workflow_name,
+                            summary=summary,
+                            input_ids=input_ids,
+                        )
+                    if self._has_canvas_queue_busy_locked():
+                        raise ColabOneConflictError("请等待当前任务完成，或先停止它")
 
-                try:
-                    snap = self.submit(
+                    prev_auto_release = copy.deepcopy(self._workflow_auto_release)
+                    prev_pending_auto_release = self._pending_workflow_auto_release
+                    if not skip_auto_release:
+                        if prev_pending_auto_release:
+                            self._pending_workflow_auto_release = False
+                        arm_requested = want_auto_release or bool(
+                            self._workflow_auto_release.get("enabled")
+                        )
+                        if arm_requested:
+                            if not self.drive.available():
+                                if prev_pending_auto_release and not want_auto_release:
+                                    self._workflow_auto_release["enabled"] = False
+                                    self._workflow_auto_release["state"] = "idle"
+                                    self._workflow_auto_release["task_id"] = ""
+                                    self._workflow_auto_release["error"] = ""
+                                    self._workflow_auto_release["message"] = ""
+                                    self._workflow_auto_release["exported"] = []
+                                    self._workflow_auto_release["updated_at"] = (
+                                        time.time()
+                                    )
+                                else:
+                                    self._pending_workflow_auto_release = (
+                                        prev_pending_auto_release
+                                    )
+                                    raise ValueError(
+                                        "当前实例尚未连接 Google 云盘，请先完成云盘授权与挂载"
+                                    )
+                            else:
+                                self._pending_workflow_auto_release = False
+                                self._workflow_auto_release["enabled"] = True
+                                self._workflow_auto_release["state"] = "armed"
+                                self._workflow_auto_release["task_id"] = ""
+                                self._workflow_auto_release["error"] = ""
+                                self._workflow_auto_release["message"] = ""
+                                self._workflow_auto_release["exported"] = []
+                                self._workflow_auto_release["updated_at"] = time.time()
+                        elif str(self._workflow_auto_release.get("state") or "") in (
+                            "failed",
+                            "skipped",
+                            "releasing",
+                            "syncing",
+                        ):
+                            self._pending_workflow_auto_release = False
+                            self._workflow_auto_release["state"] = "idle"
+                            self._workflow_auto_release["task_id"] = ""
+                            self._workflow_auto_release["error"] = ""
+                            self._workflow_auto_release["message"] = ""
+                            self._workflow_auto_release["exported"] = []
+                            self._workflow_auto_release["updated_at"] = time.time()
+
+                    self._evict_finished_tasks_locked()
+                    task = ColabOneTask(
                         "comfyui_run",
                         req.workflow_id,
-                        _execute,
+                        initial_state="running",
+                        workflow_name=workflow_name,
+                        summary=summary,
+                        guest_share=skip_auto_release,
                     )
-                except Exception:
-                    if not skip_auto_release:
-                        with self.lock:
-                            self._workflow_auto_release = prev_auto_release
-                            self._pending_workflow_auto_release = prev_pending_auto_release
-                    raise
-                with self.lock:
-                    if skip_auto_release:
-                        submitted_task = self.tasks.get(snap["id"])
-                        if submitted_task is not None:
-                            with submitted_task.lock:
-                                submitted_task.skip_auto_release = True
-                    elif (
-                        self._workflow_auto_release.get("enabled")
-                        and not self._workflow_auto_release.get("task_id")
+                    task.skip_auto_release = skip_auto_release
+                    if (
+                        not skip_auto_release
+                        and self._workflow_auto_release.get("enabled")
                     ):
-                        self._workflow_auto_release["task_id"] = snap["id"]
-                return snap
+                        self._workflow_auto_release["task_id"] = task.id
+                    self.tasks[task.id] = task
+                    self._workflow_worker_active = True
+                    self._active_workflow_task_id = task.id
+                    self._active_workflow_input_ids = set(input_ids)
+                    self.last_active = time.time()
+                    first_item = {
+                        "task": task,
+                        "req": req,
+                        "raw_token_secret": raw_token_secret,
+                        "skip_auto_release": skip_auto_release,
+                        "input_ids": input_ids,
+                    }
+                    try:
+                        threading.Thread(
+                            target=self._run_workflow_worker,
+                            args=(first_item,),
+                            daemon=True,
+                        ).start()
+                    except Exception:
+                        self.tasks.pop(task.id, None)
+                        self._workflow_worker_active = False
+                        self._active_workflow_task_id = ""
+                        self._active_workflow_input_ids = set()
+                        if not skip_auto_release:
+                            self._workflow_auto_release = prev_auto_release
+                            self._pending_workflow_auto_release = (
+                                prev_pending_auto_release
+                            )
+                        raise
+                    return task.snapshot()
 
     def preview_comfyui_tts(
         self, request_data: dict | ComfyTtsPreviewRequest
@@ -3090,7 +4485,7 @@ class ColabOneRuntime:
             if self.quiescing or self.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
             non_preview_busy = any(
-                t.state == "running" and t.kind != "comfyui_tts_preview"
+                t.state in ("running", "queued") and t.kind != "comfyui_tts_preview"
                 for t in self.tasks.values()
             )
             if non_preview_busy:
@@ -3125,8 +4520,8 @@ class ColabOneRuntime:
             t_lock = getattr(task, "lock", None)
             if t_lock is not None:
                 with t_lock:
-                    return task.state == "running"
-            return task.state == "running"
+                    return task.state in ("running", "queued")
+            return task.state in ("running", "queued")
 
         def _kill_proc() -> None:
             with self.comfy.lock:
@@ -3145,37 +4540,45 @@ class ColabOneRuntime:
                     self.comfy._native_active_pack_id = ""
 
         with self.lock:
-            comfy_tasks = [
-                t
-                for t in self.tasks.values()
-                if _is_task_running(t)
-                and t.kind
-                in (
-                    "comfyui_start",
-                    "comfyui_run",
-                    "comfyui_tts_preview",
-                    "live_build_pack",
-                )
-            ]
-        for t in comfy_tasks:
-            try:
-                t.request_cancel()
-            except Exception:
-                pass
-        if callable(
-            getattr(self.comfy.tts, "cancel_prefetch_and_release_warm_worker", None)
-        ):
-            self.comfy.tts.cancel_prefetch_and_release_warm_worker("live_studio_start")
-        _kill_proc()
-        deadline = time.monotonic() + 10
-        while any(_is_task_running(t) for t in comfy_tasks):
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(0.05)
-        if comfy_tasks and (self.comfy.is_running() or self.comfy.proc is not None):
+            prev_comfy_stopping = self._comfy_stopping
+            self._comfy_stopping = True
+        try:
+            self.clear_comfyui_workflow_queue()
+            with self.lock:
+                comfy_tasks = [
+                    t
+                    for t in self.tasks.values()
+                    if _is_task_running(t)
+                    and t.kind
+                    in (
+                        "comfyui_start",
+                        "comfyui_run",
+                        "comfyui_tts_preview",
+                        "live_build_pack",
+                    )
+                ]
+            for t in comfy_tasks:
+                try:
+                    t.request_cancel()
+                except Exception:
+                    pass
+            if callable(
+                getattr(self.comfy.tts, "cancel_prefetch_and_release_warm_worker", None)
+            ):
+                self.comfy.tts.cancel_prefetch_and_release_warm_worker("live_studio_start")
             _kill_proc()
-        if any(_is_task_running(t) for t in comfy_tasks):
-            raise ColabOneConflictError("ComfyUI 任务仍在停止，请稍后重试")
+            deadline = time.monotonic() + 10
+            while any(_is_task_running(t) for t in comfy_tasks):
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+            if comfy_tasks and (self.comfy.is_running() or self.comfy.proc is not None):
+                _kill_proc()
+            if any(_is_task_running(t) for t in comfy_tasks):
+                raise ColabOneConflictError("ComfyUI 任务仍在停止，请稍后重试")
+        finally:
+            with self.lock:
+                self._comfy_stopping = prev_comfy_stopping
 
     def _stop_comfy_process_only(self) -> None:
         """Stop offline ComfyUI (:8188) while keeping the canvas proxy/tunnel alive."""
@@ -3332,7 +4735,7 @@ class ColabOneRuntime:
                 #    are never held simultaneously.
                 with self.lock:
                     has_comfy_task = any(
-                        t.state == "running"
+                        t.state in ("running", "queued")
                         and t.kind
                         in (
                             "comfyui_start",
@@ -4346,6 +5749,7 @@ class ColabOneRuntime:
             filename = item["filename"]
             sha256 = item["sha256"]
             size = int(item["size"])
+            task_id = str(item.get("task_id") or "").strip()
             src_path = self.comfy.store.outputs_dir / f"{output_id}.{ext}"
             if src_path.is_symlink():
                 raise ValueError("作品不能是符号链接")
@@ -4370,7 +5774,10 @@ class ColabOneRuntime:
         except FileNotFoundError:
             raise KeyError(output_id) from None
         self.touch()
-        return {"id": output_id, **result}
+        payload = {"id": output_id, **result}
+        if task_id:
+            payload["task_id"] = task_id
+        return payload
 
     def _restore_from_drive(self) -> bool:
         stage_dir = Path(tempfile.mkdtemp(prefix=".drive-pull-", dir=self.root))
@@ -5085,10 +6492,11 @@ class ColabOneRuntime:
             if auto:
                 for step in (
                     self.public_api.stop,
+                    self.clear_comfyui_workflow_queue,
                     lambda: [
                         task.request_cancel()
                         for task in tasks
-                        if task.state == "running"
+                        if task.state in ("running", "queued")
                     ],
                     _stop_live_serialized,
                     _stop_comfy_serialized,
@@ -5098,7 +6506,7 @@ class ColabOneRuntime:
                     except Exception:
                         pass
                 deadline = time.monotonic() + 15
-                while any(t.state == "running" for t in tasks):
+                while any(t.state in ("running", "queued") for t in tasks):
                     if time.monotonic() >= deadline:
                         break
                     time.sleep(0.1)
@@ -5129,13 +6537,14 @@ class ColabOneRuntime:
                 return {"ok": True}
             try:
                 self.public_api.stop()
+                self.clear_comfyui_workflow_queue()
                 for task in tasks:
-                    if task.state == "running":
+                    if task.state in ("running", "queued"):
                         task.request_cancel()
                 _stop_live_serialized()
                 _stop_comfy_serialized()
                 deadline = time.monotonic() + 15
-                while any(t.state == "running" for t in tasks):
+                while any(t.state in ("running", "queued") for t in tasks):
                     if time.monotonic() >= deadline:
                         raise RuntimeError("任务仍在停止，请稍后重试释放")
                     time.sleep(0.1)
@@ -5248,10 +6657,15 @@ class ColabOneRuntime:
                     if self._trigger_remote_unassign():
                         with self.lock:
                             if self._workflow_auto_release.get("state") == "releasing":
+                                has_exported = bool(
+                                    self._workflow_auto_release.get("exported")
+                                )
                                 self._workflow_auto_release["enabled"] = False
                                 self._workflow_auto_release["state"] = "released"
                                 self._workflow_auto_release["message"] = (
                                     "输出作品已同步至 Google 云盘，实例已完成自动释放"
+                                    if has_exported
+                                    else "工作流队列已结束，实例已完成自动释放"
                                 )
                                 self._workflow_auto_release["updated_at"] = time.time()
                         return

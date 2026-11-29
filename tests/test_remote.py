@@ -112,6 +112,7 @@ def test_status_and_snapshot_report_protocol_7_and_comfyui_capabilities(
             "comfyui_fashion_pose_studio",
             "comfyui_share_guard",
             "idle_release_modes",
+            "comfyui_workflow_queue",
         ]
         assert "comfyui" in st
         assert "live_studio" in st

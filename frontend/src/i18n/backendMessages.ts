@@ -105,6 +105,14 @@ const TASK_STATE_LABELS: Record<string, ColabOneLocaleTable> = {
     "ja-JP": "実行中",
     "ko-KR": "진행 중",
   },
+  排队中: {
+    "zh-CN": "排队中",
+    "en-US": "Queued",
+    "zh-TW": "排隊中",
+    "zh-HK": "排隊中",
+    "ja-JP": "待機中",
+    "ko-KR": "대기 중",
+  },
   已完成: {
     "zh-CN": "已完成",
     "en-US": "Completed",
@@ -2627,9 +2635,9 @@ function translateTaskTail(
     return whole;
   }
 
-  // Active and completed tasks only carry task.message (no appended task.error).
+  // Active, queued, and completed tasks only carry task.message (no appended task.error).
   // Translate the entire tail first so built-in middot workflow names are never sliced.
-  if (status === "进行中" || status === "已完成") {
+  if (status === "进行中" || status === "排队中" || status === "已完成") {
     if (whole !== trimmed) return whole;
     for (let i = parts.length - 1; i >= 1; i--) {
       const left = parts.slice(0, i).join(" · ");
@@ -2722,7 +2730,7 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^(模型下载|模型加载|外部 API 对话|外部 API Responses|外部 API 上下文压缩|ComfyUI 启动|ComfyUI 工作流|ComfyUI 任务|音色试听|远端任务)：(进行中|已完成|失败|已取消)(.*)$/s,
+    re: /^(模型下载|模型加载|外部 API 对话|外部 API Responses|外部 API 上下文压缩|ComfyUI 启动|ComfyUI 工作流|ComfyUI 任务|音色试听|远端任务)：(进行中|排队中|已完成|失败|已取消)(.*)$/s,
     format: (m, loc) => {
       const kind = TASK_KIND_LABELS[m[1]!]?.[loc] ?? m[1]!;
       const rawStatus = m[2]!;
@@ -19131,6 +19139,187 @@ const PATTERN_RULES: PatternRule[] = [
         default:
           return m[0];
       }
+    },
+  },
+  {
+    re: /^工作流等待队列已满（最多 (\d+) 项），请等待部分任务完成或移出后再提交$/,
+    format: (m, loc) => {
+      const limit = m[1]!;
+      switch (loc) {
+        case "en-US":
+          return `Workflow waiting queue is full (max ${limit}). Wait for a task to finish or remove one first.`;
+        case "zh-TW":
+          return `工作流程等待佇列已滿（最多 ${limit} 項），請等待部分任務完成或移出後再送出`;
+        case "zh-HK":
+          return `工作流等待隊列已滿（最多 ${limit} 項），請等待部分任務完成或移出後再提交`;
+        case "ja-JP":
+          return `ワークフロー待機キューが上限（最大 ${limit} 件）に達しています。タスクの完了または削除後に再度送信してください`;
+        case "ko-KR":
+          return `워크플로 대기열이 가득 찼습니다 (최대 ${limit}개). 일부 작업이 완료되거나 제거된 후 다시 제출해 주세요`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^排队中（第 (\d+) 位）$/,
+    format: (m, loc) => {
+      const pos = m[1]!;
+      switch (loc) {
+        case "en-US":
+          return `Queued (#${pos})`;
+        case "zh-TW":
+          return `排隊中（第 ${pos} 位）`;
+        case "zh-HK":
+          return `排隊中（第 ${pos} 位）`;
+        case "ja-JP":
+          return `キュー待機中（${pos} 番目）`;
+        case "ko-KR":
+          return `대기 중 (${pos}번째)`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^远端已将 ComfyUI 工作流加入等待队列，但刷新状态失败（将自动重试）：(.+)$/s,
+    format: (m, loc) => {
+      const detail = translateInner(m[1]!, loc);
+      switch (loc) {
+        case "en-US":
+          return `Remote added the ComfyUI workflow to the waiting queue, but refreshing status failed (will retry automatically): ${detail}`;
+        case "zh-TW":
+          return `遠端已將 ComfyUI 工作流程加入等待佇列，但重新整理狀態失敗（將自動重試）：${detail}`;
+        case "zh-HK":
+          return `遠端已將 ComfyUI 工作流加入等待隊列，但重新整理狀態失敗（將自動重試）：${detail}`;
+        case "ja-JP":
+          return `リモートで ComfyUI ワークフローを待機キューに追加しましたが、状態の更新に失敗しました（自動で再試行します）: ${detail}`;
+        case "ko-KR":
+          return `원격에서 ComfyUI 워크플로를 대기열에 추가했지만 상태 새로고침에 실패했습니다 (자동 재시도 예정): ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^已清空 ComfyUI 工作流等待队列（(\d+) 项）$/,
+    format: (m, loc) => {
+      const count = m[1]!;
+      switch (loc) {
+        case "en-US":
+          return `Cleared ComfyUI workflow waiting queue (${count} task(s))`;
+        case "zh-TW":
+          return `已清空 ComfyUI 工作流程等待佇列（${count} 項）`;
+        case "zh-HK":
+          return `已清空 ComfyUI 工作流等待隊列（${count} 項）`;
+        case "ja-JP":
+          return `ComfyUI ワークフロー待機キューを空にしました（${count} 件）`;
+        case "ko-KR":
+          return `ComfyUI 워크플로 대기열을 비웠습니다 (${count}개)`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^已将 ComfyUI 工作流任务移出等待队列：(.+)$/,
+    format: (m, loc) => {
+      const name = translateInner(m[1]!, loc);
+      switch (loc) {
+        case "en-US":
+          return `Removed ComfyUI workflow task from waiting queue: ${name}`;
+        case "zh-TW":
+          return `已將 ComfyUI 工作流程任務移出等待佇列：${name}`;
+        case "zh-HK":
+          return `已將 ComfyUI 工作流任務移出等待隊列：${name}`;
+        case "ja-JP":
+          return `ComfyUI ワークフロータスクを待機キューから削除しました: ${name}`;
+        case "ko-KR":
+          return `ComfyUI 워크플로 작업을 대기열에서 제거했습니다: ${name}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^已选 (\d+) 个素材$/,
+    format: (m, loc) => {
+      const n = m[1]!;
+      switch (loc) {
+        case "en-US":
+          return `${n} input file(s) selected`;
+        case "zh-TW":
+        case "zh-HK":
+          return `已選 ${n} 個素材`;
+        case "ja-JP":
+          return `素材 ${n} 件を選択`;
+        case "ko-KR":
+          return `입력 파일 ${n}개 선택됨`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^(?:(?:服装 \d+ 张|模特 \d+ 张|\d+ 姿势)(?: · (?:服装 \d+ 张|模特 \d+ 张|\d+ 姿势))*)$/,
+    format: (m, loc) => {
+      return m[0]
+        .split(" · ")
+        .map((seg) => {
+          const garment = seg.match(/^服装 (\d+) 张$/);
+          if (garment) {
+            const n = garment[1]!;
+            switch (loc) {
+              case "en-US":
+                return `${n} garment(s)`;
+              case "zh-TW":
+              case "zh-HK":
+                return `服裝 ${n} 張`;
+              case "ja-JP":
+                return `衣装 ${n} 枚`;
+              case "ko-KR":
+                return `의상 ${n}장`;
+              default:
+                return seg;
+            }
+          }
+          const model = seg.match(/^模特 (\d+) 张$/);
+          if (model) {
+            const n = model[1]!;
+            switch (loc) {
+              case "en-US":
+                return `${n} model(s)`;
+              case "zh-TW":
+              case "zh-HK":
+                return `模特兒 ${n} 張`;
+              case "ja-JP":
+                return `モデル ${n} 枚`;
+              case "ko-KR":
+                return `모델 ${n}장`;
+              default:
+                return seg;
+            }
+          }
+          const pose = seg.match(/^(\d+) 姿势$/);
+          if (pose) {
+            const n = pose[1]!;
+            switch (loc) {
+              case "en-US":
+                return `${n} pose(s)`;
+              case "zh-TW":
+              case "zh-HK":
+                return `${n} 姿勢`;
+              case "ja-JP":
+                return `${n} ポーズ`;
+              case "ko-KR":
+                return `포즈 ${n}개`;
+              default:
+                return seg;
+            }
+          }
+          return seg;
+        })
+        .join(" · ");
     },
   },
 ];

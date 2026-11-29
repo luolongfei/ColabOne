@@ -4869,4 +4869,125 @@ describe("Guest output share locale isolation and cold-load bootstrap", () => {
       }
     }
   });
+
+  it("translates workflow task summaries, queue auto-release, and stop/delete backend messages across all 6 locales", () => {
+    const leakRe = /[\u3400-\u9fff\uf900-\ufaff（）「」，。：；“”《》【】、]/;
+    const simplifiedLeakRe =
+      /上传|音频|队列|结束|释放|实例|稍后|排队|删除|已选|个素材|服装|张|姿势/;
+    const forbiddenZhTwRe =
+      /工作流(?!程)|显存|顯存|尾帧|尾幀|渲染|视频|視頻|音频|音頻|默认|默認|保存|缓存|緩存|跳過|跳过|文件|隊列|實例/;
+    const spokenCantoneseRe = /[搵唔喺嘅啲咗冇佢咁睇]/;
+    const rightArrowRe = new RegExp(
+      "[\\u2192\\u219d\\u21a0\\u21a3\\u21a6\\u21aa\\u21ac\\u21b3\\u21c0\\u21c1\\u21c9\\u21d2\\u21db\\u21dd\\u21e2\\u21e5\\u21e8\\u21f6\\u21f8\\u21fb\\u21fe\\u2794\\u2799-\\u279e\\u27a0-\\u27a4\\u27f6\\u27f9\\u27fc\\u27fe\\u27ff\\u2b95]|" +
+        "&ra" +
+        "rr;|&#85" +
+        "94;|&#x21" +
+        "92;",
+      "i",
+    );
+
+    const exactSamples = [
+      "上传音频",
+      "工作流队列已结束，正在安全释放实例…",
+      "工作流队列已结束，即将自动安全释放 GPU 实例",
+      "工作流队列已结束，实例已完成自动释放",
+      "工作流队列已结束，正在重试释放实例…",
+      "ComfyUI 引擎正在停止，请稍后再试",
+      "该工作流正在运行或排队中，请先停止或移出队列后再删除",
+      "工作流已被删除或不存在",
+    ];
+
+    const summarySamples = [
+      "已选 1 个素材",
+      "已选 3 个素材",
+      "服装 2 张",
+      "模特 1 张",
+      "4 姿势",
+      "服装 2 张 · 模特 1 张 · 4 姿势",
+      "服装 1 张 · 3 姿势",
+      "模特 2 张 · 6 姿势",
+    ];
+
+    const allSamples = [...exactSamples, ...summarySamples];
+
+    for (const loc of ALL_LOCALES) {
+      setColabOneLocale(loc, { persist: false, syncNative: false });
+      for (const sample of allSamples) {
+        const out = tb(sample);
+        expect(
+          rightArrowRe.test(out),
+          `forbidden right-arrow in ${loc} for "${sample}" => "${out}"`,
+        ).toBe(false);
+        if (loc === "zh-CN") {
+          expect(out).toBe(sample);
+          continue;
+        }
+        expect(out.trim().length, `${loc} empty for "${sample}"`).toBeGreaterThan(0);
+        expect(out, `${loc} untranslated for "${sample}"`).not.toBe(sample);
+        expect(
+          simplifiedLeakRe.test(out),
+          `${loc} Simplified Chinese leak for "${sample}" => "${out}"`,
+        ).toBe(false);
+        if (loc === "en-US" || loc === "ko-KR") {
+          expect(
+            leakRe.test(out),
+            `${loc} CJK/fullwidth leak for "${sample}" => "${out}"`,
+          ).toBe(false);
+        }
+        if (loc === "zh-TW") {
+          expect(
+            out,
+            `zh-TW forbidden term for "${sample}" => "${out}"`,
+          ).not.toMatch(forbiddenZhTwRe);
+        }
+        if (loc === "zh-HK") {
+          expect(
+            out,
+            `zh-HK spoken Cantonese for "${sample}" => "${out}"`,
+          ).not.toMatch(spokenCantoneseRe);
+        }
+      }
+    }
+
+    // Spot-check regional and composite summary outputs across locales
+    setColabOneLocale("en-US", { persist: false, syncNative: false });
+    expect(tb("上传音频")).toBe("Uploaded audio");
+    expect(tb("已选 3 个素材")).toBe("3 input file(s) selected");
+    expect(tb("服装 2 张 · 模特 1 张 · 4 姿势")).toBe(
+      "2 garment(s) · 1 model(s) · 4 pose(s)",
+    );
+
+    setColabOneLocale("zh-TW", { persist: false, syncNative: false });
+    expect(tb("上传音频")).toBe("上傳音訊");
+    expect(tb("已选 3 个素材")).toBe("已選 3 個素材");
+    expect(tb("服装 2 张 · 模特 1 张 · 4 姿势")).toBe(
+      "服裝 2 張 · 模特兒 1 張 · 4 姿勢",
+    );
+    expect(tb("工作流队列已结束，正在安全释放实例…")).toContain("執行個體");
+    expect(tb("工作流队列已结束，正在安全释放实例…")).toContain("佇列");
+
+    setColabOneLocale("zh-HK", { persist: false, syncNative: false });
+    expect(tb("上传音频")).toBe("上傳音頻");
+    expect(tb("已选 3 个素材")).toBe("已選 3 個素材");
+    expect(tb("服装 2 张 · 模特 1 张 · 4 姿势")).toBe(
+      "服裝 2 張 · 模特兒 1 張 · 4 姿勢",
+    );
+    expect(tb("工作流队列已结束，正在安全释放实例…")).toContain("實例");
+    expect(tb("工作流队列已结束，正在安全释放实例…")).toContain("隊列");
+
+    setColabOneLocale("ja-JP", { persist: false, syncNative: false });
+    expect(tb("上传音频")).toBe("アップロード済み音声");
+    expect(tb("已选 3 个素材")).toBe("素材 3 件を選択");
+    expect(tb("服装 2 张 · 模特 1 张 · 4 姿势")).toBe(
+      "衣装 2 枚 · モデル 1 枚 · 4 ポーズ",
+    );
+
+    setColabOneLocale("ko-KR", { persist: false, syncNative: false });
+    expect(tb("上传音频")).toBe("업로드된 오디오");
+    expect(tb("已选 3 个素材")).toBe("입력 파일 3개 선택됨");
+    expect(tb("服装 2 张 · 模特 1 张 · 4 姿势")).toBe(
+      "의상 2장 · 모델 1장 · 포즈 4개",
+    );
+  });
+
 });

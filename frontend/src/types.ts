@@ -28,6 +28,8 @@ export interface CommonRepo {
   likes?: number;
   added_at?: number;
 }
+export const COLABONE_WORKFLOW_QUEUE_DEFAULT_LIMIT = 10 as const;
+
 export interface TaskStatus {
   id: string;
   kind: string;
@@ -36,9 +38,15 @@ export interface TaskStatus {
   progress: number;
   message: string;
   error: string;
+  workflow_name?: string;
+  summary?: string;
+  queue_position?: number;
+  queue_ahead?: number;
   created_at?: number;
+  started_at?: number | null;
   finished_at?: number | null;
   elapsed_seconds?: number | null;
+  guest_share?: boolean;
   logs?: {
     seq: number;
     time: number;
@@ -343,6 +351,8 @@ export interface ComfyStatus {
   auto_release?: ColabOneWorkflowAutoReleaseStatus | null;
   queue_running: number;
   queue_pending: number;
+  workflow_queue_limit?: number;
+  workflow_queue_pending?: number;
   error: string;
   canvas?: ComfyCanvasStatus;
 }
@@ -872,6 +882,11 @@ export interface ColabOneWorkflowShareSnapshotMeta {
   workflow_entry_ids?: string[];
   busy_other?: boolean;
   drive_export_ready?: boolean;
+  queue_supported?: boolean;
+  queue_limit?: number;
+  queue_pending?: number;
+  queue_running_other?: boolean;
+  host_auto_release_armed?: boolean;
 }
 export interface ColabOneSnapshot {
   active_endpoint?: string;

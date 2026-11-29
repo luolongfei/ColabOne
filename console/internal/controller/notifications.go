@@ -1619,28 +1619,42 @@ func (c *ColabOneController) buildWorkflowAutoReleaseOutputNotificationLocked(
 		return pendingControllerNotification{}, false
 	}
 
-	notifyKey := endpoint + ":" + tid + ":completed"
-	if c.notifiedTasks[notifyKey] {
+	if c.notifiedTasks[endpoint+":"+tid+":completed"] ||
+		c.notifiedTasks[endpoint+":"+tid+":failed"] ||
+		c.notifiedTasks[endpoint+":"+tid+":cancelled"] {
 		return pendingControllerNotification{}, false
 	}
+
+	targetState := ""
+	if targetTask != nil {
+		targetState = strings.ToLower(strings.TrimSpace(asString(targetTask["state"])))
+	}
+	if targetState == "cancelled" || targetState == "canceled" {
+		return pendingControllerNotification{}, false
+	}
+	effectiveState := "completed"
+	if targetState == "failed" {
+		effectiveState = "failed"
+	}
+	notifyKey := endpoint + ":" + tid + ":" + effectiveState
 
 	syntheticTask := map[string]any{
 		"id":    tid,
 		"kind":  "comfyui_run",
-		"state": "completed",
+		"state": effectiveState,
 	}
 	if targetTask != nil {
 		for k, v := range targetTask {
 			syntheticTask[k] = v
 		}
-		syntheticTask["state"] = "completed"
+		syntheticTask["state"] = effectiveState
 	}
 
 	combinedOutputs := make([]any, 0, len(prevOutputs)+len(asAnySlice(ar["exported"])))
 	seenOutIDs := make(map[string]bool, len(prevOutputs))
 	for _, raw := range prevOutputs {
 		if m := asMap(raw); m != nil {
-			if oid := strings.TrimSpace(asString(m["id"])); oid != "" {
+			if oid := strings.ToLower(strings.TrimSpace(asString(m["id"]))); oid != "" {
 				seenOutIDs[oid] = true
 			}
 			combinedOutputs = append(combinedOutputs, m)
@@ -1651,7 +1665,7 @@ func (c *ColabOneController) buildWorkflowAutoReleaseOutputNotificationLocked(
 		if exp == nil {
 			continue
 		}
-		oid := strings.TrimSpace(asString(exp["id"]))
+		oid := strings.ToLower(strings.TrimSpace(asString(exp["id"])))
 		if oid != "" && seenOutIDs[oid] {
 			continue
 		}
@@ -1665,13 +1679,17 @@ func (c *ColabOneController) buildWorkflowAutoReleaseOutputNotificationLocked(
 		combinedOutputs = append(combinedOutputs, item)
 	}
 
+	errText := ""
+	if effectiveState == "failed" {
+		errText = asString(syntheticTask["error"])
+	}
 	pn, ok := c.buildTaskNotificationLocked(
 		endpoint,
 		syntheticTask,
 		"comfyui_run",
-		"completed",
+		effectiveState,
 		asString(syntheticTask["message"]),
-		"",
+		errText,
 		serverTime,
 		combinedOutputs,
 		nil,
@@ -1680,6 +1698,9 @@ func (c *ColabOneController) buildWorkflowAutoReleaseOutputNotificationLocked(
 	)
 	if !ok {
 		return pendingControllerNotification{}, false
+	}
+	if c.notifiedTasks == nil {
+		c.notifiedTasks = make(map[string]bool)
 	}
 	c.notifiedTasks[notifyKey] = true
 	return pn, true

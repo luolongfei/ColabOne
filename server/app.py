@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Depends, Header, HTTPException, Query, Request
+from fastapi import Body, FastAPI, Depends, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -81,6 +81,10 @@ class ColabOneComfyInputUpload(BaseModel):
     data: str = Field(max_length=98 * 1024**2)
 
 
+class ColabOneClearWorkflowQueueRequest(BaseModel):
+    task_ids: list[str] | None = None
+
+
 def create_colabone_app(runtime, token, background=False):
     if not token or len(token) < 24:
         raise ValueError("Remote API requires a strong control token")
@@ -101,15 +105,23 @@ def create_colabone_app(runtime, token, background=False):
                         val = getattr(t, "state", getattr(t, "status", ""))
                 else:
                     val = getattr(t, "state", getattr(t, "status", ""))
-                return val == "running"
+                return val in ("running", "queued")
 
+            if callable(getattr(runtime, "clear_comfyui_workflow_queue", None)):
+                try:
+                    await asyncio.to_thread(runtime.clear_comfyui_workflow_queue)
+                except Exception:
+                    pass
             with runtime.lock:
                 running_tasks = [
                     t for t in runtime.tasks.values() if _is_task_running(t)
                 ]
             for task in running_tasks:
                 try:
-                    await asyncio.to_thread(task.request_cancel)
+                    if callable(getattr(runtime, "cancel_task", None)):
+                        await asyncio.to_thread(runtime.cancel_task, task.id)
+                    else:
+                        await asyncio.to_thread(task.request_cancel)
                 except Exception:
                     pass
             if running_tasks:
@@ -423,6 +435,13 @@ def create_colabone_app(runtime, token, background=False):
     def comfyui_run(body: WorkflowRunRequest):
         return runtime.run_comfyui_workflow(body.model_dump())
 
+    @app.post("/api/v1/comfyui/queue/clear", dependencies=auth)
+    def comfyui_clear_queue(
+        body: ColabOneClearWorkflowQueueRequest | None = Body(default=None),
+    ):
+        task_ids = body.task_ids if body is not None else None
+        return runtime.clear_comfyui_workflow_queue(task_ids=task_ids)
+
     @app.post("/api/v1/comfyui/auto-release", dependencies=auth)
     def comfyui_auto_release(body: ColabOneWorkflowAutoReleaseRequest):
         return runtime.set_comfyui_auto_release(body.enabled)
@@ -549,7 +568,7 @@ def create_colabone_app(runtime, token, background=False):
                 for event in batch:
                     cursor = event["seq"]
                     yield f"id: {cursor}\nevent: {event['event']}\ndata: {json.dumps(event['data'], ensure_ascii=False)}\n\n"
-                if state != "running" and cursor >= total:
+                if state not in ("running", "queued") and cursor >= total:
                     break
                 if runtime.stopping.is_set() or await request.is_disconnected():
                     break
@@ -564,12 +583,8 @@ def create_colabone_app(runtime, token, background=False):
 
     @app.delete("/api/v1/tasks/{task_id}", dependencies=auth)
     def cancel(task_id: str):
-        with runtime.lock:
-            task = runtime.tasks.get(task_id)
-        if task is None:
-            raise KeyError(task_id)
-        task.request_cancel()
-        return {"ok": True}
+        snap = runtime.cancel_task(task_id)
+        return {"ok": True, "task": snap}
 
     @app.post("/api/v1/prepare-release", dependencies=auth)
     def prepare_release(auto: bool = False):

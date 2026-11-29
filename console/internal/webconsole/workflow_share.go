@@ -138,6 +138,8 @@ var (
 		"cached_tts_engines",
 		"queue_running",
 		"queue_pending",
+		"workflow_queue_limit",
+		"workflow_queue_pending",
 		"error",
 	}
 	guestAllowedTaskFields = []string{
@@ -149,8 +151,13 @@ var (
 		"message",
 		"error",
 		"created_at",
+		"started_at",
 		"finished_at",
 		"elapsed_seconds",
+		"queue_position",
+		"queue_ahead",
+		"summary",
+		"workflow_name",
 		"download",
 	}
 )
@@ -1941,7 +1948,7 @@ func (w *ColabOneWebConsole) reconcileShareOutputsMap(snap map[string]any, stamp
 				}
 			}
 			state := strings.ToLower(strings.TrimSpace(shareAsString(tm["state"])))
-			if state == "running" {
+			if state == "running" || state == "queued" {
 				if tt.FinishedAt != 0 || tt.RemoteFinishedAt != 0 {
 					tt.FinishedAt = 0
 					tt.RemoteFinishedAt = 0
@@ -1993,9 +2000,13 @@ func (w *ColabOneWebConsole) reconcileShareOutputsMap(snap map[string]any, stamp
 		if strings.TrimSpace(shareAsString(tm["kind"])) != "comfyui_run" {
 			continue
 		}
+		ftState := strings.ToLower(strings.TrimSpace(shareAsString(tm["state"])))
+		if ftState == "queued" {
+			continue
+		}
 		otherTT, isShareTask := w.shareTasks[tid]
 		ftCreated := shareAsFloat64(tm["created_at"])
-		ftRunning := strings.EqualFold(strings.TrimSpace(shareAsString(tm["state"])), "running")
+		ftRunning := ftState == "running"
 		for stid, tt := range w.shareTasks {
 			if stid == tid || tt.WorkflowID == "" || tt.FallbackClosed {
 				continue
@@ -2065,15 +2076,19 @@ func (w *ColabOneWebConsole) reconcileShareOutputsMap(snap map[string]any, stamp
 				cp := tt
 				matchedTask = &cp
 			}
-		} else if hostState == "ready" {
+		} else if hostState == "ready" && !runtimeExplicitlySupportsCapability(hostRuntime, "comfyui_workflow_queue") {
 			// Fallback attribution for un-upgraded remote instances that omit task_id on comfy_outputs.
 			// Uses same-clock remote timestamps, requires matching HostRuntimeID, never matches
-			// storage="drive" or tasks lacking RemoteCreatedAt, and prefers strict interval bracketing.
+			// storage="drive", queued tasks, or tasks lacking RemoteCreatedAt, and prefers strict interval bracketing.
 			outWfID := strings.TrimSpace(shareAsString(outMap["workflow_id"]))
 			if outWfID != "" {
 				var best *colabOneShareTrackedTask
-				for _, tt := range w.shareTasks {
+				for tid, tt := range w.shareTasks {
 					if tt.WorkflowID == "" || tt.WorkflowID != outWfID || tt.FallbackClosed {
+						continue
+					}
+					if liveTM, hasLive := liveTasksByID[tid]; hasLive &&
+						strings.EqualFold(strings.TrimSpace(shareAsString(liveTM["state"])), "queued") {
 						continue
 					}
 					if tt.HostRuntimeID != "" && tt.HostRuntimeID != currentHostRuntimeID {
@@ -2748,30 +2763,103 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 		}
 	}
 
+	queueSupported := runtimeExplicitlySupportsCapability(hostRuntime, "comfyui_workflow_queue")
+	hostComfy := shareAsMap(hostRuntime["comfyui"])
+	hostAutoReleaseArmed := isHostAutoReleaseArmed(hostRuntime)
+
+	rawHostTasks := shareAsSlice(hostRuntime["tasks"])
+	activeComfyTasks := make([]colabOneActiveComfyTask, 0)
+	queuedComfyRunCount := 0
+	for _, rawTask := range rawHostTasks {
+		tm := shareAsMap(rawTask)
+		if tm == nil {
+			continue
+		}
+		if strings.TrimSpace(shareAsString(tm["kind"])) != "comfyui_run" {
+			continue
+		}
+		state := strings.ToLower(strings.TrimSpace(shareAsString(tm["state"])))
+		if state != "running" && state != "queued" {
+			continue
+		}
+		if state == "queued" {
+			queuedComfyRunCount++
+		}
+		tid := strings.TrimSpace(shareAsString(tm["id"]))
+		activeComfyTasks = append(activeComfyTasks, colabOneActiveComfyTask{
+			id:        tid,
+			state:     state,
+			queuePos:  int(shareAsFloat64(tm["queue_position"])),
+			createdAt: shareAsFloat64(tm["created_at"]),
+		})
+	}
+	sortActiveComfyTasks(activeComfyTasks)
+	queueAheadByID := make(map[string]int, len(activeComfyTasks))
+	for idx, entry := range activeComfyTasks {
+		if entry.id != "" {
+			queueAheadByID[entry.id] = idx
+		}
+	}
+
 	guestTasks := make([]map[string]any, 0)
 	busyOther := isHostBusyWithExclusiveWorkload(hostRuntime)
 	hasGuestComfyRunTask := false
-	for _, rawTask := range shareAsSlice(hostRuntime["tasks"]) {
+	hasAnyComfyRunTask := false
+	queueRunningOther := false
+	for _, rawTask := range rawHostTasks {
 		tm := shareAsMap(rawTask)
 		if tm == nil {
 			continue
 		}
 		tid := strings.TrimSpace(shareAsString(tm["id"]))
-		isRunning := strings.EqualFold(strings.TrimSpace(shareAsString(tm["state"])), "running")
+		kind := strings.TrimSpace(shareAsString(tm["kind"]))
+		state := strings.ToLower(strings.TrimSpace(shareAsString(tm["state"])))
+		isRunning := state == "running"
+		isQueued := state == "queued"
+		if kind == "comfyui_run" && (isRunning || isQueued) {
+			hasAnyComfyRunTask = true
+		}
 		if ownedTasks[tid] {
-			if isRunning && strings.TrimSpace(shareAsString(tm["kind"])) == "comfyui_run" {
+			if isRunning && kind == "comfyui_run" {
 				hasGuestComfyRunTask = true
 			}
-			guestTasks = append(guestTasks, sanitizeGuestTaskMap(tm))
+			sanitized := sanitizeGuestTaskMap(tm)
+			if isQueued && kind == "comfyui_run" {
+				if ahead, ok := queueAheadByID[tid]; ok {
+					sanitized["queue_ahead"] = ahead
+				}
+			} else {
+				delete(sanitized, "queue_ahead")
+			}
+			guestTasks = append(guestTasks, sanitized)
 			continue
 		}
 		if isRunning {
-			busyOther = true
+			if kind == "comfyui_run" {
+				queueRunningOther = true
+				if !queueSupported {
+					busyOther = true
+				}
+			} else {
+				busyOther = true
+			}
 		}
 	}
 	guestRuntime["tasks"] = guestTasks
 
-	if hostComfy := shareAsMap(hostRuntime["comfyui"]); hostComfy != nil {
+	wfQueueLimit := 0
+	wfQueuePending := queuedComfyRunCount
+	if hostComfy != nil {
+		wfQueueLimit = int(shareAsFloat64(hostComfy["workflow_queue_limit"]))
+		if remotePending := int(shareAsFloat64(hostComfy["workflow_queue_pending"])); remotePending > wfQueuePending {
+			wfQueuePending = remotePending
+		}
+	}
+	if queueSupported && wfQueueLimit <= 0 {
+		wfQueueLimit = 10
+	}
+
+	if hostComfy != nil {
 		comfyOut := map[string]any{}
 		for _, k := range guestAllowedComfyUIFields {
 			if v, ok := hostComfy[k]; ok {
@@ -2787,10 +2875,12 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 		if activePack := strings.TrimSpace(shareAsString(hostComfy["active_pack"])); activePack != "" && allowedSet[activePack] {
 			comfyOut["active_pack"] = activePack
 		}
-		queueRunning := int(shareAsFloat64(hostComfy["queue_running"]))
-		queuePending := int(shareAsFloat64(hostComfy["queue_pending"]))
-		if !hasGuestComfyRunTask && (queueRunning > 0 || queuePending > 0) {
+		comfyQueueRunning := int(shareAsFloat64(hostComfy["queue_running"]))
+		comfyQueuePending := int(shareAsFloat64(hostComfy["queue_pending"]))
+		if !hasAnyComfyRunTask && (comfyQueueRunning > 0 || comfyQueuePending > 0) {
 			busyOther = true
+		}
+		if !hasGuestComfyRunTask && (comfyQueueRunning > 0 || comfyQueuePending > 0) {
 			comfyOut["queue_running"] = 0
 			comfyOut["queue_pending"] = 0
 		}
@@ -2852,12 +2942,17 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 
 	guestSnap := map[string]any{
 		"share": map[string]any{
-			"id":                   shareID,
-			"title":                shareTitle,
-			"allowed_workflow_ids": expandedIDs,
-			"workflow_entry_ids":   entryIDs,
-			"busy_other":           busyOther,
-			"drive_export_ready":   driveExportReady,
+			"id":                      shareID,
+			"title":                   shareTitle,
+			"allowed_workflow_ids":    expandedIDs,
+			"workflow_entry_ids":      entryIDs,
+			"busy_other":              busyOther,
+			"drive_export_ready":      driveExportReady,
+			"queue_supported":         queueSupported,
+			"queue_limit":             wfQueueLimit,
+			"queue_pending":           wfQueuePending,
+			"queue_running_other":     queueRunningOther,
+			"host_auto_release_armed": hostAutoReleaseArmed,
 		},
 		"runtime":       guestRuntime,
 		"workflows":     guestWorkflows,
@@ -3119,9 +3214,8 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, http.StatusConflict, "云端算力当前正忙，暂不可执行该操作，请稍后再试")
 			return
 		}
-		autoRelease := shareAsMap(shareAsMap(rt["comfyui"])["auto_release"])
-		if shareAsBool(autoRelease["enabled"]) && !runtimeExplicitlySupportsCapability(rt, "comfyui_share_guard") {
-			writeJSONError(rw, http.StatusConflict, "宿主机已开启任务完成后自动释放算力，请稍后再试")
+		if isHostAutoReleaseArmed(rt) {
+			writeJSONError(rw, http.StatusConflict, "宿主机已开启任务完成后自动释放算力，暂不可新入队")
 			return
 		}
 		for _, rawWF := range shareAsSlice(snap["workflows"]) {
@@ -3155,7 +3249,10 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		var taskObj map[string]any
 		if json.Unmarshal([]byte(res), &taskObj) == nil && taskObj != nil {
 			if tid := strings.TrimSpace(shareAsString(taskObj["id"])); tid != "" {
-				w.recordShareTask(shareID, tid, wfID, hostRuntimeID, preExistingIDs, shareAsFloat64(taskObj["created_at"]), !preSnapOK)
+				fallbackClosed := !preSnapOK ||
+					strings.EqualFold(strings.TrimSpace(shareAsString(taskObj["state"])), "queued") ||
+					runtimeExplicitlySupportsCapability(rt, "comfyui_workflow_queue")
+				w.recordShareTask(shareID, tid, wfID, hostRuntimeID, preExistingIDs, shareAsFloat64(taskObj["created_at"]), fallbackClosed)
 			}
 			if encoded, encErr := encodeJSONNoEscape(sanitizeGuestTaskMap(taskObj)); encErr == nil {
 				writeRawJSON(string(encoded))
@@ -3180,7 +3277,113 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeBridgeErr(err)
 			return
 		}
-		writeRawJSON(res)
+		out := map[string]any{"ok": true}
+		var obj map[string]any
+		if json.Unmarshal([]byte(res), &obj) == nil && obj != nil {
+			if okVal, hasOK := obj["ok"].(bool); hasOK {
+				out["ok"] = okVal
+			}
+			if taskMap := shareAsMap(obj["task"]); taskMap != nil {
+				out["task"] = sanitizeGuestTaskMap(taskMap)
+			}
+		}
+		if encoded, encErr := encodeJSONNoEscape(out); encErr == nil {
+			writeRawJSON(string(encoded))
+			return
+		}
+		writeJSON(rw, http.StatusOK, out)
+		return
+
+	case "comfyui.queue.clear":
+		snapRaw, snapErr := w.opts.CallBridge(r.Context(), "snapshot", nil)
+		if snapErr != nil {
+			writeBridgeErr(snapErr)
+			return
+		}
+		var snap map[string]any
+		if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+			writeJSONError(rw, http.StatusServiceUnavailable, "无法确认宿主机当前运行状态，请稍后再试")
+			return
+		}
+		rt := shareAsMap(snap["runtime"])
+		ownedQueued := make([]colabOneActiveComfyTask, 0)
+		ownedQueuedSet := make(map[string]struct{})
+		for _, rawTask := range shareAsSlice(rt["tasks"]) {
+			tm := shareAsMap(rawTask)
+			if tm == nil {
+				continue
+			}
+			if strings.TrimSpace(shareAsString(tm["kind"])) != "comfyui_run" {
+				continue
+			}
+			if !strings.EqualFold(strings.TrimSpace(shareAsString(tm["state"])), "queued") {
+				continue
+			}
+			tid := strings.TrimSpace(shareAsString(tm["id"]))
+			if !outputIDRe.MatchString(tid) || !w.ownsTaskForShare(shareID, tid) {
+				continue
+			}
+			if _, dup := ownedQueuedSet[tid]; dup {
+				continue
+			}
+			ownedQueuedSet[tid] = struct{}{}
+			ownedQueued = append(ownedQueued, colabOneActiveComfyTask{
+				id:        tid,
+				state:     "queued",
+				queuePos:  int(shareAsFloat64(tm["queue_position"])),
+				createdAt: shareAsFloat64(tm["created_at"]),
+			})
+		}
+		if len(ownedQueued) == 0 {
+			writeJSON(rw, http.StatusOK, map[string]any{
+				"ok":            true,
+				"cancelled_ids": []string{},
+			})
+			return
+		}
+		sortActiveComfyTasks(ownedQueued)
+		ownedQueuedIDs := make([]string, 0, len(ownedQueued))
+		for _, item := range ownedQueued {
+			ownedQueuedIDs = append(ownedQueuedIDs, item.id)
+		}
+		// Atomically remove only still-queued owned tasks under remote runtime.lock,
+		// never risking cancelling a task that just transitioned to running.
+		cancelledIDs := make([]string, 0, len(ownedQueuedIDs))
+		cancelledSeen := make(map[string]struct{}, len(ownedQueuedIDs))
+		for start := 0; start < len(ownedQueuedIDs); start += 32 {
+			end := start + 32
+			if end > len(ownedQueuedIDs) {
+				end = len(ownedQueuedIDs)
+			}
+			res, err := w.opts.CallBridge(r.Context(), "comfyui.queue.clear", map[string]any{
+				"task_ids": ownedQueuedIDs[start:end],
+			})
+			if err != nil {
+				writeBridgeErr(err)
+				return
+			}
+			var obj map[string]any
+			if json.Unmarshal([]byte(res), &obj) == nil && obj != nil {
+				for _, rawID := range shareAsSlice(obj["cancelled_ids"]) {
+					cid := strings.TrimSpace(shareAsString(rawID))
+					if !outputIDRe.MatchString(cid) {
+						continue
+					}
+					if _, owned := ownedQueuedSet[cid]; !owned {
+						continue
+					}
+					if _, dup := cancelledSeen[cid]; dup {
+						continue
+					}
+					cancelledSeen[cid] = struct{}{}
+					cancelledIDs = append(cancelledIDs, cid)
+				}
+			}
+		}
+		writeJSON(rw, http.StatusOK, map[string]any{
+			"ok":            true,
+			"cancelled_ids": cancelledIDs,
+		})
 		return
 
 	case "comfyui.tts.preview":
@@ -3524,6 +3727,52 @@ func isHostLLMLoaded(rt map[string]any) bool {
 
 func isHostBusyWithExclusiveWorkload(rt map[string]any) bool {
 	return isHostLiveStudioRunning(rt) || isHostLLMLoaded(rt)
+}
+
+func isHostAutoReleaseArmed(rt map[string]any) bool {
+	ar := shareAsMap(shareAsMap(rt["comfyui"])["auto_release"])
+	if ar == nil {
+		return false
+	}
+	if shareAsBool(ar["enabled"]) {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(shareAsString(ar["state"]))) {
+	case "armed", "syncing", "releasing", "released":
+		return true
+	default:
+		return false
+	}
+}
+
+type colabOneActiveComfyTask struct {
+	id        string
+	state     string
+	queuePos  int
+	createdAt float64
+}
+
+func sortActiveComfyTasks(items []colabOneActiveComfyTask) {
+	sort.Slice(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		aRunning := a.state == "running"
+		bRunning := b.state == "running"
+		if aRunning != bRunning {
+			return aRunning
+		}
+		if !aRunning && !bRunning {
+			if a.queuePos > 0 && b.queuePos > 0 && a.queuePos != b.queuePos {
+				return a.queuePos < b.queuePos
+			}
+			if (a.queuePos > 0) != (b.queuePos > 0) {
+				return a.queuePos > 0
+			}
+		}
+		if a.createdAt != b.createdAt {
+			return a.createdAt < b.createdAt
+		}
+		return a.id < b.id
+	})
 }
 
 func containsGuestSensitiveBridgeHint(msg string) bool {

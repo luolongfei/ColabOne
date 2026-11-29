@@ -767,7 +767,8 @@ func (c *ColabOneController) canAutoUpgradeRuntime(rt map[string]any, expectedEP
 		return false
 	}
 	for _, t := range asMapSlice(rt["tasks"]) {
-		if asString(t["state"]) == "running" {
+		st := asString(t["state"])
+		if st == "running" || st == "queued" {
 			return false
 		}
 	}

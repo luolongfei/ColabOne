@@ -30,6 +30,7 @@ import {
   LayoutContent as ALayoutContent,
   Modal as AModal,
   Popconfirm as APopconfirm,
+  Popover as APopover,
   Progress as AProgress,
   Segmented as ASegmented,
   Select as ASelect,
@@ -53,6 +54,7 @@ import ColabOneToastHost from "./ColabOneToastHost.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
 import ColabOneUpdateModal from "./ColabOneUpdateModal.vue";
 import ColabOneWebConsoleCard from "./ColabOneWebConsoleCard.vue";
+import ColabOneWorkflowQueuePanel from "./ColabOneWorkflowQueuePanel.vue";
 import ColabOneWorkflowShareModal from "./ColabOneWorkflowShareModal.vue";
 import {
   buildColabOnePrivacyContext,
@@ -92,6 +94,7 @@ import {
   PhPackage,
   PhPlay,
   PhPlus,
+  PhQueue,
   PhQuestion,
   PhShieldCheck,
   PhSignOut,
@@ -146,6 +149,10 @@ import {
   formatColabOneCompletionClockTime,
   type ColabOneCompletedWorkflowRecord,
 } from "./colabOneWorkflowCompletionBanner";
+import {
+  resolveColabOneTaskWorkflowName,
+  resolveColabOneWorkflowQueueView,
+} from "./colabOneWorkflowQueue";
 import {
   COLABONE_IDLE_RELEASE_OPTIONS,
   COLABONE_RELEASE_SELECT_CU_LIMIT,
@@ -753,7 +760,10 @@ watch(
     const rtId = String(runtimeId ?? "").trim();
     if (!rtId) {
       for (const item of tasks || []) {
-        if (item.kind === "comfyui_run" && item.state === "running") {
+        if (
+          item.kind === "comfyui_run" &&
+          (item.state === "running" || item.state === "queued")
+        ) {
           observedRunningComfyTaskIds.add(item.id);
         }
         if (item.state === "failed") {
@@ -769,7 +779,10 @@ watch(
       }
       seededRuntimeTaskIds.add(rtId);
       for (const item of tasks || []) {
-        if (item.kind === "comfyui_run" && item.state === "running") {
+        if (
+          item.kind === "comfyui_run" &&
+          (item.state === "running" || item.state === "queued")
+        ) {
           observedRunningComfyTaskIds.add(item.id);
         }
         if (item.state === "failed") {
@@ -781,7 +794,7 @@ watch(
     if (!tasks?.length) return;
     for (const item of tasks) {
       if (item.kind !== "comfyui_run") continue;
-      if (item.state === "running") {
+      if (item.state === "running" || item.state === "queued") {
         observedRunningComfyTaskIds.add(item.id);
       } else if (item.state === "failed" || item.state === "cancelled") {
         observedRunningComfyTaskIds.delete(item.id);
@@ -794,6 +807,16 @@ watch(
         observedRunningComfyTaskIds.has(item.id) &&
         !shownCompletedComfyTaskIds.has(item.id),
     );
+    const hasMoreActiveWorkflowTasks =
+      newlyCompletedComfy.length > 0 &&
+      tasks.some(
+        (taskItem) =>
+          taskItem.kind === "comfyui_run" &&
+          (taskItem.state === "running" || taskItem.state === "queued"),
+      );
+    const groupedOutputsForToast = hasMoreActiveWorkflowTasks
+      ? groupColabOneOutputs(state.value.comfy_outputs || [])
+      : null;
     for (const item of newlyCompletedComfy) {
       observedRunningComfyTaskIds.delete(item.id);
       shownCompletedComfyTaskIds.add(item.id);
@@ -803,7 +826,41 @@ watch(
         shownCompletedComfyTaskIds.delete(oldest);
       }
       const wf = state.value.workflows.find((w) => w.id === item.model_id);
-      const rawName = wf?.name || "";
+      const rawName = item.workflow_name || wf?.name || "";
+      if (hasMoreActiveWorkflowTasks) {
+        const matchedGroup = groupedOutputsForToast?.find(
+          (group) => group.taskId && group.taskId === item.id,
+        );
+        const capturedOutputCount = matchedGroup
+          ? matchedGroup.primaryCount || matchedGroup.items.length
+          : 0;
+        const completedTaskId = item.id;
+        toastManager.push({
+          kind: "success",
+          group: "task-completed",
+          dedupeKey: `task-completed:${completedTaskId}`,
+          durationMs: 6500,
+          resolveText: () => {
+            const name = rawName ? tb(rawName) : t("comfy.defaultWorkflowName");
+            const liveGroup = completedTaskId
+              ? completedDockGroupedOutputs.value.find(
+                  (group) => group.taskId && group.taskId === completedTaskId,
+                )
+              : undefined;
+            const liveOutputCount = liveGroup
+              ? liveGroup.primaryCount || liveGroup.items.length
+              : capturedOutputCount;
+            if (liveOutputCount > 0) {
+              return t("comfy.queueTaskFinishedToast", {
+                name,
+                count: liveOutputCount,
+              });
+            }
+            return t("comfy.queueTaskFinishedToastSingle", { name });
+          },
+        });
+        continue;
+      }
       let elapsedSec = resolveColabOneTaskElapsedSeconds(
         item,
         state.value.runtime,
@@ -811,28 +868,37 @@ watch(
         snapshotAt.value,
       );
       if (elapsedSec === null) {
+        const hasTaskStarted =
+          typeof item.started_at === "number" &&
+          Number.isFinite(item.started_at) &&
+          item.started_at > 0;
         const hasTaskCreated =
           typeof item.created_at === "number" &&
           Number.isFinite(item.created_at) &&
           item.created_at > 0;
+        const taskAnchorTime = hasTaskStarted
+          ? (item.started_at as number)
+          : hasTaskCreated
+            ? (item.created_at as number)
+            : null;
         const matchedOutput = (state.value.comfy_outputs || []).find(
           (o) =>
             o.workflow_id === item.model_id &&
             Number.isFinite(o.elapsed) &&
-            (!hasTaskCreated ||
+            (taskAnchorTime === null ||
               !Number.isFinite(o.created_at) ||
-              o.created_at >= (item.created_at as number) - 5),
+              o.created_at >= taskAnchorTime - 5),
         );
         if (matchedOutput) {
           elapsedSec = matchedOutput.elapsed;
         } else if (
-          hasTaskCreated &&
+          taskAnchorTime !== null &&
           typeof state.value.runtime.idle?.server_time === "number" &&
           Number.isFinite(state.value.runtime.idle.server_time)
         ) {
           elapsedSec = Math.max(
             0,
-            state.value.runtime.idle.server_time - (item.created_at as number),
+            state.value.runtime.idle.server_time - taskAnchorTime,
           );
         }
       }
@@ -1206,6 +1272,16 @@ const dockTask = computed(() =>
       t.kind !== "public_compact",
   ),
 );
+const dockWorkflowQueue = computed(() =>
+  resolveColabOneWorkflowQueueView({
+    state: state.value,
+    isShareMode: false,
+  }),
+);
+const dockQueuedTasks = computed(() => dockWorkflowQueue.value.queuedTasks);
+const dockQueuePopoverOpen = ref(false);
+const dockCancellingTaskId = ref<string | null>(null);
+const dockClearingQueue = ref(false);
 
 const completionBannerTracker = createColabOneCompletionBannerTracker();
 const completedDockRecord = ref<ColabOneCompletedWorkflowRecord | null>(null);
@@ -1247,6 +1323,9 @@ watch(
 );
 
 const latestCompletedDockBanner = computed(() => {
+  if (dockTask.value || dockWorkflowQueue.value.queuedTasks.length > 0) {
+    return null;
+  }
   const record = completedDockRecord.value;
   if (!record) return null;
   const scope = completedDockScope.value;
@@ -1255,16 +1334,42 @@ const latestCompletedDockBanner = computed(() => {
     record.completedAt,
     clockNow.value,
   );
-  if (!timeText) return null;
+  const batchCount =
+    typeof record.batchTaskCount === "number" && record.batchTaskCount > 1
+      ? record.batchTaskCount
+      : 1;
+  if (batchCount <= 1 && !timeText) return null;
   const workflowLabel = record.workflowName
     ? tb(record.workflowName)
     : t("comfy.defaultWorkflowName");
+  if (batchCount > 1) {
+    return {
+      ...record,
+      scope,
+      scopedKey,
+      timeText,
+      workflowLabel,
+      isBatch: true,
+      summaryText:
+        record.outputCount > 0
+          ? t("comfy.latestCompletedBatchText", {
+              tasks: batchCount,
+              outputs: record.outputCount,
+            })
+          : t("comfy.latestCompletedBatchTextNoCount", {
+              tasks: batchCount,
+            }),
+      countText: "",
+      viewBtnLabel: t("comfy.latestCompletedBatchViewBtn"),
+    };
+  }
   return {
     ...record,
     scope,
     scopedKey,
     timeText,
     workflowLabel,
+    isBatch: false,
     summaryText: t("comfy.latestCompletedText", {
       time: timeText,
       name: workflowLabel,
@@ -1273,6 +1378,7 @@ const latestCompletedDockBanner = computed(() => {
       record.outputCount > 1
         ? t("comfy.latestCompletedCount", { count: record.outputCount })
         : "",
+    viewBtnLabel: t("comfy.latestCompletedViewBtn"),
   };
 });
 
@@ -1294,6 +1400,8 @@ function openLatestCompletedDockOutput() {
     workflowName: banner.workflowName,
     completedAt: banner.completedAt,
     outputCount: banner.outputCount,
+    batchTaskCount: banner.batchTaskCount,
+    batchTaskIds: banner.batchTaskIds,
   };
   dismissLatestCompletedDockBanner();
   modelsDrawerOpen.value = false;
@@ -1771,15 +1879,33 @@ if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
     },
   );
 }
+const dockDisplayTask = computed(
+  () => dockTask.value || dockQueuedTasks.value[0] || undefined,
+);
+const dockTaskIsQueuedHandoff = computed(
+  () => !dockTask.value && dockDisplayTask.value?.state === "queued",
+);
+const dockTaskTitleText = computed(() => {
+  const current = dockDisplayTask.value;
+  if (!current) return "";
+  if (current.state === "queued") {
+    return t("comfy.queueWaitingFallback");
+  }
+  return taskBarTitle(current.kind);
+});
 const dockTaskKey = computed(() => {
-  const current = dockTask.value;
+  const current = dockDisplayTask.value;
   if (!current) {
     return "";
   }
   return current.id || `${current.kind}:${current.created_at ?? ""}`;
 });
 const dockTaskHasProgress = computed(() => {
-  const kind = dockTask.value?.kind;
+  const current = dockDisplayTask.value;
+  if (!current || current.state === "queued") {
+    return false;
+  }
+  const kind = current.kind;
   return (
     kind === "download" ||
     kind === "comfyui_start" ||
@@ -1790,14 +1916,32 @@ const dockTaskHasProgress = computed(() => {
   );
 });
 const dockTaskPercent = computed(() => {
-  const raw = dockTask.value?.progress;
+  if (dockTaskIsQueuedHandoff.value) {
+    return 0;
+  }
+  const raw = dockDisplayTask.value?.progress;
   if (typeof raw !== "number" || !Number.isFinite(raw)) {
     return 0;
   }
   return Math.max(0, Math.min(100, Math.round(raw * 100)));
 });
 const dockTaskMessageText = computed(() => {
-  const raw = dockTask.value?.message ? tb(dockTask.value.message).trim() : "";
+  const current = dockDisplayTask.value;
+  if (!current) return "";
+  const raw =
+    current.state === "queued"
+      ? (() => {
+          const wfName = resolveColabOneTaskWorkflowName(
+            current,
+            state.value.workflows || [],
+            "",
+          );
+          if (wfName) return tb(wfName).trim();
+          return current.message ? tb(current.message).trim() : "";
+        })()
+      : current.message
+        ? tb(current.message).trim()
+        : "";
   if (!raw) return "";
   return colabOnePrivacyActive.value
     ? colabOneMaskPlainText(raw, privacyContext.value)
@@ -1828,10 +1972,10 @@ const dockTaskMiniSecondary = computed(() => {
   return dockTaskCompactElapsedLabel.value || "";
 });
 const dockTaskCompactSummary = computed(() => {
-  if (!dockTask.value) {
+  if (!dockDisplayTask.value) {
     return "";
   }
-  const title = taskBarTitle(dockTask.value.kind);
+  const title = dockTaskTitleText.value;
   const msg = dockTaskMessageText.value;
   const base = msg ? `${title} · ${msg}` : title;
   return dockTaskHasProgress.value ? `${base} (${dockTaskPercent.value}%)` : base;
@@ -1868,18 +2012,42 @@ function setDockTaskCollapsed(collapsed: boolean) {
   }
 }
 
+let prevDockTaskKind = "";
+let prevDockQueuedIds = new Set<string>();
 watch(
-  dockTaskKey,
-  (nextKey, prevKey) => {
+  [
+    dockTaskKey,
+    () => dockQueuedTasks.value.map((item) => item.id).join(","),
+  ] as const,
+  ([nextKey], prev) => {
+    const prevKey = prev ? prev[0] : undefined;
+    const nextTask = dockDisplayTask.value;
+    const nextKind = nextTask?.kind ?? "";
+    const nextId = nextTask?.id ?? "";
+    const currentQueuedIds = new Set(dockQueuedTasks.value.map((item) => item.id));
     if (!nextKey) {
       dockTaskCollapsed.value = false;
       dockTaskCollapseOverrideKey.value = null;
+      prevDockTaskKind = "";
+      prevDockQueuedIds = new Set<string>();
       return;
     }
     if (nextKey !== prevKey) {
-      dockTaskCollapseOverrideKey.value = null;
-      dockTaskCollapsed.value = isCompactTaskDockViewport.value;
+      const isQueuedBatchHandoff =
+        prevDockTaskKind === "comfyui_run" &&
+        nextKind === "comfyui_run" &&
+        (prevDockQueuedIds.has(nextId) || currentQueuedIds.size > 0);
+      if (isQueuedBatchHandoff) {
+        if (dockTaskCollapseOverrideKey.value !== null) {
+          dockTaskCollapseOverrideKey.value = nextKey;
+        }
+      } else {
+        dockTaskCollapseOverrideKey.value = null;
+        dockTaskCollapsed.value = isCompactTaskDockViewport.value;
+      }
     }
+    prevDockTaskKind = nextKind;
+    prevDockQueuedIds = currentQueuedIds;
   },
   { immediate: true },
 );
@@ -1891,6 +2059,79 @@ watch(isCompactTaskDockViewport, (isCompact) => {
   }
   dockTaskCollapsed.value = isCompact;
 });
+
+watch(
+  () =>
+    [
+      dockQueuedTasks.value.length,
+      dockDisplayTask.value?.kind ?? "",
+      dockTaskCollapsed.value,
+    ] as const,
+  ([queuedCount, taskKind, collapsed]) => {
+    if (queuedCount === 0 || taskKind !== "comfyui_run" || collapsed) {
+      dockQueuePopoverOpen.value = false;
+    }
+  },
+);
+
+async function cancelDockWorkflowTask(taskId: string) {
+  const trimmedId = String(taskId || "").trim();
+  if (
+    !trimmedId ||
+    dockCancellingTaskId.value !== null ||
+    dockClearingQueue.value
+  ) {
+    return;
+  }
+  const wasQueued = dockQueuedTasks.value.some((item) => item.id === trimmedId);
+  dockCancellingTaskId.value = trimmedId;
+  try {
+    await colabOneCommand("task.cancel", { id: trimmedId });
+    clearActionErrors();
+    await syncSnapshotQuietly();
+    notify(
+      wasQueued
+        ? t("comfy.noticeQueueRemoved")
+        : t("comfy.noticeCancelRequested"),
+      wasQueued ? "success" : "info",
+    );
+  } catch (e) {
+    showError(e);
+  } finally {
+    if (dockCancellingTaskId.value === trimmedId) {
+      dockCancellingTaskId.value = null;
+    }
+  }
+}
+
+async function clearDockWorkflowQueue() {
+  if (dockClearingQueue.value || dockCancellingTaskId.value !== null) {
+    return;
+  }
+  if (dockQueuedTasks.value.length === 0) {
+    dockQueuePopoverOpen.value = false;
+    return;
+  }
+  dockClearingQueue.value = true;
+  try {
+    await colabOneCommand("comfyui.queue.clear", {});
+    clearActionErrors();
+    await syncSnapshotQuietly();
+    notify(t("comfy.noticeQueueCleared"), "success");
+    dockQueuePopoverOpen.value = false;
+  } catch (e) {
+    showError(e);
+  } finally {
+    dockClearingQueue.value = false;
+  }
+}
+
+function openOutputsFromDock() {
+  dockQueuePopoverOpen.value = false;
+  modelsDrawerOpen.value = false;
+  selectPage("comfyui");
+  pendingOpenComfyOutputs.value = true;
+}
 const idleRemaining = computed(() => {
   const baseRemaining = idle.value?.remaining_seconds;
   if (typeof baseRemaining !== "number" || !Number.isFinite(baseRemaining)) {
@@ -1979,6 +2220,28 @@ function hasVisibleAntPopoverOverlay(): boolean {
   return false;
 }
 
+function hasVisibleAntPopconfirmOverlay(): boolean {
+  if (typeof document === "undefined") return false;
+  const overlays = document.querySelectorAll<HTMLElement>(
+    ".ant-popconfirm:not(.ant-popover-hidden)",
+  );
+  for (const el of overlays) {
+    if (/\bant-[\w-]+-leave(?:-active|-to)?\b/.test(el.className)) {
+      continue;
+    }
+    const style = window.getComputedStyle(el);
+    if (
+      style.display !== "none" &&
+      style.visibility !== "hidden" &&
+      style.pointerEvents !== "none" &&
+      el.getBoundingClientRect().height > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function handleGlobalKeydown(e: KeyboardEvent) {
   if (e.key === "Escape") {
     if (closeModalOpen.value) {
@@ -1986,6 +2249,16 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     }
     if (updateModalOpen.value && !hasVisibleAntModalOverlay(1050)) {
       handleUpdatePopoverOpenChange(false);
+      return;
+    }
+    if (
+      dockQueuePopoverOpen.value &&
+      !hasVisibleAntModalOverlay() &&
+      !hasVisibleAntPopconfirmOverlay()
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      dockQueuePopoverOpen.value = false;
       return;
     }
     if (
@@ -8954,7 +9227,7 @@ onUnmounted(() => {
 
         <!-- Pinned Active Remote Task Progress Bar (excludes API inference, handled inline per request) -->
         <div
-          v-if="dockTask"
+          v-if="dockDisplayTask"
           :class="['co-task-dock', { 'is-collapsed': dockTaskCollapsed }]"
           data-testid="dock-task"
           :data-collapsed="dockTaskCollapsed ? 'true' : 'false'"
@@ -8994,7 +9267,7 @@ onUnmounted(() => {
                       },
                     ]"
                   >
-                    {{ taskBarTitle(dockTask.kind) }}
+                    {{ dockTaskTitleText }}
                   </strong>
                   <span
                     v-if="dockTaskMessageText"
@@ -9013,6 +9286,13 @@ onUnmounted(() => {
                     data-testid="dock-task-mini-stat"
                   >
                     {{ dockTaskMiniSecondary }}
+                  </span>
+                  <span
+                    v-if="dockQueuedTasks.length > 0"
+                    class="co-task-mini-queue-pill co-tabular"
+                    data-testid="dock-task-mini-queue-badge"
+                  >
+                    {{ t("comfy.queueBadge", { count: dockQueuedTasks.length }) }}
                   </span>
                   <span
                     v-if="dockTaskHasProgress"
@@ -9045,7 +9325,7 @@ onUnmounted(() => {
               <ASpin size="small" class="co-task-spin" />
               <div class="co-task-main">
                 <div class="co-task-head">
-                  <strong>{{ taskBarTitle(dockTask.kind) }}</strong>
+                  <strong>{{ dockTaskTitleText }}</strong>
                   <span v-if="dockTaskMessageText" class="co-muted co-task-msg">{{
                     dockTaskMessageText
                   }}</span>
@@ -9060,7 +9340,7 @@ onUnmounted(() => {
                     }}</span>
                   </span>
                 </div>
-                <div v-if="dockTask.download" class="co-download-stats">
+                <div v-if="dockTask && dockTask.download" class="co-download-stats">
                   <b class="co-tabular">
                     {{
                       typeof dockTask.download.speed_bps === "number" &&
@@ -9101,6 +9381,68 @@ onUnmounted(() => {
                 />
               </div>
               <div class="co-task-actions">
+                <APopover
+                  v-if="
+                    dockDisplayTask.kind === 'comfyui_run' &&
+                    dockQueuedTasks.length > 0
+                  "
+                  v-model:open="dockQueuePopoverOpen"
+                  trigger="click"
+                  placement="topRight"
+                  :z-index="1030"
+                  :destroy-tooltip-on-hide="true"
+                  :title="t('comfy.queueTitle')"
+                  overlay-class-name="co-dock-queue-popover"
+                >
+                  <template #content>
+                    <ColabOneWorkflowQueuePanel
+                      :running-task="dockWorkflowQueue.runningTask"
+                      :queued-tasks="dockQueuedTasks"
+                      :workflows="state.workflows || []"
+                      :limit="dockWorkflowQueue.limit"
+                      :global-pending-count="
+                        dockWorkflowQueue.globalPendingCount
+                      "
+                      :cancelling-task-id="dockCancellingTaskId"
+                      :clearing-queue="dockClearingQueue"
+                      :running-elapsed-text="dockTaskElapsedLabel"
+                      :running-percent="dockTaskPercent"
+                      @cancel-task="cancelDockWorkflowTask"
+                      @clear-queue="clearDockWorkflowQueue"
+                    />
+                  </template>
+                  <AButton
+                    size="small"
+                    :class="[
+                      'co-task-queue-btn',
+                      { 'is-open': dockQueuePopoverOpen },
+                    ]"
+                    data-testid="dock-queue-popover-trigger"
+                    :aria-expanded="dockQueuePopoverOpen"
+                  >
+                    <span class="co-task-queue-btn-inner">
+                      <PhQueue :size="14" weight="duotone" aria-hidden="true" />
+                      <span class="co-tabular">{{
+                        t("comfy.queueBadge", { count: dockQueuedTasks.length })
+                      }}</span>
+                    </span>
+                  </AButton>
+                </APopover>
+                <AButton
+                  v-if="
+                    dockDisplayTask.kind === 'comfyui_run' &&
+                    (state.comfy_outputs?.length || 0) > 0
+                  "
+                  size="small"
+                  class="co-task-outputs-btn"
+                  data-testid="dock-task-outputs-btn"
+                  @click="openOutputsFromDock"
+                >
+                  <span class="co-task-outputs-btn-inner">
+                    <PhImage :size="13" aria-hidden="true" />
+                    <span>{{ t("comfy.viewOutputsShort") }}</span>
+                  </span>
+                </AButton>
                 <ColabOneTooltip
                   :title="t('task.dockCollapse')"
                   :disabled="isCompactTaskDockViewport"
@@ -9124,12 +9466,28 @@ onUnmounted(() => {
                   </AButton>
                 </ColabOneTooltip>
                 <AButton
+                  v-if="dockTask"
                   danger
                   size="small"
-                  :disabled="busy"
-                  @click="act('task.cancel', { id: dockTask.id })"
+                  :loading="
+                    dockTask.kind === 'comfyui_run' &&
+                    dockCancellingTaskId === dockTask.id
+                  "
+                  :disabled="
+                    busy || Boolean(dockCancellingTaskId) || dockClearingQueue
+                  "
+                  @click="
+                    dockTask.kind === 'comfyui_run'
+                      ? cancelDockWorkflowTask(dockTask.id)
+                      : act('task.cancel', { id: dockTask.id })
+                  "
                 >
-                  {{ t("common.cancel") }}
+                  {{
+                    dockTask.kind === "comfyui_run" &&
+                    dockQueuedTasks.length > 0
+                      ? t("comfy.queueStopCurrent")
+                      : t("common.cancel")
+                  }}
                 </AButton>
               </div>
             </div>
@@ -9178,7 +9536,7 @@ onUnmounted(() => {
                   @click="openLatestCompletedDockOutput"
                 >
                   <template #icon><PhImage :size="14" /></template>
-                  {{ t("comfy.latestCompletedViewBtn") }}
+                  {{ latestCompletedDockBanner.viewBtnLabel }}
                 </AButton>
                 <AButton
                   size="small"
@@ -11938,6 +12296,20 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
+.co-task-mini-queue-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--co-accent-strong);
+  background: var(--co-selected);
+  border: 1px solid color-mix(in srgb, var(--co-accent) 32%, var(--co-border));
+  white-space: nowrap;
+}
+
 .co-task-mini-percent {
   font-size: 12px;
   font-weight: 650;
@@ -12071,6 +12443,33 @@ onUnmounted(() => {
   padding-inline: 6px;
 }
 
+.co-task-queue-btn.ant-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding-inline: 8px;
+  border-color: color-mix(in srgb, var(--co-accent) 38%, var(--co-border));
+  background: var(--co-selected);
+  color: var(--co-accent-strong);
+  font-weight: 560;
+}
+
+.co-task-queue-btn.ant-btn:not(:disabled):hover,
+.co-task-queue-btn.ant-btn.is-open {
+  border-color: var(--co-accent);
+  background: color-mix(in srgb, var(--co-accent) 14%, var(--co-surface));
+  color: var(--co-accent-strong);
+}
+
+.co-task-outputs-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding-inline: 8px;
+}
+
+.co-task-queue-btn-inner,
+.co-task-outputs-btn-inner,
 .co-task-collapse-inner {
   display: inline-flex;
   align-items: center;
@@ -12833,6 +13232,11 @@ onUnmounted(() => {
     text-overflow: ellipsis;
   }
 
+  .co-task-mini-queue-pill {
+    padding: 0 6px;
+    font-size: 10.5px;
+  }
+
   .co-task-mini-percent {
     font-size: 11.5px;
   }
@@ -12853,7 +13257,8 @@ onUnmounted(() => {
 
   .co-task-actions {
     width: 100%;
-    justify-content: space-between;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     padding-top: 2px;
   }
 

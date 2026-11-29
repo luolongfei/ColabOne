@@ -81,7 +81,7 @@ func colabOneMethodTimeout(method string) time.Duration {
 		"comfyui.draft.get", "comfyui.draft.save", "comfyui.draft.clear", "comfyui.draft.media.delete",
 		"comfyui.tts.preview.cache.lookup", "comfyui.tts.preview.cache.read",
 		"comfyui.tts.preview.prefetch", "comfyui.tts.preview.prefetch.cancel",
-		"comfyui.auto_release",
+		"comfyui.auto_release", "comfyui.queue.clear",
 		"comfyui.live.status", "comfyui.live.vram_check", "comfyui.live.session_token",
 		"comfyui.live.llm.get", "comfyui.live.llm.save", "comfyui.live.llm.clear",
 		"comfyui.live.avatars.list", "comfyui.live.driving.list":

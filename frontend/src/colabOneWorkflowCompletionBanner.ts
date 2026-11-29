@@ -13,6 +13,8 @@ export interface ColabOneCompletedWorkflowRecord {
   workflowName: string;
   completedAt: number;
   outputCount: number;
+  batchTaskCount?: number;
+  batchTaskIds?: string[];
 }
 
 function isValidUnixSeconds(val: unknown): val is number {
@@ -20,25 +22,33 @@ function isValidUnixSeconds(val: unknown): val is number {
 }
 
 export function resolveColabOneTaskCompletedAt(
-  task: Pick<TaskStatus, "finished_at" | "created_at" | "elapsed_seconds">,
+  task: Pick<
+    TaskStatus,
+    "finished_at" | "started_at" | "created_at" | "elapsed_seconds"
+  >,
   fallbackSec?: number,
 ): number {
   if (isValidUnixSeconds(task.finished_at)) {
     return task.finished_at;
   }
+  const startBase = isValidUnixSeconds(task.started_at)
+    ? task.started_at
+    : isValidUnixSeconds(task.created_at)
+      ? task.created_at
+      : 0;
   if (
-    isValidUnixSeconds(task.created_at) &&
+    startBase > 0 &&
     typeof task.elapsed_seconds === "number" &&
     Number.isFinite(task.elapsed_seconds) &&
     task.elapsed_seconds >= 0
   ) {
-    return task.created_at + task.elapsed_seconds;
+    return startBase + task.elapsed_seconds;
   }
   if (isValidUnixSeconds(fallbackSec)) {
     return fallbackSec;
   }
-  if (isValidUnixSeconds(task.created_at)) {
-    return task.created_at;
+  if (startBase > 0) {
+    return startBase;
   }
   return 0;
 }
@@ -74,7 +84,7 @@ export function formatColabOneCompletionClockTime(
 export function findColabOneGroupForCompletedBanner(
   banner: Pick<
     ColabOneCompletedWorkflowRecord,
-    "groupId" | "taskId" | "workflowId" | "completedAt"
+    "groupId" | "taskId" | "workflowId" | "completedAt" | "batchTaskIds"
   > | null,
   groupedOutputs: readonly ColabOneOutputGroup[],
 ): ColabOneOutputGroup | null {
@@ -93,6 +103,16 @@ export function findColabOneGroupForCompletedBanner(
       (g) => g.taskId && g.taskId === banner.taskId,
     );
     if (byTask) return byTask;
+  }
+  if (banner.batchTaskIds && banner.batchTaskIds.length > 0) {
+    for (let i = banner.batchTaskIds.length - 1; i >= 0; i -= 1) {
+      const batchTaskId = banner.batchTaskIds[i];
+      if (!batchTaskId) continue;
+      const byBatchTask = groupedOutputs.find(
+        (g) => g.taskId && g.taskId === batchTaskId,
+      );
+      if (byBatchTask) return byBatchTask;
+    }
   }
   if (banner.workflowId) {
     const byWorkflow = groupedOutputs.find(
@@ -361,11 +381,12 @@ export interface ColabOneCompletionBannerTracker {
   sync: (
     input: ColabOneCompletionBannerSyncInput,
   ) => ColabOneCompletedWorkflowRecord | null;
+  consumeNewlyCompleted: () => ColabOneCompletedWorkflowRecord[];
   dismiss: (scope: string, scopedKey: string) => void;
   reset: () => void;
 }
 
-interface ObservedRunningComfyTask {
+interface ObservedActiveComfyTask {
   id: string;
   workflowId: string;
   workflowName: string;
@@ -376,11 +397,18 @@ export function createColabOneCompletionBannerTracker(): ColabOneCompletionBanne
   let hydrated = false;
   let lastScope = "";
   let lastRuntimeId = "";
+  let prevHadActiveWorkflow = false;
   const seededRuntimeIds = new Set<string>();
   const seenCompletedTaskIds = new Set<string>();
-  const observedRunningTasks = new Map<string, ObservedRunningComfyTask>();
+  const observedActiveTasks = new Map<string, ObservedActiveComfyTask>();
+  const batchCompletedTasks = new Map<
+    string,
+    ColabOneCompletedWorkflowRecord
+  >();
+  let batchHadBoundOutputs = false;
   const dismissedInMemory = new Map<string, string>();
   let pendingRecord: ColabOneCompletedWorkflowRecord | null = null;
+  let lastTickNewlyCompleted: ColabOneCompletedWorkflowRecord[] = [];
 
   function isDismissed(scope: string, key: string): boolean {
     const scopedKey = `${scope}::${key}`;
@@ -395,6 +423,53 @@ export function createColabOneCompletionBannerTracker(): ColabOneCompletionBanne
     return false;
   }
 
+  function clearBatchState() {
+    batchCompletedTasks.clear();
+    batchHadBoundOutputs = false;
+    pendingRecord = null;
+  }
+
+  function buildTaskCompletedRecord(
+    task: TaskStatus,
+    activeMeta: ObservedActiveComfyTask | undefined,
+    groupedOutputs: readonly ColabOneOutputGroup[],
+    workflows: readonly WorkflowTemplate[],
+    defaultWorkflowName: string,
+    nowSec: number,
+  ): ColabOneCompletedWorkflowRecord {
+    const matchedGroup = groupedOutputs.find(
+      (g) => g.taskId && g.taskId === task.id,
+    );
+    const completedAt = resolveColabOneTaskCompletedAt(
+      task,
+      matchedGroup?.createdAt || nowSec,
+    );
+    const workflowId =
+      task.model_id ||
+      matchedGroup?.workflowId ||
+      activeMeta?.workflowId ||
+      "";
+    const workflowName = resolveWorkflowLabel(
+      workflowId,
+      matchedGroup?.workflowName ||
+        task.workflow_name ||
+        activeMeta?.workflowName ||
+        "",
+      workflows,
+      defaultWorkflowName,
+    );
+    const idAnchor = task.id || matchedGroup?.id || "latest";
+    return {
+      key: idAnchor,
+      taskId: task.id,
+      groupId: matchedGroup?.id || "",
+      workflowId,
+      workflowName,
+      completedAt,
+      outputCount: matchedGroup ? getGroupOutputCount(matchedGroup) : 0,
+    };
+  }
+
   function seedBaseline(
     tasks: readonly TaskStatus[] | undefined,
     workflows: readonly WorkflowTemplate[],
@@ -402,41 +477,56 @@ export function createColabOneCompletionBannerTracker(): ColabOneCompletionBanne
     nowSec: number,
   ) {
     seenCompletedTaskIds.clear();
-    observedRunningTasks.clear();
+    observedActiveTasks.clear();
+    clearBatchState();
     for (const task of tasks || []) {
       if (task.kind !== "comfyui_run" || !task.id) continue;
-      if (task.state === "running") {
-        observedRunningTasks.set(task.id, {
+      if (task.state === "running" || task.state === "queued") {
+        observedActiveTasks.set(task.id, {
           id: task.id,
           workflowId: task.model_id || "",
           workflowName: resolveWorkflowLabel(
             task.model_id || "",
-            "",
+            task.workflow_name || "",
             workflows,
             defaultWorkflowName,
           ),
-          startedAt: isValidUnixSeconds(task.created_at)
-            ? task.created_at
-            : nowSec,
+          startedAt: isValidUnixSeconds(task.started_at)
+            ? task.started_at
+            : isValidUnixSeconds(task.created_at)
+              ? task.created_at
+              : nowSec,
         });
       } else if (task.state === "completed") {
         seenCompletedTaskIds.add(task.id);
       }
     }
+    prevHadActiveWorkflow = observedActiveTasks.size > 0;
   }
 
   function reset() {
     hydrated = false;
     lastScope = "";
     lastRuntimeId = "";
+    prevHadActiveWorkflow = false;
     seededRuntimeIds.clear();
     seenCompletedTaskIds.clear();
-    observedRunningTasks.clear();
-    pendingRecord = null;
+    observedActiveTasks.clear();
+    clearBatchState();
+    lastTickNewlyCompleted = [];
+  }
+
+  function consumeNewlyCompleted(): ColabOneCompletedWorkflowRecord[] {
+    if (lastTickNewlyCompleted.length === 0) {
+      return [];
+    }
+    const records = lastTickNewlyCompleted.map((item) => ({ ...item }));
+    lastTickNewlyCompleted = [];
+    return records;
   }
 
   function dismiss(scope: string, scopedKey: string) {
-    pendingRecord = null;
+    clearBatchState();
     if (scope && scopedKey) {
       dismissedInMemory.set(scope, scopedKey);
       writeColabOneDismissedCompletedBannerKey(scope, scopedKey);
@@ -446,6 +536,8 @@ export function createColabOneCompletionBannerTracker(): ColabOneCompletionBanne
   function sync(
     input: ColabOneCompletionBannerSyncInput,
   ): ColabOneCompletedWorkflowRecord | null {
+    lastTickNewlyCompleted = [];
+
     const {
       loaded,
       scope,
@@ -472,8 +564,9 @@ export function createColabOneCompletionBannerTracker(): ColabOneCompletionBanne
       lastScope = normalizedScope;
       hydrated = false;
       lastRuntimeId = normalizedRuntimeId;
+      prevHadActiveWorkflow = false;
       seededRuntimeIds.clear();
-      pendingRecord = null;
+      clearBatchState();
     }
 
     if (!hydrated) {
@@ -489,23 +582,41 @@ export function createColabOneCompletionBannerTracker(): ColabOneCompletionBanne
     if (normalizedRuntimeId) {
       if (lastRuntimeId && normalizedRuntimeId !== lastRuntimeId) {
         lastRuntimeId = normalizedRuntimeId;
-        pendingRecord = null;
+        prevHadActiveWorkflow = false;
         seenCompletedTaskIds.clear();
-        observedRunningTasks.clear();
+        observedActiveTasks.clear();
+        clearBatchState();
       } else if (!lastRuntimeId) {
         lastRuntimeId = normalizedRuntimeId;
       }
       if (!seededRuntimeIds.has(normalizedRuntimeId)) {
         if (runtimeState === "ready" || hasRuntimeTasks) {
           seededRuntimeIds.add(normalizedRuntimeId);
-          pendingRecord = null;
           seedBaseline(tasks, workflows, defaultWorkflowName, nowSec);
         } else {
-          pendingRecord = null;
+          prevHadActiveWorkflow = false;
+          clearBatchState();
         }
         return null;
       }
     }
+
+    const hasActiveWorkflow = (tasks || []).some(
+      (task) =>
+        task.kind === "comfyui_run" &&
+        Boolean(task.id) &&
+        (task.state === "running" || task.state === "queued"),
+    );
+
+    if (!prevHadActiveWorkflow && hasActiveWorkflow) {
+      clearBatchState();
+    }
+
+    const isFreshIdleCompletion =
+      !prevHadActiveWorkflow &&
+      !hasActiveWorkflow &&
+      observedActiveTasks.size === 0;
+    let clearedStaleBatchForFreshCompletion = false;
 
     const currentTaskIds = new Set<string>();
     const currentCompletedTaskIds = new Set<string>();
@@ -513,83 +624,71 @@ export function createColabOneCompletionBannerTracker(): ColabOneCompletionBanne
     for (const task of tasks || []) {
       if (task.kind !== "comfyui_run" || !task.id) continue;
       currentTaskIds.add(task.id);
-      if (task.state === "running") {
-        observedRunningTasks.set(task.id, {
+      if (task.state === "running" || task.state === "queued") {
+        observedActiveTasks.set(task.id, {
           id: task.id,
           workflowId: task.model_id || "",
           workflowName: resolveWorkflowLabel(
             task.model_id || "",
-            "",
+            task.workflow_name || "",
             workflows,
             defaultWorkflowName,
           ),
-          startedAt: isValidUnixSeconds(task.created_at)
-            ? task.created_at
-            : nowSec,
+          startedAt: isValidUnixSeconds(task.started_at)
+            ? task.started_at
+            : isValidUnixSeconds(task.created_at)
+              ? task.created_at
+              : nowSec,
         });
         pendingRecord = null;
       } else if (task.state === "failed" || task.state === "cancelled") {
-        observedRunningTasks.delete(task.id);
+        observedActiveTasks.delete(task.id);
       } else if (task.state === "completed") {
         currentCompletedTaskIds.add(task.id);
-        const wasRunning = observedRunningTasks.has(task.id);
+        const wasActive = observedActiveTasks.has(task.id);
         const isNewlyCompleted = !seenCompletedTaskIds.has(task.id);
-        if (wasRunning || isNewlyCompleted) {
-          const runningMeta = observedRunningTasks.get(task.id);
-          observedRunningTasks.delete(task.id);
+        if (wasActive || isNewlyCompleted) {
+          if (isFreshIdleCompletion && !clearedStaleBatchForFreshCompletion) {
+            clearBatchState();
+            clearedStaleBatchForFreshCompletion = true;
+          }
+          const activeMeta = observedActiveTasks.get(task.id);
+          observedActiveTasks.delete(task.id);
           seenCompletedTaskIds.add(task.id);
-          const matchedGroup = groupedOutputs.find(
-            (g) => g.taskId && g.taskId === task.id,
-          );
-          const completedAt = resolveColabOneTaskCompletedAt(
+          const candidate = buildTaskCompletedRecord(
             task,
-            matchedGroup?.createdAt || nowSec,
-          );
-          const workflowId =
-            task.model_id ||
-            matchedGroup?.workflowId ||
-            runningMeta?.workflowId ||
-            "";
-          const workflowName = resolveWorkflowLabel(
-            workflowId,
-            matchedGroup?.workflowName || runningMeta?.workflowName || "",
+            activeMeta,
+            groupedOutputs,
             workflows,
             defaultWorkflowName,
+            nowSec,
           );
-          const idAnchor = task.id || matchedGroup?.id || "latest";
-          const candidate: ColabOneCompletedWorkflowRecord = {
-            key: idAnchor,
-            taskId: task.id,
-            groupId: matchedGroup?.id || "",
-            workflowId,
-            workflowName,
-            completedAt,
-            outputCount: matchedGroup ? getGroupOutputCount(matchedGroup) : 0,
-          };
-          if (!isDismissed(normalizedScope, candidate.key)) {
-            pendingRecord = candidate;
+          lastTickNewlyCompleted.push({ ...candidate });
+          batchCompletedTasks.set(task.id, candidate);
+          if (candidate.groupId) {
+            batchHadBoundOutputs = true;
           }
         }
       }
     }
 
     // Handle workflow auto-release / VM drop where outputs arrive after runtime leaves `tasks`.
-    if (observedRunningTasks.size > 0) {
-      for (const [tid, runningMeta] of Array.from(observedRunningTasks.entries())) {
+    if (observedActiveTasks.size > 0) {
+      for (const [tid, activeMeta] of Array.from(observedActiveTasks.entries())) {
         if (currentTaskIds.has(tid)) continue;
         const matchedGroup = groupedOutputs.find(
           (g) => g.taskId && g.taskId === tid,
         );
         if (matchedGroup) {
-          observedRunningTasks.delete(tid);
+          observedActiveTasks.delete(tid);
           seenCompletedTaskIds.add(tid);
           const completedAt = isValidUnixSeconds(matchedGroup.createdAt)
             ? matchedGroup.createdAt
             : nowSec;
-          const workflowId = matchedGroup.workflowId || runningMeta.workflowId;
+          const workflowId = matchedGroup.workflowId || activeMeta.workflowId;
           const workflowName = resolveWorkflowLabel(
             workflowId,
-            matchedGroup.workflowName || runningMeta.workflowName,
+            matchedGroup.workflowName || activeMeta.workflowName,
             workflows,
             defaultWorkflowName,
           );
@@ -602,77 +701,202 @@ export function createColabOneCompletionBannerTracker(): ColabOneCompletionBanne
             completedAt,
             outputCount: getGroupOutputCount(matchedGroup),
           };
-          if (!isDismissed(normalizedScope, candidate.key)) {
-            pendingRecord = candidate;
-          }
+          lastTickNewlyCompleted.push({ ...candidate });
+          batchCompletedTasks.set(tid, candidate);
+          batchHadBoundOutputs = true;
         }
       }
     }
 
-    if (pendingRecord) {
-      if (isDismissed(normalizedScope, pendingRecord.key)) {
-        pendingRecord = null;
-      } else if (pendingRecord.groupId) {
+    prevHadActiveWorkflow = hasActiveWorkflow;
+
+    if (hasActiveWorkflow) {
+      pendingRecord = null;
+      return null;
+    }
+
+    if (batchCompletedTasks.size === 0) {
+      pendingRecord = null;
+      return null;
+    }
+
+    if (batchCompletedTasks.size === 1) {
+      const [singleTaskId, singleEntry] = Array.from(
+        batchCompletedTasks.entries(),
+      )[0];
+      let record =
+        pendingRecord &&
+        !pendingRecord.batchTaskCount &&
+        pendingRecord.taskId === singleTaskId
+          ? pendingRecord
+          : { ...singleEntry };
+
+      if (isDismissed(normalizedScope, record.key)) {
+        clearBatchState();
+        return null;
+      }
+
+      if (record.groupId) {
         const existingGroup =
-          groupedOutputs.find((g) => g.id === pendingRecord!.groupId) ||
-          (pendingRecord.taskId
-            ? groupedOutputs.find((g) => g.taskId === pendingRecord!.taskId)
+          groupedOutputs.find((g) => g.id === record.groupId) ||
+          (record.taskId
+            ? groupedOutputs.find((g) => g.taskId === record.taskId)
             : undefined);
         if (!existingGroup || existingGroup.items.length === 0) {
-          pendingRecord = null;
-        } else {
-          pendingRecord = {
-            ...pendingRecord,
-            groupId: existingGroup.id,
-            workflowName: resolveWorkflowLabel(
-              existingGroup.workflowId || pendingRecord.workflowId,
-              existingGroup.workflowName || pendingRecord.workflowName,
-              workflows,
-              defaultWorkflowName,
-            ),
-            outputCount: getGroupOutputCount(existingGroup),
-          };
+          clearBatchState();
+          return null;
         }
+        record = {
+          ...record,
+          groupId: existingGroup.id,
+          workflowName: resolveWorkflowLabel(
+            existingGroup.workflowId || record.workflowId,
+            existingGroup.workflowName || record.workflowName,
+            workflows,
+            defaultWorkflowName,
+          ),
+          outputCount: getGroupOutputCount(existingGroup),
+        };
+        batchHadBoundOutputs = true;
       } else {
         const matched = findColabOneGroupForCompletedBanner(
-          pendingRecord,
+          record,
           groupedOutputs,
         );
         const taskMatches = Boolean(
-          matched && pendingRecord.taskId && matched.taskId === pendingRecord.taskId,
+          matched && record.taskId && matched.taskId === record.taskId,
         );
         const workflowHeuristicMatches = Boolean(
           matched &&
-            (!pendingRecord.taskId || !matched.taskId) &&
-            pendingRecord.workflowId &&
-            matched.workflowId === pendingRecord.workflowId &&
+            (!record.taskId || !matched.taskId) &&
+            record.workflowId &&
+            matched.workflowId === record.workflowId &&
             isValidUnixSeconds(matched.createdAt) &&
-            matched.createdAt >= pendingRecord.completedAt - 120,
+            matched.createdAt >= record.completedAt - 120,
         );
         if (matched && (taskMatches || workflowHeuristicMatches)) {
-          pendingRecord = {
-            ...pendingRecord,
+          record = {
+            ...record,
             groupId: matched.id,
             workflowName: resolveWorkflowLabel(
-              matched.workflowId || pendingRecord.workflowId,
-              matched.workflowName || pendingRecord.workflowName,
+              matched.workflowId || record.workflowId,
+              matched.workflowName || record.workflowName,
               workflows,
               defaultWorkflowName,
             ),
             outputCount: getGroupOutputCount(matched),
           };
+          batchHadBoundOutputs = true;
         } else if (
-          pendingRecord.taskId &&
-          !currentCompletedTaskIds.has(pendingRecord.taskId) &&
+          record.taskId &&
+          !currentCompletedTaskIds.has(record.taskId) &&
           runtimeState === "ready"
         ) {
-          pendingRecord = null;
+          clearBatchState();
+          return null;
         }
+      }
+
+      batchCompletedTasks.set(singleTaskId, record);
+      pendingRecord = record;
+      return { ...record };
+    }
+
+    const batchEntries = Array.from(batchCompletedTasks.entries());
+    const batchTaskIds = batchEntries.map(([tid]) => tid);
+    const batchKey = `batch:${[...batchTaskIds].sort().join(",")}`;
+
+    if (isDismissed(normalizedScope, batchKey)) {
+      clearBatchState();
+      return null;
+    }
+
+    const batchIdSet = new Set<string>(batchTaskIds);
+    const groupByTaskId = new Map<string, ColabOneOutputGroup>();
+    for (const group of groupedOutputs) {
+      if (
+        group.taskId &&
+        batchIdSet.has(group.taskId) &&
+        group.items.length > 0 &&
+        !groupByTaskId.has(group.taskId)
+      ) {
+        groupByTaskId.set(group.taskId, group);
       }
     }
 
-    return pendingRecord ? { ...pendingRecord } : null;
+    let totalOutputCount = 0;
+    let matchedGroupCount = 0;
+    let anchorEntry: ColabOneCompletedWorkflowRecord = batchEntries[0][1];
+    let latestMatchedGroup: ColabOneOutputGroup | null = null;
+    let latestMatchedAt = -1;
+
+    for (const [tid, entry] of batchEntries) {
+      const matchedGroup = groupByTaskId.get(tid);
+      let updatedEntry = entry;
+      if (matchedGroup) {
+        matchedGroupCount += 1;
+        const groupOutputCount = getGroupOutputCount(matchedGroup);
+        totalOutputCount += groupOutputCount;
+        updatedEntry = {
+          ...entry,
+          groupId: matchedGroup.id,
+          workflowId: matchedGroup.workflowId || entry.workflowId,
+          workflowName: resolveWorkflowLabel(
+            matchedGroup.workflowId || entry.workflowId,
+            matchedGroup.workflowName || entry.workflowName,
+            workflows,
+            defaultWorkflowName,
+          ),
+          outputCount: groupOutputCount,
+        };
+        batchCompletedTasks.set(tid, updatedEntry);
+        const candidateAt = isValidUnixSeconds(updatedEntry.completedAt)
+          ? updatedEntry.completedAt
+          : matchedGroup.createdAt;
+        if (candidateAt >= latestMatchedAt) {
+          latestMatchedAt = candidateAt;
+          latestMatchedGroup = matchedGroup;
+        }
+      }
+      if (updatedEntry.completedAt >= anchorEntry.completedAt) {
+        anchorEntry = updatedEntry;
+      }
+    }
+
+    if (matchedGroupCount > 0) {
+      batchHadBoundOutputs = true;
+    } else if (batchHadBoundOutputs) {
+      clearBatchState();
+      return null;
+    } else if (
+      runtimeState === "ready" &&
+      !batchTaskIds.some((tid) => currentCompletedTaskIds.has(tid))
+    ) {
+      clearBatchState();
+      return null;
+    }
+
+    const anchorGroup =
+      groupByTaskId.get(anchorEntry.taskId) || latestMatchedGroup;
+    const consolidated: ColabOneCompletedWorkflowRecord = {
+      key: batchKey,
+      taskId: anchorEntry.taskId,
+      groupId: anchorGroup?.id || "",
+      workflowId: anchorEntry.workflowId,
+      workflowName: resolveWorkflowLabel(
+        anchorEntry.workflowId,
+        anchorEntry.workflowName,
+        workflows,
+        defaultWorkflowName,
+      ),
+      completedAt: anchorEntry.completedAt,
+      outputCount: totalOutputCount,
+      batchTaskCount: batchTaskIds.length,
+      batchTaskIds: [...batchTaskIds],
+    };
+    pendingRecord = consolidated;
+    return { ...consolidated, batchTaskIds: [...batchTaskIds] };
   }
 
-  return { sync, dismiss, reset };
+  return { sync, consumeNewlyCompleted, dismiss, reset };
 }

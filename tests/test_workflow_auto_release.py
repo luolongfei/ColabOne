@@ -248,26 +248,36 @@ def test_auto_release_can_be_armed_mid_run_and_disarmed_mid_run(tmp_path, monkey
 
 def test_auto_release_aborts_on_workflow_failure_or_sync_failure(tmp_path, monkeypatch):
     monkeypatch.setenv("TBE_RUNTIME_ADDR", "127.0.0.1:9999")
-    drive = FakeDrive(connected=True)
-    rt = _make_runtime(tmp_path, drive)
-    wf_id = rt.comfy.store.list_workflows()[0]["id"]
 
-    # 1) Workflow fails -> keep instance, do NOT release.
+    # 1) Workflow fails with zero outputs: still auto-releases to avoid burning CU overnight.
+    drive_fail = FakeDrive(connected=True)
+    rt_fail = _make_runtime(tmp_path / "case1", drive_fail)
+    wf_id = rt_fail.comfy.store.list_workflows()[0]["id"]
+
     def fail_workflow(task, req):
         raise RuntimeError("CUDA out of memory")
 
-    monkeypatch.setattr(rt.comfy, "run_workflow", fail_workflow)
-    snap1 = rt.run_comfyui_workflow(
+    monkeypatch.setattr(rt_fail.comfy, "run_workflow", fail_workflow)
+    snap1 = rt_fail.run_comfyui_workflow(
         {"workflow_id": wf_id, "auto_release_after_sync": True}
     )
-    assert _wait_until(lambda: rt.tasks[snap1["id"]].state == "failed")
-    ar1 = rt.workflow_auto_release_status()
+    assert _wait_until(lambda: rt_fail.tasks[snap1["id"]].state == "failed")
+    assert _wait_until(
+        lambda: rt_fail.workflow_auto_release_status()["state"] == "released"
+    )
+    ar1 = rt_fail.workflow_auto_release_status()
     assert ar1["enabled"] is False
-    assert ar1["state"] == "skipped"
-    assert rt.release_prepared is False
-    assert drive.unmount_calls == 0
+    assert ar1["state"] == "released"
+    assert rt_fail.release_prepared is True
+    assert rt_fail.auto_releasing is True
+    assert drive_fail.unmount_calls == 1
+    rt_fail.http.post.assert_called_once_with(
+        "http://127.0.0.1:9999/unassign", data=b"", timeout=10
+    )
 
-    # 2) Workflow succeeds but Drive export fails -> keep instance, report error!
+    # 2) Workflow succeeds but Drive export fails: keep instance, report error!
+    drive = FakeDrive(connected=True)
+    rt = _make_runtime(tmp_path / "case23", drive)
     drive.fail_export = True
 
     def ok_workflow(task, req):
@@ -296,7 +306,7 @@ def test_auto_release_aborts_on_workflow_failure_or_sync_failure(tmp_path, monke
     assert drive.unmount_calls == 0
     assert rt.http.post.call_count == 0
 
-    # 3) Export succeeds but workspace sync fails -> keep instance!
+    # 3) Export succeeds but workspace sync fails: keep instance!
     drive.fail_export = False
     drive.fail_push = True
     snap3 = rt.run_comfyui_workflow(
@@ -546,3 +556,116 @@ def test_unassign_failure_keeps_releasing_state_instead_of_false_released(tmp_pa
     ar = rt.workflow_auto_release_status()
     assert ar["state"] == "releasing"
     assert ar["enabled"] is False
+
+
+def test_zero_output_completed_workflow_aborts_while_all_failed_uses_honest_messages(
+    tmp_path, monkeypatch
+):
+    import requests
+
+    monkeypatch.setenv("TBE_RUNTIME_ADDR", "127.0.0.1:9999")
+
+    # 1) Host workflow completes normally yet produces ZERO outputs (e.g., missing SaveImage node):
+    #    must abort auto-release with state="failed" and keep the instance alive!
+    drive_zero = FakeDrive(connected=True)
+    rt_zero = _make_runtime(tmp_path / "zero_completed", drive_zero)
+    wf_id = rt_zero.comfy.store.list_workflows()[0]["id"]
+    monkeypatch.setattr(rt_zero.comfy, "run_workflow", lambda task, req: [])
+
+    s_zero = rt_zero.run_comfyui_workflow(
+        {"workflow_id": wf_id, "auto_release_after_sync": True}
+    )
+    assert _wait_until(lambda: rt_zero.tasks[s_zero["id"]].state == "completed")
+    assert _wait_until(lambda: not rt_zero._workflow_worker_active)
+    ar_zero = rt_zero.workflow_auto_release_status()
+    assert ar_zero["enabled"] is False
+    assert ar_zero["state"] == "failed"
+    assert ar_zero["error"] == "本次工作流未产生可同步的输出作品，已保留当前实例"
+    assert rt_zero.release_prepared is False
+    assert drive_zero.unmount_calls == 0
+    assert rt_zero.http.post.call_count == 0
+
+    # 2) All-failed 0-output batch still auto-releases, using honest queue-ended messages (NOT "输出作品已同步")!
+    drive_fail = FakeDrive(connected=True)
+    rt_fail = _make_runtime(tmp_path / "all_failed_honest", drive_fail)
+    monkeypatch.setattr(
+        rt_fail.comfy,
+        "run_workflow",
+        lambda task, req: (_ for _ in ()).throw(RuntimeError("OOM failure")),
+    )
+    s_fail = rt_fail.run_comfyui_workflow(
+        {"workflow_id": wf_id, "auto_release_after_sync": True}
+    )
+    assert _wait_until(lambda: rt_fail.tasks[s_fail["id"]].state == "failed")
+    assert _wait_until(
+        lambda: rt_fail.workflow_auto_release_status()["state"] == "released"
+    )
+    ar_fail = rt_fail.workflow_auto_release_status()
+    assert ar_fail["exported"] == []
+    assert ar_fail["message"] == "工作流队列已结束，实例已完成自动释放"
+    assert "输出作品已同步" not in ar_fail["message"]
+    assert rt_fail.release_prepared is True
+
+    # 3) All-failed 0-output unassign retry also uses honest retry message.
+    drive_retry = FakeDrive(connected=True)
+    rt_retry = _make_runtime(tmp_path / "all_failed_retry", drive_retry)
+    rt_retry.http.post.side_effect = requests.ConnectionError("transient outage")
+    monkeypatch.setattr("server.runtime.time.sleep", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        rt_retry.comfy,
+        "run_workflow",
+        lambda task, req: (_ for _ in ()).throw(RuntimeError("OOM retry")),
+    )
+    rt_retry.run_comfyui_workflow(
+        {"workflow_id": wf_id, "auto_release_after_sync": True}
+    )
+    assert _wait_until(lambda: rt_retry.http.post.call_count == 3)
+    assert _wait_until(
+        lambda: rt_retry.workflow_auto_release_status().get("message")
+        == "工作流队列已结束，正在重试释放实例…"
+    )
+    ar_retry = rt_retry.workflow_auto_release_status()
+    assert ar_retry["state"] == "releasing"
+    assert ar_retry["exported"] == []
+
+    # 3b) When start_background retries unassign on an all-failed 0-output release, message stays honest.
+    rt_retry.http.post.side_effect = None
+    ok_resp = Mock()
+    ok_resp.raise_for_status = Mock()
+    rt_retry.http.post.return_value = ok_resp
+
+    class _ImmediateWaitEvent:
+        def __init__(self):
+            self._stopped = False
+
+        def is_set(self):
+            return self._stopped
+
+        def set(self):
+            self._stopped = True
+
+        def wait(self, _timeout=None):
+            return self._stopped
+
+    rt_retry.stopping = _ImmediateWaitEvent()
+    rt_retry.start_background()
+    assert _wait_until(
+        lambda: rt_retry.workflow_auto_release_status()["state"] == "released"
+    )
+    rt_retry.stopping.set()
+    ar_bg = rt_retry.workflow_auto_release_status()
+    assert ar_bg["message"] == "工作流队列已结束，实例已完成自动释放"
+    assert "输出作品已同步" not in ar_bg["message"]
+
+    # 4) _finalize_comfyui_workflow_auto_release respects bound_tid guard.
+    rt_guard = _make_runtime(tmp_path / "bound_tid_guard", FakeDrive(connected=True))
+    rt_guard.set_comfyui_auto_release(True)
+    with rt_guard.lock:
+        rt_guard._workflow_auto_release["task_id"] = "other-task-id"
+    dummy_task = Mock()
+    dummy_task.id = "different-task-id"
+    dummy_task.outputs = []
+    rt_guard._finalize_comfyui_workflow_auto_release(dummy_task)
+    assert rt_guard.workflow_auto_release_status()["state"] == "armed"
+    assert rt_guard.workflow_auto_release_status()["task_id"] == "other-task-id"
+

@@ -21,6 +21,7 @@ import {
   PhImage,
   PhLinkBreak,
   PhMoon,
+  PhQueue,
   PhSparkle,
   PhSun,
   PhWifiSlash,
@@ -71,6 +72,7 @@ import {
   formatColabOneCompletionClockTime,
   type ColabOneCompletedWorkflowRecord,
 } from "./colabOneWorkflowCompletionBanner";
+import { resolveColabOneWorkflowQueueView } from "./colabOneWorkflowQueue";
 import {
   colabOneAntdLocale,
   colabOneLocaleCode,
@@ -413,6 +415,28 @@ const isBusyOther = computed(() =>
   Boolean(gpuReady.value && snapshot.value.share?.busy_other),
 );
 
+const shareQueueView = computed(() =>
+  resolveColabOneWorkflowQueueView({
+    state: snapshot.value,
+    isShareMode: true,
+    shareBusyOther: isBusyOther.value,
+  }),
+);
+
+const guestQueuedTasks = computed(() => shareQueueView.value.queuedTasks);
+
+const hasGuestActiveQueue = computed(
+  () => hasGuestRunningTask.value || guestQueuedTasks.value.length > 0,
+);
+
+const hostAutoReleaseArmed = computed(
+  () => shareQueueView.value.hostAutoReleaseArmed,
+);
+
+const hasOtherRunningWorkflow = computed(
+  () => shareQueueView.value.hasOtherRunningWorkflow,
+);
+
 const shareDriveExportReady = computed(() =>
   Boolean(
     gpuReady.value &&
@@ -460,12 +484,54 @@ watch(
       defaultWorkflowName: t("comfy.defaultWorkflowName"),
       nowSec: clockNow.value / 1000,
     });
+    const newlyCompleted = completionBannerTracker.consumeNewlyCompleted();
+    const hasRemainingActiveWorkflow =
+      gpuReady.value &&
+      Boolean(
+        shareQueueView.value.runningTask || guestQueuedTasks.value.length > 0,
+      );
+    if (
+      newlyCompleted.length > 0 &&
+      hasGuestActiveQueue.value &&
+      hasRemainingActiveWorkflow
+    ) {
+      for (const completedItem of newlyCompleted) {
+        const rawName = completedItem.workflowName;
+        const completedTaskId = completedItem.taskId;
+        const capturedOutputCount = completedItem.outputCount;
+        toastManager.push({
+          kind: "success",
+          group: "queue-task-finished",
+          dedupeKey: `queue-task-finished:${completedTaskId || completedItem.key}`,
+          durationMs: 4200,
+          resolveText: () => {
+            const name = rawName
+              ? tb(rawName)
+              : t("comfy.defaultWorkflowName");
+            const liveGroup = completedTaskId
+              ? groupedOutputs.value.find(
+                  (group) => group.taskId && group.taskId === completedTaskId,
+                )
+              : undefined;
+            const liveOutputCount = liveGroup
+              ? liveGroup.primaryCount || liveGroup.items.length
+              : capturedOutputCount;
+            return liveOutputCount > 0
+              ? t("comfy.queueTaskFinishedToast", {
+                  name,
+                  count: liveOutputCount,
+                })
+              : t("comfy.queueTaskFinishedToastSingle", { name });
+          },
+        });
+      }
+    }
   },
   { immediate: true },
 );
 
 const latestCompletedDockBanner = computed(() => {
-  if (sessionExpired.value || hasGuestRunningTask.value) {
+  if (sessionExpired.value || hasGuestActiveQueue.value) {
     return null;
   }
   const record = completedDockRecord.value;
@@ -476,10 +542,34 @@ const latestCompletedDockBanner = computed(() => {
     record.completedAt,
     clockNow.value,
   );
-  if (!timeText) return null;
+  const batchCount =
+    typeof record.batchTaskCount === "number" && record.batchTaskCount > 1
+      ? record.batchTaskCount
+      : 1;
+  if (batchCount === 1 && !timeText) return null;
   const workflowLabel = record.workflowName
     ? tb(record.workflowName)
     : t("comfy.defaultWorkflowName");
+  if (batchCount > 1) {
+    return {
+      ...record,
+      scope,
+      scopedKey,
+      timeText,
+      workflowLabel,
+      summaryText:
+        record.outputCount > 0
+          ? t("comfy.latestCompletedBatchText", {
+              tasks: batchCount,
+              outputs: record.outputCount,
+            })
+          : t("comfy.latestCompletedBatchTextNoCount", {
+              tasks: batchCount,
+            }),
+      countText: "",
+      viewBtnLabel: t("comfy.latestCompletedBatchViewBtn"),
+    };
+  }
   return {
     ...record,
     scope,
@@ -494,6 +584,7 @@ const latestCompletedDockBanner = computed(() => {
       record.outputCount > 1
         ? t("comfy.latestCompletedCount", { count: record.outputCount })
         : "",
+    viewBtnLabel: t("comfy.latestCompletedViewBtn"),
   };
 });
 
@@ -515,6 +606,10 @@ function openLatestCompletedDockOutput() {
     workflowName: banner.workflowName,
     completedAt: banner.completedAt,
     outputCount: banner.outputCount,
+    ...(banner.batchTaskCount ? { batchTaskCount: banner.batchTaskCount } : {}),
+    ...(banner.batchTaskIds?.length
+      ? { batchTaskIds: [...banner.batchTaskIds] }
+      : {}),
   };
   dismissLatestCompletedDockBanner();
   if (connectionLost.value && !hasSnapshot.value) return;
@@ -544,7 +639,15 @@ const headerStatus = computed(() => {
       label: t("workflowShare.guestStatusRunning"),
     };
   }
-  if (isBusyOther.value) {
+  if (guestQueuedTasks.value.length > 0) {
+    return {
+      kind: "running" as const,
+      label: t("workflowShare.guestStatusQueued", {
+        count: guestQueuedTasks.value.length,
+      }),
+    };
+  }
+  if (isBusyOther.value || hostAutoReleaseArmed.value) {
     return {
       kind: "busy" as const,
       label: t("workflowShare.guestStatusBusyOther"),
@@ -886,8 +989,8 @@ onUnmounted(() => {
               v-if="!sessionExpired"
               class="co-share-outputs-btn"
               :class="{
-                'is-running': hasGuestRunningTask,
-                'is-compact-icon': !hasGuestRunningTask && outputsCount === 0,
+                'is-running': hasGuestActiveQueue,
+                'is-compact-icon': !hasGuestActiveQueue && outputsCount === 0,
               }"
               :disabled="connectionLost && !hasSnapshot"
               :aria-label="t('workflowShare.guestOutputsBtn')"
@@ -899,7 +1002,7 @@ onUnmounted(() => {
                 {{ t("workflowShare.guestOutputsBtn") }}
               </span>
               <ABadge
-                v-if="hasGuestRunningTask"
+                v-if="hasGuestActiveQueue"
                 status="processing"
                 class="co-share-outputs-pulse"
               />
@@ -1033,7 +1136,22 @@ onUnmounted(() => {
             </div>
           </div>
           <div
-            v-else-if="!initialLoading && isBusyOther && !hasGuestRunningTask"
+            v-else-if="!initialLoading && gpuReady && hostAutoReleaseArmed"
+            class="co-share-banner is-busy"
+            role="status"
+            data-testid="workflow-share-autorelease-blocked-banner"
+          >
+            <div class="co-share-banner-icon" aria-hidden="true">
+              <PhHourglassMedium :size="19" weight="duotone" />
+            </div>
+            <div class="co-share-banner-copy">
+              <strong>{{
+                t("workflowShare.guestQueueHostAutoReleaseBlocked")
+              }}</strong>
+            </div>
+          </div>
+          <div
+            v-else-if="!initialLoading && isBusyOther && !hasGuestActiveQueue"
             class="co-share-banner is-busy"
             role="status"
             data-testid="workflow-share-busy-banner"
@@ -1044,6 +1162,29 @@ onUnmounted(() => {
             <div class="co-share-banner-copy">
               <strong>{{ t("workflowShare.guestBusyOtherBannerTitle") }}</strong>
               <p>{{ t("workflowShare.guestBusyOtherBannerDesc") }}</p>
+            </div>
+          </div>
+          <div
+            v-else-if="
+              !initialLoading &&
+              gpuReady &&
+              !isBusyOther &&
+              !hostAutoReleaseArmed &&
+              !hasGuestActiveQueue &&
+              hasOtherRunningWorkflow &&
+              shareQueueView.supported
+            "
+            class="co-share-banner is-info"
+            role="status"
+            data-testid="workflow-share-other-running-banner"
+          >
+            <div class="co-share-banner-icon" aria-hidden="true">
+              <PhQueue :size="19" weight="duotone" />
+            </div>
+            <div class="co-share-banner-copy">
+              <strong>{{
+                t("workflowShare.guestQueueOtherRunningHint")
+              }}</strong>
             </div>
           </div>
 
@@ -1112,7 +1253,7 @@ onUnmounted(() => {
                 @click="openLatestCompletedDockOutput"
               >
                 <template #icon><PhImage :size="14" /></template>
-                {{ t("comfy.latestCompletedViewBtn") }}
+                {{ latestCompletedDockBanner.viewBtnLabel }}
               </AButton>
               <AButton
                 size="small"
@@ -1127,18 +1268,18 @@ onUnmounted(() => {
           </div>
         </ACard>
       </div>
-
-      <ColabOneToastHost
-        :items="toastManager.items.value"
-        placement="top"
-        :top-offset-px="activeToastTopOffsetPx"
-        :left-offset-px="toastHorizontalBounds.leftOffsetPx"
-        :right-offset-px="toastHorizontalBounds.rightOffsetPx"
-        @pause="toastManager.pause"
-        @resume="toastManager.resume"
-        @dismiss="toastManager.dismiss"
-      />
     </div>
+
+    <ColabOneToastHost
+      :items="toastManager.items.value"
+      placement="top"
+      :top-offset-px="activeToastTopOffsetPx"
+      :left-offset-px="toastHorizontalBounds.leftOffsetPx"
+      :right-offset-px="toastHorizontalBounds.rightOffsetPx"
+      @pause="toastManager.pause"
+      @resume="toastManager.resume"
+      @dismiss="toastManager.dismiss"
+    />
   </AConfigProvider>
 </template>
 
@@ -1510,6 +1651,11 @@ onUnmounted(() => {
   background: var(--co-warning-bg);
 }
 
+.co-share-banner.is-info {
+  border-color: color-mix(in srgb, var(--co-accent) 32%, var(--co-border));
+  background: var(--co-selected);
+}
+
 .co-share-banner-icon {
   width: 34px;
   height: 34px;
@@ -1527,9 +1673,15 @@ onUnmounted(() => {
   color: var(--co-warning-text);
 }
 
+.co-share-banner.is-info .co-share-banner-icon {
+  background: color-mix(in srgb, var(--co-accent) 16%, transparent);
+  color: var(--co-accent-strong);
+}
+
 .co-share-banner-copy {
   min-width: 0;
   flex: 1;
+  align-self: center;
 }
 
 .co-share-banner-copy strong {
@@ -1543,6 +1695,10 @@ onUnmounted(() => {
 .co-share-banner.is-busy .co-share-banner-copy strong,
 .co-share-banner.is-reconnecting .co-share-banner-copy strong {
   color: var(--co-warning-text);
+}
+
+.co-share-banner.is-info .co-share-banner-copy strong {
+  color: var(--co-accent-strong);
 }
 
 .co-share-banner-copy p {

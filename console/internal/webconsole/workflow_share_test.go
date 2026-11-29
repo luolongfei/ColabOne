@@ -697,7 +697,7 @@ func TestWorkflowShareCommandWhitelistOwnershipAndSanitization(t *testing.T) {
 							"queue_pending":      0,
 							"error":              "",
 							"canvas":             map[string]any{"url": "https://secret-canvas.example.com"},
-							"auto_release":       map[string]any{"enabled": true, "state": "armed"},
+							"auto_release":       map[string]any{"enabled": false, "state": "idle", "task_id": "secret-auto-release-task"},
 						},
 						"tasks": tasks,
 						"idle": map[string]any{
@@ -1000,7 +1000,7 @@ func TestWorkflowShareCommandWhitelistOwnershipAndSanitization(t *testing.T) {
 		"secret host log",
 		"secret-llm",
 		"secret-canvas.example.com",
-		"auto_release",
+		"secret-auto-release-task",
 		"cu_consumed",
 		"cu_rate",
 		"cu_estimated",
@@ -1030,6 +1030,9 @@ func TestWorkflowShareCommandWhitelistOwnershipAndSanitization(t *testing.T) {
 		t.Fatalf("unexpected guest share metadata: %+v", shareMeta)
 	}
 	guestRT := shareAsMap(guestSnap["runtime"])
+	if _, hasHostAR := shareAsMap(guestRT["comfyui"])["auto_release"]; hasHostAR {
+		t.Fatalf("host runtime.comfyui.auto_release must not leak into guest snapshot")
+	}
 	if !shareAsBool(guestRT["drive_export_ready"]) {
 		t.Fatalf("expected runtime.drive_export_ready=true")
 	}
@@ -2182,7 +2185,8 @@ func TestWorkflowShareTaskTrackingFallbackLiveStudioAndAutoRelease(t *testing.T)
 	liveStudioOn = false
 	mu.Unlock()
 
-	// 2. auto_release protection: without comfyui_share_guard -> 409; with comfyui_share_guard -> injects skip_auto_release=true.
+	// 2. auto_release protection: once host arms auto_release, new guest submissions are rejected with 409
+	// even when comfyui_share_guard is present; normal guest runs always inject skip_auto_release=true.
 	mu.Lock()
 	autoReleaseOn = true
 	mu.Unlock()
@@ -2197,14 +2201,21 @@ func TestWorkflowShareTaskTrackingFallbackLiveStudioAndAutoRelease(t *testing.T)
 	mu.Unlock()
 	if rec := doShareCommand(t, wc.Handler(), host, cookieA, "comfyui.run", map[string]any{
 		"workflow_id": "digital-human-longcat",
+	}, nil); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "暂不可新入队") {
+		t.Fatalf("auto_release armed with comfyui_share_guard expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	autoReleaseOn = false
+	mu.Unlock()
+	if rec := doShareCommand(t, wc.Handler(), host, cookieA, "comfyui.run", map[string]any{
+		"workflow_id": "digital-human-longcat",
 	}, nil); rec.Code != http.StatusOK {
-		t.Fatalf("auto_release with comfyui_share_guard expected 200, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("comfyui.run with auto_release disabled expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 	mu.Lock()
 	if !shareAsBool(lastRunPayload["skip_auto_release"]) {
-		t.Fatalf("expected skip_auto_release=true injected when auto_release enabled + comfyui_share_guard")
+		t.Fatalf("expected skip_auto_release=true injected for guest comfyui.run")
 	}
-	autoReleaseOn = false
 	mu.Unlock()
 	// Even when auto_release is off and client sends skip_auto_release=false, server forces skip_auto_release=true
 	// so mid-run host auto_release arming can never bind to or be disarmed by a guest workflow task.
@@ -3275,3 +3286,708 @@ func TestWorkflowShareGuestOutputsPreserveGroupingMetadata(t *testing.T) {
 		t.Fatalf("local_path must be stripped from guest output: %#v", filtered)
 	}
 }
+
+func TestWorkflowShareQueuePrivacyIsolationClearAndAutoRelease(t *testing.T) {
+	clock := newFakeClock(time.Date(2026, 11, 29, 8, 0, 0, 0, time.UTC))
+
+	hostRunID := "10000000000000000000000000000001"
+	guestAQ1ID := "20000000000000000000000000000002"
+	hostQ2ID := "30000000000000000000000000000003"
+	guestBQ3ID := "40000000000000000000000000000004"
+	guestAQ4ID := "50000000000000000000000000000005"
+	guestARunID := "60000000000000000000000000000006"
+	hostDownloadID := "70000000000000000000000000000007"
+
+	var (
+		mu                  sync.Mutex
+		capabilities        = []string{"comfyui", "comfyui_share_guard", "comfyui_workflow_queue"}
+		autoRelease         = map[string]any{"enabled": false, "state": "idle"}
+		comfyQueueRunning   = 1
+		comfyQueuePending   = 0
+		wfQueueLimit        = 10
+		wfQueuePending      = 4
+		tasks               = []map[string]any{}
+		cancelledTaskIDs      = []string{}
+		queueClearPayloads    = [][]string{}
+		queueClearInjectExtra = false
+	)
+
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir:  t.TempDir(),
+		Vault:      newMemoryVault(),
+		FrontendFS: sampleFrontendFS,
+		Now:        clock.Now,
+		CallBridge: func(ctx context.Context, action string, payload map[string]any) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch action {
+			case "snapshot":
+				snap := map[string]any{
+					"runtime": map[string]any{
+						"id":           "rt-queue-vm",
+						"state":        "ready",
+						"capabilities": capabilities,
+						"comfyui": map[string]any{
+							"installed":              true,
+							"running":                true,
+							"state":                  "ready",
+							"queue_running":          comfyQueueRunning,
+							"queue_pending":          comfyQueuePending,
+							"workflow_queue_limit":   wfQueueLimit,
+							"workflow_queue_pending": wfQueuePending,
+							"auto_release":           autoRelease,
+						},
+						"tasks": tasks,
+					},
+					"workflows": []map[string]any{
+						{"id": "digital-human-longcat", "name": "LongCat"},
+					},
+					"comfy_outputs": []any{},
+				}
+				b, _ := json.Marshal(snap)
+				return string(b), nil
+			case "comfyui.run":
+				nowF := float64(clock.Now().Unix())
+				res := map[string]any{
+					"id":             guestAQ1ID,
+					"kind":           "comfyui_run",
+					"model_id":       "digital-human-longcat",
+					"state":          "queued",
+					"queue_position": 1,
+					"summary":        "guest A item 1",
+					"workflow_name":  "LongCat",
+					"guest_share":    true,
+					"created_at":     nowF,
+				}
+				b, _ := json.Marshal(res)
+				return string(b), nil
+			case "task.cancel":
+				tid := strings.TrimSpace(shareAsString(payload["id"]))
+				cancelledTaskIDs = append(cancelledTaskIDs, tid)
+				return fmt.Sprintf(`{"ok":true,"task":{"id":%q,"state":"cancelled"}}`, tid), nil
+			case "comfyui.queue.clear":
+				var reqIDs []string
+				switch raw := payload["task_ids"].(type) {
+				case []string:
+					reqIDs = append([]string(nil), raw...)
+				case []any:
+					for _, item := range raw {
+						reqIDs = append(reqIDs, shareAsString(item))
+					}
+				}
+				queueClearPayloads = append(queueClearPayloads, reqIDs)
+				respIDs := append([]string(nil), reqIDs...)
+				if queueClearInjectExtra {
+					respIDs = append(respIDs, hostQ2ID, guestBQ3ID, "not-valid-hex")
+				}
+				b, _ := json.Marshal(map[string]any{
+					"ok":            true,
+					"cancelled_ids": respIDs,
+				})
+				return string(b), nil
+			default:
+				return `{"ok":true}`, nil
+			}
+		},
+	})
+	defer wc.Close()
+
+	host := "127.0.0.1:3232"
+	shareA, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
+		Label:       "Guest Queue A",
+		WorkflowIDs: []string{"digital-human-longcat"},
+		TTLMode:     WorkflowShareTTLForever,
+	})
+	if err != nil {
+		t.Fatalf("create shareA: %v", err)
+	}
+	shareB, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
+		Label:       "Guest Queue B",
+		WorkflowIDs: []string{"digital-human-longcat"},
+		TTLMode:     WorkflowShareTTLForever,
+	})
+	if err != nil {
+		t.Fatalf("create shareB: %v", err)
+	}
+	cookieA := activateShareCookie(t, wc.Handler(), host, extractShareKeyFromURL(t, shareA.URL))
+	cookieB := activateShareCookie(t, wc.Handler(), host, extractShareKeyFromURL(t, shareB.URL))
+
+	// 1. Submit queued comfyui.run for Share A: response preserves queue fields and strips guest_share.
+	runRec := doShareCommand(t, wc.Handler(), host, cookieA, "comfyui.run", map[string]any{
+		"workflow_id": "digital-human-longcat",
+	}, nil)
+	if runRec.Code != http.StatusOK {
+		t.Fatalf("queued comfyui.run expected 200, got %d: %s", runRec.Code, runRec.Body.String())
+	}
+	if strings.Contains(runRec.Body.String(), "guest_share") {
+		t.Fatalf("guest_share must never leak in comfyui.run response: %s", runRec.Body.String())
+	}
+	var runResp map[string]any
+	if err := json.Unmarshal(runRec.Body.Bytes(), &runResp); err != nil {
+		t.Fatalf("decode runResp: %v", err)
+	}
+	if shareAsString(runResp["state"]) != "queued" || int(shareAsFloat64(runResp["queue_position"])) != 1 ||
+		shareAsString(runResp["summary"]) != "guest A item 1" || shareAsString(runResp["workflow_name"]) != "LongCat" {
+		t.Fatalf("unexpected queued comfyui.run response: %+v", runResp)
+	}
+
+	// Register additional ownership for Share A (guestAQ4ID) and Share B (guestBQ3ID).
+	baseTs := float64(clock.Now().Unix())
+	wc.recordShareTask(shareA.ID, guestAQ4ID, "digital-human-longcat", "rt-queue-vm", nil, baseTs+4, false)
+	wc.recordShareTask(shareB.ID, guestBQ3ID, "digital-human-longcat", "rt-queue-vm", nil, baseTs+3, false)
+
+	// Populate global runtime.tasks out of order to verify deterministic queue_ahead sorting.
+	mu.Lock()
+	tasks = []map[string]any{
+		{
+			"id":             guestAQ4ID,
+			"kind":           "comfyui_run",
+			"model_id":       "digital-human-longcat",
+			"state":          "queued",
+			"queue_position": 4,
+			"summary":        "guest A item 2",
+			"workflow_name":  "LongCat",
+			"guest_share":    true,
+			"created_at":     baseTs + 4,
+		},
+		{
+			"id":            hostRunID,
+			"kind":          "comfyui_run",
+			"model_id":      "fashion-tryon-h3",
+			"state":         "running",
+			"summary":       "host private running prompt",
+			"workflow_name": "Host Secret WF",
+			"guest_share":   false,
+			"created_at":    baseTs,
+			"started_at":    baseTs + 0.5,
+		},
+		{
+			"id":             guestBQ3ID,
+			"kind":           "comfyui_run",
+			"model_id":       "digital-human-longcat",
+			"state":          "queued",
+			"queue_position": 3,
+			"summary":        "guest B private prompt",
+			"workflow_name":  "LongCat",
+			"guest_share":    true,
+			"created_at":     baseTs + 3,
+		},
+		{
+			"id":             hostQ2ID,
+			"kind":           "comfyui_run",
+			"model_id":       "fashion-tryon-h3",
+			"state":          "queued",
+			"queue_position": 2,
+			"summary":        "host private queued prompt",
+			"workflow_name":  "Host Secret WF",
+			"guest_share":    false,
+			"created_at":     baseTs + 2,
+		},
+		{
+			"id":             guestAQ1ID,
+			"kind":           "comfyui_run",
+			"model_id":       "digital-human-longcat",
+			"state":          "queued",
+			"queue_position": 1,
+			"summary":        "guest A item 1",
+			"workflow_name":  "LongCat",
+			"guest_share":    true,
+			"created_at":     baseTs + 1,
+		},
+	}
+	mu.Unlock()
+
+	getSnap := func(cookie *http.Cookie) (map[string]any, string) {
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/api/share/snapshot", nil)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		wc.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("share snapshot expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode snapshot: %v", err)
+		}
+		return out, rec.Body.String()
+	}
+
+	// 2. Verify Share A snapshot privacy isolation, accurate queue_ahead, and share metadata.
+	snapA, rawA := getSnap(cookieA)
+	for _, secret := range []string{
+		hostRunID, hostQ2ID, guestBQ3ID,
+		"host private running prompt", "host private queued prompt", "guest B private prompt",
+		"Host Secret WF", "guest_share",
+	} {
+		if strings.Contains(rawA, secret) {
+			t.Fatalf("sensitive string %q leaked into Share A snapshot: %s", secret, rawA)
+		}
+	}
+	shareMetaA := shareAsMap(snapA["share"])
+	if !shareAsBool(shareMetaA["queue_supported"]) ||
+		int(shareAsFloat64(shareMetaA["queue_limit"])) != 10 ||
+		int(shareAsFloat64(shareMetaA["queue_pending"])) != 4 ||
+		!shareAsBool(shareMetaA["queue_running_other"]) ||
+		shareAsBool(shareMetaA["busy_other"]) ||
+		shareAsBool(shareMetaA["host_auto_release_armed"]) {
+		t.Fatalf("unexpected Share A queue share metadata: %+v", shareMetaA)
+	}
+	comfyA := shareAsMap(shareAsMap(snapA["runtime"])["comfyui"])
+	if int(shareAsFloat64(comfyA["workflow_queue_limit"])) != 10 ||
+		int(shareAsFloat64(comfyA["workflow_queue_pending"])) != 4 ||
+		int(shareAsFloat64(comfyA["queue_running"])) != 0 {
+		t.Fatalf("unexpected Share A comfyui metadata: %+v", comfyA)
+	}
+	tasksA := shareAsSlice(shareAsMap(snapA["runtime"])["tasks"])
+	if len(tasksA) != 2 {
+		t.Fatalf("expected Share A to see exactly 2 owned tasks, got %d: %+v", len(tasksA), tasksA)
+	}
+	aheadByID := map[string]int{}
+	for _, rawT := range tasksA {
+		tm := shareAsMap(rawT)
+		aheadByID[shareAsString(tm["id"])] = int(shareAsFloat64(tm["queue_ahead"]))
+		if _, hasGS := tm["guest_share"]; hasGS {
+			t.Fatalf("guest_share field leaked into task: %+v", tm)
+		}
+	}
+	if aheadByID[guestAQ1ID] != 1 || aheadByID[guestAQ4ID] != 4 {
+		t.Fatalf("unexpected queue_ahead for Share A tasks: %+v", aheadByID)
+	}
+
+	// Verify Share B sees ONLY guestBQ3ID with queue_ahead=3.
+	snapB, rawB := getSnap(cookieB)
+	if strings.Contains(rawB, "guest A item") || strings.Contains(rawB, hostRunID) {
+		t.Fatalf("Share A or host task leaked into Share B snapshot: %s", rawB)
+	}
+	tasksB := shareAsSlice(shareAsMap(snapB["runtime"])["tasks"])
+	if len(tasksB) != 1 || shareAsString(shareAsMap(tasksB[0])["id"]) != guestBQ3ID ||
+		int(shareAsFloat64(shareAsMap(tasksB[0])["queue_ahead"])) != 3 {
+		t.Fatalf("unexpected Share B tasks: %+v", tasksB)
+	}
+
+	// 3. Queued guest task is NOT prematurely marked FinishedAt and survives beyond workflowShareTaskRetention.
+	clock.Advance(5 * time.Minute)
+	_, _ = getSnap(cookieA)
+	wc.mu.RLock()
+	ttQ1, existsQ1 := wc.shareTasks[guestAQ1ID]
+	ttQ4, existsQ4 := wc.shareTasks[guestAQ4ID]
+	wc.mu.RUnlock()
+	if !existsQ1 || ttQ1.FinishedAt != 0 || !existsQ4 || ttQ4.FinishedAt != 0 {
+		t.Fatalf("queued guest tasks must remain unfinished and retained, got q1=(%v,%+v) q4=(%v,%+v)", existsQ1, ttQ1, existsQ4, ttQ4)
+	}
+
+	// 4. Guest comfyui.run rejected with 409 whenever host auto_release is armed (enabled OR state in armed/syncing/releasing/released).
+	for _, arCase := range []map[string]any{
+		{"enabled": true, "state": "idle"},
+		{"enabled": false, "state": "armed"},
+		{"enabled": false, "state": "syncing"},
+		{"enabled": false, "state": "releasing"},
+		{"enabled": false, "state": "released"},
+	} {
+		mu.Lock()
+		autoRelease = arCase
+		mu.Unlock()
+		snapAR, _ := getSnap(cookieA)
+		if !shareAsBool(shareAsMap(snapAR["share"])["host_auto_release_armed"]) {
+			t.Fatalf("expected host_auto_release_armed=true for %+v", arCase)
+		}
+		recAR := doShareCommand(t, wc.Handler(), host, cookieA, "comfyui.run", map[string]any{
+			"workflow_id": "digital-human-longcat",
+		}, nil)
+		if recAR.Code != http.StatusConflict || !strings.Contains(recAR.Body.String(), "宿主机已开启任务完成后自动释放算力，暂不可新入队") {
+			t.Fatalf("expected 409 rejection for auto_release=%+v, got %d: %s", arCase, recAR.Code, recAR.Body.String())
+		}
+	}
+	mu.Lock()
+	autoRelease = map[string]any{"enabled": false, "state": "idle"}
+	mu.Unlock()
+
+	// 5. Guest comfyui.queue.clear atomically forwards ONLY Share A's queued task_ids to comfyui.queue.clear
+	// (never calling task.cancel, never touching running/host/Share B tasks, and sanitizing returned cancelled_ids).
+	wc.recordShareTask(shareA.ID, guestARunID, "digital-human-longcat", "rt-queue-vm", nil, baseTs+0.5, true)
+	mu.Lock()
+	tasks = append(tasks, map[string]any{
+		"id":         guestARunID,
+		"kind":       "comfyui_run",
+		"model_id":   "digital-human-longcat",
+		"state":      "running",
+		"created_at": baseTs + 0.5,
+		"started_at": baseTs + 0.6,
+	})
+	cancelledTaskIDs = nil
+	queueClearPayloads = nil
+	queueClearInjectExtra = true
+	mu.Unlock()
+
+	clearRec := doShareCommand(t, wc.Handler(), host, cookieA, "comfyui.queue.clear", map[string]any{}, nil)
+	if clearRec.Code != http.StatusOK {
+		t.Fatalf("guest comfyui.queue.clear expected 200, got %d: %s", clearRec.Code, clearRec.Body.String())
+	}
+	var clearResp map[string]any
+	if err := json.Unmarshal(clearRec.Body.Bytes(), &clearResp); err != nil {
+		t.Fatalf("decode clearResp: %v", err)
+	}
+	gotCancelled := shareAsSlice(clearResp["cancelled_ids"])
+	if !shareAsBool(clearResp["ok"]) || len(gotCancelled) != 2 ||
+		shareAsString(gotCancelled[0]) != guestAQ1ID || shareAsString(gotCancelled[1]) != guestAQ4ID {
+		t.Fatalf("expected only Share A queued tasks [q1, q4] in sanitized response, got %+v", clearResp)
+	}
+	mu.Lock()
+	if len(cancelledTaskIDs) != 0 {
+		t.Fatalf("atomic guest queue clear must NOT loop task.cancel, got %+v", cancelledTaskIDs)
+	}
+	if len(queueClearPayloads) != 1 || len(queueClearPayloads[0]) != 2 ||
+		queueClearPayloads[0][0] != guestAQ1ID || queueClearPayloads[0][1] != guestAQ4ID {
+		t.Fatalf("expected single scoped comfyui.queue.clear with [q1, q4], got %+v", queueClearPayloads)
+	}
+	// When guest has no queued tasks left, return empty immediately without invoking bridge comfyui.queue.clear.
+	tasks = []map[string]any{
+		{
+			"id":         guestARunID,
+			"kind":       "comfyui_run",
+			"model_id":   "digital-human-longcat",
+			"state":      "running",
+			"created_at": baseTs + 0.5,
+			"started_at": baseTs + 0.6,
+		},
+	}
+	queueClearPayloads = nil
+	mu.Unlock()
+
+	emptyClearRec := doShareCommand(t, wc.Handler(), host, cookieA, "comfyui.queue.clear", map[string]any{}, nil)
+	if emptyClearRec.Code != http.StatusOK {
+		t.Fatalf("empty guest comfyui.queue.clear expected 200, got %d: %s", emptyClearRec.Code, emptyClearRec.Body.String())
+	}
+	var emptyClearResp map[string]any
+	if err := json.Unmarshal(emptyClearRec.Body.Bytes(), &emptyClearResp); err != nil {
+		t.Fatalf("decode emptyClearResp: %v", err)
+	}
+	if !shareAsBool(emptyClearResp["ok"]) || len(shareAsSlice(emptyClearResp["cancelled_ids"])) != 0 {
+		t.Fatalf("expected empty cancelled_ids, got %+v", emptyClearResp)
+	}
+	mu.Lock()
+	if len(queueClearPayloads) != 0 {
+		t.Fatalf("expected zero bridge comfyui.queue.clear calls when guest has no queued tasks, got %+v", queueClearPayloads)
+	}
+	mu.Unlock()
+
+	// 6. Legacy remote WITHOUT comfyui_workflow_queue preserves busy_other=true when host runs a workflow.
+	mu.Lock()
+	capabilities = []string{"comfyui", "comfyui_share_guard"}
+	tasks = []map[string]any{
+		{
+			"id":         hostRunID,
+			"kind":       "comfyui_run",
+			"model_id":   "fashion-tryon-h3",
+			"state":      "running",
+			"created_at": baseTs,
+		},
+	}
+	wfQueueLimit = 0
+	wfQueuePending = 0
+	mu.Unlock()
+	snapLegacy, _ := getSnap(cookieA)
+	shareLegacy := shareAsMap(snapLegacy["share"])
+	if shareAsBool(shareLegacy["queue_supported"]) || !shareAsBool(shareLegacy["busy_other"]) || !shareAsBool(shareLegacy["queue_running_other"]) {
+		t.Fatalf("legacy remote expected queue_supported=false, busy_other=true, queue_running_other=true, got %+v", shareLegacy)
+	}
+
+	// 7. Native Canvas direct prompt (no comfyui_run task, comfyui.queue_running=1) still marks busy_other=true even with queue support.
+	mu.Lock()
+	capabilities = []string{"comfyui", "comfyui_share_guard", "comfyui_workflow_queue"}
+	tasks = []map[string]any{}
+	comfyQueueRunning = 1
+	comfyQueuePending = 0
+	mu.Unlock()
+	snapCanvas, _ := getSnap(cookieA)
+	if !shareAsBool(shareAsMap(snapCanvas["share"])["busy_other"]) {
+		t.Fatalf("expected native canvas direct prompt to mark busy_other=true")
+	}
+
+	// 8. Non-comfyui_run host task (download) still marks busy_other=true even with queue support.
+	mu.Lock()
+	comfyQueueRunning = 0
+	tasks = []map[string]any{
+		{
+			"id":         hostDownloadID,
+			"kind":       "download",
+			"model_id":   "some-model",
+			"state":      "running",
+			"created_at": baseTs,
+		},
+	}
+	mu.Unlock()
+	snapDl, _ := getSnap(cookieA)
+	if !shareAsBool(shareAsMap(snapDl["share"])["busy_other"]) || shareAsBool(shareAsMap(snapDl["share"])["queue_running_other"]) {
+		t.Fatalf("expected non-comfyui_run host task to mark busy_other=true and queue_running_other=false, got %+v", snapDl["share"])
+	}
+}
+
+func TestWorkflowShareTaskCancelResponseSanitized(t *testing.T) {
+	clock := newFakeClock(time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC))
+	ownedTaskID := "1234567890abcdef1234567890abcdef"
+
+	var (
+		mu             sync.Mutex
+		bridgeResponse string
+	)
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir:  t.TempDir(),
+		Vault:      newMemoryVault(),
+		FrontendFS: sampleFrontendFS,
+		Now:        clock.Now,
+		CallBridge: func(ctx context.Context, action string, payload map[string]any) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if action == "task.cancel" {
+				return bridgeResponse, nil
+			}
+			return `{"ok":true}`, nil
+		},
+	})
+	defer wc.Close()
+
+	share, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
+		Label:       "Cancel Sanitize",
+		WorkflowIDs: []string{"digital-human-longcat"},
+		TTLMode:     WorkflowShareTTLForever,
+	})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+	wc.recordShareTask(share.ID, ownedTaskID, "digital-human-longcat", "rt-1", nil, float64(clock.Now().Unix()), true)
+
+	host := "127.0.0.1:3232"
+	cookie := activateShareCookie(t, wc.Handler(), host, extractShareKeyFromURL(t, share.URL))
+
+	// 1) Bridge returns full task object containing logs, guest_share, raw host error path/token, and extra top-level secrets.
+	mu.Lock()
+	bridgeResponse = `{
+		"ok": true,
+		"internal_debug": "/home/secret/host.log",
+		"task": {
+			"id": "1234567890abcdef1234567890abcdef",
+			"kind": "comfyui_run",
+			"state": "cancelled",
+			"message": "已取消排队",
+			"guest_share": true,
+			"logs": [{"seq": 1, "level": "info", "message": "secret /content/ComfyUI/private.py hf_abcdefgh123456"}],
+			"error": "Traceback (most recent call last): /content/ComfyUI/main.py hf_secretToken99999"
+		}
+	}`
+	mu.Unlock()
+
+	rec := doShareCommand(t, wc.Handler(), host, cookie, "task.cancel", map[string]any{"id": ownedTaskID}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for task.cancel, got %d: %s", rec.Code, rec.Body.String())
+	}
+	rawBody := rec.Body.String()
+	for _, forbidden := range []string{
+		"internal_debug", "guest_share", "logs", "/content/", "/home/secret", "hf_abcdefgh", "hf_secretToken", "Traceback",
+	} {
+		if strings.Contains(rawBody, forbidden) {
+			t.Fatalf("sensitive field/data %q leaked in guest task.cancel response: %s", forbidden, rawBody)
+		}
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !shareAsBool(resp["ok"]) {
+		t.Fatalf("expected ok=true, got %+v", resp)
+	}
+	taskMap := shareAsMap(resp["task"])
+	if taskMap == nil || shareAsString(taskMap["id"]) != ownedTaskID ||
+		shareAsString(taskMap["state"]) != "cancelled" || shareAsString(taskMap["message"]) != "已取消排队" {
+		t.Fatalf("unexpected sanitized task payload: %+v", taskMap)
+	}
+	if !strings.Contains(shareAsString(taskMap["error"]), "操作暂时不可用") {
+		t.Fatalf("expected raw host error replaced by safe guest error, got %q", shareAsString(taskMap["error"]))
+	}
+
+	// 2) Non-JSON / raw bridge payload must NEVER be written through verbatim.
+	mu.Lock()
+	bridgeResponse = `raw unparsed secret /etc/passwd hf_leak123456789`
+	mu.Unlock()
+
+	recRaw := doShareCommand(t, wc.Handler(), host, cookie, "task.cancel", map[string]any{"id": ownedTaskID}, nil)
+	if recRaw.Code != http.StatusOK {
+		t.Fatalf("expected 200 for non-JSON bridge response, got %d: %s", recRaw.Code, recRaw.Body.String())
+	}
+	if strings.Contains(recRaw.Body.String(), "/etc/passwd") || strings.Contains(recRaw.Body.String(), "hf_leak") {
+		t.Fatalf("raw bridge string leaked in task.cancel response: %s", recRaw.Body.String())
+	}
+	var respRaw map[string]any
+	if err := json.Unmarshal(recRaw.Body.Bytes(), &respRaw); err != nil || !shareAsBool(respRaw["ok"]) {
+		t.Fatalf("expected clean {ok:true} fallback, got %s", recRaw.Body.String())
+	}
+}
+
+func TestWorkflowShareQueuedTaskNeverStealsFallbackOutputs(t *testing.T) {
+	clock := newFakeClock(time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC))
+	baseTs := float64(clock.Now().Unix())
+
+	queuedTaskID := "aaaa1111111111111111111111111111"
+	runningQueueCapTaskID := "bbbb2222222222222222222222222222"
+	legacyQueuedTaskID := "cccc3333333333333333333333333333"
+	hostOutNoTaskID := "dddd4444444444444444444444444444"
+	guestExplicitOutID := "eeee5555555555555555555555555555"
+
+	var (
+		mu             sync.Mutex
+		nextRunTaskID  = queuedTaskID
+		nextRunState   = "queued"
+		snapCaps       = []string{"comfyui", "comfyui_share_guard", "comfyui_workflow_queue"}
+		snapTasks      = []map[string]any{}
+		snapOutputs    = []map[string]any{}
+	)
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir:  t.TempDir(),
+		Vault:      newMemoryVault(),
+		FrontendFS: sampleFrontendFS,
+		Now:        clock.Now,
+		CallBridge: func(ctx context.Context, action string, payload map[string]any) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch action {
+			case "snapshot":
+				b, _ := json.Marshal(map[string]any{
+					"runtime": map[string]any{
+						"id":           "rt-fb-iso",
+						"state":        "ready",
+						"capabilities": snapCaps,
+						"comfyui": map[string]any{
+							"installed": true,
+							"running":   true,
+							"state":     "ready",
+						},
+						"tasks": snapTasks,
+					},
+					"workflows": []map[string]any{
+						{"id": "digital-human-longcat", "name": "LongCat"},
+					},
+					"comfy_outputs": snapOutputs,
+				})
+				return string(b), nil
+			case "comfyui.run":
+				b, _ := json.Marshal(map[string]any{
+					"id":         nextRunTaskID,
+					"kind":       "comfyui_run",
+					"model_id":   "digital-human-longcat",
+					"state":      nextRunState,
+					"created_at": baseTs,
+				})
+				return string(b), nil
+			default:
+				return `{"ok":true}`, nil
+			}
+		},
+	})
+	defer wc.Close()
+
+	share, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
+		Label:       "Fallback Isolation",
+		WorkflowIDs: []string{"digital-human-longcat"},
+		TTLMode:     WorkflowShareTTLForever,
+	})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+	host := "127.0.0.1:3232"
+	cookie := activateShareCookie(t, wc.Handler(), host, extractShareKeyFromURL(t, share.URL))
+
+	// 1) Guest comfyui.run on queue-capable remote marks FallbackClosed=true both for queued and running states.
+	if rec := doShareCommand(t, wc.Handler(), host, cookie, "comfyui.run", map[string]any{
+		"workflow_id": "digital-human-longcat",
+	}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("queued comfyui.run failed: %d %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	nextRunTaskID = runningQueueCapTaskID
+	nextRunState = "running"
+	mu.Unlock()
+	if rec := doShareCommand(t, wc.Handler(), host, cookie, "comfyui.run", map[string]any{
+		"workflow_id": "digital-human-longcat",
+	}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("running comfyui.run on queue-capable remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	wc.mu.RLock()
+	if !wc.shareTasks[queuedTaskID].FallbackClosed {
+		wc.mu.RUnlock()
+		t.Fatalf("expected queued guest task to have FallbackClosed=true")
+	}
+	if !wc.shareTasks[runningQueueCapTaskID].FallbackClosed {
+		wc.mu.RUnlock()
+		t.Fatalf("expected guest task on queue-capable remote to have FallbackClosed=true")
+	}
+	wc.mu.RUnlock()
+
+	// 2) Even if a tracked task has FallbackClosed=false, queue-capable runtime skips fallback branch entirely,
+	//    while explicit task_id attribution continues to work.
+	wc.recordShareTask(share.ID, legacyQueuedTaskID, "digital-human-longcat", "rt-fb-iso", nil, baseTs, false)
+	mu.Lock()
+	snapCaps = []string{"comfyui", "comfyui_share_guard", "comfyui_workflow_queue"}
+	snapTasks = []map[string]any{
+		{"id": legacyQueuedTaskID, "kind": "comfyui_run", "model_id": "digital-human-longcat", "state": "running", "created_at": baseTs},
+	}
+	snapOutputs = []map[string]any{
+		{
+			"id":          hostOutNoTaskID,
+			"workflow_id": "digital-human-longcat",
+			"filename":    "host_no_tid.mp4",
+			"created_at":  baseTs + 2,
+		},
+		{
+			"id":          guestExplicitOutID,
+			"workflow_id": "digital-human-longcat",
+			"task_id":     queuedTaskID,
+			"filename":    "guest_explicit.mp4",
+			"created_at":  baseTs + 3,
+		},
+	}
+	mu.Unlock()
+
+	req := httptest.NewRequest(http.MethodGet, "http://"+host+"/api/share/snapshot", nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	wc.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("share snapshot failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if wc.ownsOutputForShare(share.ID, hostOutNoTaskID) {
+		t.Fatalf("fallback attribution must be disabled on comfyui_workflow_queue remotes")
+	}
+	if !wc.ownsOutputForShare(share.ID, guestExplicitOutID) {
+		t.Fatalf("explicit task_id attribution must still work on queue-capable remotes")
+	}
+
+	// 3) Even on a runtime WITHOUT comfyui_workflow_queue capability, a tracked task whose live state is "queued"
+	//    must NEVER steal an untagged host output via fallback attribution.
+	mu.Lock()
+	snapCaps = []string{"comfyui", "comfyui_share_guard"}
+	snapTasks = []map[string]any{
+		{"id": legacyQueuedTaskID, "kind": "comfyui_run", "model_id": "digital-human-longcat", "state": "queued", "created_at": baseTs},
+	}
+	snapOutputs = []map[string]any{
+		{
+			"id":          hostOutNoTaskID,
+			"workflow_id": "digital-human-longcat",
+			"filename":    "host_no_tid.mp4",
+			"created_at":  baseTs + 2,
+		},
+	}
+	mu.Unlock()
+
+	req2 := httptest.NewRequest(http.MethodGet, "http://"+host+"/api/share/snapshot", nil)
+	req2.AddCookie(cookie)
+	rec2 := httptest.NewRecorder()
+	wc.Handler().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("legacy snapshot failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+	if wc.ownsOutputForShare(share.ID, hostOutNoTaskID) {
+		t.Fatalf("queued tracked task must NEVER steal fallback output even without comfyui_workflow_queue capability")
+	}
+}
+

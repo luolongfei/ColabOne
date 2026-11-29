@@ -133,6 +133,34 @@ describe("colabOneWorkflowCompletionBanner", () => {
     ).toBe(1730000042);
   });
 
+  it("prefers started_at + elapsed_seconds over created_at when finished_at is absent", () => {
+    // Queued for 600s, ran for 30s => completedAt should be started_at + 30
+    expect(
+      resolveColabOneTaskCompletedAt({
+        created_at: 1730000000,
+        started_at: 1730000600,
+        elapsed_seconds: 30,
+      }),
+    ).toBe(1730000630);
+
+    // Falls back to created_at + elapsed_seconds when started_at is null
+    expect(
+      resolveColabOneTaskCompletedAt({
+        created_at: 1730000000,
+        started_at: null,
+        elapsed_seconds: 30,
+      }),
+    ).toBe(1730000030);
+
+    // Falls back to started_at when elapsed_seconds and fallbackSec are absent
+    expect(
+      resolveColabOneTaskCompletedAt({
+        created_at: 1730000000,
+        started_at: 1730000600,
+      }),
+    ).toBe(1730000600);
+  });
+
   it("hides stale session record once all its outputs are deleted or task leaves runtime", () => {
     const record = resolveColabOneLatestCompletedWorkflow({
       tasks: [],
@@ -629,6 +657,536 @@ describe("colabOneWorkflowCompletionBanner", () => {
           workflows: sampleWorkflows,
           defaultWorkflowName: "ComfyUI 工作流",
           nowSec: 1730001070,
+        }),
+      ).toBeNull();
+    });
+
+    it("accumulates queued batch completions, exposes mid-batch consumeNewlyCompleted, sums outputs live, and resets on dismiss or new batch", () => {
+      const tracker = createColabOneCompletionBannerTracker();
+      const scope = "acct:batch@example.com";
+
+      // Cold start hydration
+      expect(
+        tracker.sync({
+          loaded: true,
+          scope,
+          runtimeId: "rt-batch",
+          runtimeState: "ready",
+          tasks: [],
+          groupedOutputs: [],
+          workflows: sampleWorkflows,
+          defaultWorkflowName: "ComfyUI 工作流",
+          nowSec: 1730002000,
+        }),
+      ).toBeNull();
+      expect(tracker.consumeNewlyCompleted()).toEqual([]);
+
+      // Tick 1: task-b1 running, task-b2 queued
+      const task1: TaskStatus = {
+        id: "task-b1",
+        kind: "comfyui_run",
+        model_id: "builtin-fashion-tryon",
+        workflow_name: "AI 模特换装棚拍",
+        state: "running",
+        progress: 0.5,
+        error: "",
+        message: "运行中",
+        created_at: 1730002005,
+        started_at: 1730002006,
+      };
+      const task2: TaskStatus = {
+        id: "task-b2",
+        kind: "comfyui_run",
+        model_id: "builtin-digital-human",
+        workflow_name: "口播数字人",
+        state: "queued",
+        queue_position: 1,
+        progress: 0,
+        error: "",
+        message: "排队中",
+        created_at: 1730002010,
+      };
+      expect(
+        tracker.sync({
+          loaded: true,
+          scope,
+          runtimeId: "rt-batch",
+          runtimeState: "ready",
+          tasks: [task1, task2],
+          groupedOutputs: [],
+          workflows: sampleWorkflows,
+          defaultWorkflowName: "ComfyUI 工作流",
+          nowSec: 1730002012,
+        }),
+      ).toBeNull();
+      expect(tracker.consumeNewlyCompleted()).toEqual([]);
+
+      // Tick 2: task-b1 finishes (2 primary + 1 inspect) while task-b2 starts running
+      const afterTask1Outputs = groupColabOneOutputs([
+        makeOutput({
+          id: "a1000000000000000000000000000001",
+          filename: "00_抠衣质检_正面主图.png",
+          task_id: "task-b1",
+          created_at: 1730002020,
+        }),
+        makeOutput({
+          id: "a1000000000000000000000000000002",
+          filename: "01_front.png",
+          task_id: "task-b1",
+          created_at: 1730002021,
+        }),
+        makeOutput({
+          id: "a1000000000000000000000000000003",
+          filename: "02_side.png",
+          task_id: "task-b1",
+          created_at: 1730002022,
+        }),
+      ]);
+      const task1Done: TaskStatus = {
+        ...task1,
+        state: "completed",
+        progress: 1,
+        finished_at: 1730002025,
+        elapsed_seconds: 19,
+      };
+      const task2Running: TaskStatus = {
+        ...task2,
+        state: "running",
+        queue_position: undefined,
+        progress: 0.25,
+        started_at: 1730002026,
+      };
+      expect(
+        tracker.sync({
+          loaded: true,
+          scope,
+          runtimeId: "rt-batch",
+          runtimeState: "ready",
+          tasks: [task1Done, task2Running],
+          groupedOutputs: afterTask1Outputs,
+          workflows: sampleWorkflows,
+          defaultWorkflowName: "ComfyUI 工作流",
+          nowSec: 1730002028,
+        }),
+      ).toBeNull();
+
+      // Mid-batch consumeNewlyCompleted yields task-b1 once, then clears.
+      const midCompleted = tracker.consumeNewlyCompleted();
+      expect(midCompleted).toHaveLength(1);
+      expect(midCompleted[0].taskId).toBe("task-b1");
+      expect(midCompleted[0].workflowName).toBe("AI 模特换装棚拍");
+      expect(midCompleted[0].outputCount).toBe(2);
+      expect(tracker.consumeNewlyCompleted()).toEqual([]);
+
+      // Tick 3: task-b2 completes with 1 output initially; all active tasks done -> consolidated batch banner.
+      const task2Done: TaskStatus = {
+        ...task2Running,
+        state: "completed",
+        progress: 1,
+        finished_at: 1730002060,
+        elapsed_seconds: 34,
+      };
+      const afterTask2InitialOutputs = groupColabOneOutputs([
+        makeOutput({
+          id: "a1000000000000000000000000000001",
+          filename: "00_抠衣质检_正面主图.png",
+          task_id: "task-b1",
+          created_at: 1730002020,
+        }),
+        makeOutput({
+          id: "a1000000000000000000000000000002",
+          filename: "01_front.png",
+          task_id: "task-b1",
+          created_at: 1730002021,
+        }),
+        makeOutput({
+          id: "a1000000000000000000000000000003",
+          filename: "02_side.png",
+          task_id: "task-b1",
+          created_at: 1730002022,
+        }),
+        makeOutput({
+          id: "b2000000000000000000000000000001",
+          workflow_id: "builtin-digital-human",
+          workflow_name: "口播数字人",
+          filename: "clip_01.mp4",
+          extension: "mp4",
+          mime: "video/mp4",
+          kind: "video",
+          task_id: "task-b2",
+          created_at: 1730002058,
+        }),
+      ]);
+      const settledBatch = tracker.sync({
+        loaded: true,
+        scope,
+        runtimeId: "rt-batch",
+        runtimeState: "ready",
+        tasks: [task1Done, task2Done],
+        groupedOutputs: afterTask2InitialOutputs,
+        workflows: sampleWorkflows,
+        defaultWorkflowName: "ComfyUI 工作流",
+        nowSec: 1730002061,
+      });
+      expect(settledBatch).not.toBeNull();
+      expect(settledBatch?.key).toBe("batch:task-b1,task-b2");
+      expect(settledBatch?.batchTaskCount).toBe(2);
+      expect(settledBatch?.batchTaskIds).toEqual(["task-b1", "task-b2"]);
+      expect(settledBatch?.taskId).toBe("task-b2");
+      expect(settledBatch?.groupId).toBe("item:b2000000000000000000000000000001");
+      expect(settledBatch?.workflowId).toBe("builtin-digital-human");
+      expect(settledBatch?.workflowName).toBe("口播数字人");
+      expect(settledBatch?.completedAt).toBe(1730002060);
+      expect(settledBatch?.outputCount).toBe(3);
+
+      const finalCompleted = tracker.consumeNewlyCompleted();
+      expect(finalCompleted).toHaveLength(1);
+      expect(finalCompleted[0].taskId).toBe("task-b2");
+
+      // Tick 4: second output for task-b2 settles -> live outputCount and groupId update while key remains stable.
+      const afterTask2SettledOutputs = groupColabOneOutputs([
+        makeOutput({
+          id: "a1000000000000000000000000000002",
+          filename: "01_front.png",
+          task_id: "task-b1",
+          created_at: 1730002021,
+        }),
+        makeOutput({
+          id: "a1000000000000000000000000000003",
+          filename: "02_side.png",
+          task_id: "task-b1",
+          created_at: 1730002022,
+        }),
+        makeOutput({
+          id: "b2000000000000000000000000000001",
+          workflow_id: "builtin-digital-human",
+          workflow_name: "口播数字人",
+          filename: "clip_01.mp4",
+          extension: "mp4",
+          mime: "video/mp4",
+          kind: "video",
+          task_id: "task-b2",
+          created_at: 1730002058,
+        }),
+        makeOutput({
+          id: "b2000000000000000000000000000002",
+          workflow_id: "builtin-digital-human",
+          workflow_name: "口播数字人",
+          filename: "clip_02.mp4",
+          extension: "mp4",
+          mime: "video/mp4",
+          kind: "video",
+          task_id: "task-b2",
+          created_at: 1730002062,
+        }),
+      ]);
+      const updatedBatch = tracker.sync({
+        loaded: true,
+        scope,
+        runtimeId: "rt-batch",
+        runtimeState: "ready",
+        tasks: [task1Done, task2Done],
+        groupedOutputs: afterTask2SettledOutputs,
+        workflows: sampleWorkflows,
+        defaultWorkflowName: "ComfyUI 工作流",
+        nowSec: 1730002064,
+      });
+      expect(updatedBatch?.key).toBe("batch:task-b1,task-b2");
+      expect(updatedBatch?.groupId).toBe("album:task-b2");
+      expect(updatedBatch?.outputCount).toBe(4);
+      expect(tracker.consumeNewlyCompleted()).toEqual([]);
+
+      // Tick 5: dismiss clears banner and batch state permanently.
+      tracker.dismiss(scope, `${scope}::batch:task-b1,task-b2`);
+      expect(
+        tracker.sync({
+          loaded: true,
+          scope,
+          runtimeId: "rt-batch",
+          runtimeState: "ready",
+          tasks: [task1Done, task2Done],
+          groupedOutputs: afterTask2SettledOutputs,
+          workflows: sampleWorkflows,
+          defaultWorkflowName: "ComfyUI 工作流",
+          nowSec: 1730002070,
+        }),
+      ).toBeNull();
+
+      // Tick 6: fresh second batch starts and completes cleanly as a single task.
+      const task3: TaskStatus = {
+        id: "task-b3",
+        kind: "comfyui_run",
+        model_id: "custom-wf",
+        workflow_name: "自定义工作流",
+        state: "running",
+        progress: 0.5,
+        error: "",
+        message: "运行中",
+        created_at: 1730002100,
+      };
+      expect(
+        tracker.sync({
+          loaded: true,
+          scope,
+          runtimeId: "rt-batch",
+          runtimeState: "ready",
+          tasks: [task3, task1Done, task2Done],
+          groupedOutputs: afterTask2SettledOutputs,
+          workflows: sampleWorkflows,
+          defaultWorkflowName: "ComfyUI 工作流",
+          nowSec: 1730002102,
+        }),
+      ).toBeNull();
+
+      const task3Outputs = groupColabOneOutputs([
+        makeOutput({
+          id: "c3000000000000000000000000000001",
+          workflow_id: "custom-wf",
+          workflow_name: "自定义工作流",
+          filename: "custom.png",
+          task_id: "task-b3",
+          created_at: 1730002110,
+        }),
+      ]);
+      const freshSingle = tracker.sync({
+        loaded: true,
+        scope,
+        runtimeId: "rt-batch",
+        runtimeState: "ready",
+        tasks: [
+          { ...task3, state: "completed", progress: 1, finished_at: 1730002112 },
+          task1Done,
+          task2Done,
+        ],
+        groupedOutputs: task3Outputs,
+        workflows: sampleWorkflows,
+        defaultWorkflowName: "ComfyUI 工作流",
+        nowSec: 1730002112,
+      });
+      expect(freshSingle).not.toBeNull();
+      expect(freshSingle?.key).toBe("task-b3");
+      expect(freshSingle?.taskId).toBe("task-b3");
+      expect(freshSingle?.workflowName).toBe("自定义工作流");
+      expect(freshSingle?.outputCount).toBe(1);
+      expect(freshSingle?.batchTaskCount).toBeUndefined();
+      expect(freshSingle?.batchTaskIds).toBeUndefined();
+    });
+
+    it("starts a fresh batch without prior dismiss, handles cancelled tail tasks, and reacts to batch output deletion", () => {
+      const tracker = createColabOneCompletionBannerTracker();
+      const scope = "acct:batch-edge@example.com";
+
+      // Hydrate empty
+      tracker.sync({
+        loaded: true,
+        scope,
+        runtimeId: "rt-edge",
+        runtimeState: "ready",
+        tasks: [],
+        groupedOutputs: [],
+        workflows: sampleWorkflows,
+        defaultWorkflowName: "ComfyUI 工作流",
+        nowSec: 1730003000,
+      });
+
+      // Batch 1: task-1 completes while task-2 is cancelled -> single-task banner for task-1.
+      const t1: TaskStatus = {
+        id: "task-e1",
+        kind: "comfyui_run",
+        model_id: "builtin-fashion-tryon",
+        state: "running",
+        progress: 0.8,
+        error: "",
+        message: "",
+        created_at: 1730003010,
+      };
+      const t2: TaskStatus = {
+        id: "task-e2",
+        kind: "comfyui_run",
+        model_id: "builtin-digital-human",
+        state: "queued",
+        queue_position: 1,
+        progress: 0,
+        error: "",
+        message: "",
+        created_at: 1730003012,
+      };
+      tracker.sync({
+        loaded: true,
+        scope,
+        runtimeId: "rt-edge",
+        runtimeState: "ready",
+        tasks: [t1, t2],
+        groupedOutputs: [],
+        workflows: sampleWorkflows,
+        defaultWorkflowName: "ComfyUI 工作流",
+        nowSec: 1730003015,
+      });
+
+      const t1Group = groupColabOneOutputs([
+        makeOutput({
+          id: "e1000000000000000000000000000001",
+          task_id: "task-e1",
+          created_at: 1730003020,
+        }),
+      ]);
+      expect(
+        tracker.sync({
+          loaded: true,
+          scope,
+          runtimeId: "rt-edge",
+          runtimeState: "ready",
+          tasks: [
+            { ...t1, state: "completed", progress: 1, finished_at: 1730003022 },
+            { ...t2, state: "running", progress: 0.1 },
+          ],
+          groupedOutputs: t1Group,
+          workflows: sampleWorkflows,
+          defaultWorkflowName: "ComfyUI 工作流",
+          nowSec: 1730003024,
+        }),
+      ).toBeNull();
+      expect(tracker.consumeNewlyCompleted().map((r) => r.taskId)).toEqual([
+        "task-e1",
+      ]);
+
+      const afterCancel = tracker.sync({
+        loaded: true,
+        scope,
+        runtimeId: "rt-edge",
+        runtimeState: "ready",
+        tasks: [
+          { ...t1, state: "completed", progress: 1, finished_at: 1730003022 },
+          { ...t2, state: "cancelled", progress: 0.1 },
+        ],
+        groupedOutputs: t1Group,
+        workflows: sampleWorkflows,
+        defaultWorkflowName: "ComfyUI 工作流",
+        nowSec: 1730003030,
+      });
+      expect(afterCancel?.key).toBe("task-e1");
+      expect(afterCancel?.batchTaskCount).toBeUndefined();
+      expect(afterCancel?.outputCount).toBe(1);
+
+      // Without dismissing afterCancel, start a brand-new 2-task batch (task-e3 + task-e4).
+      const t3: TaskStatus = {
+        id: "task-e3",
+        kind: "comfyui_run",
+        model_id: "builtin-fashion-tryon",
+        state: "running",
+        progress: 0.5,
+        error: "",
+        message: "",
+        created_at: 1730003100,
+      };
+      const t4: TaskStatus = {
+        id: "task-e4",
+        kind: "comfyui_run",
+        model_id: "builtin-digital-human",
+        state: "queued",
+        queue_position: 1,
+        progress: 0,
+        error: "",
+        message: "",
+        created_at: 1730003102,
+      };
+      expect(
+        tracker.sync({
+          loaded: true,
+          scope,
+          runtimeId: "rt-edge",
+          runtimeState: "ready",
+          tasks: [t3, t4],
+          groupedOutputs: t1Group,
+          workflows: sampleWorkflows,
+          defaultWorkflowName: "ComfyUI 工作流",
+          nowSec: 1730003105,
+        }),
+      ).toBeNull();
+
+      const t3AndT4Outputs = groupColabOneOutputs([
+        makeOutput({
+          id: "e3000000000000000000000000000001",
+          task_id: "task-e3",
+          created_at: 1730003110,
+        }),
+        makeOutput({
+          id: "e4000000000000000000000000000001",
+          workflow_id: "builtin-digital-human",
+          workflow_name: "口播数字人",
+          filename: "talk.mp4",
+          extension: "mp4",
+          mime: "video/mp4",
+          kind: "video",
+          task_id: "task-e4",
+          created_at: 1730003120,
+        }),
+      ]);
+      const secondBatch = tracker.sync({
+        loaded: true,
+        scope,
+        runtimeId: "rt-edge",
+        runtimeState: "ready",
+        tasks: [
+          { ...t3, state: "completed", progress: 1, finished_at: 1730003112 },
+          { ...t4, state: "completed", progress: 1, finished_at: 1730003122 },
+        ],
+        groupedOutputs: t3AndT4Outputs,
+        workflows: sampleWorkflows,
+        defaultWorkflowName: "ComfyUI 工作流",
+        nowSec: 1730003125,
+      });
+      expect(secondBatch?.key).toBe("batch:task-e3,task-e4");
+      expect(secondBatch?.batchTaskCount).toBe(2);
+      expect(secondBatch?.batchTaskIds).toEqual(["task-e3", "task-e4"]);
+      expect(secondBatch?.outputCount).toBe(2);
+
+      // Delete task-e4's output only -> banner remains with task-e3's group and outputCount 1.
+      const onlyT3Outputs = groupColabOneOutputs([
+        makeOutput({
+          id: "e3000000000000000000000000000001",
+          task_id: "task-e3",
+          created_at: 1730003110,
+        }),
+      ]);
+      const partialRemaining = tracker.sync({
+        loaded: true,
+        scope,
+        runtimeId: "rt-edge",
+        runtimeState: "ready",
+        tasks: [
+          { ...t3, state: "completed", progress: 1, finished_at: 1730003112 },
+          { ...t4, state: "completed", progress: 1, finished_at: 1730003122 },
+        ],
+        groupedOutputs: onlyT3Outputs,
+        workflows: sampleWorkflows,
+        defaultWorkflowName: "ComfyUI 工作流",
+        nowSec: 1730003130,
+      });
+      expect(partialRemaining).not.toBeNull();
+      expect(partialRemaining?.groupId).toBe(
+        "item:e3000000000000000000000000000001",
+      );
+      expect(partialRemaining?.outputCount).toBe(1);
+      expect(
+        findColabOneGroupForCompletedBanner(partialRemaining, onlyT3Outputs)?.id,
+      ).toBe("item:e3000000000000000000000000000001");
+
+      // Delete all outputs of the batch -> banner clears automatically.
+      expect(
+        tracker.sync({
+          loaded: true,
+          scope,
+          runtimeId: "rt-edge",
+          runtimeState: "ready",
+          tasks: [
+            { ...t3, state: "completed", progress: 1, finished_at: 1730003112 },
+            { ...t4, state: "completed", progress: 1, finished_at: 1730003122 },
+          ],
+          groupedOutputs: [],
+          workflows: sampleWorkflows,
+          defaultWorkflowName: "ComfyUI 工作流",
+          nowSec: 1730003135,
         }),
       ).toBeNull();
     });

@@ -246,6 +246,7 @@ def test_server_app_boots_offline_with_protocol_7_and_auth_contract(tmp_path, mo
             "comfyui_fashion_pose_studio",
             "comfyui_share_guard",
             "idle_release_modes",
+            "comfyui_workflow_queue",
         ]
         assert status["state"] == "ready"
         assert status["idle_minutes"] == 30

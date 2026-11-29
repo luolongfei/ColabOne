@@ -76,7 +76,7 @@ export function formatColabOneDuration(
 /**
  * Resolves elapsed seconds for a remote task without local-vs-remote clock skew.
  *
- * Works both with updated remote servers (`elapsed_seconds` / `finished_at`)
+ * Works both with updated remote servers (`elapsed_seconds` / `started_at` / `finished_at`)
  * and already-running older remote servers (`runtime.idle.server_time - task.created_at`).
  */
 export function resolveColabOneTaskElapsedSeconds(
@@ -85,7 +85,7 @@ export function resolveColabOneTaskElapsedSeconds(
   nowMs: number = Date.now(),
   snapshotAtMs: number = nowMs,
 ): number | null {
-  if (!task) {
+  if (!task || task.state === "queued") {
     return null;
   }
 
@@ -93,10 +93,19 @@ export function resolveColabOneTaskElapsedSeconds(
     typeof task.elapsed_seconds === "number" &&
     Number.isFinite(task.elapsed_seconds) &&
     task.elapsed_seconds >= 0;
+  const hasStartedAt =
+    typeof task.started_at === "number" &&
+    Number.isFinite(task.started_at) &&
+    task.started_at > 0;
   const hasCreatedAt =
     typeof task.created_at === "number" &&
     Number.isFinite(task.created_at) &&
     task.created_at > 0;
+  const startBase = hasStartedAt
+    ? (task.started_at as number)
+    : hasCreatedAt
+      ? (task.created_at as number)
+      : null;
   const hasFinishedAt =
     typeof task.finished_at === "number" &&
     Number.isFinite(task.finished_at) &&
@@ -106,8 +115,8 @@ export function resolveColabOneTaskElapsedSeconds(
     if (hasElapsedField) {
       return task.elapsed_seconds as number;
     }
-    if (hasFinishedAt && hasCreatedAt) {
-      return Math.max(0, (task.finished_at as number) - (task.created_at as number));
+    if (hasFinishedAt && startBase !== null) {
+      return Math.max(0, (task.finished_at as number) - startBase);
     }
     return null;
   }
@@ -127,15 +136,15 @@ export function resolveColabOneTaskElapsedSeconds(
     Number.isFinite(serverTime) &&
     serverTime > 0;
 
-  if (hasCreatedAt) {
+  if (startBase !== null) {
     if (hasServerTime) {
       return (
-        Math.max(0, (serverTime as number) - (task.created_at as number)) +
+        Math.max(0, (serverTime as number) - startBase) +
         localDeltaSec
       );
     }
     if (Number.isFinite(nowMs)) {
-      return Math.max(0, nowMs / 1000 - (task.created_at as number));
+      return Math.max(0, nowMs / 1000 - startBase);
     }
   }
 

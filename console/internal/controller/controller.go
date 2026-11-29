@@ -994,9 +994,13 @@ func (c *ColabOneController) enrichInstancesWith(
 			}
 			activeTask := ""
 			for _, t := range asMapSlice(rt["tasks"]) {
-				if asString(t["state"]) == "running" {
+				st := asString(t["state"])
+				if st == "running" {
 					activeTask = asString(t["kind"])
 					break
+				}
+				if st == "queued" && activeTask == "" {
+					activeTask = asString(t["kind"])
 				}
 			}
 			gpu := asMap(rt["gpu"])
@@ -1629,6 +1633,7 @@ func (c *ColabOneController) updateWithSessionsLocked(values map[string]any, ses
 			"comfyui_live_build_pack": "形象动作库构建",
 		}
 		taskStatusLabels := map[string]string{
+			"queued":    "排队中",
 			"running":   "进行中",
 			"completed": "已完成",
 			"failed":    "失败",
@@ -1723,7 +1728,12 @@ func (c *ColabOneController) updateWithSessionsLocked(values map[string]any, ses
 			}
 			if (tState == "completed" || tState == "failed" || tState == "cancelled") && !strings.Contains(tMsg, "耗时") {
 				if elapsedSec, ok := resolveTaskElapsedSeconds(task, serverTime); ok {
-					detail += " · 耗时 " + formatColabOneDurationZh(elapsedSec, true)
+					explicitElapsed, hasExplicitElapsed := asFloat(task["elapsed_seconds"])
+					neverStarted := task["started_at"] == nil && (!hasExplicitElapsed || explicitElapsed <= 0)
+					skipZeroCancelled := tState == "cancelled" && (elapsedSec <= 0 || neverStarted)
+					if !skipZeroCancelled {
+						detail += " · 耗时 " + formatColabOneDurationZh(elapsedSec, true)
+					}
 				}
 			}
 			if tMsg != "" {
@@ -2352,14 +2362,40 @@ func (c *ColabOneController) prepareRemoteForUpgrade(ctx context.Context, endpoi
 	runningTasks := filterRunningTasks(asMapSlice(status["tasks"]))
 	if len(runningTasks) > 0 {
 		c.log("更新前正在取消运行中的远端任务", "GPU", "info")
+		hasQueued := false
+		for _, t := range runningTasks {
+			if asString(t["state"]) == "queued" {
+				hasQueued = true
+				break
+			}
+		}
+		supportsQueue := false
+		for _, rawCap := range asAnySlice(status["capabilities"]) {
+			if asString(rawCap) == "comfyui_workflow_queue" {
+				supportsQueue = true
+				break
+			}
+		}
+		if hasQueued || supportsQueue {
+			// Atomically drain all queued workflow tasks before cancelling any running task
+			// so queued items cannot start mid-upgrade (ignore errors/404s on legacy remotes).
+			_, _ = c.remote(ctx, "POST", "comfyui/queue/clear", nil, endpoint, 0)
+			if rawAfterClear, statusErr := c.remote(ctx, "GET", "status", nil, endpoint, 0); statusErr == nil {
+				if nextStatus := asMap(rawAfterClear); nextStatus != nil {
+					status = nextStatus
+					runningTasks = filterRunningTasks(asMapSlice(status["tasks"]))
+				}
+			}
+		}
 		cancelledIDs := make(map[string]bool)
 		deadline := time.Now().Add(15 * time.Second)
-		for {
+		for len(runningTasks) > 0 {
 			for _, t := range runningTasks {
 				tid := asString(t["id"])
 				if tid != "" && !cancelledIDs[tid] && reHex32ID.MatchString(tid) {
-					cancelledIDs[tid] = true
-					_, _ = c.remote(ctx, "DELETE", "tasks/"+tid, nil, endpoint, 0)
+					if _, delErr := c.remote(ctx, "DELETE", "tasks/"+tid, nil, endpoint, 0); delErr == nil || isNotFoundError(delErr) {
+						cancelledIDs[tid] = true
+					}
 				}
 			}
 			rawStatus, err = c.remote(ctx, "GET", "status", nil, endpoint, 0)
@@ -2433,13 +2469,20 @@ func (c *ColabOneController) prepareRemoteForUpgrade(ctx context.Context, endpoi
 }
 
 func filterRunningTasks(tasks []map[string]any) []map[string]any {
-	out := make([]map[string]any, 0)
+	queued := make([]map[string]any, 0)
+	running := make([]map[string]any, 0)
 	for _, t := range tasks {
-		if t != nil && asString(t["state"]) == "running" {
-			out = append(out, t)
+		if t == nil {
+			continue
+		}
+		switch asString(t["state"]) {
+		case "queued":
+			queued = append(queued, t)
+		case "running":
+			running = append(running, t)
 		}
 	}
-	return out
+	return append(queued, running...)
 }
 
 // RestoreComfyCanvasWhenReady polls until ComfyUI is running and restores the native canvas tunnel.
@@ -2495,14 +2538,15 @@ func (c *ColabOneController) RestoreComfyCanvasWhenReady(ctx context.Context, ca
 				}
 			}
 		}
-		hasRunning := false
+		hasActive := false
 		for _, t := range tasks {
-			if asString(t["state"]) == "running" {
-				hasRunning = true
+			st := asString(t["state"])
+			if st == "running" || st == "queued" {
+				hasActive = true
 				break
 			}
 		}
-		if asString(comfy["state"]) == "stopped" && !hasRunning {
+		if asString(comfy["state"]) == "stopped" && !hasActive {
 			return
 		}
 		if c.stop.Wait(c.canvasWaitInterval) {
@@ -5342,15 +5386,18 @@ func resolveTaskElapsedSeconds(task map[string]any, serverTime float64) (float64
 	if elapsed, ok := asFloat(task["elapsed_seconds"]); ok && !math.IsNaN(elapsed) && !math.IsInf(elapsed, 0) && elapsed >= 0 {
 		return elapsed, true
 	}
-	createdAt, hasCreated := asFloat(task["created_at"])
-	if !hasCreated || math.IsNaN(createdAt) || math.IsInf(createdAt, 0) || createdAt <= 0 {
-		return 0, false
+	baseAt, hasBase := asFloat(task["started_at"])
+	if !hasBase || math.IsNaN(baseAt) || math.IsInf(baseAt, 0) || baseAt <= 0 {
+		baseAt, hasBase = asFloat(task["created_at"])
+		if !hasBase || math.IsNaN(baseAt) || math.IsInf(baseAt, 0) || baseAt <= 0 {
+			return 0, false
+		}
 	}
 	if finishedAt, hasFinished := asFloat(task["finished_at"]); hasFinished && !math.IsNaN(finishedAt) && !math.IsInf(finishedAt, 0) && finishedAt > 0 {
-		return math.Max(0, finishedAt-createdAt), true
+		return math.Max(0, finishedAt-baseAt), true
 	}
 	if !math.IsNaN(serverTime) && !math.IsInf(serverTime, 0) && serverTime > 0 {
-		return math.Max(0, serverTime-createdAt), true
+		return math.Max(0, serverTime-baseAt), true
 	}
 	return 0, false
 }
