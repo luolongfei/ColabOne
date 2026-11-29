@@ -96,7 +96,10 @@ def test_qwen21_workflow_graph_matches_comfyui_v046_schema_and_skips_pe():
     assert "images.image_0" not in enc
     assert graph["3"]["inputs"]["type"] == "qwen_image"
     assert graph["7"]["inputs"]["cfg"] == 1.0
+    assert graph["7"]["inputs"]["steps"] == 32
     assert graph["7"]["inputs"]["latent_image"] == ["5", 2]
+    assert graph["6"]["inputs"]["width"] % 32 == 0
+    assert graph["6"]["inputs"]["height"] % 32 == 0
 
 
 def test_flux2_workflow_graph_chains_reference_latents():
@@ -117,6 +120,8 @@ def test_flux2_workflow_graph_chains_reference_latents():
     assert "Flux2Scheduler" in class_types
     assert "SamplerCustomAdvanced" in class_types
     assert graph["2"]["inputs"]["type"] == "flux2"
+    assert graph["7"]["inputs"]["steps"] == 28
+    assert graph["111"]["inputs"]["megapixels"] == 1.5
     # BasicGuider must receive the chained ReferenceLatent output, not raw FluxGuidance.
     assert graph["10"]["inputs"]["conditioning"] != ["5", 0]
 
@@ -133,7 +138,12 @@ def test_model_gen_runner_hero_and_views_offline():
     comfy._upload_input_file.return_value = "uploaded_hero.png"
     comfy.fashion_tryon = MagicMock()
 
+    seen_progress_ranges = []
+    seen_segment_labels = []
+
     def _fake_exec(task, wf_stub, graph, *, progress_range, segment_label, save_to_store, output_dir):
+        seen_progress_ranges.append(progress_range)
+        seen_segment_labels.append(segment_label)
         out_path = Path(output_dir) / f"{segment_label.replace(' ', '_').replace('/', '_')}.png"
         out_path.write_bytes(png_bytes)
         return [{"path": str(out_path)}]
@@ -160,6 +170,9 @@ def test_model_gen_runner_hero_and_views_offline():
     assert len(hero_res["candidates"]) == 2
     assert hero_res["candidates"][0]["seed"] == 0
     assert hero_res["candidates"][0]["data_url"].startswith("data:image/png;base64,")
+    assert comfy.ensure_template_ready.call_args.kwargs["progress_range"] == (0.04, 0.45)
+    assert seen_progress_ranges[0][0] >= 0.48
+    assert seen_progress_ranges[1][0] >= seen_progress_ranges[0][1]
 
     # Step 2: Multi-view turnaround with FLUX.2 [dev]
     hero_b64 = base64.b64encode(png_bytes).decode("ascii")
@@ -179,6 +192,9 @@ def test_model_gen_runner_hero_and_views_offline():
     assert views_res["ok"] is True
     assert views_res["engine"] == "colab_flux2"
     assert [v["role"] for v in views_res["views"]] == ["side", "back", "closeup"]
+    assert any("侧面全身" in lbl for lbl in seen_segment_labels)
+    assert any("背面全身" in lbl for lbl in seen_segment_labels)
+    assert any("面部与发型特写" in lbl for lbl in seen_segment_labels)
     assert comfy.free_memory.called
     assert comfy.fashion_tryon._cleanup_comfy_io_output.call_count == 5
     comfy.fashion_tryon._cleanup_comfy_io_inputs.assert_called_once_with(["uploaded_hero.png"])

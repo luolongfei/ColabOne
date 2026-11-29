@@ -1028,8 +1028,117 @@ func fashionAspectDimensions(aspect string) (int, int) {
 	}
 }
 
+// fashionDimensionsForEngine returns optimal studio resolution per generation engine
+// while preserving exact aspect ratios and each backend's divisibility constraints
+// (native 2K for Seedream 5.5, high-detail studio tier for OpenAI GPT Image 2.6,
+// and multiple-of-32 ~1.8MP tier for Qwen-Image-2.1 and FLUX.2 [dev]).
+func fashionDimensionsForEngine(engine, aspect string) (int, int) {
+	eng := strings.ToLower(strings.TrimSpace(engine))
+	switch eng {
+	case "api_volcengine":
+		switch strings.TrimSpace(aspect) {
+		case "1:1":
+			return 2048, 2048
+		case "4:5":
+			return 1728, 2160
+		case "2:3":
+			return 1600, 2400
+		case "9:16":
+			return 1440, 2560
+		default: // "3:4"
+			return 1728, 2304
+		}
+	case "api_openai":
+		switch strings.TrimSpace(aspect) {
+		case "1:1":
+			return 1536, 1536
+		case "4:5":
+			return 1280, 1600
+		case "2:3":
+			return 1280, 1920
+		case "9:16":
+			return 1152, 2048
+		default: // "3:4"
+			return 1344, 1792
+		}
+	default: // colab_qwen21, colab_flux2 — strictly divisible by 32
+		switch strings.TrimSpace(aspect) {
+		case "1:1":
+			return 1344, 1344
+		case "4:5":
+			return 1152, 1440
+		case "2:3":
+			return 1088, 1632
+		case "9:16":
+			return 864, 1536
+		default: // "3:4"
+			return 1152, 1536
+		}
+	}
+}
+
+func fashionCloseupDimensionsForEngine(engine string) (int, int) {
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "api_volcengine":
+		return 1728, 2160
+	case "api_openai":
+		return 1280, 1600
+	default:
+		return 1152, 1440
+	}
+}
+
+func containsCJKRunes(s string) bool {
+	for _, r := range s {
+		if (r >= 0x4e00 && r <= 0x9fff) || (r >= 0x3400 && r <= 0x4dbf) {
+			return true
+		}
+	}
+	return false
+}
+
+func fashionViewRoleLabelZh(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "front":
+		return "正面全身"
+	case "side":
+		return "45° 侧面全身"
+	case "back":
+		return "背面全身"
+	case "closeup":
+		return "面部与发型特写"
+	case "full_body":
+		return "全身自然姿态"
+	default:
+		return role
+	}
+}
+
 func buildFashionHeroModelPrompt(promptText, audience, style string) string {
 	base := strings.TrimSpace(promptText)
+	if containsCJKRunes(base) {
+		audPrefix := ""
+		switch strings.ToLower(strings.TrimSpace(audience)) {
+		case "kids_toddler":
+			audPrefix = "正规商业童装电商目录棚拍画册，2-3岁东亚幼童模特："
+		case "kids_young":
+			audPrefix = "正规商业童装电商目录棚拍画册，4-6岁东亚小童模特："
+		case "kids_older":
+			audPrefix = "正规商业童装电商目录棚拍画册，7-10岁东亚中大童模特："
+		case "kids_teen":
+			audPrefix = "正规商业少年服装电商目录棚拍画册，11-14岁东亚大童模特："
+		case "adult_female":
+			audPrefix = "高端商业女装电商目录棚拍画册，成年时尚女装模特："
+		case "adult_male":
+			audPrefix = "高端商业男装电商目录棚拍画册，成年时尚男装模特："
+		}
+		styleClause := ""
+		if s := strings.TrimSpace(style); s != "" {
+			styleClause = " 风格基调：" + s + "。"
+		}
+		guardrails := " 全身正面站立定妆照，自然端正面向镜头，双臂自然垂放，穿着干净得体、极简纯浅灰无标修身纯棉圆领打底衫、同色系简约直筒纯棉长裤和纯白运动鞋（无Logo、无花哨印花、无外套）。置于极简无缝浅灰摄影棚弧形背景，45度柔和自然窗光，85mm全画幅人像镜头，真实自然肌肤纹理、五官清晰、人体比例准确、自然五指、超清商业目录画质，无文字无水印。"
+		return strings.TrimSpace(audPrefix + base + styleClause + guardrails)
+	}
 	audPrefix := ""
 	switch strings.ToLower(strings.TrimSpace(audience)) {
 	case "kids_toddler":
@@ -1055,6 +1164,28 @@ func buildFashionHeroModelPrompt(promptText, audience, style string) string {
 
 func buildFashionMultiViewPrompt(role, basePrompt, customViewPrompt string) string {
 	viewSpec := strings.TrimSpace(customViewPrompt)
+	useZh := containsCJKRunes(viewSpec) || containsCJKRunes(basePrompt)
+	if useZh {
+		if viewSpec == "" {
+			switch role {
+			case "side":
+				viewSpec = "全身45度四分之三微侧站姿定妆照，头部微微转向镜头带自然温柔神情，清晰呈现侧面轮廓、发型侧面与自然站姿。"
+			case "back":
+				viewSpec = "完整全身背面定妆照，完全背对镜头从头到脚完整入画，清晰呈现后脑发型细节、肩颈线条、挺拔自然站姿与完整背影比例。"
+			case "closeup":
+				viewSpec = "肩部以上高清中近景面部与发型棚拍特写，正面看向镜头，五官立体清晰、肌肤纹理真实自然、发丝层次分明、神情温和自然。"
+			case "full_body":
+				viewSpec = "全身宽松构图自然棚拍站姿，重心轻微放松，头脚完整入画并留出干净地面余白。"
+			default:
+				viewSpec = "全身正面棚拍站立定妆照，自然端正看向镜头。"
+			}
+		}
+		identityLock := "严格保持与参考正面定妆照完全一致的同一人物、五官面容、年龄感、肤色、发型、身高头身比例、所穿极简纯色无标打底服装与鞋履、以及极简无缝浅灰摄影棚柔光背景，真实肌肤质感与自然五指，无文字无水印。"
+		if strings.TrimSpace(basePrompt) != "" {
+			return strings.TrimSpace(identityLock + " " + viewSpec + " 人物设定参考：" + strings.TrimSpace(basePrompt))
+		}
+		return strings.TrimSpace(identityLock + " " + viewSpec)
+	}
 	if viewSpec == "" {
 		switch role {
 		case "side":
@@ -1069,11 +1200,54 @@ func buildFashionMultiViewPrompt(role, basePrompt, customViewPrompt string) stri
 			viewSpec = "Full-body front-facing studio standing view looking directly at the camera."
 		}
 	}
-	identityLock := "Strictly preserve the EXACT same person, facial features, age, ethnicity, hairstyle, skin tone, body height/proportions, plain minimalist light-gray fitted cotton basewear, white sneakers, and seamless light-gray studio backdrop from the reference photo."
+	identityLock := "Strictly preserve the EXACT same person, facial features, age, ethnicity, hairstyle, skin tone, body height/proportions, minimalist solid-color plain basewear outfit and shoes, and seamless light-gray studio backdrop from the reference photo."
 	if strings.TrimSpace(basePrompt) != "" {
 		return strings.TrimSpace(identityLock + " " + viewSpec + " Subject context: " + strings.TrimSpace(basePrompt))
 	}
 	return strings.TrimSpace(identityLock + " " + viewSpec)
+}
+
+func colabOneMergeCancelContext(parent, cancelSrc context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	if cancelSrc != nil {
+		go func() {
+			select {
+			case <-cancelSrc.Done():
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	return ctx, cancel
+}
+
+// buildFashionExpandedHeroModelPrompt preserves an already AI-expanded prompt's
+// specific wardrobe/lighting details without injecting conflicting basewear colors.
+func buildFashionExpandedHeroModelPrompt(expandedPrompt, style string) string {
+	base := strings.TrimSpace(expandedPrompt)
+	if base == "" {
+		return ""
+	}
+	if containsCJKRunes(base) {
+		var parts []string
+		parts = append(parts, base)
+		if s := strings.TrimSpace(style); s != "" && !strings.Contains(base, s) {
+			parts = append(parts, "风格基调："+s+"。")
+		}
+		if !strings.Contains(base, "无水印") {
+			parts = append(parts, "商业棚拍超清定妆画质，自然五指，无文字无水印。")
+		}
+		return strings.TrimSpace(strings.Join(parts, " "))
+	}
+	var parts []string
+	parts = append(parts, base)
+	if s := strings.TrimSpace(style); s != "" && !strings.Contains(base, s) {
+		parts = append(parts, "Aesthetic direction: "+s+".")
+	}
+	if !strings.Contains(strings.ToLower(base), "watermark") {
+		parts = append(parts, "Ultra-sharp commercial studio catalog quality, five natural fingers, zero text or watermarks.")
+	}
+	return strings.TrimSpace(strings.Join(parts, " "))
 }
 
 func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context, payload map[string]any) (any, error) {
@@ -1081,28 +1255,31 @@ func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context,
 	if engine == "" {
 		engine = "colab_qwen21"
 	}
-	promptEn := asTrimmedString(payload["prompt_en"])
+	promptExpanded := asTrimmedString(payload["prompt_expanded"])
+	if promptExpanded == "" {
+		promptExpanded = asTrimmedString(payload["prompt_en"])
+	}
 	promptZh := asTrimmedString(payload["prompt_zh"])
-	rawPrompt := promptEn
-	if rawPrompt == "" {
-		rawPrompt = promptZh
-	}
-	if rawPrompt == "" {
-		return nil, errors.New("请先输入模特描述或点击「AI 扩写」生成提示词")
-	}
 	audience := asTrimmedString(payload["audience"])
 	style := asTrimmedString(payload["style"])
+	var fullPrompt string
+	if promptExpanded != "" {
+		fullPrompt = buildFashionExpandedHeroModelPrompt(promptExpanded, style)
+	} else if promptZh != "" {
+		fullPrompt = buildFashionHeroModelPrompt(promptZh, audience, style)
+	} else {
+		return nil, errors.New("请先输入模特描述或点击「AI 扩写」生成提示词")
+	}
 	aspect := asTrimmedString(payload["aspect_preset"])
 	count := 2
 	if v, ok := asInt(payload["count"]); ok && v >= 1 && v <= 4 {
 		count = v
 	}
 
-	fullPrompt := buildFashionHeroModelPrompt(rawPrompt, audience, style)
 	if utf8.RuneCountInString(fullPrompt) > 8000 {
 		return nil, errors.New("模特提示词过长，请缩短到 8000 字符以内（含生成约束）")
 	}
-	w, h := fashionAspectDimensions(aspect)
+	w, h := fashionDimensionsForEngine(engine, aspect)
 
 	// Official Third-Party API track (zero Colab GPU required!)
 	if engine == "api_volcengine" || engine == "api_openai" {
@@ -1111,8 +1288,29 @@ func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context,
 			pid = aiprovider.ColabOneProviderOpenAI
 		}
 		prof := c.vaultAIProviderProfile(pid)
-		c.log(fmt.Sprintf("正在通过官方 API（%s）生成 %d 张 AI 模特定妆候选图（零 GPU 消耗）", pid, count), "AI 模特工坊", "info")
-		imgs, err := c.aiProviderClient().GenerateOrEditImages(ctx, prof, aiprovider.ColabOneImageGenRequest{
+		modelName := strings.TrimSpace(prof.ImageModel)
+		if modelName == "" {
+			modelName = aiprovider.DefaultColabOneAIProviderProfile(pid).ImageModel
+		}
+		providerLabel := fashionTryonProviderLabel(pid)
+		task, taskCtx := c.startLocalTask(
+			colabOneFashionModelGenCapability,
+			engine,
+			"AI 模特生成 · "+providerLabel,
+			fmt.Sprintf("正面定妆照 ×%d · %s · %dx%d", count, modelName, w, h),
+		)
+		callCtx, cancelCall := colabOneMergeCancelContext(ctx, taskCtx)
+		defer cancelCall()
+		finished := false
+		defer func() {
+			if !finished {
+				c.finishLocalTask(task.ID, "failed", "正面定妆照生成中断", "")
+			}
+		}()
+		startMsg := fmt.Sprintf("正在调用 %s（%s · %dx%d 高保真）生成 %d 张正面定妆照...", providerLabel, modelName, w, h, count)
+		c.updateLocalTask(task.ID, 0.2, startMsg, startMsg, "info")
+		c.log(fmt.Sprintf("正在通过官方 API（%s / %s · %dx%d）生成 %d 张 AI 模特定妆候选图（零 GPU 消耗）", pid, modelName, w, h, count), "AI 模特工坊", "info")
+		imgs, err := c.aiProviderClient().GenerateOrEditImages(callCtx, prof, aiprovider.ColabOneImageGenRequest{
 			Prompt:  fullPrompt,
 			Width:   w,
 			Height:  h,
@@ -1120,8 +1318,21 @@ func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context,
 			Quality: "high",
 		})
 		if err != nil {
+			if errors.Is(err, context.Canceled) || callCtx.Err() != nil {
+				c.finishLocalTask(task.ID, "cancelled", "正面定妆照生成已取消", "")
+				finished = true
+				return nil, errors.New("正面定妆照生成已取消")
+			}
+			c.finishLocalTask(task.ID, "failed", "正面定妆照生成失败", err.Error())
+			finished = true
 			return nil, err
 		}
+		if err := callCtx.Err(); err != nil {
+			c.finishLocalTask(task.ID, "cancelled", "正面定妆照生成已取消", "")
+			finished = true
+			return nil, errors.New("正面定妆照生成已取消")
+		}
+		c.updateLocalTask(task.ID, 0.9, fmt.Sprintf("正在解码并校验 %d 张正面定妆候选图...", len(imgs)), "", "info")
 		candidates := make([]map[string]any, 0, len(imgs))
 		for i, img := range imgs {
 			b64 := base64.StdEncoding.EncodeToString(img.Data)
@@ -1134,12 +1345,17 @@ func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context,
 				"revised_prompt": img.Revised,
 			})
 		}
+		doneMsg := fmt.Sprintf("已通过 %s 生成 %d 张高清正面定妆照", modelName, len(candidates))
+		c.finishLocalTask(task.ID, "completed", doneMsg, "")
+		finished = true
 		c.log(fmt.Sprintf("官方 API 已生成 %d 张 AI 模特候选定妆照", len(candidates)), "AI 模特工坊", "info")
 		return map[string]any{
-			"ok":         true,
-			"engine":     engine,
-			"prompt_en":  fullPrompt,
-			"candidates": candidates,
+			"ok":              true,
+			"engine":          engine,
+			"model":           modelName,
+			"prompt_expanded": fullPrompt,
+			"prompt_en":       fullPrompt,
+			"candidates":      candidates,
 		}, nil
 	}
 
@@ -1150,20 +1366,26 @@ func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context,
 	if err := c.ensureColabModelGenReady(); err != nil {
 		return nil, err
 	}
+	steps := 32
+	if engine == "colab_flux2" {
+		steps = 28
+	}
 	reqBody := map[string]any{
-		"step":          "hero",
-		"engine":        engine,
-		"prompt":        fullPrompt,
-		"aspect_preset": aspect,
-		"width":         w,
-		"height":        h,
-		"count":         count,
-		"audience":      audience,
+		"step":           "hero",
+		"engine":         engine,
+		"precision_mode": "auto",
+		"steps":          steps,
+		"prompt":         fullPrompt,
+		"aspect_preset":  aspect,
+		"width":          w,
+		"height":         h,
+		"count":          count,
+		"audience":       audience,
 	}
 	if err := c.hydrateVaultHFToken(reqBody); err != nil {
 		return nil, err
 	}
-	c.log(fmt.Sprintf("正在通过 Colab 开源引擎（%s）生成 %d 张 AI 模特定妆候选图", engine, count), "AI 模特工坊", "info")
+	c.log(fmt.Sprintf("正在通过 Colab 开源引擎（%s · %dx%d · %d步）生成 %d 张 AI 模特定妆候选图", engine, w, h, steps, count), "AI 模特工坊", "info")
 	res, err := c.remoteLong(ctx, "POST", "comfyui/fashion/model-generate", reqBody, 30*time.Minute)
 	if err != nil {
 		if isMissingRemoteRoute404(err) {
@@ -1209,13 +1431,17 @@ func (c *ColabOneController) handleFashionModelGenerateViews(ctx context.Context
 		return nil, errors.New("一次最多生成 6 个模特视角")
 	}
 
-	basePrompt := asTrimmedString(payload["prompt_en"])
+	basePrompt := asTrimmedString(payload["prompt_expanded"])
+	if basePrompt == "" {
+		basePrompt = asTrimmedString(payload["prompt_en"])
+	}
 	if basePrompt == "" {
 		basePrompt = asTrimmedString(payload["prompt_zh"])
 	}
 	viewPromptsMap := asMap(payload["view_prompts"])
 	aspect := asTrimmedString(payload["aspect_preset"])
-	w, h := fashionAspectDimensions(aspect)
+	w, h := fashionDimensionsForEngine(engine, aspect)
+	closeupW, closeupH := fashionCloseupDimensionsForEngine(engine)
 	if utf8.RuneCountInString(basePrompt) > 8000 {
 		return nil, errors.New("模特提示词不能超过 8000 字符")
 	}
@@ -1235,19 +1461,45 @@ func (c *ColabOneController) handleFashionModelGenerateViews(ctx context.Context
 			pid = aiprovider.ColabOneProviderOpenAI
 		}
 		prof := c.vaultAIProviderProfile(pid)
-		c.log(fmt.Sprintf("正在通过官方 API（%s）锚定生成 %d 个多视角定妆照", pid, len(roles)), "AI 模特工坊", "info")
+		modelName := strings.TrimSpace(prof.ImageModel)
+		if modelName == "" {
+			modelName = aiprovider.DefaultColabOneAIProviderProfile(pid).ImageModel
+		}
+		providerLabel := fashionTryonProviderLabel(pid)
+		task, taskCtx := c.startLocalTask(
+			colabOneFashionModelGenCapability,
+			engine,
+			"AI 模特多视角生成 · "+providerLabel,
+			fmt.Sprintf("多视角 ×%d · %s · %dx%d", len(roles), modelName, w, h),
+		)
+		callCtx, cancelCall := colabOneMergeCancelContext(ctx, taskCtx)
+		defer cancelCall()
+		finished := false
+		defer func() {
+			if !finished {
+				c.finishLocalTask(task.ID, "failed", "多视角生成中断", "")
+			}
+		}()
+		c.log(fmt.Sprintf("正在通过官方 API（%s / %s）锚定生成 %d 个多视角定妆照", pid, modelName, len(roles)), "AI 模特工坊", "info")
 
 		results := make([]map[string]any, 0, len(roles))
-		for _, role := range roles {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+		for idx, role := range roles {
+			if callCtx.Err() != nil {
+				c.finishLocalTask(task.ID, "cancelled", "多视角生成已取消", "")
+				finished = true
+				return nil, errors.New("多视角生成已取消")
 			}
+			roleLabel := fashionViewRoleLabelZh(role)
+			stepProgress := 0.1 + 0.85*(float64(idx)/float64(len(roles)))
+			stepMsg := fmt.Sprintf("正在调用 %s 锚定生成第 %d/%d 视角：%s...", modelName, idx+1, len(roles), roleLabel)
+			c.updateLocalTask(task.ID, stepProgress, stepMsg, stepMsg, "info")
+
 			vp := viewPromptStrings[role]
 			vw, vh := w, h
 			if role == "closeup" {
-				vw, vh = 1024, 1280
+				vw, vh = closeupW, closeupH
 			}
-			imgs, err := c.aiProviderClient().GenerateOrEditImages(ctx, prof, aiprovider.ColabOneImageGenRequest{
+			imgs, err := c.aiProviderClient().GenerateOrEditImages(callCtx, prof, aiprovider.ColabOneImageGenRequest{
 				Prompt:  vp,
 				Width:   vw,
 				Height:  vh,
@@ -1263,24 +1515,50 @@ func (c *ColabOneController) handleFashionModelGenerateViews(ctx context.Context
 				},
 			})
 			if err != nil {
-				return nil, fmt.Errorf("生成 %s 视角失败：%w", role, err)
+				if errors.Is(err, context.Canceled) || callCtx.Err() != nil {
+					c.finishLocalTask(task.ID, "cancelled", "多视角生成已取消", "")
+					finished = true
+					return nil, errors.New("多视角生成已取消")
+				}
+				c.finishLocalTask(task.ID, "failed", fmt.Sprintf("生成「%s」视角失败", roleLabel), err.Error())
+				finished = true
+				return nil, fmt.Errorf("生成「%s」视角失败：%w", roleLabel, err)
 			}
-			if len(imgs) > 0 {
-				img := imgs[0]
-				b64 := base64.StdEncoding.EncodeToString(img.Data)
-				results = append(results, map[string]any{
-					"id":       newRandomHex32ID()[:12],
-					"role":     role,
-					"filename": fmt.Sprintf("model_%s.%s", role, img.Ext),
-					"mime":     img.MIME,
-					"data_url": "data:" + img.MIME + ";base64," + b64,
-				})
+			if callCtx.Err() != nil {
+				c.finishLocalTask(task.ID, "cancelled", "多视角生成已取消", "")
+				finished = true
+				return nil, errors.New("多视角生成已取消")
 			}
+			if len(imgs) == 0 {
+				emptyErr := fmt.Errorf("图像服务未返回「%s」视角结果", roleLabel)
+				c.finishLocalTask(task.ID, "failed", fmt.Sprintf("生成「%s」视角失败", roleLabel), emptyErr.Error())
+				finished = true
+				return nil, emptyErr
+			}
+			img := imgs[0]
+			b64 := base64.StdEncoding.EncodeToString(img.Data)
+			results = append(results, map[string]any{
+				"id":       newRandomHex32ID()[:12],
+				"role":     role,
+				"filename": fmt.Sprintf("model_%s.%s", role, img.Ext),
+				"mime":     img.MIME,
+				"data_url": "data:" + img.MIME + ";base64," + b64,
+			})
+			c.updateLocalTask(
+				task.ID,
+				0.1+0.85*(float64(idx+1)/float64(len(roles))),
+				fmt.Sprintf("已完成视角 %d/%d：%s", idx+1, len(roles), roleLabel),
+				fmt.Sprintf("已完成视角：%s（%d/%d）", roleLabel, idx+1, len(roles)),
+				"info",
+			)
 		}
+		c.finishLocalTask(task.ID, "completed", fmt.Sprintf("已完成 %d 个多视角定妆照生成", len(results)), "")
+		finished = true
 		c.log(fmt.Sprintf("已完成 %d 个多视角定妆照生成", len(results)), "AI 模特工坊", "info")
 		return map[string]any{
 			"ok":     true,
 			"engine": engine,
+			"model":  modelName,
 			"views":  results,
 		}, nil
 	}
@@ -1292,22 +1570,28 @@ func (c *ColabOneController) handleFashionModelGenerateViews(ctx context.Context
 	if err := c.ensureColabModelGenReady(); err != nil {
 		return nil, err
 	}
+	steps := 32
+	if engine == "colab_flux2" {
+		steps = 28
+	}
 	reqBody := map[string]any{
-		"step":          "views",
-		"engine":        engine,
-		"hero_data_url": "data:" + heroMIME + ";base64," + base64.StdEncoding.EncodeToString(heroBytes),
-		"hero_filename": heroFilename,
-		"views":         roles,
-		"view_prompts":  viewPromptStrings,
-		"prompt":        basePrompt,
-		"aspect_preset": aspect,
-		"width":         w,
-		"height":        h,
+		"step":           "views",
+		"engine":         engine,
+		"precision_mode": "auto",
+		"steps":          steps,
+		"hero_data_url":  "data:" + heroMIME + ";base64," + base64.StdEncoding.EncodeToString(heroBytes),
+		"hero_filename":  heroFilename,
+		"views":          roles,
+		"view_prompts":   viewPromptStrings,
+		"prompt":         basePrompt,
+		"aspect_preset":  aspect,
+		"width":          w,
+		"height":         h,
 	}
 	if err := c.hydrateVaultHFToken(reqBody); err != nil {
 		return nil, err
 	}
-	c.log(fmt.Sprintf("正在通过 Colab 开源引擎（%s）锚定生成 %d 个多视角定妆照", engine, len(roles)), "AI 模特工坊", "info")
+	c.log(fmt.Sprintf("正在通过 Colab 开源引擎（%s · %dx%d · %d步）锚定生成 %d 个多视角定妆照", engine, w, h, steps, len(roles)), "AI 模特工坊", "info")
 	res, err := c.remoteLong(ctx, "POST", "comfyui/fashion/model-generate", reqBody, 30*time.Minute)
 	if err != nil {
 		if isMissingRemoteRoute404(err) {

@@ -298,6 +298,7 @@ func (c *ColabOneController) handleAIPromptsGenerate(ctx context.Context, payloa
 		"mode":         res.Mode,
 		"chips":        res.Chips,
 		"summary_zh":   res.SummaryZh,
+		"prompt_zh":    res.PromptZh,
 		"prompt_en":    res.PromptEn,
 		"view_prompts": res.ViewPrompts,
 		"safety_note":  res.SafetyNote,

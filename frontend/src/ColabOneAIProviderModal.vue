@@ -5,6 +5,8 @@ import {
   Button as AButton,
   Input as AInput,
   Modal as AModal,
+  Select as ASelect,
+  SelectOption as ASelectOption,
   Tag as ATag,
 } from "ant-design-vue";
 import {
@@ -18,9 +20,43 @@ import {
   PhTrash,
 } from "@phosphor-icons/vue";
 import { colabOneCommand, isColabOneWebRuntime } from "./api";
+import { scheduleColabOneScrollBanner } from "./colabOneScrollBanner";
 import ColabOneSecretInput from "./ColabOneSecretInput.vue";
+import type { ColabOneToastKind } from "./colabOneToast";
 import { t } from "./i18n";
 import type { ColabOneAIProvidersState } from "./types";
+
+const COLABONE_CUSTOM_MODEL_OPTION = "__custom__";
+
+const COLABONE_DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
+const COLABONE_DEFAULT_OPENAI_TEXT_MODEL = "gpt-6-luna";
+const COLABONE_DEFAULT_OPENAI_IMAGE_MODEL = "gpt-image-2.6-sunburst";
+
+const COLABONE_DEFAULT_VOLC_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3";
+const COLABONE_DEFAULT_VOLC_IMAGE_MODEL = "doubao-seedream-5-5-261028";
+
+const COLABONE_OPENAI_TEXT_MODEL_OPTIONS = [
+  "gpt-6-sol",
+  "gpt-6.1-sol",
+  "gpt-6-luna",
+  "gpt-6.1-terra",
+] as const;
+
+const COLABONE_OPENAI_IMAGE_MODEL_OPTIONS = [
+  "gpt-image-2.6-sunburst",
+  "gpt-image-2.6-flare",
+  "gpt-image-2.5-sunburst",
+  "gpt-image-2.5-flare",
+  "gpt-image-2",
+  "gpt-image-1.5",
+] as const;
+
+const COLABONE_VOLC_IMAGE_MODEL_OPTIONS = [
+  "doubao-seedream-5-5-261028",
+  "doubao-seedream-5-0-260128",
+  "doubao-seedream-5-0-lite",
+  "doubao-seedream-4-5-251128",
+] as const;
 
 const props = defineProps<{
   open: boolean;
@@ -31,6 +67,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   "update:open": [boolean];
   updated: [ColabOneAIProvidersState];
+  notify: [string, ColabOneToastKind?];
 }>();
 
 type ProviderTab = "volcengine" | "openai";
@@ -38,14 +75,44 @@ type ProviderTab = "volcengine" | "openai";
 const activeTab = ref<ProviderTab>("volcengine");
 const localProviders = ref<ColabOneAIProvidersState | null>(null);
 
-const openaiBaseURL = ref("https://api.openai.com/v1");
+const openaiBaseURL = ref(COLABONE_DEFAULT_OPENAI_BASE_URL);
 const openaiKey = ref("");
-const openaiTextModel = ref("gpt-5-nano");
-const openaiImageModel = ref("gpt-image-2");
+const openaiTextModelPreset = ref<string>(COLABONE_DEFAULT_OPENAI_TEXT_MODEL);
+const openaiTextModelCustom = ref("");
+const openaiImageModelPreset = ref<string>(COLABONE_DEFAULT_OPENAI_IMAGE_MODEL);
+const openaiImageModelCustom = ref("");
 
-const volcBaseURL = ref("https://ark.cn-beijing.volces.com/api/v3");
+const volcBaseURL = ref(COLABONE_DEFAULT_VOLC_BASE_URL);
 const volcKey = ref("");
-const volcImageModel = ref("doubao-seedream-5-5-261028");
+const volcImageModelPreset = ref<string>(COLABONE_DEFAULT_VOLC_IMAGE_MODEL);
+const volcImageModelCustom = ref("");
+
+const isOpenaiTextModelCustom = computed(
+  () => openaiTextModelPreset.value === COLABONE_CUSTOM_MODEL_OPTION,
+);
+const openaiTextModel = computed(() =>
+  isOpenaiTextModelCustom.value
+    ? openaiTextModelCustom.value.trim()
+    : openaiTextModelPreset.value,
+);
+
+const isOpenaiImageModelCustom = computed(
+  () => openaiImageModelPreset.value === COLABONE_CUSTOM_MODEL_OPTION,
+);
+const openaiImageModel = computed(() =>
+  isOpenaiImageModelCustom.value
+    ? openaiImageModelCustom.value.trim()
+    : openaiImageModelPreset.value,
+);
+
+const isVolcImageModelCustom = computed(
+  () => volcImageModelPreset.value === COLABONE_CUSTOM_MODEL_OPTION,
+);
+const volcImageModel = computed(() =>
+  isVolcImageModelCustom.value
+    ? volcImageModelCustom.value.trim()
+    : volcImageModelPreset.value,
+);
 
 const saving = ref(false);
 const testing = ref(false);
@@ -58,10 +125,28 @@ let disposed = false;
 const statusBanner = ref<{ tone: "success" | "error"; text: string } | null>(
   null,
 );
+const statusBannerRef = ref<HTMLElement | null>(null);
+let cancelBannerScroll: (() => void) | null = null;
+
+watch(
+  () => statusBanner.value,
+  (next) => {
+    cancelBannerScroll?.();
+    cancelBannerScroll = null;
+    if (!next) return;
+    cancelBannerScroll = scheduleColabOneScrollBanner(
+      () => statusBannerRef.value,
+      { topGapPx: 18, bottomGapPx: 16 },
+    );
+  },
+  { flush: "post" },
+);
 
 onBeforeUnmount(() => {
   disposed = true;
   session++;
+  cancelBannerScroll?.();
+  cancelBannerScroll = null;
   openaiKey.value = "";
   volcKey.value = "";
 });
@@ -75,22 +160,61 @@ const volcSummary = computed(
   () => effectiveProviders.value?.volcengine || null,
 );
 
+function applyModelSelection(
+  raw: string | undefined,
+  presets: readonly string[],
+  fallback: string,
+  presetRef: { value: string },
+  customRef: { value: string },
+) {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    presetRef.value = fallback;
+    customRef.value = "";
+    return;
+  }
+  if (presets.includes(trimmed)) {
+    presetRef.value = trimmed;
+    customRef.value = "";
+    return;
+  }
+  presetRef.value = COLABONE_CUSTOM_MODEL_OPTION;
+  customRef.value = trimmed;
+}
+
 function hydrateFormFromSummary(
   state: ColabOneAIProvidersState | null,
   provider?: ProviderTab,
 ) {
-  if (!state) return;
-  if (state.openai && (!provider || provider === "openai")) {
-    openaiBaseURL.value = state.openai.base_url || "https://api.openai.com/v1";
-    openaiTextModel.value = state.openai.text_model || "gpt-5-nano";
-    openaiImageModel.value = state.openai.image_model || "gpt-image-2";
+  if (!provider || provider === "openai") {
+    const oa = state?.openai;
+    openaiBaseURL.value = oa?.base_url || COLABONE_DEFAULT_OPENAI_BASE_URL;
+    applyModelSelection(
+      oa?.text_model,
+      COLABONE_OPENAI_TEXT_MODEL_OPTIONS,
+      COLABONE_DEFAULT_OPENAI_TEXT_MODEL,
+      openaiTextModelPreset,
+      openaiTextModelCustom,
+    );
+    applyModelSelection(
+      oa?.image_model,
+      COLABONE_OPENAI_IMAGE_MODEL_OPTIONS,
+      COLABONE_DEFAULT_OPENAI_IMAGE_MODEL,
+      openaiImageModelPreset,
+      openaiImageModelCustom,
+    );
     openaiKey.value = "";
   }
-  if (state.volcengine && (!provider || provider === "volcengine")) {
-    volcBaseURL.value =
-      state.volcengine.base_url || "https://ark.cn-beijing.volces.com/api/v3";
-    volcImageModel.value =
-      state.volcengine.image_model || "doubao-seedream-5-5-261028";
+  if (!provider || provider === "volcengine") {
+    const vc = state?.volcengine;
+    volcBaseURL.value = vc?.base_url || COLABONE_DEFAULT_VOLC_BASE_URL;
+    applyModelSelection(
+      vc?.image_model,
+      COLABONE_VOLC_IMAGE_MODEL_OPTIONS,
+      COLABONE_DEFAULT_VOLC_IMAGE_MODEL,
+      volcImageModelPreset,
+      volcImageModelCustom,
+    );
     volcKey.value = "";
   }
 }
@@ -102,7 +226,11 @@ watch(
     openaiKey.value = "";
     volcKey.value = "";
     loading.value = false;
-    if (!isOpen) return;
+    if (!isOpen) {
+      cancelBannerScroll?.();
+      cancelBannerScroll = null;
+      return;
+    }
     statusBanner.value = null;
     localProviders.value = props.providers || null;
     if (props.initialProvider) {
@@ -140,21 +268,40 @@ function closeModal() {
   emit("update:open", false);
 }
 
+function validateCustomModels(pid: ProviderTab): string | null {
+  if (pid === "openai") {
+    if (isOpenaiTextModelCustom.value && !openaiTextModelCustom.value.trim()) {
+      return t("comfy.aiProviderCustomModelRequired");
+    }
+    if (
+      isOpenaiImageModelCustom.value &&
+      !openaiImageModelCustom.value.trim()
+    ) {
+      return t("comfy.aiProviderCustomModelRequired");
+    }
+    return null;
+  }
+  if (isVolcImageModelCustom.value && !volcImageModelCustom.value.trim()) {
+    return t("comfy.aiProviderCustomModelRequired");
+  }
+  return null;
+}
+
 function buildPayload(pid: ProviderTab): Record<string, unknown> {
   if (pid === "openai") {
     return {
       provider_id: "openai",
       base_url: openaiBaseURL.value.trim(),
       api_key: openaiKey.value.trim(),
-      text_model: openaiTextModel.value.trim(),
-      image_model: openaiImageModel.value.trim(),
+      text_model: openaiTextModel.value,
+      image_model: openaiImageModel.value,
     };
   }
   return {
     provider_id: "volcengine",
     base_url: volcBaseURL.value.trim(),
     api_key: volcKey.value.trim(),
-    image_model: volcImageModel.value.trim(),
+    image_model: volcImageModel.value,
   };
 }
 
@@ -162,6 +309,11 @@ async function handleSave() {
   if (busy.value || loading.value || webRuntime.value) return;
   const currentSession = session;
   const provider = activeTab.value;
+  const customErr = validateCustomModels(provider);
+  if (customErr) {
+    statusBanner.value = { tone: "error", text: customErr };
+    return;
+  }
   saving.value = true;
   statusBanner.value = null;
   try {
@@ -173,14 +325,10 @@ async function handleSave() {
     if (disposed) return;
     emit("updated", res.providers);
     if (disposed || currentSession !== session) return;
-    if (res?.providers) {
-      localProviders.value = res.providers;
-      hydrateFormFromSummary(res.providers, provider);
-    }
-    statusBanner.value = {
-      tone: "success",
-      text: t("comfy.aiProviderSavedSuccess"),
-    };
+    localProviders.value = res.providers;
+    hydrateFormFromSummary(res.providers, provider);
+    emit("notify", t("comfy.aiProviderSavedSuccess"), "success");
+    closeModal();
   } catch (err: unknown) {
     if (disposed || currentSession !== session) return;
     statusBanner.value = {
@@ -195,6 +343,13 @@ async function handleSave() {
 async function handleTest() {
   if (busy.value || loading.value) return;
   const currentSession = session;
+  if (!webRuntime.value) {
+    const customErr = validateCustomModels(activeTab.value);
+    if (customErr) {
+      statusBanner.value = { tone: "error", text: customErr };
+      return;
+    }
+  }
   testing.value = true;
   statusBanner.value = null;
   try {
@@ -389,11 +544,34 @@ async function handleClear() {
           <label class="co-aip-label" for="co-aip-volc-img-model">
             {{ t("comfy.aiProviderImageModelLabel") }}
           </label>
-          <AInput
-            :disabled="busy || webRuntime"
+          <ASelect
             id="co-aip-volc-img-model"
-            v-model:value="volcImageModel"
-            placeholder="doubao-seedream-5-5-261028"
+            v-model:value="volcImageModelPreset"
+            :disabled="busy || webRuntime"
+            :aria-label="t('comfy.aiProviderImageModelLabel')"
+            :dropdown-match-select-width="false"
+            class="co-aip-select"
+            data-testid="ai-provider-volc-image-model-select"
+          >
+            <ASelectOption
+              v-for="modelId in COLABONE_VOLC_IMAGE_MODEL_OPTIONS"
+              :key="modelId"
+              :value="modelId"
+            >
+              {{ modelId }}
+            </ASelectOption>
+            <ASelectOption :value="COLABONE_CUSTOM_MODEL_OPTION">
+              {{ t("comfy.aiProviderCustomModelOption") }}
+            </ASelectOption>
+          </ASelect>
+          <AInput
+            v-if="isVolcImageModelCustom"
+            id="co-aip-volc-img-model-custom"
+            v-model:value="volcImageModelCustom"
+            :disabled="busy || webRuntime"
+            :placeholder="t('comfy.aiProviderCustomVolcImgPlaceholder')"
+            class="co-aip-custom-model-input"
+            data-testid="ai-provider-volc-image-model-custom-input"
           />
           <span class="co-aip-field-hint">{{
             t("comfy.aiProviderVolcModelHint")
@@ -443,11 +621,34 @@ async function handleClear() {
             <label class="co-aip-label" for="co-aip-openai-text-model">
               {{ t("comfy.aiProviderTextModelLabel") }}
             </label>
-            <AInput
-              :disabled="busy || webRuntime"
+            <ASelect
               id="co-aip-openai-text-model"
-              v-model:value="openaiTextModel"
-              placeholder="gpt-5-nano"
+              v-model:value="openaiTextModelPreset"
+              :disabled="busy || webRuntime"
+              :aria-label="t('comfy.aiProviderTextModelLabel')"
+              :dropdown-match-select-width="false"
+              class="co-aip-select"
+              data-testid="ai-provider-openai-text-model-select"
+            >
+              <ASelectOption
+                v-for="modelId in COLABONE_OPENAI_TEXT_MODEL_OPTIONS"
+                :key="modelId"
+                :value="modelId"
+              >
+                {{ modelId }}
+              </ASelectOption>
+              <ASelectOption :value="COLABONE_CUSTOM_MODEL_OPTION">
+                {{ t("comfy.aiProviderCustomModelOption") }}
+              </ASelectOption>
+            </ASelect>
+            <AInput
+              v-if="isOpenaiTextModelCustom"
+              id="co-aip-openai-text-model-custom"
+              v-model:value="openaiTextModelCustom"
+              :disabled="busy || webRuntime"
+              :placeholder="t('comfy.aiProviderCustomTextModelPlaceholder')"
+              class="co-aip-custom-model-input"
+              data-testid="ai-provider-openai-text-model-custom-input"
             />
             <span class="co-aip-field-hint">{{
               t("comfy.aiProviderTextModelHint")
@@ -458,11 +659,34 @@ async function handleClear() {
             <label class="co-aip-label" for="co-aip-openai-img-model">
               {{ t("comfy.aiProviderImageModelLabel") }}
             </label>
-            <AInput
-              :disabled="busy || webRuntime"
+            <ASelect
               id="co-aip-openai-img-model"
-              v-model:value="openaiImageModel"
-              placeholder="gpt-image-2"
+              v-model:value="openaiImageModelPreset"
+              :disabled="busy || webRuntime"
+              :aria-label="t('comfy.aiProviderImageModelLabel')"
+              :dropdown-match-select-width="false"
+              class="co-aip-select"
+              data-testid="ai-provider-openai-image-model-select"
+            >
+              <ASelectOption
+                v-for="modelId in COLABONE_OPENAI_IMAGE_MODEL_OPTIONS"
+                :key="modelId"
+                :value="modelId"
+              >
+                {{ modelId }}
+              </ASelectOption>
+              <ASelectOption :value="COLABONE_CUSTOM_MODEL_OPTION">
+                {{ t("comfy.aiProviderCustomModelOption") }}
+              </ASelectOption>
+            </ASelect>
+            <AInput
+              v-if="isOpenaiImageModelCustom"
+              id="co-aip-openai-img-model-custom"
+              v-model:value="openaiImageModelCustom"
+              :disabled="busy || webRuntime"
+              :placeholder="t('comfy.aiProviderCustomOpenAIImgPlaceholder')"
+              class="co-aip-custom-model-input"
+              data-testid="ai-provider-openai-image-model-custom-input"
             />
             <span class="co-aip-field-hint">{{
               t("comfy.aiProviderOpenAIImgHint")
@@ -471,13 +695,19 @@ async function handleClear() {
         </div>
       </div>
 
-      <AAlert
+      <div
         v-if="statusBanner"
-        :type="statusBanner.tone"
-        show-icon
-        :message="statusBanner.text"
-        class="co-aip-alert"
-      />
+        ref="statusBannerRef"
+        class="co-aip-alert-wrap"
+        data-testid="ai-provider-status-banner"
+      >
+        <AAlert
+          :type="statusBanner.tone"
+          show-icon
+          :message="statusBanner.text"
+          class="co-aip-alert"
+        />
+      </div>
 
       <div class="co-aip-actions">
         <AButton
@@ -540,6 +770,9 @@ async function handleClear() {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  max-height: 76vh;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 
 .co-aip-privacy-strip {
@@ -626,6 +859,15 @@ async function handleClear() {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+  align-items: start;
+}
+
+.co-aip-select {
+  width: 100%;
+}
+
+.co-aip-custom-model-input {
+  margin-top: 2px;
 }
 
 .co-aip-label {
@@ -645,6 +887,10 @@ async function handleClear() {
 .co-aip-field-hint {
   font-size: 11.5px;
   color: var(--co-text-tertiary, var(--co-text-secondary));
+}
+
+.co-aip-alert-wrap {
+  flex-shrink: 0;
 }
 
 .co-aip-alert {

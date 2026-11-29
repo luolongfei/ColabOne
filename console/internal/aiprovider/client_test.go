@@ -263,6 +263,9 @@ func TestVolcengineSeedreamMultiReferenceAndSafetyError(t *testing.T) {
 	if lastPayload["size"] != "1728x2304" || lastPayload["watermark"] != false {
 		t.Fatalf("unexpected volcengine payload: %v", lastPayload)
 	}
+	if _, hasOutputFmt := lastPayload["output_format"]; hasOutputFmt {
+		t.Fatalf("Seedream payload must omit output_format for 4.5/5.0 compatibility, got %v", lastPayload)
+	}
 	refList, ok := lastPayload["image"].([]any)
 	if !ok || len(refList) != 2 {
 		t.Fatalf("expected 2 data-URL references in volcengine payload, got %T %v", lastPayload["image"], lastPayload["image"])

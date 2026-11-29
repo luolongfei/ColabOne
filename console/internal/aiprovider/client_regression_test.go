@@ -130,11 +130,28 @@ func TestReferenceImagesAreNeverSilentlyDropped(t *testing.T) {
 }
 
 func TestOpenAIImageModelSpecificOptions(t *testing.T) {
+	if def := DefaultColabOneAIProviderProfile(ColabOneProviderOpenAI); def.TextModel != "gpt-6-luna" || def.ImageModel != "gpt-image-2.6-sunburst" {
+		t.Fatalf("expected default OpenAI models gpt-6-luna / gpt-image-2.6-sunburst, got %q / %q", def.TextModel, def.ImageModel)
+	}
 	if size := resolveOpenAIImageSizeForModel("gpt-image-2", 1728, 2304); size != "1728x2304" {
 		t.Fatalf("requested 3:4 aspect ratio lost: %s", size)
 	}
+	for _, model := range []string{"gpt-image-2.6-sunburst", "gpt-image-2.6-flare", "gpt-image-2.5-sunburst"} {
+		if size := resolveOpenAIImageSizeForModel(model, 1728, 2304); size != "1728x2304" {
+			t.Fatalf("requested 3:4 aspect ratio lost for %s: %s", model, size)
+		}
+		if isOpenAIModelWithInputFidelity(model) {
+			t.Fatalf("%s runs high fidelity natively and must omit input_fidelity", model)
+		}
+	}
 	if size := resolveOpenAIImageSizeForModel("gpt-image-1.5", 1728, 2304); size != "1024x1536" {
 		t.Fatalf("legacy model size must remain supported: %s", size)
+	}
+	if q := normalizeOpenAIImageQuality("gpt-image-2.6-sunburst", "xhigh"); q != "xhigh" {
+		t.Fatalf("gpt-image-2.6-sunburst must accept xhigh quality, got %q", q)
+	}
+	if q := normalizeOpenAIImageQuality("gpt-image-1.5", "xhigh"); q != "high" {
+		t.Fatalf("legacy gpt-image-1.5 must clamp xhigh down to high, got %q", q)
 	}
 	if isOpenAIModelWithInputFidelity("gpt-image-1-mini") {
 		t.Fatal("mini only accepts low input fidelity, so high must be omitted")
@@ -143,13 +160,20 @@ func TestOpenAIImageModelSpecificOptions(t *testing.T) {
 
 func TestPoseExpansionPreservesExistingSubjectAndClothing(t *testing.T) {
 	system, user := buildPromptGenMessages("expand", "pose", ColabOnePromptGenRequest{
-		UserInput: "looking over shoulder", Audience: "adult_female",
+		UserInput: "回眸微笑", Audience: "adult_female",
 	}, 1)
-	if !strings.Contains(system, "Preserve the existing subject") || !strings.Contains(user, "looking over shoulder") {
-		t.Fatalf("pose expansion must preserve subject and requested pose: %s %s", system, user)
+	if !strings.Contains(system, "保持原有模特人物") || !strings.Contains(system, "严禁输出英文") || !strings.Contains(user, "回眸微笑") {
+		t.Fatalf("pose expansion must enforce Chinese output and preserve subject/pose: %s %s", system, user)
 	}
-	if strings.Contains(system, "plain solid-color fitted cotton basewear") {
+	if strings.Contains(system, "打底套装") {
 		t.Fatal("pose expansion must not overwrite the selected outfit with model-generation basewear")
+	}
+
+	modelSys, _ := buildPromptGenMessages("expand", "model", ColabOnePromptGenRequest{
+		UserInput: "5岁江南甜美小女童", Audience: "kids_young",
+	}, 1)
+	if !strings.Contains(modelSys, "prompt_zh") || !strings.Contains(modelSys, "纯简体中文") {
+		t.Fatalf("model expansion must request Chinese prompt_zh output: %s", modelSys)
 	}
 }
 

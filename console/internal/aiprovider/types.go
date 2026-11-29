@@ -25,9 +25,9 @@ const (
 	// ColabOneDefaultOpenAIBaseURL is the canonical OpenAI API v1 base URL.
 	ColabOneDefaultOpenAIBaseURL = "https://api.openai.com/v1"
 	// ColabOneDefaultOpenAITextModel is the default fast low-cost OpenAI prompt model.
-	ColabOneDefaultOpenAITextModel = "gpt-5-nano"
-	// ColabOneDefaultOpenAIImageModel is the default OpenAI image generation/editing model.
-	ColabOneDefaultOpenAIImageModel = "gpt-image-2"
+	ColabOneDefaultOpenAITextModel = "gpt-6-luna"
+	// ColabOneDefaultOpenAIImageModel is the default flagship OpenAI image generation/editing model.
+	ColabOneDefaultOpenAIImageModel = "gpt-image-2.6-sunburst"
 
 	// ColabOneDefaultVolcengineBaseURL is the canonical Volcengine Ark v3 base URL.
 	ColabOneDefaultVolcengineBaseURL = "https://ark.cn-beijing.volces.com/api/v3"
@@ -429,6 +429,7 @@ type ColabOnePromptGenResult struct {
 	Mode        string            `json:"mode"`
 	Chips       []string          `json:"chips,omitempty"`
 	SummaryZh   string            `json:"summary_zh,omitempty"`
+	PromptZh    string            `json:"prompt_zh,omitempty"`
 	PromptEn    string            `json:"prompt_en,omitempty"`
 	ViewPrompts map[string]string `json:"view_prompts,omitempty"`
 	SafetyNote  string            `json:"safety_note,omitempty"`

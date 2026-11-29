@@ -367,9 +367,18 @@ const comfyTask = computed(() =>
   (activeTask.value.kind === "comfyui_start" ||
     activeTask.value.kind === "comfyui_run" ||
     activeTask.value.kind === "comfyui_tts_preview" ||
+    activeTask.value.kind === "comfyui_fashion_model_gen" ||
     activeTask.value.kind === "comfyui")
     ? activeTask.value
     : activeLocalAPITask.value,
+);
+const activeFashionModelGenTask = computed(() =>
+  props.state.runtime.tasks?.find(
+    (task) =>
+      task.state === "running" &&
+      task.kind === "comfyui_fashion_model_gen" &&
+      (task.local_api || props.state.runtime.state !== "stopped"),
+  ) || null,
 );
 const comfyStartTask = computed(() =>
   activeTask.value && activeTask.value.kind === "comfyui_start"
@@ -15635,8 +15644,10 @@ defineExpose({
       :initial-tab="modelStudioInitialTab"
       :gpu-ready="gpuReady"
       :providers="effectiveAIProviders"
+      :active-gen-task="activeFashionModelGenTask"
       @apply-views="handleApplyGeneratedModelViews"
       @open-provider-config="(pid) => openAIProviderModal(pid)"
+      @sync="emit('sync')"
     />
 
     <!-- Official Third-Party AI Provider Configuration Modal -->
@@ -15646,6 +15657,7 @@ defineExpose({
       :providers="effectiveAIProviders"
       :initial-provider="aiProviderModalInitial"
       @updated="handleAIProvidersUpdated"
+      @notify="(msg, kind) => emit('notify', msg, kind)"
     />
 
     <!-- Import Workflow Modal -->

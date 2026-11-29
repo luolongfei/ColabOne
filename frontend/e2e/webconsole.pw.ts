@@ -1944,7 +1944,16 @@ test("mobile task dock defaults collapsed with thin progress bar and billing tic
     });
   });
 
+  const commandCalls: Array<{ action?: string; payload?: Record<string, unknown> }> = [];
   await page.route("**/api/command", async (route) => {
+    try {
+      const parsed = route.request().postDataJSON();
+      if (parsed && typeof parsed === "object") {
+        commandCalls.push(parsed);
+      }
+    } catch {
+      // Ignore malformed test body
+    }
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -2022,6 +2031,34 @@ test("mobile task dock defaults collapsed with thin progress bar and billing tic
   await expect(dock).toContainText("42.4 GB / 87.7 GB");
   await expect(dock).toContainText("16/16 个连接");
   await expect(dock.getByRole("button", { name: /取\s*消/ })).toBeVisible();
+
+  // On mobile, cancel sits on the far left away from the collapse/expand tap area and requires confirmation
+  const cancelBtn = page.getByTestId("dock-task-cancel-btn");
+  const collapseBtn = page.getByTestId("dock-task-collapse-btn");
+  const [cancelBox, collapseBox] = await Promise.all([
+    cancelBtn.boundingBox(),
+    collapseBtn.boundingBox(),
+  ]);
+  expect(cancelBox).not.toBeNull();
+  expect(collapseBox).not.toBeNull();
+  expect(cancelBox!.x + cancelBox!.width).toBeLessThan(collapseBox!.x);
+
+  await cancelBtn.click();
+  const confirmModal = page.getByTestId("dock-cancel-confirm-modal");
+  await expect(confirmModal).toBeVisible();
+  expect(commandCalls.filter((c) => c.action === "task.cancel")).toHaveLength(0);
+
+  await page.getByTestId("dock-cancel-confirm-keep-btn").click();
+  await expect(confirmModal).not.toBeVisible();
+  expect(commandCalls.filter((c) => c.action === "task.cancel")).toHaveLength(0);
+
+  await cancelBtn.click();
+  await expect(confirmModal).toBeVisible();
+  await page.getByTestId("dock-cancel-confirm-ok-btn").click();
+  await expect(confirmModal).not.toBeVisible();
+  await expect
+    .poll(() => commandCalls.filter((c) => c.action === "task.cancel"))
+    .toEqual([{ action: "task.cancel", payload: { id: "task-wf-1" } }]);
 
   const expandedBox = await dock.boundingBox();
   expect(expandedBox).not.toBeNull();

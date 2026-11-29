@@ -1448,6 +1448,7 @@ const currentActivity = computed(() =>
           comfyui_start: t("task.comfyStart"),
           comfyui_run: t("task.comfyRun"),
           comfyui_tts_preview: t("comfy.voicePreviewTitle"),
+          comfyui_fashion_model_gen: t("comfy.fashionModelStudioTitle"),
           live_start: t("task.liveStart"),
           live_build_pack: t("task.liveBuildPack"),
         }[task.value.kind] || t("task.runningGeneric")
@@ -1473,9 +1474,11 @@ const hasActiveComfyEngineTask = computed(
       state.value.runtime.tasks?.some(
         (item) =>
           item.state === "running" &&
+          !item.local_api &&
           (item.kind === "comfyui_start" ||
             item.kind === "comfyui_run" ||
             item.kind === "comfyui_tts_preview" ||
+            item.kind === "comfyui_fashion_model_gen" ||
             item.kind === "comfyui"),
       ),
     ),
@@ -1618,6 +1621,7 @@ const taskKindLabel = (kind?: string) =>
       comfyui_start: t("task.kindComfyStart"),
       comfyui_run: t("task.kindComfyRun"),
       comfyui_tts_preview: t("comfy.voicePreviewTitle"),
+      comfyui_fashion_model_gen: t("comfy.fashionModelStudioTitle"),
       live_start: t("task.kindLiveStart"),
       live_build_pack: t("task.kindLiveBuildPack"),
     }[kind]) ||
@@ -1632,6 +1636,7 @@ const taskBarTitle = (kind: string) =>
     comfyui_start: t("task.comfyStart"),
     comfyui_run: t("task.comfyRun"),
     comfyui_tts_preview: t("comfy.voicePreviewTitle"),
+    comfyui_fashion_model_gen: t("comfy.fashionModelStudioTitle"),
     live_start: t("task.liveStart"),
     live_build_pack: t("task.liveBuildPack"),
   })[kind] || t("task.executingGeneric");
@@ -1911,6 +1916,7 @@ const dockTaskHasProgress = computed(() => {
     kind === "comfyui_start" ||
     kind === "comfyui_run" ||
     kind === "comfyui_tts_preview" ||
+    kind === "comfyui_fashion_model_gen" ||
     kind === "live_start" ||
     kind === "live_build_pack"
   );
@@ -2073,6 +2079,54 @@ watch(
     }
   },
 );
+
+const dockCancelConfirmTask = ref<{
+  id: string;
+  kind: string;
+  title: string;
+  hasQueued: boolean;
+} | null>(null);
+
+watch(
+  () => dockTask.value?.id,
+  (nextId) => {
+    if (
+      dockCancelConfirmTask.value &&
+      dockCancelConfirmTask.value.id !== nextId
+    ) {
+      dockCancelConfirmTask.value = null;
+    }
+  },
+);
+
+function requestCancelDockTask() {
+  if (busy.value || dockCancellingTaskId.value || dockClearingQueue.value) {
+    return;
+  }
+  const current = dockTask.value;
+  if (!current) return;
+  dockCancelConfirmTask.value = {
+    id: current.id,
+    kind: current.kind,
+    title: dockTaskTitleText.value,
+    hasQueued:
+      current.kind === "comfyui_run" &&
+      !current.local_api &&
+      dockQueuedTasks.value.length > 0,
+  };
+}
+
+async function confirmCancelDockTask() {
+  if (busy.value || dockCancellingTaskId.value) return;
+  const pending = dockCancelConfirmTask.value;
+  if (!pending) return;
+  dockCancelConfirmTask.value = null;
+  if (pending.kind === "comfyui_run") {
+    await cancelDockWorkflowTask(pending.id);
+  } else {
+    await act("task.cancel", { id: pending.id });
+  }
+}
 
 async function cancelDockWorkflowTask(taskId: string) {
   const trimmedId = String(taskId || "").trim();
@@ -6278,13 +6332,22 @@ onUnmounted(() => {
                   }}</span>
                 </ATag>
 
-                <span class="co-gpu-name co-connection-gpu co-sk-reveal">
-                  {{
-                    state.runtime.state === "stopped"
-                      ? t("status.preselectedGpu", { gpu: form.gpu })
+                <ColabOneTooltip
+                  :title="
+                    state.runtime.state === 'stopped'
+                      ? t('status.preselectedGpu', { gpu: form.gpu })
                       : tb(state.runtime.gpu?.name) || form.gpu
-                  }}
-                </span>
+                  "
+                  placement="bottom"
+                >
+                  <span class="co-gpu-name co-connection-gpu co-sk-reveal">
+                    {{
+                      state.runtime.state === "stopped"
+                        ? t("status.preselectedGpu", { gpu: form.gpu })
+                        : tb(state.runtime.gpu?.name) || form.gpu
+                    }}
+                  </span>
+                </ColabOneTooltip>
               </template>
 
               <ColabOneTooltip
@@ -9469,6 +9532,8 @@ onUnmounted(() => {
                   v-if="dockTask"
                   danger
                   size="small"
+                  class="co-task-cancel-btn"
+                  data-testid="dock-task-cancel-btn"
                   :loading="
                     dockTask.kind === 'comfyui_run' &&
                     dockCancellingTaskId === dockTask.id
@@ -9476,14 +9541,11 @@ onUnmounted(() => {
                   :disabled="
                     busy || Boolean(dockCancellingTaskId) || dockClearingQueue
                   "
-                  @click="
-                    dockTask.kind === 'comfyui_run'
-                      ? cancelDockWorkflowTask(dockTask.id)
-                      : act('task.cancel', { id: dockTask.id })
-                  "
+                  @click="requestCancelDockTask"
                 >
                   {{
                     dockTask.kind === "comfyui_run" &&
+                    !dockTask.local_api &&
                     dockQueuedTasks.length > 0
                       ? t("comfy.queueStopCurrent")
                       : t("common.cancel")
@@ -9844,6 +9906,56 @@ onUnmounted(() => {
                   : t("device.releaseConfirmSelected", {
                       count: selectedReleaseIds.length,
                     })
+              }}
+            </AButton>
+          </div>
+        </div>
+      </AModal>
+
+      <AModal
+        :open="Boolean(dockCancelConfirmTask)"
+        :title="
+          dockCancelConfirmTask?.hasQueued
+            ? t('task.dockCancelConfirmTitleQueued')
+            : t('task.dockCancelConfirmTitle')
+        "
+        :width="420"
+        centered
+        :footer="null"
+        destroy-on-close
+        @cancel="dockCancelConfirmTask = null"
+      >
+        <div class="co-modal-stack" data-testid="dock-cancel-confirm-modal">
+          <p class="co-muted-copy">
+            {{
+              dockCancelConfirmTask?.hasQueued
+                ? t("task.dockCancelConfirmDescQueued", {
+                    title: dockCancelConfirmTask.title,
+                  })
+                : t("task.dockCancelConfirmDesc", {
+                    title: dockCancelConfirmTask?.title || "",
+                  })
+            }}
+          </p>
+          <div class="co-modal-footer">
+            <AButton
+              data-testid="dock-cancel-confirm-keep-btn"
+              @click="dockCancelConfirmTask = null"
+            >
+              {{ t("task.dockCancelConfirmKeep") }}
+            </AButton>
+            <AButton
+              type="primary"
+              danger
+              data-testid="dock-cancel-confirm-ok-btn"
+              :loading="Boolean(dockCancellingTaskId)"
+              :disabled="busy || Boolean(dockCancellingTaskId)"
+              @click="confirmCancelDockTask"
+            >
+              {{
+                dockCancelConfirmTask?.hasQueued
+                  ? t("comfy.queueStopCurrent")
+                  : t("task.dockCancelConfirmOk")
               }}
             </AButton>
           </div>
@@ -10437,17 +10549,18 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: nowrap;
   gap: 10px 12px;
 }
 
 .co-topbar-left {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 4px 8px;
   min-width: 0;
-  flex: 1 1 auto;
-  overflow: visible;
+  flex: 1 1 0%;
+  overflow: hidden;
 }
 
 .co-runtime-tag {
@@ -10464,7 +10577,7 @@ onUnmounted(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  min-width: 72px;
+  min-width: 56px;
   flex: 0 1 auto;
 }
 
@@ -10494,19 +10607,35 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
-@container co-status-bar (max-width: 1420px) {
+@container co-status-bar (max-width: 1120px) {
+  .co-status-bar-inner:has(.co-model-chip, .co-instance-select) {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .co-status-bar-inner:has(.co-model-chip, .co-instance-select) .co-topbar-left {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .co-status-bar-inner:has(.co-model-chip, .co-instance-select) .co-topbar-right {
+    margin-left: 0;
+  }
+}
+
+@container co-status-bar (max-width: 860px) {
   .co-status-bar-inner {
     flex-wrap: wrap;
     row-gap: 6px;
   }
 
   .co-topbar-left {
-    flex: 1 1 auto;
+    flex: 1 1 100%;
     min-width: 0;
   }
 
   .co-topbar-right {
-    margin-left: auto;
+    margin-left: 0;
   }
 }
 
@@ -13259,7 +13388,13 @@ onUnmounted(() => {
     width: 100%;
     flex-wrap: wrap;
     justify-content: flex-end;
+    align-items: center;
     padding-top: 2px;
+  }
+
+  .co-task-cancel-btn {
+    order: -1;
+    margin-right: auto;
   }
 
   .co-task-completed-row {

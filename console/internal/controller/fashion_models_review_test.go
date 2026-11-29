@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -315,5 +316,104 @@ func TestFashionModelMetadataBoundsAndExactAspectRatios(t *testing.T) {
 		if width*ratio.height != height*ratio.width || width%16 != 0 || height%16 != 0 {
 			t.Fatalf("%s resolved to incompatible dimensions %dx%d", ratio.aspect, width, height)
 		}
+		for _, eng := range []string{"colab_qwen21", "colab_flux2", "api_openai", "api_volcengine"} {
+			ew, eh := fashionDimensionsForEngine(eng, ratio.aspect)
+			div := 16
+			if strings.HasPrefix(eng, "colab_") {
+				div = 32
+			}
+			if ew*ratio.height != eh*ratio.width || ew%div != 0 || eh%div != 0 {
+				t.Fatalf("%s/%s resolved to incompatible dimensions %dx%d", eng, ratio.aspect, ew, eh)
+			}
+		}
+	}
+	zhHero := buildFashionHeroModelPrompt("4岁江南甜美双麻花辫女童", "kids_young", "")
+	if strings.Contains(zhHero, "Full-body front-facing") || !strings.Contains(zhHero, "全身正面站立定妆照") {
+		t.Fatalf("Chinese hero prompt must stay in Chinese, got %q", zhHero)
+	}
+	zhExpanded := buildFashionExpandedHeroModelPrompt("四岁江南女童，身穿纯白无标纯棉套装，浅灰无缝棚景，无文字无水印。", "")
+	if strings.Contains(zhExpanded, "纯浅灰无标修身纯棉圆领打底衫") {
+		t.Fatalf("expanded prompt must not be contradicted with forced gray basewear, got %q", zhExpanded)
+	}
+	zhSide := buildFashionMultiViewPrompt("side", "4岁江南甜美双麻花辫女童，身穿纯白无标纯棉套装", "")
+	if strings.Contains(zhSide, "Strictly preserve") || !strings.Contains(zhSide, "严格保持与参考正面定妆照完全一致") {
+		t.Fatalf("Chinese multi-view prompt must stay in Chinese, got %q", zhSide)
+	}
+	if strings.Contains(zhSide, "极简纯浅灰无标修身纯棉打底服") {
+		t.Fatalf("multi-view prompt must not contradict hero wardrobe color with hardcoded gray, got %q", zhSide)
+	}
+}
+
+func TestFashionModelLocalAPIGenerationRespectsTaskCancel(t *testing.T) {
+	started := make(chan struct{})
+	aborted := make(chan struct{})
+	releaseServer := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Drain request body so net/http starts background read and propagates client disconnect to r.Context().
+		_, _ = io.Copy(io.Discard, r.Body)
+		close(started)
+		select {
+		case <-r.Context().Done():
+			close(aborted)
+		case <-releaseServer:
+		}
+	}))
+	defer func() {
+		close(releaseServer)
+		srv.Close()
+	}()
+
+	ctrl, _, _ := newLiveStudioTestController(t, nil)
+	if _, err := ctrl.Command(context.Background(), "ai.providers.save", map[string]any{
+		"provider_id": "openai",
+		"base_url":    srv.URL + "/v1",
+		"api_key":     "sk-cancel-test",
+		"text_model":  "gpt-6-luna",
+		"image_model": "gpt-image-2.6-sunburst",
+	}); err != nil {
+		t.Fatalf("save provider failed: %v", err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := ctrl.Command(context.Background(), "fashion.model.generate_hero", map[string]any{
+			"engine":    "api_openai",
+			"prompt_zh": "4岁江南甜美双麻花辫女童",
+			"count":     1,
+		})
+		errCh <- err
+	}()
+
+	<-started
+	// Locate the registered local task and cancel it via task.cancel.
+	var taskID string
+	for i := 0; i < 40 && taskID == ""; i++ {
+		snap := ctrl.Snapshot()
+		for _, raw := range asMapSlice(asMap(snap["runtime"])["tasks"]) {
+			if asString(raw["kind"]) == colabOneFashionModelGenCapability && asString(raw["state"]) == "running" {
+				taskID = asString(raw["id"])
+				break
+			}
+		}
+		if taskID == "" {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if taskID == "" {
+		t.Fatal("expected running local fashion model generation task in snapshot")
+	}
+	if _, err := ctrl.Command(context.Background(), "task.cancel", map[string]any{"id": taskID}); err != nil {
+		t.Fatalf("task.cancel failed: %v", err)
+	}
+
+	select {
+	case <-aborted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("task.cancel did not abort in-flight official API image request")
+	}
+	if err := <-errCh; err == nil {
+		t.Fatal("expected cancelled generation call to return error")
+	} else if !strings.Contains(err.Error(), "已取消") {
+		t.Fatalf("expected clean Chinese cancellation message, got %q", err.Error())
 	}
 }

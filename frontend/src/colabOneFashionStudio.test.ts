@@ -9,6 +9,7 @@ import {
 } from "vue";
 import ColabOneAIProviderModal from "./ColabOneAIProviderModal.vue";
 import ColabOneFashionModelStudio from "./ColabOneFashionModelStudio.vue";
+import { colabOneScrollBannerIntoView } from "./colabOneScrollBanner";
 
 const mocks = vi.hoisted(() => ({ command: vi.fn(), web: false }));
 vi.mock("./api", () => ({
@@ -17,7 +18,11 @@ vi.mock("./api", () => ({
 }));
 vi.mock("./i18n", async () => {
   const { ref } = await import("vue");
-  return { t: (key: string) => key, colabOneLocaleCode: ref("en-US") };
+  return {
+    t: (key: string) => key,
+    tb: (text: string) => text,
+    colabOneLocaleCode: ref("en-US"),
+  };
 });
 vi.mock("./ColabOneSecretInput.vue", () => ({ default: {} }));
 vi.mock("ant-design-vue", () => ({
@@ -26,6 +31,7 @@ vi.mock("ant-design-vue", () => ({
   Checkbox: {},
   Input: {},
   Modal: {},
+  Progress: {},
   Select: {},
   SelectOption: {},
   Tag: {},
@@ -34,6 +40,7 @@ vi.mock("@phosphor-icons/vue", () =>
   Object.fromEntries(
     [
       "PhCheckCircle",
+      "PhClock",
       "PhCloudCheck",
       "PhKey",
       "PhPlugsConnected",
@@ -151,9 +158,13 @@ describe("AI provider form lifecycle", () => {
   });
 
   it("preserves the other provider draft when saving and clears unsaved secrets on close", async () => {
+    const events: Array<[string, ...unknown[]]> = [];
     const { state, props } = mountState(ColabOneAIProviderModal, {
       open: true,
       providers: providerState(),
+      "onUpdate:open": (v: unknown) => events.push(["update:open", v]),
+      onNotify: (msg: unknown, kind: unknown) =>
+        events.push(["notify", msg, kind]),
     });
     await nextTick();
     state.openaiKey = "openai-draft";
@@ -162,9 +173,84 @@ describe("AI provider form lifecycle", () => {
     await state.handleSave();
     expect(state.openaiKey).toBe("");
     expect(state.volcKey).toBe("volc-draft");
+    expect(events).toContainEqual(["update:open", false]);
+    expect(events).toContainEqual([
+      "notify",
+      "comfy.aiProviderSavedSuccess",
+      "success",
+    ]);
     props.open = false;
     await nextTick();
     expect(state.volcKey).toBe("");
+  });
+
+  it("defaults OpenAI text model to gpt-6-luna and switches non-preset models into custom input mode", async () => {
+    mocks.command.mockResolvedValueOnce({ providers: null });
+    const { state } = mountState(ColabOneAIProviderModal, {
+      open: true,
+      providers: null,
+    });
+    await nextTick();
+    expect(state.COLABONE_OPENAI_TEXT_MODEL_OPTIONS).toEqual([
+      "gpt-6-sol",
+      "gpt-6.1-sol",
+      "gpt-6-luna",
+      "gpt-6.1-terra",
+    ]);
+    expect(state.openaiTextModelPreset).toBe("gpt-6-luna");
+    expect(state.openaiTextModel).toBe("gpt-6-luna");
+    expect(state.isOpenaiTextModelCustom).toBe(false);
+    expect(state.openaiImageModelPreset).toBe("gpt-image-2.6-sunburst");
+    expect(state.COLABONE_OPENAI_IMAGE_MODEL_OPTIONS).toContain(
+      "gpt-image-2.6-sunburst",
+    );
+    expect(state.COLABONE_OPENAI_IMAGE_MODEL_OPTIONS).toContain(
+      "gpt-image-2.6-flare",
+    );
+    expect(state.volcImageModelPreset).toBe("doubao-seedream-5-5-261028");
+
+    // Non-preset saved values hydrate into custom mode without losing data.
+    const saved = providerState();
+    saved.openai.text_model = "gpt-5-nano";
+    saved.openai.image_model = "custom-image-v1";
+    saved.volcengine.image_model = "ep-20261129-custom";
+    state.hydrateFormFromSummary(saved);
+    expect(state.isOpenaiTextModelCustom).toBe(true);
+    expect(state.openaiTextModelCustom).toBe("gpt-5-nano");
+    expect(state.openaiTextModel).toBe("gpt-5-nano");
+    expect(state.isOpenaiImageModelCustom).toBe(true);
+    expect(state.openaiImageModelCustom).toBe("custom-image-v1");
+    expect(state.isVolcImageModelCustom).toBe(true);
+    expect(state.volcImageModelCustom).toBe("ep-20261129-custom");
+  });
+
+  it("blocks saving when custom model mode is chosen with an empty custom input", async () => {
+    const { state } = mountState(ColabOneAIProviderModal, {
+      open: true,
+      providers: providerState(),
+    });
+    await nextTick();
+    mocks.command.mockClear();
+    state.activeTab = "openai";
+    state.openaiTextModelPreset = "__custom__";
+    state.openaiTextModelCustom = "   ";
+    await state.handleSave();
+    expect(mocks.command).not.toHaveBeenCalled();
+    expect(state.statusBanner?.tone).toBe("error");
+    expect(state.statusBanner?.text).toBe("comfy.aiProviderCustomModelRequired");
+
+    state.openaiTextModelCustom = "my-custom-llm";
+    state.openaiImageModelPreset = "gpt-image-2.6-sunburst";
+    mocks.command.mockResolvedValueOnce({ providers: providerState() });
+    await state.handleSave();
+    expect(mocks.command).toHaveBeenCalledWith(
+      "ai.providers.save",
+      expect.objectContaining({
+        provider_id: "openai",
+        text_model: "my-custom-llm",
+        image_model: "gpt-image-2.6-sunburst",
+      }),
+    );
   });
 
   it("tests only saved profiles in the web console and blocks configuration writes", async () => {
@@ -316,6 +402,99 @@ describe("fashion model generation lifecycle", () => {
     expect(state.viewPrompts).toEqual({});
   });
 
+  it("keeps original prompt intact when AI expands into Chinese and exposes live deployment progress", async () => {
+    const { state, props } = studio({
+      activeGenTask: {
+        id: "t-gen",
+        kind: "comfyui_fashion_model_gen",
+        model_id: "colab_qwen21",
+        state: "running",
+        progress: 0.42,
+        message: "正在下载模型权重 qwen_image_2.1_bf16.safetensors...",
+        error: "",
+        download: {
+          downloaded_bytes: 5 * 1024 * 1024 * 1024,
+          total_bytes: 10 * 1024 * 1024 * 1024,
+          speed_bps: 120 * 1024 * 1024,
+          eta_seconds: 42,
+          elapsed_seconds: 20,
+          resumed_bytes: 0,
+          threads: 4,
+          connections: 4,
+          phase: "downloading",
+          filename: "qwen_image_2.1_bf16.safetensors",
+          file_index: 1,
+          file_count: 3,
+        },
+        logs: [
+          { seq: 1, time: 1, message: "检查显存完成（48 GiB）", level: "info" },
+          { seq: 2, time: 2, message: "开始下载 BF16 权重", level: "info" },
+        ],
+      },
+    });
+    await nextTick();
+    expect(state.showGenProgress).toBe(true);
+    expect(state.creationBusy).toBe(true);
+    expect(state.genProgressPercent).toBe(42);
+    expect(state.genProgressMessage).toContain("qwen_image_2.1_bf16");
+    expect(state.genDownloadSummary?.filename).toBe(
+      "qwen_image_2.1_bf16.safetensors",
+    );
+    expect(state.genDownloadSummary?.fileCounter).toBe("1/3");
+    expect(state.genRecentLogs).toHaveLength(2);
+
+    // Elapsed timer must advance smoothly even when activeGenTask supplies elapsed_seconds.
+    props.activeGenTask = {
+      id: "t-gen-api",
+      kind: "comfyui_fashion_model_gen",
+      model_id: "api_openai",
+      state: "running",
+      progress: 0.2,
+      elapsed_seconds: 10,
+      message: "",
+      error: "",
+      local_api: true,
+    };
+    await nextTick();
+    // Message init fallback must follow activeGenTask.model_id rather than local selectedEngine.
+    expect(state.genProgressMessage).toBe("comfy.fashionModelProgressApiInit");
+    state.genNowMs = state.genTaskSnapshotAtMs;
+    await nextTick();
+    expect(state.genElapsedText).toBe("common.secondsShort");
+    state.genNowMs = state.genTaskSnapshotAtMs + 65000;
+    await nextTick();
+    expect(state.genElapsedText).toBe("common.minutesSeconds");
+
+    // A duplicate generate click while activeGenTask is running must be blocked.
+    mocks.command.mockClear();
+    state.promptZh = "4岁江南清甜小女童，双麻花辫";
+    await state.handleGenerateHero();
+    expect(mocks.command).not.toHaveBeenCalled();
+
+    props.activeGenTask = null;
+    await nextTick();
+    // Empty expansion response must report an error instead of false success.
+    mocks.command.mockResolvedValueOnce({ ok: true });
+    await state.handleAIExpandPrompt();
+    expect(state.feedback?.tone).toBe("error");
+    expect(state.promptEn).toBe("");
+
+    mocks.command.mockResolvedValueOnce({
+      summary_zh: "4岁江南甜美双麻花辫女童",
+      prompt_zh: "四岁江南清甜小女童全身正面棚拍定妆照，纯浅灰修身纯棉打底套装",
+      view_prompts: { side: "四十五度微侧全身中文棚拍定妆照" },
+    });
+    await state.handleAIExpandPrompt();
+    expect(state.promptZh).toBe("4岁江南清甜小女童，双麻花辫");
+    expect(state.promptEn).toBe(
+      "四岁江南清甜小女童全身正面棚拍定妆照，纯浅灰修身纯棉打底套装",
+    );
+    expect(state.modelName).toBe("4岁江南甜美双麻花辫女童");
+    state.clearExpandedPrompt();
+    expect(state.promptEn).toBe("");
+    expect(state.promptZh).toBe("4岁江南清甜小女童，双麻花辫");
+  });
+
   it("does not resurrect deleted records from an older library refresh", async () => {
     const { state } = studio();
     await nextTick();
@@ -329,5 +508,134 @@ describe("fashion model generation lifecycle", () => {
     request.resolve({ models: [model] });
     await pending;
     expect(state.libraryModels).toEqual([]);
+  });
+});
+
+describe("modal alert banner auto-scroll", () => {
+  function makeMockScrollable(opts: {
+    containerTop: number;
+    clientHeight: number;
+    scrollHeight: number;
+    scrollTop: number;
+    bannerTopInContent: number;
+    bannerHeight: number;
+  }) {
+    const scrollCalls: Array<{ top: number; behavior?: ScrollBehavior }> = [];
+    const container: any = {
+      clientHeight: opts.clientHeight,
+      scrollHeight: opts.scrollHeight,
+      scrollTop: opts.scrollTop,
+      parentElement: null,
+      getBoundingClientRect: () => ({
+        top: opts.containerTop,
+        bottom: opts.containerTop + opts.clientHeight,
+      }),
+      scrollTo: ({ top, behavior }: { top: number; behavior?: ScrollBehavior }) => {
+        scrollCalls.push({ top, behavior });
+        container.scrollTop = top;
+      },
+    };
+    const banner: any = {
+      parentElement: container,
+      getBoundingClientRect: () => {
+        const top = opts.containerTop + opts.bannerTopInContent - container.scrollTop;
+        return { top, bottom: top + opts.bannerHeight };
+      },
+    };
+    return { container, banner, scrollCalls };
+  }
+
+  it("scrolls up with a top gap when an error banner appears above the scrolled viewport", () => {
+    const { container, banner, scrollCalls } = makeMockScrollable({
+      containerTop: 100,
+      clientHeight: 400,
+      scrollHeight: 900,
+      scrollTop: 320,
+      bannerTopInContent: 56,
+      bannerHeight: 44,
+    });
+    const scrolled = colabOneScrollBannerIntoView(banner, {
+      topGapPx: 18,
+      behavior: "smooth",
+    });
+    expect(scrolled).toBe(true);
+    expect(scrollCalls).toEqual([{ top: 38, behavior: "smooth" }]);
+    expect(container.scrollTop).toBe(38);
+    expect(banner.getBoundingClientRect().top).toBe(118);
+  });
+
+  it("adds breathing room when the banner is clipped too close to the top edge", () => {
+    const { container, banner } = makeMockScrollable({
+      containerTop: 100,
+      clientHeight: 400,
+      scrollHeight: 900,
+      scrollTop: 52,
+      bannerTopInContent: 56,
+      bannerHeight: 44,
+    });
+    const scrolled = colabOneScrollBannerIntoView(banner, {
+      topGapPx: 18,
+      behavior: "auto",
+    });
+    expect(scrolled).toBe(true);
+    expect(container.scrollTop).toBe(38);
+    expect(banner.getBoundingClientRect().top).toBe(118);
+  });
+
+  it("scrolls down when a bottom banner is below the fold without cutting off its top", () => {
+    const { container, banner } = makeMockScrollable({
+      containerTop: 100,
+      clientHeight: 360,
+      scrollHeight: 720,
+      scrollTop: 0,
+      bannerTopInContent: 420,
+      bannerHeight: 48,
+    });
+    const scrolled = colabOneScrollBannerIntoView(banner, {
+      topGapPx: 18,
+      bottomGapPx: 16,
+      behavior: "auto",
+    });
+    expect(scrolled).toBe(true);
+    expect(container.scrollTop).toBe(124);
+    const rect = banner.getBoundingClientRect();
+    expect(rect.top).toBeGreaterThanOrEqual(118);
+    expect(rect.bottom).toBeLessThanOrEqual(100 + 360 - 16);
+  });
+
+  it("does not scroll when the banner is already comfortably visible", () => {
+    const { banner, scrollCalls } = makeMockScrollable({
+      containerTop: 100,
+      clientHeight: 400,
+      scrollHeight: 900,
+      scrollTop: 0,
+      bannerTopInContent: 56,
+      bannerHeight: 44,
+    });
+    const scrolled = colabOneScrollBannerIntoView(banner, {
+      topGapPx: 18,
+      bottomGapPx: 16,
+      behavior: "auto",
+    });
+    expect(scrolled).toBe(false);
+    expect(scrollCalls).toEqual([]);
+  });
+
+  it("ignores hidden zero-sized banners without scrolling", () => {
+    const { container, scrollCalls } = makeMockScrollable({
+      containerTop: 100,
+      clientHeight: 400,
+      scrollHeight: 900,
+      scrollTop: 260,
+      bannerTopInContent: 56,
+      bannerHeight: 44,
+    });
+    const hiddenBanner: any = {
+      parentElement: container,
+      getBoundingClientRect: () => ({ top: 0, bottom: 0, width: 0, height: 0 }),
+    };
+    expect(colabOneScrollBannerIntoView(hiddenBanner)).toBe(false);
+    expect(scrollCalls).toEqual([]);
+    expect(container.scrollTop).toBe(260);
   });
 });

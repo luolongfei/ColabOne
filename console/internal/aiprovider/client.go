@@ -315,6 +315,7 @@ func (c *ColabOneAIProviderClient) GeneratePrompts(ctx context.Context, profile 
 
 	var parsed struct {
 		SummaryZh   string            `json:"summary_zh"`
+		PromptZh    string            `json:"prompt_zh"`
 		PromptEn    string            `json:"prompt_en"`
 		ViewPrompts map[string]string `json:"view_prompts"`
 		SafetyNote  string            `json:"safety_note"`
@@ -322,9 +323,15 @@ func (c *ColabOneAIProviderClient) GeneratePrompts(ctx context.Context, profile 
 	if err := json.Unmarshal([]byte(content), &parsed); err != nil {
 		return nil, fmt.Errorf("解析扩写提示词 JSON 失败：%w", err)
 	}
-	promptEn := strings.TrimSpace(parsed.PromptEn)
-	if promptEn == "" {
-		return nil, errors.New("大模型未返回英文摄影提示词，请重试")
+	expandedPrompt := strings.TrimSpace(parsed.PromptZh)
+	if expandedPrompt == "" {
+		expandedPrompt = strings.TrimSpace(parsed.PromptEn)
+	}
+	if expandedPrompt == "" {
+		expandedPrompt = strings.TrimSpace(parsed.SummaryZh)
+	}
+	if expandedPrompt == "" {
+		return nil, errors.New("大模型未返回扩写提示词，请重试")
 	}
 	views := make(map[string]string)
 	for _, k := range []string{"front", "side", "back", "closeup", "full_body"} {
@@ -335,7 +342,8 @@ func (c *ColabOneAIProviderClient) GeneratePrompts(ctx context.Context, profile 
 	return &ColabOnePromptGenResult{
 		Mode:        "expand",
 		SummaryZh:   strings.TrimSpace(parsed.SummaryZh),
-		PromptEn:    promptEn,
+		PromptZh:    expandedPrompt,
+		PromptEn:    expandedPrompt,
 		ViewPrompts: views,
 		SafetyNote:  strings.TrimSpace(parsed.SafetyNote),
 		Model:       modelName,
@@ -427,11 +435,23 @@ func isOpenAIModelWithInputFidelity(model string) bool {
 	return low == "gpt-image-1" || strings.HasPrefix(low, "gpt-image-1-20") || low == "gpt-image-1.5" || strings.HasPrefix(low, "gpt-image-1.5-")
 }
 
-func (c *ColabOneAIProviderClient) callOpenAIImageGenerations(ctx context.Context, profile ColabOneAIProviderProfile, req ColabOneImageGenRequest) ([]ColabOneGeneratedImage, error) {
-	quality := strings.ToLower(strings.TrimSpace(req.Quality))
-	if quality != "low" && quality != "medium" && quality != "high" && quality != "auto" {
-		quality = "high"
+func normalizeOpenAIImageQuality(model, raw string) string {
+	lowModel := strings.ToLower(strings.TrimSpace(model))
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "low", "medium", "high", "auto":
+		return strings.ToLower(strings.TrimSpace(raw))
+	case "xhigh", "max":
+		if strings.HasPrefix(lowModel, "gpt-image-2") {
+			return strings.ToLower(strings.TrimSpace(raw))
+		}
+		return "high"
+	default:
+		return "high"
 	}
+}
+
+func (c *ColabOneAIProviderClient) callOpenAIImageGenerations(ctx context.Context, profile ColabOneAIProviderProfile, req ColabOneImageGenRequest) ([]ColabOneGeneratedImage, error) {
+	quality := normalizeOpenAIImageQuality(req.Model, req.Quality)
 	payload := map[string]any{
 		"model":   req.Model,
 		"prompt":  req.Prompt,
@@ -474,10 +494,7 @@ func (c *ColabOneAIProviderClient) callOpenAIImageEdits(ctx context.Context, pro
 	_ = writer.WriteField("prompt", req.Prompt)
 	_ = writer.WriteField("n", fmt.Sprintf("%d", req.Count))
 	_ = writer.WriteField("size", resolveOpenAIImageSizeForModel(req.Model, req.Width, req.Height))
-	quality := strings.ToLower(strings.TrimSpace(req.Quality))
-	if quality != "low" && quality != "medium" && quality != "high" && quality != "auto" {
-		quality = "high"
-	}
+	quality := normalizeOpenAIImageQuality(req.Model, req.Quality)
 	_ = writer.WriteField("quality", quality)
 	if isOpenAIModelWithInputFidelity(req.Model) {
 		_ = writer.WriteField("input_fidelity", "high")
@@ -879,36 +896,47 @@ func buildPromptGenMessages(mode, domain string, req ColabOnePromptGenRequest, c
 
 	// Pose expansion is a shot direction, not a replacement model description.
 	if domain == "pose" {
-		sys := "You are a commercial apparel photography director. Output only JSON with summary_zh (a concise Chinese shot description), prompt_en (an English pose and camera direction), view_prompts (an empty object), and safety_note (an empty string). Preserve the existing subject, age, identity, outfit, and background. Describe only the requested pose, expression, framing, and camera angle; do not invent a new model or change clothing. Keep poses natural and appropriate for the audience."
-		user := fmt.Sprintf("请将用户的动作想法专业扩写为摄影姿势 JSON。用户想法：%s\\n目标人群：%s\\n风格：%s", strings.TrimSpace(req.UserInput), audDesc, styleHint)
+		sys := `你是资深商业服装与童装棚拍摄影导演。请仅输出严格合法的 JSON 对象，包含以下键：
+{
+  "summary_zh": "简短中文姿势与景别标题（12-24字）",
+  "prompt_zh": "完整专业的简体中文棚拍动作、神态、景别与机位调度描述（60-140字）",
+  "view_prompts": {},
+  "safety_note": ""
+}
+硬性规则：
+1. 必须保持原有模特人物、年龄、身份、当前服装与棚拍背景完全不变，只扩写姿势动作、表情神态、构图景别和相机机位，不要捏造新模特或更换衣服。
+2. 所有字段必须全部使用自然流畅的简体中文，严禁输出英文段落或中英混杂。
+3. 动作必须健康得体，完全适合商业服装与童装电商棚拍。`
+		user := fmt.Sprintf("请将用户的动作想法专业扩写为纯中文摄影姿势 JSON。用户想法：%s\n目标人群：%s\n风格：%s", strings.TrimSpace(req.UserInput), audDesc, styleHint)
 		return sys, user
 	}
 
 	// mode == "expand"
 	targetNote := ""
 	if strings.Contains(strings.ToLower(req.TargetEngine), "openai") {
-		targetNote = "\n特别注意：目标引擎为 OpenAI，请在 prompt_en 中使用明确、专业、得体的商业目录措辞（例如 modest full-coverage everyday cotton basewear, commercial e-commerce apparel catalog lookbook），避免可能引发安全审核误杀的敏感词，并在 safety_note 中给出简短中文提示（如非儿童则留空）。"
+		targetNote = "\n特别注意：目标引擎为 OpenAI，请在 prompt_zh 中使用明确、专业、得体的商业服装电商目录中文措辞（强调日常得体全覆盖纯棉圆领打底服、商业电商棚拍画册），避免容易触发安全审核误杀的敏感表述，并在 safety_note 中按需给出简短中文提示（如无需提示则留空）。"
 	}
-	sys := `You are a senior commercial fashion & kidswear casting director and studio photography prompt architect.
-Output ONLY a strict JSON object with keys:
+	sys := `你是资深商业服装与童装选角导演及棚拍摄影提示词专家。
+请仅输出严格合法的 JSON 对象，包含以下键：
 {
-  "summary_zh": "一段清晰易读的中文模特人设与棚拍定妆描述（30-70字）",
-  "prompt_en": "Master photorealistic full-body studio portrait English prompt for Step 1 front hero model anchor",
+  "summary_zh": "简短易读的中文模特简称（12-26字，适合作为模特库名称）",
+  "prompt_zh": "完整专业的简体中文正面全身棚拍定妆主提示词（120-240字），可直接用于第1步生成正面定妆锚点图",
   "view_prompts": {
-    "front": "Front full-body view prompt",
-    "side": "Three-quarter 45-degree side full-body view prompt preserving exact identity & height",
-    "back": "Complete rear full-body view prompt showing back hairstyle & posture",
-    "closeup": "Waist-up / shoulder-up high-detail facial & hairstyle close-up portrait prompt"
+    "front": "正面全身棚拍定妆中文提示词",
+    "side": "45度微侧全身棚拍中文提示词，严格保持同一人物面容、年龄与身高比例",
+    "back": "完整背面全身棚拍中文提示词，清晰展示背部发型、肩颈与自然站姿",
+    "closeup": "肩部以上中近景面部与发型高清特写中文提示词"
   },
   "safety_note": ""
 }
-Hard rules:
-1. Always dress the generated base model in clean, modest, full-coverage minimalist plain solid-color fitted cotton basewear (e.g., plain light-gray crew-neck cotton t-shirt, simple matching straight-leg cotton trousers, clean plain white sneakers) with zero logos, zero busy prints, and zero bulky coats so downstream virtual try-on cleanly replaces garments.
-2. Always place the model in a clean minimalist seamless light-gray photography studio cyclorama with soft diffused 45-degree natural window light, accurate natural skin texture, authentic anatomical proportions, five natural fingers, sharp focus, zero text or watermarks.
-3. For kidswear models, keep depictions strictly wholesome, natural, joyful, and suitable for legitimate children's apparel e-commerce catalogs.`
+硬性规则：
+1. 所有提示词（summary_zh、prompt_zh、view_prompts 的全部视角）必须全部使用纯简体中文专业摄影描述，严禁输出英文句子或中英混杂。
+2. 必须为模特安排干净得体、极简纯色无标、修身合体的日常纯棉打底套装（例如纯浅灰或纯白圆领纯棉长袖/短袖打底衫、同色系简约直筒纯棉长裤、干净纯白运动鞋），无Logo、无花哨印花、无厚重外套，便于后续虚拟换装精准替换服装。
+3. 必须置于极简无接缝浅灰摄影棚弧形背景，45度柔和自然窗光，真实自然肌肤纹理、真实人体比例与清晰自然的五根手指，85mm全画幅人像镜头的商业电商画册超清质感，无文字、无水印。
+4. 如涉及童装模特，神态与着装必须严格健康自然、天真阳光，完全符合正规童装电商目录规范。`
 
 	user := fmt.Sprintf(
-		"用户想法：%s\n目标人群：%s\n风格倾向：%s%s\n请将其专业扩写为可直接生成高写实多视角定妆模特的 JSON。",
+		"用户原版描述：%s\n目标人群：%s\n风格倾向：%s%s\n请在忠实保留用户原版人物设定的基础上，专业扩写为纯中文的多视角高写实商业棚拍定妆 JSON。",
 		strings.TrimSpace(req.UserInput), audDesc, styleHint, targetNote,
 	)
 	return sys, user

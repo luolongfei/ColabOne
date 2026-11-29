@@ -110,7 +110,7 @@ COLABONE_FASHION_MODEL_GEN_FILES: dict[str, dict[str, Any]] = {
 }
 
 
-def _snap_dim(val: int, *, multiple: int = 16, min_val: int = 512, max_val: int = 2048) -> int:
+def _snap_dim(val: int, *, multiple: int = 32, min_val: int = 512, max_val: int = 2048) -> int:
     clamped = max(min_val, min(max_val, int(val)))
     return max(min_val, (clamped // multiple) * multiple)
 
@@ -197,12 +197,12 @@ def build_qwen_image_21_model_workflow(
     vae_name: str,
     reference_images: list[str] | None = None,
     seed: int = 42,
-    steps: int = 25,
+    steps: int = 32,
     filename_prefix: str = "colabone_model_qwen21",
 ) -> dict[str, Any]:
     """Build native ComfyUI v0.46.0 Qwen-Image-2.1 API graph (skipping PE rewrite node)."""
-    w = _snap_dim(width, multiple=16)
-    h = _snap_dim(height, multiple=16)
+    w = _snap_dim(width, multiple=32)
+    h = _snap_dim(height, multiple=32)
     refs = [str(r).strip() for r in (reference_images or []) if str(r).strip()][:16]
 
     graph: dict[str, Any] = {
@@ -274,7 +274,7 @@ def build_qwen_image_21_model_workflow(
             # Editing must use the latent dimensions returned by the reference encoder.
             "latent_image": ["5", 2] if refs else ["6", 0],
             "seed": int(seed) % 2_147_483_648,
-            "steps": max(10, min(40, int(steps))),
+            "steps": max(10, min(50, int(steps))),
             "cfg": 1.0,
             "sampler_name": "euler",
             "scheduler": "simple",
@@ -308,13 +308,13 @@ def build_flux2_dev_model_workflow(
     vae_name: str,
     reference_images: list[str] | None = None,
     seed: int = 42,
-    steps: int = 20,
+    steps: int = 28,
     guidance: float = 4.0,
     filename_prefix: str = "colabone_model_flux2",
 ) -> dict[str, Any]:
     """Build native ComfyUI v0.46.0 FLUX.2 [dev] API graph with ReferenceLatent anchoring."""
-    w = _snap_dim(width, multiple=16)
-    h = _snap_dim(height, multiple=16)
+    w = _snap_dim(width, multiple=32)
+    h = _snap_dim(height, multiple=32)
     refs = [str(r).strip() for r in (reference_images or []) if str(r).strip()][:8]
 
     graph: dict[str, Any] = {
@@ -371,7 +371,7 @@ def build_flux2_dev_model_workflow(
             "inputs": {
                 "image": [load_id, 0],
                 "upscale_method": "lanczos",
-                "megapixels": 1.0,
+                "megapixels": 1.5,
                 "resolution_steps": 1,
             },
         }
@@ -402,7 +402,7 @@ def build_flux2_dev_model_workflow(
     graph["7"] = {
         "class_type": "Flux2Scheduler",
         "inputs": {
-            "steps": max(10, min(35, int(steps))),
+            "steps": max(10, min(45, int(steps))),
             "width": w,
             "height": h,
         },
@@ -525,8 +525,34 @@ class ColabOneFashionModelGenRunner:
             "min_vram_mib": COLABONE_MODEL_GEN_MIN_VRAM_MIB,
             "min_disk_mib": int(total_bytes // (1024 * 1024)) + 4096,
         }
-        self.comfy.ensure_template_ready(task, wf_stub, hf_token=hf_token)
+        tier_label_map = {
+            "bf16": "BF16 原生全精度",
+            "int8": "INT8 旋转校准精度",
+            "fp8_bf16": "FP8 DiT + BF16 文本编码器",
+            "fp8": "FP8 高效精度",
+        }
+        tier_label = tier_label_map.get(tier, tier.upper())
+        eng_title = (
+            "Qwen-Image-2.1" if eng == "colab_qwen21" else "FLUX.2 [dev]"
+        )
+        prep_msg = f"正在检查远端显存与部署 {eng_title}（{tier_label}）..."
+        task.update(progress=0.04, message=prep_msg, monotonic_progress=True)
+        task.note(prep_msg)
+        self.comfy.ensure_template_ready(
+            task,
+            wf_stub,
+            hf_token=hf_token,
+            progress_range=(0.04, 0.45),
+        )
         task.check()
+        ready_msg = f"{eng_title}（{tier_label}）模型与 ComfyUI 引擎部署就绪"
+        task.update(
+            progress=0.46,
+            message=ready_msg,
+            transfer=None,
+            monotonic_progress=True,
+        )
+        task.note(ready_msg)
         return tier, filenames, wf_stub
 
     def generate(self, payload: dict[str, Any], *, task: Any) -> dict[str, Any]:
@@ -553,8 +579,8 @@ class ColabOneFashionModelGenRunner:
         engine = resolve_colabone_model_gen_engine(payload.get("engine"))
         precision_mode = str(payload.get("precision_mode") or "auto").strip().lower()
         hf_token = str(payload.get("hf_token") or "").strip()
-        width = _snap_dim(int(payload.get("width") or 1024), multiple=16)
-        height = _snap_dim(int(payload.get("height") or 1344), multiple=16)
+        width = _snap_dim(int(payload.get("width") or 1152), multiple=32)
+        height = _snap_dim(int(payload.get("height") or 1536), multiple=32)
         task.check()
         uploaded_io_inputs: list[str] = []
         with tempfile.TemporaryDirectory(prefix="colabone-modelgen-") as tmp_str:
@@ -599,8 +625,10 @@ class ColabOneFashionModelGenRunner:
         reference_images: list[str] | None,
         seed: int,
         filename_prefix: str,
+        steps: int | None = None,
     ) -> dict[str, Any]:
         if engine == "colab_flux2":
+            eff_steps = int(steps) if steps is not None else 28
             return build_flux2_dev_model_workflow(
                 prompt_text=prompt_text,
                 width=width,
@@ -610,8 +638,10 @@ class ColabOneFashionModelGenRunner:
                 vae_name=filenames["vae"],
                 reference_images=reference_images,
                 seed=seed,
+                steps=eff_steps,
                 filename_prefix=filename_prefix,
             )
+        eff_steps = int(steps) if steps is not None else 32
         return build_qwen_image_21_model_workflow(
             prompt_text=prompt_text,
             width=width,
@@ -621,6 +651,7 @@ class ColabOneFashionModelGenRunner:
             vae_name=filenames["vae"],
             reference_images=reference_images,
             seed=seed,
+            steps=eff_steps,
             filename_prefix=filename_prefix,
         )
 
@@ -662,12 +693,21 @@ class ColabOneFashionModelGenRunner:
         if not prompt_text:
             raise ValueError("模特生成提示词不能为空")
         count = max(1, min(4, int(payload.get("count") or 2)))
+        steps = int(payload["steps"]) if payload.get("steps") is not None else None
         base_seed = int(payload["seed"]) if payload.get("seed") is not None else random.randint(1000, 999_999_999)
 
         candidates: list[dict[str, Any]] = []
         for idx in range(count):
             task.check()
             seed = (base_seed + idx * 7919) % 2_147_483_648
+            seg_lo = 0.48 + 0.48 * (idx / count)
+            seg_hi = 0.48 + 0.48 * ((idx + 1) / count)
+            task.update(
+                progress=seg_lo,
+                message=f"正在生成正面定妆候选 {idx + 1}/{count}（{width}×{height}）...",
+                transfer=None,
+                monotonic_progress=True,
+            )
             graph = self._build_graph(
                 engine=engine,
                 prompt_text=prompt_text,
@@ -677,12 +717,13 @@ class ColabOneFashionModelGenRunner:
                 reference_images=None,
                 seed=seed,
                 filename_prefix=f"colabone_model_hero_{idx + 1}",
+                steps=steps,
             )
             raw_out = self.comfy._execute_single_prompt(
                 task,
                 wf_stub,
                 graph,
-                progress_range=(idx / count, (idx + 1) / count),
+                progress_range=(seg_lo, seg_hi),
                 segment_label=f"定妆候选 {idx + 1}/{count}",
                 save_to_store=False,
                 output_dir=work_dir,
@@ -737,17 +778,34 @@ class ColabOneFashionModelGenRunner:
             roles = ["side", "back", "closeup"]
         view_prompts = payload.get("view_prompts") or {}
         base_prompt = str(payload.get("prompt") or "").strip()
+        steps = int(payload["steps"]) if payload.get("steps") is not None else None
         base_seed = int(payload["seed"]) if payload.get("seed") is not None else random.randint(1000, 999_999_999)
 
+        role_labels_zh = {
+            "front": "正面全身",
+            "side": "45度侧面全身",
+            "back": "背面全身",
+            "closeup": "面部与发型特写",
+            "full_body": "全身自然姿态",
+        }
         results: list[dict[str, Any]] = []
         total = len(roles)
         for idx, role in enumerate(roles):
             task.check()
+            role_label = role_labels_zh.get(role, role)
             vp = str(view_prompts.get(role) or base_prompt).strip()
             if not vp:
-                vp = f"Same person from reference photo, studio {role} view."
-            vw, vh = (1024, 1280) if role == "closeup" else (width, height)
+                vp = f"严格保持参考图同一人物，生成{role_label}棚拍定妆照。"
+            vw, vh = (1152, 1440) if role == "closeup" else (width, height)
             seed = (base_seed + (idx + 1) * 4219) % 2_147_483_648
+            seg_lo = 0.48 + 0.48 * (idx / total)
+            seg_hi = 0.48 + 0.48 * ((idx + 1) / total)
+            task.update(
+                progress=seg_lo,
+                message=f"正在锚定正面形象生成多视角 {idx + 1}/{total}（{role_label} · {vw}×{vh}）...",
+                transfer=None,
+                monotonic_progress=True,
+            )
             graph = self._build_graph(
                 engine=engine,
                 prompt_text=vp,
@@ -757,13 +815,14 @@ class ColabOneFashionModelGenRunner:
                 reference_images=[uploaded_hero_name],
                 seed=seed,
                 filename_prefix=f"colabone_model_{role}",
+                steps=steps,
             )
             raw_out = self.comfy._execute_single_prompt(
                 task,
                 wf_stub,
                 graph,
-                progress_range=(idx / total, (idx + 1) / total),
-                segment_label=f"多视角 {role} ({idx + 1}/{total})",
+                progress_range=(seg_lo, seg_hi),
+                segment_label=f"多视角 {role_label} ({idx + 1}/{total})",
                 save_to_store=False,
                 output_dir=work_dir,
             )

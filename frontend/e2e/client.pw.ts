@@ -11483,3 +11483,382 @@ test("Fashion API review requires prompt capability for AI pose inspiration", as
     ),
   ).toBe(0);
 });
+
+test("AI provider modal supports model dropdowns, custom input, and closes with toast on save", async ({
+  page,
+}) => {
+  const drawer = await colabOnePrepareFashionAPIReview(page, false);
+  await page.evaluate(() => {
+    const w = window as any;
+    w.__state.ai_providers.openai = {
+      provider_id: "openai",
+      configured: false,
+      prompt_ready: false,
+      image_ready: false,
+      base_url: "https://api.openai.com/v1",
+      text_model: "",
+      image_model: "",
+      has_api_key: false,
+      masked_api_key: "",
+    };
+    const prev = w.mygo.call;
+    w.mygo.call = async (method: string, ...args: any[]) => {
+      if (method === "ColabOneDesktop.Command") {
+        const req = args[0];
+        if (req?.action === "ai.providers.save") {
+          w.__calls.push(req);
+          const pid = req.payload?.provider_id || "openai";
+          w.__state.ai_providers[pid] = {
+            ...w.__state.ai_providers[pid],
+            configured: true,
+            prompt_ready: true,
+            image_ready: true,
+            base_url: req.payload?.base_url || "https://api.openai.com/v1",
+            text_model: req.payload?.text_model || "gpt-6-luna",
+            image_model: req.payload?.image_model || "gpt-image-2",
+            has_api_key: true,
+            masked_api_key: "sk-***test",
+          };
+          return JSON.stringify({
+            ok: true,
+            providers: w.__state.ai_providers,
+          });
+        }
+      }
+      return prev(method, ...args);
+    };
+  });
+
+  await drawer.getByTestId("fashion-run-engine-openai").click();
+  await drawer.getByTestId("comfy-drawer-run-btn").click();
+  const modal = page.getByTestId("ai-provider-config-modal");
+  await expect(modal).toBeVisible();
+
+  const textSelect = modal.getByTestId("ai-provider-openai-text-model-select");
+  await expect(textSelect).toContainText("gpt-6-luna");
+  await textSelect.click();
+  const visibleDropdown = page.locator(
+    ".ant-select-dropdown:not(.ant-select-dropdown-hidden)",
+  );
+  for (const id of [
+    "gpt-6-sol",
+    "gpt-6.1-sol",
+    "gpt-6-luna",
+    "gpt-6.1-terra",
+  ]) {
+    await expect(
+      visibleDropdown
+        .locator(".ant-select-item-option")
+        .filter({ hasText: new RegExp(`^${id.replace(".", "\\.")}$`) })
+        .first(),
+    ).toBeVisible();
+  }
+  await visibleDropdown
+    .locator(".ant-select-item-option")
+    .filter({ hasText: "自定义模型..." })
+    .first()
+    .click();
+
+  const customTextInput = modal.getByTestId(
+    "ai-provider-openai-text-model-custom-input",
+  );
+  await expect(customTextInput).toBeVisible();
+  await customTextInput.fill("custom-gpt-6-relay");
+
+  const imgSelect = modal.getByTestId("ai-provider-openai-image-model-select");
+  await expect(imgSelect).toContainText("gpt-image-2.6-sunburst");
+  await imgSelect.click();
+  await expect(
+    visibleDropdown
+      .locator(".ant-select-item-option")
+      .filter({ hasText: /^gpt-image-2\.6-sunburst$/ })
+      .first(),
+  ).toBeVisible();
+  await expect(
+    visibleDropdown
+      .locator(".ant-select-item-option")
+      .filter({ hasText: /^gpt-image-2\.6-flare$/ })
+      .first(),
+  ).toBeVisible();
+  await visibleDropdown
+    .locator(".ant-select-item-option")
+    .filter({ hasText: /^gpt-image-2\.6-flare$/ })
+    .first()
+    .click();
+
+  await modal.getByTestId("ai-provider-save-btn").click();
+  await expect(modal).not.toBeVisible();
+  const toast = page.locator('.co-toast[data-toast-kind="success"]');
+  await expect(toast).toBeVisible();
+  await expect(toast).toContainText("已加密保存外部 AI 服务商配置");
+
+  const savedPayload = await page.evaluate(() => {
+    const calls = (window as any).__calls;
+    return calls.find((call: any) => call.action === "ai.providers.save")
+      ?.payload;
+  });
+  expect(savedPayload.text_model).toBe("custom-gpt-6-relay");
+  expect(savedPayload.image_model).toBe("gpt-image-2.6-flare");
+});
+
+test("Model Studio separates original vs Chinese AI-expanded prompts and renders live deployment progress", async ({
+  page,
+}) => {
+  const drawer = await colabOnePrepareFashionAPIReview(page, true);
+  await page.evaluate(() => {
+    const w = window as any;
+    const prev = w.mygo.call;
+    w.mygo.call = async (method: string, ...args: any[]) => {
+      if (method === "ColabOneDesktop.Command") {
+        const req = args[0];
+        if (req?.action === "fashion.models.list") {
+          return JSON.stringify({ ok: true, models: [] });
+        }
+        if (req?.action === "ai.prompts.generate" && req.payload?.mode === "expand") {
+          return JSON.stringify({
+            ok: true,
+            summary_zh: "4岁江南甜美双麻花辫女童",
+            prompt_zh:
+              "四岁江南气质小女童全身正面棚拍定妆照，低扎双麻花辫，身穿纯浅灰无标修身纯棉打底套装与小白鞋。",
+            view_prompts: {
+              side: "四十五度微侧全身中文棚拍定妆照。",
+            },
+          });
+        }
+        if (req?.action === "fashion.model.generate_hero") {
+          w.__state.runtime.tasks = [
+            {
+              id: "fashion-gen-live-1",
+              kind: "comfyui_fashion_model_gen",
+              model_id: "colab_qwen21",
+              state: "running",
+              progress: 0.45,
+              message: "正在下载模型权重 qwen_image_2.1_bf16.safetensors...",
+              error: "",
+              started_at: Date.now() / 1000 - 12,
+              download: {
+                downloaded_bytes: 6 * 1024 * 1024 * 1024,
+                total_bytes: 14 * 1024 * 1024 * 1024,
+                speed_bps: 180 * 1024 * 1024,
+                eta_seconds: 44,
+                elapsed_seconds: 12,
+                resumed_bytes: 0,
+                threads: 4,
+                connections: 4,
+                phase: "downloading",
+                filename: "qwen_image_2.1_bf16.safetensors",
+                file_index: 1,
+                file_count: 3,
+              },
+              logs: [
+                {
+                  seq: 1,
+                  time: Date.now() / 1000,
+                  message: "正在检查远端显存与部署 Qwen-Image-2.1（BF16 原生全精度）...",
+                  level: "info",
+                },
+              ],
+            },
+          ];
+          return await new Promise<string>((resolve) => {
+            w.__finishFashionHero = () => {
+              w.__state.runtime.tasks = [];
+              resolve(
+                JSON.stringify({
+                  ok: true,
+                  candidates: [
+                    {
+                      id: "cand-1",
+                      role: "front",
+                      filename: "hero_1.png",
+                      mime: "image/png",
+                      data_url:
+                        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+                    },
+                  ],
+                }),
+              );
+            };
+          });
+        }
+      }
+      return prev(method, ...args);
+    };
+  });
+
+  await drawer.getByTestId("fashion-open-model-studio-create").click();
+  const studioModal = page.getByTestId("fashion-model-studio-modal");
+  await expect(studioModal).toBeVisible();
+
+  const origBlock = studioModal.getByTestId(
+    "model-studio-prompt-original-block",
+  );
+  await expect(origBlock).toContainText("原版提示词");
+  const origInput = studioModal.getByTestId("model-studio-prompt-input");
+  await origInput.fill("4岁江南小女童，低扎双麻花辫");
+
+  await studioModal.getByTestId("model-studio-ai-expand-btn").click();
+  const expandedBlock = studioModal.getByTestId(
+    "model-studio-prompt-expanded-block",
+  );
+  await expect(expandedBlock).toBeVisible();
+  await expect(expandedBlock).toContainText("AI 扩写后的提示词（中文专业版）");
+  // Original prompt stays untouched in the top block; Chinese expanded version lives below.
+  await expect(origInput).toHaveValue("4岁江南小女童，低扎双麻花辫");
+  await expect(
+    studioModal.getByTestId("model-studio-prompt-en-input"),
+  ).toHaveValue(/四岁江南气质小女童全身正面棚拍定妆照/);
+
+  await studioModal.getByTestId("model-studio-gen-hero-btn").click();
+  const progressCard = studioModal.getByTestId("model-studio-progress-card");
+  await expect(progressCard).toBeVisible();
+  await expect(progressCard).toContainText("qwen_image_2.1_bf16.safetensors");
+  await expect(progressCard).toContainText("45%");
+  await expect(
+    studioModal.getByTestId("model-studio-progress-download"),
+  ).toContainText("[1/3] qwen_image_2.1_bf16.safetensors");
+  await expect(
+    studioModal.getByTestId("model-studio-progress-logs"),
+  ).toContainText("BF16 原生全精度");
+
+  await page.evaluate(() => (window as any).__finishFashionHero());
+  await expect(progressCard).not.toBeVisible();
+});
+
+test("Model Studio auto-scrolls error banner into view with top gap when scrolled down", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 640 });
+  const drawer = await colabOnePrepareFashionAPIReview(page, false);
+  await page.evaluate(() => {
+    const w = window as any;
+    const prev = w.mygo.call;
+    w.mygo.call = async (method: string, ...args: any[]) => {
+      if (method === "ColabOneDesktop.Command") {
+        const req = args[0];
+        if (req?.action === "fashion.models.list") {
+          return JSON.stringify({ ok: true, models: [] });
+        }
+      }
+      return prev(method, ...args);
+    };
+  });
+
+  await drawer.getByTestId("fashion-open-model-studio-create").click();
+  const studioModal = page.getByTestId("fashion-model-studio-modal");
+  await expect(studioModal).toBeVisible();
+
+  const initialScroll = await studioModal.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+    return el.scrollTop;
+  });
+  expect(initialScroll).toBeGreaterThan(80);
+
+  await studioModal.getByTestId("model-studio-gen-hero-btn").click();
+  const banner = studioModal.getByTestId("model-studio-feedback-banner");
+  await expect(banner).toBeVisible();
+
+  await expect
+    .poll(async () =>
+      studioModal.evaluate((container) => {
+        const b = container.querySelector(
+          '[data-testid="model-studio-feedback-banner"]',
+        );
+        if (!b) return false;
+        const cRect = container.getBoundingClientRect();
+        const bRect = b.getBoundingClientRect();
+        const topGap = Math.round(bRect.top - cRect.top);
+        return topGap >= 12 && bRect.bottom <= cRect.bottom;
+      }),
+    )
+    .toBe(true);
+
+  const metrics = await studioModal.evaluate((container) => {
+    const b = container.querySelector(
+      '[data-testid="model-studio-feedback-banner"]',
+    )!;
+    const cRect = container.getBoundingClientRect();
+    const bRect = b.getBoundingClientRect();
+    return {
+      scrollTop: container.scrollTop,
+      topGap: Math.round(bRect.top - cRect.top),
+    };
+  });
+  expect(metrics.scrollTop).toBeLessThan(initialScroll);
+  expect(metrics.topGap).toBeGreaterThanOrEqual(12);
+});
+
+test("Desktop status bar keeps long GPU name on a single line with ellipsis truncation", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 960, height: 760 });
+  await mock(page, true);
+  await page.evaluate(() => {
+    const s = (window as any).__state;
+    s.settings.release_mode = "never";
+    s.runtime.state = "ready";
+    s.runtime.id = "rt-blackwell";
+    s.runtime.started_at = Date.now() / 1000 - 5880;
+    s.runtime.gpu = {
+      name: "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      used_mib: 12000,
+      total_mib: 97887,
+    };
+    s.runtime.location = {
+      country: "US",
+      country_name: "United States",
+      city: "Council Bluffs",
+    };
+    s.account = {
+      logged_in: true,
+      balance: 1617.64,
+      rate: 11.2,
+      assignments: 1,
+      checked_at: Date.now() / 1000,
+    };
+  });
+
+  await expect(page.locator(".co-status-bar .co-gpu-name")).toContainText(
+    "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  );
+  await expect(page.locator(".co-status-bar .co-billing-strip")).toContainText(
+    "1617.64",
+  );
+
+  const layout = await page.evaluate(() => {
+    const rt = document
+      .querySelector(".co-status-bar .co-runtime-tag")
+      ?.getBoundingClientRect();
+    const gpuEl = document.querySelector<HTMLElement>(
+      ".co-status-bar .co-gpu-name",
+    );
+    const gpu = gpuEl?.getBoundingClientRect();
+    const loc = document
+      .querySelector(".co-status-bar .co-location-chip")
+      ?.getBoundingClientRect();
+    const billing = document
+      .querySelector(".co-status-bar .co-billing-strip")
+      ?.getBoundingClientRect();
+    if (!rt || !gpuEl || !gpu || !loc || !billing) return null;
+    const style = window.getComputedStyle(gpuEl);
+    return {
+      singleLine:
+        Math.abs(rt.top - billing.top) <= 8 &&
+        Math.abs(rt.top - loc.top) <= 8 &&
+        Math.abs(rt.top - gpu.top) <= 8,
+      gpuEllipsized:
+        style.textOverflow === "ellipsis" &&
+        style.overflow === "hidden" &&
+        gpuEl.scrollWidth > gpuEl.clientWidth,
+      noOverlap: loc.right <= billing.left + 1,
+      fitsViewport: billing.right <= window.innerWidth + 1,
+    };
+  });
+
+  expect(layout).toEqual({
+    singleLine: true,
+    gpuEllipsized: true,
+    noOverlap: true,
+    fitsViewport: true,
+  });
+});

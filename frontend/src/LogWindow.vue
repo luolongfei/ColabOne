@@ -103,6 +103,7 @@ const currentActivity = computed(() => {
       comfyui_start: t("task.comfyStart"),
       comfyui_run: t("task.comfyRun"),
       comfyui_tts_preview: t("comfy.voicePreviewTitle"),
+      comfyui_fashion_model_gen: t("comfy.fashionModelStudioTitle"),
     };
     return taskLabels[task.value.kind] || t("task.runningGeneric");
   }

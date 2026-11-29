@@ -286,7 +286,7 @@ func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, paylo
 	if quality == "" {
 		quality = "high"
 	}
-	w, h := fashionAspectDimensions(aspectPreset)
+	w, h := fashionDimensionsForEngine("api_"+providerID, aspectPreset)
 
 	providerLabel := fashionTryonProviderLabel(providerID)
 	wfName := "AI 模特换装棚拍 · " + providerLabel

@@ -92,8 +92,9 @@ class ColabOneFashionModelGenRequest(BaseModel):
     precision_mode: Literal["auto", "bf16", "int8", "fp8"] = "auto"
     prompt: str = Field(default="", max_length=8000)
     aspect_preset: str = Field(default="3:4", max_length=32)
-    width: int = Field(default=1024, ge=512, le=2048)
-    height: int = Field(default=1344, ge=512, le=2048)
+    width: int = Field(default=1152, ge=512, le=2048)
+    height: int = Field(default=1536, ge=512, le=2048)
+    steps: int | None = Field(default=None, ge=10, le=50)
     count: int = Field(default=2, ge=1, le=4)
     seed: int | None = Field(default=None, ge=0, le=2_147_483_647)
     audience: str = Field(default="", max_length=64)

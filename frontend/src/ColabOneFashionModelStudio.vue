@@ -6,6 +6,7 @@ import {
   Checkbox as ACheckbox,
   Input as AInput,
   Modal as AModal,
+  Progress as AProgress,
   Select as ASelect,
   SelectOption as ASelectOption,
   Tag as ATag,
@@ -14,6 +15,7 @@ import {
   PhArrowsClockwise,
   PhCheck,
   PhCheckCircle,
+  PhClock,
   PhCloudArrowUp,
   PhFloppyDisk,
   PhFolderUser,
@@ -27,14 +29,24 @@ import {
 } from "@phosphor-icons/vue";
 import { colabOneCommand } from "./api";
 import {
+  formatColabOneDuration,
+  resolveColabOneTaskElapsedSeconds,
+} from "./colabOneDuration";
+import {
   mixColabOneModelChips,
   type ColabOneFashionAudienceId,
 } from "./colabOneFashionPromptMixer";
-import { colabOneLocaleCode, t, type ColabOneMessageKey } from "./i18n";
+import { scheduleColabOneScrollBanner } from "./colabOneScrollBanner";
+import {
+  formatColabOneUpdateBytes,
+  formatColabOneUpdateSpeed,
+} from "./colabOneUpdater";
+import { colabOneLocaleCode, t, tb, type ColabOneMessageKey } from "./i18n";
 import type {
   ColabOneAIProvidersState,
   ColabOneFashionModelImageItem,
   ColabOneFashionModelRecord,
+  TaskStatus,
 } from "./types";
 
 export interface ColabOneAppliedModelView {
@@ -53,12 +65,14 @@ const props = defineProps<{
   initialTab?: StudioTab;
   gpuReady: boolean;
   providers?: ColabOneAIProvidersState | null;
+  activeGenTask?: TaskStatus | null;
 }>();
 
 const emit = defineEmits<{
   "update:open": [boolean];
   "apply-views": [views: ColabOneAppliedModelView[]];
   "open-provider-config": [provider?: "openai" | "volcengine"];
+  sync: [];
 }>();
 
 const activeTab = ref<StudioTab>("create");
@@ -99,11 +113,17 @@ const libraryDriveFolder = ref("ColabOne_Drive/fashion-models");
 const libraryThumbs = ref<Record<string, string>>({});
 const applyingModelId = ref<string>("");
 const deletingModelId = ref<string>("");
-const generationBusy = computed(
+const localGenBusy = computed(
   () =>
     heroGenerating.value ||
     viewsGenerating.value ||
     Boolean(regenRoleBusy.value),
+);
+const remoteGenActive = computed(() =>
+  Boolean(props.activeGenTask && props.activeGenTask.state === "running"),
+);
+const generationBusy = computed(
+  () => localGenBusy.value || remoteGenActive.value,
 );
 const libraryBusy = computed(
   () =>
@@ -120,19 +140,251 @@ const feedback = ref<{
   tone: "info" | "success" | "warning" | "error";
   text: string;
 } | null>(null);
+const feedbackBannerRef = ref<HTMLElement | null>(null);
+const progressCardRef = ref<HTMLElement | null>(null);
+let cancelFeedbackScroll: (() => void) | null = null;
+let cancelProgressScroll: (() => void) | null = null;
+let genElapsedTimer: ReturnType<typeof setInterval> | null = null;
+let genSyncTimer: ReturnType<typeof setInterval> | null = null;
+let genInitialSyncTimer: ReturnType<typeof setTimeout> | null = null;
+const genStartedAtMs = ref<number>(0);
+const genNowMs = ref<number>(Date.now());
+const genTaskSnapshotAtMs = ref<number>(Date.now());
 let disposed = false;
 let chipRequest = 0;
 let libraryRequest = 0;
 let applyRequest = 0;
 const libraryThumbVersions = new Map<string, string>();
 
+watch(
+  [
+    () => props.activeGenTask?.id,
+    () => props.activeGenTask?.elapsed_seconds,
+    () => props.activeGenTask?.progress,
+    () => props.activeGenTask?.message,
+  ],
+  () => {
+    genTaskSnapshotAtMs.value = Date.now();
+  },
+);
+
+const showGenProgress = computed(() => generationBusy.value);
+
+const genProgressPercent = computed<number | null>(() => {
+  const raw = props.activeGenTask?.progress;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return Math.max(0, Math.min(100, Math.round(raw * 100)));
+  }
+  return null;
+});
+
+const genElapsedText = computed(() => {
+  const resolved = resolveColabOneTaskElapsedSeconds(
+    props.activeGenTask,
+    null,
+    genNowMs.value,
+    genTaskSnapshotAtMs.value,
+  );
+  let sec = 0;
+  if (resolved !== null) {
+    sec = Math.max(0, Math.floor(resolved));
+  } else if (genStartedAtMs.value > 0) {
+    sec = Math.max(
+      0,
+      Math.floor((genNowMs.value - genStartedAtMs.value) / 1000),
+    );
+  }
+  return formatColabOneDuration(sec, {
+    precision: "integer",
+    locale: colabOneLocaleCode.value,
+  });
+});
+
+const genProgressSpecBadge = computed(() => {
+  const eng = props.activeGenTask?.model_id || selectedEngine.value;
+  if (eng === "api_openai") {
+    const model = props.providers?.openai?.image_model || "gpt-image-2.6-sunburst";
+    return `OpenAI · ${model}`;
+  }
+  if (eng === "api_volcengine") {
+    const model =
+      props.providers?.volcengine?.image_model || "doubao-seedream-5-5-261028";
+    return `Seedream · ${model} · 2K`;
+  }
+  if (eng === "colab_flux2") {
+    return `FLUX.2 [dev] · ${t("comfy.fashionModelStepsTag", { steps: "28" })}`;
+  }
+  return `Qwen-Image-2.1 · ${t("comfy.fashionModelStepsTag", { steps: "32" })}`;
+});
+
+const genProgressMessage = computed(() => {
+  const raw = props.activeGenTask?.message?.trim();
+  if (raw) return tb(raw);
+  const eng = props.activeGenTask?.model_id || selectedEngine.value;
+  if (eng.startsWith("colab_")) {
+    return t("comfy.fashionModelProgressColabInit");
+  }
+  return t("comfy.fashionModelProgressApiInit");
+});
+
+const genDownloadSummary = computed(() => {
+  const dl = props.activeGenTask?.download;
+  if (
+    !dl ||
+    (!dl.total_bytes && !dl.downloaded_bytes && !dl.speed_bps && !dl.filename)
+  ) {
+    return null;
+  }
+  const done = formatColabOneUpdateBytes(dl.downloaded_bytes || 0);
+  const total = formatColabOneUpdateBytes(dl.total_bytes || 0);
+  const speed =
+    dl.phase === "verifying"
+      ? t("device.downloadVerifying")
+      : formatColabOneUpdateSpeed(dl.speed_bps || 0);
+  const primary = t("comfy.downloadProgressMeta", { done, total, speed });
+  const etaText =
+    dl.phase !== "verifying" &&
+    typeof dl.eta_seconds === "number" &&
+    Number.isFinite(dl.eta_seconds) &&
+    dl.eta_seconds > 0
+      ? t("device.downloadEta", {
+          eta: formatColabOneDuration(Math.ceil(dl.eta_seconds), {
+            precision: "integer",
+            locale: colabOneLocaleCode.value,
+          }),
+        })
+      : "";
+  const fileCounter =
+    dl.file_count && dl.file_count > 1 && dl.file_index
+      ? `${dl.file_index}/${dl.file_count}`
+      : "";
+  return {
+    primary,
+    etaText,
+    filename: dl.filename || "",
+    fileCounter,
+  };
+});
+
+const genRecentLogs = computed(() => {
+  const list = props.activeGenTask?.logs || [];
+  return list
+    .filter((entry) => entry && typeof entry.message === "string" && entry.message.trim())
+    .slice(-3);
+});
+
+function stopGenElapsedTimer() {
+  if (genElapsedTimer !== null) {
+    clearInterval(genElapsedTimer);
+    genElapsedTimer = null;
+  }
+}
+
+function stopGenProgressTimers() {
+  stopGenElapsedTimer();
+  if (genSyncTimer !== null) {
+    clearInterval(genSyncTimer);
+    genSyncTimer = null;
+  }
+  if (genInitialSyncTimer !== null) {
+    clearTimeout(genInitialSyncTimer);
+    genInitialSyncTimer = null;
+  }
+}
+
+watch(
+  [() => showGenProgress.value, () => props.open],
+  ([active, isOpen], [prevActive, prevOpen] = [false, false]) => {
+    if (active) {
+      if (!prevActive && genStartedAtMs.value === 0) {
+        genStartedAtMs.value = Date.now();
+      }
+      genNowMs.value = Date.now();
+    } else {
+      genStartedAtMs.value = 0;
+    }
+
+    if (active && isOpen) {
+      if (!prevActive || !prevOpen) {
+        cancelProgressScroll?.();
+        cancelProgressScroll = scheduleColabOneScrollBanner(
+          () => progressCardRef.value,
+          { topGapPx: 18, bottomGapPx: 16 },
+        );
+      }
+      if (genElapsedTimer === null && typeof setInterval === "function") {
+        genElapsedTimer = setInterval(() => {
+          genNowMs.value = Date.now();
+        }, 1000);
+      }
+    } else {
+      cancelProgressScroll?.();
+      cancelProgressScroll = null;
+      stopGenElapsedTimer();
+    }
+  },
+  { immediate: true, flush: "post" },
+);
+
+watch(
+  () => localGenBusy.value || (remoteGenActive.value && props.open),
+  (shouldSync) => {
+    if (genSyncTimer !== null) {
+      clearInterval(genSyncTimer);
+      genSyncTimer = null;
+    }
+    if (genInitialSyncTimer !== null) {
+      clearTimeout(genInitialSyncTimer);
+      genInitialSyncTimer = null;
+    }
+    if (shouldSync) {
+      genInitialSyncTimer = setTimeout(() => {
+        if (!disposed && (localGenBusy.value || (remoteGenActive.value && props.open))) {
+          emit("sync");
+        }
+      }, 180);
+      genSyncTimer = setInterval(() => {
+        if (!disposed && (localGenBusy.value || (remoteGenActive.value && props.open))) {
+          emit("sync");
+        }
+      }, 1200);
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  () => feedback.value,
+  (next) => {
+    cancelFeedbackScroll?.();
+    cancelFeedbackScroll = null;
+    if (!next || (next.tone !== "error" && next.tone !== "warning")) return;
+    cancelFeedbackScroll = scheduleColabOneScrollBanner(
+      () => feedbackBannerRef.value,
+      { topGapPx: 18, bottomGapPx: 16 },
+    );
+  },
+  { flush: "post" },
+);
+
 onBeforeUnmount(() => {
   disposed = true;
+  cancelFeedbackScroll?.();
+  cancelFeedbackScroll = null;
+  cancelProgressScroll?.();
+  cancelProgressScroll = null;
+  stopGenProgressTimers();
 });
+
+function clearExpandedPrompt() {
+  promptEn.value = "";
+  viewPrompts.value = {};
+  safetyNote.value = "";
+}
 
 function onUserEditPromptZh(val: string) {
   promptZh.value = val;
-  // Clear stale AI-expanded English prompt & view overrides whenever user edits Chinese input manually.
+  // Clear stale AI-expanded prompt & view overrides whenever user edits original prompt manually.
   promptEn.value = "";
   viewPrompts.value = {};
   safetyNote.value = "";
@@ -362,6 +614,7 @@ async function handleAIExpandPrompt() {
     const res = await colabOneCommand<{
       ok?: boolean;
       summary_zh?: string;
+      prompt_zh?: string;
       prompt_en?: string;
       view_prompts?: Record<string, string>;
       safety_note?: string;
@@ -373,12 +626,16 @@ async function handleAIExpandPrompt() {
       target_engine: selectedEngine.value,
     });
     if (!isCurrent()) return;
-    if (res?.summary_zh) {
-      promptZh.value = res.summary_zh;
+    // Never overwrite the user's original prompt (promptZh); keep it intact
+    // above and place the Chinese AI-expanded version in the separate block below.
+    if (res?.summary_zh && !modelName.value.trim()) {
+      modelName.value = res.summary_zh.trim();
     }
-    if (res?.prompt_en) {
-      promptEn.value = res.prompt_en;
+    const expanded = (res?.prompt_zh || res?.prompt_en || "").trim();
+    if (!expanded) {
+      throw new Error(t("comfy.aiProviderResponseInvalid"));
     }
+    promptEn.value = expanded;
     if (res?.view_prompts) {
       viewPrompts.value = res.view_prompts;
     }
@@ -431,6 +688,7 @@ async function handleGenerateHero() {
       engine: selectedEngine.value,
       audience: selectedAudience.value,
       prompt_zh: promptZh.value.trim(),
+      prompt_expanded: promptEn.value.trim(),
       prompt_en: promptEn.value.trim(),
       aspect_preset: aspectPreset.value,
       count: heroCount.value,
@@ -490,6 +748,7 @@ async function handleGenerateViews(singleRole?: string) {
       hero_filename: hero.filename,
       views: roles,
       prompt_zh: promptZh.value.trim(),
+      prompt_expanded: promptEn.value.trim(),
       prompt_en: promptEn.value.trim(),
       view_prompts: viewPrompts.value,
       aspect_preset: aspectPreset.value,
@@ -807,6 +1066,8 @@ watch(
   () => props.open,
   (isOpen) => {
     if (!isOpen) {
+      cancelFeedbackScroll?.();
+      cancelFeedbackScroll = null;
       applyRequest++;
       applyingModelId.value = "";
       return;
@@ -885,15 +1146,21 @@ watch(
         </button>
       </div>
 
-      <AAlert
+      <div
         v-if="feedback"
-        :type="feedback.tone"
-        show-icon
-        closable
-        :message="feedback.text"
-        class="co-ms-alert"
-        @close="feedback = null"
-      />
+        ref="feedbackBannerRef"
+        class="co-ms-alert-wrap"
+        data-testid="model-studio-feedback-banner"
+      >
+        <AAlert
+          :type="feedback.tone"
+          show-icon
+          closable
+          :message="feedback.text"
+          class="co-ms-alert"
+          @close="feedback = null"
+        />
+      </div>
 
       <!-- TAB 1: Two-Step AI Model Studio -->
       <div v-if="activeTab === 'create'" class="co-ms-create-pane">
@@ -1000,30 +1267,76 @@ watch(
           </div>
 
           <div class="co-ms-prompt-box">
-            <AInput.TextArea
-              :value="promptZh"
-              :disabled="creationBusy"
-              :rows="3"
-              :placeholder="t('comfy.fashionModelPromptPlaceholder')"
-              data-testid="model-studio-prompt-input"
-              @update:value="onUserEditPromptZh"
-            />
-            <div v-if="promptEn" class="co-ms-en-preview">
+            <!-- Block 1: User's Original Prompt -->
+            <div
+              class="co-ms-prompt-block"
+              data-testid="model-studio-prompt-original-block"
+            >
+              <div class="co-ms-prompt-block-head">
+                <span class="co-ms-prompt-block-title">
+                  {{ t("comfy.fashionModelPromptOriginalTitle") }}
+                </span>
+                <span class="co-ms-prompt-block-sub">
+                  {{ t("comfy.fashionModelPromptOriginalSub") }}
+                </span>
+              </div>
+              <AInput.TextArea
+                :value="promptZh"
+                :disabled="creationBusy"
+                :rows="3"
+                :placeholder="t('comfy.fashionModelPromptPlaceholder')"
+                data-testid="model-studio-prompt-input"
+                @update:value="onUserEditPromptZh"
+              />
+            </div>
+
+            <!-- Block 2: Separate AI-Expanded Chinese Prompt -->
+            <div
+              v-if="promptEn"
+              class="co-ms-prompt-block is-expanded"
+              data-testid="model-studio-prompt-expanded-block"
+            >
+              <div class="co-ms-prompt-block-head">
+                <div class="co-ms-prompt-block-title-wrap">
+                  <PhSparkle
+                    :size="13"
+                    weight="duotone"
+                    class="co-ms-prompt-block-icon"
+                  />
+                  <span class="co-ms-prompt-block-title">
+                    {{ t("comfy.fashionModelPromptExpandedTitle") }}
+                  </span>
+                  <ATag color="success" class="co-ms-mini-tag">
+                    {{ t("comfy.fashionModelPromptExpandedActiveTag") }}
+                  </ATag>
+                </div>
+                <AButton
+                  size="small"
+                  type="text"
+                  :disabled="creationBusy"
+                  data-testid="model-studio-clear-expanded-btn"
+                  @click="clearExpandedPrompt"
+                >
+                  {{ t("comfy.fashionModelPromptClearExpandedBtn") }}
+                </AButton>
+              </div>
               <AInput.TextArea
                 :value="promptEn"
                 @update:value="onUserEditPromptEn"
                 :disabled="creationBusy"
-                :rows="2"
+                :rows="4"
                 class="co-ms-en-textarea"
                 data-testid="model-studio-prompt-en-input"
               />
             </div>
+
             <div class="co-ms-prompt-bar">
               <div class="co-ms-prompt-bar-left">
                 <AButton
                   size="small"
                   :loading="aiExpandLoading"
                   :disabled="creationBusy"
+                  data-testid="model-studio-ai-expand-btn"
                   @click="handleAIExpandPrompt"
                 >
                   <template #icon><PhMagicWand :size="13" /></template>
@@ -1088,6 +1401,90 @@ watch(
               </div>
             </div>
             <p v-if="safetyNote" class="co-ms-safety-note">{{ safetyNote }}</p>
+
+            <!-- Live Deployment, Weight Download & Generation Progress Card -->
+            <div
+              v-if="showGenProgress"
+              ref="progressCardRef"
+              class="co-ms-progress-card"
+              role="status"
+              aria-live="polite"
+              data-testid="model-studio-progress-card"
+            >
+              <div class="co-ms-progress-head">
+                <div class="co-ms-progress-title-row">
+                  <PhSpinnerGap :size="15" class="co-spin co-ms-progress-spin" />
+                  <strong class="co-ms-progress-msg">{{
+                    genProgressMessage
+                  }}</strong>
+                </div>
+                <div class="co-ms-progress-metrics">
+                  <ATag color="blue" class="co-ms-mini-tag">
+                    {{ genProgressSpecBadge }}
+                  </ATag>
+                  <span class="co-ms-progress-elapsed">
+                    <PhClock :size="12" aria-hidden="true" />
+                    <span>{{
+                      t("task.elapsedLive", { duration: genElapsedText })
+                    }}</span>
+                  </span>
+                  <span
+                    v-if="genProgressPercent !== null"
+                    class="co-ms-progress-pct"
+                  >
+                    {{ genProgressPercent }}%
+                  </span>
+                </div>
+              </div>
+
+              <AProgress
+                :percent="genProgressPercent ?? 12"
+                status="active"
+                :show-info="false"
+                size="small"
+              />
+
+              <div
+                v-if="genDownloadSummary"
+                class="co-ms-progress-dl"
+                data-testid="model-studio-progress-download"
+              >
+                <span>{{ genDownloadSummary.primary }}</span>
+                <span v-if="genDownloadSummary.etaText" aria-hidden="true"
+                  >·</span
+                >
+                <span v-if="genDownloadSummary.etaText">{{
+                  genDownloadSummary.etaText
+                }}</span>
+                <span v-if="genDownloadSummary.filename" aria-hidden="true"
+                  >·</span
+                >
+                <span
+                  v-if="genDownloadSummary.filename"
+                  class="co-ms-progress-dl-file"
+                >
+                  {{
+                    genDownloadSummary.fileCounter
+                      ? `[${genDownloadSummary.fileCounter}] ${genDownloadSummary.filename}`
+                      : genDownloadSummary.filename
+                  }}
+                </span>
+              </div>
+
+              <div
+                v-if="genRecentLogs.length > 0"
+                class="co-ms-progress-logs"
+                data-testid="model-studio-progress-logs"
+              >
+                <div
+                  v-for="entry in genRecentLogs"
+                  :key="entry.seq"
+                  class="co-ms-progress-log-line"
+                >
+                  {{ tb(entry.message) }}
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -1418,6 +1815,7 @@ watch(
   background: var(--co-surface-subtle, rgba(0, 0, 0, 0.08));
 }
 
+.co-ms-alert-wrap,
 .co-ms-alert {
   flex-shrink: 0;
 }
@@ -1597,17 +1995,153 @@ watch(
 .co-ms-prompt-box {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
-.co-ms-en-preview {
+.co-ms-prompt-block {
   display: flex;
   flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+}
+
+.co-ms-prompt-block.is-expanded {
+  border-color: var(--co-accent-border, rgba(59, 130, 246, 0.36));
+  background: var(--co-accent-soft, rgba(22, 119, 255, 0.06));
+}
+
+.co-ms-prompt-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-ms-prompt-block-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.co-ms-prompt-block-icon {
+  color: var(--co-accent, #1677ff);
+  flex-shrink: 0;
+}
+
+.co-ms-prompt-block-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--co-text);
+}
+
+.co-ms-prompt-block-sub {
+  font-size: 11.5px;
+  color: var(--co-text-secondary);
 }
 
 .co-ms-en-textarea {
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.co-ms-progress-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--co-accent-border, rgba(59, 130, 246, 0.36));
+  background: var(--co-accent-soft, rgba(22, 119, 255, 0.07));
+}
+
+.co-ms-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.co-ms-progress-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.co-ms-progress-spin {
+  color: var(--co-accent, #1677ff);
+  flex-shrink: 0;
+}
+
+.co-ms-progress-msg {
+  font-size: 13px;
+  color: var(--co-text);
+  word-break: break-word;
+}
+
+.co-ms-progress-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-ms-progress-elapsed {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-family: var(--co-font-mono, monospace);
+  color: var(--co-text-secondary);
+}
+
+.co-ms-progress-pct {
+  font-size: 12.5px;
+  font-weight: 600;
+  font-family: var(--co-font-mono, monospace);
+  color: var(--co-accent, #1677ff);
+}
+
+.co-ms-progress-dl {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
   font-size: 11.5px;
   font-family: var(--co-font-mono, monospace);
+  color: var(--co-text-secondary);
+}
+
+.co-ms-progress-dl-file {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+}
+
+.co-ms-progress-logs {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--co-surface, rgba(0, 0, 0, 0.14));
+  border: 1px solid var(--co-border);
+  font-size: 11.5px;
+  font-family: var(--co-font-mono, monospace);
+  color: var(--co-text-secondary);
+}
+
+.co-ms-progress-log-line {
+  line-height: 1.45;
+  word-break: break-word;
 }
 
 .co-ms-prompt-bar {
