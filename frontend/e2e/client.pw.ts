@@ -10517,6 +10517,16 @@ test("Fashion Try-On pose queue keeps horizontal scrollbar visible on overflow a
   const queueStrip = paramDrawer.getByTestId("comfy-fashion-pose-queue");
   const scrollbar = paramDrawer.getByTestId("comfy-fashion-pose-scrollbar");
   const thumb = paramDrawer.getByTestId("comfy-fashion-pose-scrollbar-thumb");
+  const assertPointerHits = async (
+    target: ReturnType<typeof page.locator>,
+    x: number,
+    y: number,
+  ) => {
+    expect(await target.evaluate(
+      (element, point) => element.contains(document.elementFromPoint(point.x, point.y)),
+      { x, y },
+    )).toBe(true);
+  };
 
   // 1. Default 6-pose pack overflows horizontally; always-visible scrollbar appears immediately.
   await expect(queueStrip).toBeVisible();
@@ -10593,13 +10603,15 @@ test("Fashion Try-On pose queue keeps horizontal scrollbar visible on overflow a
   await expect(scrollbar).toBeVisible();
   await assertAllPoseCardsContained();
 
-  // 3. Clicking the right side of the scrollbar track jumps scrollLeft forward.
+  // 3. Pack buttons can be visible while the track remains below the drawer
+  // viewport. Bring the actual track into view before using real pointer input.
+  await scrollbar.scrollIntoViewIfNeeded();
+  await expect(scrollbar).toBeInViewport({ ratio: 1 });
   const barBox = await scrollbar.boundingBox();
   expect(barBox).not.toBeNull();
-  await page.mouse.click(
-    barBox!.x + barBox!.width * 0.85,
-    barBox!.y + barBox!.height / 2,
-  );
+  await scrollbar.click({
+    position: { x: barBox!.width * 0.85, y: barBox!.height / 2 },
+  });
   const afterTrackClick = await queueStrip.evaluate((el) => el.scrollLeft);
   expect(afterTrackClick).toBeGreaterThan(80);
   await expect
@@ -10609,6 +10621,7 @@ test("Fashion Try-On pose queue keeps horizontal scrollbar visible on overflow a
   // 4. Dragging the scrollbar thumb all the way left returns scrollLeft back to 0.
   const thumbBox = await thumb.boundingBox();
   expect(thumbBox).not.toBeNull();
+  await assertPointerHits(thumb, thumbBox!.x + thumbBox!.width / 2, thumbBox!.y + thumbBox!.height / 2);
   await page.mouse.move(
     thumbBox!.x + thumbBox!.width / 2,
     thumbBox!.y + thumbBox!.height / 2,
@@ -10624,8 +10637,11 @@ test("Fashion Try-On pose queue keeps horizontal scrollbar visible on overflow a
 
   // 5. Direct grab-and-drag on pose cards scrolls horizontally without accidentally entering edit mode.
   const secondCard = paramDrawer.getByTestId("comfy-fashion-shot-1");
+  await secondCard.scrollIntoViewIfNeeded();
+  await expect(secondCard).toBeInViewport();
   const cardBox = await secondCard.boundingBox();
   expect(cardBox).not.toBeNull();
+  await assertPointerHits(secondCard, cardBox!.x + cardBox!.width / 2, cardBox!.y + cardBox!.height / 2);
   await page.mouse.move(
     cardBox!.x + cardBox!.width / 2,
     cardBox!.y + cardBox!.height / 2,
@@ -10753,8 +10769,11 @@ test("Fashion Try-On pose queue keeps horizontal scrollbar visible on overflow a
 
     // Real touch swipe directly on pose cards scrolls horizontally without toggling edit mode.
     const mobileCard1 = mobileDrawer.getByTestId("comfy-fashion-shot-1");
+    await mobileCard1.scrollIntoViewIfNeeded();
+    await expect(mobileCard1).toBeInViewport();
     const mCardBox = await mobileCard1.boundingBox();
     expect(mCardBox).not.toBeNull();
+    await assertPointerHits(mobileCard1, mCardBox!.x + mCardBox!.width * 0.8, mCardBox!.y + mCardBox!.height / 2);
     await touchDrag(
       mCardBox!.x + mCardBox!.width * 0.8,
       mCardBox!.y + mCardBox!.height / 2,
@@ -10768,10 +10787,14 @@ test("Fashion Try-On pose queue keeps horizontal scrollbar visible on overflow a
     await expect(mobileCard1).toHaveAttribute("aria-pressed", "false");
 
     // Touch dragging the always-visible scrollbar thumb right then back left scrubs scrollLeft cleanly.
+    await mobileScrollbar.scrollIntoViewIfNeeded();
+    await expect(mobileScrollbar).toBeInViewport({ ratio: 1 });
+    await expect(mobileThumb).toBeInViewport();
     const mBarBox = await mobileScrollbar.boundingBox();
     const mThumbBox = await mobileThumb.boundingBox();
     expect(mBarBox).not.toBeNull();
     expect(mThumbBox).not.toBeNull();
+    await assertPointerHits(mobileThumb, mThumbBox!.x + mThumbBox!.width / 2, mThumbBox!.y + mThumbBox!.height / 2);
     await touchDrag(
       mThumbBox!.x + mThumbBox!.width / 2,
       mThumbBox!.y + mThumbBox!.height / 2,
@@ -10782,8 +10805,10 @@ test("Fashion Try-On pose queue keeps horizontal scrollbar visible on overflow a
     const mobileMaxScrolled = await mobileQueue.evaluate((el) => el.scrollLeft);
     expect(mobileMaxScrolled).toBeGreaterThan(200);
 
+    await expect(mobileThumb).toBeInViewport();
     const mThumbRightBox = await mobileThumb.boundingBox();
     expect(mThumbRightBox).not.toBeNull();
+    await assertPointerHits(mobileThumb, mThumbRightBox!.x + mThumbRightBox!.width / 2, mThumbRightBox!.y + mThumbRightBox!.height / 2);
     await touchDrag(
       mThumbRightBox!.x + mThumbRightBox!.width / 2,
       mThumbRightBox!.y + mThumbRightBox!.height / 2,
