@@ -929,6 +929,8 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			return nil, err
 		}
 		if arMap := asMap(res); arMap != nil {
+			sessions := c.vaultSessions()
+			activeEP := c.activeEndpointFrom(sessions)
 			c.mu.Lock()
 			if nextRT := deepCopyMap(asMap(c.data["runtime"])); nextRT != nil {
 				comfyMap := deepCopyMap(asMap(nextRT["comfyui"]))
@@ -937,7 +939,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 				}
 				comfyMap["auto_release"] = deepCopyMap(arMap)
 				nextRT["comfyui"] = comfyMap
-				pendingLogs := c.updateLocked(map[string]any{"runtime": nextRT})
+				pendingLogs := c.updateWithSessionsLocked(map[string]any{"runtime": nextRT}, sessions, activeEP)
 				c.mu.Unlock()
 				c.flushActivityLogs(pendingLogs)
 			} else {
@@ -1476,12 +1478,73 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 				manualCloudCleanupReason := ""
 				if rec := c.driveOutputRecordCopy(identity); rec != nil {
 					exportFileID := sanitizeDriveFileID(rec.DriveFileID)
-					if exportFileID == "" && rec.DriveExported && rec.DriveMode != "colab_drivefs" {
+					wsFileID := sanitizeDriveFileID(rec.DriveWorkspaceFileID)
+					wsMetaID := sanitizeDriveFileID(rec.DriveWorkspaceMetaID)
+					c.mu.Lock()
+					driveMap := asMap(asMap(c.data["runtime"])["drive"])
+					remoteDriveDisconnected := driveMap != nil && !asBool(driveMap["connected"])
+					c.mu.Unlock()
+					needsSyncForExport := exportFileID == "" && rec.DriveExported && rec.DriveMode != "colab_drivefs"
+					needsSyncForWorkspace := remoteDriveDisconnected && rec.DriveSynced && rec.DriveMode != "colab_drivefs" && (wsFileID == "" || wsMetaID == "")
+					if needsSyncForExport || needsSyncForWorkspace {
 						if canDirectRead, _ := c.driveDirectReadReady(); canDirectRead {
 							if syncRes, syncErr := c.SyncDriveOutputs(ctx); syncErr == nil && asBool(syncRes["synced"]) {
 								if refreshed := c.driveOutputRecordCopy(identity); refreshed != nil {
-									exportFileID = sanitizeDriveFileID(refreshed.DriveFileID)
+									if exportFileID == "" {
+										exportFileID = sanitizeDriveFileID(refreshed.DriveFileID)
+									}
+									if wsFileID == "" {
+										wsFileID = sanitizeDriveFileID(refreshed.DriveWorkspaceFileID)
+									}
+									if wsMetaID == "" {
+										wsMetaID = sanitizeDriveFileID(refreshed.DriveWorkspaceMetaID)
+									}
 								}
+							}
+						}
+					}
+					// If the remote VM is explicitly not attached to Drive, also trash any
+					// workspace mirror file + meta JSON directly via Drive API so the deleted
+					// output does not resurrect on the next Drive sync.
+					wsCleanupFailed := false
+					if remoteDriveDisconnected {
+						var wsIDs []string
+						if wsFileID != "" && wsFileID != exportFileID {
+							wsIDs = append(wsIDs, wsFileID)
+						}
+						if wsMetaID != "" && wsMetaID != exportFileID && wsMetaID != wsFileID {
+							wsIDs = append(wsIDs, wsMetaID)
+						}
+						if len(wsIDs) > 0 {
+							wsTrashed, wsErr := c.trashDriveFileIDs(ctx, wsIDs...)
+							if wsErr != nil {
+								if isPermanentDrivePermissionErr(wsErr) {
+									if manualCloudCleanupReason == "" {
+										manualCloudCleanupReason = "drive_api_unavailable"
+										if rec.DriveMode == "colab_drivefs" {
+											manualCloudCleanupReason = "colab_drivefs"
+										}
+									}
+								} else {
+									wsCleanupFailed = true
+									keepExportedRecord = true
+									c.log("已删除远端作品，但清理 Google 云盘工作区副本失败（已保留云盘记录）："+SafeMessage(wsErr.Error()), "云盘", "warning")
+								}
+							} else if !wsTrashed {
+								if manualCloudCleanupReason == "" {
+									manualCloudCleanupReason = "drive_api_unavailable"
+									if rec.DriveMode == "colab_drivefs" {
+										manualCloudCleanupReason = "colab_drivefs"
+									}
+								}
+							}
+						} else if rec.DriveSynced && !rec.DriveExported {
+							if rec.DriveMode == "colab_drivefs" {
+								manualCloudCleanupReason = "colab_drivefs"
+							} else if canDirectRead, _ := c.driveDirectReadReady(); !canDirectRead {
+								manualCloudCleanupReason = "drive_api_unavailable"
+							} else {
+								manualCloudCleanupReason = "remote_file_unconfirmed"
 							}
 						}
 					}
@@ -1512,11 +1575,13 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 							manualCloudCleanupReason = "remote_file_unconfirmed"
 						}
 					}
-				}
-				if !keepExportedRecord {
-					c.deleteDriveOutputRecordPersistently(identity, liveRec)
+					if !keepExportedRecord {
+						c.deleteDriveOutputRecordPersistently(identity, liveRec)
+					} else if !wsCleanupFailed {
+						c.clearDriveOutputWorkspaceLinks(identity)
+					}
 				} else {
-					c.clearDriveOutputWorkspaceLinks(identity)
+					c.deleteDriveOutputRecordPersistently(identity, liveRec)
 				}
 				if err := c.RefreshRemote(ctx, ""); err != nil {
 					return nil, err

@@ -115,21 +115,25 @@ type ColabOneOutputMediaOptions struct {
 	// guest-safe messages while still allowing Drive-backed outputs to be served
 	// seamlessly when RuntimeOnly is false.
 	SanitizeErrors bool
+	// Endpoint optionally targets a specific managed remote instance (e.g., for
+	// secondary-instance completion notification previews) instead of the active one.
+	Endpoint string
 }
 
 // ColabOneOutputMediaMeta describes a resolved workflow output ready for HTTP
 // Range streaming from either Google Drive API v3 or the active remote runtime.
 type ColabOneOutputMediaMeta struct {
-	ID           string
-	Size         int64
-	SHA256       string
-	Mime         string
-	Extension    string
-	Filename     string
-	Source       string // "drive" or "runtime"
-	DriveFileID  string
-	QuotaProject string
-	HasRuntime   bool
+	ID              string
+	Size            int64
+	SHA256          string
+	Mime            string
+	Extension       string
+	Filename        string
+	Source          string // "drive" or "runtime"
+	DriveFileID     string
+	QuotaProject    string
+	HasRuntime      bool
+	RuntimeEndpoint string
 }
 
 func parseColabOneByteRange(hdr string, totalSize int64) (start, end int64, isRange bool, err error) {
@@ -333,11 +337,28 @@ func (c *ColabOneController) ResolveOutputMediaMetaWithOptions(
 		return nil, err
 	}
 
+	targetEP := strings.TrimSpace(opts.Endpoint)
 	c.mu.Lock()
-	gpuReady := asString(asMap(c.data["runtime"])["state"]) == "ready"
+	var (
+		gpuReady    bool
+		liveOutputs []any
+	)
+	if targetEP != "" {
+		activeRT := asMap(c.data["runtime"])
+		if strings.TrimSpace(asString(activeRT["id"])) == targetEP {
+			gpuReady = asString(activeRT["state"]) == "ready"
+			liveOutputs = asAnySlice(c.data["comfy_outputs"])
+		} else if st, ok := c.instanceStates[targetEP]; ok && st != nil {
+			gpuReady = asString(asMap(st.Runtime)["state"]) == "ready"
+			liveOutputs = st.ComfyOutputs
+		}
+	} else {
+		gpuReady = asString(asMap(c.data["runtime"])["state"]) == "ready"
+		liveOutputs = asAnySlice(c.data["comfy_outputs"])
+	}
 	var liveRec *ColabOneDriveOutputRecord
 	if gpuReady {
-		for _, rawItem := range asAnySlice(c.data["comfy_outputs"]) {
+		for _, rawItem := range liveOutputs {
 			m := asMap(rawItem)
 			if opts.RuntimeOnly && strings.EqualFold(strings.TrimSpace(asString(m["storage"])), "drive") {
 				continue
@@ -442,16 +463,17 @@ func (c *ColabOneController) ResolveOutputMediaMetaWithOptions(
 				}
 				if size > 0 {
 					return &ColabOneOutputMediaMeta{
-						ID:           cleanID,
-						Size:         size,
-						SHA256:       sanitizeDriveSHA256(driveRec.SHA256),
-						Mime:         km[1],
-						Extension:    ext,
-						Filename:     fmt.Sprintf("ColabOne-%s.%s", cleanID[:8], ext),
-						Source:       "drive",
-						DriveFileID:  fileID,
-						QuotaProject: quotaProject,
-						HasRuntime:   gpuReady && liveRec != nil,
+						ID:              cleanID,
+						Size:            size,
+						SHA256:          sanitizeDriveSHA256(driveRec.SHA256),
+						Mime:            km[1],
+						Extension:       ext,
+						Filename:        fmt.Sprintf("ColabOne-%s.%s", cleanID[:8], ext),
+						Source:          "drive",
+						DriveFileID:     fileID,
+						QuotaProject:    quotaProject,
+						HasRuntime:      gpuReady && liveRec != nil,
+						RuntimeEndpoint: targetEP,
 					}, nil
 				}
 			}
@@ -469,20 +491,21 @@ func (c *ColabOneController) ResolveOutputMediaMetaWithOptions(
 			return nil, errors.New("作品大小不合法")
 		}
 		return &ColabOneOutputMediaMeta{
-			ID:         cleanID,
-			Size:       liveRec.Size,
-			SHA256:     sanitizeDriveSHA256(liveRec.SHA256),
-			Mime:       km[1],
-			Extension:  ext,
-			Filename:   fmt.Sprintf("ColabOne-%s.%s", cleanID[:8], ext),
-			Source:     "runtime",
-			HasRuntime: true,
+			ID:              cleanID,
+			Size:            liveRec.Size,
+			SHA256:          sanitizeDriveSHA256(liveRec.SHA256),
+			Mime:            km[1],
+			Extension:       ext,
+			Filename:        fmt.Sprintf("ColabOne-%s.%s", cleanID[:8], ext),
+			Source:          "runtime",
+			HasRuntime:      true,
+			RuntimeEndpoint: targetEP,
 		}, nil
 	}
 
 	// 3) Live runtime fallback when local snapshot hasn't refreshed yet.
 	if gpuReady {
-		res, err := c.remote(reqCtx, "GET", fmt.Sprintf("comfyui/outputs/%s/asset?offset=0", cleanID), nil, "", 0)
+		res, err := c.remote(reqCtx, "GET", fmt.Sprintf("comfyui/outputs/%s/asset?offset=0", cleanID), nil, targetEP, 0)
 		if err == nil {
 			m := asMap(res)
 			sz, _ := asInt64(m["size"])
@@ -493,13 +516,14 @@ func (c *ColabOneController) ResolveOutputMediaMetaWithOptions(
 			km, ok := allowedDriveOutputKindMIME[ext]
 			if ok && sz > 0 {
 				return &ColabOneOutputMediaMeta{
-					ID:         cleanID,
-					Size:       sz,
-					Mime:       km[1],
-					Extension:  ext,
-					Filename:   fmt.Sprintf("ColabOne-%s.%s", cleanID[:8], ext),
-					Source:     "runtime",
-					HasRuntime: true,
+					ID:              cleanID,
+					Size:            sz,
+					Mime:            km[1],
+					Extension:       ext,
+					Filename:        fmt.Sprintf("ColabOne-%s.%s", cleanID[:8], ext),
+					Source:          "runtime",
+					HasRuntime:      true,
+					RuntimeEndpoint: targetEP,
 				}, nil
 			}
 		} else if opts.RuntimeOnly {
@@ -992,7 +1016,7 @@ func (c *ColabOneController) streamRuntimeOutputMedia(
 	if !isRange {
 		fetchEnd = -1
 	}
-	actualSize, _, fetchErr := c.fetchRuntimeOutputChunks(ctx, respMeta.ID, start, fetchEnd, func(chunk []byte, total int64, _ map[string]any) error {
+	actualSize, _, fetchErr := c.fetchRuntimeOutputChunksFromEndpoint(ctx, respMeta.RuntimeEndpoint, respMeta.ID, start, fetchEnd, func(chunk []byte, total int64, _ map[string]any) error {
 		if !wroteHeaders {
 			if total > 0 {
 				respMeta.Size = total
@@ -1297,7 +1321,7 @@ func (c *ColabOneController) streamRuntimeOutputToWriter(
 ) (wroteAny bool, destErr error, upstreamErr error) {
 	metaRecv, _ := w.(colabOneOutputMetaReceiver)
 	var written int64
-	actualSize, _, fetchErr := c.fetchRuntimeOutputChunks(ctx, meta.ID, 0, -1, func(chunk []byte, total int64, _ map[string]any) error {
+	actualSize, _, fetchErr := c.fetchRuntimeOutputChunksFromEndpoint(ctx, meta.RuntimeEndpoint, meta.ID, 0, -1, func(chunk []byte, total int64, _ map[string]any) error {
 		if !wroteAny {
 			if total > 0 {
 				meta.Size = total

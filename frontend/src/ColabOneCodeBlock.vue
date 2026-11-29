@@ -9,6 +9,7 @@ import {
   applyColabOnePrivacyToCodeLines,
   colabOnePrivacyContextKey,
   colabOnePrivacyPeekResetTick,
+  type ColabOneMaskedHighlightedToken,
   type ColabOnePrivacyContext,
 } from "./colabOnePrivacy";
 import { t } from "./i18n";
@@ -61,11 +62,22 @@ function tokenKey(lineIdx: number, tokenIdx: number): string {
   return `${lineIdx}:${tokenIdx}`;
 }
 
-function isPeekingToken(lineIdx: number, tokenIdx: number): boolean {
+function isPeekingToken(
+  token: ColabOneMaskedHighlightedToken,
+  lineIdx: number,
+  tokenIdx: number,
+): boolean {
+  if (token.secret) return false;
   return hoveredTokenKey.value === tokenKey(lineIdx, tokenIdx);
 }
 
-function onTokenEnter(lineIdx: number, tokenIdx: number, event: MouseEvent) {
+function onTokenEnter(
+  token: ColabOneMaskedHighlightedToken,
+  lineIdx: number,
+  tokenIdx: number,
+  event: MouseEvent,
+) {
+  if (token.secret) return;
   const key = tokenKey(lineIdx, tokenIdx);
   if (hoveredTokenKey.value === key) return;
   const target = event.currentTarget as HTMLElement | null;
@@ -96,12 +108,12 @@ watch(
 );
 
 function maskedTokenStyle(
-  token: ColabOneHighlightedToken,
+  token: ColabOneMaskedHighlightedToken,
   lineIdx: number,
   tokenIdx: number,
 ): CSSProperties | undefined {
   const base = tokenStyle(token);
-  if (!isPeekingToken(lineIdx, tokenIdx) || !peekingMinWidthPx.value) {
+  if (!isPeekingToken(token, lineIdx, tokenIdx) || !peekingMinWidthPx.value) {
     return base;
   }
   return {
@@ -138,18 +150,22 @@ function tokenStyle(
     ><span
       v-if="token.masked"
       class="co-code-tok co-privacy-mask co-privacy-mask-code"
-      :class="{ 'is-peeking': isPeekingToken(lineIdx, tokenIdx) }"
+      :class="{
+        'is-peeking': isPeekingToken(token, lineIdx, tokenIdx),
+        'is-secret': Boolean(token.secret),
+      }"
       data-privacy-masked="true"
-      :data-privacy-peeking="isPeekingToken(lineIdx, tokenIdx) ? 'true' : undefined"
-      :aria-label="isPeekingToken(lineIdx, tokenIdx) ? undefined : maskedAriaLabel"
+      :data-privacy-secret="token.secret ? 'true' : undefined"
+      :data-privacy-peeking="isPeekingToken(token, lineIdx, tokenIdx) ? 'true' : undefined"
+      :aria-label="isPeekingToken(token, lineIdx, tokenIdx) ? undefined : maskedAriaLabel"
       :style="maskedTokenStyle(token, lineIdx, tokenIdx)"
-      @mouseenter="onTokenEnter(lineIdx, tokenIdx, $event)"
+      @mouseenter="onTokenEnter(token, lineIdx, tokenIdx, $event)"
       @mouseleave="onTokenLeave(lineIdx, tokenIdx)"
     ><span
       class="co-privacy-mask-glyphs"
-      :aria-hidden="isPeekingToken(lineIdx, tokenIdx) ? undefined : 'true'"
+      :aria-hidden="isPeekingToken(token, lineIdx, tokenIdx) ? undefined : 'true'"
     >{{
-      isPeekingToken(lineIdx, tokenIdx)
+      isPeekingToken(token, lineIdx, tokenIdx)
         ? (token.original ?? token.content)
         : token.content
     }}</span></span><span

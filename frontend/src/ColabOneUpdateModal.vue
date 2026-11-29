@@ -49,6 +49,7 @@ const props = defineProps<{
   rollbackLoaded: boolean;
   rollbackError: string;
   startingRollback?: boolean;
+  actionBusy?: boolean;
   hasActiveRuntime: boolean;
   hasActiveOperation: boolean;
 }>();
@@ -107,6 +108,12 @@ const isSignatureError = computed(
 );
 const isChecking = computed(
   () => props.checking || status.value === "checking",
+);
+const isUpdateBusy = computed(
+  () =>
+    isChecking.value ||
+    Boolean(props.startingRollback) ||
+    Boolean(props.actionBusy),
 );
 const isDevBuild = computed(
   () =>
@@ -377,6 +384,7 @@ function closePopover() {
 }
 
 function handleRefreshClick() {
+  if (isUpdateBusy.value) return;
   emit("check");
   if (rollbackExpanded.value) {
     emit("loadRollback", true);
@@ -384,6 +392,7 @@ function handleRefreshClick() {
 }
 
 function handleRetryError() {
+  if (isUpdateBusy.value) return;
   if (isRollback.value && targetVersion.value) {
     emit("rollback", targetVersion.value);
     return;
@@ -399,13 +408,39 @@ function toggleRollbackSection() {
 }
 
 function selectRollbackVersion(version: string) {
+  if (isUpdateBusy.value) return;
   selectedRollbackVersion.value = version;
+}
+
+function onRollbackOptionKeydown(index: number, event: KeyboardEvent) {
+  const items = rollbackItems.value;
+  if (!items.length || isUpdateBusy.value) return;
+  let nextIdx = -1;
+  if (event.key === "ArrowDown" || event.key === "ArrowRight") {
+    nextIdx = (index + 1) % items.length;
+  } else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
+    nextIdx = (index - 1 + items.length) % items.length;
+  } else if (event.key === "Home") {
+    nextIdx = 0;
+  } else if (event.key === "End") {
+    nextIdx = items.length - 1;
+  } else {
+    return;
+  }
+  event.preventDefault();
+  const nextItem = items[nextIdx];
+  if (!nextItem) return;
+  selectedRollbackVersion.value = nextItem.version;
+  const groupEl = (event.currentTarget as HTMLElement | null)?.parentElement;
+  const radioEls = groupEl?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+  radioEls?.[nextIdx]?.focus();
 }
 
 function handleConfirmRollback() {
   const item = selectedRollbackItem.value;
   if (!item) return;
   if (item.can_rollback) {
+    if (isUpdateBusy.value) return;
     emit("rollback", item.version);
   } else {
     emit("openReleasePage", item.release_url);
@@ -413,7 +448,7 @@ function handleConfirmRollback() {
 }
 
 function handleSkip() {
-  if (!targetVersion.value) return;
+  if (!targetVersion.value || isUpdateBusy.value) return;
   emit("skip", targetVersion.value);
 }
 
@@ -453,7 +488,7 @@ function handleOpenReleasePage(url?: string) {
             type="button"
             class="co-update-refresh-btn"
             :class="{ 'is-spinning': isChecking }"
-            :disabled="isChecking"
+            :disabled="isUpdateBusy"
             :title="
               isChecking ? t('update.btnChecking') : t('update.btnCheckAgain')
             "
@@ -768,6 +803,7 @@ function handleOpenReleasePage(url?: string) {
                   <AButton
                     type="primary"
                     size="small"
+                    :disabled="isUpdateBusy"
                     data-testid="update-install-btn"
                     @click="emit('install')"
                   >
@@ -885,10 +921,11 @@ function handleOpenReleasePage(url?: string) {
                   type="text"
                   size="small"
                   class="co-update-subtle-btn"
-                  :loading="isChecking"
+                  :loading="isChecking || Boolean(props.startingRollback)"
+                  :disabled="isUpdateBusy"
                   @click="handleRetryError"
                 >
-                  <template v-if="!isChecking" #icon>
+                  <template v-if="!isChecking && !props.startingRollback" #icon>
                     <PhArrowClockwise :size="13" />
                   </template>
                   {{ t("update.btnRetry") }}
@@ -911,10 +948,11 @@ function handleOpenReleasePage(url?: string) {
                   v-else
                   type="primary"
                   size="small"
-                  :loading="isChecking"
+                  :loading="isChecking || Boolean(props.startingRollback)"
+                  :disabled="isUpdateBusy"
                   @click="handleRetryError"
                 >
-                  <template v-if="!isChecking" #icon>
+                  <template v-if="!isChecking && !props.startingRollback" #icon>
                     <PhArrowClockwise :size="14" />
                   </template>
                   {{ t("update.btnRetry") }}
@@ -1011,7 +1049,7 @@ function handleOpenReleasePage(url?: string) {
               :aria-label="t('update.rollbackTitle')"
             >
               <button
-                v-for="item in rollbackItems"
+                v-for="(item, idx) in rollbackItems"
                 :key="item.version"
                 type="button"
                 role="radio"
@@ -1019,9 +1057,17 @@ function handleOpenReleasePage(url?: string) {
                 :class="{
                   'is-selected': selectedRollbackVersion === item.version,
                 }"
+                :disabled="isUpdateBusy"
+                :tabindex="
+                  selectedRollbackVersion === item.version ||
+                  (!selectedRollbackVersion && idx === 0)
+                    ? 0
+                    : -1
+                "
                 :aria-checked="selectedRollbackVersion === item.version"
                 :data-testid="`update-rollback-option-${item.version}`"
                 @click="selectRollbackVersion(item.version)"
+                @keydown="onRollbackOptionKeydown(idx, $event)"
               >
                 <span class="co-update-rollback-item-left">
                   <span class="co-update-rollback-radio" aria-hidden="true">
@@ -1061,7 +1107,7 @@ function handleOpenReleasePage(url?: string) {
                 size="small"
                 block
                 :loading="Boolean(props.startingRollback)"
-                :disabled="Boolean(props.startingRollback)"
+                :disabled="isUpdateBusy"
                 data-testid="update-rollback-confirm-btn"
                 @click="handleConfirmRollback"
               >

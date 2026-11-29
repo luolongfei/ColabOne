@@ -342,6 +342,11 @@ func writeWindowsLnk(lnkPath, exePath, locale string) error {
 	if err := os.MkdirAll(filepath.Dir(lnkPath), 0o755); err != nil {
 		return &shortcutError{msg: "创建快捷方式失败，请检查系统权限后重试", err: err}
 	}
+	if isSymlink(lnkPath) {
+		if err := os.Remove(lnkPath); err != nil {
+			return &shortcutError{msg: "创建快捷方式失败，请检查系统权限后重试", err: err}
+		}
+	}
 	env := mergeEnv(os.Environ(), map[string]string{
 		"_CO_LNK":     lnkPath,
 		"_CO_EXE":     exePath,

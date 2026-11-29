@@ -35,11 +35,17 @@ func colabOneNormalizeLocale(raw string) (string, bool) {
 	}
 	s = strings.ToLower(strings.ReplaceAll(s, "_", "-"))
 	switch {
-	case s == "zh-hk" || s == "zh-mo" || strings.HasPrefix(s, "zh-hant-hk") || strings.HasPrefix(s, "zh-hant-mo") || s == "yue" || strings.HasPrefix(s, "yue-"):
+	case s == "zh-hk" || strings.HasPrefix(s, "zh-hk-") ||
+		s == "zh-mo" || strings.HasPrefix(s, "zh-mo-") ||
+		strings.HasPrefix(s, "zh-hant-hk") || strings.HasPrefix(s, "zh-hant-mo") ||
+		s == "yue" || strings.HasPrefix(s, "yue-"):
 		return colabOneLocaleZhHK, true
-	case s == "zh-tw" || strings.HasPrefix(s, "zh-hant"):
+	case s == "zh-tw" || strings.HasPrefix(s, "zh-tw-") || strings.HasPrefix(s, "zh-hant"):
 		return colabOneLocaleZhTW, true
-	case s == "zh" || s == "zh-cn" || s == "zh-sg" || strings.HasPrefix(s, "zh-hans"):
+	case s == "zh" ||
+		s == "zh-cn" || strings.HasPrefix(s, "zh-cn-") ||
+		s == "zh-sg" || strings.HasPrefix(s, "zh-sg-") ||
+		strings.HasPrefix(s, "zh-hans") || strings.HasPrefix(s, "zh-u-"):
 		return colabOneLocaleZhCN, true
 	case s == "ja" || strings.HasPrefix(s, "ja-"):
 		return colabOneLocaleJaJP, true

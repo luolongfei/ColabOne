@@ -2303,6 +2303,7 @@ class ColabOnePublicGateway:
                                             raise err
 
                                         finished = False
+                                        done_frame: bytes | None = None
                                         async for line in self._iter_sse_lines_bounded(response, task):
                                             task.check()
                                             if not line.startswith("data:"):
@@ -2310,10 +2311,8 @@ class ColabOnePublicGateway:
                                             raw_data = line[5:].strip()
                                             if raw_data == "[DONE]":
                                                 finished = True
-                                                await self._enqueue(
-                                                    slot, task, (line + "\n\n").encode("utf-8")
-                                                )
-                                                continue
+                                                done_frame = (line + "\n\n").encode("utf-8")
+                                                break
                                             suppress_chunk = False
                                             out_line = line
                                             if raw_data:
@@ -2381,6 +2380,10 @@ class ColabOnePublicGateway:
                                         math.ceil(cur_est_prompt * self._get_token_scale(cal_key))
                                     ),
                                 )
+                                with self.lock:
+                                    slot["terminal_emitted"] = True
+                                if done_frame is not None:
+                                    await self._enqueue(slot, task, done_frame)
                             else:
                                 try:
                                     result_json = await self._post_chat_json(
@@ -2975,8 +2978,7 @@ class ColabOnePublicGateway:
                                     self._record_context_exhaustion_pressure(
                                         cal_key, effective_ctx
                                     )
-                                for ev in translator.finish():
-                                    await self._enqueue(slot, task, ev)
+                                terminal_events = list(translator.finish())
                                 if spec["store"] and translator.final_response:
                                     self._store_response(
                                         translator.final_response, stored_input_items
@@ -3005,6 +3007,10 @@ class ColabOnePublicGateway:
                                         math.ceil(est_in * self._get_token_scale(cal_key))
                                     ),
                                 )
+                                with self.lock:
+                                    slot["terminal_emitted"] = True
+                                for ev in terminal_events:
+                                    await self._enqueue(slot, task, ev)
                             else:
                                 try:
                                     chat_json = await self._post_chat_json(
@@ -3846,7 +3852,9 @@ def create_colabone_public_app(g):
                     return
                 released = True
             t = slot.get("task")
-            if t is not None and _task_state(t) == "running":
+            with g.lock:
+                terminal_emitted = bool(slot.get("terminal_emitted"))
+            if t is not None and _task_state(t) == "running" and not terminal_emitted:
                 t.request_cancel()
             _release_slot_payloads(slot)
 
@@ -3938,7 +3946,9 @@ def create_colabone_public_app(g):
                     return
                 released = True
             t = slot.get("task")
-            if t is not None and _task_state(t) == "running":
+            with g.lock:
+                terminal_emitted = bool(slot.get("terminal_emitted"))
+            if t is not None and _task_state(t) == "running" and not terminal_emitted:
                 t.request_cancel()
             _release_slot_payloads(slot)
 

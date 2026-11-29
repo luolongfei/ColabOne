@@ -316,6 +316,8 @@ export class ColabOneLiveSessionClient {
     const gen = ++this.connectGen;
     this.missedPongs = 0;
     this.lastPingSentAt = null;
+    this.stopHeartbeat();
+    this.authenticated = false;
     this.closeSocketOnly();
     this.setConnectionState(
       isReconnect || this.reconnectAttempt > 0 ? "reconnecting" : "connecting",
@@ -440,11 +442,16 @@ export class ColabOneLiveSessionClient {
         return;
       }
       if (typeof Blob !== "undefined" && event.data instanceof Blob) {
-        void event.data.arrayBuffer().then((buf) => {
-          if (gen === this.connectGen && this.ws === socket) {
-            this.handleBinaryMessage(buf);
-          }
-        });
+        void event.data
+          .arrayBuffer()
+          .then((buf) => {
+            if (gen === this.connectGen && this.ws === socket) {
+              this.handleBinaryMessage(buf);
+            }
+          })
+          .catch(() => {
+            // Ignore transient Blob decode failures when a frame is dropped mid-disconnect.
+          });
       }
     };
 
@@ -1393,6 +1400,7 @@ export class ColabOneLiveVideoRenderer {
     if (opts?.preserveMseStream) {
       return;
     }
+    this.mseFailed = false;
     this.mseQueue = [];
     this.lastMseVideoTime = -1;
     this.mseQuotaRetryCount = 0;
@@ -1408,6 +1416,8 @@ export class ColabOneLiveVideoRenderer {
       if (!this.flushPendingResetRemove(this.sourceBuffer)) {
         this.drainMseQueue();
       }
+    } else if (this.mediaSource && this.mediaSource.readyState !== "open") {
+      this.teardownMsePipeline();
     }
   }
 
@@ -1781,8 +1791,8 @@ export class ColabOneLiveVideoRenderer {
         void video.play().catch(() => {});
         this.startMseCanvasPump();
       } catch (err) {
+        this.teardownMsePipeline();
         this.mseFailed = true;
-        this.mseQueue = [];
         if (!this.destroyed) {
           this.onError?.(err instanceof Error ? err : new Error(String(err)));
         }
@@ -1943,6 +1953,10 @@ export class ColabOneLiveVideoRenderer {
       }
     }
     this.mseQuotaRetryCount = 0;
+    if (this.mediaSource && this.mediaSource.readyState !== "open") {
+      this.teardownMsePipeline();
+      this.mseFailed = true;
+    }
     if (!this.destroyed) {
       this.onError?.(err instanceof Error ? err : new Error(String(err)));
     }

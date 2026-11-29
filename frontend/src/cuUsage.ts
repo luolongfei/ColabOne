@@ -245,16 +245,14 @@ export function resolveColabOneCuUsageWindow(options: {
   const mode = options.mode;
 
   if (mode === "24h") {
-    const currentHourStart = new Date(
-      nowDate.getFullYear(),
-      nowDate.getMonth(),
-      nowDate.getDate(),
-      nowDate.getHours(),
-      0,
-      0,
-      0,
-    );
-    const currentHourMs = currentHourStart.getTime();
+    // Subtract elapsed sub-hour time directly from epoch ms rather than constructing
+    // a wall-clock Date(y, m, d, h, 0, 0, 0), which is ambiguous during DST fall-back
+    // and would shift the active slot back by 1 hour.
+    const subHourMs =
+      nowDate.getMinutes() * 60_000 +
+      nowDate.getSeconds() * 1000 +
+      nowDate.getMilliseconds();
+    const currentHourMs = nowMs - subHourMs;
     const slots: ColabOneCuUsageSlot[] = [];
     for (let i = 0; i < 24; i++) {
       const startMs = currentHourMs - (23 - i) * HOUR_SEC * 1000;
@@ -860,18 +858,18 @@ export function buildColabOneCuChartLayout(options: {
       const maxV = Math.max(...vals);
       const span = maxV - minV;
       if (span < 0.05) {
-        const pad = Math.max(1, Math.round(Math.max(maxV * 0.04, 1) * 10) / 10);
-        const low = Math.max(0, minV - pad);
+        const pad = Math.max(1, Math.round(Math.max(Math.abs(maxV) * 0.04, 1) * 10) / 10);
+        const low = minV >= 0 ? Math.max(0, minV - pad) : minV - pad;
         const high = maxV + pad;
         yStep = niceColabOneAxisStep(high - low, 4);
-        yMin = Math.max(0, Math.floor(low / yStep) * yStep);
+        yMin = minV >= 0 ? Math.max(0, Math.floor(low / yStep) * yStep) : Math.floor(low / yStep) * yStep;
         yMax = Math.ceil(high / yStep) * yStep;
       } else {
         const pad = span * 0.16;
-        const low = Math.max(0, minV - pad);
+        const low = minV >= 0 ? Math.max(0, minV - pad) : minV - pad;
         const high = maxV + pad;
         yStep = niceColabOneAxisStep(high - low, 4);
-        yMin = Math.max(0, Math.floor(low / yStep) * yStep);
+        yMin = minV >= 0 ? Math.max(0, Math.floor(low / yStep) * yStep) : Math.floor(low / yStep) * yStep;
         yMax = Math.ceil(high / yStep) * yStep;
       }
       if (yMax <= yMin) {

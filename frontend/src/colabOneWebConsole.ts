@@ -465,11 +465,50 @@ export async function colabOneWebSnapshotRaw(): Promise<string> {
     notifyColabOneWebAuthRequired();
     throw new Error("Unauthorized");
   }
-  if (res.status === 304 && sentRaw) {
-    if (reqAuthEpoch === webAuthEpoch) {
+  if (res.status === 304) {
+    if (reqAuthEpoch !== webAuthEpoch) {
+      throw new Error("Unauthorized");
+    }
+    if (!sentRaw || epoch !== webSnapshotEpoch) {
+      // Cache was explicitly invalidated (e.g. session change or reset) while this
+      // conditional GET was in flight; perform a fresh unconditional fetch.
+      const freshEpoch = webSnapshotEpoch;
+      const freshAuthEpoch = webAuthEpoch;
+      const freshSeq = ++webSnapshotReqSeq;
+      const freshRes = await fetch("/api/snapshot", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: {
+          [COLABONE_WEB_CLIENT_HEADER]: COLABONE_WEB_CLIENT_VALUE,
+        },
+      });
+      if (freshRes.status === 401) {
+        notifyColabOneWebAuthRequired();
+        throw new Error("Unauthorized");
+      }
+      if (!freshRes.ok) {
+        throw new Error(await extractWebResponseError(freshRes));
+      }
+      const freshRaw = await freshRes.text();
+      if (freshAuthEpoch !== webAuthEpoch) {
+        throw new Error("Unauthorized");
+      }
+      const freshETag = (freshRes.headers.get("ETag") || "").trim();
+      if (freshEpoch === webSnapshotEpoch && freshSeq > webSnapshotAppliedSeq) {
+        webSnapshotAppliedSeq = freshSeq;
+        cachedWebSnapshotRaw = freshRaw;
+        cachedWebSnapshotETag = freshETag;
+      }
       colabOneWebSessionExpired.value = false;
       colabOneWebBackendReady.value = true;
+      return freshRaw;
     }
+    if (reqSeq > webSnapshotAppliedSeq) {
+      webSnapshotAppliedSeq = reqSeq;
+    }
+    colabOneWebSessionExpired.value = false;
+    colabOneWebBackendReady.value = true;
     return sentRaw;
   }
   if (!res.ok) {
@@ -531,6 +570,7 @@ export async function colabOneWebLogout(): Promise<void> {
       },
     });
   } finally {
+    webAuthEpoch += 1;
     resetColabOneWebSnapshotCache();
     colabOneWebBackendReady.value = false;
     if (typeof window !== "undefined" && window.location) {
@@ -545,14 +585,18 @@ export async function colabOneWebLogout(): Promise<void> {
 
 function sanitizeDownloadFilename(raw: string): string {
   const cleaned = raw
-    .replace(/[\x00-\x1f\x7f]/g, "")
+    .replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
     .trim()
-    .replace(/^["']|["']$/g, "")
+    .replace(/^["']+|["']+$/g, "")
     .trim()
     .split(/[\\/]/)
     .pop()
-    ?.trim();
-  return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : "";
+    ?.replace(/^["']+|["']+$/g, "")
+    .trim();
+  if (!cleaned || /^\.+$/.test(cleaned) || cleaned.startsWith(".")) {
+    return "";
+  }
+  return cleaned;
 }
 
 function parseContentDispositionFilename(header: string | null): string {

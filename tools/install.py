@@ -24,8 +24,18 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _clean_env():
+_RELEASE_SECRET_ENV_KEYS = (
+    "MYGO_UPDATER_PRIVATE_KEY",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+)
+
+
+def _clean_env(*, keep_release_secrets: bool = False):
     env = bundle.go_env()
+    if not keep_release_secrets:
+        for key in _RELEASE_SECRET_ENV_KEYS:
+            env.pop(key, None)
     extra_bins = []
     local_bin = str(Path.home() / ".local/bin")
     if Path(local_bin).is_dir():
@@ -354,9 +364,13 @@ def check(with_e2e: bool = False):
     )
     check_service_bundle(ROOT)
     _verify_mygo_bindings_up_to_date()
+    run(
+        ["node.exe" if os.name == "nt" else "node", "scripts/build-icons.mjs", "--check"],
+        ROOT / "frontend",
+    )
     run(["npm.cmd" if os.name == "nt" else "npm", "run", "build"], ROOT / "frontend")
     run(["go", "vet", "./..."], ROOT / "console")
-    # Also type-check and vet pure-Go internal packages for every target OS so
+    # Also type-check and vet the pure-Go module for every target OS so
     # platform-specific files (*_windows.go, *_other.go, *_darwin.go) cannot regress
     # silently when developing on another host OS (e.g. Linux/WSL2 vs Windows).
     host_os = _host_goos()
@@ -371,7 +385,7 @@ def check(with_e2e: bool = False):
         cross_env["GOOS"] = target_os
         cross_env["GOARCH"] = target_arch
         cross_env["CGO_ENABLED"] = "0"
-        run(["go", "vet", "./internal/..."], ROOT / "console", env=cross_env)
+        run(["go", "vet", "./..."], ROOT / "console", env=cross_env)
     run(["go", "test", "./..."], ROOT / "console")
     run([sys.executable, "-m", "pytest", "-q", "tests"])
     run(["npm.cmd" if os.name == "nt" else "npm", "test"], ROOT / "frontend")
@@ -392,11 +406,19 @@ def install(root, check_only=False, build_installer=False, with_e2e=False):
     sync_service_bundle(ROOT)
     goos = _host_goos()
     goarch = _host_goarch()
+    # Build the frontend separately under a sanitized environment so npm/node
+    # tooling never inherits release signing keys or GitHub tokens.
+    run(
+        ["npm.cmd" if os.name == "nt" else "npm", "run", "build"],
+        ROOT / "frontend",
+        env=_clean_env(),
+    )
     build_cmd = [
         "go",
         "tool",
         "mygo",
         "build",
+        "-skip-build-command",
         "-platform",
         f"{goos}/{goarch}",
     ]
@@ -405,7 +427,12 @@ def install(root, check_only=False, build_installer=False, with_e2e=False):
             build_cmd.append("-skip-dmg")
         elif goos == "windows":
             build_cmd.append("-skip-installer")
-    run(build_cmd, ROOT / "console", timeout=600 if build_installer else 300)
+    run(
+        build_cmd,
+        ROOT / "console",
+        timeout=600 if build_installer else 300,
+        env=_clean_env(keep_release_secrets=True),
+    )
     platform_dir = ROOT / "console/dist" / f"{goos}-{goarch}"
     app = _find_built_app(platform_dir, goos)
     target = paths.target_install

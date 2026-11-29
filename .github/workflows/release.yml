@@ -221,16 +221,26 @@ jobs:
             is_draft="$(gh release view "${RELEASE_TAG}" --json isDraft --jq .isDraft)"
             gh release upload "${RELEASE_TAG}" --clobber "${primary_assets[@]}"
             gh release upload "${RELEASE_TAG}" --clobber "${manifest_assets[@]}"
-            if [[ "${is_draft}" == "true" ]]; then
-              edit_args=(--draft=false)
-              if [[ -f "${release_body_file}" ]]; then
-                edit_args+=(--notes-file "${release_body_file}")
+            existing_assets="$(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name')"
+            while IFS= read -r asset_name; do
+              [[ -z "${asset_name}" ]] && continue
+              if [[ "${asset_name}" == colabone-*-to-"${RELEASE_VERSION}"-*.delta && ! -f "dist/${asset_name}" ]]; then
+                gh release delete-asset "${RELEASE_TAG}" "${asset_name}" --yes
               fi
+            done <<< "${existing_assets}"
+            edit_args=()
+            if [[ -f "${release_body_file}" ]]; then
+              edit_args+=(--notes-file "${release_body_file}")
+            fi
+            if [[ "${is_draft}" == "true" ]]; then
+              edit_args+=(--draft=false)
               if [[ "${IS_PRERELEASE}" == "true" ]]; then
                 edit_args+=(--prerelease)
               else
                 edit_args+=(--latest)
               fi
+            fi
+            if (( ${#edit_args[@]} > 0 )); then
               gh release edit "${RELEASE_TAG}" "${edit_args[@]}"
             fi
             exit 0

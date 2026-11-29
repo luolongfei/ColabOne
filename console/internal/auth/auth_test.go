@@ -4714,3 +4714,94 @@ func TestGCPSecretPatternRedactsGOCSPX(t *testing.T) {
 		t.Fatalf("expected gcpSecretRE to match %q", secret)
 	}
 }
+
+func TestRefreshAccessTokenAccountSwitchAndSameTokenBound(t *testing.T) {
+	vault := newMemoryVault()
+	refreshEntered := make(chan struct{})
+	refreshRelease := make(chan struct{})
+	var refreshCount atomic.Int32
+	var returnSameTok atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/userinfo" {
+			_, _ = w.Write([]byte(`{"email":"acct-b@example.com","sub":"sub-acct-b","name":"Account B"}`))
+			return
+		}
+		_ = r.ParseForm()
+		grantType := r.FormValue("grant_type")
+		if grantType == "refresh_token" {
+			n := refreshCount.Add(1)
+			if n == 1 {
+				close(refreshEntered)
+				<-refreshRelease
+				_, _ = w.Write([]byte(`{"access_token":"acct-a-refreshed","expires_in":3600}`))
+				return
+			}
+			if returnSameTok.Load() {
+				_, _ = w.Write([]byte(`{"access_token":"acct-b-tok","expires_in":3600}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"access_token":"acct-b-refreshed","expires_in":3600}`))
+			return
+		}
+		// Authorization code exchange for Account B.
+		_, _ = w.Write([]byte(`{"access_token":"acct-b-tok","refresh_token":"acct-b-ref","expires_in":3600,"scope":"https://www.googleapis.com/auth/colaboratory"}`))
+	}))
+	defer srv.Close()
+
+	_ = vault.Set("colab", &ColabOneCredentials{
+		Token:        "acct-a-old",
+		RefreshToken: "acct-a-ref",
+		Expiry:       "2020-01-01T00:00:00Z",
+	})
+	a := NewColabOneAuth(
+		vault,
+		WithHTTPClient(srv.Client()),
+		WithTokenURI(srv.URL+"/token"),
+		WithUserInfoURL(srv.URL+"/userinfo"),
+	)
+
+	// 1. Start refresh for Account A, pause inside token server.
+	refreshDone := make(chan error, 1)
+	go func() {
+		_, err := a.RefreshAccessToken(context.Background(), "colab", "acct-a-old")
+		refreshDone <- err
+	}()
+	<-refreshEntered
+
+	// Switch to Account B via colabFinishWithFlow while Account A's refresh is in flight.
+	a.mu.Lock()
+	flowB, err := a.newOAuthFlow("http://127.0.0.1:12345/")
+	if err != nil {
+		a.mu.Unlock()
+		close(refreshRelease)
+		t.Fatalf("newOAuthFlow: %v", err)
+	}
+	a.flow = flowB
+	a.mu.Unlock()
+
+	if _, err := a.colabFinishWithFlow(context.Background(), testAuthCode, flowB); err != nil {
+		close(refreshRelease)
+		t.Fatalf("colabFinishWithFlow for Account B failed: %v", err)
+	}
+
+	// Unblock Account A's stale refresh and ensure Account B's credentials survive intact.
+	close(refreshRelease)
+	<-refreshDone
+
+	var stored ColabOneCredentials
+	if ok, _ := vault.GetJSON("colab", &stored); !ok || stored.Token != "acct-b-tok" || stored.RefreshToken != "acct-b-ref" {
+		t.Fatalf("Account B credentials were overwritten by stale Account A refresh: ok=%v creds=%+v", ok, stored)
+	}
+
+	// 2. RefreshAccessToken when server keeps returning the same access token terminates cleanly (no infinite recursion).
+	returnSameTok.Store(true)
+	refCreds, err := a.RefreshAccessToken(context.Background(), "colab", "acct-b-tok")
+	if err != nil {
+		t.Fatalf("same-token RefreshAccessToken returned unexpected error: %v", err)
+	}
+	if refCreds == nil || refCreds.Token != "acct-b-tok" {
+		t.Fatalf("expected acct-b-tok, got %+v", refCreds)
+	}
+}

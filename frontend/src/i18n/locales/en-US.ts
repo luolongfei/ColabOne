@@ -1701,7 +1701,8 @@ export const enUSMessages: ColabOneMessages = {
   "comfy.viewOutputsShort": "View Outputs",
   "comfy.latestCompletedText": "Completed \"{name}\" at {time}",
   "comfy.latestCompletedCount": "{count} outputs",
-  "comfy.latestCompletedViewBtn": "View Output",
+  "comfy.latestCompletedViewBtn": "View",
+  "comfy.latestCompletedDismissBtn": "Dismiss",
   "comfy.latestCompletedDismissAria": "Dismiss completion banner",
   "comfy.preflightVramInsufficient":
     "Insufficient GPU VRAM (requires {required} GB, current {available} GB). Switch to recommended GPU ({gpu}).",

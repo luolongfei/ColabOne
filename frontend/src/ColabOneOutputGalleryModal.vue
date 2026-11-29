@@ -720,7 +720,8 @@ watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
-      viewMode.value = props.initialMode || "stage";
+      viewMode.value =
+        safeItems.value.length > 1 ? props.initialMode || "stage" : "stage";
       naturalWidth.value = 0;
       naturalHeight.value = 0;
       stageImageLoaded.value = false;
@@ -750,6 +751,40 @@ watch(
 );
 
 watch(
+  () => [props.initialItemId ?? "", props.initialMode ?? "stage"] as const,
+  ([, nextMode]) => {
+    if (!props.open) return;
+    pauseStageMedia();
+    viewMode.value = safeItems.value.length > 1 ? nextMode : "stage";
+    deleteConfirmOpen.value = false;
+    naturalWidth.value = 0;
+    naturalHeight.value = 0;
+    stageImageLoaded.value = false;
+    stageImageError.value = false;
+    resetZoom();
+    syncInitialSelection();
+    if (activeItem.value?.id) {
+      emitActiveChangeIfNeeded(activeItem.value.id);
+    }
+    requestActiveAndNeighborMedia();
+    scrollActiveThumbIntoView();
+    if (viewMode.value === "stage") {
+      void nextTick(syncStageImageNaturalSize);
+    }
+  },
+);
+
+watch(activeItemAvailable, (avail, prevAvail) => {
+  if (!props.open || !avail || prevAvail !== false) return;
+  stageImageError.value = false;
+  stageImageLoaded.value = false;
+  requestActiveAndNeighborMedia();
+  if (viewMode.value === "stage") {
+    void nextTick(syncStageImageNaturalSize);
+  }
+});
+
+watch(
   [
     () => activeItem.value?.id ?? "",
     activeItemSrc,
@@ -773,6 +808,9 @@ watch(
       emit("close");
       return;
     }
+    if (nextList.length <= 1 && viewMode.value === "grid") {
+      viewMode.value = "stage";
+    }
     if (!prevList || prevList.length === 0) {
       syncInitialSelection();
       if (activeItem.value?.id) {
@@ -787,12 +825,18 @@ watch(
       }
       return;
     }
+    const prevById = new Map(prevList.map((item) => [item.id, item]));
+    const availabilityRecovered = nextList.some((item) => {
+      const prevItem = prevById.get(item.id);
+      return prevItem?.available === false && item.available !== false;
+    });
     const prevId = prevList[activeIndex.value]?.id;
     if (prevId) {
       const sameIdx = nextList.findIndex((item) => item.id === prevId);
       if (sameIdx >= 0) {
         activeIndex.value = sameIdx;
         const listChanged =
+          availabilityRecovered ||
           nextList.length !== prevList.length ||
           nextList.some((item, i) => item.id !== prevList[i]?.id);
         if (listChanged) {
@@ -801,7 +845,10 @@ watch(
         return;
       }
     }
-    if (activeIndex.value >= nextList.length) {
+    pauseStageMedia();
+    if (props.initialItemId && nextList.some((item) => item.id === props.initialItemId)) {
+      syncInitialSelection();
+    } else if (activeIndex.value >= nextList.length) {
       activeIndex.value = nextList.length - 1;
     }
     deleteConfirmOpen.value = false;

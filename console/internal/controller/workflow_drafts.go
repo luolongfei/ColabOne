@@ -470,7 +470,7 @@ func ensureSafeDraftDir(dir string, create bool) error {
 	}
 	info, err := os.Lstat(dir)
 	if err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !info.IsDir() {
 			return errors.New("草稿目录不安全")
 		}
 		return nil
@@ -488,7 +488,7 @@ func ensureSafeDraftDir(dir string, create bool) error {
 	if err != nil {
 		return err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !info.IsDir() {
 		return errors.New("草稿目录不安全")
 	}
 	return nil
@@ -521,12 +521,12 @@ func (c *ColabOneController) areDraftDirsSafeLocked() bool {
 		return false
 	}
 	info, err := os.Lstat(draftsDir)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if err != nil || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !info.IsDir() {
 		return false
 	}
 	mediaDir := c.workflowDraftsMediaDir()
 	mInfo, mErr := os.Lstat(mediaDir)
-	if mErr != nil || mInfo.Mode()&os.ModeSymlink != 0 || !mInfo.IsDir() {
+	if mErr != nil || mInfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !mInfo.IsDir() {
 		return false
 	}
 	return true
@@ -723,7 +723,7 @@ func (c *ColabOneController) loadWorkflowDrafts() {
 	if err != nil {
 		return
 	}
-	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+	if dirInfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !dirInfo.IsDir() {
 		return
 	}
 
@@ -748,7 +748,10 @@ func (c *ColabOneController) loadWorkflowDrafts() {
 			}
 		}
 		if colabOneRenameReplace(draftsPath, corruptPath) != nil && len(raw) > 0 {
-			_ = os.WriteFile(corruptPath, raw, 0o600)
+			if f, openErr := os.OpenFile(corruptPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); openErr == nil {
+				_, _ = f.Write(raw)
+				_ = f.Close()
+			}
 		}
 	}
 

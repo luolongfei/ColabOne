@@ -548,4 +548,46 @@ describe("ColabOne CU series aggregation and chart layout", () => {
     expect(freshEmpty.summary.hasAnySample).toBe(true);
     expect(freshEmpty.summary.hasAnyBalance).toBe(true);
   });
+
+  it("renders negative CU balances without clamping yMin to zero", () => {
+    const now = new Date(2026, 10, 23, 16, 10, 0, 0).getTime();
+    const win = resolveColabOneCuUsageWindow({ mode: "24h", nowMs: now });
+    const resp: ColabOneCuUsageResponse = {
+      logged_in: true,
+      bucket_seconds: 1800,
+      retention_days: 365,
+      start: win.queryStartSec,
+      end: win.queryEndSec,
+      initial_balance: -2.5,
+      current_balance: -8.25,
+      available_dates: [formatColabOneDateKey(new Date(now))],
+      active_dates: [formatColabOneDateKey(new Date(now))],
+      buckets: [
+        {
+          ts: win.slots[22].startSec,
+          duration: 1800,
+          consumed: 5.75,
+          topup: 0,
+          balance_start: -2.5,
+          balance_end: -8.25,
+          has_balance: true,
+          rate_avg: 11.5,
+          rate_max: 11.5,
+          active_seconds: 1800,
+          max_instances: 1,
+          samples: 60,
+          estimated: false,
+        },
+      ],
+    };
+    const { points } = aggregateColabOneCuSeries(win, resp, now);
+    const layout = buildColabOneCuChartLayout({
+      points,
+      metric: "balance",
+      width: 640,
+      height: 210,
+    });
+    expect(layout.yMin).toBeLessThan(-8);
+    expect(layout.yMax).toBeGreaterThan(-3);
+  });
 });

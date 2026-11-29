@@ -382,6 +382,9 @@ func (b *ColabOneFileSecretBackend) loadLocked() error {
 	var derivedKey []byte
 	switch env.Version {
 	case colabOneVaultFileVersionV1:
+		if b.hasV2KeyMaterialLocked() {
+			return fmt.Errorf("%w: refusing legacy v1 downgrade while v2 key material exists", ErrCorruptVault)
+		}
 		aad = b.aadV1()
 		derivedKey, err = hkdf.Key(sha256.New, colabOneLocalVaultDomainKey[:], salt, string(aad), 32)
 		if err != nil {

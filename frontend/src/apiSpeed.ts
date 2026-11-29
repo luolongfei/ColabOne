@@ -37,7 +37,11 @@ export function formatRequestClock(epochSeconds?: number | null): string {
   ) {
     return "--:--:--";
   }
-  return new Date(epochSeconds * 1000).toLocaleTimeString(
+  const date = new Date(epochSeconds * 1000);
+  if (Number.isNaN(date.getTime())) {
+    return "--:--:--";
+  }
+  return date.toLocaleTimeString(
     colabOneLocaleCode.value,
     {
       hour12: false,
@@ -89,31 +93,6 @@ export function resolveSpeedSummary(api?: PublicAPIStatus | null): {
       typeof r.tokens_per_second === "number" &&
       r.tokens_per_second > 0,
   );
-  if (
-    activeRequest &&
-    typeof activeRequest.tokens_per_second === "number" &&
-    activeRequest.tokens_per_second > 0
-  ) {
-    return {
-      live: true,
-      latestTps: activeRequest.tokens_per_second,
-      latestEstimated: !!activeRequest.estimated,
-      avgTps:
-        typeof api?.avg_tokens_per_second === "number" &&
-        api.avg_tokens_per_second > 0
-          ? api.avg_tokens_per_second
-          : null,
-      completedWithSpeedCount: completedWithSpeed.length,
-      activeRequest,
-    };
-  }
-  const latestCompleted = completedWithSpeed[0] || null;
-  const latestTps =
-    latestCompleted?.tokens_per_second ??
-    (typeof api?.last_tokens_per_second === "number" &&
-    api.last_tokens_per_second > 0
-      ? api.last_tokens_per_second
-      : null);
   const computedAvg =
     completedWithSpeed.length > 0
       ? Number(
@@ -130,6 +109,27 @@ export function resolveSpeedSummary(api?: PublicAPIStatus | null): {
     api.avg_tokens_per_second > 0
       ? api.avg_tokens_per_second
       : computedAvg;
+  if (
+    activeRequest &&
+    typeof activeRequest.tokens_per_second === "number" &&
+    activeRequest.tokens_per_second > 0
+  ) {
+    return {
+      live: true,
+      latestTps: activeRequest.tokens_per_second,
+      latestEstimated: !!activeRequest.estimated,
+      avgTps,
+      completedWithSpeedCount: completedWithSpeed.length,
+      activeRequest,
+    };
+  }
+  const latestCompleted = completedWithSpeed[0] || null;
+  const latestTps =
+    latestCompleted?.tokens_per_second ??
+    (typeof api?.last_tokens_per_second === "number" &&
+    api.last_tokens_per_second > 0
+      ? api.last_tokens_per_second
+      : null);
   return {
     live: !!activeRequest,
     latestTps,

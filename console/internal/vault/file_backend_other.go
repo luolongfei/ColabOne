@@ -19,6 +19,11 @@ func (b *ColabOneFileSecretBackend) keyPath() string {
 	return filepath.Join(filepath.Dir(b.path), ColabOneVaultKeyFilename)
 }
 
+func (b *ColabOneFileSecretBackend) hasV2KeyMaterialLocked() bool {
+	_, err := os.Lstat(b.keyPath())
+	return err == nil
+}
+
 func (b *ColabOneFileSecretBackend) checkRegularKeyPathLocked() (os.FileInfo, error) {
 	kp := b.keyPath()
 	info, err := os.Lstat(kp)

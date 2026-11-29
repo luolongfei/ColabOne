@@ -162,8 +162,8 @@ const hasRunningInstances = computed(() => {
     return true;
   }
   const instances = props.state.account?.instances;
-  if (Array.isArray(instances)) {
-    return instances.some((inst) => inst?.managed);
+  if (Array.isArray(instances) && instances.some((inst) => inst?.managed)) {
+    return true;
   }
   const assignments = props.state.account?.assignments;
   if (

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -74,14 +75,24 @@ func NewDiskBundle(root string) *ColabOneServiceBundle {
 	}
 }
 
-// HasDiskBundle reports whether root contains a remote service tree (server/app.py).
+// HasDiskBundle reports whether root contains a remote service tree (server/app.py)
+// without following symlinks inside root.
 func HasDiskBundle(root string) bool {
 	trimmed := strings.TrimSpace(root)
 	if trimmed == "" {
 		return false
 	}
-	info, err := os.Stat(filepath.Join(trimmed, "server", "app.py"))
-	return err == nil && info.Mode().IsRegular()
+	r, err := os.OpenRoot(filepath.Clean(trimmed))
+	if err != nil {
+		return false
+	}
+	defer r.Close()
+	folderInfo, err := r.Lstat("server")
+	if err != nil || folderInfo.Mode()&os.ModeSymlink != 0 || !folderInfo.IsDir() {
+		return false
+	}
+	info, err := r.Lstat("server/app.py")
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular()
 }
 
 // ResolveBundle returns a disk bundle when root contains server/app.py, and
@@ -153,6 +164,79 @@ func colabOneValidateFileName(name string) error {
 	return nil
 }
 
+func colabOneReadRootRegularFile(r *os.Root, folder, relPath string) ([]byte, error) {
+	folderInfo, err := r.Lstat(folder)
+	if err != nil {
+		return nil, err
+	}
+	if folderInfo.Mode()&os.ModeSymlink != 0 || !folderInfo.IsDir() {
+		return nil, fmt.Errorf("servicebundle: bundle folder %q is not a regular directory: %w", folder, fs.ErrInvalid)
+	}
+	linfo, err := r.Lstat(relPath)
+	if err != nil {
+		return nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("servicebundle: bundle entry %q is not a regular file: %w", relPath, fs.ErrInvalid)
+	}
+	f, err := r.Open(relPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		return nil, fmt.Errorf("servicebundle: bundle entry %q changed while opening: %w", relPath, fs.ErrInvalid)
+	}
+	return io.ReadAll(f)
+}
+
+func colabOneListRootEntries(r *os.Root) []colabOneBundleEntry {
+	if r == nil {
+		return nil
+	}
+	rootFS := r.FS()
+	var results []colabOneBundleEntry
+	for _, folder := range colabOneServiceBundleFolders {
+		folderInfo, err := r.Lstat(folder)
+		if err != nil || folderInfo.Mode()&os.ModeSymlink != 0 || !folderInfo.IsDir() {
+			continue
+		}
+		dirEntries, err := fs.ReadDir(rootFS, folder)
+		if err != nil {
+			continue
+		}
+		names := make([]string, 0, len(dirEntries))
+		for _, entry := range dirEntries {
+			if entry.Type()&fs.ModeSymlink != 0 {
+				continue
+			}
+			names = append(names, entry.Name())
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			if !colabOneHasAllowedSuffix(name) {
+				continue
+			}
+			relPath := folder + "/" + name
+			info, err := r.Lstat(relPath)
+			if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				continue
+			}
+			results = append(results, colabOneBundleEntry{
+				folder:  folder,
+				name:    name,
+				relPath: relPath,
+				modTime: info.ModTime(),
+			})
+		}
+	}
+	return results
+}
+
 func colabOneListBundleEntries(fsys fs.FS) []colabOneBundleEntry {
 	if fsys == nil {
 		return nil
@@ -169,6 +253,9 @@ func colabOneListBundleEntries(fsys fs.FS) []colabOneBundleEntry {
 		}
 		names := make([]string, 0, len(dirEntries))
 		for _, entry := range dirEntries {
+			if entry.Type()&fs.ModeSymlink != 0 {
+				continue
+			}
 			names = append(names, entry.Name())
 		}
 		slices.Sort(names)
@@ -192,15 +279,17 @@ func colabOneListBundleEntries(fsys fs.FS) []colabOneBundleEntry {
 	return results
 }
 
-func colabOneComputeServiceRevision(fsys fs.FS) string {
-	entries := colabOneListBundleEntries(fsys)
+func colabOneComputeServiceRevisionFromEntries(
+	entries []colabOneBundleEntry,
+	readFn func(item colabOneBundleEntry) ([]byte, error),
+) string {
 	hasher := sha256.New()
 	count := 0
 	nul := []byte{0}
 	for _, item := range entries {
-		data, err := fs.ReadFile(fsys, item.relPath)
+		data, err := readFn(item)
 		if err != nil {
-			continue
+			return ""
 		}
 		_, _ = hasher.Write([]byte(item.relPath))
 		_, _ = hasher.Write(nul)
@@ -213,6 +302,13 @@ func colabOneComputeServiceRevision(fsys fs.FS) string {
 	}
 	sum := hasher.Sum(nil)
 	return hex.EncodeToString(sum)[:16]
+}
+
+func colabOneComputeServiceRevision(fsys fs.FS) string {
+	entries := colabOneListBundleEntries(fsys)
+	return colabOneComputeServiceRevisionFromEntries(entries, func(item colabOneBundleEntry) ([]byte, error) {
+		return fs.ReadFile(fsys, item.relPath)
+	})
 }
 
 // ServiceRevision computes the deterministic 16-char lowercase hex SHA-256 revision
@@ -228,6 +324,17 @@ func (b *ColabOneServiceBundle) ServiceRevision() string {
 		})
 		return colabOneEmbeddedRevision
 	}
+	if b.diskRoot != "" {
+		r, err := os.OpenRoot(b.diskRoot)
+		if err != nil {
+			return ""
+		}
+		defer r.Close()
+		entries := colabOneListRootEntries(r)
+		return colabOneComputeServiceRevisionFromEntries(entries, func(item colabOneBundleEntry) ([]byte, error) {
+			return colabOneReadRootRegularFile(r, item.folder, item.relPath)
+		})
+	}
 	return colabOneComputeServiceRevision(b.fsys)
 }
 
@@ -237,11 +344,30 @@ func (b *ColabOneServiceBundle) BuildZip() (zipBytes []byte, fileCount int, err 
 	if b == nil || b.fsys == nil {
 		return nil, 0, errors.New("servicebundle: bundle filesystem is not configured")
 	}
+	var (
+		entries []colabOneBundleEntry
+		readFn  func(item colabOneBundleEntry) ([]byte, error)
+	)
+	if !b.embedded && b.diskRoot != "" {
+		r, openErr := os.OpenRoot(b.diskRoot)
+		if openErr != nil {
+			return nil, 0, fmt.Errorf("servicebundle: open disk root: %w", openErr)
+		}
+		defer r.Close()
+		entries = colabOneListRootEntries(r)
+		readFn = func(item colabOneBundleEntry) ([]byte, error) {
+			return colabOneReadRootRegularFile(r, item.folder, item.relPath)
+		}
+	} else {
+		entries = colabOneListBundleEntries(b.fsys)
+		readFn = func(item colabOneBundleEntry) ([]byte, error) {
+			return fs.ReadFile(b.fsys, item.relPath)
+		}
+	}
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
-	entries := colabOneListBundleEntries(b.fsys)
 	for _, item := range entries {
-		data, readErr := fs.ReadFile(b.fsys, item.relPath)
+		data, readErr := readFn(item)
 		if readErr != nil {
 			_ = zw.Close()
 			return nil, 0, fmt.Errorf("servicebundle: read %s: %w", item.relPath, readErr)
@@ -286,6 +412,18 @@ func (b *ColabOneServiceBundle) ReadFile(folder, name string) ([]byte, error) {
 		return nil, err
 	}
 	relPath := folder + "/" + name
+	if !b.embedded && b.diskRoot != "" {
+		r, openErr := os.OpenRoot(b.diskRoot)
+		if openErr != nil {
+			return nil, fmt.Errorf("servicebundle: read %s: %w", relPath, openErr)
+		}
+		defer r.Close()
+		data, err := colabOneReadRootRegularFile(r, folder, relPath)
+		if err != nil {
+			return nil, fmt.Errorf("servicebundle: read %s: %w", relPath, err)
+		}
+		return data, nil
+	}
 	data, err := fs.ReadFile(b.fsys, relPath)
 	if err != nil {
 		return nil, fmt.Errorf("servicebundle: read %s: %w", relPath, err)

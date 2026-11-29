@@ -715,7 +715,8 @@ def _copy_file_if_newer(src: Path, dst: Path) -> None:
                     elif dst_stat.st_mtime >= src_stat.st_mtime:
                         return
             except FileNotFoundError:
-                return
+                if not src.exists():
+                    return
             except OSError:
                 pass
         tmp = dst.parent / f".co-sync-{uuid.uuid4().hex[:8]}.tmp"
@@ -859,6 +860,9 @@ class ColabOneDrive:
         self.mount_proc: subprocess.Popen | None = None
         self._space_cache = {"ts": 0.0, "total_bytes": None, "free_bytes": None}
         self._space_refreshing = False
+        self._space_gen = 0
+        self._space_inflight_gen: int | None = None
+        self._space_thread: threading.Thread | None = None
 
     def _http_session(self):
         if self.http is not None and not isinstance(self.http, requests.Session):
@@ -1131,6 +1135,8 @@ class ColabOneDrive:
                             self.error = err
                         raise RuntimeError(err) from None
                     with self.lock:
+                        if self.mode != "colab_drivefs":
+                            self._invalidate_space_cache_locked(clear_values=True)
                         self.mode = "colab_drivefs"
                         self.error = ""
                     return self.status()
@@ -1188,6 +1194,8 @@ class ColabOneDrive:
             self._recover_stale_fuse()
             if self.is_fuse_mounted():
                 with self.lock:
+                    if self.mode != "mount":
+                        self._invalidate_space_cache_locked(clear_values=True)
                     self.mode = "mount"
                     self.error = ""
             else:
@@ -1266,7 +1274,10 @@ class ColabOneDrive:
                             pass
 
                 with self.lock:
-                    self.mode = "mount" if mounted else "rclone_sync"
+                    next_mode = "mount" if mounted else "rclone_sync"
+                    if self.mode != next_mode:
+                        self._invalidate_space_cache_locked(clear_values=True)
+                    self.mode = next_mode
                     self.error = ""
         return self.status()
 
@@ -2007,7 +2018,7 @@ class ColabOneDrive:
 
             with self.lock:
                 self.error = ""
-                self._space_cache = {**self._space_cache, "ts": 0.0}
+                self._invalidate_space_cache_locked(clear_values=False)
             return {
                 "ok": True,
                 "already_exists": False,
@@ -2135,7 +2146,7 @@ class ColabOneDrive:
 
         with self.lock:
             self.error = ""
-            self._space_cache = {**self._space_cache, "ts": 0.0}
+            self._invalidate_space_cache_locked(clear_values=False)
         payload_out = {
             "ok": True,
             "already_exists": False,
@@ -2169,6 +2180,7 @@ class ColabOneDrive:
                     pass
                 with self.lock:
                     self.mode = "disabled"
+                    self._invalidate_space_cache_locked(clear_values=True)
                 return
             self._terminate_mount_proc()
             if self.is_fuse_mounted():
@@ -2192,6 +2204,7 @@ class ColabOneDrive:
                             pass
             with self.lock:
                 self.mode = "disabled"
+                self._invalidate_space_cache_locked(clear_values=True)
 
     def _existing_rclone_binary(self) -> Path | None:
         existing = shutil.which("rclone")
@@ -2224,6 +2237,60 @@ class ColabOneDrive:
             pass
         return None
 
+    def _invalidate_space_cache_locked(self, *, clear_values: bool = True) -> None:
+        self._space_gen += 1
+        self._space_refreshing = False
+        self._space_inflight_gen = None
+        if clear_values:
+            self._space_cache = {
+                "ts": 0.0,
+                "total_bytes": None,
+                "free_bytes": None,
+            }
+        else:
+            self._space_cache = {**self._space_cache, "ts": 0.0}
+
+    def invalidate_space_cache(self) -> None:
+        with self.lock:
+            self._invalidate_space_cache_locked(clear_values=True)
+
+    def _run_rclone_space_refresh_bg(self, gen: int, mode: str) -> None:
+        updated = False
+        try:
+            binary = self._existing_rclone_binary()
+            if binary is not None:
+                res = subprocess.run(
+                    self._rclone_cmd(binary, "about", f"{COLABONE_DRIVE_REMOTE}:", "--json"),
+                    check=False,
+                    timeout=8,
+                    env=_sanitized_rclone_env(),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0 and res.stdout:
+                    info = json.loads(res.stdout)
+                    if isinstance(info, dict):
+                        done_ts = time.monotonic()
+                        with self.lock:
+                            if self._space_gen == gen and self.mode == mode:
+                                self._space_cache = {
+                                    "ts": done_ts,
+                                    "total_bytes": info.get("total"),
+                                    "free_bytes": info.get("free"),
+                                }
+                                updated = True
+        except Exception:
+            pass
+        finally:
+            done_ts = time.monotonic()
+            with self.lock:
+                if not updated and self._space_gen == gen and self.mode == mode:
+                    self._space_cache = {**self._space_cache, "ts": done_ts}
+                if self._space_inflight_gen == gen:
+                    self._space_refreshing = False
+                    self._space_inflight_gen = None
+
     def _refresh_space(self):
         now = time.monotonic()
         with self.lock:
@@ -2233,7 +2300,10 @@ class ColabOneDrive:
             if self._space_refreshing:
                 return
             self._space_refreshing = True
+            gen = self._space_gen
+            self._space_inflight_gen = gen
             mode = self.mode
+        handed_off_bg = False
         try:
             if (
                 (mode == "colab_drivefs" and self.is_colab_drivefs_mounted())
@@ -2243,56 +2313,48 @@ class ColabOneDrive:
                     usage = shutil.disk_usage(self._active_mydrive_dir())
                     done_ts = time.monotonic()
                     with self.lock:
-                        self._space_cache = {
-                            "ts": done_ts,
-                            "total_bytes": usage.total,
-                            "free_bytes": usage.free,
-                        }
+                        if self._space_gen == gen and self.mode == mode:
+                            self._space_cache = {
+                                "ts": done_ts,
+                                "total_bytes": usage.total,
+                                "free_bytes": usage.free,
+                            }
                     return
                 except OSError:
                     done_ts = time.monotonic()
                     with self.lock:
-                        self._space_cache = {
-                            **self._space_cache,
-                            "ts": done_ts,
-                        }
+                        if self._space_gen == gen and self.mode == mode:
+                            self._space_cache = {
+                                **self._space_cache,
+                                "ts": done_ts,
+                            }
                     return
             if self.available() and mode != "colab_drivefs":
-                try:
-                    binary = self._existing_rclone_binary()
-                    if binary is None:
-                        done_ts = time.monotonic()
-                        with self.lock:
-                            self._space_cache = {**self._space_cache, "ts": done_ts}
-                        return
-                    res = subprocess.run(
-                        self._rclone_cmd(binary, "about", f"{COLABONE_DRIVE_REMOTE}:", "--json"),
-                        check=False,
-                        timeout=8,
-                        env=_sanitized_rclone_env(),
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                    )
-                    if res.returncode == 0 and res.stdout:
-                        info = json.loads(res.stdout)
-                        if isinstance(info, dict):
-                            done_ts = time.monotonic()
-                            with self.lock:
-                                self._space_cache = {
-                                    "ts": done_ts,
-                                    "total_bytes": info.get("total"),
-                                    "free_bytes": info.get("free"),
-                                }
-                            return
-                except Exception:
-                    pass
-                done_ts = time.monotonic()
+                # Dispatch rclone about off the HTTP status handler thread so
+                # GET /api/v1/status never blocks 4-8s or trips observer timeouts.
+                t = threading.Thread(
+                    target=self._run_rclone_space_refresh_bg,
+                    args=(gen, mode),
+                    name="colabone-drive-space",
+                    daemon=True,
+                )
                 with self.lock:
+                    if self._space_gen != gen or self.mode != mode:
+                        return
+                    self._space_thread = t
+                t.start()
+                handed_off_bg = True
+                return
+            done_ts = time.monotonic()
+            with self.lock:
+                if self._space_gen == gen and self.mode == mode:
                     self._space_cache = {**self._space_cache, "ts": done_ts}
         finally:
-            with self.lock:
-                self._space_refreshing = False
+            if not handed_off_bg:
+                with self.lock:
+                    if self._space_inflight_gen == gen:
+                        self._space_refreshing = False
+                        self._space_inflight_gen = None
 
     def status(self, pending: int = 0) -> dict:
         connected = self.available()

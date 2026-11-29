@@ -96,7 +96,8 @@ const emit = defineEmits<{
 }>();
 
 const localBusy = ref(false);
-const isBusy = computed(() => localBusy.value || !!props.busy);
+const repoInstalling = ref(false);
+const isBusy = computed(() => localBusy.value || repoInstalling.value || !!props.busy);
 
 const viewportWidth = ref(
   typeof window !== "undefined" ? window.innerWidth : 1280,
@@ -182,7 +183,6 @@ const repoComfyOnly = ref(false);
 const repoSelectedFile = ref("");
 const repoFilesLoading = ref(false);
 const repoFilesError = ref("");
-const repoInstalling = ref(false);
 const repoContextLength = ref(8192);
 const repoTemperature = ref(0.7);
 let repoFileGen = 0;
@@ -580,6 +580,7 @@ function modelActionDisabledReason(_model: ModelSpec, isDownload: boolean): stri
 }
 
 async function act(action: string, payload: Record<string, unknown> = {}) {
+  if (localBusy.value) return null;
   localBusy.value = true;
   try {
     const res = await colabOneCommand(action, payload);
@@ -796,7 +797,7 @@ async function unloadModel() {
 }
 
 async function confirmDeleteModel() {
-  if (!deleteTarget.value) return;
+  if (!deleteTarget.value || isBusy.value || !!task.value) return;
   const targetId = deleteTarget.value.id;
   deleteTarget.value = null;
   if (await act("model.delete", { id: targetId })) {
@@ -1721,7 +1722,13 @@ onUnmounted(() => {
         </p>
         <div class="co-modal-footer">
           <AButton @click="deleteTarget = null">{{ t("common.cancel") }}</AButton>
-          <AButton type="primary" danger @click="confirmDeleteModel">
+          <AButton
+            type="primary"
+            danger
+            :loading="localBusy"
+            :disabled="isBusy || !!task"
+            @click="confirmDeleteModel"
+          >
             {{ t("models.deleteFilesBtn") }}
           </AButton>
         </div>

@@ -206,13 +206,16 @@ type ColabOneUpdater struct {
 	prefs     ColabOneUpdatePreferences
 	pending   ColabOneUpdateInstallable
 
-	channelGen       uint64
-	installGen       uint64
-	checkInFlight    bool
-	checkManual      bool
-	checkWaiters     int
-	checkCancel      context.CancelFunc
-	checkFlight      *checkFlight
+	channelGen          uint64
+	installGen          uint64
+	checkAbortGen       uint64
+	checkInFlight       bool
+	checkManual         bool
+	checkWaiters        int
+	checkActiveCallers  int
+	checkCallersAborted bool
+	checkCancel         context.CancelFunc
+	checkFlight         *checkFlight
 	installInFlight  bool
 	installCancel    context.CancelFunc
 	installDone      chan struct{}
@@ -434,9 +437,136 @@ func (u *ColabOneUpdater) Check(ctx context.Context, manual bool) (ColabOneUpdat
 		return u.State(), nil
 	}
 
-	reusingFlight := false
-	var flight *checkFlight
-	var prevStatus string
+	u.mu.Lock()
+	if u.closed || u.installInFlight || u.state.Status == StatusReadyToRestart {
+		closedNow := u.closed
+		st := cloneColabOneUpdateState(u.state)
+		u.mu.Unlock()
+		if closedNow {
+			return st, context.Canceled
+		}
+		return st, nil
+	}
+
+	if err := ctx.Err(); err != nil {
+		st := cloneColabOneUpdateState(u.state)
+		u.mu.Unlock()
+		return st, err
+	}
+
+	if u.checkInFlight {
+		waitFlight := u.checkFlight
+		var promoteSnap *ColabOneUpdateState
+		if manual && !u.checkManual {
+			u.checkManual = true
+			u.state.Status = StatusChecking
+			u.state.ErrorCode = ErrCodeNone
+			u.state.ErrorMessage = ""
+			cp := cloneColabOneUpdateState(u.state)
+			promoteSnap = &cp
+		}
+		if manual && waitFlight != nil {
+			u.checkWaiters++
+			u.checkActiveCallers++
+			u.checkCallersAborted = false
+		}
+		st := cloneColabOneUpdateState(u.state)
+		u.mu.Unlock()
+
+		if promoteSnap != nil {
+			u.emit(*promoteSnap)
+			u.log("正在检查 ColabOne 客户端更新…", "更新", "info")
+		}
+		if !manual || waitFlight == nil {
+			return st, nil
+		}
+		return u.waitForCheckFlight(ctx, waitFlight, true)
+	}
+
+	// Start a new single-flight check decoupled from any individual caller's ctx.
+	prevStatus := u.state.Status
+	flight := &checkFlight{done: make(chan struct{})}
+	u.checkInFlight = true
+	u.checkManual = manual
+	u.checkWaiters = 0
+	u.checkActiveCallers = 1
+	u.checkCallersAborted = false
+	u.checkFlight = flight
+
+	canSelf := u.backend.CanSelfUpdate()
+	current := NormalizeVersion(u.backend.CurrentVersion())
+	u.state.CurrentVersion = current
+	u.state.CanSelfUpdate = canSelf
+	if canSelf {
+		u.state.DisabledReason = DisabledReasonNone
+	} else {
+		u.state.DisabledReason = DisabledReasonReadOnly
+	}
+	emitChecking := manual && u.state.Status != StatusChecking
+	if manual {
+		if u.state.IsRollback {
+			u.state.IsRollback = false
+			u.state.AvailableVersion = ""
+			u.state.IsPrerelease = false
+			u.state.ReleaseDate = ""
+			u.state.ReleaseURL = ReleaseTagURL(u.repo, "")
+		}
+		u.state.Status = StatusChecking
+		u.state.ErrorCode = ErrCodeNone
+		u.state.ErrorMessage = ""
+	}
+	checkingSnap := cloneColabOneUpdateState(u.state)
+	u.wg.Add(1)
+	u.mu.Unlock()
+
+	if emitChecking {
+		u.emit(checkingSnap)
+		u.log("正在检查 ColabOne 客户端更新…", "更新", "info")
+	}
+
+	go u.runCheckFlight(flight, manual, prevStatus)
+	return u.waitForCheckFlight(ctx, flight, false)
+}
+
+func (u *ColabOneUpdater) waitForCheckFlight(ctx context.Context, flight *checkFlight, isCoalescedWaiter bool) (ColabOneUpdateState, error) {
+	select {
+	case <-flight.done:
+		u.mu.Lock()
+		if isCoalescedWaiter && u.checkWaiters > 0 {
+			u.checkWaiters--
+		}
+		if u.checkFlight == flight && u.checkActiveCallers > 0 {
+			u.checkActiveCallers--
+		}
+		u.mu.Unlock()
+		return cloneColabOneUpdateState(flight.state), flight.err
+	case <-ctx.Done():
+		var cancelCheck context.CancelFunc
+		u.mu.Lock()
+		if isCoalescedWaiter && u.checkWaiters > 0 {
+			u.checkWaiters--
+		}
+		if u.checkFlight == flight {
+			if u.checkActiveCallers > 0 {
+				u.checkActiveCallers--
+			}
+			if u.checkActiveCallers == 0 {
+				u.checkCallersAborted = true
+				u.checkAbortGen++
+				cancelCheck = u.checkCancel
+			}
+		}
+		finalSt := cloneColabOneUpdateState(u.state)
+		u.mu.Unlock()
+		if cancelCheck != nil {
+			cancelCheck()
+		}
+		return finalSt, ctx.Err()
+	}
+}
+
+func (u *ColabOneUpdater) runCheckFlight(flight *checkFlight, manual bool, prevStatus string) {
+	defer u.wg.Done()
 
 	for {
 		u.mu.Lock()
@@ -447,108 +577,32 @@ func (u *ColabOneUpdater) Check(ctx context.Context, manual bool) (ColabOneUpdat
 			if closedNow {
 				retErr = context.Canceled
 			}
-			if reusingFlight {
-				u.checkInFlight = false
-				u.checkManual = false
-				u.checkCancel = nil
-				u.checkFlight = nil
-				if flight != nil {
-					flight.state = cloneColabOneUpdateState(st)
-					flight.err = retErr
-				}
-			}
+			u.checkInFlight = false
+			u.checkManual = false
+			u.checkActiveCallers = 0
+			u.checkCallersAborted = false
+			u.checkCancel = nil
+			u.checkFlight = nil
+			flight.state = cloneColabOneUpdateState(st)
+			flight.err = retErr
 			u.mu.Unlock()
-			if reusingFlight && flight != nil {
-				close(flight.done)
-			}
-			return st, retErr
-		}
-		if !reusingFlight && u.checkInFlight {
-			waitFlight := u.checkFlight
-			var promoteSnap *ColabOneUpdateState
-			if manual && !u.checkManual {
-				u.checkManual = true
-				u.state.Status = StatusChecking
-				u.state.ErrorCode = ErrCodeNone
-				u.state.ErrorMessage = ""
-				cp := cloneColabOneUpdateState(u.state)
-				promoteSnap = &cp
-			}
-			if manual && waitFlight != nil {
-				u.checkWaiters++
-			}
-			st := cloneColabOneUpdateState(u.state)
-			u.mu.Unlock()
-
-			if promoteSnap != nil {
-				u.emit(*promoteSnap)
-				u.log("正在检查 ColabOne 客户端更新…", "更新", "info")
-			}
-			if !manual || waitFlight == nil {
-				return st, nil
-			}
-			select {
-			case <-waitFlight.done:
-				u.mu.Lock()
-				u.checkWaiters--
-				u.mu.Unlock()
-				return cloneColabOneUpdateState(waitFlight.state), waitFlight.err
-			case <-ctx.Done():
-				u.mu.Lock()
-				u.checkWaiters--
-				finalSt := cloneColabOneUpdateState(u.state)
-				u.mu.Unlock()
-				return finalSt, ctx.Err()
-			}
+			close(flight.done)
+			return
 		}
 
-		// Start (or continue on channel toggle) the single-flight check.
 		startGen := u.channelGen
 		startInstallGen := u.installGen
-		if !reusingFlight {
-			prevStatus = u.state.Status
-			flight = &checkFlight{done: make(chan struct{})}
-			u.checkInFlight = true
-			u.checkManual = manual
-			u.checkFlight = flight
-			reusingFlight = true
-		}
+		startAbortGen := u.checkAbortGen
 		includePre := u.prefs.IncludePrerelease
 		canSelf := u.backend.CanSelfUpdate()
 		current := NormalizeVersion(u.backend.CurrentVersion())
 
 		checkCtx, checkCancel := context.WithCancel(u.rootCtx)
 		u.checkCancel = checkCancel
-
-		u.state.CurrentVersion = current
-		u.state.CanSelfUpdate = canSelf
-		if canSelf {
-			u.state.DisabledReason = DisabledReasonNone
-		} else {
-			u.state.DisabledReason = DisabledReasonReadOnly
-		}
-		emitChecking := manual && u.state.Status != StatusChecking
-		if manual {
-			if u.state.IsRollback {
-				u.state.IsRollback = false
-				u.state.AvailableVersion = ""
-				u.state.IsPrerelease = false
-				u.state.ReleaseDate = ""
-				u.state.ReleaseURL = ReleaseTagURL(u.repo, "")
-			}
-			u.state.Status = StatusChecking
-			u.state.ErrorCode = ErrCodeNone
-			u.state.ErrorMessage = ""
-		}
-		checkingSnap := cloneColabOneUpdateState(u.state)
+		abortedBeforeStart := u.checkCallersAborted
 		u.mu.Unlock()
-
-		// Forward caller context cancellation to checkCtx without leaking goroutines.
-		stopForward := context.AfterFunc(ctx, checkCancel)
-
-		if emitChecking {
-			u.emit(checkingSnap)
-			u.log("正在检查 ColabOne 客户端更新…", "更新", "info")
+		if abortedBeforeStart {
+			checkCancel()
 		}
 
 		u.backend.SetPrereleases(includePre)
@@ -617,7 +671,6 @@ func (u *ColabOneUpdater) Check(ctx context.Context, manual bool) (ColabOneUpdat
 			}
 		}
 
-		stopForward()
 		checkCancel()
 
 		nowSec := u.nowFn().Unix()
@@ -625,15 +678,17 @@ func (u *ColabOneUpdater) Check(ctx context.Context, manual bool) (ColabOneUpdat
 		u.mu.Lock()
 		effectiveManual := manual || u.checkManual
 		channelChanged := u.channelGen != startGen
+		abortedMidAttempt := u.checkAbortGen != startAbortGen
 		installStarted := u.installInFlight || u.state.Status == StatusReadyToRestart || u.installGen != startInstallGen
 		closedNow := u.closed
+		callersAborted := u.checkCallersAborted && u.checkActiveCallers == 0
 		skipped := u.prefs.SkippedVersion
 
-		if !closedNow && !installStarted && channelChanged && ctx.Err() == nil {
-			// Prerelease channel toggled while this request was in flight:
-			// discard stale results and immediately re-run on the new channel,
-			// keeping checkInFlight=true and doneCh open so coalesced waiters
-			// receive the fresh result without waking early.
+		if !closedNow && !installStarted && !callersAborted && (channelChanged || (abortedMidAttempt && checkErr != nil)) {
+			// Either the prerelease channel toggled while this request was in flight,
+			// or all previous callers canceled and a fresh live caller joined while
+			// the aborted attempt was unwinding: discard the stale/canceled attempt
+			// and re-run on a fresh checkCtx so active waiters get a clean result.
 			u.checkCancel = nil
 			u.checkManual = effectiveManual
 			u.mu.Unlock()
@@ -643,6 +698,8 @@ func (u *ColabOneUpdater) Check(ctx context.Context, manual bool) (ColabOneUpdat
 
 		u.checkInFlight = false
 		u.checkManual = false
+		u.checkActiveCallers = 0
+		u.checkCallersAborted = false
 		u.checkCancel = nil
 		u.checkFlight = nil
 
@@ -652,7 +709,7 @@ func (u *ColabOneUpdater) Check(ctx context.Context, manual bool) (ColabOneUpdat
 			flight.err = context.Canceled
 			u.mu.Unlock()
 			close(flight.done)
-			return st, context.Canceled
+			return
 		}
 
 		if installStarted {
@@ -661,10 +718,30 @@ func (u *ColabOneUpdater) Check(ctx context.Context, manual bool) (ColabOneUpdat
 			flight.err = nil
 			u.mu.Unlock()
 			close(flight.done)
-			return st, nil
+			return
 		}
 
 		if checkErr != nil {
+			if callersAborted {
+				// All callers canceled their own contexts before the check finished:
+				// cleanly restore prevStatus without polluting UI state to StatusError.
+				restored := false
+				if u.state.Status == StatusChecking {
+					u.state.Status = prevStatus
+					restored = true
+				}
+				u.state.CurrentVersion = current
+				u.state.CanSelfUpdate = canSelf
+				st := cloneColabOneUpdateState(u.state)
+				flight.state = cloneColabOneUpdateState(st)
+				flight.err = context.Canceled
+				u.mu.Unlock()
+				if restored {
+					u.emit(st)
+				}
+				close(flight.done)
+				return
+			}
 			code, detail := ClassifyUpdateError(checkErr)
 			logMsg := formatUpdateErrorLog("检查客户端更新失败", code, detail)
 			if effectiveManual && !closedNow {
@@ -677,11 +754,11 @@ func (u *ColabOneUpdater) Check(ctx context.Context, manual bool) (ColabOneUpdat
 				flight.state = cloneColabOneUpdateState(st)
 				flight.err = checkErr
 				u.mu.Unlock()
-				close(flight.done)
 				u.savePreferences()
 				u.emit(st)
 				u.log(logMsg, "更新", "warning")
-				return st, checkErr
+				close(flight.done)
+				return
 			}
 			// Silent background failure: preserve all live preferences/state fields.
 			if u.state.Status == StatusChecking {
@@ -693,11 +770,11 @@ func (u *ColabOneUpdater) Check(ctx context.Context, manual bool) (ColabOneUpdat
 			flight.state = cloneColabOneUpdateState(st)
 			flight.err = checkErr
 			u.mu.Unlock()
-			close(flight.done)
 			if !closedNow {
 				u.log(formatUpdateErrorLog("后台检查客户端更新失败", code, detail), "更新", "info")
 			}
-			return st, checkErr
+			close(flight.done)
+			return
 		}
 
 		u.sessionChecked = true
@@ -728,13 +805,13 @@ func (u *ColabOneUpdater) Check(ctx context.Context, manual bool) (ColabOneUpdat
 			flight.state = cloneColabOneUpdateState(st)
 			flight.err = nil
 			u.mu.Unlock()
-			close(flight.done)
 			u.savePreferences()
 			u.emit(st)
 			if effectiveManual {
 				u.log("ColabOne 已是最新版本（v"+current+"）", "更新", "info")
 			}
-			return st, nil
+			close(flight.done)
+			return
 		}
 
 		if !effectiveManual && skipped != "" && CompareVersions(foundVersion, skipped) == 0 {
@@ -755,10 +832,10 @@ func (u *ColabOneUpdater) Check(ctx context.Context, manual bool) (ColabOneUpdat
 			flight.state = cloneColabOneUpdateState(st)
 			flight.err = nil
 			u.mu.Unlock()
-			close(flight.done)
 			u.savePreferences()
 			u.emit(st)
-			return st, nil
+			close(flight.done)
+			return
 		}
 
 		parsedNotes := ParseBilingualNotes(foundNotes)
@@ -784,11 +861,11 @@ func (u *ColabOneUpdater) Check(ctx context.Context, manual bool) (ColabOneUpdat
 		flight.err = nil
 		u.mu.Unlock()
 
-		close(flight.done)
 		u.savePreferences()
 		u.emit(st)
 		u.log("发现 ColabOne 新版本 v"+foundVersion, "更新", "info")
-		return st, nil
+		close(flight.done)
+		return
 	}
 }
 

@@ -165,7 +165,20 @@ def create_colabone_app(runtime, token, background=False):
                             # SIGTERM (e.g., hot-upgrade via vm_update.py); prepare_release()
                             # unmounts DriveFS right before VM termination.
                             if runtime.drive.mode != "colab_drivefs":
+                                was_headless_active = runtime.drive.available()
+                                if was_headless_active and not getattr(runtime, "release_prepared", False):
+                                    write_marker = getattr(runtime, "_write_headless_drive_marker", None)
+                                    if callable(write_marker):
+                                        write_marker()
+                                else:
+                                    clear_marker = getattr(runtime, "_clear_headless_drive_marker", None)
+                                    if callable(clear_marker):
+                                        clear_marker()
                                 runtime.drive.unmount()
+                            else:
+                                clear_marker = getattr(runtime, "_clear_headless_drive_marker", None)
+                                if callable(clear_marker):
+                                    clear_marker()
                     finally:
                         try:
                             runtime._stop_engine()

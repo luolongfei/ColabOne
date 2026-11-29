@@ -519,10 +519,11 @@ class _ColabOnePinnedAsyncTransport(httpx.AsyncHTTPTransport):
         scheme = (request.url.scheme or "").lower()
         default_port = 443 if scheme == "https" else 80
         port = request.url.port
+        host_for_header = f"[{req_host}]" if ":" in req_host else req_host
         host_header = (
-            f"{req_host}:{port}"
+            f"{host_for_header}:{port}"
             if port is not None and port != default_port
-            else req_host
+            else host_for_header
         )
         pinned_url = request.url.copy_with(host=self.pinned_ip)
 
@@ -1539,11 +1540,11 @@ class ColabOneLiveDirector:
         current_task: asyncio.Task[Any] | None,
     ) -> int:
         tasks = list(task_set)
-        task_set.clear()
         cancelled = 0
         for task in tasks:
             if task is current_task:
                 continue
+            task_set.discard(task)
             if not task.done():
                 task.cancel()
                 cancelled += 1
@@ -2131,7 +2132,7 @@ def create_colabone_live_app(
 
     async def _encode_and_broadcast_video(
         vframe: ColabOneVisualFrame,
-        cur_encoder: ColabOneLiveVideoEncoder,
+        cur_encoder: ColabOneLiveVideoEncoder | None,
         expected_epoch: int,
         pts_ms: int,
         *,
@@ -2139,7 +2140,11 @@ def create_colabone_live_app(
     ) -> bool:
         """Serialize FFmpeg encode + fMP4 broadcast so fragment order is strictly monotonic."""
         async with _get_video_encode_lock():
-            if not is_still_valid():
+            if (
+                cur_encoder is None
+                or getattr(cur_encoder, "_closed", False)
+                or not is_still_valid()
+            ):
                 return False
             ftype, encoded = await asyncio.to_thread(cur_encoder.encode_frame, vframe)
             if ftype == COLABONE_LIVE_FRAME_FMP4:
@@ -2190,8 +2195,10 @@ def create_colabone_live_app(
                 app.state.visual_engine = None if (
                     was_hot_swapped or getattr(base_vis, "is_disposed", False)
                 ) else base_vis
-            if isinstance(base_enc, ColabOneLiveVideoEncoder) and driving_enc is not base_enc:
-                app.state.encoder = base_enc
+            if isinstance(base_enc, ColabOneLiveVideoEncoder) and (
+                driving_enc is not base_enc or getattr(base_enc, "_closed", False)
+            ):
+                app.state.encoder = None
 
         # Unload PersonaLive first so VRAM is released BEFORE recreating/reloading base visual.
         if driving_vis is not None and driving_vis is not base_vis:
@@ -2231,12 +2238,31 @@ def create_colabone_live_app(
         except Exception:
             pass
 
+        restored_enc = base_enc
+        if isinstance(base_enc, ColabOneLiveVideoEncoder) and (
+            driving_enc is not base_enc or getattr(base_enc, "_closed", False)
+        ):
+            # base_enc was closed when switching to a differently-sized driving encoder;
+            # construct a fresh encoder so RTMP/NVENC never writes to a closed pipe.
+            restored_enc = ColabOneLiveVideoEncoder(
+                width=restored_vis.width,
+                height=restored_vis.height,
+                fps=app.state.config.target_fps,
+                mode=base_enc.mode,
+                rtmp_url=(
+                    app.state.config.rtmp_url
+                    if app.state.config.enable_rtmp
+                    else ""
+                ),
+                enable_ffmpeg=getattr(base_enc, "enable_ffmpeg", False),
+            )
+
         async with render_lock:
             app.state.visual_engine = restored_vis
             app.state.base_visual_engine = None
             app.state.base_visual_hot_swapped = False
-            if isinstance(base_enc, ColabOneLiveVideoEncoder):
-                app.state.encoder = base_enc
+            if isinstance(restored_enc, ColabOneLiveVideoEncoder):
+                app.state.encoder = restored_enc
                 app.state.base_encoder = None
 
     async def _restore_base_visual_engine() -> None:
@@ -2258,7 +2284,12 @@ def create_colabone_live_app(
                     async with render_lock:
                         cur_visual = app.state.visual_engine
                         cur_encoder = app.state.encoder
-                        if cur_visual is None or getattr(cur_visual, "is_disposed", False):
+                        if (
+                            cur_visual is None
+                            or cur_encoder is None
+                            or getattr(cur_visual, "is_disposed", False)
+                            or getattr(cur_encoder, "_closed", False)
+                        ):
                             vframe = None
                             prev_action = ""
                             after_action = ""
@@ -2811,15 +2842,29 @@ def create_colabone_live_app(
             except Exception:
                 pass
 
-        async def _run_turn(user_text: str, mode_override: str | None = None) -> None:
-            epoch: int | None = None
-            sync_cancel: threading.Event | None = None
+        async def _run_turn(
+            user_text: str,
+            mode_override: str | None = None,
+            *,
+            turn_tokens: tuple[int, threading.Event, asyncio.Event] | None = None,
+        ) -> None:
+            epoch: int | None = turn_tokens[0] if turn_tokens is not None else None
+            sync_cancel: threading.Event | None = (
+                turn_tokens[1] if turn_tokens is not None else None
+            )
+            async_cancel: asyncio.Event | None = (
+                turn_tokens[2] if turn_tokens is not None else None
+            )
             try:
                 turn_started = time.monotonic()
                 first_token_ms: float | None = None
                 first_audio_ms: float | None = None
 
-                epoch, sync_cancel, async_cancel = director.begin_turn("text_input")
+                if turn_tokens is None:
+                    epoch, sync_cancel, async_cancel = director.begin_turn("text_input")
+                assert epoch is not None and sync_cancel is not None and async_cancel is not None
+                if sync_cancel.is_set() or director.turn_epoch != epoch:
+                    return
                 eff_mode = (
                     mode_override
                     if mode_override in ("dialogue", "director")
@@ -2916,7 +2961,12 @@ def create_colabone_live_app(
                             return False
                         cur_visual = app.state.visual_engine
                         cur_encoder = app.state.encoder
-                        if cur_visual is None or getattr(cur_visual, "is_disposed", False):
+                        if (
+                            cur_visual is None
+                            or cur_encoder is None
+                            or getattr(cur_visual, "is_disposed", False)
+                            or getattr(cur_encoder, "_closed", False)
+                        ):
                             return True
                         vframe = await asyncio.to_thread(
                             cur_visual.render_frame,
@@ -3293,13 +3343,18 @@ def create_colabone_live_app(
                     if spoken_parts:
                         director.append_history_pair(user_text, " ".join(spoken_parts))
                     e2e_ms = round((time.monotonic() - turn_started) * 1000.0, 1)
+                    cur_enc_mode = getattr(
+                        app.state.encoder or getattr(app.state, "base_encoder", None),
+                        "mode",
+                        "jpeg",
+                    )
                     await _broadcast_json(
                         {
                             "type": "telemetry",
                             "ttft_ms": first_token_ms if first_token_ms is not None else 0.0,
                             "ttfa_ms": first_audio_ms if first_audio_ms is not None else 0.0,
                             "e2e_ms": e2e_ms,
-                            "video_codec": app.state.encoder.mode,
+                            "video_codec": cur_enc_mode,
                             "epoch": epoch,
                         }
                     )
@@ -3357,7 +3412,10 @@ def create_colabone_live_app(
                     await _restore_base_visual_engine()
                     if director.turn_epoch != expected_ep:
                         return
-            task = asyncio.create_task(_run_turn(text, mode_override=mode_override))
+            turn_tokens = director.begin_turn("text_input")
+            task = asyncio.create_task(
+                _run_turn(text, mode_override=mode_override, turn_tokens=turn_tokens)
+            )
             director.register_task(task)
 
         def _launch_asr_turn(
@@ -3534,7 +3592,7 @@ def create_colabone_live_app(
                     if auth_vis is not None
                     else str(getattr(app.state.config, "visual_engine", ""))
                 )
-                cur_enc = app.state.encoder
+                cur_enc = app.state.encoder or getattr(app.state, "base_encoder", None)
                 await _send_json_safe(
                     {
                         "type": "auth_ok",
@@ -3544,7 +3602,7 @@ def create_colabone_live_app(
                         "mic_mode": director.mic_mode,
                         "visual_engine": auth_vis_id,
                         "tts_engine": app.state.tts_engine.engine_id,
-                        "codec": cur_enc.mode,
+                        "codec": getattr(cur_enc, "mode", "jpeg"),
                         "video_codec_mime": getattr(cur_enc, "codec_mime", 'video/mp4; codecs="avc1.42E028"'),
                         "audio_sample_rate": 24000,
                         "fps": app.state.config.target_fps,
@@ -3835,20 +3893,40 @@ def create_colabone_live_app(
                                     else None
                                 )
 
-                                new_drive_encoder = ColabOneLiveVideoEncoder(
-                                    width=drive_engine.width,
-                                    height=drive_engine.height,
-                                    fps=app.state.config.target_fps,
-                                    mode=app.state.encoder.mode,
-                                    rtmp_url=(
-                                        app.state.config.rtmp_url
-                                        if app.state.config.enable_rtmp
-                                        else ""
-                                    ),
-                                    enable_ffmpeg=getattr(
-                                        app.state.encoder, "enable_ffmpeg", False
-                                    ),
+                                cur_enc = app.state.encoder
+                                same_dims = (
+                                    isinstance(cur_enc, ColabOneLiveVideoEncoder)
+                                    and cur_enc.width == drive_engine.width
+                                    and cur_enc.height == drive_engine.height
                                 )
+                                if same_dims:
+                                    # Reuse the single active FFmpeg/RTMP/fMP4 encoder session
+                                    # when dimensions match instead of spawning a duplicate stream.
+                                    new_drive_encoder = cur_enc
+                                    prev_enc_to_close = None
+                                else:
+                                    # Dimensions differ: close the previous active encoder
+                                    # before starting a new one so two FFmpeg/RTMP pipelines
+                                    # never contend on NVENC or the same RTMP ingest stream.
+                                    enc_ref = cur_enc or getattr(
+                                        app.state, "base_encoder", None
+                                    )
+                                    if isinstance(cur_enc, ColabOneLiveVideoEncoder):
+                                        prev_enc_to_close = cur_enc
+                                    new_drive_encoder = ColabOneLiveVideoEncoder(
+                                        width=drive_engine.width,
+                                        height=drive_engine.height,
+                                        fps=app.state.config.target_fps,
+                                        mode=getattr(enc_ref, "mode", "jpeg"),
+                                        rtmp_url=(
+                                            app.state.config.rtmp_url
+                                            if app.state.config.enable_rtmp
+                                            else ""
+                                        ),
+                                        enable_ffmpeg=getattr(
+                                            enc_ref, "enable_ffmpeg", False
+                                        ),
+                                    )
                                 render_lock = _get_render_lock()
                                 if (
                                     old_driving_to_unload is not None
@@ -3862,7 +3940,7 @@ def create_colabone_live_app(
                                         ):
                                             app.state.visual_engine = None
                                         if prev_enc_to_close is not None:
-                                            app.state.encoder = new_drive_encoder
+                                            app.state.encoder = None
                                     if old_driving_to_unload is not None and callable(
                                         getattr(old_driving_to_unload, "unload", None)
                                     ):
@@ -3903,19 +3981,18 @@ def create_colabone_live_app(
                                                 drive_engine.unload()
                                             except Exception:
                                                 pass
-                                    if isinstance(
-                                        new_drive_encoder, ColabOneLiveVideoEncoder
+                                    base_enc_ref = getattr(
+                                        app.state, "base_encoder", None
+                                    )
+                                    if (
+                                        isinstance(
+                                            new_drive_encoder, ColabOneLiveVideoEncoder
+                                        )
+                                        and new_drive_encoder is not base_enc_ref
                                     ):
                                         async with render_lock:
                                             if app.state.encoder is new_drive_encoder:
-                                                base_enc_ref = getattr(
-                                                    app.state, "base_encoder", None
-                                                )
-                                                if isinstance(
-                                                    base_enc_ref,
-                                                    ColabOneLiveVideoEncoder,
-                                                ):
-                                                    app.state.encoder = base_enc_ref
+                                                app.state.encoder = None
                                         try:
                                             await asyncio.to_thread(
                                                 new_drive_encoder.close
@@ -3959,19 +4036,18 @@ def create_colabone_live_app(
                                             await asyncio.to_thread(drive_engine.unload)
                                         except Exception:
                                             pass
-                                    if isinstance(
-                                        new_drive_encoder, ColabOneLiveVideoEncoder
+                                    base_enc_ref = getattr(
+                                        app.state, "base_encoder", None
+                                    )
+                                    if (
+                                        isinstance(
+                                            new_drive_encoder, ColabOneLiveVideoEncoder
+                                        )
+                                        and new_drive_encoder is not base_enc_ref
                                     ):
                                         async with render_lock:
                                             if app.state.encoder is new_drive_encoder:
-                                                base_enc_ref = getattr(
-                                                    app.state, "base_encoder", None
-                                                )
-                                                if isinstance(
-                                                    base_enc_ref,
-                                                    ColabOneLiveVideoEncoder,
-                                                ):
-                                                    app.state.encoder = base_enc_ref
+                                                app.state.encoder = None
                                         try:
                                             await asyncio.to_thread(
                                                 new_drive_encoder.close
@@ -4005,7 +4081,9 @@ def create_colabone_live_app(
                                     cur_encoder = app.state.encoder
                                     if (
                                         cur_visual is not drive_engine
+                                        or cur_encoder is None
                                         or getattr(cur_visual, "is_disposed", False)
+                                        or getattr(cur_encoder, "_closed", False)
                                         or director.turn_epoch != epoch
                                         or director.state != "PERFORMING"
                                     ):
@@ -4138,7 +4216,9 @@ def create_colabone_live_app(
                                 cur_encoder = app.state.encoder
                                 if (
                                     cur_visual is not target_visual
+                                    or cur_encoder is None
                                     or getattr(cur_visual, "is_disposed", False)
+                                    or getattr(cur_encoder, "_closed", False)
                                     or director.turn_epoch != epoch
                                     or director.state != "PERFORMING"
                                 ):
@@ -4344,6 +4424,9 @@ def create_colabone_live_app(
                                                     )
                                                 ):
                                                     old_encoders_to_close.append(cand_enc)
+                                            prev_enc_ref = app.state.encoder or getattr(
+                                                app.state, "base_encoder", None
+                                            )
                                             app.state.visual_engine = new_vis
                                             app.state.base_visual_engine = None
                                             app.state.base_visual_hot_swapped = False
@@ -4356,14 +4439,14 @@ def create_colabone_live_app(
                                                     width=new_vis.width,
                                                     height=new_vis.height,
                                                     fps=app.state.config.target_fps,
-                                                    mode=app.state.encoder.mode,
+                                                    mode=getattr(prev_enc_ref, "mode", "jpeg"),
                                                     rtmp_url=(
                                                         app.state.config.rtmp_url
                                                         if app.state.config.enable_rtmp
                                                         else ""
                                                     ),
                                                     enable_ffmpeg=getattr(
-                                                        app.state.encoder, "enable_ffmpeg", False
+                                                        prev_enc_ref, "enable_ffmpeg", False
                                                     ),
                                                 )
                                     new_tts = result.get("tts_engine") or result.get(

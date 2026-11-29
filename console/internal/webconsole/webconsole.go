@@ -331,9 +331,10 @@ var (
 		"auth.colab.auto":       "网页控制台不支持本机回环自动登录，请使用手动授权登录",
 	}
 
-	errWebAssignProxyTestSavedOnly   = "为防止探测本机内网，网页控制台仅允许测试已保存的分配代理，请先保存后再测"
-	errWebNotificationTestSavedOnly  = "为保护本机网络安全，网页控制台仅允许测试已保存的通知渠道"
-	errWebNotificationSaveRestricted = "为保护本机网络安全，请在本机桌面端修改通知服务地址、代理或凭据配置"
+	errWebAssignProxyTestSavedOnly     = "为防止探测本机内网，网页控制台仅允许测试已保存的分配代理，请先保存后再测"
+	errWebSettingsSaveSecretRestricted = "为保护本机网络安全，请在本机桌面端修改分配代理地址或 Hugging Face 密钥"
+	errWebNotificationTestSavedOnly    = "为保护本机网络安全，网页控制台仅允许测试已保存的通知渠道"
+	errWebNotificationSaveRestricted   = "为保护本机网络安全，请在本机桌面端修改通知服务地址、代理或凭据配置"
 
 	allowedWebNotificationTestChannels = map[string]bool{
 		"system":   true,
@@ -2875,6 +2876,15 @@ func (w *ColabOneWebConsole) handleCommand(rw http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	if action == "settings.save" {
+		cleanPayload, ok := sanitizeWebSettingsSavePayload(req.Payload)
+		if !ok {
+			writeJSONError(rw, http.StatusForbidden, errWebSettingsSaveSecretRestricted)
+			return
+		}
+		req.Payload = cleanPayload
+	}
+
 	if action == "settings.assign_proxy.test" {
 		for _, val := range req.Payload {
 			if val == nil {
@@ -2946,6 +2956,32 @@ func (w *ColabOneWebConsole) handleCommand(rw http.ResponseWriter, r *http.Reque
 		return
 	}
 	_, _ = io.WriteString(rw, res)
+}
+
+func sanitizeWebSettingsSavePayload(payload map[string]any) (map[string]any, bool) {
+	if payload == nil {
+		return map[string]any{}, true
+	}
+	clean := make(map[string]any, len(payload))
+	for k, v := range payload {
+		switch k {
+		case "gpu",
+			"idle_minutes",
+			"release_mode",
+			"release_cu_limit",
+			"auto_drive",
+			"download_threads",
+			"assign_max_attempts",
+			"assign_proxy_enabled":
+			clean[k] = v
+		default:
+			// Reject assign_proxy, clear_assign_proxy, hf_token, and any unknown/case-variant
+			// keys so remote Web Console sessions cannot overwrite host credentials or inject
+			// arbitrary loopback/LAN/metadata proxy endpoints before invoking settings.assign_proxy.test.
+			return nil, false
+		}
+	}
+	return clean, true
 }
 
 func sanitizeWebNotificationSavePayload(payload map[string]any) (map[string]any, bool) {

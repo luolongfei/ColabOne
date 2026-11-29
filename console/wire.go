@@ -422,13 +422,20 @@ func newColabOneWiredControllerWithOutboundLog(
 			tokenFn := func(ctx context.Context) (string, error) {
 				return provAuth.AccessToken(ctx, "colab")
 			}
+			refreshFn := func(ctx context.Context, failedToken string) (string, error) {
+				return provAuth.RefreshAccessToken(ctx, "colab", failedToken)
+			}
 			trimmed := strings.TrimSpace(assignProxy)
 			if trimmed == "" {
 				directHTTP := &http.Client{
 					Transport: outboundlog.WrapTransport(nil, outboundLog, "colab", ""),
 					Timeout:   60 * time.Second,
 				}
-				c := colabclient.NewColabOneColabClient(tokenFn, colabclient.WithHTTPClient(directHTTP))
+				c := colabclient.NewColabOneColabClient(
+					tokenFn,
+					colabclient.WithHTTPClient(directHTTP),
+					colabclient.WithTokenRefresher(refreshFn),
+				)
 				return &wireColabClientAdapter{c: c}, nil
 			}
 			spec, err := assignproxy.ParseAssignProxy(trimmed)
@@ -445,7 +452,11 @@ func newColabOneWiredControllerWithOutboundLog(
 				"colab_assign_proxy",
 				spec.LogLabel,
 			)
-			c := colabclient.NewColabOneColabClient(tokenFn, colabclient.WithHTTPClient(httpClient))
+			c := colabclient.NewColabOneColabClient(
+				tokenFn,
+				colabclient.WithHTTPClient(httpClient),
+				colabclient.WithTokenRefresher(refreshFn),
+			)
 			return &wireColabClientAdapter{c: c, closer: tr}, nil
 		},
 		Contents: &wireContentsAdapter{c: contentsClient},
@@ -617,6 +628,17 @@ func (p *wireProviderAuthAdapter) Profile(ctx context.Context) (map[string]strin
 
 func (p *wireProviderAuthAdapter) AccessToken(ctx context.Context, name string) (string, error) {
 	creds, err := p.a.Credentials(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	if creds == nil {
+		return "", errors.New("请先完成 Google 登录")
+	}
+	return creds.Token, nil
+}
+
+func (p *wireProviderAuthAdapter) RefreshAccessToken(ctx context.Context, name, failedToken string) (string, error) {
+	creds, err := p.a.RefreshAccessToken(ctx, name, failedToken)
 	if err != nil {
 		return "", err
 	}

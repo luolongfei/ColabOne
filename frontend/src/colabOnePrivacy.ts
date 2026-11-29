@@ -379,14 +379,32 @@ function resolvePrivacyMatchSpans(
   matches: PrivacyMatchSpan[],
 ): PrivacyMatchSpan[] {
   if (!matches.length) return [];
-  // Sort by start ascending, then longest span first so wider matches (e.g.
-  // user:pass@host:port) beat narrower inner host matches.
-  matches.sort((a, b) => a.start - b.start || b.end - a.end);
+  // Sort by start ascending, then longest span first, then secret-first so wider
+  // matches (e.g. user:pass@host:port) beat narrower inner host matches and
+  // secret spans never lose their non-peekable flag to an equal-length non-secret match.
+  matches.sort(
+    (a, b) =>
+      a.start - b.start ||
+      b.end - a.end ||
+      Number(Boolean(b.secret)) - Number(Boolean(a.secret)),
+  );
   const resolved: PrivacyMatchSpan[] = [];
   let lastEnd = -1;
   for (const span of matches) {
-    if (span.start < lastEnd) continue;
-    resolved.push(span);
+    if (span.start < lastEnd) {
+      if (span.secret) {
+        for (let i = resolved.length - 1; i >= 0; i -= 1) {
+          const prev = resolved[i];
+          if (prev.end > span.start) {
+            prev.secret = true;
+          } else {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+    resolved.push({ ...span });
     lastEnd = span.end;
   }
   return resolved;

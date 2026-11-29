@@ -126,11 +126,25 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlsplit(newurl)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+        ):
+            raise ColabOneActionsError("invalid_log_redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class ColabOneActionsClient:
     def __init__(self, repo: str, token: str):
         self.base = f"https://api.github.com/repos/{repo}/"
         self.token = token
         self.opener = urllib.request.build_opener(_NoRedirectHandler)
+        self.download_opener = urllib.request.build_opener(_HTTPSOnlyRedirectHandler)
 
     def request(
         self,
@@ -228,10 +242,16 @@ class ColabOneActionsClient:
                 if status == 302:
                     url = headers.get("Location", "")
                     parsed = urllib.parse.urlsplit(url)
-                    if parsed.scheme != "https" or not parsed.hostname or parsed.username:
+                    if (
+                        parsed.scheme != "https"
+                        or not parsed.hostname
+                        or parsed.username
+                        or parsed.password
+                    ):
                         raise ColabOneActionsError("invalid_log_redirect")
-                    # Signed storage URLs must be fetched without GitHub credentials.
-                    with urllib.request.urlopen(url, timeout=30) as response:
+                    # Signed storage URLs must be fetched without GitHub credentials
+                    # and without allowing redirects to downgrade off HTTPS.
+                    with self.download_opener.open(url, timeout=30) as response:
                         while chunk := response.read(256 * 1024):
                             written += destination.write(chunk)
                         expected = response.headers.get("Content-Length")
@@ -599,10 +619,57 @@ def colabone_rerun_failed(
     return {"accepted": True, "previous_attempt": attempt, "run_id": run_id}
 
 
+def _colabone_find_release_including_drafts(
+    client: ColabOneActionsClient, tag: str
+) -> dict | None:
+    page = 1
+    while True:
+        query = urllib.parse.urlencode({"per_page": 100, "page": page})
+        status, _, raw = client.request(f"releases?{query}")
+        if status != 200:
+            raise ColabOneActionsError(
+                "unexpected_status", status=status, endpoint="releases"
+            )
+        try:
+            batch = json.loads(raw)
+        except (ValueError, UnicodeError) as error:
+            raise ColabOneActionsError(
+                "invalid_json_response",
+                endpoint="releases",
+                response=raw.decode("utf-8", errors="replace"),
+            ) from error
+        if not isinstance(batch, list) or any(
+            not isinstance(item, dict) for item in batch
+        ):
+            raise ColabOneActionsError(
+                "invalid_page_response", endpoint="releases", response=batch
+            )
+        for item in batch:
+            if item.get("tag_name") == tag:
+                return item
+        if len(batch) < 100:
+            return None
+        page += 1
+
+
 def colabone_inspect_release(client: ColabOneActionsClient, tag: str) -> dict:
     expected_assets = colabone_expected_release_assets(tag)
     endpoint = f"releases/tags/{urllib.parse.quote(tag, safe='')}"
-    release = client.json(endpoint)
+    try:
+        release = client.json(endpoint)
+    except ColabOneActionsError as error:
+        if (
+            error.details.get("code") == "http_error"
+            and error.details.get("status") == 404
+        ):
+            # GitHub's /releases/tags/{tag} returns 404 for draft releases;
+            # fall back to listing releases so draft releases are surfaced accurately.
+            draft_match = _colabone_find_release_including_drafts(client, tag)
+            if draft_match is None:
+                raise
+            release = draft_match
+        else:
+            raise
     assets_raw = release.get("assets")
     if (
         release.get("tag_name") != tag

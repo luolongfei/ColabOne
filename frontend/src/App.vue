@@ -73,6 +73,7 @@ import {
   PhCaretRight,
   PhCaretUp,
   PhCheck,
+  PhCheckCircle,
   PhClock,
   PhCloud,
   PhCloudArrowDown,
@@ -85,6 +86,7 @@ import {
   PhGearSix,
   PhGlobe,
   PhHardDrives,
+  PhImage,
   PhKey,
   PhMoon,
   PhPackage,
@@ -138,6 +140,12 @@ import {
   COLABONE_WEB_VISIBLE_POLL_MS,
   createColabOneVisibilityPoller,
 } from "./colabOnePoller";
+import { groupColabOneOutputs } from "./colabOneOutputGallery";
+import {
+  createColabOneCompletionBannerTracker,
+  formatColabOneCompletionClockTime,
+  type ColabOneCompletedWorkflowRecord,
+} from "./colabOneWorkflowCompletionBanner";
 import {
   COLABONE_IDLE_RELEASE_OPTIONS,
   COLABONE_RELEASE_SELECT_CU_LIMIT,
@@ -508,6 +516,8 @@ let unsubUpdateState: (() => void) | null = null;
 let unsubUpdateOpen: (() => void) | null = null;
 let unsubNavigate: (() => void) | null = null;
 const pendingOpenComfyOutputs = ref(false);
+const pendingOpenComfyOutputTarget =
+  ref<ColabOneCompletedWorkflowRecord | null>(null);
 let updateProgressPollTimer: ReturnType<typeof setInterval> | null = null;
 let updatePollInFlight = false;
 let lastUpdatePushAt = 0;
@@ -1017,6 +1027,7 @@ watch(page, (next) => {
   if (next !== "comfyui") {
     resetComfyDrawerState();
     pendingOpenComfyOutputs.value = false;
+    pendingOpenComfyOutputTarget.value = null;
   }
   if (next !== "settings") settingsSaveFloating.value = false;
 });
@@ -1166,7 +1177,9 @@ const activeApiSpeed = computed(() =>
 );
 
 const instanceCount = computed(
-  () => state.value.account.assignments ?? (state.value.runtime.id ? 1 : 0),
+  () =>
+    state.value.account.assignments ??
+    (state.value.runtime.id && state.value.runtime.state !== "stopped" ? 1 : 0),
 );
 const billing = computed(() => (state.value.account.rate ?? 0) > 0);
 const accountStale = computed(
@@ -1193,6 +1206,100 @@ const dockTask = computed(() =>
       t.kind !== "public_compact",
   ),
 );
+
+const completionBannerTracker = createColabOneCompletionBannerTracker();
+const completedDockRecord = ref<ColabOneCompletedWorkflowRecord | null>(null);
+const completedDockGroupedOutputs = computed(() =>
+  groupColabOneOutputs(state.value.comfy_outputs || []),
+);
+const completedDockScope = computed(() => {
+  const email = String(state.value.account?.email || "")
+    .trim()
+    .toLowerCase();
+  return email ? `acct:${email}` : "acct:local";
+});
+
+watch(
+  () =>
+    [
+      snapshotLoaded.value,
+      completedDockScope.value,
+      String(state.value.runtime.id || "").trim(),
+      state.value.runtime.state,
+      state.value.runtime.tasks,
+      completedDockGroupedOutputs.value,
+      state.value.workflows,
+    ] as const,
+  ([loaded, scope, runtimeId, runtimeState, tasks, groupedOutputs, workflows]) => {
+    completedDockRecord.value = completionBannerTracker.sync({
+      loaded,
+      scope,
+      runtimeId,
+      runtimeState,
+      tasks,
+      groupedOutputs,
+      workflows: workflows || [],
+      defaultWorkflowName: t("comfy.defaultWorkflowName"),
+      nowSec: clockNow.value / 1000,
+    });
+  },
+  { immediate: true },
+);
+
+const latestCompletedDockBanner = computed(() => {
+  const record = completedDockRecord.value;
+  if (!record) return null;
+  const scope = completedDockScope.value;
+  const scopedKey = `${scope}::${record.key}`;
+  const timeText = formatColabOneCompletionClockTime(
+    record.completedAt,
+    clockNow.value,
+  );
+  if (!timeText) return null;
+  const workflowLabel = record.workflowName
+    ? tb(record.workflowName)
+    : t("comfy.defaultWorkflowName");
+  return {
+    ...record,
+    scope,
+    scopedKey,
+    timeText,
+    workflowLabel,
+    summaryText: t("comfy.latestCompletedText", {
+      time: timeText,
+      name: workflowLabel,
+    }),
+    countText:
+      record.outputCount > 1
+        ? t("comfy.latestCompletedCount", { count: record.outputCount })
+        : "",
+  };
+});
+
+function dismissLatestCompletedDockBanner() {
+  const banner = latestCompletedDockBanner.value;
+  if (!banner) return;
+  completionBannerTracker.dismiss(banner.scope, banner.scopedKey);
+  completedDockRecord.value = null;
+}
+
+function openLatestCompletedDockOutput() {
+  const banner = latestCompletedDockBanner.value;
+  if (!banner) return;
+  const target: ColabOneCompletedWorkflowRecord = {
+    key: banner.key,
+    taskId: banner.taskId,
+    groupId: banner.groupId,
+    workflowId: banner.workflowId,
+    workflowName: banner.workflowName,
+    completedAt: banner.completedAt,
+    outputCount: banner.outputCount,
+  };
+  dismissLatestCompletedDockBanner();
+  modelsDrawerOpen.value = false;
+  pendingOpenComfyOutputTarget.value = target;
+  selectPage("comfyui");
+}
 
 const runtimeBadgeStatus = computed<"success" | "processing" | "default">(
   () => {
@@ -3312,7 +3419,7 @@ async function save() {
     download_threads: form.value.download_threads,
     assign_max_attempts: form.value.assign_max_attempts,
   };
-  if (form.value.hf_token.trim()) {
+  if (capabilities.value.can_reveal_host_secrets && form.value.hf_token.trim()) {
     payload.hf_token = form.value.hf_token.trim();
   }
   const pendingFields: SyncedSettingKey[] = [
@@ -3443,7 +3550,7 @@ const effectiveMonitor = computed(() =>
 );
 
 async function selectMonitorInstance(endpoint: string) {
-  if (!endpoint || endpoint === effectiveMonitor.value.endpoint) return;
+  if (monitorBusy.value || !endpoint || endpoint === effectiveMonitor.value.endpoint) return;
   monitorBusy.value = true;
   monitorSwitching.value = true;
   try {
@@ -3459,6 +3566,7 @@ async function selectMonitorInstance(endpoint: string) {
 }
 
 async function toggleMonitorPause(paused: boolean) {
+  if (monitorBusy.value) return;
   monitorBusy.value = true;
   try {
     await colabOneCommand("monitor.pause", { paused });
@@ -3472,6 +3580,7 @@ async function toggleMonitorPause(paused: boolean) {
 }
 
 async function retryMonitor() {
+  if (monitorBusy.value) return;
   monitorBusy.value = true;
   monitorSwitching.value = true;
   try {
@@ -4004,7 +4113,17 @@ async function handleCheckForUpdate(openModalOnResult = false) {
   }
 }
 
+const updateActionBusy = ref(false);
+
 async function handleStartUpdateInstall() {
+  if (
+    checkingUpdate.value ||
+    updateActionBusy.value ||
+    startingRollback.value
+  ) {
+    return;
+  }
+  updateActionBusy.value = true;
   try {
     const next = await colabOneStartUpdateInstall();
     applyUpdateState(next);
@@ -4017,6 +4136,8 @@ async function handleStartUpdateInstall() {
       // Ignore secondary state refresh error.
     }
     showError(e);
+  } finally {
+    updateActionBusy.value = false;
   }
 }
 
@@ -4045,7 +4166,14 @@ async function handleLoadRollbackVersions(forceRefresh = false) {
 
 async function handleStartUpdateRollback(version: string) {
   const targetVersion = normalizeColabOneUpdateVersion(version);
-  if (!targetVersion || startingRollback.value) return;
+  if (
+    !targetVersion ||
+    checkingUpdate.value ||
+    updateActionBusy.value ||
+    startingRollback.value
+  ) {
+    return;
+  }
   startingRollback.value = true;
   try {
     const next = await colabOneStartUpdateRollback(targetVersion);
@@ -4065,20 +4193,34 @@ async function handleStartUpdateRollback(version: string) {
 }
 
 async function handleCancelUpdateInstall() {
+  if (updateActionBusy.value || startingRollback.value) return;
+  updateActionBusy.value = true;
   try {
     const next = await colabOneCancelUpdateInstall();
     applyUpdateState(next);
   } catch (e) {
     showError(e);
+  } finally {
+    updateActionBusy.value = false;
   }
 }
 
 async function handleRelaunchForUpdate() {
-  if (state.value.operation) return;
+  if (
+    state.value.operation ||
+    checkingUpdate.value ||
+    updateActionBusy.value ||
+    startingRollback.value
+  ) {
+    return;
+  }
+  updateActionBusy.value = true;
   try {
     await colabOneRelaunchForUpdate();
   } catch (e) {
     showError(e);
+  } finally {
+    updateActionBusy.value = false;
   }
 }
 
@@ -4086,7 +4228,15 @@ async function handleSkipUpdateVersion(version?: string) {
   const targetVersion = String(
     version || updateState.value.available_version || "",
   ).trim();
-  if (!targetVersion) return;
+  if (
+    !targetVersion ||
+    checkingUpdate.value ||
+    updateActionBusy.value ||
+    startingRollback.value
+  ) {
+    return;
+  }
+  updateActionBusy.value = true;
   try {
     const next = await colabOneSkipUpdateVersion(targetVersion);
     applyUpdateState(next);
@@ -4098,6 +4248,8 @@ async function handleSkipUpdateVersion(version?: string) {
     );
   } catch (e) {
     showError(e);
+  } finally {
+    updateActionBusy.value = false;
   }
 }
 
@@ -5585,6 +5737,7 @@ onUnmounted(() => {
                 :rollback-loaded="rollbackVersionsLoaded"
                 :rollback-error="rollbackVersionsError"
                 :starting-rollback="startingRollback"
+                :action-busy="updateActionBusy"
                 :has-active-runtime="
                   state.runtime.state === 'ready' ||
                   state.runtime.state === 'starting'
@@ -7193,6 +7346,7 @@ onUnmounted(() => {
               :output-share-last-created="outputShareLastCreated"
               :copy-text="handleOutputShareCopyText"
               :open-outputs-request="pendingOpenComfyOutputs"
+              :open-output-target="pendingOpenComfyOutputTarget"
               @device="openDevice"
               @settings="selectPage('settings')"
               @upgrade="requestRuntimeUpgrade"
@@ -7209,6 +7363,7 @@ onUnmounted(() => {
               @clear-output-share-created="outputShareLastCreated = null"
               @enable-web-console="handleWorkflowShareEnableWebConsole"
               @consume-open-outputs="pendingOpenComfyOutputs = false"
+              @consume-open-output-target="pendingOpenComfyOutputTarget = null"
             />
           </main>
 
@@ -7646,7 +7801,7 @@ onUnmounted(() => {
                               id="settings-hf-token"
                               v-model:value="form.hf_token"
                               :has-saved="!!state.setup.hf"
-                              :disabled="busy"
+                              :disabled="busy || !capabilities.can_reveal_host_secrets"
                               autocomplete="new-password"
                               :aria-label="t('settings.hfCardTitle')"
                               :placeholder="t('settings.hfEmptyPlaceholder')"
@@ -7663,6 +7818,7 @@ onUnmounted(() => {
                             <AButton
                               type="primary"
                               :disabled="
+                                !capabilities.can_reveal_host_secrets ||
                                 !form.hf_token.trim() ||
                                 busy ||
                                 savingAssignMaxAttemptsRef
@@ -8078,7 +8234,8 @@ onUnmounted(() => {
                               busy ||
                               assignProxyMutating ||
                               testingAssignProxy ||
-                              !!state.operation
+                              !!state.operation ||
+                              !capabilities.can_reveal_host_secrets
                             "
                             autocomplete="new-password"
                             :aria-label="t('settings.assignProxyTitle')"
@@ -8095,6 +8252,7 @@ onUnmounted(() => {
                             type="primary"
                             :loading="savingAssignProxy"
                             :disabled="
+                              !capabilities.can_reveal_host_secrets ||
                               !form.assign_proxy.trim() ||
                               busy ||
                               assignProxyMutating ||
@@ -8134,7 +8292,7 @@ onUnmounted(() => {
                             </span>
                           </ColabOneTooltip>
                           <AButton
-                            v-if="hasSavedAssignProxy"
+                            v-if="hasSavedAssignProxy && capabilities.can_reveal_host_secrets"
                             size="small"
                             type="link"
                             danger
@@ -8972,6 +9130,64 @@ onUnmounted(() => {
                   @click="act('task.cancel', { id: dockTask.id })"
                 >
                   {{ t("common.cancel") }}
+                </AButton>
+              </div>
+            </div>
+          </ACard>
+        </div>
+
+        <!-- Pinned Latest Completed Workflow Entry Banner (replaces bottom progress dock on completion) -->
+        <div
+          v-else-if="latestCompletedDockBanner"
+          class="co-task-dock co-task-dock-completed"
+          role="status"
+          aria-live="polite"
+          data-testid="comfy-latest-completed-banner"
+        >
+          <ACard
+            size="small"
+            class="co-task-card co-task-completed-card"
+          >
+            <div class="co-task-completed-row">
+              <div class="co-task-completed-main">
+                <span class="co-task-completed-icon" aria-hidden="true">
+                  <PhCheckCircle :size="18" weight="duotone" />
+                </span>
+                <span
+                  class="co-task-completed-text"
+                  data-testid="comfy-latest-completed-text"
+                >
+                  {{ latestCompletedDockBanner.summaryText }}
+                </span>
+                <ATag
+                  v-if="latestCompletedDockBanner.countText"
+                  color="success"
+                  :bordered="false"
+                  class="co-task-completed-count"
+                  data-testid="comfy-latest-completed-count"
+                >
+                  {{ latestCompletedDockBanner.countText }}
+                </ATag>
+              </div>
+              <div class="co-task-completed-actions">
+                <AButton
+                  type="primary"
+                  size="small"
+                  class="co-task-completed-view-btn"
+                  data-testid="comfy-latest-completed-view-btn"
+                  @click="openLatestCompletedDockOutput"
+                >
+                  <template #icon><PhImage :size="14" /></template>
+                  {{ t("comfy.latestCompletedViewBtn") }}
+                </AButton>
+                <AButton
+                  size="small"
+                  class="co-task-completed-dismiss-btn"
+                  :aria-label="t('comfy.latestCompletedDismissAria')"
+                  data-testid="comfy-latest-completed-dismiss-btn"
+                  @click="dismissLatestCompletedDockBanner"
+                >
+                  {{ t("comfy.latestCompletedDismissBtn") }}
                 </AButton>
               </div>
             </div>
@@ -11551,6 +11767,68 @@ onUnmounted(() => {
   background: var(--co-subtle);
 }
 
+.co-task-completed-card {
+  border-color: color-mix(
+    in srgb,
+    var(--co-success) 38%,
+    var(--co-border)
+  );
+  background: color-mix(in srgb, var(--co-success) 7%, var(--co-subtle));
+}
+
+.co-task-completed-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.co-task-completed-main {
+  display: flex;
+  align-items: center;
+  flex: 1 1 260px;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.co-task-completed-main :deep(.ant-tag) {
+  margin-inline-end: 0;
+}
+
+.co-task-completed-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--co-success);
+  flex-shrink: 0;
+}
+
+.co-task-completed-text {
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--co-text);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.co-task-completed-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.co-task-completed-view-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 500;
+}
+
 .co-task-card.is-collapsed {
   overflow: hidden;
   border-radius: 10px;
@@ -12577,6 +12855,16 @@ onUnmounted(() => {
     width: 100%;
     justify-content: space-between;
     padding-top: 2px;
+  }
+
+  .co-task-completed-row {
+    gap: 8px;
+  }
+
+  .co-task-completed-actions {
+    width: 100%;
+    justify-content: flex-end;
+    margin-left: 0;
   }
 
   .co-task-collapse-btn {

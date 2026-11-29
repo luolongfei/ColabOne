@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"github.com/luolongfei/ColabOne/console/internal/fsutil"
 	"golang.org/x/sys/windows"
 )
 
@@ -38,6 +39,52 @@ func (b *ColabOneFileSecretBackend) dpapiEntropy() []byte {
 	return []byte("colabone-vault:dpapi:v2:" + b.serviceName())
 }
 
+func (b *ColabOneFileSecretBackend) v2MarkerPath() string {
+	return filepath.Join(filepath.Dir(b.path), "vault.v2")
+}
+
+func (b *ColabOneFileSecretBackend) ensureV2MarkerLocked() error {
+	markerPath := b.v2MarkerPath()
+	if info, err := os.Lstat(markerPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("colabone vault: %s must be a regular file", markerPath)
+		}
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	sealed, err := colabOneDPAPIProtect([]byte("colabone-vault-v2"), b.dpapiEntropy(), "ColabOne Vault Version Marker")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(markerPath)
+	tmp, err := colabOneCreateSecureVaultTempFile(dir, ".vault-v2-")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanupTmp := func() { _ = os.Remove(tmpName) }
+	if _, err := tmp.Write(sealed); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanupTmp()
+		return err
+	}
+	if err := fsutil.RenameReplace(tmpName, markerPath); err != nil {
+		cleanupTmp()
+		return err
+	}
+	return nil
+}
+
 func (b *ColabOneFileSecretBackend) prepareV2SaveKeyLocked() (kek []byte, keyWrap string, wrappedKeyB64 string, err error) {
 	kek = make([]byte, colabOneVaultKEKLen)
 	if _, err := rand.Read(kek); err != nil {
@@ -46,6 +93,10 @@ func (b *ColabOneFileSecretBackend) prepareV2SaveKeyLocked() (kek []byte, keyWra
 	}
 	wrapped, err := colabOneDPAPIProtect(kek, b.dpapiEntropy(), "ColabOne Local Credential Vault")
 	if err != nil {
+		clear(kek)
+		return nil, "", "", err
+	}
+	if err := b.ensureV2MarkerLocked(); err != nil {
 		clear(kek)
 		return nil, "", "", err
 	}
@@ -71,7 +122,13 @@ func (b *ColabOneFileSecretBackend) unwrapV2KeyLocked(keyWrap, wrappedKeyB64 str
 		clear(kek)
 		return nil, fmt.Errorf("%w: invalid unwrapped KEK length %d", ErrCorruptVault, len(kek))
 	}
+	_ = b.ensureV2MarkerLocked()
 	return kek, nil
+}
+
+func (b *ColabOneFileSecretBackend) hasV2KeyMaterialLocked() bool {
+	_, err := os.Lstat(b.v2MarkerPath())
+	return err == nil
 }
 
 func (b *ColabOneFileSecretBackend) quarantineCorruptKeyLocked() error {

@@ -568,22 +568,35 @@ func WithQuotaNegativeCacheTTL(d time.Duration) Option {
 	}
 }
 
+type tokenRefreshFlight struct {
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	resetGen uint64
+	credGen  uint64
+	creds    *ColabOneCredentials
+	err      error
+}
+
 // ColabOneAuth manages Google OAuth credentials, token refresh, profile
 // resolution, loopback/manual PKCE login flows, GCP Drive quota-project
 // provisioning, and rclone config generation.
 type ColabOneAuth struct {
 	vault VaultStore
 
-	// Lock ordering: loopbackSem / quotaProbeSem -> mu -> quotaMu -> leaf locks (localeMu, loginEvt.mu, vault).
+	// Lock ordering: loopbackSem / quotaProbeSem -> finishMu -> mu -> quotaMu -> leaf locks (localeMu, loginEvt.mu, vault).
 	loopbackSem       chan struct{}
 	quotaProbeSem     chan struct{}
 	quotaProbeSemOnce sync.Once
+	finishMu          sync.Mutex
 	mu                sync.Mutex
 	quotaMu           sync.Mutex
 	localeMu          sync.RWMutex
 
 	flow           *oauthFlow
 	authResetGen   uint64
+	credGen        uint64
+	refreshFlights map[string]*tokenRefreshFlight
 	loginEvt       *colabOneEvent
 	loopbackActive atomic.Bool
 	locale         string
@@ -610,9 +623,10 @@ type ColabOneAuth struct {
 func NewColabOneAuth(vault VaultStore, opts ...Option) *ColabOneAuth {
 	a := &ColabOneAuth{
 		vault:         vault,
-		loopbackSem:   make(chan struct{}, 1),
-		quotaProbeSem: make(chan struct{}, 1),
-		loginEvt:      newColabOneEvent(),
+		loopbackSem:    make(chan struct{}, 1),
+		quotaProbeSem:  make(chan struct{}, 1),
+		refreshFlights: make(map[string]*tokenRefreshFlight),
+		loginEvt:       newColabOneEvent(),
 		locale:      defaultLocale,
 		httpClient: &http.Client{
 			Timeout: 20 * time.Second,
@@ -881,36 +895,159 @@ func (a *ColabOneAuth) FetchProfile(ctx context.Context, accessToken string) (ma
 }
 
 // Credentials loads and validates the saved OAuth credentials under name,
-// serializing concurrent refreshes so a stale request cannot overwrite a newer
-// login and preserving saved tokens on transient network/5xx errors.
+// coalescing concurrent refreshes without holding a.mu across network I/O so
+// callers honor context cancellation and stale requests cannot overwrite a
+// newer login.
 func (a *ColabOneAuth) Credentials(ctx context.Context, name string) (*ColabOneCredentials, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	return a.getCredentials(ctx, name, "", false)
+}
 
-	var creds ColabOneCredentials
-	ok, err := a.vaultGetJSON(name, &creds)
-	if err != nil {
-		return nil, err
-	}
-	if !ok || (creds.Token == "" && creds.RefreshToken == "" && creds.ClientID == "") {
-		return nil, ErrNotSignedIn
+// RefreshAccessToken forces a serialized compare-and-refresh of the saved OAuth
+// credentials under name after a server rejects failedToken with HTTP 401.
+// If another goroutine has already rotated the token away from failedToken, the
+// fresh cached credentials are returned immediately without a duplicate refresh.
+func (a *ColabOneAuth) RefreshAccessToken(ctx context.Context, name, failedToken string) (*ColabOneCredentials, error) {
+	return a.getCredentials(ctx, name, strings.TrimSpace(failedToken), true)
+}
+
+func (a *ColabOneAuth) getCredentials(
+	ctx context.Context,
+	name string,
+	failedToken string,
+	forceRefresh bool,
+) (*ColabOneCredentials, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
-	if creds.ValidAt(a.now()) {
-		return creds.Clone(), nil
-	}
+	retriedSameToken := false
+	for {
+		a.mu.Lock()
+		var creds ColabOneCredentials
+		ok, err := a.vaultGetJSON(name, &creds)
+		if err != nil {
+			a.mu.Unlock()
+			return nil, err
+		}
+		if !ok || (creds.Token == "" && creds.RefreshToken == "" && creds.ClientID == "") {
+			a.mu.Unlock()
+			return nil, ErrNotSignedIn
+		}
 
-	if creds.RefreshToken == "" {
-		return nil, ErrRefreshTokenMissing
-	}
+		alreadyRotated := forceRefresh && failedToken != "" && strings.TrimSpace(creds.Token) != "" && strings.TrimSpace(creds.Token) != failedToken
+		if (!forceRefresh || alreadyRotated) && creds.ValidAt(a.now()) {
+			out := creds.Clone()
+			a.mu.Unlock()
+			return out, nil
+		}
 
-	if err := a.refreshCredentialsLocked(ctx, &creds); err != nil {
-		return nil, err
+		if creds.RefreshToken == "" {
+			a.mu.Unlock()
+			return nil, ErrRefreshTokenMissing
+		}
+
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			a.mu.Unlock()
+			return nil, ctxErr
+		}
+
+		if a.refreshFlights == nil {
+			a.refreshFlights = make(map[string]*tokenRefreshFlight)
+		}
+		flight, exists := a.refreshFlights[name]
+		if exists && (flight.resetGen != a.authResetGen || flight.credGen != a.credGen) {
+			delete(a.refreshFlights, name)
+			exists = false
+		}
+		if exists {
+			flight.waiters++
+			a.mu.Unlock()
+		} else {
+			refreshCtx, refreshCancel := context.WithTimeout(context.Background(), 20*time.Second)
+			startGen := a.authResetGen
+			startCredGen := a.credGen
+			credsCopy := creds.Clone()
+			flight = &tokenRefreshFlight{
+				done:     make(chan struct{}),
+				cancel:   refreshCancel,
+				waiters:  1,
+				resetGen: startGen,
+				credGen:  startCredGen,
+			}
+			a.refreshFlights[name] = flight
+			a.mu.Unlock()
+
+			go func() {
+				defer refreshCancel()
+				refErr := a.refreshCredentialsLocked(refreshCtx, credsCopy)
+				a.mu.Lock()
+				if a.refreshFlights[name] == flight {
+					delete(a.refreshFlights, name)
+				}
+				if refErr == nil {
+					if a.authResetGen == startGen && a.credGen == startCredGen {
+						if setErr := a.vaultSet(name, credsCopy); setErr != nil {
+							refErr = setErr
+						} else {
+							flight.creds = credsCopy.Clone()
+						}
+					} else {
+						refErr = ErrAuthExpired
+					}
+				}
+				flight.err = refErr
+				a.mu.Unlock()
+				close(flight.done)
+			}()
+		}
+
+		select {
+		case <-flight.done:
+			a.mu.Lock()
+			if flight.waiters > 0 {
+				flight.waiters--
+			}
+			currentGen := a.authResetGen
+			currentCredGen := a.credGen
+			a.mu.Unlock()
+			if flight.resetGen != currentGen || flight.credGen != currentCredGen {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				continue
+			}
+			if flight.err != nil {
+				if errors.Is(flight.err, context.Canceled) && ctx.Err() == nil {
+					// Previous waiter set cancelled the shared flight right as we joined; retry once.
+					continue
+				}
+				return nil, flight.err
+			}
+			if exists && !retriedSameToken && forceRefresh && failedToken != "" && flight.creds != nil && strings.TrimSpace(flight.creds.Token) == failedToken {
+				// Coalesced onto an earlier refresh that returned the rejected token; force one fresh pass.
+				retriedSameToken = true
+				continue
+			}
+			if flight.creds == nil {
+				return nil, ErrAuthExpired
+			}
+			return flight.creds.Clone(), nil
+		case <-ctx.Done():
+			var cancelFlight context.CancelFunc
+			a.mu.Lock()
+			if flight.waiters > 0 {
+				flight.waiters--
+			}
+			if flight.waiters == 0 {
+				cancelFlight = flight.cancel
+			}
+			a.mu.Unlock()
+			if cancelFlight != nil {
+				cancelFlight()
+			}
+			return nil, ctx.Err()
+		}
 	}
-	if err := a.vaultSet(name, &creds); err != nil {
-		return nil, err
-	}
-	return creds.Clone(), nil
 }
 
 func validateGoogleTokenURI(raw string) (string, error) {
@@ -1068,11 +1205,27 @@ func (a *ColabOneAuth) InvalidateDriveQuotaProject() {
 	a.quotaProbeCache = nil
 }
 
+func (a *ColabOneAuth) detachRefreshFlightsLocked() []context.CancelFunc {
+	if len(a.refreshFlights) == 0 {
+		return nil
+	}
+	cancels := make([]context.CancelFunc, 0, len(a.refreshFlights))
+	for k, f := range a.refreshFlights {
+		if f != nil && f.cancel != nil {
+			cancels = append(cancels, f.cancel)
+		}
+		delete(a.refreshFlights, k)
+	}
+	return cancels
+}
+
 // ResetAccountState clears in-memory OAuth login flows and Drive quota probe caches
 // after vault credentials have been replaced externally (such as by migration import).
 func (a *ColabOneAuth) ResetAccountState() {
 	a.mu.Lock()
 	a.authResetGen++
+	a.credGen++
+	cancels := a.detachRefreshFlightsLocked()
 	a.flow = nil
 	a.loginEvt.Clear()
 	a.quotaMu.Lock()
@@ -1080,6 +1233,9 @@ func (a *ColabOneAuth) ResetAccountState() {
 	a.quotaProbeCache = nil
 	a.quotaMu.Unlock()
 	a.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 }
 
 func (a *ColabOneAuth) isFlowReset(f *oauthFlow) bool {
@@ -2027,14 +2183,19 @@ func (a *ColabOneAuth) ColabFinish(ctx context.Context, code string) (map[string
 }
 
 func (a *ColabOneAuth) colabFinishWithFlow(ctx context.Context, code string, explicitFlow *oauthFlow) (map[string]any, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	// Serialize competing manual vs loopback finishes via finishMu without
+	// holding a.mu across network I/O so Credentials/ResetAccountState never stall.
+	a.finishMu.Lock()
+	defer a.finishMu.Unlock()
 
+	a.mu.Lock()
 	if explicitFlow != nil && explicitFlow.resetGen != a.authResetGen {
+		a.mu.Unlock()
 		return nil, ErrAuthCodeInvalid
 	}
 
 	if explicitFlow != nil && (a.loginEvt.IsSet() || isClosed(explicitFlow.doneCh)) {
+		a.mu.Unlock()
 		return map[string]any{"ok": true}, nil
 	}
 
@@ -2043,20 +2204,28 @@ func (a *ColabOneAuth) colabFinishWithFlow(ctx context.Context, code string, exp
 		targetFlow = a.flow
 	}
 	if targetFlow == nil {
+		a.mu.Unlock()
 		return nil, ErrLoginNotStarted
 	}
 	if targetFlow.resetGen != a.authResetGen {
+		a.mu.Unlock()
 		return nil, ErrAuthCodeInvalid
 	}
 	if a.hasActiveSessions() {
+		a.mu.Unlock()
 		return nil, ErrActiveSessionsExist
 	}
 
 	parsed, err := ParseAuthorizationReply(code)
 	if err != nil {
+		a.mu.Unlock()
 		return nil, err
 	}
+	startGen := a.authResetGen
+	a.mu.Unlock()
 
+	// Perform blocking OAuth code exchange and profile fetch outside a.mu so
+	// concurrent callers (Credentials, KeepAlive, ResetAccountState) never stall.
 	creds, err := a.exchangeAuthorizationCode(ctx, targetFlow, parsed)
 	if err != nil {
 		return nil, ErrAuthCodeInvalid
@@ -2065,6 +2234,25 @@ func (a *ColabOneAuth) colabFinishWithFlow(ctx context.Context, code string, exp
 	profile, err := a.FetchProfile(ctx, creds.Token)
 	if err != nil {
 		return nil, ErrProfileFetchFailed
+	}
+
+	var staleRefreshCancels []context.CancelFunc
+	a.mu.Lock()
+	defer func() {
+		a.mu.Unlock()
+		for _, cancel := range staleRefreshCancels {
+			cancel()
+		}
+	}()
+
+	if targetFlow.resetGen != a.authResetGen || startGen != a.authResetGen {
+		return nil, ErrAuthCodeInvalid
+	}
+	if explicitFlow != nil && (a.loginEvt.IsSet() || isClosed(explicitFlow.doneCh)) {
+		return map[string]any{"ok": true}, nil
+	}
+	if a.hasActiveSessions() {
+		return nil, ErrActiveSessionsExist
 	}
 
 	a.quotaMu.Lock()
@@ -2083,6 +2271,11 @@ func (a *ColabOneAuth) colabFinishWithFlow(ctx context.Context, code string, exp
 		return nil, err
 	}
 	a.quotaMu.Unlock()
+	// Invalidate any in-flight OAuth token refresh for the previous account/tokens
+	// without bumping authResetGen (so manual ColabFinish completing an active
+	// loopback ColabLogin never falsely trips isFlowReset).
+	a.credGen++
+	staleRefreshCancels = a.detachRefreshFlightsLocked()
 	if explicitFlow == nil || a.flow == targetFlow {
 		a.flow = nil
 	}

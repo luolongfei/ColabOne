@@ -818,7 +818,7 @@ onUnmounted(() => {
                       class="co-gal-collage-tile"
                     >
                       <div
-                        v-if="tile.available === false"
+                        v-if="tile.available === false || Boolean(probedErrorIds[tile.id])"
                         class="co-gal-tile-placeholder"
                       >
                         <PhWifiSlash :size="20" weight="duotone" />

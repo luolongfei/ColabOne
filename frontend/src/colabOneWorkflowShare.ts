@@ -347,14 +347,18 @@ async function extractShareResponseError(
 
 function sanitizeDownloadFilename(raw: string): string {
   const cleaned = raw
-    .replace(/[\x00-\x1f\x7f]/g, "")
+    .replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
     .trim()
-    .replace(/^["']|["']$/g, "")
+    .replace(/^["']+|["']+$/g, "")
     .trim()
     .split(/[\\/]/)
     .pop()
-    ?.trim();
-  return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : "";
+    ?.replace(/^["']+|["']+$/g, "")
+    .trim();
+  if (!cleaned || /^\.+$/.test(cleaned) || cleaned.startsWith(".")) {
+    return "";
+  }
+  return cleaned;
 }
 
 function parseContentDispositionFilename(header: string | null): string {
@@ -449,10 +453,48 @@ export async function colabOneWorkflowShareSnapshotRaw(): Promise<string> {
     notifyColabOneShareAuthRequired();
     throw new Error("Unauthorized");
   }
-  if (res.status === 304 && sentRaw) {
-    if (reqAuthEpoch === shareAuthEpoch) {
-      colabOneWorkflowShareSessionExpired.value = false;
+  if (res.status === 304) {
+    if (reqAuthEpoch !== shareAuthEpoch) {
+      throw new Error("Unauthorized");
     }
+    if (!sentRaw || epoch !== shareSnapshotEpoch) {
+      // Cache was explicitly invalidated (e.g. session change or reset) while this
+      // conditional GET was in flight; perform a fresh unconditional fetch.
+      const freshEpoch = shareSnapshotEpoch;
+      const freshAuthEpoch = shareAuthEpoch;
+      const freshSeq = ++shareSnapshotReqSeq;
+      const freshRes = await fetch("/api/share/snapshot", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: {
+          [COLABONE_SHARE_CLIENT_HEADER]: COLABONE_SHARE_CLIENT_VALUE,
+        },
+      });
+      if (freshRes.status === 401) {
+        notifyColabOneShareAuthRequired();
+        throw new Error("Unauthorized");
+      }
+      if (!freshRes.ok) {
+        throw new Error(await extractShareResponseError(freshRes));
+      }
+      const freshRaw = await freshRes.text();
+      if (freshAuthEpoch !== shareAuthEpoch) {
+        throw new Error("Unauthorized");
+      }
+      const freshETag = (freshRes.headers.get("ETag") || "").trim();
+      if (freshEpoch === shareSnapshotEpoch && freshSeq > shareSnapshotAppliedSeq) {
+        shareSnapshotAppliedSeq = freshSeq;
+        cachedShareSnapshotRaw = freshRaw;
+        cachedShareSnapshotETag = freshETag;
+      }
+      colabOneWorkflowShareSessionExpired.value = false;
+      return freshRaw;
+    }
+    if (reqSeq > shareSnapshotAppliedSeq) {
+      shareSnapshotAppliedSeq = reqSeq;
+    }
+    colabOneWorkflowShareSessionExpired.value = false;
     return sentRaw;
   }
   if (!res.ok) {

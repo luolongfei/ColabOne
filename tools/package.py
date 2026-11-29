@@ -68,11 +68,13 @@ def audit(root):
                 "token.json",
                 "credentials.json",
                 "vault.enc",
+                "vault.key",
+                "vault.v2",
                 ".cloudflared-token",
                 ".env",
             }
-            or path.name.startswith("vault.enc.")
-            or path.suffix in (".gguf", ".colabone")
+            or path.name.startswith(("vault.enc.", ".env."))
+            or path.suffix.lower() in (".gguf", ".colabone", ".key", ".pem", ".log", ".sqlite", ".db")
         ):
             raise RuntimeError("Private state found in package: " + path.name)
         if path.name.startswith("update-") and path.suffix == ".json":
@@ -171,7 +173,7 @@ def main(argv: list[str] | None = None):
     out.mkdir(parents=True, exist_ok=True)
     stage_root = install.ROOT / "work/package-stage"
     if stage_root.exists():
-        shutil.rmtree(stage_root)
+        install._rmtree_best_effort(stage_root)
     goos = install._host_goos()
     goarch = install._host_goarch()
     build_installer = goos in ("windows", "darwin")

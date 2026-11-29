@@ -627,6 +627,16 @@ func (c *ColabOneController) fetchRuntimeOutputChunks(
 	start, end int64,
 	onChunk func(chunk []byte, actualSize int64, firstMeta map[string]any) error,
 ) (int64, map[string]any, error) {
+	return c.fetchRuntimeOutputChunksFromEndpoint(ctx, "", cleanID, start, end, onChunk)
+}
+
+func (c *ColabOneController) fetchRuntimeOutputChunksFromEndpoint(
+	ctx context.Context,
+	endpoint string,
+	cleanID string,
+	start, end int64,
+	onChunk func(chunk []byte, actualSize int64, firstMeta map[string]any) error,
+) (int64, map[string]any, error) {
 	reqCtx, cancelReq := c.withRootContext(ctx)
 	defer cancelReq()
 	if err := reqCtx.Err(); err != nil {
@@ -635,7 +645,8 @@ func (c *ColabOneController) fetchRuntimeOutputChunks(
 	if start < 0 || (end >= 0 && end < start) {
 		return 0, nil, errUnsatisfiableMediaRange
 	}
-	res, err := c.remote(reqCtx, "GET", fmt.Sprintf("comfyui/outputs/%s/asset?offset=%d", cleanID, start), nil, "", 0)
+	ep := strings.TrimSpace(endpoint)
+	res, err := c.remote(reqCtx, "GET", fmt.Sprintf("comfyui/outputs/%s/asset?offset=%d", cleanID, start), nil, ep, 0)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -786,7 +797,7 @@ func (c *ColabOneController) fetchRuntimeOutputChunks(
 						fetchErr = err
 						break
 					}
-					cRes, cErr := c.remote(workCtx, "GET", fmt.Sprintf("comfyui/outputs/%s/asset?offset=%d", cleanID, subOff), nil, "", 0)
+					cRes, cErr := c.remote(workCtx, "GET", fmt.Sprintf("comfyui/outputs/%s/asset?offset=%d", cleanID, subOff), nil, ep, 0)
 					if cErr != nil {
 						fetchErr = cErr
 						break
@@ -920,7 +931,7 @@ func (c *ColabOneController) populateOutputCacheFromRuntime(
 	_, _, maxFileBytes := c.outputCacheLimits()
 	hasher := sha256.New()
 	var written int64
-	actualSize, firstMeta, err := c.fetchRuntimeOutputChunks(ctx, meta.ID, 0, -1, func(chunk []byte, total int64, _ map[string]any) error {
+	actualSize, firstMeta, err := c.fetchRuntimeOutputChunksFromEndpoint(ctx, meta.RuntimeEndpoint, meta.ID, 0, -1, func(chunk []byte, total int64, _ map[string]any) error {
 		if total > maxFileBytes || written+int64(len(chunk)) > maxFileBytes {
 			return errOutputCacheSkipped
 		}

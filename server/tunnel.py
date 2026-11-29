@@ -114,12 +114,13 @@ def ensure_binary(root, catalog, cancel, note):
                 target.chmod(0o700)
             return True
         except OSError:
+            return False
+        finally:
             if fd >= 0:
                 try:
                     os.close(fd)
                 except OSError:
                     pass
-            return False
 
     with _CLOUDFLARED_INSTALL_LOCK:
         if _cached_cloudflared_valid():
@@ -537,6 +538,7 @@ class ColabOneTunnel:
                     proc.terminate()
                 except OSError:
                     pass
+            killed_pg = False
             if leader_alive:
                 try:
                     proc.wait(timeout=4)
@@ -544,6 +546,7 @@ class ColabOneTunnel:
                     if can_killpg:
                         try:
                             os.killpg(pid, signal.SIGKILL)
+                            killed_pg = True
                         except OSError:
                             pass
                     else:
@@ -555,11 +558,21 @@ class ColabOneTunnel:
                         proc.wait(timeout=3)
                     except subprocess.TimeoutExpired:
                         pass
-            if can_killpg and not skip_pg:
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                except OSError:
-                    pass
+            if can_killpg and not skip_pg and not killed_pg:
+                pid_recycled = False
+                if proc.poll() is not None:
+                    try:
+                        os.kill(pid, 0)
+                        pid_recycled = True
+                    except ProcessLookupError:
+                        pid_recycled = False
+                    except OSError:
+                        pid_recycled = True
+                if not pid_recycled:
+                    try:
+                        os.killpg(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
             if drain_t is not None and drain_t is not threading.current_thread():
                 try:
                     drain_t.join(timeout=1.5)

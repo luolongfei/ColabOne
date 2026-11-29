@@ -18973,6 +18973,166 @@ const PATTERN_RULES: PatternRule[] = [
       }
     },
   },
+  {
+    re: /^已释放 (\S+)，当前保持 (\S+)$/,
+    format: (m, loc) => {
+      const [, target, kept] = m;
+      switch (loc) {
+        case "en-US":
+          return `Released ${target}; keeping active instance ${kept}`;
+        case "zh-TW":
+          return `已釋放 ${target}，目前保持 ${kept}`;
+        case "zh-HK":
+          return `已釋放 ${target}，目前保持 ${kept}`;
+        case "ja-JP":
+          return `${target} を解放しました。現在は ${kept} を維持しています`;
+        case "ko-KR":
+          return `${target} 해제 완료, 현재 인스턴스 ${kept} 유지 중`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^已删除远端作品，但清理 Google 云盘工作区副本失败（已保留云盘记录）[：:]\s*(.+)$/s,
+    format: (m, loc) => {
+      const detail = translateInner(m[1]!, loc);
+      switch (loc) {
+        case "en-US":
+          return `Remote output deleted, but failed to clean up Google Drive workspace copy (Drive record kept): ${detail}`;
+        case "zh-TW":
+          return `已刪除遠端作品，但清理 Google 雲端硬碟工作區副本失敗（已保留雲端記錄）：${detail}`;
+        case "zh-HK":
+          return `已刪除遠端作品，但清理 Google 雲端硬碟工作區副本失敗（已保留雲端記錄）：${detail}`;
+        case "ja-JP":
+          return `リモート作品は削除されましたが、Google ドライブのワークスペースコピー削除に失敗しました（ドライブ記録は保持）: ${detail}`;
+        case "ko-KR":
+          return `원격 결과물은 삭제되었으나 Google 드라이브 워크스페이스 사본 정리에 실패했습니다(드라이브 기록 유지): ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^已删除远端作品，但清理 Google 云盘导出副本失败（已保留云盘记录）[：:]\s*(.+)$/s,
+    format: (m, loc) => {
+      const detail = translateInner(m[1]!, loc);
+      switch (loc) {
+        case "en-US":
+          return `Remote output deleted, but failed to clean up Google Drive exported copy (Drive record kept): ${detail}`;
+        case "zh-TW":
+          return `已刪除遠端作品，但清理 Google 雲端硬碟匯出副本失敗（已保留雲端記錄）：${detail}`;
+        case "zh-HK":
+          return `已刪除遠端作品，但清理 Google 雲端硬碟匯出副本失敗（已保留雲端記錄）：${detail}`;
+        case "ja-JP":
+          return `リモート作品は削除されましたが、Google ドライブのエクスポートコピー削除に失敗しました（ドライブ記録は保持）: ${detail}`;
+        case "ko-KR":
+          return `원격 결과물은 삭제되었으나 Google 드라이브 내보내기 사본 정리에 실패했습니다(드라이브 기록 유지): ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^服务热更新后自动重连 Google 云盘失败，请手动重连[：:]\s*(.+)$/s,
+    format: (m, loc) => {
+      const detail = translateInner(m[1]!, loc);
+      switch (loc) {
+        case "en-US":
+          return `Automatic Google Drive reconnect after service upgrade failed; please reconnect manually: ${detail}`;
+        case "zh-TW":
+          return `服務熱更新後自動重連 Google 雲端硬碟失敗，請手動重連：${detail}`;
+        case "zh-HK":
+          return `服務熱更新後自動重連 Google 雲端硬碟失敗，請手動重連：${detail}`;
+        case "ja-JP":
+          return `サービス更新後の Google ドライブ自動再接続に失敗しました。手動で再接続してください: ${detail}`;
+        case "ko-KR":
+          return `서비스 업데이트 후 Google 드라이브 자동 재연결에 실패했습니다. 수동으로 다시 연결해 주세요: ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^中断分配期间检测到已创建的 GPU 实例 (\S+)，自动释放失败，请前往远端设备页手动停止$/,
+    format: (m, loc) => {
+      const [, ep] = m;
+      switch (loc) {
+        case "en-US":
+          return `Detected GPU instance ${ep} created during cancelled allocation, but auto-release failed; please stop it manually in Remote Devices`;
+        case "zh-TW":
+          return `中斷分配期間偵測到已建立的 GPU 個體 ${ep}，自動釋放失敗，請前往遠端裝置頁手動停止`;
+        case "zh-HK":
+          return `中斷分配期間檢測到已建立的 GPU 實例 ${ep}，自動釋放失敗，請前往遠端設備頁手動停止`;
+        case "ja-JP":
+          return `割り当て中断中に作成された GPU インスタンス ${ep} を検出しましたが自動解放に失敗しました。リモートデバイス画面から手動で停止してください`;
+        case "ko-KR":
+          return `할당 중단 중 생성된 GPU 인스턴스 ${ep}이(가) 감지되었으나 자동 해제에 실패했습니다. 원격 장치 페이지에서 수동으로 중지해 주세요`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^已自动释放中断分配期间遗留的临时 (.+?) GPU 实例[：:]\s*(\S+)$/,
+    format: (m, loc) => {
+      const [, gpu, ep] = m;
+      switch (loc) {
+        case "en-US":
+          return `Automatically released orphaned ${gpu} GPU instance from cancelled allocation: ${ep}`;
+        case "zh-TW":
+          return `已自動釋放中斷分配期間遺留的暫時 ${gpu} GPU 個體：${ep}`;
+        case "zh-HK":
+          return `已自動釋放中斷分配期間遺留的臨時 ${gpu} GPU 實例：${ep}`;
+        case "ja-JP":
+          return `割り当て中断時に残留した一時的な ${gpu} GPU インスタンスを自動解放しました: ${ep}`;
+        case "ko-KR":
+          return `할당 중단 중 남아 있던 임시 ${gpu} GPU 인스턴스를 자동 해제했습니다: ${ep}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^(.+?) 跳过 PyTorch 版本约束（(.+)）$/,
+    format: (m, loc) => {
+      const [, engine, exc] = m;
+      switch (loc) {
+        case "en-US":
+          return `${engine} skipped PyTorch version constraints (${exc})`;
+        case "zh-TW":
+          return `${engine} 跳過 PyTorch 版本約束（${exc}）`;
+        case "zh-HK":
+          return `${engine} 略過 PyTorch 版本約束（${exc}）`;
+        case "ja-JP":
+          return `${engine} は PyTorch バージョン制約をスキップしました（${exc}）`;
+        case "ko-KR":
+          return `${engine}이(가) PyTorch 버전 제약을 건너뛰었습니다(${exc})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^更新前同步 Google 云盘更改失败，未停止旧服务[：:]\s*(.+)$/s,
+    format: (m, loc) => {
+      const detail = translateInner(m[1]!, loc);
+      switch (loc) {
+        case "en-US":
+          return `Pre-update Google Drive sync failed; running service was not stopped: ${detail}`;
+        case "zh-TW":
+          return `更新前同步 Google 雲端硬碟變更失敗，未停止舊服務：${detail}`;
+        case "zh-HK":
+          return `更新前同步 Google 雲端硬碟變更失敗，未停止舊服務：${detail}`;
+        case "ja-JP":
+          return `更新前の Google ドライブ同期に失敗したため、旧サービスを停止しませんでした: ${detail}`;
+        case "ko-KR":
+          return `업데이트 전 Google 드라이브 변경 사항 동기화에 실패하여 이전 서비스를 중지하지 않았습니다: ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
 ];
 
 function translateNotificationChannelName(
@@ -19836,12 +19996,45 @@ function stripExceptionPrefix(text: string): string {
     .trim();
 }
 
+function translateZhCnEmbeddedExact(segment: string): string {
+  const key = segment.trim();
+  if (key) {
+    const exact = EXACT_MESSAGES[key];
+    if (exact) return exact["zh-CN"];
+  }
+  for (const sep of ["：", ": "]) {
+    const idx = segment.indexOf(sep);
+    if (idx > 0 && idx + sep.length < segment.length) {
+      const rhs = segment.slice(idx + sep.length);
+      const rhsKey = rhs.trim();
+      const rhsExact = rhsKey ? EXACT_MESSAGES[rhsKey] : undefined;
+      if (rhsExact) {
+        return `${segment.slice(0, idx + sep.length)}${rhsExact["zh-CN"]}`;
+      }
+    }
+  }
+  return segment;
+}
+
 function translateInner(trimmed: string, locale: ColabOneLocale): string {
   const cleaned = stripExceptionPrefix(trimmed);
   if (!cleaned) return trimmed;
   const exact = EXACT_MESSAGES[cleaned];
   if (exact) return exact[locale];
-  if (locale === "zh-CN") return cleaned;
+  if (locale === "zh-CN") {
+    // Still localize English-source runtime errors embedded inside compound
+    // messages (e.g. "ComfyUI 任务：失败 · ComfyUI upstream is unreachable")
+    // without recursively stripping RuntimeError:/ValueError: prefixes from
+    // untranslated inner error segments.
+    if (cleaned.includes(" · ")) {
+      const parts = cleaned.split(" · ");
+      const translatedParts = parts.map((part) => translateZhCnEmbeddedExact(part));
+      if (translatedParts.some((part, i) => part !== parts[i])) {
+        return translatedParts.join(" · ");
+      }
+    }
+    return translateZhCnEmbeddedExact(cleaned);
+  }
   for (const rule of PATTERN_RULES) {
     if (rule.when && !rule.when(cleaned)) continue;
     const m = cleaned.match(rule.re);

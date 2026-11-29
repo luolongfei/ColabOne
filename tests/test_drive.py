@@ -1089,6 +1089,9 @@ def test_drive_nonblocking_transfers_and_single_flight_space_cache(tmp_path, mon
     assert not t_b.is_alive()
     about_release.set()
     t_a.join(timeout=3)
+    space_thread = getattr(drive, "_space_thread", None)
+    if space_thread is not None:
+        space_thread.join(timeout=3)
 
     assert about_calls == 1
     assert len(results) == 2
@@ -1518,3 +1521,174 @@ def test_sync_drive_surfaces_error_when_tombstone_reconcile_fails(tmp_path, spec
     res = rt.sync_drive()
     assert res["ok"] is False
     assert "限流" in res["error"]
+
+
+def test_drive_backend_switch_resets_restore_and_tombstone_state(tmp_path, spec, monkeypatch):
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+    (catalog / "presets.json").write_text(json.dumps([spec.model_dump()]))
+    (catalog / "engine.json").write_text('{"tag":"test","assets":[]}')
+    (catalog / "comfyui.json").write_text(
+        json.dumps(
+            {
+                "repo": "https://github.com/Comfy-Org/ComfyUI.git",
+                "tag": "test",
+                "commit": "a" * 40,
+                "port": 8188,
+                "proxy_port": 8189,
+                "templates": [],
+            }
+        )
+    )
+    root = tmp_path / "vm"
+    root.mkdir()
+    mydrive = tmp_path / "drive" / "MyDrive"
+    mydrive.mkdir(parents=True)
+    drive = ColabOneDrive(root, catalog, mount_root=mydrive)
+    monkeypatch.setattr(drive, "is_colab_drivefs_mounted", lambda: True)
+
+    rt = ColabOneRuntime(root, catalog, drive=drive)
+    rt.connect_drive()
+    assert rt.drive_restored is True
+    assert rt._drive_restored_backend is not None
+    assert rt._drive_restored_backend[0] == "colab_drivefs"
+    rt._reconciled_tombstones.add(("workflow", "old", 1))
+
+    # Switching backend from colab_drivefs to headless rclone must reset drive_restored
+    # & reconciled tombstones and invoke a fresh restore for the new backend.
+    (root / ".rclone.conf").write_text(
+        f"[{COLABONE_DRIVE_REMOTE}]\ntype = drive\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(drive, "is_colab_drivefs_mounted", lambda: False)
+    drive.mode = "none"
+
+    def _connect_rclone():
+        drive.mode = "rclone_sync"
+        return drive.status()
+
+    restore_calls = []
+    monkeypatch.setattr(drive, "connect", _connect_rclone)
+    monkeypatch.setattr(
+        rt, "_restore_from_drive", lambda: (restore_calls.append(True), True)[1]
+    )
+    rt.connect_drive()
+    assert len(restore_calls) == 1
+    assert len(rt._reconciled_tombstones) == 0
+    assert rt._drive_restored_backend is not None
+    assert rt._drive_restored_backend[0] == "rclone_sync"
+
+
+def test_drive_space_cache_generation_and_copy_vanished_dst_and_sync_switch(
+    tmp_path, spec, monkeypatch
+):
+    import threading
+    from server.drive import _copy_file_if_newer
+
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+    (catalog / "presets.json").write_text(json.dumps([spec.model_dump()]))
+    (catalog / "engine.json").write_text('{"tag":"test","assets":[]}')
+    (catalog / "comfyui.json").write_text(
+        json.dumps(
+            {
+                "repo": "https://github.com/Comfy-Org/ComfyUI.git",
+                "tag": "test",
+                "commit": "a" * 40,
+                "port": 8188,
+                "proxy_port": 8189,
+                "templates": [],
+            }
+        )
+    )
+    root = tmp_path / "vm"
+    root.mkdir()
+    mydrive = tmp_path / "drive" / "MyDrive"
+    mydrive.mkdir(parents=True)
+    drive = ColabOneDrive(root, catalog, mount_root=mydrive)
+    drive.mode = "rclone_sync"
+
+    # 1. In-flight background space refresh invalidated by invalidate_space_cache() must not overwrite cache.
+    entered = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(drive, "_existing_rclone_binary", lambda: Path("/usr/bin/rclone"))
+
+    def _slow_about(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=3)
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"total": 999999, "free": 123456}),
+            stderr="",
+        )
+
+    monkeypatch.setattr("server.drive.subprocess.run", _slow_about)
+    with drive.lock:
+        old_gen = drive._space_gen
+        drive._space_refreshing = True
+        drive._space_inflight_gen = old_gen
+    bg = threading.Thread(
+        target=drive._run_rclone_space_refresh_bg, args=(old_gen, "rclone_sync")
+    )
+    bg.start()
+    assert entered.wait(timeout=3)
+    drive.invalidate_space_cache()
+    release.set()
+    bg.join(timeout=3)
+    with drive.lock:
+        assert drive._space_cache["total_bytes"] is None
+        assert drive._space_cache["free_bytes"] is None
+        assert drive._space_cache["ts"] == 0.0
+
+    # 2. _copy_file_if_newer still copies when dst vanishes mid-comparison.
+    src = tmp_path / "src.txt"
+    dst = tmp_path / "dst.txt"
+    src.write_bytes(b"hello-world")
+    dst.write_bytes(b"old-content")
+    orig_read_bytes = Path.read_bytes
+
+    def _vanish_dst_on_read(self_path):
+        if self_path == dst:
+            dst.unlink(missing_ok=True)
+            raise FileNotFoundError(str(dst))
+        return orig_read_bytes(self_path)
+
+    monkeypatch.setattr(Path, "read_bytes", _vanish_dst_on_read)
+    _copy_file_if_newer(src, dst)
+    assert dst.is_file()
+    assert orig_read_bytes(dst) == b"hello-world"
+
+    # 3. sync_drive() resets restore & tombstones when reconnecting to a switched backend.
+    rt = ColabOneRuntime(root, catalog, drive=drive)
+    monkeypatch.setattr(drive, "is_colab_drivefs_mounted", lambda: True)
+    rt.connect_drive()
+    assert rt._drive_restored_backend == ("colab_drivefs", "ColabOne_Drive_Mount")
+    rt._reconciled_tombstones.add(("workflow", "stale", 1))
+    (root / ".rclone.conf").write_text(
+        f"[{COLABONE_DRIVE_REMOTE}]\ntype = drive\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(drive, "is_colab_drivefs_mounted", lambda: False)
+    drive.mode = "disabled"
+    monkeypatch.setattr(
+        drive,
+        "connect",
+        lambda: (setattr(drive, "mode", "rclone_sync"), drive.status())[1],
+    )
+    restored_count = []
+    monkeypatch.setattr(
+        rt,
+        "_restore_from_drive",
+        lambda: (
+            restored_count.append(True),
+            setattr(rt, "drive_restored", True),
+            setattr(rt, "_drive_restored_backend", rt._current_drive_backend_identity()),
+            True,
+        )[-1],
+    )
+    monkeypatch.setattr(rt, "_sync_to_drive", lambda: True)
+    sync_res = rt.sync_drive()
+    assert sync_res["ok"] is True
+    assert len(restored_count) == 1
+    assert len(rt._reconciled_tombstones) == 0
+    assert rt._drive_restored_backend == ("rclone_sync", "ColabOne_Drive")
+
+

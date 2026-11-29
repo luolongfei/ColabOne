@@ -82,10 +82,18 @@ const liveSpeedLabel = computed(() => {
   return formatTokenSpeed(tps, !!props.activeSpeed?.estimated);
 });
 
-const logTime = (time: number) =>
-  new Date(time * 1000).toLocaleTimeString(colabOneLocaleCode.value, {
+const logTime = (time: number) => {
+  if (typeof time !== "number" || !Number.isFinite(time) || time <= 0) {
+    return "--:--:--";
+  }
+  const date = new Date(time * 1000);
+  if (Number.isNaN(date.getTime())) {
+    return "--:--:--";
+  }
+  return date.toLocaleTimeString(colabOneLocaleCode.value, {
     hour12: false,
   });
+};
 
 function onLogLevelChange(raw: unknown) {
   logLevel.value = raw === "error" ? "error" : "all";

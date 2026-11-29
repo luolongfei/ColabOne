@@ -397,10 +397,11 @@ class _ColabOnePinnedIPAdapter(HTTPAdapter):
         scheme = (parsed.scheme or "").lower()
         default_port = 443 if scheme == "https" else 80
         port = parsed.port
+        host_for_header = f"[{req_host}]" if ":" in req_host else req_host
         host_header = (
-            f"{req_host}:{port}"
+            f"{host_for_header}:{port}"
             if port is not None and port != default_port
-            else req_host
+            else host_for_header
         )
         ip_literal = f"[{self.pinned_ip}]" if ":" in self.pinned_ip else self.pinned_ip
         pinned_netloc = f"{ip_literal}:{port}" if port is not None else ip_literal
@@ -408,6 +409,15 @@ class _ColabOnePinnedIPAdapter(HTTPAdapter):
         request.url = pinned_url
         request.headers["Host"] = host_header
         return super().send(request, *args, **kwargs)
+
+
+def _cancelled_error_cls() -> type[Exception]:
+    try:
+        from server.runtime import ColabOneCancelledError
+
+        return ColabOneCancelledError
+    except Exception:
+        return RuntimeError
 
 
 def _ensure_safe_dir(path: Path, label: str) -> None:
@@ -2584,14 +2594,18 @@ class ColabOneLiveStudioManager:
                 constraints_path = env_dir / ".torch-constraints.txt"
                 if not constraints_path.is_symlink():
                     try:
-                        from server.tts_engines import _collect_torch_constraints
+                        from server.tts_engines import _collect_installed_torch_constraints
 
-                        pins = _collect_torch_constraints()
+                        pins = _collect_installed_torch_constraints()
                         if pins:
                             constraints_path.write_text("\n".join(pins) + "\n", encoding="utf-8")
                             constraint_args = ["-c", str(constraints_path)]
-                    except Exception:
-                        pass
+                    except Exception as pin_exc:
+                        _task_note(
+                            task,
+                            f"{engine_name} 跳过 PyTorch 版本约束（{type(pin_exc).__name__}）",
+                            level="warning",
+                        )
                 self._run_provision_command(
                     [
                         str(venv_py),
@@ -3762,17 +3776,23 @@ class ColabOneLiveStudioManager:
 
         # Serialize concurrent start()/stop() via _lifecycle_cond WITHOUT holding
         # _lifecycle_lock across runner.stop() / runner.start().
+        cancelled_before_attach = False
         with self._lifecycle_cond:
             while self._lifecycle_busy:
                 self._lifecycle_cond.wait()
             with self.lock:
                 if self._generation != entry_gen:
-                    raise _cancelled_error_cls()("操作已取消")
-                self._lifecycle_busy = True
-                self._stopping = True
-                self._generation += 1
-                active_switches_before_restart = list(self._active_switch_tasks)
-                prev_runner, prev_app = self._detach_session_locked()
+                    cancelled_before_attach = True
+                else:
+                    self._lifecycle_busy = True
+                    self._stopping = True
+                    self._generation += 1
+                    active_switches_before_restart = list(self._active_switch_tasks)
+                    prev_runner, prev_app = self._detach_session_locked()
+        if cancelled_before_attach:
+            if started_marking:
+                self.mark_stopped_clean()
+            raise _cancelled_error_cls()("操作已取消")
 
         for sw_task in active_switches_before_restart:
             try:

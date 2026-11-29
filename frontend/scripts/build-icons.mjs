@@ -59,28 +59,76 @@ function encodePngIco(entries) {
   return Buffer.concat(chunks);
 }
 
+const checkOnly = process.argv.includes("--check");
+
 const rawSvgBuf = await readFile(new URL("icon.svg", resourcesDir));
 const rawSvg = rawSvgBuf.toString("utf8");
 const trimmedSvg = trimDesktopIconGutter(rawSvg);
 
 const desktopPng = renderPng(rawSvg, 1024);
-await writeFile(new URL("icon.png", resourcesDir), desktopPng);
-
-await mkdir(brandiconDir, { recursive: true });
-await writeFile(new URL("icon.svg", brandiconDir), rawSvgBuf);
-await writeFile(new URL("favicon.svg", brandiconDir), trimmedSvg, "utf8");
 
 // iOS fills transparent areas of apple-touch-icon with black, so render on solid white.
 const appleTouchPng = renderPng(trimmedSvg, 180, "#ffffff");
-await writeFile(new URL("apple-touch-icon.png", brandiconDir), appleTouchPng);
 
 const faviconIco = encodePngIco([
   { size: 16, png: renderPng(trimmedSvg, 16) },
   { size: 32, png: renderPng(trimmedSvg, 32) },
   { size: 48, png: renderPng(trimmedSvg, 48) },
 ]);
-await writeFile(new URL("favicon.ico", brandiconDir), faviconIco);
 
-console.log(
-  "Generated desktop icon.png and synced brandicon web/favicon assets from icon.svg",
-);
+const targets = [
+  {
+    label: "console/resources/icon.png",
+    url: new URL("icon.png", resourcesDir),
+    data: Buffer.from(desktopPng),
+  },
+  {
+    label: "console/internal/brandicon/icon.svg",
+    url: new URL("icon.svg", brandiconDir),
+    data: rawSvgBuf,
+  },
+  {
+    label: "console/internal/brandicon/favicon.svg",
+    url: new URL("favicon.svg", brandiconDir),
+    data: Buffer.from(trimmedSvg, "utf8"),
+  },
+  {
+    label: "console/internal/brandicon/apple-touch-icon.png",
+    url: new URL("apple-touch-icon.png", brandiconDir),
+    data: Buffer.from(appleTouchPng),
+  },
+  {
+    label: "console/internal/brandicon/favicon.ico",
+    url: new URL("favicon.ico", brandiconDir),
+    data: faviconIco,
+  },
+];
+
+if (checkOnly) {
+  const drifted = [];
+  for (const target of targets) {
+    try {
+      const current = await readFile(target.url);
+      if (!current.equals(target.data)) {
+        drifted.push(target.label);
+      }
+    } catch {
+      drifted.push(`${target.label} (missing)`);
+    }
+  }
+  if (drifted.length > 0) {
+    console.error(
+      `Generated icon assets are out of sync with console/resources/icon.svg: ${drifted.join(", ")}. Run \`npm --prefix frontend run icons\`.`,
+    );
+    process.exit(1);
+  }
+  console.log("Verified desktop icon.png and brandicon web/favicon assets match icon.svg");
+} else {
+  await mkdir(brandiconDir, { recursive: true });
+  for (const target of targets) {
+    await writeFile(target.url, target.data);
+  }
+  console.log(
+    "Generated desktop icon.png and synced brandicon web/favicon assets from icon.svg",
+  );
+}

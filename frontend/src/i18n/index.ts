@@ -93,7 +93,9 @@ export function normalizeColabOneLocale(
   if (!s) return null;
   if (
     s === "zh-hk" ||
+    s.startsWith("zh-hk-") ||
     s === "zh-mo" ||
+    s.startsWith("zh-mo-") ||
     s.startsWith("zh-hant-hk") ||
     s.startsWith("zh-hant-mo") ||
     s === "yue" ||
@@ -101,10 +103,18 @@ export function normalizeColabOneLocale(
   ) {
     return "zh-HK";
   }
-  if (s === "zh-tw" || s.startsWith("zh-hant")) {
+  if (s === "zh-tw" || s.startsWith("zh-tw-") || s.startsWith("zh-hant")) {
     return "zh-TW";
   }
-  if (s === "zh" || s === "zh-cn" || s === "zh-sg" || s.startsWith("zh-hans")) {
+  if (
+    s === "zh" ||
+    s === "zh-cn" ||
+    s.startsWith("zh-cn-") ||
+    s === "zh-sg" ||
+    s.startsWith("zh-sg-") ||
+    s.startsWith("zh-hans") ||
+    s.startsWith("zh-u-")
+  ) {
     return "zh-CN";
   }
   if (s === "ja" || s.startsWith("ja-")) {

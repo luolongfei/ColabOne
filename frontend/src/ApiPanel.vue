@@ -297,6 +297,7 @@ function onLanguageChange(val: string | number) {
 }
 
 async function act(action: string, payload = {}) {
+  if (busy.value) return false;
   busy.value = true;
   try {
     await colabOneCommand(action, payload);
@@ -1087,6 +1088,7 @@ onUnmounted(() => {
                   :ok-text="t('api.rotateConfirmOk')"
                   :cancel-text="t('common.cancel')"
                   :ok-button-props="{ danger: true }"
+                  :disabled="busy || props.loading"
                   @confirm="rotate"
                 >
                   <AButton danger size="small" :disabled="busy || props.loading">

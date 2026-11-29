@@ -209,12 +209,17 @@ describe("ColabOne locale detection & manual-override priority", () => {
   it("normalizes BCP-47 tags accurately including Taiwan vs Hong Kong/Macau/Cantonese", () => {
     expect(normalizeColabOneLocale("zh-CN")).toBe("zh-CN");
     expect(normalizeColabOneLocale("zh_Hans_CN")).toBe("zh-CN");
+    expect(normalizeColabOneLocale("zh-CN-u-hc-h12")).toBe("zh-CN");
     expect(normalizeColabOneLocale("zh-SG")).toBe("zh-CN");
+    expect(normalizeColabOneLocale("zh-SG-u-hc-h24")).toBe("zh-CN");
     expect(normalizeColabOneLocale("zh-TW")).toBe("zh-TW");
+    expect(normalizeColabOneLocale("zh-TW-u-ca-roc")).toBe("zh-TW");
     expect(normalizeColabOneLocale("zh-Hant")).toBe("zh-TW");
     expect(normalizeColabOneLocale("zh-Hant-TW")).toBe("zh-TW");
     expect(normalizeColabOneLocale("zh-HK")).toBe("zh-HK");
+    expect(normalizeColabOneLocale("zh-HK-u-nu-latn")).toBe("zh-HK");
     expect(normalizeColabOneLocale("zh-MO")).toBe("zh-HK");
+    expect(normalizeColabOneLocale("zh-MO-u-ca-gregory")).toBe("zh-HK");
     expect(normalizeColabOneLocale("zh-Hant-HK")).toBe("zh-HK");
     expect(normalizeColabOneLocale("yue-Hant-HK")).toBe("zh-HK");
     expect(normalizeColabOneLocale("ja")).toBe("ja-JP");
@@ -4812,5 +4817,56 @@ describe("Guest output share locale isolation and cold-load bootstrap", () => {
     expect(tb("通知渠道 system 发送失败：系统桌面通知权限未开启")).toBe(
       "Failed to send via System Notifications: System desktop notification permission is disabled",
     );
+
+    // Embedded English-source runtime errors inside zh-CN compound messages translate cleanly
+    setColabOneLocale("zh-CN", { persist: false, syncNative: false });
+    expect(tb("远端操作失败：ComfyUI upstream is unreachable")).toBe(
+      "远端操作失败：无法连接到远端 ComfyUI 上游服务",
+    );
+    expect(tb("服务检查 · Unauthorized")).toBe("服务检查 · 未经授权");
+    // Untranslated zh-CN compound errors must preserve RuntimeError:/ValueError: prefixes
+    expect(tb("推理失败：RuntimeError: CUDA out of memory")).toBe(
+      "推理失败：RuntimeError: CUDA out of memory",
+    );
+    expect(tb("模型加载失败 · ValueError: bad config")).toBe(
+      "模型加载失败 · ValueError: bad config",
+    );
+
+    // Round 1 & Round 2 new backend messages translate across all 6 locales without CJK leaks
+    const r2BackendSamples = [
+      "正在重新挂载 Google 云盘（ColabOne_Drive）",
+      "账号状态已变化，请重新点击停止",
+      "为保护本机网络安全，请在本机桌面端修改分配代理地址或 Hugging Face 密钥",
+      "正在同步待上传的云盘更改后再停止旧服务",
+      "更新前同步 Google 云盘更改未完成，未停止旧服务，请稍后重试",
+      "已释放 m-s-abc123，当前保持 m-s-def456",
+      "已删除远端作品，但清理 Google 云盘工作区副本失败（已保留云盘记录）：network timeout",
+      "已删除远端作品，但清理 Google 云盘导出副本失败（已保留云盘记录）：network timeout",
+      "服务热更新后自动重连 Google 云盘失败，请手动重连：network timeout",
+      "中断分配期间检测到已创建的 GPU 实例 m-s-xyz789，自动释放失败，请前往远端设备页手动停止",
+      "已自动释放中断分配期间遗留的临时 A100 GPU 实例：m-s-xyz789",
+      "PersonaLive 跳过 PyTorch 版本约束（OSError）",
+      "更新前同步 Google 云盘更改失败，未停止旧服务：connection refused",
+    ];
+    for (const loc of ALL_LOCALES) {
+      setColabOneLocale(loc, { persist: false, syncNative: false });
+      for (const sample of r2BackendSamples) {
+        const out = tb(sample);
+        if (loc === "zh-CN") {
+          expect(out).toBe(sample);
+        } else {
+          expect(out.trim().length, `${loc} empty translation for "${sample}"`).toBeGreaterThan(0);
+          if (loc === "en-US" || loc === "ja-JP" || loc === "ko-KR") {
+            expect(out, `${loc} should translate "${sample}"`).not.toBe(sample);
+          }
+          if (loc === "en-US" || loc === "ko-KR") {
+            expect(
+              leakRe.test(out),
+              `${loc} CJK/fullwidth leak for "${sample}" => "${out}"`,
+            ).toBe(false);
+          }
+        }
+      }
+    }
   });
 });

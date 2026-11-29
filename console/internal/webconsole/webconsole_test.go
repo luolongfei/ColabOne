@@ -2655,3 +2655,65 @@ func TestLiveStudioWSProxyHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestWebSettingsSaveBlocksHostSecretsAndAllowsSafeFields(t *testing.T) {
+	var calls []map[string]any
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir: t.TempDir(),
+		Vault:     newMemoryVault(),
+		CallBridge: func(ctx context.Context, method string, payload map[string]any) (string, error) {
+			if method == "settings.save" {
+				calls = append(calls, payload)
+			}
+			return `{"ok":true}`, nil
+		},
+	})
+	defer wc.Close()
+
+	passcode, err := wc.Passcode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := loginForCookie(t, wc.Handler(), "127.0.0.1:3232", passcode, nil)
+
+	postCmd := func(body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3232/api/command", strings.NewReader(body))
+		r.Host = "127.0.0.1:3232"
+		r.AddCookie(cookie)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set(ClientHeaderName, ClientHeaderValue)
+		w := httptest.NewRecorder()
+		wc.Handler().ServeHTTP(w, r)
+		return w
+	}
+
+	for _, forbidden := range []string{
+		`{"action":"settings.save","payload":{"assign_proxy":"http://127.0.0.1:8080"}}`,
+		`{"action":"settings.save","payload":{"clear_assign_proxy":true}}`,
+		`{"action":"settings.save","payload":{"hf_token":"hf_secret_123"}}`,
+		`{"action":"settings.save","payload":{"Assign_Proxy":"http://169.254.169.254:80"}}`,
+		`{"action":"settings.save","payload":{"gpu":"T4","assign_proxy":"socks5://10.0.0.1:1080"}}`,
+		`{"action":"settings.save","payload":{"unknown_key":123}}`,
+	} {
+		w := postCmd(forbidden)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("settings.save %s expected 403, got %d body=%q", forbidden, w.Code, w.Body.String())
+		}
+		var errBody map[string]string
+		if err := json.Unmarshal(w.Body.Bytes(), &errBody); err != nil || errBody["error"] != errWebSettingsSaveSecretRestricted {
+			t.Fatalf("settings.save %s expected %q, got %q", forbidden, errWebSettingsSaveSecretRestricted, w.Body.String())
+		}
+	}
+	if len(calls) != 0 {
+		t.Fatalf("blocked settings.save payloads must never reach CallBridge, got %+v", calls)
+	}
+
+	safe := `{"action":"settings.save","payload":{"gpu":"L4","idle_minutes":45,"assign_proxy_enabled":false,"download_threads":8,"auto_drive":true}}`
+	w := postCmd(safe)
+	if w.Code != http.StatusOK {
+		t.Fatalf("safe settings.save expected 200, got %d body=%q", w.Code, w.Body.String())
+	}
+	if len(calls) != 1 || calls[0]["gpu"] != "L4" || calls[0]["assign_proxy_enabled"] != false {
+		t.Fatalf("expected sanitized safe settings.save forwarded, got %+v", calls)
+	}
+}

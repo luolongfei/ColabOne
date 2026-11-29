@@ -760,6 +760,9 @@ const llmHasSavedKey = ref(false);
 const llmSaving = ref(false);
 const llmClearing = ref(false);
 const llmTesting = ref(false);
+const llmActionBusy = computed(
+  () => llmSaving.value || llmClearing.value || llmTesting.value,
+);
 const llmTestStatus = ref<"idle" | "ok" | "failed">("idle");
 const llmTestError = ref("");
 const llmDirty = ref(false);
@@ -1797,10 +1800,19 @@ function teardownMediaSession(opts?: {
   connState.value = "disconnected";
   directorState.value = "IDLE";
   liveTelemetry.value = {
-    ...liveTelemetry.value,
     fps: 0,
     rtt_ms: null,
+    ttft_ms: null,
+    ttfa_ms: null,
+    e2e_ms: null,
+    vram_used_mib: null,
+    vram_total_mib: null,
   };
+  if (!opts?.preserveLocalInitiated) {
+    activeCard.value = null;
+    transcripts.value = [];
+    localPortraitPreviews.value = {};
+  }
 }
 
 async function startLiveStudio() {
@@ -2991,6 +3003,7 @@ function onLlmModeChange(val: string | number) {
 }
 
 async function persistExternalLlmSettings(showToast = true): Promise<boolean> {
+  if (llmActionBusy.value) return false;
   if (!llmBaseUrl.value.trim() || !llmModel.value.trim()) {
     reportError(t("live.errNeedLlmFields"));
     return false;
@@ -3029,6 +3042,7 @@ async function persistExternalLlmSettings(showToast = true): Promise<boolean> {
 }
 
 async function saveLlmSettings() {
+  if (llmActionBusy.value) return;
   writeStoredLlmMode(llmMode.value);
   if (llmMode.value === "local_gguf") {
     llmDirty.value = false;
@@ -3039,6 +3053,7 @@ async function saveLlmSettings() {
 }
 
 async function clearExternalLlmSettings() {
+  if (llmActionBusy.value) return;
   llmClearing.value = true;
   try {
     await colabOneCommand("comfyui.live.llm.clear");
@@ -3064,7 +3079,7 @@ async function clearExternalLlmSettings() {
 }
 
 async function testExternalLlm() {
-  if (!canMutateRemote.value) return;
+  if (!canMutateRemote.value || llmActionBusy.value) return;
   if (!llmBaseUrl.value.trim() || !llmModel.value.trim()) {
     reportError(t("live.errNeedLlmFields"));
     return;
@@ -4263,6 +4278,7 @@ onUnmounted(() => {
                 size="small"
                 type="primary"
                 :loading="llmSaving"
+                :disabled="llmActionBusy && !llmSaving"
                 @click="saveLlmSettings"
               >
                 {{ t("live.llmSaveBtn") }}
@@ -4329,6 +4345,7 @@ onUnmounted(() => {
                 size="small"
                 type="primary"
                 :loading="llmSaving"
+                :disabled="llmActionBusy && !llmSaving"
                 @click="saveLlmSettings"
               >
                 {{ t("live.llmSaveBtn") }}
@@ -4336,7 +4353,7 @@ onUnmounted(() => {
               <AButton
                 size="small"
                 :loading="llmTesting"
-                :disabled="!canMutateRemote"
+                :disabled="!canMutateRemote || (llmActionBusy && !llmTesting)"
                 @click="testExternalLlm"
               >
                 {{ t("live.llmTestBtn") }}
@@ -4344,9 +4361,16 @@ onUnmounted(() => {
               <APopconfirm
                 v-if="canClearExternalLlm"
                 :title="t('live.llmClearConfirm')"
+                :disabled="llmActionBusy"
                 @confirm="clearExternalLlmSettings"
               >
-                <AButton size="small" danger ghost :loading="llmClearing">
+                <AButton
+                  size="small"
+                  danger
+                  ghost
+                  :loading="llmClearing"
+                  :disabled="llmActionBusy && !llmClearing"
+                >
                   {{ t("live.llmClearBtn") }}
                 </AButton>
               </APopconfirm>

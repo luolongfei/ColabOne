@@ -366,7 +366,10 @@ func (s *ColabOneCUUsageStore) load() {
 		}
 		if cInfo, cErr := os.Lstat(corruptPath); cErr != nil || (cInfo.Mode()&os.ModeSymlink == 0 && !cInfo.IsDir()) {
 			if colabOneRenameReplace(s.path, corruptPath) != nil && len(raw) > 0 {
-				_ = os.WriteFile(corruptPath, raw, 0o600)
+				if f, openErr := os.OpenFile(corruptPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); openErr == nil {
+					_, _ = f.Write(raw)
+					_ = f.Close()
+				}
 			}
 		}
 		return
@@ -549,8 +552,15 @@ func (s *ColabOneCUUsageStore) ResetActiveAccount() {
 		return
 	}
 	s.mu.Lock()
+	changed := s.activeAccountKey != ""
 	s.activeAccountKey = ""
+	if changed {
+		s.dirty = true
+	}
 	s.mu.Unlock()
+	if changed {
+		_ = s.Flush()
+	}
 }
 
 // RecordAccount extracts CU telemetry from a controller account snapshot map
@@ -564,8 +574,12 @@ func (s *ColabOneCUUsageStore) RecordAccount(account map[string]any) {
 	}
 	bal, hasBal := asFloat(account["balance"])
 	if hasBal {
-		if clean, ok := colabOneCleanFloat(bal); ok && clean >= 0 {
-			bal = clean
+		if clean, ok := colabOneCleanFloat(bal); ok {
+			if clean < 0 {
+				bal = 0
+			} else {
+				bal = clean
+			}
 		} else {
 			bal = 0
 			hasBal = false
@@ -611,8 +625,12 @@ func (s *ColabOneCUUsageStore) RecordSample(
 		return
 	}
 	if hasBalance {
-		if b, ok := colabOneCleanFloat(balance); ok && b >= 0 {
-			balance = b
+		if b, ok := colabOneCleanFloat(balance); ok {
+			if b < 0 {
+				balance = 0
+			} else {
+				balance = b
+			}
 		} else {
 			balance = 0
 			hasBalance = false
@@ -675,7 +693,11 @@ func (s *ColabOneCUUsageStore) RecordSample(
 	case cleanTS == prev.TS:
 		sameBal := hasBalance == prev.HasBalance && (!hasBalance || math.Abs(balance-prev.Balance) <= colabOneCUEpsilon)
 		sameRate := math.Abs(rate-prev.Rate) <= colabOneCUEpsilon
-		needRunInit := (rate > colabOneCUEpsilon || assignments > 0) && (acct.CurrentRun == nil || !acct.CurrentRun.Active)
+		run := acct.CurrentRun
+		inDelayedSettle := run != nil && !run.Active && run.EndedAt > 0 &&
+			cleanTS >= run.EndedAt && (cleanTS-run.EndedAt) <= colabOneCURunDelayedSettleMaxSec
+		sampleRunning := assignments > 0 || (rate > colabOneCUEpsilon && !inDelayedSettle)
+		needRunInit := sampleRunning && (run == nil || !run.Active)
 		if sameBal && sameRate && assignments == prev.Assignments && !needRunInit {
 			s.mu.Unlock()
 			return
@@ -939,8 +961,12 @@ func (s *ColabOneCUUsageStore) BeginRun(email string, startedAt float64, startBa
 		cleanStart = s.nowFn()
 	}
 	if hasStartBalance {
-		if sb, ok := colabOneCleanFloat(startBalance); ok && sb >= 0 {
-			startBalance = sb
+		if sb, ok := colabOneCleanFloat(startBalance); ok {
+			if sb < 0 {
+				startBalance = 0
+			} else {
+				startBalance = sb
+			}
 		} else {
 			startBalance = 0
 			hasStartBalance = false
@@ -1076,11 +1102,56 @@ func (s *ColabOneCUUsageStore) updateCurrentRunLocked(
 	consumedTotal float64,
 	topupTotal float64,
 ) (bool, bool) {
-	sampleRunning := rate > colabOneCUEpsilon || assignments > 0
 	run := acct.CurrentRun
+	// After EndRun closes a run (assignments == 0), Google's /tun/m/ccu-info rate
+	// frequently lags at >0 for 30-120s. Require assignments > 0 to start a new
+	// run during the delayed-settlement window so lagging rate never spawns a
+	// phantom active run or blocks trailing settlement folding and next BeginRun.
+	inDelayedSettleWindow := run != nil && !run.Active && run.EndedAt > 0 &&
+		cleanTS >= run.EndedAt &&
+		(cleanTS-run.EndedAt) <= colabOneCURunDelayedSettleMaxSec
+	sampleRunning := assignments > 0 || (rate > colabOneCUEpsilon && !inDelayedSettleWindow)
 
 	// Case 1: No currently active run.
 	if run == nil || !run.Active {
+		// Guard against an in-flight pre-EndRun poll arriving after EndRun closed
+		// the run: fold its telemetry into the ended run if it falls inside [StartedAt, EndedAt)
+		// without resurrecting a phantom active run.
+		if run != nil && !run.Active && run.EndedAt > 0 && cleanTS < run.EndedAt {
+			if cleanTS >= run.StartedAt {
+				if dt >= 0 && dt <= colabOneCUOnlineGapMaxSec {
+					if consumedTotal > colabOneCUEpsilon {
+						run.Consumed += consumedTotal
+					}
+					if topupTotal > colabOneCUEpsilon {
+						run.Topup += topupTotal
+					}
+				}
+				if hasBalance {
+					if !run.HasStartBalance {
+						run.StartBalance = balance
+						run.HasStartBalance = true
+					}
+					if cleanTS >= run.LastSampleAt {
+						run.EndBalance = balance
+						run.HasEndBalance = true
+					}
+				}
+				if rate > run.PeakRate {
+					run.PeakRate = rate
+				}
+				if assignments > run.MaxInstances {
+					run.MaxInstances = assignments
+				}
+				if cleanTS > run.LastSampleAt {
+					run.LastSampleAt = cleanTS
+					run.LastRate = rate
+				}
+				run.Samples++
+				return true, false
+			}
+			return false, false
+		}
 		if sampleRunning {
 			startedAt := cleanTS
 			startBal := balance

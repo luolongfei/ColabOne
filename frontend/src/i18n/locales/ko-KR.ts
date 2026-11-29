@@ -1683,7 +1683,8 @@ export const koKRMessages: ColabOneMessages = {
   "comfy.viewOutputsShort": "결과 보기",
   "comfy.latestCompletedText": "{time}에 「{name}」 워크플로 완료",
   "comfy.latestCompletedCount": "총 {count}개 작품",
-  "comfy.latestCompletedViewBtn": "결과 보기",
+  "comfy.latestCompletedViewBtn": "보기",
+  "comfy.latestCompletedDismissBtn": "무시",
   "comfy.latestCompletedDismissAria": "완료 배너 닫기",
   "comfy.preflightVramInsufficient":
     "GPU VRAM이 부족합니다(필요 {required} GB, 현재 {available} GB). 권장 GPU({gpu})로 전환하세요.",

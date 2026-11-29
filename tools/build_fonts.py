@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import tempfile
 import urllib.request
 from pathlib import Path
@@ -124,7 +125,24 @@ def ensure_archive(archive_path: Path) -> Path:
     if not archive_path.is_file():
         archive_path.parent.mkdir(parents=True, exist_ok=True)
         print(f"Downloading {SARASA_URL} ...")
-        urllib.request.urlretrieve(SARASA_URL, archive_path)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{archive_path.name}.", suffix=".tmp", dir=archive_path.parent
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as dst_fh:
+                with urllib.request.urlopen(SARASA_URL, timeout=120) as resp:
+                    while chunk := resp.read(256 * 1024):
+                        dst_fh.write(chunk)
+            digest = sha256_file(tmp_path)
+            if digest != SARASA_SHA256:
+                raise RuntimeError(
+                    f"SHA-256 mismatch for downloaded {archive_path.name}: expected {SARASA_SHA256}, got {digest}"
+                )
+            os.replace(tmp_path, archive_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
     digest = sha256_file(archive_path)
     if digest != SARASA_SHA256:
         raise RuntimeError(
@@ -167,8 +185,12 @@ def build_fonts(archive_path: Path, output_dir: Path) -> None:
             if magic != b"wOF2":
                 raise RuntimeError(f"Expected WOFF2 header for {out_path}, got {magic!r}")
             size_mb = out_path.stat().st_size / (1024 * 1024)
+            try:
+                display_path = out_path.resolve().relative_to(ROOT.resolve())
+            except ValueError:
+                display_path = out_path
             print(
-                f"Built {out_path.relative_to(ROOT)} "
+                f"Built {display_path} "
                 f"({size_mb:.2f} MiB, {len(font.getGlyphOrder())} glyphs)"
             )
 

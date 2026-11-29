@@ -22,6 +22,10 @@ const (
 // TokenProvider returns a valid Google OAuth access token for Colab requests.
 type TokenProvider func(ctx context.Context) (string, error)
 
+// TokenRefresher forces a serialized OAuth token refresh after a server rejects
+// failedToken with HTTP 401 Unauthorized, returning the newly rotated token.
+type TokenRefresher func(ctx context.Context, failedToken string) (string, error)
+
 // Option configures a ColabOneColabClient instance.
 type Option func(*colabClientConfig)
 
@@ -31,6 +35,7 @@ type colabClientConfig struct {
 	httpClient     *http.Client
 	timeout        time.Duration
 	timeoutSet     bool
+	tokenRefresher TokenRefresher
 }
 
 // WithColabDomain overrides the Colab tunnel origin (default DefaultColabDomain).
@@ -67,6 +72,14 @@ func WithTimeout(timeout time.Duration) Option {
 	}
 }
 
+// WithTokenRefresher enables automatic one-shot OAuth access-token force-refresh
+// and request retry when Google Colab responds with HTTP 401 Unauthorized.
+func WithTokenRefresher(refresher TokenRefresher) Option {
+	return func(cfg *colabClientConfig) {
+		cfg.tokenRefresher = refresher
+	}
+}
+
 // ColabOneColabClient communicates with Google Colab's /tun/m/* control plane.
 // It is immutable after construction and safe for concurrent use.
 type ColabOneColabClient struct {
@@ -75,6 +88,7 @@ type ColabOneColabClient struct {
 	colabAPIDomain string
 	httpClient     *http.Client
 	tokenProvider  TokenProvider
+	tokenRefresher TokenRefresher
 }
 
 // NewColabOneColabClient creates a Colab control-plane HTTP client using
@@ -119,6 +133,7 @@ func NewColabOneColabClient(tokenProvider func(ctx context.Context) (string, err
 		colabAPIDomain: cfg.colabAPIDomain,
 		httpClient:     httpClient,
 		tokenProvider:  tokenProvider,
+		tokenRefresher: cfg.tokenRefresher,
 	}
 }
 
@@ -171,21 +186,72 @@ func (c *ColabOneColabClient) DoAuthorized(ctx context.Context, req *http.Reques
 		return nil, &ColabOneAuthError{Err: errors.New("colabclient: empty OAuth access token")}
 	}
 
-	outReq := req.Clone(ctx)
-	if outReq.Header == nil {
-		outReq.Header = make(http.Header)
-	}
-	outReq.Header.Set("Accept", "application/json")
-	outReq.Header.Set(HeaderColabClientAgent, ColabClientAgent)
-	outReq.Header.Set("Authorization", "Bearer "+token)
+	buildAuthorizedReq := func(bearer string, replayBody bool) (*http.Request, error) {
+		outReq := req.Clone(ctx)
+		if replayBody && req.Body != nil {
+			if req.GetBody == nil {
+				return nil, errors.New("colabclient: request body is not replayable")
+			}
+			bodyCopy, bodyErr := req.GetBody()
+			if bodyErr != nil {
+				return nil, bodyErr
+			}
+			outReq.Body = bodyCopy
+		}
+		if outReq.Header == nil {
+			outReq.Header = make(http.Header)
+		}
+		outReq.Header.Set("Accept", "application/json")
+		outReq.Header.Set(HeaderColabClientAgent, ColabClientAgent)
+		outReq.Header.Set("Authorization", "Bearer "+bearer)
 
-	if sameOriginHost(outReq.URL, c.colabDomainURL) {
-		q := outReq.URL.Query()
-		q.Set("authuser", "0")
-		outReq.URL.RawQuery = q.Encode()
+		if sameOriginHost(outReq.URL, c.colabDomainURL) {
+			q := outReq.URL.Query()
+			q.Set("authuser", "0")
+			outReq.URL.RawQuery = q.Encode()
+		}
+		return outReq, nil
 	}
 
-	return c.httpClient.Do(outReq)
+	outReq, err := buildAuthorizedReq(token, false)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.httpClient.Do(outReq)
+	if err != nil || resp == nil {
+		return resp, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized &&
+		c.tokenRefresher != nil &&
+		(req.Body == nil || req.GetBody != nil) {
+		freshToken, refErr := c.tokenRefresher(ctx, token)
+		if refErr != nil {
+			var te interface{ IsTransportError() bool }
+			var vse interface{ IsVaultStorageError() bool }
+			if errors.Is(refErr, context.Canceled) ||
+				errors.Is(refErr, context.DeadlineExceeded) ||
+				(errors.As(refErr, &te) && te.IsTransportError()) ||
+				(errors.As(refErr, &vse) && vse.IsVaultStorageError()) {
+				if resp.Body != nil {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+					_ = resp.Body.Close()
+				}
+				return nil, refErr
+			}
+		}
+		freshToken = strings.TrimSpace(freshToken)
+		if refErr == nil && freshToken != "" && freshToken != token {
+			retryReq, buildErr := buildAuthorizedReq(freshToken, true)
+			if buildErr == nil {
+				if resp.Body != nil {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+					_ = resp.Body.Close()
+				}
+				return c.httpClient.Do(retryReq)
+			}
+		}
+	}
+	return resp, nil
 }
 
 // GetConsumptionUserInfo fetches account-level compute unit balance, hourly

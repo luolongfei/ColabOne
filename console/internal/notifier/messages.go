@@ -174,22 +174,29 @@ var colabOneLocaleCatalog = map[string]colabOneLocaleMessages{
 // NormalizeLocale normalizes arbitrary locale tags into one of ColabOne's 6
 // supported locales (zh-CN, zh-TW, zh-HK, en-US, ja-JP, ko-KR), defaulting to zh-CN.
 func NormalizeLocale(raw string) string {
-	clean := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(raw, "_", "-")))
+	clean := strings.TrimSpace(raw)
+	if idx := strings.IndexAny(clean, ".@"); idx >= 0 {
+		clean = clean[:idx]
+	}
+	clean = strings.ToLower(strings.ReplaceAll(clean, "_", "-"))
 	if clean == "" {
 		return "zh-CN"
 	}
+	hasPrefixToken := func(prefix string) bool {
+		return clean == prefix || strings.HasPrefix(clean, prefix+"-")
+	}
 	switch {
-	case clean == "zh-tw" || clean == "zh-hant-tw" || clean == "zh-hant":
-		return "zh-TW"
-	case clean == "zh-hk" || clean == "zh-mo" || clean == "zh-hant-hk" || clean == "zh-hant-mo":
+	case hasPrefixToken("zh-hk") || hasPrefixToken("zh-mo") || hasPrefixToken("zh-hant-hk") || hasPrefixToken("zh-hant-mo") || hasPrefixToken("yue"):
 		return "zh-HK"
-	case clean == "zh" || strings.HasPrefix(clean, "zh-cn") || strings.HasPrefix(clean, "zh-sg") || strings.HasPrefix(clean, "zh-hans"):
+	case hasPrefixToken("zh-tw") || hasPrefixToken("zh-hant"):
+		return "zh-TW"
+	case clean == "zh" || hasPrefixToken("zh-cn") || hasPrefixToken("zh-sg") || hasPrefixToken("zh-hans") || strings.HasPrefix(clean, "zh-u-"):
 		return "zh-CN"
-	case clean == "en" || strings.HasPrefix(clean, "en-"):
+	case hasPrefixToken("en"):
 		return "en-US"
-	case clean == "ja" || strings.HasPrefix(clean, "ja-"):
+	case hasPrefixToken("ja"):
 		return "ja-JP"
-	case clean == "ko" || strings.HasPrefix(clean, "ko-"):
+	case hasPrefixToken("ko"):
 		return "ko-KR"
 	default:
 		return "zh-CN"

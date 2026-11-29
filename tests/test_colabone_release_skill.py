@@ -1051,22 +1051,39 @@ class GitHubActionsClientTests(unittest.TestCase):
             "request",
             return_value=(302, {"Location": "https://storage.example/log"}, b""),
         ), patch.object(
-            ACTIONS.urllib.request, "urlopen", return_value=response
+            self.client.download_opener, "open", return_value=response
         ) as download:
             output = Path(directory) / "job.log"
             self.client.download("actions/jobs/99/logs", output)
             self.assertEqual(output.read_bytes(), b"original log\n")
             download.assert_called_once_with("https://storage.example/log", timeout=30)
 
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            self.client,
-            "request",
-            return_value=(302, {"Location": "http://storage.example/log"}, b""),
+        for bad_url in (
+            "http://storage.example/log",
+            "https://:secret@storage.example/log",
+            "https://user:secret@storage.example/log",
         ):
-            output = Path(directory) / "job.log"
-            with self.assertRaises(ACTIONS.ColabOneActionsError):
-                self.client.download("actions/jobs/99/logs", output)
-            self.assertFalse(output.exists())
+            with tempfile.TemporaryDirectory() as directory, patch.object(
+                self.client,
+                "request",
+                return_value=(302, {"Location": bad_url}, b""),
+            ):
+                output = Path(directory) / "job.log"
+                with self.assertRaises(ACTIONS.ColabOneActionsError):
+                    self.client.download("actions/jobs/99/logs", output)
+                self.assertFalse(output.exists())
+
+        # Secondary redirect handler also blocks HTTPS-to-HTTP downgrade and embedded credentials.
+        handler = ACTIONS._HTTPSOnlyRedirectHandler()
+        for bad_target in (
+            "http://storage.example/downgraded",
+            "https://:pw@storage.example/creds",
+        ):
+            with self.assertRaises(ACTIONS.ColabOneActionsError) as err:
+                handler.redirect_request(
+                    MagicMock(), None, 302, "Found", {}, bad_target
+                )
+            self.assertEqual(err.exception.details["code"], "invalid_log_redirect")
 
     def test_download_cleans_partial_files_and_preserves_existing_file(self) -> None:
         response = MagicMock()
@@ -1077,7 +1094,7 @@ class GitHubActionsClientTests(unittest.TestCase):
             self.client,
             "request",
             return_value=(302, {"Location": "https://storage.example/log"}, b""),
-        ), patch.object(ACTIONS.urllib.request, "urlopen", return_value=response):
+        ), patch.object(self.client.download_opener, "open", return_value=response):
             output = Path(directory) / "job.log"
             with self.assertRaises(ACTIONS.ColabOneActionsError) as error:
                 self.client.download("actions/jobs/99/logs", output)
@@ -1128,6 +1145,24 @@ class GitHubActionsClientTests(unittest.TestCase):
             result = ACTIONS.colabone_inspect_release(self.client, "v0.2.0-rc.1")
         self.assertFalse(result["assets_complete"])
         self.assertTrue(result["prerelease"])
+
+        # Draft release 404 on /releases/tags/<tag> falls back to listing /releases.
+        not_found = ACTIONS.ColabOneActionsError(
+            "http_error", status=404, method="GET", endpoint="releases/tags/v0.2.0-rc.1"
+        )
+        with patch.object(self.client, "json", side_effect=not_found), patch.object(
+            self.client,
+            "request",
+            return_value=(
+                200,
+                {},
+                json.dumps([_sample_release("v0.1.0"), draft_release]).encode("utf-8"),
+            ),
+        ):
+            fallback = ACTIONS.colabone_inspect_release(self.client, "v0.2.0-rc.1")
+        self.assertTrue(fallback["draft"])
+        self.assertFalse(fallback["assets_complete"])
+        self.assertEqual(fallback["tag_name"], "v0.2.0-rc.1")
 
 
 class GitHubActionsRetryAndOutputTests(unittest.TestCase):

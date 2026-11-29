@@ -901,6 +901,7 @@ type bracketContext struct {
 	lastEscSpan      quotedSpan
 	lastEscMatcher   *bracketMatcher
 	braceClose       map[int]int
+	failedJSONBraces map[int]bool
 }
 
 func (c *bracketContext) init() {
@@ -1650,7 +1651,12 @@ func redactKeyValueSecrets(text string) string {
 		} else if valStart < len(text) && text[valStart] == '{' {
 			closeIdx, limit := bctx.matchBraceClose(valStart)
 			if closeIdx >= 0 {
-				if redacted, ok := redactSecretJSONObject(text[valStart : closeIdx+1]); ok {
+				var redacted string
+				var ok bool
+				if !bctx.failedJSONBraces[valStart] {
+					redacted, ok = redactSecretJSONObjectWithMemo(text, valStart, closeIdx+1, &bctx.failedJSONBraces)
+				}
+				if ok {
 					b.WriteString(text[cursor:valStart])
 					b.WriteString(redacted)
 					cursor = closeIdx + 1
@@ -1720,10 +1726,20 @@ const (
 	jsonStateArrComma
 )
 
+type jsonRedactFrame struct {
+	state   jsonRedactState
+	openIdx int // absolute byte offset of opening '{' for object frames; -1 for arrays
+}
+
 // redactSecretJSONObject redacts all non-empty quoted string values inside a
 // balanced JSON/Python-dict object bound to a secret key while preserving
 // object keys, empty strings, bare JSON scalars, and structure.
 func redactSecretJSONObject(s string) (string, bool) {
+	return redactSecretJSONObjectWithMemo(s, 0, len(s), nil)
+}
+
+func redactSecretJSONObjectWithMemo(full string, baseOffset, endOffset int, failedMemo *map[int]bool) (string, bool) {
+	s := full[baseOffset:endOffset]
 	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
 		return "", false
 	}
@@ -1731,7 +1747,21 @@ func redactSecretJSONObject(s string) (string, bool) {
 	b.Grow(len(s) + 16)
 	b.WriteByte('{')
 	pos := 1
-	stack := []jsonRedactState{jsonStateObjKey}
+	stack := []jsonRedactFrame{{state: jsonStateObjKey, openIdx: baseOffset}}
+
+	markFailed := func() (string, bool) {
+		if failedMemo != nil {
+			if *failedMemo == nil {
+				*failedMemo = make(map[int]bool)
+			}
+			for _, f := range stack {
+				if f.openIdx >= 0 {
+					(*failedMemo)[f.openIdx] = true
+				}
+			}
+		}
+		return "", false
+	}
 
 	for len(stack) > 0 && pos < len(s) {
 		wsEnd := skipUnicodeSpace(s, pos)
@@ -1743,7 +1773,7 @@ func redactSecretJSONObject(s string) (string, bool) {
 			break
 		}
 		topIdx := len(stack) - 1
-		switch stack[topIdx] {
+		switch stack[topIdx].state {
 		case jsonStateObjKey:
 			if s[pos] == '}' {
 				b.WriteByte('}')
@@ -1753,37 +1783,41 @@ func redactSecretJSONObject(s string) (string, bool) {
 			}
 			openDelim, content, closeDelim, nextPos, ok := scanQuotedString(s, pos)
 			if !ok || closeDelim == "" {
-				return "", false
+				return markFailed()
 			}
 			b.WriteString(openDelim)
 			b.WriteString(content)
 			b.WriteString(closeDelim)
 			pos = nextPos
-			stack[topIdx] = jsonStateObjColon
+			stack[topIdx].state = jsonStateObjColon
 
 		case jsonStateObjColon:
 			if s[pos] != ':' {
-				return "", false
+				return markFailed()
 			}
 			b.WriteByte(':')
 			pos++
-			stack[topIdx] = jsonStateObjValue
+			stack[topIdx].state = jsonStateObjValue
 
 		case jsonStateObjValue:
 			if markerLen := matchRedactionPlaceholderPrefix(s[pos:]); markerLen > 0 {
 				b.WriteString(redactedValue)
 				pos = scanUnquotedSecretTail(s, pos+markerLen)
-				stack[topIdx] = jsonStateObjComma
+				stack[topIdx].state = jsonStateObjComma
 			} else if s[pos] == '{' {
+				openAbs := baseOffset + pos
+				if failedMemo != nil && (*failedMemo)[openAbs] {
+					return markFailed()
+				}
 				b.WriteByte('{')
 				pos++
-				stack[topIdx] = jsonStateObjComma
-				stack = append(stack, jsonStateObjKey)
+				stack[topIdx].state = jsonStateObjComma
+				stack = append(stack, jsonRedactFrame{state: jsonStateObjKey, openIdx: openAbs})
 			} else if s[pos] == '[' {
 				b.WriteByte('[')
 				pos++
-				stack[topIdx] = jsonStateObjComma
-				stack = append(stack, jsonStateArrValue)
+				stack[topIdx].state = jsonStateObjComma
+				stack = append(stack, jsonRedactFrame{state: jsonStateArrValue, openIdx: -1})
 			} else if openDelim, content, closeDelim, nextPos, ok := scanQuotedString(s, pos); ok && closeDelim != "" {
 				b.WriteString(openDelim)
 				if content != "" {
@@ -1791,30 +1825,30 @@ func redactSecretJSONObject(s string) (string, bool) {
 				}
 				b.WriteString(closeDelim)
 				pos = nextPos
-				stack[topIdx] = jsonStateObjComma
+				stack[topIdx].state = jsonStateObjComma
 			} else if end, ok := scanJSONBareScalar(s, pos); ok {
 				b.WriteString(s[pos:end])
 				pos = end
-				stack[topIdx] = jsonStateObjComma
+				stack[topIdx].state = jsonStateObjComma
 			} else if end := scanUnquotedSecretTail(s, pos); end > pos {
 				b.WriteString(redactedValue)
 				pos = end
-				stack[topIdx] = jsonStateObjComma
+				stack[topIdx].state = jsonStateObjComma
 			} else {
-				return "", false
+				return markFailed()
 			}
 
 		case jsonStateObjComma:
 			if s[pos] == ',' {
 				b.WriteByte(',')
 				pos++
-				stack[topIdx] = jsonStateObjKey
+				stack[topIdx].state = jsonStateObjKey
 			} else if s[pos] == '}' {
 				b.WriteByte('}')
 				pos++
 				stack = stack[:topIdx]
 			} else {
-				return "", false
+				return markFailed()
 			}
 
 		case jsonStateArrValue:
@@ -1825,17 +1859,21 @@ func redactSecretJSONObject(s string) (string, bool) {
 			} else if markerLen := matchRedactionPlaceholderPrefix(s[pos:]); markerLen > 0 {
 				b.WriteString(redactedValue)
 				pos = scanUnquotedSecretTail(s, pos+markerLen)
-				stack[topIdx] = jsonStateArrComma
+				stack[topIdx].state = jsonStateArrComma
 			} else if s[pos] == '{' {
+				openAbs := baseOffset + pos
+				if failedMemo != nil && (*failedMemo)[openAbs] {
+					return markFailed()
+				}
 				b.WriteByte('{')
 				pos++
-				stack[topIdx] = jsonStateArrComma
-				stack = append(stack, jsonStateObjKey)
+				stack[topIdx].state = jsonStateArrComma
+				stack = append(stack, jsonRedactFrame{state: jsonStateObjKey, openIdx: openAbs})
 			} else if s[pos] == '[' {
 				b.WriteByte('[')
 				pos++
-				stack[topIdx] = jsonStateArrComma
-				stack = append(stack, jsonStateArrValue)
+				stack[topIdx].state = jsonStateArrComma
+				stack = append(stack, jsonRedactFrame{state: jsonStateArrValue, openIdx: -1})
 			} else if openDelim, content, closeDelim, nextPos, ok := scanQuotedString(s, pos); ok && closeDelim != "" {
 				b.WriteString(openDelim)
 				if content != "" {
@@ -1843,37 +1881,37 @@ func redactSecretJSONObject(s string) (string, bool) {
 				}
 				b.WriteString(closeDelim)
 				pos = nextPos
-				stack[topIdx] = jsonStateArrComma
+				stack[topIdx].state = jsonStateArrComma
 			} else if end, ok := scanJSONBareScalar(s, pos); ok {
 				b.WriteString(s[pos:end])
 				pos = end
-				stack[topIdx] = jsonStateArrComma
+				stack[topIdx].state = jsonStateArrComma
 			} else if end := scanUnquotedSecretTail(s, pos); end > pos {
 				b.WriteString(redactedValue)
 				pos = end
-				stack[topIdx] = jsonStateArrComma
+				stack[topIdx].state = jsonStateArrComma
 			} else {
-				return "", false
+				return markFailed()
 			}
 
 		case jsonStateArrComma:
 			if s[pos] == ',' {
 				b.WriteByte(',')
 				pos++
-				stack[topIdx] = jsonStateArrValue
+				stack[topIdx].state = jsonStateArrValue
 			} else if s[pos] == ']' {
 				b.WriteByte(']')
 				pos++
 				stack = stack[:topIdx]
 			} else {
-				return "", false
+				return markFailed()
 			}
 		}
 	}
 	if len(stack) == 0 && pos == len(s) {
 		return b.String(), true
 	}
-	return "", false
+	return markFailed()
 }
 
 // redactUnclosedSecretJSONObject redacts scalar string values inside a truncated

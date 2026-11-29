@@ -4,15 +4,14 @@
   let storedLocale = "";
   try {
     choice = localStorage.getItem("colabone.appearance") || "system";
-    const isShareRoute =
-      location.pathname === "/share" ||
-      location.pathname.startsWith("/share/") ||
-      location.pathname === "/gallery" ||
-      location.pathname.startsWith("/gallery/");
-    storedLocale =
-      localStorage.getItem(
-        isShareRoute ? "colabone.share.locale" : "colabone.locale",
-      ) || "";
+    const pathname = String(location.pathname || "");
+    const localeKey =
+      pathname === "/gallery" || pathname.startsWith("/gallery/")
+        ? "colabone.gallery.locale"
+        : pathname === "/share" || pathname.startsWith("/share/")
+          ? "colabone.share.locale"
+          : "colabone.locale";
+    storedLocale = localStorage.getItem(localeKey) || "";
   } catch {}
   const dark =
     choice === "dark" ||
@@ -22,11 +21,18 @@
   document.documentElement.style.colorScheme = dark ? "dark" : "light";
 
   const matchLocale = (raw) => {
-    const s = String(raw || "").trim().replace(/_/g, "-").toLowerCase();
+    const s = String(raw || "")
+      .trim()
+      .split(".")[0]
+      .split("@")[0]
+      .replace(/_/g, "-")
+      .toLowerCase();
     if (!s) return "";
     if (
       s === "zh-hk" ||
+      s.startsWith("zh-hk-") ||
       s === "zh-mo" ||
+      s.startsWith("zh-mo-") ||
       s.startsWith("zh-hant-hk") ||
       s.startsWith("zh-hant-mo") ||
       s === "yue" ||
@@ -34,8 +40,18 @@
     ) {
       return "zh-HK";
     }
-    if (s === "zh-tw" || s.startsWith("zh-hant")) return "zh-TW";
-    if (s === "zh" || s === "zh-cn" || s === "zh-sg" || s.startsWith("zh-hans")) {
+    if (s === "zh-tw" || s.startsWith("zh-tw-") || s.startsWith("zh-hant")) {
+      return "zh-TW";
+    }
+    if (
+      s === "zh" ||
+      s === "zh-cn" ||
+      s.startsWith("zh-cn-") ||
+      s === "zh-sg" ||
+      s.startsWith("zh-sg-") ||
+      s.startsWith("zh-hans") ||
+      s.startsWith("zh-")
+    ) {
       return "zh-CN";
     }
     if (s === "ja" || s.startsWith("ja-")) return "ja-JP";

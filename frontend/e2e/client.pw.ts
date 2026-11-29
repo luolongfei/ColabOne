@@ -10961,11 +10961,11 @@ test("Reference photo lightbox supports left/right switching and latest complete
   await page.keyboard.press("Escape");
   await expect(posePreviewModal).toHaveCount(0);
 
-  // Close parameter drawer to test the workflow page completion banner.
+  // Close parameter drawer to test the bottom-dock completion banner.
   await paramDrawer.locator(".ant-drawer-close").click();
   await expect(paramDrawer).not.toBeVisible();
 
-  // 3. Running task shows progress bar; completion replaces that exact slot with the latest completed banner.
+  // 3. Running task shows bottom progress dock; completion replaces that exact bottom dock slot with the latest completed banner.
   const nowSec = Math.floor(Date.now() / 1000);
   const completedAtSec = nowSec;
   const expectedClock = await page.evaluate((sec: number) => {
@@ -10989,7 +10989,10 @@ test("Reference photo lightbox supports left/right switching and latest complete
     ];
   }, completedAtSec);
 
-  await expect(page.locator(".co-comfy-task-banner")).toBeVisible();
+  const runningBottomDock = page.locator(".co-task-dock:not(.co-task-dock-completed)");
+  await expect(runningBottomDock).toBeVisible();
+  const runningDockBox = await runningBottomDock.boundingBox();
+  expect(runningDockBox).not.toBeNull();
   await expect(page.getByTestId("comfy-latest-completed-banner")).toHaveCount(0);
 
   await page.evaluate((ts: number) => {
@@ -11052,6 +11055,16 @@ test("Reference photo lightbox supports left/right switching and latest complete
 
   const completedBanner = page.getByTestId("comfy-latest-completed-banner");
   await expect(completedBanner).toBeVisible();
+  // Verify the banner sits in the bottom `.co-task-dock` slot (NOT in the top engine card).
+  await expect(completedBanner).toHaveClass(/co-task-dock-completed/);
+  await expect(
+    page.locator(".co-comfy-engine-card [data-testid='comfy-latest-completed-banner']"),
+  ).toHaveCount(0);
+  const completedDockBox = await completedBanner.boundingBox();
+  expect(completedDockBox).not.toBeNull();
+  expect(
+    Math.abs((completedDockBox!.y + completedDockBox!.height) - (runningDockBox!.y + runningDockBox!.height)),
+  ).toBeLessThanOrEqual(8);
   await expect(
     completedBanner.getByTestId("comfy-latest-completed-text"),
   ).toContainText(`${expectedClock} 已完成「AI 模特换装棚拍」`);
@@ -11059,8 +11072,9 @@ test("Reference photo lightbox supports left/right switching and latest complete
     completedBanner.getByTestId("comfy-latest-completed-count"),
   ).toHaveText("共 2 件作品");
 
-  // 4. Clicking "点击查看" opens BOTH the Outputs drawer and the Output Gallery modal on the first deliverable.
+  // 4. Clicking "查看" ONCE opens BOTH the Outputs drawer and the Output Gallery modal on the first deliverable AND immediately closes the bottom banner.
   await completedBanner.getByTestId("comfy-latest-completed-view-btn").click();
+  await expect(completedBanner).toHaveCount(0);
   const outputsDrawer = page.locator(
     ".co-comfy-outputs-drawer-root .ant-drawer-content",
   );
@@ -11069,21 +11083,17 @@ test("Reference photo lightbox supports left/right switching and latest complete
   await expect(galleryModal).toBeVisible();
   await expect(galleryModal).toContainText("01_正面标准站姿.png");
 
-  // Close gallery modal and outputs drawer, then verify dismiss works and reappears on a newer run.
+  // Close gallery modal and outputs drawer; banner stays closed even when navigating away and back.
   await galleryModal.getByTestId("output-gallery-close").click();
   await expect(galleryModal).not.toBeVisible();
   await outputsDrawer.locator(".ant-drawer-close").click();
   await expect(outputsDrawer).not.toBeVisible();
-
-  await completedBanner.getByTestId("comfy-latest-completed-dismiss-btn").click();
   await expect(completedBanner).toHaveCount(0);
 
-  // Switching away to Settings and back to ComfyUI keeps the dismissed banner hidden.
+  // Switch to Settings, then complete a newer run -> bottom banner appears even on Settings, and clicking "忽略" ONCE closes it persistently.
   await navItem(page, "设置").click();
-  await navItem(page, "ComfyUI").click();
   await expect(completedBanner).toHaveCount(0);
 
-  // Newer run completes: banner reappears with updated workflow info.
   const newerSec = completedAtSec + 3;
   await page.evaluate((ts: number) => {
     const s = (window as any).__state;
@@ -11121,4 +11131,53 @@ test("Reference photo lightbox supports left/right switching and latest complete
   await expect(
     completedBanner.getByTestId("comfy-latest-completed-text"),
   ).toContainText("口播数字人");
+
+  await completedBanner.getByTestId("comfy-latest-completed-dismiss-btn").click();
+  await expect(completedBanner).toHaveCount(0);
+
+  // Switching to ComfyUI keeps the dismissed banner hidden.
+  await navItem(page, "ComfyUI").click();
+  await expect(completedBanner).toHaveCount(0);
+
+  // One more run completes while on Settings -> clicking "查看" jumps directly to ComfyUI Outputs + Gallery modal AND closes the banner!
+  await navItem(page, "设置").click();
+  const thirdSec = completedAtSec + 6;
+  await page.evaluate((ts: number) => {
+    const s = (window as any).__state;
+    s.runtime.tasks = [
+      {
+        id: "task-digital-human-e2e-3",
+        kind: "comfyui_run",
+        model_id: "digital-human-infinitetalk",
+        state: "completed",
+        progress: 1,
+        message: "已完成",
+        created_at: ts - 10,
+        finished_at: ts,
+        elapsed_seconds: 10,
+      },
+    ];
+    s.comfy_outputs = [
+      {
+        id: "55555555555555555555555555555555",
+        workflow_id: "digital-human-infinitetalk",
+        workflow_name: "口播数字人",
+        filename: "avatar_jump.mp4",
+        extension: "mp4",
+        mime: "video/mp4",
+        kind: "video",
+        size: 612000,
+        created_at: ts,
+        elapsed: 10,
+        task_id: "task-digital-human-e2e-3",
+      },
+      ...s.comfy_outputs,
+    ];
+  }, thirdSec);
+  await expect(completedBanner).toBeVisible();
+  await completedBanner.getByTestId("comfy-latest-completed-view-btn").click();
+  await expect(completedBanner).toHaveCount(0);
+  await expect(outputsDrawer).toBeVisible();
+  await expect(galleryModal).toBeVisible();
+  await expect(galleryModal).toContainText("avatar_jump.mp4");
 });

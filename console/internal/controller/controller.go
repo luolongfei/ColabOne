@@ -727,6 +727,9 @@ func (c *ColabOneController) saveActiveToCacheWithSessionsLocked(sessions map[st
 		tcCopy[k] = v
 	}
 	entry.TaskLogCursor = tcCopy
+	entry.LastHeartbeat = c.lastHeartbeat
+	entry.LastConfig = c.lastConfig
+	entry.LastLegacyKeepalive = c.lastLegacyKeepalive
 	if rtState == "ready" || rtState == "releasing" || len(c.taskActivity) > 0 {
 		entry.TaskActivitySeeded = true
 	}
@@ -816,6 +819,9 @@ func (c *ColabOneController) activateCachedWithSessionsLocked(endpoint string, s
 			}
 			c.taskActivity = taCopy
 			c.taskLogCursor = tcCopy
+			c.lastHeartbeat = entry.LastHeartbeat
+			c.lastConfig = entry.LastConfig
+			c.lastLegacyKeepalive = entry.LastLegacyKeepalive
 			return
 		}
 	}
@@ -830,6 +836,11 @@ func (c *ColabOneController) activateCachedWithSessionsLocked(endpoint string, s
 	c.remoteWorkflowVersions = make(map[string]float64)
 	c.taskActivity = make(map[string]taskActivitySig)
 	c.taskLogCursor = make(map[string]int64)
+	c.lastHeartbeat = 0
+	c.lastConfig = 0
+	c.lastLegacyKeepalive = 0
+	c.lastCUReleasePoll = 0
+	c.lastCUAutoReleaseAttempt = 0
 }
 
 func (c *ColabOneController) enrichInstances(account map[string]any) []map[string]any {
@@ -1436,6 +1447,9 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 	c.lastAuth = 0
 	c.lastConfig = 0
 	c.lastHeartbeat = 0
+	c.lastLegacyKeepalive = 0
+	c.lastCUReleasePoll = 0
+	c.lastCUAutoReleaseAttempt = 0
 	c.pendingTouch = false
 	c.lastTouch = 0
 	c.releasePlan = nil
@@ -1586,7 +1600,7 @@ func (c *ColabOneController) updateWithSessionsLocked(values map[string]any, ses
 			if lbl, ok := stateLabels[newState]; ok {
 				queueLog(lbl, "GPU", "info")
 			}
-			if newState == "disconnected" && prevState == "ready" {
+			if newState == "disconnected" && prevState == "ready" && !isRuntimeWorkflowAutoReleasing(previous) {
 				ep := firstNonEmpty(asString(rt["id"]), asString(previous["id"]), activeEP)
 				gpuName := firstNonEmpty(
 					asString(asMap(rt["gpu"])["name"]),
@@ -1972,6 +1986,29 @@ func (c *ColabOneController) endCUUsageRunIfNoExternal(acct map[string]any, rele
 			}
 			if ep != "" && !released[ep] {
 				// Another live (external) instance is still running on this account.
+				return
+			}
+		}
+	} else {
+		// On transient provider.Account() failure, inspect cached account instances
+		// so we never prematurely close an active CU run while an external instance
+		// is still known to be running.
+		c.mu.Lock()
+		cachedAcct := deepCopyMap(asMap(c.data["account"]))
+		c.mu.Unlock()
+		if cachedAcct != nil {
+			cachedInsts := asMapSlice(cachedAcct["instances"])
+			if len(cachedInsts) > 0 {
+				for _, inst := range cachedInsts {
+					ep := strings.TrimSpace(asString(inst["endpoint"]))
+					if ep == "" {
+						ep = strings.TrimSpace(asString(inst["id"]))
+					}
+					if ep != "" && !released[ep] {
+						return
+					}
+				}
+			} else if n, ok := asInt(cachedAcct["assignments"]); ok && n > len(released) {
 				return
 			}
 		}
@@ -2614,6 +2651,11 @@ func (c *ColabOneController) UpgradeService(ctx context.Context, force, restore 
 	targetEndpoint := c.activeEndpoint()
 	var restorePlan map[string]any
 
+	c.mu.Lock()
+	preDrive := asMap(asMap(c.data["runtime"])["drive"])
+	wasHeadlessDriveConnected := asBool(preDrive["connected"]) && asString(preDrive["mode"]) != "colab_drivefs"
+	c.mu.Unlock()
+
 	if force {
 		var err error
 		restorePlan, err = c.prepareRemoteForUpgrade(ctx, targetEndpoint)
@@ -2633,6 +2675,20 @@ func (c *ColabOneController) UpgradeService(ctx context.Context, force, restore 
 	c.log("正在刷新远端服务状态", "GPU", "info")
 	if err := c.RefreshRemote(ctx, targetEndpoint); err != nil {
 		return err
+	}
+	if wasHeadlessDriveConnected {
+		c.mu.Lock()
+		postDrive := asMap(asMap(c.data["runtime"])["drive"])
+		driveDisconnectedAfterUpgrade := !asBool(postDrive["connected"])
+		c.mu.Unlock()
+		if driveDisconnectedAfterUpgrade {
+			c.log("正在重新挂载 Google 云盘（ColabOne_Drive）", "云盘", "info")
+			if _, err := c.remote(ctx, "POST", "drive/connect", nil, targetEndpoint, 180*time.Second); err != nil {
+				c.log("服务热更新后自动重连 Google 云盘失败，请手动重连："+SafeMessage(err.Error()), "云盘", "warning")
+			} else {
+				_ = c.RefreshRemote(ctx, targetEndpoint)
+			}
+		}
 	}
 	c.log("正在重新同步空闲自动释放策略", "GPU", "info")
 	if err := c.ConfigureRemote(ctx, targetEndpoint); err != nil {
@@ -2845,7 +2901,7 @@ func (c *ColabOneController) processSecondaryRuntimeNotificationsLocked(
 
 	prevState := asString(prevRT["state"])
 	newState := asString(nextRT["state"])
-	if newState == "disconnected" && prevState == "ready" {
+	if newState == "disconnected" && prevState == "ready" && !isRuntimeWorkflowAutoReleasing(prevRT) {
 		gpuName := firstNonEmpty(
 			asString(asMap(nextRT["gpu"])["name"]),
 			asString(asMap(prevRT["gpu"])["name"]),
@@ -4025,20 +4081,31 @@ func (c *ColabOneController) releaseEndpoint(ctx context.Context, force bool, sk
 
 	nextActive := c.activeEndpoint()
 	if nextActive != "" && nextActive != target {
-		c.activateCached(nextActive)
-		c.log(fmt.Sprintf("已释放 %s，当前切换至 %s", target, nextActive), "GPU", "info")
+		if nextActive != activeEP {
+			c.activateCached(nextActive)
+			c.log(fmt.Sprintf("已释放 %s，当前切换至 %s", target, nextActive), "GPU", "info")
+		} else {
+			// A secondary instance was released while activeEP remains active: keep
+			// live active state intact instead of overwriting it from instanceStates.
+			c.log(fmt.Sprintf("已释放 %s，当前保持 %s", target, nextActive), "GPU", "info")
+		}
 	} else {
 		c.mu.Lock()
+		c.lastHeartbeat = 0
+		c.lastConfig = 0
+		c.lastLegacyKeepalive = 0
+		c.lastCUReleasePoll = 0
+	c.lastCUAutoReleaseAttempt = 0
 		c.remoteWorkflowVersions = make(map[string]float64)
 		c.taskActivity = make(map[string]taskActivitySig)
 		c.taskLogCursor = make(map[string]int64)
 		clear(c.autoReleaseTasks)
 		clear(c.notifiedTasks)
 		pendingLogs := c.updateLocked(map[string]any{
-			"runtime":       map[string]any{"state": "stopped"},
-			"models":        c.Presets(),
-			"workflows":     c.mergeWorkflowsLocked(nil),
-			"tts_engines":   c.builtinTtsEngines(),
+			"runtime":              map[string]any{"state": "stopped"},
+			"models":               c.Presets(),
+			"workflows":            c.mergeWorkflowsLocked(nil),
+			"tts_engines":          c.builtinTtsEngines(),
 			"comfy_outputs":        []any{},
 			"live_avatars":         []map[string]any{},
 			"live_driving_motions": []map[string]any{},
@@ -4053,8 +4120,10 @@ func (c *ColabOneController) releaseEndpoint(ctx context.Context, force bool, sk
 		c.log("正在刷新账号计费与实例清单", "计费", "info")
 		acctGen, acctCreds := c.snapshotAccountGuard()
 		if acct, err := c.provider.Account(ctx); err == nil && acct != nil {
+			applied := false
 			if _, hasLoggedIn := acct["logged_in"]; hasLoggedIn {
-				if c.applyAccountRefreshIfCurrent(acctGen, acctCreds, acct, nowUnixFloat()) {
+				applied = c.applyAccountRefreshIfCurrent(acctGen, acctCreds, acct, nowUnixFloat())
+				if applied {
 					c.observerWake.Set()
 					assignments, _ := asInt(acct["assignments"])
 					rate, _ := asFloat(acct["rate"])
@@ -4065,8 +4134,10 @@ func (c *ColabOneController) releaseEndpoint(ctx context.Context, force bool, sk
 					)
 				}
 			}
-			c.endCUUsageRunIfNoExternal(acct, target)
-		} else {
+			if applied || c.accountGen.Load() == acctGen {
+				c.endCUUsageRunIfNoExternal(acct, target)
+			}
+		} else if c.accountGen.Load() == acctGen {
 			c.endCUUsageRunIfNoExternal(nil, target)
 		}
 	} else {
@@ -4080,11 +4151,14 @@ func (c *ColabOneController) PreviewReleaseAll(ctx context.Context) (map[string]
 	if c.provider == nil {
 		return nil, errors.New("Provider 未配置")
 	}
+	acctGen, acctCreds := c.snapshotAccountGuard()
 	account, err := c.provider.Account(ctx)
 	if err != nil {
 		return nil, err
 	}
-	c.Update(map[string]any{"account": account})
+	if !c.applyAccountRefreshIfCurrent(acctGen, acctCreds, account, nowUnixFloat()) {
+		return nil, errors.New("账号状态已变化，请重新点击停止")
+	}
 	enriched := c.enrichInstances(account)
 	sub := ""
 	if c.auth != nil {
@@ -4094,12 +4168,19 @@ func (c *ColabOneController) PreviewReleaseAll(ctx context.Context) (map[string]
 		}
 		sub = asString(prof["sub"])
 	}
+	if c.accountGen.Load() != acctGen {
+		return nil, errors.New("账号状态已变化，请重新点击停止")
+	}
 	plan := &releasePlanState{
 		ID:         generateTokenHex(16),
 		Instances:  deepCopyMapSlice(enriched),
 		AccountSub: sub,
 	}
 	c.mu.Lock()
+	if c.accountGen.Load() != acctGen {
+		c.mu.Unlock()
+		return nil, errors.New("账号状态已变化，请重新点击停止")
+	}
 	c.releasePlan = plan
 	c.mu.Unlock()
 	return map[string]any{"id": plan.ID, "instances": enriched}, nil
@@ -4176,7 +4257,9 @@ func (c *ColabOneController) ReleaseAll(ctx context.Context, planID string, forc
 		c.log("已选择强制释放，跳过远端收尾检查", "GPU", "warning")
 	}
 
+	var releaseRes map[string]any
 	var releaseErr error
+	var acctRefreshed bool
 	func() {
 		defer func() {
 			c.opGen.Add(1)
@@ -4215,12 +4298,21 @@ func (c *ColabOneController) ReleaseAll(ctx context.Context, planID string, forc
 			nextActive := c.activeEndpointFrom(remainingSessions)
 			if len(remainingSessions) == 0 || nextActive == "" {
 				c.mu.Lock()
+				c.lastHeartbeat = 0
+				c.lastConfig = 0
+				c.lastLegacyKeepalive = 0
+				c.lastCUReleasePoll = 0
+				c.lastCUAutoReleaseAttempt = 0
 				c.remoteWorkflowVersions = make(map[string]float64)
+				c.taskActivity = make(map[string]taskActivitySig)
+				c.taskLogCursor = make(map[string]int64)
+				clear(c.autoReleaseTasks)
+				clear(c.notifiedTasks)
 				pendingLogs := c.updateLocked(map[string]any{
-					"runtime":       map[string]any{"state": "stopped"},
-					"models":        c.Presets(),
-					"workflows":     c.mergeWorkflowsLocked(nil),
-					"tts_engines":   c.builtinTtsEngines(),
+					"runtime":              map[string]any{"state": "stopped"},
+					"models":               c.Presets(),
+					"workflows":            c.mergeWorkflowsLocked(nil),
+					"tts_engines":          c.builtinTtsEngines(),
 					"comfy_outputs":        []any{},
 					"live_avatars":         []map[string]any{},
 					"live_driving_motions": []map[string]any{},
@@ -4229,16 +4321,19 @@ func (c *ColabOneController) ReleaseAll(ctx context.Context, planID string, forc
 				c.mu.Unlock()
 				c.flushActivityLogs(pendingLogs)
 				c.triggerBackgroundDriveOutputsSync()
-			} else {
+			} else if nextActive != activeEP || targetSet[activeEP] {
 				c.activateCached(nextActive)
 			}
 
 			if c.provider != nil {
 				acctGen, acctCreds := c.snapshotAccountGuard()
 				if acct, err := c.provider.Account(ctx); err == nil && acct != nil {
-					c.applyAccountRefreshIfCurrent(acctGen, acctCreds, acct, 0)
-					c.endCUUsageRunIfNoExternal(acct, targets...)
-				} else {
+					applied := c.applyAccountRefreshIfCurrent(acctGen, acctCreds, acct, 0)
+					if applied || c.accountGen.Load() == acctGen {
+						acctRefreshed = true
+						c.endCUUsageRunIfNoExternal(acct, targets...)
+					}
+				} else if c.accountGen.Load() == acctGen {
 					c.endCUUsageRunIfNoExternal(nil, targets...)
 				}
 			} else {
@@ -4248,7 +4343,7 @@ func (c *ColabOneController) ReleaseAll(ctx context.Context, planID string, forc
 		}()
 
 		if c.provider != nil {
-			_, releaseErr = c.provider.ReleaseAll(ctx, targets, func(msg string) {
+			releaseRes, releaseErr = c.provider.ReleaseAll(ctx, targets, func(msg string) {
 				c.log(msg, "GPU", "info")
 			})
 		}
@@ -4263,6 +4358,11 @@ func (c *ColabOneController) ReleaseAll(ctx context.Context, planID string, forc
 	c.mu.Unlock()
 
 	assignments, _ := asInt(acct["assignments"])
+	if !acctRefreshed && releaseRes != nil {
+		if rem, ok := asInt(releaseRes["remaining"]); ok {
+			assignments = rem
+		}
+	}
 	if !partialSelection && assignments > 0 {
 		return fmt.Errorf("已处理确认的实例；当前账号仍有 %d 个实例，请再次停止全部", assignments)
 	}
@@ -4271,7 +4371,7 @@ func (c *ColabOneController) ReleaseAll(ctx context.Context, planID string, forc
 	} else {
 		rate, _ := asFloat(acct["rate"])
 		suffix := "，等待 Google 更新计费费率"
-		if rate == 0 {
+		if acctRefreshed && rate == 0 {
 			suffix = "，费率为 0 CU/小时"
 		}
 		c.log("已确认 0 个运行实例"+suffix, "计费", "info")
@@ -4969,13 +5069,22 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 		hfToken = cleaned
 	}
 
-	existingProxy := ""
+	var (
+		prevProxyEnabled bool
+		idleChanged      bool
+		snapshotSettings map[string]any
+		existingProxy    string
+	)
 	if err := func() error {
 		c.vaultConfigMu.Lock()
 		defer c.vaultConfigMu.Unlock()
+		c.persistMu.Lock()
+		defer c.persistMu.Unlock()
 
-		if v, ok := c.vault.Get("assign_proxy"); ok {
-			if s, ok := v.(string); ok {
+		prevHFVal, hadPrevHF := c.vault.Get("hf")
+		prevProxyVal, hadPrevProxy := c.vault.Get("assign_proxy")
+		if hadPrevProxy {
+			if s, ok := prevProxyVal.(string); ok {
 				existingProxy = s
 			}
 		}
@@ -4990,41 +5099,68 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 				return errors.New("请先填写并保存分配代理地址")
 			}
 		}
+
+		hfMutated := false
+		proxyMutated := false
+		rollbackVault := func() {
+			if proxyMutated {
+				if hadPrevProxy {
+					_ = c.vault.Set("assign_proxy", prevProxyVal)
+				} else {
+					_ = c.vault.Delete("assign_proxy")
+				}
+			}
+			if hfMutated {
+				if hadPrevHF {
+					_ = c.vault.Set("hf", prevHFVal)
+				} else {
+					_ = c.vault.Delete("hf")
+				}
+			}
+		}
+
 		if hfToken != "" {
 			if err := c.vault.Set("hf", hfToken); err != nil {
 				return err
 			}
+			hfMutated = true
 		}
 		if clearAssignProxy {
 			if err := c.vault.Delete("assign_proxy"); err != nil {
+				rollbackVault()
 				return err
 			}
+			proxyMutated = true
 		} else if newProxySpec != nil {
 			if err := c.vault.Set("assign_proxy", newProxySpec.NormalizedURL); err != nil {
+				rollbackVault()
 				return err
 			}
+			proxyMutated = true
+		}
+
+		c.mu.Lock()
+		prevSettingsCopy := deepCopyMap(c.settings)
+		prevMode, prevIdle, prevCULimit, _ := c.currentReleasePolicyLocked()
+		prevProxyEnabled = asBool(c.settings["assign_proxy_enabled"])
+		for k, v := range public {
+			c.settings[k] = v
+		}
+		nextMode, nextIdle, nextCULimit, _ := c.currentReleasePolicyLocked()
+		idleChanged = nextMode != prevMode || nextIdle != prevIdle || math.Abs(nextCULimit-prevCULimit) > 1e-6
+		snapshotSettings = deepCopyMap(c.settings)
+		c.mu.Unlock()
+
+		if saveErr := AtomicJSON(filepath.Join(c.directory, "settings.json"), snapshotSettings); saveErr != nil {
+			c.mu.Lock()
+			c.settings = prevSettingsCopy
+			c.mu.Unlock()
+			rollbackVault()
+			return saveErr
 		}
 		return nil
 	}(); err != nil {
 		return nil, err
-	}
-
-	c.persistMu.Lock()
-	c.mu.Lock()
-	prevMode, prevIdle, prevCULimit, _ := c.currentReleasePolicyLocked()
-	prevProxyEnabled := asBool(c.settings["assign_proxy_enabled"])
-	for k, v := range public {
-		c.settings[k] = v
-	}
-	nextMode, nextIdle, nextCULimit, _ := c.currentReleasePolicyLocked()
-	idleChanged := nextMode != prevMode || nextIdle != prevIdle || math.Abs(nextCULimit-prevCULimit) > 1e-6
-	snapshotSettings := deepCopyMap(c.settings)
-	c.mu.Unlock()
-
-	saveErr := AtomicJSON(filepath.Join(c.directory, "settings.json"), snapshotSettings)
-	c.persistMu.Unlock()
-	if saveErr != nil {
-		return nil, saveErr
 	}
 
 	snapIdle, _ := asInt(snapshotSettings["idle_minutes"])

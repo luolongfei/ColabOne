@@ -741,6 +741,34 @@ class ColabOneResidentTtsWorker(ColabOneStreamingTtsBase):
     def _pgid_alive(pgid: int) -> bool:
         if os.name == "nt" or pgid <= 0 or not hasattr(os, "killpg"):
             return False
+        proc_dir = Path("/proc")
+        if proc_dir.is_dir():
+            # Linux /proc scan ignores zombie-only members so exited children waiting
+            # to be reaped do not trigger redundant SIGKILL delays.
+            saw_proc_stat = False
+            try:
+                for entry in proc_dir.iterdir():
+                    if not entry.name.isdigit():
+                        continue
+                    try:
+                        stat_text = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+                        rparen = stat_text.rfind(")")
+                        if rparen < 0:
+                            continue
+                        parts = stat_text[rparen + 2 :].split()
+                        if len(parts) < 3:
+                            continue
+                        saw_proc_stat = True
+                        state_char = parts[0]
+                        pgrp_val = int(parts[2])
+                        if pgrp_val == pgid and state_char != "Z":
+                            return True
+                    except (OSError, ValueError):
+                        continue
+                if saw_proc_stat:
+                    return False
+            except OSError:
+                pass
         try:
             os.killpg(pgid, 0)
             return True
@@ -753,14 +781,47 @@ class ColabOneResidentTtsWorker(ColabOneStreamingTtsBase):
 
     @classmethod
     def _terminate_process_group(cls, proc: subprocess.Popen[str], timeout: float = 2.0) -> None:
+        if getattr(proc, "_colabone_pgrp_cleaned", False) is True:
+            return
         pid = getattr(proc, "pid", None)
+        own_pgrp = os.getpgrp() if hasattr(os, "getpgrp") else None
         can_killpg = (
             os.name != "nt"
             and isinstance(pid, int)
+            and not isinstance(pid, bool)
             and pid > 0
             and hasattr(os, "killpg")
             and hasattr(signal, "SIGTERM")
+            and pid != own_pgrp
         )
+        leader_alive = proc.poll() is None
+
+        if not leader_alive:
+            if not can_killpg:
+                try:
+                    setattr(proc, "_colabone_pgrp_cleaned", True)
+                except (AttributeError, TypeError):
+                    pass
+                return
+            # The leader was already reaped. If `pid` itself is live now, the OS
+            # recycled it for an unrelated process; never signal that process group.
+            pid_recycled = False
+            try:
+                os.kill(pid, 0)
+                pid_recycled = True
+            except PermissionError:
+                pid_recycled = True
+            except ProcessLookupError:
+                pid_recycled = False
+            except OSError:
+                pid_recycled = True
+            if pid_recycled or not cls._pgid_alive(pid):
+                try:
+                    setattr(proc, "_colabone_pgrp_cleaned", True)
+                except (AttributeError, TypeError):
+                    pass
+                return
+
         used_pg = False
         if can_killpg:
             try:
@@ -768,13 +829,13 @@ class ColabOneResidentTtsWorker(ColabOneStreamingTtsBase):
                 used_pg = True
             except (ProcessLookupError, PermissionError, OSError):
                 pass
-        if not used_pg and proc.poll() is None:
+        if leader_alive and not used_pg:
             try:
                 proc.terminate()
             except Exception:
                 pass
         deadline = time.monotonic() + max(0.2, float(timeout))
-        if proc.poll() is None:
+        if leader_alive:
             try:
                 proc.wait(timeout=max(0.0, deadline - time.monotonic()))
             except Exception:
@@ -809,6 +870,11 @@ class ColabOneResidentTtsWorker(ColabOneStreamingTtsBase):
             try:
                 proc.wait(timeout=0.5)
             except Exception:
+                pass
+        if proc.poll() is not None and (not can_killpg or not cls._pgid_alive(pid)):
+            try:
+                setattr(proc, "_colabone_pgrp_cleaned", True)
+            except (AttributeError, TypeError):
                 pass
 
     @classmethod

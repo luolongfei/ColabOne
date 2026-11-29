@@ -268,7 +268,16 @@ def test_package_audit_rejects_private_state_and_credentials(tmp_path):
     _make_clean_pure_go_stage(stage)
     package_mod.audit(stage)
 
-    for private_name in ("settings.json", "vault.enc", "vault.enc.corrupt.1234", "backup.colabone"):
+    for private_name in (
+        "settings.json",
+        "vault.enc",
+        "vault.key",
+        "vault.enc.corrupt.1234",
+        ".env.local",
+        "debug.log",
+        "cert.pem",
+        "backup.colabone",
+    ):
         private_file = stage / private_name
         private_file.write_text("{}", encoding="utf-8")
         with pytest.raises(RuntimeError, match="Private state"):
@@ -436,31 +445,43 @@ def test_install_stages_pure_go_binary_and_removes_legacy_dirs(
         return 10
 
     def fake_run(args, cwd=fake_root, timeout=300, **kwargs):
-        events.append(("run", list(args), Path(cwd)))
+        events.append(("run", list(args), Path(cwd), kwargs.get("env")))
 
     monkeypatch.setattr(install_mod, "ROOT", fake_root)
     monkeypatch.setattr(install_mod, "sync_service_bundle", fake_sync)
     monkeypatch.setattr(install_mod, "run", fake_run)
+    monkeypatch.setenv("MYGO_UPDATER_PRIVATE_KEY", "test-ed25519-secret")
+    monkeypatch.setenv("GH_TOKEN", "ghp_test_secret")
 
     target = install_mod.install(str(sandbox), check_only=False)
     assert target == pre_target.resolve()
     assert events[0] == ("sync", fake_root)
+    # Frontend build runs first under a sanitized env without release secrets.
     assert events[1][0] == "run"
-    assert events[1][1][:6] == [
+    assert events[1][1][1:] == ["run", "build"]
+    assert events[1][2] == fake_root / "frontend"
+    assert "MYGO_UPDATER_PRIVATE_KEY" not in (events[1][3] or {})
+    assert "GH_TOKEN" not in (events[1][3] or {})
+    # mygo build skips buildCommand and receives release secrets exclusively.
+    assert events[2][0] == "run"
+    assert events[2][1][:7] == [
         "go",
         "tool",
         "mygo",
         "build",
+        "-skip-build-command",
         "-platform",
         f"{goos}/{goarch}",
     ]
+    assert (events[2][3] or {}).get("MYGO_UPDATER_PRIVATE_KEY") == "test-ed25519-secret"
+    assert (events[2][3] or {}).get("GH_TOKEN") == "ghp_test_secret"
     if goos == "darwin":
-        assert "-skip-dmg" in events[1][1]
+        assert "-skip-dmg" in events[2][1]
     elif goos == "windows":
-        assert "-skip-installer" in events[1][1]
+        assert "-skip-installer" in events[2][1]
 
     expected_exec = runtime_bundle.app_executable(target / expected_app_name)
-    assert events[2] == ("run", [str(expected_exec), "--self-test"], target)
+    assert events[3][:3] == ("run", [str(expected_exec), "--self-test"], target)
 
     # Enabling build_installer omits -skip-dmg / -skip-installer and uses extended timeout.
     events.clear()
@@ -472,15 +493,16 @@ def test_install_stages_pure_go_binary_and_removes_legacy_dirs(
 
     monkeypatch.setattr(install_mod, "run", fake_run_with_timeout)
     install_mod.install(str(sandbox), check_only=False, build_installer=True)
-    assert events[1][1] == [
+    assert events[2][1] == [
         "go",
         "tool",
         "mygo",
         "build",
+        "-skip-build-command",
         "-platform",
         f"{goos}/{goarch}",
     ]
-    assert timeouts[0] == 600
+    assert timeouts[1] == 600
 
     staged_names = sorted(p.name for p in target.iterdir())
     assert staged_names == sorted(

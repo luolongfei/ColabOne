@@ -72,6 +72,9 @@ func defaultLiveWSUpstreamClient() *http.Client {
 		} else {
 			tr = &http.Transport{}
 		}
+		// Never inherit ProxyFromEnvironment: a local proxy breaks isPublicLiveWSAddr
+		// and a remote HTTP proxy bypasses local DNS-rebinding IP enforcement.
+		tr.Proxy = nil
 		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil || host == "" || port == "" {

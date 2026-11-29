@@ -711,4 +711,23 @@ describe("ColabOne privacy token, percent-encoded query, and domain tail masking
     const elapsedMs = performance.now() - t0;
     expect(elapsedMs).toBeLessThan(500);
   });
+
+  it("preserves secret=true when an outer non-secret match overlaps a secret token or email inside credentials", () => {
+    const hfUrl = "https://hf_AbCdEfGhIjKlMnOpQr1234@huggingface.co/org/model";
+    const hfSegs = segmentColabOnePrivacyText(hfUrl);
+    const hfMasked = hfSegs.filter((s) => s.masked);
+    expect(hfMasked.length).toBeGreaterThan(0);
+    expect(hfMasked.some((s) => s.secret === true)).toBe(true);
+    expect(hfSegs.map((s) => s.text).join("")).not.toContain(
+      "hf_AbCdEfGhIjKlMnOpQr1234",
+    );
+
+    const queryEmailUrl = "https://api.example.com/hook?token=alice@corp.dev";
+    const querySegs = segmentColabOnePrivacyText(queryEmailUrl);
+    const tokenSeg = querySegs.find(
+      (s) => s.masked && s.original?.includes("alice@corp.dev"),
+    );
+    expect(tokenSeg).toBeDefined();
+    expect(tokenSeg?.secret).toBe(true);
+  });
 });

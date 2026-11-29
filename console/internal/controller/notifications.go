@@ -30,10 +30,11 @@ type ColabOneSystemNotificationHooks struct {
 }
 
 type pendingControllerNotification struct {
-	event            notifier.ColabOneNotificationEvent
-	previewOutputID  string
-	previewFilename  string
-	previewMime      string
+	event           notifier.ColabOneNotificationEvent
+	previewOutputID string
+	previewFilename string
+	previewMime     string
+	previewEndpoint string
 }
 
 type colabOneLimitedBuffer struct {
@@ -348,10 +349,11 @@ func (c *ColabOneController) emitPendingNotifications(items []pendingControllerN
 			outputID := item.previewOutputID
 			filename := item.previewFilename
 			mimeType := item.previewMime
+			endpoint := item.previewEndpoint
 			c.spawn(func() {
 				fetchCtx, cancel := context.WithTimeout(c.rootCtx, colabOneNotifyPreviewFetchTimeout)
 				defer cancel()
-				imgBytes, resolvedMime, resolvedName := c.fetchOutputPreviewForNotification(fetchCtx, outputID, filename, mimeType)
+				imgBytes, resolvedMime, resolvedName := c.fetchOutputPreviewForNotification(fetchCtx, outputID, filename, mimeType, endpoint)
 				if len(imgBytes) > 0 {
 					ev.ImageBytes = imgBytes
 					ev.ImageMime = resolvedMime
@@ -384,16 +386,19 @@ func (c *ColabOneController) shouldFetchNotificationPreview() bool {
 
 func (c *ColabOneController) fetchOutputPreviewForNotification(
 	ctx context.Context,
-	outputID, fallbackFilename, fallbackMime string,
+	outputID, fallbackFilename, fallbackMime, endpoint string,
 ) ([]byte, string, string) {
 	cleanID := strings.ToLower(strings.TrimSpace(outputID))
 	if !reHex32ID.MatchString(cleanID) {
 		return nil, "", ""
 	}
 	buf := &colabOneLimitedBuffer{limit: colabOneMaxNotifyPreviewBytes}
-	// Allow local SSD cache and Google Drive fallback so previews succeed even if
-	// ComfyUI workflow auto-release tears down the VM immediately after Drive sync.
-	meta, err := c.StreamOutputMediaToWriter(ctx, cleanID, buf, ColabOneOutputMediaOptions{RuntimeOnly: false})
+	// Allow local SSD cache, specific secondary runtime endpoint, and Google Drive fallback
+	// so previews succeed on secondary managed instances and after workflow auto-release.
+	meta, err := c.StreamOutputMediaToWriter(ctx, cleanID, buf, ColabOneOutputMediaOptions{
+		RuntimeOnly: false,
+		Endpoint:    strings.TrimSpace(endpoint),
+	})
 	if err != nil || buf.over || buf.buf.Len() == 0 {
 		return nil, "", ""
 	}
@@ -1347,6 +1352,7 @@ func (c *ColabOneController) buildTaskNotificationLocked(
 				pn.previewOutputID = strings.TrimSpace(asString(previewOut["id"]))
 				pn.previewFilename = strings.TrimSpace(asString(previewOut["filename"]))
 				pn.previewMime = strings.TrimSpace(asString(previewOut["mime"]))
+				pn.previewEndpoint = strings.TrimSpace(endpoint)
 			}
 			return pn, true
 		}

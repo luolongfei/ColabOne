@@ -361,6 +361,7 @@ class ColabOneRuntime:
         self._reconciled_tombstones: set[tuple[str, str, int]] = set()
         self._local_api_id_overrides: set[str] = set()
         self.drive_restored = False
+        self._drive_restored_backend: tuple[str, str] | None = None
         self.service_revision = colabone_service_revision(
             Path(__file__).resolve().parents[1]
         )
@@ -4244,6 +4245,64 @@ class ColabOneRuntime:
         if trash_dir is not None:
             shutil.rmtree(trash_dir, ignore_errors=True)
 
+    def _current_drive_backend_identity(self) -> tuple[str, str]:
+        mode = str(getattr(self.drive, "mode", "disabled") or "disabled")
+        folder = (
+            "ColabOne_Drive_Mount"
+            if mode == "colab_drivefs"
+            else "ColabOne_Drive"
+        )
+        return (mode, folder)
+
+    def _headless_drive_marker_path(self) -> Path:
+        return self.root / ".colabone_headless_drive_active"
+
+    def _write_headless_drive_marker(self) -> None:
+        marker = self._headless_drive_marker_path()
+        try:
+            if marker.is_symlink():
+                return
+            fd = os.open(
+                marker,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                os.write(fd, b"1\n")
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+    def _clear_headless_drive_marker(self) -> None:
+        marker = self._headless_drive_marker_path()
+        try:
+            if marker.is_file() and not marker.is_symlink():
+                marker.unlink()
+        except OSError:
+            pass
+
+    def _connect_drive_locked(self) -> tuple[str, str]:
+        prev_backend = getattr(self, "_drive_restored_backend", None)
+        self.drive.connect()
+        new_backend = self._current_drive_backend_identity()
+        if prev_backend is not None and new_backend != prev_backend:
+            self.drive_restored = False
+            self._drive_restored_backend = None
+            with self.lock:
+                self._reconciled_tombstones.clear()
+            invalidate_space = getattr(self.drive, "invalidate_space_cache", None)
+            if callable(invalidate_space):
+                invalidate_space()
+        if self.drive.available():
+            self._clear_headless_drive_marker()
+        return new_backend
+
     def connect_drive(self) -> dict:
         with self.sync_lock:
             is_drivefs = getattr(self.drive, "is_colab_drivefs_mounted", lambda: False)()
@@ -4252,20 +4311,23 @@ class ColabOneRuntime:
                 and self.drive_restored
                 and (not is_drivefs or self.drive.mode == "colab_drivefs")
             ):
+                self._clear_headless_drive_marker()
                 if self._dirty_seq or self._has_pending_drive_tombstones():
                     self._sync_to_drive()
                 return self.drive.status(len(self._dirty_seq))
-            self.drive.connect()
+            new_backend = self._connect_drive_locked()
             restored = self._restore_from_drive()
-            if restored and (self._dirty_seq or self._has_pending_drive_tombstones()):
-                self._sync_to_drive()
+            if restored:
+                self._drive_restored_backend = new_backend
+                if self._dirty_seq or self._has_pending_drive_tombstones():
+                    self._sync_to_drive()
             return self.drive.status(len(self._dirty_seq))
 
     def sync_drive(self) -> dict:
         with self.sync_lock:
             if not self.drive.available():
                 if self.drive.configured():
-                    self.drive.connect()
+                    self._connect_drive_locked()
                 else:
                     raise RuntimeError("当前实例尚未配置 Google 云盘凭据")
             if not self.drive_restored:
@@ -4462,6 +4524,7 @@ class ColabOneRuntime:
             self._merge_live_avatars_stage(stage_dir / "live-avatars")
             self._merge_live_driving_motions_stage(stage_dir / "live-driving-motions")
             self.drive_restored = True
+            self._drive_restored_backend = self._current_drive_backend_identity()
             return True
         finally:
             shutil.rmtree(stage_dir, ignore_errors=True)
@@ -5060,6 +5123,7 @@ class ColabOneRuntime:
                             self.drive.unmount()
                         except Exception:
                             pass
+                        self._clear_headless_drive_marker()
                 with self.lock:
                     self.release_prepared = True
                 return {"ok": True}
@@ -5091,6 +5155,7 @@ class ColabOneRuntime:
                                 "云盘同步尚未完成，请重试或勾选强制释放"
                             )
                         self.drive.unmount()
+                    self._clear_headless_drive_marker()
                 with self.lock:
                     self.release_prepared = True
                 return {"ok": True}
@@ -5123,11 +5188,25 @@ class ColabOneRuntime:
             self._telemetry_thread = t
 
         def loop():
-            # Attach immediately only if Colab DriveFS is already mounted on disk
-            # (instant local check). Avoid racing with the desktop's explicit
-            # POST /api/v1/drive/connect on sync_lock during initial boot.
-            if (
-                getattr(self.drive, "is_colab_drivefs_mounted", lambda: False)()
+            # Attach immediately if Colab DriveFS is already mounted on disk, or if a
+            # prior server instance exited during hot-upgrade with headless rclone active.
+            headless_marker = self._headless_drive_marker_path()
+            should_auto_reconnect_headless = False
+            try:
+                should_auto_reconnect_headless = (
+                    headless_marker.is_file()
+                    and not headless_marker.is_symlink()
+                    and self.drive.configured()
+                )
+            except OSError:
+                should_auto_reconnect_headless = False
+            if not self.drive.configured():
+                self._clear_headless_drive_marker()
+            elif (
+                (
+                    getattr(self.drive, "is_colab_drivefs_mounted", lambda: False)()
+                    or should_auto_reconnect_headless
+                )
                 and not self.drive.available()
             ):
                 try:

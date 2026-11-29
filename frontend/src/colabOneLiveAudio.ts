@@ -475,12 +475,13 @@ export class ColabOneLiveMicCapture {
       type: "application/javascript",
     });
     const url = URL.createObjectURL(blob);
+    let node: AudioWorkletNode | null = null;
     try {
       await ctx.audioWorklet.addModule(url);
       if (gen !== this.startGen || !this.running || ctx.state === "closed") {
         return true;
       }
-      const node = new AudioWorkletNode(ctx, COLABONE_MIC_WORKLET_NAME, {
+      node = new AudioWorkletNode(ctx, COLABONE_MIC_WORKLET_NAME, {
         numberOfInputs: 1,
         numberOfOutputs: 1,
         channelCount: 1,
@@ -500,6 +501,19 @@ export class ColabOneLiveMicCapture {
       this.workletNode = node;
       return true;
     } catch {
+      if (node) {
+        try {
+          node.port.onmessage = null;
+          source.disconnect(node);
+        } catch {
+          // Ignore partial disconnect errors.
+        }
+        try {
+          node.disconnect();
+        } catch {
+          // Ignore partial disconnect errors.
+        }
+      }
       return false;
     } finally {
       URL.revokeObjectURL(url);

@@ -1653,8 +1653,9 @@ export const zhHKMessages: ColabOneMessages = {
   "comfy.viewOutputsShort": "檢視結果",
   "comfy.latestCompletedText": "{time} 已完成「{name}」",
   "comfy.latestCompletedCount": "共 {count} 件作品",
-  "comfy.latestCompletedViewBtn": "點擊查看",
-  "comfy.latestCompletedDismissAria": "關閉完成提示",
+  "comfy.latestCompletedViewBtn": "查看",
+  "comfy.latestCompletedDismissBtn": "忽略",
+  "comfy.latestCompletedDismissAria": "忽略完成提示",
   "comfy.preflightVramInsufficient":
     "目前 GPU 顯存不足（需 {required} GB，目前 {available} GB），請切換至建議機型（{gpu}）",
   "comfy.preflightVramInsufficientShare":

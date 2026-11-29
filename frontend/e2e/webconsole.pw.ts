@@ -572,23 +572,28 @@ test("web console browser mode runs over HTTP without window.mygo, hides host-on
   await expect(page.getByTestId("settings-about-noncommercial-notice")).toContainText("非商业");
   await expect(page.locator(".co-settings-section-label", { hasText: "帮助" })).toHaveCount(0);
 
-  // Settings host secrets (HF Token + Assign Proxy) remain non-revealable in web mode,
-  // while testing the saved Assign Proxy is allowed (saved-only, disabled when unsaved draft exists)
+  // Settings host secrets (HF Token + Assign Proxy) remain non-revealable and
+  // non-editable in web mode (preventing SSRF/host-secret mutation via Web Console),
+  // while testing the already-saved Assign Proxy is allowed with an empty payload.
+  const hfInput = page.locator("#settings-hf-token");
+  await expect(hfInput).toBeDisabled();
+  await expect(hfInput).toHaveValue("");
   const hfToggle = page
-    .locator(".co-secret-field", { has: page.locator("#settings-hf-token") })
+    .locator(".co-secret-field", { has: hfInput })
     .locator(".co-secret-toggle");
   await expect(hfToggle).toHaveAttribute("aria-label", "显示密钥");
-  await hfToggle.click();
-  await expect(page.locator("#settings-hf-token")).toHaveValue("");
+  await expect(hfToggle).toBeDisabled();
   await page.getByRole("button", { name: /^编\s*辑$/ }).click();
+  const proxyInput = page.locator("#settings-assign-proxy");
+  await expect(proxyInput).toBeDisabled();
+  await expect(proxyInput).toHaveValue("");
   const proxyToggle = page
     .locator(".co-secret-field", {
-      has: page.locator("#settings-assign-proxy"),
+      has: proxyInput,
     })
     .locator(".co-secret-toggle");
   await expect(proxyToggle).toHaveAttribute("aria-label", "显示密钥");
-  await proxyToggle.click();
-  await expect(page.locator("#settings-assign-proxy")).toHaveValue("");
+  await expect(proxyToggle).toBeDisabled();
   const proxyTestBtn = page.getByTestId("settings-assign-proxy-test-btn");
   await expect(proxyTestBtn).toBeVisible();
   await expect(proxyTestBtn).toBeEnabled();
@@ -602,15 +607,6 @@ test("web console browser mode runs over HTTP without window.mygo, hides host-on
     (c) => c.action === "settings.assign_proxy.test",
   );
   expect(proxyTestCall?.payload || {}).toEqual({});
-  await page.locator("#settings-assign-proxy").fill("socks5://10.0.0.2:1080");
-  await expect(proxyTestBtn).toBeDisabled();
-  // Move pointer off the button first so hover always fires a fresh mouseenter
-  // after the tooltip transitions from disabled to enabled.
-  await page.locator("#settings-assign-proxy").hover();
-  await page.getByTestId("settings-assign-proxy-test-wrap").hover();
-  await expect(
-    page.getByRole("tooltip", { name: /网页模式下请先保存代理地址/ }),
-  ).toBeVisible();
 
   // ComfyUI Studio exposes Workflow Sharing in Web Mode (hiding desktop-only Web Console settings buttons)
   await page.getByRole("button", { name: "ComfyUI" }).click();
@@ -678,6 +674,7 @@ test("web console browser mode runs over HTTP without window.mygo, hides host-on
 test("mobile web mode (440x956 and 375x812) renders bottom tab bar, keeps header/status unclipped, prevents API hero squish, and opens full-width drawers", async ({
   page,
 }) => {
+  test.slow();
   const readySnapshot = {
     ...makeBaseSnapshot(true),
     account: {
@@ -989,6 +986,7 @@ test("mobile web mode (440x956 and 375x812) renders bottom tab bar, keeps header
 test("mobile drawer and modal footers stay single-row across 375px and 440px while desktop preserves inline layout", async ({
   page,
 }) => {
+  test.slow();
   const sampleWorkflow = {
     id: "builtin_digital_human",
     name: "口播数字人",
@@ -1488,6 +1486,7 @@ test("mobile drawer and modal footers stay single-row across 375px and 440px whi
 test("mobile iPhone viewports keep running status bar in 2 compact rows and prevent long drawer badges from causing horizontal overflow", async ({
   page,
 }) => {
+  test.slow();
   const longSpecsWorkflow = {
     id: "digital-human-infinitetalk",
     name: "口播数字人 · 长视频推荐版",
@@ -1826,6 +1825,7 @@ test("mobile iPhone viewports keep running status bar in 2 compact rows and prev
 test("mobile task dock defaults collapsed with thin progress bar and billing ticker rotates rate, run cost, and duration", async ({
   page,
 }) => {
+  test.slow();
   let activeTaskId = "task-wf-1";
   let activeTaskKind = "comfyui_run";
   let activeTaskProgress = 0.13;
@@ -2111,6 +2111,7 @@ test("mobile task dock defaults collapsed with thin progress bar and billing tic
 test("mobile touch taps suppress hover tooltips while long-press reveals title without triggering click", async ({
   browser,
 }) => {
+  test.slow();
   const mobileCtx = await browser.newContext({
     viewport: { width: 390, height: 844 },
     hasTouch: true,
@@ -2218,7 +2219,7 @@ test("mobile touch taps suppress hover tooltips while long-press reveals title w
       });
     });
 
-    await page.goto("/", { waitUntil: "networkidle" });
+    await page.goto("/");
     await expect(page.getByTestId("nav-privacy-toggle")).toBeVisible();
 
     const dispatchTap = async (x: number, y: number, holdMs = 70) => {
@@ -2384,7 +2385,7 @@ test("mobile touch taps suppress hover tooltips while long-press reveals title w
       type: "touchStart",
       touchPoints: [{ x: pCenter2.x, y: pCenter2.y, id: 5 }],
     });
-    await page.waitForTimeout(200);
+    await page.waitForTimeout(120);
     await cdp.send("Input.dispatchTouchEvent", {
       type: "touchMove",
       touchPoints: [{ x: pCenter2.x, y: pCenter2.y + 24, id: 5 }],

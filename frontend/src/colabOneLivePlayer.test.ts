@@ -1204,6 +1204,15 @@ describe("ColabOneLiveVideoRenderer WebCodecs & JPEG fallback", () => {
       ...Array.from(splitMoov),
     ]);
 
+    // 7. resetEpoch() clears mseFailed and rebuilds MSE after an earlier closed/failed MediaSource.
+    const msClosed = createdMediaSources[2];
+    msClosed.readyState = "closed";
+    renderer2.resetEpoch();
+    renderer2.pushFmp4Chunk(initSeg);
+    expect(createdMediaSources.length).toBe(4);
+    createdMediaSources[3].emitSourceOpen();
+    expect(createdMediaSources[3].sourceBuffers[0].appended.length).toBe(1);
+
     renderer2.destroy();
     renderer.destroy();
   });

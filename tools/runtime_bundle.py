@@ -112,8 +112,11 @@ class ColabOneInstallPaths:
                 self.local_appdata = Path(base)
                 self.target_install = self.local_appdata / "Programs" / "ColabOne"
                 self.target_config = self.local_appdata / "ColabOne"
+                roaming = (os.environ.get("APPDATA") or "").strip() or str(
+                    Path.home() / "AppData" / "Roaming"
+                )
                 self.start_menu = (
-                    Path(os.environ.get("APPDATA", ""))
+                    Path(roaming)
                     / "Microsoft"
                     / "Windows"
                     / "Start Menu"
@@ -151,13 +154,12 @@ def find_go() -> str | None:
     if sys.platform == "darwin":
         candidates = [Path("/opt/homebrew/bin/go"), Path("/usr/local/bin/go")]
     elif sys.platform == "win32":
-        candidates = [
-            Path(os.environ.get("LOCALAPPDATA", ""))
-            / "Programs"
-            / "Go"
-            / "bin"
-            / "go.exe"
-        ]
+        candidates = []
+        local_appdata = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_appdata:
+            candidates.append(Path(local_appdata) / "Programs" / "Go" / "bin" / "go.exe")
+        program_files = (os.environ.get("ProgramFiles") or "").strip() or r"C:\Program Files"
+        candidates.append(Path(program_files) / "Go" / "bin" / "go.exe")
     else:
         candidates = [
             Path.home() / ".local" / "bin" / "go",

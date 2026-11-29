@@ -193,6 +193,50 @@ def colabone_update():
     with opener.open(req, timeout=10) as response:
         status = json.load(response)
     _check_status_idle(status)
+    # Flush pending Drive state before sending SIGTERM so lifespan teardown
+    # completes swiftly instead of racing with the shutdown wait window.
+    drive_status = status.get("drive") if isinstance(status, dict) else None
+    if (
+        isinstance(drive_status, dict)
+        and drive_status.get("connected")
+        and int(drive_status.get("pending") or 0) > 0
+    ):
+        emit_log("正在同步待上传的云盘更改后再停止旧服务")
+        try:
+            sync_req = urllib.request.Request(
+                "http://127.0.0.1:7860/api/v1/drive/sync",
+                data=b"{}",
+                method="POST",
+                headers={
+                    "Authorization": "Bearer " + cfg["token"],
+                    "Content-Type": "application/json",
+                },
+            )
+            with opener.open(sync_req, timeout=60) as sync_resp:
+                sync_code = getattr(sync_resp, "status", 200)
+                sync_payload = json.load(sync_resp)
+        except Exception as exc:
+            raise RuntimeError(
+                f"更新前同步 Google 云盘更改失败，未停止旧服务：{exc}"
+            ) from None
+        if (
+            sync_code >= 300
+            or not isinstance(sync_payload, dict)
+            or sync_payload.get("ok") is not True
+        ):
+            raise RuntimeError("更新前同步 Google 云盘更改未完成，未停止旧服务，请稍后重试")
+        # Re-check deadline and idle status after drive sync in case a new task or
+        # auto-release window began while flushing Drive.
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if cfg.get("deadline", 0) > 0 and cfg["deadline"] - time.time() < 60:
+            raise RuntimeError("远端自动释放保护即将释放实例，未替换运行中的服务")
+        req_after_sync = urllib.request.Request(
+            "http://127.0.0.1:7860/api/v1/status",
+            headers={"Authorization": "Bearer " + cfg["token"]},
+        )
+        with opener.open(req_after_sync, timeout=10) as response:
+            status = json.load(response)
+        _check_status_idle(status)
     backup = Path("/content/colabone-previous")
     _remove_path(backup)
     pid, orig_starttime = processes[0]
@@ -209,7 +253,7 @@ def colabone_update():
     except (OSError, ProcessLookupError, IndexError):
         raise RuntimeError("远端管理服务进程已退出或不可访问，未执行更新") from None
     os.kill(pid, signal.SIGTERM)
-    for _ in range(450):
+    for _ in range(600):
         if not Path(f"/proc/{pid}").exists():
             break
         # A parent may not reap immediately; zombies no longer hold the port.

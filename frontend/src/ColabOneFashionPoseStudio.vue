@@ -172,6 +172,9 @@ function syncQueueScrollMetrics() {
   queueClientWidth.value = stripEl.clientWidth;
   const railWidth = queueScrollbarRailRef.value?.clientWidth || 0;
   queueTrackWidth.value = railWidth > 0 ? railWidth : stripEl.clientWidth;
+  if (!hasQueueOverflow.value && thumbDragPointerId !== null) {
+    releaseQueueThumbDrag(undefined);
+  }
 }
 
 function scheduleQueueMetricsSync() {
@@ -486,16 +489,46 @@ watch(
   { flush: "post" },
 );
 
+let isStudioUnmounted = false;
+
+function isSameFashionPoseShot(
+  a: ColabOneFashionPoseShot | undefined,
+  b: ColabOneFashionPoseShot | undefined,
+): boolean {
+  if (!a || !b || a.kind !== b.kind) return false;
+  if (a.kind === "preset" && b.kind === "preset") {
+    return a.preset_id === b.preset_id;
+  }
+  if (a.kind === "reference" && b.kind === "reference") {
+    return (
+      a.slot_key === b.slot_key &&
+      a.view === b.view &&
+      (a.note || "") === (b.note || "") &&
+      Boolean(a.borrow_scene_lighting) === Boolean(b.borrow_scene_lighting)
+    );
+  }
+  if (a.kind === "text" && b.kind === "text") {
+    return a.prompt === b.prompt && a.view === b.view;
+  }
+  return false;
+}
+
+let skipAppendAutoScroll = false;
+
 watch(
   () => props.shots,
   async (next, prev) => {
+    const shouldSkipScroll = skipAppendAutoScroll;
+    skipAppendAutoScroll = false;
     await nextTick();
+    if (isStudioUnmounted) return;
     syncQueueScrollMetrics();
     scheduleQueueMetricsSync();
     const appendedAtEnd =
+      !shouldSkipScroll &&
       Array.isArray(prev) &&
-      next.length === prev.length + 1 &&
-      prev.every((shot, i) => next[i] === shot);
+      next.length > prev.length &&
+      prev.every((shot, i) => isSameFashionPoseShot(next[i], shot));
     if (appendedAtEnd && queueStripRef.value) {
       const stripEl = queueStripRef.value;
       const maxScroll = Math.max(0, stripEl.scrollWidth - stripEl.clientWidth);
@@ -523,6 +556,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  isStudioUnmounted = true;
   cancelAllQueueDrags();
   bindRefPreviewKeydown(false);
   if (queueMetricsRaf !== null && typeof window !== "undefined") {
@@ -941,6 +975,7 @@ function emitShots(next: ColabOneFashionPoseShot[]) {
 function applyPack(packId: ColabOneFashionPosePackId) {
   if (props.disabled) return;
   exitEditMode();
+  skipAppendAutoScroll = true;
   emitShots(buildColabOneFashionPackShots(packId));
   void nextTick(() => {
     if (queueStripRef.value) {
@@ -2234,10 +2269,11 @@ function applyTextChip(chip: string) {
 }
 
 .co-pose-shot-card {
-  width: 146px;
+  width: 164px;
   min-height: max-content;
   box-sizing: border-box;
   flex-shrink: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -2272,6 +2308,7 @@ function applyTextChip(chip: string) {
   justify-content: space-between;
   gap: 4px;
   flex-shrink: 0;
+  min-width: 0;
 }
 
 .co-pose-shot-meta {
@@ -2279,6 +2316,8 @@ function applyTextChip(chip: string) {
   align-items: center;
   gap: 4px;
   min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
 }
 
 .co-pose-shot-num {
@@ -2287,6 +2326,7 @@ function applyTextChip(chip: string) {
   font-variant-numeric: tabular-nums;
   color: var(--co-muted);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .co-pose-shot-num.is-hero {
@@ -2300,6 +2340,9 @@ function applyTextChip(chip: string) {
   background: var(--co-track);
   color: var(--co-muted);
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .co-pose-shot-source.is-reference {
@@ -2310,6 +2353,7 @@ function applyTextChip(chip: string) {
 .co-pose-shot-light-tag {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   color: var(--co-warning, #d97706);
 }
 
@@ -2329,6 +2373,8 @@ function applyTextChip(chip: string) {
   padding: 3px 4px;
   border-radius: 5px;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2449,6 +2495,9 @@ function applyTextChip(chip: string) {
 
 .co-pose-mode-text {
   line-height: 1.45;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
 }
 
 .co-pose-exit-edit-btn {
@@ -2754,6 +2803,15 @@ function applyTextChip(chip: string) {
   border: 1px solid var(--co-border);
   font-size: 12px;
   color: var(--co-muted);
+  min-width: 0;
+}
+
+.co-pose-ref-uploading-name {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .co-pose-spin {

@@ -827,3 +827,82 @@ func TestCurrentRunEffectiveConsumedProjectionAndDepletion(t *testing.T) {
 		t.Fatalf("expected fresh run at 0.00 CU after EndRun+BeginRun, got (%.4f, %v)", gotNew, activeNew)
 	}
 }
+
+func TestEndRunDelayedSettlementDoesNotSpawnPhantomActiveRun(t *testing.T) {
+	base := 1763856000.0
+	now := base + 100
+	store := NewColabOneCUUsageStore(t.TempDir(), func() float64 { return now })
+
+	// Run starts and consumes 1.00 CU while 1 assignment is active.
+	store.BeginRun("settle@example.com", base+100, 100.0, true)
+	store.RecordSample("settle@example.com", base+100, 100.0, true, 3.6, 1)
+	store.RecordSample("settle@example.com", base+1100, 99.0, true, 3.6, 1)
+
+	// GPU is released -> EndRun marks the run inactive.
+	now = base + 1110
+	store.EndRun("settle@example.com", now)
+	if snap := store.CurrentRunSnapshot("settle@example.com"); snap == nil || asBool(snap["active"]) {
+		t.Fatalf("expected inactive run right after EndRun, got %#v", snap)
+	}
+
+	// 45s later, Google's lagging billing API still reports rate=3.6 with assignments=0
+	// and a final delayed settlement drop of 0.05 CU (99.0 -> 98.95).
+	// This MUST fold into the ended run instead of spawning a phantom active run.
+	now = base + 1155
+	store.RecordSample("settle@example.com", now, 98.95, true, 3.6, 0)
+	snap := store.CurrentRunSnapshot("settle@example.com")
+	if snap == nil {
+		t.Fatalf("expected ended run snapshot to remain present")
+	}
+	if asBool(snap["active"]) {
+		t.Fatalf("lagging rate>0 with assignments=0 after EndRun must NOT spawn a phantom active run: %#v", snap)
+	}
+	if c, _ := asFloat(snap["consumed"]); !almostEqualCU(c, 1.05, 1e-4) {
+		t.Fatalf("expected delayed settlement folded into ended run consumed=1.05, got %.4f", c)
+	}
+}
+
+func TestCUUsagePreEndSampleClampedNegativeBalanceAndResetAccountPersistence(t *testing.T) {
+	dir := t.TempDir()
+	base := 1763856000.0
+	now := base + 100
+	store := NewColabOneCUUsageStore(dir, func() float64 { return now })
+
+	// 1. Pre-EndRun in-flight sample (ts < EndedAt) with assignments > 0 folds into ended run without resurrecting active state.
+	store.BeginRun("race@example.com", base+100, 100.0, true)
+	store.RecordSample("race@example.com", base+100, 100.0, true, 3.6, 1)
+	now = base + 500
+	store.EndRun("race@example.com", now)
+	store.RecordSample("race@example.com", base+490, 99.6, true, 3.6, 1)
+	snap := store.CurrentRunSnapshot("race@example.com")
+	if snap == nil || asBool(snap["active"]) {
+		t.Fatalf("pre-EndRun in-flight sample must not resurrect active run: %#v", snap)
+	}
+	if c, _ := asFloat(snap["consumed"]); !almostEqualCU(c, 0.4, 1e-4) {
+		t.Fatalf("expected pre-EndRun sample folded into consumed=0.40, got %.4f", c)
+	}
+
+	// 2. Negative Colab balance clamps to 0 while keeping hasBalance=true.
+	store.BeginRun("neg@example.com", base+600, 2.0, true)
+	store.RecordSample("neg@example.com", base+600, 2.0, true, 3.6, 1)
+	store.RecordSample("neg@example.com", base+700, -0.5, true, 3.6, 1)
+	negSnap := store.CurrentRunSnapshot("neg@example.com")
+	if negSnap == nil {
+		t.Fatal("expected current run snapshot for neg@example.com")
+	}
+	if c, _ := asFloat(negSnap["consumed"]); !almostEqualCU(c, 2.0, 1e-4) {
+		t.Fatalf("expected consumption clamped at 2.0 when balance drops below 0, got %.4f", c)
+	}
+
+	// 3. ResetActiveAccount persists cleared last_account_key across reload.
+	store.RecordAccount(map[string]any{"email": "neg@example.com", "balance": 0.0, "rate": 0.0, "assignments": 0})
+	_ = store.Flush()
+	store.ResetActiveAccount()
+	reloaded := NewColabOneCUUsageStore(dir, func() float64 { return now })
+	reloaded.mu.Lock()
+	gotActive := reloaded.activeAccountKey
+	reloaded.mu.Unlock()
+	if gotActive != "" {
+		t.Fatalf("expected cleared active account key persisted after ResetActiveAccount, got %q", gotActive)
+	}
+}

@@ -3326,33 +3326,44 @@ _WORKER_COMMON_HEADER = textwrap.dedent(
     def _write_pcm16_wav(out_path: str, audio, sample_rate: int) -> None:
         target = Path(out_path)
         target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.parent / f".{target.name}.{os.getpid()}.tmp.wav"
         try:
-            import numpy as np
-            import soundfile as sf
+            try:
+                import numpy as np
+                import soundfile as sf
 
-            arr = np.asarray(_to_mono_list(audio), dtype=np.float32)
-            arr = np.clip(arr, -1.0, 1.0)
-            sf.write(str(target), arr, int(sample_rate), subtype="PCM_16")
-            return
-        except ImportError:
-            pass
+                arr = np.asarray(_to_mono_list(audio), dtype=np.float32)
+                arr = np.clip(arr, -1.0, 1.0)
+                sf.write(str(tmp_path), arr, int(sample_rate), subtype="PCM_16", format="WAV")
+                os.replace(tmp_path, target)
+                return
+            except ImportError:
+                pass
 
-        mono = _to_mono_list(audio)
-        pcm = array.array("h")
-        for sample in mono:
-            val = float(sample)
-            if not math.isfinite(val):
-                pcm.append(0)
-                continue
-            val = max(-1.0, min(1.0, val))
-            pcm.append(max(-32768, min(32767, int(round(val * 32767.0)))))
-        if sys.byteorder != "little":
-            pcm.byteswap()
-        with wave.open(str(target), "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(int(sample_rate))
-            wf.writeframes(pcm.tobytes())
+            mono = _to_mono_list(audio)
+            pcm = array.array("h")
+            for sample in mono:
+                val = float(sample)
+                if not math.isfinite(val):
+                    pcm.append(0)
+                    continue
+                val = max(-1.0, min(1.0, val))
+                pcm.append(max(-32768, min(32767, int(round(val * 32767.0)))))
+            if sys.byteorder != "little":
+                pcm.byteswap()
+            with wave.open(str(tmp_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(int(sample_rate))
+                wf.writeframes(pcm.tobytes())
+            os.replace(tmp_path, target)
+        except BaseException:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            raise
 
 
     def _patch_torchaudio_load_soundfile() -> None:
@@ -8747,7 +8758,25 @@ class ColabOneRemoteTtsRunner:
                 except _ColabOneWarmWorkerTransportError:
                     # Only fall back to a cold one-shot subprocess when the daemon transport/process died.
                     self.release_warm_worker(reason="fallback_oneshot")
-                    if not all(Path(s["output_wav"]).is_file() for s in seg_entries):
+
+                    def _wav_intact(wav_path_str: str) -> bool:
+                        p = Path(wav_path_str)
+                        if not p.is_file() or p.is_symlink() or p.stat().st_size <= 44:
+                            return False
+                        try:
+                            with wave.open(str(p), "rb") as wf:
+                                return wf.getnframes() > 0 and wf.getframerate() > 0
+                        except Exception:
+                            return False
+
+                    if not all(_wav_intact(s["output_wav"]) for s in seg_entries):
+                        for s in seg_entries:
+                            try:
+                                p = Path(s["output_wav"])
+                                if p.exists() and not p.is_symlink():
+                                    p.unlink()
+                            except OSError:
+                                pass
                         _safe_task_note(
                             task,
                             f"常驻 TTS 进程通道中断，自动回退至独立子进程重试：{engine_name}",

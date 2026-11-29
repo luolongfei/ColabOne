@@ -29,6 +29,7 @@ const emit = defineEmits<{
 
 const { locale, localeMeta, locales, setLocale, t } = useColabOneI18n();
 const dropdownOpen = ref(false);
+const radioGroupRef = ref<HTMLElement | null>(null);
 
 function closeDropdown() {
   dropdownOpen.value = false;
@@ -40,6 +41,38 @@ function pickLocale(code: ColabOneLocale) {
   setLocale(code, { persist: true, syncNative: true });
   const chosen = locales.find((item) => item.code === code);
   if (chosen) emit("changed", chosen);
+}
+
+function onRadioKeydown(event: KeyboardEvent, index: number) {
+  const count = locales.length;
+  if (!count) return;
+  let nextIdx = -1;
+  switch (event.key) {
+    case "ArrowRight":
+    case "ArrowDown":
+      nextIdx = (index + 1) % count;
+      break;
+    case "ArrowLeft":
+    case "ArrowUp":
+      nextIdx = (index - 1 + count) % count;
+      break;
+    case "Home":
+      nextIdx = 0;
+      break;
+    case "End":
+      nextIdx = count - 1;
+      break;
+    default:
+      return;
+  }
+  event.preventDefault();
+  const nextLocale = locales[nextIdx];
+  if (!nextLocale) return;
+  pickLocale(nextLocale.code);
+  const buttons = radioGroupRef.value?.querySelectorAll<HTMLButtonElement>(
+    'button[role="radio"]',
+  );
+  buttons?.[nextIdx]?.focus();
 }
 
 onMounted(() => {
@@ -129,23 +162,26 @@ onBeforeUnmount(() => {
 
   <div
     v-else
+    ref="radioGroupRef"
     class="co-locale-grid"
     role="radiogroup"
     :aria-label="t('settings.languageLabel')"
     data-testid="settings-locale-grid"
   >
     <button
-      v-for="item in locales"
+      v-for="(item, idx) in locales"
       :key="item.code"
       type="button"
       role="radio"
       class="co-locale-card-btn"
       :class="{ 'is-active': locale === item.code }"
       :aria-checked="locale === item.code"
+      :tabindex="locale === item.code ? 0 : -1"
       :data-locale="item.code"
       :lang="item.code"
       :style="{ fontFamily: getColabOneFontFamily(item.code) }"
       @click="pickLocale(item.code)"
+      @keydown="onRadioKeydown($event, idx)"
     >
       <img
         class="co-locale-flag"

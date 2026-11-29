@@ -244,19 +244,69 @@ class _ColabOneWorkerTerminated(BaseException):
         super().__init__(f"Diffusion VSR worker terminated by signal {self.signum}")
 
 
+def _pg_has_non_zombie_member_linux(pgid: int) -> bool | None:
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return None
+    try:
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        return None
+    saw_any_stat = False
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry.name}/stat", "r", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+        except OSError:
+            continue
+        saw_any_stat = True
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            continue
+        fields = raw[rparen + 2 :].split()
+        if len(fields) < 3:
+            continue
+        state = fields[0]
+        try:
+            pgrp = int(fields[2])
+        except ValueError:
+            continue
+        if pgrp == pgid and state not in ("Z", "X", "x"):
+            return True
+    return False if saw_any_stat else None
+
+
 def _pg_has_members(pgid: int) -> bool:
-    """Return True if any process still exists in POSIX process group ``pgid``."""
+    """Return True if any non-zombie process still exists in POSIX process group ``pgid``."""
     if os.name != "posix" or not hasattr(os, "killpg"):
         return False
     try:
         os.killpg(pgid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except OSError:
         return False
+    linux_live = _pg_has_non_zombie_member_linux(pgid)
+    if linux_live is not None:
+        return linux_live
+    return True
+
+
+def _is_reaped_pid_recycled(pid: int) -> bool:
+    """Return True if a reaped child's PID already belongs to a live unrelated process."""
+    if os.name != "posix":
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
 
 
 def _detect_isolated_pgid(proc: subprocess.Popen[Any]) -> int | None:
@@ -346,12 +396,21 @@ class ColabOneProcessGuard:
         proc: subprocess.Popen[Any],
         grace_seconds: float = 1.5,
     ) -> None:
+        if getattr(proc, "_colabone_pgrp_cleaned", False) is True:
+            return
         pgid = self._resolve_child_pgid(proc)
         leader_alive = proc.poll() is None
-        if not leader_alive and (pgid is None or not _pg_has_members(pgid)):
+        skip_pg = False
+        if not leader_alive and pgid is not None and _is_reaped_pid_recycled(pgid):
+            skip_pg = True
+        if not leader_alive and (pgid is None or skip_pg or not _pg_has_members(pgid)):
+            try:
+                setattr(proc, "_colabone_pgrp_cleaned", True)
+            except (AttributeError, TypeError):
+                pass
             return
         used_pg = False
-        if pgid is not None:
+        if pgid is not None and not skip_pg:
             try:
                 os.killpg(pgid, signal.SIGTERM)
                 used_pg = True
@@ -380,8 +439,8 @@ class ColabOneProcessGuard:
                 if not _pg_has_members(pgid) or time.monotonic() >= deadline:
                     break
                 time.sleep(0.05)
-            proc.poll()
-            if _pg_has_members(pgid):
+            reaped_now = proc.poll() is not None
+            if _pg_has_members(pgid) and not (reaped_now and _is_reaped_pid_recycled(pgid)):
                 try:
                     os.killpg(pgid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError, OSError):
@@ -401,16 +460,30 @@ class ColabOneProcessGuard:
                 proc.wait(timeout=2.0)
             except Exception:
                 pass
+        if proc.poll() is not None and (pgid is None or skip_pg or not _pg_has_members(pgid)):
+            try:
+                setattr(proc, "_colabone_pgrp_cleaned", True)
+            except (AttributeError, TypeError):
+                pass
 
     def terminate_children(self, grace_seconds: float = 1.5) -> None:
-        child_entries: list[tuple[subprocess.Popen[Any], int | None, bool]] = []
+        child_entries: list[tuple[subprocess.Popen[Any], int | None, bool, bool]] = []
         for proc in list(self._children):
+            if getattr(proc, "_colabone_pgrp_cleaned", False) is True:
+                continue
             pgid = self._resolve_child_pgid(proc)
             leader_alive = proc.poll() is None
-            if not leader_alive and (pgid is None or not _pg_has_members(pgid)):
+            skip_pg = False
+            if not leader_alive and pgid is not None and _is_reaped_pid_recycled(pgid):
+                skip_pg = True
+            if not leader_alive and (pgid is None or skip_pg or not _pg_has_members(pgid)):
+                try:
+                    setattr(proc, "_colabone_pgrp_cleaned", True)
+                except (AttributeError, TypeError):
+                    pass
                 continue
             used_pg = False
-            if pgid is not None:
+            if pgid is not None and not skip_pg:
                 try:
                     os.killpg(pgid, signal.SIGTERM)
                     used_pg = True
@@ -421,10 +494,10 @@ class ColabOneProcessGuard:
                     proc.terminate()
                 except OSError:
                     pass
-            child_entries.append((proc, pgid, used_pg))
+            child_entries.append((proc, pgid, used_pg, skip_pg))
 
         deadline = time.monotonic() + max(0.1, float(grace_seconds))
-        for proc, pgid, used_pg in child_entries:
+        for proc, pgid, used_pg, skip_pg in child_entries:
             if proc.poll() is None:
                 remaining = max(0.05, deadline - time.monotonic())
                 try:
@@ -439,8 +512,8 @@ class ColabOneProcessGuard:
                     if not _pg_has_members(pgid) or time.monotonic() >= deadline:
                         break
                     time.sleep(0.05)
-                proc.poll()
-                if _pg_has_members(pgid):
+                reaped_now = proc.poll() is not None
+                if _pg_has_members(pgid) and not (reaped_now and _is_reaped_pid_recycled(pgid)):
                     try:
                         os.killpg(pgid, signal.SIGKILL)
                     except (ProcessLookupError, PermissionError, OSError):
@@ -459,6 +532,11 @@ class ColabOneProcessGuard:
                 try:
                     proc.wait(timeout=2.0)
                 except Exception:
+                    pass
+            if proc.poll() is not None and (pgid is None or skip_pg or not _pg_has_members(pgid)):
+                try:
+                    setattr(proc, "_colabone_pgrp_cleaned", True)
+                except (AttributeError, TypeError):
                     pass
         self._children.clear()
         self._isolated_pgids.clear()
@@ -2248,6 +2326,7 @@ def _run_monitored_subprocess(
         assert proc.stdout is not None
         stdout_fd = proc.stdout.fileno()
         buf = bytearray()
+        max_line_bytes = 65536
         use_select = os.name == "posix"
         while True:
             if use_select:
@@ -2302,7 +2381,8 @@ def _run_monitored_subprocess(
                                 last_ratio = ratio
                                 last_emit_ts = now
                 else:
-                    buf.append(byte)
+                    if len(buf) < max_line_bytes:
+                        buf.append(byte)
         if buf:
             line = buf.decode("utf-8", errors="replace").strip()
             if line:

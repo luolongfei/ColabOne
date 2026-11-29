@@ -1654,8 +1654,9 @@ export const zhCNMessages = {
   "comfy.viewOutputsShort": "查看结果",
   "comfy.latestCompletedText": "{time} 已完成「{name}」",
   "comfy.latestCompletedCount": "共 {count} 件作品",
-  "comfy.latestCompletedViewBtn": "点击查看",
-  "comfy.latestCompletedDismissAria": "关闭完成提示",
+  "comfy.latestCompletedViewBtn": "查看",
+  "comfy.latestCompletedDismissBtn": "忽略",
+  "comfy.latestCompletedDismissAria": "忽略完成提示",
   "comfy.preflightVramInsufficient":
     "当前 GPU 显存不足（需 {required} GB，当前 {available} GB），请切换至推荐机型（{gpu}）",
   "comfy.preflightVramInsufficientShare":

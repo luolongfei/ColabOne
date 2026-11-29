@@ -1327,6 +1327,15 @@ func (p *ColabOneProvider) assignRuntime(
 	consecutivePoolBusy := 0
 	poolBusyHintEmitted := false
 	lastRetryKind := ""
+	postUncertain := false
+	succeeded := false
+
+	defer func() {
+		if succeeded || !postUncertain {
+			return
+		}
+		p.reconcileAndUnassignAborted(nbh, accel, shape, opts)
+	}()
 
 	if ctx == nil {
 		ctx = context.Background()
@@ -1386,17 +1395,36 @@ func (p *ColabOneProvider) assignRuntime(
 		if xsrfToken == "" {
 			var existing *Assignment
 			existing, xsrfToken, err = client.GetAssignment(assignCtx, nbh, "GPU", accel, shape)
-			if err == nil && existing != nil {
-				if attempt > 0 {
-					emitLog(opts.OnLog, fmt.Sprintf("已通过状态核验确认 %s GPU 实例分配成功", accel), "GPU", "info")
+			if err == nil {
+				if existing != nil {
+					postUncertain = false
+					succeeded = true
+					if attempt > 0 {
+						emitLog(opts.OnLog, fmt.Sprintf("已通过状态核验确认 %s GPU 实例分配成功", accel), "GPU", "info")
+					}
+					return existing, nil
 				}
-				return existing, nil
+				// Server confirmed no assignment currently exists for this notebook hash.
+				postUncertain = false
 			}
 		}
 		if err == nil {
+			prevUncertain := postUncertain
+			postUncertain = true
 			assigned, err = client.PostAssignment(assignCtx, nbh, xsrfToken, "GPU", accel, shape)
 			if err == nil {
+				postUncertain = false
+				succeeded = true
 				return assigned, nil
+			}
+			// If this POST returned a definitive non-retryable error (e.g. 400/401/403/412
+			// or non-transport rejection) and no earlier attempt left an uncertain POST,
+			// Colab did not allocate a VM for this notebook hash.
+			st := httpStatusCode(err)
+			netErr := st == 0 && isNetworkOrTransportError(err)
+			if !prevUncertain && !netErr && st < 500 &&
+				!p.closed.Load() && !isCancelled(ctx, opts.CancelCh) && (ctx == nil || ctx.Err() == nil) {
+				postUncertain = false
 			}
 		}
 
@@ -1449,9 +1477,13 @@ func (p *ColabOneProvider) assignRuntime(
 				return nil, ctx.Err()
 			}
 			reconciled, _, recErr := client.GetAssignment(assignCtx, nbh, "GPU", accel, shape)
-			if recErr == nil && reconciled != nil {
-				emitLog(opts.OnLog, fmt.Sprintf("已通过状态核验确认 %s GPU 实例分配成功", accel), "GPU", "info")
-				return reconciled, nil
+			if recErr == nil {
+				postUncertain = false
+				if reconciled != nil {
+					succeeded = true
+					emitLog(opts.OnLog, fmt.Sprintf("已通过状态核验确认 %s GPU 实例分配成功", accel), "GPU", "info")
+					return reconciled, nil
+				}
 			}
 			if p.closed.Load() {
 				return nil, ErrProviderClosed
@@ -1572,6 +1604,48 @@ func (p *ColabOneProvider) assignRuntime(
 	return nil, errors.New("Google Colab 分配 GPU 失败")
 }
 
+// reconcileAndUnassignAborted performs a bounded best-effort check via the
+// direct Colab client whenever assignRuntime exits without adopting a VM after
+// an uncertain POST /tun/m/assign. If Google Colab finished creating a billing
+// VM for nbh, it immediately unassigns it so the user is never left with an
+// orphaned billing GPU.
+func (p *ColabOneProvider) reconcileAndUnassignAborted(nbh, accel, shape string, opts AllocateOptions) {
+	if strings.TrimSpace(nbh) == "" {
+		return
+	}
+	cleanClient, err := p.regularClient()
+	if err != nil || cleanClient == nil {
+		return
+	}
+	timeout := 15 * time.Second
+	if p.closed.Load() {
+		timeout = 5 * time.Second
+	}
+	cleanCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	existing, _, err := cleanClient.GetAssignment(cleanCtx, nbh, "GPU", accel, shape)
+	if err != nil || existing == nil || strings.TrimSpace(existing.Endpoint) == "" {
+		return
+	}
+	ep := strings.TrimSpace(existing.Endpoint)
+	if unErr := cleanClient.Unassign(cleanCtx, ep); unErr != nil {
+		emitLog(
+			opts.OnLog,
+			fmt.Sprintf("中断分配期间检测到已创建的 GPU 实例 %s，自动释放失败，请前往远端设备页手动停止", ep),
+			"GPU",
+			"warning",
+		)
+		return
+	}
+	emitLog(
+		opts.OnLog,
+		fmt.Sprintf("已自动释放中断分配期间遗留的临时 %s GPU 实例：%s", accel, ep),
+		"GPU",
+		"info",
+	)
+}
+
 // Allocate requests a Google Colab GPU assignment with backoff retry, reconciliation,
 // optional isolated assign-only proxy, high-memory fallback, and immediate vault persistence.
 func (p *ColabOneProvider) Allocate(ctx context.Context, gpu string, opts AllocateOptions) (*ColabOneSessionState, error) {
@@ -1629,6 +1703,9 @@ func (p *ColabOneProvider) Allocate(ctx context.Context, gpu string, opts Alloca
 	retriesUsed := 0
 	result, assignErr := p.assignRuntime(ctx, client, accel, shape, opts, &retriesUsed, 0, usingAssignProxy)
 	if assignErr != nil && shape != "" && httpStatusCode(assignErr) == 400 && isColabRequestError(assignErr) {
+		if p.closed.Load() {
+			return nil, ErrProviderClosed
+		}
 		if isCancelled(ctx, opts.CancelCh) {
 			return nil, ErrAllocationCancelled
 		}
@@ -1638,6 +1715,9 @@ func (p *ColabOneProvider) Allocate(ctx context.Context, gpu string, opts Alloca
 		result, assignErr = p.assignRuntime(ctx, client, accel, "", opts, &retriesUsed, attemptOffset, usingAssignProxy)
 	}
 	if assignErr != nil {
+		if errors.Is(assignErr, ErrProviderClosed) || p.closed.Load() {
+			return nil, ErrProviderClosed
+		}
 		if errors.Is(assignErr, ErrAllocationCancelled) {
 			return nil, ErrAllocationCancelled
 		}
@@ -3272,6 +3352,9 @@ func (p *ColabOneProvider) Start(
 // UpgradeService hot-updates the remote ColabOne control service in-place via server/vm_update.py,
 // preserving cached models and workflows.
 func (p *ColabOneProvider) UpgradeService(ctx context.Context, endpoint string, onLog LogFn) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if p.closed.Load() {
 		return ErrProviderClosed
 	}
@@ -3283,19 +3366,29 @@ func (p *ColabOneProvider) UpgradeService(ctx context.Context, endpoint string, 
 		return errors.New("请先启动远端 GPU")
 	}
 
-	slot, err := p.lockKernelSlot(session.Endpoint)
+	targetEP := session.Endpoint
+	originSlot, err := p.kernelSlot(targetEP)
 	if err != nil {
 		return err
 	}
-	defer slot.mu.Unlock()
 
 	zipBytes, fileCount, err := p.buildServiceZip()
 	if err != nil {
 		return err
 	}
 	emitLog(onLog, fmt.Sprintf("已打包新版远端服务（%d 个文件），正在上传", fileCount), "客户端", "info")
-	session, err = p.uploadBytesWithSlot(ctx, session, "content/colabone-update.zip", zipBytes, 60*time.Second, slot)
+
+	// Upload the update bundle BEFORE acquiring slot.mu and cancel immediately on
+	// provider Close(), so shutdown/Clear/Heartbeat never stall behind a 60s upload.
+	uploadCtx, uploadCancel := context.WithCancel(ctx)
+	stopUploadWatch := p.cancelOnClose(uploadCancel)
+	session, err = p.uploadBytes(uploadCtx, session, "content/colabone-update.zip", zipBytes, 60*time.Second)
+	stopUploadWatch()
+	uploadCancel()
 	if err != nil {
+		if p.closed.Load() {
+			return ErrProviderClosed
+		}
 		return err
 	}
 
@@ -3303,6 +3396,34 @@ func (p *ColabOneProvider) UpgradeService(ctx context.Context, endpoint string, 
 	if err != nil {
 		return err
 	}
+
+	if p.closed.Load() {
+		return ErrProviderClosed
+	}
+	if p.isSlotDetached(targetEP, originSlot) {
+		return errors.New("请先启动远端 GPU")
+	}
+
+	slot, err := p.lockKernelSlot(targetEP)
+	if err != nil {
+		return err
+	}
+	defer slot.mu.Unlock()
+	if slot != originSlot || slot.evicted || slot.clearing.Load() {
+		if p.closed.Load() {
+			return ErrProviderClosed
+		}
+		return errors.New("请先启动远端 GPU")
+	}
+	latestSess, sessErr := p.session(ctx, false, targetEP, false, slot)
+	if sessErr != nil {
+		return sessErr
+	}
+	if latestSess == nil {
+		return errors.New("请先启动远端 GPU")
+	}
+	session = latestSess
+
 	emitLog(onLog, "更新包上传完成，开始在远端执行热更新脚本", "远端", "info")
 
 	var hookMu sync.Mutex
@@ -3364,7 +3485,7 @@ func (p *ColabOneProvider) UpgradeService(ctx context.Context, endpoint string, 
 	}
 
 	outputs, err := p.executeLocked(ctx, slot, session, updateScript, ExecuteOptions{
-		Timeout:    210 * time.Second,
+		Timeout:    240 * time.Second,
 		AllowStdin: false,
 		OutputHook: outputHook,
 	})
@@ -3911,6 +4032,12 @@ func (p *ColabOneProvider) Heartbeat(ctx context.Context, endpoint string) error
 		return nil
 	}
 
+	targetEP := session.Endpoint
+	originSlot, err := p.kernelSlot(targetEP)
+	if err != nil {
+		return err
+	}
+
 	// Run the external HTTP TFE KeepAlive BEFORE acquiring slot.mu so concurrent
 	// RPCs on this endpoint are never stalled behind 10s TFE network latency.
 	client, err := p.regularClient()
@@ -3918,9 +4045,14 @@ func (p *ColabOneProvider) Heartbeat(ctx context.Context, endpoint string) error
 		return err
 	}
 	kaCtx, kaCancel := context.WithTimeout(ctx, 10*time.Second)
-	kaErr := client.KeepAlive(kaCtx, session.Endpoint)
+	stopKAWatch := p.cancelOnClose(kaCancel)
+	kaErr := client.KeepAlive(kaCtx, targetEP)
+	stopKAWatch()
 	kaCancel()
 	if kaErr != nil {
+		if p.closed.Load() {
+			return ErrProviderClosed
+		}
 		// Mirror Python keep-alive semantics: non-2xx HTTP responses on /keep-alive/
 		// are non-fatal; the kernel execution below is the authoritative liveness check.
 		if !isColabRequestError(kaErr) {
@@ -3928,10 +4060,34 @@ func (p *ColabOneProvider) Heartbeat(ctx context.Context, endpoint string) error
 		}
 	}
 
-	slot, err := p.lockKernelSlot(session.Endpoint)
+	if p.closed.Load() {
+		return ErrProviderClosed
+	}
+	if p.isSlotDetached(targetEP, originSlot) {
+		return nil
+	}
+
+	slot, err := p.lockKernelSlot(targetEP)
 	if err != nil {
 		return err
 	}
+	if slot != originSlot || slot.evicted || slot.clearing.Load() {
+		slot.mu.Unlock()
+		if p.closed.Load() {
+			return ErrProviderClosed
+		}
+		return nil
+	}
+	latestSess, sessErr := p.session(ctx, false, targetEP, false, slot)
+	if sessErr != nil {
+		slot.mu.Unlock()
+		return sessErr
+	}
+	if latestSess == nil {
+		slot.mu.Unlock()
+		return nil
+	}
+	session = latestSess
 
 	rem := p.RemoteInfo(session.Endpoint)
 	p.stateMu.Lock()

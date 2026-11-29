@@ -965,3 +965,65 @@ func assertNoTempFiles(t *testing.T, dir string) {
 		}
 	}
 }
+
+func TestDiskBundleRejectsSymlinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+	root := t.TempDir()
+	outside := t.TempDir()
+	secretFile := filepath.Join(outside, "secret.py")
+	if err := os.WriteFile(secretFile, []byte("SECRET = 'top-secret'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"server", "common", "catalog"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "server", "app.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "common", "models.py"), []byte("X = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "catalog", "presets.json"), []byte("[]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Plant a symlink pointing outside diskRoot inside server/.
+	if err := os.Symlink(secretFile, filepath.Join(root, "server", "leak.py")); err != nil {
+		t.Fatal(err)
+	}
+
+	b := NewDiskBundle(root)
+	if !HasDiskBundle(root) {
+		t.Fatalf("expected valid regular server/app.py to satisfy HasDiskBundle")
+	}
+	if _, err := b.ReadServerFile("leak.py"); err == nil {
+		t.Fatalf("expected ReadServerFile to reject symlinked file outside root")
+	}
+	zipBytes, _, err := b.BuildZip()
+	if err != nil {
+		t.Fatalf("BuildZip unexpected error: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range zr.File {
+		if strings.Contains(f.Name, "leak.py") {
+			t.Fatalf("BuildZip must never include symlinked file %q", f.Name)
+		}
+	}
+
+	// Replace server/app.py itself with a symlink -> HasDiskBundle must reject it.
+	if err := os.Remove(filepath.Join(root, "server", "app.py")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretFile, filepath.Join(root, "server", "app.py")); err != nil {
+		t.Fatal(err)
+	}
+	if HasDiskBundle(root) {
+		t.Fatalf("HasDiskBundle must return false when server/app.py is a symlink")
+	}
+}

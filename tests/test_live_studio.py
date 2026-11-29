@@ -4270,3 +4270,98 @@ def test_live_studio_companion_security_rate_limit_camera_off_video_and_6_locale
                 with Image.open(io.BytesIO(pl_c)) as dec_img:
                     assert max(dec_img.width, dec_img.height) <= 480
 
+
+def test_director_begin_turn_keeps_current_task_cancellable_and_studio_helpers_exist():
+    from server import live_server, live_studio
+
+    assert callable(getattr(live_studio, "_cancelled_error_cls", None))
+    assert issubclass(live_studio._cancelled_error_cls(), Exception)
+
+    async def _run():
+        director = live_server.ColabOneLiveDirector()
+        started = asyncio.Event()
+
+        async def _worker():
+            director.begin_turn()
+            started.set()
+            await asyncio.sleep(60)
+
+        task = asyncio.create_task(_worker())
+        director.register_task(task)
+        await started.wait()
+        cancelled = director.trigger_barge_in("user_speech")
+        assert cancelled["cancelled_tasks"] == 1
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run())
+
+
+def test_live_studio_no_undefined_safe_task_note_and_encoder_rollback_preserves_shared_base(tmp_path):
+    from pathlib import Path
+    from server.live_server import ColabOneLiveVideoEncoder
+    from server.live_worker_visual import ColabOneSyntheticVisualEngine
+
+    src = (Path(__file__).resolve().parents[1] / "server" / "live_studio.py").read_text(
+        encoding="utf-8"
+    )
+    assert "_safe_task_note" not in src
+    assert "_task_note(" in src
+
+    # Verify PersonaLive drive load failure with same-dimension reused encoder does NOT close base_encoder.
+    mgr = ColabOneLiveStudioManager(tmp_path / "rb_enc", CATALOG_DIR)
+    base_vis = ColabOneSyntheticVisualEngine(width=512, height=512)
+    base_enc = ColabOneLiveVideoEncoder(width=512, height=512, fps=25, mode="jpeg", enable_ffmpeg=False)
+    close_calls: list[bool] = []
+    orig_close = base_enc.close
+
+    def _track_close():
+        close_calls.append(True)
+        return orig_close()
+
+    base_enc.close = _track_close  # type: ignore[method-assign]
+
+    class _FailingDriveEngine(ColabOneSyntheticVisualEngine):
+        def __init__(self) -> None:
+            super().__init__(width=512, height=512)
+            self.is_loaded = False
+
+        def load(self) -> None:
+            raise RuntimeError("simulated PersonaLive load failure")
+
+    app_rb = create_colabone_live_app(
+        verify_token=mgr.verify_session_token,
+        verify_token_info=mgr.verify_session_token_info,
+        visual_engine=base_vis,
+        encoder=base_enc,
+        frame_pump_enabled=False,
+        on_trigger_driving=lambda _mid: _FailingDriveEngine(),
+    )
+    app_rb.state.config.personalive_enabled = True
+    app_rb.state.avatar = {
+        "id": "av1",
+        "driving_motions": [{"id": "dance1", "label": "Dance"}],
+    }
+    tok = mgr.issue_session_token(role="desktop")["token"]
+    with TestClient(app_rb) as client:
+        with client.websocket_connect(COLABONE_LIVE_WS_PATH) as ws:
+            ws.send_json({"type": "auth", "token": tok})
+            assert ws.receive_json()["type"] == "auth_ok"
+            ws.send_json(
+                {
+                    "type": "trigger_action",
+                    "action_id": "dance1",
+                    "driving_motion_id": "dance1",
+                }
+            )
+            err_msg = ws.receive_json()
+            assert err_msg["type"] == "error"
+            assert err_msg["code"] == "driving_failed"
+            assert close_calls == []
+            assert getattr(base_enc, "_closed", False) is False
+            assert app_rb.state.encoder is base_enc
+    # Lifespan teardown closes the active encoder cleanly on app shutdown.
+    assert len(close_calls) == 1
+
+
+

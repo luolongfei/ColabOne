@@ -3149,3 +3149,56 @@ def test_tunnel_probe_validates_dict_deadline_cancel_and_token_nofollow(
     gateway.tunnel.run(cfg)
     assert decoy.read_text(encoding="utf-8") == "do-not-overwrite"
     assert gateway.phase == "failed"
+
+
+def test_streaming_completion_finalizes_before_terminal_frame_prevents_false_cancel(gateway):
+    """Client disconnect immediately upon seeing [DONE] or response.completed must never mark the request cancelled."""
+
+    def upstream(request):
+        body = json.loads(request.content)
+        assert body.get("stream") is True
+        sse = (
+            'data: {"choices":[{"delta":{"content":"Done"}}]}\n\n'
+            'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, text=sse)
+
+    gateway.runtime.chat_transport = httpx.MockTransport(upstream)
+    try:
+        gateway.serve(port=0)
+        with httpx.Client(trust_env=False, timeout=5) as client:
+            with client.stream(
+                "POST",
+                f"http://127.0.0.1:{gateway.port}/v1/chat/completions",
+                json=chat(stream=True),
+                headers=AUTH,
+            ) as resp:
+                assert resp.status_code == 200
+                for line in resp.iter_lines():
+                    if "[DONE]" in line:
+                        break
+            with client.stream(
+                "POST",
+                f"http://127.0.0.1:{gateway.port}/v1/responses",
+                json={"model": "test-model", "input": "hello", "stream": True},
+                headers=AUTH,
+            ) as resp2:
+                assert resp2.status_code == 200
+                for line in resp2.iter_lines():
+                    if "response.completed" in line:
+                        break
+        # Poll briefly for server-side generator cleanup to finish.
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            recent = gateway.snapshot()["recent_requests"]
+            if len(recent) >= 2 and all(r["state"] != "running" for r in recent[:2]):
+                break
+            time.sleep(0.02)
+        recent = gateway.snapshot()["recent_requests"]
+        assert len(recent) >= 2
+        assert recent[0]["state"] == "completed"
+        assert recent[1]["state"] == "completed"
+    finally:
+        gateway.shutdown()
+

@@ -1437,3 +1437,173 @@ func TestSelfUpdateManifest404FallsBackCleanly(t *testing.T) {
 		}
 	})
 }
+
+func TestLeaderContextCancelDoesNotAbortCoalescedWaiter(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var backendCancelled atomic.Bool
+
+	backend := &fakeBackend{
+		current: "0.1.6",
+		canSelf: true,
+		checkSelfFn: func(ctx context.Context) (ColabOneUpdateInstallable, error) {
+			close(started)
+			select {
+			case <-ctx.Done():
+				backendCancelled.Store(true)
+				return nil, ctx.Err()
+			case <-release:
+				return &fakeInstallable{version: "0.1.7", notes: "## Added\n- Survived leader cancel"}, nil
+			}
+		},
+	}
+
+	u := NewColabOneUpdater(ColabOneUpdaterConfig{
+		Backend:   backend,
+		ConfigDir: t.TempDir(),
+	})
+	defer u.Close()
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderErrCh := make(chan error, 1)
+	go func() {
+		_, err := u.Check(leaderCtx, true)
+		leaderErrCh <- err
+	}()
+	<-started
+
+	// Attach a coalesced waiter with a live context.
+	waiterDone := make(chan ColabOneUpdateState, 1)
+	waiterErrCh := make(chan error, 1)
+	go func() {
+		st, err := u.Check(context.Background(), true)
+		waiterErrCh <- err
+		waiterDone <- st
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		u.mu.Lock()
+		w := u.checkWaiters
+		u.mu.Unlock()
+		if w == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatal("timed out waiting for coalesced waiter")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Cancel leader context: leader exits with context.Canceled, while backend stays alive for waiter.
+	cancelLeader()
+	if err := <-leaderErrCh; !errors.Is(err, context.Canceled) {
+		close(release)
+		t.Fatalf("expected leader context.Canceled, got %v", err)
+	}
+	if backendCancelled.Load() {
+		close(release)
+		t.Fatal("cancelling leader must NOT cancel shared backend flight while a waiter is active")
+	}
+
+	close(release)
+	if err := <-waiterErrCh; err != nil {
+		t.Fatalf("coalesced waiter should succeed after leader cancelled, got %v", err)
+	}
+	st := <-waiterDone
+	if st.Status != StatusAvailable || st.AvailableVersion != "0.1.7" {
+		t.Fatalf("unexpected waiter state: %+v", st)
+	}
+}
+
+func TestCheckLiveCallerJoiningDyingFlightRetriesAndPreCanceledDoesNotPromote(t *testing.T) {
+	firstStarted := make(chan struct{})
+	firstCtxCanceled := make(chan struct{})
+	allowFirstReturn := make(chan struct{})
+	var calls atomic.Int32
+
+	backend := &fakeBackend{
+		current: "0.1.6",
+		canSelf: true,
+		checkSelfFn: func(ctx context.Context) (ColabOneUpdateInstallable, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				close(firstStarted)
+				<-ctx.Done()
+				close(firstCtxCanceled)
+				<-allowFirstReturn
+				return nil, ctx.Err()
+			}
+			return &fakeInstallable{version: "0.1.8", notes: "## Fixed\n- Recovered from dying flight"}, nil
+		},
+	}
+
+	u := NewColabOneUpdater(ColabOneUpdaterConfig{
+		Backend:   backend,
+		ConfigDir: t.TempDir(),
+	})
+	defer u.Close()
+
+	// 1. Pre-canceled caller must exit immediately without promoting a background check.
+	preCanceled, cancelPre := context.WithCancel(context.Background())
+	cancelPre()
+	if _, err := u.Check(preCanceled, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled Check expected context.Canceled, got %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("pre-canceled Check must not invoke backend, calls=%d", calls.Load())
+	}
+
+	// 2. Leader starts check, cancels its context (canceling checkCtx), and BEFORE the backend returns,
+	// a new live caller joins the in-flight check. The flight must retry on a fresh context and succeed.
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderErrCh := make(chan error, 1)
+	go func() {
+		_, err := u.Check(leaderCtx, true)
+		leaderErrCh <- err
+	}()
+	<-firstStarted
+	cancelLeader()
+	<-firstCtxCanceled
+	if err := <-leaderErrCh; !errors.Is(err, context.Canceled) {
+		close(allowFirstReturn)
+		t.Fatalf("expected leader context.Canceled, got %v", err)
+	}
+
+	liveDone := make(chan ColabOneUpdateState, 1)
+	liveErrCh := make(chan error, 1)
+	go func() {
+		st, err := u.Check(context.Background(), true)
+		liveErrCh <- err
+		liveDone <- st
+	}()
+
+	// Wait until live caller has joined the in-flight check, then release the dying first attempt.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		u.mu.Lock()
+		active := u.checkActiveCallers
+		u.mu.Unlock()
+		if active == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(allowFirstReturn)
+			t.Fatal("timed out waiting for live caller to join flight")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(allowFirstReturn)
+
+	if err := <-liveErrCh; err != nil {
+		t.Fatalf("live caller joining dying flight expected retry success, got err=%v", err)
+	}
+	st := <-liveDone
+	if st.Status != StatusAvailable || st.AvailableVersion != "0.1.8" {
+		t.Fatalf("unexpected state after dying-flight retry: %+v", st)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 backend check calls (1 aborted + 1 retry), got %d", calls.Load())
+	}
+}

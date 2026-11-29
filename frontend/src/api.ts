@@ -343,7 +343,11 @@ export async function colabOneOutputPreviewURL(
     }
     return colabOneWebOutputPreviewURL(id, signal);
   }
-  return ColabOneDesktop.outputPreviewURL(id);
+  const url = await ColabOneDesktop.outputPreviewURL(id);
+  if (signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+  return url;
 }
 
 export async function colabOneOpenComfyCanvas(

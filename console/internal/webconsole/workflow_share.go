@@ -125,6 +125,9 @@ var (
 		"sha256",
 		"created_at",
 		"elapsed",
+		"task_id",
+		"prompt_id",
+		"is_inspect",
 		"drive_exported",
 	}
 	guestAllowedComfyUIFields = []string{

@@ -2108,3 +2108,129 @@ func TestDoAuthorizedPreservesVaultStorageErrorWithoutWrappingAsPermanentAuth(t 
 		t.Fatalf("vault storage error must NOT be wrapped as ColabOneAuthError: %v", err)
 	}
 }
+
+func TestDoAuthorizedRetriesOnceOnHTTP401WithTokenRefresher(t *testing.T) {
+	var attempts int
+	var refreshCalls int
+	var refreshedFailedTok string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if r.Header.Get("Authorization") == "Bearer expired-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("unauthorized"))
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer fresh-tok" {
+			t.Errorf("unexpected Authorization header on retry: %q", r.Header.Get("Authorization"))
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	client := NewColabOneColabClient(
+		func(ctx context.Context) (string, error) { return "expired-tok", nil },
+		WithHTTPClient(srv.Client()),
+		WithColabDomain(srv.URL),
+		WithTokenRefresher(func(ctx context.Context, failedToken string) (string, error) {
+			refreshCalls++
+			refreshedFailedTok = failedToken
+			return "fresh-tok", nil
+		}),
+	)
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/tun/m/test", strings.NewReader(`{"hello":"world"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.DoAuthorized(context.Background(), req)
+	if err != nil {
+		t.Fatalf("DoAuthorized expected 401 retry success, got err=%v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
+		t.Fatalf("unexpected retry response: status=%d body=%q", resp.StatusCode, string(body))
+	}
+	if attempts != 2 || refreshCalls != 1 || refreshedFailedTok != "expired-tok" {
+		t.Fatalf("unexpected retry counts: attempts=%d refreshCalls=%d failedTok=%q", attempts, refreshCalls, refreshedFailedTok)
+	}
+}
+
+type fakeTransportRefreshErr struct{ err error }
+
+func (e fakeTransportRefreshErr) Error() string         { return e.err.Error() }
+func (e fakeTransportRefreshErr) Unwrap() error         { return e.err }
+func (e fakeTransportRefreshErr) IsTransportError() bool { return true }
+
+func TestDoAuthorized401RefreshPreservesCancelTransportAndVaultErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("unauthorized"))
+	}))
+	defer srv.Close()
+
+	cases := []struct {
+		name   string
+		refErr error
+		check  func(t *testing.T, err error)
+	}{
+		{
+			name:   "context_canceled",
+			refErr: context.Canceled,
+			check: func(t *testing.T, err error) {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("expected context.Canceled, got %v", err)
+				}
+			},
+		},
+		{
+			name:   "transport_error",
+			refErr: fakeTransportRefreshErr{err: errors.New("dial tcp: connection refused")},
+			check: func(t *testing.T, err error) {
+				var te interface{ IsTransportError() bool }
+				if !errors.As(err, &te) || !te.IsTransportError() {
+					t.Fatalf("expected transport error preserved, got %T: %v", err, err)
+				}
+			},
+		},
+		{
+			name:   "vault_storage_error",
+			refErr: fakeVaultStorageErr{err: errors.New("vault disk full")},
+			check: func(t *testing.T, err error) {
+				var vse interface{ IsVaultStorageError() bool }
+				if !errors.As(err, &vse) || !vse.IsVaultStorageError() {
+					t.Fatalf("expected vault storage error preserved, got %T: %v", err, err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewColabOneColabClient(
+				func(ctx context.Context) (string, error) { return "expired-tok", nil },
+				WithHTTPClient(srv.Client()),
+				WithColabDomain(srv.URL),
+				WithTokenRefresher(func(ctx context.Context, failedToken string) (string, error) {
+					return "", tc.refErr
+				}),
+			)
+			req, err := http.NewRequest(http.MethodGet, srv.URL+"/tun/m/ccu-info", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := client.DoAuthorized(context.Background(), req)
+			if resp != nil {
+				_ = resp.Body.Close()
+				t.Fatalf("expected nil resp when 401 refresh returns %s, got status %d", tc.name, resp.StatusCode)
+			}
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			tc.check(t, err)
+		})
+	}
+}

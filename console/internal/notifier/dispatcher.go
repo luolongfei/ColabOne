@@ -213,7 +213,7 @@ func (n *ColabOneNotifier) DispatchSync(
 	}
 
 	if !event.IsTest && strings.TrimSpace(event.DedupeKey) != "" {
-		if !n.checkAndRecordDedupe(strings.TrimSpace(event.DedupeKey), now) {
+		if !n.checkAndRecordDedupeNow(strings.TrimSpace(event.DedupeKey)) {
 			return results
 		}
 	}
@@ -411,10 +411,19 @@ func (n *ColabOneNotifier) selectEligibleChannels(
 	return out
 }
 
+func (n *ColabOneNotifier) checkAndRecordDedupeNow(key string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.checkAndRecordDedupeLocked(key, n.nowFn())
+}
+
 func (n *ColabOneNotifier) checkAndRecordDedupe(key string, now time.Time) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	return n.checkAndRecordDedupeLocked(key, now)
+}
 
+func (n *ColabOneNotifier) checkAndRecordDedupeLocked(key string, now time.Time) bool {
 	for k, ts := range n.dedupe {
 		age := now.Sub(ts)
 		if age < 0 || age >= n.dedupeWindow {

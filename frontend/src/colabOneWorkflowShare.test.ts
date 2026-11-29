@@ -771,6 +771,14 @@ describe("workflow share HTTP transport", () => {
         header: 'attachment; filename=".."',
         expected: `ColabOne-${outputId.slice(0, 8)}`,
       },
+      {
+        header: "attachment; filename*=UTF-8''...hidden.png",
+        expected: `ColabOne-${outputId.slice(0, 8)}`,
+      },
+      {
+        header: "attachment; filename*=UTF-8''photo%E2%80%AEgpj.exe",
+        expected: "photogpj.exe",
+      },
     ];
     for (const tc of cases) {
       globalThis.fetch = vi.fn(async () =>
@@ -1331,6 +1339,40 @@ describe("api.ts desktop-only web runtime guards", () => {
         configurable: true,
         writable: true,
       });
+    }
+  });
+
+  it("rejects stale in-flight 304 share snapshot after 401 auth expiry without refetching", async () => {
+    const originalFetch = globalThis.fetch;
+    let resolveStale304!: (res: Response) => void;
+    const stale304Promise = new Promise<Response>((resolve) => {
+      resolveStale304 = resolve;
+    });
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(async () => stale304Promise)
+      .mockResolvedValueOnce(new Response("Unauthorized", { status: 401 }));
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    try {
+      resetColabOneWorkflowShareSnapshotCache();
+      colabOneWorkflowShareSessionExpired.value = false;
+      const inFlight = colabOneWorkflowShareSnapshotRaw();
+      // A concurrent request returns 401, bumping shareAuthEpoch & marking session expired.
+      await expect(colabOneWorkflowShareSnapshotRaw()).rejects.toThrow(
+        "Unauthorized",
+      );
+      expect(colabOneWorkflowShareSessionExpired.value).toBe(true);
+
+      // The earlier request now returns 304: it must reject immediately without refetching.
+      resolveStale304(new Response(null, { status: 304 }));
+      await expect(inFlight).rejects.toThrow("Unauthorized");
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(colabOneWorkflowShareSessionExpired.value).toBe(true);
+    } finally {
+      resetColabOneWorkflowShareSnapshotCache();
+      colabOneWorkflowShareSessionExpired.value = false;
+      globalThis.fetch = originalFetch;
     }
   });
 });

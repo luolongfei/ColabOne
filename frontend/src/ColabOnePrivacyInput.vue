@@ -40,6 +40,8 @@ const props = withDefaults(
 const emit = defineEmits<{
   "update:value": [string];
   "press-enter": [KeyboardEvent];
+  blur: [FocusEvent];
+  paste: [ClipboardEvent];
 }>();
 
 const hostRef = ref<HTMLElement | null>(null);
@@ -84,6 +86,10 @@ const maskSegments = computed(() =>
   isMasked.value ? segmentColabOneDomainInput(props.value) : [],
 );
 
+const hasSecretSegment = computed(() =>
+  maskSegments.value.some((seg) => Boolean(seg.secret)),
+);
+
 const keepSuffixSlot = computed(
   () => isMasked.value || (!props.allowClear && colabOnePrivacyActive.value),
 );
@@ -118,7 +124,7 @@ function syncNativeInputToSyntheticIfHidden() {
 }
 
 function onPeekEnter() {
-  if (!isMasked.value) return;
+  if (!isMasked.value || hasSecretSegment.value) return;
   const wasRevealed = isRevealed.value;
   peeking.value = true;
   // Synchronously replace synthetic glyphs only when transitioning from hidden
@@ -180,14 +186,17 @@ function onFocus(event: FocusEvent) {
   syncNativeInputToReal(inputEl, nextSel);
 }
 
-function onBlur() {
+function onBlur(event: FocusEvent) {
   focused.value = false;
   savedSelection.value = null;
   syncNativeInputToSyntheticIfHidden();
+  emit("blur", event);
 }
 
 function onPaste(event: ClipboardEvent) {
   if (props.disabled) return;
+  emit("paste", event);
+  if (event.defaultPrevented) return;
   const inputEl =
     event.target instanceof HTMLInputElement
       ? event.target
@@ -362,6 +371,12 @@ onBeforeUnmount(() => {
   if (typeof document !== "undefined") {
     document.removeEventListener("visibilitychange", onVisibilityChange);
   }
+});
+
+defineExpose({
+  focus: () => {
+    resolveNativeInput()?.focus();
+  },
 });
 </script>
 

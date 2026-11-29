@@ -2611,3 +2611,25 @@ func TestDispatcherConcurrencyPanicRecoveryDedupeCapAndSystemErrors(t *testing.T
 		t.Fatalf("sentinel ErrSystemPermissionDenied must be preserved")
 	}
 }
+
+func TestNormalizeLocaleHandlesBCP47ExtensionsAndPOSIX(t *testing.T) {
+	cases := map[string]string{
+		"zh-TW-u-ca-roc":   "zh-TW",
+		"zh_TW.UTF-8":      "zh-TW",
+		"zh-HK-u-nu-latn":  "zh-HK",
+		"zh_MO@euro":       "zh-HK",
+		"yue":              "zh-HK",
+		"yue-Hant-HK":      "zh-HK",
+		"zh-CN-u-co-pinyin": "zh-CN",
+		"zh_SG.UTF-8":      "zh-CN",
+		"en_US.UTF-8":      "en-US",
+		"ja-JP@calendar":   "ja-JP",
+		"ko_KR.UTF-8":      "ko-KR",
+		"fr-FR":            "zh-CN",
+	}
+	for in, want := range cases {
+		if got := NormalizeLocale(in); got != want {
+			t.Errorf("NormalizeLocale(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

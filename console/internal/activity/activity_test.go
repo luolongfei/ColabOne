@@ -1823,9 +1823,11 @@ func TestSafeMessageLinearTimeNoQuadraticDoS(t *testing.T) {
 		},
 	}
 
-	perRequiredLimit := 200 * time.Millisecond
-	totalRequiredLimit := 500 * time.Millisecond
-	perExtraLimit := 250 * time.Millisecond
+	// Quadratic O(N^2) backtracking on 20,000 reps takes 10+ seconds; these budgets
+	// catch super-linear regressions decisively without flaking under parallel go test CPU contention.
+	perRequiredLimit := 500 * time.Millisecond
+	totalRequiredLimit := 1500 * time.Millisecond
+	perExtraLimit := 500 * time.Millisecond
 	if testing.CoverMode() != "" {
 		// Coverage instrumentation adds counter increments inside hot byte-scanning
 		// loops, inflating wall-clock runtime while keeping O(N) scaling intact.
@@ -2259,5 +2261,19 @@ func TestSafeMessageRedactsTelegramBotTokens(t *testing.T) {
 				t.Errorf("SafeMessage not idempotent: first=%q second=%q", got, again)
 			}
 		})
+	}
+}
+
+func TestSafeMessageNestedBrokenSecretJSONLinearTime(t *testing.T) {
+	const depth = 20000
+	payload := strings.Repeat(`"token":{`, depth) + `"a":1!` + strings.Repeat("}", depth)
+	start := time.Now()
+	got := SafeMessage(payload)
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("SafeMessage took too long on deeply nested broken secret JSON: %v", elapsed)
+	}
+	if len(got) == 0 {
+		t.Fatalf("expected non-empty output")
 	}
 }

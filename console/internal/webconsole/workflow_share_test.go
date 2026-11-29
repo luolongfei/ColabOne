@@ -3180,3 +3180,98 @@ func TestHostWebWorkflowSharesAPIAndLANURLs(t *testing.T) {
 		t.Fatalf("DELETE expected 200 empty list, got %d body=%s", delRec.Code, delRec.Body.String())
 	}
 }
+
+func TestWorkflowShareGuestOutputsPreserveGroupingMetadata(t *testing.T) {
+	outID := "0123456789abcdef0123456789abcdef"
+	clock := newFakeClock(time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC))
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir:  t.TempDir(),
+		Vault:      newMemoryVault(),
+		FrontendFS: sampleFrontendFS,
+		Now:        clock.Now,
+		CallBridge: func(ctx context.Context, action string, payload map[string]any) (string, error) {
+			if action != "snapshot" {
+				return `{"ok":true}`, nil
+			}
+			snap := map[string]any{
+				"runtime": map[string]any{
+					"id":    "rt-share-meta",
+					"state": "ready",
+					"comfyui": map[string]any{
+						"installed": true,
+						"running":   true,
+						"state":     "ready",
+					},
+					"tasks": []map[string]any{},
+				},
+				"workflows": []map[string]any{
+					{"id": "fashion-tryon-h3", "name": "AI 模特换装棚拍"},
+				},
+				"comfy_outputs": []map[string]any{
+					{
+						"id":            outID,
+						"workflow_id":   "fashion-tryon-h3",
+						"workflow_name": "AI 模特换装棚拍",
+						"filename":      "shot_01.png",
+						"kind":          "image",
+						"task_id":       "task-fashion-99",
+						"prompt_id":     "prompt-abc-123",
+						"is_inspect":    false,
+						"drive_path":    "/MyDrive/ColabOne_Drive/secret.png",
+						"local_path":    "/content/ComfyUI/output/shot_01.png",
+					},
+				},
+			}
+			b, _ := json.Marshal(snap)
+			return string(b), nil
+		},
+	})
+	defer wc.Close()
+
+	share, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
+		Label:       "Grouping Metadata Check",
+		WorkflowIDs: []string{"fashion-tryon-h3"},
+		TTLMode:     WorkflowShareTTLForever,
+	})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+	wc.mu.Lock()
+	wc.shareOutputOwners[outID] = colabOneShareOutputOwner{ShareID: share.ID, CreatedAt: clock.Now().Unix()}
+	wc.mu.Unlock()
+
+	host := "127.0.0.1:3232"
+	cookie := activateShareCookie(t, wc.Handler(), host, extractShareKeyFromURL(t, share.URL))
+	req := httptest.NewRequest(http.MethodGet, "http://"+host+"/api/share/snapshot", nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	wc.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 share snapshot, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var snap map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+	outs := shareAsSlice(snap["comfy_outputs"])
+	if len(outs) != 1 {
+		t.Fatalf("expected 1 filtered output, got %#v", outs)
+	}
+	filtered := shareAsMap(outs[0])
+	if filtered["task_id"] != "task-fashion-99" {
+		t.Fatalf("expected task_id preserved in guest output, got %#v", filtered["task_id"])
+	}
+	if filtered["prompt_id"] != "prompt-abc-123" {
+		t.Fatalf("expected prompt_id preserved in guest output, got %#v", filtered["prompt_id"])
+	}
+	if v, ok := filtered["is_inspect"].(bool); !ok || v {
+		t.Fatalf("expected is_inspect=false preserved in guest output, got %#v", filtered["is_inspect"])
+	}
+	if _, leaked := filtered["drive_path"]; leaked {
+		t.Fatalf("drive_path must be stripped from guest output: %#v", filtered)
+	}
+	if _, leaked := filtered["local_path"]; leaked {
+		t.Fatalf("local_path must be stripped from guest output: %#v", filtered)
+	}
+}

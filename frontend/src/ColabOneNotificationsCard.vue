@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import {
   Alert as AAlert,
   Button as AButton,
@@ -22,6 +22,7 @@ import {
   PhSlidersHorizontal,
   PhWarningCircle,
 } from "@phosphor-icons/vue";
+import ColabOnePrivacyInput from "./ColabOnePrivacyInput.vue";
 import ColabOneSecretInput from "./ColabOneSecretInput.vue";
 import ColabOneSkeleton from "./ColabOneSkeleton.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
@@ -129,6 +130,19 @@ const savingPrefKey = ref<string>("");
 const savingChannel = ref<ColabOneNotificationChannel | "">("");
 const clearingChannel = ref<ColabOneNotificationChannel | "">("");
 const testingChannel = ref<ColabOneNotificationChannel | "">("");
+let saveSeq = 0;
+let isUnmounted = false;
+
+onUnmounted(() => {
+  isUnmounted = true;
+});
+
+const isSavingAny = computed(
+  () =>
+    Boolean(savingPrefKey.value) ||
+    Boolean(savingChannel.value) ||
+    Boolean(clearingChannel.value),
+);
 
 const isWebConsoleRestricted = computed(() => !props.canRevealSecrets);
 
@@ -145,8 +159,7 @@ const telegramInputsDisabled = computed(
     props.disabled ||
     isWebConsoleRestricted.value ||
     isChannelBusy("telegram") ||
-    Boolean(savingChannel.value) ||
-    Boolean(clearingChannel.value),
+    isSavingAny.value,
 );
 
 const barkInputsDisabled = computed(
@@ -154,8 +167,7 @@ const barkInputsDisabled = computed(
     props.disabled ||
     isWebConsoleRestricted.value ||
     isChannelBusy("bark") ||
-    Boolean(savingChannel.value) ||
-    Boolean(clearingChannel.value),
+    isSavingAny.value,
 );
 
 const emailInputsDisabled = computed(
@@ -163,8 +175,7 @@ const emailInputsDisabled = computed(
     props.disabled ||
     isWebConsoleRestricted.value ||
     isChannelBusy("email") ||
-    Boolean(savingChannel.value) ||
-    Boolean(clearingChannel.value),
+    isSavingAny.value,
 );
 
 const enabledChannelsCount = computed(() =>
@@ -383,6 +394,7 @@ function channelDisplayName(channel: ColabOneNotificationChannel): string {
 async function saveNotificationPayload(
   payload: Record<string, unknown>,
 ): Promise<ColabOneNotificationSettings> {
+  const seq = ++saveSeq;
   const res = await colabOneCommand<{
     ok?: boolean;
     notification_settings?: Partial<ColabOneNotificationSettings>;
@@ -390,7 +402,9 @@ async function saveNotificationPayload(
   const normalized = normalizeColabOneNotificationSettings(
     res?.notification_settings ?? props.settings,
   );
-  emit("updated", normalized);
+  if (!isUnmounted && seq === saveSeq) {
+    emit("updated", normalized);
+  }
   return normalized;
 }
 
@@ -417,14 +431,18 @@ type TopLevelBoolPrefKey =
   | "remote_only_when_unfocused";
 
 async function toggleTopLevelPref(key: TopLevelBoolPrefKey, checked: unknown) {
-  if (props.disabled || savingPrefKey.value) return;
+  if (props.disabled || isSavingAny.value) return;
   const next = Boolean(checked);
   savingPrefKey.value = key;
   try {
     await saveNotificationPayload({ [key]: next });
-    emit("notify", t("notifications.toastSaved"), "success", `notif-pref-${key}`);
+    if (!isUnmounted) {
+      emit("notify", t("notifications.toastSaved"), "success", `notif-pref-${key}`);
+    }
   } catch (err) {
-    emit("error", err);
+    if (!isUnmounted) {
+      emit("error", err);
+    }
   } finally {
     savingPrefKey.value = "";
   }
@@ -440,8 +458,7 @@ async function onSystemEnabledChange(checked: unknown) {
   if (
     props.disabled ||
     isChannelBusy("system") ||
-    Boolean(savingChannel.value) ||
-    Boolean(clearingChannel.value) ||
+    isSavingAny.value ||
     !props.settings.system.supported
   ) {
     return;
@@ -450,20 +467,24 @@ async function onSystemEnabledChange(checked: unknown) {
   savingChannel.value = "system";
   try {
     await saveNotificationPayload({ system: { enabled: next } });
-    emit(
-      "notify",
-      next
-        ? t("notifications.toastChannelEnabled", {
-            channel: channelDisplayName("system"),
-          })
-        : t("notifications.toastChannelDisabled", {
-            channel: channelDisplayName("system"),
-          }),
-      "success",
-      "notif-toggle-system",
-    );
+    if (!isUnmounted) {
+      emit(
+        "notify",
+        next
+          ? t("notifications.toastChannelEnabled", {
+              channel: channelDisplayName("system"),
+            })
+          : t("notifications.toastChannelDisabled", {
+              channel: channelDisplayName("system"),
+            }),
+        "success",
+        "notif-toggle-system",
+      );
+    }
   } catch (err) {
-    emit("error", err);
+    if (!isUnmounted) {
+      emit("error", err);
+    }
   } finally {
     savingChannel.value = "";
   }
@@ -476,8 +497,7 @@ async function onRemoteChannelSwitch(
   if (
     props.disabled ||
     isChannelBusy(channel) ||
-    Boolean(savingChannel.value) ||
-    Boolean(clearingChannel.value)
+    isSavingAny.value
   ) {
     return;
   }
@@ -503,35 +523,41 @@ async function onRemoteChannelSwitch(
         emailHostRef.value?.focus?.();
       }
     }
-    emit(
-      "notify",
-      isWebConsoleRestricted.value
-        ? t("notifications.webDesktopOnlyEditNotice")
-        : t("notifications.toastConfigureFirst", {
-            channel: channelDisplayName(channel),
-          }),
-      "info",
-      `notif-need-config-${channel}`,
-    );
+    if (!isUnmounted) {
+      emit(
+        "notify",
+        isWebConsoleRestricted.value
+          ? t("notifications.webDesktopOnlyEditNotice")
+          : t("notifications.toastConfigureFirst", {
+              channel: channelDisplayName(channel),
+            }),
+        "info",
+        `notif-need-config-${channel}`,
+      );
+    }
     return;
   }
   savingChannel.value = channel;
   try {
     await saveNotificationPayload({ [channel]: { enabled: next } });
-    emit(
-      "notify",
-      next
-        ? t("notifications.toastChannelEnabled", {
-            channel: channelDisplayName(channel),
-          })
-        : t("notifications.toastChannelDisabled", {
-            channel: channelDisplayName(channel),
-          }),
-      "success",
-      `notif-toggle-${channel}`,
-    );
+    if (!isUnmounted) {
+      emit(
+        "notify",
+        next
+          ? t("notifications.toastChannelEnabled", {
+              channel: channelDisplayName(channel),
+            })
+          : t("notifications.toastChannelDisabled", {
+              channel: channelDisplayName(channel),
+            }),
+        "success",
+        `notif-toggle-${channel}`,
+      );
+    }
   } catch (err) {
-    emit("error", err);
+    if (!isUnmounted) {
+      emit("error", err);
+    }
   } finally {
     savingChannel.value = "";
   }
@@ -696,8 +722,7 @@ async function saveTelegram() {
     props.disabled ||
     isWebConsoleRestricted.value ||
     isChannelBusy("telegram") ||
-    Boolean(savingChannel.value) ||
-    Boolean(clearingChannel.value) ||
+    isSavingAny.value ||
     !canSaveTelegram.value
   ) {
     return;
@@ -709,6 +734,7 @@ async function saveTelegram() {
       props.settings.telegram,
     );
     const updated = await saveNotificationPayload({ telegram: payload });
+    if (isUnmounted) return;
     lastSyncedTelegramJson = JSON.stringify(updated.telegram);
     telegramDraft.value = createTelegramDraftFromView(updated.telegram);
     telegramTouched.value = false;
@@ -723,7 +749,9 @@ async function saveTelegram() {
       "notif-save-telegram",
     );
   } catch (err) {
-    emit("error", err);
+    if (!isUnmounted) {
+      emit("error", err);
+    }
   } finally {
     savingChannel.value = "";
   }
@@ -734,8 +762,7 @@ async function saveBark() {
     props.disabled ||
     isWebConsoleRestricted.value ||
     isChannelBusy("bark") ||
-    Boolean(savingChannel.value) ||
-    Boolean(clearingChannel.value)
+    isSavingAny.value
   ) {
     return;
   }
@@ -745,6 +772,7 @@ async function saveBark() {
   try {
     const payload = buildBarkSavePayload(barkDraft.value, props.settings.bark);
     const updated = await saveNotificationPayload({ bark: payload });
+    if (isUnmounted) return;
     lastSyncedBarkJson = JSON.stringify(updated.bark);
     barkDraft.value = createBarkDraftFromView(updated.bark);
     barkTouched.value = false;
@@ -758,7 +786,9 @@ async function saveBark() {
       "notif-save-bark",
     );
   } catch (err) {
-    emit("error", err);
+    if (!isUnmounted) {
+      emit("error", err);
+    }
   } finally {
     savingChannel.value = "";
   }
@@ -769,8 +799,7 @@ async function saveEmail() {
     props.disabled ||
     isWebConsoleRestricted.value ||
     isChannelBusy("email") ||
-    Boolean(savingChannel.value) ||
-    Boolean(clearingChannel.value) ||
+    isSavingAny.value ||
     !canSaveEmail.value
   ) {
     return;
@@ -779,6 +808,7 @@ async function saveEmail() {
   try {
     const payload = buildEmailSavePayload(emailDraft.value, props.settings.email);
     const updated = await saveNotificationPayload({ email: payload });
+    if (isUnmounted) return;
     lastSyncedEmailJson = JSON.stringify(updated.email);
     emailDraft.value = createEmailDraftFromView(updated.email);
     emailTouched.value = false;
@@ -792,7 +822,9 @@ async function saveEmail() {
       "notif-save-email",
     );
   } catch (err) {
-    emit("error", err);
+    if (!isUnmounted) {
+      emit("error", err);
+    }
   } finally {
     savingChannel.value = "";
   }
@@ -802,14 +834,14 @@ async function clearRemoteChannel(channel: "telegram" | "bark" | "email") {
   if (
     props.disabled ||
     isChannelBusy(channel) ||
-    Boolean(savingChannel.value) ||
-    Boolean(clearingChannel.value)
+    isSavingAny.value
   ) {
     return;
   }
   clearingChannel.value = channel;
   try {
     const updated = await saveNotificationPayload({ [channel]: { clear: true } });
+    if (isUnmounted) return;
     if (channel === "telegram") {
       lastSyncedTelegramJson = JSON.stringify(updated.telegram);
       telegramDraft.value = createTelegramDraftFromView(updated.telegram);
@@ -839,7 +871,9 @@ async function clearRemoteChannel(channel: "telegram" | "bark" | "email") {
       `notif-clear-${channel}`,
     );
   } catch (err) {
-    emit("error", err);
+    if (!isUnmounted) {
+      emit("error", err);
+    }
   } finally {
     clearingChannel.value = "";
   }
@@ -850,8 +884,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
     props.disabled ||
     isChannelBusy(channel) ||
     Boolean(testingChannel.value) ||
-    Boolean(savingChannel.value) ||
-    Boolean(clearingChannel.value)
+    isSavingAny.value
   ) {
     return;
   }
@@ -872,6 +905,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
       channel?: string;
       message?: string;
     }>("notifications.test", { channel });
+    if (isUnmounted) return;
     const rawMsg = typeof res?.message === "string" ? res.message.trim() : "";
     const msg =
       !rawMsg || rawMsg === "测试通知已发送"
@@ -881,7 +915,9 @@ async function testChannel(channel: ColabOneNotificationChannel) {
         : tb(rawMsg);
     emit("notify", msg, "success", `notif-test-${channel}`);
   } catch (err) {
-    emit("error", err);
+    if (!isUnmounted) {
+      emit("error", err);
+    }
   } finally {
     testingChannel.value = "";
   }
@@ -947,7 +983,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
               size="small"
               :checked="props.settings.notify_gpu"
               :loading="savingPrefKey === 'notify_gpu'"
-              :disabled="props.disabled || (!!savingPrefKey && savingPrefKey !== 'notify_gpu')"
+              :disabled="props.disabled || (isSavingAny && savingPrefKey !== 'notify_gpu')"
               :aria-label="t('notifications.eventGpuTitle')"
               @update:checked="(v) => toggleTopLevelPref('notify_gpu', v)"
             />
@@ -970,7 +1006,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
               size="small"
               :checked="props.settings.notify_task"
               :loading="savingPrefKey === 'notify_task'"
-              :disabled="props.disabled || (!!savingPrefKey && savingPrefKey !== 'notify_task')"
+              :disabled="props.disabled || (isSavingAny && savingPrefKey !== 'notify_task')"
               :aria-label="t('notifications.eventTaskTitle')"
               @update:checked="(v) => toggleTopLevelPref('notify_task', v)"
             />
@@ -993,7 +1029,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
               size="small"
               :checked="props.settings.notify_alert"
               :loading="savingPrefKey === 'notify_alert'"
-              :disabled="props.disabled || (!!savingPrefKey && savingPrefKey !== 'notify_alert')"
+              :disabled="props.disabled || (isSavingAny && savingPrefKey !== 'notify_alert')"
               :aria-label="t('notifications.eventAlertTitle')"
               @update:checked="(v) => toggleTopLevelPref('notify_alert', v)"
             />
@@ -1016,7 +1052,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
               :loading="savingPrefKey === 'system_only_when_unfocused'"
               :disabled="
                 props.disabled ||
-                (!!savingPrefKey && savingPrefKey !== 'system_only_when_unfocused')
+                (isSavingAny && savingPrefKey !== 'system_only_when_unfocused')
               "
               :aria-label="t('notifications.systemUnfocusedTitle')"
               data-testid="notif-system-unfocused-switch"
@@ -1037,7 +1073,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
               :loading="savingPrefKey === 'remote_only_when_unfocused'"
               :disabled="
                 props.disabled ||
-                (!!savingPrefKey && savingPrefKey !== 'remote_only_when_unfocused')
+                (isSavingAny && savingPrefKey !== 'remote_only_when_unfocused')
               "
               :aria-label="t('notifications.remoteUnfocusedTitle')"
               data-testid="notif-remote-unfocused-switch"
@@ -1101,8 +1137,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
                 props.disabled ||
                 !props.settings.system.supported ||
                 isChannelBusy('system') ||
-                Boolean(savingChannel) ||
-                Boolean(clearingChannel) ||
+                isSavingAny ||
                 (Boolean(testingChannel) && testingChannel !== 'system')
               "
               data-testid="notif-system-test-btn"
@@ -1117,8 +1152,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
                 props.disabled ||
                 !props.settings.system.supported ||
                 isChannelBusy('system') ||
-                Boolean(savingChannel) ||
-                Boolean(clearingChannel)
+                isSavingAny
               "
               :aria-label="t('notifications.systemSwitchAria')"
               data-testid="notif-system-switch"
@@ -1187,8 +1221,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
               :disabled="
                 props.disabled ||
                 isChannelBusy('telegram') ||
-                Boolean(savingChannel) ||
-                Boolean(clearingChannel)
+                isSavingAny
               "
               :aria-label="t('notifications.telegramSwitchAria')"
               data-testid="notif-telegram-switch"
@@ -1252,11 +1285,12 @@ async function testChannel(channel: ColabOneNotificationChannel) {
             <label for="notif-tg-chat-id" class="co-notif-label">
               {{ t("notifications.telegramChatIdLabel") }}
             </label>
-            <AInput
+            <ColabOnePrivacyInput
               id="notif-tg-chat-id"
               v-model:value="telegramDraft.chat_id"
               :disabled="telegramInputsDisabled"
               :placeholder="t('notifications.telegramChatIdPlaceholder')"
+              :allow-clear="false"
               autocomplete="off"
               @update:value="telegramTouched = true"
               @press-enter="saveTelegram"
@@ -1268,11 +1302,12 @@ async function testChannel(channel: ColabOneNotificationChannel) {
             <label for="notif-tg-api-base" class="co-notif-label">
               {{ t("notifications.telegramApiBaseLabel") }}
             </label>
-            <AInput
+            <ColabOnePrivacyInput
               id="notif-tg-api-base"
               v-model:value="telegramDraft.api_base_url"
               :disabled="telegramInputsDisabled"
               :placeholder="t('notifications.telegramApiBasePlaceholder')"
+              :allow-clear="false"
               autocomplete="off"
               @update:value="telegramTouched = true"
               @press-enter="saveTelegram"
@@ -1386,8 +1421,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
                   !props.settings.telegram.configured ||
                   telegramDirty ||
                   isChannelBusy('telegram') ||
-                  Boolean(savingChannel) ||
-                  Boolean(clearingChannel) ||
+                  isSavingAny ||
                   (Boolean(testingChannel) && testingChannel !== 'telegram')
                 "
                 data-testid="notif-telegram-test-btn"
@@ -1411,8 +1445,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
             :disabled="
               props.disabled ||
               isChannelBusy('telegram') ||
-              Boolean(savingChannel) ||
-              Boolean(clearingChannel)
+              isSavingAny
             "
             @confirm="clearRemoteChannel('telegram')"
           >
@@ -1424,8 +1457,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
               :disabled="
                 props.disabled ||
                 isChannelBusy('telegram') ||
-                Boolean(savingChannel) ||
-                Boolean(clearingChannel)
+                isSavingAny
               "
               data-testid="notif-telegram-clear-btn"
             >
@@ -1494,8 +1526,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
               :disabled="
                 props.disabled ||
                 isChannelBusy('bark') ||
-                Boolean(savingChannel) ||
-                Boolean(clearingChannel)
+                isSavingAny
               "
               :aria-label="t('notifications.barkSwitchAria')"
               data-testid="notif-bark-switch"
@@ -1538,12 +1569,13 @@ async function testChannel(channel: ColabOneNotificationChannel) {
             <label for="notif-bark-server" class="co-notif-label">
               {{ t("notifications.barkServerLabel") }}
             </label>
-            <AInput
+            <ColabOnePrivacyInput
               ref="barkServerRef"
               id="notif-bark-server"
               v-model:value="barkDraft.server_url"
               :disabled="barkInputsDisabled"
               :placeholder="t('notifications.barkServerPlaceholder')"
+              :allow-clear="false"
               autocomplete="off"
               @update:value="barkTouched = true"
               @paste="onBarkServerPaste"
@@ -1687,8 +1719,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
                   !props.settings.bark.configured ||
                   barkDirty ||
                   isChannelBusy('bark') ||
-                  Boolean(savingChannel) ||
-                  Boolean(clearingChannel) ||
+                  isSavingAny ||
                   (Boolean(testingChannel) && testingChannel !== 'bark')
                 "
                 data-testid="notif-bark-test-btn"
@@ -1712,8 +1743,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
             :disabled="
               props.disabled ||
               isChannelBusy('bark') ||
-              Boolean(savingChannel) ||
-              Boolean(clearingChannel)
+              isSavingAny
             "
             @confirm="clearRemoteChannel('bark')"
           >
@@ -1725,8 +1755,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
               :disabled="
                 props.disabled ||
                 isChannelBusy('bark') ||
-                Boolean(savingChannel) ||
-                Boolean(clearingChannel)
+                isSavingAny
               "
               data-testid="notif-bark-clear-btn"
             >
@@ -1795,8 +1824,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
               :disabled="
                 props.disabled ||
                 isChannelBusy('email') ||
-                Boolean(savingChannel) ||
-                Boolean(clearingChannel)
+                isSavingAny
               "
               :aria-label="t('notifications.emailSwitchAria')"
               data-testid="notif-email-switch"
@@ -1858,12 +1886,13 @@ async function testChannel(channel: ColabOneNotificationChannel) {
             <label for="notif-email-host" class="co-notif-label">
               {{ t("notifications.emailHostLabel") }}
             </label>
-            <AInput
+            <ColabOnePrivacyInput
               ref="emailHostRef"
               id="notif-email-host"
               v-model:value="emailDraft.smtp_host"
               :disabled="emailInputsDisabled"
               :placeholder="t('notifications.emailHostPlaceholder')"
+              :allow-clear="false"
               autocomplete="off"
               @update:value="emailTouched = true"
               @press-enter="saveEmail"
@@ -1917,11 +1946,12 @@ async function testChannel(channel: ColabOneNotificationChannel) {
             <label for="notif-email-user" class="co-notif-label">
               {{ t("notifications.emailUsernameLabel") }}
             </label>
-            <AInput
+            <ColabOnePrivacyInput
               id="notif-email-user"
               v-model:value="emailDraft.username"
               :disabled="emailInputsDisabled"
               :placeholder="t('notifications.emailUsernamePlaceholder')"
+              :allow-clear="false"
               autocomplete="off"
               @update:value="emailTouched = true"
               @press-enter="saveEmail"
@@ -1978,11 +2008,12 @@ async function testChannel(channel: ColabOneNotificationChannel) {
             <label for="notif-email-from-addr" class="co-notif-label">
               {{ t("notifications.emailFromAddressLabel") }}
             </label>
-            <AInput
+            <ColabOnePrivacyInput
               id="notif-email-from-addr"
               v-model:value="emailDraft.from_address"
               :disabled="emailInputsDisabled"
               :placeholder="t('notifications.emailFromAddressPlaceholder')"
+              :allow-clear="false"
               autocomplete="off"
               @update:value="emailTouched = true"
               @press-enter="saveEmail"
@@ -2008,11 +2039,12 @@ async function testChannel(channel: ColabOneNotificationChannel) {
             <label for="notif-email-to" class="co-notif-label">
               {{ t("notifications.emailToLabel") }}
             </label>
-            <AInput
+            <ColabOnePrivacyInput
               id="notif-email-to"
               v-model:value="emailDraft.to_addresses"
               :disabled="emailInputsDisabled"
               :placeholder="t('notifications.emailToPlaceholder')"
+              :allow-clear="false"
               autocomplete="off"
               @update:value="emailTouched = true"
               @press-enter="saveEmail"
@@ -2082,8 +2114,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
                   !props.settings.email.configured ||
                   emailDirty ||
                   isChannelBusy('email') ||
-                  Boolean(savingChannel) ||
-                  Boolean(clearingChannel) ||
+                  isSavingAny ||
                   (Boolean(testingChannel) && testingChannel !== 'email')
                 "
                 data-testid="notif-email-test-btn"
@@ -2107,8 +2138,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
             :disabled="
               props.disabled ||
               isChannelBusy('email') ||
-              Boolean(savingChannel) ||
-              Boolean(clearingChannel)
+              isSavingAny
             "
             @confirm="clearRemoteChannel('email')"
           >
@@ -2120,8 +2150,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
               :disabled="
                 props.disabled ||
                 isChannelBusy('email') ||
-                Boolean(savingChannel) ||
-                Boolean(clearingChannel)
+                isSavingAny
               "
               data-testid="notif-email-clear-btn"
             >
