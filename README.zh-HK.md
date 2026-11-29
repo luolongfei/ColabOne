@@ -24,7 +24,7 @@
 
 ColabOne 為 **macOS（Apple Silicon）** 及 **Windows（x64）** 提供流暢的原生桌面應用程式，讓你直接管理遠端 Google Colab GPU。無需折騰 Notebook，即可一鍵啟動並管理多部 GPU 實例、即時監控硬件負載與計費續航、架設私密 OpenAI 相容大語言模型介面，並執行 ComfyUI 工作流。
 
-你的電腦只會運行單一純 Go 原生桌面執行檔（`ColabOne.app` / `ColabOne.exe`），所有本地控制邏輯均內置於同一進程中 —— 本地完全無需 Python 執行環境。所有模型下載、GGUF 權重、`llama.cpp` 推理及 ComfyUI 運算均只在遠端 Colab GPU 上執行（由啟動時自動上傳的內嵌式 Python 遠端控制服務驅動）。
+你的電腦只會運行單一純 Go 原生桌面執行檔（`ColabOne.app` / `ColabOne.exe`），所有本地控制邏輯均內置於同一進程中，本地完全無需 Python 執行環境。所有模型下載、GGUF 權重、`llama.cpp` 推理及 ComfyUI 運算均只在遠端 Colab GPU 上執行（由啟動時自動上傳的內嵌式 Python 遠端控制服務驅動）。
 
 ## ✨ 核心亮點
 
@@ -100,7 +100,7 @@ for event in stream:
 ColabOne 只會將 **ComfyUI `v0.46.0`** 部署於遠端 Colab GPU（`127.0.0.1:8188`），並提供雙層工作區體驗：
 
 - **工作流工坊**
-  - 支援匯入任何 ComfyUI **Save (API Format)** JSON 工作流——即使尚未啟動 GPU 亦可離線匯入管理——並自動生成具型別約束的參數表單。
+  - 支援匯入任何 ComfyUI **Save (API Format)** JSON 工作流（即使尚未啟動 GPU 亦可離線匯入管理），並自動生成具型別約束的參數表單。
   - 支援上傳參考圖片或音訊素材、提交可隨時取消的遠端隊列任務，並即時追蹤節點執行進度。
   - 支援線上預覽並透過系統原生儲存對話框匯出經 SHA-256 校驗的圖片、影片與音訊輸出作品；工作流（`/workflows/**`）及輸出作品（`/comfyui-outputs/**`）會自動同步至 `ColabOne_Drive`。
   - 透過 `catalog/comfyui.json` 以宣告式管理遠端模型與工作流套件（純數據清單，鎖定版本修訂並附帶 SHA-256 校驗）。
@@ -136,15 +136,15 @@ ColabOne 只會將 **ComfyUI `v0.46.0`** 部署於遠端 Colab GPU（`127.0.0.1:
 > [!IMPORTANT]
 > **非商用及研究用途合規聲明**
 >
-> 整合的數碼人旗艦 TTS 引擎陣容包含研究／非商業授權的開源權重模型 —— 包括 **Fish Audio Drama 3**（Fish Audio Community License v1.0，禁止商業用途及託管 TTS API 服務）、**Breeze TTS 2**（BreezeBlue Research & Non-Commercial License）、**IndexTTS-2.5**（Bilibili Model Use License Agreement）及 **Fish Speech S2-Pro**（Fish Audio Research License）。因此，**本專案整合的數碼人旗艦 TTS 流水線嚴格僅供個人學習、技術實驗與非商業研究使用 —— 嚴禁作商業用途或託管 TTS 服務轉售。** 所有 TTS 權重均只在需要時下載至你的遠端 Colab 執行環境，並須遵守各自上游授權條款（詳見 [NOTICE](NOTICE)）。
+> 整合的數碼人旗艦 TTS 引擎陣容包含研究／非商業授權的開源權重模型，當中包括 **Fish Audio Drama 3**（Fish Audio Community License v1.0，禁止商業用途及託管 TTS API 服務）、**Breeze TTS 2**（BreezeBlue Research & Non-Commercial License）、**IndexTTS-2.5**（Bilibili Model Use License Agreement）及 **Fish Speech S2-Pro**（Fish Audio Research License）。因此，**本專案整合的數碼人旗艦 TTS 流水線嚴格僅供個人學習、技術實驗與非商業研究使用，嚴禁作商業用途或託管 TTS 服務轉售。** 所有 TTS 權重均只在需要時下載至你的遠端 Colab 執行環境，並須遵守各自上游授權條款（詳見 [NOTICE](NOTICE)）。
 
 ## 🔒 儲存、計費與安全
 
 - **Google 雲端硬碟同步**：模型清單、ComfyUI 工作流與輸出作品均以受限的 `drive.file` 權限持久保存至 `My Drive / ColabOne_Drive`（ColabOne 無法讀取你雲端硬碟上其他無關的個人檔案）。模型權重存放於 Colab 的高速暫存磁碟，每次新建實例均可隨時重新下載；卸載或切換模型絕不會刪除目前實例上已緩存的檔案。
-- **系統托盤與自動釋放**：關閉主視窗會將 ColabOne 縮小至系統托盤。結束程式會停止本地心跳，但遠端 VM 上的閒置自動釋放保護會繼續生效。網絡斷線不會停止 Colab 計費——請務必於**遠端裝置**確認實例已停止。
+- **系統托盤與自動釋放**：關閉主視窗會將 ColabOne 縮小至系統托盤。結束程式會停止本地心跳，但遠端 VM 上的閒置自動釋放保護會繼續生效。網絡斷線不會停止 Colab 計費，請務必於**遠端裝置**確認實例已停止。
 - **計費估算說明**：介面顯示的剩餘 CU 餘額、`CU/小時` 消耗速率及預計可用時長乃根據最近的 Colab 查詢結果推算，與官方結算帳單之間可能存在延遲。
 - **憑證與私隱**：Google OAuth 令牌、API 金鑰、Cloudflare Tunnel Token、可選的 Hugging Face Token（用於受限倉庫）及可選的 GPU 分配代理設定（僅分配階段），均加密儲存於本地設定目錄的 `vault.enc`（`0600` 權限 + AES-256-GCM）中，並在日誌中自動脫敏（記憶體保留最近 300 條記錄，另附本地 `0600` 權限活動日誌）。ColabOne 與現有 Colab CLI 設定檔完全隔離、互不干擾。
-- **功能範圍與安全校驗**：GGUF 模型匯入會鎖定完整的 40 位 Commit SHA 並對每個分片執行 SHA-256 校驗，絕不執行倉庫內的任何 Python 代碼。舊版內置桌面對話／圖片／影片頁面已退役，由**對外 API** 及 **ComfyUI** 取代。Agent 與本地 MCP 執行不在 v0.1 範圍內。開發版本未經商業代碼簽署或公證——你隨時可以審閱源碼或在本地自行構建。
+- **功能範圍與安全校驗**：GGUF 模型匯入會鎖定完整的 40 位 Commit SHA 並對每個分片執行 SHA-256 校驗，絕不執行倉庫內的任何 Python 代碼。舊版內置桌面對話／圖片／影片頁面已退役，由**對外 API** 及 **ComfyUI** 取代。Agent 與本地 MCP 執行不在 v0.1 範圍內。開發版本未經商業代碼簽署或公證，你隨時可以審閱源碼或在本地自行構建。
 
 ## 🔧 從源碼構建
 
@@ -152,7 +152,7 @@ ColabOne 只會將 **ComfyUI `v0.46.0`** 部署於遠端 Colab GPU（`127.0.0.1:
 
 - **Go** `1.27.3`
 - **Node.js** `24 LTS`（或 `26`）
-- **Python** `3.12` 及 **`uv`**（或標準 `venv` + `pip`）—— 僅用於構建與測試階段（同步內嵌遠端服務包、執行遠端 Python 單元測試及打包腳本）
+- **Python** `3.12` 及 **`uv`**（或標準 `venv` + `pip`）：僅用於構建與測試階段（同步內嵌遠端服務包、執行遠端 Python 單元測試及打包腳本）
 
 ### 🔨 初始化與構建
 
@@ -181,7 +181,7 @@ npm --prefix frontend run build
 
 原生安裝檔（`ColabOne-<version>-windows-x64-setup.exe` / `ColabOne-<version>-macos-arm64.dmg`）會輸出至 `dist/`（未壓縮暫存目錄位於 `work/package-stage/Programs/ColabOne`；如另需免安裝便攜壓縮包可加上 `--portable-zip`），內含獨立的純 Go 單一執行檔（`ColabOne.app` / `ColabOne.exe`），並透過 `go:embed` 直接內嵌編譯後的 Vue 前端資源及遠端 Python 控制服務（`server/`、`common/`、`catalog/`），終端用戶無需本地 Python 執行環境或任何同層依賴資料夾。
 
-所有單元測試與瀏覽器測試均 100% 離線使用模擬（Mock）運行——絕不會連接 Google 或 Hugging Face，亦不會申請任何 GPU 實例。真實 GPU 驗收測試會在嚴格的算力預算下明確觸發執行，詳見 [docs/validation.md](docs/validation.md)。
+所有單元測試與瀏覽器測試均 100% 離線使用模擬（Mock）運行，絕不會連接 Google 或 Hugging Face，亦不會申請任何 GPU 實例。真實 GPU 驗收測試會在嚴格的算力預算下明確觸發執行，詳見 [docs/validation.md](docs/validation.md)。
 
 ## 📚 技術文件
 

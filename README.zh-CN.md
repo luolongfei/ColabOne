@@ -1,7 +1,7 @@
 <div align="center">
   <img src="console/resources/icon.png" width="96" height="96" alt="ColabOne" />
   <h1>ColabOne</h1>
-  <p><strong>轻量级 Google Colab GPU 桌面工作台 —— 在远端提供 OpenAI 兼容的 GGUF 大模型服务并运行 ComfyUI 工作流。</strong></p>
+  <p><strong>轻量级 Google Colab GPU 桌面工作台，可在远端提供 OpenAI 兼容的 GGUF 大模型服务并运行 ComfyUI 工作流。</strong></p>
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="许可证：GPL-3.0" /></a>
@@ -24,7 +24,7 @@
 
 ColabOne 是一款面向 **macOS (Apple Silicon)** 与 **Windows (x64)** 的原生轻量级桌面应用，可将你的远端 Google Colab GPU 统一纳入本地工作台。无需折腾 Notebook，即可按需启动和管理多台 GPU、实时监控硬件负载与算力计费续航、对外提供私有 OpenAI 兼容大模型接口，并运行 ComfyUI 工作流。
 
-你的本机仅运行单个纯 Go 原生桌面可执行程序（`ColabOne.app` / `ColabOne.exe`），所有本地控制逻辑均内嵌于进程内 —— 无需任何本机 Python 运行时。所有模型下载、GGUF 权重缓存、`llama.cpp` 推理以及 ComfyUI 执行均完全在远端 Colab GPU 上完成（由启动时自动上传的嵌入式 Python 远端控制服务驱动）。
+你的本机仅运行单个纯 Go 原生桌面可执行程序（`ColabOne.app` / `ColabOne.exe`），所有本地控制逻辑均内嵌于进程内，无需任何本机 Python 运行时。所有模型下载、GGUF 权重缓存、`llama.cpp` 推理以及 ComfyUI 执行均完全在远端 Colab GPU 上完成（由启动时自动上传的嵌入式 Python 远端控制服务驱动）。
 
 ## ✨ 核心特性
 
@@ -136,15 +136,15 @@ ColabOne 将 **ComfyUI `v0.46.0`** 完全部署在远端 Colab GPU（`127.0.0.1:
 > [!IMPORTANT]
 > **非商用与研究用途合规声明**
 >
-> 集成的数字人旗舰 TTS 引擎阵容包含研究 / 非商业许可的开源权重模型 —— 包括 **Fish Audio Drama 3**（Fish Audio Community License v1.0，严禁商业使用及对外提供托管 TTS API 服务）、**Breeze TTS 2**（BreezeBlue Research & Non-Commercial License）、**IndexTTS-2.5**（Bilibili Model Use License Agreement）与 **Fish Speech S2-Pro**（Fish Audio Research License）。因此，**本仓库打包集成的数字人旗舰 TTS 管线严格限定于个人学习、技术实验与非商业研究用途 —— 严禁用于任何商业用途或托管 TTS 服务转售。** 所有 TTS 权重仅按需下载至你的远端 Colab 运行时，并继续受各自上游许可协议约束（详见 [NOTICE](NOTICE)）。
+> 集成的数字人旗舰 TTS 引擎阵容包含研究 / 非商业许可的开源权重模型，具体包括 **Fish Audio Drama 3**（Fish Audio Community License v1.0，严禁商业使用及对外提供托管 TTS API 服务）、**Breeze TTS 2**（BreezeBlue Research & Non-Commercial License）、**IndexTTS-2.5**（Bilibili Model Use License Agreement）与 **Fish Speech S2-Pro**（Fish Audio Research License）。因此，**本仓库打包集成的数字人旗舰 TTS 管线严格限定于个人学习、技术实验与非商业研究用途，严禁用于任何商业用途或托管 TTS 服务转售。** 所有 TTS 权重仅按需下载至你的远端 Colab 运行时，并继续受各自上游许可协议约束（详见 [NOTICE](NOTICE)）。
 
 ## 🔒 存储、计费与安全
 
 - **Google 云盘同步**：模型清单、ComfyUI 工作流与输出作品均使用受限的 `drive.file` 权限持久化至 `My Drive / ColabOne_Drive`（ColabOne 无法读取你个人云盘中的其他无关文件）。模型权重存放在 Colab 高速临时磁盘中，每次启动新实例均可重新高速拉取。卸载或切换模型不会删除当前活跃实例上已缓存的文件。
-- **系统托盘与自动释放**：关闭窗口时，ColabOne 会最小化至系统托盘。退出应用会停止本地心跳，而远端虚拟机内的空闲自动释放守护仍会继续运行。网络断开不会停止 Colab 计费 —— 请务必在**远端设备**中确认实例已停止。
+- **系统托盘与自动释放**：关闭窗口时，ColabOne 会最小化至系统托盘。退出应用会停止本地心跳，而远端虚拟机内的空闲自动释放守护仍会继续运行。网络断开不会停止 Colab 计费，请务必在**远端设备**中确认实例已停止。
 - **计费估算说明**：界面显示的剩余 CU 余额、`CU/小时` 消耗速率与预计可用时长均基于近期 Colab 接口查询结果计算，可能略滞后于官方账单。
 - **凭据与隐私保护**：Google OAuth 凭据、API Key、Cloudflare Tunnel Token、可选的 Hugging Face Token（用于访问受限仓库）以及可选的仅分配阶段 GPU 分配代理配置均加密存储在本地用户配置目录的 `vault.enc`（`0600` 权限 + AES-256-GCM）中，并在日志中自动脱敏（内存保留最近 300 条记录，另写入权限为 `0600` 的本地活动日志）。ColabOne 与本机已有的 Colab CLI 配置完全独立。
-- **能力边界与安全校验**：GGUF 导入均精确锁定 40 位提交 SHA 并对每个分片执行 SHA-256 校验，绝不执行仓库中的 Python 代码。早期内置桌面对话/生图/生视频页面已下线，统一由**对外 API** 与 **ComfyUI** 承接。v0.1 版本不包含 Agent 与本地 MCP 执行能力。开发构建版本未经商业代码签名或公证 —— 你随时可以审查源码或在本地自行构建。
+- **能力边界与安全校验**：GGUF 导入均精确锁定 40 位提交 SHA 并对每个分片执行 SHA-256 校验，绝不执行仓库中的 Python 代码。早期内置桌面对话/生图/生视频页面已下线，统一由**对外 API** 与 **ComfyUI** 承接。v0.1 版本不包含 Agent 与本地 MCP 执行能力。开发构建版本未经商业代码签名或公证，你随时可以审查源码或在本地自行构建。
 
 ## 🔧 从源码构建
 
@@ -152,7 +152,7 @@ ColabOne 将 **ComfyUI `v0.46.0`** 完全部署在远端 Colab GPU（`127.0.0.1:
 
 - **Go** `1.27.3`
 - **Node.js** `24 LTS`（或 `26`）
-- **Python** `3.12` 与 **`uv`**（或标准 `venv` + `pip`）—— 仅用于构建与测试阶段（同步嵌入式远端服务包、运行远端 Python 单元测试与打包脚本）
+- **Python** `3.12` 与 **`uv`**（或标准 `venv` + `pip`）：仅用于构建与测试阶段（同步嵌入式远端服务包、运行远端 Python 单元测试与打包脚本）
 
 ### 🔨 安装依赖与构建
 
@@ -181,7 +181,7 @@ npm --prefix frontend run build
 
 原生安装包（`ColabOne-<version>-windows-x64-setup.exe` / `ColabOne-<version>-macos-arm64.dmg`）会输出至 `dist/`（解包暂存目录位于 `work/package-stage/Programs/ColabOne`；如本地另需便携版可附加 `--portable-zip`），内置独立的纯 Go 主程序（`ColabOne.app` / `ColabOne.exe`），其内部已通过 `go:embed` 嵌入编译后的 Vue 前端资源与远端 Python 控制服务（`server/`、`common/`、`catalog/`），终端用户无需本机 Python 运行时或任何同级依赖目录。
 
-所有单元测试与浏览器测试均 100% 基于 Mock 离线运行 —— 绝不会连接 Google 或 Hugging Face，也不会分配真实 GPU。真机 GPU 验收仅在严格算力预算下显式执行，详见 [docs/validation.md](docs/validation.md)。
+所有单元测试与浏览器测试均 100% 基于 Mock 离线运行，绝不会连接 Google 或 Hugging Face，也不会分配真实 GPU。真机 GPU 验收仅在严格算力预算下显式执行，详见 [docs/validation.md](docs/validation.md)。
 
 ## 📚 文档
 
@@ -204,7 +204,7 @@ npm --prefix frontend run build
 
 ## 🎉 致谢
 
-特别感谢 **[Alma](https://alma.now/)** 与 **[Antigravity-Manager](https://github.com/lbjlaq/Antigravity-Manager)** —— ColabOne 的界面设计、视觉风格乃至应用 Logo 均深受这两个项目的启发与参考。
+特别感谢 **[Alma](https://alma.now/)** 与 **[Antigravity-Manager](https://github.com/lbjlaq/Antigravity-Manager)**，ColabOne 的界面设计、视觉风格乃至应用 Logo 均深受这两个项目的启发与参考。
 
 同时衷心感谢以下开源项目，正是因为有它们的开源分享与底层支撑，才有了今天的 ColabOne（完整清单与声明详见 [NOTICE](NOTICE) 与 [third_party/SOURCES.md](third_party/SOURCES.md)）：
 

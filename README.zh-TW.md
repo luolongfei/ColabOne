@@ -24,7 +24,7 @@
 
 ColabOne 為 **macOS (Apple Silicon)** 與 **Windows (x64)** 提供快速、原生的桌面應用程式，讓你輕鬆駕馭遠端 Google Colab GPU。無需操作繁瑣的 Notebook，即可啟動並管理多台 GPU、監控即時硬體負載與計費續航、開放專屬的 OpenAI 相容 LLM 端點，並執行 ComfyUI 工作流程。
 
-你的電腦本機只會執行單一純 Go 原生桌面執行檔（`ColabOne.app` / `ColabOne.exe`），所有本機控制邏輯均內建於同一個行程中 —— 本機完全不需要 Python 執行環境；所有模型下載、GGUF 權重儲存、`llama.cpp` 推論與 ComfyUI 執行，全都在遠端 Colab GPU 上進行（由啟動時自動上傳的內嵌式 Python 遠端控制服務驅動）。
+你的電腦本機只會執行單一純 Go 原生桌面執行檔（`ColabOne.app` / `ColabOne.exe`），所有本機控制邏輯均內建於同一個行程中，本機完全不需要 Python 執行環境；所有模型下載、GGUF 權重儲存、`llama.cpp` 推論與 ComfyUI 執行，全都在遠端 Colab GPU 上進行（由啟動時自動上傳的內嵌式 Python 遠端控制服務驅動）。
 
 ## ✨ 核心特色
 
@@ -136,7 +136,7 @@ ColabOne 僅於遠端 Colab GPU（`127.0.0.1:8188`）部署 **ComfyUI `v0.46.0`*
 > [!IMPORTANT]
 > **非商業與研究用途聲明**
 >
-> 整合的數位人旗艦 TTS 引擎陣容包含研究／非商業授權的開源權重模型 —— 包含 **Fish Audio Drama 3**（Fish Audio Community License v1.0，禁止商業使用與託管 TTS API 服務）、**Breeze TTS 2**（BreezeBlue Research & Non-Commercial License）、**IndexTTS-2.5**（Bilibili Model Use License Agreement）與 **Fish Speech S2-Pro**（Fish Audio Research License）。因此，**本專案隨附整合的數位人旗艦 TTS 流水線嚴格僅供個人學習、實驗與非商業研究使用 —— 嚴禁用於商業用途或託管 TTS 服務轉售。** 所有 TTS 模型權重僅於需要時下載至你的遠端 Colab 執行環境，並持續受其各自上游授權條款規範（詳見 [NOTICE](NOTICE)）。
+> 整合的數位人旗艦 TTS 引擎陣容包含研究／非商業授權的開源權重模型，具體包含 **Fish Audio Drama 3**（Fish Audio Community License v1.0，禁止商業使用與託管 TTS API 服務）、**Breeze TTS 2**（BreezeBlue Research & Non-Commercial License）、**IndexTTS-2.5**（Bilibili Model Use License Agreement）與 **Fish Speech S2-Pro**（Fish Audio Research License）。因此，**本專案隨附整合的數位人旗艦 TTS 流水線嚴格僅供個人學習、實驗與非商業研究使用，嚴禁用於商業用途或託管 TTS 服務轉售。** 所有 TTS 模型權重僅於需要時下載至你的遠端 Colab 執行環境，並持續受其各自上游授權條款規範（詳見 [NOTICE](NOTICE)）。
 
 ## 🔒 儲存、計費與安全性
 
@@ -152,7 +152,7 @@ ColabOne 僅於遠端 Colab GPU（`127.0.0.1:8188`）部署 **ComfyUI `v0.46.0`*
 
 - **Go** `1.27.3`
 - **Node.js** `24 LTS`（或 `26`）
-- **Python** `3.12` 與 **`uv`**（或標準 `venv` + `pip`）—— 僅用於建置與測試階段（同步內嵌遠端服務包、執行遠端 Python 單元測試與封裝腳本）
+- **Python** `3.12` 與 **`uv`**（或標準 `venv` + `pip`）：僅用於建置與測試階段（同步內嵌遠端服務包、執行遠端 Python 單元測試與封裝腳本）
 
 ### 🔨 安裝與建置
 

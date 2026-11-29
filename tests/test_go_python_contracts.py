@@ -540,6 +540,55 @@ def test_project_forbids_right_arrow_symbols_and_icons():
     )
 
 
+def test_markdown_files_forbid_chinese_double_dash():
+    forbidden_re = re.compile(
+        "\u2014{2,}"
+        "|\u2015{2,}"
+        "|\u2e3a"
+        "|\u2e3b"
+        "|\uff0d{2,}"
+        "|(?<![\u2500-\u257f])\u2500{2}(?![\u2500-\u257f])"
+        "|(?:&md" "ash;|&#82" "12;|&#x20" "14;){2,}"
+        "|(?:&hor" "bar;|&#82" "13;|&#x20" "15;){2,}"
+        "|&#118" "34;|&#x2e" "3a;|&#118" "35;|&#x2e" "3b;",
+        re.IGNORECASE,
+    )
+    skip_dirs = {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "dist",
+        "work",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "test-results",
+        "playwright-report",
+    }
+    markdown_files: list[Path] = []
+    offenders: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+        base = Path(dirpath)
+        for filename in sorted(filenames):
+            path = base / filename
+            if path.suffix.lower() != ".md":
+                continue
+            markdown_files.append(path)
+            rel = path.relative_to(ROOT)
+            content = path.read_text(encoding="utf-8")
+            for lineno, line in enumerate(content.splitlines(), start=1):
+                if forbidden_re.search(line):
+                    offenders.append(f"{rel.as_posix()}:{lineno}: {line.strip()[:160]}")
+    assert markdown_files, "Expected Markdown files in repository"
+    assert not offenders, (
+        "Forbidden Chinese double horizontal dash found in Markdown file(s):\n"
+        + "\n".join(offenders)
+    )
+
+
 def test_live_acceptance_targets_loopback_api_v1_routes(tmp_path, monkeypatch):
     # Loopback HTTP base URLs are accepted; HTTPS or non-loopback hosts are rejected.
     assert live_acceptance._validate_base_url("http://127.0.0.1:7860/") == "http://127.0.0.1:7860"
