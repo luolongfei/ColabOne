@@ -6688,6 +6688,11 @@ test("top-left brand displays app version badge beside ColabOne and adapts acros
 test("window activation auto-focus on top-left brand button is cleared while real Tab navigation keeps focus ring", async ({
   page,
 }) => {
+  const startupErrors: string[] = [];
+  page.on("pageerror", (error) => startupErrors.push(error.message));
+  page.on("console", (message) => {
+    if (message.type() === "error") startupErrors.push(message.text());
+  });
   await page.setViewportSize({ width: 1280, height: 820 });
   await mock(page, true);
 
@@ -6716,6 +6721,7 @@ test("window activation auto-focus on top-left brand button is cleared while rea
       () => Boolean(document.querySelector(".co-brand:focus-visible")),
     ),
   ).toBe(true);
+  expect(startupErrors).toEqual([]);
 });
 
 test("model drawer disk warning compares free disk against remaining download bytes", async ({

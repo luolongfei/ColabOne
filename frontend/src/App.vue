@@ -500,6 +500,7 @@ const colabOneTheme = computed(() =>
   buildColabOneTheme(colabOneEffectiveAppearance.value, colabOneLocaleCode.value),
 );
 
+const clockNow = ref(Date.now());
 const state = shallowRef(createColabOneSnapshot()),
   snapshotLoaded = ref(false),
   refreshingAccount = ref(false),
@@ -1727,7 +1728,6 @@ function onNotificationSettingsUpdated(next: ColabOneNotificationSettings) {
 const isPresetIdleMinutes = (m: number) =>
   COLABONE_IDLE_RELEASE_OPTIONS.some((opt) => opt.value === m);
 
-const clockNow = ref(Date.now());
 const billingOverview = computed(() =>
   describeColabOneBilling(
     state.value.account,
