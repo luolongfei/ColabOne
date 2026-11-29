@@ -33,6 +33,10 @@ const CODE_THEME = "one-dark-pro";
 const QUOTE_COLOR = "#98C379";
 const MAX_HIGHLIGHT_CHARS = 65536;
 const HIGHLIGHT_CACHE_LIMIT = 24;
+// Shiki's JS regex engine lazily compiles TextMate grammar rules on the first
+// tokenized line; the 500 ms default can trip under heavy CPU contention (e.g.
+// parallel test workers or loaded CI runners) and silently drop line-1 tokens.
+const TOKENIZE_TIME_LIMIT_MS = 5000;
 
 let cachedHighlighter: HighlighterCore | null = null;
 const highlightCache = new Map<string, ColabOneHighlightedLine[]>();
@@ -96,6 +100,7 @@ function tokenizeWithShiki(
   const { tokens } = highlighter.codeToTokens(code, {
     lang,
     theme: CODE_THEME,
+    tokenizeTimeLimit: TOKENIZE_TIME_LIMIT_MS,
   });
   return tokens.map((line) => line.map(mapShikiToken));
 }
