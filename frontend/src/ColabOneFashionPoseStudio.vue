@@ -559,6 +559,7 @@ function isSameFashionPoseShot(
       a.view === b.view &&
       (a.note || "") === (b.note || "") &&
       (a.label || "") === (b.label || "") &&
+      (a.pose_summary || "") === (b.pose_summary || "") &&
       JSON.stringify(a.pose_data ?? null) ===
         JSON.stringify(b.pose_data ?? null)
     );

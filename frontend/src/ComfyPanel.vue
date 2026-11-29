@@ -1189,6 +1189,7 @@ function isFashionPoseNoteOnlyUpdate(
         a.slot_key !== b.slot_key ||
         a.view !== b.view ||
         (a.label || "") !== (b.label || "") ||
+        (a.pose_summary || "") !== (b.pose_summary || "") ||
         JSON.stringify(a.pose_data ?? null) !==
           JSON.stringify(b.pose_data ?? null)
       ) {
@@ -1439,6 +1440,7 @@ async function handleFashionSavePose3d(payload: ColabOnePose3DConfirmPayload) {
         view: payload.view,
         note: payload.note,
         ...(payload.label ? { label: payload.label } : {}),
+        ...(payload.poseSummary ? { pose_summary: payload.poseSummary } : {}),
         pose_data: payload.poseData,
       };
       const existingSlotIdx = liveShots.findIndex(

@@ -275,7 +275,7 @@ export class ColabOnePose3DEngine {
       orbit.enableDamping = true;
       orbit.dampingFactor = 0.1;
       orbit.minDistance = 0.28;
-      orbit.maxDistance = 7.2;
+      orbit.maxDistance = 9.0;
       orbit.minPolarAngle = 0.16;
       orbit.maxPolarAngle = Math.PI - 0.16;
       orbit.touches = {
@@ -552,6 +552,111 @@ export class ColabOnePose3DEngine {
     this.animateCameraTo(nextCam, 340);
     this.callbacks.onStateChange(cloneColabOnePose3DState(this.state), false);
     return nextCam;
+  }
+
+  fitBodyInFrame(
+    targetAspect: number,
+    animate = true,
+    baseCamera?: ColabOnePose3DCameraState,
+  ): ColabOnePose3DCameraState {
+    this.rig.root.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(this.rig.root);
+    const cur: ColabOnePose3DCameraState = baseCamera
+      ? {
+          ...baseCamera,
+          target: [baseCamera.target[0], baseCamera.target[1], baseCamera.target[2]],
+        }
+      : this.getCurrentCameraState();
+    if (box.isEmpty() || !Number.isFinite(box.min.x) || !Number.isFinite(box.max.x)) {
+      return cur;
+    }
+
+    const rawCenter = box.getCenter(new THREE.Vector3());
+    // Clamp target to normalizeColabOnePose3DState bounds BEFORE measuring 8-corner distance so
+    // the rendered PNG, saved poseData.camera, and poseSummary match with zero post-clamp jump.
+    const clampedTarget = new THREE.Vector3(
+      roundRad(clampNum(rawCenter.x, -2, 2, 0)),
+      roundRad(clampNum(rawCenter.y, 0.05, 2.4, 0.85)),
+      roundRad(clampNum(rawCenter.z, -2, 2, 0)),
+    );
+    const aspect = Number.isFinite(targetAspect) && targetAspect > 0.1 ? targetAspect : 0.75;
+    const fov = clampNum(cur.fov || 34, 20, 60, 34);
+    const liveW = Math.max(this.container.clientWidth || 640, 120);
+    const liveH = Math.max(this.container.clientHeight || 480, 120);
+    const viewAspect = liveW / liveH;
+    const heightFraction = Math.min(1, viewAspect / aspect);
+    const tanHalfV = Math.tan(THREE.MathUtils.degToRad(fov * 0.5)) * heightFraction;
+    const tanHalfH = tanHalfV * aspect;
+
+    const sinP = Math.sin(cur.polar);
+    const viewDir = new THREE.Vector3(
+      sinP * Math.sin(cur.azimuth),
+      Math.cos(cur.polar),
+      sinP * Math.cos(cur.azimuth),
+    ).normalize();
+    const right = new THREE.Vector3(0, 1, 0).cross(viewDir);
+    if (right.lengthSq() < 1e-6) {
+      right.set(1, 0, 0);
+    } else {
+      right.normalize();
+    }
+    const up = new THREE.Vector3().crossVectors(viewDir, right).normalize();
+
+    const fill = 0.84;
+    const xs = [box.min.x, box.max.x];
+    const ys = [box.min.y, box.max.y];
+    const zs = [box.min.z, box.max.z];
+    let neededDist = 1.25;
+    const corner = new THREE.Vector3();
+    for (const x of xs) {
+      for (const y of ys) {
+        for (const z of zs) {
+          corner.set(x - clampedTarget.x, y - clampedTarget.y, z - clampedTarget.z);
+          const rx = Math.abs(corner.dot(right));
+          const ry = Math.abs(corner.dot(up));
+          const rz = corner.dot(viewDir);
+          const dH = rz + rx / Math.max(fill * tanHalfH, 1e-4);
+          const dV = rz + ry / Math.max(fill * tanHalfV, 1e-4);
+          if (dH > neededDist) neededDist = dH;
+          if (dV > neededDist) neededDist = dV;
+        }
+      }
+    }
+
+    const nextCam: ColabOnePose3DCameraState = {
+      azimuth: roundRad(cur.azimuth),
+      polar: roundRad(cur.polar),
+      distance: roundRad(clampNum(neededDist, 1.25, 8.8, 3.2)),
+      target: [clampedTarget.x, clampedTarget.y, clampedTarget.z],
+      fov: roundRad(fov),
+    };
+    if (animate) {
+      this.animateCameraTo(nextCam, 300);
+    } else {
+      this.cameraAnim = null;
+      this.state.camera = { ...nextCam, target: [...nextCam.target] };
+      this.applyCameraState(nextCam);
+    }
+    this.callbacks.onStateChange(cloneColabOnePose3DState(this.state), false);
+    return nextCam;
+  }
+
+  /**
+   * Synchronously finish any active IK/FK drag and flush in-flight camera animation so the caller
+   * can read an atomic snapshot state matching the exact pixels captured by captureSnapshotBlob().
+   */
+  prepareForSnapshot(): ColabOnePose3DState {
+    this.cancelIKDrag(true);
+    this.cancelTransformDrag(true);
+    if (this.cameraAnim) {
+      const dest = this.cameraAnim.to;
+      this.cameraAnim = null;
+      this.applyCameraState(dest);
+      this.state.camera = { ...dest, target: [...dest.target] };
+    }
+    const snap = cloneColabOnePose3DState(this.state);
+    snap.camera = this.getCurrentCameraState();
+    return snap;
   }
 
   snapToGround(commitHistory = true): ColabOnePose3DState {
@@ -1016,9 +1121,10 @@ export class ColabOnePose3DEngine {
     this.isCapturing = true;
     try {
       this.editorHelpersGroup.visible = false;
+      this.floorDisc.visible = false;
       if (this.transformHelper) this.transformHelper.visible = false;
       this.rig.setSelectedJoint(null);
-      this.scene.background = new THREE.Color("#dedede");
+      this.scene.background = new THREE.Color("#e6e6e6");
 
       const targetAspect = w / h;
       const heightFraction = prevAspect > 0 ? Math.min(1, prevAspect / targetAspect) : 1;
@@ -1078,6 +1184,7 @@ export class ColabOnePose3DEngine {
     // Always derive live theme, selection, and gizmo state rather than re-applying pre-capture snapshots
     this.scene.background = new THREE.Color(this.darkTheme ? "#1a1f29" : "#ebeef2");
     this.editorHelpersGroup.visible = true;
+    this.floorDisc.visible = true;
     this.rig.setSelectedJoint(this.selectedJoint);
     this.updateTransformAttachment();
     this.camera.fov = prevFov;

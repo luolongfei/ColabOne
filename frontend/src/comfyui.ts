@@ -12,6 +12,10 @@ import {
   serializeColabOneFashionPoseShots,
 } from "./colabOneFashionPoseCatalog";
 import {
+  describeColabOnePose3DState,
+  resolveColabOnePose3DAspect,
+} from "./colabOnePose3DTypes";
+import {
   colabOneWorkflowShareId,
   isColabOneWorkflowShareActive,
 } from "./colabOneWorkflowShare";
@@ -604,14 +608,33 @@ export function buildColabOneWorkflowOverrides(
         const trimmedStr = rawValue.trim();
         if (field.key === COLABONE_FASHION_POSE_SHOTS_KEY && trimmedStr) {
           // Strip frontend-only 3D rig JSON (`pose_data`) from wire overrides so comfyui.run
-          // payloads and queued task records stay compact (~15x smaller) while local drafts
-          // retain full lossless 3D joint state for re-editing.
+          // payloads and queued task records stay compact (~15x smaller), while always recompiling
+          // fresh `pose_summary` from lossless `pose_data` against the active target aspect ratio
+          // (falling back to cached `pose_summary` only when `pose_data` is absent).
           const parsedShots = parseColabOneFashionPoseShots(trimmedStr);
           if (parsedShots !== null) {
+            const aspectField =
+              candidateFields.find((f) => f.key === "pipeline.aspect_preset") ??
+              wf.fields?.find((f) => f.key === "pipeline.aspect_preset");
+            const aspectPreset =
+              typeof values["pipeline.aspect_preset"] === "string" &&
+              values["pipeline.aspect_preset"].trim()
+                ? values["pipeline.aspect_preset"].trim()
+                : typeof aspectField?.default === "string" &&
+                    aspectField.default.trim()
+                  ? aspectField.default.trim()
+                  : "3x4_2k";
+            const targetAspect = resolveColabOnePose3DAspect(aspectPreset).ratio;
             const wireShots = parsedShots.map((shot) => {
-              if (shot.kind === "pose3d" && "pose_data" in shot) {
-                const { pose_data: _omitted, ...rest } = shot;
-                return rest;
+              if (shot.kind === "pose3d") {
+                const { pose_data: rawPoseData, ...rest } = shot;
+                const summary =
+                  (rawPoseData
+                    ? describeColabOnePose3DState(rawPoseData, targetAspect)
+                    : "") ||
+                  rest.pose_summary?.trim() ||
+                  "";
+                return summary ? { ...rest, pose_summary: summary } : rest;
               }
               return shot;
             });

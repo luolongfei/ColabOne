@@ -795,7 +795,7 @@ export function normalizeColabOnePose3DState(raw: unknown): ColabOnePose3DState 
   const camera: ColabOnePose3DCameraState = {
     azimuth: roundRad(clampNum(Number(rawCam.azimuth ?? defCam.azimuth), -Math.PI * 2, Math.PI * 2, defCam.azimuth)),
     polar: roundRad(clampNum(Number(rawCam.polar ?? defCam.polar), 0.15, Math.PI - 0.15, defCam.polar)),
-    distance: roundRad(clampNum(Number(rawCam.distance ?? defCam.distance), 0.28, 7.5, defCam.distance)),
+    distance: roundRad(clampNum(Number(rawCam.distance ?? defCam.distance), 0.28, 9.0, defCam.distance)),
     target: [
       roundRad(clampNum(Number(rawTarget[0] ?? defCam.target[0]), -2, 2, defCam.target[0])),
       roundRad(clampNum(Number(rawTarget[1] ?? defCam.target[1]), 0.05, 2.4, defCam.target[1])),
@@ -1042,4 +1042,632 @@ export function inferColabOnePose3DView(state: ColabOnePose3DState): ColabOnePos
   if (dot <= -0.42) return "back";
   if (dot >= 0.48) return "front";
   return "side";
+}
+
+type Pose3DMat3 = [
+  number, number, number,
+  number, number, number,
+  number, number, number,
+];
+
+function mat3FromEulerXYZ(e?: ColabOnePose3DVec3): Pose3DMat3 {
+  if (!e || (e[0] === 0 && e[1] === 0 && e[2] === 0)) {
+    return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  }
+  const c0 = rotateVecByEulerXYZ([1, 0, 0], e);
+  const c1 = rotateVecByEulerXYZ([0, 1, 0], e);
+  const c2 = rotateVecByEulerXYZ([0, 0, 1], e);
+  return [
+    c0[0], c1[0], c2[0],
+    c0[1], c1[1], c2[1],
+    c0[2], c1[2], c2[2],
+  ];
+}
+
+function mat3Mul(a: Pose3DMat3, b: Pose3DMat3): Pose3DMat3 {
+  return [
+    a[0] * b[0] + a[1] * b[3] + a[2] * b[6],
+    a[0] * b[1] + a[1] * b[4] + a[2] * b[7],
+    a[0] * b[2] + a[1] * b[5] + a[2] * b[8],
+    a[3] * b[0] + a[4] * b[3] + a[5] * b[6],
+    a[3] * b[1] + a[4] * b[4] + a[5] * b[7],
+    a[3] * b[2] + a[4] * b[5] + a[5] * b[8],
+    a[6] * b[0] + a[7] * b[3] + a[8] * b[6],
+    a[6] * b[1] + a[7] * b[4] + a[8] * b[7],
+    a[6] * b[2] + a[7] * b[5] + a[8] * b[8],
+  ];
+}
+
+function mat3MulVec(m: Pose3DMat3, v: ColabOnePose3DVec3): ColabOnePose3DVec3 {
+  return [
+    m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+    m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+    m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+  ];
+}
+
+function vecAdd(a: ColabOnePose3DVec3, b: ColabOnePose3DVec3): ColabOnePose3DVec3 {
+  return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+}
+
+function vecSub(a: ColabOnePose3DVec3, b: ColabOnePose3DVec3): ColabOnePose3DVec3 {
+  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+}
+
+function vecDot(a: ColabOnePose3DVec3, b: ColabOnePose3DVec3): number {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+function vecCross(a: ColabOnePose3DVec3, b: ColabOnePose3DVec3): ColabOnePose3DVec3 {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+function vecLen(v: ColabOnePose3DVec3): number {
+  return Math.hypot(v[0], v[1], v[2]);
+}
+
+function vecNorm(v: ColabOnePose3DVec3, fallback: ColabOnePose3DVec3 = [0, 1, 0]): ColabOnePose3DVec3 {
+  const l = vecLen(v);
+  if (l < 1e-6) return fallback;
+  return [v[0] / l, v[1] / l, v[2] / l];
+}
+
+function vecAngleDeg(a: ColabOnePose3DVec3, b: ColabOnePose3DVec3): number {
+  const d = clampNum(vecDot(vecNorm(a), vecNorm(b)), -1, 1, 1);
+  return (Math.acos(d) * 180) / Math.PI;
+}
+
+function roundTo5(deg: number): number {
+  return Math.round(deg / 5) * 5;
+}
+
+function withIndefiniteArticle(phrase: string): string {
+  const trimmed = phrase.trim();
+  if (!trimmed) return "";
+  const article = /^[aeiou]|^ok\b/i.test(trimmed) ? "an" : "a";
+  return `${article} ${trimmed}`;
+}
+
+function describeHandGesture(
+  state: ColabOnePose3DState,
+  side: ColabOnePose3DHandSide,
+  isHandLowered: boolean,
+): string {
+  const thumb = getColabOneHandFingerCurl(state, side, "thumb");
+  const index = getColabOneHandFingerCurl(state, side, "index");
+  const middle = getColabOneHandFingerCurl(state, side, "middle");
+  const ring = getColabOneHandFingerCurl(state, side, "ring");
+  const pinky = getColabOneHandFingerCurl(state, side, "pinky");
+  const spread = getColabOneHandSpread(state, side);
+
+  const ext = (c: number) => c < 0.34;
+  const curled = (c: number) => c > 0.52;
+  const allExt = ext(thumb) && ext(index) && ext(middle) && ext(ring) && ext(pinky);
+  const allFourCurled = curled(index) && curled(middle) && curled(ring) && curled(pinky);
+
+  // Finger-heart pinch: thumb & index moderately bent to meet while middle/ring/pinky are tightly curled.
+  if (
+    thumb >= 0.42 &&
+    thumb <= 0.88 &&
+    index >= 0.42 &&
+    index <= 0.78 &&
+    middle > 0.75 &&
+    ring > 0.75 &&
+    pinky > 0.75
+  ) {
+    return "finger-heart pinch gesture with thumb and index fingertip meeting and remaining fingers curled";
+  }
+  if (allFourCurled && !ext(thumb)) {
+    return "closed fist";
+  }
+  if (allFourCurled && ext(thumb)) {
+    return "thumbs-up gesture with thumb extended and four fingers curled";
+  }
+  if (ext(index) && ext(middle) && curled(ring) && curled(pinky)) {
+    return "peace/V-sign gesture with index and middle fingers extended and remaining fingers curled";
+  }
+  if (ext(index) && curled(middle) && curled(ring) && curled(pinky)) {
+    return "pointing gesture with index finger extended and other fingers curled";
+  }
+  if (ext(thumb) && ext(pinky) && curled(index) && curled(middle) && curled(ring)) {
+    return "shaka/call-me gesture with thumb and pinky extended";
+  }
+  if (ext(index) && ext(pinky) && thumb > 0.45 && middle > 0.5 && ring < 0.72) {
+    return "graceful orchid hand gesture with index and pinky extended and thumb curving toward middle finger";
+  }
+  if (ext(index) && ext(pinky) && curled(middle) && curled(ring)) {
+    return "rock-on gesture with index and pinky fingers extended";
+  }
+  if (curled(index) && thumb > 0.34 && ext(middle) && ext(ring) && ext(pinky)) {
+    return isHandLowered
+      ? "delicate thumb-and-index pinch gesture with remaining three fingers softly extended"
+      : "OK gesture with thumb and index finger touching and three fingers extended";
+  }
+  if (ext(thumb) && ext(index) && ext(middle) && ring >= 0.34 && ring <= 0.65 && pinky >= 0.4 && pinky <= 0.72) {
+    return "delicate open hand with index and middle fingers softly extended and ring and pinky lightly tucked";
+  }
+  if (allExt && spread > 0.32) {
+    return "open hand with five fingers spread wide apart";
+  }
+  if (allExt && Math.max(thumb, index, middle, ring, pinky) < 0.16) {
+    return "flat open hand with fingers extended straight";
+  }
+  if (allExt) {
+    return "relaxed open hand with fingers softly curved";
+  }
+
+  const fingerEntries: Array<[string, number]> = [
+    ["thumb", thumb],
+    ["index", index],
+    ["middle", middle],
+    ["ring", ring],
+    ["pinky", pinky],
+  ];
+  const extNames = fingerEntries.filter(([, c]) => ext(c)).map(([n]) => n);
+  const curledNames = fingerEntries.filter(([, c]) => curled(c)).map(([n]) => n);
+  if (extNames.length > 0 && curledNames.length > 0) {
+    return `custom finger pose (${extNames.join(", ")} extended; ${curledNames.join(", ")} curled)`;
+  }
+  if (curledNames.length >= 4) {
+    return "closed fist";
+  }
+  return "relaxed open hand with softly curled fingers";
+}
+
+export const COLABONE_POSE_3D_SUMMARY_MAX_CHARS = 800;
+
+/**
+ * Deterministically compile a concise, anatomically grounded English visual description of a 3D
+ * mannequin pose (framing, camera angle, torso facing, legs/split/stance/elevation, arm placement,
+ * elbow bend, finger gestures, and head gaze) directly from the 51-joint state without WebGL.
+ */
+export function describeColabOnePose3DState(
+  rawState: ColabOnePose3DState,
+  targetAspect = 0.75,
+): string {
+  const state = normalizeColabOnePose3DState(rawState);
+  const p = COLABONE_POSE_3D_BODY_PROPORTIONS[state.bodyType];
+  const heightScale = p.height / 1.68;
+
+  // Forward kinematics matching ColabOnePose3DRig's exact hierarchy and offsets.
+  const hipsPos: ColabOnePose3DVec3 = [
+    state.rootPosition[0],
+    p.hipHeight + state.rootPosition[1],
+    state.rootPosition[2],
+  ];
+  const hipsRot = mat3FromEulerXYZ(state.joints.hips);
+
+  const spinePos = vecAdd(hipsPos, mat3MulVec(hipsRot, [0, p.pelvisHeight * 0.42, 0]));
+  const spineRot = mat3Mul(hipsRot, mat3FromEulerXYZ(state.joints.spine));
+
+  const chestPos = vecAdd(spinePos, mat3MulVec(spineRot, [0, p.spineLength, 0]));
+  const chestRot = mat3Mul(spineRot, mat3FromEulerXYZ(state.joints.chest));
+  const chestCenter = vecAdd(chestPos, mat3MulVec(chestRot, [0, p.chestLength * 0.5, 0]));
+
+  const neckPos = vecAdd(chestPos, mat3MulVec(chestRot, [0, p.chestLength * 0.98, 0]));
+  const neckRot = mat3Mul(chestRot, mat3FromEulerXYZ(state.joints.neck));
+
+  const headPos = vecAdd(neckPos, mat3MulVec(neckRot, [0, p.neckLength, 0]));
+  const headRot = mat3Mul(neckRot, mat3FromEulerXYZ(state.joints.head));
+  const headCrown = vecAdd(headPos, mat3MulVec(headRot, [0, p.headRadiusY * 1.9, 0]));
+
+  const solveArm = (side: ColabOnePose3DHandSide) => {
+    const sx = side === "left" ? 1 : -1;
+    const shId: ColabOnePose3DJointId = side === "left" ? "leftShoulder" : "rightShoulder";
+    const uaId: ColabOnePose3DJointId = side === "left" ? "leftUpperArm" : "rightUpperArm";
+    const faId: ColabOnePose3DJointId = side === "left" ? "leftForearm" : "rightForearm";
+    const haId: ColabOnePose3DJointId = side === "left" ? "leftHand" : "rightHand";
+
+    const shPos = vecAdd(chestPos, mat3MulVec(chestRot, [sx * p.shoulderOffsetX, p.chestLength * 0.87, 0]));
+    const shRot = mat3Mul(chestRot, mat3FromEulerXYZ(state.joints[shId]));
+    const uaPos = vecAdd(shPos, mat3MulVec(shRot, [sx * p.clavicleLength, -0.015, 0]));
+    const uaRot = mat3Mul(shRot, mat3FromEulerXYZ(state.joints[uaId]));
+    const faPos = vecAdd(uaPos, mat3MulVec(uaRot, [0, -p.upperArmLength, 0]));
+    const faRot = mat3Mul(uaRot, mat3FromEulerXYZ(state.joints[faId]));
+    const haPos = vecAdd(faPos, mat3MulVec(faRot, [0, -p.forearmLength, 0]));
+    const haRot = mat3Mul(faRot, mat3FromEulerXYZ(state.joints[haId]));
+    const palmTip = vecAdd(haPos, mat3MulVec(haRot, [0, -p.palmLength, 0]));
+    return { uaPos, faPos, haPos, palmTip, haRot };
+  };
+
+  const solveLeg = (side: ColabOnePose3DHandSide) => {
+    const sx = side === "left" ? 1 : -1;
+    const thId: ColabOnePose3DJointId = side === "left" ? "leftThigh" : "rightThigh";
+    const shId: ColabOnePose3DJointId = side === "left" ? "leftShin" : "rightShin";
+    const ftId: ColabOnePose3DJointId = side === "left" ? "leftFoot" : "rightFoot";
+    const toId: ColabOnePose3DJointId = side === "left" ? "leftToe" : "rightToe";
+
+    const thPos = vecAdd(hipsPos, mat3MulVec(hipsRot, [sx * p.hipJointOffsetX, -p.pelvisHeight * 0.44, 0]));
+    const thRot = mat3Mul(hipsRot, mat3FromEulerXYZ(state.joints[thId]));
+    const knPos = vecAdd(thPos, mat3MulVec(thRot, [0, -p.thighLength, 0]));
+    const knRot = mat3Mul(thRot, mat3FromEulerXYZ(state.joints[shId]));
+    const ftPos = vecAdd(knPos, mat3MulVec(knRot, [0, -p.shinLength, 0]));
+    const ftRot = mat3Mul(knRot, mat3FromEulerXYZ(state.joints[ftId]));
+    const solePos = vecAdd(ftPos, mat3MulVec(ftRot, [0, -p.footHeight * 0.9, p.footLength * 0.3]));
+    const toeBase = vecAdd(ftPos, mat3MulVec(ftRot, [0, -p.footHeight * 0.66, p.footLength * 0.78]));
+    const toeRot = mat3Mul(ftRot, mat3FromEulerXYZ(state.joints[toId]));
+    const toeTipPos = vecAdd(toeBase, mat3MulVec(toeRot, [0, -p.footHeight * 0.22, p.toeLength * 0.86]));
+    return { thPos, knPos, ftPos, solePos, toeTipPos };
+  };
+
+  const leftArm = solveArm("left");
+  const rightArm = solveArm("right");
+  const leftLeg = solveLeg("left");
+  const rightLeg = solveLeg("right");
+
+  // Camera vectors & framing
+  const cam = state.camera;
+  const sinP = Math.sin(cam.polar);
+  const toCam = vecNorm(
+    [sinP * Math.sin(cam.azimuth), Math.cos(cam.polar), sinP * Math.cos(cam.azimuth)],
+    [0, 0, 1],
+  );
+  const camPos = vecAdd(cam.target, [
+    toCam[0] * cam.distance,
+    toCam[1] * cam.distance,
+    toCam[2] * cam.distance,
+  ]);
+  const camRight = vecNorm(vecCross([0, 1, 0], toCam), [1, 0, 0]);
+  const camUp = vecNorm(vecCross(toCam, camRight), [0, 1, 0]);
+  const camLook = vecNorm(vecSub(cam.target, camPos), [0, 0, -1]);
+
+  let camElevation = "eye-level";
+  if (cam.polar < 1.05) camElevation = "high-angle";
+  else if (cam.polar < 1.32) camElevation = "slightly high-angle";
+  else if (cam.polar > 1.82) camElevation = "low-angle";
+  else if (cam.polar > 1.62) camElevation = "slightly low-angle";
+
+  // Project head and lower limbs vertically (ny) independently from horizontal spread (nx)
+  // so wide horizontal splits never get falsely demoted to knee-up framing, and normalize
+  // distance by FOV so zoomed/narrow-FOV lenses still detect close-up / three-quarter crops.
+  const tanHalfV = Math.tan(((cam.fov || 34) * Math.PI) / 360);
+  const defaultTanHalfV = Math.tan((34 * Math.PI) / 360);
+  const effDist = cam.distance * (tanHalfV / Math.max(defaultTanHalfV, 1e-4));
+  const aspect = Number.isFinite(targetAspect) && targetAspect > 0.2 ? targetAspect : 0.75;
+  const tanHalfH = tanHalfV * aspect;
+  const isVerticallyInFrame = (pt: ColabOnePose3DVec3): boolean => {
+    const rel = vecSub(pt, camPos);
+    const depth = vecDot(rel, camLook);
+    if (depth <= 0.1) return false;
+    const ny = Math.abs(vecDot(rel, camUp)) / (depth * tanHalfV);
+    return ny <= 1.18;
+  };
+  const isFullyInFrame = (pt: ColabOnePose3DVec3): boolean => {
+    const rel = vecSub(pt, camPos);
+    const depth = vecDot(rel, camLook);
+    if (depth <= 0.1) return false;
+    const ny = Math.abs(vecDot(rel, camUp)) / (depth * tanHalfV);
+    const nx = Math.abs(vecDot(rel, camRight)) / (depth * tanHalfH);
+    return ny <= 1.18 && nx <= 1.35;
+  };
+
+  let framing = "full-body";
+  const feetInV =
+    isVerticallyInFrame(leftLeg.solePos) ||
+    isVerticallyInFrame(rightLeg.solePos) ||
+    isVerticallyInFrame(leftLeg.toeTipPos) ||
+    isVerticallyInFrame(rightLeg.toeTipPos);
+  const kneesInV = isVerticallyInFrame(leftLeg.knPos) || isVerticallyInFrame(rightLeg.knPos);
+  const headInV = isVerticallyInFrame(headCrown) || isVerticallyInFrame(headPos);
+  const headInFull = isFullyInFrame(headCrown) || isFullyInFrame(headPos);
+  if (effDist < p.height * 0.62) {
+    framing = "close-up";
+  } else if (!headInV && feetInV) {
+    framing = "lower-body";
+  } else if (effDist < p.height * 1.12 || (!kneesInV && headInFull)) {
+    framing = "medium close-up upper-body";
+  } else if ((effDist <= p.height * 1.48 || !feetInV) && kneesInV && headInV) {
+    framing = "three-quarter knee-up";
+  }
+
+  // Torso facing & lean (robust even when bowing deeply forward past 90 degrees!)
+  const torsoFwd = mat3MulVec(chestRot, [0, 0, 1]);
+  const torsoRight = mat3MulVec(chestRot, [1, 0, 0]);
+  const torsoAxis = vecNorm(vecSub(chestCenter, hipsPos), [0, 1, 0]);
+  const rawFwdXZLen = Math.hypot(torsoFwd[0], torsoFwd[2]);
+  const fallbackHorizFwd = vecCross(torsoRight, [0, 1, 0]);
+  const torsoFwdXZ =
+    rawFwdXZLen < 0.35 || torsoAxis[1] < 0.35
+      ? vecNorm([fallbackHorizFwd[0], 0, fallbackHorizFwd[2]], [0, 0, 1])
+      : vecNorm([torsoFwd[0], 0, torsoFwd[2]], [0, 0, 1]);
+  const toCamXZ = vecNorm([toCam[0], 0, toCam[2]], [0, 0, 1]);
+  const camRightXZ = vecNorm([camRight[0], 0, camRight[2]], [1, 0, 0]);
+  const bodyCamDot = vecDot(torsoFwdXZ, toCamXZ);
+  const bodySideSign = vecDot(torsoFwdXZ, camRightXZ);
+
+  let facingDesc: string;
+  if (bodyCamDot >= 0.88) {
+    facingDesc = "facing directly forward toward the camera";
+  } else if (bodyCamDot >= 0.48) {
+    facingDesc = `angled three-quarters toward the viewer's ${bodySideSign >= 0 ? "right" : "left"}`;
+  } else if (bodyCamDot > -0.42) {
+    facingDesc = `in side profile facing the viewer's ${bodySideSign >= 0 ? "right" : "left"}`;
+  } else if (bodyCamDot > -0.85) {
+    facingDesc = "turned in a rear three-quarter back view away from the camera";
+  } else {
+    facingDesc = "facing completely away from the camera in a rear back view";
+  }
+
+  // Torso lean (using atan2 against torsoAxis[1] so >90deg forward bow stays positive, plus body-local lateral tilt)
+  const torsoPitchFwd = (Math.atan2(vecDot(torsoAxis, torsoFwdXZ), torsoAxis[1]) * 180) / Math.PI;
+  const torsoTiltScreen = (Math.asin(clampNum(vecDot(torsoAxis, camRightXZ), -1, 1, 0)) * 180) / Math.PI;
+  const torsoRightHoriz = vecNorm([torsoRight[0], 0, torsoRight[2]], [1, 0, 0]);
+  const torsoTiltBody = (Math.asin(clampNum(vecDot(torsoAxis, torsoRightHoriz), -1, 1, 0)) * 180) / Math.PI;
+  let torsoLean = "upright torso";
+  if (torsoPitchFwd > 55) torsoLean = "torso bending deeply forward";
+  else if (torsoPitchFwd > 20) torsoLean = "torso leaning noticeably forward";
+  else if (torsoPitchFwd < -18) torsoLean = "torso arching backward";
+  else if (Math.abs(torsoTiltScreen) > 16) {
+    torsoLean = `torso tilting toward the viewer's ${torsoTiltScreen > 0 ? "right" : "left"}`;
+  } else if (Math.abs(torsoTiltBody) > 16) {
+    torsoLean = `torso tilting sideways to the model's ${torsoTiltBody > 0 ? "left" : "right"}`;
+  }
+
+  // Legs, stance, split, kneeling & elevation
+  const pelvisRight = mat3MulVec(hipsRot, [1, 0, 0]);
+  const pelvisFwd = mat3MulVec(hipsRot, [0, 0, 1]);
+  const lThighDir = vecNorm(vecSub(leftLeg.knPos, leftLeg.thPos), [0, -1, 0]);
+  const rThighDir = vecNorm(vecSub(rightLeg.knPos, rightLeg.thPos), [0, -1, 0]);
+  const lShinDir = vecNorm(vecSub(leftLeg.ftPos, leftLeg.knPos), [0, -1, 0]);
+  const rShinDir = vecNorm(vecSub(rightLeg.ftPos, rightLeg.knPos), [0, -1, 0]);
+
+  const legSpreadDeg = vecAngleDeg(lThighDir, rThighDir);
+  const lKneeBend = vecAngleDeg(lThighDir, lShinDir);
+  const rKneeBend = vecAngleDeg(rThighDir, rShinDir);
+  const lLiftDeg = vecAngleDeg(lThighDir, [0, -1, 0]);
+  const rLiftDeg = vecAngleDeg(rThighDir, [0, -1, 0]);
+  const lSideOut = vecDot(lThighDir, pelvisRight);
+  const rSideOut = vecDot(rThighDir, [-pelvisRight[0], -pelvisRight[1], -pelvisRight[2]]);
+  const lFwd = vecDot(lThighDir, pelvisFwd);
+  const rFwd = vecDot(rThighDir, pelvisFwd);
+
+  const minBodyY = Math.min(
+    hipsPos[1] - p.pelvisHeight * 0.5,
+    leftLeg.knPos[1],
+    rightLeg.knPos[1],
+    leftLeg.ftPos[1],
+    rightLeg.ftPos[1],
+    leftLeg.solePos[1],
+    rightLeg.solePos[1],
+    leftLeg.toeTipPos[1],
+    rightLeg.toeTipPos[1],
+  );
+  const airborne = minBodyY > 0.16 * heightScale;
+  const lKneeOnGround =
+    !airborne && leftLeg.knPos[1] < 0.28 * heightScale && lKneeBend > 70 && lShinDir[1] > -0.45;
+  const rKneeOnGround =
+    !airborne && rightLeg.knPos[1] < 0.28 * heightScale && rKneeBend > 70 && rShinDir[1] > -0.45;
+  let isSeatedPose = false;
+
+  let legDesc = "";
+  if (legSpreadDeg >= 100 && lSideOut > 0.52 && rSideOut > 0.52) {
+    const spreadRound = roundTo5(legSpreadDeg);
+    const kneeState =
+      lKneeBend < 32 && rKneeBend < 32
+        ? "with both legs held straight"
+        : "with knees slightly bent";
+    if (airborne) {
+      legDesc =
+        `dynamic mid-air horizontal straddle split jump suspended off the ground with both legs splayed far apart to opposite sides in a wide ~${spreadRound}-degree split (${kneeState})`;
+    } else {
+      legDesc =
+        `full wide horizontal straddle split resting on the ground with both legs stretched far apart to opposite sides in a ~${spreadRound}-degree split (${kneeState})`;
+    }
+  } else if (
+    legSpreadDeg >= 100 &&
+    ((lFwd > 0.5 && rFwd < -0.4) || (rFwd > 0.5 && lFwd < -0.4))
+  ) {
+    const spreadRound = roundTo5(legSpreadDeg);
+    legDesc =
+      `${airborne ? "mid-air " : ""}wide front-to-back split (~${spreadRound} degrees) with one leg stretched far forward and the other extended straight behind`;
+  } else if (lKneeOnGround && rKneeOnGround) {
+    legDesc = "kneeling posture on both knees";
+  } else if (lKneeOnGround || rKneeOnGround) {
+    legDesc = `kneeling posture on the ${lKneeOnGround ? "left" : "right"} knee with the other leg bent forward`;
+  } else if (lFwd > 0.45 && rFwd > 0.45 && lKneeBend > 50 && rKneeBend > 50) {
+    const avgKneeY = (leftLeg.knPos[1] + rightLeg.knPos[1]) * 0.5;
+    const isDeepSquat =
+      Math.max(lKneeBend, rKneeBend) > 118 && hipsPos[1] < avgKneeY + 0.06 * heightScale;
+    if (isDeepSquat) {
+      legDesc = "low crouching or squatting posture with knees deeply bent";
+    } else {
+      isSeatedPose = true;
+      legDesc = "seated posture with thighs angled forward and knees bent";
+    }
+  } else if (Math.max(lLiftDeg, rLiftDeg) >= 50) {
+    const describeOneLeg = (
+      name: string,
+      liftDeg: number,
+      sideOut: number,
+      fwd: number,
+      kneeBend: number,
+    ): string => {
+      if (liftDeg < 22 && kneeBend < 24) return `${name} planted straight downward`;
+      const dir =
+        sideOut > 0.55
+          ? "outward to the side"
+          : fwd > 0.45
+            ? "forward"
+            : fwd < -0.4
+              ? "backward"
+              : "outward";
+      const heightTxt = liftDeg >= 78 ? "horizontally" : liftDeg >= 48 ? "high" : "moderately";
+      const bendTxt =
+        kneeBend > 70 ? " with knee sharply bent" : kneeBend > 30 ? " with knee bent" : " straight";
+      return `${name} lifted ${heightTxt} ${dir}${bendTxt}`;
+    };
+    const lTxt = describeOneLeg("left leg", lLiftDeg, lSideOut, lFwd, lKneeBend);
+    const rTxt = describeOneLeg("right leg", rLiftDeg, rSideOut, rFwd, rKneeBend);
+    legDesc = `${airborne ? "mid-air dynamic pose: " : ""}${lTxt}, ${rTxt}`;
+  } else if (airborne) {
+    legDesc =
+      lKneeBend > 45 || rKneeBend > 45
+        ? "playful mid-air jump with feet lifted off the ground and knees bent"
+        : "energetic mid-air jump with both feet lifted clear off the ground";
+  } else if (legSpreadDeg >= 36) {
+    if (lSideOut > 0.3 && rSideOut > 0.3) {
+      legDesc = `wide straddle standing stance with feet planted far apart (~${roundTo5(legSpreadDeg)}-degree leg spread)`;
+    } else {
+      legDesc = "dynamic mid-stride walking stance with one leg stepping forward and the other trailing behind";
+    }
+  } else if (lKneeBend > 40 || rKneeBend > 40) {
+    const bentSide = lKneeBend >= rKneeBend ? "left" : "right";
+    legDesc = `standing posture with ${bentSide} knee noticeably bent`;
+  } else {
+    legDesc = "natural upright standing stance with legs together";
+  }
+
+  // Arms placement
+  const analyzeArm = (side: ColabOnePose3DHandSide, arm: ReturnType<typeof solveArm>) => {
+    const sx = side === "left" ? 1 : -1;
+    const uDir = vecNorm(vecSub(arm.faPos, arm.uaPos), [0, -1, 0]);
+    const fDir = vecNorm(vecSub(arm.haPos, arm.faPos), [0, -1, 0]);
+    const reachDir = vecNorm(vecSub(arm.haPos, arm.uaPos), [0, -1, 0]);
+    const liftDeg = vecAngleDeg(reachDir, [0, -1, 0]);
+    const uLiftDeg = vecAngleDeg(uDir, [0, -1, 0]);
+    const elbowBend = vecAngleDeg(uDir, fDir);
+    const sideOut = vecDot(reachDir, [sx * torsoRight[0], sx * torsoRight[1], sx * torsoRight[2]]);
+    const fwdReach = vecDot(reachDir, torsoFwd);
+
+    // Anchor on iliac crest / waist side (slightly forward & above pelvis center to handle contrapposto yaw)
+    const hipAnchor = vecAdd(
+      hipsPos,
+      mat3MulVec(hipsRot, [sx * p.pelvisWidth * 0.48, 0.08 * heightScale, p.pelvisDepth * 0.55]),
+    );
+    const nearHip = vecLen(vecSub(arm.haPos, hipAnchor)) < 0.21 * heightScale && elbowBend > 45;
+    const nearFace = vecLen(vecSub(arm.haPos, headPos)) < 0.26 * heightScale && liftDeg > 70;
+    const behindBack = fwdReach < -0.32 && arm.haPos[1] < chestCenter[1];
+    const lapTarget = vecAdd(
+      hipsPos,
+      mat3MulVec(hipsRot, [sx * p.hipJointOffsetX, 0.02 * heightScale, p.thighLength * 0.52]),
+    );
+    const onLap =
+      isSeatedPose &&
+      vecLen(vecSub(arm.haPos, lapTarget)) < 0.28 * heightScale &&
+      arm.haPos[1] < chestCenter[1];
+    let isRelaxed = false;
+
+    let text: string;
+    if (nearFace) {
+      text = `${side} arm raised with hand poised near the face/head`;
+    } else if (nearHip) {
+      text = `${side} hand resting on the hip with elbow angled outward`;
+    } else if (onLap) {
+      text = `${side} hand resting gently on the lap`;
+    } else if (behindBack) {
+      text = `${side} arm tucked behind the back`;
+    } else if (liftDeg >= 132) {
+      text = `${side} arm raised high overhead${elbowBend > 35 ? " with elbow bent" : ""}`;
+    } else if (liftDeg >= 52 && sideOut > 0.52) {
+      const horiz = liftDeg >= 74 ? "horizontally outward to the side at shoulder height" : "wide outward to the side";
+      const bend =
+        elbowBend > 65
+          ? " with forearm angled sharply"
+          : elbowBend > 24
+            ? " with elbow gently bent"
+            : " straight";
+      text = `${side} arm extended ${horiz}${bend}`;
+    } else if (liftDeg >= 48 && fwdReach > 0.45) {
+      text = `${side} arm extended forward${elbowBend > 35 ? " with elbow bent" : ""}`;
+    } else if (liftDeg >= 45 || uLiftDeg >= 45) {
+      text = `${side} arm lifted${elbowBend > 45 ? " with elbow bent" : " outward"}`;
+    } else if (elbowBend > 55) {
+      text = `${side} arm at side with forearm raised forward`;
+    } else {
+      isRelaxed = true;
+      text = `${side} arm relaxed down at side`;
+    }
+    return {
+      liftDeg,
+      sideOut,
+      elbowBend,
+      nearHip,
+      nearFace,
+      behindBack,
+      onLap,
+      isRelaxed,
+      haPos: arm.haPos,
+      text,
+    };
+  };
+
+  const lArm = analyzeArm("left", leftArm);
+  const rArm = analyzeArm("right", rightArm);
+  const armsCrossed =
+    lArm.sideOut < -0.4 &&
+    rArm.sideOut < -0.4 &&
+    lArm.elbowBend > 65 &&
+    rArm.elbowBend > 65 &&
+    Math.abs(lArm.haPos[1] - chestCenter[1]) < 0.26 * heightScale &&
+    Math.abs(rArm.haPos[1] - chestCenter[1]) < 0.26 * heightScale;
+
+  let armsDesc: string;
+  if (armsCrossed) {
+    armsDesc = "both arms folded and crossed across the chest";
+  } else if (
+    lArm.liftDeg >= 52 &&
+    rArm.liftDeg >= 52 &&
+    lArm.sideOut > 0.52 &&
+    rArm.sideOut > 0.52 &&
+    !lArm.nearHip &&
+    !rArm.nearHip &&
+    !lArm.nearFace &&
+    !rArm.nearFace
+  ) {
+    const straightness =
+      lArm.elbowBend < 35 && rArm.elbowBend < 35
+        ? "with arms stretched wide open"
+        : `(${lArm.text}; ${rArm.text})`;
+    armsDesc = `both arms outstretched wide horizontally to opposite sides near shoulder height ${straightness}`;
+  } else if (lArm.liftDeg >= 132 && rArm.liftDeg >= 132) {
+    armsDesc = "both arms raised high overhead";
+  } else if (lArm.nearHip && rArm.nearHip) {
+    armsDesc = "both hands resting on hips with elbows angled outward";
+  } else if (lArm.onLap && rArm.onLap) {
+    armsDesc = "both hands resting gently on the lap";
+  } else if (lArm.behindBack && rArm.behindBack) {
+    armsDesc = "both hands clasped behind the back";
+  } else if (lArm.isRelaxed && rArm.isRelaxed) {
+    armsDesc = "both arms resting naturally down at the sides";
+  } else {
+    armsDesc = `${lArm.text}; ${rArm.text}`;
+  }
+
+  // Hand & finger gestures (using vertical hand context to distinguish skirt pinch vs raised OK)
+  const lHandDesc = describeHandGesture(state, "left", leftArm.haPos[1] < chestCenter[1]);
+  const rHandDesc = describeHandGesture(state, "right", rightArm.haPos[1] < chestCenter[1]);
+  const handsDesc =
+    lHandDesc === rHandDesc
+      ? `both hands in ${withIndefiniteArticle(lHandDesc)}`
+      : `left hand in ${withIndefiniteArticle(lHandDesc)}, right hand in ${withIndefiniteArticle(rHandDesc)}`;
+
+  // Head direction & gaze
+  const headFwd = mat3MulVec(headRot, [0, 0, 1]);
+  const headFwdXZ = vecNorm([headFwd[0], 0, headFwd[2]], [0, 0, 1]);
+  const headCamDot = vecDot(headFwdXZ, toCamXZ);
+  const headSideSign = vecDot(headFwdXZ, camRightXZ);
+  const headPitchDeg = (Math.asin(clampNum(headFwd[1], -1, 1, 0)) * 180) / Math.PI;
+  let headDesc: string;
+  if (bodyCamDot <= -0.42 && headCamDot > 0.15) {
+    headDesc = "head turned back over the shoulder looking toward the camera";
+  } else if (headCamDot >= 0.85) {
+    headDesc = "head facing directly toward the camera";
+  } else if (headCamDot >= 0.35) {
+    headDesc = `head turned slightly toward the viewer's ${headSideSign >= 0 ? "right" : "left"}`;
+  } else if (headCamDot > -0.35) {
+    headDesc = `head in side profile looking toward the viewer's ${headSideSign >= 0 ? "right" : "left"}`;
+  } else {
+    headDesc = "head facing away from the camera";
+  }
+  if (headPitchDeg > 16) headDesc += " and tilted upward";
+  else if (headPitchDeg < -16) headDesc += " and tilted downward";
+
+  const summary =
+    `${framing.charAt(0).toUpperCase()}${framing.slice(1)} ${camElevation} view, ${torsoLean} ${facingDesc}, ` +
+    `${legDesc}; ${armsDesc}; ${handsDesc}; ${headDesc}.`;
+  return summary.replace(/\s+/g, " ").trim().slice(0, COLABONE_POSE_3D_SUMMARY_MAX_CHARS);
 }

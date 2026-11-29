@@ -44,6 +44,7 @@ import {
   compactColabOnePose3DState,
   createDefaultColabOnePose3DState,
   defaultColabOnePose3DCamera,
+  describeColabOnePose3DState,
   getColabOneFingerJointIds,
   getColabOneHandFingerCurl,
   getColabOneHandSpread,
@@ -70,6 +71,7 @@ export interface ColabOnePose3DConfirmPayload {
   blob: Blob;
   filename: string;
   poseData: ColabOnePose3DState;
+  poseSummary: string;
   view: ColabOneFashionPoseShotView;
   note: string;
   label: string;
@@ -682,13 +684,22 @@ function handleCameraPreset(presetId: string): void {
   const preset = COLABONE_POSE_3D_CAMERA_PRESETS.find((c) => c.id === presetId);
   if (!preset) return;
   // Angle presets orbit around the active target (preserving hand-focus mode when inspecting fingers);
-  // framing presets jump back to full/half/closeup framing and exit hand-focus cleanly.
+  // framing presets jump back to full/half/closeup framing, restoring the saved main composition angle.
+  const savedPreCam =
+    preset.kind === "framing" && handFocusSide.value && preHandFocusCamera.value
+      ? cloneCam(preHandFocusCamera.value)
+      : null;
   if (preset.kind === "framing") {
     handFocusSide.value = null;
     preHandFocusCamera.value = null;
   }
+  if (preset.id === "full" && engine) {
+    // Fit the currently posed mannequin bounding box (even wide horizontal splits) inside target crop.
+    engine.fitBodyInFrame(aspectInfo.value.ratio, true, savedPreCam ?? undefined);
+    return;
+  }
   const next = cloneColabOnePose3DState(poseState.value);
-  const currentCam = engine ? engine.getCurrentCameraState() : next.camera;
+  const currentCam = savedPreCam ?? (engine ? engine.getCurrentCameraState() : next.camera);
   next.camera = preset.apply(currentCam, next.bodyType);
   applyNewState(next, { commitHistory: false, syncCamera: true, animateCamera: true });
 }
@@ -711,7 +722,10 @@ async function handleConfirm(): Promise<void> {
       poseState.value = next;
       activeEngine.setState(next, { syncCamera: true, animateCamera: false });
     }
-    const { exportWidth, exportHeight } = aspectInfo.value;
+    // Atomically snapshot export aspect & flushed rig/camera state BEFORE async PNG encoding so
+    // rendered pixels, saved poseData.camera, and poseSummary match 100% even if pointer orbits mid-encode.
+    const { exportWidth, exportHeight, ratio: exportRatio } = aspectInfo.value;
+    const snappedState = activeEngine.prepareForSnapshot();
     const blob = await activeEngine.captureSnapshotBlob(exportWidth, exportHeight);
     if (!props.open || confirmGen !== openMountGen || engine !== activeEngine) {
       return;
@@ -719,9 +733,8 @@ async function handleConfirm(): Promise<void> {
     if (!blob || blob.size <= 0) {
       throw new Error("Empty 3D pose snapshot");
     }
-    const latestState = cloneColabOnePose3DState(poseState.value);
-    latestState.camera = activeEngine.getCurrentCameraState();
-    const compactPose = compactColabOnePose3DState(latestState);
+    const compactPose = compactColabOnePose3DState(snappedState);
+    const poseSummary = describeColabOnePose3DState(compactPose, exportRatio);
     const effectiveView: ColabOneFashionPoseShotView =
       shotView.value === "auto" ? inferColabOnePose3DView(compactPose) : shotView.value;
     const cleanLabel = shotLabel.value.trim().slice(0, 20);
@@ -730,6 +743,7 @@ async function handleConfirm(): Promise<void> {
       blob,
       filename,
       poseData: compactPose,
+      poseSummary,
       view: effectiveView,
       note: shotNote.value.trim(),
       label: cleanLabel,
@@ -1841,6 +1855,7 @@ onBeforeUnmount(() => {
 .co-pose3d-crop-overlay {
   position: absolute;
   inset: 0;
+  overflow: hidden;
   pointer-events: none;
   display: flex;
   align-items: center;
@@ -1850,8 +1865,8 @@ onBeforeUnmount(() => {
 
 .co-pose3d-crop-frame {
   position: relative;
-  border: 1.5px dashed rgba(20, 184, 166, 0.75);
-  box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.16);
+  border: 1.5px dashed rgba(20, 184, 166, 0.85);
+  box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.28);
   border-radius: 4px;
 }
 

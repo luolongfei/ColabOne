@@ -88,8 +88,12 @@ function createTaperedLimbGeometry(
     pts.push(new THREE.Vector2(Math.max(0.001, r), y));
   }
   pts.push(new THREE.Vector2(0.0005, -length));
+  // Three.js LatheGeometry requires profile points ordered bottom-to-top (+Y) so triangle
+  // winding produces outward-pointing normals (top-to-bottom turns limbs inside-out!).
+  // Keep LatheGeometry's native analytical normals welded across the phi = 0 / 2pi seam
+  // (calling computeVertexNormals() afterwards would introduce an 18-30 deg front seam crease).
+  pts.reverse();
   const geom = new THREE.LatheGeometry(pts, radialSegments);
-  geom.computeVertexNormals();
   return geom;
 }
 

@@ -1371,23 +1371,23 @@ def test_pose_ref_prompt_isolation_vs_lighting_borrow_and_runner_15_ref_budget(t
     }
     p_iso = build_minimax_h3_tryon_prompt_text(
         shot=shot_iso,
-        ref_roles=[(1, "hero", "front"), (2, "model", "front"), (3, "garment_front", "front"), (4, "pose_ref", "front")],
+        ref_roles=[(1, "pose_ref", "front"), (2, "hero", "front"), (3, "model", "front"), (4, "garment_front", "front")],
         scene_preset="studio_light_gray",
     )
-    assert "POSE & FRAMING REFERENCE ONLY (HARD ISOLATION)" in p_iso
-    assert "<Picture 4>" in p_iso
-    assert "UNIFIED SCENE & LIGHTING:" in p_iso
-    assert "COMPLETELY IGNORE AND DISCARD" in p_iso
+    assert "<Picture 1>" in p_iso
+    assert "<Subject 1>" in p_iso
+    assert "completely discarded" in p_iso
+    assert "light-gray matte cyclorama" in p_iso
 
     p_light = build_minimax_h3_tryon_prompt_text(
         shot={"view": "back", "prompt": "Match back pose and mood."},
-        ref_roles=[(1, "hero", "front"), (2, "model", "front"), (3, "garment_back", "back"), (4, "pose_ref_lighting", "back")],
+        ref_roles=[(1, "pose_ref_lighting", "back"), (2, "hero", "front"), (3, "model", "front"), (4, "garment_back", "back")],
         scene_preset="studio_light_gray",
     )
-    assert "POSE, FRAMING & ATMOSPHERE REFERENCE:" in p_light
-    assert "BACK VIEW GARMENT FIDELITY" in p_light
-    assert "lighting mood and scene ambiance to adapt naturally to <Picture 4>" in p_light
-    assert "UNIFIED SCENE & LIGHTING:" not in p_light
+    assert "lighting mood and scene ambiance" in p_light
+    assert "rear bodice design" in p_light
+    assert "adapted naturally to <Picture 1>" in p_light
+    assert "light-gray matte cyclorama" not in p_light
 
     # Full runner test with max refs (6 models + 6 garments + 1 scene + 1 pose_ref + 1 hero = 15 <= 16).
     io_in = tmp_path / "io_in"
@@ -1500,17 +1500,20 @@ def test_pose_ref_prompt_isolation_vs_lighting_borrow_and_runner_15_ref_budget(t
     )
     assert len(recs) == 3
     assert len(captured_graphs) == 3
-    # Shot 1 had borrow_scene_lighting=True -> should NOT lock Hero Master for Shot 2.
+    # Shot 1 had borrow_scene_lighting=True -> should NOT lock Hero Master for Shot 2,
+    # and places pose_ref FIRST at <Picture 1> (node "10") as the primary pose canvas.
     shot1_cond = captured_graphs[0]["30"]["inputs"]
     shot2_cond = captured_graphs[1]["30"]["inputs"]
     shot3_cond = captured_graphs[2]["30"]["inputs"]
-    assert "POSE, FRAMING & ATMOSPHERE REFERENCE:" in shot1_cond["prompt"]
+    assert captured_graphs[0]["10"]["inputs"]["image"] == "pose1.png"
+    assert "lighting mood and scene ambiance" in shot1_cond["prompt"]
     assert "editorial fashion lookbook photograph" in shot1_cond["prompt"]
     assert "colabone_hero_master.png" not in json.dumps(captured_graphs[1])
     # Shot 2 (pose_1, front, no lighting borrow) anchors Hero Master for Shot 3 (back pose_ref_2).
+    assert captured_graphs[2]["10"]["inputs"]["image"] == "pose2.png"
     assert "colabone_hero_master.png" in json.dumps(captured_graphs[2])
-    assert "POSE & FRAMING REFERENCE ONLY (HARD ISOLATION)" in shot3_cond["prompt"]
-    assert "BACK VIEW GARMENT FIDELITY" in shot3_cond["prompt"]
+    assert "completely discarded" in shot3_cond["prompt"]
+    assert "rear bodice design" in shot3_cond["prompt"]
     # Verify ref count never exceeds MiniMax-H3-Image's 16-ref limit.
     for graph in captured_graphs:
         ref_nodes = [k for k, v in graph.items() if v.get("class_type") == "LoadImage"]
@@ -1595,8 +1598,9 @@ def test_pose_3d_planning_prompt_isolation_and_runner_flow(tmp_path):
                         "kind": "pose3d",
                         "slot_key": "pipeline.pose_3d_1",
                         "view": "front",
-                        "note": "右手手指轻提裙摆边缘",
+                        "note": "大笑，特别开心",
                         "label": "轻提裙摆 · 精调",
+                        "pose_summary": "Full-body view, dynamic mid-air horizontal straddle split jump with both arms outstretched wide horizontally.",
                         "pose_data": {"version": 1, "bodyType": "female", "joints": {"head": [0, 0.2, 0]}},
                     },
                     {
@@ -1626,18 +1630,19 @@ def test_pose_3d_planning_prompt_isolation_and_runner_flow(tmp_path):
     assert shots[0]["view"] == "front"
     assert shots[0]["label"] == "3D 姿势 · 轻提裙摆 精调"
     assert shots[0]["label"].count("·") == 1
-    assert "右手手指轻提裙摆边缘" in shots[0]["prompt"]
+    assert "大笑，特别开心" in shots[0]["prompt"]
+    assert "horizontal straddle split jump" in shots[0]["pose_summary"]
     assert "pose_data" not in shots[0]
     assert shots[1]["pose_3d_slot"] == "pipeline.pose_3d_12"
     assert shots[1]["view"] == "back"
 
-    # Prompt builder uses dedicated 3D mannequin hard-isolation instructions.
+    # Prompt builder uses native MiniMax-H3-Image <Subject N> pose-transfer architecture.
     prompt_3d = build_minimax_h3_tryon_prompt_text(
         shot=shots[0],
         ref_roles=[
-            (1, "model", "front"),
-            (2, "garment_front", "front"),
-            (3, "pose_3d", "front"),
+            (1, "pose_3d", "front"),
+            (2, "model", "front"),
+            (3, "garment_front", "front"),
         ],
         scene_preset="studio_light_gray",
         garment_notes="",
@@ -1646,10 +1651,13 @@ def test_pose_3d_planning_prompt_isolation_and_runner_flow(tmp_path):
         color_fidelity="strict",
         custom_style_prompt="",
     )
-    assert "3D MANNEQUIN POSE & FRAMING GUIDE ONLY (HARD ISOLATION)" in prompt_3d
-    assert "Picture 3" in prompt_3d
-    assert "individual finger and hand gesture" in prompt_3d
-    assert "COMPLETELY DISCARD AND REPLACE the mannequin" in prompt_3d
+    assert "<Picture 1>" in prompt_3d
+    assert "<Subject 1>" in prompt_3d and "<Subject 2>" in prompt_3d and "<Subject 3>" in prompt_3d
+    assert "individual finger and hand gestures" in prompt_3d
+    assert "completely replaces the gray articulated 3D mannequin" in prompt_3d
+    assert "horizontal straddle split jump" in prompt_3d
+    assert "大笑，特别开心" in prompt_3d
+    assert "drape, stretch, spread, and move dynamically" in prompt_3d
 
     # Full runner uploads pose_3d slots, anchors hero on front 3D shot, switches to garment_back on back 3D shot, and cleans up.
     model_p = tmp_path / "model.png"
@@ -1757,9 +1765,12 @@ def test_pose_3d_planning_prompt_isolation_and_runner_flow(tmp_path):
         for v in captured_graphs[1].values()
         if v.get("class_type") == "MiniMaxH3ImageConditioning"
     )
-    assert "3D MANNEQUIN POSE & FRAMING GUIDE ONLY (HARD ISOLATION)" in shot1_cond["prompt"]
-    assert "3D MANNEQUIN POSE & FRAMING GUIDE ONLY (HARD ISOLATION)" in shot2_cond["prompt"]
-    assert "BACK VIEW GARMENT FIDELITY" in shot2_cond["prompt"]
+    # Both 3D pose shots MUST place their 3D mannequin guide FIRST at <Picture 1> (node "10").
+    assert captured_graphs[0]["10"]["inputs"]["image"] == "pose3d_1.png"
+    assert captured_graphs[1]["10"]["inputs"]["image"] == "pose3d_2.png"
+    assert "completely replaces the gray articulated 3D mannequin" in shot1_cond["prompt"]
+    assert "completely replaces the gray articulated 3D mannequin" in shot2_cond["prompt"]
+    assert "rear bodice design" in shot2_cond["prompt"]
     assert list(io_in.iterdir()) == []
 
 
@@ -1794,7 +1805,255 @@ def test_fashion_pose3d_label_sanitizes_control_chars_and_trailing_space():
     assert not shots[1]["label"].endswith(" ")
 
 
+def test_pose_transfer_prompt_hygiene_view_routing_and_hero_anchor_policy(tmp_path):
+    p3d_1 = tmp_path / "p3d_1.png"
+    p3d_2 = tmp_path / "p3d_2.png"
+    p3d_3 = tmp_path / "p3d_3.png"
+    for p in (p3d_1, p3d_2, p3d_3):
+        p.write_bytes(_make_png(96, 128, (180, 175, 170)))
 
+    # 1. Auto-view inference from unambiguous pose_summary phrases without false positives on "behind the back" / "front-to-back split"
+    planned = plan_colabone_fashion_shots(
+        {
+            COLABONE_FASHION_POSE_SHOTS_KEY: json.dumps(
+                [
+                    {
+                        "kind": "pose3d",
+                        "slot_key": "pipeline.pose_3d_1",
+                        "view": "auto",
+                        "note": "大笑。",
+                        "pose_summary": "Full-body eye-level view, upright torso turned in a rear three-quarter back view away from the camera, standing stance.",
+                    },
+                    {
+                        "kind": "pose3d",
+                        "slot_key": "pipeline.pose_3d_2",
+                        "view": "auto",
+                        "note": ["bad-non-string"],
+                        "pose_summary": "Close-up eye-level view, upright torso facing directly forward, hands poised near face",
+                    },
+                    {
+                        "kind": "pose3d",
+                        "slot_key": "pipeline.pose_3d_3",
+                        "view": "auto",
+                        "note": "自然微笑\n不要乱加背景",
+                        "pose_summary": "Full-body view, wide front-to-back split with both hands clasped behind the back.",
+                    },
+                ]
+            )
+        },
+        input_map={
+            "pipeline.pose_3d_1": ("p3d_1.png", p3d_1),
+            "pipeline.pose_3d_2": ("p3d_2.png", p3d_2),
+            "pipeline.pose_3d_3": ("p3d_3.png", p3d_3),
+        },
+    )
+    assert [s["view"] for s in planned] == ["back", "detail", "auto"]
+    assert planned[1]["pose_note"] == ""
+    assert "\n" not in planned[2]["pose_note"]
+    assert "。" in planned[0]["prompt"] and "。." not in planned[0]["prompt"]
+    assert planned[1]["prompt"].endswith(".")
 
+    # 2. Prompt hygiene across pose_3d, pose_ref, pose_ref_lighting + scene_ref, back view, detail view, empty pose_summary, and empty model/garment guards
+    for ref_role, view, summary, note, extra_refs in (
+        (
+            "pose_3d",
+            "front",
+            "Full-body view, dynamic split.",
+            "",
+            [],
+        ),
+        (
+            "pose_3d",
+            "detail",
+            "Close-up eye-level view, face and shoulders",
+            "甜美微笑。",
+            [],
+        ),
+        (
+            "pose_3d",
+            "back",
+            "",
+            "",
+            [(4, "hero", "front")],
+        ),
+        (
+            "pose_ref_lighting",
+            "front",
+            "",
+            "自然表情!",
+            [(4, "scene_ref", "auto")],
+        ),
+    ):
+        prompt = build_minimax_h3_tryon_prompt_text(
+            shot={
+                "kind": "pose3d" if ref_role == "pose_3d" else "reference",
+                "view": view,
+                "pose_summary": summary,
+                "pose_note": note,
+                "prompt": "fallback",
+            },
+            ref_roles=[
+                (1, ref_role, view),
+                (2, "model", "front"),
+                (3, "garment_back" if view == "back" else "garment_front", view),
+                *extra_refs,
+            ],
+            scene_preset="soft_daylight_outdoor",
+            garment_notes="保留领口六颗水钻。",
+            styling_match="keep_model_original",
+            custom_style_prompt="Clean editorial tone.",
+        )
+        assert ".." not in prompt
+        assert "。." not in prompt
+        assert ", are completely replaced" not in prompt
+        assert "set in Softly" not in prompt
+        assert "\n" not in prompt
+        if view == "detail":
+            assert "original footwear" not in prompt
+            assert "understated footwear" not in prompt
+        if view == "back":
+            assert "whenever the face is visible" in prompt
+            assert "deferring all rear garment design strictly to <Subject 3>" in prompt
+            assert "visibly executes the exact 3D posture" in prompt
+        if ref_role == "pose_ref_lighting":
+            assert "subtle studio backdrop surface texture" in prompt
+            assert "supplies the clean setting" not in prompt
 
+    # Direct caller with empty model_pics/garment_pics and back view without garment_back_pics never emits broken grammar
+    sparse_prompt = build_minimax_h3_tryon_prompt_text(
+        shot={"kind": "pose3d", "view": "back", "pose_summary": "", "pose_note": ""},
+        ref_roles=[(1, "pose_3d", "back"), (2, "garment_front", "front")],
+        scene_preset="studio_light_gray",
+    )
+    assert "shown in  is <Subject" not in sparse_prompt
+    assert "without copying front-only chest embellishments onto the back" in sparse_prompt
+
+    # 3. Runner Hero Master policy & monotonic <Picture N> -> <Subject N> ordering:
+    #    - Extreme pose3d (split jump) does NOT anchor Hero Master.
+    #    - Mixed [standing pose3d, preset pose_1, back pose3d] lets canonical preset pose_1 anchor Hero Master,
+    #      and places hero_comfy_name AFTER model and garment refs on Shot 3 so <Picture N> aligns monotonically with <Subject N>.
+    model_p = tmp_path / "model.png"
+    gfront_p = tmp_path / "gfront.png"
+    gback_p = tmp_path / "gback.png"
+    for p, col in ((model_p, (220, 195, 180)), (gfront_p, (60, 100, 170)), (gback_p, (55, 95, 165))):
+        p.write_bytes(_make_png(96, 128, col))
+
+    def _run_sequence(shot_defs: list[dict]) -> list[dict]:
+        store = ColabOneComfyWorkflowStore(tmp_path / f"store_{len(shot_defs)}_{shot_defs[0].get('slot_key', 'p')}")
+        io_in = tmp_path / f"io_{len(shot_defs)}_{shot_defs[0].get('slot_key', 'p')}"
+        io_in.mkdir(exist_ok=True)
+        graphs: list[dict] = []
+
+        def _up(fn: str, fp: Path) -> str:
+            (io_in / fn).write_bytes(fp.read_bytes())
+            return fn
+
+        def _ex(t, wf, graph, **kwargs):
+            graphs.append(graph)
+            out_p = Path(kwargs["output_dir"]) / f"out_{len(graphs)}.png"
+            out_p.write_bytes(_make_png(96, 128, (150, 160, 170)))
+            return [{"path": str(out_p), "prompt_id": f"pid-{len(graphs)}"}]
+
+        comfy = SimpleNamespace(
+            runtime=SimpleNamespace(),
+            store=store,
+            _upload_input_file=_up,
+            _execute_single_prompt=_ex,
+            is_running=lambda: True,
+            comfy_dir=tmp_path,
+        )
+        runner = ColabOneFashionTryOnRunner(comfy)
+        runner.ensure_ready = MagicMock(
+            return_value=("int8", {"minimax_dit": "d", "minimax_clip": "c", "minimax_vae": "v"})
+        )
+        runner._free_comfy_vram = MagicMock()
+        runner._cleanup_comfy_io_inputs = MagicMock(
+            side_effect=lambda names: [(io_in / n).unlink(missing_ok=True) for n in names]
+        )
+        runner._cleanup_comfy_io_output = MagicMock()
+        task = SimpleNamespace(
+            id="task-hero-policy",
+            outputs=[],
+            progress=0.0,
+            lock=None,
+            check=lambda: None,
+            note=lambda msg, level="info": None,
+        )
+        runner.run(
+            task,
+            {"id": "fashion-tryon-h3", "name": "AI 模特换装棚拍"},
+            WorkflowRunRequest(
+                workflow_id="fashion-tryon-h3",
+                overrides={
+                    "pipeline.garment_cleanup": "off",
+                    "pipeline.anchor_hero_shot": True,
+                    "pipeline.garment_photo_roles": json.dumps(
+                        {
+                            "order": ["2.image", "pipeline.garment_photo_2"],
+                            "roles": {"2.image": "front", "pipeline.garment_photo_2": "back"},
+                        }
+                    ),
+                    COLABONE_FASHION_POSE_SHOTS_KEY: json.dumps(shot_defs),
+                },
+                inputs={},
+            ),
+            [
+                ("1.image", "model.png", model_p),
+                ("2.image", "gfront.png", gfront_p),
+                ("pipeline.garment_photo_2", "gback.png", gback_p),
+                ("pipeline.pose_3d_1", "p3d_1.png", p3d_1),
+                ("pipeline.pose_3d_2", "p3d_2.png", p3d_2),
+            ],
+        )
+        assert list(io_in.iterdir()) == []
+        return graphs
+
+    # Case A: Extreme split pose3d followed by standing pose3d -> Shot 1 must NOT anchor Shot 2
+    extreme_graphs = _run_sequence(
+        [
+            {
+                "kind": "pose3d",
+                "slot_key": "pipeline.pose_3d_1",
+                "view": "front",
+                "pose_summary": "Full-body view, dynamic mid-air horizontal straddle split jump.",
+            },
+            {
+                "kind": "pose3d",
+                "slot_key": "pipeline.pose_3d_2",
+                "view": "back",
+                "pose_summary": "Full-body view, standing rear back view.",
+            },
+        ]
+    )
+    assert "colabone_hero_master.png" not in json.dumps(extreme_graphs[1])
+
+    # Case B: Mixed [standing pose3d, canonical preset pose_1, back pose3d] -> Shot 1 defers Hero Master to Shot 2,
+    #         and Shot 3 places pose3d at node "10", model at "11", garment_back at "12", hero at "13" (monotonic!).
+    mixed_graphs = _run_sequence(
+        [
+            {
+                "kind": "pose3d",
+                "slot_key": "pipeline.pose_3d_1",
+                "view": "front",
+                "pose_summary": "Full-body eye-level view, natural upright standing stance.",
+            },
+            {"kind": "preset", "preset_id": "pose_1"},
+            {
+                "kind": "pose3d",
+                "slot_key": "pipeline.pose_3d_2",
+                "view": "back",
+                "pose_summary": "Full-body eye-level view, turned in a rear back view.",
+            },
+        ]
+    )
+    assert "colabone_hero_master.png" not in json.dumps(mixed_graphs[1])
+    shot3_images = [
+        mixed_graphs[2][str(nid)]["inputs"]["image"]
+        for nid in (10, 11, 12, 13)
+        if str(nid) in mixed_graphs[2]
+    ]
+    assert shot3_images == ["p3d_2.png", "model.png", "gback.png", "colabone_hero_master.png"]
+    shot3_prompt = mixed_graphs[2]["30"]["inputs"]["prompt"]
+    # Verify <Picture 1..4> appear in strictly ascending order matching <Subject 1..4>
+    assert shot3_prompt.index("<Picture 1>") < shot3_prompt.index("<Picture 2>") < shot3_prompt.index("<Picture 3>") < shot3_prompt.index("<Picture 4>")
 

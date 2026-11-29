@@ -614,6 +614,42 @@ _POSE_VIEW_DETAIL_ASCII_RE = re.compile(r"(?:^|[^a-z])(?:closeup|close-up|detail
 _POSE_VIEW_SIDE_ASCII_RE = re.compile(r"(?:^|[^a-z])(?:side|profile|three-quarter|over-the-shoulder)(?:$|[^a-z])")
 _LABEL_MIDDOT_RE = re.compile(r"[·•]+")
 _LABEL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_INLINE_PROMPT_CONTROL_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]+"
+)
+_SENTENCE_END_CHARS = frozenset(".!?;。！？")
+_POSE3D_DYNAMIC_HERO_RE = re.compile(
+    r"\b(?:split|mid-air|jump|crouching|squatting|kneeling|bending deeply forward)\b",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_inline_prompt_text(raw: Any, max_chars: int) -> str:
+    """Return single-line plain prompt text stripped of control/bidi characters and trailing spaces."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = re.sub(r"\s+", " ", _INLINE_PROMPT_CONTROL_RE.sub(" ", raw)).strip()
+    return cleaned[:max_chars].strip()
+
+
+def _ensure_sentence_end(text: str) -> str:
+    """Append a period only when the text does not already end with sentence-ending punctuation."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    return cleaned if cleaned[-1] in _SENTENCE_END_CHARS else f"{cleaned}."
+
+
+def _infer_pose3d_view_from_summary(pose_summary: str) -> str:
+    """Detect unambiguous rear/close-up view phrases emitted by the 3D semantic pose compiler."""
+    low = pose_summary.strip().lower()
+    if not low:
+        return "auto"
+    if "in a rear three-quarter back view" in low or "in a rear back view" in low:
+        return "back"
+    if low.startswith("close-up ") or low.startswith("medium close-up "):
+        return "detail"
+    return "auto"
 
 COLABONE_RMBG3_GARMENT_MATTE_INSTRUCTION = (
     "Generate a detailed grayscale alpha matte isolating ONLY the main clothing garment "
@@ -972,8 +1008,9 @@ def plan_colabone_fashion_shots(
                 raw_view = raw_view_obj.strip().lower() if isinstance(raw_view_obj, str) else "auto"
                 if raw_view not in COLABONE_FASHION_POSE_VIEW_IDS:
                     raw_view = "auto"
-                raw_note = item.get("note")
-                note = raw_note.strip()[:COLABONE_FASHION_MAX_USER_PROMPT_CHARS] if isinstance(raw_note, str) else ""
+                note = _sanitize_inline_prompt_text(
+                    item.get("note"), COLABONE_FASHION_MAX_USER_PROMPT_CHARS
+                )
                 borrow_lighting = _parse_bool(item.get("borrow_scene_lighting"), False)
                 ref_filename = ""
                 if input_map is not None and slot_key in input_map:
@@ -1001,7 +1038,7 @@ def plan_colabone_fashion_shots(
                     "naturally adapted to the target model's own height, age appearance, and body proportions."
                 ]
                 if note:
-                    prompt_parts.append(f"Pose refinement note: {note}.")
+                    prompt_parts.append(f"Pose refinement note: {_ensure_sentence_end(note)}")
                 shots.append(
                     {
                         "id": f"ref_{idx}",
@@ -1028,8 +1065,10 @@ def plan_colabone_fashion_shots(
                 raw_view = raw_view_obj.strip().lower() if isinstance(raw_view_obj, str) else "auto"
                 if raw_view not in COLABONE_FASHION_POSE_VIEW_IDS:
                     raw_view = "auto"
-                raw_note = item.get("note")
-                note = raw_note.strip()[:COLABONE_FASHION_MAX_USER_PROMPT_CHARS] if isinstance(raw_note, str) else ""
+                note = _sanitize_inline_prompt_text(
+                    item.get("note"), COLABONE_FASHION_MAX_USER_PROMPT_CHARS
+                )
+                pose_summary = _sanitize_inline_prompt_text(item.get("pose_summary"), 800)
                 raw_label = item.get("label")
                 clean_custom_label = (
                     re.sub(
@@ -1043,24 +1082,31 @@ def plan_colabone_fashion_shots(
                     else ""
                 )
                 display_custom_label = clean_custom_label[:16].strip()
-                inferred_view = (
-                    raw_view
-                    if raw_view != "auto"
-                    else _infer_pose_view_from_text(f"{clean_custom_label} {note}", "auto")
-                )
-                effective_view = inferred_view if raw_view != "auto" else (
-                    inferred_view if inferred_view in ("back", "detail") else "auto"
-                )
+                if raw_view != "auto":
+                    effective_view = raw_view
+                else:
+                    summary_view = _infer_pose3d_view_from_summary(pose_summary)
+                    if summary_view in ("back", "detail"):
+                        effective_view = summary_view
+                    else:
+                        inferred_view = _infer_pose_view_from_text(
+                            f"{clean_custom_label} {note}", "auto"
+                        )
+                        effective_view = inferred_view if inferred_view in ("back", "detail") else "auto"
                 base_label = clean_custom_label or f"3D姿势{idx}"
                 short_stem = _format_numbered_shot_stem(idx, base_label[:12], f"3D姿势{idx}")
                 prompt_parts = [
-                    "Commercial fashion lookbook portrait faithfully matching the exact 3D body posture, "
-                    "torso twist, shoulder and hip angles, limb placement, finger and hand gesture, "
-                    "head turn, gaze direction, and camera framing shown by the articulated 3D mannequin guide, "
-                    "rendered as the real living model with natural anatomical proportions."
+                    _ensure_sentence_end(pose_summary)
+                    if pose_summary
+                    else (
+                        "Commercial fashion lookbook portrait faithfully matching the exact 3D body posture, "
+                        "torso twist, shoulder and hip angles, limb placement, finger and hand gesture, "
+                        "head turn, gaze direction, and camera framing shown by the articulated 3D mannequin guide, "
+                        "rendered as the real living model with natural anatomical proportions."
+                    )
                 ]
                 if note:
-                    prompt_parts.append(f"Pose & styling refinement note: {note}.")
+                    prompt_parts.append(f"Pose & styling refinement note: {_ensure_sentence_end(note)}")
                 shots.append(
                     {
                         "id": f"pose3d_{idx}",
@@ -1068,6 +1114,7 @@ def plan_colabone_fashion_shots(
                         "pose_3d_slot": slot_key,
                         "borrow_scene_lighting": False,
                         "pose_note": note,
+                        "pose_summary": pose_summary,
                         "filename_stem": short_stem,
                         "label": f"3D 人偶姿势 {idx}" if not display_custom_label else f"3D 姿势 · {display_custom_label}",
                         "view": effective_view,
@@ -1624,6 +1671,20 @@ def build_minimax_h3_tryon_prompt_text(
                 formatted.append(f"<Picture {idx}>")
         return " and ".join(formatted)
 
+    def _fmt_pics_list(entries: list[tuple[int, str]], hint_map: dict[str, str] | None = None) -> str:
+        formatted: list[str] = []
+        for idx, angle in entries:
+            hint = hint_map.get(angle, "") if hint_map else ""
+            if hint:
+                formatted.append(f"<Picture {idx}> ({hint})")
+            else:
+                formatted.append(f"<Picture {idx}>")
+        if len(formatted) <= 1:
+            return "".join(formatted)
+        if len(formatted) == 2:
+            return f"{formatted[0]} and {formatted[1]}"
+        return f"{', '.join(formatted[:-1])}, and {formatted[-1]}"
+
     parts: list[str] = []
     model_pics = by_role.get("model", [])
     hero_pics = by_role.get("hero", [])
@@ -1642,32 +1703,340 @@ def build_minimax_h3_tryon_prompt_text(
     pose_ref_desc = _fmt_pics(pose_ref_pics, None)
     pose_ref_lighting_desc = _fmt_pics(pose_ref_lighting_pics, None)
     pose_3d_desc = _fmt_pics(pose_3d_pics, None)
+    view = str(shot.get("view") or "front").strip().lower()
+    scene_text = COLABONE_FASHION_SCENE_PROMPTS.get(
+        str(scene_preset or "studio_light_gray").strip().lower(),
+        COLABONE_FASHION_SCENE_PROMPTS["studio_light_gray"],
+    )
+    pose_note = _sanitize_inline_prompt_text(
+        shot.get("pose_note"), COLABONE_FASHION_MAX_USER_PROMPT_CHARS
+    )
+    pose_summary = _sanitize_inline_prompt_text(shot.get("pose_summary"), 800)
+    clean_notes = _sanitize_inline_prompt_text(
+        garment_notes, COLABONE_FASHION_MAX_USER_PROMPT_CHARS
+    )
+    extra_style = _sanitize_inline_prompt_text(
+        custom_style_prompt, COLABONE_FASHION_MAX_USER_PROMPT_CHARS
+    )
+    strict_color = str(color_fidelity or "strict").strip().lower() == "strict"
+    normalized_styling = str(styling_match or "auto_match").strip().lower()
 
-    if hero_pics:
-        if pose_ref_lighting_pics:
+    # Dedicated MiniMax-H3-Image native 3-part <Subject N> pose-transfer architecture for
+    # 3D mannequin pose guides and photo pose references (matching MiniMax-H3-Image-PE spec).
+    if pose_3d_pics or pose_ref_pics or pose_ref_lighting_pics:
+        next_subj = 1
+
+        def _alloc_subj() -> str:
+            nonlocal next_subj
+            tok = f"<Subject {next_subj}>"
+            next_subj += 1
+            return tok
+
+        is_pose3d = bool(pose_3d_pics)
+        borrows_lighting = bool(pose_ref_lighting_pics) and not is_pose3d
+        pose_pic_desc = pose_3d_desc if is_pose3d else (pose_ref_lighting_desc if borrows_lighting else pose_ref_desc)
+
+        # Part 1: Natural reference-element <Subject N> definitions (monotonically aligned with <Picture 1..N>).
+        # Define ONLY the transferable pose/framing property from the pose image so clay texture,
+        # ball joints, donor identity, and donor clothing are never preserved.
+        pose_subj = _alloc_subj()
+        if is_pose3d:
             parts.append(
-                f"Create a new lookbook photograph of the exact same model and outfit established in {_fmt_pics(hero_pics)}, "
-                f"strictly preserving the face, age, hairstyle, skin tone, and exact body proportions of {model_desc}, "
-                f"while allowing the lighting mood and scene ambiance to adapt naturally to {pose_ref_lighting_desc}."
+                f"The exact 3D body posture, torso orientation, limb angles, individual finger and hand "
+                f"gestures, head direction, and camera framing of the articulated 3D mannequin in "
+                f"{pose_pic_desc} is {pose_subj}."
+            )
+        elif borrows_lighting:
+            parts.append(
+                f"The exact body posture, limb positions, hand gesture, head angle, camera framing, "
+                f"lighting mood, and scene ambiance shown in {pose_pic_desc} is {pose_subj}."
             )
         else:
             parts.append(
-                f"Create a new studio lookbook photograph of the exact same model and outfit established in {_fmt_pics(hero_pics)}, "
-                f"strictly preserving the face, age, hairstyle, skin tone, and exact body proportions of {model_desc}."
+                f"The exact body posture, limb positions, hand gesture, head turn, gaze direction, "
+                f"and camera framing shown in {pose_pic_desc} is {pose_subj}."
             )
+
+        model_list_desc = _fmt_pics_list(model_pics, COLABONE_FASHION_MODEL_ROLE_HINTS)
+        if model_pics:
+            model_subj = _alloc_subj()
+            parts.append(f"The real person shown in {model_list_desc} is {model_subj}.")
+        else:
+            model_subj = "the target model"
+
+        primary_garment_mode = "front"
+        primary_garment_pics = garment_front_pics
+        if view == "back" and garment_back_pics:
+            primary_garment_mode = "back"
+            primary_garment_pics = garment_back_pics
+        elif not garment_front_pics and garment_back_pics:
+            primary_garment_mode = "back"
+            primary_garment_pics = garment_back_pics
+        elif not garment_front_pics and garment_detail_pics:
+            primary_garment_mode = "detail"
+            primary_garment_pics = garment_detail_pics
+
+        if primary_garment_pics:
+            garment_subj = _alloc_subj()
+            primary_garment_list = _fmt_pics_list(
+                primary_garment_pics,
+                COLABONE_FASHION_GARMENT_ROLE_HINTS if primary_garment_mode != "detail" else None,
+            )
+            garment_verb = "shown across" if len(primary_garment_pics) > 1 else "shown in"
+            if primary_garment_mode == "back":
+                parts.append(f"The rear view of the target garment {garment_verb} {primary_garment_list} is {garment_subj}.")
+            else:
+                parts.append(f"The target garment {garment_verb} {primary_garment_list} is {garment_subj}.")
+        else:
+            garment_subj = "the target garment"
+
+        detail_subj = ""
+        if garment_detail_pics and primary_garment_mode != "detail":
+            detail_subj = _alloc_subj()
+            parts.append(
+                f"The close-up fabric weave, stitching, beading, and micro-details shown in "
+                f"{_fmt_pics_list(garment_detail_pics, None)} is {detail_subj}."
+            )
+
+        hero_subj = ""
+        if hero_pics:
+            hero_subj = _alloc_subj()
+            parts.append(
+                f"The previously established lookbook styling of the same model wearing the target outfit "
+                f"in {_fmt_pics_list(hero_pics, None)} is {hero_subj}."
+            )
+
+        scene_subj = ""
+        if scene_pics:
+            scene_subj = _alloc_subj()
+            if borrows_lighting:
+                parts.append(
+                    f"The subtle studio backdrop surface texture of "
+                    f"{_fmt_pics_list(scene_pics, None)} is {scene_subj}."
+                )
+            else:
+                parts.append(
+                    f"The studio setting, background tone, and lighting atmosphere of "
+                    f"{_fmt_pics_list(scene_pics, None)} is {scene_subj}."
+                )
+
+        # Part 2: Target overview foregrounding the pose transformation + independent relationship clauses.
+        if borrows_lighting:
+            overview_scene_tail = (
+                f", with lighting mood and scene ambiance adapted naturally to {pose_pic_desc}"
+                + (f" blended subtly with {scene_subj}" if scene_subj else "")
+            )
+        elif scene_subj:
+            overview_scene_tail = f", placed seamlessly in the setting and lighting of {scene_subj}"
+        else:
+            overview_scene_tail = " in a cohesive photographic setting"
+
+        if is_pose3d:
+            parts.append(
+                f"The target image completely replaces the gray articulated 3D mannequin figure and blank "
+                f"viewport in {pose_pic_desc} with a photorealistic high-resolution fashion lookbook "
+                f"photograph of {model_subj} wearing {garment_subj} in the exact pose and framing of "
+                f"{pose_subj}{overview_scene_tail}."
+            )
+            parts.append(
+                f"{pose_subj} transfers strictly its exact 3D posture, limb placement, leg spread and "
+                f"elevation, elbow and knee bends, finger gestures, head turn, and camera framing onto "
+                f"{model_subj}; none of the mannequin's matte clay surface, ball joints, featureless "
+                f"head, or plain gray background from {pose_pic_desc} appears in the target image."
+            )
+        elif borrows_lighting:
+            parts.append(
+                f"The target image completely replaces the reference person and clothing in {pose_pic_desc} "
+                f"with a photorealistic high-resolution editorial fashion lookbook photograph of {model_subj} "
+                f"wearing {garment_subj} in the exact posture and framing of {pose_subj}{overview_scene_tail}."
+            )
+            parts.append(
+                f"{pose_subj} transfers its exact body posture, limb positions, hand gesture, head angle, "
+                f"camera framing, lighting mood, and scene ambiance onto the target image, while strictly "
+                f"discarding the reference person's face, identity, hair, body proportions, and original "
+                f"clothing from {pose_pic_desc}."
+            )
+        else:
+            parts.append(
+                f"The target image completely replaces the reference person, clothing, and background in "
+                f"{pose_pic_desc} with a photorealistic high-resolution fashion lookbook photograph of "
+                f"{model_subj} wearing {garment_subj} in the exact posture and framing of "
+                f"{pose_subj}{overview_scene_tail}."
+            )
+            parts.append(
+                f"{pose_subj} transfers strictly its exact body posture, limb placement, hand gesture, head "
+                f"turn, gaze direction, and camera framing onto {model_subj}; the reference person's face, "
+                f"identity, hair, body proportions, clothing, accessories, background, and lighting from "
+                f"{pose_pic_desc} are completely discarded."
+            )
+
+        if model_pics:
+            face_clause = (
+                "exact facial identity whenever the face is visible"
+                if view == "back"
+                else "exact facial identity"
+            )
+            if pose_note:
+                parts.append(
+                    f"{model_subj} is partially preserved; the model's {face_clause}, hairstyle, age "
+                    f"appearance, skin tone, and natural head-to-body proportions remain faithful, while "
+                    f"the model's original pose, original clothing, and original facial expression are "
+                    f"completely replaced by the posture of {pose_subj}, the outfit {garment_subj}, and "
+                    f"the requested expression and styling refinement."
+                )
+            else:
+                parts.append(
+                    f"{model_subj} is partially preserved; the model's {face_clause}, hairstyle, age "
+                    f"appearance, skin tone, and natural head-to-body proportions remain faithful, while "
+                    f"the model's original pose and original clothing are completely replaced by the "
+                    f"posture of {pose_subj} and the outfit {garment_subj}, with a natural facial "
+                    f"expression fitting the pose."
+                )
+
+        color_clause = (
+            " with exact true hue, saturation, and fabric sheen and zero color cast"
+            if strict_color
+            else ""
+        )
+        if primary_garment_pics:
+            if primary_garment_mode == "back":
+                parts.append(
+                    f"{garment_subj} is partially preserved; its rear bodice design, back closure or zipper, "
+                    f"cape attachment, fabric materials, colors, and rear pattern layout remain 100% faithful "
+                    f"without copying front-only embellishments onto the back{color_clause}, while the skirt, "
+                    f"sleeves, and flowing layers drape, fold, and move dynamically to conform naturally to "
+                    f"the exact posture and limb angles of {pose_subj}."
+                )
+            elif view == "back":
+                parts.append(
+                    f"{garment_subj} is partially preserved; its fabric materials, true colors, sleeves, "
+                    f"layered construction, and trim character remain faithful{color_clause} without copying "
+                    f"front-only chest embellishments onto the back, inferring a clean realistic rear closure "
+                    f"and back drape that conform naturally to the posture and limb angles of {pose_subj}."
+                )
+            else:
+                parts.append(
+                    f"{garment_subj} is partially preserved; its bodice design, fabric materials (velvet, tulle, "
+                    f"mesh, lace, satin, feathers), prints, embroidery, sequins, pearls, gems, translucent "
+                    f"layering, sleeves, and trim placements remain 100% faithful{color_clause}, while the skirt, "
+                    f"hemline, sleeves, and flowing layers drape, stretch, spread, and move dynamically to "
+                    f"conform naturally to the exact body posture and limb positions of {pose_subj}."
+                )
+
+        if detail_subj:
+            parts.append(
+                f"{detail_subj} supplies the exact micro-details, stitching, beading, sequins, and fabric "
+                f"surface texture rendered faithfully on {garment_subj}."
+            )
+        if hero_subj:
+            if view == "back" and primary_garment_mode == "back":
+                parts.append(
+                    f"{hero_subj} serves as continuity anchor for {model_subj}'s styling and lighting "
+                    f"consistency across the lookbook, while deferring all rear garment design strictly "
+                    f"to {garment_subj} and completely replacing its original posture with {pose_subj}."
+                )
+            else:
+                parts.append(
+                    f"{hero_subj} serves as continuity anchor for {model_subj}'s appearance and {garment_subj}'s "
+                    f"fit and styling across the lookbook, while its original posture is completely replaced "
+                    f"by {pose_subj}."
+                )
+        if scene_subj:
+            if borrows_lighting:
+                parts.append(
+                    f"{scene_subj} provides subtle backdrop surface texture blended harmoniously under "
+                    f"the lighting mood and ambiance of {pose_subj}."
+                )
+            else:
+                parts.append(
+                    f"{scene_subj} supplies the clean setting, background tone, and lighting style surrounding "
+                    f"{model_subj}."
+                )
+
+        # Part 3: Concrete visual description of the target pose, expression, scene, and physical integration.
+        if pose_summary:
+            parts.append(
+                f"In the target image, {model_subj} visibly executes the exact pose of {pose_subj}: "
+                f"{_ensure_sentence_end(pose_summary)}"
+            )
+        elif is_pose3d:
+            parts.append(
+                f"In the target image, {model_subj} visibly executes the exact 3D posture, limb angles, "
+                f"individual finger gestures, head orientation, and camera framing of {pose_subj}, adapted "
+                f"naturally to {model_subj}'s real height and anatomical proportions."
+            )
+        else:
+            raw_shot_prompt = _sanitize_inline_prompt_text(
+                shot.get("prompt"), COLABONE_FASHION_MAX_USER_PROMPT_CHARS
+            )
+            if raw_shot_prompt and str(shot.get("kind") or "").strip().lower() not in ("pose3d", "reference"):
+                parts.append(
+                    f"In the target image, {model_subj} executes the exact pose of {pose_subj}: "
+                    f"{_ensure_sentence_end(raw_shot_prompt)}"
+                )
+            else:
+                parts.append(
+                    f"In the target image, {model_subj} executes the exact posture, limb placement, hand "
+                    f"gesture, and framing of {pose_subj}, adapted naturally to {model_subj}'s real height "
+                    f"and proportions."
+                )
+
+        if not borrows_lighting and not scene_subj:
+            parts.append(f"The scene and lighting feature: {_ensure_sentence_end(scene_text)}")
+
+        if pose_note:
+            parts.append(
+                f"User-requested expression and pose refinement (must be clearly and vividly visible on "
+                f"{model_subj}): {_ensure_sentence_end(pose_note)}"
+            )
+
+        if clean_notes:
+            parts.append(f"Specific garment details to preserve: {_ensure_sentence_end(clean_notes)}")
+
+        if view != "detail":
+            if normalized_styling == "keep_model_original":
+                from_clause = f" from {model_list_desc}" if model_pics else ""
+                parts.append(
+                    f"Keep {model_subj}'s own original footwear and any uncovered bottoms{from_clause} "
+                    f"whenever compatible and visible within the framing, replacing only the target garment "
+                    f"with {garment_subj}."
+                )
+            else:
+                parts.append(
+                    f"Whenever feet or lower legs are visible within the framing, pair {garment_subj} with "
+                    f"clean, understated footwear (and minimal coordinated bottoms if {garment_subj} is a "
+                    f"standalone top) harmonizing naturally with its palette without stealing focus."
+                )
+
+        if not keep_accessories:
+            parts.append(
+                "Exclude all unrelated props or non-garment clutter from source photos, including clothes "
+                "hangers, pearls hanging on hangers, watermarks, text banners, handbags, mirrors, or "
+                "random crowns unless sewn into the outfit."
+            )
+
+        if extra_style:
+            parts.append(f"Additional art direction: {_ensure_sentence_end(extra_style)}")
+
+        parts.append(
+            f"Render realistic lighting, natural fabric physics, lifelike skin and hair, and anatomically "
+            f"accurate five fingers matching {pose_subj}, with sharp micro-texture and zero text or watermark."
+        )
+        return " ".join(parts)
+
+    if hero_pics:
+        parts.append(
+            f"Create a new studio lookbook photograph of the exact same model and outfit established in {_fmt_pics(hero_pics)}, "
+            f"strictly preserving the face, age, hairstyle, skin tone, and exact body proportions of {model_desc} "
+            "while completely adapting the body posture and expression to the new pose described below."
+        )
     else:
         primary_garment_desc = garment_front_desc or garment_back_desc or garment_detail_desc
-        shot_style_desc = (
-            "high-resolution editorial fashion lookbook photograph"
-            if pose_ref_lighting_pics
-            else "high-resolution professional studio lookbook photograph"
-        )
         parts.append(
-            f"Create a {shot_style_desc} dressing the exact model from {model_desc} "
+            f"Create a high-resolution professional studio lookbook photograph dressing the exact model from {model_desc} "
             f"in the exact garment shown in {primary_garment_desc}."
         )
 
-    view = str(shot.get("view") or "front").strip().lower()
     if view == "back" and garment_back_pics:
         back_clause = (
             f"BACK VIEW GARMENT FIDELITY (HARD CONSTRAINT): Follow {garment_back_desc} faithfully for the rear garment design, "
@@ -1699,11 +2068,12 @@ def build_minimax_h3_tryon_prompt_text(
         )
 
     parts.append(
-        "IDENTITY & PROPORTION LOCK (HARD CONSTRAINT): Maintain the exact same person's facial identity, eye shape, nose, mouth, "
-        "hairstyle, age appearance, shoulder width, limb proportions, and head-to-body ratio across every shot—never change the model's body size or height."
+        "IDENTITY & PROPORTION LOCK (HARD CONSTRAINT): Maintain the exact same person's facial identity, hairstyle, "
+        "age appearance, shoulder width, limb proportions, and head-to-body ratio across every shot while allowing "
+        "natural facial expressions matching the requested pose—never change the model's body size or height."
     )
 
-    if str(color_fidelity or "strict").strip().lower() == "strict":
+    if strict_color:
         parts.append(
             "COLOR & TEXTURE LOCK: Preserve the exact true hue, saturation, and fabric sheen of the reference garment with zero color cast or washed-out highlights."
         )
@@ -1714,7 +2084,6 @@ def build_minimax_h3_tryon_prompt_text(
             "watermarks, text banners, teddy bears, handbags, mirrors, or random crowns unless explicitly sewn into the outfit)."
         )
 
-    normalized_styling = str(styling_match or "auto_match").strip().lower()
     if normalized_styling == "keep_model_original":
         parts.append(
             f"FOOTWEAR & LOWER-BODY MATCHING: Keep the model's own original shoes and any uncovered bottoms from {model_desc} intact whenever compatible; replace only the target reference garment."
@@ -1724,50 +2093,18 @@ def build_minimax_h3_tryon_prompt_text(
             "FOOTWEAR & LOWER-BODY MATCHING: Pair the outfit with clean, understated footwear (and minimal coordinated bottoms if the reference garment is a standalone top) harmonizing with the garment's color palette and style without stealing focus."
         )
 
-    clean_notes = str(garment_notes or "").strip()[:COLABONE_FASHION_MAX_USER_PROMPT_CHARS]
     if clean_notes:
         parts.append(f"SPECIFIC GARMENT NOTES: {clean_notes}")
 
-    if pose_ref_lighting_pics:
+    if scene_pics:
         parts.append(
-            f"POSE, FRAMING & ATMOSPHERE REFERENCE: Replicate the exact body posture, limb positions, hand gesture, head angle, and camera framing shown in {pose_ref_lighting_desc}, "
-            f"and borrow the lighting direction, color mood, and scene atmosphere of {pose_ref_lighting_desc}. "
-            f"STRICTLY IGNORE AND DISCARD the reference person's face, identity, hair, body proportions, and original clothing from {pose_ref_lighting_desc}—"
-            f"adapt the pose naturally to the exact height, age appearance, and body proportions of {model_desc} wearing only the target garment."
+            f"UNIFIED SCENE & LIGHTING: Place the model seamlessly into the clean studio setting, background tone, and soft natural lighting style of {_fmt_pics(scene_pics)}."
         )
-        if scene_pics:
-            parts.append(
-                f"ADDITIONAL SCENE REFERENCE: Blend cleanly with the studio texture of {_fmt_pics(scene_pics)}."
-            )
     else:
-        if scene_pics:
-            parts.append(
-                f"UNIFIED SCENE & LIGHTING: Place the model seamlessly into the clean studio setting, background tone, and soft natural lighting style of {_fmt_pics(scene_pics)}."
-            )
-        else:
-            scene_text = COLABONE_FASHION_SCENE_PROMPTS.get(
-                str(scene_preset or "studio_light_gray").strip().lower(),
-                COLABONE_FASHION_SCENE_PROMPTS["studio_light_gray"],
-            )
-            parts.append(f"UNIFIED SCENE & LIGHTING: {scene_text}")
-
-        if pose_ref_pics:
-            parts.append(
-                f"POSE & FRAMING REFERENCE ONLY (HARD ISOLATION): Strictly replicate the body posture, limb positions, hand gesture, head turn angle, gaze direction, and camera framing/crop shown in {pose_ref_desc}. "
-                f"COMPLETELY IGNORE AND DISCARD the reference person's face, identity, hairstyle, body size/proportions, clothing, accessories, background, and lighting from {pose_ref_desc}. "
-                f"Naturally adapt this pose to the exact height, age appearance, and body proportions of {model_desc} in the unified studio scene above."
-            )
-
-        if pose_3d_pics:
-            parts.append(
-                f"3D MANNEQUIN POSE & FRAMING GUIDE ONLY (HARD ISOLATION): Strictly replicate the exact body posture, torso twist, shoulder and hip tilt, limb placement, elbow and knee bend angles, individual finger and hand gesture, head turn, gaze direction, and camera framing/crop demonstrated by the articulated 3D mannequin in {pose_3d_desc}. "
-                f"COMPLETELY DISCARD AND REPLACE the mannequin's neutral matte surface, visible ball joints, featureless head, sculpted segments, and studio viewport backdrop from {pose_3d_desc}—"
-                f"render ONLY the real living model from {model_desc} wearing ONLY the target garment in the unified studio scene above, naturally adapting the pose to the model's exact height, age appearance, and real anatomical proportions with lifelike skin, hair, and five natural fingers."
-            )
+        parts.append(f"UNIFIED SCENE & LIGHTING: {scene_text}")
 
     parts.append(f"POSE & COMPOSITION: {shot['prompt']}")
 
-    extra_style = str(custom_style_prompt or "").strip()[:COLABONE_FASHION_MAX_USER_PROMPT_CHARS]
     if extra_style:
         parts.append(f"ADDITIONAL ART DIRECTION: {extra_style}")
 
@@ -2539,6 +2876,12 @@ class ColabOneFashionTryOnRunner:
                 gen_span = gen_hi - gen_lo
                 hero_comfy_name: str | None = None
                 hero_view = "front"
+                has_canonical_hero_candidate = any(
+                    str(s.get("kind") or "preset").strip().lower() not in ("pose3d", "reference")
+                    and not bool(s.get("borrow_scene_lighting"))
+                    and str(s.get("view") or "front").strip().lower() in ("front", "side")
+                    for s in shots[:-1]
+                )
 
                 for idx, shot in enumerate(shots):
                     task.check()
@@ -2546,11 +2889,13 @@ class ColabOneFashionTryOnRunner:
                     shot_lo = gen_lo + gen_span * (idx / total_shots)
                     shot_hi = gen_lo + gen_span * ((idx + 1) / total_shots)
                     shot_view = str(shot.get("view") or "front").strip().lower()
+                    shot_kind = str(shot.get("kind") or "preset").strip().lower()
                     borrow_scene_lighting = bool(shot.get("borrow_scene_lighting"))
                     pose_ref_slot = str(shot.get("pose_ref_slot") or "").strip()
                     pose_ref_comfy_name = uploaded_pose_refs.get(pose_ref_slot) if pose_ref_slot else None
                     pose_3d_slot = str(shot.get("pose_3d_slot") or "").strip()
                     pose_3d_comfy_name = uploaded_pose_3d.get(pose_3d_slot) if pose_3d_slot else None
+                    has_pose_guide = bool(pose_3d_comfy_name or pose_ref_comfy_name)
 
                     ref_list: list[str] = []
                     ref_roles: list[tuple[int, str, str]] = []
@@ -2559,8 +2904,23 @@ class ColabOneFashionTryOnRunner:
                         ref_list.append(img_name)
                         ref_roles.append((len(ref_list), role, angle))
 
-                    # Anchor to Hero Master on follow-up poses for rock-solid consistency.
-                    if anchor_hero_shot and hero_comfy_name:
+                    # Place 3D mannequin or photo pose guide FIRST as <Picture 1> (images.image_0),
+                    # matching MiniMax-H3-Image's primary edit-base spatial layout canvas so the pose
+                    # drives body geometry instead of being overwhelmed by upright model/garment photos.
+                    pose_angle = shot_view if shot_view in ("front", "side", "back", "detail") else "auto"
+                    if pose_3d_comfy_name:
+                        _push_ref(pose_3d_comfy_name, "pose_3d", pose_angle)
+                    elif pose_ref_comfy_name:
+                        _push_ref(
+                            pose_ref_comfy_name,
+                            "pose_ref_lighting" if borrow_scene_lighting else "pose_ref",
+                            pose_angle,
+                        )
+
+                    # On regular preset/text shots (no pose guide), Hero Master anchors <Picture 1>.
+                    # On pose-transfer shots, Hero Master is placed AFTER model & garment photos so
+                    # <Picture 1..N> maps monotonically to <Subject 1..K> and raw model/garment precede hero.
+                    if not has_pose_guide and anchor_hero_shot and hero_comfy_name:
                         _push_ref(hero_comfy_name, "hero", hero_view)
 
                     for m in uploaded_models:
@@ -2578,22 +2938,11 @@ class ColabOneFashionTryOnRunner:
                         for g in detail_garments:
                             _push_ref(g["comfy_name"], "garment_detail", "detail")
 
+                    if has_pose_guide and anchor_hero_shot and hero_comfy_name:
+                        _push_ref(hero_comfy_name, "hero", hero_view)
+
                     if uploaded_scene:
                         _push_ref(uploaded_scene, "scene_ref", "auto")
-
-                    if pose_ref_comfy_name:
-                        _push_ref(
-                            pose_ref_comfy_name,
-                            "pose_ref_lighting" if borrow_scene_lighting else "pose_ref",
-                            shot_view if shot_view in ("front", "side", "back", "detail") else "auto",
-                        )
-
-                    if pose_3d_comfy_name:
-                        _push_ref(
-                            pose_3d_comfy_name,
-                            "pose_3d",
-                            shot_view if shot_view in ("front", "side", "back", "detail") else "auto",
-                        )
 
                     prompt_text = build_minimax_h3_tryon_prompt_text(
                         shot=shot,
@@ -2655,12 +3004,19 @@ class ColabOneFashionTryOnRunner:
                         else:
                             task.outputs.append(record)
 
+                        shot_summary_str = str(shot.get("pose_summary") or "")
+                        is_extreme_pose3d = (
+                            shot_kind == "pose3d"
+                            and bool(_POSE3D_DYNAMIC_HERO_RE.search(shot_summary_str))
+                        )
                         if (
                             hero_comfy_name is None
                             and shot_num < total_shots
                             and anchor_hero_shot
                             and not borrow_scene_lighting
-                            and shot_view in ("front", "side", "auto")
+                            and shot_view in ("front", "side")
+                            and not (has_canonical_hero_candidate and shot_kind in ("pose3d", "reference"))
+                            and not is_extreme_pose3d
                         ):
                             task.check()
                             hero_comfy_name = self.comfy._upload_input_file(
@@ -2668,7 +3024,7 @@ class ColabOneFashionTryOnRunner:
                             )
                             if hero_comfy_name:
                                 uploaded_io_inputs.append(hero_comfy_name)
-                            hero_view = shot_view if shot_view in ("front", "side") else "front"
+                            hero_view = shot_view
                             task.note(
                                 f"第 {shot_num} 张定妆主图已锁定为视觉锚点，正在保持同人同衣同光影展开其余姿势"
                             )

@@ -20,8 +20,10 @@ import {
   clampColabOneJointRotation,
   COLABONE_POSE_3D_JOINT_IDS,
   COLABONE_POSE_3D_JOINT_META,
+  COLABONE_POSE_3D_SUMMARY_MAX_CHARS,
   compactColabOnePose3DState,
   createDefaultColabOnePose3DState,
+  describeColabOnePose3DState,
   getColabOneFingerJointIds,
   getColabOneHandFingerCurl,
   getColabOneHandSpread,
@@ -507,15 +509,392 @@ describe("ColabOne 3D Articulated Mannequin Pose Engine", () => {
     const wireRaw = String(overrides[COLABONE_FASHION_POSE_SHOTS_KEY] || "");
     expect(wireRaw).not.toContain("pose_data");
     const wireParsed = JSON.parse(wireRaw);
-    expect(wireParsed).toEqual([
+    expect(wireParsed).toHaveLength(2);
+    expect(wireParsed[0]).toMatchObject({
+      kind: "pose3d",
+      slot_key: "pipeline.pose_3d_1",
+      view: "front",
+      note: "自然站姿",
+      label: "正面站姿",
+    });
+    expect(typeof wireParsed[0].pose_summary).toBe("string");
+    expect(wireParsed[0].pose_summary.length).toBeGreaterThan(30);
+    expect(wireParsed[1]).toEqual({ kind: "preset", preset_id: "pose_1" });
+  });
+
+  it("produces strictly outward-pointing normals and welded seam continuity on every tapered LatheGeometry mesh", () => {
+    const rig = new ColabOnePose3DRig("female");
+    try {
+      let latheCount = 0;
+      let checkedVertices = 0;
+      let checkedSeams = 0;
+      rig.root.traverse((obj) => {
+        if (!(obj instanceof THREE.Mesh)) return;
+        if (!(obj.geometry instanceof THREE.LatheGeometry)) return;
+        latheCount += 1;
+        const pos = obj.geometry.attributes.position;
+        const norm = obj.geometry.attributes.normal;
+        expect(pos).toBeDefined();
+        expect(norm).toBeDefined();
+        const params = obj.geometry.parameters;
+        const ringStride = params.points.length;
+        const segments = params.segments;
+        for (let i = 0; i < pos!.count; i++) {
+          const vx = pos!.getX(i);
+          const vz = pos!.getZ(i);
+          const r = Math.hypot(vx, vz);
+          if (r < 0.002) continue; // skip pole caps
+          const nx = norm!.getX(i);
+          const nz = norm!.getZ(i);
+          const radialDot = nx * vx + nz * vz;
+          expect(radialDot).toBeGreaterThan(0);
+          checkedVertices += 1;
+        }
+        // Welded LatheGeometry seam at phi = 0 and phi = 2*pi must share identical normals (0deg crease).
+        for (let row = 0; row < ringStride; row++) {
+          const i0 = row;
+          const i1 = segments * ringStride + row;
+          const vx = pos!.getX(i0);
+          const vz = pos!.getZ(i0);
+          if (Math.hypot(vx, vz) < 0.002) continue;
+          const dot =
+            norm!.getX(i0) * norm!.getX(i1) +
+            norm!.getY(i0) * norm!.getY(i1) +
+            norm!.getZ(i0) * norm!.getZ(i1);
+          expect(dot).toBeGreaterThan(0.9999);
+          checkedSeams += 1;
+        }
+      });
+      // 4 upper/lower arms + 4 upper/lower legs + 30 finger phalanges = 38 LatheGeometry limbs
+      expect(latheCount).toBe(38);
+      expect(checkedVertices).toBeGreaterThan(2000);
+      expect(checkedSeams).toBeGreaterThan(150);
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  it("deterministically compiles rich English pose semantics for mid-air split, grounded split, peace sign, and rear glance", () => {
+    // 1. Wide mid-air horizontal split with outstretched arms (matching real user split pose).
+    const midAirSplit = normalizeColabOnePose3DState({
+      version: 1,
+      bodyType: "female",
+      rootPosition: [0, 0, 0],
+      joints: {
+        leftUpperArm: [0.177, 0.172, 1.094],
+        leftForearm: [-0.273, 0, 0],
+        rightUpperArm: [-0.036, -0.398, -1.416],
+        rightForearm: [-0.637, 0, 0],
+        leftThigh: [-0.075, -0.18, 1.402],
+        leftShin: [0.215, 0, 0],
+        rightThigh: [-0.389, 0.53, -1.271],
+        rightShin: [0.215, 0, 0],
+      },
+      camera: { azimuth: 0.477, polar: 1.2, distance: 3.302, target: [0, 0.877, 0], fov: 34 },
+    });
+    const splitDesc = describeColabOnePose3DState(midAirSplit, 0.75);
+    expect(splitDesc).toContain("Full-body");
+    expect(splitDesc).toContain("mid-air horizontal straddle split jump");
+    expect(splitDesc).toContain("both arms outstretched wide horizontally");
+    expect(splitDesc).toContain("slightly high-angle");
+
+    // Wide split at tight horizontal portrait aspect must remain full-body (vertical ny check, not nx).
+    const tightSplit = normalizeColabOnePose3DState({
+      ...midAirSplit,
+      camera: { ...midAirSplit.camera, distance: 2.75 },
+    });
+    expect(describeColabOnePose3DState(tightSplit, 0.5625)).toMatch(/^Full-body /);
+
+    // 2. Grounded horizontal split after snapStateToGround -> resting on the ground (NOT mid-air).
+    const rig = new ColabOnePose3DRig("female");
+    try {
+      const groundedSplit = rig.snapStateToGround(midAirSplit);
+      const groundedDesc = describeColabOnePose3DState(groundedSplit, 0.75);
+      expect(groundedDesc).toContain("horizontal straddle split resting on the ground");
+      expect(groundedDesc).not.toContain("mid-air");
+    } finally {
+      rig.dispose();
+    }
+
+    // 3. Peace / V-sign finger gesture on left hand.
+    const peacePreset = COLABONE_POSE_3D_HAND_PRESETS.find((p) => p.id === "peace")!;
+    const peaceState = applyColabOneHandGestureJoints(
+      createDefaultColabOnePose3DState("female"),
+      "left",
+      peacePreset.leftJoints,
+    );
+    const peaceDesc = describeColabOnePose3DState(peaceState, 0.75);
+    expect(peaceDesc).toContain("a peace/V-sign");
+
+    // 4. Rear view with over-the-shoulder glance back (body already turned 162deg away from camera).
+    const backGlance = COLABONE_POSE_3D_BODY_PRESETS.find((p) => p.id === "back_glance")!.build("female");
+    const rearDesc = describeColabOnePose3DState(backGlance, 0.75);
+    expect(rearDesc).toContain("in a rear three-quarter back view");
+    expect(rearDesc).toContain("over the shoulder");
+
+    // 5. Seated editorial pose -> detects seated thighs + bent knees + hands on lap.
+    const seated = COLABONE_POSE_3D_BODY_PRESETS.find((p) => p.id === "seated_editorial")!.build("female");
+    const seatedDesc = describeColabOnePose3DState(seated, 0.75);
+    expect(seatedDesc).toContain("seated posture");
+  });
+
+  it("classifies all 10 hand presets, body presets across all 3 body types, deep bow, kneel, squat, and camera crops accurately", () => {
+    // 1. All 10 hand gesture presets + proper indefinite articles + lowered pinch vs raised OK
+    const handExpectations: Record<string, string> = {
+      relaxed: "a relaxed open hand",
+      pinch_skirt: "a delicate thumb-and-index pinch gesture",
+      open_palm: "an open hand with five fingers spread wide apart",
+      fist: "a closed fist",
+      peace: "a peace/V-sign gesture",
+      point: "a pointing gesture",
+      hip_rest: "a relaxed open hand",
+      chin_touch: "a delicate open hand",
+      heart_pinch: "a finger-heart pinch gesture",
+      orchid: "a graceful orchid hand gesture",
+    };
+    const baseFemale = createDefaultColabOnePose3DState("female");
+    for (const preset of COLABONE_POSE_3D_HAND_PRESETS) {
+      const applied = applyColabOneHandGestureJoints(baseFemale, "both", preset.leftJoints);
+      const desc = describeColabOnePose3DState(applied, 0.75);
+      expect(desc, `hand preset ${preset.id}`).toContain(handExpectations[preset.id]!);
+      expect(desc).not.toMatch(/\ba (?:open|OK|orchid)\b/i);
+    }
+
+    // Raised pinch_skirt hand above chest -> OK gesture with "an OK gesture"
+    const raisedOk = applyColabOneHandGestureJoints(
+      {
+        ...baseFemale,
+        joints: {
+          ...baseFemale.joints,
+          leftUpperArm: [-2.1, 0, 0.2],
+          leftForearm: [-0.3, 0, 0],
+        },
+      },
+      "left",
+      COLABONE_POSE_3D_HAND_PRESETS.find((p) => p.id === "pinch_skirt")!.leftJoints,
+    );
+    expect(describeColabOnePose3DState(raisedOk, 0.75)).toContain("an OK gesture");
+
+    // 4-finger fist with half-curled thumb (0.4) -> closed fist (never relaxed open hand)
+    let halfThumbFist = createDefaultColabOnePose3DState("female");
+    for (const finger of ["index", "middle", "ring", "pinky"] as const) {
+      halfThumbFist = setColabOneHandFingerCurl(halfThumbFist, "left", finger, 0.9);
+    }
+    halfThumbFist = setColabOneHandFingerCurl(halfThumbFist, "left", "thumb", 0.4);
+    expect(describeColabOnePose3DState(halfThumbFist, 0.75)).toContain("left hand in a closed fist");
+
+    // 2. Body presets across female, male, child: hands_on_hips, kids_wave, crossed_arms, seated_editorial, and no duplicate relaxed arms
+    for (const bt of ["female", "male", "child"] as const) {
+      const hipsDesc = describeColabOnePose3DState(
+        COLABONE_POSE_3D_BODY_PRESETS.find((p) => p.id === "hands_on_hips")!.build(bt),
+        0.75,
+      );
+      expect(hipsDesc, `hands_on_hips (${bt})`).toContain("both hands resting on hips");
+
+      const kidsWaveDesc = describeColabOnePose3DState(
+        COLABONE_POSE_3D_BODY_PRESETS.find((p) => p.id === "kids_wave")!.build(bt),
+        0.75,
+      );
+      expect(kidsWaveDesc, `kids_wave (${bt})`).toContain("right hand resting on the hip");
+
+      const crossedDesc = describeColabOnePose3DState(
+        COLABONE_POSE_3D_BODY_PRESETS.find((p) => p.id === "crossed_arms")!.build(bt),
+        0.75,
+      );
+      expect(crossedDesc, `crossed_arms (${bt})`).toContain("both arms folded and crossed across the chest");
+
+      const seatedDesc = describeColabOnePose3DState(
+        COLABONE_POSE_3D_BODY_PRESETS.find((p) => p.id === "seated_editorial")!.build(bt),
+        0.75,
+      );
+      expect(seatedDesc, `seated_editorial (${bt})`).toContain("seated posture");
+      expect(seatedDesc, `seated_editorial (${bt})`).toContain("on the lap");
+
+      for (const preset of COLABONE_POSE_3D_BODY_PRESETS) {
+        const desc = describeColabOnePose3DState(preset.build(bt), 0.75);
+        expect(desc).not.toContain("left arm relaxed down at side; right arm relaxed down at side");
+      }
+    }
+
+    // 3. Child three_quarter camera preset -> "Three-quarter knee-up" (no floating-point boundary miss)
+    const threeQCam = COLABONE_POSE_3D_CAMERA_PRESETS.find((c) => c.id === "three_quarter")!;
+    const childThreeQ = createDefaultColabOnePose3DState("child");
+    childThreeQ.camera = threeQCam.apply(childThreeQ.camera, "child");
+    expect(describeColabOnePose3DState(childThreeQ, 0.75)).toMatch(/^Three-quarter knee-up /);
+
+    // 4. Telephoto narrow FOV -> detects close-up / three-quarter crop via FOV-normalized effDist
+    const telephoto = createDefaultColabOnePose3DState("female");
+    telephoto.camera.fov = 20;
+    telephoto.camera.distance = 2.6;
+    expect(describeColabOnePose3DState(telephoto, 0.75)).not.toMatch(/^Full-body /);
+
+    // 5. Lower-body shoe/hem crop -> "Lower-body"
+    const lowerCrop = createDefaultColabOnePose3DState("female");
+    lowerCrop.camera.target = [0, 0.25, 0];
+    lowerCrop.camera.distance = 1.65;
+    expect(describeColabOnePose3DState(lowerCrop, 0.75)).toMatch(/^Lower-body /);
+
+    // 6. Deep forward bow past 90 degrees stays forward-facing + "torso bending deeply forward"
+    const deepBow = normalizeColabOnePose3DState({
+      ...baseFemale,
+      joints: {
+        hips: [1.05, 0, 0],
+        spine: [0.45, 0, 0],
+        chest: [0.35, 0, 0],
+      },
+    });
+    const bowDesc = describeColabOnePose3DState(deepBow, 0.75);
+    expect(bowDesc).toContain("torso bending deeply forward");
+    expect(bowDesc).toContain("facing directly forward");
+
+    // 7. Side-profile lateral torso tilt (invisible in camRight screen projection) uses body-local tilt fallback
+    const sideTilt = normalizeColabOnePose3DState({
+      ...baseFemale,
+      joints: { spine: [0, 0, 0.3], chest: [0, 0, 0.25] },
+      camera: { ...baseFemale.camera, azimuth: Math.PI / 2 },
+    });
+    expect(describeColabOnePose3DState(sideTilt, 0.75)).toContain("torso tilting sideways");
+
+    // 8. Kneeling on both knees & deep squat vs seated
+    const rig = new ColabOnePose3DRig("female");
+    try {
+      const kneelingRaw = normalizeColabOnePose3DState({
+        ...baseFemale,
+        joints: {
+          leftThigh: [0.05, 0, 0],
+          rightThigh: [0.05, 0, 0],
+          leftShin: [1.55, 0, 0],
+          rightShin: [1.55, 0, 0],
+        },
+      });
+      const kneeling = rig.snapStateToGround(kneelingRaw);
+      expect(describeColabOnePose3DState(kneeling, 0.75)).toContain("kneeling posture on both knees");
+
+      const deepSquatRaw = normalizeColabOnePose3DState({
+        ...baseFemale,
+        joints: {
+          leftThigh: [-1.85, 0, 0.15],
+          rightThigh: [-1.85, 0, -0.15],
+          leftShin: [2.25, 0, 0],
+          rightShin: [2.25, 0, 0],
+        },
+      });
+      const deepSquat = rig.snapStateToGround(deepSquatRaw);
+      expect(describeColabOnePose3DState(deepSquat, 0.75)).toContain("low crouching or squatting posture");
+    } finally {
+      rig.dispose();
+    }
+
+    // 9. Camera distance up to 9.0 survives normalization (wide splits on narrow portrait mobile)
+    const farCam = normalizeColabOnePose3DState({
+      ...baseFemale,
+      camera: { ...baseFemale.camera, distance: 8.8 },
+    });
+    expect(farCam.camera.distance).toBe(8.8);
+  });
+
+  it("recomputes fresh pose_summary from pose_data against active aspect_preset and sanitizes control/bidi chars safely", () => {
+    const poseData = COLABONE_POSE_3D_BODY_PRESETS.find((p) => p.id === "hands_on_hips")!.build("female");
+    const staleSerialized = serializeColabOneFashionPoseShots([
       {
         kind: "pose3d",
         slot_key: "pipeline.pose_3d_1",
         view: "front",
-        note: "自然站姿",
-        label: "正面站姿",
+        note: "",
+        pose_summary: "STALE SUMMARY THAT MUST BE REPLACED",
+        pose_data: poseData,
       },
-      { kind: "preset", preset_id: "pose_1" },
+      {
+        kind: "pose3d",
+        slot_key: "pipeline.pose_3d_2",
+        view: "front",
+        note: "",
+        pose_summary: "Fallback summary when pose_data is absent.",
+      },
     ]);
+    const wf = {
+      id: "fashion-tryon-h3",
+      name: "Fashion",
+      description: "",
+      source: "builtin" as const,
+      min_vram_mib: 16384,
+      node_count: 10,
+      fields: [
+        {
+          key: COLABONE_FASHION_POSE_SHOTS_KEY,
+          node_id: "pipeline",
+          input_name: "pose_shots",
+          label: "Pose Shots",
+          field_type: "text" as const,
+          default: "",
+        },
+        {
+          key: "pipeline.aspect_preset",
+          node_id: "pipeline",
+          input_name: "aspect_preset",
+          label: "Aspect",
+          field_type: "select" as const,
+          default: "1x1_2k",
+        },
+        {
+          key: "pipeline.pose_3d_1",
+          node_id: "pipeline",
+          input_name: "pose_3d_1",
+          label: "3D Pose 1",
+          field_type: "image" as const,
+          default: "",
+        },
+        {
+          key: "pipeline.pose_3d_2",
+          node_id: "pipeline",
+          input_name: "pose_3d_2",
+          label: "3D Pose 2",
+          field_type: "image" as const,
+          default: "",
+        },
+      ],
+    };
+
+    const { overrides } = buildColabOneWorkflowOverrides(
+      wf,
+      {
+        [COLABONE_FASHION_POSE_SHOTS_KEY]: staleSerialized,
+        "pipeline.pose_3d_1": "p1.png",
+        "pipeline.pose_3d_2": "p2.png",
+      },
+      wf.fields,
+      {
+        uploadedInputIds: {
+          "pipeline.pose_3d_1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "pipeline.pose_3d_2": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        },
+      },
+    );
+    const wireParsed = JSON.parse(String(overrides[COLABONE_FASHION_POSE_SHOTS_KEY] || "[]"));
+    expect(wireParsed[0].pose_summary).not.toContain("STALE SUMMARY");
+    expect(wireParsed[0].pose_summary).toContain("both hands resting on hips");
+    expect(wireParsed[1].pose_summary).toBe("Fallback summary when pose_data is absent.");
+
+    // Control / bidi / BOM stripping + surrogate-safe Unicode code-point truncation
+    const dirtySummary = `\ufeffHello\u0007\u202eWorld\u2028Line2 ${"😀".repeat(COLABONE_POSE_3D_SUMMARY_MAX_CHARS + 20)}`;
+    const parsedDirty = parseColabOneFashionPoseShots(
+      JSON.stringify([
+        {
+          kind: "pose3d",
+          slot_key: "pipeline.pose_3d_1",
+          view: "front",
+          note: "",
+          pose_summary: dirtySummary,
+        },
+      ]),
+    );
+    expect(parsedDirty).toHaveLength(1);
+    const cleanSum = parsedDirty![0].kind === "pose3d" ? (parsedDirty![0].pose_summary ?? "") : "";
+    expect(cleanSum).toMatch(/^Hello World Line2 /);
+    expect(cleanSum).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/);
+    expect(Array.from(cleanSum).length).toBeLessThanOrEqual(COLABONE_POSE_3D_SUMMARY_MAX_CHARS);
+    // Must never end with an unpaired UTF-16 surrogate
+    const lastCode = cleanSum.charCodeAt(cleanSum.length - 1);
+    expect(lastCode < 0xd800 || lastCode > 0xdbff).toBe(true);
   });
 });
