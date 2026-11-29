@@ -187,6 +187,11 @@ func TestWoff2MimeTypeRegistered(t *testing.T) {
 }
 
 func TestMethodTimeoutsAllowLongGPUAllocation(t *testing.T) {
+	for _, method := range []string{"fashion.model.generate_hero", "fashion.model.generate_views"} {
+		if got := colabOneMethodTimeout(method); got <= 30*time.Minute {
+			t.Fatalf("%s timeout must exceed the controller's 30-minute generation budget: %v", method, got)
+		}
+	}
 	if got := colabOneMethodTimeout("runtime.start"); got < 15*time.Minute {
 		t.Fatalf("runtime.start timeout too short for exponential-backoff allocation: %v", got)
 	}

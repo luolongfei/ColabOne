@@ -83,6 +83,54 @@ function makeReadyHostState(
 }
 
 describe("colabOneWorkflowQueue", () => {
+  it("keeps local API tasks out of the remote queue and exclusive GPU blockers", () => {
+    const localRun = makeTask({ id: "local-run", local_api: true });
+    const localQueued = makeTask({
+      id: "local-queued",
+      local_api: true,
+      state: "queued",
+      queue_position: 1,
+    });
+    const localOther = makeTask({
+      id: "local-other",
+      local_api: true,
+      kind: "comfyui_start",
+    });
+    const remoteRun = makeTask({ id: "remote-run" });
+    const remoteQueued = makeTask({
+      id: "remote-queued",
+      state: "queued",
+      queue_position: 2,
+    });
+    const tasks = [localRun, localQueued, localOther, remoteRun, remoteQueued];
+    expect(isColabOneWorkflowTask(localRun)).toBe(false);
+    expect(isColabOneExclusiveNonWorkflowTask(localOther)).toBe(false);
+    expect(getColabOneRunningWorkflowTask(tasks)?.id).toBe("remote-run");
+    expect(
+      getColabOneQueuedWorkflowTasks(tasks).map((task) => task.id),
+    ).toEqual(["remote-queued"]);
+    const state = makeReadyHostState();
+    state.runtime.tasks = [localRun, localQueued, localOther];
+    const idle = resolveColabOneWorkflowQueueView({
+      state,
+      isShareMode: false,
+    });
+    expect(idle.canSubmit).toBe(true);
+    expect(idle.willEnqueueOnSubmit).toBe(false);
+    expect(idle.runningTask).toBeUndefined();
+    expect(idle.globalPendingCount).toBe(0);
+    expect(idle.hasNonWorkflowRunningTask).toBe(false);
+    state.runtime.capabilities = ["comfyui"];
+    expect(
+      resolveColabOneWorkflowQueueView({ state, isShareMode: false }).canSubmit,
+    ).toBe(true);
+    state.runtime.tasks.push(remoteRun);
+    expect(
+      resolveColabOneWorkflowQueueView({ state, isShareMode: false })
+        .blockReason,
+    ).toBe("busy_legacy");
+  });
+
   it("mirrors default workflow queue limit constant", () => {
     expect(COLABONE_WORKFLOW_QUEUE_DEFAULT_LIMIT).toBe(10);
     expect(COLABONE_WORKFLOW_QUEUE_MAX_PENDING).toBe(10);

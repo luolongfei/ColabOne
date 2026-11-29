@@ -8,13 +8,13 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from contextlib import asynccontextmanager
 
 from fastapi import Body, FastAPI, Depends, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from common.comfyui import (
     ColabOneWorkflowAutoReleaseRequest,
@@ -83,6 +83,41 @@ class ColabOneComfyInputUpload(BaseModel):
 
 class ColabOneClearWorkflowQueueRequest(BaseModel):
     task_ids: list[str] | None = None
+
+
+class ColabOneFashionModelGenRequest(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True, allow_inf_nan=False)
+    step: Literal["hero", "views"] = "hero"
+    engine: Literal["colab_qwen21", "colab_flux2"] = "colab_qwen21"
+    precision_mode: Literal["auto", "bf16", "int8", "fp8"] = "auto"
+    prompt: str = Field(default="", max_length=8000)
+    aspect_preset: str = Field(default="3:4", max_length=32)
+    width: int = Field(default=1024, ge=512, le=2048)
+    height: int = Field(default=1344, ge=512, le=2048)
+    count: int = Field(default=2, ge=1, le=4)
+    seed: int | None = Field(default=None, ge=0, le=2_147_483_647)
+    audience: str = Field(default="", max_length=64)
+    hero_data_url: str = Field(default="", max_length=36 * 1024 * 1024, repr=False)
+    hero_filename: str = Field(default="hero_anchor.png", max_length=255)
+    views: list[Literal["front", "side", "back", "closeup", "full_body", "auto"]] = Field(default_factory=list, max_length=6)
+    view_prompts: dict[
+        Literal["front", "side", "back", "closeup", "full_body", "auto"],
+        Annotated[str, Field(max_length=8000)],
+    ] = Field(default_factory=dict, max_length=6)
+    hf_token: str = Field(default="", max_length=512, repr=False)
+
+    @field_validator("hf_token")
+    @classmethod
+    def valid_hf_token(cls, value: str) -> str:
+        return validate_colabone_hf_token(value)
+
+    @model_validator(mode="after")
+    def valid_generation_inputs(self):
+        if self.step == "hero" and not self.prompt.strip():
+            raise ValueError("模特生成提示词不能为空")
+        if self.step == "views" and not self.hero_data_url.strip():
+            raise ValueError("缺少正面定妆锚点图")
+        return self
 
 
 def create_colabone_app(runtime, token, background=False):
@@ -434,6 +469,25 @@ def create_colabone_app(runtime, token, background=False):
     @app.post("/api/v1/comfyui/run", dependencies=auth)
     def comfyui_run(body: WorkflowRunRequest):
         return runtime.run_comfyui_workflow(body.model_dump())
+
+    @app.post("/api/v1/comfyui/fashion/model-generate", dependencies=auth)
+    async def comfyui_fashion_model_generate(body: ColabOneFashionModelGenRequest, request: Request):
+        cancelled = threading.Event()
+        worker = asyncio.create_task(asyncio.to_thread(
+            runtime.run_fashion_model_generation, body.model_dump(), cancel_event=cancelled,
+        ))
+        # Consume a thread result even if ASGI cancels its request coroutine first.
+        worker.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        try:
+            while not worker.done():
+                if await request.is_disconnected():
+                    cancelled.set()
+                await asyncio.wait({worker}, timeout=0.25)
+            return await worker
+        finally:
+            # A cancelled ASGI request must not leave a detached GPU/download job running.
+            if not worker.done():
+                cancelled.set()
 
     @app.post("/api/v1/comfyui/queue/clear", dependencies=auth)
     def comfyui_clear_queue(

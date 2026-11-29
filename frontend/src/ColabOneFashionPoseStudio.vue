@@ -23,6 +23,8 @@ import {
   PhMagnifyingGlassPlus,
   PhPencilSimple,
   PhPlus,
+  PhShuffle,
+  PhSparkle,
   PhSpinnerGap,
   PhSun,
   PhTextT,
@@ -30,6 +32,11 @@ import {
   PhUsersThree,
   PhX,
 } from "@phosphor-icons/vue";
+import { colabOneCommand } from "./api";
+import {
+  mixColabOnePoseChips,
+  type ColabOneFashionPoseMixerCategory,
+} from "./colabOneFashionPromptMixer";
 import {
   COLABONE_FASHION_MAX_POSE_3D,
   COLABONE_FASHION_MAX_POSE_REFS,
@@ -60,7 +67,7 @@ import {
   computeColabOneThumbDragScrollLeft,
   computeColabOneTrackClickScrollLeft,
 } from "./colabOneHorizontalScroll";
-import { t } from "./i18n";
+import { colabOneLocaleCode, t, type ColabOneMessageKey } from "./i18n";
 
 const loadPose3DModal = () => import("./ColabOnePose3DModal.vue");
 type ColabOnePose3DModalComponent = Awaited<
@@ -96,6 +103,8 @@ const props = withDefaults(
     active?: boolean;
     resetSeq?: number;
     studioId?: string;
+    aiPromptReady?: boolean;
+    allowAiPrompts?: boolean;
   }>(),
   {
     pose3dItems: () => [],
@@ -106,6 +115,8 @@ const props = withDefaults(
     active: true,
     resetSeq: 0,
     studioId: "co-fashion-pose-studio",
+    aiPromptReady: false,
+    allowAiPrompts: true,
   },
 );
 
@@ -113,6 +124,7 @@ const emit = defineEmits<{
   "update:shots": [shots: ColabOneFashionPoseShot[]];
   "add-ref-files": [files: File[], replaceIndex: number | null];
   "save-pose3d": [payload: ColabOnePose3DConfirmPayload];
+  "open-ai-provider": [];
 }>();
 
 type PoseStudioTab = "library" | "pose3d" | "reference" | "text";
@@ -608,7 +620,9 @@ onMounted(() => {
   syncQueueScrollMetrics();
   scheduleQueueMetricsSync();
   if (typeof window !== "undefined") {
-    window.addEventListener("resize", syncQueueScrollMetrics, { passive: true });
+    window.addEventListener("resize", syncQueueScrollMetrics, {
+      passive: true,
+    });
   }
 });
 
@@ -704,7 +718,9 @@ const previewEntry = computed(() => {
   };
 });
 
-const canSwitchRefPreview = computed(() => previewableRefEntries.value.length > 1);
+const canSwitchRefPreview = computed(
+  () => previewableRefEntries.value.length > 1,
+);
 
 let refPreviewTouchStartX = 0;
 let refPreviewTouchStartY = 0;
@@ -1041,7 +1057,40 @@ const viewOptions = computed(() =>
   })),
 );
 
-const textInspirationChips = computed(() => [
+const poseChipCategory = ref<ColabOneFashionPoseMixerCategory>("all");
+const dynamicPoseChips = ref<string[]>([]);
+const recentPoseChipHistory = ref<string[]>([]);
+const aiPoseChipsLoading = ref(false);
+const aiPoseChipsError = ref("");
+let aiPoseRequestGen = 0;
+
+function invalidateAIPoseChips() {
+  aiPoseRequestGen += 1;
+  aiPoseChipsLoading.value = false;
+}
+
+watch(
+  () => [props.active, props.resetSeq, colabOneLocaleCode.value],
+  () => {
+    invalidateAIPoseChips();
+    dynamicPoseChips.value = [];
+    aiPoseChipsError.value = "";
+  },
+);
+onBeforeUnmount(invalidateAIPoseChips);
+
+const poseChipCategoryOptions: {
+  id: ColabOneFashionPoseMixerCategory;
+  labelKey: ColabOneMessageKey;
+}[] = [
+  { id: "all", labelKey: "comfy.fashionPoseCatAll" },
+  { id: "kids", labelKey: "comfy.fashionPoseCatKids" },
+  { id: "adult_female", labelKey: "comfy.fashionModelAudAdultFemale" },
+  { id: "adult_male", labelKey: "comfy.fashionModelAudAdultMale" },
+  { id: "detail", labelKey: "comfy.fashionPoseCatDetail" },
+];
+
+const defaultStaticInspirationChips = computed(() => [
   t("comfy.fashionPoseChipWaist"),
   t("comfy.fashionPoseChipCollar"),
   t("comfy.fashionPoseChipBack"),
@@ -1049,6 +1098,84 @@ const textInspirationChips = computed(() => [
   t("comfy.fashionPoseChipKidsSkirt"),
   t("comfy.fashionPoseChipKidsWave"),
 ]);
+
+const textInspirationChips = computed(() =>
+  dynamicPoseChips.value.length > 0
+    ? dynamicPoseChips.value
+    : defaultStaticInspirationChips.value,
+);
+
+function shuffleOfflinePoseChips() {
+  invalidateAIPoseChips();
+  aiPoseChipsError.value = "";
+  const next = mixColabOnePoseChips({
+    category: poseChipCategory.value,
+    count: 6,
+    exclude: recentPoseChipHistory.value.slice(-18),
+    locale: colabOneLocaleCode.value,
+  });
+  if (next.length > 0) {
+    dynamicPoseChips.value = next;
+    recentPoseChipHistory.value = [
+      ...recentPoseChipHistory.value.slice(-18),
+      ...next,
+    ];
+  }
+}
+
+async function refreshAIPoseChips() {
+  if (!props.allowAiPrompts || props.disabled || aiPoseChipsLoading.value)
+    return;
+  if (!props.aiPromptReady) {
+    emit("open-ai-provider");
+    return;
+  }
+  const requestGen = ++aiPoseRequestGen;
+  aiPoseChipsLoading.value = true;
+  aiPoseChipsError.value = "";
+  try {
+    const audienceMap: Record<ColabOneFashionPoseMixerCategory, string> = {
+      all: "all",
+      kids: "kids_all",
+      adult_female: "adult_female",
+      adult_male: "adult_male",
+      detail: "all",
+    };
+    const res = await colabOneCommand<{ ok?: boolean; chips?: string[] }>(
+      "ai.prompts.generate",
+      {
+        mode: "chips",
+        domain: "pose",
+        audience: audienceMap[poseChipCategory.value],
+        user_input:
+          poseChipCategory.value === "detail"
+            ? "Garment detail close-up poses"
+            : "",
+        count: 6,
+        exclude: recentPoseChipHistory.value.slice(-12),
+      },
+    );
+    if (requestGen !== aiPoseRequestGen) return;
+    if (res?.chips?.length) {
+      dynamicPoseChips.value = res.chips;
+      recentPoseChipHistory.value = [
+        ...recentPoseChipHistory.value.slice(-18),
+        ...res.chips,
+      ];
+    }
+  } catch (err: unknown) {
+    if (requestGen === aiPoseRequestGen) {
+      aiPoseChipsError.value = err instanceof Error ? err.message : String(err);
+    }
+  } finally {
+    if (requestGen === aiPoseRequestGen) aiPoseChipsLoading.value = false;
+  }
+}
+
+function selectPoseChipCategory(cat: ColabOneFashionPoseMixerCategory) {
+  poseChipCategory.value = cat;
+  shuffleOfflinePoseChips();
+}
 
 function categoryLabel(id: ColabOneFashionPoseCategoryId): string {
   switch (id) {
@@ -1103,7 +1230,10 @@ function shotDisplayLabel(shot: ColabOneFashionPoseShot, idx: number): string {
     return preset ? presetLabel(preset) : shot.preset_id;
   }
   if (shot.kind === "pose3d") {
-    return shot.label?.trim() || t("comfy.pose3dShotFallbackLabel", { index: idx + 1 });
+    return (
+      shot.label?.trim() ||
+      t("comfy.pose3dShotFallbackLabel", { index: idx + 1 })
+    );
   }
   if (shot.kind === "reference") {
     const refItem = poseRefByKey.value.get(shot.slot_key);
@@ -1114,9 +1244,13 @@ function shotDisplayLabel(shot: ColabOneFashionPoseShot, idx: number): string {
   return shot.prompt.trim();
 }
 
-function shotDisplayView(shot: ColabOneFashionPoseShot): ColabOneFashionPoseShotView {
+function shotDisplayView(
+  shot: ColabOneFashionPoseShot,
+): ColabOneFashionPoseShotView {
   if (shot.kind === "preset") {
-    return COLABONE_FASHION_POSE_PRESET_BY_ID.get(shot.preset_id)?.view || "front";
+    return (
+      COLABONE_FASHION_POSE_PRESET_BY_ID.get(shot.preset_id)?.view || "front"
+    );
   }
   return shot.view || "auto";
 }
@@ -1261,7 +1395,9 @@ async function openPose3dWorkbench(opts?: {
 }) {
   if (props.disabled || props.pose3dSaving || pose3dModalLoading.value) return;
   const targetIdx =
-    opts && "editingIdx" in opts ? opts.editingIdx ?? null : editingShotIndex.value;
+    opts && "editingIdx" in opts
+      ? (opts.editingIdx ?? null)
+      : editingShotIndex.value;
   let openTargetSig: string | null = null;
   let openTargetSlotKey: string | null = null;
   let nextInitialState: ColabOnePose3DState;
@@ -1356,7 +1492,9 @@ async function openPose3dWorkbench(opts?: {
     ) {
       resolvedIdx = targetIdx;
     } else if (openTargetSig !== null) {
-      const bySig = props.shots.findIndex((s) => JSON.stringify(s) === openTargetSig);
+      const bySig = props.shots.findIndex(
+        (s) => JSON.stringify(s) === openTargetSig,
+      );
       if (bySig >= 0) resolvedIdx = bySig;
     }
     if (resolvedIdx === null && openTargetSlotKey) {
@@ -1822,7 +1960,11 @@ function applyTextChip(chip: string) {
         @click="activeTab = 'library'"
       >
         <PhUsersThree :size="14" weight="duotone" aria-hidden="true" />
-        <span>{{ t("comfy.fashionPoseTabLibrary", { count: COLABONE_FASHION_POSE_PRESETS.length }) }}</span>
+        <span>{{
+          t("comfy.fashionPoseTabLibrary", {
+            count: COLABONE_FASHION_POSE_PRESETS.length,
+          })
+        }}</span>
       </button>
       <button
         type="button"
@@ -2396,18 +2538,69 @@ function applyTextChip(chip: string) {
         </div>
       </div>
 
-      <div class="co-pose-chips-row">
-        <span class="co-pose-chips-label">{{ t("comfy.fashionPoseChipsLabel") }}</span>
-        <button
-          v-for="(chip, ci) in textInspirationChips"
-          :key="ci"
-          type="button"
-          class="co-pose-chip-btn"
-          :disabled="disabled"
-          @click="applyTextChip(chip)"
-        >
-          {{ chip }}
-        </button>
+      <div class="co-pose-chips-shell">
+        <div class="co-pose-chips-toolbar">
+          <span class="co-pose-chips-label">{{
+            t("comfy.fashionPoseChipsLabel")
+          }}</span>
+          <div class="co-pose-chips-cats">
+            <button
+              v-for="cat in poseChipCategoryOptions"
+              :key="cat.id"
+              type="button"
+              class="co-pose-chip-cat-btn"
+              :class="{ 'is-active': poseChipCategory === cat.id }"
+              :disabled="disabled"
+              @click="selectPoseChipCategory(cat.id)"
+            >
+              {{ t(cat.labelKey) }}
+            </button>
+          </div>
+          <div class="co-pose-chips-actions">
+            <button
+              type="button"
+              class="co-pose-chip-tool-btn"
+              :disabled="disabled"
+              data-testid="fashion-pose-shuffle-chips-btn"
+              @click="shuffleOfflinePoseChips"
+            >
+              <PhShuffle :size="12" aria-hidden="true" />
+              <span>{{ t("comfy.fashionPromptShuffleBtn") }}</span>
+            </button>
+            <button
+              type="button"
+              v-if="allowAiPrompts"
+              class="co-pose-chip-tool-btn is-ai"
+              :disabled="disabled || aiPoseChipsLoading"
+              data-testid="fashion-pose-ai-chips-btn"
+              @click="refreshAIPoseChips"
+            >
+              <PhSpinnerGap
+                v-if="aiPoseChipsLoading"
+                :size="12"
+                class="co-spin"
+                aria-hidden="true"
+              />
+              <PhSparkle v-else :size="12" weight="fill" aria-hidden="true" />
+              <span>{{ t("comfy.fashionPromptAiRefreshBtn") }}</span>
+            </button>
+          </div>
+        </div>
+        <p v-if="aiPoseChipsError" class="co-pose-chips-error">
+          {{ aiPoseChipsError }}
+        </p>
+        <div class="co-pose-chips-row">
+          <button
+            v-for="(chip, ci) in textInspirationChips"
+            :key="ci"
+            type="button"
+            class="co-pose-chip-btn"
+            :disabled="disabled"
+            @click="applyTextChip(chip)"
+          >
+            {{ chip }}
+          </button>
+        </div>
       </div>
 
       <div v-if="textShotEntries.length > 0" class="co-pose-text-list">
@@ -2539,7 +2732,11 @@ function applyTextChip(chip: string) {
               class="co-pose-preview-thumb-img"
             />
             <span class="co-pose-preview-thumb-num">
-              #{{ String(entry.shotIdx >= 0 ? entry.shotIdx + 1 : tIdx + 1).padStart(2, "0") }}
+              #{{
+                String(
+                  entry.shotIdx >= 0 ? entry.shotIdx + 1 : tIdx + 1,
+                ).padStart(2, "0")
+              }}
             </span>
           </button>
         </div>
@@ -3595,6 +3792,70 @@ function applyTextChip(chip: string) {
 .co-pose-text-submit:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.co-pose-chips-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.co-pose-chips-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-pose-chips-cats,
+.co-pose-chips-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.co-pose-chip-cat-btn {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  border: 1px solid var(--co-border);
+  background: transparent;
+  color: var(--co-muted);
+  cursor: pointer;
+}
+
+.co-pose-chip-cat-btn.is-active {
+  border-color: var(--co-accent);
+  background: var(--co-selected, rgba(22, 119, 255, 0.1));
+  color: var(--co-accent);
+  font-weight: 600;
+}
+
+.co-pose-chip-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  color: var(--co-text);
+  cursor: pointer;
+}
+
+.co-pose-chip-tool-btn.is-ai {
+  border-color: var(--co-accent);
+  color: var(--co-accent);
+}
+
+.co-pose-chips-error {
+  margin: 0;
+  font-size: 11.5px;
+  color: #ef4444;
 }
 
 .co-pose-chips-row {

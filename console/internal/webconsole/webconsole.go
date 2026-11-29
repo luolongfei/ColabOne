@@ -329,12 +329,15 @@ var (
 		"settings.assign_proxy": "为保护本机凭据安全，网页控制台禁止读取明文密钥或代理配置",
 		"notifications.secret":  "为保护本机凭据安全，网页控制台禁止读取明文密钥或代理配置",
 		"auth.colab.auto":       "网页控制台不支持本机回环自动登录，请使用手动授权登录",
+		"ai.providers.save":     "为保护本机密钥与网络安全，请在本机桌面端修改外部 AI 服务商配置",
+		"ai.providers.clear":    "为保护本机密钥与网络安全，请在本机桌面端清除外部 AI 服务商配置",
 	}
 
 	errWebAssignProxyTestSavedOnly     = "为防止探测本机内网，网页控制台仅允许测试已保存的分配代理，请先保存后再测"
 	errWebSettingsSaveSecretRestricted = "为保护本机网络安全，请在本机桌面端修改分配代理地址或 Hugging Face 密钥"
 	errWebNotificationTestSavedOnly    = "为保护本机网络安全，网页控制台仅允许测试已保存的通知渠道"
 	errWebNotificationSaveRestricted   = "为保护本机网络安全，请在本机桌面端修改通知服务地址、代理或凭据配置"
+	errWebAIProviderTestSavedOnly      = "为防止探测本机内网，网页控制台仅允许测试本机已保存的外部 AI 服务商配置"
 
 	allowedWebNotificationTestChannels = map[string]bool{
 		"system":   true,
@@ -348,6 +351,9 @@ var (
 		"comfyui.draft.media.save":         true,
 		"comfyui.live.avatars.clip.upload": true,
 		"comfyui.live.driving.upload":      true,
+		"fashion.models.save":              true,
+		"fashion.model.generate_views":     true,
+		"fashion.tryon.run_api":            true,
 	}
 
 	allowedOutputMIME = map[string]string{
@@ -395,19 +401,19 @@ func NewColabOneWebConsole(opts ColabOneWebConsoleOptions) *ColabOneWebConsole {
 		opts.Now = time.Now
 	}
 	w := &ColabOneWebConsole{
-		opts:                    opts,
-		cfg:                     defaultWebConsoleConfig(),
-		sessions:                make(map[[32]byte]colabOneWebSession),
-		tickets:                 make(map[[32]byte]colabOneWebTicket),
-		loginFailures:           make(map[string][]time.Time),
-		workflowShares:          make(map[string]colabOneWorkflowShareRecord),
-		shareSessions:           make(map[[32]byte]colabOneWorkflowShareSession),
-		shareOutputOwners:       make(map[string]colabOneShareOutputOwner),
-		shareTasks:              make(map[string]colabOneShareTrackedTask),
-		shareInputs:             make(map[string]colabOneShareInputOwner),
-		sharePreviewOwners:      make(map[string]map[string]time.Time),
-		shareKeyFailures:        make(map[string][]time.Time),
-		shareUploadSem:          make(chan struct{}, maxWorkflowShareConcurrentUploads),
+		opts:                        opts,
+		cfg:                         defaultWebConsoleConfig(),
+		sessions:                    make(map[[32]byte]colabOneWebSession),
+		tickets:                     make(map[[32]byte]colabOneWebTicket),
+		loginFailures:               make(map[string][]time.Time),
+		workflowShares:              make(map[string]colabOneWorkflowShareRecord),
+		shareSessions:               make(map[[32]byte]colabOneWorkflowShareSession),
+		shareOutputOwners:           make(map[string]colabOneShareOutputOwner),
+		shareTasks:                  make(map[string]colabOneShareTrackedTask),
+		shareInputs:                 make(map[string]colabOneShareInputOwner),
+		sharePreviewOwners:          make(map[string]map[string]time.Time),
+		shareKeyFailures:            make(map[string][]time.Time),
+		shareUploadSem:              make(chan struct{}, maxWorkflowShareConcurrentUploads),
 		outputShares:                make(map[string]colabOneOutputShareRecord),
 		outputShareSessions:         make(map[[32]byte]colabOneOutputShareSession),
 		outputSharePasswords:        make(map[string]string),
@@ -2925,6 +2931,28 @@ func (w *ColabOneWebConsole) handleCommand(rw http.ResponseWriter, r *http.Reque
 		// Always reconstruct a clean channel-only payload in Web Console mode so
 		// the controller tests strictly the saved notification channel settings.
 		req.Payload = map[string]any{"channel": ch}
+	}
+
+	if action == "ai.providers.test" {
+		rawPid, hasPid := req.Payload["provider_id"]
+		pidStr, isStr := rawPid.(string)
+		pid := strings.ToLower(strings.TrimSpace(pidStr))
+		if !hasPid || !isStr || (pid != "openai" && pid != "volcengine") {
+			writeJSONError(rw, http.StatusForbidden, errWebAIProviderTestSavedOnly)
+			return
+		}
+		for k, val := range req.Payload {
+			if k == "provider_id" || val == nil {
+				continue
+			}
+			s, ok := val.(string)
+			if !ok || strings.TrimSpace(s) != "" {
+				writeJSONError(rw, http.StatusForbidden, errWebAIProviderTestSavedOnly)
+				return
+			}
+		}
+		// Strictly test the host vault-saved provider profile in Web Console mode.
+		req.Payload = map[string]any{"provider_id": pid}
 	}
 
 	if action == "comfyui.run" {

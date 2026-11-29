@@ -47,6 +47,7 @@ export interface TaskStatus {
   finished_at?: number | null;
   elapsed_seconds?: number | null;
   guest_share?: boolean;
+  local_api?: boolean;
   logs?: {
     seq: number;
     time: number;
@@ -165,10 +166,7 @@ export interface ColabOneVoicePreviewMeta {
 export interface ColabOneComfyPipelineSpec {
   kind: "comfy_standard" | "digital_human" | "fashion_tryon";
   video_backend?:
-    | "infinitetalk"
-    | "longcat_avatar"
-    | "longcat_avatar_native"
-    | "custom";
+    "infinitetalk" | "longcat_avatar" | "longcat_avatar_native" | "custom";
   default_tts_engine?: string;
   supported_tts_engines?: string[];
   max_segment_seconds?: number;
@@ -282,7 +280,7 @@ export interface WorkflowOutput {
   gpu_name?: string;
   cu_estimated?: boolean;
   prompt_id?: string;
-  storage?: "runtime" | "drive";
+  storage?: "runtime" | "drive" | "local_api";
   drive_synced?: boolean;
   drive_exported?: boolean;
   drive_path?: string;
@@ -455,11 +453,7 @@ export type ColabOneLiveLlmMode = "local_gguf" | "external_api";
 export type ColabOneLiveDirectorMode = "dialogue" | "director";
 export type ColabOneLiveMicMode = "vad" | "ptt";
 export type ColabOneLiveDirectorState =
-  | "IDLE"
-  | "LISTENING"
-  | "THINKING"
-  | "SPEAKING"
-  | "PERFORMING";
+  "IDLE" | "LISTENING" | "THINKING" | "SPEAKING" | "PERFORMING";
 
 export interface ColabOneLiveVramBudget {
   asr_vad_mib?: number;
@@ -607,10 +601,7 @@ export interface ColabOneLiveStudioStatus {
 }
 
 export type ColabOneLiveCameraMode =
-  | "off"
-  | "vision"
-  | "motion"
-  | "vision_motion";
+  "off" | "vision" | "motion" | "vision_motion";
 
 export interface ColabOneLiveCompanionStatus {
   connected: boolean;
@@ -710,10 +701,7 @@ export interface AccountInstance {
   resources?: SystemResources;
 }
 export type MonitorSource =
-  | "none"
-  | "local"
-  | "remote_colabone"
-  | "remote_readonly";
+  "none" | "local" | "remote_colabone" | "remote_readonly";
 export interface MonitorOption {
   id: string;
   managed: boolean;
@@ -888,6 +876,59 @@ export interface ColabOneWorkflowShareSnapshotMeta {
   queue_running_other?: boolean;
   host_auto_release_armed?: boolean;
 }
+export interface ColabOneAIProviderSummary {
+  provider_id: "openai" | "volcengine" | string;
+  configured: boolean;
+  prompt_ready?: boolean;
+  image_ready?: boolean;
+  base_url: string;
+  text_model: string;
+  image_model: string;
+  has_api_key: boolean;
+  masked_api_key: string;
+}
+
+export interface ColabOneAIProvidersState {
+  openai: ColabOneAIProviderSummary;
+  volcengine: ColabOneAIProviderSummary;
+}
+
+export interface ColabOneFashionModelView {
+  role: string;
+  filename: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  created_at: number;
+  drive_file_id?: string;
+}
+
+export interface ColabOneFashionModelRecord {
+  id: string;
+  name: string;
+  audience: string;
+  style?: string;
+  engine: string;
+  prompt_zh?: string;
+  prompt_en?: string;
+  notes?: string;
+  views: ColabOneFashionModelView[];
+  created_at: number;
+  updated_at: number;
+  drive_synced?: boolean;
+  drive_folder_id?: string;
+}
+
+export interface ColabOneFashionModelImageItem {
+  id?: string;
+  role: string;
+  filename: string;
+  mime: string;
+  data_url: string;
+  seed?: number;
+  revised_prompt?: string;
+}
+
 export interface ColabOneSnapshot {
   active_endpoint?: string;
   share?: ColabOneWorkflowShareSnapshotMeta;
@@ -922,6 +963,7 @@ export interface ColabOneSnapshot {
   live_driving_motions?: ColabOneLiveDrivingMotionSpec[];
   live_catalog?: Record<string, unknown>;
   live_external_llm?: ColabOneLiveExternalLLMState;
+  ai_providers?: ColabOneAIProvidersState;
   account: {
     logged_in: boolean;
     balance?: number;
@@ -1133,10 +1175,7 @@ export function colabOneModelApiId(
 export function colabOneModelQuantTag(
   model?: Pick<ModelSpec, "description" | "files"> | null,
 ): string {
-  const candidates = [
-    model?.description || "",
-    model?.files?.[0]?.path || "",
-  ];
+  const candidates = [model?.description || "", model?.files?.[0]?.path || ""];
   for (const raw of candidates) {
     if (!raw) continue;
     const text = raw.replace(/(?:[-_]\d{5}-of-\d{5})?\.gguf$/i, "");

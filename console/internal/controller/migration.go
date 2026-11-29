@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/luolongfei/ColabOne/console/internal/aiprovider"
 	"github.com/luolongfei/ColabOne/console/internal/live"
 	"github.com/luolongfei/ColabOne/console/internal/migration"
 	"github.com/luolongfei/ColabOne/console/internal/notifier"
@@ -176,6 +177,11 @@ func (c *ColabOneController) exportMigrationCredentials() *migration.ColabOneMig
 			out.LiveExternalLLM = deepCopyMap(m)
 		}
 	}
+	if v, ok := c.vault.Get(colabOneVaultAIProvidersKey); ok {
+		if m := asMap(v); len(m) > 0 {
+			out.AIProviders = deepCopyMap(m)
+		}
+	}
 	if v, ok := c.vault.Get(colabOneVaultNotificationSecretsKey); ok {
 		if m := asMap(v); len(m) > 0 {
 			out.Notifications = deepCopyMap(m)
@@ -315,6 +321,7 @@ type preparedMigrationCredentials struct {
 	publicAPI       map[string]any
 	comfyCanvas     map[string]any
 	liveExternalLLM map[string]any
+	aiProviders     map[string]any
 	notifications   map[string]any
 }
 
@@ -378,13 +385,13 @@ func (c *ColabOneController) ApplyMigrationPayload(
 	// ---- Phase 1: Complete in-memory validation before touching vault or disk ----
 
 	var (
-		prepAccount     *preparedMigrationAccount
-		prepCreds       *preparedMigrationCredentials
-		prepSettings    map[string]any
-		prepLibWF       *preparedMigrationLibraryWorkflows
-		prepCUUsageRaw  map[string]any
-		prepDrafts      map[string]*ColabOneWorkflowDraft
-		warnings        []string
+		prepAccount    *preparedMigrationAccount
+		prepCreds      *preparedMigrationCredentials
+		prepSettings   map[string]any
+		prepLibWF      *preparedMigrationLibraryWorkflows
+		prepCUUsageRaw map[string]any
+		prepDrafts     map[string]*ColabOneWorkflowDraft
+		warnings       []string
 	)
 
 	if applySet[migration.ModuleAccount] {
@@ -470,7 +477,7 @@ func (c *ColabOneController) ApplyMigrationPayload(
 		vaultKeysToTouch = append(vaultKeysToTouch, "colab", "google_profile", "cloud_project")
 	}
 	if prepCreds != nil {
-		vaultKeysToTouch = append(vaultKeysToTouch, "hf", "assign_proxy", "public_api", "comfyui_canvas", colabOneVaultLiveExternalLLMKey, colabOneVaultNotificationSecretsKey)
+		vaultKeysToTouch = append(vaultKeysToTouch, "hf", "assign_proxy", "public_api", "comfyui_canvas", colabOneVaultLiveExternalLLMKey, colabOneVaultAIProvidersKey, colabOneVaultNotificationSecretsKey)
 	}
 	vaultBackups := make(map[string]vaultBackupEntry, len(vaultKeysToTouch))
 	if c.vault != nil {
@@ -540,6 +547,10 @@ func (c *ColabOneController) ApplyMigrationPayload(
 			rollbackVault()
 			return nil, fmt.Errorf("写入实时演播外部 LLM 配置失败：%w", err)
 		}
+		if err := applyVaultKey(colabOneVaultAIProvidersKey, prepCreds.aiProviders, len(prepCreds.aiProviders) > 0); err != nil {
+			rollbackVault()
+			return nil, fmt.Errorf("写入外部 AI 服务商配置失败：%w", err)
+		}
 		if err := applyVaultKey(colabOneVaultNotificationSecretsKey, prepCreds.notifications, len(prepCreds.notifications) > 0); err != nil {
 			rollbackVault()
 			return nil, fmt.Errorf("写入通知推送凭据失败：%w", err)
@@ -553,13 +564,13 @@ func (c *ColabOneController) ApplyMigrationPayload(
 	c.persistMu.Lock()
 
 	var (
-		prevSettings    map[string]any
-		wroteSettings   bool
-		prevLib         *preparedMigrationLibraryWorkflows
-		wroteLibrary    bool
-		wroteWorkflows  bool
-		prevDrafts      map[string]*ColabOneWorkflowDraft
-		wroteDrafts     bool
+		prevSettings   map[string]any
+		wroteSettings  bool
+		prevLib        *preparedMigrationLibraryWorkflows
+		wroteLibrary   bool
+		wroteWorkflows bool
+		prevDrafts     map[string]*ColabOneWorkflowDraft
+		wroteDrafts    bool
 	)
 
 	rollbackControllerFilesLocked := func() {
@@ -748,7 +759,10 @@ func (c *ColabOneController) ApplyMigrationPayload(
 	}
 
 	if prepCreds != nil {
-		c.Update(map[string]any{"live_external_llm": c.liveExternalLLMSummary()})
+		c.Update(map[string]any{
+			"live_external_llm": c.liveExternalLLMSummary(),
+			"ai_providers":      c.aiProvidersSummary(),
+		})
 	}
 
 	if prepSettings != nil {
@@ -1168,6 +1182,35 @@ func (c *ColabOneController) validateMigrationCredentials(src *migration.ColabOn
 				"base_url": asString(validated["base_url"]),
 				"model":    asString(validated["model"]),
 				"api_key":  asString(validated["api_key"]),
+			}
+		}
+	}
+	if len(src.AIProviders) > 0 {
+		prep.aiProviders = make(map[string]any, len(src.AIProviders))
+		if err := migration.ValidateColabOneMigrationAIProviders(src.AIProviders); err != nil {
+			return nil, errors.New("迁移文件中的外部 AI 服务商配置格式无效")
+		}
+		for providerID, raw := range src.AIProviders {
+			entry := asMap(raw)
+			profile, err := aiprovider.ValidateColabOneProviderProfile(aiprovider.ColabOneAIProviderProfile{
+				ProviderID: providerID,
+				BaseURL:    asString(entry["base_url"]),
+				APIKey:     asString(entry["api_key"]),
+				TextModel:  asString(entry["text_model"]),
+				ImageModel: asString(entry["image_model"]),
+			})
+			if err != nil {
+				return nil, fmt.Errorf("迁移文件中的外部 AI 服务商配置无效：%w", err)
+			}
+			if profile.APIKey == "" && !live.IsColabOneLoopbackURL(profile.BaseURL) {
+				return nil, errors.New("迁移文件中的外部 AI 服务商缺少 API Key")
+			}
+			prep.aiProviders[providerID] = map[string]any{
+				"provider_id": profile.ProviderID,
+				"base_url":    profile.BaseURL,
+				"api_key":     profile.APIKey,
+				"text_model":  profile.TextModel,
+				"image_model": profile.ImageModel,
 			}
 		}
 	}

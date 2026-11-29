@@ -1469,6 +1469,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if !reHex32ID.MatchString(identity) {
 			return nil, errors.New("产物编号不合法")
 		}
+		if c.hasLocalAPIOutput(identity) {
+			return c.handleLocalAPIOutputCommand(ctx, action, identity, payload)
+		}
 		if action == "comfyui.output.export_drive" {
 			if len(c.vaultSessions()) == 0 {
 				return nil, errors.New("请先启动远端 GPU 实例")
@@ -1856,6 +1859,45 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 
 	case "comfyui.live.driving.delete":
 		return c.handleLiveDrivingDelete(ctx, payload)
+
+	case "ai.providers.get":
+		return c.handleAIProvidersGet()
+
+	case "ai.providers.save":
+		return c.handleAIProvidersSave(payload)
+
+	case "ai.providers.clear":
+		return c.handleAIProvidersClear(payload)
+
+	case "ai.providers.test":
+		return c.handleAIProvidersTest(ctx, payload)
+
+	case "ai.prompts.generate":
+		return c.handleAIPromptsGenerate(ctx, payload)
+
+	case "fashion.models.list":
+		return c.handleFashionModelsList()
+
+	case "fashion.models.save":
+		return c.handleFashionModelsSave(ctx, payload)
+
+	case "fashion.models.delete":
+		return c.handleFashionModelsDelete(ctx, payload)
+
+	case "fashion.models.asset":
+		return c.handleFashionModelsAsset(payload)
+
+	case "fashion.models.drive.sync":
+		return c.handleFashionModelsDriveSync(ctx)
+
+	case "fashion.model.generate_hero":
+		return c.handleFashionModelGenerateHero(ctx, payload)
+
+	case "fashion.model.generate_views":
+		return c.handleFashionModelGenerateViews(ctx, payload)
+
+	case "fashion.tryon.run_api":
+		return c.handleFashionTryonRunAPI(ctx, payload)
 
 	case "runtime.upgrade":
 		forceUpgrade := asBool(payload["force"])
@@ -2395,6 +2437,10 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		tid := asString(payload["id"])
 		if !reHex32ID.MatchString(tid) {
 			return nil, errors.New("任务 ID 不合法")
+		}
+		if res, ok := c.cancelLocalTask(tid); ok {
+			c.log("已取消本地官方 API 任务", "AI 换装", "info")
+			return res, nil
 		}
 		c.log("请求取消当前远端任务", "远端", "info")
 		res, err := c.remote(ctx, "DELETE", "tasks/"+tid, nil, "", 0)

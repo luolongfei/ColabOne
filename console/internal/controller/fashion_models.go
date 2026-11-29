@@ -1,0 +1,1335 @@
+package controller
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
+	"math"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	_ "golang.org/x/image/webp"
+
+	"github.com/luolongfei/ColabOne/console/internal/aiprovider"
+)
+
+const (
+	colabOneFashionModelsDirName       = "fashion-models"
+	colabOneFashionModelsIndexName     = "index.json"
+	colabOneFashionModelsDriveFolder   = "fashion-models"
+	colabOneFashionModelGenCapability  = "comfyui_fashion_model_gen"
+	colabOneFashionModelGenUpgradeHint = "当前远端服务版本暂不支持开源 AI 模特生成引擎（Qwen-Image-2.1 / FLUX.2），请先点击顶部「立即热更新」升级远端服务后再试"
+	colabOneFashionModelsMaxCount      = 120
+	colabOneFashionModelMaxImageBytes  = 24 * 1024 * 1024
+)
+
+var (
+	reFashionModelID  = regexp.MustCompile(`^[a-z0-9_-]{4,64}$`)
+	validFashionRoles = map[string]bool{"front": true, "side": true, "back": true, "closeup": true, "full_body": true, "auto": true}
+)
+
+// ColabOneFashionModelView stores a single angle image belonging to a saved AI model.
+type ColabOneFashionModelView struct {
+	Role        string  `json:"role"`
+	Filename    string  `json:"filename"`
+	MIME        string  `json:"mime"`
+	Size        int64   `json:"size"`
+	SHA256      string  `json:"sha256"`
+	CreatedAt   float64 `json:"created_at"`
+	DriveFileID string  `json:"drive_file_id,omitempty"`
+}
+
+// ColabOneFashionModelRecord represents a reusable multi-view AI model persona saved
+// locally under <configDir>/fashion-models/ and optionally synced with Google Drive.
+type ColabOneFashionModelRecord struct {
+	ID              string                     `json:"id"`
+	Name            string                     `json:"name"`
+	Audience        string                     `json:"audience"`
+	Style           string                     `json:"style,omitempty"`
+	Engine          string                     `json:"engine"`
+	PromptZh        string                     `json:"prompt_zh,omitempty"`
+	PromptEn        string                     `json:"prompt_en,omitempty"`
+	Notes           string                     `json:"notes,omitempty"`
+	Views           []ColabOneFashionModelView `json:"views"`
+	CreatedAt       float64                    `json:"created_at"`
+	UpdatedAt       float64                    `json:"updated_at"`
+	DriveSynced     bool                       `json:"drive_synced,omitempty"`
+	DriveFolderID   string                     `json:"drive_folder_id,omitempty"`
+	DriveAccountKey string                     `json:"drive_account_key,omitempty"`
+}
+
+type colabOneFashionModelsIndex struct {
+	Version int                                    `json:"version"`
+	Models  map[string]*ColabOneFashionModelRecord `json:"models"`
+	Deleted map[string]float64                     `json:"deleted,omitempty"`
+}
+
+func (c *ColabOneController) fashionModelsDir() string {
+	if strings.TrimSpace(c.directory) == "" {
+		return ""
+	}
+	return filepath.Join(c.directory, colabOneFashionModelsDirName)
+}
+
+func (c *ColabOneController) fashionModelsIndexPath() string {
+	dir := c.fashionModelsDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, colabOneFashionModelsIndexName)
+}
+
+func (c *ColabOneController) loadFashionModels() {
+	path := c.fashionModelsIndexPath()
+	c.fashionModelsMu.Lock()
+	defer c.fashionModelsMu.Unlock()
+	c.fashionModelsIndex = &colabOneFashionModelsIndex{
+		Version: 1,
+		Models:  make(map[string]*ColabOneFashionModelRecord),
+	}
+	if path == "" {
+		return
+	}
+	raw, _, err := readRegularFileBounded(path, 16*1024*1024)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var parsed colabOneFashionModelsIndex
+	if json.Unmarshal(raw, &parsed) != nil || parsed.Models == nil {
+		return
+	}
+	c.fashionModelsIndex.Deleted = make(map[string]float64)
+	for id, deletedAt := range parsed.Deleted {
+		if reFashionModelID.MatchString(id) && deletedAt > 0 {
+			c.fashionModelsIndex.Deleted[id] = deletedAt
+		}
+	}
+	dir := c.fashionModelsDir()
+	for id, rec := range parsed.Models {
+		cleanID := strings.ToLower(strings.TrimSpace(id))
+		if c.fashionModelsIndex.Deleted[cleanID] > 0 || !reFashionModelID.MatchString(cleanID) || rec == nil || len(rec.Views) > 6 || len(c.fashionModelsIndex.Models) >= colabOneFashionModelsMaxCount {
+			continue
+		}
+		if _, err := c.safeFashionModelDir(cleanID); err != nil || validateFashionModelMetadata(rec) != nil {
+			continue
+		}
+		validViews := make([]ColabOneFashionModelView, 0, len(rec.Views))
+		for _, v := range rec.Views {
+			fname := strings.TrimSpace(v.Filename)
+			if !validFashionViewFilename(fname) || !validFashionRoles[v.Role] {
+				continue
+			}
+			fpath := filepath.Join(dir, cleanID, fname)
+			info, stErr := os.Lstat(fpath)
+			if stErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				continue
+			}
+			v.Filename = fname
+			validViews = append(validViews, v)
+		}
+		if len(validViews) == 0 {
+			continue
+		}
+		rec.ID = cleanID
+		rec.Views = validViews
+		c.fashionModelsIndex.Models[cleanID] = rec
+	}
+}
+
+func (c *ColabOneController) persistFashionModelsLocked() error {
+	path := c.fashionModelsIndexPath()
+	if path == "" || c.fashionModelsIndex == nil {
+		return nil
+	}
+	return AtomicJSON(path, c.fashionModelsIndex)
+}
+
+func cloneFashionModelRecord(src *ColabOneFashionModelRecord) *ColabOneFashionModelRecord {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.Views = append([]ColabOneFashionModelView(nil), src.Views...)
+	return &cp
+}
+
+func (r *ColabOneFashionModelRecord) toMap() map[string]any {
+	if r == nil {
+		return nil
+	}
+	views := make([]map[string]any, 0, len(r.Views))
+	for _, v := range r.Views {
+		vm := map[string]any{
+			"role":       v.Role,
+			"filename":   v.Filename,
+			"mime":       v.MIME,
+			"size":       v.Size,
+			"sha256":     v.SHA256,
+			"created_at": v.CreatedAt,
+		}
+		if v.DriveFileID != "" {
+			vm["drive_file_id"] = v.DriveFileID
+		}
+		views = append(views, vm)
+	}
+	m := map[string]any{
+		"id":           r.ID,
+		"name":         r.Name,
+		"audience":     r.Audience,
+		"style":        r.Style,
+		"engine":       r.Engine,
+		"prompt_zh":    r.PromptZh,
+		"prompt_en":    r.PromptEn,
+		"notes":        r.Notes,
+		"views":        views,
+		"created_at":   r.CreatedAt,
+		"updated_at":   r.UpdatedAt,
+		"drive_synced": r.DriveSynced,
+	}
+	if r.DriveFolderID != "" {
+		m["drive_folder_id"] = r.DriveFolderID
+	}
+	return m
+}
+
+func decodeBase64ImageInput(raw string) ([]byte, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, "", errors.New("图像内容为空")
+	}
+	b64Part := trimmed
+	if strings.HasPrefix(trimmed, "data:") {
+		comma := strings.IndexByte(trimmed, ',')
+		if comma <= 5 || !strings.HasSuffix(strings.ToLower(trimmed[5:comma]), ";base64") {
+			return nil, "", errors.New("Data URL 格式不合法")
+		}
+		b64Part = strings.TrimSpace(trimmed[comma+1:])
+	}
+	if len(b64Part) > base64.StdEncoding.EncodedLen(colabOneFashionModelMaxImageBytes) {
+		return nil, "", errors.New("单张图像大小超过 24 MB 上限")
+	}
+	data, err := base64.StdEncoding.DecodeString(b64Part)
+	if err != nil {
+		data, err = base64.RawStdEncoding.DecodeString(b64Part)
+		if err != nil {
+			return nil, "", fmt.Errorf("解码图像 Base64 失败：%w", err)
+		}
+	}
+	mimeType, err := validateFashionImageBytes(data)
+	if err != nil {
+		return nil, "", err
+	}
+	return data, mimeType, nil
+}
+
+func validateFashionImageBytes(data []byte) (string, error) {
+	if len(data) == 0 || len(data) > colabOneFashionModelMaxImageBytes {
+		return "", errors.New("图像为空或超过 24 MB 上限")
+	}
+	mimeType := detectImageBytesMIME(data)
+	if mimeType == "" {
+		return "", errors.New("仅支持有效的 PNG、JPEG 或 WebP 图像")
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > 16384 || cfg.Height > 16384 || int64(cfg.Width)*int64(cfg.Height) > 64*1024*1024 {
+		return "", errors.New("图像格式损坏或分辨率超过限制")
+	}
+	return mimeType, nil
+}
+
+func validFashionViewFilename(name string) bool {
+	return name != "" && name != "." && name != ".." && len(name) <= 255 &&
+		!strings.ContainsAny(name, "/:") && !strings.ContainsRune(name, 92) &&
+		!strings.ContainsRune(name, 0) && filepath.Base(name) == name
+}
+
+// Only real directories may contain library assets. Check each app-controlled
+// ancestor as well as the model directory so a symlink cannot escape the library.
+func (c *ColabOneController) safeFashionModelDir(id string) (string, error) {
+	dir := c.fashionModelsDir()
+	if dir == "" || !reFashionModelID.MatchString(id) ||
+		!isSafeCacheDir(c.directory) || !isSafeCacheDir(dir) {
+		return "", errors.New("本地模特目录状态异常")
+	}
+	modelDir := filepath.Join(dir, id)
+	if !isSafeCacheDir(modelDir) {
+		return "", errors.New("本地模特目录状态异常，已拒绝访问")
+	}
+	return modelDir, nil
+}
+
+func detectImageBytesMIME(data []byte) string {
+	if len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		return "image/png"
+	}
+	if len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
+		return "image/jpeg"
+	}
+	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		return "image/webp"
+	}
+	return ""
+}
+
+func extFromImageMIME(mimeType string) string {
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "image/jpeg", "image/jpg":
+		return "jpg"
+	case "image/webp":
+		return "webp"
+	default:
+		return "png"
+	}
+}
+
+func normalizeFashionRole(raw string) string {
+	r := strings.ToLower(strings.TrimSpace(raw))
+	if validFashionRoles[r] {
+		return r
+	}
+	return "front"
+}
+
+func (c *ColabOneController) readFashionModelViewBytes(modelID, roleOrFilename string) ([]byte, *ColabOneFashionModelView, error) {
+	cleanID := strings.ToLower(strings.TrimSpace(modelID))
+	modelDir, err := c.safeFashionModelDir(cleanID)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Hold the index lock through the bounded read so committed replacements or
+	// deletions cannot remove the selected immutable asset before it is read.
+	c.fashionModelsMu.Lock()
+	defer c.fashionModelsMu.Unlock()
+	var rec *ColabOneFashionModelRecord
+	if c.fashionModelsIndex != nil {
+		rec = c.fashionModelsIndex.Models[cleanID]
+	}
+	if rec == nil || len(rec.Views) == 0 {
+		return nil, nil, errors.New("未找到该模特记录")
+	}
+	target := strings.TrimSpace(roleOrFilename)
+	for _, view := range rec.Views {
+		if target != "" && !strings.EqualFold(view.Role, target) && !strings.EqualFold(view.Filename, target) {
+			continue
+		}
+		if !validFashionViewFilename(view.Filename) {
+			return nil, nil, errors.New("本地模特图像文件名不合法")
+		}
+		data, _, readErr := readRegularFileBounded(filepath.Join(modelDir, view.Filename), colabOneFashionModelMaxImageBytes)
+		if readErr != nil || len(data) == 0 {
+			return nil, nil, errors.New("读取本地模特图像失败")
+		}
+		mimeType, imageErr := validateFashionImageBytes(data)
+		sum := sha256.Sum256(data)
+		if imageErr != nil || (view.SHA256 != "" && !strings.EqualFold(view.SHA256, hex.EncodeToString(sum[:]))) {
+			return nil, nil, errors.New("本地模特图像损坏或校验失败")
+		}
+		view.MIME = mimeType
+		view.Size = int64(len(data))
+		return data, &view, nil
+	}
+	return nil, nil, errors.New("未找到指定的模特视角")
+}
+
+func (c *ColabOneController) resolveFashionImagePayload(item map[string]any) ([]byte, string, string, error) {
+	if item == nil {
+		return nil, "", "", errors.New("图像参数为空")
+	}
+	if dataURL := asTrimmedString(item["data_url"]); dataURL != "" {
+		data, mimeType, err := decodeBase64ImageInput(dataURL)
+		if err != nil {
+			return nil, "", "", err
+		}
+		fname := asTrimmedString(item["filename"])
+		if fname == "" {
+			fname = "image." + extFromImageMIME(mimeType)
+		}
+		return data, fname, mimeType, nil
+	}
+	if b64 := asTrimmedString(item["data"]); b64 != "" {
+		data, mimeType, err := decodeBase64ImageInput(b64)
+		if err != nil {
+			return nil, "", "", err
+		}
+		fname := asTrimmedString(item["filename"])
+		if fname == "" {
+			fname = "image." + extFromImageMIME(mimeType)
+		}
+		return data, fname, mimeType, nil
+	}
+	if mid := asTrimmedString(item["model_id"]); mid != "" {
+		role := asTrimmedString(item["role"])
+		if role == "" {
+			role = asTrimmedString(item["filename"])
+		}
+		data, view, err := c.readFashionModelViewBytes(mid, role)
+		if err != nil {
+			return nil, "", "", err
+		}
+		return data, view.Filename, view.MIME, nil
+	}
+	return nil, "", "", errors.New("缺少有效的图像内容或引用")
+}
+
+// ---------------------------------------------------------------------------
+// AI Model Library CRUD + Google Drive Backup/Sync
+// ---------------------------------------------------------------------------
+
+func (c *ColabOneController) handleFashionModelsList() (any, error) {
+	c.fashionModelsMu.Lock()
+	models := make([]*ColabOneFashionModelRecord, 0)
+	if c.fashionModelsIndex != nil {
+		for _, rec := range c.fashionModelsIndex.Models {
+			models = append(models, cloneFashionModelRecord(rec))
+		}
+	}
+	c.fashionModelsMu.Unlock()
+
+	sort.Slice(models, func(i, j int) bool {
+		if models[i].UpdatedAt != models[j].UpdatedAt {
+			return models[i].UpdatedAt > models[j].UpdatedAt
+		}
+		return models[i].ID < models[j].ID
+	})
+
+	outModels := make([]map[string]any, 0, len(models))
+	for _, rec := range models {
+		outModels = append(outModels, rec.toMap())
+	}
+	canDrive, _ := c.driveDirectReadReady()
+	return map[string]any{
+		"ok":             true,
+		"models":         outModels,
+		"can_drive_sync": canDrive,
+		"drive_folder":   colabOneDriveFolderName + "/" + colabOneFashionModelsDriveFolder,
+	}, nil
+}
+
+func (c *ColabOneController) lockFashionModelsMutation(ctx context.Context) (func(), error) {
+	c.fashionModelsMu.Lock()
+	if c.fashionModelsOpSem == nil {
+		c.fashionModelsOpSem = make(chan struct{}, 1)
+	}
+	sem := c.fashionModelsOpSem
+	c.fashionModelsMu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-sem
+			return nil, err
+		}
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// replaceFashionModelLocked rolls back the in-memory index if its durable commit
+// fails. Callers hold fashionModelsMu and serialize mutations with fashionModelsOpSem.
+func (c *ColabOneController) replaceFashionModelLocked(id string, rec *ColabOneFashionModelRecord) error {
+	if c.fashionModelsIndex == nil {
+		c.fashionModelsIndex = &colabOneFashionModelsIndex{Version: 1, Models: make(map[string]*ColabOneFashionModelRecord)}
+	}
+	previous := c.fashionModelsIndex.Models[id]
+	if c.fashionModelsIndex.Deleted == nil {
+		c.fashionModelsIndex.Deleted = make(map[string]float64)
+	}
+	previousDeleted, wasDeleted := c.fashionModelsIndex.Deleted[id]
+	if rec == nil {
+		delete(c.fashionModelsIndex.Models, id)
+		c.fashionModelsIndex.Deleted[id] = nowUnixFloat()
+	} else {
+		c.fashionModelsIndex.Models[id] = rec
+		delete(c.fashionModelsIndex.Deleted, id)
+	}
+	if err := c.persistFashionModelsLocked(); err != nil {
+		if wasDeleted {
+			c.fashionModelsIndex.Deleted[id] = previousDeleted
+		} else {
+			delete(c.fashionModelsIndex.Deleted, id)
+		}
+		if previous == nil {
+			delete(c.fashionModelsIndex.Models, id)
+		} else {
+			c.fashionModelsIndex.Models[id] = previous
+		}
+		return err
+	}
+	return nil
+}
+
+func validateFashionModelMetadata(rec *ColabOneFashionModelRecord) error {
+	fields := []struct {
+		name  string
+		value string
+		max   int
+	}{
+		{"名称", rec.Name, 80}, {"适用人群", rec.Audience, 64}, {"风格", rec.Style, 256},
+		{"引擎", rec.Engine, 64}, {"中文提示词", rec.PromptZh, 8000},
+		{"英文提示词", rec.PromptEn, 8000}, {"备注", rec.Notes, 4000},
+	}
+	for _, field := range fields {
+		if utf8.RuneCountInString(field.value) > field.max {
+			return fmt.Errorf("模特%s不能超过 %d 字符", field.name, field.max)
+		}
+	}
+	return nil
+}
+
+// commitFashionModel writes content-addressed assets first and commits the index
+// last. Old assets remain intact until the index is durable; failed saves only
+// remove newly created files, preserving the previous usable model.
+func (c *ColabOneController) commitFashionModel(ctx context.Context, rec *ColabOneFashionModelRecord, images map[string][]byte) error {
+	if err := validateFashionModelMetadata(rec); err != nil {
+		return err
+	}
+	c.fashionModelsMu.Lock()
+	defer c.fashionModelsMu.Unlock()
+	modelDir, err := c.safeFashionModelDir(rec.ID)
+	if err != nil {
+		return err
+	}
+	var previous *ColabOneFashionModelRecord
+	if c.fashionModelsIndex != nil {
+		previous = c.fashionModelsIndex.Models[rec.ID]
+		if previous == nil && len(c.fashionModelsIndex.Models) >= colabOneFashionModelsMaxCount {
+			return fmt.Errorf("本地模特库最多保存 %d 位模特，请先清理不常用的旧模特", colabOneFashionModelsMaxCount)
+		}
+	}
+	if err := os.MkdirAll(modelDir, 0o700); err != nil {
+		return err
+	}
+	if _, err := c.safeFashionModelDir(rec.ID); err != nil {
+		return err
+	}
+	created := []string{}
+	committed := false
+	defer func() {
+		if !committed {
+			for _, path := range created {
+				_ = os.Remove(path)
+			}
+			if previous == nil {
+				_ = os.Remove(modelDir)
+			}
+		}
+	}()
+	keep := make(map[string]bool, len(rec.Views))
+	for _, view := range rec.Views {
+		if !validFashionViewFilename(view.Filename) {
+			return errors.New("模特图像文件名不合法")
+		}
+		data, ok := images[view.Filename]
+		if !ok {
+			return errors.New("模特图像内容缺失")
+		}
+		dst := filepath.Join(modelDir, view.Filename)
+		if !isSafeCacheFileTarget(dst) {
+			return errors.New("本地模特图像路径不安全")
+		}
+		existing, exists, readErr := readRegularFileBounded(dst, colabOneFashionModelMaxImageBytes)
+		if readErr != nil {
+			return readErr
+		}
+		if exists {
+			if !bytes.Equal(existing, data) {
+				return errors.New("本地模特图像校验冲突")
+			}
+		} else {
+			tmp, err := os.CreateTemp(modelDir, ".model-*.tmp")
+			if err != nil {
+				return err
+			}
+			tmpName := tmp.Name()
+			if _, err = tmp.Write(data); err == nil {
+				err = tmp.Sync()
+			}
+			closeErr := tmp.Close()
+			if err == nil {
+				err = closeErr
+			}
+			if err == nil {
+				err = colabOneRenameReplace(tmpName, dst)
+			}
+			if err != nil {
+				_ = os.Remove(tmpName)
+				return err
+			}
+			created = append(created, dst)
+		}
+		keep[view.Filename] = true
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.replaceFashionModelLocked(rec.ID, rec); err != nil {
+		return err
+	}
+	committed = true
+	if entries, err := os.ReadDir(modelDir); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() && !keep[entry.Name()] {
+				_ = os.Remove(filepath.Join(modelDir, entry.Name()))
+			}
+		}
+	}
+	return nil
+}
+
+func (c *ColabOneController) handleFashionModelsSave(ctx context.Context, payload map[string]any) (any, error) {
+	ctx, cancel := c.withRootContext(ctx)
+	defer cancel()
+	unlock, lockErr := c.lockFashionModelsMutation(ctx)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlock()
+	name := strings.TrimSpace(asString(payload["name"]))
+	if name == "" {
+		name = "AI 专属模特 " + time.Now().Format("0102-1504")
+	}
+	if len([]rune(name)) > 80 {
+		name = string([]rune(name)[:80])
+	}
+	modelID := strings.ToLower(strings.TrimSpace(asString(payload["id"])))
+	if modelID == "" {
+		modelID = "m_" + newRandomHex32ID()[:12]
+	}
+	if _, err := c.safeFashionModelDir(modelID); err != nil {
+		return nil, err
+	}
+	rawViews := asAnySlice(payload["views"])
+	if len(rawViews) == 0 || len(rawViews) > 6 {
+		return nil, errors.New("请提供 1 至 6 张模特照片")
+	}
+	now := nowUnixFloat()
+	views := make([]ColabOneFashionModelView, 0, len(rawViews))
+	images := make(map[string][]byte, len(rawViews))
+	for i, rv := range rawViews {
+		vm := asMap(rv)
+		if vm == nil {
+			return nil, fmt.Errorf("第 %d 张模特图无效", i+1)
+		}
+		role := normalizeFashionRole(asString(vm["role"]))
+		data, _, mimeType, err := c.resolveFashionImagePayload(vm)
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 张模特图无效：%w", i+1, err)
+		}
+		sum := sha256.Sum256(data)
+		shaHex := hex.EncodeToString(sum[:])
+		fname := fmt.Sprintf("%s_%s.%s", role, shaHex, extFromImageMIME(mimeType))
+		if _, exists := images[fname]; exists {
+			continue
+		}
+		images[fname] = data
+		views = append(views, ColabOneFashionModelView{Role: role, Filename: fname, MIME: mimeType,
+			Size: int64(len(data)), SHA256: shaHex, CreatedAt: now})
+	}
+	rec := &ColabOneFashionModelRecord{
+		ID: modelID, Name: name, Audience: asTrimmedString(payload["audience"]),
+		Style: asTrimmedString(payload["style"]), Engine: asTrimmedString(payload["engine"]),
+		PromptZh: asTrimmedString(payload["prompt_zh"]), PromptEn: asTrimmedString(payload["prompt_en"]),
+		Notes: asTrimmedString(payload["notes"]), Views: views, CreatedAt: now, UpdatedAt: now,
+	}
+	c.fashionModelsMu.Lock()
+	if c.fashionModelsIndex != nil {
+		if previous := c.fashionModelsIndex.Models[modelID]; previous != nil {
+			rec.CreatedAt = previous.CreatedAt
+			rec.DriveFolderID = previous.DriveFolderID
+			rec.DriveAccountKey = previous.DriveAccountKey
+		}
+	}
+	c.fashionModelsMu.Unlock()
+	if err := c.commitFashionModel(ctx, rec, images); err != nil {
+		return nil, err
+	}
+	c.log(fmt.Sprintf("已将 AI 模特「%s」（%d 个视角）保存至本地模特库", rec.Name, len(rec.Views)), "AI 模特库", "info")
+	return map[string]any{"ok": true, "model": rec.toMap()}, nil
+}
+
+func (c *ColabOneController) handleFashionModelsDelete(ctx context.Context, payload map[string]any) (any, error) {
+	ctx, cancel := c.withRootContext(ctx)
+	defer cancel()
+	unlock, lockErr := c.lockFashionModelsMutation(ctx)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlock()
+	modelID := strings.ToLower(strings.TrimSpace(asString(payload["id"])))
+	modelDir, err := c.safeFashionModelDir(modelID)
+	if err != nil {
+		return nil, err
+	}
+	c.fashionModelsMu.Lock()
+	var previous *ColabOneFashionModelRecord
+	if c.fashionModelsIndex != nil {
+		previous = cloneFashionModelRecord(c.fashionModelsIndex.Models[modelID])
+	}
+	c.fashionModelsMu.Unlock()
+	driveTrashed := false
+	if asBool(payload["delete_drive"]) && previous != nil && sanitizeDriveFileID(previous.DriveFolderID) != "" {
+		if previous.DriveAccountKey != c.currentDriveAccountKey() {
+			return nil, errors.New("请切换到同步该模特时使用的 Google 账户后再删除云端副本")
+		}
+		ok, err := c.trashDriveFileIDs(ctx, previous.DriveFolderID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, errors.New("请先完成 Google 云盘授权后再删除云端模特")
+		}
+		driveTrashed = true
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.fashionModelsMu.Lock()
+	if previous != nil {
+		err = c.replaceFashionModelLocked(modelID, nil)
+		if err == nil {
+			err = os.RemoveAll(modelDir)
+		}
+	}
+	c.fashionModelsMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if previous != nil {
+		c.log(fmt.Sprintf("已从模特库移除 AI 模特「%s」", previous.Name), "AI 模特库", "info")
+	}
+	return map[string]any{"ok": true, "id": modelID, "drive_trashed": driveTrashed}, nil
+}
+
+func (c *ColabOneController) handleFashionModelsAsset(payload map[string]any) (any, error) {
+	modelID := strings.ToLower(strings.TrimSpace(asString(payload["id"])))
+	role := asTrimmedString(payload["role"])
+	if role == "" {
+		role = asTrimmedString(payload["filename"])
+	}
+	data, view, err := c.readFashionModelViewBytes(modelID, role)
+	if err != nil {
+		return nil, err
+	}
+	b64 := base64.StdEncoding.EncodeToString(data)
+	return map[string]any{
+		"ok":       true,
+		"id":       modelID,
+		"role":     view.Role,
+		"filename": view.Filename,
+		"mime":     view.MIME,
+		"size":     len(data),
+		"data":     b64,
+		"data_url": "data:" + view.MIME + ";base64," + b64,
+	}, nil
+}
+
+func (c *ColabOneController) driveListChildFolders(ctx context.Context, token, quotaProject, parentID string) ([]driveAPIFile, error) {
+	q := fmt.Sprintf("'%s' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false", escapeDriveQueryLiteral(parentID))
+	var all []driveAPIFile
+	pageToken := ""
+	seen := map[string]bool{}
+	for page := 0; page < 10; page++ {
+		u := c.driveAPIBase() + "/files?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id,name,modifiedTime)&pageSize=200&spaces=drive"
+		if pageToken != "" {
+			u += "&pageToken=" + url.QueryEscape(pageToken)
+		}
+		status, body, err := c.doDriveAPIRequest(ctx, http.MethodGet, u, token, quotaProject, nil, nil, colabOneDriveMaxListBodyBytes)
+		if err != nil {
+			return nil, err
+		}
+		if status != http.StatusOK {
+			return nil, &ColabOneHTTPError{StatusCode: status, Message: fmt.Sprintf("读取 Google 云盘模特库目录失败（HTTP %d）", status)}
+		}
+		var parsed struct {
+			NextPageToken string
+			Files         []driveAPIFile
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return nil, err
+		}
+		all = append(all, parsed.Files...)
+		pageToken = strings.TrimSpace(parsed.NextPageToken)
+		if pageToken == "" {
+			return all, nil
+		}
+		if seen[pageToken] {
+			return nil, errors.New("Google 云盘返回重复的分页标识")
+		}
+		seen[pageToken] = true
+	}
+	return nil, errors.New("Google 云盘模特库目录超出读取上限")
+}
+
+// Update existing metadata in place. Trashing it before uploading its replacement
+// would destroy the only restorable manifest whenever an upload fails.
+func (c *ColabOneController) writeFashionDriveMetadata(ctx context.Context, token, quotaProject, folderID, fileID string, data []byte) error {
+	if fileID == "" {
+		_, err := c.driveUploadMultipartFile(ctx, token, quotaProject, folderID, "meta.json", "application/json", data)
+		return err
+	}
+	u := c.driveUploadBase() + "/files/" + url.PathEscape(fileID) + "?uploadType=media&fields=id"
+	status, _, err := c.doDriveAPIRequest(ctx, http.MethodPatch, u, token, quotaProject, bytes.NewReader(data),
+		map[string]string{"Content-Type": "application/json"}, 64*1024)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return &ColabOneHTTPError{StatusCode: status, Message: fmt.Sprintf("更新 Google 云盘模特元数据失败（HTTP %d）", status)}
+	}
+	return nil
+}
+
+func (c *ColabOneController) handleFashionModelsDriveSync(ctx context.Context) (any, error) {
+	// Network work only holds the mutation lock; local reads and snapshots remain
+	// available while save/delete/sync cannot overwrite each other's state.
+	ctx, cancel := c.withRootContext(ctx)
+	defer cancel()
+	unlock, lockErr := c.lockFashionModelsMutation(ctx)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlock()
+	canDirect, quotaProject := c.driveDirectReadReady()
+	if !canDirect {
+		return nil, errors.New("请先完成 Google 云盘授权后再同步 AI 模特库")
+	}
+	accountKey := c.currentDriveAccountKey()
+	checkAccount := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if c.currentDriveAccountKey() != accountKey {
+			return errors.New("Google 账户已切换，请重新同步模特库")
+		}
+		return nil
+	}
+	token, err := c.driveAccessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rootID, err := c.driveEnsureChildFolder(ctx, token, quotaProject, "root", colabOneDriveFolderName)
+	if err != nil {
+		return nil, err
+	}
+	libFolderID, err := c.driveEnsureChildFolder(ctx, token, quotaProject, rootID, colabOneFashionModelsDriveFolder)
+	if err != nil {
+		return nil, err
+	}
+	remoteFolders, err := c.driveListChildFolders(ctx, token, quotaProject, libFolderID)
+	if err != nil {
+		return nil, err
+	}
+	remoteByName := make(map[string]driveAPIFile, len(remoteFolders))
+	for _, f := range remoteFolders {
+		name := strings.ToLower(strings.TrimSpace(f.Name))
+		if reFashionModelID.MatchString(name) && sanitizeDriveFileID(f.ID) != "" {
+			remoteByName[name] = f
+		}
+	}
+	c.fashionModelsMu.Lock()
+	localSnap := make(map[string]*ColabOneFashionModelRecord)
+	deleted := make(map[string]bool)
+	if c.fashionModelsIndex != nil {
+		for id := range c.fashionModelsIndex.Deleted {
+			deleted[id] = true
+		}
+		for id, rec := range c.fashionModelsIndex.Models {
+			localSnap[id] = cloneFashionModelRecord(rec)
+		}
+	}
+	c.fashionModelsMu.Unlock()
+	uploaded, downloaded := 0, 0
+	for id, rec := range localSnap {
+		if err := checkAccount(); err != nil {
+			return nil, err
+		}
+		rf, existsRemote := remoteByName[id]
+		// A saved folder ID can belong to a prior account or a deleted backup.
+		// Only reuse folders discovered beneath the current account's library.
+		folderID := ""
+		if existsRemote {
+			folderID = rf.ID
+		} else {
+			folderID, err = c.driveEnsureChildFolder(ctx, token, quotaProject, libFolderID, id)
+			if err != nil {
+				return nil, err
+			}
+		}
+		existingFiles, err := c.driveListChildFiles(ctx, token, quotaProject, folderID)
+		if err != nil {
+			return nil, err
+		}
+		existingMap := make(map[string]driveAPIFile, len(existingFiles))
+		for _, ef := range existingFiles {
+			existingMap[ef.Name] = ef
+		}
+		complete := sanitizeDriveFileID(existingMap["meta.json"].ID) != ""
+		for _, view := range rec.Views {
+			if sanitizeDriveFileID(existingMap[view.Filename].ID) == "" {
+				complete = false
+			}
+		}
+		if complete && rec.DriveSynced && rec.DriveFolderID == folderID && rec.DriveAccountKey == accountKey {
+			continue
+		}
+		updated := cloneFashionModelRecord(rec)
+		for i := range updated.Views {
+			v := &updated.Views[i]
+			imgBytes, _, err := c.readFashionModelViewBytes(id, v.Filename)
+			if err != nil {
+				return nil, fmt.Errorf("同步模特「%s」失败：%w", rec.Name, err)
+			}
+			if ef, ok := existingMap[v.Filename]; ok && sanitizeDriveFileID(ef.ID) != "" {
+				v.DriveFileID = ef.ID
+				continue
+			}
+			up, err := c.driveUploadMultipartFile(ctx, token, quotaProject, folderID, v.Filename, v.MIME, imgBytes)
+			if err != nil {
+				return nil, err
+			}
+			v.DriveFileID = up.ID
+		}
+		updated.DriveSynced = true
+		updated.DriveFolderID = folderID
+		updated.DriveAccountKey = accountKey
+		metaBytes, err := json.MarshalIndent(updated, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		if err := checkAccount(); err != nil {
+			return nil, err
+		}
+		if err := c.writeFashionDriveMetadata(ctx, token, quotaProject, folderID, sanitizeDriveFileID(existingMap["meta.json"].ID), metaBytes); err != nil {
+			return nil, err
+		}
+		if err := checkAccount(); err != nil {
+			return nil, err
+		}
+		c.fashionModelsMu.Lock()
+		err = c.replaceFashionModelLocked(id, updated)
+		c.fashionModelsMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		uploaded++
+	}
+	for id, rf := range remoteByName {
+		if deleted[id] {
+			continue
+		}
+		if _, existsLocal := localSnap[id]; existsLocal {
+			continue
+		}
+		if err := checkAccount(); err != nil {
+			return nil, err
+		}
+		childFiles, err := c.driveListChildFiles(ctx, token, quotaProject, rf.ID)
+		if err != nil {
+			return nil, err
+		}
+		fileMap := make(map[string]driveAPIFile, len(childFiles))
+		for _, cf := range childFiles {
+			fileMap[cf.Name] = cf
+		}
+		metaFile, hasMeta := fileMap["meta.json"]
+		if !hasMeta {
+			continue // A prior upload may have stopped before its first manifest.
+		}
+		metaBytes, err := c.driveDownloadFileBytes(ctx, token, quotaProject, metaFile.ID, 2<<20)
+		if err != nil {
+			return nil, err
+		}
+		var rec ColabOneFashionModelRecord
+		if err := json.Unmarshal(metaBytes, &rec); err != nil || len(rec.Views) == 0 || len(rec.Views) > 6 ||
+			math.IsNaN(rec.CreatedAt) || math.IsInf(rec.CreatedAt, 0) || math.IsNaN(rec.UpdatedAt) || math.IsInf(rec.UpdatedAt, 0) {
+			return nil, fmt.Errorf("Google 云盘模特 %s 的元数据无效", id)
+		}
+		if _, err := c.safeFashionModelDir(id); err != nil {
+			return nil, err
+		}
+		images := make(map[string][]byte, len(rec.Views))
+		for i := range rec.Views {
+			v := &rec.Views[i]
+			if !validFashionViewFilename(v.Filename) || !validFashionRoles[v.Role] {
+				return nil, fmt.Errorf("Google 云盘模特 %s 的视角信息无效", id)
+			}
+			cf, hasFile := fileMap[v.Filename]
+			if !hasFile {
+				return nil, fmt.Errorf("Google 云盘模特 %s 缺少视角图像 %s", id, v.Role)
+			}
+			imgBytes, err := c.driveDownloadFileBytes(ctx, token, quotaProject, cf.ID, colabOneFashionModelMaxImageBytes)
+			if err != nil {
+				return nil, err
+			}
+			mimeType, err := validateFashionImageBytes(imgBytes)
+			if err != nil {
+				return nil, err
+			}
+			sum := sha256.Sum256(imgBytes)
+			shaHex := hex.EncodeToString(sum[:])
+			if v.SHA256 != "" && !strings.EqualFold(v.SHA256, shaHex) {
+				return nil, fmt.Errorf("Google 云盘模特 %s 的图像校验失败", id)
+			}
+			// Keep valid existing filenames for compatibility with saved library refs.
+			v.MIME, v.Size, v.SHA256, v.DriveFileID = mimeType, int64(len(imgBytes)), shaHex, cf.ID
+			images[v.Filename] = imgBytes
+		}
+		rec.ID, rec.DriveSynced, rec.DriveFolderID, rec.DriveAccountKey = id, true, rf.ID, accountKey
+		if err := checkAccount(); err != nil {
+			return nil, err
+		}
+		if err := c.commitFashionModel(ctx, &rec, images); err != nil {
+			return nil, err
+		}
+		downloaded++
+	}
+	c.log(fmt.Sprintf("AI 模特库已完成 Google 云盘同步：上传 %d 位，恢复 %d 位", uploaded, downloaded), "AI 模特库", "info")
+	listRes, err := c.handleFashionModelsList()
+	if err != nil {
+		return nil, err
+	}
+	res := asMap(listRes)
+	res["uploaded"], res["downloaded"] = uploaded, downloaded
+	return res, nil
+}
+
+// ---------------------------------------------------------------------------
+// Two-Step AI Model Studio Generation (Dual-Track: Official API or Remote Colab)
+// ---------------------------------------------------------------------------
+
+func fashionAspectDimensions(aspect string) (int, int) {
+	switch strings.TrimSpace(aspect) {
+	case "1:1":
+		return 1024, 1024
+	case "4:5":
+		return 1024, 1280
+	case "2:3":
+		return 1024, 1536
+	case "9:16":
+		return 864, 1536
+	default: // "3:4"
+		return 1008, 1344
+	}
+}
+
+func buildFashionHeroModelPrompt(promptText, audience, style string) string {
+	base := strings.TrimSpace(promptText)
+	audPrefix := ""
+	switch strings.ToLower(strings.TrimSpace(audience)) {
+	case "kids_toddler":
+		audPrefix = "Wholesome commercial children's apparel catalog lookbook photography of a 2-3 year old East Asian toddler model, "
+	case "kids_young":
+		audPrefix = "Wholesome commercial children's apparel catalog lookbook photography of a 4-6 year old East Asian child model, "
+	case "kids_older":
+		audPrefix = "Wholesome commercial children's apparel catalog lookbook photography of a 7-10 year old East Asian child model, "
+	case "kids_teen":
+		audPrefix = "Wholesome commercial youth apparel catalog lookbook photography of an 11-14 year old East Asian teen model, "
+	case "adult_female":
+		audPrefix = "High-end commercial fashion e-commerce lookbook photography of a young adult female fashion model, "
+	case "adult_male":
+		audPrefix = "High-end commercial fashion e-commerce lookbook photography of a young adult male fashion model, "
+	}
+	styleClause := ""
+	if s := strings.TrimSpace(style); s != "" {
+		styleClause = " Aesthetic direction: " + s + "."
+	}
+	guardrails := " Full-body front-facing standing pose looking naturally at the camera, arms relaxed at sides, wearing clean modest plain light-gray fitted cotton crew-neck t-shirt, simple plain matching straight-leg cotton trousers, and clean plain white sneakers (zero logos, zero busy prints, zero outerwear). Clean minimalist seamless light-gray photography studio cyclorama background, soft diffused 45-degree studio daylight, realistic natural skin texture, crisp facial features, accurate anatomy, five natural fingers, shot on 85mm full-frame portrait lens, ultra-sharp commercial catalog quality, zero text or watermarks."
+	return strings.TrimSpace(audPrefix + base + styleClause + guardrails)
+}
+
+func buildFashionMultiViewPrompt(role, basePrompt, customViewPrompt string) string {
+	viewSpec := strings.TrimSpace(customViewPrompt)
+	if viewSpec == "" {
+		switch role {
+		case "side":
+			viewSpec = "Full-body 45-degree three-quarter side profile standing view, head turned slightly toward the camera with a gentle natural expression, showing clean side silhouette and posture."
+		case "back":
+			viewSpec = "Complete full-body rear back view facing away from the camera, clearly showing the exact back hairstyle, shoulders, back posture, and full silhouette from head to sneakers."
+		case "closeup":
+			viewSpec = "High-detail chest-up close-up studio portrait facing the camera, crisp facial identity, natural skin texture, clear hairstyle strands, warm authentic expression."
+		case "full_body":
+			viewSpec = "Full-body wide-framed relaxed studio walking stance with subtle weight shift, complete head-to-toe visibility with clean floor margin."
+		default:
+			viewSpec = "Full-body front-facing studio standing view looking directly at the camera."
+		}
+	}
+	identityLock := "Strictly preserve the EXACT same person, facial features, age, ethnicity, hairstyle, skin tone, body height/proportions, plain minimalist light-gray fitted cotton basewear, white sneakers, and seamless light-gray studio backdrop from the reference photo."
+	if strings.TrimSpace(basePrompt) != "" {
+		return strings.TrimSpace(identityLock + " " + viewSpec + " Subject context: " + strings.TrimSpace(basePrompt))
+	}
+	return strings.TrimSpace(identityLock + " " + viewSpec)
+}
+
+func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context, payload map[string]any) (any, error) {
+	engine := strings.ToLower(strings.TrimSpace(asString(payload["engine"])))
+	if engine == "" {
+		engine = "colab_qwen21"
+	}
+	promptEn := asTrimmedString(payload["prompt_en"])
+	promptZh := asTrimmedString(payload["prompt_zh"])
+	rawPrompt := promptEn
+	if rawPrompt == "" {
+		rawPrompt = promptZh
+	}
+	if rawPrompt == "" {
+		return nil, errors.New("请先输入模特描述或点击「AI 扩写」生成提示词")
+	}
+	audience := asTrimmedString(payload["audience"])
+	style := asTrimmedString(payload["style"])
+	aspect := asTrimmedString(payload["aspect_preset"])
+	count := 2
+	if v, ok := asInt(payload["count"]); ok && v >= 1 && v <= 4 {
+		count = v
+	}
+
+	fullPrompt := buildFashionHeroModelPrompt(rawPrompt, audience, style)
+	if utf8.RuneCountInString(fullPrompt) > 8000 {
+		return nil, errors.New("模特提示词过长，请缩短到 8000 字符以内（含生成约束）")
+	}
+	w, h := fashionAspectDimensions(aspect)
+
+	// Official Third-Party API track (zero Colab GPU required!)
+	if engine == "api_volcengine" || engine == "api_openai" {
+		pid := aiprovider.ColabOneProviderVolcengine
+		if engine == "api_openai" {
+			pid = aiprovider.ColabOneProviderOpenAI
+		}
+		prof := c.vaultAIProviderProfile(pid)
+		c.log(fmt.Sprintf("正在通过官方 API（%s）生成 %d 张 AI 模特定妆候选图（零 GPU 消耗）", pid, count), "AI 模特工坊", "info")
+		imgs, err := c.aiProviderClient().GenerateOrEditImages(ctx, prof, aiprovider.ColabOneImageGenRequest{
+			Prompt:  fullPrompt,
+			Width:   w,
+			Height:  h,
+			Count:   count,
+			Quality: "high",
+		})
+		if err != nil {
+			return nil, err
+		}
+		candidates := make([]map[string]any, 0, len(imgs))
+		for i, img := range imgs {
+			b64 := base64.StdEncoding.EncodeToString(img.Data)
+			candidates = append(candidates, map[string]any{
+				"id":             newRandomHex32ID()[:12],
+				"role":           "front",
+				"filename":       fmt.Sprintf("model_hero_%d.%s", i+1, img.Ext),
+				"mime":           img.MIME,
+				"data_url":       "data:" + img.MIME + ";base64," + b64,
+				"revised_prompt": img.Revised,
+			})
+		}
+		c.log(fmt.Sprintf("官方 API 已生成 %d 张 AI 模特候选定妆照", len(candidates)), "AI 模特工坊", "info")
+		return map[string]any{
+			"ok":         true,
+			"engine":     engine,
+			"prompt_en":  fullPrompt,
+			"candidates": candidates,
+		}, nil
+	}
+
+	// Open-source Colab ComfyUI dual-engine track (Qwen-Image-2.1 default | FLUX.2 [dev] optional)
+	if engine != "colab_qwen21" && engine != "colab_flux2" {
+		return nil, fmt.Errorf("不支持的模特生成引擎：%s", engine)
+	}
+	if err := c.ensureColabModelGenReady(); err != nil {
+		return nil, err
+	}
+	reqBody := map[string]any{
+		"step":          "hero",
+		"engine":        engine,
+		"prompt":        fullPrompt,
+		"aspect_preset": aspect,
+		"width":         w,
+		"height":        h,
+		"count":         count,
+		"audience":      audience,
+	}
+	if err := c.hydrateVaultHFToken(reqBody); err != nil {
+		return nil, err
+	}
+	c.log(fmt.Sprintf("正在通过 Colab 开源引擎（%s）生成 %d 张 AI 模特定妆候选图", engine, count), "AI 模特工坊", "info")
+	res, err := c.remoteLong(ctx, "POST", "comfyui/fashion/model-generate", reqBody, 30*time.Minute)
+	if err != nil {
+		if isMissingRemoteRoute404(err) {
+			return nil, errors.New(colabOneFashionModelGenUpgradeHint)
+		}
+		return nil, err
+	}
+	return res, nil
+}
+
+func (c *ColabOneController) handleFashionModelGenerateViews(ctx context.Context, payload map[string]any) (any, error) {
+	engine := strings.ToLower(strings.TrimSpace(asString(payload["engine"])))
+	if engine == "" {
+		engine = "colab_qwen21"
+	}
+	heroBytes, heroFilename, heroMIME, err := c.resolveFashionImagePayload(map[string]any{
+		"data_url": payload["hero_data_url"],
+		"data":     payload["hero_data"],
+		"model_id": payload["hero_model_id"],
+		"role":     payload["hero_role"],
+		"filename": payload["hero_filename"],
+	})
+	if err != nil {
+		return nil, fmt.Errorf("请先选定一张正面定妆照：%w", err)
+	}
+
+	var roles []string
+	seenRoles := map[string]bool{}
+	for _, item := range asAnySlice(payload["views"]) {
+		r := strings.ToLower(asTrimmedString(item))
+		if !validFashionRoles[r] {
+			return nil, fmt.Errorf("不支持的模特视角：%s", r)
+		}
+		if !seenRoles[r] {
+			roles = append(roles, r)
+			seenRoles[r] = true
+		}
+	}
+	if len(roles) == 0 {
+		roles = []string{"side", "back", "closeup"}
+	}
+	if len(roles) > 6 {
+		return nil, errors.New("一次最多生成 6 个模特视角")
+	}
+
+	basePrompt := asTrimmedString(payload["prompt_en"])
+	if basePrompt == "" {
+		basePrompt = asTrimmedString(payload["prompt_zh"])
+	}
+	viewPromptsMap := asMap(payload["view_prompts"])
+	aspect := asTrimmedString(payload["aspect_preset"])
+	w, h := fashionAspectDimensions(aspect)
+	if utf8.RuneCountInString(basePrompt) > 8000 {
+		return nil, errors.New("模特提示词不能超过 8000 字符")
+	}
+	viewPromptStrings := make(map[string]string, len(roles))
+	for _, role := range roles {
+		prompt := buildFashionMultiViewPrompt(role, basePrompt, asTrimmedString(viewPromptsMap[role]))
+		if utf8.RuneCountInString(prompt) > 8000 {
+			return nil, errors.New("视角提示词过长，请缩短到 8000 字符以内（含生成约束）")
+		}
+		viewPromptStrings[role] = prompt
+	}
+
+	// Official Third-Party API track
+	if engine == "api_volcengine" || engine == "api_openai" {
+		pid := aiprovider.ColabOneProviderVolcengine
+		if engine == "api_openai" {
+			pid = aiprovider.ColabOneProviderOpenAI
+		}
+		prof := c.vaultAIProviderProfile(pid)
+		c.log(fmt.Sprintf("正在通过官方 API（%s）锚定生成 %d 个多视角定妆照", pid, len(roles)), "AI 模特工坊", "info")
+
+		results := make([]map[string]any, 0, len(roles))
+		for _, role := range roles {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			vp := viewPromptStrings[role]
+			vw, vh := w, h
+			if role == "closeup" {
+				vw, vh = 1024, 1280
+			}
+			imgs, err := c.aiProviderClient().GenerateOrEditImages(ctx, prof, aiprovider.ColabOneImageGenRequest{
+				Prompt:  vp,
+				Width:   vw,
+				Height:  vh,
+				Count:   1,
+				Quality: "high",
+				References: []aiprovider.ColabOneReferenceImage{
+					{
+						Filename: heroFilename,
+						MIME:     heroMIME,
+						Data:     heroBytes,
+						Role:     "front",
+					},
+				},
+			})
+			if err != nil {
+				return nil, fmt.Errorf("生成 %s 视角失败：%w", role, err)
+			}
+			if len(imgs) > 0 {
+				img := imgs[0]
+				b64 := base64.StdEncoding.EncodeToString(img.Data)
+				results = append(results, map[string]any{
+					"id":       newRandomHex32ID()[:12],
+					"role":     role,
+					"filename": fmt.Sprintf("model_%s.%s", role, img.Ext),
+					"mime":     img.MIME,
+					"data_url": "data:" + img.MIME + ";base64," + b64,
+				})
+			}
+		}
+		c.log(fmt.Sprintf("已完成 %d 个多视角定妆照生成", len(results)), "AI 模特工坊", "info")
+		return map[string]any{
+			"ok":     true,
+			"engine": engine,
+			"views":  results,
+		}, nil
+	}
+
+	// Open-source Colab ComfyUI dual-engine track
+	if engine != "colab_qwen21" && engine != "colab_flux2" {
+		return nil, fmt.Errorf("不支持的模特生成引擎：%s", engine)
+	}
+	if err := c.ensureColabModelGenReady(); err != nil {
+		return nil, err
+	}
+	reqBody := map[string]any{
+		"step":          "views",
+		"engine":        engine,
+		"hero_data_url": "data:" + heroMIME + ";base64," + base64.StdEncoding.EncodeToString(heroBytes),
+		"hero_filename": heroFilename,
+		"views":         roles,
+		"view_prompts":  viewPromptStrings,
+		"prompt":        basePrompt,
+		"aspect_preset": aspect,
+		"width":         w,
+		"height":        h,
+	}
+	if err := c.hydrateVaultHFToken(reqBody); err != nil {
+		return nil, err
+	}
+	c.log(fmt.Sprintf("正在通过 Colab 开源引擎（%s）锚定生成 %d 个多视角定妆照", engine, len(roles)), "AI 模特工坊", "info")
+	res, err := c.remoteLong(ctx, "POST", "comfyui/fashion/model-generate", reqBody, 30*time.Minute)
+	if err != nil {
+		if isMissingRemoteRoute404(err) {
+			return nil, errors.New(colabOneFashionModelGenUpgradeHint)
+		}
+		return nil, err
+	}
+	return res, nil
+}
+
+func (c *ColabOneController) ensureColabModelGenReady() error {
+	if len(c.vaultSessions()) == 0 {
+		return errors.New("当前尚未启动远端 Colab GPU 实例。你也可以在顶部切换为「火山 Seedream」或「OpenAI」官方 API 直接零显卡生成")
+	}
+	c.mu.Lock()
+	rt := deepCopyMap(asMap(c.data["runtime"]))
+	c.mu.Unlock()
+	if asString(rt["state"]) != "ready" {
+		return errors.New("远端 Colab GPU 尚未就绪，请等待启动完成或切换为第三方官方 API 直接生成")
+	}
+	if c.remoteExplicitlyLacksCapability(colabOneFashionModelGenCapability) {
+		return errors.New(colabOneFashionModelGenUpgradeHint)
+	}
+	return nil
+}

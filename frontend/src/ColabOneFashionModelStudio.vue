@@ -1,0 +1,1875 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from "vue";
+import {
+  Alert as AAlert,
+  Button as AButton,
+  Checkbox as ACheckbox,
+  Input as AInput,
+  Modal as AModal,
+  Select as ASelect,
+  SelectOption as ASelectOption,
+  Tag as ATag,
+} from "ant-design-vue";
+import {
+  PhArrowsClockwise,
+  PhCheck,
+  PhCheckCircle,
+  PhCloudArrowUp,
+  PhFloppyDisk,
+  PhFolderUser,
+  PhKey,
+  PhMagicWand,
+  PhShuffle,
+  PhSparkle,
+  PhSpinnerGap,
+  PhTrash,
+  PhUserFocus,
+} from "@phosphor-icons/vue";
+import { colabOneCommand } from "./api";
+import {
+  mixColabOneModelChips,
+  type ColabOneFashionAudienceId,
+} from "./colabOneFashionPromptMixer";
+import { colabOneLocaleCode, t, type ColabOneMessageKey } from "./i18n";
+import type {
+  ColabOneAIProvidersState,
+  ColabOneFashionModelImageItem,
+  ColabOneFashionModelRecord,
+} from "./types";
+
+export interface ColabOneAppliedModelView {
+  role: string;
+  filename: string;
+  mime: string;
+  data_url: string;
+}
+
+type StudioTab = "create" | "library";
+type ModelEngineId =
+  "colab_qwen21" | "colab_flux2" | "api_volcengine" | "api_openai";
+
+const props = defineProps<{
+  open: boolean;
+  initialTab?: StudioTab;
+  gpuReady: boolean;
+  providers?: ColabOneAIProvidersState | null;
+}>();
+
+const emit = defineEmits<{
+  "update:open": [boolean];
+  "apply-views": [views: ColabOneAppliedModelView[]];
+  "open-provider-config": [provider?: "openai" | "volcengine"];
+}>();
+
+const activeTab = ref<StudioTab>("create");
+const selectedEngine = ref<ModelEngineId>("colab_qwen21");
+const selectedAudience = ref<ColabOneFashionAudienceId>("kids_young");
+const heroCount = ref<number>(2);
+const aspectPreset = ref<string>("3:4");
+
+const promptZh = ref("");
+const promptEn = ref("");
+const viewPrompts = ref<Record<string, string>>({});
+const modelName = ref("");
+const safetyNote = ref("");
+
+// Dual-track prompt inspiration state
+const currentChips = ref<string[]>([]);
+const recentChipsHistory = ref<string[]>([]);
+const aiChipsLoading = ref(false);
+const aiExpandLoading = ref(false);
+
+// Two-step generation state
+const heroGenerating = ref(false);
+const heroCandidates = ref<ColabOneFashionModelImageItem[]>([]);
+const selectedHeroId = ref<string>("");
+
+const targetViews = ref<string[]>(["side", "back", "closeup"]);
+const viewsGenerating = ref(false);
+const regenRoleBusy = ref<string>("");
+const generatedViews = ref<ColabOneFashionModelImageItem[]>([]);
+
+// Model Library state
+const libraryLoading = ref(false);
+const librarySyncing = ref(false);
+const savingToLibrary = ref(false);
+const libraryModels = ref<ColabOneFashionModelRecord[]>([]);
+const libraryCanDriveSync = ref(false);
+const libraryDriveFolder = ref("ColabOne_Drive/fashion-models");
+const libraryThumbs = ref<Record<string, string>>({});
+const applyingModelId = ref<string>("");
+const deletingModelId = ref<string>("");
+const generationBusy = computed(
+  () =>
+    heroGenerating.value ||
+    viewsGenerating.value ||
+    Boolean(regenRoleBusy.value),
+);
+const libraryBusy = computed(
+  () =>
+    librarySyncing.value ||
+    savingToLibrary.value ||
+    Boolean(applyingModelId.value) ||
+    Boolean(deletingModelId.value),
+);
+const creationBusy = computed(
+  () => generationBusy.value || savingToLibrary.value,
+);
+
+const feedback = ref<{
+  tone: "info" | "success" | "warning" | "error";
+  text: string;
+} | null>(null);
+let disposed = false;
+let chipRequest = 0;
+let libraryRequest = 0;
+let applyRequest = 0;
+const libraryThumbVersions = new Map<string, string>();
+
+onBeforeUnmount(() => {
+  disposed = true;
+});
+
+function onUserEditPromptZh(val: string) {
+  promptZh.value = val;
+  // Clear stale AI-expanded English prompt & view overrides whenever user edits Chinese input manually.
+  promptEn.value = "";
+  viewPrompts.value = {};
+  safetyNote.value = "";
+}
+
+function onUserEditPromptEn(val: string) {
+  promptEn.value = val;
+  viewPrompts.value = {};
+  safetyNote.value = "";
+}
+
+const audienceOptions: {
+  id: ColabOneFashionAudienceId;
+  labelKey: ColabOneMessageKey;
+}[] = [
+  { id: "kids_toddler", labelKey: "comfy.fashionModelAudKidsToddler" },
+  { id: "kids_young", labelKey: "comfy.fashionModelAudKidsYoung" },
+  { id: "kids_older", labelKey: "comfy.fashionModelAudKidsOlder" },
+  { id: "kids_teen", labelKey: "comfy.fashionModelAudKidsTeen" },
+  { id: "adult_female", labelKey: "comfy.fashionModelAudAdultFemale" },
+  { id: "adult_male", labelKey: "comfy.fashionModelAudAdultMale" },
+];
+
+const viewAngleOptions: { id: string; labelKey: ColabOneMessageKey }[] = [
+  { id: "side", labelKey: "comfy.fashionModelViewSide" },
+  { id: "back", labelKey: "comfy.fashionModelViewBack" },
+  { id: "closeup", labelKey: "comfy.fashionModelViewCloseup" },
+  { id: "full_body", labelKey: "comfy.fashionModelViewFullBody" },
+];
+
+const openaiConfigured = computed(() =>
+  Boolean(props.providers?.openai?.image_ready),
+);
+const openaiPromptReady = computed(() =>
+  Boolean(props.providers?.openai?.prompt_ready),
+);
+const volcConfigured = computed(() =>
+  Boolean(props.providers?.volcengine?.image_ready),
+);
+
+const engineOptions = computed(() => [
+  {
+    id: "colab_qwen21" as ModelEngineId,
+    title: t("comfy.fashionModelEngineQwenTitle"),
+    badge: t("comfy.fashionModelEngineDefaultBadge"),
+    desc: t("comfy.fashionModelEngineQwenDesc"),
+    ready: props.gpuReady,
+    isApi: false,
+  },
+  {
+    id: "colab_flux2" as ModelEngineId,
+    title: t("comfy.fashionModelEngineFlux2Title"),
+    badge: t("comfy.fashionModelEngineOptionalBadge"),
+    desc: t("comfy.fashionModelEngineFlux2Desc"),
+    ready: props.gpuReady,
+    isApi: false,
+  },
+  {
+    id: "api_volcengine" as ModelEngineId,
+    title: t("comfy.fashionModelEngineVolcTitle"),
+    badge: t("comfy.fashionModelEngineZeroGpuBadge"),
+    desc: t("comfy.fashionModelEngineVolcDesc"),
+    ready: volcConfigured.value,
+    isApi: true,
+  },
+  {
+    id: "api_openai" as ModelEngineId,
+    title: t("comfy.fashionModelEngineOpenAITitle"),
+    badge: t("comfy.fashionModelEngineZeroGpuBadge"),
+    desc: t("comfy.fashionModelEngineOpenAIDesc"),
+    ready: openaiConfigured.value,
+    isApi: true,
+  },
+]);
+
+const selectedHero = computed<ColabOneFashionModelImageItem | null>(() => {
+  if (!heroCandidates.value.length) return null;
+  return (
+    heroCandidates.value.find((c) => c.id === selectedHeroId.value) ||
+    heroCandidates.value[0]
+  );
+});
+
+watch(
+  selectedHero,
+  (hero, previous) => {
+    if (hero !== previous) generatedViews.value = [];
+  },
+  { flush: "sync" },
+);
+
+function selectHero(id: string) {
+  if (!creationBusy.value) selectedHeroId.value = id;
+}
+
+function ensureGenerationReady(): boolean {
+  if (creationBusy.value || aiExpandLoading.value) return false;
+  if (selectedEngine.value === "api_volcengine" && !volcConfigured.value) {
+    emit("open-provider-config", "volcengine");
+    return false;
+  }
+  if (selectedEngine.value === "api_openai" && !openaiConfigured.value) {
+    emit("open-provider-config", "openai");
+    return false;
+  }
+  if (selectedEngine.value.startsWith("colab_") && !props.gpuReady) {
+    feedback.value = {
+      tone: "warning",
+      text: t("comfy.fashionModelEngineNeedGpu"),
+    };
+    return false;
+  }
+  return true;
+}
+
+const allCurrentViewsForApply = computed<ColabOneAppliedModelView[]>(() => {
+  const out: ColabOneAppliedModelView[] = [];
+  if (selectedHero.value) {
+    out.push({
+      role: "front",
+      filename: selectedHero.value.filename || "model_front.png",
+      mime: selectedHero.value.mime || "image/png",
+      data_url: selectedHero.value.data_url,
+    });
+  }
+  for (const v of generatedViews.value) {
+    out.push({
+      role: v.role,
+      filename: v.filename || `model_${v.role}.png`,
+      mime: v.mime || "image/png",
+      data_url: v.data_url,
+    });
+  }
+  return out.slice(0, 6);
+});
+
+function refreshOfflineChips() {
+  chipRequest++;
+  const mixed = mixColabOneModelChips({
+    audience: selectedAudience.value,
+    count: 6,
+    exclude: recentChipsHistory.value.slice(-18),
+    locale: colabOneLocaleCode.value,
+  });
+  const texts = mixed.map((m) => m.text);
+  currentChips.value = texts;
+  recentChipsHistory.value = [...recentChipsHistory.value.slice(-18), ...texts];
+}
+
+async function refreshAIChips() {
+  if (aiChipsLoading.value) return;
+  if (!openaiPromptReady.value) {
+    feedback.value = {
+      tone: "warning",
+      text: t("comfy.fashionModelPromptNeedApiKey"),
+    };
+    emit("open-provider-config", "openai");
+    return;
+  }
+  aiChipsLoading.value = true;
+  const request = ++chipRequest;
+  feedback.value = null;
+  try {
+    const res = await colabOneCommand<{
+      ok?: boolean;
+      chips?: string[];
+    }>("ai.prompts.generate", {
+      mode: "chips",
+      domain: "model",
+      audience: selectedAudience.value,
+      count: 6,
+      exclude: recentChipsHistory.value.slice(-12),
+    });
+    if (disposed || request !== chipRequest) return;
+    if (res?.chips?.length) {
+      currentChips.value = res.chips;
+      recentChipsHistory.value = [
+        ...recentChipsHistory.value.slice(-18),
+        ...res.chips,
+      ];
+    }
+  } catch (err: unknown) {
+    if (disposed || request !== chipRequest) return;
+    feedback.value = {
+      tone: "error",
+      text: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    aiChipsLoading.value = false;
+  }
+}
+
+async function handleAIExpandPrompt() {
+  if (aiExpandLoading.value || creationBusy.value) return;
+  const raw = promptZh.value.trim();
+  if (!raw) {
+    feedback.value = {
+      tone: "warning",
+      text: t("comfy.fashionModelInputEmptyHint"),
+    };
+    return;
+  }
+  if (!openaiPromptReady.value) {
+    feedback.value = {
+      tone: "warning",
+      text: t("comfy.fashionModelPromptNeedApiKey"),
+    };
+    emit("open-provider-config", "openai");
+    return;
+  }
+  aiExpandLoading.value = true;
+  feedback.value = null;
+  safetyNote.value = "";
+  const original = {
+    prompt: promptZh.value,
+    english: promptEn.value,
+    audience: selectedAudience.value,
+    engine: selectedEngine.value,
+  };
+  const isCurrent = () =>
+    !disposed &&
+    original.prompt === promptZh.value &&
+    original.english === promptEn.value &&
+    original.audience === selectedAudience.value &&
+    original.engine === selectedEngine.value;
+  try {
+    const res = await colabOneCommand<{
+      ok?: boolean;
+      summary_zh?: string;
+      prompt_en?: string;
+      view_prompts?: Record<string, string>;
+      safety_note?: string;
+    }>("ai.prompts.generate", {
+      mode: "expand",
+      domain: "model",
+      audience: selectedAudience.value,
+      user_input: raw,
+      target_engine: selectedEngine.value,
+    });
+    if (!isCurrent()) return;
+    if (res?.summary_zh) {
+      promptZh.value = res.summary_zh;
+    }
+    if (res?.prompt_en) {
+      promptEn.value = res.prompt_en;
+    }
+    if (res?.view_prompts) {
+      viewPrompts.value = res.view_prompts;
+    }
+    if (res?.safety_note) {
+      safetyNote.value = res.safety_note;
+    }
+    feedback.value = {
+      tone: "success",
+      text: t("comfy.fashionModelExpandSuccess"),
+    };
+  } catch (err: unknown) {
+    if (!isCurrent()) return;
+    feedback.value = {
+      tone: "error",
+      text: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    aiExpandLoading.value = false;
+  }
+}
+
+function applyChipToPrompt(chip: string) {
+  if (creationBusy.value) return;
+  promptZh.value = chip;
+  promptEn.value = "";
+  viewPrompts.value = {};
+  safetyNote.value = "";
+  if (!modelName.value.trim()) {
+    modelName.value = chip.slice(0, 18);
+  }
+}
+
+async function handleGenerateHero() {
+  if (!ensureGenerationReady()) return;
+  if (!promptZh.value.trim() && !promptEn.value.trim()) {
+    feedback.value = {
+      tone: "warning",
+      text: t("comfy.fashionModelInputEmptyHint"),
+    };
+    return;
+  }
+  heroGenerating.value = true;
+  feedback.value = null;
+  try {
+    const res = await colabOneCommand<{
+      ok?: boolean;
+      prompt_en?: string;
+      candidates?: ColabOneFashionModelImageItem[];
+    }>("fashion.model.generate_hero", {
+      engine: selectedEngine.value,
+      audience: selectedAudience.value,
+      prompt_zh: promptZh.value.trim(),
+      prompt_en: promptEn.value.trim(),
+      aspect_preset: aspectPreset.value,
+      count: heroCount.value,
+    });
+    if (disposed) return;
+    const list = (res?.candidates || []).filter((image) => image.data_url);
+    if (!list.length) throw new Error(t("comfy.fashionModelGenerationEmpty"));
+    heroCandidates.value = list;
+    selectedHeroId.value = list[0]?.id || "";
+    generatedViews.value = [];
+    feedback.value = {
+      tone: "success",
+      text: t("comfy.fashionModelHeroDoneHint", { count: String(list.length) }),
+    };
+  } catch (err: unknown) {
+    if (disposed) return;
+    feedback.value = {
+      tone: "error",
+      text: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    heroGenerating.value = false;
+  }
+}
+
+async function handleGenerateViews(singleRole?: string) {
+  if (!ensureGenerationReady()) return;
+  if (!selectedHero.value) {
+    feedback.value = {
+      tone: "warning",
+      text: t("comfy.fashionModelPickHeroFirst"),
+    };
+    return;
+  }
+  const hero = selectedHero.value;
+  const roles = singleRole ? [singleRole] : [...targetViews.value];
+  if (!roles.length) {
+    feedback.value = {
+      tone: "warning",
+      text: t("comfy.fashionModelPickViewsFirst"),
+    };
+    return;
+  }
+  if (singleRole) {
+    regenRoleBusy.value = singleRole;
+  } else {
+    viewsGenerating.value = true;
+  }
+  feedback.value = null;
+  try {
+    const res = await colabOneCommand<{
+      ok?: boolean;
+      views?: ColabOneFashionModelImageItem[];
+    }>("fashion.model.generate_views", {
+      engine: selectedEngine.value,
+      hero_data_url: hero.data_url,
+      hero_filename: hero.filename,
+      views: roles,
+      prompt_zh: promptZh.value.trim(),
+      prompt_en: promptEn.value.trim(),
+      view_prompts: viewPrompts.value,
+      aspect_preset: aspectPreset.value,
+    });
+    if (disposed || hero !== selectedHero.value) return;
+    const nextList = (res?.views || []).filter(
+      (image) => image.data_url && roles.includes(image.role),
+    );
+    if (
+      roles.some(
+        (role) => nextList.filter((image) => image.role === role).length !== 1,
+      )
+    ) {
+      throw new Error(t("comfy.fashionModelGenerationEmpty"));
+    }
+    if (singleRole && nextList.length > 0) {
+      const idx = generatedViews.value.findIndex((v) => v.role === singleRole);
+      if (idx >= 0) {
+        generatedViews.value = [
+          ...generatedViews.value.slice(0, idx),
+          nextList[0],
+          ...generatedViews.value.slice(idx + 1),
+        ];
+      } else {
+        generatedViews.value = [...generatedViews.value, nextList[0]];
+      }
+    } else {
+      generatedViews.value = nextList;
+    }
+    feedback.value = {
+      tone: "success",
+      text: t("comfy.fashionModelViewsDoneHint", {
+        count: String(generatedViews.value.length + 1),
+      }),
+    };
+  } catch (err: unknown) {
+    if (disposed || hero !== selectedHero.value) return;
+    feedback.value = {
+      tone: "error",
+      text: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    viewsGenerating.value = false;
+    regenRoleBusy.value = "";
+  }
+}
+
+async function handleSaveToLibrary() {
+  if (generationBusy.value || libraryBusy.value) return;
+  const views = allCurrentViewsForApply.value;
+  if (!views.length) return;
+  savingToLibrary.value = true;
+  feedback.value = null;
+  try {
+    const name =
+      modelName.value.trim() ||
+      promptZh.value.trim().slice(0, 20) ||
+      t("comfy.fashionModelDefaultName");
+    const saveRes = await colabOneCommand<{ model?: { id?: string } }>(
+      "fashion.models.save",
+      {
+        name,
+        audience: selectedAudience.value,
+        engine: selectedEngine.value,
+        prompt_zh: promptZh.value.trim(),
+        prompt_en: promptEn.value.trim(),
+        views,
+      },
+    );
+    if (!saveRes?.model?.id)
+      throw new Error(t("comfy.aiProviderResponseInvalid"));
+    if (saveRes?.model?.id && libraryThumbs.value[saveRes.model.id]) {
+      const nextThumbs = { ...libraryThumbs.value };
+      delete nextThumbs[saveRes.model.id];
+      libraryThumbs.value = nextThumbs;
+    }
+    if (disposed) return;
+    feedback.value = {
+      tone: "success",
+      text: t("comfy.fashionModelSavedToLibSuccess", { name }),
+    };
+    await loadLibrary();
+  } catch (err: unknown) {
+    if (disposed) return;
+    feedback.value = {
+      tone: "error",
+      text: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    savingToLibrary.value = false;
+  }
+}
+
+function handleApplyCurrentToTryOn() {
+  if (creationBusy.value || libraryBusy.value) return;
+  const views = allCurrentViewsForApply.value;
+  if (!views.length) return;
+  emit("apply-views", views);
+  emit("update:open", false);
+}
+
+// ---------------------------------------------------------------------------
+// AI Model Library & Google Drive Sync
+// ---------------------------------------------------------------------------
+
+async function loadLibrary() {
+  const request = ++libraryRequest;
+  libraryLoading.value = true;
+  try {
+    const res = await colabOneCommand<{
+      ok?: boolean;
+      models?: ColabOneFashionModelRecord[];
+      can_drive_sync?: boolean;
+      drive_folder?: string;
+    }>("fashion.models.list");
+    if (disposed || request !== libraryRequest) return;
+    libraryModels.value = res?.models || [];
+    libraryCanDriveSync.value = Boolean(res?.can_drive_sync);
+    if (res?.drive_folder) {
+      libraryDriveFolder.value = res.drive_folder;
+    }
+    const nextThumbs: Record<string, string> = {};
+    for (const m of libraryModels.value) {
+      const version = JSON.stringify([m.updated_at, m.views]);
+      if (
+        libraryThumbVersions.get(m.id) === version &&
+        libraryThumbs.value[m.id]
+      ) {
+        nextThumbs[m.id] = libraryThumbs.value[m.id];
+      }
+      libraryThumbVersions.set(m.id, version);
+    }
+    libraryThumbs.value = nextThumbs;
+    for (const id of libraryThumbVersions.keys()) {
+      if (!libraryModels.value.some((m) => m.id === id))
+        libraryThumbVersions.delete(id);
+    }
+    // Fetch a cover only while the corresponding library snapshot is current.
+    for (const m of libraryModels.value) {
+      if (libraryThumbs.value[m.id] || !m.views.length) continue;
+      const frontView = m.views.find((v) => v.role === "front") || m.views[0];
+      void colabOneCommand<{ data_url?: string }>("fashion.models.asset", {
+        id: m.id,
+        role: frontView.role,
+      })
+        .then((asset) => {
+          if (!disposed && request === libraryRequest && asset?.data_url) {
+            libraryThumbs.value = {
+              ...libraryThumbs.value,
+              [m.id]: asset.data_url,
+            };
+          }
+        })
+        .catch(() => {});
+    }
+  } catch (err: unknown) {
+    if (disposed || request !== libraryRequest) return;
+    feedback.value = {
+      tone: "error",
+      text: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    if (request === libraryRequest) libraryLoading.value = false;
+  }
+}
+
+async function handleLibraryDriveSync() {
+  if (libraryBusy.value) return;
+  librarySyncing.value = true;
+  feedback.value = null;
+  try {
+    const res = await colabOneCommand<{
+      ok?: boolean;
+      uploaded?: number;
+      downloaded?: number;
+      models?: ColabOneFashionModelRecord[];
+    }>("fashion.models.drive.sync");
+    if (disposed) return;
+    if (res?.models) {
+      libraryModels.value = res.models;
+    }
+    feedback.value = {
+      tone: "success",
+      text: t("comfy.fashionModelDriveSyncDone", {
+        up: String(res?.uploaded ?? 0),
+        down: String(res?.downloaded ?? 0),
+      }),
+    };
+    await loadLibrary();
+  } catch (err: unknown) {
+    if (disposed) return;
+    feedback.value = {
+      tone: "error",
+      text: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    librarySyncing.value = false;
+  }
+}
+
+async function handleApplyLibraryModel(model: ColabOneFashionModelRecord) {
+  if (libraryBusy.value || generationBusy.value) return;
+  const request = ++applyRequest;
+  applyingModelId.value = model.id;
+  feedback.value = null;
+  try {
+    const applied: ColabOneAppliedModelView[] = [];
+    for (const v of model.views.slice(0, 6)) {
+      const asset = await colabOneCommand<{
+        role?: string;
+        filename?: string;
+        mime?: string;
+        data_url?: string;
+      }>("fashion.models.asset", {
+        id: model.id,
+        filename: v.filename,
+      });
+      if (disposed || request !== applyRequest || !props.open) return;
+      if (!asset?.data_url)
+        throw new Error(t("comfy.fashionModelAssetMissing"));
+      applied.push({
+        role: v.role,
+        filename: asset.filename || v.filename,
+        mime: asset.mime || v.mime || "image/png",
+        data_url: asset.data_url,
+      });
+    }
+    if (!applied.length) throw new Error(t("comfy.fashionModelAssetMissing"));
+    if (applied.length > 0) {
+      emit("apply-views", applied);
+      emit("update:open", false);
+    }
+  } catch (err: unknown) {
+    if (disposed || request !== applyRequest) return;
+    feedback.value = {
+      tone: "error",
+      text: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    if (request === applyRequest) applyingModelId.value = "";
+  }
+}
+
+async function handleDeleteLibraryModel(model: ColabOneFashionModelRecord) {
+  if (libraryBusy.value) return;
+  deletingModelId.value = model.id;
+  libraryRequest++;
+  libraryLoading.value = false;
+  try {
+    await colabOneCommand("fashion.models.delete", {
+      id: model.id,
+      delete_drive: false,
+    });
+    if (disposed) return;
+    libraryRequest++;
+    libraryLoading.value = false;
+    libraryModels.value = libraryModels.value.filter((m) => m.id !== model.id);
+    if (libraryThumbs.value[model.id]) {
+      const nextThumbs = { ...libraryThumbs.value };
+      delete nextThumbs[model.id];
+      libraryThumbs.value = nextThumbs;
+    }
+    feedback.value = {
+      tone: "info",
+      text: t("comfy.fashionModelDeletedHint", { name: model.name }),
+    };
+  } catch (err: unknown) {
+    if (disposed) return;
+    feedback.value = {
+      tone: "error",
+      text: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    deletingModelId.value = "";
+  }
+}
+
+function toggleTargetView(roleId: string, checked: boolean) {
+  if (checked) {
+    if (!targetViews.value.includes(roleId)) {
+      targetViews.value = [...targetViews.value, roleId];
+    }
+  } else {
+    targetViews.value = targetViews.value.filter((r) => r !== roleId);
+  }
+}
+
+function viewRoleLabel(role: string): string {
+  switch (role) {
+    case "front":
+      return t("comfy.fashionRoleFront");
+    case "side":
+      return t("comfy.fashionRoleSide");
+    case "back":
+      return t("comfy.fashionRoleBack");
+    case "closeup":
+      return t("comfy.fashionRoleCloseup");
+    case "full_body":
+      return t("comfy.fashionRoleFullBody");
+    default:
+      return role;
+  }
+}
+
+watch(selectedAudience, () => {
+  promptEn.value = "";
+  viewPrompts.value = {};
+  safetyNote.value = "";
+  refreshOfflineChips();
+});
+
+watch(colabOneLocaleCode, refreshOfflineChips);
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (!isOpen) {
+      applyRequest++;
+      applyingModelId.value = "";
+      return;
+    }
+    feedback.value = null;
+    if (props.initialTab) {
+      activeTab.value = props.initialTab;
+    }
+    if (!currentChips.value.length) {
+      refreshOfflineChips();
+    }
+    // Smart default engine: keep Qwen-Image-2.1 default (East Asian & kidswear priority);
+    // if GPU is offline and Volcengine API is already configured, user can still switch with 1 click.
+    void loadLibrary();
+  },
+  { immediate: true },
+);
+</script>
+
+<template>
+  <AModal
+    :open="open"
+    :width="980"
+    :footer="null"
+    :mask-closable="true"
+    wrap-class-name="co-model-studio-modal-wrap"
+    @cancel="emit('update:open', false)"
+  >
+    <template #title>
+      <div class="co-ms-head">
+        <div class="co-ms-head-left">
+          <PhUserFocus :size="20" weight="duotone" class="co-ms-head-icon" />
+          <span>{{ t("comfy.fashionModelStudioTitle") }}</span>
+        </div>
+        <div class="co-ms-head-right">
+          <AButton
+            size="small"
+            data-testid="model-studio-open-api-config"
+            @click="emit('open-provider-config')"
+          >
+            <template #icon><PhKey :size="13" /></template>
+            {{ t("comfy.aiProviderConfigBtn") }}
+          </AButton>
+        </div>
+      </div>
+    </template>
+
+    <div class="co-ms-root" data-testid="fashion-model-studio-modal">
+      <!-- Top Mode Tabs -->
+      <div class="co-ms-nav-tabs" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          class="co-ms-nav-tab"
+          :class="{ 'is-active': activeTab === 'create' }"
+          data-testid="model-studio-tab-create"
+          @click="activeTab = 'create'"
+        >
+          <PhSparkle :size="15" weight="duotone" />
+          <span>{{ t("comfy.fashionModelStudioTabCreate") }}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="co-ms-nav-tab"
+          :class="{ 'is-active': activeTab === 'library' }"
+          data-testid="model-studio-tab-library"
+          @click="
+            activeTab = 'library';
+            loadLibrary();
+          "
+        >
+          <PhFolderUser :size="15" weight="duotone" />
+          <span>{{ t("comfy.fashionModelStudioTabLibrary") }}</span>
+          <span class="co-ms-count-pill">{{ libraryModels.length }}</span>
+        </button>
+      </div>
+
+      <AAlert
+        v-if="feedback"
+        :type="feedback.tone"
+        show-icon
+        closable
+        :message="feedback.text"
+        class="co-ms-alert"
+        @close="feedback = null"
+      />
+
+      <!-- TAB 1: Two-Step AI Model Studio -->
+      <div v-if="activeTab === 'create'" class="co-ms-create-pane">
+        <!-- Engine Selector (4 options: Qwen-Image-2.1 default | FLUX.2 | Volcengine Seedream | OpenAI) -->
+        <div class="co-ms-section">
+          <div class="co-ms-section-head">
+            <span class="co-ms-section-title">{{
+              t("comfy.fashionModelEngineLabel")
+            }}</span>
+          </div>
+          <div class="co-ms-engine-grid">
+            <button
+              v-for="eng in engineOptions"
+              :key="eng.id"
+              type="button"
+              class="co-ms-engine-card"
+              :disabled="creationBusy"
+              :class="{ 'is-selected': selectedEngine === eng.id }"
+              :data-testid="`model-engine-${eng.id}`"
+              @click="selectedEngine = eng.id"
+            >
+              <div class="co-ms-engine-top">
+                <span class="co-ms-engine-title">{{ eng.title }}</span>
+                <ATag
+                  :color="
+                    eng.id === 'colab_qwen21'
+                      ? 'blue'
+                      : eng.isApi
+                        ? 'green'
+                        : 'default'
+                  "
+                  class="co-ms-mini-tag"
+                >
+                  {{ eng.badge }}
+                </ATag>
+              </div>
+              <p class="co-ms-engine-desc">{{ eng.desc }}</p>
+              <div class="co-ms-engine-foot">
+                <span
+                  class="co-ms-engine-status"
+                  :class="eng.ready ? 'is-ready' : 'is-pending'"
+                >
+                  <PhCheckCircle v-if="eng.ready" :size="12" weight="fill" />
+                  {{
+                    eng.ready
+                      ? t("comfy.fashionModelEngineReady")
+                      : eng.isApi
+                        ? t("comfy.fashionModelEngineNeedApi")
+                        : t("comfy.fashionModelEngineNeedGpu")
+                  }}
+                </span>
+              </div>
+            </button>
+          </div>
+        </div>
+
+        <!-- Audience & Dual-Track Dynamic Prompt Workshop -->
+        <div class="co-ms-section">
+          <div class="co-ms-section-head">
+            <span class="co-ms-section-title">{{
+              t("comfy.fashionModelPromptSectionTitle")
+            }}</span>
+            <div class="co-ms-prompt-tools">
+              <AButton size="small" @click="refreshOfflineChips">
+                <template #icon><PhShuffle :size="13" /></template>
+                {{ t("comfy.fashionPromptShuffleBtn") }}
+              </AButton>
+              <AButton
+                size="small"
+                :loading="aiChipsLoading"
+                @click="refreshAIChips"
+              >
+                <template #icon><PhSparkle :size="13" /></template>
+                {{ t("comfy.fashionPromptAiRefreshBtn") }}
+              </AButton>
+            </div>
+          </div>
+
+          <div class="co-ms-audience-pills">
+            <button
+              v-for="aud in audienceOptions"
+              :key="aud.id"
+              type="button"
+              class="co-ms-aud-pill"
+              :disabled="creationBusy"
+              :class="{ 'is-active': selectedAudience === aud.id }"
+              @click="selectedAudience = aud.id"
+            >
+              {{ t(aud.labelKey) }}
+            </button>
+          </div>
+
+          <div class="co-ms-chips-wrap">
+            <button
+              v-for="(chip, idx) in currentChips"
+              :key="idx"
+              type="button"
+              class="co-ms-chip-btn"
+              :disabled="creationBusy"
+              @click="applyChipToPrompt(chip)"
+            >
+              {{ chip }}
+            </button>
+          </div>
+
+          <div class="co-ms-prompt-box">
+            <AInput.TextArea
+              :value="promptZh"
+              :disabled="creationBusy"
+              :rows="3"
+              :placeholder="t('comfy.fashionModelPromptPlaceholder')"
+              data-testid="model-studio-prompt-input"
+              @update:value="onUserEditPromptZh"
+            />
+            <div v-if="promptEn" class="co-ms-en-preview">
+              <AInput.TextArea
+                :value="promptEn"
+                @update:value="onUserEditPromptEn"
+                :disabled="creationBusy"
+                :rows="2"
+                class="co-ms-en-textarea"
+                data-testid="model-studio-prompt-en-input"
+              />
+            </div>
+            <div class="co-ms-prompt-bar">
+              <div class="co-ms-prompt-bar-left">
+                <AButton
+                  size="small"
+                  :loading="aiExpandLoading"
+                  :disabled="creationBusy"
+                  @click="handleAIExpandPrompt"
+                >
+                  <template #icon><PhMagicWand :size="13" /></template>
+                  {{ t("comfy.fashionModelAiExpandBtn") }}
+                </AButton>
+                <span v-if="promptEn" class="co-ms-expanded-badge">
+                  <PhCheck :size="12" weight="bold" />
+                  {{ t("comfy.fashionModelExpandedReady") }}
+                </span>
+              </div>
+
+              <div class="co-ms-prompt-bar-right">
+                <ASelect
+                  :disabled="creationBusy"
+                  v-model:value="aspectPreset"
+                  size="small"
+                  style="width: 96px"
+                >
+                  <ASelectOption value="3:4">{{
+                    t("comfy.fashionModelAspectPortrait")
+                  }}</ASelectOption>
+                  <ASelectOption value="4:5">{{
+                    t("comfy.fashionModelAspectCommerce")
+                  }}</ASelectOption>
+                  <ASelectOption value="1:1">{{
+                    t("comfy.fashionModelAspectSquare")
+                  }}</ASelectOption>
+                </ASelect>
+                <ASelect
+                  :disabled="creationBusy"
+                  v-model:value="heroCount"
+                  size="small"
+                  style="width: 96px"
+                >
+                  <ASelectOption :value="2">{{
+                    t("comfy.fashionModelCandidateCount", { count: "2" })
+                  }}</ASelectOption>
+                  <ASelectOption :value="3">{{
+                    t("comfy.fashionModelCandidateCount", { count: "3" })
+                  }}</ASelectOption>
+                  <ASelectOption :value="4">{{
+                    t("comfy.fashionModelCandidateCount", { count: "4" })
+                  }}</ASelectOption>
+                </ASelect>
+                <AButton
+                  type="primary"
+                  :loading="heroGenerating"
+                  :disabled="creationBusy || aiExpandLoading"
+                  data-testid="model-studio-gen-hero-btn"
+                  @click="handleGenerateHero"
+                >
+                  <template #icon>
+                    <PhSpinnerGap
+                      v-if="heroGenerating"
+                      :size="14"
+                      class="co-spin"
+                    />
+                    <PhSparkle v-else :size="14" />
+                  </template>
+                  {{ t("comfy.fashionModelStep1Btn") }}
+                </AButton>
+              </div>
+            </div>
+            <p v-if="safetyNote" class="co-ms-safety-note">{{ safetyNote }}</p>
+          </div>
+        </div>
+
+        <!-- Step 1 Result: Pick Hero Front Face -->
+        <div v-if="heroCandidates.length > 0" class="co-ms-section">
+          <div class="co-ms-section-head">
+            <span class="co-ms-section-title">{{
+              t("comfy.fashionModelStep1GridTitle")
+            }}</span>
+            <span class="co-ms-section-sub">{{
+              t("comfy.fashionModelStep1GridSub")
+            }}</span>
+          </div>
+          <div class="co-ms-hero-grid">
+            <button
+              v-for="(cand, idx) in heroCandidates"
+              :key="cand.id || idx"
+              type="button"
+              class="co-ms-hero-card"
+              :disabled="creationBusy"
+              :class="{ 'is-selected': selectedHero?.id === cand.id }"
+              @click="selectHero(cand.id || '')"
+            >
+              <img
+                :src="cand.data_url"
+                :alt="cand.filename"
+                class="co-ms-hero-img"
+              />
+              <span
+                v-if="selectedHero?.id === cand.id"
+                class="co-ms-hero-check"
+              >
+                <PhCheck :size="13" weight="bold" />
+                {{ t("comfy.fashionModelHeroPickedBadge") }}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Step 2: Anchor Hero & Generate Multi-View Turnaround -->
+        <div v-if="selectedHero" class="co-ms-section">
+          <div class="co-ms-section-head">
+            <span class="co-ms-section-title">{{
+              t("comfy.fashionModelStep2Title")
+            }}</span>
+            <AButton
+              type="primary"
+              ghost
+              :loading="viewsGenerating"
+              :disabled="creationBusy || aiExpandLoading || !targetViews.length"
+              data-testid="model-studio-gen-views-btn"
+              @click="handleGenerateViews()"
+            >
+              <template #icon><PhArrowsClockwise :size="14" /></template>
+              {{ t("comfy.fashionModelStep2Btn") }}
+            </AButton>
+          </div>
+
+          <div class="co-ms-angle-checks">
+            <ACheckbox
+              v-for="ang in viewAngleOptions"
+              :key="ang.id"
+              :checked="targetViews.includes(ang.id)"
+              :disabled="creationBusy"
+              @change="
+                (e: any) => toggleTargetView(ang.id, Boolean(e.target?.checked))
+              "
+            >
+              {{ t(ang.labelKey) }}
+            </ACheckbox>
+          </div>
+
+          <div v-if="generatedViews.length > 0" class="co-ms-views-grid">
+            <div class="co-ms-view-card is-anchor">
+              <img
+                :src="selectedHero.data_url"
+                alt="front"
+                class="co-ms-view-img"
+              />
+              <div class="co-ms-view-foot">
+                <ATag color="blue" class="co-ms-mini-tag">{{
+                  viewRoleLabel("front")
+                }}</ATag>
+                <span class="co-ms-anchor-tag">{{
+                  t("comfy.fashionModelAnchorTag")
+                }}</span>
+              </div>
+            </div>
+            <div
+              v-for="vw in generatedViews"
+              :key="vw.role"
+              class="co-ms-view-card"
+            >
+              <img :src="vw.data_url" :alt="vw.role" class="co-ms-view-img" />
+              <div class="co-ms-view-foot">
+                <ATag class="co-ms-mini-tag">{{ viewRoleLabel(vw.role) }}</ATag>
+                <AButton
+                  size="small"
+                  type="text"
+                  :loading="regenRoleBusy === vw.role"
+                  :disabled="creationBusy || aiExpandLoading"
+                  @click="handleGenerateViews(vw.role)"
+                >
+                  {{ t("comfy.fashionModelRegenAngleBtn") }}
+                </AButton>
+              </div>
+            </div>
+          </div>
+
+          <!-- Final Footer Actions: Save to Library & Apply to Try-On -->
+          <div class="co-ms-apply-bar">
+            <AInput
+              v-model:value="modelName"
+              :placeholder="t('comfy.fashionModelNamePlaceholder')"
+              style="max-width: 280px"
+            />
+            <div class="co-ms-apply-actions">
+              <AButton
+                :loading="savingToLibrary"
+                :disabled="creationBusy || libraryBusy"
+                data-testid="model-studio-save-lib-btn"
+                @click="handleSaveToLibrary"
+              >
+                <template #icon><PhFloppyDisk :size="14" /></template>
+                {{ t("comfy.fashionModelSaveLibBtn") }}
+              </AButton>
+              <AButton
+                type="primary"
+                data-testid="model-studio-apply-tryon-btn"
+                :disabled="creationBusy || libraryBusy"
+                @click="handleApplyCurrentToTryOn"
+              >
+                <template #icon><PhCheckCircle :size="14" /></template>
+                {{
+                  t("comfy.fashionModelApplyTryOnBtn", {
+                    count: String(allCurrentViewsForApply.length),
+                  })
+                }}
+              </AButton>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: Persistent AI Model Library + Google Drive Sync -->
+      <div v-else class="co-ms-library-pane">
+        <div class="co-ms-lib-toolbar">
+          <div class="co-ms-lib-info">
+            <span class="co-ms-section-title">
+              {{
+                t("comfy.fashionModelLibSummary", {
+                  count: String(libraryModels.length),
+                })
+              }}
+            </span>
+            <span class="co-ms-lib-drive-path">{{ libraryDriveFolder }}</span>
+          </div>
+          <div class="co-ms-lib-actions">
+            <AButton
+              size="small"
+              :loading="libraryLoading"
+              :disabled="libraryBusy"
+              @click="loadLibrary"
+            >
+              <template #icon><PhArrowsClockwise :size="13" /></template>
+              {{ t("common.refresh") }}
+            </AButton>
+            <AButton
+              size="small"
+              type="primary"
+              ghost
+              :loading="librarySyncing"
+              :disabled="libraryBusy || !libraryCanDriveSync"
+              data-testid="model-library-drive-sync-btn"
+              @click="handleLibraryDriveSync"
+            >
+              <template #icon><PhCloudArrowUp :size="14" /></template>
+              {{ t("comfy.fashionModelDriveSyncBtn") }}
+            </AButton>
+          </div>
+        </div>
+
+        <div
+          v-if="!libraryModels.length && !libraryLoading"
+          class="co-ms-lib-empty"
+        >
+          <PhFolderUser :size="36" weight="duotone" class="co-ms-empty-icon" />
+          <p>{{ t("comfy.fashionModelLibEmptyDesc") }}</p>
+          <AButton type="primary" @click="activeTab = 'create'">
+            {{ t("comfy.fashionModelLibGoCreateBtn") }}
+          </AButton>
+        </div>
+
+        <div v-else class="co-ms-lib-grid">
+          <div
+            v-for="m in libraryModels"
+            :key="m.id"
+            class="co-ms-lib-card"
+            :data-testid="`model-lib-card-${m.id}`"
+          >
+            <div class="co-ms-lib-thumb-wrap">
+              <img
+                v-if="libraryThumbs[m.id]"
+                :src="libraryThumbs[m.id]"
+                :alt="m.name"
+                class="co-ms-lib-thumb"
+              />
+              <div v-else class="co-ms-lib-thumb-placeholder">
+                <PhUserFocus :size="28" />
+              </div>
+              <ATag
+                v-if="m.drive_synced"
+                color="success"
+                class="co-ms-lib-drive-tag"
+              >
+                {{ t("comfy.fashionModelDriveSyncedTag") }}
+              </ATag>
+            </div>
+            <div class="co-ms-lib-meta">
+              <div class="co-ms-lib-name" :title="m.name">{{ m.name }}</div>
+              <div class="co-ms-lib-tags">
+                <ATag class="co-ms-mini-tag">
+                  {{
+                    t("comfy.fashionModelViewsCountTag", {
+                      count: String(m.views.length),
+                    })
+                  }}
+                </ATag>
+                <ATag v-if="m.engine" class="co-ms-mini-tag">{{
+                  m.engine
+                }}</ATag>
+              </div>
+              <div class="co-ms-lib-card-actions">
+                <AButton
+                  size="small"
+                  type="primary"
+                  :loading="applyingModelId === m.id"
+                  :disabled="libraryBusy || generationBusy"
+                  @click="handleApplyLibraryModel(m)"
+                >
+                  {{ t("comfy.fashionModelUseThisBtn") }}
+                </AButton>
+                <AButton
+                  size="small"
+                  danger
+                  type="text"
+                  :loading="deletingModelId === m.id"
+                  :disabled="libraryBusy"
+                  :aria-label="t('common.delete')"
+                  @click="handleDeleteLibraryModel(m)"
+                >
+                  <template #icon><PhTrash :size="13" /></template>
+                </AButton>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </AModal>
+</template>
+
+<style scoped>
+.co-ms-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-right: 28px;
+}
+
+.co-ms-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+
+.co-ms-head-icon {
+  color: var(--co-accent, #1677ff);
+}
+
+.co-ms-root {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: 76vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.co-ms-nav-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--co-border);
+  padding-bottom: 10px;
+}
+
+.co-ms-nav-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  color: var(--co-text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.co-ms-nav-tab.is-active {
+  border-color: var(--co-accent, #1677ff);
+  background: var(--co-accent-soft, rgba(22, 119, 255, 0.1));
+  color: var(--co-accent, #1677ff);
+}
+
+.co-ms-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--co-surface-subtle, rgba(0, 0, 0, 0.08));
+}
+
+.co-ms-alert {
+  flex-shrink: 0;
+}
+
+.co-ms-create-pane,
+.co-ms-library-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.co-ms-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface-subtle, rgba(0, 0, 0, 0.02));
+}
+
+.co-ms-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.co-ms-section-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--co-text);
+}
+
+.co-ms-section-sub {
+  font-size: 12px;
+  color: var(--co-text-secondary);
+}
+
+.co-ms-engine-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 820px) {
+  .co-ms-engine-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.co-ms-engine-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  cursor: pointer;
+  transition:
+    border-color 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.co-ms-engine-card:hover {
+  border-color: var(--co-accent, #1677ff);
+}
+
+.co-ms-engine-card.is-selected {
+  border-color: var(--co-accent, #1677ff);
+  box-shadow: 0 0 0 2px rgba(22, 119, 255, 0.16);
+}
+
+.co-ms-engine-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  width: 100%;
+}
+
+.co-ms-engine-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--co-text);
+}
+
+.co-ms-mini-tag {
+  margin-inline-end: 0;
+  font-size: 10.5px;
+  line-height: 16px;
+  padding: 0 5px;
+}
+
+.co-ms-engine-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--co-text-secondary);
+}
+
+.co-ms-engine-foot {
+  margin-top: auto;
+}
+
+.co-ms-engine-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.co-ms-engine-status.is-ready {
+  color: #10b981;
+}
+
+.co-ms-engine-status.is-pending {
+  color: var(--co-text-secondary);
+}
+
+.co-ms-prompt-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.co-ms-audience-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.co-ms-aud-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  color: var(--co-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.co-ms-aud-pill.is-active {
+  border-color: var(--co-accent, #1677ff);
+  background: var(--co-accent, #1677ff);
+  color: #fff;
+}
+
+.co-ms-chips-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.co-ms-chip-btn {
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--co-border);
+  background: var(--co-surface);
+  color: var(--co-text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s ease;
+}
+
+.co-ms-chip-btn:hover {
+  border-color: var(--co-accent, #1677ff);
+  border-style: solid;
+}
+
+.co-ms-prompt-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.co-ms-en-preview {
+  display: flex;
+  flex-direction: column;
+}
+
+.co-ms-en-textarea {
+  font-size: 11.5px;
+  font-family: var(--co-font-mono, monospace);
+}
+
+.co-ms-prompt-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.co-ms-prompt-bar-left,
+.co-ms-prompt-bar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-ms-expanded-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: #10b981;
+  font-weight: 600;
+}
+
+.co-ms-safety-note {
+  margin: 0;
+  font-size: 12px;
+  color: #d97706;
+}
+
+.co-ms-hero-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.co-ms-hero-card {
+  position: relative;
+  padding: 0;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 2px solid var(--co-border);
+  background: var(--co-surface);
+  cursor: pointer;
+  aspect-ratio: 3 / 4;
+}
+
+.co-ms-hero-card.is-selected {
+  border-color: var(--co-accent, #1677ff);
+  box-shadow: 0 0 0 3px rgba(22, 119, 255, 0.22);
+}
+
+.co-ms-hero-img,
+.co-ms-view-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.co-ms-hero-check {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--co-accent, #1677ff);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.co-ms-angle-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+
+.co-ms-views-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.co-ms-view-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+}
+
+.co-ms-view-card .co-ms-view-img {
+  aspect-ratio: 3 / 4;
+}
+
+.co-ms-view-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px;
+  gap: 6px;
+}
+
+.co-ms-anchor-tag {
+  font-size: 11px;
+  color: var(--co-text-secondary);
+}
+
+.co-ms-apply-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--co-border);
+}
+
+.co-ms-apply-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.co-ms-lib-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.co-ms-lib-info {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.co-ms-lib-drive-path {
+  font-size: 12px;
+  font-family: var(--co-font-mono, monospace);
+  color: var(--co-text-secondary);
+}
+
+.co-ms-lib-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.co-ms-lib-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 40px 20px;
+  text-align: center;
+  color: var(--co-text-secondary);
+}
+
+.co-ms-empty-icon {
+  opacity: 0.6;
+}
+
+.co-ms-lib-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 820px) {
+  .co-ms-lib-grid,
+  .co-ms-hero-grid,
+  .co-ms-views-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.co-ms-lib-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+}
+
+.co-ms-lib-thumb-wrap {
+  position: relative;
+  aspect-ratio: 3 / 4;
+  background: var(--co-surface-subtle, rgba(0, 0, 0, 0.04));
+}
+
+.co-ms-lib-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.co-ms-lib-thumb-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--co-text-secondary);
+}
+
+.co-ms-lib-drive-tag {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  margin-inline-end: 0;
+  font-size: 10.5px;
+}
+
+.co-ms-lib-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+}
+
+.co-ms-lib-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--co-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-ms-lib-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.co-ms-lib-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 2px;
+}
+
+.co-spin {
+  animation: co-ms-spin 1s linear infinite;
+}
+
+@keyframes co-ms-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+</style>

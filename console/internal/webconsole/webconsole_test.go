@@ -2176,7 +2176,7 @@ func TestCommandBodyLimitsAndMediaUploadExemption(t *testing.T) {
 	defer wc.Close()
 
 	// Use compact limits for fast, deterministic boundary checks while preserving exact production logic.
-	wc.maxCommandBodyBytes = 8 << 10            // 8 KiB normal limit
+	wc.maxCommandBodyBytes = 8 << 10             // 8 KiB normal limit
 	wc.maxMediaUploadCommandBodyBytes = 32 << 10 // 32 KiB media upload limit
 
 	passcode, err := wc.Passcode()
@@ -2211,12 +2211,15 @@ func TestCommandBodyLimitsAndMediaUploadExemption(t *testing.T) {
 		t.Fatalf("normal command > limit (chunked) expected 413, got %d", w.Code)
 	}
 
-	// All 4 allowed media upload commands are permitted between normalLimit and mediaLimit.
+	// Image-bearing fashion commands use the same bounded media upload allowance.
 	for _, action := range []string{
 		"comfyui.input.upload",
 		"comfyui.draft.media.save",
 		"comfyui.live.avatars.clip.upload",
 		"comfyui.live.driving.upload",
+		"fashion.models.save",
+		"fashion.model.generate_views",
+		"fashion.tryon.run_api",
 	} {
 		mediaOK := fmt.Sprintf(`{"action":%q,"payload":{"data":%q}}`, action, strings.Repeat("b", 20<<10))
 		if w := postCmd(mediaOK, false); w.Code != http.StatusOK {

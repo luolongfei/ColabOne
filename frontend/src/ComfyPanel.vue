@@ -27,6 +27,10 @@ import ColabOneDriveExportModal, {
   isColabOneDriveConnectOperation,
   type ColabOneDriveExportResult,
 } from "./ColabOneDriveExportModal.vue";
+import ColabOneAIProviderModal from "./ColabOneAIProviderModal.vue";
+import ColabOneFashionModelStudio, {
+  type ColabOneAppliedModelView,
+} from "./ColabOneFashionModelStudio.vue";
 import ColabOneFashionPhotoGroup, {
   type ColabOneFashionPhotoItem,
 } from "./ColabOneFashionPhotoGroup.vue";
@@ -35,6 +39,7 @@ import ColabOneFashionPoseStudio, {
 } from "./ColabOneFashionPoseStudio.vue";
 import type { ColabOnePose3DConfirmPayload } from "./ColabOnePose3DModal.vue";
 import {
+  COLABONE_FASHION_POSE_PRESET_BY_ID,
   inferColabOneFashionPoseView,
   type ColabOneFashionPoseShot,
 } from "./colabOneFashionPoseCatalog";
@@ -83,6 +88,7 @@ import {
   PhImage,
   PhImages,
   PhInfo,
+  PhKey,
   PhLink,
   PhMagnifyingGlassPlus,
   PhPlay,
@@ -302,7 +308,11 @@ function setNoticeKey(
   if (key !== "comfy.noticeCopiedAuthLink") {
     emit("clearError");
   }
-  emit("notify", t(key, params), INFO_NOTICE_KEYS.has(key) ? "info" : "success");
+  emit(
+    "notify",
+    t(key, params),
+    INFO_NOTICE_KEYS.has(key) ? "info" : "success",
+  );
 }
 function reportError(err: unknown) {
   emit("error", String(err));
@@ -320,11 +330,7 @@ async function openExternalURL(url: string) {
 async function openOutputSharePreview(url: string, shareId = "") {
   if (isShareMode.value) return;
   try {
-    await colabOneOpenOutputShare(
-      shareId,
-      url,
-      resolvedWebConsoleState.value,
-    );
+    await colabOneOpenOutputShare(shareId, url, resolvedWebConsoleState.value);
   } catch (e) {
     reportError(e);
   }
@@ -347,7 +353,14 @@ const comfyTag = computed(() => comfy.value?.tag || "v0.46.0");
 const activeTask = computed(() =>
   props.state.runtime.state === "stopped"
     ? undefined
-    : props.state.runtime.tasks?.find((t) => t.state === "running"),
+    : props.state.runtime.tasks?.find(
+        (task) => task.state === "running" && !task.local_api,
+      ),
+);
+const activeLocalAPITask = computed(() =>
+  props.state.runtime.tasks?.find(
+    (task) => task.state === "running" && task.local_api,
+  ),
 );
 const comfyTask = computed(() =>
   activeTask.value &&
@@ -356,7 +369,7 @@ const comfyTask = computed(() =>
     activeTask.value.kind === "comfyui_tts_preview" ||
     activeTask.value.kind === "comfyui")
     ? activeTask.value
-    : undefined,
+    : activeLocalAPITask.value,
 );
 const comfyStartTask = computed(() =>
   activeTask.value && activeTask.value.kind === "comfyui_start"
@@ -481,7 +494,10 @@ const llmUnloadNotice = computed(() =>
 const voicePreviewSubmitting = ref(false);
 
 const comfyTaskPercent = computed(() =>
-  Math.max(0, Math.min(100, Math.round((comfyTask.value?.progress || 0) * 100))),
+  Math.max(
+    0,
+    Math.min(100, Math.round((comfyTask.value?.progress || 0) * 100)),
+  ),
 );
 
 const fallbackClockNow = ref(Date.now());
@@ -529,6 +545,7 @@ const comfyTaskElapsedText = computed(() => {
 });
 
 const comfyTaskLiveCuText = computed(() => {
+  if (comfyTask.value?.local_api) return "";
   const secs = comfyTaskElapsedSeconds.value;
   if (secs === null || secs <= 0) return "";
   const rate = props.state.account?.rate;
@@ -826,11 +843,13 @@ const pose3dSaving = computed(() => pose3dSavingCount.value > 0);
 const pose3dSavedSeq = ref(0);
 const fashionPoseResetSeq = ref(0);
 let fashionBatchErrorSeq = 0;
+const applyingModelViews = ref(false);
 const hasUploadingField = computed(
   () =>
     Object.values(uploadingFields.value).some(Boolean) ||
     Object.keys(reservedFashionNames.value).length > 0 ||
-    pose3dSaving.value,
+    pose3dSaving.value ||
+    applyingModelViews.value,
 );
 const uploadGen: Record<string, number> = {};
 const submittingRun = ref(false);
@@ -934,39 +953,73 @@ const visibleFields = computed(() => {
   const longCatNativeSamplingMode = isLongCatNative
     ? resolveColabOneLongCatNativeSamplingMode(fieldValues.value)
     : undefined;
-  return (selectedWorkflow.value?.fields || []).filter((f) => {
-    if (!isWorkflowFieldVisible(f, fieldValues.value)) {
-      return false;
-    }
-    if (longCatNativeSamplingMode === "non_distill_cfg") {
-      if (f.key === "pipeline.mix_steps" || f.key === "pipeline.mix_alpha") {
-        return false;
-      }
-    } else if (longCatNativeSamplingMode === "distill_lora_mix") {
+  return (selectedWorkflow.value?.fields || [])
+    .filter((f) => {
       if (
-        f.key === "pipeline.audio_guidance_scale" ||
-        f.key === "pipeline.text_guidance_scale" ||
-        f.key === "pipeline.num_inference_steps"
-      ) {
+        isFashionExternalApiMode.value &&
+        [
+          "pipeline.garment_cleanup",
+          "pipeline.save_cleaned_garment",
+          "pipeline.precision_mode",
+          "pipeline.anchor_hero_shot",
+          "pipeline.steps",
+          "pipeline.seed",
+        ].includes(f.key)
+      )
+        return false;
+      if (!isWorkflowFieldVisible(f, fieldValues.value)) {
         return false;
       }
-    }
-    if (engine) {
+      if (longCatNativeSamplingMode === "non_distill_cfg") {
+        if (f.key === "pipeline.mix_steps" || f.key === "pipeline.mix_alpha") {
+          return false;
+        }
+      } else if (longCatNativeSamplingMode === "distill_lora_mix") {
+        if (
+          f.key === "pipeline.audio_guidance_scale" ||
+          f.key === "pipeline.text_guidance_scale" ||
+          f.key === "pipeline.num_inference_steps"
+        ) {
+          return false;
+        }
+      }
+      if (engine) {
+        if (
+          f.key === "pipeline.voice_prompt" &&
+          engine.supports_voice_design === false
+        ) {
+          return false;
+        }
+        if (
+          f.key === "pipeline.emotion_prompt" &&
+          engine.id === "moss_tts_v1_5"
+        ) {
+          return false;
+        }
+      }
+      return true;
+    })
+    .map((field) => {
       if (
-        f.key === "pipeline.voice_prompt" &&
-        engine.supports_voice_design === false
-      ) {
-        return false;
-      }
-      if (
-        f.key === "pipeline.emotion_prompt" &&
-        engine.id === "moss_tts_v1_5"
-      ) {
-        return false;
-      }
-    }
-    return true;
-  });
+        !isFashionExternalApiMode.value ||
+        field.key !== "pipeline.aspect_preset"
+      )
+        return field;
+      const portraitOption =
+        fieldValues.value[field.key] === "3x4_4k" ? "3x4_4k" : "3x4_2k";
+      return {
+        ...field,
+        label: t("comfy.fashionApiAspectLabel"),
+        description: t("comfy.fashionApiAspectHint"),
+        options: [portraitOption, "1x1_2k", "2x3_2k"],
+        option_labels: {
+          "3x4_2k": "3:4",
+          "3x4_4k": "3:4",
+          "1x1_2k": "1:1",
+          "2x3_2k": "2:3",
+        },
+      };
+    });
 });
 const voiceRefTextRequired = computed(() =>
   isColabOneVoiceRefTextRequired(
@@ -1008,14 +1061,18 @@ const standardPrimaryFields = computed(() => {
   if (!isFashionTryOnWorkflow.value) {
     return list;
   }
-  return list.filter((field) => !COLABONE_FASHION_MANAGED_FIELD_KEYS.has(field.key));
+  return list.filter(
+    (field) => !COLABONE_FASHION_MANAGED_FIELD_KEYS.has(field.key),
+  );
 });
 const standardAdvancedFields = computed(() => {
   const list = fieldPartitions.value.advanced;
   if (!isFashionTryOnWorkflow.value) {
     return list;
   }
-  return list.filter((field) => !COLABONE_FASHION_MANAGED_FIELD_KEYS.has(field.key));
+  return list.filter(
+    (field) => !COLABONE_FASHION_MANAGED_FIELD_KEYS.has(field.key),
+  );
 });
 
 function clearAllReservedFashionSlots() {
@@ -1281,7 +1338,9 @@ async function handleFashionSavePose3d(payload: ColabOnePose3DConfirmPayload) {
         ? snapshotShots[requestedEditIdx].slot_key
         : null;
 
-  const resolveEditIndex = (shots: readonly ColabOneFashionPoseShot[]): number => {
+  const resolveEditIndex = (
+    shots: readonly ColabOneFashionPoseShot[],
+  ): number => {
     if (
       requestedEditIdx === null &&
       replaceTargetSignature === null &&
@@ -1873,7 +1932,9 @@ function isFashionSlotUploading(key: string): boolean {
   );
 }
 
-function settledFashionSlotKeys(group: ColabOneFashionPhotoGroupKind): string[] {
+function settledFashionSlotKeys(
+  group: ColabOneFashionPhotoGroupKind,
+): string[] {
   const slots = getColabOneFashionSlotKeys(group);
   return slots.filter(
     (key) =>
@@ -2026,7 +2087,13 @@ async function handleFashionAddFiles(
   files: File[],
 ) {
   const wf = selectedWorkflow.value;
-  if (!wf || !isFashionTryOnWorkflow.value || submittingRun.value || !files.length) {
+  if (
+    !wf ||
+    !isFashionTryOnWorkflow.value ||
+    submittingRun.value ||
+    applyingModelViews.value ||
+    !files.length
+  ) {
     return;
   }
   // Validate format & size upfront before slicing to available capacity so invalid
@@ -2257,7 +2324,13 @@ function handleFashionRemovePhoto(
   slotKey: string,
 ) {
   const wf = selectedWorkflow.value;
-  if (!wf || submittingRun.value || isFashionSlotUploading(slotKey)) return;
+  if (
+    !wf ||
+    submittingRun.value ||
+    applyingModelViews.value ||
+    isFashionSlotUploading(slotKey)
+  )
+    return;
   const slotField = wf.fields.find((f) => f.key === slotKey);
   if (slotField) {
     clearMediaField(slotField);
@@ -2275,7 +2348,12 @@ function handleFashionPromotePhoto(
   group: ColabOneFashionPhotoGroupKind,
   slotKey: string,
 ) {
-  if (submittingRun.value || isFashionSlotUploading(slotKey)) return;
+  if (
+    submittingRun.value ||
+    applyingModelViews.value ||
+    isFashionSlotUploading(slotKey)
+  )
+    return;
   const rolesFieldKey = getColabOneFashionRolesFieldKey(group);
   const currentList = reconcileColabOneFashionPhotoList(
     group,
@@ -2294,7 +2372,12 @@ function handleFashionChangeRole(
   slotKey: string,
   role: string,
 ) {
-  if (submittingRun.value || isFashionSlotUploading(slotKey)) return;
+  if (
+    submittingRun.value ||
+    applyingModelViews.value ||
+    isFashionSlotUploading(slotKey)
+  )
+    return;
   const rolesFieldKey = getColabOneFashionRolesFieldKey(group);
   const currentList = reconcileColabOneFashionPhotoList(
     group,
@@ -2305,6 +2388,429 @@ function handleFashionChangeRole(
   if (!target || target.role === role) return;
   target.role = role;
   persistFashionPhotoList(group, currentList);
+}
+
+// ---------------------------------------------------------------------------
+// AI Provider Modal, AI Model Studio & Dual-Engine Direct Official-API Try-On
+// ---------------------------------------------------------------------------
+
+type ColabOneFashionRunEngine =
+  "colab_minimax" | "api_volcengine" | "api_openai";
+
+const fashionRunEngine = ref<ColabOneFashionRunEngine>("colab_minimax");
+const aiProviderModalOpen = ref(false);
+const aiProviderModalInitial = ref<"openai" | "volcengine">("volcengine");
+const aiProvidersOverride = ref<
+  import("./types").ColabOneAIProvidersState | null
+>(null);
+const modelStudioOpen = ref(false);
+const modelStudioInitialTab = ref<"create" | "library">("create");
+
+const effectiveAIProviders = computed(
+  () => aiProvidersOverride.value || props.state.ai_providers || null,
+);
+const aiPromptReady = computed(() =>
+  Boolean(effectiveAIProviders.value?.openai?.prompt_ready),
+);
+const isFashionExternalApiMode = computed(
+  () =>
+    isFashionTryOnWorkflow.value &&
+    !isShareMode.value &&
+    (fashionRunEngine.value === "api_volcengine" ||
+      fashionRunEngine.value === "api_openai"),
+);
+const selectedFashionApiConfigured = computed(() => {
+  if (fashionRunEngine.value === "api_volcengine") {
+    return Boolean(effectiveAIProviders.value?.volcengine?.image_ready);
+  }
+  if (fashionRunEngine.value === "api_openai") {
+    return Boolean(effectiveAIProviders.value?.openai?.image_ready);
+  }
+  return false;
+});
+
+watch(
+  () => JSON.stringify(props.state.ai_providers),
+  () => {
+    aiProvidersOverride.value = null;
+  },
+);
+
+function openAIProviderModal(initial?: "openai" | "volcengine") {
+  if (isShareMode.value) return;
+  if (initial) {
+    aiProviderModalInitial.value = initial;
+  } else if (fashionRunEngine.value === "api_openai") {
+    aiProviderModalInitial.value = "openai";
+  } else {
+    aiProviderModalInitial.value = "volcengine";
+  }
+  aiProviderModalOpen.value = true;
+}
+
+function handleAIProvidersUpdated(
+  next: import("./types").ColabOneAIProvidersState,
+) {
+  aiProvidersOverride.value = next;
+  emit("sync");
+}
+
+function openFashionModelStudio(tab: "create" | "library" = "create") {
+  if (isShareMode.value || submittingRun.value || hasUploadingField.value)
+    return;
+  modelStudioInitialTab.value = tab;
+  modelStudioOpen.value = true;
+}
+
+async function handleApplyGeneratedModelViews(
+  views: ColabOneAppliedModelView[],
+) {
+  const wf = selectedWorkflow.value;
+  if (
+    !wf ||
+    !isFashionTryOnWorkflow.value ||
+    !views.length ||
+    isShareMode.value ||
+    submittingRun.value ||
+    hasUploadingField.value
+  )
+    return;
+  const loadGen = draftLoadGen;
+  const isCurrent = () =>
+    !disposed && loadGen === draftLoadGen && selectedWorkflowId.value === wf.id;
+  applyingModelViews.value = true;
+  try {
+    // Decode and validate the whole selection before replacing any existing photo.
+    const prepared = views
+      .slice(0, COLABONE_FASHION_MAX_REFS_PER_GROUP)
+      .map((item, i) => {
+        const match = /^data:(image\/(?:png|jpeg|webp));base64,(.+)$/s.exec(
+          item.data_url,
+        );
+        if (!match) throw new Error(t("comfy.errUnsupportedImageFormat"));
+        const mime = match[1];
+        const blob = colabOneBase64ToBlob(match[2], mime);
+        if (!blob.size) throw new Error(t("comfy.errEmptyFile"));
+        if (blob.size > MAX_IMAGE_INPUT_BYTES) {
+          throw new Error(t("comfy.errImageTooLarge"));
+        }
+        const ext =
+          mime === "image/jpeg"
+            ? "jpg"
+            : mime === "image/webp"
+              ? "webp"
+              : "png";
+        const filename =
+          item.filename && IMAGE_EXT_RE.test(item.filename)
+            ? item.filename
+            : "ai_model_" + (i + 1) + "." + ext;
+        const file = new File([blob], filename, { type: mime });
+        return {
+          file,
+          data: match[2],
+          role: item.role || (i === 0 ? "front" : "auto"),
+        };
+      });
+    const slotKeys = getColabOneFashionSlotKeys("model");
+    const nextEntries: Array<{ key: string; role: string }> = [];
+    for (let i = 0; i < prepared.length; i += 1) {
+      if (!isCurrent()) return;
+      const field = wf.fields.find(
+        (candidate) => candidate.key === slotKeys[i],
+      );
+      if (!field) throw new Error(t("comfy.errUnsupportedImageFormat"));
+      const item = prepared[i];
+      // Stage locally even with a running GPU. A transient Colab upload failure
+      // must not discard a model selected from the persistent library.
+      const result = await handleMediaFile(field, item.file, {
+        silentNotice: true,
+        localOnly: true,
+        preparedData: item.data,
+      });
+      if (!isCurrent()) return;
+      if (!result.ok)
+        throw new Error(result.error || t("comfy.errReadLocalFile"));
+      nextEntries.push({ key: field.key, role: item.role });
+      if (result.error) reportError(result.error);
+    }
+    if (!isCurrent()) return;
+    for (const key of settledFashionSlotKeys("model")) {
+      if (!nextEntries.some((entry) => entry.key === key)) {
+        const oldField = wf.fields.find((candidate) => candidate.key === key);
+        if (oldField) clearMediaField(oldField);
+      }
+    }
+    persistFashionPhotoList("model", nextEntries);
+    emit(
+      "notify",
+      t("comfy.fashionModelAppliedToast", {
+        count: String(nextEntries.length),
+      }),
+      "success",
+    );
+  } catch (err: unknown) {
+    if (isCurrent()) reportError(err);
+  } finally {
+    applyingModelViews.value = false;
+  }
+}
+
+async function resolveSlotAsDataURL(
+  wfId: string,
+  slotKey: string,
+): Promise<{ data_url: string; filename: string } | null> {
+  const pending = pendingUploads.value[slotKey];
+  const preview = localPreviews.value[slotKey];
+  const filename = uploadedNames.value[slotKey] || slotKey + ".png";
+  if (pending && pending.data) {
+    const mime = /\\.jpe?g$/i.test(pending.filename)
+      ? "image/jpeg"
+      : /\\.webp$/i.test(pending.filename)
+        ? "image/webp"
+        : "image/png";
+    const dataUrl = pending.data.startsWith("data:")
+      ? pending.data
+      : `data:${mime};base64,${pending.data}`;
+    return {
+      data_url: dataUrl,
+      filename: pending.filename || `${slotKey}.png`,
+    };
+  }
+  const draftMeta = draftMediaMeta.value[slotKey];
+  if (draftMeta) {
+    try {
+      const sourceWfId = draftMediaSourceIds.value[slotKey] || wfId;
+      const loaded = await readColabOneWorkflowDraftMedia(sourceWfId, slotKey);
+      if (loaded?.data) {
+        const mime = loaded.mime || draftMeta.mime || "image/png";
+        const dataUrl = loaded.data.startsWith("data:")
+          ? loaded.data
+          : `data:${mime};base64,${loaded.data}`;
+        return {
+          data_url: dataUrl,
+          filename: loaded.filename || draftMeta.filename || `${slotKey}.png`,
+        };
+      }
+    } catch {
+      // Fall through to local preview
+    }
+  }
+  if (preview) {
+    if (preview.startsWith("data:")) {
+      return {
+        data_url: preview,
+        filename,
+      };
+    }
+    try {
+      const resp = await fetch(preview);
+      if (!resp.ok) return null;
+      const blob = await resp.blob();
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("read preview failed"));
+        reader.readAsDataURL(blob);
+      });
+      if (dataUrl) {
+        return {
+          data_url: dataUrl,
+          filename,
+        };
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function runFashionTryOnExternalAPI() {
+  const wf = selectedWorkflow.value;
+  if (
+    !wf ||
+    !isFashionExternalApiMode.value ||
+    submittingRun.value ||
+    hasUploadingField.value
+  )
+    return;
+  const loadGen = draftLoadGen;
+  const isCurrent = () =>
+    !disposed && loadGen === draftLoadGen && selectedWorkflowId.value === wf.id;
+  const modelPhotos = fashionModelPhotoItems.value.map((item) => ({ ...item }));
+  const garmentPhotos = fashionGarmentPhotoItems.value.map((item) => ({
+    ...item,
+  }));
+  const shots = fashionPoseShots.value.map((shot) => ({ ...shot }));
+  const values = { ...fieldValues.value };
+  if (shots.length === 0) {
+    reportError(t("comfy.fashionPoseEmptyError"));
+    return;
+  }
+  const providerId =
+    fashionRunEngine.value === "api_openai" ? "openai" : "volcengine";
+  if (!selectedFashionApiConfigured.value) {
+    openAIProviderModal(providerId);
+    reportError(t("comfy.fashionApiNeedConfigFirst"));
+    return;
+  }
+
+  submittingRun.value = true;
+  try {
+    const modelImages: Array<{
+      role: string;
+      filename: string;
+      data_url: string;
+    }> = [];
+    for (const item of modelPhotos) {
+      const resolved = await resolveSlotAsDataURL(wf.id, item.key);
+      if (!isCurrent()) return;
+      if (!resolved) throw new Error(t("comfy.errReadLocalFile"));
+      if (resolved) {
+        modelImages.push({
+          role: item.role || "front",
+          filename: resolved.filename,
+          data_url: resolved.data_url,
+        });
+      }
+    }
+    if (!modelImages.length) {
+      reportError(t("comfy.fashionApiNeedModelPhoto"));
+      return;
+    }
+
+    const garmentImages: Array<{ filename: string; data_url: string }> = [];
+    for (const item of garmentPhotos) {
+      const resolved = await resolveSlotAsDataURL(wf.id, item.key);
+      if (!isCurrent()) return;
+      if (!resolved) throw new Error(t("comfy.errReadLocalFile"));
+      if (resolved) {
+        garmentImages.push({
+          filename: resolved.filename,
+          data_url: resolved.data_url,
+        });
+      }
+    }
+    if (!garmentImages.length) {
+      reportError(t("comfy.fashionApiNeedGarmentPhoto"));
+      return;
+    }
+
+    const poseShotsPayload: Array<{
+      id: string;
+      label: string;
+      kind: string;
+      prompt: string;
+      ref_data_url?: string;
+    }> = [];
+    for (let i = 0; i < shots.length; i += 1) {
+      const shot = shots[i];
+      let refDataUrl: string | undefined;
+      if (
+        (shot.kind === "reference" || shot.kind === "pose3d") &&
+        shot.slot_key
+      ) {
+        const refImg = await resolveSlotAsDataURL(wf.id, shot.slot_key);
+        if (!isCurrent()) return;
+        if (!refImg) throw new Error(t("comfy.errReadLocalFile"));
+        if (refImg?.data_url) {
+          refDataUrl = refImg.data_url;
+        }
+      }
+      let labelStr = `#${i + 1}`;
+      let promptStr = "";
+      if (shot.kind === "text") {
+        labelStr = shot.prompt.slice(0, 18) || `#${i + 1}`;
+        promptStr = shot.prompt;
+      } else if (shot.kind === "preset") {
+        const preset = COLABONE_FASHION_POSE_PRESET_BY_ID.get(shot.preset_id);
+        labelStr = preset ? t(preset.labelKey) : shot.preset_id;
+        promptStr = preset
+          ? `${preset.fallbackLabel} (${preset.view} studio lookbook view)`
+          : shot.preset_id;
+      } else if (shot.kind === "pose3d") {
+        labelStr = shot.label || shot.note || `#${i + 1}`;
+        promptStr =
+          shot.pose_summary ||
+          shot.note ||
+          shot.label ||
+          "match 3D mannequin pose";
+      } else {
+        labelStr = shot.note || `#${i + 1}`;
+        promptStr = shot.note || "match pose reference";
+      }
+      if (shot.kind !== "preset" && shot.view !== "auto") {
+        promptStr += ". Required camera view: " + shot.view + ".";
+      }
+      if (shot.kind === "reference") {
+        promptStr += shot.borrow_scene_lighting
+          ? " Borrow the scene and lighting from this pose reference."
+          : " Use this reference for pose and framing only; retain the selected scene and lighting.";
+      }
+      poseShotsPayload.push({
+        id: `shot_${i + 1}`,
+        label: labelStr,
+        kind: shot.kind,
+        prompt: promptStr,
+        ref_data_url: refDataUrl,
+      });
+    }
+
+    const rawAspect = String(values["pipeline.aspect_preset"] || "3x4_2k");
+    const aspectMap: Record<string, string> = {
+      "3x4_2k": "3:4",
+      "3x4_4k": "3:4",
+      "1x1_2k": "1:1",
+      "2x3_2k": "2:3",
+    };
+    const scenePreset = String(
+      values["pipeline.scene_preset"] || "studio_light_gray",
+    );
+    const garmentNotes = String(values["pipeline.garment_notes"] || "").trim();
+    const keepAccessories = Boolean(values["pipeline.keep_accessories"]);
+    const stylingMatch = String(
+      values["pipeline.styling_match"] || "auto_match",
+    );
+    const colorFidelity = String(values["pipeline.color_fidelity"] || "strict");
+    const styleNote = String(
+      values["pipeline.custom_style_prompt"] || "",
+    ).trim();
+    const sceneKey = "pipeline.scene_ref_photo";
+    const sceneSelected = Boolean(
+      pendingUploads.value[sceneKey] ||
+      draftMediaMeta.value[sceneKey] ||
+      localPreviews.value[sceneKey] ||
+      uploadedInputIds.value[sceneKey],
+    );
+    const sceneRefImage = await resolveSlotAsDataURL(wf.id, sceneKey);
+    if (!isCurrent()) return;
+    if (sceneSelected && !sceneRefImage)
+      throw new Error(t("comfy.errReadLocalFile"));
+
+    await colabOneCommand("fashion.tryon.run_api", {
+      provider_id: providerId,
+      model_images: modelImages,
+      garment_images: garmentImages,
+      pose_shots: poseShotsPayload,
+      scene_preset: scenePreset,
+      scene_ref_image: sceneRefImage || undefined,
+      aspect_preset: aspectMap[rawAspect] || "3:4",
+      quality: "high",
+      garment_notes: garmentNotes,
+      keep_accessories: keepAccessories,
+      styling_match: stylingMatch,
+      color_fidelity: colorFidelity,
+      style_note: styleNote,
+    });
+    if (!disposed) emit("sync");
+    if (!isCurrent()) return;
+    emit("notify", t("comfy.fashionApiTryOnStartedToast"), "success");
+    closeParamDrawer();
+  } catch (err: unknown) {
+    if (isCurrent()) reportError(err);
+  } finally {
+    submittingRun.value = false;
+  }
 }
 const voiceRefRequired = computed(() =>
   isColabOneVoiceRefRequired(selectedWorkflow.value, fieldValues.value),
@@ -2329,6 +2835,22 @@ function formatGiBFloor(gb: number): string {
 const workflowPreflightItems = computed<WorkflowPreflightItem[]>(() => {
   const wf = selectedWorkflow.value;
   if (!wf) return [];
+  if (isFashionExternalApiMode.value) {
+    if (!selectedFashionApiConfigured.value) {
+      return [
+        {
+          tone: "warning",
+          text: t("comfy.fashionApiPreflightNeedKey"),
+        },
+      ];
+    }
+    return [
+      {
+        tone: "ready",
+        text: t("comfy.fashionApiPreflightReady"),
+      },
+    ];
+  }
   const primaryGpuMib = props.state.runtime.gpu?.total_mib;
   const fallbackGpuMib = props.state.runtime.resources?.gpu?.total_mib;
   const gpuTotalMib = gpuReady.value
@@ -2436,8 +2958,7 @@ const workflowPreflightItems = computed<WorkflowPreflightItem[]>(() => {
       );
       const cachedTtsEngines = (
         props.state.runtime.comfyui as
-          | { cached_tts_engines?: string[] }
-          | undefined
+          { cached_tts_engines?: string[] } | undefined
       )?.cached_tts_engines;
       const isTtsEngineCached = Boolean(
         ttsEngine &&
@@ -2457,7 +2978,10 @@ const workflowPreflightItems = computed<WorkflowPreflightItem[]>(() => {
           : 0;
       const requiredDiskBytes = wfDiskBytes + uncachedTtsDiskBytes;
       if (requiredDiskBytes > 0 && diskFreeBytes < requiredDiskBytes) {
-        const requiredGb = Math.max(1, Math.ceil(requiredDiskBytes / 1024 ** 3));
+        const requiredGb = Math.max(
+          1,
+          Math.ceil(requiredDiskBytes / 1024 ** 3),
+        );
         items.push({
           tone: "warning",
           text: t("comfy.preflightDiskInsufficient", {
@@ -2877,9 +3401,7 @@ function voiceRefTextRequiredMessage(engineId: string): string {
     );
   }
   if (engineId === "ming_3_tts") {
-    return tb(
-      "Ming-3.0-TTS 克隆参考音色时必须同时填写「参考音色对应文字」",
-    );
+    return tb("Ming-3.0-TTS 克隆参考音色时必须同时填写「参考音色对应文字」");
   }
   return tb("Breeze TTS 2 克隆参考音色时必须同时填写「参考音色对应文字」");
 }
@@ -3191,7 +3713,9 @@ const workflowQueueView = computed(() =>
     hasLocalOperation: Boolean(props.state.operation),
   }),
 );
-const workflowQueueSupported = computed(() => workflowQueueView.value.supported);
+const workflowQueueSupported = computed(
+  () => workflowQueueView.value.supported,
+);
 const workflowQueueLimit = computed(() => workflowQueueView.value.limit);
 const workflowQueuePendingCount = computed(
   () => workflowQueueView.value.globalPendingCount,
@@ -3202,9 +3726,15 @@ const drawerRunQueueBadgeCount = computed(() =>
     : workflowQueuePendingCount.value,
 );
 const willEnqueueOnSubmit = computed(
-  () => workflowQueueView.value.willEnqueueOnSubmit,
+  () =>
+    !isFashionExternalApiMode.value &&
+    workflowQueueView.value.willEnqueueOnSubmit,
 );
-const canSubmitWorkflowRun = computed(() => workflowQueueView.value.canSubmit);
+const canSubmitWorkflowRun = computed(() =>
+  isFashionExternalApiMode.value
+    ? !submittingRun.value && !hasUploadingField.value
+    : workflowQueueView.value.canSubmit,
+);
 const guestFirstQueuedAheadCount = computed(() => {
   const first = queuedWorkflowTasks.value[0];
   if (!first) return 0;
@@ -3277,9 +3807,7 @@ const currentVoicePreviewSignature = computed(() => {
   const voicePromptVisible = Boolean(
     engine && engine.supports_voice_design !== false,
   );
-  const emotionPromptVisible = Boolean(
-    engine && engine.id !== "moss_tts_v1_5",
-  );
+  const emotionPromptVisible = Boolean(engine && engine.id !== "moss_tts_v1_5");
   return computeVoicePreviewSignature({
     workflowId: wf?.id || "",
     engineId: engine?.id || "",
@@ -3976,7 +4504,10 @@ async function tryPlayLocalOrCachedVoicePreview(
       gpuReady.value
     ) {
       if (
-        Object.prototype.hasOwnProperty.call(readyVoicePresetMap.value, presetId)
+        Object.prototype.hasOwnProperty.call(
+          readyVoicePresetMap.value,
+          presetId,
+        )
       ) {
         const nextReadyMap = { ...readyVoicePresetMap.value };
         delete nextReadyMap[presetId];
@@ -4179,10 +4710,9 @@ async function ensureVoicePreviewInputUploaded(
         () => {},
       );
       if (draftMediaWfId !== targetWorkflowId) {
-        void deleteColabOneWorkflowDraftMedia(
-          targetWorkflowId,
-          fieldKey,
-        ).catch(() => {});
+        void deleteColabOneWorkflowDraftMedia(targetWorkflowId, fieldKey).catch(
+          () => {},
+        );
       }
       revokeLocalPreview(fieldKey);
       delete uploadedNames.value[fieldKey];
@@ -5399,7 +5929,9 @@ async function restoreWorkflowDraft(
     // draft on one engine is respected instead of resurrecting an older sibling.
     const existing = loaded
       .filter(
-        (item): item is { wf: WorkflowTemplate; draft: ColabOneWorkflowDraft } =>
+        (
+          item,
+        ): item is { wf: WorkflowTemplate; draft: ColabOneWorkflowDraft } =>
           Boolean(item.draft),
       )
       .sort((a, b) => {
@@ -5473,7 +6005,10 @@ async function restoreWorkflowDraft(
   let mergedFields: Record<string, string | number | boolean>;
 
   if (sourceWf.id !== wf.id) {
-    const sourceValidMedia = extractValidDraftMedia(sourceWf, chosenDraft.media);
+    const sourceValidMedia = extractValidDraftMedia(
+      sourceWf,
+      chosenDraft.media,
+    );
     const mergedSourceFields = remapColabOnePresetPromptFieldsForLocale(
       sourceWf.fields,
       mergeColabOneWorkflowDraftFields(
@@ -5589,6 +6124,9 @@ async function restoreWorkflowDraft(
 }
 
 const runButtonDisabledTooltip = computed(() => {
+  if (isFashionExternalApiMode.value) {
+    return "";
+  }
   const reason = workflowQueueView.value.blockReason;
   if (reason === "not_ready") {
     if (isShareMode.value) {
@@ -6087,10 +6625,7 @@ function switchDigitalHumanEngine(targetWorkflowId: string) {
   });
 }
 
-function onDigitalHumanEngineKeydown(
-  event: KeyboardEvent,
-  currentIdx: number,
-) {
+function onDigitalHumanEngineKeydown(event: KeyboardEvent, currentIdx: number) {
   if (
     submittingRun.value ||
     hasUploadingField.value ||
@@ -6226,6 +6761,7 @@ watch(
         flushDraftSave(prevWf);
       }
     }
+    modelStudioOpen.value = false;
     resetWorkflowEditorState(selectedWorkflow.value, {
       preserveAdvanced: false,
     });
@@ -6417,7 +6953,12 @@ function readFileAsBase64(file: File): Promise<string> {
 async function handleMediaFile(
   field: WorkflowField,
   file: File,
-  opts?: { silentNotice?: boolean; uploadBeforeCommit?: boolean },
+  opts?: {
+    silentNotice?: boolean;
+    uploadBeforeCommit?: boolean;
+    localOnly?: boolean;
+    preparedData?: string;
+  },
 ): Promise<ColabOneMediaUploadResult> {
   if (submittingRun.value || uploadingFields.value[field.key]) {
     return { ok: false };
@@ -6471,7 +7012,7 @@ async function handleMediaFile(
   }
   let nextPreviewUrl = "";
   try {
-    const data = await readFileAsBase64(file);
+    const data = opts?.preparedData ?? (await readFileAsBase64(file));
     if (
       disposed ||
       loadGen !== draftLoadGen ||
@@ -6491,8 +7032,10 @@ async function handleMediaFile(
       : false;
     // Freeze online decision at entry for uploadBeforeCommit so gpuReady flipping false->true
     // mid-disk-save cannot trigger an unguarded remote upload after local state was overwritten.
-    const gpuReadyAtStart = gpuReady.value;
-    const deferLocalCommit = Boolean(opts?.uploadBeforeCommit) && gpuReadyAtStart;
+    const localOnly = opts?.localOnly || isFashionExternalApiMode.value;
+    const gpuReadyAtStart = gpuReady.value && !localOnly;
+    const deferLocalCommit =
+      Boolean(opts?.uploadBeforeCommit) && gpuReadyAtStart;
     let savedDraftMeta: ColabOneWorkflowDraftMediaMeta | null = null;
     let draftSaveErr: unknown = null;
     const persistDraftMediaNow = async () => {
@@ -6565,9 +7108,9 @@ async function handleMediaFile(
           })
         : undefined;
 
-    const attemptOnlineUpload = opts?.uploadBeforeCommit
-      ? gpuReadyAtStart
-      : gpuReady.value;
+    const attemptOnlineUpload =
+      !localOnly &&
+      (opts?.uploadBeforeCommit ? gpuReadyAtStart : gpuReady.value);
     let shouldStageOffline = !attemptOnlineUpload;
     if (attemptOnlineUpload) {
       const uploadRuntimeId = props.state.runtime.id;
@@ -7170,6 +7713,10 @@ async function runWorkflow() {
   if (!canSubmitWorkflowRun.value) {
     return;
   }
+  if (isFashionExternalApiMode.value) {
+    await runFashionTryOnExternalAPI();
+    return;
+  }
   if (!gpuReady.value || comfyStarting.value) return;
   if (
     workflowNeedsComfyServer.value &&
@@ -7370,7 +7917,9 @@ async function runWorkflow() {
       }
       const assetId = typeof res?.id === "string" ? res.id : "";
       if (!assetId) {
-        throw new Error(t("comfy.errUploadNamedFailed", { name: item.filename }));
+        throw new Error(
+          t("comfy.errUploadNamedFailed", { name: item.filename }),
+        );
       }
       uploadedInputIds.value[key] = assetId;
       fieldValues.value[key] = res?.filename || item.filename;
@@ -7447,9 +7996,8 @@ const groupedOutputs = computed<ColabOneOutputGroup[]>(() =>
   groupColabOneOutputs(outputs.value),
 );
 
-const pendingCompletedOutputTarget = ref<ColabOneCompletedWorkflowRecord | null>(
-  null,
-);
+const pendingCompletedOutputTarget =
+  ref<ColabOneCompletedWorkflowRecord | null>(null);
 let pendingCompletedOutputTimer: ReturnType<typeof setTimeout> | null = null;
 
 function clearPendingCompletedOutputTarget() {
@@ -7774,7 +8322,10 @@ function formatGroupCUTooltip(group: ColabOneOutputGroup): string {
 }
 
 function isGroupFullyExportedToDrive(group: ColabOneOutputGroup): boolean {
-  return group.items.length > 0 && group.items.every((item) => isOutputExportedToDrive(item));
+  return (
+    group.items.length > 0 &&
+    group.items.every((item) => isOutputExportedToDrive(item))
+  );
 }
 
 function isGroupAnyDriveBacked(group: ColabOneOutputGroup): boolean {
@@ -7818,9 +8369,7 @@ function canLoadAnyInGroup(group: ColabOneOutputGroup): boolean {
 }
 
 function getDeletableGroupItems(group: ColabOneOutputGroup): WorkflowOutput[] {
-  return group.items.filter(
-    (item) => gpuReady.value || (!isShareMode.value && isOutputDriveBacked(item)),
-  );
+  return group.items.filter((item) => canDeleteOutputItem(item));
 }
 
 function canDeleteGroup(group: ColabOneOutputGroup): boolean {
@@ -7993,15 +8542,21 @@ function handleGalleryDeleteItem(modalItem: ColabOneGalleryModalItem) {
   }
 }
 
-function resolveGalleryModalMediaSrc(modalItem: ColabOneGalleryModalItem): string {
+function resolveGalleryModalMediaSrc(
+  modalItem: ColabOneGalleryModalItem,
+): string {
   return streamUrls.value[modalItem.id] || blobUrls.value[modalItem.id] || "";
 }
 
-function isGalleryModalItemLoading(modalItem: ColabOneGalleryModalItem): boolean {
+function isGalleryModalItemLoading(
+  modalItem: ColabOneGalleryModalItem,
+): boolean {
   return Boolean(fetchingOutputs.value[modalItem.id]);
 }
 
-function isGalleryModalItemAvailable(modalItem: ColabOneGalleryModalItem): boolean {
+function isGalleryModalItemAvailable(
+  modalItem: ColabOneGalleryModalItem,
+): boolean {
   const real = outputs.value.find((o) => o.id === modalItem.id);
   return real ? canLoadOutputAsset(real) : Boolean(modalItem.available);
 }
@@ -8025,7 +8580,9 @@ function getGalleryModalItemError(modalItem: ColabOneGalleryModalItem): string {
   return "";
 }
 
-function canDeleteGalleryModalItem(modalItem: ColabOneGalleryModalItem): boolean {
+function canDeleteGalleryModalItem(
+  modalItem: ColabOneGalleryModalItem,
+): boolean {
   const real = outputs.value.find((o) => o.id === modalItem.id);
   if (
     !real ||
@@ -8036,9 +8593,7 @@ function canDeleteGalleryModalItem(modalItem: ColabOneGalleryModalItem): boolean
   ) {
     return false;
   }
-  return Boolean(
-    gpuReady.value || (!isShareMode.value && isOutputDriveBacked(real)),
-  );
+  return canDeleteOutputItem(real);
 }
 
 function toggleOutputMultiSelect() {
@@ -8111,7 +8666,11 @@ function handleShareModalCopyFallback(
       if (isColabOneDesktopRuntime()) {
         await navigator.clipboard?.writeText(text).catch(() => {});
       }
-      emit("notify", successToast || t("outputShare.noticeCopiedLink"), "success");
+      emit(
+        "notify",
+        successToast || t("outputShare.noticeCopiedLink"),
+        "success",
+      );
       return true;
     } catch {
       emit("error", t("common.copyFailed"));
@@ -8164,7 +8723,10 @@ async function saveAlbumToHostDrive(group: ColabOneOutputGroup) {
   }
   const pending = group.items.filter((item) => !isOutputExportedToDrive(item));
   if (!pending.length) return;
-  exportingAlbumDrives.value = { ...exportingAlbumDrives.value, [group.id]: true };
+  exportingAlbumDrives.value = {
+    ...exportingAlbumDrives.value,
+    [group.id]: true,
+  };
   const targetRuntimeId = props.state.runtime.id;
   let savedAny = false;
   try {
@@ -8225,8 +8787,9 @@ async function exportAlbumToDrive(
     await saveAlbumToHostDrive(group);
     return;
   }
+  const allLocalApi = isGroupAllLocalAPI(group);
   if (
-    !gpuReady.value ||
+    (!gpuReady.value && !allLocalApi) ||
     exportingAlbumDrives.value[group.id] ||
     deletingAlbums.value[group.id] ||
     isAnyGroupItemBusy(group)
@@ -8263,7 +8826,12 @@ async function exportAlbumToDrive(
     }
     return;
   }
-  if (!props.state.setup.drive || needsUpgradeForDriveExport.value) {
+  if (allLocalApi) {
+    if (!driveOutputsCanDirectRead.value) {
+      reportError(t("comfy.exportDriveSetupTooltip"));
+      return;
+    }
+  } else if (!props.state.setup.drive || needsUpgradeForDriveExport.value) {
     openDriveSetupModal(
       pending[0]!,
       !props.state.setup.drive,
@@ -8273,7 +8841,10 @@ async function exportAlbumToDrive(
     );
     return;
   }
-  exportingAlbumDrives.value = { ...exportingAlbumDrives.value, [group.id]: true };
+  exportingAlbumDrives.value = {
+    ...exportingAlbumDrives.value,
+    [group.id]: true,
+  };
   if (opts.fromModal) {
     driveModalError.value = "";
   }
@@ -8282,11 +8853,19 @@ async function exportAlbumToDrive(
   let anyNewlyExported = false;
   try {
     for (const item of pending) {
-      if (disposed || props.state.runtime.id !== targetRuntimeId) return;
+      if (
+        disposed ||
+        (!allLocalApi && props.state.runtime.id !== targetRuntimeId)
+      )
+        return;
       const res = await colabOneCommand("comfyui.output.export_drive", {
         id: item.id,
       });
-      if (disposed || props.state.runtime.id !== targetRuntimeId) return;
+      if (
+        disposed ||
+        (!allLocalApi && props.state.runtime.id !== targetRuntimeId)
+      )
+        return;
       const remoteFolder =
         typeof res?.remote_folder === "string" && res.remote_folder.trim()
           ? res.remote_folder.trim()
@@ -8369,7 +8948,9 @@ async function deleteOutputGroup(group: ColabOneOutputGroup) {
     for (const target of eligible) {
       if (disposed) break;
       abortOutputFetch(target.id);
-      const res = await colabOneCommand("comfyui.output.delete", { id: target.id });
+      const res = await colabOneCommand("comfyui.output.delete", {
+        id: target.id,
+      });
       if (res?.manual_cloud_cleanup) {
         manualCloudCleanupCount += 1;
         const reason =
@@ -8526,6 +9107,15 @@ const driveOutputsCanDirectRead = computed(() =>
       props.state.setup.drive_headless,
   ),
 );
+const hasDriveOutputRecords = computed(() =>
+  outputs.value.some(
+    (item) =>
+      item.storage === "drive" || item.drive_synced || item.drive_exported,
+  ),
+);
+const hasLocalAPIOutputs = computed(() =>
+  outputs.value.some((item) => item.storage === "local_api"),
+);
 const isDriveOutputsSyncing = computed(
   () =>
     syncingDriveOutputs.value ||
@@ -8534,6 +9124,25 @@ const isDriveOutputsSyncing = computed(
 
 function isOutputDriveBacked(item: WorkflowOutput): boolean {
   return item.storage === "drive";
+}
+
+function isOutputLocalAPI(item: WorkflowOutput): boolean {
+  return item.storage === "local_api";
+}
+
+function isGroupAllLocalAPI(group: ColabOneOutputGroup): boolean {
+  return (
+    group.items.length > 0 &&
+    group.items.every((item) => isOutputLocalAPI(item))
+  );
+}
+
+function canDeleteOutputItem(item: WorkflowOutput): boolean {
+  return Boolean(
+    gpuReady.value ||
+    (!isShareMode.value &&
+      (isOutputDriveBacked(item) || isOutputLocalAPI(item))),
+  );
 }
 
 function isOutputMountModeDriveOnly(item: WorkflowOutput): boolean {
@@ -8563,10 +9172,14 @@ function formatDeleteOutputManualCloudWarning(
 
 function canLoadOutputAsset(item: WorkflowOutput): boolean {
   if (isShareMode.value) {
-    return Boolean(gpuReady.value && !isOutputDriveBacked(item));
+    return Boolean(
+      gpuReady.value && !isOutputDriveBacked(item) && !isOutputLocalAPI(item),
+    );
   }
   return Boolean(
-    (gpuReady.value && !isOutputDriveBacked(item)) || item.drive_previewable,
+    isOutputLocalAPI(item) ||
+    (gpuReady.value && !isOutputDriveBacked(item)) ||
+    item.drive_previewable,
   );
 }
 
@@ -8575,7 +9188,9 @@ function isOutputExportedToDrive(item: WorkflowOutput): boolean {
 }
 
 function getOutputDrivePath(item: WorkflowOutput): string {
-  return exportedDriveOutputs.value[item.id]?.drivePath || item.drive_path || "";
+  return (
+    exportedDriveOutputs.value[item.id]?.drivePath || item.drive_path || ""
+  );
 }
 
 function getOutputDriveOpenUrl(item: WorkflowOutput): string {
@@ -8701,9 +9316,7 @@ function isOutputTooLargeForPreview(item: WorkflowOutput): boolean {
   return Number.isFinite(item.size) && item.size > MAX_INLINE_PREVIEW_BYTES;
 }
 
-function formatOutputPreviewError(
-  err: OutputPreviewError | undefined,
-): string {
+function formatOutputPreviewError(err: OutputPreviewError | undefined): string {
   if (!err) return "";
   const fallbackKey = isShareMode.value
     ? "comfy.shareMediaPreviewError"
@@ -9486,7 +10099,9 @@ watch(
     }
     if (driveModalAutoExport.value && driveModalTarget.value) {
       const targetGroup = driveModalTargetGroupId.value
-        ? groupedOutputs.value.find((g) => g.id === driveModalTargetGroupId.value)
+        ? groupedOutputs.value.find(
+            (g) => g.id === driveModalTargetGroupId.value,
+          )
         : null;
       if (targetGroup) {
         if (needsUpgrade) {
@@ -9567,8 +10182,9 @@ async function runDriveExport(
   opts: { fromModal: boolean },
 ) {
   if (isShareMode.value) return;
+  const localApi = isOutputLocalAPI(item);
   if (
-    !gpuReady.value ||
+    (!gpuReady.value && !localApi) ||
     exportingDriveOutputs.value[item.id] ||
     deletingOutputs.value[item.id] ||
     isItemParentGroupBusy(item.id)
@@ -9587,7 +10203,7 @@ async function runDriveExport(
     const res = await colabOneCommand("comfyui.output.export_drive", {
       id: item.id,
     });
-    if (disposed || props.state.runtime.id !== targetRuntimeId) {
+    if (disposed || (!localApi && props.state.runtime.id !== targetRuntimeId)) {
       return;
     }
     const remoteFolder =
@@ -9707,12 +10323,21 @@ async function exportOutputToDrive(item: WorkflowOutput) {
     await saveOutputToHostDrive(item);
     return;
   }
+  const localApi = isOutputLocalAPI(item);
   if (
-    !gpuReady.value ||
+    (!gpuReady.value && !localApi) ||
     exportingDriveOutputs.value[item.id] ||
     deletingOutputs.value[item.id] ||
     isItemParentGroupBusy(item.id)
   ) {
+    return;
+  }
+  if (localApi) {
+    if (!driveOutputsCanDirectRead.value) {
+      reportError(t("comfy.exportDriveSetupTooltip"));
+      return;
+    }
+    await runDriveExport(item, { fromModal: false });
     return;
   }
   if (!props.state.setup.drive || needsUpgradeForDriveExport.value) {
@@ -9918,7 +10543,7 @@ async function exportOutput(item: WorkflowOutput) {
 
 async function deleteOutput(target: WorkflowOutput) {
   if (
-    (!gpuReady.value && (isShareMode.value || !isOutputDriveBacked(target))) ||
+    !canDeleteOutputItem(target) ||
     deletingOutputs.value[target.id] ||
     exportingOutputs.value[target.id] ||
     exportingDriveOutputs.value[target.id] ||
@@ -9929,7 +10554,9 @@ async function deleteOutput(target: WorkflowOutput) {
   deletingOutputs.value = { ...deletingOutputs.value, [target.id]: true };
   try {
     abortOutputFetch(target.id);
-    const res = await colabOneCommand("comfyui.output.delete", { id: target.id });
+    const res = await colabOneCommand("comfyui.output.delete", {
+      id: target.id,
+    });
     const url = blobUrls.value[target.id];
     if (url) {
       delete blobUrls.value[target.id];
@@ -10007,9 +10634,9 @@ function onCanvasDomainUpdate(next: string) {
 }
 
 const canvasTunnelToken = ref("");
-const canvasTokenInputRef = ref<InstanceType<typeof ColabOneSecretInput> | null>(
-  null,
-);
+const canvasTokenInputRef = ref<InstanceType<
+  typeof ColabOneSecretInput
+> | null>(null);
 const canvasSettingsEdited = ref(false);
 const copiedCanvasUrl = ref(false);
 let copyTimer: ReturnType<typeof setTimeout> | undefined;
@@ -10319,8 +10946,7 @@ watch(
     const singleItem = singleGroup?.items.find((it) => it.id === id);
     if (
       !singleItem ||
-      (!gpuReady.value &&
-        (isShareMode.value || !isOutputDriveBacked(singleItem))) ||
+      !canDeleteOutputItem(singleItem) ||
       exportingOutputs.value[singleItem.id] ||
       exportingDriveOutputs.value[singleItem.id] ||
       deletingOutputs.value[singleItem.id] ||
@@ -10751,11 +11377,9 @@ defineExpose({
               v-if="comfyTaskDownloadSummary.etaText"
               class="co-comfy-meta-dot"
               aria-hidden="true"
-            >·</span>
-            <span
-              v-if="comfyTaskDownloadSummary.etaText"
-              class="co-comfy-mono"
+              >·</span
             >
+            <span v-if="comfyTaskDownloadSummary.etaText" class="co-comfy-mono">
               {{ comfyTaskDownloadSummary.etaText }}
             </span>
             <span
@@ -11993,7 +12617,12 @@ defineExpose({
                   <div class="co-comfy-metric-tile">
                     <span>{{ t("comfy.canvasQueue") }}</span>
                     <strong class="co-comfy-mono">
-                      {{ t("comfy.queueCountsShort", { running: queueRunning, pending: queuePending }) }}
+                      {{
+                        t("comfy.queueCountsShort", {
+                          running: queueRunning,
+                          pending: queuePending,
+                        })
+                      }}
                     </strong>
                   </div>
                 </div>
@@ -12410,7 +13039,9 @@ defineExpose({
               </span>
               <span class="co-comfy-engine-option-spec co-comfy-mono">
                 <template
-                  v-for="(part, idx) in formatDigitalHumanEngineSpecParts(engineWf)"
+                  v-for="(part, idx) in formatDigitalHumanEngineSpecParts(
+                    engineWf,
+                  )"
                   :key="idx"
                 ><span
                     v-if="idx > 0"
@@ -12426,6 +13057,81 @@ defineExpose({
                   ({{ t("comfy.videoEngineVramShortSr") }})
                 </span>
               </span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Dual-Track Fashion Try-On Engine Switcher (Colab Open-Source vs Official APIs) -->
+        <div
+          v-if="isFashionTryOnWorkflow && !isShareMode"
+          class="co-fashion-engine-switcher"
+          data-testid="comfy-fashion-engine-switcher"
+        >
+          <div class="co-fashion-engine-head">
+            <span class="co-fashion-engine-label">
+              {{ t("comfy.fashionRunEngineLabel") }}
+            </span>
+            <button
+              type="button"
+              class="co-fashion-api-config-btn"
+              data-testid="fashion-drawer-open-api-config"
+              @click="openAIProviderModal()"
+            >
+              <PhKey :size="12" aria-hidden="true" />
+              <span>{{ t("comfy.aiProviderConfigBtn") }}</span>
+            </button>
+          </div>
+          <div class="co-fashion-engine-pills" role="radiogroup">
+            <button
+              type="button"
+              role="radio"
+              class="co-fashion-engine-pill"
+              :class="{ 'is-selected': fashionRunEngine === 'colab_minimax' }"
+              :aria-checked="fashionRunEngine === 'colab_minimax'"
+              data-testid="fashion-run-engine-colab"
+              :disabled="submittingRun || hasUploadingField"
+              @click="fashionRunEngine = 'colab_minimax'"
+            >
+              <span class="co-fashion-engine-pill-title">{{
+                t("comfy.fashionRunEngineColab")
+              }}</span>
+              <span class="co-fashion-engine-pill-sub">{{
+                t("comfy.fashionRunEngineColabSub")
+              }}</span>
+            </button>
+            <button
+              type="button"
+              role="radio"
+              class="co-fashion-engine-pill"
+              :class="{ 'is-selected': fashionRunEngine === 'api_volcengine' }"
+              :aria-checked="fashionRunEngine === 'api_volcengine'"
+              data-testid="fashion-run-engine-volcengine"
+              :disabled="submittingRun || hasUploadingField"
+              @click="fashionRunEngine = 'api_volcengine'"
+            >
+              <span class="co-fashion-engine-pill-title">{{
+                t("comfy.fashionRunEngineVolc")
+              }}</span>
+              <span class="co-fashion-engine-pill-sub">{{
+                t("comfy.fashionRunEngineApiZeroGpuSub")
+              }}</span>
+            </button>
+            <button
+              type="button"
+              role="radio"
+              class="co-fashion-engine-pill"
+              :class="{ 'is-selected': fashionRunEngine === 'api_openai' }"
+              :aria-checked="fashionRunEngine === 'api_openai'"
+              data-testid="fashion-run-engine-openai"
+              :disabled="submittingRun || hasUploadingField"
+              @click="fashionRunEngine = 'api_openai'"
+            >
+              <span class="co-fashion-engine-pill-title">{{
+                t("comfy.fashionRunEngineOpenAI")
+              }}</span>
+              <span class="co-fashion-engine-pill-sub">{{
+                t("comfy.fashionRunEngineApiZeroGpuSub")
+              }}</span>
             </button>
           </div>
         </div>
@@ -12487,7 +13193,7 @@ defineExpose({
                   group="model"
                   :items="fashionModelPhotoItems"
                   :max-count="COLABONE_FASHION_MAX_REFS_PER_GROUP"
-                  :disabled="submittingRun"
+                  :disabled="submittingRun || applyingModelViews"
                   :active="paramDrawerOpen"
                   :dropzone-id="fashionModelDropzoneId"
                   @add-files="(files) => handleFashionAddFiles('model', files)"
@@ -12496,12 +13202,14 @@ defineExpose({
                   @change-role="
                     (key, role) => handleFashionChangeRole('model', key, role)
                   "
+                  :allow-model-studio="!isShareMode"
+                  @open-model-studio="openFashionModelStudio"
                 />
                 <ColabOneFashionPhotoGroup
                   group="garment"
                   :items="fashionGarmentPhotoItems"
                   :max-count="COLABONE_FASHION_MAX_REFS_PER_GROUP"
-                  :disabled="submittingRun"
+                  :disabled="submittingRun || applyingModelViews"
                   :active="paramDrawerOpen"
                   :dropzone-id="fashionGarmentDropzoneId"
                   @add-files="(files) => handleFashionAddFiles('garment', files)"
@@ -12518,13 +13226,16 @@ defineExpose({
                   :aspect-preset="String(fieldValues['pipeline.aspect_preset'] || '3x4_2k')"
                   :pose-3d-saving="pose3dSaving"
                   :pose-3d-saved-seq="pose3dSavedSeq"
-                  :disabled="submittingRun"
+                  :disabled="submittingRun || applyingModelViews"
                   :active="paramDrawerOpen"
                   :reset-seq="fashionPoseResetSeq"
+                  :ai-prompt-ready="aiPromptReady"
+                  :allow-ai-prompts="!isShareMode"
                   studio-id="co-fashion-pose-studio"
                   @update:shots="handleFashionUpdatePoseShots"
                   @add-ref-files="handleFashionAddPoseRefFiles"
                   @save-pose3d="handleFashionSavePose3d"
+                  @open-ai-provider="() => openAIProviderModal('openai')"
                 />
               </template>
               <ComfyWorkflowField
@@ -12534,7 +13245,7 @@ defineExpose({
                 :value="fieldValues[field.key]"
                 :input-id="fieldInputId(field)"
                 :node-meta="formatFieldNodeMeta(field)"
-                :disabled="submittingRun"
+                :disabled="submittingRun || applyingModelViews"
                 :force-required="isFieldForceRequired(field)"
                 :required-hint="fieldRequiredHint(field)"
                 :uploading="!!uploadingFields[field.key]"
@@ -12636,7 +13347,7 @@ defineExpose({
                     :node-meta="formatFieldNodeMeta(field)"
                     :wide="isWideAdvancedField(field)"
                     :compact="true"
-                    :disabled="submittingRun"
+                    :disabled="submittingRun || applyingModelViews"
                     :force-required="isFieldForceRequired(field)"
                     :required-hint="fieldRequiredHint(field)"
                     :uploading="!!uploadingFields[field.key]"
@@ -12864,7 +13575,9 @@ defineExpose({
                 </template>
                 <AButton
                   class="co-comfy-drawer-queue-btn"
-                  :class="{ 'is-empty-queue': queuedWorkflowTasks.length === 0 }"
+                  :class="{
+                    'is-empty-queue': queuedWorkflowTasks.length === 0,
+                  }"
                   :aria-label="t('comfy.queueTitle')"
                   :aria-expanded="drawerQueuePopoverOpen"
                   data-testid="comfy-drawer-queue-trigger"
@@ -12947,23 +13660,27 @@ defineExpose({
                       <PhPlay v-else :size="14" weight="fill" />
                     </template>
                     {{
-                      !gpuReady
-                        ? t("comfy.runWorkflow")
-                        : comfyStarting
-                          ? t("comfy.preparingBtn")
-                          : !willEnqueueOnSubmit &&
-                              workflowNeedsComfyServer &&
-                              !comfyRunning
-                            ? t("comfy.startComfyFirst")
-                            : submittingRun
-                              ? t("common.submitting")
-                              : willEnqueueOnSubmit
-                                ? drawerRunQueueBadgeCount > 0
-                                  ? t("comfy.addToQueueWithCount", {
-                                      count: drawerRunQueueBadgeCount,
-                                    })
-                                  : t("comfy.addToQueue")
-                                : t("comfy.runWorkflow")
+                      isFashionExternalApiMode
+                        ? submittingRun
+                          ? t("common.submitting")
+                          : t("comfy.fashionApiRunBtn")
+                        : !gpuReady
+                          ? t("comfy.runWorkflow")
+                          : comfyStarting
+                            ? t("comfy.preparingBtn")
+                            : !willEnqueueOnSubmit &&
+                                workflowNeedsComfyServer &&
+                                !comfyRunning
+                              ? t("comfy.startComfyFirst")
+                              : submittingRun
+                                ? t("common.submitting")
+                                : willEnqueueOnSubmit
+                                  ? drawerRunQueueBadgeCount > 0
+                                    ? t("comfy.addToQueueWithCount", {
+                                        count: drawerRunQueueBadgeCount,
+                                      })
+                                    : t("comfy.addToQueue")
+                                  : t("comfy.runWorkflow")
                     }}
                   </AButton>
                 </ColabOneTooltip>
@@ -13105,7 +13822,11 @@ defineExpose({
             </AButton>
           </ColabOneTooltip>
           <ColabOneTooltip
-            v-else-if="!gpuReady && state.setup.colab && (driveOutputsCanDirectRead || outputs.length > 0)"
+            v-else-if="
+              !gpuReady &&
+              state.setup.colab &&
+              (driveOutputsCanDirectRead || hasDriveOutputRecords)
+            "
             :title="t('comfy.outputsDriveOfflineLinkedTooltip')"
           >
             <AButton
@@ -13118,6 +13839,12 @@ defineExpose({
               {{ t("comfy.outputsDriveOfflineLinkedPill") }}
             </AButton>
           </ColabOneTooltip>
+          <span
+            v-else-if="!gpuReady && hasLocalAPIOutputs"
+            class="co-comfy-outputs-drive-pill"
+            data-testid="comfy-outputs-local-api-pill"
+            >{{ t("comfy.localApiStorageLabel") }}</span
+          >
           <ColabOneTooltip
             v-else
             :title="
@@ -13156,7 +13883,7 @@ defineExpose({
               state.setup.drive ||
               (!gpuReady &&
                 state.setup.colab &&
-                (driveOutputsCanDirectRead || outputs.length > 0)),
+                (driveOutputsCanDirectRead || hasDriveOutputRecords)),
             'is-waiting': driveWaitingBrowserAuth,
             'is-active': driveMountingInProgress || isDriveOutputsSyncing,
           }"
@@ -13167,7 +13894,7 @@ defineExpose({
               state.setup.drive ||
               (!gpuReady &&
                 state.setup.colab &&
-                (driveOutputsCanDirectRead || outputs.length > 0))
+                (driveOutputsCanDirectRead || hasDriveOutputRecords))
             "
             :size="16"
             weight="duotone"
@@ -13200,10 +13927,14 @@ defineExpose({
                     : !gpuReady && state.setup.colab
                       ? driveOutputsCanDirectRead
                         ? t("comfy.driveOfflineDirectHint")
-                        : outputs.length > 0
+                        : hasDriveOutputRecords
                           ? t("comfy.driveOfflineRecordHint")
-                          : t("comfy.localExportHint")
-                      : t("comfy.localExportHint")
+                          : hasLocalAPIOutputs
+                            ? t("comfy.localApiPersistHint")
+                            : t("comfy.localExportHint")
+                      : hasLocalAPIOutputs
+                        ? t("comfy.localApiPersistHint")
+                        : t("comfy.localExportHint")
             }}
           </span>
           <AButton
@@ -13211,7 +13942,7 @@ defineExpose({
               state.setup.drive ||
               (!gpuReady &&
                 state.setup.colab &&
-                (driveOutputsCanDirectRead || outputs.length > 0))
+                (driveOutputsCanDirectRead || hasDriveOutputRecords))
             "
             type="link"
             size="small"
@@ -13838,7 +14569,9 @@ defineExpose({
                       getGroupDrivePath(group)
                         ? formatColabOneDrivePath(getGroupDrivePath(group))
                         : t('comfy.outputDriveSyncedTooltipFolder', {
-                            folder: group.items.some((x) => x.drive_mode === 'colab_drivefs')
+                            folder: group.items.some(
+                              (x) => x.drive_mode === 'colab_drivefs',
+                            )
                               ? 'ColabOne_Drive_Mount'
                               : activeDriveFolderName,
                           })
@@ -13966,7 +14699,10 @@ defineExpose({
                     </template>
 
                     <ColabOneTooltip
-                      v-else-if="!gpuReady || isGroupAllDriveBacked(group)"
+                      v-else-if="
+                        isGroupAllDriveBacked(group) ||
+                        (!gpuReady && !isGroupAllLocalAPI(group))
+                      "
                       :title="
                         getGroupDrivePath(group)
                           ? formatColabOneDrivePath(getGroupDrivePath(group))
@@ -13993,7 +14729,9 @@ defineExpose({
                       :title="
                         isGroupFullyExportedToDrive(group)
                           ? t('comfy.exportedToDrive')
-                          : state.setup.drive
+                          : state.setup.drive ||
+                              (isGroupAllLocalAPI(group) &&
+                                driveOutputsCanDirectRead)
                             ? t('outputGallery.exportAlbumDrive')
                             : t('comfy.exportDriveSetupTooltip')
                       "
@@ -14006,7 +14744,7 @@ defineExpose({
                         }"
                         :loading="!!exportingAlbumDrives[group.id]"
                         :disabled="
-                          !gpuReady ||
+                          (!gpuReady && !isGroupAllLocalAPI(group)) ||
                           isGroupFullyExportedToDrive(group) ||
                           !!deletingAlbums[group.id] ||
                           isAnyGroupItemBusy(group)
@@ -14641,7 +15379,10 @@ defineExpose({
                     </template>
 
                     <ColabOneTooltip
-                      v-else-if="!gpuReady || isOutputDriveBacked(item)"
+                      v-else-if="
+                        isOutputDriveBacked(item) ||
+                        (!gpuReady && !isOutputLocalAPI(item))
+                      "
                       :title="
                         getOutputDrivePath(item)
                           ? formatColabOneDrivePath(getOutputDrivePath(item))
@@ -14673,7 +15414,9 @@ defineExpose({
                                   `My Drive/${item.drive_mode === 'colab_drivefs' ? 'ColabOne_Drive_Mount' : 'ColabOne_Drive'}/outputs/${item.filename}`,
                               ),
                             })
-                          : state.setup.drive
+                          : state.setup.drive ||
+                              (isOutputLocalAPI(item) &&
+                                driveOutputsCanDirectRead)
                             ? t('comfy.exportDriveReadyTooltipFolder', {
                                 folder: activeDriveFolderName,
                               })
@@ -14688,7 +15431,7 @@ defineExpose({
                         }"
                         :loading="!!exportingDriveOutputs[item.id]"
                         :disabled="
-                          !gpuReady ||
+                          (!gpuReady && !isOutputLocalAPI(item)) ||
                           !!deletingOutputs[item.id] ||
                           isItemParentGroupBusy(item.id)
                         "
@@ -14715,6 +15458,7 @@ defineExpose({
                       :title="t('comfy.deleteOutputTitle')"
                       :description="
                         !isShareMode &&
+                        !isOutputLocalAPI(item) &&
                         (isOutputDriveBacked(item) || !gpuReady)
                           ? isOutputMountModeDriveOnly(item)
                             ? t('comfy.deleteDriveMountOutputDesc', {
@@ -14728,8 +15472,7 @@ defineExpose({
                       :ok-text="t('common.confirmDelete')"
                       :cancel-text="t('common.cancel')"
                       :disabled="
-                        (!gpuReady &&
-                          (isShareMode || !isOutputDriveBacked(item))) ||
+                        !canDeleteOutputItem(item) ||
                         !!exportingOutputs[item.id] ||
                         !!exportingDriveOutputs[item.id] ||
                         !!deletingOutputs[item.id] ||
@@ -14762,8 +15505,7 @@ defineExpose({
                             class="co-comfy-icon-action-btn co-comfy-output-delete-btn"
                             :loading="!!deletingOutputs[item.id]"
                             :disabled="
-                              (!gpuReady &&
-                                (isShareMode || !isOutputDriveBacked(item))) ||
+                              !canDeleteOutputItem(item) ||
                               !!exportingOutputs[item.id] ||
                               !!exportingDriveOutputs[item.id] ||
                               isItemParentGroupBusy(item.id)
@@ -14884,6 +15626,26 @@ defineExpose({
       @open-settings="openSettingsFromDriveModal"
       @toggle-auto-drive="toggleAutoDriveFromModal"
       @open-url="openExternalURL"
+    />
+
+    <!-- AI Fashion Model Studio & Persistent Library Modal -->
+    <ColabOneFashionModelStudio
+      v-if="!isShareMode"
+      v-model:open="modelStudioOpen"
+      :initial-tab="modelStudioInitialTab"
+      :gpu-ready="gpuReady"
+      :providers="effectiveAIProviders"
+      @apply-views="handleApplyGeneratedModelViews"
+      @open-provider-config="(pid) => openAIProviderModal(pid)"
+    />
+
+    <!-- Official Third-Party AI Provider Configuration Modal -->
+    <ColabOneAIProviderModal
+      v-if="!isShareMode"
+      v-model:open="aiProviderModalOpen"
+      :providers="effectiveAIProviders"
+      :initial-provider="aiProviderModalInitial"
+      @updated="handleAIProvidersUpdated"
     />
 
     <!-- Import Workflow Modal -->
@@ -18141,5 +18903,96 @@ defineExpose({
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.co-fashion-engine-switcher {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--co-radius-md, 12px);
+  border: 1px solid var(--co-border);
+  background: var(--co-subtle);
+}
+
+.co-fashion-engine-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.co-fashion-engine-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--co-text);
+}
+
+.co-fashion-api-config-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  color: var(--co-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.co-fashion-api-config-btn:hover {
+  border-color: var(--co-accent);
+  color: var(--co-accent);
+}
+
+.co-fashion-engine-pills {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .co-fashion-engine-pills {
+    grid-template-columns: 1fr;
+  }
+}
+
+.co-fashion-engine-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  color: var(--co-text);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.co-fashion-engine-pill:hover {
+  border-color: var(--co-accent);
+}
+
+.co-fashion-engine-pill.is-selected {
+  border-color: var(--co-accent);
+  background: var(--co-selected, rgba(22, 119, 255, 0.08));
+  box-shadow: 0 0 0 1px var(--co-accent);
+}
+
+.co-fashion-engine-pill-title {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.co-fashion-engine-pill-sub {
+  font-size: 11px;
+  color: var(--co-secondary-text);
 }
 </style>

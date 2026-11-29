@@ -9,6 +9,7 @@ import {
 import {
   PhCaretLeft,
   PhCaretRight,
+  PhFolderUser,
   PhImage,
   PhMagnifyingGlassPlus,
   PhPlus,
@@ -43,12 +44,14 @@ const props = withDefaults(
     disabled?: boolean;
     dropzoneId?: string;
     active?: boolean;
+    allowModelStudio?: boolean;
   }>(),
   {
     maxCount: COLABONE_FASHION_MAX_REFS_PER_GROUP,
     disabled: false,
     dropzoneId: "",
     active: true,
+    allowModelStudio: true,
   },
 );
 
@@ -57,6 +60,7 @@ const emit = defineEmits<{
   remove: [slotKey: string];
   promote: [slotKey: string];
   "change-role": [slotKey: string, role: string];
+  "open-model-studio": [tab: "create" | "library"];
 }>();
 
 const fileInputRef = ref<HTMLInputElement | null>(null);
@@ -453,14 +457,38 @@ function onRoleChange(slotKey: string, val: unknown) {
           {{ t("comfy.fashionGroupRequiredBadge") }}
         </span>
       </div>
-      <span class="co-fashion-count-text">
-        {{
-          t("comfy.fashionGroupCountBadge", {
-            count: items.length,
-            max: maxCount,
-          })
-        }}
-      </span>
+      <div class="co-fashion-group-head-right">
+        <template v-if="isModel && allowModelStudio">
+          <button
+            type="button"
+            class="co-fashion-ai-action-btn is-primary"
+            :disabled="disabled"
+            data-testid="fashion-open-model-studio-create"
+            @click="emit('open-model-studio', 'create')"
+          >
+            <PhSparkle :size="12" weight="fill" aria-hidden="true" />
+            <span>{{ t("comfy.fashionModelGenerateBtn") }}</span>
+          </button>
+          <button
+            type="button"
+            class="co-fashion-ai-action-btn"
+            :disabled="disabled"
+            data-testid="fashion-open-model-studio-library"
+            @click="emit('open-model-studio', 'library')"
+          >
+            <PhFolderUser :size="12" weight="duotone" aria-hidden="true" />
+            <span>{{ t("comfy.fashionModelLibraryBtn") }}</span>
+          </button>
+        </template>
+        <span class="co-fashion-count-text">
+          {{
+            t("comfy.fashionGroupCountBadge", {
+              count: items.length,
+              max: maxCount,
+            })
+          }}
+        </span>
+      </div>
     </div>
 
     <p :id="groupDescId" class="co-fashion-group-desc">
@@ -803,6 +831,48 @@ function onRoleChange(slotKey: string, val: unknown) {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-fashion-group-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.co-fashion-ai-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  color: var(--co-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.co-fashion-ai-action-btn:hover:not(:disabled) {
+  border-color: var(--co-accent);
+  color: var(--co-accent);
+}
+
+.co-fashion-ai-action-btn.is-primary {
+  border-color: var(--co-accent);
+  background: var(--co-selected, rgba(22, 119, 255, 0.08));
+  color: var(--co-accent);
+}
+
+.co-fashion-ai-action-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .co-fashion-group-title-row {

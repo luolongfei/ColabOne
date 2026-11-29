@@ -390,6 +390,14 @@ func (c *ColabOneController) ResolveOutputMediaMetaWithOptions(
 		return nil, errRuntimeMediaUnavailable
 	}
 
+	// 0) Local official-API output stored directly on local disk (host/gallery mode only;
+	//    strictly excluded when RuntimeOnly is set for guest workflow shares).
+	if !opts.RuntimeOnly {
+		if localMeta := c.resolveLocalAPIOutputMediaMeta(cleanID); localMeta != nil {
+			return localMeta, nil
+		}
+	}
+
 	// 1) Prefer direct Google Drive API streaming when the output is already stored in Drive
 	//    with direct read enabled (host mode only; strictly skipped when RuntimeOnly is set).
 	//    When the output is also live on the active GPU runtime without a resolved Drive file
@@ -721,6 +729,20 @@ func (c *ColabOneController) ServeOutputMediaHTTPWithOptions(
 	}
 
 	rawRange := r.Header.Get("Range")
+	// Fast path 0: serve directly from local official-API output file on disk (<1ms).
+	if meta.Source == "local_api" && !opts.RuntimeOnly {
+		if f, actualSize, ok := c.openLocalAPIOutputFile(meta.ID); ok {
+			defer f.Close()
+			if actualSize > 0 {
+				meta.Size = actualSize
+			}
+			c.serveOutputMediaFromFile(rw, r, meta, f, rawRange, start, end, isRange)
+			return
+		}
+		writeStreamError(ErrNotFound)
+		return
+	}
+
 	// Fast path: serve directly from verified local persistent LRU disk cache (<1ms).
 	if f, _, hit := c.openLocalOutputCacheFileChecked(meta.ID, meta.Size, meta.SHA256); hit {
 		defer f.Close()
@@ -1125,6 +1147,24 @@ func (c *ColabOneController) StreamOutputMediaToWriter(
 	meta, err := c.ResolveOutputMediaMetaWithOptions(ctx, identity, opts)
 	if err != nil {
 		return nil, sanitizeOutputMediaError(err, opts)
+	}
+
+	// Fast path 0: stream directly from local official-API output file on disk.
+	if meta.Source == "local_api" && !opts.RuntimeOnly {
+		f, actualSize, ok := c.openLocalAPIOutputFile(meta.ID)
+		if !ok {
+			return meta, sanitizeOutputMediaError(ErrNotFound, opts)
+		}
+		defer f.Close()
+		if actualSize > 0 {
+			meta.Size = actualSize
+		}
+		if destErr, readErr := copyCacheFileToWriter(ctx, f, w, meta, meta.Size); destErr != nil {
+			return meta, destErr
+		} else if readErr != nil {
+			return meta, sanitizeOutputMediaError(readErr, opts)
+		}
+		return meta, nil
 	}
 
 	// Fast path: stream directly from verified local persistent LRU disk cache.

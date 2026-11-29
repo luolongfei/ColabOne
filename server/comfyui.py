@@ -1261,6 +1261,7 @@ from server.digital_human import (
     parse_target_resolution,
     resolve_longcat_native_preset,
 )
+from server.fashion_model_gen import ColabOneFashionModelGenRunner
 from server.fashion_tryon import ColabOneFashionTryOnRunner
 from server.tts_engines import ColabOneRemoteTtsRunner
 
@@ -1331,6 +1332,7 @@ class ColabOneComfyManager:
         self.avatar_engines: Any = None
         self.digital_human = ColabOneDigitalHumanRunner(self, self.tts)
         self.fashion_tryon = ColabOneFashionTryOnRunner(self)
+        self.fashion_model_gen = ColabOneFashionModelGenRunner(self)
 
     def is_installed(self) -> bool:
         marker = self.install_dir / ".complete"

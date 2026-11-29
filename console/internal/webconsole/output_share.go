@@ -1363,6 +1363,9 @@ func isLiveOutputAvailableForGallery(outMap map[string]any, runtimeReady bool) b
 		return false
 	}
 	storage := strings.ToLower(strings.TrimSpace(shareAsString(outMap["storage"])))
+	if storage == "local_api" {
+		return true
+	}
 	if storage == "" || storage == "runtime" {
 		if runtimeReady {
 			return true

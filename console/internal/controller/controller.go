@@ -58,15 +58,15 @@ type ColabOneController struct {
 	directory       string
 	shortcutSandbox string
 
-	vault       VaultStore
-	auth        AuthClient
-	provider    ProviderClient
-	activity    ActivityLogger
-	hub         HubClient
-	models      ModelResolver
-	comfy       ComfyValidator
-	publicAPI   PublicAPIValidator
-	assignProxy AssignProxyHelper
+	vault         VaultStore
+	auth          AuthClient
+	provider      ProviderClient
+	activity      ActivityLogger
+	hub           HubClient
+	models        ModelResolver
+	comfy         ComfyValidator
+	publicAPI     PublicAPIValidator
+	assignProxy   AssignProxyHelper
 	shortcuts     ShortcutManager
 	bundler       ServiceBundler
 	location      LocationInferer
@@ -79,39 +79,39 @@ type ColabOneController struct {
 	startRetryDelay    time.Duration
 
 	// Lock ordering: vaultConfigMu -> persistMu -> mu -> monitorMu (never invert).
-	vaultConfigMu           sync.Mutex
-	persistMu               sync.Mutex
-	mu                      sync.Mutex
-	settings                map[string]any
-	data                    map[string]any
-	instanceStates          map[string]*instanceCache
-	commonIDs               map[string]bool
-	customModels            map[string]map[string]any
-	apiIDOverrides          map[string]string
-	commonRepos             []map[string]any
-	defaultCommonVersion    int
-	customWorkflows         map[string]map[string]any
-	workflowDrafts          map[string]*ColabOneWorkflowDraft
-	remoteWorkflowVersions  map[string]float64
-	taskActivity            map[string]taskActivitySig
-	taskLogCursor           map[string]int64
-	autoReleaseTasks        map[string]autoReleaseTaskSnapshot
-	lastAuth                float64
-	lastConfig              float64
-	lastHeartbeat           float64
+	vaultConfigMu            sync.Mutex
+	persistMu                sync.Mutex
+	mu                       sync.Mutex
+	settings                 map[string]any
+	data                     map[string]any
+	instanceStates           map[string]*instanceCache
+	commonIDs                map[string]bool
+	customModels             map[string]map[string]any
+	apiIDOverrides           map[string]string
+	commonRepos              []map[string]any
+	defaultCommonVersion     int
+	customWorkflows          map[string]map[string]any
+	workflowDrafts           map[string]*ColabOneWorkflowDraft
+	remoteWorkflowVersions   map[string]float64
+	taskActivity             map[string]taskActivitySig
+	taskLogCursor            map[string]int64
+	autoReleaseTasks         map[string]autoReleaseTaskSnapshot
+	lastAuth                 float64
+	lastConfig               float64
+	lastHeartbeat            float64
 	lastLegacyKeepalive      float64
 	lastCUReleasePoll        float64
 	lastCUAutoReleaseAttempt float64
-	pendingTouch            bool
-	lastTouch               float64
-	expectedServiceRev      string
-	presetsOnce             sync.Once
-	cachedRawPresets        []map[string]any
-	builtinWFsOnce          sync.Once
-	cachedBuiltinWFs        []map[string]any
-	cachedBuiltinTtsEngines []map[string]any
-	upgradeAttempted        map[string]bool
-	releasePlan             *releasePlanState
+	pendingTouch             bool
+	lastTouch                float64
+	expectedServiceRev       string
+	presetsOnce              sync.Once
+	cachedRawPresets         []map[string]any
+	builtinWFsOnce           sync.Once
+	cachedBuiltinWFs         []map[string]any
+	cachedBuiltinTtsEngines  []map[string]any
+	upgradeAttempted         map[string]bool
+	releasePlan              *releasePlanState
 
 	opBusy           atomic.Bool
 	opGen            atomic.Uint64
@@ -163,15 +163,27 @@ type ColabOneController struct {
 	driveOutputsSyncClearedWorkspaceIDs     map[string]map[string]bool
 	driveOutputsSyncClearedWorkspaceFileIDs map[string]map[string]bool
 	driveOutputsSyncAdded                   map[string]map[string]bool
-	driveOutputsLastSynced         float64
-	driveOutputsLastSyncAttempt    float64
-	driveOutputsSyncError          string
-	driveAPIBaseURL                string
-	driveHTTPClient                *http.Client
-	driveHTTPClientOwned           bool
-	driveStreamHTTPClient          *http.Client
-	outboundLogger                 *outboundlog.ColabOneOutboundLogger
-	outboundLoggerOwned            bool
+	driveOutputsLastSynced                  float64
+	driveOutputsLastSyncAttempt             float64
+	driveOutputsSyncError                   string
+	driveAPIBaseURL                         string
+	driveHTTPClient                         *http.Client
+	driveHTTPClientOwned                    bool
+	driveStreamHTTPClient                   *http.Client
+	outboundLogger                          *outboundlog.ColabOneOutboundLogger
+	outboundLoggerOwned                     bool
+
+	aiProviderHTTPClient *http.Client
+
+	localOutputExportMu sync.Mutex
+	localOutputsMu      sync.Mutex
+	localOutputsIndex   *colabOneLocalOutputsIndex
+	localTasksMu        sync.Mutex
+	localTasks          map[string]*colabOneLocalTask
+
+	fashionModelsOpSem chan struct{}
+	fashionModelsMu    sync.Mutex
+	fashionModelsIndex *colabOneFashionModelsIndex
 
 	notifier             *notifier.ColabOneNotifier
 	notifierOwned        bool
@@ -272,48 +284,48 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 	rootCtx, cancelRoot := context.WithCancel(context.Background())
 
 	c := &ColabOneController{
-		root:                   cfg.Root,
-		directory:              configDir,
-		shortcutSandbox:        shortcutSandbox,
-		vault:                  vault,
-		auth:                   cfg.Auth,
-		provider:               cfg.Provider,
-		activity:               activity,
-		hub:                    cfg.Hub,
-		models:                 cfg.Models,
-		comfy:                  cfg.Comfy,
-		publicAPI:              cfg.PublicAPI,
-		assignProxy:            cfg.AssignProxy,
-		shortcuts:              cfg.Shortcuts,
-		bundler:                bundler,
-		location:               cfg.Location,
-		onFocusWindow:          cfg.OnFocusWindow,
-		monitorInterval:        monInterval,
-		observerInterval:       obsInterval,
-		canvasWaitInterval:     canvasWait,
-		upgradePollDelay:       upgradeDelay,
-		startRetryDelay:        startRetryDelay,
-		instanceStates:         make(map[string]*instanceCache),
-		commonIDs:              make(map[string]bool),
-		customModels:           make(map[string]map[string]any),
-		apiIDOverrides:         make(map[string]string),
-		commonRepos:            make([]map[string]any, 0),
-		customWorkflows:        make(map[string]map[string]any),
-		workflowDrafts:         make(map[string]*ColabOneWorkflowDraft),
-		remoteWorkflowVersions: make(map[string]float64),
-		taskActivity:           make(map[string]taskActivitySig),
-		taskLogCursor:          make(map[string]int64),
-		autoReleaseTasks:       make(map[string]autoReleaseTaskSnapshot),
-		expectedServiceRev:     bundler.ServiceRevision(),
-		upgradeAttempted:       make(map[string]bool),
-		stop:                   NewColabOneEvent(),
-		startCancel:            NewColabOneEvent(),
-		driveCancel:            NewColabOneEvent(),
-		driveConfirm:           NewColabOneEvent(),
-		driveProbe:             NewColabOneEvent(),
-		observerWake:           NewColabOneEvent(),
-		monitorMode:            "auto",
-		externalObservations:   make(map[string]map[string]any),
+		root:                                    cfg.Root,
+		directory:                               configDir,
+		shortcutSandbox:                         shortcutSandbox,
+		vault:                                   vault,
+		auth:                                    cfg.Auth,
+		provider:                                cfg.Provider,
+		activity:                                activity,
+		hub:                                     cfg.Hub,
+		models:                                  cfg.Models,
+		comfy:                                   cfg.Comfy,
+		publicAPI:                               cfg.PublicAPI,
+		assignProxy:                             cfg.AssignProxy,
+		shortcuts:                               cfg.Shortcuts,
+		bundler:                                 bundler,
+		location:                                cfg.Location,
+		onFocusWindow:                           cfg.OnFocusWindow,
+		monitorInterval:                         monInterval,
+		observerInterval:                        obsInterval,
+		canvasWaitInterval:                      canvasWait,
+		upgradePollDelay:                        upgradeDelay,
+		startRetryDelay:                         startRetryDelay,
+		instanceStates:                          make(map[string]*instanceCache),
+		commonIDs:                               make(map[string]bool),
+		customModels:                            make(map[string]map[string]any),
+		apiIDOverrides:                          make(map[string]string),
+		commonRepos:                             make([]map[string]any, 0),
+		customWorkflows:                         make(map[string]map[string]any),
+		workflowDrafts:                          make(map[string]*ColabOneWorkflowDraft),
+		remoteWorkflowVersions:                  make(map[string]float64),
+		taskActivity:                            make(map[string]taskActivitySig),
+		taskLogCursor:                           make(map[string]int64),
+		autoReleaseTasks:                        make(map[string]autoReleaseTaskSnapshot),
+		expectedServiceRev:                      bundler.ServiceRevision(),
+		upgradeAttempted:                        make(map[string]bool),
+		stop:                                    NewColabOneEvent(),
+		startCancel:                             NewColabOneEvent(),
+		driveCancel:                             NewColabOneEvent(),
+		driveConfirm:                            NewColabOneEvent(),
+		driveProbe:                              NewColabOneEvent(),
+		observerWake:                            NewColabOneEvent(),
+		monitorMode:                             "auto",
+		externalObservations:                    make(map[string]map[string]any),
 		background:                              cfg.Background,
 		driveOutputs:                            make(map[string]map[string]*ColabOneDriveOutputRecord),
 		driveOutputsDeleted:                     make(map[string]map[string]*ColabOneDriveOutputTombstone),
@@ -323,16 +335,16 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 		driveOutputsSyncClearedWorkspaceIDs:     make(map[string]map[string]bool),
 		driveOutputsSyncClearedWorkspaceFileIDs: make(map[string]map[string]bool),
 		driveOutputsSyncAdded:                   make(map[string]map[string]bool),
-		driveAPIBaseURL:                strings.TrimSpace(cfg.DriveAPIBaseURL),
-		driveHTTPClient:                cfg.DriveHTTPClient,
-		driveHTTPClientOwned:           cfg.DriveHTTPClient == nil,
-		outboundLogger:                 cfg.OutboundLogger,
-		outboundLoggerOwned:            cfg.OutboundLoggerOwned,
-		notifyHooks:                    cfg.SystemNotifyHooks,
-		notifiedTasks:                  make(map[string]bool),
-		lastAuthNotifyAt:               make(map[string]time.Time),
-		rootCtx:                        rootCtx,
-		cancelRoot:                     cancelRoot,
+		driveAPIBaseURL:                         strings.TrimSpace(cfg.DriveAPIBaseURL),
+		driveHTTPClient:                         cfg.DriveHTTPClient,
+		driveHTTPClientOwned:                    cfg.DriveHTTPClient == nil,
+		outboundLogger:                          cfg.OutboundLogger,
+		outboundLoggerOwned:                     cfg.OutboundLoggerOwned,
+		notifyHooks:                             cfg.SystemNotifyHooks,
+		notifiedTasks:                           make(map[string]bool),
+		lastAuthNotifyAt:                        make(map[string]time.Time),
+		rootCtx:                                 rootCtx,
+		cancelRoot:                              cancelRoot,
 	}
 	c.refreshDefaultNotificationLocale()
 	if cfg.Notifier != nil {
@@ -361,23 +373,27 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 	c.loadWorkflows()
 	c.loadWorkflowDrafts()
 	c.loadDriveOutputs()
+	c.loadLocalAPIOutputs()
+	c.loadFashionModels()
+	c.localTasks = make(map[string]*colabOneLocalTask)
 	c.cuUsage = NewColabOneCUUsageStore(configDir, nil)
 
 	c.data = map[string]any{
-		"runtime":           map[string]any{"state": "stopped"},
-		"account":           map[string]any{"logged_in": false},
-		"models":            c.Presets(),
-		"workflows":         c.mergeWorkflows(nil),
-		"tts_engines":       c.builtinTtsEngines(),
+		"runtime":              map[string]any{"state": "stopped"},
+		"account":              map[string]any{"logged_in": false},
+		"models":               c.Presets(),
+		"workflows":            c.mergeWorkflows(nil),
+		"tts_engines":          c.builtinTtsEngines(),
 		"comfy_outputs":        []any{},
 		"live_avatars":         []map[string]any{},
 		"live_driving_motions": []map[string]any{},
 		"live_catalog":         map[string]any{},
 		"live_external_llm":    c.liveExternalLLMSummary(),
-		"operation":         nil,
-		"error":             "",
-		"auth_url":          "",
-		"drive_auth_hint":   "",
+		"ai_providers":         c.aiProvidersSummary(),
+		"operation":            nil,
+		"error":                "",
+		"auth_url":             "",
+		"drive_auth_hint":      "",
 	}
 
 	c.log("客户端已启动", "客户端", "info")
@@ -1223,7 +1239,10 @@ func (c *ColabOneController) Snapshot() map[string]any {
 		"has_token": asBool(canvasMap["tunnel_token"]),
 	}
 	value["live_external_llm"] = c.liveExternalLLMSummaryLocked()
+	value["ai_providers"] = c.aiProvidersSummaryLocked()
 	c.vaultConfigMu.Unlock()
+
+	c.mergeLocalTasksIntoRuntime(rt)
 
 	logs := c.activity.Snapshot()
 	if logs == nil {
@@ -1246,7 +1265,7 @@ func (c *ColabOneController) Snapshot() map[string]any {
 	driveHeadless := driveAuthorized && (!needsQuota || asBool(cloudProject))
 
 	mergedOutputs, driveOutputsStatus := c.mergeComfyOutputsForSnapshot(rt, asAnySlice(value["comfy_outputs"]), driveHeadless)
-	value["comfy_outputs"] = mergedOutputs
+	value["comfy_outputs"] = c.mergeLocalAPIOutputsForSnapshot(mergedOutputs)
 	value["drive_outputs_status"] = driveOutputsStatus
 
 	var shortcuts map[string]bool
@@ -1616,20 +1635,20 @@ func (c *ColabOneController) updateWithSessionsLocked(values map[string]any, ses
 		}
 
 		taskKindLabels := map[string]string{
-			"download":            "模型下载",
-			"load":                "模型加载",
-			"public_chat":         "外部 API 对话",
-			"public_responses":    "外部 API Responses",
-			"public_compact":      "外部 API 上下文压缩",
-			"comfy_start":         "ComfyUI 启动",
-			"comfy_run":           "ComfyUI 工作流",
-			"comfyui":             "ComfyUI 任务",
-			"comfyui_start":       "ComfyUI 启动",
-			"comfyui_run":            "ComfyUI 工作流",
-			"comfyui_tts_preview":    "音色试听",
-			"live_start":             "实时演播启动",
-			"live_build_pack":        "形象动作库构建",
-			"comfyui_live_start":     "实时演播启动",
+			"download":                "模型下载",
+			"load":                    "模型加载",
+			"public_chat":             "外部 API 对话",
+			"public_responses":        "外部 API Responses",
+			"public_compact":          "外部 API 上下文压缩",
+			"comfy_start":             "ComfyUI 启动",
+			"comfy_run":               "ComfyUI 工作流",
+			"comfyui":                 "ComfyUI 任务",
+			"comfyui_start":           "ComfyUI 启动",
+			"comfyui_run":             "ComfyUI 工作流",
+			"comfyui_tts_preview":     "音色试听",
+			"live_start":              "实时演播启动",
+			"live_build_pack":         "形象动作库构建",
+			"comfyui_live_start":      "实时演播启动",
 			"comfyui_live_build_pack": "形象动作库构建",
 		}
 		taskStatusLabels := map[string]string{
@@ -3730,10 +3749,10 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 				c.mu.Lock()
 				c.remoteWorkflowVersions = make(map[string]float64)
 				pendingLogs := c.updateLocked(map[string]any{
-					"runtime":       map[string]any{"state": "stopped"},
-					"models":        c.Presets(),
-					"workflows":     c.mergeWorkflowsLocked(nil),
-					"tts_engines":   c.builtinTtsEngines(),
+					"runtime":              map[string]any{"state": "stopped"},
+					"models":               c.Presets(),
+					"workflows":            c.mergeWorkflowsLocked(nil),
+					"tts_engines":          c.builtinTtsEngines(),
 					"comfy_outputs":        []any{},
 					"live_avatars":         []map[string]any{},
 					"live_driving_motions": []map[string]any{},
@@ -4139,7 +4158,7 @@ func (c *ColabOneController) releaseEndpoint(ctx context.Context, force bool, sk
 		c.lastConfig = 0
 		c.lastLegacyKeepalive = 0
 		c.lastCUReleasePoll = 0
-	c.lastCUAutoReleaseAttempt = 0
+		c.lastCUAutoReleaseAttempt = 0
 		c.remoteWorkflowVersions = make(map[string]float64)
 		c.taskActivity = make(map[string]taskActivitySig)
 		c.taskLogCursor = make(map[string]int64)

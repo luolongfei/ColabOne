@@ -71,18 +71,20 @@ type ColabOneMigrationCredentialsData struct {
 	PublicAPI       map[string]any `json:"public_api,omitempty"`
 	ComfyUICanvas   map[string]any `json:"comfyui_canvas,omitempty"`
 	LiveExternalLLM map[string]any `json:"live_external_llm,omitempty"`
+	AIProviders     map[string]any `json:"ai_providers,omitempty"`
 	Notifications   map[string]any `json:"notifications,omitempty"`
 }
 
 // String redacts third-party secrets so formatting never leaks tokens or proxy credentials.
 func (c ColabOneMigrationCredentialsData) String() string {
 	return fmt.Sprintf(
-		"ColabOneMigrationCredentialsData{HasHF:%t, HasAssignProxy:%t, HasPublicAPI:%t, HasComfyCanvas:%t, HasLiveExternalLLM:%t, HasNotifications:%t}",
+		"ColabOneMigrationCredentialsData{HasHF:%t, HasAssignProxy:%t, HasPublicAPI:%t, HasComfyCanvas:%t, HasLiveExternalLLM:%t, HasAIProviders:%t, HasNotifications:%t}",
 		strings.TrimSpace(c.HFToken) != "",
 		strings.TrimSpace(c.AssignProxy) != "",
 		len(c.PublicAPI) > 0,
 		len(c.ComfyUICanvas) > 0,
 		len(c.LiveExternalLLM) > 0,
+		hasNonEmptyStringValue(c.AIProviders),
 		hasNonEmptyStringValue(c.Notifications),
 	)
 }
@@ -206,6 +208,37 @@ func ValidatePayload(p *ColabOneMigrationPayload) error {
 		return ErrCorruptPayload
 	}
 	p.IncludedModules = norm
+	if p.Credentials != nil {
+		if err := ValidateColabOneMigrationAIProviders(p.Credentials.AIProviders); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateColabOneMigrationAIProviders checks the portable profile schema without
+// logging values. Network and credential semantics are validated before applying it.
+func ValidateColabOneMigrationAIProviders(providers map[string]any) error {
+	for providerID, raw := range providers {
+		if providerID != "openai" && providerID != "volcengine" {
+			return ErrCorruptPayload
+		}
+		entry, ok := raw.(map[string]any)
+		if !ok || entry == nil {
+			return ErrCorruptPayload
+		}
+		for key, value := range entry {
+			if key != "provider_id" && key != "base_url" && key != "api_key" && key != "text_model" && key != "image_model" {
+				return ErrCorruptPayload
+			}
+			if _, ok := value.(string); !ok {
+				return ErrCorruptPayload
+			}
+		}
+		if id := asString(entry["provider_id"]); id != "" && id != providerID {
+			return ErrCorruptPayload
+		}
+	}
 	return nil
 }
 
@@ -398,6 +431,11 @@ func summarizeCredentials(c *ColabOneMigrationCredentialsData) *ColabOneMigratio
 	if hasNonEmptyStringValue(c.Notifications) {
 		s.HasNotifications = true
 		s.ConfiguredCount++
+	}
+	for _, profile := range c.AIProviders {
+		if entry, ok := profile.(map[string]any); ok && hasNonEmptyStringValue(entry) {
+			s.ConfiguredCount++
+		}
 	}
 	return s
 }

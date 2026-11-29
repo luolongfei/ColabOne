@@ -70,14 +70,17 @@ function normalizeCreatedAt(value: unknown): number {
 }
 
 export function isColabOneWorkflowTask(task?: TaskStatus | null): boolean {
-  return task?.kind === "comfyui_run";
+  return task?.kind === "comfyui_run" && !task.local_api;
 }
 
 export function isColabOneExclusiveNonWorkflowTask(
   task?: TaskStatus | null,
 ): boolean {
   return Boolean(
-    task && task.state === "running" && task.kind !== "comfyui_run",
+    task &&
+    !task.local_api &&
+    task.state === "running" &&
+    task.kind !== "comfyui_run",
   );
 }
 
@@ -91,7 +94,7 @@ export function getColabOneRunningWorkflowTask(
     return undefined;
   }
   return tasks.find(
-    (task) => task?.kind === "comfyui_run" && task.state === "running",
+    (task) => isColabOneWorkflowTask(task) && task.state === "running",
   );
 }
 
@@ -102,7 +105,7 @@ export function getColabOneQueuedWorkflowTasks(
     return [];
   }
   return tasks
-    .filter((task) => task?.kind === "comfyui_run" && task.state === "queued")
+    .filter((task) => isColabOneWorkflowTask(task) && task.state === "queued")
     .slice()
     .sort((a, b) => {
       const posA = normalizePositiveInt(a.queue_position);
@@ -134,7 +137,7 @@ export function hasColabOneRemoteWorkflowQueue(
 ): boolean {
   return Boolean(
     Array.isArray(capabilities) &&
-      capabilities.includes(COLABONE_WORKFLOW_QUEUE_CAPABILITY),
+    capabilities.includes(COLABONE_WORKFLOW_QUEUE_CAPABILITY),
   );
 }
 
@@ -197,7 +200,9 @@ export function resolveColabOneWorkflowQueueView(
   const comfy = runtime.comfyui;
   const share = state.share;
 
-  const tasks = isStopped ? [] : runtime.tasks || [];
+  const tasks = isStopped
+    ? []
+    : (runtime.tasks || []).filter((task) => !task.local_api);
   const runningTask = getColabOneRunningWorkflowTask(tasks);
   const queuedTasks = getColabOneQueuedWorkflowTasks(tasks);
   const hasNonWorkflowRunningTask = tasks.some((task) =>

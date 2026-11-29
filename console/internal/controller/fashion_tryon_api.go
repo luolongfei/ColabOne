@@ -1,0 +1,419 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/luolongfei/ColabOne/console/internal/aiprovider"
+	"github.com/luolongfei/ColabOne/console/internal/live"
+)
+
+type colabOneTryonPoseShot struct {
+	ID       string
+	Label    string
+	Kind     string // "text" | "preset" | "ref" | "pose3d"
+	Prompt   string
+	RefImage *aiprovider.ColabOneReferenceImage
+}
+
+func fashionTryonScenePrompt(scenePreset string) string {
+	switch strings.ToLower(strings.TrimSpace(scenePreset)) {
+	case "warm_window_studio", "studio_warm":
+		return "Bright airy indoor studio with clean warm off-white plaster walls, subtle natural sunlight streaming softly through a side window, warm natural skin tones, gentle editorial shadows, uncluttered minimalist background"
+	case "pure_white_ecom":
+		return "Clean seamless pure-white e-commerce photography cyclorama studio, bright even shadowless softbox lighting, crisp true-to-life garment color reproduction, subtle grounding shadow beneath shoes, completely uncluttered background"
+	case "soft_editorial_outdoor", "outdoor_park":
+		return "Softly blurred bright outdoor garden terrace in gentle overcast diffused daylight, creamy shallow depth-of-field bokeh, fresh natural tones, keeping the subject and garment sharply focused with accurate fabric colors"
+	case "studio_light_gray", "studio_clean", "":
+		return "Minimalist indoor fashion photography studio with a clean seamless light-gray matte cyclorama backdrop and matching light-gray floor, soft diffused natural window light coming gently from the left at 45 degrees, accurate neutral studio color temperature, subtle realistic floor contact shadow, zero distracting props"
+	default:
+		return "Minimalist indoor fashion photography studio with a clean seamless light-gray matte cyclorama backdrop, soft diffused commercial studio daylight, subtle floor contact shadow, zero distracting props"
+	}
+}
+
+func fashionTryonProviderLabel(providerID string) string {
+	switch providerID {
+	case aiprovider.ColabOneProviderVolcengine:
+		return "火山 Seedream API"
+	case aiprovider.ColabOneProviderOpenAI:
+		return "OpenAI GPT Image API"
+	default:
+		return "外部官方 API"
+	}
+}
+
+type colabOneTryonStyleOptions struct {
+	ScenePreset     string
+	GarmentNotes    string
+	KeepAccessories bool
+	StylingMatch    string
+	ColorFidelity   string
+	CustomStyle     string
+	HasSceneRef     bool
+}
+
+func buildFashionTryonShotPrompt(
+	shot colabOneTryonPoseShot,
+	opts colabOneTryonStyleOptions,
+	modelCount, garmentCount int,
+	isHeroMaster bool,
+	hasHeroAnchor bool,
+) string {
+	var b strings.Builder
+	b.WriteString("High-resolution commercial fashion e-commerce virtual try-on lookbook photograph. ")
+	if hasHeroAnchor {
+		b.WriteString("Reference image 1 is the locked Hero Master lookbook photo of the exact same model already wearing the complete target outfit. ")
+		b.WriteString("Strictly preserve the exact same model face, age, skin tone, hairstyle, body proportions, and every garment detail, fabric drape, color, stitching, collar, buttons, print, and proportions from the reference images. ")
+	} else {
+		b.WriteString(fmt.Sprintf("Use the first %d reference photo(s) strictly for the model's exact face, identity, age, skin tone, hair, and body proportions. ", modelCount))
+		b.WriteString(fmt.Sprintf("Dress this exact model completely in the clothing item(s) shown in the next %d garment reference photo(s), faithfully reproducing every fabric texture, print, color, neckline, sleeve cut, hemline, and logo. Completely replace the model's original basewear. ", garmentCount))
+	}
+
+	if notes := strings.TrimSpace(opts.GarmentNotes); notes != "" {
+		b.WriteString("Garment & styling details to preserve faithfully: ")
+		b.WriteString(notes)
+		b.WriteString(". ")
+	}
+	if opts.KeepAccessories {
+		b.WriteString("Preserve the model's subtle original hairstyle accessories/jewelry naturally when compatible with the target garment. ")
+	}
+	switch strings.ToLower(strings.TrimSpace(opts.StylingMatch)) {
+	case "keep_model_shoes":
+		b.WriteString("Keep the model's original footwear and lower styling where not covered by the garment. ")
+	case "minimal_clean":
+		b.WriteString("Pair with clean minimalist solid neutral footwear and zero distracting props. ")
+	default:
+		b.WriteString("Coordinate tasteful matching commercial studio footwear and clean styling harmonious with the garment. ")
+	}
+	if strings.EqualFold(strings.TrimSpace(opts.ColorFidelity), "strict") || strings.TrimSpace(opts.ColorFidelity) == "" {
+		b.WriteString("Maintain strict true-to-life garment color fidelity with neutral white balance and zero artificial color cast. ")
+	}
+
+	if shot.RefImage != nil {
+		if strings.EqualFold(shot.Kind, "pose3d") {
+			b.WriteString("Match the EXACT body pose, limb angles, head tilt, torso twist, and camera framing shown in the 3D mannequin pose guide reference image, rendered as a real photographic human model (never draw any mannequin or skeleton). ")
+		} else {
+			b.WriteString("Match the body posture, stance, hand placement, and framing of the pose reference photo while strictly keeping our model's face and target garment. ")
+		}
+	}
+
+	if p := strings.TrimSpace(shot.Prompt); p != "" {
+		b.WriteString("Target pose and framing: ")
+		b.WriteString(p)
+		b.WriteString(". ")
+	} else if isHeroMaster {
+		b.WriteString("Target pose and framing: crisp full-body front-facing standing lookbook pose, natural confident posture, complete outfit clearly visible from head to toe. ")
+	}
+
+	if opts.HasSceneRef {
+		b.WriteString("Environment: match the architectural backdrop, studio atmosphere, and lighting direction of the provided scene reference image cleanly without introducing unrelated people. ")
+	} else {
+		b.WriteString("Environment: ")
+		b.WriteString(fashionTryonScenePrompt(opts.ScenePreset))
+		b.WriteString(". ")
+	}
+	if note := strings.TrimSpace(opts.CustomStyle); note != "" {
+		b.WriteString("Additional styling direction: ")
+		b.WriteString(note)
+		b.WriteString(". ")
+	}
+	b.WriteString("Photorealistic commercial studio photography, authentic skin texture, natural garment creases and folds, sharp focus, zero artifacts, zero watermarks, zero text.")
+	return b.String()
+}
+
+// handleFashionTryonRunAPI executes virtual try-on directly from the local Go desktop
+// controller via an official third-party API (Volcengine Ark Seedream or OpenAI GPT Image),
+// requiring zero Colab GPU instances and saving results seamlessly into local comfy_outputs.
+func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, payload map[string]any) (any, error) {
+	providerID := strings.ToLower(strings.TrimSpace(asString(payload["provider_id"])))
+	if providerID == "api_volcengine" {
+		providerID = aiprovider.ColabOneProviderVolcengine
+	} else if providerID == "api_openai" {
+		providerID = aiprovider.ColabOneProviderOpenAI
+	}
+	if providerID != aiprovider.ColabOneProviderVolcengine && providerID != aiprovider.ColabOneProviderOpenAI {
+		return nil, errors.New("请选择有效的官方 API 服务商（字节火山方舟 Seedream 或 OpenAI）")
+	}
+
+	prof := c.vaultAIProviderProfile(providerID)
+	if prof.APIKey == "" && !live.IsColabOneLoopbackURL(prof.BaseURL) {
+		return nil, fmt.Errorf("请先配置 %s 官方 API Key 后再直接运行换装", fashionTryonProviderLabel(providerID))
+	}
+
+	rawModels := asAnySlice(payload["model_images"])
+	if len(rawModels) == 0 {
+		return nil, errors.New("请至少上传或生成 1 张模特参考照片")
+	}
+	if len(rawModels) > 6 {
+		return nil, errors.New("最多支持 6 张模特参考照片")
+	}
+	modelRefs := make([]aiprovider.ColabOneReferenceImage, 0, len(rawModels))
+	for i, rm := range rawModels {
+		data, fname, mimeType, err := c.resolveFashionImagePayload(asMap(rm))
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 张模特参考图读取失败：%w", i+1, err)
+		}
+		role := normalizeFashionRole(asString(asMap(rm)["role"]))
+		modelRefs = append(modelRefs, aiprovider.ColabOneReferenceImage{
+			Filename: fname,
+			MIME:     mimeType,
+			Data:     data,
+			Role:     role,
+		})
+	}
+
+	rawGarments := asAnySlice(payload["garment_images"])
+	if len(rawGarments) == 0 {
+		return nil, errors.New("请至少上传 1 张服装商品图")
+	}
+	if len(rawGarments) > 6 {
+		return nil, errors.New("最多支持 6 张服装商品图")
+	}
+	garmentRefs := make([]aiprovider.ColabOneReferenceImage, 0, len(rawGarments))
+	for i, rg := range rawGarments {
+		data, fname, mimeType, err := c.resolveFashionImagePayload(asMap(rg))
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 张服装参考图读取失败：%w", i+1, err)
+		}
+		garmentRefs = append(garmentRefs, aiprovider.ColabOneReferenceImage{
+			Filename: fname,
+			MIME:     mimeType,
+			Data:     data,
+			Role:     "garment",
+		})
+	}
+
+	rawShots := asAnySlice(payload["pose_shots"])
+	if len(rawShots) > 12 {
+		return nil, errors.New("最多支持 12 个换装镜头")
+	}
+	shots := make([]colabOneTryonPoseShot, 0, len(rawShots))
+	for i, rs := range rawShots {
+		sm := asMap(rs)
+		if sm == nil {
+			return nil, fmt.Errorf("第 %d 个换装镜头格式不合法", i+1)
+		}
+		shot := colabOneTryonPoseShot{
+			ID:     asTrimmedString(sm["id"]),
+			Label:  asTrimmedString(sm["label"]),
+			Kind:   strings.ToLower(strings.TrimSpace(asString(sm["kind"]))),
+			Prompt: asTrimmedString(sm["prompt"]),
+		}
+		if shot.Label == "" {
+			shot.Label = fmt.Sprintf("镜头 %d", i+1)
+		}
+		if refURL := asTrimmedString(sm["ref_data_url"]); refURL != "" {
+			data, mimeType, err := decodeBase64ImageInput(refURL)
+			if err != nil {
+				return nil, fmt.Errorf("镜头 %d 的姿势参考图读取失败：%w", i+1, err)
+			}
+			shot.RefImage = &aiprovider.ColabOneReferenceImage{
+				Filename: fmt.Sprintf("pose_ref_%d.%s", i+1, extFromImageMIME(mimeType)),
+				MIME:     mimeType,
+				Data:     data,
+				Role:     "pose",
+			}
+		}
+		shots = append(shots, shot)
+		if len(shots) >= 12 {
+			break
+		}
+	}
+	if len(shots) == 0 {
+		shots = []colabOneTryonPoseShot{
+			{
+				ID:     "front_hero",
+				Label:  "正面全身主图",
+				Kind:   "text",
+				Prompt: "full-body front standing catalog pose, natural confident expression, full outfit clearly visible",
+			},
+		}
+	}
+
+	var sceneRefImage *aiprovider.ColabOneReferenceImage
+	if rawSceneRef := asMap(payload["scene_ref_image"]); rawSceneRef != nil {
+		sData, sFname, sMime, sErr := c.resolveFashionImagePayload(rawSceneRef)
+		if sErr != nil {
+			return nil, fmt.Errorf("场景参考图读取失败：%w", sErr)
+		}
+		if len(sData) > 0 {
+			sceneRefImage = &aiprovider.ColabOneReferenceImage{
+				Filename: sFname,
+				MIME:     sMime,
+				Data:     sData,
+				Role:     "scene",
+			}
+		}
+	}
+
+	maxRefs := 10
+	if providerID == aiprovider.ColabOneProviderOpenAI {
+		maxRefs = 16
+	}
+	for idx, shot := range shots {
+		count := len(modelRefs) + len(garmentRefs)
+		if idx > 0 {
+			count = 2 + len(garmentRefs) // Hero Master plus the primary model.
+		}
+		if sceneRefImage != nil {
+			count++
+		}
+		if shot.RefImage != nil {
+			count++
+		}
+		if count > maxRefs {
+			return nil, fmt.Errorf("第 %d 镜共有 %d 张参考图，%s 最多支持 %d 张，请减少参考图", idx+1, count, fashionTryonProviderLabel(providerID), maxRefs)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	styleOpts := colabOneTryonStyleOptions{
+		ScenePreset:     asTrimmedString(payload["scene_preset"]),
+		GarmentNotes:    asTrimmedString(payload["garment_notes"]),
+		KeepAccessories: asBool(payload["keep_accessories"]),
+		StylingMatch:    asTrimmedString(payload["styling_match"]),
+		ColorFidelity:   asTrimmedString(payload["color_fidelity"]),
+		CustomStyle:     asTrimmedString(payload["style_note"]),
+		HasSceneRef:     sceneRefImage != nil,
+	}
+	aspectPreset := asTrimmedString(payload["aspect_preset"])
+	quality := asTrimmedString(payload["quality"])
+	if quality == "" {
+		quality = "high"
+	}
+	w, h := fashionAspectDimensions(aspectPreset)
+
+	providerLabel := fashionTryonProviderLabel(providerID)
+	wfName := "AI 模特换装棚拍 · " + providerLabel
+	summary := fmt.Sprintf("%d 张镜头 · %s（零 Colab GPU 消耗）", len(shots), providerLabel)
+
+	task, taskCtx := c.startLocalTask("comfyui_run", "fashion-tryon-h3", wfName, summary)
+	c.log(fmt.Sprintf("已启动本地官方 API 换装棚拍：%s（共 %d 镜）", providerLabel, len(shots)), "AI 换装", "info")
+
+	if !c.spawn(func() {
+		startedAll := time.Now()
+		client := c.aiProviderClient()
+		var heroOutputRef *aiprovider.ColabOneReferenceImage
+		savedCount := 0
+
+		for idx, shot := range shots {
+			if err := taskCtx.Err(); err != nil {
+				c.finishLocalTask(task.ID, "cancelled", "任务已取消", "")
+				return
+			}
+			stepProgress := 0.1 + 0.85*(float64(idx)/float64(len(shots)))
+			msg := fmt.Sprintf("正在生成第 %d/%d 镜（%s）...", idx+1, len(shots), shot.Label)
+			c.updateLocalTask(task.ID, stepProgress, msg, msg, "info")
+
+			// Limits were validated before starting the task. Preserve every selected
+			// reference, in the same order described by the prompt.
+			refs := make([]aiprovider.ColabOneReferenceImage, 0, maxRefs)
+			modelCount, garmentCount := len(modelRefs), len(garmentRefs)
+			hasHero := idx > 0 && heroOutputRef != nil
+			if hasHero {
+				// Anchor subsequent poses to Hero Master and the primary model.
+				refs = append(refs, *heroOutputRef)
+				refs = append(refs, modelRefs[0])
+				modelCount = 1
+			} else {
+				refs = append(refs, modelRefs...)
+			}
+			refs = append(refs, garmentRefs...)
+			if sceneRefImage != nil {
+				refs = append(refs, *sceneRefImage)
+			}
+			if shot.RefImage != nil {
+				refs = append(refs, *shot.RefImage)
+			}
+
+			shotPrompt := buildFashionTryonShotPrompt(
+				shot,
+				styleOpts,
+				modelCount,
+				garmentCount,
+				idx == 0,
+				hasHero,
+			)
+			shotStart := time.Now()
+			imgs, err := client.GenerateOrEditImages(taskCtx, prof, aiprovider.ColabOneImageGenRequest{
+				Prompt:     shotPrompt,
+				Width:      w,
+				Height:     h,
+				Count:      1,
+				Quality:    quality,
+				References: refs,
+			})
+			if err != nil {
+				if errors.Is(err, context.Canceled) || taskCtx.Err() != nil {
+					c.finishLocalTask(task.ID, "cancelled", "任务已取消", "")
+					return
+				}
+				errText := SafeMessage(err.Error())
+				c.finishLocalTask(task.ID, "failed", "换装生成失败", errText)
+				c.log(fmt.Sprintf("官方 API 换装棚拍第 %d 镜失败：%s", idx+1, errText), "AI 换装", "error")
+				return
+			}
+			if len(imgs) == 0 {
+				c.finishLocalTask(task.ID, "failed", "换装生成失败", "图像服务未返回生成结果")
+				return
+			}
+			img := imgs[0]
+			if idx == 0 {
+				heroOutputRef = &aiprovider.ColabOneReferenceImage{
+					Filename: "hero_master." + img.Ext,
+					MIME:     img.MIME,
+					Data:     img.Data,
+					Role:     "hero",
+				}
+			}
+
+			tsTag := time.Now().Format("20060102-150405")
+			fname := fmt.Sprintf("ColabOne-TryOn-%s-shot%02d.%s", tsTag, idx+1, img.Ext)
+			saved, saveErr := c.saveLocalTaskOutput(taskCtx, task.ID, ColabOneLocalAPIOutputRecord{
+				WorkflowID:   "fashion-tryon-h3",
+				WorkflowName: wfName,
+				Filename:     fname,
+				Extension:    img.Ext,
+				Elapsed:      time.Since(shotStart).Seconds(),
+				ProviderName: providerLabel,
+				TaskID:       task.ID,
+			}, img.Data)
+			if saveErr != nil {
+				if taskCtx.Err() != nil || errors.Is(saveErr, context.Canceled) {
+					c.finishLocalTask(task.ID, "cancelled", "任务已取消", "")
+					return
+				}
+				c.finishLocalTask(task.ID, "failed", "保存生成结果失败", saveErr.Error())
+				return
+			}
+			savedCount++
+			c.updateLocalTask(
+				task.ID,
+				0.1+0.85*(float64(idx+1)/float64(len(shots))),
+				fmt.Sprintf("已完成第 %d/%d 镜（%s）", idx+1, len(shots), shot.Label),
+				fmt.Sprintf("第 %d 镜已保存至作品库：%s", idx+1, saved.Filename),
+				"info",
+			)
+		}
+
+		doneMsg := fmt.Sprintf("已完成全部 %d 张商业换装棚拍成片（耗时 %.1f 秒，零 GPU 消耗）", savedCount, time.Since(startedAll).Seconds())
+		if c.finishLocalTask(task.ID, "completed", doneMsg, "") {
+			c.log(doneMsg, "AI 换装", "info")
+		}
+	}) {
+		c.finishLocalTask(task.ID, "cancelled", "客户端已关闭", "")
+		return nil, errors.New("客户端已关闭，无法启动换装任务")
+	}
+
+	return map[string]any{
+		"ok":        true,
+		"task_id":   task.ID,
+		"task":      task.toMap(),
+		"local_api": true,
+	}, nil
+}

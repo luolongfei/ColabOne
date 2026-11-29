@@ -11273,3 +11273,182 @@ test("Fashion Pose Studio 3D articulated mannequin workbench supports desktop an
     pose3dPanel.getByTestId("comfy-fashion-pose3d-row-pipeline.pose_3d_2"),
   ).toBeVisible();
 });
+
+async function colabOnePrepareFashionAPIReview(page: any, ready: boolean) {
+  const catalog = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
+      "utf8",
+    ),
+  );
+  await mock(page, ready);
+  await page.evaluate((cat: any) => {
+    const w = window as any;
+    const state = w.__state;
+    state.workflows = cat.templates;
+    state.tts_engines = cat.tts_engines;
+    state.ai_providers = Object.fromEntries(
+      ["openai", "volcengine"].map((provider_id) => [
+        provider_id,
+        {
+          provider_id,
+          configured: true,
+          prompt_ready: provider_id === "openai",
+          image_ready: true,
+          base_url: "https://provider.invalid/v1",
+          text_model: "text-model",
+          image_model: "image-model",
+          has_api_key: true,
+          masked_api_key: "saved-key",
+        },
+      ]),
+    );
+    const previousCall = w.mygo.call;
+    w.mygo.call = async (method: string, ...args: any[]) => {
+      if (method !== "ColabOneDesktop.Command")
+        return previousCall(method, ...args);
+      const request = args[0];
+      if (request?.action === "ai.providers.get") {
+        w.__calls.push(request);
+        return JSON.stringify({ providers: state.ai_providers });
+      }
+      if (request?.action === "fashion.tryon.run_api") {
+        w.__calls.push(request);
+        return JSON.stringify({
+          ok: true,
+          task: { id: "local-api-task", state: "running" },
+        });
+      }
+      if (request?.action === "ai.prompts.generate") {
+        w.__calls.push(request);
+        return JSON.stringify({
+          ok: true,
+          chips: ["A full body pose", "A side view pose"],
+        });
+      }
+      return previousCall(method, ...args);
+    };
+  }, catalog);
+  await navItem(page, "ComfyUI").click();
+  const card = page.locator(
+    '.co-comfy-workflow-item[data-workflow-entry-key="fashion-tryon-h3"]',
+  );
+  await expect(card).toBeVisible();
+  await card.click();
+  const drawer = page.locator(
+    ".co-comfy-param-drawer-root .ant-drawer-content",
+  );
+  await expect(drawer).toBeVisible();
+  return drawer;
+}
+
+for (const ready of [false, true]) {
+  test(
+    "Fashion API review submits local references without Colab upload with GPU " +
+      (ready ? "online" : "offline"),
+    async ({ page }) => {
+      const drawer = await colabOnePrepareFashionAPIReview(page, ready);
+      await drawer.getByTestId("fashion-run-engine-openai").click();
+      const image = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        "base64",
+      );
+      for (const group of ["model", "garment"]) {
+        const photoGroup = drawer.getByTestId("comfy-fashion-group-" + group);
+        await photoGroup.locator('input[type="file"]').setInputFiles({
+          name: group + "-api.png",
+          mimeType: "image/png",
+          buffer: image,
+        });
+        await expect(photoGroup.locator(".co-fashion-card")).toHaveCount(1);
+      }
+      const run = drawer.getByTestId("comfy-drawer-run-btn");
+      await expect(run).toBeEnabled();
+      await expect(run).toContainText("官方 API");
+      await run.click();
+      await expect
+        .poll(async () =>
+          page.evaluate(
+            () =>
+              (window as any).__calls.filter(
+                (call: any) => call.action === "fashion.tryon.run_api",
+              ).length,
+          ),
+        )
+        .toBe(1);
+      const result = await page.evaluate(() => {
+        const calls = (window as any).__calls;
+        return {
+          payload: calls.find(
+            (call: any) => call.action === "fashion.tryon.run_api",
+          ).payload,
+          remoteCalls: calls.filter((call: any) =>
+            ["comfyui.input.upload", "comfyui.run", "runtime.start"].includes(
+              call.action,
+            ),
+          ),
+        };
+      });
+      expect(result.remoteCalls).toEqual([]);
+      expect(result.payload.provider_id).toBe("openai");
+      expect(result.payload.model_images).toHaveLength(1);
+      expect(result.payload.model_images[0].filename).toBe("model-api.png");
+      expect(result.payload.model_images[0].data_url).toBe(
+        "data:image/png;base64," + image.toString("base64"),
+      );
+      expect(result.payload.garment_images).toHaveLength(1);
+      expect(result.payload.garment_images[0].filename).toBe("garment-api.png");
+      expect(result.payload.pose_shots.length).toBeGreaterThan(0);
+      await expect(drawer).not.toBeVisible();
+    },
+  );
+}
+
+test("Fashion API review requires image capability instead of configured status", async ({
+  page,
+}) => {
+  const drawer = await colabOnePrepareFashionAPIReview(page, false);
+  await page.evaluate(() => {
+    const provider = (window as any).__state.ai_providers.openai;
+    provider.configured = true;
+    provider.image_ready = false;
+    provider.prompt_ready = false;
+  });
+  await drawer.getByTestId("fashion-run-engine-openai").click();
+  await expect(drawer).toContainText("尚未配置该官方 API");
+  await drawer.getByTestId("comfy-drawer-run-btn").click();
+  const config = page.getByTestId("ai-provider-config-modal");
+  await expect(config).toBeVisible();
+  expect(
+    await page.evaluate(
+      () =>
+        (window as any).__calls.filter(
+          (call: any) => call.action === "fashion.tryon.run_api",
+        ).length,
+    ),
+  ).toBe(0);
+});
+
+test("Fashion API review requires prompt capability for AI pose inspiration", async ({ page }) => {
+  const drawer = await colabOnePrepareFashionAPIReview(page, false);
+  await page.evaluate(() => {
+    const provider = (window as any).__state.ai_providers.openai;
+    provider.configured = true;
+    provider.prompt_ready = false;
+    provider.image_ready = false;
+  });
+  // Wait for the new snapshot before invoking the prompt-specific action.
+  await drawer.getByTestId("fashion-run-engine-openai").click();
+  await expect(drawer).toContainText("尚未配置该官方 API");
+  await drawer.getByTestId("comfy-fashion-pose-tab-text").click();
+  await drawer.getByTestId("fashion-pose-ai-chips-btn").click();
+  await expect(page.getByTestId("ai-provider-config-modal")).toBeVisible();
+  expect(
+    await page.evaluate(
+      () =>
+        (window as any).__calls.filter(
+          (call: any) => call.action === "ai.prompts.generate",
+        ).length,
+    ),
+  ).toBe(0);
+});

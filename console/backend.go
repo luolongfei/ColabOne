@@ -52,12 +52,12 @@ func newColabOneBridgeTimeoutError() error {
 // colabOneBridge hosts the in-process pure-Go ColabOneController, replacing the
 // legacy Python subprocess pipe with zero-IPC direct Go calls.
 type colabOneBridge struct {
-	mu            sync.Mutex
-	ctrl           *controller.ColabOneController
-	vault          *vault.ColabOneVault
-	outboundLog    *outboundlog.ColabOneOutboundLogger
-	factory        func() *controller.ColabOneController
-	closeCtrl      func(*controller.ColabOneController)
+	mu                   sync.Mutex
+	ctrl                 *controller.ColabOneController
+	vault                *vault.ColabOneVault
+	outboundLog          *outboundlog.ColabOneOutboundLogger
+	factory              func() *controller.ColabOneController
+	closeCtrl            func(*controller.ColabOneController)
 	resolveMediaFn       func(context.Context, string) (*controller.ColabOneOutputMediaMeta, error)
 	serveMediaFn         func(context.Context, http.ResponseWriter, *http.Request, string)
 	serveMediaWithOptsFn func(context.Context, http.ResponseWriter, *http.Request, string, controller.ColabOneOutputMediaOptions)
@@ -65,9 +65,9 @@ type colabOneBridge struct {
 	onFocusWindow        func()
 	systemNotifyHooks    controller.ColabOneSystemNotificationHooks
 	starting             bool
-	startDone     chan struct{}
-	closedCh      chan struct{}
-	closed        bool
+	startDone            chan struct{}
+	closedCh             chan struct{}
+	closed               bool
 }
 
 func colabOneMethodTimeout(method string) time.Duration {
@@ -84,17 +84,27 @@ func colabOneMethodTimeout(method string) time.Duration {
 		"comfyui.auto_release", "comfyui.queue.clear",
 		"comfyui.live.status", "comfyui.live.vram_check", "comfyui.live.session_token",
 		"comfyui.live.llm.get", "comfyui.live.llm.save", "comfyui.live.llm.clear",
-		"comfyui.live.avatars.list", "comfyui.live.driving.list":
+		"comfyui.live.avatars.list", "comfyui.live.driving.list",
+		"ai.providers.get", "ai.providers.save", "ai.providers.clear",
+		"fashion.models.list", "fashion.models.delete", "fashion.models.asset":
 		return 30 * time.Second
-	case "notifications.test", "comfyui.live.avatars.delete", "comfyui.live.driving.delete":
-		// 30s DELETE RPC + RefreshRemote headroom, or notification network round-trip + retries.
+	case "notifications.test", "comfyui.live.avatars.delete", "comfyui.live.driving.delete",
+		"ai.providers.test":
+		// 30s DELETE RPC + RefreshRemote headroom, or notification/provider network round-trip.
 		return 45 * time.Second
+	case "ai.prompts.generate":
+		return 90 * time.Second
+	case "fashion.model.generate_hero", "fashion.model.generate_views":
+		// Includes first-use model downloads and sequential multi-view inference;
+		// keep headroom beyond the controller's bounded 30-minute generation request.
+		return 31 * time.Minute
 	case "runtime.start":
 		// Capped exponential-backoff Colab allocation attempts + remote boot.
 		return 900 * time.Second
 	case "runtime.release", "runtime.release.all", "runtime.upgrade",
 		"drive.connect", "drive.sync", "auth.colab.auto", "comfyui.output.asset",
-		"comfyui.output.export_drive", "comfyui.draft.media.save", "comfyui.draft.media.read":
+		"comfyui.output.export_drive", "comfyui.draft.media.save", "comfyui.draft.media.read",
+		"fashion.models.save", "fashion.models.drive.sync", "fashion.tryon.run_api":
 		return 300 * time.Second
 	case "comfyui.input.upload", "comfyui.live.avatars.clip.upload", "comfyui.live.driving.upload":
 		// 300s upload RPC + RefreshRemote headroom.

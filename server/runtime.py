@@ -1074,6 +1074,7 @@ class ColabOneRuntime:
                 "comfyui_fashion_tryon",
                 "comfyui_fashion_pose_studio",
                 "comfyui_fashion_pose_3d",
+                "comfyui_fashion_model_gen",
                 "comfyui_share_guard",
                 "idle_release_modes",
                 "comfyui_workflow_queue",
@@ -2821,6 +2822,7 @@ class ColabOneRuntime:
                             "comfyui_start",
                             "comfyui_run",
                             "comfyui_tts_preview",
+                            "comfyui_fashion_model_gen",
                             "live_build_pack",
                         )
                     ]
@@ -4124,6 +4126,58 @@ class ColabOneRuntime:
         self.last_active = time.time()
         return task.snapshot(queue_position=len(self._workflow_queue))
 
+    def run_fashion_model_generation(
+        self, payload: dict, *, cancel_event: threading.Event | None = None,
+    ) -> dict:
+        """Reserve the shared GPU and expose synchronous generation as a cancellable task."""
+        self._refresh_comfy_queue_if_needed()
+        with self.lock:
+            if self.quiescing or self.stopping.is_set() or self._comfy_stopping:
+                raise ColabOneConflictError("实例或 ComfyUI 引擎正在停止")
+            if self.busy():
+                raise ColabOneConflictError("请等待当前任务完成，或先停止它")
+        self._stop_live_for_exclusive_gpu("comfyui_fashion_model_gen")
+        with self._comfy_lifecycle_lock:
+            self._refresh_comfy_queue_if_needed()
+            with self.lock:
+                if self.quiescing or self.stopping.is_set() or self._comfy_stopping:
+                    raise ColabOneConflictError("实例或 ComfyUI 引擎正在停止")
+                if self.busy():
+                    raise ColabOneConflictError("请等待当前任务完成，或先停止它")
+                task = ColabOneTask(
+                    "comfyui_fashion_model_gen", str(payload.get("engine") or "colab_qwen21"),
+                    workflow_name="AI 模特生成",
+                )
+                if cancel_event is not None:
+                    task.cancel = cancel_event
+                task.check()
+                self._evict_finished_tasks_locked()
+                self.tasks[task.id] = task
+                self.last_active = time.time()
+
+        final_state, final_error = "failed", ""
+        try:
+            self.comfy.tts.cancel_prefetch_and_release_warm_worker("comfyui_fashion_model_gen")
+            result = self.comfy.fashion_model_gen.generate(payload, task=task)
+            task.check()
+            final_state = "completed"
+            return result
+        except ColabOneCancelledError:
+            final_state = "cancelled"
+            raise
+        except Exception as exc:
+            final_error = _scrub_secret_text(str(exc) or type(exc).__name__, payload.get("hf_token", ""))[:500]
+            if isinstance(exc, ValueError):
+                raise ValueError(final_error) from None
+            raise RuntimeError(final_error) from None
+        finally:
+            with self.lock:
+                self._finalize_task_locked(
+                    task, final_state=final_state,
+                    final_progress=1.0 if final_state == "completed" else None,
+                    final_error=final_error,
+                )
+
     def run_comfyui_workflow(self, request_data: dict | WorkflowRunRequest):
         raw_token_secret = (
             request_data.get("hf_token", "")
@@ -4555,6 +4609,7 @@ class ColabOneRuntime:
                         "comfyui_start",
                         "comfyui_run",
                         "comfyui_tts_preview",
+                        "comfyui_fashion_model_gen",
                         "live_build_pack",
                     )
                 ]
@@ -4742,6 +4797,7 @@ class ColabOneRuntime:
                             "comfyui_start",
                             "comfyui_run",
                             "comfyui_tts_preview",
+                            "comfyui_fashion_model_gen",
                             "live_build_pack",
                         )
                         for t in self.tasks.values()
