@@ -19,6 +19,18 @@
       matchMedia("(prefers-color-scheme: dark)").matches);
   document.documentElement.dataset.theme = dark ? "dark" : "light";
   document.documentElement.style.colorScheme = dark ? "dark" : "light";
+  try {
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) {
+      themeMeta.setAttribute("content", dark ? "#0b0c0e" : "#fafbfc");
+    }
+    const statusMeta = document.querySelector(
+      'meta[name="apple-mobile-web-app-status-bar-style"]',
+    );
+    if (statusMeta) {
+      statusMeta.setAttribute("content", dark ? "black-translucent" : "default");
+    }
+  } catch {}
 
   const matchLocale = (raw) => {
     const s = String(raw || "")

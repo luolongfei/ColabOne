@@ -70,6 +70,7 @@ import {
   type ColabOnePose3DState,
 } from "./colabOnePose3DTypes";
 import type { ColabOneFashionPoseShotView } from "./colabOneFashionPoseCatalog";
+import { registerColabOneOverlayBack } from "./colabOneMobileHistory";
 import { t, type ColabOneMessageKey } from "./i18n";
 
 export interface ColabOnePose3DConfirmPayload {
@@ -201,6 +202,7 @@ let stageResizeObserver: ResizeObserver | null = null;
 let themeObserver: MutationObserver | null = null;
 let previouslyFocusedEl: HTMLElement | null = null;
 let openMountGen = 0;
+let releasePose3dBack: (() => void) | null = null;
 
 const aspectInfo = computed(() => resolveColabOnePose3DAspect(props.aspectPreset));
 
@@ -977,12 +979,19 @@ watch(
       ];
       historyIndex.value = 0;
       window.addEventListener("keydown", handleKeydown, true);
+      releasePose3dBack?.();
+      releasePose3dBack = registerColabOneOverlayBack(() => {
+        if (isBusy.value) return false;
+        emit("close");
+      });
       await nextTick();
       if (!props.open || gen !== openMountGen) return;
       mountEngine();
       dialogRef.value?.focus();
     } else {
       window.removeEventListener("keydown", handleKeydown, true);
+      releasePose3dBack?.();
+      releasePose3dBack = null;
       capturing.value = false;
       disposeEngine();
       history.value = [];
@@ -996,6 +1005,8 @@ watch(
 onBeforeUnmount(() => {
   openMountGen += 1;
   window.removeEventListener("keydown", handleKeydown, true);
+  releasePose3dBack?.();
+  releasePose3dBack = null;
   disposeEngine();
   restorePreviousFocus();
 });
@@ -2520,7 +2531,9 @@ onBeforeUnmount(() => {
   }
 
   .co-pose3d-header {
-    padding: 6px 8px;
+    padding: calc(6px + var(--co-safe-top, 0px))
+      calc(8px + var(--co-safe-right, 0px)) 6px
+      calc(8px + var(--co-safe-left, 0px));
     gap: 6px;
   }
 
@@ -2618,6 +2631,7 @@ onBeforeUnmount(() => {
     flex: 0 0 42dvh;
     border-left: 0;
     border-top: 1px solid var(--co-border);
+    padding-bottom: var(--co-safe-bottom, 0px);
   }
 
   .co-pose3d-main.is-sheet-collapsed .co-pose3d-inspector {

@@ -793,7 +793,12 @@ onUnmounted(() => {
             </span>
           </p>
 
-          <div class="co-gal-grid" data-testid="output-share-gallery-grid">
+          <div
+            class="co-gal-grid"
+            :class="{ 'is-download-protected': !manifest?.allow_download }"
+            data-testid="output-share-gallery-grid"
+            @contextmenu="(ev) => { if (!manifest?.allow_download) ev.preventDefault(); }"
+          >
             <article
               v-for="group in preparedGroups"
               :key="group.id"
@@ -1416,6 +1421,14 @@ onUnmounted(() => {
   grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
   gap: 16px;
   align-items: stretch;
+}
+
+.co-gal-grid.is-download-protected img,
+.co-gal-grid.is-download-protected video,
+.co-gal-grid.is-download-protected audio {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .co-gal-card {

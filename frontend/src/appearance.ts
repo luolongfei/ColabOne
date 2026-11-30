@@ -208,6 +208,24 @@ watch(
   (value) => {
     document.documentElement.dataset.theme = value;
     document.documentElement.style.colorScheme = value;
+    if (typeof document !== "undefined") {
+      const themeMeta = document.querySelector('meta[name="theme-color"]');
+      if (themeMeta) {
+        themeMeta.setAttribute(
+          "content",
+          value === "dark" ? "#0b0c0e" : "#fafbfc",
+        );
+      }
+      const statusMeta = document.querySelector(
+        'meta[name="apple-mobile-web-app-status-bar-style"]',
+      );
+      if (statusMeta) {
+        statusMeta.setAttribute(
+          "content",
+          value === "dark" ? "black-translucent" : "default",
+        );
+      }
+    }
   },
   { immediate: true, flush: "sync" },
 );

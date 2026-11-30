@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { computed, reactive, watch } from "vue";
+import {
+  computed,
+  onMounted,
+  onUnmounted,
+  reactive,
+  ref,
+  watch,
+} from "vue";
 import {
   PhCheckCircle,
   PhInfo,
@@ -11,7 +18,10 @@ import { t } from "./i18n";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
 import type { ColabOnePrivacyContext } from "./colabOnePrivacy";
 import {
+  measureColabOneTopmostOverlaySurface,
+  resolveColabOneOverlayToastPlacement,
   resolveColabOneToastText,
+  type ColabOneResolvedOverlayToastPlacement,
   type ColabOneToastItem,
 } from "./colabOneToast";
 
@@ -41,6 +51,187 @@ const emit = defineEmits<{
 
 const hoveredIds = reactive(new Set<number>());
 const focusedIds = reactive(new Set<number>());
+const hostRef = ref<HTMLElement | null>(null);
+const overlayPlacement = ref<ColabOneResolvedOverlayToastPlacement | null>(null);
+const overlaySurfaceKind = ref<"modal" | "drawer" | null>(null);
+
+const OVERLAY_CONTAINER_SELECTOR = [
+  ".ant-modal-root",
+  ".ant-modal-wrap",
+  ".ant-modal",
+  ".ant-modal-content",
+  ".ant-modal-header",
+  ".ant-drawer",
+  ".ant-drawer-content-wrapper",
+  ".ant-drawer-content",
+  ".ant-drawer-header",
+  ".co-pose3d-backdrop",
+  ".co-pose3d-dialog",
+  ".co-pose3d-header",
+  ".co-gal-modal",
+  ".co-gal-modal-header",
+  ".co-lightbox-modal",
+  ".co-lightbox-header",
+  "#activity-panel",
+  ".co-log-mobile-bar",
+].join(", ");
+
+const OVERLAY_PORTAL_PARENT_SELECTOR =
+  ".ant-modal-root, .ant-modal-wrap, .ant-drawer";
+
+let surfaceObserver: MutationObserver | null = null;
+let surfaceSyncRaf: number | null = null;
+
+function isOverlayContainerNode(node: Node | null): boolean {
+  if (!node || typeof Element === "undefined" || !(node instanceof Element)) {
+    return false;
+  }
+  if (hostRef.value && hostRef.value.contains(node)) return false;
+  return node.matches(OVERLAY_CONTAINER_SELECTOR);
+}
+
+function isRelevantChildMutationNode(node: Node | null, parent: Node | null): boolean {
+  if (!node || typeof Element === "undefined" || !(node instanceof Element)) {
+    return false;
+  }
+  if (hostRef.value && hostRef.value.contains(node)) return false;
+  if (node.matches(OVERLAY_CONTAINER_SELECTOR)) return true;
+  // Ant Design Vue teleports modals/drawers inside bare wrapper <div>s directly under document.body.
+  if (parent === document.body) {
+    return Boolean(node.querySelector(OVERLAY_CONTAINER_SELECTOR));
+  }
+  return false;
+}
+
+function syncTopmostOverlayPlacement() {
+  if (
+    props.placement !== "top" ||
+    typeof window === "undefined" ||
+    typeof document === "undefined"
+  ) {
+    if (overlayPlacement.value !== null) overlayPlacement.value = null;
+    if (overlaySurfaceKind.value !== null) overlaySurfaceKind.value = null;
+    return;
+  }
+  const surface = measureColabOneTopmostOverlaySurface(document, window);
+  if (!surface) {
+    if (overlayPlacement.value !== null) overlayPlacement.value = null;
+    if (overlaySurfaceKind.value !== null) overlaySurfaceKind.value = null;
+    return;
+  }
+  if (overlaySurfaceKind.value !== surface.kind) {
+    overlaySurfaceKind.value = surface.kind;
+  }
+  const next = resolveColabOneOverlayToastPlacement({
+    surface,
+    viewportWidth: window.innerWidth,
+    viewportHeight: window.innerHeight,
+  });
+  const prev = overlayPlacement.value;
+  if (
+    !prev ||
+    prev.leftOffsetPx !== next.leftOffsetPx ||
+    prev.rightOffsetPx !== next.rightOffsetPx ||
+    prev.topOffsetPx !== next.topOffsetPx
+  ) {
+    overlayPlacement.value = next;
+  }
+}
+
+function scheduleTopmostOverlaySync() {
+  if (typeof window === "undefined") return;
+  if (surfaceSyncRaf !== null) return;
+  surfaceSyncRaf = window.requestAnimationFrame(() => {
+    surfaceSyncRaf = null;
+    syncTopmostOverlayPlacement();
+  });
+}
+
+function onOverlayMotionEnd(event: Event) {
+  if (isOverlayContainerNode(event.target as Node | null)) {
+    scheduleTopmostOverlaySync();
+  }
+}
+
+onMounted(() => {
+  syncTopmostOverlayPlacement();
+  if (typeof window === "undefined" || typeof document === "undefined") return;
+  window.addEventListener("resize", scheduleTopmostOverlaySync, {
+    passive: true,
+  });
+  document.addEventListener("transitionend", onOverlayMotionEnd, true);
+  document.addEventListener("animationend", onOverlayMotionEnd, true);
+  if (typeof MutationObserver !== "undefined" && document.body) {
+    surfaceObserver = new MutationObserver((records) => {
+      for (const rec of records) {
+        if (rec.type === "attributes") {
+          if (isOverlayContainerNode(rec.target)) {
+            scheduleTopmostOverlaySync();
+            return;
+          }
+          continue;
+        }
+        if (rec.type === "childList") {
+          if (
+            rec.target instanceof Element &&
+            rec.target.matches(OVERLAY_PORTAL_PARENT_SELECTOR)
+          ) {
+            scheduleTopmostOverlaySync();
+            return;
+          }
+          for (const added of rec.addedNodes) {
+            if (isRelevantChildMutationNode(added, rec.target)) {
+              scheduleTopmostOverlaySync();
+              return;
+            }
+          }
+          for (const removed of rec.removedNodes) {
+            if (isRelevantChildMutationNode(removed, rec.target)) {
+              scheduleTopmostOverlaySync();
+              return;
+            }
+          }
+        }
+      }
+    });
+    surfaceObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class", "style"],
+    });
+  }
+});
+
+onUnmounted(() => {
+  if (surfaceSyncRaf !== null && typeof window !== "undefined") {
+    window.cancelAnimationFrame(surfaceSyncRaf);
+    surfaceSyncRaf = null;
+  }
+  if (typeof window !== "undefined") {
+    window.removeEventListener("resize", scheduleTopmostOverlaySync);
+  }
+  if (typeof document !== "undefined") {
+    document.removeEventListener("transitionend", onOverlayMotionEnd, true);
+    document.removeEventListener("animationend", onOverlayMotionEnd, true);
+  }
+  surfaceObserver?.disconnect();
+  surfaceObserver = null;
+});
+
+watch(
+  () => [
+    props.items.length,
+    props.placement,
+    props.topOffsetPx,
+    props.leftOffsetPx,
+    props.rightOffsetPx,
+  ],
+  () => {
+    syncTopmostOverlayPlacement();
+  },
+  { flush: "post" },
+);
 
 watch(
   () => props.items,
@@ -56,16 +247,32 @@ watch(
   { flush: "post" },
 );
 
+const effectiveSurfaceKind = computed<"modal" | "drawer" | "workspace">(
+  () => overlaySurfaceKind.value ?? "workspace",
+);
+
 const hostStyle = computed(() => {
   const style: Record<string, string> = {};
-  if (props.placement === "top" && Number.isFinite(props.topOffsetPx)) {
-    style["--co-toast-top-offset"] = `${Math.max(12, Math.round(props.topOffsetPx))}px`;
+  const activeOverlay =
+    props.placement === "top" ? overlayPlacement.value : null;
+  const resolvedTop = activeOverlay
+    ? activeOverlay.topOffsetPx
+    : props.topOffsetPx;
+  const resolvedLeft = activeOverlay
+    ? activeOverlay.leftOffsetPx
+    : props.leftOffsetPx;
+  const resolvedRight = activeOverlay
+    ? activeOverlay.rightOffsetPx
+    : props.rightOffsetPx;
+
+  if (props.placement === "top" && Number.isFinite(resolvedTop)) {
+    style["--co-toast-top-offset"] = `${Math.max(12, Math.round(resolvedTop))}px`;
   }
-  if (Number.isFinite(props.leftOffsetPx) && props.leftOffsetPx > 0) {
-    style["--co-toast-left-offset"] = `${Math.round(props.leftOffsetPx)}px`;
+  if (Number.isFinite(resolvedLeft) && resolvedLeft > 0) {
+    style["--co-toast-left-offset"] = `${Math.round(resolvedLeft)}px`;
   }
-  if (Number.isFinite(props.rightOffsetPx) && props.rightOffsetPx > 0) {
-    style["--co-toast-right-offset"] = `${Math.round(props.rightOffsetPx)}px`;
+  if (Number.isFinite(resolvedRight) && resolvedRight > 0) {
+    style["--co-toast-right-offset"] = `${Math.round(resolvedRight)}px`;
   }
   return Object.keys(style).length ? style : undefined;
 });
@@ -125,9 +332,11 @@ function isAssertive(item: ColabOneToastItem): boolean {
 
 <template>
   <section
+    ref="hostRef"
     class="co-toast-host"
     :class="`is-${props.placement}`"
     :style="hostStyle"
+    :data-toast-surface="effectiveSurfaceKind"
     :aria-label="t('common.notificationsAria')"
   >
     <TransitionGroup name="co-toast-stack" tag="div" class="co-toast-stack">
@@ -205,7 +414,7 @@ function isAssertive(item: ColabOneToastItem): boolean {
 }
 
 .co-toast-host.is-top {
-  top: var(--co-toast-top-offset, 112px);
+  top: max(var(--co-toast-top-offset, 112px), calc(var(--co-safe-top, 0px) + 10px));
 }
 
 .co-toast-host.is-bottom {

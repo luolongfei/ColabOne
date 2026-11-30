@@ -238,7 +238,7 @@ test("desktop Settings Remote Web Console card toggles on default port 3232, gen
   }, { snap: snapshot });
 
   await page.goto("/");
-  await page.getByRole("button", { name: "设置" }).click();
+  await page.locator(".co-nav-center").getByRole("button", { name: "设置" }).click();
 
   const card = page.getByTestId("settings-web-console-row");
   await expect(card).toBeVisible();
@@ -562,7 +562,7 @@ test("web console browser mode runs over HTTP without window.mygo, hides host-on
   await expect(page.getByTestId("nav-web-signout-btn")).toBeVisible();
 
   // Settings page hides host-only sections & shows web mode notice + dedicated About section
-  await page.getByRole("button", { name: "设置" }).click();
+  await page.locator(".co-nav-center").getByRole("button", { name: "设置" }).click();
   await expect(page.getByTestId("settings-web-mode-notice")).toBeVisible();
   await expect(page.getByTestId("settings-web-console-row")).toHaveCount(0);
   await expect(page.getByTestId("settings-migration-row")).toHaveCount(0);
@@ -2439,6 +2439,523 @@ test("mobile touch taps suppress hover tooltips while long-press reveals title w
   } finally {
     await mobileCtx.close();
   }
+});
+
+test("mobile photo viewer supports fullscreen immersive mode, cyclic swipe, pinch zoom, double-tap zoom, pull-down dismiss, back navigation, drawer right-swipe, and theme-color sync", async ({
+  browser,
+}) => {
+  test.slow();
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAADElEQVR4nGP4z8DAwAAFAgH+p8m1NAAAAABJRU5ErkJggg==",
+    "base64",
+  );
+
+  const mobileCtx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+    locale: "zh-CN",
+  });
+
+  try {
+    const page = await mobileCtx.newPage();
+    const cdp = await mobileCtx.newCDPSession(page);
+
+    const dispatchSwipe = async (
+      startX: number,
+      startY: number,
+      endX: number,
+      endY: number,
+      steps = 8,
+    ) => {
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchStart",
+        touchPoints: [{ x: startX, y: startY, id: 1 }],
+      });
+      for (let i = 1; i <= steps; i += 1) {
+        const t = i / steps;
+        await cdp.send("Input.dispatchTouchEvent", {
+          type: "touchMove",
+          touchPoints: [
+            {
+              x: Math.round(startX + (endX - startX) * t),
+              y: Math.round(startY + (endY - startY) * t),
+              id: 1,
+            },
+          ],
+        });
+        await page.waitForTimeout(16);
+      }
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchEnd",
+        touchPoints: [],
+      });
+    };
+
+    const dispatchTap = async (x: number, y: number) => {
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchStart",
+        touchPoints: [{ x, y, id: 1 }],
+      });
+      await page.waitForTimeout(30);
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchEnd",
+        touchPoints: [],
+      });
+    };
+
+    // 1. Guest Output Share Gallery (allow_download: false)
+    await page.route("**/api/gallery/manifest", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          runtime: "web-gallery",
+          version: "0.1.34",
+          share_id: "mob-share-1",
+          title: "手机相册手势测试",
+          allow_download: false,
+          expires_at: 0,
+          created_at: 1730000000,
+          groups: [
+            {
+              id: "grp-album-1",
+              title: "棚拍三连图",
+              workflow_id: "fashion-tryon-h3",
+              workflow_name: "AI 模特换装棚拍",
+              task_id: "task-mob-1",
+              items: [
+                {
+                  id: "img-1",
+                  filename: "look_01.png",
+                  kind: "image",
+                  mime: "image/png",
+                  size: 102400,
+                  workflow_id: "fashion-tryon-h3",
+                  workflow_name: "AI 模特换装棚拍",
+                  created_at: 1730000001,
+                  task_id: "task-mob-1",
+                  is_inspect: false,
+                  available: true,
+                },
+                {
+                  id: "img-2",
+                  filename: "look_02.png",
+                  kind: "image",
+                  mime: "image/png",
+                  size: 102400,
+                  workflow_id: "fashion-tryon-h3",
+                  workflow_name: "AI 模特换装棚拍",
+                  created_at: 1730000002,
+                  task_id: "task-mob-1",
+                  is_inspect: false,
+                  available: true,
+                },
+                {
+                  id: "img-3",
+                  filename: "look_03.png",
+                  kind: "image",
+                  mime: "image/png",
+                  size: 102400,
+                  workflow_id: "fashion-tryon-h3",
+                  workflow_name: "AI 模特换装棚拍",
+                  created_at: 1730000003,
+                  task_id: "task-mob-1",
+                  is_inspect: false,
+                  available: true,
+                },
+              ],
+            },
+          ],
+        }),
+      });
+    });
+
+    await page.route("**/api/gallery/outputs/*/media**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        body: tinyPng,
+      });
+    });
+
+    await page.goto("/gallery");
+    const grid = page.getByTestId("output-share-gallery-grid");
+    await expect(grid).toBeVisible();
+    await expect(grid).toHaveClass(/is-download-protected/);
+
+    // Verify dynamic theme-color meta syncs with theme toggle
+    const initialThemeColor = await page
+      .locator('meta[name="theme-color"]')
+      .getAttribute("content");
+    await page.getByTestId("output-share-theme-toggle").click();
+    await expect
+      .poll(() =>
+        page.locator('meta[name="theme-color"]').getAttribute("content"),
+      )
+      .not.toBe(initialThemeColor);
+
+    // Open album -> fullscreen mobile gallery modal
+    await page.getByTestId("output-share-group-grp-album-1").locator("button").first().click();
+    const gallery = page.getByTestId("output-gallery-modal");
+    await expect(gallery).toBeVisible();
+    await expect(gallery).toHaveClass(/is-download-protected/);
+    await expect(gallery.getByTestId("output-gallery-counter")).toHaveText("1 / 3");
+    await expect(gallery.getByTestId("output-gallery-prev")).toBeHidden();
+    await expect(gallery.getByTestId("output-gallery-zoom-controls")).toBeHidden();
+
+    await expect
+      .poll(async () => {
+        const box = await gallery.boundingBox();
+        return box
+          ? { w: Math.round(box.width), h: Math.round(box.height) }
+          : null;
+      })
+      .toEqual({ w: 390, h: 844 });
+
+    // Cyclic horizontal swipe: 1/3 -> 2/3 -> 3/3 -> wraps to 1/3 -> swipe right to 3/3
+    await dispatchSwipe(320, 420, 70, 422);
+    await expect(gallery.getByTestId("output-gallery-counter")).toHaveText("2 / 3");
+    await dispatchSwipe(320, 420, 70, 422);
+    await expect(gallery.getByTestId("output-gallery-counter")).toHaveText("3 / 3");
+    await dispatchSwipe(320, 420, 70, 422);
+    await expect(gallery.getByTestId("output-gallery-counter")).toHaveText("1 / 3");
+    await dispatchSwipe(70, 420, 320, 422);
+    await expect(gallery.getByTestId("output-gallery-counter")).toHaveText("3 / 3");
+
+    // Two-finger pinch-to-zoom reveals mobile zoom pill; tapping pill resets to 100%
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [
+        { x: 165, y: 420, id: 10 },
+        { x: 225, y: 420, id: 11 },
+      ],
+    });
+    for (let step = 1; step <= 6; step += 1) {
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchMove",
+        touchPoints: [
+          { x: 165 - step * 15, y: 420, id: 10 },
+          { x: 225 + step * 15, y: 420, id: 11 },
+        ],
+      });
+      await page.waitForTimeout(16);
+    }
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchEnd",
+      touchPoints: [],
+    });
+
+    const zoomPill = gallery.getByTestId("output-gallery-mobile-zoom-pill");
+    await expect(zoomPill).toBeVisible();
+    const pinchedText = await zoomPill.innerText();
+    expect(Number.parseInt(pinchedText, 10)).toBeGreaterThan(130);
+    await zoomPill.click();
+    await expect(zoomPill).toBeHidden();
+
+    // Double-tap zooms in and second double-tap resets back to 100%
+    await dispatchTap(210, 420);
+    await page.waitForTimeout(90);
+    await dispatchTap(212, 422);
+    await expect(zoomPill).toBeVisible();
+    await expect(zoomPill).toContainText("225%");
+
+    await dispatchTap(210, 420);
+    await page.waitForTimeout(90);
+    await dispatchTap(210, 420);
+    await expect(zoomPill).toBeHidden();
+
+    // Single-tap toggles immersive chrome mode
+    await dispatchTap(195, 420);
+    await page.waitForTimeout(340);
+    await expect(gallery).toHaveAttribute("data-immersive", "true");
+    await dispatchTap(195, 420);
+    await page.waitForTimeout(340);
+    await expect(gallery).toHaveAttribute("data-immersive", "false");
+
+    // Vertical pull-down closes gallery modal cleanly
+    await dispatchSwipe(195, 340, 198, 560, 10);
+    await expect(gallery).toBeHidden();
+
+    // Reopen gallery and verify browser Back closes modal without leaving /gallery
+    await page.getByTestId("output-share-group-grp-album-1").locator("button").first().click();
+    await expect(gallery).toBeVisible();
+    await page.goBack();
+    await expect(gallery).toBeHidden();
+    expect(new URL(page.url()).pathname).toBe("/gallery");
+
+    // 2. Main Web Console mobile drawer right-swipe & Back navigation
+    await page.route("**/api/web/capabilities", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          runtime: "web",
+          version: "0.1.34",
+          can_open_native_canvas_window: false,
+          can_standalone_log_window: false,
+          can_manage_web_console: false,
+          can_manage_workflow_shares: true,
+          can_manage_close_behavior: false,
+          can_manage_shortcuts: false,
+          can_self_update: false,
+          can_migrate: false,
+          can_reveal_host_secrets: false,
+          can_reveal_tunnel_tokens: true,
+          can_test_saved_assign_proxy: true,
+          can_loopback_oauth: false,
+          can_download_output: true,
+        }),
+      });
+    });
+    await page.route("**/api/snapshot", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(makeBaseSnapshot(true)),
+      });
+    });
+    await page.route("**/api/command", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: true }),
+      });
+    });
+    await page.route("**/api/telemetry**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ samples: [] }),
+      });
+    });
+    await page.route("**/api/output-shares", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          active_count: 0,
+          total_active_sessions: 0,
+          shares: [],
+          items: [],
+        }),
+      });
+    });
+    await page.route("**/api/workflow-shares", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          active_count: 0,
+          total_active_sessions: 0,
+          shares: [],
+        }),
+      });
+    });
+
+    await page.goto("/");
+    const bottomNav = page.getByTestId("mobile-bottom-nav");
+    await expect(bottomNav).toBeVisible();
+    await bottomNav.getByRole("button", { name: "ComfyUI" }).click();
+
+    // Open Outputs Drawer and swipe right from left edge to close
+    await page.locator(".co-comfy-outputs-trigger").click();
+    const outputsDrawerWrap = page.locator(
+      ".co-comfy-outputs-drawer-root .ant-drawer-content-wrapper",
+    );
+    await expect(outputsDrawerWrap).toBeVisible();
+    await expect
+      .poll(async () => {
+        const box = await outputsDrawerWrap.boundingBox();
+        return box ? Math.round(box.x) : 999;
+      })
+      .toBeLessThanOrEqual(2);
+    await dispatchSwipe(14, 380, 260, 386, 10);
+    await expect(outputsDrawerWrap).toBeHidden();
+
+    // Open Model Drawer and press Back to close while remaining on "/"
+    await bottomNav.getByRole("button", { name: "对外 API" }).click();
+    await page
+      .locator(".co-api-model-slot")
+      .getByRole("button", { name: /选择模型|切换模型/ })
+      .click();
+    const modelDrawerWrap = page.locator(
+      ".co-model-drawer-root .ant-drawer-content-wrapper",
+    );
+    await expect(modelDrawerWrap).toBeVisible();
+    await page.goBack();
+    await expect(modelDrawerWrap).toBeHidden();
+    expect(new URL(page.url()).pathname).toBe("/");
+  } finally {
+    await mobileCtx.close();
+  }
+});
+
+test("toast host adapts to the topmost foreground modal instead of sticking to an underlying right-docked drawer", async ({
+  page,
+}) => {
+  const baseSnap = makeBaseSnapshot(true);
+  const snapshot = {
+    ...baseSnap,
+    setup: { ...baseSnap.setup, drive: false, drive_headless: false },
+    runtime: {
+      ...baseSnap.runtime,
+      drive: {
+        connected: false,
+        mode: "disabled",
+        remote_folder: "ColabOne_Drive",
+        pending: 0,
+        error: "",
+      },
+    },
+  };
+
+  await page.route("**/api/web/capabilities", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        runtime: "web",
+        version: "0.1.34",
+        can_open_native_canvas_window: false,
+        can_standalone_log_window: false,
+        can_manage_web_console: false,
+        can_manage_workflow_shares: true,
+        can_manage_close_behavior: false,
+        can_manage_shortcuts: false,
+        can_self_update: false,
+        can_migrate: false,
+        can_reveal_host_secrets: false,
+        can_reveal_tunnel_tokens: true,
+        can_test_saved_assign_proxy: true,
+        can_loopback_oauth: false,
+        can_download_output: true,
+      }),
+    });
+  });
+  await page.route("**/api/snapshot", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(snapshot),
+    });
+  });
+  await page.route("**/api/command", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ ok: true }),
+    });
+  });
+  await page.route("**/api/telemetry**", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ samples: [] }),
+    });
+  });
+  await page.route("**/api/output-shares", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        active_count: 0,
+        total_active_sessions: 0,
+        shares: [],
+        items: [],
+      }),
+    });
+  });
+  await page.route("**/api/workflow-shares", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        active_count: 0,
+        total_active_sessions: 0,
+        shares: [],
+      }),
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+  await page.locator(".co-nav-center").getByRole("button", { name: "ComfyUI" }).click();
+
+  // 1. Open right-docked Outputs Drawer -> toast host centers over right drawer
+  await page.locator(".co-comfy-outputs-trigger").click();
+  await expect(
+    page.locator(".co-comfy-outputs-drawer-root .ant-drawer-content-wrapper"),
+  ).toBeVisible();
+
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const toast = document.querySelector(".co-toast-host");
+        const drawer = document.querySelector(
+          ".co-comfy-outputs-drawer-root .ant-drawer-content-wrapper",
+        );
+        if (!toast || !drawer) return null;
+        const tr = toast.getBoundingClientRect();
+        const dr = drawer.getBoundingClientRect();
+        return {
+          surface: toast.getAttribute("data-toast-surface"),
+          centerDelta: Math.abs(
+            (tr.left + tr.right) / 2 - (dr.left + dr.right) / 2,
+          ),
+        };
+      }),
+    )
+    .toEqual({ surface: "drawer", centerDelta: 0 });
+
+  // 2. Open centered Drive Export Modal ON TOP of right-docked drawer ->
+  //    toast host immediately switches to center over the foreground modal!
+  await page.getByTestId("comfy-outputs-drive-pill").click();
+  await expect(page.locator(".co-drive-export-modal-wrap .ant-modal-content")).toBeVisible();
+
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const toast = document.querySelector(".co-toast-host");
+        const modal = document.querySelector(
+          ".co-drive-export-modal-wrap .ant-modal-content",
+        );
+        if (!toast || !modal) return null;
+        const tr = toast.getBoundingClientRect();
+        const mr = modal.getBoundingClientRect();
+        return {
+          surface: toast.getAttribute("data-toast-surface"),
+          centerDelta: Math.round(
+            Math.abs((tr.left + tr.right) / 2 - (mr.left + mr.right) / 2),
+          ),
+        };
+      }),
+    )
+    .toEqual({ surface: "modal", centerDelta: 0 });
+
+  // 3. Close foreground modal -> toast host snaps back to underlying drawer
+  await page.locator(".co-drive-export-modal-wrap .ant-modal-close").click();
+  await expect(page.locator(".co-drive-export-modal-wrap .ant-modal-content")).toBeHidden();
+  await expect
+    .poll(() => page.locator(".co-toast-host").getAttribute("data-toast-surface"))
+    .toBe("drawer");
+
+  // 4. Close drawer -> toast host returns to full main workspace
+  await page.getByTestId("comfy-outputs-drawer-close-btn").click();
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const toast = document.querySelector(".co-toast-host");
+        if (!toast) return null;
+        const tr = toast.getBoundingClientRect();
+        return {
+          surface: toast.getAttribute("data-toast-surface"),
+          left: Math.round(tr.left),
+          right: Math.round(tr.right),
+        };
+      }),
+    )
+    .toEqual({ surface: "workspace", left: 0, right: 1280 });
 });
 
 test("mobile web workflow 3D mannequin loader repairs CSS preload failure, classifies stale bundle 404, and recovers on manual retry", async ({

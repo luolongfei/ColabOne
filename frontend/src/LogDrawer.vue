@@ -19,6 +19,8 @@ import {
 } from "@phosphor-icons/vue";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
 import ColabOneSkeleton from "./ColabOneSkeleton.vue";
+import { attachColabOneRightDrawerSwipe } from "./colabOneDrawerSwipe";
+import { registerColabOneOverlayBack } from "./colabOneMobileHistory";
 import type { ColabOnePrivacyContext } from "./colabOnePrivacy";
 import { formatTokenSpeed } from "./apiSpeed";
 import type { ActivityEntry } from "./types";
@@ -62,8 +64,11 @@ const emit = defineEmits<{
 
 const logFollow = ref(true);
 const logLevel = ref<"all" | "error">("all");
+const logDrawerRef = ref<HTMLElement | null>(null);
 const logBody = ref<HTMLElement | null>(null);
 const resizing = ref(false);
+let releaseMobileLogBack: (() => void) | null = null;
+let detachMobileLogSwipe: (() => void) | null = null;
 
 const logLevelOptions = computed(() => [
   { label: t("logs.levelAll"), value: "all" },
@@ -180,7 +185,23 @@ watch(
     if (!isOpen || isStandalone || isMobileOverlay) {
       stopResize();
     }
+    releaseMobileLogBack?.();
+    releaseMobileLogBack = null;
+    detachMobileLogSwipe?.();
+    detachMobileLogSwipe = null;
+
+    if (isOpen && !isStandalone && isMobileOverlay) {
+      releaseMobileLogBack = registerColabOneOverlayBack(() => {
+        emit("close");
+      });
+      detachMobileLogSwipe = attachColabOneRightDrawerSwipe({
+        getDrawerElement: () => logDrawerRef.value,
+        canClose: () => props.open && props.mobileOverlay && !props.standalone,
+        onClose: () => emit("close"),
+      });
+    }
   },
+  { immediate: true },
 );
 
 function resetWidth() {
@@ -190,6 +211,10 @@ function resetWidth() {
 }
 
 onUnmounted(() => {
+  releaseMobileLogBack?.();
+  releaseMobileLogBack = null;
+  detachMobileLogSwipe?.();
+  detachMobileLogSwipe = null;
   stopResize();
 });
 </script>
@@ -198,6 +223,7 @@ onUnmounted(() => {
   <aside
     v-if="open"
     id="activity-panel"
+    ref="logDrawerRef"
     class="co-log-drawer co-activity-panel"
     :class="{
       'is-resizing': resizing,

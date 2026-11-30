@@ -4,6 +4,8 @@ import {
   computeColabOneToastDuration,
   createColabOneToastManager,
   isPersistentColabOneError,
+  pickColabOneTopmostOverlaySurface,
+  resolveColabOneOverlayToastPlacement,
   resolveColabOneToastHorizontalBounds,
   resolveColabOneToastText,
 } from "./colabOneToast";
@@ -332,5 +334,120 @@ describe("ColabOne toast horizontal bounds & drawer centering", () => {
         inlineLogDrawerWidthPx: 420,
       }),
     ).toEqual({ leftOffsetPx: 0, rightOffsetPx: 420 });
+  });
+
+  it("prioritizes a centered foreground modal over a right-docked drawer behind it", () => {
+    const winner = pickColabOneTopmostOverlaySurface([
+      {
+        kind: "drawer",
+        zIndex: 1010,
+        domOrder: 0,
+        left: 560,
+        right: 1280,
+        top: 0,
+        bottom: 800,
+        headerBottom: 56,
+      },
+      {
+        kind: "modal",
+        zIndex: 1050,
+        domOrder: 1,
+        left: 320,
+        right: 960,
+        top: 120,
+        bottom: 680,
+        headerBottom: 172,
+      },
+    ]);
+    expect(winner?.kind).toBe("modal");
+    expect(
+      resolveColabOneOverlayToastPlacement({
+        surface: winner!,
+        viewportWidth: 1280,
+        viewportHeight: 800,
+      }),
+    ).toEqual({
+      leftOffsetPx: 320,
+      rightOffsetPx: 320,
+      topOffsetPx: 182,
+    });
+  });
+
+  it("uses DOM stacking order to break ties between overlays with identical z-index", () => {
+    const winner = pickColabOneTopmostOverlaySurface([
+      {
+        kind: "modal",
+        zIndex: 1050,
+        domOrder: 0,
+        left: 150,
+        right: 1130,
+        top: 60,
+        bottom: 740,
+      },
+      {
+        kind: "modal",
+        zIndex: 1050,
+        domOrder: 1,
+        left: 320,
+        right: 960,
+        top: 140,
+        bottom: 620,
+        headerBottom: 194,
+      },
+    ]);
+    expect(winner?.left).toBe(320);
+    expect(
+      resolveColabOneOverlayToastPlacement({
+        surface: winner!,
+        viewportWidth: 1280,
+        viewportHeight: 800,
+      }),
+    ).toEqual({
+      leftOffsetPx: 320,
+      rightOffsetPx: 320,
+      topOffsetPx: 204,
+    });
+  });
+
+  it("keeps narrow confirmation dialogs centered without crushing toast width", () => {
+    const placement = resolveColabOneOverlayToastPlacement({
+      surface: {
+        kind: "modal",
+        zIndex: 1150,
+        domOrder: 0,
+        left: 520,
+        right: 760, // 240px wide centered at x=640
+        top: 260,
+        bottom: 520,
+      },
+      viewportWidth: 1280,
+      viewportHeight: 800,
+    });
+    // Centered at 640 with half-width 180 -> [460, 820]
+    expect(placement.leftOffsetPx).toBe(460);
+    expect(placement.rightOffsetPx).toBe(460);
+    expect(placement.topOffsetPx).toBe(274);
+  });
+
+  it("ignores stale out-of-bounds headerBottom and clamps fullscreen mobile modal placement cleanly", () => {
+    const placement = resolveColabOneOverlayToastPlacement({
+      surface: {
+        kind: "modal",
+        zIndex: 1060,
+        domOrder: 0,
+        left: 0,
+        right: 390,
+        top: 0,
+        bottom: 844,
+        headerBottom: -12, // header transformed off-screen during immersive hide
+      },
+      viewportWidth: 390,
+      viewportHeight: 844,
+    });
+    expect(placement).toEqual({
+      leftOffsetPx: 0,
+      rightOffsetPx: 0,
+      topOffsetPx: 14,
+    });
   });
 });

@@ -54,8 +54,403 @@ export interface ColabOneToastHorizontalBounds {
   rightOffsetPx: number;
 }
 
+export interface ColabOneOverlaySurfaceCandidate {
+  kind: "modal" | "drawer";
+  zIndex: number;
+  domOrder: number;
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  headerBottom?: number;
+}
+
+export interface ColabOneResolvedOverlayToastPlacement
+  extends ColabOneToastHorizontalBounds {
+  topOffsetPx: number;
+}
+
+const COLABONE_TOAST_MIN_SURFACE_WIDTH_PX = 320;
+const COLABONE_TOAST_NARROW_TARGET_HALF_PX = 180;
+const COLABONE_ANT_LEAVE_CLASS_RE =
+  /\bant-[\w-]+-leave(?:-(?:active|to|prepare|start))?\b/;
+const COLABONE_ANT_ENTER_CLASS_RE =
+  /\bant-[\w-]+-(?:enter|appear)(?:-(?:active|to|prepare|start))?\b/;
+
 function clamp(min: number, value: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * Selects the topmost visible interactive overlay surface (modal or drawer)
+ * using effective CSS stacking order (`zIndex` descending, then DOM order descending).
+ */
+export function pickColabOneTopmostOverlaySurface(
+  candidates: readonly ColabOneOverlaySurfaceCandidate[],
+): ColabOneOverlaySurfaceCandidate | null {
+  let best: ColabOneOverlaySurfaceCandidate | null = null;
+  for (const item of candidates) {
+    if (!item) continue;
+    if (
+      !Number.isFinite(item.left) ||
+      !Number.isFinite(item.right) ||
+      !Number.isFinite(item.top) ||
+      !Number.isFinite(item.bottom)
+    ) {
+      continue;
+    }
+    if (item.right - item.left <= 0 || item.bottom - item.top <= 0) {
+      continue;
+    }
+    if (
+      !best ||
+      item.zIndex > best.zIndex ||
+      (item.zIndex === best.zIndex && item.domOrder > best.domOrder)
+    ) {
+      best = item;
+    }
+  }
+  return best;
+}
+
+/**
+ * Computes toast host placement (`leftOffsetPx`, `rightOffsetPx`, `topOffsetPx`)
+ * centered over the given topmost overlay surface (modal or drawer).
+ */
+export function resolveColabOneOverlayToastPlacement(options: {
+  surface: ColabOneOverlaySurfaceCandidate;
+  viewportWidth: number;
+  viewportHeight: number;
+}): ColabOneResolvedOverlayToastPlacement {
+  const safeVw =
+    Number.isFinite(options.viewportWidth) && options.viewportWidth > 0
+      ? Math.round(options.viewportWidth)
+      : 1280;
+  const safeVh =
+    Number.isFinite(options.viewportHeight) && options.viewportHeight > 0
+      ? Math.round(options.viewportHeight)
+      : 800;
+
+  const clampedLeft = clamp(0, options.surface.left, safeVw);
+  const clampedRight = clamp(clampedLeft, options.surface.right, safeVw);
+  const surfaceWidth = clampedRight - clampedLeft;
+
+  let leftOffsetPx: number;
+  let rightOffsetPx: number;
+  if (
+    surfaceWidth >= COLABONE_TOAST_MIN_SURFACE_WIDTH_PX ||
+    surfaceWidth >= safeVw - 2
+  ) {
+    leftOffsetPx = Math.round(clampedLeft);
+    rightOffsetPx = Math.max(0, Math.round(safeVw - clampedRight));
+  } else {
+    const center = (clampedLeft + clampedRight) / 2;
+    const half = Math.min(safeVw / 2, COLABONE_TOAST_NARROW_TARGET_HALF_PX);
+    const boxLeft = clamp(0, center - half, Math.max(0, safeVw - half * 2));
+    const boxRight = clamp(boxLeft, boxLeft + half * 2, safeVw);
+    leftOffsetPx = Math.round(boxLeft);
+    rightOffsetPx = Math.max(0, Math.round(safeVw - boxRight));
+  }
+
+  const clampedTop = clamp(0, options.surface.top, safeVh);
+  const clampedBottom = clamp(clampedTop, options.surface.bottom, safeVh);
+  const headerBottom = options.surface.headerBottom;
+  const rawTop =
+    typeof headerBottom === "number" &&
+    Number.isFinite(headerBottom) &&
+    headerBottom > clampedTop &&
+    headerBottom < clampedBottom
+      ? Math.round(headerBottom + 10)
+      : Math.round(Math.max(14, clampedTop + 14));
+
+  const maxTop = Math.max(
+    56,
+    Math.min(safeVh - 80, Math.round(clampedBottom - 56)),
+  );
+  const topOffsetPx = clamp(14, rawTop, maxTop);
+
+  return {
+    leftOffsetPx,
+    rightOffsetPx,
+    topOffsetPx,
+  };
+}
+
+function readEffectiveZIndex(el: Element | null, win: Window): number {
+  let node: Element | null = el;
+  while (node && node !== win.document.documentElement) {
+    const z = win.getComputedStyle(node).zIndex;
+    if (z && z !== "auto") {
+      const parsed = Number.parseInt(z, 10);
+      if (Number.isFinite(parsed)) {
+        return parsed;
+      }
+    }
+    node = node.parentElement;
+  }
+  return 0;
+}
+
+function isVisibleOverlayElement(
+  el: HTMLElement | null,
+  win: Window,
+  checkPointerEvents = true,
+): boolean {
+  if (!el) return false;
+  if (COLABONE_ANT_LEAVE_CLASS_RE.test(el.className)) return false;
+  const style = win.getComputedStyle(el);
+  if (style.display === "none" || style.visibility === "hidden") {
+    return false;
+  }
+  if (checkPointerEvents && style.pointerEvents === "none") {
+    return false;
+  }
+  if (Number.parseFloat(style.opacity || "1") <= 0.01) {
+    return false;
+  }
+  return true;
+}
+
+function measureVisibleHeaderBottom(
+  container: HTMLElement,
+  selectors: string,
+  win: Window,
+): number | undefined {
+  const header = container.querySelector<HTMLElement>(selectors);
+  if (!header) return undefined;
+  const style = win.getComputedStyle(header);
+  if (
+    style.display === "none" ||
+    style.visibility === "hidden" ||
+    style.pointerEvents === "none" ||
+    Number.parseFloat(style.opacity || "1") <= 0.05
+  ) {
+    return undefined;
+  }
+  const rect = header.getBoundingClientRect();
+  return rect.height > 0 ? rect.bottom : undefined;
+}
+
+function compareDomDocumentOrder(a: Node, b: Node): number {
+  if (a === b) return 0;
+  const pos = a.compareDocumentPosition(b);
+  if (pos & 4) return -1; // DOCUMENT_POSITION_FOLLOWING -> a is before b
+  if (pos & 2) return 1; // DOCUMENT_POSITION_PRECEDING -> a is after b
+  return 0;
+}
+
+/**
+ * Inspects the live DOM for the topmost visible modal or drawer surface so
+ * ColabOneToastHost always aligns with the active foreground layer (e.g. a
+ * centered modal opened above a right-docked drawer, or a right drawer above
+ * the main workspace).
+ */
+export function measureColabOneTopmostOverlaySurface(
+  doc?: Document | null,
+  win?: Window | null,
+): ColabOneOverlaySurfaceCandidate | null {
+  const targetWin = win ?? (typeof window !== "undefined" ? window : null);
+  const targetDoc = doc ?? targetWin?.document ?? null;
+  if (!targetWin || !targetDoc) return null;
+
+  const vw = targetWin.innerWidth || 1280;
+  const vh = targetWin.innerHeight || 800;
+
+  const entries: Array<{
+    node: HTMLElement;
+    candidate: Omit<ColabOneOverlaySurfaceCandidate, "domOrder">;
+  }> = [];
+
+  // 1. Ant Design Vue Modals (.ant-modal-wrap)
+  const modalWraps = targetDoc.querySelectorAll<HTMLElement>(".ant-modal-wrap");
+  for (const wrap of modalWraps) {
+    if (!isVisibleOverlayElement(wrap, targetWin, false)) continue;
+    const modal = wrap.querySelector<HTMLElement>(".ant-modal");
+    const content = wrap.querySelector<HTMLElement>(".ant-modal-content");
+    if (!modal || !content) continue;
+    if (
+      COLABONE_ANT_LEAVE_CLASS_RE.test(modal.className) ||
+      !isVisibleOverlayElement(content, targetWin, true)
+    ) {
+      continue;
+    }
+
+    const entering = COLABONE_ANT_ENTER_CLASS_RE.test(modal.className);
+    const contentRect = content.getBoundingClientRect();
+    let left = contentRect.left;
+    let right = contentRect.right;
+    let top = contentRect.top;
+    let bottom = contentRect.bottom;
+
+    if (entering && modal.offsetWidth > 0 && modal.offsetHeight > 0) {
+      const wrapRect = wrap.getBoundingClientRect();
+      const availW = wrapRect.width || vw;
+      const availH = wrapRect.height || vh;
+      const w = Math.min(availW, modal.offsetWidth);
+      const h = Math.min(availH, modal.offsetHeight);
+      left = (wrapRect.left || 0) + (availW - w) / 2;
+      right = left + w;
+      const restingTop =
+        wrap.classList.contains("ant-modal-centered") || modal.offsetTop <= 0
+          ? Math.max(0, (availH - h) / 2)
+          : modal.offsetTop;
+      top = (wrapRect.top || 0) + restingTop;
+      bottom = top + h;
+    }
+
+    if (right - left <= 0 || bottom - top <= 0) continue;
+    const headerBottom = entering
+      ? undefined
+      : measureVisibleHeaderBottom(
+          content,
+          ".ant-modal-header, .co-gal-modal-header, .co-lightbox-header",
+          targetWin,
+        );
+
+    entries.push({
+      node: wrap,
+      candidate: {
+        kind: "modal",
+        zIndex: readEffectiveZIndex(wrap, targetWin),
+        left,
+        right,
+        top,
+        bottom,
+        headerBottom,
+      },
+    });
+  }
+
+  // 2. Built-in 3D Pose Studio Fullscreen Workbench Modal (.co-pose3d-backdrop)
+  const poseBackdrops = targetDoc.querySelectorAll<HTMLElement>(
+    ".co-pose3d-backdrop",
+  );
+  for (const backdrop of poseBackdrops) {
+    if (!isVisibleOverlayElement(backdrop, targetWin)) continue;
+    const dialog =
+      backdrop.querySelector<HTMLElement>(".co-pose3d-dialog") ?? backdrop;
+    const rect = dialog.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    const headerBottom = measureVisibleHeaderBottom(
+      dialog,
+      ".co-pose3d-header",
+      targetWin,
+    );
+    entries.push({
+      node: backdrop,
+      candidate: {
+        kind: "modal",
+        zIndex: readEffectiveZIndex(backdrop, targetWin),
+        left: rect.left,
+        right: rect.right,
+        top: rect.top,
+        bottom: rect.bottom,
+        headerBottom,
+      },
+    });
+  }
+
+  // 3. Ant Design Vue Drawers (.ant-drawer-open)
+  const openDrawers = targetDoc.querySelectorAll<HTMLElement>(".ant-drawer-open");
+  for (const drawer of openDrawers) {
+    if (!isVisibleOverlayElement(drawer, targetWin, false)) continue;
+    const wrapper = drawer.querySelector<HTMLElement>(
+      ".ant-drawer-content-wrapper",
+    );
+    if (!wrapper || !isVisibleOverlayElement(wrapper, targetWin, false)) continue;
+    const content = wrapper.querySelector<HTMLElement>(".ant-drawer-content");
+    if (content && !isVisibleOverlayElement(content, targetWin, true)) continue;
+    const entering = COLABONE_ANT_ENTER_CLASS_RE.test(wrapper.className);
+    const rect = wrapper.getBoundingClientRect();
+
+    let left = rect.left;
+    let right = rect.right;
+    let top = rect.top;
+    let bottom = rect.bottom;
+
+    if (entering && wrapper.offsetWidth > 0) {
+      const w = Math.min(vw, wrapper.offsetWidth);
+      const h = Math.min(vh, wrapper.offsetHeight || vh);
+      if (drawer.classList.contains("ant-drawer-left")) {
+        left = 0;
+        right = w;
+        top = 0;
+        bottom = vh;
+      } else if (drawer.classList.contains("ant-drawer-top")) {
+        left = 0;
+        right = vw;
+        top = 0;
+        bottom = h;
+      } else if (drawer.classList.contains("ant-drawer-bottom")) {
+        left = 0;
+        right = vw;
+        top = Math.max(0, vh - h);
+        bottom = vh;
+      } else {
+        left = Math.max(0, vw - w);
+        right = vw;
+        top = 0;
+        bottom = vh;
+      }
+    }
+
+    if (right - left <= 0 || bottom - top <= 0) continue;
+    const headerBottom = measureVisibleHeaderBottom(
+      wrapper,
+      ".ant-drawer-header",
+      targetWin,
+    );
+    entries.push({
+      node: drawer,
+      candidate: {
+        kind: "drawer",
+        zIndex: readEffectiveZIndex(drawer, targetWin),
+        left,
+        right,
+        top,
+        bottom,
+        headerBottom,
+      },
+    });
+  }
+
+  // 4. Mobile Fullscreen Log Overlay (#activity-panel.is-mobile-overlay)
+  const mobileLog = targetDoc.querySelector<HTMLElement>(
+    "#activity-panel.is-mobile-overlay",
+  );
+  if (mobileLog && isVisibleOverlayElement(mobileLog, targetWin)) {
+    const rect = mobileLog.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      const headerBottom = measureVisibleHeaderBottom(
+        mobileLog,
+        ".co-log-mobile-bar",
+        targetWin,
+      );
+      entries.push({
+        node: mobileLog,
+        candidate: {
+          kind: "drawer",
+          zIndex: readEffectiveZIndex(mobileLog, targetWin),
+          left: rect.left,
+          right: rect.right,
+          top: rect.top,
+          bottom: rect.bottom,
+          headerBottom,
+        },
+      });
+    }
+  }
+
+  if (entries.length === 0) return null;
+
+  entries.sort((a, b) => compareDomDocumentOrder(a.node, b.node));
+  const candidates: ColabOneOverlaySurfaceCandidate[] = entries.map(
+    (entry, idx) => ({
+      ...entry.candidate,
+      domOrder: idx,
+    }),
+  );
+  return pickColabOneTopmostOverlaySurface(candidates);
 }
 
 /**

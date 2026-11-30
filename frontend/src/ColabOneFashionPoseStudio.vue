@@ -9,7 +9,6 @@ import {
   watch,
 } from "vue";
 import {
-  Modal as AModal,
   Select as ASelect,
   SelectOption as ASelectOption,
   Switch as ASwitch,
@@ -17,8 +16,6 @@ import {
 } from "ant-design-vue";
 import {
   PhArrowsClockwise,
-  PhCaretLeft,
-  PhCaretRight,
   PhCube,
   PhImage,
   PhMagnifyingGlassPlus,
@@ -34,6 +31,9 @@ import {
   PhWarning,
   PhX,
 } from "@phosphor-icons/vue";
+import ColabOneImageLightboxModal, {
+  type ColabOneImageLightboxItem,
+} from "./ColabOneImageLightboxModal.vue";
 import { colabOneCommand } from "./api";
 import {
   mixColabOnePoseChips,
@@ -650,7 +650,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
   isStudioUnmounted = true;
   cancelAllQueueDrags();
-  bindRefPreviewKeydown(false);
   if (queueMetricsRaf !== null && typeof window !== "undefined") {
     window.cancelAnimationFrame(queueMetricsRaf);
     queueMetricsRaf = null;
@@ -723,131 +722,36 @@ const previewableRefEntries = computed(() => {
   return ordered;
 });
 
-const previewEntry = computed(() => {
-  if (!previewRefKey.value) return null;
-  const navIdx = previewableRefEntries.value.findIndex(
-    (entry) => entry.item.key === previewRefKey.value,
-  );
-  if (navIdx < 0) return null;
-  const current = previewableRefEntries.value[navIdx];
-  return {
-    item: current.item,
-    shotIdx: current.shotIdx,
-    displayLabel: current.displayLabel,
-    navIdx,
-    total: previewableRefEntries.value.length,
-  };
-});
-
-const canSwitchRefPreview = computed(
-  () => previewableRefEntries.value.length > 1,
+const previewLightboxItems = computed<ColabOneImageLightboxItem[]>(() =>
+  previewableRefEntries.value.map((entry, tIdx) => {
+    const num = String(entry.shotIdx >= 0 ? entry.shotIdx + 1 : tIdx + 1).padStart(
+      2,
+      "0",
+    );
+    return {
+      key: entry.item.key,
+      src: entry.item.previewUrl || "",
+      filename: entry.displayLabel,
+      primaryBadge: entry.shotIdx >= 0 ? `#${num}` : undefined,
+      thumbLabel: `#${num}`,
+    };
+  }),
 );
 
-let refPreviewTouchStartX = 0;
-let refPreviewTouchStartY = 0;
-let refPreviewTouchTracking = false;
-
-function stepRefPreview(delta: -1 | 1) {
-  const list = previewableRefEntries.value;
-  if (list.length <= 1 || !previewEntry.value) return;
-  const nextIdx = (previewEntry.value.navIdx + delta + list.length) % list.length;
-  previewRefKey.value = list[nextIdx].item.key;
-}
+const previewOpen = computed(
+  () =>
+    Boolean(previewRefKey.value) &&
+    previewLightboxItems.value.some((item) => item.key === previewRefKey.value),
+);
 
 function selectRefPreviewKey(slotKey: string) {
-  if (previewableRefEntries.value.some((entry) => entry.item.key === slotKey)) {
+  if (previewLightboxItems.value.some((item) => item.key === slotKey)) {
     previewRefKey.value = slotKey;
   }
 }
 
-const refPreviewThumbsRef = ref<HTMLElement | null>(null);
-
-function onRefPreviewKeydown(ev: KeyboardEvent) {
-  if (ev.defaultPrevented) return;
-  if (!previewEntry.value || previewableRefEntries.value.length <= 1) return;
-  if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
-  const target = ev.target as HTMLElement | null;
-  if (
-    target &&
-    (target.tagName === "INPUT" ||
-      target.tagName === "TEXTAREA" ||
-      target.tagName === "SELECT" ||
-      target.isContentEditable)
-  ) {
-    return;
-  }
-  if (ev.key === "ArrowLeft") {
-    ev.preventDefault();
-    stepRefPreview(-1);
-  } else if (ev.key === "ArrowRight") {
-    ev.preventDefault();
-    stepRefPreview(1);
-  }
-}
-
-function onRefPreviewTouchStart(ev: TouchEvent) {
-  if (previewableRefEntries.value.length <= 1 || ev.touches.length !== 1) {
-    refPreviewTouchTracking = false;
-    return;
-  }
-  const touch = ev.touches[0];
-  refPreviewTouchStartX = touch.clientX;
-  refPreviewTouchStartY = touch.clientY;
-  refPreviewTouchTracking = true;
-}
-
-function onRefPreviewTouchEnd(ev: TouchEvent) {
-  if (!refPreviewTouchTracking || ev.changedTouches.length === 0) return;
-  refPreviewTouchTracking = false;
-  const touch = ev.changedTouches[0];
-  const dx = touch.clientX - refPreviewTouchStartX;
-  const dy = touch.clientY - refPreviewTouchStartY;
-  if (Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy) * 1.2) {
-    stepRefPreview(dx < 0 ? 1 : -1);
-  }
-}
-
-function onRefPreviewTouchCancel() {
-  refPreviewTouchTracking = false;
-}
-
-function bindRefPreviewKeydown(bind: boolean) {
-  if (typeof window === "undefined") return;
-  window.removeEventListener("keydown", onRefPreviewKeydown);
-  if (bind) {
-    window.addEventListener("keydown", onRefPreviewKeydown);
-  }
-}
-
-watch(
-  () => Boolean(previewEntry.value),
-  (isOpen) => {
-    bindRefPreviewKeydown(isOpen);
-    if (!isOpen) {
-      refPreviewTouchTracking = false;
-    }
-  },
-);
-
-watch(
-  [refPreviewThumbsRef, () => previewEntry.value?.item.key],
-  async ([container, activeKey]) => {
-    if (!container || !activeKey) return;
-    await nextTick();
-    const activeBtn = container.querySelector<HTMLElement>(
-      ".co-pose-preview-thumb-btn.is-active",
-    );
-    activeBtn?.scrollIntoView?.({
-      behavior: prefersReducedMotion() ? "auto" : "smooth",
-      inline: "nearest",
-      block: "nearest",
-    });
-  },
-  { flush: "post" },
-);
-
-watch(previewEntry, (entry) => {
-  if (!entry && previewRefKey.value !== null) {
+watch(previewOpen, (isOpen) => {
+  if (!isOpen && previewRefKey.value !== null) {
     previewRefKey.value = null;
   }
 });
@@ -1771,7 +1675,6 @@ function openRefPreview(slotKey: string) {
 }
 
 function closeRefPreview() {
-  refPreviewTouchTracking = false;
   previewRefKey.value = null;
 }
 
@@ -2939,114 +2842,20 @@ function applyTextChip(chip: string) {
       </div>
     </div>
 
-    <!-- Full-Size Pose Reference Lightbox -->
-    <AModal
-      :open="!!previewEntry"
-      :footer="null"
-      :width="680"
-      centered
-      :z-index="1060"
+    <!-- Full-Size Interactive Zoom & Touch Gesture Pose Reference Lightbox -->
+    <ColabOneImageLightboxModal
+      :open="previewOpen"
       :title="t('comfy.fashionPoseRefPreviewTitle')"
-      @cancel="closeRefPreview"
-    >
-      <div
-        v-if="previewEntry"
-        class="co-pose-preview-modal"
-        data-testid="pose-ref-preview-modal"
-      >
-        <div class="co-pose-preview-meta">
-          <ATag v-if="previewEntry.shotIdx >= 0" color="blue" :bordered="false">
-            #{{ String(previewEntry.shotIdx + 1).padStart(2, "0") }}
-          </ATag>
-          <span class="co-pose-preview-filename" :title="previewEntry.displayLabel">
-            {{ previewEntry.displayLabel }}
-          </span>
-          <span
-            v-if="canSwitchRefPreview"
-            class="co-pose-preview-counter"
-            data-testid="pose-ref-preview-counter"
-          >
-            {{
-              t("outputGallery.counter", {
-                current: previewEntry.navIdx + 1,
-                total: previewEntry.total,
-              })
-            }}
-          </span>
-        </div>
-        <div
-          class="co-pose-preview-stage"
-          :class="{ 'has-nav': canSwitchRefPreview }"
-          @touchstart.passive="onRefPreviewTouchStart"
-          @touchend.passive="onRefPreviewTouchEnd"
-          @touchcancel.passive="onRefPreviewTouchCancel"
-        >
-          <button
-            v-if="canSwitchRefPreview"
-            type="button"
-            class="co-pose-preview-nav is-prev"
-            :title="t('outputGallery.prevItem')"
-            :aria-label="t('outputGallery.prevItem')"
-            data-testid="pose-ref-preview-prev"
-            @click="stepRefPreview(-1)"
-          >
-            <PhCaretLeft :size="20" weight="bold" aria-hidden="true" />
-          </button>
-          <img
-            :src="previewEntry.item.previewUrl"
-            :alt="previewEntry.displayLabel"
-            draggable="false"
-            class="co-pose-preview-full-img"
-            data-testid="pose-ref-preview-img"
-          />
-          <button
-            v-if="canSwitchRefPreview"
-            type="button"
-            class="co-pose-preview-nav is-next"
-            :title="t('outputGallery.nextItem')"
-            :aria-label="t('outputGallery.nextItem')"
-            data-testid="pose-ref-preview-next"
-            @click="stepRefPreview(1)"
-          >
-            <PhCaretRight :size="20" weight="bold" aria-hidden="true" />
-          </button>
-        </div>
-        <div
-          v-if="canSwitchRefPreview"
-          ref="refPreviewThumbsRef"
-          class="co-pose-preview-thumbs"
-          :aria-label="t('comfy.fashionPoseRefPreviewTitle')"
-          data-testid="pose-ref-preview-thumbs"
-        >
-          <button
-            v-for="(entry, tIdx) in previewableRefEntries"
-            :key="entry.item.key"
-            type="button"
-            class="co-pose-preview-thumb-btn"
-            :class="{ 'is-active': entry.item.key === previewEntry.item.key }"
-            :aria-label="`#${entry.shotIdx >= 0 ? entry.shotIdx + 1 : tIdx + 1}: ${entry.displayLabel}`"
-            :aria-current="entry.item.key === previewEntry.item.key ? 'true' : undefined"
-            :title="entry.displayLabel"
-            :data-testid="`pose-ref-preview-thumb-${entry.item.key}`"
-            @click="selectRefPreviewKey(entry.item.key)"
-          >
-            <img
-              :src="entry.item.previewUrl"
-              :alt="entry.displayLabel"
-              draggable="false"
-              class="co-pose-preview-thumb-img"
-            />
-            <span class="co-pose-preview-thumb-num">
-              #{{
-                String(
-                  entry.shotIdx >= 0 ? entry.shotIdx + 1 : tIdx + 1,
-                ).padStart(2, "0")
-              }}
-            </span>
-          </button>
-        </div>
-      </div>
-    </AModal>
+      :items="previewLightboxItems"
+      :active-key="previewRefKey"
+      :z-index="1070"
+      modal-test-id="pose-ref-preview-modal"
+      test-id-prefix="pose-ref-preview"
+      filename-class="co-pose-preview-filename"
+      thumb-btn-class="co-pose-preview-thumb-btn"
+      @update:active-key="selectRefPreviewKey"
+      @close="closeRefPreview"
+    />
 
     <!-- Lazy-Loaded 3D Articulated Mannequin Workbench Modal (stays mounted once loaded for clean focus restoration) -->
     <component
@@ -4231,193 +4040,6 @@ function applyTextChip(chip: string) {
   font-size: 11px;
   color: var(--co-muted);
   flex-shrink: 0;
-}
-
-/* Preview Modal */
-.co-pose-preview-modal {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.co-pose-preview-meta {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-}
-
-.co-pose-preview-filename {
-  font-size: 12.5px;
-  color: var(--co-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-  flex: 1 1 120px;
-}
-
-.co-pose-preview-counter {
-  margin-left: auto;
-  flex-shrink: 0;
-  font-size: 12px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  padding: 2px 8px;
-  border-radius: 9999px;
-  color: var(--co-secondary-text);
-  background: var(--co-subtle);
-  border: 1px solid var(--co-border);
-}
-
-.co-pose-preview-stage {
-  position: relative;
-  min-height: 220px;
-  max-height: 70vh;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--co-subtle);
-  border: 1px solid var(--co-border);
-  border-radius: 10px;
-  padding: 12px;
-  touch-action: pan-y;
-}
-
-.co-pose-preview-stage.has-nav {
-  padding-left: 52px;
-  padding-right: 52px;
-}
-
-.co-pose-preview-full-img {
-  max-width: 100%;
-  max-height: 62vh;
-  object-fit: contain;
-  border-radius: 6px;
-  display: block;
-  user-select: none;
-}
-
-.co-pose-preview-nav {
-  position: absolute;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 36px;
-  height: 36px;
-  border-radius: 9999px;
-  border: 1px solid var(--co-border);
-  background: color-mix(in srgb, var(--co-surface) 92%, transparent);
-  color: var(--co-text);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  z-index: 2;
-  backdrop-filter: blur(6px);
-  box-shadow: 0 2px 8px color-mix(in srgb, #000000 18%, transparent);
-  transition:
-    color 140ms ease,
-    border-color 140ms ease,
-    background-color 140ms ease;
-}
-
-.co-pose-preview-nav.is-prev {
-  left: 10px;
-}
-
-.co-pose-preview-nav.is-next {
-  right: 10px;
-}
-
-.co-pose-preview-nav:hover,
-.co-pose-preview-nav:focus-visible {
-  color: var(--co-accent);
-  border-color: var(--co-accent);
-  background: var(--co-surface);
-  outline: none;
-}
-
-.co-pose-preview-nav:focus-visible {
-  box-shadow: 0 0 0 2px var(--co-focus-ring);
-}
-
-.co-pose-preview-thumbs {
-  display: flex;
-  align-items: center;
-  justify-content: safe center;
-  flex-wrap: nowrap;
-  gap: 8px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  -webkit-overflow-scrolling: touch;
-  overscroll-behavior-x: contain;
-  padding: 2px 2px 4px;
-}
-
-.co-pose-preview-thumb-btn {
-  position: relative;
-  flex: 0 0 auto;
-  width: 50px;
-  height: 50px;
-  padding: 0;
-  border-radius: 8px;
-  overflow: hidden;
-  border: 2px solid var(--co-border);
-  background: var(--co-track);
-  cursor: pointer;
-  opacity: 0.72;
-  transition:
-    opacity 140ms ease,
-    border-color 140ms ease,
-    box-shadow 140ms ease;
-}
-
-.co-pose-preview-thumb-btn:hover,
-.co-pose-preview-thumb-btn:focus-visible {
-  opacity: 1;
-  border-color: var(--co-accent);
-  outline: none;
-}
-
-.co-pose-preview-thumb-btn.is-active {
-  opacity: 1;
-  border-color: var(--co-accent);
-  box-shadow: 0 0 0 2px var(--co-focus-ring);
-}
-
-.co-pose-preview-thumb-img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-
-.co-pose-preview-thumb-num {
-  position: absolute;
-  left: 2px;
-  bottom: 2px;
-  padding: 0 4px;
-  border-radius: 4px;
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 1.4;
-  color: #ffffff;
-  background: color-mix(in srgb, #000000 66%, transparent);
-}
-
-@media (max-width: 520px) {
-  .co-pose-preview-stage.has-nav {
-    padding-left: 12px;
-    padding-right: 12px;
-  }
-
-  .co-pose-preview-nav {
-    width: 38px;
-    height: 38px;
-    background: color-mix(in srgb, var(--co-surface) 84%, transparent);
-  }
 }
 
 @container (max-width: 380px) {

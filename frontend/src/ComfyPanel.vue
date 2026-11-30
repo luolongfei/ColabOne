@@ -65,6 +65,8 @@ import {
   extractColabOneHostFromInput,
   isColabOnePublicHost,
 } from "./colabOnePrivacy";
+import { attachColabOneRightDrawerSwipe } from "./colabOneDrawerSwipe";
+import { registerColabOneOverlayBack } from "./colabOneMobileHistory";
 import { colabOneExtractTunnelToken } from "./colabOneSecretToken";
 import {
   PhAppWindow,
@@ -815,10 +817,63 @@ const activeDrawerState = computed(() => {
   return { open: false, width: 0, rootSelector: "" };
 });
 
+let releaseComfyDrawerBack: (() => void) | null = null;
+let detachComfyDrawerSwipe: (() => void) | null = null;
+
+function cleanupComfyDrawerMobileGestures() {
+  releaseComfyDrawerBack?.();
+  releaseComfyDrawerBack = null;
+  detachComfyDrawerSwipe?.();
+  detachComfyDrawerSwipe = null;
+}
+
 watch(
   activeDrawerState,
   (next) => {
     emit("drawer-state", next);
+  },
+  { immediate: true },
+);
+
+watch(
+  () =>
+    [
+      activeDrawerState.value.open,
+      activeDrawerState.value.rootSelector,
+    ] as const,
+  ([isOpen, rootSelector]) => {
+    cleanupComfyDrawerMobileGestures();
+    if (!isOpen || !rootSelector) return;
+
+    const closeActiveDrawer = () => {
+      if (rootSelector === ".co-comfy-param-drawer-root") {
+        closeParamDrawer();
+      } else if (rootSelector === ".co-comfy-outputs-drawer-root") {
+        closeOutputsDrawer();
+      }
+    };
+
+    releaseComfyDrawerBack = registerColabOneOverlayBack(() => {
+      if (mobileAutoReleasePopoverOpen.value) {
+        mobileAutoReleasePopoverOpen.value = false;
+        return false;
+      }
+      closeActiveDrawer();
+    });
+
+    detachComfyDrawerSwipe = attachColabOneRightDrawerSwipe({
+      getDrawerElement: () =>
+        document.querySelector<HTMLElement>(
+          `${rootSelector} .ant-drawer-content-wrapper`,
+        ),
+      getMaskElement: () =>
+        document.querySelector<HTMLElement>(`${rootSelector} .ant-drawer-mask`),
+      canClose: () =>
+        activeDrawerState.value.open &&
+        activeDrawerState.value.rootSelector === rootSelector &&
+        !mobileAutoReleasePopoverOpen.value,
+      onClose: closeActiveDrawer,
+    });
   },
   { immediate: true },
 );
@@ -11164,6 +11219,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  cleanupComfyDrawerMobileGestures();
   flushDraftSave(undefined, { silent: true });
   cancelDraftSaveTimer();
   draftStatusController.dispose();

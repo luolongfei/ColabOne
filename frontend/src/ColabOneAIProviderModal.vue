@@ -20,6 +20,7 @@ import {
   PhTrash,
 } from "@phosphor-icons/vue";
 import { colabOneCommand, isColabOneWebRuntime } from "./api";
+import { registerColabOneOverlayBack } from "./colabOneMobileHistory";
 import { scheduleColabOneScrollBanner } from "./colabOneScrollBanner";
 import ColabOneSecretInput from "./ColabOneSecretInput.vue";
 import type { ColabOneToastKind } from "./colabOneToast";
@@ -127,6 +128,7 @@ const statusBanner = ref<{ tone: "success" | "error"; text: string } | null>(
 );
 const statusBannerRef = ref<HTMLElement | null>(null);
 let cancelBannerScroll: (() => void) | null = null;
+let releaseProviderBack: (() => void) | null = null;
 
 watch(
   () => statusBanner.value,
@@ -145,6 +147,8 @@ watch(
 onBeforeUnmount(() => {
   disposed = true;
   session++;
+  releaseProviderBack?.();
+  releaseProviderBack = null;
   cancelBannerScroll?.();
   cancelBannerScroll = null;
   openaiKey.value = "";
@@ -223,6 +227,8 @@ watch(
   () => props.open,
   async (isOpen) => {
     const currentSession = ++session;
+    releaseProviderBack?.();
+    releaseProviderBack = null;
     openaiKey.value = "";
     volcKey.value = "";
     loading.value = false;
@@ -231,6 +237,10 @@ watch(
       cancelBannerScroll = null;
       return;
     }
+    releaseProviderBack = registerColabOneOverlayBack(() => {
+      if (busy.value) return false;
+      closeModal();
+    });
     statusBanner.value = null;
     localProviders.value = props.providers || null;
     if (props.initialProvider) {
@@ -422,6 +432,7 @@ async function handleClear() {
     :width="640"
     :footer="null"
     :mask-closable="true"
+    :z-index="1040"
     destroy-on-close
     wrap-class-name="co-ai-provider-modal-wrap"
     @cancel="closeModal"

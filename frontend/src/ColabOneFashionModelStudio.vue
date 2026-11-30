@@ -21,12 +21,16 @@ import {
   PhFolderUser,
   PhKey,
   PhMagicWand,
+  PhMagnifyingGlassPlus,
   PhShuffle,
   PhSparkle,
   PhSpinnerGap,
   PhTrash,
   PhUserFocus,
 } from "@phosphor-icons/vue";
+import ColabOneImageLightboxModal, {
+  type ColabOneImageLightboxItem,
+} from "./ColabOneImageLightboxModal.vue";
 import { colabOneCommand } from "./api";
 import {
   formatColabOneDuration,
@@ -36,6 +40,7 @@ import {
   mixColabOneModelChips,
   type ColabOneFashionAudienceId,
 } from "./colabOneFashionPromptMixer";
+import { registerColabOneOverlayBack } from "./colabOneMobileHistory";
 import { scheduleColabOneScrollBanner } from "./colabOneScrollBanner";
 import {
   formatColabOneUpdateBytes,
@@ -374,6 +379,8 @@ watch(
 
 onBeforeUnmount(() => {
   disposed = true;
+  releaseStudioBack?.();
+  releaseStudioBack = null;
   cancelFeedbackScroll?.();
   cancelFeedbackScroll = null;
   cancelProgressScroll?.();
@@ -1062,6 +1069,89 @@ function viewRoleLabel(role: string): string {
   }
 }
 
+type ModelPreviewSource = "hero" | "views" | "library";
+const previewSource = ref<ModelPreviewSource | null>(null);
+const previewActiveKey = ref<string | null>(null);
+let releaseStudioBack: (() => void) | null = null;
+
+const studioLightboxItems = computed<ColabOneImageLightboxItem[]>(() => {
+  if (previewSource.value === "hero") {
+    return heroCandidates.value
+      .map((cand, idx) => ({ cand, idx }))
+      .filter(({ cand }) => Boolean(cand.data_url))
+      .map(({ cand, idx }) => ({
+        key: cand.id || `hero-${idx}`,
+        src: cand.data_url,
+        filename: cand.filename || `#${idx + 1}`,
+        primaryBadge:
+          selectedHero.value?.id === cand.id
+            ? t("comfy.fashionModelHeroPickedBadge")
+            : `#${idx + 1}`,
+        thumbLabel: `#${idx + 1}`,
+      }));
+  }
+  if (previewSource.value === "views") {
+    return allCurrentViewsForApply.value
+      .map((vw, idx) => ({ vw, idx }))
+      .filter(({ vw }) => Boolean(vw.data_url))
+      .map(({ vw, idx }) => {
+        const label = viewRoleLabel(vw.role);
+        return {
+          key: `${vw.role}-${idx}`,
+          src: vw.data_url,
+          filename: vw.filename || label,
+          primaryBadge: label,
+          secondaryBadge:
+            vw.role === "front" ? t("comfy.fashionModelAnchorTag") : undefined,
+          thumbLabel: label,
+        };
+      });
+  }
+  if (previewSource.value === "library") {
+    return libraryModels.value
+      .filter((m) => Boolean(libraryThumbs.value[m.id]))
+      .map((m, idx) => ({
+        key: m.id,
+        src: libraryThumbs.value[m.id] || "",
+        filename: m.name,
+        primaryBadge: t("comfy.fashionModelViewsCountTag", {
+          count: String(m.views.length),
+        }),
+        secondaryBadge: m.engine || undefined,
+        thumbLabel: `#${idx + 1}`,
+      }));
+  }
+  return [];
+});
+
+const studioLightboxOpen = computed(
+  () =>
+    Boolean(previewSource.value && previewActiveKey.value) &&
+    studioLightboxItems.value.some((item) => item.key === previewActiveKey.value),
+);
+
+function openStudioPreview(source: ModelPreviewSource, key: string) {
+  previewSource.value = source;
+  previewActiveKey.value = key;
+}
+
+function closeStudioPreview() {
+  previewSource.value = null;
+  previewActiveKey.value = null;
+}
+
+function selectStudioPreviewKey(key: string) {
+  if (studioLightboxItems.value.some((item) => item.key === key)) {
+    previewActiveKey.value = key;
+  }
+}
+
+watch(studioLightboxOpen, (isOpen) => {
+  if (!isOpen && previewSource.value !== null) {
+    closeStudioPreview();
+  }
+});
+
 watch(selectedAudience, () => {
   promptEn.value = "";
   viewPrompts.value = {};
@@ -1074,13 +1164,19 @@ watch(colabOneLocaleCode, refreshOfflineChips);
 watch(
   () => props.open,
   (isOpen) => {
+    releaseStudioBack?.();
+    releaseStudioBack = null;
     if (!isOpen) {
+      closeStudioPreview();
       cancelFeedbackScroll?.();
       cancelFeedbackScroll = null;
       applyRequest++;
       applyingModelId.value = "";
       return;
     }
+    releaseStudioBack = registerColabOneOverlayBack(() => {
+      emit("update:open", false);
+    });
     feedback.value = null;
     if (props.initialTab) {
       activeTab.value = props.initialTab;
@@ -1102,6 +1198,7 @@ watch(
     :width="980"
     :footer="null"
     :mask-closable="true"
+    :z-index="1030"
     wrap-class-name="co-model-studio-modal-wrap"
     @cancel="emit('update:open', false)"
   >
@@ -1508,28 +1605,43 @@ watch(
             }}</span>
           </div>
           <div class="co-ms-hero-grid">
-            <button
+            <div
               v-for="(cand, idx) in heroCandidates"
               :key="cand.id || idx"
-              type="button"
-              class="co-ms-hero-card"
-              :disabled="creationBusy"
-              :class="{ 'is-selected': selectedHero?.id === cand.id }"
-              @click="selectHero(cand.id || '')"
+              class="co-ms-hero-card-wrap"
             >
-              <img
-                :src="cand.data_url"
-                :alt="cand.filename"
-                class="co-ms-hero-img"
-              />
-              <span
-                v-if="selectedHero?.id === cand.id"
-                class="co-ms-hero-check"
+              <button
+                type="button"
+                class="co-ms-hero-card"
+                :disabled="creationBusy"
+                :class="{ 'is-selected': selectedHero?.id === cand.id }"
+                @click="selectHero(cand.id || '')"
               >
-                <PhCheck :size="13" weight="bold" />
-                {{ t("comfy.fashionModelHeroPickedBadge") }}
-              </span>
-            </button>
+                <img
+                  :src="cand.data_url"
+                  :alt="cand.filename"
+                  class="co-ms-hero-img"
+                />
+                <span
+                  v-if="selectedHero?.id === cand.id"
+                  class="co-ms-hero-check"
+                >
+                  <PhCheck :size="13" weight="bold" />
+                  {{ t("comfy.fashionModelHeroPickedBadge") }}
+                </span>
+              </button>
+              <button
+                v-if="cand.data_url"
+                type="button"
+                class="co-ms-img-zoom-btn"
+                :title="t('outputGallery.viewFullImage')"
+                :aria-label="t('outputGallery.viewFullImage')"
+                :data-testid="`model-studio-hero-zoom-${cand.id || idx}`"
+                @click.stop="openStudioPreview('hero', cand.id || `hero-${idx}`)"
+              >
+                <PhMagnifyingGlassPlus :size="14" aria-hidden="true" />
+              </button>
+            </div>
           </div>
         </div>
 
@@ -1568,11 +1680,23 @@ watch(
 
           <div v-if="generatedViews.length > 0" class="co-ms-views-grid">
             <div class="co-ms-view-card is-anchor">
-              <img
-                :src="selectedHero.data_url"
-                alt="front"
-                class="co-ms-view-img"
-              />
+              <button
+                type="button"
+                class="co-ms-view-img-btn"
+                :title="t('outputGallery.viewFullImage')"
+                :aria-label="`${viewRoleLabel('front')} - ${t('outputGallery.viewFullImage')}`"
+                data-testid="model-studio-view-zoom-front"
+                @click="openStudioPreview('views', 'front-0')"
+              >
+                <img
+                  :src="selectedHero.data_url"
+                  alt="front"
+                  class="co-ms-view-img"
+                />
+                <span class="co-ms-view-zoom-pill" aria-hidden="true">
+                  <PhMagnifyingGlassPlus :size="14" />
+                </span>
+              </button>
               <div class="co-ms-view-foot">
                 <ATag color="blue" class="co-ms-mini-tag">{{
                   viewRoleLabel("front")
@@ -1583,11 +1707,23 @@ watch(
               </div>
             </div>
             <div
-              v-for="vw in generatedViews"
+              v-for="(vw, vwIdx) in generatedViews"
               :key="vw.role"
               class="co-ms-view-card"
             >
-              <img :src="vw.data_url" :alt="vw.role" class="co-ms-view-img" />
+              <button
+                type="button"
+                class="co-ms-view-img-btn"
+                :title="t('outputGallery.viewFullImage')"
+                :aria-label="`${viewRoleLabel(vw.role)} - ${t('outputGallery.viewFullImage')}`"
+                :data-testid="`model-studio-view-zoom-${vw.role}`"
+                @click="openStudioPreview('views', `${vw.role}-${vwIdx + 1}`)"
+              >
+                <img :src="vw.data_url" :alt="vw.role" class="co-ms-view-img" />
+                <span class="co-ms-view-zoom-pill" aria-hidden="true">
+                  <PhMagnifyingGlassPlus :size="14" />
+                </span>
+              </button>
               <div class="co-ms-view-foot">
                 <ATag class="co-ms-mini-tag">{{ viewRoleLabel(vw.role) }}</ATag>
                 <AButton
@@ -1695,12 +1831,24 @@ watch(
             :data-testid="`model-lib-card-${m.id}`"
           >
             <div class="co-ms-lib-thumb-wrap">
-              <img
+              <button
                 v-if="libraryThumbs[m.id]"
-                :src="libraryThumbs[m.id]"
-                :alt="m.name"
-                class="co-ms-lib-thumb"
-              />
+                type="button"
+                class="co-ms-lib-thumb-btn"
+                :title="t('outputGallery.viewFullImage')"
+                :aria-label="`${m.name} - ${t('outputGallery.viewFullImage')}`"
+                :data-testid="`model-lib-zoom-${m.id}`"
+                @click="openStudioPreview('library', m.id)"
+              >
+                <img
+                  :src="libraryThumbs[m.id]"
+                  :alt="m.name"
+                  class="co-ms-lib-thumb"
+                />
+                <span class="co-ms-view-zoom-pill" aria-hidden="true">
+                  <PhMagnifyingGlassPlus :size="14" />
+                </span>
+              </button>
               <div v-else class="co-ms-lib-thumb-placeholder">
                 <PhUserFocus :size="28" />
               </div>
@@ -1753,6 +1901,18 @@ watch(
         </div>
       </div>
     </div>
+
+    <ColabOneImageLightboxModal
+      :open="studioLightboxOpen"
+      :title="t('comfy.fashionPreviewPhotoTitle')"
+      :items="studioLightboxItems"
+      :active-key="previewActiveKey"
+      :z-index="1070"
+      modal-test-id="model-studio-preview-modal"
+      test-id-prefix="model-studio-preview"
+      @update:active-key="selectStudioPreviewKey"
+      @close="closeStudioPreview"
+    />
   </AModal>
 </template>
 
@@ -2190,15 +2350,110 @@ watch(
   gap: 10px;
 }
 
+.co-ms-hero-card-wrap {
+  position: relative;
+  aspect-ratio: 3 / 4;
+}
+
 .co-ms-hero-card {
   position: relative;
+  width: 100%;
+  height: 100%;
   padding: 0;
   border-radius: 10px;
   overflow: hidden;
   border: 2px solid var(--co-border);
   background: var(--co-surface);
   cursor: pointer;
+  display: block;
+}
+
+.co-ms-img-zoom-btn {
+  position: absolute;
+  right: 7px;
+  bottom: 7px;
+  z-index: 2;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(15, 23, 42, 0.72);
+  backdrop-filter: blur(6px);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.85;
+  transition:
+    opacity 140ms ease,
+    background-color 140ms ease,
+    transform 120ms ease;
+}
+
+.co-ms-img-zoom-btn:hover,
+.co-ms-img-zoom-btn:focus-visible {
+  opacity: 1;
+  background: var(--co-accent, #1677ff);
+  outline: none;
+}
+
+.co-ms-view-img-btn,
+.co-ms-lib-thumb-btn {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+  display: block;
+  overflow: hidden;
+}
+
+.co-ms-view-img-btn {
   aspect-ratio: 3 / 4;
+  height: auto;
+}
+
+.co-ms-view-zoom-pill {
+  position: absolute;
+  right: 7px;
+  bottom: 7px;
+  width: 28px;
+  height: 28px;
+  border-radius: 9999px;
+  background: rgba(15, 23, 42, 0.72);
+  backdrop-filter: blur(6px);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 140ms ease;
+}
+
+.co-ms-view-img-btn:hover .co-ms-view-zoom-pill,
+.co-ms-view-img-btn:focus-visible .co-ms-view-zoom-pill,
+.co-ms-lib-thumb-btn:hover .co-ms-view-zoom-pill,
+.co-ms-lib-thumb-btn:focus-visible .co-ms-view-zoom-pill {
+  opacity: 1;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .co-ms-img-zoom-btn {
+    width: 32px;
+    height: 32px;
+    opacity: 0.92;
+  }
+
+  .co-ms-view-zoom-pill {
+    width: 30px;
+    height: 30px;
+    opacity: 0.86;
+  }
 }
 
 .co-ms-hero-card.is-selected {

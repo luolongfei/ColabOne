@@ -244,6 +244,19 @@
   .ant-drawer .ant-drawer-body {
     padding: 12px 14px calc(20px + var(--co-safe-bottom)) !important;
     overflow-x: hidden !important;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .ant-modal-body {
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .co-content,
+  .co-log-drawer-body {
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
   }
 
   .ant-drawer .ant-drawer-wrapper-body:has(> .ant-drawer-footer) .ant-drawer-body {
@@ -380,6 +393,23 @@
   .ant-drawer-right .ant-drawer-content-wrapper {
     width: 100vw !important;
   }
+
+  .ant-drawer-right .ant-drawer-header {
+    padding-top: calc(12px + var(--co-safe-top, 0px)) !important;
+  }
+}
+
+/* Eliminate mobile 300ms double-tap delay & accidental double-tap zoom on buttons/tabs */
+@media (max-width: 768px), (pointer: coarse) {
+  button,
+  a,
+  [role="button"],
+  .ant-btn,
+  .ant-tabs-tab,
+  .ant-segmented-item,
+  .co-mobile-tab-item {
+    touch-action: manipulation;
+  }
 }
 
 /* Prevent iOS Safari automatic page zoom when focusing inputs on touch devices */
@@ -424,7 +454,8 @@
   }
 }
 
-/* Prevent iOS native callout / accidental label selection when long-pressing tooltip triggers */
+/* Prevent iOS native callout / accidental label selection when long-pressing tooltip triggers,
+ * and surface subtle hover-only image zoom pills clearly on touch-first screens */
 @media (hover: none) and (pointer: coarse) {
   button.co-tooltip-trigger,
   .co-tooltip-trigger.ant-btn,
@@ -437,5 +468,11 @@
     -webkit-touch-callout: none;
     -webkit-user-select: none;
     user-select: none;
+  }
+
+  .co-comfy-album-hover-pill,
+  .co-gal-zoom-hover-pill,
+  .co-pose-ref-zoom {
+    opacity: 0.9 !important;
   }
 }

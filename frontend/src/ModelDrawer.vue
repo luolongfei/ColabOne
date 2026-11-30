@@ -39,6 +39,8 @@ import ModelVersionPicker from "./ModelVersionPicker.vue";
 import RuntimeParamPresets from "./RuntimeParamPresets.vue";
 import { colabOneCommand } from "./api";
 import { formatCountdownClock } from "./billing";
+import { attachColabOneRightDrawerSwipe } from "./colabOneDrawerSwipe";
+import { registerColabOneOverlayBack } from "./colabOneMobileHistory";
 import {
   computeColabOneModelDrawerWidth,
   type ColabOneToastKind,
@@ -903,7 +905,51 @@ function goComfyui() {
   emit("comfyui");
 }
 
+let releaseDrawerBack: (() => void) | null = null;
+let detachDrawerSwipe: (() => void) | null = null;
+
+function bindModelDrawerMobileGestures(isOpen: boolean) {
+  releaseDrawerBack?.();
+  releaseDrawerBack = null;
+  detachDrawerSwipe?.();
+  detachDrawerSwipe = null;
+  if (!isOpen) return;
+
+  releaseDrawerBack = registerColabOneOverlayBack(() => {
+    if (deleteTarget.value) {
+      deleteTarget.value = null;
+      return false;
+    }
+    closeDrawer();
+  });
+
+  detachDrawerSwipe = attachColabOneRightDrawerSwipe({
+    getDrawerElement: () =>
+      document.querySelector<HTMLElement>(
+        ".co-model-drawer-root .ant-drawer-content-wrapper",
+      ),
+    getMaskElement: () =>
+      document.querySelector<HTMLElement>(
+        ".co-model-drawer-root .ant-drawer-mask",
+      ),
+    canClose: () => props.open && !deleteTarget.value,
+    onClose: () => closeDrawer(),
+  });
+}
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    bindModelDrawerMobileGestures(isOpen);
+  },
+  { immediate: true },
+);
+
 onUnmounted(() => {
+  releaseDrawerBack?.();
+  releaseDrawerBack = null;
+  detachDrawerSwipe?.();
+  detachDrawerSwipe = null;
   window.removeEventListener("resize", onWindowResize);
   window.removeEventListener("keydown", handleDrawerKeydown, true);
 });

@@ -48,6 +48,13 @@ import {
 } from "@phosphor-icons/vue";
 import ColabOneSkeleton from "./ColabOneSkeleton.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
+import {
+  COLABONE_IMAGE_MAX_ZOOM,
+  COLABONE_IMAGE_MIN_ZOOM,
+  COLABONE_IMAGE_ZOOM_STEP,
+  createColabOneStageGestureController,
+} from "./colabOneImageGestures";
+import { registerColabOneOverlayBack } from "./colabOneMobileHistory";
 import { isColabOneInspectOutput } from "./colabOneOutputGallery";
 import { formatOutputSize } from "./comfyui";
 import { t, tb } from "./i18n";
@@ -109,34 +116,134 @@ const emit = defineEmits<{
   "delete-item": [item: ColabOneGalleryModalItem];
 }>();
 
-const MIN_ZOOM = 0.5;
-const MAX_ZOOM = 4.0;
-const ZOOM_STEP = 0.25;
+const MIN_ZOOM = COLABONE_IMAGE_MIN_ZOOM;
+const MAX_ZOOM = COLABONE_IMAGE_MAX_ZOOM;
+const ZOOM_STEP = COLABONE_IMAGE_ZOOM_STEP;
 
 const viewMode = ref<"stage" | "grid">("stage");
 const activeIndex = ref(0);
-const zoom = ref(1);
-const panX = ref(0);
-const panY = ref(0);
-const isDragging = ref(false);
 const naturalWidth = ref(0);
 const naturalHeight = ref(0);
 const stageImageLoaded = ref(false);
 const stageImageError = ref(false);
 const deleteConfirmOpen = ref(false);
+const immersiveChromeHidden = ref(false);
 
+const modalRootRef = ref<HTMLElement | null>(null);
 const stageRef = ref<HTMLElement | null>(null);
 const stageImageRef = ref<HTMLImageElement | null>(null);
 const filmstripRef = ref<HTMLElement | null>(null);
 const thumbElements = new Map<string, HTMLElement>();
 
-let dragPointerId: number | null = null;
-let dragStartX = 0;
-let dragStartY = 0;
-let panStartX = 0;
-let panStartY = 0;
 let keyboardBound = false;
 let lastEmittedActiveId = "";
+let releaseOverlayBack: (() => void) | null = null;
+
+function isMobileGalleryViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  return (
+    window.innerWidth <= 720 ||
+    (typeof window.matchMedia === "function" &&
+      window.matchMedia(
+        "(hover: none) and (pointer: coarse) and (max-height: 540px)",
+      ).matches)
+  );
+}
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
+
+const gesture = createColabOneStageGestureController({
+  getStageRect: () => stageRef.value?.getBoundingClientRect() ?? null,
+  getImageSize: () => ({
+    width: stageImageRef.value?.offsetWidth || 0,
+    height: stageImageRef.value?.offsetHeight || 0,
+  }),
+  canZoom: () => canZoomActiveImage.value,
+  canSwipe: () =>
+    viewMode.value === "stage" &&
+    safeItems.value.length > 1 &&
+    !deleteConfirmOpen.value &&
+    !isActiveItemDeleting.value,
+  canDismiss: () =>
+    viewMode.value === "stage" &&
+    !deleteConfirmOpen.value &&
+    !isActiveItemDeleting.value,
+  minZoom: MIN_ZOOM,
+  maxZoom: MAX_ZOOM,
+  zoomStep: ZOOM_STEP,
+  onStepItem: (delta) => {
+    selectIndex(activeIndex.value + delta);
+  },
+  onDismiss: () => {
+    if (!isActiveItemDeleting.value) {
+      emit("close");
+    }
+  },
+  onSingleTap: () => {
+    if (
+      viewMode.value === "stage" &&
+      !deleteConfirmOpen.value &&
+      isMobileGalleryViewport()
+    ) {
+      immersiveChromeHidden.value = !immersiveChromeHidden.value;
+    }
+  },
+});
+
+const zoom = gesture.zoom;
+const panX = gesture.panX;
+const panY = gesture.panY;
+const isDragging = computed(
+  () => gesture.isInteracting.value && gesture.activeMode.value === "pan",
+);
+const isPullDismissing = computed(
+  () => gesture.activeMode.value === "pull-dismiss",
+);
+const showMobileZoomPill = computed(
+  () => canZoomActiveImage.value && Math.abs(zoom.value - 1) > 0.02,
+);
+
+function syncModalMaskOpacity(opacity: number | null) {
+  const root = modalRootRef.value;
+  const wrap = root?.closest(".ant-modal-wrap");
+  const mask = wrap?.parentElement?.querySelector<HTMLElement>(".ant-modal-mask");
+  if (!mask) return;
+  if (opacity === null || opacity >= 0.999) {
+    mask.style.removeProperty("opacity");
+    mask.style.removeProperty("transition");
+  } else {
+    mask.style.transition = "none";
+    mask.style.opacity = String(opacity);
+  }
+}
+
+watch(
+  [() => gesture.backdropOpacity.value, isPullDismissing],
+  ([opacity, pulling]) => {
+    syncModalMaskOpacity(pulling ? opacity : null);
+  },
+);
+
+function onWindowResize() {
+  if (!isMobileGalleryViewport() && immersiveChromeHidden.value) {
+    immersiveChromeHidden.value = false;
+  }
+  if (props.open && viewMode.value === "stage" && zoom.value > 1) {
+    gesture.clampCurrentPan();
+  }
+}
+
+function onProtectedContextMenu(event: Event) {
+  if (!props.allowDownload) {
+    event.preventDefault();
+  }
+}
 
 const safeItems = computed<ColabOneGalleryModalItem[]>(() =>
   Array.isArray(props.items) ? props.items : [],
@@ -232,12 +339,42 @@ const displayTitle = computed<string>(() =>
   props.title ? tb(props.title) : "",
 );
 
+const stageViewportStyle = computed<Record<string, string>>(() => {
+  const tx =
+    gesture.swipeOffsetX.value +
+    gesture.slideEnterX.value +
+    gesture.dismissOffsetX.value;
+  const ty = gesture.dismissOffsetY.value;
+  const sc = gesture.dismissScale.value;
+  const style: Record<string, string> = {
+    transform: `translate3d(${tx}px, ${ty}px, 0) scale(${sc})`,
+    transition: gesture.isInteracting.value
+      ? "none"
+      : "transform 0.2s cubic-bezier(0.16, 1, 0.3, 1)",
+  };
+  return style;
+});
+
 const stageImageStyle = computed<Record<string, string>>(() => ({
   transform: `translate3d(${panX.value}px, ${panY.value}px, 0) scale(${zoom.value})`,
-  transition: isDragging.value
+  transition: gesture.isInteracting.value
     ? "none"
-    : "transform 0.16s cubic-bezier(0.16, 1, 0.3, 1)",
+    : "transform 0.18s cubic-bezier(0.16, 1, 0.3, 1)",
 }));
+
+const modalPullStyle = computed<Record<string, string> | undefined>(() => {
+  if (!isPullDismissing.value) return undefined;
+  return {
+    background: `color-mix(in srgb, var(--co-surface) ${Math.round(gesture.backdropOpacity.value * 100)}%, transparent)`,
+  };
+});
+
+const stagePullStyle = computed<Record<string, string> | undefined>(() => {
+  if (!isPullDismissing.value) return undefined;
+  return {
+    background: `color-mix(in srgb, var(--co-gal-stage-bg, var(--co-subtle)) ${Math.round(gesture.backdropOpacity.value * 100)}%, transparent)`,
+  };
+});
 
 function checkItemAvailable(item: ColabOneGalleryModalItem): boolean {
   if (props.isItemAvailable) {
@@ -277,56 +414,21 @@ function pauseStageMedia() {
   });
 }
 
-function clampPan(nextX: number, nextY: number): { x: number; y: number } {
-  if (zoom.value <= 1) {
-    return { x: 0, y: 0 };
-  }
-  const stageRect = stageRef.value?.getBoundingClientRect();
-  const imgEl = stageImageRef.value;
-  const baseW = imgEl?.offsetWidth || stageRect?.width || 640;
-  const baseH = imgEl?.offsetHeight || stageRect?.height || 480;
-  const viewW = stageRect?.width || baseW;
-  const viewH = stageRect?.height || baseH;
-  const maxX = Math.max(80, (baseW * zoom.value - viewW * 0.35) / 2);
-  const maxY = Math.max(80, (baseH * zoom.value - viewH * 0.35) / 2);
-  return {
-    x: Math.max(-maxX, Math.min(maxX, nextX)),
-    y: Math.max(-maxY, Math.min(maxY, nextY)),
-  };
-}
-
 function resetZoom() {
-  zoom.value = 1;
-  panX.value = 0;
-  panY.value = 0;
-  isDragging.value = false;
-  dragPointerId = null;
+  gesture.resetTransform();
+  syncModalMaskOpacity(null);
 }
 
 function setZoomLevel(next: number) {
-  const clamped = Math.max(
-    MIN_ZOOM,
-    Math.min(MAX_ZOOM, Math.round(next * 100) / 100),
-  );
-  zoom.value = clamped;
-  if (clamped <= 1) {
-    panX.value = 0;
-    panY.value = 0;
-  } else {
-    const bounded = clampPan(panX.value, panY.value);
-    panX.value = bounded.x;
-    panY.value = bounded.y;
-  }
+  gesture.setZoomLevel(next);
 }
 
 function zoomIn() {
-  if (!canZoomActiveImage.value) return;
-  setZoomLevel(zoom.value + ZOOM_STEP);
+  gesture.zoomIn();
 }
 
 function zoomOut() {
-  if (!canZoomActiveImage.value) return;
-  setZoomLevel(zoom.value - ZOOM_STEP);
+  gesture.zoomOut();
 }
 
 function syncStageImageNaturalSize() {
@@ -402,76 +504,23 @@ function handleStageRetry(item: ColabOneGalleryModalItem) {
 }
 
 function onStageWheel(event: WheelEvent) {
-  if (!canZoomActiveImage.value) return;
-  if (event.deltaY === 0) return;
-  let delta: number;
-  if (event.deltaMode === 0) {
-    const scaled = -event.deltaY * 0.0025;
-    const mag = Math.max(0.04, Math.min(ZOOM_STEP, Math.abs(scaled)));
-    delta = scaled >= 0 ? mag : -mag;
-  } else {
-    delta = event.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP;
-  }
-  setZoomLevel(zoom.value + delta);
+  gesture.onWheel(event);
 }
 
-function onImageDblClick() {
-  if (!canZoomActiveImage.value) return;
-  if (zoom.value > 1.05) {
-    resetZoom();
-  } else {
-    panX.value = 0;
-    panY.value = 0;
-    setZoomLevel(2);
-  }
+function onStageDblClick(event: MouseEvent) {
+  gesture.onDblClick(event);
 }
 
-function onImagePointerDown(event: PointerEvent) {
-  if (!canZoomActiveImage.value || zoom.value <= 1) return;
-  if (event.button !== 0) return;
-  const target = event.currentTarget as HTMLElement | null;
-  dragPointerId = event.pointerId;
-  dragStartX = event.clientX;
-  dragStartY = event.clientY;
-  panStartX = panX.value;
-  panStartY = panY.value;
-  isDragging.value = true;
-  if (target && typeof target.setPointerCapture === "function") {
-    try {
-      target.setPointerCapture(event.pointerId);
-    } catch {
-      // Ignore capture errors in synthetic/test environments.
-    }
-  }
+function onStagePointerDown(event: PointerEvent) {
+  gesture.onPointerDown(event);
 }
 
-function onImagePointerMove(event: PointerEvent) {
-  if (!isDragging.value || dragPointerId !== event.pointerId) return;
-  const bounded = clampPan(
-    panStartX + (event.clientX - dragStartX),
-    panStartY + (event.clientY - dragStartY),
-  );
-  panX.value = bounded.x;
-  panY.value = bounded.y;
+function onStagePointerMove(event: PointerEvent) {
+  gesture.onPointerMove(event);
 }
 
-function endImageDrag(event: PointerEvent) {
-  if (!isDragging.value || dragPointerId !== event.pointerId) return;
-  const target = event.currentTarget as HTMLElement | null;
-  if (
-    target &&
-    typeof target.releasePointerCapture === "function" &&
-    typeof target.hasPointerCapture === "function" &&
-    target.hasPointerCapture(event.pointerId)
-  ) {
-    try {
-      target.releasePointerCapture(event.pointerId);
-    } catch {
-      // Ignore release failures.
-    }
-  }
-  isDragging.value = false;
-  dragPointerId = null;
+function onStagePointerEnd(event: PointerEvent) {
+  gesture.onPointerEnd(event);
 }
 
 function emitActiveChangeIfNeeded(itemId: string) {
@@ -520,7 +569,7 @@ function scrollActiveThumbIntoView() {
     const el = thumbElements.get(item.id);
     if (el && typeof el.scrollIntoView === "function") {
       el.scrollIntoView({
-        behavior: "smooth",
+        behavior: prefersReducedMotion() ? "auto" : "smooth",
         inline: "center",
         block: "nearest",
       });
@@ -694,12 +743,33 @@ function bindKeyboard() {
   if (keyboardBound || typeof window === "undefined") return;
   keyboardBound = true;
   window.addEventListener("keydown", onKeydown);
+  window.addEventListener("resize", onWindowResize, { passive: true });
 }
 
 function unbindKeyboard() {
   if (!keyboardBound || typeof window === "undefined") return;
   keyboardBound = false;
   window.removeEventListener("keydown", onKeydown);
+  window.removeEventListener("resize", onWindowResize);
+}
+
+function bindOverlayBack() {
+  releaseOverlayBack?.();
+  releaseOverlayBack = registerColabOneOverlayBack(() => {
+    if (deleteConfirmOpen.value && !isActiveItemDeleting.value) {
+      deleteConfirmOpen.value = false;
+      return false;
+    }
+    if (isActiveItemDeleting.value) {
+      return false;
+    }
+    emit("close");
+  });
+}
+
+function unbindOverlayBack() {
+  releaseOverlayBack?.();
+  releaseOverlayBack = null;
 }
 
 function syncInitialSelection() {
@@ -722,6 +792,7 @@ watch(
     if (isOpen) {
       viewMode.value =
         safeItems.value.length > 1 ? props.initialMode || "stage" : "stage";
+      immersiveChromeHidden.value = false;
       naturalWidth.value = 0;
       naturalHeight.value = 0;
       stageImageLoaded.value = false;
@@ -733,6 +804,7 @@ watch(
         emitActiveChangeIfNeeded(activeItem.value.id);
       }
       bindKeyboard();
+      bindOverlayBack();
       requestActiveAndNeighborMedia();
       scrollActiveThumbIntoView();
       if (viewMode.value === "stage") {
@@ -740,10 +812,12 @@ watch(
       }
     } else {
       lastEmittedActiveId = "";
+      immersiveChromeHidden.value = false;
       stageImageError.value = false;
       pauseStageMedia();
       deleteConfirmOpen.value = false;
       unbindKeyboard();
+      unbindOverlayBack();
       resetZoom();
     }
   },
@@ -890,6 +964,7 @@ watch([canDeleteActiveItem, isActiveItemDeleting], ([canDel, deleting]) => {
 
 watch(viewMode, (mode) => {
   if (!props.open) return;
+  immersiveChromeHidden.value = false;
   if (mode === "grid") {
     pauseStageMedia();
     deleteConfirmOpen.value = false;
@@ -904,6 +979,9 @@ watch(viewMode, (mode) => {
 onBeforeUnmount(() => {
   pauseStageMedia();
   unbindKeyboard();
+  unbindOverlayBack();
+  syncModalMaskOpacity(null);
+  gesture.dispose();
   thumbElements.clear();
 });
 </script>
@@ -921,7 +999,22 @@ onBeforeUnmount(() => {
     wrap-class-name="co-gallery-modal-wrap"
     @cancel="!isActiveItemDeleting && emit('close')"
   >
-    <div class="co-gal-modal" data-testid="output-gallery-modal">
+    <div
+      ref="modalRootRef"
+      class="co-gal-modal"
+      :class="{
+        'is-mobile-immersive': immersiveChromeHidden && viewMode === 'stage',
+        'is-pull-dismissing': isPullDismissing,
+        'is-stage-mode': viewMode === 'stage',
+        'is-grid-mode': viewMode === 'grid',
+        'has-filmstrip': viewMode === 'stage' && safeItems.length > 1,
+        'is-download-protected': !allowDownload,
+      }"
+      :style="modalPullStyle"
+      :data-immersive="immersiveChromeHidden && viewMode === 'stage' ? 'true' : 'false'"
+      data-testid="output-gallery-modal"
+      @contextmenu="onProtectedContextMenu"
+    >
       <!-- Studio Header Toolbar -->
       <header class="co-gal-modal-header">
         <div class="co-gal-modal-title-group">
@@ -1144,8 +1237,20 @@ onBeforeUnmount(() => {
         v-if="viewMode === 'stage'"
         ref="stageRef"
         class="co-gal-stage"
+        :class="{
+          'is-interacting': gesture.isInteracting.value,
+          'is-pull-dismissing': isPullDismissing,
+          'is-download-protected': !allowDownload,
+        }"
+        :style="stagePullStyle"
         data-testid="output-gallery-stage"
         @wheel.prevent="onStageWheel"
+        @dblclick="onStageDblClick"
+        @pointerdown="onStagePointerDown"
+        @pointermove="onStagePointerMove"
+        @pointerup="onStagePointerEnd"
+        @pointercancel="onStagePointerEnd"
+        @lostpointercapture="onStagePointerEnd"
       >
         <button
           v-if="safeItems.length > 1"
@@ -1158,7 +1263,7 @@ onBeforeUnmount(() => {
           <PhCaretLeft :size="22" weight="bold" />
         </button>
 
-        <div class="co-gal-stage-viewport">
+        <div class="co-gal-stage-viewport" :style="stageViewportStyle">
           <template v-if="activeItem">
             <!-- Unavailable / Offline State -->
             <div
@@ -1215,12 +1320,6 @@ onBeforeUnmount(() => {
                 'is-dragging': isDragging,
                 'is-loading': !stageImageLoaded,
               }"
-              @dblclick="onImageDblClick"
-              @pointerdown="onImagePointerDown"
-              @pointermove="onImagePointerMove"
-              @pointerup="endImageDrag"
-              @pointercancel="endImageDrag"
-              @lostpointercapture="endImageDrag"
             >
               <div
                 v-if="!stageImageLoaded"
@@ -1283,6 +1382,19 @@ onBeforeUnmount(() => {
           @click="nextItem"
         >
           <PhCaretRight :size="22" weight="bold" />
+        </button>
+
+        <!-- Mobile Floating Zoom Reset Pill (appears when zoomed != 100%) -->
+        <button
+          v-if="showMobileZoomPill"
+          type="button"
+          class="co-gal-mobile-zoom-pill"
+          :aria-label="t('outputGallery.zoomReset')"
+          data-testid="output-gallery-mobile-zoom-pill"
+          @click.stop="resetZoom"
+        >
+          <span>{{ zoomPercentLabel }}</span>
+          <PhArrowsIn :size="13" aria-hidden="true" />
         </button>
 
         <div class="co-gal-keyboard-hint" aria-hidden="true">
@@ -1465,8 +1577,36 @@ onBeforeUnmount(() => {
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.36);
 }
 
+.co-gallery-modal-wrap .ant-modal-content:has(.co-gal-modal.is-pull-dismissing) {
+  background: transparent !important;
+  box-shadow: none !important;
+  border-color: transparent !important;
+}
+
 .co-gallery-modal-wrap .ant-modal-body {
   padding: 0 !important;
+}
+
+@media (max-width: 720px),
+  (hover: none) and (pointer: coarse) and (max-height: 540px) {
+  body .ant-modal-wrap.co-gallery-modal-wrap {
+    overflow: hidden;
+  }
+
+  body .ant-modal-wrap.co-gallery-modal-wrap .ant-modal {
+    width: 100vw !important;
+    max-width: 100vw !important;
+    margin: 0 !important;
+    top: 0 !important;
+    padding: 0 !important;
+  }
+
+  body .ant-modal-wrap.co-gallery-modal-wrap .ant-modal-content {
+    border-radius: 0 !important;
+    border: 0 !important;
+    box-shadow: none !important;
+    background: transparent !important;
+  }
 }
 </style>
 
@@ -1651,19 +1791,30 @@ onBeforeUnmount(() => {
 
 /* Stage Viewport */
 .co-gal-stage {
+  --co-gal-stage-bg: var(--co-subtle);
   position: relative;
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--co-subtle);
+  background: var(--co-gal-stage-bg);
   overflow: hidden;
   user-select: none;
+  touch-action: none;
 }
 
 :root[data-theme="dark"] .co-gal-stage {
-  background: #0c0e13;
+  --co-gal-stage-bg: #0c0e13;
+}
+
+.co-gal-modal.is-download-protected img,
+.co-gal-modal.is-download-protected video,
+.co-gal-modal.is-download-protected audio,
+.co-gal-stage.is-download-protected {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .co-gal-stage-viewport {
@@ -1675,6 +1826,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   overflow: hidden;
+  will-change: transform;
 }
 
 .co-gal-image-wrap {
@@ -1747,6 +1899,7 @@ onBeforeUnmount(() => {
   border-radius: 10px;
   background: #000000;
   box-shadow: 0 10px 32px rgba(0, 0, 0, 0.28);
+  touch-action: auto;
 }
 
 .co-gal-stage-audio {
@@ -1761,6 +1914,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: center;
   gap: 14px;
+  touch-action: auto;
 }
 
 .co-gal-audio-emblem {
@@ -1872,11 +2026,47 @@ onBeforeUnmount(() => {
   pointer-events: none;
 }
 
+.co-gal-mobile-zoom-pill {
+  display: none;
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 6;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in srgb, var(--co-border) 80%, transparent);
+  background: color-mix(in srgb, var(--co-surface) 88%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: var(--co-text);
+  font-family: var(--co-font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.22);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition:
+    bottom 0.2s cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 0.16s ease,
+    transform 0.12s ease;
+}
+
+.co-gal-mobile-zoom-pill:active {
+  transform: translateX(-50%) scale(0.95);
+}
+
 /* Grid Overview Mode */
 .co-gal-grid-overview {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   padding: 18px 20px 24px;
   background: var(--co-subtle);
   display: grid;
@@ -2116,17 +2306,74 @@ onBeforeUnmount(() => {
   box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.9);
 }
 
-@media (max-width: 720px) {
+.co-gal-modal.is-pull-dismissing .co-gal-modal-header,
+.co-gal-modal.is-pull-dismissing .co-gal-filmstrip {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.16s ease;
+}
+
+@media (max-width: 720px),
+  (hover: none) and (pointer: coarse) and (max-height: 540px) {
   .co-gal-modal {
-    height: 92vh;
-    height: 92dvh;
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
     min-height: 0;
   }
 
   .co-gal-modal-header {
     position: relative;
-    padding: 10px 12px;
+    padding: calc(10px + var(--co-safe-top, 0px))
+      calc(12px + var(--co-safe-right, 0px)) 10px
+      calc(12px + var(--co-safe-left, 0px));
     gap: 8px;
+    transition:
+      transform 0.22s cubic-bezier(0.16, 1, 0.3, 1),
+      opacity 0.2s ease;
+  }
+
+  .co-gal-modal.is-stage-mode .co-gal-modal-header {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 8;
+    background: color-mix(in srgb, var(--co-surface) 88%, transparent);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+  }
+
+  .co-gal-modal.is-stage-mode .co-gal-filmstrip {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    z-index: 8;
+    padding: 8px calc(12px + var(--co-safe-right, 0px))
+      calc(10px + var(--co-safe-bottom, 0px))
+      calc(12px + var(--co-safe-left, 0px));
+    background: color-mix(in srgb, var(--co-surface) 88%, transparent);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    transition:
+      transform 0.22s cubic-bezier(0.16, 1, 0.3, 1),
+      opacity 0.2s ease;
+  }
+
+  .co-gal-modal.is-mobile-immersive .co-gal-modal-header,
+  .co-gal-modal.is-pull-dismissing .co-gal-modal-header {
+    transform: translateY(-100%);
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .co-gal-modal.is-mobile-immersive .co-gal-filmstrip,
+  .co-gal-modal.is-pull-dismissing .co-gal-filmstrip {
+    transform: translateY(100%);
+    opacity: 0;
+    pointer-events: none;
   }
 
   .co-gal-modal-title-group {
@@ -2134,87 +2381,112 @@ onBeforeUnmount(() => {
     min-width: 0;
     min-height: 28px;
     justify-content: center;
-    padding-right: 36px;
+    padding-right: 40px;
   }
 
   .co-gal-close-btn {
     position: absolute;
-    top: 8px;
-    right: 8px;
+    top: calc(8px + var(--co-safe-top, 0px));
+    right: calc(8px + var(--co-safe-right, 0px));
+    width: 34px;
+    height: 34px;
     z-index: 2;
   }
 
   .co-gal-modal-controls {
     width: 100%;
     justify-content: space-between;
-    gap: 6px;
+    gap: 8px;
+  }
+
+  .co-gal-zoom-group,
+  .co-gal-nav-btn,
+  .co-gal-btn-label,
+  .co-gal-keyboard-hint {
+    display: none !important;
   }
 
   .co-gal-action-group {
     margin-left: auto;
+    gap: 8px;
   }
 
   .co-gal-action-group:not(:has(> :not(.co-gal-close-btn))) {
     display: contents;
   }
 
-  .co-gal-modal-controls:not(:has(> :not(.co-gal-action-group))):not(
-      :has(.co-gal-action-group > :not(.co-gal-close-btn))
-    ) {
+  .co-gal-modal-controls:not(
+      :has(> :not(.co-gal-action-group):not(.co-gal-zoom-group))
+    ):not(:has(.co-gal-action-group > :not(.co-gal-close-btn))) {
     display: contents;
   }
 
   .co-gal-action-group :deep(.ant-btn:not(.co-gal-close-btn)) {
-    width: 30px;
-    min-width: 30px;
+    width: 34px;
+    min-width: 34px;
+    height: 32px;
     padding-inline: 0 !important;
     gap: 0;
   }
 
-  .co-gal-btn-label,
-  .co-gal-keyboard-hint {
-    display: none;
+  .co-gal-stage-viewport {
+    padding: 0;
   }
 
-  .co-gal-stage-viewport {
-    padding: 12px 38px 16px;
+  .co-gal-stage-image {
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  .co-gal-stage-video {
+    border-radius: 0;
+    max-height: calc(100dvh - 156px);
   }
 
   .co-gal-stage-audio {
-    padding: 18px 12px;
+    margin-inline: 16px;
+    padding: 20px 14px;
     gap: 10px;
   }
 
-  .co-gal-nav-btn {
-    width: 30px;
-    height: 30px;
+  .co-gal-mobile-zoom-pill {
+    display: inline-flex;
+    bottom: calc(18px + var(--co-safe-bottom, 0px));
   }
 
-  .co-gal-nav-btn svg {
-    width: 18px;
-    height: 18px;
+  .co-gal-modal.has-filmstrip:not(.is-mobile-immersive):not(.is-pull-dismissing)
+    .co-gal-mobile-zoom-pill {
+    bottom: calc(86px + var(--co-safe-bottom, 0px));
   }
 
-  .co-gal-nav-btn.is-prev {
-    left: 4px;
+  .co-gal-modal.is-pull-dismissing .co-gal-mobile-zoom-pill {
+    opacity: 0;
+    pointer-events: none;
   }
 
-  .co-gal-nav-btn.is-next {
-    right: 4px;
+  .co-gal-thumb {
+    width: 52px;
+    height: 52px;
+    border-radius: 8px;
+  }
+
+  .co-gal-grid-overview {
+    padding: 12px 12px calc(24px + var(--co-safe-bottom, 0px));
+    gap: 10px;
   }
 }
 
-@media (max-width: 640px) {
+@media (max-width: 720px) {
   .co-gal-grid-overview {
-    padding: 12px;
-    gap: 10px;
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 420px) {
   .co-gal-modal-header {
-    padding: 8px 10px;
+    padding: calc(8px + var(--co-safe-top, 0px))
+      calc(10px + var(--co-safe-right, 0px)) 8px
+      calc(10px + var(--co-safe-left, 0px));
     gap: 6px;
   }
 
@@ -2230,38 +2502,30 @@ onBeforeUnmount(() => {
   }
 
   .co-gal-modal-controls {
-    gap: 4px;
+    gap: 6px;
   }
 
   .co-gal-mode-switch :deep(.ant-segmented-item-label) {
-    padding-inline: 6px;
-    font-size: 11.5px;
-  }
-
-  .co-gal-zoom-group {
-    gap: 0;
-    padding: 1px 2px;
-  }
-
-  .co-gal-tool-btn {
-    width: 22px;
-    height: 24px;
-  }
-
-  .co-gal-zoom-pct {
-    min-width: 36px;
-    height: 24px;
-    padding: 0 2px;
-    font-size: 11px;
+    padding-inline: 8px;
+    font-size: 12px;
   }
 
   .co-gal-action-group {
-    gap: 4px;
+    gap: 6px;
   }
 
   .co-gal-action-group :deep(.ant-btn:not(.co-gal-close-btn)) {
-    width: 28px;
-    min-width: 28px;
+    width: 32px;
+    min-width: 32px;
+    height: 30px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .co-gal-modal-header,
+  .co-gal-filmstrip,
+  .co-gal-mobile-zoom-pill {
+    transition: opacity 0.14s ease !important;
   }
 }
 </style>
