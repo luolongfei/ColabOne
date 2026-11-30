@@ -1,9 +1,15 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/draw"
+	_ "image/jpeg"
+	"image/png"
+	"math"
 	"strings"
 	"time"
 
@@ -14,9 +20,61 @@ import (
 type colabOneTryonPoseShot struct {
 	ID       string
 	Label    string
-	Kind     string // "text" | "preset" | "ref" | "pose3d"
+	Kind     string // "text" | "preset" | "reference" | "pose3d"
+	View     string // "auto" | "front" | "side" | "back" | "detail"
+	BodyType string // "female" | "male" | "child" | "toddler"
 	Prompt   string
 	RefImage *aiprovider.ColabOneReferenceImage
+}
+
+func isFashionCloseupShot(shot colabOneTryonPoseShot) bool {
+	if strings.EqualFold(strings.TrimSpace(shot.View), "detail") {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(shot.Prompt))
+	return strings.HasPrefix(low, "close-up ") || strings.HasPrefix(low, "medium close-up ")
+}
+
+func cropFashionUpperBodyHeroPNG(heroRef *aiprovider.ColabOneReferenceImage) *aiprovider.ColabOneReferenceImage {
+	if heroRef == nil || len(heroRef.Data) == 0 {
+		return nil
+	}
+	src, _, err := image.Decode(bytes.NewReader(heroRef.Data))
+	if err != nil {
+		return nil
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w < 128 || h < 128 {
+		return nil
+	}
+	cropH := int(math.Round(float64(h) * 0.62))
+	if cropH < 128 {
+		cropH = 128
+	}
+	if cropH > h {
+		cropH = h
+	}
+	cropW := int(math.Round(float64(cropH) * (float64(w) / float64(h))))
+	if cropW < 128 {
+		cropW = 128
+	}
+	if cropW > w {
+		cropW = w
+	}
+	left := (w - cropW) / 2
+	dst := image.NewRGBA(image.Rect(0, 0, cropW, cropH))
+	draw.Draw(dst, dst.Bounds(), src, image.Pt(b.Min.X+left, b.Min.Y), draw.Src)
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, dst); err != nil {
+		return nil
+	}
+	return &aiprovider.ColabOneReferenceImage{
+		Filename: "hero_upper_anchor.png",
+		MIME:     "image/png",
+		Data:     buf.Bytes(),
+		Role:     "hero",
+	}
 }
 
 func fashionTryonScenePrompt(scenePreset string) string {
@@ -46,6 +104,7 @@ func fashionTryonProviderLabel(providerID string) string {
 }
 
 type colabOneTryonStyleOptions struct {
+	ModelAudience   string
 	ScenePreset     string
 	GarmentNotes    string
 	KeepAccessories bool
@@ -53,6 +112,59 @@ type colabOneTryonStyleOptions struct {
 	ColorFidelity   string
 	CustomStyle     string
 	HasSceneRef     bool
+}
+
+func fashionTryonHandAgeGuidance(audience string, isPose3D bool, poseBodyType ...string) string {
+	aud := strings.ToLower(strings.TrimSpace(audience))
+	bt := ""
+	if len(poseBodyType) > 0 {
+		bt = strings.ToLower(strings.TrimSpace(poseBodyType[0]))
+	}
+	if aud == "" || aud == "auto" {
+		switch bt {
+		case "toddler":
+			aud = "kids_young"
+		case "child":
+			aud = "kids_older"
+		}
+	}
+	isPediatric := aud == "kids_toddler" || aud == "kids_young" || aud == "kids_older"
+	adultOnChildOverride := ""
+	if isPose3D && isPediatric && (bt == "female" || bt == "male") {
+		adultOnChildOverride = " CRITICAL HAND & BODY SCALE OVERRIDE: Although the 3D pose guide mannequin uses adult proportions, completely discard its adult palm width, long fingers, wide wrists, and limb scale; re-scale hands and fingers strictly to authentic petite child proportions."
+	}
+	switch aud {
+	case "kids_toddler":
+		base := "Render small, softly rounded toddler hands strictly proportional to a 1-3 year old child's tiny wrists and frame, with short chubby tapered fingers and smooth baby-soft skin free of bony knuckles, tendons, veins, or rough adult hand texture."
+		if isPose3D {
+			return base + " Discard any adult mannequin hand, wrist, or finger proportions and scale strictly to a toddler." + adultOnChildOverride
+		}
+		return base
+	case "kids_young":
+		base := "Render petite, softly rounded child hands strictly proportional to a 3-6 year old child's delicate wrists and stature, with short naturally tapered child fingers and smooth soft young skin free of prominent knuckles, veins, tendons, or mature adult texture."
+		if isPose3D {
+			return base + " Discard any adult mannequin hand, wrist, or finger proportions and scale strictly to a young child." + adultOnChildOverride
+		}
+		return base
+	case "kids_older":
+		base := "Render petite, youthful school-age child hands strictly proportional to a 7-12 year old child's slender wrists and stature, with short-to-medium child fingers and smooth young skin free of prominent adult veins or bony knuckles."
+		if isPose3D {
+			return base + " Discard any adult mannequin hand, wrist, or finger proportions and scale strictly to a child." + adultOnChildOverride
+		}
+		return base
+	case "kids_teen":
+		return "Render slender, youthful teenage hands proportional to a 13-17 year old's wrists and stature, with smooth youthful skin and five natural fingers."
+	case "adult_female":
+		return "Render graceful, slender adult female hands proportional to the model's wrists and stature, with smooth natural skin matching the face and five anatomically accurate fingers."
+	case "adult_male":
+		return "Render naturally proportioned adult male hands matching the model's wrists, frame, and facial skin tone, with five anatomically accurate fingers."
+	default:
+		base := "Render hands, palms, wrists, and five fingers strictly proportional to the model's exact biological age, stature, and facial skin smoothness: if the model is a child, render small softly rounded child hands with short fingers and smooth delicate skin, never oversized or rough adult hands."
+		if isPose3D {
+			return base + " Discard the 3D mannequin's own body build, palm width, and finger length proportions."
+		}
+		return base
+	}
 }
 
 func buildFashionTryonShotPrompt(
@@ -94,9 +206,12 @@ func buildFashionTryonShotPrompt(
 
 	if shot.RefImage != nil {
 		if strings.EqualFold(shot.Kind, "pose3d") {
-			b.WriteString("Match the EXACT body pose, limb angles, head tilt, torso twist, and camera framing shown in the 3D mannequin pose guide reference image, rendered as a real photographic human model (never draw any mannequin or skeleton). ")
+			b.WriteString("Match the EXACT body pose, limb angles, head tilt, torso twist, and camera framing shown in the 3D mannequin pose guide reference image, rendered as a real photographic human model while strictly discarding the mannequin's clay texture, joints, and its own body, wrist, palm, and finger proportions (never draw any mannequin or skeleton). ")
 		} else {
-			b.WriteString("Match the body posture, stance, hand placement, and framing of the pose reference photo while strictly keeping our model's face and target garment. ")
+			b.WriteString("Match the body posture, stance, hand placement, and framing of the pose reference photo while strictly keeping our model's face, age proportions, and target garment. ")
+		}
+		if hasHeroAnchor && isFashionCloseupShot(shot) {
+			b.WriteString("Strict camera framing override: keep the tighter close-up upper-body framing of the pose guide rather than widening back to a full-body shot. ")
 		}
 	}
 
@@ -120,7 +235,9 @@ func buildFashionTryonShotPrompt(
 		b.WriteString(note)
 		b.WriteString(". ")
 	}
-	b.WriteString("Photorealistic commercial studio photography, authentic skin texture, natural garment creases and folds, sharp focus, zero artifacts, zero watermarks, zero text.")
+	b.WriteString("Hand & skin age proportion lock: ")
+	b.WriteString(fashionTryonHandAgeGuidance(opts.ModelAudience, strings.EqualFold(shot.Kind, "pose3d"), shot.BodyType))
+	b.WriteString(" Photorealistic commercial studio photography, crisp garment fabric micro-texture, soft natural age-appropriate skin finish, natural garment creases and folds, sharp focus, zero artifacts, zero watermarks, zero text.")
 	return b.String()
 }
 
@@ -197,10 +314,12 @@ func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, paylo
 			return nil, fmt.Errorf("第 %d 个换装镜头格式不合法", i+1)
 		}
 		shot := colabOneTryonPoseShot{
-			ID:     asTrimmedString(sm["id"]),
-			Label:  asTrimmedString(sm["label"]),
-			Kind:   strings.ToLower(strings.TrimSpace(asString(sm["kind"]))),
-			Prompt: asTrimmedString(sm["prompt"]),
+			ID:       asTrimmedString(sm["id"]),
+			Label:    asTrimmedString(sm["label"]),
+			Kind:     strings.ToLower(strings.TrimSpace(asString(sm["kind"]))),
+			View:     strings.ToLower(strings.TrimSpace(asString(sm["view"]))),
+			BodyType: strings.ToLower(strings.TrimSpace(asString(sm["body_type"]))),
+			Prompt:   asTrimmedString(sm["prompt"]),
 		}
 		if shot.Label == "" {
 			shot.Label = fmt.Sprintf("镜头 %d", i+1)
@@ -273,6 +392,7 @@ func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, paylo
 	}
 
 	styleOpts := colabOneTryonStyleOptions{
+		ModelAudience:   asTrimmedString(payload["model_audience"]),
 		ScenePreset:     asTrimmedString(payload["scene_preset"]),
 		GarmentNotes:    asTrimmedString(payload["garment_notes"]),
 		KeepAccessories: asBool(payload["keep_accessories"]),
@@ -299,6 +419,8 @@ func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, paylo
 		startedAll := time.Now()
 		client := c.aiProviderClient()
 		var heroOutputRef *aiprovider.ColabOneReferenceImage
+		var heroUpperAnchorRef *aiprovider.ColabOneReferenceImage
+		heroUpperCropped := false
 		savedCount := 0
 
 		for idx, shot := range shots {
@@ -316,8 +438,18 @@ func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, paylo
 			modelCount, garmentCount := len(modelRefs), len(garmentRefs)
 			hasHero := idx > 0 && heroOutputRef != nil
 			if hasHero {
-				// Anchor subsequent poses to Hero Master and the primary model.
-				refs = append(refs, *heroOutputRef)
+				// Anchor subsequent poses to Hero Master (or upper-body crop on close-up pose guides) and primary model.
+				activeHero := heroOutputRef
+				if shot.RefImage != nil && isFashionCloseupShot(shot) {
+					if !heroUpperCropped {
+						heroUpperCropped = true
+						heroUpperAnchorRef = cropFashionUpperBodyHeroPNG(heroOutputRef)
+					}
+					if heroUpperAnchorRef != nil {
+						activeHero = heroUpperAnchorRef
+					}
+				}
+				refs = append(refs, *activeHero)
 				refs = append(refs, modelRefs[0])
 				modelCount = 1
 			} else {

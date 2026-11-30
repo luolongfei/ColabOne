@@ -20,6 +20,7 @@ import time
 import uuid
 import copy
 import weakref
+from collections import deque
 from contextlib import nullcontext
 from functools import wraps
 from http.cookiejar import DefaultCookiePolicy
@@ -704,6 +705,15 @@ class ColabOneRuntime:
         self._seq_counter = 0
         self._reconciled_tombstones: set[tuple[str, str, int]] = set()
         self._local_api_id_overrides: set[str] = set()
+        self._comfy_output_export_lock = threading.Lock()
+        self._auto_export_queue: deque[str] = deque()
+        self._auto_export_queued_ids: set[str] = set()
+        self._auto_export_active = False
+        self._auto_export_idle = threading.Event()
+        self._auto_export_idle.set()
+        self._auto_export_cancel = threading.Event()
+        self._auto_export_release_wait_seconds = 15.0
+        self._auto_export_backend_by_id: dict[str, tuple[str, str]] = {}
         self.drive_restored = False
         self._drive_restored_backend: tuple[str, str] | None = None
         self.service_revision = colabone_service_revision(
@@ -937,6 +947,10 @@ class ColabOneRuntime:
         except Exception:
             return False
 
+    def _has_active_auto_drive_exports(self) -> bool:
+        with self.lock:
+            return bool(self._auto_export_active or self._auto_export_queue)
+
     @synchronized
     def touch(self, hold_seconds=0):
         if self.quiescing:
@@ -952,6 +966,7 @@ class ColabOneRuntime:
         active = (
             self.busy(_use_cached_queue=_use_cached_queue)
             or self._live_has_active_clients()
+            or self._has_active_auto_drive_exports()
             or now < self.activity_until
         )
         elapsed = (
@@ -3159,8 +3174,9 @@ class ColabOneRuntime:
                     f"正在导出作品到 Google 云盘 ({idx}/{total_outputs}) · {fname}"
                 )
                 self._workflow_auto_release["updated_at"] = time.time()
+                self._discard_pending_auto_export_locked(oid)
             try:
-                res = self.export_comfy_output_to_drive(oid)
+                res = self.export_comfy_output_to_drive(oid, reuse_exported=True)
             except Exception as exc:
                 if self._is_batch_export_aborted(cancel_task):
                     return "cancelled"
@@ -3575,6 +3591,10 @@ class ColabOneRuntime:
                                 per_task_export_cancelled = True
                                 final_state = "cancelled"
                                 final_progress = None
+                        else:
+                            self._enqueue_auto_drive_exports(
+                                [str(o.get("id") or "") for o in newly_harvested]
+                            )
 
                 need_batch_finalize = False
                 effective_completed = batch_had_completed_host_task or (
@@ -5100,6 +5120,9 @@ class ColabOneRuntime:
             self.sync_lock.release()
 
     def _on_comfy_output_deleted(self, identity: str, ext: str) -> None:
+        with self.lock:
+            self._discard_pending_auto_export_locked(identity)
+            self._auto_export_backend_by_id.pop(identity, None)
         self._forget_reconciled_tombstone("comfy_output", identity)
         if not self.sync_lock.acquire(timeout=2.0):
             return
@@ -5756,6 +5779,7 @@ class ColabOneRuntime:
             self._drive_restored_backend = None
             with self.lock:
                 self._reconciled_tombstones.clear()
+                self._auto_export_backend_by_id.clear()
             invalidate_space = getattr(self.drive, "invalidate_space_cache", None)
             if callable(invalidate_space):
                 invalidate_space()
@@ -5796,17 +5820,297 @@ class ColabOneRuntime:
             ok = self._sync_to_drive()
             return {"ok": ok, **self.drive.status(len(self._dirty_seq))}
 
-    def export_comfy_output_to_drive(self, output_id: str) -> dict:
+    def _discard_pending_auto_export_locked(self, output_id: str) -> None:
+        if output_id not in self._auto_export_queued_ids:
+            return
+        self._auto_export_queued_ids.discard(output_id)
+        self._auto_export_queue = deque(
+            oid for oid in self._auto_export_queue if oid != output_id
+        )
+
+    def _is_guest_output(
+        self, output_id: str, *, check_active_task: bool = False
+    ) -> bool:
+        with self.comfy.store.lock:
+            item = self.comfy.store.outputs.get(output_id)
+            if not isinstance(item, dict):
+                return False
+            task_id = str(item.get("task_id") or "").strip()
+        with self.lock:
+            if task_id:
+                task = self.tasks.get(task_id)
+                if task is not None and (
+                    getattr(task, "skip_auto_release", False)
+                    or getattr(task, "guest_share", False)
+                ):
+                    return True
+            elif check_active_task:
+                active_tid = self._active_workflow_task_id
+                if active_tid:
+                    task = self.tasks.get(active_tid)
+                    if task is not None and (
+                        getattr(task, "skip_auto_release", False)
+                        or getattr(task, "guest_share", False)
+                    ):
+                        return True
+        return False
+
+    def _is_output_exported_on_current_drive(self, output_id: str) -> bool:
+        backend_id = self._current_drive_backend_identity()
+        with self.comfy.store.lock:
+            item = self.comfy.store.outputs.get(output_id)
+            if not isinstance(item, dict) or not item.get("drive_exported"):
+                return False
+            if not str(item.get("drive_path") or "").strip():
+                return False
+        with self.lock:
+            return self._auto_export_backend_by_id.get(output_id) == backend_id
+
+    def _on_comfy_output_saved(self, output_id: str) -> None:
+        self._mark_dirty("comfy_output:" + output_id)
+        self._enqueue_auto_drive_exports([output_id], check_active_task=True)
+
+    def _drive_ready_for_auto_export(self) -> bool:
+        if not self.drive.available():
+            return False
+        mode = str(getattr(self.drive, "mode", "disabled") or "disabled")
+        if mode == "disabled":
+            return False
+        if (
+            getattr(type(self.drive), "export_output_file", None)
+            is ColabOneDrive.export_output_file
+        ):
+            if mode == "colab_drivefs":
+                return bool(self.drive.is_colab_drivefs_mounted())
+            return bool(self.drive._has_rclone_config())
+        return True
+
+    def _enqueue_auto_drive_exports(
+        self, output_ids: list[str], *, check_active_task: bool = False
+    ) -> None:
+        clean_ids = [
+            oid
+            for oid in output_ids
+            if isinstance(oid, str) and re.fullmatch(r"[a-f0-9]{32}", oid)
+        ]
+        if not clean_ids:
+            return
+        if not self._drive_ready_for_auto_export():
+            return
+
+        eligible: list[str] = []
+        for oid in clean_ids:
+            if self._is_guest_output(oid, check_active_task=check_active_task):
+                continue
+            if self._is_output_exported_on_current_drive(oid):
+                continue
+            eligible.append(oid)
+        if not eligible:
+            return
+
+        start_worker = False
+        with self.lock:
+            if (
+                self.quiescing
+                or self.stopping.is_set()
+                or self._workflow_auto_release.get("enabled")
+            ):
+                return
+            for oid in eligible:
+                if oid not in self._auto_export_queued_ids:
+                    self._auto_export_queued_ids.add(oid)
+                    self._auto_export_queue.append(oid)
+            if self._auto_export_queue and not self._auto_export_active:
+                self._auto_export_cancel.clear()
+                self._auto_export_idle.clear()
+                self._auto_export_active = True
+                start_worker = True
+
+        if start_worker:
+            try:
+                threading.Thread(
+                    target=self._run_auto_drive_export_worker,
+                    daemon=True,
+                ).start()
+            except RuntimeError:
+                with self.lock:
+                    self._auto_export_active = False
+                    self._auto_export_idle.set()
+
+    def _drain_auto_drive_exports_for_release(self, *, auto: bool) -> None:
+        timeout = max(
+            0.0, float(getattr(self, "_auto_export_release_wait_seconds", 15.0))
+        )
+        if self._auto_export_idle.wait(timeout=timeout):
+            return
+        if not auto:
+            # Keep the worker and remaining queue intact so the user's pending
+            # uploads finish while Drive remains mounted; caller can retry or
+            # opt into force release.
+            raise RuntimeError("作品正在同步至 Google 云盘，请稍后重试或勾选强制释放")
+        self._auto_export_cancel.set()
+        with self.lock:
+            self._auto_export_queue.clear()
+            self._auto_export_queued_ids.clear()
+        self._auto_export_idle.wait(timeout=min(0.5, max(0.05, timeout)))
+
+    def _run_auto_drive_export_worker(self) -> None:
+        released = False
+        try:
+            while True:
+                with self.lock:
+                    if self._auto_export_cancel.is_set() or self.stopping.is_set():
+                        self._auto_export_queue.clear()
+                        self._auto_export_queued_ids.clear()
+                        self._auto_export_active = False
+                        self._auto_export_idle.set()
+                        released = True
+                        return
+                    if not self._auto_export_queue:
+                        self._auto_export_active = False
+                        self._auto_export_idle.set()
+                        released = True
+                        return
+                    oid = self._auto_export_queue.popleft()
+                    self._auto_export_queued_ids.discard(oid)
+                self._auto_export_single_output(oid)
+                with self.lock:
+                    if not self.quiescing and not self.stopping.is_set():
+                        self.last_active = max(self.last_active, time.time())
+        finally:
+            if not released:
+                with self.lock:
+                    self._auto_export_active = False
+                    self._auto_export_idle.set()
+
+    def _auto_export_single_output(self, output_id: str) -> None:
+        if self._auto_export_cancel.is_set() or self.stopping.is_set():
+            return
+        if self._is_guest_output(output_id):
+            return
+        if not self._drive_ready_for_auto_export():
+            return
+        try:
+            self._export_comfy_output_to_drive_core(
+                output_id, reuse_exported=True, auto_mode=True
+            )
+        except Exception:
+            pass
+
+    def _export_comfy_output_to_drive_core(
+        self,
+        output_id: str,
+        *,
+        reuse_exported: bool,
+        auto_mode: bool,
+    ) -> dict | None:
+        with self._comfy_output_export_lock:
+            if auto_mode:
+                if self._auto_export_cancel.is_set() or self.stopping.is_set():
+                    return None
+                if not self._drive_ready_for_auto_export():
+                    return None
+            elif not self.drive.available():
+                raise ValueError("当前实例尚未连接 Google 云盘，请先完成云盘授权与挂载")
+            current_mode = str(getattr(self.drive, "mode", "disabled") or "disabled")
+
+            with self.comfy.store.lock:
+                item = self.comfy.store.outputs.get(output_id)
+                if not isinstance(item, dict):
+                    if auto_mode:
+                        return None
+                    raise KeyError(output_id)
+                ext = item["extension"]
+                filename = item["filename"]
+                sha256 = item["sha256"]
+                size = int(item["size"])
+                task_id = str(item.get("task_id") or "").strip()
+                item_exported = bool(item.get("drive_exported"))
+                item_drive_path = str(item.get("drive_path") or "").strip()
+                item_drive_folder = str(item.get("drive_folder") or "").strip()
+                item_drive_file_id = str(item.get("drive_file_id") or "").strip()
+                item_drive_link = str(item.get("drive_web_view_link") or "").strip()
+                item_drive_mode = str(item.get("drive_mode") or "").strip()
+                src_path = self.comfy.store.outputs_dir / f"{output_id}.{ext}"
+                if src_path.is_symlink():
+                    if auto_mode:
+                        return None
+                    raise ValueError("作品不能是符号链接")
+                if not src_path.is_file():
+                    if auto_mode:
+                        return None
+                    raise KeyError(output_id)
+
+            backend_id = self._current_drive_backend_identity()
+            if reuse_exported and item_exported and item_drive_path:
+                with self.lock:
+                    exported_backend = self._auto_export_backend_by_id.get(output_id)
+                if exported_backend == backend_id:
+                    exported_name = item_drive_path.rsplit("/", 1)[-1].strip() or filename
+                    default_folder = f"{backend_id[1]}/outputs"
+                    cached_payload: dict = {
+                        "id": output_id,
+                        "ok": True,
+                        "already_exists": True,
+                        "filename": exported_name,
+                        "remote_folder": item_drive_folder or default_folder,
+                        "drive_path": item_drive_path,
+                        "size": size,
+                        "mode": item_drive_mode or current_mode,
+                    }
+                    if item_drive_file_id:
+                        cached_payload["drive_file_id"] = item_drive_file_id
+                    if item_drive_link:
+                        cached_payload["drive_web_view_link"] = item_drive_link
+                    if task_id:
+                        cached_payload["task_id"] = task_id
+                    return cached_payload
+
+            try:
+                result = self.drive.export_output_file(
+                    src_path,
+                    filename=filename,
+                    output_id=output_id,
+                    extension=ext,
+                    expected_sha256=sha256,
+                    expected_size=size,
+                )
+            except FileNotFoundError:
+                if auto_mode:
+                    return None
+                raise KeyError(output_id) from None
+
+            updated_rec = self.comfy.store.mark_output_drive_exported(
+                output_id,
+                drive_path=str(result.get("drive_path") or ""),
+                drive_folder=str(result.get("remote_folder") or ""),
+                drive_file_id=str(result.get("drive_file_id") or ""),
+                drive_web_view_link=str(result.get("drive_web_view_link") or ""),
+                drive_mode=str(result.get("mode") or current_mode),
+            )
+            if updated_rec is not None:
+                with self.lock:
+                    self._auto_export_backend_by_id[output_id] = backend_id
+                    if len(self._auto_export_backend_by_id) > 2000:
+                        oldest_key = next(iter(self._auto_export_backend_by_id))
+                        if oldest_key != output_id:
+                            self._auto_export_backend_by_id.pop(oldest_key, None)
+                self._mark_dirty("comfy_output:" + output_id)
+
+            payload = {"id": output_id, **result}
+            if task_id:
+                payload["task_id"] = task_id
+            return payload
+
+    def export_comfy_output_to_drive(
+        self, output_id: str, *, reuse_exported: bool = False
+    ) -> dict:
         if not isinstance(output_id, str) or not re.fullmatch(r"[a-f0-9]{32}", output_id):
             raise ValueError("产物编号不合法")
         self.touch(hold_seconds=210)
         with self.comfy.store.lock:
             item = self.comfy.store.outputs[output_id]
             ext = item["extension"]
-            filename = item["filename"]
-            sha256 = item["sha256"]
-            size = int(item["size"])
-            task_id = str(item.get("task_id") or "").strip()
             src_path = self.comfy.store.outputs_dir / f"{output_id}.{ext}"
             if src_path.is_symlink():
                 raise ValueError("作品不能是符号链接")
@@ -5819,22 +6123,11 @@ class ColabOneRuntime:
         if not self.drive.available():
             raise ValueError("当前实例尚未连接 Google 云盘，请先完成云盘授权与挂载")
 
-        try:
-            result = self.drive.export_output_file(
-                src_path,
-                filename=filename,
-                output_id=output_id,
-                extension=ext,
-                expected_sha256=sha256,
-                expected_size=size,
-            )
-        except FileNotFoundError:
-            raise KeyError(output_id) from None
+        payload = self._export_comfy_output_to_drive_core(
+            output_id, reuse_exported=reuse_exported, auto_mode=False
+        )
         self.touch()
-        payload = {"id": output_id, **result}
-        if task_id:
-            payload["task_id"] = task_id
-        return payload
+        return payload or {"id": output_id, "ok": False}
 
     def _restore_from_drive(self) -> bool:
         stage_dir = Path(tempfile.mkdtemp(prefix=".drive-pull-", dir=self.root))
@@ -6572,6 +6865,10 @@ class ColabOneRuntime:
                         step()
                     except Exception:
                         pass
+                try:
+                    self._drain_auto_drive_exports_for_release(auto=True)
+                except Exception:
+                    pass
                 with self.sync_lock:
                     try:
                         if self.drive.available():
@@ -6608,6 +6905,7 @@ class ColabOneRuntime:
                 _stop_live_serialized()
                 _stop_comfy_serialized()
                 self._stop_engine()
+                self._drain_auto_drive_exports_for_release(auto=False)
                 with self.sync_lock:
                     if self.drive.available():
                         if not self.drive_restored and not self._restore_from_drive():
@@ -6698,7 +6996,11 @@ class ColabOneRuntime:
                                 self._sync_to_drive()
                 except Exception:
                     pass
-                if self.busy() or self._live_has_active_clients():
+                if (
+                    self.busy()
+                    or self._live_has_active_clients()
+                    or self._has_active_auto_drive_exports()
+                ):
                     self.last_active = time.time()
                 if self.claim_auto_release():
                     if not self.release_prepared:

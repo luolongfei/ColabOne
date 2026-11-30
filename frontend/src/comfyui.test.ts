@@ -6093,17 +6093,18 @@ describe("unified digital human workflow helpers", () => {
 
       // Beginner-friendly basic vs advanced partitioning:
       // 14 multi-ref photo managed fields + 7 pose-studio managed fields (pose_shots + pose_ref_1..6)
-      // + shot_pack (managed by Pose Studio) + 2 standard basic dropdowns in primary;
+      // + 12 pose_3d slots + shot_pack (managed by Pose Studio) + 3 standard basic dropdowns in primary;
       // zero old scattered photo fields in advanced.
       const { primary, advanced } = partitionWorkflowFields(fashionWf!.fields);
       const standardPrimary = primary.filter(
         (f) => !COLABONE_FASHION_MANAGED_FIELD_KEYS.has(f.key),
       );
       expect(standardPrimary.map((f) => f.key)).toEqual([
+        "pipeline.model_audience",
         "pipeline.scene_preset",
         "pipeline.aspect_preset",
       ]);
-      expect(primary.length).toBe(36);
+      expect(primary.length).toBe(37);
       expect(COLABONE_FASHION_MANAGED_FIELD_KEYS.has("pipeline.pose_shots")).toBe(true);
       expect(COLABONE_FASHION_MANAGED_FIELD_KEYS.has("pipeline.shot_pack")).toBe(true);
       expect(COLABONE_FASHION_MANAGED_FIELD_KEYS.has("pipeline.custom_pose_prompts")).toBe(true);
@@ -6127,12 +6128,14 @@ describe("unified digital human workflow helpers", () => {
 
       // Defaults & required validation: satisfied by ANY occupied model slot + ANY occupied garment slot
       const defaults = defaultFieldValues(fashionWf!.fields, "zh-CN");
+      expect(defaults["pipeline.model_audience"]).toBe("auto");
       expect(defaults["pipeline.scene_preset"]).toBe("studio_light_gray");
       expect(defaults["pipeline.shot_pack"]).toBe("full_6");
       expect(defaults["pipeline.aspect_preset"]).toBe("3x4_2k");
       expect(defaults["pipeline.garment_cleanup"]).toBe("rmbg3");
       expect(defaults["pipeline.save_cleaned_garment"]).toBe(false);
       expect(defaults["pipeline.styling_match"]).toBe("auto_match");
+      expect(defaults["pipeline.hand_proportion_guard"]).toBe("auto");
       expect(defaults["pipeline.precision_mode"]).toBe("auto");
       expect(defaults["pipeline.anchor_hero_shot"]).toBe(true);
 

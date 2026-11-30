@@ -76,6 +76,7 @@ def test_catalog_contains_valid_non_commercial_fashion_tryon_template():
         COLABONE_FASHION_POSE_SHOTS_KEY,
         *COLABONE_FASHION_POSE_REF_SLOT_KEYS,
         *COLABONE_FASHION_POSE_3D_SLOT_KEYS,
+        "pipeline.model_audience",
         "pipeline.scene_preset",
         "pipeline.shot_pack",
         "pipeline.aspect_preset",
@@ -93,6 +94,9 @@ def test_catalog_contains_valid_non_commercial_fashion_tryon_template():
     assert by_key["pipeline.pose_ref_6"].required is False
     assert by_key["pipeline.pose_3d_1"].required is False
     assert by_key["pipeline.pose_3d_12"].required is False
+    assert by_key["pipeline.model_audience"].default == "auto"
+    assert by_key["pipeline.hand_proportion_guard"].default == "auto"
+    assert by_key["pipeline.hand_proportion_guard"].group == "advanced"
     assert by_key["pipeline.scene_preset"].default == "studio_light_gray"
     assert by_key["pipeline.shot_pack"].default == "full_6"
     assert by_key["pipeline.aspect_preset"].default == "3x4_2k"
@@ -2057,3 +2061,1048 @@ def test_pose_transfer_prompt_hygiene_view_routing_and_hero_anchor_policy(tmp_pa
     # Verify <Picture 1..4> appear in strictly ascending order matching <Subject 1..4>
     assert shot3_prompt.index("<Picture 1>") < shot3_prompt.index("<Picture 2>") < shot3_prompt.index("<Picture 3>") < shot3_prompt.index("<Picture 4>")
 
+
+def test_pediatric_hand_age_prompts_mannequin_override_and_rmbg_hardening():
+    from server.fashion_tryon import (
+        COLABONE_FASHION_MODEL_AUDIENCES,
+        COLABONE_RMBG3_GARMENT_MATTE_INSTRUCTION,
+        build_colabone_fashion_hand_age_guidance,
+    )
+
+    # All 7 canonical audiences produce distinct age-matched guidance
+    seen_guides = set()
+    for aud in COLABONE_FASHION_MODEL_AUDIENCES:
+        g = build_colabone_fashion_hand_age_guidance(aud)
+        assert g and g not in seen_guides
+        seen_guides.add(g)
+
+    # RMBG 3.0 matte instruction explicitly strips wooden mannequin limbs behind sheer tulle & fingers on hangers
+    assert "wooden articulated mannequin neck, arms, wrists, and hands" in COLABONE_RMBG3_GARMENT_MATTE_INSTRUCTION
+    assert "visible behind sheer tulle" in COLABONE_RMBG3_GARMENT_MATTE_INSTRUCTION
+    assert "fingers holding hangers" in COLABONE_RMBG3_GARMENT_MATTE_INSTRUCTION
+
+    # Standard preset shot decouples fabric micro-texture from soft child skin
+    std_prompt = build_minimax_h3_tryon_prompt_text(
+        shot={"id": "pose_1", "view": "front", "prompt": "Full-body front standing pose."},
+        ref_roles=[(1, "model", "front"), (2, "garment_front", "front")],
+        scene_preset="studio_light_gray",
+        model_audience="kids_young",
+    )
+    assert "HAND & SKIN AGE PROPORTION LOCK" in std_prompt
+    assert "petite, softly rounded child hands" in std_prompt
+    assert "crisp micro-texture on fabrics, soft natural age-appropriate skin finish" in std_prompt
+    assert "sharp micro-texture on fabrics and skin" not in std_prompt
+
+    # Adult mannequin used on pediatric audience triggers explicit CRITICAL HAND & BODY SCALE OVERRIDE
+    p3d_shots = plan_colabone_fashion_shots(
+        {
+            COLABONE_FASHION_POSE_SHOTS_KEY: json.dumps(
+                [
+                    {
+                        "kind": "pose3d",
+                        "slot_key": "pipeline.pose_3d_1",
+                        "view": "detail",
+                        "body_type": "female",
+                        "pose_summary": "Medium close-up upper-body eye-level view, left hand resting near chin.",
+                    }
+                ]
+            )
+        }
+    )
+    assert p3d_shots[0]["pose_body_type"] == "female"
+    p3d_prompt = build_minimax_h3_tryon_prompt_text(
+        shot=p3d_shots[0],
+        ref_roles=[
+            (1, "pose_3d", "detail"),
+            (2, "model", "front"),
+            (3, "garment_front", "front"),
+            (4, "hero", "front"),
+        ],
+        scene_preset="studio_light_gray",
+        model_audience="kids_young",
+    )
+    assert "strictly discarding" in p3d_prompt
+    assert "palm size, wrist thickness, and finger length proportions" in p3d_prompt
+    assert "CRITICAL HAND & BODY SCALE OVERRIDE" in p3d_prompt
+    assert "Strict camera framing override" in p3d_prompt
+
+
+def test_closeup_pose3d_uses_upper_body_hero_anchor_crop(tmp_path):
+    raw_catalog = json.loads((ROOT / "catalog" / "comfyui.json").read_text(encoding="utf-8"))
+    wf = next(t for t in raw_catalog["templates"] if t["id"] == "fashion-tryon-h3")
+    model_path = tmp_path / "model.png"
+    garment_path = tmp_path / "garment.png"
+    pose3d_path = tmp_path / "chin_closeup.png"
+    model_path.write_bytes(_make_png(384, 512, (215, 195, 185)))
+    garment_path.write_bytes(_make_png(384, 512, (120, 175, 225)))
+    pose3d_path.write_bytes(_make_png(384, 512, (180, 180, 180)))
+
+    captured_graphs = []
+    uploaded_names = []
+
+    class _MockComfy:
+        def __init__(self):
+            self.runtime = SimpleNamespace(gpu_info=lambda: {"total_mib": 81920})
+            self.packs = SimpleNamespace(
+                check_preflight=lambda _wf: None,
+                ensure_pack=lambda _t, _w, **_kw: False,
+                needs_pip_restart=lambda: False,
+                active_pack_signature="sig",
+            )
+            self.lock = None
+            self._loaded_pack_signature = "sig"
+            self.io_in_dir = tmp_path / "io_in"
+            self.io_out_dir = tmp_path / "io_out"
+            self.io_in_dir.mkdir(exist_ok=True)
+            self.io_out_dir.mkdir(exist_ok=True)
+            self.store = SimpleNamespace(
+                save_output_file=lambda **kw: {
+                    "id": f"out_{len(captured_graphs)}",
+                    "filename": kw["filename"],
+                    "path": str(kw["src_path"]),
+                }
+            )
+
+        def is_running(self):
+            return True
+
+        def free_memory(self, **_kw):
+            return None
+
+        def mark_native_pack_ready(self, _wf_id):
+            return None
+
+        def _upload_input_file(self, filename, src_path):
+            uploaded_names.append(filename)
+            dest = self.io_in_dir / filename
+            dest.write_bytes(Path(src_path).read_bytes())
+            return filename
+
+        def _execute_single_prompt(self, _task, _wf, graph, **kw):
+            captured_graphs.append(graph)
+            out_path = Path(kw["output_dir"]) / f"gen_{len(captured_graphs)}.png"
+            out_path.write_bytes(_make_png(384, 512, (150, 170, 210)))
+            return [{"path": str(out_path), "filename": out_path.name, "prompt_id": f"p_{len(captured_graphs)}"}]
+
+    comfy = _MockComfy()
+    runner = ColabOneFashionTryOnRunner(comfy)
+    task = SimpleNamespace(
+        id="t_upper_crop",
+        check=lambda: None,
+        note=lambda *_a, **_kw: None,
+        outputs=[],
+        progress=0,
+        lock=None,
+    )
+    req = WorkflowRunRequest(
+        workflow_id=wf["id"],
+        overrides={
+            "pipeline.garment_cleanup": "off",
+            "pipeline.model_audience": "kids_young",
+            "pipeline.hand_proportion_guard": "off",
+            COLABONE_FASHION_POSE_SHOTS_KEY: json.dumps(
+                [
+                    {"kind": "preset", "preset_id": "pose_1"},
+                    {
+                        "kind": "pose3d",
+                        "slot_key": "pipeline.pose_3d_1",
+                        "view": "detail",
+                        "body_type": "toddler",
+                        "pose_summary": "Medium close-up upper-body eye-level view, left hand touching chin.",
+                    },
+                ]
+            ),
+        },
+    )
+    runner.run(
+        task,
+        wf,
+        req,
+        [
+            ("1.image", "model.png", model_path),
+            ("2.image", "garment.png", garment_path),
+            ("pipeline.pose_3d_1", "chin_closeup.png", pose3d_path),
+        ],
+    )
+    assert len(captured_graphs) == 2
+    assert "colabone_hero_master.png" in uploaded_names
+    assert "colabone_hero_upper_anchor.png" in uploaded_names
+    # Shot 2 (close-up pose3d) receives the upper-body crop instead of full-body hero master
+    shot2_images = [
+        captured_graphs[1][str(nid)]["inputs"]["image"]
+        for nid in (10, 11, 12, 13)
+        if str(nid) in captured_graphs[1]
+    ]
+    assert "colabone_hero_upper_anchor.png" in shot2_images
+    assert "colabone_hero_master.png" not in shot2_images
+
+
+def test_hand_proportion_guard_audit_stitch_face_lock_and_rollback(tmp_path):
+    from PIL import Image
+    from server.fashion_hand_guard import (
+        ColabOneFaceDetection,
+        ColabOneFashionHandGuard,
+        ColabOneFashionHandInspector,
+        build_colabone_hand_detection_from_landmarks,
+        compute_colabone_hand_refine_crop_box,
+        evaluate_colabone_hand_proportions,
+        stitch_colabone_refined_hand_patch,
+    )
+    from server.runtime import ColabOneCancelledError
+
+    def _make_hand_landmarks(cx: float, cy: float, palm_len: float, finger_len: float):
+        # Minimal valid 21-point hand skeleton with wrist=0, middle_mcp=9, middle_pip=10, dip=11, tip=12
+        pts = [(cx, cy)] * 21
+        pts[0] = (cx, cy + palm_len)  # wrist
+        pts[9] = (cx, cy)  # middle_mcp
+        pts[10] = (cx, cy - finger_len * 0.45)
+        pts[11] = (cx, cy - finger_len * 0.78)
+        pts[12] = (cx, cy - finger_len)
+        pts[4] = (cx - palm_len * 0.55, cy + palm_len * 0.15)
+        pts[8] = (cx - palm_len * 0.25, cy - finger_len * 0.90)
+        pts[16] = (cx + palm_len * 0.25, cy - finger_len * 0.88)
+        pts[20] = (cx + palm_len * 0.48, cy - finger_len * 0.65)
+        return pts
+
+    face = ColabOneFaceDetection(bbox=(420.0, 100.0, 580.0, 280.0))  # 160x180 child face
+    adult_like_hand = build_colabone_hand_detection_from_landmarks(
+        _make_hand_landmarks(520.0, 520.0, palm_len=95.0, finger_len=98.0),
+        handedness="right",
+    )
+    petite_child_hand = build_colabone_hand_detection_from_landmarks(
+        _make_hand_landmarks(520.0, 520.0, palm_len=58.0, finger_len=44.0),
+        handedness="right",
+    )
+
+    bad_audit = evaluate_colabone_hand_proportions(
+        face,
+        [adult_like_hand],
+        image_size=(1000, 1300),
+        model_audience="kids_young",
+        guard_mode="auto",
+        detector_backend="test",
+    )
+    assert len(bad_audit.flagged) == 1
+    assert bad_audit.max_severity > 0.3
+    assert any("oversized_hand_vs_face" in r for r in bad_audit.flagged[0].reasons)
+    assert any("elongated_fingers" in r for r in bad_audit.flagged[0].reasons)
+
+    good_audit = evaluate_colabone_hand_proportions(
+        face,
+        [petite_child_hand],
+        image_size=(1000, 1300),
+        model_audience="kids_young",
+        guard_mode="auto",
+        detector_backend="test",
+    )
+    assert len(good_audit.flagged) == 0
+
+    # BlazeFace calibration + rotation-invariance check:
+    # A normal 4-year-old child hand (~0.80x BlazeFace box height, finger/palm ~0.76) rotated 45 deg
+    # must have identical anatomical_area to the upright hand and ZERO false positives.
+    import math
+
+    upright_normal_pts = _make_hand_landmarks(520.0, 520.0, palm_len=82.0, finger_len=62.0)
+    cos45 = math.cos(math.radians(45.0))
+    sin45 = math.sin(math.radians(45.0))
+    rotated_normal_pts = [
+        (
+            520.0 + (x - 520.0) * cos45 - (y - 520.0) * sin45,
+            520.0 + (x - 520.0) * sin45 + (y - 520.0) * cos45,
+        )
+        for x, y in upright_normal_pts
+    ]
+    upright_normal_hand = build_colabone_hand_detection_from_landmarks(upright_normal_pts)
+    rotated_normal_hand = build_colabone_hand_detection_from_landmarks(rotated_normal_pts)
+    assert upright_normal_hand.anatomical_area > 0.0
+    assert abs(upright_normal_hand.anatomical_area - rotated_normal_hand.anatomical_area) < 1e-4
+    assert abs(upright_normal_hand.hand_len - rotated_normal_hand.hand_len) < 1e-4
+    # Axis-aligned padded bbox area varies with rotation and inflates >2x over true hand polygon,
+    # whereas anatomical_area and hand_len remain strictly rotation-invariant.
+    assert abs(rotated_normal_hand.area - upright_normal_hand.area) > 100.0
+    assert upright_normal_hand.area > upright_normal_hand.anatomical_area * 2.0
+    tilted_audit = evaluate_colabone_hand_proportions(
+        face,
+        [upright_normal_hand, rotated_normal_hand],
+        image_size=(1000, 1300),
+        model_audience="kids_young",
+        guard_mode="auto",
+        detector_backend="test",
+    )
+    assert len(tilted_audit.flagged) == 0
+
+    # Foreshortened palm check: when a normal child hand angles its palm away from the camera
+    # (palm_len foreshortens to 45 px while knuckle-line palm_width stays 72 px and fingers stay 58 px),
+    # palm_width stabilizes finger_to_palm so perspective foreshortening never causes false positives.
+    foreshortened_pts = _make_hand_landmarks(520.0, 520.0, palm_len=45.0, finger_len=58.0)
+    foreshortened_pts[5] = (520.0 - 36.0, 520.0)
+    foreshortened_pts[17] = (520.0 + 36.0, 520.0)
+    foreshortened_hand = build_colabone_hand_detection_from_landmarks(foreshortened_pts)
+    assert foreshortened_hand.palm_width == pytest.approx(72.0)
+    foreshortened_audit = evaluate_colabone_hand_proportions(
+        None,
+        [foreshortened_hand],
+        image_size=(1000, 1300),
+        model_audience="kids_young",
+        guard_mode="auto",
+        detector_backend="test",
+    )
+    assert len(foreshortened_audit.flagged) == 0
+
+    # Corrupt NaN landmarks and degenerate crop boxes must fail safely without exceptions.
+    nan_hand = build_colabone_hand_detection_from_landmarks([(float("nan"), 10.0)] * 21)
+    assert nan_hand.area == 0.0
+    safe_base = Image.new("RGB", (100, 100), (10, 20, 30))
+    safe_stitched = stitch_colabone_refined_hand_patch(
+        safe_base, safe_base, (50, 50, 50, 50), (40.0, 40.0, 60.0, 60.0)
+    )
+    assert safe_stitched.getpixel((50, 50)) == (10, 20, 30)
+
+    # Stitch test: face pixels remain 100% untouched even when hand is right below chin,
+    # outer perimeter stays original, and hand center picks up refined pixels.
+    base_img = Image.new("RGB", (600, 800), (80, 120, 180))
+    # Paint distinctive face area (220..380, 100..260) bright magenta
+    for y in range(100, 260):
+        for x in range(220, 380):
+            base_img.putpixel((x, y), (240, 20, 200))
+    near_chin_hand_bbox = (260.0, 262.0, 340.0, 352.0)
+    near_face_bbox = (220.0, 100.0, 380.0, 260.0)
+    crop_box = compute_colabone_hand_refine_crop_box(base_img.size, near_chin_hand_bbox)
+    refined_patch = Image.new("RGB", (512, 512), (220, 185, 165))
+    stitched = stitch_colabone_refined_hand_patch(
+        base_img,
+        refined_patch,
+        crop_box,
+        near_chin_hand_bbox,
+        face_bbox=near_face_bbox,
+    )
+    # Center of face must remain byte-for-byte identical
+    assert stitched.getpixel((300, 180)) == (240, 20, 200)
+    assert stitched.getpixel((250, 150)) == (240, 20, 200)
+    # Corner of crop perimeter must remain byte-for-byte identical (zero rectangular seam)
+    assert stitched.getpixel((crop_box[0], crop_box[1])) == base_img.getpixel((crop_box[0], crop_box[1]))
+    # Center of hand must be modified toward refined patch
+    assert stitched.getpixel((300, 307)) != base_img.getpixel((300, 307))
+
+    # End-to-end guard test 1: improves -> accepts stitched result
+    shot_path = tmp_path / "shot.png"
+    shot_path.write_bytes(_make_png(1000, 1300, (120, 140, 180)))
+
+    class _FakeComfy:
+        def __init__(self, work_root: Path):
+            self.io_in_dir = work_root / "in"
+            self.io_out_dir = work_root / "out"
+            self.io_in_dir.mkdir(exist_ok=True)
+            self.io_out_dir.mkdir(exist_ok=True)
+            self.calls = 0
+
+        def _upload_input_file(self, filename, src_path):
+            dest = self.io_in_dir / filename
+            dest.write_bytes(Path(src_path).read_bytes())
+            return filename
+
+        def _execute_single_prompt(self, _task, _wf, _graph, **kw):
+            self.calls += 1
+            out = Path(kw["output_dir"]) / f"refined_patch_{self.calls}.png"
+            out.write_bytes(_make_png(1024, 1024, (190, 160, 145)))
+            return [{"path": str(out), "filename": out.name}]
+
+    def _detector_improves(path: Path):
+        if "stitched" in path.name:
+            return face, [petite_child_hand], "mock"
+        return face, [adult_like_hand], "mock"
+
+    fake_comfy = _FakeComfy(tmp_path)
+    guard_ok = ColabOneFashionHandGuard(
+        fake_comfy,
+        inspector=ColabOneFashionHandInspector(allow_download=False, detector_fn=_detector_improves),
+    )
+    notes = []
+    task_ok = SimpleNamespace(check=lambda: None, note=lambda m, *_a: notes.append(m))
+    outcome_ok = guard_ok.maybe_refine_shot(
+        task=task_ok,
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "shot_7", "view": "detail", "label": "托腮特写"},
+        image_path=shot_path,
+        work_dir=tmp_path,
+        filenames={"minimax_dit": "d", "minimax_clip": "c", "minimax_vae": "v"},
+        model_audience="kids_young",
+        guard_mode="auto",
+        primary_model_comfy_name="model.png",
+    )
+    assert outcome_ok.refined_count == 1
+    assert outcome_ok.rolled_back_count == 0
+    assert outcome_ok.image_path != shot_path
+    assert outcome_ok.final_flagged == 0
+    assert fake_comfy.calls == 1
+    # Temp uploaded crop must be cleaned from io_in_dir
+    assert list(fake_comfy.io_in_dir.iterdir()) == []
+
+    # End-to-end guard test 2: refinement does NOT improve -> rolls back automatically to original!
+    def _detector_no_improve(_path: Path):
+        return face, [adult_like_hand], "mock"
+
+    guard_rb = ColabOneFashionHandGuard(
+        fake_comfy,
+        inspector=ColabOneFashionHandInspector(allow_download=False, detector_fn=_detector_no_improve),
+    )
+    outcome_rb = guard_rb.maybe_refine_shot(
+        task=task_ok,
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "shot_8", "view": "front", "label": "正面"},
+        image_path=shot_path,
+        work_dir=tmp_path,
+        filenames={"minimax_dit": "d", "minimax_clip": "c", "minimax_vae": "v"},
+        model_audience="kids_young",
+        guard_mode="auto",
+    )
+    assert outcome_rb.refined_count == 0
+    assert outcome_rb.rolled_back_count == 1
+    assert outcome_rb.image_path == shot_path
+
+    # End-to-end guard test 2b: accidental hand erasure (0 hands detected after edit) must ALSO roll back!
+    def _detector_erases_hand(path: Path):
+        if "stitched" in path.name:
+            return face, [], "mock"
+        return face, [adult_like_hand], "mock"
+
+    guard_erase = ColabOneFashionHandGuard(
+        fake_comfy,
+        inspector=ColabOneFashionHandInspector(allow_download=False, detector_fn=_detector_erases_hand),
+    )
+    outcome_erase = guard_erase.maybe_refine_shot(
+        task=task_ok,
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "shot_8b", "view": "front", "label": "正面"},
+        image_path=shot_path,
+        work_dir=tmp_path,
+        filenames={"minimax_dit": "d", "minimax_clip": "c", "minimax_vae": "v"},
+        model_audience="kids_young",
+        guard_mode="auto",
+    )
+    assert outcome_erase.refined_count == 0
+    assert outcome_erase.rolled_back_count == 1
+    assert outcome_erase.image_path == shot_path
+
+    # End-to-end guard test 2c (Colleague Finding #1): Two nearby hands where refinement erases
+    # target hand A while untouched healthy hand B stays inside the old search radius -> MUST roll back
+    # (1-to-1 hand correspondence forbids borrowing bystander hand B's 0.0 severity!).
+    nearby_healthy_left = build_colabone_hand_detection_from_landmarks(
+        _make_hand_landmarks(575.0, 520.0, palm_len=56.0, finger_len=42.0),
+        handedness="left",
+    )
+
+    def _detector_erases_target_keeps_nearby_bystander(path: Path):
+        if "stitched" in path.name:
+            return face, [nearby_healthy_left], "mock"
+        return face, [adult_like_hand, nearby_healthy_left], "mock"
+
+    guard_bystander = ColabOneFashionHandGuard(
+        fake_comfy,
+        inspector=ColabOneFashionHandInspector(
+            allow_download=False,
+            detector_fn=_detector_erases_target_keeps_nearby_bystander,
+        ),
+    )
+    outcome_bystander = guard_bystander.maybe_refine_shot(
+        task=task_ok,
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "shot_8c", "view": "front", "label": "近邻双手防抹手"},
+        image_path=shot_path,
+        work_dir=tmp_path,
+        filenames={"minimax_dit": "d", "minimax_clip": "c", "minimax_vae": "v"},
+        model_audience="kids_young",
+        guard_mode="auto",
+    )
+    assert outcome_bystander.refined_count == 0
+    assert outcome_bystander.rolled_back_count == 1
+    assert outcome_bystander.image_path == shot_path
+
+    # End-to-end guard test 2d (Colleague Finding #1b): Refinement fixes target hand A but degrades
+    # bystander hand B into an oversized adult hand -> MUST roll back!
+    degraded_bystander_left = build_colabone_hand_detection_from_landmarks(
+        _make_hand_landmarks(575.0, 520.0, palm_len=96.0, finger_len=96.0),
+        handedness="left",
+    )
+
+    def _detector_degrades_bystander(path: Path):
+        if "stitched" in path.name:
+            return face, [petite_child_hand, degraded_bystander_left], "mock"
+        return face, [adult_like_hand, nearby_healthy_left], "mock"
+
+    guard_degrade = ColabOneFashionHandGuard(
+        fake_comfy,
+        inspector=ColabOneFashionHandInspector(
+            allow_download=False, detector_fn=_detector_degrades_bystander
+        ),
+    )
+    outcome_degrade = guard_degrade.maybe_refine_shot(
+        task=task_ok,
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "shot_8d", "view": "front", "label": "旁手防劣化"},
+        image_path=shot_path,
+        work_dir=tmp_path,
+        filenames={"minimax_dit": "d", "minimax_clip": "c", "minimax_vae": "v"},
+        model_audience="kids_young",
+        guard_mode="auto",
+    )
+    assert outcome_degrade.refined_count == 0
+    assert outcome_degrade.rolled_back_count == 1
+    assert outcome_degrade.image_path == shot_path
+
+    # End-to-end guard test 2e (Colleague Finding #2): Hand flagged ONLY for oversized_hand_vs_face
+    # (normal finger/palm ratio ~0.75); post-refinement re-audit misses face (after_face=None) while
+    # hand stays oversized -> MUST reuse locked reference face box and roll back instead of scoring 0.0!
+    oversized_only_hand = build_colabone_hand_detection_from_landmarks(
+        _make_hand_landmarks(520.0, 520.0, palm_len=120.0, finger_len=90.0),
+        handedness="right",
+    )
+
+    def _detector_misses_face_after_edit(path: Path):
+        if "stitched" in path.name:
+            return None, [oversized_only_hand], "mock"
+        return face, [oversized_only_hand], "mock"
+
+    guard_face_miss = ColabOneFashionHandGuard(
+        fake_comfy,
+        inspector=ColabOneFashionHandInspector(
+            allow_download=False, detector_fn=_detector_misses_face_after_edit
+        ),
+    )
+    outcome_face_miss = guard_face_miss.maybe_refine_shot(
+        task=task_ok,
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "shot_8e", "view": "front", "label": "人脸漏检防误判"},
+        image_path=shot_path,
+        work_dir=tmp_path,
+        filenames={"minimax_dit": "d", "minimax_clip": "c", "minimax_vae": "v"},
+        model_audience="kids_young",
+        guard_mode="auto",
+    )
+    assert outcome_face_miss.refined_count == 0
+    assert outcome_face_miss.rolled_back_count == 1
+    assert outcome_face_miss.image_path == shot_path
+
+    # End-to-end guard test 2e-2 (Colleague Round-2 Finding #3): Slight BlazeFace box enlargement
+    # (+12% height, inside old 0.80-1.25 band) with UNCHANGED hand size must NOT fake improvement;
+    # unified reference face denominator keeps before/after strictly comparable and rolls back!
+    small_face = ColabOneFaceDetection(bbox=(450.0, 100.0, 550.0, 200.0))  # 100x100
+    jittered_larger_face = ColabOneFaceDetection(bbox=(444.0, 94.0, 556.0, 206.0))  # 112x112
+    borderline_oversized_hand = build_colabone_hand_detection_from_landmarks(
+        _make_hand_landmarks(520.0, 520.0, palm_len=58.0, finger_len=44.0),  # hand_len=102 -> 1.02 > 0.94
+        handedness="right",
+    )
+
+    def _detector_face_jitter_no_hand_change(path: Path):
+        if "stitched" in path.name:
+            return jittered_larger_face, [borderline_oversized_hand], "mock"
+        return small_face, [borderline_oversized_hand], "mock"
+
+    guard_face_jitter = ColabOneFashionHandGuard(
+        fake_comfy,
+        inspector=ColabOneFashionHandInspector(
+            allow_download=False, detector_fn=_detector_face_jitter_no_hand_change
+        ),
+    )
+    outcome_face_jitter = guard_face_jitter.maybe_refine_shot(
+        task=task_ok,
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "shot_8e2", "view": "front", "label": "人脸框抖动防虚假改善"},
+        image_path=shot_path,
+        work_dir=tmp_path,
+        filenames={"minimax_dit": "d", "minimax_clip": "c", "minimax_vae": "v"},
+        model_audience="kids_young",
+        guard_mode="auto",
+    )
+    assert outcome_face_jitter.refined_count == 0
+    assert outcome_face_jitter.rolled_back_count == 1
+    assert outcome_face_jitter.image_path == shot_path
+
+    # End-to-end guard test 2e-3 (Colleague Round-2 Finding #2): Refinement fixes target hand and keeps
+    # bystander hand intact, BUT hallucinates an extra 3rd hand inside the edited crop -> MUST roll back!
+    hallucinated_third_hand = build_colabone_hand_detection_from_landmarks(
+        _make_hand_landmarks(470.0, 540.0, palm_len=48.0, finger_len=36.0),
+        handedness="right",
+    )
+
+    def _detector_hallucinates_extra_hand(path: Path):
+        if "stitched" in path.name:
+            return face, [petite_child_hand, nearby_healthy_left, hallucinated_third_hand], "mock"
+        return face, [adult_like_hand, nearby_healthy_left], "mock"
+
+    guard_extra_hand = ColabOneFashionHandGuard(
+        fake_comfy,
+        inspector=ColabOneFashionHandInspector(
+            allow_download=False, detector_fn=_detector_hallucinates_extra_hand
+        ),
+    )
+    outcome_extra_hand = guard_extra_hand.maybe_refine_shot(
+        task=task_ok,
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "shot_8e3", "view": "front", "label": "多手幻觉回滚"},
+        image_path=shot_path,
+        work_dir=tmp_path,
+        filenames={"minimax_dit": "d", "minimax_clip": "c", "minimax_vae": "v"},
+        model_audience="kids_young",
+        guard_mode="auto",
+    )
+    assert outcome_extra_hand.refined_count == 0
+    assert outcome_extra_hand.rolled_back_count == 1
+    assert outcome_extra_hand.image_path == shot_path
+
+    # End-to-end guard test 2f (Colleague Finding #3 + Round-3 SocketIO Timeout Regression):
+    # Exercise REAL local 127.0.0.1 HTTP sockets (zero external network!) to verify:
+    # 1. A >0.6s mid-stream network pause completes cleanly without poisoning CPython SocketIO.
+    # 2. Cancelling during a stalled stream shuts down the real TCP socket in <1.5s, cleans up
+    #    temp files, and leaves init state / retry cooldown untouched.
+    # 3. A transient download failure applies retry cooldown WITHOUT permanently setting _tasks_failed,
+    #    and recovers cleanly once the cooldown elapses.
+    # 4. Cancelling during mediapipe pip subprocess terminates the child cleanly.
+    import http.server as _http_server
+    import os as _os
+    import subprocess as _subprocess
+    import sys as _sys
+    import threading as _threading
+    import time as _time
+    import zipfile as _zipfile
+
+    # Build structurally valid test payloads (> 12 KB): a real ZIP for .task and a real TFL3 FlatBuffer for .tflite.
+    task_zip_buf = io.BytesIO()
+    with _zipfile.ZipFile(task_zip_buf, "w", compression=_zipfile.ZIP_STORED) as zf:
+        zf.writestr("hand_detector.tflite", b"\x18\x00\x00\x00TFL3" + b"H" * 16384)
+    valid_task_bytes = task_zip_buf.getvalue()
+    valid_tflite_bytes = b"\x18\x00\x00\x00TFL3" + b"F" * 16384
+
+    server_mode = {"mode": "pause"}
+    server_hits = {"count": 0}
+
+    class _LoopbackAssetHandler(_http_server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            server_hits["count"] += 1
+            mode = server_mode["mode"]
+            if mode == "fail_503":
+                self.send_response(503)
+                self.end_headers()
+                return
+            payload = valid_tflite_bytes if self.path.endswith(".tflite") else valid_task_bytes
+            split_at = len(payload) // 2
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            try:
+                if mode == "truncated_after_10kb":
+                    # Declare full Content-Length (>16 KB), write >10 KB, then prematurely close connection!
+                    self.wfile.write(payload[:12288])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                self.wfile.write(payload[:split_at])
+                self.wfile.flush()
+                if mode == "pause":
+                    # Pause > 0.5s mid-body: previously poisoned SocketIO._timeout_occurred!
+                    _time.sleep(0.65)
+                    self.wfile.write(payload[split_at:])
+                    self.wfile.flush()
+                elif mode == "stall":
+                    # Hold connection open so cancellation must actively shut down the TCP socket.
+                    _time.sleep(10.0)
+            except OSError:
+                pass
+
+        def log_message(self, *_args):
+            return None
+
+    httpd = _http_server.ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackAssetHandler)
+    httpd.daemon_threads = True
+    port = httpd.server_address[1]
+    srv_thread = _threading.Thread(target=httpd.serve_forever, daemon=True)
+    srv_thread.start()
+
+    old_no_proxy = _os.environ.get("NO_PROXY")
+    old_no_proxy_lo = _os.environ.get("no_proxy")
+    _os.environ["NO_PROXY"] = "127.0.0.1,localhost"
+    _os.environ["no_proxy"] = "127.0.0.1,localhost"
+    try:
+        task_url = f"http://127.0.0.1:{port}/hand_landmarker.task"
+        face_url = f"http://127.0.0.1:{port}/blaze_face_short_range.tflite"
+        cancel_inspector = ColabOneFashionHandInspector(
+            models_dir=tmp_path / "mp_loopback",
+            allow_download=True,
+            allow_auto_pip=True,
+        )
+
+        # (1) Real >0.6s mid-stream pause succeeds cleanly!
+        server_mode["mode"] = "pause"
+        downloaded = cancel_inspector._ensure_model_asset(
+            "hand_landmarker.task", task_url, cancel_check=lambda: None
+        )
+        assert downloaded is not None and downloaded.is_file()
+        assert downloaded.stat().st_size == len(valid_task_bytes)
+        assert cancel_inspector._tasks_failed is False
+
+        # (2) Real stalled socket + cancellation aborts promptly (< 2.0s) and cleans tmp file.
+        server_mode["mode"] = "stall"
+        cancel_started = _time.monotonic()
+
+        def _cancel_after_200ms():
+            if _time.monotonic() - cancel_started >= 0.2:
+                raise ColabOneCancelledError("stop_dl")
+
+        with pytest.raises(ColabOneCancelledError):
+            cancel_inspector._ensure_model_asset(
+                "blaze_face_short_range.tflite",
+                face_url,
+                cancel_check=_cancel_after_200ms,
+            )
+        assert (_time.monotonic() - cancel_started) < 2.0
+        assert cancel_inspector._tasks_failed is False
+        assert "blaze_face_short_range.tflite" not in cancel_inspector._asset_retry_after
+        mp_cache = tmp_path / "mp_loopback" / "colabone_hand_guard"
+        assert not list(mp_cache.glob("*.tmp.*"))
+
+        # (3) Truncated download (>10 KB transferred, shorter than declared Content-Length) must be
+        # REJECTED (never committed to cache!) and recover cleanly once full file is served.
+        server_mode["mode"] = "truncated_after_10kb"
+        trunc_res = cancel_inspector._ensure_model_asset(
+            "blaze_face_short_range.tflite", face_url, cancel_check=lambda: None
+        )
+        assert trunc_res is None
+        assert not (mp_cache / "blaze_face_short_range.tflite").exists()
+        assert not list(mp_cache.glob("*.tmp.*"))
+        assert cancel_inspector._tasks_failed is False
+        cancel_inspector._asset_retry_after.pop("blaze_face_short_range.tflite", None)
+
+        # (4) Pre-existing corrupt cached .task file (>10 KB garbage) is evicted and re-downloaded cleanly.
+        corrupt_task_path = mp_cache / "hand_landmarker.task"
+        corrupt_task_path.write_bytes(b"CORRUPT_TRUNCATED_ZIP" * 1000)
+        server_mode["mode"] = "pause"
+        repaired_task = cancel_inspector._ensure_model_asset(
+            "hand_landmarker.task", task_url, cancel_check=lambda: None
+        )
+        assert repaired_task is not None and repaired_task.stat().st_size == len(valid_task_bytes)
+
+        # (5) Transient HTTP 503 failure sets cooldown WITHOUT poisoning _tasks_failed, and recovers!
+        server_mode["mode"] = "fail_503"
+        failed_path = cancel_inspector._ensure_model_asset(
+            "blaze_face_short_range.tflite", face_url, cancel_check=lambda: None
+        )
+        assert failed_path is None
+        assert cancel_inspector._tasks_failed is False
+        assert "blaze_face_short_range.tflite" in cancel_inspector._asset_retry_after
+        # Cooldown avoids hammering on immediate next shot
+        hits_before_cooldown = server_hits["count"]
+        assert (
+            cancel_inspector._ensure_model_asset(
+                "blaze_face_short_range.tflite", face_url, cancel_check=lambda: None
+            )
+            is None
+        )
+        assert server_hits["count"] == hits_before_cooldown
+        # Once cooldown elapses and network recovers, retry succeeds cleanly!
+        cancel_inspector._asset_retry_after["blaze_face_short_range.tflite"] = 0.0
+        server_mode["mode"] = "pause"
+        recovered = cancel_inspector._ensure_model_asset(
+            "blaze_face_short_range.tflite", face_url, cancel_check=lambda: None
+        )
+        assert recovered is not None and recovered.is_file()
+        assert recovered.stat().st_size == len(valid_tflite_bytes)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        if old_no_proxy is None:
+            _os.environ.pop("NO_PROXY", None)
+        else:
+            _os.environ["NO_PROXY"] = old_no_proxy
+        if old_no_proxy_lo is None:
+            _os.environ.pop("no_proxy", None)
+        else:
+            _os.environ["no_proxy"] = old_no_proxy_lo
+
+    # Mid-subprocess cancellation: spawn a sleeping child process and verify prompt termination.
+    pip_checks = {"n": 0}
+
+    def _cancel_while_pip_running():
+        pip_checks["n"] += 1
+        if pip_checks["n"] >= 4:
+            raise ColabOneCancelledError("stop_pip")
+
+    orig_popen = _subprocess.Popen
+    spawned = []
+
+    def _fake_pip_popen(_cmd, **kw):
+        p = orig_popen([_sys.executable, "-c", "import time; time.sleep(30)"], **kw)
+        spawned.append(p)
+        return p
+
+    import builtins as _builtins
+
+    orig_import = _builtins.__import__
+
+    def _block_mediapipe_import(name, *args, **kwargs):
+        if name == "mediapipe":
+            raise ImportError("no mediapipe")
+        return orig_import(name, *args, **kwargs)
+
+    try:
+        _subprocess.Popen = _fake_pip_popen  # type: ignore[assignment]
+        _builtins.__import__ = _block_mediapipe_import  # type: ignore[assignment]
+        with pytest.raises(ColabOneCancelledError):
+            cancel_inspector._load_mediapipe(cancel_check=_cancel_while_pip_running)
+    finally:
+        _subprocess.Popen = orig_popen  # type: ignore[assignment]
+        _builtins.__import__ = orig_import  # type: ignore[assignment]
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None
+    assert cancel_inspector._mp_checked is False
+    assert cancel_inspector._pip_attempted is False
+
+    # Boundary stitch test: hand touching the right image edge gets refined to the edge without leaving an unedited strip,
+    # while interior left crop edge stays untouched.
+    edge_base = Image.new("RGB", (500, 600), (70, 110, 170))
+    edge_hand_bbox = (420.0, 260.0, 500.0, 350.0)
+    edge_crop = compute_colabone_hand_refine_crop_box(edge_base.size, edge_hand_bbox)
+    assert edge_crop[2] == 500
+    edge_patch = Image.new("RGB", (512, 512), (215, 180, 155))
+    edge_stitched = stitch_colabone_refined_hand_patch(edge_base, edge_patch, edge_crop, edge_hand_bbox)
+    assert edge_stitched.getpixel((499, 305)) != edge_base.getpixel((499, 305))
+    assert edge_stitched.getpixel((edge_crop[0], 305)) == edge_base.getpixel((edge_crop[0], 305))
+
+    # End-to-end guard test 3b: 2 flagged hands resolved by pass #1 skip redundant pass #2;
+    # and 2 separate hands each receive strictly monotonic progress_range slices.
+    adult_hand_2 = build_colabone_hand_detection_from_landmarks(
+        _make_hand_landmarks(620.0, 540.0, palm_len=92.0, finger_len=94.0),
+        handedness="left",
+    )
+    petite_hand_2 = build_colabone_hand_detection_from_landmarks(
+        _make_hand_landmarks(620.0, 540.0, palm_len=56.0, finger_len=42.0),
+        handedness="left",
+    )
+
+    class _TrackingComfy(_FakeComfy):
+        def __init__(self, work_root: Path):
+            super().__init__(work_root)
+            self.progress_ranges: list[tuple[float, float] | None] = []
+
+        def _execute_single_prompt(self, _task, _wf, _graph, **kw):
+            self.progress_ranges.append(kw.get("progress_range"))
+            return super()._execute_single_prompt(_task, _wf, _graph, **kw)
+
+    def _detector_pass1_fixes_both(path: Path):
+        if "stitched" in path.name:
+            return face, [petite_child_hand, petite_hand_2], "mock"
+        return face, [adult_like_hand, adult_hand_2], "mock"
+
+    track_skip = _TrackingComfy(tmp_path)
+    guard_skip = ColabOneFashionHandGuard(
+        track_skip,
+        inspector=ColabOneFashionHandInspector(allow_download=False, detector_fn=_detector_pass1_fixes_both),
+    )
+    outcome_skip = guard_skip.maybe_refine_shot(
+        task=task_ok,
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "shot_9b", "view": "front", "label": "双手"},
+        image_path=shot_path,
+        work_dir=tmp_path,
+        filenames={"minimax_dit": "d", "minimax_clip": "c", "minimax_vae": "v"},
+        model_audience="kids_young",
+        guard_mode="auto",
+        progress_range=(0.80, 0.90),
+    )
+    assert track_skip.calls == 1
+    assert outcome_skip.refined_count == 1
+    assert outcome_skip.final_flagged == 0
+
+    def _detector_fixes_one_by_one(path: Path):
+        if path.name.endswith("_1.png"):
+            return face, [petite_child_hand, adult_hand_2], "mock"
+        if path.name.endswith("_2.png"):
+            return face, [petite_child_hand, petite_hand_2], "mock"
+        return face, [adult_like_hand, adult_hand_2], "mock"
+
+    track_two = _TrackingComfy(tmp_path)
+    guard_two = ColabOneFashionHandGuard(
+        track_two,
+        inspector=ColabOneFashionHandInspector(allow_download=False, detector_fn=_detector_fixes_one_by_one),
+    )
+    outcome_two = guard_two.maybe_refine_shot(
+        task=task_ok,
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "shot_9c", "view": "front", "label": "双手分修"},
+        image_path=shot_path,
+        work_dir=tmp_path,
+        filenames={"minimax_dit": "d", "minimax_clip": "c", "minimax_vae": "v"},
+        model_audience="kids_young",
+        guard_mode="auto",
+        progress_range=(0.80, 0.90),
+    )
+    assert track_two.calls == 2
+    assert outcome_two.refined_count == 2
+    assert track_two.progress_ranges[0] == pytest.approx((0.80, 0.85))
+    assert track_two.progress_ranges[1] == pytest.approx((0.85, 0.90))
+
+    # Effective pediatric audience inference: when model_audience is 'auto' but user explicitly authored
+    # a toddler 3D mannequin, both prompt builder and hand refine prompt inherit young-child hand rules.
+    from server.fashion_hand_guard import build_minimax_h3_hand_refine_prompt
+    from server.fashion_tryon import (
+        build_colabone_fashion_hand_age_guidance,
+        plan_colabone_fashion_shots,
+    )
+
+    auto_toddler_guidance = build_colabone_fashion_hand_age_guidance(
+        "auto", pose_body_type="toddler", is_pose3d=True
+    )
+    assert "3-6 year old child" in auto_toddler_guidance
+    auto_toddler_refine = build_minimax_h3_hand_refine_prompt(
+        "auto", bad_audit.flagged[0], pose_body_type="toddler"
+    )
+    assert "3-6 year old child" in auto_toddler_refine
+    resolved_pref = plan_colabone_fashion_shots(
+        {
+            COLABONE_FASHION_POSE_SHOTS_KEY: json.dumps(
+                [
+                    {
+                        "kind": "pose3d",
+                        "slot_key": "pipeline.pose_3d_1",
+                        "view": "detail",
+                        "body_type": "",
+                        "pose_data": {"bodyType": "toddler"},
+                    }
+                ]
+            )
+        }
+    )
+    assert resolved_pref[0]["pose_body_type"] == "toddler"
+
+    # End-to-end guard test 3: off mode skips cleanly; cancellation propagates immediately!
+    outcome_off = guard_rb.maybe_refine_shot(
+        task=task_ok,
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "shot_9", "view": "front", "label": "正面"},
+        image_path=shot_path,
+        work_dir=tmp_path,
+        filenames={"minimax_dit": "d", "minimax_clip": "c", "minimax_vae": "v"},
+        model_audience="kids_young",
+        guard_mode="off",
+    )
+    assert outcome_off.detector_backend == "disabled"
+    assert outcome_off.image_path == shot_path
+
+    def _raise_cancel():
+        raise ColabOneCancelledError("cancelled")
+
+    task_cancel = SimpleNamespace(check=_raise_cancel, note=lambda *_a: None)
+    with pytest.raises(ColabOneCancelledError):
+        guard_rb.maybe_refine_shot(
+            task=task_cancel,
+            wf={"id": "fashion-tryon-h3", "name": "test"},
+            shot={"id": "shot_10", "view": "front", "label": "正面"},
+            image_path=shot_path,
+            work_dir=tmp_path,
+            filenames={"minimax_dit": "d", "minimax_clip": "c", "minimax_vae": "v"},
+            model_audience="kids_young",
+            guard_mode="auto",
+        )
+
+
+def test_hand_guard_task_validation_accepts_aligned_mediapipe_zip_and_rejects_corrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Official MediaPipe hand_landmarker.task starts with 00 00 PK\\x03\\x04 (2-byte preamble).
+    Verify _is_valid_asset_file and _ensure_model_asset accept aligned valid ZIP bundles while
+    still rejecting truncated or CRC-corrupted aligned bundles."""
+    import io
+    import random
+    import threading
+    import zipfile
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from server.fashion_hand_guard import ColabOneFashionHandInspector
+
+    rng = random.Random(2026)
+    payload_a = b"\x20\x00\x00\x00TFL3" + rng.randbytes(16_384)
+    payload_b = b"\x20\x00\x00\x00TFL3" + rng.randbytes(16_384)
+
+    # Case A: true zipalign-style MediaPipe .task bundle (2-byte leading alignment written
+    # before entry 0 with absolute central directory offsets, ZIP_STORED for mmap).
+    aligned_buf = io.BytesIO()
+    aligned_buf.write(b"\x00\x00")
+    with zipfile.ZipFile(aligned_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("hand_detector.tflite", payload_a)
+        zf.writestr("hand_landmarks_detector.tflite", payload_b)
+    aligned_valid_bytes = aligned_buf.getvalue()
+    assert len(aligned_valid_bytes) > 30_000
+    assert aligned_valid_bytes[:6] == b"\x00\x00PK\x03\x04"
+
+    valid_path = tmp_path / "hand_landmarker.task"
+    valid_path.write_bytes(aligned_valid_bytes)
+    assert ColabOneFashionHandInspector._is_valid_asset_file(
+        "hand_landmarker.task", valid_path
+    )
+
+    # Case B: prepended-preamble ZIP (relative CD offsets shifted by 2-byte prefix, ZIP_DEFLATED).
+    deflated_buf = io.BytesIO()
+    with zipfile.ZipFile(deflated_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("hand_detector.tflite", payload_a)
+        zf.writestr("hand_landmarks_detector.tflite", payload_b)
+    prepended_valid_bytes = b"\x00\x00" + deflated_buf.getvalue()
+    assert len(prepended_valid_bytes) > 30_000
+    assert prepended_valid_bytes[:6] == b"\x00\x00PK\x03\x04"
+    prepended_path = tmp_path / "hand_landmarker_prepended.task"
+    prepended_path.write_bytes(prepended_valid_bytes)
+    assert ColabOneFashionHandInspector._is_valid_asset_file(
+        "hand_landmarker.task", prepended_path
+    )
+
+    # Truncated aligned ZIP (>10 KB, missing EOCD) must still be rejected.
+    trunc_path = tmp_path / "hand_landmarker_trunc.task"
+    trunc_path.write_bytes(aligned_valid_bytes[: max(11_000, len(aligned_valid_bytes) // 2)])
+    assert not ColabOneFashionHandInspector._is_valid_asset_file(
+        "hand_landmarker.task", trunc_path
+    )
+
+    # Bit-flipped payload inside aligned ZIP must fail CRC32 validation.
+    corrupt_buf = bytearray(aligned_valid_bytes)
+    corrupt_buf[len(corrupt_buf) // 3] ^= 0xFF
+    corrupt_crc_path = tmp_path / "hand_landmarker_crc.task"
+    corrupt_crc_path.write_bytes(bytes(corrupt_buf))
+    assert not ColabOneFashionHandInspector._is_valid_asset_file(
+        "hand_landmarker.task", corrupt_crc_path
+    )
+
+    # End-to-end download + cache reuse over loopback HTTP with aligned official format.
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    download_hits = 0
+
+    class _AlignedTaskHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            nonlocal download_hits
+            download_hits += 1
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(aligned_valid_bytes)))
+            self.end_headers()
+            self.wfile.write(aligned_valid_bytes)
+
+        def log_message(self, *_args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _AlignedTaskHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cache_dir = tmp_path / "cache"
+        det = ColabOneFashionHandInspector(models_dir=cache_dir)
+        url = f"http://127.0.0.1:{port}/hand_landmarker.task"
+        p1 = det._ensure_model_asset("hand_landmarker.task", url)
+        assert p1 is not None and p1.is_file()
+        assert p1.read_bytes() == aligned_valid_bytes
+        assert download_hits == 1
+        # Second call reuses the valid aligned cache without deleting or re-downloading.
+        p2 = det._ensure_model_asset("hand_landmarker.task", url)
+        assert p2 == p1
+        assert download_hits == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2.0)

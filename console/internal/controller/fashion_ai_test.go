@@ -19,6 +19,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/luolongfei/ColabOne/console/internal/aiprovider"
 )
 
 func makeTestPNGBytes(t *testing.T, r, g, b uint8) []byte {
@@ -603,5 +605,96 @@ func TestFashionModelSaveCleansOrphanFilesAndScenePromptParity(t *testing.T) {
 			t.Fatalf("expected distinct non-empty prompt for scene preset %q, got %q", preset, desc)
 		}
 		seen[desc] = true
+	}
+}
+
+func TestFashionTryonAndModelAgeAwareHandPrompts(t *testing.T) {
+	pose3dShot := colabOneTryonPoseShot{
+		ID:       "s1",
+		Label:    "托腮特写",
+		Kind:     "pose3d",
+		View:     "detail",
+		BodyType: "female",
+		Prompt:   "medium close-up chin rest pose",
+		RefImage: &aiprovider.ColabOneReferenceImage{
+			Filename: "pose3d.png",
+			MIME:     "image/png",
+			Data:     []byte{1, 2, 3},
+			Role:     "pose",
+		},
+	}
+	prompt := buildFashionTryonShotPrompt(pose3dShot, colabOneTryonStyleOptions{
+		ModelAudience: "kids_young",
+		ScenePreset:   "studio_light_gray",
+		ColorFidelity: "strict",
+	}, 1, 1, false, true)
+	for _, want := range []string{
+		"petite, softly rounded child hands",
+		"3-6 year old child",
+		"Discard any adult mannequin hand, wrist, or finger proportions",
+		"CRITICAL HAND & BODY SCALE OVERRIDE",
+		"Strict camera framing override",
+		"crisp garment fabric micro-texture, soft natural age-appropriate skin finish",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("expected tryon prompt to contain %q, got %q", want, prompt)
+		}
+	}
+	if strings.Contains(prompt, "authentic skin texture") {
+		t.Fatalf("expected decoupled skin/fabric prompt wording without generic authentic skin texture, got %q", prompt)
+	}
+
+	// Verify upper-body hero anchor crop trims full-body hero to top ~62% while preserving aspect ratio.
+	heroImg := image.NewRGBA(image.Rect(0, 0, 300, 400))
+	var heroBuf bytes.Buffer
+	if err := png.Encode(&heroBuf, heroImg); err != nil {
+		t.Fatalf("encode test hero png: %v", err)
+	}
+	upperRef := cropFashionUpperBodyHeroPNG(&aiprovider.ColabOneReferenceImage{
+		Filename: "hero_master.png",
+		MIME:     "image/png",
+		Data:     heroBuf.Bytes(),
+		Role:     "hero",
+	})
+	if upperRef == nil || len(upperRef.Data) == 0 {
+		t.Fatal("expected non-empty cropped upper hero anchor PNG")
+	}
+	decoded, err := png.Decode(bytes.NewReader(upperRef.Data))
+	if err != nil {
+		t.Fatalf("decode upper hero anchor png: %v", err)
+	}
+	if decoded.Bounds().Dy() != 248 || decoded.Bounds().Dx() != 186 {
+		t.Fatalf("expected upper crop 186x248, got %dx%d", decoded.Bounds().Dx(), decoded.Bounds().Dy())
+	}
+
+	zhHero := buildFashionHeroModelPrompt("4岁江南甜美双丸子头女童", "kids_young", "")
+	if !strings.Contains(zhHero, "小巧圆润童手") {
+		t.Fatalf("expected Chinese kids hero prompt to enforce pediatric hand guidance, got %q", zhHero)
+	}
+	enHero := buildFashionHeroModelPrompt("4 year old sweet girl with twin buns", "kids_toddler", "")
+	if !strings.Contains(enHero, "tiny softly rounded toddler hands") {
+		t.Fatalf("expected English toddler hero prompt to enforce toddler hand guidance, got %q", enHero)
+	}
+	enSide := buildFashionMultiViewPrompt("side", "4 year old girl", "")
+	if !strings.Contains(enSide, "age-accurate hand size") {
+		t.Fatalf("expected multi-view prompt to lock age-accurate hand size, got %q", enSide)
+	}
+
+	// AI-expanded child model prompts must also receive pediatric hand lock without injecting gray basewear.
+	zhExpanded := buildFashionExpandedHeroModelPrompt("4岁甜美中国女童，穿着浅蓝连衣裙，温柔棚拍自然光。", "清新甜美", "kids_young")
+	if !strings.Contains(zhExpanded, "小巧圆润童手") {
+		t.Fatalf("expected expanded Chinese kids prompt to include pediatric hand lock, got %q", zhExpanded)
+	}
+	if strings.Contains(zhExpanded, "浅灰无标") {
+		t.Fatalf("expanded prompt must not inject conflicting gray basewear, got %q", zhExpanded)
+	}
+	enExpanded := buildFashionExpandedHeroModelPrompt("A 3-year-old toddler girl wearing a pastel blue dress in soft studio light.", "", "kids_toddler")
+	if !strings.Contains(enExpanded, "tiny softly rounded toddler hands") {
+		t.Fatalf("expected expanded English toddler prompt to include toddler hand lock, got %q", enExpanded)
+	}
+	// Auto audience with explicit toddler 3D mannequin must infer young-child hand guidance cleanly.
+	autoToddler := fashionTryonHandAgeGuidance("auto", true, "toddler")
+	if !strings.Contains(autoToddler, "3-6 year old child") {
+		t.Fatalf("expected auto audience + toddler pose3d to infer young-child hand guidance, got %q", autoToddler)
 	}
 }

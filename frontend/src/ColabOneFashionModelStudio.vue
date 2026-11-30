@@ -68,9 +68,13 @@ const props = defineProps<{
   activeGenTask?: TaskStatus | null;
 }>();
 
+export interface ColabOneAppliedModelMeta {
+  audience?: ColabOneFashionAudienceId | string;
+}
+
 const emit = defineEmits<{
   "update:open": [boolean];
-  "apply-views": [views: ColabOneAppliedModelView[]];
+  "apply-views": [views: ColabOneAppliedModelView[], meta?: ColabOneAppliedModelMeta];
   "open-provider-config": [provider?: "openai" | "volcengine"];
   sync: [];
 }>();
@@ -96,6 +100,7 @@ const aiExpandLoading = ref(false);
 // Two-step generation state
 const heroGenerating = ref(false);
 const heroCandidates = ref<ColabOneFashionModelImageItem[]>([]);
+const generatedHeroAudience = ref<ColabOneFashionAudienceId | null>(null);
 const selectedHeroId = ref<string>("");
 
 const targetViews = ref<string[]>(["side", "back", "closeup"]);
@@ -679,6 +684,7 @@ async function handleGenerateHero() {
   }
   heroGenerating.value = true;
   feedback.value = null;
+  const requestedAudience = selectedAudience.value;
   try {
     const res = await colabOneCommand<{
       ok?: boolean;
@@ -686,7 +692,7 @@ async function handleGenerateHero() {
       candidates?: ColabOneFashionModelImageItem[];
     }>("fashion.model.generate_hero", {
       engine: selectedEngine.value,
-      audience: selectedAudience.value,
+      audience: requestedAudience,
       prompt_zh: promptZh.value.trim(),
       prompt_expanded: promptEn.value.trim(),
       prompt_en: promptEn.value.trim(),
@@ -697,6 +703,7 @@ async function handleGenerateHero() {
     const list = (res?.candidates || []).filter((image) => image.data_url);
     if (!list.length) throw new Error(t("comfy.fashionModelGenerationEmpty"));
     heroCandidates.value = list;
+    generatedHeroAudience.value = requestedAudience;
     selectedHeroId.value = list[0]?.id || "";
     generatedViews.value = [];
     feedback.value = {
@@ -811,7 +818,7 @@ async function handleSaveToLibrary() {
       "fashion.models.save",
       {
         name,
-        audience: selectedAudience.value,
+        audience: generatedHeroAudience.value ?? selectedAudience.value,
         engine: selectedEngine.value,
         prompt_zh: promptZh.value.trim(),
         prompt_en: promptEn.value.trim(),
@@ -846,7 +853,9 @@ function handleApplyCurrentToTryOn() {
   if (creationBusy.value || libraryBusy.value) return;
   const views = allCurrentViewsForApply.value;
   if (!views.length) return;
-  emit("apply-views", views);
+  emit("apply-views", views, {
+    audience: generatedHeroAudience.value ?? selectedAudience.value,
+  });
   emit("update:open", false);
 }
 
@@ -978,7 +987,7 @@ async function handleApplyLibraryModel(model: ColabOneFashionModelRecord) {
     }
     if (!applied.length) throw new Error(t("comfy.fashionModelAssetMissing"));
     if (applied.length > 0) {
-      emit("apply-views", applied);
+      emit("apply-views", applied, { audience: model.audience || undefined });
       emit("update:open", false);
     }
   } catch (err: unknown) {

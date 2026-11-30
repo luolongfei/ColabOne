@@ -3397,6 +3397,39 @@
           "option_labels": {}
         },
         {
+          "key": "pipeline.model_audience",
+          "label": "模特年龄与手部比例锚定",
+          "node_id": "pipeline",
+          "input_name": "model_audience",
+          "field_type": "select",
+          "default": "auto",
+          "options": [
+            "auto",
+            "kids_toddler",
+            "kids_young",
+            "kids_older",
+            "kids_teen",
+            "adult_female",
+            "adult_male"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "自动同步 AI 模特库年龄段并默认匹配 3D 人偶体型，精确锁定手掌大小、手指长度与肤质细腻度，避免童装生成粗糙成人手。",
+          "group": "basic",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {
+            "auto": "自动识别（跟随模特参考图）",
+            "kids_toddler": "婴幼儿（1-3 岁 · 幼童手部比例）",
+            "kids_young": "小童（3-6 岁 · 幼童手部比例）",
+            "kids_older": "中大童（7-12 岁 · 童模手部比例）",
+            "kids_teen": "青少年（13-17 岁 · 少年纤细手型）",
+            "adult_female": "成年女装模特",
+            "adult_male": "成年男装模特"
+          }
+        },
+        {
           "key": "pipeline.scene_preset",
           "label": "棚拍场景与光线",
           "node_id": "pipeline",
@@ -3614,6 +3647,31 @@
           "option_labels": {
             "strict": "严格锁定原色与面料纹路（默认推荐）",
             "balanced": "自然光影融合优先"
+          }
+        },
+        {
+          "key": "pipeline.hand_proportion_guard",
+          "label": "手部年龄比例自动质检与局部精修",
+          "node_id": "pipeline",
+          "input_name": "hand_proportion_guard",
+          "field_type": "select",
+          "default": "auto",
+          "options": [
+            "auto",
+            "always",
+            "off"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "成片后自动检测手部与脸部的年龄比例；仅在检测到童模大掌或手型失真时复用 MiniMax-H3 局部精修并无痕回贴，不合格则自动回滚。",
+          "group": "advanced",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {
+            "auto": "自动检测异常才局部精修（默认推荐）",
+            "always": "每张成片都强制执行手部局部精修",
+            "off": "关闭手部质检与局部精修（更快）"
           }
         },
         {

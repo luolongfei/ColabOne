@@ -2341,3 +2341,434 @@ func TestNormalizeColabOneOutputWorkflowName(t *testing.T) {
 		t.Fatalf("expected custom output workflow_name preserved, got %q", got)
 	}
 }
+
+func TestRecordSyncedRemoteOutputsIngestsLiveAutoExportedMetadata(t *testing.T) {
+	h := newTestHarness(t, false)
+	ctx := context.Background()
+	_ = h.vault.Set("colab", map[string]any{"token": "valid-tok"})
+	_ = h.vault.Set("google_profile", map[string]any{"sub": "sub-auto-user", "email": "auto@example.com"})
+
+	exportedID := "eeee1111eeee2222eeee3333eeee4444"
+	syncedOnlyID := "ffff1111ffff2222ffff3333ffff4444"
+
+	h.provider.addManagedSession("ep-auto", "T4", "STANDARD", true)
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		if path == "snapshot" {
+			return map[string]any{
+				"runtime": map[string]any{
+					"id":           "ep-auto",
+					"state":        "ready",
+					"protocol":     7,
+					"capabilities": []any{"comfyui_drive_export"},
+					"drive": map[string]any{
+						"connected":     true,
+						"mode":          "rclone_sync",
+						"remote_folder": "ColabOne_Drive",
+					},
+					"comfyui": map[string]any{"installed": true, "running": true},
+				},
+				"models":    []any{},
+				"workflows": []any{},
+				"comfy_outputs": []any{
+					map[string]any{
+						"id":                  exportedID,
+						"workflow_id":         "fashion-tryon-h3",
+						"workflow_name":       "AI 模特换装棚拍",
+						"kind":                "image",
+						"filename":            "auto_synced_shot.png",
+						"extension":           "png",
+						"mime":                "image/png",
+						"size":                2048,
+						"created_at":          1760000500.0,
+						"elapsed":             8.5,
+						"drive_exported":      true,
+						"drive_folder":        "ColabOne_Drive/outputs",
+						"drive_path":          "My Drive/ColabOne_Drive/outputs/auto_synced_shot.png",
+						"drive_file_id":       "fid-auto-exported-1",
+						"drive_web_view_link": "https://drive.google.com/file/d/fid-auto-exported-1/view",
+						"drive_mode":          "rclone_sync",
+					},
+					map[string]any{
+						"id":            syncedOnlyID,
+						"workflow_id":   "fashion-tryon-h3",
+						"workflow_name": "AI 模特换装棚拍",
+						"kind":          "image",
+						"filename":      "workspace_only_shot.png",
+						"extension":     "png",
+						"mime":          "image/png",
+						"size":          1024,
+						"created_at":    1760000400.0,
+						"elapsed":       6.0,
+						"drive_synced":  true,
+					},
+				},
+			}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+
+	if err := h.ctrl.RefreshRemote(ctx, ""); err != nil {
+		t.Fatalf("RefreshRemote failed: %v", err)
+	}
+
+	recExported := h.ctrl.driveOutputRecordCopy(exportedID)
+	if recExported == nil || !recExported.DriveExported || recExported.DriveFileID != "fid-auto-exported-1" ||
+		recExported.DrivePath != "My Drive/ColabOne_Drive/outputs/auto_synced_shot.png" {
+		t.Fatalf("expected live auto-exported metadata recorded, got %#v", recExported)
+	}
+	recSyncedOnly := h.ctrl.driveOutputRecordCopy(syncedOnlyID)
+	if recSyncedOnly == nil || !recSyncedOnly.DriveSynced || recSyncedOnly.DriveExported {
+		t.Fatalf("drive_synced alone must NOT be folded into DriveExported=true, got %#v", recSyncedOnly)
+	}
+
+	snap := h.ctrl.Snapshot()
+	byID := map[string]map[string]any{}
+	for _, m := range asMapSlice(snap["comfy_outputs"]) {
+		byID[asString(m["id"])] = m
+	}
+	if !asBool(byID[exportedID]["drive_exported"]) || asString(byID[exportedID]["drive_file_id"]) != "fid-auto-exported-1" {
+		t.Fatalf("expected Snapshot to surface live auto-exported output, got %#v", byID[exportedID])
+	}
+	if asBool(byID[syncedOnlyID]["drive_exported"]) {
+		t.Fatalf("expected Snapshot to keep workspace-only output drive_exported=false, got %#v", byID[syncedOnlyID])
+	}
+}
+
+func TestRemoteExportOnlyResolvesFileIDsInScannedRoot(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		root string
+		scan bool
+	}{
+		{mode: "rclone_sync", root: colabOneDriveFolderName, scan: true},
+		{mode: "colab_drivefs", root: colabOneDriveFSFolderName},
+		{mode: "drive_api", root: colabOneDriveFSFolderName},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			var requests atomic.Int32
+			mockDrive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"files":[]}`))
+			}))
+			defer mockDrive.Close()
+			h := newTestHarness(t, false)
+			h.ctrl.driveAPIBaseURL = mockDrive.URL
+			h.ctrl.driveHTTPClient = mockDrive.Client()
+			h.auth.driveScope = true
+			h.auth.requiresQuota = false
+			_ = h.vault.Set("colab", map[string]any{"token": "test-token"})
+			_ = h.vault.Set("google_profile", map[string]any{"sub": "scan-root", "email": "scan@example.com"})
+			h.ctrl.recordSyncedRemoteOutputs(map[string]any{
+				"drive": map[string]any{"connected": true, "mode": tc.mode, "remote_folder": tc.root},
+			}, []any{map[string]any{
+				"id": "abababababababababababababababab", "kind": "image", "filename": "shot.png",
+				"extension": "png", "mime": "image/png", "size": 4096, "drive_exported": true,
+				"drive_mode": tc.mode, "drive_folder": tc.root + "/outputs",
+				"drive_path": "My Drive/" + tc.root + "/outputs/shot.png",
+			}})
+			h.ctrl.wg.Wait()
+			if got := requests.Load() > 0; got != tc.scan {
+				t.Fatalf("unexpected background scan for %s: requests=%d", tc.root, requests.Load())
+			}
+		})
+	}
+}
+
+func TestSyncDriveOutputsKeepsCurrentDestinationWhenOldCopyExists(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		workspace    bool
+		exported     bool
+		switchDuring bool
+		deleteDuring bool
+	}{
+		{name: "workspace_and_export", workspace: true, exported: true},
+		{name: "export_only", exported: true},
+		{name: "workspace_switch_during_scan", workspace: true, switchDuring: true},
+		{name: "export_switch_during_scan", exported: true, switchDuring: true},
+		{name: "delete_during_scan", workspace: true, exported: true, deleteDuring: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const oid = "abababababababababababababababab"
+			h := newTestHarness(t, false)
+			h.auth.driveScope = true
+			h.auth.requiresQuota = false
+			_ = h.vault.Set("colab", map[string]any{"token": "test-token"})
+			_ = h.vault.Set("google_profile", map[string]any{"sub": "scan-destination", "email": "scan@example.com"})
+			h.ctrl.mu.Lock()
+			h.ctrl.driveOutputs = map[string]map[string]*ColabOneDriveOutputRecord{
+				"sub:scan-destination": {
+					oid: {
+						ID: oid, Kind: "image", Filename: "shot.png", Extension: "png", Mime: "image/png", Size: 4096,
+						DriveSynced: true, DriveExported: true, DriveMode: "rclone_sync",
+						DriveFolder: "ColabOne_Drive/outputs", DrivePath: "My Drive/ColabOne_Drive/outputs/shot.png",
+						DriveFileID: "old-export", DriveWorkspaceFileID: "old-asset", DriveWorkspaceMetaID: "old-meta",
+					},
+				},
+			}
+			h.ctrl.mu.Unlock()
+			switchToMount := func() {
+				h.ctrl.recordExportedDriveOutput(oid, map[string]any{
+					"mode": "colab_drivefs", "filename": "shot.png",
+					"remote_folder": "ColabOne_Drive_Mount/outputs",
+					"drive_path":    "My Drive/ColabOne_Drive_Mount/outputs/shot.png",
+				})
+			}
+			if !tc.switchDuring {
+				switchToMount()
+			}
+			var duringScan sync.Once
+			mockDrive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodGet && r.URL.Path == "/files/old-meta" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id": oid, "kind": "image", "filename": "shot.png", "extension": "png", "mime": "image/png", "size": 4096,
+					})
+					return
+				}
+				if r.Method != http.MethodGet || r.URL.Path != "/files" {
+					http.NotFound(w, r)
+					return
+				}
+				q := r.URL.Query().Get("q")
+				switch {
+				case strings.Contains(q, "name = 'ColabOne_Drive'"):
+					_, _ = w.Write([]byte(`{"files":[{"id":"dir-root","name":"ColabOne_Drive"}]}`))
+				case strings.Contains(q, "name = 'workspace'") && tc.workspace:
+					_, _ = w.Write([]byte(`{"files":[{"id":"dir-workspace","name":"workspace"}]}`))
+				case strings.Contains(q, "name = 'comfyui-outputs'") && tc.workspace:
+					_, _ = w.Write([]byte(`{"files":[{"id":"dir-assets","name":"comfyui-outputs"}]}`))
+				case strings.Contains(q, "'dir-assets' in parents"):
+					_ = json.NewEncoder(w).Encode(map[string]any{"files": []map[string]any{
+						{"id": "old-asset", "name": oid + ".png", "size": "4096"},
+						{"id": "old-meta", "name": oid + ".json", "size": "256"},
+					}})
+				case strings.Contains(q, "name = 'outputs'"):
+					_, _ = w.Write([]byte(`{"files":[{"id":"dir-outputs","name":"outputs"}]}`))
+				case strings.Contains(q, "'dir-outputs' in parents"):
+					duringScan.Do(func() {
+						if tc.switchDuring {
+							switchToMount()
+						}
+						if tc.deleteDuring {
+							h.ctrl.deleteDriveOutputRecordPersistently(oid, h.ctrl.driveOutputRecordCopy(oid))
+						}
+					})
+					if tc.exported {
+						_, _ = w.Write([]byte(`{"files":[{"id":"old-export","name":"shot.png","size":"4096","webViewLink":"https://drive.google.com/file/d/old-export/view"}]}`))
+					} else {
+						_, _ = w.Write([]byte(`{"files":[]}`))
+					}
+				default:
+					_, _ = w.Write([]byte(`{"files":[]}`))
+				}
+			}))
+			defer mockDrive.Close()
+			h.ctrl.driveAPIBaseURL = mockDrive.URL
+			h.ctrl.driveHTTPClient = mockDrive.Client()
+			if _, err := h.ctrl.SyncDriveOutputs(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			rec := h.ctrl.driveOutputRecordCopy(oid)
+			if tc.deleteDuring {
+				if rec != nil {
+					t.Fatalf("scan restored a deleted output: %+v", rec)
+				}
+				return
+			}
+			if rec == nil || rec.DriveMode != "colab_drivefs" || rec.DrivePath != "My Drive/ColabOne_Drive_Mount/outputs/shot.png" ||
+				rec.DriveFileID != "" || rec.DriveWorkspaceFileID != "" || rec.DriveWorkspaceMetaID != "" || rec.DriveWebViewLink != "" {
+				t.Fatalf("old scan replaced the current destination or restored old IDs: %+v", rec)
+			}
+			// Returning to the scanned root must allow its file IDs to be resolved again.
+			h.ctrl.recordExportedDriveOutput(oid, map[string]any{
+				"mode": "rclone_sync", "filename": "shot.png",
+				"remote_folder": "ColabOne_Drive/outputs", "drive_path": "My Drive/ColabOne_Drive/outputs/shot.png",
+			})
+			if _, err := h.ctrl.SyncDriveOutputs(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			rec = h.ctrl.driveOutputRecordCopy(oid)
+			if rec == nil || rec.DriveMode != "drive_api" || (tc.exported && rec.DriveFileID != "old-export") ||
+				(tc.workspace && rec.DriveWorkspaceFileID != "old-asset") {
+				t.Fatalf("scan failed to resolve IDs after returning to its root: %+v", rec)
+			}
+		})
+	}
+}
+
+func TestDriveExportModeSwitchClearsStaleFileIDAndLink(t *testing.T) {
+	h := newTestHarness(t, false)
+	ctx := context.Background()
+	_ = h.vault.Set("colab", map[string]any{"token": "valid-tok"})
+	_ = h.vault.Set("google_profile", map[string]any{"sub": "sub-switch-mode", "email": "switch@example.com"})
+
+	oid := "12121212343434345656565678787878"
+	h.provider.addManagedSession("ep-switch", "T4", "STANDARD", true)
+
+	// Step 1: Initial rclone export populates drive_file_id, drive_web_view_link, and ColabOne_Drive path.
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		if path == "snapshot" {
+			return map[string]any{
+				"runtime": map[string]any{
+					"id":           "ep-switch",
+					"state":        "ready",
+					"protocol":     7,
+					"capabilities": []any{"comfyui_drive_export"},
+					"drive": map[string]any{
+						"connected":     true,
+						"mode":          "rclone_sync",
+						"remote_folder": "ColabOne_Drive",
+					},
+					"comfyui": map[string]any{"installed": true, "running": true},
+				},
+				"models":    []any{},
+				"workflows": []any{},
+				"comfy_outputs": []any{
+					map[string]any{
+						"id":                  oid,
+						"workflow_id":         "fashion-tryon-h3",
+						"workflow_name":       "AI 模特换装棚拍",
+						"kind":                "image",
+						"filename":            "mode_switch.png",
+						"extension":           "png",
+						"mime":                "image/png",
+						"size":                4096,
+						"created_at":          1760000900.0,
+						"elapsed":             5.0,
+						"drive_exported":      true,
+						"drive_folder":        "ColabOne_Drive/outputs",
+						"drive_path":          "My Drive/ColabOne_Drive/outputs/mode_switch.png",
+						"drive_file_id":       "fid-old-rclone-999",
+						"drive_web_view_link": "https://drive.google.com/file/d/fid-old-rclone-999/view",
+						"drive_mode":          "rclone_sync",
+					},
+				},
+			}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	if err := h.ctrl.RefreshRemote(ctx, ""); err != nil {
+		t.Fatalf("RefreshRemote rclone failed: %v", err)
+	}
+	// Also attach a stale workspace file ID from the old ColabOne_Drive root.
+	h.ctrl.mu.Lock()
+	h.ctrl.driveOutputs["sub:sub-switch-mode"][oid].DriveWorkspaceFileID = "ws-old-rclone-888"
+	h.ctrl.mu.Unlock()
+
+	// Step 2: Same output re-exported via Colab DriveFS (ColabOne_Drive_Mount/outputs, no file ID or link).
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		if path == "snapshot" {
+			return map[string]any{
+				"runtime": map[string]any{
+					"id":           "ep-switch",
+					"state":        "ready",
+					"protocol":     7,
+					"capabilities": []any{"comfyui_drive_export"},
+					"drive": map[string]any{
+						"connected":     true,
+						"mode":          "colab_drivefs",
+						"remote_folder": "ColabOne_Drive_Mount",
+					},
+					"comfyui": map[string]any{"installed": true, "running": true},
+				},
+				"models":    []any{},
+				"workflows": []any{},
+				"comfy_outputs": []any{
+					map[string]any{
+						"id":                  oid,
+						"workflow_id":         "fashion-tryon-h3",
+						"workflow_name":       "AI 模特换装棚拍",
+						"kind":                "image",
+						"filename":            "mode_switch.png",
+						"extension":           "png",
+						"mime":                "image/png",
+						"size":                4096,
+						"created_at":          1760000900.0,
+						"elapsed":             5.0,
+						"drive_exported":      true,
+						"drive_folder":        "ColabOne_Drive_Mount/outputs",
+						"drive_path":          "My Drive/ColabOne_Drive_Mount/outputs/mode_switch.png",
+						"drive_file_id":       "",
+						"drive_web_view_link": "",
+						"drive_mode":          "colab_drivefs",
+					},
+				},
+			}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	if err := h.ctrl.RefreshRemote(ctx, ""); err != nil {
+		t.Fatalf("RefreshRemote drivefs failed: %v", err)
+	}
+
+	rec := h.ctrl.driveOutputRecordCopy(oid)
+	if rec == nil || rec.DriveMode != "colab_drivefs" ||
+		rec.DriveFolder != "ColabOne_Drive_Mount/outputs" ||
+		rec.DrivePath != "My Drive/ColabOne_Drive_Mount/outputs/mode_switch.png" {
+		t.Fatalf("expected DriveFS destination updated, got %#v", rec)
+	}
+	if rec.DriveFileID != "" || rec.DriveWebViewLink != "" || rec.DriveWorkspaceFileID != "" {
+		t.Fatalf("stale rclone file ID/link leaked after switching to DriveFS: %#v", rec)
+	}
+	snapOuts := asMapSlice(h.ctrl.Snapshot()["comfy_outputs"])
+	if len(snapOuts) != 1 || asString(snapOuts[0]["drive_file_id"]) != "" || asString(snapOuts[0]["drive_web_view_link"]) != "" {
+		t.Fatalf("Snapshot leaked stale rclone file ID/link: %#v", snapOuts)
+	}
+
+	// Step 3: Verify manual recordExportedDriveOutput also clears stale ID/link when switching back/forth.
+	h.ctrl.recordExportedDriveOutput(oid, map[string]any{
+		"filename":            "mode_switch.png",
+		"remote_folder":       "ColabOne_Drive/outputs",
+		"drive_path":          "My Drive/ColabOne_Drive/outputs/mode_switch.png",
+		"drive_file_id":       "fid-rclone-new-777",
+		"drive_web_view_link": "https://drive.google.com/file/d/fid-rclone-new-777/view",
+		"mode":                "rclone_sync",
+	})
+	h.ctrl.recordExportedDriveOutput(oid, map[string]any{
+		"filename":      "mode_switch.png",
+		"remote_folder": "ColabOne_Drive_Mount/outputs",
+		"drive_path":    "My Drive/ColabOne_Drive_Mount/outputs/mode_switch.png",
+		"mode":          "colab_drivefs",
+	})
+	recAfterManual := h.ctrl.driveOutputRecordCopy(oid)
+	if recAfterManual == nil || recAfterManual.DriveFileID != "" || recAfterManual.DriveWebViewLink != "" {
+		t.Fatalf("manual recordExportedDriveOutput kept stale file ID/link after mode switch: %#v", recAfterManual)
+	}
+
+	// Step 4: Verify first-time export from workspace-only ColabOne_Drive record to ColabOne_Drive_Mount
+	// also clears stale workspace DriveWebViewLink and DriveWorkspaceFileID.
+	wsOnlyID := "34343434565656567878787890909090"
+	h.ctrl.mu.Lock()
+	h.ctrl.driveOutputs["sub:sub-switch-mode"][wsOnlyID] = &ColabOneDriveOutputRecord{
+		ID:                   wsOnlyID,
+		WorkflowID:           "fashion-tryon-h3",
+		WorkflowName:         "AI 模特换装棚拍",
+		Kind:                 "image",
+		Filename:             "ws_then_drivefs.png",
+		Extension:            "png",
+		Mime:                 "image/png",
+		Size:                 2048,
+		CreatedAt:            1760000950.0,
+		DriveSynced:          true,
+		DriveExported:        false,
+		DriveMode:            "drive_api",
+		DriveFolder:          "ColabOne_Drive/workspace/comfyui-outputs",
+		DrivePath:            "My Drive/ColabOne_Drive/workspace/comfyui-outputs/" + wsOnlyID + ".png",
+		DriveWorkspaceFileID: "ws-old-only-fid",
+		DriveWebViewLink:     "https://drive.google.com/file/d/ws-old-only-fid/view",
+	}
+	h.ctrl.mu.Unlock()
+	h.ctrl.recordExportedDriveOutput(wsOnlyID, map[string]any{
+		"filename":      "ws_then_drivefs.png",
+		"remote_folder": "ColabOne_Drive_Mount/outputs",
+		"drive_path":    "My Drive/ColabOne_Drive_Mount/outputs/ws_then_drivefs.png",
+		"mode":          "colab_drivefs",
+	})
+	recWSExported := h.ctrl.driveOutputRecordCopy(wsOnlyID)
+	if recWSExported == nil || !recWSExported.DriveExported ||
+		recWSExported.DriveFileID != "" || recWSExported.DriveWebViewLink != "" || recWSExported.DriveWorkspaceFileID != "" {
+		t.Fatalf("first-time DriveFS export kept stale ColabOne_Drive workspace link/ID: %#v", recWSExported)
+	}
+}

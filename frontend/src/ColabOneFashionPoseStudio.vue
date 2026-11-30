@@ -30,6 +30,7 @@ import {
   PhTextT,
   PhUploadSimple,
   PhUsersThree,
+  PhWarning,
   PhX,
 } from "@phosphor-icons/vue";
 import { colabOneCommand } from "./api";
@@ -56,9 +57,12 @@ import {
 } from "./colabOneFashionPoseCatalog";
 import {
   createDefaultColabOnePose3DState,
+  isColabOnePediatricAudience,
+  isColabOnePediatricPose3DBodyType,
   type ColabOnePose3DBodyType,
   type ColabOnePose3DState,
 } from "./colabOnePose3DTypes";
+import { convertColabOnePose3DStateBodyType } from "./colabOnePose3DPresets";
 import type { ColabOnePose3DConfirmPayload } from "./ColabOnePose3DModal.vue";
 import {
   COLABONE_HORIZONTAL_SCROLL_DRAG_THRESHOLD_PX,
@@ -97,6 +101,9 @@ const props = withDefaults(
     poseRefItems: ColabOneFashionPoseRefItem[];
     pose3dItems?: ColabOneFashionPoseRefItem[];
     aspectPreset?: string;
+    defaultBodyType?: ColabOnePose3DBodyType;
+    recommendedBodyType?: ColabOnePose3DBodyType | null;
+    modelAudience?: string;
     pose3dSaving?: boolean;
     pose3dSavedSeq?: number;
     disabled?: boolean;
@@ -109,6 +116,9 @@ const props = withDefaults(
   {
     pose3dItems: () => [],
     aspectPreset: "3x4_2k",
+    defaultBodyType: "female",
+    recommendedBodyType: null,
+    modelAudience: "auto",
     pose3dSaving: false,
     pose3dSavedSeq: 0,
     disabled: false,
@@ -1389,11 +1399,47 @@ function updatePose3dShot(
   emitShots(next);
 }
 
+function getPose3dShotBodyType(
+  shot: Extract<ColabOneFashionPoseShot, { kind: "pose3d" }>,
+): ColabOnePose3DBodyType {
+  return shot.pose_data?.bodyType || shot.body_type || "female";
+}
+
+function isPose3dShotBodyMismatch(
+  shot: Extract<ColabOneFashionPoseShot, { kind: "pose3d" }>,
+): boolean {
+  if (!isColabOnePediatricAudience(props.modelAudience)) return false;
+  return !isColabOnePediatricPose3DBodyType(getPose3dShotBodyType(shot));
+}
+
+const mismatchedPose3dEntries = computed(() =>
+  pose3dShotEntries.value.filter(({ shot }) => isPose3dShotBodyMismatch(shot)),
+);
+
+const firstFixableMismatchedPose3dEntry = computed(
+  () =>
+    mismatchedPose3dEntries.value.find(
+      ({ shot }) => !pose3dByKey.value.get(shot.slot_key)?.uploading,
+    ) ?? null,
+);
+
+const resolvedRecommendedBodyType = computed<ColabOnePose3DBodyType>(
+  () => props.recommendedBodyType || props.defaultBodyType || "female",
+);
+
+const explicitRecommendedBodyType = computed<ColabOnePose3DBodyType | null>(() => {
+  if (props.recommendedBodyType) return props.recommendedBodyType;
+  const aud = String(props.modelAudience || "").trim().toLowerCase();
+  if (aud && aud !== "auto") return props.defaultBodyType || "female";
+  return null;
+});
+
 async function openPose3dWorkbench(opts?: {
   editingIdx?: number | null;
   bodyType?: ColabOnePose3DBodyType;
 }) {
   if (props.disabled || props.pose3dSaving || pose3dModalLoading.value) return;
+  const fallbackBodyType = opts?.bodyType || props.defaultBodyType || "female";
   const targetIdx =
     opts && "editingIdx" in opts
       ? (opts.editingIdx ?? null)
@@ -1422,8 +1468,13 @@ async function openPose3dWorkbench(opts?: {
         return;
       }
       openTargetSlotKey = existing.slot_key;
-      nextInitialState =
-        existing.pose_data ?? createDefaultColabOnePose3DState("female");
+      if (existing.pose_data) {
+        nextInitialState = opts?.bodyType
+          ? convertColabOnePose3DStateBodyType(existing.pose_data, opts.bodyType)
+          : existing.pose_data;
+      } else {
+        nextInitialState = createDefaultColabOnePose3DState(fallbackBodyType);
+      }
       nextInitialView = existing.view || "auto";
       nextInitialNote = existing.note || "";
       nextInitialLabel = existing.label || "";
@@ -1431,15 +1482,11 @@ async function openPose3dWorkbench(opts?: {
       if ((props.pose3dItems?.length || 0) >= COLABONE_FASHION_MAX_POSE_3D) {
         return;
       }
-      nextInitialState = createDefaultColabOnePose3DState(
-        opts?.bodyType || "female",
-      );
+      nextInitialState = createDefaultColabOnePose3DState(fallbackBodyType);
     }
   } else {
     if (!canAppendNewPose3d.value) return;
-    nextInitialState = createDefaultColabOnePose3DState(
-      opts?.bodyType || "female",
-    );
+    nextInitialState = createDefaultColabOnePose3DState(fallbackBodyType);
   }
 
   pose3dModalLoadError.value = "";
@@ -1948,6 +1995,52 @@ function applyTextChip(chip: string) {
       </div>
     </div>
 
+    <!-- Pediatric vs Adult 3D Mannequin Mismatch Alert -->
+    <div
+      v-if="mismatchedPose3dEntries.length > 0"
+      class="co-pose-3d-mismatch-banner"
+      role="alert"
+      data-testid="comfy-fashion-pose3d-mismatch-banner"
+    >
+      <div class="co-pose-3d-mismatch-copy">
+        <PhWarning :size="15" weight="fill" aria-hidden="true" />
+        <span>
+          {{
+            t("comfy.pose3dQueueMismatchWarn", {
+              count: String(mismatchedPose3dEntries.length),
+              target: t(`comfy.pose3dBody_${resolvedRecommendedBodyType}`),
+            })
+          }}
+        </span>
+      </div>
+      <button
+        type="button"
+        class="co-pose-3d-mismatch-fix-btn"
+        :disabled="
+          disabled ||
+          pose3dSaving ||
+          pose3dModalLoading ||
+          !firstFixableMismatchedPose3dEntry
+        "
+        data-testid="comfy-fashion-pose3d-mismatch-fix-btn"
+        @click="
+          if (firstFixableMismatchedPose3dEntry) {
+            activeTab = 'pose3d';
+            openPose3dWorkbench({
+              editingIdx: firstFixableMismatchedPose3dEntry.idx,
+              bodyType: resolvedRecommendedBodyType,
+            });
+          }
+        "
+      >
+        {{
+          t("comfy.pose3dRowMismatchFixBtn", {
+            target: t(`comfy.pose3dBody_${resolvedRecommendedBodyType}`),
+          })
+        }}
+      </button>
+    </div>
+
     <!-- 4-Tab Mode Selector -->
     <div class="co-pose-tabs" role="tablist">
       <button
@@ -2139,6 +2232,7 @@ function applyTextChip(chip: string) {
         <button
           type="button"
           class="co-pose-chip-btn"
+          :class="{ 'is-recommended': explicitRecommendedBodyType === 'female' }"
           :disabled="!canAppendNewPose3d"
           data-testid="comfy-fashion-pose3d-quick-female"
           @click="openPose3dWorkbench({ editingIdx: null, bodyType: 'female' })"
@@ -2148,6 +2242,7 @@ function applyTextChip(chip: string) {
         <button
           type="button"
           class="co-pose-chip-btn"
+          :class="{ 'is-recommended': explicitRecommendedBodyType === 'male' }"
           :disabled="!canAppendNewPose3d"
           data-testid="comfy-fashion-pose3d-quick-male"
           @click="openPose3dWorkbench({ editingIdx: null, bodyType: 'male' })"
@@ -2157,11 +2252,22 @@ function applyTextChip(chip: string) {
         <button
           type="button"
           class="co-pose-chip-btn"
+          :class="{ 'is-recommended': explicitRecommendedBodyType === 'child' }"
           :disabled="!canAppendNewPose3d"
           data-testid="comfy-fashion-pose3d-quick-child"
           @click="openPose3dWorkbench({ editingIdx: null, bodyType: 'child' })"
         >
           {{ t("comfy.pose3dBody_child") }}
+        </button>
+        <button
+          type="button"
+          class="co-pose-chip-btn"
+          :class="{ 'is-recommended': explicitRecommendedBodyType === 'toddler' }"
+          :disabled="!canAppendNewPose3d"
+          data-testid="comfy-fashion-pose3d-quick-toddler"
+          @click="openPose3dWorkbench({ editingIdx: null, bodyType: 'toddler' })"
+        >
+          {{ t("comfy.pose3dBody_toddler") }}
         </button>
       </div>
 
@@ -2216,6 +2322,33 @@ function applyTextChip(chip: string) {
                 </span>
               </div>
               <div class="co-pose-3d-row-actions">
+                <button
+                  v-if="isPose3dShotBodyMismatch(shot)"
+                  type="button"
+                  class="co-pose-mini-btn co-pose-3d-mismatch-row-btn"
+                  :disabled="
+                    disabled ||
+                    pose3dSaving ||
+                    pose3dModalLoading ||
+                    Boolean(pose3dByKey.get(shot.slot_key)?.uploading)
+                  "
+                  :data-testid="`comfy-fashion-pose3d-fix-body-${shot.slot_key}`"
+                  @click="
+                    openPose3dWorkbench({
+                      editingIdx: idx,
+                      bodyType: resolvedRecommendedBodyType,
+                    })
+                  "
+                >
+                  <PhWarning :size="11" weight="fill" aria-hidden="true" />
+                  <span>
+                    {{
+                      t("comfy.pose3dRowMismatchFixBtn", {
+                        target: t(`comfy.pose3dBody_${resolvedRecommendedBodyType}`),
+                      })
+                    }}
+                  </span>
+                </button>
                 <button
                   type="button"
                   class="co-pose-mini-btn co-pose-3d-repose-btn"
@@ -2754,6 +2887,8 @@ function applyTextChip(chip: string) {
       :initial-label="pose3dModalInitialLabel"
       :editing-index="pose3dModalEditingIndex"
       :aspect-preset="aspectPreset"
+      :recommended-body-type="explicitRecommendedBodyType"
+      :model-audience="modelAudience"
       :saving="pose3dSaving"
       @close="closePose3dModal"
       @confirm="onPose3dModalConfirm"
@@ -4183,6 +4318,61 @@ function applyTextChip(chip: string) {
   line-height: 1.4;
   color: var(--co-danger, #dc2626);
   background: color-mix(in srgb, var(--co-danger, #dc2626) 9%, transparent);
+}
+
+.co-pose-3d-mismatch-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(217, 119, 6, 0.36);
+  background: rgba(217, 119, 6, 0.1);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.co-pose-3d-mismatch-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #b45309;
+  font-weight: 500;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+:root[data-theme="dark"] .co-pose-3d-mismatch-copy {
+  color: #fbbf24;
+}
+
+.co-pose-3d-mismatch-fix-btn,
+.co-pose-3d-mismatch-row-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid rgba(217, 119, 6, 0.45);
+  background: rgba(217, 119, 6, 0.16);
+  color: #92400e;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+:root[data-theme="dark"] .co-pose-3d-mismatch-fix-btn,
+:root[data-theme="dark"] .co-pose-3d-mismatch-row-btn {
+  color: #fde68a;
+}
+
+.co-pose-chip-btn.is-recommended {
+  border-color: var(--co-accent);
+  color: var(--co-accent-strong);
+  font-weight: 600;
 }
 
 @media (pointer: coarse) {

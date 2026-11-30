@@ -1,7 +1,9 @@
 import type { ColabOneMessageKey } from "./i18n/locales/zh-CN";
 import {
   COLABONE_POSE_3D_SUMMARY_MAX_CHARS,
+  normalizeColabOnePose3DBodyType,
   normalizeColabOnePose3DState,
+  type ColabOnePose3DBodyType,
   type ColabOnePose3DState,
 } from "./colabOnePose3DTypes";
 
@@ -117,6 +119,7 @@ export type ColabOneFashionPoseShot =
       view: ColabOneFashionPoseShotView;
       note: string;
       label?: string;
+      body_type?: ColabOnePose3DBodyType;
       pose_summary?: string;
       pose_data?: ColabOnePose3DState;
     }
@@ -716,12 +719,18 @@ export function sanitizeColabOneFashionPoseShot(
       rec.pose_data && typeof rec.pose_data === "object" && !Array.isArray(rec.pose_data)
         ? normalizeColabOnePose3DState(rec.pose_data)
         : undefined;
+    const rawBodyType =
+      poseData?.bodyType ??
+      (typeof rec.body_type === "string" && rec.body_type.trim()
+        ? normalizeColabOnePose3DBodyType(rec.body_type)
+        : undefined);
     return {
       kind: "pose3d",
       slot_key: slotKey,
       view,
       note,
       ...(label ? { label } : {}),
+      ...(rawBodyType ? { body_type: rawBodyType } : {}),
       ...(poseSummary ? { pose_summary: poseSummary } : {}),
       ...(poseData ? { pose_data: poseData } : {}),
     };

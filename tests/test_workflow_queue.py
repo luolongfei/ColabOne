@@ -800,7 +800,9 @@ def test_mid_batch_arming_exports_earlier_outputs_and_new_item_during_sync_defer
     tmp_path, monkeypatch
 ):
     monkeypatch.setenv("TBE_RUNTIME_ADDR", "127.0.0.1:9999")
-    drive = FakeDrive(connected=True)
+    # Start with Drive disconnected during task 1 so late_1.png is unexported when task 1 completes,
+    # then connect Drive and arm auto-release mid-batch to verify earlier unexported outputs are still exported.
+    drive = FakeDrive(connected=False)
     rt = _make_runtime(tmp_path, drive)
     wf_id = rt.comfy.store.list_workflows()[0]["id"]
 
@@ -830,18 +832,20 @@ def test_mid_batch_arming_exports_earlier_outputs_and_new_item_during_sync_defer
     drive.on_push = enqueue_during_first_push
     monkeypatch.setattr(rt.comfy, "run_workflow", fake_run)
 
-    # Start task 1 and queue task 2 WITHOUT auto-release initially.
+    # Start task 1 and queue task 2 WITHOUT Drive connected or auto-release armed initially.
     s1 = rt.run_comfyui_workflow({"workflow_id": wf_id})
     assert t1_started.wait(timeout=3.0)
     s2 = rt.run_comfyui_workflow({"workflow_id": wf_id})
 
-    # Finish task 1 while auto-release is still OFF.
+    # Finish task 1 while Drive is disconnected and auto-release is OFF.
     t1_release.set()
     assert _wait_until(lambda: rt.tasks[s1["id"]].state == "completed")
     assert t2_started.wait(timeout=3.0)
     assert drive.export_calls == []
 
-    # Now arm auto-release while task 2 is running.
+    # Now connect Drive and arm auto-release while task 2 is running.
+    drive.connected = True
+    drive.mode = "mount"
     rt.set_comfyui_auto_release(True)
     t2_release.set()
 
@@ -1952,4 +1956,308 @@ def test_worker_normal_exit_never_clobbers_successor_worker_or_spawns_concurrent
         assert rt._active_workflow_input_ids == set()
 
 
+def test_connected_drive_auto_exports_host_outputs_and_isolates_guests(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("TBE_RUNTIME_ADDR", "127.0.0.1:9999")
+    drive = FakeDrive(connected=True)
+    rt = _make_runtime(tmp_path, drive)
+    wf_id = rt.comfy.store.list_workflows()[0]["id"]
+
+    def run_host_and_guest(task, req):
+        name = "guest_private.png" if task.guest_share else "host_auto.png"
+        return [_record_output(rt, task, req.workflow_id, name)]
+
+    monkeypatch.setattr(rt.comfy, "run_workflow", run_host_and_guest)
+
+    # 1) Host task WITHOUT auto_release armed must auto-export to Google Drive
+    #    and persist drive_exported metadata into the store and JSON file.
+    s_host = rt.run_comfyui_workflow({"workflow_id": wf_id})
+    assert _wait_until(lambda: rt.tasks[s_host["id"]].state == "completed")
+    assert _wait_until(
+        lambda: len(drive.export_calls) == 1
+        and drive.export_calls[0]["filename"] == "host_auto.png"
+    )
+    host_oid = drive.export_calls[0]["output_id"]
+    assert _wait_until(
+        lambda: bool(rt.comfy.store.outputs.get(host_oid, {}).get("drive_exported"))
+    )
+    stored = rt.comfy.store.outputs[host_oid]
+    assert stored["drive_exported"] is True
+    assert stored["drive_path"] == "My Drive/ColabOne_Drive/outputs/host_auto.png"
+    assert stored["drive_folder"] == "ColabOne_Drive/outputs"
+    assert stored["drive_file_id"].startswith("gdrive-id-")
+    assert "drive.google.com/file/d/" in stored["drive_web_view_link"]
+    meta_on_disk = json.loads(
+        (rt.comfy.store.outputs_dir / f"{host_oid}.json").read_text(encoding="utf-8")
+    )
+    assert meta_on_disk["drive_exported"] is True
+    assert meta_on_disk["drive_path"] == stored["drive_path"]
+
+    # 2) Guest share run (skip_auto_release=True) must NOT auto-export to host Drive.
+    s_guest = rt.run_comfyui_workflow({"workflow_id": wf_id, "skip_auto_release": True})
+    assert _wait_until(lambda: rt.tasks[s_guest["id"]].state == "completed")
+    time.sleep(0.1)
+    assert len(drive.export_calls) == 1
+    guest_outputs = [
+        o for o in rt.comfy.store.list_outputs() if o["filename"] == "guest_private.png"
+    ]
+    assert len(guest_outputs) == 1
+    assert guest_outputs[0]["drive_exported"] is False
+
+    # 3) Transient auto-export failure must NOT fail the workflow task or poison auto_release,
+    #    and manual retry succeeds afterwards.
+    drive.fail_export = True
+    s_fail_exp = rt.run_comfyui_workflow({"workflow_id": wf_id})
+    assert _wait_until(lambda: rt.tasks[s_fail_exp["id"]].state == "completed")
+    assert _wait_until(lambda: not rt._auto_export_active)
+    assert rt.workflow_auto_release_status()["state"] == "idle"
+    retry_candidates = [
+        o
+        for o in rt.comfy.store.list_outputs()
+        if o["filename"] == "host_auto.png" and o["id"] != host_oid
+    ]
+    assert len(retry_candidates) == 1
+    assert retry_candidates[0]["drive_exported"] is False
+
+    drive.fail_export = False
+    retry_res = rt.export_comfy_output_to_drive(retry_candidates[0]["id"])
+    assert retry_res["ok"] is True
+    assert rt.comfy.store.outputs[retry_candidates[0]["id"]]["drive_exported"] is True
+
+
+def test_mid_batch_arming_reuses_already_auto_exported_output_without_duplicate(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("TBE_RUNTIME_ADDR", "127.0.0.1:9999")
+    drive = FakeDrive(connected=True)
+    rt = _make_runtime(tmp_path, drive)
+    wf_id = rt.comfy.store.list_workflows()[0]["id"]
+
+    t1_started = threading.Event()
+    t1_release = threading.Event()
+    t2_started = threading.Event()
+    t2_release = threading.Event()
+    call_num = 0
+
+    def fake_run(task, req):
+        nonlocal call_num
+        call_num += 1
+        idx = call_num
+        if idx == 1:
+            t1_started.set()
+            assert t1_release.wait(timeout=4.0)
+        elif idx == 2:
+            t2_started.set()
+            assert t2_release.wait(timeout=4.0)
+        return [_record_output(rt, task, req.workflow_id, f"reuse_{idx}.png")]
+
+    monkeypatch.setattr(rt.comfy, "run_workflow", fake_run)
+
+    s1 = rt.run_comfyui_workflow({"workflow_id": wf_id})
+    assert t1_started.wait(timeout=3.0)
+    s2 = rt.run_comfyui_workflow({"workflow_id": wf_id})
+
+    # Task 1 completes while Drive is connected and auto-release is OFF:
+    # reuse_1.png is auto-exported immediately.
+    t1_release.set()
+    assert _wait_until(lambda: rt.tasks[s1["id"]].state == "completed")
+    assert t2_started.wait(timeout=3.0)
+    assert _wait_until(
+        lambda: len(drive.export_calls) == 1
+        and drive.export_calls[0]["filename"] == "reuse_1.png"
+        and rt.comfy.store.outputs[drive.export_calls[0]["output_id"]]["drive_exported"]
+    )
+
+    # Now arm auto-release during task 2: reuse_1.png must NOT be uploaded twice,
+    # yet both reuse_1.png and reuse_2.png are recorded in auto_release.exported.
+    rt.set_comfyui_auto_release(True)
+    t2_release.set()
+    assert _wait_until(lambda: rt.tasks[s2["id"]].state == "completed")
+    assert _wait_until(lambda: rt.workflow_auto_release_status()["state"] == "released")
+    ar = rt.workflow_auto_release_status()
+    assert {e["filename"] for e in ar["exported"]} == {"reuse_1.png", "reuse_2.png"}
+    assert [e["filename"] for e in drive.export_calls] == ["reuse_1.png", "reuse_2.png"]
+
+
+def test_auto_drive_export_delays_idle_release_and_coordinates_with_prepare_release(
+    tmp_path, monkeypatch
+):
+    drive = FakeDrive(connected=True)
+    rt = _make_runtime(tmp_path, drive)
+    rt.idle_minutes = 1
+    rt._auto_export_release_wait_seconds = 0.2
+    wf_id = rt.comfy.store.list_workflows()[0]["id"]
+
+    first_export_started = threading.Event()
+    release_first_export = threading.Event()
+    orig_export = drive.export_output_file
+
+    def gated_export(*args, **kwargs):
+        if kwargs.get("filename") == "slow_1.png":
+            first_export_started.set()
+            assert release_first_export.wait(timeout=5.0)
+        return orig_export(*args, **kwargs)
+
+    monkeypatch.setattr(drive, "export_output_file", gated_export)
+
+    def produce_two(task, req):
+        return [
+            _record_output(rt, task, req.workflow_id, "slow_1.png"),
+            _record_output(rt, task, req.workflow_id, "slow_2.png"),
+        ]
+
+    monkeypatch.setattr(rt.comfy, "run_workflow", produce_two)
+
+    snap = rt.run_comfyui_workflow({"workflow_id": wf_id})
+    assert _wait_until(lambda: rt.tasks[snap["id"]].state == "completed")
+    assert first_export_started.wait(timeout=3.0)
+
+    # 1) While background auto-export is running/queued, GPU busy() stays False
+    #    (does not block new tasks), yet idle_status stays "active" and
+    #    claim_auto_release refuses to release!
+    assert rt.busy() is False
+    far_future = time.time() + 3600.0
+    assert rt.idle_status(now=far_future)["phase"] == "active"
+    assert rt.claim_auto_release(now=far_future) is False
+    assert rt.quiescing is False
+
+    # 2) Manual prepare_release(auto=False) times out cleanly when uploads are still active,
+    #    keeps Drive mounted, rolls back quiescing, and preserves remaining queued items!
+    with pytest.raises(RuntimeError, match="作品正在同步至 Google 云盘"):
+        rt.prepare_release(auto=False)
+    assert rt.quiescing is False
+    assert rt.release_prepared is False
+    assert drive.unmount_calls == 0
+
+    # 3) Once upload #1 completes, queued upload #2 also completes cleanly, idle leaves "active",
+    #    and manual prepare_release(auto=False) succeeds!
+    release_first_export.set()
+    assert _wait_until(lambda: not rt._has_active_auto_drive_exports())
+    assert [e["filename"] for e in drive.export_calls] == ["slow_1.png", "slow_2.png"]
+    assert rt.idle_status(now=far_future)["phase"] == "countdown"
+    assert rt.prepare_release(auto=False) == {"ok": True}
+    assert drive.unmount_calls == 1
+
+    # 4) Auto/forced prepare_release(auto=True) waits up to its bounded window, cancels remaining
+    #    queued items if stalled, and completes release without hanging.
+    drive2 = FakeDrive(connected=True)
+    rt2 = _make_runtime(tmp_path / "auto_cancel", drive2)
+    rt2._auto_export_release_wait_seconds = 0.15
+    stalled_started = threading.Event()
+    unblock_stalled = threading.Event()
+    orig_export2 = drive2.export_output_file
+    attempted_exports: list[str] = []
+
+    def stalled_export(*args, **kwargs):
+        fname = str(kwargs.get("filename") or "")
+        attempted_exports.append(fname)
+        if fname == "stall_1.png":
+            stalled_started.set()
+            unblock_stalled.wait(timeout=5.0)
+        return orig_export2(*args, **kwargs)
+
+    monkeypatch.setattr(drive2, "export_output_file", stalled_export)
+    monkeypatch.setattr(
+        rt2.comfy,
+        "run_workflow",
+        lambda task, req: [
+            _record_output(rt2, task, req.workflow_id, "stall_1.png"),
+            _record_output(rt2, task, req.workflow_id, "stall_2.png"),
+        ],
+    )
+    snap2 = rt2.run_comfyui_workflow({"workflow_id": wf_id})
+    assert _wait_until(lambda: rt2.tasks[snap2["id"]].state == "completed")
+    assert stalled_started.wait(timeout=3.0)
+    try:
+        assert rt2.prepare_release(auto=True) == {"ok": True}
+        assert drive2.unmount_calls == 1
+        assert rt2._auto_export_cancel.is_set()
+    finally:
+        unblock_stalled.set()
+        assert _wait_until(lambda: not rt2._has_active_auto_drive_exports())
+    assert attempted_exports == ["stall_1.png"]
+
+
+def test_queued_legacy_host_output_still_auto_exports_while_guest_task_runs(
+    tmp_path, monkeypatch
+):
+    """A host output saved without task_id must not be falsely skipped as a guest
+    output if a guest task becomes _active_workflow_task_id while it waits in the
+    background auto-export queue."""
+    drive = FakeDrive(connected=True)
+    rt = _make_runtime(tmp_path, drive)
+    wf_id = rt.comfy.store.list_workflows()[0]["id"]
+
+    first_started = threading.Event()
+    release_first = threading.Event()
+    guest_started = threading.Event()
+    release_guest = threading.Event()
+    orig_export = drive.export_output_file
+
+    def gated_export(*args, **kwargs):
+        if kwargs.get("filename") == "host_legacy_1.png":
+            first_started.set()
+            assert release_first.wait(timeout=5.0)
+        return orig_export(*args, **kwargs)
+
+    monkeypatch.setattr(drive, "export_output_file", gated_export)
+
+    def run_wf(task, req):
+        if task.guest_share:
+            guest_started.set()
+            assert release_guest.wait(timeout=5.0)
+            # Legacy guest save without task_id must STILL be isolated!
+            rec_g = rt.comfy.store.save_output(
+                raw=PNG_BYTES,
+                workflow_id=req.workflow_id,
+                workflow_name="Guest WF",
+                filename="guest_legacy.png",
+                elapsed=1.0,
+                prompt_id="pg",
+            )
+            with task.lock:
+                task.outputs.append(rec_g)
+            return [rec_g]
+        r1 = rt.comfy.store.save_output(
+            raw=PNG_BYTES,
+            workflow_id=req.workflow_id,
+            workflow_name="Host WF",
+            filename="host_legacy_1.png",
+            elapsed=1.0,
+            prompt_id="ph1",
+        )
+        r2 = rt.comfy.store.save_output(
+            raw=PNG_BYTES,
+            workflow_id=req.workflow_id,
+            workflow_name="Host WF",
+            filename="host_legacy_2.png",
+            elapsed=1.0,
+            prompt_id="ph2",
+        )
+        with task.lock:
+            task.outputs.extend([r1, r2])
+        return [r1, r2]
+
+    monkeypatch.setattr(rt.comfy, "run_workflow", run_wf)
+
+    s_host = rt.run_comfyui_workflow({"workflow_id": wf_id})
+    assert _wait_until(lambda: rt.tasks[s_host["id"]].state == "completed")
+    assert first_started.wait(timeout=3.0)
+
+    # Start a guest task while host_legacy_2.png is still queued behind host_legacy_1.png!
+    s_guest = rt.run_comfyui_workflow({"workflow_id": wf_id, "skip_auto_release": True})
+    assert guest_started.wait(timeout=3.0)
+
+    # Release host_legacy_1.png while guest task is active; host_legacy_2.png MUST export!
+    release_first.set()
+    assert _wait_until(lambda: not rt._has_active_auto_drive_exports())
+    release_guest.set()
+    assert _wait_until(lambda: rt.tasks[s_guest["id"]].state == "completed")
+    time.sleep(0.05)
+
+    assert [e["filename"] for e in drive.export_calls] == [
+        "host_legacy_1.png",
+        "host_legacy_2.png",
+    ]
 

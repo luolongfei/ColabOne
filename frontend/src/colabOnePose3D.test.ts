@@ -13,11 +13,13 @@ import {
   COLABONE_POSE_3D_BODY_PRESETS,
   COLABONE_POSE_3D_CAMERA_PRESETS,
   COLABONE_POSE_3D_HAND_PRESETS,
+  convertColabOnePose3DStateBodyType,
 } from "./colabOnePose3DPresets";
 import { ColabOnePose3DRig } from "./colabOnePose3DRig";
 import {
   applyColabOneHandGestureJoints,
   clampColabOneJointRotation,
+  COLABONE_POSE_3D_BODY_PROPORTIONS,
   COLABONE_POSE_3D_JOINT_IDS,
   COLABONE_POSE_3D_JOINT_META,
   COLABONE_POSE_3D_SUMMARY_MAX_CHARS,
@@ -28,9 +30,13 @@ import {
   getColabOneHandFingerCurl,
   getColabOneHandSpread,
   inferColabOnePose3DView,
+  isColabOnePediatricAudience,
+  isColabOnePediatricPose3DBodyType,
   mirrorColabOnePose3DState,
+  normalizeColabOnePose3DBodyType,
   normalizeColabOnePose3DState,
   resolveColabOnePose3DAspect,
+  resolveColabOnePose3DBodyTypeForAudience,
   setColabOneHandFingerCurl,
   setColabOneHandSpread,
   unwrapAndClampColabOneJointRotation,
@@ -131,15 +137,20 @@ describe("ColabOne 3D Articulated Mannequin Pose Engine", () => {
     expect(inferColabOnePose3DView(closeup)).toBe("detail");
   });
 
-  it("builds all 3 body types, solves 2-bone arm/leg IK accurately without inverting joints, and snaps to ground", () => {
+  it("builds all 4 body types, solves 2-bone arm/leg IK accurately without inverting joints, and snaps to ground", () => {
     const rig = new ColabOnePose3DRig("female");
     try {
-      for (const bt of ["female", "male", "child"] as const) {
+      const meshCounts: Record<string, number> = {};
+      for (const bt of ["female", "male", "child", "toddler"] as const) {
         const s = createDefaultColabOnePose3DState(bt);
         rig.applyState(s);
         expect(rig.joints.size).toBe(51);
         expect(rig.selectableMeshes.length).toBeGreaterThan(70);
+        meshCounts[bt] = rig.selectableMeshes.length;
       }
+      // Pediatric rigs omit the adult dorsal hand ridge (2 meshes) and toddler also omits the clavicle bar
+      expect(meshCounts.child).toBeLessThan(meshCounts.female);
+      expect(meshCounts.toddler).toBeLessThan(meshCounts.child);
 
       // Test Left Arm 2-bone IK reaching a front-raised hand target
       const base = createDefaultColabOnePose3DState("female");
@@ -242,10 +253,10 @@ describe("ColabOne 3D Articulated Mannequin Pose Engine", () => {
     expect(pruneColabOneFashionPoseShotsForMedia(only3d, [])).toBe("");
   });
 
-  it("grounds all 36 body preset x bodyType combinations on y=0 and verifies anatomical FK placement", () => {
+  it("grounds all 48 body preset x bodyType combinations on y=0 and verifies anatomical FK placement", () => {
     const rig = new ColabOnePose3DRig("female");
     try {
-      for (const bt of ["female", "male", "child"] as const) {
+      for (const bt of ["female", "male", "child", "toddler"] as const) {
         // Neutral standing pose rests flush on the ground plane
         const neutral = createDefaultColabOnePose3DState(bt);
         expect(neutral.presetId).toBeUndefined();
@@ -253,7 +264,7 @@ describe("ColabOne 3D Articulated Mannequin Pose Engine", () => {
         const neutralBox = new THREE.Box3().setFromObject(rig.root);
         expect(Math.abs(neutralBox.min.y), `neutral ${bt} ground`).toBeLessThan(0.015);
 
-        // Every body preset across all 3 body types rests flush on y=0
+        // Every body preset across all 4 body types rests flush on y=0
         for (const preset of COLABONE_POSE_3D_BODY_PRESETS) {
           const s = preset.build(bt);
           rig.applyState(s);
@@ -873,6 +884,8 @@ describe("ColabOne 3D Articulated Mannequin Pose Engine", () => {
     const wireParsed = JSON.parse(String(overrides[COLABONE_FASHION_POSE_SHOTS_KEY] || "[]"));
     expect(wireParsed[0].pose_summary).not.toContain("STALE SUMMARY");
     expect(wireParsed[0].pose_summary).toContain("both hands resting on hips");
+    expect(wireParsed[0].body_type).toBe("female");
+    expect(wireParsed[0].pose_data).toBeUndefined();
     expect(wireParsed[1].pose_summary).toBe("Fallback summary when pose_data is absent.");
 
     // Control / bidi / BOM stripping + surrogate-safe Unicode code-point truncation
@@ -896,5 +909,181 @@ describe("ColabOne 3D Articulated Mannequin Pose Engine", () => {
     // Must never end with an unpaired UTF-16 surrogate
     const lastCode = cleanSum.charCodeAt(cleanSum.length - 1);
     expect(lastCode < 0xd800 || lastCode > 0xdbff).toBe(true);
+  });
+
+  it("enforces age-accurate pediatric and adult hand anthropometry and audience body-type resolution", () => {
+    const metrics = (bt: "female" | "male" | "child" | "toddler") => {
+      const p = COLABONE_POSE_3D_BODY_PROPORTIONS[bt];
+      const middleLen = 0.084 * p.fingerScale + 0.0052 * p.fingerWidthScale;
+      const handLen = p.palmLength + middleLen;
+      const headHeight = p.headRadiusY * 1.9;
+      return {
+        middleToPalm: middleLen / p.palmLength,
+        palmWidthToHand: p.palmWidth / handLen,
+        handToHead: handLen / headHeight,
+        fingerGap: p.palmWidth * 0.24 - 0.0176 * p.fingerWidthScale,
+      };
+    };
+
+    const toddler = metrics("toddler");
+    const child = metrics("child");
+    const female = metrics("female");
+    const male = metrics("male");
+
+    // Toddler & child have shorter fingers relative to palm, wider softer palms, and smaller hand/head ratios
+    expect(toddler.middleToPalm).toBeGreaterThan(0.7);
+    expect(toddler.middleToPalm).toBeLessThan(0.79);
+    expect(toddler.handToHead).toBeLessThan(0.6);
+    expect(toddler.palmWidthToHand).toBeGreaterThan(0.49);
+
+    expect(child.middleToPalm).toBeGreaterThan(0.74);
+    expect(child.middleToPalm).toBeLessThan(0.83);
+    expect(child.handToHead).toBeLessThan(0.7);
+    expect(child.palmWidthToHand).toBeGreaterThan(0.47);
+
+    expect(female.middleToPalm).toBeGreaterThan(0.82);
+    expect(female.middleToPalm).toBeLessThan(0.9);
+    expect(male.middleToPalm).toBeGreaterThan(0.82);
+    expect(male.middleToPalm).toBeLessThan(0.9);
+
+    // Monotonic hand-to-head progression from toddler to adult
+    expect(toddler.handToHead).toBeLessThan(child.handToHead);
+    expect(child.handToHead).toBeLessThan(female.handToHead);
+    expect(female.handToHead).toBeLessThan(male.handToHead);
+
+    // Zero finger interpenetration at MCP webbing on all 4 body types
+    expect(toddler.fingerGap).toBeGreaterThan(0);
+    expect(child.fingerGap).toBeGreaterThan(0);
+    expect(female.fingerGap).toBeGreaterThan(0);
+    expect(male.fingerGap).toBeGreaterThan(0);
+
+    // Audience mapping & pediatric guard helpers
+    expect(normalizeColabOnePose3DBodyType("toddler")).toBe("toddler");
+    expect(resolveColabOnePose3DBodyTypeForAudience("kids_toddler")).toBe("toddler");
+    expect(resolveColabOnePose3DBodyTypeForAudience("kids_young")).toBe("toddler");
+    expect(resolveColabOnePose3DBodyTypeForAudience("kids_older")).toBe("child");
+    expect(resolveColabOnePose3DBodyTypeForAudience("kids_teen")).toBe("child");
+    expect(resolveColabOnePose3DBodyTypeForAudience("adult_male")).toBe("male");
+    expect(resolveColabOnePose3DBodyTypeForAudience("adult_female")).toBe("female");
+    expect(resolveColabOnePose3DBodyTypeForAudience("auto")).toBe("female");
+
+    expect(isColabOnePediatricAudience("kids_toddler")).toBe(true);
+    expect(isColabOnePediatricAudience("kids_young")).toBe(true);
+    expect(isColabOnePediatricAudience("kids_older")).toBe(true);
+    expect(isColabOnePediatricAudience("adult_female")).toBe(false);
+    expect(isColabOnePediatricPose3DBodyType("toddler")).toBe(true);
+    expect(isColabOnePediatricPose3DBodyType("child")).toBe(true);
+    expect(isColabOnePediatricPose3DBodyType("female")).toBe(false);
+
+    // pose_data.bodyType takes precedence over any stale top-level body_type string during sanitization
+    const parsedPref = parseColabOneFashionPoseShots(
+      JSON.stringify([
+        {
+          kind: "pose3d",
+          slot_key: "pipeline.pose_3d_1",
+          view: "detail",
+          note: "",
+          body_type: "female",
+          pose_data: createDefaultColabOnePose3DState("toddler"),
+        },
+      ]),
+    );
+    expect(parsedPref).toHaveLength(1);
+    expect(parsedPref![0].kind === "pose3d" && parsedPref![0].body_type).toBe("toddler");
+    expect(parsedPref![0].kind === "pose3d" && parsedPref![0].pose_data?.bodyType).toBe("toddler");
+
+    // Converting grounded adult presets (seated & chin-rest) to toddler re-grounds cleanly on y = 0
+    const rig = new ColabOnePose3DRig("toddler");
+    try {
+      for (const presetId of ["seated_editorial", "chin_rest_closeup"] as const) {
+        const adult = COLABONE_POSE_3D_BODY_PRESETS.find((p) => p.id === presetId)!.build("female");
+        const converted = convertColabOnePose3DStateBodyType(adult, "toddler");
+        expect(converted.bodyType).toBe("toddler");
+        rig.applyState(converted);
+        const box = new THREE.Box3().setFromObject(rig.root);
+        expect(Math.abs(box.min.y), `converted ${presetId} minY=${box.min.y}`).toBeLessThan(0.025);
+      }
+
+      // Converting an airborne jump keeps positive ground clearance proportionally
+      const jump = createDefaultColabOnePose3DState("female");
+      jump.rootPosition = [0, 0.35, 0];
+      const convertedJump = convertColabOnePose3DStateBodyType(jump, "toddler");
+      rig.applyState(convertedJump);
+      const jumpBox = new THREE.Box3().setFromObject(rig.root);
+      expect(jumpBox.min.y).toBeGreaterThan(0.15);
+      expect(jumpBox.min.y).toBeLessThan(0.30);
+
+      // Converting a custom kneeling pose (knees grounded on y = 0, feet lifted behind!) keeps knees
+      // flush on y = 0 across every target bodyType with zero sinking or floating.
+      const femaleRig = new ColabOnePose3DRig("female");
+      try {
+        const kneelingBase = normalizeColabOnePose3DState({
+          ...createDefaultColabOnePose3DState("female"),
+          joints: {
+            leftThigh: [0.05, 0, 0],
+            rightThigh: [0.05, 0, 0],
+            leftShin: [1.55, 0, 0],
+            rightShin: [1.55, 0, 0],
+          },
+        });
+        const groundedKneeling = femaleRig.snapStateToGround(kneelingBase);
+        for (const targetBt of ["toddler", "child", "male"] as const) {
+          const convertedKneel = convertColabOnePose3DStateBodyType(groundedKneeling, targetBt);
+          rig.applyState(convertedKneel);
+          const kneelBox = new THREE.Box3().setFromObject(rig.root);
+          expect(
+            Math.abs(kneelBox.min.y),
+            `converted kneeling -> ${targetBt} minY=${kneelBox.min.y}`,
+          ).toBeLessThan(0.025);
+        }
+
+        // Converting a pose where the outstretched INDEX finger touches y = 0 while middle/ring/pinky
+        // fingers are curled (Colleague Round-2 Finding #4) must ground cleanly with zero penetration.
+        const toddlerRig = new ColabOnePose3DRig("toddler");
+        try {
+          const indexTouchRaw = normalizeColabOnePose3DState({
+            ...createDefaultColabOnePose3DState("toddler"),
+            joints: {
+              hips: [1.35, 0, 0],
+              spine: [0.35, 0, 0],
+              leftUpperArm: [-1.45, 0, 0],
+              leftForearm: [0, 0, 0],
+              leftHand: [0, 0, 0],
+              // Keep index straight down while curling middle/ring/pinky tightly into palm
+              leftIndex1: [0, 0, 0],
+              leftIndex2: [0, 0, 0],
+              leftIndex3: [0, 0, 0],
+              leftMiddle1: [0, 0, -1.45],
+              leftMiddle2: [0, 0, -1.55],
+              leftMiddle3: [0, 0, -1.1],
+              leftRing1: [0, 0, -1.45],
+              leftRing2: [0, 0, -1.55],
+              leftRing3: [0, 0, -1.1],
+              leftPinky1: [0, 0, -1.45],
+              leftPinky2: [0, 0, -1.55],
+              leftPinky3: [0, 0, -1.1],
+              leftThigh: [-1.1, 0, 0],
+              leftShin: [1.5, 0, 0],
+              rightThigh: [-1.1, 0, 0],
+              rightShin: [1.5, 0, 0],
+            },
+          });
+          const groundedIndexTouch = toddlerRig.snapStateToGround(indexTouchRaw);
+          const convertedIndexTouch = convertColabOnePose3DStateBodyType(groundedIndexTouch, "female");
+          femaleRig.applyState(convertedIndexTouch);
+          const indexBox = new THREE.Box3().setFromObject(femaleRig.root);
+          expect(
+            Math.abs(indexBox.min.y),
+            `converted index-touch toddler -> female minY=${indexBox.min.y}`,
+          ).toBeLessThan(0.015);
+        } finally {
+          toddlerRig.dispose();
+        }
+      } finally {
+        femaleRig.dispose();
+      }
+    } finally {
+      rig.dispose();
+    }
   });
 });

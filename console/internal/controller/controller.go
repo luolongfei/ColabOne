@@ -175,11 +175,16 @@ type ColabOneController struct {
 
 	aiProviderHTTPClient *http.Client
 
-	localOutputExportMu sync.Mutex
-	localOutputsMu      sync.Mutex
-	localOutputsIndex   *colabOneLocalOutputsIndex
-	localTasksMu        sync.Mutex
-	localTasks          map[string]*colabOneLocalTask
+	localOutputExportMu   sync.Mutex
+	localAutoExportMu     sync.Mutex
+	localAutoExportQueue  []colabOneLocalAutoExportItem
+	localAutoExportQueued map[string]bool
+	localAutoExportActive bool
+	localAutoExportCancel context.CancelFunc
+	localOutputsMu        sync.Mutex
+	localOutputsIndex     *colabOneLocalOutputsIndex
+	localTasksMu          sync.Mutex
+	localTasks            map[string]*colabOneLocalTask
 
 	fashionModelsOpSem chan struct{}
 	fashionModelsMu    sync.Mutex
@@ -1463,6 +1468,7 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 	c.ttsPreviewCacheMu.Unlock()
 
 	c.resetOutputCacheForAccountSwitch()
+	c.resetLocalAutoExportForAccountSwitch()
 
 	var pendingLogs []pendingActivityLog
 	c.mu.Lock()
@@ -1510,6 +1516,7 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 	// so any flight started in the brief window before c.mu.Lock() is cancelled and cannot
 	// commit Account A's bytes into Account B's cache namespace.
 	c.resetOutputCacheForAccountSwitch()
+	c.resetLocalAutoExportForAccountSwitch()
 
 	c.flushActivityLogs(pendingLogs)
 	c.resetMonitorToAuto(true, true)

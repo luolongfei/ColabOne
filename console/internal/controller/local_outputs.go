@@ -711,13 +711,52 @@ func (c *ColabOneController) driveDownloadFileBytes(ctx context.Context, token, 
 	return data, nil
 }
 
+type colabOneLocalAutoExportItem struct {
+	ID         string
+	AccountKey string
+	AccountGen uint64
+}
+
+var errLocalOutputAccountChanged = errors.New("Google 账号已变更，请重新导出作品")
+
 func (c *ColabOneController) exportLocalAPIOutputToDrive(ctx context.Context, identity string) (map[string]any, error) {
+	return c.exportLocalAPIOutputToDriveForAccount(ctx, identity, "", 0, false)
+}
+
+func (c *ColabOneController) exportLocalAPIOutputToDriveForAccount(
+	ctx context.Context,
+	identity string,
+	expectedAccountKey string,
+	expectedAccountGen uint64,
+	enforceExpectedAccount bool,
+) (map[string]any, error) {
 	c.localOutputExportMu.Lock()
 	defer c.localOutputExportMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	accountGen := c.accountGen.Load()
 	accountKey := c.currentDriveAccountKey()
+	if enforceExpectedAccount {
+		if expectedAccountKey == "" || accountKey != expectedAccountKey || accountGen != expectedAccountGen {
+			return nil, errLocalOutputAccountChanged
+		}
+	}
+	checkAccount := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if c.currentDriveAccountKey() != accountKey {
+			return errLocalOutputAccountChanged
+		}
+		if enforceExpectedAccount && c.accountGen.Load() != expectedAccountGen {
+			return errLocalOutputAccountChanged
+		}
+		if !enforceExpectedAccount && c.accountGen.Load() != accountGen {
+			return errLocalOutputAccountChanged
+		}
+		return nil
+	}
 	cleanID := strings.ToLower(strings.TrimSpace(identity))
 	c.localOutputsMu.Lock()
 	var rec ColabOneLocalAPIOutputRecord
@@ -754,8 +793,8 @@ func (c *ColabOneController) exportLocalAPIOutputToDrive(ctx context.Context, id
 	if err != nil {
 		return nil, err
 	}
-	if c.currentDriveAccountKey() != accountKey {
-		return nil, errors.New("Google 账号已变更，请重新导出作品")
+	if err := checkAccount(); err != nil {
+		return nil, err
 	}
 	filePath := filepath.Join(c.localOutputsDir(), rec.ID+"."+rec.Extension)
 	rawBytes, _, err := readRegularFileBounded(filePath, colabOneLocalOutputsMaxFileSize)
@@ -771,6 +810,9 @@ func (c *ColabOneController) exportLocalAPIOutputToDrive(ctx context.Context, id
 	if err != nil {
 		return nil, err
 	}
+	if err := checkAccount(); err != nil {
+		return nil, err
+	}
 	uploaded, err := c.driveUploadMultipartFile(ctx, token, quotaProject, outputsID, rec.Filename, rec.Mime, rawBytes)
 	if err != nil {
 		return nil, err
@@ -781,8 +823,10 @@ func (c *ColabOneController) exportLocalAPIOutputToDrive(ctx context.Context, id
 
 	c.localOutputsMu.Lock()
 	var persistErr error
+	stillExists := false
 	if c.localOutputsIndex != nil {
 		if item, ok := c.localOutputsIndex.Items[cleanID]; ok && item != nil {
+			stillExists = true
 			previous := *item
 			item.DriveExported = true
 			item.DriveAccountKey = accountKey
@@ -797,6 +841,18 @@ func (c *ColabOneController) exportLocalAPIOutputToDrive(ctx context.Context, id
 		}
 	}
 	c.localOutputsMu.Unlock()
+	if !stillExists {
+		if strings.TrimSpace(uploaded.ID) != "" && c.currentDriveAccountKey() == accountKey {
+			baseCtx := c.rootCtx
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			trashCtx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+			_, _ = c.trashDriveFileIDs(trashCtx, uploaded.ID)
+			cancel()
+		}
+		return nil, errors.New("未找到本地 API 作品记录")
+	}
 	if persistErr != nil {
 		return nil, fmt.Errorf("作品已上传至 Google 云盘，但保存本地导出记录失败：%w", persistErr)
 	}
@@ -811,8 +867,162 @@ func (c *ColabOneController) exportLocalAPIOutputToDrive(ctx context.Context, id
 		"drive_web_view_link": sanitizeDriveWebViewLink(uploaded.WebViewLink),
 		"size":                rec.Size,
 	}
-	c.log(fmt.Sprintf("已将本地 API 作品直传至 Google 云盘：My Drive / %s / %s", remoteFolder, rec.Filename), "云盘", "info")
+	if c.activity != nil {
+		c.log(fmt.Sprintf("已将本地 API 作品直传至 Google 云盘：My Drive / %s / %s", remoteFolder, rec.Filename), "云盘", "info")
+	}
 	return res, nil
+}
+
+func (c *ColabOneController) resetLocalAutoExportForAccountSwitch() {
+	c.localAutoExportMu.Lock()
+	c.localAutoExportQueue = nil
+	c.localAutoExportQueued = nil
+	cancel := c.localAutoExportCancel
+	c.localAutoExportCancel = nil
+	c.localAutoExportMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (c *ColabOneController) triggerBackgroundLocalAPIOutputDriveExport(identity string) {
+	cleanID := strings.ToLower(strings.TrimSpace(identity))
+	if !reHex32ID.MatchString(cleanID) {
+		return
+	}
+	if (c.stop != nil && c.stop.IsSet()) || (c.rootCtx != nil && c.rootCtx.Err() != nil) {
+		return
+	}
+	if !c.background && c.driveAPIBaseURL == "" {
+		return
+	}
+	canDirect, _ := c.driveDirectReadReady()
+	if !canDirect {
+		return
+	}
+	accountGen := c.accountGen.Load()
+	accountKey := c.currentDriveAccountKey()
+	if accountKey == "" || c.accountGen.Load() != accountGen {
+		return
+	}
+	queueKey := fmt.Sprintf("%d|%s|%s", accountGen, accountKey, cleanID)
+	entry := colabOneLocalAutoExportItem{
+		ID:         cleanID,
+		AccountKey: accountKey,
+		AccountGen: accountGen,
+	}
+	c.localAutoExportMu.Lock()
+	if c.accountGen.Load() != accountGen {
+		c.localAutoExportMu.Unlock()
+		return
+	}
+	if c.localAutoExportQueued == nil {
+		c.localAutoExportQueued = make(map[string]bool)
+	}
+	if c.localAutoExportQueued[queueKey] {
+		c.localAutoExportMu.Unlock()
+		return
+	}
+	c.localAutoExportQueued[queueKey] = true
+	c.localAutoExportQueue = append(c.localAutoExportQueue, entry)
+	if c.localAutoExportActive {
+		c.localAutoExportMu.Unlock()
+		return
+	}
+	c.localAutoExportActive = true
+	c.localAutoExportMu.Unlock()
+
+	if !c.spawn(func() {
+		c.runLocalAPIOutputDriveAutoExportWorker()
+	}) {
+		c.localAutoExportMu.Lock()
+		c.localAutoExportActive = false
+		delete(c.localAutoExportQueued, queueKey)
+		for i, item := range c.localAutoExportQueue {
+			if item == entry {
+				c.localAutoExportQueue = append(c.localAutoExportQueue[:i], c.localAutoExportQueue[i+1:]...)
+				break
+			}
+		}
+		c.localAutoExportMu.Unlock()
+	}
+}
+
+func (c *ColabOneController) runLocalAPIOutputDriveAutoExportWorker() {
+	released := false
+	defer func() {
+		if !released {
+			c.localAutoExportMu.Lock()
+			c.localAutoExportCancel = nil
+			c.localAutoExportActive = false
+			c.localAutoExportMu.Unlock()
+		}
+	}()
+	for {
+		c.localAutoExportMu.Lock()
+		if (c.stop != nil && c.stop.IsSet()) || (c.rootCtx != nil && c.rootCtx.Err() != nil) {
+			c.localAutoExportQueue = nil
+			c.localAutoExportQueued = nil
+			c.localAutoExportCancel = nil
+			c.localAutoExportActive = false
+			released = true
+			c.localAutoExportMu.Unlock()
+			return
+		}
+		if len(c.localAutoExportQueue) == 0 {
+			c.localAutoExportCancel = nil
+			c.localAutoExportActive = false
+			released = true
+			c.localAutoExportMu.Unlock()
+			return
+		}
+		item := c.localAutoExportQueue[0]
+		c.localAutoExportQueue = c.localAutoExportQueue[1:]
+		delete(c.localAutoExportQueued, fmt.Sprintf("%d|%s|%s", item.AccountGen, item.AccountKey, item.ID))
+		c.localAutoExportMu.Unlock()
+
+		if c.accountGen.Load() != item.AccountGen || c.currentDriveAccountKey() != item.AccountKey {
+			continue
+		}
+		canDirect, _ := c.driveDirectReadReady()
+		if !canDirect {
+			continue
+		}
+		if !c.hasLocalAPIOutput(item.ID) {
+			continue
+		}
+		baseCtx := c.rootCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		exportCtx, cancel := context.WithTimeout(baseCtx, 120*time.Second)
+		c.localAutoExportMu.Lock()
+		if c.accountGen.Load() != item.AccountGen {
+			c.localAutoExportMu.Unlock()
+			cancel()
+			continue
+		}
+		c.localAutoExportCancel = cancel
+		c.localAutoExportMu.Unlock()
+
+		_, err := c.exportLocalAPIOutputToDriveForAccount(exportCtx, item.ID, item.AccountKey, item.AccountGen, true)
+
+		c.localAutoExportMu.Lock()
+		c.localAutoExportCancel = nil
+		c.localAutoExportMu.Unlock()
+		cancel()
+
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, errLocalOutputAccountChanged) ||
+				(c.stop != nil && c.stop.IsSet()) || (c.rootCtx != nil && c.rootCtx.Err() != nil) ||
+				!c.hasLocalAPIOutput(item.ID) {
+				continue
+			}
+			if c.activity != nil {
+				c.log(fmt.Sprintf("本地 API 作品自动同步至 Google 云盘失败（可在作品卡片手动重试）：%s", SafeMessage(err.Error())), "云盘", "warning")
+			}
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1039,15 +1249,21 @@ func (c *ColabOneController) cancelLocalTask(taskID string) (map[string]any, boo
 // late provider response or revive its terminal state.
 func (c *ColabOneController) saveLocalTaskOutput(ctx context.Context, taskID string, rec ColabOneLocalAPIOutputRecord, data []byte) (*ColabOneLocalAPIOutputRecord, error) {
 	c.localTasksMu.Lock()
-	defer c.localTasksMu.Unlock()
 	if err := ctx.Err(); err != nil {
+		c.localTasksMu.Unlock()
 		return nil, err
 	}
 	t := c.localTasks[taskID]
 	if t == nil || t.State != "running" {
+		c.localTasksMu.Unlock()
 		return nil, context.Canceled
 	}
-	return c.saveLocalAPIOutput(rec, data)
+	saved, err := c.saveLocalAPIOutput(rec, data)
+	c.localTasksMu.Unlock()
+	if err == nil && saved != nil {
+		c.triggerBackgroundLocalAPIOutputDriveExport(saved.ID)
+	}
+	return saved, err
 }
 
 func (c *ColabOneController) mergeLocalTasksIntoRuntime(rt map[string]any) {

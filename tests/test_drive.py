@@ -6,6 +6,7 @@ import io
 import json
 import os
 import subprocess
+import time
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -1692,3 +1693,130 @@ def test_drive_space_cache_generation_and_copy_vanished_dst_and_sync_switch(
     assert rt._drive_restored_backend == ("rclone_sync", "ColabOne_Drive")
 
 
+def test_colab_drivefs_auto_exports_generated_output_on_save(
+    tmp_path, spec, monkeypatch
+):
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+    (catalog / "presets.json").write_text(json.dumps([spec.model_dump()]))
+    (catalog / "engine.json").write_text('{"tag":"test","assets":[]}')
+    (catalog / "comfyui.json").write_text(
+        json.dumps(
+            {
+                "repo": "https://github.com/Comfy-Org/ComfyUI.git",
+                "tag": "test",
+                "commit": "a" * 40,
+                "port": 8188,
+                "proxy_port": 8189,
+                "templates": [],
+            }
+        )
+    )
+    mydrive = tmp_path / "drive" / "MyDrive"
+    mydrive.mkdir(parents=True)
+    vm_root = tmp_path / "vm"
+    drive = ColabOneDrive(vm_root, catalog, mount_root=mydrive)
+    monkeypatch.setattr(drive, "is_colab_drivefs_mounted", lambda: True)
+
+    rt = ColabOneRuntime(vm_root, catalog, drive=drive)
+    rt.connect_drive()
+
+    output_rec = rt.comfy.store.save_output(
+        raw=_sample_png_bytes(),
+        workflow_id="wf-auto",
+        workflow_name="自动云盘同步测试",
+        filename="auto_drivefs.png",
+        elapsed=1.8,
+        prompt_id="prompt-auto-drivefs",
+    )
+    oid = output_rec["id"]
+    exported_file = mydrive / COLABONE_DRIVEFS_FOLDER / "outputs" / "auto_drivefs.png"
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if exported_file.is_file() and rt.comfy.store.outputs.get(oid, {}).get(
+            "drive_exported"
+        ):
+            break
+        time.sleep(0.02)
+
+    assert exported_file.is_file()
+    stored = rt.comfy.store.outputs[oid]
+    assert stored["drive_exported"] is True
+    assert (
+        stored["drive_path"]
+        == f"My Drive/{COLABONE_DRIVEFS_FOLDER}/outputs/auto_drivefs.png"
+    )
+    assert stored["drive_mode"] == "colab_drivefs"
+
+
+def test_reexport_across_drive_modes_replaces_stale_file_id_and_link(
+    tmp_path, spec, monkeypatch
+):
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+    (catalog / "presets.json").write_text(json.dumps([spec.model_dump()]))
+    (catalog / "engine.json").write_text('{"tag":"test","assets":[]}')
+    (catalog / "comfyui.json").write_text(
+        json.dumps(
+            {
+                "repo": "https://github.com/Comfy-Org/ComfyUI.git",
+                "tag": "test",
+                "commit": "a" * 40,
+                "port": 8188,
+                "proxy_port": 8189,
+                "templates": [],
+            }
+        )
+    )
+    mydrive = tmp_path / "drive" / "MyDrive"
+    mydrive.mkdir(parents=True)
+    vm_root = tmp_path / "vm"
+    drive = ColabOneDrive(vm_root, catalog, mount_root=mydrive)
+    rt = ColabOneRuntime(vm_root, catalog, drive=drive)
+
+    rec = rt.comfy.store.save_output(
+        raw=_sample_png_bytes(),
+        workflow_id="wf-mode-switch",
+        workflow_name="切换模式测试",
+        filename="switch_shot.png",
+        elapsed=1.2,
+        prompt_id="prompt-switch",
+    )
+    oid = rec["id"]
+
+    # 1) Simulate initial export via rclone (populates drive_file_id and drive_web_view_link).
+    updated_rclone = rt.comfy.store.mark_output_drive_exported(
+        oid,
+        drive_path=f"My Drive/{COLABONE_DRIVE_FOLDER}/outputs/switch_shot.png",
+        drive_folder=f"{COLABONE_DRIVE_FOLDER}/outputs",
+        drive_file_id="old-rclone-fid-12345",
+        drive_web_view_link="https://drive.google.com/file/d/old-rclone-fid-12345/view",
+        drive_mode="rclone_sync",
+    )
+    assert updated_rclone is not None
+    assert updated_rclone["drive_file_id"] == "old-rclone-fid-12345"
+    assert "old-rclone-fid-12345" in updated_rclone["drive_web_view_link"]
+
+    # 2) Switch to Colab DriveFS and re-export: DriveFS result has no file_id or link,
+    #    so stale rclone ID and link MUST be cleared rather than mixed with the new path.
+    monkeypatch.setattr(drive, "is_colab_drivefs_mounted", lambda: True)
+    rt.connect_drive()
+    res = rt.export_comfy_output_to_drive(oid)
+    assert res["ok"] is True
+    assert res["mode"] == "colab_drivefs"
+    stored = rt.comfy.store.outputs[oid]
+    assert stored["drive_exported"] is True
+    assert stored["drive_mode"] == "colab_drivefs"
+    assert stored["drive_folder"] == f"{COLABONE_DRIVEFS_FOLDER}/outputs"
+    assert (
+        stored["drive_path"]
+        == f"My Drive/{COLABONE_DRIVEFS_FOLDER}/outputs/switch_shot.png"
+    )
+    assert stored["drive_file_id"] == ""
+    assert stored["drive_web_view_link"] == ""
+    meta_on_disk = json.loads(
+        (rt.comfy.store.outputs_dir / f"{oid}.json").read_text(encoding="utf-8")
+    )
+    assert meta_on_disk["drive_file_id"] == ""
+    assert meta_on_disk["drive_web_view_link"] == ""

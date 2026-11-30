@@ -24,6 +24,7 @@ import {
   PhSlidersHorizontal,
   PhSparkle,
   PhSpinnerGap,
+  PhWarning,
   PhX,
 } from "@phosphor-icons/vue";
 import {
@@ -34,6 +35,7 @@ import {
   COLABONE_POSE_3D_BODY_PRESETS,
   COLABONE_POSE_3D_CAMERA_PRESETS,
   COLABONE_POSE_3D_HAND_PRESETS,
+  convertColabOnePose3DStateBodyType,
 } from "./colabOnePose3DPresets";
 import {
   applyColabOneHandGestureJoints,
@@ -50,9 +52,12 @@ import {
   getColabOneHandSpread,
   getColabOneMirrorJointId,
   inferColabOnePose3DView,
+  isColabOnePediatricAudience,
+  isColabOnePediatricPose3DBodyType,
   mirrorColabOnePose3DState,
   normalizeColabOnePose3DState,
   resolveColabOnePose3DAspect,
+  resolveColabOnePose3DBodyTypeForAudience,
   roundRad,
   setColabOneHandFingerCurl,
   setColabOneHandSpread,
@@ -90,6 +95,8 @@ const props = withDefaults(
     editingIndex?: number | null;
     aspectPreset?: string;
     saving?: boolean;
+    recommendedBodyType?: ColabOnePose3DBodyType | null;
+    modelAudience?: string;
   }>(),
   {
     initialState: null,
@@ -99,6 +106,8 @@ const props = withDefaults(
     editingIndex: null,
     aspectPreset: "3x4_2k",
     saving: false,
+    recommendedBodyType: null,
+    modelAudience: "auto",
   },
 );
 
@@ -122,7 +131,7 @@ const FINGER_NAMES: readonly ColabOnePose3DFingerName[] = [
   "pinky",
 ];
 
-const BODY_TYPES: readonly ColabOnePose3DBodyType[] = ["female", "male", "child"];
+const BODY_TYPES: readonly ColabOnePose3DBodyType[] = ["female", "male", "child", "toddler"];
 
 const BODY_REGIONS: readonly BodyRegionTab[] = [
   "torso",
@@ -196,6 +205,20 @@ let openMountGen = 0;
 const aspectInfo = computed(() => resolveColabOnePose3DAspect(props.aspectPreset));
 
 const inferredView = computed(() => inferColabOnePose3DView(poseState.value));
+
+const targetRecommendedBodyType = computed<ColabOnePose3DBodyType | null>(() => {
+  if (props.recommendedBodyType) return props.recommendedBodyType;
+  if (props.modelAudience && props.modelAudience !== "auto") {
+    return resolveColabOnePose3DBodyTypeForAudience(props.modelAudience);
+  }
+  return null;
+});
+
+const hasPediatricBodyMismatch = computed(
+  () =>
+    isColabOnePediatricAudience(props.modelAudience) &&
+    !isColabOnePediatricPose3DBodyType(poseState.value.bodyType),
+);
 
 const isBusy = computed(() => capturing.value || props.saving);
 
@@ -409,37 +432,24 @@ function handleRedo(): void {
 
 function handleSelectBodyType(bt: ColabOnePose3DBodyType): void {
   if (poseState.value.bodyType === bt) return;
-  const matchedPreset = poseState.value.presetId
-    ? COLABONE_POSE_3D_BODY_PRESETS.find((p) => p.id === poseState.value.presetId)
-    : undefined;
-  let next: ColabOnePose3DState;
-  const defCam = defaultColabOnePose3DCamera(bt);
-  if (matchedPreset) {
-    // Rebuild starter preset cleanly for the target body proportions (re-grounding seated/bent poses accurately)
-    next = matchedPreset.build(bt);
-  } else {
-    next = cloneColabOnePose3DState(poseState.value);
-    next.bodyType = bt;
-    next.camera = {
-      ...next.camera,
-      distance: defCam.distance,
-      target: defCam.target,
-    };
+  // Convert from the main composition camera (not temporary hand-focus zoom) so switching bodyType
+  // preserves custom joint edits, close-up framing, and airborne jump clearance while re-grounding
+  // grounded poses cleanly onto y = 0.
+  const sourceState = cloneColabOnePose3DState(poseState.value);
+  if (handFocusSide.value && preHandFocusCamera.value) {
+    sourceState.camera = cloneCam(preHandFocusCamera.value);
+  } else if (engine) {
+    sourceState.camera = engine.getCurrentCameraState();
   }
+  const next = convertColabOnePose3DStateBodyType(sourceState, bt);
   if (handFocusSide.value) {
-    preHandFocusCamera.value = {
-      ...(preHandFocusCamera.value ?? defCam),
-      distance: next.camera.distance,
-      target: [...next.camera.target],
-    };
+    preHandFocusCamera.value = cloneCam(next.camera);
     applyNewState(next, { commitHistory: false, syncCamera: false, clearPoles: true });
-    const finalState = !matchedPreset && engine ? engine.snapToGround(false) : poseState.value;
     engine?.focusHandCloseUp(handFocusSide.value);
-    pushHistory(finalState, true);
+    pushHistory(poseState.value, true);
   } else {
     applyNewState(next, { commitHistory: false, syncCamera: true, animateCamera: true, clearPoles: true });
-    const finalState = !matchedPreset && engine ? engine.snapToGround(false) : poseState.value;
-    pushHistory(finalState, true);
+    pushHistory(poseState.value, true);
   }
 }
 
@@ -936,7 +946,7 @@ watch(
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const initial = props.initialState
         ? normalizeColabOnePose3DState(props.initialState)
-        : createDefaultColabOnePose3DState("female");
+        : createDefaultColabOnePose3DState(targetRecommendedBodyType.value ?? "female");
       poseState.value = initial;
       shotView.value = props.initialView || "auto";
       shotNote.value = props.initialNote || "";
@@ -1013,7 +1023,10 @@ onBeforeUnmount(() => {
                 :key="bt"
                 type="button"
                 class="co-pose3d-seg-btn"
-                :class="{ 'is-active': poseState.bodyType === bt }"
+                :class="{
+                  'is-active': poseState.bodyType === bt,
+                  'is-recommended': targetRecommendedBodyType === bt && poseState.bodyType !== bt,
+                }"
                 :aria-pressed="poseState.bodyType === bt"
                 :data-testid="`pose3d-body-${bt}`"
                 @click="handleSelectBodyType(bt)"
@@ -1097,6 +1110,27 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </header>
+
+        <!-- Pediatric Body-Type Mismatch Guard Banner -->
+        <div
+          v-if="hasPediatricBodyMismatch && targetRecommendedBodyType"
+          class="co-pose3d-mismatch-banner"
+          role="alert"
+          data-testid="pose3d-body-mismatch-banner"
+        >
+          <div class="co-pose3d-mismatch-text">
+            <PhWarning :size="15" weight="fill" />
+            <span>{{ t("comfy.pose3dBodyMismatchWarn", { target: bodyTypeLabel(targetRecommendedBodyType) }) }}</span>
+          </div>
+          <button
+            type="button"
+            class="co-pose3d-mismatch-btn"
+            data-testid="pose3d-body-mismatch-fix-btn"
+            @click="handleSelectBodyType(targetRecommendedBodyType)"
+          >
+            {{ t("comfy.pose3dBodyMismatchFixBtn", { target: bodyTypeLabel(targetRecommendedBodyType) }) }}
+          </button>
+        </div>
 
         <!-- Main Split Workspace -->
         <div class="co-pose3d-main" :class="{ 'is-sheet-collapsed': mobileSheetCollapsed }">
@@ -1759,6 +1793,59 @@ onBeforeUnmount(() => {
   background: var(--co-surface);
   color: var(--co-text);
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.co-pose3d-seg-btn.is-recommended {
+  color: var(--co-accent);
+  font-weight: 600;
+}
+
+.co-pose3d-mismatch-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 16px;
+  background: rgba(217, 119, 6, 0.12);
+  border-bottom: 1px solid rgba(217, 119, 6, 0.32);
+  color: var(--co-text);
+  font-size: 12px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.co-pose3d-mismatch-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #b45309;
+  font-weight: 500;
+}
+
+:root[data-theme="dark"] .co-pose3d-mismatch-text {
+  color: #fbbf24;
+}
+
+.co-pose3d-mismatch-btn {
+  border: 1px solid rgba(217, 119, 6, 0.48);
+  background: rgba(217, 119, 6, 0.16);
+  color: #92400e;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+:root[data-theme="dark"] .co-pose3d-mismatch-btn {
+  color: #fde68a;
+}
+
+.co-pose3d-mismatch-btn:hover {
+  background: rgba(217, 119, 6, 0.26);
+  border-color: rgba(217, 119, 6, 0.72);
 }
 
 .co-pose3d-header-actions {

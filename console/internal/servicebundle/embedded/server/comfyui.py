@@ -740,6 +740,49 @@ class ColabOneComfyWorkflowStore:
             self.on_output_change(identity)
         return copy.deepcopy(record)
 
+    def mark_output_drive_exported(
+        self,
+        identity: str,
+        *,
+        drive_path: str = "",
+        drive_folder: str = "",
+        drive_file_id: str = "",
+        drive_web_view_link: str = "",
+        drive_mode: str = "",
+    ) -> dict | None:
+        """Persist Google Drive export metadata onto an existing output record."""
+        with self.lock:
+            existing = self.outputs.get(identity)
+            if not isinstance(existing, dict):
+                return None
+            ext = existing["extension"]
+            meta_path = self.outputs_dir / f"{identity}.json"
+            asset_path = self.outputs_dir / f"{identity}.{ext}"
+            if (
+                meta_path.is_symlink()
+                or asset_path.is_symlink()
+                or not asset_path.is_file()
+            ):
+                return None
+            candidate = dict(existing)
+            candidate["drive_exported"] = True
+            clean_path = str(drive_path or "").strip()[:600]
+            clean_folder = str(drive_folder or "").strip()[:300]
+            clean_file_id = str(drive_file_id or "").strip()[:256]
+            clean_link = str(drive_web_view_link or "").strip()[:600]
+            clean_mode = str(drive_mode or "").strip()[:40]
+            candidate["drive_path"] = clean_path
+            candidate["drive_folder"] = clean_folder
+            candidate["drive_file_id"] = clean_file_id
+            candidate["drive_web_view_link"] = clean_link
+            candidate["drive_mode"] = clean_mode
+            validated = WorkflowOutputRecord.model_validate(candidate).model_dump()
+            if validated == existing:
+                return copy.deepcopy(existing)
+            atomic_json(meta_path, validated)
+            self.outputs[identity] = validated
+            return copy.deepcopy(validated)
+
     @store_locked
     def asset(
         self, identity: str, offset: int = 0, length: int = 512 * 1024
@@ -1308,12 +1351,19 @@ class ColabOneComfyManager:
             else:
                 runtime.drive.remove_remote_comfy_output(oid, ext)
 
+        def _on_out_change(oid: str) -> None:
+            handler = getattr(runtime, "_on_comfy_output_saved", None)
+            if callable(handler):
+                handler(oid)
+            else:
+                runtime._mark_dirty("comfy_output:" + oid)
+
         self.store = ColabOneComfyWorkflowStore(
             runtime.root,
             builtin_templates=self.catalog.templates,
             on_workflow_change=_on_wf_change,
             on_workflow_delete=_on_wf_delete,
-            on_output_change=lambda oid: runtime._mark_dirty("comfy_output:" + oid),
+            on_output_change=_on_out_change,
             on_output_delete=_on_out_delete,
         )
         self.canvas = ColabOneComfyCanvasGateway(

@@ -1,4 +1,4 @@
-export type ColabOnePose3DBodyType = "female" | "male" | "child";
+export type ColabOnePose3DBodyType = "female" | "male" | "child" | "toddler";
 
 export type ColabOnePose3DView = "front" | "side" | "back" | "detail";
 
@@ -152,6 +152,7 @@ export interface ColabOnePose3DBodyProportions {
   palmWidth: number;
   palmThickness: number;
   fingerScale: number;
+  fingerWidthScale: number;
   hipJointOffsetX: number;
   thighLength: number;
   shinLength: number;
@@ -477,10 +478,11 @@ export const COLABONE_POSE_3D_BODY_PROPORTIONS: Record<
     upperArmRadiusBottom: 0.036,
     forearmRadiusTop: 0.035,
     forearmRadiusBottom: 0.025,
-    palmLength: 0.082,
-    palmWidth: 0.072,
-    palmThickness: 0.024,
-    fingerScale: 0.96,
+    palmLength: 0.086,
+    palmWidth: 0.073,
+    palmThickness: 0.023,
+    fingerScale: 0.83,
+    fingerWidthScale: 0.9,
     hipJointOffsetX: 0.096,
     thighLength: 0.44,
     shinLength: 0.425,
@@ -517,10 +519,11 @@ export const COLABONE_POSE_3D_BODY_PROPORTIONS: Record<
     upperArmRadiusBottom: 0.044,
     forearmRadiusTop: 0.043,
     forearmRadiusBottom: 0.031,
-    palmLength: 0.092,
-    palmWidth: 0.082,
-    palmThickness: 0.028,
-    fingerScale: 1.08,
+    palmLength: 0.096,
+    palmWidth: 0.084,
+    palmThickness: 0.027,
+    fingerScale: 0.92,
+    fingerWidthScale: 1.04,
     hipJointOffsetX: 0.098,
     thighLength: 0.46,
     shinLength: 0.445,
@@ -534,8 +537,8 @@ export const COLABONE_POSE_3D_BODY_PROPORTIONS: Record<
     toeLength: 0.078,
   },
   child: {
-    height: 1.24,
-    hipHeight: 0.677,
+    height: 1.28,
+    hipHeight: 0.701,
     pelvisWidth: 0.235,
     pelvisHeight: 0.115,
     pelvisDepth: 0.165,
@@ -548,22 +551,23 @@ export const COLABONE_POSE_3D_BODY_PROPORTIONS: Record<
     shoulderOffsetX: 0.05,
     clavicleLength: 0.09,
     neckLength: 0.066,
-    headRadiusX: 0.078,
-    headRadiusY: 0.104,
-    headRadiusZ: 0.09,
+    headRadiusX: 0.076,
+    headRadiusY: 0.102,
+    headRadiusZ: 0.088,
     upperArmLength: 0.205,
     forearmLength: 0.185,
     upperArmRadiusTop: 0.036,
     upperArmRadiusBottom: 0.031,
     forearmRadiusTop: 0.03,
     forearmRadiusBottom: 0.023,
-    palmLength: 0.066,
-    palmWidth: 0.06,
-    palmThickness: 0.021,
-    fingerScale: 0.8,
+    palmLength: 0.072,
+    palmWidth: 0.064,
+    palmThickness: 0.023,
+    fingerScale: 0.63,
+    fingerWidthScale: 0.84,
     hipJointOffsetX: 0.072,
-    thighLength: 0.295,
-    shinLength: 0.285,
+    thighLength: 0.308,
+    shinLength: 0.296,
     thighRadiusTop: 0.058,
     thighRadiusBottom: 0.043,
     shinRadiusTop: 0.042,
@@ -573,6 +577,108 @@ export const COLABONE_POSE_3D_BODY_PROPORTIONS: Record<
     footHeight: 0.052,
     toeLength: 0.052,
   },
+  toddler: {
+    height: 1.08,
+    hipHeight: 0.54,
+    pelvisWidth: 0.215,
+    pelvisHeight: 0.102,
+    pelvisDepth: 0.158,
+    spineLength: 0.115,
+    chestLength: 0.172,
+    chestWidth: 0.218,
+    chestDepth: 0.162,
+    waistWidth: 0.205,
+    waistDepth: 0.154,
+    shoulderOffsetX: 0.044,
+    clavicleLength: 0.076,
+    neckLength: 0.054,
+    headRadiusX: 0.079,
+    headRadiusY: 0.102,
+    headRadiusZ: 0.09,
+    upperArmLength: 0.168,
+    forearmLength: 0.152,
+    upperArmRadiusTop: 0.035,
+    upperArmRadiusBottom: 0.03,
+    forearmRadiusTop: 0.029,
+    forearmRadiusBottom: 0.023,
+    palmLength: 0.062,
+    palmWidth: 0.056,
+    palmThickness: 0.022,
+    fingerScale: 0.51,
+    fingerWidthScale: 0.76,
+    hipJointOffsetX: 0.065,
+    thighLength: 0.232,
+    shinLength: 0.222,
+    thighRadiusTop: 0.052,
+    thighRadiusBottom: 0.04,
+    shinRadiusTop: 0.039,
+    shinRadiusBottom: 0.029,
+    footLength: 0.108,
+    footWidth: 0.056,
+    footHeight: 0.046,
+    toeLength: 0.044,
+  },
+};
+
+export interface ColabOnePose3DFingerGeometrySpec {
+  name: "Index" | "Middle" | "Ring" | "Pinky";
+  zPosFactor: number;
+  yPosFactor: number;
+  lengths: readonly [number, number, number];
+  radii: readonly [number, number, number, number];
+}
+
+export interface ColabOnePose3DThumbGeometrySpec {
+  xPosFactor: number;
+  yPosFactor: number;
+  zPosFactor: number;
+  mountRot: readonly [number, number, number];
+  lengths: readonly [number, number, number];
+  radii: readonly [number, number, number, number];
+}
+
+/**
+ * Shared 5-finger geometry table consumed by both ColabOnePose3DRig and headless grounding math
+ * so analytical ground contact matches the rendered Three.js skeleton across all 15 finger bones.
+ */
+export const COLABONE_POSE_3D_FINGER_SPECS: readonly ColabOnePose3DFingerGeometrySpec[] = [
+  {
+    name: "Index",
+    zPosFactor: 0.36,
+    yPosFactor: -0.98,
+    lengths: [0.036, 0.023, 0.017],
+    radii: [0.0086, 0.0074, 0.0064, 0.005],
+  },
+  {
+    name: "Middle",
+    zPosFactor: 0.12,
+    yPosFactor: -1.02,
+    lengths: [0.04, 0.026, 0.018],
+    radii: [0.009, 0.0078, 0.0066, 0.0052],
+  },
+  {
+    name: "Ring",
+    zPosFactor: -0.12,
+    yPosFactor: -0.99,
+    lengths: [0.036, 0.024, 0.017],
+    radii: [0.0084, 0.0072, 0.0062, 0.0049],
+  },
+  {
+    name: "Pinky",
+    zPosFactor: -0.35,
+    yPosFactor: -0.92,
+    lengths: [0.028, 0.019, 0.015],
+    radii: [0.0074, 0.0063, 0.0054, 0.0043],
+  },
+];
+
+export const COLABONE_POSE_3D_THUMB_SPEC: ColabOnePose3DThumbGeometrySpec = {
+  xPosFactor: -0.26,
+  yPosFactor: -0.34,
+  zPosFactor: 0.44,
+  mountRot: [-0.38, -0.46, -0.14],
+  lengths: [0.032, 0.025, 0.02],
+  radii: [0.0112, 0.0094, 0.008, 0.0064],
 };
 
 export interface ColabOnePose3DAspectInfo {
@@ -672,7 +778,27 @@ export function isColabOnePose3DJointId(value: string): value is ColabOnePose3DJ
 
 export function normalizeColabOnePose3DBodyType(value: unknown): ColabOnePose3DBodyType {
   const s = String(value || "").trim().toLowerCase();
-  if (s === "male" || s === "child") return s;
+  if (s === "male" || s === "child" || s === "toddler") return s;
+  return "female";
+}
+
+export function isColabOnePediatricAudience(audience?: string | null): boolean {
+  const key = String(audience || "").trim().toLowerCase();
+  return key === "kids_toddler" || key === "kids_young" || key === "kids_older";
+}
+
+export function isColabOnePediatricPose3DBodyType(bodyType?: string | null): boolean {
+  const key = String(bodyType || "").trim().toLowerCase();
+  return key === "child" || key === "toddler";
+}
+
+export function resolveColabOnePose3DBodyTypeForAudience(
+  audience?: string | null,
+): ColabOnePose3DBodyType {
+  const key = String(audience || "").trim().toLowerCase();
+  if (key === "kids_toddler" || key === "kids_young") return "toddler";
+  if (key === "kids_older" || key === "kids_teen") return "child";
+  if (key === "adult_male") return "male";
   return "female";
 }
 

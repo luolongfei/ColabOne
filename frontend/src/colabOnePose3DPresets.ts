@@ -2,9 +2,13 @@ import type { ColabOneMessageKey } from "./i18n/locales/zh-CN";
 import {
   applyColabOneHandGestureJoints,
   buildColabOneHandRelaxedJoints,
+  cloneColabOnePose3DState,
   COLABONE_POSE_3D_BODY_PROPORTIONS,
+  COLABONE_POSE_3D_FINGER_SPECS,
+  COLABONE_POSE_3D_THUMB_SPEC,
   defaultColabOnePose3DCamera,
   mirrorColabOnePose3DState,
+  normalizeColabOnePose3DState,
   roundRad,
   type ColabOnePose3DBodyType,
   type ColabOnePose3DCameraState,
@@ -47,26 +51,54 @@ const d = (x: number, y: number, z: number): ColabOnePose3DVec3 => [
   roundRad(z * DEG),
 ];
 
-function rotXYZ(v: ColabOnePose3DVec3, e?: ColabOnePose3DVec3): ColabOnePose3DVec3 {
-  if (!e) return [v[0], v[1], v[2]];
-  let [x, y, z] = v;
-  const cz = Math.cos(e[2]);
-  const sz = Math.sin(e[2]);
-  const x1 = x * cz - y * sz;
-  const y1 = x * sz + y * cz;
-  x = x1;
-  y = y1;
-  const cy = Math.cos(e[1]);
-  const sy = Math.sin(e[1]);
-  const x2 = x * cy + z * sy;
-  const z2 = -x * sy + z * cy;
-  x = x2;
-  z = z2;
+type Mat3 = [
+  number, number, number,
+  number, number, number,
+  number, number, number,
+];
+
+function mat3EulerXYZ(e?: ColabOnePose3DVec3): Mat3 {
+  if (!e) return [1, 0, 0, 0, 1, 0, 0, 0, 1];
   const cx = Math.cos(e[0]);
   const sx = Math.sin(e[0]);
-  const y3 = y * cx - z * sx;
-  const z3 = y * sx + z * cx;
-  return [x, y3, z3];
+  const cy = Math.cos(e[1]);
+  const sy = Math.sin(e[1]);
+  const cz = Math.cos(e[2]);
+  const sz = Math.sin(e[2]);
+  // Intrinsic XYZ = Rx * Ry * Rz (matches Three.js Euler(..., "XYZ") & rotXYZ)
+  return [
+    cy * cz,
+    -cy * sz,
+    sy,
+    cx * sz + sx * sy * cz,
+    cx * cz - sx * sy * sz,
+    -sx * cy,
+    sx * sz - cx * sy * cz,
+    sx * cz + cx * sy * sz,
+    cx * cy,
+  ];
+}
+
+function mat3Mul(a: Mat3, b: Mat3): Mat3 {
+  return [
+    a[0] * b[0] + a[1] * b[3] + a[2] * b[6],
+    a[0] * b[1] + a[1] * b[4] + a[2] * b[7],
+    a[0] * b[2] + a[1] * b[5] + a[2] * b[8],
+    a[3] * b[0] + a[4] * b[3] + a[5] * b[6],
+    a[3] * b[1] + a[4] * b[4] + a[5] * b[7],
+    a[3] * b[2] + a[4] * b[5] + a[5] * b[8],
+    a[6] * b[0] + a[7] * b[3] + a[8] * b[6],
+    a[6] * b[1] + a[7] * b[4] + a[8] * b[7],
+    a[6] * b[2] + a[7] * b[5] + a[8] * b[8],
+  ];
+}
+
+function mat3MulVec(m: Mat3, v: ColabOnePose3DVec3): ColabOnePose3DVec3 {
+  return [
+    m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+    m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+    m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+  ];
 }
 
 function add3(a: ColabOnePose3DVec3, b: ColabOnePose3DVec3): ColabOnePose3DVec3 {
@@ -74,14 +106,142 @@ function add3(a: ColabOnePose3DVec3, b: ColabOnePose3DVec3): ColabOnePose3DVec3 
 }
 
 /**
- * Compute exact rootPosition.y so the lowest foot sole/toe rests flush on y = 0.
+ * Compute exact rootPosition.y so the lowest point of the entire mannequin (feet, toes, knees,
+ * shins, pelvis, torso, head, elbows, wrists, or hands) rests flush on y = 0.
  */
-function computeGroundedRootY(
+export function computeColabOneGroundedRootY(
   bodyType: ColabOnePose3DBodyType,
   joints: Partial<Record<ColabOnePose3DJointId, ColabOnePose3DVec3>>,
 ): number {
   const p = COLABONE_POSE_3D_BODY_PROPORTIONS[bodyType];
   let minY = Infinity;
+
+  const sampleSphere = (center: ColabOnePose3DVec3, radius: number) => {
+    const y = center[1] - radius;
+    if (y < minY) minY = y;
+  };
+  const sampleBox = (
+    origin: ColabOnePose3DVec3,
+    rot: Mat3,
+    localCenter: ColabOnePose3DVec3,
+    hx: number,
+    hy: number,
+    hz: number,
+  ) => {
+    const worldY = origin[1] + rot[3] * localCenter[0] + rot[4] * localCenter[1] + rot[5] * localCenter[2];
+    const halfY = Math.abs(rot[3]) * hx + Math.abs(rot[4]) * hy + Math.abs(rot[5]) * hz;
+    const y = worldY - halfY;
+    if (y < minY) minY = y;
+  };
+  const sampleEllipsoid = (
+    origin: ColabOnePose3DVec3,
+    rot: Mat3,
+    localCenter: ColabOnePose3DVec3,
+    rx: number,
+    ry: number,
+    rz: number,
+  ) => {
+    const worldY = origin[1] + rot[3] * localCenter[0] + rot[4] * localCenter[1] + rot[5] * localCenter[2];
+    const halfY = Math.hypot(rot[3] * rx, rot[4] * ry, rot[5] * rz);
+    const y = worldY - halfY;
+    if (y < minY) minY = y;
+  };
+
+  // 1. Torso & Head chain
+  const hipsPos: ColabOnePose3DVec3 = [0, p.hipHeight, 0];
+  const hipsRot = mat3EulerXYZ(joints.hips);
+  sampleBox(hipsPos, hipsRot, [0, -p.pelvisHeight * 0.08, 0], p.pelvisWidth * 0.5, p.pelvisHeight * 0.5, p.pelvisDepth * 0.5);
+
+  const spinePos = add3(hipsPos, mat3MulVec(hipsRot, [0, p.pelvisHeight * 0.42, 0]));
+  const spineRot = mat3Mul(hipsRot, mat3EulerXYZ(joints.spine));
+  sampleBox(spinePos, spineRot, [0, p.spineLength * 0.5, 0], p.waistWidth * 0.5, p.spineLength * 0.46, p.waistDepth * 0.5);
+
+  const chestPos = add3(spinePos, mat3MulVec(spineRot, [0, p.spineLength, 0]));
+  const chestRot = mat3Mul(spineRot, mat3EulerXYZ(joints.chest));
+  sampleBox(chestPos, chestRot, [0, p.chestLength * 0.5, 0.005], p.chestWidth * 0.5, p.chestLength * 0.5, p.chestDepth * 0.5);
+
+  const neckPos = add3(chestPos, mat3MulVec(chestRot, [0, p.chestLength * 0.98, 0]));
+  const neckRot = mat3Mul(chestRot, mat3EulerXYZ(joints.neck));
+  const headPos = add3(neckPos, mat3MulVec(neckRot, [0, p.neckLength, 0]));
+  const headRot = mat3Mul(neckRot, mat3EulerXYZ(joints.head));
+  sampleEllipsoid(headPos, headRot, [0, p.headRadiusY * 0.98, -p.headRadiusZ * 0.04], p.headRadiusX, p.headRadiusY * 0.92, p.headRadiusZ);
+  sampleEllipsoid(headPos, headRot, [0, p.headRadiusY * 0.5, p.headRadiusZ * 0.28], p.headRadiusX * 0.72, p.headRadiusY * 0.55, p.headRadiusZ * 0.68);
+
+  // 2. Arms & Hands (all 5 fingers x 3 phalanges using shared rig specs so every fingertip/knuckle matches Box3)
+  const fl = p.fingerScale;
+  const fw = p.fingerWidthScale;
+  const knuckleScale = bodyType === "child" || bodyType === "toddler" ? 0.95 : 1.03;
+  for (const side of ["left", "right"] as const) {
+    const sx = side === "left" ? 1 : -1;
+    const shId: ColabOnePose3DJointId = side === "left" ? "leftShoulder" : "rightShoulder";
+    const uaId: ColabOnePose3DJointId = side === "left" ? "leftUpperArm" : "rightUpperArm";
+    const faId: ColabOnePose3DJointId = side === "left" ? "leftForearm" : "rightForearm";
+    const haId: ColabOnePose3DJointId = side === "left" ? "leftHand" : "rightHand";
+
+    const shPos = add3(chestPos, mat3MulVec(chestRot, [sx * p.shoulderOffsetX, p.chestLength * 0.87, 0]));
+    const shRot = mat3Mul(chestRot, mat3EulerXYZ(joints[shId]));
+    const uaPos = add3(shPos, mat3MulVec(shRot, [sx * p.clavicleLength, -0.015, 0]));
+    const uaRot = mat3Mul(shRot, mat3EulerXYZ(joints[uaId]));
+    sampleSphere(uaPos, p.upperArmRadiusTop * 1.12);
+
+    const faPos = add3(uaPos, mat3MulVec(uaRot, [0, -p.upperArmLength, 0]));
+    const faRot = mat3Mul(uaRot, mat3EulerXYZ(joints[faId]));
+    sampleSphere(faPos, p.upperArmRadiusBottom * 1.02);
+
+    const haPos = add3(faPos, mat3MulVec(faRot, [0, -p.forearmLength, 0]));
+    const haRot = mat3Mul(faRot, mat3EulerXYZ(joints[haId]));
+    sampleSphere(haPos, p.forearmRadiusBottom * (bodyType === "child" || bodyType === "toddler" ? 0.92 : 0.96));
+    sampleBox(haPos, haRot, [0, -p.palmLength * 0.52, 0], p.palmThickness * 0.5, p.palmLength * 0.52, p.palmWidth * 0.5);
+
+    for (const f of COLABONE_POSE_3D_FINGER_SPECS) {
+      const id1 = `${side}${f.name}1` as ColabOnePose3DJointId;
+      const id2 = `${side}${f.name}2` as ColabOnePose3DJointId;
+      const id3 = `${side}${f.name}3` as ColabOnePose3DJointId;
+      const j1Pos = add3(haPos, mat3MulVec(haRot, [0, p.palmLength * f.yPosFactor, p.palmWidth * f.zPosFactor]));
+      const j1Rot = mat3Mul(haRot, mat3EulerXYZ(joints[id1]));
+      sampleSphere(j1Pos, f.radii[0] * fw * knuckleScale);
+
+      const j2Pos = add3(j1Pos, mat3MulVec(j1Rot, [0, -f.lengths[0] * fl, 0]));
+      const j2Rot = mat3Mul(j1Rot, mat3EulerXYZ(joints[id2]));
+      sampleSphere(j2Pos, f.radii[1] * fw * knuckleScale);
+
+      const j3Pos = add3(j2Pos, mat3MulVec(j2Rot, [0, -f.lengths[1] * fl, 0]));
+      const j3Rot = mat3Mul(j2Rot, mat3EulerXYZ(joints[id3]));
+      sampleSphere(j3Pos, f.radii[2] * fw * knuckleScale);
+
+      const tipPos = add3(j3Pos, mat3MulVec(j3Rot, [0, -f.lengths[2] * fl, 0]));
+      sampleSphere(tipPos, f.radii[3] * fw * 1.04);
+    }
+
+    const ts = COLABONE_POSE_3D_THUMB_SPEC;
+    const tMountPos = add3(
+      haPos,
+      mat3MulVec(haRot, [
+        sx * p.palmThickness * ts.xPosFactor,
+        p.palmLength * ts.yPosFactor,
+        p.palmWidth * ts.zPosFactor,
+      ]),
+    );
+    const tMountRot = mat3Mul(haRot, mat3EulerXYZ([ts.mountRot[0], sx * ts.mountRot[1], sx * ts.mountRot[2]]));
+    const t1Id = `${side}Thumb1` as ColabOnePose3DJointId;
+    const t2Id = `${side}Thumb2` as ColabOnePose3DJointId;
+    const t3Id = `${side}Thumb3` as ColabOnePose3DJointId;
+    const t1Rot = mat3Mul(tMountRot, mat3EulerXYZ(joints[t1Id]));
+    sampleSphere(tMountPos, ts.radii[0] * fw * knuckleScale);
+
+    const t2Pos = add3(tMountPos, mat3MulVec(t1Rot, [0, -ts.lengths[0] * fl, 0]));
+    const t2Rot = mat3Mul(t1Rot, mat3EulerXYZ(joints[t2Id]));
+    sampleSphere(t2Pos, ts.radii[1] * fw * knuckleScale);
+
+    const t3Pos = add3(t2Pos, mat3MulVec(t2Rot, [0, -ts.lengths[1] * fl, 0]));
+    const t3Rot = mat3Mul(t2Rot, mat3EulerXYZ(joints[t3Id]));
+    sampleSphere(t3Pos, ts.radii[2] * fw * knuckleScale);
+
+    const tTipPos = add3(t3Pos, mat3MulVec(t3Rot, [0, -ts.lengths[2] * fl, 0]));
+    sampleSphere(tTipPos, ts.radii[3] * fw * 1.06);
+  }
+
+  // 3. Legs, Knees, Feet & Toes (exact rig radii so kneeling, crouching, seated, and standing ground accurately)
   for (const side of ["left", "right"] as const) {
     const sx = side === "left" ? 1 : -1;
     const thId: ColabOnePose3DJointId = side === "left" ? "leftThigh" : "rightThigh";
@@ -89,43 +249,70 @@ function computeGroundedRootY(
     const ftId: ColabOnePose3DJointId = side === "left" ? "leftFoot" : "rightFoot";
     const toId: ColabOnePose3DJointId = side === "left" ? "leftToe" : "rightToe";
 
-    const rHips = joints.hips;
-    const rThigh = joints[thId];
-    const rShin = joints[shId];
-    const rFoot = joints[ftId];
-    const rToe = joints[toId];
+    const thighPos = add3(hipsPos, mat3MulVec(hipsRot, [sx * p.hipJointOffsetX, -p.pelvisHeight * 0.44, 0]));
+    const thighRot = mat3Mul(hipsRot, mat3EulerXYZ(joints[thId]));
+    sampleSphere(thighPos, p.thighRadiusTop * 0.94);
 
-    const hipAnchor: ColabOnePose3DVec3 = [0, p.hipHeight, 0];
-    const thighBase = add3(hipAnchor, rotXYZ([sx * p.hipJointOffsetX, -p.pelvisHeight * 0.44, 0], rHips));
-    const shinRel: ColabOnePose3DVec3 = rotXYZ(rotXYZ([0, -p.thighLength, 0], rThigh), rHips);
-    const shinBase = add3(thighBase, shinRel);
-    const footRel: ColabOnePose3DVec3 = rotXYZ(rotXYZ(rotXYZ([0, -p.shinLength, 0], rShin), rThigh), rHips);
-    const footBase = add3(shinBase, footRel);
+    const shinPos = add3(thighPos, mat3MulVec(thighRot, [0, -p.thighLength, 0]));
+    const shinRot = mat3Mul(thighRot, mat3EulerXYZ(joints[shId]));
+    sampleSphere(shinPos, p.thighRadiusBottom * 1.04);
 
-    const localFootSamples: ColabOnePose3DVec3[] = [
-      [0, -p.footHeight * 0.9, -p.footLength * 0.16],
-      [0, -p.footHeight * 0.9, p.footLength * 0.72],
-    ];
-    for (const sample of localFootSamples) {
-      const worldPt = add3(
-        footBase,
-        rotXYZ(rotXYZ(rotXYZ(rotXYZ(sample, rFoot), rShin), rThigh), rHips),
-      );
-      if (worldPt[1] < minY) minY = worldPt[1];
-    }
+    const shinMid = add3(shinPos, mat3MulVec(shinRot, [0, -p.shinLength * 0.5, 0]));
+    sampleSphere(shinMid, (p.shinRadiusTop + p.shinRadiusBottom) * 0.5);
 
-    const toeBaseLocal: ColabOnePose3DVec3 = [0, -p.footHeight * 0.66, p.footLength * 0.78];
-    const toeTipInFoot = add3(
-      toeBaseLocal,
-      rotXYZ([0, -p.footHeight * 0.22, p.toeLength * 0.86], rToe),
-    );
-    const toeWorld = add3(
-      footBase,
-      rotXYZ(rotXYZ(rotXYZ(rotXYZ(toeTipInFoot, rFoot), rShin), rThigh), rHips),
-    );
-    if (toeWorld[1] < minY) minY = toeWorld[1];
+    const footPos = add3(shinPos, mat3MulVec(shinRot, [0, -p.shinLength, 0]));
+    const footRot = mat3Mul(shinRot, mat3EulerXYZ(joints[ftId]));
+    sampleSphere(footPos, p.shinRadiusBottom * 1.02);
+    sampleBox(footPos, footRot, [0, -p.footHeight * 0.54, p.footLength * 0.3], p.footWidth * 0.5, p.footHeight * 0.36, p.footLength * 0.5);
+
+    const toePos = add3(footPos, mat3MulVec(footRot, [0, -p.footHeight * 0.66, p.footLength * 0.78]));
+    const toeRot = mat3Mul(footRot, mat3EulerXYZ(joints[toId]));
+    sampleBox(toePos, toeRot, [0, 0, p.toeLength * 0.44], p.footWidth * 0.46, p.footHeight * 0.22, p.toeLength * 0.5);
   }
+
   return Number.isFinite(minY) ? roundRad(-minY) : 0;
+}
+
+/**
+ * Convert an existing 3D pose state to another bodyType while keeping all custom joint angles,
+ * re-grounding grounded poses cleanly onto y = 0 (and scaling airborne jumps & camera framing proportionally).
+ */
+export function convertColabOnePose3DStateBodyType(
+  state: ColabOnePose3DState,
+  targetBodyType: ColabOnePose3DBodyType,
+): ColabOnePose3DState {
+  if (state.bodyType === targetBodyType) {
+    return cloneColabOnePose3DState(state);
+  }
+  const next = cloneColabOnePose3DState(state);
+  const oldH = COLABONE_POSE_3D_BODY_PROPORTIONS[state.bodyType].height;
+  const newH = COLABONE_POSE_3D_BODY_PROPORTIONS[targetBodyType].height;
+  const ratio = oldH > 0 ? newH / oldH : 1;
+  const oldGroundedY = computeColabOneGroundedRootY(state.bodyType, state.joints);
+  const newGroundedY = computeColabOneGroundedRootY(targetBodyType, state.joints);
+  const clearanceAboveGround = state.rootPosition[1] - oldGroundedY;
+  const nextRootY =
+    Math.abs(clearanceAboveGround) <= 0.045
+      ? newGroundedY
+      : roundRad(newGroundedY + clearanceAboveGround * ratio);
+
+  const defCam = defaultColabOnePose3DCamera(targetBodyType);
+  next.bodyType = targetBodyType;
+  next.rootPosition = [
+    roundRad(state.rootPosition[0] * ratio),
+    nextRootY,
+    roundRad(state.rootPosition[2] * ratio),
+  ];
+  next.camera = {
+    ...next.camera,
+    distance: roundRad(next.camera.distance * ratio),
+    target: [
+      roundRad(next.camera.target[0] * ratio),
+      roundRad(next.camera.target[1] * ratio || defCam.target[1]),
+      roundRad(next.camera.target[2] * ratio),
+    ],
+  };
+  return normalizeColabOnePose3DState(next);
 }
 
 // All hand presets are authored for Left Hand (palm faces -X, thumb on +Z).
@@ -353,7 +540,7 @@ function makePose(
   },
 ): ColabOnePose3DState {
   const baseCam = defaultColabOnePose3DCamera(bodyType);
-  const groundedY = computeGroundedRootY(bodyType, joints);
+  const groundedY = computeColabOneGroundedRootY(bodyType, joints);
   const rootPos: ColabOnePose3DVec3 = options?.rootPosition
     ? [options.rootPosition[0], options.rootPosition[1], options.rootPosition[2]]
     : [0, groundedY, 0];

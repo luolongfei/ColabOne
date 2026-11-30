@@ -634,7 +634,12 @@ export function buildColabOneWorkflowOverrides(
                     : "") ||
                   rest.pose_summary?.trim() ||
                   "";
-                return summary ? { ...rest, pose_summary: summary } : rest;
+                const bodyType = rawPoseData?.bodyType || rest.body_type;
+                return {
+                  ...rest,
+                  ...(bodyType ? { body_type: bodyType } : {}),
+                  ...(summary ? { pose_summary: summary } : {}),
+                };
               }
               return shot;
             });

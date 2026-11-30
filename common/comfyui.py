@@ -1156,6 +1156,12 @@ class WorkflowOutputRecord(BaseModel):
     elapsed: float = Field(default=0.0, ge=0)
     prompt_id: str = Field(default="", max_length=120)
     task_id: str = Field(default="", max_length=120)
+    drive_exported: bool = False
+    drive_path: str = Field(default="", max_length=600)
+    drive_folder: str = Field(default="", max_length=300)
+    drive_file_id: str = Field(default="", max_length=256)
+    drive_web_view_link: str = Field(default="", max_length=600)
+    drive_mode: str = Field(default="", max_length=40)
 
     @field_validator("filename")
     @classmethod

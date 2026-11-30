@@ -3505,6 +3505,70 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
+    re: /^手部比例质检触发局部精修（(.+?) · 手部 (\d+)\/(\d+)）$/,
+    format: (m, loc) => {
+      const label = translateInner(m[1]!, loc);
+      const cur = m[2]!;
+      const total = m[3]!;
+      switch (loc) {
+        case "en-US":
+          return `Hand proportion QC triggered localized refinement (${label} - hand ${cur}/${total})`;
+        case "zh-TW":
+          return `手部比例質檢觸發局部精修（${label} · 手部 ${cur}/${total}）`;
+        case "zh-HK":
+          return `手部比例質檢觸發局部精修（${label} · 手部 ${cur}/${total}）`;
+        case "ja-JP":
+          return `手の比率チェックにより局所補正を実行中（${label}・手 ${cur}/${total}）`;
+        case "ko-KR":
+          return `손 비율 검수로 국소 보정을 실행 중입니다 (${label} · 손 ${cur}/${total})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^手部局部精修未优于原图，已自动回滚保留原成片（(.+?) · 手部 (\d+)）$/,
+    format: (m, loc) => {
+      const label = translateInner(m[1]!, loc);
+      const idx = m[2]!;
+      switch (loc) {
+        case "en-US":
+          return `Localized hand refinement did not improve proportions; rolled back to original shot (${label} - hand ${idx})`;
+        case "zh-TW":
+          return `手部局部精修未優於原圖，已自動回滾保留原成片（${label} · 手部 ${idx}）`;
+        case "zh-HK":
+          return `手部局部精修未優於原圖，已自動回滾保留原成片（${label} · 手部 ${idx}）`;
+        case "ja-JP":
+          return `手の局所補正で改善が見られなかったため元の画像を保持しました（${label}・手 ${idx}）`;
+        case "ko-KR":
+          return `손 국소 보정이 원본보다 개선되지 않아 원본 이미지를 유지했습니다 (${label} · 손 ${idx})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^(.+?) · 手部比例精修 (\d+)\/(\d+)$/,
+    format: (m, loc) => {
+      const label = translateInner(m[1]!, loc);
+      const cur = m[2]!;
+      const total = m[3]!;
+      switch (loc) {
+        case "en-US":
+          return `${label} - Hand Proportion Refine ${cur}/${total}`;
+        case "zh-TW":
+        case "zh-HK":
+          return `${label} · 手部比例精修 ${cur}/${total}`;
+        case "ja-JP":
+          return `${label}・手の比率補正 ${cur}/${total}`;
+        case "ko-KR":
+          return `${label} · 손 비율 보정 ${cur}/${total}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
     re: /^第 (\d+) 张定妆主图已锁定为视觉锚点，正在保持同人同衣同光影展开其余姿势$/,
     format: (m, loc) => {
       const idx = m[1]!;
@@ -7083,6 +7147,47 @@ const PATTERN_RULES: PatternRule[] = [
           return `作品を Google ドライブへ保存しました: My Drive / ${folder} / ${name}`;
         case "ko-KR":
           return `결과물을 Google 드라이브로 저장했습니다: My Drive / ${folder} / ${name}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^已将本地 API 作品直传至 Google 云盘：My Drive \/ (.+) \/ (.+)$/,
+    format: (m, loc) => {
+      const folder = m[1]!;
+      const name = m[2]!;
+      switch (loc) {
+        case "en-US":
+          return `Uploaded local API output to Google Drive: My Drive / ${folder} / ${name}`;
+        case "zh-TW":
+          return `已將本機 API 作品直傳至 Google 雲端硬碟：My Drive / ${folder} / ${name}`;
+        case "zh-HK":
+          return `已將本機 API 作品直傳至 Google 雲端硬碟：My Drive / ${folder} / ${name}`;
+        case "ja-JP":
+          return `ローカル API 作品を Google ドライブへ直接アップロードしました: My Drive / ${folder} / ${name}`;
+        case "ko-KR":
+          return `로컬 API 결과물을 Google 드라이브에 직접 업로드했습니다: My Drive / ${folder} / ${name}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^本地 API 作品自动同步至 Google 云盘失败（可在作品卡片手动重试）：(.+)$/,
+    format: (m, loc) => {
+      const detail = translateColabOneBackendText(m[1]!, loc);
+      switch (loc) {
+        case "en-US":
+          return `Automatic Google Drive sync for local API output failed (you can retry manually on the output card): ${detail}`;
+        case "zh-TW":
+          return `本機 API 作品自動同步至 Google 雲端硬碟失敗（可在作品卡片手動重試）：${detail}`;
+        case "zh-HK":
+          return `本機 API 作品自動同步至 Google 雲端硬碟失敗（可在作品卡片手動重試）：${detail}`;
+        case "ja-JP":
+          return `ローカル API 作品の Google ドライブ自動同期に失敗しました（作品カードから手動で再試行できます）: ${detail}`;
+        case "ko-KR":
+          return `로컬 API 결과물의 Google 드라이브 자동 동기화에 실패했습니다(결과물 카드에서 수동으로 다시 시도할 수 있습니다): ${detail}`;
         default:
           return m[0];
       }

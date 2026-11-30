@@ -175,20 +175,20 @@ func refuseDriveRedirects(_ *http.Request, _ []*http.Request) error {
 }
 
 const (
-	colabOneDriveOutputsFileName     = "drive_outputs.json"
-	colabOneDriveOutputsSchemaVer    = 2
-	colabOneDriveAPIDefaultBaseURL   = "https://www.googleapis.com/drive/v3"
-	colabOneDriveFolderName          = "ColabOne_Drive"
-	colabOneDriveFSFolderName        = "ColabOne_Drive_Mount"
-	colabOneDriveOutputsSubdir       = "outputs"
-	colabOneDriveWorkspaceSubdir     = "workspace"
-	colabOneDriveComfyOutputsSubdir  = "comfyui-outputs"
-	colabOneDriveAssetChunkBytes     = 512 * 1024
-	colabOneDriveMaxMetaBytes        = 64 * 1024
-	colabOneDriveMaxListBodyBytes          = 4 << 20
-	colabOneDriveOutputsMaxPerAcct         = 400
+	colabOneDriveOutputsFileName             = "drive_outputs.json"
+	colabOneDriveOutputsSchemaVer            = 2
+	colabOneDriveAPIDefaultBaseURL           = "https://www.googleapis.com/drive/v3"
+	colabOneDriveFolderName                  = "ColabOne_Drive"
+	colabOneDriveFSFolderName                = "ColabOne_Drive_Mount"
+	colabOneDriveOutputsSubdir               = "outputs"
+	colabOneDriveWorkspaceSubdir             = "workspace"
+	colabOneDriveComfyOutputsSubdir          = "comfyui-outputs"
+	colabOneDriveAssetChunkBytes             = 512 * 1024
+	colabOneDriveMaxMetaBytes                = 64 * 1024
+	colabOneDriveMaxListBodyBytes            = 4 << 20
+	colabOneDriveOutputsMaxPerAcct           = 400
 	colabOneDriveOutputsMaxTombstonesPerAcct = 2000
-	colabOneWorkflowAutoRelUpgrHint        = "当前远端服务版本暂不支持工作流完成后自动同步释放，请先点击顶部「立即热更新」升级远端服务后再试"
+	colabOneWorkflowAutoRelUpgrHint          = "当前远端服务版本暂不支持工作流完成后自动同步释放，请先点击顶部「立即热更新」升级远端服务后再试"
 )
 
 var allowedDriveOutputKindMIME = map[string][2]string{
@@ -714,6 +714,47 @@ func driveOutputRecordFromMap(raw map[string]any) *ColabOneDriveOutputRecord {
 	}
 }
 
+func colabOneDriveExportDestinationChanged(prevFolder, prevPath, prevMode, nextFolder, nextPath, nextMode string) bool {
+	if nextFolder != "" && prevFolder != "" && !strings.EqualFold(prevFolder, nextFolder) {
+		return true
+	}
+	if nextPath != "" && prevPath != "" && !strings.EqualFold(prevPath, nextPath) {
+		return true
+	}
+	if nextMode != "" && prevMode != "" && nextMode != "drive_api" && prevMode != "drive_api" && nextMode != prevMode {
+		return true
+	}
+	return false
+}
+
+func colabOneDriveRootFolderName(folder, drivePath, mode string) string {
+	f := strings.TrimSpace(folder)
+	if f != "" {
+		if idx := strings.IndexByte(f, '/'); idx > 0 {
+			return f[:idx]
+		}
+		return f
+	}
+	p := strings.TrimPrefix(strings.TrimSpace(drivePath), "My Drive/")
+	if p != "" {
+		if idx := strings.IndexByte(p, '/'); idx > 0 {
+			return p[:idx]
+		}
+	}
+	if mode == "colab_drivefs" {
+		return colabOneDriveFSFolderName
+	}
+	if mode != "" && mode != "disabled" {
+		return colabOneDriveFolderName
+	}
+	return ""
+}
+
+func colabOneDriveOutputOutsideScanRoot(rec *ColabOneDriveOutputRecord) bool {
+	root := colabOneDriveRootFolderName(rec.DriveFolder, rec.DrivePath, rec.DriveMode)
+	return rec.DriveMode == "colab_drivefs" || (root != "" && root != colabOneDriveFolderName)
+}
+
 func mergeDriveOutputRecord(dst, src *ColabOneDriveOutputRecord) bool {
 	if dst == nil || src == nil {
 		return false
@@ -721,6 +762,12 @@ func mergeDriveOutputRecord(dst, src *ColabOneDriveOutputRecord) bool {
 	changed := false
 	setStr := func(target *string, val string) {
 		if val != "" && *target != val {
+			*target = val
+			changed = true
+		}
+	}
+	replaceStr := func(target *string, val string) {
+		if *target != val {
 			*target = val
 			changed = true
 		}
@@ -779,6 +826,12 @@ func mergeDriveOutputRecord(dst, src *ColabOneDriveOutputRecord) bool {
 		dst.DriveSynced = true
 		changed = true
 	}
+	prevFolder, prevPath, prevMode := dst.DriveFolder, dst.DrivePath, dst.DriveMode
+	hasPrevDest := prevFolder != "" || prevPath != "" || prevMode != ""
+	exportDestChanged := src.DriveExported && hasPrevDest &&
+		colabOneDriveExportDestinationChanged(prevFolder, prevPath, prevMode, src.DriveFolder, src.DrivePath, src.DriveMode)
+	exportRootChanged := exportDestChanged &&
+		colabOneDriveRootFolderName(prevFolder, prevPath, prevMode) != colabOneDriveRootFolderName(src.DriveFolder, src.DrivePath, src.DriveMode)
 	if src.DriveExported && !dst.DriveExported {
 		dst.DriveExported = true
 		changed = true
@@ -790,10 +843,22 @@ func mergeDriveOutputRecord(dst, src *ColabOneDriveOutputRecord) bool {
 		setStr(&dst.DrivePath, src.DrivePath)
 		setStr(&dst.DriveFolder, src.DriveFolder)
 	}
-	setStr(&dst.DriveFileID, sanitizeDriveFileID(src.DriveFileID))
-	setStr(&dst.DriveWorkspaceFileID, sanitizeDriveFileID(src.DriveWorkspaceFileID))
-	setStr(&dst.DriveWorkspaceMetaID, sanitizeDriveFileID(src.DriveWorkspaceMetaID))
-	setStr(&dst.DriveWebViewLink, sanitizeDriveWebViewLink(src.DriveWebViewLink))
+	if exportDestChanged {
+		replaceStr(&dst.DriveFileID, sanitizeDriveFileID(src.DriveFileID))
+		replaceStr(&dst.DriveWebViewLink, sanitizeDriveWebViewLink(src.DriveWebViewLink))
+		if exportRootChanged {
+			replaceStr(&dst.DriveWorkspaceFileID, sanitizeDriveFileID(src.DriveWorkspaceFileID))
+			replaceStr(&dst.DriveWorkspaceMetaID, sanitizeDriveFileID(src.DriveWorkspaceMetaID))
+		} else {
+			setStr(&dst.DriveWorkspaceFileID, sanitizeDriveFileID(src.DriveWorkspaceFileID))
+			setStr(&dst.DriveWorkspaceMetaID, sanitizeDriveFileID(src.DriveWorkspaceMetaID))
+		}
+	} else {
+		setStr(&dst.DriveFileID, sanitizeDriveFileID(src.DriveFileID))
+		setStr(&dst.DriveWorkspaceFileID, sanitizeDriveFileID(src.DriveWorkspaceFileID))
+		setStr(&dst.DriveWorkspaceMetaID, sanitizeDriveFileID(src.DriveWorkspaceMetaID))
+		setStr(&dst.DriveWebViewLink, sanitizeDriveWebViewLink(src.DriveWebViewLink))
+	}
 	setStr(&dst.DriveMode, src.DriveMode)
 	if src.SyncedAt > dst.SyncedAt {
 		dst.SyncedAt = src.SyncedAt
@@ -969,9 +1034,28 @@ func (c *ColabOneController) recordSyncedRemoteOutputs(rt map[string]any, rawOut
 	// Pre-compute CU attribution outside c.mu (cuUsage has its own mutex hierarchy).
 	parsedRecords := make([]*ColabOneDriveOutputRecord, 0, len(rawOutputs))
 	for _, rawItem := range rawOutputs {
-		rec := driveOutputRecordFromMap(asMap(rawItem))
+		rawMap := asMap(rawItem)
+		rec := driveOutputRecordFromMap(rawMap)
 		if rec == nil {
 			continue
+		}
+		if asBool(rawMap["drive_exported"]) {
+			rec.DriveExported = true
+			if rf := strings.TrimSpace(asString(rawMap["drive_folder"])); rf != "" {
+				rec.DriveFolder = rf
+			}
+			if dp := strings.TrimSpace(asString(rawMap["drive_path"])); dp != "" {
+				rec.DrivePath = dp
+			}
+			if fid := sanitizeDriveFileID(asString(rawMap["drive_file_id"])); fid != "" {
+				rec.DriveFileID = fid
+			}
+			if link := sanitizeDriveWebViewLink(asString(rawMap["drive_web_view_link"])); link != "" {
+				rec.DriveWebViewLink = link
+			}
+			if dm := strings.TrimSpace(asString(rawMap["drive_mode"])); dm != "" {
+				rec.DriveMode = dm
+			}
 		}
 		if rec.CUConsumed <= 0 && rec.Elapsed > 0 {
 			if cu, rate, gn, est, ok := c.resolveOutputCU(bctx, rec.CreatedAt, rec.Elapsed, true); ok {
@@ -1001,17 +1085,34 @@ func (c *ColabOneController) recordSyncedRemoteOutputs(rt map[string]any, rawOut
 		c.driveOutputs[acctKey] = bucket
 	}
 	changed := false
+	needsDriveFileIDSync := false
 	for _, rec := range parsedRecords {
 		if c.matchDriveOutputTombstoneLocked(acctKey, rec, false) != nil {
 			continue
 		}
 		rec.DriveSynced = true
-		rec.DriveMode = driveMode
-		rec.DriveFolder = remoteFolder + "/" + colabOneDriveWorkspaceSubdir + "/" + colabOneDriveComfyOutputsSubdir
-		rec.DrivePath = "My Drive/" + rec.DriveFolder + "/" + rec.ID + "." + rec.Extension
+		if rec.DriveMode == "" {
+			rec.DriveMode = driveMode
+		}
+		if rec.DriveExported {
+			if rec.DriveFolder == "" {
+				rec.DriveFolder = remoteFolder + "/" + colabOneDriveOutputsSubdir
+			}
+			if rec.DrivePath == "" {
+				rec.DrivePath = "My Drive/" + rec.DriveFolder + "/" + rec.Filename
+			}
+		} else {
+			rec.DriveFolder = remoteFolder + "/" + colabOneDriveWorkspaceSubdir + "/" + colabOneDriveComfyOutputsSubdir
+			rec.DrivePath = "My Drive/" + rec.DriveFolder + "/" + rec.ID + "." + rec.Extension
+		}
 		rec.SyncedAt = now
 		if exp := exportedByID[rec.ID]; exp != nil {
+			prevExpFolder, prevExpPath, prevExpMode := rec.DriveFolder, rec.DrivePath, rec.DriveMode
+			hasPrevExpDest := prevExpFolder != "" || prevExpPath != "" || prevExpMode != ""
 			rec.DriveExported = true
+			if em := strings.TrimSpace(asString(exp["mode"])); em != "" {
+				rec.DriveMode = em
+			}
 			if rf := strings.TrimSpace(asString(exp["remote_folder"])); rf != "" {
 				rec.DriveFolder = rf
 			} else {
@@ -1022,20 +1123,37 @@ func (c *ColabOneController) recordSyncedRemoteOutputs(rt map[string]any, rawOut
 			} else if fn := strings.TrimSpace(asString(exp["filename"])); fn != "" {
 				rec.DrivePath = "My Drive/" + rec.DriveFolder + "/" + fn
 			}
-			if fid := sanitizeDriveFileID(asString(exp["drive_file_id"])); fid != "" {
-				rec.DriveFileID = fid
-			}
-			if link := sanitizeDriveWebViewLink(asString(exp["drive_web_view_link"])); link != "" {
-				rec.DriveWebViewLink = link
+			expFileID := sanitizeDriveFileID(asString(exp["drive_file_id"]))
+			expLink := sanitizeDriveWebViewLink(asString(exp["drive_web_view_link"]))
+			if hasPrevExpDest && colabOneDriveExportDestinationChanged(prevExpFolder, prevExpPath, prevExpMode, rec.DriveFolder, rec.DrivePath, rec.DriveMode) {
+				rec.DriveFileID = expFileID
+				rec.DriveWebViewLink = expLink
+			} else {
+				if expFileID != "" {
+					rec.DriveFileID = expFileID
+				}
+				if expLink != "" {
+					rec.DriveWebViewLink = expLink
+				}
 			}
 		}
-		if existing, exists := bucket[rec.ID]; exists && existing != nil {
+		existing, exists := bucket[rec.ID]
+		wasExported := exists && existing != nil && existing.DriveExported
+		prevFolder, prevPath, prevMode := "", "", ""
+		if exists && existing != nil {
+			prevFolder, prevPath, prevMode = existing.DriveFolder, existing.DrivePath, existing.DriveMode
 			if mergeDriveOutputRecord(existing, rec) {
 				changed = true
 			}
 		} else {
 			bucket[rec.ID] = rec
 			changed = true
+		}
+		if stored := bucket[rec.ID]; stored != nil && stored.DriveExported &&
+			sanitizeDriveFileID(stored.DriveFileID) == "" && !colabOneDriveOutputOutsideScanRoot(stored) {
+			if !wasExported || colabOneDriveExportDestinationChanged(prevFolder, prevPath, prevMode, stored.DriveFolder, stored.DrivePath, stored.DriveMode) {
+				needsDriveFileIDSync = true
+			}
 		}
 		c.noteDriveOutputAddedLocked(acctKey, rec.ID)
 	}
@@ -1046,6 +1164,9 @@ func (c *ColabOneController) recordSyncedRemoteOutputs(rt map[string]any, rawOut
 
 	if changed {
 		_ = c.saveDriveOutputs()
+	}
+	if needsDriveFileIDSync {
+		c.triggerBackgroundDriveOutputsSync()
 	}
 }
 
@@ -1123,34 +1244,64 @@ func (c *ColabOneController) recordExportedDriveOutput(identity string, exportRe
 		}
 		bucket[cleanID] = target
 	}
+	prevFolder, prevPath, prevMode := target.DriveFolder, target.DrivePath, target.DriveMode
+	hasPrevDest := prevFolder != "" || prevPath != "" || prevMode != ""
+	nextMode := strings.TrimSpace(asString(exportRes["mode"]))
+	if nextMode == "" {
+		if rtMode := strings.TrimSpace(asString(asMap(rtSnap["drive"])["mode"])); rtMode != "" && rtMode != "disabled" {
+			nextMode = rtMode
+		} else {
+			nextMode = target.DriveMode
+		}
+	}
+	nextFolder := strings.TrimSpace(asString(exportRes["remote_folder"]))
+	if nextFolder == "" {
+		if prevFolder != "" && !colabOneDriveExportDestinationChanged(prevFolder, prevPath, prevMode, "", "", nextMode) {
+			nextFolder = prevFolder
+		} else {
+			baseFolder := colabOneDriveFolderName
+			if nextMode == "colab_drivefs" {
+				baseFolder = colabOneDriveFSFolderName
+			}
+			nextFolder = baseFolder + "/" + colabOneDriveOutputsSubdir
+		}
+	}
+	nextPath := strings.TrimSpace(asString(exportRes["drive_path"]))
+	if nextPath == "" {
+		if fn := strings.TrimSpace(asString(exportRes["filename"])); fn != "" {
+			nextPath = "My Drive/" + nextFolder + "/" + fn
+		}
+	}
+	nextFileID := sanitizeDriveFileID(asString(exportRes["drive_file_id"]))
+	nextLink := sanitizeDriveWebViewLink(asString(exportRes["drive_web_view_link"]))
+	destChanged := hasPrevDest && colabOneDriveExportDestinationChanged(prevFolder, prevPath, prevMode, nextFolder, nextPath, nextMode)
+	rootChanged := destChanged && colabOneDriveRootFolderName(prevFolder, prevPath, prevMode) != colabOneDriveRootFolderName(nextFolder, nextPath, nextMode)
+
 	target.DriveSynced = true
 	target.DriveExported = true
-	if mode := strings.TrimSpace(asString(exportRes["mode"])); mode != "" {
-		target.DriveMode = mode
-	} else if target.DriveMode == "" {
-		if rtMode := strings.TrimSpace(asString(asMap(rtSnap["drive"])["mode"])); rtMode != "" && rtMode != "disabled" {
-			target.DriveMode = rtMode
+	if nextMode != "" {
+		target.DriveMode = nextMode
+	}
+	if nextFolder != "" {
+		target.DriveFolder = nextFolder
+	}
+	if nextPath != "" {
+		target.DrivePath = nextPath
+	}
+	if destChanged {
+		target.DriveFileID = nextFileID
+		target.DriveWebViewLink = nextLink
+		if rootChanged {
+			target.DriveWorkspaceFileID = ""
+			target.DriveWorkspaceMetaID = ""
 		}
-	}
-	if rf := strings.TrimSpace(asString(exportRes["remote_folder"])); rf != "" {
-		target.DriveFolder = rf
-	} else if target.DriveFolder == "" {
-		baseFolder := colabOneDriveFolderName
-		if target.DriveMode == "colab_drivefs" {
-			baseFolder = colabOneDriveFSFolderName
+	} else {
+		if nextFileID != "" {
+			target.DriveFileID = nextFileID
 		}
-		target.DriveFolder = baseFolder + "/" + colabOneDriveOutputsSubdir
-	}
-	if dp := strings.TrimSpace(asString(exportRes["drive_path"])); dp != "" {
-		target.DrivePath = dp
-	} else if fn := strings.TrimSpace(asString(exportRes["filename"])); fn != "" {
-		target.DrivePath = "My Drive/" + target.DriveFolder + "/" + fn
-	}
-	if fid := sanitizeDriveFileID(asString(exportRes["drive_file_id"])); fid != "" {
-		target.DriveFileID = fid
-	}
-	if link := sanitizeDriveWebViewLink(asString(exportRes["drive_web_view_link"])); link != "" {
-		target.DriveWebViewLink = link
+		if nextLink != "" {
+			target.DriveWebViewLink = nextLink
+		}
 	}
 	target.SyncedAt = now
 	c.noteDriveOutputAddedLocked(acctKey, cleanID)
@@ -1469,24 +1620,46 @@ func (c *ColabOneController) mergeComfyOutputsForSnapshot(
 			}
 			m["storage"] = "runtime"
 			m["drive_previewable"] = true
+			liveExported := asBool(m["drive_exported"])
 			rec := savedByID[id]
 			if rec != nil {
+				liveDestDiffers := liveExported && rec.DriveExported && colabOneDriveExportDestinationChanged(
+					rec.DriveFolder,
+					rec.DrivePath,
+					rec.DriveMode,
+					strings.TrimSpace(asString(m["drive_folder"])),
+					strings.TrimSpace(asString(m["drive_path"])),
+					strings.TrimSpace(asString(m["drive_mode"])),
+				)
 				m["drive_synced"] = rec.DriveSynced || driveConnected
-				m["drive_exported"] = rec.DriveExported
-				if rec.DrivePath != "" {
-					m["drive_path"] = rec.DrivePath
-				}
-				if rec.DriveFolder != "" {
-					m["drive_folder"] = rec.DriveFolder
-				}
-				if fid := rec.preferredDriveFileID(); fid != "" {
-					m["drive_file_id"] = fid
-				}
-				if link := rec.resolvedWebViewLink(); link != "" {
-					m["drive_web_view_link"] = link
-				}
-				if rec.DriveMode != "" {
-					m["drive_mode"] = rec.DriveMode
+				m["drive_exported"] = rec.DriveExported || liveExported
+				if (rec.DriveExported && !liveDestDiffers) || !liveExported {
+					if rec.DrivePath != "" {
+						m["drive_path"] = rec.DrivePath
+					}
+					if rec.DriveFolder != "" {
+						m["drive_folder"] = rec.DriveFolder
+					}
+					if fid := rec.preferredDriveFileID(); fid != "" {
+						m["drive_file_id"] = fid
+					} else {
+						delete(m, "drive_file_id")
+					}
+					if link := rec.resolvedWebViewLink(); link != "" {
+						m["drive_web_view_link"] = link
+					} else {
+						delete(m, "drive_web_view_link")
+					}
+					if rec.DriveMode != "" {
+						m["drive_mode"] = rec.DriveMode
+					}
+				} else {
+					if sanitizeDriveFileID(asString(m["drive_file_id"])) == "" {
+						delete(m, "drive_file_id")
+					}
+					if sanitizeDriveWebViewLink(asString(m["drive_web_view_link"])) == "" {
+						delete(m, "drive_web_view_link")
+					}
 				}
 			} else if driveConnected {
 				m["drive_synced"] = true
@@ -2239,11 +2412,15 @@ func (c *ColabOneController) SyncDriveOutputs(ctx context.Context) (map[string]a
 		}
 		nextBucket[id] = rec
 	}
-	// Merge concurrent additions/updates made while sync was in flight and preserve
-	// colab_drivefs records that drive.file scope cannot list (unless deleted).
+	// Merge concurrent additions/updates made while sync was in flight. A scan of
+	// ColabOne_Drive cannot replace records belonging to a different destination.
 	if prevBucket := c.driveOutputs[acctKey]; prevBucket != nil {
 		for id, prev := range prevBucket {
 			if prev == nil || deletedIDs[id] || c.matchDriveOutputTombstoneLocked(acctKey, prev, false) != nil {
+				continue
+			}
+			if colabOneDriveOutputOutsideScanRoot(prev) {
+				nextBucket[id] = prev.clone()
 				continue
 			}
 			if addedIDs[id] {
@@ -2253,12 +2430,6 @@ func (c *ColabOneController) SyncDriveOutputs(ctx context.Context) (map[string]a
 					nextBucket[id] = prev.clone()
 				}
 				continue
-			}
-			if _, exists := nextBucket[id]; exists {
-				continue
-			}
-			if prev.DriveMode == "colab_drivefs" {
-				nextBucket[id] = prev.clone()
 			}
 		}
 	}

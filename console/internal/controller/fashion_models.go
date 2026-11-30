@@ -1114,6 +1114,31 @@ func fashionViewRoleLabelZh(role string) string {
 	}
 }
 
+func fashionModelHandGuardrail(audience string, useZh bool) string {
+	switch strings.ToLower(strings.TrimSpace(audience)) {
+	case "kids_toddler":
+		if useZh {
+			return "幼童细腻柔嫩肤质、小巧圆润幼童小手与短圆自然五指（绝不出现成人化骨感大手）"
+		}
+		return "smooth baby-soft toddler skin, tiny softly rounded toddler hands with short chubby natural five fingers (never adult-sized or bony hands)"
+	case "kids_young":
+		if useZh {
+			return "儿童细嫩柔和肤质、符合年龄比例的小巧圆润童手与短柔自然五指（绝不出现粗糙或骨感成人手）"
+		}
+		return "delicate smooth child skin, petite softly rounded child hands with short natural five fingers proportional to a young child (never bony or rough adult hands)"
+	case "kids_older":
+		if useZh {
+			return "少年清新柔润肤质、纤细小巧的儿童手部比例与自然五指（无粗糙成人手纹）"
+		}
+		return "smooth youthful child skin, petite age-accurate child hands with natural five fingers free of rough adult veins or knuckles"
+	default:
+		if useZh {
+			return "真实自然肌肤纹理、五官清晰、人体比例准确、与年龄相符的自然五指"
+		}
+		return "realistic natural age-appropriate skin finish, crisp facial features, accurate anatomy, age-accurate five natural fingers"
+	}
+}
+
 func buildFashionHeroModelPrompt(promptText, audience, style string) string {
 	base := strings.TrimSpace(promptText)
 	if containsCJKRunes(base) {
@@ -1136,7 +1161,8 @@ func buildFashionHeroModelPrompt(promptText, audience, style string) string {
 		if s := strings.TrimSpace(style); s != "" {
 			styleClause = " 风格基调：" + s + "。"
 		}
-		guardrails := " 全身正面站立定妆照，自然端正面向镜头，双臂自然垂放，穿着干净得体、极简纯浅灰无标修身纯棉圆领打底衫、同色系简约直筒纯棉长裤和纯白运动鞋（无Logo、无花哨印花、无外套）。置于极简无缝浅灰摄影棚弧形背景，45度柔和自然窗光，85mm全画幅人像镜头，真实自然肌肤纹理、五官清晰、人体比例准确、自然五指、超清商业目录画质，无文字无水印。"
+		handClause := fashionModelHandGuardrail(audience, true)
+		guardrails := " 全身正面站立定妆照，自然端正面向镜头，双臂自然垂放，穿着干净得体、极简纯浅灰无标修身纯棉圆领打底衫、同色系简约直筒纯棉长裤和纯白运动鞋（无Logo、无花哨印花、无外套）。置于极简无缝浅灰摄影棚弧形背景，45度柔和自然窗光，85mm全画幅人像镜头，" + handClause + "、五官清晰、人体比例准确、超清商业目录画质，无文字无水印。"
 		return strings.TrimSpace(audPrefix + base + styleClause + guardrails)
 	}
 	audPrefix := ""
@@ -1158,7 +1184,8 @@ func buildFashionHeroModelPrompt(promptText, audience, style string) string {
 	if s := strings.TrimSpace(style); s != "" {
 		styleClause = " Aesthetic direction: " + s + "."
 	}
-	guardrails := " Full-body front-facing standing pose looking naturally at the camera, arms relaxed at sides, wearing clean modest plain light-gray fitted cotton crew-neck t-shirt, simple plain matching straight-leg cotton trousers, and clean plain white sneakers (zero logos, zero busy prints, zero outerwear). Clean minimalist seamless light-gray photography studio cyclorama background, soft diffused 45-degree studio daylight, realistic natural skin texture, crisp facial features, accurate anatomy, five natural fingers, shot on 85mm full-frame portrait lens, ultra-sharp commercial catalog quality, zero text or watermarks."
+	handClause := fashionModelHandGuardrail(audience, false)
+	guardrails := " Full-body front-facing standing pose looking naturally at the camera, arms relaxed at sides, wearing clean modest plain light-gray fitted cotton crew-neck t-shirt, simple plain matching straight-leg cotton trousers, and clean plain white sneakers (zero logos, zero busy prints, zero outerwear). Clean minimalist seamless light-gray photography studio cyclorama background, soft diffused 45-degree studio daylight, " + handClause + ", crisp facial features, accurate anatomy, shot on 85mm full-frame portrait lens, ultra-sharp commercial catalog quality, zero text or watermarks."
 	return strings.TrimSpace(audPrefix + base + styleClause + guardrails)
 }
 
@@ -1180,7 +1207,7 @@ func buildFashionMultiViewPrompt(role, basePrompt, customViewPrompt string) stri
 				viewSpec = "全身正面棚拍站立定妆照，自然端正看向镜头。"
 			}
 		}
-		identityLock := "严格保持与参考正面定妆照完全一致的同一人物、五官面容、年龄感、肤色、发型、身高头身比例、所穿极简纯色无标打底服装与鞋履、以及极简无缝浅灰摄影棚柔光背景，真实肌肤质感与自然五指，无文字无水印。"
+		identityLock := "严格保持与参考正面定妆照完全一致的同一人物、五官面容、年龄感、肤色、发型、身高头身比例、与年龄相符的手掌大小与自然五指、所穿极简纯色无标打底服装与鞋履、以及极简无缝浅灰摄影棚柔光背景，柔和细腻自然肌肤质感，无文字无水印。"
 		if strings.TrimSpace(basePrompt) != "" {
 			return strings.TrimSpace(identityLock + " " + viewSpec + " 人物设定参考：" + strings.TrimSpace(basePrompt))
 		}
@@ -1200,7 +1227,7 @@ func buildFashionMultiViewPrompt(role, basePrompt, customViewPrompt string) stri
 			viewSpec = "Full-body front-facing studio standing view looking directly at the camera."
 		}
 	}
-	identityLock := "Strictly preserve the EXACT same person, facial features, age, ethnicity, hairstyle, skin tone, body height/proportions, minimalist solid-color plain basewear outfit and shoes, and seamless light-gray studio backdrop from the reference photo."
+	identityLock := "Strictly preserve the EXACT same person, facial features, age, ethnicity, hairstyle, skin tone, body height/proportions, age-accurate hand size and natural five fingers, soft age-appropriate skin finish, minimalist solid-color plain basewear outfit and shoes, and seamless light-gray studio backdrop from the reference photo."
 	if strings.TrimSpace(basePrompt) != "" {
 		return strings.TrimSpace(identityLock + " " + viewSpec + " Subject context: " + strings.TrimSpace(basePrompt))
 	}
@@ -1222,17 +1249,26 @@ func colabOneMergeCancelContext(parent, cancelSrc context.Context) (context.Cont
 }
 
 // buildFashionExpandedHeroModelPrompt preserves an already AI-expanded prompt's
-// specific wardrobe/lighting details without injecting conflicting basewear colors.
-func buildFashionExpandedHeroModelPrompt(expandedPrompt, style string) string {
+// specific wardrobe/lighting details without injecting conflicting basewear colors,
+// while still enforcing pediatric hand/skin age proportion lock on child models.
+func buildFashionExpandedHeroModelPrompt(expandedPrompt, style string, audience ...string) string {
 	base := strings.TrimSpace(expandedPrompt)
 	if base == "" {
 		return ""
 	}
+	aud := ""
+	if len(audience) > 0 {
+		aud = strings.ToLower(strings.TrimSpace(audience[0]))
+	}
+	isPediatric := aud == "kids_toddler" || aud == "kids_young" || aud == "kids_older"
 	if containsCJKRunes(base) {
 		var parts []string
 		parts = append(parts, base)
 		if s := strings.TrimSpace(style); s != "" && !strings.Contains(base, s) {
 			parts = append(parts, "风格基调："+s+"。")
+		}
+		if isPediatric {
+			parts = append(parts, "手部与肤质比例锁定："+fashionModelHandGuardrail(aud, true)+"。")
 		}
 		if !strings.Contains(base, "无水印") {
 			parts = append(parts, "商业棚拍超清定妆画质，自然五指，无文字无水印。")
@@ -1243,6 +1279,9 @@ func buildFashionExpandedHeroModelPrompt(expandedPrompt, style string) string {
 	parts = append(parts, base)
 	if s := strings.TrimSpace(style); s != "" && !strings.Contains(base, s) {
 		parts = append(parts, "Aesthetic direction: "+s+".")
+	}
+	if isPediatric {
+		parts = append(parts, "Hand & skin age proportion lock: "+fashionModelHandGuardrail(aud, false)+".")
 	}
 	if !strings.Contains(strings.ToLower(base), "watermark") {
 		parts = append(parts, "Ultra-sharp commercial studio catalog quality, five natural fingers, zero text or watermarks.")
@@ -1264,7 +1303,7 @@ func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context,
 	style := asTrimmedString(payload["style"])
 	var fullPrompt string
 	if promptExpanded != "" {
-		fullPrompt = buildFashionExpandedHeroModelPrompt(promptExpanded, style)
+		fullPrompt = buildFashionExpandedHeroModelPrompt(promptExpanded, style, audience)
 	} else if promptZh != "" {
 		fullPrompt = buildFashionHeroModelPrompt(promptZh, audience, style)
 	} else {

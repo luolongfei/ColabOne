@@ -29,6 +29,7 @@ import ColabOneDriveExportModal, {
 } from "./ColabOneDriveExportModal.vue";
 import ColabOneAIProviderModal from "./ColabOneAIProviderModal.vue";
 import ColabOneFashionModelStudio, {
+  type ColabOneAppliedModelMeta,
   type ColabOneAppliedModelView,
 } from "./ColabOneFashionModelStudio.vue";
 import ColabOneFashionPhotoGroup, {
@@ -38,6 +39,10 @@ import ColabOneFashionPoseStudio, {
   type ColabOneFashionPoseRefItem,
 } from "./ColabOneFashionPoseStudio.vue";
 import type { ColabOnePose3DConfirmPayload } from "./ColabOnePose3DModal.vue";
+import {
+  resolveColabOnePose3DBodyTypeForAudience,
+  type ColabOnePose3DBodyType,
+} from "./colabOnePose3DTypes";
 import {
   COLABONE_FASHION_POSE_PRESET_BY_ID,
   inferColabOneFashionPoseView,
@@ -969,6 +974,7 @@ const visibleFields = computed(() => {
         [
           "pipeline.garment_cleanup",
           "pipeline.save_cleaned_garment",
+          "pipeline.hand_proportion_guard",
           "pipeline.precision_mode",
           "pipeline.anchor_hero_shot",
           "pipeline.steps",
@@ -1225,6 +1231,24 @@ const fashionPoseShots = computed<ColabOneFashionPoseShot[]>(() => {
   );
 });
 
+const fashionModelAudience = computed<string>(() => {
+  if (!isFashionTryOnWorkflow.value) {
+    return "auto";
+  }
+  const raw = String(fieldValues.value["pipeline.model_audience"] ?? "auto").trim();
+  return raw || "auto";
+});
+
+const preferredPose3dBodyType = computed<ColabOnePose3DBodyType>(() =>
+  resolveColabOnePose3DBodyTypeForAudience(fashionModelAudience.value),
+);
+
+const explicitRecommendedPose3dBodyType = computed<ColabOnePose3DBodyType | null>(() =>
+  fashionModelAudience.value && fashionModelAudience.value !== "auto"
+    ? preferredPose3dBodyType.value
+    : null,
+);
+
 function isFashionPoseNoteOnlyUpdate(
   prevShots: readonly ColabOneFashionPoseShot[],
   nextShots: readonly ColabOneFashionPoseShot[],
@@ -1255,6 +1279,7 @@ function isFashionPoseNoteOnlyUpdate(
         a.slot_key !== b.slot_key ||
         a.view !== b.view ||
         (a.label || "") !== (b.label || "") ||
+        (a.body_type || "") !== (b.body_type || "") ||
         (a.pose_summary || "") !== (b.pose_summary || "") ||
         JSON.stringify(a.pose_data ?? null) !==
           JSON.stringify(b.pose_data ?? null)
@@ -1508,6 +1533,7 @@ async function handleFashionSavePose3d(payload: ColabOnePose3DConfirmPayload) {
         view: payload.view,
         note: payload.note,
         ...(payload.label ? { label: payload.label } : {}),
+        body_type: payload.poseData.bodyType,
         ...(payload.poseSummary ? { pose_summary: payload.poseSummary } : {}),
         pose_data: payload.poseData,
       };
@@ -2473,6 +2499,7 @@ function openFashionModelStudio(tab: "create" | "library" = "create") {
 
 async function handleApplyGeneratedModelViews(
   views: ColabOneAppliedModelView[],
+  meta?: ColabOneAppliedModelMeta,
 ) {
   const wf = selectedWorkflow.value;
   if (
@@ -2550,6 +2577,27 @@ async function handleApplyGeneratedModelViews(
       }
     }
     persistFashionPhotoList("model", nextEntries);
+    if (meta !== undefined) {
+      const appliedAudience = String(meta.audience || "").trim();
+      const audienceField = wf.fields.find(
+        (candidate) => candidate.key === "pipeline.model_audience",
+      );
+      if (audienceField) {
+        const nextAudience =
+          appliedAudience &&
+          (!audienceField.options?.length ||
+            audienceField.options.includes(appliedAudience))
+            ? appliedAudience
+            : "auto";
+        if (fieldValues.value["pipeline.model_audience"] !== nextAudience) {
+          fieldValues.value = {
+            ...fieldValues.value,
+            "pipeline.model_audience": nextAudience,
+          };
+          scheduleDraftSave(true);
+        }
+      }
+    }
     emit(
       "notify",
       t("comfy.fashionModelAppliedToast", {
@@ -2709,6 +2757,8 @@ async function runFashionTryOnExternalAPI() {
       id: string;
       label: string;
       kind: string;
+      view?: string;
+      body_type?: string;
       prompt: string;
       ref_data_url?: string;
     }> = [];
@@ -2756,10 +2806,20 @@ async function runFashionTryOnExternalAPI() {
           ? " Borrow the scene and lighting from this pose reference."
           : " Use this reference for pose and framing only; retain the selected scene and lighting.";
       }
+      const resolvedView =
+        shot.kind === "preset"
+          ? (COLABONE_FASHION_POSE_PRESET_BY_ID.get(shot.preset_id)?.view ?? "front")
+          : shot.view;
+      const resolvedBodyType =
+        shot.kind === "pose3d"
+          ? (shot.pose_data?.bodyType || shot.body_type || undefined)
+          : undefined;
       poseShotsPayload.push({
         id: `shot_${i + 1}`,
         label: labelStr,
         kind: shot.kind,
+        view: resolvedView,
+        ...(resolvedBodyType ? { body_type: resolvedBodyType } : {}),
         prompt: promptStr,
         ref_data_url: refDataUrl,
       });
@@ -2772,6 +2832,9 @@ async function runFashionTryOnExternalAPI() {
       "1x1_2k": "1:1",
       "2x3_2k": "2:3",
     };
+    const modelAudience = String(
+      values["pipeline.model_audience"] || "auto",
+    ).trim() || "auto";
     const scenePreset = String(
       values["pipeline.scene_preset"] || "studio_light_gray",
     );
@@ -2801,6 +2864,7 @@ async function runFashionTryOnExternalAPI() {
       model_images: modelImages,
       garment_images: garmentImages,
       pose_shots: poseShotsPayload,
+      model_audience: modelAudience,
       scene_preset: scenePreset,
       scene_ref_image: sceneRefImage || undefined,
       aspect_preset: aspectMap[rawAspect] || "3:4",
@@ -3476,6 +3540,7 @@ function isWideAdvancedField(field: WorkflowField): boolean {
     field.key === "pipeline.garment_cleanup" ||
     field.key === "pipeline.styling_match" ||
     field.key === "pipeline.color_fidelity" ||
+    field.key === "pipeline.hand_proportion_guard" ||
     field.key === "pipeline.precision_mode"
   );
 }
@@ -13233,6 +13298,9 @@ defineExpose({
                   :pose-ref-items="fashionPoseRefItems"
                   :pose-3d-items="fashionPose3dItems"
                   :aspect-preset="String(fieldValues['pipeline.aspect_preset'] || '3x4_2k')"
+                  :default-body-type="preferredPose3dBodyType"
+                  :recommended-body-type="explicitRecommendedPose3dBodyType"
+                  :model-audience="fashionModelAudience"
                   :pose-3d-saving="pose3dSaving"
                   :pose-3d-saved-seq="pose3dSavedSeq"
                   :disabled="submittingRun || applyingModelViews"

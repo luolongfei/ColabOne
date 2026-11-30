@@ -651,6 +651,116 @@ def _infer_pose3d_view_from_summary(pose_summary: str) -> str:
         return "detail"
     return "auto"
 
+COLABONE_FASHION_MODEL_AUDIENCES: tuple[str, ...] = (
+    "auto",
+    "kids_toddler",
+    "kids_young",
+    "kids_older",
+    "kids_teen",
+    "adult_female",
+    "adult_male",
+)
+
+COLABONE_FASHION_POSE3D_BODY_TYPES: tuple[str, ...] = (
+    "female",
+    "male",
+    "child",
+    "toddler",
+)
+
+
+def resolve_colabone_fashion_audience(value: Any) -> str:
+    """Normalize user/model-library audience tag into a canonical age/gender key."""
+    key = str(value or "auto").strip().lower()
+    if key in COLABONE_FASHION_MODEL_AUDIENCES:
+        return key
+    return "auto"
+
+
+def resolve_colabone_effective_fashion_audience(
+    audience: Any,
+    pose_body_type: str = "",
+) -> str:
+    """Resolve effective audience, inferring pediatric tier when audience is 'auto' and user explicitly picked a child/toddler 3D mannequin."""
+    aud = resolve_colabone_fashion_audience(audience)
+    if aud == "auto":
+        bt = str(pose_body_type or "").strip().lower()
+        if bt == "toddler":
+            return "kids_young"
+        if bt == "child":
+            return "kids_older"
+    return aud
+
+
+def is_colabone_pediatric_audience(audience: str) -> bool:
+    return resolve_colabone_fashion_audience(audience) in (
+        "kids_toddler",
+        "kids_young",
+        "kids_older",
+    )
+
+
+def build_colabone_fashion_hand_age_guidance(
+    audience: str,
+    *,
+    pose_body_type: str = "",
+    is_pose3d: bool = False,
+) -> str:
+    """Return age-accurate anatomical hand, finger, wrist, and skin texture guidance."""
+    aud = resolve_colabone_effective_fashion_audience(audience, pose_body_type=pose_body_type)
+    bt = str(pose_body_type or "").strip().lower()
+    if aud == "kids_toddler":
+        base = (
+            "Render small, softly rounded toddler hands strictly proportional to a 1-3 year old child's "
+            "tiny wrists, face, and frame: short chubby tapered fingers, soft plump backs of the hands, "
+            "and smooth baby-soft skin completely free of prominent knuckles, tendons, veins, or adult creases."
+        )
+    elif aud == "kids_young":
+        base = (
+            "Render petite, softly rounded child hands strictly proportional to a 3-6 year old child's "
+            "delicate wrists, face, and stature: short naturally rounded child fingers, soft smooth backs "
+            "of the hands, and delicate youthful skin completely free of bony knuckles, tendons, veins, or "
+            "rough mature adult hand texture."
+        )
+    elif aud == "kids_older":
+        base = (
+            "Render petite, youthful school-age child hands strictly proportional to a 7-12 year old child's "
+            "slender wrists, face, and stature: naturally short-to-medium child fingers and smooth young skin "
+            "free of prominent adult veins, thick bony knuckles, or mature skin creases."
+        )
+    elif aud == "kids_teen":
+        base = (
+            "Render slender, youthful teenage hands proportional to a 13-17 year old's wrists and frame, "
+            "with smooth youthful skin and five naturally proportioned fingers."
+        )
+    elif aud == "adult_female":
+        base = (
+            "Render graceful, slender adult female hands proportional to the model's wrists and stature, "
+            "with smooth natural skin tone matching the face and five anatomically accurate fingers."
+        )
+    elif aud == "adult_male":
+        base = (
+            "Render naturally proportioned adult male hands matching the model's wrists, stature, and facial "
+            "skin tone, with five anatomically accurate fingers."
+        )
+    else:
+        base = (
+            "Render hands, palms, wrists, and five fingers strictly proportional to the target model's true "
+            "biological age, stature, and facial skin smoothness: if the model is a child, render small "
+            "softly rounded child hands with short fingers and smooth delicate skin, never oversized, bony, "
+            "or rough adult hands."
+        )
+
+    if is_pose3d and bt in ("female", "male") and is_colabone_pediatric_audience(aud):
+        base += (
+            " CRITICAL HAND & BODY SCALE OVERRIDE: Although the 3D pose guide mannequin uses adult "
+            "proportions, completely discard the mannequin's adult palm width, long fingers, wide wrists, "
+            "and limb length; re-scale the hands, wrists, arms, and fingers down to authentic petite child "
+            "proportions matching the child model's face and body."
+        )
+    return base
+
+
 COLABONE_RMBG3_GARMENT_MATTE_INSTRUCTION = (
     "Generate a detailed grayscale alpha matte isolating ONLY the main clothing garment "
     "or dress outfit. Map all opaque parts of the garment (velvet, cotton, lining, bodice, "
@@ -658,9 +768,10 @@ COLABONE_RMBG3_GARMENT_MATTE_INSTRUCTION = (
     "feathers/fur trim) to pure white. Map translucent sheer fabric layers (tulle skirt, "
     "sheer mesh, star-printed sheer cape, organza) to smooth middle gray gradients preserving "
     "their delicate transparency. Map the entire background, room walls, mirrors, stairs, "
-    "clothes hangers, pearls hanging on the hanger, wooden mannequin neck/hands, human "
-    "hands/arms/face/hair, crowns, handbags, teddy bears, text banners, watermarks, and "
-    "floor shadows to pure black."
+    "clothes hangers, pearls hanging on the hanger, wooden articulated mannequin neck, arms, "
+    "wrists, and hands (including wooden mannequin hands or limbs visible behind sheer tulle "
+    "sleeves or capes), human hands, fingers holding hangers, arms, face, hair, crowns, "
+    "handbags, teddy bears, text banners, watermarks, and floor shadows to pure black."
 )
 
 _SAFE_STEM_RE = re.compile(r"[^\w\u4e00-\u9fff-]+")
@@ -1069,6 +1180,16 @@ def plan_colabone_fashion_shots(
                     item.get("note"), COLABONE_FASHION_MAX_USER_PROMPT_CHARS
                 )
                 pose_summary = _sanitize_inline_prompt_text(item.get("pose_summary"), 800)
+                raw_bt: Any = None
+                if isinstance(item.get("pose_data"), dict):
+                    raw_bt = item["pose_data"].get("bodyType")
+                if not (isinstance(raw_bt, str) and raw_bt.strip()):
+                    raw_bt = item.get("body_type")
+                pose_body_type = (
+                    raw_bt.strip().lower()
+                    if isinstance(raw_bt, str) and raw_bt.strip().lower() in COLABONE_FASHION_POSE3D_BODY_TYPES
+                    else ""
+                )
                 raw_label = item.get("label")
                 clean_custom_label = (
                     re.sub(
@@ -1115,6 +1236,7 @@ def plan_colabone_fashion_shots(
                         "borrow_scene_lighting": False,
                         "pose_note": note,
                         "pose_summary": pose_summary,
+                        "pose_body_type": pose_body_type,
                         "filename_stem": short_stem,
                         "label": f"3D 人偶姿势 {idx}" if not display_custom_label else f"3D 姿势 · {display_custom_label}",
                         "view": effective_view,
@@ -1641,6 +1763,40 @@ def build_rmbg3_garment_matte_prompt(
     }
 
 
+def _create_upper_body_hero_crop(hero_path: Path, work_dir: Path) -> Path | None:
+    """Create a clean upper-body (~top 62%) crop of Hero Master for close-up pose-guide shots.
+
+    Prevents full-body Hero Master framing from fighting close-up/medium-close-up 3D poses
+    while preserving the model's exact face, hairstyle, bodice embroidery, and lighting.
+    """
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(hero_path) as raw_im:
+            raw_im.load()
+            im = ImageOps.exif_transpose(raw_im).convert("RGB")
+        w, h = im.size
+        if w < 128 or h < 128:
+            return None
+        crop_h = max(128, int(round(h * 0.62)))
+        crop_w = min(w, max(128, int(round(crop_h * (w / float(h))))))
+        left = max(0, (w - crop_w) // 2)
+        upper = im.crop((left, 0, left + crop_w, min(h, crop_h)))
+        out_path = work_dir / "colabone_hero_upper_anchor.png"
+        upper.save(out_path, format="PNG")
+        return out_path
+    except Exception:
+        return None
+
+
+def _is_closeup_pose_shot(shot: dict[str, Any]) -> bool:
+    view = str(shot.get("view") or "").strip().lower()
+    if view == "detail":
+        return True
+    summary = str(shot.get("pose_summary") or "").strip().lower()
+    return summary.startswith("close-up ") or summary.startswith("medium close-up ")
+
+
 def build_minimax_h3_tryon_prompt_text(
     *,
     shot: dict[str, Any],
@@ -1651,6 +1807,7 @@ def build_minimax_h3_tryon_prompt_text(
     styling_match: str = "auto_match",
     color_fidelity: str = "strict",
     custom_style_prompt: str = "",
+    model_audience: str = "auto",
 ) -> str:
     """Compose a precise multi-reference instruction naming <Picture 1..N> roles and angles."""
     by_role: dict[str, list[tuple[int, str]]] = {}
@@ -1720,6 +1877,9 @@ def build_minimax_h3_tryon_prompt_text(
     )
     strict_color = str(color_fidelity or "strict").strip().lower() == "strict"
     normalized_styling = str(styling_match or "auto_match").strip().lower()
+    resolved_audience = resolve_colabone_fashion_audience(model_audience)
+    pose_body_type = str(shot.get("pose_body_type") or "").strip().lower()
+    is_closeup_pose = _is_closeup_pose_shot(shot)
 
     # Dedicated MiniMax-H3-Image native 3-part <Subject N> pose-transfer architecture for
     # 3D mannequin pose guides and photo pose references (matching MiniMax-H3-Image-PE spec).
@@ -1841,8 +2001,9 @@ def build_minimax_h3_tryon_prompt_text(
             parts.append(
                 f"{pose_subj} transfers strictly its exact 3D posture, limb placement, leg spread and "
                 f"elevation, elbow and knee bends, finger gestures, head turn, and camera framing onto "
-                f"{model_subj}; none of the mannequin's matte clay surface, ball joints, featureless "
-                f"head, or plain gray background from {pose_pic_desc} appears in the target image."
+                f"{model_subj}, while strictly discarding the mannequin's matte clay surface, ball joints, "
+                f"featureless head, plain gray background, and the mannequin's own body build, shoulder width, "
+                f"palm size, wrist thickness, and finger length proportions from {pose_pic_desc}."
             )
         elif borrows_lighting:
             parts.append(
@@ -1929,17 +2090,24 @@ def build_minimax_h3_tryon_prompt_text(
                 f"surface texture rendered faithfully on {garment_subj}."
             )
         if hero_subj:
+            closeup_override = (
+                f" Strict camera framing override: keep the tighter close-up upper-body camera framing of "
+                f"{pose_subj} rather than widening to a full-body shot from {hero_subj}."
+                if is_closeup_pose
+                else ""
+            )
             if view == "back" and primary_garment_mode == "back":
                 parts.append(
                     f"{hero_subj} serves as continuity anchor for {model_subj}'s styling and lighting "
                     f"consistency across the lookbook, while deferring all rear garment design strictly "
                     f"to {garment_subj} and completely replacing its original posture with {pose_subj}."
+                    f"{closeup_override}"
                 )
             else:
                 parts.append(
                     f"{hero_subj} serves as continuity anchor for {model_subj}'s appearance and {garment_subj}'s "
                     f"fit and styling across the lookbook, while its original posture is completely replaced "
-                    f"by {pose_subj}."
+                    f"by {pose_subj}.{closeup_override}"
                 )
         if scene_subj:
             if borrows_lighting:
@@ -2018,9 +2186,16 @@ def build_minimax_h3_tryon_prompt_text(
         if extra_style:
             parts.append(f"Additional art direction: {_ensure_sentence_end(extra_style)}")
 
+        hand_age_guidance = build_colabone_fashion_hand_age_guidance(
+            resolved_audience,
+            pose_body_type=pose_body_type,
+            is_pose3d=is_pose3d,
+        )
+        parts.append(f"Age-accurate hand anatomy and skin proportion lock for {model_subj}: {hand_age_guidance}")
         parts.append(
-            f"Render realistic lighting, natural fabric physics, lifelike skin and hair, and anatomically "
-            f"accurate five fingers matching {pose_subj}, with sharp micro-texture and zero text or watermark."
+            f"Render realistic lighting, natural fabric physics, crisp garment micro-texture, soft natural "
+            f"age-appropriate skin and hair, and anatomically accurate age-matched five fingers matching "
+            f"{pose_subj} with zero text or watermark."
         )
         return " ".join(parts)
 
@@ -2072,6 +2247,10 @@ def build_minimax_h3_tryon_prompt_text(
         "age appearance, shoulder width, limb proportions, and head-to-body ratio across every shot while allowing "
         "natural facial expressions matching the requested pose—never change the model's body size or height."
     )
+    parts.append(
+        f"HAND & SKIN AGE PROPORTION LOCK (HARD CONSTRAINT): "
+        f"{build_colabone_fashion_hand_age_guidance(resolved_audience, is_pose3d=False)}"
+    )
 
     if strict_color:
         parts.append(
@@ -2109,7 +2288,8 @@ def build_minimax_h3_tryon_prompt_text(
         parts.append(f"ADDITIONAL ART DIRECTION: {extra_style}")
 
     parts.append(
-        "Photorealistic editorial lookbook photography, sharp micro-texture on fabrics and skin, natural anatomical hands and five fingers, no text or watermark."
+        "Photorealistic editorial lookbook photography, crisp micro-texture on fabrics, soft natural "
+        "age-appropriate skin finish, natural age-matched anatomical hands and five fingers, no text or watermark."
     )
     return "\n".join(parts)
 
@@ -2234,8 +2414,14 @@ class ColabOneFashionTryOnRunner:
     """Remote multi-pose AI fashion try-on pipeline orchestrator backed by ComfyUI v0.45+."""
 
     def __init__(self, comfy_manager):
+        from .fashion_hand_guard import ColabOneFashionHandGuard
+
         self.comfy = comfy_manager
         self.runtime = comfy_manager.runtime
+        self.hand_guard = ColabOneFashionHandGuard(
+            comfy_manager,
+            models_dir=getattr(comfy_manager, "models_dir", None),
+        )
 
     def _detect_gpu_total_mib(self) -> int | None:
         gpu_fn = getattr(self.runtime, "gpu_info", None)
@@ -2635,6 +2821,14 @@ class ColabOneFashionTryOnRunner:
             str(overrides.get("pipeline.aspect_preset") or "3x4_2k")
         )
         scene_preset = str(overrides.get("pipeline.scene_preset") or "studio_light_gray").strip().lower()
+        model_audience = resolve_colabone_fashion_audience(
+            overrides.get("pipeline.model_audience")
+        )
+        hand_proportion_guard = str(
+            overrides.get("pipeline.hand_proportion_guard") or "auto"
+        ).strip().lower()
+        if hand_proportion_guard not in ("auto", "always", "off"):
+            hand_proportion_guard = "auto"
         garment_cleanup = str(overrides.get("pipeline.garment_cleanup") or "rmbg3").strip().lower()
         save_cleaned_garment = _parse_bool(overrides.get("pipeline.save_cleaned_garment"), False)
         garment_notes = str(overrides.get("pipeline.garment_notes") or "").strip()[
@@ -2875,6 +3069,9 @@ class ColabOneFashionTryOnRunner:
                 gen_lo, gen_hi = 0.38, 0.98
                 gen_span = gen_hi - gen_lo
                 hero_comfy_name: str | None = None
+                hero_local_path: Path | None = None
+                hero_upper_comfy_name: str | None = None
+                hero_upper_attempted = False
                 hero_view = "front"
                 has_canonical_hero_candidate = any(
                     str(s.get("kind") or "preset").strip().lower() not in ("pose3d", "reference")
@@ -2939,7 +3136,21 @@ class ColabOneFashionTryOnRunner:
                             _push_ref(g["comfy_name"], "garment_detail", "detail")
 
                     if has_pose_guide and anchor_hero_shot and hero_comfy_name:
-                        _push_ref(hero_comfy_name, "hero", hero_view)
+                        active_hero_ref = hero_comfy_name
+                        if _is_closeup_pose_shot(shot) and hero_local_path is not None:
+                            if not hero_upper_attempted:
+                                hero_upper_attempted = True
+                                upper_crop = _create_upper_body_hero_crop(hero_local_path, work_dir)
+                                if upper_crop is not None:
+                                    uploaded_upper = self.comfy._upload_input_file(
+                                        "colabone_hero_upper_anchor.png", upper_crop
+                                    )
+                                    if uploaded_upper:
+                                        uploaded_io_inputs.append(uploaded_upper)
+                                        hero_upper_comfy_name = uploaded_upper
+                            if hero_upper_comfy_name:
+                                active_hero_ref = hero_upper_comfy_name
+                        _push_ref(active_hero_ref, "hero", hero_view)
 
                     if uploaded_scene:
                         _push_ref(uploaded_scene, "scene_ref", "auto")
@@ -2953,6 +3164,7 @@ class ColabOneFashionTryOnRunner:
                         styling_match=styling_match,
                         color_fidelity=color_fidelity,
                         custom_style_prompt=custom_style_prompt,
+                        model_audience=model_audience,
                     )
                     shot_seed = (base_seed + idx) % 2_147_483_648
                     h3_graph = build_minimax_h3_tryon_workflow(
@@ -2970,11 +3182,16 @@ class ColabOneFashionTryOnRunner:
 
                     shot_started = time.monotonic()
                     seg_label = f"第 {shot_num}/{total_shots} 张 · {shot['label']}"
+                    shot_gen_hi = (
+                        shot_lo + (shot_hi - shot_lo) * 0.90
+                        if hand_proportion_guard != "off"
+                        else shot_hi
+                    )
                     raw_out = self.comfy._execute_single_prompt(
                         task,
                         wf,
                         h3_graph,
-                        progress_range=(shot_lo, shot_hi),
+                        progress_range=(shot_lo, shot_gen_hi),
                         segment_label=seg_label,
                         save_to_store=False,
                         output_dir=work_dir,
@@ -2985,6 +3202,26 @@ class ColabOneFashionTryOnRunner:
                             raise RuntimeError(f"第 {shot_num} 张「{shot['label']}」未返回生成图像")
 
                         generated_path = Path(raw_out[0]["path"])
+                        if hand_proportion_guard != "off" and getattr(self, "hand_guard", None) is not None:
+                            primary_model_name = (
+                                uploaded_models[0]["comfy_name"] if uploaded_models else None
+                            )
+                            guard_outcome = self.hand_guard.maybe_refine_shot(
+                                task=task,
+                                wf=wf,
+                                shot=shot,
+                                image_path=generated_path,
+                                work_dir=work_dir,
+                                filenames=filenames,
+                                model_audience=model_audience,
+                                guard_mode=hand_proportion_guard,
+                                primary_model_comfy_name=primary_model_name,
+                                steps=steps,
+                                seed=shot_seed,
+                                shot_label=seg_label,
+                                progress_range=(shot_gen_hi, shot_hi),
+                            )
+                            generated_path = guard_outcome.image_path
                         shot_elapsed = max(0.0, time.monotonic() - shot_started)
                         friendly_filename = f"{shot['filename_stem']}.png"
                         record = self.comfy.store.save_output_file(
@@ -3015,6 +3252,7 @@ class ColabOneFashionTryOnRunner:
                             and anchor_hero_shot
                             and not borrow_scene_lighting
                             and shot_view in ("front", "side")
+                            and not _is_closeup_pose_shot(shot)
                             and not (has_canonical_hero_candidate and shot_kind in ("pose3d", "reference"))
                             and not is_extreme_pose3d
                         ):
@@ -3024,6 +3262,12 @@ class ColabOneFashionTryOnRunner:
                             )
                             if hero_comfy_name:
                                 uploaded_io_inputs.append(hero_comfy_name)
+                            try:
+                                local_hero_copy = work_dir / "colabone_hero_master_local.png"
+                                local_hero_copy.write_bytes(generated_path.read_bytes())
+                                hero_local_path = local_hero_copy
+                            except OSError:
+                                hero_local_path = None
                             hero_view = shot_view
                             task.note(
                                 f"第 {shot_num} 张定妆主图已锁定为视觉锚点，正在保持同人同衣同光影展开其余姿势"

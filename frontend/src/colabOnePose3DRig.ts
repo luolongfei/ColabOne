@@ -4,7 +4,9 @@ import {
   clampNum,
   cloneColabOnePose3DState,
   COLABONE_POSE_3D_BODY_PROPORTIONS,
+  COLABONE_POSE_3D_FINGER_SPECS,
   COLABONE_POSE_3D_JOINT_IDS,
+  COLABONE_POSE_3D_THUMB_SPEC,
   roundRad,
   unwrapAndClampColabOneJointRotation,
   type ColabOnePose3DBodyProportions,
@@ -333,15 +335,17 @@ export class ColabOnePose3DRig {
         [0, p.chestLength * 0.62, p.chestDepth * 0.38],
       );
     }
-    // Clavicle ridge & subtle sternum notch on +Z front
-    this.addMesh(
-      chest,
-      "chest",
-      new THREE.CapsuleGeometry(0.011, p.chestWidth * 0.64, 6, 12),
-      this.featureMat,
-      [0, p.chestLength * 0.92, p.chestDepth * 0.28],
-      [0, 0, Math.PI / 2],
-    );
+    // Clavicle ridge & subtle sternum notch on +Z front (omitted on toddler so upper chest stays softly rounded)
+    if (bodyType !== "toddler") {
+      this.addMesh(
+        chest,
+        "chest",
+        new THREE.CapsuleGeometry(0.011, p.chestWidth * 0.64, 6, 12),
+        this.featureMat,
+        [0, p.chestLength * 0.92, p.chestDepth * 0.28],
+        [0, 0, Math.PI / 2],
+      );
+    }
 
     // 4. Neck & Sculpted Anonymous Head (clear nose, brow, chin, ears for gaze accuracy)
     const neck = this.createJointNode("neck", chest, [0, p.chestLength * 0.98, 0]);
@@ -479,12 +483,13 @@ export class ColabOnePose3DRig {
       this.bodyMat,
     );
 
+    const isPediatric = this.bodyType === "child" || this.bodyType === "toddler";
     const hand = this.createJointNode(haId, forearm, [0, -p.forearmLength, 0]);
     this.addMesh(
       hand,
       haId,
-      new THREE.SphereGeometry(p.forearmRadiusBottom * 0.96, 14, 12),
-      this.jointMat,
+      new THREE.SphereGeometry(p.forearmRadiusBottom * (isPediatric ? 0.92 : 0.96), 14, 12),
+      isPediatric ? this.bodyMat : this.jointMat,
     );
     // Sculpted palm (lies in YZ plane, thickness along X, palm face faces -sx)
     this.addMesh(
@@ -494,61 +499,45 @@ export class ColabOnePose3DRig {
       this.bodyMat,
       [0, -p.palmLength * 0.52, 0],
     );
-    // Subtle dorsal back-of-hand ridge so palm vs back orientation is unmistakable
-    this.addMesh(
-      hand,
-      haId,
-      createRoundedBoxGeometry(p.palmThickness * 0.35, p.palmLength * 0.65, p.palmWidth * 0.72, 1),
-      this.featureMat,
-      [sx * p.palmThickness * 0.42, -p.palmLength * 0.5, 0],
-    );
+    // Adult dorsal back-of-hand ridge distinguishes palm vs back orientation; omitted on child/toddler
+    // so pediatric hands keep soft rounded backs without bony tendon/knuckle cues.
+    if (!isPediatric) {
+      this.addMesh(
+        hand,
+        haId,
+        createRoundedBoxGeometry(p.palmThickness * 0.35, p.palmLength * 0.65, p.palmWidth * 0.72, 1),
+        this.featureMat,
+        [sx * p.palmThickness * 0.42, -p.palmLength * 0.5, 0],
+      );
+    }
 
     // 5 articulated fingers (3 phalanges each = 15 joints per hand)
-    const fs = p.fingerScale;
-    const fingerSpecs: Array<{
-      name: "Index" | "Middle" | "Ring" | "Pinky";
-      zPos: number;
-      yPos: number;
-      lengths: [number, number, number];
-      radii: [number, number, number, number];
-    }> = [
-      {
-        name: "Index",
-        zPos: p.palmWidth * 0.36,
-        yPos: -p.palmLength * 0.98,
-        lengths: [0.036 * fs, 0.023 * fs, 0.017 * fs],
-        radii: [0.0086 * fs, 0.0074 * fs, 0.0064 * fs, 0.005 * fs],
-      },
-      {
-        name: "Middle",
-        zPos: p.palmWidth * 0.12,
-        yPos: -p.palmLength * 1.02,
-        lengths: [0.04 * fs, 0.026 * fs, 0.018 * fs],
-        radii: [0.009 * fs, 0.0078 * fs, 0.0066 * fs, 0.0052 * fs],
-      },
-      {
-        name: "Ring",
-        zPos: -p.palmWidth * 0.12,
-        yPos: -p.palmLength * 0.99,
-        lengths: [0.036 * fs, 0.024 * fs, 0.017 * fs],
-        radii: [0.0084 * fs, 0.0072 * fs, 0.0062 * fs, 0.0049 * fs],
-      },
-      {
-        name: "Pinky",
-        zPos: -p.palmWidth * 0.35,
-        yPos: -p.palmLength * 0.92,
-        lengths: [0.028 * fs, 0.019 * fs, 0.015 * fs],
-        radii: [0.0074 * fs, 0.0063 * fs, 0.0054 * fs, 0.0043 * fs],
-      },
-    ];
+    // Length scales independently from width so child/toddler hands stay short and softly plump
+    // instead of elongated spindly adult proportions.
+    const fl = p.fingerScale;
+    const fw = p.fingerWidthScale;
+    const knuckleMat = isPediatric ? this.bodyMat : this.jointMat;
+    const knuckleScale = isPediatric ? 0.95 : 1.03;
 
-    for (const f of fingerSpecs) {
+    for (const spec of COLABONE_POSE_3D_FINGER_SPECS) {
+      const f = {
+        name: spec.name,
+        zPos: p.palmWidth * spec.zPosFactor,
+        yPos: p.palmLength * spec.yPosFactor,
+        lengths: [spec.lengths[0] * fl, spec.lengths[1] * fl, spec.lengths[2] * fl] as const,
+        radii: [
+          spec.radii[0] * fw,
+          spec.radii[1] * fw,
+          spec.radii[2] * fw,
+          spec.radii[3] * fw,
+        ] as const,
+      };
       const id1 = `${side}${f.name}1` as ColabOnePose3DJointId;
       const id2 = `${side}${f.name}2` as ColabOnePose3DJointId;
       const id3 = `${side}${f.name}3` as ColabOnePose3DJointId;
 
       const j1 = this.createJointNode(id1, hand, [0, f.yPos, f.zPos]);
-      this.addMesh(j1, id1, new THREE.SphereGeometry(f.radii[0] * 1.02, 10, 8), this.jointMat);
+      this.addMesh(j1, id1, new THREE.SphereGeometry(f.radii[0] * knuckleScale, 10, 8), knuckleMat);
       this.addMesh(
         j1,
         id1,
@@ -557,7 +546,7 @@ export class ColabOnePose3DRig {
       );
 
       const j2 = this.createJointNode(id2, j1, [0, -f.lengths[0], 0]);
-      this.addMesh(j2, id2, new THREE.SphereGeometry(f.radii[1] * 1.04, 10, 8), this.jointMat);
+      this.addMesh(j2, id2, new THREE.SphereGeometry(f.radii[1] * knuckleScale, 10, 8), knuckleMat);
       this.addMesh(
         j2,
         id2,
@@ -566,7 +555,7 @@ export class ColabOnePose3DRig {
       );
 
       const j3 = this.createJointNode(id3, j2, [0, -f.lengths[1], 0]);
-      this.addMesh(j3, id3, new THREE.SphereGeometry(f.radii[2] * 1.02, 10, 8), this.jointMat);
+      this.addMesh(j3, id3, new THREE.SphereGeometry(f.radii[2] * knuckleScale, 10, 8), knuckleMat);
       this.addMesh(
         j3,
         id3,
@@ -586,17 +575,27 @@ export class ColabOnePose3DRig {
     const tId1 = `${side}Thumb1` as ColabOnePose3DJointId;
     const tId2 = `${side}Thumb2` as ColabOnePose3DJointId;
     const tId3 = `${side}Thumb3` as ColabOnePose3DJointId;
-    const tLen: [number, number, number] = [0.032 * fs, 0.025 * fs, 0.02 * fs];
-    const tRad: [number, number, number, number] = [0.0112 * fs, 0.0094 * fs, 0.008 * fs, 0.0064 * fs];
+    const ts = COLABONE_POSE_3D_THUMB_SPEC;
+    const tLen: [number, number, number] = [ts.lengths[0] * fl, ts.lengths[1] * fl, ts.lengths[2] * fl];
+    const tRad: [number, number, number, number] = [
+      ts.radii[0] * fw,
+      ts.radii[1] * fw,
+      ts.radii[2] * fw,
+      ts.radii[3] * fw,
+    ];
 
     // Thumb rest mount gives natural forward abduction and palmar opposition (-sx*Y turns -X toward -Z)
     const thumbMount = new THREE.Object3D();
-    thumbMount.position.set(-sx * p.palmThickness * 0.26, -p.palmLength * 0.34, p.palmWidth * 0.44);
-    thumbMount.rotation.set(-0.38, -sx * 0.46, -sx * 0.14);
+    thumbMount.position.set(
+      sx * p.palmThickness * ts.xPosFactor,
+      p.palmLength * ts.yPosFactor,
+      p.palmWidth * ts.zPosFactor,
+    );
+    thumbMount.rotation.set(ts.mountRot[0], sx * ts.mountRot[1], sx * ts.mountRot[2]);
     hand.add(thumbMount);
 
     const t1 = this.createJointNode(tId1, thumbMount, [0, 0, 0]);
-    this.addMesh(t1, tId1, new THREE.SphereGeometry(tRad[0] * 1.05, 10, 8), this.jointMat);
+    this.addMesh(t1, tId1, new THREE.SphereGeometry(tRad[0] * knuckleScale, 10, 8), knuckleMat);
     this.addMesh(
       t1,
       tId1,
@@ -605,7 +604,7 @@ export class ColabOnePose3DRig {
     );
 
     const t2 = this.createJointNode(tId2, t1, [0, -tLen[0], 0]);
-    this.addMesh(t2, tId2, new THREE.SphereGeometry(tRad[1] * 1.05, 10, 8), this.jointMat);
+    this.addMesh(t2, tId2, new THREE.SphereGeometry(tRad[1] * knuckleScale, 10, 8), knuckleMat);
     this.addMesh(
       t2,
       tId2,
@@ -614,7 +613,7 @@ export class ColabOnePose3DRig {
     );
 
     const t3 = this.createJointNode(tId3, t2, [0, -tLen[1], 0]);
-    this.addMesh(t3, tId3, new THREE.SphereGeometry(tRad[2] * 1.04, 10, 8), this.jointMat);
+    this.addMesh(t3, tId3, new THREE.SphereGeometry(tRad[2] * knuckleScale, 10, 8), knuckleMat);
     this.addMesh(
       t3,
       tId3,
@@ -774,7 +773,7 @@ export class ColabOnePose3DRig {
     // Center of palm + fingers in world coordinates
     const center = hand.localToWorld(new THREE.Vector3(0, -p.palmLength * 0.95, 0));
     const handQuat = hand.getWorldQuaternion(new THREE.Quaternion());
-    const distance = clampNum(p.palmLength * 4.8, 0.34, 0.56);
+    const distance = clampNum(p.palmLength * 4.8, 0.3, 0.56);
 
     // Closest point on the hips-to-chest spine segment so outward vectors work naturally
     // at standing hip height, raised chest height, and behind-the-back poses alike.
