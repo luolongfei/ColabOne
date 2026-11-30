@@ -266,6 +266,10 @@ func (c *ColabOneController) SaveNotificationSettings(ctx context.Context, paylo
 	}
 	c.log("已保存通知设置 · "+summary, "设置", "info")
 
+	if loggedIn, email, curBalPtr, _, _ := c.resolveBillingAccountContext(); loggedIn {
+		c.checkAndEmitCUExpiryNotifications(email, curBalPtr)
+	}
+
 	return map[string]any{
 		"ok":                    true,
 		"notification_settings": nextCfg.PublicView(c.notifierSystemSupported()),
@@ -1167,6 +1171,112 @@ func (c *ColabOneController) notifyAuthInterventionRequired(categoryKey, reason 
 		NavigateTab: "settings",
 		Locale:      loc,
 	})
+}
+
+func (c *ColabOneController) checkAndEmitCUExpiryNotifications(email string, curBalance *float64) {
+	if c == nil || c.cuUsage == nil || c.notifier == nil || c.stop.IsSet() {
+		return
+	}
+	// Do not consume one-shot ExpiryNotified markers unless at least one channel can
+	// actually deliver a CategoryAlert event right now (respecting NotifyAlert,
+	// configured channels, and foreground focus suppression).
+	if !c.notifier.HasEligibleChannelNow(notifier.CategoryAlert) {
+		return
+	}
+	alerts := c.cuUsage.CollectDueExpiryAlerts(email, curBalance)
+	if len(alerts) == 0 {
+		return
+	}
+	loc := c.effectiveNotificationLocale()
+	for _, alert := range alerts {
+		severity := notifier.SeverityWarning
+		if alert.DaysLeft <= 1 {
+			severity = notifier.SeverityError
+		}
+		remText := fmt.Sprintf("%.2f CU", alert.RemainingCU)
+		daysText := notifyLocalePick(loc,
+			fmt.Sprintf("%d 天", alert.DaysLeft),
+			fmt.Sprintf("%d 天", alert.DaysLeft),
+			fmt.Sprintf("%d 天", alert.DaysLeft),
+			fmt.Sprintf("%d days", alert.DaysLeft),
+			fmt.Sprintf("%d 日", alert.DaysLeft),
+			fmt.Sprintf("%d일", alert.DaysLeft),
+		)
+		if alert.DaysLeft == 0 {
+			daysText = notifyLocalePick(loc, "今天到期", "今天到期", "今日到期", "Expires today", "本日期限", "오늘 만료")
+		} else if alert.DaysLeft == 1 {
+			daysText = notifyLocalePick(loc, "1 天（明天到期）", "1 天（明天到期）", "1 天（明日到期）", "1 day (tomorrow)", "1 日（明日期限）", "1일 (내일 만료)")
+		}
+
+		title := notifyLocalePick(loc,
+			fmt.Sprintf("CU 余额即将过期（剩余 %s）", daysText),
+			fmt.Sprintf("CU 餘額即將過期（剩餘 %s）", daysText),
+			fmt.Sprintf("CU 餘額即將到期（剩餘 %s）", daysText),
+			fmt.Sprintf("Colab CU Expiring Soon (%s left)", daysText),
+			fmt.Sprintf("CU 残高の有効期限が近づいています（残り %s）", daysText),
+			fmt.Sprintf("CU 잔액 만료 임박 (%s 남음)", daysText),
+		)
+		subtitle := notifyLocalePick(loc,
+			"本地 90 天有效期估算提醒",
+			"本機 90 天有效期估算提醒",
+			"本機 90 天有效期估算提醒",
+			"Local 90-day expiry estimate",
+			"ローカル 90 日有効期限の推定リマインダー",
+			"로컬 90일 유효기간 추정 알림",
+		)
+		body := notifyLocalePick(loc,
+			fmt.Sprintf("预计约 %s（%s 发放批次）将于 %s 过期，建议优先安排算力任务避免浪费。", remText, alert.GrantDate, alert.ExpiresDate),
+			fmt.Sprintf("預計約 %s（%s 發放批次）將於 %s 過期，建議優先安排算力任務避免浪費。", remText, alert.GrantDate, alert.ExpiresDate),
+			fmt.Sprintf("預計約 %s（%s 發放批次）將於 %s 到期，建議優先安排算力任務以免浪費。", remText, alert.GrantDate, alert.ExpiresDate),
+			fmt.Sprintf("Approximately %s from your %s grant is estimated to expire on %s. Consider scheduling GPU tasks before it expires.", remText, alert.GrantDate, alert.ExpiresDate),
+			fmt.Sprintf("%s に付与されたバッチの残り約 %s が %s に期限切れとなる見込みです。期限前のご利用をおすすめします。", alert.GrantDate, remText, alert.ExpiresDate),
+			fmt.Sprintf("%s 지급분의 잔여 약 %s가 %s에 만료될 것으로 예상됩니다. 만료 전에 GPU 작업을 우선 진행하세요.", alert.GrantDate, remText, alert.ExpiresDate),
+		)
+		hint := notifyLocalePick(loc,
+			"可在 ColabOne「远端设备 - 剩余 CU 余额」点击有效期摘要查看完整批次明细或校准账单日。",
+			"可在 ColabOne「遠端裝置 - 剩餘 CU 餘額」點擊有效期摘要檢視完整批次明細或校準帳單日。",
+			"可在 ColabOne「遠端裝置 - 剩餘 CU 餘額」點擊有效期摘要查看完整批次明細或校準帳單日。",
+			"Click the expiry summary under Remaining CU Balance in ColabOne to review batches or adjust your billing cycle.",
+			"ColabOne の「リモートデバイス - 残り CU 残高」から有効期限の詳細確認や請求日の調整ができます。",
+			"ColabOne의 '원격 장치 - 남은 CU 잔액'에서 만료 요약을 클릭해 배치 상세를 확인하거나 기준일을 조정하세요.",
+		)
+
+		fields := []notifier.ColabOneNotificationField{
+			{
+				Label: notifyLocalePick(loc, "预计到期 CU", "預計到期 CU", "預計到期 CU", "Est. Expiring CU", "期限切れ見込み", "만료 예상 CU"),
+				Value: remText,
+			},
+			{
+				Label: notifyLocalePick(loc, "预计到期日", "預計到期日", "預計到期日", "Est. Expiry Date", "推定有効期限", "예상 만료일"),
+				Value: fmt.Sprintf("%s (%s)", alert.ExpiresDate, daysText),
+			},
+			{
+				Label: notifyLocalePick(loc, "对应发放批次", "對應發放批次", "對應發放批次", "Grant Batch", "付与バッチ", "지급 배치"),
+				Value: fmt.Sprintf("%s (+%.2f CU)", alert.GrantDate, alert.Amount),
+			},
+		}
+		if alert.Account != "" {
+			fields = append(fields, notifier.ColabOneNotificationField{
+				Label: notifyLocalePick(loc, "Google 账号", "Google 帳號", "Google 帳戶", "Google Account", "Google アカウント", "Google 계정"),
+				Value: alert.Account,
+			})
+		}
+
+		c.emitNotificationEvent(notifier.ColabOneNotificationEvent{
+			ID:          "cu-expiring-" + alert.DedupeKey,
+			Kind:        notifier.EventCUExpiring,
+			Category:    notifier.CategoryAlert,
+			Severity:    severity,
+			DedupeKey:   "billing.cu_expiring:" + alert.DedupeKey,
+			Title:       title,
+			Subtitle:    subtitle,
+			Body:        body,
+			Fields:      fields,
+			ActionHint:  hint,
+			NavigateTab: "device",
+			Locale:      loc,
+		})
+	}
 }
 
 func (c *ColabOneController) buildTaskNotificationLocked(

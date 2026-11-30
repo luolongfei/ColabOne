@@ -146,6 +146,27 @@ func (n *ColabOneNotifier) runWorker() {
 	}
 }
 
+// HasEligibleChannelNow reports whether at least one notification channel can
+// deliver a non-test event in category right now (accounting for category toggles,
+// channel configuration, system support, and foreground focus suppression).
+func (n *ColabOneNotifier) HasEligibleChannelNow(category ColabOneNotificationCategory) bool {
+	if n == nil {
+		return false
+	}
+	select {
+	case <-n.stopCh:
+		return false
+	default:
+	}
+	cfg := n.currentConfig()
+	if !colabOneCategoryEnabled(cfg, category) {
+		return false
+	}
+	focused := n.isWindowFocused()
+	eligible := n.selectEligibleChannels(cfg, ColabOneNotificationEvent{Category: category}, focused)
+	return len(eligible) > 0
+}
+
 // Notify enqueues event for asynchronous delivery without blocking the caller.
 // Events are dropped gracefully if the notifier is closed or the queue is full.
 func (n *ColabOneNotifier) Notify(event ColabOneNotificationEvent) {

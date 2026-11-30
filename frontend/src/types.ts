@@ -760,6 +760,74 @@ export interface ColabOneCuRunSummary {
   samples?: number;
 }
 
+export type ColabOneCuPlanPreset =
+  | "ultra_20x"
+  | "ultra_5x"
+  | "ai_pro"
+  | "ai_plus"
+  | "colab_pro_plus"
+  | "colab_pro"
+  | "custom"
+  | "none";
+
+export type ColabOneCuGrantSource =
+  | "plan_backfill"
+  | "plan_confirmed"
+  | "plan_scheduled"
+  | "detected_topup"
+  | "manual_topup";
+
+export type ColabOneCuExpiryUrgency = "none" | "healthy" | "warning" | "critical";
+
+export interface ColabOneCuPlanConfig {
+  preset: ColabOneCuPlanPreset | string;
+  monthly_cu: number;
+  start_date: string;
+  auto_renew: boolean;
+  validity_days?: number;
+  configured_at?: number;
+  updated_at?: number;
+}
+
+export interface ColabOneCuExpiryLot {
+  id: string;
+  source: ColabOneCuGrantSource | string;
+  cycle_date?: string;
+  grant_date: string;
+  grant_ts?: number;
+  amount: number;
+  remaining_cu: number;
+  used_cu: number;
+  expires_date: string;
+  days_left: number;
+  confirmed: boolean;
+  calibrated: boolean;
+  pending_verify: boolean;
+  exhausted: boolean;
+  note?: string;
+  urgency: ColabOneCuExpiryUrgency | string;
+}
+
+export interface ColabOneCuNextGrant {
+  date: string;
+  amount: number;
+  days_until: number;
+}
+
+export interface ColabOneCuExpirySummary {
+  configured: boolean;
+  plan?: ColabOneCuPlanConfig | null;
+  today_date: string;
+  current_balance?: number;
+  next_expiring?: ColabOneCuExpiryLot | null;
+  next_grant?: ColabOneCuNextGrant | null;
+  lots: ColabOneCuExpiryLot[];
+  pending_lots: ColabOneCuExpiryLot[];
+  active_batch_count: number;
+  unattributed_cu: number;
+  urgency: ColabOneCuExpiryUrgency | string;
+}
+
 export interface ColabOneCuUsageResponse {
   logged_in: boolean;
   bucket_seconds: number;
@@ -775,6 +843,7 @@ export interface ColabOneCuUsageResponse {
   available_dates: string[];
   active_dates: string[];
   buckets: ColabOneCuUsageBucket[];
+  cu_expiry?: ColabOneCuExpirySummary | null;
 }
 
 export interface ActivityEntry {
@@ -973,6 +1042,7 @@ export interface ColabOneSnapshot {
     instances?: AccountInstance[];
     checked_at?: number;
     current_run?: ColabOneCuRunSummary | null;
+    cu_expiry?: ColabOneCuExpirySummary | null;
   };
   operation: null | ColabOneOperation;
   error: string;

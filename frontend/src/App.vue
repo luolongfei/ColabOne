@@ -45,6 +45,7 @@ import {
 } from "ant-design-vue";
 import ColabOneCloseModal from "./ColabOneCloseModal.vue";
 import ColabOneMigrationModal from "./ColabOneMigrationModal.vue";
+import ColabOneCuExpiryModal from "./ColabOneCuExpiryModal.vue";
 import ColabOneNotificationsCard from "./ColabOneNotificationsCard.vue";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
 import ColabOneSecretInput from "./ColabOneSecretInput.vue";
@@ -981,7 +982,37 @@ function onComfyDrawerState(next: {
   };
 }
 const cuUsageHighlighted = ref(false);
+const cuExpiryModalOpen = ref(false);
 let cuUsageHighlightTimer: ReturnType<typeof setTimeout> | null = null;
+
+function openCuExpiryModal() {
+  cuExpiryModalOpen.value = true;
+}
+
+function handleCuExpiryUpdated(summary: NonNullable<ColabOneSnapshot["account"]["cu_expiry"]>) {
+  appliedSnapshotSeq = ++snapshotSeq;
+  state.value = {
+    ...state.value,
+    account: {
+      ...state.value.account,
+      cu_expiry: summary,
+    },
+  };
+  lastSnapshotRaw = null;
+  void syncSnapshotQuietly();
+}
+
+function handleCuExpiryToast(payload: {
+  text: string;
+  kind: "success" | "error";
+}) {
+  if (!payload.text) return;
+  toastManager.push({
+    kind: payload.kind,
+    group: payload.kind === "error" ? "action-error" : "cu-expiry",
+    resolveText: () => payload.text,
+  });
+}
 
 function scrollToCuUsage() {
   if (cuUsageHighlightTimer !== null) {
@@ -7291,6 +7322,7 @@ onUnmounted(() => {
                   @touch="interaction()"
                   @change-idle-minutes="changeIdleMinutes"
                   @view-usage-trend="scrollToCuUsage"
+                  @manage-expiry="openCuExpiryModal"
                   @open-settings="
                     !busy && !state.operation
                       ? beginLogin()
@@ -7343,6 +7375,7 @@ onUnmounted(() => {
                   :ipc-disconnected="ipcDisconnected"
                   :now-ms="clockNow"
                   :highlighted="cuUsageHighlighted"
+                  @manage-expiry="openCuExpiryModal"
                   @open-settings="
                     !busy && !state.operation
                       ? beginLogin()
@@ -10032,6 +10065,16 @@ onUnmounted(() => {
         :suppress-leave-transition="closeModalSuppressLeave"
         @update:open="closeModalOpen = $event"
         @confirm="handleConfirmCloseModal"
+      />
+
+      <!-- Modal: CU Expiration & Subscription Plan Tracker -->
+      <ColabOneCuExpiryModal
+        :open="cuExpiryModalOpen"
+        :account="state.account"
+        :setup-colab="state.setup.colab"
+        @update:open="cuExpiryModalOpen = $event"
+        @updated="handleCuExpiryUpdated"
+        @toast="handleCuExpiryToast"
       />
 
       <!-- Modal: One-Click Encrypted Migration (Export / Import) -->

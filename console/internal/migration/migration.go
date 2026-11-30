@@ -526,7 +526,8 @@ func summarizeCUUsage(raw map[string]any) *ColabOneMigrationCUUsageSummary {
 			continue
 		}
 		buckets := anySlice(acctMap["buckets"])
-		if len(buckets) == 0 {
+		hasPlan := acctMap["plan"] != nil || len(anySlice(acctMap["grant_lots"])) > 0
+		if len(buckets) == 0 && !hasPlan {
 			continue
 		}
 		s.AccountCount++

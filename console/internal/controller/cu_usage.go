@@ -85,11 +85,14 @@ type ColabOneCUUsageRun struct {
 	Samples         int     `json:"samples"`
 }
 
-// ColabOneCUUsageAccountData holds the persisted history, active/last run summary, and latest anchor for one Google account.
+// ColabOneCUUsageAccountData holds the persisted history, active/last run summary, CU plan/expiry ledger, and latest anchor for one Google account.
 type ColabOneCUUsageAccountData struct {
-	LastAnchor *ColabOneCUUsageAnchor          `json:"last_anchor,omitempty"`
-	CurrentRun *ColabOneCUUsageRun             `json:"current_run,omitempty"`
-	Buckets    map[int64]*ColabOneCUUsageBucket `json:"buckets"`
+	LastAnchor     *ColabOneCUUsageAnchor          `json:"last_anchor,omitempty"`
+	CurrentRun     *ColabOneCUUsageRun             `json:"current_run,omitempty"`
+	Buckets        map[int64]*ColabOneCUUsageBucket `json:"buckets"`
+	Plan           *ColabOneCUPlanConfig           `json:"plan,omitempty"`
+	GrantLots      []ColabOneCUGrantLot            `json:"grant_lots,omitempty"`
+	ExpiryNotified map[string]int64                `json:"expiry_notified,omitempty"`
 }
 
 // ColabOneCUUsageQuery configures a read query against ColabOneCUUsageStore.
@@ -106,16 +109,20 @@ type ColabOneCUUsageQuery struct {
 }
 
 type colabOneCUUsageDiskFile struct {
-	Version          int                                    `json:"version"`
-	BucketSeconds    int                                    `json:"bucket_seconds"`
-	LastAccountKey   string                                 `json:"last_account_key,omitempty"`
-	Accounts         map[string]*colabOneCUUsageDiskAccount `json:"accounts"`
+	Version           int                                    `json:"version"`
+	BucketSeconds     int                                    `json:"bucket_seconds"`
+	LastAccountKey    string                                 `json:"last_account_key,omitempty"`
+	PreferredTimezone string                                 `json:"preferred_timezone,omitempty"`
+	Accounts          map[string]*colabOneCUUsageDiskAccount `json:"accounts"`
 }
 
 type colabOneCUUsageDiskAccount struct {
-	LastAnchor *ColabOneCUUsageAnchor  `json:"last_anchor,omitempty"`
-	CurrentRun *ColabOneCUUsageRun     `json:"current_run,omitempty"`
-	Buckets    []ColabOneCUUsageBucket `json:"buckets"`
+	LastAnchor     *ColabOneCUUsageAnchor  `json:"last_anchor,omitempty"`
+	CurrentRun     *ColabOneCUUsageRun     `json:"current_run,omitempty"`
+	Buckets        []ColabOneCUUsageBucket `json:"buckets"`
+	Plan           *ColabOneCUPlanConfig   `json:"plan,omitempty"`
+	GrantLots      []ColabOneCUGrantLot    `json:"grant_lots,omitempty"`
+	ExpiryNotified map[string]int64        `json:"expiry_notified,omitempty"`
 }
 
 // ColabOneCUUsageStore persists per-account Compute Unit (CU) consumption history
@@ -125,12 +132,14 @@ type ColabOneCUUsageStore struct {
 	path  string
 	nowFn func() float64
 
-	persistMu        sync.Mutex
-	mu               sync.Mutex
-	accounts         map[string]*ColabOneCUUsageAccountData
-	activeAccountKey string
-	dirty            bool
-	lastSavedAt      float64
+	persistMu         sync.Mutex
+	mu                sync.Mutex
+	accounts          map[string]*ColabOneCUUsageAccountData
+	activeAccountKey  string
+	preferredTimezone string
+	preferredLoc      *time.Location
+	dirty             bool
+	lastSavedAt       float64
 }
 
 // NewColabOneCUUsageStore initializes a CU usage store backed by <configDir>/cu_usage.json.
@@ -187,12 +196,18 @@ func colabOneCleanFloat(v float64) (float64, bool) {
 	return v, true
 }
 
-func parseCUUsageDiskFile(disk *colabOneCUUsageDiskFile) (string, map[string]*ColabOneCUUsageAccountData) {
+func parseCUUsageDiskFile(disk *colabOneCUUsageDiskFile) (string, string, map[string]*ColabOneCUUsageAccountData) {
 	accounts := make(map[string]*ColabOneCUUsageAccountData)
 	if disk == nil {
-		return "", accounts
+		return "", "", accounts
 	}
 	activeKey := strings.TrimSpace(disk.LastAccountKey)
+	preferredTZ := strings.TrimSpace(disk.PreferredTimezone)
+	if preferredTZ != "" {
+		if loaded, err := time.LoadLocation(preferredTZ); err != nil || loaded == nil {
+			preferredTZ = ""
+		}
+	}
 	for key, diskAcct := range disk.Accounts {
 		if strings.TrimSpace(key) == "" || diskAcct == nil {
 			continue
@@ -335,9 +350,36 @@ func parseCUUsageDiskFile(disk *colabOneCUUsageDiskFile) (string, map[string]*Co
 			}
 			acct.Buckets[aligned] = &cp
 		}
+		if diskAcct.Plan != nil {
+			acct.Plan = sanitizeColabOneCUPlanConfig(diskAcct.Plan)
+		}
+		if len(diskAcct.GrantLots) > 0 {
+			seenLots := make(map[string]bool, len(diskAcct.GrantLots))
+			lots := make([]ColabOneCUGrantLot, 0, len(diskAcct.GrantLots))
+			for _, rawLot := range diskAcct.GrantLots {
+				if cleanLot, okLot := sanitizeColabOneCUGrantLot(rawLot); okLot && !seenLots[cleanLot.ID] {
+					seenLots[cleanLot.ID] = true
+					lots = append(lots, cleanLot)
+				}
+			}
+			if len(lots) > 0 {
+				acct.GrantLots = lots
+			}
+		}
+		if len(diskAcct.ExpiryNotified) > 0 {
+			notified := make(map[string]int64, len(diskAcct.ExpiryNotified))
+			for k, v := range diskAcct.ExpiryNotified {
+				if cleanK := strings.TrimSpace(k); cleanK != "" && v > 0 && float64(v) <= colabOneCUMaxValidUnixSec {
+					notified[cleanK] = v
+				}
+			}
+			if len(notified) > 0 {
+				acct.ExpiryNotified = notified
+			}
+		}
 		accounts[key] = acct
 	}
-	return activeKey, accounts
+	return activeKey, preferredTZ, accounts
 }
 
 func (s *ColabOneCUUsageStore) load() {
@@ -374,19 +416,26 @@ func (s *ColabOneCUUsageStore) load() {
 		}
 		return
 	}
-	activeKey, parsed := parseCUUsageDiskFile(&disk)
+	activeKey, preferredTZ, parsed := parseCUUsageDiskFile(&disk)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.activeAccountKey = activeKey
+	s.preferredTimezone = preferredTZ
+	if preferredTZ != "" {
+		if loaded, err := time.LoadLocation(preferredTZ); err == nil && loaded != nil {
+			s.preferredLoc = loaded
+		}
+	}
 	s.accounts = parsed
 }
 
 func (s *ColabOneCUUsageStore) buildDiskSnapshotLocked() colabOneCUUsageDiskFile {
 	disk := colabOneCUUsageDiskFile{
-		Version:        colabOneCUUsageSchemaVersion,
-		BucketSeconds:  colabOneCUBucketSeconds,
-		LastAccountKey: s.activeAccountKey,
-		Accounts:       make(map[string]*colabOneCUUsageDiskAccount, len(s.accounts)),
+		Version:           colabOneCUUsageSchemaVersion,
+		BucketSeconds:     colabOneCUBucketSeconds,
+		LastAccountKey:    s.activeAccountKey,
+		PreferredTimezone: s.preferredTimezone,
+		Accounts:          make(map[string]*colabOneCUUsageDiskAccount, len(s.accounts)),
 	}
 	for key, acct := range s.accounts {
 		if acct == nil {
@@ -437,10 +486,30 @@ func (s *ColabOneCUUsageStore) buildDiskSnapshotLocked() colabOneCUUsageDiskFile
 			}
 			runCopy = &rc
 		}
+		var planCopy *ColabOneCUPlanConfig
+		if acct.Plan != nil {
+			pc := *acct.Plan
+			planCopy = &pc
+		}
+		var lotsCopy []ColabOneCUGrantLot
+		if len(acct.GrantLots) > 0 {
+			lotsCopy = make([]ColabOneCUGrantLot, len(acct.GrantLots))
+			copy(lotsCopy, acct.GrantLots)
+		}
+		var notifiedCopy map[string]int64
+		if len(acct.ExpiryNotified) > 0 {
+			notifiedCopy = make(map[string]int64, len(acct.ExpiryNotified))
+			for k, v := range acct.ExpiryNotified {
+				notifiedCopy[k] = v
+			}
+		}
 		disk.Accounts[key] = &colabOneCUUsageDiskAccount{
-			LastAnchor: anchorCopy,
-			CurrentRun: runCopy,
-			Buckets:    list,
+			LastAnchor:     anchorCopy,
+			CurrentRun:     runCopy,
+			Buckets:        list,
+			Plan:           planCopy,
+			GrantLots:      lotsCopy,
+			ExpiryNotified: notifiedCopy,
 		}
 	}
 	return disk
@@ -509,7 +578,7 @@ func (s *ColabOneCUUsageStore) ReplaceFromDiskMap(raw map[string]any) error {
 	if err != nil {
 		return err
 	}
-	activeKey, parsed := parseCUUsageDiskFile(disk)
+	activeKey, preferredTZ, parsed := parseCUUsageDiskFile(disk)
 
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
@@ -517,12 +586,24 @@ func (s *ColabOneCUUsageStore) ReplaceFromDiskMap(raw map[string]any) error {
 	s.mu.Lock()
 	prevAccounts := s.accounts
 	prevActiveKey := s.activeAccountKey
+	prevPreferredTZ := s.preferredTimezone
+	prevPreferredLoc := s.preferredLoc
 	prevDirty := s.dirty
 	prevSavedAt := s.lastSavedAt
 
 	s.accounts = parsed
 	s.activeAccountKey = activeKey
-	nowSec := int64(math.Floor(s.nowFn()))
+	s.preferredTimezone = preferredTZ
+	if preferredTZ != "" {
+		if loaded, err := time.LoadLocation(preferredTZ); err == nil && loaded != nil {
+			s.preferredLoc = loaded
+		} else {
+			s.preferredLoc = nil
+		}
+	} else {
+		s.preferredLoc = nil
+	}
+	nowSec := s.nowUnixSec()
 	for _, acct := range s.accounts {
 		s.pruneAccountLocked(acct, nowSec)
 	}
@@ -536,6 +617,8 @@ func (s *ColabOneCUUsageStore) ReplaceFromDiskMap(raw map[string]any) error {
 			s.mu.Lock()
 			s.accounts = prevAccounts
 			s.activeAccountKey = prevActiveKey
+			s.preferredTimezone = prevPreferredTZ
+			s.preferredLoc = prevPreferredLoc
 			s.dirty = prevDirty
 			s.lastSavedAt = prevSavedAt
 			s.mu.Unlock()
@@ -655,6 +738,7 @@ func (s *ColabOneCUUsageStore) RecordSample(
 	_, hadFinalBucket := acct.Buckets[finalBucketTS]
 	consumedTotal := 0.0
 	topupTotal := 0.0
+	offlineLongTopup := 0.0
 	dt := 0.0
 	changed := false
 
@@ -891,6 +975,9 @@ func (s *ColabOneCUUsageStore) RecordSample(
 			changed = true
 		} else {
 			// Offline longer than 24h: start fresh baseline at cleanTS without distorting today's trend.
+			if hasBalance && prev.HasBalance && balance > prev.Balance+colabOneCUDetectedTopupMinCU {
+				offlineLongTopup = balance - prev.Balance
+			}
 			finalB := s.ensureBucketLocked(acct, finalBucketTS)
 			if hasBalance {
 				if !finalB.HasBalance {
@@ -934,11 +1021,28 @@ func (s *ColabOneCUUsageStore) RecordSample(
 		changed = true
 	}
 
+	lotChanged := false
+	prevTS := 0.0
+	if prev != nil {
+		prevTS = prev.TS
+	}
+	if topupTotal >= colabOneCUDetectedTopupMinCU {
+		if s.recordObservedTopupLocked(acct, prevTS, cleanTS, topupTotal, dt > colabOneCUOnlineGapMaxSec) {
+			lotChanged = true
+			changed = true
+		}
+	} else if offlineLongTopup >= colabOneCUDetectedTopupMinCU {
+		if s.recordObservedTopupLocked(acct, prevTS, cleanTS, offlineLongTopup, true) {
+			lotChanged = true
+			changed = true
+		}
+	}
+
 	if changed {
 		s.pruneAccountLocked(acct, int64(math.Floor(cleanTS)))
 		s.dirty = true
 		nowSec := s.nowFn()
-		if !hadFinalBucket || runTransition || consumedTotal > colabOneCUEpsilon || topupTotal > colabOneCUEpsilon ||
+		if !hadFinalBucket || runTransition || lotChanged || consumedTotal > colabOneCUEpsilon || topupTotal > colabOneCUEpsilon ||
 			s.lastSavedAt == 0 || (nowSec-s.lastSavedAt) >= colabOneCUFlushMinIntervalSec {
 			shouldFlush = true
 		}
@@ -1487,7 +1591,11 @@ func (s *ColabOneCUUsageStore) distributeIntervalLocked(
 }
 
 func (s *ColabOneCUUsageStore) pruneAccountLocked(acct *ColabOneCUUsageAccountData, nowSec int64) {
-	if acct == nil || len(acct.Buckets) == 0 {
+	if acct == nil {
+		return
+	}
+	pruneColabOneCUGrantLotsLocked(acct, nowSec, s.effectiveLocationLocked("", nil))
+	if len(acct.Buckets) == 0 {
 		return
 	}
 	cutoff := nowSec - int64(colabOneCURetentionDays)*86400
@@ -1603,6 +1711,7 @@ func (s *ColabOneCUUsageStore) Query(req ColabOneCUUsageQuery) map[string]any {
 	}
 
 	s.mu.Lock()
+	effLoc, tzChanged := s.rememberLocationLocked(req.Timezone, req.UTCOffsetSec)
 	accountKey := colabOneCUAccountKey(req.AccountEmail)
 	if accountKey == "" {
 		accountKey = s.activeAccountKey
@@ -1611,8 +1720,14 @@ func (s *ColabOneCUUsageStore) Query(req ColabOneCUUsageQuery) map[string]any {
 		accountKey = colabOneCUDefaultAccountKey
 	}
 	acct := s.accounts[accountKey]
+	expirySummary, expiryMutated := s.computeExpirySummaryLocked(acct, nowSec, effLoc, req.CurrentBalance)
+	out["cu_expiry"] = expirySummary.ToMap()
+	shouldFlush := expiryMutated || (tzChanged && len(s.accounts) > 0)
 	if acct == nil || len(acct.Buckets) == 0 {
 		s.mu.Unlock()
+		if shouldFlush {
+			_ = s.Flush()
+		}
 		return out
 	}
 
@@ -1688,6 +1803,9 @@ func (s *ColabOneCUUsageStore) Query(req ColabOneCUUsageQuery) map[string]any {
 		}
 	}
 	s.mu.Unlock()
+	if shouldFlush {
+		_ = s.Flush()
+	}
 
 	availDates := make([]string, 0, len(availDateSet))
 	for d := range availDateSet {

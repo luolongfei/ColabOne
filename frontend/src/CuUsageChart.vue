@@ -13,11 +13,13 @@ import {
   Button as AButton,
   Card as ACard,
   Popover as APopover,
+  Progress as AProgress,
   Segmented as ASegmented,
   Tag as ATag,
 } from "ant-design-vue";
 import {
   PhCalendarBlank,
+  PhCalendarCheck,
   PhCaretDown,
   PhCaretLeft,
   PhCaretRight,
@@ -25,9 +27,20 @@ import {
   PhClockCounterClockwise,
   PhCoins,
   PhFlame,
+  PhSlidersHorizontal,
   PhTimer,
   PhTrendUp,
+  PhWarningCircle,
 } from "@phosphor-icons/vue";
+import {
+  colabOneCuLotRemainingPercent,
+  formatColabOneCuCompactAmount,
+  formatColabOneCuDaysLeft,
+  formatColabOneCuDaysUntil,
+  formatColabOneCuGrantSourceLabel,
+  formatColabOneCuPresetLabel,
+  normalizeColabOneCuUrgency,
+} from "./colabOneCuExpiry";
 import ColabOneSkeleton from "./ColabOneSkeleton.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
 import { colabOneCommand } from "./api";
@@ -61,6 +74,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   openSettings: [];
+  manageExpiry: [];
 }>();
 
 const uid = `co-cu-${Math.random().toString(36).slice(2, 8)}`;
@@ -95,6 +109,23 @@ const calendarYear = ref<number>(initDate.getFullYear());
 const calendarMonthIndex = ref<number>(initDate.getMonth());
 
 const usageResponse = shallowRef<ColabOneCuUsageResponse | null>(null);
+const expirySummary = computed(
+  () => props.account.cu_expiry ?? usageResponse.value?.cu_expiry ?? null,
+);
+const expiryActiveLots = computed(() =>
+  (expirySummary.value?.lots ?? []).filter((lot) => !lot.exhausted),
+);
+const expiryExhaustedCount = computed(
+  () => (expirySummary.value?.lots ?? []).filter((lot) => lot.exhausted).length,
+);
+const expiryPendingCount = computed(
+  () => expirySummary.value?.pending_lots?.length ?? 0,
+);
+function expiryStrokeColor(urgency: string): string {
+  if (urgency === "critical") return "var(--co-danger)";
+  if (urgency === "warning") return "var(--co-warning)";
+  return "var(--co-accent)";
+}
 const cachedAvailableDates = shallowRef<string[]>([]);
 const cachedActiveDates = shallowRef<string[]>([]);
 let lastAccountEmail = (props.account.email || "").trim().toLowerCase();
@@ -1589,6 +1620,163 @@ onBeforeUnmount(() => {
           {{ t("cuUsage.footerRetention", { days: retentionDays }) }}
         </span>
       </div>
+
+      <!-- Integrated CU Expiry Batch Breakdown -->
+      <div
+        v-if="!showInitialSkeleton && setupColab"
+        class="co-cu-expiry-panel"
+        data-testid="cu-chart-expiry-panel"
+      >
+        <div class="co-cu-expiry-head">
+          <div class="co-cu-expiry-head-left">
+            <PhCalendarCheck :size="15" weight="duotone" aria-hidden="true" />
+            <span class="co-cu-expiry-title">{{
+              t("cuExpiry.chartPanelTitle")
+            }}</span>
+            <ATag
+              v-if="
+                expirySummary?.plan &&
+                expirySummary.plan.preset &&
+                expirySummary.plan.preset !== 'none'
+              "
+              :bordered="false"
+              class="co-cu-expiry-plan-tag"
+            >
+              {{ formatColabOneCuPresetLabel(expirySummary.plan.preset) }}
+            </ATag>
+            <ATag
+              v-if="expirySummary?.next_grant"
+              :bordered="false"
+              class="co-cu-expiry-next-tag co-cu-mono"
+            >
+              {{
+                t("cuExpiry.chartNextGrantChip", {
+                  date: expirySummary.next_grant.date,
+                  amount: formatColabOneCuCompactAmount(
+                    expirySummary.next_grant.amount,
+                  ),
+                  when: formatColabOneCuDaysUntil(
+                    expirySummary.next_grant.days_until,
+                  ),
+                })
+              }}
+            </ATag>
+            <button
+              v-if="expiryPendingCount > 0"
+              type="button"
+              class="co-cu-expiry-pending-tag is-clickable"
+              @click="emit('manageExpiry')"
+            >
+              <PhWarningCircle :size="12" weight="fill" aria-hidden="true" />
+              <span>{{
+                t("cuExpiry.cardPendingOnly", { count: expiryPendingCount })
+              }}</span>
+            </button>
+          </div>
+          <AButton
+            size="small"
+            class="co-cu-expiry-manage-btn"
+            @click="emit('manageExpiry')"
+          >
+            <template #icon><PhSlidersHorizontal :size="13" /></template>
+            <span>{{
+              expirySummary?.configured
+                ? t("cuExpiry.chartManageBtn")
+                : t("cuExpiry.chartSetupBtn")
+            }}</span>
+          </AButton>
+        </div>
+
+        <div
+          v-if="!expirySummary?.configured"
+          class="co-cu-expiry-empty"
+        >
+          <span>{{ t("cuExpiry.chartEmptyHint") }}</span>
+        </div>
+
+        <template v-else>
+          <div v-if="expiryActiveLots.length > 0" class="co-cu-expiry-grid">
+            <div
+              v-for="lot in expiryActiveLots"
+              :key="lot.id"
+              class="co-cu-expiry-lot"
+              :class="`is-${normalizeColabOneCuUrgency(lot.urgency)}`"
+            >
+              <div class="co-cu-expiry-lot-row">
+                <span class="co-cu-expiry-lot-grant co-cu-mono">{{
+                  lot.grant_date
+                }}</span>
+                <ATag
+                  :bordered="false"
+                  class="co-cu-expiry-source-tag"
+                  :class="`is-${lot.source}`"
+                >
+                  {{ formatColabOneCuGrantSourceLabel(lot.source) }}
+                </ATag>
+                <span
+                  class="co-cu-expiry-days co-cu-mono"
+                  :class="`is-${normalizeColabOneCuUrgency(lot.urgency)}`"
+                >
+                  {{ lot.expires_date }} ·
+                  {{ formatColabOneCuDaysLeft(lot.days_left) }}
+                </span>
+              </div>
+              <div class="co-cu-expiry-lot-bar-row">
+                <AProgress
+                  :percent="colabOneCuLotRemainingPercent(lot)"
+                  :show-info="false"
+                  :stroke-width="5"
+                  :stroke-color="expiryStrokeColor(lot.urgency)"
+                  trail-color="var(--co-track)"
+                  class="co-cu-expiry-bar"
+                />
+                <span class="co-cu-expiry-cu co-cu-mono">
+                  <strong>{{
+                    expirySummary?.current_balance != null
+                      ? lot.remaining_cu.toFixed(2)
+                      : "--"
+                  }}</strong>
+                  / {{ formatColabOneCuCompactAmount(lot.amount) }} CU
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div
+            v-else-if="
+              expiryExhaustedCount === 0 &&
+              (expirySummary?.unattributed_cu ?? 0) <= 0.01 &&
+              expiryPendingCount === 0
+            "
+            class="co-cu-expiry-empty"
+          >
+            <span>{{ t("cuExpiry.kpiNextExpiringEmpty") }}</span>
+          </div>
+
+          <div
+            v-if="
+              expiryExhaustedCount > 0 ||
+              (expirySummary?.unattributed_cu ?? 0) > 0.01
+            "
+            class="co-cu-expiry-footnotes"
+          >
+            <span v-if="expiryExhaustedCount > 0">
+              {{
+                t("cuExpiry.chartExhaustedNote", {
+                  count: expiryExhaustedCount,
+                })
+              }}
+            </span>
+            <span v-if="(expirySummary?.unattributed_cu ?? 0) > 0.01">
+              {{
+                t("cuExpiry.chartUnattributedNote", {
+                  cu: expirySummary!.unattributed_cu.toFixed(2),
+                })
+              }}
+            </span>
+          </div>
+        </template>
+      </div>
     </template>
   </ACard>
 </template>
@@ -2539,5 +2727,192 @@ onBeforeUnmount(() => {
     padding-bottom: 0;
     border-bottom: 0;
   }
+}
+
+/* Integrated CU Expiry Batch Breakdown */
+.co-cu-expiry-panel {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--co-border-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.co-cu-expiry-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-cu-expiry-head-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+  color: var(--co-accent);
+}
+
+.co-cu-expiry-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--co-text);
+}
+
+.co-cu-expiry-plan-tag,
+.co-cu-expiry-next-tag,
+.co-cu-expiry-pending-tag {
+  margin: 0;
+  font-size: 11px;
+  line-height: 18px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.co-cu-expiry-plan-tag {
+  background: var(--co-selected);
+  color: var(--co-accent);
+}
+
+.co-cu-expiry-next-tag {
+  background: var(--co-subtle);
+  color: var(--co-secondary-text);
+}
+
+.co-cu-expiry-pending-tag {
+  background: var(--co-warning-bg);
+  color: var(--co-warning-text);
+  border: 1px solid var(--co-warning-border);
+  padding: 0 8px;
+}
+
+.co-cu-expiry-pending-tag.is-clickable {
+  cursor: pointer;
+  transition:
+    border-color 0.16s ease,
+    filter 0.16s ease;
+}
+
+.co-cu-expiry-pending-tag.is-clickable:hover {
+  border-color: var(--co-warning);
+  filter: brightness(1.04);
+}
+
+.co-cu-expiry-manage-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+}
+
+.co-cu-expiry-empty {
+  font-size: 12px;
+  color: var(--co-muted);
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--co-subtle);
+  border: 1px dashed var(--co-border);
+}
+
+.co-cu-expiry-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 8px;
+}
+
+.co-cu-expiry-lot {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--co-subtle);
+  border: 1px solid var(--co-border-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.co-cu-expiry-lot.is-warning {
+  border-color: var(--co-warning-border);
+  background: color-mix(in srgb, var(--co-warning-bg) 52%, var(--co-subtle));
+}
+
+.co-cu-expiry-lot.is-critical {
+  border-color: var(--co-danger-border);
+  background: color-mix(in srgb, var(--co-danger-bg) 58%, var(--co-subtle));
+}
+
+.co-cu-expiry-lot-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.co-cu-expiry-lot-grant {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--co-text);
+}
+
+.co-cu-expiry-source-tag {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 17px;
+  border-radius: 5px;
+}
+
+.co-cu-expiry-source-tag.is-plan_confirmed {
+  background: var(--co-success-bg);
+  color: var(--co-success-text);
+}
+
+.co-cu-expiry-days {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--co-secondary-text);
+}
+
+.co-cu-expiry-days.is-warning {
+  color: var(--co-warning-text);
+}
+
+.co-cu-expiry-days.is-critical {
+  color: var(--co-danger-text);
+}
+
+.co-cu-expiry-lot-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.co-cu-expiry-bar {
+  flex: 1;
+  margin: 0;
+}
+
+.co-cu-expiry-cu {
+  font-size: 11.5px;
+  color: var(--co-muted);
+  white-space: nowrap;
+}
+
+.co-cu-expiry-cu strong {
+  color: var(--co-text);
+  font-weight: 600;
+}
+
+.co-cu-expiry-footnotes {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--co-muted);
 }
 </style>

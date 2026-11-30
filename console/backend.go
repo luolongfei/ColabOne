@@ -72,7 +72,10 @@ type colabOneBridge struct {
 
 func colabOneMethodTimeout(method string) time.Duration {
 	switch method {
-	case "snapshot", "billing.usage", "logs.clear", "error.clear", "drive.cancel", "drive.confirm", "drive.probe",
+	case "snapshot", "billing.usage",
+		"billing.expiry.plan.save", "billing.expiry.plan.clear",
+		"billing.expiry.lot.add", "billing.expiry.lot.confirm", "billing.expiry.lot.delete",
+		"logs.clear", "error.clear", "drive.cancel", "drive.confirm", "drive.probe",
 		"runtime.start.cancel", "settings.save",
 		"api.key", "api.tunnel_token", "comfyui.canvas.tunnel_token", "settings.hf_token",
 		"settings.assign_proxy", "settings.assign_proxy.test",

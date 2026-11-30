@@ -55,6 +55,7 @@ const (
 	EventModelLoadCompleted     ColabOneNotificationEventKind = "model.load_completed"
 	EventModelLoadFailed        ColabOneNotificationEventKind = "model.load_failed"
 	EventAuthRequired           ColabOneNotificationEventKind = "auth.required"
+	EventCUExpiring             ColabOneNotificationEventKind = "billing.cu_expiring"
 	EventTest                   ColabOneNotificationEventKind = "system.test"
 )
 

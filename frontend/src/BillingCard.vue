@@ -28,13 +28,16 @@ import { colabOneBillingSkeletonState } from "./skeletonState";
 import type { RuntimeStatus, ColabOneSnapshot } from "./types";
 import {
   PhArrowsClockwise,
+  PhCalendarCheck,
   PhChartLineUp,
   PhClock,
   PhCoins,
   PhLightning,
   PhShieldCheck,
   PhTimer,
+  PhWarningCircle,
 } from "@phosphor-icons/vue";
+import { describeColabOneCuExpiryCard } from "./colabOneCuExpiry";
 
 const props = defineProps<{
   account: ColabOneSnapshot["account"];
@@ -58,6 +61,7 @@ const emit = defineEmits<{
   changeIdleMinutes: [minutes: number];
   openSettings: [];
   viewUsageTrend: [];
+  manageExpiry: [];
 }>();
 
 const activeRuntimeId = computed(() =>
@@ -198,6 +202,10 @@ const rateSubtitle = computed(() => {
 
 const balanceValueText = computed(() =>
   hasFiniteBalance.value ? (props.account.balance as number).toFixed(2) : "--",
+);
+
+const expiryView = computed(() =>
+  describeColabOneCuExpiryCard(props.account.cu_expiry),
 );
 
 const balanceSubtitleEmail = computed(() =>
@@ -556,6 +564,54 @@ function onIdleMinutesChange(event: Event) {
             </template>
             <template v-else>{{ balanceSubtitle }}</template>
           </small>
+          <ColabOneTooltip
+            v-if="hasFiniteBalance || Boolean(props.account.cu_expiry?.configured)"
+            placement="bottomLeft"
+          >
+            <template #title>
+              <div class="co-bc-expiry-tip">
+                <div
+                  v-for="(line, idx) in expiryView.tooltipLines"
+                  :key="idx"
+                  class="co-bc-expiry-tip-line"
+                >
+                  {{ line }}
+                </div>
+              </div>
+            </template>
+            <button
+              type="button"
+              class="co-bc-expiry-chip co-sk-reveal"
+              :class="[
+                `is-${expiryView.urgency}`,
+                {
+                  'is-unconfigured': !expiryView.configured,
+                  'has-pending': expiryView.pendingCount > 0,
+                },
+              ]"
+              data-testid="billing-cu-expiry-trigger"
+              @click="emit('manageExpiry')"
+            >
+              <PhWarningCircle
+                v-if="
+                  expiryView.urgency === 'critical' ||
+                  expiryView.urgency === 'warning'
+                "
+                :size="12"
+                weight="fill"
+                class="co-bc-expiry-icon"
+                aria-hidden="true"
+              />
+              <PhCalendarCheck
+                v-else
+                :size="12"
+                weight="duotone"
+                class="co-bc-expiry-icon"
+                aria-hidden="true"
+              />
+              <span class="co-bc-expiry-text">{{ expiryView.text }}</span>
+            </button>
+          </ColabOneTooltip>
         </template>
       </div>
 
@@ -1322,6 +1378,94 @@ function onIdleMinutesChange(event: Event) {
 
 .co-metric-sub.co-sub-low {
   color: var(--co-warning-text);
+}
+
+/* Compact Inline CU Expiry Summary Trigger */
+.co-bc-expiry-chip {
+  margin-top: 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  border: 1px solid var(--co-border-secondary);
+  background: var(--co-subtle);
+  color: var(--co-secondary-text);
+  font-size: 11.5px;
+  line-height: 1.45;
+  cursor: pointer;
+  transition:
+    border-color 0.18s ease,
+    background-color 0.18s ease,
+    color 0.18s ease;
+}
+
+.co-bc-expiry-chip:hover {
+  border-color: var(--co-accent);
+  color: var(--co-accent);
+  background: var(--co-selected);
+}
+
+.co-bc-expiry-chip.is-unconfigured {
+  border-style: dashed;
+  background: transparent;
+  color: var(--co-muted);
+}
+
+.co-bc-expiry-chip.is-unconfigured:hover {
+  border-style: solid;
+  border-color: var(--co-accent);
+  color: var(--co-accent);
+  background: var(--co-selected);
+}
+
+.co-bc-expiry-chip.is-warning {
+  background: var(--co-warning-bg);
+  border-color: var(--co-warning-border);
+  color: var(--co-warning-text);
+}
+
+.co-bc-expiry-chip.is-warning:hover {
+  border-color: var(--co-warning);
+}
+
+.co-bc-expiry-chip.is-critical {
+  background: var(--co-danger-bg);
+  border-color: var(--co-danger-border);
+  color: var(--co-danger-text);
+}
+
+.co-bc-expiry-chip.is-critical:hover {
+  border-color: var(--co-danger);
+}
+
+.co-bc-expiry-icon {
+  flex-shrink: 0;
+}
+
+.co-bc-expiry-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.co-bc-expiry-tip {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 300px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.co-bc-expiry-tip-line:last-child:not(:first-child) {
+  margin-top: 2px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  opacity: 0.78;
 }
 
 /* Compact Inline Current/Last Run CU & Duration Readouts */

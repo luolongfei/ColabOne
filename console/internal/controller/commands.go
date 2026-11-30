@@ -166,6 +166,49 @@ func isMissingRemoteRoute404(err error) bool {
 		(httpStatusCode(err) == 404 && !strings.Contains(msg, "Colab request failed"))
 }
 
+func (c *ColabOneController) resolveBillingAccountContext() (
+	loggedIn bool,
+	accountEmail string,
+	curBalPtr *float64,
+	curRatePtr *float64,
+	checkedAt float64,
+) {
+	c.mu.Lock()
+	acct := deepCopyMap(asMap(c.data["account"]))
+	c.mu.Unlock()
+	var colabCreds any
+	if c.vault != nil {
+		colabCreds, _ = c.vault.Get("colab")
+	}
+	loggedIn = asBool(acct["logged_in"]) || asBool(colabCreds)
+
+	accountEmail = asTrimmedString(acct["email"])
+	if accountEmail == "" && loggedIn && c.vault != nil {
+		if profVal, ok := c.vault.Get("google_profile"); ok {
+			accountEmail = asTrimmedString(asMap(profVal)["email"])
+		}
+	}
+	if bal, ok := asFloat(acct["balance"]); ok {
+		curBalPtr = &bal
+	}
+	if rate, ok := asFloat(acct["rate"]); ok {
+		curRatePtr = &rate
+	}
+	checkedAt, _ = asFloat(acct["checked_at"])
+	return loggedIn, accountEmail, curBalPtr, curRatePtr, checkedAt
+}
+
+func parseBillingTimezonePayload(payload map[string]any) (string, *int) {
+	timezone := asTrimmedString(payload["timezone"])
+	var utcOffsetPtr *int
+	if rawOff, exists := payload["utc_offset_seconds"]; exists && rawOff != nil {
+		if off, ok := asInt(rawOff); ok {
+			utcOffsetPtr = &off
+		}
+	}
+	return timezone, utcOffsetPtr
+}
+
 // ComfyTtsPreviewValidator is an optional interface that ComfyValidator implementations
 // may satisfy to validate TTS voice preview requests before making a remote RPC.
 type ComfyTtsPreviewValidator interface {
@@ -216,18 +259,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		return map[string]any{"ok": true, "locale": rawLocale, "persisted": persist}, nil
 
 	case "billing.usage":
-		c.mu.Lock()
-		acct := deepCopyMap(asMap(c.data["account"]))
-		c.mu.Unlock()
-		colabCreds, _ := c.vault.Get("colab")
-		loggedIn := asBool(acct["logged_in"]) || asBool(colabCreds)
-
-		accountEmail := asTrimmedString(acct["email"])
-		if accountEmail == "" && loggedIn {
-			if profVal, ok := c.vault.Get("google_profile"); ok {
-				accountEmail = asTrimmedString(asMap(profVal)["email"])
-			}
-		}
+		loggedIn, accountEmail, curBalPtr, curRatePtr, checkedAt := c.resolveBillingAccountContext()
 
 		var startSec, endSec int64
 		if v, ok := asInt64(payload["start"]); ok {
@@ -236,22 +268,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if v, ok := asInt64(payload["end"]); ok {
 			endSec = v
 		}
-		timezone := asTrimmedString(payload["timezone"])
-		var utcOffsetPtr *int
-		if rawOff, exists := payload["utc_offset_seconds"]; exists && rawOff != nil {
-			if off, ok := asInt(rawOff); ok {
-				utcOffsetPtr = &off
-			}
-		}
-
-		var curBalPtr, curRatePtr *float64
-		if bal, ok := asFloat(acct["balance"]); ok {
-			curBalPtr = &bal
-		}
-		if rate, ok := asFloat(acct["rate"]); ok {
-			curRatePtr = &rate
-		}
-		checkedAt, _ := asFloat(acct["checked_at"])
+		timezone, utcOffsetPtr := parseBillingTimezonePayload(payload)
 
 		return c.cuUsage.Query(ColabOneCUUsageQuery{
 			AccountEmail:   accountEmail,
@@ -264,6 +281,105 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			Timezone:       timezone,
 			UTCOffsetSec:   utcOffsetPtr,
 		}), nil
+
+	case "billing.expiry.plan.save":
+		loggedIn, accountEmail, curBalPtr, _, _ := c.resolveBillingAccountContext()
+		if !loggedIn {
+			return nil, errors.New("请先登录 Google 账号后再配置 CU 套餐")
+		}
+		preset := asTrimmedString(payload["preset"])
+		monthlyCU, _ := asFloat(payload["monthly_cu"])
+		startDate := asTrimmedString(payload["start_date"])
+		autoRenew := true
+		if rawAuto, exists := payload["auto_renew"]; exists && rawAuto != nil {
+			autoRenew = asBool(rawAuto)
+		}
+		validityDays := colabOneCUDefaultValidityDays
+		if rawVal, exists := payload["validity_days"]; exists && rawVal != nil {
+			if v, ok := asInt(rawVal); ok && v > 0 {
+				validityDays = v
+			}
+		}
+		timezone, utcOffsetPtr := parseBillingTimezonePayload(payload)
+		summary, err := c.cuUsage.SaveCUPlan(accountEmail, preset, monthlyCU, startDate, autoRenew, validityDays, curBalPtr, timezone, utcOffsetPtr)
+		if err != nil {
+			return nil, err
+		}
+		c.checkAndEmitCUExpiryNotifications(accountEmail, curBalPtr)
+		return map[string]any{"ok": true, "cu_expiry": summary.ToMap()}, nil
+
+	case "billing.expiry.plan.clear":
+		loggedIn, accountEmail, curBalPtr, _, _ := c.resolveBillingAccountContext()
+		if !loggedIn {
+			return nil, errors.New("请先登录 Google 账号后再配置 CU 套餐")
+		}
+		clearLots := asBool(payload["clear_lots"])
+		timezone, utcOffsetPtr := parseBillingTimezonePayload(payload)
+		summary, err := c.cuUsage.ClearCUPlan(accountEmail, clearLots, curBalPtr, timezone, utcOffsetPtr)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "cu_expiry": summary.ToMap()}, nil
+
+	case "billing.expiry.lot.add":
+		loggedIn, accountEmail, curBalPtr, _, _ := c.resolveBillingAccountContext()
+		if !loggedIn {
+			return nil, errors.New("请先登录 Google 账号后再管理 CU 批次")
+		}
+		grantDate := asTrimmedString(payload["grant_date"])
+		amount, _ := asFloat(payload["amount"])
+		validityDays := colabOneCUDefaultValidityDays
+		if rawVal, exists := payload["validity_days"]; exists && rawVal != nil {
+			if v, ok := asInt(rawVal); ok && v > 0 {
+				validityDays = v
+			}
+		}
+		note := asTrimmedString(payload["note"])
+		timezone, utcOffsetPtr := parseBillingTimezonePayload(payload)
+		summary, err := c.cuUsage.AddManualGrantLot(accountEmail, grantDate, amount, validityDays, note, curBalPtr, timezone, utcOffsetPtr)
+		if err != nil {
+			return nil, err
+		}
+		c.checkAndEmitCUExpiryNotifications(accountEmail, curBalPtr)
+		return map[string]any{"ok": true, "cu_expiry": summary.ToMap()}, nil
+
+	case "billing.expiry.lot.confirm":
+		loggedIn, accountEmail, curBalPtr, _, _ := c.resolveBillingAccountContext()
+		if !loggedIn {
+			return nil, errors.New("请先登录 Google 账号后再管理 CU 批次")
+		}
+		lotID := asTrimmedString(payload["lot_id"])
+		grantDate := asTrimmedString(payload["grant_date"])
+		var amount float64
+		if rawAmt, exists := payload["amount"]; exists && rawAmt != nil {
+			if s, okStr := rawAmt.(string); !okStr || strings.TrimSpace(s) != "" {
+				parsedAmt, okAmt := asFloat(rawAmt)
+				if !okAmt || parsedAmt <= 0 {
+					return nil, errors.New("确认的 CU 数量无效")
+				}
+				amount = parsedAmt
+			}
+		}
+		timezone, utcOffsetPtr := parseBillingTimezonePayload(payload)
+		summary, err := c.cuUsage.ConfirmGrantLot(accountEmail, lotID, grantDate, amount, curBalPtr, timezone, utcOffsetPtr)
+		if err != nil {
+			return nil, err
+		}
+		c.checkAndEmitCUExpiryNotifications(accountEmail, curBalPtr)
+		return map[string]any{"ok": true, "cu_expiry": summary.ToMap()}, nil
+
+	case "billing.expiry.lot.delete":
+		loggedIn, accountEmail, curBalPtr, _, _ := c.resolveBillingAccountContext()
+		if !loggedIn {
+			return nil, errors.New("请先登录 Google 账号后再管理 CU 批次")
+		}
+		lotID := asTrimmedString(payload["lot_id"])
+		timezone, utcOffsetPtr := parseBillingTimezonePayload(payload)
+		summary, err := c.cuUsage.DeleteGrantLot(accountEmail, lotID, curBalPtr, timezone, utcOffsetPtr)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "cu_expiry": summary.ToMap()}, nil
 
 	case "account.refresh":
 		if c.provider == nil {

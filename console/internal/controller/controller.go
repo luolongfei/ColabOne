@@ -1172,6 +1172,11 @@ func (c *ColabOneController) Snapshot() map[string]any {
 		if runSnap := c.cuUsage.CurrentRunSnapshot(email); runSnap != nil {
 			acctCopy["current_run"] = runSnap
 		}
+		var balPtr *float64
+		if bal, ok := asFloat(acctCopy["balance"]); ok {
+			balPtr = &bal
+		}
+		acctCopy["cu_expiry"] = c.cuUsage.ExpirySummary(email, balPtr, "", nil).ToMap()
 	}
 	value["account"] = acctCopy
 
@@ -1343,6 +1348,13 @@ func (c *ColabOneController) Update(values map[string]any) {
 					}
 				}
 				c.cuUsage.RecordAccount(acctMap)
+				if asBool(acctMap["logged_in"]) {
+					var balPtr *float64
+					if bal, ok := asFloat(acctMap["balance"]); ok {
+						balPtr = &bal
+					}
+					c.checkAndEmitCUExpiryNotifications(asTrimmedString(acctMap["email"]), balPtr)
+				}
 			}
 		}
 	}
@@ -1362,6 +1374,13 @@ func (c *ColabOneController) recordAccountCUUsage(acctMap map[string]any) {
 		}
 	}
 	c.cuUsage.RecordAccount(acctMap)
+	if asBool(acctMap["logged_in"]) {
+		var balPtr *float64
+		if bal, ok := asFloat(acctMap["balance"]); ok {
+			balPtr = &bal
+		}
+		c.checkAndEmitCUExpiryNotifications(asTrimmedString(acctMap["email"]), balPtr)
+	}
 }
 
 func (c *ColabOneController) snapshotAccountGuard() (uint64, map[string]any) {
