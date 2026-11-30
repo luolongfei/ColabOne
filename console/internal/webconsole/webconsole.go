@@ -91,6 +91,7 @@ const (
 	maxOutputBufferBytes            = 32 << 20
 	maxOutputChunkBytes             = 512 << 10
 	gzipMinBytes                    = 1024
+	maxGzipStaticAssetBytes         = 16 << 20
 	serverShutdownTimeout           = 2 * time.Second
 	passcodeMinRunes                = 8
 	passcodeMaxRunes                = 128
@@ -390,6 +391,25 @@ var (
 		".wasm":  "application/wasm",
 		".txt":   "text/plain; charset=utf-8",
 		".map":   "application/json; charset=utf-8",
+	}
+
+	gzipCompressibleStaticExt = map[string]bool{
+		".html": true,
+		".htm":  true,
+		".js":   true,
+		".mjs":  true,
+		".css":  true,
+		".json": true,
+		".svg":  true,
+		".txt":  true,
+		".wasm": true,
+		".map":  true,
+	}
+
+	staticGzipWriterPool = sync.Pool{
+		New: func() any {
+			return gzip.NewWriter(io.Discard)
+		},
 	}
 )
 
@@ -3325,23 +3345,10 @@ func (w *ColabOneWebConsole) serveFrontendIndex(rw http.ResponseWriter, r *http.
 	if ct := detectStaticMIME("index.html"); ct != "" {
 		rw.Header().Set("Content-Type", ct)
 	}
-	rw.Header().Set("Cache-Control", "no-cache")
+	rw.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	rw.Header().Set("X-Robots-Tag", "noindex, nofollow")
 	rw.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
-	if rs, ok := f.(io.ReadSeeker); ok {
-		http.ServeContent(rw, r, info.Name(), info.ModTime(), rs)
-		return
-	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		http.Error(rw, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-	rw.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	rw.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = rw.Write(data)
-	}
+	serveStaticFile(rw, r, "index.html", f, info)
 }
 
 func (w *ColabOneWebConsole) handleFrontendStaticAssetOnly(rw http.ResponseWriter, r *http.Request) {
@@ -3366,6 +3373,7 @@ func (w *ColabOneWebConsole) handleFrontendStaticAssetOnly(rw http.ResponseWrite
 	rel := strings.TrimPrefix(cleanPath, "/")
 	f, info, found := openStaticFile(fsys, rel)
 	if !found {
+		rw.Header().Set("Cache-Control", "no-store")
 		http.NotFound(rw, r)
 		return
 	}
@@ -3375,7 +3383,7 @@ func (w *ColabOneWebConsole) handleFrontendStaticAssetOnly(rw http.ResponseWrite
 		rw.Header().Set("Content-Type", ct)
 	}
 	if cleanPath == "/assets/colabone-bootstrap.js" {
-		rw.Header().Set("Cache-Control", "no-cache")
+		rw.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	} else {
 		rw.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	}
@@ -3383,20 +3391,7 @@ func (w *ColabOneWebConsole) handleFrontendStaticAssetOnly(rw http.ResponseWrite
 		rw.Header().Set("X-Robots-Tag", "noindex, nofollow")
 		rw.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
 	}
-	if rs, ok := f.(io.ReadSeeker); ok {
-		http.ServeContent(rw, r, info.Name(), info.ModTime(), rs)
-		return
-	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		http.Error(rw, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-	rw.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	rw.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = rw.Write(data)
-	}
+	serveStaticFile(rw, r, rel, f, info)
 }
 
 func (w *ColabOneWebConsole) handleFrontendStatic(rw http.ResponseWriter, r *http.Request) {
@@ -3429,11 +3424,13 @@ func (w *ColabOneWebConsole) handleFrontendStatic(rw http.ResponseWriter, r *htt
 	isIndexFallback := false
 	if !found {
 		if path.Ext(cleanPath) != "" {
+			rw.Header().Set("Cache-Control", "no-store")
 			http.NotFound(rw, r)
 			return
 		}
 		f, info, found = openStaticFile(fsys, "index.html")
 		if !found {
+			rw.Header().Set("Cache-Control", "no-store")
 			http.NotFound(rw, r)
 			return
 		}
@@ -3456,7 +3453,76 @@ func (w *ColabOneWebConsole) handleFrontendStatic(rw http.ResponseWriter, r *htt
 	if !isIndexFallback && strings.HasPrefix(cleanPath, "/assets/") && cleanPath != "/assets/colabone-bootstrap.js" {
 		rw.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	} else {
-		rw.Header().Set("Cache-Control", "no-cache")
+		rw.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	}
+
+	serveStaticFile(rw, r, rel, f, info)
+}
+
+func appendVaryHeader(h http.Header, token string) {
+	existing := h.Values("Vary")
+	for _, line := range existing {
+		for _, part := range strings.Split(line, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return
+			}
+		}
+	}
+	if len(existing) == 0 {
+		h.Set("Vary", token)
+		return
+	}
+	h.Set("Vary", strings.Join(existing, ", ")+", "+token)
+}
+
+func serveStaticFile(rw http.ResponseWriter, r *http.Request, rel string, f fs.File, info fs.FileInfo) {
+	extLower := strings.ToLower(path.Ext(rel))
+	compressible := gzipCompressibleStaticExt[extLower]
+	if compressible {
+		appendVaryHeader(rw.Header(), "Accept-Encoding")
+		if r.Method == http.MethodGet &&
+			r.Header.Get("Range") == "" &&
+			info.Size() > gzipMinBytes &&
+			info.Size() <= maxGzipStaticAssetBytes &&
+			acceptsGzip(r.Header.Get("Accept-Encoding")) {
+			data, err := io.ReadAll(io.LimitReader(f, maxGzipStaticAssetBytes+1))
+			if err != nil {
+				rw.Header().Set("Cache-Control", "no-store")
+				http.Error(rw, "Internal Server Error", http.StatusInternalServerError)
+				return
+			}
+			if int64(len(data)) <= maxGzipStaticAssetBytes {
+				var compressed bytes.Buffer
+				gz := staticGzipWriterPool.Get().(*gzip.Writer)
+				gz.Reset(&compressed)
+				_, wErr := gz.Write(data)
+				cErr := gz.Close()
+				gz.Reset(io.Discard)
+				staticGzipWriterPool.Put(gz)
+				if wErr == nil && cErr == nil && compressed.Len() < len(data) {
+					rw.Header().Set("Content-Encoding", "gzip")
+					rw.Header().Set("Content-Length", strconv.Itoa(compressed.Len()))
+					rw.WriteHeader(http.StatusOK)
+					_, _ = rw.Write(compressed.Bytes())
+					return
+				}
+			}
+			// Fall back to serving uncompressed bytes when compression did not shrink
+			// the payload or file size exceeded maxGzipStaticAssetBytes.
+			if int64(len(data)) <= maxGzipStaticAssetBytes {
+				http.ServeContent(rw, r, info.Name(), info.ModTime(), bytes.NewReader(data))
+				return
+			}
+			if rs, ok := f.(io.ReadSeeker); ok {
+				if _, seekErr := rs.Seek(0, io.SeekStart); seekErr == nil {
+					http.ServeContent(rw, r, info.Name(), info.ModTime(), rs)
+					return
+				}
+			}
+			rw.Header().Set("Cache-Control", "no-store")
+			http.Error(rw, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	if rs, ok := f.(io.ReadSeeker); ok {
@@ -3465,6 +3531,7 @@ func (w *ColabOneWebConsole) handleFrontendStatic(rw http.ResponseWriter, r *htt
 	}
 	data, err := io.ReadAll(f)
 	if err != nil {
+		rw.Header().Set("Cache-Control", "no-store")
 		http.Error(rw, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}

@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import { test, expect } from "@playwright/test";
 
 function makeBaseSnapshot(ready = true) {
@@ -2436,5 +2438,239 @@ test("mobile touch taps suppress hover tooltips while long-press reveals title w
     await expect(page.locator(".ant-tooltip:visible")).toHaveCount(0);
   } finally {
     await mobileCtx.close();
+  }
+});
+
+test("mobile web workflow 3D mannequin loader repairs CSS preload failure, classifies stale bundle 404, and recovers on manual retry", async ({
+  browser,
+}) => {
+  test.slow();
+  const comfyCatalog = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
+      "utf8",
+    ),
+  );
+
+  const openMobileFashionPose3D = async (
+    setupRoutes?: (page: import("@playwright/test").Page) => Promise<void>,
+  ) => {
+    const mobileCtx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+      locale: "zh-CN",
+    });
+    const page = await mobileCtx.newPage();
+    const snapshot = makeBaseSnapshot(true);
+    snapshot.workflows = comfyCatalog.templates;
+    snapshot.tts_engines = comfyCatalog.tts_engines;
+
+    await page.route("**/api/web/capabilities", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          runtime: "web",
+          version: "0.1.34",
+          can_open_native_canvas_window: false,
+          can_standalone_log_window: false,
+          can_manage_web_console: false,
+          can_manage_workflow_shares: true,
+          can_manage_close_behavior: false,
+          can_manage_shortcuts: false,
+          can_self_update: false,
+          can_migrate: false,
+          can_reveal_host_secrets: false,
+          can_reveal_tunnel_tokens: true,
+          can_test_saved_assign_proxy: true,
+          can_loopback_oauth: false,
+          can_download_output: true,
+        }),
+      });
+    });
+    await page.route("**/api/snapshot", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(snapshot),
+      });
+    });
+    await page.route("**/api/command", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: true }),
+      });
+    });
+    await page.route("**/api/telemetry**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ samples: [] }),
+      });
+    });
+    await page.route("**/api/output-shares", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          active_count: 0,
+          total_active_sessions: 0,
+          shares: [],
+          items: [],
+        }),
+      });
+    });
+    await page.route("**/api/workflow-shares", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          active_count: 0,
+          total_active_sessions: 0,
+          shares: [],
+        }),
+      });
+    });
+
+    if (setupRoutes) {
+      await setupRoutes(page);
+    }
+
+    await page.goto("/");
+    await page
+      .getByTestId("mobile-bottom-nav")
+      .getByRole("button", { name: "ComfyUI" })
+      .click();
+
+    const fashionCard = page.locator(
+      '.co-comfy-workflow-item[data-workflow-entry-key="fashion-tryon-h3"]',
+    );
+    await expect(fashionCard).toBeVisible();
+    await fashionCard.click();
+
+    const paramDrawer = page.locator(
+      ".co-comfy-param-drawer-root .ant-drawer-content",
+    );
+    await expect(paramDrawer).toBeVisible();
+    await paramDrawer.getByTestId("comfy-fashion-pose-tab-pose3d").click();
+    const pose3dPanel = paramDrawer.getByTestId("comfy-fashion-pose-panel-pose3d");
+    await expect(pose3dPanel).toBeVisible();
+
+    return { mobileCtx, page, paramDrawer, pose3dPanel };
+  };
+
+  // 1. Initial CSS preload fails (e.g. mobile proxy/WebKit drop); loader repairs CSS without crossorigin and opens styled 3D workbench.
+  {
+    let initialCssBlocked = 0;
+    let repairedCssServed = 0;
+    const { mobileCtx, page, pose3dPanel } = await openMobileFashionPose3D(
+      async (p) => {
+        await p.route("**/assets/ColabOnePose3DModal-*.css*", async (route) => {
+          const url = route.request().url();
+          if (!url.includes("_co_retry=")) {
+            initialCssBlocked += 1;
+            await route.fulfill({
+              status: 502,
+              contentType: "text/plain",
+              body: "Transient CSS preload failure",
+            });
+            return;
+          }
+          repairedCssServed += 1;
+          await route.continue();
+        });
+      },
+    );
+    try {
+      await pose3dPanel.getByTestId("comfy-fashion-pose3d-open-btn").click();
+      await expect(page.getByTestId("pose3d-canvas-host")).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(
+        pose3dPanel.getByTestId("comfy-fashion-pose3d-load-error"),
+      ).toHaveCount(0);
+      expect(initialCssBlocked).toBeGreaterThanOrEqual(1);
+      expect(repairedCssServed).toBeGreaterThanOrEqual(1);
+      const backdropPos = await page
+        .locator(".co-pose3d-backdrop")
+        .evaluate((el) => getComputedStyle(el).position);
+      expect(backdropPos).toBe("fixed");
+    } finally {
+      await mobileCtx.close();
+    }
+  }
+
+  // 2. Stale hashed chunk returns 404 after host upgrade; UI surfaces stale_bundle badge and clickable Refresh button while keeping drawer open.
+  {
+    const { mobileCtx, paramDrawer, pose3dPanel } =
+      await openMobileFashionPose3D(async (p) => {
+        await p.route("**/assets/ColabOnePose3DModal-*.js*", async (route) => {
+          await route.fulfill({
+            status: 404,
+            contentType: "text/plain",
+            body: "Not Found",
+          });
+        });
+      });
+    try {
+      await pose3dPanel.getByTestId("comfy-fashion-pose3d-open-btn").click();
+      const errCard = pose3dPanel.getByTestId("comfy-fashion-pose3d-load-error");
+      await expect(errCard).toBeVisible({ timeout: 15_000 });
+      await expect(errCard).toHaveAttribute("data-error-kind", "stale_bundle");
+      await expect(
+        errCard.getByTestId("comfy-fashion-pose3d-load-error-tag"),
+      ).toContainText("页面资源已更新");
+      await expect(
+        errCard.getByTestId("comfy-fashion-pose3d-reload-btn"),
+      ).toBeVisible();
+      await expect(
+        errCard.getByTestId("comfy-fashion-pose3d-retry-btn"),
+      ).toBeVisible();
+      await expect(paramDrawer).toBeVisible();
+    } finally {
+      await mobileCtx.close();
+    }
+  }
+
+  // 3. Transient 502 network error shows network badge; tapping Retry opens the 3D workbench once connectivity returns.
+  {
+    let failThreeChunk = true;
+    const { mobileCtx, page, pose3dPanel } = await openMobileFashionPose3D(
+      async (p) => {
+        await p.route("**/assets/vendor-three-*.js*", async (route) => {
+          if (failThreeChunk) {
+            await route.fulfill({
+              status: 502,
+              contentType: "text/plain",
+              body: "Bad Gateway",
+            });
+            return;
+          }
+          await route.continue();
+        });
+      },
+    );
+    try {
+      await pose3dPanel.getByTestId("comfy-fashion-pose3d-open-btn").click();
+      const errCard = pose3dPanel.getByTestId("comfy-fashion-pose3d-load-error");
+      await expect(errCard).toBeVisible({ timeout: 15_000 });
+      await expect(errCard).toHaveAttribute("data-error-kind", "network");
+      await expect(
+        errCard.getByTestId("comfy-fashion-pose3d-load-error-tag"),
+      ).toContainText("网络连接中断");
+
+      failThreeChunk = false;
+      await errCard.getByTestId("comfy-fashion-pose3d-retry-btn").click();
+      await expect(page.getByTestId("pose3d-canvas-host")).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(
+        pose3dPanel.getByTestId("comfy-fashion-pose3d-load-error"),
+      ).toHaveCount(0);
+    } finally {
+      await mobileCtx.close();
+    }
   }
 });

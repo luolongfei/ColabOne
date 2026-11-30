@@ -19,14 +19,36 @@ const matchNonCss =
   (id: string): boolean =>
     !cssAssetRe.test(id) && pattern.test(id);
 
+const colabOneStripStylesheetCrossoriginPlugin = {
+  name: "colabone-strip-stylesheet-crossorigin",
+  enforce: "post" as const,
+  transformIndexHtml(html: string): string {
+    // Same-origin auth-gated /assets/*.css should load without CORS mode so
+    // strict mobile WebKit / WebView environments always attach session cookies.
+    return html.replace(/<link\b[^>]*>/gi, (tag) => {
+      if (!/\brel=(?:"stylesheet"|'stylesheet')/i.test(tag)) {
+        return tag;
+      }
+      return tag.replace(/\s+crossorigin(?:=(?:"[^"]*"|'[^']*'|[^\s>]+))?/gi, "");
+    });
+  },
+};
+
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [vue(), colabOneStripStylesheetCrossoriginPlugin],
   base: "./",
   define: {
     __COLABONE_APP_VERSION__: JSON.stringify(appVersion),
   },
   build: {
-    target: "es2022",
+    // Avoid untranspiled ES2022 class static initialization blocks (e.g. in three)
+    // that fail with SyntaxError on Chromium 85-93 mobile WebViews.
+    target: ["es2020", "chrome87", "safari14", "firefox88"],
+    // Disable Vite's modulepreload polyfill whose anonymous fetch sets
+    // credentials:"omit" and triggers 401 against cookie-authenticated /assets/*.
+    modulePreload: {
+      polyfill: false,
+    },
     rolldownOptions: {
       output: {
         codeSplitting: {

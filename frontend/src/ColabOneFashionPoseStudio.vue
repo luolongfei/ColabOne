@@ -16,6 +16,7 @@ import {
   Tag as ATag,
 } from "ant-design-vue";
 import {
+  PhArrowsClockwise,
   PhCaretLeft,
   PhCaretRight,
   PhCube,
@@ -63,6 +64,11 @@ import {
   type ColabOnePose3DState,
 } from "./colabOnePose3DTypes";
 import { convertColabOnePose3DStateBodyType } from "./colabOnePose3DPresets";
+import {
+  colabOneLoadPose3DModule,
+  ColabOnePose3DLoadError,
+  type ColabOnePose3DLoadErrorInfo,
+} from "./colabOnePose3DLoader";
 import type { ColabOnePose3DConfirmPayload } from "./ColabOnePose3DModal.vue";
 import {
   COLABONE_HORIZONTAL_SCROLL_DRAG_THRESHOLD_PX,
@@ -79,7 +85,12 @@ type ColabOnePose3DModalComponent = Awaited<
 >["default"];
 const loadedPose3DModal = shallowRef<ColabOnePose3DModalComponent | null>(null);
 const pose3dModalLoading = ref(false);
-const pose3dModalLoadError = ref("");
+const pose3dModalLoadError = ref<ColabOnePose3DLoadErrorInfo | null>(null);
+let lastPose3dOpenContext: {
+  opts?: { editingIdx?: number | null; bodyType?: ColabOnePose3DBodyType };
+  targetSig: string | null;
+  targetSlotKey: string | null;
+} | null = null;
 let pose3dOpenGen = 0;
 let pose3dEditingTargetSignature: string | null = null;
 let pose3dEditingTargetSlotKey: string | null = null;
@@ -853,6 +864,8 @@ watch(
       previewRefKey.value = null;
       pose3dOpenGen += 1;
       pose3dModalLoading.value = false;
+      pose3dModalLoadError.value = null;
+      lastPose3dOpenContext = null;
       awaitingPose3dSave = false;
       pose3dModalOpen.value = false;
       cancelAllQueueDrags();
@@ -880,7 +893,8 @@ watch(
     previewRefKey.value = null;
     pose3dOpenGen += 1;
     pose3dModalLoading.value = false;
-    pose3dModalLoadError.value = "";
+    pose3dModalLoadError.value = null;
+    lastPose3dOpenContext = null;
     awaitingPose3dSave = false;
     pose3dModalOpen.value = false;
   },
@@ -1434,6 +1448,102 @@ const explicitRecommendedBodyType = computed<ColabOnePose3DBodyType | null>(() =
   return null;
 });
 
+const pose3dLoadErrorView = computed(() => {
+  const err = pose3dModalLoadError.value;
+  if (!err) return null;
+  switch (err.kind) {
+    case "stale_bundle":
+      return {
+        kind: err.kind,
+        tag: t("comfy.pose3dLoadErrTagStale"),
+        message: t("comfy.pose3dLoadErrHintStale"),
+        primaryAction: "reload" as const,
+        showRetry: true,
+        showReload: true,
+      };
+    case "auth_expired":
+      return {
+        kind: err.kind,
+        tag: t("comfy.pose3dLoadErrTagAuth"),
+        message: t("comfy.pose3dLoadErrHintAuth"),
+        primaryAction: "reload" as const,
+        showRetry: false,
+        showReload: true,
+      };
+    case "unsupported_browser":
+      return {
+        kind: err.kind,
+        tag: t("comfy.pose3dLoadErrTagUnsupported"),
+        message: t("comfy.pose3dLoadErrHintUnsupported"),
+        primaryAction: "retry" as const,
+        showRetry: true,
+        showReload: false,
+      };
+    case "network":
+      return {
+        kind: err.kind,
+        tag: t("comfy.pose3dLoadErrTagNetwork"),
+        message: t("comfy.pose3dLoadErrHintNetwork"),
+        primaryAction: "retry" as const,
+        showRetry: true,
+        showReload: true,
+      };
+    default:
+      return {
+        kind: err.kind,
+        tag: t("comfy.pose3dLoadErrTagUnknown"),
+        message: t("comfy.pose3dLoadErrHintUnknown"),
+        primaryAction: "retry" as const,
+        showRetry: true,
+        showReload: true,
+      };
+  }
+});
+
+function retryOpenPose3dWorkbench() {
+  const ctx = lastPose3dOpenContext;
+  if (!ctx) {
+    void openPose3dWorkbench();
+    return;
+  }
+  const origOpts = ctx.opts;
+  if (origOpts && "editingIdx" in origOpts && origOpts.editingIdx !== null && origOpts.editingIdx !== undefined) {
+    // Re-resolve the live index in case shots were reordered or removed while the error banner was shown.
+    let resolvedIdx: number | null = null;
+    if (
+      origOpts.editingIdx >= 0 &&
+      origOpts.editingIdx < props.shots.length &&
+      ctx.targetSig !== null &&
+      JSON.stringify(props.shots[origOpts.editingIdx]) === ctx.targetSig
+    ) {
+      resolvedIdx = origOpts.editingIdx;
+    } else if (ctx.targetSig !== null) {
+      const bySig = props.shots.findIndex(
+        (s) => JSON.stringify(s) === ctx.targetSig,
+      );
+      if (bySig >= 0) resolvedIdx = bySig;
+    }
+    if (resolvedIdx === null && ctx.targetSlotKey) {
+      const bySlot = props.shots.findIndex(
+        (s) => s.kind === "pose3d" && s.slot_key === ctx.targetSlotKey,
+      );
+      if (bySlot >= 0) resolvedIdx = bySlot;
+    }
+    void openPose3dWorkbench({
+      ...origOpts,
+      editingIdx: resolvedIdx,
+    });
+    return;
+  }
+  void openPose3dWorkbench(origOpts);
+}
+
+function reloadPageForPose3d() {
+  if (typeof window !== "undefined" && typeof window.location?.reload === "function") {
+    window.location.reload();
+  }
+}
+
 async function openPose3dWorkbench(opts?: {
   editingIdx?: number | null;
   bodyType?: ColabOnePose3DBodyType;
@@ -1489,26 +1599,45 @@ async function openPose3dWorkbench(opts?: {
     nextInitialState = createDefaultColabOnePose3DState(fallbackBodyType);
   }
 
-  pose3dModalLoadError.value = "";
+  lastPose3dOpenContext = {
+    opts: opts ? { ...opts } : undefined,
+    targetSig: openTargetSig,
+    targetSlotKey: openTargetSlotKey,
+  };
+  pose3dModalLoadError.value = null;
   const openGen = ++pose3dOpenGen;
+  const isLoadCancelled = () =>
+    isStudioUnmounted ||
+    !props.active ||
+    props.disabled ||
+    props.pose3dSaving ||
+    openGen !== pose3dOpenGen;
   const cachedModal = loadedPose3DModal.value;
   if (!cachedModal) {
     pose3dModalLoading.value = true;
     try {
-      const mod = await loadPose3DModal();
-      if (
-        isStudioUnmounted ||
-        !props.active ||
-        props.disabled ||
-        props.pose3dSaving ||
-        openGen !== pose3dOpenGen
-      ) {
+      const mod = await colabOneLoadPose3DModule(loadPose3DModal, {
+        isCancelled: isLoadCancelled,
+      });
+      if (isLoadCancelled()) {
         return;
       }
       loadedPose3DModal.value = mod.default;
-    } catch {
-      if (!isStudioUnmounted && openGen === pose3dOpenGen) {
-        pose3dModalLoadError.value = t("comfy.pose3dLoadFailed");
+    } catch (err) {
+      if (!isLoadCancelled()) {
+        if (err instanceof ColabOnePose3DLoadError) {
+          pose3dModalLoadError.value = {
+            kind: err.kind,
+            needsReload: err.needsReload,
+            detail: err.detail,
+          };
+        } else {
+          pose3dModalLoadError.value = {
+            kind: "unknown",
+            needsReload: true,
+            detail: err instanceof Error ? err.message : String(err ?? ""),
+          };
+        }
       }
       return;
     } finally {
@@ -1517,13 +1646,7 @@ async function openPose3dWorkbench(opts?: {
       }
     }
   }
-  if (
-    isStudioUnmounted ||
-    !props.active ||
-    props.disabled ||
-    props.pose3dSaving ||
-    openGen !== pose3dOpenGen
-  ) {
+  if (isLoadCancelled()) {
     return;
   }
 
@@ -2271,14 +2394,63 @@ function applyTextChip(chip: string) {
         </button>
       </div>
 
-      <p
-        v-if="pose3dModalLoadError"
+      <div
+        v-if="pose3dLoadErrorView"
         class="co-pose-3d-load-err"
         role="alert"
+        :data-error-kind="pose3dLoadErrorView.kind"
         data-testid="comfy-fashion-pose3d-load-error"
       >
-        {{ pose3dModalLoadError }}
-      </p>
+        <div class="co-pose-3d-load-err-body">
+          <div class="co-pose-3d-load-err-head">
+            <PhWarning :size="14" weight="fill" aria-hidden="true" class="co-pose-3d-load-err-icon" />
+            <span
+              class="co-pose-3d-load-err-tag"
+              data-testid="comfy-fashion-pose3d-load-error-tag"
+            >
+              {{ pose3dLoadErrorView.tag }}
+            </span>
+          </div>
+          <p class="co-pose-3d-load-err-msg">
+            {{ pose3dLoadErrorView.message }}
+          </p>
+        </div>
+        <div class="co-pose-3d-load-err-actions">
+          <button
+            v-if="pose3dLoadErrorView.showReload && pose3dLoadErrorView.primaryAction === 'reload'"
+            type="button"
+            class="co-pose-3d-load-err-btn is-primary"
+            :disabled="pose3dModalLoading"
+            data-testid="comfy-fashion-pose3d-reload-btn"
+            @click="reloadPageForPose3d"
+          >
+            <PhArrowsClockwise :size="13" weight="bold" aria-hidden="true" />
+            <span>{{ t("comfy.pose3dLoadReloadBtn") }}</span>
+          </button>
+          <button
+            v-if="pose3dLoadErrorView.showRetry"
+            type="button"
+            class="co-pose-3d-load-err-btn"
+            :class="{ 'is-primary': pose3dLoadErrorView.primaryAction === 'retry' }"
+            :disabled="pose3dModalLoading || disabled || pose3dSaving"
+            data-testid="comfy-fashion-pose3d-retry-btn"
+            @click="retryOpenPose3dWorkbench"
+          >
+            <PhArrowsClockwise :size="13" weight="bold" aria-hidden="true" />
+            <span>{{ t("comfy.pose3dLoadRetryBtn") }}</span>
+          </button>
+          <button
+            v-if="pose3dLoadErrorView.showReload && pose3dLoadErrorView.primaryAction !== 'reload'"
+            type="button"
+            class="co-pose-3d-load-err-btn"
+            :disabled="pose3dModalLoading"
+            data-testid="comfy-fashion-pose3d-reload-btn"
+            @click="reloadPageForPose3d"
+          >
+            <span>{{ t("comfy.pose3dLoadReloadBtn") }}</span>
+          </button>
+        </div>
+      </div>
 
       <!-- Posed 3D shots list -->
       <div v-if="pose3dShotEntries.length > 0" class="co-pose-ref-list">
@@ -4311,13 +4483,107 @@ function applyTextChip(chip: string) {
 }
 
 .co-pose-3d-load-err {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  flex-wrap: wrap;
   margin: 0;
-  padding: 6px 9px;
-  border-radius: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(220, 38, 38, 0.28);
+  border: 1px solid color-mix(in srgb, var(--co-danger, #dc2626) 28%, transparent);
   font-size: 12px;
-  line-height: 1.4;
+  line-height: 1.45;
   color: var(--co-danger, #dc2626);
-  background: color-mix(in srgb, var(--co-danger, #dc2626) 9%, transparent);
+  background: rgba(220, 38, 38, 0.08);
+  background: color-mix(in srgb, var(--co-danger, #dc2626) 8%, transparent);
+}
+
+.co-pose-3d-load-err-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.co-pose-3d-load-err-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.co-pose-3d-load-err-icon {
+  flex-shrink: 0;
+}
+
+.co-pose-3d-load-err-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  background: rgba(220, 38, 38, 0.14);
+  background: color-mix(in srgb, var(--co-danger, #dc2626) 14%, transparent);
+  color: var(--co-danger, #dc2626);
+}
+
+.co-pose-3d-load-err-msg {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--co-text);
+  overflow-wrap: break-word;
+}
+
+.co-pose-3d-load-err-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.co-pose-3d-load-err-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  color: var(--co-text);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+
+.co-pose-3d-load-err-btn:hover:not(:disabled) {
+  background: var(--co-soft-hover, var(--co-hover));
+}
+
+.co-pose-3d-load-err-btn.is-primary {
+  border-color: var(--co-danger, #dc2626);
+  background: var(--co-danger, #dc2626);
+  color: var(--co-on-danger, #ffffff);
+}
+
+.co-pose-3d-load-err-btn.is-primary:hover:not(:disabled) {
+  border-color: var(--co-danger-hover, var(--co-danger, #dc2626));
+  background: var(--co-danger-hover, var(--co-danger, #dc2626));
+}
+
+.co-pose-3d-load-err-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .co-pose-3d-mismatch-banner {

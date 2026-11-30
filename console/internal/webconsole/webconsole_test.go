@@ -1773,15 +1773,15 @@ func TestFrontendStaticServingSPADotfilesAndAuthRedirect(t *testing.T) {
 		return w
 	}
 
-	// Index served with no-cache
+	// Index served with strict no-cache, no-store, must-revalidate
 	idx := getAuthed("/")
-	if idx.Code != http.StatusOK || idx.Header().Get("Cache-Control") != "no-cache" || !strings.Contains(idx.Body.String(), "ColabOne App") {
+	if idx.Code != http.StatusOK || idx.Header().Get("Cache-Control") != "no-cache, no-store, must-revalidate" || !strings.Contains(idx.Body.String(), "ColabOne App") {
 		t.Fatalf("unexpected index response: %d cc=%q body=%q", idx.Code, idx.Header().Get("Cache-Control"), idx.Body.String())
 	}
 
 	// SPA fallback for extensionless missing route
 	spa := getAuthed("/workflows/123")
-	if spa.Code != http.StatusOK || !strings.Contains(spa.Body.String(), "ColabOne App") || spa.Header().Get("Cache-Control") != "no-cache" {
+	if spa.Code != http.StatusOK || !strings.Contains(spa.Body.String(), "ColabOne App") || spa.Header().Get("Cache-Control") != "no-cache, no-store, must-revalidate" {
 		t.Fatalf("SPA fallback failed: %d cc=%q", spa.Code, spa.Header().Get("Cache-Control"))
 	}
 
@@ -1817,6 +1817,174 @@ func TestFrontendStaticServingSPADotfilesAndAuthRedirect(t *testing.T) {
 	wcNil.Handler().ServeHTTP(wNil, rNil)
 	if wNil.Code != http.StatusServiceUnavailable {
 		t.Fatalf("nil FrontendFS expected 503, got %d", wNil.Code)
+	}
+}
+
+func TestStaticAssetGzipAndNoStoreIndexHeaders(t *testing.T) {
+	largeJS := []byte(strings.Repeat("export const colabOnePose3D = 1234567890;\n", 120))
+	largeWoff2 := bytes.Repeat([]byte("wOF2"), 600)
+	bootstrapJS := []byte("console.log('bootstrap');")
+
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir: t.TempDir(),
+		Vault:     newMemoryVault(),
+		FrontendFS: func() fs.FS {
+			return fstest.MapFS{
+				"index.html":                   &fstest.MapFile{Data: []byte("<!doctype html><html><body>ColabOne</body></html>")},
+				"assets/vendor-three-test.js":  &fstest.MapFile{Data: largeJS},
+				"assets/font-large.woff2":      &fstest.MapFile{Data: largeWoff2},
+				"assets/colabone-bootstrap.js": &fstest.MapFile{Data: bootstrapJS},
+			}
+		},
+	})
+	defer wc.Close()
+
+	passcode, _ := wc.Passcode()
+	cookie := loginForCookie(t, wc.Handler(), "127.0.0.1:3232", passcode, nil)
+
+	// 1. Large JS asset compresses with gzip when requested and advertises Vary: Accept-Encoding.
+	gzReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3232/assets/vendor-three-test.js", nil)
+	gzReq.AddCookie(cookie)
+	gzReq.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	gzRec := httptest.NewRecorder()
+	wc.Handler().ServeHTTP(gzRec, gzReq)
+	if gzRec.Code != http.StatusOK {
+		t.Fatalf("gzipped JS expected 200, got %d", gzRec.Code)
+	}
+	if gzRec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected Content-Encoding=gzip, got %q", gzRec.Header().Get("Content-Encoding"))
+	}
+	if gzRec.Header().Get("Vary") != "Accept-Encoding" {
+		t.Fatalf("expected Vary=Accept-Encoding, got %q", gzRec.Header().Get("Vary"))
+	}
+	if gzRec.Header().Get("Cache-Control") != "private, max-age=31536000, immutable" {
+		t.Fatalf("unexpected Cache-Control: %q", gzRec.Header().Get("Cache-Control"))
+	}
+	if gzRec.Body.Len() >= len(largeJS) {
+		t.Fatalf("expected gzipped body smaller than raw: %d >= %d", gzRec.Body.Len(), len(largeJS))
+	}
+	gzr, err := gzip.NewReader(bytes.NewReader(gzRec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	unzipped, err := io.ReadAll(gzr)
+	_ = gzr.Close()
+	if err != nil || !bytes.Equal(unzipped, largeJS) {
+		t.Fatalf("decompressed JS mismatch: err=%v len=%d want=%d", err, len(unzipped), len(largeJS))
+	}
+
+	// 2. Without Accept-Encoding: gzip, JS returns raw bytes while still setting Vary: Accept-Encoding.
+	rawReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3232/assets/vendor-three-test.js", nil)
+	rawReq.AddCookie(cookie)
+	rawRec := httptest.NewRecorder()
+	wc.Handler().ServeHTTP(rawRec, rawReq)
+	if rawRec.Code != http.StatusOK || rawRec.Header().Get("Content-Encoding") != "" || rawRec.Header().Get("Vary") != "Accept-Encoding" {
+		t.Fatalf("raw JS headers unexpected: code=%d ce=%q vary=%q", rawRec.Code, rawRec.Header().Get("Content-Encoding"), rawRec.Header().Get("Vary"))
+	}
+	if !bytes.Equal(rawRec.Body.Bytes(), largeJS) {
+		t.Fatalf("raw JS body mismatch")
+	}
+
+	// 3. HEAD request on JS returns 200 with empty body and identity encoding.
+	headReq := httptest.NewRequest(http.MethodHead, "http://127.0.0.1:3232/assets/vendor-three-test.js", nil)
+	headReq.AddCookie(cookie)
+	headReq.Header.Set("Accept-Encoding", "gzip")
+	headRec := httptest.NewRecorder()
+	wc.Handler().ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 || headRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("HEAD JS unexpected: code=%d len=%d ce=%q", headRec.Code, headRec.Body.Len(), headRec.Header().Get("Content-Encoding"))
+	}
+
+	// 4. Range request bypasses gzip and returns 206 Partial Content.
+	rangeReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3232/assets/vendor-three-test.js", nil)
+	rangeReq.AddCookie(cookie)
+	rangeReq.Header.Set("Accept-Encoding", "gzip")
+	rangeReq.Header.Set("Range", "bytes=0-15")
+	rangeRec := httptest.NewRecorder()
+	wc.Handler().ServeHTTP(rangeRec, rangeReq)
+	if rangeRec.Code != http.StatusPartialContent || rangeRec.Header().Get("Content-Encoding") != "" || rangeRec.Body.Len() != 16 {
+		t.Fatalf("Range JS unexpected: code=%d ce=%q len=%d", rangeRec.Code, rangeRec.Header().Get("Content-Encoding"), rangeRec.Body.Len())
+	}
+
+	// 5. Already-compressed woff2 font is never gzipped.
+	fontReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3232/assets/font-large.woff2", nil)
+	fontReq.AddCookie(cookie)
+	fontReq.Header.Set("Accept-Encoding", "gzip")
+	fontRec := httptest.NewRecorder()
+	wc.Handler().ServeHTTP(fontRec, fontReq)
+	if fontRec.Code != http.StatusOK || fontRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("woff2 must not be gzipped: code=%d ce=%q", fontRec.Code, fontRec.Header().Get("Content-Encoding"))
+	}
+
+	// 6. Unhashed bootstrap script uses strict no-cache, no-store, must-revalidate.
+	bootReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3232/assets/colabone-bootstrap.js", nil)
+	bootReq.AddCookie(cookie)
+	bootRec := httptest.NewRecorder()
+	wc.Handler().ServeHTTP(bootRec, bootReq)
+	if bootRec.Code != http.StatusOK || bootRec.Header().Get("Cache-Control") != "no-cache, no-store, must-revalidate" {
+		t.Fatalf("bootstrap Cache-Control unexpected: code=%d cc=%q", bootRec.Code, bootRec.Header().Get("Cache-Control"))
+	}
+
+	// 7. Accept-Encoding: gzip;q=0 must bypass gzip cleanly.
+	q0Req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3232/assets/vendor-three-test.js", nil)
+	q0Req.AddCookie(cookie)
+	q0Req.Header.Set("Accept-Encoding", "gzip;q=0, identity")
+	q0Rec := httptest.NewRecorder()
+	wc.Handler().ServeHTTP(q0Rec, q0Req)
+	if q0Rec.Code != http.StatusOK || q0Rec.Header().Get("Content-Encoding") != "" || !bytes.Equal(q0Rec.Body.Bytes(), largeJS) {
+		t.Fatalf("gzip;q=0 must bypass gzip: code=%d ce=%q len=%d", q0Rec.Code, q0Rec.Header().Get("Content-Encoding"), q0Rec.Body.Len())
+	}
+
+	// 8. Missing hashed asset returns 404 with Cache-Control: no-store so proxies never cache stale 404s.
+	missingReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3232/assets/ColabOnePose3DModal-OLDHASH.js", nil)
+	missingReq.AddCookie(cookie)
+	missingRec := httptest.NewRecorder()
+	wc.Handler().ServeHTTP(missingRec, missingReq)
+	if missingRec.Code != http.StatusNotFound || missingRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("missing asset 404 unexpected: code=%d cc=%q", missingRec.Code, missingRec.Header().Get("Cache-Control"))
+	}
+
+	// 9. Concurrent gzipped static asset requests exercise sync.Pool safely under -race.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3232/assets/vendor-three-test.js", nil)
+			req.AddCookie(cookie)
+			req.Header.Set("Accept-Encoding", "gzip")
+			rec := httptest.NewRecorder()
+			wc.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "gzip" {
+				errCh <- fmt.Errorf("concurrent gzip bad headers: code=%d ce=%q", rec.Code, rec.Header().Get("Content-Encoding"))
+				return
+			}
+			r, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+			if err != nil {
+				errCh <- err
+				return
+			}
+			out, err := io.ReadAll(r)
+			_ = r.Close()
+			if err != nil || !bytes.Equal(out, largeJS) {
+				errCh <- fmt.Errorf("concurrent gzip body mismatch: err=%v len=%d", err, len(out))
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// 10. appendVaryHeader preserves prior Vary tokens without duplicating Accept-Encoding.
+	hdr := make(http.Header)
+	hdr.Set("Vary", "Origin")
+	appendVaryHeader(hdr, "Accept-Encoding")
+	appendVaryHeader(hdr, "accept-encoding")
+	if got := hdr.Get("Vary"); got != "Origin, Accept-Encoding" {
+		t.Fatalf("appendVaryHeader unexpected: got %q", got)
 	}
 }
 
