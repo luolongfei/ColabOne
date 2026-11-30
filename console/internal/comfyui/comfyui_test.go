@@ -614,6 +614,7 @@ func TestComfyCatalogFileAndValidation(t *testing.T) {
 			basicCount := 0
 			advancedCount := 0
 			hasPoseShots := false
+			hasModelAudience := false
 			poseRefCount := 0
 			pose3dCount := 0
 			for _, f := range tpl.Fields {
@@ -625,6 +626,9 @@ func TestComfyCatalogFileAndValidation(t *testing.T) {
 				if f.Key == "pipeline.pose_shots" {
 					hasPoseShots = true
 				}
+				if f.Key == "pipeline.model_audience" {
+					hasModelAudience = true
+				}
 				if strings.HasPrefix(f.Key, "pipeline.pose_ref_") {
 					poseRefCount++
 				}
@@ -632,8 +636,8 @@ func TestComfyCatalogFileAndValidation(t *testing.T) {
 					pose3dCount++
 				}
 			}
-			if basicCount != 36 || advancedCount < 15 || !hasPoseShots || poseRefCount != 6 || pose3dCount != 12 {
-				t.Fatalf("fashion-tryon-h3 field groups basic=%d advanced=%d hasPoseShots=%v poseRefCount=%d pose3dCount=%d, want 36 basic (6 model + roles + 6 garment + roles + pose_shots + 6 pose_refs + 12 pose_3d + 3 selects), >=15 advanced, pose_shots, 6 pose_ref slots, and 12 pose_3d slots", basicCount, advancedCount, hasPoseShots, poseRefCount, pose3dCount)
+			if basicCount != 37 || advancedCount < 15 || !hasPoseShots || !hasModelAudience || poseRefCount != 6 || pose3dCount != 12 {
+				t.Fatalf("fashion-tryon-h3 field groups basic=%d advanced=%d hasPoseShots=%v hasModelAudience=%v poseRefCount=%d pose3dCount=%d, want 37 basic (6 model + roles + 6 garment + roles + pose_shots + 6 pose_refs + 12 pose_3d + 4 selects), >=15 advanced, pose_shots, model_audience, 6 pose_ref slots, and 12 pose_3d slots", basicCount, advancedCount, hasPoseShots, hasModelAudience, poseRefCount, pose3dCount)
 			}
 		}
 	}

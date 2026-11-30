@@ -5,6 +5,8 @@ import { ColabOnePose3DRig, type ColabOnePose3DLimbId } from "./colabOnePose3DRi
 import {
   clampNum,
   cloneColabOnePose3DState,
+  describeColabOnePose3DState,
+  inferColabOnePose3DView,
   roundRad,
   unwrapAndClampColabOneJointRotation,
   type ColabOnePose3DCameraState,
@@ -12,6 +14,7 @@ import {
   type ColabOnePose3DIKHandleId,
   type ColabOnePose3DJointId,
   type ColabOnePose3DState,
+  type ColabOnePose3DView,
 } from "./colabOnePose3DTypes";
 
 export type ColabOnePose3DControlMode = "ik" | "fk";
@@ -1333,5 +1336,83 @@ export class ColabOnePose3DEngine {
       this.renderer.domElement.remove();
       this.renderer = null;
     }
+  }
+}
+
+export interface ColabOnePose3DBatchRenderItem {
+  id: string;
+  state: ColabOnePose3DState;
+}
+
+export interface ColabOnePose3DBatchRenderResult {
+  id: string;
+  blob: Blob;
+  poseData: ColabOnePose3DState;
+  poseSummary: string;
+  inferredView: ColabOnePose3DView;
+}
+
+/**
+ * Headlessly render one or more converted 3D pose states into studio PNG blobs using a single
+ * temporary offscreen ColabOnePose3DEngine instance, disposing all WebGL resources immediately.
+ */
+export async function renderColabOnePose3DBatchSnapshots(
+  items: readonly ColabOnePose3DBatchRenderItem[],
+  exportWidth: number,
+  exportHeight: number,
+): Promise<ColabOnePose3DBatchRenderResult[]> {
+  if (!items.length) return [];
+  if (typeof document === "undefined" || !document.body) {
+    throw new Error("Offscreen 3D rendering requires a browser document");
+  }
+  const w = Math.max(256, Math.min(1600, Math.round(exportWidth)));
+  const h = Math.max(256, Math.min(1600, Math.round(exportHeight)));
+  const container = document.createElement("div");
+  container.style.position = "fixed";
+  container.style.left = "-10000px";
+  container.style.top = "-10000px";
+  container.style.width = `${w}px`;
+  container.style.height = `${h}px`;
+  container.style.pointerEvents = "none";
+  container.style.visibility = "hidden";
+  container.style.overflow = "hidden";
+  document.body.appendChild(container);
+
+  let engine: ColabOnePose3DEngine | null = null;
+  const results: ColabOnePose3DBatchRenderResult[] = [];
+  const targetAspect = w / h;
+  try {
+    engine = new ColabOnePose3DEngine(
+      container,
+      items[0]!.state,
+      {
+        onStateChange: () => {},
+        onSelectJoint: () => {},
+      },
+      { darkTheme: false },
+    );
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i]!;
+      if (i > 0) {
+        engine.setState(item.state, {
+          syncCamera: true,
+          animateCamera: false,
+          clearPoles: true,
+        });
+      }
+      const snapState = engine.prepareForSnapshot();
+      const blob = await engine.captureSnapshotBlob(w, h);
+      results.push({
+        id: item.id,
+        blob,
+        poseData: snapState,
+        poseSummary: describeColabOnePose3DState(snapState, targetAspect),
+        inferredView: inferColabOnePose3DView(snapState),
+      });
+    }
+    return results;
+  } finally {
+    engine?.dispose();
+    container.remove();
   }
 }

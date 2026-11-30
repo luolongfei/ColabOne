@@ -3664,12 +3664,12 @@
           "min_value": null,
           "max_value": null,
           "step": null,
-          "description": "成片后自动检测手部与脸部的年龄比例；仅在检测到童模大掌或手型失真时复用 MiniMax-H3 局部精修并无痕回贴，不合格则自动回滚。",
+          "description": "自动识别模特参考图年龄与手脸基准：童模露手镜头默认执行手部比例擦除重绘与幼童奶肌细腻精修，成人模特在手型比例异常时触发精修，不合格自动回滚。",
           "group": "advanced",
           "required": false,
           "visible_when": null,
           "option_labels": {
-            "auto": "自动检测异常才局部精修（默认推荐）",
+            "auto": "智能守护：童模全镜精细修手 + 成人异常精修（默认推荐）",
             "always": "每张成片都强制执行手部局部精修",
             "off": "关闭手部质检与局部精修（更快）"
           }

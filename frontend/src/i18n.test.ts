@@ -5042,4 +5042,58 @@ describe("Guest output share locale isolation and cold-load bootstrap", () => {
       ),
     ).toContain("生成");
   });
+
+  it("translates pediatric auto-age detection and hand-guard progress notes cleanly across all 6 locales", () => {
+    const cjkLeakRe = /[\u3400-\u9FFF\uF900-\uFAFF\u3000-\u303F\uFF01-\uFF5E]/;
+    const samples = [
+      "已从模特参考图自动识别为「小童（3-6 岁）」 · 基准手脸比 0.68，已自动启用童模手部比例与奶肌肤质保护",
+      "已按「婴幼儿（1-3 岁）」模式校准模特参考图基准手脸比 0.66",
+      "童模手部奶肌与细节精修（正面标准站姿（主图） · 档位 kids_young · 手部 1/2 · 手脸比 0.68，指掌比 0.78，面积比 0.24）",
+      "手部比例质检触发擦除重绘精修（半身工艺细节特写 · 档位 kids_young · 手部 1/2 · 手脸比 1.24，指掌比 1.15，面积比 0.60）",
+      "手部比例尚未完全收敛，执行第 2/2 轮深度精修（半身工艺细节特写 · 手部 1/2）",
+      "童模手部奶肌精修完成并已通过无回退校验（正面标准站姿（主图） · 手部 1）",
+      "手部比例精修已验收（半身工艺细节特写 · 手部 1 · 异常分由 0.42 降至 0.00）",
+      "正面标准站姿（主图） · 手部奶肌精修 1/2",
+      "半身工艺细节特写 · 手部比例精修 1/2（第 2 轮）",
+    ];
+
+    for (const loc of ALL_LOCALES) {
+      setColabOneLocale(loc, { persist: false, syncNative: false });
+      for (const sample of samples) {
+        const out = translateColabOneBackendText(sample, loc);
+        expect(tb(sample), `tb parity for ${loc}: ${sample}`).toBe(out);
+        if (loc === "zh-CN") {
+          expect(out).toBe(sample);
+          continue;
+        }
+        if (loc === "en-US" || loc === "ja-JP" || loc === "ko-KR") {
+          expect(out, `${loc} must translate "${sample}"`).not.toBe(sample);
+        }
+        if (loc === "en-US" || loc === "ko-KR") {
+          expect(
+            cjkLeakRe.test(out),
+            `CJK/fullwidth leak in ${loc}: "${sample}" => "${out}"`,
+          ).toBe(false);
+        }
+      }
+    }
+    expect(
+      translateColabOneBackendText(
+        "手部比例质检触发擦除重绘精修（半身工艺细节特写 · 档位 kids_young · 手部 1/2 · 手脸比 1.24，指掌比 1.15，面积比 0.60）",
+        "en-US",
+      ),
+    ).toContain("hand/face 1.24, finger/palm 1.15, area 0.60");
+    expect(
+      translateColabOneBackendText(
+        "童模手部奶肌精修完成并已通过无回退校验（正面标准站姿（主图） · 手部 1）",
+        "zh-TW",
+      ),
+    ).toContain("驗證");
+    expect(
+      translateColabOneBackendText(
+        "童模手部奶肌精修完成并已通过无回退校验（正面标准站姿（主图） · 手部 1）",
+        "zh-HK",
+      ),
+    ).toContain("校驗");
+  });
 });

@@ -3505,6 +3505,226 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
+    re: /^已从模特参考图自动识别为「(.+?)」(?: · 基准手脸比 ([0-9.]+))?，已自动启用童模手部比例与奶肌肤质保护$/,
+    format: (m, loc) => {
+      const aud = translateInner(m[1]!, loc);
+      const h2f = m[2];
+      switch (loc) {
+        case "en-US":
+          return h2f
+            ? `Auto-detected child model "${aud}" (baseline hand/face ${h2f}); pediatric hand proportion and soft-skin protection enabled`
+            : `Auto-detected child model "${aud}"; pediatric hand proportion and soft-skin protection enabled`;
+        case "zh-TW":
+        case "zh-HK":
+          return h2f
+            ? `已從模特兒參考圖自動識別為「${aud}」 · 基準手臉比 ${h2f}，已自動啟用童模手部比例與奶肌膚質保護`
+            : `已從模特兒參考圖自動識別為「${aud}」，已自動啟用童模手部比例與奶肌膚質保護`;
+        case "ja-JP":
+          return h2f
+            ? `モデル参照写真から「${aud}」（基準手顔比 ${h2f}）を自動検出し、キッズ向け手比率・柔肌保護を有効化しました`
+            : `モデル参照写真から「${aud}」を自動検出し、キッズ向け手比率・柔肌保護を有効化しました`;
+        case "ko-KR":
+          return h2f
+            ? `모델 참조 사진에서 "${aud}"(기준 손/얼굴 비율 ${h2f})을 자동 인식하여 아동 손 비율·피부 보호를 활성화했습니다`
+            : `모델 참조 사진에서 "${aud}"을 자동 인식하여 아동 손 비율·피부 보호를 활성화했습니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^已按「(.+?)」模式校准模特参考图基准手脸比 ([0-9.]+)$/,
+    format: (m, loc) => {
+      const aud = translateInner(m[1]!, loc);
+      const h2f = m[2]!;
+      switch (loc) {
+        case "en-US":
+          return `Calibrated baseline hand/face ratio ${h2f} from model photo under "${aud}" mode`;
+        case "zh-TW":
+        case "zh-HK":
+          return `已按「${aud}」模式校準模特兒參考圖基準手臉比 ${h2f}`;
+        case "ja-JP":
+          return `「${aud}」モードでモデル参照写真の基準手顔比 ${h2f} を校正しました`;
+        case "ko-KR":
+          return `"${aud}" 모드로 모델 참조 사진의 기준 손/얼굴 비율 ${h2f}을 보정했습니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^(童模手部奶肌与细节精修|手部比例质检触发擦除重绘精修)（(.+?) · 档位 ([a-z_]+) · 手部 (\d+)\/(\d+)(?: · (.+))?）$/,
+    format: (m, loc) => {
+      const isPolish = m[1] === "童模手部奶肌与细节精修";
+      const label = translateInner(m[2]!, loc);
+      const aud = m[3]!;
+      const cur = m[4]!;
+      const total = m[5]!;
+      const rawMetrics = m[6] || "";
+      const formatMetrics = (targetLoc: ColabOneLocale): string => {
+        if (!rawMetrics) return "";
+        if (targetLoc === "en-US") {
+          return rawMetrics
+            .replace(/手脸比 /g, "hand/face ")
+            .replace(/指掌比 /g, "finger/palm ")
+            .replace(/面积比 /g, "area ")
+            .replace(/，/g, ", ");
+        }
+        if (targetLoc === "zh-TW" || targetLoc === "zh-HK") {
+          return rawMetrics
+            .replace(/手脸比 /g, "手臉比 ")
+            .replace(/面积比 /g, "面積比 ");
+        }
+        if (targetLoc === "ja-JP") {
+          return rawMetrics
+            .replace(/手脸比 /g, "手顔比 ")
+            .replace(/指掌比 /g, "指掌比 ")
+            .replace(/面积比 /g, "面積比 ")
+            .replace(/，/g, "・");
+        }
+        if (targetLoc === "ko-KR") {
+          return rawMetrics
+            .replace(/手脸比 /g, "손/얼굴 ")
+            .replace(/指掌比 /g, "손가락/손바닥 ")
+            .replace(/面积比 /g, "면적 ")
+            .replace(/，/g, ", ");
+        }
+        return rawMetrics;
+      };
+      const metrics = formatMetrics(loc);
+      switch (loc) {
+        case "en-US":
+          return isPolish
+            ? `Pediatric soft-skin hand polish (${label} - tier ${aud} - hand ${cur}/${total}${metrics ? ` - ${metrics}` : ""})`
+            : `Hand proportion QC triggered erasure-guided hand rebuild (${label} - tier ${aud} - hand ${cur}/${total}${metrics ? ` - ${metrics}` : ""})`;
+        case "zh-TW":
+        case "zh-HK":
+          return isPolish
+            ? `童模手部奶肌與細節精修（${label} · 檔位 ${aud} · 手部 ${cur}/${total}${metrics ? ` · ${metrics}` : ""}）`
+            : `手部比例質檢觸發擦除重繪精修（${label} · 檔位 ${aud} · 手部 ${cur}/${total}${metrics ? ` · ${metrics}` : ""}）`;
+        case "ja-JP":
+          return isPolish
+            ? `キッズ手部柔肌ディテール補正（${label}・${aud}・手 ${cur}/${total}${metrics ? `・${metrics}` : ""}）`
+            : `手の比率チェックにより消去再描画補正を実行中（${label}・${aud}・手 ${cur}/${total}${metrics ? `・${metrics}` : ""}）`;
+        case "ko-KR":
+          return isPolish
+            ? `아동 손 부드러운 피부 디테일 보정 (${label} · ${aud} · 손 ${cur}/${total}${metrics ? ` · ${metrics}` : ""})`
+            : `손 비율 검수로 지우기 기반 손 재구성 보정 실행 중 (${label} · ${aud} · 손 ${cur}/${total}${metrics ? ` · ${metrics}` : ""})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^手部比例尚未完全收敛，执行第 (\d+)\/(\d+) 轮深度精修（(.+?) · 手部 (\d+)\/(\d+)）$/,
+    format: (m, loc) => {
+      const att = m[1]!;
+      const maxAtt = m[2]!;
+      const label = translateInner(m[3]!, loc);
+      const cur = m[4]!;
+      const total = m[5]!;
+      switch (loc) {
+        case "en-US":
+          return `Hand proportions not yet converged; running pass ${att}/${maxAtt} (${label} - hand ${cur}/${total})`;
+        case "zh-TW":
+        case "zh-HK":
+          return `手部比例尚未完全收斂，執行第 ${att}/${maxAtt} 輪深度精修（${label} · 手部 ${cur}/${total}）`;
+        case "ja-JP":
+          return `手の比率が未収束のため第 ${att}/${maxAtt} ラウンド補正を実行中（${label}・手 ${cur}/${total}）`;
+        case "ko-KR":
+          return `손 비율이 완전히 수렴하지 않아 ${att}/${maxAtt}차 심층 보정을 실행 중 (${label} · 손 ${cur}/${total})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^童模手部奶肌精修完成并已通过无回退校验（(.+?) · 手部 (\d+)）$/,
+    format: (m, loc) => {
+      const label = translateInner(m[1]!, loc);
+      const idx = m[2]!;
+      switch (loc) {
+        case "en-US":
+          return `Pediatric soft-skin hand polish accepted with proportion check passed (${label} - hand ${idx})`;
+        case "zh-TW":
+          return `童模手部奶肌精修完成並已通過無回退驗證（${label} · 手部 ${idx}）`;
+        case "zh-HK":
+          return `童模手部奶肌精修完成並已通過無回退校驗（${label} · 手部 ${idx}）`;
+        case "ja-JP":
+          return `キッズ手部柔肌補正が完了し比率チェックに合格しました（${label}・手 ${idx}）`;
+        case "ko-KR":
+          return `아동 손 피부 보정이 완료되어 비율 검증을 통과했습니다 (${label} · 손 ${idx})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^手部比例精修已验收（(.+?) · 手部 (\d+) · 异常分由 ([0-9.]+) 降至 ([0-9.]+)）$/,
+    format: (m, loc) => {
+      const label = translateInner(m[1]!, loc);
+      const idx = m[2]!;
+      const before = m[3]!;
+      const after = m[4]!;
+      switch (loc) {
+        case "en-US":
+          return `Hand proportion refinement accepted (${label} - hand ${idx}: severity ${before} down to ${after})`;
+        case "zh-TW":
+        case "zh-HK":
+          return `手部比例精修已驗收（${label} · 手部 ${idx} · 異常分由 ${before} 降至 ${after}）`;
+        case "ja-JP":
+          return `手の比率補正を採用しました（${label}・手 ${idx}・異常スコア ${before} から ${after}）`;
+        case "ko-KR":
+          return `손 비율 보정이 승인되었습니다 (${label} · 손 ${idx} · 이상 점수 ${before}에서 ${after}로 감소)`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^(.+?) · 手部奶肌精修 (\d+)\/(\d+)$/,
+    format: (m, loc) => {
+      const label = translateInner(m[1]!, loc);
+      const cur = m[2]!;
+      const total = m[3]!;
+      switch (loc) {
+        case "en-US":
+          return `${label} - Soft-Skin Hand Polish ${cur}/${total}`;
+        case "zh-TW":
+        case "zh-HK":
+          return `${label} · 手部奶肌精修 ${cur}/${total}`;
+        case "ja-JP":
+          return `${label}・手部柔肌補正 ${cur}/${total}`;
+        case "ko-KR":
+          return `${label} · 손 피부 보정 ${cur}/${total}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^(.+?) · 手部比例精修 (\d+)\/(\d+)（第 (\d+) 轮）$/,
+    format: (m, loc) => {
+      const label = translateInner(m[1]!, loc);
+      const cur = m[2]!;
+      const total = m[3]!;
+      const att = m[4]!;
+      switch (loc) {
+        case "en-US":
+          return `${label} - Hand Proportion Refine ${cur}/${total} (Pass ${att})`;
+        case "zh-TW":
+        case "zh-HK":
+          return `${label} · 手部比例精修 ${cur}/${total}（第 ${att} 輪）`;
+        case "ja-JP":
+          return `${label}・手の比率補正 ${cur}/${total}（第 ${att} ラウンド）`;
+        case "ko-KR":
+          return `${label} · 손 비율 보정 ${cur}/${total} (${att}차)`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
     re: /^手部比例质检触发局部精修（(.+?) · 手部 (\d+)\/(\d+)）$/,
     format: (m, loc) => {
       const label = translateInner(m[1]!, loc);

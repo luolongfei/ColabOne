@@ -39,7 +39,11 @@ import ColabOneFashionPoseStudio, {
   type ColabOneFashionPoseRefItem,
 } from "./ColabOneFashionPoseStudio.vue";
 import type { ColabOnePose3DConfirmPayload } from "./ColabOnePose3DModal.vue";
+import { convertColabOnePose3DStateBodyType } from "./colabOnePose3DPresets";
 import {
+  isColabOnePediatricAudience,
+  isColabOnePediatricPose3DBodyType,
+  resolveColabOnePose3DAspect,
   resolveColabOnePose3DBodyTypeForAudience,
   type ColabOnePose3DBodyType,
 } from "./colabOnePose3DTypes";
@@ -217,6 +221,7 @@ import {
   remapColabOnePresetPromptFieldsForLocale,
   resolveColabOneAudioSource,
   resolveColabOneDigitalHumanGpuContext,
+  resolveColabOneDraftAudienceFromModelLibrary,
   resolveColabOneFallbackVoicePreset,
   resolveColabOneFashionPoseShotsFromValues,
   resolveColabOneFashionPreflight,
@@ -242,6 +247,7 @@ import {
 } from "./colabOneToast";
 import type {
   ColabOneComfyTtsPreviewRequest,
+  ColabOneFashionModelRecord,
   ColabOneSnapshot,
   ColabOneTtsPreviewResult,
   ColabOneVoicePreviewMeta,
@@ -1304,6 +1310,42 @@ const explicitRecommendedPose3dBodyType = computed<ColabOnePose3DBodyType | null
     : null,
 );
 
+const pose3dBatchConverting = ref(false);
+const pediatricPose3dGuardModalOpen = ref(false);
+let releasePediatricGuardBack: (() => void) | null = null;
+
+watch(pediatricPose3dGuardModalOpen, (isOpen) => {
+  releasePediatricGuardBack?.();
+  releasePediatricGuardBack = null;
+  if (!isOpen) return;
+  releasePediatricGuardBack = registerColabOneOverlayBack(() => {
+    if (pose3dBatchConverting.value) {
+      return false;
+    }
+    pediatricPose3dGuardModalOpen.value = false;
+  });
+});
+
+const mismatchedAdultPose3dShots = computed(() => {
+  if (
+    !isFashionTryOnWorkflow.value ||
+    !isColabOnePediatricAudience(fashionModelAudience.value)
+  ) {
+    return [];
+  }
+  return fashionPoseShots.value.filter(
+    (shot): shot is Extract<ColabOneFashionPoseShot, { kind: "pose3d" }> =>
+      shot.kind === "pose3d" &&
+      !isColabOnePediatricPose3DBodyType(
+        shot.pose_data?.bodyType || shot.body_type || "female",
+      ),
+  );
+});
+
+const batchConvertibleAdultPose3dCount = computed(
+  () => mismatchedAdultPose3dShots.value.filter((shot) => Boolean(shot.pose_data)).length,
+);
+
 function isFashionPoseNoteOnlyUpdate(
   prevShots: readonly ColabOneFashionPoseShot[],
   nextShots: readonly ColabOneFashionPoseShot[],
@@ -1400,10 +1442,13 @@ function handleFashionUpdatePoseShots(nextShots: ColabOneFashionPoseShot[]) {
   scheduleDraftSave(!noteOnlyEdit);
 }
 
-async function handleFashionSavePose3d(payload: ColabOnePose3DConfirmPayload) {
+async function handleFashionSavePose3d(
+  payload: ColabOnePose3DConfirmPayload,
+  options?: { silentToast?: boolean },
+): Promise<boolean> {
   const wf = selectedWorkflow.value;
   if (!wf || !isFashionTryOnWorkflow.value || submittingRun.value) {
-    return;
+    return false;
   }
   const loadGen = draftLoadGen;
   const targetWfId = wf.id;
@@ -1462,14 +1507,14 @@ async function handleFashionSavePose3d(payload: ColabOnePose3DConfirmPayload) {
   };
 
   pose3dSavingCount.value += 1;
-  const runSave = async () => {
+  const runSave = async (): Promise<boolean> => {
     if (
       disposed ||
       loadGen !== draftLoadGen ||
       selectedWorkflowId.value !== targetWfId ||
       submittingRun.value
     ) {
-      return;
+      return false;
     }
     const currentShots = resolveColabOneFashionPoseShotsFromValues(
       fieldValues.value,
@@ -1485,7 +1530,7 @@ async function handleFashionSavePose3d(payload: ColabOnePose3DConfirmPayload) {
         }),
         "info",
       );
-      return;
+      return false;
     }
 
     // Always prefer a fresh free pose_3d slot first so the previous pose remains
@@ -1521,14 +1566,14 @@ async function handleFashionSavePose3d(payload: ColabOnePose3DConfirmPayload) {
         t("comfy.fashionMaxFullToast", { max: COLABONE_FASHION_MAX_POSE_3D }),
         "info",
       );
-      return;
+      return false;
     }
 
     const slotField = wf.fields.find((f) => f.key === targetSlot);
-    if (!slotField) return;
+    if (!slotField) return false;
     if (!payload.blob || payload.blob.size <= 0) {
       reportError(t("comfy.errEmptyFile"));
-      return;
+      return false;
     }
 
     const file = new File([payload.blob], payload.filename || "pose3d.png", {
@@ -1550,7 +1595,7 @@ async function handleFashionSavePose3d(payload: ColabOnePose3DConfirmPayload) {
         loadGen !== draftLoadGen ||
         selectedWorkflowId.value !== targetWfId
       ) {
-        return;
+        return false;
       }
       releaseReservedPose3dSlot(targetSlot, token);
       if (!res.ok) {
@@ -1569,11 +1614,11 @@ async function handleFashionSavePose3d(payload: ColabOnePose3DConfirmPayload) {
             clearMediaField(slotField);
           }
         }
-        return;
+        return false;
       }
 
       if (!settledPose3dSlotKeys().includes(targetSlot)) {
-        return;
+        return false;
       }
 
       const liveShots = [
@@ -1612,21 +1657,24 @@ async function handleFashionSavePose3d(payload: ColabOnePose3DConfirmPayload) {
         if (!reusedInPlace) {
           clearMediaField(slotField);
         }
-        return;
+        return false;
       }
 
       handleFashionUpdatePoseShots(liveShots);
       pose3dSavedSeq.value += 1;
-      if (res.uploaded) {
-        emit("notify", t("comfy.pose3dSavedToast"), "success");
-      } else if (res.staged) {
-        emit("notify", t("comfy.pose3dStagedToast"), "info");
+      if (!options?.silentToast) {
+        if (res.uploaded) {
+          emit("notify", t("comfy.pose3dSavedToast"), "success");
+        } else if (res.staged) {
+          emit("notify", t("comfy.pose3dStagedToast"), "info");
+        }
       }
       if (res.error) {
         reportError(res.error);
       } else {
         emit("clearError");
       }
+      return true;
     } finally {
       releaseReservedPose3dSlot(targetSlot, token);
     }
@@ -1640,6 +1688,164 @@ async function handleFashionSavePose3d(payload: ColabOnePose3DConfirmPayload) {
     () => undefined,
   );
   return chained;
+}
+
+async function handleFashionBatchConvertPose3d(
+  targetBodyType?: ColabOnePose3DBodyType,
+): Promise<{ converted: number; skippedNoPoseData: number; failed: number }> {
+  const wf = selectedWorkflow.value;
+  if (
+    !wf ||
+    !isFashionTryOnWorkflow.value ||
+    submittingRun.value ||
+    pose3dSaving.value ||
+    pose3dBatchConverting.value
+  ) {
+    return { converted: 0, skippedNoPoseData: 0, failed: 0 };
+  }
+  const destBodyType = targetBodyType || preferredPose3dBodyType.value;
+  const loadGen = draftLoadGen;
+  const targetWfId = wf.id;
+  const snapshotShots = fashionPoseShots.value;
+  const candidates: Array<{
+    idx: number;
+    shot: Extract<ColabOneFashionPoseShot, { kind: "pose3d" }>;
+    signature: string;
+  }> = [];
+  let skippedNoPoseData = 0;
+
+  for (let i = 0; i < snapshotShots.length; i += 1) {
+    const shot = snapshotShots[i];
+    if (!shot || shot.kind !== "pose3d") continue;
+    const bt = shot.pose_data?.bodyType || shot.body_type || "female";
+    if (isColabOnePediatricPose3DBodyType(bt)) continue;
+    if (!shot.pose_data) {
+      skippedNoPoseData += 1;
+      continue;
+    }
+    if (isFashionSlotUploading(shot.slot_key)) continue;
+    candidates.push({ idx: i, shot, signature: JSON.stringify(shot) });
+  }
+
+  if (candidates.length === 0) {
+    return { converted: 0, skippedNoPoseData, failed: 0 };
+  }
+
+  pose3dBatchConverting.value = true;
+  let converted = 0;
+  let failed = 0;
+  try {
+    const aspect = resolveColabOnePose3DAspect(
+      String(fieldValues.value["pipeline.aspect_preset"] || "3x4_2k"),
+    );
+    const renderItems = candidates.map((entry, idx) => ({
+      id: String(idx),
+      state: convertColabOnePose3DStateBodyType(entry.shot.pose_data!, destBodyType),
+    }));
+    const { renderColabOnePose3DBatchSnapshots } = await import(
+      "./colabOnePose3DEngine"
+    );
+    const rendered = await renderColabOnePose3DBatchSnapshots(
+      renderItems,
+      aspect.exportWidth,
+      aspect.exportHeight,
+    );
+    if (
+      disposed ||
+      loadGen !== draftLoadGen ||
+      selectedWorkflowId.value !== targetWfId
+    ) {
+      return { converted: 0, skippedNoPoseData, failed: 0 };
+    }
+    const renderedById = new Map(rendered.map((item) => [item.id, item]));
+    const nowStamp = Date.now();
+    for (let i = 0; i < candidates.length; i += 1) {
+      const entry = candidates[i]!;
+      const res = renderedById.get(String(i));
+      if (!res || !res.blob || res.blob.size <= 0) {
+        failed += 1;
+        continue;
+      }
+      const nextView =
+        entry.shot.view && entry.shot.view !== "auto"
+          ? entry.shot.view
+          : res.inferredView;
+      const saved = await handleFashionSavePose3d(
+        {
+          blob: res.blob,
+          filename: `colabone_pose3d_${nowStamp}_${i + 1}.png`,
+          poseData: res.poseData,
+          poseSummary: res.poseSummary,
+          view: nextView,
+          note: entry.shot.note || "",
+          label: entry.shot.label || "",
+          editingIndex: entry.idx,
+          editingTargetSignature: entry.signature,
+          editingTargetSlotKey: entry.shot.slot_key,
+        },
+        { silentToast: true },
+      );
+      if (saved) {
+        converted += 1;
+      } else {
+        failed += 1;
+      }
+    }
+    if (converted > 0) {
+      const targetLabel = t(`comfy.pose3dBody_${destBodyType}`);
+      if (skippedNoPoseData > 0) {
+        emit(
+          "notify",
+          t("comfy.pose3dBatchConvertPartialToast", {
+            converted: String(converted),
+            skipped: String(skippedNoPoseData),
+          }),
+          "info",
+        );
+      } else {
+        emit(
+          "notify",
+          t("comfy.pose3dBatchConvertedToast", {
+            count: String(converted),
+            target: targetLabel,
+          }),
+          "success",
+        );
+      }
+    }
+    return { converted, skippedNoPoseData, failed };
+  } catch (err: unknown) {
+    if (!disposed) {
+      reportError(err);
+    }
+    return { converted, skippedNoPoseData, failed: failed + 1 };
+  } finally {
+    pose3dBatchConverting.value = false;
+  }
+}
+
+async function handlePediatricGuardConvertAndRun() {
+  if (pose3dBatchConverting.value || submittingRun.value) return;
+  const startLoadGen = draftLoadGen;
+  const startWfId = selectedWorkflowId.value;
+  const res = await handleFashionBatchConvertPose3d(preferredPose3dBodyType.value);
+  pediatricPose3dGuardModalOpen.value = false;
+  if (
+    disposed ||
+    startLoadGen !== draftLoadGen ||
+    selectedWorkflowId.value !== startWfId ||
+    res.failed > 0 ||
+    mismatchedAdultPose3dShots.value.length > 0
+  ) {
+    return;
+  }
+  await executeWorkflowRun(true);
+}
+
+async function handlePediatricGuardContinueAnyway() {
+  if (pose3dBatchConverting.value || submittingRun.value) return;
+  pediatricPose3dGuardModalOpen.value = false;
+  await executeWorkflowRun(true);
 }
 
 async function handleFashionAddPoseRefFiles(
@@ -3860,9 +4066,11 @@ const willEnqueueOnSubmit = computed(
     workflowQueueView.value.willEnqueueOnSubmit,
 );
 const canSubmitWorkflowRun = computed(() =>
-  isFashionExternalApiMode.value
-    ? !submittingRun.value && !hasUploadingField.value
-    : workflowQueueView.value.canSubmit,
+  pose3dBatchConverting.value
+    ? false
+    : isFashionExternalApiMode.value
+      ? !submittingRun.value && !hasUploadingField.value
+      : workflowQueueView.value.canSubmit,
 );
 const guestFirstQueuedAheadCount = computed(() => {
   const first = queuedWorkflowTasks.value[0];
@@ -6224,6 +6432,7 @@ async function restoreWorkflowDraft(
 
   draftRestoring = true;
   try {
+    pediatricPose3dGuardModalOpen.value = false;
     fieldValues.value = mergedFields;
     draftMediaMeta.value = validMedia;
     draftMediaSourceIds.value = nextDraftMediaSourceIds;
@@ -6249,6 +6458,85 @@ async function restoreWorkflowDraft(
 
   for (const fieldKey of mediaKeys) {
     void hydrateDraftMediaField(wf, fieldKey, loadGen);
+  }
+
+  if (wf.pipeline?.kind === "fashion_tryon") {
+    void syncRestoredFashionModelAudienceFromLibrary(wf, validMedia, loadGen);
+  }
+}
+
+async function syncRestoredFashionModelAudienceFromLibrary(
+  wf: WorkflowTemplate,
+  validMedia: Record<string, ColabOneWorkflowDraftMediaMeta>,
+  loadGen: number,
+): Promise<void> {
+  if (isShareMode.value) return;
+  const audienceField = wf.fields.find(
+    (candidate) => candidate.key === "pipeline.model_audience",
+  );
+  if (!audienceField) return;
+  const currentAudience = String(
+    fieldValues.value["pipeline.model_audience"] ?? "auto",
+  ).trim();
+  if (currentAudience && currentAudience !== "auto") {
+    return;
+  }
+  const modelHashes = new Set<string>();
+  for (const slotKey of getColabOneFashionSlotKeys("model")) {
+    const sha = String(validMedia[slotKey]?.sha256 || "")
+      .trim()
+      .toLowerCase();
+    if (sha) modelHashes.add(sha);
+  }
+  if (modelHashes.size === 0) return;
+  try {
+    const res = await colabOneCommand<{
+      models?: ColabOneFashionModelRecord[];
+    }>("fashion.models.list");
+    if (
+      disposed ||
+      loadGen !== draftLoadGen ||
+      selectedWorkflowId.value !== wf.id
+    ) {
+      return;
+    }
+    const liveAudience = String(
+      fieldValues.value["pipeline.model_audience"] ?? "auto",
+    ).trim();
+    if (liveAudience && liveAudience !== "auto") {
+      return;
+    }
+    // Always re-read live draftMediaMeta (ignoring any slot currently being replaced/cleared)
+    // so an async response can never stamp an older model's audience onto a newly uploaded photo.
+    const liveModelMedia: Record<string, { sha256?: string }> = {};
+    for (const slotKey of getColabOneFashionSlotKeys("model")) {
+      if (pendingUploads.value[slotKey]) {
+        return;
+      }
+      if (!String(fieldValues.value[slotKey] || "").trim()) {
+        continue;
+      }
+      const meta = draftMediaMeta.value[slotKey];
+      if (meta?.sha256) {
+        liveModelMedia[slotKey] = meta;
+      }
+    }
+    const models = Array.isArray(res?.models) ? res.models : [];
+    const matchedAudience = resolveColabOneDraftAudienceFromModelLibrary(
+      liveAudience,
+      liveModelMedia,
+      models,
+      audienceField.options,
+    );
+    if (matchedAudience) {
+      fieldValues.value = {
+        ...fieldValues.value,
+        "pipeline.model_audience": matchedAudience,
+      };
+      scheduleDraftSave(true);
+    }
+  } catch {
+    // Non-fatal: keep 'auto' and let backend anthropometric inference handle it.
   }
 }
 
@@ -7839,10 +8127,25 @@ async function cancelActiveTask() {
 }
 
 async function runWorkflow() {
+  await executeWorkflowRun(false);
+}
+
+async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
   if (!canSubmitWorkflowRun.value) {
     return;
   }
   if (isFashionExternalApiMode.value) {
+    const canShowExternalGuard =
+      !skipPediatricPose3dGuard &&
+      mismatchedAdultPose3dShots.value.length > 0 &&
+      selectedFashionApiConfigured.value &&
+      fashionModelPhotoItems.value.length > 0 &&
+      fashionGarmentPhotoItems.value.length > 0 &&
+      fashionPoseShots.value.length > 0;
+    if (canShowExternalGuard) {
+      pediatricPose3dGuardModalOpen.value = true;
+      return;
+    }
     await runFashionTryOnExternalAPI();
     return;
   }
@@ -7928,6 +8231,11 @@ async function runWorkflow() {
         targetEl.focus();
       }
     }
+    return;
+  }
+
+  if (!skipPediatricPose3dGuard && mismatchedAdultPose3dShots.value.length > 0) {
+    pediatricPose3dGuardModalOpen.value = true;
     return;
   }
 
@@ -11220,6 +11528,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   cleanupComfyDrawerMobileGestures();
+  releasePediatricGuardBack?.();
+  releasePediatricGuardBack = null;
   flushDraftSave(undefined, { silent: true });
   cancelDraftSaveTimer();
   draftStatusController.dispose();
@@ -13358,8 +13668,9 @@ defineExpose({
                   :recommended-body-type="explicitRecommendedPose3dBodyType"
                   :model-audience="fashionModelAudience"
                   :pose-3d-saving="pose3dSaving"
+                  :pose-3d-batch-converting="pose3dBatchConverting"
                   :pose-3d-saved-seq="pose3dSavedSeq"
-                  :disabled="submittingRun || applyingModelViews"
+                  :disabled="submittingRun || applyingModelViews || pose3dBatchConverting"
                   :active="paramDrawerOpen"
                   :reset-seq="fashionPoseResetSeq"
                   :ai-prompt-ready="aiPromptReady"
@@ -13368,6 +13679,7 @@ defineExpose({
                   @update:shots="handleFashionUpdatePoseShots"
                   @add-ref-files="handleFashionAddPoseRefFiles"
                   @save-pose3d="handleFashionSavePose3d"
+                  @batch-convert-pose3d="handleFashionBatchConvertPose3d"
                   @open-ai-provider="() => openAIProviderModal('openai')"
                 />
               </template>
@@ -15910,6 +16222,57 @@ defineExpose({
         </div>
       </template>
     </AModal>
+
+    <AModal
+      v-model:open="pediatricPose3dGuardModalOpen"
+      :title="t('comfy.pose3dPreRunGuardTitle')"
+      :mask-closable="!pose3dBatchConverting"
+      :closable="!pose3dBatchConverting"
+      :keyboard="!pose3dBatchConverting"
+      :width="480"
+      data-testid="comfy-pediatric-pose3d-guard-modal"
+    >
+      <p class="co-comfy-pose3d-guard-copy">
+        {{
+          t("comfy.pose3dPreRunGuardBody", {
+            count: String(mismatchedAdultPose3dShots.length),
+            target: t(`comfy.pose3dBody_${preferredPose3dBodyType}`),
+          })
+        }}
+      </p>
+      <template #footer>
+        <div class="co-comfy-import-modal-footer">
+          <AButton
+            :disabled="pose3dBatchConverting"
+            @click="pediatricPose3dGuardModalOpen = false"
+          >
+            {{ t("common.cancel") }}
+          </AButton>
+          <AButton
+            :disabled="pose3dBatchConverting"
+            data-testid="comfy-pediatric-pose3d-guard-continue"
+            @click="handlePediatricGuardContinueAnyway"
+          >
+            {{ t("comfy.pose3dPreRunGuardContinueBtn") }}
+          </AButton>
+          <AButton
+            v-if="batchConvertibleAdultPose3dCount > 0"
+            type="primary"
+            :loading="pose3dBatchConverting"
+            data-testid="comfy-pediatric-pose3d-guard-convert"
+            @click="handlePediatricGuardConvertAndRun"
+          >
+            {{
+              pose3dBatchConverting
+                ? t("comfy.pose3dBatchConvertingBtn")
+                : t("comfy.pose3dPreRunGuardConvertBtn", {
+                    target: t(`comfy.pose3dBody_${preferredPose3dBodyType}`),
+                  })
+            }}
+          </AButton>
+        </div>
+      </template>
+    </AModal>
   </div>
 </template>
 
@@ -17532,8 +17895,16 @@ defineExpose({
   border-radius: 12px;
 }
 
+.co-comfy-pose3d-guard-copy {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--co-ink-soft);
+}
+
 .co-comfy-import-modal-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 10px;

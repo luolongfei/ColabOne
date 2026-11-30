@@ -2819,3 +2819,49 @@ export function transferColabOneDigitalHumanFields(
 
   return next;
 }
+
+export interface ColabOneFashionModelAudienceCandidate {
+  audience?: string;
+  views?: ReadonlyArray<{ sha256?: string }>;
+}
+
+/**
+ * When a restored fashion try-on draft still carries default `model_audience === "auto"`,
+ * match its staged model-photo SHA-256 hashes against saved Model Library personas and
+ * return the persona's canonical non-auto audience (never overriding explicit user choices).
+ */
+export function resolveColabOneDraftAudienceFromModelLibrary(
+  currentAudience: string | undefined | null,
+  draftMediaByKey: Readonly<Record<string, { sha256?: string } | undefined>>,
+  models: readonly ColabOneFashionModelAudienceCandidate[],
+  allowedOptions?: readonly string[],
+): string | null {
+  const cur = String(currentAudience ?? "auto").trim();
+  if (cur && cur !== "auto") {
+    return null;
+  }
+  const modelHashes = new Set<string>();
+  for (const slotKey of getColabOneFashionSlotKeys("model")) {
+    const sha = String(draftMediaByKey[slotKey]?.sha256 || "")
+      .trim()
+      .toLowerCase();
+    if (sha) modelHashes.add(sha);
+  }
+  if (modelHashes.size === 0) {
+    return null;
+  }
+  for (const model of models) {
+    const candidateAudience = String(model?.audience || "").trim();
+    if (!candidateAudience || candidateAudience === "auto") continue;
+    if (allowedOptions?.length && !allowedOptions.includes(candidateAudience)) {
+      continue;
+    }
+    const matched = (model.views || []).some((view) =>
+      modelHashes.has(String(view?.sha256 || "").trim().toLowerCase()),
+    );
+    if (matched) {
+      return candidateAudience;
+    }
+  }
+  return null;
+}

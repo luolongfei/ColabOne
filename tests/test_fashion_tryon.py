@@ -2937,8 +2937,8 @@ def test_hand_proportion_guard_audit_stitch_face_lock_and_rollback(tmp_path):
     )
     assert track_two.calls == 2
     assert outcome_two.refined_count == 2
-    assert track_two.progress_ranges[0] == pytest.approx((0.80, 0.85))
-    assert track_two.progress_ranges[1] == pytest.approx((0.85, 0.90))
+    assert track_two.progress_ranges[0] == pytest.approx((0.80, 0.8275))
+    assert track_two.progress_ranges[1] == pytest.approx((0.85, 0.8775))
 
     # Effective pediatric audience inference: when model_audience is 'auto' but user explicitly authored
     # a toddler 3D mannequin, both prompt builder and hand refine prompt inherit young-child hand rules.
@@ -3106,3 +3106,463 @@ def test_hand_guard_task_validation_accepts_aligned_mediapipe_zip_and_rejects_co
         srv.shutdown()
         srv.server_close()
         t.join(timeout=2.0)
+
+
+def test_auto_model_reference_profile_infers_child_and_calibrates_pipeline(tmp_path: Path):
+    """When model_audience='auto', backend anthropometrically infers pediatric tier and
+    personalizes hand-to-face thresholds before generating Shot 1, bumps pediatric sampling
+    steps to >=8, and enables mandatory pediatric baby-skin hand polish."""
+    from server.fashion_hand_guard import (
+        ColabOneFaceDetection,
+        ColabOneFashionHandGuard,
+        ColabOneFashionHandInspector,
+        build_colabone_hand_detection_from_landmarks,
+    )
+
+    def _hanging_hand_pts(cx: float, wrist_y: float, palm_len: float, finger_len: float):
+        pts = [(cx, wrist_y + palm_len)] * 21
+        pts[0] = (cx, wrist_y)
+        pts[9] = (cx, wrist_y + palm_len)
+        pts[10] = (cx, wrist_y + palm_len + finger_len * 0.45)
+        pts[11] = (cx, wrist_y + palm_len + finger_len * 0.78)
+        pts[12] = (cx, wrist_y + palm_len + finger_len)
+        pts[5] = (cx - palm_len * 0.40, wrist_y + palm_len)
+        pts[17] = (cx + palm_len * 0.40, wrist_y + palm_len)
+        pts[4] = (cx - palm_len * 0.50, wrist_y + palm_len * 0.85)
+        pts[8] = (cx - palm_len * 0.25, wrist_y + palm_len + finger_len * 0.90)
+        pts[16] = (cx + palm_len * 0.25, wrist_y + palm_len + finger_len * 0.88)
+        pts[20] = (cx + palm_len * 0.45, wrist_y + palm_len + finger_len * 0.65)
+        return pts
+
+    model_img = tmp_path / "child_model.png"
+    model_img.write_bytes(_make_png(1000, 1340, (215, 215, 218)))
+    garment_img = tmp_path / "dress.png"
+    garment_img.write_bytes(_make_png(800, 1000, (120, 175, 225)))
+
+    # 4-year-old child (~5.35 heads tall, face_h=150, ankles at y=1210, hanging hands h2f=0.67)
+    child_face = ColabOneFaceDetection(bbox=(425.0, 165.0, 575.0, 315.0))
+    child_left_hand = build_colabone_hand_detection_from_landmarks(
+        _hanging_hand_pts(370.0, 705.0, palm_len=56.0, finger_len=44.0), handedness="left"
+    )
+    child_right_hand = build_colabone_hand_detection_from_landmarks(
+        _hanging_hand_pts(630.0, 705.0, palm_len=56.0, finger_len=44.0), handedness="right"
+    )
+
+    # Case 1: PoseLandmarker full-body stature -> kids_young
+    child_pose_lms = [(500.0, 500.0, 0.9)] * 33
+    child_pose_lms[11] = (400.0, 380.0, 0.95)
+    child_pose_lms[12] = (600.0, 380.0, 0.95)
+    child_pose_lms[23] = (430.0, 725.0, 0.95)
+    child_pose_lms[24] = (570.0, 725.0, 0.95)
+    child_pose_lms[25] = (435.0, 955.0, 0.95)
+    child_pose_lms[26] = (565.0, 955.0, 0.95)
+    child_pose_lms[27] = (440.0, 1185.0, 0.95)
+    child_pose_lms[28] = (560.0, 1185.0, 0.95)
+    child_pose_lms[29] = (440.0, 1210.0, 0.95)
+    child_pose_lms[30] = (560.0, 1210.0, 0.95)
+
+    insp_pose = ColabOneFashionHandInspector(
+        allow_download=False,
+        detector_fn=lambda _p: (child_face, [child_left_hand, child_right_hand], "mock"),
+        pose_detector_fn=lambda _p: (child_pose_lms, "mock_pose"),
+    )
+    prof_child = insp_pose.infer_model_reference_profile([model_img])
+    assert prof_child.inferred_audience == "kids_young"
+    assert prof_child.heads_tall is not None and 5.0 <= prof_child.heads_tall <= 5.7
+    assert prof_child.ref_hand_to_face is not None and 0.62 <= prof_child.ref_hand_to_face <= 0.72
+
+    # Case 2: Adult stature (7.7 heads tall) -> MUST stay 'auto' (zero false pediatric classification!)
+    adult_face = ColabOneFaceDetection(bbox=(450.0, 120.0, 550.0, 220.0))  # 100x100
+    adult_pose_lms = [(500.0, 500.0, 0.9)] * 33
+    adult_pose_lms[11] = (370.0, 280.0, 0.95)
+    adult_pose_lms[12] = (630.0, 280.0, 0.95)
+    adult_pose_lms[23] = (410.0, 620.0, 0.95)
+    adult_pose_lms[24] = (590.0, 620.0, 0.95)
+    adult_pose_lms[25] = (425.0, 870.0, 0.95)
+    adult_pose_lms[26] = (575.0, 870.0, 0.95)
+    adult_pose_lms[27] = (440.0, 1110.0, 0.95)
+    adult_pose_lms[28] = (560.0, 1110.0, 0.95)
+    adult_pose_lms[29] = (440.0, 1140.0, 0.95)
+    adult_pose_lms[30] = (560.0, 1140.0, 0.95)
+    insp_adult = ColabOneFashionHandInspector(
+        allow_download=False,
+        detector_fn=lambda _p: (adult_face, [], "mock"),
+        pose_detector_fn=lambda _p: (adult_pose_lms, "mock_pose"),
+    )
+    prof_adult = insp_adult.infer_model_reference_profile([model_img])
+    assert prof_adult.inferred_audience == "auto"
+
+    # Case 2b: Seated adult (knees pulled up near hip height, ankles high) -> MUST stay 'auto'
+    seated_adult_lms = list(adult_pose_lms)
+    seated_adult_lms[25] = (415.0, 635.0, 0.95)
+    seated_adult_lms[26] = (585.0, 635.0, 0.95)
+    seated_adult_lms[27] = (430.0, 820.0, 0.95)
+    seated_adult_lms[28] = (570.0, 820.0, 0.95)
+    seated_adult_lms[29] = (430.0, 835.0, 0.95)
+    seated_adult_lms[30] = (570.0, 835.0, 0.95)
+    insp_seated_adult = ColabOneFashionHandInspector(
+        allow_download=False,
+        detector_fn=lambda _p: (adult_face, [], "mock"),
+        pose_detector_fn=lambda _p: (seated_adult_lms, "mock_pose"),
+    )
+    prof_seated_adult = insp_seated_adult.infer_model_reference_profile([model_img])
+    assert prof_seated_adult.inferred_audience == "auto"
+    assert prof_seated_adult.heads_tall is None
+
+    # Case 2c: Waist-cropped adult portrait (extrapolated hips near bottom border >=96% height) -> MUST stay 'auto'
+    waist_cropped_adult_lms = [(500.0, 1400.0, 0.1)] * 33
+    waist_cropped_adult_lms[11] = (340.0, 520.0, 0.95)
+    waist_cropped_adult_lms[12] = (660.0, 520.0, 0.95)
+    waist_cropped_adult_lms[23] = (390.0, 1300.0, 0.85)  # 97% of 1340px -> cropped off edge!
+    waist_cropped_adult_lms[24] = (610.0, 1300.0, 0.85)
+    cropped_adult_face = ColabOneFaceDetection(bbox=(400.0, 200.0, 600.0, 420.0))  # 200x220
+    insp_cropped_adult = ColabOneFashionHandInspector(
+        allow_download=False,
+        detector_fn=lambda _p: (cropped_adult_face, [], "mock"),
+        pose_detector_fn=lambda _p: (waist_cropped_adult_lms, "mock_pose"),
+    )
+    prof_cropped_adult = insp_cropped_adult.infer_model_reference_profile([model_img])
+    assert prof_cropped_adult.inferred_audience == "auto"
+    assert prof_cropped_adult.torso_to_face is None
+
+    # Visibility extractor handles visibility=None with presence fallback safely
+    assert ColabOneFashionHandInspector._extract_pose_visibility(SimpleNamespace(visibility=None, presence=0.82)) == pytest.approx(0.82)
+    assert ColabOneFashionHandInspector._extract_pose_visibility(SimpleNamespace(visibility=None, presence=None)) == pytest.approx(1.0)
+    assert ColabOneFashionHandInspector._extract_pose_visibility(SimpleNamespace(visibility=0.0, presence=0.9)) == pytest.approx(0.0)
+
+    # Case 3: Half-body portrait (no ankles) infers child via torso_to_face + shoulder_to_face
+    half_pose_lms = list(child_pose_lms)
+    for idx in (27, 28, 29, 30):
+        half_pose_lms[idx] = (500.0, 1335.0, 0.1)
+    insp_half = ColabOneFashionHandInspector(
+        allow_download=False,
+        detector_fn=lambda _p: (child_face, [], "mock"),
+        pose_detector_fn=lambda _p: (half_pose_lms, "mock_pose"),
+    )
+    prof_half = insp_half.infer_model_reference_profile([model_img])
+    assert prof_half.inferred_audience == "kids_young"
+
+    # Case 4: Zero-pose fallback infers child via hanging hands wrist drop + small h2f
+    insp_fallback = ColabOneFashionHandInspector(
+        allow_download=False,
+        detector_fn=lambda _p: (child_face, [child_left_hand, child_right_hand], "mock"),
+    )
+    prof_fallback = insp_fallback.infer_model_reference_profile([model_img])
+    assert prof_fallback.inferred_audience == "kids_young"
+
+    # Case 5: Full runner with model_audience='auto' auto-upgrades to kids_young, bumps steps to 8,
+    # and runs mandatory pediatric baby-skin polish on healthy child hands!
+    raw_catalog = json.loads((ROOT / "catalog" / "comfyui.json").read_text(encoding="utf-8"))
+    wf = next(t for t in raw_catalog["templates"] if t["id"] == "fashion-tryon-h3")
+    captured_graphs: list[dict] = []
+
+    class _MockComfy:
+        def __init__(self):
+            self.runtime = SimpleNamespace(gpu_info=lambda: {"total_mib": 81920})
+            self.packs = SimpleNamespace(
+                check_preflight=lambda _wf: None,
+                ensure_pack=lambda _t, _w, **_kw: False,
+                needs_pip_restart=lambda: False,
+                active_pack_signature="sig",
+            )
+            self.lock = None
+            self._loaded_pack_signature = "sig"
+            self.io_in_dir = tmp_path / "io_in"
+            self.io_out_dir = tmp_path / "io_out"
+            self.io_in_dir.mkdir(exist_ok=True)
+            self.io_out_dir.mkdir(exist_ok=True)
+            self.store = SimpleNamespace(
+                save_output_file=lambda **kw: {
+                    "id": f"out_{len(captured_graphs)}",
+                    "filename": kw["filename"],
+                    "path": str(kw["src_path"]),
+                }
+            )
+
+        def is_running(self):
+            return True
+
+        def free_memory(self, **_kw):
+            return None
+
+        def mark_native_pack_ready(self, _wf_id):
+            return None
+
+        def _upload_input_file(self, filename, src_path):
+            dest = self.io_in_dir / filename
+            dest.write_bytes(Path(src_path).read_bytes())
+            return filename
+
+        def _execute_single_prompt(self, _task, _wf, graph, **kw):
+            captured_graphs.append(graph)
+            out_path = Path(kw["output_dir"]) / f"gen_{len(captured_graphs)}.png"
+            out_path.write_bytes(_make_png(1000, 1340, (160, 185, 220)))
+            return [{"path": str(out_path), "filename": out_path.name, "prompt_id": f"p_{len(captured_graphs)}"}]
+
+    comfy = _MockComfy()
+    runner = ColabOneFashionTryOnRunner(comfy)
+    runner.hand_guard = ColabOneFashionHandGuard(comfy, inspector=insp_pose)
+    notes: list[str] = []
+    task = SimpleNamespace(
+        id="t_auto_child",
+        check=lambda: None,
+        note=lambda m, *_a: notes.append(m),
+        outputs=[],
+        progress=0,
+        lock=None,
+    )
+    req = WorkflowRunRequest(
+        workflow_id=wf["id"],
+        overrides={
+            "pipeline.garment_cleanup": "off",
+            "pipeline.model_audience": "auto",
+            "pipeline.hand_proportion_guard": "auto",
+            "pipeline.steps": 6,
+            COLABONE_FASHION_POSE_SHOTS_KEY: json.dumps([{"kind": "preset", "preset_id": "pose_1"}]),
+        },
+    )
+    runner.run(
+        task,
+        wf,
+        req,
+        [("1.image", "child_model.png", model_img), ("2.image", "dress.png", garment_img)],
+    )
+    # 1 main generation + 2 pediatric baby-skin polish passes (both visible hands on the child shot!)
+    assert len(captured_graphs) == 3
+    main_prompt = captured_graphs[0]["30"]["inputs"]["prompt"]
+    assert "3-6 year old child" in main_prompt
+    assert "ZERO dark 1-2px contour outline halos" in main_prompt
+    assert captured_graphs[0]["32"]["inputs"]["steps"] == 8
+    # Both polish passes received 3 references: <Picture 1> crop, <Picture 2> full shot scale/skin ref, <Picture 3> model ref
+    assert "images.image_2" in captured_graphs[1]["30"]["inputs"]
+    assert "SKIN & EDGE QUALITY LOCK" in captured_graphs[1]["30"]["inputs"]["prompt"]
+    assert any("小童（3-6 岁）" in n for n in notes)
+
+
+def test_erasure_guided_hand_refine_sleeve_guard_hull_stitch_and_multi_attempt(tmp_path: Path):
+    """Verify:
+    1. Sleeve-cuff / side-view palm foreshortening on tiny healthy child hands does not false-flag.
+    2. Erasure-guided input crop clears giant distal fingertips to surrounding garment tone while
+       preserving wrist anchor and protected face pixels.
+    3. Convex-hull landmark stitch covers diagonal fingertips at solid alpha=255 with zero face drift.
+    4. Trivial -0.01 severity jitter is rejected and multi-attempt loop converges to clean child hand.
+    """
+    from PIL import Image
+    from server.fashion_hand_guard import (
+        ColabOneFaceDetection,
+        ColabOneFashionHandGuard,
+        ColabOneFashionHandInspector,
+        build_colabone_hand_detection_from_landmarks,
+        compute_colabone_hand_refine_crop_box,
+        evaluate_colabone_hand_proportions,
+        prepare_colabone_hand_refine_input_crop,
+        stitch_colabone_refined_hand_patch,
+    )
+
+    def _diag_hand_pts(wx: float, wy: float, palm_len: float, finger_len: float):
+        # Horizontal-diagonal hand extending right-downward (mirrors Shot 7 lower hand!)
+        ux, uy = 0.94, 0.34
+        px, py = -uy, ux
+        pts = [(wx + ux * palm_len, wy + uy * palm_len)] * 21
+        pts[0] = (wx, wy)
+        pts[9] = (wx + ux * palm_len, wy + uy * palm_len)
+        pts[10] = (wx + ux * (palm_len + finger_len * 0.45), wy + uy * (palm_len + finger_len * 0.45))
+        pts[11] = (wx + ux * (palm_len + finger_len * 0.78), wy + uy * (palm_len + finger_len * 0.78))
+        pts[12] = (wx + ux * (palm_len + finger_len), wy + uy * (palm_len + finger_len))
+        pts[5] = (pts[9][0] - px * palm_len * 0.42, pts[9][1] - py * palm_len * 0.42)
+        pts[17] = (pts[9][0] + px * palm_len * 0.42, pts[9][1] + py * palm_len * 0.42)
+        pts[4] = (wx + ux * palm_len * 0.85 - px * palm_len * 0.55, wy + uy * palm_len * 0.85 - py * palm_len * 0.55)
+        pts[8] = (pts[12][0] - px * palm_len * 0.35, pts[12][1] - py * palm_len * 0.35)
+        pts[16] = (pts[12][0] + px * palm_len * 0.35, pts[12][1] + py * palm_len * 0.35)
+        pts[20] = (pts[11][0] + px * palm_len * 0.52, pts[11][1] + py * palm_len * 0.52)
+        return pts
+
+    face = ColabOneFaceDetection(bbox=(420.0, 120.0, 580.0, 280.0))  # 160x160
+
+    # 1. Sleeve-cuff false-positive guard: tiny healthy hand (hand_to_face ~0.64) whose wrist
+    #    is covered by a long sleeve (short palm_len=46, side-view palm_width=34, finger_len=50 -> f2p=1.09)
+    #    must NOT false-flag in kids_young mode!
+    sleeve_pts = [(500.0, 620.0)] * 21
+    sleeve_pts[0] = (500.0, 574.0)
+    sleeve_pts[9] = (500.0, 620.0)
+    sleeve_pts[10] = (500.0, 642.0)
+    sleeve_pts[11] = (500.0, 658.0)
+    sleeve_pts[12] = (500.0, 670.0)
+    sleeve_pts[5] = (483.0, 620.0)
+    sleeve_pts[17] = (517.0, 620.0)
+    sleeve_pts[4] = (482.0, 632.0)
+    sleeve_pts[8] = (490.0, 666.0)
+    sleeve_pts[16] = (509.0, 665.0)
+    sleeve_pts[20] = (516.0, 654.0)
+    sleeve_hand = build_colabone_hand_detection_from_landmarks(sleeve_pts)
+    sleeve_audit = evaluate_colabone_hand_proportions(
+        face,
+        [sleeve_hand],
+        image_size=(1000, 1300),
+        model_audience="kids_young",
+        guard_mode="auto",
+        detector_backend="mock",
+    )
+    assert len(sleeve_audit.flagged) == 0
+
+    # 2. Erasure-guided crop clears bright-pink giant fingertips to surrounding blue dress color
+    #    while preserving wrist pixels and face pixels.
+    giant_hand = build_colabone_hand_detection_from_landmarks(
+        _diag_hand_pts(440.0, 560.0, palm_len=115.0, finger_len=125.0), handedness="right"
+    )
+    base_im = Image.new("RGB", (1000, 1300), (110, 165, 225))  # blue dress background
+    # Paint giant hand region bright peach-pink so erasure contrast is unmistakable
+    from PIL import ImageDraw
+
+    d = ImageDraw.Draw(base_im)
+    tip_x, tip_y = giant_hand.landmarks[12]
+    wrist_x, wrist_y = giant_hand.landmarks[0]
+    d.ellipse((wrist_x - 25, wrist_y - 25, tip_x + 25, tip_y + 25), fill=(245, 190, 175))
+    d.rectangle((wrist_x - 16, wrist_y - 16, wrist_x + 16, wrist_y + 16), fill=(65, 105, 160))  # sleeve cuff
+    crop_box = compute_colabone_hand_refine_crop_box(base_im.size, giant_hand.bbox, scale_factor=3.4)
+    erased_crop = prepare_colabone_hand_refine_input_crop(
+        base_im, crop_box, giant_hand, face_bbox=face.bbox, erase_oversized=True
+    )
+    # Fingertip pixel inside erased crop must shift strongly from peach-pink toward blue dress tone
+    rel_tip = (int(round(tip_x - crop_box[0])), int(round(tip_y - crop_box[1])))
+    r_t, _g_t, b_t = erased_crop.getpixel(rel_tip)
+    assert b_t > r_t  # surrounding blue dress color replaced giant pink fingertip!
+    # Wrist anchor pixel stays close to sleeve cuff blue (preserved!)
+    rel_wrist = (int(round(wrist_x - crop_box[0])), int(round(wrist_y - crop_box[1])))
+    wr_r, wr_g, wr_b = erased_crop.getpixel(rel_wrist)
+    assert wr_b > wr_r and wr_g < 150
+
+    # 3. Landmark convex-hull stitch paints diagonal fingertip solidly from refined patch!
+    refined_patch = Image.new("RGB", (512, 512), (110, 165, 225))
+    stitched = stitch_colabone_refined_hand_patch(
+        base_im,
+        refined_patch,
+        crop_box,
+        giant_hand.bbox,
+        face_bbox=face.bbox,
+        hand_landmarks=giant_hand.landmarks,
+    )
+    st_r, _st_g, st_b = stitched.getpixel((int(round(tip_x)), int(round(tip_y))))
+    assert st_b > st_r  # old giant pink fingertip 100% replaced by clean blue dress with zero ghosting!
+
+    # 4. Multi-attempt convergence: Attempt 1 only reduces severity by tiny 0.02 jitter (rejected!),
+    #    Attempt 2 shrinks cleanly to petite child hand (accepted!).
+    barely_shrunk_hand = build_colabone_hand_detection_from_landmarks(
+        _diag_hand_pts(440.0, 560.0, palm_len=113.0, finger_len=123.0), handedness="right"
+    )
+    petite_child_hand = build_colabone_hand_detection_from_landmarks(
+        _diag_hand_pts(440.0, 560.0, palm_len=58.0, finger_len=45.0), handedness="right"
+    )
+    shot_path = tmp_path / "shot7.png"
+    base_im.save(shot_path, format="PNG")
+
+    class _MultiAttemptComfy:
+        def __init__(self):
+            self.io_in_dir = tmp_path / "m_in"
+            self.io_out_dir = tmp_path / "m_out"
+            self.io_in_dir.mkdir(exist_ok=True)
+            self.io_out_dir.mkdir(exist_ok=True)
+            self.calls = 0
+            self.prompts: list[str] = []
+            self.progress_ranges: list[tuple[float, float] | None] = []
+            self.shotref_tip_rgb: list[tuple[int, int, int]] = []
+
+        def _upload_input_file(self, filename, src_path):
+            dest = self.io_in_dir / filename
+            dest.write_bytes(Path(src_path).read_bytes())
+            if "shotref" in filename:
+                with Image.open(dest) as ref_im:
+                    rw, rh = ref_im.size
+                    sx = int(round(tip_x * rw / base_im.size[0]))
+                    sy = int(round(tip_y * rh / base_im.size[1]))
+                    self.shotref_tip_rgb.append(ref_im.getpixel((sx, sy)))
+            return filename
+
+        def _execute_single_prompt(self, _task, _wf, graph, **kw):
+            self.calls += 1
+            self.prompts.append(graph["30"]["inputs"]["prompt"])
+            self.progress_ranges.append(kw.get("progress_range"))
+            out = Path(kw["output_dir"]) / f"patch_{self.calls}.png"
+            out.write_bytes(_make_png(1024, 1024, (110, 165, 225)))
+            return [{"path": str(out), "filename": out.name}]
+
+    def _detector_attempt2_converges(path: Path):
+        if "_a2_" in path.name:
+            return face, [petite_child_hand], "mock"
+        if "stitched" in path.name:
+            return face, [barely_shrunk_hand], "mock"
+        return face, [giant_hand], "mock"
+
+    mc = _MultiAttemptComfy()
+    guard = ColabOneFashionHandGuard(
+        mc,
+        inspector=ColabOneFashionHandInspector(
+            allow_download=False, detector_fn=_detector_attempt2_converges
+        ),
+    )
+    notes: list[str] = []
+    task = SimpleNamespace(check=lambda: None, note=lambda m, *_a: notes.append(m))
+    outcome = guard.maybe_refine_shot(
+        task=task,
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "pose3d_7", "view": "detail", "label": "托腮半身特写", "pose_body_type": "female"},
+        image_path=shot_path,
+        work_dir=tmp_path,
+        filenames={"minimax_dit": "d", "minimax_clip": "c", "minimax_vae": "v"},
+        model_audience="kids_young",
+        guard_mode="auto",
+        primary_model_comfy_name="model.png",
+        progress_range=(0.80, 0.90),
+        ref_hand_to_face=0.67,
+        polish_pediatric_hands=True,
+    )
+    assert mc.calls == 2
+    assert outcome.refined_count == 1
+    assert outcome.rolled_back_count == 0
+    assert outcome.final_flagged == 0
+    assert "_a2_" in outcome.image_path.name
+    assert "softly smoothed patch extending from the intact sleeve cuff" in mc.prompts[0]
+    # Progress ranges across Attempt 1 -> Attempt 2 are strictly monotonic (never jump backwards)
+    assert mc.progress_ranges[0] == pytest.approx((0.80, 0.855))
+    assert mc.progress_ranges[1] == pytest.approx((0.855, 0.90))
+    # <Picture 2> full-shot reference ALSO had the giant pink fingertip neutralized to surrounding blue dress!
+    assert len(mc.shotref_tip_rgb) == 2
+    assert all(b > r for r, _g, b in mc.shotref_tip_rgb)
+    assert list(mc.io_in_dir.iterdir()) == []
+    assert any("已验收" in n for n in notes)
+
+    # 5. Pediatric skin-polish span-drift guard: even when face is absent (side profile where
+    #    BlazeFace missed the face), a skin-polish pass that inflates the healthy hand by +30%
+    #    must be rolled back automatically!
+    inflated_hand = build_colabone_hand_detection_from_landmarks(
+        _diag_hand_pts(440.0, 560.0, palm_len=78.0, finger_len=60.0), handedness="right"
+    )
+
+    def _detector_faceless_polish_inflates(path: Path):
+        if "stitched" in path.name:
+            return None, [inflated_hand], "mock"
+        return None, [petite_child_hand], "mock"
+
+    mc_polish = _MultiAttemptComfy()
+    guard_polish = ColabOneFashionHandGuard(
+        mc_polish,
+        inspector=ColabOneFashionHandInspector(
+            allow_download=False, detector_fn=_detector_faceless_polish_inflates
+        ),
+    )
+    polish_notes: list[str] = []
+    polish_outcome = guard_polish.maybe_refine_shot(
+        task=SimpleNamespace(check=lambda: None, note=lambda m, *_a: polish_notes.append(m)),
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "side_profile", "view": "side", "label": "侧身"},
+        image_path=shot_path,
+        work_dir=tmp_path,
+        filenames={"minimax_dit": "d", "minimax_clip": "c", "minimax_vae": "v"},
+        model_audience="kids_young",
+        guard_mode="auto",
+        polish_pediatric_hands=True,
+    )
+    assert polish_outcome.refined_count == 0
+    assert polish_outcome.rolled_back_count == 1
+    assert polish_outcome.image_path == shot_path
+    assert any("已自动回滚" in n for n in polish_notes)

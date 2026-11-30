@@ -116,6 +116,7 @@ const props = withDefaults(
     recommendedBodyType?: ColabOnePose3DBodyType | null;
     modelAudience?: string;
     pose3dSaving?: boolean;
+    pose3dBatchConverting?: boolean;
     pose3dSavedSeq?: number;
     disabled?: boolean;
     active?: boolean;
@@ -131,6 +132,7 @@ const props = withDefaults(
     recommendedBodyType: null,
     modelAudience: "auto",
     pose3dSaving: false,
+    pose3dBatchConverting: false,
     pose3dSavedSeq: 0,
     disabled: false,
     active: true,
@@ -145,6 +147,7 @@ const emit = defineEmits<{
   "update:shots": [shots: ColabOneFashionPoseShot[]];
   "add-ref-files": [files: File[], replaceIndex: number | null];
   "save-pose3d": [payload: ColabOnePose3DConfirmPayload];
+  "batch-convert-pose3d": [targetBodyType: ColabOnePose3DBodyType];
   "open-ai-provider": [];
 }>();
 
@@ -1341,6 +1344,13 @@ const firstFixableMismatchedPose3dEntry = computed(
     ) ?? null,
 );
 
+const batchConvertibleMismatchedEntries = computed(() =>
+  mismatchedPose3dEntries.value.filter(
+    ({ shot }) =>
+      Boolean(shot.pose_data) && !pose3dByKey.value.get(shot.slot_key)?.uploading,
+  ),
+);
+
 const resolvedRecommendedBodyType = computed<ColabOnePose3DBodyType>(
   () => props.recommendedBodyType || props.defaultBodyType || "female",
 );
@@ -2045,12 +2055,15 @@ function applyTextChip(chip: string) {
         :disabled="
           disabled ||
           pose3dSaving ||
+          pose3dBatchConverting ||
           pose3dModalLoading ||
           !firstFixableMismatchedPose3dEntry
         "
         data-testid="comfy-fashion-pose3d-mismatch-fix-btn"
         @click="
-          if (firstFixableMismatchedPose3dEntry) {
+          if (batchConvertibleMismatchedEntries.length > 0) {
+            emit('batch-convert-pose3d', resolvedRecommendedBodyType);
+          } else if (firstFixableMismatchedPose3dEntry) {
             activeTab = 'pose3d';
             openPose3dWorkbench({
               editingIdx: firstFixableMismatchedPose3dEntry.idx,
@@ -2060,9 +2073,16 @@ function applyTextChip(chip: string) {
         "
       >
         {{
-          t("comfy.pose3dRowMismatchFixBtn", {
-            target: t(`comfy.pose3dBody_${resolvedRecommendedBodyType}`),
-          })
+          pose3dBatchConverting
+            ? t("comfy.pose3dBatchConvertingBtn")
+            : batchConvertibleMismatchedEntries.length > 0
+              ? t("comfy.pose3dBatchConvertBtn", {
+                  target: t(`comfy.pose3dBody_${resolvedRecommendedBodyType}`),
+                  count: String(batchConvertibleMismatchedEntries.length),
+                })
+              : t("comfy.pose3dRowMismatchFixBtn", {
+                  target: t(`comfy.pose3dBody_${resolvedRecommendedBodyType}`),
+                })
         }}
       </button>
     </div>

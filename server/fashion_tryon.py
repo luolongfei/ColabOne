@@ -700,6 +700,17 @@ def is_colabone_pediatric_audience(audience: str) -> bool:
     )
 
 
+COLABONE_FASHION_AUDIENCE_LABELS_ZH: dict[str, str] = {
+    "kids_toddler": "婴幼儿（1-3 岁）",
+    "kids_young": "小童（3-6 岁）",
+    "kids_older": "中大童（7-12 岁）",
+    "kids_teen": "青少年（13-17 岁）",
+    "adult_female": "成年女装模特",
+    "adult_male": "成年男装模特",
+    "auto": "自动识别",
+}
+
+
 def build_colabone_fashion_hand_age_guidance(
     audience: str,
     *,
@@ -709,29 +720,39 @@ def build_colabone_fashion_hand_age_guidance(
     """Return age-accurate anatomical hand, finger, wrist, and skin texture guidance."""
     aud = resolve_colabone_effective_fashion_audience(audience, pose_body_type=pose_body_type)
     bt = str(pose_body_type or "").strip().lower()
+    pediatric_baby_skin = (
+        " Match the exact luminous, fair, creamy baby-soft diffused skin tone and silky smoothness of the "
+        "child's face across the wrists, palms, and all five fingers, with tiny smooth pale fingernails, "
+        "soft gentle dimples, a natural visible thumb, ZERO dark 1-2px contour outline halos around fingers, "
+        "ZERO harsh brown knuckle/thumb/palmar creases, and ZERO darker or redder hand skin cast."
+    )
     if aud == "kids_toddler":
         base = (
             "Render small, softly rounded toddler hands strictly proportional to a 1-3 year old child's "
-            "tiny wrists, face, and frame: short chubby tapered fingers, soft plump backs of the hands, "
-            "and smooth baby-soft skin completely free of prominent knuckles, tendons, veins, or adult creases."
+            "tiny wrists, face, and frame (each hand from wrist to middle fingertip noticeably smaller than "
+            "the child's face height, roughly 0.62x-0.72x): short chubby tapered fingers, soft plump backs "
+            "of the hands, and smooth baby-soft skin completely free of prominent knuckles, tendons, veins, "
+            "or adult creases." + pediatric_baby_skin
         )
     elif aud == "kids_young":
         base = (
             "Render petite, softly rounded child hands strictly proportional to a 3-6 year old child's "
-            "delicate wrists, face, and stature: short naturally rounded child fingers, soft smooth backs "
-            "of the hands, and delicate youthful skin completely free of bony knuckles, tendons, veins, or "
-            "rough mature adult hand texture."
+            "delicate wrists, face, and stature (each hand from wrist to middle fingertip noticeably smaller "
+            "than the child's face height, roughly 0.65x-0.76x): short naturally rounded child fingers, soft "
+            "smooth backs of the hands, and delicate youthful skin completely free of bony knuckles, tendons, "
+            "veins, or rough mature adult hand texture." + pediatric_baby_skin
         )
     elif aud == "kids_older":
         base = (
             "Render petite, youthful school-age child hands strictly proportional to a 7-12 year old child's "
-            "slender wrists, face, and stature: naturally short-to-medium child fingers and smooth young skin "
-            "free of prominent adult veins, thick bony knuckles, or mature skin creases."
+            "slender wrists, face, and stature (each hand noticeably smaller than the child's face height, "
+            "roughly 0.72x-0.84x): naturally short-to-medium child fingers and smooth young skin free of "
+            "prominent adult veins, thick bony knuckles, or mature skin creases." + pediatric_baby_skin
         )
     elif aud == "kids_teen":
         base = (
             "Render slender, youthful teenage hands proportional to a 13-17 year old's wrists and frame, "
-            "with smooth youthful skin and five naturally proportioned fingers."
+            "with smooth youthful skin matching the face and five naturally proportioned fingers."
         )
     elif aud == "adult_female":
         base = (
@@ -747,16 +768,17 @@ def build_colabone_fashion_hand_age_guidance(
         base = (
             "Render hands, palms, wrists, and five fingers strictly proportional to the target model's true "
             "biological age, stature, and facial skin smoothness: if the model is a child, render small "
-            "softly rounded child hands with short fingers and smooth delicate skin, never oversized, bony, "
-            "or rough adult hands."
+            "softly rounded child hands noticeably smaller than the child's face with short fingers, "
+            "luminous smooth baby-soft skin matching the face, zero dark outline halos, and zero harsh adult "
+            "knuckle creases, never oversized, bony, or rough adult hands."
         )
 
     if is_pose3d and bt in ("female", "male") and is_colabone_pediatric_audience(aud):
         base += (
             " CRITICAL HAND & BODY SCALE OVERRIDE: Although the 3D pose guide mannequin uses adult "
             "proportions, completely discard the mannequin's adult palm width, long fingers, wide wrists, "
-            "and limb length; re-scale the hands, wrists, arms, and fingers down to authentic petite child "
-            "proportions matching the child model's face and body."
+            "dark joint rings, and limb length; re-scale the hands, wrists, arms, and fingers down to "
+            "roughly 55-60% of the mannequin's hand span to match authentic petite child proportions."
         )
     return base
 
@@ -1879,6 +1901,11 @@ def build_minimax_h3_tryon_prompt_text(
     normalized_styling = str(styling_match or "auto_match").strip().lower()
     resolved_audience = resolve_colabone_fashion_audience(model_audience)
     pose_body_type = str(shot.get("pose_body_type") or "").strip().lower()
+    effective_audience = resolve_colabone_effective_fashion_audience(
+        resolved_audience, pose_body_type=pose_body_type
+    )
+    is_pediatric = is_colabone_pediatric_audience(effective_audience)
+    is_adult_mannequin_on_child = is_pediatric and pose_body_type in ("female", "male")
     is_closeup_pose = _is_closeup_pose_shot(shot)
 
     # Dedicated MiniMax-H3-Image native 3-part <Subject N> pose-transfer architecture for
@@ -1900,7 +1927,15 @@ def build_minimax_h3_tryon_prompt_text(
         # Define ONLY the transferable pose/framing property from the pose image so clay texture,
         # ball joints, donor identity, and donor clothing are never preserved.
         pose_subj = _alloc_subj()
-        if is_pose3d:
+        if is_pose3d and is_adult_mannequin_on_child:
+            parts.append(
+                f"The general 3D body posture, torso orientation, arm/leg directions, gentle hand gesture "
+                f"intent, head direction, and camera framing of the articulated 3D mannequin in "
+                f"{pose_pic_desc} is {pose_subj} (NOTE: the mannequin has oversized adult proportions; "
+                f"strictly re-scale all limbs, wrists, palms, and fingers down to petite child proportions "
+                f"roughly 55-60% of the mannequin's hand width/length, NEVER tracing the adult hand outline)."
+            )
+        elif is_pose3d:
             parts.append(
                 f"The exact 3D body posture, torso orientation, limb angles, individual finger and hand "
                 f"gestures, head direction, and camera framing of the articulated 3D mannequin in "
@@ -2192,11 +2227,19 @@ def build_minimax_h3_tryon_prompt_text(
             is_pose3d=is_pose3d,
         )
         parts.append(f"Age-accurate hand anatomy and skin proportion lock for {model_subj}: {hand_age_guidance}")
-        parts.append(
-            f"Render realistic lighting, natural fabric physics, crisp garment micro-texture, soft natural "
-            f"age-appropriate skin and hair, and anatomically accurate age-matched five fingers matching "
-            f"{pose_subj} with zero text or watermark."
-        )
+        if is_pediatric:
+            parts.append(
+                f"Render realistic soft diffused lighting, natural fabric physics, crisp garment fabric texture, "
+                f"creamy luminous baby-soft child skin matching the face across hands and wrists with ZERO dark "
+                f"outline halos around fingers and ZERO harsh knuckle or palmar creases, and petite anatomically "
+                f"accurate age-matched five fingers following {pose_subj} with zero text or watermark."
+            )
+        else:
+            parts.append(
+                f"Render realistic lighting, natural fabric physics, crisp garment micro-texture, soft natural "
+                f"age-appropriate skin and hair, and anatomically accurate age-matched five fingers matching "
+                f"{pose_subj} with zero text or watermark."
+            )
         return " ".join(parts)
 
     if hero_pics:
@@ -2287,10 +2330,18 @@ def build_minimax_h3_tryon_prompt_text(
     if extra_style:
         parts.append(f"ADDITIONAL ART DIRECTION: {extra_style}")
 
-    parts.append(
-        "Photorealistic editorial lookbook photography, crisp micro-texture on fabrics, soft natural "
-        "age-appropriate skin finish, natural age-matched anatomical hands and five fingers, no text or watermark."
-    )
+    if is_pediatric:
+        parts.append(
+            "Photorealistic editorial lookbook photography, crisp micro-texture on fabrics, soft natural "
+            "age-appropriate skin finish with luminous creamy baby-soft child hands matching the face, "
+            "zero dark outline halos around fingers, zero harsh adult knuckle creases, petite age-matched "
+            "anatomical hands and five fingers, no text or watermark."
+        )
+    else:
+        parts.append(
+            "Photorealistic editorial lookbook photography, crisp micro-texture on fabrics, soft natural "
+            "age-appropriate skin finish, natural age-matched anatomical hands and five fingers, no text or watermark."
+        )
     return "\n".join(parts)
 
 
@@ -3064,6 +3115,49 @@ class ColabOneFashionTryOnRunner:
                     g for g in uploaded_garments if g["role"] not in ("back", "detail")
                 ]
 
+                # Stage 1.5: Real anthropometric model reference profiling (actual 'auto' child detection
+                # plus personalized baseline hand-to-face ratio calibration before generating Shot 1).
+                effective_model_audience = model_audience
+                ref_hand_to_face: float | None = None
+                if getattr(self, "hand_guard", None) is not None and hand_proportion_guard != "off":
+                    preferred_model_paths: list[Path] = []
+                    fallback_model_paths: list[Path] = []
+                    for entry in model_entries:
+                        m_role = str(entry.get("role") or "auto").strip().lower()
+                        if m_role in ("front", "full_body", "auto"):
+                            preferred_model_paths.append(entry["path"])
+                        elif m_role != "back":
+                            fallback_model_paths.append(entry["path"])
+                    profile_paths = (preferred_model_paths + fallback_model_paths)[:2]
+                    if profile_paths:
+                        ref_profile = self.hand_guard.inspect_model_reference_profile(
+                            profile_paths, cancel_check=task.check
+                        )
+                        ref_hand_to_face = ref_profile.ref_hand_to_face
+                        if model_audience == "auto" and ref_profile.inferred_audience != "auto":
+                            effective_model_audience = ref_profile.inferred_audience
+                            aud_zh = COLABONE_FASHION_AUDIENCE_LABELS_ZH.get(
+                                effective_model_audience, effective_model_audience
+                            )
+                            h2f_txt = (
+                                f" · 基准手脸比 {ref_hand_to_face:.2f}"
+                                if ref_hand_to_face is not None
+                                else ""
+                            )
+                            task.note(
+                                f"已从模特参考图自动识别为「{aud_zh}」{h2f_txt}，已自动启用童模手部比例与奶肌肤质保护"
+                            )
+                        elif (
+                            ref_hand_to_face is not None
+                            and is_colabone_pediatric_audience(effective_model_audience)
+                        ):
+                            aud_zh = COLABONE_FASHION_AUDIENCE_LABELS_ZH.get(
+                                effective_model_audience, effective_model_audience
+                            )
+                            task.note(
+                                f"已按「{aud_zh}」模式校准模特参考图基准手脸比 {ref_hand_to_face:.2f}"
+                            )
+
                 # Stage 2: Generate Hero Master first, then multi-pose expansion.
                 total_shots = len(shots)
                 gen_lo, gen_hi = 0.38, 0.98
@@ -3155,6 +3249,13 @@ class ColabOneFashionTryOnRunner:
                     if uploaded_scene:
                         _push_ref(uploaded_scene, "scene_ref", "auto")
 
+                    shot_effective_audience = resolve_colabone_effective_fashion_audience(
+                        effective_model_audience,
+                        pose_body_type=str(shot.get("pose_body_type") or ""),
+                    )
+                    shot_is_pediatric = is_colabone_pediatric_audience(shot_effective_audience)
+                    shot_steps = max(8, min(16, steps)) if shot_is_pediatric else steps
+
                     prompt_text = build_minimax_h3_tryon_prompt_text(
                         shot=shot,
                         ref_roles=ref_roles,
@@ -3164,7 +3265,7 @@ class ColabOneFashionTryOnRunner:
                         styling_match=styling_match,
                         color_fidelity=color_fidelity,
                         custom_style_prompt=custom_style_prompt,
-                        model_audience=model_audience,
+                        model_audience=effective_model_audience,
                     )
                     shot_seed = (base_seed + idx) % 2_147_483_648
                     h3_graph = build_minimax_h3_tryon_workflow(
@@ -3175,7 +3276,7 @@ class ColabOneFashionTryOnRunner:
                         minimax_dit=filenames["minimax_dit"],
                         minimax_clip=filenames["minimax_clip"],
                         minimax_vae=filenames["minimax_vae"],
-                        steps=steps,
+                        steps=shot_steps,
                         seed=shot_seed,
                         filename_prefix=f"colabone_fashion_{shot['id']}",
                     )
@@ -3213,13 +3314,15 @@ class ColabOneFashionTryOnRunner:
                                 image_path=generated_path,
                                 work_dir=work_dir,
                                 filenames=filenames,
-                                model_audience=model_audience,
+                                model_audience=effective_model_audience,
                                 guard_mode=hand_proportion_guard,
                                 primary_model_comfy_name=primary_model_name,
-                                steps=steps,
+                                steps=shot_steps,
                                 seed=shot_seed,
                                 shot_label=seg_label,
                                 progress_range=(shot_gen_hi, shot_hi),
+                                ref_hand_to_face=ref_hand_to_face,
+                                polish_pediatric_hands=shot_is_pediatric,
                             )
                             generated_path = guard_outcome.image_path
                         shot_elapsed = max(0.0, time.monotonic() - shot_started)

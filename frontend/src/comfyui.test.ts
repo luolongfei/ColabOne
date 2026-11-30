@@ -46,6 +46,7 @@ import {
   remapColabOnePresetPromptFieldsForLocale,
   resolveColabOneAudioSource,
   resolveColabOneDigitalHumanGpuContext,
+  resolveColabOneDraftAudienceFromModelLibrary,
   resolveColabOneFallbackVoicePreset,
   resolveColabOneFashionPreflight,
   resolveColabOneInitialDigitalHumanWorkflowId,
@@ -6565,6 +6566,71 @@ describe("unified digital human workflow helpers", () => {
         colabOneWorkflowShareMode.value = prevMode;
         colabOneWorkflowShareId.value = prevShareId;
       }
+    });
+
+    it("auto-syncs restored fashion draft model_audience from Model Library SHA-256 without overriding explicit choices", () => {
+      const libraryModels = [
+        {
+          audience: "kids_young",
+          views: [
+            { sha256: "235b1acf5234b0a300b3674df6f424d0ea253b174f994ea764c88b56f4bc1634" },
+          ],
+        },
+        {
+          audience: "adult_female",
+          views: [{ sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }],
+        },
+      ];
+      const allowed = [
+        "auto",
+        "kids_toddler",
+        "kids_young",
+        "kids_older",
+        "kids_teen",
+        "adult_female",
+        "adult_male",
+      ];
+      // Default 'auto' draft with matching model photo SHA-256 upgrades to kids_young
+      expect(
+        resolveColabOneDraftAudienceFromModelLibrary(
+          "auto",
+          {
+            "1.image": {
+              sha256: "235B1ACF5234B0A300B3674DF6F424D0EA253B174F994EA764C88B56F4BC1634",
+            },
+          },
+          libraryModels,
+          allowed,
+        ),
+      ).toBe("kids_young");
+
+      // Explicit non-auto audience is never overwritten
+      expect(
+        resolveColabOneDraftAudienceFromModelLibrary(
+          "kids_older",
+          {
+            "1.image": {
+              sha256: "235b1acf5234b0a300b3674df6f424d0ea253b174f994ea764c88b56f4bc1634",
+            },
+          },
+          libraryModels,
+          allowed,
+        ),
+      ).toBeNull();
+
+      // Unmatched garment-only hashes or unknown model photos return null
+      expect(
+        resolveColabOneDraftAudienceFromModelLibrary(
+          "auto",
+          {
+            "2.image": {
+              sha256: "235b1acf5234b0a300b3674df6f424d0ea253b174f994ea764c88b56f4bc1634",
+            },
+          },
+          libraryModels,
+          allowed,
+        ),
+      ).toBeNull();
     });
   });
 });

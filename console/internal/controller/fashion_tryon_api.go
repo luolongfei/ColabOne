@@ -129,25 +129,26 @@ func fashionTryonHandAgeGuidance(audience string, isPose3D bool, poseBodyType ..
 		}
 	}
 	isPediatric := aud == "kids_toddler" || aud == "kids_young" || aud == "kids_older"
+	pediatricSkin := " Match the exact luminous, fair, creamy baby-soft diffused skin tone and silky smoothness of the child's face across wrists, palms, and all five fingers, with tiny smooth pale fingernails, a natural visible thumb, ZERO dark 1-2px contour outline halos around fingers, and ZERO harsh knuckle or palmar creases."
 	adultOnChildOverride := ""
 	if isPose3D && isPediatric && (bt == "female" || bt == "male") {
-		adultOnChildOverride = " CRITICAL HAND & BODY SCALE OVERRIDE: Although the 3D pose guide mannequin uses adult proportions, completely discard its adult palm width, long fingers, wide wrists, and limb scale; re-scale hands and fingers strictly to authentic petite child proportions."
+		adultOnChildOverride = " CRITICAL HAND & BODY SCALE OVERRIDE: Although the 3D pose guide mannequin uses adult proportions, completely discard its adult palm width, long fingers, wide wrists, dark joint rings, and limb scale; re-scale hands and fingers strictly to roughly 55-60% of the mannequin's hand span to match authentic petite child proportions."
 	}
 	switch aud {
 	case "kids_toddler":
-		base := "Render small, softly rounded toddler hands strictly proportional to a 1-3 year old child's tiny wrists and frame, with short chubby tapered fingers and smooth baby-soft skin free of bony knuckles, tendons, veins, or rough adult hand texture."
+		base := "Render small, softly rounded toddler hands strictly proportional to a 1-3 year old child's tiny wrists and frame (each hand noticeably smaller than the child's face height, roughly 0.62x-0.72x), with short chubby tapered fingers and smooth baby-soft skin free of bony knuckles, tendons, veins, or rough adult hand texture." + pediatricSkin
 		if isPose3D {
 			return base + " Discard any adult mannequin hand, wrist, or finger proportions and scale strictly to a toddler." + adultOnChildOverride
 		}
 		return base
 	case "kids_young":
-		base := "Render petite, softly rounded child hands strictly proportional to a 3-6 year old child's delicate wrists and stature, with short naturally tapered child fingers and smooth soft young skin free of prominent knuckles, veins, tendons, or mature adult texture."
+		base := "Render petite, softly rounded child hands strictly proportional to a 3-6 year old child's delicate wrists and stature (each hand noticeably smaller than the child's face height, roughly 0.65x-0.76x), with short naturally tapered child fingers and smooth soft young skin free of prominent knuckles, veins, tendons, or mature adult texture." + pediatricSkin
 		if isPose3D {
 			return base + " Discard any adult mannequin hand, wrist, or finger proportions and scale strictly to a young child." + adultOnChildOverride
 		}
 		return base
 	case "kids_older":
-		base := "Render petite, youthful school-age child hands strictly proportional to a 7-12 year old child's slender wrists and stature, with short-to-medium child fingers and smooth young skin free of prominent adult veins or bony knuckles."
+		base := "Render petite, youthful school-age child hands strictly proportional to a 7-12 year old child's slender wrists and stature (each hand noticeably smaller than the child's face height, roughly 0.72x-0.84x), with short-to-medium child fingers and smooth young skin free of prominent adult veins or bony knuckles." + pediatricSkin
 		if isPose3D {
 			return base + " Discard any adult mannequin hand, wrist, or finger proportions and scale strictly to a child." + adultOnChildOverride
 		}

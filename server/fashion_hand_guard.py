@@ -41,6 +41,8 @@ LOGGER = logging.getLogger("colabone.fashion_hand_guard")
 COLABONE_HAND_GUARD_MODES: tuple[str, ...] = ("auto", "always", "off")
 COLABONE_HAND_GUARD_MAX_HANDS_PER_SHOT = 2
 COLABONE_HAND_REFINE_RESOLUTION = 1024
+COLABONE_HAND_REFINE_MAX_ATTEMPTS = 2
+COLABONE_HAND_REFINE_MIN_STEPS = 8
 COLABONE_HAND_ASSET_RETRY_COOLDOWN_S = 60.0
 
 COLABONE_HAND_LANDMARKER_URL = (
@@ -50,6 +52,10 @@ COLABONE_HAND_LANDMARKER_URL = (
 COLABONE_FACE_DETECTOR_URL = (
     "https://storage.googleapis.com/mediapipe-models/face_detector/"
     "blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
+)
+COLABONE_POSE_LANDMARKER_URL = (
+    "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+    "pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
 )
 
 
@@ -177,6 +183,19 @@ class ColabOneHandAuditResult:
 
 
 @dataclass(frozen=True)
+class ColabOneModelReferenceProfile:
+    inferred_audience: str = "auto"
+    ref_hand_to_face: float | None = None
+    ref_area_to_face: float | None = None
+    heads_tall: float | None = None
+    torso_to_face: float | None = None
+    shoulder_to_face: float | None = None
+    wrist_drop_to_face: float | None = None
+    detector_backend: str = "unavailable"
+    reason: str = ""
+
+
+@dataclass(frozen=True)
 class ColabOneHandRefineOutcome:
     image_path: Path
     refined_count: int
@@ -184,11 +203,17 @@ class ColabOneHandRefineOutcome:
     detector_backend: str
     initial_flagged: int
     final_flagged: int
+    polished_count: int = 0
 
 
 DetectorCallback = Callable[
     [Path],
     tuple[ColabOneFaceDetection | None, list[ColabOneHandDetection], str],
+]
+
+PoseDetectorCallback = Callable[
+    [Path],
+    tuple[list[tuple[float, float, float]], str],
 ]
 
 
@@ -213,11 +238,19 @@ def _dist2d(a: tuple[float, float], b: tuple[float, float]) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
-def _convex_hull_area(points: tuple[tuple[float, float], ...] | list[tuple[float, float]]) -> float:
-    """Compute rotation-invariant 2D convex hull polygon area via Andrew's monotone chain."""
-    unique_pts = sorted(set((float(x), float(y)) for x, y in points))
-    if len(unique_pts) < 3:
-        return 0.0
+def _convex_hull_points(
+    points: tuple[tuple[float, float], ...] | list[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    """Compute counter-clockwise 2D convex hull vertices via Andrew's monotone chain."""
+    unique_pts = sorted(
+        set(
+            (float(x), float(y))
+            for x, y in points
+            if math.isfinite(float(x)) and math.isfinite(float(y))
+        )
+    )
+    if len(unique_pts) <= 2:
+        return unique_pts
 
     def _cross(
         o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]
@@ -236,7 +269,12 @@ def _convex_hull_area(points: tuple[tuple[float, float], ...] | list[tuple[float
             upper.pop()
         upper.append(p)
 
-    hull = lower[:-1] + upper[:-1]
+    return lower[:-1] + upper[:-1]
+
+
+def _convex_hull_area(points: tuple[tuple[float, float], ...] | list[tuple[float, float]]) -> float:
+    """Compute rotation-invariant 2D convex hull polygon area via Andrew's monotone chain."""
+    hull = _convex_hull_points(points)
     if len(hull) < 3:
         return 0.0
 
@@ -318,10 +356,25 @@ def evaluate_colabone_hand_proportions(
     guard_mode: str = "auto",
     pose_body_type: str = "",
     detector_backend: str = "unknown",
+    ref_hand_to_face: float | None = None,
 ) -> ColabOneHandAuditResult:
     """Audit detected hands against age-appropriate anthropometric thresholds."""
     mode = resolve_colabone_hand_guard_mode(guard_mode)
     thresholds = resolve_colabone_hand_thresholds(model_audience, pose_body_type=pose_body_type)
+    eff_max_hand_to_face = thresholds.max_hand_to_face
+    if (
+        ref_hand_to_face is not None
+        and math.isfinite(float(ref_hand_to_face))
+        and 0.52 <= float(ref_hand_to_face) <= 1.15
+    ):
+        # Personalize upper hand-to-face limit to this exact model's measured baseline
+        # with generous 28% perspective tolerance so genuine oversized hands are caught even
+        # when smaller than generic tier ceilings while healthy hands never false-alarm.
+        eff_max_hand_to_face = min(
+            thresholds.max_hand_to_face,
+            max(0.84, float(ref_hand_to_face) * 1.28),
+        )
+
     img_w, img_h = max(1, int(image_size[0])), max(1, int(image_size[1]))
     min_hand_span = max(24.0, min(img_w, img_h) * 0.015)
 
@@ -348,18 +401,31 @@ def evaluate_colabone_hand_proportions(
         reasons: list[str] = []
         severity = 0.0
 
-        if hand_to_face is not None and hand_to_face > thresholds.max_hand_to_face:
-            excess = (hand_to_face - thresholds.max_hand_to_face) / thresholds.max_hand_to_face
+        if hand_to_face is not None and hand_to_face > eff_max_hand_to_face:
+            excess = (hand_to_face - eff_max_hand_to_face) / eff_max_hand_to_face
             severity += excess * 1.6
             reasons.append(
-                f"oversized_hand_vs_face({hand_to_face:.2f}>{thresholds.max_hand_to_face:.2f})"
+                f"oversized_hand_vs_face({hand_to_face:.2f}>{eff_max_hand_to_face:.2f})"
             )
 
-        if finger_to_palm is not None and finger_to_palm > thresholds.max_finger_to_palm:
-            excess = (finger_to_palm - thresholds.max_finger_to_palm) / thresholds.max_finger_to_palm
+        # Long sleeves covering the wrist on a side-viewed hanging hand foreshorten both palm_len
+        # and palm_width simultaneously; guard against false elongated_fingers alarms when total
+        # hand length and hull area relative to the face are clearly small and healthy.
+        is_clearly_small_hand = (
+            hand_to_face is not None
+            and hand_to_face <= eff_max_hand_to_face * 0.86
+            and (area_to_face is None or area_to_face <= thresholds.max_area_to_face * 0.85)
+        )
+        eff_max_finger_to_palm = (
+            thresholds.max_finger_to_palm * 1.28
+            if is_clearly_small_hand
+            else thresholds.max_finger_to_palm
+        )
+        if finger_to_palm is not None and finger_to_palm > eff_max_finger_to_palm:
+            excess = (finger_to_palm - eff_max_finger_to_palm) / eff_max_finger_to_palm
             severity += excess * 1.1
             reasons.append(
-                f"elongated_fingers({finger_to_palm:.2f}>{thresholds.max_finger_to_palm:.2f})"
+                f"elongated_fingers({finger_to_palm:.2f}>{eff_max_finger_to_palm:.2f})"
             )
 
         if area_to_face is not None and area_to_face > thresholds.max_area_to_face:
@@ -432,27 +498,270 @@ def compute_colabone_hand_refine_crop_box(
     return (x0, y0, x1, y1)
 
 
+def _draw_rounded_hull_mask(
+    mask_im,
+    rel_points: list[tuple[float, float]],
+    pad_px: float,
+) -> bool:
+    """Draw a Minkowski-sum rounded convex hull onto an L-mode mask image."""
+    from PIL import ImageDraw
+
+    hull = _convex_hull_points(rel_points)
+    if not hull:
+        return False
+    draw = ImageDraw.Draw(mask_im)
+    r = max(2.0, float(pad_px))
+    if len(hull) >= 3:
+        draw.polygon(hull, fill=255)
+    n = len(hull)
+    if n >= 2:
+        stroke_w = max(4, int(round(r * 2.0)))
+        for idx in range(n):
+            p0 = hull[idx]
+            p1 = hull[(idx + 1) % n]
+            draw.line([p0, p1], fill=255, width=stroke_w)
+    for px, py in hull:
+        draw.ellipse((px - r, py - r, px + r, py + r), fill=255)
+    return True
+
+
+def prepare_colabone_hand_refine_input_crop(
+    base_img,
+    crop_box: tuple[int, int, int, int],
+    hand: ColabOneHandDetection,
+    *,
+    face_bbox: tuple[float, float, float, float] | None = None,
+    erase_oversized: bool = False,
+):
+    """Prepare the <Picture 1> crop passed into MiniMax-H3 localized hand refinement.
+
+    When erase_oversized=True, softly neutralizes the oversized distal palm and finger polygon
+    using boundary-diffused surrounding garment/background color while preserving the sleeve cuff,
+    wrist attachment point, and any protected facial pixels. This breaks MiniMax-H3's tendency
+    to copy giant adult hand silhouettes 1:1 from <Picture 1>.
+    """
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+    rgb_base = base_img.convert("RGB")
+    x0, y0, x1, y1 = crop_box
+    orig_crop = rgb_base.crop((x0, y0, x1, y1))
+    crop_w, crop_h = orig_crop.size
+    if not erase_oversized or crop_w < 32 or crop_h < 32:
+        return orig_crop
+
+    hx0, hy0, hx1, hy1 = hand.bbox
+    span = max(16.0, hx1 - hx0, hy1 - hy0, hand.hand_len)
+    erase_mask = Image.new("L", (crop_w, crop_h), 0)
+
+    if len(hand.landmarks) >= 21:
+        # Exclude wrist (index 0) from distal hull so the sleeve cuff and wrist attachment stay crisp.
+        distal_rel = [
+            (float(px) - x0, float(py) - y0)
+            for px, py in hand.landmarks[1:]
+            if math.isfinite(float(px)) and math.isfinite(float(py))
+        ]
+        pad_px = max(10.0, min(48.0, span * 0.14))
+        _draw_rounded_hull_mask(erase_mask, distal_rel, pad_px)
+        wx = float(hand.landmarks[0][0]) - x0
+        wy = float(hand.landmarks[0][1]) - y0
+        if math.isfinite(wx) and math.isfinite(wy):
+            wrist_keep_r = max(6.0, min(36.0, max(hand.palm_len, span * 0.45) * 0.28))
+            wdraw = ImageDraw.Draw(erase_mask)
+            wdraw.ellipse(
+                (wx - wrist_keep_r, wy - wrist_keep_r, wx + wrist_keep_r, wy + wrist_keep_r),
+                fill=0,
+            )
+    else:
+        edraw = ImageDraw.Draw(erase_mask)
+        pad = max(6.0, span * 0.08)
+        rx0 = max(2.0, (hx0 - pad) - x0)
+        ry0 = max(2.0, (hy0 - pad) - y0)
+        rx1 = min(crop_w - 2.0, (hx1 + pad) - x0)
+        ry1 = min(crop_h - 2.0, (hy1 + pad) - y0)
+        if rx1 > rx0 + 4.0 and ry1 > ry0 + 4.0:
+            edraw.ellipse((rx0, ry0, rx1, ry1), fill=255)
+
+    # Never erase any facial pixels when a hand sits near the chin, cheek, or ear.
+    if face_bbox is not None:
+        fx0, fy0, fx1, fy1 = face_bbox
+        f_pad = max(6.0, (fx1 - fx0) * 0.04)
+        rfx0 = max(0.0, (fx0 - f_pad) - x0)
+        rfy0 = max(0.0, (fy0 - f_pad) - y0)
+        rfx1 = min(float(crop_w), (fx1 + f_pad) - x0)
+        rfy1 = min(float(crop_h), (fy1 + f_pad) - y0)
+        if rfx1 > rfx0 + 2.0 and rfy1 > rfy0 + 2.0:
+            fdraw = ImageDraw.Draw(erase_mask)
+            fdraw.rectangle((rfx0, rfy0, rfx1, rfy1), fill=0)
+
+    # Keep a clean outer frame margin un-erased so outer context always anchors boundaries.
+    m = 4
+    if crop_w > m * 2 and crop_h > m * 2:
+        guard = Image.new("L", (crop_w, crop_h), 0)
+        ImageDraw.Draw(guard).rectangle((m, m, crop_w - m, crop_h - m), fill=255)
+        erase_mask = ImageChops.multiply(erase_mask, guard)
+
+    # Check if meaningful area remains to erase.
+    if sum(erase_mask.histogram()[128:]) < 16:
+        return orig_crop
+
+    # Perform outer-ring color estimation and coarse-to-fine boundary diffusion inside a compact
+    # <=192px working buffer so large 1K-1.5K crops complete in <5ms on CPU (avoiding O(k^2)
+    # full-resolution MaxFilter stalls) while erasing oversized finger contours cleanly.
+    max_crop_dim = max(crop_w, crop_h)
+    work_scale = min(1.0, 192.0 / float(max(1, max_crop_dim)))
+    work_w = max(32, int(round(crop_w * work_scale)))
+    work_h = max(32, int(round(crop_h * work_scale)))
+    small_orig = orig_crop.resize((work_w, work_h), Image.Resampling.BILINEAR)
+    small_mask = erase_mask.resize((work_w, work_h), Image.Resampling.BILINEAR)
+    small_bin = small_mask.point(lambda v: 255 if v >= 32 else 0)
+
+    ring_radius_full = max(12.0, min(48.0, span * 0.16))
+    ring_px_small = max(3, min(15, int(round(ring_radius_full * work_scale))))
+    ring_kernel = ring_px_small if ring_px_small % 2 == 1 else min(15, ring_px_small + 1)
+    small_dilated = small_bin.filter(ImageFilter.MaxFilter(size=ring_kernel))
+    small_ring = ImageChops.subtract(small_dilated, small_bin)
+    if face_bbox is not None:
+        fx0, fy0, fx1, fy1 = face_bbox
+        sx = float(work_w) / float(crop_w)
+        sy = float(work_h) / float(crop_h)
+        rfx0 = max(0.0, (fx0 - x0) * sx)
+        rfy0 = max(0.0, (fy0 - y0) * sy)
+        rfx1 = min(float(work_w), (fx1 - x0) * sx)
+        rfy1 = min(float(work_h), (fy1 - y0) * sy)
+        if rfx1 > rfx0 + 1.0 and rfy1 > rfy0 + 1.0:
+            ImageDraw.Draw(small_ring).rectangle((rfx0, rfy0, rfx1, rfy1), fill=0)
+
+    small_orig_bytes = small_orig.tobytes()
+    small_ring_bytes = small_ring.tobytes()
+    small_total_px = work_w * work_h
+    r_sum = g_sum = b_sum = cnt = 0
+    for idx in range(small_total_px):
+        if small_ring_bytes[idx] >= 128:
+            off = idx * 3
+            r_sum += small_orig_bytes[off]
+            g_sum += small_orig_bytes[off + 1]
+            b_sum += small_orig_bytes[off + 2]
+            cnt += 1
+    if cnt < 16:
+        small_bin_bytes = small_bin.tobytes()
+        for idx in range(small_total_px):
+            if small_bin_bytes[idx] < 16:
+                off = idx * 3
+                r_sum += small_orig_bytes[off]
+                g_sum += small_orig_bytes[off + 1]
+                b_sum += small_orig_bytes[off + 2]
+                cnt += 1
+    fill_rgb = (
+        int(round(r_sum / cnt)) if cnt > 0 else 210,
+        int(round(g_sum / cnt)) if cnt > 0 else 210,
+        int(round(b_sum / cnt)) if cnt > 0 else 215,
+    )
+
+    small_fill = Image.composite(
+        Image.new("RGB", (work_w, work_h), fill_rgb),
+        small_orig,
+        small_bin,
+    )
+    for _ in range(5):
+        blurred = small_fill.filter(ImageFilter.GaussianBlur(radius=6))
+        small_fill = Image.composite(blurred, small_orig, small_bin)
+
+    diffused_full = small_fill.resize((crop_w, crop_h), Image.Resampling.BICUBIC)
+    soft_erase = erase_mask.filter(
+        ImageFilter.GaussianBlur(radius=max(4, min(14, int(round(span * 0.04)))))
+    )
+    return Image.composite(diffused_full, orig_crop, soft_erase)
+
+
 def build_minimax_h3_hand_refine_prompt(
     model_audience: str,
     issue: ColabOneHandIssue,
     *,
     pose_body_type: str = "",
     has_model_ref: bool = True,
+    has_full_shot_ref: bool = False,
+    erased_guide: bool = False,
+    skin_polish_only: bool = False,
+    target_hand_to_face: float | None = None,
 ) -> str:
     """Build a strictly localized hand-only refinement prompt for MiniMax-H3-Image."""
     from .fashion_tryon import (
         build_colabone_fashion_hand_age_guidance,
+        is_colabone_pediatric_audience,
         resolve_colabone_effective_fashion_audience,
     )
 
     aud = resolve_colabone_effective_fashion_audience(model_audience, pose_body_type=pose_body_type)
+    is_pediatric = is_colabone_pediatric_audience(aud)
     age_guidance = build_colabone_fashion_hand_age_guidance(aud, is_pose3d=False)
-    model_ref_clause = (
-        " Use <Picture 2> strictly as the age, biological hand scale, and skin-tone reference "
-        "for this exact model."
-        if has_model_ref
-        else ""
+
+    next_pic = 2
+    ref_clauses: list[str] = []
+    full_shot_tok = ""
+    if has_full_shot_ref:
+        full_shot_tok = f"<Picture {next_pic}>"
+        next_pic += 1
+        ref_clauses.append(
+            f"Use {full_shot_tok} strictly as the exact current-shot scale, face-to-hand proportion, "
+            f"luminous facial skin-tone, garment fabric, and lighting reference for this exact photograph."
+        )
+    if has_model_ref:
+        model_tok = f"<Picture {next_pic}>"
+        next_pic += 1
+        ref_clauses.append(
+            f"Use {model_tok} strictly as the biological age, natural small hand anatomy, and skin-tone "
+            f"reference for this exact model."
+        )
+    ref_clause_str = (" " + " ".join(ref_clauses)) if ref_clauses else ""
+
+    scale_target_clause = ""
+    if is_pediatric:
+        if target_hand_to_face is not None and 0.52 <= target_hand_to_face <= 0.90:
+            lo = max(0.58, target_hand_to_face * 0.94)
+            hi = min(0.82, target_hand_to_face * 1.12)
+            scale_target_clause = (
+                f" Keep the hand strictly petite (total wrist-to-middle-fingertip length roughly "
+                f"{lo:.2f}x to {hi:.2f}x of the child's face height"
+                + (f" in {full_shot_tok}" if full_shot_tok else "")
+                + ", visibly smaller than the child's face)."
+            )
+        else:
+            scale_target_clause = (
+                " Keep the hand strictly petite (total wrist-to-middle-fingertip length roughly 0.65x to "
+                "0.76x of the child's face height"
+                + (f" in {full_shot_tok}" if full_shot_tok else "")
+                + ", visibly smaller than the child's face)."
+            )
+
+    baby_skin_clause = (
+        " SKIN & EDGE QUALITY LOCK: Match the exact luminous, fair, creamy baby-soft diffused skin tone "
+        "and silky smoothness of the child's face"
+        + (f" in {full_shot_tok}" if full_shot_tok else "")
+        + " seamlessly onto the wrist, back of the hand, palm, and all five fingers. "
+        "Render soft plump child dimples and tiny delicate pale fingernails with ZERO 1-2px dark outline "
+        "halos around fingers, ZERO harsh brown knuckle/thumb/palmar creases, ZERO bony tendons or veins, "
+        "and ZERO darker or redder skin cast compared to the child's face."
+        if is_pediatric
+        else (
+            " Match the natural skin luminosity and tone of the model's face cleanly onto the wrist and hand "
+            "with soft natural edges, zero dark contour ringing, and zero rough artifacts."
+        )
     )
+
+    if skin_polish_only:
+        return (
+            "Localized high-resolution beauty and anatomy retouching of the zoomed hand region in <Picture 1>."
+            f"{ref_clause_str} "
+            "Keep EVERY pixel outside the hand itself (including the garment fabric, velvet/tulle texture, "
+            "embroidery, sleeve cuff, background lighting, shadows, color temperature, and any visible edge "
+            "of clothing or hair) 100% identical to <Picture 1>. "
+            "Keep the exact petite hand size, wrist placement, and gentle finger pose of <Picture 1> unchanged, "
+            "and refine ONLY the hand skin texture, soft contour edges, and micro-anatomy of the five fingers "
+            f"(including natural visible thumb and delicate fingertips). {age_guidance}{scale_target_clause}"
+            f"{baby_skin_clause} "
+            "Preserve realistic soft natural lighting, crisp fabric texture around the hand, zero extra fingers, "
+            "and zero text."
+        )
 
     correction_hints: list[str] = []
     if any(r.startswith("oversized_hand_vs_face") or r.startswith("large_hand_area") for r in issue.reasons):
@@ -463,7 +772,8 @@ def build_minimax_h3_hand_refine_prompt(
         )
     if any(r.startswith("elongated_fingers") for r in issue.reasons):
         correction_hints.append(
-            "shorten and soften the overly long fingers into naturally proportioned age-accurate five fingers"
+            "shorten and soften the overly long fingers into naturally proportioned age-accurate five fingers "
+            "with a natural thumb"
         )
     if not correction_hints:
         correction_hints.append(
@@ -471,14 +781,31 @@ def build_minimax_h3_hand_refine_prompt(
         )
 
     fix_summary = "; ".join(correction_hints)
+    if erased_guide:
+        return (
+            "Localized high-resolution photograph reconstruction of the zoomed hand region in <Picture 1>."
+            f"{ref_clause_str} "
+            "In <Picture 1>, the softly smoothed patch extending from the intact sleeve cuff / wrist marks "
+            "where an oversized hand was removed. Keep EVERY untouched pixel outside that smoothed patch "
+            "(including the intact sleeve cuff, bodice velvet/tulle texture, sequins, gems, embroidery, "
+            "background bokeh, lighting, and any visible hair or face edge) 100% identical to <Picture 1>. "
+            "Paint a brand-new, noticeably SMALLER, anatomically authentic five-fingered hand emerging naturally "
+            f"from the exact intact sleeve cuff / wrist in <Picture 1> ({fix_summary}), occupying only the "
+            "compact inner portion near the wrist while seamlessly restoring the underlying garment fabric, "
+            "tulle folds, or background across the rest of the smoothed area. "
+            f"{age_guidance}{scale_target_clause}{baby_skin_clause} "
+            "Ensure a natural visible thumb plus four gently relaxed proportional fingers, realistic soft "
+            "natural lighting, crisp fabric around the hand, zero extra fingers, zero artifacts, and zero text."
+        )
+
     return (
         "Localized high-resolution photograph retouching of the zoomed hand region in <Picture 1>."
-        f"{model_ref_clause} "
-        "Keep EVERY pixel outside the hand itself—including the garment fabric, velvet/tulle texture, "
+        f"{ref_clause_str} "
+        "Keep EVERY pixel outside the hand itself (including the garment fabric, velvet/tulle texture, "
         "embroidery, sleeve cuff, background lighting, shadows, color temperature, and any visible edge "
-        "of clothing or hair—100% identical to <Picture 1>. "
+        "of clothing or hair) 100% identical to <Picture 1>. "
         f"Modify ONLY the hand, wrist, and five fingers in <Picture 1>: {fix_summary}. "
-        f"{age_guidance} "
+        f"{age_guidance}{scale_target_clause}{baby_skin_clause} "
         "Preserve natural finger pose direction, realistic soft studio lighting, crisp fabric around the hand, "
         "and soft natural age-appropriate skin texture with zero artifacts, zero extra fingers, and zero text."
     )
@@ -556,12 +883,15 @@ def stitch_colabone_refined_hand_patch(
     crop_box: tuple[int, int, int, int],
     hand_bbox: tuple[float, float, float, float],
     face_bbox: tuple[float, float, float, float] | None = None,
+    hand_landmarks: tuple[tuple[float, float], ...] | list[tuple[float, float]] | None = None,
 ):
     """Border-color-match and feather-stitch a refined hand patch back into base_img.
 
     Guarantees:
-    - Pixels outside the expanded hand ellipse stay 100% original.
-    - Outer 4-pixel crop perimeter stays alpha = 0 (zero rectangular seam).
+    - Pixels outside the expanded hand polygon/ellipse stay 100% original.
+    - When 21 landmarks are supplied, uses a dilated convex-hull mask so diagonal/splayed
+      fingertips sit solidly at alpha = 255 (eliminating old-fingertip ghosting).
+    - Outer crop perimeter (for interior crop edges) stays alpha = 0 (zero rectangular seam).
     - Protected facial region stays alpha = 0 (zero face drift).
     """
     from PIL import Image, ImageChops, ImageDraw, ImageFilter
@@ -578,12 +908,13 @@ def stitch_colabone_refined_hand_patch(
         (crop_w, crop_h), Image.Resampling.LANCZOS
     )
 
-    # Hand bbox relative to crop coordinates, expanded by 30% so reduced child hands
+    # Hand bbox relative to crop coordinates, expanded generously so reduced child hands
     # cleanly paint over any previously oversized adult fingertip areas.
     img_w, img_h = out_img.size
     hx0, hy0, hx1, hy1 = hand_bbox
     hw = max(8.0, hx1 - hx0)
     hh = max(8.0, hy1 - hy0)
+    span = max(hw, hh)
     pad_x = hw * 0.30
     pad_y = hh * 0.30
     margin_left = 4.0 if x0 > 0 else 0.0
@@ -598,8 +929,26 @@ def stitch_colabone_refined_hand_patch(
         return out_img
 
     hard_mask = Image.new("L", (crop_w, crop_h), 0)
-    draw = ImageDraw.Draw(hard_mask)
-    draw.ellipse((rel_x0, rel_y0, rel_x1, rel_y1), fill=255)
+    used_hull = False
+    if hand_landmarks and len(hand_landmarks) >= 3:
+        rel_pts = [
+            (float(px) - x0, float(py) - y0)
+            for px, py in hand_landmarks
+            if math.isfinite(float(px)) and math.isfinite(float(py))
+        ]
+        if len(rel_pts) >= 3:
+            hull_pad = max(14.0, min(crop_w * 0.22, crop_h * 0.22, span * 0.28))
+            used_hull = _draw_rounded_hull_mask(hard_mask, rel_pts, hull_pad)
+    if not used_hull:
+        draw = ImageDraw.Draw(hard_mask)
+        draw.ellipse((rel_x0, rel_y0, rel_x1, rel_y1), fill=255)
+    elif margin_left > 0 or margin_top > 0 or margin_right > 0 or margin_bottom > 0:
+        inner_clip = Image.new("L", (crop_w, crop_h), 0)
+        ImageDraw.Draw(inner_clip).rectangle(
+            (margin_left, margin_top, crop_w - margin_right, crop_h - margin_bottom),
+            fill=255,
+        )
+        hard_mask = ImageChops.multiply(hard_mask, inner_clip)
 
     # Color-match the refined crop to the original crop using the unmasked border ring.
     matched_refined = _match_border_color(orig_crop, resized_refined, hard_mask)
@@ -654,7 +1003,7 @@ def stitch_colabone_refined_hand_patch(
 
 
 class ColabOneFashionHandInspector:
-    """Lightweight CPU face + hand landmark inspector with MediaPipe Tasks & Solutions support."""
+    """Lightweight CPU face + hand + pose landmark inspector with MediaPipe Tasks & Solutions support."""
 
     def __init__(
         self,
@@ -663,18 +1012,22 @@ class ColabOneFashionHandInspector:
         allow_download: bool = True,
         allow_auto_pip: bool = False,
         detector_fn: DetectorCallback | None = None,
+        pose_detector_fn: PoseDetectorCallback | None = None,
     ) -> None:
         self.models_dir = Path(models_dir) if models_dir is not None else None
         self.allow_download = bool(allow_download)
         self.allow_auto_pip = bool(allow_auto_pip)
         self._detector_fn = detector_fn
+        self._pose_detector_fn = pose_detector_fn
         self._lock = threading.Lock()
         self._pip_attempted = False
         self._mp_module: Any = None
         self._mp_checked = False
         self._tasks_hand_landmarker: Any = None
         self._tasks_face_detector: Any = None
+        self._tasks_pose_landmarker: Any = None
         self._tasks_failed = False
+        self._tasks_pose_failed = False
         self._asset_retry_after: dict[str, float] = {}
         self._asset_repaired: set[str] = set()
 
@@ -1408,6 +1761,412 @@ class ColabOneFashionHandInspector:
 
         return None, [], "unavailable", (img_w, img_h)
 
+    @staticmethod
+    def _extract_pose_visibility(lm: Any) -> float:
+        vis_raw = getattr(lm, "visibility", None)
+        if vis_raw is None:
+            vis_raw = getattr(lm, "presence", None)
+        if vis_raw is None:
+            return 1.0
+        try:
+            val = float(vis_raw)
+        except (TypeError, ValueError):
+            return 0.0
+        return val if math.isfinite(val) else 0.0
+
+    def _detect_pose_with_tasks(
+        self,
+        mp: Any,
+        rgb_array: Any,
+        det_w: int,
+        det_h: int,
+        scale_x: float,
+        scale_y: float,
+        *,
+        cancel_check: Callable[[], None] | None = None,
+    ) -> list[tuple[float, float, float]] | None:
+        self._check_cancel(cancel_check)
+        with self._lock:
+            self._check_cancel(cancel_check)
+            if self._tasks_pose_failed:
+                return None
+            try:
+                from mediapipe.tasks import python as mp_python  # type: ignore[import-not-found]
+                from mediapipe.tasks.python import vision as mp_vision  # type: ignore[import-not-found]
+            except Exception:
+                self._tasks_pose_failed = True
+                return None
+
+            if self._tasks_pose_landmarker is None:
+                pose_model = self._ensure_model_asset(
+                    "pose_landmarker_lite.task",
+                    COLABONE_POSE_LANDMARKER_URL,
+                    cancel_check=cancel_check,
+                )
+                if pose_model is None:
+                    return None
+                try:
+                    pose_opts = mp_vision.PoseLandmarkerOptions(
+                        base_options=mp_python.BaseOptions(model_asset_path=str(pose_model)),
+                        num_poses=1,
+                        min_pose_detection_confidence=0.4,
+                        min_pose_presence_confidence=0.4,
+                    )
+                    self._tasks_pose_landmarker = mp_vision.PoseLandmarker.create_from_options(pose_opts)
+                except Exception as exc:
+                    LOGGER.info("MediaPipe Tasks PoseLandmarker init failed: %s", exc)
+                    if self.allow_download and "pose_landmarker_lite.task" not in self._asset_repaired:
+                        self._asset_repaired.add("pose_landmarker_lite.task")
+                        self._asset_retry_after.pop("pose_landmarker_lite.task", None)
+                        try:
+                            pose_model.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        fresh_pose = self._ensure_model_asset(
+                            "pose_landmarker_lite.task",
+                            COLABONE_POSE_LANDMARKER_URL,
+                            cancel_check=cancel_check,
+                        )
+                        if fresh_pose is None:
+                            return None
+                        try:
+                            pose_opts = mp_vision.PoseLandmarkerOptions(
+                                base_options=mp_python.BaseOptions(model_asset_path=str(fresh_pose)),
+                                num_poses=1,
+                                min_pose_detection_confidence=0.4,
+                                min_pose_presence_confidence=0.4,
+                            )
+                            self._tasks_pose_landmarker = (
+                                mp_vision.PoseLandmarker.create_from_options(pose_opts)
+                            )
+                        except Exception as retry_exc:
+                            LOGGER.info(
+                                "MediaPipe Tasks PoseLandmarker init failed after re-download: %s",
+                                retry_exc,
+                            )
+                            self._tasks_pose_failed = True
+                            return None
+                    else:
+                        self._tasks_pose_failed = True
+                        return None
+
+            self._check_cancel(cancel_check)
+            try:
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_array)
+                pres = self._tasks_pose_landmarker.detect(mp_image)
+            except Exception as exc:
+                LOGGER.info("MediaPipe Tasks pose detection failed: %s", exc)
+                return None
+
+        full_w = det_w * scale_x
+        full_h = det_h * scale_y
+        poses = getattr(pres, "pose_landmarks", None) or []
+        if not poses:
+            return []
+        return [
+            (
+                float(lm.x) * full_w,
+                float(lm.y) * full_h,
+                self._extract_pose_visibility(lm),
+            )
+            for lm in poses[0]
+        ]
+
+    def _detect_pose_with_solutions(
+        self, mp: Any, rgb_array: Any, det_w: int, det_h: int, scale_x: float, scale_y: float
+    ) -> list[tuple[float, float, float]] | None:
+        solutions = getattr(mp, "solutions", None)
+        if solutions is None or not hasattr(solutions, "pose"):
+            return None
+        full_w = det_w * scale_x
+        full_h = det_h * scale_y
+        try:
+            with solutions.pose.Pose(
+                static_image_mode=True,
+                model_complexity=0,
+                min_detection_confidence=0.4,
+            ) as pd:
+                pres = pd.process(rgb_array)
+                lm_set = getattr(pres, "pose_landmarks", None)
+                if lm_set is None or not getattr(lm_set, "landmark", None):
+                    return []
+                return [
+                    (
+                        float(lm.x) * full_w,
+                        float(lm.y) * full_h,
+                        self._extract_pose_visibility(lm),
+                    )
+                    for lm in lm_set.landmark
+                ]
+        except Exception as exc:
+            LOGGER.info("MediaPipe solutions pose detection failed: %s", exc)
+            return None
+
+    def detect_pose_landmarks(
+        self,
+        image_path: Path,
+        *,
+        cancel_check: Callable[[], None] | None = None,
+    ) -> tuple[list[tuple[float, float, float]], str]:
+        self._check_cancel(cancel_check)
+        if self._pose_detector_fn is not None:
+            lms, backend = self._pose_detector_fn(image_path)
+            return list(lms or []), str(backend or "custom_pose")
+        if self._detector_fn is not None:
+            return [], "unavailable"
+
+        mp = self._load_mediapipe(cancel_check=cancel_check)
+        if mp is None:
+            return [], "unavailable"
+
+        from PIL import Image, ImageOps
+
+        self._check_cancel(cancel_check)
+        with Image.open(image_path) as raw_im:
+            raw_im.load()
+            rgb_im = ImageOps.exif_transpose(raw_im).convert("RGB")
+        img_w, img_h = rgb_im.size
+        max_side = max(img_w, img_h)
+        if max_side > 1280:
+            ratio = 1280.0 / float(max_side)
+            det_w = max(64, int(round(img_w * ratio)))
+            det_h = max(64, int(round(img_h * ratio)))
+            det_im = rgb_im.resize((det_w, det_h), Image.Resampling.BILINEAR)
+        else:
+            det_w, det_h = img_w, img_h
+            det_im = rgb_im
+        scale_x = float(img_w) / float(det_w)
+        scale_y = float(img_h) / float(det_h)
+
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+
+            rgb_array = np.ascontiguousarray(np.asarray(det_im, dtype=np.uint8))
+        except Exception:
+            return [], "unavailable"
+
+        tasks_lms = self._detect_pose_with_tasks(
+            mp, rgb_array, det_w, det_h, scale_x, scale_y, cancel_check=cancel_check
+        )
+        if tasks_lms is not None:
+            return tasks_lms, "mediapipe_tasks_pose"
+
+        self._check_cancel(cancel_check)
+        sol_lms = self._detect_pose_with_solutions(mp, rgb_array, det_w, det_h, scale_x, scale_y)
+        if sol_lms is not None:
+            return sol_lms, "mediapipe_solutions_pose"
+
+        return [], "unavailable"
+
+    def infer_model_reference_profile(
+        self,
+        model_paths: list[Path],
+        *,
+        cancel_check: Callable[[], None] | None = None,
+    ) -> ColabOneModelReferenceProfile:
+        """Estimate child-vs-adult anthropometric tier and baseline hand-to-face ratio from model photos."""
+        self._check_cancel(cancel_check)
+        if not model_paths:
+            return ColabOneModelReferenceProfile()
+
+        def _median(vals: list[float]) -> float | None:
+            if not vals:
+                return None
+            ordered = sorted(vals)
+            mid = len(ordered) // 2
+            if len(ordered) % 2 == 1:
+                return ordered[mid]
+            return (ordered[mid - 1] + ordered[mid]) * 0.5
+
+        heads_samples: list[float] = []
+        torso_samples: list[float] = []
+        shoulder_samples: list[float] = []
+        wrist_drop_samples: list[float] = []
+        h2f_samples: list[float] = []
+        a2f_samples: list[float] = []
+        last_backend = "unavailable"
+
+        for raw_path in model_paths[:2]:
+            self._check_cancel(cancel_check)
+            path = Path(raw_path)
+            if not path.is_file():
+                continue
+            try:
+                face, hands, backend, (img_w, img_h) = self.inspect_image(
+                    path, cancel_check=cancel_check
+                )
+            except ColabOneCancelledError:
+                raise
+            except Exception:
+                continue
+            if backend != "unavailable":
+                last_backend = backend
+            if face is None or face.height < 12.0 or face.width < 12.0 or img_h < 64:
+                continue
+
+            fx0, fy0, fx1, fy1 = face.bbox
+            face_cy = (fy0 + fy1) * 0.5
+            for hand in hands:
+                eff_len = hand.hand_len if hand.hand_len > 0 else max(hand.width, hand.height)
+                if eff_len < 16.0:
+                    continue
+                h2f = eff_len / face.height
+                if 0.48 <= h2f <= 1.30:
+                    h2f_samples.append(h2f)
+                if face.area >= 64.0:
+                    a2f = hand.effective_area / face.area
+                    if 0.10 <= a2f <= 1.25:
+                        a2f_samples.append(a2f)
+                # Hanging downward hand check for zero-pose fallback calibration.
+                if len(hand.landmarks) >= 21:
+                    wy = hand.landmarks[0][1]
+                    tip_y = hand.landmarks[12][1]
+                    if wy > fy1 + face.height * 1.35 and tip_y > wy + eff_len * 0.35:
+                        wdrop = (wy - face_cy) / face.height
+                        if 1.6 <= wdrop <= 6.5:
+                            wrist_drop_samples.append(wdrop)
+
+            try:
+                pose_lms, pose_backend = self.detect_pose_landmarks(
+                    path, cancel_check=cancel_check
+                )
+            except ColabOneCancelledError:
+                raise
+            except Exception:
+                pose_lms, pose_backend = [], "unavailable"
+            if pose_backend != "unavailable" and last_backend == "unavailable":
+                last_backend = pose_backend
+
+            if len(pose_lms) >= 31:
+                def _pose_pt_in_frame(
+                    pt: tuple[float, float, float],
+                    min_vis: float,
+                    *,
+                    max_y_frac: float = 0.99,
+                ) -> bool:
+                    px, py, pv = pt
+                    return (
+                        math.isfinite(px)
+                        and math.isfinite(py)
+                        and math.isfinite(pv)
+                        and pv >= min_vis
+                        and 0.0 <= px <= float(img_w)
+                        and 0.0 < py < float(img_h) * max_y_frac
+                    )
+
+                # Signal A: Full-body crown-to-ankle stature in full-head units (upright standing only:
+                # require in-frame hips -> knees -> ankles extending downward so seated/crouching adults
+                # never appear short and trigger false pediatric classification).
+                ankle_ys = [
+                    pose_lms[idx][1]
+                    for idx in (27, 28, 29, 30)
+                    if _pose_pt_in_frame(pose_lms[idx], 0.50, max_y_frac=0.985)
+                    and pose_lms[idx][1] > fy1 + face.height * 2.2
+                ]
+                l_hip, r_hip = pose_lms[23], pose_lms[24]
+                l_knee, r_knee = pose_lms[25], pose_lms[26]
+                legs_extended_upright = False
+                if (
+                    len(ankle_ys) >= 2
+                    and _pose_pt_in_frame(l_hip, 0.45)
+                    and _pose_pt_in_frame(r_hip, 0.45)
+                    and _pose_pt_in_frame(l_knee, 0.45)
+                    and _pose_pt_in_frame(r_knee, 0.45)
+                ):
+                    mid_hip_y = (l_hip[1] + r_hip[1]) * 0.5
+                    mid_knee_y = (l_knee[1] + r_knee[1]) * 0.5
+                    ankle_y = max(ankle_ys)
+                    if (
+                        (mid_knee_y - mid_hip_y) >= face.height * 0.85
+                        and (ankle_y - mid_knee_y) >= face.height * 0.85
+                    ):
+                        legs_extended_upright = True
+                if legs_extended_upright:
+                    ankle_y = max(ankle_ys)
+                    crown_y = max(0.0, fy0 - face.height * 0.35)
+                    full_head_h = max(face.height * 1.32, fy1 - crown_y)
+                    heads_tall = (ankle_y - crown_y) / full_head_h
+                    if 2.8 <= heads_tall <= 10.5:
+                        heads_samples.append(heads_tall)
+
+                # Signal B: Upper-body shoulder-to-face & torso-to-face ratios (works on half-body portraits).
+                # Require hips genuinely inside the visible frame (<96% height) so waist-cropped adult
+                # portraits with extrapolated bottom-edge hips never yield artificially short torsos.
+                l_sh, r_sh = pose_lms[11], pose_lms[12]
+                if _pose_pt_in_frame(l_sh, 0.55) and _pose_pt_in_frame(r_sh, 0.55):
+                    sh_dx = abs(l_sh[0] - r_sh[0])
+                    if sh_dx >= face.width * 0.65:
+                        sh_span = _dist2d((l_sh[0], l_sh[1]), (r_sh[0], r_sh[1]))
+                        sh_ratio = sh_span / face.width
+                        if 0.9 <= sh_ratio <= 4.5:
+                            shoulder_samples.append(sh_ratio)
+                    if (
+                        _pose_pt_in_frame(l_hip, 0.50, max_y_frac=0.96)
+                        and _pose_pt_in_frame(r_hip, 0.50, max_y_frac=0.96)
+                    ):
+                        mid_sh_y = (l_sh[1] + r_sh[1]) * 0.5
+                        mid_hip_y = (l_hip[1] + r_hip[1]) * 0.5
+                        if mid_hip_y > mid_sh_y + face.height * 0.8:
+                            torso_ratio = (mid_hip_y - mid_sh_y) / face.height
+                            if 1.2 <= torso_ratio <= 5.5:
+                                torso_samples.append(torso_ratio)
+
+        med_heads = _median(heads_samples)
+        med_torso = _median(torso_samples)
+        med_shoulder = _median(shoulder_samples)
+        med_wdrop = _median(wrist_drop_samples)
+        med_h2f = _median(h2f_samples)
+        med_a2f = _median(a2f_samples)
+
+        inferred = "auto"
+        reason = ""
+        if med_heads is not None:
+            if med_heads < 4.65:
+                inferred = "kids_toddler"
+                reason = f"stature({med_heads:.2f}_heads)"
+            elif med_heads < 5.75:
+                inferred = "kids_young"
+                reason = f"stature({med_heads:.2f}_heads)"
+            elif med_heads < 6.55:
+                inferred = "kids_older"
+                reason = f"stature({med_heads:.2f}_heads)"
+            else:
+                reason = f"adult_stature({med_heads:.2f}_heads)"
+        elif med_torso is not None and med_shoulder is not None:
+            if med_torso < 2.20 and med_shoulder < 1.60:
+                inferred = "kids_toddler"
+                reason = f"upper_body(torso={med_torso:.2f},shoulder={med_shoulder:.2f})"
+            elif med_torso < 2.68 and med_shoulder < 1.92:
+                inferred = "kids_young"
+                reason = f"upper_body(torso={med_torso:.2f},shoulder={med_shoulder:.2f})"
+            elif med_torso < 2.95 and med_shoulder < 2.12:
+                inferred = "kids_older"
+                reason = f"upper_body(torso={med_torso:.2f},shoulder={med_shoulder:.2f})"
+            else:
+                reason = f"adult_upper_body(torso={med_torso:.2f},shoulder={med_shoulder:.2f})"
+        elif med_wdrop is not None and med_h2f is not None and len(wrist_drop_samples) >= 2:
+            if med_wdrop <= 2.65 and med_h2f <= 0.74:
+                inferred = "kids_toddler"
+                reason = f"hanging_hands(drop={med_wdrop:.2f},h2f={med_h2f:.2f})"
+            elif med_wdrop <= 3.55 and med_h2f <= 0.80:
+                inferred = "kids_young"
+                reason = f"hanging_hands(drop={med_wdrop:.2f},h2f={med_h2f:.2f})"
+            elif med_wdrop <= 4.05 and med_h2f <= 0.86:
+                inferred = "kids_older"
+                reason = f"hanging_hands(drop={med_wdrop:.2f},h2f={med_h2f:.2f})"
+
+        return ColabOneModelReferenceProfile(
+            inferred_audience=inferred,
+            ref_hand_to_face=med_h2f,
+            ref_area_to_face=med_a2f,
+            heads_tall=med_heads,
+            torso_to_face=med_torso,
+            shoulder_to_face=med_shoulder,
+            wrist_drop_to_face=med_wdrop,
+            detector_backend=last_backend,
+            reason=reason,
+        )
+
 
 def _issue_severity_by_hand_index(audit: ColabOneHandAuditResult) -> dict[int, float]:
     """Map each hand index in audit.hands to its anatomical anomaly severity (0.0 if unflagged)."""
@@ -1422,7 +2181,7 @@ def _issue_severity_by_hand_index(audit: ColabOneHandAuditResult) -> dict[int, f
                     break
         if idx is None:
             continue
-        sev = 0.0 if issue.reasons == ("always_refine",) else issue.severity
+        sev = 0.0 if issue.reasons in (("always_refine",), ("pediatric_skin_polish",)) else issue.severity
         out[idx] = max(out[idx], sev)
     return out
 
@@ -1567,6 +2326,90 @@ class ColabOneFashionHandGuard:
             except OSError:
                 continue
 
+    def inspect_model_reference_profile(
+        self,
+        model_paths: list[Path],
+        *,
+        cancel_check: Callable[[], None] | None = None,
+    ) -> ColabOneModelReferenceProfile:
+        try:
+            return self.inspector.infer_model_reference_profile(
+                model_paths, cancel_check=cancel_check
+            )
+        except ColabOneCancelledError:
+            raise
+        except Exception as exc:
+            LOGGER.info("Model reference profile inspection skipped: %s", exc)
+            return ColabOneModelReferenceProfile()
+
+    @staticmethod
+    def _format_hand_metrics_note(issue: ColabOneHandIssue) -> str:
+        parts: list[str] = []
+        if issue.hand_to_face is not None:
+            parts.append(f"手脸比 {issue.hand_to_face:.2f}")
+        if issue.finger_to_palm is not None:
+            parts.append(f"指掌比 {issue.finger_to_palm:.2f}")
+        if issue.area_to_face is not None:
+            parts.append(f"面积比 {issue.area_to_face:.2f}")
+        return "，".join(parts)
+
+    @staticmethod
+    def _find_issue_for_hand_index(
+        audit_res: ColabOneHandAuditResult, hand_idx: int
+    ) -> ColabOneHandIssue | None:
+        if hand_idx < 0 or hand_idx >= len(audit_res.hands):
+            return None
+        target_hand = audit_res.hands[hand_idx]
+        for item in audit_res.flagged:
+            if item.hand is target_hand or item.hand == target_hand:
+                return item
+        return None
+
+    def _upload_shot_scale_ref(
+        self,
+        shot_path: Path,
+        work_dir: Path,
+        shot_id: str,
+        suffix: str,
+        *,
+        base_img: Any = None,
+        erase_hand: ColabOneHandDetection | None = None,
+        face_bbox: tuple[float, float, float, float] | None = None,
+    ) -> str | None:
+        from PIL import Image, ImageOps
+
+        if base_img is not None:
+            im = base_img.convert("RGB").copy()
+        else:
+            with Image.open(shot_path) as raw_im:
+                raw_im.load()
+                im = ImageOps.exif_transpose(raw_im).convert("RGB")
+        if erase_hand is not None:
+            # Neutralize the oversized target hand in <Picture 2> as well so multi-image
+            # cross-attention cannot copy the giant adult hand silhouette back into <Picture 1>,
+            # while keeping the child's face, dress, lighting, and background 100% intact.
+            erase_box = compute_colabone_hand_refine_crop_box(
+                im.size, erase_hand.bbox, scale_factor=2.4
+            )
+            erased_patch = prepare_colabone_hand_refine_input_crop(
+                im,
+                erase_box,
+                erase_hand,
+                face_bbox=face_bbox,
+                erase_oversized=True,
+            )
+            im.paste(erased_patch, (erase_box[0], erase_box[1]))
+        max_side = max(im.size)
+        if max_side > 1280:
+            ratio = 1280.0 / float(max_side)
+            im = im.resize(
+                (max(64, int(round(im.size[0] * ratio))), max(64, int(round(im.size[1] * ratio)))),
+                Image.Resampling.LANCZOS,
+            )
+        ref_local = work_dir / f"colabone_hand_shotref_{shot_id}_{suffix}.png"
+        im.save(ref_local, format="PNG")
+        return self.comfy._upload_input_file(ref_local.name, ref_local)
+
     def maybe_refine_shot(
         self,
         *,
@@ -1583,6 +2426,8 @@ class ColabOneFashionHandGuard:
         seed: int = 42,
         shot_label: str = "",
         progress_range: tuple[float, float] | None = None,
+        ref_hand_to_face: float | None = None,
+        polish_pediatric_hands: bool = False,
     ) -> ColabOneHandRefineOutcome:
         mode = resolve_colabone_hand_guard_mode(guard_mode)
         if mode == "off":
@@ -1624,16 +2469,86 @@ class ColabOneFashionHandGuard:
                 final_flagged=0,
             )
 
+        from .fashion_tryon import (
+            is_colabone_pediatric_audience,
+            resolve_colabone_effective_fashion_audience,
+        )
+
+        effective_aud = resolve_colabone_effective_fashion_audience(
+            model_audience, pose_body_type=pose_body_type
+        )
+        is_pediatric = is_colabone_pediatric_audience(effective_aud)
+
         audit = evaluate_colabone_hand_proportions(
             face,
             hands,
             image_size=img_size,
-            model_audience=model_audience,
+            model_audience=effective_aud,
             guard_mode=mode,
             pose_body_type=pose_body_type,
             detector_backend=backend,
+            ref_hand_to_face=ref_hand_to_face,
         )
-        if backend == "unavailable" or not audit.flagged:
+        if backend == "unavailable":
+            return ColabOneHandRefineOutcome(
+                image_path=image_path,
+                refined_count=0,
+                rolled_back_count=0,
+                detector_backend=backend,
+                initial_flagged=0,
+                final_flagged=0,
+            )
+
+        targets: list[ColabOneHandIssue] = list(
+            audit.flagged[:COLABONE_HAND_GUARD_MAX_HANDS_PER_SHOT]
+        )
+        # In pediatric extreme-precision mode, every visible hand on non-back child shots
+        # gets either proportion-shrink rebuild (if flagged) or baby-skin & anti-halo polish
+        # (if already well-proportioned).
+        if (
+            polish_pediatric_hands
+            and is_pediatric
+            and len(targets) < COLABONE_HAND_GUARD_MAX_HANDS_PER_SHOT
+        ):
+            img_w, img_h = max(1, int(img_size[0])), max(1, int(img_size[1]))
+            min_hand_span = max(24.0, min(img_w, img_h) * 0.015)
+            already_targeted = {id(item.hand) for item in targets}
+            for hand in audit.hands:
+                if len(targets) >= COLABONE_HAND_GUARD_MAX_HANDS_PER_SHOT:
+                    break
+                if id(hand) in already_targeted:
+                    continue
+                span = max(hand.width, hand.height, hand.hand_len)
+                if span < min_hand_span:
+                    continue
+                h2f = (
+                    (hand.hand_len if hand.hand_len > 0 else max(hand.width, hand.height)) / face.height
+                    if face is not None and face.height >= 8.0
+                    else None
+                )
+                a2f = (
+                    hand.effective_area / face.area
+                    if face is not None and face.area >= 64.0
+                    else None
+                )
+                palm_denom = max(hand.palm_len, hand.palm_width * 0.92)
+                f2p = (
+                    hand.middle_finger_len / palm_denom
+                    if palm_denom >= 4.0 and hand.middle_finger_len >= 2.0
+                    else None
+                )
+                targets.append(
+                    ColabOneHandIssue(
+                        hand=hand,
+                        hand_to_face=h2f,
+                        finger_to_palm=f2p,
+                        area_to_face=a2f,
+                        severity=0.0,
+                        reasons=("pediatric_skin_polish",),
+                    )
+                )
+
+        if not targets:
             return ColabOneHandRefineOutcome(
                 image_path=image_path,
                 refined_count=0,
@@ -1649,15 +2564,22 @@ class ColabOneFashionHandGuard:
         current_path = image_path
         current_audit = audit
         refined_count = 0
+        polished_count = 0
         rolled_back_count = 0
-        targets = list(audit.flagged[:COLABONE_HAND_GUARD_MAX_HANDS_PER_SHOT])
         shot_id = str(shot.get("id") or "shot")
+        note_label = shot_label or str(shot.get("label") or shot_id)
+        refine_steps = max(COLABONE_HAND_REFINE_MIN_STEPS, min(16, int(steps)))
 
         for h_idx, issue in enumerate(targets, 1):
             task.check()
+            is_skin_polish = issue.reasons == ("pediatric_skin_polish",)
+            is_always_only = issue.reasons == ("always_refine",)
+            is_proportion_issue = not is_skin_polish and not is_always_only
+
+            active_issue = issue
             active_target_hand = issue.hand
             target_before_idx = _find_hand_index(current_audit.hands, issue.hand)
-            baseline_sev = issue.severity
+            baseline_sev = 0.0 if (is_skin_polish or is_always_only) else issue.severity
             if h_idx > 1 and refined_count > 0:
                 # Re-establish 1-to-1 correspondence from initial audit.hands to current_audit.hands
                 # so overlapping crops (e.g. clasped/nearby hands) that already fixed this hand skip
@@ -1671,10 +2593,13 @@ class ColabOneFashionHandGuard:
                 active_target_hand = current_audit.hands[live_idx]
                 live_sev_map = _issue_severity_by_hand_index(current_audit)
                 live_sev = live_sev_map.get(live_idx, 0.0)
-                if mode == "auto" and live_sev <= 0.0:
+                if is_proportion_issue and mode == "auto" and live_sev <= 0.0:
                     continue
-                if issue.reasons != ("always_refine",):
+                if is_proportion_issue:
                     baseline_sev = live_sev
+                    live_issue = self._find_issue_for_hand_index(current_audit, live_idx)
+                    if live_issue is not None:
+                        active_issue = live_issue
 
             if target_before_idx is None:
                 continue
@@ -1688,161 +2613,300 @@ class ColabOneFashionHandGuard:
                     pr_lo + pr_span * (h_idx / len(targets)),
                 )
 
-            temp_inputs: list[str] = []
-            raw_refine_out: list[dict[str, Any]] | None = None
-            try:
-                with Image.open(current_path) as cur_raw:
-                    cur_raw.load()
-                    base_im = ImageOps.exif_transpose(cur_raw).convert("RGB")
-                crop_box = compute_colabone_hand_refine_crop_box(base_im.size, active_target_hand.bbox)
-                crop_im = base_im.crop(crop_box)
-                crop_local = work_dir / f"colabone_hand_crop_{shot_id}_{h_idx}.png"
-                crop_im.save(crop_local, format="PNG")
+            max_attempts = COLABONE_HAND_REFINE_MAX_ATTEMPTS if is_proportion_issue else 1
+            hand_improved = False
+            initial_sev_for_log = baseline_sev
+            final_sev_for_log = baseline_sev
+            last_metrics_str = self._format_hand_metrics_note(active_issue)
 
-                uploaded_crop = self.comfy._upload_input_file(crop_local.name, crop_local)
-                if not uploaded_crop:
-                    continue
-                temp_inputs.append(uploaded_crop)
-
-                ref_list = [uploaded_crop]
-                has_model_ref = False
-                if primary_model_comfy_name:
-                    ref_list.append(primary_model_comfy_name)
-                    has_model_ref = True
-
-                refine_prompt = build_minimax_h3_hand_refine_prompt(
-                    model_audience,
-                    issue,
-                    pose_body_type=pose_body_type,
-                    has_model_ref=has_model_ref,
-                )
-                refine_seed = (int(seed) + 7919 * h_idx) % 2_147_483_648
-                refine_graph = build_minimax_h3_tryon_workflow(
-                    reference_images=ref_list,
-                    prompt_text=refine_prompt,
-                    width=COLABONE_HAND_REFINE_RESOLUTION,
-                    height=COLABONE_HAND_REFINE_RESOLUTION,
-                    minimax_dit=filenames["minimax_dit"],
-                    minimax_clip=filenames["minimax_clip"],
-                    minimax_vae=filenames["minimax_vae"],
-                    steps=max(4, min(16, int(steps))),
-                    seed=refine_seed,
-                    filename_prefix=f"colabone_hand_refine_{shot_id}_{h_idx}",
-                )
-
-                note_label = shot_label or str(shot.get("label") or shot_id)
-                task.note(
-                    f"手部比例质检触发局部精修（{note_label} · 手部 {h_idx}/{len(targets)}）"
-                )
-                raw_refine_out = self.comfy._execute_single_prompt(
-                    task,
-                    wf,
-                    refine_graph,
-                    progress_range=hand_progress_range,
-                    segment_label=f"{note_label} · 手部比例精修 {h_idx}/{len(targets)}",
-                    save_to_store=False,
-                    output_dir=work_dir,
-                )
+            for attempt_idx in range(1, max_attempts + 1):
                 task.check()
-                if not raw_refine_out:
-                    continue
+                temp_inputs: list[str] = []
+                raw_refine_out: list[dict[str, Any]] | None = None
+                try:
+                    with Image.open(current_path) as cur_raw:
+                        cur_raw.load()
+                        base_im = ImageOps.exif_transpose(cur_raw).convert("RGB")
+                    active_face = current_audit.face or audit.face
+                    face_bbox_tuple = active_face.bbox if active_face is not None else None
 
-                refined_patch_path = Path(raw_refine_out[0]["path"])
-                with Image.open(refined_patch_path) as patch_raw:
-                    patch_raw.load()
-                    patch_im = ImageOps.exif_transpose(patch_raw).convert("RGB")
-
-                active_face = current_audit.face or audit.face
-                stitched_im = stitch_colabone_refined_hand_patch(
-                    base_im,
-                    patch_im,
-                    crop_box,
-                    active_target_hand.bbox,
-                    face_bbox=active_face.bbox if active_face is not None else None,
-                )
-                candidate_path = work_dir / f"colabone_hand_stitched_{shot_id}_{h_idx}.png"
-                stitched_im.save(candidate_path, format="PNG")
-
-                # Re-audit stitched candidate and roll back automatically if metrics did not improve.
-                after_face, after_hands, after_backend, after_size = self.inspector.inspect_image(
-                    candidate_path, cancel_check=task.check
-                )
-                # Facial pixels are locked by stitch_colabone_refined_hand_patch; always reuse the
-                # unified reference face box when available so hand-to-face and area-to-face ratios
-                # use the exact same denominator before and after refinement (zero BlazeFace jitter).
-                eval_after_face = active_face if active_face is not None else after_face
-
-                after_audit = evaluate_colabone_hand_proportions(
-                    eval_after_face,
-                    after_hands,
-                    image_size=after_size,
-                    model_audience=model_audience,
-                    guard_mode="auto",
-                    pose_body_type=pose_body_type,
-                    detector_backend=after_backend,
-                )
-
-                # Build strict 1-to-1 hand correspondence so:
-                # 1. Erasing the target hand next to another healthy hand can NEVER borrow that
-                #    bystander hand's 0.0 severity.
-                # 2. No previously visible hand disappears and no bystander hand degrades.
-                # 3. No extra unmatched/hallucinated hand appears overlapping the edited crop or with anomalies.
-                # 4. All triggering ratio metrics remain measurable and comparable after refinement.
-                before_sev_map = _issue_severity_by_hand_index(current_audit)
-                after_sev_map = _issue_severity_by_hand_index(after_audit)
-                hand_match = _match_hands_one_to_one(current_audit.hands, after_audit.hands)
-                matched_after_idx = hand_match.get(target_before_idx)
-                matched_after_set = set(hand_match.values())
-                cx0, cy0, cx1, cy1 = crop_box
-
-                accepted = False
-                if (
-                    matched_after_idx is not None
-                    and len(after_audit.hands) >= len(current_audit.hands)
-                    and len(hand_match) == len(current_audit.hands)
-                ):
-                    matched_after_hand = after_audit.hands[matched_after_idx]
-                    bystanders_ok = all(
-                        after_sev_map.get(ai, 0.0) <= before_sev_map.get(bi, 0.0) + 0.05
-                        for bi, ai in hand_match.items()
-                        if bi != target_before_idx
+                    if is_proportion_issue:
+                        scale_factor = 3.4 if attempt_idx == 1 else (3.4 if hand_improved else 3.9)
+                    else:
+                        scale_factor = 2.8
+                    crop_box = compute_colabone_hand_refine_crop_box(
+                        base_im.size,
+                        active_target_hand.bbox,
+                        scale_factor=scale_factor,
                     )
-                    unmatched_extra_ok = True
-                    for ai, ah in enumerate(after_audit.hands):
-                        if ai in matched_after_set:
-                            continue
-                        ax0, ay0, ax1, ay1 = ah.bbox
-                        overlaps_crop = not (ax1 < cx0 or ax0 > cx1 or ay1 < cy0 or ay0 > cy1)
-                        if overlaps_crop or after_sev_map.get(ai, 0.0) > 0.0:
-                            unmatched_extra_ok = False
+                    crop_im = prepare_colabone_hand_refine_input_crop(
+                        base_im,
+                        crop_box,
+                        active_target_hand,
+                        face_bbox=face_bbox_tuple,
+                        erase_oversized=is_proportion_issue,
+                    )
+                    crop_local = (
+                        work_dir
+                        / (
+                            f"colabone_hand_crop_{shot_id}_{h_idx}.png"
+                            if attempt_idx == 1
+                            else f"colabone_hand_crop_{shot_id}_a{attempt_idx}_{h_idx}.png"
+                        )
+                    )
+                    crop_im.save(crop_local, format="PNG")
+
+                    uploaded_crop = self.comfy._upload_input_file(crop_local.name, crop_local)
+                    if not uploaded_crop:
+                        break
+                    temp_inputs.append(uploaded_crop)
+
+                    ref_list = [uploaded_crop]
+                    has_full_shot_ref = False
+                    uploaded_shot_ref = self._upload_shot_scale_ref(
+                        current_path,
+                        work_dir,
+                        shot_id,
+                        f"{h_idx}_a{attempt_idx}",
+                        base_img=base_im,
+                        erase_hand=active_target_hand if is_proportion_issue else None,
+                        face_bbox=face_bbox_tuple,
+                    )
+                    if uploaded_shot_ref:
+                        temp_inputs.append(uploaded_shot_ref)
+                        ref_list.append(uploaded_shot_ref)
+                        has_full_shot_ref = True
+
+                    has_model_ref = False
+                    if primary_model_comfy_name:
+                        ref_list.append(primary_model_comfy_name)
+                        has_model_ref = True
+
+                    refine_prompt = build_minimax_h3_hand_refine_prompt(
+                        effective_aud,
+                        active_issue,
+                        pose_body_type=pose_body_type,
+                        has_model_ref=has_model_ref,
+                        has_full_shot_ref=has_full_shot_ref,
+                        erased_guide=is_proportion_issue,
+                        skin_polish_only=is_skin_polish,
+                        target_hand_to_face=ref_hand_to_face,
+                    )
+                    refine_seed = (
+                        int(seed) + 7919 * h_idx + 104729 * (attempt_idx - 1)
+                    ) % 2_147_483_648
+                    refine_graph = build_minimax_h3_tryon_workflow(
+                        reference_images=ref_list,
+                        prompt_text=refine_prompt,
+                        width=COLABONE_HAND_REFINE_RESOLUTION,
+                        height=COLABONE_HAND_REFINE_RESOLUTION,
+                        minimax_dit=filenames["minimax_dit"],
+                        minimax_clip=filenames["minimax_clip"],
+                        minimax_vae=filenames["minimax_vae"],
+                        steps=refine_steps,
+                        seed=refine_seed,
+                        filename_prefix=(
+                            f"colabone_hand_refine_{shot_id}_{h_idx}"
+                            if attempt_idx == 1
+                            else f"colabone_hand_refine_{shot_id}_a{attempt_idx}_{h_idx}"
+                        ),
+                    )
+
+                    if attempt_idx == 1:
+                        action_zh = (
+                            "童模手部奶肌与细节精修"
+                            if is_skin_polish
+                            else "手部比例质检触发擦除重绘精修"
+                        )
+                        metric_suffix = f" · {last_metrics_str}" if last_metrics_str else ""
+                        task.note(
+                            f"{action_zh}（{note_label} · 档位 {effective_aud} · 手部 {h_idx}/{len(targets)}{metric_suffix}）"
+                        )
+                    else:
+                        task.note(
+                            f"手部比例尚未完全收敛，执行第 {attempt_idx}/{max_attempts} 轮深度精修（{note_label} · 手部 {h_idx}/{len(targets)}）"
+                        )
+
+                    seg_title = (
+                        f"{note_label} · 手部奶肌精修 {h_idx}/{len(targets)}"
+                        if is_skin_polish
+                        else (
+                            f"{note_label} · 手部比例精修 {h_idx}/{len(targets)}"
+                            if attempt_idx == 1
+                            else f"{note_label} · 手部比例精修 {h_idx}/{len(targets)}（第 {attempt_idx} 轮）"
+                        )
+                    )
+                    attempt_progress_range = hand_progress_range
+                    if hand_progress_range is not None and max_attempts > 1:
+                        pr_lo, pr_hi = hand_progress_range
+                        pr_mid = pr_lo + (pr_hi - pr_lo) * 0.55
+                        attempt_progress_range = (
+                            (pr_lo, pr_mid) if attempt_idx == 1 else (pr_mid, pr_hi)
+                        )
+
+                    raw_refine_out = self.comfy._execute_single_prompt(
+                        task,
+                        wf,
+                        refine_graph,
+                        progress_range=attempt_progress_range,
+                        segment_label=seg_title,
+                        save_to_store=False,
+                        output_dir=work_dir,
+                    )
+                    task.check()
+                    if not raw_refine_out:
+                        continue
+
+                    refined_patch_path = Path(raw_refine_out[0]["path"])
+                    with Image.open(refined_patch_path) as patch_raw:
+                        patch_raw.load()
+                        patch_im = ImageOps.exif_transpose(patch_raw).convert("RGB")
+
+                    stitched_im = stitch_colabone_refined_hand_patch(
+                        base_im,
+                        patch_im,
+                        crop_box,
+                        active_target_hand.bbox,
+                        face_bbox=face_bbox_tuple,
+                        hand_landmarks=active_target_hand.landmarks,
+                    )
+                    candidate_path = (
+                        work_dir / f"colabone_hand_stitched_{shot_id}_{h_idx}.png"
+                        if attempt_idx == 1
+                        else work_dir / f"colabone_hand_stitched_{shot_id}_a{attempt_idx}_{h_idx}.png"
+                    )
+                    stitched_im.save(candidate_path, format="PNG")
+
+                    # Re-audit stitched candidate and roll back automatically if metrics did not improve.
+                    after_face, after_hands, after_backend, after_size = self.inspector.inspect_image(
+                        candidate_path, cancel_check=task.check
+                    )
+                    # Facial pixels are locked by stitch_colabone_refined_hand_patch; always reuse the
+                    # unified reference face box when available so hand-to-face and area-to-face ratios
+                    # use the exact same denominator before and after refinement (zero BlazeFace jitter).
+                    eval_after_face = active_face if active_face is not None else after_face
+
+                    after_audit = evaluate_colabone_hand_proportions(
+                        eval_after_face,
+                        after_hands,
+                        image_size=after_size,
+                        model_audience=effective_aud,
+                        guard_mode="auto",
+                        pose_body_type=pose_body_type,
+                        detector_backend=after_backend,
+                        ref_hand_to_face=ref_hand_to_face,
+                    )
+
+                    # Build strict 1-to-1 hand correspondence so:
+                    # 1. Erasing the target hand next to another healthy hand can NEVER borrow that
+                    #    bystander hand's 0.0 severity.
+                    # 2. No previously visible hand disappears and no bystander hand degrades.
+                    # 3. No extra unmatched/hallucinated hand appears overlapping the edited crop or with anomalies.
+                    # 4. All triggering ratio metrics remain measurable and comparable after refinement.
+                    before_sev_map = _issue_severity_by_hand_index(current_audit)
+                    after_sev_map = _issue_severity_by_hand_index(after_audit)
+                    hand_match = _match_hands_one_to_one(current_audit.hands, after_audit.hands)
+                    matched_after_idx = hand_match.get(target_before_idx)
+                    matched_after_set = set(hand_match.values())
+                    cx0, cy0, cx1, cy1 = crop_box
+
+                    accepted = False
+                    after_local_sev = baseline_sev
+                    if (
+                        matched_after_idx is not None
+                        and len(after_audit.hands) >= len(current_audit.hands)
+                        and len(hand_match) == len(current_audit.hands)
+                    ):
+                        matched_after_hand = after_audit.hands[matched_after_idx]
+                        bystanders_ok = all(
+                            after_sev_map.get(ai, 0.0) <= before_sev_map.get(bi, 0.0) + 0.05
+                            for bi, ai in hand_match.items()
+                            if bi != target_before_idx
+                        )
+                        unmatched_extra_ok = True
+                        for ai, ah in enumerate(after_audit.hands):
+                            if ai in matched_after_set:
+                                continue
+                            ax0, ay0, ax1, ay1 = ah.bbox
+                            overlaps_crop = not (ax1 < cx0 or ax0 > cx1 or ay1 < cy0 or ay0 > cy1)
+                            if overlaps_crop or after_sev_map.get(ai, 0.0) > 0.0:
+                                unmatched_extra_ok = False
+                                break
+                        metrics_ok = _are_hand_metrics_comparable(
+                            issue, eval_after_face, matched_after_hand
+                        )
+                        after_local_sev = after_sev_map.get(matched_after_idx, 0.0)
+                        if bystanders_ok and unmatched_extra_ok and metrics_ok:
+                            if is_skin_polish:
+                                before_span = max(
+                                    active_target_hand.hand_len,
+                                    active_target_hand.width,
+                                    active_target_hand.height,
+                                    1.0,
+                                )
+                                after_span = max(
+                                    matched_after_hand.hand_len,
+                                    matched_after_hand.width,
+                                    matched_after_hand.height,
+                                    0.0,
+                                )
+                                span_ratio = after_span / before_span
+                                accepted = after_local_sev <= 0.04 and 0.72 <= span_ratio <= 1.15
+                            elif mode == "always" and is_always_only:
+                                accepted = after_local_sev <= 0.08
+                            else:
+                                # Require genuine anatomical convergence (not 1% landmark noise).
+                                min_drop = 0.05 if baseline_sev >= 0.12 else 0.02
+                                accepted = (
+                                    after_local_sev <= 0.02
+                                    or after_local_sev <= baseline_sev - min_drop
+                                )
+
+                    if accepted and matched_after_idx is not None:
+                        current_path = candidate_path
+                        current_audit = after_audit
+                        baseline_sev = after_local_sev
+                        final_sev_for_log = after_local_sev
+                        target_before_idx = matched_after_idx
+                        active_target_hand = after_audit.hands[matched_after_idx]
+                        next_live_issue = self._find_issue_for_hand_index(
+                            after_audit, matched_after_idx
+                        )
+                        if next_live_issue is not None:
+                            active_issue = next_live_issue
+                        hand_improved = True
+                        if not is_proportion_issue or after_local_sev <= 0.08:
                             break
-                    metrics_ok = _are_hand_metrics_comparable(
-                        issue, eval_after_face, matched_after_hand
+                except ColabOneCancelledError:
+                    raise
+                except Exception as exc:
+                    LOGGER.info(
+                        "Localized hand refinement attempt #%d skipped for %s hand #%d: %s",
+                        attempt_idx,
+                        shot_id,
+                        h_idx,
+                        exc,
                     )
-                    after_local_sev = after_sev_map.get(matched_after_idx, 0.0)
-                    if bystanders_ok and unmatched_extra_ok and metrics_ok:
-                        if mode == "always" and issue.reasons == ("always_refine",):
-                            accepted = after_local_sev <= 0.08
-                        else:
-                            accepted = after_local_sev < baseline_sev - 0.01
+                finally:
+                    self._cleanup_io_output(raw_refine_out)
+                    self._cleanup_io_inputs(temp_inputs)
 
-                if accepted:
-                    current_path = candidate_path
-                    current_audit = after_audit
-                    refined_count += 1
-                else:
-                    rolled_back_count += 1
+            if hand_improved:
+                refined_count += 1
+                if is_skin_polish:
+                    polished_count += 1
                     task.note(
-                        f"手部局部精修未优于原图，已自动回滚保留原成片（{note_label} · 手部 {h_idx}）"
+                        f"童模手部奶肌精修完成并已通过无回退校验（{note_label} · 手部 {h_idx}）"
                     )
-            except ColabOneCancelledError:
-                raise
-            except Exception as exc:
-                LOGGER.info("Localized hand refinement skipped for %s hand #%d: %s", shot_id, h_idx, exc)
+                else:
+                    task.note(
+                        f"手部比例精修已验收（{note_label} · 手部 {h_idx} · 异常分由 {initial_sev_for_log:.2f} 降至 {final_sev_for_log:.2f}）"
+                    )
+            else:
                 rolled_back_count += 1
-            finally:
-                self._cleanup_io_output(raw_refine_out)
-                self._cleanup_io_inputs(temp_inputs)
+                task.note(
+                    f"手部局部精修未优于原图，已自动回滚保留原成片（{note_label} · 手部 {h_idx}）"
+                )
 
         return ColabOneHandRefineOutcome(
             image_path=current_path,
@@ -1851,4 +2915,5 @@ class ColabOneFashionHandGuard:
             detector_backend=backend,
             initial_flagged=len(audit.flagged),
             final_flagged=len(current_audit.flagged),
+            polished_count=polished_count,
         )
