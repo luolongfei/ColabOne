@@ -2286,7 +2286,7 @@ function hasVisibleAntModalOverlay(minZIndex = -Infinity): boolean {
 function hasVisibleAntPopoverOverlay(): boolean {
   if (typeof document === "undefined") return false;
   const overlays = document.querySelectorAll<HTMLElement>(
-    ".ant-popover:not(.ant-popover-hidden), .ant-popconfirm:not(.ant-popover-hidden), .ant-dropdown:not(.ant-dropdown-hidden)",
+    ".ant-popover:not(.ant-popover-hidden), .ant-popconfirm:not(.ant-popover-hidden), .ant-dropdown:not(.ant-dropdown-hidden), .ant-picker-dropdown:not(.ant-picker-dropdown-hidden)",
   );
   for (const el of overlays) {
     if (/\bant-[\w-]+-leave(?:-active|-to)?\b/.test(el.className)) {

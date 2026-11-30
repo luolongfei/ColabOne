@@ -115,6 +115,12 @@ export function buildColabOneTheme(
         borderRadius: COLABONE_BUTTON_RADIUS,
         borderRadiusSM: 8,
       },
+      DatePicker: {
+        borderRadius: COLABONE_BUTTON_RADIUS,
+        borderRadiusSM: 8,
+        borderRadiusLG: 12,
+        zIndexPopup: 1080,
+      },
       Layout: {
         colorBgHeader: isDark ? "#0b0c0e" : "#fafbfc",
         colorBgContainer: isDark ? "#15161b" : "#ffffff",

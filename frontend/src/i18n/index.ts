@@ -1,4 +1,10 @@
 import { computed, ref } from "vue";
+import dayjs from "dayjs";
+import "dayjs/locale/ja";
+import "dayjs/locale/ko";
+import "dayjs/locale/zh-cn";
+import "dayjs/locale/zh-hk";
+import "dayjs/locale/zh-tw";
 import type { Locale as AntdLocale } from "ant-design-vue/es/locale";
 import enUSAntd from "ant-design-vue/es/locale/en_US";
 import jaJPAntd from "ant-design-vue/es/locale/ja_JP";
@@ -81,6 +87,15 @@ export const COLABONE_ANTD_LOCALES: Record<ColabOneLocale, AntdLocale> = {
   "zh-HK": withColabOneEmptyLocale(zhHKAntd, zhHKMessages["common.emptyData"]),
   "ja-JP": withColabOneEmptyLocale(jaJPAntd, jaJPMessages["common.emptyData"]),
   "ko-KR": withColabOneEmptyLocale(koKRAntd, koKRMessages["common.emptyData"]),
+};
+
+export const COLABONE_DAYJS_LOCALES: Record<ColabOneLocale, string> = {
+  "zh-CN": "zh-cn",
+  "en-US": "en",
+  "zh-TW": "zh-tw",
+  "zh-HK": "zh-hk",
+  "ja-JP": "ja",
+  "ko-KR": "ko",
 };
 
 export function normalizeColabOneLocale(
@@ -199,6 +214,7 @@ export const colabOneAntdLocale = computed<AntdLocale>(
 );
 
 function applyDocumentLang(locale: ColabOneLocale) {
+  dayjs.locale(COLABONE_DAYJS_LOCALES[locale] || "en");
   if (typeof document !== "undefined") {
     document.documentElement.lang = locale;
   }

@@ -23,6 +23,7 @@ import {
   PhTrash,
   PhWarningCircle,
 } from "@phosphor-icons/vue";
+import ColabOneDatePicker from "./ColabOneDatePicker.vue";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
 import { colabOneCommand } from "./api";
@@ -117,8 +118,6 @@ const presetOptions = computed(() =>
 
 const isCustomPreset = computed(() => planPreset.value === "custom");
 const isNonePreset = computed(() => planPreset.value === "none");
-
-const todayLocalDate = computed(() => formatColabOneTodayLocalDate());
 
 const currentBalanceText = computed(() => {
   const bal = props.account.balance ?? expiry.value?.current_balance;
@@ -547,18 +546,17 @@ function closeModal() {
             />
           </label>
 
-          <label v-if="!isNonePreset" class="co-ce-field">
-            <span class="co-ce-field-label">{{
+          <div v-if="!isNonePreset" class="co-ce-field">
+            <label for="co-ce-plan-start-date" class="co-ce-field-label">{{
               t("cuExpiry.planStartDateLabel")
-            }}</span>
-            <input
-              v-model="planStartDate"
-              type="date"
-              class="co-ce-date-input"
-              :max="todayLocalDate"
+            }}</label>
+            <ColabOneDatePicker
+              id="co-ce-plan-start-date"
+              v-model:value="planStartDate"
+              :disable-future="true"
               :disabled="!setupColab || savingPlan"
             />
-          </label>
+          </div>
 
           <div v-if="!isNonePreset" class="co-ce-field co-ce-switch-field">
             <span class="co-ce-field-label">{{
@@ -616,18 +614,17 @@ function closeModal() {
         <!-- Collapsible Manual One-off Top-up Form -->
         <div v-if="showAddLotForm" class="co-ce-add-lot-card">
           <div class="co-ce-add-lot-grid">
-            <label class="co-ce-field">
-              <span class="co-ce-field-label">{{
+            <div class="co-ce-field">
+              <label for="co-ce-manual-grant-date" class="co-ce-field-label">{{
                 t("cuExpiry.manualDateLabel")
-              }}</span>
-              <input
-                v-model="manualGrantDate"
-                type="date"
-                class="co-ce-date-input"
-                :max="todayLocalDate"
+              }}</label>
+              <ColabOneDatePicker
+                id="co-ce-manual-grant-date"
+                v-model:value="manualGrantDate"
+                :disable-future="true"
                 :disabled="!setupColab || addingLot"
               />
-            </label>
+            </div>
 
             <label class="co-ce-field">
               <span class="co-ce-field-label">{{
@@ -1084,30 +1081,11 @@ function closeModal() {
   width: 100%;
 }
 
-.co-ce-date-input {
-  width: 100%;
-  height: 32px;
-  padding: 0 10px;
-  border-radius: 6px;
-  border: 1px solid var(--co-input-border);
-  background: var(--co-input-bg);
-  color: var(--co-text);
-  font-size: 13px;
-  font-family: var(--co-font-mono);
-  outline: none;
-  transition: border-color 0.2s ease, box-shadow 0.2s ease;
-}
-
-.co-ce-date-input:focus {
-  border-color: var(--co-focus);
-  box-shadow: 0 0 0 2px var(--co-focus-ring);
-}
-
 .co-ce-switch-row {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 32px;
+  min-height: 36px;
 }
 
 .co-ce-switch-hint {
