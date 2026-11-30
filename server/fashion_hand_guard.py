@@ -1093,6 +1093,33 @@ class ColabOneFashionHandInspector:
         return None
 
     @staticmethod
+    def _interrupt_socket(sock: Any) -> None:
+        """Interrupt a blocking socket read from another thread without acquiring BufferedReader's lock."""
+        if sock is None:
+            return
+        try:
+            if hasattr(sock, "shutdown"):
+                sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        # On Windows (Winsock2), shutdown(SHUT_RDWR) alone does not reliably wake a thread blocked
+        # in recv(), and socket.close() is a no-op while SocketIO holds _io_refs > 0. Closing the
+        # underlying Winsock handle via socket.socket._real_close() aborts recv() immediately
+        # without touching SSLSocket._sslobj or BufferedReader's C mutex from another thread.
+        if os.name == "nt":
+            if isinstance(sock, socket.socket):
+                try:
+                    socket.socket._real_close(sock)
+                    return
+                except OSError:
+                    pass
+            try:
+                if hasattr(sock, "close"):
+                    sock.close()
+            except OSError:
+                pass
+
+    @staticmethod
     def _close_response_and_socket(resp: Any, sock: Any) -> None:
         if sock is not None:
             try:
@@ -1215,7 +1242,12 @@ class ColabOneFashionHandInspector:
                 s = active_handles["sock"]
                 active_handles["resp"] = None
                 active_handles["sock"] = None
-            self._close_response_and_socket(r, s)
+            # Prefer non-blocking socket interruption so the caller thread never blocks on
+            # BufferedReader's C mutex while the worker thread is still inside read1().
+            if s is not None:
+                self._interrupt_socket(s)
+            elif r is not None:
+                self._close_response_and_socket(r, None)
 
         def _download_worker() -> None:
             req = urllib.request.Request(url, headers={"User-Agent": "ColabOne/1.0"})
@@ -1289,11 +1321,9 @@ class ColabOneFashionHandInspector:
                         return
                     finally:
                         with state_lock:
-                            r = active_handles["resp"]
-                            s = active_handles["sock"]
                             active_handles["resp"] = None
                             active_handles["sock"] = None
-                        self._close_response_and_socket(r, s)
+                        self._close_response_and_socket(opened, sock)
             finally:
                 if not result["ok"]:
                     try:
@@ -1309,7 +1339,7 @@ class ColabOneFashionHandInspector:
                 self._check_cancel(cancel_check)
                 if time.monotonic() >= deadline:
                     _abort_active()
-                    worker.join(timeout=0.5)
+                    worker.join(timeout=1.0)
                     self._asset_retry_after[filename] = (
                         time.monotonic() + COLABONE_HAND_ASSET_RETRY_COOLDOWN_S
                     )
@@ -1339,7 +1369,7 @@ class ColabOneFashionHandInspector:
             return None
         except ColabOneCancelledError:
             _abort_active()
-            worker.join(timeout=0.5)
+            worker.join(timeout=1.0)
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:

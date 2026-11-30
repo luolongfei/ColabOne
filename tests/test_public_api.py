@@ -3178,6 +3178,14 @@ def test_streaming_completion_finalizes_before_terminal_frame_prevents_false_can
                 for line in resp.iter_lines():
                     if "[DONE]" in line:
                         break
+            # Wait briefly for request #1's server-side worker lease to release before sending #2
+            # (prevents spurious 409 model_busy on slower runners when client closes right on [DONE]).
+            slot_deadline = time.time() + 2.0
+            while time.time() < slot_deadline:
+                recent1 = gateway.snapshot()["recent_requests"]
+                if not gateway.runtime.busy() and recent1 and recent1[0]["state"] != "running":
+                    break
+                time.sleep(0.02)
             with client.stream(
                 "POST",
                 f"http://127.0.0.1:{gateway.port}/v1/responses",
