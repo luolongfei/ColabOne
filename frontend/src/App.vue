@@ -68,6 +68,7 @@ import {
   toggleColabOnePrivacyActive,
 } from "./colabOnePrivacy";
 import { colabOneExtractHfToken } from "./colabOneSecretToken";
+import { isColabOneElementHorizontallyOverflowing } from "./colabOneSelectOverflow";
 import {
   PhAppWindow,
   PhArrowSquareOut,
@@ -2008,19 +2009,74 @@ const dockTaskMiniSecondary = computed(() => {
   }
   return dockTaskCompactElapsedLabel.value || "";
 });
+const dockTaskHeadFullText = computed(() => {
+  const title = dockTaskTitleText.value;
+  const msg = dockTaskMessageText.value;
+  if (!title) {
+    return msg;
+  }
+  return msg ? `${title} · ${msg}` : title;
+});
 const dockTaskCompactSummary = computed(() => {
   if (!dockDisplayTask.value) {
     return "";
   }
-  const title = dockTaskTitleText.value;
-  const msg = dockTaskMessageText.value;
-  const base = msg ? `${title} · ${msg}` : title;
+  const base = dockTaskHeadFullText.value;
   return dockTaskHasProgress.value ? `${base} (${dockTaskPercent.value}%)` : base;
 });
 const dockTaskCollapsed = ref(false);
 const dockTaskCollapseOverrideKey = ref<string | null>(null);
 const dockTaskExpandBtnRef = ref<HTMLButtonElement | null>(null);
 const dockTaskCollapseBtnRef = ref<ComponentPublicInstance | null>(null);
+const dockTaskHeadCopyRef = ref<HTMLElement | null>(null);
+const dockTaskHeadTruncated = ref(false);
+let dockTaskHeadResizeObserver: ResizeObserver | null = null;
+
+function syncDockTaskHeadTruncated() {
+  const el = dockTaskHeadCopyRef.value;
+  if (!el || dockTaskCollapsed.value || isCompactTaskDockViewport.value) {
+    dockTaskHeadTruncated.value = false;
+    return;
+  }
+  dockTaskHeadTruncated.value = isColabOneElementHorizontallyOverflowing(el);
+}
+
+watch(
+  dockTaskHeadCopyRef,
+  (el) => {
+    dockTaskHeadResizeObserver?.disconnect();
+    dockTaskHeadResizeObserver = null;
+    if (!el) {
+      dockTaskHeadTruncated.value = false;
+      return;
+    }
+    if (typeof ResizeObserver !== "undefined") {
+      dockTaskHeadResizeObserver = new ResizeObserver(() => {
+        syncDockTaskHeadTruncated();
+      });
+      dockTaskHeadResizeObserver.observe(el);
+      if (el.parentElement) {
+        dockTaskHeadResizeObserver.observe(el.parentElement);
+      }
+    }
+    syncDockTaskHeadTruncated();
+  },
+  { flush: "post" },
+);
+
+watch(
+  [
+    dockTaskTitleText,
+    dockTaskMessageText,
+    dockTaskElapsedLabel,
+    dockTaskCollapsed,
+    isCompactTaskDockViewport,
+  ],
+  () => {
+    syncDockTaskHeadTruncated();
+  },
+  { flush: "post" },
+);
 
 function setDockTaskCollapsed(collapsed: boolean) {
   const activeEl =
@@ -6032,6 +6088,8 @@ onUnmounted(() => {
   observedScrollContentEl = null;
   toastLayoutObserver?.disconnect();
   toastLayoutObserver = null;
+  dockTaskHeadResizeObserver?.disconnect();
+  dockTaskHeadResizeObserver = null;
   if (drawerHeaderMeasureFrame !== null && typeof window !== "undefined") {
     window.cancelAnimationFrame(drawerHeaderMeasureFrame);
     drawerHeaderMeasureFrame = null;
@@ -9420,11 +9478,35 @@ onUnmounted(() => {
             <div v-else class="co-task-row">
               <ASpin size="small" class="co-task-spin" />
               <div class="co-task-main">
-                <div class="co-task-head">
-                  <strong>{{ dockTaskTitleText }}</strong>
-                  <span v-if="dockTaskMessageText" class="co-muted co-task-msg">{{
-                    dockTaskMessageText
-                  }}</span>
+                <div class="co-task-head" data-testid="dock-task-head">
+                  <ColabOneTooltip
+                    :title="dockTaskHeadFullText"
+                    :disabled="
+                      !dockTaskHeadTruncated || isCompactTaskDockViewport
+                    "
+                    placement="topLeft"
+                    overlay-class-name="co-task-head-tooltip"
+                  >
+                    <div
+                      ref="dockTaskHeadCopyRef"
+                      :class="[
+                        'co-task-copy',
+                        { 'has-msg': Boolean(dockTaskMessageText) },
+                      ]"
+                      data-testid="dock-task-copy"
+                      @pointerenter="syncDockTaskHeadTruncated"
+                    >
+                      <strong v-if="dockTaskTitleText" class="co-task-title">{{
+                        dockTaskTitleText
+                      }}</strong
+                      ><template v-if="dockTaskMessageText"
+                        ><template v-if="dockTaskTitleText">{{ " " }}</template
+                        ><span class="co-muted co-task-msg">{{
+                          dockTaskMessageText
+                        }}</span></template
+                      >
+                    </div>
+                  </ColabOneTooltip>
                   <span
                     v-if="dockTaskElapsedLabel"
                     class="co-task-elapsed co-tabular"
@@ -12568,17 +12650,39 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-width: 0;
   font-size: 13px;
+}
+
+.co-task-copy {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--co-text);
+}
+
+.co-task-copy.has-msg {
+  color: var(--co-muted);
+}
+
+.co-task-title {
+  color: var(--co-text);
+}
+
+.co-task-copy.has-msg .co-task-title {
+  margin-inline-end: 4px;
 }
 
 .co-task-msg {
   min-width: 0;
-  overflow-wrap: anywhere;
 }
 
 .co-task-elapsed {
   margin-left: auto;
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -13421,6 +13525,19 @@ onUnmounted(() => {
 
   .co-task-spin {
     margin-top: 2px;
+  }
+
+  .co-task-head {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+
+  .co-task-copy {
+    flex: 1 1 100%;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
   }
 
   .co-task-elapsed {

@@ -92,6 +92,14 @@ samp {
   pointer-events: none;
 }
 
+.co-task-head-tooltip.ant-tooltip {
+  max-width: min(560px, calc(100vw - 32px));
+}
+
+.co-task-head-tooltip .ant-tooltip-inner {
+  overflow-wrap: anywhere;
+}
+
 /* Hide lingering tooltip fade-outs before View Transition captures the old frame */
 :root.co-vt-hide-tooltips .co-tooltip-overlay,
 :root.co-vt-hide-tooltips .ant-tooltip,

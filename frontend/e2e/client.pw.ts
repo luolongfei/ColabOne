@@ -11862,3 +11862,226 @@ test("Desktop status bar keeps long GPU name on a single line with ellipsis trun
     fitsViewport: true,
   });
 });
+
+test("bottom task progress dock truncates long header text with ellipsis on one line and reveals full copy on hover", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1000, height: 760 });
+  await mock(page, true);
+
+  const longMessage =
+    "智能抠衣清洗（服装背面参考图） · AI 模特换装棚拍 · RMBG 3.0 采样生成软遮罩 · 采样 4/4";
+  const shortMessage = "第 1/8 张 · 极速采样";
+
+  await page.evaluate((msg) => {
+    const s = (window as any).__state;
+    const serverNow = 1_700_000_440;
+    s.runtime.idle = {
+      phase: "active",
+      timeout_minutes: 30,
+      remaining_seconds: 1800,
+      server_time: serverNow,
+    };
+    s.runtime.comfyui = {
+      ...s.runtime.comfyui,
+      installed: true,
+      running: true,
+      state: "ready",
+      queue_running: 1,
+      queue_pending: 0,
+    };
+    s.runtime.tasks = [
+      {
+        id: "task-dock-ellipsis-1",
+        kind: "comfyui_run",
+        model_id: "fashion-model-studio",
+        state: "running",
+        progress: 0.35,
+        message: msg,
+        created_at: serverNow - 440,
+      },
+    ];
+    s.comfy_outputs = [
+      {
+        id: "out-dock-ellipsis-1",
+        workflow_id: "fashion-model-studio",
+        workflow_name: "AI 模特换装棚拍",
+        filename: "preview_01.png",
+        mime: "image/png",
+        kind: "image",
+        size: 512_000,
+        created_at: serverNow - 60,
+      },
+    ];
+  }, longMessage);
+
+  const dock = page.getByTestId("dock-task");
+  const dockCopy = page.getByTestId("dock-task-copy");
+  const dockElapsed = page.getByTestId("dock-task-elapsed");
+
+  await expect(dock).toBeVisible();
+  await expect(dockCopy).toHaveText(`正在远端运行 ComfyUI 工作流 ${longMessage}`);
+  await expect(dockElapsed).toBeVisible();
+  await expect(page.getByTestId("dock-task-outputs-btn")).toBeVisible();
+
+  const longLayout = await page.evaluate(() => {
+    const head = document.querySelector<HTMLElement>(
+      '[data-testid="dock-task-head"]',
+    );
+    const copy = document.querySelector<HTMLElement>(
+      '[data-testid="dock-task-copy"]',
+    );
+    const title = copy?.querySelector<HTMLElement>(".co-task-title");
+    const msg = copy?.querySelector<HTMLElement>(".co-task-msg");
+    const elapsed = document.querySelector<HTMLElement>(
+      '[data-testid="dock-task-elapsed"]',
+    );
+    if (!head || !copy || !title || !msg || !elapsed) return null;
+    const headRect = head.getBoundingClientRect();
+    const copyRect = copy.getBoundingClientRect();
+    const titleRect = title.getBoundingClientRect();
+    const msgRect = msg.getBoundingClientRect();
+    const elapsedRect = elapsed.getBoundingClientRect();
+    const copyStyle = window.getComputedStyle(copy);
+    const copyCenterY = copyRect.top + copyRect.height / 2;
+    const elapsedCenterY = elapsedRect.top + elapsedRect.height / 2;
+    const titleMsgGap = msgRect.left - titleRect.right;
+    return {
+      singleLine: Math.abs(copyCenterY - elapsedCenterY) <= 4,
+      compactHeadHeight: headRect.height <= 32,
+      ellipsized:
+        copyStyle.textOverflow === "ellipsis" &&
+        copyStyle.overflow === "hidden" &&
+        copyStyle.whiteSpace === "nowrap" &&
+        copy.scrollWidth > copy.clientWidth + 1,
+      titleMsgGapInRange: titleMsgGap >= 6 && titleMsgGap <= 11,
+      noOverlap: copyRect.right <= elapsedRect.left + 1,
+      fitsHead: elapsedRect.right <= headRect.right + 1,
+    };
+  });
+
+  expect(longLayout).toEqual({
+    singleLine: true,
+    compactHeadHeight: true,
+    ellipsized: true,
+    titleMsgGapInRange: true,
+    noOverlap: true,
+    fitsHead: true,
+  });
+
+  // Hovering the truncated copy reveals the full text in a tooltip.
+  await dockCopy.hover();
+  const tooltip = page.locator(".co-task-head-tooltip");
+  await expect(tooltip).toBeVisible();
+  await expect(tooltip).toContainText(`正在远端运行 ComfyUI 工作流 · ${longMessage}`);
+
+  // Widening the viewport without changing text clears truncation via ResizeObserver and suppresses the tooltip.
+  await page.mouse.move(10, 10);
+  await expect(tooltip).toBeHidden();
+  await page.setViewportSize({ width: 1600, height: 760 });
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const copy = document.querySelector<HTMLElement>(
+          '[data-testid="dock-task-copy"]',
+        );
+        return copy ? copy.scrollWidth <= copy.clientWidth + 1 : false;
+      }),
+    )
+    .toBe(true);
+  await dockCopy.hover();
+  await page.waitForTimeout(220);
+  await expect(tooltip).toHaveCount(0);
+
+  // Narrowing desktop right above the 680px breakpoint keeps a single non-wrapping line and re-enables the tooltip.
+  await page.mouse.move(10, 10);
+  await page.setViewportSize({ width: 700, height: 760 });
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const head = document.querySelector<HTMLElement>(
+          '[data-testid="dock-task-head"]',
+        );
+        const copy = document.querySelector<HTMLElement>(
+          '[data-testid="dock-task-copy"]',
+        );
+        const elapsed = document.querySelector<HTMLElement>(
+          '[data-testid="dock-task-elapsed"]',
+        );
+        if (!head || !copy || !elapsed) return null;
+        const headRect = head.getBoundingClientRect();
+        const copyRect = copy.getBoundingClientRect();
+        const elapsedRect = elapsed.getBoundingClientRect();
+        return {
+          singleLine:
+            Math.abs(
+              copyRect.top +
+                copyRect.height / 2 -
+                (elapsedRect.top + elapsedRect.height / 2),
+            ) <= 4,
+          compactHeadHeight: headRect.height <= 32,
+          ellipsized: copy.scrollWidth > copy.clientWidth + 1,
+          noOverlap: copyRect.right <= elapsedRect.left + 1,
+          fitsHead: elapsedRect.right <= headRect.right + 1,
+        };
+      }),
+    )
+    .toEqual({
+      singleLine: true,
+      compactHeadHeight: true,
+      ellipsized: true,
+      noOverlap: true,
+      fitsHead: true,
+    });
+  await dockCopy.hover();
+  await expect(tooltip).toBeVisible();
+
+  // Move pointer away, restore desktop width, and switch to a short message that fits cleanly without truncation.
+  await page.mouse.move(10, 10);
+  await expect(tooltip).toBeHidden();
+  await page.setViewportSize({ width: 1000, height: 760 });
+
+  await page.evaluate((msg) => {
+    const s = (window as any).__state;
+    s.runtime.tasks = [
+      {
+        ...s.runtime.tasks[0],
+        progress: 0.44,
+        message: msg,
+      },
+    ];
+  }, shortMessage);
+
+  await expect(dockCopy).toHaveText(`正在远端运行 ComfyUI 工作流 ${shortMessage}`);
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const head = document.querySelector<HTMLElement>(
+          '[data-testid="dock-task-head"]',
+        );
+        const copy = document.querySelector<HTMLElement>(
+          '[data-testid="dock-task-copy"]',
+        );
+        const elapsed = document.querySelector<HTMLElement>(
+          '[data-testid="dock-task-elapsed"]',
+        );
+        if (!head || !copy || !elapsed) return null;
+        const copyRect = copy.getBoundingClientRect();
+        const elapsedRect = elapsed.getBoundingClientRect();
+        return {
+          singleLine:
+            Math.abs(
+              copyRect.top +
+                copyRect.height / 2 -
+                (elapsedRect.top + elapsedRect.height / 2),
+            ) <= 4,
+          notTruncated: copy.scrollWidth <= copy.clientWidth + 1,
+        };
+      }),
+    )
+    .toEqual({ singleLine: true, notTruncated: true });
+
+  await dockCopy.hover();
+  await page.waitForTimeout(220);
+  await expect(tooltip).toHaveCount(0);
+});
