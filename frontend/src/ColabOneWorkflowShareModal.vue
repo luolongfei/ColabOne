@@ -71,6 +71,7 @@ import {
 } from "./colabOneBrandIcons";
 import ColabOneOutputShareModal from "./ColabOneOutputShareModal.vue";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
+import FlagIcon from "./FlagIcon.vue";
 import {
   colabOneExportWorkflowOutput,
   colabOneExportWorkflowOutputsZip,
@@ -2206,6 +2207,14 @@ function ipSourceBadgeLabel(source?: string): string {
   return "";
 }
 
+function normalizeCountryCode(country?: string): string {
+  const code = (country || "").trim().toUpperCase();
+  if (!code || code === "XX" || code === "ZZ" || !/^[A-Z0-9]{2}$/.test(code)) {
+    return "";
+  }
+  return code;
+}
+
 function formatRelativeSecondsAgo(epochSec?: number): string {
   if (!epochSec || !Number.isFinite(epochSec) || epochSec <= 0) return "";
   const delta = Math.max(0, Math.floor(Date.now() / 1000 - epochSec));
@@ -3029,19 +3038,29 @@ watch(
                       :title="t('workflowShare.copyIpTooltip')"
                       @click="handleCopyIP(sess.client_ip)"
                     >
-                      <span class="co-ws-mono">{{
+                      <span
+                        v-if="normalizeCountryCode(sess.country)"
+                        class="co-ws-ip-geo"
+                        :data-country-code="normalizeCountryCode(sess.country)"
+                      >
+                        <FlagIcon
+                          :code="normalizeCountryCode(sess.country)"
+                          :size="14"
+                          class="co-ws-flag-icon"
+                        />
+                        <span class="co-ws-ip-cc co-ws-mono">{{
+                          normalizeCountryCode(sess.country)
+                        }}</span>
+                      </span>
+                      <span class="co-ws-mono co-ws-ip-addr">{{
                         sess.client_ip || t("workflowShare.unknownIp")
                       }}</span>
-                      <PhCopy :size="11" aria-hidden="true" />
+                      <PhCopy
+                        :size="11"
+                        class="co-ws-ip-copy-icon"
+                        aria-hidden="true"
+                      />
                     </button>
-                    <ATag
-                      v-if="sess.country"
-                      color="geekblue"
-                      :bordered="false"
-                      class="co-ws-mini-tag"
-                    >
-                      {{ sess.country }}
-                    </ATag>
                     <ATag
                       v-if="ipSourceBadgeLabel(sess.ip_source)"
                       color="cyan"
@@ -3208,10 +3227,21 @@ watch(
                   class="co-ws-blocked-chip"
                   :data-testid="`workflow-share-blocked-${blk.ip}`"
                 >
-                  <span class="co-ws-mono">{{ blk.ip }}</span>
-                  <span v-if="blk.country" class="co-ws-blocked-cc">
-                    {{ blk.country }}
+                  <span
+                    v-if="normalizeCountryCode(blk.country)"
+                    class="co-ws-ip-geo"
+                    :data-country-code="normalizeCountryCode(blk.country)"
+                  >
+                    <FlagIcon
+                      :code="normalizeCountryCode(blk.country)"
+                      :size="13"
+                      class="co-ws-flag-icon"
+                    />
+                    <span class="co-ws-blocked-cc co-ws-mono">{{
+                      normalizeCountryCode(blk.country)
+                    }}</span>
                   </span>
+                  <span class="co-ws-mono co-ws-ip-addr">{{ blk.ip }}</span>
                   <span v-if="blk.reason" class="co-ws-blocked-reason">
                     {{ blk.reason }}
                   </span>
@@ -3308,10 +3338,21 @@ watch(
                   :title="t('workflowShare.filterLogsByIpBtn')"
                   @click="filterLogsByIP(entry.client_ip)"
                 >
-                  {{ entry.client_ip }}
-                  <span v-if="entry.country" class="co-ws-log-cc">
-                    {{ entry.country }}
+                  <span
+                    v-if="normalizeCountryCode(entry.country)"
+                    class="co-ws-ip-geo"
+                    :data-country-code="normalizeCountryCode(entry.country)"
+                  >
+                    <FlagIcon
+                      :code="normalizeCountryCode(entry.country)"
+                      :size="13"
+                      class="co-ws-flag-icon"
+                    />
+                    <span class="co-ws-log-cc">{{
+                      normalizeCountryCode(entry.country)
+                    }}</span>
                   </span>
+                  <span class="co-ws-log-ip-addr">{{ entry.client_ip }}</span>
                 </button>
                 <ATag
                   v-if="entry.outcome === 'blocked'"
@@ -7435,7 +7476,8 @@ watch(
 .co-ws-ip-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  max-width: 100%;
   padding: 1px 7px;
   border-radius: 6px;
   border: 1px solid var(--co-border);
@@ -7448,6 +7490,43 @@ watch(
 .co-ws-ip-pill:hover {
   border-color: var(--co-accent, #38bdf8);
   color: var(--co-accent-strong, #38bdf8);
+}
+
+.co-ws-ip-geo {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.co-ws-flag-icon {
+  display: block;
+  flex-shrink: 0;
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.14);
+}
+
+:root[data-theme="dark"] .co-ws-flag-icon {
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.18);
+}
+
+.co-ws-ip-cc {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--co-secondary-text);
+  letter-spacing: 0.02em;
+}
+
+.co-ws-ip-addr,
+.co-ws-log-ip-addr {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-ws-ip-copy-icon {
+  flex-shrink: 0;
 }
 
 .co-ws-session-device {
@@ -7509,6 +7588,8 @@ watch(
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
+  min-width: 0;
   padding: 2px 8px;
   border-radius: 7px;
   font-size: 12px;
@@ -7588,13 +7669,15 @@ watch(
 .co-ws-log-ip {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 0 6px;
+  gap: 5px;
+  max-width: 100%;
+  padding: 1px 7px;
   border-radius: 5px;
   border: 1px solid var(--co-border);
   background: transparent;
   color: var(--co-text);
   font-size: 11px;
+  line-height: 1.45;
   cursor: pointer;
 }
 
@@ -7604,7 +7687,9 @@ watch(
 
 .co-ws-log-cc {
   font-size: 10px;
+  font-weight: 600;
   color: var(--co-secondary-text);
+  letter-spacing: 0.02em;
 }
 
 .co-ws-log-body {

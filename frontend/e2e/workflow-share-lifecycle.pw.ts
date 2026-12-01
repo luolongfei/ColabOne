@@ -368,3 +368,209 @@ test("offline guests can export local API works to host Drive without enabling r
     localCard.getByTestId("comfy-share-output-saved-host-drive"),
   ).toBeVisible();
 });
+
+test("workflow share detail renders country flag before country code and IP across logs, sessions, and blocklist", async ({
+  page,
+}) => {
+  const share = makeShare("geo", 100);
+  const snapshot = makeSnapshot();
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/web/capabilities") {
+      await json(route, {
+        runtime: "web",
+        version: "0.1.38",
+        can_manage_workflow_shares: true,
+        can_manage_web_console: false,
+        can_download_output: true,
+      });
+    } else if (path === "/api/snapshot") {
+      await json(route, snapshot);
+    } else if (path === "/api/workflow-shares") {
+      await json(route, {
+        shares: [share],
+        active_count: 1,
+        total_active_sessions: 2,
+      });
+    } else if (path === "/api/workflow-shares/geo/detail") {
+      await json(route, {
+        ...detail(share),
+        sessions: [
+          {
+            session_id: "sess-us",
+            client_ip: "51.81.154.195",
+            ip_source: "cf-connecting-ip",
+            country: "us",
+            device: "Safari · iOS",
+            online: true,
+            created_at: nowSec - 120,
+            last_seen: nowSec - 3,
+            last_action: "更新共享 GPU 自动释放设置",
+          },
+          {
+            session_id: "sess-lan",
+            client_ip: "192.168.1.10",
+            ip_source: "remote-addr",
+            country: "",
+            device: "Chrome · Windows",
+            online: false,
+            created_at: nowSec - 300,
+            last_seen: nowSec - 90,
+          },
+        ],
+        blocked_ips: [
+          {
+            ip: "101.207.32.70",
+            blocked_at: nowSec - 60,
+            country: "CN",
+            reason: "Rate limit",
+          },
+        ],
+        logs: [
+          {
+            id: "log-us",
+            timestamp: nowSec - 10,
+            actor: "guest",
+            category: "gpu",
+            action: "gpu.idle.update",
+            outcome: "ok",
+            client_ip: "51.81.154.195",
+            country: "US",
+            summary: "更新共享 GPU 自动释放设置",
+          },
+          {
+            id: "log-cn",
+            timestamp: nowSec - 20,
+            actor: "guest",
+            category: "access",
+            action: "share.activate",
+            outcome: "ok",
+            client_ip: "101.207.32.70",
+            country: "CN",
+            summary: "访客激活链接进入工作流分享",
+          },
+          {
+            id: "log-lan",
+            timestamp: nowSec - 30,
+            actor: "guest",
+            category: "access",
+            action: "share.activate",
+            outcome: "ok",
+            client_ip: "192.168.1.10",
+            country: "XX",
+            summary: "局域网访客访问",
+          },
+        ],
+      });
+    } else if (path === "/api/output-shares") {
+      await json(route, {
+        shares: [],
+        items: [],
+        active_count: 0,
+        total_active_sessions: 0,
+      });
+    } else {
+      await json(route, { ok: true });
+    }
+  });
+
+  await openShareManager(page, "geo");
+  const logList = page.getByTestId("workflow-share-log-list");
+  await expect(logList).toBeVisible();
+
+  const layoutAudit = await page.evaluate(() => {
+    const checkOrder = (
+      container: Element | null,
+      ccSelector: string,
+      ipSelector: string,
+    ) => {
+      if (!container) return null;
+      const flag = container.querySelector<SVGElement>("svg.co-flag-icon");
+      const cc = container.querySelector<HTMLElement>(ccSelector);
+      const ip = container.querySelector<HTMLElement>(ipSelector);
+      if (!flag || !cc || !ip) return { missing: true };
+      const fr = flag.getBoundingClientRect();
+      const cr = cc.getBoundingClientRect();
+      const ir = ip.getBoundingClientRect();
+      return {
+        flagCode: flag.getAttribute("data-flag-code"),
+        ccText: (cc.textContent || "").trim(),
+        ipText: (ip.textContent || "").trim(),
+        flagVisible: fr.width >= 10 && fr.height >= 7,
+        flagBeforeCc: fr.right <= cr.left + 1,
+        ccBeforeIp: cr.right <= ir.left + 1,
+      };
+    };
+
+    const logBtns = Array.from(
+      document.querySelectorAll<HTMLElement>(
+        '[data-testid="workflow-share-log-list"] .co-ws-log-ip',
+      ),
+    );
+    const sessionPills = Array.from(
+      document.querySelectorAll<HTMLElement>(".co-ws-ip-pill"),
+    );
+    const blockedChip = document.querySelector<HTMLElement>(
+      '[data-testid="workflow-share-blocked-101.207.32.70"]',
+    );
+
+    return {
+      logUS: checkOrder(logBtns[0] || null, ".co-ws-log-cc", ".co-ws-log-ip-addr"),
+      logCN: checkOrder(logBtns[1] || null, ".co-ws-log-cc", ".co-ws-log-ip-addr"),
+      logLanHasGeo: Boolean(logBtns[2]?.querySelector(".co-ws-ip-geo, svg.co-flag-icon")),
+      logLanIp: (logBtns[2]?.querySelector(".co-ws-log-ip-addr")?.textContent || "").trim(),
+      sessionUS: checkOrder(sessionPills[0] || null, ".co-ws-ip-cc", ".co-ws-ip-addr"),
+      sessionLanHasGeo: Boolean(
+        sessionPills[1]?.querySelector(".co-ws-ip-geo, svg.co-flag-icon"),
+      ),
+      blockedCN: checkOrder(blockedChip, ".co-ws-blocked-cc", ":scope > .co-ws-ip-addr"),
+    };
+  });
+
+  expect(layoutAudit.logUS).toEqual({
+    flagCode: "US",
+    ccText: "US",
+    ipText: "51.81.154.195",
+    flagVisible: true,
+    flagBeforeCc: true,
+    ccBeforeIp: true,
+  });
+  expect(layoutAudit.logCN).toEqual({
+    flagCode: "CN",
+    ccText: "CN",
+    ipText: "101.207.32.70",
+    flagVisible: true,
+    flagBeforeCc: true,
+    ccBeforeIp: true,
+  });
+  expect(layoutAudit.logLanHasGeo).toBe(false);
+  expect(layoutAudit.logLanIp).toBe("192.168.1.10");
+
+  expect(layoutAudit.sessionUS).toEqual({
+    flagCode: "US",
+    ccText: "US",
+    ipText: "51.81.154.195",
+    flagVisible: true,
+    flagBeforeCc: true,
+    ccBeforeIp: true,
+  });
+  expect(layoutAudit.sessionLanHasGeo).toBe(false);
+
+  expect(layoutAudit.blockedCN).toEqual({
+    flagCode: "CN",
+    ccText: "CN",
+    ipText: "101.207.32.70",
+    flagVisible: true,
+    flagBeforeCc: true,
+    ccBeforeIp: true,
+  });
+
+  // Clicking the log IP pill still filters logs strictly by IP address.
+  await logList.locator(".co-ws-log-ip").nth(1).click();
+  await expect(page.getByTestId("workflow-share-logs-search")).toHaveValue(
+    "101.207.32.70",
+  );
+  await expect(logList.locator(".co-ws-log-row")).toHaveCount(1);
+});

@@ -584,9 +584,7 @@ onUnmounted(() => {
     :wave="colabOneAntdWave"
   >
     <div class="co-gal-shell">
-      <div class="co-gal-ambient" aria-hidden="true" />
-
-      <!-- Sticky Frosted Guest Gallery Header -->
+      <!-- Flex-Pinned Guest Gallery Header (avoids iOS WebKit sticky+backdrop-filter tile tearing) -->
       <header ref="headerRef" class="co-gal-header">
         <div class="co-gal-header-inner">
           <div class="co-gal-brand-group">
@@ -671,8 +669,10 @@ onUnmounted(() => {
         </div>
       </header>
 
-      <!-- Main Gallery Content -->
-      <main class="co-gal-main">
+      <!-- Dedicated Scrollable Gallery Viewport -->
+      <div class="co-gal-scroll">
+        <!-- Main Gallery Content -->
+        <main class="co-gal-main">
         <!-- Session Expired / Revoked -->
         <section
           v-if="sessionExpired"
@@ -1128,10 +1128,11 @@ onUnmounted(() => {
         </template>
       </main>
 
-      <!-- Minimal Guest Footer -->
-      <footer class="co-gal-footer">
-        <span>{{ t("outputShare.guestFooter") }}</span>
-      </footer>
+        <!-- Minimal Guest Footer -->
+        <footer class="co-gal-footer">
+          <span>{{ t("outputShare.guestFooter") }}</span>
+        </footer>
+      </div>
 
       <!-- Full-Window Album & Zoomable Lightbox -->
       <ColabOneOutputGalleryModal
@@ -1184,22 +1185,21 @@ onUnmounted(() => {
   position: relative;
   width: 100%;
   height: 100%;
-  overflow-y: auto;
-  overflow-x: hidden;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   background: var(--co-canvas);
   color: var(--co-text);
-  isolation: isolate;
 }
 
-.co-gal-ambient {
-  position: fixed;
-  inset: 0 0 auto 0;
-  height: 360px;
-  pointer-events: none;
-  z-index: -1;
-  background:
+/* Flex-Pinned Opaque Header (avoids iOS WebKit sticky + backdrop-filter tile tearing) */
+.co-gal-header {
+  position: relative;
+  z-index: 2;
+  flex-shrink: 0;
+  padding-top: var(--co-safe-top, 0px);
+  background-color: var(--co-canvas);
+  background-image:
     radial-gradient(
       760px 280px at 18% -12%,
       rgba(59, 130, 246, 0.11),
@@ -1210,10 +1210,14 @@ onUnmounted(() => {
       rgba(99, 102, 241, 0.08),
       transparent 72%
     );
+  background-repeat: no-repeat;
+  background-size: 100% 360px;
+  background-position: top center;
+  border-bottom: 1px solid var(--co-border-secondary);
 }
 
-:root[data-theme="dark"] .co-gal-ambient {
-  background:
+:root[data-theme="dark"] .co-gal-header {
+  background-image:
     radial-gradient(
       760px 280px at 18% -12%,
       rgba(59, 130, 246, 0.16),
@@ -1226,16 +1230,47 @@ onUnmounted(() => {
     );
 }
 
-/* Sticky Frosted Header */
-.co-gal-header {
-  position: sticky;
-  top: 0;
-  z-index: 20;
-  padding-top: var(--co-safe-top, 0px);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  background: color-mix(in srgb, var(--co-canvas) 82%, transparent);
-  border-bottom: 1px solid var(--co-border-secondary);
+/* Dedicated Single-Layer Opaque Scroll Viewport (z-index: auto avoids trapping fixed descendants) */
+.co-gal-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--co-canvas);
+  background-image:
+    radial-gradient(
+      760px 280px at 18% -104px,
+      rgba(59, 130, 246, 0.11),
+      transparent 70%
+    ),
+    radial-gradient(
+      620px 260px at 84% -92px,
+      rgba(99, 102, 241, 0.08),
+      transparent 72%
+    );
+  background-repeat: no-repeat;
+  background-size: 100% 320px;
+  background-position: top center;
+  background-attachment: local;
+}
+
+:root[data-theme="dark"] .co-gal-scroll {
+  background-image:
+    radial-gradient(
+      760px 280px at 18% -104px,
+      rgba(59, 130, 246, 0.16),
+      transparent 70%
+    ),
+    radial-gradient(
+      620px 260px at 84% -92px,
+      rgba(129, 140, 248, 0.12),
+      transparent 72%
+    );
 }
 
 .co-gal-header-inner {

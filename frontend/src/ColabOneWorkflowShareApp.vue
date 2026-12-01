@@ -1304,10 +1304,11 @@ onUnmounted(() => {
     :locale="colabOneAntdLocale"
     :wave="colabOneAntdWave"
   >
-    <div class="co-share-shell">
-      <div class="co-share-ambient" aria-hidden="true" />
-
-      <!-- Minimal Guest Header (no sidebar, no logout, no account/settings/device links) -->
+    <div
+      class="co-share-shell"
+      :class="{ 'has-completed-dock': Boolean(latestCompletedDockBanner) }"
+    >
+      <!-- Minimal Guest Header (non-scrolling flex sibling above scroll container to avoid iOS WebKit sticky+backdrop-filter tile tearing) -->
       <header ref="headerRef" class="co-share-header">
         <div class="co-share-header-inner">
           <div class="co-share-brand-group">
@@ -1439,8 +1440,10 @@ onUnmounted(() => {
         </div>
       </header>
 
-      <!-- Main Guest Surface -->
-      <main class="co-share-main">
+      <!-- Dedicated Scrollable Guest Viewport -->
+      <div class="co-share-scroll">
+        <!-- Main Guest Surface -->
+        <main class="co-share-main">
         <!-- Session Expired / Revoked Card -->
         <section
           v-if="sessionExpired"
@@ -1950,10 +1953,11 @@ onUnmounted(() => {
         </template>
       </main>
 
-      <!-- Minimal Footer -->
-      <footer class="co-share-footer">
-        <span>{{ t("workflowShare.guestFooter") }}</span>
-      </footer>
+        <!-- Minimal Footer -->
+        <footer class="co-share-footer">
+          <span>{{ t("workflowShare.guestFooter") }}</span>
+        </footer>
+      </div>
 
       <!-- Pinned Bottom Latest Completed Workflow Entry Banner -->
       <div
@@ -2038,22 +2042,26 @@ onUnmounted(() => {
   position: relative;
   width: 100%;
   height: 100%;
-  overflow-y: auto;
-  overflow-x: hidden;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   background: var(--co-canvas);
   color: var(--co-text);
-  isolation: isolate;
 }
 
-.co-share-ambient {
-  position: fixed;
-  inset: 0 0 auto 0;
-  height: 360px;
-  pointer-events: none;
-  z-index: -1;
-  background:
+.co-share-mono {
+  font-family: var(--co-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Flex-Pinned Opaque Header (avoids iOS WebKit sticky + backdrop-filter tile tearing) */
+.co-share-header {
+  position: relative;
+  z-index: 2;
+  flex-shrink: 0;
+  padding-top: var(--co-safe-top, 0px);
+  background-color: var(--co-canvas);
+  background-image:
     radial-gradient(
       760px 280px at 18% -12%,
       rgba(59, 130, 246, 0.11),
@@ -2064,10 +2072,14 @@ onUnmounted(() => {
       rgba(99, 102, 241, 0.08),
       transparent 72%
     );
+  background-repeat: no-repeat;
+  background-size: 100% 360px;
+  background-position: top center;
+  border-bottom: 1px solid var(--co-border-secondary);
 }
 
-:root[data-theme="dark"] .co-share-ambient {
-  background:
+:root[data-theme="dark"] .co-share-header {
+  background-image:
     radial-gradient(
       760px 280px at 18% -12%,
       rgba(59, 130, 246, 0.16),
@@ -2080,21 +2092,47 @@ onUnmounted(() => {
     );
 }
 
-.co-share-mono {
-  font-family: var(--co-font-mono);
-  font-variant-numeric: tabular-nums;
+/* Dedicated Single-Layer Opaque Scroll Viewport (z-index: auto avoids trapping fixed descendants) */
+.co-share-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--co-canvas);
+  background-image:
+    radial-gradient(
+      760px 280px at 18% -104px,
+      rgba(59, 130, 246, 0.11),
+      transparent 70%
+    ),
+    radial-gradient(
+      620px 260px at 84% -92px,
+      rgba(99, 102, 241, 0.08),
+      transparent 72%
+    );
+  background-repeat: no-repeat;
+  background-size: 100% 320px;
+  background-position: top center;
+  background-attachment: local;
 }
 
-/* Sticky Frosted Header */
-.co-share-header {
-  position: sticky;
-  top: 0;
-  z-index: 20;
-  padding-top: var(--co-safe-top, 0px);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  background: color-mix(in srgb, var(--co-canvas) 82%, transparent);
-  border-bottom: 1px solid var(--co-border-secondary);
+:root[data-theme="dark"] .co-share-scroll {
+  background-image:
+    radial-gradient(
+      760px 280px at 18% -104px,
+      rgba(59, 130, 246, 0.16),
+      transparent 70%
+    ),
+    radial-gradient(
+      620px 260px at 84% -92px,
+      rgba(129, 140, 248, 0.12),
+      transparent 72%
+    );
 }
 
 .co-share-header-inner {
@@ -2569,18 +2607,19 @@ onUnmounted(() => {
   color: var(--co-muted);
 }
 
-/* Pinned Bottom Completed Workflow Dock */
+.co-share-shell.has-completed-dock .co-share-footer {
+  padding-bottom: 20px;
+}
+
+/* Flex-Pinned Bottom Completed Workflow Dock (sits outside .co-share-scroll) */
 .co-share-completed-dock {
-  position: sticky;
-  bottom: 0;
-  z-index: 18;
+  position: relative;
+  z-index: 2;
   flex-shrink: 0;
   width: 100%;
   padding: 8px clamp(16px, 3vw, 32px) calc(12px + var(--co-safe-bottom, 0px));
   box-sizing: border-box;
-  background: color-mix(in srgb, var(--co-canvas) 90%, transparent);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  background: var(--co-canvas);
   border-top: 1px solid var(--co-border-secondary);
 }
 

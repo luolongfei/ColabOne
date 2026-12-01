@@ -18,17 +18,27 @@ const windowFocusGuard = installColabOneWindowFocusGuard();
 installColabOneMobileSafariGuard();
 
 // ColabOne auto-hiding 4px capsule scrollbar activator.
+// Skip on touch-only devices (iOS Safari / Telegram WKWebView / Android) which
+// use native overlay scrollbars; mutating data-scrolling mid-scroll triggers
+// WebKit universal-selector style invalidations and CoreAnimation tile tearing.
+const touchOnlyScrollbarMq =
+  typeof window.matchMedia === "function"
+    ? window.matchMedia("(hover: none) and (pointer: coarse)")
+    : null;
 const scrollTimers = new WeakMap<Element, ReturnType<typeof setTimeout>>();
 window.addEventListener(
   "scroll",
   (event) => {
+    if (touchOnlyScrollbarMq?.matches) return;
     const target = event.target;
     const el =
       target instanceof Element
         ? target
         : document.scrollingElement || document.documentElement;
     if (!el) return;
-    el.setAttribute("data-scrolling", "true");
+    if (el.getAttribute("data-scrolling") !== "true") {
+      el.setAttribute("data-scrolling", "true");
+    }
     const prev = scrollTimers.get(el);
     if (prev) clearTimeout(prev);
     scrollTimers.set(

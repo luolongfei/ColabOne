@@ -627,4 +627,40 @@
   .co-pose-ref-zoom {
     opacity: 0.9 !important;
   }
+
+  /* Avoid iOS WebKit CABackdropLayer compositing glitches inside scrollable containers */
+  .co-comfy-multiselect-bar,
+  .co-comfy-select-overlay,
+  .co-comfy-album-more-overlay,
+  .co-comfy-album-count-pill,
+  .co-comfy-album-hover-pill,
+  .co-gal-collage-more,
+  .co-gal-cover-badge,
+  .co-gal-zoom-hover-pill {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  /* Prevent iOS touch sticky :hover from promoting cards mid-swipe or leaving stuck hover borders */
+  body
+    .co-comfy-workflow-item:hover:not(.is-selected):not(.is-disabled):not(
+      :has(.co-comfy-wf-card-trigger:focus-visible)
+    ) {
+    border-color: var(--co-border-secondary);
+    box-shadow: var(--co-card-shadow);
+    transform: none;
+  }
+
+  body .co-comfy-output-frame.co-comfy-album-frame:hover .co-comfy-album-tile img {
+    transform: none;
+  }
+
+  body .co-gal-shell .co-gal-card:hover {
+    border-color: var(--co-border-secondary);
+    box-shadow: var(--co-card-shadow);
+  }
+
+  body .co-gal-shell .co-gal-collage-btn:hover .co-gal-collage-tile img {
+    transform: none;
+  }
 }

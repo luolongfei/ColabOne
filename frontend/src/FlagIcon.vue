@@ -22,6 +22,7 @@ const h = computed(() => Math.round((props.size * 3) / 4));
     class="co-flag-icon"
     :width="w"
     :height="h"
+    :data-flag-code="cc || 'UNKNOWN'"
     viewBox="0 0 24 18"
     preserveAspectRatio="none"
     aria-hidden="true"
@@ -465,6 +466,121 @@ const h = computed(() => Math.round((props.size * 3) / 4));
     <g v-else-if="cc === 'UA'">
       <rect width="24" height="9" fill="#0057b7" />
       <rect y="9" width="24" height="9" fill="#ffd700" />
+    </g>
+
+    <!-- Macau -->
+    <g v-else-if="cc === 'MO'">
+      <rect width="24" height="18" fill="#00785e" />
+      <g fill="#ffffff" transform="translate(12 10.2)">
+        <ellipse cx="0" cy="-2.6" rx="1.4" ry="2.8" />
+        <ellipse cx="-2.4" cy="-1.2" rx="1.2" ry="2.4" transform="rotate(-42 -2.4 -1.2)" />
+        <ellipse cx="2.4" cy="-1.2" rx="1.2" ry="2.4" transform="rotate(42 2.4 -1.2)" />
+        <rect x="-4.8" y="1.4" width="9.6" height="0.9" rx="0.45" />
+        <rect x="-3.4" y="3.0" width="6.8" height="0.8" rx="0.4" />
+      </g>
+      <g fill="#ffde00">
+        <circle cx="12" cy="3.5" r="0.95" />
+        <circle cx="9.2" cy="4.4" r="0.55" />
+        <circle cx="14.8" cy="4.4" r="0.55" />
+        <circle cx="7.2" cy="6.1" r="0.5" />
+        <circle cx="16.8" cy="6.1" r="0.5" />
+      </g>
+    </g>
+
+    <!-- Philippines -->
+    <g v-else-if="cc === 'PH'">
+      <rect width="24" height="9" fill="#0038a8" />
+      <rect y="9" width="24" height="9" fill="#ce1126" />
+      <polygon points="0,0 10.5,9 0,18" fill="#ffffff" />
+      <circle cx="3.8" cy="9" r="2.1" fill="#fcd116" />
+    </g>
+
+    <!-- Argentina -->
+    <g v-else-if="cc === 'AR'">
+      <rect width="24" height="6" fill="#74acdf" />
+      <rect y="6" width="24" height="6" fill="#ffffff" />
+      <rect y="12" width="24" height="6" fill="#74acdf" />
+      <circle cx="12" cy="9" r="2.0" fill="#f6b40e" />
+    </g>
+
+    <!-- Colombia -->
+    <g v-else-if="cc === 'CO'">
+      <rect width="24" height="9" fill="#fcd116" />
+      <rect y="9" width="24" height="4.5" fill="#003893" />
+      <rect y="13.5" width="24" height="4.5" fill="#ce1126" />
+    </g>
+
+    <!-- Czechia -->
+    <g v-else-if="cc === 'CZ'">
+      <rect width="24" height="9" fill="#ffffff" />
+      <rect y="9" width="24" height="9" fill="#d7141a" />
+      <polygon points="0,0 11,9 0,18" fill="#11457e" />
+    </g>
+
+    <!-- Greece -->
+    <g v-else-if="cc === 'GR'">
+      <rect width="24" height="18" fill="#0d5eaf" />
+      <path
+        fill="#ffffff"
+        d="M0 2h24v2H0zm0 4h24v2H0zm0 4h24v2H0zm0 4h24v2H0z"
+      />
+      <rect width="10" height="10" fill="#0d5eaf" />
+      <rect x="4" width="2" height="10" fill="#ffffff" />
+      <rect y="4" width="10" height="2" fill="#ffffff" />
+    </g>
+
+    <!-- Hungary -->
+    <g v-else-if="cc === 'HU'">
+      <rect width="24" height="6" fill="#cd2a3e" />
+      <rect y="6" width="24" height="6" fill="#ffffff" />
+      <rect y="12" width="24" height="6" fill="#436f4d" />
+    </g>
+
+    <!-- Romania -->
+    <g v-else-if="cc === 'RO'">
+      <rect width="8" height="18" fill="#002b7f" />
+      <rect x="8" width="8" height="18" fill="#fcd116" />
+      <rect x="16" width="8" height="18" fill="#ce1126" />
+    </g>
+
+    <!-- Luxembourg -->
+    <g v-else-if="cc === 'LU'">
+      <rect width="24" height="6" fill="#ed2939" />
+      <rect y="6" width="24" height="6" fill="#ffffff" />
+      <rect y="12" width="24" height="6" fill="#00a1de" />
+    </g>
+
+    <!-- Pakistan -->
+    <g v-else-if="cc === 'PK'">
+      <rect width="24" height="18" fill="#01411c" />
+      <rect width="6" height="18" fill="#ffffff" />
+      <circle cx="15" cy="9" r="4.2" fill="#ffffff" />
+      <circle cx="16.4" cy="8.1" r="3.6" fill="#01411c" />
+      <polygon
+        fill="#ffffff"
+        points="17.8,6.2 18.2,7.3 19.3,7.3 18.4,8.0 18.7,9.1 17.8,8.4 16.9,9.1 17.2,8.0 16.3,7.3 17.4,7.3"
+      />
+    </g>
+
+    <!-- Bangladesh -->
+    <g v-else-if="cc === 'BD'">
+      <rect width="24" height="18" fill="#006a4e" />
+      <circle cx="10.8" cy="9" r="4.8" fill="#f42a41" />
+    </g>
+
+    <!-- Egypt -->
+    <g v-else-if="cc === 'EG'">
+      <rect width="24" height="6" fill="#ce1126" />
+      <rect y="6" width="24" height="6" fill="#ffffff" />
+      <rect y="12" width="24" height="6" fill="#000000" />
+      <rect x="10.8" y="7.2" width="2.4" height="3.6" rx="0.6" fill="#c09300" />
+    </g>
+
+    <!-- Nigeria -->
+    <g v-else-if="cc === 'NG'">
+      <rect width="8" height="18" fill="#008751" />
+      <rect x="8" width="8" height="18" fill="#ffffff" />
+      <rect x="16" width="8" height="18" fill="#008751" />
     </g>
 
     <!-- Fallback globe badge for any other ISO region -->

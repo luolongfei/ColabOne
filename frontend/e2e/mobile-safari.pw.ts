@@ -715,6 +715,15 @@ test("desktop 1280x850 preserves two-column AI provider modal layout and normal 
   await expect(dd).toBeHidden();
   await firstSelect.click();
   await expect(dd).toBeVisible();
+
+  // Verify desktop fine-pointer scrollbar activator still sets data-scrolling="true" on scroll.
+  const desktopDataScrolling = await page.evaluate(() => {
+    const scroll = document.querySelector<HTMLElement>(".co-share-scroll");
+    if (!scroll) return null;
+    scroll.dispatchEvent(new Event("scroll", { bubbles: false }));
+    return scroll.getAttribute("data-scrolling");
+  });
+  expect(desktopDataScrolling).toBe("true");
 });
 
 test("landscape iPhone Safari 844x390 clamps AI provider modal cleanly inside 390px height", async ({
@@ -757,6 +766,163 @@ test("landscape iPhone Safari 844x390 clamps AI provider modal cleanly inside 39
     const saveBtn = modalBody.locator(".co-aip-actions .ant-btn-primary");
     await saveBtn.scrollIntoViewIfNeeded();
     await expect(saveBtn).toBeVisible();
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("iOS WebKit / Telegram in-app browser share shells avoid sticky+backdrop-filter scroll tile tearing", async ({
+  browser,
+}) => {
+  const ctx = await browser.newContext({
+    viewport: { width: 393, height: 852 },
+    hasTouch: true,
+    isMobile: true,
+    locale: "zh-CN",
+    userAgent: IPHONE_SAFARI_UA,
+  });
+  try {
+    const page = await ctx.newPage();
+    await mockWorkflowSharePage(page, "zh-CN");
+    await page.goto("/share");
+
+    const startGpuBtn = page.getByTestId("workflow-share-gpu-start-btn");
+    const idleSelect = page.getByTestId("workflow-share-idle-select");
+    await expect(startGpuBtn).toBeVisible();
+    await expect(idleSelect).toBeVisible();
+
+    const shareShellAudit = await page.evaluate(() => {
+      const shell = document.querySelector<HTMLElement>(".co-share-shell");
+      const header = document.querySelector<HTMLElement>(".co-share-header");
+      const scroll = document.querySelector<HTMLElement>(".co-share-scroll");
+      const ambient = document.querySelector<HTMLElement>(".co-share-ambient");
+      const shellCs = shell ? getComputedStyle(shell) : null;
+      const headerCs = header ? getComputedStyle(header) : null;
+      const scrollCs = scroll ? getComputedStyle(scroll) : null;
+      const headerRect = header?.getBoundingClientRect();
+      const scrollRect = scroll?.getBoundingClientRect();
+      return {
+        hasAmbientNode: Boolean(ambient),
+        shellOverflowY: shellCs?.overflowY || "",
+        shellIsolation: shellCs?.isolation || "",
+        headerPosition: headerCs?.position || "",
+        headerBackdropFilter: headerCs?.backdropFilter || "",
+        scrollOverflowY: scrollCs?.overflowY || "",
+        scrollZIndex: scrollCs?.zIndex || "",
+        scrollBackgroundAttachment: scrollCs?.backgroundAttachment || "",
+        headerPinnedAboveScroll:
+          Boolean(headerRect && scrollRect) &&
+          Math.round(headerRect!.top) === 0 &&
+          Math.round(scrollRect!.top) >= Math.round(headerRect!.bottom) - 1,
+        headerContainsScroll: Boolean(scroll && header && scroll.contains(header)),
+      };
+    });
+
+    expect(shareShellAudit.hasAmbientNode).toBe(false);
+    expect(shareShellAudit.shellOverflowY).toBe("hidden");
+    expect(shareShellAudit.shellIsolation).toBe("auto");
+    expect(shareShellAudit.headerPosition).not.toBe("sticky");
+    expect(shareShellAudit.headerBackdropFilter).toBe("none");
+    expect(shareShellAudit.scrollOverflowY).toBe("auto");
+    expect(shareShellAudit.scrollZIndex).toBe("auto");
+    expect(shareShellAudit.scrollBackgroundAttachment).toContain("local");
+    expect(shareShellAudit.headerPinnedAboveScroll).toBe(true);
+    expect(shareShellAudit.headerContainsScroll).toBe(false);
+
+    // Simulate swiping down and back up inside the dedicated scroll viewport
+    // (the exact Telegram iOS WKWebView gesture that previously tore GPU tiles).
+    const scrollResult = await page.evaluate(async () => {
+      const scroll = document.querySelector<HTMLElement>(".co-share-scroll");
+      const header = document.querySelector<HTMLElement>(".co-share-header");
+      const startBtn = document.querySelector<HTMLElement>(
+        '[data-testid="workflow-share-gpu-start-btn"]',
+      );
+      const idleSel = document.querySelector<HTMLElement>(
+        '[data-testid="workflow-share-idle-select"]',
+      );
+      if (!scroll || !header || !startBtn || !idleSel) return null;
+
+      const maxScroll = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+      scroll.scrollTop = Math.min(180, maxScroll);
+      scroll.dispatchEvent(new Event("scroll", { bubbles: false }));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const headerTopDuringScroll = Math.round(header.getBoundingClientRect().top);
+      const dataScrollingDuringScroll = scroll.getAttribute("data-scrolling");
+
+      scroll.scrollTop = 0;
+      scroll.dispatchEvent(new Event("scroll", { bubbles: false }));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      const btnRect = startBtn.getBoundingClientRect();
+      const selRect = idleSel.getBoundingClientRect();
+      const btnHit = document.elementFromPoint(
+        btnRect.left + btnRect.width / 2,
+        btnRect.top + btnRect.height / 2,
+      );
+      const selHit = document.elementFromPoint(
+        selRect.left + selRect.width / 2,
+        selRect.top + selRect.height / 2,
+      );
+      return {
+        windowScrollY: window.scrollY,
+        headerTopDuringScroll,
+        dataScrollingDuringScroll,
+        btnUnobstructed: Boolean(btnHit && startBtn.contains(btnHit)),
+        selUnobstructed: Boolean(selHit && idleSel.contains(selHit)),
+        docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      };
+    });
+
+    expect(scrollResult).not.toBeNull();
+    expect(scrollResult!.windowScrollY).toBe(0);
+    expect(scrollResult!.headerTopDuringScroll).toBe(0);
+    expect(scrollResult!.dataScrollingDuringScroll).toBeNull();
+    expect(scrollResult!.btnUnobstructed).toBe(true);
+    expect(scrollResult!.selUnobstructed).toBe(true);
+    expect(scrollResult!.docOverflow).toBeLessThanOrEqual(1);
+
+    // Also verify Output Share (/gallery) uses the same WebKit-safe non-scrolling flex shell.
+    await page.route("**/api/gallery/**", async (route) => {
+      await json(route, {
+        ok: true,
+        share_id: "gal-share-1",
+        title: "Mobile Gallery Share",
+        allow_download: true,
+        expires_at: 0,
+        items: [],
+      });
+    });
+    await page.goto("/gallery");
+    await expect(page.getByTestId("output-share-guest-title")).toBeVisible();
+
+    const galShellAudit = await page.evaluate(() => {
+      const shell = document.querySelector<HTMLElement>(".co-gal-shell");
+      const header = document.querySelector<HTMLElement>(".co-gal-header");
+      const scroll = document.querySelector<HTMLElement>(".co-gal-scroll");
+      const ambient = document.querySelector<HTMLElement>(".co-gal-ambient");
+      const shellCs = shell ? getComputedStyle(shell) : null;
+      const headerCs = header ? getComputedStyle(header) : null;
+      const scrollCs = scroll ? getComputedStyle(scroll) : null;
+      return {
+        hasAmbientNode: Boolean(ambient),
+        shellOverflowY: shellCs?.overflowY || "",
+        shellIsolation: shellCs?.isolation || "",
+        headerPosition: headerCs?.position || "",
+        headerBackdropFilter: headerCs?.backdropFilter || "",
+        scrollOverflowY: scrollCs?.overflowY || "",
+        scrollZIndex: scrollCs?.zIndex || "",
+        scrollBackgroundAttachment: scrollCs?.backgroundAttachment || "",
+      };
+    });
+
+    expect(galShellAudit.hasAmbientNode).toBe(false);
+    expect(galShellAudit.shellOverflowY).toBe("hidden");
+    expect(galShellAudit.shellIsolation).toBe("auto");
+    expect(galShellAudit.headerPosition).not.toBe("sticky");
+    expect(galShellAudit.headerBackdropFilter).toBe("none");
+    expect(galShellAudit.scrollOverflowY).toBe("auto");
+    expect(galShellAudit.scrollZIndex).toBe("auto");
+    expect(galShellAudit.scrollBackgroundAttachment).toContain("local");
   } finally {
     await ctx.close();
   }

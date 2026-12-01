@@ -13579,9 +13579,7 @@ onUnmounted(() => {
     width: 100%;
     padding: 6px 6px calc(6px + var(--co-safe-bottom, 0px));
     box-sizing: border-box;
-    background: color-mix(in srgb, var(--co-surface) 94%, transparent);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
+    background: var(--co-surface);
     border-top: 1px solid var(--co-border-secondary);
     z-index: 25;
   }
