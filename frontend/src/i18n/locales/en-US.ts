@@ -736,8 +736,19 @@ export const enUSMessages: ColabOneMessages = {
   "device.releaseEmpty": "All empty here — Google billing rate may still be updating.",
   "device.releaseTargetMissing": "That instance has already stopped; select other instances or close this dialog.",
   "device.releaseBusyNotice": "Finishing current operation before stopping.",
-  "device.releaseForceCheck":
-    "I have exported or do not need to keep remote models and unexported outputs on selected instances (Force release)",
+  "device.releaseInstPendingSync": "Pending Drive Sync",
+  "device.releaseInstTaskRunning": "Task Running",
+  "device.releaseGracefulPreparing":
+    "Gracefully stopping remote instances (stopping tasks and syncing Drive)…",
+  "device.releaseForcePromptTitle": "Graceful Stop Incomplete. Force Release?",
+  "device.releaseForceTimeoutTitle": "Graceful Stop Timed Out. Force Release?",
+  "device.releaseForcePromptDesc":
+    "Force release skips remote task cleanup and Google Drive sync checks and immediately terminates the selected instances to stop billing. Any outputs or changes not yet synced to Google Drive may be lost.",
+  "device.releaseForceBlockedInstance": "Blocked instance: {id}",
+  "device.releaseForceTargetSummary":
+    "Force release will immediately stop the following {count} instance(s):",
+  "device.releaseForceRetryBtn": "Retry Graceful Stop",
+  "device.releaseForceConfirmBtn": "Force Release",
   "device.releaseConfirmAll": "Stop All ({count})",
   "device.releaseConfirmSelected": "Stop Selected ({count})",
   "device.toastRefreshed": "Billing and instance status refreshed",

@@ -1820,3 +1820,56 @@ def test_reexport_across_drive_modes_replaces_stale_file_id_and_link(
     )
     assert meta_on_disk["drive_file_id"] == ""
     assert meta_on_disk["drive_web_view_link"] == ""
+
+
+def test_prepare_release_budget_exceeded_keeps_drive_mounted_and_clears_quiescing(tmp_path, spec):
+    """If workspace sync finishes after the graceful release budget has already elapsed,
+    prepare_release(auto=False) must NOT unmount Drive or leave quiescing=True so a user
+    who cancels force release keeps a healthy VM."""
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+    (catalog / "presets.json").write_text(json.dumps([spec.model_dump()]), encoding="utf-8")
+    (catalog / "engine.json").write_text('{"tag":"test","assets":[]}', encoding="utf-8")
+    (catalog / "comfyui.json").write_text(
+        json.dumps(
+            {
+                "repo": "https://github.com/Comfy-Org/ComfyUI.git",
+                "tag": "test",
+                "commit": "a" * 40,
+                "port": 8188,
+                "proxy_port": 8189,
+                "templates": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cloud = tmp_path / "cloud"
+    cloud.mkdir()
+    drive = FakeCloudDrive(tmp_path / "vm", catalog, cloud)
+    rt = ColabOneRuntime(tmp_path / "vm", catalog, drive=drive)
+    rt.connect_drive()
+    rt._mark_dirty("models")
+    rt._graceful_release_budget_seconds = 0.03
+
+    orig_sync = rt._sync_to_drive
+
+    def slow_sync():
+        time.sleep(0.06)
+        return orig_sync()
+
+    rt._sync_to_drive = slow_sync
+
+    with pytest.raises(RuntimeError, match="优雅释放已超过"):
+        rt.prepare_release(auto=False)
+
+    assert rt.quiescing is False
+    assert rt.release_prepared is False
+    assert drive.unmounted is False
+    assert drive.available() is True
+
+    # Because _sync_to_drive already flushed dirty state, a subsequent retry succeeds cleanly.
+    rt._graceful_release_budget_seconds = 5.0
+    rt._sync_to_drive = orig_sync
+    assert rt.prepare_release(auto=False) == {"ok": True}
+    assert rt.release_prepared is True
+    assert drive.unmounted is True

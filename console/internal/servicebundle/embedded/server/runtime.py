@@ -5960,7 +5960,7 @@ class ColabOneRuntime:
             # Keep the worker and remaining queue intact so the user's pending
             # uploads finish while Drive remains mounted; caller can retry or
             # opt into force release.
-            raise RuntimeError("作品正在同步至 Google 云盘，请稍后重试或勾选强制释放")
+            raise RuntimeError("作品正在同步至 Google 云盘，请稍后重试或选择强制释放")
         self._auto_export_cancel.set()
         with self.lock:
             self._auto_export_queue.clear()
@@ -6903,6 +6903,20 @@ class ColabOneRuntime:
                     self.release_prepared = True
                 return {"ok": True}
             try:
+                prepare_started = time.monotonic()
+                prepare_budget = float(
+                    getattr(self, "_graceful_release_budget_seconds", 23.0)
+                )
+
+                def _check_prepare_budget() -> None:
+                    if (
+                        prepare_budget > 0
+                        and (time.monotonic() - prepare_started) >= prepare_budget
+                    ):
+                        raise RuntimeError(
+                            f"优雅释放已超过 {max(1, int(round(prepare_budget)))} 秒仍未完成远端收尾与云盘同步"
+                        )
+
                 self.public_api.stop()
                 self.clear_comfyui_workflow_queue()
                 for task in tasks:
@@ -6923,15 +6937,18 @@ class ColabOneRuntime:
                     if self.drive.available():
                         if not self.drive_restored and not self._restore_from_drive():
                             raise RuntimeError(
-                                "云盘历史数据恢复未完成，为避免覆盖请重试或勾选强制释放"
+                                "云盘历史数据恢复未完成，为避免覆盖请重试或选择强制释放"
                             )
                         if (
                             self._dirty_seq or self._has_pending_drive_tombstones()
                         ) and not self._sync_to_drive():
                             raise RuntimeError(
-                                "云盘同步尚未完成，请重试或勾选强制释放"
+                                "云盘同步尚未完成，请重试或选择强制释放"
                             )
+                        _check_prepare_budget()
                         self.drive.unmount()
+                    else:
+                        _check_prepare_budget()
                     self._clear_headless_drive_marker()
                 with self.lock:
                     self.release_prepared = True

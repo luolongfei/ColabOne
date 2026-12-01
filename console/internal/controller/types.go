@@ -812,11 +812,12 @@ type ColabOneControllerConfig struct {
 	ServiceBundler      ServiceBundler
 	Location            LocationInferer
 	OnFocusWindow       func()
-	MonitorInterval     time.Duration
-	ObserverInterval    time.Duration
-	CanvasWaitInterval  time.Duration
-	UpgradePollDelay    time.Duration
-	StartRetryDelay     time.Duration
+	MonitorInterval        time.Duration
+	ObserverInterval       time.Duration
+	CanvasWaitInterval     time.Duration
+	UpgradePollDelay       time.Duration
+	StartRetryDelay        time.Duration
+	GracefulReleaseTimeout time.Duration
 	DriveAPIBaseURL     string
 	DriveHTTPClient     *http.Client
 	OutboundLogger      *outboundlog.ColabOneOutboundLogger

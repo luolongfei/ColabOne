@@ -293,6 +293,7 @@ import {
   type AccountInstance,
   type ColabOneAssignRetryMode,
   type ColabOneNotificationSettings,
+  type ColabOneReleaseForcePrompt,
   type ColabOneReleaseMode,
   type ColabOneSnapshot,
 } from "./types";
@@ -1503,8 +1504,22 @@ const currentActivity = computed(() =>
         : t("task.gpuWaitingStart"),
 );
 
-const showRelease = ref(false),
-  force = ref(false);
+const showRelease = ref(false);
+const dismissedReleaseForcePromptId = ref("");
+const releaseForceAction = ref<"force" | "retry" | null>(null);
+const activeReleaseForcePrompt = computed<ColabOneReleaseForcePrompt | null>(
+  () => {
+    const prompt = state.value.release_force_prompt;
+    if (
+      !prompt ||
+      !prompt.id ||
+      prompt.id === dismissedReleaseForcePromptId.value
+    ) {
+      return null;
+    }
+    return prompt;
+  },
+);
 
 const activeVramModel = computed(() =>
   state.value.runtime.state === "stopped"
@@ -2417,6 +2432,14 @@ function handleGlobalKeydown(e: KeyboardEvent) {
       return;
     }
     if (
+      activeReleaseForcePrompt.value &&
+      !releaseForceAction.value &&
+      !showUpgradeConfirm.value &&
+      !hasVisibleAntModalOverlay(1041) &&
+      !hasVisibleAntPopoverOverlay()
+    ) {
+      dismissReleaseForcePrompt();
+    } else if (
       showRelease.value &&
       !busy.value &&
       !showUpgradeConfirm.value &&
@@ -2465,6 +2488,7 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     !e.shiftKey &&
     !activeOverlayDrawer.value.open &&
     !showRelease.value &&
+    !activeReleaseForcePrompt.value &&
     !updateModalOpen.value &&
     !closeModalOpen.value &&
     !hasVisibleAntModalOverlay()
@@ -2926,6 +2950,9 @@ const operationBannerTitle = computed(() => {
       return t("device.waitingRetryServerBusySoon", { gpu, next, total });
     }
     return t("device.waitingRetryNetworkSoon", { gpu, next, total });
+  }
+  if (op.kind === "runtime_release" && op.stage === "preparing") {
+    return t("device.releaseGracefulPreparing");
   }
   return tb(op.title);
 });
@@ -4036,16 +4063,27 @@ watch(showRelease, (open) => {
     releasePreviewSeq += 1;
     releasePlan.value = null;
     selectedReleaseIds.value = [];
-    force.value = false;
     releaseTargetEndpoint.value = undefined;
   }
 });
+
+watch(
+  () => state.value.release_force_prompt?.id || "",
+  (nextId) => {
+    if (!nextId) {
+      dismissedReleaseForcePromptId.value = "";
+      return;
+    }
+    if (nextId !== dismissedReleaseForcePromptId.value && showRelease.value) {
+      showRelease.value = false;
+    }
+  },
+);
 
 async function openRelease(onlyEndpoint?: string) {
   const seq = ++releasePreviewSeq;
   releaseTargetEndpoint.value = onlyEndpoint;
   showRelease.value = true;
-  force.value = false;
   releasePlan.value = null;
   selectedReleaseIds.value = [];
   const plan = await act("runtime.release.preview");
@@ -4103,7 +4141,7 @@ function selectAllRelease() {
 async function release() {
   if (!releasePlan.value || !selectedReleaseIds.value.length) return;
   const payload: Record<string, unknown> = {
-    force: force.value,
+    force: false,
     plan_id: releasePlan.value.id,
   };
   if (!isAllReleaseSelected.value) {
@@ -4111,6 +4149,45 @@ async function release() {
   }
   const result = await act("runtime.release.all", payload);
   if (result) showRelease.value = false;
+}
+
+function dismissReleaseForcePrompt() {
+  if (releaseForceAction.value) return;
+  const prompt = activeReleaseForcePrompt.value;
+  if (!prompt) return;
+  dismissedReleaseForcePromptId.value = prompt.id;
+  void colabOneCommand("runtime.release.dismiss_force_prompt", {})
+    .then(() => syncSnapshotQuietly())
+    .catch(() => {});
+}
+
+async function submitReleaseForcePrompt(forceRelease: boolean) {
+  const prompt = activeReleaseForcePrompt.value;
+  if (!prompt || releaseForceAction.value) return;
+  releaseForceAction.value = forceRelease ? "force" : "retry";
+  try {
+    let result: unknown = null;
+    if (prompt.mode === "release") {
+      result = await act("runtime.release", {
+        force: forceRelease,
+        endpoint: prompt.endpoint || prompt.failed_endpoint || "",
+      });
+    } else {
+      const payload: Record<string, unknown> = {
+        force: forceRelease,
+        plan_id: prompt.plan_id || "",
+      };
+      if (prompt.partial && prompt.endpoints?.length) {
+        payload.endpoints = [...prompt.endpoints];
+      }
+      result = await act("runtime.release.all", payload);
+    }
+    if (result && state.value.release_force_prompt?.id === prompt.id) {
+      dismissedReleaseForcePromptId.value = prompt.id;
+    }
+  } finally {
+    releaseForceAction.value = null;
+  }
 }
 
 function openModels() {
@@ -9967,6 +10044,18 @@ onUnmounted(() => {
                           <span>{{ locationShort(instance.location) }}</span>
                         </ATag>
                       </ColabOneTooltip>
+                      <ATag
+                        v-if="instance.drive_pending && instance.drive_pending > 0"
+                        color="gold"
+                      >
+                        {{ t("device.releaseInstPendingSync") }}
+                      </ATag>
+                      <ATag
+                        v-if="instance.active_task"
+                        color="processing"
+                      >
+                        {{ t("device.releaseInstTaskRunning") }}
+                      </ATag>
                     </div>
                     <span class="co-release-item-desc">{{
                       instance.managed
@@ -10005,10 +10094,6 @@ onUnmounted(() => {
             :message="t('device.releaseBusyNotice')"
           />
 
-          <ACheckbox v-model:checked="force">
-            {{ t("device.releaseForceCheck") }}
-          </ACheckbox>
-
           <div class="co-modal-footer">
             <AButton
               :disabled="busy"
@@ -10037,6 +10122,116 @@ onUnmounted(() => {
                       count: selectedReleaseIds.length,
                     })
               }}
+            </AButton>
+          </div>
+        </div>
+      </AModal>
+
+      <!-- Modal: Force-Release Confirmation After Graceful Stop Blocked or Timed Out -->
+      <AModal
+        :open="Boolean(activeReleaseForcePrompt)"
+        :title="
+          activeReleaseForcePrompt?.timed_out
+            ? t('device.releaseForceTimeoutTitle')
+            : t('device.releaseForcePromptTitle')
+        "
+        :width="520"
+        :mask-closable="!releaseForceAction"
+        :closable="!releaseForceAction"
+        :keyboard="!releaseForceAction"
+        :footer="null"
+        :z-index="1040"
+        centered
+        @cancel="dismissReleaseForcePrompt"
+      >
+        <div
+          v-if="activeReleaseForcePrompt"
+          class="co-modal-stack"
+          data-testid="release-force-confirm-modal"
+        >
+          <AAlert type="warning" show-icon>
+            <template #message>
+              <ColabOnePrivacyText
+                :text="tb(activeReleaseForcePrompt.reason)"
+                :context="privacyContext"
+              />
+            </template>
+            <template
+              v-if="activeReleaseForcePrompt.failed_endpoint"
+              #description
+            >
+              <ColabOnePrivacyText
+                :text="
+                  t('device.releaseForceBlockedInstance', {
+                    id: activeReleaseForcePrompt.failed_endpoint,
+                  })
+                "
+                :context="privacyContext"
+              />
+            </template>
+          </AAlert>
+
+          <p class="co-muted co-modal-lead">
+            {{ t("device.releaseForcePromptDesc") }}
+          </p>
+
+          <div
+            v-if="
+              activeReleaseForcePrompt.endpoints?.length &&
+              (activeReleaseForcePrompt.endpoints.length > 1 ||
+                activeReleaseForcePrompt.endpoints[0] !==
+                  activeReleaseForcePrompt.failed_endpoint)
+            "
+            class="co-release-force-targets"
+          >
+            <span class="co-release-force-targets-label">
+              {{
+                t("device.releaseForceTargetSummary", {
+                  count: activeReleaseForcePrompt.endpoints.length,
+                })
+              }}
+            </span>
+            <div class="co-release-force-tags">
+              <ATag
+                v-for="ep in activeReleaseForcePrompt.endpoints"
+                :key="ep"
+                class="co-release-force-tag"
+              >
+                <code class="co-mono">
+                  <ColabOnePrivacyText
+                    :text="ep"
+                    :context="privacyContext"
+                  />
+                </code>
+              </ATag>
+            </div>
+          </div>
+
+          <div class="co-modal-footer">
+            <AButton
+              data-testid="release-force-cancel-btn"
+              :disabled="Boolean(releaseForceAction)"
+              @click="dismissReleaseForcePrompt"
+            >
+              {{ t("common.cancel") }}
+            </AButton>
+            <AButton
+              data-testid="release-force-retry-btn"
+              :loading="releaseForceAction === 'retry'"
+              :disabled="Boolean(releaseForceAction) || !!state.operation"
+              @click="submitReleaseForcePrompt(false)"
+            >
+              {{ t("device.releaseForceRetryBtn") }}
+            </AButton>
+            <AButton
+              type="primary"
+              danger
+              data-testid="release-force-confirm-btn"
+              :loading="releaseForceAction === 'force'"
+              :disabled="Boolean(releaseForceAction) || !!state.operation"
+              @click="submitReleaseForcePrompt(true)"
+            >
+              {{ t("device.releaseForceConfirmBtn") }}
             </AButton>
           </div>
         </div>
@@ -12900,6 +13095,31 @@ onUnmounted(() => {
 .co-release-item-desc {
   font-size: 13px;
   color: var(--co-secondary-text);
+}
+
+.co-release-force-targets {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border-secondary);
+  background: var(--co-subtle);
+}
+
+.co-release-force-targets-label {
+  font-size: 12.5px;
+  color: var(--co-secondary-text);
+}
+
+.co-release-force-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.co-release-force-tag {
+  margin-inline-end: 0;
 }
 
 .co-modal-footer {

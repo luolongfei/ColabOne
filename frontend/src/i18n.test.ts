@@ -5117,4 +5117,39 @@ describe("Guest output share locale isolation and cold-load bootstrap", () => {
       ),
     ).toContain("校驗");
   });
+
+  it("translates graceful release timeout and force-release prompt messages across all 6 locales", () => {
+    const cjkLeakRe = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/;
+    const samples = [
+      "优雅释放已超过 25 秒仍未完成远端收尾与云盘同步",
+      "作品正在同步至 Google 云盘，请稍后重试或选择强制释放",
+      "云盘同步尚未完成，请重试或选择强制释放",
+      "云盘历史数据恢复未完成，为避免覆盖请重试或选择强制释放",
+      "远端收尾检查未完成，请稍后重试或选择强制释放",
+    ];
+    for (const loc of ALL_LOCALES) {
+      setColabOneLocale(loc, { persist: false, syncNative: false });
+      for (const sample of samples) {
+        const out = translateColabOneBackendText(sample, loc);
+        expect(tb(sample), `tb parity for ${loc}: ${sample}`).toBe(out);
+        if (loc === "zh-CN") {
+          expect(out).toBe(sample);
+          continue;
+        }
+        expect(out, `${loc} must translate "${sample}"`).not.toBe(sample);
+        if (loc === "en-US" || loc === "ko-KR") {
+          expect(
+            cjkLeakRe.test(out),
+            `CJK/fullwidth leak in ${loc}: "${sample}" => "${out}"`,
+          ).toBe(false);
+        }
+      }
+    }
+    expect(
+      translateColabOneBackendText(
+        "优雅释放已超过 25 秒仍未完成远端收尾与云盘同步",
+        "en-US",
+      ),
+    ).toContain("25s");
+  });
 });

@@ -2225,6 +2225,10 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 	case "runtime.release.preview":
 		return c.PreviewReleaseAll(ctx)
 
+	case "runtime.release.dismiss_force_prompt":
+		c.DismissReleaseForcePrompt()
+		return map[string]any{"ok": true}, nil
+
 	case "runtime.release.all":
 		planID := asString(payload["plan_id"])
 		force := asBool(payload["force"])
@@ -2246,9 +2250,18 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if hasEndpoints {
 			title = "停止所选远端实例"
 		}
+		stage := "preparing"
+		if force || len(c.vaultSessions()) == 0 {
+			stage = "releasing"
+		}
+		meta := map[string]any{
+			"kind":            "runtime_release",
+			"stage":           stage,
+			"timeout_seconds": c.gracefulReleaseTimeoutSeconds(),
+		}
 		return c.asyncOperation(title, func() error {
 			return c.ReleaseAll(c.rootCtx, planID, force, endpoints, hasEndpoints)
-		}, nil, nil)
+		}, meta, nil)
 
 	case "settings.save":
 		return c.SaveSettings(ctx, payload)
@@ -2525,9 +2538,18 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if targetEP != "" {
 			title = "释放远端实例 " + targetEP
 		}
+		stage := "preparing"
+		if force || len(c.vaultSessions()) == 0 {
+			stage = "releasing"
+		}
+		meta := map[string]any{
+			"kind":            "runtime_release",
+			"stage":           stage,
+			"timeout_seconds": c.gracefulReleaseTimeoutSeconds(),
+		}
 		return c.asyncOperation(title, func() error {
 			return c.Release(c.rootCtx, force, targetEP)
-		}, nil, nil)
+		}, meta, nil)
 
 	case "model.import":
 		payloadCopy := deepCopyMap(payload)

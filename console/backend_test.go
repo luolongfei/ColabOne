@@ -200,6 +200,7 @@ func TestMethodTimeoutsAllowLongGPUAllocation(t *testing.T) {
 	}
 	for _, fastMethod := range []string{
 		"runtime.start.cancel",
+		"runtime.release.dismiss_force_prompt",
 		"settings.assign_proxy",
 		"settings.assign_proxy.test",
 		"comfyui.draft.get",

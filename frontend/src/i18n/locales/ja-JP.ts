@@ -733,8 +733,18 @@ export const jaJPMessages: ColabOneMessages = {
   "device.releaseEmpty": "空っぽです。Google 側の課金レートが更新中の場合があります。",
   "device.releaseTargetMissing": "対象インスタンスはすでに停止しています。他のインスタンスを選択するか、ダイアログを閉じてください。",
   "device.releaseBusyNotice": "現在の処理を終了しています。完了後に停止できます。",
-  "device.releaseForceCheck":
-    "選択したインスタンス上のモデル・未エクスポート作品を保持不要であることを確認しました（強制解放）",
+  "device.releaseInstPendingSync": "ドライブ同期待ち",
+  "device.releaseInstTaskRunning": "タスク実行中",
+  "device.releaseGracefulPreparing":
+    "リモートインスタンスを安全に停止しています（タスク停止・ドライブ同期中）…",
+  "device.releaseForcePromptTitle": "終了処理が完了しませんでした。強制解放しますか？",
+  "device.releaseForceTimeoutTitle": "安全な停止がタイムアウトしました。強制解放しますか？",
+  "device.releaseForcePromptDesc":
+    "強制解放を実行すると、リモートタスクの終了処理や Google ドライブ同期の確認をスキップし、課金を止めるため選択したインスタンスを即座に破棄します。未同期の作品や変更は失われる可能性があります。",
+  "device.releaseForceBlockedInstance": "保留中のインスタンス: {id}",
+  "device.releaseForceTargetSummary": "次の {count} 件のインスタンスを強制停止します:",
+  "device.releaseForceRetryBtn": "安全停止を再試行",
+  "device.releaseForceConfirmBtn": "強制解放",
   "device.releaseConfirmAll": "すべて停止する（{count}）",
   "device.releaseConfirmSelected": "選択項目を停止（{count}）",
   "device.toastRefreshed": "課金情報とインスタンス状態を更新しました",

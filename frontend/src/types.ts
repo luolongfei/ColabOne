@@ -755,6 +755,7 @@ export interface AccountInstance {
   loaded_model?: string;
   active_task?: string;
   drive_connected?: boolean;
+  drive_pending?: number;
   resources?: SystemResources;
 }
 export type MonitorSource =
@@ -928,6 +929,20 @@ export interface ColabOneOperation {
   retry_kind?: "capacity" | "server_busy" | "network" | string;
   allocated?: boolean;
   gpu?: string;
+  timeout_seconds?: number;
+}
+export interface ColabOneReleaseForcePrompt {
+  id: string;
+  mode: "release_all" | "release";
+  plan_id?: string;
+  endpoints?: string[];
+  partial?: boolean;
+  endpoint?: string;
+  failed_endpoint?: string;
+  reason: string;
+  timed_out?: boolean;
+  timeout_seconds?: number;
+  created_at?: number;
 }
 export interface ColabOneNotificationSystemView {
   enabled: boolean;
@@ -1127,6 +1142,7 @@ export interface ColabOneSnapshot {
   error: string;
   auth_url: string;
   drive_auth_hint?: string;
+  release_force_prompt?: ColabOneReleaseForcePrompt | null;
   setup: {
     colab: boolean;
     drive: boolean;
@@ -1260,6 +1276,7 @@ export const createColabOneSnapshot = (): ColabOneSnapshot => ({
   error: "",
   auth_url: "",
   drive_auth_hint: "",
+  release_force_prompt: null,
   setup: { colab: false, drive: false, drive_authorized: false, hf: false },
   assign_proxy_settings: {
     enabled: false,

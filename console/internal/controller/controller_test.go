@@ -10093,3 +10093,275 @@ func TestControllerFashionPose3dCapabilityGuard(t *testing.T) {
 		t.Fatalf("expected pose3d upgrade hint %q, got %q", colabOneFashionPose3dUpgradeHint, err.Error())
 	}
 }
+
+func TestGracefulReleaseTimeoutAndForcePromptFlow(t *testing.T) {
+	t.Run("timeout_triggers_force_prompt_and_force_confirm_releases", func(t *testing.T) {
+		h := newTestHarness(t, false)
+		defer h.ctrl.Close()
+		h.ctrl.gracefulReleaseTimeout = 40 * time.Millisecond
+		h.provider.addManagedSession("ep-1", "G4", "STANDARD", true)
+		h.ctrl.Update(map[string]any{
+			"runtime": map[string]any{
+				"state": "ready",
+				"id":    "ep-1",
+				"drive": map[string]any{"connected": true, "pending": 3},
+			},
+		})
+		h.provider.accountFn = func(ctx context.Context) (map[string]any, error) {
+			if len(h.provider.releaseAllCalls) > 0 {
+				return map[string]any{
+					"logged_in":   true,
+					"assignments": 0,
+					"rate":        0.0,
+					"instances":   []map[string]any{},
+				}, nil
+			}
+			return map[string]any{
+				"logged_in":   true,
+				"assignments": 1,
+				"rate":        11.2,
+				"instances": []map[string]any{
+					{"id": "ep-1", "managed": true},
+				},
+			}, nil
+		}
+
+		planRaw, err := h.ctrl.Command(context.Background(), "runtime.release.preview", nil)
+		if err != nil {
+			t.Fatalf("PreviewReleaseAll failed: %v", err)
+		}
+		planMap := asMap(planRaw)
+		planID := asString(planMap["id"])
+		instances := asMapSlice(planMap["instances"])
+		if len(instances) != 1 {
+			t.Fatalf("expected 1 preview instance, got %#v", instances)
+		}
+		if pending, _ := asInt(instances[0]["drive_pending"]); pending != 3 {
+			t.Fatalf("expected drive_pending=3 on preview instance, got %#v", instances[0]["drive_pending"])
+		}
+
+		var prepareCalls atomic.Int32
+		h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+			if method == "POST" && path == "prepare-release" {
+				prepareCalls.Add(1)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return map[string]any{"ok": true}, nil
+		}
+
+		if _, err := h.ctrl.Command(context.Background(), "runtime.release.all", map[string]any{
+			"plan_id": planID,
+			"force":   false,
+		}); err != nil {
+			t.Fatalf("runtime.release.all start failed: %v", err)
+		}
+		waitIdle(t, h.ctrl)
+
+		if prepareCalls.Load() != 1 {
+			t.Fatalf("expected 1 prepare-release call, got %d", prepareCalls.Load())
+		}
+		if len(h.provider.releaseAllCalls) != 0 {
+			t.Fatalf("provider.ReleaseAll must not run after graceful timeout, got %#v", h.provider.releaseAllCalls)
+		}
+		snap := h.ctrl.Snapshot()
+		if gotErr := asString(snap["error"]); gotErr != "" {
+			t.Fatalf("graceful timeout should open release_force_prompt instead of setting global error, got %q", gotErr)
+		}
+		prompt := asMap(snap["release_force_prompt"])
+		if prompt == nil {
+			t.Fatalf("expected release_force_prompt in snapshot, got nil")
+		}
+		if asString(prompt["mode"]) != "release_all" || asString(prompt["plan_id"]) != planID {
+			t.Fatalf("unexpected release_force_prompt metadata: %#v", prompt)
+		}
+		if !asBool(prompt["timed_out"]) {
+			t.Fatalf("expected timed_out=true, got %#v", prompt)
+		}
+		if asString(prompt["failed_endpoint"]) != "ep-1" {
+			t.Fatalf("expected failed_endpoint=ep-1, got %#v", prompt)
+		}
+		if !strings.Contains(asString(prompt["reason"]), "优雅释放已超过") {
+			t.Fatalf("unexpected timeout reason: %q", asString(prompt["reason"]))
+		}
+
+		// Confirming force release skips prepare-release, clears prompt, and releases instances.
+		if _, err := h.ctrl.Command(context.Background(), "runtime.release.all", map[string]any{
+			"plan_id": planID,
+			"force":   true,
+		}); err != nil {
+			t.Fatalf("forced runtime.release.all start failed: %v", err)
+		}
+		waitIdle(t, h.ctrl)
+
+		if prepareCalls.Load() != 1 {
+			t.Fatalf("forced release must not invoke prepare-release again, got %d calls", prepareCalls.Load())
+		}
+		if len(h.provider.releaseAllCalls) != 1 {
+			t.Fatalf("expected 1 provider.ReleaseAll call after force confirm, got %#v", h.provider.releaseAllCalls)
+		}
+		if h.ctrl.Snapshot()["release_force_prompt"] != nil {
+			t.Fatalf("expected release_force_prompt cleared after force release, got %#v", h.ctrl.Snapshot()["release_force_prompt"])
+		}
+	})
+
+	t.Run("sync_block_partial_selection_and_dismiss", func(t *testing.T) {
+		h := newTestHarness(t, false)
+		defer h.ctrl.Close()
+		h.provider.addManagedSession("ep-1", "T4", "STANDARD", true)
+		h.provider.addManagedSession("ep-2", "A100", "STANDARD", false)
+		h.provider.accountFn = func(ctx context.Context) (map[string]any, error) {
+			return map[string]any{
+				"logged_in":   true,
+				"assignments": 2,
+				"rate":        6.0,
+				"instances": []map[string]any{
+					{"id": "ep-1", "managed": true},
+					{"id": "ep-2", "managed": true},
+				},
+			}, nil
+		}
+
+		planRaw, err := h.ctrl.Command(context.Background(), "runtime.release.preview", nil)
+		if err != nil {
+			t.Fatalf("PreviewReleaseAll failed: %v", err)
+		}
+		planID := asString(asMap(planRaw)["id"])
+
+		syncMsg := "作品正在同步至 Google 云盘，请稍后重试或选择强制释放"
+		h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+			if method == "POST" && path == "prepare-release" && opts.Endpoint == "ep-2" {
+				return nil, errors.New(syncMsg)
+			}
+			return map[string]any{"ok": true}, nil
+		}
+
+		if _, err := h.ctrl.Command(context.Background(), "runtime.release.all", map[string]any{
+			"plan_id":   planID,
+			"force":     false,
+			"endpoints": []any{"ep-2"},
+		}); err != nil {
+			t.Fatalf("partial runtime.release.all start failed: %v", err)
+		}
+		waitIdle(t, h.ctrl)
+
+		prompt := asMap(h.ctrl.Snapshot()["release_force_prompt"])
+		if prompt == nil {
+			t.Fatalf("expected release_force_prompt on sync block")
+		}
+		if asBool(prompt["timed_out"]) {
+			t.Fatalf("expected timed_out=false for sync error, got %#v", prompt)
+		}
+		if !asBool(prompt["partial"]) || asString(prompt["failed_endpoint"]) != "ep-2" || asString(prompt["reason"]) != syncMsg {
+			t.Fatalf("unexpected partial sync block prompt: %#v", prompt)
+		}
+
+		if _, err := h.ctrl.Command(context.Background(), "runtime.release.dismiss_force_prompt", nil); err != nil {
+			t.Fatalf("dismiss_force_prompt failed: %v", err)
+		}
+		if h.ctrl.Snapshot()["release_force_prompt"] != nil {
+			t.Fatalf("expected release_force_prompt cleared after dismiss")
+		}
+	})
+
+	t.Run("single_release_timeout_populates_release_mode_prompt", func(t *testing.T) {
+		h := newTestHarness(t, false)
+		defer h.ctrl.Close()
+		h.ctrl.gracefulReleaseTimeout = 40 * time.Millisecond
+		h.provider.addManagedSession("ep-sole", "T4", "STANDARD", true)
+		h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+			if method == "POST" && path == "prepare-release" {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return map[string]any{"ok": true}, nil
+		}
+
+		err := h.ctrl.Release(context.Background(), false, "ep-sole")
+		if err == nil || !strings.Contains(err.Error(), "优雅释放已超过") {
+			t.Fatalf("expected graceful timeout error, got %v", err)
+		}
+		prompt := asMap(h.ctrl.Snapshot()["release_force_prompt"])
+		if prompt == nil || asString(prompt["mode"]) != "release" || asString(prompt["endpoint"]) != "ep-sole" || !asBool(prompt["timed_out"]) {
+			t.Fatalf("unexpected single release prompt: %#v", prompt)
+		}
+	})
+
+	t.Run("urllib_timeout_detected_and_drive_error_preserved_and_empty_target_skipped", func(t *testing.T) {
+		h := newTestHarness(t, false)
+		defer h.ctrl.Close()
+		h.provider.addManagedSession("ep-1", "G4", "STANDARD", true)
+		h.provider.accountFn = func(ctx context.Context) (map[string]any, error) {
+			return map[string]any{
+				"logged_in":   true,
+				"assignments": 1,
+				"rate":        11.2,
+				"instances":   []map[string]any{{"id": "ep-1", "managed": true}},
+			}, nil
+		}
+		planRaw, err := h.ctrl.Command(context.Background(), "runtime.release.preview", nil)
+		if err != nil {
+			t.Fatalf("PreviewReleaseAll failed: %v", err)
+		}
+		planID := asString(asMap(planRaw)["id"])
+
+		// Inner Colab urllib timeout ("timed out") must be classified as timed_out=true
+		// with the localized graceful-timeout message rather than raw English "timed out".
+		var seenTimeout time.Duration
+		h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+			if method == "POST" && path == "prepare-release" {
+				seenTimeout = opts.Timeout
+				return nil, errors.New("timed out")
+			}
+			return map[string]any{"ok": true}, nil
+		}
+		if _, err := h.ctrl.Command(context.Background(), "runtime.release.all", map[string]any{
+			"plan_id": planID,
+			"force":   false,
+		}); err != nil {
+			t.Fatalf("runtime.release.all failed: %v", err)
+		}
+		waitIdle(t, h.ctrl)
+		if seenTimeout <= colabOneDefaultGracefulReleaseTimeout {
+			t.Fatalf("expected prepare-release RPC timeout headroom > %v, got %v", colabOneDefaultGracefulReleaseTimeout, seenTimeout)
+		}
+		prompt := asMap(h.ctrl.Snapshot()["release_force_prompt"])
+		if prompt == nil || !asBool(prompt["timed_out"]) || !strings.Contains(asString(prompt["reason"]), "优雅释放已超过 25 秒") {
+			t.Fatalf("expected urllib timed out mapped to graceful timeout prompt, got %#v", prompt)
+		}
+
+		// A specific Drive sync timeout message from server/drive.py must NOT be overwritten
+		// by the generic graceful timeout message.
+		driveTimeoutMsg := "Google 云盘同步失败：连接或传输超时，请稍后重试"
+		h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+			if method == "POST" && path == "prepare-release" {
+				return nil, errors.New(driveTimeoutMsg)
+			}
+			return map[string]any{"ok": true}, nil
+		}
+		if _, err := h.ctrl.Command(context.Background(), "runtime.release.all", map[string]any{
+			"plan_id": planID,
+			"force":   false,
+		}); err != nil {
+			t.Fatalf("runtime.release.all failed: %v", err)
+		}
+		waitIdle(t, h.ctrl)
+		prompt = asMap(h.ctrl.Snapshot()["release_force_prompt"])
+		if prompt == nil || asBool(prompt["timed_out"]) || asString(prompt["reason"]) != driveTimeoutMsg {
+			t.Fatalf("expected specific drive timeout reason preserved with timed_out=false, got %#v", prompt)
+		}
+
+		// Calling single Release(false, "") with no active managed session must NOT open a force prompt.
+		hEmpty := newTestHarness(t, false)
+		defer hEmpty.ctrl.Close()
+		hEmpty.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+			return nil, errors.New("请先启动远端 GPU")
+		}
+		if err := hEmpty.ctrl.Release(context.Background(), false, ""); err == nil {
+			t.Fatalf("expected error releasing when no instance is active")
+		}
+		if hEmpty.ctrl.Snapshot()["release_force_prompt"] != nil {
+			t.Fatalf("must not open release_force_prompt when target endpoint is empty, got %#v", hEmpty.ctrl.Snapshot()["release_force_prompt"])
+		}
+	})
+}

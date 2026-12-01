@@ -45,6 +45,28 @@ type instanceCache struct {
 	LastLegacyKeepalive    float64
 }
 
+const colabOneDefaultGracefulReleaseTimeout = 25 * time.Second
+
+type colabOneReleaseForceRequiredError struct {
+	reason   string
+	cause    error
+	timedOut bool
+}
+
+func (e *colabOneReleaseForceRequiredError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.reason
+}
+
+func (e *colabOneReleaseForceRequiredError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
 type releasePlanState struct {
 	ID         string
 	Instances  []map[string]any
@@ -72,11 +94,12 @@ type ColabOneController struct {
 	location      LocationInferer
 	onFocusWindow func()
 
-	monitorInterval    time.Duration
-	observerInterval   time.Duration
-	canvasWaitInterval time.Duration
-	upgradePollDelay   time.Duration
-	startRetryDelay    time.Duration
+	monitorInterval        time.Duration
+	observerInterval       time.Duration
+	canvasWaitInterval     time.Duration
+	upgradePollDelay       time.Duration
+	startRetryDelay        time.Duration
+	gracefulReleaseTimeout time.Duration
 
 	// Lock ordering: vaultConfigMu -> persistMu -> mu -> monitorMu (never invert).
 	vaultConfigMu            sync.Mutex
@@ -309,6 +332,10 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 	if startRetryDelay <= 0 {
 		startRetryDelay = 1500 * time.Millisecond
 	}
+	gracefulReleaseTimeout := cfg.GracefulReleaseTimeout
+	if gracefulReleaseTimeout <= 0 {
+		gracefulReleaseTimeout = colabOneDefaultGracefulReleaseTimeout
+	}
 
 	rootCtx, cancelRoot := context.WithCancel(context.Background())
 
@@ -334,6 +361,7 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 		canvasWaitInterval:                      canvasWait,
 		upgradePollDelay:                        upgradeDelay,
 		startRetryDelay:                         startRetryDelay,
+		gracefulReleaseTimeout:                  gracefulReleaseTimeout,
 		instanceStates:                          make(map[string]*instanceCache),
 		commonIDs:                               make(map[string]bool),
 		customModels:                            make(map[string]map[string]any),
@@ -425,6 +453,7 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 		"error":                "",
 		"auth_url":             "",
 		"drive_auth_hint":      "",
+		"release_force_prompt": nil,
 	}
 
 	c.log("客户端已启动", "客户端", "info")
@@ -1080,6 +1109,9 @@ func (c *ColabOneController) enrichInstancesWith(
 			enriched["loaded_model"] = loadedName
 			enriched["active_task"] = activeTask
 			enriched["drive_connected"] = asBool(drive["connected"])
+			if pending, ok := asInt(drive["pending"]); ok && pending > 0 {
+				enriched["drive_pending"] = pending
+			}
 
 			if len(resources) > 0 {
 				enriched["resources"] = deepCopyMap(resources)
@@ -1552,6 +1584,7 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 		"account":              deepCopyMap(accountPatch),
 		"error":                "",
 		"auth_url":             "",
+		"release_force_prompt": nil,
 		"models":               c.Presets(),
 		"workflows":            c.mergeWorkflowsLocked(nil),
 		"tts_engines":          c.builtinTtsEngines(),
@@ -1884,6 +1917,9 @@ func (c *ColabOneController) updateWithSessionsLocked(values map[string]any, ses
 		if _, hasLiveCatalog := values["live_catalog"]; !hasLiveCatalog {
 			c.data["live_catalog"] = map[string]any{}
 		}
+		if _, hasForcePrompt := values["release_force_prompt"]; !hasForcePrompt {
+			c.data["release_force_prompt"] = nil
+		}
 	}
 
 	cacheDirty := false
@@ -1918,10 +1954,11 @@ func (c *ColabOneController) asyncOperation(title string, fn func() error, meta 
 		op[k] = v
 	}
 	c.Update(map[string]any{
-		"operation":       op,
-		"error":           "",
-		"auth_url":        "",
-		"drive_auth_hint": "",
+		"operation":            op,
+		"error":                "",
+		"auth_url":             "",
+		"drive_auth_hint":      "",
+		"release_force_prompt": nil,
 	})
 
 	started := c.spawn(func() {
@@ -1942,6 +1979,11 @@ func (c *ColabOneController) asyncOperation(title string, fn func() error, meta 
 				src = "客户端"
 			}
 			c.log(truncateRunes(SafeMessage(cancelled.Error()), 300), src, "info")
+			return
+		}
+		var forceReq *colabOneReleaseForceRequiredError
+		if errors.As(err, &forceReq) {
+			c.log(truncateRunes(SafeMessage(forceReq.Error()), 300), "GPU", "warning")
 			return
 		}
 		var message string
@@ -4190,12 +4232,116 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 	return nil
 }
 
+func (c *ColabOneController) gracefulReleaseTimeoutDuration() time.Duration {
+	if c.gracefulReleaseTimeout > 0 {
+		return c.gracefulReleaseTimeout
+	}
+	return colabOneDefaultGracefulReleaseTimeout
+}
+
+func (c *ColabOneController) gracefulReleaseTimeoutSeconds() int {
+	sec := int(math.Ceil(c.gracefulReleaseTimeoutDuration().Seconds()))
+	if sec < 1 {
+		return 1
+	}
+	return sec
+}
+
+func (c *ColabOneController) setReleaseOperationStage(stage string) {
+	c.mu.Lock()
+	op := asMap(c.data["operation"])
+	if op == nil || asString(op["kind"]) != "runtime_release" {
+		c.mu.Unlock()
+		return
+	}
+	if asString(op["stage"]) == stage {
+		c.mu.Unlock()
+		return
+	}
+	nextOp := deepCopyMap(op)
+	nextOp["stage"] = stage
+	pendingLogs := c.updateLocked(map[string]any{"operation": nextOp})
+	c.mu.Unlock()
+	c.flushActivityLogs(pendingLogs)
+}
+
+func isColabOneGracefulReleaseTimeout(err error, prepCtx context.Context) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if prepCtx != nil && errors.Is(prepCtx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	var netTimeout interface{ Timeout() bool }
+	if errors.As(err, &netTimeout) && netTimeout.Timeout() {
+		return true
+	}
+	raw := strings.TrimSpace(err.Error())
+	if strings.HasPrefix(raw, "优雅释放已超过 ") {
+		return true
+	}
+	lower := strings.ToLower(raw)
+	switch lower {
+	case "timed out", "read timed out", "the read operation timed out":
+		return true
+	}
+	return strings.Contains(lower, "urlopen error timed out") ||
+		strings.Contains(lower, "deadline exceeded") ||
+		strings.Contains(lower, "execute timed out") ||
+		strings.Contains(lower, "kernel execution timed out")
+}
+
+func (c *ColabOneController) gracefulPrepareRelease(
+	ctx context.Context,
+	prepCtx context.Context,
+	prepDeadline time.Time,
+	rpcEP string,
+) (timedOut bool, reason string, err error) {
+	timeoutSec := c.gracefulReleaseTimeoutSeconds()
+	remaining := time.Until(prepDeadline)
+	if remaining <= 0 {
+		return true, fmt.Sprintf("优雅释放已超过 %d 秒仍未完成远端收尾与云盘同步", timeoutSec), context.DeadlineExceeded
+	}
+	// Give provider.RPC headroom above remaining so its internal (execSec - 10) HTTP
+	// timeout does not clamp early to 20s before prepCtx's actual deadline; prepCtx
+	// still bounds both the kernel execution and inner HTTP timeout accurately.
+	rpcTimeout := remaining + 12*time.Second
+	if _, err := c.remote(prepCtx, "POST", "prepare-release", nil, rpcEP, rpcTimeout); err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return false, "", ctx.Err()
+		}
+		if isColabOneGracefulReleaseTimeout(err, prepCtx) {
+			return true, fmt.Sprintf("优雅释放已超过 %d 秒仍未完成远端收尾与云盘同步", timeoutSec), err
+		}
+		msg := SafeMessage(err.Error())
+		if strings.TrimSpace(msg) == "" {
+			msg = "远端收尾检查未完成，请稍后重试或选择强制释放"
+		}
+		return false, msg, err
+	}
+	return false, "", nil
+}
+
+// DismissReleaseForcePrompt clears any pending interactive force-release confirmation prompt.
+func (c *ColabOneController) DismissReleaseForcePrompt() {
+	c.Update(map[string]any{"release_force_prompt": nil})
+}
+
 // Release tears down a single managed runtime instance (gracefully unless force is true).
 func (c *ColabOneController) Release(ctx context.Context, force bool, endpoint string) error {
 	return c.releaseEndpoint(ctx, force, false, endpoint)
 }
 
 func (c *ColabOneController) releaseEndpoint(ctx context.Context, force bool, skipForceLog bool, endpoint string) error {
+	if ctx == nil {
+		ctx = c.rootCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+	}
 	activeEP := c.activeEndpoint()
 	target := endpoint
 	if target == "" {
@@ -4203,19 +4349,45 @@ func (c *ColabOneController) releaseEndpoint(ctx context.Context, force bool, sk
 	}
 	useExplicit := endpoint != "" && endpoint != activeEP
 
+	if !skipForceLog {
+		c.Update(map[string]any{"release_force_prompt": nil})
+	}
 	if !force {
+		c.setReleaseOperationStage("preparing")
 		c.log("正在通知远端停止任务、卸载模型并同步云盘", "GPU", "info")
 		rpcEP := ""
 		if useExplicit {
 			rpcEP = target
 		}
-		if _, err := c.remote(ctx, "POST", "prepare-release", nil, rpcEP, 0); err != nil {
-			return err
+		graceTimeout := c.gracefulReleaseTimeoutDuration()
+		timeoutSec := c.gracefulReleaseTimeoutSeconds()
+		prepCtx, prepCancel := context.WithTimeout(ctx, graceTimeout)
+		prepDeadline := time.Now().Add(graceTimeout)
+		timedOut, reason, err := c.gracefulPrepareRelease(ctx, prepCtx, prepDeadline, rpcEP)
+		prepCancel()
+		if err != nil {
+			if ctx.Err() != nil || target == "" {
+				return err
+			}
+			prompt := map[string]any{
+				"id":              generateTokenHex(8),
+				"mode":            "release",
+				"endpoint":        target,
+				"endpoints":       []string{target},
+				"failed_endpoint": target,
+				"reason":          reason,
+				"timed_out":       timedOut,
+				"timeout_seconds": timeoutSec,
+				"created_at":      nowUnixFloat(),
+			}
+			c.Update(map[string]any{"release_force_prompt": prompt})
+			return &colabOneReleaseForceRequiredError{reason: reason, cause: err, timedOut: timedOut}
 		}
 		c.log("远端收尾与云盘同步已完成", "GPU", "info")
 	} else if !skipForceLog {
 		c.log("已选择强制释放，跳过远端收尾检查", "GPU", "warning")
 	}
+	c.setReleaseOperationStage("releasing")
 
 	var prevRT map[string]any
 	if !useExplicit {
@@ -4379,11 +4551,18 @@ func (c *ColabOneController) PreviewReleaseAll(ctx context.Context) (map[string]
 	}
 	c.releasePlan = plan
 	c.mu.Unlock()
+	c.Update(map[string]any{"release_force_prompt": nil})
 	return map[string]any{"id": plan.ID, "instances": enriched}, nil
 }
 
 // ReleaseAll releases either all previewed instances or a selected subset of them.
 func (c *ColabOneController) ReleaseAll(ctx context.Context, planID string, force bool, endpoints []string, hasEndpoints bool) error {
+	if ctx == nil {
+		ctx = c.rootCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+	}
 	c.mu.Lock()
 	plan := c.releasePlan
 	c.mu.Unlock()
@@ -4432,10 +4611,23 @@ func (c *ColabOneController) ReleaseAll(ctx context.Context, planID string, forc
 		partialSelection = false
 	}
 
+	c.Update(map[string]any{"release_force_prompt": nil})
 	sessions := c.vaultSessions()
 	activeEP := c.activeEndpointFrom(sessions)
 	c.log(fmt.Sprintf("开始按确认清单停止 %d 个远端实例", len(targets)), "GPU", "info")
-	if !force {
+	hasOwnedTarget := false
+	for _, ep := range targets {
+		if _, owned := sessions[ep]; owned {
+			hasOwnedTarget = true
+			break
+		}
+	}
+	if !force && hasOwnedTarget {
+		c.setReleaseOperationStage("preparing")
+		graceTimeout := c.gracefulReleaseTimeoutDuration()
+		timeoutSec := c.gracefulReleaseTimeoutSeconds()
+		prepCtx, prepCancel := context.WithTimeout(ctx, graceTimeout)
+		prepDeadline := time.Now().Add(graceTimeout)
 		for _, ep := range targets {
 			if _, owned := sessions[ep]; owned {
 				c.log(fmt.Sprintf("正在停止远端任务并同步云盘（%s）", ep), "GPU", "info")
@@ -4443,15 +4635,35 @@ func (c *ColabOneController) ReleaseAll(ctx context.Context, planID string, forc
 				if ep == activeEP || len(sessions) <= 1 {
 					rpcEP = ""
 				}
-				if _, err := c.remote(ctx, "POST", "prepare-release", nil, rpcEP, 0); err != nil {
-					return err
+				timedOut, reason, err := c.gracefulPrepareRelease(ctx, prepCtx, prepDeadline, rpcEP)
+				if err != nil {
+					prepCancel()
+					if ctx.Err() != nil {
+						return err
+					}
+					prompt := map[string]any{
+						"id":              generateTokenHex(8),
+						"mode":            "release_all",
+						"plan_id":         planID,
+						"endpoints":       append([]string(nil), targets...),
+						"partial":         partialSelection,
+						"failed_endpoint": ep,
+						"reason":          reason,
+						"timed_out":       timedOut,
+						"timeout_seconds": timeoutSec,
+						"created_at":      nowUnixFloat(),
+					}
+					c.Update(map[string]any{"release_force_prompt": prompt})
+					return &colabOneReleaseForceRequiredError{reason: reason, cause: err, timedOut: timedOut}
 				}
 				c.log(fmt.Sprintf("远端收尾完成（%s）", ep), "GPU", "info")
 			}
 		}
-	} else {
+		prepCancel()
+	} else if force {
 		c.log("已选择强制释放，跳过远端收尾检查", "GPU", "warning")
 	}
+	c.setReleaseOperationStage("releasing")
 
 	var releaseRes map[string]any
 	var releaseErr error

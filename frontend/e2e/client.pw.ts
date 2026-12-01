@@ -876,7 +876,12 @@ async function mock(page: any, ready = false, path = "/") {
                   },
                 ],
               });
+            if (action === "runtime.release.dismiss_force_prompt") {
+              state.release_force_prompt = null;
+              return JSON.stringify({ ok: true });
+            }
             if (action === "runtime.release.all") {
+              state.release_force_prompt = null;
               if (payload.endpoints?.length) {
                 const removed = new Set(payload.endpoints);
                 state.account.instances = (
@@ -1736,6 +1741,132 @@ test("billing is prominent and stop all reviews every instance before submission
     action: "runtime.release.all",
     payload: { force: false, plan_id: "reviewed-plan" },
   });
+});
+
+test("stop modal removes manual force checkbox and auto-prompts on sync block or graceful timeout", async ({
+  page,
+}) => {
+  await mock(page, true);
+  await page.evaluate(() => {
+    const state = (window as any).__state;
+    state.account.assignments = 1;
+    state.account.instances = [
+      {
+        id: "test-runtime",
+        managed: true,
+        active: true,
+        accelerator: "G4",
+        shape: "STANDARD",
+        drive_connected: true,
+        drive_pending: 2,
+        active_task: "comfyui_run",
+      },
+    ];
+  });
+
+  await page.getByRole("button", { name: "停止实例", exact: true }).click();
+  const stopDialog = page.getByRole("dialog");
+  await expect(stopDialog).toContainText("待同步云盘");
+  await expect(stopDialog).toContainText("任务运行中");
+  await expect(stopDialog).not.toContainText("强制释放");
+  await stopDialog.getByRole("button", { name: /^取\s*消$/ }).click();
+  await expect(stopDialog).toBeHidden();
+
+  // 1) Sync block prompt: verify reason, blocked endpoint, and dismiss action.
+  await page.evaluate(() => {
+    (window as any).__state.release_force_prompt = {
+      id: "prompt-sync-1",
+      mode: "release_all",
+      plan_id: "reviewed-plan",
+      endpoints: ["test-runtime"],
+      partial: false,
+      failed_endpoint: "test-runtime",
+      reason: "作品正在同步至 Google 云盘，请稍后重试或选择强制释放",
+      timed_out: false,
+      timeout_seconds: 25,
+    };
+  });
+  const forceModal = page.getByTestId("release-force-confirm-modal");
+  await expect(forceModal).toBeVisible();
+  await expect(page.getByRole("dialog")).toContainText(
+    "远端收尾未完成，是否强制释放？",
+  );
+  await expect(forceModal).toContainText(
+    "作品正在同步至 Google 云盘，请稍后重试或选择强制释放",
+  );
+  await expect(forceModal).toContainText("阻塞实例：test-runtime");
+  await page.getByTestId("release-force-cancel-btn").click();
+  await expect(forceModal).toBeHidden();
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (window as any).__calls.some(
+          (c: any) => c.action === "runtime.release.dismiss_force_prompt",
+        ),
+      ),
+    )
+    .toBe(true);
+
+  // 2) Timeout prompt on multi-instance partial stop: verify retry sends force=false and confirm sends force=true.
+  await page.evaluate(() => {
+    (window as any).__calls.length = 0;
+    (window as any).__state.release_force_prompt = {
+      id: "prompt-timeout-2",
+      mode: "release_all",
+      plan_id: "reviewed-plan",
+      endpoints: ["test-runtime", "other-runtime"],
+      partial: true,
+      failed_endpoint: "test-runtime",
+      reason: "优雅释放已超过 25 秒仍未完成远端收尾与云盘同步",
+      timed_out: true,
+      timeout_seconds: 25,
+    };
+  });
+  await expect(forceModal).toBeVisible();
+  await expect(page.getByRole("dialog")).toContainText(
+    "优雅释放已超时，是否强制释放？",
+  );
+  await expect(forceModal).toContainText(
+    "优雅释放已超过 25 秒仍未完成远端收尾与云盘同步",
+  );
+  await expect(forceModal).toContainText("将强制停止以下 2 个实例");
+  await page.getByTestId("release-force-retry-btn").click();
+  await expect(forceModal).toBeHidden();
+  expect(await page.evaluate(() => (window as any).__calls[0])).toEqual({
+    action: "runtime.release.all",
+    payload: {
+      force: false,
+      plan_id: "reviewed-plan",
+      endpoints: ["test-runtime", "other-runtime"],
+    },
+  });
+
+  // Trigger again and confirm Force Release.
+  await page.evaluate(() => {
+    (window as any).__calls.length = 0;
+    (window as any).__state.release_force_prompt = {
+      id: "prompt-timeout-3",
+      mode: "release_all",
+      plan_id: "reviewed-plan",
+      endpoints: ["test-runtime"],
+      partial: false,
+      failed_endpoint: "test-runtime",
+      reason: "优雅释放已超过 25 秒仍未完成远端收尾与云盘同步",
+      timed_out: true,
+      timeout_seconds: 25,
+    };
+  });
+  await expect(forceModal).toBeVisible();
+  await page.getByTestId("release-force-confirm-btn").click();
+  await expect(forceModal).toBeHidden();
+  expect(await page.evaluate(() => (window as any).__calls[0])).toEqual({
+    action: "runtime.release.all",
+    payload: {
+      force: true,
+      plan_id: "reviewed-plan",
+    },
+  });
+  await expect(page.locator(".co-billing-pill")).toContainText(/未扣费/);
 });
 
 test("activity sidebar follows progress across pages and can filter clear and collapse", async ({

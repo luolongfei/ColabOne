@@ -4738,6 +4738,26 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
+    re: /^优雅释放已超过 (\d+) 秒仍未完成远端收尾与云盘同步$/,
+    format: (m, loc) => {
+      const sec = m[1];
+      switch (loc) {
+        case "en-US":
+          return `Graceful stop exceeded ${sec}s and remote cleanup or Drive sync has not finished yet`;
+        case "zh-TW":
+          return `優雅釋放已超過 ${sec} 秒仍未完成遠端收尾與雲端硬碟同步`;
+        case "zh-HK":
+          return `優雅釋放已超過 ${sec} 秒仍未完成遠端收尾與雲端硬碟同步`;
+        case "ja-JP":
+          return `安全な停止が ${sec} 秒を超えてもリモート終了処理とドライブ同期が完了していません`;
+        case "ko-KR":
+          return `안전 중지가 ${sec}초를 초과했으나 원격 마무리와 드라이브 동기화가 아직 완료되지 않았습니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
     re: /^请求下载模型 (.+?) 到远端 GPU（(\d+) 线程(，完成后自动装载)?）$/,
     format: (m, loc) => {
       const [, name, threads, autoLoad] = m;

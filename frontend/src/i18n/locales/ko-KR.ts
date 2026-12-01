@@ -732,8 +732,18 @@ export const koKRMessages: ColabOneMessages = {
   "device.releaseEmpty": "텅 비었어요. Google 요율 반영이 잠시 지연될 수 있습니다.",
   "device.releaseTargetMissing": "해당 인스턴스는 이미 중지되었습니다. 다른 인스턴스를 선택하거나 창을 닫아 주세요.",
   "device.releaseBusyNotice": "현재 작업을 마무리하고 있습니다. 완료 후 중지할 수 있습니다.",
-  "device.releaseForceCheck":
-    "선택한 인스턴스의 원격 모델 및 내보내지 않은 결과물을 보관할 필요가 없음을 확인했습니다 (강제 해제)",
+  "device.releaseInstPendingSync": "드라이브 동기화 대기",
+  "device.releaseInstTaskRunning": "작업 실행 중",
+  "device.releaseGracefulPreparing":
+    "원격 인스턴스를 안전하게 중지하는 중입니다 (작업 종료 및 드라이브 동기화)…",
+  "device.releaseForcePromptTitle": "원격 마무리 작업이 완료되지 않았습니다. 강제 해제할까요?",
+  "device.releaseForceTimeoutTitle": "안전 중지 시간이 초과되었습니다. 강제 해제할까요?",
+  "device.releaseForcePromptDesc":
+    "강제 해제는 원격 작업 마무리와 Google 드라이브 동기화 확인을 건너뛰고 과금을 멈추기 위해 선택한 인스턴스를 즉시 종료합니다. 아직 Google 드라이브에 동기화되지 않은 결과물이나 변경 사항이 손실될 수 있습니다.",
+  "device.releaseForceBlockedInstance": "차단된 인스턴스: {id}",
+  "device.releaseForceTargetSummary": "다음 {count}개 인스턴스를 강제 중지합니다:",
+  "device.releaseForceRetryBtn": "안전 중지 재시도",
+  "device.releaseForceConfirmBtn": "강제 해제",
   "device.releaseConfirmAll": "모두 중지 ({count})",
   "device.releaseConfirmSelected": "선택 항목 중지 ({count})",
   "device.toastRefreshed": "계정 과금 및 인스턴스 상태를 새로고침했습니다",
