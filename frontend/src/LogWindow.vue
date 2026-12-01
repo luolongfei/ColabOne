@@ -4,6 +4,7 @@ import { ConfigProvider as AConfigProvider } from "ant-design-vue";
 import ColabOneToastHost from "./ColabOneToastHost.vue";
 import { buildColabOneTheme } from "./colabOneTheme";
 import { colabOneEffectiveAppearance } from "./appearance";
+import { colabOneAntdWave } from "./colabOneMotion";
 import {
   buildColabOnePrivacyContext,
   toggleColabOnePrivacyActive,
@@ -258,7 +259,11 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <AConfigProvider :theme="colabOneTheme" :locale="colabOneAntdLocale">
+  <AConfigProvider
+    :theme="colabOneTheme"
+    :locale="colabOneAntdLocale"
+    :wave="colabOneAntdWave"
+  >
     <main class="co-log-window-root">
       <LogDrawer
         :open="true"

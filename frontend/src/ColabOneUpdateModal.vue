@@ -1807,11 +1807,9 @@ function handleOpenReleasePage(url?: string) {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .co-update-refresh-btn.is-spinning svg,
-  .is-spin {
-    animation: none;
-  }
+:root[data-motion="reduce"] .co-update-refresh-btn.is-spinning svg,
+:root[data-motion="reduce"] .is-spin {
+  animation: none;
 }
 
 /* Anchored popover chrome (light & dark) */

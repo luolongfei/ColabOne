@@ -38,6 +38,7 @@ import {
 import rawAppIcon from "../../console/resources/icon.svg?raw";
 import ColabOneAIProviderModal from "./ColabOneAIProviderModal.vue";
 import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
+import { colabOneAntdWave } from "./colabOneMotion";
 import { resolveColabOneGpuBrand } from "./colabOneBrandIcons";
 import ColabOneToastHost from "./ColabOneToastHost.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
@@ -1298,7 +1299,11 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <AConfigProvider :theme="colabOneTheme" :locale="colabOneAntdLocale">
+  <AConfigProvider
+    :theme="colabOneTheme"
+    :locale="colabOneAntdLocale"
+    :wave="colabOneAntdWave"
+  >
     <div class="co-share-shell">
       <div class="co-share-ambient" aria-hidden="true" />
 

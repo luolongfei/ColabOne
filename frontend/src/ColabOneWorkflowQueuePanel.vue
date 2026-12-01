@@ -394,10 +394,8 @@ function handleClearConfirm() {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .co-wf-queue-spin-icon {
-    animation: none;
-  }
+:root[data-motion="reduce"] .co-wf-queue-spin-icon {
+  animation: none;
 }
 
 .co-wf-queue-clear-btn {

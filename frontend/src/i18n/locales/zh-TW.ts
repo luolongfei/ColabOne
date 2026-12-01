@@ -134,6 +134,11 @@ export const zhTWMessages: ColabOneMessages = {
   "appearance.light": "淺色",
   "appearance.dark": "深色",
 
+  // Motion
+  "motion.full": "始終開啟",
+  "motion.system": "跟隨系統",
+  "motion.reduce": "減少動態",
+
   // Task labels
   "task.download": "正在下載模型至遠端",
   "task.load": "正在載入模型至顯示記憶體",
@@ -2322,6 +2327,10 @@ export const zhTWMessages: ColabOneMessages = {
   "settings.appearanceCardTitle": "外觀主題與介面語言",
   "settings.appearanceDesc": "僅套用於目前裝置；選擇「跟隨系統」時將自動同步作業系統深淺外觀。",
   "settings.appearanceAria": "外觀模式",
+  "settings.motionLabel": "介面動效",
+  "settings.motionDesc":
+    "僅套用於目前裝置；預設「始終開啟」不受作業系統關閉動畫影響，可依需求切回「跟隨系統」或「減少動態」。",
+  "settings.motionAria": "介面動效模式",
   "settings.languageLabel": "介面語言",
   "settings.languageDesc": "預設依作業系統語言自動選擇；手動切換後將永久保留你的設定，不再被系統語言覆蓋。",
   "settings.privacyMaskDefaultTitle": "啟動時預設開啟隱私打碼",

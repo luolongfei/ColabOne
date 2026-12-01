@@ -2030,12 +2030,10 @@ onUnmounted(() => {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .co-api-tps-shimmer {
-    animation: none;
-    background-image: none;
-    -webkit-text-fill-color: currentColor;
-  }
+:root[data-motion="reduce"] .co-api-tps-shimmer {
+  animation: none;
+  background-image: none;
+  -webkit-text-fill-color: currentColor;
 }
 
 .co-api-code-skeleton {

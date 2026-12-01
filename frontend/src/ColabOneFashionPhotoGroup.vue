@@ -875,10 +875,8 @@ function onRoleChange(slotKey: string, val: unknown) {
   animation: co-fashion-rotate var(--co-spin-duration, 4s) linear infinite;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .co-fashion-spin {
-    animation: none;
-  }
+:root[data-motion="reduce"] .co-fashion-spin {
+  animation: none;
 }
 
 @keyframes co-fashion-rotate {

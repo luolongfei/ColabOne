@@ -2722,13 +2722,11 @@ const stackedRows = computed<StackedRowItem[]>(() => {
   border-color: var(--co-metric-border);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .is-connecting .co-rm-plot-frame::after,
-  .is-skeleton .co-rm-plot-frame::after {
-    animation: none;
-    transform: none;
-    opacity: 0;
-  }
+:root[data-motion="reduce"] .is-connecting .co-rm-plot-frame::after,
+:root[data-motion="reduce"] .is-skeleton .co-rm-plot-frame::after {
+  animation: none;
+  transform: none;
+  opacity: 0;
 }
 
 .co-rm-svg {

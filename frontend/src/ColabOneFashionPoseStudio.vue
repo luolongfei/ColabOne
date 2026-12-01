@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isColabOneReducedMotion } from "./colabOneMotion";
 import {
   computed,
   nextTick,
@@ -216,11 +217,7 @@ const queueThumbStyle = computed(() => ({
 }));
 
 function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
+  return isColabOneReducedMotion();
 }
 
 function clearSuppressStripClick() {

@@ -1,4 +1,5 @@
 import { ref, type Ref } from "vue";
+import { isColabOneReducedMotion } from "./colabOneMotion";
 
 /**
  * Pure geometry math and unified multi-touch / pointer gesture controller for
@@ -418,11 +419,7 @@ function isStageInteractiveChild(target: EventTarget | null): boolean {
 }
 
 function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
+  return isColabOneReducedMotion();
 }
 
 export function createColabOneStageGestureController(

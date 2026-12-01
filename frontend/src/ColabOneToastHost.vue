@@ -595,18 +595,16 @@ function isAssertive(item: ColabOneToastItem): boolean {
   transform: translateY(8px) scale(0.98);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .co-toast-stack-enter-active,
-  .co-toast-stack-leave-active,
-  .co-toast-stack-move {
-    transition: opacity 0.14s ease;
-  }
+:root[data-motion="reduce"] .co-toast-stack-enter-active,
+:root[data-motion="reduce"] .co-toast-stack-leave-active,
+:root[data-motion="reduce"] .co-toast-stack-move {
+  transition: opacity 0.14s ease;
+}
 
-  .co-toast-host.is-top .co-toast-stack-enter-from,
-  .co-toast-host.is-top .co-toast-stack-leave-to,
-  .co-toast-host.is-bottom .co-toast-stack-enter-from,
-  .co-toast-host.is-bottom .co-toast-stack-leave-to {
-    transform: none;
-  }
+:root[data-motion="reduce"] .co-toast-host.is-top .co-toast-stack-enter-from,
+:root[data-motion="reduce"] .co-toast-host.is-top .co-toast-stack-leave-to,
+:root[data-motion="reduce"] .co-toast-host.is-bottom .co-toast-stack-enter-from,
+:root[data-motion="reduce"] .co-toast-host.is-bottom .co-toast-stack-leave-to {
+  transform: none;
 }
 </style>

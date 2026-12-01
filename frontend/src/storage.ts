@@ -1,5 +1,6 @@
 export const COLABONE_STORAGE_KEYS = {
   appearance: "colabone.appearance",
+  motion: "colabone.motion",
   locale: "colabone.locale",
   workflowShareLocale: "colabone.share.locale",
   outputShareLocale: "colabone.gallery.locale",

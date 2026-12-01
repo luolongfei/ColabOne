@@ -1,3 +1,5 @@
+import { isColabOneReducedMotion } from "./colabOneMotion";
+
 export interface ColabOneScrollBannerOptions {
   /** Minimum visible gap above the banner inside its scroll container (default: 18px). */
   topGapPx?: number;
@@ -14,11 +16,7 @@ function resolveColabOneScrollBehavior(
   explicit?: ScrollBehavior,
 ): ScrollBehavior {
   if (explicit) return explicit;
-  if (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  ) {
+  if (isColabOneReducedMotion()) {
     return "auto";
   }
   return "smooth";

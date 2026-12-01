@@ -573,10 +573,8 @@ defineExpose({ hide, focus });
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .co-secret-copy-check {
-    animation: none;
-  }
+:root[data-motion="reduce"] .co-secret-copy-check {
+  animation: none;
 }
 
 .co-secret-input.is-revealed :deep(input) {

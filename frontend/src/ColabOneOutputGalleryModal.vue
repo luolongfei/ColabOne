@@ -13,6 +13,7 @@ export interface ColabOneGalleryModalItem {
 </script>
 
 <script setup lang="ts">
+import { isColabOneReducedMotion } from "./colabOneMotion";
 import {
   computed,
   nextTick,
@@ -185,11 +186,7 @@ function isMobileGalleryViewport(): boolean {
 }
 
 function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
+  return isColabOneReducedMotion();
 }
 
 const gesture = createColabOneStageGestureController({
@@ -2782,12 +2779,10 @@ onBeforeUnmount(() => {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .co-gal-modal-header,
-  .co-gal-filmstrip,
-  .co-gal-mobile-zoom-pill {
-    transition: opacity 0.14s ease !important;
-  }
+:root[data-motion="reduce"] .co-gal-modal-header,
+:root[data-motion="reduce"] .co-gal-filmstrip,
+:root[data-motion="reduce"] .co-gal-mobile-zoom-pill {
+  transition: opacity 0.14s ease !important;
 }
 
 .co-gal-refine-pop {

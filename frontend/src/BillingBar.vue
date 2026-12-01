@@ -1453,17 +1453,15 @@ onUnmounted(() => {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .co-billing-pulse,
-  .co-clock-pulse,
-  .co-billing-rate-slide.is-entering,
-  .co-billing-rate-slide.is-leaving {
-    animation: none;
-  }
+:root[data-motion="reduce"] .co-billing-pulse,
+:root[data-motion="reduce"] .co-clock-pulse,
+:root[data-motion="reduce"] .co-billing-rate-slide.is-entering,
+:root[data-motion="reduce"] .co-billing-rate-slide.is-leaving {
+  animation: none;
+}
 
-  .co-billing-rate-slide.is-leaving {
-    transform: translateY(-100%);
-    opacity: 0;
-  }
+:root[data-motion="reduce"] .co-billing-rate-slide.is-leaving {
+  transform: translateY(-100%);
+  opacity: 0;
 }
 </style>

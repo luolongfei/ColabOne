@@ -172,10 +172,8 @@ samp {
   animation: co-page-enter 0.16s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .co-page-motion {
-    animation: none;
-  }
+:root[data-motion="reduce"] .co-page-motion {
+  animation: none;
 }
 
 /* View Transitions API smooth expanding circular theme transition */
@@ -216,12 +214,28 @@ samp {
     background-color 0.16s ease,
     border-color 0.16s ease,
     color 0.16s ease,
-    box-shadow 0.16s ease,
-    transform 0.12s ease;
+    box-shadow 0.16s ease;
 }
 
-.ant-btn:active:not(:disabled) {
-  transform: scale(0.98);
+/* ColabOne Ant Design button click wave (official intensity/timing with theme colors) */
+.ant-btn-primary:not(.ant-btn-dangerous) .ant-wave,
+.ant-btn-default:not(.ant-btn-dangerous) .ant-wave,
+.ant-btn-dashed:not(.ant-btn-dangerous) .ant-wave {
+  color: var(--co-accent);
+}
+
+:root[data-theme="dark"] .ant-btn-primary:not(.ant-btn-dangerous) .ant-wave,
+:root[data-theme="dark"] .ant-btn-default:not(.ant-btn-dangerous) .ant-wave,
+:root[data-theme="dark"] .ant-btn-dashed:not(.ant-btn-dangerous) .ant-wave {
+  color: var(--co-accent-hover);
+}
+
+.ant-btn.ant-btn-dangerous .ant-wave {
+  color: var(--co-danger);
+}
+
+:root[data-theme="dark"] .ant-btn.ant-btn-dangerous .ant-wave {
+  color: var(--co-danger-hover);
 }
 
 .ant-btn:not(.ant-btn-icon-only):not(.ant-btn-link):not(.ant-btn-text) {
@@ -331,6 +345,17 @@ samp {
   box-shadow: 0 2px 6px rgba(59, 130, 246, 0.3);
 }
 
+.ant-btn-primary:not(.ant-btn-dangerous):not(.ant-btn-background-ghost):active:not(:disabled):not(.ant-btn-loading) {
+  background: var(--co-accent-strong);
+  border-color: var(--co-accent-strong);
+  box-shadow: 0 1px 2px rgba(29, 78, 216, 0.28);
+}
+
+:root[data-theme="dark"] .ant-btn-primary:not(.ant-btn-dangerous):not(.ant-btn-background-ghost):active:not(:disabled):not(.ant-btn-loading) {
+  background: #2563eb;
+  border-color: #2563eb;
+}
+
 .ant-btn-primary.ant-btn-background-ghost:not(.ant-btn-dangerous) {
   background: var(--co-selected);
   border-color: rgba(59, 130, 246, 0.42);
@@ -344,10 +369,22 @@ samp {
   color: var(--co-accent-strong);
 }
 
+.ant-btn-primary.ant-btn-background-ghost:not(.ant-btn-dangerous):active:not(:disabled):not(.ant-btn-loading) {
+  background: rgba(59, 130, 246, 0.2);
+  border-color: var(--co-accent-strong);
+  color: var(--co-accent-strong);
+}
+
 :root[data-theme="dark"] .ant-btn-primary.ant-btn-background-ghost:not(.ant-btn-dangerous):hover:not(:disabled) {
   background: rgba(59, 130, 246, 0.26);
   border-color: var(--co-accent-hover);
   color: #dbeafe;
+}
+
+:root[data-theme="dark"] .ant-btn-primary.ant-btn-background-ghost:not(.ant-btn-dangerous):active:not(:disabled):not(.ant-btn-loading) {
+  background: rgba(59, 130, 246, 0.34);
+  border-color: var(--co-accent);
+  color: #eff6ff;
 }
 
 .ant-btn-primary.ant-btn-dangerous {
@@ -360,6 +397,16 @@ samp {
 .ant-btn-primary.ant-btn-dangerous:hover:not(:disabled) {
   background: var(--co-danger-hover);
   border-color: var(--co-danger-hover);
+}
+
+.ant-btn-primary.ant-btn-dangerous:not(.ant-btn-background-ghost):active:not(:disabled):not(.ant-btn-loading) {
+  background: #b91c1c;
+  border-color: #b91c1c;
+}
+
+:root[data-theme="dark"] .ant-btn-primary.ant-btn-dangerous:not(.ant-btn-background-ghost):active:not(:disabled):not(.ant-btn-loading) {
+  background: #dc2626;
+  border-color: #dc2626;
 }
 
 .ant-btn-default:not(.ant-btn-dangerous) {
@@ -375,6 +422,12 @@ samp {
   color: var(--co-text);
 }
 
+.ant-btn-default:not(.ant-btn-dangerous):not(.ant-btn-background-ghost):active:not(:disabled):not(.ant-btn-loading) {
+  background: var(--co-hover);
+  border-color: var(--co-accent);
+  color: var(--co-text);
+}
+
 :root[data-theme="dark"] .ant-btn-default:not(.ant-btn-dangerous) {
   background: #1d1f27;
   border-color: rgba(255, 255, 255, 0.1);
@@ -385,6 +438,12 @@ samp {
 :root[data-theme="dark"] .ant-btn-default:not(.ant-btn-dangerous):hover:not(:disabled) {
   background: #262934;
   border-color: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+:root[data-theme="dark"] .ant-btn-default:not(.ant-btn-dangerous):not(.ant-btn-background-ghost):active:not(:disabled):not(.ant-btn-loading) {
+  background: #2e3240;
+  border-color: var(--co-accent-hover);
   color: #ffffff;
 }
 
@@ -1693,20 +1752,22 @@ input.co-privacy-masked-input.is-peeking.ant-input {
   gap: 4px;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .co-sk-reveal,
-  .co-select-overflow-tooltip.is-positioned.is-top,
-  .co-select-overflow-tooltip.is-positioned.is-bottom {
-    animation: none;
-  }
+:root[data-motion="reduce"] .co-sk-reveal,
+:root[data-motion="reduce"] .co-select-overflow-tooltip.is-positioned.is-top,
+:root[data-motion="reduce"] .co-select-overflow-tooltip.is-positioned.is-bottom {
+  animation: none;
+}
 
-  .co-privacy-mask,
-  .co-privacy-mask::before,
-  .co-privacy-mask::after,
-  .co-privacy-mask-glyphs,
-  .co-privacy-input-veil {
-    transition: none;
-  }
+:root[data-motion="reduce"] .co-privacy-mask,
+:root[data-motion="reduce"] .co-privacy-mask::before,
+:root[data-motion="reduce"] .co-privacy-mask::after,
+:root[data-motion="reduce"] .co-privacy-mask-glyphs,
+:root[data-motion="reduce"] .co-privacy-input-veil {
+  transition: none;
+}
+
+:root[data-motion="reduce"] .ant-wave {
+  display: none;
 }
 
 /* Freeze element-level CSS transitions during circular View Transition capture

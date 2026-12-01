@@ -1,3 +1,5 @@
+import { isColabOneReducedMotion } from "./colabOneMotion";
+
 export const COLABONE_SCROLL_TOP_MIN_MS = 180;
 export const COLABONE_SCROLL_TOP_MAX_MS = 340;
 export const COLABONE_SCROLL_SNAP_EPSILON_PX = 1;
@@ -80,13 +82,7 @@ export function computeColabOneScrollDuration(distancePx: number): number {
 }
 
 function defaultPrefersReducedMotion(): boolean {
-  if (
-    typeof window === "undefined" ||
-    typeof window.matchMedia !== "function"
-  ) {
-    return false;
-  }
-  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  return isColabOneReducedMotion();
 }
 
 export function createColabOneScrollController(

@@ -6,6 +6,8 @@
  * segmented controls, or higher modals stacked above the drawer.
  */
 
+import { isColabOneReducedMotion } from "./colabOneMotion";
+
 export const COLABONE_DRAWER_SWIPE_EDGE_ZONE_PX = 44;
 export const COLABONE_DRAWER_SWIPE_MAX_VIEWPORT_PX = 768;
 export const COLABONE_DRAWER_SWIPE_VELOCITY_FRESH_MS = 90;
@@ -138,11 +140,7 @@ function hasVisibleModalAboveDrawer(): boolean {
 }
 
 function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
+  return isColabOneReducedMotion();
 }
 
 /**

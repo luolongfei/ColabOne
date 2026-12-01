@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
+import { isColabOneReducedMotion } from "./colabOneMotion";
 import {
   Alert as AAlert,
   Button as AButton,
@@ -297,9 +298,7 @@ async function expandAndFocusPublicOrigin() {
   expanded.value = true;
   await nextTick();
   if (typeof document === "undefined") return;
-  const prefersReducedMotion =
-    typeof window !== "undefined" &&
-    window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  const prefersReducedMotion = isColabOneReducedMotion();
   const sectionHeading = document.getElementById("settings-sec-web-console");
   sectionHeading?.scrollIntoView({
     behavior: prefersReducedMotion ? "auto" : "smooth",

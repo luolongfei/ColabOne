@@ -1,5 +1,6 @@
 import { computed, nextTick, ref, watch } from "vue";
 import { ColabOneDesktop } from "./colabOneBridge";
+import { isColabOneReducedMotion } from "./colabOneMotion";
 import { isColabOneDesktopRuntime } from "./colabOneWebConsole";
 import { t } from "./i18n";
 import { COLABONE_STORAGE_KEYS } from "./storage";
@@ -166,7 +167,10 @@ export function setColabOneAppearance(
     const targetEffective: "light" | "dark" =
       next === "system" ? (effectiveSystemDark ? "dark" : "light") : next;
 
-    if (targetEffective === colabOneEffectiveAppearance.value) {
+    if (
+      targetEffective === colabOneEffectiveAppearance.value ||
+      isColabOneReducedMotion()
+    ) {
       commitState(nextSystemDark);
       syncNativeAppearance(next, fromStorage);
       return;

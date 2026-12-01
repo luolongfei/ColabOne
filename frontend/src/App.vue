@@ -96,6 +96,7 @@ import {
   PhImage,
   PhMoon,
   PhPackage,
+  PhPauseCircle,
   PhPlay,
   PhPlus,
   PhQueue,
@@ -103,6 +104,7 @@ import {
   PhShieldCheck,
   PhSignOut,
   PhSlidersHorizontal,
+  PhSparkle,
   PhStop,
   PhSun,
   PhTerminalWindow,
@@ -123,6 +125,14 @@ import {
   setColabOneAppearance,
   type ColabOneAppearance,
 } from "./appearance";
+import {
+  colabOneAntdWave,
+  colabOneMotionPreference,
+  COLABONE_MOTION_OPTIONS,
+  isColabOneReducedMotion,
+  setColabOneMotionPreference,
+  type ColabOneMotionPreference,
+} from "./colabOneMotion";
 import {
   colabOneAntdLocale,
   colabOneLocaleCode,
@@ -1023,9 +1033,7 @@ function scrollToCuUsage() {
     cuUsageHighlightTimer = null;
   }
   const section = document.getElementById("co-cu-usage-section");
-  const prefersReducedMotion =
-    typeof window !== "undefined" &&
-    window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  const prefersReducedMotion = isColabOneReducedMotion();
   section?.scrollIntoView({
     behavior: prefersReducedMotion ? "auto" : "smooth",
     block: "nearest",
@@ -1589,6 +1597,16 @@ const appearanceSegmentedOptions = computed(() =>
     title: option.label,
     payload: { label: option.label },
   })),
+);
+const motionSegmentedOptions = computed(() =>
+  COLABONE_MOTION_OPTIONS.map((option) => {
+    const label = t(option.labelKey);
+    return {
+      value: option.value,
+      title: label,
+      payload: { label },
+    };
+  }),
 );
 
 const accountInstances = computed<AccountInstance[]>(() => {
@@ -3522,6 +3540,13 @@ function onAppearanceChange(raw: unknown) {
         : null;
     lastAppearancePointer = null;
     setColabOneAppearance(next as ColabOneAppearance, origin);
+  }
+}
+
+function onMotionChange(raw: unknown) {
+  const next = String(raw);
+  if (next === "full" || next === "system" || next === "reduce") {
+    setColabOneMotionPreference(next as ColabOneMotionPreference);
   }
 }
 
@@ -6211,7 +6236,11 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <AConfigProvider :theme="colabOneTheme" :locale="colabOneAntdLocale">
+  <AConfigProvider
+    :theme="colabOneTheme"
+    :locale="colabOneAntdLocale"
+    :wave="colabOneAntdWave"
+  >
     <ALayout
       class="co-shell co-app-shell"
       :class="{ 'co-logs-open': logsOpen }"
@@ -8942,7 +8971,50 @@ onUnmounted(() => {
                       </div>
                     </div>
 
-                    <!-- Row 3.2: Interface Language -->
+                    <!-- Row 3.2: Interface Animations -->
+                    <div
+                      class="co-settings-row"
+                      data-testid="settings-motion-row"
+                      aria-labelledby="motion-heading"
+                    >
+                      <div class="co-sr-main">
+                        <div class="co-sr-info">
+                          <div class="co-sr-title-line">
+                            <span class="co-sr-title-group">
+                              <span class="co-sr-icon is-blue" aria-hidden="true">
+                                <PhSparkle :size="14" weight="duotone" />
+                              </span>
+                              <h3 id="motion-heading" class="co-sr-title">
+                                {{ t("settings.motionLabel") }}
+                              </h3>
+                            </span>
+                          </div>
+                          <p class="co-sr-desc">
+                            {{ t("settings.motionDesc") }}
+                          </p>
+                        </div>
+                        <div class="co-sr-control">
+                          <ASegmented
+                            :value="colabOneMotionPreference"
+                            :options="motionSegmentedOptions"
+                            :aria-label="t('settings.motionAria')"
+                            data-testid="settings-motion-segmented"
+                            @change="onMotionChange"
+                          >
+                            <template #label="{ value, title, payload }">
+                              <span class="co-seg-item">
+                                <PhSparkle v-if="value === 'full'" :size="15" />
+                                <PhDesktop v-else-if="value === 'system'" :size="15" />
+                                <PhPauseCircle v-else :size="15" />
+                                <span>{{ payload?.label ?? title ?? value }}</span>
+                              </span>
+                            </template>
+                          </ASegmented>
+                        </div>
+                      </div>
+                    </div>
+
+                    <!-- Row 3.3: Interface Language -->
                     <div class="co-settings-row">
                       <div class="co-sr-info">
                         <div class="co-sr-title-line">
@@ -11255,10 +11327,8 @@ onUnmounted(() => {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .co-settings-floating-bar {
-    animation: none;
-  }
+:root[data-motion="reduce"] .co-settings-floating-bar {
+  animation: none;
 }
 
 .co-panel-wrap {
@@ -13999,18 +14069,16 @@ onUnmounted(() => {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .co-nav-circle-btn.is-spinning svg,
-  .co-brand-version.is-update-ready .co-nav-update-dot,
-  .co-brand-version.is-update-downloading .co-nav-update-dot,
-  .co-task-mini-progress-fill.is-indeterminate {
-    animation: none;
-  }
+:root[data-motion="reduce"] .co-nav-circle-btn.is-spinning svg,
+:root[data-motion="reduce"] .co-brand-version.is-update-ready .co-nav-update-dot,
+:root[data-motion="reduce"] .co-brand-version.is-update-downloading .co-nav-update-dot,
+:root[data-motion="reduce"] .co-task-mini-progress-fill.is-indeterminate {
+  animation: none;
+}
 
-  .co-task-mini-progress-fill.is-indeterminate {
-    width: 100%;
-    opacity: 0.45;
-    transform: none;
-  }
+:root[data-motion="reduce"] .co-task-mini-progress-fill.is-indeterminate {
+  width: 100%;
+  opacity: 0.45;
+  transform: none;
 }
 </style>

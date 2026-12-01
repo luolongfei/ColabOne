@@ -132,6 +132,11 @@ export const zhCNMessages = {
   "appearance.light": "浅色",
   "appearance.dark": "深色",
 
+  // Motion
+  "motion.full": "始终开启",
+  "motion.system": "跟随系统",
+  "motion.reduce": "减弱动效",
+
   // Task labels (activity & progress bars)
   "task.download": "正在下载模型到远端",
   "task.load": "正在装载模型到显存",
@@ -2323,6 +2328,10 @@ export const zhCNMessages = {
   "settings.appearanceCardTitle": "外观主题与界面语言",
   "settings.appearanceDesc": "仅对当前设备生效；选择「跟随系统」时将自动同步系统明暗外观。",
   "settings.appearanceAria": "外观模式",
+  "settings.motionLabel": "界面动效",
+  "settings.motionDesc":
+    "仅对当前设备生效；默认「始终开启」不受系统关闭动画影响，可按需切回「跟随系统」或「减弱动效」。",
+  "settings.motionAria": "界面动效模式",
   "settings.languageLabel": "界面语言",
   "settings.languageDesc": "默认跟随系统语言；手动切换后将永久保留你的选择，不再受系统语言变化覆盖。",
   "settings.privacyMaskDefaultTitle": "启动时默认开启隐私打码",

@@ -79,4 +79,26 @@ describe("colabOneTheme", () => {
       expect(cfg.token?.fontFamily?.startsWith('"Sarasa UI SC"')).toBe(true);
     }
   });
+
+  it("uses pure Ant Design button click wave with theme-consistent colors and no active shrink", async () => {
+    const fsSpecifier = "node:fs";
+    const { readFileSync } = (await import(
+      /* @vite-ignore */ fsSpecifier
+    )) as {
+      readFileSync: (path: URL, encoding: string) => string;
+    };
+    const css = readFileSync(new URL("./style.css", import.meta.url), "utf8");
+    expect(css).not.toMatch(/\.ant-btn:active:not\(:disabled\)\s*\{[^}]*transform:\s*scale\(/s);
+    expect(css).not.toContain(".ant-btn .ant-wave.wave-motion-appear");
+    expect(css).toContain(".ant-btn-default:not(.ant-btn-dangerous) .ant-wave");
+    expect(css).toContain(
+      ':root[data-theme="dark"] .ant-btn-default:not(.ant-btn-dangerous) .ant-wave',
+    );
+    expect(css).toContain(".ant-btn.ant-btn-dangerous .ant-wave");
+    expect(css).toContain(":active:not(:disabled):not(.ant-btn-loading)");
+    expect(css).not.toContain("@media (prefers-reduced-motion: reduce)");
+    expect(css).toMatch(
+      /:root\[data-motion="reduce"\]\s+\.ant-wave\s*\{\s*display:\s*none;\s*\}/,
+    );
+  });
 });

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { isColabOneReducedMotion } from "./colabOneMotion";
 import {
   Alert as AAlert,
   Badge as ABadge,
@@ -8361,10 +8362,7 @@ async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
     if (!disposed) {
       const targetEl = document.getElementById(fieldInputId(firstMissing));
       if (targetEl) {
-        const prefersReducedMotion =
-          typeof window !== "undefined" &&
-          typeof window.matchMedia === "function" &&
-          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        const prefersReducedMotion = isColabOneReducedMotion();
         (targetEl.closest(".co-comfy-field") || targetEl).scrollIntoView?.({
           behavior: prefersReducedMotion ? "auto" : "smooth",
           block: "center",
@@ -8387,10 +8385,7 @@ async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
     if (!disposed) {
       const targetEl = document.getElementById("co-fashion-pose-studio");
       if (targetEl) {
-        const prefersReducedMotion =
-          typeof window !== "undefined" &&
-          typeof window.matchMedia === "function" &&
-          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        const prefersReducedMotion = isColabOneReducedMotion();
         targetEl.scrollIntoView?.({
           behavior: prefersReducedMotion ? "auto" : "smooth",
           block: "center",
@@ -19612,19 +19607,17 @@ defineExpose({
   color: var(--co-text);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .co-comfy-workflow-item,
-  .co-comfy-engine-option,
-  .co-comfy-engine-radio-dot,
-  .co-comfy-draft-status,
-  .co-draft-status-fade-enter-active,
-  .co-draft-status-fade-leave-active {
-    transition: none;
-  }
+:root[data-motion="reduce"] .co-comfy-workflow-item,
+:root[data-motion="reduce"] .co-comfy-engine-option,
+:root[data-motion="reduce"] .co-comfy-engine-radio-dot,
+:root[data-motion="reduce"] .co-comfy-draft-status,
+:root[data-motion="reduce"] .co-draft-status-fade-enter-active,
+:root[data-motion="reduce"] .co-draft-status-fade-leave-active {
+  transition: none;
+}
 
-  .co-comfy-workflow-item:hover:not(.is-disabled) {
-    transform: none;
-  }
+:root[data-motion="reduce"] .co-comfy-workflow-item:hover:not(.is-disabled) {
+  transform: none;
 }
 
 /* Minimalist Preflight & Pack Readiness Strip */

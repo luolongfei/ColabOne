@@ -175,11 +175,9 @@ const resolvedStyle = computed<Record<string, string>>(() => {
   animation-delay: calc(var(--co-sk-delay, 0ms) - 3500ms);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .co-skeleton::after {
-    animation: none;
-    transform: none;
-    opacity: 0;
-  }
+:root[data-motion="reduce"] .co-skeleton::after {
+  animation: none;
+  transform: none;
+  opacity: 0;
 }
 </style>

@@ -1790,10 +1790,8 @@ function onIdleMinutesChange(event: Event) {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .is-spinning,
-  .co-pulse-icon {
-    animation: none;
-  }
+:root[data-motion="reduce"] .is-spinning,
+:root[data-motion="reduce"] .co-pulse-icon {
+  animation: none;
 }
 </style>

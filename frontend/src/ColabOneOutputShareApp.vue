@@ -36,6 +36,7 @@ import {
   setColabOneAppearance,
   type ColabOneAppearance,
 } from "./appearance";
+import { colabOneAntdWave } from "./colabOneMotion";
 import {
   isColabOneInspectOutput,
   normalizeColabOneWorkflowDisplayName,
@@ -577,7 +578,11 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <AConfigProvider :theme="colabOneTheme" :locale="colabOneAntdLocale">
+  <AConfigProvider
+    :theme="colabOneTheme"
+    :locale="colabOneAntdLocale"
+    :wave="colabOneAntdWave"
+  >
     <div class="co-gal-shell">
       <div class="co-gal-ambient" aria-hidden="true" />
 

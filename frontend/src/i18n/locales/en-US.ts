@@ -137,6 +137,11 @@ export const enUSMessages: ColabOneMessages = {
   "appearance.light": "Light",
   "appearance.dark": "Dark",
 
+  // Motion
+  "motion.full": "Always On",
+  "motion.system": "System",
+  "motion.reduce": "Reduced",
+
   // Task labels
   "task.download": "Downloading model to remote GPU",
   "task.load": "Loading model into VRAM",
@@ -2381,6 +2386,10 @@ export const enUSMessages: ColabOneMessages = {
   "settings.appearanceDesc":
     "Applies on this device; choosing System automatically follows your OS light/dark theme.",
   "settings.appearanceAria": "Appearance theme",
+  "settings.motionLabel": "Interface Animations",
+  "settings.motionDesc":
+    "Applies on this device. Always On keeps button click waves, shimmer skeletons, and smooth transitions active even when OS animations are disabled.",
+  "settings.motionAria": "Interface animation preference",
   "settings.languageLabel": "Interface Language",
   "settings.languageDesc":
     "Follows your system language by default. Once you pick a language manually, your preference is kept and never overwritten by the OS.",

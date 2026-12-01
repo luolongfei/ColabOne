@@ -137,6 +137,11 @@ export const jaJPMessages: ColabOneMessages = {
   "appearance.light": "ライト",
   "appearance.dark": "ダーク",
 
+  // Motion
+  "motion.full": "常にオン",
+  "motion.system": "システムに従う",
+  "motion.reduce": "控えめ",
+
   // Task labels
   "task.download": "リモートへモデルをダウンロード中",
   "task.load": "VRAM へモデルを読み込み中",
@@ -2367,6 +2372,10 @@ export const jaJPMessages: ColabOneMessages = {
   "settings.appearanceDesc":
     "この端末のみに適用されます。「システムに従う」を選ぶと OS のライト／ダーク設定と連動します。",
   "settings.appearanceAria": "外観モード",
+  "settings.motionLabel": "アニメーション効果",
+  "settings.motionDesc":
+    "この端末のみに適用されます。既定の「常にオン」では、OS 側でアニメーションが無効でもボタン波紋や画面遷移を維持します。必要に応じて「システムに従う」または「控えめ」へ切り替えられます。",
+  "settings.motionAria": "アニメーション設定",
   "settings.languageLabel": "表示言語",
   "settings.languageDesc":
     "初期状態では OS の言語に合わせて自動選択されます。手動で切り替えると選択が保持され、OS 言語で上書きされなくなります。",

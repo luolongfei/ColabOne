@@ -137,6 +137,11 @@ export const koKRMessages: ColabOneMessages = {
   "appearance.light": "라이트",
   "appearance.dark": "다크",
 
+  // Motion
+  "motion.full": "항상 켜기",
+  "motion.system": "시스템 설정",
+  "motion.reduce": "동작 줄이기",
+
   // Task labels
   "task.download": "원격 GPU로 모델 다운로드 중",
   "task.load": "VRAM에 모델 로드 중",
@@ -2364,6 +2369,10 @@ export const koKRMessages: ColabOneMessages = {
   "settings.appearanceDesc":
     "이 기기에만 적용됩니다. '시스템 설정'을 선택하면 OS의 라이트/다크 모드를 자동으로 따릅니다.",
   "settings.appearanceAria": "화면 테마",
+  "settings.motionLabel": "인터페이스 애니메이션",
+  "settings.motionDesc":
+    "이 기기에만 적용됩니다. 기본값 '항상 켜기'는 OS 애니메이션이 꺼져 있어도 버튼 물결 효과와 화면 전환을 유지하며, 필요 시 '시스템 설정'이나 '동작 줄이기'로 전환할 수 있습니다.",
+  "settings.motionAria": "인터페이스 애니메이션 설정",
   "settings.languageLabel": "표시 언어",
   "settings.languageDesc":
     "기본적으로 시스템 언어에 맞춰 자동 선택됩니다. 수동으로 변경하면 선택한 언어가 유지되며 OS 언어로 덮어쓰지 않습니다.",

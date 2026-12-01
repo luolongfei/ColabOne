@@ -1,9 +1,11 @@
-// Apply theme & locale before styles and Vue to avoid flash on launch.
+// Apply theme, motion & locale before styles and Vue to avoid flash on launch.
 (() => {
   let choice = "system";
+  let motionChoice = "full";
   let storedLocale = "";
   try {
     choice = localStorage.getItem("colabone.appearance") || "system";
+    motionChoice = localStorage.getItem("colabone.motion") || "full";
     const pathname = String(location.pathname || "");
     const localeKey =
       pathname === "/gallery" || pathname.startsWith("/gallery/")
@@ -19,6 +21,12 @@
       matchMedia("(prefers-color-scheme: dark)").matches);
   document.documentElement.dataset.theme = dark ? "dark" : "light";
   document.documentElement.style.colorScheme = dark ? "dark" : "light";
+  const reducedMotion =
+    motionChoice === "reduce" ||
+    (motionChoice === "system" &&
+      typeof matchMedia === "function" &&
+      matchMedia("(prefers-reduced-motion: reduce)").matches);
+  document.documentElement.dataset.motion = reducedMotion ? "reduce" : "full";
   try {
     const themeMeta = document.querySelector('meta[name="theme-color"]');
     if (themeMeta) {
