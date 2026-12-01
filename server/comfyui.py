@@ -633,6 +633,7 @@ class ColabOneComfyWorkflowStore:
         kind: str | None = None,
         task_id: str = "",
         hand_audit: dict[str, Any] | None = None,
+        run_config: dict[str, Any] | None = None,
     ) -> dict:
         """Stream an output file from disk into immutable storage without loading it into RAM."""
         if isinstance(mime_type, (int, float)) and not isinstance(mime_type, bool):
@@ -720,6 +721,7 @@ class ColabOneComfyWorkflowStore:
                     "prompt_id": str(prompt_id or "").strip()[:120],
                     "task_id": str(task_id or "").strip()[:120],
                     "hand_audit": hand_audit if isinstance(hand_audit, dict) else None,
+                    "run_config": run_config if isinstance(run_config, dict) else None,
                 }
             ).model_dump()
 

@@ -251,6 +251,7 @@ type ColabOneWebConsole struct {
 	outputShareOpMu      sync.Mutex // serializes CreateOutputShare, RevokeOutputShare, DeleteOutputShare (never blocks on shutdownHTTPServer)
 	persistMu            sync.Mutex // serializes persisted session snapshots written to Vault
 	sharePersistMu       sync.Mutex // serializes workflow-shares.json and VaultWorkflowShareSessionsKey writes
+	shareLogPersistMu    sync.Mutex // serializes workflow-share-logs.json writes
 	outputSharePersistMu sync.Mutex // serializes output-shares.json, VaultOutputShareSessionsKey, and VaultOutputSharePasswordsKey writes
 	mu                   sync.RWMutex
 
@@ -306,6 +307,9 @@ type ColabOneWebConsole struct {
 	lastShareCUPersistAt      time.Time
 	lastShareForceReleaseAt   map[string]time.Time
 	shareActiveTaskCounts     map[string]int
+	shareAuditLogs            map[string][]ColabOneWorkflowShareAuditEntry
+	shareBlockedLogThrottle   map[string]time.Time
+	shareLastOnlineCounts     map[string]int
 	shareAllowLoopbackForTest bool
 
 	outputShareHMACKey              []byte
@@ -468,6 +472,9 @@ func NewColabOneWebConsole(opts ColabOneWebConsoleOptions) *ColabOneWebConsole {
 		shareZipSem:                 make(chan struct{}, maxOutputShareConcurrentZips),
 		lastShareForceReleaseAt:     make(map[string]time.Time),
 		shareActiveTaskCounts:       make(map[string]int),
+		shareAuditLogs:              make(map[string][]ColabOneWorkflowShareAuditEntry),
+		shareBlockedLogThrottle:     make(map[string]time.Time),
+		shareLastOnlineCounts:       make(map[string]int),
 		shareGPUOwners:              make(map[string]colabOneShareGPUOwner),
 		shareGPUStarts:              make(map[string]colabOneShareGPUStart),
 		shareGPUMeters:              make(map[string]colabOneShareMeterAnchor),
@@ -505,6 +512,8 @@ func NewColabOneWebConsole(opts ColabOneWebConsoleOptions) *ColabOneWebConsole {
 		w.loadOutputSharePasswords()
 		w.loadPersistedOutputShareSessions()
 	}
+	// Load audit logs after persisted workflow share sessions so session lastAction hydrates cleanly.
+	w.loadWorkflowShareAuditLogs()
 	return w
 }
 
@@ -1220,6 +1229,7 @@ func (w *ColabOneWebConsole) Close() {
 	// straggling handler cannot overwrite Vault or share files or emit UI callbacks while Close() waits on shutdown.
 	w.persistMu.Lock()
 	w.sharePersistMu.Lock()
+	w.shareLogPersistMu.Lock()
 	w.outputSharePersistMu.Lock()
 	w.mu.Lock()
 	w.closed = true
@@ -1233,6 +1243,7 @@ func (w *ColabOneWebConsole) Close() {
 	w.listenAddr = ""
 	w.mu.Unlock()
 	w.outputSharePersistMu.Unlock()
+	w.shareLogPersistMu.Unlock()
 	w.sharePersistMu.Unlock()
 	w.persistMu.Unlock()
 
@@ -1241,6 +1252,7 @@ func (w *ColabOneWebConsole) Close() {
 
 	w.persistMu.Lock()
 	w.sharePersistMu.Lock()
+	w.shareLogPersistMu.Lock()
 	w.outputSharePersistMu.Lock()
 	w.mu.Lock()
 	clear(w.sessions)
@@ -1248,10 +1260,14 @@ func (w *ColabOneWebConsole) Close() {
 	clear(w.shareSessions)
 	clear(w.shareInputs)
 	clear(w.sharePreviewOwners)
+	clear(w.shareAuditLogs)
+	clear(w.shareBlockedLogThrottle)
+	clear(w.shareLastOnlineCounts)
 	clear(w.outputShareSessions)
 	clear(w.outputSharePasswords)
 	w.mu.Unlock()
 	w.outputSharePersistMu.Unlock()
+	w.shareLogPersistMu.Unlock()
 	w.sharePersistMu.Unlock()
 	w.persistMu.Unlock()
 	w.opMu.Unlock()
@@ -1279,6 +1295,23 @@ func (w *ColabOneWebConsole) serveInBackground(srv *http.Server, listeners []net
 
 		var wg sync.WaitGroup
 		errCh := make(chan error, len(listeners))
+		// Keep top-level online presence counters fresh even when Colab GPU is stopped/idle.
+		presenceStop := make(chan struct{})
+		defer close(presenceStop)
+		go func() {
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-presenceStop:
+					return
+				case <-done:
+					return
+				case <-ticker.C:
+					w.maybeEmitSharePresenceChange()
+				}
+			}
+		}()
 		for idx, ln := range listeners {
 			if ln == nil {
 				continue
@@ -1704,8 +1737,12 @@ func (w *ColabOneWebConsole) serveHTTP(rw http.ResponseWriter, r *http.Request) 
 			writeMethodNotAllowed(rw, "GET")
 			return
 		}
-		shareID, ok := w.authenticateShareRequest(rw, r)
+		shareID, _, _, blocked, ok := w.authenticateShareRequestDetailed(rw, r)
 		if !ok {
+			if blocked {
+				writeJSONError(rw, http.StatusForbidden, "当前 IP 已被管理员限制访问此工作流分享")
+				return
+			}
 			writeJSONError(rw, http.StatusUnauthorized, "未登录或分享会话已失效")
 			return
 		}
@@ -1717,8 +1754,12 @@ func (w *ColabOneWebConsole) serveHTTP(rw http.ResponseWriter, r *http.Request) 
 			writeMethodNotAllowed(rw, "GET")
 			return
 		}
-		shareID, ok := w.authenticateShareRequest(rw, r)
+		shareID, _, _, blocked, ok := w.authenticateShareRequestDetailed(rw, r)
 		if !ok {
+			if blocked {
+				writeJSONError(rw, http.StatusForbidden, "当前 IP 已被管理员限制访问此工作流分享")
+				return
+			}
 			writeJSONError(rw, http.StatusUnauthorized, "未登录或分享会话已失效")
 			return
 		}
@@ -1730,8 +1771,12 @@ func (w *ColabOneWebConsole) serveHTTP(rw http.ResponseWriter, r *http.Request) 
 			writeMethodNotAllowed(rw, "POST")
 			return
 		}
-		shareID, ok := w.authenticateShareRequest(rw, r)
+		shareID, sessionID, _, blocked, ok := w.authenticateShareRequestDetailed(rw, r)
 		if !ok {
+			if blocked {
+				writeJSONError(rw, http.StatusForbidden, "当前 IP 已被管理员限制访问此工作流分享")
+				return
+			}
 			writeJSONError(rw, http.StatusUnauthorized, "未登录或分享会话已失效")
 			return
 		}
@@ -1739,7 +1784,7 @@ func (w *ColabOneWebConsole) serveHTTP(rw http.ResponseWriter, r *http.Request) 
 			writeJSONError(rw, http.StatusForbidden, "跨源请求已被拒绝")
 			return
 		}
-		w.handleShareCommand(rw, r, shareID)
+		w.handleShareCommand(rw, r, shareID, sessionID)
 		return
 
 	case reqPath == "/api/share/outputs/zip":
@@ -1747,12 +1792,16 @@ func (w *ColabOneWebConsole) serveHTTP(rw http.ResponseWriter, r *http.Request) 
 			writeMethodNotAllowed(rw, "GET, HEAD")
 			return
 		}
-		shareID, ok := w.authenticateShareRequest(rw, r)
+		shareID, sessionID, _, blocked, ok := w.authenticateShareRequestDetailed(rw, r)
 		if !ok {
+			if blocked {
+				writeHeadAwareJSONError(rw, r, http.StatusForbidden, "当前 IP 已被管理员限制访问此工作流分享")
+				return
+			}
 			writeHeadAwareJSONError(rw, r, http.StatusUnauthorized, "未登录或分享会话已失效")
 			return
 		}
-		w.handleShareOutputsZip(rw, r, shareID)
+		w.handleShareOutputsZipWithSession(rw, r, shareID, sessionID)
 		return
 
 	case strings.HasPrefix(reqPath, "/api/share/outputs/") && strings.HasSuffix(reqPath, "/download"):
@@ -1760,13 +1809,17 @@ func (w *ColabOneWebConsole) serveHTTP(rw http.ResponseWriter, r *http.Request) 
 			writeMethodNotAllowed(rw, "GET, HEAD")
 			return
 		}
-		shareID, ok := w.authenticateShareRequest(rw, r)
+		shareID, sessionID, _, blocked, ok := w.authenticateShareRequestDetailed(rw, r)
 		if !ok {
+			if blocked {
+				writeHeadAwareJSONError(rw, r, http.StatusForbidden, "当前 IP 已被管理员限制访问此工作流分享")
+				return
+			}
 			writeHeadAwareJSONError(rw, r, http.StatusUnauthorized, "未登录或分享会话已失效")
 			return
 		}
 		id := strings.TrimSuffix(strings.TrimPrefix(reqPath, "/api/share/outputs/"), "/download")
-		w.handleShareOutputDownload(rw, r, shareID, id)
+		w.handleShareOutputDownloadWithSession(rw, r, shareID, sessionID, id)
 		return
 
 	case strings.HasPrefix(reqPath, "/api/share/outputs/") && strings.HasSuffix(reqPath, "/media"):
@@ -1774,8 +1827,12 @@ func (w *ColabOneWebConsole) serveHTTP(rw http.ResponseWriter, r *http.Request) 
 			writeMethodNotAllowed(rw, "GET, HEAD")
 			return
 		}
-		shareID, ok := w.authenticateShareRequest(rw, r)
+		shareID, _, _, blocked, ok := w.authenticateShareRequestDetailed(rw, r)
 		if !ok {
+			if blocked {
+				writeHeadAwareJSONError(rw, r, http.StatusForbidden, "当前 IP 已被管理员限制访问此工作流分享")
+				return
+			}
 			writeHeadAwareJSONError(rw, r, http.StatusUnauthorized, "未登录或分享会话已失效")
 			return
 		}
@@ -1784,7 +1841,11 @@ func (w *ColabOneWebConsole) serveHTTP(rw http.ResponseWriter, r *http.Request) 
 		return
 
 	case reqPath == "/api/share" || strings.HasPrefix(reqPath, "/api/share/"):
-		if _, ok := w.authenticateShareRequest(rw, r); !ok {
+		if _, _, _, blocked, ok := w.authenticateShareRequestDetailed(rw, r); !ok {
+			if blocked {
+				writeJSONError(rw, http.StatusForbidden, "当前 IP 已被管理员限制访问此工作流分享")
+				return
+			}
 			writeJSONError(rw, http.StatusUnauthorized, "未登录或分享会话已失效")
 			return
 		}
@@ -2347,7 +2408,7 @@ func (w *ColabOneWebConsole) isHTTPSRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	if !isLoopbackRemoteAddr(r) {
+	if !isLoopbackRemoteAddr(r) && !(w.hasPublicOrigin() && isTrustedProxyRemoteAddr(r)) {
 		return false
 	}
 	if protoVals := r.Header.Values("X-Forwarded-Proto"); len(protoVals) > 0 {
@@ -3929,38 +3990,11 @@ func evictOldestTicketLocked(tickets map[[32]byte]colabOneWebTicket) {
 }
 
 func (w *ColabOneWebConsole) clientIPForRateLimit(r *http.Request) string {
-	return clientIPForRateLimitWithTrust(r, w.hasPublicOrigin())
+	return w.resolveClientIPInfo(r).IP
 }
 
 func clientIPForRateLimitWithTrust(r *http.Request, trustCF bool) string {
-	if addr, ok := remoteAddrIP(r); ok {
-		if addr.IsLoopback() && trustCF {
-			if cfVals := r.Header.Values("CF-Connecting-IP"); len(cfVals) > 0 {
-				for i := len(cfVals) - 1; i >= 0; i-- {
-					parts := strings.Split(cfVals[i], ",")
-					for j := len(parts) - 1; j >= 0; j-- {
-						if cfIP := strings.TrimSpace(parts[j]); cfIP != "" {
-							if parsedCF, cfErr := netip.ParseAddr(cfIP); cfErr == nil && parsedCF.Zone() == "" {
-								return parsedCF.Unmap().String()
-							}
-							goto fallbackRemoteAddr
-						}
-					}
-				}
-			}
-		}
-	fallbackRemoteAddr:
-		return addr.String()
-	}
-	remoteHost := strings.TrimSpace(r.RemoteAddr)
-	if h, _, err := net.SplitHostPort(remoteHost); err == nil {
-		remoteHost = h
-	}
-	remoteHost = strings.Trim(remoteHost, "[]")
-	if remoteHost == "" {
-		return "unknown"
-	}
-	return remoteHost
+	return resolveClientIPInfoWithTrust(r, trustCF).IP
 }
 
 func (w *ColabOneWebConsole) checkRateLimitLocked(ip string, now time.Time) int {

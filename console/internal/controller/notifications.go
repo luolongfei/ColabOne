@@ -31,6 +31,10 @@ type ColabOneSystemNotificationHooks struct {
 
 type pendingControllerNotification struct {
 	event           notifier.ColabOneNotificationEvent
+	taskID          string
+	outputIDs       []string
+	isExternalShare bool
+	shareLabel      string
 	previewOutputID string
 	previewFilename string
 	previewMime     string
@@ -336,6 +340,33 @@ func (c *ColabOneController) emitNotificationEvent(event notifier.ColabOneNotifi
 	c.notifier.Notify(event)
 }
 
+func applyExternalShareOutputPrefix(ev *notifier.ColabOneNotificationEvent, shareLabel string) {
+	if ev == nil {
+		return
+	}
+	prefix := notifyLocalePick(ev.Locale, "【外部】", "【外部】", "【外部】", "[External] ", "【外部】", "[외부] ")
+	if !strings.HasPrefix(ev.Title, prefix) {
+		ev.Title = prefix + ev.Title
+	}
+	cleanLabel := strings.TrimSpace(shareLabel)
+	if cleanLabel != "" {
+		sourceLabel := notifyLocalePick(ev.Locale, "来源分享", "來源分享", "來源分享", "Shared Link", "共有リンク", "공유 링크")
+		alreadyHas := false
+		for _, f := range ev.Fields {
+			if f.Label == sourceLabel {
+				alreadyHas = true
+				break
+			}
+		}
+		if !alreadyHas {
+			ev.Fields = append(ev.Fields, notifier.ColabOneNotificationField{
+				Label: sourceLabel,
+				Value: truncateRunes(cleanLabel, 64),
+			})
+		}
+	}
+}
+
 func (c *ColabOneController) emitPendingNotifications(items []pendingControllerNotification) {
 	if c.notifier == nil || len(items) == 0 || c.stop.IsSet() {
 		return
@@ -348,6 +379,21 @@ func (c *ColabOneController) emitPendingNotifications(items []pendingControllerN
 		}
 		if ev.OccurredAt.IsZero() {
 			ev.OccurredAt = time.Now()
+		}
+		if ev.Kind == notifier.EventOutputReady {
+			isExt := item.isExternalShare
+			sLabel := item.shareLabel
+			if !isExt {
+				if _, resolvedLabel, found := c.lookupShareOriginForNotification(item.taskID, item.outputIDs); found {
+					isExt = true
+					if sLabel == "" {
+						sLabel = resolvedLabel
+					}
+				}
+			}
+			if isExt {
+				applyExternalShareOutputPrefix(&ev, sLabel)
+			}
 		}
 		if item.previewOutputID != "" && c.shouldFetchNotificationPreview() {
 			outputID := item.previewOutputID
@@ -1442,6 +1488,24 @@ func (c *ColabOneController) buildTaskNotificationLocked(
 					Value: elapsedText,
 				})
 			}
+			matchedIDs := make([]string, 0, len(matched))
+			isExternalShare := false
+			shareLabel := ""
+			if origin, ok := c.shareTaskOrigins[tid]; ok && origin.ShareID != "" {
+				isExternalShare = true
+				shareLabel = origin.ShareLabel
+			}
+			for _, item := range matched {
+				if oid := strings.ToLower(strings.TrimSpace(asString(item["id"]))); oid != "" {
+					matchedIDs = append(matchedIDs, oid)
+				}
+				if sid := strings.TrimSpace(asString(item["share_id"])); sid != "" {
+					isExternalShare = true
+					if shareLabel == "" {
+						shareLabel = strings.TrimSpace(asString(item["share_label"]))
+					}
+				}
+			}
 			pn := pendingControllerNotification{
 				event: notifier.ColabOneNotificationEvent{
 					ID:          "output-ready-" + tid,
@@ -1457,6 +1521,10 @@ func (c *ColabOneController) buildTaskNotificationLocked(
 					OpenOutputs: true,
 					Locale:      loc,
 				},
+				taskID:          tid,
+				outputIDs:       matchedIDs,
+				isExternalShare: isExternalShare,
+				shareLabel:      shareLabel,
 			}
 			if previewOut != nil {
 				pn.previewOutputID = strings.TrimSpace(asString(previewOut["id"]))

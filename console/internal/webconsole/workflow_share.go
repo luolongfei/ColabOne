@@ -131,6 +131,18 @@ var (
 		"drive_exported",
 		"storage",
 		"gpu_name",
+		"provider_name",
+		"output_seq",
+		"engine",
+		"engine_label",
+		"model_name",
+		"fashion_model_id",
+		"fashion_model_name",
+		"hand_refiner",
+		"hand_refiner_label",
+		"hand_guard",
+		"run_config",
+		"protected_by_admin_share",
 	}
 	guestAllowedComfyUIFields = []string{
 		"installed",
@@ -196,6 +208,9 @@ type ColabOneWorkflowShareSummary struct {
 	DeleteRequested     bool     `json:"delete_requested,omitempty"`
 	ConsumedAt          int64    `json:"consumed_at,omitempty"`
 	ActiveSessions      int      `json:"active_sessions"`
+	OnlineSessions      int      `json:"online_sessions"`
+	OnlineUniqueIPs     int      `json:"online_unique_ips"`
+	BlockedIPCount      int      `json:"blocked_ip_count"`
 	OutputCount         int      `json:"output_count"`
 	URL                 string   `json:"url,omitempty"`
 	LocalURL            string   `json:"local_url,omitempty"`
@@ -221,9 +236,11 @@ type ColabOneWorkflowShareSummary struct {
 
 // ColabOneWorkflowShareListState aggregates all workflow shares and active guest session metrics.
 type ColabOneWorkflowShareListState struct {
-	Shares              []ColabOneWorkflowShareSummary `json:"shares"`
-	ActiveCount         int                            `json:"active_count"`
-	TotalActiveSessions int                            `json:"total_active_sessions"`
+	Shares               []ColabOneWorkflowShareSummary `json:"shares"`
+	ActiveCount          int                            `json:"active_count"`
+	TotalActiveSessions  int                            `json:"total_active_sessions"`
+	TotalOnlineSessions  int                            `json:"total_online_sessions"`
+	TotalOnlineUniqueIPs int                            `json:"total_online_unique_ips"`
 }
 
 // ColabOneWorkflowShareCapabilities advertises guest-mode capabilities on /api/share/capabilities.
@@ -267,31 +284,42 @@ type colabOneWorkflowShareRecord struct {
 	PreferredGPU        string   `json:"preferred_gpu,omitempty"`
 	IdleMinutes         int      `json:"idle_minutes,omitempty"`
 	ReleaseMode         string   `json:"release_mode,omitempty"`
-	AllowExternalAPI    bool     `json:"allow_external_api"`
-	AllowDownloadOutput bool     `json:"allow_download_output"`
-	AllowDeleteOutput   bool     `json:"allow_delete_output"`
-	AllowDriveExport    bool     `json:"allow_drive_export"`
+	AllowExternalAPI    bool                             `json:"allow_external_api"`
+	AllowDownloadOutput bool                             `json:"allow_download_output"`
+	AllowDeleteOutput   bool                             `json:"allow_delete_output"`
+	AllowDriveExport    bool                             `json:"allow_drive_export"`
+	BlockedIPs          []ColabOneWorkflowShareBlockedIP `json:"blocked_ips,omitempty"`
 }
 
 type colabOneShareOutputOwner struct {
-	ShareID       string  `json:"share_id"`
-	ShareLabel    string  `json:"share_label"`
-	CreatedAt     int64   `json:"created_at"`
-	WorkflowID    string  `json:"workflow_id,omitempty"`
-	WorkflowName  string  `json:"workflow_name,omitempty"`
-	Kind          string  `json:"kind,omitempty"`
-	Filename      string  `json:"filename,omitempty"`
-	Extension     string  `json:"extension,omitempty"`
-	Mime          string  `json:"mime,omitempty"`
-	Size          int64   `json:"size,omitempty"`
-	TaskID        string  `json:"task_id,omitempty"`
-	PromptID      string  `json:"prompt_id,omitempty"`
-	IsInspect     bool    `json:"is_inspect,omitempty"`
-	Storage       string  `json:"storage,omitempty"`
-	GPUName       string  `json:"gpu_name,omitempty"`
-	ProviderName  string  `json:"provider_name,omitempty"`
-	Elapsed       float64 `json:"elapsed,omitempty"`
-	DriveExported bool    `json:"drive_exported,omitempty"`
+	ShareID          string         `json:"share_id"`
+	ShareLabel       string         `json:"share_label"`
+	CreatedAt        int64          `json:"created_at"`
+	WorkflowID       string         `json:"workflow_id,omitempty"`
+	WorkflowName     string         `json:"workflow_name,omitempty"`
+	Kind             string         `json:"kind,omitempty"`
+	Filename         string         `json:"filename,omitempty"`
+	Extension        string         `json:"extension,omitempty"`
+	Mime             string         `json:"mime,omitempty"`
+	Size             int64          `json:"size,omitempty"`
+	TaskID           string         `json:"task_id,omitempty"`
+	PromptID         string         `json:"prompt_id,omitempty"`
+	IsInspect        bool           `json:"is_inspect,omitempty"`
+	Storage          string         `json:"storage,omitempty"`
+	GPUName          string         `json:"gpu_name,omitempty"`
+	ProviderName     string         `json:"provider_name,omitempty"`
+	Elapsed          float64        `json:"elapsed,omitempty"`
+	DriveExported    bool           `json:"drive_exported,omitempty"`
+	OutputSeq        int            `json:"output_seq,omitempty"`
+	Engine           string         `json:"engine,omitempty"`
+	EngineLabel      string         `json:"engine_label,omitempty"`
+	ModelName        string         `json:"model_name,omitempty"`
+	FashionModelID   string         `json:"fashion_model_id,omitempty"`
+	FashionModelName string         `json:"fashion_model_name,omitempty"`
+	HandRefiner      string         `json:"hand_refiner,omitempty"`
+	HandRefinerLabel string         `json:"hand_refiner_label,omitempty"`
+	HandGuard        string         `json:"hand_guard,omitempty"`
+	RunConfig        map[string]any `json:"run_config,omitempty"`
 }
 
 type colabOneShareTrackedTask struct {
@@ -300,6 +328,8 @@ type colabOneShareTrackedTask struct {
 	WorkflowID           string   `json:"workflow_id,omitempty"`
 	HostRuntimeID        string   `json:"host_runtime_id,omitempty"`
 	LocalAPI             bool     `json:"local_api,omitempty"`
+	SessionID            string   `json:"session_id,omitempty"`
+	ClientIP             string   `json:"client_ip,omitempty"`
 	StartedAt            int64    `json:"started_at"`
 	FinishedAt           int64    `json:"finished_at,omitempty"`
 	RemoteCreatedAt      float64  `json:"remote_created_at,omitempty"`
@@ -314,19 +344,34 @@ type colabOneShareInputOwner struct {
 }
 
 type colabOneWorkflowShareSession struct {
+	sessionID         string
 	shareID           string
 	createdAt         time.Time
 	lastSeen          time.Time
 	expiresAt         time.Time
 	cookieRefreshedAt time.Time
+	clientIP          string
+	ipSource          string
+	country           string
+	userAgent         string
+	deviceLabel       string
+	lastAction        string
+	lastActionAt      time.Time
 }
 
 type colabOnePersistedShareSession struct {
-	DigestHex string `json:"d"`
-	ShareID   string `json:"sid"`
-	CreatedAt int64  `json:"c"`
-	LastSeen  int64  `json:"l"`
-	ExpiresAt int64  `json:"e"`
+	DigestHex    string `json:"d"`
+	SessionID    string `json:"id,omitempty"`
+	ShareID      string `json:"sid"`
+	CreatedAt    int64  `json:"c"`
+	LastSeen     int64  `json:"l"`
+	ExpiresAt    int64  `json:"e"`
+	ClientIP     string `json:"ip,omitempty"`
+	IPSource     string `json:"ips,omitempty"`
+	Country      string `json:"cc,omitempty"`
+	UserAgent    string `json:"ua,omitempty"`
+	LastAction   string `json:"la,omitempty"`
+	LastActionAt int64  `json:"lat,omitempty"`
 }
 
 type colabOnePersistedShareSessionStore struct {
@@ -358,16 +403,69 @@ func (w *ColabOneWebConsole) workflowSharesPath() string {
 }
 
 func (w *ColabOneWebConsole) emitWorkflowSharesChange(state ColabOneWorkflowShareListState) {
-	if w.opts.OnWorkflowSharesChange == nil {
-		return
-	}
-	w.mu.RLock()
+	w.mu.Lock()
 	closed := w.closed
-	w.mu.RUnlock()
-	if closed {
+	if !closed {
+		synced := make(map[string]int, len(state.Shares))
+		for _, s := range state.Shares {
+			if s.OnlineSessions > 0 {
+				synced[s.ID] = s.OnlineSessions
+			}
+		}
+		w.shareLastOnlineCounts = synced
+	}
+	w.mu.Unlock()
+	if closed || w.opts.OnWorkflowSharesChange == nil {
 		return
 	}
 	w.opts.OnWorkflowSharesChange(state)
+}
+
+// LookupSharedTaskOrOutput reports whether taskID or any outputID belongs to a workflow share,
+// returning the originating share ID and display label for host notifications.
+func (w *ColabOneWebConsole) LookupSharedTaskOrOutput(taskID string, outputIDs []string) (string, string, bool) {
+	if w == nil {
+		return "", "", false
+	}
+	cleanTID := strings.TrimSpace(taskID)
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.closed {
+		return "", "", false
+	}
+	resolveLabel := func(shareID, fallback string) string {
+		if rec, ok := w.workflowShares[shareID]; ok {
+			if lbl := strings.TrimSpace(rec.Label); lbl != "" {
+				return lbl
+			}
+			if title := strings.TrimSpace(rec.Title); title != "" {
+				return title
+			}
+		}
+		return strings.TrimSpace(fallback)
+	}
+	if cleanTID != "" {
+		if tt, ok := w.shareTasks[cleanTID]; ok && tt.ShareID != "" {
+			return tt.ShareID, resolveLabel(tt.ShareID, ""), true
+		}
+	}
+	for _, rawOID := range outputIDs {
+		oid := strings.ToLower(strings.TrimSpace(rawOID))
+		if oid == "" {
+			continue
+		}
+		if owner, ok := w.shareOutputOwners[oid]; ok && owner.ShareID != "" {
+			return owner.ShareID, resolveLabel(owner.ShareID, owner.ShareLabel), true
+		}
+	}
+	if cleanTID != "" {
+		for _, owner := range w.shareOutputOwners {
+			if owner.ShareID != "" && strings.TrimSpace(owner.TaskID) == cleanTID {
+				return owner.ShareID, resolveLabel(owner.ShareID, owner.ShareLabel), true
+			}
+		}
+	}
+	return "", "", false
 }
 
 func (w *ColabOneWebConsole) hasWorkflowShares() bool {
@@ -513,6 +611,7 @@ func (w *ColabOneWebConsole) loadWorkflowShares() {
 			rec.TTLMode = WorkflowShareTTL24h
 		}
 		applyLegacyWorkflowShareMigration(&rec)
+		rec.BlockedIPs = normalizeBlockedIPsList(rec.BlockedIPs)
 		w.workflowShares[rec.ID] = rec
 	}
 	for outID, owner := range loaded.OutputOwners {
@@ -576,6 +675,9 @@ func (w *ColabOneWebConsole) persistWorkflowShares() error {
 		cp.WorkflowIDs = append([]string(nil), rec.WorkflowIDs...)
 		if len(rec.AllowedGPUs) > 0 {
 			cp.AllowedGPUs = append([]string(nil), rec.AllowedGPUs...)
+		}
+		if len(rec.BlockedIPs) > 0 {
+			cp.BlockedIPs = append([]ColabOneWorkflowShareBlockedIP(nil), rec.BlockedIPs...)
 		}
 		shares = append(shares, cp)
 	}
@@ -736,12 +838,29 @@ func (w *ColabOneWebConsole) loadPersistedWorkflowShareSessions() {
 		if !w.ensureShareSessionCapacityLocked(rec.ShareID, now) {
 			continue
 		}
+		sid := strings.TrimSpace(rec.SessionID)
+		if sid == "" {
+			sid = deriveFallbackShareSessionID(digest)
+		}
+		ua := sanitizeBoundedText(rec.UserAgent, maxWorkflowShareUserAgentRunes)
+		var lastActAt time.Time
+		if rec.LastActionAt > 0 {
+			lastActAt = time.Unix(rec.LastActionAt, 0)
+		}
 		w.shareSessions[digest] = colabOneWorkflowShareSession{
+			sessionID:         sid,
 			shareID:           rec.ShareID,
 			createdAt:         createdAt,
 			lastSeen:          lastSeen,
 			expiresAt:         expiresAt,
 			cookieRefreshedAt: lastSeen,
+			clientIP:          strings.TrimSpace(rec.ClientIP),
+			ipSource:          strings.TrimSpace(rec.IPSource),
+			country:           strings.ToUpper(strings.TrimSpace(rec.Country)),
+			userAgent:         ua,
+			deviceLabel:       parseUserAgentDeviceLabel(ua),
+			lastAction:        sanitizeBoundedText(rec.LastAction, maxWorkflowShareAuditSummaryRunes),
+			lastActionAt:      lastActAt,
 		}
 	}
 }
@@ -769,12 +888,23 @@ func (w *ColabOneWebConsole) persistWorkflowShareSessions() {
 		if !exists || shareRec.RevokedAt > 0 {
 			continue
 		}
+		lastActUnix := int64(0)
+		if !s.lastActionAt.IsZero() {
+			lastActUnix = s.lastActionAt.Unix()
+		}
 		entries = append(entries, colabOnePersistedShareSession{
-			DigestHex: hex.EncodeToString(digest[:]),
-			ShareID:   s.shareID,
-			CreatedAt: s.createdAt.Unix(),
-			LastSeen:  s.lastSeen.Unix(),
-			ExpiresAt: s.expiresAt.Unix(),
+			DigestHex:    hex.EncodeToString(digest[:]),
+			SessionID:    s.sessionID,
+			ShareID:      s.shareID,
+			CreatedAt:    s.createdAt.Unix(),
+			LastSeen:     s.lastSeen.Unix(),
+			ExpiresAt:    s.expiresAt.Unix(),
+			ClientIP:     s.clientIP,
+			IPSource:     s.ipSource,
+			Country:      s.country,
+			UserAgent:    s.userAgent,
+			LastAction:   s.lastAction,
+			LastActionAt: lastActUnix,
 		})
 	}
 	w.mu.RUnlock()
@@ -1096,6 +1226,19 @@ func (w *ColabOneWebConsole) buildWorkflowShareSummaryLocked(
 	}
 	ownsActiveGPU := w.shareHasGPULocked(rec.ID)
 
+	onlineSessions := 0
+	onlineIPSet := make(map[string]bool)
+	if rec.RevokedAt == 0 {
+		for _, s := range w.shareSessions {
+			if s.shareID == rec.ID && isShareSessionOnline(s, now) {
+				onlineSessions++
+				if ip := strings.TrimSpace(s.clientIP); ip != "" {
+					onlineIPSet[ip] = true
+				}
+			}
+		}
+	}
+
 	return ColabOneWorkflowShareSummary{
 		ID:                  rec.ID,
 		Label:               rec.Label,
@@ -1110,6 +1253,9 @@ func (w *ColabOneWebConsole) buildWorkflowShareSummaryLocked(
 		DeleteRequested:     rec.DeleteRequested,
 		ConsumedAt:          rec.ConsumedAt,
 		ActiveSessions:      sessionCounts[rec.ID],
+		OnlineSessions:      onlineSessions,
+		OnlineUniqueIPs:     len(onlineIPSet),
+		BlockedIPCount:      len(rec.BlockedIPs),
 		OutputCount:         outputCounts[rec.ID],
 		URL:                 shareURL,
 		LocalURL:            localURL,
@@ -1173,12 +1319,25 @@ func (w *ColabOneWebConsole) workflowSharesStateForRequest(r *http.Request) Cola
 	summaries := make([]ColabOneWorkflowShareSummary, 0, len(w.workflowShares))
 	activeCount := 0
 	totalActiveSessions := 0
+	totalOnlineSessions := 0
+	globalOnlineIPs := make(map[string]bool)
+	for _, s := range w.shareSessions {
+		if !isShareSessionOnline(s, now) {
+			continue
+		}
+		if rec, ok := w.workflowShares[s.shareID]; ok && rec.RevokedAt == 0 {
+			if ip := strings.TrimSpace(s.clientIP); ip != "" {
+				globalOnlineIPs[ip] = true
+			}
+		}
+	}
 	for _, rec := range w.workflowShares {
 		summary := w.buildWorkflowShareSummaryLocked(rec, now, sessionCounts, outputCounts, effectiveLANBase)
 		if summary.Status == "active" {
 			activeCount++
 		}
 		totalActiveSessions += summary.ActiveSessions
+		totalOnlineSessions += summary.OnlineSessions
 		summaries = append(summaries, summary)
 	}
 
@@ -1190,9 +1349,11 @@ func (w *ColabOneWebConsole) workflowSharesStateForRequest(r *http.Request) Cola
 	})
 
 	return ColabOneWorkflowShareListState{
-		Shares:              summaries,
-		ActiveCount:         activeCount,
-		TotalActiveSessions: totalActiveSessions,
+		Shares:               summaries,
+		ActiveCount:          activeCount,
+		TotalActiveSessions:  totalActiveSessions,
+		TotalOnlineSessions:  totalOnlineSessions,
+		TotalOnlineUniqueIPs: len(globalOnlineIPs),
 	}
 }
 
@@ -1371,6 +1532,13 @@ func (w *ColabOneWebConsole) createWorkflowShareForRequest(
 	w.workflowShareOpMu.Unlock()
 
 	w.logActivity(fmt.Sprintf("已创建工作流分享链接（%d 个工作流，有效期 %s）", len(wfIDs), ttlMode), "info")
+	w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+		Actor:    "admin",
+		Category: "governance",
+		Action:   "admin.create",
+		Outcome:  "ok",
+		Summary:  fmt.Sprintf("管理员创建工作流分享（%d 个工作流，有效期 %s）", len(wfIDs), ttlMode),
+	})
 	w.emitWorkflowSharesChange(w.WorkflowSharesState())
 	return summary, nil
 }
@@ -1426,6 +1594,13 @@ func (w *ColabOneWebConsole) revokeWorkflowShareForRequest(shareID string, r *ht
 	w.workflowShareOpMu.Unlock()
 
 	w.logActivity(fmt.Sprintf("已撤销工作流分享链接 %s 并注销关联访客会话", shareID), "info")
+	w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+		Actor:    "admin",
+		Category: "governance",
+		Action:   "admin.revoke",
+		Outcome:  "ok",
+		Summary:  "管理员撤销分享链接并注销所有访客会话",
+	})
 	desktopState := w.WorkflowSharesState()
 	w.emitWorkflowSharesChange(desktopState)
 	if r != nil {
@@ -1533,18 +1708,36 @@ func (w *ColabOneWebConsole) ensureShareSessionCapacityLocked(shareID string, no
 }
 
 func (w *ColabOneWebConsole) storeWorkflowShareSessionLocked(rawToken, shareID string, now time.Time) bool {
+	_, ok := w.storeWorkflowShareSessionForRequestLocked(rawToken, shareID, colabOneClientIPInfo{}, "", now)
+	return ok
+}
+
+func (w *ColabOneWebConsole) storeWorkflowShareSessionForRequestLocked(
+	rawToken, shareID string,
+	ipInfo colabOneClientIPInfo,
+	userAgent string,
+	now time.Time,
+) (string, bool) {
 	if !w.ensureShareSessionCapacityLocked(shareID, now) {
-		return false
+		return "", false
 	}
 	digest := sha256.Sum256([]byte(rawToken))
+	sid := generateShareSessionID(digest)
+	cleanUA := sanitizeBoundedText(userAgent, maxWorkflowShareUserAgentRunes)
 	w.shareSessions[digest] = colabOneWorkflowShareSession{
+		sessionID:         sid,
 		shareID:           shareID,
 		createdAt:         now,
 		lastSeen:          now,
 		expiresAt:         now.Add(SessionTTL),
 		cookieRefreshedAt: now,
+		clientIP:          strings.TrimSpace(ipInfo.IP),
+		ipSource:          strings.TrimSpace(ipInfo.Source),
+		country:           strings.TrimSpace(ipInfo.Country),
+		userAgent:         cleanUA,
+		deviceLabel:       parseUserAgentDeviceLabel(cleanUA),
 	}
-	return true
+	return sid, true
 }
 
 func (w *ColabOneWebConsole) pruneExpiredShareSessionsLocked(now time.Time) {
@@ -1587,24 +1780,35 @@ func evictOldestShareSessionForShareLocked(sessions map[[32]byte]colabOneWorkflo
 }
 
 func (w *ColabOneWebConsole) authenticateShareRequest(rw http.ResponseWriter, r *http.Request) (string, bool) {
-	shareID, _, ok := w.authenticateShareRequestWithDigest(rw, r)
+	shareID, _, _, _, ok := w.authenticateShareRequestDetailed(rw, r)
 	return shareID, ok
 }
 
 func (w *ColabOneWebConsole) authenticateShareRequestWithDigest(rw http.ResponseWriter, r *http.Request) (string, [32]byte, bool) {
+	shareID, _, digest, _, ok := w.authenticateShareRequestDetailed(rw, r)
+	return shareID, digest, ok
+}
+
+func (w *ColabOneWebConsole) authenticateShareRequestDetailed(
+	rw http.ResponseWriter,
+	r *http.Request,
+) (string, string, [32]byte, bool, bool) {
 	var zeroDigest [32]byte
 	c, err := r.Cookie(WorkflowShareCookieName)
 	if err != nil || c.Value == "" {
-		return "", zeroDigest, false
+		return "", "", zeroDigest, false, false
 	}
 	digest := sha256.Sum256([]byte(c.Value))
 	now := w.now()
+	ipInfo := w.resolveClientIPInfo(r)
+	cleanUA := sanitizeBoundedText(r.UserAgent(), maxWorkflowShareUserAgentRunes)
+	device := parseUserAgentDeviceLabel(cleanUA)
 
 	w.mu.Lock()
 	s, ok := w.shareSessions[digest]
 	if !ok {
 		w.mu.Unlock()
-		return "", zeroDigest, false
+		return "", "", zeroDigest, false, false
 	}
 	rec, exists := w.workflowShares[s.shareID]
 	if !now.Before(s.expiresAt) || !exists || rec.RevokedAt > 0 {
@@ -1612,23 +1816,66 @@ func (w *ColabOneWebConsole) authenticateShareRequestWithDigest(rw http.Response
 		w.mu.Unlock()
 		w.persistWorkflowShareSessions()
 		w.emitWorkflowSharesChange(w.WorkflowSharesState())
-		return "", zeroDigest, false
+		return "", "", zeroDigest, false, false
 	}
+	if s.sessionID == "" {
+		s.sessionID = deriveFallbackShareSessionID(digest)
+	}
+	if isShareIPBlockedLocked(rec, ipInfo.IP) {
+		blockedShareID := s.shareID
+		blockedSessionID := s.sessionID
+		delete(w.shareSessions, digest)
+		w.mu.Unlock()
+		w.persistWorkflowShareSessions()
+		w.appendThrottledBlockedIPAuditLog(
+			blockedShareID,
+			ipInfo,
+			device,
+			blockedSessionID,
+			"share.denied",
+			"已拉黑 IP 尝试访问被拒绝",
+			"当前 IP 在该分享的黑名单中，会话已自动失效",
+		)
+		w.emitWorkflowSharesChange(w.WorkflowSharesState())
+		return "", "", zeroDigest, true, false
+	}
+	wasOnline := isShareSessionOnline(s, now)
+	prevIP := s.clientIP
 	s.lastSeen = now
 	s.expiresAt = now.Add(SessionTTL)
+	if ipInfo.IP != "" && ipInfo.IP != "unknown" {
+		s.clientIP = ipInfo.IP
+		s.ipSource = ipInfo.Source
+		if ipInfo.Country != "" {
+			s.country = ipInfo.Country
+		} else if prevIP != ipInfo.IP {
+			s.country = ""
+		}
+	}
+	if cleanUA != "" {
+		s.userAgent = cleanUA
+		s.deviceLabel = device
+	}
 	needsRefresh := rw != nil && now.Sub(s.cookieRefreshedAt) >= sessionRenewalInterval
 	if needsRefresh {
 		s.cookieRefreshedAt = now
 	}
 	w.shareSessions[digest] = s
 	shareID := s.shareID
+	sessionID := s.sessionID
+	ipChanged := prevIP != "" && prevIP != s.clientIP
 	w.mu.Unlock()
 
 	if needsRefresh {
 		w.setWorkflowShareCookie(rw, r, c.Value, now)
 		w.persistWorkflowShareSessions()
+	} else if ipChanged {
+		w.persistWorkflowShareSessions()
 	}
-	return shareID, digest, true
+	if !wasOnline {
+		w.maybeEmitSharePresenceChange()
+	}
+	return shareID, sessionID, digest, false, true
 }
 
 func (w *ColabOneWebConsole) checkShareRateLimitLocked(ip string, now time.Time) int {
@@ -2264,7 +2511,51 @@ func (w *ColabOneWebConsole) reconcileShareOutputsMap(snap map[string]any, stamp
 				outMap["share_label"] = label
 				snapshotModified = true
 			}
+			if shareAsBool(outMap["replaces_source_output"]) {
+				srcID := strings.ToLower(strings.TrimSpace(shareAsString(outMap["refined_from_output_id"])))
+				if srcID != "" && srcID != outID {
+					if _, srcOwned := w.shareOutputOwners[srcID]; srcOwned && len(w.adminOutputShareIDsForOutputLocked(srcID, now)) == 0 {
+						delete(w.shareOutputOwners, srcID)
+						ownersChanged = true
+					}
+				}
+			}
 			continue
+		}
+		if srcID := strings.ToLower(strings.TrimSpace(shareAsString(outMap["refined_from_output_id"]))); srcID != "" && srcID != outID {
+			if srcOwner, srcOwned := w.shareOutputOwners[srcID]; srcOwned && srcOwner.ShareID != "" {
+				outCreated := shareAsFloat64(outMap["created_at"])
+				createdInt := int64(outCreated)
+				if createdInt <= 0 {
+					createdInt = srcOwner.CreatedAt
+				}
+				if createdInt <= 0 {
+					createdInt = nowUnix
+				}
+				label := resolveShareLabelLocked(srcOwner.ShareID, srcOwner.ShareLabel)
+				resolvedTID := strings.TrimSpace(shareAsString(outMap["task_id"]))
+				if resolvedTID == "" {
+					resolvedTID = srcOwner.TaskID
+				}
+				newOwner := colabOneShareOutputOwner{
+					ShareID:    srcOwner.ShareID,
+					ShareLabel: label,
+					CreatedAt:  createdInt,
+					TaskID:     resolvedTID,
+				}
+				populateShareOutputOwnerMeta(&newOwner, outMap)
+				w.shareOutputOwners[outID] = newOwner
+				if shareAsBool(outMap["replaces_source_output"]) && len(w.adminOutputShareIDsForOutputLocked(srcID, now)) == 0 {
+					delete(w.shareOutputOwners, srcID)
+				}
+				ownersChanged = true
+				if stampHostFields {
+					outMap["share_id"] = srcOwner.ShareID
+					outMap["share_label"] = label
+					snapshotModified = true
+				}
+				continue
+			}
 		}
 		if strings.EqualFold(strings.TrimSpace(shareAsString(outMap["storage"])), "drive") {
 			continue
@@ -2592,8 +2883,12 @@ func (w *ColabOneWebConsole) handleWorkflowShareEntry(rw http.ResponseWriter, r 
 
 	// Check active share cookie without mutating response headers first so switching shares
 	// or rendering the confirmation interstitial never emits duplicate Set-Cookie headers.
-	currentShareID, currentDigest, hasCurrentSession := w.authenticateShareRequestWithDigest(nil, r)
+	currentShareID, _, currentDigest, currentBlocked, hasCurrentSession := w.authenticateShareRequestDetailed(nil, r)
 	now := w.now()
+	if currentBlocked && rawKey == "" {
+		w.handleWorkflowShareErrorPage(rw, r, http.StatusForbidden, workflowShareErrBlocked)
+		return
+	}
 
 	// Case 1 & Case 2: Browser already holds a valid guest workflow share session.
 	if hasCurrentSession {
@@ -2611,9 +2906,11 @@ func (w *ColabOneWebConsole) handleWorkflowShareEntry(rw http.ResponseWriter, r 
 			// enforcing rate limiting so authenticated sessions cannot brute-force other share keys.
 			// Never silently overwrite the active session or consume a single-use key on GET:
 			// render an explicit same-origin POST confirmation interstitial instead (Login CSRF protection).
-			ip := w.clientIPForRateLimit(r)
+			ipInfo := w.resolveClientIPInfo(r)
+			ip := ipInfo.IP
 			var retryAfter int
 			var showConfirm bool
+			var targetBlocked bool
 			var currentTitle, targetTitle, targetShareID, targetNonceB64 string
 			var hmacKeyCopy []byte
 
@@ -2629,12 +2926,17 @@ func (w *ColabOneWebConsole) handleWorkflowShareEntry(rw http.ResponseWriter, r 
 				if ok && verifiedID != currentShareID {
 					curRec := w.workflowShares[currentShareID]
 					targetRec := w.workflowShares[verifiedID]
-					currentTitle = curRec.Title
-					targetTitle = targetRec.Title
-					targetShareID = verifiedID
-					targetNonceB64 = targetRec.NonceB64
-					hmacKeyCopy = append([]byte(nil), w.shareHMACKey...)
-					showConfirm = true
+					if isShareIPBlockedLocked(targetRec, ip) {
+						targetShareID = verifiedID
+						targetBlocked = true
+					} else {
+						currentTitle = curRec.Title
+						targetTitle = targetRec.Title
+						targetShareID = verifiedID
+						targetNonceB64 = targetRec.NonceB64
+						hmacKeyCopy = append([]byte(nil), w.shareHMACKey...)
+						showConfirm = true
+					}
 				} else if !ok {
 					w.recordShareKeyFailureLocked(ip, now)
 				}
@@ -2644,6 +2946,19 @@ func (w *ColabOneWebConsole) handleWorkflowShareEntry(rw http.ResponseWriter, r 
 			if retryAfter > 0 {
 				rw.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 				w.handleWorkflowShareErrorPage(rw, r, http.StatusTooManyRequests, workflowShareErrRateLimited)
+				return
+			}
+			if targetBlocked {
+				w.appendThrottledBlockedIPAuditLog(
+					targetShareID,
+					ipInfo,
+					parseUserAgentDeviceLabel(r.UserAgent()),
+					"",
+					"share.denied",
+					"已拉黑 IP 尝试切换进入分享被拒绝",
+					"当前 IP 在该分享的黑名单中",
+				)
+				w.handleWorkflowShareErrorPage(rw, r, http.StatusForbidden, workflowShareErrBlocked)
 				return
 			}
 
@@ -2659,7 +2974,11 @@ func (w *ColabOneWebConsole) handleWorkflowShareEntry(rw http.ResponseWriter, r 
 		}
 
 		// Case 2: Staying on current share; apply sliding cookie refresh if due, strip query/subpath, or serve SPA.
-		if _, stillValid := w.authenticateShareRequest(rw, r); !stillValid {
+		if _, _, _, blockedNow, stillValid := w.authenticateShareRequestDetailed(rw, r); !stillValid {
+			if blockedNow {
+				w.handleWorkflowShareErrorPage(rw, r, http.StatusForbidden, workflowShareErrBlocked)
+				return
+			}
 			w.handleWorkflowShareErrorPage(rw, r, http.StatusUnauthorized, workflowShareErrMissing)
 			return
 		}
@@ -2679,7 +2998,10 @@ func (w *ColabOneWebConsole) handleWorkflowShareEntry(rw http.ResponseWriter, r 
 	}
 
 	// Case 3: No valid session, attempting activation with ?k=...
-	ip := w.clientIPForRateLimit(r)
+	ipInfo := w.resolveClientIPInfo(r)
+	ip := ipInfo.IP
+	cleanUA := sanitizeBoundedText(r.UserAgent(), maxWorkflowShareUserAgentRunes)
+	device := parseUserAgentDeviceLabel(cleanUA)
 	token, tokenErr := generateBase64Token(32)
 
 	w.mu.Lock()
@@ -2698,11 +3020,37 @@ func (w *ColabOneWebConsole) handleWorkflowShareEntry(rw http.ResponseWriter, r 
 	if !ok {
 		w.recordShareKeyFailureLocked(ip, now)
 		w.mu.Unlock()
+		if targetShareID != "" {
+			w.appendThrottledBlockedIPAuditLog(
+				targetShareID,
+				ipInfo,
+				device,
+				"",
+				"share.denied",
+				"访客激活分享链接失败",
+				fmt.Sprintf("原因：%s", reason),
+			)
+		}
 		status := http.StatusUnauthorized
 		if reason == workflowShareErrExpired || reason == workflowShareErrUsed || reason == workflowShareErrRevoked {
 			status = http.StatusGone
 		}
 		w.handleWorkflowShareErrorPage(rw, r, status, reason)
+		return
+	}
+	rec := w.workflowShares[targetShareID]
+	if isShareIPBlockedLocked(rec, ip) {
+		w.mu.Unlock()
+		w.appendThrottledBlockedIPAuditLog(
+			targetShareID,
+			ipInfo,
+			device,
+			"",
+			"share.denied",
+			"已拉黑 IP 尝试激活分享链接被拒绝",
+			"当前 IP 在该分享的黑名单中",
+		)
+		w.handleWorkflowShareErrorPage(rw, r, http.StatusForbidden, workflowShareErrBlocked)
 		return
 	}
 	if tokenErr != nil {
@@ -2713,7 +3061,8 @@ func (w *ColabOneWebConsole) handleWorkflowShareEntry(rw http.ResponseWriter, r 
 
 	// Allocate session BEFORE consuming a single-use link so hitting the global session
 	// quota (429) never burns an unactivated single-use share.
-	if !w.storeWorkflowShareSessionLocked(token, targetShareID, now) {
+	sessionID, stored := w.storeWorkflowShareSessionForRequestLocked(token, targetShareID, ipInfo, cleanUA, now)
+	if !stored {
 		w.mu.Unlock()
 		w.handleWorkflowShareErrorPage(rw, r, http.StatusTooManyRequests, workflowShareErrSessionLimit)
 		return
@@ -2722,7 +3071,6 @@ func (w *ColabOneWebConsole) handleWorkflowShareEntry(rw http.ResponseWriter, r 
 	newDigest := sha256.Sum256([]byte(token))
 	consumed := false
 	consumedAt := now.Unix()
-	rec := w.workflowShares[targetShareID]
 	if rec.SingleUse {
 		rec.ConsumedAt = consumedAt
 		w.workflowShares[targetShareID] = rec
@@ -2746,6 +3094,18 @@ func (w *ColabOneWebConsole) handleWorkflowShareEntry(rw http.ResponseWriter, r 
 		}
 	}
 	w.persistWorkflowShareSessions()
+	w.appendWorkflowShareAuditLog(targetShareID, ColabOneWorkflowShareAuditEntry{
+		Actor:     "guest",
+		Category:  "access",
+		Action:    "share.enter",
+		Outcome:   "ok",
+		SessionID: sessionID,
+		ClientIP:  ipInfo.IP,
+		IPSource:  ipInfo.Source,
+		Country:   ipInfo.Country,
+		Device:    device,
+		Summary:   "访客激活链接进入工作流分享",
+	})
 	w.setWorkflowShareCookie(rw, r, token, now)
 	w.emitWorkflowSharesChange(w.WorkflowSharesState())
 
@@ -2766,8 +3126,12 @@ func (w *ColabOneWebConsole) handleWorkflowShareSwitch(rw http.ResponseWriter, r
 		return
 	}
 
-	currentShareID, currentDigest, hasSession := w.authenticateShareRequestWithDigest(nil, r)
+	currentShareID, _, currentDigest, currentBlocked, hasSession := w.authenticateShareRequestDetailed(nil, r)
 	if !hasSession {
+		if currentBlocked {
+			w.handleWorkflowShareErrorPage(rw, r, http.StatusForbidden, workflowShareErrBlocked)
+			return
+		}
 		w.handleWorkflowShareErrorPage(rw, r, http.StatusUnauthorized, workflowShareErrMissing)
 		return
 	}
@@ -2783,6 +3147,9 @@ func (w *ColabOneWebConsole) handleWorkflowShareSwitch(rw http.ResponseWriter, r
 		return
 	}
 
+	ipInfo := w.resolveClientIPInfo(r)
+	cleanUA := sanitizeBoundedText(r.UserAgent(), maxWorkflowShareUserAgentRunes)
+	device := parseUserAgentDeviceLabel(cleanUA)
 	newToken, tokenErr := generateBase64Token(32)
 	now := w.now()
 
@@ -2815,6 +3182,21 @@ func (w *ColabOneWebConsole) handleWorkflowShareSwitch(rw http.ResponseWriter, r
 		http.Redirect(rw, r, WorkflowShareRoutePath, http.StatusSeeOther)
 		return
 	}
+	rec := w.workflowShares[targetShareID]
+	if isShareIPBlockedLocked(rec, ipInfo.IP) {
+		w.mu.Unlock()
+		w.appendThrottledBlockedIPAuditLog(
+			targetShareID,
+			ipInfo,
+			device,
+			"",
+			"share.denied",
+			"已拉黑 IP 尝试切换进入分享被拒绝",
+			"当前 IP 在该分享的黑名单中",
+		)
+		w.handleWorkflowShareErrorPage(rw, r, http.StatusForbidden, workflowShareErrBlocked)
+		return
+	}
 	if tokenErr != nil {
 		w.mu.Unlock()
 		http.Error(rw, "Internal Server Error", http.StatusInternalServerError)
@@ -2822,7 +3204,8 @@ func (w *ColabOneWebConsole) handleWorkflowShareSwitch(rw http.ResponseWriter, r
 	}
 
 	delete(w.shareSessions, currentDigest)
-	if !w.storeWorkflowShareSessionLocked(newToken, targetShareID, now) {
+	newSessionID, stored := w.storeWorkflowShareSessionForRequestLocked(newToken, targetShareID, ipInfo, cleanUA, now)
+	if !stored {
 		w.shareSessions[currentDigest] = curSession
 		w.mu.Unlock()
 		w.handleWorkflowShareErrorPage(rw, r, http.StatusTooManyRequests, workflowShareErrSessionLimit)
@@ -2832,7 +3215,6 @@ func (w *ColabOneWebConsole) handleWorkflowShareSwitch(rw http.ResponseWriter, r
 	newDigest := sha256.Sum256([]byte(newToken))
 	consumed := false
 	consumedAt := now.Unix()
-	rec := w.workflowShares[targetShareID]
 	if rec.SingleUse {
 		rec.ConsumedAt = consumedAt
 		w.workflowShares[targetShareID] = rec
@@ -2859,6 +3241,18 @@ func (w *ColabOneWebConsole) handleWorkflowShareSwitch(rw http.ResponseWriter, r
 		}
 	}
 	w.persistWorkflowShareSessions()
+	w.appendWorkflowShareAuditLog(targetShareID, ColabOneWorkflowShareAuditEntry{
+		Actor:     "guest",
+		Category:  "access",
+		Action:    "share.switch",
+		Outcome:   "ok",
+		SessionID: newSessionID,
+		ClientIP:  ipInfo.IP,
+		IPSource:  ipInfo.Source,
+		Country:   ipInfo.Country,
+		Device:    device,
+		Summary:   "访客切换进入此工作流分享",
+	})
 	w.setWorkflowShareCookie(rw, r, newToken, now)
 	w.emitWorkflowSharesChange(w.WorkflowSharesState())
 
@@ -3215,6 +3609,11 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 		} else {
 			delete(cleanOut, "drive_exported")
 		}
+		if w.isOutputProtectedByAdminShare(outID, w.now()) {
+			cleanOut["protected_by_admin_share"] = true
+		} else {
+			delete(cleanOut, "protected_by_admin_share")
+		}
 		guestOutputs = append(guestOutputs, cleanOut)
 	}
 
@@ -3318,7 +3717,11 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 	writeSnapshotBytes(rw, r, rawBytes)
 }
 
-func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.Request, shareID string) {
+func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.Request, shareID string, sessionIDs ...string) {
+	sessionID := ""
+	if len(sessionIDs) > 0 {
+		sessionID = strings.TrimSpace(sessionIDs[0])
+	}
 	if w.opts.CallBridge == nil {
 		writeJSONError(rw, http.StatusServiceUnavailable, "控制器桥接未初始化")
 		return
@@ -3418,6 +3821,60 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		payload = map[string]any{}
 	}
 	stripShareInternalPayloadKeys(payload)
+
+	ipInfo := w.resolveClientIPInfo(r)
+	device := parseUserAgentDeviceLabel(r.UserAgent())
+	auditCat, auditAct, auditSummary, auditWfID, auditOutID, shouldAudit := describeGuestShareCommand(action, payload)
+	auditRW := &auditCaptureResponseWriter{ResponseWriter: rw}
+	rw = auditRW
+	if shouldAudit {
+		defer func() {
+			status := auditRW.status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			outcome := "ok"
+			detail := ""
+			if status >= 400 {
+				if status == http.StatusForbidden || status == http.StatusTooManyRequests || status == http.StatusConflict {
+					outcome = "blocked"
+				} else {
+					outcome = "error"
+				}
+				detail = extractAuditJSONError(auditRW.body)
+			}
+			taskID := extractAuditJSONTaskID(auditRW.body)
+			if taskID == "" {
+				taskID = strings.TrimSpace(shareAsString(payload["task_id"]))
+			}
+			if status < 400 && taskID != "" && (sessionID != "" || ipInfo.IP != "") {
+				w.mu.Lock()
+				if tt, ok := w.shareTasks[taskID]; ok && tt.ShareID == shareID {
+					tt.SessionID = sessionID
+					tt.ClientIP = ipInfo.IP
+					w.shareTasks[taskID] = tt
+				}
+				w.mu.Unlock()
+			}
+			w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+				Actor:      "guest",
+				Category:   auditCat,
+				Action:     auditAct,
+				Outcome:    outcome,
+				SessionID:  sessionID,
+				ClientIP:   ipInfo.IP,
+				IPSource:   ipInfo.Source,
+				Country:    ipInfo.Country,
+				Device:     device,
+				Summary:    auditSummary,
+				Detail:     detail,
+				WorkflowID: auditWfID,
+				TaskID:     taskID,
+				OutputID:   auditOutID,
+			})
+		}()
+	}
+
 	commandCtx, commandID, commandErr := w.beginShareCommandContext(r.Context(), shareID, action, payload)
 	if commandErr != nil {
 		writeJSONError(rw, http.StatusUnauthorized, commandErr.Error())
@@ -3431,7 +3888,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		switch action {
 		case "ai.providers.get", "fashion.models.list", "fashion.models.asset",
 			"comfyui.tts.preview.cache.lookup", "comfyui.tts.preview.cache.read",
-			"comfyui.output.asset":
+			"comfyui.output.asset", "workflow.presets.list":
 			// Read-only commands allowed while paused.
 		default:
 			writeJSONError(rw, http.StatusForbidden, "当前分享已被分享者临时暂停，暂不可执行该操作")
@@ -3546,6 +4003,26 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		delete(cleanPayload, "auto_release_after_sync")
 		delete(cleanPayload, "hf_token")
 		delete(cleanPayload, "skip_auto_release")
+		safeMeta := map[string]any{
+			"_share_id": shareID,
+		}
+		if shareLabel := strings.TrimSpace(rec.Label); shareLabel != "" {
+			safeMeta["_share_label"] = shareLabel
+		} else if shareTitle := strings.TrimSpace(rec.Title); shareTitle != "" {
+			safeMeta["_share_label"] = shareTitle
+		}
+		if rawMeta := shareAsMap(cleanPayload["_run_meta"]); rawMeta != nil {
+			if v := sanitizeBoundedText(shareAsString(rawMeta["fashion_model_id"]), 80); v != "" {
+				safeMeta["fashion_model_id"] = v
+			}
+			if v := sanitizeBoundedText(shareAsString(rawMeta["fashion_model_name"]), 100); v != "" {
+				safeMeta["fashion_model_name"] = v
+			}
+			if v := sanitizeBoundedText(shareAsString(rawMeta["workflow_name"]), 120); v != "" {
+				safeMeta["workflow_name"] = v
+			}
+		}
+		cleanPayload["_run_meta"] = safeMeta
 		if rawInputs, hasInputs := cleanPayload["inputs"]; hasInputs && rawInputs != nil {
 			inputsMap, ok := rawInputs.(map[string]any)
 			if !ok {
@@ -3953,9 +4430,13 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, http.StatusForbidden, "当前分享未开放删除作品权限")
 			return
 		}
-		outID := strings.TrimSpace(shareAsString(payload["id"]))
+		outID := strings.ToLower(strings.TrimSpace(shareAsString(payload["id"])))
 		if status, msg := w.requireShareLiveOutput(r.Context(), shareID, outID); status != 0 {
 			writeJSONError(rw, status, msg)
+			return
+		}
+		if w.isOutputProtectedByAdminShare(outID, w.now()) {
+			writeJSONError(rw, http.StatusForbidden, "该作品已被管理员对外分享，暂不可删除")
 			return
 		}
 		res, err := w.opts.CallBridge(r.Context(), "comfyui.output.delete", map[string]any{
@@ -4065,6 +4546,11 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		}
 		scoped := cloneShallowMap(payload)
 		scoped["_share_id"] = shareID
+		if shareLabel := strings.TrimSpace(rec.Label); shareLabel != "" {
+			scoped["_share_label"] = shareLabel
+		} else if shareTitle := strings.TrimSpace(rec.Title); shareTitle != "" {
+			scoped["_share_label"] = shareTitle
+		}
 		scoped["_forbid_loopback"] = forbidLoopback
 		res, err := w.opts.CallBridge(r.Context(), action, scoped)
 		if err != nil {
@@ -4081,6 +4567,11 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		}
 		scoped := cloneShallowMap(payload)
 		scoped["_share_id"] = shareID
+		if shareLabel := strings.TrimSpace(rec.Label); shareLabel != "" {
+			scoped["_share_label"] = shareLabel
+		} else if shareTitle := strings.TrimSpace(rec.Title); shareTitle != "" {
+			scoped["_share_label"] = shareTitle
+		}
 		scoped["_forbid_loopback"] = forbidLoopback
 		res, err := w.opts.CallBridge(r.Context(), "ai.prompts.generate", scoped)
 		if err != nil {
@@ -4107,6 +4598,11 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		}
 		scoped := cloneShallowMap(payload)
 		scoped["_share_id"] = shareID
+		if shareLabel := strings.TrimSpace(rec.Label); shareLabel != "" {
+			scoped["_share_label"] = shareLabel
+		} else if shareTitle := strings.TrimSpace(rec.Title); shareTitle != "" {
+			scoped["_share_label"] = shareTitle
+		}
 		scoped["_forbid_loopback"] = forbidLoopback
 		res, err := w.opts.CallBridge(r.Context(), action, scoped)
 		if err != nil {
@@ -4181,6 +4677,11 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		}
 		scoped := cloneShallowMap(payload)
 		scoped["_share_id"] = shareID
+		if shareLabel := strings.TrimSpace(rec.Label); shareLabel != "" {
+			scoped["_share_label"] = shareLabel
+		} else if shareTitle := strings.TrimSpace(rec.Title); shareTitle != "" {
+			scoped["_share_label"] = shareTitle
+		}
 		scoped["_forbid_loopback"] = forbidLoopback
 		scoped["_share_task_id"] = taskID
 		if !isAPI {
@@ -4219,7 +4720,32 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		}
 		scoped := cloneShallowMap(payload)
 		scoped["_share_id"] = shareID
+		if shareLabel := strings.TrimSpace(rec.Label); shareLabel != "" {
+			scoped["_share_label"] = shareLabel
+		} else if shareTitle := strings.TrimSpace(rec.Title); shareTitle != "" {
+			scoped["_share_label"] = shareTitle
+		}
 		scoped["_forbid_loopback"] = forbidLoopback
+		if v := sanitizeBoundedText(shareAsString(scoped["fashion_model_id"]), 80); v != "" {
+			scoped["fashion_model_id"] = v
+		} else {
+			delete(scoped, "fashion_model_id")
+		}
+		if v := sanitizeBoundedText(shareAsString(scoped["fashion_model_name"]), 100); v != "" {
+			scoped["fashion_model_name"] = v
+		} else {
+			delete(scoped, "fashion_model_name")
+		}
+		if rawPose, ok := scoped["pose_shots_json"].(string); ok {
+			trimmedPose := strings.TrimSpace(rawPose)
+			if trimmedPose == "" || len(trimmedPose) > 160000 {
+				delete(scoped, "pose_shots_json")
+			} else {
+				scoped["pose_shots_json"] = trimmedPose
+			}
+		} else {
+			delete(scoped, "pose_shots_json")
+		}
 		res, err := w.opts.CallBridge(r.Context(), "fashion.tryon.run_api", scoped)
 		if err != nil {
 			writeBridgeErr(err)
@@ -4657,6 +5183,49 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		writeJSON(rw, http.StatusOK, out)
 		return
 
+	case "workflow.presets.list", "workflow.presets.save", "workflow.presets.delete":
+		if action == "workflow.presets.save" {
+			wfID := strings.TrimSpace(shareAsString(payload["workflow_id"]))
+			if wfID == "" || !allowedSet[wfID] {
+				writeJSONError(rw, http.StatusForbidden, "当前分享未授权保存该工作流的配置模板")
+				return
+			}
+		} else if action == "workflow.presets.list" {
+			if wfID := strings.TrimSpace(shareAsString(payload["workflow_id"])); wfID != "" && !allowedSet[wfID] {
+				writeJSONError(rw, http.StatusForbidden, "当前分享未授权访问该工作流的配置模板")
+				return
+			}
+		}
+		scoped := cloneShallowMap(payload)
+		scoped["_share_id"] = shareID
+		res, err := w.opts.CallBridge(r.Context(), action, scoped)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		if action == "workflow.presets.list" || action == "workflow.presets.save" || action == "workflow.presets.delete" {
+			var parsed map[string]any
+			if json.Unmarshal([]byte(res), &parsed) == nil && parsed != nil {
+				if rawPresets, has := parsed["presets"]; has {
+					filtered := make([]any, 0)
+					for _, rawItem := range shareAsSlice(rawPresets) {
+						pm := shareAsMap(rawItem)
+						if pm == nil {
+							continue
+						}
+						if wfID := strings.TrimSpace(shareAsString(pm["workflow_id"])); allowedSet[wfID] {
+							filtered = append(filtered, pm)
+						}
+					}
+					parsed["presets"] = filtered
+					writeJSON(rw, http.StatusOK, parsed)
+					return
+				}
+			}
+		}
+		writeRawJSON(res)
+		return
+
 	default:
 		writeJSONError(rw, http.StatusForbidden, "该操作在工作流分享模式下不可用")
 		return
@@ -4685,24 +5254,66 @@ func (w *ColabOneWebConsole) handleShareOutputMedia(rw http.ResponseWriter, r *h
 }
 
 func (w *ColabOneWebConsole) handleShareOutputDownload(rw http.ResponseWriter, r *http.Request, shareID, id string) {
+	w.handleShareOutputDownloadWithSession(rw, r, shareID, "", id)
+}
+
+func (w *ColabOneWebConsole) handleShareOutputDownloadWithSession(rw http.ResponseWriter, r *http.Request, shareID, sessionID, id string) {
+	ipInfo := w.resolveClientIPInfo(r)
+	device := parseUserAgentDeviceLabel(r.UserAgent())
 	if !isSameOriginDownloadRequest(r) {
 		writeHeadAwareJSONError(rw, r, http.StatusForbidden, "跨源请求已被拒绝")
 		return
 	}
 	w.mu.RLock()
 	rec, exists := w.workflowShares[shareID]
+	owner := w.shareOutputOwners[strings.ToLower(strings.TrimSpace(id))]
 	w.mu.RUnlock()
 	if !exists || rec.RevokedAt > 0 {
 		writeHeadAwareJSONError(rw, r, http.StatusUnauthorized, "分享会话已失效")
 		return
 	}
 	if !rec.AllowDownloadOutput {
+		if r.Method != http.MethodHead {
+			w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+				Actor:     "guest",
+				Category:  "output",
+				Action:    "output.download",
+				Outcome:   "blocked",
+				SessionID: sessionID,
+				ClientIP:  ipInfo.IP,
+				IPSource:  ipInfo.Source,
+				Country:   ipInfo.Country,
+				Device:    device,
+				Summary:   fmt.Sprintf("尝试下载作品 %s 被拒绝", shortShareObjectID(id)),
+				Detail:    "当前分享未开放作品下载权限",
+				OutputID:  id,
+			})
+		}
 		writeHeadAwareJSONError(rw, r, http.StatusForbidden, "当前分享未开放作品下载权限")
 		return
 	}
 	if status, msg := w.requireShareLiveOutput(r.Context(), shareID, id); status != 0 {
 		writeHeadAwareJSONError(rw, r, status, msg)
 		return
+	}
+	if r.Method != http.MethodHead {
+		label := strings.TrimSpace(owner.Filename)
+		if label == "" {
+			label = shortShareObjectID(id)
+		}
+		w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+			Actor:     "guest",
+			Category:  "output",
+			Action:    "output.download",
+			Outcome:   "ok",
+			SessionID: sessionID,
+			ClientIP:  ipInfo.IP,
+			IPSource:  ipInfo.Source,
+			Country:   ipInfo.Country,
+			Device:    device,
+			Summary:   fmt.Sprintf("下载作品：%s", label),
+			OutputID:  id,
+		})
 	}
 	w.handleOutputDownloadWithOptions(rw, r, id, true)
 }

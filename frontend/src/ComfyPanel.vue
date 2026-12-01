@@ -52,6 +52,7 @@ import {
   inferColabOneFashionPoseView,
   type ColabOneFashionPoseShot,
 } from "./colabOneFashionPoseCatalog";
+import ColabOneOutputConfigModal from "./ColabOneOutputConfigModal.vue";
 import ColabOneOutputGalleryModal, {
   type ColabOneGalleryModalItem,
 } from "./ColabOneOutputGalleryModal.vue";
@@ -80,6 +81,7 @@ import {
   PhAppWindow,
   PhArrowSquareOut,
   PhArrowsClockwise,
+  PhBookmarkSimple,
   PhBroadcast,
   PhBroom,
   PhBrowsers,
@@ -96,6 +98,7 @@ import {
   PhCloudCheck,
   PhCoins,
   PhDownloadSimple,
+  PhExport,
   PhFileArchive,
   PhFileCode,
   PhGraph,
@@ -106,6 +109,7 @@ import {
   PhInfo,
   PhKey,
   PhLink,
+  PhLock,
   PhMagnifyingGlassPlus,
   PhPlay,
   PhPlus,
@@ -129,13 +133,16 @@ import {
 } from "@phosphor-icons/vue";
 import {
   colabOneCommand,
+  colabOneDeleteWorkflowPreset,
   colabOneExportWorkflowOutput,
   colabOneExportWorkflowOutputsZip,
+  colabOneListWorkflowPresets,
   colabOneOpenComfyCanvas,
   colabOneOpenOutputShare,
   colabOneOpenURL,
   colabOneOutputPreviewURL,
   colabOneRuntimeCapabilities,
+  colabOneSaveWorkflowPreset,
   colabOneWriteClipboard,
   createColabOneDefaultOutputShareListState,
   createColabOneDefaultWebConsoleState,
@@ -145,6 +152,27 @@ import {
   type ColabOneOutputShareSummary,
   type ColabOneWebConsoleState,
 } from "./api";
+import {
+  buildColabOneOutputTitleInfo,
+  buildColabOneProvenanceBadges,
+  buildPortableWorkflowConfig,
+  formatColabOneShortEngineName,
+  formatColabOneShortGPUName,
+  formatColabOneShortHandRefiner,
+  getColabOneOutputsReadStorageKey,
+  initializeColabOneOutputsReadBaseline,
+  isColabOneOutputGroupUnread,
+  isColabOneOutputUnread,
+  loadColabOneOutputsReadState,
+  markAllColabOneOutputsRead,
+  markColabOneOutputsRead,
+  markColabOneOutputsUnread,
+  parseImportedWorkflowConfig,
+  resolveColabOneOutputRunConfig,
+  saveColabOneOutputsReadState,
+  triggerColabOneJsonDownload,
+  type ColabOneOutputsReadState,
+} from "./colabOneOutputProvenance";
 import { formatColabOneCULimitValue, formatIdlePolicyLabel } from "./billing";
 import {
   computeColabOneGroupCU,
@@ -258,9 +286,11 @@ import {
 import type {
   ColabOneComfyTtsPreviewRequest,
   ColabOneFashionModelRecord,
+  ColabOneOutputRunConfig,
   ColabOneSnapshot,
   ColabOneTtsPreviewResult,
   ColabOneVoicePreviewMeta,
+  ColabOneWorkflowPreset,
   ComfyTtsEngineSpec,
   WorkflowField,
   WorkflowOutput,
@@ -278,6 +308,7 @@ const props = defineProps<{
   shareLocalApiDriveExportReady?: boolean;
   canShareWorkflows?: boolean;
   activeShareCount?: number;
+  onlineShareCount?: number;
   webConsoleState?: ColabOneWebConsoleState;
   outputSharesState?: ColabOneOutputShareListState;
   canEnableWebConsole?: boolean;
@@ -2343,7 +2374,11 @@ const fashionGarmentDropzoneId = computed(() => {
 function persistFashionPhotoList(
   group: ColabOneFashionPhotoGroupKind,
   entries: Array<{ key: string; role: string }>,
+  opts?: { preserveModelRef?: boolean },
 ) {
+  if (group === "model" && !opts?.preserveModelRef) {
+    appliedFashionModelRef.value = null;
+  }
   const rolesFieldKey = getColabOneFashionRolesFieldKey(group);
   const roles: Record<string, string> = {};
   const order: string[] = [];
@@ -2687,7 +2722,7 @@ function handleFashionPromotePhoto(
   if (idx <= 0) return;
   const [moved] = currentList.splice(idx, 1);
   currentList.unshift(moved);
-  persistFashionPhotoList(group, currentList);
+  persistFashionPhotoList(group, currentList, { preserveModelRef: true });
 }
 
 function handleFashionChangeRole(
@@ -2710,7 +2745,7 @@ function handleFashionChangeRole(
   const target = currentList.find((item) => item.key === slotKey);
   if (!target || target.role === role) return;
   target.role = role;
-  persistFashionPhotoList(group, currentList);
+  persistFashionPhotoList(group, currentList, { preserveModelRef: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -2996,7 +3031,15 @@ async function handleApplyGeneratedModelViews(
         if (oldField) clearMediaField(oldField);
       }
     }
-    persistFashionPhotoList("model", nextEntries);
+    persistFashionPhotoList("model", nextEntries, { preserveModelRef: true });
+    if (meta?.modelId || meta?.modelName) {
+      appliedFashionModelRef.value = {
+        id: String(meta.modelId || "").trim(),
+        name: String(meta.modelName || "").trim(),
+      };
+    } else {
+      appliedFashionModelRef.value = null;
+    }
     if (meta !== undefined) {
       const appliedAudience = String(meta.audience || "").trim();
       const audienceField = wf.fields.find(
@@ -3294,6 +3337,16 @@ async function runFashionTryOnExternalAPI() {
       styling_match: stylingMatch,
       color_fidelity: colorFidelity,
       style_note: styleNote,
+      ...(appliedFashionModelRef.value?.id
+        ? { fashion_model_id: appliedFashionModelRef.value.id }
+        : {}),
+      ...(appliedFashionModelRef.value?.name
+        ? { fashion_model_name: appliedFashionModelRef.value.name }
+        : {}),
+      ...(typeof values[COLABONE_FASHION_POSE_SHOTS_KEY] === "string" &&
+      String(values[COLABONE_FASHION_POSE_SHOTS_KEY]).trim()
+        ? { pose_shots_json: String(values[COLABONE_FASHION_POSE_SHOTS_KEY]) }
+        : {}),
     });
     if (!disposed) emit("sync");
     if (!isCurrent()) return;
@@ -6712,6 +6765,7 @@ function resetWorkflowEditorState(
   uploadingFields.value = {};
   uploadingNames.value = {};
   clearAllReservedFashionSlots();
+  appliedFashionModelRef.value = null;
   activeDraftWorkflow = wf;
   draftWorkflowId = wf?.id || "";
   fieldValues.value = wf
@@ -7381,6 +7435,7 @@ function resetFields() {
   uploadingFields.value = {};
   uploadingNames.value = {};
   clearAllReservedFashionSlots();
+  appliedFashionModelRef.value = null;
   fieldValues.value = defaultFieldValues(wf.fields, colabOneLocaleCode.value);
   pendingUploads.value = {};
   uploadedInputIds.value = {};
@@ -8486,6 +8541,15 @@ async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
       workflow_id: wf.id,
       overrides,
       inputs,
+      _run_meta: {
+        workflow_name: wf.name,
+        ...(isFashionTryOnWorkflow.value && appliedFashionModelRef.value?.id
+          ? { fashion_model_id: appliedFashionModelRef.value.id }
+          : {}),
+        ...(isFashionTryOnWorkflow.value && appliedFashionModelRef.value?.name
+          ? { fashion_model_name: appliedFashionModelRef.value.name }
+          : {}),
+      },
       ...((!isShareMode.value || shareCanAutoRelease.value) &&
       workflowAutoReleaseEnabled.value
         ? { auto_release_after_sync: true }
@@ -8972,6 +9036,7 @@ function clearInlineAutoplay(id?: string) {
 }
 
 function requestInlinePreview(item: WorkflowOutput) {
+  markOutputItemsRead([item.id]);
   if (
     !galleryModalOpen.value &&
     (item.kind === "video" || item.kind === "audio")
@@ -8990,6 +9055,7 @@ function openOutputGallery(
   initialMode: "stage" | "grid" = "stage",
 ) {
   if (!group.items.length) return;
+  markOutputGroupRead(group);
   clearInlineAutoplay();
   pauseOutputsDrawerMedia();
   const targetId = initialItemId || group.items[0]!.id;
@@ -9204,6 +9270,18 @@ function clearOutputGroupSelection() {
 
 function openOutputShareForGroups(groupIds: string[]) {
   if (isShareMode.value) return;
+  const idSet = new Set(groupIds);
+  const itemIdsToMark: string[] = [];
+  for (const grp of groupedOutputs.value) {
+    if (idSet.has(grp.id)) {
+      for (const it of grp.items) {
+        itemIdsToMark.push(it.id);
+      }
+    }
+  }
+  if (itemIdsToMark.length > 0) {
+    markOutputItemsRead(itemIdsToMark);
+  }
   emit("clearOutputShareCreated");
   emit("refreshOutputShares");
   outputShareModalInitialTab.value = "create";
@@ -9231,6 +9309,832 @@ function openMultiSelectShare() {
 function closeOutputShareModal() {
   outputShareModalOpen.value = false;
   emit("clearOutputShareCreated");
+}
+
+// ---------------------------------------------------------------------------
+// Outputs Drawer Read / Unread Indicators (Per-Host / Per-Share Isolated)
+// ---------------------------------------------------------------------------
+const outputsReadStorageKey = computed(() =>
+  getColabOneOutputsReadStorageKey(
+    isShareMode.value ? colabOneWorkflowShareId.value : "",
+  ),
+);
+
+const outputsReadState = ref<ColabOneOutputsReadState>(
+  loadColabOneOutputsReadState(outputsReadStorageKey.value),
+);
+
+watch(outputsReadStorageKey, (nextKey) => {
+  outputsReadState.value = loadColabOneOutputsReadState(nextKey);
+});
+
+watch(
+  [() => props.loading, outputs, outputsReadStorageKey],
+  ([loading, list, key]) => {
+    if (loading) return;
+    if (!outputsReadState.value.initialized) {
+      const next = initializeColabOneOutputsReadBaseline(
+        outputsReadState.value,
+        list,
+      );
+      outputsReadState.value = next;
+      saveColabOneOutputsReadState(key, next);
+    }
+  },
+  { immediate: true },
+);
+
+function updateOutputsReadState(next: ColabOneOutputsReadState) {
+  outputsReadState.value = next;
+  saveColabOneOutputsReadState(outputsReadStorageKey.value, next);
+}
+
+function onOutputsReadStorageEvent(evt: StorageEvent) {
+  if (evt.key && evt.key !== outputsReadStorageKey.value) return;
+  outputsReadState.value = loadColabOneOutputsReadState(
+    outputsReadStorageKey.value,
+  );
+}
+
+function isOutputGroupUnread(group: ColabOneOutputGroup): boolean {
+  return isColabOneOutputGroupUnread(group.items, outputsReadState.value);
+}
+
+function isOutputItemUnread(item: WorkflowOutput): boolean {
+  return isColabOneOutputUnread(item, outputsReadState.value);
+}
+
+const unreadOutputGroupCount = computed(() => {
+  let count = 0;
+  for (const grp of groupedOutputs.value) {
+    if (isOutputGroupUnread(grp)) {
+      count += 1;
+    }
+  }
+  return count;
+});
+
+function markOutputItemsRead(ids: readonly string[]) {
+  if (!ids.length) return;
+  updateOutputsReadState(markColabOneOutputsRead(outputsReadState.value, ids));
+}
+
+function markOutputGroupRead(group: ColabOneOutputGroup | null | undefined) {
+  if (!group?.items.length) return;
+  markOutputItemsRead(group.items.map((it) => it.id));
+}
+
+function toggleOutputGroupRead(group: ColabOneOutputGroup) {
+  if (!group.items.length) return;
+  if (isOutputGroupUnread(group)) {
+    markOutputGroupRead(group);
+    return;
+  }
+  const primary = group.items.filter((it) => !it.is_inspect);
+  const targets = primary.length > 0 ? primary : group.items;
+  updateOutputsReadState(
+    markColabOneOutputsUnread(
+      outputsReadState.value,
+      targets.map((it) => it.id),
+    ),
+  );
+}
+
+function toggleOutputItemRead(item: WorkflowOutput) {
+  if (!item?.id) return;
+  if (isOutputItemUnread(item)) {
+    markOutputItemsRead([item.id]);
+  } else {
+    updateOutputsReadState(
+      markColabOneOutputsUnread(outputsReadState.value, [item.id]),
+    );
+  }
+}
+
+function handleMarkAllOutputsRead() {
+  updateOutputsReadState(
+    markAllColabOneOutputsRead(outputsReadState.value, outputs.value),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Output Provenance Badges, Smart Titles, Config Export/Import & Presets
+// ---------------------------------------------------------------------------
+const appliedFashionModelRef = ref<{ id: string; name: string } | null>(null);
+const expandedOutputProvenanceIds = ref<Record<string, boolean>>({});
+const workflowPresets = ref<ColabOneWorkflowPreset[]>([]);
+const workflowPresetsLoading = ref(false);
+const workflowPresetsSaving = ref(false);
+const workflowPresetsDeletingId = ref("");
+const presetsPopoverOpen = ref(false);
+const savePresetModalOpen = ref(false);
+const savePresetName = ref("");
+const savePresetNote = ref("");
+const savePresetPendingConfig = ref<ColabOneOutputRunConfig | null>(null);
+const configImportInputRef = ref<HTMLInputElement | null>(null);
+
+interface ColabOneOutputConfigDetailTarget {
+  itemId: string;
+  fallbackItem: WorkflowOutput;
+  groupId: string;
+  titleHint: string;
+  totalSize: number;
+  totalElapsed: number;
+  cuBadge: string;
+  itemCount: number;
+}
+const outputConfigDetailOpen = ref(false);
+const outputConfigDetailTarget = ref<ColabOneOutputConfigDetailTarget | null>(
+  null,
+);
+const outputConfigDetailLiveItem = computed<WorkflowOutput | null>(() => {
+  const target = outputConfigDetailTarget.value;
+  if (!target) return null;
+  if (target.groupId) {
+    const liveGroup = groupedOutputs.value.find((g) => g.id === target.groupId);
+    if (liveGroup?.items?.[0]) return liveGroup.items[0];
+  }
+  const liveItem = outputs.value.find((o) => o.id === target.itemId);
+  return liveItem || target.fallbackItem;
+});
+const outputConfigDetailWorkflow = computed<WorkflowTemplate | null>(() => {
+  const item = outputConfigDetailLiveItem.value;
+  if (!item) return null;
+  const rc = resolveColabOneOutputRunConfig(item);
+  const wfId = String(rc?.workflow_id || item.workflow_id || "").trim();
+  if (!wfId) return null;
+  return (props.state.workflows || []).find((w) => w.id === wfId) || null;
+});
+
+function openOutputConfigDetailForGroup(group: ColabOneOutputGroup | null) {
+  const primary = group?.items?.[0];
+  if (!group || !primary) return;
+  markOutputGroupRead(group);
+  outputConfigDetailTarget.value = {
+    itemId: primary.id,
+    fallbackItem: primary,
+    groupId: group.id,
+    titleHint: getOutputGroupTitleInfo(group).compactTitle,
+    totalSize: group.totalSize,
+    totalElapsed: group.totalElapsed,
+    cuBadge: !isShareMode.value ? formatGroupCUBadge(group) : "",
+    itemCount: group.items.length,
+  };
+  outputConfigDetailOpen.value = true;
+}
+
+function openOutputConfigDetailForItem(item: WorkflowOutput | null | undefined) {
+  if (!item) return;
+  markOutputItemsRead([item.id]);
+  outputConfigDetailTarget.value = {
+    itemId: item.id,
+    fallbackItem: item,
+    groupId: "",
+    titleHint: getOutputItemTitleInfo(item).compactTitle,
+    totalSize: item.size || 0,
+    totalElapsed: item.elapsed || 0,
+    cuBadge: !isShareMode.value ? formatOutputCUBadge(item) : "",
+    itemCount: 1,
+  };
+  outputConfigDetailOpen.value = true;
+}
+
+function closeOutputConfigDetail() {
+  outputConfigDetailOpen.value = false;
+}
+
+const currentWorkflowPresets = computed<ColabOneWorkflowPreset[]>(() => {
+  const wf = selectedWorkflow.value;
+  if (!wf) return [];
+  if (activeDigitalHumanGroup.value) {
+    const groupIds = new Set(
+      activeDigitalHumanGroup.value.workflows.map((w) => w.id),
+    );
+    return workflowPresets.value.filter((p) => groupIds.has(p.workflow_id));
+  }
+  return workflowPresets.value.filter((p) => p.workflow_id === wf.id);
+});
+
+function isOutputProvenanceExpanded(key: string): boolean {
+  return Boolean(expandedOutputProvenanceIds.value[key]);
+}
+
+function toggleOutputProvenance(key: string) {
+  expandedOutputProvenanceIds.value = {
+    ...expandedOutputProvenanceIds.value,
+    [key]: !expandedOutputProvenanceIds.value[key],
+  };
+}
+
+function isGroupProtectedByAdminShare(group: ColabOneOutputGroup): boolean {
+  return (
+    isShareMode.value &&
+    group.items.some((it) => Boolean(it.protected_by_admin_share))
+  );
+}
+
+function getOutputGroupTitleInfo(group: ColabOneOutputGroup) {
+  const primary = group.items[0];
+  return buildColabOneOutputTitleInfo(
+    primary,
+    group.workflowName ? tb(group.workflowName) : t("comfy.defaultWorkflowName"),
+  );
+}
+
+function getOutputItemTitleInfo(item: WorkflowOutput) {
+  return buildColabOneOutputTitleInfo(
+    item,
+    item.workflow_name
+      ? tb(normalizeColabOneWorkflowDisplayName(item.workflow_name))
+      : t("comfy.defaultWorkflowName"),
+  );
+}
+
+function getOutputProvenanceBadges(
+  item: WorkflowOutput | null | undefined,
+  overrideElapsed?: number,
+) {
+  if (!item) return [];
+  return buildColabOneProvenanceBadges(
+    overrideElapsed && overrideElapsed > 0
+      ? { ...item, elapsed: overrideElapsed }
+      : item,
+    {
+      engine: t("outputProvenance.labelEngine"),
+      gpu: t("outputProvenance.labelGpu"),
+      model: t("outputProvenance.labelModel"),
+      aiModel: t("outputProvenance.labelAiModel"),
+      handRefiner: t("outputProvenance.labelHandRefiner"),
+      elapsed: t("outputProvenance.labelElapsed"),
+      aspect: t("outputProvenance.labelAspect"),
+      scene: t("outputProvenance.labelScene"),
+      steps: t("outputProvenance.labelSteps"),
+      seed: t("outputProvenance.labelSeed"),
+      tts: t("outputProvenance.labelTts"),
+      vsr: t("outputProvenance.labelVsr"),
+    },
+    formatOutputElapsed,
+  );
+}
+
+function getOutputProvenanceSummaryHint(
+  item: WorkflowOutput | null | undefined,
+): string {
+  if (!item) return "";
+  const rc = resolveColabOneOutputRunConfig(item);
+  const parts: string[] = [];
+  const eng = formatColabOneShortEngineName(rc?.engine, rc?.engine_label);
+  if (eng) parts.push(eng);
+  const gpu = formatColabOneShortGPUName(
+    rc?.gpu_name || item.gpu_name || item.provider_name,
+  );
+  if (gpu && gpu.toLowerCase() !== eng.toLowerCase()) parts.push(gpu);
+  return parts.join(" · ");
+}
+
+function hasOutputReusableConfig(
+  item: WorkflowOutput | null | undefined,
+): boolean {
+  return Boolean(resolveColabOneOutputRunConfig(item));
+}
+
+async function refreshWorkflowPresets() {
+  if (workflowPresetsLoading.value) return;
+  workflowPresetsLoading.value = true;
+  try {
+    workflowPresets.value = await colabOneListWorkflowPresets();
+  } catch {
+    // Non-fatal: presets list stays at previous state.
+  } finally {
+    workflowPresetsLoading.value = false;
+  }
+}
+
+watch(
+  () => [paramDrawerOpen.value, selectedWorkflowId.value],
+  ([open]) => {
+    if (open) {
+      void refreshWorkflowPresets();
+    }
+  },
+);
+
+function buildCurrentFormRunConfig(): ColabOneOutputRunConfig | null {
+  const wf = selectedWorkflow.value;
+  if (!wf) return null;
+  const rawParams: Record<string, unknown> = {};
+  for (const field of wf.fields) {
+    if (field.field_type === "image" || field.field_type === "audio") continue;
+    if (
+      field.key === "pipeline.photo_meta" ||
+      field.key === "pipeline.model_photo_roles" ||
+      field.key === "pipeline.garment_photo_roles" ||
+      field.key.startsWith("pipeline.pose_ref_") ||
+      field.key.startsWith("pipeline.pose_3d_")
+    ) {
+      continue;
+    }
+    const val = fieldValues.value[field.key];
+    if (val !== undefined && val !== "") {
+      rawParams[field.key] = val;
+    }
+  }
+  const vals = fieldValues.value;
+  const cfg: ColabOneOutputRunConfig = {
+    schema_version: 1,
+    workflow_id: wf.id,
+    workflow_name: wf.name,
+    params: rawParams,
+  };
+  if (wf.id === "fashion-tryon-h3") {
+    const eng = String(vals["pipeline.tryon_engine"] || "minimax_h3").trim();
+    cfg.engine = eng;
+    cfg.engine_label = formatColabOneShortEngineName(eng, eng);
+    const guard = String(vals["pipeline.hand_proportion_guard"] || "auto").trim();
+    cfg.hand_guard = guard;
+    const refiner =
+      guard === "off"
+        ? "off"
+        : String(vals["pipeline.hand_refiner_engine"] || "colab_flux_fill").trim();
+    cfg.hand_refiner = refiner;
+    const refinerLabel = formatColabOneShortHandRefiner(refiner, "", guard);
+    if (refinerLabel) {
+      cfg.hand_refiner_label = refinerLabel;
+    }
+    if (vals["pipeline.scene_preset"]) {
+      cfg.scene_preset = String(vals["pipeline.scene_preset"]).trim();
+    }
+    if (vals["pipeline.aspect_preset"]) {
+      cfg.aspect_preset = String(vals["pipeline.aspect_preset"]).trim();
+    }
+    if (vals["pipeline.precision_mode"] || vals["pipeline.precision"]) {
+      cfg.quality_tier = String(
+        vals["pipeline.precision_mode"] || vals["pipeline.precision"],
+      ).trim();
+    }
+    if (Number.isFinite(Number(vals["pipeline.steps"])) && Number(vals["pipeline.steps"]) > 0) {
+      cfg.steps = Math.floor(Number(vals["pipeline.steps"]));
+    }
+    if (vals["pipeline.seed"] !== undefined && vals["pipeline.seed"] !== "" && Number.isFinite(Number(vals["pipeline.seed"]))) {
+      cfg.seed = Math.floor(Number(vals["pipeline.seed"]));
+    }
+    if (appliedFashionModelRef.value?.id) {
+      cfg.fashion_model_id = appliedFashionModelRef.value.id;
+    }
+    if (appliedFashionModelRef.value?.name) {
+      cfg.fashion_model_name = appliedFashionModelRef.value.name;
+    }
+  } else if (
+    wf.id === "digital-human-infinitetalk" ||
+    wf.id === "digital-human-longcat"
+  ) {
+    cfg.engine = wf.id === "digital-human-longcat" ? "longcat" : "infinitetalk";
+    cfg.engine_label = formatColabOneShortEngineName(cfg.engine);
+    if (vals["pipeline.tts_engine"]) {
+      cfg.tts_engine = String(vals["pipeline.tts_engine"]).trim();
+    }
+    if (vals["pipeline.voice_preset"]) {
+      cfg.voice_preset = String(vals["pipeline.voice_preset"]).trim();
+    }
+    if (vals["pipeline.upscale_mode"] || vals["pipeline.vsr_engine"]) {
+      cfg.vsr_engine = String(
+        vals["pipeline.upscale_mode"] || vals["pipeline.vsr_engine"],
+      ).trim();
+    }
+    if (vals["pipeline.quality_preset"]) {
+      cfg.quality_tier = String(vals["pipeline.quality_preset"]).trim();
+    }
+    const rawDhSteps =
+      vals["pipeline.num_inference_steps"] ??
+      vals["15.steps"] ??
+      vals["pipeline.steps"];
+    if (Number.isFinite(Number(rawDhSteps)) && Number(rawDhSteps) > 0) {
+      cfg.steps = Math.floor(Number(rawDhSteps));
+    }
+    const rawDhSeed = vals["pipeline.seed"] ?? vals["15.seed"];
+    if (
+      rawDhSeed !== undefined &&
+      rawDhSeed !== "" &&
+      Number.isFinite(Number(rawDhSeed))
+    ) {
+      cfg.seed = Math.floor(Number(rawDhSeed));
+    }
+  } else {
+    cfg.engine = "comfyui";
+    cfg.engine_label = "ComfyUI";
+  }
+  return cfg;
+}
+
+async function applyRunConfigToWorkflow(
+  cfg: ColabOneOutputRunConfig,
+  sourceLabel = "",
+) {
+  if (
+    submittingRun.value ||
+    hasUploadingField.value ||
+    (isShareMode.value && sharePaused.value)
+  ) {
+    return;
+  }
+  const targetWfId = String(cfg.workflow_id || "").trim();
+  const targetWf = (props.state.workflows || []).find(
+    (w) => w.id === targetWfId,
+  );
+  if (!targetWf) {
+    emit(
+      "notify",
+      t("outputProvenance.errWorkflowNotFound", { id: targetWfId || "?" }),
+      "warning",
+    );
+    return;
+  }
+
+  if (selectedWorkflowId.value !== targetWf.id || !paramDrawerOpen.value) {
+    openWorkflowDrawer(targetWf.id);
+    await nextTick();
+  }
+
+  // Cancel any in-flight async draft restore so it cannot overwrite the imported/reused config
+  // and ensure scheduleDraftSave(true) persists immediately.
+  ++draftRestoreGen;
+  draftRestoring = false;
+  draftWorkflowId = targetWf.id;
+
+  const nextValues: Record<string, string | number | boolean> = {
+    ...fieldValues.value,
+  };
+  const fieldByKey = new Map<string, WorkflowField>();
+  for (const f of targetWf.fields) {
+    fieldByKey.set(f.key, f);
+  }
+
+  const params: Record<string, unknown> = { ...(cfg.params || {}) };
+  if (targetWf.id === "fashion-tryon-h3") {
+    if (cfg.engine && params["pipeline.tryon_engine"] === undefined) {
+      params["pipeline.tryon_engine"] = cfg.engine;
+    }
+    if (cfg.hand_guard && params["pipeline.hand_proportion_guard"] === undefined) {
+      params["pipeline.hand_proportion_guard"] = cfg.hand_guard;
+    }
+    if (cfg.hand_refiner && cfg.hand_refiner !== "off" && params["pipeline.hand_refiner_engine"] === undefined) {
+      params["pipeline.hand_refiner_engine"] = cfg.hand_refiner;
+    }
+    if (cfg.scene_preset && params["pipeline.scene_preset"] === undefined) {
+      params["pipeline.scene_preset"] = cfg.scene_preset;
+    }
+    if (cfg.aspect_preset && params["pipeline.aspect_preset"] === undefined) {
+      params["pipeline.aspect_preset"] = cfg.aspect_preset;
+    }
+    if (
+      cfg.quality_tier &&
+      params["pipeline.precision_mode"] === undefined &&
+      params["pipeline.precision"] === undefined
+    ) {
+      params["pipeline.precision_mode"] = cfg.quality_tier;
+    }
+    if (
+      params["pipeline.precision_mode"] === undefined &&
+      params["pipeline.precision"] !== undefined
+    ) {
+      params["pipeline.precision_mode"] = params["pipeline.precision"];
+    }
+    if (cfg.steps && params["pipeline.steps"] === undefined) {
+      params["pipeline.steps"] = cfg.steps;
+    }
+    if (typeof cfg.seed === "number" && params["pipeline.seed"] === undefined) {
+      params["pipeline.seed"] = cfg.seed;
+    }
+    if (
+      params["pipeline.pose_shots"] !== undefined &&
+      params["pipeline.custom_pose_prompts"] === undefined &&
+      fieldByKey.has("pipeline.custom_pose_prompts")
+    ) {
+      nextValues["pipeline.custom_pose_prompts"] = "";
+    }
+  } else if (
+    targetWf.id === "digital-human-infinitetalk" ||
+    targetWf.id === "digital-human-longcat"
+  ) {
+    if (cfg.tts_engine && params["pipeline.tts_engine"] === undefined) {
+      params["pipeline.tts_engine"] = cfg.tts_engine;
+    }
+    if (cfg.voice_preset && params["pipeline.voice_preset"] === undefined) {
+      params["pipeline.voice_preset"] = cfg.voice_preset;
+    }
+    if (
+      cfg.vsr_engine &&
+      params["pipeline.upscale_mode"] === undefined &&
+      params["pipeline.vsr_engine"] === undefined
+    ) {
+      params["pipeline.upscale_mode"] = cfg.vsr_engine;
+    }
+    if (
+      params["pipeline.upscale_mode"] === undefined &&
+      params["pipeline.vsr_engine"] !== undefined
+    ) {
+      params["pipeline.upscale_mode"] = params["pipeline.vsr_engine"];
+    }
+    if (cfg.quality_tier && params["pipeline.quality_preset"] === undefined) {
+      params["pipeline.quality_preset"] = cfg.quality_tier;
+    }
+    const dhStepsKey =
+      targetWf.id === "digital-human-longcat"
+        ? "pipeline.num_inference_steps"
+        : "15.steps";
+    if (cfg.steps && params[dhStepsKey] === undefined) {
+      params[dhStepsKey] = cfg.steps;
+    }
+    const dhSeedKey =
+      targetWf.id === "digital-human-longcat" ? "pipeline.seed" : "15.seed";
+    if (typeof cfg.seed === "number" && params[dhSeedKey] === undefined) {
+      params[dhSeedKey] = cfg.seed;
+    }
+  }
+
+  let appliedCount = 0;
+  for (const [key, rawVal] of Object.entries(params)) {
+    if (
+      key === "pipeline.photo_meta" ||
+      key === "pipeline.model_photo_roles" ||
+      key === "pipeline.garment_photo_roles" ||
+      key.startsWith("pipeline.pose_ref_") ||
+      key.startsWith("pipeline.pose_3d_")
+    ) {
+      continue;
+    }
+    const field = fieldByKey.get(key);
+    if (!field || field.field_type === "image" || field.field_type === "audio")
+      continue;
+    if (
+      typeof rawVal === "string" ||
+      typeof rawVal === "number" ||
+      typeof rawVal === "boolean"
+    ) {
+      nextValues[key] = rawVal;
+      appliedCount += 1;
+    }
+  }
+
+  fieldValues.value = nextValues;
+  scheduleDraftSave(true);
+
+  let modelNote = "";
+  if (targetWf.id === "fashion-tryon-h3" && cfg.fashion_model_id) {
+    try {
+      const res = await colabOneCommand<{
+        models?: ColabOneFashionModelRecord[];
+      }>("fashion.models.list", {});
+      const matched = (res?.models || []).find(
+        (m) => m.id === cfg.fashion_model_id,
+      );
+      if (matched && matched.views?.length) {
+        const appliedViews: ColabOneAppliedModelView[] = [];
+        for (const v of matched.views.slice(0, 6)) {
+          const asset = await colabOneCommand<{
+            data_url?: string;
+            filename?: string;
+            mime?: string;
+          }>("fashion.models.asset", {
+            id: matched.id,
+            filename: v.filename,
+          });
+          if (asset?.data_url) {
+            appliedViews.push({
+              role: v.role,
+              filename: asset.filename || v.filename,
+              mime: asset.mime || v.mime || "image/png",
+              data_url: asset.data_url,
+            });
+          }
+        }
+        if (appliedViews.length > 0) {
+          await handleApplyGeneratedModelViews(appliedViews, {
+            audience: matched.audience || undefined,
+            modelId: matched.id,
+            modelName: matched.name,
+          });
+        }
+      } else if (cfg.fashion_model_name) {
+        modelNote = t("outputProvenance.missingFashionModelHint", {
+          name: cfg.fashion_model_name,
+        });
+      }
+    } catch {
+      if (cfg.fashion_model_name) {
+        modelNote = t("outputProvenance.missingFashionModelHint", {
+          name: cfg.fashion_model_name,
+        });
+      }
+    }
+  }
+
+  const missingMediaFields = targetWf.fields.filter((f) => {
+    if (f.field_type !== "image" && f.field_type !== "audio") return false;
+    if (!f.required) return false;
+    return !(
+      pendingUploads.value[f.key] ||
+      uploadedInputIds.value[f.key] ||
+      draftMediaMeta.value[f.key]
+    );
+  });
+
+  const baseMsg = sourceLabel
+    ? t("outputProvenance.toastConfigAppliedNamed", {
+        name: sourceLabel,
+        count: appliedCount,
+      })
+    : t("outputProvenance.toastConfigApplied", { count: appliedCount });
+  const hints: string[] = [];
+  if (modelNote) hints.push(modelNote);
+  if (missingMediaFields.length > 0) {
+    hints.push(t("outputProvenance.missingMediaHint"));
+  }
+  emit(
+    "notify",
+    hints.length > 0 ? `${baseMsg} ${hints.join(" ")}` : baseMsg,
+    hints.length > 0 ? "info" : "success",
+  );
+}
+
+function handleExportCurrentWorkflowConfig() {
+  const cfg = buildCurrentFormRunConfig();
+  if (!cfg) return;
+  const wfName = selectedWorkflow.value?.name || cfg.workflow_id;
+  const portable = buildPortableWorkflowConfig(cfg, {
+    name: tb(wfName),
+  });
+  triggerColabOneJsonDownload(portable, `${cfg.workflow_id}-config.json`);
+  emit("notify", t("outputProvenance.toastConfigExported"), "success");
+}
+
+function handleExportOutputConfig(
+  item: WorkflowOutput | null | undefined,
+  titleHint = "",
+) {
+  const cfg = resolveColabOneOutputRunConfig(item);
+  if (!cfg) return;
+  const portable = buildPortableWorkflowConfig(cfg, {
+    name: titleHint || cfg.workflow_name || cfg.workflow_id,
+  });
+  const prefix =
+    item?.output_seq && item.output_seq > 0
+      ? `output-${String(Math.floor(item.output_seq)).padStart(3, "0")}-`
+      : "";
+  triggerColabOneJsonDownload(
+    portable,
+    `${prefix}${cfg.workflow_id || "workflow"}-config.json`,
+  );
+  emit("notify", t("outputProvenance.toastConfigExported"), "success");
+}
+
+function handleReuseOutputConfig(
+  item: WorkflowOutput | null | undefined,
+  titleHint = "",
+) {
+  const cfg = resolveColabOneOutputRunConfig(item);
+  if (!cfg) return;
+  void applyRunConfigToWorkflow(cfg, titleHint);
+}
+
+function handleTriggerConfigImport() {
+  if (
+    submittingRun.value ||
+    hasUploadingField.value ||
+    (isShareMode.value && sharePaused.value)
+  ) {
+    return;
+  }
+  configImportInputRef.value?.click();
+}
+
+async function handleConfigImportFileChange(evt: Event) {
+  const input = evt.target as HTMLInputElement | null;
+  const file = input?.files?.[0];
+  if (input) input.value = "";
+  if (!file) return;
+  if (file.size > 1024 * 1024) {
+    emit("notify", t("outputProvenance.errConfigFileTooLarge"), "error");
+    return;
+  }
+  try {
+    const rawText = await file.text();
+    const { config, name } = parseImportedWorkflowConfig(rawText);
+    await applyRunConfigToWorkflow(config, name || file.name);
+  } catch (err) {
+    emit(
+      "notify",
+      err instanceof Error ? err.message : String(err),
+      "error",
+    );
+  }
+}
+
+function openSavePresetModal(
+  configOverride?: ColabOneOutputRunConfig | null,
+  defaultName = "",
+) {
+  if (isShareMode.value && sharePaused.value) return;
+  const cfg = configOverride || buildCurrentFormRunConfig();
+  if (!cfg) return;
+  savePresetPendingConfig.value = cfg;
+  savePresetName.value =
+    defaultName.trim() ||
+    [
+      cfg.engine_label || cfg.workflow_name || cfg.workflow_id,
+      cfg.hand_refiner_label || "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  savePresetNote.value = "";
+  savePresetModalOpen.value = true;
+}
+
+async function handleConfirmSavePreset() {
+  if (isShareMode.value && sharePaused.value) return;
+  const cfg = savePresetPendingConfig.value;
+  const name = savePresetName.value.trim();
+  if (!cfg || !name) {
+    emit("notify", t("outputProvenance.errPresetNameRequired"), "warning");
+    return;
+  }
+  workflowPresetsSaving.value = true;
+  try {
+    const res = await colabOneSaveWorkflowPreset({
+      name,
+      note: savePresetNote.value.trim(),
+      workflow_id: cfg.workflow_id,
+      workflow_name: cfg.workflow_name || "",
+      config: cfg,
+    });
+    workflowPresets.value = res.presets;
+    savePresetModalOpen.value = false;
+    savePresetPendingConfig.value = null;
+    emit(
+      "notify",
+      t("outputProvenance.toastPresetSaved", { name }),
+      "success",
+    );
+  } catch (err) {
+    emit(
+      "notify",
+      err instanceof Error ? err.message : String(err),
+      "error",
+    );
+  } finally {
+    workflowPresetsSaving.value = false;
+  }
+}
+
+async function handleApplyWorkflowPreset(preset: ColabOneWorkflowPreset) {
+  if (isShareMode.value && sharePaused.value) return;
+  presetsPopoverOpen.value = false;
+  await applyRunConfigToWorkflow(preset.config, preset.name);
+}
+
+async function handleDeleteWorkflowPreset(id: string) {
+  if (
+    !id ||
+    workflowPresetsDeletingId.value ||
+    (isShareMode.value && sharePaused.value)
+  ) {
+    return;
+  }
+  workflowPresetsDeletingId.value = id;
+  try {
+    workflowPresets.value = await colabOneDeleteWorkflowPreset(id);
+    emit("notify", t("outputProvenance.toastPresetDeleted"), "info");
+  } catch (err) {
+    emit(
+      "notify",
+      err instanceof Error ? err.message : String(err),
+      "error",
+    );
+  } finally {
+    workflowPresetsDeletingId.value = "";
+  }
+}
+
+function handleGalleryShareAlbum() {
+  const grp = activeGalleryGroup.value;
+  if (!grp || isShareMode.value) return;
+  closeOutputGallery();
+  openOutputShareForGroups([grp.id]);
+}
+
+function handleGalleryViewConfig() {
+  const grp = activeGalleryGroup.value;
+  if (!grp?.items?.[0]) return;
+  openOutputConfigDetailForGroup(grp);
+}
+
+function handleGalleryExportConfig() {
+  const grp = activeGalleryGroup.value;
+  if (!grp?.items?.[0]) return;
+  handleExportOutputConfig(
+    grp.items[0],
+    getOutputGroupTitleInfo(grp).compactTitle,
+  );
 }
 
 function handleShareModalCopyFallback(
@@ -9274,6 +10178,7 @@ async function exportAlbumZip(group: ColabOneOutputGroup | null) {
     .map((item) => item.id);
   if (!loadableIds.length) return;
   exportingAlbumZips.value = { ...exportingAlbumZips.value, [group.id]: true };
+  markOutputGroupRead(group);
   try {
     const label = group.workflowName
       ? tb(group.workflowName)
@@ -9754,6 +10659,7 @@ function isGroupAllLocalAPI(group: ColabOneOutputGroup): boolean {
 function canDeleteOutputItem(item: WorkflowOutput): boolean {
   if (isShareMode.value) {
     if (sharePaused.value || !shareCanDeleteOutput.value) return false;
+    if (item.protected_by_admin_share) return false;
     return Boolean(
       isOutputLocalAPI(item) ||
         (gpuReady.value && !isOutputDriveBacked(item)),
@@ -10102,6 +11008,7 @@ function onOutputMediaReady(item: WorkflowOutput) {
 function onOutputMediaPlaying(item: WorkflowOutput) {
   onOutputMediaReady(item);
   clearInlineAutoplay(item.id);
+  markOutputItemsRead([item.id]);
 }
 
 function onOutputMediaError(item: WorkflowOutput) {
@@ -11148,6 +12055,7 @@ async function exportOutput(item: WorkflowOutput) {
     return;
   }
   exportingOutputs.value = { ...exportingOutputs.value, [item.id]: true };
+  markOutputItemsRead([item.id]);
   try {
     const path = await colabOneExportWorkflowOutput(item.id);
     if (path) {
@@ -11707,6 +12615,7 @@ onMounted(() => {
   window.addEventListener("blur", onWindowPageHide);
   window.addEventListener("pagehide", onWindowPageHide);
   window.addEventListener("beforeunload", onWindowPageHide);
+  window.addEventListener("storage", onOutputsReadStorageEvent);
   document.addEventListener("visibilitychange", onDocumentVisibilityChange);
 });
 
@@ -11726,6 +12635,7 @@ onUnmounted(() => {
   window.removeEventListener("blur", onWindowPageHide);
   window.removeEventListener("pagehide", onWindowPageHide);
   window.removeEventListener("beforeunload", onWindowPageHide);
+  window.removeEventListener("storage", onOutputsReadStorageEvent);
   document.removeEventListener("visibilitychange", onDocumentVisibilityChange);
   clearTimeout(copyTimer);
   clearDriveModalTimers();
@@ -11751,6 +12661,7 @@ defineExpose({
   openCompletedOutput,
   closeOutputsDrawer,
   outputsCount: computed(() => groupedOutputs.value.length),
+  unreadOutputsCount: unreadOutputGroupCount,
   queuedCount: computed(() => queuedWorkflowTasks.value.length),
   hasActiveRun: computed(() =>
     Boolean(comfyRunTask.value || submittingRun.value),
@@ -12719,14 +13630,34 @@ defineExpose({
                 <AButton
                   v-if="props.canShareWorkflows"
                   class="co-comfy-share-trigger"
-                  :class="{ 'is-active': (props.activeShareCount || 0) > 0 }"
+                  :class="{
+                    'is-active': (props.activeShareCount || 0) > 0,
+                    'has-online': (props.onlineShareCount || 0) > 0,
+                  }"
                   data-testid="comfy-share-workflows-btn"
                   @click="emit('openShareModal')"
                 >
                   <template #icon><PhShareNetwork :size="15" /></template>
                   <span>{{ t("comfy.shareWorkflowBtn") }}</span>
                   <span
-                    v-if="(props.activeShareCount || 0) > 0"
+                    v-if="(props.onlineShareCount || 0) > 0"
+                    class="co-comfy-share-online-badge co-comfy-mono"
+                    data-testid="comfy-share-workflows-online-badge"
+                    :title="
+                      t('workflowShare.topOnlineBadgeTooltip', {
+                        count: props.onlineShareCount ?? 0,
+                      })
+                    "
+                  >
+                    <span class="co-comfy-online-dot" aria-hidden="true" />
+                    <span>{{
+                      t("workflowShare.topOnlineBadge", {
+                        count: props.onlineShareCount ?? 0,
+                      })
+                    }}</span>
+                  </span>
+                  <span
+                    v-else-if="(props.activeShareCount || 0) > 0"
                     class="co-comfy-share-count co-comfy-mono"
                   >
                     {{ props.activeShareCount }}
@@ -12736,6 +13667,7 @@ defineExpose({
                   class="co-comfy-outputs-trigger"
                   :class="{
                     'is-active': outputsDrawerOpen,
+                    'has-unread': unreadOutputGroupCount > 0,
                     'is-running': !!(
                       comfyRunTask ||
                       submittingRun ||
@@ -12746,14 +13678,38 @@ defineExpose({
                 >
                   <template #icon><PhImage :size="15" /></template>
                   <span>{{ t("comfy.openOutputsBtn") }}</span>
-                  <ABadge
+                  <span
                     v-if="
                       comfyRunTask ||
                       submittingRun ||
                       queuedWorkflowTasks.length > 0
                     "
-                    status="processing"
-                    class="co-comfy-outputs-pulse"
+                    class="co-comfy-outputs-pulse co-comfy-outputs-spinner"
+                    data-testid="comfy-outputs-processing-spinner"
+                    aria-hidden="true"
+                  >
+                    <svg viewBox="0 0 16 16" width="13" height="13" fill="none">
+                      <circle
+                        cx="8"
+                        cy="8"
+                        r="5.5"
+                        stroke="currentColor"
+                        stroke-width="1.8"
+                        stroke-linecap="round"
+                        stroke-dasharray="25.92 8.64"
+                      />
+                    </svg>
+                  </span>
+                  <span
+                    v-if="unreadOutputGroupCount > 0"
+                    class="co-comfy-unread-trigger-dot"
+                    :title="
+                      t('outputProvenance.unreadCountBadge', {
+                        count: unreadOutputGroupCount,
+                      })
+                    "
+                    data-testid="comfy-outputs-unread-dot"
+                    aria-hidden="true"
                   />
                   <span
                     v-if="groupedOutputs.length > 0"
@@ -13651,6 +14607,167 @@ defineExpose({
         role="region"
         :aria-label="t('comfy.paramDrawerAria')"
       >
+        <!-- Workflow Config Templates & Export/Import Toolbar -->
+        <div
+          class="co-comfy-preset-bar"
+          data-testid="comfy-workflow-preset-bar"
+        >
+          <APopover
+            v-model:open="presetsPopoverOpen"
+            trigger="click"
+            placement="bottomLeft"
+            :overlay-style="{ zIndex: 1080 }"
+          >
+            <template #content>
+              <div class="co-comfy-preset-popover">
+                <div class="co-comfy-preset-popover-head">
+                  <strong>{{ t("outputProvenance.presetsPopoverTitle") }}</strong>
+                  <AButton
+                    size="small"
+                    type="link"
+                    :disabled="
+                      submittingRun ||
+                      hasUploadingField ||
+                      (isShareMode && sharePaused)
+                    "
+                    @click="
+                      presetsPopoverOpen = false;
+                      openSavePresetModal();
+                    "
+                  >
+                    <template #icon><PhPlus :size="12" /></template>
+                    {{ t("outputProvenance.savePresetShort") }}
+                  </AButton>
+                </div>
+                <div
+                  v-if="currentWorkflowPresets.length === 0"
+                  class="co-comfy-preset-empty"
+                >
+                  {{ t("outputProvenance.presetsEmpty") }}
+                </div>
+                <div v-else class="co-comfy-preset-list">
+                  <div
+                    v-for="preset in currentWorkflowPresets"
+                    :key="preset.id"
+                    class="co-comfy-preset-item"
+                  >
+                    <button
+                      type="button"
+                      class="co-comfy-preset-apply"
+                      :disabled="
+                        submittingRun ||
+                        hasUploadingField ||
+                        (isShareMode && sharePaused)
+                      "
+                      @click="handleApplyWorkflowPreset(preset)"
+                    >
+                      <span class="co-comfy-preset-name">{{ preset.name }}</span>
+                      <span
+                        v-if="preset.note || preset.config.engine_label"
+                        class="co-comfy-preset-sub"
+                      >
+                        {{
+                          [
+                            preset.config.engine_label,
+                            preset.config.hand_refiner_label,
+                            preset.note,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")
+                        }}
+                      </span>
+                    </button>
+                    <APopconfirm
+                      :title="t('outputProvenance.deletePresetConfirm')"
+                      :ok-text="t('common.delete')"
+                      :cancel-text="t('common.cancel')"
+                      :ok-button-props="{ danger: true }"
+                      :overlay-style="{ zIndex: 1090 }"
+                      :disabled="isShareMode && sharePaused"
+                      @confirm="handleDeleteWorkflowPreset(preset.id)"
+                    >
+                      <AButton
+                        size="small"
+                        type="text"
+                        danger
+                        :disabled="isShareMode && sharePaused"
+                        :loading="workflowPresetsDeletingId === preset.id"
+                        :aria-label="t('common.delete')"
+                      >
+                        <template #icon><PhTrash :size="12" /></template>
+                      </AButton>
+                    </APopconfirm>
+                  </div>
+                </div>
+              </div>
+            </template>
+            <AButton
+              size="small"
+              class="co-comfy-preset-btn"
+              data-testid="comfy-presets-trigger-btn"
+            >
+              <template #icon><PhBookmarkSimple :size="13" /></template>
+              <span>
+                {{
+                  currentWorkflowPresets.length > 0
+                    ? t("outputProvenance.presetsBtnCount", {
+                        count: currentWorkflowPresets.length,
+                      })
+                    : t("outputProvenance.presetsBtn")
+                }}
+              </span>
+            </AButton>
+          </APopover>
+
+          <AButton
+            size="small"
+            class="co-comfy-preset-btn"
+            :disabled="
+              submittingRun ||
+              hasUploadingField ||
+              (isShareMode && sharePaused)
+            "
+            data-testid="comfy-save-preset-btn"
+            @click="openSavePresetModal()"
+          >
+            <template #icon><PhPlus :size="13" /></template>
+            <span>{{ t("outputProvenance.savePresetShort") }}</span>
+          </AButton>
+
+          <AButton
+            size="small"
+            class="co-comfy-preset-btn"
+            data-testid="comfy-export-config-btn"
+            @click="handleExportCurrentWorkflowConfig"
+          >
+            <template #icon><PhExport :size="13" /></template>
+            <span>{{ t("outputProvenance.exportConfigShort") }}</span>
+          </AButton>
+
+          <AButton
+            size="small"
+            class="co-comfy-preset-btn"
+            :disabled="
+              submittingRun ||
+              hasUploadingField ||
+              (isShareMode && sharePaused)
+            "
+            data-testid="comfy-import-config-btn"
+            @click="handleTriggerConfigImport"
+          >
+            <template #icon><PhUploadSimple :size="13" /></template>
+            <span>{{ t("outputProvenance.importConfigShort") }}</span>
+          </AButton>
+
+          <input
+            ref="configImportInputRef"
+            type="file"
+            accept=".json,application/json"
+            style="display: none"
+            @change="handleConfigImportFileChange"
+          />
+        </div>
+
         <!-- Clean Beginner Guide Strip -->
         <div v-if="isDigitalHumanWorkflow" class="co-comfy-beginner-guide">
           <div class="co-comfy-beginner-guide-io">
@@ -14366,7 +15483,9 @@ defineExpose({
                     >
                       {{
                         t("comfy.recommendedDisk", {
-                          disk: `~${Math.max(1, Math.round((selectedWorkflow.min_disk_mib || 0) / 1024))} GB`,
+                          disk: t("common.approxSize", {
+                            size: `${Math.max(1, Math.round((selectedWorkflow.min_disk_mib || 0) / 1024))} GB`,
+                          }),
                         })
                       }}
                     </ATag>
@@ -14666,6 +15785,28 @@ defineExpose({
           <ATag v-else class="co-comfy-count-tag co-sk-reveal">
             {{ t("comfy.outputCount", { count: groupedOutputs.length }) }}
           </ATag>
+          <template v-if="!props.loading && unreadOutputGroupCount > 0">
+            <span
+              class="co-comfy-unread-summary-pill"
+              data-testid="comfy-outputs-unread-badge"
+            >
+              <span class="co-comfy-read-dot is-unread" aria-hidden="true" />
+              <span>{{
+                t("outputProvenance.unreadCountBadge", {
+                  count: unreadOutputGroupCount,
+                })
+              }}</span>
+            </span>
+            <button
+              type="button"
+              class="co-comfy-mark-all-read-btn"
+              data-testid="comfy-outputs-mark-all-read"
+              @click="handleMarkAllOutputsRead"
+            >
+              <PhCheck :size="12" aria-hidden="true" />
+              <span>{{ t("outputProvenance.markAllReadBtn") }}</span>
+            </button>
+          </template>
         </div>
       </template>
 
@@ -15255,6 +16396,7 @@ defineExpose({
               :class="{
                 'is-selectable': outputMultiSelectMode,
                 'is-selected': selectedOutputGroupIdSet.has(group.id),
+                'is-unread': isOutputGroupUnread(group),
               }"
               data-testid="comfy-output-album-card"
             >
@@ -15399,15 +16541,30 @@ defineExpose({
                 <div class="co-comfy-output-title-row">
                   <ColabOneTooltip
                     :title="
-                      group.workflowName
-                        ? tb(group.workflowName)
-                        : t('comfy.defaultWorkflowName')
+                      isOutputGroupUnread(group)
+                        ? t('outputProvenance.unreadDotTooltip')
+                        : t('outputProvenance.readDotTooltip')
                     "
                   >
-                    <strong>{{
-                      group.workflowName
-                        ? tb(group.workflowName)
-                        : t("comfy.defaultWorkflowName")
+                    <button
+                      type="button"
+                      class="co-comfy-read-dot-btn"
+                      :class="isOutputGroupUnread(group) ? 'is-unread' : 'is-read'"
+                      :aria-label="
+                        isOutputGroupUnread(group)
+                          ? t('outputProvenance.unreadDotTooltip')
+                          : t('outputProvenance.readDotTooltip')
+                      "
+                      :aria-pressed="!isOutputGroupUnread(group)"
+                      data-testid="comfy-output-read-dot"
+                      @click.stop="toggleOutputGroupRead(group)"
+                    >
+                      <span class="co-comfy-read-dot" aria-hidden="true" />
+                    </button>
+                  </ColabOneTooltip>
+                  <ColabOneTooltip :title="getOutputGroupTitleInfo(group).fullTooltip">
+                    <strong data-testid="comfy-output-smart-title">{{
+                      getOutputGroupTitleInfo(group).compactTitle
                     }}</strong>
                   </ColabOneTooltip>
                 </div>
@@ -15528,6 +16685,146 @@ defineExpose({
                       }}</span>
                     </ATag>
                   </ColabOneTooltip>
+                  <ATag
+                    v-if="isGroupProtectedByAdminShare(group)"
+                    color="success"
+                    class="co-comfy-meta-tag"
+                    data-testid="comfy-output-admin-protected-tag"
+                  >
+                    <PhLock :size="11" aria-hidden="true" />
+                    <span>{{ t("workflowShare.workAdminSharedBadge") }}</span>
+                  </ATag>
+                  <button
+                    v-if="
+                      getOutputProvenanceBadges(
+                        group.items[0],
+                        group.totalElapsed,
+                      ).length > 0
+                    "
+                    type="button"
+                    class="co-comfy-prov-toggle"
+                    :class="{ 'is-open': isOutputProvenanceExpanded(group.id) }"
+                    data-testid="comfy-output-provenance-toggle"
+                    @click.stop="toggleOutputProvenance(group.id)"
+                  >
+                    <span
+                      v-if="
+                        !isOutputProvenanceExpanded(group.id) &&
+                        getOutputProvenanceSummaryHint(group.items[0])
+                      "
+                      class="co-comfy-prov-hint"
+                    >
+                      {{ getOutputProvenanceSummaryHint(group.items[0]) }}
+                    </span>
+                    <span>
+                      {{
+                        isOutputProvenanceExpanded(group.id)
+                          ? t("outputProvenance.collapseBadges")
+                          : t("outputProvenance.expandBadges")
+                      }}
+                    </span>
+                    <PhCaretUp
+                      v-if="isOutputProvenanceExpanded(group.id)"
+                      :size="11"
+                    />
+                    <PhCaretDown v-else :size="11" />
+                  </button>
+                </div>
+
+                <!-- Collapsible Provenance Badges & Config Reuse Drawer (Default Collapsed) -->
+                <div
+                  v-if="
+                    isOutputProvenanceExpanded(group.id) &&
+                    getOutputProvenanceBadges(
+                      group.items[0],
+                      group.totalElapsed,
+                    ).length > 0
+                  "
+                  class="co-comfy-prov-drawer"
+                  data-testid="comfy-output-provenance-drawer"
+                  @click.stop
+                >
+                  <div class="co-comfy-prov-badges">
+                    <span
+                      v-for="badge in getOutputProvenanceBadges(
+                        group.items[0],
+                        group.totalElapsed,
+                      )"
+                      :key="badge.key"
+                      class="co-comfy-prov-badge"
+                      :class="`is-${badge.kind}`"
+                      :title="badge.tooltip || `${badge.label}: ${badge.value}`"
+                    >
+                      <span class="co-comfy-prov-k">{{ badge.label }}</span>
+                      <span class="co-comfy-prov-v">{{ badge.value }}</span>
+                    </span>
+                  </div>
+                  <div
+                    v-if="hasOutputReusableConfig(group.items[0])"
+                    class="co-comfy-prov-actions"
+                  >
+                    <AButton
+                      size="small"
+                      type="link"
+                      class="co-comfy-prov-action-btn"
+                      data-testid="comfy-output-view-config-btn"
+                      @click="openOutputConfigDetailForGroup(group)"
+                    >
+                      <template #icon><PhSlidersHorizontal :size="12" /></template>
+                      {{ t("outputProvenance.viewConfigDetailBtn") }}
+                    </AButton>
+                    <AButton
+                      size="small"
+                      type="link"
+                      class="co-comfy-prov-action-btn"
+                      :disabled="
+                        submittingRun ||
+                        hasUploadingField ||
+                        (isShareMode && sharePaused)
+                      "
+                      data-testid="comfy-output-reuse-config-btn"
+                      @click="
+                        handleReuseOutputConfig(
+                          group.items[0],
+                          getOutputGroupTitleInfo(group).compactTitle,
+                        )
+                      "
+                    >
+                      <template #icon><PhArrowsClockwise :size="12" /></template>
+                      {{ t("outputProvenance.reuseConfigBtn") }}
+                    </AButton>
+                    <AButton
+                      size="small"
+                      type="link"
+                      class="co-comfy-prov-action-btn"
+                      data-testid="comfy-output-export-config-btn"
+                      @click="
+                        handleExportOutputConfig(
+                          group.items[0],
+                          getOutputGroupTitleInfo(group).compactTitle,
+                        )
+                      "
+                    >
+                      <template #icon><PhExport :size="12" /></template>
+                      {{ t("outputProvenance.exportConfigShort") }}
+                    </AButton>
+                    <AButton
+                      size="small"
+                      type="link"
+                      class="co-comfy-prov-action-btn"
+                      :disabled="isShareMode && sharePaused"
+                      data-testid="comfy-output-save-preset-btn"
+                      @click="
+                        openSavePresetModal(
+                          resolveColabOneOutputRunConfig(group.items[0]),
+                          getOutputGroupTitleInfo(group).compactTitle,
+                        )
+                      "
+                    >
+                      <template #icon><PhBookmarkSimple :size="12" /></template>
+                      {{ t("outputProvenance.savePresetShort") }}
+                    </AButton>
+                  </div>
                 </div>
 
                 <div class="co-comfy-output-actions">
@@ -15779,6 +17076,7 @@ defineExpose({
               :class="{
                 'is-selectable': outputMultiSelectMode,
                 'is-selected': selectedOutputGroupIdSet.has(group.id),
+                'is-unread': isOutputItemUnread(item),
               }"
             >
               <div
@@ -16077,23 +17375,30 @@ defineExpose({
                 <div class="co-comfy-output-title-row">
                   <ColabOneTooltip
                     :title="
-                      item.workflow_name
-                        ? tb(
-                            normalizeColabOneWorkflowDisplayName(
-                              item.workflow_name,
-                            ),
-                          )
-                        : t('comfy.defaultWorkflowName')
+                      isOutputItemUnread(item)
+                        ? t('outputProvenance.unreadDotTooltip')
+                        : t('outputProvenance.readDotTooltip')
                     "
                   >
-                    <strong>{{
-                      item.workflow_name
-                        ? tb(
-                            normalizeColabOneWorkflowDisplayName(
-                              item.workflow_name,
-                            ),
-                          )
-                        : t("comfy.defaultWorkflowName")
+                    <button
+                      type="button"
+                      class="co-comfy-read-dot-btn"
+                      :class="isOutputItemUnread(item) ? 'is-unread' : 'is-read'"
+                      :aria-label="
+                        isOutputItemUnread(item)
+                          ? t('outputProvenance.unreadDotTooltip')
+                          : t('outputProvenance.readDotTooltip')
+                      "
+                      :aria-pressed="!isOutputItemUnread(item)"
+                      data-testid="comfy-output-read-dot"
+                      @click.stop="toggleOutputItemRead(item)"
+                    >
+                      <span class="co-comfy-read-dot" aria-hidden="true" />
+                    </button>
+                  </ColabOneTooltip>
+                  <ColabOneTooltip :title="getOutputItemTitleInfo(item).fullTooltip">
+                    <strong data-testid="comfy-output-smart-title">{{
+                      getOutputItemTitleInfo(item).compactTitle
                     }}</strong>
                   </ColabOneTooltip>
                   <ATag :color="outputKindColor(item.kind)">
@@ -16211,6 +17516,135 @@ defineExpose({
                       }}</span>
                     </ATag>
                   </ColabOneTooltip>
+                  <ATag
+                    v-if="isShareMode && item.protected_by_admin_share"
+                    color="success"
+                    class="co-comfy-meta-tag"
+                    data-testid="comfy-output-admin-protected-tag"
+                  >
+                    <PhLock :size="11" aria-hidden="true" />
+                    <span>{{ t("workflowShare.workAdminSharedBadge") }}</span>
+                  </ATag>
+                  <button
+                    v-if="getOutputProvenanceBadges(item).length > 0"
+                    type="button"
+                    class="co-comfy-prov-toggle"
+                    :class="{ 'is-open': isOutputProvenanceExpanded(item.id) }"
+                    data-testid="comfy-output-provenance-toggle"
+                    @click.stop="toggleOutputProvenance(item.id)"
+                  >
+                    <span
+                      v-if="
+                        !isOutputProvenanceExpanded(item.id) &&
+                        getOutputProvenanceSummaryHint(item)
+                      "
+                      class="co-comfy-prov-hint"
+                    >
+                      {{ getOutputProvenanceSummaryHint(item) }}
+                    </span>
+                    <span>
+                      {{
+                        isOutputProvenanceExpanded(item.id)
+                          ? t("outputProvenance.collapseBadges")
+                          : t("outputProvenance.expandBadges")
+                      }}
+                    </span>
+                    <PhCaretUp
+                      v-if="isOutputProvenanceExpanded(item.id)"
+                      :size="11"
+                    />
+                    <PhCaretDown v-else :size="11" />
+                  </button>
+                </div>
+
+                <!-- Collapsible Provenance Badges & Config Reuse Drawer (Default Collapsed) -->
+                <div
+                  v-if="
+                    isOutputProvenanceExpanded(item.id) &&
+                    getOutputProvenanceBadges(item).length > 0
+                  "
+                  class="co-comfy-prov-drawer"
+                  data-testid="comfy-output-provenance-drawer"
+                  @click.stop
+                >
+                  <div class="co-comfy-prov-badges">
+                    <span
+                      v-for="badge in getOutputProvenanceBadges(item)"
+                      :key="badge.key"
+                      class="co-comfy-prov-badge"
+                      :class="`is-${badge.kind}`"
+                      :title="badge.tooltip || `${badge.label}: ${badge.value}`"
+                    >
+                      <span class="co-comfy-prov-k">{{ badge.label }}</span>
+                      <span class="co-comfy-prov-v">{{ badge.value }}</span>
+                    </span>
+                  </div>
+                  <div
+                    v-if="hasOutputReusableConfig(item)"
+                    class="co-comfy-prov-actions"
+                  >
+                    <AButton
+                      size="small"
+                      type="link"
+                      class="co-comfy-prov-action-btn"
+                      data-testid="comfy-output-view-config-btn"
+                      @click="openOutputConfigDetailForItem(item)"
+                    >
+                      <template #icon><PhSlidersHorizontal :size="12" /></template>
+                      {{ t("outputProvenance.viewConfigDetailBtn") }}
+                    </AButton>
+                    <AButton
+                      size="small"
+                      type="link"
+                      class="co-comfy-prov-action-btn"
+                      :disabled="
+                        submittingRun ||
+                        hasUploadingField ||
+                        (isShareMode && sharePaused)
+                      "
+                      data-testid="comfy-output-reuse-config-btn"
+                      @click="
+                        handleReuseOutputConfig(
+                          item,
+                          getOutputItemTitleInfo(item).compactTitle,
+                        )
+                      "
+                    >
+                      <template #icon><PhArrowsClockwise :size="12" /></template>
+                      {{ t("outputProvenance.reuseConfigBtn") }}
+                    </AButton>
+                    <AButton
+                      size="small"
+                      type="link"
+                      class="co-comfy-prov-action-btn"
+                      data-testid="comfy-output-export-config-btn"
+                      @click="
+                        handleExportOutputConfig(
+                          item,
+                          getOutputItemTitleInfo(item).compactTitle,
+                        )
+                      "
+                    >
+                      <template #icon><PhExport :size="12" /></template>
+                      {{ t("outputProvenance.exportConfigShort") }}
+                    </AButton>
+                    <AButton
+                      size="small"
+                      type="link"
+                      class="co-comfy-prov-action-btn"
+                      :disabled="isShareMode && sharePaused"
+                      data-testid="comfy-output-save-preset-btn"
+                      @click="
+                        openSavePresetModal(
+                          resolveColabOneOutputRunConfig(item),
+                          getOutputItemTitleInfo(item).compactTitle,
+                        )
+                      "
+                    >
+                      <template #icon><PhBookmarkSimple :size="12" /></template>
+                      {{ t("outputProvenance.savePresetShort") }}
+                    </AButton>
+                  </div>
                 </div>
 
                 <AAlert
@@ -16494,6 +17928,19 @@ defineExpose({
         Boolean(activeGalleryGroup && canLoadAnyInGroup(activeGalleryGroup))
       "
       :allow-delete="!isShareMode || (shareCanDeleteOutput && !sharePaused)"
+      :allow-share="!isShareMode"
+      :allow-view-config="
+        Boolean(
+          activeGalleryGroup?.items?.[0] &&
+            hasOutputReusableConfig(activeGalleryGroup.items[0]),
+        )
+      "
+      :allow-export-config="
+        Boolean(
+          activeGalleryGroup?.items?.[0] &&
+            hasOutputReusableConfig(activeGalleryGroup.items[0]),
+        )
+      "
       :can-delete-item="canDeleteGalleryModalItem"
       :is-item-downloading="(it) => Boolean(exportingOutputs[it.id])"
       :downloading-zip="
@@ -16512,9 +17959,76 @@ defineExpose({
       @download-item="handleGalleryDownloadItem"
       @download-zip="exportAlbumZip(activeGalleryGroup)"
       @delete-item="handleGalleryDeleteItem"
+      @share-album="handleGalleryShareAlbum"
+      @view-config="handleGalleryViewConfig"
+      @export-config="handleGalleryExportConfig"
       @refine-hands="handleGalleryRefineHands"
       @open-ai-provider-config="(pid) => openAIProviderModal(pid)"
     />
+
+    <!-- Full Workflow Configuration Details Modal -->
+    <ColabOneOutputConfigModal
+      :open="outputConfigDetailOpen"
+      :item="outputConfigDetailLiveItem"
+      :workflow="outputConfigDetailWorkflow"
+      :title-hint="outputConfigDetailTarget?.titleHint || ''"
+      :total-size="outputConfigDetailTarget?.totalSize || 0"
+      :total-elapsed="outputConfigDetailTarget?.totalElapsed || 0"
+      :cu-badge="outputConfigDetailTarget?.cuBadge || ''"
+      :item-count="outputConfigDetailTarget?.itemCount || 1"
+      :is-share-mode="isShareMode"
+      :disable-reuse="
+        submittingRun || hasUploadingField || (isShareMode && sharePaused)
+      "
+      :disable-save-preset="isShareMode && sharePaused"
+      :format-elapsed="formatOutputElapsed"
+      @close="closeOutputConfigDetail"
+      @reuse="
+        (it, hint) => {
+          closeOutputGallery();
+          handleReuseOutputConfig(it, hint);
+        }
+      "
+      @export-config="(it, hint) => handleExportOutputConfig(it, hint)"
+      @save-preset="(cfg, name) => openSavePresetModal(cfg, name)"
+      @copy-text="(text, toast) => handleShareModalCopyFallback(text, toast)"
+    />
+
+    <!-- Save Workflow Config Preset Modal -->
+    <AModal
+      :open="savePresetModalOpen"
+      :title="t('outputProvenance.savePresetModalTitle')"
+      :width="440"
+      :centered="true"
+      :z-index="1160"
+      :confirm-loading="workflowPresetsSaving"
+      :ok-text="t('common.save')"
+      :cancel-text="t('common.cancel')"
+      @ok="handleConfirmSavePreset"
+      @cancel="savePresetModalOpen = false"
+    >
+      <div class="co-comfy-save-preset-form">
+        <div class="co-comfy-save-preset-field">
+          <label>{{ t("outputProvenance.presetNameLabel") }}</label>
+          <AInput
+            v-model:value="savePresetName"
+            :maxlength="80"
+            :placeholder="t('outputProvenance.presetNamePlaceholder')"
+            data-testid="comfy-save-preset-name-input"
+            @press-enter="handleConfirmSavePreset"
+          />
+        </div>
+        <div class="co-comfy-save-preset-field">
+          <label>{{ t("outputProvenance.presetNoteLabel") }}</label>
+          <AInput
+            v-model:value="savePresetNote"
+            :maxlength="200"
+            :placeholder="t('outputProvenance.presetNotePlaceholder')"
+            @press-enter="handleConfirmSavePreset"
+          />
+        </div>
+      </div>
+    </AModal>
 
     <!-- Output Artifact & Album Sharing Modal (Host Mode) -->
     <ColabOneOutputShareModal
@@ -17178,6 +18692,28 @@ defineExpose({
 .co-comfy-outputs-pulse {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.co-comfy-outputs-spinner {
+  width: 13px;
+  height: 13px;
+  color: var(--co-accent, #3b82f6);
+  animation: co-comfy-outputs-arc-spin 4s linear infinite;
+}
+
+:root[data-theme="dark"] .co-comfy-outputs-spinner {
+  color: var(--co-accent-strong, #60a5fa);
+}
+
+@keyframes co-comfy-outputs-arc-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .co-comfy-outputs-count {
@@ -19028,6 +20564,23 @@ defineExpose({
   background: var(--co-skeleton-card-bg);
 }
 
+.co-comfy-output-generating .co-comfy-gen-frame {
+  aspect-ratio: auto;
+  min-height: 220px;
+  flex: 1 1 auto;
+}
+
+.co-comfy-output-generating .co-comfy-gen-frame :deep(.co-skeleton) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.co-comfy-output-generating .co-comfy-output-body {
+  flex: 0 0 auto;
+}
+
 .co-comfy-preview-pill {
   position: absolute;
   z-index: 1;
@@ -20202,5 +21755,336 @@ defineExpose({
 .co-fashion-engine-pill-sub {
   font-size: 11px;
   color: var(--co-secondary-text);
+}
+
+/* Online Guests Live Badge on Share Workflows Button */
+.co-comfy-share-online-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  color: #16a34a;
+  background: color-mix(in srgb, #22c55e 16%, transparent);
+  border: 1px solid color-mix(in srgb, #22c55e 38%, transparent);
+}
+
+.co-comfy-online-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 0 2px color-mix(in srgb, #22c55e 30%, transparent);
+}
+
+/* Workflow Config Presets & Export/Import Toolbar */
+.co-comfy-preset-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.06));
+}
+
+.co-comfy-preset-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.co-comfy-preset-popover {
+  width: 300px;
+  max-width: 82vw;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.co-comfy-preset-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+}
+
+.co-comfy-preset-empty {
+  padding: 10px 6px;
+  font-size: 12px;
+  color: var(--co-secondary-text);
+  text-align: center;
+}
+
+.co-comfy-preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.co-comfy-preset-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--co-border);
+}
+
+.co-comfy-preset-apply {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.co-comfy-preset-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--co-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-comfy-preset-sub {
+  font-size: 11px;
+  color: var(--co-secondary-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-comfy-save-preset-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 6px;
+}
+
+.co-comfy-save-preset-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--co-text);
+}
+
+/* Output Card Collapsible Provenance Badges & Reuse Drawer */
+.co-comfy-prov-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--co-border);
+  background: transparent;
+  color: var(--co-secondary-text);
+  font-size: 11px;
+  line-height: 18px;
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease;
+}
+
+.co-comfy-prov-toggle:hover,
+.co-comfy-prov-toggle.is-open {
+  border-color: var(--co-accent, #38bdf8);
+  color: var(--co-text);
+}
+
+.co-comfy-prov-hint {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--co-text);
+  font-weight: 500;
+}
+
+.co-comfy-prov-drawer {
+  margin-top: 6px;
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.06));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.co-comfy-prov-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.co-comfy-prov-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 18px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface, transparent);
+}
+
+.co-comfy-prov-badge.is-engine {
+  border-color: color-mix(in srgb, #38bdf8 40%, var(--co-border));
+}
+
+.co-comfy-prov-badge.is-gpu {
+  border-color: color-mix(in srgb, #22c55e 40%, var(--co-border));
+}
+
+.co-comfy-prov-badge.is-refiner {
+  border-color: color-mix(in srgb, #a855f7 40%, var(--co-border));
+}
+
+.co-comfy-prov-k {
+  color: var(--co-secondary-text);
+}
+
+.co-comfy-prov-v {
+  color: var(--co-text);
+  font-weight: 600;
+}
+
+.co-comfy-prov-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--co-border);
+}
+
+.co-comfy-prov-action-btn {
+  padding: 0 4px;
+  height: auto;
+  font-size: 11.5px;
+}
+
+/* Outputs Drawer Read / Unread Indicators */
+.co-comfy-output-item.is-unread {
+  border-color: color-mix(in srgb, var(--co-accent, #3b82f6) 46%, var(--co-border));
+}
+
+.co-comfy-read-dot-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 140ms ease, background-color 140ms ease;
+}
+
+.co-comfy-read-dot-btn:hover {
+  background: color-mix(in srgb, var(--co-accent, #3b82f6) 14%, transparent);
+  transform: scale(1.1);
+}
+
+.co-comfy-read-dot-btn:focus-visible {
+  outline: 2px solid var(--co-accent, #3b82f6);
+  outline-offset: 1px;
+}
+
+.co-comfy-read-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  transition: background-color 160ms ease, box-shadow 160ms ease, border-color 160ms ease;
+}
+
+.co-comfy-read-dot-btn.is-unread .co-comfy-read-dot,
+.co-comfy-read-dot.is-unread {
+  background: #3b82f6;
+  box-shadow: 0 0 0 3px color-mix(in srgb, #3b82f6 24%, transparent);
+}
+
+.co-comfy-read-dot-btn.is-read .co-comfy-read-dot {
+  background: transparent;
+  border: 1.5px solid color-mix(in srgb, var(--co-secondary-text, #64748b) 55%, transparent);
+}
+
+.co-comfy-read-dot-btn.is-read:hover .co-comfy-read-dot {
+  border-color: var(--co-accent, #3b82f6);
+  background: color-mix(in srgb, var(--co-accent, #3b82f6) 28%, transparent);
+}
+
+.co-comfy-unread-trigger-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #3b82f6;
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, #3b82f6 28%, transparent);
+  flex-shrink: 0;
+}
+
+.co-comfy-unread-summary-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 18px;
+  color: var(--co-accent, #3b82f6);
+  background: color-mix(in srgb, #3b82f6 14%, transparent);
+  border: 1px solid color-mix(in srgb, #3b82f6 34%, transparent);
+  white-space: nowrap;
+}
+
+.co-comfy-unread-summary-pill .co-comfy-read-dot {
+  width: 6px;
+  height: 6px;
+}
+
+.co-comfy-mark-all-read-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--co-border);
+  background: transparent;
+  color: var(--co-secondary-text);
+  font-size: 11.5px;
+  line-height: 18px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.co-comfy-mark-all-read-btn:hover {
+  border-color: var(--co-accent, #3b82f6);
+  color: var(--co-text);
+  background: color-mix(in srgb, var(--co-accent, #3b82f6) 8%, transparent);
 }
 </style>

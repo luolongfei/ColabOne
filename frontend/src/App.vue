@@ -1375,6 +1375,17 @@ const latestCompletedDockBanner = computed(() => {
   const workflowLabel = record.workflowName
     ? tb(record.workflowName)
     : t("comfy.defaultWorkflowName");
+  const matchedGroup = completedDockGroupedOutputs.value.find(
+    (g) =>
+      (record.groupId && g.id === record.groupId) ||
+      (record.taskId && g.taskId === record.taskId),
+  );
+  const isExternalShareOutput = Boolean(
+    matchedGroup?.items.some((it) => Boolean(it.share_id)),
+  );
+  const externalPrefix = isExternalShareOutput
+    ? t("workflowShare.externalOutputNotifyPrefix")
+    : "";
   if (batchCount > 1) {
     return {
       ...record,
@@ -1384,14 +1395,15 @@ const latestCompletedDockBanner = computed(() => {
       workflowLabel,
       isBatch: true,
       summaryText:
-        record.outputCount > 0
+        externalPrefix +
+        (record.outputCount > 0
           ? t("comfy.latestCompletedBatchText", {
               tasks: batchCount,
               outputs: record.outputCount,
             })
           : t("comfy.latestCompletedBatchTextNoCount", {
               tasks: batchCount,
-            }),
+            })),
       countText: "",
       viewBtnLabel: t("comfy.latestCompletedBatchViewBtn"),
     };
@@ -1403,10 +1415,12 @@ const latestCompletedDockBanner = computed(() => {
     timeText,
     workflowLabel,
     isBatch: false,
-    summaryText: t("comfy.latestCompletedText", {
-      time: timeText,
-      name: workflowLabel,
-    }),
+    summaryText:
+      externalPrefix +
+      t("comfy.latestCompletedText", {
+        time: timeText,
+        name: workflowLabel,
+      }),
     countText:
       record.outputCount > 1
         ? t("comfy.latestCompletedCount", { count: record.outputCount })
@@ -7763,6 +7777,7 @@ onUnmounted(() => {
               :snapshot-at="snapshotAt"
               :can-share-workflows="capabilities.can_manage_workflow_shares"
               :active-share-count="workflowSharesState.active_count"
+              :online-share-count="workflowSharesState.total_online_sessions"
               :web-console-state="effectiveWebConsoleState"
               :output-shares-state="outputSharesState"
               :can-enable-web-console="capabilities.can_manage_web_console"
@@ -10188,6 +10203,12 @@ onUnmounted(() => {
         :workflows="state.workflows || []"
         :web-console-state="effectiveWebConsoleState"
         :shares-state="workflowSharesState"
+        :output-shares-state="outputSharesState"
+        :output-share-creating="outputShareCreating"
+        :output-share-revoking-id="outputShareRevokingId"
+        :output-share-deleting-id="outputShareDeletingId"
+        :output-share-last-created="outputShareLastCreated"
+        :copy-text="handleOutputShareCopyText"
         :can-manage-web-console="capabilities.can_manage_web_console"
         :loading="!workflowSharesLoaded"
         :creating="workflowShareCreating"
@@ -10205,6 +10226,11 @@ onUnmounted(() => {
         @enable-web-console="handleWorkflowShareEnableWebConsole"
         @open-web-console-settings="handleWorkflowShareOpenSettings"
         @refresh-shares="refreshWorkflowSharesState"
+        @refresh-output-shares="refreshOutputSharesState"
+        @create-output-share="handleOutputShareCreate"
+        @revoke-output-share="handleOutputShareRevoke"
+        @delete-output-share="handleOutputShareDelete"
+        @clear-output-share-created="outputShareLastCreated = null"
         @notify="
           (p) => notify(p.text, p.kind || 'info', p.dedupeKey)
         "

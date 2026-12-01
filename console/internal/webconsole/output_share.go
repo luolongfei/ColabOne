@@ -159,35 +159,39 @@ type ColabOneOutputShareGroupInput struct {
 
 // ColabOneOutputShareCreateRequest configures a new guest output gallery share link.
 type ColabOneOutputShareCreateRequest struct {
-	Title         string                          `json:"title"`
-	Note          string                          `json:"note"`
-	TTLMode       string                          `json:"ttl_mode"`
-	AllowDownload bool                            `json:"allow_download"`
-	Password      string                          `json:"password,omitempty"`
-	Groups        []ColabOneOutputShareGroupInput `json:"groups"`
+	Title                    string                          `json:"title"`
+	Note                     string                          `json:"note"`
+	TTLMode                  string                          `json:"ttl_mode"`
+	AllowDownload            bool                            `json:"allow_download"`
+	Password                 string                          `json:"password,omitempty"`
+	Groups                   []ColabOneOutputShareGroupInput `json:"groups"`
+	SourceWorkflowShareID    string                          `json:"source_workflow_share_id,omitempty"`
+	SourceWorkflowShareLabel string                          `json:"source_workflow_share_label,omitempty"`
 }
 
 // ColabOneOutputShareSummary describes an output share entry for the host UI.
 type ColabOneOutputShareSummary struct {
-	ID             string   `json:"id"`
-	Title          string   `json:"title"`
-	Note           string   `json:"note"`
-	TTLMode        string   `json:"ttl_mode"`
-	AllowDownload  bool     `json:"allow_download"`
-	HasPassword    bool     `json:"has_password"`
-	Password       string   `json:"password,omitempty"`
-	Status         string   `json:"status"`
-	CreatedAt      int64    `json:"created_at"`
-	ExpiresAt      int64    `json:"expires_at"`
-	RevokedAt      int64    `json:"revoked_at,omitempty"`
-	ActiveSessions int      `json:"active_sessions"`
-	GroupCount     int      `json:"group_count"`
-	ItemCount      int      `json:"item_count"`
-	OutputIDs      []string `json:"output_ids"`
-	URL            string   `json:"url,omitempty"`
-	LocalURL       string   `json:"local_url,omitempty"`
-	UsesPublicHost bool     `json:"uses_public_host"`
-	CanCopyLink    bool     `json:"can_copy_link"`
+	ID                       string   `json:"id"`
+	Title                    string   `json:"title"`
+	Note                     string   `json:"note"`
+	TTLMode                  string   `json:"ttl_mode"`
+	AllowDownload            bool     `json:"allow_download"`
+	HasPassword              bool     `json:"has_password"`
+	Password                 string   `json:"password,omitempty"`
+	Status                   string   `json:"status"`
+	CreatedAt                int64    `json:"created_at"`
+	ExpiresAt                int64    `json:"expires_at"`
+	RevokedAt                int64    `json:"revoked_at,omitempty"`
+	ActiveSessions           int      `json:"active_sessions"`
+	GroupCount               int      `json:"group_count"`
+	ItemCount                int      `json:"item_count"`
+	OutputIDs                []string `json:"output_ids"`
+	URL                      string   `json:"url,omitempty"`
+	LocalURL                 string   `json:"local_url,omitempty"`
+	UsesPublicHost           bool     `json:"uses_public_host"`
+	CanCopyLink              bool     `json:"can_copy_link"`
+	SourceWorkflowShareID    string   `json:"source_workflow_share_id,omitempty"`
+	SourceWorkflowShareLabel string   `json:"source_workflow_share_label,omitempty"`
 }
 
 // ColabOneOutputShareListState aggregates all output gallery shares and active guest session metrics.
@@ -264,21 +268,23 @@ type colabOneOutputShareGroupRecord struct {
 }
 
 type colabOneOutputShareRecord struct {
-	ID              string                                     `json:"id"`
-	Title           string                                     `json:"title"`
-	Note            string                                     `json:"note"`
-	TTLMode         string                                     `json:"ttl_mode"`
-	AllowDownload   bool                                       `json:"allow_download"`
-	HasPassword     bool                                       `json:"has_password"`
-	PasswordSaltB64 string                                     `json:"password_salt,omitempty"`
-	PasswordHashB64 string                                     `json:"password_hash,omitempty"`
-	NonceB64        string                                     `json:"nonce"`
-	Groups          []colabOneOutputShareGroupRecord           `json:"groups"`
-	OutputIDs       []string                                   `json:"output_ids"`
-	Items           map[string]colabOneOutputShareItemSnapshot `json:"items,omitempty"`
-	CreatedAt       int64                                      `json:"created_at"`
-	ExpiresAt       int64                                      `json:"expires_at"`
-	RevokedAt       int64                                      `json:"revoked_at,omitempty"`
+	ID                       string                                     `json:"id"`
+	Title                    string                                     `json:"title"`
+	Note                     string                                     `json:"note"`
+	TTLMode                  string                                     `json:"ttl_mode"`
+	AllowDownload            bool                                       `json:"allow_download"`
+	HasPassword              bool                                       `json:"has_password"`
+	PasswordSaltB64          string                                     `json:"password_salt,omitempty"`
+	PasswordHashB64          string                                     `json:"password_hash,omitempty"`
+	NonceB64                 string                                     `json:"nonce"`
+	Groups                   []colabOneOutputShareGroupRecord           `json:"groups"`
+	OutputIDs                []string                                   `json:"output_ids"`
+	Items                    map[string]colabOneOutputShareItemSnapshot `json:"items,omitempty"`
+	CreatedAt                int64                                      `json:"created_at"`
+	ExpiresAt                int64                                      `json:"expires_at"`
+	RevokedAt                int64                                      `json:"revoked_at,omitempty"`
+	SourceWorkflowShareID    string                                     `json:"source_workflow_share_id,omitempty"`
+	SourceWorkflowShareLabel string                                     `json:"source_workflow_share_label,omitempty"`
 }
 
 type colabOneOutputShareSession struct {
@@ -1438,26 +1444,55 @@ func (w *ColabOneWebConsole) buildOutputShareSummaryLocked(
 	}
 
 	return ColabOneOutputShareSummary{
-		ID:             rec.ID,
-		Title:          rec.Title,
-		Note:           rec.Note,
-		TTLMode:        rec.TTLMode,
-		AllowDownload:  rec.AllowDownload,
-		HasPassword:    rec.HasPassword,
-		Password:       pw,
-		Status:         status,
-		CreatedAt:      rec.CreatedAt,
-		ExpiresAt:      rec.ExpiresAt,
-		RevokedAt:      rec.RevokedAt,
-		ActiveSessions: sessionCounts[rec.ID],
-		GroupCount:     len(rec.Groups),
-		ItemCount:      len(outIDs),
-		OutputIDs:      outIDs,
-		URL:            shareURL,
-		LocalURL:       localURL,
-		UsesPublicHost: usesPublic,
-		CanCopyLink:    canCopy,
+		ID:                       rec.ID,
+		Title:                    rec.Title,
+		Note:                     rec.Note,
+		TTLMode:                  rec.TTLMode,
+		AllowDownload:            rec.AllowDownload,
+		HasPassword:              rec.HasPassword,
+		Password:                 pw,
+		Status:                   status,
+		CreatedAt:                rec.CreatedAt,
+		ExpiresAt:                rec.ExpiresAt,
+		RevokedAt:                rec.RevokedAt,
+		ActiveSessions:           sessionCounts[rec.ID],
+		GroupCount:               len(rec.Groups),
+		ItemCount:                len(outIDs),
+		OutputIDs:                outIDs,
+		URL:                      shareURL,
+		LocalURL:                 localURL,
+		UsesPublicHost:           usesPublic,
+		CanCopyLink:              canCopy,
+		SourceWorkflowShareID:    rec.SourceWorkflowShareID,
+		SourceWorkflowShareLabel: rec.SourceWorkflowShareLabel,
 	}
+}
+
+func (w *ColabOneWebConsole) adminOutputShareIDsForOutputLocked(outputID string, now time.Time) []string {
+	cleanID := strings.ToLower(strings.TrimSpace(outputID))
+	if !outputIDRe.MatchString(cleanID) {
+		return nil
+	}
+	var ids []string
+	for _, rec := range w.outputShares {
+		if computeOutputShareStatus(rec, now) != "active" {
+			continue
+		}
+		for _, oid := range rec.OutputIDs {
+			if strings.EqualFold(oid, cleanID) {
+				ids = append(ids, rec.ID)
+				break
+			}
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func (w *ColabOneWebConsole) isOutputProtectedByAdminShare(outputID string, now time.Time) bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return len(w.adminOutputShareIDsForOutputLocked(outputID, now)) > 0
 }
 
 // OutputSharesState returns the live summary list of all output gallery shares and active guest sessions.
@@ -1610,6 +1645,87 @@ func (w *ColabOneWebConsole) createOutputShareWithContext(
 			}
 		}
 	}
+	// Fallback to workflow share output owner cache when a guest output is currently offline
+	// or not in live comfy_outputs, and resolve host-only source workflow share attribution.
+	sourceWfShareID := strings.TrimSpace(req.SourceWorkflowShareID)
+	if sourceWfShareID != "" && !workflowShareIDRe.MatchString(sourceWfShareID) {
+		sourceWfShareID = ""
+	}
+	sourceWfShareLabel := sanitizeBoundedText(req.SourceWorkflowShareLabel, maxWorkflowShareLabelRunes)
+	affectedWorkflowShares := make(map[string]int)
+	affectedFirstOutputID := make(map[string]string)
+	w.mu.RLock()
+	for _, outID := range uniqueOutputIDs {
+		owner, owned := w.shareOutputOwners[outID]
+		if !owned {
+			continue
+		}
+		if owner.ShareID != "" {
+			affectedWorkflowShares[owner.ShareID]++
+			if affectedFirstOutputID[owner.ShareID] == "" {
+				affectedFirstOutputID[owner.ShareID] = outID
+			}
+		}
+		if _, hasSnap := frozenItems[outID]; !hasSnap {
+			ext := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(owner.Extension), "."))
+			kind := strings.ToLower(strings.TrimSpace(owner.Kind))
+			if kind == "" {
+				kind = outputKindByExt[ext]
+			}
+			if kind == "" {
+				kind = "image"
+			}
+			fname := strings.TrimSpace(owner.Filename)
+			if fname == "" {
+				if ext == "" {
+					ext = "png"
+				}
+				fname = fmt.Sprintf("ColabOne-%s.%s", outID[:8], ext)
+			}
+			frozenItems[outID] = colabOneOutputShareItemSnapshot{
+				ID:           outID,
+				Filename:     fname,
+				Extension:    ext,
+				Kind:         kind,
+				Mime:         strings.TrimSpace(owner.Mime),
+				Size:         owner.Size,
+				WorkflowID:   strings.TrimSpace(owner.WorkflowID),
+				WorkflowName: strings.TrimSpace(owner.WorkflowName),
+				CreatedAt:    float64(owner.CreatedAt),
+				TaskID:       strings.TrimSpace(owner.TaskID),
+				IsInspect:    owner.IsInspect,
+			}
+		}
+	}
+	if sourceWfShareID == "" && len(affectedWorkflowShares) == 1 {
+		for sid := range affectedWorkflowShares {
+			sourceWfShareID = sid
+		}
+	}
+	if sourceWfShareID != "" {
+		if wfRec, ok := w.workflowShares[sourceWfShareID]; ok {
+			if strings.TrimSpace(wfRec.Label) != "" {
+				sourceWfShareLabel = strings.TrimSpace(wfRec.Label)
+			} else if strings.TrimSpace(wfRec.Title) != "" && sourceWfShareLabel == "" {
+				sourceWfShareLabel = strings.TrimSpace(wfRec.Title)
+			}
+		}
+		if sourceWfShareLabel == "" {
+			for _, outID := range uniqueOutputIDs {
+				if owner, ok := w.shareOutputOwners[outID]; ok && owner.ShareID == sourceWfShareID && strings.TrimSpace(owner.ShareLabel) != "" {
+					sourceWfShareLabel = strings.TrimSpace(owner.ShareLabel)
+					break
+				}
+			}
+		}
+		if _, exists := affectedWorkflowShares[sourceWfShareID]; !exists {
+			affectedWorkflowShares[sourceWfShareID] = len(uniqueOutputIDs)
+			if len(uniqueOutputIDs) > 0 {
+				affectedFirstOutputID[sourceWfShareID] = uniqueOutputIDs[0]
+			}
+		}
+	}
+	w.mu.RUnlock()
 	if err := ctx.Err(); err != nil {
 		return ColabOneOutputShareSummary{}, err
 	}
@@ -1690,20 +1806,22 @@ func (w *ColabOneWebConsole) createOutputShareWithContext(
 	}
 
 	rec := colabOneOutputShareRecord{
-		ID:              shareID,
-		Title:           title,
-		Note:            note,
-		TTLMode:         ttlMode,
-		AllowDownload:   req.AllowDownload,
-		HasPassword:     hasPassword,
-		PasswordSaltB64: pwSaltB64,
-		PasswordHashB64: pwHashB64,
-		NonceB64:        nonceB64,
-		Groups:          groups,
-		OutputIDs:       uniqueOutputIDs,
-		Items:           frozenItems,
-		CreatedAt:       now.Unix(),
-		ExpiresAt:       expiresAt,
+		ID:                       shareID,
+		Title:                    title,
+		Note:                     note,
+		TTLMode:                  ttlMode,
+		AllowDownload:            req.AllowDownload,
+		HasPassword:              hasPassword,
+		PasswordSaltB64:          pwSaltB64,
+		PasswordHashB64:          pwHashB64,
+		NonceB64:                 nonceB64,
+		Groups:                   groups,
+		OutputIDs:                uniqueOutputIDs,
+		Items:                    frozenItems,
+		CreatedAt:                now.Unix(),
+		ExpiresAt:                expiresAt,
+		SourceWorkflowShareID:    sourceWfShareID,
+		SourceWorkflowShareLabel: sourceWfShareLabel,
 	}
 
 	w.mu.RLock()
@@ -1759,6 +1877,25 @@ func (w *ColabOneWebConsole) createOutputShareWithContext(
 	w.outputShareOpMu.Unlock()
 
 	w.logActivity(fmt.Sprintf("已创建成果物分享链接（%d 项作品，有效期 %s）", len(uniqueOutputIDs), ttlMode), "info")
+	for wfShareID, count := range affectedWorkflowShares {
+		detailTitle := title
+		if detailTitle == "" {
+			detailTitle = shareID
+		}
+		auditOutID := affectedFirstOutputID[wfShareID]
+		if auditOutID == "" && len(uniqueOutputIDs) > 0 {
+			auditOutID = uniqueOutputIDs[0]
+		}
+		w.appendWorkflowShareAuditLog(wfShareID, ColabOneWorkflowShareAuditEntry{
+			Actor:    "admin",
+			Category: "output",
+			Action:   "admin.share_output",
+			Outcome:  "ok",
+			OutputID: auditOutID,
+			Summary:  fmt.Sprintf("管理员将 %d 项访客成果物对外分享（已记入管理员名下，开启防删保护）", count),
+			Detail:   fmt.Sprintf("成果物相册：%s（%s）", detailTitle, shareID),
+		})
+	}
 	w.emitOutputSharesChange(w.OutputSharesState())
 	return summary, nil
 }

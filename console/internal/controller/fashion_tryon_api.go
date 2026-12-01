@@ -424,6 +424,44 @@ func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, paylo
 	summary := fmt.Sprintf("%d 张镜头 · %s（零 Colab GPU 消耗）", len(shots), providerLabel)
 
 	task, taskCtx := c.startLocalTask("comfyui_run", "fashion-tryon-h3", wfName, summary)
+	if shareID != "" {
+		c.recordShareTaskOrigin(task.ID, shareID, asTrimmedString(payload["_share_label"]))
+	}
+	apiEngine := "api_" + providerID
+	apiModelName := strings.TrimSpace(prof.ImageModel)
+	if apiModelName == "" {
+		apiModelName = providerLabel
+	}
+	apiParams := map[string]any{
+		"pipeline.tryon_engine":     apiEngine,
+		"pipeline.model_audience":   styleOpts.ModelAudience,
+		"pipeline.scene_preset":     styleOpts.ScenePreset,
+		"pipeline.aspect_preset":    aspectPreset,
+		"pipeline.garment_notes":    styleOpts.GarmentNotes,
+		"pipeline.keep_accessories": styleOpts.KeepAccessories,
+		"pipeline.styling_match":    styleOpts.StylingMatch,
+		"pipeline.color_fidelity":   styleOpts.ColorFidelity,
+		"pipeline.custom_style_prompt": styleOpts.CustomStyle,
+	}
+	if rawPoseShots := asTrimmedString(payload["pose_shots_json"]); rawPoseShots != "" {
+		apiParams["pipeline.pose_shots"] = rawPoseShots
+	}
+	c.recordTaskRunProvenance(task.ID, ColabOneOutputRunConfig{
+		SchemaVersion:    1,
+		WorkflowID:       "fashion-tryon-h3",
+		WorkflowName:     wfName,
+		Engine:           apiEngine,
+		EngineLabel:      providerLabel,
+		ModelName:        apiModelName,
+		FashionModelID:   asTrimmedString(payload["fashion_model_id"]),
+		FashionModelName: asTrimmedString(payload["fashion_model_name"]),
+		GPUName:          providerLabel,
+		ProviderName:     providerLabel,
+		QualityTier:      quality,
+		ScenePreset:      styleOpts.ScenePreset,
+		AspectPreset:     aspectPreset,
+		Params:           apiParams,
+	})
 	c.log(fmt.Sprintf("已启动本地官方 API 换装棚拍：%s（共 %d 镜）", providerLabel, len(shots)), "AI 换装", "info")
 
 	if !c.spawn(func() {
@@ -524,6 +562,9 @@ func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, paylo
 				Extension:    img.Ext,
 				Elapsed:      time.Since(shotStart).Seconds(),
 				ProviderName: providerLabel,
+				Engine:       apiEngine,
+				EngineLabel:  providerLabel,
+				ModelName:    apiModelName,
 				TaskID:       task.ID,
 			}, img.Data, shareID != "")
 			if saveErr != nil {

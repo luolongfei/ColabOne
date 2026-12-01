@@ -84,6 +84,8 @@ const props = withDefaults(
     deletingId?: string;
     lastCreatedShare?: ColabOneOutputShareSummary | null;
     copyText?: (text: string, successToast?: string) => Promise<boolean>;
+    sourceWorkflowShareId?: string;
+    sourceWorkflowShareLabel?: string;
   }>(),
   {
     initialTab: "create",
@@ -95,6 +97,8 @@ const props = withDefaults(
     deletingId: "",
     lastCreatedShare: null,
     copyText: undefined,
+    sourceWorkflowShareId: "",
+    sourceWorkflowShareLabel: "",
   },
 );
 
@@ -487,6 +491,12 @@ function handleCreate() {
   }
   if (passwordEnabled.value) {
     req.password = trimmedPassword;
+  }
+  if (props.sourceWorkflowShareId?.trim()) {
+    req.source_workflow_share_id = props.sourceWorkflowShareId.trim();
+  }
+  if (props.sourceWorkflowShareLabel?.trim()) {
+    req.source_workflow_share_label = props.sourceWorkflowShareLabel.trim();
   }
   emit("create", req);
 }
@@ -1439,6 +1449,26 @@ onBeforeUnmount(() => {
                     <span v-if="share.note" class="co-os-share-note">
                       {{ share.note }}
                     </span>
+                    <span
+                      v-if="
+                        share.source_workflow_share_label ||
+                        share.source_workflow_share_id
+                      "
+                      class="co-os-share-source-badge"
+                      data-testid="output-share-source-workflow-badge"
+                    >
+                      <PhShareNetwork :size="11" aria-hidden="true" />
+                      <span>
+                        {{
+                          t("outputShare.sourceWorkflowShareBadge", {
+                            name:
+                              share.source_workflow_share_label ||
+                              share.source_workflow_share_id ||
+                              "",
+                          })
+                        }}
+                      </span>
+                    </span>
                   </div>
                 </div>
 
@@ -2361,6 +2391,21 @@ onBeforeUnmount(() => {
   font-size: 12px;
   color: var(--co-secondary-text);
   word-break: break-word;
+}
+
+.co-os-share-source-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 18px;
+  color: var(--co-accent-strong, #38bdf8);
+  background: color-mix(in srgb, var(--co-accent, #38bdf8) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--co-accent, #38bdf8) 26%, transparent);
 }
 
 .co-os-badge-row {

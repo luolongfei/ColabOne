@@ -61,7 +61,10 @@ export type ColabOneWorkflowShareActionKind =
   | "stop_task"
   | "stop_all_tasks"
   | "release_gpu"
+  | "kick_session"
   | "kick_sessions"
+  | "block_ip"
+  | "unblock_ip"
   | "reset_cu"
   | "delete_output";
 
@@ -70,6 +73,50 @@ export interface ColabOneWorkflowShareActionRequest {
   task_id?: string;
   output_id?: string;
   output_ids?: string[];
+  session_id?: string;
+  ip?: string;
+  reason?: string;
+}
+
+export interface ColabOneWorkflowShareBlockedIP {
+  ip: string;
+  blocked_at: number;
+  reason?: string;
+  country?: string;
+}
+
+export interface ColabOneWorkflowShareSessionView {
+  session_id: string;
+  client_ip: string;
+  ip_source?: string;
+  country?: string;
+  device?: string;
+  user_agent?: string;
+  online: boolean;
+  created_at: number;
+  last_seen: number;
+  last_action?: string;
+  last_action_at?: number;
+  active_tasks?: number;
+}
+
+export interface ColabOneWorkflowShareAuditEntry {
+  id: string;
+  timestamp: number;
+  actor: "guest" | "admin" | "system";
+  category: "access" | "workflow" | "gpu" | "output" | "ai" | "governance";
+  action: string;
+  outcome: "ok" | "blocked" | "error";
+  session_id?: string;
+  client_ip?: string;
+  ip_source?: string;
+  country?: string;
+  device?: string;
+  summary: string;
+  detail?: string;
+  workflow_id?: string;
+  task_id?: string;
+  output_id?: string;
 }
 
 export interface ColabOneWorkflowShareSummary {
@@ -85,6 +132,9 @@ export interface ColabOneWorkflowShareSummary {
   revoked_at?: number;
   consumed_at?: number;
   active_sessions: number;
+  online_sessions: number;
+  online_unique_ips: number;
+  blocked_ip_count: number;
   output_count: number;
   url?: string;
   local_url?: string;
@@ -112,6 +162,8 @@ export interface ColabOneWorkflowShareListState {
   shares: ColabOneWorkflowShareSummary[];
   active_count: number;
   total_active_sessions: number;
+  total_online_sessions: number;
+  total_online_unique_ips: number;
 }
 
 export interface ColabOneWorkflowShareActiveTask {
@@ -124,6 +176,8 @@ export interface ColabOneWorkflowShareActiveTask {
   message?: string;
   summary?: string;
   local_api: boolean;
+  session_id?: string;
+  client_ip?: string;
   created_at?: number;
   elapsed_seconds?: number;
   queue_position?: number;
@@ -155,6 +209,19 @@ export interface ColabOneWorkflowShareWorkItem {
   drive_exported?: boolean;
   available: boolean;
   availability: ColabOneWorkflowShareWorkAvailability;
+  shared_by_admin?: boolean;
+  admin_share_count?: number;
+  admin_share_ids?: string[];
+  output_seq?: number;
+  engine?: string;
+  engine_label?: string;
+  model_name?: string;
+  fashion_model_id?: string;
+  fashion_model_name?: string;
+  hand_refiner?: string;
+  hand_refiner_label?: string;
+  hand_guard?: string;
+  run_config?: Record<string, unknown> | null;
 }
 
 export interface ColabOneWorkflowShareGuestConfig {
@@ -173,6 +240,9 @@ export interface ColabOneWorkflowShareDetail {
   active_tasks: ColabOneWorkflowShareActiveTask[];
   works: ColabOneWorkflowShareWorkItem[];
   guest_config: ColabOneWorkflowShareGuestConfig;
+  sessions: ColabOneWorkflowShareSessionView[];
+  blocked_ips: ColabOneWorkflowShareBlockedIP[];
+  logs: ColabOneWorkflowShareAuditEntry[];
 }
 
 export interface ColabOneWorkflowShareActionResult {
@@ -182,6 +252,7 @@ export interface ColabOneWorkflowShareActionResult {
   cancelled_ids?: string[];
   gpu_released?: boolean;
   kicked_count?: number;
+  blocked_ip?: string;
   detail: ColabOneWorkflowShareDetail;
 }
 
@@ -256,6 +327,8 @@ export function createColabOneDefaultWorkflowShareListState(): ColabOneWorkflowS
     shares: [],
     active_count: 0,
     total_active_sessions: 0,
+    total_online_sessions: 0,
+    total_online_unique_ips: 0,
   };
 }
 
@@ -330,6 +403,9 @@ export function normalizeColabOneWorkflowShareSummary(
     created_at: normalizeNonNegativeNumber(rec.created_at),
     expires_at: normalizeNonNegativeNumber(rec.expires_at),
     active_sessions: normalizeNonNegativeInt(rec.active_sessions),
+    online_sessions: normalizeNonNegativeInt(rec.online_sessions),
+    online_unique_ips: normalizeNonNegativeInt(rec.online_unique_ips),
+    blocked_ip_count: normalizeNonNegativeInt(rec.blocked_ip_count),
     output_count: normalizeNonNegativeInt(rec.output_count),
     uses_public_host: Boolean(rec.uses_public_host),
     can_copy_link: Boolean(rec.can_copy_link),
@@ -419,6 +495,10 @@ export function normalizeColabOneWorkflowShareListState(
     (sum, s) => sum + s.active_sessions,
     0,
   );
+  const computedTotalOnline = shares.reduce(
+    (sum, s) => sum + s.online_sessions,
+    0,
+  );
 
   const activeCount = hasSharesArray
     ? computedActiveCount
@@ -436,10 +516,23 @@ export function normalizeColabOneWorkflowShareListState(
       ? Math.floor(rec.total_active_sessions)
       : 0;
 
+  const totalOnlineSessions = hasSharesArray
+    ? computedTotalOnline
+    : normalizeNonNegativeInt(rec.total_online_sessions);
+
+  const totalOnlineUniqueIPs =
+    typeof rec.total_online_unique_ips === "number" &&
+    Number.isFinite(rec.total_online_unique_ips) &&
+    rec.total_online_unique_ips >= 0
+      ? Math.floor(rec.total_online_unique_ips)
+      : totalOnlineSessions;
+
   return {
     shares,
     active_count: activeCount,
     total_active_sessions: totalActiveSessions,
+    total_online_sessions: totalOnlineSessions,
+    total_online_unique_ips: totalOnlineUniqueIPs,
   };
 }
 
@@ -505,6 +598,12 @@ export function normalizeColabOneWorkflowShareDetail(
           message: typeof it.message === "string" ? it.message.trim() : "",
           summary: typeof it.summary === "string" ? it.summary.trim() : "",
           local_api: Boolean(it.local_api),
+          ...(typeof it.session_id === "string" && it.session_id.trim()
+            ? { session_id: it.session_id.trim() }
+            : {}),
+          ...(typeof it.client_ip === "string" && it.client_ip.trim()
+            ? { client_ip: it.client_ip.trim() }
+            : {}),
           created_at: normalizeNonNegativeNumber(it.created_at),
           elapsed_seconds: normalizeNonNegativeNumber(it.elapsed_seconds),
           queue_position: normalizeNonNegativeInt(it.queue_position),
@@ -561,6 +660,50 @@ export function normalizeColabOneWorkflowShareDetail(
             drive_exported: Boolean(it.drive_exported),
             available: Boolean(it.available),
             availability,
+            ...(typeof it.shared_by_admin === "boolean"
+              ? { shared_by_admin: it.shared_by_admin }
+              : {}),
+            ...(normalizeNonNegativeInt(it.admin_share_count) > 0
+              ? { admin_share_count: normalizeNonNegativeInt(it.admin_share_count) }
+              : {}),
+            ...(Array.isArray(it.admin_share_ids)
+              ? { admin_share_ids: normalizeStringList(it.admin_share_ids) }
+              : {}),
+            ...(normalizeNonNegativeInt(it.output_seq) > 0
+              ? { output_seq: normalizeNonNegativeInt(it.output_seq) }
+              : {}),
+            ...(typeof it.engine === "string" && it.engine.trim()
+              ? { engine: it.engine.trim() }
+              : {}),
+            ...(typeof it.engine_label === "string" && it.engine_label.trim()
+              ? { engine_label: it.engine_label.trim() }
+              : {}),
+            ...(typeof it.model_name === "string" && it.model_name.trim()
+              ? { model_name: it.model_name.trim() }
+              : {}),
+            ...(typeof it.fashion_model_id === "string" &&
+            it.fashion_model_id.trim()
+              ? { fashion_model_id: it.fashion_model_id.trim() }
+              : {}),
+            ...(typeof it.fashion_model_name === "string" &&
+            it.fashion_model_name.trim()
+              ? { fashion_model_name: it.fashion_model_name.trim() }
+              : {}),
+            ...(typeof it.hand_refiner === "string" && it.hand_refiner.trim()
+              ? { hand_refiner: it.hand_refiner.trim() }
+              : {}),
+            ...(typeof it.hand_refiner_label === "string" &&
+            it.hand_refiner_label.trim()
+              ? { hand_refiner_label: it.hand_refiner_label.trim() }
+              : {}),
+            ...(typeof it.hand_guard === "string" && it.hand_guard.trim()
+              ? { hand_guard: it.hand_guard.trim() }
+              : {}),
+            ...(it.run_config &&
+            typeof it.run_config === "object" &&
+            !Array.isArray(it.run_config)
+              ? { run_config: it.run_config as Record<string, unknown> }
+              : {}),
           };
         })
         .filter((w) => Boolean(w.id))
@@ -584,6 +727,128 @@ export function normalizeColabOneWorkflowShareDetail(
       : {}),
     fashion_model_count: normalizeNonNegativeInt(rawCfg.fashion_model_count),
   };
+  const sessions: ColabOneWorkflowShareSessionView[] = Array.isArray(
+    rec.sessions,
+  )
+    ? (rec.sessions as Record<string, unknown>[])
+        .filter((it) => it && typeof it === "object")
+        .map((it) => ({
+          session_id:
+            typeof it.session_id === "string" ? it.session_id.trim() : "",
+          client_ip:
+            typeof it.client_ip === "string" ? it.client_ip.trim() : "",
+          ...(typeof it.ip_source === "string" && it.ip_source.trim()
+            ? { ip_source: it.ip_source.trim() }
+            : {}),
+          ...(typeof it.country === "string" && it.country.trim()
+            ? { country: it.country.trim().toUpperCase() }
+            : {}),
+          ...(typeof it.device === "string" && it.device.trim()
+            ? { device: it.device.trim() }
+            : {}),
+          ...(typeof it.user_agent === "string" && it.user_agent.trim()
+            ? { user_agent: it.user_agent.trim() }
+            : {}),
+          online: Boolean(it.online),
+          created_at: normalizeNonNegativeNumber(it.created_at),
+          last_seen: normalizeNonNegativeNumber(it.last_seen),
+          ...(typeof it.last_action === "string" && it.last_action.trim()
+            ? { last_action: it.last_action.trim() }
+            : {}),
+          ...(normalizeNonNegativeNumber(it.last_action_at) > 0
+            ? { last_action_at: normalizeNonNegativeNumber(it.last_action_at) }
+            : {}),
+          ...(normalizeNonNegativeInt(it.active_tasks) > 0
+            ? { active_tasks: normalizeNonNegativeInt(it.active_tasks) }
+            : {}),
+        }))
+        .filter((s) => Boolean(s.session_id))
+    : [];
+
+  const blockedIPs: ColabOneWorkflowShareBlockedIP[] = Array.isArray(
+    rec.blocked_ips,
+  )
+    ? (rec.blocked_ips as Record<string, unknown>[])
+        .filter((it) => it && typeof it === "object")
+        .map((it) => ({
+          ip: typeof it.ip === "string" ? it.ip.trim() : "",
+          blocked_at: normalizeNonNegativeNumber(it.blocked_at),
+          ...(typeof it.reason === "string" && it.reason.trim()
+            ? { reason: it.reason.trim() }
+            : {}),
+          ...(typeof it.country === "string" && it.country.trim()
+            ? { country: it.country.trim().toUpperCase() }
+            : {}),
+        }))
+        .filter((b) => Boolean(b.ip))
+    : [];
+
+  const validActors = new Set(["guest", "admin", "system"]);
+  const validCategories = new Set([
+    "access",
+    "workflow",
+    "gpu",
+    "output",
+    "ai",
+    "governance",
+  ]);
+  const validOutcomes = new Set(["ok", "blocked", "error"]);
+  const logs: ColabOneWorkflowShareAuditEntry[] = Array.isArray(rec.logs)
+    ? (rec.logs as Record<string, unknown>[])
+        .filter((it) => it && typeof it === "object")
+        .map((it) => {
+          const actorRaw =
+            typeof it.actor === "string" ? it.actor.trim() : "guest";
+          const catRaw =
+            typeof it.category === "string" ? it.category.trim() : "workflow";
+          const outRaw =
+            typeof it.outcome === "string" ? it.outcome.trim() : "ok";
+          return {
+            id: typeof it.id === "string" ? it.id.trim() : "",
+            timestamp: normalizeNonNegativeNumber(it.timestamp),
+            actor: (validActors.has(actorRaw)
+              ? actorRaw
+              : "guest") as ColabOneWorkflowShareAuditEntry["actor"],
+            category: (validCategories.has(catRaw)
+              ? catRaw
+              : "workflow") as ColabOneWorkflowShareAuditEntry["category"],
+            action: typeof it.action === "string" ? it.action.trim() : "",
+            outcome: (validOutcomes.has(outRaw)
+              ? outRaw
+              : "ok") as ColabOneWorkflowShareAuditEntry["outcome"],
+            ...(typeof it.session_id === "string" && it.session_id.trim()
+              ? { session_id: it.session_id.trim() }
+              : {}),
+            ...(typeof it.client_ip === "string" && it.client_ip.trim()
+              ? { client_ip: it.client_ip.trim() }
+              : {}),
+            ...(typeof it.ip_source === "string" && it.ip_source.trim()
+              ? { ip_source: it.ip_source.trim() }
+              : {}),
+            ...(typeof it.country === "string" && it.country.trim()
+              ? { country: it.country.trim().toUpperCase() }
+              : {}),
+            ...(typeof it.device === "string" && it.device.trim()
+              ? { device: it.device.trim() }
+              : {}),
+            summary: typeof it.summary === "string" ? it.summary.trim() : "",
+            ...(typeof it.detail === "string" && it.detail.trim()
+              ? { detail: it.detail.trim() }
+              : {}),
+            ...(typeof it.workflow_id === "string" && it.workflow_id.trim()
+              ? { workflow_id: it.workflow_id.trim() }
+              : {}),
+            ...(typeof it.task_id === "string" && it.task_id.trim()
+              ? { task_id: it.task_id.trim() }
+              : {}),
+            ...(typeof it.output_id === "string" && it.output_id.trim()
+              ? { output_id: it.output_id.trim() }
+              : {}),
+          };
+        })
+        .filter((l) => Boolean(l.id || l.summary))
+    : [];
+
   return {
     share,
     runtime_state:
@@ -601,6 +866,9 @@ export function normalizeColabOneWorkflowShareDetail(
     active_tasks: activeTasks,
     works,
     guest_config: guestConfig,
+    sessions,
+    blocked_ips: blockedIPs,
+    logs,
   };
 }
 
@@ -1176,6 +1444,9 @@ export async function colabOneWebRunWorkflowShareAction(
       : {}),
     ...(typeof payload?.kicked_count === "number"
       ? { kicked_count: normalizeNonNegativeInt(payload.kicked_count) }
+      : {}),
+    ...(typeof payload?.blocked_ip === "string" && payload.blocked_ip.trim()
+      ? { blocked_ip: payload.blocked_ip.trim() }
       : {}),
     detail,
   };

@@ -316,6 +316,7 @@ func TestFashionOutputRefineHandsOpenAIMaskAndRelayAccountIsolation(t *testing.T
 	}
 
 	// 3b. A fresh unrefined Scheme B output DOES trigger automatic background relay, deduplicates,
+	// REPLACES the unrefined original (keeping ONLY the refined output with inherited provenance/CU/GPU/seq),
 	// drops stale accountGen items, and clears cleanly on account switch.
 	savedFresh, err := ctrl.saveLocalAPIOutput(ColabOneLocalAPIOutputRecord{
 		WorkflowID:   "fashion-tryon-h3",
@@ -323,39 +324,63 @@ func TestFashionOutputRefineHandsOpenAIMaskAndRelayAccountIsolation(t *testing.T
 		Filename:     "03_背面露手.png",
 		Extension:    "png",
 		TaskID:       "album-task-002",
+		Engine:       "minimax_h3",
+		EngineLabel:  "MiniMax-H3",
+		GPUName:      "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+		CUConsumed:   0.42,
+		CURate:       14.2,
+		CreatedAt:    1765001234,
 	}, origPNG)
 	if err != nil {
 		t.Fatalf("saveLocalAPIOutput fresh: %v", err)
 	}
-	ctrl.mu.Lock()
-	ctrl.data["comfy_outputs"] = []any{
-		map[string]any{
-			"id":            savedFresh.ID,
-			"workflow_id":   savedFresh.WorkflowID,
-			"workflow_name": savedFresh.WorkflowName,
-			"kind":          "image",
-			"filename":      savedFresh.Filename,
-			"extension":     "png",
-			"mime":          "image/png",
-			"size":          savedFresh.Size,
-			"task_id":       "album-task-002",
-			"storage":       "local_api",
-			"hand_audit": map[string]any{
-				"width":           320,
-				"height":          400,
-				"audience":        "kids_toddler",
-				"refiner_engine":  "api_openai",
-				"refiner_pending": true,
-				"face_bbox":       []any{120.0, 40.0, 190.0, 110.0},
-				"hands": []any{
-					map[string]any{
-						"bbox":    []any{200.0, 130.0, 260.0, 190.0},
-						"flagged": true,
-					},
+	ctrl.recordTaskRunProvenance("album-task-002", ColabOneOutputRunConfig{
+		SchemaVersion: 1,
+		WorkflowID:    "fashion-tryon-h3",
+		WorkflowName:  "AI 模特换装棚拍",
+		Engine:        "minimax_h3",
+		EngineLabel:   "MiniMax-H3",
+		GPUName:       "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+	})
+	freshOrigMap := map[string]any{
+		"id":            savedFresh.ID,
+		"workflow_id":   savedFresh.WorkflowID,
+		"workflow_name": savedFresh.WorkflowName,
+		"kind":          "image",
+		"filename":      savedFresh.Filename,
+		"extension":     "png",
+		"mime":          "image/png",
+		"size":          savedFresh.Size,
+		"task_id":       "album-task-002",
+		"storage":       "local_api",
+		"engine":        "minimax_h3",
+		"engine_label":  "MiniMax-H3",
+		"gpu_name":      "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+		"cu_consumed":   0.42,
+		"cu_rate":       14.2,
+		"created_at":    float64(1765001234),
+		"hand_audit": map[string]any{
+			"width":           320,
+			"height":          400,
+			"audience":        "kids_toddler",
+			"refiner_engine":  "api_openai",
+			"refiner_pending": true,
+			"face_bbox":       []any{120.0, 40.0, 190.0, 110.0},
+			"hands": []any{
+				map[string]any{
+					"bbox":    []any{200.0, 130.0, 260.0, 190.0},
+					"flagged": true,
 				},
 			},
 		},
 	}
+	enrichedPreRelay := ctrl.enrichOutputsWithProvenance([]any{freshOrigMap})
+	origSeq, _ := asInt(asMap(enrichedPreRelay[0])["output_seq"])
+	if origSeq <= 0 {
+		t.Fatalf("expected positive output_seq on savedFresh before relay, got %v", origSeq)
+	}
+	ctrl.mu.Lock()
+	ctrl.data["comfy_outputs"] = enrichedPreRelay
 	ctrl.pendingHandRefineRelay = nil
 	ctrl.collectPendingAPIHandRefinementsLocked(asAnySlice(ctrl.data["comfy_outputs"]))
 	queuedCount := len(ctrl.pendingHandRefineRelay)
@@ -370,11 +395,13 @@ func TestFashionOutputRefineHandsOpenAIMaskAndRelayAccountIsolation(t *testing.T
 	// Wait briefly for background relay worker to complete (generous under -race load).
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
-		mu.Lock()
-		c := openAICalls
-		mu.Unlock()
-		if c >= 2 {
-			break
+		if ctrl.hasLocalRefinedOutputForSource(savedFresh.ID) {
+			ctrl.handRefineRelayMu.Lock()
+			busy := ctrl.handRefineRelayActive
+			ctrl.handRefineRelayMu.Unlock()
+			if !busy {
+				break
+			}
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -383,6 +410,42 @@ func TestFashionOutputRefineHandsOpenAIMaskAndRelayAccountIsolation(t *testing.T
 	mu.Unlock()
 	if afterRelayCalls != 2 {
 		t.Fatalf("expected Scheme B background relay to run 1 extra OpenAI call (total 2), got %d", afterRelayCalls)
+	}
+
+	// Verify ONLY the refined output remains for album-task-002 (unrefined savedFresh is deleted & suppressed).
+	if !ctrl.hasLocalRefinedOutputForSource(savedFresh.ID) {
+		t.Fatalf("expected hasLocalRefinedOutputForSource(%q) to remain true after replacing source", savedFresh.ID)
+	}
+	ctrl.localOutputsMu.Lock()
+	stillLocal := ctrl.localOutputsIndex != nil && ctrl.localOutputsIndex.Items[savedFresh.ID] != nil
+	ctrl.localOutputsMu.Unlock()
+	if stillLocal {
+		t.Fatalf("expected unrefined source %q removed from localOutputsIndex after relay replacement", savedFresh.ID)
+	}
+	// Even if a stale remote/Drive snapshot still reports savedFresh.ID, mergeLocalAPIOutputsForSnapshot must suppress it!
+	mergedAfterRelay := ctrl.enrichOutputsWithProvenance(ctrl.mergeLocalAPIOutputsForSnapshot([]any{freshOrigMap}))
+	var album2Outputs []map[string]any
+	for _, raw := range mergedAfterRelay {
+		m := asMap(raw)
+		if asString(m["id"]) == savedFresh.ID {
+			t.Fatalf("unrefined source %q must NOT appear after third-party relay replacement: %#v", savedFresh.ID, m)
+		}
+		if asString(m["task_id"]) == "album-task-002" {
+			album2Outputs = append(album2Outputs, m)
+		}
+	}
+	if len(album2Outputs) != 1 {
+		t.Fatalf("expected ONLY 1 refined output for album-task-002, got %d: %#v", len(album2Outputs), album2Outputs)
+	}
+	refinedOnly := album2Outputs[0]
+	if asString(refinedOnly["refined_from_output_id"]) != savedFresh.ID || !asBool(refinedOnly["replaces_source_output"]) {
+		t.Fatalf("expected replacement provenance markers on refined output, got %#v", refinedOnly)
+	}
+	refinedSeq, _ := asInt(refinedOnly["output_seq"])
+	if asString(refinedOnly["gpu_name"]) != "NVIDIA RTX PRO 6000 Blackwell Server Edition" ||
+		asString(refinedOnly["engine"]) != "minimax_h3" ||
+		refinedSeq != origSeq {
+		t.Fatalf("expected refined output to inherit gpu_name/engine/output_seq=%d, got %#v", origSeq, refinedOnly)
 	}
 
 	// Re-triggering the exact same output under the same accountGen must deduplicate (zero extra calls).

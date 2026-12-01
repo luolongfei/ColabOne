@@ -1,4 +1,11 @@
 import {
+  normalizeColabOneWorkflowPresetList,
+} from "./colabOneOutputProvenance";
+import type {
+  ColabOneOutputRunConfig,
+  ColabOneWorkflowPreset,
+} from "./types";
+import {
   ColabOneDesktop,
   events,
   type ColabOneCloseBehaviorState,
@@ -940,6 +947,9 @@ export async function colabOneRunWorkflowShareAction(
     ...(typeof res?.kicked_count === "number"
       ? { kicked_count: res.kicked_count }
       : {}),
+    ...(typeof res?.blocked_ip === "string" && res.blocked_ip.trim()
+      ? { blocked_ip: res.blocked_ip.trim() }
+      : {}),
     detail,
   };
 }
@@ -1011,6 +1021,12 @@ export async function colabOneCreateOutputShare(
     ttl_mode: req.ttl_mode || "7d",
     allow_download: Boolean(req.allow_download),
     password: req.password,
+    ...(req.source_workflow_share_id
+      ? { source_workflow_share_id: req.source_workflow_share_id }
+      : {}),
+    ...(req.source_workflow_share_label
+      ? { source_workflow_share_label: req.source_workflow_share_label }
+      : {}),
     groups: (req.groups || []).map((g) => ({
       id: g.id || "",
       title: g.title || "",
@@ -1067,6 +1083,51 @@ export function colabOneOnOutputSharesState(
   } catch {
     return () => {};
   }
+}
+
+export async function colabOneListWorkflowPresets(
+  workflowId = "",
+): Promise<ColabOneWorkflowPreset[]> {
+  const res = await colabOneCommand<{ presets?: unknown }>(
+    "workflow.presets.list",
+    workflowId ? { workflow_id: workflowId } : {},
+  );
+  return normalizeColabOneWorkflowPresetList(res);
+}
+
+export async function colabOneSaveWorkflowPreset(payload: {
+  id?: string;
+  name: string;
+  note?: string;
+  workflow_id: string;
+  workflow_name?: string;
+  config: ColabOneOutputRunConfig;
+}): Promise<{
+  preset: ColabOneWorkflowPreset | null;
+  presets: ColabOneWorkflowPreset[];
+}> {
+  const res = await colabOneCommand<{
+    preset?: unknown;
+    presets?: unknown;
+  }>("workflow.presets.save", payload as unknown as Record<string, unknown>);
+  const presets = normalizeColabOneWorkflowPresetList(res);
+  const savedList = normalizeColabOneWorkflowPresetList(
+    res?.preset ? [res.preset] : [],
+  );
+  return {
+    preset: savedList[0] || null,
+    presets,
+  };
+}
+
+export async function colabOneDeleteWorkflowPreset(
+  id: string,
+): Promise<ColabOneWorkflowPreset[]> {
+  const res = await colabOneCommand<{ presets?: unknown }>(
+    "workflow.presets.delete",
+    { id },
+  );
+  return normalizeColabOneWorkflowPresetList(res);
 }
 
 export interface ColabOneNavigatePayload {

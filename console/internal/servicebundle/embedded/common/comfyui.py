@@ -1185,6 +1185,7 @@ class WorkflowOutputRecord(BaseModel):
     drive_web_view_link: str = Field(default="", max_length=600)
     drive_mode: str = Field(default="", max_length=40)
     hand_audit: dict[str, Any] | None = None
+    run_config: dict[str, Any] | None = None
 
     @field_validator("hand_audit")
     @classmethod
@@ -1201,6 +1202,23 @@ class WorkflowOutputRecord(BaseModel):
             raise ValueError("hand_audit 元数据格式不合法") from exc
         if len(raw.encode("utf-8")) > 16384:
             raise ValueError("hand_audit 元数据超过大小上限")
+        return value
+
+    @field_validator("run_config")
+    @classmethod
+    def valid_run_config(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise ValueError("run_config 必须是字典")
+        import json as _json
+
+        try:
+            raw = _json.dumps(value, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("run_config 元数据格式不合法") from exc
+        if len(raw.encode("utf-8")) > 65536:
+            raise ValueError("run_config 元数据超过大小上限")
         return value
 
     @field_validator("filename")

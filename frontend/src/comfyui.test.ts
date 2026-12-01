@@ -6726,17 +6726,18 @@ describe("unified digital human workflow helpers", () => {
         key: "disk",
         kind: "disk",
         label: "磁盘",
-        value: "~52 GB",
+        value: "约 52 GB",
       });
-      expect(zhBadges[1].tooltip).toContain("~52 GB");
+      expect(zhBadges[1].tooltip).toContain("约 52 GB");
+      expect(zhBadges[1].value).not.toContain("~");
 
       const enBadges = buildColabOneWorkflowCardSpecBadges(fashion!, "en-US");
       expect(enBadges[0]).toMatchObject({ label: "VRAM", value: "22 GB+" });
-      expect(enBadges[1]).toMatchObject({ label: "Disk", value: "~52 GB" });
+      expect(enBadges[1]).toMatchObject({ label: "Disk", value: "about 52 GB" });
 
       const twBadges = buildColabOneWorkflowCardSpecBadges(fashion!, "zh-TW");
       expect(twBadges[0]).toMatchObject({ label: "VRAM", value: "22 GB+" });
-      expect(twBadges[1]).toMatchObject({ label: "磁碟", value: "~52 GB" });
+      expect(twBadges[1]).toMatchObject({ label: "磁碟", value: "約 52 GB" });
     });
 
     it("uses exact total model bytes when models declare size, and falls back to node/field badges for custom workflows", () => {
@@ -6846,7 +6847,7 @@ describe("unified digital human workflow helpers", () => {
       });
       expect(engineBadges[2]).toMatchObject({
         label: "磁盘",
-        value: "~78 GB",
+        value: "约 78 GB",
       });
     });
   });

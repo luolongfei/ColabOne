@@ -38,6 +38,8 @@ export interface ColabOneOutputShareCreateRequest {
   ttl_mode: ColabOneOutputShareTTLMode;
   allow_download: boolean;
   password?: string;
+  source_workflow_share_id?: string;
+  source_workflow_share_label?: string;
 }
 
 export interface ColabOneOutputShareSummary {
@@ -60,6 +62,8 @@ export interface ColabOneOutputShareSummary {
   local_url?: string;
   uses_public_host: boolean;
   can_copy_link: boolean;
+  source_workflow_share_id?: string;
+  source_workflow_share_label?: string;
 }
 
 export interface ColabOneOutputShareListState {
@@ -267,6 +271,19 @@ export function normalizeColabOneOutputShareSummary(
   }
   if (typeof rec.local_url === "string" && rec.local_url.trim()) {
     summary.local_url = rec.local_url.trim();
+  }
+  if (
+    typeof rec.source_workflow_share_id === "string" &&
+    rec.source_workflow_share_id.trim()
+  ) {
+    summary.source_workflow_share_id = rec.source_workflow_share_id.trim();
+  }
+  if (
+    typeof rec.source_workflow_share_label === "string" &&
+    rec.source_workflow_share_label.trim()
+  ) {
+    summary.source_workflow_share_label =
+      rec.source_workflow_share_label.trim();
   }
 
   return summary;

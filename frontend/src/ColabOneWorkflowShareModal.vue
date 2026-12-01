@@ -29,6 +29,7 @@ import {
   PhCopy,
   PhCpu,
   PhDownloadSimple,
+  PhExport,
   PhFileArchive,
   PhGearSix,
   PhGlobe,
@@ -37,6 +38,8 @@ import {
   PhInfo,
   PhKey,
   PhLinkSimple,
+  PhListBullets,
+  PhLock,
   PhMagnifyingGlassPlus,
   PhPause,
   PhPlay,
@@ -44,6 +47,7 @@ import {
   PhProhibit,
   PhShareNetwork,
   PhShieldCheck,
+  PhShieldWarning,
   PhSignOut,
   PhSlidersHorizontal,
   PhSparkle,
@@ -51,6 +55,7 @@ import {
   PhTrash,
   PhTreeStructure,
   PhTShirt,
+  PhUserMinus,
   PhUsers,
   PhVideoCamera,
   PhWarningCircle,
@@ -60,11 +65,13 @@ import {
 import ColabOneOutputGalleryModal, {
   type ColabOneGalleryModalItem,
 } from "./ColabOneOutputGalleryModal.vue";
+import ColabOneOutputShareModal from "./ColabOneOutputShareModal.vue";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
 import {
   colabOneExportWorkflowOutput,
   colabOneExportWorkflowOutputsZip,
   colabOneGetWorkflowShareDetail,
+  colabOneOpenOutputShare,
   colabOneOutputPreviewURL,
   colabOneRunWorkflowShareAction,
   colabOneUpdateWorkflowShare,
@@ -76,14 +83,30 @@ import {
   formatOutputSize,
   type ColabOneStudioWorkflowEntry,
 } from "./comfyui";
+import {
+  createColabOneDefaultOutputShareListState,
+  type ColabOneOutputShareCreateRequest,
+  type ColabOneOutputShareListState,
+  type ColabOneOutputShareSummary,
+} from "./colabOneOutputShare";
+import {
+  buildColabOneOutputTitleInfo,
+  buildColabOneProvenanceBadges,
+  buildPortableWorkflowConfig,
+  resolveColabOneOutputRunConfig,
+  triggerColabOneJsonDownload,
+} from "./colabOneOutputProvenance";
 import type { ColabOneWebConsoleState } from "./colabOneWebConsole";
 import {
   COLABONE_WORKFLOW_SHARE_GPU_TIERS,
   type ColabOneWorkflowShareActionKind,
   type ColabOneWorkflowShareActiveTask,
+  type ColabOneWorkflowShareAuditEntry,
+  type ColabOneWorkflowShareBlockedIP,
   type ColabOneWorkflowShareCreateRequest,
   type ColabOneWorkflowShareDetail,
   type ColabOneWorkflowShareListState,
+  type ColabOneWorkflowShareSessionView,
   type ColabOneWorkflowShareStatus,
   type ColabOneWorkflowShareSummary,
   type ColabOneWorkflowShareTTLMode,
@@ -108,6 +131,14 @@ defineOptions({
 });
 
 type ShareWorkFilter = "all" | "image" | "video" | "audio";
+type ShareLogFilter =
+  | "all"
+  | "guest"
+  | "admin"
+  | "blocked"
+  | "workflow"
+  | "output"
+  | "gpu";
 
 const CU_LIMIT_PRESETS = [50, 100, 200, 500, 0] as const;
 const DETAIL_POLL_INTERVAL_MS = 3000;
@@ -119,6 +150,12 @@ const props = withDefaults(
     workflows: WorkflowTemplate[];
     webConsoleState: ColabOneWebConsoleState;
     sharesState: ColabOneWorkflowShareListState;
+    outputSharesState?: ColabOneOutputShareListState;
+    outputShareCreating?: boolean;
+    outputShareRevokingId?: string;
+    outputShareDeletingId?: string;
+    outputShareLastCreated?: ColabOneOutputShareSummary | null;
+    copyText?: (text: string, successToast?: string) => Promise<boolean>;
     canManageWebConsole?: boolean;
     loading?: boolean;
     creating?: boolean;
@@ -131,6 +168,12 @@ const props = withDefaults(
     copyLink?: (url: string) => Promise<boolean> | boolean;
   }>(),
   {
+    outputSharesState: undefined,
+    outputShareCreating: false,
+    outputShareRevokingId: "",
+    outputShareDeletingId: "",
+    outputShareLastCreated: null,
+    copyText: undefined,
     canManageWebConsole: true,
     loading: false,
     creating: false,
@@ -153,6 +196,11 @@ const emit = defineEmits<{
   enableWebConsole: [];
   openWebConsoleSettings: [];
   refreshShares: [];
+  refreshOutputShares: [];
+  createOutputShare: [req: ColabOneOutputShareCreateRequest];
+  revokeOutputShare: [id: string];
+  deleteOutputShare: [id: string];
+  clearOutputShareCreated: [];
   notify: [
     payload: {
       text: string;
@@ -232,6 +280,18 @@ const downloadingWorksZip = ref(false);
 const downloadingGroupZipId = ref("");
 const deletingWorkId = ref("");
 const deletingGroupId = ref("");
+const expandedWorkGroupIds = ref<Record<string, boolean>>({});
+
+// Live visitors, IP blocklist & operation logs state
+const logFilter = ref<ShareLogFilter>("all");
+const logSearchQuery = ref("");
+const manualBlockIP = ref("");
+const manualBlockReason = ref("");
+
+// Admin direct output sharing modal state
+const adminOutputShareOpen = ref(false);
+const adminOutputShareTab = ref<"create" | "manage">("create");
+const adminOutputShareGroupIds = ref<string[]>([]);
 
 let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 let detailPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -345,7 +405,8 @@ const hasInnerOverlayOpen = computed<boolean>(
   () =>
     Boolean(openConfirmKey.value) ||
     galleryOpen.value ||
-    disableGpuConfirmOpen.value,
+    disableGpuConfirmOpen.value ||
+    adminOutputShareOpen.value,
 );
 
 const canCreate = computed<boolean>(
@@ -474,10 +535,129 @@ const detailWorkGroups = computed<ColabOneOutputGroup[]>(() => {
         ? w.storage
         : "runtime",
     gpu_name: w.gpu_name,
+    provider_name: w.provider_name,
     drive_exported: w.drive_exported,
+    output_seq: w.output_seq,
+    engine: w.engine,
+    engine_label: w.engine_label,
+    model_name: w.model_name,
+    fashion_model_id: w.fashion_model_id,
+    fashion_model_name: w.fashion_model_name,
+    hand_refiner: w.hand_refiner,
+    hand_refiner_label: w.hand_refiner_label,
+    hand_guard: w.hand_guard,
+    run_config: (w.run_config as WorkflowOutput["run_config"]) ?? null,
   }));
   return groupColabOneOutputs(mapped);
 });
+
+const detailSessions = computed<ColabOneWorkflowShareSessionView[]>(() =>
+  Array.isArray(detail.value?.sessions) ? detail.value!.sessions : [],
+);
+
+const detailOnlineSessionsCount = computed<number>(() =>
+  detailSessions.value.filter((s) => s.online).length,
+);
+
+const detailOnlineUniqueIPCount = computed<number>(() => {
+  const set = new Set<string>();
+  for (const s of detailSessions.value) {
+    if (s.online && s.client_ip) {
+      set.add(s.client_ip);
+    }
+  }
+  return set.size;
+});
+
+const detailBlockedIPs = computed<ColabOneWorkflowShareBlockedIP[]>(() =>
+  Array.isArray(detail.value?.blocked_ips) ? detail.value!.blocked_ips : [],
+);
+
+const detailLogs = computed<ColabOneWorkflowShareAuditEntry[]>(() =>
+  Array.isArray(detail.value?.logs) ? detail.value!.logs : [],
+);
+
+const logFilterOptions = computed<{ value: ShareLogFilter; label: string }[]>(
+  () => [
+    { value: "all", label: t("workflowShare.logFilterAll") },
+    { value: "guest", label: t("workflowShare.logFilterGuest") },
+    { value: "admin", label: t("workflowShare.logFilterAdmin") },
+    { value: "blocked", label: t("workflowShare.logFilterBlocked") },
+    { value: "workflow", label: t("workflowShare.logFilterWorkflow") },
+    { value: "output", label: t("workflowShare.logFilterOutput") },
+    { value: "gpu", label: t("workflowShare.logFilterGpu") },
+  ],
+);
+
+const filteredDetailLogs = computed<ColabOneWorkflowShareAuditEntry[]>(() => {
+  const q = logSearchQuery.value.trim().toLowerCase();
+  const mode = logFilter.value;
+  return detailLogs.value.filter((entry) => {
+    if (mode === "guest" && entry.actor !== "guest") return false;
+    if (mode === "admin" && entry.actor !== "admin") return false;
+    if (
+      mode === "blocked" &&
+      entry.outcome !== "blocked" &&
+      entry.outcome !== "error"
+    ) {
+      return false;
+    }
+    if (
+      (mode === "workflow" || mode === "output" || mode === "gpu") &&
+      entry.category !== mode
+    ) {
+      return false;
+    }
+    if (q) {
+      const hay = [
+        entry.client_ip,
+        entry.country,
+        entry.device,
+        entry.summary,
+        entry.detail,
+        entry.action,
+        entry.workflow_id,
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+});
+
+const resolvedOutputSharesState = computed<ColabOneOutputShareListState>(
+  () => props.outputSharesState || createColabOneDefaultOutputShareListState(),
+);
+
+const detailShareSourceLabel = computed<string>(() => {
+  const s = detail.value?.share;
+  if (!s) return "";
+  return (s.label || s.title || s.id || "").trim();
+});
+
+const detailHasShareableWorks = computed<boolean>(() =>
+  filteredWorkGroups.value.some((g) => groupAvailableWorkIds(g).length > 0),
+);
+
+const shareableDetailWorkGroups = computed<ColabOneOutputGroup[]>(() =>
+  detailWorkGroups.value
+    .map((group) => {
+      const availItems = group.items.filter((it) =>
+        Boolean(workById.value.get(it.id)?.available),
+      );
+      if (!availItems.length) return null;
+      return {
+        ...group,
+        items: availItems,
+        primaryCount: availItems.filter((it) => !it.is_inspect).length,
+        inspectCount: availItems.filter((it) => Boolean(it.is_inspect)).length,
+        totalSize: availItems.reduce((sum, it) => sum + (it.size || 0), 0),
+      };
+    })
+    .filter((g): g is ColabOneOutputGroup => Boolean(g)),
+);
 
 const workGroupCounts = computed(() => {
   let image = 0;
@@ -849,6 +1029,13 @@ function closeDetailView() {
   detailFormError.value = "";
   detailBasicSectionOpen.value = false;
   disableGpuConfirmOpen.value = false;
+  adminOutputShareOpen.value = false;
+  adminOutputShareGroupIds.value = [];
+  logFilter.value = "all";
+  logSearchQuery.value = "";
+  manualBlockIP.value = "";
+  manualBlockReason.value = "";
+  expandedWorkGroupIds.value = {};
   closeWorkGallery();
   workFilter.value = "all";
   openConfirmKey.value = "";
@@ -1289,13 +1476,25 @@ async function handleQuickTogglePause(share: ColabOneWorkflowShareSummary) {
 
 async function runDetailAction(
   action: ColabOneWorkflowShareActionKind,
-  extra: { task_id?: string; output_id?: string } = {},
+  extra: {
+    task_id?: string;
+    output_id?: string;
+    session_id?: string;
+    ip?: string;
+    reason?: string;
+  } = {},
 ) {
   const shareId = selectedShareId.value;
   if (!shareId || detailActionBusy.value) return;
   const request = beginDetailMutation();
   if (!request) return;
-  const busyKey = extra.task_id ? `${action}:${extra.task_id}` : action;
+  const busyKey = extra.task_id
+    ? `${action}:${extra.task_id}`
+    : extra.session_id
+      ? `${action}:${extra.session_id}`
+      : extra.ip
+        ? `${action}:${extra.ip}`
+        : action;
   detailActionBusy.value = busyKey;
   openConfirmKey.value = "";
   try {
@@ -1325,6 +1524,15 @@ async function runDetailAction(
           break;
         case "kick_sessions":
           toastText = t("workflowShare.toastSessionsKicked");
+          break;
+        case "kick_session":
+          toastText = t("workflowShare.toastSessionKicked");
+          break;
+        case "block_ip":
+          toastText = t("workflowShare.toastIpBlocked");
+          break;
+        case "unblock_ip":
+          toastText = t("workflowShare.toastIpUnblocked");
           break;
         case "reset_cu":
           toastText = t("workflowShare.toastCuReset");
@@ -1915,6 +2123,221 @@ function entrySubtitle(entry: ColabOneStudioWorkflowEntry): string {
   }
   return entry.primary.description ? tb(entry.primary.description) : "";
 }
+
+function ipSourceBadgeLabel(source?: string): string {
+  const s = (source || "").trim().toLowerCase();
+  if (s === "cf-connecting-ip" || s === "true-client-ip") return "Cloudflare";
+  if (s === "x-forwarded-for") return "Proxy";
+  return "";
+}
+
+function formatRelativeSecondsAgo(epochSec?: number): string {
+  if (!epochSec || !Number.isFinite(epochSec) || epochSec <= 0) return "";
+  const delta = Math.max(0, Math.floor(Date.now() / 1000 - epochSec));
+  if (delta <= 8) return t("workflowShare.timeJustNow");
+  if (delta < 60) return t("workflowShare.timeSecondsAgo", { count: delta });
+  const mins = Math.floor(delta / 60);
+  if (mins < 60) return t("workflowShare.timeMinutesAgo", { count: mins });
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return t("workflowShare.timeHoursAgo", { count: hrs });
+  const days = Math.floor(hrs / 24);
+  return t("workflowShare.timeDaysAgo", { count: days });
+}
+
+function formatAuditTimestamp(epochMs?: number): string {
+  if (!epochMs || !Number.isFinite(epochMs) || epochMs <= 0) return "";
+  const dt = new Date(epochMs);
+  if (Number.isNaN(dt.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+}
+
+async function handleCopyIP(ip: string) {
+  const clean = (ip || "").trim();
+  if (!clean) return;
+  try {
+    await colabOneWriteClipboard(clean);
+    emit("notify", {
+      text: t("workflowShare.toastIpCopied", { ip: clean }),
+      kind: "success",
+      dedupeKey: `workflow-share-copy-ip-${clean}`,
+    });
+  } catch (err) {
+    emit("notify", {
+      text: err instanceof Error ? err.message : String(err),
+      kind: "error",
+    });
+  }
+}
+
+function filterLogsByIP(ip: string) {
+  const clean = (ip || "").trim();
+  if (!clean) return;
+  logFilter.value = "all";
+  logSearchQuery.value = clean;
+}
+
+async function handleManualBlockIP() {
+  const ip = manualBlockIP.value.trim();
+  if (!ip) {
+    emit("notify", {
+      text: t("workflowShare.errInvalidIp"),
+      kind: "warning",
+      dedupeKey: "workflow-share-block-ip-empty",
+    });
+    return;
+  }
+  const reason = manualBlockReason.value.trim();
+  await runDetailAction("block_ip", { ip, reason });
+  if (!detailError.value) {
+    manualBlockIP.value = "";
+    manualBlockReason.value = "";
+  }
+}
+
+function isGroupSharedByAdmin(group: ColabOneOutputGroup): boolean {
+  return group.items.some((it) => Boolean(workById.value.get(it.id)?.shared_by_admin));
+}
+
+function getWorkGroupTitleInfo(group: ColabOneOutputGroup) {
+  const primary = group.items[0];
+  return buildColabOneOutputTitleInfo(
+    primary,
+    group.workflowName || group.title || t("comfy.defaultWorkflowName"),
+  );
+}
+
+function getWorkGroupProvenanceBadges(group: ColabOneOutputGroup) {
+  const primary = group.items[0];
+  if (!primary) return [];
+  return buildColabOneProvenanceBadges(
+    {
+      ...primary,
+      elapsed: group.totalElapsed || primary.elapsed,
+    },
+    {
+      engine: t("outputProvenance.labelEngine"),
+      gpu: t("outputProvenance.labelGpu"),
+      model: t("outputProvenance.labelModel"),
+      aiModel: t("outputProvenance.labelAiModel"),
+      handRefiner: t("outputProvenance.labelHandRefiner"),
+      elapsed: t("outputProvenance.labelElapsed"),
+      aspect: t("outputProvenance.labelAspect"),
+      scene: t("outputProvenance.labelScene"),
+      steps: t("outputProvenance.labelSteps"),
+      seed: t("outputProvenance.labelSeed"),
+      tts: t("outputProvenance.labelTts"),
+      vsr: t("outputProvenance.labelVsr"),
+    },
+    formatElapsedCompact,
+  );
+}
+
+function hasWorkGroupConfig(group: ColabOneOutputGroup): boolean {
+  return Boolean(resolveColabOneOutputRunConfig(group.items[0]));
+}
+
+function toggleWorkGroupProvenance(groupId: string) {
+  expandedWorkGroupIds.value = {
+    ...expandedWorkGroupIds.value,
+    [groupId]: !expandedWorkGroupIds.value[groupId],
+  };
+}
+
+function handleExportWorkGroupConfig(group: ColabOneOutputGroup) {
+  const primary = group.items[0];
+  const cfg = resolveColabOneOutputRunConfig(primary);
+  if (!cfg) return;
+  const titleInfo = getWorkGroupTitleInfo(group);
+  const portable = buildPortableWorkflowConfig(cfg, {
+    name: titleInfo.compactTitle,
+  });
+  const baseName =
+    `${titleInfo.seqLabel ? titleInfo.seqLabel.replace("#", "output-") + "-" : ""}${cfg.workflow_id || "workflow"}-config`;
+  triggerColabOneJsonDownload(portable, `${baseName}.json`);
+  emit("notify", {
+    text: t("outputProvenance.toastConfigExported"),
+    kind: "success",
+    dedupeKey: `workflow-share-export-cfg-${group.id}`,
+  });
+}
+
+function openAdminOutputShareForGroups(groupIds: string[]) {
+  if (!groupIds.length) return;
+  emit("clearOutputShareCreated");
+  emit("refreshOutputShares");
+  adminOutputShareTab.value = "create";
+  adminOutputShareGroupIds.value = [...groupIds];
+  adminOutputShareOpen.value = true;
+}
+
+function openAdminOutputShareAllAvailable() {
+  const ids = filteredWorkGroups.value
+    .filter((g) => groupAvailableWorkIds(g).length > 0)
+    .map((g) => g.id);
+  if (!ids.length) {
+    emit("notify", {
+      text: t("workflowShare.noShareableWorksHint"),
+      kind: "warning",
+      dedupeKey: "workflow-share-no-shareable-works",
+    });
+    return;
+  }
+  openAdminOutputShareForGroups(ids);
+}
+
+function openAdminOutputShareActiveGallery() {
+  const grp = activeGalleryGroup.value;
+  if (!grp) return;
+  closeWorkGallery();
+  openAdminOutputShareForGroups([grp.id]);
+}
+
+function handleExportActiveGalleryConfig() {
+  const grp = activeGalleryGroup.value;
+  if (!grp) return;
+  handleExportWorkGroupConfig(grp);
+}
+
+function closeAdminOutputShareModal() {
+  adminOutputShareOpen.value = false;
+  emit("clearOutputShareCreated");
+  if (selectedShareId.value) {
+    void fetchShareDetail(selectedShareId.value, { silent: true });
+  }
+}
+
+async function handleOpenAdminOutputSharePreview(url: string, shareId = "") {
+  try {
+    await colabOneOpenOutputShare(shareId, url, props.webConsoleState);
+  } catch (err) {
+    emit("notify", {
+      text: err instanceof Error ? err.message : String(err),
+      kind: "error",
+    });
+  }
+}
+
+watch(
+  () => props.outputShareLastCreated?.id,
+  (createdId) => {
+    if (createdId && selectedShareId.value) {
+      void fetchShareDetail(selectedShareId.value, { silent: true });
+    }
+  },
+);
+
+watch(
+  () =>
+    (props.outputSharesState?.shares || [])
+      .map((s) => `${s.id}:${s.status}`)
+      .join(","),
+  (nextSig, prevSig) => {
+    if (nextSig !== prevSig && selectedShareId.value) {
+      void fetchShareDetail(selectedShareId.value, { silent: true });
+    }
+  },
+);
 </script>
 
 <template>
@@ -2425,6 +2848,406 @@ function entrySubtitle(entry: ColabOneStudioWorkflowEntry): string {
                   <template #icon><PhStop :size="12" /></template>
                   {{ t("workflowShare.stopTaskBtn") }}
                 </AButton>
+              </div>
+            </div>
+          </section>
+
+          <!-- Section A2: Real-Time Online Visitors, Real IP & IP Blocklist -->
+          <section
+            class="co-ws-detail-card co-ws-visitors-card"
+            data-testid="workflow-share-detail-visitors-card"
+          >
+            <div class="co-ws-detail-card-head">
+              <div class="co-ws-detail-card-title-group">
+                <PhUsers :size="15" weight="duotone" class="co-ws-card-icon" />
+                <span class="co-ws-detail-card-title">
+                  {{ t("workflowShare.visitorsSectionTitle") }}
+                </span>
+                <ATag
+                  :color="detailOnlineSessionsCount > 0 ? 'success' : 'default'"
+                  :bordered="false"
+                  class="co-ws-status-tag co-ws-online-pill"
+                  data-testid="workflow-share-detail-online-pill"
+                >
+                  <span
+                    class="co-ws-presence-dot"
+                    :class="{ 'is-online': detailOnlineSessionsCount > 0 }"
+                  />
+                  <span>
+                    {{
+                      t("workflowShare.onlineSummaryPill", {
+                        online: detailOnlineSessionsCount,
+                        ips: detailOnlineUniqueIPCount,
+                      })
+                    }}
+                  </span>
+                </ATag>
+                <ATag
+                  v-if="detailSessions.length > 0"
+                  :bordered="false"
+                  class="co-ws-status-tag"
+                >
+                  {{
+                    t("workflowShare.totalSessionsPill", {
+                      count: detailSessions.length,
+                    })
+                  }}
+                </ATag>
+                <ATag
+                  v-if="detailBlockedIPs.length > 0"
+                  color="error"
+                  :bordered="false"
+                  class="co-ws-status-tag"
+                >
+                  {{
+                    t("workflowShare.blockedIpCountPill", {
+                      count: detailBlockedIPs.length,
+                    })
+                  }}
+                </ATag>
+              </div>
+            </div>
+
+            <div
+              v-if="detailSessions.length === 0"
+              class="co-ws-visitors-empty"
+              data-testid="workflow-share-visitors-empty"
+            >
+              <span>{{ t("workflowShare.visitorsEmpty") }}</span>
+            </div>
+
+            <div
+              v-else
+              class="co-ws-session-list"
+              data-testid="workflow-share-session-list"
+            >
+              <div
+                v-for="sess in detailSessions"
+                :key="sess.session_id"
+                class="co-ws-session-row"
+                :class="{ 'is-online': sess.online }"
+                :data-testid="`workflow-share-session-${sess.session_id}`"
+              >
+                <div class="co-ws-session-main">
+                  <div class="co-ws-session-head">
+                    <span
+                      class="co-ws-presence-dot"
+                      :class="{ 'is-online': sess.online }"
+                    />
+                    <span class="co-ws-session-status">
+                      {{
+                        sess.online
+                          ? t("workflowShare.visitorOnlineTag")
+                          : t("workflowShare.visitorOfflineTag")
+                      }}
+                    </span>
+                    <button
+                      type="button"
+                      class="co-ws-ip-pill"
+                      :title="t('workflowShare.copyIpTooltip')"
+                      @click="handleCopyIP(sess.client_ip)"
+                    >
+                      <span class="co-ws-mono">{{
+                        sess.client_ip || t("workflowShare.unknownIp")
+                      }}</span>
+                      <PhCopy :size="11" aria-hidden="true" />
+                    </button>
+                    <ATag
+                      v-if="sess.country"
+                      color="geekblue"
+                      :bordered="false"
+                      class="co-ws-mini-tag"
+                    >
+                      {{ sess.country }}
+                    </ATag>
+                    <ATag
+                      v-if="ipSourceBadgeLabel(sess.ip_source)"
+                      color="cyan"
+                      :bordered="false"
+                      class="co-ws-mini-tag"
+                    >
+                      {{ ipSourceBadgeLabel(sess.ip_source) }}
+                    </ATag>
+                    <span
+                      v-if="sess.device"
+                      class="co-ws-session-device"
+                      :title="sess.user_agent || sess.device"
+                    >
+                      {{ sess.device }}
+                    </span>
+                    <ATag
+                      v-if="sess.active_tasks && sess.active_tasks > 0"
+                      color="processing"
+                      :bordered="false"
+                      class="co-ws-mini-tag"
+                    >
+                      {{
+                        t("workflowShare.visitorActiveTasks", {
+                          count: sess.active_tasks,
+                        })
+                      }}
+                    </ATag>
+                  </div>
+                  <div class="co-ws-session-sub">
+                    <span>
+                      {{
+                        t("workflowShare.visitorLastSeen", {
+                          time: formatRelativeSecondsAgo(sess.last_seen),
+                        })
+                      }}
+                    </span>
+                    <span v-if="sess.last_action" class="co-ws-session-action">
+                      · {{ sess.last_action }}
+                    </span>
+                  </div>
+                </div>
+                <div class="co-ws-session-actions">
+                  <AButton
+                    v-if="sess.client_ip"
+                    size="small"
+                    type="text"
+                    :title="t('workflowShare.filterLogsByIpBtn')"
+                    @click="filterLogsByIP(sess.client_ip)"
+                  >
+                    <template #icon><PhListBullets :size="13" /></template>
+                  </AButton>
+                  <APopconfirm
+                    placement="topRight"
+                    :open="openConfirmKey === `kick:${sess.session_id}`"
+                    :title="t('workflowShare.kickSingleConfirmTitle')"
+                    :ok-text="t('workflowShare.kickSingleBtn')"
+                    :cancel-text="t('common.cancel')"
+                    :overlay-style="{ zIndex: 1080 }"
+                    :disabled="isMutating"
+                    @open-change="
+                      (val) => setConfirmOpen(`kick:${sess.session_id}`, val)
+                    "
+                    @confirm="
+                      runDetailAction('kick_session', {
+                        session_id: sess.session_id,
+                      })
+                    "
+                  >
+                    <AButton
+                      size="small"
+                      :loading="
+                        detailActionBusy === `kick_session:${sess.session_id}`
+                      "
+                      :disabled="isMutating"
+                      :data-testid="`workflow-share-kick-session-${sess.session_id}`"
+                    >
+                      <template #icon><PhUserMinus :size="13" /></template>
+                      {{ t("workflowShare.kickSingleBtn") }}
+                    </AButton>
+                  </APopconfirm>
+                  <APopconfirm
+                    v-if="sess.client_ip && sess.client_ip !== 'unknown'"
+                    placement="topRight"
+                    :open="openConfirmKey === `block:${sess.session_id}`"
+                    :title="
+                      t('workflowShare.blockIpConfirmTitle', {
+                        ip: sess.client_ip,
+                      })
+                    "
+                    :description="t('workflowShare.blockIpConfirmDesc')"
+                    :ok-text="t('workflowShare.blockIpBtn')"
+                    :cancel-text="t('common.cancel')"
+                    :ok-button-props="{ danger: true }"
+                    :overlay-style="{ zIndex: 1080 }"
+                    :disabled="isMutating"
+                    @open-change="
+                      (val) => setConfirmOpen(`block:${sess.session_id}`, val)
+                    "
+                    @confirm="
+                      runDetailAction('block_ip', { ip: sess.client_ip })
+                    "
+                  >
+                    <AButton
+                      size="small"
+                      danger
+                      ghost
+                      :loading="detailActionBusy === `block_ip:${sess.client_ip}`"
+                      :disabled="isMutating"
+                      :data-testid="`workflow-share-block-ip-${sess.session_id}`"
+                    >
+                      <template #icon><PhShieldWarning :size="13" /></template>
+                      {{ t("workflowShare.blockIpBtn") }}
+                    </AButton>
+                  </APopconfirm>
+                </div>
+              </div>
+            </div>
+
+            <!-- IP Blocklist Management -->
+            <div
+              class="co-ws-blocklist-box"
+              data-testid="workflow-share-blocklist-box"
+            >
+              <div class="co-ws-blocklist-bar">
+                <AInput
+                  v-model:value="manualBlockIP"
+                  size="small"
+                  :placeholder="t('workflowShare.blockIpPlaceholder')"
+                  class="co-ws-blocklist-ip-input"
+                  data-testid="workflow-share-manual-block-ip"
+                  @press-enter="handleManualBlockIP"
+                />
+                <AInput
+                  v-model:value="manualBlockReason"
+                  size="small"
+                  :placeholder="t('workflowShare.blockIpReasonPlaceholder')"
+                  class="co-ws-blocklist-reason-input"
+                  @press-enter="handleManualBlockIP"
+                />
+                <AButton
+                  size="small"
+                  danger
+                  :loading="detailActionBusy.startsWith('block_ip:')"
+                  :disabled="isMutating || !manualBlockIP.trim()"
+                  data-testid="workflow-share-manual-block-btn"
+                  @click="handleManualBlockIP"
+                >
+                  <template #icon><PhProhibit :size="13" /></template>
+                  {{ t("workflowShare.blockIpAddBtn") }}
+                </AButton>
+              </div>
+              <div
+                v-if="detailBlockedIPs.length > 0"
+                class="co-ws-blocked-chips"
+              >
+                <div
+                  v-for="blk in detailBlockedIPs"
+                  :key="blk.ip"
+                  class="co-ws-blocked-chip"
+                  :data-testid="`workflow-share-blocked-${blk.ip}`"
+                >
+                  <span class="co-ws-mono">{{ blk.ip }}</span>
+                  <span v-if="blk.country" class="co-ws-blocked-cc">
+                    {{ blk.country }}
+                  </span>
+                  <span v-if="blk.reason" class="co-ws-blocked-reason">
+                    {{ blk.reason }}
+                  </span>
+                  <AButton
+                    size="small"
+                    type="link"
+                    :loading="detailActionBusy === `unblock_ip:${blk.ip}`"
+                    :disabled="isMutating"
+                    :data-testid="`workflow-share-unblock-ip-${blk.ip}`"
+                    @click="runDetailAction('unblock_ip', { ip: blk.ip })"
+                  >
+                    {{ t("workflowShare.unblockIpBtn") }}
+                  </AButton>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Section A3: Real-Time Operation Logs -->
+          <section
+            class="co-ws-detail-card co-ws-logs-card"
+            data-testid="workflow-share-detail-logs-card"
+          >
+            <div class="co-ws-detail-card-head co-ws-logs-head">
+              <div class="co-ws-detail-card-title-group">
+                <PhListBullets
+                  :size="15"
+                  weight="duotone"
+                  class="co-ws-card-icon"
+                />
+                <span class="co-ws-detail-card-title">
+                  {{
+                    t("workflowShare.logsSectionTitle", {
+                      count: detailLogs.length,
+                    })
+                  }}
+                </span>
+              </div>
+              <div class="co-ws-logs-toolbar">
+                <ASegmented
+                  v-model:value="logFilter"
+                  :options="logFilterOptions"
+                  size="small"
+                  class="co-ws-logs-filter"
+                />
+                <AInput
+                  v-model:value="logSearchQuery"
+                  size="small"
+                  allow-clear
+                  :placeholder="t('workflowShare.logsSearchPlaceholder')"
+                  class="co-ws-logs-search"
+                  data-testid="workflow-share-logs-search"
+                />
+              </div>
+            </div>
+
+            <div
+              v-if="filteredDetailLogs.length === 0"
+              class="co-ws-visitors-empty"
+              data-testid="workflow-share-logs-empty"
+            >
+              <span>{{ t("workflowShare.logsEmpty") }}</span>
+            </div>
+
+            <div
+              v-else
+              class="co-ws-log-list"
+              data-testid="workflow-share-log-list"
+            >
+              <div
+                v-for="entry in filteredDetailLogs"
+                :key="entry.id"
+                class="co-ws-log-row"
+                :class="`is-${entry.outcome}`"
+              >
+                <span class="co-ws-log-time co-ws-mono">
+                  {{ formatAuditTimestamp(entry.timestamp) }}
+                </span>
+                <ATag
+                  :color="entry.actor === 'admin' ? 'purple' : 'blue'"
+                  :bordered="false"
+                  class="co-ws-mini-tag co-ws-log-actor"
+                >
+                  {{
+                    entry.actor === "admin"
+                      ? t("workflowShare.logActorAdmin")
+                      : t("workflowShare.logActorGuest")
+                  }}
+                </ATag>
+                <button
+                  v-if="entry.client_ip"
+                  type="button"
+                  class="co-ws-log-ip co-ws-mono"
+                  :title="t('workflowShare.filterLogsByIpBtn')"
+                  @click="filterLogsByIP(entry.client_ip)"
+                >
+                  {{ entry.client_ip }}
+                  <span v-if="entry.country" class="co-ws-log-cc">
+                    {{ entry.country }}
+                  </span>
+                </button>
+                <ATag
+                  v-if="entry.outcome === 'blocked'"
+                  color="warning"
+                  :bordered="false"
+                  class="co-ws-mini-tag"
+                >
+                  {{ t("workflowShare.logOutcomeBlocked") }}
+                </ATag>
+                <ATag
+                  v-else-if="entry.outcome === 'error'"
+                  color="error"
+                  :bordered="false"
+                  class="co-ws-mini-tag"
+                >
+                  {{ t("workflowShare.logOutcomeError") }}
+                </ATag>
+                <div class="co-ws-log-body">
+                  <span class="co-ws-log-summary">{{ entry.summary }}</span>
+                  <span v-if="entry.detail" class="co-ws-log-detail">
+                    {{ entry.detail }}
+                  </span>
+                </div>
               </div>
             </div>
           </section>
@@ -2980,6 +3803,17 @@ function entrySubtitle(entry: ColabOneStudioWorkflowEntry): string {
                   @change="onWorkFilterChange"
                 />
                 <AButton
+                  v-if="detailHasShareableWorks"
+                  size="small"
+                  type="primary"
+                  ghost
+                  data-testid="workflow-share-works-share-all-btn"
+                  @click="openAdminOutputShareAllAvailable"
+                >
+                  <template #icon><PhShareNetwork :size="13" /></template>
+                  {{ t("workflowShare.shareGuestWorksAllBtn") }}
+                </AButton>
+                <AButton
                   v-if="availableFilteredWorkIds.length > 0"
                   size="small"
                   :loading="downloadingWorksZip"
@@ -3141,17 +3975,9 @@ function entrySubtitle(entry: ColabOneStudioWorkflowEntry): string {
                   <div class="co-ws-work-meta">
                     <span
                       class="co-ws-work-filename"
-                      :title="
-                        group.workflowName ||
-                        group.title ||
-                        t('comfy.defaultWorkflowName')
-                      "
+                      :title="getWorkGroupTitleInfo(group).fullTooltip"
                     >
-                      {{
-                        group.workflowName ||
-                        group.title ||
-                        t("comfy.defaultWorkflowName")
-                      }}
+                      {{ getWorkGroupTitleInfo(group).compactTitle }}
                     </span>
                     <div class="co-ws-work-sub">
                       <span>{{ formatEpochShort(group.createdAt) }}</span>
@@ -3159,18 +3985,80 @@ function entrySubtitle(entry: ColabOneStudioWorkflowEntry): string {
                         {{ formatOutputSize(group.totalSize) }}
                       </span>
                     </div>
-                    <ATag
-                      v-if="group.inspectCount > 0"
-                      color="gold"
-                      :bordered="false"
-                      class="co-ws-inspect-tag"
+                    <div class="co-ws-work-badges-inline" @click.stop>
+                      <ATag
+                        v-if="isGroupSharedByAdmin(group)"
+                        color="success"
+                        :bordered="false"
+                        class="co-ws-inspect-tag"
+                        data-testid="workflow-share-work-admin-shared-tag"
+                      >
+                        <PhLock :size="10" aria-hidden="true" />
+                        <span>{{ t("workflowShare.workAdminSharedBadge") }}</span>
+                      </ATag>
+                      <ATag
+                        v-if="group.inspectCount > 0"
+                        color="gold"
+                        :bordered="false"
+                        class="co-ws-inspect-tag"
+                      >
+                        {{
+                          t("outputGallery.inspectIncludedHint", {
+                            count: group.inspectCount,
+                          })
+                        }}
+                      </ATag>
+                      <button
+                        v-if="getWorkGroupProvenanceBadges(group).length > 0"
+                        type="button"
+                        class="co-ws-prov-toggle"
+                        @click="toggleWorkGroupProvenance(group.id)"
+                      >
+                        <span>
+                          {{
+                            expandedWorkGroupIds[group.id]
+                              ? t("outputProvenance.collapseBadges")
+                              : t("outputProvenance.expandBadges")
+                          }}
+                        </span>
+                        <PhCaretUp
+                          v-if="expandedWorkGroupIds[group.id]"
+                          :size="11"
+                        />
+                        <PhCaretDown v-else :size="11" />
+                      </button>
+                    </div>
+                    <div
+                      v-if="
+                        expandedWorkGroupIds[group.id] &&
+                        getWorkGroupProvenanceBadges(group).length > 0
+                      "
+                      class="co-ws-prov-drawer"
+                      @click.stop
                     >
-                      {{
-                        t("outputGallery.inspectIncludedHint", {
-                          count: group.inspectCount,
-                        })
-                      }}
-                    </ATag>
+                      <div class="co-ws-prov-badges">
+                        <span
+                          v-for="badge in getWorkGroupProvenanceBadges(group)"
+                          :key="badge.key"
+                          class="co-ws-prov-badge"
+                          :class="`is-${badge.kind}`"
+                          :title="badge.tooltip || `${badge.label}: ${badge.value}`"
+                        >
+                          <span class="co-ws-prov-k">{{ badge.label }}</span>
+                          <span class="co-ws-prov-v">{{ badge.value }}</span>
+                        </span>
+                      </div>
+                      <AButton
+                        v-if="hasWorkGroupConfig(group)"
+                        size="small"
+                        type="link"
+                        class="co-ws-prov-export-btn"
+                        @click="handleExportWorkGroupConfig(group)"
+                      >
+                        <template #icon><PhExport :size="12" /></template>
+                        {{ t("outputProvenance.exportConfigShort") }}
+                      </AButton>
+                    </div>
                   </div>
 
                   <div class="co-ws-work-actions" @click.stop>
@@ -3185,6 +4073,16 @@ function entrySubtitle(entry: ColabOneStudioWorkflowEntry): string {
                       {{ t("outputGallery.openAlbumShort") }}
                     </AButton>
                     <div class="co-ws-work-action-icons">
+                      <AButton
+                        v-if="groupAvailableWorkIds(group).length > 0"
+                        size="small"
+                        :title="t('workflowShare.shareGuestWorkBtn')"
+                        :aria-label="t('workflowShare.shareGuestWorkBtn')"
+                        :data-testid="`workflow-share-admin-share-album-${group.id}`"
+                        @click="openAdminOutputShareForGroups([group.id])"
+                      >
+                        <template #icon><PhShareNetwork :size="13" /></template>
+                      </AButton>
                       <AButton
                         v-if="groupAvailableWorkIds(group).length > 0"
                         size="small"
@@ -3343,18 +4241,80 @@ function entrySubtitle(entry: ColabOneStudioWorkflowEntry): string {
                   <div class="co-ws-work-meta">
                     <span
                       class="co-ws-work-filename"
-                      :title="group.items[0].filename"
+                      :title="getWorkGroupTitleInfo(group).fullTooltip"
                     >
-                      {{ group.items[0].filename }}
+                      {{ getWorkGroupTitleInfo(group).compactTitle }}
                     </span>
-                    <span class="co-ws-work-wf">
-                      {{ group.workflowName || group.title }}
+                    <span class="co-ws-work-wf" :title="group.items[0].filename">
+                      {{ group.items[0].filename }}
                     </span>
                     <div class="co-ws-work-sub">
                       <span>{{ formatEpochShort(group.createdAt) }}</span>
                       <span v-if="group.totalSize > 0">
                         {{ formatOutputSize(group.totalSize) }}
                       </span>
+                    </div>
+                    <div class="co-ws-work-badges-inline" @click.stop>
+                      <ATag
+                        v-if="isGroupSharedByAdmin(group)"
+                        color="success"
+                        :bordered="false"
+                        class="co-ws-inspect-tag"
+                        data-testid="workflow-share-work-admin-shared-tag"
+                      >
+                        <PhLock :size="10" aria-hidden="true" />
+                        <span>{{ t("workflowShare.workAdminSharedBadge") }}</span>
+                      </ATag>
+                      <button
+                        v-if="getWorkGroupProvenanceBadges(group).length > 0"
+                        type="button"
+                        class="co-ws-prov-toggle"
+                        @click="toggleWorkGroupProvenance(group.id)"
+                      >
+                        <span>
+                          {{
+                            expandedWorkGroupIds[group.id]
+                              ? t("outputProvenance.collapseBadges")
+                              : t("outputProvenance.expandBadges")
+                          }}
+                        </span>
+                        <PhCaretUp
+                          v-if="expandedWorkGroupIds[group.id]"
+                          :size="11"
+                        />
+                        <PhCaretDown v-else :size="11" />
+                      </button>
+                    </div>
+                    <div
+                      v-if="
+                        expandedWorkGroupIds[group.id] &&
+                        getWorkGroupProvenanceBadges(group).length > 0
+                      "
+                      class="co-ws-prov-drawer"
+                      @click.stop
+                    >
+                      <div class="co-ws-prov-badges">
+                        <span
+                          v-for="badge in getWorkGroupProvenanceBadges(group)"
+                          :key="badge.key"
+                          class="co-ws-prov-badge"
+                          :class="`is-${badge.kind}`"
+                          :title="badge.tooltip || `${badge.label}: ${badge.value}`"
+                        >
+                          <span class="co-ws-prov-k">{{ badge.label }}</span>
+                          <span class="co-ws-prov-v">{{ badge.value }}</span>
+                        </span>
+                      </div>
+                      <AButton
+                        v-if="hasWorkGroupConfig(group)"
+                        size="small"
+                        type="link"
+                        class="co-ws-prov-export-btn"
+                        @click="handleExportWorkGroupConfig(group)"
+                      >
+                        <template #icon><PhExport :size="12" /></template>
+                        {{ t("outputProvenance.exportConfigShort") }}
+                      </AButton>
                     </div>
                   </div>
 
@@ -3372,6 +4332,16 @@ function entrySubtitle(entry: ColabOneStudioWorkflowEntry): string {
                       {{ t("outputGallery.openAlbumShort") }}
                     </AButton>
                     <div class="co-ws-work-action-icons">
+                      <AButton
+                        v-if="workById.get(group.items[0].id)?.available"
+                        size="small"
+                        :title="t('workflowShare.shareGuestWorkBtn')"
+                        :aria-label="t('workflowShare.shareGuestWorkBtn')"
+                        :data-testid="`workflow-share-admin-share-work-${group.items[0].id}`"
+                        @click="openAdminOutputShareForGroups([group.id])"
+                      >
+                        <template #icon><PhShareNetwork :size="13" /></template>
+                      </AButton>
                       <AButton
                         v-if="workById.get(group.items[0].id)?.available"
                         size="small"
@@ -4067,6 +5037,22 @@ function entrySubtitle(entry: ColabOneStudioWorkflowEntry): string {
                   </span>
                   <span class="co-ws-meta-dot" aria-hidden="true">·</span>
                   <span class="co-ws-meta-item">
+                    <span
+                      class="co-ws-presence-dot"
+                      :class="{ 'is-online': share.online_sessions > 0 }"
+                    />
+                    <span
+                      :class="{ 'co-ws-online-text': share.online_sessions > 0 }"
+                    >
+                      {{
+                        t("workflowShare.metaOnlineNow", {
+                          count: share.online_sessions,
+                        })
+                      }}
+                    </span>
+                  </span>
+                  <span class="co-ws-meta-dot" aria-hidden="true">·</span>
+                  <span class="co-ws-meta-item">
                     <PhUsers :size="13" aria-hidden="true" />
                     <span>
                       {{
@@ -4076,6 +5062,19 @@ function entrySubtitle(entry: ColabOneStudioWorkflowEntry): string {
                       }}
                     </span>
                   </span>
+                  <template v-if="share.blocked_ip_count > 0">
+                    <span class="co-ws-meta-dot" aria-hidden="true">·</span>
+                    <span class="co-ws-meta-item co-ws-blocked-meta">
+                      <PhShieldWarning :size="13" aria-hidden="true" />
+                      <span>
+                        {{
+                          t("workflowShare.blockedIpCountPill", {
+                            count: share.blocked_ip_count,
+                          })
+                        }}
+                      </span>
+                    </span>
+                  </template>
                   <span class="co-ws-meta-dot" aria-hidden="true">·</span>
                   <span class="co-ws-meta-item">
                     <PhImage :size="13" aria-hidden="true" />
@@ -4285,6 +5284,10 @@ function entrySubtitle(entry: ColabOneStudioWorkflowEntry): string {
       :allow-download="true"
       :allow-zip-download="galleryAvailableIds.length > 0"
       :allow-delete="!isMutating || Boolean(deletingWorkId)"
+      :allow-share="galleryAvailableIds.length > 0"
+      :allow-export-config="
+        Boolean(activeGalleryGroup && hasWorkGroupConfig(activeGalleryGroup))
+      "
       :can-delete-item="() => true"
       :downloading-item-id="downloadingWorkId"
       :downloading-zip="Boolean(downloadingGroupZipId) || downloadingWorksZip"
@@ -4297,6 +5300,35 @@ function entrySubtitle(entry: ColabOneStudioWorkflowEntry): string {
       @download-item="handleDownloadWorkItem"
       @download-zip="handleDownloadActiveGalleryZip"
       @delete-item="handleDeleteWorkItem"
+      @share-album="openAdminOutputShareActiveGallery"
+      @export-config="handleExportActiveGalleryConfig"
+    />
+
+    <!-- Admin Output Gallery Share Modal (Recorded under Admin Account) -->
+    <ColabOneOutputShareModal
+      :open="adminOutputShareOpen"
+      :initial-tab="adminOutputShareTab"
+      :all-groups="shareableDetailWorkGroups"
+      :initial-group-ids="adminOutputShareGroupIds"
+      :shares-state="resolvedOutputSharesState"
+      :web-console-state="webConsoleState"
+      :resolve-media-src="(item) => workPreviewUrls[item.id] || ''"
+      :can-enable-web-console="canManageWebConsole"
+      :enabling-web-console="enablingWebConsole"
+      :creating="outputShareCreating"
+      :revoking-id="outputShareRevokingId"
+      :deleting-id="outputShareDeletingId"
+      :last-created-share="outputShareLastCreated ?? null"
+      :copy-text="copyText"
+      :source-workflow-share-id="selectedShareId"
+      :source-workflow-share-label="detailShareSourceLabel"
+      @close="closeAdminOutputShareModal"
+      @enable-web-console="emit('enableWebConsole')"
+      @create="emit('createOutputShare', $event)"
+      @revoke="emit('revokeOutputShare', $event)"
+      @delete="emit('deleteOutputShare', $event)"
+      @open-url="handleOpenAdminOutputSharePreview"
+      @request-load="(item) => ensureWorkPreviewLoaded(item.id)"
     />
   </AModal>
 </template>
@@ -5902,5 +6934,351 @@ function entrySubtitle(entry: ColabOneStudioWorkflowEntry): string {
     padding-inline: 4px;
     font-size: 11.5px;
   }
+}
+
+/* Real-Time Visitors, Real IP, Blocklist & Operation Logs */
+.co-ws-presence-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--co-muted-text, #64748b);
+  flex-shrink: 0;
+}
+
+.co-ws-presence-dot.is-online {
+  background: #22c55e;
+  box-shadow: 0 0 0 3px color-mix(in srgb, #22c55e 26%, transparent);
+}
+
+.co-ws-online-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.co-ws-online-text {
+  color: #22c55e;
+  font-weight: 600;
+}
+
+.co-ws-blocked-meta {
+  color: #ef4444;
+}
+
+.co-ws-visitors-empty {
+  padding: 12px 14px;
+  font-size: 12px;
+  color: var(--co-secondary-text);
+  text-align: center;
+  border: 1px dashed var(--co-border);
+  border-radius: 8px;
+}
+
+.co-ws-session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.co-ws-session-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.06));
+}
+
+.co-ws-session-row.is-online {
+  border-color: color-mix(in srgb, #22c55e 36%, var(--co-border));
+  background: color-mix(in srgb, #22c55e 6%, var(--co-surface-subtle, transparent));
+}
+
+.co-ws-session-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.co-ws-session-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.co-ws-session-status {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--co-text);
+}
+
+.co-ws-ip-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface, transparent);
+  color: var(--co-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.co-ws-ip-pill:hover {
+  border-color: var(--co-accent, #38bdf8);
+  color: var(--co-accent-strong, #38bdf8);
+}
+
+.co-ws-session-device {
+  font-size: 11.5px;
+  color: var(--co-secondary-text);
+}
+
+.co-ws-session-sub {
+  font-size: 11.5px;
+  color: var(--co-secondary-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-ws-session-action {
+  color: var(--co-text);
+}
+
+.co-ws-session-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.co-ws-blocklist-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--co-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.co-ws-blocklist-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-ws-blocklist-ip-input {
+  width: 190px;
+}
+
+.co-ws-blocklist-reason-input {
+  flex: 1;
+  min-width: 160px;
+}
+
+.co-ws-blocked-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.co-ws-blocked-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  border: 1px solid color-mix(in srgb, #ef4444 35%, var(--co-border));
+  background: color-mix(in srgb, #ef4444 8%, transparent);
+}
+
+.co-ws-blocked-cc {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--co-secondary-text);
+}
+
+.co-ws-blocked-reason {
+  font-size: 11px;
+  color: var(--co-secondary-text);
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-ws-logs-head {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.co-ws-logs-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.co-ws-logs-search {
+  width: 180px;
+}
+
+.co-ws-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 290px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.co-ws-log-row {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.04));
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.co-ws-log-row.is-blocked {
+  border-color: color-mix(in srgb, #f59e0b 38%, var(--co-border));
+  background: color-mix(in srgb, #f59e0b 7%, transparent);
+}
+
+.co-ws-log-row.is-error {
+  border-color: color-mix(in srgb, #ef4444 38%, var(--co-border));
+  background: color-mix(in srgb, #ef4444 7%, transparent);
+}
+
+.co-ws-log-time {
+  font-size: 11px;
+  color: var(--co-secondary-text);
+  white-space: nowrap;
+}
+
+.co-ws-log-ip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--co-border);
+  background: transparent;
+  color: var(--co-text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.co-ws-log-ip:hover {
+  border-color: var(--co-accent, #38bdf8);
+}
+
+.co-ws-log-cc {
+  font-size: 10px;
+  color: var(--co-secondary-text);
+}
+
+.co-ws-log-body {
+  flex: 1;
+  min-width: 180px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.co-ws-log-summary {
+  color: var(--co-text);
+  word-break: break-word;
+}
+
+.co-ws-log-detail {
+  font-size: 11px;
+  color: var(--co-secondary-text);
+  word-break: break-word;
+}
+
+.co-ws-work-badges-inline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 3px;
+}
+
+.co-ws-prov-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--co-border);
+  background: transparent;
+  color: var(--co-secondary-text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.co-ws-prov-toggle:hover {
+  color: var(--co-text);
+  border-color: var(--co-accent, #38bdf8);
+}
+
+.co-ws-prov-drawer {
+  margin-top: 5px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.06));
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.co-ws-prov-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.co-ws-prov-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface, transparent);
+}
+
+.co-ws-prov-k {
+  color: var(--co-secondary-text);
+}
+
+.co-ws-prov-v {
+  color: var(--co-text);
+  font-weight: 500;
+}
+
+.co-ws-prov-export-btn {
+  align-self: flex-start;
+  padding: 0 2px;
+  height: auto;
+  font-size: 11px;
 }
 </style>

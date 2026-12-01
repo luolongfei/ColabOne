@@ -111,12 +111,15 @@ type ColabOneWorkflowShareUpdateRequest struct {
 }
 
 // ColabOneWorkflowShareActionRequest requests an immediate host governance action
-// on a workflow share (pause, resume, cancel tasks, release GPU, kick sessions, reset CU, delete output).
+// on a workflow share (pause, resume, cancel tasks, release GPU, kick sessions, block/unblock IP, reset CU, delete output).
 type ColabOneWorkflowShareActionRequest struct {
 	Action    string   `json:"action"`
 	TaskID    string   `json:"task_id,omitempty"`
 	OutputID  string   `json:"output_id,omitempty"`
 	OutputIDs []string `json:"output_ids,omitempty"`
+	SessionID string   `json:"session_id,omitempty"`
+	IP        string   `json:"ip,omitempty"`
+	Reason    string   `json:"reason,omitempty"`
 }
 
 // ColabOneWorkflowShareActiveTask describes a running or queued task belonging to a share.
@@ -130,6 +133,8 @@ type ColabOneWorkflowShareActiveTask struct {
 	Message        string  `json:"message,omitempty"`
 	Summary        string  `json:"summary,omitempty"`
 	LocalAPI       bool    `json:"local_api"`
+	SessionID      string  `json:"session_id,omitempty"`
+	ClientIP       string  `json:"client_ip,omitempty"`
 	CreatedAt      float64 `json:"created_at,omitempty"`
 	ElapsedSeconds float64 `json:"elapsed_seconds,omitempty"`
 	QueuePosition  int     `json:"queue_position,omitempty"`
@@ -137,25 +142,38 @@ type ColabOneWorkflowShareActiveTask struct {
 
 // ColabOneWorkflowShareWorkItem describes a generated work belonging to a workflow share.
 type ColabOneWorkflowShareWorkItem struct {
-	ID            string  `json:"id"`
-	WorkflowID    string  `json:"workflow_id,omitempty"`
-	WorkflowName  string  `json:"workflow_name,omitempty"`
-	Kind          string  `json:"kind"`
-	Filename      string  `json:"filename"`
-	Extension     string  `json:"extension,omitempty"`
-	Mime          string  `json:"mime,omitempty"`
-	Size          int64   `json:"size"`
-	CreatedAt     float64 `json:"created_at"`
-	Elapsed       float64 `json:"elapsed,omitempty"`
-	TaskID        string  `json:"task_id,omitempty"`
-	PromptID      string  `json:"prompt_id,omitempty"`
-	IsInspect     bool    `json:"is_inspect,omitempty"`
-	Storage       string  `json:"storage,omitempty"`
-	GPUName       string  `json:"gpu_name,omitempty"`
-	ProviderName  string  `json:"provider_name,omitempty"`
-	DriveExported bool    `json:"drive_exported,omitempty"`
-	Available     bool    `json:"available"`
-	Availability  string  `json:"availability"`
+	ID               string         `json:"id"`
+	WorkflowID       string         `json:"workflow_id,omitempty"`
+	WorkflowName     string         `json:"workflow_name,omitempty"`
+	Kind             string         `json:"kind"`
+	Filename         string         `json:"filename"`
+	Extension        string         `json:"extension,omitempty"`
+	Mime             string         `json:"mime,omitempty"`
+	Size             int64          `json:"size"`
+	CreatedAt        float64        `json:"created_at"`
+	Elapsed          float64        `json:"elapsed,omitempty"`
+	TaskID           string         `json:"task_id,omitempty"`
+	PromptID         string         `json:"prompt_id,omitempty"`
+	IsInspect        bool           `json:"is_inspect,omitempty"`
+	Storage          string         `json:"storage,omitempty"`
+	GPUName          string         `json:"gpu_name,omitempty"`
+	ProviderName     string         `json:"provider_name,omitempty"`
+	DriveExported    bool           `json:"drive_exported,omitempty"`
+	Available        bool           `json:"available"`
+	Availability     string         `json:"availability"`
+	SharedByAdmin    bool           `json:"shared_by_admin,omitempty"`
+	AdminShareCount  int            `json:"admin_share_count,omitempty"`
+	AdminShareIDs    []string       `json:"admin_share_ids,omitempty"`
+	OutputSeq        int            `json:"output_seq,omitempty"`
+	Engine           string         `json:"engine,omitempty"`
+	EngineLabel      string         `json:"engine_label,omitempty"`
+	ModelName        string         `json:"model_name,omitempty"`
+	FashionModelID   string         `json:"fashion_model_id,omitempty"`
+	FashionModelName string         `json:"fashion_model_name,omitempty"`
+	HandRefiner      string         `json:"hand_refiner,omitempty"`
+	HandRefinerLabel string         `json:"hand_refiner_label,omitempty"`
+	HandGuard        string         `json:"hand_guard,omitempty"`
+	RunConfig        map[string]any `json:"run_config,omitempty"`
 }
 
 // ColabOneWorkflowShareGuestConfig provides a read-only, secret-redacted overview
@@ -168,16 +186,19 @@ type ColabOneWorkflowShareGuestConfig struct {
 	FashionModelCount    int    `json:"fashion_model_count"`
 }
 
-// ColabOneWorkflowShareDetail aggregates live tasks, governance policy, guest config overview,
-// and generated works history for the host Share Detail View.
+// ColabOneWorkflowShareDetail aggregates live tasks, visitors, blocked IPs, operation logs,
+// governance policy, guest config overview, and generated works history for the host Share Detail View.
 type ColabOneWorkflowShareDetail struct {
-	Share          ColabOneWorkflowShareSummary      `json:"share"`
-	RuntimeState   string                            `json:"runtime_state"`
-	RuntimeGPUName string                            `json:"runtime_gpu_name,omitempty"`
-	RuntimeRate    float64                           `json:"runtime_rate,omitempty"`
-	ActiveTasks    []ColabOneWorkflowShareActiveTask `json:"active_tasks"`
-	Works          []ColabOneWorkflowShareWorkItem   `json:"works"`
-	GuestConfig    ColabOneWorkflowShareGuestConfig  `json:"guest_config"`
+	Share          ColabOneWorkflowShareSummary       `json:"share"`
+	RuntimeState   string                             `json:"runtime_state"`
+	RuntimeGPUName string                             `json:"runtime_gpu_name,omitempty"`
+	RuntimeRate    float64                            `json:"runtime_rate,omitempty"`
+	ActiveTasks    []ColabOneWorkflowShareActiveTask  `json:"active_tasks"`
+	Works          []ColabOneWorkflowShareWorkItem    `json:"works"`
+	GuestConfig    ColabOneWorkflowShareGuestConfig   `json:"guest_config"`
+	Sessions       []ColabOneWorkflowShareSessionView `json:"sessions"`
+	BlockedIPs     []ColabOneWorkflowShareBlockedIP   `json:"blocked_ips"`
+	Logs           []ColabOneWorkflowShareAuditEntry  `json:"logs"`
 }
 
 // ColabOneWorkflowShareActionResult reports the outcome of a host governance action.
@@ -188,6 +209,7 @@ type ColabOneWorkflowShareActionResult struct {
 	CancelledIDs []string                    `json:"cancelled_ids,omitempty"`
 	GPUReleased  bool                        `json:"gpu_released,omitempty"`
 	KickedCount  int                         `json:"kicked_count,omitempty"`
+	BlockedIP    string                      `json:"blocked_ip,omitempty"`
 	Detail       ColabOneWorkflowShareDetail `json:"detail"`
 }
 
@@ -381,6 +403,27 @@ func populateShareOutputOwnerMeta(owner *colabOneShareOutputOwner, outMap map[st
 	setStr(&owner.Storage, "storage")
 	setStr(&owner.GPUName, "gpu_name")
 	setStr(&owner.ProviderName, "provider_name")
+	setStr(&owner.Engine, "engine")
+	setStr(&owner.EngineLabel, "engine_label")
+	setStr(&owner.ModelName, "model_name")
+	setStr(&owner.FashionModelID, "fashion_model_id")
+	setStr(&owner.FashionModelName, "fashion_model_name")
+	setStr(&owner.HandRefiner, "hand_refiner")
+	setStr(&owner.HandRefinerLabel, "hand_refiner_label")
+	setStr(&owner.HandGuard, "hand_guard")
+	if seq := int(shareAsFloat64(outMap["output_seq"])); seq > 0 && owner.OutputSeq != seq {
+		owner.OutputSeq = seq
+		changed = true
+	}
+	if rc := shareAsMap(outMap["run_config"]); len(rc) > 0 && len(owner.RunConfig) == 0 {
+		if raw, err := json.Marshal(rc); err == nil {
+			var cloned map[string]any
+			if json.Unmarshal(raw, &cloned) == nil && len(cloned) > 0 {
+				owner.RunConfig = cloned
+				changed = true
+			}
+		}
+	}
 	if shareAsBool(outMap["is_inspect"]) && !owner.IsInspect {
 		owner.IsInspect = true
 		changed = true
@@ -582,6 +625,27 @@ func (w *ColabOneWebConsole) updateWorkflowShareForRequest(
 	}
 
 	w.logActivity(fmt.Sprintf("已更新工作流分享 %s 的权限与配额配置", shareID), "info")
+	auditAct := "admin.update"
+	auditSum := "管理员更新分享权限与配额配置"
+	if req.Paused != nil && req.Label == nil && req.Title == nil && req.WorkflowIDs == nil &&
+		req.AllowGPUUse == nil && req.AllowGPUStart == nil && req.CULimit == nil &&
+		req.AllowedGPUs == nil && req.AllowExternalAPI == nil && req.AllowDownloadOutput == nil &&
+		req.AllowDeleteOutput == nil && req.AllowDriveExport == nil {
+		if *req.Paused {
+			auditAct = "admin.pause"
+			auditSum = "管理员临时暂停此工作流分享"
+		} else {
+			auditAct = "admin.resume"
+			auditSum = "管理员恢复此工作流分享"
+		}
+	}
+	w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+		Actor:    "admin",
+		Category: "governance",
+		Action:   auditAct,
+		Outcome:  "ok",
+		Summary:  auditSum,
+	})
 	w.emitWorkflowSharesChange(w.WorkflowSharesState())
 	return w.getWorkflowShareDetailForRequest(ctx, shareID, r)
 }
@@ -678,6 +742,17 @@ func (w *ColabOneWebConsole) getWorkflowShareDetailForRequest(
 			trackedTasksCopy[tid] = tt
 		}
 	}
+	blockedIPsCopy := append([]ColabOneWorkflowShareBlockedIP{}, rec.BlockedIPs...)
+	if blockedIPsCopy == nil {
+		blockedIPsCopy = []ColabOneWorkflowShareBlockedIP{}
+	}
+	logsCopy := w.buildWorkflowShareAuditLogsCopyLocked(shareID)
+	adminShareIDsByOutput := make(map[string][]string, len(outputOwnersCopy))
+	for oid := range outputOwnersCopy {
+		if ids := w.adminOutputShareIDsForOutputLocked(oid, now); len(ids) > 0 {
+			adminShareIDsByOutput[oid] = ids
+		}
+	}
 	summary := w.buildWorkflowShareSummaryLocked(rec, now, sessionCounts, outputCounts, effectiveLANBase)
 	w.mu.RUnlock()
 
@@ -692,6 +767,7 @@ func (w *ColabOneWebConsole) getWorkflowShareDetailForRequest(
 
 	// Build active tasks belonging to this share.
 	activeTasks := make([]ColabOneWorkflowShareActiveTask, 0)
+	activeTasksBySession := make(map[string]int)
 	if rt != nil {
 		for _, rawTask := range shareAsSlice(rt["tasks"]) {
 			tm := shareAsMap(rawTask)
@@ -711,6 +787,9 @@ func (w *ColabOneWebConsole) getWorkflowShareDetailForRequest(
 			if wfID == "" {
 				wfID = tt.WorkflowID
 			}
+			if tt.SessionID != "" {
+				activeTasksBySession[tt.SessionID]++
+			}
 			activeTasks = append(activeTasks, ColabOneWorkflowShareActiveTask{
 				ID:             tid,
 				Kind:           strings.TrimSpace(shareAsString(tm["kind"])),
@@ -721,12 +800,17 @@ func (w *ColabOneWebConsole) getWorkflowShareDetailForRequest(
 				Message:        strings.TrimSpace(shareAsString(tm["message"])),
 				Summary:        strings.TrimSpace(shareAsString(tm["summary"])),
 				LocalAPI:       shareAsBool(tm["local_api"]) || tt.LocalAPI,
+				SessionID:      tt.SessionID,
+				ClientIP:       tt.ClientIP,
 				CreatedAt:      shareAsFloat64(tm["created_at"]),
 				ElapsedSeconds: shareAsFloat64(tm["elapsed_seconds"]),
 				QueuePosition:  int(shareAsFloat64(tm["queue_position"])),
 			})
 		}
 	}
+	w.mu.RLock()
+	sessionsView := w.buildWorkflowShareSessionViewsLocked(shareID, now, activeTasksBySession)
+	w.mu.RUnlock()
 	sort.Slice(activeTasks, func(i, j int) bool {
 		if activeTasks[i].State != activeTasks[j].State {
 			return activeTasks[i].State == "running"
@@ -750,26 +834,40 @@ func (w *ColabOneWebConsole) getWorkflowShareDetailForRequest(
 
 	works := make([]ColabOneWorkflowShareWorkItem, 0, len(outputOwnersCopy))
 	for oid, owner := range outputOwnersCopy {
+		adminIDs := adminShareIDsByOutput[oid]
 		item := ColabOneWorkflowShareWorkItem{
-			ID:            oid,
-			WorkflowID:    owner.WorkflowID,
-			WorkflowName:  owner.WorkflowName,
-			Kind:          owner.Kind,
-			Filename:      owner.Filename,
-			Extension:     owner.Extension,
-			Mime:          owner.Mime,
-			Size:          owner.Size,
-			CreatedAt:     float64(owner.CreatedAt),
-			Elapsed:       owner.Elapsed,
-			TaskID:        owner.TaskID,
-			PromptID:      owner.PromptID,
-			IsInspect:     owner.IsInspect,
-			Storage:       owner.Storage,
-			GPUName:       owner.GPUName,
-			ProviderName:  owner.ProviderName,
-			DriveExported: owner.DriveExported,
-			Available:     false,
-			Availability:  "offline",
+			ID:               oid,
+			WorkflowID:       owner.WorkflowID,
+			WorkflowName:     owner.WorkflowName,
+			Kind:             owner.Kind,
+			Filename:         owner.Filename,
+			Extension:        owner.Extension,
+			Mime:             owner.Mime,
+			Size:             owner.Size,
+			CreatedAt:        float64(owner.CreatedAt),
+			Elapsed:          owner.Elapsed,
+			TaskID:           owner.TaskID,
+			PromptID:         owner.PromptID,
+			IsInspect:        owner.IsInspect,
+			Storage:          owner.Storage,
+			GPUName:          owner.GPUName,
+			ProviderName:     owner.ProviderName,
+			DriveExported:    owner.DriveExported,
+			Available:        false,
+			Availability:     "offline",
+			SharedByAdmin:    len(adminIDs) > 0,
+			AdminShareCount:  len(adminIDs),
+			AdminShareIDs:    adminIDs,
+			OutputSeq:        owner.OutputSeq,
+			Engine:           owner.Engine,
+			EngineLabel:      owner.EngineLabel,
+			ModelName:        owner.ModelName,
+			FashionModelID:   owner.FashionModelID,
+			FashionModelName: owner.FashionModelName,
+			HandRefiner:      owner.HandRefiner,
+			HandRefinerLabel: owner.HandRefinerLabel,
+			HandGuard:        owner.HandGuard,
+			RunConfig:        owner.RunConfig,
 		}
 		if live, ok := liveOutputsByID[oid]; ok {
 			if v := strings.TrimSpace(shareAsString(live["workflow_id"])); v != "" {
@@ -816,6 +914,36 @@ func (w *ColabOneWebConsole) getWorkflowShareDetailForRequest(
 			}
 			if v := strings.TrimSpace(shareAsString(live["provider_name"])); v != "" {
 				item.ProviderName = v
+			}
+			if seq := int(shareAsFloat64(live["output_seq"])); seq > 0 {
+				item.OutputSeq = seq
+			}
+			if v := strings.TrimSpace(shareAsString(live["engine"])); v != "" {
+				item.Engine = v
+			}
+			if v := strings.TrimSpace(shareAsString(live["engine_label"])); v != "" {
+				item.EngineLabel = v
+			}
+			if v := strings.TrimSpace(shareAsString(live["model_name"])); v != "" {
+				item.ModelName = v
+			}
+			if v := strings.TrimSpace(shareAsString(live["fashion_model_id"])); v != "" {
+				item.FashionModelID = v
+			}
+			if v := strings.TrimSpace(shareAsString(live["fashion_model_name"])); v != "" {
+				item.FashionModelName = v
+			}
+			if v := strings.TrimSpace(shareAsString(live["hand_refiner"])); v != "" {
+				item.HandRefiner = v
+			}
+			if v := strings.TrimSpace(shareAsString(live["hand_refiner_label"])); v != "" {
+				item.HandRefinerLabel = v
+			}
+			if v := strings.TrimSpace(shareAsString(live["hand_guard"])); v != "" {
+				item.HandGuard = v
+			}
+			if rc := shareAsMap(live["run_config"]); len(rc) > 0 {
+				item.RunConfig = rc
 			}
 			if shareAsBool(live["drive_exported"]) {
 				item.DriveExported = true
@@ -865,6 +993,9 @@ func (w *ColabOneWebConsole) getWorkflowShareDetailForRequest(
 		ActiveTasks:    activeTasks,
 		Works:          works,
 		GuestConfig:    guestCfg,
+		Sessions:       sessionsView,
+		BlockedIPs:     blockedIPsCopy,
+		Logs:           logsCopy,
 	}, nil
 }
 
@@ -949,6 +1080,14 @@ func (w *ColabOneWebConsole) runWorkflowShareActionForRequest(
 		result.CancelledIDs = []string{tid}
 		result.Message = "已中止该访客任务"
 		w.logActivity(fmt.Sprintf("管理端已中止分享 %s 的任务 %s", shareID, tid), "info")
+		w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+			Actor:    "admin",
+			Category: "governance",
+			Action:   "admin.stop_task",
+			Outcome:  "ok",
+			TaskID:   tid,
+			Summary:  fmt.Sprintf("管理员中止访客任务 %s", shortShareObjectID(tid)),
+		})
 
 	case "stop_all_tasks":
 		cancelled, _, err := w.stopShareActiveResources(ctx, shareID, true, false, false, "")
@@ -958,6 +1097,13 @@ func (w *ColabOneWebConsole) runWorkflowShareActionForRequest(
 		result.CancelledIDs = cancelled
 		result.Message = fmt.Sprintf("已中止 %d 项访客任务", len(cancelled))
 		w.logActivity(fmt.Sprintf("管理端已一键中止分享 %s 的全部活跃任务（共 %d 项）", shareID, len(cancelled)), "info")
+		w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+			Actor:    "admin",
+			Category: "governance",
+			Action:   "admin.stop_all_tasks",
+			Outcome:  "ok",
+			Summary:  fmt.Sprintf("管理员一键中止 %d 项访客活跃任务", len(cancelled)),
+		})
 
 	case "release_gpu":
 		w.mu.Lock()
@@ -980,6 +1126,210 @@ func (w *ColabOneWebConsole) runWorkflowShareActionForRequest(
 		} else {
 			result.Message = "当前没有由该分享启动的运行中 GPU 实例"
 		}
+		w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+			Actor:    "admin",
+			Category: "governance",
+			Action:   "admin.release_gpu",
+			Outcome:  "ok",
+			Summary:  result.Message,
+		})
+
+	case "kick_session":
+		targetSID := strings.TrimSpace(req.SessionID)
+		if targetSID == "" {
+			return ColabOneWorkflowShareActionResult{}, errors.New("缺少要下线的访客会话编号")
+		}
+		var kickedSession colabOneWorkflowShareSession
+		found := false
+		w.workflowShareOpMu.Lock()
+		w.mu.Lock()
+		for digest, s := range w.shareSessions {
+			sid := s.sessionID
+			if sid == "" {
+				sid = deriveFallbackShareSessionID(digest)
+			}
+			if s.shareID == shareID && sid == targetSID {
+				kickedSession = s
+				kickedSession.sessionID = sid
+				delete(w.shareSessions, digest)
+				found = true
+				break
+			}
+		}
+		w.mu.Unlock()
+		if found {
+			w.persistWorkflowShareSessions()
+		}
+		w.workflowShareOpMu.Unlock()
+		if !found {
+			return ColabOneWorkflowShareActionResult{}, errors.New("未找到对应的访客会话（可能已下线）")
+		}
+		result.KickedCount = 1
+		if kickedSession.clientIP != "" {
+			result.Message = fmt.Sprintf("已强制下线访客会话（%s）", kickedSession.clientIP)
+		} else {
+			result.Message = "已强制下线该访客会话"
+		}
+		w.logActivity(fmt.Sprintf("管理端已强制下线分享 %s 的单个访客会话（IP: %s）", shareID, kickedSession.clientIP), "info")
+		w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+			Actor:     "admin",
+			Category:  "governance",
+			Action:    "admin.kick_session",
+			Outcome:   "ok",
+			SessionID: kickedSession.sessionID,
+			ClientIP:  kickedSession.clientIP,
+			IPSource:  kickedSession.ipSource,
+			Country:   kickedSession.country,
+			Device:    kickedSession.deviceLabel,
+			Summary:   result.Message,
+		})
+		w.emitWorkflowSharesChange(w.WorkflowSharesState())
+
+	case "block_ip":
+		canonIP, ok := canonicalizeShareIP(req.IP)
+		if !ok {
+			return ColabOneWorkflowShareActionResult{}, errors.New("IP 地址格式无效")
+		}
+		reason := sanitizeBoundedText(req.Reason, maxWorkflowShareBlockReasonRunes)
+		nowUnix := w.now().Unix()
+		kicked := 0
+		country := ""
+		alreadyBlocked := false
+
+		w.workflowShareOpMu.Lock()
+		w.mu.Lock()
+		cur, exists := w.workflowShares[shareID]
+		if !exists {
+			w.mu.Unlock()
+			w.workflowShareOpMu.Unlock()
+			return ColabOneWorkflowShareActionResult{}, errors.New("未找到对应的工作流分享链接")
+		}
+		prevRec := cur
+		prevRec.BlockedIPs = append([]ColabOneWorkflowShareBlockedIP(nil), cur.BlockedIPs...)
+		for _, entry := range cur.BlockedIPs {
+			if entry.IP == canonIP {
+				alreadyBlocked = true
+				break
+			}
+		}
+		if !alreadyBlocked && len(cur.BlockedIPs) >= maxWorkflowShareBlockedIPs {
+			w.mu.Unlock()
+			w.workflowShareOpMu.Unlock()
+			return ColabOneWorkflowShareActionResult{}, fmt.Errorf("单个分享最多拉黑 %d 个 IP 地址", maxWorkflowShareBlockedIPs)
+		}
+		kickedSessions := make(map[[32]byte]colabOneWorkflowShareSession)
+		for digest, s := range w.shareSessions {
+			if s.shareID != shareID {
+				continue
+			}
+			if sIP, ok := canonicalizeShareIP(s.clientIP); ok && sIP == canonIP {
+				if country == "" && s.country != "" {
+					country = s.country
+				}
+				kickedSessions[digest] = s
+				delete(w.shareSessions, digest)
+				kicked++
+			}
+		}
+		if !alreadyBlocked {
+			cur.BlockedIPs = normalizeBlockedIPsList(append(cur.BlockedIPs, ColabOneWorkflowShareBlockedIP{
+				IP:        canonIP,
+				BlockedAt: nowUnix,
+				Reason:    reason,
+				Country:   country,
+			}))
+			w.workflowShares[shareID] = cur
+		}
+		w.mu.Unlock()
+		if !alreadyBlocked {
+			if err := w.persistWorkflowShares(); err != nil {
+				w.mu.Lock()
+				w.workflowShares[shareID] = prevRec
+				for digest, s := range kickedSessions {
+					w.shareSessions[digest] = s
+				}
+				w.mu.Unlock()
+				w.workflowShareOpMu.Unlock()
+				return ColabOneWorkflowShareActionResult{}, err
+			}
+		}
+		if kicked > 0 {
+			w.persistWorkflowShareSessions()
+		}
+		w.workflowShareOpMu.Unlock()
+
+		result.BlockedIP = canonIP
+		result.KickedCount = kicked
+		if kicked > 0 {
+			result.Message = fmt.Sprintf("已拉黑 IP %s，并强制下线 %d 个会话", canonIP, kicked)
+		} else {
+			result.Message = fmt.Sprintf("已将 IP %s 加入该分享黑名单", canonIP)
+		}
+		w.logActivity(fmt.Sprintf("管理端已将 IP %s 加入分享 %s 黑名单（下线 %d 个会话）", canonIP, shareID, kicked), "info")
+		w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+			Actor:    "admin",
+			Category: "governance",
+			Action:   "admin.block_ip",
+			Outcome:  "ok",
+			ClientIP: canonIP,
+			Country:  country,
+			Summary:  result.Message,
+			Detail:   reason,
+		})
+		w.emitWorkflowSharesChange(w.WorkflowSharesState())
+
+	case "unblock_ip":
+		canonIP, ok := canonicalizeShareIP(req.IP)
+		if !ok {
+			return ColabOneWorkflowShareActionResult{}, errors.New("IP 地址格式无效")
+		}
+		removed := false
+		w.workflowShareOpMu.Lock()
+		w.mu.Lock()
+		cur, exists := w.workflowShares[shareID]
+		if !exists {
+			w.mu.Unlock()
+			w.workflowShareOpMu.Unlock()
+			return ColabOneWorkflowShareActionResult{}, errors.New("未找到对应的工作流分享链接")
+		}
+		prevRec := cur
+		prevRec.BlockedIPs = append([]ColabOneWorkflowShareBlockedIP(nil), cur.BlockedIPs...)
+		filtered := make([]ColabOneWorkflowShareBlockedIP, 0, len(cur.BlockedIPs))
+		for _, entry := range cur.BlockedIPs {
+			if entry.IP == canonIP {
+				removed = true
+				continue
+			}
+			filtered = append(filtered, entry)
+		}
+		if removed {
+			cur.BlockedIPs = filtered
+			w.workflowShares[shareID] = cur
+		}
+		w.mu.Unlock()
+		if removed {
+			if err := w.persistWorkflowShares(); err != nil {
+				w.mu.Lock()
+				w.workflowShares[shareID] = prevRec
+				w.mu.Unlock()
+				w.workflowShareOpMu.Unlock()
+				return ColabOneWorkflowShareActionResult{}, err
+			}
+		}
+		w.workflowShareOpMu.Unlock()
+
+		result.BlockedIP = canonIP
+		result.Message = fmt.Sprintf("已解除对 IP %s 的访问限制", canonIP)
+		w.logActivity(fmt.Sprintf("管理端已将 IP %s 移出分享 %s 黑名单", canonIP, shareID), "info")
+		w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+			Actor:    "admin",
+			Category: "governance",
+			Action:   "admin.unblock_ip",
+			Outcome:  "ok",
+			ClientIP: canonIP,
+			Summary:  result.Message,
+		})
+		w.emitWorkflowSharesChange(w.WorkflowSharesState())
 
 	case "kick_sessions":
 		w.workflowShareOpMu.Lock()
@@ -999,6 +1349,13 @@ func (w *ColabOneWebConsole) runWorkflowShareActionForRequest(
 		result.KickedCount = kicked
 		result.Message = fmt.Sprintf("已强制下线 %d 个活跃访客会话", kicked)
 		w.logActivity(fmt.Sprintf("管理端已强制下线分享 %s 的 %d 个访客会话", shareID, kicked), "info")
+		w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+			Actor:    "admin",
+			Category: "governance",
+			Action:   "admin.kick_sessions",
+			Outcome:  "ok",
+			Summary:  result.Message,
+		})
 		w.emitWorkflowSharesChange(w.WorkflowSharesState())
 
 	case "reset_cu":
@@ -1038,6 +1395,13 @@ func (w *ColabOneWebConsole) runWorkflowShareActionForRequest(
 			}
 		}
 		w.logActivity(fmt.Sprintf("管理端已重置分享 %s 的已用 CU 计数", shareID), "info")
+		w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+			Actor:    "admin",
+			Category: "governance",
+			Action:   "admin.reset_cu",
+			Outcome:  "ok",
+			Summary:  result.Message,
+		})
 		w.emitWorkflowSharesChange(w.WorkflowSharesState())
 
 	case "delete_output":
@@ -1088,6 +1452,14 @@ func (w *ColabOneWebConsole) runWorkflowShareActionForRequest(
 		} else {
 			result.Message = "已删除该作品记录"
 		}
+		w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+			Actor:    "admin",
+			Category: "output",
+			Action:   "admin.delete_output",
+			Outcome:  "ok",
+			OutputID: targetIDs[0],
+			Summary:  fmt.Sprintf("管理员%s", result.Message),
+		})
 
 	default:
 		return ColabOneWorkflowShareActionResult{}, fmt.Errorf("不支持的操作类型：%s", action)
@@ -1104,6 +1476,12 @@ func (w *ColabOneWebConsole) runWorkflowShareActionForRequest(
 // --- Guest ZIP Download Handler ---
 
 func (w *ColabOneWebConsole) handleShareOutputsZip(rw http.ResponseWriter, r *http.Request, shareID string) {
+	w.handleShareOutputsZipWithSession(rw, r, shareID, "")
+}
+
+func (w *ColabOneWebConsole) handleShareOutputsZipWithSession(rw http.ResponseWriter, r *http.Request, shareID, sessionID string) {
+	ipInfo := w.resolveClientIPInfo(r)
+	device := parseUserAgentDeviceLabel(r.UserAgent())
 	if !isSameOriginDownloadRequest(r) {
 		writeHeadAwareJSONError(rw, r, http.StatusForbidden, "跨源请求已被拒绝")
 		return
@@ -1117,6 +1495,21 @@ func (w *ColabOneWebConsole) handleShareOutputsZip(rw http.ResponseWriter, r *ht
 		return
 	}
 	if !rec.AllowDownloadOutput {
+		if r.Method != http.MethodHead {
+			w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+				Actor:     "guest",
+				Category:  "output",
+				Action:    "output.download_zip",
+				Outcome:   "blocked",
+				SessionID: sessionID,
+				ClientIP:  ipInfo.IP,
+				IPSource:  ipInfo.Source,
+				Country:   ipInfo.Country,
+				Device:    device,
+				Summary:   "尝试打包下载作品 ZIP 被拒绝",
+				Detail:    "当前分享未开放作品下载权限",
+			})
+		}
 		writeHeadAwareJSONError(rw, r, http.StatusForbidden, "当前分享未开放作品下载权限")
 		return
 	}
@@ -1169,6 +1562,20 @@ func (w *ColabOneWebConsole) handleShareOutputsZip(rw http.ResponseWriter, r *ht
 			case w.shareZipSem <- struct{}{}:
 				defer func() { <-w.shareZipSem }()
 			default:
+				w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+					Actor:     "guest",
+					Category:  "output",
+					Action:    "output.download_zip",
+					Outcome:   "blocked",
+					SessionID: sessionID,
+					ClientIP:  ipInfo.IP,
+					IPSource:  ipInfo.Source,
+					Country:   ipInfo.Country,
+					Device:    device,
+					Summary:   "打包下载作品 ZIP 触发并发限流",
+					Detail:    "当前打包下载任务过多，请稍后再试",
+					OutputID:  ids[0],
+				})
 				rw.Header().Set("Retry-After", "2")
 				writeJSON(rw, http.StatusTooManyRequests, map[string]any{
 					"error":       "当前打包下载任务过多，请稍后再试",
@@ -1261,6 +1668,22 @@ func (w *ColabOneWebConsole) handleShareOutputsZip(rw http.ResponseWriter, r *ht
 		cur, ok := w.workflowShares[shareID]
 		w.mu.RUnlock()
 		return ok && cur.RevokedAt == 0 && cur.AllowDownloadOutput
+	}
+
+	if r.Method != http.MethodHead && len(items) > 0 {
+		w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
+			Actor:     "guest",
+			Category:  "output",
+			Action:    "output.download_zip",
+			Outcome:   "ok",
+			SessionID: sessionID,
+			ClientIP:  ipInfo.IP,
+			IPSource:  ipInfo.Source,
+			Country:   ipInfo.Country,
+			Device:    device,
+			Summary:   fmt.Sprintf("打包下载 %d 项作品（ZIP）", len(items)),
+			OutputID:  items[0].OutputID,
+		})
 	}
 
 	w.streamOutputsZipHTTPWithStreamer(rw, r, items, zipName, streamer, true, shouldContinue, headStatus, headMsg)

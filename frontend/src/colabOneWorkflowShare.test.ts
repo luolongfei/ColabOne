@@ -181,6 +181,8 @@ describe("workflow share state normalization", () => {
       shares: [],
       active_count: 0,
       total_active_sessions: 0,
+      total_online_sessions: 0,
+      total_online_unique_ips: 0,
     });
     expect(normalizeColabOneWorkflowShareSummary(null)).toBeNull();
     expect(normalizeColabOneWorkflowShareSummary({})).toBeNull();
@@ -203,6 +205,9 @@ describe("workflow share state normalization", () => {
       consumed_at: 1700001234,
       revoked_at: 0,
       active_sessions: 2.8,
+      online_sessions: 1.9,
+      online_unique_ips: 1.2,
+      blocked_ip_count: 3,
       output_count: -3,
       url: " https://example.com/s/token ",
       local_url: "  ",
@@ -222,6 +227,9 @@ describe("workflow share state normalization", () => {
       expires_at: 1700086400,
       consumed_at: 1700001234,
       active_sessions: 2,
+      online_sessions: 1,
+      online_unique_ips: 1,
+      blocked_ip_count: 3,
       output_count: 0,
       url: "https://example.com/s/token",
       uses_public_host: true,

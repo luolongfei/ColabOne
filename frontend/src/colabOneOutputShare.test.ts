@@ -126,6 +126,8 @@ describe("output share state normalization", () => {
       local_url: "  ",
       uses_public_host: true,
       can_copy_link: true,
+      source_workflow_share_id: " wfshare12345 ",
+      source_workflow_share_label: " Partner Studio ",
     });
 
     expect(summary).toEqual({
@@ -145,6 +147,8 @@ describe("output share state normalization", () => {
       url: "https://studio.acme.dev/gallery?k=co_gal_1234.5678",
       uses_public_host: true,
       can_copy_link: true,
+      source_workflow_share_id: "wfshare12345",
+      source_workflow_share_label: "Partner Studio",
     });
   });
 

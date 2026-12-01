@@ -908,6 +908,8 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if reqCopy == nil {
 			reqCopy = map[string]any{}
 		}
+		runMeta := asMap(reqCopy["_run_meta"])
+		delete(reqCopy, "_run_meta")
 		explicitTok := ""
 		if rawTok, hasTok := reqCopy["hf_token"]; hasTok {
 			if rawTok == nil {
@@ -1000,7 +1002,19 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			if st := strings.TrimSpace(asString(resMap["state"])); st != "" {
 				taskState = st
 			}
-			if tid := strings.TrimSpace(asString(resMap["id"])); tid != "" {
+			tid := strings.TrimSpace(asString(resMap["id"]))
+			if tid == "" {
+				if tm := asMap(resMap["task"]); tm != nil {
+					tid = strings.TrimSpace(asString(tm["id"]))
+				}
+			}
+			if tid != "" {
+				c.recordTaskRunProvenance(tid, c.buildRunConfigFromComfyRun(wfID, req, runMeta))
+				if runMeta != nil {
+					if sid := strings.TrimSpace(asString(runMeta["_share_id"])); sid != "" {
+						c.recordShareTaskOrigin(tid, sid, strings.TrimSpace(asString(runMeta["_share_label"])))
+					}
+				}
 				kind := strings.TrimSpace(asString(resMap["kind"]))
 				if kind == "" {
 					kind = "comfyui_run"
@@ -2027,6 +2041,15 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 
 	case "share.guest_config.summary":
 		return c.handleShareGuestConfigSummary(payload)
+
+	case "workflow.presets.list":
+		return c.handleWorkflowPresetsList(payload)
+
+	case "workflow.presets.save":
+		return c.handleWorkflowPresetsSave(payload)
+
+	case "workflow.presets.delete":
+		return c.handleWorkflowPresetsDelete(payload)
 
 	case "runtime.upgrade":
 		forceUpgrade := asBool(payload["force"])

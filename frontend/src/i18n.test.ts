@@ -2466,7 +2466,7 @@ describe("ColabOne ComfyUI catalog & digital human backend i18n", () => {
 
       const specTooltipChecks: [string, string][] = [
         [t("comfy.specVramTooltip", { vram: "22 GB+" }, loc), "22 GB+"],
-        [t("comfy.specDiskTooltip", { disk: "~52 GB" }, loc), "~52 GB"],
+        [t("comfy.specDiskTooltip", { disk: "约 52 GB" }, loc), "约 52 GB"],
         [t("comfy.specModelsSizeTooltip", { size: "15.5 GB" }, loc), "15.5 GB"],
         [t("comfy.specEnginesTooltip", { count: 2 }, loc), "2"],
         [t("comfy.specNodesTooltip", { count: 14 }, loc), "14"],

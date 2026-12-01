@@ -8,7 +8,6 @@ import {
   watch,
 } from "vue";
 import {
-  Badge as ABadge,
   Button as AButton,
   Card as ACard,
   ConfigProvider as AConfigProvider,
@@ -134,6 +133,7 @@ const comfyPanelRef = ref<{
   closeOutputsDrawer: () => void;
   openCompletedOutput: (target?: ColabOneCompletedWorkflowRecord | null) => void;
   outputsCount: number;
+  unreadOutputsCount: number;
   hasActiveRun: boolean;
 } | null>(null);
 
@@ -779,6 +779,9 @@ const groupedOutputs = computed(() =>
 );
 
 const outputsCount = computed(() => groupedOutputs.value.length);
+const unreadOutputsCount = computed(
+  () => comfyPanelRef.value?.unreadOutputsCount ?? 0,
+);
 
 const tb = (text?: string | null) =>
   translateColabOneBackendText(text, colabOneLocaleCode.value);
@@ -1360,10 +1363,34 @@ onUnmounted(() => {
               <span class="co-share-outputs-label">
                 {{ t("workflowShare.guestOutputsBtn") }}
               </span>
-              <ABadge
+              <span
                 v-if="hasGuestActiveQueue"
-                status="processing"
-                class="co-share-outputs-pulse"
+                class="co-share-outputs-pulse co-share-outputs-spinner"
+                data-testid="workflow-share-outputs-processing-spinner"
+                aria-hidden="true"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none">
+                  <circle
+                    cx="8"
+                    cy="8"
+                    r="5.5"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                    stroke-dasharray="25.92 8.64"
+                  />
+                </svg>
+              </span>
+              <span
+                v-if="unreadOutputsCount > 0"
+                class="co-share-outputs-unread-dot"
+                :title="
+                  t('outputProvenance.unreadCountBadge', {
+                    count: unreadOutputsCount,
+                  })
+                "
+                data-testid="workflow-share-outputs-unread-dot"
+                aria-hidden="true"
               />
               <span
                 v-if="outputsCount > 0"
@@ -2229,6 +2256,38 @@ onUnmounted(() => {
 .co-share-outputs-pulse {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.co-share-outputs-spinner {
+  width: 13px;
+  height: 13px;
+  color: var(--co-accent, #3b82f6);
+  animation: co-share-outputs-arc-spin 4s linear infinite;
+}
+
+:root[data-theme="dark"] .co-share-outputs-spinner {
+  color: var(--co-accent-strong, #60a5fa);
+}
+
+@keyframes co-share-outputs-arc-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.co-share-outputs-unread-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #3b82f6;
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, #3b82f6 28%, transparent);
+  flex-shrink: 0;
 }
 
 .co-share-outputs-count {

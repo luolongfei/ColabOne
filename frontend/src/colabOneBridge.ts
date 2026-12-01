@@ -207,6 +207,8 @@ export interface ColabOneOutputShareCreateRequest {
   allow_download: boolean;
   password?: string;
   groups: ColabOneOutputShareGroupInput[];
+  source_workflow_share_id?: string;
+  source_workflow_share_label?: string;
 }
 
 /** ColabOneOutputShareGroupInput describes one logical album/task group in an output share request. */
@@ -247,6 +249,8 @@ export interface ColabOneOutputShareSummary {
   local_url?: string;
   uses_public_host: boolean;
   can_copy_link: boolean;
+  source_workflow_share_id?: string;
+  source_workflow_share_label?: string;
 }
 
 /** ColabOneRollbackVersion describes a recent older release available for rollback. */
@@ -322,13 +326,16 @@ export interface ColabOneWebConsoleUpdateRequest {
 
 /**
  * ColabOneWorkflowShareActionRequest requests an immediate host governance action
- * on a workflow share (pause, resume, cancel tasks, release GPU, kick sessions, reset CU, delete output).
+ * on a workflow share (pause, resume, cancel tasks, release GPU, kick sessions, block/unblock IP, reset CU, delete output).
  */
 export interface ColabOneWorkflowShareActionRequest {
   action: string;
   task_id?: string;
   output_id?: string;
   output_ids?: string[];
+  session_id?: string;
+  ip?: string;
+  reason?: string;
 }
 
 /** ColabOneWorkflowShareActionResult reports the outcome of a host governance action. */
@@ -339,6 +346,7 @@ export interface ColabOneWorkflowShareActionResult {
   cancelled_ids?: string[];
   gpu_released?: boolean;
   kicked_count?: number;
+  blocked_ip?: string;
   detail: ColabOneWorkflowShareDetail;
 }
 
@@ -353,9 +361,42 @@ export interface ColabOneWorkflowShareActiveTask {
   message?: string;
   summary?: string;
   local_api: boolean;
+  session_id?: string;
+  client_ip?: string;
   created_at?: number;
   elapsed_seconds?: number;
   queue_position?: number;
+}
+
+/** ColabOneWorkflowShareAuditEntry records one persisted guest or admin action for a workflow share. */
+export interface ColabOneWorkflowShareAuditEntry {
+  id: string;
+  timestamp: number;
+  /** "guest" | "admin" | "system" */
+  actor: string;
+  /** "access" | "workflow" | "gpu" | "output" | "ai" | "governance" */
+  category: string;
+  action: string;
+  /** "ok" | "blocked" | "error" */
+  outcome: string;
+  session_id?: string;
+  client_ip?: string;
+  ip_source?: string;
+  country?: string;
+  device?: string;
+  summary: string;
+  detail?: string;
+  workflow_id?: string;
+  task_id?: string;
+  output_id?: string;
+}
+
+/** ColabOneWorkflowShareBlockedIP records an IP blocked from accessing a specific workflow share. */
+export interface ColabOneWorkflowShareBlockedIP {
+  ip: string;
+  blocked_at: number;
+  reason?: string;
+  country?: string;
 }
 
 /** ColabOneWorkflowShareCreateRequest configures a new guest workflow share link. */
@@ -375,8 +416,8 @@ export interface ColabOneWorkflowShareCreateRequest {
 }
 
 /**
- * ColabOneWorkflowShareDetail aggregates live tasks, governance policy, guest config overview,
- * and generated works history for the host Share Detail View.
+ * ColabOneWorkflowShareDetail aggregates live tasks, visitors, blocked IPs, operation logs,
+ * governance policy, guest config overview, and generated works history for the host Share Detail View.
  */
 export interface ColabOneWorkflowShareDetail {
   share: ColabOneWorkflowShareSummary;
@@ -386,6 +427,9 @@ export interface ColabOneWorkflowShareDetail {
   active_tasks: ColabOneWorkflowShareActiveTask[];
   works: ColabOneWorkflowShareWorkItem[];
   guest_config: ColabOneWorkflowShareGuestConfig;
+  sessions: ColabOneWorkflowShareSessionView[];
+  blocked_ips: ColabOneWorkflowShareBlockedIP[];
+  logs: ColabOneWorkflowShareAuditEntry[];
 }
 
 /**
@@ -405,6 +449,27 @@ export interface ColabOneWorkflowShareListState {
   shares: ColabOneWorkflowShareSummary[];
   active_count: number;
   total_active_sessions: number;
+  total_online_sessions: number;
+  total_online_unique_ips: number;
+}
+
+/**
+ * ColabOneWorkflowShareSessionView exposes a sanitized live/recent visitor session
+ * for the host Share Detail View.
+ */
+export interface ColabOneWorkflowShareSessionView {
+  session_id: string;
+  client_ip: string;
+  ip_source?: string;
+  country?: string;
+  device?: string;
+  user_agent?: string;
+  online: boolean;
+  created_at: number;
+  last_seen: number;
+  last_action?: string;
+  last_action_at?: number;
+  active_tasks?: number;
 }
 
 /** ColabOneWorkflowShareSummary describes a workflow share entry for the host desktop UI. */
@@ -422,6 +487,9 @@ export interface ColabOneWorkflowShareSummary {
   delete_requested?: boolean;
   consumed_at?: number;
   active_sessions: number;
+  online_sessions: number;
+  online_unique_ips: number;
+  blocked_ip_count: number;
   output_count: number;
   url?: string;
   local_url?: string;
@@ -486,6 +554,19 @@ export interface ColabOneWorkflowShareWorkItem {
   drive_exported?: boolean;
   available: boolean;
   availability: string;
+  shared_by_admin?: boolean;
+  admin_share_count?: number;
+  admin_share_ids?: string[];
+  output_seq?: number;
+  engine?: string;
+  engine_label?: string;
+  model_name?: string;
+  fashion_model_id?: string;
+  fashion_model_name?: string;
+  hand_refiner?: string;
+  hand_refiner_label?: string;
+  hand_guard?: string;
+  run_config?: Record<string, unknown>;
 }
 
 // ---- Services ----

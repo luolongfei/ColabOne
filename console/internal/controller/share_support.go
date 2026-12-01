@@ -312,6 +312,71 @@ func (c *ColabOneController) shareCommandRuntime(payload map[string]any) (string
 	return ep, deepCopyMap(rt), nil
 }
 
+type colabOneShareOrigin struct {
+	ShareID    string
+	ShareLabel string
+	RecordedAt int64
+}
+
+// SetShareTaskLookupHook registers a read-only lookup callback into webconsole
+// so workflow completion notifications can reliably identify shared-workflow outputs
+// even across desktop restarts.
+func (c *ColabOneController) SetShareTaskLookupHook(fn func(taskID string, outputIDs []string) (string, string, bool)) {
+	c.shareHookMu.Lock()
+	c.shareTaskLookupHook = fn
+	c.shareHookMu.Unlock()
+}
+
+func (c *ColabOneController) recordShareTaskOrigin(taskID, shareID, shareLabel string) {
+	tid := strings.TrimSpace(taskID)
+	sid := strings.TrimSpace(shareID)
+	if tid == "" || sid == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.shareTaskOrigins == nil {
+		c.shareTaskOrigins = make(map[string]colabOneShareOrigin)
+	}
+	if len(c.shareTaskOrigins) >= 512 {
+		var oldestKey string
+		var oldestTS int64
+		for k, v := range c.shareTaskOrigins {
+			if oldestKey == "" || v.RecordedAt < oldestTS {
+				oldestKey = k
+				oldestTS = v.RecordedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(c.shareTaskOrigins, oldestKey)
+		}
+	}
+	c.shareTaskOrigins[tid] = colabOneShareOrigin{
+		ShareID:    sid,
+		ShareLabel: strings.TrimSpace(shareLabel),
+		RecordedAt: time.Now().Unix(),
+	}
+}
+
+func (c *ColabOneController) lookupShareOriginForNotification(taskID string, outputIDs []string) (string, string, bool) {
+	tid := strings.TrimSpace(taskID)
+	if tid != "" {
+		c.mu.Lock()
+		origin, ok := c.shareTaskOrigins[tid]
+		c.mu.Unlock()
+		if ok && origin.ShareID != "" {
+			return origin.ShareID, origin.ShareLabel, true
+		}
+	}
+	c.shareHookMu.RLock()
+	hook := c.shareTaskLookupHook
+	c.shareHookMu.RUnlock()
+	if hook != nil {
+		return hook(tid, outputIDs)
+	}
+	return "", "", false
+}
+
 // SetShareMonitorHook registers a callback invoked on billing updates and monitor ticks
 // so the webconsole workflow share manager can meter per-share CU usage and enforce quotas.
 func (c *ColabOneController) SetShareMonitorHook(fn func(context.Context, ColabOneShareMonitorTick)) {
@@ -793,7 +858,11 @@ func (c *ColabOneController) handleShareCleanup(payload map[string]any) (any, er
 	if err != nil || shareID == "" {
 		return nil, errors.New("分享编号无效")
 	}
-	if err := errors.Join(c.cleanupShareAIProviders(shareID), c.cleanupShareFashionModels(shareID)); err != nil {
+	if err := errors.Join(
+		c.cleanupShareAIProviders(shareID),
+		c.cleanupShareFashionModels(shareID),
+		c.cleanupShareWorkflowPresets(shareID),
+	); err != nil {
 		return nil, err
 	}
 	return map[string]any{"ok": true, "share_id": shareID}, nil

@@ -263,6 +263,42 @@ export type ColabOneWorkflowOutputExtension =
   | "wav"
   | "mp3"
   | "flac";
+export interface ColabOneOutputRunConfig {
+  schema_version: number;
+  workflow_id: string;
+  workflow_name?: string;
+  engine?: string;
+  engine_label?: string;
+  model_name?: string;
+  fashion_model_id?: string;
+  fashion_model_name?: string;
+  hand_refiner?: string;
+  hand_refiner_label?: string;
+  hand_guard?: string;
+  gpu_name?: string;
+  provider_name?: string;
+  quality_tier?: string;
+  scene_preset?: string;
+  aspect_preset?: string;
+  steps?: number;
+  seed?: number;
+  tts_engine?: string;
+  voice_preset?: string;
+  vsr_engine?: string;
+  params?: Record<string, unknown>;
+}
+
+export interface ColabOneWorkflowPreset {
+  id: string;
+  name: string;
+  note?: string;
+  workflow_id: string;
+  workflow_name?: string;
+  config: ColabOneOutputRunConfig;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface WorkflowOutput {
   id: string;
   workflow_id: string;
@@ -278,6 +314,7 @@ export interface WorkflowOutput {
   cu_consumed?: number;
   cu_rate?: number;
   gpu_name?: string;
+  provider_name?: string;
   cu_estimated?: boolean;
   prompt_id?: string;
   storage?: "runtime" | "drive" | "local_api";
@@ -294,6 +331,17 @@ export interface WorkflowOutput {
   task_id?: string;
   hand_audit?: Record<string, unknown> | null;
   is_inspect?: boolean;
+  output_seq?: number;
+  engine?: string;
+  engine_label?: string;
+  model_name?: string;
+  fashion_model_id?: string;
+  fashion_model_name?: string;
+  hand_refiner?: string;
+  hand_refiner_label?: string;
+  hand_guard?: string;
+  run_config?: ColabOneOutputRunConfig | null;
+  protected_by_admin_share?: boolean;
 }
 export interface ColabOneDriveOutputsStatus {
   syncing: boolean;

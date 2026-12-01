@@ -233,8 +233,9 @@ type ColabOneDriveOutputRecord struct {
 	DriveWorkspaceFileID string  `json:"drive_workspace_file_id,omitempty"`
 	DriveWorkspaceMetaID string  `json:"drive_workspace_meta_id,omitempty"`
 	DriveWebViewLink     string  `json:"drive_web_view_link,omitempty"`
-	DriveMode            string  `json:"drive_mode,omitempty"`
-	SyncedAt             float64 `json:"synced_at,omitempty"`
+	DriveMode            string         `json:"drive_mode,omitempty"`
+	SyncedAt             float64        `json:"synced_at,omitempty"`
+	RunConfig            map[string]any `json:"run_config,omitempty"`
 }
 
 func (r *ColabOneDriveOutputRecord) clone() *ColabOneDriveOutputRecord {
@@ -242,6 +243,9 @@ func (r *ColabOneDriveOutputRecord) clone() *ColabOneDriveOutputRecord {
 		return nil
 	}
 	cp := *r
+	if len(r.RunConfig) > 0 {
+		cp.RunConfig = deepCopyMap(r.RunConfig)
+	}
 	return &cp
 }
 
@@ -295,12 +299,15 @@ func (r *ColabOneDriveOutputRecord) toOutputMap(storage string, canDirectRead bo
 		if r.CURate > 0 {
 			out["cu_rate"] = colabOneRoundCU(r.CURate)
 		}
-		if r.GPUName != "" {
-			out["gpu_name"] = r.GPUName
-		}
 		if r.CUEstimated {
 			out["cu_estimated"] = true
 		}
+	}
+	if r.GPUName != "" {
+		out["gpu_name"] = r.GPUName
+	}
+	if len(r.RunConfig) > 0 {
+		out["run_config"] = deepCopyMap(r.RunConfig)
 	}
 	if r.SHA256 != "" {
 		out["sha256"] = r.SHA256
@@ -692,6 +699,12 @@ func driveOutputRecordFromMap(raw map[string]any) *ColabOneDriveOutputRecord {
 	if fname == "" {
 		fname = id + "." + ext
 	}
+	var runCfg map[string]any
+	if rawRC := asMap(raw["run_config"]); len(rawRC) > 0 {
+		if parsed, ok := runConfigFromMap(rawRC); ok {
+			runCfg = runConfigToMap(parsed)
+		}
+	}
 	return &ColabOneDriveOutputRecord{
 		ID:           id,
 		WorkflowID:   strings.TrimSpace(asString(raw["workflow_id"])),
@@ -700,6 +713,7 @@ func driveOutputRecordFromMap(raw map[string]any) *ColabOneDriveOutputRecord {
 		Filename:     fname,
 		Extension:    ext,
 		Mime:         mime,
+		RunConfig:    runCfg,
 		Size:         size,
 		SHA256:       sanitizeDriveSHA256(asString(raw["sha256"])),
 		CreatedAt:    createdAt,
@@ -818,6 +832,10 @@ func mergeDriveOutputRecord(dst, src *ColabOneDriveOutputRecord) bool {
 	}
 	if dst.GPUName == "" && src.GPUName != "" {
 		dst.GPUName = src.GPUName
+		changed = true
+	}
+	if len(dst.RunConfig) == 0 && len(src.RunConfig) > 0 {
+		dst.RunConfig = deepCopyMap(src.RunConfig)
 		changed = true
 	}
 	setStr(&dst.PromptID, src.PromptID)
@@ -1543,6 +1561,14 @@ func (c *ColabOneController) mergeComfyOutputsForSnapshot(
 		if m == nil {
 			return
 		}
+		if rec != nil {
+			if len(asMap(m["run_config"])) == 0 && len(rec.RunConfig) > 0 {
+				m["run_config"] = deepCopyMap(rec.RunConfig)
+			}
+			if strings.TrimSpace(asString(m["gpu_name"])) == "" && rec.GPUName != "" {
+				m["gpu_name"] = rec.GPUName
+			}
+		}
 		if existingCU, ok := asFloat(m["cu_consumed"]); ok && existingCU > 0 {
 			return
 		}
@@ -2062,6 +2088,7 @@ func (c *ColabOneController) SyncDriveOutputs(ctx context.Context) (map[string]a
 							PromptID:     prev.PromptID,
 							TaskID:       sanitizeDriveTaskID(prev.TaskID),
 							DriveSynced:  true,
+							RunConfig:    deepCopyMap(prev.RunConfig),
 						}
 					} else if hasMeta {
 						metaURL := c.driveAPIBase() + "/files/" + url.PathEscape(metaFile.ID) + "?alt=media"
@@ -2151,6 +2178,9 @@ func (c *ColabOneController) SyncDriveOutputs(ctx context.Context) (map[string]a
 						}
 						if rec.GPUName == "" && prev.GPUName != "" {
 							rec.GPUName = prev.GPUName
+						}
+						if len(rec.RunConfig) == 0 && len(prev.RunConfig) > 0 {
+							rec.RunConfig = deepCopyMap(prev.RunConfig)
 						}
 					}
 					if rec.CUConsumed <= 0 && rec.Elapsed > 0 && rec.CreatedAt > 0 {

@@ -82,6 +82,8 @@ const externalApiAllowed = computed(() => props.allowExternalApi !== false);
 
 export interface ColabOneAppliedModelMeta {
   audience?: ColabOneFashionAudienceId | string;
+  modelId?: string;
+  modelName?: string;
 }
 
 const emit = defineEmits<{
@@ -1017,7 +1019,11 @@ async function handleApplyLibraryModel(model: ColabOneFashionModelRecord) {
     }
     if (!applied.length) throw new Error(t("comfy.fashionModelAssetMissing"));
     if (applied.length > 0) {
-      emit("apply-views", applied, { audience: model.audience || undefined });
+      emit("apply-views", applied, {
+        audience: model.audience || undefined,
+        modelId: model.id || undefined,
+        modelName: model.name || undefined,
+      });
       emit("update:open", false);
     }
   } catch (err: unknown) {

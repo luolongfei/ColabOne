@@ -19,6 +19,7 @@ const (
 	workflowShareErrRevoked      = "revoked"
 	workflowShareErrRateLimited  = "rate_limited"
 	workflowShareErrSessionLimit = "session_limit"
+	workflowShareErrBlocked      = "blocked"
 )
 
 type colabOneShareErrorCopy struct {
@@ -38,6 +39,8 @@ type colabOneShareErrorCopy struct {
 	rateLimitDesc       string
 	sessionLimitHeading string
 	sessionLimitDesc    string
+	blockedHeading      string
+	blockedDesc         string
 	hint                string
 	footer              string
 }
@@ -60,6 +63,8 @@ var colabOneShareErrorCopyByLocale = map[string]colabOneShareErrorCopy{
 		rateLimitDesc:       "短时间内验证失败次数过多，请稍候片刻后再试。",
 		sessionLimitHeading: "分享会话数量已达上限",
 		sessionLimitDesc:    "当前分享会话数量已达上限，请稍后再试。",
+		blockedHeading:      "当前访问已被管理员限制",
+		blockedDesc:         "你当前的网络 IP 已被管理员加入此工作流分享的限制名单，暂时无法继续访问。",
 		hint:                "如需获取新的工作流使用权限，请联系分享者。",
 		footer:              "ColabOne · 远端 GPU 工作流分享",
 	},
@@ -80,6 +85,8 @@ var colabOneShareErrorCopyByLocale = map[string]colabOneShareErrorCopy{
 		rateLimitDesc:       "Too many failed verification attempts in a short period. Please wait a moment and try again.",
 		sessionLimitHeading: "Session Limit Reached",
 		sessionLimitDesc:    "The maximum number of active share sessions has been reached. Please try again later.",
+		blockedHeading:      "Access Restricted by Host",
+		blockedDesc:         "Your IP address has been blocked by the host for this workflow share and can no longer access it.",
 		hint:                "Contact the host if you need a new workflow share link.",
 		footer:              "ColabOne · Remote GPU Workflow Share",
 	},
@@ -100,6 +107,8 @@ var colabOneShareErrorCopyByLocale = map[string]colabOneShareErrorCopy{
 		rateLimitDesc:       "短時間內驗證失敗次數過多，請稍候再試。",
 		sessionLimitHeading: "分享工作階段數量已達上限",
 		sessionLimitDesc:    "目前分享工作階段數量已達上限，請稍後再試。",
+		blockedHeading:      "目前存取已被管理員限制",
+		blockedDesc:         "你目前的網路 IP 已被管理員加入此工作流程分享的限制名單，暫時無法繼續存取。",
 		hint:                "如需取得新的工作流程使用權限，請聯絡分享者。",
 		footer:              "ColabOne · 遠端 GPU 工作流程分享",
 	},
@@ -120,6 +129,8 @@ var colabOneShareErrorCopyByLocale = map[string]colabOneShareErrorCopy{
 		rateLimitDesc:       "短時間內驗證失敗次數過多，請稍後再試。",
 		sessionLimitHeading: "分享工作階段數量已達上限",
 		sessionLimitDesc:    "目前分享工作階段數量已達上限，請稍後再試。",
+		blockedHeading:      "目前存取已被管理員限制",
+		blockedDesc:         "你目前的網絡 IP 已被管理員加入此工作流分享的限制名單，暫時無法繼續存取。",
 		hint:                "如需獲取新的工作流使用權限，請聯絡分享者。",
 		footer:              "ColabOne · 遠端 GPU 工作流分享",
 	},
@@ -140,6 +151,8 @@ var colabOneShareErrorCopyByLocale = map[string]colabOneShareErrorCopy{
 		rateLimitDesc:       "短時間に検証の失敗が繰り返されました。しばらく待ってから再度お試しください。",
 		sessionLimitHeading: "共有セッション数が上限に達しました",
 		sessionLimitDesc:    "現在アクティブな共有セッション数が上限に達しています。しばらくしてから再度お試しください。",
+		blockedHeading:      "アクセスが制限されています",
+		blockedDesc:         "お使いの IP アドレスは管理者によってこのワークフロー共有からブロックされています。",
 		hint:                "新しいワークフロー共有リンクが必要な場合は、共有元へご連絡ください。",
 		footer:              "ColabOne · リモート GPU ワークフロー共有",
 	},
@@ -160,6 +173,8 @@ var colabOneShareErrorCopyByLocale = map[string]colabOneShareErrorCopy{
 		rateLimitDesc:       "짧은 시간 동안 인증 실패가 너무 많았습니다. 잠시 후 다시 시도해 주세요.",
 		sessionLimitHeading: "공유 세션 한도에 도달했습니다",
 		sessionLimitDesc:    "현재 활성 공유 세션 수가 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.",
+		blockedHeading:      "호스트에 의해 접근이 제한되었습니다",
+		blockedDesc:         "현재 IP 주소가 관리자에 의해 이 워크플로 공유에서 차단되어 접근할 수 없습니다.",
 		hint:                "새 워크플로 공유 링크가 필요하면 호스트에게 문의해 주세요.",
 		footer:              "ColabOne · 원격 GPU 워크플로 공유",
 	},
@@ -583,6 +598,9 @@ func renderColabOneWorkflowShareErrorPage(locale, reason, nonce string) string {
 	case workflowShareErrSessionLimit:
 		heading = copySet.sessionLimitHeading
 		desc = copySet.sessionLimitDesc
+	case workflowShareErrBlocked:
+		heading = copySet.blockedHeading
+		desc = copySet.blockedDesc
 	}
 
 	iconURI := colabOneWebIconDataURI()

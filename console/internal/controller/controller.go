@@ -197,8 +197,14 @@ type ColabOneController struct {
 	fashionModelsIndex *colabOneFashionModelsIndex
 	shareFashionModels map[string]*colabOneFashionModelsIndex
 
+	provenanceMu      sync.Mutex
+	provenanceStore   *colabOneOutputProvenanceStore
+	workflowPresetsMu sync.Mutex
+
 	shareHookMu                 sync.RWMutex
 	shareMonitorHook            func(context.Context, ColabOneShareMonitorTick)
+	shareTaskLookupHook         func(taskID string, outputIDs []string) (string, string, bool)
+	shareTaskOrigins            map[string]colabOneShareOrigin
 	shareReleaseOverrides       map[string]colabOneShareReleaseOverride
 	pendingShareReleaseOverride *colabOneShareReleaseOverride
 	shareInventoryReady         bool
@@ -398,6 +404,7 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 	c.loadWorkflowDrafts()
 	c.loadDriveOutputs()
 	c.loadLocalAPIOutputs()
+	c.loadOutputProvenance()
 	c.loadFashionModels()
 	c.localTasks = make(map[string]*colabOneLocalTask)
 	c.cuUsage = NewColabOneCUUsageStore(configDir, nil)
@@ -1294,7 +1301,7 @@ func (c *ColabOneController) Snapshot() map[string]any {
 	driveHeadless := driveAuthorized && (!needsQuota || asBool(cloudProject))
 
 	mergedOutputs, driveOutputsStatus := c.mergeComfyOutputsForSnapshot(rt, asAnySlice(value["comfy_outputs"]), driveHeadless)
-	value["comfy_outputs"] = c.mergeLocalAPIOutputsForSnapshot(mergedOutputs)
+	value["comfy_outputs"] = c.enrichOutputsWithProvenance(c.mergeLocalAPIOutputsForSnapshot(mergedOutputs))
 	value["drive_outputs_status"] = driveOutputsStatus
 
 	var shortcuts map[string]bool

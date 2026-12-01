@@ -167,6 +167,7 @@ func (d *ColabOneDesktop) initWebConsoleWithFS(
 		wc.SetLiveWSOutboundLogger(d.outboundLog)
 	}
 	if d.bridge != nil {
+		d.bridge.setShareTaskLookupHook(wc.LookupSharedTaskOrOutput)
 		d.bridge.setShareMonitorHook(func(ctx context.Context, tick controller.ColabOneShareMonitorTick) {
 			convertTasks := func(source []controller.ColabOneShareMonitorTask) []webconsole.ColabOneShareMonitorTask {
 				tasks := make([]webconsole.ColabOneShareMonitorTask, 0, len(source))
@@ -235,6 +236,7 @@ func (d *ColabOneDesktop) startWebConsoleIfEnabled() error {
 func (d *ColabOneDesktop) closeWebConsole() {
 	if d.bridge != nil {
 		d.bridge.setShareMonitorHook(nil)
+		d.bridge.setShareTaskLookupHook(nil)
 	}
 	d.webConsoleMu.Lock()
 	wc := d.webConsole

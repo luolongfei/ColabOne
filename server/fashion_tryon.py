@@ -3613,9 +3613,8 @@ class ColabOneFashionTryOnRunner:
                 _validate_fashion_image_input(p3d_fp, f"3D 人偶姿势图「{p3d_fn}」")
         from .fashion_hand_guard import resolve_colabone_hand_refiner_engine
 
-        width, height = resolve_colabone_fashion_dimensions(
-            str(overrides.get("pipeline.aspect_preset") or "3x4_2k")
-        )
+        aspect_preset = str(overrides.get("pipeline.aspect_preset") or "3x4_2k").strip()
+        width, height = resolve_colabone_fashion_dimensions(aspect_preset)
         scene_preset = str(overrides.get("pipeline.scene_preset") or "studio_light_gray").strip().lower()
         model_audience = resolve_colabone_fashion_audience(
             overrides.get("pipeline.model_audience")
@@ -3974,6 +3973,31 @@ class ColabOneFashionTryOnRunner:
                                 save_kwargs["hand_audit"] = hand_audit
                         except (TypeError, ValueError):
                             pass
+                    try:
+                        sig_rc = inspect.signature(self.comfy.store.save_output_file)
+                        if "run_config" in sig_rc.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig_rc.parameters.values()
+                        ):
+                            save_kwargs["run_config"] = {
+                                "schema_version": 1,
+                                "workflow_id": str(wf.get("id") or "fashion-tryon-h3"),
+                                "workflow_name": str(wf.get("name") or ""),
+                                "engine": str(tryon_engine or "minimax_h3"),
+                                "engine_label": str(engine_zh or tryon_engine or "MiniMax-H3"),
+                                "hand_refiner": (
+                                    "off"
+                                    if str(hand_proportion_guard or "").strip().lower() == "off"
+                                    else str(hand_refiner_engine or "colab_flux_fill")
+                                ),
+                                "hand_guard": str(hand_proportion_guard or "auto"),
+                                "scene_preset": str(scene_preset or ""),
+                                "aspect_preset": str(aspect_preset or ""),
+                                "steps": int(steps),
+                                "seed": int(base_seed),
+                            }
+                    except (TypeError, ValueError):
+                        pass
                     rec = self.comfy.store.save_output_file(**save_kwargs)
                     saved_records.append(rec)
                     lookbook_count += 1

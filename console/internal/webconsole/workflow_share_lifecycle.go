@@ -401,6 +401,8 @@ func (w *ColabOneWebConsole) OnShareMonitorTick(ctx context.Context, tick ColabO
 	}
 	if changed || len(targets) > 0 {
 		w.emitWorkflowSharesChange(w.WorkflowSharesState())
+	} else {
+		w.maybeEmitSharePresenceChange()
 	}
 }
 
@@ -589,8 +591,11 @@ func (w *ColabOneWebConsole) finalizeDeletedWorkflowShare(shareID string) (bool,
 	}
 	delete(w.sharePreviewOwners, shareID)
 	delete(w.shareActiveTaskCounts, shareID)
+	delete(w.shareAuditLogs, shareID)
+	delete(w.shareLastOnlineCounts, shareID)
 	w.mu.Unlock()
 	_ = w.persistWorkflowShares()
+	w.persistWorkflowShareAuditLogs()
 	w.logActivity(fmt.Sprintf("已删除工作流分享记录 %s", shareID), "info")
 	return true, nil
 }

@@ -697,8 +697,10 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 	shareID string,
 	allowLoopback bool,
 	taskID string,
+	replaceSource bool,
 	progressCb func(progress float64, msg string),
 ) (*ColabOneLocalAPIOutputRecord, int, error) {
+	startedAt := time.Now()
 	cleanID := strings.ToLower(strings.TrimSpace(outputID))
 	if !reHex32ID.MatchString(cleanID) {
 		return nil, 0, errors.New("产物编号不合法")
@@ -910,6 +912,12 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 	wfID := "fashion-tryon-h3"
 	wfName := "AI 模特换装棚拍 · 手部精修"
 	recTaskID := taskID
+	origEngine := ""
+	origEngineLabel := ""
+	origModelName := ""
+	origGPUName := ""
+	var origCreatedAt, origElapsed, origCU, origCURate float64
+	var origCUEstimated bool
 	if outRec != nil {
 		if fn := asTrimmedString(outRec["filename"]); fn != "" {
 			origFilename = fn
@@ -923,22 +931,102 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 		if origTID := asTrimmedString(outRec["task_id"]); origTID != "" {
 			recTaskID = origTID
 		}
+		origEngine = asTrimmedString(outRec["engine"])
+		origEngineLabel = asTrimmedString(outRec["engine_label"])
+		origModelName = asTrimmedString(outRec["model_name"])
+		origGPUName = asTrimmedString(outRec["gpu_name"])
+		origCreatedAt, _ = asFloat(outRec["created_at"])
+		origElapsed, _ = asFloat(outRec["elapsed"])
+		origCU, _ = asFloat(outRec["cu_consumed"])
+		origCURate, _ = asFloat(outRec["cu_rate"])
+		origCUEstimated = asBool(outRec["cu_estimated"])
+		if rcMap := asMap(outRec["run_config"]); len(rcMap) > 0 {
+			if origEngine == "" {
+				origEngine = asTrimmedString(rcMap["engine"])
+			}
+			if origEngineLabel == "" {
+				origEngineLabel = asTrimmedString(rcMap["engine_label"])
+			}
+			if origModelName == "" {
+				origModelName = asTrimmedString(rcMap["model_name"])
+			}
+			if origGPUName == "" {
+				origGPUName = asTrimmedString(rcMap["gpu_name"])
+			}
+		}
 	}
-	saved, saveErr := c.saveLocalTaskOutputWithOptions(ctx, taskID, ColabOneLocalAPIOutputRecord{
-		WorkflowID:          wfID,
-		WorkflowName:        wfName,
-		Kind:                "image",
-		Filename:            buildRefinedHandFilename(origFilename, outExt),
-		Extension:           outExt,
-		Mime:                outMime,
-		ProviderName:        fashionTryonProviderLabel(pid) + " · 手部精修",
-		TaskID:              recTaskID,
-		RefinedFromOutputID: cleanID,
-	}, finalBytes, shareID != "")
+	refineElapsed := time.Since(startedAt).Seconds()
+	totalElapsed := refineElapsed
+	if replaceSource && origElapsed > 0 {
+		totalElapsed = origElapsed + refineElapsed
+	}
+	saveRec := ColabOneLocalAPIOutputRecord{
+		WorkflowID:           wfID,
+		WorkflowName:         wfName,
+		Kind:                 "image",
+		Filename:             buildRefinedHandFilename(origFilename, outExt),
+		Extension:            outExt,
+		Mime:                 outMime,
+		Elapsed:              totalElapsed,
+		CUConsumed:           origCU,
+		CURate:               origCURate,
+		CUEstimated:          origCUEstimated,
+		GPUName:              origGPUName,
+		ProviderName:         fashionTryonProviderLabel(pid) + " · 手部精修",
+		Engine:               origEngine,
+		EngineLabel:          origEngineLabel,
+		ModelName:            origModelName,
+		HandRefiner:          "api_" + pid,
+		HandRefinerLabel:     canonicalHandRefinerLabel("api_" + pid),
+		TaskID:               recTaskID,
+		RefinedFromOutputID:  cleanID,
+		ReplacesSourceOutput: replaceSource,
+	}
+	if replaceSource && origCreatedAt > 0 {
+		saveRec.CreatedAt = origCreatedAt
+	}
+	saved, saveErr := c.saveLocalTaskOutputWithOptions(ctx, taskID, saveRec, finalBytes, shareID != "")
 	if saveErr != nil {
 		return nil, 0, fmt.Errorf("保存手部精修结果失败：%w", saveErr)
 	}
+	if outRec != nil {
+		if rcMap := asMap(outRec["run_config"]); len(rcMap) > 0 && recTaskID != "" {
+			if parsedRC, ok := runConfigFromMap(rcMap); ok {
+				c.recordTaskRunProvenance(recTaskID, parsedRC)
+			}
+		}
+	}
+	c.linkOutputToProvenanceGroup(saved.ID, recTaskID, cleanID)
+	c.updateTaskHandRefinerProvenance(recTaskID, cleanID, "api_"+pid)
+	if replaceSource {
+		c.cleanupSupersededHandRefineSource(ctx, cleanID)
+	}
 	return saved, refinedHandsCount, nil
+}
+
+// cleanupSupersededHandRefineSource removes the pre-refinement unrefined source output after
+// a third-party API relay hand refinement has durably saved its replacement, so only the
+// refined artifact remains on disk, in snapshots, and (best-effort) on the remote runtime.
+func (c *ColabOneController) cleanupSupersededHandRefineSource(ctx context.Context, sourceOutputID string) {
+	cleanID := strings.ToLower(strings.TrimSpace(sourceOutputID))
+	if !reHex32ID.MatchString(cleanID) {
+		return
+	}
+	if c.hasLocalAPIOutput(cleanID) {
+		_, _ = c.deleteLocalAPIOutput(cleanID)
+	}
+	c.evictLocalOutputCache(cleanID)
+	c.pruneOutputFromSnapshot(cleanID)
+	c.removeDriveOutputRecord(cleanID)
+
+	c.mu.Lock()
+	gpuReady := asString(asMap(c.data["runtime"])["state"]) == "ready"
+	c.mu.Unlock()
+	if gpuReady && c.provider != nil {
+		delCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		_, _ = c.remote(delCtx, "DELETE", "comfyui/outputs/"+cleanID, nil, "", 15*time.Second)
+	}
 }
 
 // handleFashionOutputRefineHands handles on-demand single-image hand refinement from the
@@ -982,6 +1070,7 @@ func (c *ColabOneController) handleFashionOutputRefineHands(ctx context.Context,
 		shareID,
 		allowLoopback,
 		task.ID,
+		false,
 		func(progress float64, msg string) {
 			c.updateLocalTask(task.ID, progress, msg, msg, "info")
 		},
@@ -1187,6 +1276,12 @@ func (c *ColabOneController) runAPIHandRefineRelayWorker() {
 			"自动接力手部精修 · "+providerLabel,
 			fmt.Sprintf("正在为远端成片 %s 执行本机 %s 手部精修", item.OutputID[:8], providerLabel),
 		)
+		if srcRec, _ := c.findOutputRecordAndAuditMeta(item.OutputID); srcRec != nil {
+			srcTID := asTrimmedString(srcRec["task_id"])
+			if sid, sLabel, isExt := c.lookupShareOriginForNotification(srcTID, []string{item.OutputID}); isExt {
+				c.recordShareTaskOrigin(task.ID, sid, sLabel)
+			}
+		}
 		combinedCtx, stopCombine := context.WithCancel(runCtx)
 		stopWatch := context.AfterFunc(taskCtx, stopCombine)
 
@@ -1198,6 +1293,7 @@ func (c *ColabOneController) runAPIHandRefineRelayWorker() {
 			"",
 			true,
 			task.ID,
+			true,
 			func(progress float64, msg string) {
 				c.updateLocalTask(task.ID, progress, msg, msg, "info")
 			},

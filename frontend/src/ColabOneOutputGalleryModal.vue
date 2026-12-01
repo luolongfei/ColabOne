@@ -36,11 +36,14 @@ import {
   PhCaretRight,
   PhCornersOut,
   PhDownloadSimple,
+  PhExport,
   PhFileArchive,
   PhImage,
   PhKey,
   PhMagnifyingGlassMinus,
   PhMagnifyingGlassPlus,
+  PhShareNetwork,
+  PhSlidersHorizontal,
   PhSparkle,
   PhTrash,
   PhVideoCamera,
@@ -83,6 +86,9 @@ const props = withDefaults(
     allowDownload?: boolean;
     allowZipDownload?: boolean;
     allowDelete?: boolean;
+    allowShare?: boolean;
+    allowViewConfig?: boolean;
+    allowExportConfig?: boolean;
     downloadingItemId?: string;
     downloadingZip?: boolean;
     deletingItemId?: string;
@@ -103,6 +109,9 @@ const props = withDefaults(
     allowDownload: true,
     allowZipDownload: true,
     allowDelete: false,
+    allowShare: false,
+    allowViewConfig: false,
+    allowExportConfig: false,
     downloadingItemId: "",
     downloadingZip: false,
     deletingItemId: "",
@@ -125,6 +134,9 @@ const emit = defineEmits<{
   "download-item": [item: ColabOneGalleryModalItem];
   "download-zip": [];
   "delete-item": [item: ColabOneGalleryModalItem];
+  "share-album": [];
+  "view-config": [];
+  "export-config": [];
   "refine-hands": [
     item: ColabOneGalleryModalItem,
     providerId: "openai" | "volcengine",
@@ -1364,6 +1376,36 @@ onBeforeUnmount(() => {
                 <span class="co-gal-btn-label">{{ t("outputGallery.refineHandsBtn") }}</span>
               </AButton>
             </APopover>
+
+            <AButton
+              v-if="allowShare && safeItems.length > 0"
+              size="small"
+              data-testid="output-gallery-share-btn"
+              @click="emit('share-album')"
+            >
+              <template #icon><PhShareNetwork :size="15" /></template>
+              <span class="co-gal-btn-label">{{ t("outputGallery.shareBtn") }}</span>
+            </AButton>
+
+            <AButton
+              v-if="allowViewConfig && safeItems.length > 0"
+              size="small"
+              data-testid="output-gallery-view-config-btn"
+              @click="emit('view-config')"
+            >
+              <template #icon><PhSlidersHorizontal :size="15" /></template>
+              <span class="co-gal-btn-label">{{ t("outputProvenance.viewConfigDetailBtn") }}</span>
+            </AButton>
+
+            <AButton
+              v-if="allowExportConfig && safeItems.length > 0"
+              size="small"
+              data-testid="output-gallery-export-config-btn"
+              @click="emit('export-config')"
+            >
+              <template #icon><PhExport :size="15" /></template>
+              <span class="co-gal-btn-label">{{ t("outputProvenance.exportConfigShort") }}</span>
+            </AButton>
 
             <AButton
               v-if="allowDownload && activeItem && activeItemAvailable && viewMode === 'stage'"

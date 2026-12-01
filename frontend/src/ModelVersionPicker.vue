@@ -495,8 +495,10 @@ async function openRepoHome() {
               </span>
               <span class="co-sep-dot">·</span>
               <span>
-                {{ t("models.pickerEstVramLabel") }} ~{{
-                  formatColabOneGb(opt.fit.estimatedVramGb)
+                {{ t("models.pickerEstVramLabel") }} {{
+                  t("common.approxSize", {
+                    size: formatColabOneGb(opt.fit.estimatedVramGb),
+                  })
                 }}<template v-if="targetGpu.vramGb > 0">
                   / {{ targetGpu.vramGb }} GB</template
                 >
@@ -797,7 +799,11 @@ async function openRepoHome() {
             <span class="co-sep-dot">·</span>
             <span class="co-vc-vram">
               {{ t("models.pickerEstVramLabel") }}
-              <strong>~{{ formatColabOneGb(opt.fit.estimatedVramGb) }}</strong>
+              <strong>{{
+                t("common.approxSize", {
+                  size: formatColabOneGb(opt.fit.estimatedVramGb),
+                })
+              }}</strong>
               <template v-if="targetGpu.vramGb > 0">
                 / {{ targetGpu.vramGb }} GB
                 <template v-if="opt.fit.requiresHybrid">

@@ -2445,7 +2445,8 @@ export function buildColabOneWorkflowCardSpecBadges(
         tooltip: t("comfy.specModelsSizeTooltip", { size: value }, locale),
       });
     } else if ((wf.min_disk_mib || 0) > 0) {
-      const value = `~${Math.max(1, Math.round((wf.min_disk_mib || 0) / 1024))} GB`;
+      const gb = Math.max(1, Math.round((wf.min_disk_mib || 0) / 1024));
+      const value = t("common.approxSize", { size: `${gb} GB` }, locale);
       badges.push({
         key: "disk",
         kind: "disk",
@@ -2555,7 +2556,8 @@ export function buildColabOneDigitalHumanEngineSpecBadges(
       tooltip: t("comfy.specModelsSizeTooltip", { size: value }, locale),
     });
   } else if ((engineWf.min_disk_mib || 0) > 0) {
-    const value = `~${Math.max(1, Math.round((engineWf.min_disk_mib || 0) / 1024))} GB`;
+    const gb = Math.max(1, Math.round((engineWf.min_disk_mib || 0) / 1024));
+    const value = t("common.approxSize", { size: `${gb} GB` }, locale);
     badges.push({
       key: "disk",
       kind: "disk",

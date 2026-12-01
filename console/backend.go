@@ -65,6 +65,7 @@ type colabOneBridge struct {
 	onFocusWindow        func()
 	systemNotifyHooks    controller.ColabOneSystemNotificationHooks
 	shareMonitorHook     func(context.Context, controller.ColabOneShareMonitorTick)
+	shareTaskLookupHook  func(taskID string, outputIDs []string) (string, string, bool)
 	starting             bool
 	startDone            chan struct{}
 	closedCh             chan struct{}
@@ -91,6 +92,7 @@ func colabOneMethodTimeout(method string) time.Duration {
 		"comfyui.live.avatars.list", "comfyui.live.driving.list",
 		"ai.providers.get", "ai.providers.save", "ai.providers.clear",
 		"fashion.models.list", "fashion.models.delete", "fashion.models.asset",
+		"workflow.presets.list", "workflow.presets.save", "workflow.presets.delete",
 		"runtime.share_policy", "runtime.share_force_release",
 		"share.cleanup", "share.guest_config.summary":
 		return 30 * time.Second
@@ -195,6 +197,7 @@ func (b *colabOneBridge) ensureController(ctx context.Context) (*controller.Cola
 		onFocusWindow := b.onFocusWindow
 		systemNotifyHooks := b.systemNotifyHooks
 		shareMonitorHook := b.shareMonitorHook
+		shareTaskLookupHook := b.shareTaskLookupHook
 		b.mu.Unlock()
 
 		var ctrl *controller.ColabOneController
@@ -225,6 +228,9 @@ func (b *colabOneBridge) ensureController(ctx context.Context) (*controller.Cola
 				}
 				if shareMonitorHook != nil {
 					ctrl.SetShareMonitorHook(shareMonitorHook)
+				}
+				if shareTaskLookupHook != nil {
+					ctrl.SetShareTaskLookupHook(shareTaskLookupHook)
 				}
 			}
 			finished = true
@@ -336,6 +342,20 @@ func (b *colabOneBridge) setShareMonitorHook(fn func(context.Context, controller
 	b.mu.Unlock()
 	if ctrl != nil && !closed {
 		ctrl.SetShareMonitorHook(fn)
+	}
+}
+
+func (b *colabOneBridge) setShareTaskLookupHook(fn func(taskID string, outputIDs []string) (string, string, bool)) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.shareTaskLookupHook = fn
+	ctrl := b.ctrl
+	closed := b.closed
+	b.mu.Unlock()
+	if ctrl != nil && !closed {
+		ctrl.SetShareTaskLookupHook(fn)
 	}
 }
 

@@ -40,12 +40,22 @@ type ColabOneLocalAPIOutputRecord struct {
 	Mime            string  `json:"mime"`
 	Size            int64   `json:"size"`
 	SHA256          string  `json:"sha256"`
-	CreatedAt       float64 `json:"created_at"`
-	Elapsed         float64 `json:"elapsed"`
-	ProviderName        string  `json:"provider_name"`
-	TaskID              string  `json:"task_id,omitempty"`
-	RefinedFromOutputID string  `json:"refined_from_output_id,omitempty"`
-	DriveExported       bool    `json:"drive_exported,omitempty"`
+	CreatedAt            float64 `json:"created_at"`
+	Elapsed              float64 `json:"elapsed"`
+	CUConsumed           float64 `json:"cu_consumed,omitempty"`
+	CURate               float64 `json:"cu_rate,omitempty"`
+	CUEstimated          bool    `json:"cu_estimated,omitempty"`
+	GPUName              string  `json:"gpu_name,omitempty"`
+	ProviderName         string  `json:"provider_name"`
+	Engine               string  `json:"engine,omitempty"`
+	EngineLabel          string  `json:"engine_label,omitempty"`
+	ModelName            string  `json:"model_name,omitempty"`
+	HandRefiner          string  `json:"hand_refiner,omitempty"`
+	HandRefinerLabel     string  `json:"hand_refiner_label,omitempty"`
+	TaskID               string  `json:"task_id,omitempty"`
+	RefinedFromOutputID  string  `json:"refined_from_output_id,omitempty"`
+	ReplacesSourceOutput bool    `json:"replaces_source_output,omitempty"`
+	DriveExported        bool    `json:"drive_exported,omitempty"`
 	DrivePath       string  `json:"drive_path,omitempty"`
 	DriveFolder     string  `json:"drive_folder,omitempty"`
 	DriveFileID     string  `json:"drive_file_id,omitempty"`
@@ -97,6 +107,10 @@ func (r *ColabOneLocalAPIOutputRecord) toOutputMap() map[string]any {
 	if gpuLabel == "" {
 		gpuLabel = "外部官方 API"
 	}
+	effectiveGPU := strings.TrimSpace(r.GPUName)
+	if effectiveGPU == "" {
+		effectiveGPU = gpuLabel
+	}
 	m := map[string]any{
 		"id":                r.ID,
 		"workflow_id":       r.WorkflowID,
@@ -109,16 +123,41 @@ func (r *ColabOneLocalAPIOutputRecord) toOutputMap() map[string]any {
 		"sha256":            r.SHA256,
 		"created_at":        r.CreatedAt,
 		"elapsed":           r.Elapsed,
-		"cu_consumed":       0.0,
-		"gpu_name":          gpuLabel,
+		"cu_consumed":       colabOneRoundCU(r.CUConsumed),
+		"gpu_name":          effectiveGPU,
+		"provider_name":     gpuLabel,
 		"storage":           "local_api",
 		"drive_previewable": true,
+	}
+	if r.CURate > 0 {
+		m["cu_rate"] = colabOneRoundCU(r.CURate)
+	}
+	if r.CUEstimated {
+		m["cu_estimated"] = true
+	}
+	if r.Engine != "" {
+		m["engine"] = r.Engine
+	}
+	if r.EngineLabel != "" {
+		m["engine_label"] = r.EngineLabel
+	}
+	if r.ModelName != "" {
+		m["model_name"] = r.ModelName
+	}
+	if r.HandRefiner != "" {
+		m["hand_refiner"] = r.HandRefiner
+	}
+	if r.HandRefinerLabel != "" {
+		m["hand_refiner_label"] = r.HandRefinerLabel
 	}
 	if r.TaskID != "" {
 		m["task_id"] = r.TaskID
 	}
 	if r.RefinedFromOutputID != "" {
 		m["refined_from_output_id"] = r.RefinedFromOutputID
+	}
+	if r.ReplacesSourceOutput {
+		m["replaces_source_output"] = true
 	}
 	if r.DriveExported {
 		m["drive_exported"] = true
@@ -492,10 +531,16 @@ func (c *ColabOneController) mergeLocalAPIOutputsForSnapshot(existing []any) []a
 	seen := make(map[string]bool, len(existing))
 	localIDs := make(map[string]bool, len(locals))
 	localDriveIDs := make(map[string]bool, len(locals))
+	supersededSourceIDs := make(map[string]bool)
 	for _, rec := range locals {
 		localIDs[rec.ID] = true
 		if rec.DriveExported && rec.DriveFileID != "" {
 			localDriveIDs[rec.DriveFileID] = true
+		}
+		if rec.ReplacesSourceOutput {
+			if srcID := strings.ToLower(strings.TrimSpace(rec.RefinedFromOutputID)); reHex32ID.MatchString(srcID) && srcID != rec.ID {
+				supersededSourceIDs[srcID] = true
+			}
 		}
 	}
 	out := make([]any, 0, len(existing)+len(locals))
@@ -503,7 +548,7 @@ func (c *ColabOneController) mergeLocalAPIOutputsForSnapshot(existing []any) []a
 		m := asMap(raw)
 		if m != nil {
 			id := strings.ToLower(strings.TrimSpace(asString(m["id"])))
-			if localIDs[id] || localDriveIDs[asString(m["drive_file_id"])] {
+			if localIDs[id] || supersededSourceIDs[id] || localDriveIDs[asString(m["drive_file_id"])] {
 				continue
 			}
 			seen[id] = true
@@ -511,7 +556,7 @@ func (c *ColabOneController) mergeLocalAPIOutputsForSnapshot(existing []any) []a
 		out = append(out, raw)
 	}
 	for _, rec := range locals {
-		if seen[rec.ID] {
+		if seen[rec.ID] || supersededSourceIDs[rec.ID] {
 			continue
 		}
 		out = append(out, rec.toOutputMap())
