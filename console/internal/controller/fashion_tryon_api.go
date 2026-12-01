@@ -261,13 +261,15 @@ func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, paylo
 		return nil, errors.New("请选择有效的官方 API 服务商（字节火山方舟 Seedream 或 OpenAI）")
 	}
 
-	prof := c.vaultAIProviderProfileForScope(shareID, providerID)
-	if !allowLoopback {
+	allowHostKeys := parseColabOneAllowHostAPIKeys(shareID, payload)
+	resolved := c.resolveAIProviderForScope(shareID, providerID, allowHostKeys)
+	prof := resolved.Profile
+	if !allowLoopback && !resolved.UsingHostKey {
 		if _, urlErr := aiprovider.ValidateColabOneProviderBaseURLWithOptions(prof.BaseURL, false); urlErr != nil {
 			return nil, urlErr
 		}
 	}
-	if prof.APIKey == "" && (!allowLoopback || !live.IsColabOneLoopbackURL(prof.BaseURL)) {
+	if prof.APIKey == "" && ((!allowLoopback && !resolved.UsingHostKey) || !live.IsColabOneLoopbackURL(prof.BaseURL)) {
 		return nil, fmt.Errorf("请先配置 %s 官方 API Key 后再直接运行换装", fashionTryonProviderLabel(providerID))
 	}
 
@@ -477,6 +479,12 @@ func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, paylo
 				c.finishLocalTask(task.ID, "cancelled", "任务已取消", "")
 				return
 			}
+			if resolved.UsingHostKey && !c.isShareHostAPIKeyStillAuthorized(shareID) {
+				const deniedMsg = "管理员已关闭分享工作流使用管理员 API 密钥的权限"
+				c.finishLocalTask(task.ID, "failed", "换装生成已中止", deniedMsg)
+				c.log(fmt.Sprintf("官方 API 换装棚拍第 %d 镜中止：%s", idx+1, deniedMsg), "AI 换装", "warning")
+				return
+			}
 			stepProgress := 0.1 + 0.85*(float64(idx)/float64(len(shots)))
 			msg := fmt.Sprintf("正在生成第 %d/%d 镜（%s）...", idx+1, len(shots), shot.Label)
 			c.updateLocalTask(task.ID, stepProgress, msg, msg, "info")
@@ -533,6 +541,9 @@ func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, paylo
 				if errors.Is(err, context.Canceled) || taskCtx.Err() != nil {
 					c.finishLocalTask(task.ID, "cancelled", "任务已取消", "")
 					return
+				}
+				if resolved.UsingHostKey {
+					err = sanitizeShareHostProviderError(err, prof)
 				}
 				errText := SafeMessage(err.Error())
 				c.finishLocalTask(task.ID, "failed", "换装生成失败", errText)

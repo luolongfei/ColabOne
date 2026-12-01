@@ -327,6 +327,36 @@ func (c *ColabOneController) SetShareTaskLookupHook(fn func(taskID string, outpu
 	c.shareHookMu.Unlock()
 }
 
+// SetShareExternalAPIPolicyHook registers a read-only lookup callback into webconsole
+// so background relay workers (such as automatic API hand refinement) can verify
+// whether a share is authorized to use external APIs and host-configured API keys.
+func (c *ColabOneController) SetShareExternalAPIPolicyHook(fn func(shareID string) (bool, bool, bool)) {
+	c.shareHookMu.Lock()
+	c.shareExternalAPIPolicyHook = fn
+	c.shareHookMu.Unlock()
+}
+
+func (c *ColabOneController) hasShareExternalAPIPolicyHook() bool {
+	c.shareHookMu.RLock()
+	hook := c.shareExternalAPIPolicyHook
+	c.shareHookMu.RUnlock()
+	return hook != nil
+}
+
+func (c *ColabOneController) lookupShareExternalAPIPolicy(shareID string) (bool, bool, bool) {
+	sid := strings.TrimSpace(shareID)
+	if sid == "" {
+		return false, false, false
+	}
+	c.shareHookMu.RLock()
+	hook := c.shareExternalAPIPolicyHook
+	c.shareHookMu.RUnlock()
+	if hook != nil {
+		return hook(sid)
+	}
+	return false, false, false
+}
+
 func (c *ColabOneController) recordShareTaskOrigin(taskID, shareID, shareLabel string) {
 	tid := strings.TrimSpace(taskID)
 	sid := strings.TrimSpace(shareID)
@@ -873,12 +903,19 @@ func (c *ColabOneController) handleShareGuestConfigSummary(payload map[string]an
 	if err != nil || shareID == "" {
 		return nil, errors.New("分享编号无效")
 	}
+	allowHost := asBool(payload["_allow_host_api_keys"])
 	providers := c.aiProvidersSummaryForScope(shareID)
+	effectiveProviders := c.aiProvidersSummaryForShare(shareID, allowHost)
+	hostSummary := c.aiProvidersSummary()
 	modelCount := c.countFashionModelsForScope(shareID)
 	return map[string]any{
-		"ok":           true,
-		"share_id":     shareID,
-		"ai_providers": providers,
-		"model_count":  modelCount,
+		"ok":                       true,
+		"share_id":                 shareID,
+		"ai_providers":             providers,
+		"effective_ai_providers":   effectiveProviders,
+		"host_global_allowed":      c.allowShareHostAIKeys(),
+		"host_openai_configured":   asBool(asMap(hostSummary["openai"])["configured"]),
+		"host_volcengine_configured": asBool(asMap(hostSummary["volcengine"])["configured"]),
+		"model_count":              modelCount,
 	}, nil
 }

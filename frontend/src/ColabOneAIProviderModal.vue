@@ -7,6 +7,7 @@ import {
   Modal as AModal,
   Select as ASelect,
   SelectOption as ASelectOption,
+  Switch as ASwitch,
   Tag as ATag,
 } from "ant-design-vue";
 import {
@@ -66,11 +67,13 @@ const props = defineProps<{
   open: boolean;
   providers?: ColabOneAIProvidersState | null;
   initialProvider?: "openai" | "volcengine";
+  allowShareHostKeys?: boolean;
 }>();
 
 const emit = defineEmits<{
   "update:open": [boolean];
   updated: [ColabOneAIProvidersState];
+  "share-policy-updated": [boolean];
   notify: [string, ColabOneToastKind?];
 }>();
 
@@ -122,6 +125,16 @@ const saving = ref(false);
 const testing = ref(false);
 const clearing = ref(false);
 const loading = ref(false);
+const savingSharePolicy = ref(false);
+const localAllowShareHostKeys = ref(Boolean(props.allowShareHostKeys));
+watch(
+  () => props.allowShareHostKeys,
+  (next) => {
+    if (typeof next === "boolean") {
+      localAllowShareHostKeys.value = next;
+    }
+  },
+);
 const isShareMode = computed(
   () =>
     typeof isColabOneWorkflowShareActive === "function" &&
@@ -130,7 +143,9 @@ const isShareMode = computed(
 const webRuntime = computed(
   () => isColabOneWebRuntime() && !isShareMode.value,
 );
-const busy = computed(() => saving.value || testing.value || clearing.value);
+const busy = computed(
+  () => saving.value || testing.value || clearing.value || savingSharePolicy.value,
+);
 let session = 0;
 let disposed = false;
 const statusBanner = ref<{ tone: "success" | "error"; text: string } | null>(
@@ -173,6 +188,21 @@ const openaiSummary = computed(() => effectiveProviders.value?.openai || null);
 const volcSummary = computed(
   () => effectiveProviders.value?.volcengine || null,
 );
+const activeSummary = computed(() =>
+  activeTab.value === "openai" ? openaiSummary.value : volcSummary.value,
+);
+const activeUsingHostKey = computed(() =>
+  Boolean(isShareMode.value && activeSummary.value?.using_host_key),
+);
+const activeKeyInputDraft = computed(() =>
+  activeTab.value === "openai" ? openaiKey.value.trim() : volcKey.value.trim(),
+);
+const canClearActiveProvider = computed(() => {
+  if (isShareMode.value) {
+    return Boolean(activeSummary.value?.has_api_key);
+  }
+  return true;
+});
 
 function applyModelSelection(
   raw: string | undefined,
@@ -264,8 +294,15 @@ watch(
       const res = await colabOneCommand<{
         ok?: boolean;
         providers?: ColabOneAIProvidersState;
+        allow_share_host_ai_keys?: boolean;
       }>("ai.providers.get");
       if (disposed || currentSession !== session) return;
+      if (
+        !isShareMode.value &&
+        typeof res?.allow_share_host_ai_keys === "boolean"
+      ) {
+        localAllowShareHostKeys.value = res.allow_share_host_ai_keys;
+      }
       if (res?.providers) {
         localProviders.value = res.providers;
         if (originalOpenai === JSON.stringify(buildPayload("openai"))) {
@@ -360,10 +397,44 @@ async function handleSave() {
   }
 }
 
+async function handleToggleAllowShareHostKeys(next: boolean) {
+  if (isShareMode.value || savingSharePolicy.value) return;
+  const currentSession = session;
+  const prev = localAllowShareHostKeys.value;
+  localAllowShareHostKeys.value = next;
+  savingSharePolicy.value = true;
+  statusBanner.value = null;
+  try {
+    await colabOneCommand("settings.save", {
+      allow_share_host_ai_keys: next,
+    });
+    if (disposed) return;
+    emit("share-policy-updated", next);
+    emit(
+      "notify",
+      next
+        ? t("comfy.aiProviderAllowShareHostKeysToastOn")
+        : t("comfy.aiProviderAllowShareHostKeysToastOff"),
+      "success",
+    );
+  } catch (err: unknown) {
+    if (disposed || currentSession !== session) return;
+    localAllowShareHostKeys.value = prev;
+    statusBanner.value = {
+      tone: "error",
+      text: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    savingSharePolicy.value = false;
+  }
+}
+
 async function handleTest() {
   if (busy.value || loading.value) return;
   const currentSession = session;
-  if (!webRuntime.value) {
+  const testHostSharedOnly =
+    activeUsingHostKey.value && !activeKeyInputDraft.value;
+  if (!webRuntime.value && !testHostSharedOnly) {
     const customErr = validateCustomModels(activeTab.value);
     if (customErr) {
       statusBanner.value = { tone: "error", text: customErr };
@@ -378,7 +449,7 @@ async function handleTest() {
       latency_ms?: number;
     }>(
       "ai.providers.test",
-      webRuntime.value
+      webRuntime.value || testHostSharedOnly
         ? { provider_id: activeTab.value }
         : buildPayload(activeTab.value),
     );
@@ -402,7 +473,14 @@ async function handleTest() {
 }
 
 async function handleClear() {
-  if (busy.value || loading.value || webRuntime.value) return;
+  if (
+    busy.value ||
+    loading.value ||
+    webRuntime.value ||
+    !canClearActiveProvider.value
+  ) {
+    return;
+  }
   const currentSession = session;
   const provider = activeTab.value;
   clearing.value = true;
@@ -471,6 +549,43 @@ async function handleClear() {
         :message="t('comfy.aiProviderDesktopOnly')"
       />
 
+      <!-- Admin Global Switch: Allow/Block Shared Workflows Using Admin API Keys -->
+      <div
+        v-if="!isShareMode"
+        class="co-aip-share-policy-card"
+        :class="{ 'is-allowed': localAllowShareHostKeys }"
+        data-testid="ai-provider-share-host-keys-card"
+      >
+        <div class="co-aip-share-policy-copy">
+          <div class="co-aip-share-policy-title-row">
+            <span class="co-aip-share-policy-title">
+              {{ t("comfy.aiProviderAllowShareHostKeysTitle") }}
+            </span>
+            <ATag
+              :color="localAllowShareHostKeys ? 'success' : 'default'"
+              :bordered="false"
+              class="co-aip-status-tag"
+            >
+              {{
+                localAllowShareHostKeys
+                  ? t("comfy.aiProviderAllowShareHostKeysOn")
+                  : t("comfy.aiProviderAllowShareHostKeysOff")
+              }}
+            </ATag>
+          </div>
+          <span class="co-aip-share-policy-desc">
+            {{ t("comfy.aiProviderAllowShareHostKeysDesc") }}
+          </span>
+        </div>
+        <ASwitch
+          :checked="localAllowShareHostKeys"
+          :loading="savingSharePolicy"
+          :disabled="busy || loading"
+          data-testid="ai-provider-allow-share-host-keys-switch"
+          @change="(val) => handleToggleAllowShareHostKeys(Boolean(val))"
+        />
+      </div>
+
       <div class="co-aip-tabs" role="tablist">
         <button
           type="button"
@@ -490,7 +605,14 @@ async function handleClear() {
             <span>{{ t("comfy.aiProviderVolcTitle") }}</span>
           </span>
           <ATag
-            v-if="volcSummary?.configured"
+            v-if="isShareMode && volcSummary?.using_host_key"
+            color="processing"
+            class="co-aip-status-tag"
+          >
+            {{ t("comfy.aiProviderHostSharedBadge") }}
+          </ATag>
+          <ATag
+            v-else-if="volcSummary?.configured"
             color="success"
             class="co-aip-status-tag"
           >
@@ -519,7 +641,14 @@ async function handleClear() {
             <span>{{ t("comfy.aiProviderOpenAITitle") }}</span>
           </span>
           <ATag
-            v-if="openaiSummary?.configured"
+            v-if="isShareMode && openaiSummary?.using_host_key"
+            color="processing"
+            class="co-aip-status-tag"
+          >
+            {{ t("comfy.aiProviderHostSharedBadge") }}
+          </ATag>
+          <ATag
+            v-else-if="openaiSummary?.configured"
             color="success"
             class="co-aip-status-tag"
           >
@@ -530,6 +659,15 @@ async function handleClear() {
           </ATag>
         </button>
       </div>
+
+      <AAlert
+        v-if="activeUsingHostKey"
+        type="info"
+        show-icon
+        :message="t('workflowShare.guestUsingHostKeyBanner')"
+        class="co-aip-host-shared-alert"
+        data-testid="ai-provider-host-shared-banner"
+      />
 
       <!-- Volcengine Ark (Seedream) Form -->
       <div v-if="activeTab === 'volcengine'" class="co-aip-form">
@@ -559,7 +697,11 @@ async function handleClear() {
             id="co-aip-volc-key"
             v-model:value="volcKey"
             :has-saved="Boolean(volcSummary?.has_api_key)"
-            :placeholder="t('comfy.aiProviderKeyPlaceholder')"
+            :placeholder="
+              isShareMode && volcSummary?.using_host_key
+                ? t('workflowShare.guestHostKeyInputPlaceholder')
+                : t('comfy.aiProviderKeyPlaceholder')
+            "
             :saved-placeholder="t('comfy.aiProviderKeySavedPlaceholder')"
             input-test-id="ai-provider-volc-key-input"
           />
@@ -635,7 +777,11 @@ async function handleClear() {
             id="co-aip-openai-key"
             v-model:value="openaiKey"
             :has-saved="Boolean(openaiSummary?.has_api_key)"
-            :placeholder="t('comfy.aiProviderKeyPlaceholder')"
+            :placeholder="
+              isShareMode && openaiSummary?.using_host_key
+                ? t('workflowShare.guestHostKeyInputPlaceholder')
+                : t('comfy.aiProviderKeyPlaceholder')
+            "
             :saved-placeholder="t('comfy.aiProviderKeySavedPlaceholder')"
             input-test-id="ai-provider-openai-key-input"
           />
@@ -739,7 +885,7 @@ async function handleClear() {
           danger
           type="text"
           :loading="clearing"
-          :disabled="busy || loading || webRuntime"
+          :disabled="busy || loading || webRuntime || !canClearActiveProvider"
           @click="handleClear"
         >
           <template #icon>
@@ -824,6 +970,52 @@ async function handleClear() {
 .co-aip-privacy-icon {
   color: #10b981;
   flex-shrink: 0;
+}
+
+.co-aip-share-policy-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface-subtle, rgba(0, 0, 0, 0.025));
+}
+
+.co-aip-share-policy-card.is-allowed {
+  border-color: color-mix(in srgb, #10b981 36%, var(--co-border));
+  background: color-mix(in srgb, #10b981 6%, transparent);
+}
+
+.co-aip-share-policy-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.co-aip-share-policy-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.co-aip-share-policy-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--co-text);
+}
+
+.co-aip-share-policy-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--co-text-secondary, var(--co-secondary-text));
+}
+
+.co-aip-host-shared-alert {
+  font-size: 12px;
 }
 
 .co-aip-tabs {

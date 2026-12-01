@@ -64,8 +64,9 @@ type colabOneBridge struct {
 	streamMediaFn        func(context.Context, string, io.Writer, controller.ColabOneOutputMediaOptions) (*controller.ColabOneOutputMediaMeta, error)
 	onFocusWindow        func()
 	systemNotifyHooks    controller.ColabOneSystemNotificationHooks
-	shareMonitorHook     func(context.Context, controller.ColabOneShareMonitorTick)
-	shareTaskLookupHook  func(taskID string, outputIDs []string) (string, string, bool)
+	shareMonitorHook           func(context.Context, controller.ColabOneShareMonitorTick)
+	shareTaskLookupHook        func(taskID string, outputIDs []string) (string, string, bool)
+	shareExternalAPIPolicyHook func(shareID string) (bool, bool, bool)
 	starting             bool
 	startDone            chan struct{}
 	closedCh             chan struct{}
@@ -198,6 +199,7 @@ func (b *colabOneBridge) ensureController(ctx context.Context) (*controller.Cola
 		systemNotifyHooks := b.systemNotifyHooks
 		shareMonitorHook := b.shareMonitorHook
 		shareTaskLookupHook := b.shareTaskLookupHook
+		shareExternalAPIPolicyHook := b.shareExternalAPIPolicyHook
 		b.mu.Unlock()
 
 		var ctrl *controller.ColabOneController
@@ -231,6 +233,9 @@ func (b *colabOneBridge) ensureController(ctx context.Context) (*controller.Cola
 				}
 				if shareTaskLookupHook != nil {
 					ctrl.SetShareTaskLookupHook(shareTaskLookupHook)
+				}
+				if shareExternalAPIPolicyHook != nil {
+					ctrl.SetShareExternalAPIPolicyHook(shareExternalAPIPolicyHook)
 				}
 			}
 			finished = true
@@ -356,6 +361,20 @@ func (b *colabOneBridge) setShareTaskLookupHook(fn func(taskID string, outputIDs
 	b.mu.Unlock()
 	if ctrl != nil && !closed {
 		ctrl.SetShareTaskLookupHook(fn)
+	}
+}
+
+func (b *colabOneBridge) setShareExternalAPIPolicyHook(fn func(shareID string) (bool, bool, bool)) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.shareExternalAPIPolicyHook = fn
+	ctrl := b.ctrl
+	closed := b.closed
+	b.mu.Unlock()
+	if ctrl != nil && !closed {
+		ctrl.SetShareExternalAPIPolicyHook(fn)
 	}
 }
 

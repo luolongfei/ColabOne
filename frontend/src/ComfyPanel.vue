@@ -18146,7 +18146,9 @@ defineExpose({
       v-model:open="aiProviderModalOpen"
       :providers="effectiveAIProviders"
       :initial-provider="aiProviderModalInitial"
+      :allow-share-host-keys="Boolean(props.state.settings?.allow_share_host_ai_keys)"
       @updated="handleAIProvidersUpdated"
+      @share-policy-updated="() => emit('sync')"
       @notify="(msg, kind) => emit('notify', msg, kind)"
     />
 

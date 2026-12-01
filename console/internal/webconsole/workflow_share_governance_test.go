@@ -760,3 +760,264 @@ func TestWorkflowShareDetailAlbumMetadataAndBatchDelete(t *testing.T) {
 		t.Fatalf("expected 3 bridge deletes, got %d", gotDeleted)
 	}
 }
+
+func TestWorkflowShareAllowHostAPIKeysPolicyAndAntiForgery(t *testing.T) {
+	dir := t.TempDir()
+	vault := newMemoryVault()
+	clock := newFakeClock(time.Date(2026, 7, 3, 9, 0, 0, 0, time.UTC))
+
+	var mu sync.Mutex
+	hostGlobalAllowed := true
+	bridgeLog := []struct {
+		action  string
+		payload map[string]any
+	}{}
+
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir: dir,
+		Vault:     vault,
+		Now:       clock.Now,
+		CallBridge: func(_ context.Context, action string, payload map[string]any) (string, error) {
+			mu.Lock()
+			copied := make(map[string]any, len(payload))
+			for k, v := range payload {
+				copied[k] = v
+			}
+			bridgeLog = append(bridgeLog, struct {
+				action  string
+				payload map[string]any
+			}{action: action, payload: copied})
+			globalOn := hostGlobalAllowed
+			mu.Unlock()
+
+			switch action {
+			case "snapshot":
+				return mustJSONString(t, map[string]any{
+					"runtime": map[string]any{"state": "stopped"},
+					"settings": map[string]any{
+						"allow_share_host_ai_keys": globalOn,
+					},
+					"workflows": []map[string]any{
+						{"id": "fashion-tryon-h3", "name": "AI Try-On"},
+					},
+				}), nil
+			case "ai.providers.get":
+				allowHost := shareAsBool(payload["_allow_host_api_keys"]) && globalOn
+				return mustJSONString(t, map[string]any{
+					"ok": true,
+					"providers": map[string]any{
+						"openai": map[string]any{
+							"provider_id":        "openai",
+							"configured":         allowHost,
+							"prompt_ready":       allowHost,
+							"image_ready":        allowHost,
+							"has_api_key":        false,
+							"masked_api_key":     "",
+							"using_host_key":     allowHost,
+							"host_key_available": allowHost,
+							"base_url":           "https://api.openai.com/v1",
+						},
+					},
+				}), nil
+			case "share.guest_config.summary":
+				allowHost := shareAsBool(payload["_allow_host_api_keys"]) && globalOn
+				return mustJSONString(t, map[string]any{
+					"ok": true,
+					"ai_providers": map[string]any{
+						"openai": map[string]any{"configured": false, "masked_api_key": ""},
+					},
+					"effective_ai_providers": map[string]any{
+						"openai": map[string]any{
+							"configured":     allowHost,
+							"using_host_key": allowHost,
+						},
+					},
+					"host_global_allowed":      globalOn,
+					"host_openai_configured":   true,
+					"host_volcengine_configured": false,
+					"model_count":              0,
+				}), nil
+			default:
+				return `{"ok":true}`, nil
+			}
+		},
+	})
+	defer wc.Close()
+
+	if _, err := wc.Update(ColabOneWebConsoleUpdateRequest{
+		Enabled:  boolPtr(true),
+		BindMode: strPtr("loopback"),
+	}); err != nil {
+		t.Fatalf("enable webconsole: %v", err)
+	}
+	host := strings.TrimPrefix(wc.State().LocalURL, "http://")
+
+	// 1. Default share MUST have AllowHostAPIKeys=false.
+	shareDeny, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
+		Label:       "Deny Host Keys",
+		WorkflowIDs: []string{"fashion-tryon-h3"},
+		TTLMode:     "24h",
+	})
+	if err != nil {
+		t.Fatalf("create shareDeny: %v", err)
+	}
+	if shareDeny.AllowHostAPIKeys {
+		t.Fatalf("expected default AllowHostAPIKeys=false, got %+v", shareDeny)
+	}
+	if ext, hostKeys, ok := wc.LookupShareExternalAPIPolicy(shareDeny.ID); !ok || !ext || hostKeys {
+		t.Fatalf("expected LookupShareExternalAPIPolicy=(true,false,true), got (%v,%v,%v)", ext, hostKeys, ok)
+	}
+
+	// 2. Creating with AllowExternalAPI=false + AllowHostAPIKeys=true MUST force AllowHostAPIKeys=false.
+	shareNoExt, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
+		Label:            "No External API",
+		WorkflowIDs:      []string{"fashion-tryon-h3"},
+		TTLMode:          "24h",
+		AllowExternalAPI: boolPtr(false),
+		AllowHostAPIKeys: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("create shareNoExt: %v", err)
+	}
+	if shareNoExt.AllowExternalAPI || shareNoExt.AllowHostAPIKeys {
+		t.Fatalf("expected AllowExternalAPI=false to force AllowHostAPIKeys=false, got %+v", shareNoExt)
+	}
+
+	// 3. Anti-forgery: guest on shareDeny attempts to forge {"_allow_host_api_keys": true} -> MUST be stripped & overridden to false!
+	cookieDeny := activateShareCookie(t, wc.Handler(), host, extractShareKeyFromURL(t, shareDeny.LocalURL))
+	if rec := doShareCommand(t, wc.Handler(), host, cookieDeny, "ai.prompts.generate", map[string]any{
+		"_allow_host_api_keys": true,
+		"provider_id":          "openai",
+		"mode":                 "inspirations",
+	}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("guest ai.prompts.generate expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	lastDenyCall := bridgeLog[len(bridgeLog)-1]
+	mu.Unlock()
+	if lastDenyCall.action != "ai.prompts.generate" || shareAsBool(lastDenyCall.payload["_allow_host_api_keys"]) {
+		t.Fatalf("forged _allow_host_api_keys was NOT stripped to false: %+v", lastDenyCall)
+	}
+
+	// 4. Enabling AllowHostAPIKeys via UpdateWorkflowShare allows server-side injection & snapshot exposure.
+	updated, err := wc.UpdateWorkflowShare(context.Background(), shareDeny.ID, ColabOneWorkflowShareUpdateRequest{
+		AllowHostAPIKeys: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("update allow_host_api_keys=true failed: %v", err)
+	}
+	if !updated.Share.AllowHostAPIKeys {
+		t.Fatalf("expected AllowHostAPIKeys=true after update, got %+v", updated.Share)
+	}
+	if ext, hostKeys, ok := wc.LookupShareExternalAPIPolicy(shareDeny.ID); !ok || !ext || !hostKeys {
+		t.Fatalf("expected LookupShareExternalAPIPolicy=(true,true,true), got (%v,%v,%v)", ext, hostKeys, ok)
+	}
+
+	// Guest command now receives trusted _allow_host_api_keys=true.
+	if rec := doShareCommand(t, wc.Handler(), host, cookieDeny, "ai.prompts.generate", map[string]any{
+		"provider_id": "openai",
+		"mode":        "inspirations",
+	}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("authorized ai.prompts.generate expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	lastAllowCall := bridgeLog[len(bridgeLog)-1]
+	mu.Unlock()
+	if !shareAsBool(lastAllowCall.payload["_allow_host_api_keys"]) {
+		t.Fatalf("expected trusted _allow_host_api_keys=true injected, got %+v", lastAllowCall)
+	}
+
+	// 5. /api/share/snapshot unpacks ai_providers.openai properly with using_host_key=true and empty masked_api_key.
+	snapReq := httptest.NewRequest(http.MethodGet, "http://"+host+"/api/share/snapshot", nil)
+	snapReq.AddCookie(cookieDeny)
+	snapRec := httptest.NewRecorder()
+	wc.Handler().ServeHTTP(snapRec, snapReq)
+	if snapRec.Code != http.StatusOK {
+		t.Fatalf("share snapshot expected 200, got %d: %s", snapRec.Code, snapRec.Body.String())
+	}
+	var snapBody map[string]any
+	if err := json.Unmarshal(snapRec.Body.Bytes(), &snapBody); err != nil {
+		t.Fatalf("decode share snapshot: %v", err)
+	}
+	snapShare, _ := snapBody["share"].(map[string]any)
+	if !shareAsBool(snapShare["allow_host_api_keys"]) {
+		t.Fatalf("expected snapshot share.allow_host_api_keys=true, got %#v", snapShare)
+	}
+	snapProviders, _ := snapBody["ai_providers"].(map[string]any)
+	snapOpenAI, _ := snapProviders["openai"].(map[string]any)
+	if !shareAsBool(snapOpenAI["configured"]) || !shareAsBool(snapOpenAI["using_host_key"]) ||
+		shareAsBool(snapOpenAI["has_api_key"]) || shareAsString(snapOpenAI["masked_api_key"]) != "" {
+		t.Fatalf("unexpected unpacked guest snapshot ai_providers.openai: %#v", snapOpenAI)
+	}
+
+	// 6. GetWorkflowShareDetail reports OpenAIUsingHostKey=true and HostGlobalAllowed=true.
+	det, err := wc.GetWorkflowShareDetail(context.Background(), shareDeny.ID)
+	if err != nil {
+		t.Fatalf("GetWorkflowShareDetail failed: %v", err)
+	}
+	if !det.GuestConfig.OpenAIUsingHostKey || !det.GuestConfig.HostGlobalAllowed || !det.GuestConfig.HostOpenAIConfigured {
+		t.Fatalf("expected detail guest_config host key flags set, got %+v", det.GuestConfig)
+	}
+
+	// 7. Turning off AllowExternalAPI via UpdateWorkflowShare forces AllowHostAPIKeys back to false.
+	disabledExt, err := wc.UpdateWorkflowShare(context.Background(), shareDeny.ID, ColabOneWorkflowShareUpdateRequest{
+		AllowExternalAPI: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("update allow_external_api=false failed: %v", err)
+	}
+	if disabledExt.Share.AllowExternalAPI || disabledExt.Share.AllowHostAPIKeys {
+		t.Fatalf("disabling AllowExternalAPI must force AllowHostAPIKeys=false, got %+v", disabledExt.Share)
+	}
+
+	// 8. Web Console host /api/command settings.save allows boolean allow_share_host_ai_keys and rejects non-bool values.
+	passcode, _ := wc.Passcode()
+	hostCookie := loginForCookie(t, wc.Handler(), host, passcode, nil)
+	doHostCmd := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://"+host+"/api/command", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(ClientHeaderName, ClientHeaderValue)
+		req.AddCookie(hostCookie)
+		rec := httptest.NewRecorder()
+		wc.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := doHostCmd(`{"action":"settings.save","payload":{"allow_share_host_ai_keys":true}}`); rec.Code != http.StatusOK {
+		t.Fatalf("webconsole settings.save allow_share_host_ai_keys=true expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doHostCmd(`{"action":"settings.save","payload":{"allow_share_host_ai_keys":"true"}}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("webconsole settings.save non-bool allow_share_host_ai_keys expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 9. LookupShareExternalAPIPolicy rejects paused, expired, and revoked shares.
+	shareExpiry, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
+		Label:            "Expiring Host Key Share",
+		WorkflowIDs:      []string{"fashion-tryon-h3"},
+		TTLMode:          "24h",
+		AllowExternalAPI: boolPtr(true),
+		AllowHostAPIKeys: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("create shareExpiry: %v", err)
+	}
+	if ext, hostKeys, ok := wc.LookupShareExternalAPIPolicy(shareExpiry.ID); !ok || !ext || !hostKeys {
+		t.Fatalf("expected active shareExpiry policy=(true,true,true), got (%v,%v,%v)", ext, hostKeys, ok)
+	}
+	if _, err := wc.UpdateWorkflowShare(context.Background(), shareExpiry.ID, ColabOneWorkflowShareUpdateRequest{
+		Paused: boolPtr(true),
+	}); err != nil {
+		t.Fatalf("pause shareExpiry failed: %v", err)
+	}
+	if _, _, ok := wc.LookupShareExternalAPIPolicy(shareExpiry.ID); ok {
+		t.Fatal("expected paused share to be rejected by LookupShareExternalAPIPolicy")
+	}
+	if _, err := wc.UpdateWorkflowShare(context.Background(), shareExpiry.ID, ColabOneWorkflowShareUpdateRequest{
+		Paused: boolPtr(false),
+	}); err != nil {
+		t.Fatalf("unpause shareExpiry failed: %v", err)
+	}
+	clock.Advance(25 * time.Hour)
+	if _, _, ok := wc.LookupShareExternalAPIPolicy(shareExpiry.ID); ok {
+		t.Fatal("expected expired share to be rejected by LookupShareExternalAPIPolicy")
+	}
+}

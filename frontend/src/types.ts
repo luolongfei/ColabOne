@@ -1034,6 +1034,7 @@ export interface ColabOneWorkflowShareSnapshotMeta {
   can_stop_gpu?: boolean;
   can_auto_release?: boolean;
   allow_external_api?: boolean;
+  allow_host_api_keys?: boolean;
   can_download_output?: boolean;
   can_delete_output?: boolean;
   can_export_to_host_drive?: boolean;
@@ -1049,6 +1050,8 @@ export interface ColabOneAIProviderSummary {
   image_model: string;
   has_api_key: boolean;
   masked_api_key: string;
+  using_host_key?: boolean;
+  host_key_available?: boolean;
 }
 
 export interface ColabOneAIProvidersState {
@@ -1165,6 +1168,7 @@ export interface ColabOneSnapshot {
     download_threads: number;
     assign_max_attempts?: number;
     assign_proxy_enabled?: boolean;
+    allow_share_host_ai_keys?: boolean;
     locale?: string;
   };
 }
@@ -1295,6 +1299,7 @@ export const createColabOneSnapshot = (): ColabOneSnapshot => ({
     download_threads: 16,
     assign_max_attempts: COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS,
     assign_proxy_enabled: false,
+    allow_share_host_ai_keys: false,
   },
 });
 export const COLABONE_STATUS_LABELS: Record<string, string> = {

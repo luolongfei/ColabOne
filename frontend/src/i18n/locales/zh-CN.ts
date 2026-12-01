@@ -3607,6 +3607,35 @@ export const zhCNMessages = {
   // Location
   "location.tooltipWithZone": "实例位置：{full} ({zone})",
   "location.tooltipNoZone": "实例位置：{full}",
+
+  // Shared Workflow Host API Key Authorization
+  "comfy.aiProviderAllowShareHostKeysTitle": "允许分享的工作流使用管理员 API 密钥",
+  "comfy.aiProviderAllowShareHostKeysDesc":
+    "开启后，仅获单独授权的分享链接可在服务端代调用你已配置的 API 密钥，访客完全看不到密钥明文与掩码；关闭后立即拒绝所有分享链接使用。",
+  "comfy.aiProviderAllowShareHostKeysOn": "已允许",
+  "comfy.aiProviderAllowShareHostKeysOff": "已拒绝",
+  "comfy.aiProviderAllowShareHostKeysToastOn":
+    "已允许：获授权的分享工作流可使用管理员 API 密钥（密钥对访客完全隐藏）",
+  "comfy.aiProviderAllowShareHostKeysToastOff":
+    "已拒绝：所有分享工作流已立即禁止使用管理员 API 密钥",
+  "comfy.aiProviderHostSharedBadge": "管理员已共享",
+  "workflowShare.guestUsingHostKeyBanner":
+    "当前服务商已由管理员授权共享，可直接调用，且管理员密钥值完全隐藏不可见；如需使用你自己的 API 密钥，可在下方填写保存以覆盖（清除后将自动恢复使用管理员共享授权）。",
+  "workflowShare.guestHostKeyInputPlaceholder":
+    "已使用管理员共享密钥（密钥不可见）；填写个人密钥可覆盖",
+  "workflowShare.policyAllowHostApiKeys": "允许使用管理员配置的 API 密钥",
+  "workflowShare.policyAllowHostApiKeysHint":
+    "开启后访客无需自备密钥即可直接调用你已配置的 API（{providers}），访客全程无法看到密钥值；个人自配密钥优先级更高。",
+  "workflowShare.policyAllowHostApiKeysNoConfigured":
+    "当前管理员尚未配置任何外部 AI 服务商密钥，请先在「外部 AI 服务商配置」中保存密钥后再使用。",
+  "workflowShare.globalHostKeysPolicyLabel": "管理员全局开关（所有分享总控）",
+  "workflowShare.globalHostKeysBlockedHint":
+    "管理员全局开关当前为「已拒绝」，即使此分享已开启授权也暂不会生效；打开右侧总开关即可立即允许。",
+  "workflowShare.cardBadgeHostApiKeysActive": "共享管理员密钥",
+  "workflowShare.cardBadgeHostApiKeysBlocked": "管理员密钥已拒绝",
+  "workflowShare.configUsingHostKey": "使用管理员共享密钥（已隐藏）",
+  "workflowShare.configHostKeyBlockedByGlobal": "管理员全局已拒绝",
+  "workflowShare.configGuestOwned": "访客自配",
 } as const;
 
 export type ColabOneMessageKey = keyof typeof zhCNMessages;

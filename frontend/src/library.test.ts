@@ -96,6 +96,7 @@ describe("ColabOneSnapshot & ModelSpec defaults and library gating", () => {
       download_threads: 16,
       assign_max_attempts: 0,
       assign_proxy_enabled: false,
+      allow_share_host_ai_keys: false,
     });
 
     // Mutating one snapshot instance must not bleed into subsequent calls

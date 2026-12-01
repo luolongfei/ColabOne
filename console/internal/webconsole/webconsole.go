@@ -3183,6 +3183,12 @@ func sanitizeWebSettingsSavePayload(payload map[string]any) (map[string]any, boo
 			"assign_max_attempts",
 			"assign_proxy_enabled":
 			clean[k] = v
+		case "allow_share_host_ai_keys":
+			b, isBool := v.(bool)
+			if !isBool {
+				return nil, false
+			}
+			clean[k] = b
 		default:
 			// Reject assign_proxy, clear_assign_proxy, hf_token, and any unknown/case-variant
 			// keys so remote Web Console sessions cannot overwrite host credentials or inject

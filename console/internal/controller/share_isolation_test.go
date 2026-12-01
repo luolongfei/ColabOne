@@ -3,12 +3,17 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/luolongfei/ColabOne/console/internal/aiprovider"
+	"github.com/luolongfei/ColabOne/console/internal/live"
 )
 
 const (
@@ -260,5 +265,343 @@ func TestShareFashionModelLibraryIsolationAndCleanup(t *testing.T) {
 	hostListAfter, _ := ctrl.Command(ctx, "fashion.models.list", map[string]any{})
 	if len(asAnySlice(asMap(hostListAfter)["models"])) != 1 {
 		t.Fatalf("host models affected by share cleanup: %#v", hostListAfter)
+	}
+}
+
+func TestShareHostAPIKeyAuthorizationZeroLeakAndOverride(t *testing.T) {
+	ctx := context.Background()
+	hostSecret := "sk-admin-super-secret-xyz987654"
+	maskedHostSecret := live.MaskColabOneSecret(hostSecret)
+	var adminHits atomic.Int32
+	var attackerHits atomic.Int32
+	var forceUpstreamError atomic.Bool
+
+	adminSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		adminHits.Add(1)
+		if r.Header.Get("Authorization") != "Bearer "+hostSecret {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"bad auth"}}`))
+			return
+		}
+		if forceUpstreamError.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":{"message":"upstream failure for ` + hostSecret + ` via ` + r.Host + `"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/models" && r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`{"data":[{"id":"gpt-5-nano"},{"id":"gpt-image-2"}]}`))
+			return
+		}
+		if r.URL.Path == "/v1/chat/completions" && r.Method == http.MethodPost {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"chips\":[\"studio portrait, natural lighting\",\"minimalist editorial\"]}"}}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer adminSrv.Close()
+
+	attackerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attackerHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer attackerSrv.Close()
+
+	ctrl, _, _ := newLiveStudioTestController(t, nil)
+
+	// 1. Default global policy MUST be fail-closed (false).
+	initSnap := ctrl.Snapshot()
+	if asBool(asMap(initSnap["settings"])["allow_share_host_ai_keys"]) {
+		t.Fatalf("expected allow_share_host_ai_keys default=false, got %#v", initSnap["settings"])
+	}
+	hostGetBefore, err := ctrl.Command(ctx, "ai.providers.get", map[string]any{})
+	if err != nil {
+		t.Fatalf("host ai.providers.get failed: %v", err)
+	}
+	if asBool(asMap(hostGetBefore)["allow_share_host_ai_keys"]) {
+		t.Fatalf("expected ai.providers.get allow_share_host_ai_keys=false by default: %#v", hostGetBefore)
+	}
+
+	// Reject non-boolean allow_share_host_ai_keys in settings.save.
+	if _, err := ctrl.Command(ctx, "settings.save", map[string]any{"allow_share_host_ai_keys": "yes"}); err == nil {
+		t.Fatal("expected non-boolean allow_share_host_ai_keys to be rejected")
+	}
+
+	// 2. Admin configures OpenAI with custom server URL + secret.
+	if _, err := ctrl.Command(ctx, "ai.providers.save", map[string]any{
+		"provider_id": "openai",
+		"base_url":    adminSrv.URL + "/v1",
+		"api_key":     hostSecret,
+		"text_model":  "gpt-5-nano",
+		"image_model": "gpt-image-2",
+	}); err != nil {
+		t.Fatalf("host ai.providers.save failed: %v", err)
+	}
+
+	// 3. Global switch OFF + per-share allow ON -> MUST still be blocked.
+	getBlockedByGlobal, err := ctrl.Command(ctx, "ai.providers.get", map[string]any{
+		"_share_id":            testShareIDA,
+		"_allow_host_api_keys": true,
+	})
+	if err != nil {
+		t.Fatalf("shareA get blocked-by-global failed: %v", err)
+	}
+	oaBlocked := asMap(asMap(asMap(getBlockedByGlobal)["providers"])["openai"])
+	if asBool(oaBlocked["configured"]) || asBool(oaBlocked["using_host_key"]) || asBool(oaBlocked["has_api_key"]) {
+		t.Fatalf("global OFF must block host key fallback: %#v", oaBlocked)
+	}
+	if _, err := ctrl.Command(ctx, "ai.prompts.generate", map[string]any{
+		"_share_id":            testShareIDA,
+		"_allow_host_api_keys": true,
+		"_forbid_loopback":     true,
+		"provider_id":          "openai",
+		"mode":                 "inspirations",
+	}); err == nil {
+		t.Fatal("expected ai.prompts.generate to fail while global switch is OFF")
+	}
+
+	// 4. Enable admin global switch -> share WITHOUT per-share permission STILL blocked.
+	if _, err := ctrl.Command(ctx, "settings.save", map[string]any{"allow_share_host_ai_keys": true}); err != nil {
+		t.Fatalf("enable allow_share_host_ai_keys failed: %v", err)
+	}
+	if !asBool(asMap(ctrl.Snapshot()["settings"])["allow_share_host_ai_keys"]) {
+		t.Fatal("expected snapshot settings.allow_share_host_ai_keys=true after save")
+	}
+	getShareNotAllowed, err := ctrl.Command(ctx, "ai.providers.get", map[string]any{
+		"_share_id":            testShareIDB,
+		"_allow_host_api_keys": false,
+	})
+	if err != nil {
+		t.Fatalf("shareB get failed: %v", err)
+	}
+	oaB := asMap(asMap(asMap(getShareNotAllowed)["providers"])["openai"])
+	if asBool(oaB["configured"]) || asBool(oaB["using_host_key"]) {
+		t.Fatalf("shareB without per-share permission must not use host key: %#v", oaB)
+	}
+
+	// 5. Authorized share (global ON + per-share ON) sees redacted readiness with ZERO key or custom URL leakage!
+	getAllowed, err := ctrl.Command(ctx, "ai.providers.get", map[string]any{
+		"_share_id":            testShareIDA,
+		"_allow_host_api_keys": true,
+	})
+	if err != nil {
+		t.Fatalf("shareA get allowed failed: %v", err)
+	}
+	rawAllowed, _ := json.Marshal(getAllowed)
+	for _, forbidden := range []string{hostSecret, maskedHostSecret, hostSecret[:8], hostSecret[len(hostSecret)-6:], adminSrv.URL} {
+		if forbidden != "" && strings.Contains(string(rawAllowed), forbidden) {
+			t.Fatalf("ai.providers.get leaked forbidden value %q in payload: %s", forbidden, string(rawAllowed))
+		}
+	}
+	oaAllowed := asMap(asMap(asMap(getAllowed)["providers"])["openai"])
+	if !asBool(oaAllowed["configured"]) || !asBool(oaAllowed["prompt_ready"]) || !asBool(oaAllowed["image_ready"]) ||
+		!asBool(oaAllowed["using_host_key"]) || !asBool(oaAllowed["host_key_available"]) {
+		t.Fatalf("expected authorized share to be ready via host key: %#v", oaAllowed)
+	}
+	if asBool(oaAllowed["has_api_key"]) || asString(oaAllowed["masked_api_key"]) != "" {
+		t.Fatalf("expected zero masked/has_api_key when using host key: %#v", oaAllowed)
+	}
+	if asString(oaAllowed["base_url"]) != "https://api.openai.com/v1" {
+		t.Fatalf("expected default public base_url (never custom admin URL), got %q", asString(oaAllowed["base_url"]))
+	}
+
+	// Verify share.guest_config.summary exposes using_host_key status without leaking host secret or custom URL.
+	sumAllowed, err := ctrl.Command(ctx, "share.guest_config.summary", map[string]any{
+		"_share_id":            testShareIDA,
+		"_allow_host_api_keys": true,
+	})
+	if err != nil {
+		t.Fatalf("share.guest_config.summary failed: %v", err)
+	}
+	rawSum, _ := json.Marshal(sumAllowed)
+	for _, forbidden := range []string{hostSecret, maskedHostSecret, adminSrv.URL} {
+		if forbidden != "" && strings.Contains(string(rawSum), forbidden) {
+			t.Fatalf("guest_config.summary leaked forbidden value %q: %s", forbidden, string(rawSum))
+		}
+	}
+	sumMap := asMap(sumAllowed)
+	if !asBool(sumMap["host_global_allowed"]) || !asBool(sumMap["host_openai_configured"]) ||
+		!asBool(asMap(asMap(sumMap["effective_ai_providers"])["openai"])["using_host_key"]) {
+		t.Fatalf("unexpected guest_config.summary host key fields: %#v", sumMap)
+	}
+
+	// 6. SSRF / Key-exfiltration defense: guest ai.providers.test with attacker base_url + empty api_key
+	//    MUST test admin's exact stored server verbatim and NEVER touch attackerSrv!
+	testRes, err := ctrl.Command(ctx, "ai.providers.test", map[string]any{
+		"_share_id":            testShareIDA,
+		"_allow_host_api_keys": true,
+		"_forbid_loopback":     true,
+		"provider_id":          "openai",
+		"base_url":             attackerSrv.URL + "/v1",
+		"api_key":              "",
+	})
+	if err != nil || !asBool(asMap(testRes)["ok"]) {
+		t.Fatalf("expected authorized host-key test to succeed against admin server: err=%v res=%#v", err, testRes)
+	}
+	if attackerHits.Load() != 0 {
+		t.Fatalf("SECURITY FAILURE: attacker server received %d requests!", attackerHits.Load())
+	}
+	if adminHits.Load() == 0 {
+		t.Fatal("expected admin server to be called for host-key test")
+	}
+
+	// 7. Authorized guest ai.prompts.generate succeeds using host key even with _forbid_loopback=true.
+	promptRes, err := ctrl.Command(ctx, "ai.prompts.generate", map[string]any{
+		"_share_id":            testShareIDA,
+		"_allow_host_api_keys": true,
+		"_forbid_loopback":     true,
+		"provider_id":          "openai",
+		"mode":                 "inspirations",
+	})
+	if err != nil {
+		t.Fatalf("expected ai.prompts.generate to succeed with host key: %v", err)
+	}
+	rawPrompt, _ := json.Marshal(promptRes)
+	if strings.Contains(string(rawPrompt), hostSecret) {
+		t.Fatalf("ai.prompts.generate leaked host secret: %s", string(rawPrompt))
+	}
+
+	// 8. Upstream error echoing host secret + admin host URL MUST be scrubbed before returning to guest.
+	forceUpstreamError.Store(true)
+	_, err = ctrl.Command(ctx, "ai.prompts.generate", map[string]any{
+		"_share_id":            testShareIDA,
+		"_allow_host_api_keys": true,
+		"_forbid_loopback":     true,
+		"provider_id":          "openai",
+		"mode":                 "inspirations",
+	})
+	forceUpstreamError.Store(false)
+	if err == nil {
+		t.Fatal("expected upstream error when forceUpstreamError=true")
+	}
+	for _, forbidden := range []string{hostSecret, maskedHostSecret, hostSecret[:6], hostSecret[len(hostSecret)-6:], strings.TrimPrefix(adminSrv.URL, "http://")} {
+		if forbidden != "" && strings.Contains(err.Error(), forbidden) {
+			t.Fatalf("upstream error leaked forbidden value %q: %s", forbidden, err.Error())
+		}
+	}
+
+	// 9. Guest ai.providers.save with empty api_key MUST NOT copy admin's key into share vault.
+	if _, err := ctrl.Command(ctx, "ai.providers.save", map[string]any{
+		"_share_id":            testShareIDA,
+		"_allow_host_api_keys": true,
+		"_forbid_loopback":     true,
+		"provider_id":          "openai",
+		"base_url":             "https://api.openai.com/v1",
+		"api_key":              "",
+	}); err == nil {
+		t.Fatal("expected guest save with empty api_key to fail instead of copying host key")
+	}
+
+	// 10. Guest saves own personal key -> overrides host key; clearing guest key leaves admin key intact & falls back to host key.
+	guestSecret := "sk-guest-personal-override-9999"
+	saveGuestRes, err := ctrl.Command(ctx, "ai.providers.save", map[string]any{
+		"_share_id":            testShareIDA,
+		"_allow_host_api_keys": true,
+		"_forbid_loopback":     true,
+		"provider_id":          "openai",
+		"base_url":             "https://api.openai.com/v1",
+		"api_key":              guestSecret,
+		"text_model":           "gpt-5-nano",
+		"image_model":          "gpt-image-2",
+	})
+	if err != nil {
+		t.Fatalf("guest personal save failed: %v", err)
+	}
+	oaGuestOwned := asMap(asMap(asMap(saveGuestRes)["providers"])["openai"])
+	if asBool(oaGuestOwned["using_host_key"]) || !asBool(oaGuestOwned["has_api_key"]) || !asBool(oaGuestOwned["host_key_available"]) {
+		t.Fatalf("expected guest personal key to override host key: %#v", oaGuestOwned)
+	}
+
+	clearGuestRes, err := ctrl.Command(ctx, "ai.providers.clear", map[string]any{
+		"_share_id":            testShareIDA,
+		"_allow_host_api_keys": true,
+		"provider_id":          "openai",
+	})
+	if err != nil {
+		t.Fatalf("guest clear failed: %v", err)
+	}
+	oaFallback := asMap(asMap(asMap(clearGuestRes)["providers"])["openai"])
+	if !asBool(oaFallback["using_host_key"]) || asBool(oaFallback["has_api_key"]) || asString(oaFallback["masked_api_key"]) != "" {
+		t.Fatalf("expected guest clear to restore redacted host key fallback: %#v", oaFallback)
+	}
+	if ctrl.vaultAIProviderProfile("openai").APIKey != hostSecret {
+		t.Fatal("guest ai.providers.clear unexpectedly modified host vault entry")
+	}
+
+	// 11. Flipping global switch back OFF immediately denies shareA.
+	if _, err := ctrl.Command(ctx, "settings.save", map[string]any{"allow_share_host_ai_keys": false}); err != nil {
+		t.Fatalf("disable allow_share_host_ai_keys failed: %v", err)
+	}
+	getAfterDeny, err := ctrl.Command(ctx, "ai.providers.get", map[string]any{
+		"_share_id":            testShareIDA,
+		"_allow_host_api_keys": true,
+	})
+	if err != nil {
+		t.Fatalf("shareA get after global deny failed: %v", err)
+	}
+	oaDenied := asMap(asMap(asMap(getAfterDeny)["providers"])["openai"])
+	if asBool(oaDenied["configured"]) || asBool(oaDenied["using_host_key"]) {
+		t.Fatalf("expected immediate denial after global switch turned OFF: %#v", oaDenied)
+	}
+	if _, err := ctrl.Command(ctx, "ai.prompts.generate", map[string]any{
+		"_share_id":            testShareIDA,
+		"_allow_host_api_keys": true,
+		"_forbid_loopback":     true,
+		"provider_id":          "openai",
+		"mode":                 "inspirations",
+	}); err == nil {
+		t.Fatal("expected ai.prompts.generate to be denied immediately after global switch turned OFF")
+	}
+
+	// 12. Verify mid-flight revocation helper checks BOTH global setting and policy hook.
+	if ctrl.isShareHostAPIKeyStillAuthorized(testShareIDA) {
+		t.Fatal("expected isShareHostAPIKeyStillAuthorized=false when global switch is OFF")
+	}
+	if _, err := ctrl.Command(ctx, "settings.save", map[string]any{"allow_share_host_ai_keys": true}); err != nil {
+		t.Fatalf("re-enable global switch failed: %v", err)
+	}
+	if !ctrl.isShareHostAPIKeyStillAuthorized(testShareIDA) {
+		t.Fatal("expected isShareHostAPIKeyStillAuthorized=true without hook when global switch is ON")
+	}
+	var hookAllowExt, hookAllowHost, hookExists atomic.Bool
+	hookAllowExt.Store(true)
+	hookAllowHost.Store(true)
+	hookExists.Store(true)
+	ctrl.SetShareExternalAPIPolicyHook(func(string) (bool, bool, bool) {
+		return hookAllowExt.Load(), hookAllowHost.Load(), hookExists.Load()
+	})
+	if !ctrl.isShareHostAPIKeyStillAuthorized(testShareIDA) {
+		t.Fatal("expected isShareHostAPIKeyStillAuthorized=true when hook allows")
+	}
+	hookAllowHost.Store(false)
+	if ctrl.isShareHostAPIKeyStillAuthorized(testShareIDA) {
+		t.Fatal("expected isShareHostAPIKeyStillAuthorized=false immediately when per-share hook revokes host keys")
+	}
+	ctrl.SetShareExternalAPIPolicyHook(nil)
+
+	// 13. Verify sanitizeShareHostProviderError scrubs mixed-case custom hosts and transport errors (no private IP/hostname leak).
+	customProf := aiprovider.ColabOneAIProviderProfile{
+		ProviderID: aiprovider.ColabOneProviderOpenAI,
+		BaseURL:    "https://Proxy.Internal.Corp:8443/v1",
+		APIKey:     "my-8chrs",
+	}
+	dialErr := sanitizeShareHostProviderError(
+		errors.New(`Post "https://proxy.internal.corp:8443/v1/images/generations": dial tcp 10.0.0.5:8443: connect: connection refused`),
+		customProf,
+	)
+	for _, forbidden := range []string{"10.0.0.5", "proxy.internal.corp", "8443"} {
+		if strings.Contains(strings.ToLower(dialErr.Error()), forbidden) {
+			t.Fatalf("transport error leaked internal network info %q: %s", forbidden, dialErr.Error())
+		}
+	}
+	mixedErr := sanitizeShareHostProviderError(
+		errors.New(`upstream proxy.internal.corp returned error with my-8chrs`),
+		customProf,
+	)
+	for _, forbidden := range []string{"proxy.internal.corp", "my-8chrs", "my-8", "chrs"} {
+		if strings.Contains(strings.ToLower(mixedErr.Error()), forbidden) {
+			t.Fatalf("mixed-case custom host or short secret leaked %q: %s", forbidden, mixedErr.Error())
+		}
 	}
 }

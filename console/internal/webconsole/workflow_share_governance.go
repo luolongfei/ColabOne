@@ -104,6 +104,7 @@ type ColabOneWorkflowShareUpdateRequest struct {
 	CULimit             *float64  `json:"cu_limit,omitempty"`
 	AllowedGPUs         *[]string `json:"allowed_gpus,omitempty"`
 	AllowExternalAPI    *bool     `json:"allow_external_api,omitempty"`
+	AllowHostAPIKeys    *bool     `json:"allow_host_api_keys,omitempty"`
 	AllowDownloadOutput *bool     `json:"allow_download_output,omitempty"`
 	AllowDeleteOutput   *bool     `json:"allow_delete_output,omitempty"`
 	AllowDriveExport    *bool     `json:"allow_drive_export,omitempty"`
@@ -179,11 +180,16 @@ type ColabOneWorkflowShareWorkItem struct {
 // ColabOneWorkflowShareGuestConfig provides a read-only, secret-redacted overview
 // of guest-configured external AI providers and isolated AI models for one share.
 type ColabOneWorkflowShareGuestConfig struct {
-	OpenAIConfigured     bool   `json:"openai_configured"`
-	OpenAIMaskedKey      string `json:"openai_masked_key,omitempty"`
-	VolcengineConfigured bool   `json:"volcengine_configured"`
-	VolcengineMaskedKey  string `json:"volcengine_masked_key,omitempty"`
-	FashionModelCount    int    `json:"fashion_model_count"`
+	OpenAIConfigured         bool   `json:"openai_configured"`
+	OpenAIMaskedKey          string `json:"openai_masked_key,omitempty"`
+	OpenAIUsingHostKey       bool   `json:"openai_using_host_key,omitempty"`
+	VolcengineConfigured     bool   `json:"volcengine_configured"`
+	VolcengineMaskedKey      string `json:"volcengine_masked_key,omitempty"`
+	VolcengineUsingHostKey   bool   `json:"volcengine_using_host_key,omitempty"`
+	HostGlobalAllowed        bool   `json:"host_global_allowed,omitempty"`
+	HostOpenAIConfigured     bool   `json:"host_openai_configured,omitempty"`
+	HostVolcengineConfigured bool   `json:"host_volcengine_configured,omitempty"`
+	FashionModelCount        int    `json:"fashion_model_count"`
 }
 
 // ColabOneWorkflowShareDetail aggregates live tasks, visitors, blocked IPs, operation logs,
@@ -220,7 +226,7 @@ func stripShareInternalPayloadKeys(payload map[string]any) {
 		return
 	}
 	for k := range payload {
-		if strings.HasPrefix(k, "_share_") || k == "_forbid_loopback" {
+		if strings.HasPrefix(k, "_share_") || k == "_forbid_loopback" || k == "_allow_host_api_keys" {
 			delete(payload, k)
 		}
 	}
@@ -572,6 +578,12 @@ func (w *ColabOneWebConsole) updateWorkflowShareForRequest(
 	if req.AllowExternalAPI != nil {
 		rec.AllowExternalAPI = *req.AllowExternalAPI
 	}
+	if req.AllowHostAPIKeys != nil {
+		rec.AllowHostAPIKeys = *req.AllowHostAPIKeys
+	}
+	if !rec.AllowExternalAPI {
+		rec.AllowHostAPIKeys = false
+	}
 	if req.AllowDownloadOutput != nil {
 		rec.AllowDownloadOutput = *req.AllowDownloadOutput
 	}
@@ -629,8 +641,8 @@ func (w *ColabOneWebConsole) updateWorkflowShareForRequest(
 	auditSum := "管理员更新分享权限与配额配置"
 	if req.Paused != nil && req.Label == nil && req.Title == nil && req.WorkflowIDs == nil &&
 		req.AllowGPUUse == nil && req.AllowGPUStart == nil && req.CULimit == nil &&
-		req.AllowedGPUs == nil && req.AllowExternalAPI == nil && req.AllowDownloadOutput == nil &&
-		req.AllowDeleteOutput == nil && req.AllowDriveExport == nil {
+		req.AllowedGPUs == nil && req.AllowExternalAPI == nil && req.AllowHostAPIKeys == nil &&
+		req.AllowDownloadOutput == nil && req.AllowDeleteOutput == nil && req.AllowDriveExport == nil {
 		if *req.Paused {
 			auditAct = "admin.pause"
 			auditSum = "管理员临时暂停此工作流分享"
@@ -680,13 +692,22 @@ func (w *ColabOneWebConsole) getWorkflowShareDetailForRequest(
 	}
 
 	// Fetch secret-redacted guest config summary from controller.
+	w.mu.RLock()
+	recPre, recPreExists := w.workflowShares[shareID]
+	recAllowHostKeys := recPreExists && recPre.AllowExternalAPI && recPre.AllowHostAPIKeys
+	w.mu.RUnlock()
+
 	var guestCfg ColabOneWorkflowShareGuestConfig
 	if w.opts.CallBridge != nil {
 		if rawCfg, err := w.opts.CallBridge(ctx, "share.guest_config.summary", map[string]any{
-			"_share_id": shareID,
+			"_share_id":            shareID,
+			"_allow_host_api_keys": recAllowHostKeys,
 		}); err == nil && strings.TrimSpace(rawCfg) != "" {
 			var parsed map[string]any
 			if json.Unmarshal([]byte(rawCfg), &parsed) == nil && parsed != nil {
+				guestCfg.HostGlobalAllowed = shareAsBool(parsed["host_global_allowed"])
+				guestCfg.HostOpenAIConfigured = shareAsBool(parsed["host_openai_configured"])
+				guestCfg.HostVolcengineConfigured = shareAsBool(parsed["host_volcengine_configured"])
 				if providers := shareAsMap(parsed["ai_providers"]); providers != nil {
 					if oai := shareAsMap(providers["openai"]); oai != nil {
 						guestCfg.OpenAIConfigured = shareAsBool(oai["configured"])
@@ -695,6 +716,14 @@ func (w *ColabOneWebConsole) getWorkflowShareDetailForRequest(
 					if volc := shareAsMap(providers["volcengine"]); volc != nil {
 						guestCfg.VolcengineConfigured = shareAsBool(volc["configured"])
 						guestCfg.VolcengineMaskedKey = strings.TrimSpace(shareAsString(volc["masked_api_key"]))
+					}
+				}
+				if effProviders := shareAsMap(parsed["effective_ai_providers"]); effProviders != nil {
+					if oai := shareAsMap(effProviders["openai"]); oai != nil {
+						guestCfg.OpenAIUsingHostKey = shareAsBool(oai["using_host_key"])
+					}
+					if volc := shareAsMap(effProviders["volcengine"]); volc != nil {
+						guestCfg.VolcengineUsingHostKey = shareAsBool(volc["using_host_key"])
 					}
 				}
 				if mc := int(shareAsFloat64(parsed["model_count"])); mc > 0 {

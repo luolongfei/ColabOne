@@ -3696,4 +3696,33 @@ export const jaJPMessages: ColabOneMessages = {
   // Location
   "location.tooltipWithZone": "インスタンス所在地: {full} ({zone})",
   "location.tooltipNoZone": "インスタンス所在地: {full}",
+
+  // Shared Workflow Host API Key Authorization
+  "comfy.aiProviderAllowShareHostKeysTitle": "共有ワークフローでの管理者 API キー利用を許可",
+  "comfy.aiProviderAllowShareHostKeysDesc":
+    "オンにすると、個別に許可された共有リンクのみが設定済みの管理者 API キーをサーバー経由で利用できます（キーの値やマスクは完全に非表示）。オフにすると全共有リンクの利用を即座に拒否します。",
+  "comfy.aiProviderAllowShareHostKeysOn": "許可中",
+  "comfy.aiProviderAllowShareHostKeysOff": "拒否中",
+  "comfy.aiProviderAllowShareHostKeysToastOn":
+    "許可しました：承認済みの共有ワークフローで管理者 API キーを利用できます（キーは完全に非表示）",
+  "comfy.aiProviderAllowShareHostKeysToastOff":
+    "拒否しました：すべての共有ワークフローによる管理者 API キーの利用を即座に停止しました",
+  "comfy.aiProviderHostSharedBadge": "管理者共有",
+  "workflowShare.guestUsingHostKeyBanner":
+    "このプロバイダーは管理者により共有許可済みで、キーを一切表示せずそのまま利用できます。個人の API キーで上書きしたい場合は下に入力して保存してください（クリアすると管理者共有に戻ります）。",
+  "workflowShare.guestHostKeyInputPlaceholder":
+    "管理者共有キーを使用中（非表示）。個人のキーを入力して上書き可能",
+  "workflowShare.policyAllowHostApiKeys": "管理者設定の API キー利用を許可",
+  "workflowShare.policyAllowHostApiKeysHint":
+    "オンにすると、ゲストは設定済みの管理者 API（{providers}）をキー非表示のまま利用できます（ゲスト自身のキーがある場合はそちらが優先されます）。",
+  "workflowShare.policyAllowHostApiKeysNoConfigured":
+    "管理者の外部 AI プロバイダーキーがまだ設定されていません。先に「外部 AI プロバイダー設定」で保存してください。",
+  "workflowShare.globalHostKeysPolicyLabel": "管理者グローバルスイッチ（全共有共通）",
+  "workflowShare.globalHostKeysBlockedHint":
+    "管理者グローバルスイッチが現在「拒否中」のため有効になっていません。右のスイッチをオンにすると即座に許可されます。",
+  "workflowShare.cardBadgeHostApiKeysActive": "管理者キー共有",
+  "workflowShare.cardBadgeHostApiKeysBlocked": "管理者キー拒否中",
+  "workflowShare.configUsingHostKey": "管理者共有キーを使用中（非表示）",
+  "workflowShare.configHostKeyBlockedByGlobal": "管理者グローバル設定で拒否中",
+  "workflowShare.configGuestOwned": "ゲスト独自設定",
 };

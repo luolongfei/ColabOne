@@ -244,6 +244,7 @@ describe("workflow share state normalization", () => {
       idle_minutes: 30,
       release_mode: "idle",
       allow_external_api: true,
+      allow_host_api_keys: false,
       allow_download_output: true,
       allow_delete_output: true,
       allow_drive_export: true,
@@ -417,6 +418,7 @@ describe("workflow share HTTP transport", () => {
       allow_gpu_use: true,
       allow_gpu_start: false,
       allow_external_api: true,
+      allow_host_api_keys: false,
       can_download_output: true,
       can_delete_output: true,
       can_export_to_host_drive: true,
@@ -1695,5 +1697,67 @@ describe("api.ts desktop-only web runtime guards", () => {
     expect(groups[0].inspectCount).toBe(1);
     expect(groups[1].isAlbum).toBe(false);
     expect(groups[1].items[0].filename).toBe("clip.mp4");
+  });
+
+  it("normalizes allow_host_api_keys policy and guest_config host-key flags safely", () => {
+    const allowedSummary = normalizeColabOneWorkflowShareSummary({
+      id: "share-host-keys",
+      label: "Shared Key Space",
+      workflow_ids: ["fashion-tryon-h3"],
+      ttl_mode: "24h",
+      status: "active",
+      allow_external_api: true,
+      allow_host_api_keys: true,
+    });
+    expect(allowedSummary?.allow_external_api).toBe(true);
+    expect(allowedSummary?.allow_host_api_keys).toBe(true);
+
+    // When external API is disabled, allow_host_api_keys MUST be forced to false.
+    const gatedSummary = normalizeColabOneWorkflowShareSummary({
+      id: "share-no-ext",
+      label: "No Ext Space",
+      workflow_ids: ["fashion-tryon-h3"],
+      ttl_mode: "24h",
+      status: "active",
+      allow_external_api: false,
+      allow_host_api_keys: true,
+    });
+    expect(gatedSummary?.allow_external_api).toBe(false);
+    expect(gatedSummary?.allow_host_api_keys).toBe(false);
+
+    const detail = normalizeColabOneWorkflowShareDetail({
+      share: {
+        id: "share-host-keys",
+        label: "Shared Key Space",
+        workflow_ids: ["fashion-tryon-h3"],
+        ttl_mode: "24h",
+        status: "active",
+        allow_external_api: true,
+        allow_host_api_keys: true,
+      },
+      guest_config: {
+        openai_configured: false,
+        openai_masked_key: "",
+        openai_using_host_key: true,
+        volcengine_configured: false,
+        volcengine_masked_key: "",
+        volcengine_using_host_key: true,
+        host_global_allowed: true,
+        host_openai_configured: true,
+        host_volcengine_configured: true,
+        fashion_model_count: 2,
+      },
+    });
+    expect(detail?.share.allow_host_api_keys).toBe(true);
+    expect(detail?.guest_config).toEqual({
+      openai_configured: false,
+      openai_using_host_key: true,
+      volcengine_configured: false,
+      volcengine_using_host_key: true,
+      host_global_allowed: true,
+      host_openai_configured: true,
+      host_volcengine_configured: true,
+      fashion_model_count: 2,
+    });
   });
 });

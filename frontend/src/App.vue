@@ -5589,6 +5589,45 @@ function refreshWorkflowSharesState() {
     });
 }
 
+const savingShareHostAiKeys = ref(false);
+
+async function handleToggleAllowShareHostAiKeys(next: boolean) {
+  if (savingShareHostAiKeys.value) return;
+  savingShareHostAiKeys.value = true;
+  try {
+    await colabOneCommand("settings.save", {
+      allow_share_host_ai_keys: next,
+    });
+    if (stopped) return;
+    if (state.value.settings) {
+      state.value = {
+        ...state.value,
+        settings: {
+          ...state.value.settings,
+          allow_share_host_ai_keys: next,
+        },
+      };
+    }
+    notify(
+      next
+        ? t("comfy.aiProviderAllowShareHostKeysToastOn")
+        : t("comfy.aiProviderAllowShareHostKeysToastOff"),
+      "success",
+      "share-host-ai-keys-policy",
+    );
+    void syncSnapshotQuietly();
+  } catch (err: unknown) {
+    if (stopped) return;
+    notify(
+      err instanceof Error ? err.message : String(err),
+      "error",
+      "share-host-ai-keys-policy-err",
+    );
+  } finally {
+    savingShareHostAiKeys.value = false;
+  }
+}
+
 function openWorkflowShareModal() {
   if (!capabilities.value.can_manage_workflow_shares) return;
   workflowShareLastCreated.value = null;
@@ -10520,6 +10559,11 @@ onUnmounted(() => {
         :output-share-deleting-id="outputShareDeletingId"
         :output-share-last-created="outputShareLastCreated"
         :copy-text="handleOutputShareCopyText"
+        :host-ai-providers="state.ai_providers || null"
+        :allow-share-host-ai-keys="
+          Boolean(state.settings?.allow_share_host_ai_keys)
+        "
+        :saving-share-host-ai-keys="savingShareHostAiKeys"
         :can-manage-web-console="capabilities.can_manage_web_console"
         :loading="!workflowSharesLoaded"
         :creating="workflowShareCreating"
@@ -10542,6 +10586,7 @@ onUnmounted(() => {
         @revoke-output-share="handleOutputShareRevoke"
         @delete-output-share="handleOutputShareDelete"
         @clear-output-share-created="outputShareLastCreated = null"
+        @toggle-allow-share-host-ai-keys="handleToggleAllowShareHostAiKeys"
         @notify="
           (p) => notify(p.text, p.kind || 'info', p.dedupeKey)
         "

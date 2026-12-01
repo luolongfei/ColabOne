@@ -310,6 +310,99 @@ describe("AI provider form lifecycle", () => {
       mocks.web = false;
     }
   });
+
+  it("allows host (desktop and web console) to toggle allow_share_host_ai_keys and rolls back on failure", async () => {
+    mocks.web = true;
+    mocks.share = false;
+    try {
+      const events: Array<[string, ...unknown[]]> = [];
+      const { state } = mountState(ColabOneAIProviderModal, {
+        open: true,
+        providers: providerState(),
+        allowShareHostKeys: false,
+        "onShare-policy-updated": (v: boolean) =>
+          events.push(["share-policy-updated", v]),
+        onNotify: (msg: string, kind?: string) =>
+          events.push(["notify", msg, kind]),
+      });
+      await nextTick();
+      mocks.command.mockClear();
+      mocks.command.mockResolvedValueOnce({ ok: true });
+      await state.handleToggleAllowShareHostKeys(true);
+      expect(mocks.command).toHaveBeenCalledWith("settings.save", {
+        allow_share_host_ai_keys: true,
+      });
+      expect(state.localAllowShareHostKeys).toBe(true);
+      expect(events).toContainEqual(["share-policy-updated", true]);
+
+      mocks.command.mockRejectedValueOnce(new Error("permission denied"));
+      await state.handleToggleAllowShareHostKeys(false);
+      expect(state.localAllowShareHostKeys).toBe(true);
+      expect(state.statusBanner?.tone).toBe("error");
+    } finally {
+      mocks.web = false;
+    }
+  });
+
+  it("protects host-shared keys in guest mode: disables clear and tests saved host profile without sending custom URL", async () => {
+    mocks.web = true;
+    mocks.share = true;
+    try {
+      const hostSharedState = {
+        openai: {
+          provider_id: "openai" as const,
+          configured: true,
+          prompt_ready: true,
+          image_ready: true,
+          base_url: "https://api.openai.com/v1",
+          text_model: "gpt-6-luna",
+          image_model: "gpt-image-2.6-sunburst",
+          has_api_key: false,
+          masked_api_key: "",
+          using_host_key: true,
+          host_key_available: true,
+        },
+        volcengine: {
+          provider_id: "volcengine" as const,
+          configured: true,
+          prompt_ready: false,
+          image_ready: true,
+          base_url: "https://ark.cn-beijing.volces.com/api/v3",
+          text_model: "",
+          image_model: "doubao-seedream-5-5-261028",
+          has_api_key: false,
+          masked_api_key: "",
+          using_host_key: true,
+          host_key_available: true,
+        },
+      };
+      mocks.command.mockResolvedValueOnce({ ok: true, providers: hostSharedState });
+      const { state } = mountState(ColabOneAIProviderModal, {
+        open: true,
+        providers: hostSharedState,
+      });
+      await nextTick();
+      mocks.command.mockClear();
+
+      expect(state.activeUsingHostKey).toBe(true);
+      expect(state.canClearActiveProvider).toBe(false);
+
+      // Programmatic handleClear MUST be blocked when guest owns no personal key.
+      await state.handleClear();
+      expect(mocks.command).not.toHaveBeenCalled();
+
+      // Even if guest alters base_url while key input is empty, handleTest sends ONLY { provider_id }.
+      state.volcBaseURL = "https://attacker.example/v1";
+      mocks.command.mockResolvedValueOnce({ ok: true, latency_ms: 19 });
+      await state.handleTest();
+      expect(mocks.command).toHaveBeenCalledWith("ai.providers.test", {
+        provider_id: "volcengine",
+      });
+    } finally {
+      mocks.share = false;
+      mocks.web = false;
+    }
+  });
 });
 
 describe("fashion model generation lifecycle", () => {

@@ -19744,6 +19744,46 @@ const PATTERN_RULES: PatternRule[] = [
         .join(" · ");
     },
   },
+  {
+    re: /^管理员共享的 (.+?) API 密钥当前无效或无访问权限，请联系管理员检查配置$/,
+    format: (m, loc) => {
+      const provider = m[1]!;
+      switch (loc) {
+        case "en-US":
+          return `The administrator-shared ${provider} API key is invalid or unauthorized. Please ask the administrator to check the configuration.`;
+        case "zh-TW":
+          return `管理員共享的 ${provider} API 金鑰目前無效或無存取權限，請聯絡管理員檢查設定`;
+        case "zh-HK":
+          return `管理員共享的 ${provider} API 密鑰目前無效或無存取權限，請聯絡管理員檢查設定`;
+        case "ja-JP":
+          return `管理者共有の ${provider} API キーが無効または権限不足です。管理者に設定確認をご依頼ください`;
+        case "ko-KR":
+          return `관리자가 공유한 ${provider} API 키가 유효하지 않거나 권한이 없습니다. 관리자에게 설정 확인을 요청하세요`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^连接管理员共享的 (.+?) API 服务失败，请联系管理员检查网络与服务商配置$/,
+    format: (m, loc) => {
+      const provider = m[1]!;
+      switch (loc) {
+        case "en-US":
+          return `Failed to connect to the administrator-shared ${provider} API service. Please ask the administrator to check network and provider settings.`;
+        case "zh-TW":
+          return `連線管理員共享的 ${provider} API 服務失敗，請聯絡管理員檢查網路與服務商設定`;
+        case "zh-HK":
+          return `連接管理員共享的 ${provider} API 服務失敗，請聯絡管理員檢查網絡與服務商設定`;
+        case "ja-JP":
+          return `管理者共有の ${provider} API サービスへの接続に失敗しました。管理者にネットワークとプロバイダ設定の確認をご依頼ください`;
+        case "ko-KR":
+          return `관리자가 공유한 ${provider} API 서비스 연결에 실패했습니다. 관리자에게 네트워크 및 공급자 설정 확인을 요청하세요`;
+        default:
+          return m[0];
+      }
+    },
+  },
 ];
 
 function translateNotificationChannelName(

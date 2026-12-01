@@ -3693,4 +3693,33 @@ export const koKRMessages: ColabOneMessages = {
   // Location
   "location.tooltipWithZone": "인스턴스 위치: {full} ({zone})",
   "location.tooltipNoZone": "인스턴스 위치: {full}",
+
+  // Shared Workflow Host API Key Authorization
+  "comfy.aiProviderAllowShareHostKeysTitle": "공유 워크플로에서 관리자 API 키 사용 허용",
+  "comfy.aiProviderAllowShareHostKeysDesc":
+    "활성화하면 개별 승인된 공유 링크만 서버 측에서 관리자의 API 키를 대신 호출할 수 있으며(키 값과 마스킹은 완전히 비공개), 비활성화하면 모든 공유 링크의 사용을 즉시 차단합니다.",
+  "comfy.aiProviderAllowShareHostKeysOn": "허용됨",
+  "comfy.aiProviderAllowShareHostKeysOff": "차단됨",
+  "comfy.aiProviderAllowShareHostKeysToastOn":
+    "허용됨: 승인된 공유 워크플로에서 관리자 API 키를 사용할 수 있습니다(키는 완전히 비공개)",
+  "comfy.aiProviderAllowShareHostKeysToastOff":
+    "차단됨: 모든 공유 워크플로의 관리자 API 키 사용이 즉시 차단되었습니다",
+  "comfy.aiProviderHostSharedBadge": "관리자 공유",
+  "workflowShare.guestUsingHostKeyBanner":
+    "이 공급자는 관리자가 공유를 허용해 키 노출 없이 바로 사용할 수 있습니다. 개인 API 키로 덮어쓰려면 아래에 입력해 저장하세요(삭제하면 관리자 공유 상태로 자동 복원됩니다).",
+  "workflowShare.guestHostKeyInputPlaceholder":
+    "관리자 공유 키 사용 중(비공개); 개인 키를 입력해 덮어쓸 수 있음",
+  "workflowShare.policyAllowHostApiKeys": "관리자 API 키 사용 허용",
+  "workflowShare.policyAllowHostApiKeysHint":
+    "활성화하면 게스트가 키를 볼 수 없는 상태로 관리자의 API({providers})를 바로 호출할 수 있습니다(게스트가 개인 키를 설정하면 개인 키가 우선합니다).",
+  "workflowShare.policyAllowHostApiKeysNoConfigured":
+    "아직 설정된 관리자 외부 AI 공급자 키가 없습니다. 먼저 외부 AI 공급자 설정에서 키를 저장하세요.",
+  "workflowShare.globalHostKeysPolicyLabel": "관리자 전역 스위치(모든 공유 공통)",
+  "workflowShare.globalHostKeysBlockedHint":
+    "관리자 전역 스위치가 현재 차단 상태이므로 아직 적용되지 않습니다. 오른쪽 스위치를 켜면 즉시 허용됩니다.",
+  "workflowShare.cardBadgeHostApiKeysActive": "관리자 키 공유",
+  "workflowShare.cardBadgeHostApiKeysBlocked": "관리자 키 차단됨",
+  "workflowShare.configUsingHostKey": "관리자 공유 키 사용 중(비공개)",
+  "workflowShare.configHostKeyBlockedByGlobal": "관리자 전역 설정으로 차단됨",
+  "workflowShare.configGuestOwned": "게스트 개인 키",
 };

@@ -188,6 +188,7 @@ type ColabOneWorkflowShareCreateRequest struct {
 	CULimit             *float64 `json:"cu_limit,omitempty"`
 	AllowedGPUs         []string `json:"allowed_gpus,omitempty"`
 	AllowExternalAPI    *bool    `json:"allow_external_api,omitempty"`
+	AllowHostAPIKeys    *bool    `json:"allow_host_api_keys,omitempty"`
 	AllowDownloadOutput *bool    `json:"allow_download_output,omitempty"`
 	AllowDeleteOutput   *bool    `json:"allow_delete_output,omitempty"`
 	AllowDriveExport    *bool    `json:"allow_drive_export,omitempty"`
@@ -227,6 +228,7 @@ type ColabOneWorkflowShareSummary struct {
 	IdleMinutes         int      `json:"idle_minutes"`
 	ReleaseMode         string   `json:"release_mode"`
 	AllowExternalAPI    bool     `json:"allow_external_api"`
+	AllowHostAPIKeys    bool     `json:"allow_host_api_keys"`
 	AllowDownloadOutput bool     `json:"allow_download_output"`
 	AllowDeleteOutput   bool     `json:"allow_delete_output"`
 	AllowDriveExport    bool     `json:"allow_drive_export"`
@@ -254,6 +256,7 @@ type ColabOneWorkflowShareCapabilities struct {
 	AllowGPUUse          bool     `json:"allow_gpu_use"`
 	AllowGPUStart        bool     `json:"allow_gpu_start"`
 	AllowExternalAPI     bool     `json:"allow_external_api"`
+	AllowHostAPIKeys     bool     `json:"allow_host_api_keys"`
 	CanDownloadOutput    bool     `json:"can_download_output"`
 	CanDeleteOutput      bool     `json:"can_delete_output"`
 	CanExportToHostDrive bool     `json:"can_export_to_host_drive"`
@@ -285,6 +288,7 @@ type colabOneWorkflowShareRecord struct {
 	IdleMinutes         int      `json:"idle_minutes,omitempty"`
 	ReleaseMode         string   `json:"release_mode,omitempty"`
 	AllowExternalAPI    bool                             `json:"allow_external_api"`
+	AllowHostAPIKeys    bool                             `json:"allow_host_api_keys,omitempty"`
 	AllowDownloadOutput bool                             `json:"allow_download_output"`
 	AllowDeleteOutput   bool                             `json:"allow_delete_output"`
 	AllowDriveExport    bool                             `json:"allow_drive_export"`
@@ -1272,6 +1276,7 @@ func (w *ColabOneWebConsole) buildWorkflowShareSummaryLocked(
 		IdleMinutes:         normalizeWorkflowShareIdleMinutes(rec.IdleMinutes),
 		ReleaseMode:         normalizeWorkflowShareReleaseMode(rec.ReleaseMode, rec.CULimit),
 		AllowExternalAPI:    rec.AllowExternalAPI,
+		AllowHostAPIKeys:    rec.AllowExternalAPI && rec.AllowHostAPIKeys,
 		AllowDownloadOutput: rec.AllowDownloadOutput,
 		AllowDeleteOutput:   rec.AllowDeleteOutput,
 		AllowDriveExport:    rec.AllowDriveExport,
@@ -1408,6 +1413,10 @@ func (w *ColabOneWebConsole) createWorkflowShareForRequest(
 	if req.AllowExternalAPI != nil {
 		allowExternalAPI = *req.AllowExternalAPI
 	}
+	allowHostAPIKeys := false
+	if req.AllowHostAPIKeys != nil {
+		allowHostAPIKeys = allowExternalAPI && *req.AllowHostAPIKeys
+	}
 	allowDownloadOutput := true
 	if req.AllowDownloadOutput != nil {
 		allowDownloadOutput = *req.AllowDownloadOutput
@@ -1503,6 +1512,7 @@ func (w *ColabOneWebConsole) createWorkflowShareForRequest(
 		IdleMinutes:         defaultWorkflowShareIdleMinutes,
 		ReleaseMode:         defaultWorkflowShareReleaseMode,
 		AllowExternalAPI:    allowExternalAPI,
+		AllowHostAPIKeys:    allowHostAPIKeys,
 		AllowDownloadOutput: allowDownloadOutput,
 		AllowDeleteOutput:   allowDeleteOutput,
 		AllowDriveExport:    allowDriveExport,
@@ -3259,6 +3269,23 @@ func (w *ColabOneWebConsole) handleWorkflowShareSwitch(rw http.ResponseWriter, r
 	http.Redirect(rw, r, WorkflowShareRoutePath, http.StatusSeeOther)
 }
 
+// LookupShareExternalAPIPolicy reports whether an active (non-revoked, non-paused, non-expired)
+// share permits external API usage and host-configured API key fallback for background relay workers.
+func (w *ColabOneWebConsole) LookupShareExternalAPIPolicy(shareID string) (allowExternalAPI bool, allowHostAPIKeys bool, exists bool) {
+	sid := strings.TrimSpace(shareID)
+	if sid == "" {
+		return false, false, false
+	}
+	nowUnix := w.now().Unix()
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	rec, ok := w.workflowShares[sid]
+	if !ok || rec.RevokedAt > 0 || rec.Paused || (rec.ExpiresAt > 0 && nowUnix >= rec.ExpiresAt) {
+		return false, false, false
+	}
+	return rec.AllowExternalAPI, rec.AllowExternalAPI && rec.AllowHostAPIKeys, true
+}
+
 func (w *ColabOneWebConsole) handleShareCapabilities(rw http.ResponseWriter, shareID string) {
 	w.mu.RLock()
 	rec, exists := w.workflowShares[shareID]
@@ -3278,6 +3305,7 @@ func (w *ColabOneWebConsole) handleShareCapabilities(rw http.ResponseWriter, sha
 		AllowGPUUse:          rec.AllowGPUUse,
 		AllowGPUStart:        rec.AllowGPUUse && rec.AllowGPUStart,
 		AllowExternalAPI:     rec.AllowExternalAPI,
+		AllowHostAPIKeys:     rec.AllowExternalAPI && rec.AllowHostAPIKeys,
 		CanDownloadOutput:    rec.AllowDownloadOutput,
 		CanDeleteOutput:      rec.AllowDeleteOutput,
 		CanExportToHostDrive: rec.AllowDriveExport,
@@ -3617,18 +3645,25 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 		guestOutputs = append(guestOutputs, cleanOut)
 	}
 
+	hostAllowShareKeys := shareAsBool(shareAsMap(hostSnap["settings"])["allow_share_host_ai_keys"])
+	shareAllowHostKeys := rec.AllowExternalAPI && rec.AllowHostAPIKeys
 	var guestAIProviders map[string]any
 	if rec.AllowExternalAPI && w.opts.CallBridge != nil {
 		if rawProv, provErr := w.opts.CallBridge(r.Context(), "ai.providers.get", map[string]any{
-			"_share_id": shareID,
+			"_share_id":            shareID,
+			"_allow_host_api_keys": shareAllowHostKeys,
 		}); provErr == nil && strings.TrimSpace(rawProv) != "" {
 			var provMap map[string]any
 			if json.Unmarshal([]byte(rawProv), &provMap) == nil && provMap != nil {
+				provSource := shareAsMap(provMap["providers"])
+				if provSource == nil {
+					provSource = provMap
+				}
 				filtered := map[string]any{}
-				if oai := shareAsMap(provMap["openai"]); oai != nil {
+				if oai := shareAsMap(provSource["openai"]); oai != nil {
 					filtered["openai"] = oai
 				}
-				if volc := shareAsMap(provMap["volcengine"]); volc != nil {
+				if volc := shareAsMap(provSource["volcengine"]); volc != nil {
 					filtered["volcengine"] = volc
 				}
 				if len(filtered) > 0 {
@@ -3690,6 +3725,7 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 			"can_stop_gpu":                 canStopGPU,
 			"can_auto_release":             canAutoRelease,
 			"allow_external_api":           rec.AllowExternalAPI,
+			"allow_host_api_keys":          shareAllowHostKeys && hostAllowShareKeys,
 			"can_download_output":          rec.AllowDownloadOutput,
 			"can_delete_output":            rec.AllowDeleteOutput,
 			"can_export_to_host_drive":     rec.AllowDriveExport,
@@ -4546,6 +4582,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		}
 		scoped := cloneShallowMap(payload)
 		scoped["_share_id"] = shareID
+		scoped["_allow_host_api_keys"] = rec.AllowExternalAPI && rec.AllowHostAPIKeys
 		if shareLabel := strings.TrimSpace(rec.Label); shareLabel != "" {
 			scoped["_share_label"] = shareLabel
 		} else if shareTitle := strings.TrimSpace(rec.Title); shareTitle != "" {
@@ -4567,6 +4604,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		}
 		scoped := cloneShallowMap(payload)
 		scoped["_share_id"] = shareID
+		scoped["_allow_host_api_keys"] = rec.AllowExternalAPI && rec.AllowHostAPIKeys
 		if shareLabel := strings.TrimSpace(rec.Label); shareLabel != "" {
 			scoped["_share_label"] = shareLabel
 		} else if shareTitle := strings.TrimSpace(rec.Title); shareTitle != "" {
@@ -4677,6 +4715,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		}
 		scoped := cloneShallowMap(payload)
 		scoped["_share_id"] = shareID
+		scoped["_allow_host_api_keys"] = rec.AllowExternalAPI && rec.AllowHostAPIKeys
 		if shareLabel := strings.TrimSpace(rec.Label); shareLabel != "" {
 			scoped["_share_label"] = shareLabel
 		} else if shareTitle := strings.TrimSpace(rec.Title); shareTitle != "" {
@@ -4720,6 +4759,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		}
 		scoped := cloneShallowMap(payload)
 		scoped["_share_id"] = shareID
+		scoped["_allow_host_api_keys"] = rec.AllowExternalAPI && rec.AllowHostAPIKeys
 		if shareLabel := strings.TrimSpace(rec.Label); shareLabel != "" {
 			scoped["_share_label"] = shareLabel
 		} else if shareTitle := strings.TrimSpace(rec.Title); shareTitle != "" {

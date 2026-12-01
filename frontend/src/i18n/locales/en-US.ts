@@ -3710,4 +3710,33 @@ export const enUSMessages: ColabOneMessages = {
   // Location
   "location.tooltipWithZone": "Instance location: {full} ({zone})",
   "location.tooltipNoZone": "Instance location: {full}",
+
+  // Shared Workflow Host API Key Authorization
+  "comfy.aiProviderAllowShareHostKeysTitle": "Allow Shared Workflows to Use Admin API Keys",
+  "comfy.aiProviderAllowShareHostKeysDesc":
+    "When enabled, individually authorized share links can call your configured API keys server-side without ever viewing the key value or mask. Turning this off immediately blocks all shares.",
+  "comfy.aiProviderAllowShareHostKeysOn": "Allowed",
+  "comfy.aiProviderAllowShareHostKeysOff": "Blocked",
+  "comfy.aiProviderAllowShareHostKeysToastOn":
+    "Allowed: authorized shared workflows can use admin API keys (keys stay completely hidden)",
+  "comfy.aiProviderAllowShareHostKeysToastOff":
+    "Blocked: all shared workflows are immediately prevented from using admin API keys",
+  "comfy.aiProviderHostSharedBadge": "Shared by Admin",
+  "workflowShare.guestUsingHostKeyBanner":
+    "This provider is shared by the admin and ready to use with the key completely hidden. You can still enter and save your own personal API key below to override it (clearing your key restores admin sharing).",
+  "workflowShare.guestHostKeyInputPlaceholder":
+    "Using admin shared key (hidden); enter your own key to override",
+  "workflowShare.policyAllowHostApiKeys": "Allow Using Admin API Keys",
+  "workflowShare.policyAllowHostApiKeysHint":
+    "Guests can call your configured APIs ({providers}) server-side without ever seeing the key value. A guest's own key still takes priority if set.",
+  "workflowShare.policyAllowHostApiKeysNoConfigured":
+    "No admin external AI provider keys are configured yet. Save an API key in External AI Providers first.",
+  "workflowShare.globalHostKeysPolicyLabel": "Admin Global Switch (All Shares)",
+  "workflowShare.globalHostKeysBlockedHint":
+    "The admin global switch is currently Blocked, so this share cannot use admin keys yet. Toggle it on to allow immediately.",
+  "workflowShare.cardBadgeHostApiKeysActive": "Shared Admin Keys",
+  "workflowShare.cardBadgeHostApiKeysBlocked": "Admin Keys Blocked",
+  "workflowShare.configUsingHostKey": "Using Admin Shared Key (Hidden)",
+  "workflowShare.configHostKeyBlockedByGlobal": "Blocked by Admin Global Switch",
+  "workflowShare.configGuestOwned": "Guest Key",
 };

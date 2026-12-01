@@ -227,6 +227,7 @@ type ColabOneController struct {
 	shareHookMu                 sync.RWMutex
 	shareMonitorHook            func(context.Context, ColabOneShareMonitorTick)
 	shareTaskLookupHook         func(taskID string, outputIDs []string) (string, string, bool)
+	shareExternalAPIPolicyHook  func(shareID string) (bool, bool, bool)
 	shareTaskOrigins            map[string]colabOneShareOrigin
 	shareReleaseOverrides       map[string]colabOneShareReleaseOverride
 	pendingShareReleaseOverride *colabOneShareReleaseOverride
@@ -1264,6 +1265,7 @@ func (c *ColabOneController) Snapshot() map[string]any {
 		publicSettings[k] = v
 	}
 	publicSettings["assign_proxy_enabled"] = assignProxyEnabled
+	publicSettings["allow_share_host_ai_keys"] = asBool(c.settings["allow_share_host_ai_keys"])
 	c.mu.Unlock()
 
 	value["settings"] = publicSettings
@@ -5352,7 +5354,7 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 	c.mu.Unlock()
 
 	public := make(map[string]any)
-	for _, k := range []string{"gpu", "idle_minutes", "release_mode", "release_cu_limit", "auto_drive", "download_threads", "assign_max_attempts", "assign_proxy_enabled"} {
+	for _, k := range []string{"gpu", "idle_minutes", "release_mode", "release_cu_limit", "auto_drive", "download_threads", "assign_max_attempts", "assign_proxy_enabled", "allow_share_host_ai_keys"} {
 		if v, exists := payload[k]; exists {
 			public[k] = v
 		}
@@ -5441,6 +5443,11 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 			return nil, errors.New("分配代理开关设置不合法")
 		}
 	}
+	if v, exists := public["allow_share_host_ai_keys"]; exists {
+		if _, ok := isStrictBool(v); !ok {
+			return nil, errors.New("允许分享工作流使用管理员 API 密钥设置不合法")
+		}
+	}
 
 	clearAssignProxy := asBool(payload["clear_assign_proxy"])
 	rawAssignProxy := ""
@@ -5478,10 +5485,11 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 	}
 
 	var (
-		prevProxyEnabled bool
-		idleChanged      bool
-		snapshotSettings map[string]any
-		existingProxy    string
+		prevProxyEnabled      bool
+		prevAllowShareHostKey bool
+		idleChanged           bool
+		snapshotSettings      map[string]any
+		existingProxy         string
 	)
 	if err := func() error {
 		c.vaultConfigMu.Lock()
@@ -5551,6 +5559,7 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 		prevSettingsCopy := deepCopyMap(c.settings)
 		prevMode, prevIdle, prevCULimit, _ := c.currentReleasePolicyLocked()
 		prevProxyEnabled = asBool(c.settings["assign_proxy_enabled"])
+		prevAllowShareHostKey = asBool(c.settings["allow_share_host_ai_keys"])
 		for k, v := range public {
 			c.settings[k] = v
 		}
@@ -5622,6 +5631,13 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 			}
 		} else {
 			summaryParts = append(summaryParts, "已关闭仅分配代理")
+		}
+	}
+	if _, exists := public["allow_share_host_ai_keys"]; exists && asBool(snapshotSettings["allow_share_host_ai_keys"]) != prevAllowShareHostKey {
+		if asBool(snapshotSettings["allow_share_host_ai_keys"]) {
+			summaryParts = append(summaryParts, "已允许分享工作流使用管理员 API 密钥")
+		} else {
+			summaryParts = append(summaryParts, "已拒绝分享工作流使用管理员 API 密钥")
 		}
 	}
 	c.log("已保存设置（"+strings.Join(summaryParts, " · ")+"）", "设置", "info")

@@ -123,7 +123,11 @@ import {
   type ColabOneOutputGroup,
 } from "./colabOneOutputGallery";
 import { colabOneLocaleCode, t, tb } from "./i18n";
-import type { WorkflowOutput, WorkflowTemplate } from "./types";
+import type {
+  ColabOneAIProvidersState,
+  WorkflowOutput,
+  WorkflowTemplate,
+} from "./types";
 import {
   ColabOneWorkflowShareDetailScope,
   colabOneCanManageWorkflowShare,
@@ -160,6 +164,9 @@ const props = withDefaults(
     outputShareDeletingId?: string;
     outputShareLastCreated?: ColabOneOutputShareSummary | null;
     copyText?: (text: string, successToast?: string) => Promise<boolean>;
+    hostAiProviders?: ColabOneAIProvidersState | null;
+    allowShareHostAiKeys?: boolean;
+    savingShareHostAiKeys?: boolean;
     canManageWebConsole?: boolean;
     loading?: boolean;
     creating?: boolean;
@@ -178,6 +185,9 @@ const props = withDefaults(
     outputShareDeletingId: "",
     outputShareLastCreated: null,
     copyText: undefined,
+    hostAiProviders: null,
+    allowShareHostAiKeys: false,
+    savingShareHostAiKeys: false,
     canManageWebConsole: true,
     loading: false,
     creating: false,
@@ -205,6 +215,7 @@ const emit = defineEmits<{
   revokeOutputShare: [id: string];
   deleteOutputShare: [id: string];
   clearOutputShareCreated: [];
+  toggleAllowShareHostAiKeys: [allow: boolean];
   notify: [
     payload: {
       text: string;
@@ -228,6 +239,7 @@ const createAllowGpuStart = ref(true);
 const createCuLimit = ref<number>(100);
 const createAllowedGpus = ref<string[]>([]);
 const createAllowExternalApi = ref(true);
+const createAllowHostApiKeys = ref(false);
 const createAllowDownloadOutput = ref(true);
 const createAllowDeleteOutput = ref(true);
 const createAllowDriveExport = ref(true);
@@ -259,6 +271,7 @@ const editAllowGpuStart = ref(true);
 const editCuLimit = ref<number>(100);
 const editAllowedGpus = ref<string[]>([]);
 const editAllowExternalApi = ref(true);
+const editAllowHostApiKeys = ref(false);
 const editAllowDownloadOutput = ref(true);
 const editAllowDeleteOutput = ref(true);
 const editAllowDriveExport = ref(true);
@@ -490,11 +503,56 @@ const isDetailDirty = computed<boolean>(() => {
     Math.abs(normalizedLimit - (share.cu_limit || 0)) > 1e-6 ||
     !arraysEqualSorted(editAllowedGpus.value, share.allowed_gpus || []) ||
     editAllowExternalApi.value !== share.allow_external_api ||
+    (editAllowExternalApi.value && editAllowHostApiKeys.value) !==
+      Boolean(share.allow_external_api && share.allow_host_api_keys) ||
     editAllowDownloadOutput.value !== share.allow_download_output ||
     editAllowDeleteOutput.value !== share.allow_delete_output ||
     editAllowDriveExport.value !== share.allow_drive_export
   );
 });
+
+const effectiveHostGlobalAllowed = computed<boolean>(() =>
+  Boolean(props.allowShareHostAiKeys),
+);
+const hostOpenaiConfigured = computed<boolean>(() =>
+  Boolean(
+    props.hostAiProviders?.openai?.configured ||
+      detail.value?.guest_config?.host_openai_configured,
+  ),
+);
+const hostVolcengineConfigured = computed<boolean>(() =>
+  Boolean(
+    props.hostAiProviders?.volcengine?.configured ||
+      detail.value?.guest_config?.host_volcengine_configured,
+  ),
+);
+const hostConfiguredProviderNames = computed<string>(() => {
+  const names: string[] = [];
+  if (hostVolcengineConfigured.value) names.push("Seedream");
+  if (hostOpenaiConfigured.value) names.push("OpenAI");
+  return names.join(" / ");
+});
+
+watch(createAllowExternalApi, (allowed) => {
+  if (!allowed) {
+    createAllowHostApiKeys.value = false;
+  }
+});
+
+watch(editAllowExternalApi, (allowed) => {
+  if (!allowed) {
+    editAllowHostApiKeys.value = false;
+  }
+});
+
+watch(
+  () => props.allowShareHostAiKeys,
+  () => {
+    if (inDetailView.value && selectedShareId.value) {
+      void fetchShareDetail(selectedShareId.value, { silent: true });
+    }
+  },
+);
 
 const detailCuLoweringTriggersExhaustion = computed<boolean>(() => {
   const share = detail.value?.share;
@@ -874,6 +932,7 @@ function resetCreateForm() {
   createCuLimit.value = 100;
   createAllowedGpus.value = [];
   createAllowExternalApi.value = true;
+  createAllowHostApiKeys.value = false;
   createAllowDownloadOutput.value = true;
   createAllowDeleteOutput.value = true;
   createAllowDriveExport.value = true;
@@ -913,6 +972,9 @@ function syncDetailDraftFromShare(share: ColabOneWorkflowShareSummary) {
   editCuLimit.value = Math.max(0, Number(share.cu_limit) || 0);
   editAllowedGpus.value = [...(share.allowed_gpus || [])];
   editAllowExternalApi.value = Boolean(share.allow_external_api);
+  editAllowHostApiKeys.value = Boolean(
+    share.allow_external_api && share.allow_host_api_keys,
+  );
   editAllowDownloadOutput.value = Boolean(share.allow_download_output);
   editAllowDeleteOutput.value = Boolean(share.allow_delete_output);
   editAllowDriveExport.value = Boolean(share.allow_drive_export);
@@ -1654,6 +1716,8 @@ async function handleSaveDetailPolicy() {
       cu_limit: Math.max(0, Number(editCuLimit.value) || 0),
       allowed_gpus: [...editAllowedGpus.value],
       allow_external_api: editAllowExternalApi.value,
+      allow_host_api_keys:
+        editAllowExternalApi.value && editAllowHostApiKeys.value,
       allow_download_output: editAllowDownloadOutput.value,
       allow_delete_output: editAllowDeleteOutput.value,
       allow_drive_export: editAllowDriveExport.value,
@@ -1926,6 +1990,8 @@ function handleCreate() {
     cu_limit: Math.max(0, Number(createCuLimit.value) || 0),
     allowed_gpus: [...createAllowedGpus.value],
     allow_external_api: createAllowExternalApi.value,
+    allow_host_api_keys:
+      createAllowExternalApi.value && createAllowHostApiKeys.value,
     allow_download_output: createAllowDownloadOutput.value,
     allow_delete_output: createAllowDeleteOutput.value,
     allow_drive_export: createAllowDriveExport.value,
@@ -3563,6 +3629,83 @@ watch(
                     />
                   </label>
                 </div>
+
+                <!-- Host-Configured External AI Key Delegation -->
+                <div
+                  v-if="editAllowExternalApi"
+                  class="co-ws-host-key-box"
+                  :class="{
+                    'is-active':
+                      editAllowHostApiKeys && effectiveHostGlobalAllowed,
+                    'is-blocked':
+                      editAllowHostApiKeys && !effectiveHostGlobalAllowed,
+                  }"
+                  data-testid="workflow-share-edit-host-key-box"
+                >
+                  <label class="co-ws-host-key-row">
+                    <span class="co-ws-host-key-title">
+                      <PhShieldCheck :size="14" weight="duotone" />
+                      <span>{{
+                        t("workflowShare.policyAllowHostApiKeys")
+                      }}</span>
+                    </span>
+                    <ASwitch
+                      v-model:checked="editAllowHostApiKeys"
+                      size="small"
+                      :disabled="!detailCanMutatePolicy || isMutating"
+                      data-testid="workflow-share-edit-allow-host-api-keys"
+                    />
+                  </label>
+                  <p class="co-ws-host-key-hint">
+                    {{
+                      hostConfiguredProviderNames
+                        ? t("workflowShare.policyAllowHostApiKeysHint", {
+                            providers: hostConfiguredProviderNames,
+                          })
+                        : t("workflowShare.policyAllowHostApiKeysNoConfigured")
+                    }}
+                  </p>
+                  <div class="co-ws-host-key-global-bar">
+                    <div class="co-ws-host-key-global-left">
+                      <span class="co-ws-host-key-global-label">
+                        {{ t("workflowShare.globalHostKeysPolicyLabel") }}
+                      </span>
+                      <ATag
+                        :color="
+                          effectiveHostGlobalAllowed ? 'success' : 'default'
+                        "
+                        :bordered="false"
+                        class="co-ws-mini-tag"
+                      >
+                        {{
+                          effectiveHostGlobalAllowed
+                            ? t("comfy.aiProviderAllowShareHostKeysOn")
+                            : t("comfy.aiProviderAllowShareHostKeysOff")
+                        }}
+                      </ATag>
+                    </div>
+                    <ASwitch
+                      :checked="effectiveHostGlobalAllowed"
+                      size="small"
+                      :loading="savingShareHostAiKeys"
+                      :disabled="savingShareHostAiKeys"
+                      data-testid="workflow-share-global-host-keys-switch"
+                      @change="
+                        (val) => emit('toggleAllowShareHostAiKeys', Boolean(val))
+                      "
+                    />
+                  </div>
+                  <p
+                    v-if="editAllowHostApiKeys && !effectiveHostGlobalAllowed"
+                    class="co-ws-host-key-warn"
+                    data-testid="workflow-share-edit-host-key-blocked-hint"
+                  >
+                    <PhWarningCircle :size="13" weight="fill" />
+                    <span>{{
+                      t("workflowShare.globalHostKeysBlockedHint")
+                    }}</span>
+                  </p>
+                </div>
               </div>
 
               <!-- Collapsible Basic Info & Workflows Editor -->
@@ -3698,7 +3841,39 @@ watch(
                       :bordered="false"
                       class="co-ws-mini-tag"
                     >
-                      {{ t("workflowShare.configConfigured") }}
+                      {{
+                        detail.share.allow_host_api_keys
+                          ? t("workflowShare.configGuestOwned")
+                          : t("workflowShare.configConfigured")
+                      }}
+                    </ATag>
+                    <ATag
+                      v-else-if="
+                        effectiveHostGlobalAllowed &&
+                        (detail.guest_config.openai_using_host_key ||
+                          (detail.share.allow_external_api &&
+                            detail.share.allow_host_api_keys &&
+                            hostOpenaiConfigured))
+                      "
+                      color="processing"
+                      :bordered="false"
+                      class="co-ws-mini-tag"
+                      data-testid="workflow-share-detail-openai-using-host"
+                    >
+                      {{ t("workflowShare.configUsingHostKey") }}
+                    </ATag>
+                    <ATag
+                      v-else-if="
+                        detail.share.allow_external_api &&
+                        detail.share.allow_host_api_keys &&
+                        hostOpenaiConfigured &&
+                        !effectiveHostGlobalAllowed
+                      "
+                      color="warning"
+                      :bordered="false"
+                      class="co-ws-mini-tag"
+                    >
+                      {{ t("workflowShare.configHostKeyBlockedByGlobal") }}
                     </ATag>
                     <span v-else class="co-ws-kv-muted">
                       {{ t("workflowShare.configUnconfigured") }}
@@ -3724,7 +3899,39 @@ watch(
                       :bordered="false"
                       class="co-ws-mini-tag"
                     >
-                      {{ t("workflowShare.configConfigured") }}
+                      {{
+                        detail.share.allow_host_api_keys
+                          ? t("workflowShare.configGuestOwned")
+                          : t("workflowShare.configConfigured")
+                      }}
+                    </ATag>
+                    <ATag
+                      v-else-if="
+                        effectiveHostGlobalAllowed &&
+                        (detail.guest_config.volcengine_using_host_key ||
+                          (detail.share.allow_external_api &&
+                            detail.share.allow_host_api_keys &&
+                            hostVolcengineConfigured))
+                      "
+                      color="processing"
+                      :bordered="false"
+                      class="co-ws-mini-tag"
+                      data-testid="workflow-share-detail-volcengine-using-host"
+                    >
+                      {{ t("workflowShare.configUsingHostKey") }}
+                    </ATag>
+                    <ATag
+                      v-else-if="
+                        detail.share.allow_external_api &&
+                        detail.share.allow_host_api_keys &&
+                        hostVolcengineConfigured &&
+                        !effectiveHostGlobalAllowed
+                      "
+                      color="warning"
+                      :bordered="false"
+                      class="co-ws-mini-tag"
+                    >
+                      {{ t("workflowShare.configHostKeyBlockedByGlobal") }}
                     </ATag>
                     <span v-else class="co-ws-kv-muted">
                       {{ t("workflowShare.configUnconfigured") }}
@@ -4769,6 +4976,81 @@ watch(
                 </div>
               </template>
 
+              <!-- Host-Configured External AI Key Delegation -->
+              <div
+                v-if="createAllowExternalApi"
+                class="co-ws-host-key-box"
+                :class="{
+                  'is-active':
+                    createAllowHostApiKeys && effectiveHostGlobalAllowed,
+                  'is-blocked':
+                    createAllowHostApiKeys && !effectiveHostGlobalAllowed,
+                }"
+                data-testid="workflow-share-create-host-key-box"
+              >
+                <label class="co-ws-host-key-row">
+                  <span class="co-ws-host-key-title">
+                    <PhShieldCheck :size="14" weight="duotone" />
+                    <span>{{ t("workflowShare.policyAllowHostApiKeys") }}</span>
+                  </span>
+                  <ASwitch
+                    v-model:checked="createAllowHostApiKeys"
+                    size="small"
+                    :disabled="creating"
+                    data-testid="workflow-share-create-allow-host-api-keys"
+                  />
+                </label>
+                <p class="co-ws-host-key-hint">
+                  {{
+                    hostConfiguredProviderNames
+                      ? t("workflowShare.policyAllowHostApiKeysHint", {
+                          providers: hostConfiguredProviderNames,
+                        })
+                      : t("workflowShare.policyAllowHostApiKeysNoConfigured")
+                  }}
+                </p>
+                <div class="co-ws-host-key-global-bar">
+                  <div class="co-ws-host-key-global-left">
+                    <span class="co-ws-host-key-global-label">
+                      {{ t("workflowShare.globalHostKeysPolicyLabel") }}
+                    </span>
+                    <ATag
+                      :color="
+                        effectiveHostGlobalAllowed ? 'success' : 'default'
+                      "
+                      :bordered="false"
+                      class="co-ws-mini-tag"
+                    >
+                      {{
+                        effectiveHostGlobalAllowed
+                          ? t("comfy.aiProviderAllowShareHostKeysOn")
+                          : t("comfy.aiProviderAllowShareHostKeysOff")
+                      }}
+                    </ATag>
+                  </div>
+                  <ASwitch
+                    :checked="effectiveHostGlobalAllowed"
+                    size="small"
+                    :loading="savingShareHostAiKeys"
+                    :disabled="savingShareHostAiKeys"
+                    data-testid="workflow-share-create-global-host-keys-switch"
+                    @change="
+                      (val) => emit('toggleAllowShareHostAiKeys', Boolean(val))
+                    "
+                  />
+                </div>
+                <p
+                  v-if="createAllowHostApiKeys && !effectiveHostGlobalAllowed"
+                  class="co-ws-host-key-warn"
+                  data-testid="workflow-share-create-host-key-blocked-hint"
+                >
+                  <PhWarningCircle :size="13" weight="fill" />
+                  <span>{{
+                    t("workflowShare.globalHostKeysBlockedHint")
+                  }}</span>
+                </p>
+              </div>
+
               <!-- Collapsible More Entitlements -->
               <div class="co-ws-collapse-block">
                 <button
@@ -4921,6 +5203,46 @@ watch(
             class="co-ws-tab-panel"
             data-testid="workflow-share-manage-panel"
           >
+            <!-- Admin Global Master Switch for Host API Keys -->
+            <div
+              class="co-ws-manage-global-bar"
+              :class="{ 'is-enabled': effectiveHostGlobalAllowed }"
+              data-testid="workflow-share-manage-global-host-keys-bar"
+            >
+              <div class="co-ws-manage-global-copy">
+                <div class="co-ws-manage-global-head">
+                  <PhShieldCheck :size="15" weight="duotone" />
+                  <strong>{{
+                    t("comfy.aiProviderAllowShareHostKeysTitle")
+                  }}</strong>
+                  <ATag
+                    :color="effectiveHostGlobalAllowed ? 'success' : 'default'"
+                    :bordered="false"
+                    class="co-ws-mini-tag"
+                  >
+                    {{
+                      effectiveHostGlobalAllowed
+                        ? t("comfy.aiProviderAllowShareHostKeysOn")
+                        : t("comfy.aiProviderAllowShareHostKeysOff")
+                    }}
+                  </ATag>
+                </div>
+                <span class="co-ws-manage-global-desc">
+                  {{ t("comfy.aiProviderAllowShareHostKeysDesc") }}
+                </span>
+              </div>
+              <ASwitch
+                :checked="effectiveHostGlobalAllowed"
+                size="small"
+                :loading="savingShareHostAiKeys"
+                :disabled="savingShareHostAiKeys"
+                data-testid="workflow-share-manage-global-host-keys-switch"
+                @change="
+                  (val) => emit('toggleAllowShareHostAiKeys', Boolean(val))
+                "
+              />
+            </div>
+
             <div
               v-if="loading && sharesList.length === 0"
               class="co-ws-loading"
@@ -5011,6 +5333,23 @@ watch(
                           t("workflowShare.runningTasksBadge", {
                             count: share.active_task_count,
                           })
+                        }}
+                      </ATag>
+                      <ATag
+                        v-if="
+                          share.allow_external_api && share.allow_host_api_keys
+                        "
+                        :color="
+                          effectiveHostGlobalAllowed ? 'cyan' : 'warning'
+                        "
+                        :bordered="false"
+                        class="co-ws-status-tag"
+                        :data-testid="`workflow-share-card-host-key-badge-${share.id}`"
+                      >
+                        {{
+                          effectiveHostGlobalAllowed
+                            ? t("workflowShare.cardBadgeHostApiKeysActive")
+                            : t("workflowShare.cardBadgeHostApiKeysBlocked")
                         }}
                       </ATag>
                     </div>
@@ -7358,5 +7697,120 @@ watch(
   padding: 0 2px;
   height: auto;
   font-size: 11px;
+}
+
+.co-ws-host-key-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.06));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.co-ws-host-key-box.is-active {
+  border-color: rgba(56, 189, 248, 0.4);
+  background: rgba(56, 189, 248, 0.06);
+}
+
+.co-ws-host-key-box.is-blocked {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.06);
+}
+
+.co-ws-host-key-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.co-ws-host-key-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--co-text);
+}
+
+.co-ws-host-key-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--co-secondary-text);
+}
+
+.co-ws-host-key-global-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--co-border);
+}
+
+.co-ws-host-key-global-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.co-ws-host-key-global-label {
+  font-size: 11.5px;
+  color: var(--co-secondary-text);
+}
+
+.co-ws-host-key-warn {
+  margin: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #d97706;
+}
+
+.co-ws-manage-global-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.06));
+}
+
+.co-ws-manage-global-bar.is-enabled {
+  border-color: rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.06);
+}
+
+.co-ws-manage-global-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.co-ws-manage-global-head {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--co-text);
+}
+
+.co-ws-manage-global-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--co-secondary-text);
 }
 </style>

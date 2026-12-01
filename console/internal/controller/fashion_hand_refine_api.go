@@ -695,6 +695,7 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 	providerID string,
 	audienceHint string,
 	shareID string,
+	allowHostAPIKeys bool,
 	allowLoopback bool,
 	taskID string,
 	replaceSource bool,
@@ -710,13 +711,14 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 		return nil, 0, errors.New("请选择有效的手部精修 API 服务商（OpenAI 或 字节火山方舟 Seedream）")
 	}
 
-	prof := c.vaultAIProviderProfileForScope(shareID, pid)
-	if !allowLoopback {
+	resolved := c.resolveAIProviderForScope(shareID, pid, allowHostAPIKeys)
+	prof := resolved.Profile
+	if !allowLoopback && !resolved.UsingHostKey {
 		if _, urlErr := aiprovider.ValidateColabOneProviderBaseURLWithOptions(prof.BaseURL, false); urlErr != nil {
 			return nil, 0, urlErr
 		}
 	}
-	if prof.APIKey == "" && (!allowLoopback || !live.IsColabOneLoopbackURL(prof.BaseURL)) {
+	if prof.APIKey == "" && ((!allowLoopback && !resolved.UsingHostKey) || !live.IsColabOneLoopbackURL(prof.BaseURL)) {
 		return nil, 0, fmt.Errorf("请先在本机配置 %s 官方 API Key 后再执行手部精修", fashionTryonProviderLabel(pid))
 	}
 
@@ -850,6 +852,9 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 				MaskFilename: fmt.Sprintf("hand_mask_%d.png", idx+1),
 			})
 			if apiErr != nil {
+				if resolved.UsingHostKey {
+					return nil, 0, sanitizeShareHostProviderError(apiErr, prof)
+				}
 				return nil, 0, apiErr
 			}
 			if len(imgs) == 0 || len(imgs[0].Data) == 0 {
@@ -890,6 +895,9 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 			},
 		})
 		if apiErr != nil {
+			if resolved.UsingHostKey {
+				return nil, 0, sanitizeShareHostProviderError(apiErr, prof)
+			}
 			return nil, 0, apiErr
 		}
 		if len(imgs) == 0 || len(imgs[0].Data) == 0 {
@@ -1068,6 +1076,7 @@ func (c *ColabOneController) handleFashionOutputRefineHands(ctx context.Context,
 		providerID,
 		audience,
 		shareID,
+		false,
 		allowLoopback,
 		task.ID,
 		false,
@@ -1264,9 +1273,35 @@ func (c *ColabOneController) runAPIHandRefineRelayWorker() {
 			continue
 		}
 		providerLabel := fashionTryonProviderLabel(item.ProviderID)
-		prof := c.vaultAIProviderProfileForScope("", item.ProviderID)
-		if prof.APIKey == "" && !live.IsColabOneLoopbackURL(prof.BaseURL) {
-			c.log(fmt.Sprintf("跳过本机 %s 自动接力手部精修（%s）：尚未在本机配置该服务商官方 API Key", providerLabel, item.OutputID[:8]), "AI 换装", "warning")
+		relayShareID := ""
+		relayShareLabel := ""
+		relayAllowHostKeys := false
+		relayAllowLoopback := true
+		srcTID := ""
+		if srcRec, _ := c.findOutputRecordAndAuditMeta(item.OutputID); srcRec != nil {
+			srcTID = asTrimmedString(srcRec["task_id"])
+		}
+		if sid, sLabel, isExt := c.lookupShareOriginForNotification(srcTID, []string{item.OutputID}); isExt {
+			if sid == "" {
+				c.log(fmt.Sprintf("跳过外部分享的 %s 自动接力手部精修（%s）：无法确认所属分享权限", providerLabel, item.OutputID[:8]), "AI 换装", "warning")
+				cancel()
+				continue
+			}
+			allowExt, allowHost, ok := c.lookupShareExternalAPIPolicy(sid)
+			if !ok || !allowExt {
+				c.log(fmt.Sprintf("跳过分享 %s 的 %s 自动接力手部精修（%s）：该分享未开放外部 API 权限", sid, providerLabel, item.OutputID[:8]), "AI 换装", "warning")
+				cancel()
+				continue
+			}
+			relayShareID = sid
+			relayShareLabel = sLabel
+			relayAllowHostKeys = allowHost
+			relayAllowLoopback = false
+		}
+		resolved := c.resolveAIProviderForScope(relayShareID, item.ProviderID, relayAllowHostKeys)
+		prof := resolved.Profile
+		if prof.APIKey == "" && ((!relayAllowLoopback && !resolved.UsingHostKey) || !live.IsColabOneLoopbackURL(prof.BaseURL)) {
+			c.log(fmt.Sprintf("跳过本机 %s 自动接力手部精修（%s）：尚未配置可用官方 API Key", providerLabel, item.OutputID[:8]), "AI 换装", "warning")
 			cancel()
 			continue
 		}
@@ -1276,11 +1311,8 @@ func (c *ColabOneController) runAPIHandRefineRelayWorker() {
 			"自动接力手部精修 · "+providerLabel,
 			fmt.Sprintf("正在为远端成片 %s 执行本机 %s 手部精修", item.OutputID[:8], providerLabel),
 		)
-		if srcRec, _ := c.findOutputRecordAndAuditMeta(item.OutputID); srcRec != nil {
-			srcTID := asTrimmedString(srcRec["task_id"])
-			if sid, sLabel, isExt := c.lookupShareOriginForNotification(srcTID, []string{item.OutputID}); isExt {
-				c.recordShareTaskOrigin(task.ID, sid, sLabel)
-			}
+		if relayShareID != "" {
+			c.recordShareTaskOrigin(task.ID, relayShareID, relayShareLabel)
 		}
 		combinedCtx, stopCombine := context.WithCancel(runCtx)
 		stopWatch := context.AfterFunc(taskCtx, stopCombine)
@@ -1290,8 +1322,9 @@ func (c *ColabOneController) runAPIHandRefineRelayWorker() {
 			item.OutputID,
 			item.ProviderID,
 			item.Audience,
-			"",
-			true,
+			relayShareID,
+			relayAllowHostKeys,
+			relayAllowLoopback,
 			task.ID,
 			true,
 			func(progress float64, msg string) {

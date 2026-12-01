@@ -15670,4 +15670,28 @@ export const EXACT_MESSAGES: Record<string, ColabOneLocaleTable> = {
     "共有ゲストモードでは手部補正を利用できません",
     "공유 게스트 모드에서는 손 보정 기능을 사용할 수 없습니다",
   ),
+  "管理员已关闭分享工作流使用管理员 API 密钥的权限": row(
+    "管理员已关闭分享工作流使用管理员 API 密钥的权限",
+    "The administrator has disabled shared workflow access to host API keys",
+    "管理員已關閉分享工作流程使用管理員 API 金鑰的權限",
+    "管理員已關閉分享工作流使用管理員 API 密鑰的權限",
+    "管理者が共有ワークフローによる管理者 API キーの利用を無効にしました",
+    "관리자가 공유 워크플로의 관리자 API 키 사용 권한을 비활성화했습니다",
+  ),
+  "已允许分享工作流使用管理员 API 密钥": row(
+    "已允许分享工作流使用管理员 API 密钥",
+    "Allowed shared workflows to use host API keys",
+    "已允許分享工作流程使用管理員 API 金鑰",
+    "已允許分享工作流使用管理員 API 密鑰",
+    "共有ワークフローへの管理者 API キー利用を許可しました",
+    "공유 워크플로의 관리자 API 키 사용을 허용했습니다",
+  ),
+  "已拒绝分享工作流使用管理员 API 密钥": row(
+    "已拒绝分享工作流使用管理员 API 密钥",
+    "Blocked shared workflows from using host API keys",
+    "已拒絕分享工作流程使用管理員 API 金鑰",
+    "已拒絕分享工作流使用管理員 API 密鑰",
+    "共有ワークフローへの管理者 API キー利用を拒否しました",
+    "공유 워크플로의 관리자 API 키 사용을 차단했습니다",
+  ),
 };

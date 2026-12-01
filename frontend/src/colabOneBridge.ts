@@ -410,6 +410,7 @@ export interface ColabOneWorkflowShareCreateRequest {
   cu_limit?: number;
   allowed_gpus?: string[];
   allow_external_api?: boolean;
+  allow_host_api_keys?: boolean;
   allow_download_output?: boolean;
   allow_delete_output?: boolean;
   allow_drive_export?: boolean;
@@ -439,8 +440,13 @@ export interface ColabOneWorkflowShareDetail {
 export interface ColabOneWorkflowShareGuestConfig {
   openai_configured: boolean;
   openai_masked_key?: string;
+  openai_using_host_key?: boolean;
   volcengine_configured: boolean;
   volcengine_masked_key?: string;
+  volcengine_using_host_key?: boolean;
+  host_global_allowed?: boolean;
+  host_openai_configured?: boolean;
+  host_volcengine_configured?: boolean;
   fashion_model_count: number;
 }
 
@@ -506,6 +512,7 @@ export interface ColabOneWorkflowShareSummary {
   idle_minutes: number;
   release_mode: string;
   allow_external_api: boolean;
+  allow_host_api_keys: boolean;
   allow_download_output: boolean;
   allow_delete_output: boolean;
   allow_drive_export: boolean;
@@ -527,6 +534,7 @@ export interface ColabOneWorkflowShareUpdateRequest {
   cu_limit?: number;
   allowed_gpus?: string[];
   allow_external_api?: boolean;
+  allow_host_api_keys?: boolean;
   allow_download_output?: boolean;
   allow_delete_output?: boolean;
   allow_drive_export?: boolean;

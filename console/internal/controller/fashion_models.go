@@ -1483,8 +1483,10 @@ func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context,
 		if engine == "api_openai" {
 			pid = aiprovider.ColabOneProviderOpenAI
 		}
-		prof := c.vaultAIProviderProfileForScope(shareID, pid)
-		if !allowLoopback {
+		allowHostKeys := parseColabOneAllowHostAPIKeys(shareID, payload)
+		resolved := c.resolveAIProviderForScope(shareID, pid, allowHostKeys)
+		prof := resolved.Profile
+		if !allowLoopback && !resolved.UsingHostKey {
 			if _, urlErr := aiprovider.ValidateColabOneProviderBaseURLWithOptions(prof.BaseURL, false); urlErr != nil {
 				return nil, urlErr
 			}
@@ -1527,6 +1529,9 @@ func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context,
 				c.finishLocalTask(task.ID, "cancelled", "正面定妆照生成已取消", "")
 				finished = true
 				return nil, errors.New("正面定妆照生成已取消")
+			}
+			if resolved.UsingHostKey {
+				err = sanitizeShareHostProviderError(err, prof)
 			}
 			c.finishLocalTask(task.ID, "failed", "正面定妆照生成失败", err.Error())
 			finished = true
@@ -1686,8 +1691,10 @@ func (c *ColabOneController) handleFashionModelGenerateViews(ctx context.Context
 		if engine == "api_openai" {
 			pid = aiprovider.ColabOneProviderOpenAI
 		}
-		prof := c.vaultAIProviderProfileForScope(shareID, pid)
-		if !allowLoopback {
+		allowHostKeys := parseColabOneAllowHostAPIKeys(shareID, payload)
+		resolved := c.resolveAIProviderForScope(shareID, pid, allowHostKeys)
+		prof := resolved.Profile
+		if !allowLoopback && !resolved.UsingHostKey {
 			if _, urlErr := aiprovider.ValidateColabOneProviderBaseURLWithOptions(prof.BaseURL, false); urlErr != nil {
 				return nil, urlErr
 			}
@@ -1724,6 +1731,12 @@ func (c *ColabOneController) handleFashionModelGenerateViews(ctx context.Context
 				finished = true
 				return nil, errors.New("多视角生成已取消")
 			}
+			if resolved.UsingHostKey && !c.isShareHostAPIKeyStillAuthorized(shareID) {
+				const deniedMsg = "管理员已关闭分享工作流使用管理员 API 密钥的权限"
+				c.finishLocalTask(task.ID, "failed", "多视角生成已中止", deniedMsg)
+				finished = true
+				return nil, errors.New(deniedMsg)
+			}
 			roleLabel := fashionViewRoleLabelZh(role)
 			stepProgress := 0.1 + 0.85*(float64(idx)/float64(len(roles)))
 			stepMsg := fmt.Sprintf("正在调用 %s 锚定生成第 %d/%d 视角：%s...", modelName, idx+1, len(roles), roleLabel)
@@ -1754,6 +1767,9 @@ func (c *ColabOneController) handleFashionModelGenerateViews(ctx context.Context
 					c.finishLocalTask(task.ID, "cancelled", "多视角生成已取消", "")
 					finished = true
 					return nil, errors.New("多视角生成已取消")
+				}
+				if resolved.UsingHostKey {
+					err = sanitizeShareHostProviderError(err, prof)
 				}
 				c.finishLocalTask(task.ID, "failed", fmt.Sprintf("生成「%s」视角失败", roleLabel), err.Error())
 				finished = true

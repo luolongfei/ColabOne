@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -18,7 +19,27 @@ const (
 	colabOneVaultShareAIProvidersKeyPrefix = "share_ai_providers:"
 )
 
-var reColabOneShareScopeID = regexp.MustCompile(`^[0-9a-hjkmnp-tv-z]{12}$`)
+var (
+	reColabOneShareScopeID     = regexp.MustCompile(`^[0-9a-hjkmnp-tv-z]{12}$`)
+	reColabOneSecretBearerFrag = regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._\-*+/=]{4,}`)
+	reColabOneSecretKeyFrag    = regexp.MustCompile(`\bsk-[A-Za-z0-9._\-*]{4,}`)
+)
+
+type colabOneResolvedAIProvider struct {
+	Profile          aiprovider.ColabOneAIProviderProfile
+	UsingHostKey     bool
+	HostKeyAvailable bool
+}
+
+func (c *ColabOneController) allowShareHostAIKeys() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return asBool(c.settings["allow_share_host_ai_keys"])
+}
+
+func parseColabOneAllowHostAPIKeys(shareID string, payload map[string]any) bool {
+	return shareID != "" && payload != nil && asBool(payload["_allow_host_api_keys"])
+}
 
 func parseColabOneShareScopeID(payload map[string]any) (string, error) {
 	if payload == nil {
@@ -117,6 +138,149 @@ func (c *ColabOneController) vaultAIProviderProfileForScope(shareID, providerID 
 	return aiprovider.DefaultColabOneAIProviderProfile(pid)
 }
 
+func (c *ColabOneController) resolveAIProviderForScopeLocked(
+	shareID, providerID string,
+	allowHostFallback bool,
+	hostGlobalAllowed bool,
+) colabOneResolvedAIProvider {
+	pid := strings.ToLower(strings.TrimSpace(providerID))
+	if shareID == "" {
+		all := c.vaultAIProvidersMapForScopeLocked("")
+		if prof, ok := all[pid]; ok {
+			return colabOneResolvedAIProvider{Profile: prof}
+		}
+		return colabOneResolvedAIProvider{Profile: aiprovider.DefaultColabOneAIProviderProfile(pid)}
+	}
+	shareAll := c.vaultAIProvidersMapForScopeLocked(shareID)
+	shareProf, ok := shareAll[pid]
+	if !ok {
+		shareProf = aiprovider.DefaultColabOneAIProviderProfile(pid)
+	}
+	hostAllowed := allowHostFallback && hostGlobalAllowed
+	var hostProf aiprovider.ColabOneAIProviderProfile
+	hostReady := false
+	if hostAllowed {
+		hostAll := c.vaultAIProvidersMapForScopeLocked("")
+		if hp, exists := hostAll[pid]; exists {
+			hostProf = hp
+			hostReady = hp.Summarize().Configured
+		}
+	}
+	// Guest's own personal API key always takes priority over host-shared keys.
+	if strings.TrimSpace(shareProf.APIKey) != "" {
+		return colabOneResolvedAIProvider{
+			Profile:          shareProf,
+			UsingHostKey:     false,
+			HostKeyAvailable: hostReady,
+		}
+	}
+	if hostReady {
+		return colabOneResolvedAIProvider{
+			Profile:          hostProf,
+			UsingHostKey:     true,
+			HostKeyAvailable: true,
+		}
+	}
+	return colabOneResolvedAIProvider{
+		Profile:          shareProf,
+		UsingHostKey:     false,
+		HostKeyAvailable: false,
+	}
+}
+
+func (c *ColabOneController) resolveAIProviderForScope(
+	shareID, providerID string,
+	allowHostFallback bool,
+) colabOneResolvedAIProvider {
+	hostGlobalAllowed := false
+	if shareID != "" && allowHostFallback {
+		hostGlobalAllowed = c.allowShareHostAIKeys()
+	}
+	c.vaultConfigMu.Lock()
+	defer c.vaultConfigMu.Unlock()
+	return c.resolveAIProviderForScopeLocked(shareID, providerID, allowHostFallback, hostGlobalAllowed)
+}
+
+func (c *ColabOneController) isShareHostAPIKeyStillAuthorized(shareID string) bool {
+	if shareID == "" {
+		return true
+	}
+	if !c.allowShareHostAIKeys() {
+		return false
+	}
+	if c.hasShareExternalAPIPolicyHook() {
+		allowExt, allowHost, ok := c.lookupShareExternalAPIPolicy(shareID)
+		if !ok || !allowExt || !allowHost {
+			return false
+		}
+	}
+	return true
+}
+
+func replaceFoldAll(s, old, repl string) string {
+	if old == "" || s == "" {
+		return s
+	}
+	re, err := regexp.Compile("(?i)" + regexp.QuoteMeta(old))
+	if err != nil {
+		return strings.ReplaceAll(s, old, repl)
+	}
+	return re.ReplaceAllLiteralString(s, repl)
+}
+
+func sanitizeShareHostProviderError(err error, prof aiprovider.ColabOneAIProviderProfile) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "HTTP 401") || strings.Contains(msg, "HTTP 403") ||
+		strings.Contains(msg, "API Key 无效") || strings.Contains(msg, "无访问权限") {
+		return fmt.Errorf("管理员共享的 %s API 密钥当前无效或无访问权限，请联系管理员检查配置", fashionTryonProviderLabel(prof.ProviderID))
+	}
+	def := aiprovider.DefaultColabOneAIProviderProfile(prof.ProviderID)
+	customBase := strings.TrimSpace(prof.BaseURL)
+	isCustomBase := customBase != "" && !strings.EqualFold(strings.TrimRight(customBase, "/"), strings.TrimRight(def.BaseURL, "/"))
+	if isCustomBase {
+		lowerMsg := strings.ToLower(msg)
+		if strings.Contains(lowerMsg, "dial tcp") ||
+			strings.Contains(lowerMsg, "lookup ") ||
+			strings.Contains(lowerMsg, "no such host") ||
+			strings.Contains(lowerMsg, "connection refused") ||
+			strings.Contains(lowerMsg, "x509:") ||
+			strings.Contains(lowerMsg, "tls:") {
+			return fmt.Errorf("连接管理员共享的 %s API 服务失败，请联系管理员检查网络与服务商配置", fashionTryonProviderLabel(prof.ProviderID))
+		}
+	}
+	secret := strings.TrimSpace(prof.APIKey)
+	if len(secret) >= 4 {
+		msg = strings.ReplaceAll(msg, secret, "[redacted]")
+		if masked := strings.TrimSpace(live.MaskColabOneSecret(secret)); masked != "" {
+			msg = strings.ReplaceAll(msg, masked, "[redacted]")
+		}
+		if len(secret) >= 12 {
+			msg = strings.ReplaceAll(msg, secret[:6], "[redacted]")
+			msg = strings.ReplaceAll(msg, secret[len(secret)-6:], "[redacted]")
+		} else if len(secret) >= 8 {
+			msg = strings.ReplaceAll(msg, secret[:4], "[redacted]")
+			msg = strings.ReplaceAll(msg, secret[len(secret)-4:], "[redacted]")
+		}
+	}
+	msg = reColabOneSecretBearerFrag.ReplaceAllString(msg, "Bearer [redacted]")
+	msg = reColabOneSecretKeyFrag.ReplaceAllString(msg, "[redacted]")
+	if isCustomBase {
+		msg = replaceFoldAll(msg, customBase, def.BaseURL)
+		if parsed, pErr := url.Parse(customBase); pErr == nil {
+			if parsed.Host != "" {
+				msg = replaceFoldAll(msg, parsed.Host, "[host-provider]")
+			}
+			if hn := parsed.Hostname(); hn != "" && !strings.EqualFold(hn, parsed.Host) {
+				msg = replaceFoldAll(msg, hn, "[host-provider]")
+			}
+		}
+	}
+	return errors.New(msg)
+}
+
 func summarizeAIProviderProfile(prof aiprovider.ColabOneAIProviderProfile) map[string]any {
 	s := prof.Summarize()
 	return map[string]any{
@@ -132,6 +296,31 @@ func summarizeAIProviderProfile(prof aiprovider.ColabOneAIProviderProfile) map[s
 	}
 }
 
+func summarizeAIProviderForShare(res colabOneResolvedAIProvider) map[string]any {
+	if !res.UsingHostKey {
+		out := summarizeAIProviderProfile(res.Profile)
+		out["using_host_key"] = false
+		out["host_key_available"] = res.HostKeyAvailable
+		return out
+	}
+	// Strictly redact admin credentials and custom base_url when exposing host-shared readiness to guests.
+	s := res.Profile.Summarize()
+	def := aiprovider.DefaultColabOneAIProviderProfile(s.ProviderID)
+	return map[string]any{
+		"provider_id":        s.ProviderID,
+		"configured":         s.Configured,
+		"prompt_ready":       s.PromptReady,
+		"image_ready":        s.ImageReady,
+		"base_url":           def.BaseURL,
+		"text_model":         s.TextModel,
+		"image_model":        s.ImageModel,
+		"has_api_key":        false,
+		"masked_api_key":     "",
+		"using_host_key":     true,
+		"host_key_available": true,
+	}
+}
+
 func (c *ColabOneController) aiProvidersSummaryLocked() map[string]any {
 	return c.aiProvidersSummaryForScopeLocked("")
 }
@@ -142,6 +331,30 @@ func (c *ColabOneController) aiProvidersSummaryForScopeLocked(shareID string) ma
 		aiprovider.ColabOneProviderOpenAI:     summarizeAIProviderProfile(all[aiprovider.ColabOneProviderOpenAI]),
 		aiprovider.ColabOneProviderVolcengine: summarizeAIProviderProfile(all[aiprovider.ColabOneProviderVolcengine]),
 	}
+}
+
+func (c *ColabOneController) aiProvidersSummaryForShareLocked(shareID string, allowHostFallback, hostGlobalAllowed bool) map[string]any {
+	if shareID == "" {
+		return c.aiProvidersSummaryForScopeLocked("")
+	}
+	return map[string]any{
+		aiprovider.ColabOneProviderOpenAI: summarizeAIProviderForShare(
+			c.resolveAIProviderForScopeLocked(shareID, aiprovider.ColabOneProviderOpenAI, allowHostFallback, hostGlobalAllowed),
+		),
+		aiprovider.ColabOneProviderVolcengine: summarizeAIProviderForShare(
+			c.resolveAIProviderForScopeLocked(shareID, aiprovider.ColabOneProviderVolcengine, allowHostFallback, hostGlobalAllowed),
+		),
+	}
+}
+
+func (c *ColabOneController) aiProvidersSummaryForShare(shareID string, allowHostFallback bool) map[string]any {
+	hostGlobalAllowed := false
+	if shareID != "" && allowHostFallback {
+		hostGlobalAllowed = c.allowShareHostAIKeys()
+	}
+	c.vaultConfigMu.Lock()
+	defer c.vaultConfigMu.Unlock()
+	return c.aiProvidersSummaryForShareLocked(shareID, allowHostFallback, hostGlobalAllowed)
 }
 
 func (c *ColabOneController) aiProvidersSummary() map[string]any {
@@ -185,9 +398,17 @@ func (c *ColabOneController) handleAIProvidersGet(payload map[string]any) (any, 
 	if err != nil {
 		return nil, err
 	}
+	if shareID == "" {
+		return map[string]any{
+			"ok":                       true,
+			"providers":                c.aiProvidersSummaryForScope(""),
+			"allow_share_host_ai_keys": c.allowShareHostAIKeys(),
+		}, nil
+	}
+	allowHost := parseColabOneAllowHostAPIKeys(shareID, payload)
 	return map[string]any{
 		"ok":        true,
-		"providers": c.aiProvidersSummaryForScope(shareID),
+		"providers": c.aiProvidersSummaryForShare(shareID, allowHost),
 	}, nil
 }
 
@@ -198,6 +419,11 @@ func (c *ColabOneController) handleAIProvidersSave(payload map[string]any) (any,
 	shareID, err := parseColabOneShareScopeID(payload)
 	if err != nil {
 		return nil, err
+	}
+	allowHost := parseColabOneAllowHostAPIKeys(shareID, payload)
+	hostGlobalAllowed := false
+	if allowHost {
+		hostGlobalAllowed = c.allowShareHostAIKeys()
 	}
 	allowLoopback := !asBool(payload["_forbid_loopback"])
 	incoming := parseAIProviderProfilePayload(payload)
@@ -213,7 +439,7 @@ func (c *ColabOneController) handleAIProvidersSave(payload map[string]any) (any,
 	if incoming.BaseURL == "" {
 		incoming.BaseURL = prev.BaseURL
 	}
-	// Preserve existing vaulted API key if left empty and targeting the same origin.
+	// Preserve existing vaulted API key ONLY from the same scope (never copy host key into a share).
 	if incoming.APIKey == "" && prev.APIKey != "" && sameExternalLLMOrigin(incoming.BaseURL, prev.BaseURL) {
 		incoming.APIKey = prev.APIKey
 	}
@@ -245,12 +471,15 @@ func (c *ColabOneController) handleAIProvidersSave(payload map[string]any) (any,
 	}
 	if shareID != "" {
 		c.log(fmt.Sprintf("已为工作流分享 %s 加密保存独立外部 AI 服务商配置（%s）", shareID, validated.ProviderID), "AI 服务商", "info")
-	} else {
-		c.log(fmt.Sprintf("已加密保存外部 AI 服务商配置（%s）", validated.ProviderID), "AI 服务商", "info")
+		return map[string]any{
+			"ok":        true,
+			"providers": c.aiProvidersSummaryForShareLocked(shareID, allowHost, hostGlobalAllowed),
+		}, nil
 	}
+	c.log(fmt.Sprintf("已加密保存外部 AI 服务商配置（%s）", validated.ProviderID), "AI 服务商", "info")
 	return map[string]any{
 		"ok":        true,
-		"providers": c.aiProvidersSummaryForScopeLocked(shareID),
+		"providers": c.aiProvidersSummaryForScopeLocked(""),
 	}, nil
 }
 
@@ -261,6 +490,11 @@ func (c *ColabOneController) handleAIProvidersClear(payload map[string]any) (any
 	shareID, err := parseColabOneShareScopeID(payload)
 	if err != nil {
 		return nil, err
+	}
+	allowHost := parseColabOneAllowHostAPIKeys(shareID, payload)
+	hostGlobalAllowed := false
+	if allowHost {
+		hostGlobalAllowed = c.allowShareHostAIKeys()
 	}
 	vaultKey := aiProvidersVaultKeyForScope(shareID)
 	pid := strings.ToLower(strings.TrimSpace(asString(payload["provider_id"])))
@@ -273,10 +507,10 @@ func (c *ColabOneController) handleAIProvidersClear(payload map[string]any) (any
 		}
 		if shareID != "" {
 			c.log(fmt.Sprintf("已清除工作流分享 %s 的全部外部 AI 服务商凭证", shareID), "AI 服务商", "info")
-		} else {
-			c.log("已清除全部外部 AI 服务商凭证", "AI 服务商", "info")
+			return map[string]any{"ok": true, "providers": c.aiProvidersSummaryForShareLocked(shareID, allowHost, hostGlobalAllowed)}, nil
 		}
-		return map[string]any{"ok": true, "providers": c.aiProvidersSummaryForScopeLocked(shareID)}, nil
+		c.log("已清除全部外部 AI 服务商凭证", "AI 服务商", "info")
+		return map[string]any{"ok": true, "providers": c.aiProvidersSummaryForScopeLocked("")}, nil
 	}
 	if pid != aiprovider.ColabOneProviderOpenAI && pid != aiprovider.ColabOneProviderVolcengine {
 		return nil, errors.New("不支持的服务商类型")
@@ -306,12 +540,15 @@ func (c *ColabOneController) handleAIProvidersClear(payload map[string]any) (any
 	}
 	if shareID != "" {
 		c.log(fmt.Sprintf("已清除工作流分享 %s 的外部 AI 服务商配置（%s）", shareID, pid), "AI 服务商", "info")
-	} else {
-		c.log(fmt.Sprintf("已清除外部 AI 服务商配置（%s）", pid), "AI 服务商", "info")
+		return map[string]any{
+			"ok":        true,
+			"providers": c.aiProvidersSummaryForShareLocked(shareID, allowHost, hostGlobalAllowed),
+		}, nil
 	}
+	c.log(fmt.Sprintf("已清除外部 AI 服务商配置（%s）", pid), "AI 服务商", "info")
 	return map[string]any{
 		"ok":        true,
-		"providers": c.aiProvidersSummaryForScopeLocked(shareID),
+		"providers": c.aiProvidersSummaryForScopeLocked(""),
 	}, nil
 }
 
@@ -320,12 +557,29 @@ func (c *ColabOneController) handleAIProvidersTest(ctx context.Context, payload 
 	if err != nil {
 		return nil, err
 	}
+	allowHost := parseColabOneAllowHostAPIKeys(shareID, payload)
 	allowLoopback := !asBool(payload["_forbid_loopback"])
 	incoming := parseAIProviderProfilePayload(payload)
 	if incoming.ProviderID != aiprovider.ColabOneProviderOpenAI && incoming.ProviderID != aiprovider.ColabOneProviderVolcengine {
 		return nil, errors.New("不支持的服务商类型")
 	}
 	saved := c.vaultAIProviderProfileForScope(shareID, incoming.ProviderID)
+	if shareID != "" && incoming.APIKey == "" && strings.TrimSpace(saved.APIKey) == "" {
+		resolved := c.resolveAIProviderForScope(shareID, incoming.ProviderID, allowHost)
+		if resolved.UsingHostKey {
+			// Security: test the admin's exact stored profile verbatim so a guest cannot
+			// redirect the admin's API key to an attacker-controlled base_url.
+			validatedHost, vErr := aiprovider.ValidateColabOneProviderProfileWithOptions(resolved.Profile, true)
+			if vErr != nil {
+				return nil, sanitizeShareHostProviderError(vErr, resolved.Profile)
+			}
+			res, tErr := c.aiProviderClient().TestConnection(ctx, validatedHost)
+			if tErr != nil {
+				return nil, sanitizeShareHostProviderError(tErr, resolved.Profile)
+			}
+			return res, nil
+		}
+	}
 	if incoming.BaseURL == "" {
 		incoming.BaseURL = saved.BaseURL
 	}
@@ -350,6 +604,7 @@ func (c *ColabOneController) handleAIPromptsGenerate(ctx context.Context, payloa
 	if err != nil {
 		return nil, err
 	}
+	allowHost := parseColabOneAllowHostAPIKeys(shareID, payload)
 	allowLoopback := !asBool(payload["_forbid_loopback"])
 	providerID := strings.ToLower(strings.TrimSpace(asString(payload["provider_id"])))
 	if providerID == "" {
@@ -358,13 +613,14 @@ func (c *ColabOneController) handleAIPromptsGenerate(ctx context.Context, payloa
 	if providerID != aiprovider.ColabOneProviderOpenAI && providerID != aiprovider.ColabOneProviderVolcengine {
 		return nil, errors.New("提示词生成目前支持 OpenAI 兼容 API")
 	}
-	prof := c.vaultAIProviderProfileForScope(shareID, providerID)
-	if !allowLoopback {
+	resolved := c.resolveAIProviderForScope(shareID, providerID, allowHost)
+	prof := resolved.Profile
+	if !allowLoopback && !resolved.UsingHostKey {
 		if _, urlErr := aiprovider.ValidateColabOneProviderBaseURLWithOptions(prof.BaseURL, false); urlErr != nil {
 			return nil, urlErr
 		}
 	}
-	if prof.APIKey == "" && (!allowLoopback || !live.IsColabOneLoopbackURL(prof.BaseURL)) {
+	if prof.APIKey == "" && ((!allowLoopback && !resolved.UsingHostKey) || !live.IsColabOneLoopbackURL(prof.BaseURL)) {
 		return nil, errors.New("请先在「外部 AI 服务商配置」中填写 OpenAI API Key 后再使用 AI 动态提示词生成")
 	}
 
@@ -391,6 +647,9 @@ func (c *ColabOneController) handleAIPromptsGenerate(ctx context.Context, payloa
 	}
 	res, err := c.aiProviderClient().GeneratePrompts(ctx, prof, req)
 	if err != nil {
+		if resolved.UsingHostKey {
+			return nil, sanitizeShareHostProviderError(err, prof)
+		}
 		return nil, err
 	}
 	return map[string]any{
