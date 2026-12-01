@@ -2386,6 +2386,187 @@ export function buildColabOneStudioWorkflowEntries(
   return entries;
 }
 
+export type ColabOneWorkflowSpecBadgeKind =
+  | "vram"
+  | "disk"
+  | "engines"
+  | "nodes"
+  | "fields"
+  | "engine";
+
+export interface ColabOneWorkflowSpecBadge {
+  key: string;
+  kind: ColabOneWorkflowSpecBadgeKind;
+  label?: string;
+  value: string;
+  tooltip?: string;
+  isVramShort?: boolean;
+}
+
+export function formatColabOneComfyByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return formatOutputSize(0);
+  }
+  if (bytes >= 1024 ** 3) {
+    return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  }
+  return formatOutputSize(bytes);
+}
+
+export function buildColabOneWorkflowCardSpecBadges(
+  wf: WorkflowTemplate,
+  locale?: ColabOneLocale,
+): ColabOneWorkflowSpecBadge[] {
+  const badges: ColabOneWorkflowSpecBadge[] = [];
+  if (
+    wf.source === "builtin" ||
+    wf.min_vram_mib > 0 ||
+    (wf.min_disk_mib || 0) > 0 ||
+    wf.models?.length
+  ) {
+    if (wf.min_vram_mib > 0) {
+      const value = `${Math.max(1, Math.round(wf.min_vram_mib / 1024))} GB+`;
+      badges.push({
+        key: "vram",
+        kind: "vram",
+        label: t("comfy.specVramShort", undefined, locale),
+        value,
+        tooltip: t("comfy.specVramTooltip", { vram: value }, locale),
+      });
+    }
+    const totalBytes = workflowModelsTotalBytes(wf);
+    if (totalBytes > 0) {
+      const value = formatColabOneComfyByteSize(totalBytes);
+      badges.push({
+        key: "disk",
+        kind: "disk",
+        label: t("comfy.specDiskShort", undefined, locale),
+        value,
+        tooltip: t("comfy.specModelsSizeTooltip", { size: value }, locale),
+      });
+    } else if ((wf.min_disk_mib || 0) > 0) {
+      const value = `~${Math.max(1, Math.round((wf.min_disk_mib || 0) / 1024))} GB`;
+      badges.push({
+        key: "disk",
+        kind: "disk",
+        label: t("comfy.specDiskShort", undefined, locale),
+        value,
+        tooltip: t("comfy.specDiskTooltip", { disk: value }, locale),
+      });
+    }
+  }
+  if (badges.length === 0) {
+    badges.push({
+      key: "nodes",
+      kind: "nodes",
+      value: t("comfy.nodeCount", { count: wf.node_count }, locale),
+      tooltip: t("comfy.specNodesTooltip", { count: wf.node_count }, locale),
+    });
+    badges.push({
+      key: "fields",
+      kind: "fields",
+      value: t("comfy.fieldCount", { count: wf.fields.length }, locale),
+      tooltip: t(
+        "comfy.specFieldsTooltip",
+        { count: wf.fields.length },
+        locale,
+      ),
+    });
+  }
+  return badges;
+}
+
+export function buildColabOneStudioEntrySpecBadges(
+  entry: ColabOneStudioWorkflowEntry,
+  locale?: ColabOneLocale,
+): ColabOneWorkflowSpecBadge[] {
+  if (!entry.isGroup) {
+    return buildColabOneWorkflowCardSpecBadges(entry.primary, locale);
+  }
+  const badges: ColabOneWorkflowSpecBadge[] = [];
+  const vramGbs = entry.workflows
+    .map((w) =>
+      w.min_vram_mib > 0 ? Math.max(1, Math.round(w.min_vram_mib / 1024)) : 0,
+    )
+    .filter((gb) => gb > 0);
+  if (vramGbs.length > 0) {
+    const minGb = Math.min(...vramGbs);
+    const maxGb = Math.max(...vramGbs);
+    const value = minGb === maxGb ? `${minGb} GB+` : `${minGb}–${maxGb} GB+`;
+    badges.push({
+      key: "vram",
+      kind: "vram",
+      label: t("comfy.specVramShort", undefined, locale),
+      value,
+      tooltip: t("comfy.specVramTooltip", { vram: value }, locale),
+    });
+  }
+  const count = entry.workflows.length;
+  badges.push({
+    key: "engines",
+    kind: "engines",
+    value: t("comfy.digitalHumanEngineCountSpec", { count }, locale),
+    tooltip: t("comfy.specEnginesTooltip", { count }, locale),
+  });
+  return badges;
+}
+
+export function buildColabOneDigitalHumanEngineSpecBadges(
+  engineWf: WorkflowTemplate,
+  options?: { isVramShort?: boolean; locale?: ColabOneLocale },
+): ColabOneWorkflowSpecBadge[] {
+  const locale = options?.locale;
+  const badges: ColabOneWorkflowSpecBadge[] = [];
+  const backend = engineWf.pipeline?.video_backend;
+  if (
+    backend === "infinitetalk" ||
+    engineWf.id === "digital-human-infinitetalk"
+  ) {
+    badges.push({ key: "engine", kind: "engine", value: "InfiniteTalk" });
+  } else if (backend === "longcat_avatar_native") {
+    badges.push({ key: "engine", kind: "engine", value: "LongCat 1.6" });
+  } else if (
+    backend === "longcat_avatar" ||
+    engineWf.id === "digital-human-longcat"
+  ) {
+    badges.push({ key: "engine", kind: "engine", value: "LongCat-Avatar" });
+  } else if (backend && backend !== "custom") {
+    badges.push({ key: "engine", kind: "engine", value: backend });
+  }
+  if (engineWf.min_vram_mib > 0) {
+    const value = `${Math.max(1, Math.round(engineWf.min_vram_mib / 1024))} GB+`;
+    badges.push({
+      key: "vram",
+      kind: "vram",
+      label: t("comfy.specVramShort", undefined, locale),
+      value,
+      tooltip: t("comfy.specVramTooltip", { vram: value }, locale),
+      isVramShort: Boolean(options?.isVramShort),
+    });
+  }
+  const totalBytes = workflowModelsTotalBytes(engineWf);
+  if (totalBytes > 0) {
+    const value = formatColabOneComfyByteSize(totalBytes);
+    badges.push({
+      key: "disk",
+      kind: "disk",
+      label: t("comfy.specDiskShort", undefined, locale),
+      value,
+      tooltip: t("comfy.specModelsSizeTooltip", { size: value }, locale),
+    });
+  } else if ((engineWf.min_disk_mib || 0) > 0) {
+    const value = `~${Math.max(1, Math.round((engineWf.min_disk_mib || 0) / 1024))} GB`;
+    badges.push({
+      key: "disk",
+      kind: "disk",
+      label: t("comfy.specDiskShort", undefined, locale),
+      value,
+      tooltip: t("comfy.specDiskTooltip", { disk: value }, locale),
+    });
+  }
+  return badges;
+}
+
 export function resolveColabOneDigitalHumanGpuContext(
   runtime?: RuntimeStatus | null,
   settingsGpu?: string | null,

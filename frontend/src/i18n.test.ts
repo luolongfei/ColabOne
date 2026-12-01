@@ -2375,6 +2375,14 @@ describe("ColabOne ComfyUI catalog & digital human backend i18n", () => {
       "comfy.digitalHumanUnifiedName",
       "comfy.digitalHumanUnifiedDesc",
       "comfy.digitalHumanEngineCountSpec",
+      "comfy.specVramShort",
+      "comfy.specDiskShort",
+      "comfy.specVramTooltip",
+      "comfy.specDiskTooltip",
+      "comfy.specModelsSizeTooltip",
+      "comfy.specEnginesTooltip",
+      "comfy.specNodesTooltip",
+      "comfy.specFieldsTooltip",
       "comfy.videoEngineLabel",
       "comfy.videoEngineGpuAutoHint",
       "comfy.videoEngineRecommendedTag",
@@ -2455,6 +2463,19 @@ describe("ColabOne ComfyUI catalog & digital human backend i18n", () => {
       );
       expect(gpuAutoHintText, `${loc} GPU auto hint`).toContain("G4 96G");
       expect(gpuAutoHintText, `${loc} GPU auto hint unresolved`).not.toContain("{");
+
+      const specTooltipChecks: [string, string][] = [
+        [t("comfy.specVramTooltip", { vram: "22 GB+" }, loc), "22 GB+"],
+        [t("comfy.specDiskTooltip", { disk: "~52 GB" }, loc), "~52 GB"],
+        [t("comfy.specModelsSizeTooltip", { size: "15.5 GB" }, loc), "15.5 GB"],
+        [t("comfy.specEnginesTooltip", { count: 2 }, loc), "2"],
+        [t("comfy.specNodesTooltip", { count: 14 }, loc), "14"],
+        [t("comfy.specFieldsTooltip", { count: 5 }, loc), "5"],
+      ];
+      for (const [rendered, token] of specTooltipChecks) {
+        expect(rendered, `${loc} spec tooltip`).toContain(token);
+        expect(rendered, `${loc} spec tooltip unresolved`).not.toContain("{");
+      }
 
       // Engine titles must not embed the dynamic "Recommended" badge text
       const recTag = cat["comfy.videoEngineRecommendedTag"];

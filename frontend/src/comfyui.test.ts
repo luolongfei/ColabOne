@@ -13,7 +13,10 @@ import {
   COLABONE_FASHION_POSE_SHOTS_KEY,
   COLABONE_LEGACY_VISUAL_PROMPTS,
   COLABONE_VOICE_PRESET_ID_RE,
+  buildColabOneDigitalHumanEngineSpecBadges,
+  buildColabOneStudioEntrySpecBadges,
   buildColabOneStudioWorkflowEntries,
+  buildColabOneWorkflowCardSpecBadges,
   buildColabOneWorkflowOverrides,
   clampColabOneNumericFieldValue,
   defaultFieldValues,
@@ -6701,6 +6704,150 @@ describe("unified digital human workflow helpers", () => {
       expect(galleryModalSrc).toContain("outputGallery.refineHandsLocalKeyBadge");
       expect(galleryModalSrc).toContain("outputGallery.refineHandsRunBtn");
       expect(galleryModalSrc).toContain("output-gallery-refine-hands-popover");
+    });
+  });
+
+  describe("workflow spec badges", () => {
+    it("builds labeled VRAM and disk badges for shipped fashion try-on workflow", () => {
+      const templates = comfyCatalog.templates as unknown as WorkflowTemplate[];
+      const fashion = templates.find((w) => w.id === "fashion-tryon-h3");
+      expect(fashion).toBeDefined();
+
+      const zhBadges = buildColabOneWorkflowCardSpecBadges(fashion!, "zh-CN");
+      expect(zhBadges).toHaveLength(2);
+      expect(zhBadges[0]).toMatchObject({
+        key: "vram",
+        kind: "vram",
+        label: "显存",
+        value: "22 GB+",
+      });
+      expect(zhBadges[0].tooltip).toContain("22 GB+");
+      expect(zhBadges[1]).toMatchObject({
+        key: "disk",
+        kind: "disk",
+        label: "磁盘",
+        value: "~52 GB",
+      });
+      expect(zhBadges[1].tooltip).toContain("~52 GB");
+
+      const enBadges = buildColabOneWorkflowCardSpecBadges(fashion!, "en-US");
+      expect(enBadges[0]).toMatchObject({ label: "VRAM", value: "22 GB+" });
+      expect(enBadges[1]).toMatchObject({ label: "Disk", value: "~52 GB" });
+
+      const twBadges = buildColabOneWorkflowCardSpecBadges(fashion!, "zh-TW");
+      expect(twBadges[0]).toMatchObject({ label: "VRAM", value: "22 GB+" });
+      expect(twBadges[1]).toMatchObject({ label: "磁碟", value: "~52 GB" });
+    });
+
+    it("uses exact total model bytes when models declare size, and falls back to node/field badges for custom workflows", () => {
+      const withModels = makeWorkflow({
+        source: "builtin",
+        min_vram_mib: 16384,
+        min_disk_mib: 53248,
+        models: [
+          {
+            repo: "example/repo",
+            revision: "main",
+            path: "a.safetensors",
+            target_dir: "checkpoints",
+            size: 12 * 1024 ** 3,
+            sha256: "",
+          },
+          {
+            repo: "example/repo",
+            revision: "main",
+            path: "b.safetensors",
+            target_dir: "vae",
+            size: 3.5 * 1024 ** 3,
+            sha256: "",
+          },
+        ],
+      });
+      const modelBadges = buildColabOneWorkflowCardSpecBadges(
+        withModels,
+        "zh-CN",
+      );
+      expect(modelBadges).toHaveLength(2);
+      expect(modelBadges[0]).toMatchObject({
+        kind: "vram",
+        label: "显存",
+        value: "16 GB+",
+      });
+      expect(modelBadges[1]).toMatchObject({
+        kind: "disk",
+        label: "磁盘",
+        value: "15.5 GB",
+      });
+      expect(modelBadges[1].tooltip).toContain("15.5 GB");
+
+      const customWf = makeWorkflow({
+        source: "custom",
+        min_vram_mib: 0,
+        min_disk_mib: 0,
+        models: [],
+        node_count: 14,
+        fields: [
+          makeField({ key: "1.prompt" }),
+          makeField({ key: "2.seed" }),
+        ],
+      });
+      const customBadges = buildColabOneWorkflowCardSpecBadges(
+        customWf,
+        "zh-CN",
+      );
+      expect(customBadges).toHaveLength(2);
+      expect(customBadges[0]).toMatchObject({
+        kind: "nodes",
+        value: "14 个节点",
+      });
+      expect(customBadges[1]).toMatchObject({
+        kind: "fields",
+        value: "2 个参数",
+      });
+    });
+
+    it("builds grouped VRAM range and engine count badges for unified studio entries and engine selector options", () => {
+      const templates = comfyCatalog.templates as unknown as WorkflowTemplate[];
+      const entries = buildColabOneStudioWorkflowEntries(templates);
+      const digitalHumanEntry = entries.find((e) => e.isGroup);
+      expect(digitalHumanEntry).toBeDefined();
+
+      const groupBadges = buildColabOneStudioEntrySpecBadges(
+        digitalHumanEntry!,
+        "zh-CN",
+      );
+      expect(groupBadges).toHaveLength(2);
+      expect(groupBadges[0]).toMatchObject({
+        kind: "vram",
+        label: "显存",
+        value: "40–48 GB+",
+      });
+      expect(groupBadges[1]).toMatchObject({
+        kind: "engines",
+        value: "2 款引擎可选",
+      });
+      expect(groupBadges[1].tooltip).toContain("2");
+
+      const longCat = templates.find((w) => w.id === "digital-human-longcat")!;
+      const engineBadges = buildColabOneDigitalHumanEngineSpecBadges(longCat, {
+        isVramShort: true,
+        locale: "zh-CN",
+      });
+      expect(engineBadges.map((b) => b.kind)).toEqual([
+        "engine",
+        "vram",
+        "disk",
+      ]);
+      expect(engineBadges[0]).toMatchObject({ value: "LongCat 1.6" });
+      expect(engineBadges[1]).toMatchObject({
+        label: "显存",
+        value: "48 GB+",
+        isVramShort: true,
+      });
+      expect(engineBadges[2]).toMatchObject({
+        label: "磁盘",
+        value: "~78 GB",
+      });
     });
   });
 });

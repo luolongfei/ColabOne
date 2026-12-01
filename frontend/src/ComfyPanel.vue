@@ -99,6 +99,7 @@ import {
   PhFileArchive,
   PhFileCode,
   PhGraph,
+  PhGraphicsCard,
   PhHardDrives,
   PhImage,
   PhImages,
@@ -115,6 +116,7 @@ import {
   PhShieldCheck,
   PhSlidersHorizontal,
   PhSparkle,
+  PhStack,
   PhStop,
   PhTShirt,
   PhTrash,
@@ -192,10 +194,13 @@ import {
   COLABONE_FASHION_POSE_3D_SLOT_KEYS,
   COLABONE_FASHION_POSE_REF_SLOT_KEYS,
   COLABONE_FASHION_POSE_SHOTS_KEY,
+  buildColabOneDigitalHumanEngineSpecBadges,
+  buildColabOneStudioEntrySpecBadges,
   buildColabOneStudioWorkflowEntries,
   buildColabOneWorkflowOverrides,
   defaultFieldValues,
   extractPublicHost,
+  formatColabOneComfyByteSize,
   formatOutputCU,
   formatOutputCUExact,
   formatOutputCreatedAt,
@@ -244,6 +249,7 @@ import {
   writeColabOnePreferredDigitalHumanEngine,
   type ColabOneFashionPhotoGroupKind,
   type ColabOneStudioWorkflowEntry,
+  type ColabOneWorkflowSpecBadge,
 } from "./comfyui";
 import {
   computeColabOneModelDrawerWidth,
@@ -681,15 +687,7 @@ function formatOutputCUTooltip(item: WorkflowOutput): string {
   return t("comfy.outputCuTooltipSimple", { cu: cuText });
 }
 
-function formatComfyByteSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return formatOutputSize(0);
-  }
-  if (bytes >= 1024 ** 3) {
-    return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-  }
-  return formatOutputSize(bytes);
-}
+const formatComfyByteSize = formatColabOneComfyByteSize;
 
 function formatComfyDownloadSpeed(speedBps: number): string {
   if (!Number.isFinite(speedBps) || speedBps <= 0) {
@@ -3722,52 +3720,10 @@ const runningWorkflowName = computed(() => {
   return rawName ? tb(rawName) : t("comfy.defaultWorkflowName");
 });
 
-function formatWorkflowCardSpecs(wf: WorkflowTemplate): string {
-  const parts: string[] = [];
-  if (
-    wf.source === "builtin" ||
-    wf.min_vram_mib > 0 ||
-    (wf.min_disk_mib || 0) > 0 ||
-    wf.models?.length
-  ) {
-    if (wf.min_vram_mib > 0) {
-      parts.push(`${Math.max(1, Math.round(wf.min_vram_mib / 1024))} GB+`);
-    }
-    const totalBytes = workflowModelsTotalBytes(wf);
-    if (totalBytes > 0) {
-      parts.push(formatComfyByteSize(totalBytes));
-    } else if ((wf.min_disk_mib || 0) > 0) {
-      parts.push(
-        `~${Math.max(1, Math.round((wf.min_disk_mib || 0) / 1024))} GB`,
-      );
-    }
-  }
-  if (parts.length === 0) {
-    parts.push(t("comfy.nodeCount", { count: wf.node_count }));
-    parts.push(t("comfy.fieldCount", { count: wf.fields.length }));
-  }
-  return parts.join(" · ");
-}
-
-function formatStudioEntrySpecs(entry: ColabOneStudioWorkflowEntry): string {
-  if (!entry.isGroup) {
-    return formatWorkflowCardSpecs(entry.primary);
-  }
-  const parts: string[] = [];
-  const vramGbs = entry.workflows
-    .map((w) =>
-      w.min_vram_mib > 0 ? Math.max(1, Math.round(w.min_vram_mib / 1024)) : 0,
-    )
-    .filter((gb) => gb > 0);
-  if (vramGbs.length > 0) {
-    const minGb = Math.min(...vramGbs);
-    const maxGb = Math.max(...vramGbs);
-    parts.push(minGb === maxGb ? `${minGb} GB+` : `${minGb}–${maxGb} GB+`);
-  }
-  parts.push(
-    t("comfy.digitalHumanEngineCountSpec", { count: entry.workflows.length }),
-  );
-  return parts.join(" · ");
+function getStudioEntrySpecBadges(
+  entry: ColabOneStudioWorkflowEntry,
+): ColabOneWorkflowSpecBadge[] {
+  return buildColabOneStudioEntrySpecBadges(entry);
 }
 
 function isDigitalHumanEngineVramShort(engineWf: WorkflowTemplate): boolean {
@@ -3829,42 +3785,12 @@ function formatDigitalHumanEngineSummary(engineWf: WorkflowTemplate): string {
   return tb(engineWf.description || engineWf.name);
 }
 
-function formatDigitalHumanEngineSpecParts(
+function getDigitalHumanEngineSpecBadges(
   engineWf: WorkflowTemplate,
-): { text: string; isVram: boolean }[] {
-  const parts: { text: string; isVram: boolean }[] = [];
-  const backend = engineWf.pipeline?.video_backend;
-  if (
-    backend === "infinitetalk" ||
-    engineWf.id === "digital-human-infinitetalk"
-  ) {
-    parts.push({ text: "InfiniteTalk", isVram: false });
-  } else if (backend === "longcat_avatar_native") {
-    parts.push({ text: "LongCat 1.6", isVram: false });
-  } else if (
-    backend === "longcat_avatar" ||
-    engineWf.id === "digital-human-longcat"
-  ) {
-    parts.push({ text: "LongCat-Avatar", isVram: false });
-  } else if (backend && backend !== "custom") {
-    parts.push({ text: backend, isVram: false });
-  }
-  if (engineWf.min_vram_mib > 0) {
-    parts.push({
-      text: `${Math.max(1, Math.round(engineWf.min_vram_mib / 1024))} GB+`,
-      isVram: true,
-    });
-  }
-  const totalBytes = workflowModelsTotalBytes(engineWf);
-  if (totalBytes > 0) {
-    parts.push({ text: formatComfyByteSize(totalBytes), isVram: false });
-  } else if ((engineWf.min_disk_mib || 0) > 0) {
-    parts.push({
-      text: `~${Math.max(1, Math.round((engineWf.min_disk_mib || 0) / 1024))} GB`,
-      isVram: false,
-    });
-  }
-  return parts;
+): ColabOneWorkflowSpecBadge[] {
+  return buildColabOneDigitalHumanEngineSpecBadges(engineWf, {
+    isVramShort: isDigitalHumanEngineVramShort(engineWf),
+  });
 }
 
 function formatFieldNodeMeta(field: WorkflowField): string {
@@ -12516,13 +12442,22 @@ defineExpose({
             />
           </div>
           <div class="co-comfy-wf-card-footer">
-            <ColabOneSkeleton
-              :width="128"
-              :height="13"
-              variant="text"
-              tone="subtle"
-              :delay="(idx - 1) * 70 + 140"
-            />
+            <div class="co-comfy-wf-specs">
+              <ColabOneSkeleton
+                :width="84"
+                :height="22"
+                variant="pill"
+                tone="subtle"
+                :delay="(idx - 1) * 70 + 140"
+              />
+              <ColabOneSkeleton
+                :width="88"
+                :height="22"
+                variant="pill"
+                tone="subtle"
+                :delay="(idx - 1) * 70 + 155"
+              />
+            </div>
             <ColabOneSkeleton
               :width="76"
               :height="14"
@@ -12664,9 +12599,64 @@ defineExpose({
 
             <div class="co-comfy-wf-card-footer">
               <div class="co-comfy-wf-specs">
-                <span class="co-comfy-wf-spec-text">
-                  {{ formatStudioEntrySpecs(entry) }}
-                </span>
+                <ColabOneTooltip
+                  v-for="badge in getStudioEntrySpecBadges(entry)"
+                  :key="badge.key"
+                  :title="badge.tooltip"
+                  placement="top"
+                >
+                  <span
+                    class="co-comfy-wf-spec-badge"
+                    :class="`is-${badge.kind}`"
+                    :data-spec-kind="badge.kind"
+                  >
+                    <PhGraphicsCard
+                      v-if="badge.kind === 'vram'"
+                      :size="12"
+                      weight="duotone"
+                      class="co-comfy-wf-spec-icon"
+                      aria-hidden="true"
+                    />
+                    <PhHardDrives
+                      v-else-if="badge.kind === 'disk'"
+                      :size="12"
+                      weight="duotone"
+                      class="co-comfy-wf-spec-icon"
+                      aria-hidden="true"
+                    />
+                    <PhStack
+                      v-else-if="badge.kind === 'engines'"
+                      :size="12"
+                      weight="duotone"
+                      class="co-comfy-wf-spec-icon"
+                      aria-hidden="true"
+                    />
+                    <PhTreeStructure
+                      v-else-if="badge.kind === 'nodes'"
+                      :size="12"
+                      weight="duotone"
+                      class="co-comfy-wf-spec-icon"
+                      aria-hidden="true"
+                    />
+                    <PhSlidersHorizontal
+                      v-else-if="badge.kind === 'fields'"
+                      :size="12"
+                      weight="duotone"
+                      class="co-comfy-wf-spec-icon"
+                      aria-hidden="true"
+                    />
+                    <span class="co-comfy-wf-spec-copy"
+                      ><span
+                        v-if="badge.label"
+                        class="co-comfy-wf-spec-label"
+                        >{{ badge.label }}</span
+                      ><template v-if="badge.label">{{ " " }}</template
+                      ><span class="co-comfy-wf-spec-value">{{
+                        badge.value
+                      }}</span></span
+                    >
+                  </span>
+                </ColabOneTooltip>
               </div>
               <span class="co-comfy-wf-cta" aria-hidden="true">
                 <PhSlidersHorizontal :size="14" />
@@ -12832,13 +12822,22 @@ defineExpose({
                   />
                 </div>
                 <div class="co-comfy-wf-card-footer">
-                  <ColabOneSkeleton
-                    :width="128"
-                    :height="13"
-                    variant="text"
-                    tone="subtle"
-                    :delay="140"
-                  />
+                  <div class="co-comfy-wf-specs">
+                    <ColabOneSkeleton
+                      :width="84"
+                      :height="22"
+                      variant="pill"
+                      tone="subtle"
+                      :delay="140"
+                    />
+                    <ColabOneSkeleton
+                      :width="88"
+                      :height="22"
+                      variant="pill"
+                      tone="subtle"
+                      :delay="155"
+                    />
+                  </div>
                   <ColabOneSkeleton
                     :width="76"
                     :height="14"
@@ -13001,9 +13000,64 @@ defineExpose({
 
                   <div class="co-comfy-wf-card-footer">
                     <div class="co-comfy-wf-specs">
-                      <span class="co-comfy-wf-spec-text">
-                        {{ formatStudioEntrySpecs(entry) }}
-                      </span>
+                      <ColabOneTooltip
+                        v-for="badge in getStudioEntrySpecBadges(entry)"
+                        :key="badge.key"
+                        :title="badge.tooltip"
+                        placement="top"
+                      >
+                        <span
+                          class="co-comfy-wf-spec-badge"
+                          :class="`is-${badge.kind}`"
+                          :data-spec-kind="badge.kind"
+                        >
+                          <PhGraphicsCard
+                            v-if="badge.kind === 'vram'"
+                            :size="12"
+                            weight="duotone"
+                            class="co-comfy-wf-spec-icon"
+                            aria-hidden="true"
+                          />
+                          <PhHardDrives
+                            v-else-if="badge.kind === 'disk'"
+                            :size="12"
+                            weight="duotone"
+                            class="co-comfy-wf-spec-icon"
+                            aria-hidden="true"
+                          />
+                          <PhStack
+                            v-else-if="badge.kind === 'engines'"
+                            :size="12"
+                            weight="duotone"
+                            class="co-comfy-wf-spec-icon"
+                            aria-hidden="true"
+                          />
+                          <PhTreeStructure
+                            v-else-if="badge.kind === 'nodes'"
+                            :size="12"
+                            weight="duotone"
+                            class="co-comfy-wf-spec-icon"
+                            aria-hidden="true"
+                          />
+                          <PhSlidersHorizontal
+                            v-else-if="badge.kind === 'fields'"
+                            :size="12"
+                            weight="duotone"
+                            class="co-comfy-wf-spec-icon"
+                            aria-hidden="true"
+                          />
+                          <span class="co-comfy-wf-spec-copy"
+                            ><span
+                              v-if="badge.label"
+                              class="co-comfy-wf-spec-label"
+                              >{{ badge.label }}</span
+                            ><template v-if="badge.label">{{ " " }}</template
+                            ><span class="co-comfy-wf-spec-value">{{
+                              badge.value
+                            }}</span></span
+                          >
+                        </span>
+                      </ColabOneTooltip>
                     </div>
                     <span class="co-comfy-wf-cta" aria-hidden="true">
                       <PhSlidersHorizontal :size="14" />
@@ -13735,19 +13789,48 @@ defineExpose({
               <span class="co-comfy-engine-option-desc">
                 {{ formatDigitalHumanEngineSummary(engineWf) }}
               </span>
-              <span class="co-comfy-engine-option-spec co-comfy-mono">
-                <template
-                  v-for="(part, idx) in formatDigitalHumanEngineSpecParts(
-                    engineWf,
-                  )"
-                  :key="idx"
-                ><span
-                    v-if="idx > 0"
-                    class="co-comfy-engine-spec-dot"
-                    aria-hidden="true"
-                  >·</span><span
-                    :class="{ 'co-comfy-engine-spec-vram': part.isVram }"
-                  >{{ part.text }}</span></template>
+              <span class="co-comfy-engine-option-spec">
+                <ColabOneTooltip
+                  v-for="badge in getDigitalHumanEngineSpecBadges(engineWf)"
+                  :key="badge.key"
+                  :title="badge.tooltip"
+                  :disabled="!badge.tooltip"
+                  placement="top"
+                >
+                  <span
+                    class="co-comfy-wf-spec-badge is-compact"
+                    :class="[
+                      `is-${badge.kind}`,
+                      { 'is-vram-short': badge.isVramShort },
+                    ]"
+                    :data-spec-kind="badge.kind"
+                  >
+                    <PhGraphicsCard
+                      v-if="badge.kind === 'vram'"
+                      :size="11"
+                      weight="duotone"
+                      class="co-comfy-wf-spec-icon"
+                      aria-hidden="true"
+                    />
+                    <PhHardDrives
+                      v-else-if="badge.kind === 'disk'"
+                      :size="11"
+                      weight="duotone"
+                      class="co-comfy-wf-spec-icon"
+                      aria-hidden="true"
+                    />
+                    <span class="co-comfy-wf-spec-copy"
+                      ><span
+                        v-if="badge.label"
+                        class="co-comfy-wf-spec-label"
+                        >{{ badge.label }}</span
+                      ><template v-if="badge.label">{{ " " }}</template
+                      ><span class="co-comfy-wf-spec-value">{{
+                        badge.value
+                      }}</span></span
+                    >
+                  </span>
+                </ColabOneTooltip>
                 <span
                   v-if="isDigitalHumanEngineVramShort(engineWf)"
                   class="co-sr-only"
@@ -17365,16 +17448,200 @@ defineExpose({
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
 }
 
-.co-comfy-wf-spec-text {
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--co-muted);
+.co-comfy-wf-spec-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4.5px;
+  min-height: 22px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  border: 1px solid var(--co-border-secondary);
+  background: var(--co-subtle);
+  color: var(--co-secondary-text);
+  font-size: 11.5px;
+  line-height: 1.3;
   font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  max-width: 100%;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
+}
+
+.co-comfy-wf-spec-badge.is-compact {
+  min-height: 20px;
+  padding: 1px 7px;
+  gap: 3.5px;
+  font-size: 11px;
+}
+
+.co-comfy-wf-spec-icon {
+  flex-shrink: 0;
+  color: var(--co-muted);
+}
+
+.co-comfy-wf-spec-copy {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  min-width: 0;
+}
+
+.co-comfy-wf-spec-label {
+  font-weight: 500;
+  color: var(--co-muted);
+}
+
+.co-comfy-wf-spec-value {
+  font-weight: 600;
+  color: var(--co-text);
+}
+
+.co-comfy-wf-spec-badge.is-vram {
+  background: rgba(59, 130, 246, 0.08);
+  border-color: rgba(59, 130, 246, 0.22);
+}
+
+.co-comfy-wf-spec-badge.is-vram .co-comfy-wf-spec-icon {
+  color: #2563eb;
+}
+
+.co-comfy-wf-spec-badge.is-vram .co-comfy-wf-spec-label {
+  color: #1e40af;
+  opacity: 0.78;
+}
+
+.co-comfy-wf-spec-badge.is-vram .co-comfy-wf-spec-value {
+  color: #1d4ed8;
+}
+
+:root[data-theme="dark"] .co-comfy-wf-spec-badge.is-vram {
+  background: rgba(59, 130, 246, 0.13);
+  border-color: rgba(96, 165, 250, 0.28);
+}
+
+:root[data-theme="dark"] .co-comfy-wf-spec-badge.is-vram .co-comfy-wf-spec-icon {
+  color: #60a5fa;
+}
+
+:root[data-theme="dark"]
+  .co-comfy-wf-spec-badge.is-vram
+  .co-comfy-wf-spec-label {
+  color: #93c5fd;
+  opacity: 0.85;
+}
+
+:root[data-theme="dark"]
+  .co-comfy-wf-spec-badge.is-vram
+  .co-comfy-wf-spec-value {
+  color: #dbeafe;
+}
+
+.co-comfy-wf-spec-badge.is-disk {
+  background: rgba(16, 185, 129, 0.08);
+  border-color: rgba(16, 185, 129, 0.24);
+}
+
+.co-comfy-wf-spec-badge.is-disk .co-comfy-wf-spec-icon {
+  color: #059669;
+}
+
+.co-comfy-wf-spec-badge.is-disk .co-comfy-wf-spec-label {
+  color: #065f46;
+  opacity: 0.78;
+}
+
+.co-comfy-wf-spec-badge.is-disk .co-comfy-wf-spec-value {
+  color: #047857;
+}
+
+:root[data-theme="dark"] .co-comfy-wf-spec-badge.is-disk {
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(52, 211, 153, 0.28);
+}
+
+:root[data-theme="dark"] .co-comfy-wf-spec-badge.is-disk .co-comfy-wf-spec-icon {
+  color: #34d399;
+}
+
+:root[data-theme="dark"]
+  .co-comfy-wf-spec-badge.is-disk
+  .co-comfy-wf-spec-label {
+  color: #6ee7b7;
+  opacity: 0.85;
+}
+
+:root[data-theme="dark"]
+  .co-comfy-wf-spec-badge.is-disk
+  .co-comfy-wf-spec-value {
+  color: #d1fae5;
+}
+
+.co-comfy-wf-spec-badge.is-engines {
+  background: rgba(139, 92, 246, 0.08);
+  border-color: rgba(139, 92, 246, 0.22);
+}
+
+.co-comfy-wf-spec-badge.is-engines .co-comfy-wf-spec-icon {
+  color: #7c3aed;
+}
+
+.co-comfy-wf-spec-badge.is-engines .co-comfy-wf-spec-value {
+  color: #6d28d9;
+  font-weight: 560;
+}
+
+:root[data-theme="dark"] .co-comfy-wf-spec-badge.is-engines {
+  background: rgba(139, 92, 246, 0.13);
+  border-color: rgba(167, 139, 250, 0.28);
+}
+
+:root[data-theme="dark"]
+  .co-comfy-wf-spec-badge.is-engines
+  .co-comfy-wf-spec-icon {
+  color: #a78bfa;
+}
+
+:root[data-theme="dark"]
+  .co-comfy-wf-spec-badge.is-engines
+  .co-comfy-wf-spec-value {
+  color: #ede9fe;
+}
+
+.co-comfy-wf-spec-badge.is-nodes .co-comfy-wf-spec-value,
+.co-comfy-wf-spec-badge.is-fields .co-comfy-wf-spec-value,
+.co-comfy-wf-spec-badge.is-engine .co-comfy-wf-spec-value {
+  color: var(--co-secondary-text);
+  font-weight: 550;
+}
+
+.co-comfy-wf-spec-badge.is-vram.is-vram-short,
+:root[data-theme="dark"] .co-comfy-wf-spec-badge.is-vram.is-vram-short {
+  background: var(--co-warning-bg);
+  border-color: var(--co-warning-border);
+}
+
+.co-comfy-wf-spec-badge.is-vram.is-vram-short .co-comfy-wf-spec-icon,
+.co-comfy-wf-spec-badge.is-vram.is-vram-short .co-comfy-wf-spec-label,
+.co-comfy-wf-spec-badge.is-vram.is-vram-short .co-comfy-wf-spec-value,
+:root[data-theme="dark"]
+  .co-comfy-wf-spec-badge.is-vram.is-vram-short
+  .co-comfy-wf-spec-icon,
+:root[data-theme="dark"]
+  .co-comfy-wf-spec-badge.is-vram.is-vram-short
+  .co-comfy-wf-spec-label,
+:root[data-theme="dark"]
+  .co-comfy-wf-spec-badge.is-vram.is-vram-short
+  .co-comfy-wf-spec-value {
+  color: var(--co-warning-text);
+}
+
+.co-comfy-wf-spec-badge.is-vram.is-vram-short .co-comfy-wf-spec-value {
+  font-weight: 650;
 }
 
 .co-comfy-wf-cta {
@@ -17738,41 +18005,21 @@ defineExpose({
 .co-comfy-engine-option-spec {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
-  gap: 2px 5px;
+  align-items: center;
+  gap: 5px;
   margin-top: auto;
-  padding-top: 2px;
-  font-size: 11.5px;
-  line-height: 1.4;
-  color: var(--co-muted);
-  overflow-wrap: anywhere;
+  padding-top: 4px;
 }
 
-.co-comfy-engine-option-spec > span {
-  white-space: nowrap;
+.co-comfy-engine-option.is-selected .co-comfy-wf-spec-badge.is-engine {
+  background: var(--co-surface);
+  border-color: var(--co-border);
 }
 
-.co-comfy-engine-spec-dot {
-  user-select: none;
-}
-
-@container (max-width: 560px) {
-  .co-comfy-engine-option-spec {
-    gap: 2px 10px;
-  }
-
-  .co-comfy-engine-spec-dot {
-    display: none;
-  }
-}
-
-.co-comfy-engine-option.is-selected .co-comfy-engine-option-spec {
-  color: var(--co-secondary-text);
-}
-
-.co-comfy-engine-option.is-vram-short .co-comfy-engine-spec-vram {
-  color: var(--co-warning-text);
-  font-weight: 600;
+.co-comfy-engine-option.is-selected
+  .co-comfy-wf-spec-badge.is-engine
+  .co-comfy-wf-spec-value {
+  color: var(--co-text);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -19675,11 +19922,7 @@ defineExpose({
 
 @media (max-width: 560px) {
   .co-comfy-engine-option-spec {
-    gap: 2px 10px;
-  }
-
-  .co-comfy-engine-spec-dot {
-    display: none;
+    gap: 4px;
   }
 
   .co-comfy-advanced-grid {

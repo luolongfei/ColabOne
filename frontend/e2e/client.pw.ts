@@ -3827,9 +3827,13 @@ test("ComfyUI fresh-VM longcat_avatar_native runs directly while ComfyUI is stop
   await expect(cards).toHaveCount(2);
 
   const unifiedCard = cards.first();
-  const cardSpecs = unifiedCard.locator(".co-comfy-wf-spec-text");
-  await expect(cardSpecs).toContainText("40–48 GB+");
-  await expect(cardSpecs).toContainText("2 款引擎可选");
+  const cardSpecs = unifiedCard.locator(".co-comfy-wf-specs");
+  await expect(
+    cardSpecs.locator('.co-comfy-wf-spec-badge[data-spec-kind="vram"]'),
+  ).toContainText("显存 40–48 GB+");
+  await expect(
+    cardSpecs.locator('.co-comfy-wf-spec-badge[data-spec-kind="engines"]'),
+  ).toContainText("2 款引擎可选");
   await expect(unifiedCard.locator(".co-comfy-noncommercial-pill")).toHaveCount(0);
   await expect(unifiedCard).not.toContainText("非商用");
 
@@ -3837,6 +3841,13 @@ test("ComfyUI fresh-VM longcat_avatar_native runs directly while ComfyUI is stop
   await expect(fashionCard.locator(".co-comfy-wf-card-title")).toHaveText(
     "AI 模特换装棚拍",
   );
+  const fashionSpecs = fashionCard.locator(".co-comfy-wf-specs");
+  await expect(
+    fashionSpecs.locator('.co-comfy-wf-spec-badge[data-spec-kind="vram"]'),
+  ).toContainText("显存 22 GB+");
+  await expect(
+    fashionSpecs.locator('.co-comfy-wf-spec-badge[data-spec-kind="disk"]'),
+  ).toContainText("磁盘 ~52 GB");
   await expect(fashionCard.locator(".co-comfy-noncommercial-pill")).toHaveCount(0);
   await expect(fashionCard).not.toContainText("非商用");
 
