@@ -34,7 +34,14 @@ type pendingControllerNotification struct {
 	taskID          string
 	outputIDs       []string
 	isExternalShare bool
+	shareID         string
 	shareLabel      string
+	workflowName    string
+	outputCount     int
+	elapsedText     string
+	errorSummary    string
+	gpuLabel        string
+	endpoint        string
 	previewOutputID string
 	previewFilename string
 	previewMime     string
@@ -380,40 +387,61 @@ func (c *ColabOneController) emitPendingNotifications(items []pendingControllerN
 		if ev.OccurredAt.IsZero() {
 			ev.OccurredAt = time.Now()
 		}
-		if ev.Kind == notifier.EventOutputReady {
-			isExt := item.isExternalShare
+		if ev.Kind == notifier.EventGPUDisconnected && strings.TrimSpace(item.shareID) != "" {
+			c.notifyShareGPUDisconnected(item.shareID, item.endpoint, item.gpuLabel)
+		}
+		resolvedShareID := strings.TrimSpace(item.shareID)
+		if ev.Kind == notifier.EventOutputReady || ev.Kind == notifier.EventOutputFailed {
+			isExt := item.isExternalShare || resolvedShareID != ""
 			sLabel := item.shareLabel
-			if !isExt {
-				if _, resolvedLabel, found := c.lookupShareOriginForNotification(item.taskID, item.outputIDs); found {
+			if resolvedShareID == "" || !isExt {
+				if sid, resolvedLabel, found := c.lookupShareOriginForNotification(item.taskID, item.outputIDs); found {
 					isExt = true
+					if resolvedShareID == "" {
+						resolvedShareID = strings.TrimSpace(sid)
+					}
 					if sLabel == "" {
 						sLabel = resolvedLabel
 					}
 				}
 			}
-			if isExt {
+			if ev.Kind == notifier.EventOutputReady && isExt {
 				applyExternalShareOutputPrefix(&ev, sLabel)
 			}
 		}
-		if item.previewOutputID != "" && c.shouldFetchNotificationPreview() {
+		needHostPreview := item.previewOutputID != "" && c.shouldFetchNotificationPreview()
+		needSharePreview := item.previewOutputID != "" && resolvedShareID != "" && c.shareNeedsNotificationPreview(resolvedShareID)
+		if needHostPreview || needSharePreview {
 			outputID := item.previewOutputID
 			filename := item.previewFilename
 			mimeType := item.previewMime
 			endpoint := item.previewEndpoint
+			capturedItem := item
+			capturedShareID := resolvedShareID
 			c.spawn(func() {
 				fetchCtx, cancel := context.WithTimeout(c.rootCtx, colabOneNotifyPreviewFetchTimeout)
 				defer cancel()
 				imgBytes, resolvedMime, resolvedName := c.fetchOutputPreviewForNotification(fetchCtx, outputID, filename, mimeType, endpoint)
-				if len(imgBytes) > 0 {
+				if needHostPreview && len(imgBytes) > 0 {
 					ev.ImageBytes = imgBytes
 					ev.ImageMime = resolvedMime
 					ev.ImageFilename = resolvedName
 				}
 				c.emitNotificationEvent(ev)
+				if capturedShareID != "" && (capturedItem.event.Kind == notifier.EventOutputReady || capturedItem.event.Kind == notifier.EventOutputFailed) {
+					if needSharePreview && len(imgBytes) > 0 {
+						c.notifyShareTaskEvent(capturedShareID, capturedItem, imgBytes, resolvedMime, resolvedName)
+					} else {
+						c.notifyShareTaskEvent(capturedShareID, capturedItem, nil, "", "")
+					}
+				}
 			})
 			continue
 		}
 		c.emitNotificationEvent(ev)
+		if resolvedShareID != "" && (item.event.Kind == notifier.EventOutputReady || item.event.Kind == notifier.EventOutputFailed) {
+			c.notifyShareTaskEvent(resolvedShareID, item, nil, "", "")
+		}
 	}
 }
 
@@ -940,6 +968,10 @@ func (c *ColabOneController) buildGPUDisconnectedNotification(endpoint, gpu stri
 			Value: strings.TrimSpace(endpoint),
 		})
 	}
+	shareID := ""
+	if c.shareReleaseOverrides != nil {
+		shareID = strings.TrimSpace(c.shareReleaseOverrides[strings.TrimSpace(endpoint)].ShareID)
+	}
 	return pendingControllerNotification{
 		event: notifier.ColabOneNotificationEvent{
 			ID:          "gpu-disconnected-" + strings.TrimSpace(endpoint),
@@ -955,6 +987,9 @@ func (c *ColabOneController) buildGPUDisconnectedNotification(endpoint, gpu stri
 			NavigateTab: "device",
 			Locale:      loc,
 		},
+		shareID:  shareID,
+		gpuLabel: gpuLabel,
+		endpoint: strings.TrimSpace(endpoint),
 	}
 }
 
@@ -1039,6 +1074,11 @@ func (c *ColabOneController) notifyGPUAutoReleasedForEndpoint(endpoint, gpu, rea
 		NavigateTab: "device",
 		Locale:      loc,
 	})
+	if cleanEP != "" {
+		if sid := c.shareIDForEndpoint(cleanEP); sid != "" {
+			c.notifyShareGPUAutoReleased(sid, cleanEP, cleanGPU, reasonKind)
+		}
+	}
 }
 
 func (c *ColabOneController) notifyGPUAutoReleasedCULimit(consumed float64, limitStr string) {
@@ -1490,9 +1530,11 @@ func (c *ColabOneController) buildTaskNotificationLocked(
 			}
 			matchedIDs := make([]string, 0, len(matched))
 			isExternalShare := false
+			resolvedShareID := ""
 			shareLabel := ""
 			if origin, ok := c.shareTaskOrigins[tid]; ok && origin.ShareID != "" {
 				isExternalShare = true
+				resolvedShareID = origin.ShareID
 				shareLabel = origin.ShareLabel
 			}
 			for _, item := range matched {
@@ -1501,6 +1543,9 @@ func (c *ColabOneController) buildTaskNotificationLocked(
 				}
 				if sid := strings.TrimSpace(asString(item["share_id"])); sid != "" {
 					isExternalShare = true
+					if resolvedShareID == "" {
+						resolvedShareID = sid
+					}
 					if shareLabel == "" {
 						shareLabel = strings.TrimSpace(asString(item["share_label"]))
 					}
@@ -1524,7 +1569,11 @@ func (c *ColabOneController) buildTaskNotificationLocked(
 				taskID:          tid,
 				outputIDs:       matchedIDs,
 				isExternalShare: isExternalShare,
+				shareID:         resolvedShareID,
 				shareLabel:      shareLabel,
+				workflowName:    workflowName,
+				outputCount:     count,
+				elapsedText:     elapsedText,
 			}
 			if previewOut != nil {
 				pn.previewOutputID = strings.TrimSpace(asString(previewOut["id"]))
@@ -1569,6 +1618,12 @@ func (c *ColabOneController) buildTaskNotificationLocked(
 				Value: elapsedText,
 			})
 		}
+		failedShareID := ""
+		failedShareLabel := ""
+		if origin, ok := c.shareTaskOrigins[tid]; ok && origin.ShareID != "" {
+			failedShareID = origin.ShareID
+			failedShareLabel = origin.ShareLabel
+		}
 		return pendingControllerNotification{
 			event: notifier.ColabOneNotificationEvent{
 				ID:          "output-failed-" + tid,
@@ -1584,6 +1639,13 @@ func (c *ColabOneController) buildTaskNotificationLocked(
 				NavigateTab: "comfy",
 				Locale:      loc,
 			},
+			taskID:          tid,
+			isExternalShare: failedShareID != "",
+			shareID:         failedShareID,
+			shareLabel:      failedShareLabel,
+			workflowName:    failedWorkflowName,
+			elapsedText:     elapsedText,
+			errorSummary:    errSummary,
 		}, true
 
 	case "download":

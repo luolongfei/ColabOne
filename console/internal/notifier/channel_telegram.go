@@ -3,7 +3,6 @@ package notifier
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -19,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -90,15 +90,18 @@ func (c *colabOneTelegramChannel) Send(
 	cfg ColabOneNotificationConfig,
 	event ColabOneNotificationEvent,
 ) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	token := strings.TrimSpace(cfg.Telegram.BotToken)
-	chatID := strings.TrimSpace(cfg.Telegram.ChatID)
-	if token == "" || chatID == "" {
+	chatIDs, err := ParseTelegramChatIDs(cfg.Telegram.ChatID)
+	if err != nil {
+		return err
+	}
+	if token == "" || len(chatIDs) == 0 {
 		return errors.New("请先填写 Telegram Bot Token 和 Chat ID")
 	}
 	if err := colabOneValidateTelegramBotToken(token); err != nil {
-		return err
-	}
-	if err := colabOneRejectControlOrSpace(chatID, "Telegram Chat ID"); err != nil {
 		return err
 	}
 
@@ -112,7 +115,15 @@ func (c *colabOneTelegramChannel) Send(
 			apiBase = cleanBase
 		}
 	}
-	client, cleanup, err := c.httpClientForConfig(cfg)
+
+	forbidPrivate := colabOneForbidPrivateEndpointsFromCtx(ctx)
+	if forbidPrivate {
+		if err := colabOneValidatePublicURL(apiBase, "Telegram API 地址"); err != nil {
+			return err
+		}
+	}
+
+	client, cleanup, err := c.httpClientForConfig(cfg, forbidPrivate)
 	if err != nil {
 		return errors.New(RedactSecrets(err.Error(), cfg))
 	}
@@ -120,30 +131,106 @@ func (c *colabOneTelegramChannel) Send(
 		defer cleanup()
 	}
 
+	var (
+		imgData []byte
+		caption string
+	)
 	if len(event.ImageBytes) > 0 && cfg.Telegram.SendPreviewImage {
-		imgData, _, _, _, _, prepErr := PreparePreviewImage(event.ImageBytes, 1280, 4<<20, false)
-		if prepErr == nil && len(imgData) > 0 {
-			caption := colabOneFormatTelegramHTML(event, colabOneTelegramMaxCaptionRunes)
-			photoErr := c.sendPhoto(ctx, client, apiBase, token, chatID, caption, imgData, event.ImageFilename)
+		prepared, _, _, _, _, prepErr := PreparePreviewImage(event.ImageBytes, 1280, 4<<20, false)
+		if prepErr == nil && len(prepared) > 0 {
+			imgData = prepared
+			caption = colabOneFormatTelegramHTML(event, colabOneTelegramMaxCaptionRunes)
+		}
+	}
+	text := colabOneFormatTelegramHTML(event, colabOneTelegramMaxMessageRunes)
+
+	sendOne := func(reqCtx context.Context, chatID string) error {
+		if len(imgData) > 0 {
+			photoErr := c.sendPhoto(reqCtx, client, apiBase, token, chatID, caption, imgData, event.ImageFilename)
 			if photoErr == nil {
 				return nil
 			}
-			if ctx != nil && ctx.Err() != nil {
-				return errors.New(RedactSecrets(photoErr.Error(), cfg))
+			if reqCtx.Err() != nil {
+				return photoErr
 			}
 			var apiErr *colabOneTelegramAPIError
 			if errors.As(photoErr, &apiErr) && (apiErr.isAuthError() || apiErr.NoFallback) {
-				return errors.New(RedactSecrets(photoErr.Error(), cfg))
+				return photoErr
 			}
 			// Non-auth photo upload failure falls back cleanly to sendMessage.
+			return c.sendMessage(reqCtx, client, apiBase, token, chatID, text)
 		}
+		return c.sendMessage(reqCtx, client, apiBase, token, chatID, text)
 	}
 
-	text := colabOneFormatTelegramHTML(event, colabOneTelegramMaxMessageRunes)
-	if err := c.sendMessage(ctx, client, apiBase, token, chatID, text); err != nil {
-		return errors.New(RedactSecrets(err.Error(), cfg))
+	if len(chatIDs) == 1 {
+		if sendErr := sendOne(ctx, chatIDs[0]); sendErr != nil {
+			return errors.New(RedactSecrets(sendErr.Error(), cfg))
+		}
+		return nil
 	}
-	return nil
+
+	fanoutCtx, cancelFanout := context.WithCancel(ctx)
+	defer cancelFanout()
+	errs := make([]error, len(chatIDs))
+	var (
+		authMu  sync.Mutex
+		authErr error
+		wg      sync.WaitGroup
+	)
+	sem := make(chan struct{}, colabOneMaxRecipientFanout)
+	for i, chatID := range chatIDs {
+		i, chatID := i, chatID
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-fanoutCtx.Done():
+				errs[i] = fanoutCtx.Err()
+				return
+			}
+			if fanoutCtx.Err() != nil {
+				errs[i] = fanoutCtx.Err()
+				return
+			}
+			sendErr := sendOne(fanoutCtx, chatID)
+			errs[i] = sendErr
+			if sendErr != nil {
+				var apiErr *colabOneTelegramAPIError
+				if errors.As(sendErr, &apiErr) && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.ErrorCode == http.StatusUnauthorized) {
+					authMu.Lock()
+					if authErr == nil {
+						authErr = sendErr
+					}
+					authMu.Unlock()
+					cancelFanout()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if authErr != nil {
+		return errors.New(RedactSecrets(authErr.Error(), cfg))
+	}
+	var (
+		failed   int
+		firstErr error
+	)
+	for _, err := range errs {
+		if err != nil {
+			failed += 1
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if failed == 0 {
+		return nil
+	}
+	return errors.New(RedactSecrets(fmt.Sprintf("Telegram 推送部分或全部失败（%d/%d 失败）：%s", failed, len(chatIDs), firstErr.Error()), cfg))
 }
 
 func (c *colabOneTelegramChannel) sendMessage(
@@ -464,22 +551,27 @@ func colabOneTruncateRunes(s string, max int) string {
 
 func (c *colabOneTelegramChannel) httpClientForConfig(
 	cfg ColabOneNotificationConfig,
+	forbidPrivate bool,
 ) (*http.Client, func(), error) {
-	directClient := func() *http.Client {
+	directClient := func() (*http.Client, func()) {
+		if forbidPrivate {
+			return colabOneBuildPublicDirectHTTPClient(c.baseClient, "notifier_telegram", "Telegram API 地址")
+		}
 		if c.baseClient != nil {
 			copied := *c.baseClient
 			copied.CheckRedirect = colabOneNoRedirect
-			return &copied
+			return &copied, nil
 		}
 		return &http.Client{
 			Timeout:       20 * time.Second,
 			CheckRedirect: colabOneNoRedirect,
-		}
+		}, nil
 	}
 
 	proxyRaw := strings.TrimSpace(cfg.Telegram.ProxyURL)
 	if proxyRaw == "" {
-		return directClient(), nil, nil
+		cl, cleanup := directClient()
+		return cl, cleanup, nil
 	}
 
 	spec, err := assignproxy.ParseAssignProxy(proxyRaw)
@@ -487,36 +579,16 @@ func (c *colabOneTelegramChannel) httpClientForConfig(
 		return nil, nil, err
 	}
 	if spec == nil {
-		return directClient(), nil, nil
+		cl, cleanup := directClient()
+		return cl, cleanup, nil
+	}
+	if forbidPrivate {
+		if err := colabOneValidatePublicHost(spec.Host, "Telegram 代理地址"); err != nil {
+			return nil, nil, err
+		}
 	}
 
-	var (
-		tlsCfg       *tls.Config
-		outLogger    *outboundlog.ColabOneOutboundLogger
-		outComponent string
-	)
-	if c.baseClient != nil {
-		rt := c.baseClient.Transport
-		for depth := 0; depth < 8 && rt != nil; depth++ {
-			if ot, ok := rt.(*outboundlog.ColabOneOutboundTransport); ok && ot != nil {
-				if outLogger == nil && ot.Logger != nil {
-					outLogger = ot.Logger
-					outComponent = ot.Component
-				}
-				rt = ot.Base
-				continue
-			}
-			break
-		}
-		if baseTr, ok := rt.(*http.Transport); ok && baseTr != nil && baseTr.TLSClientConfig != nil {
-			tlsCfg = baseTr.TLSClientConfig.Clone()
-		}
-	}
-	if tlsCfg == nil {
-		tlsCfg = &tls.Config{
-			MinVersion: tls.VersionTLS12,
-		}
-	}
+	tlsCfg, outLogger, outComponent := colabOneExtractBaseTransportInfo(c.baseClient)
 
 	tr := &http.Transport{
 		TLSClientConfig:       tlsCfg,
@@ -532,7 +604,7 @@ func (c *colabOneTelegramChannel) httpClientForConfig(
 			if network != "" && !strings.HasPrefix(network, "tcp") {
 				return nil, fmt.Errorf("SOCKS5 代理不支持网络类型 %s", network)
 			}
-			return colabOneDialSOCKS5(ctx, *spec, addr, 15*time.Second)
+			return colabOneDialSOCKS5(ctx, *spec, addr, 15*time.Second, forbidPrivate)
 		}
 	} else {
 		proxyHost := net.JoinHostPort(spec.Host, strconv.Itoa(spec.Port))
@@ -544,10 +616,16 @@ func (c *colabOneTelegramChannel) httpClientForConfig(
 			proxyURL.User = url.UserPassword(spec.Username, spec.Password)
 		}
 		tr.Proxy = http.ProxyURL(proxyURL)
-		tr.DialContext = (&net.Dialer{
-			Timeout:   15 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext
+		if forbidPrivate {
+			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return colabOneDialPublicContext(ctx, network, addr, 15*time.Second, "Telegram 代理地址")
+			}
+		} else {
+			tr.DialContext = (&net.Dialer{
+				Timeout:   15 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext
+		}
 	}
 
 	var finalRT http.RoundTripper = tr
@@ -580,6 +658,7 @@ func colabOneDialSOCKS5(
 	spec assignproxy.ColabOneAssignProxySpec,
 	targetAddr string,
 	connectTimeout time.Duration,
+	forbidPrivate bool,
 ) (net.Conn, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -587,6 +666,11 @@ func colabOneDialSOCKS5(
 	targetHost, portStr, err := net.SplitHostPort(targetAddr)
 	if err != nil {
 		return nil, fmt.Errorf("无效的目标地址：%w", err)
+	}
+	if forbidPrivate {
+		if err := colabOneValidatePublicHost(targetHost, "Telegram API 地址"); err != nil {
+			return nil, err
+		}
 	}
 	targetPort, err := strconv.Atoi(portStr)
 	if err != nil || targetPort < 1 || targetPort > 65535 {
@@ -601,8 +685,13 @@ func colabOneDialSOCKS5(
 	defer cancel()
 
 	proxyAddr := net.JoinHostPort(spec.Host, strconv.Itoa(spec.Port))
-	dialer := &net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}
-	conn, err := dialer.DialContext(dialCtx, "tcp", proxyAddr)
+	var conn net.Conn
+	if forbidPrivate {
+		conn, err = colabOneDialPublicContext(dialCtx, "tcp", proxyAddr, connectTimeout, "Telegram 代理地址")
+	} else {
+		dialer := &net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}
+		conn, err = dialer.DialContext(dialCtx, "tcp", proxyAddr)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("连接 SOCKS5 代理失败：%w", err)
 	}

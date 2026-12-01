@@ -69,9 +69,25 @@ const (
 
 // Default remote notification endpoints.
 const (
-	COLABONE_DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
-	COLABONE_DEFAULT_BARK_SERVER_URL   = "https://api.day.app"
+	COLABONE_DEFAULT_TELEGRAM_API_BASE   = "https://api.telegram.org"
+	COLABONE_DEFAULT_BARK_SERVER_URL     = "https://api.day.app"
+	COLABONE_MAX_NOTIFICATION_RECIPIENTS = 20
 )
+
+// ColabOneBarkTarget represents one resolved Bark push destination.
+type ColabOneBarkTarget struct {
+	ServerURL string
+	DeviceKey string
+}
+
+// ColabOnePatchOptions controls validation rules for ApplyPatchWithOptions.
+type ColabOnePatchOptions struct {
+	// ForbidPrivateEndpoints rejects loopback, LAN, link-local, and non-global
+	// hosts/URLs (used for guest workflow share notification settings).
+	ForbidPrivateEndpoints bool
+	// RemoteOnly disables host desktop system notification mutations.
+	RemoteOnly bool
+}
 
 // Secret field IDs stored in ColabOne's encrypted credential vault.
 const (
@@ -324,17 +340,17 @@ func DefaultConfig() ColabOneNotificationConfig {
 	}
 }
 
-// TelegramConfigured reports whether Telegram has the required bot token and chat ID.
+// TelegramConfigured reports whether Telegram has the required bot token and at least one chat ID.
 func (c ColabOneNotificationConfig) TelegramConfigured() bool {
 	tok := strings.TrimSpace(c.Telegram.BotToken)
-	chatID := strings.TrimSpace(c.Telegram.ChatID)
-	if tok == "" || chatID == "" {
+	if tok == "" {
 		return false
 	}
 	if err := colabOneValidateTelegramBotToken(tok); err != nil {
 		return false
 	}
-	if err := colabOneRejectControlOrSpace(chatID, "Telegram Chat ID"); err != nil {
+	chatIDs, err := ParseTelegramChatIDs(c.Telegram.ChatID)
+	if err != nil || len(chatIDs) == 0 {
 		return false
 	}
 	if strings.TrimSpace(c.Telegram.APIBaseURL) != "" {
@@ -345,20 +361,16 @@ func (c ColabOneNotificationConfig) TelegramConfigured() bool {
 	return true
 }
 
-// BarkConfigured reports whether Bark has a valid server URL and device key.
+// BarkConfigured reports whether Bark has a valid default server URL and at least one device key/endpoint.
 func (c ColabOneNotificationConfig) BarkConfigured() bool {
-	key := strings.TrimSpace(c.Bark.DeviceKey)
-	if key == "" || strings.ContainsRune(key, '/') {
-		return false
-	}
-	if err := colabOneRejectControlOrSpace(key, "Bark Device Key"); err != nil {
-		return false
-	}
 	if strings.TrimSpace(c.Bark.ServerURL) != "" {
 		clean, err := colabOneNormalizeBarkBaseURL(c.Bark.ServerURL)
-		return err == nil && clean != ""
+		if err != nil || clean == "" {
+			return false
+		}
 	}
-	return COLABONE_DEFAULT_BARK_SERVER_URL != ""
+	targets, err := ParseBarkTargets(c.Bark.ServerURL, c.Bark.DeviceKey)
+	return err == nil && len(targets) > 0
 }
 
 // EmailConfigured reports whether Email has all required SMTP server, sender, and recipient fields.
@@ -610,7 +622,11 @@ func (c ColabOneNotificationConfig) PublicView(systemSupported bool) map[string]
 
 	hasBotToken := strings.TrimSpace(c.Telegram.BotToken) != ""
 	hasProxy := strings.TrimSpace(c.Telegram.ProxyURL) != ""
-	hasDeviceKey := strings.TrimSpace(c.Bark.DeviceKey) != ""
+	barkTargets, _ := ParseBarkTargets(barkServer, c.Bark.DeviceKey)
+	hasDeviceKey := len(barkTargets) > 0 || strings.TrimSpace(c.Bark.DeviceKey) != ""
+	maskedBarkKey := colabOneMaskBarkTargets(barkServer, barkTargets, c.Bark.DeviceKey)
+	tgChatIDs, _ := ParseTelegramChatIDs(c.Telegram.ChatID)
+	emailRecipients, _ := colabOneParseEmailRecipients(c.Email.ToAddresses)
 	hasPassword := c.Email.Password != ""
 
 	return map[string]any{
@@ -629,6 +645,7 @@ func (c ColabOneNotificationConfig) PublicView(systemSupported bool) map[string]
 			"has_bot_token":      hasBotToken,
 			"masked_bot_token":   MaskSecret(c.Telegram.BotToken),
 			"chat_id":            strings.TrimSpace(c.Telegram.ChatID),
+			"recipient_count":    len(tgChatIDs),
 			"api_base_url":       strings.TrimRight(strings.TrimSpace(c.Telegram.APIBaseURL), "/"),
 			"has_proxy":          hasProxy,
 			"masked_proxy_url":   colabOneMaskProxyURL(c.Telegram.ProxyURL),
@@ -639,7 +656,8 @@ func (c ColabOneNotificationConfig) PublicView(systemSupported bool) map[string]
 			"configured":        c.BarkConfigured(),
 			"server_url":        barkServer,
 			"has_device_key":    hasDeviceKey,
-			"masked_device_key": MaskSecret(c.Bark.DeviceKey),
+			"masked_device_key": maskedBarkKey,
+			"recipient_count":   len(barkTargets),
 			"group":             strings.TrimSpace(c.Bark.Group),
 			"sound":             strings.TrimSpace(c.Bark.Sound),
 			"level":             strings.TrimSpace(c.Bark.Level),
@@ -655,6 +673,7 @@ func (c ColabOneNotificationConfig) PublicView(systemSupported bool) map[string]
 			"from_address":        strings.TrimSpace(c.Email.FromAddress),
 			"from_name":           strings.TrimSpace(c.Email.FromName),
 			"to_addresses":        strings.TrimSpace(c.Email.ToAddresses),
+			"recipient_count":     len(emailRecipients),
 			"embed_preview_image": c.Email.EmbedPreviewImage,
 		},
 	}
@@ -745,9 +764,171 @@ func ParseBarkEndpoint(raw string) (serverURL, deviceKey string, err error) {
 	return serverURL, key, nil
 }
 
+func colabOneSplitRecipientTokens(raw string, label string) ([]string, error) {
+	if !utf8.ValidString(raw) {
+		return nil, fmt.Errorf("%s包含非法字符", label)
+	}
+	for _, r := range raw {
+		if r == '\r' || r == '\n' || r == '\t' {
+			continue
+		}
+		if unicode.IsControl(r) {
+			return nil, fmt.Errorf("%s不能包含换行或控制字符", label)
+		}
+	}
+	hasLineBreak := strings.ContainsAny(raw, "\r\n")
+	normalized := strings.NewReplacer("\r\n", ",", "\n", ",", "\r", ",", ";", ",", "，", ",", "；", ",").Replace(raw)
+	parts := strings.Split(normalized, ",")
+	tokens := make([]string, 0, len(parts))
+	for _, part := range parts {
+		tok := strings.TrimSpace(part)
+		if tok != "" {
+			tokens = append(tokens, tok)
+		}
+	}
+	if len(tokens) == 0 && hasLineBreak {
+		return nil, fmt.Errorf("%s不能包含换行或控制字符", label)
+	}
+	return tokens, nil
+}
+
+// ParseTelegramChatIDs parses one or more Telegram Chat IDs / UIDs separated by
+// commas, semicolons, or newlines, deduplicating while preserving order.
+func ParseTelegramChatIDs(raw string) ([]string, error) {
+	tokens, err := colabOneSplitRecipientTokens(raw, "Telegram Chat ID")
+	if err != nil {
+		return nil, err
+	}
+	if len(tokens) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(tokens))
+	out := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if err := colabOneRejectControlOrSpace(tok, "Telegram Chat ID"); err != nil {
+			return nil, err
+		}
+		if _, dup := seen[tok]; dup {
+			continue
+		}
+		seen[tok] = struct{}{}
+		out = append(out, tok)
+		if len(out) > COLABONE_MAX_NOTIFICATION_RECIPIENTS {
+			return nil, fmt.Errorf("Telegram Chat ID 最多支持配置 %d 个接收人", COLABONE_MAX_NOTIFICATION_RECIPIENTS)
+		}
+	}
+	return out, nil
+}
+
+// ParseBarkTargets parses one or more Bark Device Keys or full Bark push URLs
+// (supporting mixed self-hosted and official Bark servers), deduplicated in order.
+func ParseBarkTargets(defaultServerURL, rawKeys string) ([]ColabOneBarkTarget, error) {
+	tokens, err := colabOneSplitRecipientTokens(rawKeys, "Bark Device Key")
+	if err != nil {
+		return nil, err
+	}
+	if len(tokens) == 0 {
+		return nil, nil
+	}
+	fallbackServer := COLABONE_DEFAULT_BARK_SERVER_URL
+	if strings.TrimSpace(defaultServerURL) != "" {
+		cleanServer, srvErr := colabOneNormalizeBarkBaseURL(defaultServerURL)
+		if srvErr != nil {
+			return nil, srvErr
+		}
+		if cleanServer != "" {
+			fallbackServer = cleanServer
+		}
+	}
+	seen := make(map[string]struct{}, len(tokens))
+	out := make([]ColabOneBarkTarget, 0, len(tokens))
+	for _, tok := range tokens {
+		var tgt ColabOneBarkTarget
+		if strings.Contains(tok, "://") {
+			srv, key, parseErr := ParseBarkEndpoint(tok)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			if key == "" {
+				return nil, errors.New("Bark 推送地址中未包含有效的 Device Key")
+			}
+			if srv == "" {
+				srv = fallbackServer
+			}
+			tgt = ColabOneBarkTarget{ServerURL: srv, DeviceKey: key}
+		} else {
+			if err := colabOneRejectControlOrSpace(tok, "Bark Device Key"); err != nil {
+				return nil, err
+			}
+			if strings.ContainsRune(tok, '/') {
+				return nil, errors.New("Bark Device Key 不能包含斜杠，若需填写完整地址请包含 https:// 前缀")
+			}
+			tgt = ColabOneBarkTarget{ServerURL: fallbackServer, DeviceKey: tok}
+		}
+		dedupeKey := strings.ToLower(tgt.ServerURL) + "\x00" + tgt.DeviceKey
+		if _, dup := seen[dedupeKey]; dup {
+			continue
+		}
+		seen[dedupeKey] = struct{}{}
+		out = append(out, tgt)
+		if len(out) > COLABONE_MAX_NOTIFICATION_RECIPIENTS {
+			return nil, fmt.Errorf("Bark 推送目标最多支持配置 %d 个接收人", COLABONE_MAX_NOTIFICATION_RECIPIENTS)
+		}
+	}
+	return out, nil
+}
+
+func colabOneFormatBarkStoredKeys(defaultServerURL string, targets []ColabOneBarkTarget) string {
+	if len(targets) == 0 {
+		return ""
+	}
+	effDefault := colabOneEffectiveBarkServerURL(defaultServerURL)
+	parts := make([]string, 0, len(targets))
+	for _, tgt := range targets {
+		if strings.EqualFold(colabOneEffectiveBarkServerURL(tgt.ServerURL), effDefault) {
+			parts = append(parts, tgt.DeviceKey)
+		} else {
+			parts = append(parts, strings.TrimRight(tgt.ServerURL, "/")+"/"+tgt.DeviceKey)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func colabOneMaskBarkTargets(defaultServerURL string, targets []ColabOneBarkTarget, rawFallback string) string {
+	if len(targets) == 0 {
+		return MaskSecret(rawFallback)
+	}
+	if len(targets) == 1 {
+		return MaskSecret(targets[0].DeviceKey)
+	}
+	effDefault := colabOneEffectiveBarkServerURL(defaultServerURL)
+	parts := make([]string, 0, len(targets))
+	for _, tgt := range targets {
+		maskedKey := MaskSecret(tgt.DeviceKey)
+		if !strings.EqualFold(colabOneEffectiveBarkServerURL(tgt.ServerURL), effDefault) {
+			if u, err := url.Parse(tgt.ServerURL); err == nil && u.Host != "" {
+				parts = append(parts, u.Host+"/"+maskedKey)
+				continue
+			}
+		}
+		parts = append(parts, maskedKey)
+	}
+	return strings.Join(parts, ", ")
+}
+
 // ApplyPatch validates and applies a partial update map to cur, returning the updated
 // configuration or a clear user-facing validation error without mutating cur.
 func ApplyPatch(cur ColabOneNotificationConfig, payload map[string]any) (ColabOneNotificationConfig, error) {
+	return ApplyPatchWithOptions(cur, payload, ColabOnePatchOptions{})
+}
+
+// ApplyPatchWithOptions validates and applies a partial update map to cur using
+// optional security constraints (such as blocking private/loopback endpoints for guests).
+func ApplyPatchWithOptions(
+	cur ColabOneNotificationConfig,
+	payload map[string]any,
+	opts ColabOnePatchOptions,
+) (ColabOneNotificationConfig, error) {
 	next := cur
 	if strings.TrimSpace(next.Bark.ServerURL) == "" {
 		next.Bark.ServerURL = COLABONE_DEFAULT_BARK_SERVER_URL
@@ -757,6 +938,9 @@ func ApplyPatch(cur ColabOneNotificationConfig, payload map[string]any) (ColabOn
 	}
 	if strings.TrimSpace(next.Email.Security) == "" {
 		next.Email.Security = "tls"
+	}
+	if opts.RemoteOnly {
+		next.System.Enabled = false
 	}
 
 	if payload == nil {
@@ -800,25 +984,29 @@ func ApplyPatch(cur ColabOneNotificationConfig, payload map[string]any) (ColabOn
 	}
 
 	if rawSys, exists := payload["system"]; exists && rawSys != nil {
-		sysMap, ok := rawSys.(map[string]any)
-		if !ok {
-			return cur, errors.New("system 配置格式不合法")
-		}
-		clearFlag, _, err := colabOneRequireBoolField(sysMap, "clear")
-		if err != nil {
-			return cur, err
-		}
-		enabledVal, hasEnabled, err := colabOneRequireBoolField(sysMap, "enabled")
-		if err != nil {
-			return cur, err
-		}
-		if clearFlag && hasEnabled && enabledVal {
-			return cur, errors.New("不能同时清除并启用系统桌面通知渠道")
-		}
-		if clearFlag {
+		if opts.RemoteOnly {
 			next.System = ColabOneSystemChannelConfig{Enabled: false}
-		} else if hasEnabled {
-			next.System.Enabled = enabledVal
+		} else {
+			sysMap, ok := rawSys.(map[string]any)
+			if !ok {
+				return cur, errors.New("system 配置格式不合法")
+			}
+			clearFlag, _, err := colabOneRequireBoolField(sysMap, "clear")
+			if err != nil {
+				return cur, err
+			}
+			enabledVal, hasEnabled, err := colabOneRequireBoolField(sysMap, "enabled")
+			if err != nil {
+				return cur, err
+			}
+			if clearFlag && hasEnabled && enabledVal {
+				return cur, errors.New("不能同时清除并启用系统桌面通知渠道")
+			}
+			if clearFlag {
+				next.System = ColabOneSystemChannelConfig{Enabled: false}
+			} else if hasEnabled {
+				next.System.Enabled = enabledVal
+			}
 		}
 	}
 
@@ -866,6 +1054,12 @@ func ApplyPatch(cur ColabOneNotificationConfig, payload map[string]any) (ColabOn
 	}
 	if (emailTouched || (!cur.Email.Enabled && next.Email.Enabled)) && next.Email.Enabled && !next.EmailConfigured() {
 		return cur, errors.New("请先完善邮件 SMTP 服务器、发件人账号与收件人邮箱")
+	}
+
+	if opts.ForbidPrivateEndpoints {
+		if err := colabOneValidateGuestPublicConfig(next); err != nil {
+			return cur, err
+		}
 	}
 
 	return next, nil
@@ -936,16 +1130,11 @@ func colabOneApplyTelegramPatch(dst *ColabOneTelegramChannelConfig, m map[string
 	}
 
 	if hasChatID {
-		if strings.ContainsAny(rawChatID, "\r\n\x00") {
-			return errors.New("Telegram Chat ID 不能包含换行或控制字符")
+		chatIDs, err := ParseTelegramChatIDs(rawChatID)
+		if err != nil {
+			return err
 		}
-		trimmed := strings.TrimSpace(rawChatID)
-		if trimmed != "" {
-			if err := colabOneRejectControlOrSpace(trimmed, "Telegram Chat ID"); err != nil {
-				return err
-			}
-		}
-		dst.ChatID = trimmed
+		dst.ChatID = strings.Join(chatIDs, ", ")
 	}
 
 	if hasAPIBase {
@@ -1045,9 +1234,6 @@ func colabOneApplyBarkPatch(dst *ColabOneBarkChannelConfig, m map[string]any) er
 	if hasServerKey && strings.ContainsAny(rawServerOrig, "\r\n\x00") {
 		return errors.New("Bark 服务器地址不能包含换行或控制字符")
 	}
-	if hasDeviceKey && strings.ContainsAny(rawDeviceKeyOrig, "\r\n\x00") {
-		return errors.New("Bark Device Key 不能包含换行或控制字符")
-	}
 
 	rawEndpoint := strings.TrimSpace(rawEndpointOrig)
 	rawServer := strings.TrimSpace(rawServerOrig)
@@ -1096,27 +1282,21 @@ func colabOneApplyBarkPatch(dst *ColabOneBarkChannelConfig, m map[string]any) er
 		}
 	}
 
-	if hasDeviceKey && rawDeviceKey != "" {
-		if strings.Contains(rawDeviceKey, "://") {
-			srv, key, err := ParseBarkEndpoint(rawDeviceKeyOrig)
-			if err != nil {
-				return err
+	if hasDeviceKey {
+		targets, err := ParseBarkTargets(dst.ServerURL, rawDeviceKeyOrig)
+		if err != nil {
+			return err
+		}
+		if rawDeviceKey != "" && len(targets) == 0 {
+			return errors.New("请先填写 Bark 推送地址或 Device Key")
+		}
+		if len(targets) > 0 {
+			if len(targets) == 1 && strings.Contains(rawDeviceKey, "://") && (!hasServerKey || rawServer == "") && !endpointUsed {
+				dst.ServerURL = targets[0].ServerURL
+				dst.DeviceKey = targets[0].DeviceKey
+			} else {
+				dst.DeviceKey = colabOneFormatBarkStoredKeys(dst.ServerURL, targets)
 			}
-			if key == "" {
-				return errors.New("Bark 推送地址中未包含有效的 Device Key")
-			}
-			dst.DeviceKey = key
-			if srv != "" && (!hasServerKey || rawServer == "") && !endpointUsed {
-				dst.ServerURL = srv
-			}
-		} else {
-			if err := colabOneRejectControlOrSpace(rawDeviceKey, "Bark Device Key"); err != nil {
-				return err
-			}
-			if strings.ContainsRune(rawDeviceKey, '/') {
-				return errors.New("Bark Device Key 不能包含斜杠，若需填写完整地址请包含 https:// 前缀")
-			}
-			dst.DeviceKey = rawDeviceKey
 		}
 	}
 
@@ -1401,6 +1581,23 @@ func RedactSecrets(msg string, cfg ColabOneNotificationConfig) string {
 	}
 	if key := strings.TrimSpace(cfg.Bark.DeviceKey); key != "" {
 		addSecret(key, "[REDACTED]")
+		if targets, err := ParseBarkTargets(cfg.Bark.ServerURL, key); err == nil {
+			for _, tgt := range targets {
+				if tgt.DeviceKey != "" {
+					addSecret(tgt.DeviceKey, "[REDACTED]")
+					if tgt.ServerURL != "" {
+						addSecret(strings.TrimRight(tgt.ServerURL, "/")+"/"+tgt.DeviceKey, "[REDACTED]")
+					}
+				}
+			}
+		}
+		if rawTokens, err := colabOneSplitRecipientTokens(key, "Bark Device Key"); err == nil {
+			for _, tok := range rawTokens {
+				if tok != "" {
+					addSecret(tok, "[REDACTED]")
+				}
+			}
+		}
 	}
 	if cfg.Email.Password != "" {
 		addSecret(cfg.Email.Password, "[REDACTED]")
@@ -1706,6 +1903,9 @@ func colabOneParseEmailRecipients(raw string) ([]string, error) {
 		}
 		seen[key] = struct{}{}
 		out = append(out, addr)
+		if len(out) > COLABONE_MAX_NOTIFICATION_RECIPIENTS {
+			return nil, fmt.Errorf("收件人邮箱最多支持配置 %d 个接收人", COLABONE_MAX_NOTIFICATION_RECIPIENTS)
+		}
 	}
 	if len(out) == 0 {
 		return nil, errors.New("请至少填写一个有效的收件人邮箱")

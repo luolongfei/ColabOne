@@ -83,6 +83,7 @@ func colabOneMethodTimeout(method string) time.Duration {
 		"api.key", "api.tunnel_token", "comfyui.canvas.tunnel_token", "settings.hf_token",
 		"settings.assign_proxy", "settings.assign_proxy.test",
 		"notifications.save", "notifications.secret",
+		"share.notifications.get", "share.notifications.save",
 		"desktop.shortcuts",
 		"comfyui.draft.get", "comfyui.draft.save", "comfyui.draft.clear", "comfyui.draft.media.delete",
 		"comfyui.tts.preview.cache.lookup", "comfyui.tts.preview.cache.read",
@@ -103,7 +104,7 @@ func colabOneMethodTimeout(method string) time.Duration {
 		"runtime.share_policy", "runtime.share_force_release",
 		"share.cleanup", "share.guest_config.summary":
 		return 30 * time.Second
-	case "notifications.test", "comfyui.live.avatars.delete", "comfyui.live.driving.delete",
+	case "notifications.test", "share.notifications.test", "comfyui.live.avatars.delete", "comfyui.live.driving.delete",
 		"ai.providers.test":
 		// 30s DELETE RPC + RefreshRemote headroom, or notification/provider network round-trip.
 		return 45 * time.Second

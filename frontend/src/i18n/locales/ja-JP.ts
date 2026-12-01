@@ -3563,6 +3563,87 @@ export const jaJPMessages: ColabOneMessages = {
     "宛先メールアドレスを少なくとも 1 件入力してください",
   "notifications.valEmailInvalidRecipients":
     "宛先メールアドレスの形式が正しくありません。カンマまたはセミコロンで区切って確認してください",
+  "notifications.valTelegramInvalidChatId":
+    "Telegram Chat ID の形式が無効です。余分な空白がないか確認してください",
+  "notifications.valBarkInvalidKey":
+    "無効な Bark Device Key またはプッシュ URL が含まれています",
+  "notifications.valTooManyRecipients":
+    "宛先数が上限を超えています（最大 20 件）",
+  "notifications.recipientsCountTag": "{count} 件の宛先",
+  "notifications.barkPriorityTag": "おすすめ",
+  "notifications.barkMultiKeyPlaceholder":
+    "1 つ以上の Device Key または完全な Bark プッシュ URL を入力（カンマ・改行区切り）",
+  "notifications.barkMultiKeyHint":
+    "複数宛先に対応：カンマや改行で複数の Key を指定でき、別サーバーの完全なプッシュ URL も混在可能です",
+  "notifications.telegramMultiChatIdPlaceholder":
+    "例: 123456789, -1001234567890（カンマ・改行区切りで複数 UID 指定可）",
+  "notifications.telegramMultiChatIdHint":
+    "複数宛先に対応：ユーザー UID、グループ ID、または @username をカンマ・改行で区切って入力してください",
+  "notifications.browserTitle": "ブラウザ通知",
+  "notifications.browserDesc":
+    "このブラウザでデスクトップ通知を直接表示し、クリックですぐにページへ戻れます。",
+  "notifications.browserSwitchAria": "ブラウザ通知を有効にする",
+  "notifications.browserStatusGranted": "許可済み",
+  "notifications.browserStatusDefault": "未許可",
+  "notifications.browserStatusDenied": "ブロック中",
+  "notifications.browserStatusInsecure": "HTTPS が必要",
+  "notifications.browserStatusUnsupported": "非対応",
+  "notifications.browserRequestBtn": "許可する",
+  "notifications.browserTestBtn": "テスト送信",
+  "notifications.browserUnfocusedTitle":
+    "タブがバックグラウンドまたは非アクティブのときのみ通知",
+  "notifications.browserUnfocusedDesc":
+    "このタブを閲覧中は静かに保ち、別タブへ切り替えたときや最小化時に通知します。",
+  "notifications.browserInsecureHint":
+    "ブラウザ通知は HTTPS または localhost でのみ利用できます。HTTP 環境では下の Bark などのプッシュ通知をご利用ください。",
+  "notifications.browserDeniedHint":
+    "このサイトの通知権限が拒否されています。ブラウザのサイト設定から通知を許可してください。",
+  "notifications.browserUnsupportedHint":
+    "このブラウザはネイティブ Web 通知に対応していません。下の Bark・Telegram・メール通知をご利用ください。",
+  "notifications.browserPermissionGrantedToast": "ブラウザ通知を有効にしました",
+  "notifications.browserPermissionDeniedToast":
+    "ブラウザ通知が許可されませんでした。ブラウザのサイト設定をご確認ください",
+  "notifications.browserTestTitle": "ColabOne ブラウザ通知テスト",
+  "notifications.browserTestBody":
+    "正常に設定されました。GPU 割り当て完了やワークフロー完了時にこのブラウザへ通知します。",
+  "notifications.browserTestSentToast": "ブラウザテスト通知を送信しました",
+  "notifications.browserTestFailedToast":
+    "ブラウザ通知を表示できませんでした。ブラウザまたは OS の通知権限をご確認ください",
+  "notifications.browserGpuReadyTitle": "{gpu} GPU の準備が完了しました",
+  "notifications.browserGpuReadyBody":
+    "クラウド GPU の割り当てが完了しました。クリックしてページへ戻りワークフローを実行できます。",
+  "notifications.browserGpuFailedTitle": "{gpu} GPU の割り当てに失敗しました",
+  "notifications.browserGpuFailedBody": "GPU の割り当てに失敗しました：{reason}",
+  "notifications.browserGpuFailedBodyFallback":
+    "クラウド GPU の割り当てを完了できませんでした。ページに戻って詳細をご確認ください。",
+  "notifications.browserGpuDisconnectedTitle":
+    "{gpu} クラウド GPU 接続が切断されました",
+  "notifications.browserGpuDisconnectedBody":
+    "クラウド GPU との接続が切断されました。ページに戻って状態をご確認ください。",
+  "notifications.browserGpuReleasedTitle": "クラウド GPU が自動解放されました",
+  "notifications.browserGpuReleasedBody":
+    "リモート計算セッションが自動終了しました。必要に応じて GPU を再起動してください。",
+  "notifications.browserTaskCompletedTitle": "作品が完成しました：{name}",
+  "notifications.browserTaskCompletedBody":
+    "{count} 件の作品が生成されました。クリックして結果を表示します。",
+  "notifications.browserTaskFailedTitle": "作品の生成に失敗しました：{name}",
+  "notifications.browserTaskFailedBody": "実行エラー：{reason}",
+  "notifications.browserTaskFailedBodyFallback":
+    "ワークフローの実行に失敗しました。クリックして詳細をご確認ください。",
+  "workflowShare.guestNotifyBtn": "通知設定",
+  "workflowShare.guestNotifyModalTitle": "ワークフロー通知設定",
+  "workflowShare.guestNotifyModalDesc":
+    "ここでのプッシュ通知設定はこの共有ワークフロー専用で独立して動作し、管理者側とは完全に分離されます。Bark・Telegram・メールで複数宛先を設定できます。",
+  "workflowShare.guestNotifyEventGpuDesc": "GPU の割り当て成功・失敗・自動解放",
+  "workflowShare.guestNotifyEventTaskDesc": "ワークフローの作品生成完了",
+  "workflowShare.guestNotifyEventAlertDesc":
+    "ワークフローの失敗や GPU の予期せぬ切断",
+  "workflowShare.guestNotifyRemoteSectionTitle":
+    "リモートプッシュ通知（独立設定）",
+  "workflowShare.guestNotifyOtherChannelsHint": "その他の任意チャネル",
+  "workflowShare.guestNotifyActiveCount": "{count} 件の通知が有効",
+  "workflowShare.guestNotifyPublicEndpointHint":
+    "セキュリティ制限：共有ページのプッシュ通知は公開アドレスのみ許可され、ローカルや LAN アドレスは使用できません。",
 
   // Workflow Share Live Visitors, IP Blocklist, Audit Logs & Admin Output Sharing
   "outputShare.sourceWorkflowShareBadge": "ワークフロー共有元：{name}",

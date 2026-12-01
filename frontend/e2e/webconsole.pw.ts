@@ -620,6 +620,12 @@ test("web console browser mode runs over HTTP without window.mygo, hides host-on
   await expect(page.getByTestId("workflow-share-local-origin-hint")).toContainText(
     "请在宿主机客户端设置中配置公网域名",
   );
+  const demoWfItem = page.getByTestId("workflow-share-wf-wf-demo");
+  await expect(demoWfItem).not.toHaveClass(/is-selected/);
+  await expect(demoWfItem.locator('input[type="checkbox"]')).not.toBeChecked();
+  await expect(page.getByTestId("workflow-share-create-btn")).toBeEnabled();
+  await demoWfItem.click();
+  await expect(demoWfItem).toHaveClass(/is-selected/);
   await page.getByTestId("workflow-share-label-input").fill("Mobile Client Link");
   await page.getByTestId("workflow-share-create-btn").click();
   await expect(page.getByTestId("workflow-share-created-card")).toBeVisible();

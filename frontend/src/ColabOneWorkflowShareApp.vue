@@ -20,6 +20,7 @@ import {
 } from "ant-design-vue";
 import {
   PhArrowsClockwise,
+  PhBellRinging,
   PhCheckCircle,
   PhCpu,
   PhHourglassMedium,
@@ -39,7 +40,14 @@ import {
 import rawAppIcon from "../../console/resources/icon.svg?raw";
 import ColabOneAIProviderModal from "./ColabOneAIProviderModal.vue";
 import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
+import ColabOneGuestNotificationsModal from "./ColabOneGuestNotificationsModal.vue";
+import {
+  createColabOneBrowserNotificationManager,
+  createColabOneBrowserNotifyTracker,
+} from "./colabOneBrowserNotifications";
 import { colabOneAntdWave } from "./colabOneMotion";
+import { normalizeColabOneNotificationSettings } from "./colabOneNotifications";
+import { COLABONE_STORAGE_KEYS } from "./storage";
 import { resolveColabOneGpuBrand } from "./colabOneBrandIcons";
 import ColabOneToastHost from "./ColabOneToastHost.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
@@ -538,6 +546,106 @@ const guestHasAnyApiConfigured = computed(() =>
 );
 const guestApiModalOpen = ref(false);
 
+const guestNotificationsOverride = ref<
+  import("./types").ColabOneNotificationSettings | null
+>(null);
+const guestEffectiveNotifications = computed(() =>
+  normalizeColabOneNotificationSettings(
+    guestNotificationsOverride.value || snapshot.value.notifications || null,
+  ),
+);
+const guestNotificationsModalOpen = ref(false);
+
+const browserNotify = createColabOneBrowserNotificationManager(
+  `${COLABONE_STORAGE_KEYS.workflowShareBrowserNotificationsPrefix}default`,
+);
+const browserNotifyTracker = createColabOneBrowserNotifyTracker();
+
+const guestHasAnyNotifyActive = computed(() => {
+  const s = guestEffectiveNotifications.value;
+  return Boolean(
+    browserNotify.isActive.value ||
+      (s.bark.configured && s.bark.enabled) ||
+      (s.telegram.configured && s.telegram.enabled) ||
+      (s.email.configured && s.email.enabled),
+  );
+});
+
+watch(
+  activeShareId,
+  (sid) => {
+    const clean = (sid || "").trim();
+    if (clean) {
+      browserNotify.setStorageKey(
+        `${COLABONE_STORAGE_KEYS.workflowShareBrowserNotificationsPrefix}${clean}`,
+      );
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  () => JSON.stringify(snapshot.value.notifications),
+  () => {
+    guestNotificationsOverride.value = null;
+  },
+);
+
+function handleGuestNotificationsUpdated(
+  next: import("./types").ColabOneNotificationSettings,
+) {
+  guestNotificationsOverride.value = next;
+  void syncNow();
+}
+
+async function handleGuestToggleBrowserNotify(enabled: boolean) {
+  const perm = await browserNotify.setEnabled(enabled);
+  if (enabled) {
+    if (perm === "granted") {
+      handleNotify(t("notifications.browserPermissionGrantedToast"), "success");
+    } else if (perm === "denied") {
+      handleNotify(t("notifications.browserPermissionDeniedToast"), "warning");
+    }
+  }
+}
+
+function handleGuestToggleBrowserUnfocused(onlyWhenUnfocused: boolean) {
+  browserNotify.setOnlyWhenUnfocused(onlyWhenUnfocused);
+}
+
+async function handleGuestRequestBrowserPermission() {
+  const perm = await browserNotify.setEnabled(true);
+  if (perm === "granted") {
+    handleNotify(t("notifications.browserPermissionGrantedToast"), "success");
+  } else if (perm === "denied") {
+    handleNotify(t("notifications.browserPermissionDeniedToast"), "warning");
+  }
+}
+
+function handleGuestTestBrowserNotify() {
+  const sent = browserNotify.send({
+    title: t("notifications.browserTestTitle"),
+    body: t("notifications.browserTestBody"),
+    force: true,
+  });
+  handleNotify(
+    sent
+      ? t("notifications.browserTestSentToast")
+      : t("notifications.browserTestFailedToast"),
+    sent ? "success" : "warning",
+  );
+}
+
+function openGuestNotificationsModal() {
+  browserNotify.refreshPermission();
+  guestNotificationsModalOpen.value = true;
+}
+
+function handleGuestBrowserPermissionRefresh() {
+  if (typeof document !== "undefined" && document.hidden) return;
+  browserNotify.refreshPermission();
+}
+
 const selectedShareGpu = ref<string>("T4");
 const selectedShareIdlePolicy = ref<string>("30");
 const gpuActionBusy = ref(false);
@@ -668,6 +776,9 @@ async function handleGuestStartGpu() {
   ) {
     return;
   }
+  // Request browser notification permission right inside the user click gesture (non-blocking)
+  // so the browser can alert the user as soon as cloud GPU allocation finishes or fails.
+  void browserNotify.promptOnGpuStartIfNeeded();
   gpuActionBusy.value = true;
   gpuStartingRequest.value = true;
   try {
@@ -698,6 +809,7 @@ async function handleGuestStartGpu() {
 
 async function handleGuestCancelStartGpu() {
   if (gpuActionBusy.value || !shareRuntimeOp.value?.cancellable) return;
+  browserNotifyTracker.markManualGpuCancel();
   gpuActionBusy.value = true;
   try {
     await colabOneCommand("runtime.start.cancel", {});
@@ -712,6 +824,7 @@ async function handleGuestCancelStartGpu() {
 
 async function handleGuestStopGpu() {
   if (gpuActionBusy.value || !shareCanStopGpu.value) return;
+  browserNotifyTracker.markManualGpuStop();
   gpuActionBusy.value = true;
   try {
     await colabOneCommand("runtime.release", {});
@@ -869,6 +982,149 @@ watch(
               : t("comfy.queueTaskFinishedToastSingle", { name });
           },
         });
+      }
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  () =>
+    [
+      hasSnapshot.value && !sessionExpired.value,
+      completedDockScope.value,
+      String(snapshot.value.runtime.id || "").trim(),
+      snapshot.value.runtime.state,
+      String(
+        snapshot.value.runtime.gpu?.name ||
+          snapshot.value.operation?.gpu ||
+          selectedShareGpu.value ||
+          "",
+      ).trim(),
+      Boolean(
+        shareMeta.value?.starting_by_this_share ||
+          shareRuntimeOp.value?.active ||
+          snapshot.value.runtime.state === "starting",
+      ),
+      Boolean(snapshot.value.operation?.cancelling),
+      String(snapshot.value.error || "").trim(),
+      snapshot.value.runtime.tasks,
+      snapshot.value.workflows,
+      snapshot.value.comfy_outputs,
+    ] as const,
+  ([
+    loaded,
+    scope,
+    runtimeId,
+    runtimeState,
+    gpuName,
+    isStarting,
+    isCancelling,
+    errorMessage,
+    tasks,
+    workflows,
+    outputs,
+  ]) => {
+    const events = browserNotifyTracker.sync({
+      loaded,
+      scope,
+      runtimeId,
+      runtimeState,
+      gpuName,
+      isStarting,
+      isCancelling,
+      errorMessage,
+      tasks: tasks || [],
+      workflows: workflows || [],
+      outputs: outputs || [],
+      defaultWorkflowName: t("comfy.defaultWorkflowName"),
+    });
+    if (!events.length) return;
+    const prefs = guestEffectiveNotifications.value;
+    for (const ev of events) {
+      switch (ev.kind) {
+        case "gpu_ready":
+          if (!prefs.notify_gpu) break;
+          browserNotify.send({
+            title: t("notifications.browserGpuReadyTitle", {
+              gpu: ev.gpuName || "GPU",
+            }),
+            body: t("notifications.browserGpuReadyBody"),
+            tag: ev.key,
+          });
+          break;
+        case "gpu_failed": {
+          if (!prefs.notify_gpu && !prefs.notify_alert) break;
+          const cleanReason = ev.reason ? tb(ev.reason) : "";
+          browserNotify.send({
+            title: t("notifications.browserGpuFailedTitle", {
+              gpu: ev.gpuName || "GPU",
+            }),
+            body: cleanReason
+              ? t("notifications.browserGpuFailedBody", { reason: cleanReason })
+              : t("notifications.browserGpuFailedBodyFallback"),
+            tag: ev.key,
+          });
+          break;
+        }
+        case "gpu_disconnected":
+          if (!prefs.notify_alert) break;
+          browserNotify.send({
+            title: t("notifications.browserGpuDisconnectedTitle", {
+              gpu: ev.gpuName || "GPU",
+            }),
+            body: t("notifications.browserGpuDisconnectedBody"),
+            tag: ev.key,
+          });
+          break;
+        case "gpu_released":
+          if (!prefs.notify_gpu) break;
+          browserNotify.send({
+            title: t("notifications.browserGpuReleasedTitle"),
+            body: t("notifications.browserGpuReleasedBody"),
+            tag: ev.key,
+          });
+          break;
+        case "task_completed": {
+          if (!prefs.notify_task) break;
+          const wfLabel = ev.workflowName
+            ? tb(ev.workflowName)
+            : t("comfy.defaultWorkflowName");
+          browserNotify.send({
+            title: t("notifications.browserTaskCompletedTitle", {
+              name: wfLabel,
+            }),
+            body: t("notifications.browserTaskCompletedBody", {
+              count: ev.outputCount,
+            }),
+            tag: ev.key,
+            onClick: () => {
+              guestNotificationsModalOpen.value = false;
+              guestApiModalOpen.value = false;
+              openOutputsDrawer();
+            },
+          });
+          break;
+        }
+        case "task_failed": {
+          if (!prefs.notify_alert && !prefs.notify_task) break;
+          const wfLabel = ev.workflowName
+            ? tb(ev.workflowName)
+            : t("comfy.defaultWorkflowName");
+          const cleanReason = ev.reason ? tb(ev.reason) : "";
+          browserNotify.send({
+            title: t("notifications.browserTaskFailedTitle", {
+              name: wfLabel,
+            }),
+            body: cleanReason
+              ? t("notifications.browserTaskFailedBody", {
+                  reason: cleanReason,
+                })
+              : t("notifications.browserTaskFailedBodyFallback"),
+            tag: ev.key,
+          });
+          break;
+        }
       }
     }
   },
@@ -1303,6 +1559,11 @@ onMounted(() => {
     handleShareAuthRequired,
   );
   window.addEventListener("resize", updateToastLayout, { passive: true });
+  window.addEventListener("focus", handleGuestBrowserPermissionRefresh);
+  document.addEventListener(
+    "visibilitychange",
+    handleGuestBrowserPermissionRefresh,
+  );
   updateToastLayout();
   if (headerRef.value && typeof ResizeObserver !== "undefined") {
     headerResizeObserver = new ResizeObserver(() => {
@@ -1332,6 +1593,11 @@ onUnmounted(() => {
     handleShareAuthRequired,
   );
   window.removeEventListener("resize", updateToastLayout);
+  window.removeEventListener("focus", handleGuestBrowserPermissionRefresh);
+  document.removeEventListener(
+    "visibilitychange",
+    handleGuestBrowserPermissionRefresh,
+  );
   if (drawerHeaderMeasureFrame !== null && typeof window !== "undefined") {
     window.cancelAnimationFrame(drawerHeaderMeasureFrame);
     drawerHeaderMeasureFrame = null;
@@ -1395,6 +1661,25 @@ onUnmounted(() => {
           </div>
 
           <div class="co-share-header-actions">
+            <AButton
+              v-if="!sessionExpired"
+              class="co-share-api-btn co-share-notify-btn"
+              :disabled="connectionLost && !hasSnapshot"
+              :aria-label="t('workflowShare.guestNotifyBtn')"
+              data-testid="workflow-share-notifications-btn"
+              @click="openGuestNotificationsModal"
+            >
+              <template #icon><PhBellRinging :size="15" /></template>
+              <span class="co-share-api-label">
+                {{ t("workflowShare.guestNotifyBtn") }}
+              </span>
+              <span
+                v-if="guestHasAnyNotifyActive"
+                class="co-share-api-dot"
+                aria-hidden="true"
+              />
+            </AButton>
+
             <AButton
               v-if="!sessionExpired && shareAllowExternalApi"
               class="co-share-api-btn"
@@ -2088,6 +2373,22 @@ onUnmounted(() => {
         </ACard>
       </div>
     </div>
+
+    <!-- Guest Per-Share Independent Notification Settings Modal -->
+    <ColabOneGuestNotificationsModal
+      v-if="!sessionExpired"
+      v-model:open="guestNotificationsModalOpen"
+      :settings="guestEffectiveNotifications"
+      :disabled="sharePaused || (connectionLost && !hasSnapshot)"
+      :browser-permission="browserNotify.permission.value"
+      :browser-prefs="browserNotify.prefs.value"
+      @updated="handleGuestNotificationsUpdated"
+      @toggle-browser="handleGuestToggleBrowserNotify"
+      @toggle-browser-unfocused="handleGuestToggleBrowserUnfocused"
+      @request-browser-permission="handleGuestRequestBrowserPermission"
+      @test-browser="handleGuestTestBrowserNotify"
+      @notify="handleNotify"
+    />
 
     <!-- Guest Per-Share External AI Provider Configuration Modal -->
     <ColabOneAIProviderModal

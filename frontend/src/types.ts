@@ -1088,6 +1088,7 @@ export interface ColabOneNotificationTelegramView {
   has_bot_token: boolean;
   masked_bot_token: string;
   chat_id: string;
+  recipient_count?: number;
   api_base_url: string;
   has_proxy: boolean;
   masked_proxy_url: string;
@@ -1099,6 +1100,7 @@ export interface ColabOneNotificationBarkView {
   server_url: string;
   has_device_key: boolean;
   masked_device_key: string;
+  recipient_count?: number;
   group: string;
   sound: string;
   level: string;
@@ -1114,6 +1116,7 @@ export interface ColabOneNotificationEmailView {
   from_address: string;
   from_name: string;
   to_addresses: string;
+  recipient_count?: number;
   embed_preview_image: boolean;
 }
 export interface ColabOneNotificationSettings {
@@ -1122,6 +1125,7 @@ export interface ColabOneNotificationSettings {
   notify_alert: boolean;
   system_only_when_unfocused: boolean;
   remote_only_when_unfocused: boolean;
+  locale?: string;
   system: ColabOneNotificationSystemView;
   telegram: ColabOneNotificationTelegramView;
   bark: ColabOneNotificationBarkView;
@@ -1251,6 +1255,7 @@ export interface ColabOneSnapshot {
     has_auth: boolean;
   };
   notification_settings?: ColabOneNotificationSettings;
+  notifications?: ColabOneNotificationSettings;
   logs: ActivityEntry[];
   runtime: RuntimeStatus;
   models: ModelSpec[];
@@ -1370,6 +1375,7 @@ export const createColabOneDefaultNotificationSettings =
       has_bot_token: false,
       masked_bot_token: "",
       chat_id: "",
+      recipient_count: 0,
       api_base_url: "",
       has_proxy: false,
       masked_proxy_url: "",
@@ -1381,6 +1387,7 @@ export const createColabOneDefaultNotificationSettings =
       server_url: "https://api.day.app",
       has_device_key: false,
       masked_device_key: "",
+      recipient_count: 0,
       group: "ColabOne",
       sound: "",
       level: "",
@@ -1396,6 +1403,7 @@ export const createColabOneDefaultNotificationSettings =
       from_address: "",
       from_name: "ColabOne",
       to_addresses: "",
+      recipient_count: 0,
       embed_preview_image: true,
     },
   });

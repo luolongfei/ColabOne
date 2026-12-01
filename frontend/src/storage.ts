@@ -14,4 +14,7 @@ export const COLABONE_STORAGE_KEYS = {
   comfyDigitalHumanEngine: "colabone.comfy.digital_human.engine",
   workflowShareDigitalHumanEnginePrefix: "colabone.share.digital_human.engine.",
   webConsoleTicketSingleUse: "colabone.web_console.ticket_single_use",
+  webBrowserNotifications: "colabone.web_console.browser_notifications",
+  workflowShareBrowserNotificationsPrefix:
+    "colabone.share.browser_notifications.",
 } as const;

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import {
   Alert as AAlert,
   Button as AButton,
@@ -135,6 +135,7 @@ import {
   colabOneCanManageWorkflowShare,
   type ColabOneWorkflowShareDetailRequest,
 } from "./colabOneWorkflowShareDetail";
+import { scheduleColabOneScrollBanner } from "./colabOneScrollBanner";
 
 defineOptions({
   name: "ColabOneWorkflowShareModal",
@@ -232,7 +233,7 @@ const emit = defineEmits<{
 // ---------------------------------------------------------------------------
 const activeTab = ref<"create" | "manage">("create");
 const selectedWorkflowIds = ref<string[]>([]);
-const userTouchedSelection = ref(false);
+const workflowSectionRef = ref<HTMLElement | null>(null);
 const labelDraft = ref("");
 const titleDraft = ref("");
 const ttlMode = ref<ColabOneWorkflowShareTTLMode>("24h");
@@ -321,6 +322,8 @@ const detailRequests = new ColabOneWorkflowShareDetailScope();
 const modalRequests = new ColabOneWorkflowShareDetailScope();
 let previewAbortController: AbortController | null = null;
 let copySeq = 0;
+let workflowScrollSeq = 0;
+let cancelWorkflowScroll: (() => void) | null = null;
 let isUnmounted = false;
 let escapeBound = false;
 
@@ -432,10 +435,7 @@ const hasInnerOverlayOpen = computed<boolean>(
 );
 
 const canCreate = computed<boolean>(
-  () =>
-    Boolean(props.webConsoleState?.running) &&
-    selectedWorkflowIds.value.length > 0 &&
-    !isMutating.value,
+  () => Boolean(props.webConsoleState?.running) && !isMutating.value,
 );
 
 const visibleCreatedShare = computed<ColabOneWorkflowShareSummary | null>(
@@ -934,7 +934,33 @@ function unbindModalEscape() {
   window.removeEventListener("keydown", onModalKeydown, true);
 }
 
+function cancelPendingWorkflowScroll() {
+  workflowScrollSeq += 1;
+  cancelWorkflowScroll?.();
+  cancelWorkflowScroll = null;
+}
+
+function scrollWorkflowSelectionIntoView() {
+  cancelPendingWorkflowScroll();
+  const seq = workflowScrollSeq;
+  void nextTick(() => {
+    if (
+      isUnmounted ||
+      !props.open ||
+      activeTab.value !== "create" ||
+      seq !== workflowScrollSeq
+    ) {
+      return;
+    }
+    cancelWorkflowScroll = scheduleColabOneScrollBanner(
+      () => workflowSectionRef.value,
+      { topGapPx: 8, bottomGapPx: 12 },
+    );
+  });
+}
+
 function resetCreateForm() {
+  cancelPendingWorkflowScroll();
   labelDraft.value = "";
   titleDraft.value = "";
   ttlMode.value = "24h";
@@ -949,26 +975,14 @@ function resetCreateForm() {
   createAllowDriveExport.value = true;
   createMoreEntitlementsOpen.value = false;
   validationError.value = "";
-  userTouchedSelection.value = false;
-  selectedWorkflowIds.value =
-    studioEntries.value.length > 0
-      ? [entryShareId(studioEntries.value[0])]
-      : [];
+  selectedWorkflowIds.value = [];
 }
 
-function ensureInitialSelection() {
+function pruneSelectedWorkflows() {
   const validIds = new Set(studioEntries.value.map(entryShareId));
   const kept = selectedWorkflowIds.value.filter((id) => validIds.has(id));
   if (kept.length !== selectedWorkflowIds.value.length) {
     selectedWorkflowIds.value = kept;
-  }
-  if (
-    props.open &&
-    !userTouchedSelection.value &&
-    selectedWorkflowIds.value.length === 0 &&
-    studioEntries.value.length > 0
-  ) {
-    selectedWorkflowIds.value = [entryShareId(studioEntries.value[0])];
   }
 }
 
@@ -1816,6 +1830,7 @@ watch(
     modalRequests.reset(isOpen ? "manager" : "");
     quickActionShareId.value = "";
     if (!isOpen) {
+      cancelPendingWorkflowScroll();
       unbindModalEscape();
       if (wasOpen) {
         staleCreatedShareId.value = props.lastCreatedShare?.id || "";
@@ -1836,10 +1851,13 @@ watch(
 );
 
 watch(studioEntries, () => {
-  ensureInitialSelection();
+  pruneSelectedWorkflows();
 });
 
 watch(activeTab, (tab) => {
+  if (tab !== "create") {
+    cancelPendingWorkflowScroll();
+  }
   if (tab === "create" && selectedShareId.value) {
     closeDetailView();
   }
@@ -1923,6 +1941,7 @@ watch(workFilter, () => {
 
 onBeforeUnmount(() => {
   isUnmounted = true;
+  cancelPendingWorkflowScroll();
   detailRequests.reset();
   modalRequests.reset();
   stopDetailPolling();
@@ -1945,7 +1964,6 @@ function isWorkflowSelected(id: string): boolean {
 
 function toggleWorkflow(id: string, checked: boolean) {
   if (isMutating.value) return;
-  userTouchedSelection.value = true;
   const set = new Set(selectedWorkflowIds.value);
   if (checked) {
     set.add(id);
@@ -1957,6 +1975,7 @@ function toggleWorkflow(id: string, checked: boolean) {
     .filter((entryId) => set.has(entryId));
   if (selectedWorkflowIds.value.length > 0) {
     validationError.value = "";
+    cancelPendingWorkflowScroll();
   }
 }
 
@@ -2029,14 +2048,16 @@ function handleCreateAllowGpuUseChange(checked: boolean) {
 }
 
 function handleCreate() {
-  if (selectedWorkflowIds.value.length === 0) {
-    validationError.value = t("workflowShare.errSelectWorkflow");
-    return;
-  }
   if (!props.webConsoleState?.running || isMutating.value) {
     return;
   }
+  if (selectedWorkflowIds.value.length === 0) {
+    validationError.value = t("workflowShare.errSelectWorkflow");
+    scrollWorkflowSelectionIntoView();
+    return;
+  }
   validationError.value = "";
+  cancelPendingWorkflowScroll();
   emit("create", {
     label: labelDraft.value.trim(),
     title: titleDraft.value.trim(),
@@ -4930,7 +4951,12 @@ watch(
             data-testid="workflow-share-create-panel"
           >
             <!-- Workflow checklist -->
-            <div class="co-ws-section">
+            <div
+              ref="workflowSectionRef"
+              class="co-ws-section"
+              :class="{ 'is-error': Boolean(validationError) }"
+              data-testid="workflow-share-workflow-section"
+            >
               <div class="co-ws-section-head">
                 <span class="co-ws-section-title">
                   {{ t("workflowShare.selectWorkflowsLabel") }}
@@ -5030,6 +5056,21 @@ watch(
                   </div>
                 </div>
               </div>
+
+              <p
+                v-if="validationError"
+                class="co-ws-field-error co-ws-wf-error"
+                role="alert"
+                data-testid="workflow-share-validation-error"
+              >
+                <PhWarningCircle
+                  :size="13"
+                  weight="fill"
+                  class="co-ws-field-error-icon"
+                  aria-hidden="true"
+                />
+                <span>{{ validationError }}</span>
+              </p>
             </div>
 
             <!-- Optional Remark & Guest Page Title -->
@@ -5368,15 +5409,6 @@ watch(
                 </div>
               </div>
             </div>
-
-            <p
-              v-if="validationError"
-              class="co-ws-field-error"
-              role="alert"
-              data-testid="workflow-share-validation-error"
-            >
-              {{ validationError }}
-            </p>
 
             <!-- Create CTA -->
             <AButton
@@ -6215,6 +6247,11 @@ watch(
   border-color: var(--co-border);
 }
 
+.co-ws-section.is-error .co-ws-empty-wf,
+.co-ws-section.is-error .co-ws-wf-item:not(.is-selected):not(:hover) {
+  border-color: var(--co-danger-border);
+}
+
 .co-ws-wf-item.is-selected {
   border-color: rgba(59, 130, 246, 0.36);
   background: var(--co-selected);
@@ -6353,6 +6390,18 @@ watch(
   margin: 0;
   font-size: 12px;
   color: var(--co-danger-text);
+}
+
+.co-ws-wf-error {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  line-height: 1.45;
+  font-weight: 500;
+}
+
+.co-ws-field-error-icon {
+  flex-shrink: 0;
 }
 
 /* Compute & Policy Card (Create Tab + Shared Governance Controls) */

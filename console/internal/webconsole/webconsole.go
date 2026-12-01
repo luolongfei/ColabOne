@@ -369,6 +369,9 @@ var (
 		"runtime.share_force_release": "该内部算力释放操作仅限系统调度使用",
 		"share.cleanup":               "该内部分享清理操作仅限系统调度使用",
 		"share.guest_config.summary":  "该内部分享摘要查询仅限系统调度使用",
+		"share.notifications.get":     "访客通知配置仅限对应分享会话使用",
+		"share.notifications.save":    "访客通知配置仅限对应分享会话使用",
+		"share.notifications.test":    "访客通知配置仅限对应分享会话使用",
 	}
 
 	errWebAssignProxyTestSavedOnly     = "为防止探测本机内网，网页控制台仅允许测试已保存的分配代理，请先保存后再测"

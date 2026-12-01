@@ -3560,6 +3560,86 @@ export const koKRMessages: ColabOneMessages = {
   "notifications.valEmailNeedRecipients": "수신 이메일 주소를 하나 이상 입력해 주세요",
   "notifications.valEmailInvalidRecipients":
     "수신 이메일 주소 형식이 올바르지 않습니다. 쉼표 또는 세미콜론으로 구분해 확인해 주세요",
+  "notifications.valTelegramInvalidChatId":
+    "Telegram Chat ID 형식이 올바르지 않습니다. 공백이 포함되어 있는지 확인해 주세요",
+  "notifications.valBarkInvalidKey":
+    "유효하지 않은 Bark Device Key 또는 푸시 URL이 포함되어 있습니다",
+  "notifications.valTooManyRecipients":
+    "수신자가 너무 많습니다. 최대 20명까지 지원합니다",
+  "notifications.recipientsCountTag": "수신자 {count}명",
+  "notifications.barkPriorityTag": "추천 우선",
+  "notifications.barkMultiKeyPlaceholder":
+    "하나 이상의 Device Key 또는 전체 Bark 푸시 URL 입력(쉼표 또는 줄바꿈으로 구분)",
+  "notifications.barkMultiKeyHint":
+    "다중 수신자 지원: 쉼표나 줄바꿈으로 여러 Key를 구분하거나 서로 다른 서버의 전체 푸시 URL을 함께 입력할 수 있습니다",
+  "notifications.telegramMultiChatIdPlaceholder":
+    "예: 123456789, -1001234567890(쉼표 또는 줄바꿈으로 여러 UID 구분)",
+  "notifications.telegramMultiChatIdHint":
+    "다중 수신자 지원: 여러 사용자 UID, 그룹 ID 또는 @username을 쉼표나 줄바꿈으로 구분해 입력하세요",
+  "notifications.browserTitle": "브라우저 알림",
+  "notifications.browserDesc":
+    "현재 브라우저에서 시스템 알림을 바로 표시하고, 클릭하면 페이지로 빠르게 돌아옵니다.",
+  "notifications.browserSwitchAria": "브라우저 알림 사용",
+  "notifications.browserStatusGranted": "허용됨",
+  "notifications.browserStatusDefault": "권한 필요",
+  "notifications.browserStatusDenied": "차단됨",
+  "notifications.browserStatusInsecure": "HTTPS 필요",
+  "notifications.browserStatusUnsupported": "지원되지 않음",
+  "notifications.browserRequestBtn": "권한 요청",
+  "notifications.browserTestBtn": "테스트 전송",
+  "notifications.browserUnfocusedTitle":
+    "탭이 백그라운드이거나 비활성 상태일 때만 표시",
+  "notifications.browserUnfocusedDesc":
+    "현재 탭을 보고 있을 때는 조용히 유지하고, 다른 탭으로 전환하거나 최소화했을 때 알림을 띄웁니다.",
+  "notifications.browserInsecureHint":
+    "브라우저 기본 알림은 HTTPS 또는 localhost 환경에서만 사용할 수 있습니다. HTTP 주소에서는 아래 Bark 등의 푸시 채널을 이용하세요.",
+  "notifications.browserDeniedHint":
+    "이 사이트의 브라우저 알림 권한이 차단되었습니다. 브라우저 사이트 설정에서 알림을 다시 허용해 주세요.",
+  "notifications.browserUnsupportedHint":
+    "현재 브라우저는 기본 웹 알림을 지원하지 않습니다. 아래 Bark, Telegram 또는 이메일 푸시를 이용하세요.",
+  "notifications.browserPermissionGrantedToast":
+    "브라우저 알림이 활성화되었습니다",
+  "notifications.browserPermissionDeniedToast":
+    "브라우저 알림 권한이 허용되지 않았습니다. 브라우저 사이트 설정을 확인해 주세요",
+  "notifications.browserTestTitle": "ColabOne 브라우저 알림 테스트",
+  "notifications.browserTestBody":
+    "설정이 완료되었습니다! GPU 할당 완료 및 워크플로 완료 시 이 브라우저로 알림을 보내드립니다.",
+  "notifications.browserTestSentToast": "브라우저 테스트 알림을 보냈습니다",
+  "notifications.browserTestFailedToast":
+    "브라우저에서 알림을 표시하지 못했습니다. 브라우저 또는 OS 알림 권한을 확인해 주세요",
+  "notifications.browserGpuReadyTitle": "{gpu} GPU 준비 완료",
+  "notifications.browserGpuReadyBody":
+    "클라우드 GPU 할당이 완료되었습니다. 클릭하여 페이지로 돌아가 워크플로를 실행하세요.",
+  "notifications.browserGpuFailedTitle": "{gpu} GPU 할당 실패",
+  "notifications.browserGpuFailedBody": "GPU 할당 실패: {reason}",
+  "notifications.browserGpuFailedBodyFallback":
+    "클라우드 GPU 할당을 완료하지 못했습니다. 클릭하여 페이지에서 상세 내용을 확인하세요.",
+  "notifications.browserGpuDisconnectedTitle": "{gpu} 클라우드 GPU 연결 끊김",
+  "notifications.browserGpuDisconnectedBody":
+    "클라우드 GPU 연결이 끊어졌습니다. 페이지로 돌아가 상태를 확인하세요.",
+  "notifications.browserGpuReleasedTitle": "클라우드 GPU 자동 해제됨",
+  "notifications.browserGpuReleasedBody":
+    "원격 컴퓨팅 세션이 자동으로 종료되었습니다. 필요 시 GPU를 다시 시작하세요.",
+  "notifications.browserTaskCompletedTitle": "작품 생성 완료: {name}",
+  "notifications.browserTaskCompletedBody":
+    "결과물 {count}개가 생성되었습니다. 클릭하여 바로 확인하세요.",
+  "notifications.browserTaskFailedTitle": "작품 생성 실패: {name}",
+  "notifications.browserTaskFailedBody": "실행 오류: {reason}",
+  "notifications.browserTaskFailedBodyFallback":
+    "워크플로 실행에 실패했습니다. 클릭하여 페이지에서 상세 내용을 확인하세요.",
+  "workflowShare.guestNotifyBtn": "알림 설정",
+  "workflowShare.guestNotifyModalTitle": "워크플로 알림 설정",
+  "workflowShare.guestNotifyModalDesc":
+    "이 푸시 알림 설정은 현재 공유 워크플로에만 독립적으로 적용되며 관리자 설정과 완전히 분리됩니다. Bark, Telegram, 이메일 모두 다중 수신자를 지원합니다.",
+  "workflowShare.guestNotifyEventGpuDesc": "GPU 할당 성공, 실패 또는 자동 해제",
+  "workflowShare.guestNotifyEventTaskDesc": "현재 워크플로 결과물 생성 완료",
+  "workflowShare.guestNotifyEventAlertDesc":
+    "워크플로 실행 실패 또는 예기치 않은 GPU 연결 끊김",
+  "workflowShare.guestNotifyRemoteSectionTitle": "원격 푸시 채널(독립 적용)",
+  "workflowShare.guestNotifyOtherChannelsHint": "추가 선택 채널",
+  "workflowShare.guestNotifyActiveCount": "{count}개 알림 활성",
+  "workflowShare.guestNotifyPublicEndpointHint":
+    "보안 제한: 공유 페이지 푸시 알림은 공인 주소만 허용되며 로컬 또는 사설 네트워크 주소는 사용할 수 없습니다.",
 
   // Workflow Share Live Visitors, IP Blocklist, Audit Logs & Admin Output Sharing
   "outputShare.sourceWorkflowShareBadge": "워크플로 공유 출처: {name}",

@@ -834,8 +834,19 @@ func (c *ColabOneController) forceReleaseEndpointForShareQuota(endpoint, reason 
 			if _, exists := sessionsMap[targetEP]; !exists {
 				return nil
 			}
+			shareID := c.shareIDForEndpoint(targetEP)
+			activeEP := c.activeEndpoint()
+			gpuName := ""
+			c.mu.Lock()
+			if st := c.instanceStates[targetEP]; st != nil {
+				gpuName = asString(asMap(st.Runtime["gpu"])["name"])
+			}
+			if gpuName == "" && targetEP == activeEP {
+				gpuName = asString(asMap(asMap(c.data["runtime"])["gpu"])["name"])
+			}
+			c.mu.Unlock()
 			rpcEP := targetEP
-			if targetEP == c.activeEndpoint() {
+			if targetEP == activeEP {
 				rpcEP = ""
 			}
 			prepCtx, cancelPrep := context.WithTimeout(c.rootCtx, 15*time.Second)
@@ -847,6 +858,9 @@ func (c *ColabOneController) forceReleaseEndpointForShareQuota(endpoint, reason 
 				return err
 			}
 			c.log("已完成分享关联 GPU 实例释放", "GPU", "info")
+			if shareID != "" && (strings.Contains(title, "配额") || strings.Contains(strings.ToLower(title), "quota") || strings.Contains(strings.ToLower(title), "cu")) {
+				c.notifyShareGPUAutoReleased(shareID, targetEP, gpuName, "cu_limit")
+			}
 			return nil
 		},
 		map[string]any{
@@ -893,6 +907,7 @@ func (c *ColabOneController) handleShareCleanup(payload map[string]any) (any, er
 		c.cleanupShareFashionModels(shareID),
 		c.cleanupShareWorkflowPresets(shareID),
 		c.cleanupShareAudioLibrary(shareID),
+		c.cleanupShareNotifications(shareID),
 	); err != nil {
 		return nil, err
 	}

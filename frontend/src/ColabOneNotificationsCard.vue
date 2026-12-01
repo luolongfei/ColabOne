@@ -17,12 +17,17 @@ import {
   PhCheckCircle,
   PhDeviceMobile,
   PhEnvelopeSimple,
+  PhGlobe,
   PhLightning,
   PhSlidersHorizontal,
   PhWarningCircle,
 } from "@phosphor-icons/vue";
 import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import { resolveColabOneSmtpPresetBrand } from "./colabOneBrandIcons";
+import type {
+  ColabOneBrowserNotificationPermission,
+  ColabOneBrowserNotificationPrefs,
+} from "./colabOneBrowserNotifications";
 import ColabOnePrivacyInput from "./ColabOnePrivacyInput.vue";
 import ColabOneSecretInput from "./ColabOneSecretInput.vue";
 import ColabOneSkeleton from "./ColabOneSkeleton.vue";
@@ -47,6 +52,10 @@ import {
   colabOneDefaultPortForSmtpSecurity,
   colabOneMatchSmtpPreset,
   colabOneParseBarkEndpoint,
+  colabOneParseBarkTargets,
+  colabOneSplitBarkEntries,
+  colabOneSplitEmailRecipients,
+  colabOneSplitTelegramChatIds,
   createBarkDraftFromView,
   createEmailDraftFromView,
   createTelegramDraftFromView,
@@ -83,9 +92,19 @@ const props = withDefaults(
     loading: boolean;
     canRevealSecrets: boolean;
     disabled?: boolean;
+    showBrowserNotifications?: boolean;
+    browserPermission?: ColabOneBrowserNotificationPermission;
+    browserPrefs?: ColabOneBrowserNotificationPrefs;
   }>(),
   {
     disabled: false,
+    showBrowserNotifications: false,
+    browserPermission: "unsupported",
+    browserPrefs: () => ({
+      enabled: false,
+      onlyWhenUnfocused: false,
+      userDisabled: false,
+    }),
   },
 );
 
@@ -93,6 +112,10 @@ const emit = defineEmits<{
   updated: [settings: ColabOneNotificationSettings];
   notify: [message: string, kind?: ColabOneToastKind, dedupeKey?: string];
   error: [err: unknown];
+  "toggle-browser": [enabled: boolean];
+  "toggle-browser-unfocused": [onlyWhenUnfocused: boolean];
+  "request-browser-permission": [];
+  "test-browser": [];
 }>();
 
 type SecretInputHandle = { hide?: () => void; focus?: () => void };
@@ -179,8 +202,89 @@ const emailInputsDisabled = computed(
     isSavingAny.value,
 );
 
-const enabledChannelsCount = computed(() =>
-  colabOneCountEnabledNotificationChannels(props.settings),
+const browserIsActive = computed(
+  () =>
+    props.showBrowserNotifications &&
+    props.browserPermission === "granted" &&
+    props.browserPrefs.enabled,
+);
+
+const browserCanToggle = computed(
+  () =>
+    props.browserPermission === "granted" ||
+    props.browserPermission === "default",
+);
+
+const browserStatusTag = computed(() => {
+  switch (props.browserPermission) {
+    case "granted":
+      return {
+        color: props.browserPrefs.enabled ? "success" : undefined,
+        label: props.browserPrefs.enabled
+          ? t("notifications.statusEnabled")
+          : t("notifications.browserStatusGranted"),
+      };
+    case "default":
+      return {
+        color: "blue",
+        label: t("notifications.browserStatusDefault"),
+      };
+    case "denied":
+      return {
+        color: "error",
+        label: t("notifications.browserStatusDenied"),
+      };
+    case "insecure":
+      return {
+        color: "warning",
+        label: t("notifications.browserStatusInsecure"),
+      };
+    default:
+      return {
+        color: undefined,
+        label: t("notifications.browserStatusUnsupported"),
+      };
+  }
+});
+
+const browserHintText = computed(() => {
+  if (props.browserPermission === "insecure") {
+    return t("notifications.browserInsecureHint");
+  }
+  if (props.browserPermission === "denied") {
+    return t("notifications.browserDeniedHint");
+  }
+  if (props.browserPermission === "unsupported") {
+    return t("notifications.browserUnsupportedHint");
+  }
+  return "";
+});
+
+const enabledChannelsCount = computed(
+  () =>
+    colabOneCountEnabledNotificationChannels(props.settings) +
+    (browserIsActive.value ? 1 : 0),
+);
+
+const barkDraftRecipientCount = computed(() => {
+  if (barkDraft.value.device_key.trim()) {
+    return colabOneParseBarkTargets(
+      barkDraft.value.device_key,
+      barkDraft.value.server_url,
+    ).targets.length;
+  }
+  return (
+    props.settings.bark.recipient_count ??
+    (props.settings.bark.has_device_key ? 1 : 0)
+  );
+});
+
+const telegramDraftRecipientCount = computed(
+  () => colabOneSplitTelegramChatIds(telegramDraft.value.chat_id).length,
+);
+
+const emailDraftRecipientCount = computed(
+  () => colabOneSplitEmailRecipients(emailDraft.value.to_addresses).length,
 );
 
 const telegramDirty = computed(() =>
@@ -421,7 +525,11 @@ async function loadNotificationSecret(
 
 const loadTelegramBotToken = () => loadNotificationSecret("telegram_bot_token");
 const loadTelegramProxy = () => loadNotificationSecret("telegram_proxy_url");
-const loadBarkDeviceKey = () => loadNotificationSecret("bark_device_key");
+const loadBarkDeviceKey = async () => {
+  const raw = await loadNotificationSecret("bark_device_key");
+  const entries = colabOneSplitBarkEntries(raw);
+  return entries.length > 1 ? entries.join(", ") : raw.trim();
+};
 const loadEmailPassword = () => loadNotificationSecret("email_password");
 
 type TopLevelBoolPrefKey =
@@ -643,8 +751,27 @@ function tryAutoSplitBarkEndpoint() {
 function onBarkServerPaste(event: ClipboardEvent) {
   if (barkInputsDisabled.value) return;
   const pasted = event.clipboardData?.getData("text")?.trim() ?? "";
-  if (/^https?:\/\//i.test(pasted)) {
-    const parsed = colabOneParseBarkEndpoint(pasted);
+  const entries = colabOneSplitBarkEntries(pasted);
+  if (entries.length > 1) {
+    const analysis = colabOneParseBarkTargets(
+      pasted,
+      barkDraft.value.server_url || COLABONE_DEFAULT_BARK_SERVER_URL,
+    );
+    if (!analysis.invalidEntry && analysis.targets.length > 1) {
+      event.preventDefault();
+      barkDraft.value.device_key = entries.join(", ");
+      barkTouched.value = true;
+      emit(
+        "notify",
+        t("notifications.barkSplitToast"),
+        "info",
+        "notif-bark-split",
+      );
+      return;
+    }
+  }
+  if (entries.length === 1 && /^https?:\/\//i.test(entries[0])) {
+    const parsed = colabOneParseBarkEndpoint(entries[0]);
     if (parsed.hasEmbeddedKey && parsed.deviceKey) {
       event.preventDefault();
       applyParsedBarkEndpoint(parsed);
@@ -657,9 +784,78 @@ function onBarkServerPaste(event: ClipboardEvent) {
   });
 }
 
+function mergeMultiLinePaste(
+  event: ClipboardEvent,
+  current: string,
+  splitter: (raw: string) => string[],
+): string | null {
+  const pasted = event.clipboardData?.getData("text") ?? "";
+  if (!/[\r\n]/.test(pasted)) return null;
+  const entries = splitter(pasted);
+  if (entries.length === 0) return null;
+  const input =
+    event.target instanceof HTMLInputElement ? event.target : null;
+  const replacesAll =
+    !current.trim() ||
+    (input !== null &&
+      input.selectionStart === 0 &&
+      input.selectionEnd === current.length);
+  const merged = replacesAll
+    ? entries
+    : splitter(`${current}\n${pasted}`);
+  return merged.join(", ");
+}
+
+function onTelegramChatIdPaste(event: ClipboardEvent) {
+  if (telegramInputsDisabled.value) return;
+  const next = mergeMultiLinePaste(
+    event,
+    telegramDraft.value.chat_id,
+    colabOneSplitTelegramChatIds,
+  );
+  if (next === null) return;
+  event.preventDefault();
+  telegramDraft.value.chat_id = next;
+  telegramTouched.value = true;
+}
+
+function onEmailToPaste(event: ClipboardEvent) {
+  if (emailInputsDisabled.value) return;
+  const next = mergeMultiLinePaste(
+    event,
+    emailDraft.value.to_addresses,
+    colabOneSplitEmailRecipients,
+  );
+  if (next === null) return;
+  event.preventDefault();
+  emailDraft.value.to_addresses = next;
+  emailTouched.value = true;
+}
+
 function onBarkKeyPaste(event: ClipboardEvent) {
   if (barkInputsDisabled.value) return;
-  const pasted = event.clipboardData?.getData("text")?.trim() ?? "";
+  const rawPasted = event.clipboardData?.getData("text") ?? "";
+  const pasted = rawPasted.trim();
+  if (!pasted) return;
+  const entries = colabOneSplitBarkEntries(pasted);
+  if (entries.length > 1) {
+    event.preventDefault();
+    event.stopPropagation();
+    const input =
+      event.target instanceof HTMLInputElement ? event.target : null;
+    const current = barkDraft.value.device_key;
+    const replacesAll =
+      !current.trim() ||
+      (input !== null &&
+        input.selectionStart === 0 &&
+        input.selectionEnd === current.length);
+    const merged = replacesAll
+      ? entries
+      : colabOneSplitBarkEntries(`${current}\n${pasted}`);
+    barkDraft.value.device_key = merged.join(", ");
+    barkTouched.value = true;
+    return;
+  }
   if (!/^https?:\/\//i.test(pasted)) return;
   const parsed = colabOneParseBarkEndpoint(pasted);
   if (!parsed.hasEmbeddedKey || !parsed.deviceKey) return;
@@ -670,8 +866,9 @@ function onBarkKeyPaste(event: ClipboardEvent) {
 
 function tryAutoSplitBarkInputsOnSave() {
   const keyRaw = barkDraft.value.device_key.trim();
-  if (/^https?:\/\//i.test(keyRaw)) {
-    const parsed = colabOneParseBarkEndpoint(keyRaw);
+  const entries = colabOneSplitBarkEntries(keyRaw);
+  if (entries.length === 1 && /^https?:\/\//i.test(entries[0])) {
+    const parsed = colabOneParseBarkEndpoint(entries[0]);
     if (parsed.hasEmbeddedKey && parsed.deviceKey) {
       applyParsedBarkEndpoint(parsed);
       return;
@@ -1085,6 +1282,85 @@ async function testChannel(channel: ColabOneNotificationChannel) {
       </template>
     </div>
 
+    <!-- Row 1.5: Browser Notifications (Web Console only) -->
+    <div
+      v-if="props.showBrowserNotifications"
+      class="co-settings-row"
+      data-testid="settings-notifications-browser-row"
+    >
+      <div class="co-sr-main">
+        <div class="co-sr-info">
+          <div class="co-sr-title-line">
+            <span class="co-sr-title-group">
+              <span class="co-sr-icon is-blue" aria-hidden="true">
+                <PhGlobe :size="14" weight="duotone" />
+              </span>
+              <h3 class="co-sr-title">{{ t("notifications.browserTitle") }}</h3>
+            </span>
+            <ATag :color="browserStatusTag.color">
+              {{ browserStatusTag.label }}
+            </ATag>
+          </div>
+          <p class="co-sr-desc">{{ t("notifications.browserDesc") }}</p>
+          <p v-if="browserHintText" class="co-sr-desc co-notif-hint is-warn">
+            {{ browserHintText }}
+          </p>
+        </div>
+        <div class="co-sr-control">
+          <AButton
+            v-if="props.browserPermission === 'default'"
+            size="small"
+            type="primary"
+            :disabled="props.disabled"
+            data-testid="notif-browser-request-btn"
+            @click="emit('request-browser-permission')"
+          >
+            {{ t("notifications.browserRequestBtn") }}
+          </AButton>
+          <AButton
+            v-else-if="props.browserPermission === 'granted'"
+            size="small"
+            :disabled="props.disabled"
+            data-testid="notif-browser-test-btn"
+            @click="emit('test-browser')"
+          >
+            {{ t("notifications.browserTestBtn") }}
+          </AButton>
+          <ASwitch
+            :checked="browserIsActive"
+            :disabled="props.disabled || !browserCanToggle"
+            :aria-label="t('notifications.browserSwitchAria')"
+            data-testid="notif-browser-switch"
+            @update:checked="(v) => emit('toggle-browser', Boolean(v))"
+          />
+        </div>
+      </div>
+
+      <div
+        v-if="browserCanToggle"
+        class="co-sr-subpanel co-notif-timing-box"
+      >
+        <div class="co-sr-toggle-row">
+          <div class="co-sr-toggle-copy">
+            <span class="co-sr-toggle-title">
+              {{ t("notifications.browserUnfocusedTitle") }}
+            </span>
+            <span class="co-sr-toggle-desc">
+              {{ t("notifications.browserUnfocusedDesc") }}
+            </span>
+          </div>
+          <ASwitch
+            size="small"
+            :checked="props.browserPrefs.onlyWhenUnfocused"
+            :disabled="props.disabled"
+            :aria-label="t('notifications.browserUnfocusedTitle')"
+            data-testid="notif-browser-unfocused-switch"
+            @update:checked="(v) => emit('toggle-browser-unfocused', Boolean(v))"
+          />
+        </div>
+      </div>
+    </div>
+
     <!-- Row 2: System Notifications -->
     <div class="co-settings-row" data-testid="settings-notifications-system-row">
       <div class="co-sr-main">
@@ -1164,7 +1440,336 @@ async function testChannel(channel: ColabOneNotificationChannel) {
       </div>
     </div>
 
-    <!-- Row 3: Telegram Bot -->
+    <!-- Row 3: Bark Push (Prioritized) -->
+    <div class="co-settings-row" data-testid="settings-notifications-bark-row">
+      <div class="co-sr-main">
+        <div class="co-sr-info">
+          <div class="co-sr-title-line">
+            <span class="co-sr-title-group">
+              <span class="co-sr-icon is-amber" aria-hidden="true">
+                <PhDeviceMobile :size="14" weight="duotone" />
+              </span>
+              <h3 class="co-sr-title">{{ t("notifications.barkTitle") }}</h3>
+            </span>
+            <ColabOneSkeleton
+              v-if="props.loading"
+              :width="56"
+              :height="20"
+              variant="tag"
+              tone="subtle"
+              :delay="100"
+              inline
+            />
+            <template v-else>
+              <ATag
+                v-if="props.settings.bark.configured && props.settings.bark.enabled"
+                color="success"
+              >
+                {{ t("notifications.statusEnabled") }}
+              </ATag>
+              <ATag v-else-if="props.settings.bark.configured">
+                {{ t("notifications.statusConfigured") }}
+              </ATag>
+              <ATag v-else>{{ t("common.optional") }}</ATag>
+              <ATag
+                v-if="
+                  props.settings.bark.configured &&
+                  (props.settings.bark.recipient_count ?? 0) > 1
+                "
+                color="blue"
+                :bordered="false"
+                data-testid="notif-bark-recipients-tag"
+              >
+                {{
+                  t("notifications.recipientsCountTag", {
+                    count: props.settings.bark.recipient_count ?? 0,
+                  })
+                }}
+              </ATag>
+              <ATag
+                v-if="!barkExpanded && barkDirty"
+                color="warning"
+                :bordered="false"
+                data-testid="notif-bark-unsaved-tag"
+              >
+                {{ t("notifications.unsavedDraftTag") }}
+              </ATag>
+            </template>
+          </div>
+          <p class="co-sr-desc">{{ t("notifications.barkDesc") }}</p>
+        </div>
+        <div class="co-sr-control">
+          <ColabOneSkeleton
+            v-if="props.loading"
+            :width="102"
+            :height="28"
+            variant="button"
+            tone="subtle"
+          />
+          <template v-else>
+            <ASwitch
+              :checked="props.settings.bark.enabled"
+              :loading="savingChannel === 'bark'"
+              :disabled="
+                props.disabled ||
+                isChannelBusy('bark') ||
+                isSavingAny
+              "
+              :aria-label="t('notifications.barkSwitchAria')"
+              data-testid="notif-bark-switch"
+              @update:checked="(v) => onRemoteChannelSwitch('bark', v)"
+            />
+            <AButton
+              size="small"
+              :disabled="props.disabled"
+              data-testid="notif-bark-expand-btn"
+              @click="toggleChannelExpanded('bark')"
+            >
+              {{
+                barkExpanded
+                  ? t("common.collapse")
+                  : props.settings.bark.configured
+                    ? t("notifications.editBtn")
+                    : t("notifications.configureBtn")
+              }}
+            </AButton>
+          </template>
+        </div>
+      </div>
+
+      <div
+        v-if="!props.loading && barkExpanded"
+        class="co-sr-subpanel co-notif-subpanel co-sk-reveal"
+        data-testid="notif-bark-panel"
+      >
+        <AAlert
+          v-if="isWebConsoleRestricted"
+          type="info"
+          show-icon
+          :message="t('notifications.webDesktopOnlyEditNotice')"
+          class="co-notif-web-alert"
+          data-testid="notif-bark-web-notice"
+        />
+
+        <div class="co-notif-grid">
+          <div class="co-notif-field">
+            <label for="notif-bark-server" class="co-notif-label">
+              {{ t("notifications.barkServerLabel") }}
+            </label>
+            <ColabOnePrivacyInput
+              ref="barkServerRef"
+              id="notif-bark-server"
+              v-model:value="barkDraft.server_url"
+              :disabled="barkInputsDisabled"
+              :placeholder="t('notifications.barkServerPlaceholder')"
+              :allow-clear="false"
+              autocomplete="off"
+              @update:value="barkTouched = true"
+              @paste="onBarkServerPaste"
+              @blur="tryAutoSplitBarkEndpoint"
+              @press-enter="saveBark"
+            />
+            <span class="co-notif-hint">{{ t("notifications.barkServerHint") }}</span>
+          </div>
+
+          <div class="co-notif-field">
+            <div class="co-notif-label-row">
+              <label for="notif-bark-key" class="co-notif-label">
+                {{ t("notifications.barkKeyLabel") }}
+              </label>
+              <ATag
+                v-if="barkDraftRecipientCount > 1"
+                color="blue"
+                :bordered="false"
+                data-testid="notif-bark-draft-recipients-tag"
+              >
+                {{
+                  t("notifications.recipientsCountTag", {
+                    count: barkDraftRecipientCount,
+                  })
+                }}
+              </ATag>
+            </div>
+            <ColabOneSecretInput
+              ref="barkDeviceKeyRef"
+              id="notif-bark-key"
+              v-model:value="barkDraft.device_key"
+              :has-saved="props.settings.bark.has_device_key"
+              :disabled="barkInputsDisabled"
+              autocomplete="new-password"
+              :aria-label="t('notifications.barkKeyLabel')"
+              :placeholder="t('notifications.barkMultiKeyPlaceholder')"
+              :saved-placeholder="barkKeySavedPlaceholder"
+              :load-saved="props.canRevealSecrets ? loadBarkDeviceKey : undefined"
+              @paste.capture="onBarkKeyPaste"
+              @update:value="barkTouched = true"
+              @press-enter="saveBark"
+              @error="emit('error', $event)"
+            />
+            <span class="co-notif-hint">{{ t("notifications.barkMultiKeyHint") }}</span>
+          </div>
+        </div>
+
+        <div class="co-notif-grid-3">
+          <div class="co-notif-field">
+            <label for="notif-bark-group" class="co-notif-label">
+              {{ t("notifications.barkGroupLabel") }}
+            </label>
+            <AInput
+              id="notif-bark-group"
+              v-model:value="barkDraft.group"
+              :disabled="barkInputsDisabled"
+              :placeholder="COLABONE_DEFAULT_BARK_GROUP"
+              autocomplete="off"
+              @update:value="barkTouched = true"
+              @press-enter="saveBark"
+            />
+          </div>
+
+          <div class="co-notif-field">
+            <label for="notif-bark-sound" class="co-notif-label">
+              {{ t("notifications.barkSoundLabel") }}
+            </label>
+            <ASelect
+              id="notif-bark-sound"
+              :value="barkDraft.sound"
+              :disabled="barkInputsDisabled"
+              :aria-label="t('notifications.barkSoundLabel')"
+              @change="
+                (v) => {
+                  barkDraft.sound = String(v ?? '');
+                  barkTouched = true;
+                }
+              "
+            >
+              <ASelectOption
+                v-for="opt in barkSoundOptions"
+                :key="opt.value || 'default'"
+                :value="opt.value"
+              >
+                {{ opt.label }}
+              </ASelectOption>
+            </ASelect>
+          </div>
+
+          <div class="co-notif-field">
+            <label for="notif-bark-level" class="co-notif-label">
+              {{ t("notifications.barkLevelLabel") }}
+            </label>
+            <ASelect
+              id="notif-bark-level"
+              :value="barkDraft.level"
+              :disabled="barkInputsDisabled"
+              :aria-label="t('notifications.barkLevelLabel')"
+              @change="
+                (v) => {
+                  barkDraft.level = String(v ?? '');
+                  barkTouched = true;
+                }
+              "
+            >
+              <ASelectOption
+                v-for="opt in barkLevelOptions"
+                :key="opt.value || 'auto'"
+                :value="opt.value"
+              >
+                {{ opt.label }}
+              </ASelectOption>
+            </ASelect>
+          </div>
+        </div>
+
+        <p
+          v-if="!isWebConsoleRestricted && barkTouched && barkValidationHint"
+          class="co-notif-validation-hint"
+          role="status"
+          data-testid="notif-bark-validation-hint"
+        >
+          {{ barkValidationHint }}
+        </p>
+
+        <ASpace :size="8" wrap class="co-notif-actions">
+          <ColabOneTooltip
+            :title="barkSaveTooltip"
+            :disabled="!barkSaveTooltip"
+            placement="top"
+          >
+            <span class="co-notif-tooltip-wrap">
+              <AButton
+                type="primary"
+                size="small"
+                :loading="savingChannel === 'bark'"
+                :disabled="barkInputsDisabled || !canSaveBark"
+                data-testid="notif-bark-save-btn"
+                @click="saveBark"
+              >
+                {{ t("notifications.saveBtn") }}
+              </AButton>
+            </span>
+          </ColabOneTooltip>
+          <ColabOneTooltip
+            :title="barkTestTooltip"
+            :disabled="!barkTestTooltip"
+            placement="top"
+          >
+            <span class="co-notif-tooltip-wrap">
+              <AButton
+                size="small"
+                :loading="testingChannel === 'bark'"
+                :disabled="
+                  props.disabled ||
+                  !props.settings.bark.configured ||
+                  barkDirty ||
+                  isChannelBusy('bark') ||
+                  isSavingAny ||
+                  (Boolean(testingChannel) && testingChannel !== 'bark')
+                "
+                data-testid="notif-bark-test-btn"
+                @click="testChannel('bark')"
+              >
+                {{ t("notifications.testBtn") }}
+              </AButton>
+            </span>
+          </ColabOneTooltip>
+          <APopconfirm
+            v-if="props.settings.bark.configured"
+            placement="topRight"
+            :title="
+              t('notifications.clearConfirmTitle', {
+                channel: channelDisplayName('bark'),
+              })
+            "
+            :description="t('notifications.clearConfirmDesc')"
+            :ok-text="t('notifications.clearBtn')"
+            :cancel-text="t('common.cancel')"
+            :ok-button-props="{ danger: true }"
+            :disabled="
+              props.disabled ||
+              isChannelBusy('bark') ||
+              isSavingAny
+            "
+            @confirm="clearRemoteChannel('bark')"
+          >
+            <AButton
+              size="small"
+              type="link"
+              danger
+              :loading="clearingChannel === 'bark'"
+              :disabled="
+                props.disabled ||
+                isChannelBusy('bark') ||
+                isSavingAny
+              "
+              data-testid="notif-bark-clear-btn"
+            >
+              {{ t("notifications.clearBtn") }}
+            </AButton>
+          </APopconfirm>
+        </ASpace>
+      </div>
+    </div>
+
+    <!-- Row 4: Telegram Bot -->
     <div class="co-settings-row" data-testid="settings-notifications-telegram-row">
       <div class="co-sr-main">
         <div class="co-sr-info">
@@ -1195,6 +1800,21 @@ async function testChannel(channel: ColabOneNotificationChannel) {
                 {{ t("notifications.statusConfigured") }}
               </ATag>
               <ATag v-else>{{ t("common.optional") }}</ATag>
+              <ATag
+                v-if="
+                  props.settings.telegram.configured &&
+                  (props.settings.telegram.recipient_count ?? 0) > 1
+                "
+                color="blue"
+                :bordered="false"
+                data-testid="notif-telegram-recipients-tag"
+              >
+                {{
+                  t("notifications.recipientsCountTag", {
+                    count: props.settings.telegram.recipient_count ?? 0,
+                  })
+                }}
+              </ATag>
               <ATag
                 v-if="!telegramExpanded && telegramDirty"
                 color="warning"
@@ -1283,20 +1903,35 @@ async function testChannel(channel: ColabOneNotificationChannel) {
           </div>
 
           <div class="co-notif-field">
-            <label for="notif-tg-chat-id" class="co-notif-label">
-              {{ t("notifications.telegramChatIdLabel") }}
-            </label>
+            <div class="co-notif-label-row">
+              <label for="notif-tg-chat-id" class="co-notif-label">
+                {{ t("notifications.telegramChatIdLabel") }}
+              </label>
+              <ATag
+                v-if="telegramDraftRecipientCount > 1"
+                color="blue"
+                :bordered="false"
+                data-testid="notif-telegram-draft-recipients-tag"
+              >
+                {{
+                  t("notifications.recipientsCountTag", {
+                    count: telegramDraftRecipientCount,
+                  })
+                }}
+              </ATag>
+            </div>
             <ColabOnePrivacyInput
               id="notif-tg-chat-id"
               v-model:value="telegramDraft.chat_id"
               :disabled="telegramInputsDisabled"
-              :placeholder="t('notifications.telegramChatIdPlaceholder')"
+              :placeholder="t('notifications.telegramMultiChatIdPlaceholder')"
               :allow-clear="false"
               autocomplete="off"
+              @paste="onTelegramChatIdPaste"
               @update:value="telegramTouched = true"
               @press-enter="saveTelegram"
             />
-            <span class="co-notif-hint">{{ t("notifications.telegramChatIdHint") }}</span>
+            <span class="co-notif-hint">{{ t("notifications.telegramMultiChatIdHint") }}</span>
           </div>
 
           <div class="co-notif-field">
@@ -1470,305 +2105,6 @@ async function testChannel(channel: ColabOneNotificationChannel) {
       </div>
     </div>
 
-    <!-- Row 4: Bark Push -->
-    <div class="co-settings-row" data-testid="settings-notifications-bark-row">
-      <div class="co-sr-main">
-        <div class="co-sr-info">
-          <div class="co-sr-title-line">
-            <span class="co-sr-title-group">
-              <span class="co-sr-icon is-amber" aria-hidden="true">
-                <PhDeviceMobile :size="14" weight="duotone" />
-              </span>
-              <h3 class="co-sr-title">{{ t("notifications.barkTitle") }}</h3>
-            </span>
-            <ColabOneSkeleton
-              v-if="props.loading"
-              :width="56"
-              :height="20"
-              variant="tag"
-              tone="subtle"
-              :delay="100"
-              inline
-            />
-            <template v-else>
-              <ATag
-                v-if="props.settings.bark.configured && props.settings.bark.enabled"
-                color="success"
-              >
-                {{ t("notifications.statusEnabled") }}
-              </ATag>
-              <ATag v-else-if="props.settings.bark.configured">
-                {{ t("notifications.statusConfigured") }}
-              </ATag>
-              <ATag v-else>{{ t("common.optional") }}</ATag>
-              <ATag
-                v-if="!barkExpanded && barkDirty"
-                color="warning"
-                :bordered="false"
-                data-testid="notif-bark-unsaved-tag"
-              >
-                {{ t("notifications.unsavedDraftTag") }}
-              </ATag>
-            </template>
-          </div>
-          <p class="co-sr-desc">{{ t("notifications.barkDesc") }}</p>
-        </div>
-        <div class="co-sr-control">
-          <ColabOneSkeleton
-            v-if="props.loading"
-            :width="102"
-            :height="28"
-            variant="button"
-            tone="subtle"
-          />
-          <template v-else>
-            <ASwitch
-              :checked="props.settings.bark.enabled"
-              :loading="savingChannel === 'bark'"
-              :disabled="
-                props.disabled ||
-                isChannelBusy('bark') ||
-                isSavingAny
-              "
-              :aria-label="t('notifications.barkSwitchAria')"
-              data-testid="notif-bark-switch"
-              @update:checked="(v) => onRemoteChannelSwitch('bark', v)"
-            />
-            <AButton
-              size="small"
-              :disabled="props.disabled"
-              data-testid="notif-bark-expand-btn"
-              @click="toggleChannelExpanded('bark')"
-            >
-              {{
-                barkExpanded
-                  ? t("common.collapse")
-                  : props.settings.bark.configured
-                    ? t("notifications.editBtn")
-                    : t("notifications.configureBtn")
-              }}
-            </AButton>
-          </template>
-        </div>
-      </div>
-
-      <div
-        v-if="!props.loading && barkExpanded"
-        class="co-sr-subpanel co-notif-subpanel co-sk-reveal"
-        data-testid="notif-bark-panel"
-      >
-        <AAlert
-          v-if="isWebConsoleRestricted"
-          type="info"
-          show-icon
-          :message="t('notifications.webDesktopOnlyEditNotice')"
-          class="co-notif-web-alert"
-          data-testid="notif-bark-web-notice"
-        />
-
-        <div class="co-notif-grid">
-          <div class="co-notif-field">
-            <label for="notif-bark-server" class="co-notif-label">
-              {{ t("notifications.barkServerLabel") }}
-            </label>
-            <ColabOnePrivacyInput
-              ref="barkServerRef"
-              id="notif-bark-server"
-              v-model:value="barkDraft.server_url"
-              :disabled="barkInputsDisabled"
-              :placeholder="t('notifications.barkServerPlaceholder')"
-              :allow-clear="false"
-              autocomplete="off"
-              @update:value="barkTouched = true"
-              @paste="onBarkServerPaste"
-              @blur="tryAutoSplitBarkEndpoint"
-              @press-enter="saveBark"
-            />
-            <span class="co-notif-hint">{{ t("notifications.barkServerHint") }}</span>
-          </div>
-
-          <div class="co-notif-field">
-            <label for="notif-bark-key" class="co-notif-label">
-              {{ t("notifications.barkKeyLabel") }}
-            </label>
-            <ColabOneSecretInput
-              ref="barkDeviceKeyRef"
-              id="notif-bark-key"
-              v-model:value="barkDraft.device_key"
-              :has-saved="props.settings.bark.has_device_key"
-              :disabled="barkInputsDisabled"
-              autocomplete="new-password"
-              :aria-label="t('notifications.barkKeyLabel')"
-              :placeholder="t('notifications.barkKeyPlaceholder')"
-              :saved-placeholder="barkKeySavedPlaceholder"
-              :load-saved="props.canRevealSecrets ? loadBarkDeviceKey : undefined"
-              @paste.capture="onBarkKeyPaste"
-              @update:value="barkTouched = true"
-              @press-enter="saveBark"
-              @error="emit('error', $event)"
-            />
-          </div>
-        </div>
-
-        <div class="co-notif-grid-3">
-          <div class="co-notif-field">
-            <label for="notif-bark-group" class="co-notif-label">
-              {{ t("notifications.barkGroupLabel") }}
-            </label>
-            <AInput
-              id="notif-bark-group"
-              v-model:value="barkDraft.group"
-              :disabled="barkInputsDisabled"
-              :placeholder="COLABONE_DEFAULT_BARK_GROUP"
-              autocomplete="off"
-              @update:value="barkTouched = true"
-              @press-enter="saveBark"
-            />
-          </div>
-
-          <div class="co-notif-field">
-            <label for="notif-bark-sound" class="co-notif-label">
-              {{ t("notifications.barkSoundLabel") }}
-            </label>
-            <ASelect
-              id="notif-bark-sound"
-              :value="barkDraft.sound"
-              :disabled="barkInputsDisabled"
-              :aria-label="t('notifications.barkSoundLabel')"
-              @change="
-                (v) => {
-                  barkDraft.sound = String(v ?? '');
-                  barkTouched = true;
-                }
-              "
-            >
-              <ASelectOption
-                v-for="opt in barkSoundOptions"
-                :key="opt.value || 'default'"
-                :value="opt.value"
-              >
-                {{ opt.label }}
-              </ASelectOption>
-            </ASelect>
-          </div>
-
-          <div class="co-notif-field">
-            <label for="notif-bark-level" class="co-notif-label">
-              {{ t("notifications.barkLevelLabel") }}
-            </label>
-            <ASelect
-              id="notif-bark-level"
-              :value="barkDraft.level"
-              :disabled="barkInputsDisabled"
-              :aria-label="t('notifications.barkLevelLabel')"
-              @change="
-                (v) => {
-                  barkDraft.level = String(v ?? '');
-                  barkTouched = true;
-                }
-              "
-            >
-              <ASelectOption
-                v-for="opt in barkLevelOptions"
-                :key="opt.value || 'auto'"
-                :value="opt.value"
-              >
-                {{ opt.label }}
-              </ASelectOption>
-            </ASelect>
-          </div>
-        </div>
-
-        <p
-          v-if="!isWebConsoleRestricted && barkTouched && barkValidationHint"
-          class="co-notif-validation-hint"
-          role="status"
-          data-testid="notif-bark-validation-hint"
-        >
-          {{ barkValidationHint }}
-        </p>
-
-        <ASpace :size="8" wrap class="co-notif-actions">
-          <ColabOneTooltip
-            :title="barkSaveTooltip"
-            :disabled="!barkSaveTooltip"
-            placement="top"
-          >
-            <span class="co-notif-tooltip-wrap">
-              <AButton
-                type="primary"
-                size="small"
-                :loading="savingChannel === 'bark'"
-                :disabled="barkInputsDisabled || !canSaveBark"
-                data-testid="notif-bark-save-btn"
-                @click="saveBark"
-              >
-                {{ t("notifications.saveBtn") }}
-              </AButton>
-            </span>
-          </ColabOneTooltip>
-          <ColabOneTooltip
-            :title="barkTestTooltip"
-            :disabled="!barkTestTooltip"
-            placement="top"
-          >
-            <span class="co-notif-tooltip-wrap">
-              <AButton
-                size="small"
-                :loading="testingChannel === 'bark'"
-                :disabled="
-                  props.disabled ||
-                  !props.settings.bark.configured ||
-                  barkDirty ||
-                  isChannelBusy('bark') ||
-                  isSavingAny ||
-                  (Boolean(testingChannel) && testingChannel !== 'bark')
-                "
-                data-testid="notif-bark-test-btn"
-                @click="testChannel('bark')"
-              >
-                {{ t("notifications.testBtn") }}
-              </AButton>
-            </span>
-          </ColabOneTooltip>
-          <APopconfirm
-            v-if="props.settings.bark.configured"
-            placement="topRight"
-            :title="
-              t('notifications.clearConfirmTitle', {
-                channel: channelDisplayName('bark'),
-              })
-            "
-            :description="t('notifications.clearConfirmDesc')"
-            :ok-text="t('notifications.clearBtn')"
-            :cancel-text="t('common.cancel')"
-            :ok-button-props="{ danger: true }"
-            :disabled="
-              props.disabled ||
-              isChannelBusy('bark') ||
-              isSavingAny
-            "
-            @confirm="clearRemoteChannel('bark')"
-          >
-            <AButton
-              size="small"
-              type="link"
-              danger
-              :loading="clearingChannel === 'bark'"
-              :disabled="
-                props.disabled ||
-                isChannelBusy('bark') ||
-                isSavingAny
-              "
-              data-testid="notif-bark-clear-btn"
-            >
-              {{ t("notifications.clearBtn") }}
-            </AButton>
-          </APopconfirm>
-        </ASpace>
-      </div>
-    </div>
-
     <!-- Row 5: Email Notifications (SMTP) -->
     <div class="co-settings-row" data-testid="settings-notifications-email-row">
       <div class="co-sr-main">
@@ -1800,6 +2136,21 @@ async function testChannel(channel: ColabOneNotificationChannel) {
                 {{ t("notifications.statusConfigured") }}
               </ATag>
               <ATag v-else>{{ t("common.optional") }}</ATag>
+              <ATag
+                v-if="
+                  props.settings.email.configured &&
+                  (props.settings.email.recipient_count ?? 0) > 1
+                "
+                color="blue"
+                :bordered="false"
+                data-testid="notif-email-recipients-tag"
+              >
+                {{
+                  t("notifications.recipientsCountTag", {
+                    count: props.settings.email.recipient_count ?? 0,
+                  })
+                }}
+              </ATag>
               <ATag
                 v-if="!emailExpanded && emailDirty"
                 color="warning"
@@ -2045,9 +2396,23 @@ async function testChannel(channel: ColabOneNotificationChannel) {
           </div>
 
           <div class="co-notif-field co-notif-field-full">
-            <label for="notif-email-to" class="co-notif-label">
-              {{ t("notifications.emailToLabel") }}
-            </label>
+            <div class="co-notif-label-row">
+              <label for="notif-email-to" class="co-notif-label">
+                {{ t("notifications.emailToLabel") }}
+              </label>
+              <ATag
+                v-if="emailDraftRecipientCount > 1"
+                color="blue"
+                :bordered="false"
+                data-testid="notif-email-draft-recipients-tag"
+              >
+                {{
+                  t("notifications.recipientsCountTag", {
+                    count: emailDraftRecipientCount,
+                  })
+                }}
+              </ATag>
+            </div>
             <ColabOnePrivacyInput
               id="notif-email-to"
               v-model:value="emailDraft.to_addresses"
@@ -2055,6 +2420,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
               :placeholder="t('notifications.emailToPlaceholder')"
               :allow-clear="false"
               autocomplete="off"
+              @paste="onEmailToPaste"
               @update:value="emailTouched = true"
               @press-enter="saveEmail"
             />

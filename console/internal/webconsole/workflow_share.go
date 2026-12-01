@@ -3687,6 +3687,26 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 		}
 	}
 
+	var guestNotifications map[string]any
+	if w.opts.CallBridge != nil {
+		if rawNotif, notifErr := w.opts.CallBridge(r.Context(), "share.notifications.get", map[string]any{
+			"_share_id": shareID,
+		}); notifErr == nil && strings.TrimSpace(rawNotif) != "" {
+			var notifMap map[string]any
+			if json.Unmarshal([]byte(rawNotif), &notifMap) == nil && notifMap != nil {
+				filteredNotif := map[string]any{}
+				for _, k := range []string{"notify_gpu", "notify_task", "notify_alert", "locale", "system", "bark", "telegram", "email"} {
+					if v, exists := notifMap[k]; exists {
+						filteredNotif[k] = v
+					}
+				}
+				if len(filteredNotif) > 0 {
+					guestNotifications = filteredNotif
+				}
+			}
+		}
+	}
+
 	effectiveGPUs := effectiveWorkflowShareAllowedGPUs(rec.AllowedGPUs)
 	preferredGPU := rec.PreferredGPU
 	if preferredGPU == "" || !stringSliceContains(effectiveGPUs, preferredGPU) {
@@ -3757,6 +3777,9 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 	}
 	if guestAIProviders != nil {
 		guestSnap["ai_providers"] = guestAIProviders
+	}
+	if guestNotifications != nil {
+		guestSnap["notifications"] = guestNotifications
 	}
 
 	rawBytes, err := encodeJSONNoEscape(guestSnap)
@@ -3938,7 +3961,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 	// Block all mutating commands while share is paused.
 	if rec.Paused {
 		switch action {
-		case "ai.providers.get", "fashion.models.list", "fashion.models.asset",
+		case "ai.providers.get", "share.notifications.get", "fashion.models.list", "fashion.models.asset",
 			"audio.library.list", "audio.library.asset", "audio.extract.capabilities",
 			"comfyui.tts.preview.cache.lookup", "comfyui.tts.preview.cache.read",
 			"comfyui.output.asset", "workflow.presets.list":
@@ -4607,6 +4630,25 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			"ok":             true,
 			"already_exists": alreadyExists,
 		})
+		return
+
+	case "share.notifications.get", "share.notifications.save", "share.notifications.test":
+		if action == "share.notifications.test" {
+			ch := strings.ToLower(strings.TrimSpace(shareAsString(payload["channel"])))
+			if ch != "bark" && ch != "telegram" && ch != "email" {
+				writeJSONError(rw, http.StatusBadRequest, "不支持测试该通知渠道")
+				return
+			}
+		}
+		scoped := cloneShallowMap(payload)
+		scoped["_share_id"] = shareID
+		scoped["_forbid_loopback"] = forbidLoopback
+		res, err := w.opts.CallBridge(r.Context(), action, scoped)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		writeRawJSON(res)
 		return
 
 	case "ai.providers.get", "ai.providers.save", "ai.providers.clear", "ai.providers.test":

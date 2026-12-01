@@ -15,7 +15,9 @@ import {
   colabOneMatchSmtpPreset,
   colabOneNormalizeNavigatePayload,
   colabOneParseBarkEndpoint,
+  colabOneParseBarkTargets,
   colabOneSplitEmailRecipients,
+  colabOneSplitTelegramChatIds,
   createBarkDraftFromView,
   createEmailDraftFromView,
   createTelegramDraftFromView,
@@ -395,6 +397,20 @@ describe("SMTP presets, validation, and channel drafts", () => {
       "notifications.valEmailInvalidRecipients",
     );
 
+    // Case-insensitive deduplication & 20-recipient cap on Email
+    draft.to_addresses = "Alice@example.com, alice@example.com, bob@example.com";
+    expect(getEmailValidationErrorKey(draft, emptyView)).toBeNull();
+    expect(buildEmailSavePayload(draft, emptyView).to_addresses).toBe(
+      "Alice@example.com, bob@example.com",
+    );
+    draft.to_addresses = Array.from(
+      { length: 21 },
+      (_, i) => `user${i}@example.com`,
+    ).join(", ");
+    expect(getEmailValidationErrorKey(draft, emptyView)).toBe(
+      "notifications.valTooManyRecipients",
+    );
+
     // Telegram & Bark validation hints
     const emptyTg = createColabOneDefaultNotificationSettings().telegram;
     const tgDraft = createTelegramDraftFromView(emptyTg);
@@ -417,6 +433,13 @@ describe("SMTP presets, validation, and channel drafts", () => {
     expect(getBarkValidationErrorKey(barkDraft, emptyBark)).toBe(
       "notifications.valBarkNeedServer",
     );
+
+    // Multi-line string must NOT be silently concatenated by WHATWG URL parsing
+    expect(
+      colabOneParseBarkEndpoint(
+        "https://api.day.app/KeyOne\nhttps://bark.example.com/KeyTwo",
+      ).hasEmbeddedKey,
+    ).toBe(false);
     barkDraft.server_url = "https://example.com/sub/MyKey";
     expect(getBarkValidationErrorKey(barkDraft, emptyBark)).toBeNull();
   });
@@ -455,6 +478,55 @@ describe("desktop notification click navigation normalization", () => {
       tab: null,
       openModels: false,
       openOutputs: false,
+    });
+  });
+
+  it("parses and builds multi-recipient Bark targets (mixed keys and full URLs) and Telegram chat IDs", () => {
+    const barkParsed = colabOneParseBarkTargets(
+      "KeyAlpha\nhttps://bark2.example.com/KeyBeta，KeyGamma, KeyAlpha",
+      "https://api.day.app",
+    );
+    expect(barkParsed.invalidEntry).toBeNull();
+    expect(barkParsed.exceedsLimit).toBe(false);
+    expect(barkParsed.targets).toEqual([
+      {
+        serverUrl: "https://api.day.app",
+        deviceKey: "KeyAlpha",
+        explicitUrl: false,
+      },
+      {
+        serverUrl: "https://bark2.example.com",
+        deviceKey: "KeyBeta",
+        explicitUrl: true,
+      },
+      {
+        serverUrl: "https://api.day.app",
+        deviceKey: "KeyGamma",
+        explicitUrl: false,
+      },
+    ]);
+
+    const emptyBarkView = createColabOneDefaultNotificationSettings().bark;
+    const barkDraft = createBarkDraftFromView(emptyBarkView);
+    barkDraft.device_key =
+      "KeyAlpha\nhttps://bark2.example.com/KeyBeta, https://api.day.app/KeyGamma";
+    expect(getBarkValidationErrorKey(barkDraft, emptyBarkView)).toBeNull();
+    expect(buildBarkSavePayload(barkDraft, emptyBarkView)).toMatchObject({
+      server_url: "https://api.day.app",
+      device_key: "KeyAlpha, https://bark2.example.com/KeyBeta, KeyGamma",
+    });
+
+    expect(
+      colabOneSplitTelegramChatIds("10001\n-100998877，10001；@mychannel"),
+    ).toEqual(["10001", "-100998877", "@mychannel"]);
+
+    const emptyTgView = createColabOneDefaultNotificationSettings().telegram;
+    const tgDraft = createTelegramDraftFromView(emptyTgView);
+    tgDraft.bot_token = "123456:AAH_ValidToken";
+    tgDraft.chat_id = "10001\n-100998877";
+    expect(getTelegramValidationErrorKey(tgDraft, emptyTgView)).toBeNull();
+    expect(buildTelegramSavePayload(tgDraft, emptyTgView)).toMatchObject({
+      chat_id: "10001, -100998877",
     });
   });
 });

@@ -574,3 +574,895 @@ test("workflow share detail renders country flag before country code and IP acro
   );
   await expect(logList.locator(".co-ws-log-row")).toHaveCount(1);
 });
+
+test("create workflow share starts unselected, stays clickable, and smoothly scrolls to workflow picker with red error on empty submit", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1180, height: 680 });
+  const createdPayloads: Array<Record<string, unknown>> = [];
+  const snapshot = makeSnapshot();
+
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/web/capabilities") {
+      await json(route, {
+        runtime: "web",
+        version: "0.1.38",
+        can_manage_workflow_shares: true,
+        can_manage_web_console: false,
+        can_download_output: true,
+      });
+    } else if (path === "/api/snapshot") {
+      await json(route, snapshot);
+    } else if (path === "/api/workflow-shares" && request.method() === "GET") {
+      await json(route, {
+        shares: [],
+        active_count: 0,
+        total_active_sessions: 0,
+      });
+    } else if (path === "/api/workflow-shares" && request.method() === "POST") {
+      const payload = (request.postDataJSON() || {}) as Record<string, unknown>;
+      createdPayloads.push(payload);
+      await json(route, {
+        ...makeShare("created01", 100),
+        workflow_ids: Array.isArray(payload.workflow_ids)
+          ? payload.workflow_ids
+          : [],
+      });
+    } else if (path === "/api/output-shares") {
+      await json(route, {
+        shares: [],
+        items: [],
+        active_count: 0,
+        total_active_sessions: 0,
+      });
+    } else {
+      await json(route, { ok: true });
+    }
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("nav-web-mode-badge")).toBeVisible();
+  await page.getByRole("button", { name: "ComfyUI", exact: true }).click();
+  await page.getByTestId("comfy-share-workflows-btn").click();
+  await expect(page.getByTestId("workflow-share-modal")).toBeVisible();
+
+  // No workflow is pre-selected by default.
+  for (const wfId of ["wf-A", "wf-B", "wf-used"]) {
+    const item = page.getByTestId(`workflow-share-wf-${wfId}`);
+    await expect(item).toBeVisible();
+    await expect(item).not.toHaveClass(/is-selected/);
+    await expect(item.locator('input[type="checkbox"]')).not.toBeChecked();
+  }
+
+  // Create CTA remains clickable even when no workflow is selected.
+  const createBtn = page.getByTestId("workflow-share-create-btn");
+  await expect(createBtn).toBeEnabled();
+  await expect(page.getByTestId("workflow-share-validation-error")).toHaveCount(
+    0,
+  );
+
+  // Scroll down inside the create form so the workflow section is above the viewport,
+  // and spy on smooth scrollTo calls on the scroll container.
+  const preScroll = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>(
+      '[data-testid="workflow-share-create-panel"]',
+    );
+    const section = document.querySelector<HTMLElement>(
+      '[data-testid="workflow-share-workflow-section"]',
+    );
+    if (!scroller || !section) return null;
+    const scrollCalls: Array<{ top: number | null; behavior: string }> = [];
+    const origScrollTo = scroller.scrollTo.bind(scroller);
+    (window as unknown as { __wsScrollCalls?: typeof scrollCalls }).__wsScrollCalls =
+      scrollCalls;
+    scroller.scrollTo = ((
+      arg1: ScrollToOptions | number,
+      arg2?: number,
+    ) => {
+      if (typeof arg1 === "object" && arg1 !== null) {
+        scrollCalls.push({
+          top: typeof arg1.top === "number" ? arg1.top : null,
+          behavior: arg1.behavior || "",
+        });
+        origScrollTo(arg1);
+      } else {
+        scrollCalls.push({
+          top: typeof arg2 === "number" ? arg2 : null,
+          behavior: "",
+        });
+        origScrollTo(arg1, arg2 ?? 0);
+      }
+    }) as typeof scroller.scrollTo;
+    scroller.scrollTop = scroller.scrollHeight;
+    const scrollerRect = scroller.getBoundingClientRect();
+    const sectionRect = section.getBoundingClientRect();
+    return {
+      scrollTop: scroller.scrollTop,
+      sectionAboveViewport: sectionRect.top < scrollerRect.top - 20,
+    };
+  });
+
+  expect(preScroll).not.toBeNull();
+  expect(preScroll!.scrollTop).toBeGreaterThan(80);
+  expect(preScroll!.sectionAboveViewport).toBe(true);
+
+  await createBtn.click();
+
+  const errorEl = page.getByTestId("workflow-share-validation-error");
+  await expect(errorEl).toBeVisible();
+  await expect(errorEl).toContainText("请至少选择一个要分享的工作流");
+  expect(createdPayloads).toHaveLength(0);
+
+  // Smooth scroll brings the workflow section + red error back into the visible scroll viewport.
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const scroller = document.querySelector<HTMLElement>(
+          '[data-testid="workflow-share-create-panel"]',
+        );
+        return scroller ? scroller.scrollTop : -1;
+      }),
+    )
+    .toBeLessThanOrEqual(2);
+
+  const errorAudit = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>(
+      '[data-testid="workflow-share-create-panel"]',
+    );
+    const section = document.querySelector<HTMLElement>(
+      '[data-testid="workflow-share-workflow-section"]',
+    );
+    const err = document.querySelector<HTMLElement>(
+      '[data-testid="workflow-share-validation-error"]',
+    );
+    const calls =
+      (
+        window as unknown as {
+          __wsScrollCalls?: Array<{ top: number | null; behavior: string }>;
+        }
+      ).__wsScrollCalls || [];
+    if (!scroller || !section || !err) return null;
+    const scrollerRect = scroller.getBoundingClientRect();
+    const sectionRect = section.getBoundingClientRect();
+    const errRect = err.getBoundingClientRect();
+    const color = window.getComputedStyle(err).color;
+    return {
+      scrollCalls: calls,
+      errorInsideSection: section.contains(err),
+      sectionInView:
+        sectionRect.top >= scrollerRect.top - 1 &&
+        sectionRect.bottom <= scrollerRect.bottom + 1,
+      errorInView:
+        errRect.top >= scrollerRect.top - 1 &&
+        errRect.bottom <= scrollerRect.bottom + 1,
+      color,
+    };
+  });
+
+  expect(errorAudit).not.toBeNull();
+  expect(errorAudit!.errorInsideSection).toBe(true);
+  expect(errorAudit!.sectionInView).toBe(true);
+  expect(errorAudit!.errorInView).toBe(true);
+  expect(errorAudit!.scrollCalls.length).toBeGreaterThanOrEqual(1);
+  expect(errorAudit!.scrollCalls[errorAudit!.scrollCalls.length - 1]).toEqual({
+    top: 0,
+    behavior: "smooth",
+  });
+  // Verify the red danger text color (rgb channels have red strongly dominant).
+  const rgbMatch = errorAudit!.color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+  expect(rgbMatch).not.toBeNull();
+  expect(Number(rgbMatch![1])).toBeGreaterThan(Number(rgbMatch![2]) + 60);
+  expect(Number(rgbMatch![1])).toBeGreaterThan(Number(rgbMatch![3]) + 60);
+
+  // Scrolling back down without selecting a workflow and clicking again triggers smooth scroll again.
+  await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>(
+      '[data-testid="workflow-share-create-panel"]',
+    );
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  });
+  await createBtn.click();
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const scroller = document.querySelector<HTMLElement>(
+          '[data-testid="workflow-share-create-panel"]',
+        );
+        return scroller ? scroller.scrollTop : -1;
+      }),
+    )
+    .toBeLessThanOrEqual(2);
+  const secondScrollCount = await page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __wsScrollCalls?: Array<{ top: number | null; behavior: string }>;
+        }
+      ).__wsScrollCalls?.length || 0,
+  );
+  expect(secondScrollCount).toBeGreaterThanOrEqual(2);
+
+  // Selecting a workflow immediately clears the error and allows creating the share.
+  await page.getByTestId("workflow-share-wf-wf-B").click();
+  await expect(errorEl).toHaveCount(0);
+  await createBtn.click();
+  await expect.poll(() => createdPayloads.length).toBe(1);
+  expect(createdPayloads[0].workflow_ids).toEqual(["wf-B"]);
+});
+
+test("guest workflow share notifications modal prioritizes Bark multi-recipient and triggers browser notifications on GPU allocation and task completion", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    try {
+      localStorage.setItem("colabone.locale", "zh-CN");
+      localStorage.removeItem(
+        "colabone.workflow_share.browser_notifications.share-notif-e2e",
+      );
+      localStorage.removeItem(
+        "colabone.workflow_share.browser_notifications.default",
+      );
+    } catch {
+      // Ignore storage errors.
+    }
+
+    const state = {
+      permission: "default" as NotificationPermission,
+      requestCount: 0,
+      sent: [] as Array<{ title: string; body: string; tag: string }>,
+      lastInstance: null as { onclick: ((ev: Event) => void) | null } | null,
+    };
+
+    class FakeNotification {
+      static get permission() {
+        return state.permission;
+      }
+      static async requestPermission(): Promise<NotificationPermission> {
+        state.requestCount += 1;
+        state.permission = "granted";
+        return "granted";
+      }
+      onclick: ((ev: Event) => void) | null = null;
+      constructor(title: string, options?: NotificationOptions) {
+        state.sent.push({
+          title,
+          body: String(options?.body ?? ""),
+          tag: String(options?.tag ?? ""),
+        });
+        state.lastInstance = this;
+      }
+      close() {}
+    }
+
+    Object.defineProperty(window, "Notification", {
+      configurable: true,
+      writable: true,
+      value: FakeNotification,
+    });
+    (
+      window as unknown as {
+        __fakeNotifState?: typeof state;
+        __clickLastFakeNotif?: () => boolean;
+      }
+    ).__fakeNotifState = state;
+    (
+      window as unknown as {
+        __clickLastFakeNotif?: () => boolean;
+      }
+    ).__clickLastFakeNotif = () => {
+      if (!state.lastInstance?.onclick) return false;
+      state.lastInstance.onclick(new Event("click"));
+      return true;
+    };
+  });
+
+  const savedCommands: Array<{ action: string; payload: Record<string, unknown> }> = [];
+  let guestNotifications = {
+    notify_gpu: true,
+    notify_task: true,
+    notify_alert: true,
+    system_only_when_unfocused: false,
+    remote_only_when_unfocused: false,
+    system: { enabled: false, supported: false },
+    bark: {
+      enabled: false,
+      configured: false,
+      server_url: "https://api.day.app",
+      has_device_key: false,
+      masked_device_key: "",
+      recipient_count: 0,
+      group: "ColabOne",
+      sound: "",
+      level: "",
+    },
+    telegram: {
+      enabled: false,
+      configured: false,
+      has_bot_token: false,
+      masked_bot_token: "",
+      chat_id: "",
+      recipient_count: 0,
+      api_base_url: "",
+      has_proxy: false,
+      masked_proxy_url: "",
+      send_preview_image: true,
+    },
+    email: {
+      enabled: false,
+      configured: false,
+      smtp_host: "",
+      smtp_port: 465,
+      security: "tls",
+      username: "",
+      has_password: false,
+      from_address: "",
+      from_name: "ColabOne",
+      to_addresses: "",
+      recipient_count: 0,
+      embed_preview_image: true,
+    },
+  };
+
+  let phase: "stopped" | "starting" | "ready_running" | "ready_done" = "stopped";
+  let snapshotFetchesAfterStart = 0;
+
+  function buildShareSnapshot() {
+    const isStarting = phase === "starting";
+    const isReady = phase === "ready_running" || phase === "ready_done";
+    const tasks =
+      phase === "ready_running"
+        ? [
+            {
+              id: "task-guest-1",
+              kind: "comfyui_run",
+              model_id: "wf-demo",
+              workflow_name: "口播数字人",
+              state: "running",
+              progress: 55,
+              message: "running",
+              error: "",
+            },
+          ]
+        : phase === "ready_done"
+          ? [
+              {
+                id: "task-guest-1",
+                kind: "comfyui_run",
+                model_id: "wf-demo",
+                workflow_name: "口播数字人",
+                state: "completed",
+                progress: 100,
+                message: "done",
+                error: "",
+              },
+            ]
+          : [];
+    const outputs =
+      phase === "ready_done"
+        ? [
+            {
+              id: "out-guest-1",
+              task_id: "task-guest-1",
+              workflow_id: "wf-demo",
+              workflow_name: "口播数字人",
+              filename: "result.mp4",
+              extension: "mp4",
+              mime: "video/mp4",
+              kind: "video",
+              size: 4096,
+              elapsed: 12,
+              created_at: 1_800_000_050,
+            },
+          ]
+        : [];
+    return {
+      runtime: {
+        state: isReady ? "ready" : isStarting ? "starting" : "stopped",
+        id: isReady ? "ep-guest-l4" : "",
+        protocol: 7,
+        gpu: isReady
+          ? { name: "NVIDIA L4", total_mib: 23034, used_mib: 1200 }
+          : undefined,
+        capabilities: ["comfyui"],
+        tasks,
+        drive: { connected: false, mode: "disabled", pending: 0, error: "" },
+        comfyui: {
+          installed: isReady,
+          running: isReady,
+          state: isReady ? "ready" : "stopped",
+          queue_running: phase === "ready_running" ? 1 : 0,
+          queue_pending: 0,
+        },
+        ...(isStarting
+          ? {
+              operation: {
+                active: true,
+                title: "正在分配 L4",
+                detail: "",
+                progress: 30,
+                cancellable: true,
+              },
+            }
+          : {}),
+      },
+      share: {
+        id: "share-notif-e2e",
+        title: "通知测试工坊",
+        label: "Notify Share",
+        workflow_ids: ["wf-demo"],
+        status: "active",
+        paused: false,
+        allow_gpu_use: true,
+        allow_gpu_start: true,
+        cu_limit: 20,
+        cu_used: 1.5,
+        allowed_gpus: ["L4", "T4"],
+        idle_minutes: 30,
+        release_mode: "idle",
+        allow_external_api: false,
+        allow_download_output: true,
+        allow_delete_output: true,
+        allow_drive_export: false,
+        active_task_count: phase === "ready_running" ? 1 : 0,
+        owns_active_gpu: isReady,
+        can_stop_gpu: isReady && phase !== "ready_running",
+        starting_by_this_share: isStarting,
+        host_account_logged_in: true,
+      },
+      notifications: guestNotifications,
+      models: [],
+      workflows: [
+        {
+          id: "wf-demo",
+          name: "口播数字人",
+          description: "Offline share notification E2E fixture",
+          source: "builtin",
+          fields: [],
+          node_count: 1,
+          min_vram_mib: 0,
+        },
+      ],
+      tts_engines: [],
+      comfy_outputs: outputs,
+      settings: { gpu: "L4", idle_minutes: 30, locale: "zh-CN" },
+      account: {
+        logged_in: true,
+        email: "",
+        balance: 0,
+        rate: 0,
+      },
+      setup: { colab: true, drive: false, drive_headless: false, hf: true },
+      instances: [],
+      active_endpoint: "",
+      monitor_endpoint: "",
+      operation: isStarting
+        ? {
+            kind: "runtime_start",
+            gpu: "L4",
+            title: "正在分配 L4",
+            detail: "",
+            progress: 30,
+            cancellable: true,
+            cancelling: false,
+          }
+        : null,
+      error: "",
+      logs: [],
+      activity: [],
+    };
+  }
+
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/share/capabilities") {
+      await json(route, {
+        runtime: "web-share",
+        version: "0.1.38",
+        share_id: "share-notif-e2e",
+        title: "通知测试工坊",
+        allowed_workflow_ids: ["wf-demo"],
+        allow_external_api: false,
+        allow_gpu_use: true,
+        allow_gpu_start: true,
+        paused: false,
+        can_download_output: true,
+        can_delete_output: true,
+        can_export_to_host_drive: false,
+      });
+    } else if (path === "/api/share/snapshot") {
+      if (phase === "starting") {
+        snapshotFetchesAfterStart += 1;
+        if (snapshotFetchesAfterStart >= 2) {
+          phase = "ready_running";
+        }
+      }
+      await json(route, buildShareSnapshot());
+    } else if (path === "/api/share/command") {
+      const body = (route.request().postDataJSON() || {}) as {
+        action?: string;
+        payload?: Record<string, unknown>;
+      };
+      const action = String(body.action || "");
+      const payload = (body.payload || {}) as Record<string, unknown>;
+      savedCommands.push({ action, payload });
+
+      if (action === "share.notifications.get") {
+        await json(route, guestNotifications);
+      } else if (action === "share.notifications.save") {
+        if (typeof payload.notify_gpu === "boolean") {
+          guestNotifications = {
+            ...guestNotifications,
+            notify_gpu: payload.notify_gpu,
+          };
+        }
+        if (typeof payload.notify_task === "boolean") {
+          guestNotifications = {
+            ...guestNotifications,
+            notify_task: payload.notify_task,
+          };
+        }
+        if (typeof payload.notify_alert === "boolean") {
+          guestNotifications = {
+            ...guestNotifications,
+            notify_alert: payload.notify_alert,
+          };
+        }
+        if (payload.bark && typeof payload.bark === "object") {
+          const b = payload.bark as Record<string, unknown>;
+          const rawKeys = String(b.device_key || "");
+          const count = rawKeys
+            ? rawKeys.split(/[,;\n\r]+/).filter((s) => s.trim()).length
+            : guestNotifications.bark.recipient_count;
+          guestNotifications = {
+            ...guestNotifications,
+            bark: {
+              ...guestNotifications.bark,
+              enabled:
+                typeof b.enabled === "boolean"
+                  ? b.enabled
+                  : true,
+              configured: count > 0,
+              has_device_key: count > 0,
+              masked_device_key: count > 1 ? `KeyA…56 (+${count - 1})` : "KeyA…56",
+              recipient_count: count,
+              server_url: String(b.server_url || guestNotifications.bark.server_url),
+            },
+          };
+        }
+        if (payload.telegram && typeof payload.telegram === "object") {
+          const tg = payload.telegram as Record<string, unknown>;
+          const chatId = String(tg.chat_id ?? guestNotifications.telegram.chat_id);
+          const count = chatId
+            ? chatId.split(/[,;\n\r]+/).filter((s) => s.trim()).length
+            : 0;
+          guestNotifications = {
+            ...guestNotifications,
+            telegram: {
+              ...guestNotifications.telegram,
+              enabled:
+                typeof tg.enabled === "boolean"
+                  ? tg.enabled
+                  : true,
+              configured: count > 0,
+              has_bot_token: Boolean(tg.bot_token) || guestNotifications.telegram.has_bot_token,
+              masked_bot_token: "1234…abcd",
+              chat_id: chatId,
+              recipient_count: count,
+            },
+          };
+        }
+        // Match real Go handleShareNotificationsSave flat response envelope.
+        await json(route, guestNotifications);
+      } else if (action === "share.notifications.test") {
+        await json(route, {
+          ok: true,
+          channel: payload.channel,
+          message: "测试通知已发送",
+        });
+      } else if (action === "runtime.start") {
+        phase = "starting";
+        snapshotFetchesAfterStart = 0;
+        await json(route, { ok: true, reused: false });
+      } else {
+        await json(route, { ok: true });
+      }
+    } else {
+      await json(route, { ok: true });
+    }
+  });
+
+  await page.goto("/share");
+  await expect(page.getByTestId("workflow-share-notifications-btn")).toBeVisible();
+
+  // 1. Open Guest Notifications Modal -> verify Bark prioritized #1 & expanded, Telegram/Email collapsed.
+  await page.getByTestId("workflow-share-notifications-btn").click();
+  await expect(page.getByTestId("guest-notifications-modal")).toBeVisible();
+  await expect(page.getByTestId("guest-notif-bark-panel")).toBeVisible();
+  await expect(page.getByTestId("guest-notif-telegram-panel")).toHaveCount(0);
+  await expect(page.getByTestId("guest-notif-email-panel")).toHaveCount(0);
+
+  const channelOrder = await page.evaluate(() => {
+    const bark = document.querySelector('[data-testid="guest-notif-bark-card"]');
+    const tg = document.querySelector('[data-testid="guest-notif-telegram-card"]');
+    const email = document.querySelector('[data-testid="guest-notif-email-card"]');
+    if (!bark || !tg || !email) return null;
+    return {
+      barkBeforeTg: Boolean(
+        bark.compareDocumentPosition(tg) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ),
+      tgBeforeEmail: Boolean(
+        tg.compareDocumentPosition(email) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ),
+    };
+  });
+  expect(channelOrder).toEqual({ barkBeforeTg: true, tgBeforeEmail: true });
+
+  // 2. Configure multi-recipient Bark (mixed key + custom full URL) and verify toggling an event pref preserves unsaved Bark draft.
+  await page
+    .getByTestId("guest-notif-bark-keys-input")
+    .fill("KeyAlpha123456\nhttps://bark.example.com/KeyBeta987654");
+  await expect(page.getByTestId("guest-notif-bark-parsed-count")).toContainText(
+    "2 位接收人",
+  );
+  await page.getByTestId("guest-notif-event-alert").click();
+  await expect(page.getByTestId("guest-notif-bark-keys-input")).toHaveValue(
+    "KeyAlpha123456\nhttps://bark.example.com/KeyBeta987654",
+  );
+  await page.getByTestId("guest-notif-event-alert").click();
+  await page.getByTestId("guest-notif-bark-save-btn").click();
+  await expect(page.getByTestId("guest-notif-bark-count-tag")).toContainText(
+    "2 位接收人",
+  );
+  await page.getByTestId("guest-notif-bark-test-btn").click();
+  await expect
+    .poll(() =>
+      savedCommands.some(
+        (c) => c.action === "share.notifications.test" && c.payload.channel === "bark",
+      ),
+    )
+    .toBe(true);
+
+  // 3. Expand optional Telegram channel & save multiple UIDs.
+  await page.getByTestId("guest-notif-telegram-expand-btn").click();
+  await expect(page.getByTestId("guest-notif-telegram-panel")).toBeVisible();
+  await page.locator("#co-gn-tg-token").fill("123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11");
+  await page
+    .getByTestId("guest-notif-telegram-chat-ids-input")
+    .fill("123456789\n-1009876543210");
+  await expect(page.getByTestId("guest-notif-telegram-parsed-count")).toContainText(
+    "2 位接收人",
+  );
+  await page.getByTestId("guest-notif-telegram-save-btn").click();
+  await expect(page.getByTestId("guest-notif-telegram-count-tag")).toContainText(
+    "2 位接收人",
+  );
+
+  // Close modal via close button.
+  await page.locator(".co-guest-notif-modal-wrap .ant-modal-close").click();
+  await expect(page.getByTestId("guest-notifications-modal")).not.toBeVisible();
+
+  // 4. Click Start GPU -> browser notification permission auto-requested -> GPU ready alert fires.
+  await page.getByTestId("workflow-share-gpu-start-btn").click();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (window as unknown as { __fakeNotifState?: { requestCount: number } })
+            .__fakeNotifState?.requestCount ?? 0,
+      ),
+    )
+    .toBe(1);
+
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          () =>
+            (
+              window as unknown as {
+                __fakeNotifState?: { sent: Array<{ title: string }> };
+              }
+            ).__fakeNotifState?.sent.map((n) => n.title) ?? [],
+        ),
+      { timeout: 8000 },
+    )
+    .toEqual(expect.arrayContaining([expect.stringContaining("L4")]));
+
+  // 5. Advance workflow task to completed -> browser notification fires & clicking opens outputs drawer.
+  phase = "ready_done";
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          () =>
+            (
+              window as unknown as {
+                __fakeNotifState?: { sent: Array<{ title: string }> };
+              }
+            ).__fakeNotifState?.sent.map((n) => n.title) ?? [],
+        ),
+      { timeout: 8000 },
+    )
+    .toEqual(expect.arrayContaining([expect.stringContaining("口播数字人")]));
+
+  const clicked = await page.evaluate(() =>
+    Boolean(
+      (
+        window as unknown as { __clickLastFakeNotif?: () => boolean }
+      ).__clickLastFakeNotif?.(),
+    ),
+  );
+  expect(clicked).toBe(true);
+  await expect(
+    page.locator(".co-comfy-outputs-drawer-root .ant-drawer-content"),
+  ).toBeVisible();
+});
+
+test("web console Settings shows Browser Notifications row, orders Bark before Telegram, and displays multi-recipient badges", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    try {
+      localStorage.setItem("colabone.locale", "zh-CN");
+      localStorage.removeItem("colabone.web.browser_notifications");
+    } catch {
+      // Ignore storage errors.
+    }
+
+    const state = {
+      permission: "default" as NotificationPermission,
+      requestCount: 0,
+      sent: [] as Array<{ title: string; body: string }>,
+    };
+
+    class FakeNotification {
+      static get permission() {
+        return state.permission;
+      }
+      static async requestPermission(): Promise<NotificationPermission> {
+        state.requestCount += 1;
+        state.permission = "granted";
+        return "granted";
+      }
+      onclick: ((ev: Event) => void) | null = null;
+      constructor(title: string, options?: NotificationOptions) {
+        state.sent.push({ title, body: String(options?.body ?? "") });
+      }
+      close() {}
+    }
+
+    Object.defineProperty(window, "Notification", {
+      configurable: true,
+      writable: true,
+      value: FakeNotification,
+    });
+    (
+      window as unknown as { __webNotifState?: typeof state }
+    ).__webNotifState = state;
+  });
+
+  const snapshot = {
+    ...makeSnapshot(),
+    notification_settings: {
+      notify_gpu: true,
+      notify_task: true,
+      notify_alert: true,
+      system_only_when_unfocused: false,
+      remote_only_when_unfocused: false,
+      system: { enabled: true, supported: true },
+      bark: {
+        enabled: true,
+        configured: true,
+        server_url: "https://api.day.app",
+        has_device_key: true,
+        masked_device_key: "KeyA…56 (+1)",
+        recipient_count: 2,
+        group: "ColabOne",
+        sound: "",
+        level: "",
+      },
+      telegram: {
+        enabled: true,
+        configured: true,
+        has_bot_token: true,
+        masked_bot_token: "1234…abcd",
+        chat_id: "111, 222, 333",
+        recipient_count: 3,
+        api_base_url: "",
+        has_proxy: false,
+        masked_proxy_url: "",
+        send_preview_image: true,
+      },
+      email: {
+        enabled: false,
+        configured: false,
+        smtp_host: "",
+        smtp_port: 465,
+        security: "tls",
+        username: "",
+        has_password: false,
+        from_address: "",
+        from_name: "ColabOne",
+        to_addresses: "",
+        recipient_count: 0,
+        embed_preview_image: true,
+      },
+    },
+  };
+
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/web/capabilities") {
+      await json(route, {
+        runtime: "web",
+        version: "0.1.38",
+        can_manage_workflow_shares: true,
+        can_manage_web_console: false,
+        can_reveal_host_secrets: false,
+        can_download_output: true,
+      });
+    } else if (path === "/api/snapshot") {
+      await json(route, snapshot);
+    } else if (path === "/api/workflow-shares") {
+      await json(route, {
+        shares: [],
+        active_count: 0,
+        total_active_sessions: 0,
+      });
+    } else if (path === "/api/output-shares") {
+      await json(route, {
+        shares: [],
+        items: [],
+        active_count: 0,
+        total_active_sessions: 0,
+      });
+    } else {
+      await json(route, { ok: true });
+    }
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("nav-web-mode-badge")).toBeVisible();
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await expect(page.getByTestId("settings-notifications-card")).toBeVisible();
+  await expect(page.getByTestId("settings-notifications-browser-row")).toBeVisible();
+  await expect(page.getByTestId("notif-bark-recipients-tag")).toContainText("2 位接收人");
+  await expect(page.getByTestId("notif-telegram-recipients-tag")).toContainText("3 位接收人");
+
+  // Bark row appears before Telegram row.
+  const barkBeforeTelegram = await page.evaluate(() => {
+    const bark = document.querySelector(
+      '[data-testid="settings-notifications-bark-row"]',
+    );
+    const tg = document.querySelector(
+      '[data-testid="settings-notifications-telegram-row"]',
+    );
+    if (!bark || !tg) return false;
+    return Boolean(
+      bark.compareDocumentPosition(tg) & Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  });
+  expect(barkBeforeTelegram).toBe(true);
+
+  // Request browser notification permission and send a test alert.
+  await page.getByTestId("notif-browser-request-btn").click();
+  await expect(page.getByTestId("notif-browser-test-btn")).toBeVisible();
+  await page.getByTestId("notif-browser-test-btn").click();
+
+  const notifState = await page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __webNotifState?: {
+            requestCount: number;
+            sent: Array<{ title: string }>;
+          };
+        }
+      ).__webNotifState,
+  );
+  expect(notifState?.requestCount).toBe(1);
+  expect(notifState?.sent.length).toBe(1);
+  expect(notifState?.sent[0].title).toContain("ColabOne");
+});

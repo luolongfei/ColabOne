@@ -14,6 +14,7 @@ export const COLABONE_DEFAULT_SMTP_PORT_STARTTLS = 587;
 export const COLABONE_DEFAULT_SMTP_PORT_NONE = 25;
 export const COLABONE_MIN_SMTP_PORT = 1;
 export const COLABONE_MAX_SMTP_PORT = 65535;
+export const COLABONE_MAX_NOTIFICATION_RECIPIENTS = 20;
 
 export type ColabOneNotificationChannel =
   | "system"
@@ -177,6 +178,9 @@ export function normalizeColabOneNotificationSettings(
       typeof raw.remote_only_when_unfocused === "boolean"
         ? raw.remote_only_when_unfocused
         : defaults.remote_only_when_unfocused,
+    ...(typeof raw.locale === "string" && raw.locale.trim()
+      ? { locale: raw.locale.trim() }
+      : {}),
     system: {
       enabled:
         typeof sys?.enabled === "boolean"
@@ -194,6 +198,10 @@ export function normalizeColabOneNotificationSettings(
       masked_bot_token:
         typeof tg?.masked_bot_token === "string" ? tg.masked_bot_token : "",
       chat_id: typeof tg?.chat_id === "string" ? tg.chat_id : "",
+      recipient_count:
+        typeof tg?.recipient_count === "number" && Number.isFinite(tg.recipient_count)
+          ? Math.max(0, Math.floor(tg.recipient_count))
+          : colabOneSplitTelegramChatIds(typeof tg?.chat_id === "string" ? tg.chat_id : "").length,
       api_base_url: typeof tg?.api_base_url === "string" ? tg.api_base_url : "",
       has_proxy: Boolean(tg?.has_proxy),
       masked_proxy_url:
@@ -215,6 +223,12 @@ export function normalizeColabOneNotificationSettings(
         typeof bark?.masked_device_key === "string"
           ? bark.masked_device_key
           : "",
+      recipient_count:
+        typeof bark?.recipient_count === "number" && Number.isFinite(bark.recipient_count)
+          ? Math.max(0, Math.floor(bark.recipient_count))
+          : bark?.has_device_key
+            ? 1
+            : 0,
       group:
         typeof bark?.group === "string" && bark.group.trim()
           ? bark.group.trim()
@@ -238,6 +252,12 @@ export function normalizeColabOneNotificationSettings(
           : defaults.email.from_name,
       to_addresses:
         typeof email?.to_addresses === "string" ? email.to_addresses : "",
+      recipient_count:
+        typeof email?.recipient_count === "number" && Number.isFinite(email.recipient_count)
+          ? Math.max(0, Math.floor(email.recipient_count))
+          : colabOneSplitEmailRecipients(
+              typeof email?.to_addresses === "string" ? email.to_addresses : "",
+            ).length,
       embed_preview_image:
         typeof email?.embed_preview_image === "boolean"
           ? email.embed_preview_image
@@ -301,6 +321,13 @@ export function colabOneParseBarkEndpoint(
   const trimmed = String(raw ?? "").trim();
   if (!trimmed) {
     return { serverUrl: "", deviceKey: "", hasEmbeddedKey: false };
+  }
+  if (/\s/.test(trimmed)) {
+    return {
+      serverUrl: trimmed.replace(/\/+$/, ""),
+      deviceKey: "",
+      hasEmbeddedKey: false,
+    };
   }
   if (!/^https?:\/\//i.test(trimmed)) {
     return {
@@ -436,11 +463,133 @@ export function isTelegramDraftDirty(
   return false;
 }
 
+export function colabOneSplitTelegramChatIds(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of String(raw ?? "").split(/[,;，；\n\r]+/)) {
+    const clean = part.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+export function colabOneSplitBarkEntries(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of String(raw ?? "").split(/[,;，；\n\r]+/)) {
+    const clean = part.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+export interface ColabOneParsedBarkTarget {
+  serverUrl: string;
+  deviceKey: string;
+  explicitUrl: boolean;
+}
+
+export interface ColabOneBarkTargetsAnalysis {
+  targets: ColabOneParsedBarkTarget[];
+  invalidEntry: string | null;
+  exceedsLimit: boolean;
+  hasBareKey: boolean;
+}
+
+export function colabOneParseBarkTargets(
+  rawKeys: string,
+  defaultServerUrl = COLABONE_DEFAULT_BARK_SERVER_URL,
+): ColabOneBarkTargetsAnalysis {
+  const entries = colabOneSplitBarkEntries(rawKeys);
+  const fallbackServer =
+    normalizeBareBarkServerUrl(defaultServerUrl) ||
+    COLABONE_DEFAULT_BARK_SERVER_URL;
+  const targets: ColabOneParsedBarkTarget[] = [];
+  const seen = new Set<string>();
+  let hasBareKey = false;
+
+  for (const entry of entries) {
+    if (/\s/.test(entry)) {
+      return {
+        targets,
+        invalidEntry: entry,
+        exceedsLimit: false,
+        hasBareKey,
+      };
+    }
+    if (entry.includes("://")) {
+      const parsed = colabOneParseBarkEndpoint(entry);
+      if (
+        !parsed.hasEmbeddedKey ||
+        !parsed.deviceKey ||
+        !/^https?:\/\/[^/\s]+/i.test(parsed.serverUrl)
+      ) {
+        return {
+          targets,
+          invalidEntry: entry,
+          exceedsLimit: false,
+          hasBareKey,
+        };
+      }
+      const dedupeKey = `${parsed.serverUrl.toLowerCase()}\0${parsed.deviceKey}`;
+      if (!seen.has(dedupeKey)) {
+        seen.add(dedupeKey);
+        targets.push({
+          serverUrl: parsed.serverUrl,
+          deviceKey: parsed.deviceKey,
+          explicitUrl: true,
+        });
+      }
+    } else {
+      if (entry.includes("/")) {
+        return {
+          targets,
+          invalidEntry: entry,
+          exceedsLimit: false,
+          hasBareKey: true,
+        };
+      }
+      hasBareKey = true;
+      const dedupeKey = `${fallbackServer.toLowerCase()}\0${entry}`;
+      if (!seen.has(dedupeKey)) {
+        seen.add(dedupeKey);
+        targets.push({
+          serverUrl: fallbackServer,
+          deviceKey: entry,
+          explicitUrl: false,
+        });
+      }
+    }
+    if (targets.length > COLABONE_MAX_NOTIFICATION_RECIPIENTS) {
+      return {
+        targets,
+        invalidEntry: null,
+        exceedsLimit: true,
+        hasBareKey,
+      };
+    }
+  }
+
+  return {
+    targets,
+    invalidEntry: null,
+    exceedsLimit: false,
+    hasBareKey,
+  };
+}
+
 export type ColabOneNotificationValidationKey =
   | "notifications.valTelegramNeedToken"
   | "notifications.valTelegramNeedChatId"
+  | "notifications.valTelegramInvalidChatId"
   | "notifications.valBarkNeedServer"
   | "notifications.valBarkNeedKey"
+  | "notifications.valBarkInvalidKey"
+  | "notifications.valTooManyRecipients"
   | "notifications.valEmailNeedHost"
   | "notifications.valEmailInvalidPort"
   | "notifications.valEmailNeedFromForNonEmailUser"
@@ -455,8 +604,15 @@ export function getTelegramValidationErrorKey(
   if (draft.bot_token.trim().length === 0 && !view.has_bot_token) {
     return "notifications.valTelegramNeedToken";
   }
-  if (draft.chat_id.trim().length === 0) {
+  const chatIds = colabOneSplitTelegramChatIds(draft.chat_id);
+  if (chatIds.length === 0) {
     return "notifications.valTelegramNeedChatId";
+  }
+  if (chatIds.length > COLABONE_MAX_NOTIFICATION_RECIPIENTS) {
+    return "notifications.valTooManyRecipients";
+  }
+  if (chatIds.some((id) => /\s/.test(id))) {
+    return "notifications.valTelegramInvalidChatId";
   }
   return null;
 }
@@ -475,7 +631,7 @@ export function buildTelegramSavePayload(
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     enabled: view.configured ? view.enabled : true,
-    chat_id: draft.chat_id.trim(),
+    chat_id: colabOneSplitTelegramChatIds(draft.chat_id).join(", "),
     api_base_url: draft.api_base_url.trim().replace(/\/+$/, ""),
     send_preview_image: Boolean(draft.send_preview_image),
   };
@@ -550,14 +706,28 @@ export function getBarkValidationErrorKey(
   const rawDraftServer = draft.server_url.trim();
   const keyDraft = draft.device_key.trim();
   const parsed = colabOneParseBarkEndpoint(rawDraftServer);
-  const parsedFromKey = /^https?:\/\//i.test(keyDraft)
-    ? colabOneParseBarkEndpoint(keyDraft)
+  const analysis = keyDraft
+    ? colabOneParseBarkTargets(
+        keyDraft,
+        normalizeBareBarkServerUrl(rawDraftServer) ||
+          COLABONE_DEFAULT_BARK_SERVER_URL,
+      )
     : null;
+  if (analysis?.exceedsLimit) {
+    return "notifications.valTooManyRecipients";
+  }
+  if (analysis?.invalidEntry) {
+    return "notifications.valBarkInvalidKey";
+  }
+  const singleUrlFallbackServer =
+    analysis && analysis.targets.length === 1 && analysis.targets[0].explicitUrl
+      ? analysis.targets[0].serverUrl
+      : "";
   const effectiveServer = (
     (keyDraft
       ? normalizeBareBarkServerUrl(rawDraftServer)
       : parsed.serverUrl) ||
-    parsedFromKey?.serverUrl ||
+    singleUrlFallbackServer ||
     rawDraftServer ||
     COLABONE_DEFAULT_BARK_SERVER_URL
   ).trim();
@@ -565,7 +735,7 @@ export function getBarkValidationErrorKey(
     return "notifications.valBarkNeedServer";
   }
   const hasKey =
-    (parsedFromKey ? parsedFromKey.hasEmbeddedKey : keyDraft.length > 0) ||
+    Boolean(analysis && analysis.targets.length > 0) ||
     parsed.hasEmbeddedKey ||
     view.has_device_key;
   if (!hasKey) {
@@ -609,17 +779,29 @@ export function buildBarkSavePayload(
     level: draft.level.trim(),
   };
   if (keyDraft) {
-    if (/^https?:\/\//i.test(keyDraft)) {
-      const parsedKey = colabOneParseBarkEndpoint(keyDraft);
-      if (parsedKey.hasEmbeddedKey && parsedKey.deviceKey) {
-        payload.server_url =
-          parsedKey.serverUrl || COLABONE_DEFAULT_BARK_SERVER_URL;
-        payload.device_key = parsedKey.deviceKey;
-        return payload;
-      }
+    const analysis = colabOneParseBarkTargets(keyDraft, bareDraftServer);
+    if (
+      analysis.targets.length === 1 &&
+      analysis.targets[0].explicitUrl
+    ) {
+      payload.server_url =
+        analysis.targets[0].serverUrl || COLABONE_DEFAULT_BARK_SERVER_URL;
+      payload.device_key = analysis.targets[0].deviceKey;
+      return payload;
     }
-    payload.server_url = bareDraftServer || COLABONE_DEFAULT_BARK_SERVER_URL;
-    payload.device_key = keyDraft;
+    const defaultSrv = bareDraftServer || COLABONE_DEFAULT_BARK_SERVER_URL;
+    payload.server_url = defaultSrv;
+    if (analysis.targets.length > 0) {
+      payload.device_key = analysis.targets
+        .map((tgt) =>
+          tgt.serverUrl.toLowerCase() === defaultSrv.toLowerCase()
+            ? tgt.deviceKey
+            : `${tgt.serverUrl}/${tgt.deviceKey}`,
+        )
+        .join(", ");
+    } else {
+      payload.device_key = keyDraft;
+    }
   } else if (unchangedSavedServer) {
     payload.server_url = viewServer;
   } else if (parsed.hasEmbeddedKey) {
@@ -666,10 +848,17 @@ export function createEmailDraftFromView(
 }
 
 export function colabOneSplitEmailRecipients(raw: string): string[] {
-  return String(raw ?? "")
-    .split(/[,;，；\n\r]+/)
-    .map((item) => item.trim())
-    .filter(Boolean);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of String(raw ?? "").split(/[,;，；\n\r]+/)) {
+    const clean = part.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
 }
 
 const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -725,6 +914,9 @@ export function getEmailValidationErrorKey(
   const recipients = colabOneSplitEmailRecipients(draft.to_addresses);
   if (recipients.length === 0) {
     return "notifications.valEmailNeedRecipients";
+  }
+  if (recipients.length > COLABONE_MAX_NOTIFICATION_RECIPIENTS) {
+    return "notifications.valTooManyRecipients";
   }
   if (!recipients.every(isColabOneValidEmailAddress)) {
     return "notifications.valEmailInvalidRecipients";

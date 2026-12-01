@@ -37,6 +37,20 @@ type ColabOneNotifierConfig struct {
 	NowFn           func() time.Time
 }
 
+// ColabOneDispatchOptions customizes delivery for isolated per-share configs.
+type ColabOneDispatchOptions struct {
+	// RemoteOnly excludes host desktop system notifications and ignores host desktop window focus.
+	RemoteOnly bool
+	// ForbidPrivateEndpoints blocks loopback, LAN, and non-global targets for guest configs.
+	ForbidPrivateEndpoints bool
+}
+
+type colabOneQueuedNotification struct {
+	event       ColabOneNotificationEvent
+	overrideCfg *ColabOneNotificationConfig
+	opts        ColabOneDispatchOptions
+}
+
 // ColabOneNotifier coordinates asynchronous and synchronous fan-out across
 // System, Telegram, Bark, and Email channels with category filters, deduplication,
 // foreground focus suppression, and strict secret redaction.
@@ -49,7 +63,7 @@ type ColabOneNotifier struct {
 	channelTimeout time.Duration
 	nowFn          func() time.Time
 
-	queue        chan ColabOneNotificationEvent
+	queue        chan colabOneQueuedNotification
 	stopCh       chan struct{}
 	doneCh       chan struct{}
 	workerCtx    context.Context
@@ -102,12 +116,12 @@ func NewColabOneNotifier(cfg ColabOneNotifierConfig) *ColabOneNotifier {
 			ChannelBark:     barkCh,
 			ChannelEmail:    emailCh,
 		},
-		channelOrder:   []string{ChannelSystem, ChannelTelegram, ChannelBark, ChannelEmail},
+		channelOrder:   []string{ChannelSystem, ChannelBark, ChannelTelegram, ChannelEmail},
 		systemCh:       sysCh,
 		dedupeWindow:   dedupeWindow,
 		channelTimeout: channelTimeout,
 		nowFn:          nowFn,
-		queue:          make(chan ColabOneNotificationEvent, colabOneDefaultQueueCap),
+		queue:          make(chan colabOneQueuedNotification, colabOneDefaultQueueCap),
 		stopCh:         make(chan struct{}),
 		doneCh:         make(chan struct{}),
 		workerCtx:      workerCtx,
@@ -135,13 +149,17 @@ func (n *ColabOneNotifier) runWorker() {
 		select {
 		case <-n.stopCh:
 			return
-		case event := <-n.queue:
+		case item := <-n.queue:
 			select {
 			case <-n.stopCh:
 				return
 			default:
 			}
-			n.DispatchSync(n.workerCtx, event)
+			if item.overrideCfg != nil {
+				n.DispatchSyncWithConfig(n.workerCtx, *item.overrideCfg, item.event, item.opts)
+			} else {
+				n.DispatchSync(n.workerCtx, item.event)
+			}
 		}
 	}
 }
@@ -170,6 +188,25 @@ func (n *ColabOneNotifier) HasEligibleChannelNow(category ColabOneNotificationCa
 // Notify enqueues event for asynchronous delivery without blocking the caller.
 // Events are dropped gracefully if the notifier is closed or the queue is full.
 func (n *ColabOneNotifier) Notify(event ColabOneNotificationEvent) {
+	n.enqueue(colabOneQueuedNotification{event: event})
+}
+
+// NotifyWithConfig enqueues event for asynchronous delivery using an isolated
+// notification configuration (such as a workflow share's independent guest config).
+func (n *ColabOneNotifier) NotifyWithConfig(
+	cfg ColabOneNotificationConfig,
+	event ColabOneNotificationEvent,
+	opts ColabOneDispatchOptions,
+) {
+	cfgCopy := cfg
+	n.enqueue(colabOneQueuedNotification{
+		event:       event,
+		overrideCfg: &cfgCopy,
+		opts:        opts,
+	})
+}
+
+func (n *ColabOneNotifier) enqueue(item colabOneQueuedNotification) {
 	if n == nil {
 		return
 	}
@@ -178,21 +215,21 @@ func (n *ColabOneNotifier) Notify(event ColabOneNotificationEvent) {
 		return
 	default:
 	}
-	if len(event.ImageBytes) > 0 {
-		imgCopy := make([]byte, len(event.ImageBytes))
-		copy(imgCopy, event.ImageBytes)
-		event.ImageBytes = imgCopy
+	if len(item.event.ImageBytes) > 0 {
+		imgCopy := make([]byte, len(item.event.ImageBytes))
+		copy(imgCopy, item.event.ImageBytes)
+		item.event.ImageBytes = imgCopy
 	}
-	if len(event.Fields) > 0 {
-		fieldsCopy := make([]ColabOneNotificationField, len(event.Fields))
-		copy(fieldsCopy, event.Fields)
-		event.Fields = fieldsCopy
+	if len(item.event.Fields) > 0 {
+		fieldsCopy := make([]ColabOneNotificationField, len(item.event.Fields))
+		copy(fieldsCopy, item.event.Fields)
+		item.event.Fields = fieldsCopy
 	}
 	select {
-	case n.queue <- event:
+	case n.queue <- item:
 	case <-n.stopCh:
 	default:
-		n.logf("warning", "通知队列已满，已跳过事件：%s", strings.TrimSpace(event.Title))
+		n.logf("warning", "通知队列已满，已跳过事件：%s", strings.TrimSpace(item.event.Title))
 	}
 }
 
@@ -202,12 +239,38 @@ func (n *ColabOneNotifier) DispatchSync(
 	ctx context.Context,
 	event ColabOneNotificationEvent,
 ) map[string]error {
+	if n == nil {
+		return make(map[string]error)
+	}
+	return n.dispatchSyncInternal(ctx, n.currentConfig(), event, ColabOneDispatchOptions{})
+}
+
+// DispatchSyncWithConfig synchronously delivers event using an explicit isolated
+// notification config without reading the host ConfigProvider or desktop focus state.
+func (n *ColabOneNotifier) DispatchSyncWithConfig(
+	ctx context.Context,
+	cfg ColabOneNotificationConfig,
+	event ColabOneNotificationEvent,
+	opts ColabOneDispatchOptions,
+) map[string]error {
+	return n.dispatchSyncInternal(ctx, cfg, event, opts)
+}
+
+func (n *ColabOneNotifier) dispatchSyncInternal(
+	ctx context.Context,
+	cfg ColabOneNotificationConfig,
+	event ColabOneNotificationEvent,
+	opts ColabOneDispatchOptions,
+) map[string]error {
 	results := make(map[string]error)
 	if n == nil {
 		return results
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if opts.ForbidPrivateEndpoints {
+		ctx = colabOneWithForbidPrivateEndpoints(ctx)
 	}
 
 	now := n.nowFn()
@@ -222,13 +285,15 @@ func (n *ColabOneNotifier) DispatchSync(
 		event.Category = colabOneInferCategory(event.Kind)
 	}
 
-	cfg := n.currentConfig()
 	if !event.IsTest && !colabOneCategoryEnabled(cfg, event.Category) {
 		return results
 	}
 
-	focused := n.isWindowFocused()
-	eligible := n.selectEligibleChannels(cfg, event, focused)
+	focused := false
+	if !opts.RemoteOnly {
+		focused = n.isWindowFocused()
+	}
+	eligible := n.selectEligibleChannelsWithOptions(cfg, event, focused, opts)
 	if len(eligible) == 0 {
 		return results
 	}
@@ -298,17 +363,37 @@ func (n *ColabOneNotifier) TestChannel(ctx context.Context, channelID, locale st
 	if n == nil {
 		return ErrUnknownChannel
 	}
+	return n.TestChannelWithConfig(ctx, n.currentConfig(), channelID, locale, ColabOneDispatchOptions{})
+}
+
+// TestChannelWithConfig synchronously delivers a test notification using an
+// isolated configuration (such as a workflow share's independent guest config).
+func (n *ColabOneNotifier) TestChannelWithConfig(
+	ctx context.Context,
+	cfg ColabOneNotificationConfig,
+	channelID string,
+	locale string,
+	opts ColabOneDispatchOptions,
+) error {
+	if n == nil {
+		return ErrUnknownChannel
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if opts.ForbidPrivateEndpoints {
+		ctx = colabOneWithForbidPrivateEndpoints(ctx)
+	}
 
 	id := strings.ToLower(strings.TrimSpace(channelID))
+	if opts.RemoteOnly && id == ChannelSystem {
+		return ErrUnknownChannel
+	}
 	ch, ok := n.channels[id]
 	if !ok {
 		return ErrUnknownChannel
 	}
 
-	cfg := n.currentConfig()
 	switch id {
 	case ChannelSystem:
 		if !n.SystemSupported() {
@@ -389,6 +474,15 @@ func (n *ColabOneNotifier) selectEligibleChannels(
 	event ColabOneNotificationEvent,
 	focused bool,
 ) []ColabOneNotificationChannel {
+	return n.selectEligibleChannelsWithOptions(cfg, event, focused, ColabOneDispatchOptions{})
+}
+
+func (n *ColabOneNotifier) selectEligibleChannelsWithOptions(
+	cfg ColabOneNotificationConfig,
+	event ColabOneNotificationEvent,
+	focused bool,
+	opts ColabOneDispatchOptions,
+) []ColabOneNotificationChannel {
 	out := make([]ColabOneNotificationChannel, 0, len(n.channelOrder))
 	for _, id := range n.channelOrder {
 		ch, ok := n.channels[id]
@@ -397,7 +491,7 @@ func (n *ColabOneNotifier) selectEligibleChannels(
 		}
 		switch id {
 		case ChannelSystem:
-			if !cfg.System.Enabled || !n.SystemSupported() {
+			if opts.RemoteOnly || !cfg.System.Enabled || !n.SystemSupported() {
 				continue
 			}
 			if !event.IsTest && cfg.SystemOnlyWhenUnfocused && focused {
@@ -407,21 +501,21 @@ func (n *ColabOneNotifier) selectEligibleChannels(
 			if !cfg.Telegram.Enabled || !cfg.TelegramConfigured() {
 				continue
 			}
-			if !event.IsTest && cfg.RemoteOnlyWhenUnfocused && focused {
+			if !opts.RemoteOnly && !event.IsTest && cfg.RemoteOnlyWhenUnfocused && focused {
 				continue
 			}
 		case ChannelBark:
 			if !cfg.Bark.Enabled || !cfg.BarkConfigured() {
 				continue
 			}
-			if !event.IsTest && cfg.RemoteOnlyWhenUnfocused && focused {
+			if !opts.RemoteOnly && !event.IsTest && cfg.RemoteOnlyWhenUnfocused && focused {
 				continue
 			}
 		case ChannelEmail:
 			if !cfg.Email.Enabled || !cfg.EmailConfigured() {
 				continue
 			}
-			if !event.IsTest && cfg.RemoteOnlyWhenUnfocused && focused {
+			if !opts.RemoteOnly && !event.IsTest && cfg.RemoteOnlyWhenUnfocused && focused {
 				continue
 			}
 		default:

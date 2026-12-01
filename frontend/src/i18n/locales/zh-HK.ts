@@ -3483,6 +3483,82 @@ export const zhHKMessages: ColabOneMessages = {
   "notifications.valEmailNeedRecipients": "請至少填寫一個收件人電郵",
   "notifications.valEmailInvalidRecipients":
     "收件人電郵格式有誤，請檢查並用逗號或分號分隔",
+  "notifications.valTelegramInvalidChatId":
+    "Telegram Chat ID 格式無效，請檢查是否包含多餘空格",
+  "notifications.valBarkInvalidKey":
+    "存在無效的 Bark Device Key 或推送連結，請逐條檢查",
+  "notifications.valTooManyRecipients": "接收人數量過多，最多支援 20 個",
+  "notifications.recipientsCountTag": "{count} 位接收人",
+  "notifications.barkPriorityTag": "推薦優先",
+  "notifications.barkMultiKeyPlaceholder":
+    "輸入一個或多個 Device Key，或貼上多條完整推送連結（支援逗號或換行分隔）",
+  "notifications.barkMultiKeyHint":
+    "支援多位接收人：用逗號或換行分隔多個 Key，亦可混填不同伺服器的完整推送連結",
+  "notifications.telegramMultiChatIdPlaceholder":
+    "例如 123456789, -1001234567890（支援逗號或換行分隔多個 UID）",
+  "notifications.telegramMultiChatIdHint":
+    "支援多位接收人：填寫多個用戶 UID、群組 ID 或頻道 @username，用逗號或換行分隔",
+  "notifications.browserTitle": "瀏覽器通知",
+  "notifications.browserDesc":
+    "在目前瀏覽器直接彈出系統提醒，點擊通知可快速切回工作流頁面。",
+  "notifications.browserSwitchAria": "啟用瀏覽器通知",
+  "notifications.browserStatusGranted": "已授權",
+  "notifications.browserStatusDefault": "待授權",
+  "notifications.browserStatusDenied": "已拒絕",
+  "notifications.browserStatusInsecure": "需要 HTTPS",
+  "notifications.browserStatusUnsupported": "瀏覽器不支援",
+  "notifications.browserRequestBtn": "請求授權",
+  "notifications.browserTestBtn": "發送測試",
+  "notifications.browserUnfocusedTitle": "僅在頁面背景或未聚焦時彈出",
+  "notifications.browserUnfocusedDesc":
+    "正在查看目前分頁時保持安靜，切到其他分頁或最小化時再彈出提醒。",
+  "notifications.browserInsecureHint":
+    "瀏覽器原生通知僅在 HTTPS 或 localhost 安全環境下可用；目前 HTTP 地址請改用下方 Bark 等推送渠道。",
+  "notifications.browserDeniedHint":
+    "目前瀏覽器的通知權限已被拒絕，請在瀏覽器網址列網站設定中重新允許通知。",
+  "notifications.browserUnsupportedHint":
+    "目前瀏覽器不支援原生 Web 通知，請使用下方 Bark、Telegram 或電郵推送。",
+  "notifications.browserPermissionGrantedToast": "已開啟瀏覽器通知",
+  "notifications.browserPermissionDeniedToast":
+    "瀏覽器通知權限未授予，可在瀏覽器網站設定中開啟",
+  "notifications.browserTestTitle": "ColabOne 瀏覽器通知測試",
+  "notifications.browserTestBody":
+    "設定正常！GPU 分配就緒與工作流完成時將透過此瀏覽器及時提醒你。",
+  "notifications.browserTestSentToast": "已發送瀏覽器測試通知",
+  "notifications.browserTestFailedToast":
+    "瀏覽器未能彈出通知，請檢查瀏覽器或系統通知權限",
+  "notifications.browserGpuReadyTitle": "{gpu} GPU 已就緒",
+  "notifications.browserGpuReadyBody":
+    "雲端算力已分配完成，點擊返回頁面即可開始運行工作流。",
+  "notifications.browserGpuFailedTitle": "{gpu} GPU 分配失敗",
+  "notifications.browserGpuFailedBody": "雲端算力分配未完成：{reason}",
+  "notifications.browserGpuFailedBodyFallback":
+    "雲端算力分配未能完成，請點擊返回頁面查看詳情或切換型號重試。",
+  "notifications.browserGpuDisconnectedTitle": "{gpu} 雲端 GPU 連線中斷",
+  "notifications.browserGpuDisconnectedBody":
+    "目前雲端算力連線已中斷，請返回頁面檢查狀態。",
+  "notifications.browserGpuReleasedTitle": "雲端 GPU 已自動釋放",
+  "notifications.browserGpuReleasedBody":
+    "遠端算力工作階段已自動結束，如需繼續運行可重新啟動 GPU。",
+  "notifications.browserTaskCompletedTitle": "作品已生成：{name}",
+  "notifications.browserTaskCompletedBody":
+    "已生成 {count} 件作品，點擊直接查看成果物。",
+  "notifications.browserTaskFailedTitle": "作品生成失敗：{name}",
+  "notifications.browserTaskFailedBody": "執行異常：{reason}",
+  "notifications.browserTaskFailedBodyFallback":
+    "工作流執行失敗，點擊返回頁面查看詳情。",
+  "workflowShare.guestNotifyBtn": "通知設定",
+  "workflowShare.guestNotifyModalTitle": "工作流通知設定",
+  "workflowShare.guestNotifyModalDesc":
+    "此處的推送設定僅對目前分享工作流獨立生效，與管理端完全隔離；支援為 Bark、Telegram 與電郵設定多位接收人。",
+  "workflowShare.guestNotifyEventGpuDesc": "GPU 分配成功、失敗或自動釋放",
+  "workflowShare.guestNotifyEventTaskDesc": "目前工作流作品生成完成",
+  "workflowShare.guestNotifyEventAlertDesc": "工作流運行失敗或 GPU 意外中斷",
+  "workflowShare.guestNotifyRemoteSectionTitle": "遠端推送渠道（獨立生效）",
+  "workflowShare.guestNotifyOtherChannelsHint": "更多可選推送渠道",
+  "workflowShare.guestNotifyActiveCount": "{count} 項通知生效中",
+  "workflowShare.guestNotifyPublicEndpointHint":
+    "安全限制：分享頁推送僅允許公網地址，不支援本機或局域網地址。",
 
   // Workflow Share Live Visitors, IP Blocklist, Audit Logs & Admin Output Sharing
   "outputShare.sourceWorkflowShareBadge": "來自工作流分享：{name}",

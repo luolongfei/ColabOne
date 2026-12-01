@@ -281,6 +281,10 @@ import {
   shouldColabOneAutoCheckOnPopoverOpen,
 } from "./colabOneUpdater";
 import {
+  createColabOneBrowserNotificationManager,
+  createColabOneBrowserNotifyTracker,
+} from "./colabOneBrowserNotifications";
+import {
   colabOneNormalizeNavigatePayload,
   normalizeColabOneNotificationSettings,
 } from "./colabOneNotifications";
@@ -1801,6 +1805,218 @@ watch(
 const notificationSettings = computed<ColabOneNotificationSettings>(() =>
   normalizeColabOneNotificationSettings(state.value.notification_settings),
 );
+const isWebBrowserConsole = !isColabOneDesktopRuntime();
+const webBrowserNotify = createColabOneBrowserNotificationManager(
+  COLABONE_STORAGE_KEYS.webBrowserNotifications,
+);
+const webBrowserNotifyTracker = createColabOneBrowserNotifyTracker();
+
+async function handleWebBrowserNotifyToggle(enabled: boolean) {
+  const result = await webBrowserNotify.setEnabled(enabled);
+  if (enabled) {
+    if (result === "granted") {
+      notify(
+        t("notifications.browserPermissionGrantedToast"),
+        "success",
+        "web-browser-notify-perm",
+      );
+    } else if (result === "denied") {
+      notify(
+        t("notifications.browserPermissionDeniedToast"),
+        "info",
+        "web-browser-notify-perm",
+      );
+    }
+  }
+}
+
+function handleWebBrowserNotifyUnfocusedToggle(onlyWhenUnfocused: boolean) {
+  webBrowserNotify.setOnlyWhenUnfocused(onlyWhenUnfocused);
+}
+
+async function handleWebBrowserNotifyRequestPermission() {
+  const result = await webBrowserNotify.requestPermission();
+  if (result === "granted") {
+    notify(
+      t("notifications.browserPermissionGrantedToast"),
+      "success",
+      "web-browser-notify-perm",
+    );
+  } else if (result === "denied") {
+    notify(
+      t("notifications.browserPermissionDeniedToast"),
+      "info",
+      "web-browser-notify-perm",
+    );
+  }
+}
+
+function handleWebBrowserNotifyTest() {
+  const sent = webBrowserNotify.send({
+    title: t("notifications.browserTestTitle"),
+    body: t("notifications.browserTestBody"),
+    tag: `colabone-web-test-${Date.now()}`,
+    force: true,
+  });
+  notify(
+    sent
+      ? t("notifications.browserTestSentToast")
+      : t("notifications.browserTestFailedToast"),
+    sent ? "success" : "info",
+    "web-browser-notify-test",
+  );
+}
+
+function handleWebBrowserPermissionRefresh() {
+  if (!isWebBrowserConsole) return;
+  if (typeof document !== "undefined" && document.hidden) return;
+  webBrowserNotify.refreshPermission();
+}
+
+if (isWebBrowserConsole) {
+  watch(
+    () =>
+      [
+        snapshotLoaded.value,
+        completedDockScope.value,
+        String(state.value.runtime.id || "").trim(),
+        state.value.runtime.state,
+        String(
+          state.value.runtime.gpu?.name ||
+            state.value.operation?.gpu ||
+            form.value.gpu ||
+            "",
+        ).trim(),
+        state.value.runtime.state === "starting" ||
+          state.value.operation?.kind === "runtime_start",
+        cancellingStart.value || Boolean(state.value.operation?.cancelling),
+        String(state.value.error || "").trim(),
+        state.value.runtime.tasks,
+        state.value.workflows,
+        state.value.comfy_outputs,
+      ] as const,
+    ([
+      loaded,
+      scope,
+      runtimeId,
+      runtimeState,
+      gpuName,
+      isStarting,
+      isCancelling,
+      errorMessage,
+      tasks,
+      workflows,
+      outputs,
+    ]) => {
+      const events = webBrowserNotifyTracker.sync({
+        loaded,
+        scope,
+        runtimeId,
+        runtimeState,
+        gpuName,
+        isStarting,
+        isCancelling,
+        errorMessage,
+        tasks: tasks || [],
+        workflows: workflows || [],
+        outputs: outputs || [],
+        defaultWorkflowName: t("comfy.defaultWorkflowName"),
+      });
+      if (!events.length) return;
+      const prefs = notificationSettings.value;
+      for (const ev of events) {
+        switch (ev.kind) {
+          case "gpu_ready":
+            if (!prefs.notify_gpu) break;
+            webBrowserNotify.send({
+              title: t("notifications.browserGpuReadyTitle", {
+                gpu: ev.gpuName || "GPU",
+              }),
+              body: t("notifications.browserGpuReadyBody"),
+              tag: ev.key,
+              onClick: () => openDevice(),
+            });
+            break;
+          case "gpu_failed": {
+            if (!prefs.notify_gpu && !prefs.notify_alert) break;
+            const cleanReason = ev.reason ? tb(ev.reason) : "";
+            webBrowserNotify.send({
+              title: t("notifications.browserGpuFailedTitle", {
+                gpu: ev.gpuName || "GPU",
+              }),
+              body: cleanReason
+                ? t("notifications.browserGpuFailedBody", {
+                    reason: cleanReason,
+                  })
+                : t("notifications.browserGpuFailedBodyFallback"),
+              tag: ev.key,
+              onClick: () => openDevice(),
+            });
+            break;
+          }
+          case "gpu_disconnected":
+            if (!prefs.notify_alert) break;
+            webBrowserNotify.send({
+              title: t("notifications.browserGpuDisconnectedTitle", {
+                gpu: ev.gpuName || "GPU",
+              }),
+              body: t("notifications.browserGpuDisconnectedBody"),
+              tag: ev.key,
+              onClick: () => openDevice(),
+            });
+            break;
+          case "gpu_released":
+            if (!prefs.notify_gpu) break;
+            webBrowserNotify.send({
+              title: t("notifications.browserGpuReleasedTitle"),
+              body: t("notifications.browserGpuReleasedBody"),
+              tag: ev.key,
+              onClick: () => openDevice(),
+            });
+            break;
+          case "task_completed": {
+            if (!prefs.notify_task) break;
+            const wfLabel = ev.workflowName
+              ? tb(ev.workflowName)
+              : t("comfy.defaultWorkflowName");
+            webBrowserNotify.send({
+              title: t("notifications.browserTaskCompletedTitle", {
+                name: wfLabel,
+              }),
+              body: t("notifications.browserTaskCompletedBody", {
+                count: ev.outputCount,
+              }),
+              tag: ev.key,
+              onClick: () => openOutputsFromDock(),
+            });
+            break;
+          }
+          case "task_failed": {
+            if (!prefs.notify_alert && !prefs.notify_task) break;
+            const wfLabel = ev.workflowName
+              ? tb(ev.workflowName)
+              : t("comfy.defaultWorkflowName");
+            const cleanReason = ev.reason ? tb(ev.reason) : "";
+            webBrowserNotify.send({
+              title: t("notifications.browserTaskFailedTitle", {
+                name: wfLabel,
+              }),
+              body: cleanReason
+                ? t("notifications.browserTaskFailedBody", {
+                    reason: cleanReason,
+                  })
+                : t("notifications.browserTaskFailedBodyFallback"),
+              tag: ev.key,
+              onClick: () => selectPage("comfyui"),
+            });
+            break;
+          }
+        }
+      }
+    },
+    { immediate: true },
+  );
+}
 function onNotificationSettingsUpdated(next: ColabOneNotificationSettings) {
   appliedSnapshotSeq = ++snapshotSeq;
   state.value = {
@@ -2978,6 +3194,9 @@ const operationBannerTitle = computed(() => {
 
 async function cancelStart() {
   if (!canCancelStart.value) return;
+  if (isWebBrowserConsole) {
+    webBrowserNotifyTracker.markManualGpuCancel();
+  }
   cancellingStart.value = true;
   startCancelPendingToast.value = true;
   try {
@@ -3987,6 +4206,9 @@ function resolveReleaseSettingsForSubmit(): {
 async function start() {
   const release = resolveReleaseSettingsForSubmit();
   if (!release) return;
+  if (isWebBrowserConsole) {
+    void webBrowserNotify.promptOnGpuStartIfNeeded();
+  }
   if (
     await act("settings.save", {
       gpu: form.value.gpu,
@@ -4007,6 +4229,9 @@ async function start() {
 async function startNew() {
   const release = resolveReleaseSettingsForSubmit();
   if (!release) return;
+  if (isWebBrowserConsole) {
+    void webBrowserNotify.promptOnGpuStartIfNeeded();
+  }
   if (
     await act("settings.save", {
       gpu: form.value.gpu,
@@ -4166,6 +4391,9 @@ function selectAllRelease() {
 
 async function release() {
   if (!releasePlan.value || !selectedReleaseIds.value.length) return;
+  if (isWebBrowserConsole) {
+    webBrowserNotifyTracker.markManualGpuStop();
+  }
   const payload: Record<string, unknown> = {
     force: false,
     plan_id: releasePlan.value.id,
@@ -4190,6 +4418,9 @@ function dismissReleaseForcePrompt() {
 async function submitReleaseForcePrompt(forceRelease: boolean) {
   const prompt = activeReleaseForcePrompt.value;
   if (!prompt || releaseForceAction.value) return;
+  if (isWebBrowserConsole) {
+    webBrowserNotifyTracker.markManualGpuStop();
+  }
   releaseForceAction.value = forceRelease ? "force" : "retry";
   try {
     let result: unknown = null;
@@ -6196,6 +6427,13 @@ onMounted(() => {
   });
   window.addEventListener("focus", probeDriveAuthOnReturn);
   document.addEventListener("visibilitychange", probeDriveAuthOnReturn);
+  if (isWebBrowserConsole) {
+    window.addEventListener("focus", handleWebBrowserPermissionRefresh);
+    document.addEventListener(
+      "visibilitychange",
+      handleWebBrowserPermissionRefresh,
+    );
+  }
 });
 onUnmounted(() => {
   stopped = true;
@@ -6270,6 +6508,13 @@ onUnmounted(() => {
   window.removeEventListener("colabone:log-window-state", handleLogWindowEvent);
   window.removeEventListener("focus", probeDriveAuthOnReturn);
   document.removeEventListener("visibilitychange", probeDriveAuthOnReturn);
+  if (isWebBrowserConsole) {
+    window.removeEventListener("focus", handleWebBrowserPermissionRefresh);
+    document.removeEventListener(
+      "visibilitychange",
+      handleWebBrowserPermissionRefresh,
+    );
+  }
   toastManager.clear();
 });
 </script>
@@ -8952,9 +9197,16 @@ onUnmounted(() => {
                     :loading="!snapshotLoaded"
                     :can-reveal-secrets="capabilities.can_reveal_host_secrets"
                     :disabled="busy"
+                    :show-browser-notifications="isWebBrowserConsole"
+                    :browser-permission="webBrowserNotify.permission.value"
+                    :browser-prefs="webBrowserNotify.prefs.value"
                     @updated="onNotificationSettingsUpdated"
                     @notify="notify"
                     @error="showError"
+                    @toggle-browser="handleWebBrowserNotifyToggle"
+                    @toggle-browser-unfocused="handleWebBrowserNotifyUnfocusedToggle"
+                    @request-browser-permission="handleWebBrowserNotifyRequestPermission"
+                    @test-browser="handleWebBrowserNotifyTest"
                   />
                 </section>
 

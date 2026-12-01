@@ -1427,7 +1427,13 @@ def test_go_controller_command_parity_across_timeout_webconsole_and_frontend():
     assert frontend_cmds, "Expected static colabOneCommand calls in frontend/src"
 
     webconsole_share_only_cmds = {"share.gpu.settings"}
-    share_isolated_override_cmds = {"ai.providers.save", "ai.providers.clear"}
+    share_isolated_override_cmds = {
+        "ai.providers.save",
+        "ai.providers.clear",
+        "share.notifications.get",
+        "share.notifications.save",
+        "share.notifications.test",
+    }
 
     assert sorted(timeout_cmds - controller_cmds) == [], (
         f"colabOneMethodTimeout references unknown commands: {sorted(timeout_cmds - controller_cmds)}"

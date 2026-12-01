@@ -3577,6 +3577,88 @@ export const enUSMessages: ColabOneMessages = {
   "notifications.valEmailNeedRecipients": "Enter at least one recipient email address",
   "notifications.valEmailInvalidRecipients":
     "One or more recipient email addresses are invalid; separate addresses with commas or semicolons",
+  "notifications.valTelegramInvalidChatId":
+    "Invalid Telegram Chat ID format; check for stray spaces",
+  "notifications.valBarkInvalidKey":
+    "One or more Bark Device Keys or push URLs are invalid",
+  "notifications.valTooManyRecipients":
+    "Too many recipients; up to 20 are supported",
+  "notifications.recipientsCountTag": "{count} recipients",
+  "notifications.barkPriorityTag": "Recommended",
+  "notifications.barkMultiKeyPlaceholder":
+    "Enter one or more Device Keys or full Bark push URLs (comma or newline separated)",
+  "notifications.barkMultiKeyHint":
+    "Multi-recipient supported: separate keys with commas or new lines, or mix full push URLs across servers",
+  "notifications.telegramMultiChatIdPlaceholder":
+    "e.g. 123456789, -1001234567890 (separate multiple UIDs with commas or new lines)",
+  "notifications.telegramMultiChatIdHint":
+    "Multi-recipient supported: enter multiple user UIDs, group IDs, or @usernames separated by commas or new lines",
+  "notifications.browserTitle": "Browser Notifications",
+  "notifications.browserDesc":
+    "Pop native alerts directly in this browser and jump back to the page when clicked.",
+  "notifications.browserSwitchAria": "Enable browser notifications",
+  "notifications.browserStatusGranted": "Allowed",
+  "notifications.browserStatusDefault": "Permission Needed",
+  "notifications.browserStatusDenied": "Blocked",
+  "notifications.browserStatusInsecure": "HTTPS Required",
+  "notifications.browserStatusUnsupported": "Unsupported",
+  "notifications.browserRequestBtn": "Allow",
+  "notifications.browserTestBtn": "Send Test",
+  "notifications.browserUnfocusedTitle":
+    "Only notify when this tab is unfocused or in the background",
+  "notifications.browserUnfocusedDesc":
+    "Stay quiet while you are actively viewing this tab, and pop alerts when you switch away.",
+  "notifications.browserInsecureHint":
+    "Browser notifications require HTTPS or localhost. On plain HTTP links, use Bark or other push channels below.",
+  "notifications.browserDeniedHint":
+    "Notifications are blocked for this site. Re-enable them in your browser site settings.",
+  "notifications.browserUnsupportedHint":
+    "This browser does not support native Web Notifications. Use Bark, Telegram, or Email push below.",
+  "notifications.browserPermissionGrantedToast": "Browser notifications enabled",
+  "notifications.browserPermissionDeniedToast":
+    "Browser notification permission was not granted; check browser site settings",
+  "notifications.browserTestTitle": "ColabOne Browser Notification Test",
+  "notifications.browserTestBody":
+    "All set! You will get alerts here when GPU allocation completes or workflows finish.",
+  "notifications.browserTestSentToast": "Browser test notification sent",
+  "notifications.browserTestFailedToast":
+    "Browser could not display the notification; check browser or OS permissions",
+  "notifications.browserGpuReadyTitle": "{gpu} GPU Ready",
+  "notifications.browserGpuReadyBody":
+    "Cloud GPU allocation finished. Click to return and run workflows.",
+  "notifications.browserGpuFailedTitle": "{gpu} GPU Allocation Failed",
+  "notifications.browserGpuFailedBody": "GPU allocation failed: {reason}",
+  "notifications.browserGpuFailedBodyFallback":
+    "Cloud GPU allocation could not complete. Click to return and check details.",
+  "notifications.browserGpuDisconnectedTitle": "{gpu} Cloud GPU Disconnected",
+  "notifications.browserGpuDisconnectedBody":
+    "Connection to the cloud GPU runtime was lost. Return to check status.",
+  "notifications.browserGpuReleasedTitle": "Cloud GPU Auto-Released",
+  "notifications.browserGpuReleasedBody":
+    "The remote compute session ended automatically. Start a GPU again when needed.",
+  "notifications.browserTaskCompletedTitle": "Output Ready: {name}",
+  "notifications.browserTaskCompletedBody":
+    "{count} output(s) generated. Click to view your results.",
+  "notifications.browserTaskFailedTitle": "Workflow Failed: {name}",
+  "notifications.browserTaskFailedBody": "Execution error: {reason}",
+  "notifications.browserTaskFailedBodyFallback":
+    "Workflow execution failed. Click to return and inspect details.",
+  "workflowShare.guestNotifyBtn": "Notifications",
+  "workflowShare.guestNotifyModalTitle": "Workflow Notification Settings",
+  "workflowShare.guestNotifyModalDesc":
+    "These push settings apply only to this shared workflow and stay isolated from the host admin. Supports multiple recipients for Bark, Telegram, and Email.",
+  "workflowShare.guestNotifyEventGpuDesc":
+    "GPU allocated, failed, or auto-released",
+  "workflowShare.guestNotifyEventTaskDesc":
+    "Workflow outputs finish generating",
+  "workflowShare.guestNotifyEventAlertDesc":
+    "Workflow failure or unexpected GPU disconnect",
+  "workflowShare.guestNotifyRemoteSectionTitle":
+    "Remote Push Channels (Isolated)",
+  "workflowShare.guestNotifyOtherChannelsHint": "More Optional Channels",
+  "workflowShare.guestNotifyActiveCount": "{count} active",
+  "workflowShare.guestNotifyPublicEndpointHint":
+    "Security policy: shared workflow push channels only allow public endpoints, not localhost or LAN addresses.",
 
   // Workflow Share Live Visitors, IP Blocklist, Audit Logs & Admin Output Sharing
   "outputShare.sourceWorkflowShareBadge": "From workflow share: {name}",

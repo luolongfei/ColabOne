@@ -146,15 +146,42 @@ func (c *colabOneEmailChannel) sendSMTPOnce(
 
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	tlsCfg := c.effectiveTLSConfig(host)
+	forbidPrivate := colabOneForbidPrivateEndpointsFromCtx(ctx)
+	if forbidPrivate {
+		if err := colabOneValidatePublicHost(host, "SMTP 服务器地址"); err != nil {
+			return false, err
+		}
+	}
 
 	var conn net.Conn
 	netDialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
 	switch security {
 	case "tls":
-		tlsDialer := &tls.Dialer{NetDialer: netDialer, Config: tlsCfg}
-		conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
+		if forbidPrivate {
+			rawConn, dialErr := colabOneDialPublicContext(ctx, "tcp", addr, dialTimeout, "SMTP 服务器地址")
+			if dialErr != nil {
+				return false, fmt.Errorf("连接 SMTP 服务器失败：%w", dialErr)
+			}
+			_ = rawConn.SetDeadline(deadline)
+			hsCtx, cancelHS := context.WithDeadline(ctx, deadline)
+			tlsConn := tls.Client(rawConn, tlsCfg)
+			hsErr := tlsConn.HandshakeContext(hsCtx)
+			cancelHS()
+			if hsErr != nil {
+				_ = rawConn.Close()
+				return false, fmt.Errorf("连接 SMTP 服务器失败：%w", hsErr)
+			}
+			conn = tlsConn
+		} else {
+			tlsDialer := &tls.Dialer{NetDialer: netDialer, Config: tlsCfg}
+			conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
+		}
 	case "starttls", "none":
-		conn, err = netDialer.DialContext(ctx, "tcp", addr)
+		if forbidPrivate {
+			conn, err = colabOneDialPublicContext(ctx, "tcp", addr, dialTimeout, "SMTP 服务器地址")
+		} else {
+			conn, err = netDialer.DialContext(ctx, "tcp", addr)
+		}
 	default:
 		return false, errors.New("SMTP 加密方式仅支持 tls、starttls 或 none")
 	}

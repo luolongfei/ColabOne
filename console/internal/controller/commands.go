@@ -2415,6 +2415,15 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 	case "notifications.secret":
 		return c.NotificationSecret(asString(payload["field"]))
 
+	case "share.notifications.get":
+		return c.handleShareNotificationsGet(payload)
+
+	case "share.notifications.save":
+		return c.handleShareNotificationsSave(ctx, payload)
+
+	case "share.notifications.test":
+		return c.handleShareNotificationsTest(ctx, payload)
+
 	case "auth.colab.begin":
 		if c.auth == nil {
 			return nil, errors.New("AuthClient 未配置")

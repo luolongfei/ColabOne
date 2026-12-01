@@ -250,14 +250,17 @@ type ColabOneController struct {
 	sharePolicyApplied          map[string]colabOneSharePolicyApplied
 	pendingShareStartEndpoints  map[string]bool
 
-	notifier             *notifier.ColabOneNotifier
-	notifierOwned        bool
-	notifyHooksMu        sync.RWMutex
-	notifyHooks          ColabOneSystemNotificationHooks
-	cachedDefaultLocale  atomic.Value
-	notifiedTasks        map[string]bool
-	pendingNotifications []pendingControllerNotification
-	lastAuthNotifyAt     map[string]time.Time
+	notifier                        *notifier.ColabOneNotifier
+	notifierOwned                   bool
+	notifyHooksMu                   sync.RWMutex
+	notifyHooks                     ColabOneSystemNotificationHooks
+	cachedDefaultLocale             atomic.Value
+	notifiedTasks                   map[string]bool
+	pendingNotifications            []pendingControllerNotification
+	lastAuthNotifyAt                map[string]time.Time
+	shareNotifyTestMu               sync.Mutex
+	shareNotifyTestTimes            map[string][]time.Time
+	shareNotifyAllowLoopbackForTest atomic.Bool
 
 	// Optional overrides for unit tests; zero values use production defaults.
 	workflowDraftsMaxCount         int
@@ -3819,7 +3822,10 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 		c.flushActivityLogs(pendingLogs)
 	}
 
+	initialStartShareID := c.pendingShareIDForStart()
+
 	rollback := func(origErr error) error {
+		startShareID := firstNonEmpty(c.pendingShareIDForStart(), initialStartShareID)
 		currentSessions := c.vaultSessions()
 		orphanEPs := make([]string, 0)
 		for ep := range currentSessions {
@@ -3952,7 +3958,9 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 			return origErr
 		}
 		if !c.stop.IsSet() && origErr != nil && !isStartCancellationOrCloseError(origErr) {
-			c.notifyGPUAllocateFailed(targetGPU, origErr, int(startAttemptCount.Load()))
+			attempts := int(startAttemptCount.Load())
+			c.notifyGPUAllocateFailed(targetGPU, origErr, attempts)
+			c.notifyShareGPUAllocateFailed(startShareID, targetGPU, origErr, attempts)
 		}
 		return origErr
 	}
@@ -4241,7 +4249,11 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 	driveReady := asBool(driveMap["mounted"]) || asBool(driveMap["connected"])
 	c.mu.Unlock()
 	if !asBool(remoteInfo["reused"]) {
-		c.notifyGPUAllocated(targetGPU, allocatedEP, allocatedLoc, int(startAttemptCount.Load()), time.Since(startBegan), driveReady)
+		attempts := int(startAttemptCount.Load())
+		elapsed := time.Since(startBegan)
+		c.notifyGPUAllocated(targetGPU, allocatedEP, allocatedLoc, attempts, elapsed, driveReady)
+		allocShareID := firstNonEmpty(c.shareIDForEndpoint(allocatedEP), initialStartShareID)
+		c.notifyShareGPUAllocated(allocShareID, targetGPU, allocatedEP, attempts, elapsed)
 	}
 	return nil
 }
