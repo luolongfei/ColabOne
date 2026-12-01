@@ -786,15 +786,34 @@ func TestWorkflowShareCommandWhitelistOwnershipAndSanitization(t *testing.T) {
 		t.Fatalf("expected 403 when X-ColabOne-Client=web instead of web-share, got %d", rec.Code)
 	}
 
-	// Non-whitelisted host commands MUST be blocked with 403.
+	// Non-whitelisted host commands (and runtime.release/comfyui.auto_release on a host-started GPU) MUST be blocked with 403.
 	for _, blocked := range []string{
-		"runtime.start", "runtime.release", "settings.save", "settings.hf_token",
+		"runtime.release", "settings.save", "settings.hf_token",
 		"notifications.save", "notifications.test", "notifications.secret",
 		"comfyui.workflow.delete", "comfyui.auto_release", "api.key", "drive.connect",
+		"runtime.share_policy", "runtime.share_force_release", "share.cleanup", "share.guest_config.summary",
 	} {
 		if rec := doShareCommand(t, wc.Handler(), host, dhCookie, blocked, map[string]any{}, nil); rec.Code != http.StatusForbidden {
 			t.Fatalf("command %q expected 403 in share mode, got %d", blocked, rec.Code)
 		}
+	}
+	// runtime.start is allowed by default (reusing existing running GPU), and blocked with 403 when allow_gpu_start=false.
+	if rec := doShareCommand(t, wc.Handler(), host, dhCookie, "runtime.start", map[string]any{}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("runtime.start with default allow_gpu_start=true expected 200 (reuse), got %d: %s", rec.Code, rec.Body.String())
+	}
+	noStart := false
+	noStartShare, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
+		Label:         "只读算力",
+		WorkflowIDs:   []string{"digital-human-longcat"},
+		TTLMode:       WorkflowShareTTL24h,
+		AllowGPUStart: &noStart,
+	})
+	if err != nil {
+		t.Fatalf("create no-start share: %v", err)
+	}
+	noStartCookie := activateShareCookie(t, wc.Handler(), host, extractShareKeyFromURL(t, noStartShare.URL))
+	if rec := doShareCommand(t, wc.Handler(), host, noStartCookie, "runtime.start", map[string]any{}, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("runtime.start with allow_gpu_start=false expected 403, got %d", rec.Code)
 	}
 
 	// comfyui.start fails with 400 when host runtime is not ready.

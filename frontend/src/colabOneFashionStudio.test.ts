@@ -11,10 +11,11 @@ import ColabOneAIProviderModal from "./ColabOneAIProviderModal.vue";
 import ColabOneFashionModelStudio from "./ColabOneFashionModelStudio.vue";
 import { colabOneScrollBannerIntoView } from "./colabOneScrollBanner";
 
-const mocks = vi.hoisted(() => ({ command: vi.fn(), web: false }));
+const mocks = vi.hoisted(() => ({ command: vi.fn(), web: false, share: false }));
 vi.mock("./api", () => ({
   colabOneCommand: mocks.command,
   isColabOneWebRuntime: () => mocks.web,
+  isColabOneWorkflowShareActive: () => mocks.share,
 }));
 vi.mock("./i18n", async () => {
   const { ref } = await import("vue");
@@ -255,6 +256,7 @@ describe("AI provider form lifecycle", () => {
 
   it("tests only saved profiles in the web console and blocks configuration writes", async () => {
     mocks.web = true;
+    mocks.share = false;
     const { state } = mountState(ColabOneAIProviderModal, {
       open: true,
       providers: providerState(),
@@ -269,6 +271,44 @@ describe("AI provider form lifecycle", () => {
     await state.handleSave();
     await state.handleClear();
     expect(mocks.command).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows guests in workflow share mode to save, test, and clear isolated external API configs", async () => {
+    mocks.web = true;
+    mocks.share = true;
+    try {
+      const { state } = mountState(ColabOneAIProviderModal, {
+        open: true,
+        providers: providerState(),
+      });
+      await nextTick();
+      mocks.command.mockClear();
+      mocks.command.mockResolvedValueOnce({ ok: true, latency_ms: 42 });
+      await state.handleTest();
+      expect(mocks.command).toHaveBeenCalledWith(
+        "ai.providers.test",
+        expect.objectContaining({
+          provider_id: "volcengine",
+          base_url: "https://volcengine.example/v1",
+        }),
+      );
+
+      mocks.command.mockResolvedValueOnce({ providers: providerState() });
+      await state.handleSave();
+      expect(mocks.command).toHaveBeenCalledWith(
+        "ai.providers.save",
+        expect.objectContaining({ provider_id: "volcengine" }),
+      );
+
+      mocks.command.mockResolvedValueOnce({ providers: providerState() });
+      await state.handleClear();
+      expect(mocks.command).toHaveBeenCalledWith("ai.providers.clear", {
+        provider_id: "volcengine",
+      });
+    } finally {
+      mocks.share = false;
+      mocks.web = false;
+    }
   });
 });
 

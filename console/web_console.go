@@ -73,7 +73,8 @@ func (d *ColabOneDesktop) initWebConsoleWithFS(
 				return
 			}
 			d.bridge.serveOutputMediaWithOptions(ctx, rw, r, id, controller.ColabOneOutputMediaOptions{
-				RuntimeOnly: true,
+				RuntimeOnly:   true,
+				AllowLocalAPI: true,
 			})
 		},
 		ServeOutputShareMedia: func(ctx context.Context, rw http.ResponseWriter, r *http.Request, id string) {
@@ -94,6 +95,35 @@ func (d *ColabOneDesktop) initWebConsoleWithFS(
 			}
 			meta, err := d.bridge.streamOutputMedia(ctx, id, w, controller.ColabOneOutputMediaOptions{
 				SanitizeErrors: sanitizeErrors,
+			})
+			if err != nil {
+				if errors.Is(err, controller.ErrNotFound) {
+					return webconsole.ColabOneOutputStreamMeta{}, webconsole.ErrOutputMediaNotFound
+				}
+				if errors.Is(err, controller.ErrOutputMediaOffline) {
+					return webconsole.ColabOneOutputStreamMeta{}, webconsole.ErrOutputMediaOffline
+				}
+				return webconsole.ColabOneOutputStreamMeta{}, err
+			}
+			if meta == nil {
+				return webconsole.ColabOneOutputStreamMeta{}, nil
+			}
+			return webconsole.ColabOneOutputStreamMeta{
+				ID:        meta.ID,
+				Filename:  meta.Filename,
+				Extension: meta.Extension,
+				Mime:      meta.Mime,
+				Size:      meta.Size,
+			}, nil
+		},
+		StreamShareOutputMedia: func(ctx context.Context, id string, w io.Writer, sanitizeErrors bool) (webconsole.ColabOneOutputStreamMeta, error) {
+			if d.bridge == nil {
+				return webconsole.ColabOneOutputStreamMeta{}, webconsole.ErrOutputMediaOffline
+			}
+			meta, err := d.bridge.streamOutputMedia(ctx, id, w, controller.ColabOneOutputMediaOptions{
+				RuntimeOnly:    true,
+				AllowLocalAPI:  true,
+				SanitizeErrors: true,
 			})
 			if err != nil {
 				if errors.Is(err, controller.ErrNotFound) {
@@ -136,6 +166,52 @@ func (d *ColabOneDesktop) initWebConsoleWithFS(
 	if d.outboundLog != nil {
 		wc.SetLiveWSOutboundLogger(d.outboundLog)
 	}
+	if d.bridge != nil {
+		d.bridge.setShareMonitorHook(func(ctx context.Context, tick controller.ColabOneShareMonitorTick) {
+			convertTasks := func(source []controller.ColabOneShareMonitorTask) []webconsole.ColabOneShareMonitorTask {
+				tasks := make([]webconsole.ColabOneShareMonitorTask, 0, len(source))
+				for _, t := range source {
+					tasks = append(tasks, webconsole.ColabOneShareMonitorTask{
+						ID:       t.ID,
+						Kind:     t.Kind,
+						State:    t.State,
+						LocalAPI: t.LocalAPI,
+					})
+				}
+				return tasks
+			}
+			instances := make([]webconsole.ColabOneShareMonitorInstance, 0, len(tick.Instances))
+			for _, instance := range tick.Instances {
+				instances = append(instances, webconsole.ColabOneShareMonitorInstance{
+					RuntimeID:       instance.RuntimeID,
+					RuntimeState:    instance.RuntimeState,
+					Rate:            instance.Rate,
+					RateEstimated:   instance.RateEstimated,
+					RunningTasks:    convertTasks(instance.RunningTasks),
+					ShareID:         instance.ShareID,
+					ShareStartToken: instance.ShareStartToken,
+				})
+			}
+			wc.OnShareMonitorTick(ctx, webconsole.ColabOneShareMonitorTick{
+				Now:                      tick.Now,
+				LoggedIn:                 tick.LoggedIn,
+				Balance:                  tick.Balance,
+				HasBalance:               tick.HasBalance,
+				Rate:                     tick.Rate,
+				Assignments:              tick.Assignments,
+				RuntimeState:             tick.RuntimeState,
+				RuntimeID:                tick.RuntimeID,
+				OpBusy:                   tick.OpBusy,
+				RunningTasks:             convertTasks(tick.RunningTasks),
+				Instances:                instances,
+				KnownRuntimeIDs:          tick.KnownRuntimeIDs,
+				InventoryReady:           tick.InventoryReady,
+				OperationKind:            tick.OperationKind,
+				OperationShareID:         tick.OperationShareID,
+				OperationShareStartToken: tick.OperationShareStartToken,
+			})
+		})
+	}
 	d.webConsoleMu.Lock()
 	d.webConsole = wc
 	d.webConsoleMu.Unlock()
@@ -157,6 +233,9 @@ func (d *ColabOneDesktop) startWebConsoleIfEnabled() error {
 }
 
 func (d *ColabOneDesktop) closeWebConsole() {
+	if d.bridge != nil {
+		d.bridge.setShareMonitorHook(nil)
+	}
 	d.webConsoleMu.Lock()
 	wc := d.webConsole
 	d.webConsole = nil
@@ -328,6 +407,45 @@ func (d *ColabOneDesktop) DeleteWorkflowShare(
 		return d.GetWorkflowSharesState(), errors.New(colabOneT("err.webConsoleUnavailable"))
 	}
 	return wc.DeleteWorkflowShare(shareID)
+}
+
+// GetWorkflowShareDetail returns live tasks, governance state, guest config overview,
+// and persisted/live generated works history for a workflow share link.
+func (d *ColabOneDesktop) GetWorkflowShareDetail(
+	ctx context.Context,
+	shareID string,
+) (webconsole.ColabOneWorkflowShareDetail, error) {
+	wc := d.webConsoleService()
+	if wc == nil {
+		return webconsole.ColabOneWorkflowShareDetail{}, errors.New(colabOneT("err.webConsoleUnavailable"))
+	}
+	return wc.GetWorkflowShareDetail(ctx, shareID)
+}
+
+// UpdateWorkflowShare hot-edits permissions, CU limit, allowed GPUs, workflows, and labels for a workflow share.
+func (d *ColabOneDesktop) UpdateWorkflowShare(
+	ctx context.Context,
+	shareID string,
+	req webconsole.ColabOneWorkflowShareUpdateRequest,
+) (webconsole.ColabOneWorkflowShareDetail, error) {
+	wc := d.webConsoleService()
+	if wc == nil {
+		return webconsole.ColabOneWorkflowShareDetail{}, errors.New(colabOneT("err.webConsoleUnavailable"))
+	}
+	return wc.UpdateWorkflowShare(ctx, shareID, req)
+}
+
+// RunWorkflowShareAction executes an immediate host governance action (pause, resume, stop tasks, release GPU, kick sessions, reset CU, delete output).
+func (d *ColabOneDesktop) RunWorkflowShareAction(
+	ctx context.Context,
+	shareID string,
+	req webconsole.ColabOneWorkflowShareActionRequest,
+) (webconsole.ColabOneWorkflowShareActionResult, error) {
+	wc := d.webConsoleService()
+	if wc == nil {
+		return webconsole.ColabOneWorkflowShareActionResult{}, errors.New(colabOneT("err.webConsoleUnavailable"))
+	}
+	return wc.RunWorkflowShareAction(ctx, shareID, req)
 }
 
 // GetOutputSharesState returns all configured output gallery share links and live guest session counts.

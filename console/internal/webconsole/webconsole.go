@@ -194,6 +194,7 @@ type ColabOneWebConsoleOptions struct {
 	ServeShareOutputMedia  func(ctx context.Context, rw http.ResponseWriter, r *http.Request, id string)
 	ServeOutputShareMedia  func(ctx context.Context, rw http.ResponseWriter, r *http.Request, id string)
 	StreamOutputMedia      func(ctx context.Context, id string, w io.Writer, sanitizeErrors bool) (ColabOneOutputStreamMeta, error)
+	StreamShareOutputMedia func(ctx context.Context, id string, w io.Writer, sanitizeErrors bool) (ColabOneOutputStreamMeta, error)
 	FrontendFS             FrontendFSFunc
 	AppVersion             string
 	GetLocale              LocaleFunc
@@ -270,16 +271,42 @@ type ColabOneWebConsole struct {
 	loginFailures       map[string][]time.Time
 	globalLoginFailures []time.Time
 
-	shareHMACKey           []byte
-	workflowShares         map[string]colabOneWorkflowShareRecord
-	shareSessions          map[[32]byte]colabOneWorkflowShareSession
-	shareOutputOwners      map[string]colabOneShareOutputOwner
-	shareTasks             map[string]colabOneShareTrackedTask
-	shareInputs            map[string]colabOneShareInputOwner
-	sharePreviewOwners     map[string]map[string]time.Time
-	shareKeyFailures       map[string][]time.Time
-	globalShareKeyFailures []time.Time
-	shareUploadSem         chan struct{}
+	shareHMACKey              []byte
+	workflowShares            map[string]colabOneWorkflowShareRecord
+	shareSessions             map[[32]byte]colabOneWorkflowShareSession
+	shareOutputOwners         map[string]colabOneShareOutputOwner
+	shareTasks                map[string]colabOneShareTrackedTask
+	shareInputs               map[string]colabOneShareInputOwner
+	sharePreviewOwners        map[string]map[string]time.Time
+	shareKeyFailures          map[string][]time.Time
+	globalShareKeyFailures    []time.Time
+	shareUploadSem            chan struct{}
+	shareZipSem               chan struct{}
+	gpuOwnerShareID           string
+	gpuOwnerRuntimeID         string
+	gpuStartShareID           string
+	gpuStartToken             string
+	sharePolicyOpMu           sync.Mutex
+	shareGPUOwners            map[string]colabOneShareGPUOwner
+	shareGPUStarts            map[string]colabOneShareGPUStart
+	shareGPUMeters            map[string]colabOneShareMeterAnchor
+	sharePolicySynced         map[string]bool
+	shareMonitorInstances     map[string]ColabOneShareMonitorInstance
+	lastShareMonitorTime      float64
+	shareCommandInflight      map[string]int
+	shareCommandContexts      map[uint64]colabOneShareCommandContext
+	shareCommandSequence      uint64
+	shareFashionModelRequests map[string]ColabOneShareFashionRequest
+	shareRecoveredCommands    map[string]bool
+	shareInventoryReady       bool
+	shareKnownRuntimeIDs      map[string]bool
+	shareMeterAnchor          colabOneShareMeterAnchor
+	shareCUUnsettledDebt      float64
+	shareCUPendingPersist     float64
+	lastShareCUPersistAt      time.Time
+	lastShareForceReleaseAt   map[string]time.Time
+	shareActiveTaskCounts     map[string]int
+	shareAllowLoopbackForTest bool
 
 	outputShareHMACKey              []byte
 	outputShares                    map[string]colabOneOutputShareRecord
@@ -325,13 +352,17 @@ var (
 	}
 
 	blockedWebCommands = map[string]string{
-		"desktop.shortcuts":     "该桌面专属操作仅支持在宿主机客户端执行",
-		"settings.hf_token":     "为保护本机凭据安全，网页控制台禁止读取明文密钥或代理配置",
-		"settings.assign_proxy": "为保护本机凭据安全，网页控制台禁止读取明文密钥或代理配置",
-		"notifications.secret":  "为保护本机凭据安全，网页控制台禁止读取明文密钥或代理配置",
-		"auth.colab.auto":       "网页控制台不支持本机回环自动登录，请使用手动授权登录",
-		"ai.providers.save":     "为保护本机密钥与网络安全，请在本机桌面端修改外部 AI 服务商配置",
-		"ai.providers.clear":    "为保护本机密钥与网络安全，请在本机桌面端清除外部 AI 服务商配置",
+		"desktop.shortcuts":           "该桌面专属操作仅支持在宿主机客户端执行",
+		"settings.hf_token":           "为保护本机凭据安全，网页控制台禁止读取明文密钥或代理配置",
+		"settings.assign_proxy":       "为保护本机凭据安全，网页控制台禁止读取明文密钥或代理配置",
+		"notifications.secret":        "为保护本机凭据安全，网页控制台禁止读取明文密钥或代理配置",
+		"auth.colab.auto":             "网页控制台不支持本机回环自动登录，请使用手动授权登录",
+		"ai.providers.save":           "为保护本机密钥与网络安全，请在本机桌面端修改外部 AI 服务商配置",
+		"ai.providers.clear":          "为保护本机密钥与网络安全，请在本机桌面端清除外部 AI 服务商配置",
+		"runtime.share_policy":        "该内部算力策略操作仅限系统调度使用",
+		"runtime.share_force_release": "该内部算力释放操作仅限系统调度使用",
+		"share.cleanup":               "该内部分享清理操作仅限系统调度使用",
+		"share.guest_config.summary":  "该内部分享摘要查询仅限系统调度使用",
 	}
 
 	errWebAssignProxyTestSavedOnly     = "为防止探测本机内网，网页控制台仅允许测试已保存的分配代理，请先保存后再测"
@@ -434,6 +465,14 @@ func NewColabOneWebConsole(opts ColabOneWebConsoleOptions) *ColabOneWebConsole {
 		sharePreviewOwners:          make(map[string]map[string]time.Time),
 		shareKeyFailures:            make(map[string][]time.Time),
 		shareUploadSem:              make(chan struct{}, maxWorkflowShareConcurrentUploads),
+		shareZipSem:                 make(chan struct{}, maxOutputShareConcurrentZips),
+		lastShareForceReleaseAt:     make(map[string]time.Time),
+		shareActiveTaskCounts:       make(map[string]int),
+		shareGPUOwners:              make(map[string]colabOneShareGPUOwner),
+		shareGPUStarts:              make(map[string]colabOneShareGPUStart),
+		shareGPUMeters:              make(map[string]colabOneShareMeterAnchor),
+		sharePolicySynced:           make(map[string]bool),
+		shareMonitorInstances:       make(map[string]ColabOneShareMonitorInstance),
 		outputShares:                make(map[string]colabOneOutputShareRecord),
 		outputShareSessions:         make(map[[32]byte]colabOneOutputShareSession),
 		outputSharePasswords:        make(map[string]string),
@@ -1703,6 +1742,19 @@ func (w *ColabOneWebConsole) serveHTTP(rw http.ResponseWriter, r *http.Request) 
 		w.handleShareCommand(rw, r, shareID)
 		return
 
+	case reqPath == "/api/share/outputs/zip":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeMethodNotAllowed(rw, "GET, HEAD")
+			return
+		}
+		shareID, ok := w.authenticateShareRequest(rw, r)
+		if !ok {
+			writeHeadAwareJSONError(rw, r, http.StatusUnauthorized, "未登录或分享会话已失效")
+			return
+		}
+		w.handleShareOutputsZip(rw, r, shareID)
+		return
+
 	case strings.HasPrefix(reqPath, "/api/share/outputs/") && strings.HasSuffix(reqPath, "/download"):
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			writeMethodNotAllowed(rw, "GET, HEAD")
@@ -1840,6 +1892,40 @@ func (w *ColabOneWebConsole) serveHTTP(rw http.ResponseWriter, r *http.Request) 
 		}
 		return
 
+	case strings.HasPrefix(reqPath, "/api/workflow-shares/") && strings.HasSuffix(reqPath, "/detail"):
+		if r.Method != http.MethodGet {
+			writeMethodNotAllowed(rw, "GET")
+			return
+		}
+		if !w.authenticateRequest(rw, r) {
+			writeJSONError(rw, http.StatusUnauthorized, "未登录或会话已过期")
+			return
+		}
+		if !isHostWebClientHeader(r) {
+			writeJSONError(rw, http.StatusForbidden, "跨源请求已被拒绝")
+			return
+		}
+		id := strings.TrimSuffix(strings.TrimPrefix(reqPath, "/api/workflow-shares/"), "/detail")
+		w.handleHostWorkflowShareDetail(rw, r, id)
+		return
+
+	case strings.HasPrefix(reqPath, "/api/workflow-shares/") && strings.HasSuffix(reqPath, "/action"):
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(rw, "POST")
+			return
+		}
+		if !w.authenticateRequest(rw, r) {
+			writeJSONError(rw, http.StatusUnauthorized, "未登录或会话已过期")
+			return
+		}
+		if !w.validateHostWebSameOrigin(r) {
+			writeJSONError(rw, http.StatusForbidden, "跨源请求已被拒绝")
+			return
+		}
+		id := strings.TrimSuffix(strings.TrimPrefix(reqPath, "/api/workflow-shares/"), "/action")
+		w.handleHostWorkflowShareAction(rw, r, id)
+		return
+
 	case strings.HasPrefix(reqPath, "/api/workflow-shares/") && strings.HasSuffix(reqPath, "/revoke"):
 		if r.Method != http.MethodPost {
 			writeMethodNotAllowed(rw, "POST")
@@ -1858,20 +1944,32 @@ func (w *ColabOneWebConsole) serveHTTP(rw http.ResponseWriter, r *http.Request) 
 		return
 
 	case strings.HasPrefix(reqPath, "/api/workflow-shares/") && !strings.Contains(strings.TrimPrefix(reqPath, "/api/workflow-shares/"), "/"):
-		if r.Method != http.MethodDelete {
-			writeMethodNotAllowed(rw, "DELETE")
-			return
+		switch r.Method {
+		case http.MethodPatch:
+			if !w.authenticateRequest(rw, r) {
+				writeJSONError(rw, http.StatusUnauthorized, "未登录或会话已过期")
+				return
+			}
+			if !w.validateHostWebSameOrigin(r) {
+				writeJSONError(rw, http.StatusForbidden, "跨源请求已被拒绝")
+				return
+			}
+			id := strings.TrimPrefix(reqPath, "/api/workflow-shares/")
+			w.handleHostWorkflowShareUpdate(rw, r, id)
+		case http.MethodDelete:
+			if !w.authenticateRequest(rw, r) {
+				writeJSONError(rw, http.StatusUnauthorized, "未登录或会话已过期")
+				return
+			}
+			if !w.validateHostWebSameOrigin(r) {
+				writeJSONError(rw, http.StatusForbidden, "跨源请求已被拒绝")
+				return
+			}
+			id := strings.TrimPrefix(reqPath, "/api/workflow-shares/")
+			w.handleHostWorkflowShareDelete(rw, r, id)
+		default:
+			writeMethodNotAllowed(rw, "PATCH, DELETE")
 		}
-		if !w.authenticateRequest(rw, r) {
-			writeJSONError(rw, http.StatusUnauthorized, "未登录或会话已过期")
-			return
-		}
-		if !w.validateHostWebSameOrigin(r) {
-			writeJSONError(rw, http.StatusForbidden, "跨源请求已被拒绝")
-			return
-		}
-		id := strings.TrimPrefix(reqPath, "/api/workflow-shares/")
-		w.handleHostWorkflowShareDelete(rw, r, id)
 		return
 
 	case reqPath == "/api/output-shares":
@@ -2901,6 +2999,8 @@ func (w *ColabOneWebConsole) handleCommand(rw http.ResponseWriter, r *http.Reque
 		writeJSONError(rw, http.StatusForbidden, reason)
 		return
 	}
+
+	stripShareInternalPayloadKeys(req.Payload)
 
 	if action == "settings.save" {
 		cleanPayload, ok := sanitizeWebSettingsSavePayload(req.Payload)

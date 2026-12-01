@@ -246,6 +246,7 @@ def test_server_app_boots_offline_with_protocol_7_and_auth_contract(tmp_path, mo
             "comfyui_fashion_pose_studio",
             "comfyui_fashion_pose_3d",
             "comfyui_fashion_model_gen",
+            "comfyui_fashion_model_gen_task_id",
             "comfyui_share_guard",
             "idle_release_modes",
             "comfyui_workflow_queue",
@@ -1420,20 +1421,33 @@ def test_go_controller_command_parity_across_timeout_webconsole_and_frontend():
     assert share_cmds, "Expected guest allowlisted commands in handleShareCommand"
     assert frontend_cmds, "Expected static colabOneCommand calls in frontend/src"
 
+    webconsole_share_only_cmds = {"share.gpu.settings"}
+    share_isolated_override_cmds = {"ai.providers.save", "ai.providers.clear"}
+
     assert sorted(timeout_cmds - controller_cmds) == [], (
         f"colabOneMethodTimeout references unknown commands: {sorted(timeout_cmds - controller_cmds)}"
     )
     assert sorted(blocked_web_cmds - controller_cmds) == [], (
         f"blockedWebCommands references unknown commands: {sorted(blocked_web_cmds - controller_cmds)}"
     )
-    assert sorted(share_cmds - controller_cmds) == [], (
-        f"handleShareCommand references unknown commands: {sorted(share_cmds - controller_cmds)}"
+    assert webconsole_share_only_cmds <= share_cmds, (
+        f"Expected share-only commands in handleShareCommand: {sorted(webconsole_share_only_cmds - share_cmds)}"
     )
-    assert share_cmds.isdisjoint(blocked_web_cmds), (
-        f"handleShareCommand must never expose blocked web commands: {sorted(share_cmds & blocked_web_cmds)}"
+    assert sorted(share_cmds - controller_cmds - webconsole_share_only_cmds) == [], (
+        f"handleShareCommand references unknown commands: {sorted(share_cmds - controller_cmds - webconsole_share_only_cmds)}"
     )
-    assert sorted(frontend_cmds - controller_cmds) == [], (
-        f"frontend/src calls unknown commands: {sorted(frontend_cmds - controller_cmds)}"
+    assert (share_cmds - share_isolated_override_cmds).isdisjoint(blocked_web_cmds), (
+        f"handleShareCommand must never expose blocked web commands: {sorted((share_cmds - share_isolated_override_cmds) & blocked_web_cmds)}"
+    )
+    # Verify isolated guest AI provider writes strictly enforce _share_id & SSRF loopback blocking.
+    assert 'scoped["_share_id"] = shareID' in workflow_share_go, (
+        "handleShareCommand must scope guest AI provider commands with _share_id"
+    )
+    assert 'scoped["_forbid_loopback"] = forbidLoopback' in workflow_share_go, (
+        "handleShareCommand must enforce _forbid_loopback SSRF guard on guest AI provider commands"
+    )
+    assert sorted(frontend_cmds - controller_cmds - webconsole_share_only_cmds) == [], (
+        f"frontend/src calls unknown commands: {sorted(frontend_cmds - controller_cmds - webconsole_share_only_cmds)}"
     )
 
     for must_block in (
@@ -1568,6 +1582,24 @@ def test_webconsole_command_body_size_limits_and_upload_allowlist():
     workflow_share_go = (
         ROOT / "console" / "internal" / "webconsole" / "workflow_share.go"
     ).read_text(encoding="utf-8")
+    workflow_share_gov_go = (
+        ROOT / "console" / "internal" / "webconsole" / "workflow_share_governance.go"
+    ).read_text(encoding="utf-8")
+    share_allowed_uploads = _extract_go_map_keys(
+        workflow_share_gov_go, "shareMediaUploadCommands = map[string]bool{"
+    )
+    expected_share_uploads = {
+        "comfyui.input.upload",
+        "fashion.models.save",
+        "fashion.model.generate_views",
+        "fashion.tryon.run_api",
+    }
+    assert share_allowed_uploads == expected_share_uploads, (
+        f"shareMediaUploadCommands mismatch: expected {sorted(expected_share_uploads)}, got {sorted(share_allowed_uploads)}"
+    )
+    assert share_allowed_uploads <= allowed_uploads, (
+        f"shareMediaUploadCommands must remain a strict subset of mediaUploadWebCommands: {sorted(share_allowed_uploads - allowed_uploads)}"
+    )
     share_start = workflow_share_go.index(
         "func (w *ColabOneWebConsole) handleShareCommand("
     )
@@ -1575,10 +1607,10 @@ def test_webconsole_command_body_size_limits_and_upload_allowlist():
     assert "normalLimit, mediaLimit := w.commandBodyLimits()" in share_body, (
         "handleShareCommand must reuse w.commandBodyLimits()"
     )
-    assert 'if peekCommandAction(prefix) == "comfyui.input.upload"' in share_body, (
-        "handleShareCommand must raise bodyLimit only for comfyui.input.upload"
+    assert "if isShareMediaUploadCommand(peekCommandAction(prefix))" in share_body, (
+        "handleShareCommand must raise bodyLimit only for shareMediaUploadCommands"
     )
-    assert 'if cr.n > normalLimit && action != "comfyui.input.upload"' in share_body, (
+    assert "if cr.n > normalLimit && !isShareMediaUploadCommand(action)" in share_body, (
         "handleShareCommand must enforce normalLimit for non-upload guest commands"
     )
 

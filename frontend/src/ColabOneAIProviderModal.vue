@@ -19,7 +19,11 @@ import {
   PhSpinnerGap,
   PhTrash,
 } from "@phosphor-icons/vue";
-import { colabOneCommand, isColabOneWebRuntime } from "./api";
+import {
+  colabOneCommand,
+  isColabOneWebRuntime,
+  isColabOneWorkflowShareActive,
+} from "./api";
 import { registerColabOneOverlayBack } from "./colabOneMobileHistory";
 import { scheduleColabOneScrollBanner } from "./colabOneScrollBanner";
 import ColabOneSecretInput from "./ColabOneSecretInput.vue";
@@ -119,7 +123,14 @@ const saving = ref(false);
 const testing = ref(false);
 const clearing = ref(false);
 const loading = ref(false);
-const webRuntime = computed(() => isColabOneWebRuntime());
+const isShareMode = computed(
+  () =>
+    typeof isColabOneWorkflowShareActive === "function" &&
+    isColabOneWorkflowShareActive(),
+);
+const webRuntime = computed(
+  () => isColabOneWebRuntime() && !isShareMode.value,
+);
 const busy = computed(() => saving.value || testing.value || clearing.value);
 let session = 0;
 let disposed = false;
@@ -447,7 +458,11 @@ async function handleClear() {
     <div class="co-aip-body" data-testid="ai-provider-config-modal">
       <div class="co-aip-privacy-strip">
         <PhShieldCheck :size="15" weight="fill" class="co-aip-privacy-icon" />
-        <span>{{ t("comfy.aiProviderPrivacyNote") }}</span>
+        <span>{{
+          isShareMode
+            ? t("workflowShare.guestApiPrivacyNote")
+            : t("comfy.aiProviderPrivacyNote")
+        }}</span>
       </div>
 
       <AAlert

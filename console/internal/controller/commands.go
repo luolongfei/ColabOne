@@ -1045,16 +1045,14 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		return res, nil
 
 	case "comfyui.queue.clear":
-		if len(c.vaultSessions()) == 0 {
-			return nil, errors.New("请先启动远端 GPU 实例")
+		ep, rt, targetErr := c.shareCommandRuntime(payload)
+		if targetErr != nil {
+			return nil, targetErr
 		}
-		c.mu.Lock()
-		rt := deepCopyMap(asMap(c.data["runtime"]))
-		c.mu.Unlock()
 		if asString(rt["state"]) != "ready" {
 			return nil, errors.New("请先启动远端 GPU 实例")
 		}
-		if caps := asAnySlice(rt["capabilities"]); len(caps) > 0 && !c.hasRemoteCapability("comfyui_workflow_queue") {
+		if caps := asAnySlice(rt["capabilities"]); len(caps) > 0 && !runtimeSupportsCapability(rt, "comfyui_workflow_queue") {
 			return nil, errors.New(colabOneWorkflowQueueUpgradeHint)
 		}
 		var reqBody any
@@ -1099,7 +1097,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			// explicit empty whitelist is a safe remote no-op instead of clearing all.
 			reqBody = map[string]any{"task_ids": validatedIDs}
 		}
-		res, err := c.remote(ctx, "POST", "comfyui/queue/clear", reqBody, "", 30*time.Second)
+		res, err := c.remote(ctx, "POST", "comfyui/queue/clear", reqBody, ep, 30*time.Second)
 		if err != nil {
 			if isMissingRemoteRoute404(err) {
 				return nil, errors.New(colabOneWorkflowQueueUpgradeHint)
@@ -1113,7 +1111,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		} else {
 			c.log("已清空 ComfyUI 工作流等待队列", "ComfyUI", "info")
 		}
-		_ = c.RefreshRemote(ctx, "")
+		_ = c.RefreshRemote(ctx, ep)
 		return res, nil
 
 	case "comfyui.auto_release":
@@ -1977,7 +1975,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		return c.handleLiveDrivingDelete(ctx, payload)
 
 	case "ai.providers.get":
-		return c.handleAIProvidersGet()
+		return c.handleAIProvidersGet(payload)
 
 	case "ai.providers.save":
 		return c.handleAIProvidersSave(payload)
@@ -1992,7 +1990,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		return c.handleAIPromptsGenerate(ctx, payload)
 
 	case "fashion.models.list":
-		return c.handleFashionModelsList()
+		return c.handleFashionModelsList(payload)
 
 	case "fashion.models.save":
 		return c.handleFashionModelsSave(ctx, payload)
@@ -2014,6 +2012,18 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 
 	case "fashion.tryon.run_api":
 		return c.handleFashionTryonRunAPI(ctx, payload)
+
+	case "runtime.share_policy":
+		return c.handleRuntimeSharePolicy(ctx, payload)
+
+	case "runtime.share_force_release":
+		return c.handleRuntimeShareForceRelease(payload)
+
+	case "share.cleanup":
+		return c.handleShareCleanup(payload)
+
+	case "share.guest_config.summary":
+		return c.handleShareGuestConfigSummary(payload)
 
 	case "runtime.upgrade":
 		forceUpgrade := asBool(payload["force"])
@@ -2385,7 +2395,18 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		}, nil, nil)
 
 	case "runtime.start":
+		shareID, err := parseColabOneShareScopeID(payload)
+		if err != nil {
+			return nil, err
+		}
+		shareStartToken := asTrimmedString(payload["_share_start_token"])
+		if shareID != "" && !reHex32ID.MatchString(shareStartToken) {
+			return nil, errors.New("分享启动请求编号无效")
+		}
 		createNew := asBool(payload["new"])
+		if shareID != "" {
+			createNew = true
+		}
 		gpu := asString(payload["gpu"])
 		targetGPU := gpu
 		if targetGPU == "" {
@@ -2393,31 +2414,63 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			targetGPU = asString(c.settings["gpu"])
 			c.mu.Unlock()
 		}
+		shareRelMode := strings.TrimSpace(asString(payload["_share_release_mode"]))
+		shareIdleMin, hasShareIdle := asInt(payload["_share_idle_minutes"])
+		if hasShareIdle && (shareIdleMin < 1 || shareIdleMin > 240) {
+			return nil, errors.New("空闲时间必须在 1 至 240 分钟之间")
+		}
+		if !validColabOneGPUs[targetGPU] {
+			return nil, errors.New("GPU 型号不合法")
+		}
+		hasSharePolicy := shareRelMode != "" || (hasShareIdle && shareIdleMin >= 1)
 		title := "启动远端 GPU"
 		if createNew {
 			title = "新增启动远端 GPU"
 		}
-		return c.asyncOperation(
+		result, err := c.asyncOperation(
 			title,
-			func() error { return c.Start(c.rootCtx, createNew, gpu) },
+			func() error {
+				return c.Start(c.rootCtx, createNew, gpu)
+			},
 			map[string]any{
-				"kind":          "runtime_start",
-				"cancellable":   true,
-				"cancelling":    false,
-				"waiting_retry": false,
-				"retry_at":      0.0,
-				"allocated":     false,
-				"gpu":           targetGPU,
+				"kind":              "runtime_start",
+				"cancellable":       true,
+				"cancelling":        false,
+				"waiting_retry":     false,
+				"retry_at":          0.0,
+				"allocated":         false,
+				"gpu":               targetGPU,
+				"share_id":          shareID,
+				"share_start_token": shareStartToken,
 			},
 			func() error {
+				if hasSharePolicy || shareID != "" {
+					if err := c.acceptPendingShareStart(shareID, shareStartToken, shareRelMode, shareIdleMin, payload); err != nil {
+						return err
+					}
+				} else {
+					c.clearPendingShareReleaseOverride()
+				}
 				c.startCancel.Clear()
 				return nil
 			},
 		)
+		if err != nil {
+			return nil, err
+		}
+		result["started"] = true
+		if shareStartToken != "" {
+			result["start_token"] = shareStartToken
+		}
+		return result, nil
 
 	case "runtime.start.cancel":
 		c.mu.Lock()
 		op := asMap(c.data["operation"])
+		if token := asTrimmedString(payload["_share_start_token"]); token != "" && token != asTrimmedString(op["share_start_token"]) {
+			c.mu.Unlock()
+			return nil, errors.New("该分享启动请求已结束或已被其他操作替代")
+		}
 		if op == nil || asString(op["kind"]) != "runtime_start" || !asBool(op["cancellable"]) {
 			c.mu.Unlock()
 			return map[string]any{"ok": true, "cancelled": false}, nil
@@ -2558,13 +2611,19 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			c.log("已取消本地官方 API 任务", "AI 换装", "info")
 			return res, nil
 		}
+		ep := asTrimmedString(payload["_share_endpoint"])
+		if ep != "" {
+			if _, exists := c.vaultSessions()[ep]; !exists {
+				return nil, errors.New("目标实例已释放")
+			}
+		}
 		c.log("请求取消当前远端任务", "远端", "info")
-		res, err := c.remote(ctx, "DELETE", "tasks/"+tid, nil, "", 0)
+		res, err := c.remote(ctx, "DELETE", "tasks/"+tid, nil, ep, 0)
 		if err != nil {
 			return nil, err
 		}
 		c.log("已向远端发送任务取消指令", "远端", "info")
-		_ = c.RefreshRemote(ctx, "")
+		_ = c.RefreshRemote(ctx, ep)
 		return res, nil
 
 	case "error.clear":

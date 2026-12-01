@@ -2957,6 +2957,9 @@ func (p *ColabOneProvider) Start(
 	if p.closed.Load() {
 		return nil, ErrProviderClosed
 	}
+	if opts.OnShareAllocation != nil && !opts.CreateNew {
+		return nil, errors.New("分享算力启动必须创建独立实例")
+	}
 	fresh := false
 	previousActive := p.ActiveEndpoint()
 	allocatedEndpoint := ""
@@ -3067,6 +3070,16 @@ func (p *ColabOneProvider) Start(
 		acct = map[string]any{}
 	}
 	rate := sanitizeFloat(floatVal(acct["rate"]))
+	deadline := 0.0
+	if opts.OnShareAllocation != nil {
+		deadline, err = opts.OnShareAllocation(session.Endpoint, rate)
+		if err != nil {
+			return rollback(err)
+		}
+		if math.IsNaN(deadline) || math.IsInf(deadline, 0) || deadline < 0 {
+			return rollback(errors.New("分享算力截止时间无效"))
+		}
+	}
 	remoteToken, err := randomURLSafeToken(32)
 	if err != nil {
 		return rollback(err)
@@ -3078,7 +3091,7 @@ func (p *ColabOneProvider) Start(
 		"token":             remoteToken,
 		"transport":         "colab",
 		"started_at":        started,
-		"deadline":          0,
+		"deadline":          deadline,
 		"start_balance":     sanitizeFloat(floatVal(before["balance"])),
 		"has_start_balance": hasStartBalance,
 		"rate":              rate,
@@ -3135,7 +3148,7 @@ func (p *ColabOneProvider) Start(
 		"token":      remoteToken,
 		"runtime_id": session.Endpoint,
 		"root":       "/content/colabone-data",
-		"deadline":   0,
+		"deadline":   deadline,
 	})
 	if err != nil {
 		return rollback(err)

@@ -3938,6 +3938,7 @@ onUnmounted(() => {
             </ASelect>
             <APopconfirm
               v-if="activeAvatar"
+              placement="topRight"
               :title="t('live.avatarDeleteConfirm', { name: activeAvatar.name })"
               :disabled="!canMutateRemote || avatarMutationBusy"
               @confirm="deleteSelectedAvatar"
@@ -4110,6 +4111,7 @@ onUnmounted(() => {
                   </span>
                 </ColabOneTooltip>
                 <APopconfirm
+                  placement="topRight"
                   :title="
                     t('live.drivingDeleteConfirm', {
                       name: motion.label || motion.id,
@@ -4211,6 +4213,7 @@ onUnmounted(() => {
                   </AButton>
                 </ColabOneTooltip>
                 <APopconfirm
+                  placement="topRight"
                   :title="t('live.productDeleteConfirm', { name: prod.name })"
                   :disabled="avatarMutationBusy"
                   @confirm="deleteProduct(prod)"
@@ -4360,6 +4363,7 @@ onUnmounted(() => {
               </AButton>
               <APopconfirm
                 v-if="canClearExternalLlm"
+                placement="topRight"
                 :title="t('live.llmClearConfirm')"
                 :disabled="llmActionBusy"
                 @confirm="clearExternalLlmSettings"

@@ -320,12 +320,84 @@ export interface ColabOneWebConsoleUpdateRequest {
   public_origin?: string;
 }
 
+/**
+ * ColabOneWorkflowShareActionRequest requests an immediate host governance action
+ * on a workflow share (pause, resume, cancel tasks, release GPU, kick sessions, reset CU, delete output).
+ */
+export interface ColabOneWorkflowShareActionRequest {
+  action: string;
+  task_id?: string;
+  output_id?: string;
+  output_ids?: string[];
+}
+
+/** ColabOneWorkflowShareActionResult reports the outcome of a host governance action. */
+export interface ColabOneWorkflowShareActionResult {
+  ok: boolean;
+  action: string;
+  message?: string;
+  cancelled_ids?: string[];
+  gpu_released?: boolean;
+  kicked_count?: number;
+  detail: ColabOneWorkflowShareDetail;
+}
+
+/** ColabOneWorkflowShareActiveTask describes a running or queued task belonging to a share. */
+export interface ColabOneWorkflowShareActiveTask {
+  id: string;
+  kind: string;
+  workflow_id?: string;
+  workflow_name?: string;
+  state: string;
+  progress: number;
+  message?: string;
+  summary?: string;
+  local_api: boolean;
+  created_at?: number;
+  elapsed_seconds?: number;
+  queue_position?: number;
+}
+
 /** ColabOneWorkflowShareCreateRequest configures a new guest workflow share link. */
 export interface ColabOneWorkflowShareCreateRequest {
   label: string;
   title: string;
   workflow_ids: string[];
   ttl_mode: string;
+  allow_gpu_use?: boolean;
+  allow_gpu_start?: boolean;
+  cu_limit?: number;
+  allowed_gpus?: string[];
+  allow_external_api?: boolean;
+  allow_download_output?: boolean;
+  allow_delete_output?: boolean;
+  allow_drive_export?: boolean;
+}
+
+/**
+ * ColabOneWorkflowShareDetail aggregates live tasks, governance policy, guest config overview,
+ * and generated works history for the host Share Detail View.
+ */
+export interface ColabOneWorkflowShareDetail {
+  share: ColabOneWorkflowShareSummary;
+  runtime_state: string;
+  runtime_gpu_name?: string;
+  runtime_rate?: number;
+  active_tasks: ColabOneWorkflowShareActiveTask[];
+  works: ColabOneWorkflowShareWorkItem[];
+  guest_config: ColabOneWorkflowShareGuestConfig;
+}
+
+/**
+ * ColabOneWorkflowShareGuestConfig provides a read-only, secret-redacted overview
+ * of guest-configured external AI providers and isolated AI models for one share.
+ */
+export interface ColabOneWorkflowShareGuestConfig {
+  openai_configured: boolean;
+  openai_masked_key?: string;
+  volcengine_configured: boolean;
+  volcengine_masked_key?: string;
+  fashion_model_count: number;
 }
 
 /** ColabOneWorkflowShareListState aggregates all workflow shares and active guest session metrics. */
@@ -347,6 +419,7 @@ export interface ColabOneWorkflowShareSummary {
   created_at: number;
   expires_at: number;
   revoked_at?: number;
+  delete_requested?: boolean;
   consumed_at?: number;
   active_sessions: number;
   output_count: number;
@@ -354,6 +427,65 @@ export interface ColabOneWorkflowShareSummary {
   local_url?: string;
   uses_public_host: boolean;
   can_copy_link: boolean;
+  paused: boolean;
+  allow_gpu_use: boolean;
+  allow_gpu_start: boolean;
+  cu_limit: number;
+  cu_used: number;
+  cu_exhausted: boolean;
+  allowed_gpus: string[];
+  preferred_gpu?: string;
+  idle_minutes: number;
+  release_mode: string;
+  allow_external_api: boolean;
+  allow_download_output: boolean;
+  allow_delete_output: boolean;
+  allow_drive_export: boolean;
+  active_task_count: number;
+  owns_active_gpu: boolean;
+}
+
+/**
+ * ColabOneWorkflowShareUpdateRequest carries hot-editable governance settings
+ * for an existing workflow share link.
+ */
+export interface ColabOneWorkflowShareUpdateRequest {
+  label?: string;
+  title?: string;
+  workflow_ids?: string[];
+  paused?: boolean;
+  allow_gpu_use?: boolean;
+  allow_gpu_start?: boolean;
+  cu_limit?: number;
+  allowed_gpus?: string[];
+  allow_external_api?: boolean;
+  allow_download_output?: boolean;
+  allow_delete_output?: boolean;
+  allow_drive_export?: boolean;
+  stop_active_gpu?: boolean;
+}
+
+/** ColabOneWorkflowShareWorkItem describes a generated work belonging to a workflow share. */
+export interface ColabOneWorkflowShareWorkItem {
+  id: string;
+  workflow_id?: string;
+  workflow_name?: string;
+  kind: string;
+  filename: string;
+  extension?: string;
+  mime?: string;
+  size: number;
+  created_at: number;
+  elapsed?: number;
+  task_id?: string;
+  prompt_id?: string;
+  is_inspect?: boolean;
+  storage?: string;
+  gpu_name?: string;
+  provider_name?: string;
+  drive_exported?: boolean;
+  available: boolean;
+  availability: string;
 }
 
 // ---- Services ----
@@ -437,6 +569,11 @@ export const ColabOneDesktop = {
   getWebConsolePasscode: bind<[], string>("ColabOneDesktop.GetWebConsolePasscode", () => []),
   /** GetWebConsoleState returns the live, redacted status of the remote web console server. */
   getWebConsoleState: bind<[], ColabOneWebConsoleState>("ColabOneDesktop.GetWebConsoleState", () => []),
+  /**
+   * GetWorkflowShareDetail returns live tasks, governance state, guest config overview,
+   * and persisted/live generated works history for a workflow share link.
+   */
+  getWorkflowShareDetail: bind<[string], ColabOneWorkflowShareDetail>("ColabOneDesktop.GetWorkflowShareDetail", (shareID: string) => [shareID]),
   /** GetWorkflowSharesState returns all configured workflow share links and live guest session counts. */
   getWorkflowSharesState: bind<[], ColabOneWorkflowShareListState>("ColabOneDesktop.GetWorkflowSharesState", () => []),
   /** ListRollbackVersions queries recent older GitHub Releases available for version rollback. */
@@ -480,6 +617,8 @@ export const ColabOneDesktop = {
   revokeWebConsoleSessions: bind<[], ColabOneWebConsoleState>("ColabOneDesktop.RevokeWebConsoleSessions", () => []),
   /** RevokeWorkflowShare revokes a workflow share link and immediately signs out all of its active guests. */
   revokeWorkflowShare: bind<[string], ColabOneWorkflowShareListState>("ColabOneDesktop.RevokeWorkflowShare", (shareID: string) => [shareID]),
+  /** RunWorkflowShareAction executes an immediate host governance action (pause, resume, stop tasks, release GPU, kick sessions, reset CU, delete output). */
+  runWorkflowShareAction: bind<[string, ColabOneWorkflowShareActionRequest], ColabOneWorkflowShareActionResult>("ColabOneDesktop.RunWorkflowShareAction", (shareID: string, req: ColabOneWorkflowShareActionRequest) => [shareID, req]),
   setAppearance: bind<[string], void>("ColabOneDesktop.SetAppearance", (value: string) => [value]),
   /**
    * SetCloseBehavior updates and persists the main-window close policy ("ask",
@@ -517,6 +656,8 @@ export const ColabOneDesktop = {
    * stop, bind-mode, port, or public-origin changes without restarting ColabOne.
    */
   updateWebConsole: bind<[ColabOneWebConsoleUpdateRequest], ColabOneWebConsoleState>("ColabOneDesktop.UpdateWebConsole", (req: ColabOneWebConsoleUpdateRequest) => [req]),
+  /** UpdateWorkflowShare hot-edits permissions, CU limit, allowed GPUs, workflows, and labels for a workflow share. */
+  updateWorkflowShare: bind<[string, ColabOneWorkflowShareUpdateRequest], ColabOneWorkflowShareDetail>("ColabOneDesktop.UpdateWorkflowShare", (shareID: string, req: ColabOneWorkflowShareUpdateRequest) => [shareID, req]),
   writeClipboard: bind<[string], void>("ColabOneDesktop.WriteClipboard", (value: string) => [value]),
 } as const;
 

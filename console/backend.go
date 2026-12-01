@@ -64,6 +64,7 @@ type colabOneBridge struct {
 	streamMediaFn        func(context.Context, string, io.Writer, controller.ColabOneOutputMediaOptions) (*controller.ColabOneOutputMediaMeta, error)
 	onFocusWindow        func()
 	systemNotifyHooks    controller.ColabOneSystemNotificationHooks
+	shareMonitorHook     func(context.Context, controller.ColabOneShareMonitorTick)
 	starting             bool
 	startDone            chan struct{}
 	closedCh             chan struct{}
@@ -89,7 +90,9 @@ func colabOneMethodTimeout(method string) time.Duration {
 		"comfyui.live.llm.get", "comfyui.live.llm.save", "comfyui.live.llm.clear",
 		"comfyui.live.avatars.list", "comfyui.live.driving.list",
 		"ai.providers.get", "ai.providers.save", "ai.providers.clear",
-		"fashion.models.list", "fashion.models.delete", "fashion.models.asset":
+		"fashion.models.list", "fashion.models.delete", "fashion.models.asset",
+		"runtime.share_policy", "runtime.share_force_release",
+		"share.cleanup", "share.guest_config.summary":
 		return 30 * time.Second
 	case "notifications.test", "comfyui.live.avatars.delete", "comfyui.live.driving.delete",
 		"ai.providers.test":
@@ -191,6 +194,7 @@ func (b *colabOneBridge) ensureController(ctx context.Context) (*controller.Cola
 		outboundLog := b.outboundLog
 		onFocusWindow := b.onFocusWindow
 		systemNotifyHooks := b.systemNotifyHooks
+		shareMonitorHook := b.shareMonitorHook
 		b.mu.Unlock()
 
 		var ctrl *controller.ColabOneController
@@ -218,6 +222,9 @@ func (b *colabOneBridge) ensureController(ctx context.Context) (*controller.Cola
 				}
 				if systemNotifyHooks.Send != nil || systemNotifyHooks.Supported != nil || systemNotifyHooks.IsWindowFocused != nil || systemNotifyHooks.DefaultLocale != nil {
 					ctrl.SetSystemNotificationHooks(systemNotifyHooks)
+				}
+				if shareMonitorHook != nil {
+					ctrl.SetShareMonitorHook(shareMonitorHook)
 				}
 			}
 			finished = true
@@ -316,6 +323,20 @@ func (b *colabOneBridge) call(ctx context.Context, method string, payload map[st
 		}
 	}
 	return encodeColabOneResultJSON(result)
+}
+
+func (b *colabOneBridge) setShareMonitorHook(fn func(context.Context, controller.ColabOneShareMonitorTick)) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.shareMonitorHook = fn
+	ctrl := b.ctrl
+	closed := b.closed
+	b.mu.Unlock()
+	if ctrl != nil && !closed {
+		ctrl.SetShareMonitorHook(fn)
+	}
 }
 
 func (b *colabOneBridge) logActivity(message, source, level string) {

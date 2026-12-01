@@ -11,15 +11,65 @@ import {
 export type ColabOneWorkflowShareTTLMode = "once" | "24h" | "7d" | "forever";
 export type ColabOneWorkflowShareStatus =
   | "active"
+  | "paused"
   | "expired"
   | "used"
   | "revoked";
+
+export const COLABONE_WORKFLOW_SHARE_GPU_TIERS = [
+  "T4",
+  "L4",
+  "A100",
+  "H100",
+  "G4",
+] as const;
 
 export interface ColabOneWorkflowShareCreateRequest {
   label: string;
   title: string;
   workflow_ids: string[];
   ttl_mode: ColabOneWorkflowShareTTLMode;
+  allow_gpu_use?: boolean;
+  allow_gpu_start?: boolean;
+  cu_limit?: number;
+  allowed_gpus?: string[];
+  allow_external_api?: boolean;
+  allow_download_output?: boolean;
+  allow_delete_output?: boolean;
+  allow_drive_export?: boolean;
+}
+
+export interface ColabOneWorkflowShareUpdateRequest {
+  label?: string;
+  title?: string;
+  workflow_ids?: string[];
+  paused?: boolean;
+  allow_gpu_use?: boolean;
+  allow_gpu_start?: boolean;
+  cu_limit?: number;
+  allowed_gpus?: string[];
+  allow_external_api?: boolean;
+  allow_download_output?: boolean;
+  allow_delete_output?: boolean;
+  allow_drive_export?: boolean;
+  stop_active_gpu?: boolean;
+}
+
+export type ColabOneWorkflowShareActionKind =
+  | "pause"
+  | "resume"
+  | "stop_task"
+  | "stop_all_tasks"
+  | "release_gpu"
+  | "kick_sessions"
+  | "reset_cu"
+  | "delete_output";
+
+export interface ColabOneWorkflowShareActionRequest {
+  action: ColabOneWorkflowShareActionKind;
+  task_id?: string;
+  output_id?: string;
+  output_ids?: string[];
 }
 
 export interface ColabOneWorkflowShareSummary {
@@ -40,6 +90,22 @@ export interface ColabOneWorkflowShareSummary {
   local_url?: string;
   uses_public_host: boolean;
   can_copy_link: boolean;
+  paused: boolean;
+  allow_gpu_use: boolean;
+  allow_gpu_start: boolean;
+  cu_limit: number;
+  cu_used: number;
+  cu_exhausted: boolean;
+  allowed_gpus: string[];
+  preferred_gpu?: string;
+  idle_minutes: number;
+  release_mode: string;
+  allow_external_api: boolean;
+  allow_download_output: boolean;
+  allow_delete_output: boolean;
+  allow_drive_export: boolean;
+  active_task_count: number;
+  owns_active_gpu: boolean;
 }
 
 export interface ColabOneWorkflowShareListState {
@@ -48,12 +114,87 @@ export interface ColabOneWorkflowShareListState {
   total_active_sessions: number;
 }
 
+export interface ColabOneWorkflowShareActiveTask {
+  id: string;
+  kind: string;
+  workflow_id?: string;
+  workflow_name?: string;
+  state: string;
+  progress: number;
+  message?: string;
+  summary?: string;
+  local_api: boolean;
+  created_at?: number;
+  elapsed_seconds?: number;
+  queue_position?: number;
+}
+
+export type ColabOneWorkflowShareWorkAvailability =
+  | "live"
+  | "local_api"
+  | "drive"
+  | "offline";
+
+export interface ColabOneWorkflowShareWorkItem {
+  id: string;
+  workflow_id?: string;
+  workflow_name?: string;
+  kind: string;
+  filename: string;
+  extension?: string;
+  mime?: string;
+  size: number;
+  created_at: number;
+  elapsed?: number;
+  task_id?: string;
+  prompt_id?: string;
+  is_inspect?: boolean;
+  storage?: string;
+  gpu_name?: string;
+  provider_name?: string;
+  drive_exported?: boolean;
+  available: boolean;
+  availability: ColabOneWorkflowShareWorkAvailability;
+}
+
+export interface ColabOneWorkflowShareGuestConfig {
+  openai_configured: boolean;
+  openai_masked_key?: string;
+  volcengine_configured: boolean;
+  volcengine_masked_key?: string;
+  fashion_model_count: number;
+}
+
+export interface ColabOneWorkflowShareDetail {
+  share: ColabOneWorkflowShareSummary;
+  runtime_state: string;
+  runtime_gpu_name?: string;
+  runtime_rate?: number;
+  active_tasks: ColabOneWorkflowShareActiveTask[];
+  works: ColabOneWorkflowShareWorkItem[];
+  guest_config: ColabOneWorkflowShareGuestConfig;
+}
+
+export interface ColabOneWorkflowShareActionResult {
+  ok: boolean;
+  action: string;
+  message?: string;
+  cancelled_ids?: string[];
+  gpu_released?: boolean;
+  kicked_count?: number;
+  detail: ColabOneWorkflowShareDetail;
+}
+
 export interface ColabOneWorkflowShareCapabilities {
   runtime: "web-share";
   version: string;
   share_id: string;
   title: string;
   allowed_workflow_ids: string[];
+  paused: boolean;
+  allow_gpu_use: boolean;
+  allow_gpu_start: boolean;
+  allow_external_api: boolean;
   can_download_output: boolean;
   can_delete_output: boolean;
   can_export_to_host_drive: boolean;
@@ -79,6 +220,7 @@ const VALID_TTL_MODES: ReadonlySet<ColabOneWorkflowShareTTLMode> = new Set([
 ]);
 const VALID_STATUSES: ReadonlySet<ColabOneWorkflowShareStatus> = new Set([
   "active",
+  "paused",
   "expired",
   "used",
   "revoked",
@@ -169,6 +311,13 @@ export function normalizeColabOneWorkflowShareSummary(
     ? (rawStatus as ColabOneWorkflowShareStatus)
     : "expired";
 
+  const allowGPUUse =
+    typeof rec.allow_gpu_use === "boolean" ? rec.allow_gpu_use : true;
+  const allowGPUStart =
+    allowGPUUse &&
+    (typeof rec.allow_gpu_start === "boolean" ? rec.allow_gpu_start : false);
+  const cuLimit = normalizeNonNegativeNumber(rec.cu_limit);
+  const cuUsed = normalizeNonNegativeNumber(rec.cu_used);
   const summary: ColabOneWorkflowShareSummary = {
     id,
     label: typeof rec.label === "string" ? rec.label.trim() : "",
@@ -184,6 +333,42 @@ export function normalizeColabOneWorkflowShareSummary(
     output_count: normalizeNonNegativeInt(rec.output_count),
     uses_public_host: Boolean(rec.uses_public_host),
     can_copy_link: Boolean(rec.can_copy_link),
+    paused: Boolean(rec.paused) || status === "paused",
+    allow_gpu_use: allowGPUUse,
+    allow_gpu_start: allowGPUStart,
+    cu_limit: cuLimit,
+    cu_used: cuUsed,
+    cu_exhausted:
+      typeof rec.cu_exhausted === "boolean"
+        ? rec.cu_exhausted
+        : cuLimit > 0 && cuUsed >= cuLimit,
+    allowed_gpus: normalizeStringList(rec.allowed_gpus),
+    ...(typeof rec.preferred_gpu === "string" && rec.preferred_gpu.trim()
+      ? { preferred_gpu: rec.preferred_gpu.trim() }
+      : {}),
+    idle_minutes: normalizeNonNegativeInt(rec.idle_minutes) || 30,
+    release_mode:
+      typeof rec.release_mode === "string" && rec.release_mode.trim() === "never"
+        ? "never"
+        : "idle",
+    allow_external_api:
+      typeof rec.allow_external_api === "boolean"
+        ? rec.allow_external_api
+        : true,
+    allow_download_output:
+      typeof rec.allow_download_output === "boolean"
+        ? rec.allow_download_output
+        : true,
+    allow_delete_output:
+      typeof rec.allow_delete_output === "boolean"
+        ? rec.allow_delete_output
+        : true,
+    allow_drive_export:
+      typeof rec.allow_drive_export === "boolean"
+        ? rec.allow_drive_export
+        : true,
+    active_task_count: normalizeNonNegativeInt(rec.active_task_count),
+    owns_active_gpu: Boolean(rec.owns_active_gpu),
   };
 
   if (
@@ -265,12 +450,23 @@ function normalizeShareCapabilitiesPayload(
     raw && typeof raw === "object" && !Array.isArray(raw)
       ? (raw as Record<string, unknown>)
       : {};
+  const allowGpuUse =
+    typeof rec.allow_gpu_use === "boolean" ? rec.allow_gpu_use : true;
   return {
     runtime: "web-share",
     version: typeof rec.version === "string" ? rec.version : "",
     share_id: typeof rec.share_id === "string" ? rec.share_id.trim() : "",
     title: typeof rec.title === "string" ? rec.title.trim() : "",
     allowed_workflow_ids: normalizeStringList(rec.allowed_workflow_ids),
+    paused: Boolean(rec.paused),
+    allow_gpu_use: allowGpuUse,
+    allow_gpu_start:
+      allowGpuUse &&
+      (typeof rec.allow_gpu_start === "boolean" ? rec.allow_gpu_start : false),
+    allow_external_api:
+      typeof rec.allow_external_api === "boolean"
+        ? rec.allow_external_api
+        : true,
     can_download_output:
       typeof rec.can_download_output === "boolean"
         ? rec.can_download_output
@@ -278,6 +474,133 @@ function normalizeShareCapabilitiesPayload(
     can_delete_output:
       typeof rec.can_delete_output === "boolean" ? rec.can_delete_output : true,
     can_export_to_host_drive: Boolean(rec.can_export_to_host_drive),
+  };
+}
+
+export function normalizeColabOneWorkflowShareDetail(
+  raw: unknown,
+): ColabOneWorkflowShareDetail | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const rec = raw as Record<string, unknown>;
+  const share = normalizeColabOneWorkflowShareSummary(rec.share);
+  if (!share) return null;
+  const activeTasks: ColabOneWorkflowShareActiveTask[] = Array.isArray(
+    rec.active_tasks,
+  )
+    ? (rec.active_tasks as Record<string, unknown>[])
+        .filter((it) => it && typeof it === "object")
+        .map((it) => ({
+          id: typeof it.id === "string" ? it.id.trim() : "",
+          kind: typeof it.kind === "string" ? it.kind.trim() : "",
+          workflow_id:
+            typeof it.workflow_id === "string" ? it.workflow_id.trim() : "",
+          workflow_name:
+            typeof it.workflow_name === "string"
+              ? it.workflow_name.trim()
+              : "",
+          state: typeof it.state === "string" ? it.state.trim() : "",
+          progress: normalizeNonNegativeNumber(it.progress),
+          message: typeof it.message === "string" ? it.message.trim() : "",
+          summary: typeof it.summary === "string" ? it.summary.trim() : "",
+          local_api: Boolean(it.local_api),
+          created_at: normalizeNonNegativeNumber(it.created_at),
+          elapsed_seconds: normalizeNonNegativeNumber(it.elapsed_seconds),
+          queue_position: normalizeNonNegativeInt(it.queue_position),
+        }))
+        .filter((t) => Boolean(t.id))
+    : [];
+  const validAvail = new Set<ColabOneWorkflowShareWorkAvailability>([
+    "live",
+    "local_api",
+    "drive",
+    "offline",
+  ]);
+  const works: ColabOneWorkflowShareWorkItem[] = Array.isArray(rec.works)
+    ? (rec.works as Record<string, unknown>[])
+        .filter((it) => it && typeof it === "object")
+        .map((it) => {
+          const rawAvail =
+            typeof it.availability === "string"
+              ? it.availability.trim()
+              : "offline";
+          const availability: ColabOneWorkflowShareWorkAvailability =
+            validAvail.has(rawAvail as ColabOneWorkflowShareWorkAvailability)
+              ? (rawAvail as ColabOneWorkflowShareWorkAvailability)
+              : "offline";
+          return {
+            id: typeof it.id === "string" ? it.id.trim() : "",
+            workflow_id:
+              typeof it.workflow_id === "string" ? it.workflow_id.trim() : "",
+            workflow_name:
+              typeof it.workflow_name === "string"
+                ? it.workflow_name.trim()
+                : "",
+            kind: typeof it.kind === "string" ? it.kind.trim() : "image",
+            filename:
+              typeof it.filename === "string" ? it.filename.trim() : "",
+            extension:
+              typeof it.extension === "string" ? it.extension.trim() : "",
+            mime: typeof it.mime === "string" ? it.mime.trim() : "",
+            size: normalizeNonNegativeInt(it.size),
+            created_at: normalizeNonNegativeNumber(it.created_at),
+            elapsed: normalizeNonNegativeNumber(it.elapsed),
+            task_id: typeof it.task_id === "string" ? it.task_id.trim() : "",
+            prompt_id:
+              typeof it.prompt_id === "string" ? it.prompt_id.trim() : "",
+            ...(typeof it.is_inspect === "boolean"
+              ? { is_inspect: it.is_inspect }
+              : {}),
+            storage: typeof it.storage === "string" ? it.storage.trim() : "",
+            gpu_name: typeof it.gpu_name === "string" ? it.gpu_name.trim() : "",
+            provider_name:
+              typeof it.provider_name === "string"
+                ? it.provider_name.trim()
+                : "",
+            drive_exported: Boolean(it.drive_exported),
+            available: Boolean(it.available),
+            availability,
+          };
+        })
+        .filter((w) => Boolean(w.id))
+    : [];
+  const rawCfg =
+    rec.guest_config &&
+    typeof rec.guest_config === "object" &&
+    !Array.isArray(rec.guest_config)
+      ? (rec.guest_config as Record<string, unknown>)
+      : {};
+  const guestConfig: ColabOneWorkflowShareGuestConfig = {
+    openai_configured: Boolean(rawCfg.openai_configured),
+    ...(typeof rawCfg.openai_masked_key === "string" &&
+    rawCfg.openai_masked_key.trim()
+      ? { openai_masked_key: rawCfg.openai_masked_key.trim() }
+      : {}),
+    volcengine_configured: Boolean(rawCfg.volcengine_configured),
+    ...(typeof rawCfg.volcengine_masked_key === "string" &&
+    rawCfg.volcengine_masked_key.trim()
+      ? { volcengine_masked_key: rawCfg.volcengine_masked_key.trim() }
+      : {}),
+    fashion_model_count: normalizeNonNegativeInt(rawCfg.fashion_model_count),
+  };
+  return {
+    share,
+    runtime_state:
+      typeof rec.runtime_state === "string" && rec.runtime_state.trim()
+        ? rec.runtime_state.trim()
+        : "stopped",
+    ...(typeof rec.runtime_gpu_name === "string" && rec.runtime_gpu_name.trim()
+      ? { runtime_gpu_name: rec.runtime_gpu_name.trim() }
+      : {}),
+    ...(typeof rec.runtime_rate === "number" &&
+    Number.isFinite(rec.runtime_rate) &&
+    rec.runtime_rate > 0
+      ? { runtime_rate: rec.runtime_rate }
+      : {}),
+    active_tasks: activeTasks,
+    works,
+    guest_config: guestConfig,
   };
 }
 
@@ -628,6 +951,74 @@ export async function colabOneWorkflowShareDownloadOutput(
   return filename;
 }
 
+export function colabOneWorkflowShareDownloadOutputsZipURL(
+  outputIDs: string[],
+  suggestedName = "",
+): string {
+  const cleanIDs = Array.from(
+    new Set(
+      outputIDs
+        .map((id) => String(id || "").trim().toLowerCase())
+        .filter((id) => COLABONE_OUTPUT_ID_RE.test(id)),
+    ),
+  );
+  if (!cleanIDs.length) {
+    throw new Error("请至少选择一项有效作品");
+  }
+  const params = new URLSearchParams();
+  params.set("ids", cleanIDs.join(","));
+  const cleanName = String(suggestedName || "").trim();
+  if (cleanName) {
+    params.set("name", cleanName);
+  }
+  return `/api/share/outputs/zip?${params.toString()}`;
+}
+
+export async function colabOneWorkflowShareDownloadOutputsZip(
+  outputIDs: string[],
+  suggestedName = "",
+): Promise<string> {
+  const downloadUrl = colabOneWorkflowShareDownloadOutputsZipURL(
+    outputIDs,
+    suggestedName,
+  );
+  const reqAuthEpoch = shareAuthEpoch;
+  const res = await fetch(downloadUrl, {
+    method: "HEAD",
+    credentials: "same-origin",
+    headers: {
+      [COLABONE_SHARE_CLIENT_HEADER]: COLABONE_SHARE_CLIENT_VALUE,
+    },
+  });
+  if (res.status === 401) {
+    notifyColabOneShareAuthRequired();
+    throw new Error("Unauthorized");
+  }
+  if (!res.ok) {
+    throw new Error(await extractShareResponseError(res));
+  }
+  if (reqAuthEpoch === shareAuthEpoch) {
+    colabOneWorkflowShareSessionExpired.value = false;
+  }
+  const fallbackName = suggestedName.trim()
+    ? `${suggestedName.trim().replace(/\.zip$/i, "")}.zip`
+    : "colabone-share-outputs.zip";
+  const filename =
+    parseContentDispositionFilename(res.headers.get("Content-Disposition")) ||
+    fallbackName;
+  if (typeof document !== "undefined") {
+    const link = document.createElement("a");
+    link.href = downloadUrl;
+    link.download = filename;
+    link.rel = "noopener";
+    link.style.display = "none";
+    document.body?.appendChild(link);
+    link.click();
+    link.remove();
+  }
+  return filename;
+}
+
 // ---------------------------------------------------------------------------
 // Host Web Console API Helpers (browser mode without Desktop MyGo IPC)
 // ---------------------------------------------------------------------------
@@ -711,4 +1102,81 @@ export async function colabOneWebDeleteWorkflowShare(
     },
   );
   return normalizeColabOneWorkflowShareListState(payload);
+}
+
+export async function colabOneWebGetWorkflowShareDetail(
+  id: string,
+): Promise<ColabOneWorkflowShareDetail> {
+  const cleanId = encodeURIComponent(String(id || "").trim());
+  const payload = await colabOneWebWorkflowShareFetchJson(
+    `/api/workflow-shares/${cleanId}/detail`,
+    {
+      method: "GET",
+    },
+  );
+  const normalized = normalizeColabOneWorkflowShareDetail(payload);
+  if (!normalized) {
+    throw new Error("获取工作流分享详情返回数据无效");
+  }
+  return normalized;
+}
+
+export async function colabOneWebUpdateWorkflowShare(
+  id: string,
+  req: ColabOneWorkflowShareUpdateRequest,
+): Promise<ColabOneWorkflowShareDetail> {
+  const cleanId = encodeURIComponent(String(id || "").trim());
+  const payload = await colabOneWebWorkflowShareFetchJson(
+    `/api/workflow-shares/${cleanId}`,
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(req),
+    },
+  );
+  const normalized = normalizeColabOneWorkflowShareDetail(payload);
+  if (!normalized) {
+    throw new Error("更新工作流分享配置返回数据无效");
+  }
+  return normalized;
+}
+
+export async function colabOneWebRunWorkflowShareAction(
+  id: string,
+  req: ColabOneWorkflowShareActionRequest,
+): Promise<ColabOneWorkflowShareActionResult> {
+  const cleanId = encodeURIComponent(String(id || "").trim());
+  const payload = (await colabOneWebWorkflowShareFetchJson(
+    `/api/workflow-shares/${cleanId}/action`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(req),
+    },
+  )) as Record<string, unknown>;
+  const detail = normalizeColabOneWorkflowShareDetail(payload?.detail);
+  if (!detail) {
+    throw new Error("执行工作流分享操作返回数据无效");
+  }
+  return {
+    ok: Boolean(payload?.ok ?? true),
+    action: typeof payload?.action === "string" ? payload.action : req.action,
+    ...(typeof payload?.message === "string" && payload.message.trim()
+      ? { message: payload.message.trim() }
+      : {}),
+    ...(Array.isArray(payload?.cancelled_ids)
+      ? { cancelled_ids: normalizeStringList(payload.cancelled_ids) }
+      : {}),
+    ...(typeof payload?.gpu_released === "boolean"
+      ? { gpu_released: payload.gpu_released }
+      : {}),
+    ...(typeof payload?.kicked_count === "number"
+      ? { kicked_count: normalizeNonNegativeInt(payload.kicked_count) }
+      : {}),
+    detail,
+  };
 }

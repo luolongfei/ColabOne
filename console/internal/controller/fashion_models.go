@@ -30,11 +30,14 @@ import (
 
 const (
 	colabOneFashionModelsDirName       = "fashion-models"
+	colabOneShareFashionModelsDirName  = "share-fashion-models"
 	colabOneFashionModelsIndexName     = "index.json"
 	colabOneFashionModelsDriveFolder   = "fashion-models"
 	colabOneFashionModelGenCapability  = "comfyui_fashion_model_gen"
+	colabOneFashionModelTaskCapability = "comfyui_fashion_model_gen_task_id"
 	colabOneFashionModelGenUpgradeHint = "当前远端服务版本暂不支持开源 AI 模特生成引擎（Qwen-Image-2.1 / FLUX.2），请先点击顶部「立即热更新」升级远端服务后再试"
 	colabOneFashionModelsMaxCount      = 120
+	colabOneShareFashionModelsMaxCount = 30
 	colabOneFashionModelMaxImageBytes  = 24 * 1024 * 1024
 )
 
@@ -80,52 +83,72 @@ type colabOneFashionModelsIndex struct {
 }
 
 func (c *ColabOneController) fashionModelsDir() string {
+	return c.fashionModelsDirForScope("")
+}
+
+func (c *ColabOneController) fashionModelsDirForScope(shareID string) string {
 	if strings.TrimSpace(c.directory) == "" {
 		return ""
 	}
-	return filepath.Join(c.directory, colabOneFashionModelsDirName)
+	if shareID == "" {
+		return filepath.Join(c.directory, colabOneFashionModelsDirName)
+	}
+	if !reColabOneShareScopeID.MatchString(shareID) {
+		return ""
+	}
+	return filepath.Join(c.directory, colabOneShareFashionModelsDirName, shareID)
 }
 
 func (c *ColabOneController) fashionModelsIndexPath() string {
-	dir := c.fashionModelsDir()
+	return c.fashionModelsIndexPathForScope("")
+}
+
+func (c *ColabOneController) fashionModelsIndexPathForScope(shareID string) string {
+	dir := c.fashionModelsDirForScope(shareID)
 	if dir == "" {
 		return ""
 	}
 	return filepath.Join(dir, colabOneFashionModelsIndexName)
 }
 
-func (c *ColabOneController) loadFashionModels() {
-	path := c.fashionModelsIndexPath()
-	c.fashionModelsMu.Lock()
-	defer c.fashionModelsMu.Unlock()
-	c.fashionModelsIndex = &colabOneFashionModelsIndex{
+func (c *ColabOneController) fashionModelsMaxCountForScope(shareID string) int {
+	if shareID != "" {
+		return colabOneShareFashionModelsMaxCount
+	}
+	return colabOneFashionModelsMaxCount
+}
+
+func (c *ColabOneController) loadFashionModelsIndexFromDisk(shareID string) *colabOneFashionModelsIndex {
+	idx := &colabOneFashionModelsIndex{
 		Version: 1,
 		Models:  make(map[string]*ColabOneFashionModelRecord),
 	}
+	path := c.fashionModelsIndexPathForScope(shareID)
 	if path == "" {
-		return
+		return idx
 	}
 	raw, _, err := readRegularFileBounded(path, 16*1024*1024)
 	if err != nil || len(raw) == 0 {
-		return
+		return idx
 	}
 	var parsed colabOneFashionModelsIndex
 	if json.Unmarshal(raw, &parsed) != nil || parsed.Models == nil {
-		return
+		return idx
 	}
-	c.fashionModelsIndex.Deleted = make(map[string]float64)
+	idx.Deleted = make(map[string]float64)
 	for id, deletedAt := range parsed.Deleted {
 		if reFashionModelID.MatchString(id) && deletedAt > 0 {
-			c.fashionModelsIndex.Deleted[id] = deletedAt
+			idx.Deleted[id] = deletedAt
 		}
 	}
-	dir := c.fashionModelsDir()
+	dir := c.fashionModelsDirForScope(shareID)
+	maxCount := c.fashionModelsMaxCountForScope(shareID)
 	for id, rec := range parsed.Models {
 		cleanID := strings.ToLower(strings.TrimSpace(id))
-		if c.fashionModelsIndex.Deleted[cleanID] > 0 || !reFashionModelID.MatchString(cleanID) || rec == nil || len(rec.Views) > 6 || len(c.fashionModelsIndex.Models) >= colabOneFashionModelsMaxCount {
+		if idx.Deleted[cleanID] > 0 || !reFashionModelID.MatchString(cleanID) || rec == nil || len(rec.Views) > 6 || len(idx.Models) >= maxCount {
 			continue
 		}
-		if _, err := c.safeFashionModelDir(cleanID); err != nil || validateFashionModelMetadata(rec) != nil {
+		if _, err := c.safeFashionModelDirForScope(shareID, cleanID); err != nil || validateFashionModelMetadata(rec) != nil {
 			continue
 		}
 		validViews := make([]ColabOneFashionModelView, 0, len(rec.Views))
@@ -147,16 +170,83 @@ func (c *ColabOneController) loadFashionModels() {
 		}
 		rec.ID = cleanID
 		rec.Views = validViews
-		c.fashionModelsIndex.Models[cleanID] = rec
+		idx.Models[cleanID] = rec
 	}
+	return idx
+}
+
+func (c *ColabOneController) loadFashionModels() {
+	c.fashionModelsMu.Lock()
+	defer c.fashionModelsMu.Unlock()
+	c.fashionModelsIndex = c.loadFashionModelsIndexFromDisk("")
+}
+
+func (c *ColabOneController) ensureFashionModelsIndexForScopeLocked(shareID string) *colabOneFashionModelsIndex {
+	if shareID == "" {
+		if c.fashionModelsIndex == nil {
+			c.fashionModelsIndex = &colabOneFashionModelsIndex{
+				Version: 1,
+				Models:  make(map[string]*ColabOneFashionModelRecord),
+			}
+		}
+		return c.fashionModelsIndex
+	}
+	if c.shareFashionModels == nil {
+		c.shareFashionModels = make(map[string]*colabOneFashionModelsIndex)
+	}
+	if idx := c.shareFashionModels[shareID]; idx != nil {
+		return idx
+	}
+	idx := c.loadFashionModelsIndexFromDisk(shareID)
+	c.shareFashionModels[shareID] = idx
+	return idx
 }
 
 func (c *ColabOneController) persistFashionModelsLocked() error {
-	path := c.fashionModelsIndexPath()
-	if path == "" || c.fashionModelsIndex == nil {
+	return c.persistFashionModelsForScopeLocked("")
+}
+
+func (c *ColabOneController) persistFashionModelsForScopeLocked(shareID string) error {
+	path := c.fashionModelsIndexPathForScope(shareID)
+	idx := c.ensureFashionModelsIndexForScopeLocked(shareID)
+	if path == "" || idx == nil {
 		return nil
 	}
-	return AtomicJSON(path, c.fashionModelsIndex)
+	return AtomicJSON(path, idx)
+}
+
+func (c *ColabOneController) cleanupShareFashionModels(shareID string) error {
+	if !reColabOneShareScopeID.MatchString(shareID) {
+		return errors.New("分享编号无效")
+	}
+	dir := c.fashionModelsDirForScope(shareID)
+	c.fashionModelsMu.Lock()
+	defer c.fashionModelsMu.Unlock()
+	if dir == "" || !isSafeCacheDir(c.directory) || !isSafeCacheDir(filepath.Join(c.directory, colabOneShareFashionModelsDirName)) || !isSafeCacheDir(dir) {
+		return errors.New("分享模特目录状态异常，无法安全清理")
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("清理分享模特文件失败：%w", err)
+	}
+	// Preserve the in-memory index on any failure so the deleted share remains
+	// retryable until its isolated files have actually been removed.
+	if c.shareFashionModels != nil {
+		delete(c.shareFashionModels, shareID)
+	}
+	return nil
+}
+
+func (c *ColabOneController) countFashionModelsForScope(shareID string) int {
+	if shareID != "" && !reColabOneShareScopeID.MatchString(shareID) {
+		return 0
+	}
+	c.fashionModelsMu.Lock()
+	defer c.fashionModelsMu.Unlock()
+	idx := c.ensureFashionModelsIndexForScopeLocked(shareID)
+	if idx == nil {
+		return 0
+	}
+	return len(idx.Models)
 }
 
 func cloneFashionModelRecord(src *ColabOneFashionModelRecord) *ColabOneFashionModelRecord {
@@ -262,9 +352,20 @@ func validFashionViewFilename(name string) bool {
 // Only real directories may contain library assets. Check each app-controlled
 // ancestor as well as the model directory so a symlink cannot escape the library.
 func (c *ColabOneController) safeFashionModelDir(id string) (string, error) {
-	dir := c.fashionModelsDir()
-	if dir == "" || !reFashionModelID.MatchString(id) ||
-		!isSafeCacheDir(c.directory) || !isSafeCacheDir(dir) {
+	return c.safeFashionModelDirForScope("", id)
+}
+
+func (c *ColabOneController) safeFashionModelDirForScope(shareID, id string) (string, error) {
+	dir := c.fashionModelsDirForScope(shareID)
+	if dir == "" || !reFashionModelID.MatchString(id) || !isSafeCacheDir(c.directory) {
+		return "", errors.New("本地模特目录状态异常")
+	}
+	if shareID != "" {
+		if !isSafeCacheDir(filepath.Join(c.directory, colabOneShareFashionModelsDirName)) {
+			return "", errors.New("本地模特目录状态异常")
+		}
+	}
+	if !isSafeCacheDir(dir) {
 		return "", errors.New("本地模特目录状态异常")
 	}
 	modelDir := filepath.Join(dir, id)
@@ -307,8 +408,12 @@ func normalizeFashionRole(raw string) string {
 }
 
 func (c *ColabOneController) readFashionModelViewBytes(modelID, roleOrFilename string) ([]byte, *ColabOneFashionModelView, error) {
+	return c.readFashionModelViewBytesForScope("", modelID, roleOrFilename)
+}
+
+func (c *ColabOneController) readFashionModelViewBytesForScope(shareID, modelID, roleOrFilename string) ([]byte, *ColabOneFashionModelView, error) {
 	cleanID := strings.ToLower(strings.TrimSpace(modelID))
-	modelDir, err := c.safeFashionModelDir(cleanID)
+	modelDir, err := c.safeFashionModelDirForScope(shareID, cleanID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -316,9 +421,10 @@ func (c *ColabOneController) readFashionModelViewBytes(modelID, roleOrFilename s
 	// deletions cannot remove the selected immutable asset before it is read.
 	c.fashionModelsMu.Lock()
 	defer c.fashionModelsMu.Unlock()
+	idx := c.ensureFashionModelsIndexForScopeLocked(shareID)
 	var rec *ColabOneFashionModelRecord
-	if c.fashionModelsIndex != nil {
-		rec = c.fashionModelsIndex.Models[cleanID]
+	if idx != nil {
+		rec = idx.Models[cleanID]
 	}
 	if rec == nil || len(rec.Views) == 0 {
 		return nil, nil, errors.New("未找到该模特记录")
@@ -348,6 +454,10 @@ func (c *ColabOneController) readFashionModelViewBytes(modelID, roleOrFilename s
 }
 
 func (c *ColabOneController) resolveFashionImagePayload(item map[string]any) ([]byte, string, string, error) {
+	return c.resolveFashionImagePayloadForScope("", item)
+}
+
+func (c *ColabOneController) resolveFashionImagePayloadForScope(shareID string, item map[string]any) ([]byte, string, string, error) {
 	if item == nil {
 		return nil, "", "", errors.New("图像参数为空")
 	}
@@ -378,7 +488,7 @@ func (c *ColabOneController) resolveFashionImagePayload(item map[string]any) ([]
 		if role == "" {
 			role = asTrimmedString(item["filename"])
 		}
-		data, view, err := c.readFashionModelViewBytes(mid, role)
+		data, view, err := c.readFashionModelViewBytesForScope(shareID, mid, role)
 		if err != nil {
 			return nil, "", "", err
 		}
@@ -391,11 +501,16 @@ func (c *ColabOneController) resolveFashionImagePayload(item map[string]any) ([]
 // AI Model Library CRUD + Google Drive Backup/Sync
 // ---------------------------------------------------------------------------
 
-func (c *ColabOneController) handleFashionModelsList() (any, error) {
+func (c *ColabOneController) handleFashionModelsList(payload map[string]any) (any, error) {
+	shareID, err := parseColabOneShareScopeID(payload)
+	if err != nil {
+		return nil, err
+	}
 	c.fashionModelsMu.Lock()
+	idx := c.ensureFashionModelsIndexForScopeLocked(shareID)
 	models := make([]*ColabOneFashionModelRecord, 0)
-	if c.fashionModelsIndex != nil {
-		for _, rec := range c.fashionModelsIndex.Models {
+	if idx != nil {
+		for _, rec := range idx.Models {
 			models = append(models, cloneFashionModelRecord(rec))
 		}
 	}
@@ -412,12 +527,17 @@ func (c *ColabOneController) handleFashionModelsList() (any, error) {
 	for _, rec := range models {
 		outModels = append(outModels, rec.toMap())
 	}
-	canDrive, _ := c.driveDirectReadReady()
+	canDrive := false
+	driveFolder := ""
+	if shareID == "" {
+		canDrive, _ = c.driveDirectReadReady()
+		driveFolder = colabOneDriveFolderName + "/" + colabOneFashionModelsDriveFolder
+	}
 	return map[string]any{
 		"ok":             true,
 		"models":         outModels,
 		"can_drive_sync": canDrive,
-		"drive_folder":   colabOneDriveFolderName + "/" + colabOneFashionModelsDriveFolder,
+		"drive_folder":   driveFolder,
 	}, nil
 }
 
@@ -443,31 +563,33 @@ func (c *ColabOneController) lockFashionModelsMutation(ctx context.Context) (fun
 // replaceFashionModelLocked rolls back the in-memory index if its durable commit
 // fails. Callers hold fashionModelsMu and serialize mutations with fashionModelsOpSem.
 func (c *ColabOneController) replaceFashionModelLocked(id string, rec *ColabOneFashionModelRecord) error {
-	if c.fashionModelsIndex == nil {
-		c.fashionModelsIndex = &colabOneFashionModelsIndex{Version: 1, Models: make(map[string]*ColabOneFashionModelRecord)}
+	return c.replaceFashionModelForScopeLocked("", id, rec)
+}
+
+func (c *ColabOneController) replaceFashionModelForScopeLocked(shareID, id string, rec *ColabOneFashionModelRecord) error {
+	idx := c.ensureFashionModelsIndexForScopeLocked(shareID)
+	previous := idx.Models[id]
+	if idx.Deleted == nil {
+		idx.Deleted = make(map[string]float64)
 	}
-	previous := c.fashionModelsIndex.Models[id]
-	if c.fashionModelsIndex.Deleted == nil {
-		c.fashionModelsIndex.Deleted = make(map[string]float64)
-	}
-	previousDeleted, wasDeleted := c.fashionModelsIndex.Deleted[id]
+	previousDeleted, wasDeleted := idx.Deleted[id]
 	if rec == nil {
-		delete(c.fashionModelsIndex.Models, id)
-		c.fashionModelsIndex.Deleted[id] = nowUnixFloat()
+		delete(idx.Models, id)
+		idx.Deleted[id] = nowUnixFloat()
 	} else {
-		c.fashionModelsIndex.Models[id] = rec
-		delete(c.fashionModelsIndex.Deleted, id)
+		idx.Models[id] = rec
+		delete(idx.Deleted, id)
 	}
-	if err := c.persistFashionModelsLocked(); err != nil {
+	if err := c.persistFashionModelsForScopeLocked(shareID); err != nil {
 		if wasDeleted {
-			c.fashionModelsIndex.Deleted[id] = previousDeleted
+			idx.Deleted[id] = previousDeleted
 		} else {
-			delete(c.fashionModelsIndex.Deleted, id)
+			delete(idx.Deleted, id)
 		}
 		if previous == nil {
-			delete(c.fashionModelsIndex.Models, id)
+			delete(idx.Models, id)
 		} else {
-			c.fashionModelsIndex.Models[id] = previous
+			idx.Models[id] = previous
 		}
 		return err
 	}
@@ -496,26 +618,32 @@ func validateFashionModelMetadata(rec *ColabOneFashionModelRecord) error {
 // last. Old assets remain intact until the index is durable; failed saves only
 // remove newly created files, preserving the previous usable model.
 func (c *ColabOneController) commitFashionModel(ctx context.Context, rec *ColabOneFashionModelRecord, images map[string][]byte) error {
+	return c.commitFashionModelForScope(ctx, "", rec, images)
+}
+
+func (c *ColabOneController) commitFashionModelForScope(ctx context.Context, shareID string, rec *ColabOneFashionModelRecord, images map[string][]byte) error {
 	if err := validateFashionModelMetadata(rec); err != nil {
 		return err
 	}
 	c.fashionModelsMu.Lock()
 	defer c.fashionModelsMu.Unlock()
-	modelDir, err := c.safeFashionModelDir(rec.ID)
+	modelDir, err := c.safeFashionModelDirForScope(shareID, rec.ID)
 	if err != nil {
 		return err
 	}
+	idx := c.ensureFashionModelsIndexForScopeLocked(shareID)
+	maxCount := c.fashionModelsMaxCountForScope(shareID)
 	var previous *ColabOneFashionModelRecord
-	if c.fashionModelsIndex != nil {
-		previous = c.fashionModelsIndex.Models[rec.ID]
-		if previous == nil && len(c.fashionModelsIndex.Models) >= colabOneFashionModelsMaxCount {
-			return fmt.Errorf("本地模特库最多保存 %d 位模特，请先清理不常用的旧模特", colabOneFashionModelsMaxCount)
+	if idx != nil {
+		previous = idx.Models[rec.ID]
+		if previous == nil && len(idx.Models) >= maxCount {
+			return fmt.Errorf("本地模特库最多保存 %d 位模特，请先清理不常用的旧模特", maxCount)
 		}
 	}
 	if err := os.MkdirAll(modelDir, 0o700); err != nil {
 		return err
 	}
-	if _, err := c.safeFashionModelDir(rec.ID); err != nil {
+	if _, err := c.safeFashionModelDirForScope(shareID, rec.ID); err != nil {
 		return err
 	}
 	created := []string{}
@@ -578,7 +706,7 @@ func (c *ColabOneController) commitFashionModel(ctx context.Context, rec *ColabO
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := c.replaceFashionModelLocked(rec.ID, rec); err != nil {
+	if err := c.replaceFashionModelForScopeLocked(shareID, rec.ID, rec); err != nil {
 		return err
 	}
 	committed = true
@@ -593,6 +721,10 @@ func (c *ColabOneController) commitFashionModel(ctx context.Context, rec *ColabO
 }
 
 func (c *ColabOneController) handleFashionModelsSave(ctx context.Context, payload map[string]any) (any, error) {
+	shareID, err := parseColabOneShareScopeID(payload)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := c.withRootContext(ctx)
 	defer cancel()
 	unlock, lockErr := c.lockFashionModelsMutation(ctx)
@@ -611,7 +743,7 @@ func (c *ColabOneController) handleFashionModelsSave(ctx context.Context, payloa
 	if modelID == "" {
 		modelID = "m_" + newRandomHex32ID()[:12]
 	}
-	if _, err := c.safeFashionModelDir(modelID); err != nil {
+	if _, err := c.safeFashionModelDirForScope(shareID, modelID); err != nil {
 		return nil, err
 	}
 	rawViews := asAnySlice(payload["views"])
@@ -627,7 +759,7 @@ func (c *ColabOneController) handleFashionModelsSave(ctx context.Context, payloa
 			return nil, fmt.Errorf("第 %d 张模特图无效", i+1)
 		}
 		role := normalizeFashionRole(asString(vm["role"]))
-		data, _, mimeType, err := c.resolveFashionImagePayload(vm)
+		data, _, mimeType, err := c.resolveFashionImagePayloadForScope(shareID, vm)
 		if err != nil {
 			return nil, fmt.Errorf("第 %d 张模特图无效：%w", i+1, err)
 		}
@@ -648,22 +780,33 @@ func (c *ColabOneController) handleFashionModelsSave(ctx context.Context, payloa
 		Notes: asTrimmedString(payload["notes"]), Views: views, CreatedAt: now, UpdatedAt: now,
 	}
 	c.fashionModelsMu.Lock()
-	if c.fashionModelsIndex != nil {
-		if previous := c.fashionModelsIndex.Models[modelID]; previous != nil {
+	idx := c.ensureFashionModelsIndexForScopeLocked(shareID)
+	if idx != nil {
+		if previous := idx.Models[modelID]; previous != nil {
 			rec.CreatedAt = previous.CreatedAt
-			rec.DriveFolderID = previous.DriveFolderID
-			rec.DriveAccountKey = previous.DriveAccountKey
+			if shareID == "" {
+				rec.DriveFolderID = previous.DriveFolderID
+				rec.DriveAccountKey = previous.DriveAccountKey
+			}
 		}
 	}
 	c.fashionModelsMu.Unlock()
-	if err := c.commitFashionModel(ctx, rec, images); err != nil {
+	if err := c.commitFashionModelForScope(ctx, shareID, rec, images); err != nil {
 		return nil, err
 	}
-	c.log(fmt.Sprintf("已将 AI 模特「%s」（%d 个视角）保存至本地模特库", rec.Name, len(rec.Views)), "AI 模特库", "info")
+	if shareID != "" {
+		c.log(fmt.Sprintf("已为工作流分享 %s 保存独立 AI 模特「%s」（%d 个视角）", shareID, rec.Name, len(rec.Views)), "AI 模特库", "info")
+	} else {
+		c.log(fmt.Sprintf("已将 AI 模特「%s」（%d 个视角）保存至本地模特库", rec.Name, len(rec.Views)), "AI 模特库", "info")
+	}
 	return map[string]any{"ok": true, "model": rec.toMap()}, nil
 }
 
 func (c *ColabOneController) handleFashionModelsDelete(ctx context.Context, payload map[string]any) (any, error) {
+	shareID, err := parseColabOneShareScopeID(payload)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := c.withRootContext(ctx)
 	defer cancel()
 	unlock, lockErr := c.lockFashionModelsMutation(ctx)
@@ -672,18 +815,19 @@ func (c *ColabOneController) handleFashionModelsDelete(ctx context.Context, payl
 	}
 	defer unlock()
 	modelID := strings.ToLower(strings.TrimSpace(asString(payload["id"])))
-	modelDir, err := c.safeFashionModelDir(modelID)
+	modelDir, err := c.safeFashionModelDirForScope(shareID, modelID)
 	if err != nil {
 		return nil, err
 	}
 	c.fashionModelsMu.Lock()
 	var previous *ColabOneFashionModelRecord
-	if c.fashionModelsIndex != nil {
-		previous = cloneFashionModelRecord(c.fashionModelsIndex.Models[modelID])
+	idx := c.ensureFashionModelsIndexForScopeLocked(shareID)
+	if idx != nil {
+		previous = cloneFashionModelRecord(idx.Models[modelID])
 	}
 	c.fashionModelsMu.Unlock()
 	driveTrashed := false
-	if asBool(payload["delete_drive"]) && previous != nil && sanitizeDriveFileID(previous.DriveFolderID) != "" {
+	if shareID == "" && asBool(payload["delete_drive"]) && previous != nil && sanitizeDriveFileID(previous.DriveFolderID) != "" {
 		if previous.DriveAccountKey != c.currentDriveAccountKey() {
 			return nil, errors.New("请切换到同步该模特时使用的 Google 账户后再删除云端副本")
 		}
@@ -701,7 +845,7 @@ func (c *ColabOneController) handleFashionModelsDelete(ctx context.Context, payl
 	}
 	c.fashionModelsMu.Lock()
 	if previous != nil {
-		err = c.replaceFashionModelLocked(modelID, nil)
+		err = c.replaceFashionModelForScopeLocked(shareID, modelID, nil)
 		if err == nil {
 			err = os.RemoveAll(modelDir)
 		}
@@ -717,12 +861,16 @@ func (c *ColabOneController) handleFashionModelsDelete(ctx context.Context, payl
 }
 
 func (c *ColabOneController) handleFashionModelsAsset(payload map[string]any) (any, error) {
+	shareID, err := parseColabOneShareScopeID(payload)
+	if err != nil {
+		return nil, err
+	}
 	modelID := strings.ToLower(strings.TrimSpace(asString(payload["id"])))
 	role := asTrimmedString(payload["role"])
 	if role == "" {
 		role = asTrimmedString(payload["filename"])
 	}
-	data, view, err := c.readFashionModelViewBytes(modelID, role)
+	data, view, err := c.readFashionModelViewBytesForScope(shareID, modelID, role)
 	if err != nil {
 		return nil, err
 	}
@@ -1000,7 +1148,7 @@ func (c *ColabOneController) handleFashionModelsDriveSync(ctx context.Context) (
 		downloaded++
 	}
 	c.log(fmt.Sprintf("AI 模特库已完成 Google 云盘同步：上传 %d 位，恢复 %d 位", uploaded, downloaded), "AI 模特库", "info")
-	listRes, err := c.handleFashionModelsList()
+	listRes, err := c.handleFashionModelsList(nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1290,6 +1438,15 @@ func buildFashionExpandedHeroModelPrompt(expandedPrompt, style string, audience 
 }
 
 func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context, payload map[string]any) (any, error) {
+	shareID, err := parseColabOneShareScopeID(payload)
+	if err != nil {
+		return nil, err
+	}
+	shareTaskID, err := colabOneFashionShareTaskID(shareID, payload)
+	if err != nil {
+		return nil, err
+	}
+	allowLoopback := !asBool(payload["_forbid_loopback"])
 	engine := strings.ToLower(strings.TrimSpace(asString(payload["engine"])))
 	if engine == "" {
 		engine = "colab_qwen21"
@@ -1326,18 +1483,27 @@ func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context,
 		if engine == "api_openai" {
 			pid = aiprovider.ColabOneProviderOpenAI
 		}
-		prof := c.vaultAIProviderProfile(pid)
+		prof := c.vaultAIProviderProfileForScope(shareID, pid)
+		if !allowLoopback {
+			if _, urlErr := aiprovider.ValidateColabOneProviderBaseURLWithOptions(prof.BaseURL, false); urlErr != nil {
+				return nil, urlErr
+			}
+		}
 		modelName := strings.TrimSpace(prof.ImageModel)
 		if modelName == "" {
 			modelName = aiprovider.DefaultColabOneAIProviderProfile(pid).ImageModel
 		}
 		providerLabel := fashionTryonProviderLabel(pid)
-		task, taskCtx := c.startLocalTask(
+		task, taskCtx, err := c.startLocalTaskWithID(
+			shareTaskID,
 			colabOneFashionModelGenCapability,
 			engine,
 			"AI 模特生成 · "+providerLabel,
 			fmt.Sprintf("正面定妆照 ×%d · %s · %dx%d", count, modelName, w, h),
 		)
+		if err != nil {
+			return nil, err
+		}
 		callCtx, cancelCall := colabOneMergeCancelContext(ctx, taskCtx)
 		defer cancelCall()
 		finished := false
@@ -1385,11 +1551,16 @@ func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context,
 			})
 		}
 		doneMsg := fmt.Sprintf("已通过 %s 生成 %d 张高清正面定妆照", modelName, len(candidates))
-		c.finishLocalTask(task.ID, "completed", doneMsg, "")
+		if !c.finishLocalTaskWithContext(callCtx, task.ID, "completed", doneMsg, "") {
+			c.finishLocalTask(task.ID, "cancelled", "正面定妆照生成已取消", "")
+			finished = true
+			return nil, errors.New("正面定妆照生成已取消")
+		}
 		finished = true
 		c.log(fmt.Sprintf("官方 API 已生成 %d 张 AI 模特候选定妆照", len(candidates)), "AI 模特工坊", "info")
 		return map[string]any{
 			"ok":              true,
+			"task_id":         task.ID,
 			"engine":          engine,
 			"model":           modelName,
 			"prompt_expanded": fullPrompt,
@@ -1403,6 +1574,10 @@ func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context,
 		return nil, fmt.Errorf("不支持的模特生成引擎：%s", engine)
 	}
 	if err := c.ensureColabModelGenReady(); err != nil {
+		return nil, err
+	}
+	taskID, endpoint, err := c.shareFashionModelTaskTarget(shareID, payload)
+	if err != nil {
 		return nil, err
 	}
 	steps := 32
@@ -1424,8 +1599,11 @@ func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context,
 	if err := c.hydrateVaultHFToken(reqBody); err != nil {
 		return nil, err
 	}
+	if taskID != "" {
+		reqBody["task_id"] = taskID
+	}
 	c.log(fmt.Sprintf("正在通过 Colab 开源引擎（%s · %dx%d · %d步）生成 %d 张 AI 模特定妆候选图", engine, w, h, steps, count), "AI 模特工坊", "info")
-	res, err := c.remoteLong(ctx, "POST", "comfyui/fashion/model-generate", reqBody, 30*time.Minute)
+	res, err := c.remote(ctx, "POST", "comfyui/fashion/model-generate", reqBody, endpoint, 30*time.Minute)
 	if err != nil {
 		if isMissingRemoteRoute404(err) {
 			return nil, errors.New(colabOneFashionModelGenUpgradeHint)
@@ -1436,11 +1614,20 @@ func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context,
 }
 
 func (c *ColabOneController) handleFashionModelGenerateViews(ctx context.Context, payload map[string]any) (any, error) {
+	shareID, err := parseColabOneShareScopeID(payload)
+	if err != nil {
+		return nil, err
+	}
+	shareTaskID, err := colabOneFashionShareTaskID(shareID, payload)
+	if err != nil {
+		return nil, err
+	}
+	allowLoopback := !asBool(payload["_forbid_loopback"])
 	engine := strings.ToLower(strings.TrimSpace(asString(payload["engine"])))
 	if engine == "" {
 		engine = "colab_qwen21"
 	}
-	heroBytes, heroFilename, heroMIME, err := c.resolveFashionImagePayload(map[string]any{
+	heroBytes, heroFilename, heroMIME, err := c.resolveFashionImagePayloadForScope(shareID, map[string]any{
 		"data_url": payload["hero_data_url"],
 		"data":     payload["hero_data"],
 		"model_id": payload["hero_model_id"],
@@ -1499,18 +1686,27 @@ func (c *ColabOneController) handleFashionModelGenerateViews(ctx context.Context
 		if engine == "api_openai" {
 			pid = aiprovider.ColabOneProviderOpenAI
 		}
-		prof := c.vaultAIProviderProfile(pid)
+		prof := c.vaultAIProviderProfileForScope(shareID, pid)
+		if !allowLoopback {
+			if _, urlErr := aiprovider.ValidateColabOneProviderBaseURLWithOptions(prof.BaseURL, false); urlErr != nil {
+				return nil, urlErr
+			}
+		}
 		modelName := strings.TrimSpace(prof.ImageModel)
 		if modelName == "" {
 			modelName = aiprovider.DefaultColabOneAIProviderProfile(pid).ImageModel
 		}
 		providerLabel := fashionTryonProviderLabel(pid)
-		task, taskCtx := c.startLocalTask(
+		task, taskCtx, err := c.startLocalTaskWithID(
+			shareTaskID,
 			colabOneFashionModelGenCapability,
 			engine,
 			"AI 模特多视角生成 · "+providerLabel,
 			fmt.Sprintf("多视角 ×%d · %s · %dx%d", len(roles), modelName, w, h),
 		)
+		if err != nil {
+			return nil, err
+		}
 		callCtx, cancelCall := colabOneMergeCancelContext(ctx, taskCtx)
 		defer cancelCall()
 		finished := false
@@ -1591,14 +1787,19 @@ func (c *ColabOneController) handleFashionModelGenerateViews(ctx context.Context
 				"info",
 			)
 		}
-		c.finishLocalTask(task.ID, "completed", fmt.Sprintf("已完成 %d 个多视角定妆照生成", len(results)), "")
+		if !c.finishLocalTaskWithContext(callCtx, task.ID, "completed", fmt.Sprintf("已完成 %d 个多视角定妆照生成", len(results)), "") {
+			c.finishLocalTask(task.ID, "cancelled", "多视角生成已取消", "")
+			finished = true
+			return nil, errors.New("多视角生成已取消")
+		}
 		finished = true
 		c.log(fmt.Sprintf("已完成 %d 个多视角定妆照生成", len(results)), "AI 模特工坊", "info")
 		return map[string]any{
-			"ok":     true,
-			"engine": engine,
-			"model":  modelName,
-			"views":  results,
+			"ok":      true,
+			"task_id": task.ID,
+			"engine":  engine,
+			"model":   modelName,
+			"views":   results,
 		}, nil
 	}
 
@@ -1607,6 +1808,10 @@ func (c *ColabOneController) handleFashionModelGenerateViews(ctx context.Context
 		return nil, fmt.Errorf("不支持的模特生成引擎：%s", engine)
 	}
 	if err := c.ensureColabModelGenReady(); err != nil {
+		return nil, err
+	}
+	taskID, endpoint, err := c.shareFashionModelTaskTarget(shareID, payload)
+	if err != nil {
 		return nil, err
 	}
 	steps := 32
@@ -1630,8 +1835,11 @@ func (c *ColabOneController) handleFashionModelGenerateViews(ctx context.Context
 	if err := c.hydrateVaultHFToken(reqBody); err != nil {
 		return nil, err
 	}
+	if taskID != "" {
+		reqBody["task_id"] = taskID
+	}
 	c.log(fmt.Sprintf("正在通过 Colab 开源引擎（%s · %dx%d · %d步）锚定生成 %d 个多视角定妆照", engine, w, h, steps, len(roles)), "AI 模特工坊", "info")
-	res, err := c.remoteLong(ctx, "POST", "comfyui/fashion/model-generate", reqBody, 30*time.Minute)
+	res, err := c.remote(ctx, "POST", "comfyui/fashion/model-generate", reqBody, endpoint, 30*time.Minute)
 	if err != nil {
 		if isMissingRemoteRoute404(err) {
 			return nil, errors.New(colabOneFashionModelGenUpgradeHint)
@@ -1639,6 +1847,41 @@ func (c *ColabOneController) handleFashionModelGenerateViews(ctx context.Context
 		return nil, err
 	}
 	return res, nil
+}
+
+func colabOneFashionShareTaskID(shareID string, payload map[string]any) (string, error) {
+	if shareID == "" {
+		return "", nil
+	}
+	taskID := asString(payload["_share_task_id"])
+	decoded, err := hex.DecodeString(taskID)
+	if err != nil || len(decoded) != 16 || hex.EncodeToString(decoded) != taskID {
+		return "", errors.New("分享模特生成任务编号无效")
+	}
+	return taskID, nil
+}
+
+// Bind guest generation to the pre-registered task and runtime. Requiring an
+// explicit capability prevents older runtimes from silently ignoring task_id.
+func (c *ColabOneController) shareFashionModelTaskTarget(shareID string, payload map[string]any) (string, string, error) {
+	taskID, err := colabOneFashionShareTaskID(shareID, payload)
+	if err != nil || shareID == "" {
+		return "", "", err
+	}
+	endpoint := asTrimmedString(payload["_share_runtime_id"])
+	c.mu.Lock()
+	rt := asMap(c.data["runtime"])
+	ready := asString(rt["state"]) == "ready"
+	currentEP := asTrimmedString(rt["id"])
+	supported := runtimeSupportsCapability(rt, colabOneFashionModelTaskCapability)
+	c.mu.Unlock()
+	if endpoint == "" || !ready || endpoint != currentEP {
+		return "", "", errors.New("分享使用的算力实例已切换或暂未就绪，请刷新后重试")
+	}
+	if !supported {
+		return "", "", errors.New("当前远端服务暂不支持分享模特任务管理，请联系分享者升级算力服务后再试")
+	}
+	return taskID, endpoint, nil
 }
 
 func (c *ColabOneController) ensureColabModelGenReady() error {

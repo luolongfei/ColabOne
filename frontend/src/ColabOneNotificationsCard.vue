@@ -1433,6 +1433,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
           </ColabOneTooltip>
           <APopconfirm
             v-if="props.settings.telegram.configured"
+            placement="topRight"
             :title="
               t('notifications.clearConfirmTitle', {
                 channel: channelDisplayName('telegram'),
@@ -1731,6 +1732,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
           </ColabOneTooltip>
           <APopconfirm
             v-if="props.settings.bark.configured"
+            placement="topRight"
             :title="
               t('notifications.clearConfirmTitle', {
                 channel: channelDisplayName('bark'),
@@ -2126,6 +2128,7 @@ async function testChannel(channel: ColabOneNotificationChannel) {
           </ColabOneTooltip>
           <APopconfirm
             v-if="props.settings.email.configured"
+            placement="topRight"
             :title="
               t('notifications.clearConfirmTitle', {
                 channel: channelDisplayName('email'),

@@ -3376,6 +3376,20 @@ func (w *ColabOneWebConsole) streamOutputsZipHTTP(
 	headPrecheckStatus int,
 	headPrecheckMsg string,
 ) {
+	w.streamOutputsZipHTTPWithStreamer(rw, r, items, zipBaseName, w.opts.StreamOutputMedia, sanitizeErrors, shouldContinue, headPrecheckStatus, headPrecheckMsg)
+}
+
+func (w *ColabOneWebConsole) streamOutputsZipHTTPWithStreamer(
+	rw http.ResponseWriter,
+	r *http.Request,
+	items []colabOneZipItemSpec,
+	zipBaseName string,
+	streamFn func(ctx context.Context, id string, w io.Writer, sanitizeErrors bool) (ColabOneOutputStreamMeta, error),
+	sanitizeErrors bool,
+	shouldContinue func() bool,
+	headPrecheckStatus int,
+	headPrecheckMsg string,
+) {
 	if len(items) == 0 {
 		writeHeadAwareJSONError(rw, r, http.StatusBadRequest, "请至少选择一项有效作品")
 		return
@@ -3384,7 +3398,7 @@ func (w *ColabOneWebConsole) streamOutputsZipHTTP(
 		writeHeadAwareJSONError(rw, r, http.StatusBadRequest, fmt.Sprintf("单次打包下载作品数量不能超过 %d 项", maxOutputZipItems))
 		return
 	}
-	if w.opts.StreamOutputMedia == nil {
+	if streamFn == nil {
 		if sanitizeErrors {
 			writeHeadAwareJSONError(rw, r, http.StatusServiceUnavailable, "作品暂离线或暂不可访问，请稍后再试")
 		} else {
@@ -3456,7 +3470,7 @@ func (w *ColabOneWebConsole) streamOutputsZipHTTP(
 			state: state,
 			item:  item,
 		}
-		_, err := w.opts.StreamOutputMedia(r.Context(), item.OutputID, entryW, sanitizeErrors)
+		_, err := streamFn(r.Context(), item.OutputID, entryW, sanitizeErrors)
 		limitExceeded := (state.limitWriter != nil && state.limitWriter.exceeded) || errors.Is(err, errOutputZipSizeLimitExceeded)
 		if limitExceeded {
 			w.logActivity("成果物打包下载超出 1 GB 限制，已中止归档", "warn")

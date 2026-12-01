@@ -12,27 +12,39 @@ import {
   Button as AButton,
   Card as ACard,
   ConfigProvider as AConfigProvider,
+  Popconfirm as APopconfirm,
+  Progress as AProgress,
+  Select as ASelect,
+  SelectOption as ASelectOption,
   Tag as ATag,
 } from "ant-design-vue";
 import {
   PhArrowsClockwise,
   PhCheckCircle,
+  PhCpu,
   PhHourglassMedium,
   PhImage,
+  PhKey,
   PhLinkBreak,
   PhMoon,
+  PhPauseCircle,
+  PhPlay,
   PhQueue,
   PhSparkle,
+  PhStop,
   PhSun,
+  PhWarningCircle,
   PhWifiSlash,
 } from "@phosphor-icons/vue";
 import rawAppIcon from "../../console/resources/icon.svg?raw";
+import ColabOneAIProviderModal from "./ColabOneAIProviderModal.vue";
 import ColabOneToastHost from "./ColabOneToastHost.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
 import ComfyPanel from "./ComfyPanel.vue";
 import LanguageSwitcher from "./LanguageSwitcher.vue";
 import {
   COLABONE_SHARE_AUTH_REQUIRED_EVENT,
+  colabOneCommand,
   colabOneSnapshotRaw,
   colabOneWorkflowShareCapabilities,
   colabOneWorkflowShareId,
@@ -394,20 +406,333 @@ const displayTitle = computed(() => {
 });
 
 const gpuReady = computed(() => snapshot.value.runtime.state === "ready");
+const shareMeta = computed(() => snapshot.value.share || null);
+const sharePaused = computed(() =>
+  Boolean(shareMeta.value?.paused ?? capabilities.value?.paused ?? false),
+);
+const shareAllowGpuUse = computed(
+  () => shareMeta.value?.allow_gpu_use ?? capabilities.value?.allow_gpu_use ?? true,
+);
+const shareAllowGpuStart = computed(
+  () =>
+    shareAllowGpuUse.value &&
+    (shareMeta.value?.allow_gpu_start ??
+      capabilities.value?.allow_gpu_start ??
+      false),
+);
+const shareAllowExternalApi = computed(
+  () =>
+    shareMeta.value?.allow_external_api ??
+    capabilities.value?.allow_external_api ??
+    true,
+);
+const shareCuLimit = computed(() => Number(shareMeta.value?.cu_limit || 0));
+const shareCuUsed = computed(() => Number(shareMeta.value?.cu_used || 0));
+const shareCuExhausted = computed(() =>
+  Boolean(shareMeta.value?.cu_exhausted),
+);
+const shareCuPercent = computed(() => {
+  if (shareCuLimit.value <= 0) return 0;
+  return Math.min(100, Math.round((shareCuUsed.value / shareCuLimit.value) * 100));
+});
+const shareCuTone = computed<"normal" | "warn" | "exhausted">(() => {
+  if (shareCuExhausted.value || shareCuPercent.value >= 100) return "exhausted";
+  if (shareCuLimit.value > 0 && shareCuPercent.value >= 80) return "warn";
+  return "normal";
+});
+const shareRatePerHour = computed(() =>
+  Number(shareMeta.value?.rate_per_hour || 0),
+);
+const shareRemainingEstText = computed(() => {
+  if (
+    !gpuReady.value ||
+    shareCuLimit.value <= 0 ||
+    shareCuExhausted.value ||
+    shareRatePerHour.value <= 0
+  ) {
+    return "";
+  }
+  const remCu = Math.max(0, shareCuLimit.value - shareCuUsed.value);
+  const remHours = remCu / shareRatePerHour.value;
+  if (!Number.isFinite(remHours) || remHours <= 0) return "";
+  const totalMin = Math.max(1, Math.round(remHours * 60));
+  const hrs = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  if (hrs > 0 && mins > 0) {
+    return t("workflowShare.guestCuRemainingHm", { h: hrs, m: mins });
+  }
+  if (hrs > 0) {
+    return t("workflowShare.guestCuRemainingH", { h: hrs });
+  }
+  return t("workflowShare.guestCuRemainingM", { m: mins });
+});
+const shareAllowedGpus = computed<string[]>(() => {
+  const list = shareMeta.value?.allowed_gpus;
+  if (Array.isArray(list) && list.length > 0) return list;
+  return ["T4", "L4", "A100", "H100", "G4"];
+});
+const shareGpuSpecLabel = (tier: string): string => {
+  switch (tier.toUpperCase()) {
+    case "T4":
+      return t("device.gpuSpecT4");
+    case "L4":
+      return t("device.gpuSpecL4");
+    case "A100":
+      return t("device.gpuSpecA100");
+    case "H100":
+      return t("device.gpuSpecH100");
+    case "G4":
+      return t("device.gpuSpecG4");
+    default:
+      return tier;
+  }
+};
+const shareGpuOptions = computed(() =>
+  shareAllowedGpus.value.map((tier) => ({
+    value: tier,
+    label: shareGpuSpecLabel(tier),
+  })),
+);
+const shareCanNeverRelease = computed(() =>
+  Boolean(shareMeta.value?.can_never_release && shareCuLimit.value > 0),
+);
+const shareOwnsActiveGpu = computed(() =>
+  Boolean(shareMeta.value?.owns_active_gpu),
+);
+const shareCanStopGpu = computed(() =>
+  Boolean(shareMeta.value?.can_stop_gpu),
+);
+const shareHostLoggedIn = computed(
+  () => shareMeta.value?.host_account_logged_in ?? true,
+);
+const shareRuntimeOp = computed(() => snapshot.value.runtime.operation || null);
+const shareGpuStarting = computed(() =>
+  Boolean(
+    shareMeta.value?.starting_by_this_share || shareRuntimeOp.value?.active,
+  ),
+);
+
+const guestAiProvidersOverride = ref<
+  import("./types").ColabOneAIProvidersState | null
+>(null);
+const guestEffectiveAiProviders = computed(
+  () => guestAiProvidersOverride.value || snapshot.value.ai_providers || null,
+);
+const guestHasAnyApiConfigured = computed(() =>
+  Boolean(
+    guestEffectiveAiProviders.value?.volcengine?.configured ||
+      guestEffectiveAiProviders.value?.openai?.configured,
+  ),
+);
+const guestApiModalOpen = ref(false);
+
+const selectedShareGpu = ref<string>("T4");
+const selectedShareIdlePolicy = ref<string>("30");
+const gpuActionBusy = ref(false);
+const gpuSettingsBusy = ref(false);
+
+function colabOneShareIdleMinutes(value: unknown): number {
+  const minutes = Number(value);
+  return Number.isInteger(minutes) && minutes >= 1 && minutes <= 240
+    ? minutes
+    : 30;
+}
+
+watch(
+  () =>
+    [
+      shareMeta.value?.preferred_gpu,
+      shareMeta.value?.allowed_gpus?.join(","),
+      shareMeta.value?.release_mode,
+      shareMeta.value?.idle_minutes,
+      shareMeta.value?.can_never_release,
+    ] as const,
+  ([pref, , mode, idleMin, canNever]) => {
+    const allowed = shareAllowedGpus.value;
+    if (pref && allowed.includes(pref)) {
+      selectedShareGpu.value = pref;
+    } else if (!allowed.includes(selectedShareGpu.value) && allowed.length) {
+      selectedShareGpu.value = allowed[0];
+    }
+    if (mode === "never" && canNever) {
+      selectedShareIdlePolicy.value = "never";
+    } else {
+      selectedShareIdlePolicy.value = String(colabOneShareIdleMinutes(idleMin));
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  () => JSON.stringify(snapshot.value.ai_providers),
+  () => {
+    guestAiProvidersOverride.value = null;
+  },
+);
+
+const shareIdlePolicyOptions = computed(() => {
+  const opts = [
+    { value: "15", label: t("billing.idleOption15") },
+    { value: "30", label: t("billing.idleOption30Short") },
+    { value: "45", label: t("billing.idleOption45") },
+    { value: "60", label: t("billing.idleOption60") },
+    { value: "120", label: t("billing.idleOption120") },
+    { value: "240", label: t("common.minutes", { value: 240 }) },
+  ];
+  const selected = selectedShareIdlePolicy.value;
+  if (selected !== "never" && !opts.some((opt) => opt.value === selected)) {
+    opts.push({
+      value: selected,
+      label: t("common.minutes", { value: colabOneShareIdleMinutes(selected) }),
+    });
+    opts.sort((a, b) => Number(a.value) - Number(b.value));
+  }
+  if (shareCanNeverRelease.value) {
+    opts.push({ value: "never", label: t("billing.releaseModeNever") });
+  }
+  return opts;
+});
+
+const shareGpuStartDisabledReason = computed(() => {
+  if (sharePaused.value) return t("workflowShare.guestPausedShort");
+  if (!shareAllowGpuUse.value) return t("workflowShare.guestGpuDisabledHint");
+  if (shareCuExhausted.value) return t("workflowShare.guestCuExhaustedShort");
+  if (!shareHostLoggedIn.value) return t("workflowShare.guestHostNotLoggedIn");
+  return "";
+});
+
+const shareGpuStopDisabledReason = computed(() => {
+  if (shareCanStopGpu.value) return "";
+  if (!shareOwnsActiveGpu.value) return t("workflowShare.guestStopHostGpuBlocked");
+  return t("workflowShare.guestStopBusyBlocked");
+});
+
+async function onGuestGpuSelectChange(val: string) {
+  selectedShareGpu.value = val;
+  if (gpuSettingsBusy.value || !shareAllowGpuStart.value || sharePaused.value) {
+    return;
+  }
+  gpuSettingsBusy.value = true;
+  try {
+    await colabOneCommand("share.gpu.settings", { gpu: val });
+    await syncNow();
+  } catch (err) {
+    handleError(err instanceof Error ? err.message : String(err));
+  } finally {
+    gpuSettingsBusy.value = false;
+  }
+}
+
+async function onGuestIdlePolicyChange(val: string) {
+  selectedShareIdlePolicy.value = val;
+  if (gpuSettingsBusy.value || !shareAllowGpuStart.value || sharePaused.value) {
+    return;
+  }
+  gpuSettingsBusy.value = true;
+  try {
+    if (val === "never") {
+      await colabOneCommand("share.gpu.settings", { release_mode: "never" });
+    } else {
+      const mins = colabOneShareIdleMinutes(val);
+      await colabOneCommand("share.gpu.settings", {
+        release_mode: "idle",
+        idle_minutes: mins,
+      });
+    }
+    handleNotify(t("workflowShare.guestGpuSettingsSaved"), "success");
+    await syncNow();
+  } catch (err) {
+    handleError(err instanceof Error ? err.message : String(err));
+  } finally {
+    gpuSettingsBusy.value = false;
+  }
+}
+
+async function handleGuestStartGpu() {
+  if (
+    gpuActionBusy.value ||
+    shareGpuStarting.value ||
+    Boolean(shareGpuStartDisabledReason.value)
+  ) {
+    return;
+  }
+  gpuActionBusy.value = true;
+  try {
+    const idleVal = selectedShareIdlePolicy.value;
+    const res = await colabOneCommand<{ reused?: boolean }>("runtime.start", {
+      gpu: selectedShareGpu.value,
+      ...(idleVal === "never"
+        ? { release_mode: "never" }
+        : {
+            release_mode: "idle",
+            idle_minutes: colabOneShareIdleMinutes(idleVal),
+          }),
+    });
+    handleNotify(
+      res?.reused
+        ? t("workflowShare.guestGpuReusedToast")
+        : t("workflowShare.guestGpuStartToast"),
+      "success",
+    );
+    await syncNow();
+  } catch (err) {
+    handleError(err instanceof Error ? err.message : String(err));
+  } finally {
+    gpuActionBusy.value = false;
+  }
+}
+
+async function handleGuestCancelStartGpu() {
+  if (gpuActionBusy.value || !shareRuntimeOp.value?.cancellable) return;
+  gpuActionBusy.value = true;
+  try {
+    await colabOneCommand("runtime.start.cancel", {});
+    handleNotify(t("workflowShare.guestGpuCancelToast"), "info");
+    await syncNow();
+  } catch (err) {
+    handleError(err instanceof Error ? err.message : String(err));
+  } finally {
+    gpuActionBusy.value = false;
+  }
+}
+
+async function handleGuestStopGpu() {
+  if (gpuActionBusy.value || !shareCanStopGpu.value) return;
+  gpuActionBusy.value = true;
+  try {
+    await colabOneCommand("runtime.release", {});
+    handleNotify(t("workflowShare.guestGpuStoppedToast"), "success");
+    await syncNow();
+  } catch (err) {
+    handleError(err instanceof Error ? err.message : String(err));
+  } finally {
+    gpuActionBusy.value = false;
+  }
+}
+
+function handleGuestAiProvidersUpdated(
+  next: import("./types").ColabOneAIProvidersState,
+) {
+  guestAiProvidersOverride.value = next;
+  void syncNow();
+}
 
 const activeTask = computed(() =>
-  snapshot.value.runtime.state === "stopped"
-    ? undefined
-    : snapshot.value.runtime.tasks?.find((item) => item.state === "running"),
+  snapshot.value.runtime.tasks?.find(
+    (item) =>
+      item.state === "running" &&
+      (snapshot.value.runtime.state !== "stopped" || Boolean(item.local_api)),
+  ),
 );
 
 const hasGuestRunningTask = computed(() =>
   Boolean(
-    gpuReady.value &&
-      (activeTask.value?.kind === "comfyui_run" ||
-        activeTask.value?.kind === "comfyui_start" ||
-        activeTask.value?.kind === "comfyui_tts_preview" ||
-        comfyPanelRef.value?.hasActiveRun),
+    activeTask.value &&
+      (activeTask.value.kind === "comfyui_run" ||
+        activeTask.value.kind === "comfyui_start" ||
+        activeTask.value.kind === "comfyui_tts_preview" ||
+        Boolean(activeTask.value.local_api)) ||
+      comfyPanelRef.value?.hasActiveRun,
   ),
 );
 
@@ -444,6 +769,9 @@ const shareDriveExportReady = computed(() =>
         snapshot.value.runtime?.drive_export_ready ??
         false),
   ),
+);
+const shareLocalApiDriveExportReady = computed(() =>
+  Boolean(snapshot.value.share?.local_api_drive_export_ready),
 );
 
 const groupedOutputs = computed(() =>
@@ -625,6 +953,18 @@ const headerStatus = computed(() => {
     return {
       kind: "reconnecting" as const,
       label: t("workflowShare.guestStatusReconnecting"),
+    };
+  }
+  if (sharePaused.value) {
+    return {
+      kind: "busy" as const,
+      label: t("workflowShare.statusPaused"),
+    };
+  }
+  if (shareGpuStarting.value && !gpuReady.value) {
+    return {
+      kind: "running" as const,
+      label: t("workflowShare.guestStatusStarting"),
     };
   }
   if (!gpuReady.value) {
@@ -986,6 +1326,25 @@ onUnmounted(() => {
 
           <div class="co-share-header-actions">
             <AButton
+              v-if="!sessionExpired && shareAllowExternalApi"
+              class="co-share-api-btn"
+              :disabled="connectionLost && !hasSnapshot"
+              :aria-label="t('comfy.aiProviderConfigBtn')"
+              data-testid="workflow-share-api-config-btn"
+              @click="guestApiModalOpen = true"
+            >
+              <template #icon><PhKey :size="15" /></template>
+              <span class="co-share-api-label">
+                {{ t("comfy.aiProviderConfigBtn") }}
+              </span>
+              <span
+                v-if="guestHasAnyApiConfigured"
+                class="co-share-api-dot"
+                aria-hidden="true"
+              />
+            </AButton>
+
+            <AButton
               v-if="!sessionExpired"
               class="co-share-outputs-btn"
               :class="{
@@ -1097,6 +1456,334 @@ onUnmounted(() => {
             </span>
           </section>
 
+          <!-- Paused by Host Banner -->
+          <div
+            v-if="!connectionLost && !initialLoading && sharePaused"
+            class="co-share-banner is-busy"
+            role="status"
+            data-testid="workflow-share-paused-banner"
+          >
+            <div class="co-share-banner-icon" aria-hidden="true">
+              <PhPauseCircle :size="20" weight="duotone" />
+            </div>
+            <div class="co-share-banner-copy">
+              <strong>{{ t("workflowShare.guestPausedTitle") }}</strong>
+              <p>{{ t("workflowShare.guestPausedDesc") }}</p>
+            </div>
+          </div>
+
+          <!-- Compact Guest Cloud GPU & CU Control Card -->
+          <section
+            v-if="!connectionLost && !initialLoading && !sharePaused"
+            class="co-share-gpu-card"
+            :class="{
+              'is-ready': gpuReady,
+              'is-exhausted': shareCuExhausted,
+              'is-disabled': !shareAllowGpuUse,
+            }"
+            data-testid="workflow-share-gpu-card"
+          >
+            <div class="co-share-gpu-top">
+              <div class="co-share-gpu-identity">
+                <span class="co-share-gpu-icon" aria-hidden="true">
+                  <PhCpu :size="18" weight="duotone" />
+                </span>
+                <div class="co-share-gpu-heading">
+                  <div class="co-share-gpu-title-row">
+                    <strong class="co-share-gpu-name">
+                      {{
+                        gpuReady && snapshot.runtime.gpu?.name
+                          ? snapshot.runtime.gpu.name
+                          : t("workflowShare.guestGpuIdleTitle")
+                      }}
+                    </strong>
+                    <ATag
+                      v-if="!shareAllowGpuUse"
+                      color="default"
+                      :bordered="false"
+                      class="co-share-gpu-tag"
+                    >
+                      {{ t("workflowShare.guestGpuTagDisabled") }}
+                    </ATag>
+                    <ATag
+                      v-else-if="shareCuExhausted"
+                      color="error"
+                      :bordered="false"
+                      class="co-share-gpu-tag"
+                    >
+                      {{ t("workflowShare.guestCuTagExhausted") }}
+                    </ATag>
+                    <ATag
+                      v-else-if="gpuReady"
+                      color="success"
+                      :bordered="false"
+                      class="co-share-gpu-tag"
+                    >
+                      {{ t("workflowShare.guestStatusReady") }}
+                    </ATag>
+                    <ATag
+                      v-else-if="shareGpuStarting"
+                      color="processing"
+                      :bordered="false"
+                      class="co-share-gpu-tag"
+                    >
+                      {{ t("workflowShare.guestStatusStarting") }}
+                    </ATag>
+                    <ATag
+                      v-else
+                      color="default"
+                      :bordered="false"
+                      class="co-share-gpu-tag"
+                    >
+                      {{ t("workflowShare.guestGpuTagStopped") }}
+                    </ATag>
+                    <ATag
+                      v-if="gpuReady && shareOwnsActiveGpu"
+                      color="blue"
+                      :bordered="false"
+                      class="co-share-gpu-tag"
+                    >
+                      {{ t("workflowShare.guestGpuOwnedBadge") }}
+                    </ATag>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Share-Scoped CU Quota Display -->
+              <div
+                v-if="shareAllowGpuUse || shareCuUsed > 0"
+                class="co-share-cu-box"
+                :class="`is-${shareCuTone}`"
+                data-testid="workflow-share-cu-box"
+              >
+                <div class="co-share-cu-meta">
+                  <span class="co-share-cu-numbers co-share-mono">
+                    <template v-if="shareCuLimit > 0">
+                      {{
+                        t("workflowShare.guestCuUsageRatio", {
+                          used: shareCuUsed.toFixed(2),
+                          limit: shareCuLimit.toFixed(
+                            Number.isInteger(shareCuLimit) ? 0 : 2,
+                          ),
+                        })
+                      }}
+                    </template>
+                    <template v-else>
+                      {{
+                        t("workflowShare.guestCuUsageUnlimited", {
+                          used: shareCuUsed.toFixed(2),
+                        })
+                      }}
+                    </template>
+                  </span>
+                  <span
+                    v-if="gpuReady && shareRatePerHour > 0"
+                    class="co-share-cu-rate co-share-mono"
+                  >
+                    {{
+                      t("workflowShare.guestCuRateLabel", {
+                        rate: shareRatePerHour.toFixed(2),
+                      })
+                    }}
+                    <template v-if="shareRemainingEstText">
+                      · {{ shareRemainingEstText }}
+                    </template>
+                  </span>
+                </div>
+                <AProgress
+                  v-if="shareCuLimit > 0"
+                  :percent="shareCuPercent"
+                  :show-info="false"
+                  size="small"
+                  :status="
+                    shareCuTone === 'exhausted'
+                      ? 'exception'
+                      : shareCuTone === 'warn'
+                        ? 'active'
+                        : 'normal'
+                  "
+                  :stroke-color="
+                    shareCuTone === 'exhausted'
+                      ? '#ef4444'
+                      : shareCuTone === 'warn'
+                        ? '#f59e0b'
+                        : '#3b82f6'
+                  "
+                  class="co-share-cu-progress"
+                />
+              </div>
+            </div>
+
+            <!-- Starting progress bar when allocation is active -->
+            <div
+              v-if="shareGpuStarting && !gpuReady"
+              class="co-share-gpu-op"
+              data-testid="workflow-share-gpu-starting"
+            >
+              <div class="co-share-gpu-op-copy">
+                <strong>{{
+                  shareRuntimeOp?.title
+                    ? tb(shareRuntimeOp.title)
+                    : t("workflowShare.guestStatusStarting")
+                }}</strong>
+                <span v-if="shareRuntimeOp?.detail">{{
+                  tb(shareRuntimeOp.detail)
+                }}</span>
+              </div>
+              <AButton
+                v-if="shareRuntimeOp?.cancellable"
+                size="small"
+                danger
+                :loading="gpuActionBusy"
+                data-testid="workflow-share-gpu-cancel-btn"
+                @click="handleGuestCancelStartGpu"
+              >
+                {{ t("workflowShare.guestGpuCancelBtn") }}
+              </AButton>
+            </div>
+
+            <!-- Restricted / Exhausted notices -->
+            <div
+              v-if="!shareAllowGpuUse"
+              class="co-share-gpu-note"
+              data-testid="workflow-share-gpu-disabled-note"
+            >
+              <PhWarningCircle :size="15" weight="fill" aria-hidden="true" />
+              <span>
+                {{ t("workflowShare.guestGpuDisabledHint") }}
+                <template v-if="shareAllowExternalApi">
+                  {{ t("workflowShare.guestApiFallbackHint") }}
+                </template>
+              </span>
+            </div>
+            <div
+              v-else-if="shareCuExhausted"
+              class="co-share-gpu-note is-danger"
+              data-testid="workflow-share-cu-exhausted-note"
+            >
+              <PhWarningCircle :size="15" weight="fill" aria-hidden="true" />
+              <span>
+                {{
+                  t("workflowShare.guestCuExhaustedBanner", {
+                    used: shareCuUsed.toFixed(2),
+                    limit: shareCuLimit.toFixed(
+                      Number.isInteger(shareCuLimit) ? 0 : 2,
+                    ),
+                  })
+                }}
+              </span>
+            </div>
+
+            <!-- Interactive Guest GPU Control Row -->
+            <div
+              v-if="shareAllowGpuUse && shareAllowGpuStart"
+              class="co-share-gpu-controls"
+              data-testid="workflow-share-gpu-controls"
+            >
+              <div class="co-share-gpu-field">
+                <span class="co-share-gpu-field-label">
+                  {{ t("device.gpuModelLabel") }}
+                </span>
+                <ASelect
+                  :value="selectedShareGpu"
+                  size="middle"
+                  class="co-share-gpu-select"
+                  :disabled="gpuReady || shareGpuStarting || gpuSettingsBusy"
+                  :dropdown-match-select-width="false"
+                  data-testid="workflow-share-gpu-select"
+                  @change="(val) => onGuestGpuSelectChange(String(val))"
+                >
+                  <ASelectOption
+                    v-for="opt in shareGpuOptions"
+                    :key="opt.value"
+                    :value="opt.value"
+                  >
+                    {{ opt.label }}
+                  </ASelectOption>
+                </ASelect>
+              </div>
+
+              <div class="co-share-gpu-field">
+                <span class="co-share-gpu-field-label">
+                  {{ t("device.idleReleaseLabel") }}
+                </span>
+                <ASelect
+                  :value="selectedShareIdlePolicy"
+                  size="middle"
+                  class="co-share-idle-select"
+                  :disabled="gpuSettingsBusy || (gpuReady && !shareOwnsActiveGpu)"
+                  :dropdown-match-select-width="false"
+                  data-testid="workflow-share-idle-select"
+                  @change="(val) => onGuestIdlePolicyChange(String(val))"
+                >
+                  <ASelectOption
+                    v-for="opt in shareIdlePolicyOptions"
+                    :key="opt.value"
+                    :value="opt.value"
+                  >
+                    {{ opt.label }}
+                  </ASelectOption>
+                </ASelect>
+              </div>
+
+              <div class="co-share-gpu-actions">
+                <ColabOneTooltip
+                  v-if="!gpuReady"
+                  :title="shareGpuStartDisabledReason"
+                >
+                  <AButton
+                    type="primary"
+                    :loading="gpuActionBusy || shareGpuStarting"
+                    :disabled="
+                      gpuActionBusy ||
+                      shareGpuStarting ||
+                      Boolean(shareGpuStartDisabledReason)
+                    "
+                    data-testid="workflow-share-gpu-start-btn"
+                    @click="handleGuestStartGpu"
+                  >
+                    <template #icon><PhPlay :size="14" weight="fill" /></template>
+                    {{ t("workflowShare.guestGpuStartBtn") }}
+                  </AButton>
+                </ColabOneTooltip>
+
+                <template v-else>
+                  <APopconfirm
+                    v-if="shareCanStopGpu"
+                    :title="t('workflowShare.guestGpuStopConfirm')"
+                    :ok-text="t('workflowShare.guestGpuStopBtn')"
+                    :cancel-text="t('common.cancel')"
+                    :ok-button-props="{ danger: true }"
+                    placement="topRight"
+                    @confirm="handleGuestStopGpu"
+                  >
+                    <AButton
+                      danger
+                      :loading="gpuActionBusy"
+                      data-testid="workflow-share-gpu-stop-btn"
+                    >
+                      <template #icon><PhStop :size="14" weight="fill" /></template>
+                      {{ t("workflowShare.guestGpuStopBtn") }}
+                    </AButton>
+                  </APopconfirm>
+                  <ColabOneTooltip
+                    v-else
+                    :title="shareGpuStopDisabledReason"
+                  >
+                    <AButton
+                      danger
+                      disabled
+                      data-testid="workflow-share-gpu-stop-btn"
+                    >
+                      <template #icon><PhStop :size="14" weight="fill" /></template>
+                      {{ t("workflowShare.guestGpuStopBtn") }}
+                    </AButton>
+                  </ColabOneTooltip>
+                </template>
+              </div>
+            </div>
+          </section>
+
           <!-- Contextual Status Banner -->
           <div
             v-if="connectionLost"
@@ -1122,7 +1809,13 @@ onUnmounted(() => {
             </AButton>
           </div>
           <div
-            v-else-if="!initialLoading && !gpuReady"
+            v-else-if="
+              !initialLoading &&
+              !sharePaused &&
+              !gpuReady &&
+              shareAllowGpuUse &&
+              !shareAllowGpuStart
+            "
             class="co-share-banner is-offline"
             role="status"
             data-testid="workflow-share-offline-banner"
@@ -1198,6 +1891,7 @@ onUnmounted(() => {
             :share-mode="true"
             :share-busy-other="isBusyOther"
             :share-drive-export-ready="shareDriveExportReady"
+            :share-local-api-drive-export-ready="shareLocalApiDriveExportReady"
             :clock-now="clockNow"
             :snapshot-at="snapshotAt"
             @sync="syncNow"
@@ -1269,6 +1963,15 @@ onUnmounted(() => {
         </ACard>
       </div>
     </div>
+
+    <!-- Guest Per-Share External AI Provider Configuration Modal -->
+    <ColabOneAIProviderModal
+      v-if="!sessionExpired && shareAllowExternalApi"
+      v-model:open="guestApiModalOpen"
+      :providers="guestEffectiveAiProviders"
+      @updated="handleGuestAiProvidersUpdated"
+      @notify="handleNotify"
+    />
 
     <ColabOneToastHost
       :items="toastManager.items.value"
@@ -1945,6 +2648,243 @@ onUnmounted(() => {
     height: 22px;
     padding: 0 8px;
     font-size: 11px;
+  }
+}
+
+.co-share-api-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.co-share-api-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #22c55e;
+  box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.22);
+  flex-shrink: 0;
+}
+
+/* Guest Cloud GPU & CU Control Card */
+.co-share-gpu-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--co-surface);
+  border: 1px solid var(--co-border-secondary);
+  box-shadow: var(--co-shadow-xs, 0 1px 3px rgba(15, 23, 42, 0.04));
+}
+
+.co-share-gpu-card.is-ready {
+  border-color: color-mix(in srgb, #22c55e 28%, var(--co-border-secondary));
+}
+
+.co-share-gpu-card.is-exhausted {
+  border-color: color-mix(in srgb, #ef4444 38%, var(--co-border-secondary));
+}
+
+.co-share-gpu-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.co-share-gpu-identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.co-share-gpu-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--co-accent) 12%, transparent);
+  color: var(--co-accent);
+  flex-shrink: 0;
+}
+
+.co-share-gpu-heading {
+  min-width: 0;
+}
+
+.co-share-gpu-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-share-gpu-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--co-text);
+}
+
+.co-share-gpu-tag {
+  margin-inline-end: 0;
+  font-size: 12px;
+}
+
+.co-share-cu-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 200px;
+  max-width: 340px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.08));
+  border: 1px solid var(--co-border-secondary);
+}
+
+.co-share-cu-box.is-warn {
+  border-color: color-mix(in srgb, #f59e0b 45%, var(--co-border-secondary));
+}
+
+.co-share-cu-box.is-exhausted {
+  border-color: color-mix(in srgb, #ef4444 45%, var(--co-border-secondary));
+}
+
+.co-share-cu-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.co-share-cu-numbers {
+  font-weight: 600;
+  color: var(--co-text);
+}
+
+.co-share-cu-rate {
+  color: var(--co-text-secondary);
+  font-size: 11.5px;
+}
+
+.co-share-cu-progress {
+  margin: 0 !important;
+  line-height: 1;
+}
+
+.co-share-gpu-op {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--co-accent) 8%, transparent);
+  font-size: 12.5px;
+}
+
+.co-share-gpu-op-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.co-share-gpu-op-copy span {
+  color: var(--co-text-secondary);
+  font-size: 12px;
+}
+
+.co-share-gpu-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  color: var(--co-text-secondary);
+  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.08));
+}
+
+.co-share-gpu-note.is-danger {
+  color: #dc2626;
+  background: rgba(239, 68, 68, 0.08);
+}
+
+:root[data-theme="dark"] .co-share-gpu-note.is-danger {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.14);
+}
+
+.co-share-gpu-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.co-share-gpu-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.co-share-gpu-field-label {
+  font-size: 12px;
+  color: var(--co-text-secondary);
+}
+
+.co-share-gpu-select {
+  min-width: 210px;
+}
+
+.co-share-idle-select {
+  min-width: 140px;
+}
+
+.co-share-gpu-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+@media (max-width: 680px) {
+  .co-share-api-label {
+    display: none;
+  }
+
+  .co-share-cu-box {
+    width: 100%;
+    max-width: none;
+  }
+
+  .co-share-gpu-controls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .co-share-gpu-select,
+  .co-share-idle-select {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .co-share-gpu-actions {
+    margin-left: 0;
+    justify-content: flex-end;
   }
 }
 

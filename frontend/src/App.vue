@@ -10034,7 +10034,7 @@ onUnmounted(() => {
             ? t('task.dockCancelConfirmTitleQueued')
             : t('task.dockCancelConfirmTitle')
         "
-        :width="420"
+        :width="460"
         centered
         :footer="null"
         destroy-on-close
@@ -10204,6 +10204,10 @@ onUnmounted(() => {
         @delete="handleWorkflowShareDelete"
         @enable-web-console="handleWorkflowShareEnableWebConsole"
         @open-web-console-settings="handleWorkflowShareOpenSettings"
+        @refresh-shares="refreshWorkflowSharesState"
+        @notify="
+          (p) => notify(p.text, p.kind || 'info', p.dedupeKey)
+        "
       />
     </ALayout>
   </AConfigProvider>
@@ -12840,6 +12844,17 @@ onUnmounted(() => {
 .co-release-item.is-selected {
   border-color: var(--co-danger-border);
   background: var(--co-danger-bg);
+}
+
+.co-release-item :deep(.ant-checkbox-wrapper) {
+  display: flex;
+  align-items: flex-start;
+  width: 100%;
+}
+
+.co-release-item :deep(.ant-checkbox-wrapper > span:last-child) {
+  flex: 1;
+  min-width: 0;
 }
 
 .co-release-item-info {

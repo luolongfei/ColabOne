@@ -189,6 +189,18 @@ type ColabOneController struct {
 	fashionModelsOpSem chan struct{}
 	fashionModelsMu    sync.Mutex
 	fashionModelsIndex *colabOneFashionModelsIndex
+	shareFashionModels map[string]*colabOneFashionModelsIndex
+
+	shareHookMu                 sync.RWMutex
+	shareMonitorHook            func(context.Context, ColabOneShareMonitorTick)
+	shareReleaseOverrides       map[string]colabOneShareReleaseOverride
+	pendingShareReleaseOverride *colabOneShareReleaseOverride
+	shareInventoryReady         bool
+	lastShareTickTime           float64
+	sharePolicyPersistMu        sync.Mutex
+	configureMu                 sync.Mutex
+	sharePolicyApplied          map[string]colabOneSharePolicyApplied
+	pendingShareStartEndpoints  map[string]bool
 
 	notifier             *notifier.ColabOneNotifier
 	notifierOwned        bool
@@ -374,6 +386,7 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 	}
 
 	c.loadSettings()
+	c.loadShareRuntimePolicies()
 	c.loadLibrary()
 	c.loadWorkflows()
 	c.loadWorkflowDrafts()
@@ -1381,6 +1394,7 @@ func (c *ColabOneController) recordAccountCUUsage(acctMap map[string]any) {
 		}
 		c.checkAndEmitCUExpiryNotifications(asTrimmedString(acctMap["email"]), balPtr)
 	}
+	c.emitShareMonitorTick(c.rootCtx, nowUnixFloat())
 }
 
 func (c *ColabOneController) snapshotAccountGuard() (uint64, map[string]any) {
@@ -1441,6 +1455,9 @@ func (c *ColabOneController) applyAccountRefreshIfCurrent(
 		patch["error"] = ""
 	}
 	pendingLogs := c.updateWithSessionsLocked(patch, sessions, activeEP)
+	if asBool(acct["logged_in"]) {
+		c.shareInventoryReady = true
+	}
 	if lastAuth > 0 {
 		c.lastAuth = lastAuth
 	}
@@ -1492,6 +1509,10 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 	var pendingLogs []pendingActivityLog
 	c.mu.Lock()
 	c.accountGen.Add(1)
+	c.shareInventoryReady = false
+	clear(c.shareReleaseOverrides)
+	c.pendingShareReleaseOverride = nil
+	c.pendingShareStartEndpoints = nil
 	c.lastAuth = 0
 	c.lastConfig = 0
 	c.lastHeartbeat = 0
@@ -1530,6 +1551,7 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 	// Pass empty sessions so saveActiveToCacheWithSessionsLocked does not repopulate instanceStates.
 	pendingLogs = c.updateWithSessionsLocked(patch, map[string]map[string]any{}, "")
 	c.mu.Unlock()
+	_ = c.persistShareRuntimePolicies()
 
 	// Re-run output cache reset AFTER clearing Account A's runtime/outputs under c.mu
 	// so any flight started in the brief window before c.mu.Lock() is cancelled and cannot
@@ -2088,6 +2110,10 @@ func (c *ColabOneController) endCUUsageRunIfNoExternal(acct map[string]any, rele
 }
 
 func (c *ColabOneController) configureRemote(ctx context.Context, endpoint string, background bool) (bool, error) {
+	// Serialize the policy snapshot with its remote write. A delayed monitor
+	// request must not overwrite a newer quota deadline or release policy.
+	c.configureMu.Lock()
+	defer c.configureMu.Unlock()
 	startOpGen := c.opGen.Load()
 	if background && c.opBusy.Load() {
 		return false, nil
@@ -2108,7 +2134,7 @@ func (c *ColabOneController) configureRemote(ctx context.Context, endpoint strin
 	}
 	proto, hasProto := asExactInt(rt["protocol"])
 	supportsReleaseModes := runtimeSupportsCapability(rt, "idle_release_modes")
-	releaseMode, idleMin, cuLimit, countdownSec := c.currentReleasePolicyLocked()
+	releaseMode, idleMin, cuLimit, countdownSec := c.releasePolicyForEndpointLocked(targetEP)
 	c.mu.Unlock()
 
 	now := nowUnixFloat()
@@ -2133,6 +2159,18 @@ func (c *ColabOneController) configureRemote(ctx context.Context, endpoint strin
 			effectiveIdle = 4
 		}
 	}
+	shareDeadline, shareConstrained, shareErr := c.shareRemoteDeadline(targetEP, supportsReleaseModes)
+	if shareErr != nil {
+		// Start rolls its allocation back on this error. For an existing share
+		// runtime, fail closed instead of leaving an unsupported unbounded GPU.
+		if !c.opBusy.Load() {
+			_, _ = c.forceReleaseEndpointForShareQuota(targetEP, "远端服务无法应用分享 CU 配额保护，正在释放实例")
+		}
+		return false, shareErr
+	}
+	if shareConstrained {
+		effectiveDeadline = shareDeadline
+	}
 	cfgPayload := map[string]any{
 		"idle_minutes":           effectiveIdle,
 		"idle_countdown_seconds": countdownSec,
@@ -2141,9 +2179,25 @@ func (c *ColabOneController) configureRemote(ctx context.Context, endpoint strin
 	if supportsReleaseModes {
 		cfgPayload["release_mode"] = releaseMode
 	}
-	if _, err := c.remote(ctx, "POST", "configure", cfgPayload, endpoint, 0); err != nil {
-		return false, err
+	c.mu.Lock()
+	_, sharedRuntime := c.shareReleaseOverrides[targetEP]
+	appliedPolicy, hasAppliedPolicy := c.sharePolicyApplied[targetEP]
+	desiredPolicy := colabOneSharePolicyApplied{ReleaseMode: releaseMode, IdleMinutes: effectiveIdle, IdleCountdownSeconds: countdownSec, SupportsReleaseModes: supportsReleaseModes, Deadline: effectiveDeadline}
+	needsConfigure := !sharedRuntime || !hasAppliedPolicy || appliedPolicy.ReleaseMode != desiredPolicy.ReleaseMode || appliedPolicy.IdleMinutes != desiredPolicy.IdleMinutes || appliedPolicy.IdleCountdownSeconds != desiredPolicy.IdleCountdownSeconds || appliedPolicy.SupportsReleaseModes != desiredPolicy.SupportsReleaseModes || math.Abs(appliedPolicy.Deadline-desiredPolicy.Deadline) >= 1
+	c.mu.Unlock()
+	if needsConfigure {
+		if _, err := c.remote(ctx, "POST", "configure", cfgPayload, endpoint, 0); err != nil {
+			return false, err
+		}
 	}
+	c.mu.Lock()
+	if c.sharePolicyApplied == nil {
+		c.sharePolicyApplied = make(map[string]colabOneSharePolicyApplied)
+	}
+	if needsConfigure {
+		c.sharePolicyApplied[targetEP] = desiredPolicy
+	}
+	c.mu.Unlock()
 
 	now = nowUnixFloat()
 	curActiveEP := c.activeEndpoint()
@@ -2164,7 +2218,7 @@ func (c *ColabOneController) configureRemote(ctx context.Context, endpoint strin
 		return true, nil
 	}
 	c.syncRemoteAPIIDOverrides(ctx, endpoint, background)
-	return true, nil
+	return needsConfigure, nil
 }
 
 func (c *ColabOneController) runtimeSupportsAPIAliases(endpoint string) bool {
@@ -3527,6 +3581,7 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 
 	defer func() {
 		c.startCancel.Clear()
+		c.clearPendingShareReleaseOverride()
 	}()
 
 	baseStartOpLocked := func(title string, hasTitle bool) map[string]any {
@@ -3564,7 +3619,7 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 		}
 		if asString(current["state"]) == "ready" {
 			pendingLogs := c.updateLocked(map[string]any{
-				"operation": map[string]any{"title": message, "running": true},
+				"operation": baseStartOpLocked(message, true),
 			})
 			c.mu.Unlock()
 			c.flushActivityLogs(pendingLogs)
@@ -3752,6 +3807,12 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 			c.mu.Unlock()
 		}
 		remainingSessions := c.vaultSessions()
+		c.retainPendingShareRuntimeOwnership(remainingSessions)
+		for _, ep := range orphanEPs {
+			if _, remains := remainingSessions[ep]; !remains {
+				c.clearShareReleaseOverride(ep)
+			}
+		}
 		remainingActive := c.activeEndpointFrom(remainingSessions)
 		restoredPrevious := false
 		if createNew && previousActive != "" {
@@ -3878,6 +3939,12 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 	if c.provider == nil {
 		return rollback(errors.New("Provider 未配置"))
 	}
+	var onShareAllocation func(string, float64) (float64, error)
+	c.mu.Lock()
+	if c.pendingShareReleaseOverride != nil && c.pendingShareReleaseOverride.ShareID != "" {
+		onShareAllocation = c.armShareAllocationDeadline
+	}
+	c.mu.Unlock()
 	remoteInfo, err := c.provider.Start(ctx, targetGPU, notify, ColabOneStartOptions{
 		CreateNew:         createNew,
 		RcloneConf:        rcloneConf,
@@ -3887,10 +3954,20 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 		OnLog:             c.logFunc(),
 		OnTelemetry:       onBootTelemetry,
 		OnRetryState:      onRetryState,
+		OnShareAllocation: onShareAllocation,
 		CancelEvent:       c.startCancel,
 	})
 	if err != nil {
 		return rollback(err)
+	}
+	if err := c.promotePendingShareReleaseOverride(c.activeEndpoint()); err != nil {
+		return rollback(err)
+	}
+	c.mu.Lock()
+	sharePolicy := c.shareReleaseOverrides[asTrimmedString(remoteInfo["endpoint"])]
+	c.mu.Unlock()
+	if sharePolicy.Deadline > 0 && sharePolicy.Deadline <= nowUnixFloat() {
+		return rollback(errors.New("分享 CU 配额不足以完成 GPU 部署，已停止启动并释放实例，请增加配额后重试"))
 	}
 	if c.startCancel.IsSet() {
 		return rollback(&ColabOneOperationCancelled{Message: "已取消 GPU 分配", Source: "GPU"})
@@ -3941,7 +4018,7 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 	c.flushActivityLogs(startDoneLogs)
 
 	c.mu.Lock()
-	liveReleaseMode, liveIdleMin, liveCULimit, _ := c.currentReleasePolicyLocked()
+	liveReleaseMode, liveIdleMin, liveCULimit, _ := c.releasePolicyForEndpointLocked("")
 	if liveIdleMin < 1 {
 		liveIdleMin = idleMin
 	}
@@ -4231,6 +4308,9 @@ func (c *ColabOneController) releaseEndpoint(ctx context.Context, force bool, sk
 		}
 	} else {
 		c.endCUUsageRunIfNoExternal(nil, target)
+	}
+	if target != "" {
+		c.clearShareReleaseOverride(target)
 	}
 	return nil
 }

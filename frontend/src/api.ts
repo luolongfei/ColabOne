@@ -79,13 +79,19 @@ import {
   COLABONE_SHARE_AUTH_REQUIRED_EVENT,
   COLABONE_SHARE_CLIENT_HEADER,
   COLABONE_SHARE_CLIENT_VALUE,
+  COLABONE_WORKFLOW_SHARE_GPU_TIERS,
   colabOneWebCreateWorkflowShare,
   colabOneWebDeleteWorkflowShare,
+  colabOneWebGetWorkflowShareDetail,
   colabOneWebGetWorkflowSharesState,
   colabOneWebRevokeWorkflowShare,
+  colabOneWebRunWorkflowShareAction,
+  colabOneWebUpdateWorkflowShare,
   colabOneWorkflowShareCapabilities,
   colabOneWorkflowShareCommandRaw,
   colabOneWorkflowShareDownloadOutput,
+  colabOneWorkflowShareDownloadOutputsZip,
+  colabOneWorkflowShareDownloadOutputsZipURL,
   colabOneWorkflowShareId,
   colabOneWorkflowShareMode,
   colabOneWorkflowShareOutputPreviewURL,
@@ -95,15 +101,25 @@ import {
   fetchColabOneWorkflowShareCapabilities,
   isColabOneWorkflowShareActive,
   isColabOneWorkflowSharePath,
+  normalizeColabOneWorkflowShareDetail,
   normalizeColabOneWorkflowShareListState,
   normalizeColabOneWorkflowShareSummary,
   resetColabOneWorkflowShareSnapshotCache,
+  type ColabOneWorkflowShareActionKind,
+  type ColabOneWorkflowShareActionRequest,
+  type ColabOneWorkflowShareActionResult,
+  type ColabOneWorkflowShareActiveTask,
   type ColabOneWorkflowShareCapabilities,
   type ColabOneWorkflowShareCreateRequest,
+  type ColabOneWorkflowShareDetail,
+  type ColabOneWorkflowShareGuestConfig,
   type ColabOneWorkflowShareListState,
   type ColabOneWorkflowShareStatus,
   type ColabOneWorkflowShareSummary,
   type ColabOneWorkflowShareTTLMode,
+  type ColabOneWorkflowShareUpdateRequest,
+  type ColabOneWorkflowShareWorkAvailability,
+  type ColabOneWorkflowShareWorkItem,
 } from "./colabOneWorkflowShare";
 import type { ColabOneSnapshot } from "./types";
 
@@ -115,6 +131,7 @@ export {
   COLABONE_SHARE_AUTH_REQUIRED_EVENT,
   COLABONE_SHARE_CLIENT_HEADER,
   COLABONE_SHARE_CLIENT_VALUE,
+  COLABONE_WORKFLOW_SHARE_GPU_TIERS,
   COLABONE_WEB_AUTH_REQUIRED_EVENT,
   colabOneOutputShareMode,
   colabOneOutputShareSessionExpired,
@@ -124,8 +141,11 @@ export {
   colabOneWebSessionExpired,
   colabOneWebCreateWorkflowShare,
   colabOneWebDeleteWorkflowShare,
+  colabOneWebGetWorkflowShareDetail,
   colabOneWebGetWorkflowSharesState,
   colabOneWebRevokeWorkflowShare,
+  colabOneWebRunWorkflowShareAction,
+  colabOneWebUpdateWorkflowShare,
   colabOneWorkflowShareCapabilities,
   colabOneWorkflowShareId,
   colabOneWorkflowShareMode,
@@ -144,6 +164,7 @@ export {
   normalizeColabOneOutputShareListState,
   normalizeColabOneOutputShareSummary,
   normalizeColabOneWebConsoleState,
+  normalizeColabOneWorkflowShareDetail,
   normalizeColabOneWorkflowShareListState,
   normalizeColabOneWorkflowShareSummary,
   resetColabOneWorkflowShareSnapshotCache,
@@ -184,12 +205,21 @@ export type {
   ColabOneWebConsoleState,
   ColabOneWebConsoleTicket,
   ColabOneWebConsoleUpdateRequest,
+  ColabOneWorkflowShareActionKind,
+  ColabOneWorkflowShareActionRequest,
+  ColabOneWorkflowShareActionResult,
+  ColabOneWorkflowShareActiveTask,
   ColabOneWorkflowShareCapabilities,
   ColabOneWorkflowShareCreateRequest,
+  ColabOneWorkflowShareDetail,
+  ColabOneWorkflowShareGuestConfig,
   ColabOneWorkflowShareListState,
   ColabOneWorkflowShareStatus,
   ColabOneWorkflowShareSummary,
   ColabOneWorkflowShareTTLMode,
+  ColabOneWorkflowShareUpdateRequest,
+  ColabOneWorkflowShareWorkAvailability,
+  ColabOneWorkflowShareWorkItem,
 };
 
 export type ColabOneCloseBehavior = "ask" | "quit" | "background";
@@ -849,6 +879,71 @@ export async function colabOneDeleteWorkflowShare(
   return normalizeColabOneWorkflowShareListState(res);
 }
 
+export async function colabOneGetWorkflowShareDetail(
+  shareID: string,
+): Promise<ColabOneWorkflowShareDetail> {
+  if (!isColabOneDesktopRuntime()) {
+    if (isColabOneWorkflowShareActive() || isColabOneOutputShareActive()) {
+      throw new Error(DESKTOP_ONLY_WEB_ERROR);
+    }
+    return colabOneWebGetWorkflowShareDetail(shareID);
+  }
+  const res = await ColabOneDesktop.getWorkflowShareDetail(shareID);
+  const normalized = normalizeColabOneWorkflowShareDetail(res);
+  if (!normalized) {
+    throw new Error("获取工作流分享详情返回数据无效");
+  }
+  return normalized;
+}
+
+export async function colabOneUpdateWorkflowShare(
+  shareID: string,
+  req: ColabOneWorkflowShareUpdateRequest,
+): Promise<ColabOneWorkflowShareDetail> {
+  if (!isColabOneDesktopRuntime()) {
+    if (isColabOneWorkflowShareActive() || isColabOneOutputShareActive()) {
+      throw new Error(DESKTOP_ONLY_WEB_ERROR);
+    }
+    return colabOneWebUpdateWorkflowShare(shareID, req);
+  }
+  const res = await ColabOneDesktop.updateWorkflowShare(shareID, req);
+  const normalized = normalizeColabOneWorkflowShareDetail(res);
+  if (!normalized) {
+    throw new Error("更新工作流分享配置返回数据无效");
+  }
+  return normalized;
+}
+
+export async function colabOneRunWorkflowShareAction(
+  shareID: string,
+  req: ColabOneWorkflowShareActionRequest,
+): Promise<ColabOneWorkflowShareActionResult> {
+  if (!isColabOneDesktopRuntime()) {
+    if (isColabOneWorkflowShareActive() || isColabOneOutputShareActive()) {
+      throw new Error(DESKTOP_ONLY_WEB_ERROR);
+    }
+    return colabOneWebRunWorkflowShareAction(shareID, req);
+  }
+  const res = await ColabOneDesktop.runWorkflowShareAction(shareID, req);
+  const detail = normalizeColabOneWorkflowShareDetail(res?.detail);
+  if (!detail) {
+    throw new Error("执行工作流分享操作返回数据无效");
+  }
+  return {
+    ok: Boolean(res?.ok ?? true),
+    action: res?.action || req.action,
+    ...(res?.message ? { message: res.message } : {}),
+    ...(res?.cancelled_ids ? { cancelled_ids: res.cancelled_ids } : {}),
+    ...(typeof res?.gpu_released === "boolean"
+      ? { gpu_released: res.gpu_released }
+      : {}),
+    ...(typeof res?.kicked_count === "number"
+      ? { kicked_count: res.kicked_count }
+      : {}),
+    detail,
+  };
+}
+
 export function colabOneOnWorkflowSharesState(
   listener: (state: ColabOneWorkflowShareListState) => void,
 ): () => void {
@@ -877,7 +972,7 @@ export async function colabOneExportWorkflowOutputsZip(
   }
   if (!isColabOneDesktopRuntime()) {
     if (isColabOneWorkflowShareActive()) {
-      throw new Error(DESKTOP_ONLY_WEB_ERROR);
+      return colabOneWorkflowShareDownloadOutputsZip(cleanIDs, suggestedName);
     }
     const url = colabOneWebDownloadOutputsZipURL(cleanIDs, suggestedName);
     await triggerColabOneBrowserDownload(url, {

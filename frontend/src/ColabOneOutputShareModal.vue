@@ -1573,6 +1573,7 @@ onBeforeUnmount(() => {
 
                   <APopconfirm
                     v-if="share.status !== 'revoked'"
+                    placement="topRight"
                     :open="openConfirmKey === `revoke:${share.id}`"
                     :title="
                       t('outputShare.revokeConfirm', {
@@ -1607,6 +1608,7 @@ onBeforeUnmount(() => {
                   </APopconfirm>
 
                   <APopconfirm
+                    placement="topRight"
                     :open="openConfirmKey === `delete:${share.id}`"
                     :title="
                       t('outputShare.deleteConfirm', {

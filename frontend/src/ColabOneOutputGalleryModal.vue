@@ -1183,6 +1183,7 @@ onBeforeUnmount(() => {
             <APopconfirm
               v-if="canDeleteActiveItem && activeItem && viewMode === 'stage'"
               v-model:open="deleteConfirmOpen"
+              placement="bottomRight"
               :title="
                 t('outputGallery.deleteItemConfirm', {
                   name: activeItem.filename,

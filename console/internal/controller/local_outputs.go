@@ -1069,6 +1069,16 @@ func (t *colabOneLocalTask) toMap() map[string]any {
 }
 
 func (c *ColabOneController) startLocalTask(kind, modelID, workflowName, summary string) (*colabOneLocalTask, context.Context) {
+	task, ctx, _ := c.startLocalTaskWithID("", kind, modelID, workflowName, summary)
+	return task, ctx
+}
+
+// startLocalTaskWithID reserves a caller-assigned task identity before issuing
+// the provider request. Existing tasks, including terminal tasks, are never replaced.
+func (c *ColabOneController) startLocalTaskWithID(taskID, kind, modelID, workflowName, summary string) (*colabOneLocalTask, context.Context, error) {
+	if taskID != "" && !reHex32ID.MatchString(taskID) {
+		return nil, nil, errors.New("本地任务编号格式不合法")
+	}
 	now := nowUnixFloat()
 	baseCtx := c.rootCtx
 	if baseCtx == nil {
@@ -1076,7 +1086,7 @@ func (c *ColabOneController) startLocalTask(kind, modelID, workflowName, summary
 	}
 	taskCtx, cancel := context.WithCancel(baseCtx)
 	t := &colabOneLocalTask{
-		ID:           newRandomHex32ID(),
+		ID:           taskID,
 		Kind:         kind,
 		ModelID:      modelID,
 		WorkflowName: workflowName,
@@ -1094,6 +1104,18 @@ func (c *ColabOneController) startLocalTask(kind, modelID, workflowName, summary
 	c.localTasksMu.Lock()
 	if c.localTasks == nil {
 		c.localTasks = make(map[string]*colabOneLocalTask)
+	}
+	if taskID == "" {
+		for {
+			t.ID = newRandomHex32ID()
+			if _, exists := c.localTasks[t.ID]; !exists {
+				break
+			}
+		}
+	} else if _, exists := c.localTasks[taskID]; exists {
+		c.localTasksMu.Unlock()
+		cancel()
+		return nil, nil, errors.New("本地任务编号已存在，请重新发起生成")
 	}
 	c.localTasks[t.ID] = t
 	// Keep at most 24 finished local tasks in memory.
@@ -1118,7 +1140,7 @@ func (c *ColabOneController) startLocalTask(kind, modelID, workflowName, summary
 	initial.Logs = append([]colabOneLocalTaskLog(nil), t.Logs...)
 	initial.CancelFn = nil
 	c.localTasksMu.Unlock()
-	return &initial, taskCtx
+	return &initial, taskCtx, nil
 }
 
 func (c *ColabOneController) updateLocalTask(taskID string, progress float64, message, logLine, level string) {
@@ -1148,9 +1170,15 @@ func (c *ColabOneController) updateLocalTask(taskID string, progress float64, me
 }
 
 func (c *ColabOneController) finishLocalTask(taskID, state, message, errMsg string) bool {
+	return c.finishLocalTaskWithContext(nil, taskID, state, message, errMsg)
+}
+
+// Completion and cancellation share one lock so a cancelled synchronous task
+// cannot publish a provider response that arrived after cancellation.
+func (c *ColabOneController) finishLocalTaskWithContext(ctx context.Context, taskID, state, message, errMsg string) bool {
 	c.localTasksMu.Lock()
 	t, ok := c.localTasks[taskID]
-	if !ok || t == nil || t.State != "running" {
+	if !ok || t == nil || t.State != "running" || (ctx != nil && ctx.Err() != nil) {
 		c.localTasksMu.Unlock()
 		return false
 	}
@@ -1248,6 +1276,10 @@ func (c *ColabOneController) cancelLocalTask(taskID string) (map[string]any, boo
 // Serialize publication with cancellation so a cancelled task cannot publish a
 // late provider response or revive its terminal state.
 func (c *ColabOneController) saveLocalTaskOutput(ctx context.Context, taskID string, rec ColabOneLocalAPIOutputRecord, data []byte) (*ColabOneLocalAPIOutputRecord, error) {
+	return c.saveLocalTaskOutputWithOptions(ctx, taskID, rec, data, false)
+}
+
+func (c *ColabOneController) saveLocalTaskOutputWithOptions(ctx context.Context, taskID string, rec ColabOneLocalAPIOutputRecord, data []byte, skipAutoDriveExport bool) (*ColabOneLocalAPIOutputRecord, error) {
 	c.localTasksMu.Lock()
 	if err := ctx.Err(); err != nil {
 		c.localTasksMu.Unlock()
@@ -1260,7 +1292,7 @@ func (c *ColabOneController) saveLocalTaskOutput(ctx context.Context, taskID str
 	}
 	saved, err := c.saveLocalAPIOutput(rec, data)
 	c.localTasksMu.Unlock()
-	if err == nil && saved != nil {
+	if err == nil && saved != nil && !skipAutoDriveExport {
 		c.triggerBackgroundLocalAPIOutputDriveExport(saved.ID)
 	}
 	return saved, err

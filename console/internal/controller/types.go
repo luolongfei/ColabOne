@@ -627,6 +627,7 @@ type ColabOneStartOptions struct {
 	OnLog             LogFunc
 	OnTelemetry       func(endpoint string, location map[string]any, sample map[string]any)
 	OnRetryState      func(info map[string]any)
+	OnShareAllocation func(endpoint string, aggregateRate float64) (float64, error)
 	CancelEvent       *ColabOneEvent
 }
 
@@ -794,28 +795,28 @@ type LocationInferer interface {
 
 // ColabOneControllerConfig holds construction parameters and collaborator dependencies.
 type ColabOneControllerConfig struct {
-	Root               string
-	ConfigDir          string
-	ShortcutSandbox    string
-	Background         bool
-	Vault              VaultStore
-	Auth               AuthClient
-	Provider           ProviderClient
-	Activity           ActivityLogger
-	Hub                HubClient
-	Models             ModelResolver
-	Comfy              ComfyValidator
-	PublicAPI          PublicAPIValidator
-	AssignProxy        AssignProxyHelper
-	Shortcuts          ShortcutManager
-	ServiceBundler     ServiceBundler
-	Location           LocationInferer
-	OnFocusWindow      func()
-	MonitorInterval    time.Duration
-	ObserverInterval   time.Duration
-	CanvasWaitInterval time.Duration
-	UpgradePollDelay   time.Duration
-	StartRetryDelay    time.Duration
+	Root                string
+	ConfigDir           string
+	ShortcutSandbox     string
+	Background          bool
+	Vault               VaultStore
+	Auth                AuthClient
+	Provider            ProviderClient
+	Activity            ActivityLogger
+	Hub                 HubClient
+	Models              ModelResolver
+	Comfy               ComfyValidator
+	PublicAPI           PublicAPIValidator
+	AssignProxy         AssignProxyHelper
+	Shortcuts           ShortcutManager
+	ServiceBundler      ServiceBundler
+	Location            LocationInferer
+	OnFocusWindow       func()
+	MonitorInterval     time.Duration
+	ObserverInterval    time.Duration
+	CanvasWaitInterval  time.Duration
+	UpgradePollDelay    time.Duration
+	StartRetryDelay     time.Duration
 	DriveAPIBaseURL     string
 	DriveHTTPClient     *http.Client
 	OutboundLogger      *outboundlog.ColabOneOutboundLogger

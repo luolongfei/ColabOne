@@ -706,6 +706,108 @@ body .ant-select-dropdown .ant-select-item-option-disabled {
   animation: co-select-tip-enter-bottom 0.14s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+/* ColabOne Popconfirm & Confirmation Modal Typography & Single-Line Layout */
+body .ant-popconfirm {
+  width: max-content;
+  min-width: 240px;
+  max-width: min(440px, calc(100vw - 24px));
+}
+
+body .ant-popconfirm .ant-popover-content,
+body .ant-popconfirm .ant-popover-inner {
+  max-width: 100%;
+}
+
+body .ant-popconfirm .ant-popover-inner {
+  padding: 12px 14px;
+  border-radius: var(--co-radius-md);
+  border: 1px solid var(--co-border);
+  background: var(--co-elevated);
+}
+
+body .ant-popconfirm .ant-popconfirm-inner-content {
+  min-width: 0;
+}
+
+body .ant-popconfirm .ant-popconfirm-message {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: nowrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+body .ant-popconfirm .ant-popconfirm-message > .anticon {
+  flex: none;
+  margin-top: 3px;
+}
+
+body .ant-popconfirm .ant-popconfirm-message-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-inline-start: 0;
+}
+
+body .ant-popconfirm .ant-popconfirm-title,
+body .ant-popconfirm .ant-popconfirm-message-title {
+  line-height: 1.5;
+  word-break: normal;
+  overflow-wrap: break-word;
+  text-wrap: pretty;
+}
+
+body .ant-popconfirm .ant-popconfirm-description {
+  margin-top: 4px;
+  line-height: 1.5;
+  word-break: normal;
+  overflow-wrap: break-word;
+  text-wrap: pretty;
+}
+
+body .ant-popconfirm .ant-popconfirm-buttons {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+  gap: 8px;
+  margin-top: 10px;
+  text-align: end;
+}
+
+body .ant-popconfirm .ant-popconfirm-buttons .ant-btn {
+  margin-inline-start: 0 !important;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+@media (max-width: 400px) {
+  body .ant-popconfirm .ant-popconfirm-buttons {
+    flex-wrap: wrap;
+  }
+}
+
+/* Confirmation modal footers stay cleanly single-line on desktop */
+.co-modal-footer,
+.co-close-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+
+.co-modal-footer .ant-btn,
+.co-close-footer .ant-btn,
+body .ant-modal .ant-modal-footer .ant-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ant-modal .ant-modal-title {
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
 /* Alerts */
 .ant-alert {
   border-radius: var(--co-radius-md);

@@ -111,6 +111,9 @@ type ColabOneOutputMediaOptions struct {
 	// RuntimeOnly restricts media resolution and streaming strictly to the active
 	// remote GPU runtime, never inspecting host Google Drive records or APIs.
 	RuntimeOnly bool
+	// AllowLocalAPI allows resolving locally stored official-API outputs even when
+	// RuntimeOnly is set (used by workflow shares after strict share ownership checks).
+	AllowLocalAPI bool
 	// SanitizeErrors maps upstream Google Drive, API, or host errors to clean
 	// guest-safe messages while still allowing Drive-backed outputs to be served
 	// seamlessly when RuntimeOnly is false.
@@ -386,16 +389,16 @@ func (c *ColabOneController) ResolveOutputMediaMetaWithOptions(
 	}
 	c.mu.Unlock()
 
-	if opts.RuntimeOnly && !gpuReady {
-		return nil, errRuntimeMediaUnavailable
-	}
-
-	// 0) Local official-API output stored directly on local disk (host/gallery mode only;
-	//    strictly excluded when RuntimeOnly is set for guest workflow shares).
-	if !opts.RuntimeOnly {
+	// 0) Local official-API output stored directly on local disk (allowed in host/gallery mode,
+	//    and in workflow share mode when AllowLocalAPI is explicitly enabled after ownership checks).
+	if !opts.RuntimeOnly || opts.AllowLocalAPI {
 		if localMeta := c.resolveLocalAPIOutputMediaMeta(cleanID); localMeta != nil {
 			return localMeta, nil
 		}
+	}
+
+	if opts.RuntimeOnly && !gpuReady {
+		return nil, errRuntimeMediaUnavailable
 	}
 
 	// 1) Prefer direct Google Drive API streaming when the output is already stored in Drive

@@ -129,6 +129,8 @@ var (
 		"prompt_id",
 		"is_inspect",
 		"drive_exported",
+		"storage",
+		"gpu_name",
 	}
 	guestAllowedComfyUIFields = []string{
 		"installed",
@@ -159,36 +161,62 @@ var (
 		"summary",
 		"workflow_name",
 		"download",
+		"local_api",
 	}
 )
 
 // ColabOneWorkflowShareCreateRequest configures a new guest workflow share link.
 type ColabOneWorkflowShareCreateRequest struct {
-	Label       string   `json:"label"`
-	Title       string   `json:"title"`
-	WorkflowIDs []string `json:"workflow_ids"`
-	TTLMode     string   `json:"ttl_mode"`
+	Label               string   `json:"label"`
+	Title               string   `json:"title"`
+	WorkflowIDs         []string `json:"workflow_ids"`
+	TTLMode             string   `json:"ttl_mode"`
+	AllowGPUUse         *bool    `json:"allow_gpu_use,omitempty"`
+	AllowGPUStart       *bool    `json:"allow_gpu_start,omitempty"`
+	CULimit             *float64 `json:"cu_limit,omitempty"`
+	AllowedGPUs         []string `json:"allowed_gpus,omitempty"`
+	AllowExternalAPI    *bool    `json:"allow_external_api,omitempty"`
+	AllowDownloadOutput *bool    `json:"allow_download_output,omitempty"`
+	AllowDeleteOutput   *bool    `json:"allow_delete_output,omitempty"`
+	AllowDriveExport    *bool    `json:"allow_drive_export,omitempty"`
 }
 
 // ColabOneWorkflowShareSummary describes a workflow share entry for the host desktop UI.
 type ColabOneWorkflowShareSummary struct {
-	ID             string   `json:"id"`
-	Label          string   `json:"label"`
-	Title          string   `json:"title"`
-	WorkflowIDs    []string `json:"workflow_ids"`
-	TTLMode        string   `json:"ttl_mode"`
-	SingleUse      bool     `json:"single_use"`
-	Status         string   `json:"status"`
-	CreatedAt      int64    `json:"created_at"`
-	ExpiresAt      int64    `json:"expires_at"`
-	RevokedAt      int64    `json:"revoked_at,omitempty"`
-	ConsumedAt     int64    `json:"consumed_at,omitempty"`
-	ActiveSessions int      `json:"active_sessions"`
-	OutputCount    int      `json:"output_count"`
-	URL            string   `json:"url,omitempty"`
-	LocalURL       string   `json:"local_url,omitempty"`
-	UsesPublicHost bool     `json:"uses_public_host"`
-	CanCopyLink    bool     `json:"can_copy_link"`
+	ID                  string   `json:"id"`
+	Label               string   `json:"label"`
+	Title               string   `json:"title"`
+	WorkflowIDs         []string `json:"workflow_ids"`
+	TTLMode             string   `json:"ttl_mode"`
+	SingleUse           bool     `json:"single_use"`
+	Status              string   `json:"status"`
+	CreatedAt           int64    `json:"created_at"`
+	ExpiresAt           int64    `json:"expires_at"`
+	RevokedAt           int64    `json:"revoked_at,omitempty"`
+	DeleteRequested     bool     `json:"delete_requested,omitempty"`
+	ConsumedAt          int64    `json:"consumed_at,omitempty"`
+	ActiveSessions      int      `json:"active_sessions"`
+	OutputCount         int      `json:"output_count"`
+	URL                 string   `json:"url,omitempty"`
+	LocalURL            string   `json:"local_url,omitempty"`
+	UsesPublicHost      bool     `json:"uses_public_host"`
+	CanCopyLink         bool     `json:"can_copy_link"`
+	Paused              bool     `json:"paused"`
+	AllowGPUUse         bool     `json:"allow_gpu_use"`
+	AllowGPUStart       bool     `json:"allow_gpu_start"`
+	CULimit             float64  `json:"cu_limit"`
+	CUUsed              float64  `json:"cu_used"`
+	CUExhausted         bool     `json:"cu_exhausted"`
+	AllowedGPUs         []string `json:"allowed_gpus"`
+	PreferredGPU        string   `json:"preferred_gpu,omitempty"`
+	IdleMinutes         int      `json:"idle_minutes"`
+	ReleaseMode         string   `json:"release_mode"`
+	AllowExternalAPI    bool     `json:"allow_external_api"`
+	AllowDownloadOutput bool     `json:"allow_download_output"`
+	AllowDeleteOutput   bool     `json:"allow_delete_output"`
+	AllowDriveExport    bool     `json:"allow_drive_export"`
+	ActiveTaskCount     int      `json:"active_task_count"`
+	OwnsActiveGPU       bool     `json:"owns_active_gpu"`
 }
 
 // ColabOneWorkflowShareListState aggregates all workflow shares and active guest session metrics.
@@ -205,29 +233,65 @@ type ColabOneWorkflowShareCapabilities struct {
 	ShareID              string   `json:"share_id"`
 	Title                string   `json:"title"`
 	AllowedWorkflowIDs   []string `json:"allowed_workflow_ids"`
+	Paused               bool     `json:"paused"`
+	AllowGPUUse          bool     `json:"allow_gpu_use"`
+	AllowGPUStart        bool     `json:"allow_gpu_start"`
+	AllowExternalAPI     bool     `json:"allow_external_api"`
 	CanDownloadOutput    bool     `json:"can_download_output"`
 	CanDeleteOutput      bool     `json:"can_delete_output"`
 	CanExportToHostDrive bool     `json:"can_export_to_host_drive"`
 }
 
 type colabOneWorkflowShareRecord struct {
-	ID          string   `json:"id"`
-	Label       string   `json:"label"`
-	Title       string   `json:"title"`
-	WorkflowIDs []string `json:"workflow_ids"`
-	TTLMode     string   `json:"ttl_mode"`
-	SingleUse   bool     `json:"single_use"`
-	NonceB64    string   `json:"nonce"`
-	CreatedAt   int64    `json:"created_at"`
-	ExpiresAt   int64    `json:"expires_at"`
-	RevokedAt   int64    `json:"revoked_at,omitempty"`
-	ConsumedAt  int64    `json:"consumed_at,omitempty"`
+	ID                  string   `json:"id"`
+	Label               string   `json:"label"`
+	Title               string   `json:"title"`
+	WorkflowIDs         []string `json:"workflow_ids"`
+	TTLMode             string   `json:"ttl_mode"`
+	SingleUse           bool     `json:"single_use"`
+	NonceB64            string   `json:"nonce"`
+	CreatedAt           int64    `json:"created_at"`
+	ExpiresAt           int64    `json:"expires_at"`
+	RevokedAt           int64    `json:"revoked_at,omitempty"`
+	DeleteRequested     bool     `json:"delete_requested,omitempty"`
+	StopGPURequested    bool     `json:"stop_gpu_requested,omitempty"`
+	ConsumedAt          int64    `json:"consumed_at,omitempty"`
+	PolicyVersion       int      `json:"policy_version,omitempty"`
+	Paused              bool     `json:"paused,omitempty"`
+	AllowGPUUse         bool     `json:"allow_gpu_use"`
+	AllowGPUStart       bool     `json:"allow_gpu_start"`
+	CULimit             float64  `json:"cu_limit"`
+	CUUsed              float64  `json:"cu_used"`
+	QuotaVersion        uint64   `json:"quota_version,omitempty"`
+	AllowedGPUs         []string `json:"allowed_gpus,omitempty"`
+	PreferredGPU        string   `json:"preferred_gpu,omitempty"`
+	IdleMinutes         int      `json:"idle_minutes,omitempty"`
+	ReleaseMode         string   `json:"release_mode,omitempty"`
+	AllowExternalAPI    bool     `json:"allow_external_api"`
+	AllowDownloadOutput bool     `json:"allow_download_output"`
+	AllowDeleteOutput   bool     `json:"allow_delete_output"`
+	AllowDriveExport    bool     `json:"allow_drive_export"`
 }
 
 type colabOneShareOutputOwner struct {
-	ShareID    string `json:"share_id"`
-	ShareLabel string `json:"share_label"`
-	CreatedAt  int64  `json:"created_at"`
+	ShareID       string  `json:"share_id"`
+	ShareLabel    string  `json:"share_label"`
+	CreatedAt     int64   `json:"created_at"`
+	WorkflowID    string  `json:"workflow_id,omitempty"`
+	WorkflowName  string  `json:"workflow_name,omitempty"`
+	Kind          string  `json:"kind,omitempty"`
+	Filename      string  `json:"filename,omitempty"`
+	Extension     string  `json:"extension,omitempty"`
+	Mime          string  `json:"mime,omitempty"`
+	Size          int64   `json:"size,omitempty"`
+	TaskID        string  `json:"task_id,omitempty"`
+	PromptID      string  `json:"prompt_id,omitempty"`
+	IsInspect     bool    `json:"is_inspect,omitempty"`
+	Storage       string  `json:"storage,omitempty"`
+	GPUName       string  `json:"gpu_name,omitempty"`
+	ProviderName  string  `json:"provider_name,omitempty"`
+	Elapsed       float64 `json:"elapsed,omitempty"`
+	DriveExported bool    `json:"drive_exported,omitempty"`
 }
 
 type colabOneShareTrackedTask struct {
@@ -235,6 +299,7 @@ type colabOneShareTrackedTask struct {
 	ShareID              string   `json:"share_id"`
 	WorkflowID           string   `json:"workflow_id,omitempty"`
 	HostRuntimeID        string   `json:"host_runtime_id,omitempty"`
+	LocalAPI             bool     `json:"local_api,omitempty"`
 	StartedAt            int64    `json:"started_at"`
 	FinishedAt           int64    `json:"finished_at,omitempty"`
 	RemoteCreatedAt      float64  `json:"remote_created_at,omitempty"`
@@ -271,10 +336,15 @@ type colabOnePersistedShareSessionStore struct {
 }
 
 type colabOneWorkflowSharesFile struct {
-	Version      int                                 `json:"version"`
-	Shares       []colabOneWorkflowShareRecord       `json:"shares"`
-	OutputOwners map[string]colabOneShareOutputOwner `json:"output_owners,omitempty"`
-	TrackedTasks map[string]colabOneShareTrackedTask `json:"tracked_tasks,omitempty"`
+	Version           int                                 `json:"version"`
+	Shares            []colabOneWorkflowShareRecord       `json:"shares"`
+	OutputOwners      map[string]colabOneShareOutputOwner `json:"output_owners,omitempty"`
+	TrackedTasks      map[string]colabOneShareTrackedTask `json:"tracked_tasks,omitempty"`
+	GPUOwnerShareID   string                              `json:"gpu_owner_share_id,omitempty"`
+	GPUOwnerRuntimeID string                              `json:"gpu_owner_runtime_id,omitempty"`
+	GPUOwners         map[string]colabOneShareGPUOwner    `json:"gpu_owners,omitempty"`
+	GPUStarts         map[string]colabOneShareGPUStart    `json:"gpu_starts,omitempty"`
+	PendingCommands   []string                            `json:"pending_commands,omitempty"`
 }
 
 // --- Workflow Share Lifecycle & Persistence ---
@@ -442,6 +512,7 @@ func (w *ColabOneWebConsole) loadWorkflowShares() {
 		} else {
 			rec.TTLMode = WorkflowShareTTL24h
 		}
+		applyLegacyWorkflowShareMigration(&rec)
 		w.workflowShares[rec.ID] = rec
 	}
 	for outID, owner := range loaded.OutputOwners {
@@ -455,6 +526,32 @@ func (w *ColabOneWebConsole) loadWorkflowShares() {
 				tt.TaskID = tid
 			}
 			w.shareTasks[tid] = tt
+		}
+	}
+	if workflowShareIDRe.MatchString(strings.TrimSpace(loaded.GPUOwnerShareID)) && strings.TrimSpace(loaded.GPUOwnerRuntimeID) != "" {
+		if _, exists := w.workflowShares[strings.TrimSpace(loaded.GPUOwnerShareID)]; exists {
+			w.gpuOwnerShareID = strings.TrimSpace(loaded.GPUOwnerShareID)
+			w.gpuOwnerRuntimeID = strings.TrimSpace(loaded.GPUOwnerRuntimeID)
+		}
+	}
+	w.ensureShareGPULifecycleLocked()
+	for endpoint, owner := range loaded.GPUOwners {
+		if _, exists := w.workflowShares[owner.ShareID]; exists && strings.TrimSpace(endpoint) != "" {
+			w.shareGPUOwners[endpoint] = owner
+		}
+	}
+	for token, start := range loaded.GPUStarts {
+		if _, exists := w.workflowShares[start.ShareID]; exists && outputIDRe.MatchString(token) {
+			// A previous process cannot still have an in-flight bridge request.
+			start.Accepted = true
+			start.AcceptedAt = 0
+			w.shareGPUStarts[token] = start
+			w.gpuStartToken, w.gpuStartShareID = token, start.ShareID
+		}
+	}
+	for _, shareID := range loaded.PendingCommands {
+		if _, exists := w.workflowShares[shareID]; exists {
+			w.shareRecoveredCommands[shareID] = true
 		}
 	}
 }
@@ -477,6 +574,9 @@ func (w *ColabOneWebConsole) persistWorkflowShares() error {
 	for _, rec := range w.workflowShares {
 		cp := rec
 		cp.WorkflowIDs = append([]string(nil), rec.WorkflowIDs...)
+		if len(rec.AllowedGPUs) > 0 {
+			cp.AllowedGPUs = append([]string(nil), rec.AllowedGPUs...)
+		}
 		shares = append(shares, cp)
 	}
 	owners := make(map[string]colabOneShareOutputOwner, len(w.shareOutputOwners))
@@ -491,6 +591,26 @@ func (w *ColabOneWebConsole) persistWorkflowShares() error {
 		}
 		tasks[k] = cp
 	}
+	gpuOwnerShareID, gpuOwnerRuntimeID := w.gpuOwnerShareID, w.gpuOwnerRuntimeID
+	gpuOwners := make(map[string]colabOneShareGPUOwner, len(w.shareGPUOwners))
+	for endpoint, owner := range w.shareGPUOwners {
+		gpuOwners[endpoint] = owner
+	}
+	gpuStarts := make(map[string]colabOneShareGPUStart, len(w.shareGPUStarts))
+	for token, start := range w.shareGPUStarts {
+		gpuStarts[token] = start
+	}
+	pendingCommands := make([]string, 0, len(w.shareCommandInflight)+len(w.shareRecoveredCommands))
+	for shareID, count := range w.shareCommandInflight {
+		if count > 0 {
+			pendingCommands = append(pendingCommands, shareID)
+		}
+	}
+	for shareID := range w.shareRecoveredCommands {
+		if w.shareCommandInflight[shareID] == 0 {
+			pendingCommands = append(pendingCommands, shareID)
+		}
+	}
 	w.mu.RUnlock()
 
 	sort.Slice(shares, func(i, j int) bool {
@@ -501,10 +621,15 @@ func (w *ColabOneWebConsole) persistWorkflowShares() error {
 	})
 
 	payload := colabOneWorkflowSharesFile{
-		Version:      workflowShareFileVersion,
-		Shares:       shares,
-		OutputOwners: owners,
-		TrackedTasks: tasks,
+		Version:           workflowShareFileVersion,
+		Shares:            shares,
+		OutputOwners:      owners,
+		TrackedTasks:      tasks,
+		GPUOwnerShareID:   gpuOwnerShareID,
+		GPUOwnerRuntimeID: gpuOwnerRuntimeID,
+		GPUOwners:         gpuOwners,
+		GPUStarts:         gpuStarts,
+		PendingCommands:   pendingCommands,
 	}
 
 	dir := filepath.Dir(filePath)
@@ -742,6 +867,9 @@ func computeWorkflowShareStatus(rec colabOneWorkflowShareRecord, now time.Time) 
 	if rec.ExpiresAt > 0 && !now.Before(time.Unix(rec.ExpiresAt, 0)) {
 		return "expired"
 	}
+	if rec.Paused {
+		return "paused"
+	}
 	return "active"
 }
 
@@ -938,7 +1066,7 @@ func (w *ColabOneWebConsole) buildWorkflowShareSummaryLocked(
 	lanBase string,
 ) ColabOneWorkflowShareSummary {
 	status := computeWorkflowShareStatus(rec, now)
-	canCopy := status == "active" && len(w.shareHMACKey) == workflowShareHMACKeyBytes
+	canCopy := (status == "active" || status == "paused") && len(w.shareHMACKey) == workflowShareHMACKeyBytes
 
 	var shareURL, localURL string
 	usesPublic := false
@@ -958,25 +1086,51 @@ func (w *ColabOneWebConsole) buildWorkflowShareSummaryLocked(
 	if wfIDs == nil {
 		wfIDs = []string{}
 	}
+	allowedGPUs := append([]string{}, rec.AllowedGPUs...)
+	if allowedGPUs == nil {
+		allowedGPUs = []string{}
+	}
+	activeTaskCount := 0
+	if w.shareActiveTaskCounts != nil {
+		activeTaskCount = w.shareActiveTaskCounts[rec.ID]
+	}
+	ownsActiveGPU := w.shareHasGPULocked(rec.ID)
 
 	return ColabOneWorkflowShareSummary{
-		ID:             rec.ID,
-		Label:          rec.Label,
-		Title:          rec.Title,
-		WorkflowIDs:    wfIDs,
-		TTLMode:        rec.TTLMode,
-		SingleUse:      rec.SingleUse,
-		Status:         status,
-		CreatedAt:      rec.CreatedAt,
-		ExpiresAt:      rec.ExpiresAt,
-		RevokedAt:      rec.RevokedAt,
-		ConsumedAt:     rec.ConsumedAt,
-		ActiveSessions: sessionCounts[rec.ID],
-		OutputCount:    outputCounts[rec.ID],
-		URL:            shareURL,
-		LocalURL:       localURL,
-		UsesPublicHost: usesPublic,
-		CanCopyLink:    canCopy,
+		ID:                  rec.ID,
+		Label:               rec.Label,
+		Title:               rec.Title,
+		WorkflowIDs:         wfIDs,
+		TTLMode:             rec.TTLMode,
+		SingleUse:           rec.SingleUse,
+		Status:              status,
+		CreatedAt:           rec.CreatedAt,
+		ExpiresAt:           rec.ExpiresAt,
+		RevokedAt:           rec.RevokedAt,
+		DeleteRequested:     rec.DeleteRequested,
+		ConsumedAt:          rec.ConsumedAt,
+		ActiveSessions:      sessionCounts[rec.ID],
+		OutputCount:         outputCounts[rec.ID],
+		URL:                 shareURL,
+		LocalURL:            localURL,
+		UsesPublicHost:      usesPublic,
+		CanCopyLink:         canCopy,
+		Paused:              rec.Paused,
+		AllowGPUUse:         rec.AllowGPUUse,
+		AllowGPUStart:       rec.AllowGPUUse && rec.AllowGPUStart,
+		CULimit:             rec.CULimit,
+		CUUsed:              roundShareCUDisplay(rec.CUUsed),
+		CUExhausted:         isShareCUExhausted(rec),
+		AllowedGPUs:         allowedGPUs,
+		PreferredGPU:        rec.PreferredGPU,
+		IdleMinutes:         normalizeWorkflowShareIdleMinutes(rec.IdleMinutes),
+		ReleaseMode:         normalizeWorkflowShareReleaseMode(rec.ReleaseMode, rec.CULimit),
+		AllowExternalAPI:    rec.AllowExternalAPI,
+		AllowDownloadOutput: rec.AllowDownloadOutput,
+		AllowDeleteOutput:   rec.AllowDeleteOutput,
+		AllowDriveExport:    rec.AllowDriveExport,
+		ActiveTaskCount:     activeTaskCount,
+		OwnsActiveGPU:       ownsActiveGPU,
 	}
 }
 
@@ -1070,6 +1224,42 @@ func (w *ColabOneWebConsole) createWorkflowShareForRequest(
 		return ColabOneWorkflowShareSummary{}, errors.New("不支持的分享有效期设置")
 	}
 
+	allowGPUUse := true
+	if req.AllowGPUUse != nil {
+		allowGPUUse = *req.AllowGPUUse
+	}
+	allowGPUStart := allowGPUUse
+	if req.AllowGPUStart != nil {
+		allowGPUStart = *req.AllowGPUStart && allowGPUUse
+	}
+	cuLimit := defaultWorkflowShareCULimit
+	if req.CULimit != nil {
+		cuLimit, err = normalizeWorkflowShareCULimit(*req.CULimit)
+		if err != nil {
+			return ColabOneWorkflowShareSummary{}, err
+		}
+	}
+	allowedGPUs, err := normalizeWorkflowShareAllowedGPUs(req.AllowedGPUs)
+	if err != nil {
+		return ColabOneWorkflowShareSummary{}, err
+	}
+	allowExternalAPI := true
+	if req.AllowExternalAPI != nil {
+		allowExternalAPI = *req.AllowExternalAPI
+	}
+	allowDownloadOutput := true
+	if req.AllowDownloadOutput != nil {
+		allowDownloadOutput = *req.AllowDownloadOutput
+	}
+	allowDeleteOutput := true
+	if req.AllowDeleteOutput != nil {
+		allowDeleteOutput = *req.AllowDeleteOutput
+	}
+	allowDriveExport := true
+	if req.AllowDriveExport != nil {
+		allowDriveExport = *req.AllowDriveExport
+	}
+
 	w.workflowShareOpMu.Lock()
 	w.mu.RLock()
 	closed := w.closed
@@ -1132,15 +1322,29 @@ func (w *ColabOneWebConsole) createWorkflowShareForRequest(
 	}
 
 	rec := colabOneWorkflowShareRecord{
-		ID:          shareID,
-		Label:       label,
-		Title:       title,
-		WorkflowIDs: wfIDs,
-		TTLMode:     ttlMode,
-		SingleUse:   singleUse,
-		NonceB64:    nonceB64,
-		CreatedAt:   now.Unix(),
-		ExpiresAt:   expiresAt,
+		ID:                  shareID,
+		Label:               label,
+		Title:               title,
+		WorkflowIDs:         wfIDs,
+		TTLMode:             ttlMode,
+		SingleUse:           singleUse,
+		NonceB64:            nonceB64,
+		CreatedAt:           now.Unix(),
+		ExpiresAt:           expiresAt,
+		PolicyVersion:       workflowSharePolicyVersionCurrent,
+		Paused:              false,
+		AllowGPUUse:         allowGPUUse,
+		AllowGPUStart:       allowGPUStart,
+		CULimit:             cuLimit,
+		CUUsed:              0,
+		QuotaVersion:        1,
+		AllowedGPUs:         allowedGPUs,
+		IdleMinutes:         defaultWorkflowShareIdleMinutes,
+		ReleaseMode:         defaultWorkflowShareReleaseMode,
+		AllowExternalAPI:    allowExternalAPI,
+		AllowDownloadOutput: allowDownloadOutput,
+		AllowDeleteOutput:   allowDeleteOutput,
+		AllowDriveExport:    allowDriveExport,
 	}
 
 	w.mu.Lock()
@@ -1240,7 +1444,6 @@ func (w *ColabOneWebConsole) deleteWorkflowShareForRequest(shareID string, r *ht
 	if !workflowShareIDRe.MatchString(shareID) {
 		return w.workflowSharesStateForRequest(r), errors.New("分享编号无效")
 	}
-
 	w.workflowShareOpMu.Lock()
 	w.mu.Lock()
 	if w.closed {
@@ -1248,64 +1451,45 @@ func (w *ColabOneWebConsole) deleteWorkflowShareForRequest(shareID string, r *ht
 		w.workflowShareOpMu.Unlock()
 		return w.workflowSharesStateForRequest(r), errWebConsoleClosed
 	}
-	existingRec, exists := w.workflowShares[shareID]
+	rec, exists := w.workflowShares[shareID]
 	if !exists {
 		w.mu.Unlock()
 		w.workflowShareOpMu.Unlock()
 		return w.workflowSharesStateForRequest(r), errors.New("未找到对应的工作流分享链接")
 	}
-	backupRec := existingRec
-	backupRec.WorkflowIDs = append([]string(nil), existingRec.WorkflowIDs...)
-	now := w.now()
-	delete(w.workflowShares, shareID)
-	purgedSessions := w.purgeShareSessionsForShareLocked(shareID)
-	for inputID, owner := range w.shareInputs {
-		if owner.shareID == shareID {
-			delete(w.shareInputs, inputID)
-		}
+	w.ensureShareGPULifecycleLocked()
+	rec.DeleteRequested = true
+	if rec.RevokedAt == 0 {
+		rec.RevokedAt = w.now().Unix()
 	}
-	for tid, tt := range w.shareTasks {
-		if tt.ShareID == shareID {
-			delete(w.shareTasks, tid)
-		}
-	}
-	delete(w.sharePreviewOwners, shareID)
+	w.workflowShares[shareID] = rec
+	purged := w.purgeShareSessionsForShareLocked(shareID)
 	w.mu.Unlock()
-
-	if purgedSessions {
+	if purged {
 		w.persistWorkflowShareSessions()
 	}
-	if err := w.persistWorkflowShares(); err != nil {
-		// Restore the record in-memory as revoked so active access stays blocked
-		// and the user can retry deletion instead of hitting "not found" while disk
-		// still retains the un-revoked share.
-		w.mu.Lock()
-		if !w.closed {
-			if backupRec.RevokedAt == 0 {
-				backupRec.RevokedAt = now.Unix()
-			}
-			w.workflowShares[shareID] = backupRec
-		}
-		w.mu.Unlock()
-		w.workflowShareOpMu.Unlock()
-		desktopState := w.WorkflowSharesState()
-		w.emitWorkflowSharesChange(desktopState)
-		if r != nil {
-			return w.workflowSharesStateForRequest(r), err
-		}
-		return desktopState, err
-	}
+	err := w.persistWorkflowShares()
 	w.workflowShareOpMu.Unlock()
-
-	w.logActivity(fmt.Sprintf("已删除工作流分享记录 %s", shareID), "info")
-	desktopState := w.WorkflowSharesState()
-	w.emitWorkflowSharesChange(desktopState)
-	if r != nil {
-		return w.workflowSharesStateForRequest(r), nil
+	if err != nil {
+		w.emitWorkflowSharesChange(w.WorkflowSharesState())
+		return w.workflowSharesStateForRequest(r), err
 	}
-	return desktopState, nil
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	_, _, stopErr := w.stopShareActiveResources(ctx, shareID, true, false, true, "分享已删除，正在释放对应 GPU 实例")
+	cancel()
+	finished, finishErr := w.finalizeDeletedWorkflowShare(shareID)
+	w.emitWorkflowSharesChange(w.WorkflowSharesState())
+	if finishErr != nil {
+		return w.workflowSharesStateForRequest(r), finishErr
+	}
+	if !finished {
+		if stopErr != nil {
+			return w.workflowSharesStateForRequest(r), stopErr
+		}
+		return w.workflowSharesStateForRequest(r), errors.New("分享已撤销，正在停止关联任务与 GPU；确认停止后将自动删除记录")
+	}
+	return w.workflowSharesStateForRequest(r), nil
 }
-
 func (w *ColabOneWebConsole) purgeShareSessionsForShareLocked(shareID string) bool {
 	removed := false
 	for digest, s := range w.shareSessions {
@@ -1700,6 +1884,16 @@ func (w *ColabOneWebConsole) recordShareTask(
 	remoteCreatedAt float64,
 	fallbackClosed bool,
 ) {
+	w.recordShareTaskWithOptions(shareID, taskID, workflowID, hostRuntimeID, preExisting, remoteCreatedAt, fallbackClosed, false)
+}
+
+func (w *ColabOneWebConsole) recordShareTaskWithOptions(
+	shareID, taskID, workflowID, hostRuntimeID string,
+	preExisting []string,
+	remoteCreatedAt float64,
+	fallbackClosed bool,
+	localAPI bool,
+) {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" || !workflowShareIDRe.MatchString(shareID) {
 		return
@@ -1711,7 +1905,7 @@ func (w *ColabOneWebConsole) recordShareTask(
 		w.mu.Unlock()
 		return
 	}
-	if wfID != "" {
+	if wfID != "" && !localAPI {
 		// Starting a newer workflow run closes fallback on any older finished guest workflow task.
 		for tid, tt := range w.shareTasks {
 			if tid != taskID && tt.WorkflowID != "" && tt.FinishedAt > 0 && !tt.FallbackClosed {
@@ -1728,6 +1922,7 @@ func (w *ColabOneWebConsole) recordShareTask(
 		ShareID:              shareID,
 		WorkflowID:           wfID,
 		HostRuntimeID:        strings.TrimSpace(hostRuntimeID),
+		LocalAPI:             localAPI,
 		StartedAt:            now.Unix(),
 		RemoteCreatedAt:      remoteCreatedAt,
 		FallbackClosed:       fallbackClosed,
@@ -1818,18 +2013,26 @@ func (w *ColabOneWebConsole) requireShareLiveOutput(ctx context.Context, shareID
 	if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
 		return http.StatusBadRequest, "当前算力服务暂未就绪，暂不可访问该作品文件"
 	}
-	if strings.TrimSpace(shareAsString(shareAsMap(snap["runtime"])["state"])) != "ready" {
-		return http.StatusBadRequest, "当前算力服务暂未就绪，暂不可访问该作品文件"
-	}
+	runtimeReady := strings.TrimSpace(shareAsString(shareAsMap(snap["runtime"])["state"])) == "ready"
 	for _, rawOut := range shareAsSlice(snap["comfy_outputs"]) {
 		om := shareAsMap(rawOut)
 		if om == nil || strings.TrimSpace(shareAsString(om["id"])) != outID {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(shareAsString(om["storage"])), "drive") {
+		storage := strings.ToLower(strings.TrimSpace(shareAsString(om["storage"])))
+		if storage == "drive" {
 			return http.StatusForbidden, "该作品已归档至宿主云盘，分享模式下不可访问"
 		}
+		if storage == "local_api" {
+			return 0, ""
+		}
+		if !runtimeReady {
+			return http.StatusBadRequest, "当前算力服务暂未就绪，暂不可访问该作品文件"
+		}
 		return 0, ""
+	}
+	if !runtimeReady {
+		return http.StatusBadRequest, "当前算力服务暂未就绪，暂不可访问该作品文件"
 	}
 	return http.StatusNotFound, "作品文件不存在或已清理"
 }
@@ -1979,13 +2182,13 @@ func (w *ColabOneWebConsole) reconcileShareOutputsMap(snap map[string]any, stamp
 				w.shareTasks[tid] = tt
 				tasksChanged = true
 			}
-		} else if tt.FinishedAt == 0 && hostState == "ready" {
-			if tt.HostRuntimeID != "" && currentHostRuntimeID != "" && tt.HostRuntimeID != currentHostRuntimeID {
+		} else if tt.FinishedAt == 0 && (hostState == "ready" || tt.LocalAPI) {
+			if !tt.LocalAPI && tt.HostRuntimeID != "" && currentHostRuntimeID != "" && tt.HostRuntimeID != currentHostRuntimeID {
 				tt.FinishedAt = nowUnix
 				tt.FallbackClosed = true
 				w.shareTasks[tid] = tt
 				tasksChanged = true
-			} else if (tt.HostRuntimeID == "" || tt.HostRuntimeID == currentHostRuntimeID) && nowUnix-tt.StartedAt > 30 {
+			} else if (tt.LocalAPI || tt.HostRuntimeID == "" || tt.HostRuntimeID == currentHostRuntimeID) && nowUnix-tt.StartedAt > 30 {
 				tt.FinishedAt = nowUnix
 				w.shareTasks[tid] = tt
 				tasksChanged = true
@@ -2051,6 +2254,10 @@ func (w *ColabOneWebConsole) reconcileShareOutputsMap(snap map[string]any, stamp
 		}
 
 		if owner, owned := w.shareOutputOwners[outID]; owned {
+			if populateShareOutputOwnerMeta(&owner, outMap) {
+				w.shareOutputOwners[outID] = owner
+				ownersChanged = true
+			}
 			if stampHostFields {
 				label := resolveShareLabelLocked(owner.ShareID, owner.ShareLabel)
 				outMap["share_id"] = owner.ShareID
@@ -2133,11 +2340,14 @@ func (w *ColabOneWebConsole) reconcileShareOutputsMap(snap map[string]any, stamp
 				delete(w.shareOutputOwners, oldestID)
 			}
 			label := resolveShareLabelLocked(matchedTask.ShareID, "")
-			w.shareOutputOwners[outID] = colabOneShareOutputOwner{
+			newOwner := colabOneShareOutputOwner{
 				ShareID:    matchedTask.ShareID,
 				ShareLabel: label,
 				CreatedAt:  createdInt,
+				TaskID:     strings.TrimSpace(matchedTask.TaskID),
 			}
+			populateShareOutputOwnerMeta(&newOwner, outMap)
+			w.shareOutputOwners[outID] = newOwner
 			ownersChanged = true
 			if stampHostFields {
 				outMap["share_id"] = matchedTask.ShareID
@@ -2670,9 +2880,13 @@ func (w *ColabOneWebConsole) handleShareCapabilities(rw http.ResponseWriter, sha
 		ShareID:              rec.ID,
 		Title:                rec.Title,
 		AllowedWorkflowIDs:   expanded,
-		CanDownloadOutput:    true,
-		CanDeleteOutput:      true,
-		CanExportToHostDrive: true,
+		Paused:               rec.Paused,
+		AllowGPUUse:          rec.AllowGPUUse,
+		AllowGPUStart:        rec.AllowGPUUse && rec.AllowGPUStart,
+		AllowExternalAPI:     rec.AllowExternalAPI,
+		CanDownloadOutput:    rec.AllowDownloadOutput,
+		CanDeleteOutput:      rec.AllowDeleteOutput,
+		CanExportToHostDrive: rec.AllowDriveExport,
 	})
 }
 
@@ -2700,16 +2914,26 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 	// Reconcile output ownership in-place without re-encoding the full host snapshot.
 	w.reconcileShareOutputsMap(hostSnap, false)
 
-	w.mu.RLock()
+	hostRuntime := shareAsMap(hostSnap["runtime"])
+	hostState := strings.TrimSpace(shareAsString(hostRuntime["state"]))
+	if hostState == "" {
+		hostState = "stopped"
+	}
+	hostRuntimeID := strings.TrimSpace(shareAsString(hostRuntime["id"]))
+	hostOp, hostOpActive := shareSnapshotOperation(hostSnap)
+
+	w.mu.Lock()
 	rec, exists := w.workflowShares[shareID]
 	if !exists || rec.RevokedAt > 0 {
-		w.mu.RUnlock()
+		w.mu.Unlock()
 		writeJSONError(rw, http.StatusUnauthorized, "分享会话已失效")
 		return
 	}
 	hmacKeyCopy := append([]byte(nil), w.shareHMACKey...)
 	entryIDs := append([]string{}, rec.WorkflowIDs...)
 	shareTitle := rec.Title
+	ownsActiveGPU := hostState == "ready" && w.ownsShareGPULocked(shareID, hostRuntimeID)
+	startingByThisShare := w.gpuStartShareID == shareID && hostOpActive
 	ownedOutputs := make(map[string]bool)
 	for outID, owner := range w.shareOutputOwners {
 		if owner.ShareID == shareID {
@@ -2722,7 +2946,7 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 			ownedTasks[tid] = true
 		}
 	}
-	w.mu.RUnlock()
+	w.mu.Unlock()
 
 	expandedIDs := expandWorkflowShareIDs(entryIDs)
 	allowedSet := make(map[string]bool, len(expandedIDs))
@@ -2731,17 +2955,13 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 	}
 	allowsDH := allowsDigitalHumanWorkflow(expandedIDs)
 
-	hostRuntime := shareAsMap(hostSnap["runtime"])
-	hostState := strings.TrimSpace(shareAsString(hostRuntime["state"]))
-	if hostState == "" {
-		hostState = "stopped"
-	}
 	hostDriveConnected := shareAsBool(shareAsMap(hostRuntime["drive"])["connected"])
-	driveExportReady := hostState == "ready" && hostDriveConnected && runtimeSupportsCapability(hostRuntime, "comfyui_drive_export")
+	driveExportReady := rec.AllowDriveExport && hostState == "ready" && hostDriveConnected && runtimeSupportsCapability(hostRuntime, "comfyui_drive_export")
+	localAPIDriveExportReady := rec.AllowDriveExport && workflowShareHostDirectDriveReady(hostSnap)
 
 	guestRuntimeID := ""
 	if hostState == "ready" {
-		guestRuntimeID = deriveGuestRuntimeID(hmacKeyCopy, shareID, shareAsString(hostRuntime["id"]))
+		guestRuntimeID = deriveGuestRuntimeID(hmacKeyCopy, shareID, hostRuntimeID)
 	}
 
 	guestRuntime := map[string]any{
@@ -2763,6 +2983,23 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 		}
 	}
 
+	if hostOpActive && rec.AllowGPUUse && rec.AllowGPUStart && (startingByThisShare || ownsActiveGPU || hostState != "ready") {
+		opOut := map[string]any{
+			"active":      true,
+			"progress":    shareAsFloat64(hostOp["progress"]),
+			"cancellable": startingByThisShare && shareAsBool(hostOp["cancellable"]),
+		}
+		if titleStr := strings.TrimSpace(shareAsString(hostOp["title"])); titleStr != "" && !containsGuestSensitiveBridgeHint(titleStr) {
+			opOut["title"] = titleStr
+		} else {
+			opOut["title"] = "正在调度云端 GPU 实例"
+		}
+		if detailStr := strings.TrimSpace(shareAsString(hostOp["detail"])); detailStr != "" && !containsGuestSensitiveBridgeHint(detailStr) {
+			opOut["detail"] = detailStr
+		}
+		guestRuntime["operation"] = opOut
+	}
+
 	queueSupported := runtimeExplicitlySupportsCapability(hostRuntime, "comfyui_workflow_queue")
 	hostComfy := shareAsMap(hostRuntime["comfyui"])
 	hostAutoReleaseArmed := isHostAutoReleaseArmed(hostRuntime)
@@ -2773,6 +3010,9 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 	for _, rawTask := range rawHostTasks {
 		tm := shareAsMap(rawTask)
 		if tm == nil {
+			continue
+		}
+		if shareAsBool(tm["local_api"]) {
 			continue
 		}
 		if strings.TrimSpace(shareAsString(tm["kind"])) != "comfyui_run" {
@@ -2806,6 +3046,7 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 	hasGuestComfyRunTask := false
 	hasAnyComfyRunTask := false
 	queueRunningOther := false
+	hasOtherActiveGPUTask := false
 	for _, rawTask := range rawHostTasks {
 		tm := shareAsMap(rawTask)
 		if tm == nil {
@@ -2814,17 +3055,18 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 		tid := strings.TrimSpace(shareAsString(tm["id"]))
 		kind := strings.TrimSpace(shareAsString(tm["kind"]))
 		state := strings.ToLower(strings.TrimSpace(shareAsString(tm["state"])))
+		isLocalAPI := shareAsBool(tm["local_api"])
 		isRunning := state == "running"
 		isQueued := state == "queued"
-		if kind == "comfyui_run" && (isRunning || isQueued) {
+		if !isLocalAPI && kind == "comfyui_run" && (isRunning || isQueued) {
 			hasAnyComfyRunTask = true
 		}
 		if ownedTasks[tid] {
-			if isRunning && kind == "comfyui_run" {
+			if !isLocalAPI && isRunning && kind == "comfyui_run" {
 				hasGuestComfyRunTask = true
 			}
 			sanitized := sanitizeGuestTaskMap(tm)
-			if isQueued && kind == "comfyui_run" {
+			if !isLocalAPI && isQueued && kind == "comfyui_run" {
 				if ahead, ok := queueAheadByID[tid]; ok {
 					sanitized["queue_ahead"] = ahead
 				}
@@ -2833,6 +3075,12 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 			}
 			guestTasks = append(guestTasks, sanitized)
 			continue
+		}
+		if isLocalAPI {
+			continue
+		}
+		if isRunning || isQueued {
+			hasOtherActiveGPUTask = true
 		}
 		if isRunning {
 			if kind == "comfyui_run" {
@@ -2879,17 +3127,45 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 		comfyQueuePending := int(shareAsFloat64(hostComfy["queue_pending"]))
 		if !hasAnyComfyRunTask && (comfyQueueRunning > 0 || comfyQueuePending > 0) {
 			busyOther = true
+			hasOtherActiveGPUTask = true
 		}
 		if !hasGuestComfyRunTask && (comfyQueueRunning > 0 || comfyQueuePending > 0) {
 			comfyOut["queue_running"] = 0
 			comfyOut["queue_pending"] = 0
 		}
+		if ownsActiveGPU {
+			if ar := shareAsMap(hostComfy["auto_release"]); ar != nil {
+				arOut := map[string]any{
+					"enabled": shareAsBool(ar["enabled"]),
+					"state":   strings.TrimSpace(shareAsString(ar["state"])),
+				}
+				if msg := strings.TrimSpace(shareAsString(ar["message"])); msg != "" && !containsGuestSensitiveBridgeHint(msg) {
+					arOut["message"] = msg
+				}
+				comfyOut["auto_release"] = arOut
+			}
+		}
 		guestRuntime["comfyui"] = comfyOut
 	}
 
 	if hostIdle := shareAsMap(hostRuntime["idle"]); hostIdle != nil {
+		idleOut := map[string]any{}
 		if serverTime, ok := hostIdle["server_time"]; ok {
-			guestRuntime["idle"] = map[string]any{"server_time": serverTime}
+			idleOut["server_time"] = serverTime
+		}
+		if ownsActiveGPU {
+			if rem, ok := hostIdle["remaining_seconds"]; ok {
+				idleOut["remaining_seconds"] = rem
+			}
+			if timeoutSec, ok := hostIdle["timeout_seconds"]; ok {
+				idleOut["timeout_seconds"] = timeoutSec
+			}
+			if rm, ok := hostIdle["release_mode"]; ok {
+				idleOut["release_mode"] = rm
+			}
+		}
+		if len(idleOut) > 0 {
+			guestRuntime["idle"] = idleOut
 		}
 	}
 
@@ -2912,47 +3188,113 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 	}
 
 	guestOutputs := make([]map[string]any, 0)
-	if hostState == "ready" {
-		for _, rawOut := range shareAsSlice(hostSnap["comfy_outputs"]) {
-			outMap := shareAsMap(rawOut)
-			if outMap == nil {
-				continue
+	for _, rawOut := range shareAsSlice(hostSnap["comfy_outputs"]) {
+		outMap := shareAsMap(rawOut)
+		if outMap == nil {
+			continue
+		}
+		outID := strings.TrimSpace(shareAsString(outMap["id"]))
+		if !ownedOutputs[outID] {
+			continue
+		}
+		storage := strings.ToLower(strings.TrimSpace(shareAsString(outMap["storage"])))
+		if storage == "drive" {
+			continue
+		}
+		if storage != "local_api" && hostState != "ready" {
+			continue
+		}
+		cleanOut := make(map[string]any, len(guestAllowedOutputFields))
+		for _, k := range guestAllowedOutputFields {
+			if v, ok := outMap[k]; ok {
+				cleanOut[k] = v
 			}
-			outID := strings.TrimSpace(shareAsString(outMap["id"]))
-			if !ownedOutputs[outID] {
-				continue
-			}
-			if strings.EqualFold(strings.TrimSpace(shareAsString(outMap["storage"])), "drive") {
-				continue
-			}
-			cleanOut := make(map[string]any, len(guestAllowedOutputFields))
-			for _, k := range guestAllowedOutputFields {
-				if v, ok := outMap[k]; ok {
-					cleanOut[k] = v
+		}
+		if shareAsBool(outMap["drive_exported"]) {
+			cleanOut["drive_exported"] = true
+		} else {
+			delete(cleanOut, "drive_exported")
+		}
+		guestOutputs = append(guestOutputs, cleanOut)
+	}
+
+	var guestAIProviders map[string]any
+	if rec.AllowExternalAPI && w.opts.CallBridge != nil {
+		if rawProv, provErr := w.opts.CallBridge(r.Context(), "ai.providers.get", map[string]any{
+			"_share_id": shareID,
+		}); provErr == nil && strings.TrimSpace(rawProv) != "" {
+			var provMap map[string]any
+			if json.Unmarshal([]byte(rawProv), &provMap) == nil && provMap != nil {
+				filtered := map[string]any{}
+				if oai := shareAsMap(provMap["openai"]); oai != nil {
+					filtered["openai"] = oai
+				}
+				if volc := shareAsMap(provMap["volcengine"]); volc != nil {
+					filtered["volcengine"] = volc
+				}
+				if len(filtered) > 0 {
+					guestAIProviders = filtered
 				}
 			}
-			if shareAsBool(outMap["drive_exported"]) {
-				cleanOut["drive_exported"] = true
-			} else {
-				delete(cleanOut, "drive_exported")
-			}
-			guestOutputs = append(guestOutputs, cleanOut)
 		}
 	}
 
+	effectiveGPUs := effectiveWorkflowShareAllowedGPUs(rec.AllowedGPUs)
+	preferredGPU := rec.PreferredGPU
+	if preferredGPU == "" || !stringSliceContains(effectiveGPUs, preferredGPU) {
+		hostDefaultGPU := strings.ToUpper(strings.TrimSpace(shareAsString(shareAsMap(hostSnap["settings"])["gpu"])))
+		if hostDefaultGPU != "" && stringSliceContains(effectiveGPUs, hostDefaultGPU) {
+			preferredGPU = hostDefaultGPU
+		} else if len(effectiveGPUs) > 0 {
+			preferredGPU = effectiveGPUs[0]
+		}
+	}
+	hourlyRate := 0.0
+	if hostState == "ready" && rec.AllowGPUUse {
+		if rVal := shareAsFloat64(shareAsMap(hostSnap["account"])["rate"]); rVal > 0 {
+			hourlyRate = rVal
+		}
+	}
+	canAutoRelease := rec.AllowGPUUse && rec.AllowGPUStart && !rec.Paused && ownsActiveGPU &&
+		hostDriveConnected && runtimeSupportsCapability(hostRuntime, "comfyui_workflow_auto_release")
+	canStopGPU := rec.AllowGPUUse && rec.AllowGPUStart && !rec.Paused && ownsActiveGPU &&
+		!busyOther && !hasOtherActiveGPUTask
+
 	guestSnap := map[string]any{
 		"share": map[string]any{
-			"id":                      shareID,
-			"title":                   shareTitle,
-			"allowed_workflow_ids":    expandedIDs,
-			"workflow_entry_ids":      entryIDs,
-			"busy_other":              busyOther,
-			"drive_export_ready":      driveExportReady,
-			"queue_supported":         queueSupported,
-			"queue_limit":             wfQueueLimit,
-			"queue_pending":           wfQueuePending,
-			"queue_running_other":     queueRunningOther,
-			"host_auto_release_armed": hostAutoReleaseArmed,
+			"id":                           shareID,
+			"title":                        shareTitle,
+			"allowed_workflow_ids":         expandedIDs,
+			"workflow_entry_ids":           entryIDs,
+			"busy_other":                   busyOther,
+			"drive_export_ready":           driveExportReady,
+			"local_api_drive_export_ready": localAPIDriveExportReady,
+			"queue_supported":              queueSupported,
+			"queue_limit":                  wfQueueLimit,
+			"queue_pending":                wfQueuePending,
+			"queue_running_other":          queueRunningOther,
+			"host_auto_release_armed":      hostAutoReleaseArmed && !ownsActiveGPU,
+			"paused":                       rec.Paused,
+			"allow_gpu_use":                rec.AllowGPUUse,
+			"allow_gpu_start":              rec.AllowGPUUse && rec.AllowGPUStart,
+			"cu_limit":                     rec.CULimit,
+			"cu_used":                      roundShareCUDisplay(rec.CUUsed),
+			"cu_exhausted":                 isShareCUExhausted(rec),
+			"rate_per_hour":                hourlyRate,
+			"allowed_gpus":                 effectiveGPUs,
+			"preferred_gpu":                preferredGPU,
+			"idle_minutes":                 normalizeWorkflowShareIdleMinutes(rec.IdleMinutes),
+			"release_mode":                 normalizeWorkflowShareReleaseMode(rec.ReleaseMode, rec.CULimit),
+			"can_never_release":            rec.CULimit > 0,
+			"owns_active_gpu":              ownsActiveGPU,
+			"starting_by_this_share":       startingByThisShare,
+			"can_stop_gpu":                 canStopGPU,
+			"can_auto_release":             canAutoRelease,
+			"allow_external_api":           rec.AllowExternalAPI,
+			"can_download_output":          rec.AllowDownloadOutput,
+			"can_delete_output":            rec.AllowDeleteOutput,
+			"can_export_to_host_drive":     rec.AllowDriveExport,
+			"host_account_logged_in":       shareAsBool(shareAsMap(hostSnap["account"])["logged_in"]),
 		},
 		"runtime":       guestRuntime,
 		"workflows":     guestWorkflows,
@@ -2963,6 +3305,9 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 		"account":       map[string]any{"logged_in": false},
 		"setup":         map[string]any{"colab": false, "drive": false, "hf": false},
 		"settings":      map[string]any{},
+	}
+	if guestAIProviders != nil {
+		guestSnap["ai_providers"] = guestAIProviders
 	}
 
 	rawBytes, err := encodeJSONNoEscape(guestSnap)
@@ -3006,7 +3351,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 
 	bodyLimit := normalLimit
 	var releaseUploadSlot func()
-	if peekCommandAction(prefix) == "comfyui.input.upload" {
+	if isShareMediaUploadCommand(peekCommandAction(prefix)) {
 		bodyLimit = mediaLimit
 		var acquired bool
 		releaseUploadSlot, acquired = w.acquireShareUploadSlot(r.Context())
@@ -3042,7 +3387,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 	}
 
 	action := strings.TrimSpace(req.Action)
-	if cr.n > normalLimit && action != "comfyui.input.upload" {
+	if cr.n > normalLimit && !isShareMediaUploadCommand(action) {
 		writeJSONError(rw, http.StatusRequestEntityTooLarge, "请求体超出限制")
 		return
 	}
@@ -3053,6 +3398,8 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 
 	w.mu.RLock()
 	rec, exists := w.workflowShares[shareID]
+	gpuStartToken, gpuStarting := w.shareGPUStartLocked(shareID)
+	forbidLoopback := !w.shareAllowLoopbackForTest
 	w.mu.RUnlock()
 	if !exists || rec.RevokedAt > 0 {
 		writeJSONError(rw, http.StatusUnauthorized, "分享会话已失效")
@@ -3064,10 +3411,32 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		allowedSet[id] = true
 	}
 	allowsDH := allowsDigitalHumanWorkflow(expandedIDs)
+	allowsFashion := allowedSet["fashion-tryon-h3"]
 
 	payload := req.Payload
 	if payload == nil {
 		payload = map[string]any{}
+	}
+	stripShareInternalPayloadKeys(payload)
+	commandCtx, commandID, commandErr := w.beginShareCommandContext(r.Context(), shareID, action, payload)
+	if commandErr != nil {
+		writeJSONError(rw, http.StatusUnauthorized, commandErr.Error())
+		return
+	}
+	r = r.WithContext(commandCtx)
+	defer w.endShareCommandContext(shareID, commandID)
+
+	// Block all mutating commands while share is paused.
+	if rec.Paused {
+		switch action {
+		case "ai.providers.get", "fashion.models.list", "fashion.models.asset",
+			"comfyui.tts.preview.cache.lookup", "comfyui.tts.preview.cache.read",
+			"comfyui.output.asset":
+			// Read-only commands allowed while paused.
+		default:
+			writeJSONError(rw, http.StatusForbidden, "当前分享已被分享者临时暂停，暂不可执行该操作")
+			return
+		}
 	}
 
 	writeBridgeErr := func(err error) {
@@ -3091,6 +3460,10 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 
 	switch action {
 	case "comfyui.start":
+		if status, msg := checkShareGPUAllowed(rec, false, false); status != 0 {
+			writeJSONError(rw, status, msg)
+			return
+		}
 		snapRaw, snapErr := w.opts.CallBridge(r.Context(), "snapshot", nil)
 		if snapErr != nil {
 			if errors.Is(snapErr, context.DeadlineExceeded) {
@@ -3159,11 +3532,16 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		return
 
 	case "comfyui.run":
+		if status, msg := checkShareGPUAllowed(rec, false, false); status != 0 {
+			writeJSONError(rw, status, msg)
+			return
+		}
 		wfID := strings.TrimSpace(shareAsString(payload["workflow_id"]))
 		if wfID == "" || !allowedSet[wfID] {
 			writeJSONError(rw, http.StatusForbidden, "当前分享链接未授权运行该工作流")
 			return
 		}
+		wantAutoRelease := shareAsBool(payload["auto_release_after_sync"])
 		cleanPayload := cloneShallowMap(payload)
 		delete(cleanPayload, "auto_release_after_sync")
 		delete(cleanPayload, "hf_token")
@@ -3251,10 +3629,19 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 				return
 			}
 		}
-		// Always mark guest workflow runs with skip_auto_release so they can never
-		// trigger or disarm host workflow_auto_release (controller strips this flag
-		// automatically when targeting older remotes without comfyui_share_guard).
-		cleanPayload["skip_auto_release"] = true
+		// Allow guest auto_release_after_sync ONLY when this share owns the active GPU
+		// and host Drive is connected; otherwise always set skip_auto_release so guests
+		// never trigger or disarm host workflow_auto_release.
+		ownsActiveGPU := strings.TrimSpace(shareAsString(rt["state"])) == "ready" &&
+			hostRuntimeID != "" &&
+			w.ownsShareGPU(shareID, hostRuntimeID)
+		if wantAutoRelease && ownsActiveGPU && rec.AllowGPUStart &&
+			shareAsBool(shareAsMap(rt["drive"])["connected"]) &&
+			runtimeSupportsCapability(rt, "comfyui_workflow_auto_release") {
+			cleanPayload["auto_release_after_sync"] = true
+		} else {
+			cleanPayload["skip_auto_release"] = true
+		}
 
 		res, err := w.opts.CallBridge(r.Context(), "comfyui.run", cleanPayload)
 		if err != nil {
@@ -3287,8 +3674,9 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, http.StatusForbidden, "无权取消该任务")
 			return
 		}
-		res, err := w.opts.CallBridge(r.Context(), "task.cancel", map[string]any{"id": tid})
-		if err != nil {
+		requestCancelled := w.cancelShareFashionModelRequest(shareID, tid)
+		res, err := w.opts.CallBridge(r.Context(), "task.cancel", w.shareTaskCancelPayload(shareID, tid))
+		if err != nil && !requestCancelled {
 			writeBridgeErr(err)
 			return
 		}
@@ -3402,6 +3790,10 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		return
 
 	case "comfyui.tts.preview":
+		if status, msg := checkShareGPUAllowed(rec, false, false); status != 0 {
+			writeJSONError(rw, status, msg)
+			return
+		}
 		if !allowsDH {
 			writeJSONError(rw, http.StatusForbidden, "当前分享链接未开放数字人语音试听功能")
 			return
@@ -3557,6 +3949,10 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		return
 
 	case "comfyui.output.delete":
+		if !rec.AllowDeleteOutput {
+			writeJSONError(rw, http.StatusForbidden, "当前分享未开放删除作品权限")
+			return
+		}
 		outID := strings.TrimSpace(shareAsString(payload["id"]))
 		if status, msg := w.requireShareLiveOutput(r.Context(), shareID, outID); status != 0 {
 			writeJSONError(rw, status, msg)
@@ -3575,6 +3971,10 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		return
 
 	case "comfyui.output.export_drive":
+		if !rec.AllowDriveExport {
+			writeJSONError(rw, http.StatusForbidden, "当前分享未开放导出至宿主云盘权限")
+			return
+		}
 		outID := strings.TrimSpace(shareAsString(payload["id"]))
 		if !outputIDRe.MatchString(outID) {
 			writeJSONError(rw, http.StatusBadRequest, "输出文件 ID 无效")
@@ -3599,26 +3999,40 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			return
 		}
 		rt := shareAsMap(snap["runtime"])
-		if strings.TrimSpace(shareAsString(rt["state"])) != "ready" || !shareAsBool(shareAsMap(rt["drive"])["connected"]) {
-			writeJSONError(rw, http.StatusBadRequest, "宿主机尚未连接云盘，暂不可保存到宿主云盘")
-			return
-		}
-		if !runtimeSupportsCapability(rt, "comfyui_drive_export") {
-			writeJSONError(rw, http.StatusBadRequest, "宿主机当前算力版本暂不支持保存到宿主云盘")
-			return
-		}
+		rtReady := strings.TrimSpace(shareAsString(rt["state"])) == "ready"
+		driveConnected := shareAsBool(shareAsMap(rt["drive"])["connected"])
 		liveFound := false
+		isLocalAPIOut := false
 		for _, rawOut := range shareAsSlice(snap["comfy_outputs"]) {
 			om := shareAsMap(rawOut)
 			if om == nil || strings.TrimSpace(shareAsString(om["id"])) != outID {
 				continue
 			}
-			if strings.EqualFold(strings.TrimSpace(shareAsString(om["storage"])), "drive") {
+			storage := strings.ToLower(strings.TrimSpace(shareAsString(om["storage"])))
+			if storage == "drive" {
 				writeJSONError(rw, http.StatusForbidden, "该作品已归档至宿主云盘，分享模式下不可访问")
 				return
 			}
+			if storage == "local_api" {
+				isLocalAPIOut = true
+			}
 			liveFound = true
 			break
+		}
+		if isLocalAPIOut {
+			if !workflowShareHostDirectDriveReady(snap) {
+				writeJSONError(rw, http.StatusBadRequest, "宿主机尚未连接云盘，暂不可保存到宿主云盘")
+				return
+			}
+		} else {
+			if !rtReady || !driveConnected {
+				writeJSONError(rw, http.StatusBadRequest, "宿主机尚未连接云盘，暂不可保存到宿主云盘")
+				return
+			}
+			if !runtimeSupportsCapability(rt, "comfyui_drive_export") {
+				writeJSONError(rw, http.StatusBadRequest, "宿主机当前算力版本暂不支持保存到宿主云盘")
+				return
+			}
 		}
 		if !liveFound {
 			writeJSONError(rw, http.StatusNotFound, "作品文件不存在或已清理")
@@ -3642,6 +4056,605 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			"ok":             true,
 			"already_exists": alreadyExists,
 		})
+		return
+
+	case "ai.providers.get", "ai.providers.save", "ai.providers.clear", "ai.providers.test":
+		if !rec.AllowExternalAPI {
+			writeJSONError(rw, http.StatusForbidden, "当前分享未开放外部官方 API 配置权限")
+			return
+		}
+		scoped := cloneShallowMap(payload)
+		scoped["_share_id"] = shareID
+		scoped["_forbid_loopback"] = forbidLoopback
+		res, err := w.opts.CallBridge(r.Context(), action, scoped)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		writeRawJSON(res)
+		return
+
+	case "ai.prompts.generate":
+		if !rec.AllowExternalAPI {
+			writeJSONError(rw, http.StatusForbidden, "当前分享未开放外部官方 API 功能")
+			return
+		}
+		scoped := cloneShallowMap(payload)
+		scoped["_share_id"] = shareID
+		scoped["_forbid_loopback"] = forbidLoopback
+		res, err := w.opts.CallBridge(r.Context(), "ai.prompts.generate", scoped)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		writeRawJSON(res)
+		return
+
+	case "fashion.models.list", "fashion.models.save", "fashion.models.delete", "fashion.models.asset":
+		if !allowsFashion {
+			writeJSONError(rw, http.StatusForbidden, "当前分享链接未授权 AI 模特换装工作流")
+			return
+		}
+		if action == "fashion.models.save" && releaseUploadSlot == nil {
+			var acquired bool
+			releaseUploadSlot, acquired = w.acquireShareUploadSlot(r.Context())
+			if !acquired {
+				rw.Header().Set("Retry-After", "2")
+				writeJSONError(rw, http.StatusTooManyRequests, "当前上传任务较多，请稍后再试")
+				return
+			}
+			defer releaseUploadSlot()
+		}
+		scoped := cloneShallowMap(payload)
+		scoped["_share_id"] = shareID
+		scoped["_forbid_loopback"] = forbidLoopback
+		res, err := w.opts.CallBridge(r.Context(), action, scoped)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		writeRawJSON(res)
+		return
+
+	case "fashion.model.generate_hero", "fashion.model.generate_views":
+		if !allowsFashion {
+			writeJSONError(rw, http.StatusForbidden, "当前分享链接未授权 AI 模特换装工作流")
+			return
+		}
+		engine := strings.ToLower(strings.TrimSpace(shareAsString(payload["engine"])))
+		isAPI := engine == "api_volcengine" || engine == "api_openai"
+		hostRuntimeID := ""
+		if isAPI {
+			if !rec.AllowExternalAPI {
+				writeJSONError(rw, http.StatusForbidden, "当前分享未开放外部官方 API 功能")
+				return
+			}
+		} else if status, msg := checkShareGPUAllowed(rec, false, false); status != 0 {
+			writeJSONError(rw, status, msg)
+			return
+		}
+		requestCtx, taskID, err := w.beginShareFashionModelTask(r.Context(), shareID, "", isAPI)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		defer w.finishShareFashionModelTask(taskID)
+		if !isAPI {
+			snapRaw, snapErr := w.opts.CallBridge(requestCtx, "snapshot", nil)
+			if snapErr != nil {
+				writeBridgeErr(snapErr)
+				return
+			}
+			var snap map[string]any
+			if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+				writeJSONError(rw, http.StatusServiceUnavailable, "无法确认宿主机当前运行状态，请稍后再试")
+				return
+			}
+			rt := shareAsMap(snap["runtime"])
+			if strings.TrimSpace(shareAsString(rt["state"])) != "ready" {
+				writeJSONError(rw, http.StatusBadRequest, "当前算力服务暂未就绪，请先启动云端 GPU")
+				return
+			}
+			if !runtimeExplicitlySupportsCapability(rt, "comfyui_fashion_model_gen_task_id") {
+				writeJSONError(rw, http.StatusBadRequest, "宿主机当前算力版本暂不支持分享模特生成任务管理，请联系分享者升级算力服务后再试")
+				return
+			}
+			hostRuntimeID = strings.TrimSpace(shareAsString(rt["id"]))
+			if err := w.bindShareFashionModelTaskRuntime(taskID, hostRuntimeID); err != nil {
+				writeBridgeErr(err)
+				return
+			}
+			if isHostBusyWithExclusiveWorkload(rt) {
+				writeJSONError(rw, http.StatusConflict, "云端算力当前正忙，暂不可执行该操作，请稍后再试")
+				return
+			}
+		}
+		if action == "fashion.model.generate_views" && releaseUploadSlot == nil {
+			var acquired bool
+			releaseUploadSlot, acquired = w.acquireShareUploadSlot(requestCtx)
+			if !acquired {
+				rw.Header().Set("Retry-After", "2")
+				writeJSONError(rw, http.StatusTooManyRequests, "当前上传任务较多，请稍后再试")
+				return
+			}
+			defer releaseUploadSlot()
+		}
+		scoped := cloneShallowMap(payload)
+		scoped["_share_id"] = shareID
+		scoped["_forbid_loopback"] = forbidLoopback
+		scoped["_share_task_id"] = taskID
+		if !isAPI {
+			scoped["_share_runtime_id"] = hostRuntimeID
+		}
+		if err := requestCtx.Err(); err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		res, err := w.opts.CallBridge(requestCtx, action, scoped)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		writeRawJSON(res)
+		return
+
+	case "fashion.tryon.run_api":
+		if !allowsFashion {
+			writeJSONError(rw, http.StatusForbidden, "当前分享链接未授权 AI 模特换装工作流")
+			return
+		}
+		if !rec.AllowExternalAPI {
+			writeJSONError(rw, http.StatusForbidden, "当前分享未开放外部官方 API 功能")
+			return
+		}
+		if releaseUploadSlot == nil {
+			var acquired bool
+			releaseUploadSlot, acquired = w.acquireShareUploadSlot(r.Context())
+			if !acquired {
+				rw.Header().Set("Retry-After", "2")
+				writeJSONError(rw, http.StatusTooManyRequests, "当前上传任务较多，请稍后再试")
+				return
+			}
+			defer releaseUploadSlot()
+		}
+		scoped := cloneShallowMap(payload)
+		scoped["_share_id"] = shareID
+		scoped["_forbid_loopback"] = forbidLoopback
+		res, err := w.opts.CallBridge(r.Context(), "fashion.tryon.run_api", scoped)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(res), &obj) == nil && obj != nil {
+			tid := strings.TrimSpace(shareAsString(obj["task_id"]))
+			var taskCreatedAt float64
+			if tm := shareAsMap(obj["task"]); tm != nil {
+				if tid == "" {
+					tid = strings.TrimSpace(shareAsString(tm["id"]))
+				}
+				taskCreatedAt = shareAsFloat64(tm["created_at"])
+				obj["task"] = sanitizeGuestTaskMap(tm)
+			}
+			if tid != "" {
+				w.recordShareTaskWithOptions(shareID, tid, "fashion-tryon-h3", "", nil, taskCreatedAt, true, true)
+			}
+			if encoded, encErr := encodeJSONNoEscape(obj); encErr == nil {
+				writeRawJSON(string(encoded))
+				return
+			}
+		}
+		writeRawJSON(res)
+		return
+
+	case "share.gpu.settings":
+		if status, msg := checkShareGPUAllowed(rec, true, true); status != 0 {
+			writeJSONError(rw, status, msg)
+			return
+		}
+		nextGPU := rec.PreferredGPU
+		nextIdle := normalizeWorkflowShareIdleMinutes(rec.IdleMinutes)
+		nextMode := normalizeWorkflowShareReleaseMode(rec.ReleaseMode, rec.CULimit)
+		allowedGPUs := effectiveWorkflowShareAllowedGPUs(rec.AllowedGPUs)
+
+		if rawGPU, has := payload["gpu"]; has && rawGPU != nil {
+			gpuStr, ok := rawGPU.(string)
+			if !ok {
+				writeJSONError(rw, http.StatusBadRequest, "GPU 型号参数格式无效")
+				return
+			}
+			if strings.TrimSpace(gpuStr) != "" {
+				g, valid := canonicalWorkflowShareGPU(gpuStr)
+				if !valid || !stringSliceContains(allowedGPUs, g) {
+					writeJSONError(rw, http.StatusForbidden, "当前分享不允许选择该 GPU 型号")
+					return
+				}
+				nextGPU = g
+			}
+		}
+		if rawIdle, has := payload["idle_minutes"]; has && rawIdle != nil {
+			if _, isBool := rawIdle.(bool); isBool {
+				writeJSONError(rw, http.StatusBadRequest, "空闲释放时长格式无效")
+				return
+			}
+			fVal, ok := shareAsFiniteFloat(rawIdle)
+			if !ok || math.Trunc(fVal) != fVal || fVal < 1 || fVal > 240 {
+				writeJSONError(rw, http.StatusBadRequest, "空闲释放时长需为 1 至 240 分钟之间的整数")
+				return
+			}
+			nextIdle = int(fVal)
+		}
+		if rawMode, has := payload["release_mode"]; has && rawMode != nil {
+			modeStr, ok := rawMode.(string)
+			if !ok {
+				writeJSONError(rw, http.StatusBadRequest, "释放模式参数格式无效")
+				return
+			}
+			modeLower := strings.ToLower(strings.TrimSpace(modeStr))
+			if modeLower != "idle" && modeLower != "never" {
+				writeJSONError(rw, http.StatusBadRequest, "不支持的释放模式")
+				return
+			}
+			if modeLower == "never" && rec.CULimit <= 0 {
+				writeJSONError(rw, http.StatusBadRequest, "未设置 CU 配额上限时不允许开启长期不释放")
+				return
+			}
+			nextMode = modeLower
+		}
+
+		w.workflowShareOpMu.Lock()
+		w.mu.Lock()
+		cur, ok := w.workflowShares[shareID]
+		if !ok || cur.RevokedAt > 0 {
+			w.mu.Unlock()
+			w.workflowShareOpMu.Unlock()
+			writeJSONError(rw, http.StatusUnauthorized, "分享会话已失效")
+			return
+		}
+		cur.PreferredGPU = nextGPU
+		cur.IdleMinutes = nextIdle
+		cur.ReleaseMode = nextMode
+		w.workflowShares[shareID] = cur
+		w.ensureShareGPULifecycleLocked()
+		ownedEndpoints := w.shareOwnedEndpointsLocked(shareID)
+		for _, endpoint := range ownedEndpoints {
+			delete(w.sharePolicySynced, endpoint)
+		}
+		w.mu.Unlock()
+		if err := w.persistWorkflowShares(); err != nil {
+			w.workflowShareOpMu.Unlock()
+			writeJSONError(rw, http.StatusInternalServerError, "保存算力设置失败")
+			return
+		}
+		w.workflowShareOpMu.Unlock()
+
+		applied := len(ownedEndpoints) > 0
+		if err := w.syncSharePendingPolicy(r.Context(), shareID); err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		for _, endpoint := range ownedEndpoints {
+			if err := w.syncSharePolicy(r.Context(), endpoint); err != nil {
+				writeBridgeErr(err)
+				return
+			}
+			w.mu.RLock()
+			synced := w.sharePolicySynced[endpoint]
+			w.mu.RUnlock()
+			applied = applied && synced
+		}
+		w.emitWorkflowSharesChange(w.WorkflowSharesState())
+		writeJSON(rw, http.StatusOK, map[string]any{
+			"ok":            true,
+			"applied":       applied,
+			"preferred_gpu": nextGPU,
+			"idle_minutes":  nextIdle,
+			"release_mode":  nextMode,
+		})
+		return
+
+	case "runtime.start":
+		if status, msg := checkShareGPUAllowed(rec, true, false); status != 0 {
+			writeJSONError(rw, status, msg)
+			return
+		}
+		snapRaw, snapErr := w.opts.CallBridge(r.Context(), "snapshot", nil)
+		if snapErr != nil {
+			writeBridgeErr(snapErr)
+			return
+		}
+		var snap map[string]any
+		if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+			writeJSONError(rw, http.StatusServiceUnavailable, "无法确认宿主机当前运行状态，请稍后再试")
+			return
+		}
+		rt := shareAsMap(snap["runtime"])
+		if strings.TrimSpace(shareAsString(rt["state"])) == "ready" {
+			// Reuse existing running GPU instead of spawning a second instance.
+			writeJSON(rw, http.StatusOK, map[string]any{
+				"ok":     true,
+				"reused": true,
+			})
+			return
+		}
+		if _, running := shareSnapshotOperation(snap); running {
+			writeJSONError(rw, http.StatusConflict, "云端算力正在启动或操作中，请稍候")
+			return
+		}
+		if !shareAsBool(shareAsMap(snap["account"])["logged_in"]) {
+			writeJSONError(rw, http.StatusBadRequest, "宿主机尚未登录云端算力账号，请联系分享者登录")
+			return
+		}
+
+		allowedGPUs := effectiveWorkflowShareAllowedGPUs(rec.AllowedGPUs)
+		chosenGPU := strings.ToUpper(strings.TrimSpace(shareAsString(payload["gpu"])))
+		if chosenGPU == "" {
+			chosenGPU = rec.PreferredGPU
+		}
+		if chosenGPU == "" {
+			hostDef := strings.ToUpper(strings.TrimSpace(shareAsString(shareAsMap(snap["settings"])["gpu"])))
+			if hostDef != "" && stringSliceContains(allowedGPUs, hostDef) {
+				chosenGPU = hostDef
+			} else if len(allowedGPUs) > 0 {
+				chosenGPU = allowedGPUs[0]
+			} else {
+				chosenGPU = "T4"
+			}
+		}
+		if g, valid := canonicalWorkflowShareGPU(chosenGPU); !valid || !stringSliceContains(allowedGPUs, g) {
+			writeJSONError(rw, http.StatusForbidden, "当前分享不允许选择该 GPU 型号")
+			return
+		} else {
+			chosenGPU = g
+		}
+
+		releaseMode := normalizeWorkflowShareReleaseMode(rec.ReleaseMode, rec.CULimit)
+		if rawMode := strings.ToLower(strings.TrimSpace(shareAsString(payload["release_mode"]))); rawMode != "" {
+			if rawMode != "idle" && rawMode != "never" {
+				writeJSONError(rw, http.StatusBadRequest, "不支持的释放模式")
+				return
+			}
+			if rawMode == "never" && rec.CULimit <= 0 {
+				writeJSONError(rw, http.StatusBadRequest, "未设置 CU 配额上限时不允许开启长期不释放")
+				return
+			}
+			releaseMode = rawMode
+		}
+		idleMinutes := normalizeWorkflowShareIdleMinutes(rec.IdleMinutes)
+		if rawIdle, hasIdle := payload["idle_minutes"]; hasIdle && rawIdle != nil {
+			if fVal, ok := shareAsFiniteFloat(rawIdle); ok && math.Trunc(fVal) == fVal && fVal >= 1 && fVal <= 240 {
+				idleMinutes = int(fVal)
+			} else {
+				writeJSONError(rw, http.StatusBadRequest, "空闲释放时长需为 1 至 240 分钟之间的整数")
+				return
+			}
+		}
+
+		tokenBytes := make([]byte, 16)
+		if _, err := rand.Read(tokenBytes); err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		startToken := hex.EncodeToString(tokenBytes)
+		w.workflowShareOpMu.Lock()
+		w.mu.Lock()
+		w.ensureShareGPULifecycleLocked()
+		cur, ok := w.workflowShares[shareID]
+		if !ok || cur.RevokedAt > 0 || cur.DeleteRequested || w.closed {
+			w.mu.Unlock()
+			w.workflowShareOpMu.Unlock()
+			writeJSONError(rw, http.StatusUnauthorized, "分享会话已失效")
+			return
+		}
+		if status, msg := checkShareGPUAllowed(cur, true, false); status != 0 {
+			w.mu.Unlock()
+			w.workflowShareOpMu.Unlock()
+			writeJSONError(rw, status, msg)
+			return
+		}
+		if len(w.shareGPUStarts) > 0 || w.gpuStartShareID != "" {
+			w.mu.Unlock()
+			w.workflowShareOpMu.Unlock()
+			writeJSONError(rw, http.StatusConflict, "已有云端算力启动请求正在确认，请稍候")
+			return
+		}
+		if !stringSliceContains(effectiveWorkflowShareAllowedGPUs(cur.AllowedGPUs), chosenGPU) || (releaseMode == "never" && cur.CULimit <= 0) {
+			w.mu.Unlock()
+			w.workflowShareOpMu.Unlock()
+			writeJSONError(rw, http.StatusForbidden, "分享算力权限已更新，请刷新后重试")
+			return
+		}
+		cur.PreferredGPU, cur.IdleMinutes, cur.ReleaseMode = chosenGPU, idleMinutes, releaseMode
+		w.workflowShares[shareID] = cur
+		w.shareGPUStarts[startToken] = colabOneShareGPUStart{ShareID: shareID}
+		w.gpuStartShareID, w.gpuStartToken = shareID, startToken
+		w.mu.Unlock()
+		persistErr := w.persistWorkflowShares()
+		if persistErr != nil {
+			w.mu.Lock()
+			w.forgetShareGPUStartLocked(startToken)
+			w.mu.Unlock()
+		}
+		w.workflowShareOpMu.Unlock()
+		if persistErr != nil {
+			writeBridgeErr(persistErr)
+			return
+		}
+
+		rawStart, err := w.opts.CallBridge(r.Context(), "runtime.start", map[string]any{
+			"gpu": chosenGPU, "_share_release_mode": releaseMode, "_share_idle_minutes": idleMinutes,
+			"_share_id": shareID, "_share_start_token": startToken,
+			"_share_cu_limit": cur.CULimit, "_share_cu_remaining": math.Max(0, cur.CULimit-cur.CUUsed), "_share_quota_version": cur.QuotaVersion,
+		})
+		var startResult map[string]any
+		if err == nil && (json.Unmarshal([]byte(rawStart), &startResult) != nil || !shareAsBool(startResult["started"])) {
+			err = errors.New("云端算力启动请求未受理")
+		}
+		w.mu.Lock()
+		if err != nil {
+			w.forgetShareGPUStartLocked(startToken)
+		} else if pending, exists := w.shareGPUStarts[startToken]; exists {
+			pending.Accepted = true
+			pending.AcceptedAt = float64(w.now().UnixNano()) / 1e9
+			w.shareGPUStarts[startToken] = pending
+		}
+		w.mu.Unlock()
+		_ = w.persistWorkflowShares()
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		policyCtx, cancelPolicy := context.WithTimeout(context.Background(), 15*time.Second)
+		policyErr := w.syncSharePendingPolicy(policyCtx, shareID)
+		if policyErr != nil {
+			w.mu.Lock()
+			if current, exists := w.workflowShares[shareID]; exists {
+				current.StopGPURequested = true
+				w.workflowShares[shareID] = current
+			}
+			w.mu.Unlock()
+			_ = w.persistWorkflowShares()
+			_, _, _ = w.stopShareActiveResources(policyCtx, shareID, true, true, true, "启动后的分享配额保护未确认，正在停止算力")
+		}
+		cancelPolicy()
+		if policyErr != nil {
+			writeBridgeErr(policyErr)
+			return
+		}
+		w.logActivity(fmt.Sprintf("工作流分享 %s 发起启动云端 GPU（%s）", shareID, chosenGPU), "info")
+		w.emitWorkflowSharesChange(w.WorkflowSharesState())
+		writeJSON(rw, http.StatusOK, map[string]any{
+			"ok":      true,
+			"started": true,
+			"gpu":     chosenGPU,
+		})
+		return
+
+	case "runtime.start.cancel":
+		if status, msg := checkShareGPUAllowed(rec, true, true); status != 0 {
+			writeJSONError(rw, status, msg)
+			return
+		}
+		if !gpuStarting || gpuStartToken == "" {
+			writeJSONError(rw, http.StatusForbidden, "仅可取消当前分享发起的算力分配")
+			return
+		}
+		if _, err := w.opts.CallBridge(r.Context(), "runtime.start.cancel", map[string]any{"_share_start_token": gpuStartToken}); err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		writeJSON(rw, http.StatusOK, map[string]any{"ok": true})
+		return
+
+	case "runtime.release":
+		if status, msg := checkShareGPUAllowed(rec, true, true); status != 0 {
+			writeJSONError(rw, status, msg)
+			return
+		}
+		snapRaw, snapErr := w.opts.CallBridge(r.Context(), "snapshot", nil)
+		if snapErr != nil {
+			writeBridgeErr(snapErr)
+			return
+		}
+		var snap map[string]any
+		if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+			writeJSONError(rw, http.StatusServiceUnavailable, "无法确认宿主机当前运行状态，请稍后再试")
+			return
+		}
+		rt := shareAsMap(snap["runtime"])
+		rtState := strings.TrimSpace(shareAsString(rt["state"]))
+		rtID := strings.TrimSpace(shareAsString(rt["id"]))
+		if rtState != "ready" || rtID == "" || !w.ownsShareGPU(shareID, rtID) {
+			writeJSONError(rw, http.StatusForbidden, "当前 GPU 并非由本分享启动，访客无权停止宿主机算力")
+			return
+		}
+		if isHostBusyWithExclusiveWorkload(rt) {
+			writeJSONError(rw, http.StatusConflict, "云端算力当前正忙，暂不可停止")
+			return
+		}
+		for _, rawTask := range shareAsSlice(rt["tasks"]) {
+			tm := shareAsMap(rawTask)
+			if tm == nil || shareAsBool(tm["local_api"]) {
+				continue
+			}
+			st := strings.ToLower(strings.TrimSpace(shareAsString(tm["state"])))
+			if st != "running" && st != "queued" {
+				continue
+			}
+			tid := strings.TrimSpace(shareAsString(tm["id"]))
+			if !w.ownsTaskForShare(shareID, tid) {
+				writeJSONError(rw, http.StatusConflict, "当前算力正有其他任务运行，暂不可停止")
+				return
+			}
+		}
+		if _, err := w.opts.CallBridge(r.Context(), "runtime.release", map[string]any{
+			"endpoint": rtID,
+		}); err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		w.logActivity(fmt.Sprintf("工作流分享 %s 主动停止了其启动的云端 GPU 实例", shareID), "info")
+		writeJSON(rw, http.StatusOK, map[string]any{"ok": true})
+		return
+
+	case "comfyui.auto_release":
+		if status, msg := checkShareGPUAllowed(rec, true, false); status != 0 {
+			writeJSONError(rw, status, msg)
+			return
+		}
+		if !w.shareHasGPU(shareID) {
+			writeJSONError(rw, http.StatusForbidden, "仅本分享启动的 GPU 实例支持设置完成后自动释放")
+			return
+		}
+		enabledVal, okBool := payload["enabled"].(bool)
+		if !okBool {
+			writeJSONError(rw, http.StatusBadRequest, "自动释放开关参数不合法")
+			return
+		}
+		snapRaw, snapErr := w.opts.CallBridge(r.Context(), "snapshot", nil)
+		if snapErr != nil {
+			writeBridgeErr(snapErr)
+			return
+		}
+		var snap map[string]any
+		if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+			writeJSONError(rw, http.StatusServiceUnavailable, "无法确认宿主机当前运行状态，请稍后再试")
+			return
+		}
+		rt := shareAsMap(snap["runtime"])
+		rtState := strings.TrimSpace(shareAsString(rt["state"]))
+		rtID := strings.TrimSpace(shareAsString(rt["id"]))
+		if rtState != "ready" || rtID == "" || !w.ownsShareGPU(shareID, rtID) {
+			writeJSONError(rw, http.StatusForbidden, "仅本分享启动的 GPU 实例支持设置完成后自动释放")
+			return
+		}
+		if isHostBusyWithExclusiveWorkload(rt) {
+			writeJSONError(rw, http.StatusConflict, "云端算力当前正忙，暂不可执行该操作")
+			return
+		}
+		if enabledVal && !shareAsBool(shareAsMap(rt["drive"])["connected"]) {
+			writeJSONError(rw, http.StatusBadRequest, "宿主机尚未连接云盘，暂不可开启完成后自动释放")
+			return
+		}
+		res, err := w.opts.CallBridge(r.Context(), "comfyui.auto_release", map[string]any{
+			"enabled": enabledVal,
+		})
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		out := map[string]any{"enabled": enabledVal, "state": "idle"}
+		var arMap map[string]any
+		if json.Unmarshal([]byte(res), &arMap) == nil && arMap != nil {
+			out["enabled"] = shareAsBool(arMap["enabled"])
+			if st := strings.TrimSpace(shareAsString(arMap["state"])); st != "" {
+				out["state"] = st
+			}
+			if msg := strings.TrimSpace(shareAsString(arMap["message"])); msg != "" && !containsGuestSensitiveBridgeHint(msg) {
+				out["message"] = msg
+			}
+		}
+		writeJSON(rw, http.StatusOK, out)
 		return
 
 	default:
@@ -3674,6 +4687,17 @@ func (w *ColabOneWebConsole) handleShareOutputMedia(rw http.ResponseWriter, r *h
 func (w *ColabOneWebConsole) handleShareOutputDownload(rw http.ResponseWriter, r *http.Request, shareID, id string) {
 	if !isSameOriginDownloadRequest(r) {
 		writeHeadAwareJSONError(rw, r, http.StatusForbidden, "跨源请求已被拒绝")
+		return
+	}
+	w.mu.RLock()
+	rec, exists := w.workflowShares[shareID]
+	w.mu.RUnlock()
+	if !exists || rec.RevokedAt > 0 {
+		writeHeadAwareJSONError(rw, r, http.StatusUnauthorized, "分享会话已失效")
+		return
+	}
+	if !rec.AllowDownloadOutput {
+		writeHeadAwareJSONError(rw, r, http.StatusForbidden, "当前分享未开放作品下载权限")
 		return
 	}
 	if status, msg := w.requireShareLiveOutput(r.Context(), shareID, id); status != 0 {

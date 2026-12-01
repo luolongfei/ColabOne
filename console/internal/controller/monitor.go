@@ -780,6 +780,7 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 	if c.provider == nil || c.isShuttingDown(ctx) {
 		return
 	}
+	defer c.emitShareMonitorTick(ctx, 0)
 	c.refreshDefaultNotificationLocale()
 	now := nowUnixFloat()
 
@@ -1192,7 +1193,7 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 			c.mu.Lock()
 			lastCfg := c.lastConfig
 			lastKeepalive := c.lastLegacyKeepalive
-			curReleaseMode, _, _, _ := c.currentReleasePolicyLocked()
+			curReleaseMode, _, _, _ := c.releasePolicyForEndpointLocked(activeEP)
 			activeRT := asMap(c.data["runtime"])
 			supportsReleaseModes := runtimeSupportsCapability(activeRT, "idle_release_modes")
 			c.mu.Unlock()
@@ -1312,7 +1313,7 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 			entryLastHB := entry.LastHeartbeat
 			entryLastCfg := entry.LastConfig
 			entryLastKeepalive := entry.LastLegacyKeepalive
-			secReleaseMode, _, _, _ := c.currentReleasePolicyLocked()
+			secReleaseMode, _, _, _ := c.releasePolicyForEndpointLocked(ep)
 			c.mu.Unlock()
 
 			secDidHB := false

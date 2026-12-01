@@ -1083,6 +1083,7 @@ onUnmounted(() => {
                 </AButton>
 
                 <APopconfirm
+                  placement="topRight"
                   :title="t('api.rotateConfirmTitle')"
                   :description="t('api.rotateConfirmDesc')"
                   :ok-text="t('api.rotateConfirmOk')"

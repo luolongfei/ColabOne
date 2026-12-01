@@ -71,7 +71,14 @@ const props = defineProps<{
   gpuReady: boolean;
   providers?: ColabOneAIProvidersState | null;
   activeGenTask?: TaskStatus | null;
+  shareMode?: boolean;
+  allowGpuUse?: boolean;
+  allowExternalApi?: boolean;
 }>();
+
+const isShareMode = computed(() => Boolean(props.shareMode));
+const gpuEngineAllowed = computed(() => props.allowGpuUse !== false);
+const externalApiAllowed = computed(() => props.allowExternalApi !== false);
 
 export interface ColabOneAppliedModelMeta {
   audience?: ColabOneFashionAudienceId | string;
@@ -437,40 +444,56 @@ const volcConfigured = computed(() =>
   Boolean(props.providers?.volcengine?.image_ready),
 );
 
-const engineOptions = computed(() => [
-  {
-    id: "colab_qwen21" as ModelEngineId,
-    title: t("comfy.fashionModelEngineQwenTitle"),
-    badge: t("comfy.fashionModelEngineDefaultBadge"),
-    desc: t("comfy.fashionModelEngineQwenDesc"),
-    ready: props.gpuReady,
-    isApi: false,
+const engineOptions = computed(() => {
+  const all = [
+    {
+      id: "colab_qwen21" as ModelEngineId,
+      title: t("comfy.fashionModelEngineQwenTitle"),
+      badge: t("comfy.fashionModelEngineDefaultBadge"),
+      desc: t("comfy.fashionModelEngineQwenDesc"),
+      ready: props.gpuReady,
+      isApi: false,
+    },
+    {
+      id: "colab_flux2" as ModelEngineId,
+      title: t("comfy.fashionModelEngineFlux2Title"),
+      badge: t("comfy.fashionModelEngineOptionalBadge"),
+      desc: t("comfy.fashionModelEngineFlux2Desc"),
+      ready: props.gpuReady,
+      isApi: false,
+    },
+    {
+      id: "api_volcengine" as ModelEngineId,
+      title: t("comfy.fashionModelEngineVolcTitle"),
+      badge: t("comfy.fashionModelEngineZeroGpuBadge"),
+      desc: t("comfy.fashionModelEngineVolcDesc"),
+      ready: volcConfigured.value,
+      isApi: true,
+    },
+    {
+      id: "api_openai" as ModelEngineId,
+      title: t("comfy.fashionModelEngineOpenAITitle"),
+      badge: t("comfy.fashionModelEngineZeroGpuBadge"),
+      desc: t("comfy.fashionModelEngineOpenAIDesc"),
+      ready: openaiConfigured.value,
+      isApi: true,
+    },
+  ];
+  return all.filter((eng) =>
+    eng.isApi ? externalApiAllowed.value : gpuEngineAllowed.value,
+  );
+});
+
+watch(
+  engineOptions,
+  (opts) => {
+    if (!opts.length) return;
+    if (!opts.some((o) => o.id === selectedEngine.value)) {
+      selectedEngine.value = opts[0].id;
+    }
   },
-  {
-    id: "colab_flux2" as ModelEngineId,
-    title: t("comfy.fashionModelEngineFlux2Title"),
-    badge: t("comfy.fashionModelEngineOptionalBadge"),
-    desc: t("comfy.fashionModelEngineFlux2Desc"),
-    ready: props.gpuReady,
-    isApi: false,
-  },
-  {
-    id: "api_volcengine" as ModelEngineId,
-    title: t("comfy.fashionModelEngineVolcTitle"),
-    badge: t("comfy.fashionModelEngineZeroGpuBadge"),
-    desc: t("comfy.fashionModelEngineVolcDesc"),
-    ready: volcConfigured.value,
-    isApi: true,
-  },
-  {
-    id: "api_openai" as ModelEngineId,
-    title: t("comfy.fashionModelEngineOpenAITitle"),
-    badge: t("comfy.fashionModelEngineZeroGpuBadge"),
-    desc: t("comfy.fashionModelEngineOpenAIDesc"),
-    ready: openaiConfigured.value,
-    isApi: true,
-  },
-]);
+  { immediate: true },
+);
 
 const selectedHero = computed<ColabOneFashionModelImageItem | null>(() => {
   if (!heroCandidates.value.length) return null;
@@ -932,7 +955,7 @@ async function loadLibrary() {
 }
 
 async function handleLibraryDriveSync() {
-  if (libraryBusy.value) return;
+  if (isShareMode.value || libraryBusy.value) return;
   librarySyncing.value = true;
   feedback.value = null;
   try {
@@ -1335,6 +1358,7 @@ watch(
                 {{ t("comfy.fashionPromptShuffleBtn") }}
               </AButton>
               <AButton
+                v-if="externalApiAllowed"
                 size="small"
                 :loading="aiChipsLoading"
                 @click="refreshAIChips"
@@ -1439,6 +1463,7 @@ watch(
             <div class="co-ms-prompt-bar">
               <div class="co-ms-prompt-bar-left">
                 <AButton
+                  v-if="externalApiAllowed"
                   size="small"
                   :loading="aiExpandLoading"
                   :disabled="creationBusy"
@@ -1785,7 +1810,7 @@ watch(
                 })
               }}
             </span>
-            <span class="co-ms-lib-drive-path">{{ libraryDriveFolder }}</span>
+            <span v-if="!isShareMode" class="co-ms-lib-drive-path">{{ libraryDriveFolder }}</span>
           </div>
           <div class="co-ms-lib-actions">
             <AButton
@@ -1798,6 +1823,7 @@ watch(
               {{ t("common.refresh") }}
             </AButton>
             <AButton
+              v-if="!isShareMode"
               size="small"
               type="primary"
               ghost

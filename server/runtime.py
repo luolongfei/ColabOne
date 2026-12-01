@@ -1090,6 +1090,7 @@ class ColabOneRuntime:
                 "comfyui_fashion_pose_studio",
                 "comfyui_fashion_pose_3d",
                 "comfyui_fashion_model_gen",
+                "comfyui_fashion_model_gen_task_id",
                 "comfyui_share_guard",
                 "idle_release_modes",
                 "comfyui_workflow_queue",
@@ -4150,8 +4151,15 @@ class ColabOneRuntime:
         self, payload: dict, *, cancel_event: threading.Event | None = None,
     ) -> dict:
         """Reserve the shared GPU and expose synchronous generation as a cancellable task."""
+        task_id = payload.get("task_id")
+        if task_id is not None and (
+            not isinstance(task_id, str) or not _WORKFLOW_TASK_ID_RE.fullmatch(task_id)
+        ):
+            raise ValueError("模特生成任务编号格式不合法")
         self._refresh_comfy_queue_if_needed()
         with self.lock:
+            if task_id is not None and task_id in self.tasks:
+                raise ColabOneConflictError("模特生成任务编号已存在")
             if self.quiescing or self.stopping.is_set() or self._comfy_stopping:
                 raise ColabOneConflictError("实例或 ComfyUI 引擎正在停止")
             if self.busy():
@@ -4160,6 +4168,8 @@ class ColabOneRuntime:
         with self._comfy_lifecycle_lock:
             self._refresh_comfy_queue_if_needed()
             with self.lock:
+                if task_id is not None and task_id in self.tasks:
+                    raise ColabOneConflictError("模特生成任务编号已存在")
                 if self.quiescing or self.stopping.is_set() or self._comfy_stopping:
                     raise ColabOneConflictError("实例或 ComfyUI 引擎正在停止")
                 if self.busy():
@@ -4167,7 +4177,10 @@ class ColabOneRuntime:
                 task = ColabOneTask(
                     "comfyui_fashion_model_gen", str(payload.get("engine") or "colab_qwen21"),
                     workflow_name="AI 模特生成",
+                    guest_share=task_id is not None,
                 )
+                if task_id is not None:
+                    task.id = task_id
                 if cancel_event is not None:
                     task.cancel = cancel_event
                 task.check()
@@ -4181,7 +4194,7 @@ class ColabOneRuntime:
             result = self.comfy.fashion_model_gen.generate(payload, task=task)
             task.check()
             final_state = "completed"
-            return result
+            return {**result, "task_id": task.id}
         except ColabOneCancelledError:
             final_state = "cancelled"
             raise

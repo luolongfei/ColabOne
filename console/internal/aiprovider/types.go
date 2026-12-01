@@ -166,6 +166,12 @@ func (p ColabOneAIProviderProfile) Summarize() ColabOneAIProviderSummary {
 // loopback http/https URLs (for local proxies and offline unit tests).
 // Rejects private/link-local/metadata IPs, userinfo, query strings, and control chars.
 func ValidateColabOneProviderBaseURL(raw string) (string, error) {
+	return ValidateColabOneProviderBaseURLWithOptions(raw, true)
+}
+
+// ValidateColabOneProviderBaseURLWithOptions validates an external AI provider base URL,
+// optionally rejecting loopback hosts (required for remote guest workflow shares to prevent SSRF).
+func ValidateColabOneProviderBaseURLWithOptions(raw string, allowLoopback bool) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", errors.New("API 地址不能为空")
@@ -194,6 +200,9 @@ func ValidateColabOneProviderBaseURL(raw string) (string, error) {
 		return "", errors.New("API 地址缺少有效主机名")
 	}
 	isLoopback := rawHost == "127.0.0.1" || rawHost == "localhost" || rawHost == "::1"
+	if isLoopback && !allowLoopback {
+		return "", errors.New("分享模式下不允许访问宿主机本地地址，请填写公网 HTTPS API 地址")
+	}
 	if !isLoopback {
 		if scheme != "https" {
 			return "", errors.New("公网 API 地址必须使用 HTTPS 协议")
@@ -311,6 +320,11 @@ func validateColabOneImageDownloadURLForProvider(raw, providerBaseURL string) (s
 
 // ValidateColabOneProviderProfile validates and normalizes a provider configuration.
 func ValidateColabOneProviderProfile(p ColabOneAIProviderProfile) (ColabOneAIProviderProfile, error) {
+	return ValidateColabOneProviderProfileWithOptions(p, true)
+}
+
+// ValidateColabOneProviderProfileWithOptions validates a provider configuration with explicit loopback policy.
+func ValidateColabOneProviderProfileWithOptions(p ColabOneAIProviderProfile, allowLoopback bool) (ColabOneAIProviderProfile, error) {
 	pid := NormalizeColabOneProviderID(p.ProviderID)
 	if pid == "" {
 		return ColabOneAIProviderProfile{}, fmt.Errorf("不支持的外部 AI 服务商：%q", p.ProviderID)
@@ -320,7 +334,7 @@ func ValidateColabOneProviderProfile(p ColabOneAIProviderProfile) (ColabOneAIPro
 	if rawURL == "" {
 		rawURL = def.BaseURL
 	}
-	cleanURL, err := ValidateColabOneProviderBaseURL(rawURL)
+	cleanURL, err := ValidateColabOneProviderBaseURLWithOptions(rawURL, allowLoopback)
 	if err != nil {
 		return ColabOneAIProviderProfile{}, err
 	}

@@ -677,8 +677,16 @@ export interface RuntimeStatus {
     countdown_seconds: number;
     idle_seconds: number;
     server_time: number;
+    timeout_seconds?: number;
     release_mode?: ColabOneReleaseMode;
   };
+  operation?: {
+    active?: boolean;
+    title?: string;
+    detail?: string;
+    progress?: number;
+    cancellable?: boolean;
+  } | null;
   deadline?: number;
   tasks?: TaskStatus[];
 }
@@ -939,11 +947,33 @@ export interface ColabOneWorkflowShareSnapshotMeta {
   workflow_entry_ids?: string[];
   busy_other?: boolean;
   drive_export_ready?: boolean;
+  local_api_drive_export_ready?: boolean;
   queue_supported?: boolean;
   queue_limit?: number;
   queue_pending?: number;
   queue_running_other?: boolean;
   host_auto_release_armed?: boolean;
+  paused?: boolean;
+  allow_gpu_use?: boolean;
+  allow_gpu_start?: boolean;
+  cu_limit?: number;
+  cu_used?: number;
+  cu_exhausted?: boolean;
+  rate_per_hour?: number;
+  allowed_gpus?: string[];
+  preferred_gpu?: string;
+  idle_minutes?: number;
+  release_mode?: "idle" | "never" | string;
+  can_never_release?: boolean;
+  owns_active_gpu?: boolean;
+  starting_by_this_share?: boolean;
+  can_stop_gpu?: boolean;
+  can_auto_release?: boolean;
+  allow_external_api?: boolean;
+  can_download_output?: boolean;
+  can_delete_output?: boolean;
+  can_export_to_host_drive?: boolean;
+  host_account_logged_in?: boolean;
 }
 export interface ColabOneAIProviderSummary {
   provider_id: "openai" | "volcengine" | string;

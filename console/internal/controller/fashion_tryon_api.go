@@ -246,6 +246,11 @@ func buildFashionTryonShotPrompt(
 // controller via an official third-party API (Volcengine Ark Seedream or OpenAI GPT Image),
 // requiring zero Colab GPU instances and saving results seamlessly into local comfy_outputs.
 func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, payload map[string]any) (any, error) {
+	shareID, err := parseColabOneShareScopeID(payload)
+	if err != nil {
+		return nil, err
+	}
+	allowLoopback := !asBool(payload["_forbid_loopback"])
 	providerID := strings.ToLower(strings.TrimSpace(asString(payload["provider_id"])))
 	if providerID == "api_volcengine" {
 		providerID = aiprovider.ColabOneProviderVolcengine
@@ -256,8 +261,13 @@ func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, paylo
 		return nil, errors.New("请选择有效的官方 API 服务商（字节火山方舟 Seedream 或 OpenAI）")
 	}
 
-	prof := c.vaultAIProviderProfile(providerID)
-	if prof.APIKey == "" && !live.IsColabOneLoopbackURL(prof.BaseURL) {
+	prof := c.vaultAIProviderProfileForScope(shareID, providerID)
+	if !allowLoopback {
+		if _, urlErr := aiprovider.ValidateColabOneProviderBaseURLWithOptions(prof.BaseURL, false); urlErr != nil {
+			return nil, urlErr
+		}
+	}
+	if prof.APIKey == "" && (!allowLoopback || !live.IsColabOneLoopbackURL(prof.BaseURL)) {
 		return nil, fmt.Errorf("请先配置 %s 官方 API Key 后再直接运行换装", fashionTryonProviderLabel(providerID))
 	}
 
@@ -270,7 +280,7 @@ func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, paylo
 	}
 	modelRefs := make([]aiprovider.ColabOneReferenceImage, 0, len(rawModels))
 	for i, rm := range rawModels {
-		data, fname, mimeType, err := c.resolveFashionImagePayload(asMap(rm))
+		data, fname, mimeType, err := c.resolveFashionImagePayloadForScope(shareID, asMap(rm))
 		if err != nil {
 			return nil, fmt.Errorf("第 %d 张模特参考图读取失败：%w", i+1, err)
 		}
@@ -292,7 +302,7 @@ func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, paylo
 	}
 	garmentRefs := make([]aiprovider.ColabOneReferenceImage, 0, len(rawGarments))
 	for i, rg := range rawGarments {
-		data, fname, mimeType, err := c.resolveFashionImagePayload(asMap(rg))
+		data, fname, mimeType, err := c.resolveFashionImagePayloadForScope(shareID, asMap(rg))
 		if err != nil {
 			return nil, fmt.Errorf("第 %d 张服装参考图读取失败：%w", i+1, err)
 		}
@@ -355,7 +365,7 @@ func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, paylo
 
 	var sceneRefImage *aiprovider.ColabOneReferenceImage
 	if rawSceneRef := asMap(payload["scene_ref_image"]); rawSceneRef != nil {
-		sData, sFname, sMime, sErr := c.resolveFashionImagePayload(rawSceneRef)
+		sData, sFname, sMime, sErr := c.resolveFashionImagePayloadForScope(shareID, rawSceneRef)
 		if sErr != nil {
 			return nil, fmt.Errorf("场景参考图读取失败：%w", sErr)
 		}
@@ -507,7 +517,7 @@ func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, paylo
 
 			tsTag := time.Now().Format("20060102-150405")
 			fname := fmt.Sprintf("ColabOne-TryOn-%s-shot%02d.%s", tsTag, idx+1, img.Ext)
-			saved, saveErr := c.saveLocalTaskOutput(taskCtx, task.ID, ColabOneLocalAPIOutputRecord{
+			saved, saveErr := c.saveLocalTaskOutputWithOptions(taskCtx, task.ID, ColabOneLocalAPIOutputRecord{
 				WorkflowID:   "fashion-tryon-h3",
 				WorkflowName: wfName,
 				Filename:     fname,
@@ -515,7 +525,7 @@ func (c *ColabOneController) handleFashionTryonRunAPI(ctx context.Context, paylo
 				Elapsed:      time.Since(shotStart).Seconds(),
 				ProviderName: providerLabel,
 				TaskID:       task.ID,
-			}, img.Data)
+			}, img.Data, shareID != "")
 			if saveErr != nil {
 				if taskCtx.Err() != nil || errors.Is(saveErr, context.Canceled) {
 					c.finishLocalTask(task.ID, "cancelled", "任务已取消", "")

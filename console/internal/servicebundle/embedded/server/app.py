@@ -87,6 +87,7 @@ class ColabOneClearWorkflowQueueRequest(BaseModel):
 
 class ColabOneFashionModelGenRequest(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True, allow_inf_nan=False)
+    task_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     step: Literal["hero", "views"] = "hero"
     engine: Literal["colab_qwen21", "colab_flux2"] = "colab_qwen21"
     precision_mode: Literal["auto", "bf16", "int8", "fp8"] = "auto"

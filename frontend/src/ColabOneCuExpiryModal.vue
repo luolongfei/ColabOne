@@ -502,6 +502,7 @@ function closeModal() {
           </div>
           <APopconfirm
             v-if="hasConfiguredPlan"
+            placement="topRight"
             :title="t('cuExpiry.clearPlanConfirm')"
             :ok-text="t('cuExpiry.clearPlanBtn')"
             :cancel-text="t('common.cancel')"

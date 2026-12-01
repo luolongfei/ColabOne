@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -13,8 +14,32 @@ import (
 )
 
 const (
-	colabOneVaultAIProvidersKey = "ai_providers"
+	colabOneVaultAIProvidersKey            = "ai_providers"
+	colabOneVaultShareAIProvidersKeyPrefix = "share_ai_providers:"
 )
+
+var reColabOneShareScopeID = regexp.MustCompile(`^[0-9a-hjkmnp-tv-z]{12}$`)
+
+func parseColabOneShareScopeID(payload map[string]any) (string, error) {
+	if payload == nil {
+		return "", nil
+	}
+	raw := strings.TrimSpace(asString(payload["_share_id"]))
+	if raw == "" {
+		return "", nil
+	}
+	if !reColabOneShareScopeID.MatchString(raw) {
+		return "", errors.New("分享作用域编号无效")
+	}
+	return raw, nil
+}
+
+func aiProvidersVaultKeyForScope(shareID string) string {
+	if shareID == "" {
+		return colabOneVaultAIProvidersKey
+	}
+	return colabOneVaultShareAIProvidersKeyPrefix + shareID
+}
 
 func (c *ColabOneController) aiProviderClient() *aiprovider.ColabOneAIProviderClient {
 	c.mu.Lock()
@@ -31,6 +56,10 @@ func (c *ColabOneController) aiProviderClient() *aiprovider.ColabOneAIProviderCl
 }
 
 func (c *ColabOneController) vaultAIProvidersMapLocked() map[string]aiprovider.ColabOneAIProviderProfile {
+	return c.vaultAIProvidersMapForScopeLocked("")
+}
+
+func (c *ColabOneController) vaultAIProvidersMapForScopeLocked(shareID string) map[string]aiprovider.ColabOneAIProviderProfile {
 	out := make(map[string]aiprovider.ColabOneAIProviderProfile, 2)
 	for _, pid := range []string{aiprovider.ColabOneProviderOpenAI, aiprovider.ColabOneProviderVolcengine} {
 		out[pid] = aiprovider.DefaultColabOneAIProviderProfile(pid)
@@ -38,7 +67,7 @@ func (c *ColabOneController) vaultAIProvidersMapLocked() map[string]aiprovider.C
 	if c.vault == nil {
 		return out
 	}
-	raw, ok := c.vault.Get(colabOneVaultAIProvidersKey)
+	raw, ok := c.vault.Get(aiProvidersVaultKeyForScope(shareID))
 	if !ok {
 		return out
 	}
@@ -74,10 +103,14 @@ func (c *ColabOneController) vaultAIProvidersMapLocked() map[string]aiprovider.C
 }
 
 func (c *ColabOneController) vaultAIProviderProfile(providerID string) aiprovider.ColabOneAIProviderProfile {
+	return c.vaultAIProviderProfileForScope("", providerID)
+}
+
+func (c *ColabOneController) vaultAIProviderProfileForScope(shareID, providerID string) aiprovider.ColabOneAIProviderProfile {
 	pid := strings.ToLower(strings.TrimSpace(providerID))
 	c.vaultConfigMu.Lock()
 	defer c.vaultConfigMu.Unlock()
-	all := c.vaultAIProvidersMapLocked()
+	all := c.vaultAIProvidersMapForScopeLocked(shareID)
 	if prof, ok := all[pid]; ok {
 		return prof
 	}
@@ -100,7 +133,11 @@ func summarizeAIProviderProfile(prof aiprovider.ColabOneAIProviderProfile) map[s
 }
 
 func (c *ColabOneController) aiProvidersSummaryLocked() map[string]any {
-	all := c.vaultAIProvidersMapLocked()
+	return c.aiProvidersSummaryForScopeLocked("")
+}
+
+func (c *ColabOneController) aiProvidersSummaryForScopeLocked(shareID string) map[string]any {
+	all := c.vaultAIProvidersMapForScopeLocked(shareID)
 	return map[string]any{
 		aiprovider.ColabOneProviderOpenAI:     summarizeAIProviderProfile(all[aiprovider.ColabOneProviderOpenAI]),
 		aiprovider.ColabOneProviderVolcengine: summarizeAIProviderProfile(all[aiprovider.ColabOneProviderVolcengine]),
@@ -108,9 +145,28 @@ func (c *ColabOneController) aiProvidersSummaryLocked() map[string]any {
 }
 
 func (c *ColabOneController) aiProvidersSummary() map[string]any {
+	return c.aiProvidersSummaryForScope("")
+}
+
+func (c *ColabOneController) aiProvidersSummaryForScope(shareID string) map[string]any {
 	c.vaultConfigMu.Lock()
 	defer c.vaultConfigMu.Unlock()
-	return c.aiProvidersSummaryLocked()
+	return c.aiProvidersSummaryForScopeLocked(shareID)
+}
+
+func (c *ColabOneController) cleanupShareAIProviders(shareID string) error {
+	if !reColabOneShareScopeID.MatchString(shareID) {
+		return errors.New("分享编号无效")
+	}
+	if c.vault == nil {
+		return errors.New("本地加密凭证库尚未初始化")
+	}
+	c.vaultConfigMu.Lock()
+	defer c.vaultConfigMu.Unlock()
+	if err := c.vault.Delete(aiProvidersVaultKeyForScope(shareID)); err != nil {
+		return fmt.Errorf("清理分享 AI 服务商凭证失败：%w", err)
+	}
+	return nil
 }
 
 func parseAIProviderProfilePayload(payload map[string]any) aiprovider.ColabOneAIProviderProfile {
@@ -124,10 +180,14 @@ func parseAIProviderProfilePayload(payload map[string]any) aiprovider.ColabOneAI
 	}
 }
 
-func (c *ColabOneController) handleAIProvidersGet() (any, error) {
+func (c *ColabOneController) handleAIProvidersGet(payload map[string]any) (any, error) {
+	shareID, err := parseColabOneShareScopeID(payload)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{
 		"ok":        true,
-		"providers": c.aiProvidersSummary(),
+		"providers": c.aiProvidersSummaryForScope(shareID),
 	}, nil
 }
 
@@ -135,6 +195,11 @@ func (c *ColabOneController) handleAIProvidersSave(payload map[string]any) (any,
 	if c.vault == nil {
 		return nil, errors.New("本地加密凭证库尚未初始化")
 	}
+	shareID, err := parseColabOneShareScopeID(payload)
+	if err != nil {
+		return nil, err
+	}
+	allowLoopback := !asBool(payload["_forbid_loopback"])
 	incoming := parseAIProviderProfilePayload(payload)
 	if incoming.ProviderID != aiprovider.ColabOneProviderOpenAI && incoming.ProviderID != aiprovider.ColabOneProviderVolcengine {
 		return nil, errors.New("不支持的服务商类型，请选择 OpenAI 或字节火山方舟（Seedream）")
@@ -143,7 +208,7 @@ func (c *ColabOneController) handleAIProvidersSave(payload map[string]any) (any,
 	c.vaultConfigMu.Lock()
 	defer c.vaultConfigMu.Unlock()
 
-	all := c.vaultAIProvidersMapLocked()
+	all := c.vaultAIProvidersMapForScopeLocked(shareID)
 	prev := all[incoming.ProviderID]
 	if incoming.BaseURL == "" {
 		incoming.BaseURL = prev.BaseURL
@@ -153,18 +218,18 @@ func (c *ColabOneController) handleAIProvidersSave(payload map[string]any) (any,
 		incoming.APIKey = prev.APIKey
 	}
 
-	validated, err := aiprovider.ValidateColabOneProviderProfile(incoming)
+	validated, err := aiprovider.ValidateColabOneProviderProfileWithOptions(incoming, allowLoopback)
 	if err != nil {
 		return nil, err
 	}
-	if validated.APIKey == "" && !live.IsColabOneLoopbackURL(validated.BaseURL) {
+	if validated.APIKey == "" && (!allowLoopback || !live.IsColabOneLoopbackURL(validated.BaseURL)) {
 		return nil, errors.New("请填写有效的官方 API Key")
 	}
 
 	all[validated.ProviderID] = validated
 	toPersist := make(map[string]any, len(all))
 	for pid, prof := range all {
-		if strings.TrimSpace(prof.APIKey) == "" && !live.IsColabOneLoopbackURL(prof.BaseURL) {
+		if strings.TrimSpace(prof.APIKey) == "" && (!allowLoopback || !live.IsColabOneLoopbackURL(prof.BaseURL)) {
 			continue
 		}
 		toPersist[pid] = map[string]any{
@@ -175,13 +240,17 @@ func (c *ColabOneController) handleAIProvidersSave(payload map[string]any) (any,
 			"image_model": prof.ImageModel,
 		}
 	}
-	if err := c.vault.Set(colabOneVaultAIProvidersKey, toPersist); err != nil {
+	if err := c.vault.Set(aiProvidersVaultKeyForScope(shareID), toPersist); err != nil {
 		return nil, fmt.Errorf("保存外部 AI 服务商配置失败：%w", err)
 	}
-	c.log(fmt.Sprintf("已加密保存外部 AI 服务商配置（%s）", validated.ProviderID), "AI 服务商", "info")
+	if shareID != "" {
+		c.log(fmt.Sprintf("已为工作流分享 %s 加密保存独立外部 AI 服务商配置（%s）", shareID, validated.ProviderID), "AI 服务商", "info")
+	} else {
+		c.log(fmt.Sprintf("已加密保存外部 AI 服务商配置（%s）", validated.ProviderID), "AI 服务商", "info")
+	}
 	return map[string]any{
 		"ok":        true,
-		"providers": c.aiProvidersSummaryLocked(),
+		"providers": c.aiProvidersSummaryForScopeLocked(shareID),
 	}, nil
 }
 
@@ -189,22 +258,31 @@ func (c *ColabOneController) handleAIProvidersClear(payload map[string]any) (any
 	if c.vault == nil {
 		return nil, errors.New("本地加密凭证库尚未初始化")
 	}
+	shareID, err := parseColabOneShareScopeID(payload)
+	if err != nil {
+		return nil, err
+	}
+	vaultKey := aiProvidersVaultKeyForScope(shareID)
 	pid := strings.ToLower(strings.TrimSpace(asString(payload["provider_id"])))
 	c.vaultConfigMu.Lock()
 	defer c.vaultConfigMu.Unlock()
 
 	if pid == "" {
-		if err := c.vault.Delete(colabOneVaultAIProvidersKey); err != nil {
+		if err := c.vault.Delete(vaultKey); err != nil {
 			return nil, err
 		}
-		c.log("已清除全部外部 AI 服务商凭证", "AI 服务商", "info")
-		return map[string]any{"ok": true, "providers": c.aiProvidersSummaryLocked()}, nil
+		if shareID != "" {
+			c.log(fmt.Sprintf("已清除工作流分享 %s 的全部外部 AI 服务商凭证", shareID), "AI 服务商", "info")
+		} else {
+			c.log("已清除全部外部 AI 服务商凭证", "AI 服务商", "info")
+		}
+		return map[string]any{"ok": true, "providers": c.aiProvidersSummaryForScopeLocked(shareID)}, nil
 	}
 	if pid != aiprovider.ColabOneProviderOpenAI && pid != aiprovider.ColabOneProviderVolcengine {
 		return nil, errors.New("不支持的服务商类型")
 	}
 
-	all := c.vaultAIProvidersMapLocked()
+	all := c.vaultAIProvidersMapForScopeLocked(shareID)
 	delete(all, pid)
 	toPersist := make(map[string]any, len(all))
 	for k, prof := range all {
@@ -220,25 +298,34 @@ func (c *ColabOneController) handleAIProvidersClear(payload map[string]any) (any
 		}
 	}
 	if len(toPersist) == 0 {
-		if err := c.vault.Delete(colabOneVaultAIProvidersKey); err != nil {
+		if err := c.vault.Delete(vaultKey); err != nil {
 			return nil, err
 		}
-	} else if err := c.vault.Set(colabOneVaultAIProvidersKey, toPersist); err != nil {
+	} else if err := c.vault.Set(vaultKey, toPersist); err != nil {
 		return nil, err
 	}
-	c.log(fmt.Sprintf("已清除外部 AI 服务商配置（%s）", pid), "AI 服务商", "info")
+	if shareID != "" {
+		c.log(fmt.Sprintf("已清除工作流分享 %s 的外部 AI 服务商配置（%s）", shareID, pid), "AI 服务商", "info")
+	} else {
+		c.log(fmt.Sprintf("已清除外部 AI 服务商配置（%s）", pid), "AI 服务商", "info")
+	}
 	return map[string]any{
 		"ok":        true,
-		"providers": c.aiProvidersSummaryLocked(),
+		"providers": c.aiProvidersSummaryForScopeLocked(shareID),
 	}, nil
 }
 
 func (c *ColabOneController) handleAIProvidersTest(ctx context.Context, payload map[string]any) (any, error) {
+	shareID, err := parseColabOneShareScopeID(payload)
+	if err != nil {
+		return nil, err
+	}
+	allowLoopback := !asBool(payload["_forbid_loopback"])
 	incoming := parseAIProviderProfilePayload(payload)
 	if incoming.ProviderID != aiprovider.ColabOneProviderOpenAI && incoming.ProviderID != aiprovider.ColabOneProviderVolcengine {
 		return nil, errors.New("不支持的服务商类型")
 	}
-	saved := c.vaultAIProviderProfile(incoming.ProviderID)
+	saved := c.vaultAIProviderProfileForScope(shareID, incoming.ProviderID)
 	if incoming.BaseURL == "" {
 		incoming.BaseURL = saved.BaseURL
 	}
@@ -251,10 +338,19 @@ func (c *ColabOneController) handleAIProvidersTest(ctx context.Context, payload 
 	if incoming.APIKey == "" && saved.APIKey != "" && sameExternalLLMOrigin(incoming.BaseURL, saved.BaseURL) {
 		incoming.APIKey = saved.APIKey
 	}
-	return c.aiProviderClient().TestConnection(ctx, incoming)
+	validated, err := aiprovider.ValidateColabOneProviderProfileWithOptions(incoming, allowLoopback)
+	if err != nil {
+		return nil, err
+	}
+	return c.aiProviderClient().TestConnection(ctx, validated)
 }
 
 func (c *ColabOneController) handleAIPromptsGenerate(ctx context.Context, payload map[string]any) (any, error) {
+	shareID, err := parseColabOneShareScopeID(payload)
+	if err != nil {
+		return nil, err
+	}
+	allowLoopback := !asBool(payload["_forbid_loopback"])
 	providerID := strings.ToLower(strings.TrimSpace(asString(payload["provider_id"])))
 	if providerID == "" {
 		providerID = aiprovider.ColabOneProviderOpenAI
@@ -262,9 +358,13 @@ func (c *ColabOneController) handleAIPromptsGenerate(ctx context.Context, payloa
 	if providerID != aiprovider.ColabOneProviderOpenAI && providerID != aiprovider.ColabOneProviderVolcengine {
 		return nil, errors.New("提示词生成目前支持 OpenAI 兼容 API")
 	}
-	prof := c.vaultAIProviderProfile(providerID)
-	if prof.APIKey == "" && !live.IsColabOneLoopbackURL(prof.BaseURL) {
-		// If user configured OpenAI-compatible text model on the other provider, check cleanly.
+	prof := c.vaultAIProviderProfileForScope(shareID, providerID)
+	if !allowLoopback {
+		if _, urlErr := aiprovider.ValidateColabOneProviderBaseURLWithOptions(prof.BaseURL, false); urlErr != nil {
+			return nil, urlErr
+		}
+	}
+	if prof.APIKey == "" && (!allowLoopback || !live.IsColabOneLoopbackURL(prof.BaseURL)) {
 		return nil, errors.New("请先在「外部 AI 服务商配置」中填写 OpenAI API Key 后再使用 AI 动态提示词生成")
 	}
 

@@ -10,8 +10,10 @@ import {
   colabOneDeleteWorkflowShare,
   colabOneExportMigrationFile,
   colabOneExportWorkflowOutput,
+  colabOneExportWorkflowOutputsZip,
   colabOneGetMigrationExportSummary,
   colabOneGetWebConsoleState,
+  colabOneGetWorkflowShareDetail,
   colabOneGetWorkflowSharesState,
   colabOneListRollbackVersions,
   colabOneOutputPreviewURL,
@@ -19,12 +21,14 @@ import {
   colabOneRelaunchForUpdate,
   colabOneResolveCloseRequest,
   colabOneRevokeWorkflowShare,
+  colabOneRunWorkflowShareAction,
   colabOneSetCloseBehavior,
   colabOneSetUpdatePreferences,
   colabOneSkipUpdateVersion,
   colabOneSnapshotRaw,
   colabOneStartUpdateInstall,
   colabOneStartUpdateRollback,
+  colabOneUpdateWorkflowShare,
   isColabOneWorkflowShareActive,
 } from "./api";
 import {
@@ -43,6 +47,8 @@ import {
   colabOneWorkflowShareCapabilities,
   colabOneWorkflowShareCommandRaw,
   colabOneWorkflowShareDownloadOutput,
+  colabOneWorkflowShareDownloadOutputsZip,
+  colabOneWorkflowShareDownloadOutputsZipURL,
   colabOneWorkflowShareId,
   colabOneWorkflowShareMode,
   colabOneWorkflowShareOutputPreviewURL,
@@ -51,6 +57,7 @@ import {
   createColabOneDefaultWorkflowShareListState,
   fetchColabOneWorkflowShareCapabilities,
   isColabOneWorkflowSharePath,
+  normalizeColabOneWorkflowShareDetail,
   normalizeColabOneWorkflowShareListState,
   normalizeColabOneWorkflowShareSummary,
   resetColabOneWorkflowShareSnapshotCache,
@@ -63,6 +70,7 @@ import {
   COLABONE_FASHION_MODEL_ROLES_KEY,
   serializeColabOneFashionPhotoMeta,
 } from "./comfyui";
+import { groupColabOneOutputs } from "./colabOneOutputGallery";
 import {
   readStoredColabOneLocale,
   setColabOneLocale,
@@ -218,6 +226,21 @@ describe("workflow share state normalization", () => {
       url: "https://example.com/s/token",
       uses_public_host: true,
       can_copy_link: true,
+      paused: false,
+      allow_gpu_use: true,
+      allow_gpu_start: false,
+      cu_limit: 0,
+      cu_used: 0,
+      cu_exhausted: false,
+      allowed_gpus: [],
+      idle_minutes: 30,
+      release_mode: "idle",
+      allow_external_api: true,
+      allow_download_output: true,
+      allow_delete_output: true,
+      allow_drive_export: true,
+      active_task_count: 0,
+      owns_active_gpu: false,
     });
   });
 
@@ -382,6 +405,10 @@ describe("workflow share HTTP transport", () => {
       share_id: "share-abc",
       title: "Studio Demo",
       allowed_workflow_ids: ["wf-1", "wf-2"],
+      paused: false,
+      allow_gpu_use: true,
+      allow_gpu_start: false,
+      allow_external_api: true,
       can_download_output: true,
       can_delete_output: true,
       can_export_to_host_drive: true,
@@ -1374,5 +1401,291 @@ describe("api.ts desktop-only web runtime guards", () => {
       colabOneWorkflowShareSessionExpired.value = false;
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("normalizes workflow share detail payloads and routes host detail/update/action endpoints", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalWindow = globalThis.window;
+    const sampleDetail = {
+      share: {
+        id: "wfshare99",
+        label: "VIP",
+        title: "Try-On",
+        workflow_ids: ["fashion-tryon-h3"],
+        ttl_mode: "24h",
+        status: "paused",
+        paused: true,
+        allow_gpu_use: true,
+        allow_gpu_start: true,
+        cu_limit: 100,
+        cu_used: 12.5,
+        cu_exhausted: false,
+        allowed_gpus: ["L4", "T4"],
+        active_task_count: 1,
+        owns_active_gpu: true,
+      },
+      runtime_state: "ready",
+      runtime_gpu_name: "NVIDIA L4",
+      runtime_rate: 1.96,
+      active_tasks: [
+        {
+          id: "task-1",
+          kind: "comfyui_workflow",
+          workflow_id: "fashion-tryon-h3",
+          state: "running",
+          progress: 45,
+          local_api: false,
+        },
+      ],
+      works: [
+        {
+          id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          workflow_id: "fashion-tryon-h3",
+          kind: "image",
+          filename: "look.png",
+          size: 4096,
+          created_at: 1700000000,
+          available: true,
+          availability: "local_api",
+        },
+      ],
+      guest_config: {
+        openai_configured: true,
+        openai_masked_key: "sk-12***89",
+        volcengine_configured: false,
+        fashion_model_count: 2,
+      },
+    };
+
+    const normalized = normalizeColabOneWorkflowShareDetail(sampleDetail);
+    expect(normalized?.share.status).toBe("paused");
+    expect(normalized?.share.paused).toBe(true);
+    expect(normalized?.share.cu_limit).toBe(100);
+    expect(normalized?.active_tasks).toHaveLength(1);
+    expect(normalized?.works[0].availability).toBe("local_api");
+    expect(normalized?.guest_config.fashion_model_count).toBe(2);
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(makeResponse(JSON.stringify(sampleDetail)))
+      .mockResolvedValueOnce(makeResponse(JSON.stringify(sampleDetail)))
+      .mockResolvedValueOnce(
+        makeResponse(
+          JSON.stringify({
+            ok: true,
+            action: "pause",
+            kicked_count: 0,
+            detail: sampleDetail,
+          }),
+        ),
+      );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    Object.defineProperty(globalThis, "window", {
+      value: { location: { pathname: "/" } },
+      configurable: true,
+      writable: true,
+    });
+    delete globalWithMyGo.mygo;
+
+    try {
+      colabOneWorkflowShareMode.value = false;
+      const gotDetail = await colabOneGetWorkflowShareDetail("wfshare99");
+      expect(gotDetail.share.id).toBe("wfshare99");
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        1,
+        "/api/workflow-shares/wfshare99/detail",
+        expect.objectContaining({ method: "GET" }),
+      );
+
+      const updated = await colabOneUpdateWorkflowShare("wfshare99", {
+        cu_limit: 200,
+        allow_gpu_use: false,
+        stop_active_gpu: true,
+      });
+      expect(updated.share.id).toBe("wfshare99");
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        2,
+        "/api/workflow-shares/wfshare99",
+        expect.objectContaining({ method: "PATCH" }),
+      );
+
+      const acted = await colabOneRunWorkflowShareAction("wfshare99", {
+        action: "pause",
+      });
+      expect(acted.ok).toBe(true);
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        3,
+        "/api/workflow-shares/wfshare99/action",
+        expect.objectContaining({ method: "POST" }),
+      );
+
+      // Guest share mode blocks host governance helpers without sending network requests.
+      fetchMock.mockClear();
+      colabOneWorkflowShareMode.value = true;
+      await expect(colabOneGetWorkflowShareDetail("wfshare99")).rejects.toThrow(
+        "该桌面专属操作仅支持在宿主机客户端执行",
+      );
+      await expect(
+        colabOneUpdateWorkflowShare("wfshare99", { cu_limit: 50 }),
+      ).rejects.toThrow("该桌面专属操作仅支持在宿主机客户端执行");
+      await expect(
+        colabOneRunWorkflowShareAction("wfshare99", { action: "pause" }),
+      ).rejects.toThrow("该桌面专属操作仅支持在宿主机客户端执行");
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      colabOneWorkflowShareMode.value = false;
+      globalThis.fetch = originalFetch;
+      Object.defineProperty(globalThis, "window", {
+        value: originalWindow,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it("builds guest ZIP download URLs and handles 401 session expiry on guest ZIP downloads", async () => {
+    const originalFetch = globalThis.fetch;
+    const validId = "abcdef0123456789abcdef0123456789";
+    const zipUrl = colabOneWorkflowShareDownloadOutputsZipURL(
+      [validId, "invalid", validId],
+      "my-album.zip",
+    );
+    expect(zipUrl).toBe(
+      `/api/share/outputs/zip?ids=${validId}&name=my-album.zip`,
+    );
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(makeResponse("Unauthorized", { status: 401 }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    try {
+      colabOneWorkflowShareMode.value = true;
+      colabOneWorkflowShareSessionExpired.value = false;
+      delete globalWithMyGo.mygo;
+
+      await expect(
+        colabOneExportWorkflowOutputsZip([validId], "my-album.zip"),
+      ).rejects.toThrow("Unauthorized");
+      expect(colabOneWorkflowShareSessionExpired.value).toBe(true);
+      expect(fetchMock).toHaveBeenCalledWith(
+        `/api/share/outputs/zip?ids=${validId}&name=my-album.zip`,
+        expect.objectContaining({
+          method: "HEAD",
+          credentials: "same-origin",
+          headers: {
+            [COLABONE_SHARE_CLIENT_HEADER]: COLABONE_SHARE_CLIENT_VALUE,
+          },
+        }),
+      );
+      await expect(
+        colabOneWorkflowShareDownloadOutputsZip(["not-hex"]),
+      ).rejects.toThrow("请至少选择一项有效作品");
+    } finally {
+      colabOneWorkflowShareMode.value = false;
+      colabOneWorkflowShareSessionExpired.value = false;
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("preserves album grouping metadata (task_id, prompt_id, is_inspect) so share works stay grouped as albums", () => {
+    const detail = normalizeColabOneWorkflowShareDetail({
+      share: {
+        id: "wfsharealbum",
+        label: "Fashion Album",
+        workflow_ids: ["fashion-tryon-h3"],
+        ttl_mode: "24h",
+        status: "active",
+      },
+      runtime_state: "ready",
+      works: [
+        {
+          id: "11111111111111111111111111111111",
+          workflow_id: "fashion-tryon-h3",
+          workflow_name: "AI 模特换装棚拍",
+          kind: "image",
+          filename: "00_抠衣质检_01.png",
+          size: 512,
+          created_at: 1700000100,
+          task_id: "batch-task-1",
+          prompt_id: "prompt-1",
+          is_inspect: true,
+          available: true,
+          availability: "live",
+        },
+        {
+          id: "22222222222222222222222222222222",
+          workflow_id: "fashion-tryon-h3",
+          workflow_name: "AI 模特换装棚拍",
+          kind: "image",
+          filename: "shot_02.png",
+          size: 2048,
+          created_at: 1700000102,
+          task_id: "batch-task-1",
+          prompt_id: "prompt-1",
+          available: true,
+          availability: "live",
+        },
+        {
+          id: "33333333333333333333333333333333",
+          workflow_id: "fashion-tryon-h3",
+          workflow_name: "AI 模特换装棚拍",
+          kind: "image",
+          filename: "shot_01.png",
+          size: 2048,
+          created_at: 1700000101,
+          task_id: "batch-task-1",
+          prompt_id: "prompt-1",
+          available: true,
+          availability: "live",
+        },
+        {
+          id: "44444444444444444444444444444444",
+          workflow_id: "digital-human-longcat",
+          workflow_name: "LongCat",
+          kind: "video",
+          filename: "clip.mp4",
+          size: 8192,
+          created_at: 1700000050,
+          task_id: "single-video-task",
+          available: true,
+          availability: "live",
+        },
+      ],
+    });
+
+    expect(detail).not.toBeNull();
+    expect(detail!.works[0].prompt_id).toBe("prompt-1");
+    expect(detail!.works[0].is_inspect).toBe(true);
+
+    const groups = groupColabOneOutputs(
+      detail!.works.map((w) => ({
+        id: w.id,
+        workflow_id: w.workflow_id || "",
+        workflow_name: w.workflow_name || "",
+        kind: w.kind as "image" | "video" | "audio",
+        filename: w.filename,
+        extension: (w.extension || "") as "png" | "mp4",
+        mime: w.mime || "",
+        size: w.size,
+        created_at: w.created_at,
+        elapsed: w.elapsed || 0,
+        task_id: w.task_id || "",
+        prompt_id: w.prompt_id || "",
+        is_inspect: w.is_inspect,
+        storage: "runtime" as const,
+      })),
+    );
+    expect(groups).toHaveLength(2);
+    expect(groups[0].isAlbum).toBe(true);
+    expect(groups[0].items.map((it) => it.filename)).toEqual([
+      "shot_01.png",
+      "shot_02.png",
+      "00_抠衣质检_01.png",
+    ]);
+    expect(groups[0].primaryCount).toBe(2);
+    expect(groups[0].inspectCount).toBe(1);
+    expect(groups[1].isAlbum).toBe(false);
+    expect(groups[1].items[0].filename).toBe("clip.mp4");
   });
 });

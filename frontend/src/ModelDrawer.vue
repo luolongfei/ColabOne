@@ -1756,7 +1756,7 @@ onUnmounted(() => {
     <AModal
       :open="!!deleteTarget"
       :title="t('models.deleteModalTitle')"
-      :width="420"
+      :width="460"
       :z-index="1050"
       :footer="null"
       centered

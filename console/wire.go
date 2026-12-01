@@ -1258,6 +1258,7 @@ func (w *wireControllerProviderAdapter) Start(ctx context.Context, gpu string, n
 		OnLog:             onLog,
 		CancelCh:          bridgeCancelEvent(opts.CancelEvent, done, &bridgeWG),
 		OnRetryState:      opts.OnRetryState,
+		OnShareAllocation: opts.OnShareAllocation,
 		AssignProxy:       opts.AssignProxy,
 		MaxAttempts:       opts.MaxAttempts,
 		UnlimitedAttempts: opts.UnlimitedAttempts,

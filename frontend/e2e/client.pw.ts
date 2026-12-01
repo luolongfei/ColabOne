@@ -11924,6 +11924,12 @@ test("bottom task progress dock truncates long header text with ellipsis on one 
   await expect(dockElapsed).toBeVisible();
   await expect(page.getByTestId("dock-task-outputs-btn")).toBeVisible();
 
+  // The bundled font uses font-display: swap; visible text can still have
+  // narrower fallback metrics before the real font and its layout are ready.
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+  });
+
   const longLayout = await page.evaluate(() => {
     const head = document.querySelector<HTMLElement>(
       '[data-testid="dock-task-head"]',

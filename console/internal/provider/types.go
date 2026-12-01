@@ -498,12 +498,14 @@ type AllocateOptions struct {
 
 // StartOptions configures end-to-end GPU allocation, readiness check, and remote service deployment.
 type StartOptions struct {
-	CreateNew         bool
-	RcloneConf        string
-	OnTelemetry       TelemetryFn
-	OnLog             LogFn
-	CancelCh          <-chan struct{}
-	OnRetryState      RetryStateFn
+	CreateNew    bool
+	RcloneConf   string
+	OnTelemetry  TelemetryFn
+	OnLog        LogFn
+	CancelCh     <-chan struct{}
+	OnRetryState RetryStateFn
+	// OnShareAllocation durably arms a share quota deadline before remote deployment.
+	OnShareAllocation func(endpoint string, aggregateRate float64) (float64, error)
 	AssignProxy       string
 	MaxAttempts       int
 	UnlimitedAttempts bool

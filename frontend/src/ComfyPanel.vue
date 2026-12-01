@@ -73,6 +73,10 @@ import { attachColabOneRightDrawerSwipe } from "./colabOneDrawerSwipe";
 import { registerColabOneOverlayBack } from "./colabOneMobileHistory";
 import { colabOneExtractTunnelToken } from "./colabOneSecretToken";
 import {
+  colabOneShareAlbumCanExportToDrive,
+  colabOneShareOutputCanExportToDrive,
+} from "./colabOneShareOutputDrive";
+import {
   PhAppWindow,
   PhArrowSquareOut,
   PhArrowsClockwise,
@@ -265,6 +269,7 @@ const props = defineProps<{
   shareMode?: boolean;
   shareBusyOther?: boolean;
   shareDriveExportReady?: boolean;
+  shareLocalApiDriveExportReady?: boolean;
   canShareWorkflows?: boolean;
   activeShareCount?: number;
   webConsoleState?: ColabOneWebConsoleState;
@@ -300,6 +305,28 @@ const emit = defineEmits<{
 }>();
 
 const isShareMode = computed(() => Boolean(props.shareMode));
+const shareMeta = computed(() => props.state.share || null);
+const sharePaused = computed(() =>
+  Boolean(isShareMode.value && shareMeta.value?.paused),
+);
+const shareAllowGpuUse = computed(
+  () => !isShareMode.value || (shareMeta.value?.allow_gpu_use ?? true),
+);
+const shareAllowExternalApi = computed(
+  () => !isShareMode.value || (shareMeta.value?.allow_external_api ?? true),
+);
+const shareCuExhausted = computed(() =>
+  Boolean(isShareMode.value && shareMeta.value?.cu_exhausted),
+);
+const shareCanDownloadOutput = computed(
+  () => !isShareMode.value || (shareMeta.value?.can_download_output ?? true),
+);
+const shareCanDeleteOutput = computed(
+  () => !isShareMode.value || (shareMeta.value?.can_delete_output ?? true),
+);
+const shareCanAutoRelease = computed(() =>
+  Boolean(isShareMode.value && shareMeta.value?.can_auto_release),
+);
 
 const activeTab = ref<"studio" | "live" | "canvas">("studio");
 const deleteConfirmWorkflowId = ref("");
@@ -2711,7 +2738,7 @@ const aiPromptReady = computed(() =>
 const isFashionExternalApiMode = computed(
   () =>
     isFashionTryOnWorkflow.value &&
-    !isShareMode.value &&
+    shareAllowExternalApi.value &&
     (fashionRunEngine.value === "api_volcengine" ||
       fashionRunEngine.value === "api_openai"),
 );
@@ -2726,6 +2753,31 @@ const selectedFashionApiConfigured = computed(() => {
 });
 
 watch(
+  [
+    isShareMode,
+    isFashionTryOnWorkflow,
+    shareAllowGpuUse,
+    shareCuExhausted,
+    shareAllowExternalApi,
+  ],
+  ([share, isFashion, allowGpu, cuExhausted, allowApi]) => {
+    if (!share || !isFashion) return;
+    if ((!allowGpu || cuExhausted) && allowApi && fashionRunEngine.value === "colab_minimax") {
+      if (effectiveAIProviders.value?.volcengine?.image_ready) {
+        fashionRunEngine.value = "api_volcengine";
+      } else if (effectiveAIProviders.value?.openai?.image_ready) {
+        fashionRunEngine.value = "api_openai";
+      } else {
+        fashionRunEngine.value = "api_volcengine";
+      }
+    } else if (!allowApi && fashionRunEngine.value !== "colab_minimax") {
+      fashionRunEngine.value = "colab_minimax";
+    }
+  },
+  { immediate: true },
+);
+
+watch(
   () => JSON.stringify(props.state.ai_providers),
   () => {
     aiProvidersOverride.value = null;
@@ -2733,7 +2785,7 @@ watch(
 );
 
 function openAIProviderModal(initial?: "openai" | "volcengine") {
-  if (isShareMode.value) return;
+  if (isShareMode.value && !shareAllowExternalApi.value) return;
   if (initial) {
     aiProviderModalInitial.value = initial;
   } else if (fashionRunEngine.value === "api_openai") {
@@ -2752,7 +2804,12 @@ function handleAIProvidersUpdated(
 }
 
 function openFashionModelStudio(tab: "create" | "library" = "create") {
-  if (isShareMode.value || submittingRun.value || hasUploadingField.value)
+  if (
+    submittingRun.value ||
+    hasUploadingField.value ||
+    sharePaused.value ||
+    (isShareMode.value && !shareAllowGpuUse.value && !shareAllowExternalApi.value)
+  )
     return;
   modelStudioInitialTab.value = tab;
   modelStudioOpen.value = true;
@@ -2767,7 +2824,7 @@ async function handleApplyGeneratedModelViews(
     !wf ||
     !isFashionTryOnWorkflow.value ||
     !views.length ||
-    isShareMode.value ||
+    sharePaused.value ||
     submittingRun.value ||
     hasUploadingField.value
   )
@@ -4065,13 +4122,22 @@ const willEnqueueOnSubmit = computed(
     !isFashionExternalApiMode.value &&
     workflowQueueView.value.willEnqueueOnSubmit,
 );
-const canSubmitWorkflowRun = computed(() =>
-  pose3dBatchConverting.value
-    ? false
-    : isFashionExternalApiMode.value
-      ? !submittingRun.value && !hasUploadingField.value
-      : workflowQueueView.value.canSubmit,
-);
+const canSubmitWorkflowRun = computed(() => {
+  if (pose3dBatchConverting.value || sharePaused.value) {
+    return false;
+  }
+  if (isFashionExternalApiMode.value) {
+    return (
+      shareAllowExternalApi.value &&
+      !submittingRun.value &&
+      !hasUploadingField.value
+    );
+  }
+  if (isShareMode.value && (!shareAllowGpuUse.value || shareCuExhausted.value)) {
+    return false;
+  }
+  return workflowQueueView.value.canSubmit;
+});
 const guestFirstQueuedAheadCount = computed(() => {
   const first = queuedWorkflowTasks.value[0];
   if (!first) return 0;
@@ -6541,8 +6607,17 @@ async function syncRestoredFashionModelAudienceFromLibrary(
 }
 
 const runButtonDisabledTooltip = computed(() => {
+  if (sharePaused.value) {
+    return t("workflowShare.guestPausedShort");
+  }
   if (isFashionExternalApiMode.value) {
     return "";
+  }
+  if (isShareMode.value && !shareAllowGpuUse.value) {
+    return t("workflowShare.guestGpuDisabledHint");
+  }
+  if (isShareMode.value && shareCuExhausted.value) {
+    return t("workflowShare.guestCuExhaustedShort");
   }
   const reason = workflowQueueView.value.blockReason;
   if (reason === "not_ready") {
@@ -8379,7 +8454,8 @@ async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
       workflow_id: wf.id,
       overrides,
       inputs,
-      ...(!isShareMode.value && workflowAutoReleaseEnabled.value
+      ...((!isShareMode.value || shareCanAutoRelease.value) &&
+      workflowAutoReleaseEnabled.value
         ? { auto_release_after_sync: true }
         : {}),
     });
@@ -9119,6 +9195,7 @@ function handleShareModalCopyFallback(
 async function exportAlbumZip(group: ColabOneOutputGroup | null) {
   if (
     !group ||
+    (isShareMode.value && !shareCanDownloadOutput.value) ||
     exportingAlbumZips.value[group.id] ||
     deletingAlbums.value[group.id] ||
     isAnyGroupItemBusy(group)
@@ -9147,11 +9224,33 @@ async function exportAlbumZip(group: ColabOneOutputGroup | null) {
   }
 }
 
+const shareOutputDrivePolicy = computed(() => ({
+  runtimeReady: gpuReady.value,
+  runtimeExportReady: Boolean(props.shareDriveExportReady),
+  localAPIExportReady: Boolean(props.shareLocalApiDriveExportReady),
+  paused: sharePaused.value,
+}));
+
+function canSaveOutputToHostDrive(item: WorkflowOutput): boolean {
+  return (
+    isShareMode.value &&
+    colabOneShareOutputCanExportToDrive(item.storage, shareOutputDrivePolicy.value)
+  );
+}
+
+function canSaveAlbumToHostDrive(group: ColabOneOutputGroup): boolean {
+  return (
+    isShareMode.value &&
+    colabOneShareAlbumCanExportToDrive(
+      group.items.filter((item) => !isOutputExportedToDrive(item)),
+      shareOutputDrivePolicy.value,
+    )
+  );
+}
+
 async function saveAlbumToHostDrive(group: ColabOneOutputGroup) {
   if (
-    !isShareMode.value ||
-    !props.shareDriveExportReady ||
-    !gpuReady.value ||
+    !canSaveAlbumToHostDrive(group) ||
     exportingAlbumDrives.value[group.id] ||
     deletingAlbums.value[group.id] ||
     isAnyGroupItemBusy(group)
@@ -9168,11 +9267,22 @@ async function saveAlbumToHostDrive(group: ColabOneOutputGroup) {
   let savedAny = false;
   try {
     for (const item of pending) {
-      if (disposed || props.state.runtime.id !== targetRuntimeId) return;
+      if (
+        disposed ||
+        !canSaveOutputToHostDrive(item) ||
+        (!isOutputLocalAPI(item) && props.state.runtime.id !== targetRuntimeId)
+      ) {
+        return;
+      }
       const res = await colabOneCommand("comfyui.output.export_drive", {
         id: item.id,
       });
-      if (disposed || props.state.runtime.id !== targetRuntimeId) return;
+      if (
+        disposed ||
+        (!isOutputLocalAPI(item) && props.state.runtime.id !== targetRuntimeId)
+      ) {
+        return;
+      }
       const alreadyExists = Boolean(res?.already_exists);
       const filename =
         typeof res?.filename === "string" && res.filename.trim()
@@ -9575,10 +9685,15 @@ function isGroupAllLocalAPI(group: ColabOneOutputGroup): boolean {
 }
 
 function canDeleteOutputItem(item: WorkflowOutput): boolean {
+  if (isShareMode.value) {
+    if (sharePaused.value || !shareCanDeleteOutput.value) return false;
+    return Boolean(
+      isOutputLocalAPI(item) ||
+        (gpuReady.value && !isOutputDriveBacked(item)),
+    );
+  }
   return Boolean(
-    gpuReady.value ||
-    (!isShareMode.value &&
-      (isOutputDriveBacked(item) || isOutputLocalAPI(item))),
+    gpuReady.value || isOutputDriveBacked(item) || isOutputLocalAPI(item),
   );
 }
 
@@ -9610,7 +9725,7 @@ function formatDeleteOutputManualCloudWarning(
 function canLoadOutputAsset(item: WorkflowOutput): boolean {
   if (isShareMode.value) {
     return Boolean(
-      gpuReady.value && !isOutputDriveBacked(item) && !isOutputLocalAPI(item),
+      isOutputLocalAPI(item) || (gpuReady.value && !isOutputDriveBacked(item)),
     );
   }
   return Boolean(
@@ -9700,7 +9815,7 @@ const autoReleaseSwitchTooltip = computed(() => {
   if (workflowAutoReleaseLocked.value) {
     return t("comfy.autoReleaseReleasingTooltip");
   }
-  if (!props.state.setup.drive) {
+  if (!isShareMode.value && !props.state.setup.drive) {
     return t("comfy.autoReleaseNeedDriveTooltip");
   }
   if (workflowQueueSupported.value && queuedWorkflowTasks.value.length > 0) {
@@ -10150,14 +10265,14 @@ async function setWorkflowAutoRelease(
   next: boolean,
   opts: { fromModal?: boolean } = {},
 ) {
-  if (isShareMode.value) return;
+  if (isShareMode.value && !shareCanAutoRelease.value) return;
   if (workflowAutoReleaseBusy.value || workflowAutoReleaseLocked.value) return;
   if (!gpuReady.value) return;
-  if (next && !props.state.setup.drive) {
+  if (!isShareMode.value && next && !props.state.setup.drive) {
     openDriveSetupModal(null, false, "auto_release", true);
     return;
   }
-  if (next && needsUpgradeForWorkflowAutoRelease.value) {
+  if (!isShareMode.value && next && needsUpgradeForWorkflowAutoRelease.value) {
     openDriveSetupModal(null, false, "auto_release", false);
     return;
   }
@@ -10699,9 +10814,7 @@ async function runDriveExport(
 
 async function saveOutputToHostDrive(item: WorkflowOutput) {
   if (
-    !isShareMode.value ||
-    !props.shareDriveExportReady ||
-    !gpuReady.value ||
+    !canSaveOutputToHostDrive(item) ||
     isOutputExportedToDrive(item) ||
     exportingDriveOutputs.value[item.id] ||
     deletingOutputs.value[item.id] ||
@@ -10718,7 +10831,10 @@ async function saveOutputToHostDrive(item: WorkflowOutput) {
     const res = await colabOneCommand("comfyui.output.export_drive", {
       id: item.id,
     });
-    if (disposed || props.state.runtime.id !== targetRuntimeId) {
+    if (
+      disposed ||
+      (!isOutputLocalAPI(item) && props.state.runtime.id !== targetRuntimeId)
+    ) {
       return;
     }
     const alreadyExists = Boolean(res?.already_exists);
@@ -10956,6 +11072,7 @@ function openSettingsFromDriveModal() {
 
 async function exportOutput(item: WorkflowOutput) {
   if (
+    (isShareMode.value && !shareCanDownloadOutput.value) ||
     !canLoadOutputAsset(item) ||
     exportingOutputs.value[item.id] ||
     deletingOutputs.value[item.id] ||
@@ -13503,7 +13620,7 @@ defineExpose({
 
         <!-- Dual-Track Fashion Try-On Engine Switcher (Colab Open-Source vs Official APIs) -->
         <div
-          v-if="isFashionTryOnWorkflow && !isShareMode"
+          v-if="isFashionTryOnWorkflow && (!isShareMode || shareAllowExternalApi)"
           class="co-fashion-engine-switcher"
           data-testid="comfy-fashion-engine-switcher"
         >
@@ -13512,6 +13629,7 @@ defineExpose({
               {{ t("comfy.fashionRunEngineLabel") }}
             </span>
             <button
+              v-if="shareAllowExternalApi"
               type="button"
               class="co-fashion-api-config-btn"
               data-testid="fashion-drawer-open-api-config"
@@ -13529,7 +13647,11 @@ defineExpose({
               :class="{ 'is-selected': fashionRunEngine === 'colab_minimax' }"
               :aria-checked="fashionRunEngine === 'colab_minimax'"
               data-testid="fashion-run-engine-colab"
-              :disabled="submittingRun || hasUploadingField"
+              :disabled="
+                submittingRun ||
+                hasUploadingField ||
+                (isShareMode && (!shareAllowGpuUse || shareCuExhausted))
+              "
               @click="fashionRunEngine = 'colab_minimax'"
             >
               <span class="co-fashion-engine-pill-title">{{
@@ -13642,7 +13764,10 @@ defineExpose({
                   @change-role="
                     (key, role) => handleFashionChangeRole('model', key, role)
                   "
-                  :allow-model-studio="!isShareMode"
+                  :allow-model-studio="
+                    !isShareMode ||
+                    (!sharePaused && (shareAllowGpuUse || shareAllowExternalApi))
+                  "
                   @open-model-studio="openFashionModelStudio"
                 />
                 <ColabOneFashionPhotoGroup
@@ -13674,7 +13799,7 @@ defineExpose({
                   :active="paramDrawerOpen"
                   :reset-seq="fashionPoseResetSeq"
                   :ai-prompt-ready="aiPromptReady"
-                  :allow-ai-prompts="!isShareMode"
+                  :allow-ai-prompts="!isShareMode || shareAllowExternalApi"
                   studio-id="co-fashion-pose-studio"
                   @update:shots="handleFashionUpdatePoseShots"
                   @add-ref-files="handleFashionAddPoseRefFiles"
@@ -13924,7 +14049,7 @@ defineExpose({
                 {{ t("common.close") }}
               </AButton>
               <APopover
-                v-if="!isShareMode"
+                v-if="!isShareMode || shareCanAutoRelease"
                 v-model:open="mobileAutoReleasePopoverOpen"
                 trigger="click"
                 placement="topLeft"
@@ -14054,7 +14179,10 @@ defineExpose({
               </AButton>
             </div>
             <div class="co-comfy-param-drawer-footer-right">
-              <ColabOneTooltip v-if="!isShareMode" :title="autoReleaseSwitchTooltip">
+              <ColabOneTooltip
+                v-if="!isShareMode || shareCanAutoRelease"
+                :title="autoReleaseSwitchTooltip"
+              >
                 <div
                   class="co-comfy-drawer-autorelease-pill"
                   :class="{
@@ -15078,7 +15206,7 @@ defineExpose({
 
                   <div class="co-comfy-action-utils">
                     <ColabOneTooltip
-                      v-if="!isShareMode"
+                      v-if="!isShareMode || shareCanDownloadOutput"
                       :title="t('outputGallery.exportAlbumZip')"
                     >
                       <AButton
@@ -15118,7 +15246,7 @@ defineExpose({
                         </span>
                       </ColabOneTooltip>
                       <ColabOneTooltip
-                        v-else-if="props.shareDriveExportReady"
+                        v-else-if="canSaveAlbumToHostDrive(group)"
                         :title="t('comfy.saveToHostDriveBtn')"
                       >
                         <AButton
@@ -15126,7 +15254,7 @@ defineExpose({
                           class="co-comfy-icon-action-btn co-comfy-export-drive-btn"
                           :loading="!!exportingAlbumDrives[group.id]"
                           :disabled="
-                            !gpuReady ||
+                            !canSaveAlbumToHostDrive(group) ||
                             !!deletingAlbums[group.id] ||
                             isAnyGroupItemBusy(group)
                           "
@@ -15732,6 +15860,7 @@ defineExpose({
                 <div class="co-comfy-output-actions">
                   <div class="co-comfy-action-primary">
                     <ColabOneTooltip
+                      v-if="!isShareMode || shareCanDownloadOutput"
                       :title="
                         !canLoadOutputAsset(item)
                           ? isShareMode
@@ -15798,7 +15927,7 @@ defineExpose({
                         </span>
                       </ColabOneTooltip>
                       <ColabOneTooltip
-                        v-else-if="props.shareDriveExportReady"
+                        v-else-if="canSaveOutputToHostDrive(item)"
                         :title="t('comfy.saveToHostDriveBtn')"
                       >
                         <AButton
@@ -15806,7 +15935,7 @@ defineExpose({
                           class="co-comfy-icon-action-btn co-comfy-export-drive-btn"
                           :loading="!!exportingDriveOutputs[item.id]"
                           :disabled="
-                            !gpuReady ||
+                            !canSaveOutputToHostDrive(item) ||
                             !!deletingOutputs[item.id] ||
                             isItemParentGroupBusy(item.id)
                           "
@@ -15996,12 +16125,12 @@ defineExpose({
       :is-item-loading="isGalleryModalItemLoading"
       :is-item-available="isGalleryModalItemAvailable"
       :get-item-error="getGalleryModalItemError"
-      :allow-download="true"
+      :allow-download="!isShareMode || shareCanDownloadOutput"
       :allow-zip-download="
-        !isShareMode &&
+        (!isShareMode || shareCanDownloadOutput) &&
         Boolean(activeGalleryGroup && canLoadAnyInGroup(activeGalleryGroup))
       "
-      :allow-delete="true"
+      :allow-delete="!isShareMode || (shareCanDeleteOutput && !sharePaused)"
       :can-delete-item="canDeleteGalleryModalItem"
       :is-item-downloading="(it) => Boolean(exportingOutputs[it.id])"
       :downloading-zip="
@@ -16075,12 +16204,15 @@ defineExpose({
 
     <!-- AI Fashion Model Studio & Persistent Library Modal -->
     <ColabOneFashionModelStudio
-      v-if="!isShareMode"
+      v-if="!isShareMode || shareAllowGpuUse || shareAllowExternalApi"
       v-model:open="modelStudioOpen"
       :initial-tab="modelStudioInitialTab"
       :gpu-ready="gpuReady"
       :providers="effectiveAIProviders"
       :active-gen-task="activeFashionModelGenTask"
+      :share-mode="isShareMode"
+      :allow-gpu-use="shareAllowGpuUse && !shareCuExhausted"
+      :allow-external-api="shareAllowExternalApi"
       @apply-views="handleApplyGeneratedModelViews"
       @open-provider-config="(pid) => openAIProviderModal(pid)"
       @sync="emit('sync')"
@@ -16088,7 +16220,7 @@ defineExpose({
 
     <!-- Official Third-Party AI Provider Configuration Modal -->
     <ColabOneAIProviderModal
-      v-if="!isShareMode"
+      v-if="!isShareMode || shareAllowExternalApi"
       v-model:open="aiProviderModalOpen"
       :providers="effectiveAIProviders"
       :initial-provider="aiProviderModalInitial"
