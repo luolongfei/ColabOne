@@ -813,6 +813,22 @@ func describeGuestShareCommand(action string, payload map[string]any) (category,
 		return "ai", "ai_provider.test", fmt.Sprintf("测试外部 AI API 连接（%s）", pid), "", "", true
 	case "ai.prompts.generate":
 		return "ai", "ai.prompts", "调用 AI 润色/生成提示词", "", "", true
+	case "anime.cast.save":
+		return "ai", "anime_cast.save", "保存 2D 动漫角色/场景定妆资产", "anime-drama-2d", "", true
+	case "anime.cast.delete":
+		return "ai", "anime_cast.delete", "删除 2D 动漫定妆资产", "anime-drama-2d", "", true
+	case "anime.cast.generate_views":
+		return "ai", "anime_cast.generate_views", "AI 扩展 2D 角色多视图定妆照", "anime-drama-2d", "", true
+	case "anime.projects.save":
+		return "workflow", "anime_project.save", "保存 2D 漫剧分镜项目", "anime-drama-2d", "", true
+	case "anime.projects.delete":
+		return "workflow", "anime_project.delete", "删除 2D 漫剧分镜项目", "anime-drama-2d", "", true
+	case "anime.director.breakdown":
+		return "ai", "anime_director.breakdown", "AI 导演拆解漫剧分镜脚本", "anime-drama-2d", "", true
+	case "anime.keyframe.generate":
+		return "workflow", "anime_keyframe.generate", "生成 2D 漫剧分镜关键帧", "anime-drama-2d", "", true
+	case "anime.keyframe.edit":
+		return "workflow", "anime_keyframe.edit", "局部精修 2D 漫剧分镜关键帧", "anime-drama-2d", "", true
 	case "fashion.models.save":
 		name := strings.TrimSpace(shareAsString(payload["name"]))
 		if name != "" {

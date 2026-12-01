@@ -38,7 +38,7 @@ const (
 
 	maxWorkflowNodes         = 500
 	maxAutoFields            = 32
-	maxVoicePresetsPerEngine = 24
+	maxVoicePresetsPerEngine = 48
 	maxVoicePresetSeed       = 2147483647
 )
 
@@ -153,18 +153,22 @@ var (
 		"comfy_standard": true,
 		"digital_human":  true,
 		"fashion_tryon":  true,
+		"anime_drama":    true,
 	}
 
 	allowedVideoBackends = map[string]bool{
 		"infinitetalk":          true,
 		"longcat_avatar":        true,
 		"longcat_avatar_native": true,
+		"anime_wan_hybrid":      true,
+		"anime_ltx23":           true,
 		"custom":                true,
 	}
 
 	allowedUpscaleModes = map[string]bool{
 		"none":             true,
 		"ai_2x":            true,
+		"anime_2x_sharp":   true,
 		"lanczos":          true,
 		"auto":             true,
 		"seedvr2_7b":       true,
@@ -1396,7 +1400,7 @@ func (s *ColabOneComfyTtsEngineSpec) Validate() error {
 	}
 
 	if len(s.VoicePresets) > maxVoicePresetsPerEngine {
-		return errors.New("内置音色预设数量不能超过 24 个")
+		return fmt.Errorf("内置音色预设数量不能超过 %d 个", maxVoicePresetsPerEngine)
 	}
 	seenPresetIDs := make(map[string]struct{}, len(s.VoicePresets))
 	for i := range s.VoicePresets {

@@ -350,6 +350,79 @@ func (c *ColabOneAIProviderClient) GeneratePrompts(ctx context.Context, profile 
 	}, nil
 }
 
+// ChatCompleteJSON calls the configured OpenAI-compatible chat completions endpoint
+// and returns the extracted JSON object string along with the model identifier.
+func (c *ColabOneAIProviderClient) ChatCompleteJSON(ctx context.Context, profile ColabOneAIProviderProfile, systemPrompt, userPrompt string, endpointLabel string) (string, string, error) {
+	valid, err := ValidateColabOneProviderProfile(profile)
+	if err != nil {
+		return "", "", err
+	}
+	if valid.APIKey == "" && !live.IsColabOneLoopbackURL(valid.BaseURL) {
+		return "", "", errors.New("请先在外部 AI 服务商设置中填写 API Key")
+	}
+	modelName := strings.TrimSpace(valid.TextModel)
+	if modelName == "" {
+		return "", "", errors.New("请先配置该服务商的文本模型")
+	}
+	payload := map[string]any{
+		"model": modelName,
+		"messages": []map[string]string{
+			{"role": "system", "content": strings.TrimSpace(systemPrompt)},
+			{"role": "user", "content": strings.TrimSpace(userPrompt)},
+		},
+		"response_format": map[string]string{"type": "json_object"},
+	}
+	rawBody, err := json.Marshal(payload)
+	if err != nil {
+		return "", "", err
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, valid.BaseURL+"/chat/completions", bytes.NewReader(rawBody))
+	if err != nil {
+		return "", "", err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if valid.APIKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+valid.APIKey)
+	}
+	label := strings.TrimSpace(endpointLabel)
+	if label == "" {
+		label = valid.ProviderID + ".chat_json"
+	}
+	resp, err := c.doLoggedRequest(callCtx, httpReq, label)
+	if err != nil {
+		return "", "", fmt.Errorf("调用 AI 导演大模型失败：%w", err)
+	}
+	defer resp.Body.Close()
+	respBytes, err := readAIProviderResponse(resp.Body, 4<<20)
+	if err != nil {
+		return "", "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", "", formatAPIError(valid.ProviderID, resp.StatusCode, respBytes, valid.APIKey)
+	}
+	var chatResp struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(respBytes, &chatResp); err != nil {
+		return "", "", fmt.Errorf("解析 AI 导演返回失败：%w", err)
+	}
+	if len(chatResp.Choices) == 0 {
+		return "", "", errors.New("AI 导演未返回有效内容")
+	}
+	extracted := extractJSONObject(chatResp.Choices[0].Message.Content)
+	if extracted == "" {
+		return "", "", errors.New("AI 导演返回内容不包含有效 JSON")
+	}
+	return extracted, modelName, nil
+}
+
 // GenerateOrEditImages dispatches text-to-image or multi-reference image editing to
 // either OpenAI Official API or Volcengine Ark (Seedream) Official API.
 func (c *ColabOneAIProviderClient) GenerateOrEditImages(ctx context.Context, profile ColabOneAIProviderProfile, req ColabOneImageGenRequest) ([]ColabOneGeneratedImage, error) {

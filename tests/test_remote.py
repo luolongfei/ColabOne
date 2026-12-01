@@ -116,6 +116,9 @@ def test_status_and_snapshot_report_protocol_7_and_comfyui_capabilities(
             "comfyui_share_guard",
             "idle_release_modes",
             "comfyui_workflow_queue",
+            "comfyui_anime_drama",
+            "comfyui_anime_gen",
+            "comfyui_anime_gen_task_id",
         ]
         assert "comfyui" in st
         assert "live_studio" in st

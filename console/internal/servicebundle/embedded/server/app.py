@@ -515,6 +515,46 @@ def create_colabone_app(runtime, token, background=False):
                 img_path, model_audience=body.audience or "auto"
             )
 
+    async def _run_cancellable_anime_action(action: str, payload: dict, request: Request):
+        cancelled = threading.Event()
+        worker = asyncio.create_task(
+            asyncio.to_thread(
+                runtime.run_anime_gpu_action, action, payload, cancel_event=cancelled
+            )
+        )
+        worker.add_done_callback(
+            lambda done: None if done.cancelled() else done.exception()
+        )
+        try:
+            while not worker.done():
+                if await request.is_disconnected():
+                    cancelled.set()
+                await asyncio.wait({worker}, timeout=0.25)
+            return await worker
+        finally:
+            if not worker.done():
+                cancelled.set()
+
+    @app.post("/api/v1/comfyui/anime/cast-generate", dependencies=auth)
+    async def comfyui_anime_cast_generate(request: Request, body: dict = Body(default={})):
+        return await _run_cancellable_anime_action("cast_generate", dict(body or {}), request)
+
+    @app.post("/api/v1/comfyui/anime/keyframe-generate", dependencies=auth)
+    async def comfyui_anime_keyframe_generate(request: Request, body: dict = Body(default={})):
+        return await _run_cancellable_anime_action("keyframe_generate", dict(body or {}), request)
+
+    @app.post("/api/v1/comfyui/anime/keyframe-edit", dependencies=auth)
+    async def comfyui_anime_keyframe_edit(request: Request, body: dict = Body(default={})):
+        return await _run_cancellable_anime_action("keyframe_edit", dict(body or {}), request)
+
+    @app.get("/api/v1/comfyui/anime/cache", dependencies=auth)
+    def comfyui_anime_cache_status():
+        return runtime.get_anime_cache_status()
+
+    @app.post("/api/v1/comfyui/anime/cache/clear", dependencies=auth)
+    def comfyui_anime_cache_clear(body: dict = Body(default={})):
+        return runtime.clear_anime_cache(dict(body or {}))
+
     @app.post("/api/v1/comfyui/queue/clear", dependencies=auth)
     def comfyui_clear_queue(
         body: ColabOneClearWorkflowQueueRequest | None = Body(default=None),

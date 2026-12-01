@@ -2,6 +2,11 @@ import {
   normalizeColabOneWorkflowPresetList,
 } from "./colabOneOutputProvenance";
 import type {
+  ColabOneAnimeCacheGroup,
+  ColabOneAnimeCastRecord,
+  ColabOneAnimeProjectRecord,
+  ColabOneAnimeSceneSpec,
+  ColabOneAnimeShotSpec,
   ColabOneOutputRunConfig,
   ColabOneWorkflowPreset,
 } from "./types";
@@ -1128,6 +1133,398 @@ export async function colabOneDeleteWorkflowPreset(
     { id },
   );
   return normalizeColabOneWorkflowPresetList(res);
+}
+
+// ---------------------------------------------------------------------------
+// 2D Anime & Manga Drama (漫剧) Workbench API Wrappers
+// ---------------------------------------------------------------------------
+
+function normalizeAnimeCastRecord(raw: unknown): ColabOneAnimeCastRecord {
+  const rec = (raw && typeof raw === "object" ? raw : {}) as Record<
+    string,
+    unknown
+  >;
+  const vp = (
+    rec.voice_profile && typeof rec.voice_profile === "object"
+      ? rec.voice_profile
+      : {}
+  ) as Record<string, unknown>;
+  const rawViews = Array.isArray(rec.views)
+    ? rec.views
+    : Array.isArray(rec.images)
+      ? rec.images
+      : [];
+  const images = rawViews
+    .filter((v): v is Record<string, unknown> => Boolean(v && typeof v === "object"))
+    .map((v, idx) => ({
+      id: String(v.id || v.filename || `view_${idx}`),
+      role: String(v.role || "front"),
+      filename: String(v.filename || ""),
+      mime: String(v.mime || "image/png"),
+      size: typeof v.size === "number" ? v.size : undefined,
+      sha256: typeof v.sha256 === "string" ? v.sha256 : undefined,
+      data_url: typeof v.data_url === "string" ? v.data_url : undefined,
+    }));
+  const refFilename = String(
+    vp.ref_audio_filename || rec.voice_ref_filename || "",
+  );
+  const kind = String(rec.kind || rec.category || "character");
+  const category = (
+    kind === "scene" || kind === "prop" ? kind : "character"
+  ) as ColabOneAnimeCastRecord["category"];
+
+  return {
+    id: String(rec.id || ""),
+    name: String(rec.name || ""),
+    category,
+    style: String(rec.style_preset || rec.style || "jp_cel"),
+    appearance_prompt_zh: String(rec.appearance_prompt_zh || ""),
+    appearance_prompt_en: String(rec.appearance_prompt_en || ""),
+    tts_engine: String(vp.tts_engine || rec.tts_engine || "indextts2"),
+    voice_preset: String(
+      vp.voice_preset_id || rec.voice_preset || "anime_zh_shonen",
+    ),
+    voice_language: String(vp.language || rec.voice_language || "zh"),
+    voice_prompt: String(vp.voice_prompt || rec.voice_prompt || ""),
+    voice_ref_text: String(vp.ref_audio_text || rec.voice_ref_text || ""),
+    voice_ref_filename: refFilename,
+    voice_ref_mime: String(vp.ref_audio_mime || rec.voice_ref_mime || ""),
+    has_voice_ref: Boolean(refFilename || rec.has_voice_ref),
+    images,
+    thumbnail_data_url:
+      typeof rec.thumbnail_data_url === "string"
+        ? rec.thumbnail_data_url
+        : undefined,
+    created_at: typeof rec.created_at === "number" ? rec.created_at : undefined,
+    updated_at: typeof rec.updated_at === "number" ? rec.updated_at : undefined,
+  };
+}
+
+export async function colabOneListAnimeCast(): Promise<ColabOneAnimeCastRecord[]> {
+  const res = await colabOneCommand<{ items?: unknown[] }>(
+    "anime.cast.list",
+    {},
+  );
+  const list = Array.isArray(res?.items)
+    ? res.items.map(normalizeAnimeCastRecord)
+    : [];
+  // Hydrate first thumbnail data URL lazily for cards that have views on disk.
+  await Promise.all(
+    list.map(async (item) => {
+      const first = item.images[0];
+      if (!item.thumbnail_data_url && item.id && first?.filename) {
+        try {
+          const asset = await colabOneGetAnimeCastAsset(item.id, first.filename);
+          if (asset?.data_url) item.thumbnail_data_url = asset.data_url;
+        } catch {
+          // ignore thumbnail miss
+        }
+      }
+    }),
+  );
+  return list;
+}
+
+export async function colabOneSaveAnimeCast(
+  payload: Record<string, unknown>,
+): Promise<{ item: ColabOneAnimeCastRecord; items: ColabOneAnimeCastRecord[] }> {
+  const rawImgs = Array.isArray(payload.images)
+    ? payload.images
+    : Array.isArray(payload.views)
+      ? payload.views
+      : [];
+  const goPayload: Record<string, unknown> = {
+    id: payload.id || "",
+    kind: payload.kind || payload.category || "character",
+    name: payload.name || "",
+    style_preset: payload.style_preset || payload.style || "jp_cel",
+    appearance_prompt_zh: payload.appearance_prompt_zh || "",
+    appearance_prompt_en: payload.appearance_prompt_en || "",
+    views: rawImgs.slice(0, 8),
+    voice_profile: payload.voice_profile || {
+      language: payload.voice_language || "zh",
+      tts_engine: payload.tts_engine || "indextts2",
+      voice_preset_id: payload.voice_preset || "anime_zh_shonen",
+      voice_prompt: payload.voice_prompt || "",
+      ref_audio_text: payload.voice_ref_text || "",
+      ...(payload.voice_ref_data_url
+        ? { ref_audio_data_url: payload.voice_ref_data_url }
+        : {}),
+      ...(payload.clear_ref_audio ? { clear_ref_audio: true } : {}),
+    },
+  };
+  const res = await colabOneCommand<{ item?: unknown }>(
+    "anime.cast.save",
+    goPayload,
+  );
+  const items = await colabOneListAnimeCast();
+  return {
+    item: normalizeAnimeCastRecord(res?.item),
+    items,
+  };
+}
+
+export async function colabOneDeleteAnimeCast(
+  id: string,
+): Promise<{ ok: boolean; items: ColabOneAnimeCastRecord[] }> {
+  await colabOneCommand("anime.cast.delete", { id });
+  const items = await colabOneListAnimeCast();
+  return { ok: true, items };
+}
+
+export async function colabOneGetAnimeCastAsset(
+  castId: string,
+  filename: string,
+): Promise<{ data_url: string; filename?: string; mime?: string }> {
+  return colabOneCommand("anime.cast.asset", {
+    id: castId,
+    filename,
+  });
+}
+
+export async function colabOneGetAnimeCastImage(
+  castId: string,
+  filename: string,
+): Promise<{ data_url: string; filename?: string; mime?: string }> {
+  return colabOneGetAnimeCastAsset(castId, filename);
+}
+
+export async function colabOneGetAnimeCastVoiceAudio(
+  castId: string,
+  filename: string,
+): Promise<{ data_url: string; filename?: string; mime?: string }> {
+  return colabOneGetAnimeCastAsset(castId, filename);
+}
+
+export async function colabOneGenerateAnimeCastViews(
+  payload: Record<string, unknown>,
+): Promise<{
+  views: Array<{
+    role: string;
+    filename: string;
+    mime: string;
+    data_url: string;
+    sha256?: string;
+  }>;
+  engine?: string;
+  precision_tier?: string;
+}> {
+  return colabOneCommand("anime.cast.generate_views", payload);
+}
+
+export async function colabOneListAnimeProjects(): Promise<
+  ColabOneAnimeProjectRecord[]
+> {
+  const res = await colabOneCommand<{
+    projects?: ColabOneAnimeProjectRecord[];
+    items?: ColabOneAnimeProjectRecord[];
+  }>("anime.projects.list", {});
+  if (Array.isArray(res?.projects)) return res.projects;
+  return Array.isArray(res?.items) ? res.items : [];
+}
+
+export async function colabOneGetAnimeProjectAsset(
+  projectId: string,
+  filename: string,
+): Promise<{ data_url: string; filename?: string; mime?: string }> {
+  return colabOneCommand("anime.projects.asset", {
+    id: projectId,
+    filename,
+  });
+}
+
+function guessAnimeAssetExt(dataUrl: string, fallback = "png"): string {
+  const m = /^data:([^;]+);base64,/i.exec(dataUrl);
+  const mime = (m?.[1] || "").toLowerCase();
+  if (mime === "image/jpeg") return "jpg";
+  if (mime === "image/webp") return "webp";
+  if (mime === "image/png") return "png";
+  if (mime === "audio/mpeg" || mime === "audio/mp3") return "mp3";
+  if (mime === "audio/flac") return "flac";
+  if (mime === "audio/ogg") return "ogg";
+  if (mime === "audio/mp4") return "m4a";
+  if (mime.startsWith("audio/")) return "wav";
+  return fallback;
+}
+
+export async function colabOneGetAnimeProject(
+  id: string,
+): Promise<{ project: ColabOneAnimeProjectRecord }> {
+  const res = await colabOneCommand<{ project: ColabOneAnimeProjectRecord }>(
+    "anime.projects.get",
+    { id },
+  );
+  const proj = res?.project;
+  if (proj && proj.id) {
+    const hydrateRef = async (raw?: string): Promise<string> => {
+      const val = String(raw || "").trim();
+      if (!val.startsWith("project_asset:")) return val;
+      const fname = val.slice("project_asset:".length).trim();
+      if (!fname) return "";
+      try {
+        const asset = await colabOneGetAnimeProjectAsset(proj.id, fname);
+        return asset?.data_url || "";
+      } catch {
+        return "";
+      }
+    };
+    for (const sc of proj.scenes || []) {
+      if (sc.bgm_audio?.startsWith("project_asset:")) {
+        sc.bgm_audio = await hydrateRef(sc.bgm_audio);
+      }
+      if (sc.location_image?.startsWith("project_asset:")) {
+        sc.location_image = await hydrateRef(sc.location_image);
+      }
+    }
+    for (const sh of proj.shots || []) {
+      if (sh.start_keyframe?.startsWith("project_asset:")) {
+        sh.start_keyframe = await hydrateRef(sh.start_keyframe);
+      }
+      if (sh.end_keyframe?.startsWith("project_asset:")) {
+        sh.end_keyframe = await hydrateRef(sh.end_keyframe);
+      }
+      if (sh.custom_sfx_audio?.startsWith("project_asset:")) {
+        sh.custom_sfx_audio = await hydrateRef(sh.custom_sfx_audio);
+      }
+    }
+  }
+  return res;
+}
+
+export async function colabOneSaveAnimeProject(
+  project: ColabOneAnimeProjectRecord,
+): Promise<{
+  project: ColabOneAnimeProjectRecord;
+  items: ColabOneAnimeProjectRecord[];
+}> {
+  // Offload inline data URLs into Go sidecar binary assets so project.json stays small & fast.
+  const cloned: ColabOneAnimeProjectRecord = JSON.parse(JSON.stringify(project));
+  const assets: Array<{ filename: string; data_url: string }> = [];
+  const dataToAssetMarker = new Map<string, string>();
+  let assetSeq = 0;
+
+  const offloadDataUrl = (raw: string | undefined, prefix: string, fallbackExt: string): string => {
+    const val = String(raw || "").trim();
+    if (!val.startsWith("data:")) return val;
+    const existing = dataToAssetMarker.get(val);
+    if (existing) return existing;
+    assetSeq += 1;
+    const ext = guessAnimeAssetExt(val, fallbackExt);
+    const safePrefix = prefix.replace(/[^a-z0-9_-]/gi, "_").slice(0, 32) || "media";
+    const filename = `${safePrefix}_${assetSeq}.${ext}`;
+    const marker = `project_asset:${filename}`;
+    assets.push({ filename, data_url: val });
+    dataToAssetMarker.set(val, marker);
+    return marker;
+  };
+
+  for (let i = 0; i < (cloned.scenes || []).length; i += 1) {
+    const sc = cloned.scenes[i];
+    if (sc.bgm_audio?.startsWith("data:")) {
+      sc.bgm_audio = offloadDataUrl(sc.bgm_audio, `scene_${i + 1}_bgm`, "wav");
+    }
+    if (sc.location_image?.startsWith("data:")) {
+      sc.location_image = offloadDataUrl(sc.location_image, `scene_${i + 1}_loc`, "png");
+    }
+  }
+  for (let i = 0; i < (cloned.shots || []).length; i += 1) {
+    const sh = cloned.shots[i];
+    const sid = sh.shot_id || `shot_${i + 1}`;
+    if (sh.start_keyframe?.startsWith("data:")) {
+      sh.start_keyframe = offloadDataUrl(sh.start_keyframe, `${sid}_start`, "png");
+    }
+    if (sh.end_keyframe?.startsWith("data:")) {
+      sh.end_keyframe = offloadDataUrl(sh.end_keyframe, `${sid}_end`, "png");
+    }
+    if (sh.custom_sfx_audio?.startsWith("data:")) {
+      sh.custom_sfx_audio = offloadDataUrl(sh.custom_sfx_audio, `${sid}_sfx`, "wav");
+    }
+  }
+
+  const res = await colabOneCommand<{ project: ColabOneAnimeProjectRecord }>(
+    "anime.projects.save",
+    { project: cloned, assets } as unknown as Record<string, unknown>,
+  );
+  const items = await colabOneListAnimeProjects();
+  // Return the caller's hydrated media URLs with the persisted server id & timestamps.
+  const merged: ColabOneAnimeProjectRecord = {
+    ...project,
+    id: res?.project?.id || project.id,
+    created_at: res?.project?.created_at ?? project.created_at,
+    updated_at: res?.project?.updated_at ?? project.updated_at,
+  };
+  return {
+    project: merged,
+    items,
+  };
+}
+
+export async function colabOneDeleteAnimeProject(
+  id: string,
+): Promise<{ ok: boolean; items: ColabOneAnimeProjectRecord[] }> {
+  await colabOneCommand("anime.projects.delete", { id });
+  const items = await colabOneListAnimeProjects();
+  return { ok: true, items };
+}
+
+export async function colabOneAnimeDirectorBreakdown(payload: {
+  story: string;
+  anime_style?: string;
+  aspect_ratio?: string;
+  language?: string;
+  shot_count?: number;
+  provider?: string;
+  cast?: Array<{ id: string; name: string; appearance_prompt_zh?: string }>;
+}): Promise<{
+  title: string;
+  scenes: ColabOneAnimeSceneSpec[];
+  shots: ColabOneAnimeShotSpec[];
+  provider: string;
+  model: string;
+}> {
+  const { story, ...rest } = payload;
+  return colabOneCommand("anime.director.breakdown", {
+    ...rest,
+    story_text: story,
+  });
+}
+
+export async function colabOneGenerateAnimeKeyframe(
+  payload: Record<string, unknown>,
+): Promise<{
+  shot_id?: string;
+  filename: string;
+  mime: string;
+  data_url: string;
+}> {
+  return colabOneCommand("anime.keyframe.generate", payload);
+}
+
+export async function colabOneEditAnimeKeyframe(
+  payload: Record<string, unknown>,
+): Promise<{
+  shot_id?: string;
+  filename: string;
+  mime: string;
+  data_url: string;
+}> {
+  return colabOneCommand("anime.keyframe.edit", payload);
+}
+
+export async function colabOneGetAnimeCacheStatus(): Promise<{
+  groups: ColabOneAnimeCacheGroup[];
+}> {
+  const res = await colabOneCommand<{ groups?: ColabOneAnimeCacheGroup[] }>(
+    "anime.cache.status",
+    {},
+  );
+  return { groups: Array.isArray(res?.groups) ? res.groups : [] };
+}
+
+export async function colabOneClearAnimeCache(
+  groups: string[],
+): Promise<{ freed_bytes: number; removed_files: number }> {
+  return colabOneCommand("anime.cache.clear", { groups });
 }
 
 export interface ColabOneNavigatePayload {

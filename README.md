@@ -7,7 +7,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="License: GPL-3.0" /></a>
     <img src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%20x64-475569?style=flat-square" alt="Platform: macOS Apple Silicon | Windows x64" />
     <img src="https://img.shields.io/badge/OpenAI%20API-Responses%20%26%20Chat-0f766e?style=flat-square" alt="OpenAI Responses & Chat API" />
-    <img src="https://img.shields.io/badge/ComfyUI-v0.46.0-7c3aed?style=flat-square" alt="ComfyUI v0.46.0" />
+    <img src="https://img.shields.io/badge/ComfyUI-v0.47.0-7c3aed?style=flat-square" alt="ComfyUI v0.47.0" />
   </p>
 
   <p>
@@ -31,7 +31,7 @@ Your computer only runs a single pure Go native desktop binary (`ColabOne.app` /
 - **Multi-GPU Management & Live Telemetry (`Devices`)** — Launch, switch between, and selectively release multiple Colab GPUs (`T4`, `L4`, `A100`, `H100`, `G4` RTX PRO 6000), while also inspecting external instances running on your Google account. Track live billing status, `CU/hr` burn rate, remaining CU balance, estimated runtime, region flags, and 60-second charts for GPU VRAM/utilization, RAM, disk I/O, and CPU.
 - **Smart Idle Auto-Release** — Protects your compute balance with a configurable idle countdown (default **30 min**; options from `15 min` to `2 hr`). Enforced on the remote VM so it keeps working even if you quit ColabOne, and automatically pauses during downloads, VRAM loads, API inference, and ComfyUI activity.
 - **OpenAI-Compatible LLM Gateway (`Public API`)** — Browse and load Hugging Face GGUF models directly from the built-in **Select Model** drawer with real-time VRAM & disk fit checks, automatic VRAM + RAM hybrid loading (`--fit on`), 16/32-thread SHA-256-verified downloads, and `8K`–`128K` context presets. Expose `/v1/models`, `/v1/chat/completions`, `/v1/responses`, and `/v1/responses/compact` over your own Cloudflare Named Tunnel.
-- **ComfyUI Studio & Native Canvas (`ComfyUI`)** — Run remote **ComfyUI `v0.46.0`** in two modes: **Workflow Studio** turns any ComfyUI API JSON into a clean parameter form with SHA-256-verified previews and local export, while **Native Canvas** opens the full node editor in a dedicated app window or browser over a token-authenticated tunnel.
+- **ComfyUI Studio & Native Canvas (`ComfyUI`)** — Run remote **ComfyUI `v0.47.0`** in two modes: **Workflow Studio** turns any ComfyUI API JSON into a clean parameter form with SHA-256-verified previews and local export, while **Native Canvas** opens the full node editor in a dedicated app window or browser over a token-authenticated tunnel.
 - **Automatic Google Drive Persistence** — Saves your model catalog, ComfyUI workflows, and generated outputs to `My Drive / ColabOne_Drive` using app-scoped `drive.file` permissions. Works out of the box with Colab native DriveFS (one click per new VM) and upgrades to permanent zero-prompt headless `rclone` auto-mount once you accept the free Google Cloud Terms of Service.
 - **Built for Everyday Use** — Ships as a pure Go single-binary desktop app (MyGo `v0.10.0` + in-process Go controller; zero local Python runtime or sibling `runtime/`/`site-packages/` folders needed, no local Python, Go, or Node required), with 6 UI languages, Light/Dark/System themes, local `0600` AES-256-GCM encrypted vault storage (`vault.enc`, zero OS keychain prompts), an optional assign-only GPU allocation proxy, one-click in-app auto-updates (Ed25519-verified binary deltas via GitHub Releases with an optional prerelease toggle), one-click remote service hot-updates, and a live redacted log drawer (`Ctrl+J`).
 
@@ -97,7 +97,7 @@ Stopping **Public API** revokes public access while keeping your GPU and loaded 
 
 ## 🎨 ComfyUI Workspace
 
-ColabOne deploys **ComfyUI `v0.46.0`** exclusively on the remote Colab GPU (`127.0.0.1:8188`) with a dual-layer workspace:
+ColabOne deploys **ComfyUI `v0.47.0`** exclusively on the remote Colab GPU (`127.0.0.1:8188`) with a dual-layer workspace:
 
 - **Workflow Studio**
   - Import any ComfyUI **Save (API Format)** JSON workflow — even offline before starting a GPU — and auto-generate typed parameter forms.
@@ -211,10 +211,10 @@ Heartfelt thanks as well to the open-source projects below — ColabOne simply w
 - **[Colab-yoga](https://github.com/incredible404-rgb/Colab-yoga)** *(Apache-2.0)* — Inspired our Google Colab GPU allocation, runtime readiness, and heartbeat lifecycle.
 - **[EasyColab](https://github.com/wy51ai/easycolab)** *(Apache-2.0)* — Inspired our desktop-to-Colab control architecture and headless `rclone` Google Drive mounting.
 - **[colab-gpu-llm-service](https://github.com/incredible404-rgb/colab-gpu-llm-service)** *(MIT)* — Inspired our model manifests, pinned `llama.cpp` CUDA deployment, and parallel range downloads.
-- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** *(MIT)* & **[ComfyUI](https://github.com/Comfy-Org/ComfyUI)** (`v0.46.0`, GPL-3.0) — Remote GGUF LLM inference engine and node-based image, video, and multimodal workflow engine.
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** *(MIT)* & **[ComfyUI](https://github.com/Comfy-Org/ComfyUI)** (`v0.47.0`, GPL-3.0) — Remote GGUF LLM inference engine and node-based image, video, and multimodal workflow engine.
 - **Desktop & UI stack** — **[MyGo](https://github.com/egoist/mygo)** (`v0.10.0`, MIT), **[coder/websocket](https://github.com/coder/websocket)** *(ISC)*, **[Vue 3](https://github.com/vuejs/core)**, **[Vite](https://github.com/vitejs/vite)**, **[Ant Design Vue](https://github.com/vueComponent/ant-design-vue)**, **[Phosphor Icons](https://github.com/phosphor-icons/vue)**, **[Shiki](https://github.com/shikijs/shiki)**, **[flag-icons](https://github.com/lipis/flag-icons)** *(MIT)*, and **[Sarasa Gothic](https://github.com/be5invis/Sarasa-Gothic)** *(SIL OFL 1.1)*.
 - **Remote service, tunnel & Drive stack** — **[FastAPI](https://github.com/fastapi/fastapi)** *(MIT)*, **[Google Colab CLI](https://github.com/googlecolab/google-colab-cli)** *(Apache-2.0)*, **[cloudflared](https://github.com/cloudflare/cloudflared)** *(Apache-2.0)*, and **[rclone](https://github.com/rclone/rclone)** *(MIT)*.
 
 ## 📜 License
 
-ColabOne is licensed under the **GNU General Public License v3.0** ([LICENSE](LICENSE)) to align with remote-integrated [ComfyUI](https://github.com/Comfy-Org/ComfyUI) (`v0.46.0`, GPL-3.0). All upstream license and copyright notices are preserved in [NOTICE](NOTICE) and [third_party/SOURCES.md](third_party/SOURCES.md). Remote-fetched flagship digital-human TTS weights remain governed by their respective upstream licenses, including non-commercial / research-only terms (`Fish Audio Drama 3`, `Breeze TTS 2`, `IndexTTS-2.5`, `Fish Speech S2-Pro`) — the bundled digital-human flagship TTS pipeline is strictly for personal study, experimentation, and non-commercial research.
+ColabOne is licensed under the **GNU General Public License v3.0** ([LICENSE](LICENSE)) to align with remote-integrated [ComfyUI](https://github.com/Comfy-Org/ComfyUI) (`v0.47.0`, GPL-3.0). All upstream license and copyright notices are preserved in [NOTICE](NOTICE) and [third_party/SOURCES.md](third_party/SOURCES.md). Remote-fetched flagship digital-human TTS weights remain governed by their respective upstream licenses, including non-commercial / research-only terms (`Fish Audio Drama 3`, `Breeze TTS 2`, `IndexTTS-2.5`, `Fish Speech S2-Pro`) — the bundled digital-human flagship TTS pipeline is strictly for personal study, experimentation, and non-commercial research.

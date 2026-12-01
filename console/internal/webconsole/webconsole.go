@@ -390,6 +390,11 @@ var (
 		"fashion.models.save":              true,
 		"fashion.model.generate_views":     true,
 		"fashion.tryon.run_api":            true,
+		"anime.cast.save":                  true,
+		"anime.cast.generate_views":        true,
+		"anime.projects.save":              true,
+		"anime.keyframe.generate":          true,
+		"anime.keyframe.edit":              true,
 	}
 
 	allowedOutputMIME = map[string]string{

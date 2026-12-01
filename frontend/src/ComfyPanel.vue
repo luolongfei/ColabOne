@@ -29,6 +29,10 @@ import ColabOneDriveExportModal, {
   type ColabOneDriveExportResult,
 } from "./ColabOneDriveExportModal.vue";
 import ColabOneAIProviderModal from "./ColabOneAIProviderModal.vue";
+import ColabOneAnimeCastStudio, {
+  type ColabOneAppliedAnimeCastPayload,
+} from "./ColabOneAnimeCastStudio.vue";
+import ColabOneAnimeStoryboardStudio from "./ColabOneAnimeStoryboardStudio.vue";
 import ColabOneFashionModelStudio, {
   type ColabOneAppliedModelMeta,
   type ColabOneAppliedModelView,
@@ -106,6 +110,7 @@ import {
   PhExport,
   PhFileArchive,
   PhFileCode,
+  PhFilmSlate,
   PhGraph,
   PhGraphicsCard,
   PhHardDrives,
@@ -131,6 +136,7 @@ import {
   PhTrash,
   PhTreeStructure,
   PhUploadSimple,
+  PhUserFocus,
   PhVideoCamera,
   PhWarningCircle,
   PhWaveform,
@@ -430,7 +436,7 @@ const activeDriveFolderName = computed(
 const gpuStarting = computed(() => props.state.runtime.state === "starting");
 const comfy = computed(() => props.state.runtime.comfyui);
 const canvas = computed(() => comfy.value?.canvas);
-const comfyTag = computed(() => comfy.value?.tag || "v0.46.0");
+const comfyTag = computed(() => comfy.value?.tag || "v0.47.0");
 
 const activeTask = computed(() =>
   props.state.runtime.state === "stopped"
@@ -450,6 +456,7 @@ const comfyTask = computed(() =>
     activeTask.value.kind === "comfyui_run" ||
     activeTask.value.kind === "comfyui_tts_preview" ||
     activeTask.value.kind === "comfyui_fashion_model_gen" ||
+    activeTask.value.kind === "comfyui_anime_gen" ||
     activeTask.value.kind === "comfyui")
     ? activeTask.value
     : activeLocalAPITask.value,
@@ -1071,6 +1078,334 @@ const isDigitalHumanWorkflow = computed(
 const isFashionTryOnWorkflow = computed(
   () => selectedWorkflow.value?.pipeline?.kind === "fashion_tryon",
 );
+const isAnimeDramaWorkflow = computed(
+  () => selectedWorkflow.value?.pipeline?.kind === "anime_drama",
+);
+const animeCastStudioOpen = ref(false);
+const animeStoryboardOpen = ref(false);
+const animeRunExtraInputs = ref<Record<string, string>>({});
+const COLABONE_ANIME_QUICK_MEDIA_KEYS = new Set([
+  "1.image",
+  "2.image",
+  "pipeline.cast_photo_2",
+  "pipeline.cast_photo_3",
+  "pipeline.cast_photo_4",
+  "pipeline.voice_ref_audio",
+  "pipeline.emotion_ref_audio",
+  "pipeline.custom_sfx_audio",
+  "pipeline.bgm_audio",
+]);
+
+function animeMimeToExt(mime: string, fallback: string): string {
+  const m = mime.toLowerCase();
+  if (m.includes("png")) return "png";
+  if (m.includes("jpeg") || m.includes("jpg")) return "jpg";
+  if (m.includes("webp")) return "webp";
+  if (m.includes("mpeg") || m.includes("mp3")) return "mp3";
+  if (m.includes("flac")) return "flac";
+  if (m.includes("ogg")) return "ogg";
+  if (m.includes("mp4") || m.includes("m4a")) return "m4a";
+  if (m.includes("wav")) return "wav";
+  return fallback;
+}
+
+async function uploadAnimeEpisodeDataUrls(
+  episodePayload: Record<string, unknown>,
+  targetRuntimeId: string | undefined,
+  targetWorkflowId: string,
+): Promise<{
+  cleanPayload: Record<string, unknown>;
+  extraInputs: Record<string, string>;
+}> {
+  const cloned = JSON.parse(JSON.stringify(episodePayload)) as Record<
+    string,
+    unknown
+  >;
+  const extraInputs: Record<string, string> = {};
+  const dedup = new Map<string, string>();
+  let uploadIndex = 0;
+
+  async function offloadIfDataUrl(
+    val: unknown,
+    prefix: string,
+    defaultExt: string,
+  ): Promise<unknown> {
+    if (typeof val !== "string") return val;
+    const trimmed = val.trim();
+    if (!trimmed.startsWith("data:")) return val;
+    const cached = dedup.get(trimmed);
+    if (cached) return cached;
+    const match = /^data:([^;]+);base64,(.+)$/s.exec(trimmed);
+    if (!match) return val;
+    const ext = animeMimeToExt(match[1], defaultExt);
+    const filename = `${prefix}_${uploadIndex + 1}.${ext}`;
+    const res = await colabOneCommand<{ id?: string }>("comfyui.input.upload", {
+      filename,
+      data: match[2],
+    });
+    if (
+      disposed ||
+      props.state.runtime.id !== targetRuntimeId ||
+      selectedWorkflowId.value !== targetWorkflowId
+    ) {
+      throw new Error("工作流或远端实例已切换，已取消本次分镜素材上传");
+    }
+    const assetId = typeof res?.id === "string" ? res.id.trim() : "";
+    if (!assetId) {
+      throw new Error(`远端上传分镜素材失败：${filename}`);
+    }
+    const idx = uploadIndex;
+    uploadIndex += 1;
+    let marker: string;
+    if (idx < 32) {
+      const slotKey = `anime_media_${idx}`;
+      extraInputs[slotKey] = assetId;
+      marker = `input:${slotKey}`;
+    } else {
+      marker = `input_id:${assetId}`;
+    }
+    dedup.set(trimmed, marker);
+    return marker;
+  }
+
+  if (Array.isArray(cloned.scenes)) {
+    for (let si = 0; si < cloned.scenes.length; si += 1) {
+      const sc = cloned.scenes[si];
+      if (!sc || typeof sc !== "object") continue;
+      const scObj = sc as Record<string, unknown>;
+      scObj.location_image = await offloadIfDataUrl(
+        scObj.location_image,
+        `anime_scene_${si + 1}_loc`,
+        "png",
+      );
+      scObj.bgm_audio = await offloadIfDataUrl(
+        scObj.bgm_audio,
+        `anime_scene_${si + 1}_bgm`,
+        "wav",
+      );
+    }
+  }
+
+  if (Array.isArray(cloned.shots)) {
+    for (let i = 0; i < cloned.shots.length; i += 1) {
+      const sh = cloned.shots[i];
+      if (!sh || typeof sh !== "object") continue;
+      const shObj = sh as Record<string, unknown>;
+      shObj.start_keyframe = await offloadIfDataUrl(
+        shObj.start_keyframe,
+        `anime_shot_${i + 1}_start`,
+        "png",
+      );
+      shObj.end_keyframe = await offloadIfDataUrl(
+        shObj.end_keyframe,
+        `anime_shot_${i + 1}_end`,
+        "png",
+      );
+      shObj.scene_image = await offloadIfDataUrl(
+        shObj.scene_image,
+        `anime_shot_${i + 1}_scene`,
+        "png",
+      );
+      shObj.custom_sfx_audio = await offloadIfDataUrl(
+        shObj.custom_sfx_audio,
+        `anime_shot_${i + 1}_sfx`,
+        "wav",
+      );
+      if (Array.isArray(shObj.cast_images)) {
+        const nextCast: unknown[] = [];
+        for (let ci = 0; ci < shObj.cast_images.length; ci += 1) {
+          nextCast.push(
+            await offloadIfDataUrl(
+              shObj.cast_images[ci],
+              `anime_shot_${i + 1}_cast_${ci + 1}`,
+              "png",
+            ),
+          );
+        }
+        shObj.cast_images = nextCast;
+      }
+      if (Array.isArray(shObj.dialogues)) {
+        for (let di = 0; di < shObj.dialogues.length; di += 1) {
+          const dlg = shObj.dialogues[di];
+          if (!dlg || typeof dlg !== "object") continue;
+          const dObj = dlg as Record<string, unknown>;
+          dObj.voice_ref_audio = await offloadIfDataUrl(
+            dObj.voice_ref_audio,
+            `anime_shot_${i + 1}_dlg_${di + 1}_voice`,
+            "wav",
+          );
+          dObj.emotion_ref_audio = await offloadIfDataUrl(
+            dObj.emotion_ref_audio,
+            `anime_shot_${i + 1}_dlg_${di + 1}_emo`,
+            "wav",
+          );
+        }
+      }
+    }
+  }
+
+  return { cleanPayload: cloned, extraInputs };
+}
+
+async function handleApplyAnimeCastToQuick(
+  payload: ColabOneAppliedAnimeCastPayload,
+) {
+  const wf = selectedWorkflow.value;
+  if (!wf || !isAnimeDramaWorkflow.value) return;
+  fieldValues.value["pipeline.work_mode"] = "quick_shot";
+  const castSlotKeys = [
+    "1.image",
+    "pipeline.cast_photo_2",
+    "pipeline.cast_photo_3",
+    "pipeline.cast_photo_4",
+  ];
+  const isScene = payload.cast.category === "scene";
+  const targetKeys = isScene ? ["2.image"] : castSlotKeys;
+
+  for (let i = 0; i < Math.min(payload.images.length, targetKeys.length); i += 1) {
+    const item = payload.images[i];
+    const field = wf.fields.find((f) => f.key === targetKeys[i]);
+    if (!field || !item?.data_url) continue;
+    const match = /^data:(image\/(?:png|jpeg|webp));base64,(.+)$/s.exec(
+      item.data_url,
+    );
+    if (!match) continue;
+    const mime = match[1];
+    const blob = colabOneBase64ToBlob(match[2], mime);
+    const file = new File([blob], item.filename || `anime_cast_${i + 1}.png`, {
+      type: mime,
+    });
+    await handleMediaFile(field, file, {
+      silentNotice: true,
+      localOnly: true,
+      preparedData: match[2],
+    });
+  }
+
+  if (!isScene) {
+    if (payload.cast.tts_engine) {
+      fieldValues.value["pipeline.tts_engine"] = payload.cast.tts_engine;
+    }
+    if (payload.cast.voice_preset) {
+      fieldValues.value["pipeline.voice_preset"] = payload.cast.voice_preset;
+    }
+    if (payload.cast.voice_language) {
+      fieldValues.value["pipeline.quick_language"] = payload.cast.voice_language;
+    }
+    if (payload.cast.voice_prompt) {
+      fieldValues.value["pipeline.voice_prompt"] = payload.cast.voice_prompt;
+    }
+    if (payload.cast.voice_ref_text) {
+      fieldValues.value["pipeline.voice_ref_text"] = payload.cast.voice_ref_text;
+    }
+    if (payload.voiceRef?.data_url) {
+      const audField = wf.fields.find(
+        (f) => f.key === "pipeline.voice_ref_audio",
+      );
+      const audMatch = /^data:([^;]+);base64,(.+)$/s.exec(
+        payload.voiceRef.data_url,
+      );
+      if (audField && audMatch) {
+        const blob = colabOneBase64ToBlob(audMatch[2], audMatch[1]);
+        const file = new File(
+          [blob],
+          payload.voiceRef.filename || "voice_ref.wav",
+          { type: audMatch[1] },
+        );
+        await handleMediaFile(audField, file, {
+          silentNotice: true,
+          localOnly: true,
+          preparedData: audMatch[2],
+        });
+      }
+    }
+  }
+  emit("notify", `已将「${payload.cast.name}」应用到当前 2D 动漫单镜配置`, "success");
+}
+
+async function handleSubmitAnimeEpisode(
+  episodePayload: Record<string, unknown>,
+) {
+  const wf = selectedWorkflow.value;
+  if (!wf || !isAnimeDramaWorkflow.value) return;
+  fieldValues.value["pipeline.work_mode"] = "storyboard";
+  fieldValues.value["pipeline.project_id"] = String(
+    episodePayload.project_id || "anime_episode",
+  );
+  fieldValues.value["pipeline.anime_style"] = String(
+    episodePayload.anime_style || "jp_cel",
+  );
+  fieldValues.value["pipeline.aspect_ratio"] = String(
+    episodePayload.aspect_ratio || "16:9",
+  );
+  fieldValues.value["pipeline.keyframe_engine"] = String(
+    episodePayload.keyframe_engine || "qwen21",
+  );
+  fieldValues.value["pipeline.video_engine"] = String(
+    episodePayload.video_engine || "wan_hybrid",
+  );
+  fieldValues.value["pipeline.precision_mode"] = String(
+    episodePayload.precision_mode || "auto",
+  );
+  fieldValues.value["pipeline.sfx_engine"] = String(
+    episodePayload.sfx_engine || "auto",
+  );
+  fieldValues.value["pipeline.upscale_mode"] = String(
+    episodePayload.upscale_mode || "anime_2x_sharp",
+  );
+  fieldValues.value["pipeline.deflicker_enabled"] = Boolean(
+    episodePayload.deflicker_enabled,
+  );
+  fieldValues.value["pipeline.subtitle_mode"] = String(
+    episodePayload.subtitle_mode || "bilingual_zh_ja",
+  );
+  fieldValues.value["pipeline.subtitle_burn_in"] = Boolean(
+    episodePayload.subtitle_burn_in,
+  );
+  fieldValues.value["pipeline.export_stems_pack"] = Boolean(
+    episodePayload.export_stems_pack,
+  );
+
+  if (!gpuReady.value) {
+    emit(
+      "notify",
+      "整集分镜已保存在分镜工作台；请先启动远端 Colab GPU，再点击「同步分镜并一键渲染整集」上传素材并开始渲染",
+      "warning",
+    );
+    return;
+  }
+  if (submittingRun.value) return;
+
+  const targetRuntimeId = props.state.runtime.id;
+  const targetWorkflowId = wf.id;
+  submittingRun.value = true;
+  let readyToRun = false;
+  try {
+    const { cleanPayload, extraInputs } = await uploadAnimeEpisodeDataUrls(
+      episodePayload,
+      targetRuntimeId,
+      targetWorkflowId,
+    );
+    const serialized = JSON.stringify(cleanPayload);
+    if (serialized.length > 195_000) {
+      throw new Error(
+        "整集分镜元数据超出单次提交上限，请精简分镜文案或拆分为多集渲染",
+      );
+    }
+    animeRunExtraInputs.value = extraInputs;
+    fieldValues.value["pipeline.episode_json"] = serialized;
+    readyToRun = true;
+  } catch (err) {
+    if (!disposed) {
+      reportError(err);
+    }
+  } finally {
+    submittingRun.value = false;
+  }
+  if (readyToRun && !disposed) {
+    await runWorkflow();
+  }
+}
 const isTtsAudioSource = computed(
   () =>
     isDigitalHumanWorkflow.value &&
@@ -6779,6 +7114,7 @@ function resetWorkflowEditorState(
     : {};
   pendingUploads.value = {};
   uploadedInputIds.value = {};
+  animeRunExtraInputs.value = {};
   uploadedNames.value = {};
   revokeAllLocalPreviews();
   voicePreviewTextCustomEdited.value = false;
@@ -7379,6 +7715,7 @@ watch(
       }
     }
     uploadedInputIds.value = {};
+    animeRunExtraInputs.value = {};
     if (wf) {
       pruneFashionPhotoRoles(wf, { persist: false });
       const loadGen = draftLoadGen;
@@ -7445,6 +7782,7 @@ function resetFields() {
   fieldValues.value = defaultFieldValues(wf.fields, colabOneLocaleCode.value);
   pendingUploads.value = {};
   uploadedInputIds.value = {};
+  animeRunExtraInputs.value = {};
   uploadedNames.value = {};
   revokeAllLocalPreviews();
   voicePreviewTextCustomEdited.value = false;
@@ -8417,10 +8755,20 @@ async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
         }
       }
     }
+    const isAnimeStoryboardRun =
+      isAnimeDramaWorkflow.value &&
+      String(fieldValues.value["pipeline.work_mode"] || "").trim() ===
+        "storyboard";
     const activeFields = wf.fields.filter((field) => {
       if (
         !visibleFieldKeySet.has(field.key) &&
         field.key !== "pipeline.audio_source"
+      ) {
+        return false;
+      }
+      if (
+        isAnimeStoryboardRun &&
+        COLABONE_ANIME_QUICK_MEDIA_KEYS.has(field.key)
       ) {
         return false;
       }
@@ -8532,6 +8880,9 @@ async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
       activeFields,
       { uploadedInputIds: uploadedInputIds.value },
     );
+    const effectiveInputs = isAnimeStoryboardRun
+      ? { ...animeRunExtraInputs.value }
+      : inputs;
 
     const runRes = await colabOneCommand<{
       id?: string;
@@ -8540,7 +8891,7 @@ async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
     }>("comfyui.run", {
       workflow_id: wf.id,
       overrides,
-      inputs,
+      inputs: effectiveInputs,
       _run_meta: {
         workflow_name: wf.name,
         ...(isFashionTryOnWorkflow.value && appliedFashionModelRef.value?.id
@@ -13432,7 +13783,8 @@ defineExpose({
                 :class="{
                   'is-pipeline':
                     entry.primary.pipeline?.kind === 'digital_human' ||
-                    entry.primary.pipeline?.kind === 'fashion_tryon',
+                    entry.primary.pipeline?.kind === 'fashion_tryon' ||
+                    entry.primary.pipeline?.kind === 'anime_drama',
                 }"
                 aria-hidden="true"
               >
@@ -13443,6 +13795,11 @@ defineExpose({
                 />
                 <PhTShirt
                   v-else-if="entry.primary.pipeline?.kind === 'fashion_tryon'"
+                  :size="20"
+                  weight="duotone"
+                />
+                <PhFilmSlate
+                  v-else-if="entry.primary.pipeline?.kind === 'anime_drama'"
                   :size="20"
                   weight="duotone"
                 />
@@ -13876,7 +14233,8 @@ defineExpose({
                       :class="{
                         'is-pipeline':
                           entry.primary.pipeline?.kind === 'digital_human' ||
-                          entry.primary.pipeline?.kind === 'fashion_tryon',
+                          entry.primary.pipeline?.kind === 'fashion_tryon' ||
+                          entry.primary.pipeline?.kind === 'anime_drama',
                       }"
                       aria-hidden="true"
                     >
@@ -13888,6 +14246,13 @@ defineExpose({
                       <PhTShirt
                         v-else-if="
                           entry.primary.pipeline?.kind === 'fashion_tryon'
+                        "
+                        :size="20"
+                        weight="duotone"
+                      />
+                      <PhFilmSlate
+                        v-else-if="
+                          entry.primary.pipeline?.kind === 'anime_drama'
                         "
                         :size="20"
                         weight="duotone"
@@ -14556,7 +14921,10 @@ defineExpose({
           <span
             class="co-comfy-drawer-title-icon"
             :class="{
-              'is-pipeline': isDigitalHumanWorkflow || isFashionTryOnWorkflow,
+              'is-pipeline':
+                isDigitalHumanWorkflow ||
+                isFashionTryOnWorkflow ||
+                isAnimeDramaWorkflow,
             }"
             aria-hidden="true"
           >
@@ -14567,6 +14935,11 @@ defineExpose({
             />
             <PhTShirt
               v-else-if="isFashionTryOnWorkflow"
+              :size="16"
+              weight="duotone"
+            />
+            <PhFilmSlate
+              v-else-if="isAnimeDramaWorkflow"
               :size="16"
               weight="duotone"
             />
@@ -14802,6 +15175,51 @@ defineExpose({
           </div>
           <span class="co-comfy-beginner-guide-hint">
             {{ t("comfy.beginnerFashionPresetHint") }}
+          </span>
+        </div>
+        <div
+          v-else-if="isAnimeDramaWorkflow"
+          class="co-anime-launch-strip"
+          data-testid="comfy-anime-workbench-strip"
+        >
+          <div class="co-anime-launch-strip-head">
+            <div class="co-anime-launch-strip-title">
+              <PhFilmSlate :size="18" weight="duotone" />
+              <strong>2D 动漫 / 漫剧导演工坊</strong>
+            </div>
+            <div class="co-anime-launch-strip-btns">
+              <AButton
+                type="primary"
+                size="small"
+                data-testid="anime-open-storyboard-btn"
+                @click="animeStoryboardOpen = true"
+              >
+                <template #icon><PhFilmSlate :size="14" /></template>
+                {{ t("anime.openStoryboardBtn") }}
+              </AButton>
+              <AButton
+                size="small"
+                data-testid="anime-open-cast-btn"
+                @click="animeCastStudioOpen = true"
+              >
+                <template #icon><PhUserFocus :size="14" /></template>
+                {{ t("anime.openCastStudioBtn") }}
+              </AButton>
+            </div>
+          </div>
+          <p class="co-anime-launch-strip-desc">
+            {{ t("anime.workbenchBannerDesc") }}
+          </p>
+          <div class="co-comfy-beginner-guide-io">
+            <div class="co-comfy-beginner-guide-io-row">
+              {{ t("comfy.ioInputAnimeDrama") }}
+            </div>
+            <div class="co-comfy-beginner-guide-io-row">
+              {{ t("comfy.ioOutputAnimeDrama") }}
+            </div>
+          </div>
+          <span class="co-comfy-beginner-guide-hint">
+            {{ t("comfy.beginnerAnimePresetHint") }}
           </span>
         </div>
         <p
@@ -18138,6 +18556,30 @@ defineExpose({
       @apply-views="handleApplyGeneratedModelViews"
       @open-provider-config="(pid) => openAIProviderModal(pid)"
       @sync="emit('sync')"
+    />
+
+    <!-- 2D Anime / Manga Drama Cast & Voice Library Modal -->
+    <ColabOneAnimeCastStudio
+      v-model:open="animeCastStudioOpen"
+      :gpu-ready="gpuReady"
+      :tts-engines="ttsEngines"
+      :share-mode="isShareMode"
+      :allow-gpu-use="shareAllowGpuUse && !shareCuExhausted"
+      @apply-to-quick="handleApplyAnimeCastToQuick"
+      @notify="(msg, kind) => emit('notify', msg, kind)"
+    />
+
+    <!-- 2D Anime / Manga Drama Full-Screen Storyboard Workbench -->
+    <ColabOneAnimeStoryboardStudio
+      v-model:open="animeStoryboardOpen"
+      :gpu-ready="gpuReady"
+      :tts-engines="ttsEngines"
+      :share-mode="isShareMode"
+      :allow-gpu-use="shareAllowGpuUse && !shareCuExhausted"
+      :allow-external-api="shareAllowExternalApi"
+      @open-cast="animeCastStudioOpen = true"
+      @submit-episode="handleSubmitAnimeEpisode"
+      @notify="(msg, kind) => emit('notify', msg, kind)"
     />
 
     <!-- Official Third-Party AI Provider Configuration Modal -->
@@ -22147,5 +22589,45 @@ defineExpose({
   border-color: var(--co-accent, #3b82f6);
   color: var(--co-text);
   background: color-mix(in srgb, var(--co-accent, #3b82f6) 8%, transparent);
+}
+
+.co-anime-launch-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--co-primary) 28%, var(--co-border));
+  background: color-mix(in srgb, var(--co-primary) 6%, var(--co-surface));
+}
+
+.co-anime-launch-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-anime-launch-strip-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  color: var(--co-text);
+}
+
+.co-anime-launch-strip-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-anime-launch-strip-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--co-text-secondary);
 }
 </style>

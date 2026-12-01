@@ -1,7 +1,7 @@
 {
   "repo": "https://github.com/Comfy-Org/ComfyUI.git",
-  "tag": "v0.46.0",
-  "commit": "a277b5bf213e8a44fa34817b7770b54f86ef4cea",
+  "tag": "v0.47.0",
+  "commit": "4ff9e8438fef74e5953a852e9ce22b738f0c837a",
   "port": 8188,
   "proxy_port": 8189,
   "tts_engines": [
@@ -144,6 +144,138 @@
           "preview_text": "我是苏鹤川。当戈壁的最后一缕夕阳沉入地平线，风沙掩埋了昔日的驼铃，却掩不住刻在岩壁上的千年回响。有些故事，只有走过漫长黑夜的人，才真正听得懂。",
           "speaker_id": "",
           "seed": 202610
+        },
+        {
+          "id": "anime_zh_shonen",
+          "name": "国漫少年 · 凌炎（热血激昂）",
+          "gender": "male",
+          "style": "国漫 · 热血少年",
+          "description": "清亮爆发力强、充满少年冲劲与正义感的国漫男主声线，适合热血战斗与逆袭番剧。",
+          "prompt": "An 18-year-old Chinese anime shonen protagonist male voice, bright energetic passionate tone, crisp determined articulation, expressive dramatic voice acting",
+          "preview_text": "退后！这一剑我练了整整三年，今天就算天塌下来，我也绝不会让你们再往前踏出半步！",
+          "speaker_id": "",
+          "seed": 202621
+        },
+        {
+          "id": "anime_zh_genki",
+          "name": "国漫少女 · 星璃（元气灵动）",
+          "gender": "female",
+          "style": "国漫 · 元气少女",
+          "description": "清脆甜亮、活力满满的元气少女声线，情绪起伏自然俏皮，适合校园恋爱与冒险女主。",
+          "prompt": "A 17-year-old lively Chinese anime girl voice, bright sparkling cheerful tone, nimble playful articulation, expressive vibrant heroine voice acting",
+          "preview_text": "喂，别发呆啦！夕阳都要落到海平面下面去了，快抓住我的手，趁现在一起跑去天台看烟花吧！",
+          "speaker_id": "",
+          "seed": 202622
+        },
+        {
+          "id": "anime_zh_cool_sis",
+          "name": "国漫御姐 · 沈夜霜（高冷清冽）",
+          "gender": "female",
+          "style": "国漫 · 高冷御姐",
+          "description": "清冷疏离、咬字干脆克制的强气御姐声线，气场凌厉，适合仙侠师姐、机甲指挥官与智囊角色。",
+          "prompt": "A 26-year-old cool poised Chinese anime mature female voice, crisp icy alto timbre, composed authoritative understated delivery, cinematic anime dubbing",
+          "preview_text": "愚蠢的试探到此为止。把剑收起来，现在能救这座城的，只有你背后那道尚未开启的星门。",
+          "speaker_id": "",
+          "seed": 202623
+        },
+        {
+          "id": "anime_zh_villain",
+          "name": "国漫反派 · 墨渊（低沉魅惑）",
+          "gender": "male",
+          "style": "国漫 · 腹黑反派",
+          "description": "低沉磁性且略带慵懒玩味的反派男声，压迫感与危险戏剧张力拉满。",
+          "prompt": "A 30-year-old charismatic Chinese anime villain male voice, deep velvety low baritone with playful sinister undertones, dramatic theatrical pacing",
+          "preview_text": "真是感人至深的觉悟啊。可惜，从你踏进这座镜渊迷宫的第一秒起，所有的棋子就已经落定了。",
+          "speaker_id": "",
+          "seed": 202624
+        },
+        {
+          "id": "anime_zh_wuxia",
+          "name": "古风侠客 · 萧清风（潇洒温润）",
+          "gender": "male",
+          "style": "国漫 · 古风侠客",
+          "description": "温润洒脱、朗润带侠气的青年公子声线，适合古风仙侠、武侠权谋漫剧。",
+          "prompt": "A 23-year-old graceful Chinese wuxia anime swordsman voice, clear warm lyrical tenor, poised chivalrous cadence with classical elegance",
+          "preview_text": "一壶清酒，三尺青锋。江湖路远，既然今日有缘相逢于此，不妨与在下共赏这一场江南夜雨。",
+          "speaker_id": "",
+          "seed": 202625
+        },
+        {
+          "id": "anime_zh_narrator",
+          "name": "漫剧旁白 · 陆沧海（史诗悬疑）",
+          "gender": "male",
+          "style": "国漫 · 史诗旁白",
+          "description": "深沉浑厚、极具画面纵深感的电影级漫剧开场旁白，适合世界观铺陈与章节收尾。",
+          "prompt": "A 42-year-old epic Chinese anime narrator voice, deep resonant cinematic bass-baritone, measured dramatic gravitas, atmospheric storytelling",
+          "preview_text": "旧历三百零九年，苍穹裂开第一道绯红缝隙。没有人知道，那一夜坠落的并非流星，而是沉睡千年的神明遗骸。",
+          "speaker_id": "",
+          "seed": 202626
+        },
+        {
+          "id": "anime_ja_shonen",
+          "name": "日漫少年 · 蒼真 (Soma · 熱血)",
+          "gender": "male",
+          "style": "日漫 · 熱血少年",
+          "description": "王道少年番男主角日语声线，爆发力强、清澈率直，适合热血战斗与青春成长番剧。",
+          "prompt": "An 18-year-old Japanese shonen anime male voice actor, energetic clear passionate tenor, determined emotional Japanese anime delivery",
+          "preview_text": "諦めるな！俺たちの約束は、こんなところで終わるはずがないだろう！今すぐ限界を超えてみせる！",
+          "speaker_id": "",
+          "seed": 202627
+        },
+        {
+          "id": "anime_ja_heroine",
+          "name": "日漫少女 · 陽菜 (Hina · 元気)",
+          "gender": "female",
+          "style": "日漫 · 元気ヒロイン",
+          "description": "明亮清甜的日系元气女主角声线，节奏轻快表情丰富，适合学园恋爱与奇幻冒险番剧。",
+          "prompt": "A 17-year-old bright Japanese anime heroine female voice actor, lively sweet clear timbre, expressive playful anime dialogue cadence",
+          "preview_text": "ねえ、待ってよ！放課後の屋上、約束したでしょ？今日の空、すっごく綺麗だから一緒に見ようよ！",
+          "speaker_id": "",
+          "seed": 202628
+        },
+        {
+          "id": "anime_ja_oneesan",
+          "name": "日漫御姐 · 玲奈 (Reina · クール)",
+          "gender": "female",
+          "style": "日漫 · クールお姉さん",
+          "description": "冷静知性的日系高冷御姐声线，吐字沉稳利落，适合神秘前辈、战斗精英与推理角色。",
+          "prompt": "A 26-year-old cool composed Japanese anime mature woman voice actor, crisp sleek alto, calm authoritative cinematic Japanese anime acting",
+          "preview_text": "無駄な抵抗はやめなさい。この結界が解けるまで、あと三十秒しか残っていないのよ。",
+          "speaker_id": "",
+          "seed": 202629
+        },
+        {
+          "id": "anime_ja_rival",
+          "name": "日漫对手 · 蓮 (Ren · 低音クール)",
+          "gender": "male",
+          "style": "日漫 · 低音ライバル",
+          "description": "低沉克制、带冷峻锐气的日系宿敌/男二声线，适合高冷剑客、反派与悬疑主角。",
+          "prompt": "A 24-year-old cool deep Japanese anime rival male voice actor, sleek low baritone, restrained intense stoic anime delivery",
+          "preview_text": "ふん、ようやく本気を出す気になったか。だが、その程度の刃では俺の影すら斬れない。",
+          "speaker_id": "",
+          "seed": 202630
+        },
+        {
+          "id": "anime_ja_healing",
+          "name": "日漫治愈 · 紬 (Tsumugi · 癒やし)",
+          "gender": "female",
+          "style": "日漫 · 癒やし系少女",
+          "description": "轻柔透明、气息温暖细腻的治愈系日语少女声线，适合日常番、奇幻抒情与回忆独白。",
+          "prompt": "A 19-year-old gentle healing Japanese anime female voice actor, soft airy delicate tone, warm comforting lyrical Japanese dialogue",
+          "preview_text": "大丈夫だよ。夜がどれだけ長くても、朝はちゃんとやってくるから。ほら、温かい紅茶を淹れたよ。",
+          "speaker_id": "",
+          "seed": 202631
+        },
+        {
+          "id": "anime_ja_narrator",
+          "name": "日漫旁白 · 源蔵 (Genzo · 重厚)",
+          "gender": "male",
+          "style": "日漫 · 番剧旁白",
+          "description": "浑厚庄重的日系番剧开篇与预告旁白声线，沉稳富有史诗宿命感。",
+          "prompt": "A 45-year-old authoritative Japanese anime narrator voice actor, deep dignified resonant bass-baritone, dramatic theatrical pacing",
+          "preview_text": "かつて世界を分かつ蒼い星が堕ちた日、人類は初めて、空の向こう側に待つ真実を知ることになった。",
+          "speaker_id": "",
+          "seed": 202632
         }
       ]
     },
@@ -296,6 +428,138 @@
           "preview_text": "我是苏鹤川。当戈壁的最后一缕夕阳沉入地平线，风沙掩埋了昔日的驼铃，却掩不住刻在岩壁上的千年回响。有些故事，只有走过漫长黑夜的人，才真正听得懂。",
           "speaker_id": "",
           "seed": 202610
+        },
+        {
+          "id": "anime_zh_shonen",
+          "name": "国漫少年 · 凌炎（热血激昂）",
+          "gender": "male",
+          "style": "国漫 · 热血少年",
+          "description": "清亮爆发力强、充满少年冲劲与正义感的国漫男主声线，适合热血战斗与逆袭番剧。",
+          "prompt": "An 18-year-old Chinese anime shonen protagonist male voice, bright energetic passionate tone, crisp determined articulation, expressive dramatic voice acting",
+          "preview_text": "退后！这一剑我练了整整三年，今天就算天塌下来，我也绝不会让你们再往前踏出半步！",
+          "speaker_id": "",
+          "seed": 202621
+        },
+        {
+          "id": "anime_zh_genki",
+          "name": "国漫少女 · 星璃（元气灵动）",
+          "gender": "female",
+          "style": "国漫 · 元气少女",
+          "description": "清脆甜亮、活力满满的元气少女声线，情绪起伏自然俏皮，适合校园恋爱与冒险女主。",
+          "prompt": "A 17-year-old lively Chinese anime girl voice, bright sparkling cheerful tone, nimble playful articulation, expressive vibrant heroine voice acting",
+          "preview_text": "喂，别发呆啦！夕阳都要落到海平面下面去了，快抓住我的手，趁现在一起跑去天台看烟花吧！",
+          "speaker_id": "",
+          "seed": 202622
+        },
+        {
+          "id": "anime_zh_cool_sis",
+          "name": "国漫御姐 · 沈夜霜（高冷清冽）",
+          "gender": "female",
+          "style": "国漫 · 高冷御姐",
+          "description": "清冷疏离、咬字干脆克制的强气御姐声线，气场凌厉，适合仙侠师姐、机甲指挥官与智囊角色。",
+          "prompt": "A 26-year-old cool poised Chinese anime mature female voice, crisp icy alto timbre, composed authoritative understated delivery, cinematic anime dubbing",
+          "preview_text": "愚蠢的试探到此为止。把剑收起来，现在能救这座城的，只有你背后那道尚未开启的星门。",
+          "speaker_id": "",
+          "seed": 202623
+        },
+        {
+          "id": "anime_zh_villain",
+          "name": "国漫反派 · 墨渊（低沉魅惑）",
+          "gender": "male",
+          "style": "国漫 · 腹黑反派",
+          "description": "低沉磁性且略带慵懒玩味的反派男声，压迫感与危险戏剧张力拉满。",
+          "prompt": "A 30-year-old charismatic Chinese anime villain male voice, deep velvety low baritone with playful sinister undertones, dramatic theatrical pacing",
+          "preview_text": "真是感人至深的觉悟啊。可惜，从你踏进这座镜渊迷宫的第一秒起，所有的棋子就已经落定了。",
+          "speaker_id": "",
+          "seed": 202624
+        },
+        {
+          "id": "anime_zh_wuxia",
+          "name": "古风侠客 · 萧清风（潇洒温润）",
+          "gender": "male",
+          "style": "国漫 · 古风侠客",
+          "description": "温润洒脱、朗润带侠气的青年公子声线，适合古风仙侠、武侠权谋漫剧。",
+          "prompt": "A 23-year-old graceful Chinese wuxia anime swordsman voice, clear warm lyrical tenor, poised chivalrous cadence with classical elegance",
+          "preview_text": "一壶清酒，三尺青锋。江湖路远，既然今日有缘相逢于此，不妨与在下共赏这一场江南夜雨。",
+          "speaker_id": "",
+          "seed": 202625
+        },
+        {
+          "id": "anime_zh_narrator",
+          "name": "漫剧旁白 · 陆沧海（史诗悬疑）",
+          "gender": "male",
+          "style": "国漫 · 史诗旁白",
+          "description": "深沉浑厚、极具画面纵深感的电影级漫剧开场旁白，适合世界观铺陈与章节收尾。",
+          "prompt": "A 42-year-old epic Chinese anime narrator voice, deep resonant cinematic bass-baritone, measured dramatic gravitas, atmospheric storytelling",
+          "preview_text": "旧历三百零九年，苍穹裂开第一道绯红缝隙。没有人知道，那一夜坠落的并非流星，而是沉睡千年的神明遗骸。",
+          "speaker_id": "",
+          "seed": 202626
+        },
+        {
+          "id": "anime_ja_shonen",
+          "name": "日漫少年 · 蒼真 (Soma · 熱血)",
+          "gender": "male",
+          "style": "日漫 · 熱血少年",
+          "description": "王道少年番男主角日语声线，爆发力强、清澈率直，适合热血战斗与青春成长番剧。",
+          "prompt": "An 18-year-old Japanese shonen anime male voice actor, energetic clear passionate tenor, determined emotional Japanese anime delivery",
+          "preview_text": "諦めるな！俺たちの約束は、こんなところで終わるはずがないだろう！今すぐ限界を超えてみせる！",
+          "speaker_id": "",
+          "seed": 202627
+        },
+        {
+          "id": "anime_ja_heroine",
+          "name": "日漫少女 · 陽菜 (Hina · 元気)",
+          "gender": "female",
+          "style": "日漫 · 元気ヒロイン",
+          "description": "明亮清甜的日系元气女主角声线，节奏轻快表情丰富，适合学园恋爱与奇幻冒险番剧。",
+          "prompt": "A 17-year-old bright Japanese anime heroine female voice actor, lively sweet clear timbre, expressive playful anime dialogue cadence",
+          "preview_text": "ねえ、待ってよ！放課後の屋上、約束したでしょ？今日の空、すっごく綺麗だから一緒に見ようよ！",
+          "speaker_id": "",
+          "seed": 202628
+        },
+        {
+          "id": "anime_ja_oneesan",
+          "name": "日漫御姐 · 玲奈 (Reina · クール)",
+          "gender": "female",
+          "style": "日漫 · クールお姉さん",
+          "description": "冷静知性的日系高冷御姐声线，吐字沉稳利落，适合神秘前辈、战斗精英与推理角色。",
+          "prompt": "A 26-year-old cool composed Japanese anime mature woman voice actor, crisp sleek alto, calm authoritative cinematic Japanese anime acting",
+          "preview_text": "無駄な抵抗はやめなさい。この結界が解けるまで、あと三十秒しか残っていないのよ。",
+          "speaker_id": "",
+          "seed": 202629
+        },
+        {
+          "id": "anime_ja_rival",
+          "name": "日漫对手 · 蓮 (Ren · 低音クール)",
+          "gender": "male",
+          "style": "日漫 · 低音ライバル",
+          "description": "低沉克制、带冷峻锐气的日系宿敌/男二声线，适合高冷剑客、反派与悬疑主角。",
+          "prompt": "A 24-year-old cool deep Japanese anime rival male voice actor, sleek low baritone, restrained intense stoic anime delivery",
+          "preview_text": "ふん、ようやく本気を出す気になったか。だが、その程度の刃では俺の影すら斬れない。",
+          "speaker_id": "",
+          "seed": 202630
+        },
+        {
+          "id": "anime_ja_healing",
+          "name": "日漫治愈 · 紬 (Tsumugi · 癒やし)",
+          "gender": "female",
+          "style": "日漫 · 癒やし系少女",
+          "description": "轻柔透明、气息温暖细腻的治愈系日语少女声线，适合日常番、奇幻抒情与回忆独白。",
+          "prompt": "A 19-year-old gentle healing Japanese anime female voice actor, soft airy delicate tone, warm comforting lyrical Japanese dialogue",
+          "preview_text": "大丈夫だよ。夜がどれだけ長くても、朝はちゃんとやってくるから。ほら、温かい紅茶を淹れたよ。",
+          "speaker_id": "",
+          "seed": 202631
+        },
+        {
+          "id": "anime_ja_narrator",
+          "name": "日漫旁白 · 源蔵 (Genzo · 重厚)",
+          "gender": "male",
+          "style": "日漫 · 番剧旁白",
+          "description": "浑厚庄重的日系番剧开篇与预告旁白声线，沉稳富有史诗宿命感。",
+          "prompt": "A 45-year-old authoritative Japanese anime narrator voice actor, deep dignified resonant bass-baritone, dramatic theatrical pacing",
+          "preview_text": "かつて世界を分かつ蒼い星が堕ちた日、人類は初めて、空の向こう側に待つ真実を知ることになった。",
+          "speaker_id": "",
+          "seed": 202632
         }
       ]
     },
@@ -440,6 +704,138 @@
           "preview_text": "我是苏鹤川。当戈壁的最后一缕夕阳沉入地平线，风沙掩埋了昔日的驼铃，却掩不住刻在岩壁上的千年回响。有些故事，只有走过漫长黑夜的人，才真正听得懂。",
           "speaker_id": "",
           "seed": 202610
+        },
+        {
+          "id": "anime_zh_shonen",
+          "name": "国漫少年 · 凌炎（热血激昂）",
+          "gender": "male",
+          "style": "国漫 · 热血少年",
+          "description": "清亮爆发力强、充满少年冲劲与正义感的国漫男主声线，适合热血战斗与逆袭番剧。",
+          "prompt": "18岁国漫热血少年男主角，嗓音清亮有爆发力，充满朝气与坚定斗志，二次元配音戏剧张力十足。",
+          "preview_text": "退后！这一剑我练了整整三年，今天就算天塌下来，我也绝不会让你们再往前踏出半步！",
+          "speaker_id": "",
+          "seed": 202621
+        },
+        {
+          "id": "anime_zh_genki",
+          "name": "国漫少女 · 星璃（元气灵动）",
+          "gender": "female",
+          "style": "国漫 · 元气少女",
+          "description": "清脆甜亮、活力满满的元气少女声线，情绪起伏自然俏皮，适合校园恋爱与冒险女主。",
+          "prompt": "17岁二次元元气少女女主角，清脆明亮略带俏皮笑意，语调灵动活泼，富有青春动画感染力。",
+          "preview_text": "喂，别发呆啦！夕阳都要落到海平面下面去了，快抓住我的手，趁现在一起跑去天台看烟花吧！",
+          "speaker_id": "",
+          "seed": 202622
+        },
+        {
+          "id": "anime_zh_cool_sis",
+          "name": "国漫御姐 · 沈夜霜（高冷清冽）",
+          "gender": "female",
+          "style": "国漫 · 高冷御姐",
+          "description": "清冷疏离、咬字干脆克制的强气御姐声线，气场凌厉，适合仙侠师姐、机甲指挥官与智囊角色。",
+          "prompt": "26岁高冷清冽的二次元御姐角色，中低音区干净冷峻，吐字从容克制，自带压迫感与神秘气场。",
+          "preview_text": "愚蠢的试探到此为止。把剑收起来，现在能救这座城的，只有你背后那道尚未开启的星门。",
+          "speaker_id": "",
+          "seed": 202623
+        },
+        {
+          "id": "anime_zh_villain",
+          "name": "国漫反派 · 墨渊（低沉魅惑）",
+          "gender": "male",
+          "style": "国漫 · 腹黑反派",
+          "description": "低沉磁性且略带慵懒玩味的反派男声，压迫感与危险戏剧张力拉满。",
+          "prompt": "30岁腹黑魅惑的动漫反派男声，低沉磁性带着一丝漫不经心的危险笑意，极具戏剧张力与压迫感。",
+          "preview_text": "真是感人至深的觉悟啊。可惜，从你踏进这座镜渊迷宫的第一秒起，所有的棋子就已经落定了。",
+          "speaker_id": "",
+          "seed": 202624
+        },
+        {
+          "id": "anime_zh_wuxia",
+          "name": "古风侠客 · 萧清风（潇洒温润）",
+          "gender": "male",
+          "style": "国漫 · 古风侠客",
+          "description": "温润洒脱、朗润带侠气的青年公子声线，适合古风仙侠、武侠权谋漫剧。",
+          "prompt": "23岁古风仙侠青年侠客声线，清朗温润、洒脱风雅，咬字自带古韵书卷与江湖侠气。",
+          "preview_text": "一壶清酒，三尺青锋。江湖路远，既然今日有缘相逢于此，不妨与在下共赏这一场江南夜雨。",
+          "speaker_id": "",
+          "seed": 202625
+        },
+        {
+          "id": "anime_zh_narrator",
+          "name": "漫剧旁白 · 陆沧海（史诗悬疑）",
+          "gender": "male",
+          "style": "国漫 · 史诗旁白",
+          "description": "深沉浑厚、极具画面纵深感的电影级漫剧开场旁白，适合世界观铺陈与章节收尾。",
+          "prompt": "42岁电影级动漫史诗旁白男声，浑厚低沉、节奏沉稳克制，富有悬疑与宏大世界观叙事张力。",
+          "preview_text": "旧历三百零九年，苍穹裂开第一道绯红缝隙。没有人知道，那一夜坠落的并非流星，而是沉睡千年的神明遗骸。",
+          "speaker_id": "",
+          "seed": 202626
+        },
+        {
+          "id": "anime_ja_shonen",
+          "name": "日漫少年 · 蒼真 (Soma · 熱血)",
+          "gender": "male",
+          "style": "日漫 · 熱血少年",
+          "description": "王道少年番男主角日语声线，爆发力强、清澈率直，适合热血战斗与青春成长番剧。",
+          "prompt": "18歳の王道少年アニメ主人公の日本語男性ボイス。明るく真っ直ぐで力強い熱血トーン。",
+          "preview_text": "諦めるな！俺たちの約束は、こんなところで終わるはずがないだろう！今すぐ限界を超えてみせる！",
+          "speaker_id": "",
+          "seed": 202627
+        },
+        {
+          "id": "anime_ja_heroine",
+          "name": "日漫少女 · 陽菜 (Hina · 元気)",
+          "gender": "female",
+          "style": "日漫 · 元気ヒロイン",
+          "description": "明亮清甜的日系元气女主角声线，节奏轻快表情丰富，适合学园恋爱与奇幻冒险番剧。",
+          "prompt": "17歳の元気で明るい日本アニメヒロインの女性ボイス。透明感があり感情豊かで軽やかな語り口。",
+          "preview_text": "ねえ、待ってよ！放課後の屋上、約束したでしょ？今日の空、すっごく綺麗だから一緒に見ようよ！",
+          "speaker_id": "",
+          "seed": 202628
+        },
+        {
+          "id": "anime_ja_oneesan",
+          "name": "日漫御姐 · 玲奈 (Reina · クール)",
+          "gender": "female",
+          "style": "日漫 · クールお姉さん",
+          "description": "冷静知性的日系高冷御姐声线，吐字沉稳利落，适合神秘前辈、战斗精英与推理角色。",
+          "prompt": "26歳のクールで知的な日本アニメお姉さんボイス。落ち着いた中低音で凛とした品格のある表現。",
+          "preview_text": "無駄な抵抗はやめなさい。この結界が解けるまで、あと三十秒しか残っていないのよ。",
+          "speaker_id": "",
+          "seed": 202629
+        },
+        {
+          "id": "anime_ja_rival",
+          "name": "日漫对手 · 蓮 (Ren · 低音クール)",
+          "gender": "male",
+          "style": "日漫 · 低音ライバル",
+          "description": "低沉克制、带冷峻锐气的日系宿敌/男二声线，适合高冷剑客、反派与悬疑主角。",
+          "prompt": "24歳のクールな低音ライバル系日本アニメ男性ボイス。低く艶があり、冷静で鋭い緊張感を帯びた話し方。",
+          "preview_text": "ふん、ようやく本気を出す気になったか。だが、その程度の刃では俺の影すら斬れない。",
+          "speaker_id": "",
+          "seed": 202630
+        },
+        {
+          "id": "anime_ja_healing",
+          "name": "日漫治愈 · 紬 (Tsumugi · 癒やし)",
+          "gender": "female",
+          "style": "日漫 · 癒やし系少女",
+          "description": "轻柔透明、气息温暖细腻的治愈系日语少女声线，适合日常番、奇幻抒情与回忆独白。",
+          "prompt": "19歳の優しく透明感のある癒やし系日本アニメ少女ボイス。柔らかな息遣いで包み込むような穏やかな口調。",
+          "preview_text": "大丈夫だよ。夜がどれだけ長くても、朝はちゃんとやってくるから。ほら、温かい紅茶を淹れたよ。",
+          "speaker_id": "",
+          "seed": 202631
+        },
+        {
+          "id": "anime_ja_narrator",
+          "name": "日漫旁白 · 源蔵 (Genzo · 重厚)",
+          "gender": "male",
+          "style": "日漫 · 番剧旁白",
+          "description": "浑厚庄重的日系番剧开篇与预告旁白声线，沉稳富有史诗宿命感。",
+          "prompt": "45歳の重厚で荘厳な日本アニメナレーター男性ボイス。深みのある低音で壮大な物語を語る抑揚。",
+          "preview_text": "かつて世界を分かつ蒼い星が堕ちた日、人類は初めて、空の向こう側に待つ真実を知ることになった。",
+          "speaker_id": "",
+          "seed": 202632
         }
       ]
     },
@@ -594,6 +990,138 @@
           "preview_text": "我是苏鹤川。当戈壁的最后一缕夕阳沉入地平线，风沙掩埋了昔日的驼铃，却掩不住刻在岩壁上的千年回响。有些故事，只有走过漫长黑夜的人，才真正听得懂。",
           "speaker_id": "",
           "seed": 202610
+        },
+        {
+          "id": "anime_zh_shonen",
+          "name": "国漫少年 · 凌炎（热血激昂）",
+          "gender": "male",
+          "style": "国漫 · 热血少年",
+          "description": "清亮爆发力强、充满少年冲劲与正义感的国漫男主声线，适合热血战斗与逆袭番剧。",
+          "prompt": "18岁国漫热血少年男主角，嗓音清亮有爆发力，充满朝气与坚定斗志，二次元配音戏剧张力十足。",
+          "preview_text": "退后！这一剑我练了整整三年，今天就算天塌下来，我也绝不会让你们再往前踏出半步！",
+          "speaker_id": "",
+          "seed": 202621
+        },
+        {
+          "id": "anime_zh_genki",
+          "name": "国漫少女 · 星璃（元气灵动）",
+          "gender": "female",
+          "style": "国漫 · 元气少女",
+          "description": "清脆甜亮、活力满满的元气少女声线，情绪起伏自然俏皮，适合校园恋爱与冒险女主。",
+          "prompt": "17岁二次元元气少女女主角，清脆明亮略带俏皮笑意，语调灵动活泼，富有青春动画感染力。",
+          "preview_text": "喂，别发呆啦！夕阳都要落到海平面下面去了，快抓住我的手，趁现在一起跑去天台看烟花吧！",
+          "speaker_id": "",
+          "seed": 202622
+        },
+        {
+          "id": "anime_zh_cool_sis",
+          "name": "国漫御姐 · 沈夜霜（高冷清冽）",
+          "gender": "female",
+          "style": "国漫 · 高冷御姐",
+          "description": "清冷疏离、咬字干脆克制的强气御姐声线，气场凌厉，适合仙侠师姐、机甲指挥官与智囊角色。",
+          "prompt": "26岁高冷清冽的二次元御姐角色，中低音区干净冷峻，吐字从容克制，自带压迫感与神秘气场。",
+          "preview_text": "愚蠢的试探到此为止。把剑收起来，现在能救这座城的，只有你背后那道尚未开启的星门。",
+          "speaker_id": "",
+          "seed": 202623
+        },
+        {
+          "id": "anime_zh_villain",
+          "name": "国漫反派 · 墨渊（低沉魅惑）",
+          "gender": "male",
+          "style": "国漫 · 腹黑反派",
+          "description": "低沉磁性且略带慵懒玩味的反派男声，压迫感与危险戏剧张力拉满。",
+          "prompt": "30岁腹黑魅惑的动漫反派男声，低沉磁性带着一丝漫不经心的危险笑意，极具戏剧张力与压迫感。",
+          "preview_text": "真是感人至深的觉悟啊。可惜，从你踏进这座镜渊迷宫的第一秒起，所有的棋子就已经落定了。",
+          "speaker_id": "",
+          "seed": 202624
+        },
+        {
+          "id": "anime_zh_wuxia",
+          "name": "古风侠客 · 萧清风（潇洒温润）",
+          "gender": "male",
+          "style": "国漫 · 古风侠客",
+          "description": "温润洒脱、朗润带侠气的青年公子声线，适合古风仙侠、武侠权谋漫剧。",
+          "prompt": "23岁古风仙侠青年侠客声线，清朗温润、洒脱风雅，咬字自带古韵书卷与江湖侠气。",
+          "preview_text": "一壶清酒，三尺青锋。江湖路远，既然今日有缘相逢于此，不妨与在下共赏这一场江南夜雨。",
+          "speaker_id": "",
+          "seed": 202625
+        },
+        {
+          "id": "anime_zh_narrator",
+          "name": "漫剧旁白 · 陆沧海（史诗悬疑）",
+          "gender": "male",
+          "style": "国漫 · 史诗旁白",
+          "description": "深沉浑厚、极具画面纵深感的电影级漫剧开场旁白，适合世界观铺陈与章节收尾。",
+          "prompt": "42岁电影级动漫史诗旁白男声，浑厚低沉、节奏沉稳克制，富有悬疑与宏大世界观叙事张力。",
+          "preview_text": "旧历三百零九年，苍穹裂开第一道绯红缝隙。没有人知道，那一夜坠落的并非流星，而是沉睡千年的神明遗骸。",
+          "speaker_id": "",
+          "seed": 202626
+        },
+        {
+          "id": "anime_ja_shonen",
+          "name": "日漫少年 · 蒼真 (Soma · 熱血)",
+          "gender": "male",
+          "style": "日漫 · 熱血少年",
+          "description": "王道少年番男主角日语声线，爆发力强、清澈率直，适合热血战斗与青春成长番剧。",
+          "prompt": "18歳の王道少年アニメ主人公の日本語男性ボイス。明るく真っ直ぐで力強い熱血トーン。",
+          "preview_text": "諦めるな！俺たちの約束は、こんなところで終わるはずがないだろう！今すぐ限界を超えてみせる！",
+          "speaker_id": "",
+          "seed": 202627
+        },
+        {
+          "id": "anime_ja_heroine",
+          "name": "日漫少女 · 陽菜 (Hina · 元気)",
+          "gender": "female",
+          "style": "日漫 · 元気ヒロイン",
+          "description": "明亮清甜的日系元气女主角声线，节奏轻快表情丰富，适合学园恋爱与奇幻冒险番剧。",
+          "prompt": "17歳の元気で明るい日本アニメヒロインの女性ボイス。透明感があり感情豊かで軽やかな語り口。",
+          "preview_text": "ねえ、待ってよ！放課後の屋上、約束したでしょ？今日の空、すっごく綺麗だから一緒に見ようよ！",
+          "speaker_id": "",
+          "seed": 202628
+        },
+        {
+          "id": "anime_ja_oneesan",
+          "name": "日漫御姐 · 玲奈 (Reina · クール)",
+          "gender": "female",
+          "style": "日漫 · クールお姉さん",
+          "description": "冷静知性的日系高冷御姐声线，吐字沉稳利落，适合神秘前辈、战斗精英与推理角色。",
+          "prompt": "26歳のクールで知的な日本アニメお姉さんボイス。落ち着いた中低音で凛とした品格のある表現。",
+          "preview_text": "無駄な抵抗はやめなさい。この結界が解けるまで、あと三十秒しか残っていないのよ。",
+          "speaker_id": "",
+          "seed": 202629
+        },
+        {
+          "id": "anime_ja_rival",
+          "name": "日漫对手 · 蓮 (Ren · 低音クール)",
+          "gender": "male",
+          "style": "日漫 · 低音ライバル",
+          "description": "低沉克制、带冷峻锐气的日系宿敌/男二声线，适合高冷剑客、反派与悬疑主角。",
+          "prompt": "24歳のクールな低音ライバル系日本アニメ男性ボイス。低く艶があり、冷静で鋭い緊張感を帯びた話し方。",
+          "preview_text": "ふん、ようやく本気を出す気になったか。だが、その程度の刃では俺の影すら斬れない。",
+          "speaker_id": "",
+          "seed": 202630
+        },
+        {
+          "id": "anime_ja_healing",
+          "name": "日漫治愈 · 紬 (Tsumugi · 癒やし)",
+          "gender": "female",
+          "style": "日漫 · 癒やし系少女",
+          "description": "轻柔透明、气息温暖细腻的治愈系日语少女声线，适合日常番、奇幻抒情与回忆独白。",
+          "prompt": "19歳の優しく透明感のある癒やし系日本アニメ少女ボイス。柔らかな息遣いで包み込むような穏やかな口調。",
+          "preview_text": "大丈夫だよ。夜がどれだけ長くても、朝はちゃんとやってくるから。ほら、温かい紅茶を淹れたよ。",
+          "speaker_id": "",
+          "seed": 202631
+        },
+        {
+          "id": "anime_ja_narrator",
+          "name": "日漫旁白 · 源蔵 (Genzo · 重厚)",
+          "gender": "male",
+          "style": "日漫 · 番剧旁白",
+          "description": "浑厚庄重的日系番剧开篇与预告旁白声线，沉稳富有史诗宿命感。",
+          "prompt": "45歳の重厚で荘厳な日本アニメナレーター男性ボイス。深みのある低音で壮大な物語を語る抑揚。",
+          "preview_text": "かつて世界を分かつ蒼い星が堕ちた日、人類は初めて、空の向こう側に待つ真実を知ることになった。",
+          "speaker_id": "",
+          "seed": 202632
         }
       ]
     },
@@ -738,6 +1266,138 @@
           "preview_text": "我是苏鹤川。当戈壁的最后一缕夕阳沉入地平线，风沙掩埋了昔日的驼铃，却掩不住刻在岩壁上的千年回响。有些故事，只有走过漫长黑夜的人，才真正听得懂。",
           "speaker_id": "",
           "seed": 202610
+        },
+        {
+          "id": "anime_zh_shonen",
+          "name": "国漫少年 · 凌炎（热血激昂）",
+          "gender": "male",
+          "style": "国漫 · 热血少年",
+          "description": "清亮爆发力强、充满少年冲劲与正义感的国漫男主声线，适合热血战斗与逆袭番剧。",
+          "prompt": "An 18-year-old Chinese anime shonen protagonist male voice, bright energetic passionate tone, crisp determined articulation, expressive dramatic voice acting",
+          "preview_text": "退后！这一剑我练了整整三年，今天就算天塌下来，我也绝不会让你们再往前踏出半步！",
+          "speaker_id": "",
+          "seed": 202621
+        },
+        {
+          "id": "anime_zh_genki",
+          "name": "国漫少女 · 星璃（元气灵动）",
+          "gender": "female",
+          "style": "国漫 · 元气少女",
+          "description": "清脆甜亮、活力满满的元气少女声线，情绪起伏自然俏皮，适合校园恋爱与冒险女主。",
+          "prompt": "A 17-year-old lively Chinese anime girl voice, bright sparkling cheerful tone, nimble playful articulation, expressive vibrant heroine voice acting",
+          "preview_text": "喂，别发呆啦！夕阳都要落到海平面下面去了，快抓住我的手，趁现在一起跑去天台看烟花吧！",
+          "speaker_id": "",
+          "seed": 202622
+        },
+        {
+          "id": "anime_zh_cool_sis",
+          "name": "国漫御姐 · 沈夜霜（高冷清冽）",
+          "gender": "female",
+          "style": "国漫 · 高冷御姐",
+          "description": "清冷疏离、咬字干脆克制的强气御姐声线，气场凌厉，适合仙侠师姐、机甲指挥官与智囊角色。",
+          "prompt": "A 26-year-old cool poised Chinese anime mature female voice, crisp icy alto timbre, composed authoritative understated delivery, cinematic anime dubbing",
+          "preview_text": "愚蠢的试探到此为止。把剑收起来，现在能救这座城的，只有你背后那道尚未开启的星门。",
+          "speaker_id": "",
+          "seed": 202623
+        },
+        {
+          "id": "anime_zh_villain",
+          "name": "国漫反派 · 墨渊（低沉魅惑）",
+          "gender": "male",
+          "style": "国漫 · 腹黑反派",
+          "description": "低沉磁性且略带慵懒玩味的反派男声，压迫感与危险戏剧张力拉满。",
+          "prompt": "A 30-year-old charismatic Chinese anime villain male voice, deep velvety low baritone with playful sinister undertones, dramatic theatrical pacing",
+          "preview_text": "真是感人至深的觉悟啊。可惜，从你踏进这座镜渊迷宫的第一秒起，所有的棋子就已经落定了。",
+          "speaker_id": "",
+          "seed": 202624
+        },
+        {
+          "id": "anime_zh_wuxia",
+          "name": "古风侠客 · 萧清风（潇洒温润）",
+          "gender": "male",
+          "style": "国漫 · 古风侠客",
+          "description": "温润洒脱、朗润带侠气的青年公子声线，适合古风仙侠、武侠权谋漫剧。",
+          "prompt": "A 23-year-old graceful Chinese wuxia anime swordsman voice, clear warm lyrical tenor, poised chivalrous cadence with classical elegance",
+          "preview_text": "一壶清酒，三尺青锋。江湖路远，既然今日有缘相逢于此，不妨与在下共赏这一场江南夜雨。",
+          "speaker_id": "",
+          "seed": 202625
+        },
+        {
+          "id": "anime_zh_narrator",
+          "name": "漫剧旁白 · 陆沧海（史诗悬疑）",
+          "gender": "male",
+          "style": "国漫 · 史诗旁白",
+          "description": "深沉浑厚、极具画面纵深感的电影级漫剧开场旁白，适合世界观铺陈与章节收尾。",
+          "prompt": "A 42-year-old epic Chinese anime narrator voice, deep resonant cinematic bass-baritone, measured dramatic gravitas, atmospheric storytelling",
+          "preview_text": "旧历三百零九年，苍穹裂开第一道绯红缝隙。没有人知道，那一夜坠落的并非流星，而是沉睡千年的神明遗骸。",
+          "speaker_id": "",
+          "seed": 202626
+        },
+        {
+          "id": "anime_ja_shonen",
+          "name": "日漫少年 · 蒼真 (Soma · 熱血)",
+          "gender": "male",
+          "style": "日漫 · 熱血少年",
+          "description": "王道少年番男主角日语声线，爆发力强、清澈率直，适合热血战斗与青春成长番剧。",
+          "prompt": "An 18-year-old Japanese shonen anime male voice actor, energetic clear passionate tenor, determined emotional Japanese anime delivery",
+          "preview_text": "諦めるな！俺たちの約束は、こんなところで終わるはずがないだろう！今すぐ限界を超えてみせる！",
+          "speaker_id": "",
+          "seed": 202627
+        },
+        {
+          "id": "anime_ja_heroine",
+          "name": "日漫少女 · 陽菜 (Hina · 元気)",
+          "gender": "female",
+          "style": "日漫 · 元気ヒロイン",
+          "description": "明亮清甜的日系元气女主角声线，节奏轻快表情丰富，适合学园恋爱与奇幻冒险番剧。",
+          "prompt": "A 17-year-old bright Japanese anime heroine female voice actor, lively sweet clear timbre, expressive playful anime dialogue cadence",
+          "preview_text": "ねえ、待ってよ！放課後の屋上、約束したでしょ？今日の空、すっごく綺麗だから一緒に見ようよ！",
+          "speaker_id": "",
+          "seed": 202628
+        },
+        {
+          "id": "anime_ja_oneesan",
+          "name": "日漫御姐 · 玲奈 (Reina · クール)",
+          "gender": "female",
+          "style": "日漫 · クールお姉さん",
+          "description": "冷静知性的日系高冷御姐声线，吐字沉稳利落，适合神秘前辈、战斗精英与推理角色。",
+          "prompt": "A 26-year-old cool composed Japanese anime mature woman voice actor, crisp sleek alto, calm authoritative cinematic Japanese anime acting",
+          "preview_text": "無駄な抵抗はやめなさい。この結界が解けるまで、あと三十秒しか残っていないのよ。",
+          "speaker_id": "",
+          "seed": 202629
+        },
+        {
+          "id": "anime_ja_rival",
+          "name": "日漫对手 · 蓮 (Ren · 低音クール)",
+          "gender": "male",
+          "style": "日漫 · 低音ライバル",
+          "description": "低沉克制、带冷峻锐气的日系宿敌/男二声线，适合高冷剑客、反派与悬疑主角。",
+          "prompt": "A 24-year-old cool deep Japanese anime rival male voice actor, sleek low baritone, restrained intense stoic anime delivery",
+          "preview_text": "ふん、ようやく本気を出す気になったか。だが、その程度の刃では俺の影すら斬れない。",
+          "speaker_id": "",
+          "seed": 202630
+        },
+        {
+          "id": "anime_ja_healing",
+          "name": "日漫治愈 · 紬 (Tsumugi · 癒やし)",
+          "gender": "female",
+          "style": "日漫 · 癒やし系少女",
+          "description": "轻柔透明、气息温暖细腻的治愈系日语少女声线，适合日常番、奇幻抒情与回忆独白。",
+          "prompt": "A 19-year-old gentle healing Japanese anime female voice actor, soft airy delicate tone, warm comforting lyrical Japanese dialogue",
+          "preview_text": "大丈夫だよ。夜がどれだけ長くても、朝はちゃんとやってくるから。ほら、温かい紅茶を淹れたよ。",
+          "speaker_id": "",
+          "seed": 202631
+        },
+        {
+          "id": "anime_ja_narrator",
+          "name": "日漫旁白 · 源蔵 (Genzo · 重厚)",
+          "gender": "male",
+          "style": "日漫 · 番剧旁白",
+          "description": "浑厚庄重的日系番剧开篇与预告旁白声线，沉稳富有史诗宿命感。",
+          "prompt": "A 45-year-old authoritative Japanese anime narrator voice actor, deep dignified resonant bass-baritone, dramatic theatrical pacing",
+          "preview_text": "かつて世界を分かつ蒼い星が堕ちた日、人類は初めて、空の向こう側に待つ真実を知ることになった。",
+          "speaker_id": "",
+          "seed": 202632
         }
       ]
     },
@@ -980,6 +1640,138 @@
           "preview_text": "안녕하세요, 소희입니다. 진심이 담긴 목소리는 말 너머의 온도까지 전해준다고 믿어요. 오늘의 이야기가 여러분의 하루에 잔잔한 울림이 되길 바랄게요.",
           "speaker_id": "Sohee",
           "seed": 202619
+        },
+        {
+          "id": "anime_zh_shonen",
+          "name": "国漫少年 · 凌炎（热血激昂）",
+          "gender": "male",
+          "style": "国漫 · 热血少年",
+          "description": "清亮爆发力强、充满少年冲劲与正义感的国漫男主声线，适合热血战斗与逆袭番剧。",
+          "prompt": "18岁国漫热血少年男主角，嗓音清亮有爆发力，充满朝气与坚定斗志，二次元配音戏剧张力十足。",
+          "preview_text": "退后！这一剑我练了整整三年，今天就算天塌下来，我也绝不会让你们再往前踏出半步！",
+          "speaker_id": "",
+          "seed": 202621
+        },
+        {
+          "id": "anime_zh_genki",
+          "name": "国漫少女 · 星璃（元气灵动）",
+          "gender": "female",
+          "style": "国漫 · 元气少女",
+          "description": "清脆甜亮、活力满满的元气少女声线，情绪起伏自然俏皮，适合校园恋爱与冒险女主。",
+          "prompt": "17岁二次元元气少女女主角，清脆明亮略带俏皮笑意，语调灵动活泼，富有青春动画感染力。",
+          "preview_text": "喂，别发呆啦！夕阳都要落到海平面下面去了，快抓住我的手，趁现在一起跑去天台看烟花吧！",
+          "speaker_id": "",
+          "seed": 202622
+        },
+        {
+          "id": "anime_zh_cool_sis",
+          "name": "国漫御姐 · 沈夜霜（高冷清冽）",
+          "gender": "female",
+          "style": "国漫 · 高冷御姐",
+          "description": "清冷疏离、咬字干脆克制的强气御姐声线，气场凌厉，适合仙侠师姐、机甲指挥官与智囊角色。",
+          "prompt": "26岁高冷清冽的二次元御姐角色，中低音区干净冷峻，吐字从容克制，自带压迫感与神秘气场。",
+          "preview_text": "愚蠢的试探到此为止。把剑收起来，现在能救这座城的，只有你背后那道尚未开启的星门。",
+          "speaker_id": "",
+          "seed": 202623
+        },
+        {
+          "id": "anime_zh_villain",
+          "name": "国漫反派 · 墨渊（低沉魅惑）",
+          "gender": "male",
+          "style": "国漫 · 腹黑反派",
+          "description": "低沉磁性且略带慵懒玩味的反派男声，压迫感与危险戏剧张力拉满。",
+          "prompt": "30岁腹黑魅惑的动漫反派男声，低沉磁性带着一丝漫不经心的危险笑意，极具戏剧张力与压迫感。",
+          "preview_text": "真是感人至深的觉悟啊。可惜，从你踏进这座镜渊迷宫的第一秒起，所有的棋子就已经落定了。",
+          "speaker_id": "",
+          "seed": 202624
+        },
+        {
+          "id": "anime_zh_wuxia",
+          "name": "古风侠客 · 萧清风（潇洒温润）",
+          "gender": "male",
+          "style": "国漫 · 古风侠客",
+          "description": "温润洒脱、朗润带侠气的青年公子声线，适合古风仙侠、武侠权谋漫剧。",
+          "prompt": "23岁古风仙侠青年侠客声线，清朗温润、洒脱风雅，咬字自带古韵书卷与江湖侠气。",
+          "preview_text": "一壶清酒，三尺青锋。江湖路远，既然今日有缘相逢于此，不妨与在下共赏这一场江南夜雨。",
+          "speaker_id": "",
+          "seed": 202625
+        },
+        {
+          "id": "anime_zh_narrator",
+          "name": "漫剧旁白 · 陆沧海（史诗悬疑）",
+          "gender": "male",
+          "style": "国漫 · 史诗旁白",
+          "description": "深沉浑厚、极具画面纵深感的电影级漫剧开场旁白，适合世界观铺陈与章节收尾。",
+          "prompt": "42岁电影级动漫史诗旁白男声，浑厚低沉、节奏沉稳克制，富有悬疑与宏大世界观叙事张力。",
+          "preview_text": "旧历三百零九年，苍穹裂开第一道绯红缝隙。没有人知道，那一夜坠落的并非流星，而是沉睡千年的神明遗骸。",
+          "speaker_id": "",
+          "seed": 202626
+        },
+        {
+          "id": "anime_ja_shonen",
+          "name": "日漫少年 · 蒼真 (Soma · 熱血)",
+          "gender": "male",
+          "style": "日漫 · 熱血少年",
+          "description": "王道少年番男主角日语声线，爆发力强、清澈率直，适合热血战斗与青春成长番剧。",
+          "prompt": "18歳の王道少年アニメ主人公の日本語男性ボイス。明るく真っ直ぐで力強い熱血トーン。",
+          "preview_text": "諦めるな！俺たちの約束は、こんなところで終わるはずがないだろう！今すぐ限界を超えてみせる！",
+          "speaker_id": "",
+          "seed": 202627
+        },
+        {
+          "id": "anime_ja_heroine",
+          "name": "日漫少女 · 陽菜 (Hina · 元気)",
+          "gender": "female",
+          "style": "日漫 · 元気ヒロイン",
+          "description": "明亮清甜的日系元气女主角声线，节奏轻快表情丰富，适合学园恋爱与奇幻冒险番剧。",
+          "prompt": "17歳の元気で明るい日本アニメヒロインの女性ボイス。透明感があり感情豊かで軽やかな語り口。",
+          "preview_text": "ねえ、待ってよ！放課後の屋上、約束したでしょ？今日の空、すっごく綺麗だから一緒に見ようよ！",
+          "speaker_id": "",
+          "seed": 202628
+        },
+        {
+          "id": "anime_ja_oneesan",
+          "name": "日漫御姐 · 玲奈 (Reina · クール)",
+          "gender": "female",
+          "style": "日漫 · クールお姉さん",
+          "description": "冷静知性的日系高冷御姐声线，吐字沉稳利落，适合神秘前辈、战斗精英与推理角色。",
+          "prompt": "26歳のクールで知的な日本アニメお姉さんボイス。落ち着いた中低音で凛とした品格のある表現。",
+          "preview_text": "無駄な抵抗はやめなさい。この結界が解けるまで、あと三十秒しか残っていないのよ。",
+          "speaker_id": "",
+          "seed": 202629
+        },
+        {
+          "id": "anime_ja_rival",
+          "name": "日漫对手 · 蓮 (Ren · 低音クール)",
+          "gender": "male",
+          "style": "日漫 · 低音ライバル",
+          "description": "低沉克制、带冷峻锐气的日系宿敌/男二声线，适合高冷剑客、反派与悬疑主角。",
+          "prompt": "24歳のクールな低音ライバル系日本アニメ男性ボイス。低く艶があり、冷静で鋭い緊張感を帯びた話し方。",
+          "preview_text": "ふん、ようやく本気を出す気になったか。だが、その程度の刃では俺の影すら斬れない。",
+          "speaker_id": "",
+          "seed": 202630
+        },
+        {
+          "id": "anime_ja_healing",
+          "name": "日漫治愈 · 紬 (Tsumugi · 癒やし)",
+          "gender": "female",
+          "style": "日漫 · 癒やし系少女",
+          "description": "轻柔透明、气息温暖细腻的治愈系日语少女声线，适合日常番、奇幻抒情与回忆独白。",
+          "prompt": "19歳の優しく透明感のある癒やし系日本アニメ少女ボイス。柔らかな息遣いで包み込むような穏やかな口調。",
+          "preview_text": "大丈夫だよ。夜がどれだけ長くても、朝はちゃんとやってくるから。ほら、温かい紅茶を淹れたよ。",
+          "speaker_id": "",
+          "seed": 202631
+        },
+        {
+          "id": "anime_ja_narrator",
+          "name": "日漫旁白 · 源蔵 (Genzo · 重厚)",
+          "gender": "male",
+          "style": "日漫 · 番剧旁白",
+          "description": "浑厚庄重的日系番剧开篇与预告旁白声线，沉稳富有史诗宿命感。",
+          "prompt": "45歳の重厚で荘厳な日本アニメナレーター男性ボイス。深みのある低音で壮大な物語を語る抑揚。",
+          "preview_text": "かつて世界を分かつ蒼い星が堕ちた日、人類は初めて、空の向こう側に待つ真実を知ることになった。",
+          "speaker_id": "",
+          "seed": 202632
         }
       ]
     },
@@ -1124,6 +1916,138 @@
           "preview_text": "我是苏鹤川。当戈壁的最后一缕夕阳沉入地平线，风沙掩埋了昔日的驼铃，却掩不住刻在岩壁上的千年回响。有些故事，只有走过漫长黑夜的人，才真正听得懂。",
           "speaker_id": "",
           "seed": 202610
+        },
+        {
+          "id": "anime_zh_shonen",
+          "name": "国漫少年 · 凌炎（热血激昂）",
+          "gender": "male",
+          "style": "国漫 · 热血少年",
+          "description": "清亮爆发力强、充满少年冲劲与正义感的国漫男主声线，适合热血战斗与逆袭番剧。",
+          "prompt": "An 18-year-old Chinese anime shonen protagonist male voice, bright energetic passionate tone, crisp determined articulation, expressive dramatic voice acting",
+          "preview_text": "退后！这一剑我练了整整三年，今天就算天塌下来，我也绝不会让你们再往前踏出半步！",
+          "speaker_id": "",
+          "seed": 202621
+        },
+        {
+          "id": "anime_zh_genki",
+          "name": "国漫少女 · 星璃（元气灵动）",
+          "gender": "female",
+          "style": "国漫 · 元气少女",
+          "description": "清脆甜亮、活力满满的元气少女声线，情绪起伏自然俏皮，适合校园恋爱与冒险女主。",
+          "prompt": "A 17-year-old lively Chinese anime girl voice, bright sparkling cheerful tone, nimble playful articulation, expressive vibrant heroine voice acting",
+          "preview_text": "喂，别发呆啦！夕阳都要落到海平面下面去了，快抓住我的手，趁现在一起跑去天台看烟花吧！",
+          "speaker_id": "",
+          "seed": 202622
+        },
+        {
+          "id": "anime_zh_cool_sis",
+          "name": "国漫御姐 · 沈夜霜（高冷清冽）",
+          "gender": "female",
+          "style": "国漫 · 高冷御姐",
+          "description": "清冷疏离、咬字干脆克制的强气御姐声线，气场凌厉，适合仙侠师姐、机甲指挥官与智囊角色。",
+          "prompt": "A 26-year-old cool poised Chinese anime mature female voice, crisp icy alto timbre, composed authoritative understated delivery, cinematic anime dubbing",
+          "preview_text": "愚蠢的试探到此为止。把剑收起来，现在能救这座城的，只有你背后那道尚未开启的星门。",
+          "speaker_id": "",
+          "seed": 202623
+        },
+        {
+          "id": "anime_zh_villain",
+          "name": "国漫反派 · 墨渊（低沉魅惑）",
+          "gender": "male",
+          "style": "国漫 · 腹黑反派",
+          "description": "低沉磁性且略带慵懒玩味的反派男声，压迫感与危险戏剧张力拉满。",
+          "prompt": "A 30-year-old charismatic Chinese anime villain male voice, deep velvety low baritone with playful sinister undertones, dramatic theatrical pacing",
+          "preview_text": "真是感人至深的觉悟啊。可惜，从你踏进这座镜渊迷宫的第一秒起，所有的棋子就已经落定了。",
+          "speaker_id": "",
+          "seed": 202624
+        },
+        {
+          "id": "anime_zh_wuxia",
+          "name": "古风侠客 · 萧清风（潇洒温润）",
+          "gender": "male",
+          "style": "国漫 · 古风侠客",
+          "description": "温润洒脱、朗润带侠气的青年公子声线，适合古风仙侠、武侠权谋漫剧。",
+          "prompt": "A 23-year-old graceful Chinese wuxia anime swordsman voice, clear warm lyrical tenor, poised chivalrous cadence with classical elegance",
+          "preview_text": "一壶清酒，三尺青锋。江湖路远，既然今日有缘相逢于此，不妨与在下共赏这一场江南夜雨。",
+          "speaker_id": "",
+          "seed": 202625
+        },
+        {
+          "id": "anime_zh_narrator",
+          "name": "漫剧旁白 · 陆沧海（史诗悬疑）",
+          "gender": "male",
+          "style": "国漫 · 史诗旁白",
+          "description": "深沉浑厚、极具画面纵深感的电影级漫剧开场旁白，适合世界观铺陈与章节收尾。",
+          "prompt": "A 42-year-old epic Chinese anime narrator voice, deep resonant cinematic bass-baritone, measured dramatic gravitas, atmospheric storytelling",
+          "preview_text": "旧历三百零九年，苍穹裂开第一道绯红缝隙。没有人知道，那一夜坠落的并非流星，而是沉睡千年的神明遗骸。",
+          "speaker_id": "",
+          "seed": 202626
+        },
+        {
+          "id": "anime_ja_shonen",
+          "name": "日漫少年 · 蒼真 (Soma · 熱血)",
+          "gender": "male",
+          "style": "日漫 · 熱血少年",
+          "description": "王道少年番男主角日语声线，爆发力强、清澈率直，适合热血战斗与青春成长番剧。",
+          "prompt": "An 18-year-old Japanese shonen anime male voice actor, energetic clear passionate tenor, determined emotional Japanese anime delivery",
+          "preview_text": "諦めるな！俺たちの約束は、こんなところで終わるはずがないだろう！今すぐ限界を超えてみせる！",
+          "speaker_id": "",
+          "seed": 202627
+        },
+        {
+          "id": "anime_ja_heroine",
+          "name": "日漫少女 · 陽菜 (Hina · 元気)",
+          "gender": "female",
+          "style": "日漫 · 元気ヒロイン",
+          "description": "明亮清甜的日系元气女主角声线，节奏轻快表情丰富，适合学园恋爱与奇幻冒险番剧。",
+          "prompt": "A 17-year-old bright Japanese anime heroine female voice actor, lively sweet clear timbre, expressive playful anime dialogue cadence",
+          "preview_text": "ねえ、待ってよ！放課後の屋上、約束したでしょ？今日の空、すっごく綺麗だから一緒に見ようよ！",
+          "speaker_id": "",
+          "seed": 202628
+        },
+        {
+          "id": "anime_ja_oneesan",
+          "name": "日漫御姐 · 玲奈 (Reina · クール)",
+          "gender": "female",
+          "style": "日漫 · クールお姉さん",
+          "description": "冷静知性的日系高冷御姐声线，吐字沉稳利落，适合神秘前辈、战斗精英与推理角色。",
+          "prompt": "A 26-year-old cool composed Japanese anime mature woman voice actor, crisp sleek alto, calm authoritative cinematic Japanese anime acting",
+          "preview_text": "無駄な抵抗はやめなさい。この結界が解けるまで、あと三十秒しか残っていないのよ。",
+          "speaker_id": "",
+          "seed": 202629
+        },
+        {
+          "id": "anime_ja_rival",
+          "name": "日漫对手 · 蓮 (Ren · 低音クール)",
+          "gender": "male",
+          "style": "日漫 · 低音ライバル",
+          "description": "低沉克制、带冷峻锐气的日系宿敌/男二声线，适合高冷剑客、反派与悬疑主角。",
+          "prompt": "A 24-year-old cool deep Japanese anime rival male voice actor, sleek low baritone, restrained intense stoic anime delivery",
+          "preview_text": "ふん、ようやく本気を出す気になったか。だが、その程度の刃では俺の影すら斬れない。",
+          "speaker_id": "",
+          "seed": 202630
+        },
+        {
+          "id": "anime_ja_healing",
+          "name": "日漫治愈 · 紬 (Tsumugi · 癒やし)",
+          "gender": "female",
+          "style": "日漫 · 癒やし系少女",
+          "description": "轻柔透明、气息温暖细腻的治愈系日语少女声线，适合日常番、奇幻抒情与回忆独白。",
+          "prompt": "A 19-year-old gentle healing Japanese anime female voice actor, soft airy delicate tone, warm comforting lyrical Japanese dialogue",
+          "preview_text": "大丈夫だよ。夜がどれだけ長くても、朝はちゃんとやってくるから。ほら、温かい紅茶を淹れたよ。",
+          "speaker_id": "",
+          "seed": 202631
+        },
+        {
+          "id": "anime_ja_narrator",
+          "name": "日漫旁白 · 源蔵 (Genzo · 重厚)",
+          "gender": "male",
+          "style": "日漫 · 番剧旁白",
+          "description": "浑厚庄重的日系番剧开篇与预告旁白声线，沉稳富有史诗宿命感。",
+          "prompt": "A 45-year-old authoritative Japanese anime narrator voice actor, deep dignified resonant bass-baritone, dramatic theatrical pacing",
+          "preview_text": "かつて世界を分かつ蒼い星が堕ちた日、人類は初めて、空の向こう側に待つ真実を知ることになった。",
+          "speaker_id": "",
+          "seed": 202632
         }
       ]
     },
@@ -1266,6 +2190,138 @@
           "preview_text": "我是苏鹤川。当戈壁的最后一缕夕阳沉入地平线，风沙掩埋了昔日的驼铃，却掩不住刻在岩壁上的千年回响。有些故事，只有走过漫长黑夜的人，才真正听得懂。",
           "speaker_id": "",
           "seed": 202610
+        },
+        {
+          "id": "anime_zh_shonen",
+          "name": "国漫少年 · 凌炎（热血激昂）",
+          "gender": "male",
+          "style": "国漫 · 热血少年",
+          "description": "清亮爆发力强、充满少年冲劲与正义感的国漫男主声线，适合热血战斗与逆袭番剧。",
+          "prompt": "An 18-year-old Chinese anime shonen protagonist male voice, bright energetic passionate tone, crisp determined articulation, expressive dramatic voice acting",
+          "preview_text": "退后！这一剑我练了整整三年，今天就算天塌下来，我也绝不会让你们再往前踏出半步！",
+          "speaker_id": "",
+          "seed": 202621
+        },
+        {
+          "id": "anime_zh_genki",
+          "name": "国漫少女 · 星璃（元气灵动）",
+          "gender": "female",
+          "style": "国漫 · 元气少女",
+          "description": "清脆甜亮、活力满满的元气少女声线，情绪起伏自然俏皮，适合校园恋爱与冒险女主。",
+          "prompt": "A 17-year-old lively Chinese anime girl voice, bright sparkling cheerful tone, nimble playful articulation, expressive vibrant heroine voice acting",
+          "preview_text": "喂，别发呆啦！夕阳都要落到海平面下面去了，快抓住我的手，趁现在一起跑去天台看烟花吧！",
+          "speaker_id": "",
+          "seed": 202622
+        },
+        {
+          "id": "anime_zh_cool_sis",
+          "name": "国漫御姐 · 沈夜霜（高冷清冽）",
+          "gender": "female",
+          "style": "国漫 · 高冷御姐",
+          "description": "清冷疏离、咬字干脆克制的强气御姐声线，气场凌厉，适合仙侠师姐、机甲指挥官与智囊角色。",
+          "prompt": "A 26-year-old cool poised Chinese anime mature female voice, crisp icy alto timbre, composed authoritative understated delivery, cinematic anime dubbing",
+          "preview_text": "愚蠢的试探到此为止。把剑收起来，现在能救这座城的，只有你背后那道尚未开启的星门。",
+          "speaker_id": "",
+          "seed": 202623
+        },
+        {
+          "id": "anime_zh_villain",
+          "name": "国漫反派 · 墨渊（低沉魅惑）",
+          "gender": "male",
+          "style": "国漫 · 腹黑反派",
+          "description": "低沉磁性且略带慵懒玩味的反派男声，压迫感与危险戏剧张力拉满。",
+          "prompt": "A 30-year-old charismatic Chinese anime villain male voice, deep velvety low baritone with playful sinister undertones, dramatic theatrical pacing",
+          "preview_text": "真是感人至深的觉悟啊。可惜，从你踏进这座镜渊迷宫的第一秒起，所有的棋子就已经落定了。",
+          "speaker_id": "",
+          "seed": 202624
+        },
+        {
+          "id": "anime_zh_wuxia",
+          "name": "古风侠客 · 萧清风（潇洒温润）",
+          "gender": "male",
+          "style": "国漫 · 古风侠客",
+          "description": "温润洒脱、朗润带侠气的青年公子声线，适合古风仙侠、武侠权谋漫剧。",
+          "prompt": "A 23-year-old graceful Chinese wuxia anime swordsman voice, clear warm lyrical tenor, poised chivalrous cadence with classical elegance",
+          "preview_text": "一壶清酒，三尺青锋。江湖路远，既然今日有缘相逢于此，不妨与在下共赏这一场江南夜雨。",
+          "speaker_id": "",
+          "seed": 202625
+        },
+        {
+          "id": "anime_zh_narrator",
+          "name": "漫剧旁白 · 陆沧海（史诗悬疑）",
+          "gender": "male",
+          "style": "国漫 · 史诗旁白",
+          "description": "深沉浑厚、极具画面纵深感的电影级漫剧开场旁白，适合世界观铺陈与章节收尾。",
+          "prompt": "A 42-year-old epic Chinese anime narrator voice, deep resonant cinematic bass-baritone, measured dramatic gravitas, atmospheric storytelling",
+          "preview_text": "旧历三百零九年，苍穹裂开第一道绯红缝隙。没有人知道，那一夜坠落的并非流星，而是沉睡千年的神明遗骸。",
+          "speaker_id": "",
+          "seed": 202626
+        },
+        {
+          "id": "anime_ja_shonen",
+          "name": "日漫少年 · 蒼真 (Soma · 熱血)",
+          "gender": "male",
+          "style": "日漫 · 熱血少年",
+          "description": "王道少年番男主角日语声线，爆发力强、清澈率直，适合热血战斗与青春成长番剧。",
+          "prompt": "An 18-year-old Japanese shonen anime male voice actor, energetic clear passionate tenor, determined emotional Japanese anime delivery",
+          "preview_text": "諦めるな！俺たちの約束は、こんなところで終わるはずがないだろう！今すぐ限界を超えてみせる！",
+          "speaker_id": "",
+          "seed": 202627
+        },
+        {
+          "id": "anime_ja_heroine",
+          "name": "日漫少女 · 陽菜 (Hina · 元気)",
+          "gender": "female",
+          "style": "日漫 · 元気ヒロイン",
+          "description": "明亮清甜的日系元气女主角声线，节奏轻快表情丰富，适合学园恋爱与奇幻冒险番剧。",
+          "prompt": "A 17-year-old bright Japanese anime heroine female voice actor, lively sweet clear timbre, expressive playful anime dialogue cadence",
+          "preview_text": "ねえ、待ってよ！放課後の屋上、約束したでしょ？今日の空、すっごく綺麗だから一緒に見ようよ！",
+          "speaker_id": "",
+          "seed": 202628
+        },
+        {
+          "id": "anime_ja_oneesan",
+          "name": "日漫御姐 · 玲奈 (Reina · クール)",
+          "gender": "female",
+          "style": "日漫 · クールお姉さん",
+          "description": "冷静知性的日系高冷御姐声线，吐字沉稳利落，适合神秘前辈、战斗精英与推理角色。",
+          "prompt": "A 26-year-old cool composed Japanese anime mature woman voice actor, crisp sleek alto, calm authoritative cinematic Japanese anime acting",
+          "preview_text": "無駄な抵抗はやめなさい。この結界が解けるまで、あと三十秒しか残っていないのよ。",
+          "speaker_id": "",
+          "seed": 202629
+        },
+        {
+          "id": "anime_ja_rival",
+          "name": "日漫对手 · 蓮 (Ren · 低音クール)",
+          "gender": "male",
+          "style": "日漫 · 低音ライバル",
+          "description": "低沉克制、带冷峻锐气的日系宿敌/男二声线，适合高冷剑客、反派与悬疑主角。",
+          "prompt": "A 24-year-old cool deep Japanese anime rival male voice actor, sleek low baritone, restrained intense stoic anime delivery",
+          "preview_text": "ふん、ようやく本気を出す気になったか。だが、その程度の刃では俺の影すら斬れない。",
+          "speaker_id": "",
+          "seed": 202630
+        },
+        {
+          "id": "anime_ja_healing",
+          "name": "日漫治愈 · 紬 (Tsumugi · 癒やし)",
+          "gender": "female",
+          "style": "日漫 · 癒やし系少女",
+          "description": "轻柔透明、气息温暖细腻的治愈系日语少女声线，适合日常番、奇幻抒情与回忆独白。",
+          "prompt": "A 19-year-old gentle healing Japanese anime female voice actor, soft airy delicate tone, warm comforting lyrical Japanese dialogue",
+          "preview_text": "大丈夫だよ。夜がどれだけ長くても、朝はちゃんとやってくるから。ほら、温かい紅茶を淹れたよ。",
+          "speaker_id": "",
+          "seed": 202631
+        },
+        {
+          "id": "anime_ja_narrator",
+          "name": "日漫旁白 · 源蔵 (Genzo · 重厚)",
+          "gender": "male",
+          "style": "日漫 · 番剧旁白",
+          "description": "浑厚庄重的日系番剧开篇与预告旁白声线，沉稳富有史诗宿命感。",
+          "prompt": "A 45-year-old authoritative Japanese anime narrator voice actor, deep dignified resonant bass-baritone, dramatic theatrical pacing",
+          "preview_text": "かつて世界を分かつ蒼い星が堕ちた日、人類は初めて、空の向こう側に待つ真実を知ることになった。",
+          "speaker_id": "",
+          "seed": 202632
         }
       ]
     }
@@ -3948,6 +5004,967 @@
           "group": "advanced",
           "required": false,
           "visible_when": null,
+          "option_labels": {}
+        }
+      ],
+      "node_count": 2
+    },
+    {
+      "id": "anime-drama-2d",
+      "name": "2D 动漫 / 漫剧工坊",
+      "description": "上传角色定妆照（或 1 图生成四视图定妆库），支持 AI 导演拆镜、全分镜 2D 关键帧先审后渲、按镜自动调度 Index-AniSora V3.2 / Wan2.2-S2V / InfiniteTalk 单双人 / LTX-2.3 / Bria RMBG 3.0 2.5D 视差，配合中日双语配音、HunyuanVideo-Foley 48kHz 拟音、ACE-Step 1.5 场景 BGM、四轨闪避混音与双语 ASS 字幕一键成片。",
+      "source": "builtin",
+      "min_vram_mib": 22528,
+      "min_disk_mib": 49152,
+      "recommended_gpu": "G4 96 GB / A100 80 GB（满血 BF16 推荐）· 兼容 L4 24 GB 显存/内存混合异步卸载",
+      "license": "Multi-Model Non-Commercial / Apache-2.0 / MIT / CC BY-NC-SA 4.0",
+      "commercial_ok": false,
+      "license_notice": "本工作流集成多项非商用/研究协议 SOTA 开源权重（含 MiniMax-H3-Image、Qwen-Image-2.1、Bria RMBG 3.0、2x-AnimeSharpV4、IndexTTS-2.5、Fish Audio Drama 3、LTX-2.3、HunyuanVideo-Foley），仅限个人创作、学习实验与非商业用途。",
+      "custom_nodes": [
+        {
+          "name": "ComfyUI-WanVideoWrapper",
+          "repo": "https://github.com/kijai/ComfyUI-WanVideoWrapper.git",
+          "commit": "a7439db30bed0c5b5fa437d77ae8a7bb220dfd00",
+          "install_requirements": true
+        },
+        {
+          "name": "ComfyUI-KJNodes",
+          "repo": "https://github.com/kijai/ComfyUI-KJNodes.git",
+          "commit": "187868f53a7d9df007dbfe85891dab41453f7933",
+          "install_requirements": true
+        },
+        {
+          "name": "ComfyUI-VideoHelperSuite",
+          "repo": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git",
+          "commit": "4d907bee61e92c2e65af3bd6383a4e4d356126d1",
+          "install_requirements": true
+        }
+      ],
+      "node_patches": [
+        {
+          "node_name": "ComfyUI-WanVideoWrapper",
+          "kind": "wav2vec2_hidden_states_hook"
+        }
+      ],
+      "pip_packages": [],
+      "models": [],
+      "pipeline": {
+        "kind": "anime_drama",
+        "video_backend": "anime_wan_hybrid",
+        "default_tts_engine": "indextts2",
+        "supported_tts_engines": [
+          "fish_drama3",
+          "moss_tts_v1_5",
+          "breeze_tts2",
+          "ming_3_tts",
+          "voxcpm2",
+          "qwen3_tts",
+          "indextts2",
+          "fish_s2_pro"
+        ],
+        "max_segment_seconds": 20.0,
+        "tail_frame_offset_seconds": 0.08,
+        "output_fps": 24,
+        "target_width": 1920,
+        "target_height": 1080,
+        "upscale_mode": "anime_2x_sharp",
+        "audio_node_key": "",
+        "image_node_key": "1.image",
+        "prompt_node_key": "pipeline.quick_prompt",
+        "frames_node_key": "",
+        "width_node_key": "",
+        "height_node_key": "",
+        "fps_node_key": "",
+        "steps_node_key": "",
+        "seed_node_key": "pipeline.seed"
+      },
+      "workflow": {
+        "1": {
+          "class_type": "LoadImage",
+          "_meta": {
+            "title": "主角定妆照（主图）"
+          },
+          "inputs": {
+            "image": "anime_cast_main.png"
+          }
+        },
+        "2": {
+          "class_type": "LoadImage",
+          "_meta": {
+            "title": "场景参考图（可选）"
+          },
+          "inputs": {
+            "image": "anime_scene_ref.png"
+          }
+        }
+      },
+      "fields": [
+        {
+          "key": "pipeline.work_mode",
+          "label": "创作模式",
+          "node_id": "pipeline",
+          "input_name": "work_mode",
+          "field_type": "select",
+          "default": "quick_shot",
+          "options": [
+            "quick_shot",
+            "storyboard"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "快捷模式适合 1 分钟出单镜；多镜头模式请在全屏漫剧工作台中编排分镜与审图后提交。",
+          "group": "basic",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {
+            "quick_shot": "快捷单镜模式（定妆照一键生成有声 2D 镜头）",
+            "storyboard": "多镜头漫剧工作台（剧集分镜 + 增量重渲）"
+          }
+        },
+        {
+          "key": "1.image",
+          "label": "主角定妆照（主图）",
+          "node_id": "1",
+          "input_name": "image",
+          "field_type": "image",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "上传清晰的 2D 动漫角色定妆照（正面半身或全身图，干净背景效果最佳）。",
+          "group": "basic",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.cast_photo_2",
+          "label": "补充角色定妆照 2",
+          "node_id": "pipeline",
+          "input_name": "cast_photo_2",
+          "field_type": "image",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "可补充主角侧面/背面设定图，或第二位出场角色的定妆照。",
+          "group": "basic",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.cast_photo_3",
+          "label": "补充角色定妆照 3",
+          "node_id": "pipeline",
+          "input_name": "cast_photo_3",
+          "field_type": "image",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "可补充表情设定图或第三位出场角色的定妆照。",
+          "group": "basic",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.cast_photo_4",
+          "label": "补充角色定妆照 4",
+          "node_id": "pipeline",
+          "input_name": "cast_photo_4",
+          "field_type": "image",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "可补充服饰细节或标志性道具参考图。",
+          "group": "basic",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "2.image",
+          "label": "场景参考图（可选）",
+          "node_id": "2",
+          "input_name": "image",
+          "field_type": "image",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "上传固定背景场景图（如教室、天台、古代客栈）以锁定镜头光影与世界观。",
+          "group": "basic",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.anime_style",
+          "label": "2D 动漫画风预设",
+          "node_id": "pipeline",
+          "input_name": "anime_style",
+          "field_type": "select",
+          "default": "jp_cel",
+          "options": [
+            "jp_cel",
+            "cn_cinematic"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "决定关键帧、视频提示词画风锁与默认 2D 超分策略。",
+          "group": "basic",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {
+            "jp_cel": "日系 2D 赛璐珞番剧风（清晰线稿 · 护线条超分）",
+            "cn_cinematic": "精致国漫 / 电影光影 2D 厚涂风（大气运镜 · 电影光效）"
+          }
+        },
+        {
+          "key": "pipeline.aspect_ratio",
+          "label": "成片画幅比例",
+          "node_id": "pipeline",
+          "input_name": "aspect_ratio",
+          "field_type": "select",
+          "default": "16:9",
+          "options": [
+            "16:9",
+            "9:16"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "自动适配关键帧、视频分辨率与中日双语字幕排版安全区。",
+          "group": "basic",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {
+            "16:9": "16:9 横屏番剧（1920x1080）",
+            "9:16": "9:16 竖屏漫剧（1080x1920 · 自动字幕安全区）"
+          }
+        },
+        {
+          "key": "pipeline.quick_shot_type",
+          "label": "镜头演出类型",
+          "node_id": "pipeline",
+          "input_name": "quick_shot_type",
+          "field_type": "select",
+          "default": "talking_single",
+          "options": [
+            "talking_single",
+            "talking_dual",
+            "action_i2v",
+            "action_flf2v",
+            "parallax_25d",
+            "establishing"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "不同镜头类型自动调度最擅长的 SOTA 开源模型。",
+          "group": "basic",
+          "required": false,
+          "visible_when": {
+            "pipeline.work_mode": "quick_shot"
+          },
+          "option_labels": {
+            "talking_single": "单人对白演出（Wan2.2-S2V / InfiniteTalk 口型同步）",
+            "talking_dual": "双人同框对话（InfiniteTalk-Multi 双轨分人张嘴）",
+            "action_i2v": "2D 动作 / 打斗演出（Index-AniSora V3.2 / Wan2.2 I2V）",
+            "action_flf2v": "首尾帧精准转场（Wan2.2 FLF2V / AniSora V3.2）",
+            "parallax_25d": "2.5D 轻动态漫剧（Bria RMBG 3.0 前景视差 · 极速零崩坏）",
+            "establishing": "纯场景空镜 / 氛围过渡"
+          }
+        },
+        {
+          "key": "pipeline.quick_prompt",
+          "label": "画面动作与镜头描述",
+          "node_id": "pipeline",
+          "input_name": "quick_prompt",
+          "field_type": "textarea",
+          "default": "夕阳染红的天台，微风吹动角色发丝，角色面向镜头坚定地开口说话，电影级 2D 动漫光影，缓慢推进镜头。",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "描述场景构图、角色动作、表情变化与运镜方式（支持中文或英文）。",
+          "group": "basic",
+          "required": false,
+          "visible_when": {
+            "pipeline.work_mode": "quick_shot"
+          },
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.quick_dialogue",
+          "label": "角色主台词（支持中文或日语）",
+          "node_id": "pipeline",
+          "input_name": "quick_dialogue",
+          "field_type": "textarea",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "留空则渲染纯动作/氛围镜；填入台词后自动走 Audio-First 先配音测时长再驱动对白镜头。",
+          "group": "basic",
+          "required": false,
+          "visible_when": {
+            "pipeline.work_mode": "quick_shot"
+          },
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.quick_dialogue_sub",
+          "label": "双语副字幕（可选，如日语对照或中文翻译）",
+          "node_id": "pipeline",
+          "input_name": "quick_dialogue_sub",
+          "field_type": "text",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "开启中日双语字幕时显示在主字幕下方的对照译文。",
+          "group": "basic",
+          "required": false,
+          "visible_when": {
+            "pipeline.work_mode": "quick_shot"
+          },
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.quick_language",
+          "label": "主配音语种",
+          "node_id": "pipeline",
+          "input_name": "quick_language",
+          "field_type": "select",
+          "default": "zh",
+          "options": [
+            "zh",
+            "ja"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "",
+          "group": "basic",
+          "required": false,
+          "visible_when": {
+            "pipeline.work_mode": "quick_shot"
+          },
+          "option_labels": {
+            "zh": "中文国漫配音",
+            "ja": "日语番剧配音"
+          }
+        },
+        {
+          "key": "pipeline.quick_duration",
+          "label": "无台词镜头时长（秒）",
+          "node_id": "pipeline",
+          "input_name": "quick_duration",
+          "field_type": "number",
+          "default": 4.0,
+          "options": [],
+          "min_value": 1.5,
+          "max_value": 12.0,
+          "step": 0.5,
+          "description": "当无对白台词时生效；有台词镜头会自动以配音时长为准。",
+          "group": "basic",
+          "required": false,
+          "visible_when": {
+            "pipeline.work_mode": "quick_shot"
+          },
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.tts_engine",
+          "label": "角色配音 TTS 引擎",
+          "node_id": "pipeline",
+          "input_name": "tts_engine",
+          "field_type": "select",
+          "default": "indextts2",
+          "options": [
+            "fish_drama3",
+            "moss_tts_v1_5",
+            "breeze_tts2",
+            "ming_3_tts",
+            "voxcpm2",
+            "qwen3_tts",
+            "indextts2",
+            "fish_s2_pro"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "复用 ColabOne 8 大远端旗舰 TTS：推荐 IndexTTS-2.5（情绪分离）或 Fish Drama 3（96G 旗舰）或 Qwen3-TTS（中日原生）。",
+          "group": "audio",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {
+            "fish_drama3": "Fish Audio Drama 3（35B MoE · 44.1kHz · 96G 旗舰）",
+            "moss_tts_v1_5": "MOSS-TTS v1.5（8B · 31 语种长文稿旗舰）",
+            "breeze_tts2": "Breeze TTS 2（3B+ · 中英双语情绪导演）",
+            "ming_3_tts": "Ming-3.0-TTS Tiny（7.9B MoE · 44.1kHz · 方言与副语言）",
+            "voxcpm2": "VoxCPM2（OpenBMB · 48kHz）",
+            "qwen3_tts": "Qwen3-TTS 1.7B（官方 9 音色 + 捏声线 + 克隆）",
+            "indextts2": "IndexTTS-2.5（情绪分离 + 拼音纠音）",
+            "fish_s2_pro": "Fish Speech S2-Pro（情绪标签）"
+          }
+        },
+        {
+          "key": "pipeline.voice_preset",
+          "label": "二次元内置角色声线",
+          "node_id": "pipeline",
+          "input_name": "voice_preset",
+          "field_type": "select",
+          "default": "anime_zh_shonen",
+          "options": [
+            "custom",
+            "shen_zhiyi",
+            "lin_xiaoman",
+            "su_wanqing",
+            "gu_qinglan",
+            "lu_mingwei",
+            "chen_jingzhou",
+            "lin_chenxu",
+            "zhou_moyan",
+            "gu_zhengyuan",
+            "su_hechuan",
+            "anime_zh_shonen",
+            "anime_zh_genki",
+            "anime_zh_cool_sis",
+            "anime_zh_villain",
+            "anime_zh_wuxia",
+            "anime_zh_narrator",
+            "anime_ja_shonen",
+            "anime_ja_heroine",
+            "anime_ja_oneesan",
+            "anime_ja_rival",
+            "anime_ja_healing",
+            "anime_ja_narrator"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "内置 12 套中日双语动漫角色声线及 10 套通用主播声线，也可切至自定义克隆任意 3-10 秒干声。",
+          "group": "audio",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {
+            "custom": "自定义克隆 / 文本捏声线",
+            "shen_zhiyi": "知性女主播 · 沈知意",
+            "lin_xiaoman": "甜美活力 · 林小满",
+            "su_wanqing": "温柔治愈 · 苏晚晴",
+            "gu_qinglan": "干练职场 · 顾清岚",
+            "lu_mingwei": "播音气质 · 陆明薇",
+            "chen_jingzhou": "沉稳男主讲 · 陈景舟",
+            "lin_chenxu": "阳光青年 · 林晨煦",
+            "zhou_moyan": "温柔书生 · 周墨言",
+            "gu_zhengyuan": "新闻男播音 · 顾正远",
+            "su_hechuan": "沧桑讲述者 · 苏鹤川",
+            "anime_zh_shonen": "国漫少年 · 凌炎（热血激昂）",
+            "anime_zh_genki": "国漫少女 · 星璃（元气灵动）",
+            "anime_zh_cool_sis": "国漫御姐 · 沈夜霜（高冷清冽）",
+            "anime_zh_villain": "国漫反派 · 墨渊（低沉魅惑）",
+            "anime_zh_wuxia": "古风侠客 · 萧清风（潇洒温润）",
+            "anime_zh_narrator": "漫剧旁白 · 陆沧海（史诗悬疑）",
+            "anime_ja_shonen": "日漫少年 · 蒼真 (Soma · 熱血)",
+            "anime_ja_heroine": "日漫少女 · 陽菜 (Hina · 元気)",
+            "anime_ja_oneesan": "日漫御姐 · 玲奈 (Reina · クール)",
+            "anime_ja_rival": "日漫对手 · 蓮 (Ren · 低音クール)",
+            "anime_ja_healing": "日漫治愈 · 紬 (Tsumugi · 癒やし)",
+            "anime_ja_narrator": "日漫旁白 · 源蔵 (Genzo · 重厚)"
+          }
+        },
+        {
+          "key": "pipeline.voice_ref_audio",
+          "label": "角色参考干声（3-10s 克隆，可选）",
+          "node_id": "pipeline",
+          "input_name": "voice_ref_audio",
+          "field_type": "audio",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "上传该角色的干净参考音频，整集跨镜头锁定同一声纹。",
+          "group": "audio",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.voice_ref_text",
+          "label": "参考音色对应文字（可选）",
+          "node_id": "pipeline",
+          "input_name": "voice_ref_text",
+          "field_type": "text",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "填写参考音色音频中说出的准确文字，有助于提升克隆咬字清晰度与音色还原度。",
+          "group": "audio",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.voice_prompt",
+          "label": "声线与风格描述（文本捏声线，可选）",
+          "node_id": "pipeline",
+          "input_name": "voice_prompt",
+          "field_type": "text",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "通过自然语言描述期望音色与风格（适用于 Breeze TTS 2 / Ming-3.0-TTS / VoxCPM2 / Qwen3-TTS，例如：沉稳男声、清亮女主播）。",
+          "group": "audio",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.emotion_ref_audio",
+          "label": "情绪参考音频（IndexTTS-2.5 情绪分离，可选）",
+          "node_id": "pipeline",
+          "input_name": "emotion_ref_audio",
+          "field_type": "audio",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "单独控制愤怒、哭泣、窃笑等戏剧张力，同时保持原角色音色不变。",
+          "group": "audio",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.emotion_prompt",
+          "label": "情绪与语气导演指令（可选）",
+          "node_id": "pipeline",
+          "input_name": "emotion_prompt",
+          "field_type": "text",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "例如：坚定激昂、轻声哽咽、冷笑嘲讽，或内联标签 [笑] / [叹气]。",
+          "group": "audio",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.sfx_engine",
+          "label": "AI 自动拟音引擎（SFX / Foley）",
+          "node_id": "pipeline",
+          "input_name": "sfx_engine",
+          "field_type": "select",
+          "default": "auto",
+          "options": [
+            "auto",
+            "hunyuan_foley",
+            "mmaudio_v2",
+            "off"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "",
+          "group": "audio",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {
+            "auto": "智能自适应（>= 40G 用 HunyuanVideo-Foley 48kHz · 24G 切 MMAudio V2）",
+            "hunyuan_foley": "HunyuanVideo-Foley（48kHz 电影级旗舰）",
+            "mmaudio_v2": "MMAudio V2（44.1kHz 轻量极速 · 6GB 显存）",
+            "off": "关闭 AI 拟音（仅保留标签/自定义音效）"
+          }
+        },
+        {
+          "key": "pipeline.sfx_prompt",
+          "label": "拟音与环境声提示词（可选）",
+          "node_id": "pipeline",
+          "input_name": "sfx_prompt",
+          "field_type": "text",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "描述脚步声、风声、雨声、刀剑碰撞等环境与动作声音。",
+          "group": "audio",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.anime_sfx_tags",
+          "label": "内置免版权动漫夸张音效标签（逗号分隔）",
+          "node_id": "pipeline",
+          "input_name": "anime_sfx_tags",
+          "field_type": "text",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "支持：whoosh（转场嗖声）、sparkle（闪光叮）、impact_heavy（重击）、heartbeat（心跳）、suspense_boom（悬疑低音）。",
+          "group": "audio",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.custom_sfx_audio",
+          "label": "自定义叠层音效文件（可选）",
+          "node_id": "pipeline",
+          "input_name": "custom_sfx_audio",
+          "field_type": "audio",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "上传任意本地 .wav / .mp3 音效文件叠入混音轨。",
+          "group": "audio",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.bgm_mode",
+          "label": "场景背景配乐（BGM）",
+          "node_id": "pipeline",
+          "input_name": "bgm_mode",
+          "field_type": "select",
+          "default": "ace_step_1_5",
+          "options": [
+            "ace_step_1_5",
+            "custom_audio",
+            "none"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "",
+          "group": "audio",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {
+            "ace_step_1_5": "ACE-Step v1.5 原生按场生成纯音乐 BGM",
+            "custom_audio": "上传自定义 BGM 音轨",
+            "none": "无背景音乐"
+          }
+        },
+        {
+          "key": "pipeline.bgm_prompt",
+          "label": "BGM 曲风与情绪描述",
+          "node_id": "pipeline",
+          "input_name": "bgm_prompt",
+          "field_type": "text",
+          "default": "emotional Japanese anime soundtrack, solo piano and warm strings, hopeful cinematic atmosphere, instrumental, no vocals",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "建议写明乐器、情绪与纯音乐（instrumental, no vocals）。",
+          "group": "audio",
+          "required": false,
+          "visible_when": {
+            "pipeline.bgm_mode": "ace_step_1_5"
+          },
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.bgm_bpm",
+          "label": "BGM 节拍速度（BPM）",
+          "node_id": "pipeline",
+          "input_name": "bgm_bpm",
+          "field_type": "integer",
+          "default": 96,
+          "options": [],
+          "min_value": 40,
+          "max_value": 220,
+          "step": 2,
+          "description": "",
+          "group": "audio",
+          "required": false,
+          "visible_when": {
+            "pipeline.bgm_mode": "ace_step_1_5"
+          },
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.bgm_audio",
+          "label": "自定义 BGM 音频文件",
+          "node_id": "pipeline",
+          "input_name": "bgm_audio",
+          "field_type": "audio",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "",
+          "group": "audio",
+          "required": false,
+          "visible_when": {
+            "pipeline.bgm_mode": "custom_audio"
+          },
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.keyframe_engine",
+          "label": "2D 关键帧生成主引擎",
+          "node_id": "pipeline",
+          "input_name": "keyframe_engine",
+          "field_type": "select",
+          "default": "qwen21",
+          "options": [
+            "qwen21",
+            "minimax_h3"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "",
+          "group": "advanced",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {
+            "qwen21": "Qwen-Image-2.1（16 图参考 · 2D 线稿极佳 · 推荐）",
+            "minimax_h3": "MiniMax-H3-Image（16 图参考 · 6 步极速 · 多人构图强）"
+          }
+        },
+        {
+          "key": "pipeline.video_engine",
+          "label": "视频生成引擎路由策略",
+          "node_id": "pipeline",
+          "input_name": "video_engine",
+          "field_type": "select",
+          "default": "wan_hybrid",
+          "options": [
+            "wan_hybrid",
+            "anisora_v32",
+            "wan22_s2v",
+            "infinitetalk",
+            "ltx23",
+            "parallax_25d"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "",
+          "group": "advanced",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {
+            "wan_hybrid": "共享 Wan 生态智能分型路由（推荐：AniSora V3.2 + Wan2.2-S2V + InfiniteTalk 单双人）",
+            "anisora_v32": "Index-AniSora V3.2（2D 二次元动作专精）",
+            "wan22_s2v": "Wan2.2-S2V 14B（电影级单人对白演出）",
+            "infinitetalk": "InfiniteTalk（长独白/双人同框精准口型）",
+            "ltx23": "LTX-2.3 22B 极速原生音画引擎（按需懒加载）",
+            "parallax_25d": "全片 2.5D 分层视差轻动态（Bria RMBG 3.0 · 极速零崩坏）"
+          }
+        },
+        {
+          "key": "pipeline.precision_mode",
+          "label": "显存与主机内存混合卸载模式",
+          "node_id": "pipeline",
+          "input_name": "precision_mode",
+          "field_type": "select",
+          "default": "auto",
+          "options": [
+            "auto",
+            "bf16_hybrid",
+            "fp8_fast"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "",
+          "group": "advanced",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {
+            "auto": "显存自适应 + 内存混合卸载兜底（80/96G 满血 BF16 · 40/24G FP8+异步卸载）",
+            "bf16_hybrid": "强行满血 BF16 + 主机内存异步卸载（24/40G 也可直跑满血权重）",
+            "fp8_fast": "全程 FP8 / INT8 极速量化档"
+          }
+        },
+        {
+          "key": "pipeline.upscale_mode",
+          "label": "2D 视频画质超分模式",
+          "node_id": "pipeline",
+          "input_name": "upscale_mode",
+          "field_type": "select",
+          "default": "anime_2x_sharp",
+          "options": [
+            "anime_2x_sharp",
+            "flashvsr_plus",
+            "none"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "",
+          "group": "advanced",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {
+            "anime_2x_sharp": "2x-AnimeSharpV4 护线条极速超分（日漫赛璐珞首选）",
+            "flashvsr_plus": "FlashVSR+ v1.1 扩散超分（国漫电影厚涂可选）",
+            "none": "关闭超分（输出原生渲染分辨率）"
+          }
+        },
+        {
+          "key": "pipeline.deflicker_enabled",
+          "label": "启用 ComfyUI 光流 2D 去闪烁（VideoDeflicker）",
+          "node_id": "pipeline",
+          "input_name": "deflicker_enabled",
+          "field_type": "boolean",
+          "default": true,
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "显著缓解 2D 动画帧间色块与线稿闪烁。",
+          "group": "advanced",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.subtitle_mode",
+          "label": "ASS 动漫字幕模式",
+          "node_id": "pipeline",
+          "input_name": "subtitle_mode",
+          "field_type": "select",
+          "default": "bilingual_zh_ja",
+          "options": [
+            "bilingual_zh_ja",
+            "zh",
+            "ja",
+            "none"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "",
+          "group": "advanced",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {
+            "bilingual_zh_ja": "中日双语动漫字幕（主语大字 + 对照小字）",
+            "zh": "仅中文字幕",
+            "ja": "仅日语字幕",
+            "none": "无字幕"
+          }
+        },
+        {
+          "key": "pipeline.subtitle_burn_in",
+          "label": "将 ASS 动漫描边字幕硬烧录进成片 MP4",
+          "node_id": "pipeline",
+          "input_name": "subtitle_burn_in",
+          "field_type": "boolean",
+          "default": true,
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "",
+          "group": "advanced",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.export_stems_pack",
+          "label": "同步输出单镜视频与四轨分轨 WAV（人声/SFX/BGM）方便后期精剪",
+          "node_id": "pipeline",
+          "input_name": "export_stems_pack",
+          "field_type": "boolean",
+          "default": true,
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "",
+          "group": "advanced",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.seed",
+          "label": "随机种子",
+          "node_id": "pipeline",
+          "input_name": "seed",
+          "field_type": "integer",
+          "default": 202601,
+          "options": [],
+          "min_value": 0,
+          "max_value": 2147483647,
+          "step": null,
+          "description": "",
+          "group": "advanced",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.project_id",
+          "label": "剧集工程 ID（多镜头增量缓存键）",
+          "node_id": "pipeline",
+          "input_name": "project_id",
+          "field_type": "text",
+          "default": "quick_episode",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "多镜头工作台自动维护；相同工程 ID 下仅重渲修改过的镜头。",
+          "group": "advanced",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {}
+        },
+        {
+          "key": "pipeline.episode_json",
+          "label": "多镜头分镜工程 JSON（工作台自动写入）",
+          "node_id": "pipeline",
+          "input_name": "episode_json",
+          "field_type": "textarea",
+          "default": "",
+          "options": [],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "由全屏漫剧工作台自动生成的完整多镜头分镜数据。",
+          "group": "advanced",
+          "required": false,
+          "visible_when": {
+            "pipeline.work_mode": "storyboard"
+          },
           "option_labels": {}
         }
       ],

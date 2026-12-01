@@ -220,6 +220,13 @@ type ColabOneController struct {
 	fashionModelsIndex *colabOneFashionModelsIndex
 	shareFashionModels map[string]*colabOneFashionModelsIndex
 
+	animeCastMu        sync.Mutex
+	animeCastIndex     *colabOneAnimeCastIndex
+	shareAnimeCast     map[string]*colabOneAnimeCastIndex
+	animeProjectsMu    sync.Mutex
+	animeProjectsIndex *colabOneAnimeProjectsIndex
+	shareAnimeProjects map[string]*colabOneAnimeProjectsIndex
+
 	provenanceMu      sync.Mutex
 	provenanceStore   *colabOneOutputProvenanceStore
 	workflowPresetsMu sync.Mutex

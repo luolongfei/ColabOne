@@ -9,7 +9,7 @@ flowchart LR
   API --> Llama["llama.cpp / CUDA (:8081)"]
   API --> PublicAPI["Public OpenAI gateway (:7861)"]
   PublicAPI --> CF1[Cloudflared tunnel]
-  API --> Comfy["ComfyUI v0.46.0 (:8188)"]
+  API --> Comfy["ComfyUI v0.47.0 (:8188)"]
   API --> TTS["Isolated Remote TTS Workers (server/tts_engines.py & server/tts_worker_*.py, 8 engines)"]
   ComfyProxy["Authenticated Canvas Proxy (:8189)"] --> Comfy
   ComfyProxy --> CF2[Cloudflared tunnel]
@@ -26,7 +26,7 @@ The bootstrap uploads the remote Python control service (`server/`, `common/`, `
 - `127.0.0.1:7860`: private control API (`/api/v1/*`), reached only through authenticated Colab kernel RPC;
 - `127.0.0.1:8081`: `llama-server` (`llama.cpp` CUDA engine for GGUF LLMs);
 - `127.0.0.1:7861`: separate public OpenAI-compatible text gateway fronted by Cloudflared;
-- `127.0.0.1:8188`: `ComfyUI` workflow engine (`v0.46.0`, mutually exclusive in GPU VRAM with `llama-server`);
+- `127.0.0.1:8188`: `ComfyUI` workflow engine (`v0.47.0`, mutually exclusive in GPU VRAM with `llama-server`, with DynamicVRAM + `--async-offload` hybrid VRAM/Host RAM offloading on <= 48 GB GPUs);
 - `127.0.0.1:8189`: authenticated HTTP + WebSocket reverse proxy for the ComfyUI Native Canvas fronted by Cloudflared.
 
 Authenticated Colab kernel executions proxy control requests to port `7860`; POST bodies are uploaded as short-lived files so credentials, workflows, and parameters are not embedded in notebook source. One lock serializes kernel requests over a reused pure Go WebSocket (`coder/websocket`); proxy-token changes reconnect without replaying mutations.
@@ -83,7 +83,7 @@ Protocol `7` advertises `capabilities: ["public_api", "comfyui", "comfyui_hf_tok
 
 ## ComfyUI workflow studio and native canvas (Protocol 7)
 
-Protocol `7` integrates **ComfyUI** by Comfy-Org (GPL-3.0), pinned to tag `v0.46.0` (commit `a277b5bf213e8a44fa34817b7770b54f86ef4cea`), fetched and executed exclusively on the remote Colab GPU runtime (`127.0.0.1:8188`). The standalone **ComfyUI** sidebar workspace provides a dual-layer experience:
+Protocol `7` integrates **ComfyUI** by Comfy-Org (GPL-3.0), pinned to tag `v0.47.0` (commit `4ff9e8438fef74e5953a852e9ce22b738f0c837a`), fetched and executed exclusively on the remote Colab GPU runtime (`127.0.0.1:8188`). The standalone **ComfyUI** sidebar workspace provides a dual-layer experience:
 
 1. **Workflow Studio** (Phase 1 universal foundation):
    - **Workflow import & persistence**: Imports ComfyUI API-format JSON graphs (node-ID keyed objects with `class_type` and `inputs`; canvas-format graphs containing a top-level `nodes` array are rejected with instructions to export via ComfyUI **Save (API Format)**). Saved workflows live under `/content/colabone-data/workflows/**` and sync automatically to `ColabOne_Drive/workspace/workflows/**`.

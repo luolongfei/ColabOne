@@ -7,7 +7,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="授權條款：GPL-3.0" /></a>
     <img src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%20x64-475569?style=flat-square" alt="支援平台：macOS Apple Silicon | Windows x64" />
     <img src="https://img.shields.io/badge/OpenAI%20API-Responses%20%26%20Chat-0f766e?style=flat-square" alt="OpenAI Responses 與 Chat API" />
-    <img src="https://img.shields.io/badge/ComfyUI-v0.46.0-7c3aed?style=flat-square" alt="ComfyUI v0.46.0" />
+    <img src="https://img.shields.io/badge/ComfyUI-v0.47.0-7c3aed?style=flat-square" alt="ComfyUI v0.47.0" />
   </p>
 
   <p>
@@ -31,7 +31,7 @@ ColabOne 為 **macOS (Apple Silicon)** 與 **Windows (x64)** 提供快速、原�
 - **多 GPU 管理與即時硬體監控（`遠端裝置`）** — 按需啟動、切換並選擇性釋放多台 Colab GPU（`T4`、`L4`、`A100`、`H100`、`G4` RTX PRO 6000），同時檢視 Google 帳戶中其他來源正在運作的執行個體。即時掌握計費狀態、`CU/小時` 消耗速率、剩餘 CU 餘額、預估可用時間、執行個體所在地區國旗，以及涵蓋 GPU VRAM／核心負載、系統記憶體、磁碟讀寫與 CPU 的 60 秒即時監控圖表。
 - **智慧閒置自動釋放** — 提供可自訂的閒置自動釋放倒數（預設 **30 分鐘**，可選 `15 分鐘` 至 `2 小時`）以守護你的運算單元餘額。機制直接部署於遠端 VM，即使關閉 ColabOne 仍會持續運作，並在模型下載、載入 VRAM、對外 API 推論與 ComfyUI 執行期間自動暫停倒數。
 - **OpenAI 相容 LLM 閘道（`對外 API`）** — 直接在內建的 **選擇模型** 面板瀏覽並載入 Hugging Face GGUF 模型，支援即時 VRAM 與硬碟空間相容性評估、VRAM + 系統記憶體混合載入（`--fit on`）、16／32 執行緒高速下載並自動驗證 SHA-256，以及 `8K`–`128K` 上下文長度預設。透過你自己的 Cloudflare Named Tunnel 對外提供 `/v1/models`、`/v1/chat/completions`、`/v1/responses` 與 `/v1/responses/compact` 端點。
-- **ComfyUI 工作流程工坊與原生畫布（`ComfyUI`）** — 遠端執行 **ComfyUI `v0.46.0`** 並提供雙模式工作區：**工作流程工坊** 可將任何 ComfyUI API JSON 自動解析為簡潔的參數表單，支援 SHA-256 驗證預覽與匯出至本機；**原生畫布** 則透過獨立權杖驗證通道，在獨立桌面視窗或系統瀏覽器中開啟完整的節點編輯器。
+- **ComfyUI 工作流程工坊與原生畫布（`ComfyUI`）** — 遠端執行 **ComfyUI `v0.47.0`** 並提供雙模式工作區：**工作流程工坊** 可將任何 ComfyUI API JSON 自動解析為簡潔的參數表單，支援 SHA-256 驗證預覽與匯出至本機；**原生畫布** 則透過獨立權杖驗證通道，在獨立桌面視窗或系統瀏覽器中開啟完整的節點編輯器。
 - **Google 雲端硬碟自動持久保存** — 使用應用程式範圍的 `drive.file` 權限，自動將模型清單、ComfyUI 工作流程與產出作品同步至 `My Drive / ColabOne_Drive`。開箱即支援 Colab 原生 DriveFS 掛載（每次新建執行個體僅需點擊一次授權），只要同意一次免費的 Google Cloud 服務條款，即可升級為 `rclone` 永久免彈窗自動掛載。
 - **為日常使用打造** — 採用純 Go 單一執行檔架構（MyGo `v0.10.0` + 行程內 Go 控制器，無需本機 Python 執行環境或同層 `runtime/`、`site-packages/` 資料夾，本機亦無需安裝 Python、Go 或 Node.js），支援 6 種介面語言、淺色／深色／跟隨系統外觀主題、本機 `0600` AES-256-GCM 加密憑證檔案儲存（`vault.enc`，無系統鑰匙圈彈窗）、選用的 GPU 分配代理（僅分配階段）、一鍵熱更新遠端服務，以及自動遮蔽敏感資訊的即時執行日誌面板（`Ctrl+J`）。
 
@@ -97,7 +97,7 @@ for event in stream:
 
 ## 🎨 ComfyUI 工作區
 
-ColabOne 僅於遠端 Colab GPU（`127.0.0.1:8188`）部署 **ComfyUI `v0.46.0`**，並提供雙層工作區體驗：
+ColabOne 僅於遠端 Colab GPU（`127.0.0.1:8188`）部署 **ComfyUI `v0.47.0`**，並提供雙層工作區體驗：
 
 - **工作流程工坊**
   - 支援匯入任何 ComfyUI **Save (API Format)** JSON 工作流程 — 即使尚未啟動 GPU 也能離線管理 — 並自動產生具型別的參數表單。
@@ -211,10 +211,10 @@ npm --prefix frontend run build
 - **[Colab-yoga](https://github.com/incredible404-rgb/Colab-yoga)** *(Apache-2.0)* — 參考了 Google Colab GPU 分配、執行環境就緒檢測與心跳生命週期管理設計。
 - **[EasyColab](https://github.com/wy51ai/easycolab)** *(Apache-2.0)* — 參考了桌面端與 Colab 之間的控制架構，以及免彈窗 `rclone` Google 雲端硬碟掛載模式。
 - **[colab-gpu-llm-service](https://github.com/incredible404-rgb/colab-gpu-llm-service)** *(MIT)* — 參考了模型清單設計、鎖定版本的 `llama.cpp` CUDA 部署與並行分段下載策略。
-- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** *(MIT)* 與 **[ComfyUI](https://github.com/Comfy-Org/ComfyUI)** (`v0.46.0`, GPL-3.0) — 分別整合為遠端 GGUF LLM 推論引擎與節點式圖片、影片及多模態工作流程引擎。
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** *(MIT)* 與 **[ComfyUI](https://github.com/Comfy-Org/ComfyUI)** (`v0.47.0`, GPL-3.0) — 分別整合為遠端 GGUF LLM 推論引擎與節點式圖片、影片及多模態工作流程引擎。
 - **桌面端與前端 UI 技術棧** — **[MyGo](https://github.com/egoist/mygo)** (`v0.10.0`, MIT)、**[coder/websocket](https://github.com/coder/websocket)** *(ISC)*、**[Vue 3](https://github.com/vuejs/core)**、**[Vite](https://github.com/vitejs/vite)**、**[Ant Design Vue](https://github.com/vueComponent/ant-design-vue)**、**[Phosphor Icons](https://github.com/phosphor-icons/vue)**、**[Shiki](https://github.com/shikijs/shiki)**、**[flag-icons](https://github.com/lipis/flag-icons)** *(MIT)*，以及 **[Sarasa Gothic](https://github.com/be5invis/Sarasa-Gothic)** *(SIL OFL 1.1)*。
 - **遠端服務、通道與雲端硬碟相依項目** — **[FastAPI](https://github.com/fastapi/fastapi)** *(MIT)*、**[Google Colab CLI](https://github.com/googlecolab/google-colab-cli)** *(Apache-2.0)*、**[cloudflared](https://github.com/cloudflare/cloudflared)** *(Apache-2.0)* 與 **[rclone](https://github.com/rclone/rclone)** *(MIT)*。
 
 ## 📜 授權條款
 
-ColabOne 採用 **GNU General Public License v3.0**（[LICENSE](LICENSE)）授權條款，與遠端整合的 [ComfyUI](https://github.com/Comfy-Org/ComfyUI)（`v0.46.0`，GPL-3.0）保持一致。所有上游授權與著作權聲明皆完整保留於 [NOTICE](NOTICE) 與 [third_party/SOURCES.md](third_party/SOURCES.md)。遠端按需下載的數位人旗艦 TTS 權重仍受其各自上游授權規範，包含僅限非商業／研究授權模型（`Fish Audio Drama 3`、`Breeze TTS 2`、`IndexTTS-2.5`、`Fish Speech S2-Pro`），隨附整合的數位人旗艦 TTS 流水線僅供個人學習、實驗與非商業研究使用。
+ColabOne 採用 **GNU General Public License v3.0**（[LICENSE](LICENSE)）授權條款，與遠端整合的 [ComfyUI](https://github.com/Comfy-Org/ComfyUI)（`v0.47.0`，GPL-3.0）保持一致。所有上游授權與著作權聲明皆完整保留於 [NOTICE](NOTICE) 與 [third_party/SOURCES.md](third_party/SOURCES.md)。遠端按需下載的數位人旗艦 TTS 權重仍受其各自上游授權規範，包含僅限非商業／研究授權模型（`Fish Audio Drama 3`、`Breeze TTS 2`、`IndexTTS-2.5`、`Fish Speech S2-Pro`），隨附整合的數位人旗艦 TTS 流水線僅供個人學習、實驗與非商業研究使用。

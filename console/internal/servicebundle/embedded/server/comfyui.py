@@ -1208,12 +1208,54 @@ def _load_catalog(catalog_dir: Path | None) -> ComfyCatalog:
             return ComfyCatalog.model_validate_json(path.read_text(encoding="utf-8"))
     return ComfyCatalog(
         repo="https://github.com/Comfy-Org/ComfyUI.git",
-        tag="v0.46.0",
-        commit="a277b5bf213e8a44fa34817b7770b54f86ef4cea",
+        tag="v0.47.0",
+        commit="4ff9e8438fef74e5953a852e9ce22b738f0c837a",
         port=8188,
         proxy_port=8189,
         templates=[],
     )
+
+
+def colabone_detect_host_ram_mib() -> int:
+    """Read total Linux host RAM in MiB from /proc/meminfo, or return 0 if unavailable."""
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kib = int(parts[1])
+                        if kib > 0:
+                            return kib // 1024
+    except Exception:
+        pass
+    return 0
+
+
+def colabone_comfy_hybrid_launch_args(vram_mib: int, host_ram_mib: int = 0) -> list[str]:
+    """Compute ComfyUI v0.47.0 VRAM + Host RAM hybrid offload CLI flags.
+
+    - >= 64 GiB (A100 80G / H100 / G4 96G): full GPU residency with --disable-mmap.
+    - 40-64 GiB (A100 40G / L40S 48G): --disable-mmap plus DynamicVRAM dual-stream
+      --async-offload so 30-43 GB BF16 models stream cleanly from Host RAM.
+    - < 40 GiB (L4 24G / T4 16G): DynamicVRAM dual-stream --async-offload with
+      2.5 GiB headroom so oversized diffusion/video models never OOM.
+    """
+    vram = int(vram_mib or 0)
+    ram = int(host_ram_mib or 0)
+    if vram <= 0:
+        return []
+    if vram >= 65536:
+        return ["--disable-mmap"]
+    if vram >= 40000:
+        flags = ["--disable-mmap"]
+        if ram == 0 or ram >= 32768:
+            flags.extend(["--async-offload", "2", "--vram-headroom", "2.0"])
+        return flags
+    if ram == 0 or ram >= 24576:
+        return ["--async-offload", "2", "--vram-headroom", "2.5"]
+    return []
 
 
 def _format_comfy_errors(body: dict[str, Any]) -> str:
@@ -1308,6 +1350,7 @@ from server.digital_human import (
     parse_target_resolution,
     resolve_longcat_native_preset,
 )
+from server.anime_drama import ColabOneAnimeDramaRunner
 from server.fashion_model_gen import ColabOneFashionModelGenRunner
 from server.fashion_tryon import ColabOneFashionTryOnRunner
 from server.tts_engines import ColabOneRemoteTtsRunner
@@ -1387,6 +1430,7 @@ class ColabOneComfyManager:
         self.digital_human = ColabOneDigitalHumanRunner(self, self.tts)
         self.fashion_tryon = ColabOneFashionTryOnRunner(self)
         self.fashion_model_gen = ColabOneFashionModelGenRunner(self)
+        self.anime_drama = ColabOneAnimeDramaRunner(self, self.tts)
 
     def is_installed(self) -> bool:
         marker = self.install_dir / ".complete"
@@ -1757,8 +1801,10 @@ class ColabOneComfyManager:
                 "--output-directory",
                 str(self.io_out_dir),
             ]
-            if (gpu.get("total_mib") or 0) >= 40000:
-                args.append("--disable-mmap")
+            vram_mib = int(gpu.get("total_mib") or 0)
+            host_ram_mib = colabone_detect_host_ram_mib()
+            hybrid_flags = colabone_comfy_hybrid_launch_args(vram_mib, host_ram_mib)
+            args.extend(hybrid_flags)
 
             log = self.runtime.root / "comfyui.log"
             _set_task_message(task, "正在启动远端 ComfyUI 引擎")
@@ -2097,6 +2143,14 @@ class ColabOneComfyManager:
                 wf,
                 hf_token=hf_token,
                 overrides=overrides,
+                progress_range=progress_range,
+            )
+            return
+        if pipeline_kind == "anime_drama":
+            self.anime_drama.ensure_ready(
+                task,
+                wf,
+                hf_token=hf_token,
                 progress_range=progress_range,
             )
             return
@@ -2895,6 +2949,8 @@ class ColabOneComfyManager:
                 return self.digital_human.run(task, wf, req, resolved_inputs)
             if (wf.get("pipeline") or {}).get("kind") == "fashion_tryon":
                 return self.fashion_tryon.run(task, wf, req, resolved_inputs)
+            if (wf.get("pipeline") or {}).get("kind") == "anime_drama":
+                return self.anime_drama.run(task, wf, req, resolved_inputs)
 
             self.ensure_template_ready(task, wf, hf_token=hf_token)
             task.check()

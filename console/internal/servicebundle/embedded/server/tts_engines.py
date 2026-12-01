@@ -192,6 +192,10 @@ COLABONE_VOICE_PRESET_ANCHOR_TEXT = (
     "大家好，欢迎来到今天的节目。我们将用清晰自然的声音，为您娓娓道来每一个精彩细节，"
     "希望这段分享能带给您轻松愉快的收听体验。"
 )
+COLABONE_VOICE_PRESET_ANCHOR_TEXT_JA = (
+    "こんにちは、今日の物語を始めましょう。透明感のある自然な声で、"
+    "一つひとつの大切なシーンを丁寧にお届けします。"
+)
 COLABONE_TTS_VOICE_PRESETS: dict[str, dict[str, Any]] = {
     "shen_zhiyi": {
         "id": "shen_zhiyi",
@@ -565,6 +569,192 @@ COLABONE_TTS_VOICE_PRESETS: dict[str, dict[str, Any]] = {
             "and clear intimate studio narration"
         ),
         "qwen_instruct": "따뜻하고 감정이 풍부한 자연스러운 한국어 여성 목소리.",
+    },
+    "anime_zh_shonen": {
+        "id": "anime_zh_shonen",
+        "name": "国漫少年 · 凌炎（热血激昂）",
+        "gender": "male",
+        "style": "国漫 · 热血少年",
+        "description": "清亮爆发力强、充满少年冲劲与正义感的国漫男主声线，适合热血战斗与逆袭番剧。",
+        "seed": 202621,
+        "speaker_id": "",
+        "preview_text": "退后！这一剑我练了整整三年，今天就算天塌下来，我也绝不会让你们再往前踏出半步！",
+        "voxcpm_prompt": (
+            "An 18-year-old Chinese anime shonen protagonist male voice, bright energetic passionate tone, "
+            "crisp determined articulation, expressive dramatic voice acting"
+        ),
+        "qwen_instruct": "18岁国漫热血少年男主角，嗓音清亮有爆发力，充满朝气与坚定斗志，二次元配音戏剧张力十足。",
+    },
+    "anime_zh_genki": {
+        "id": "anime_zh_genki",
+        "name": "国漫少女 · 星璃（元气灵动）",
+        "gender": "female",
+        "style": "国漫 · 元气少女",
+        "description": "清脆甜亮、活力满满的元气少女声线，情绪起伏自然俏皮，适合校园恋爱与冒险女主。",
+        "seed": 202622,
+        "speaker_id": "",
+        "preview_text": "喂，别发呆啦！夕阳都要落到海平面下面去了，快抓住我的手，趁现在一起跑去天台看烟花吧！",
+        "voxcpm_prompt": (
+            "A 17-year-old lively Chinese anime girl voice, bright sparkling cheerful tone, "
+            "nimble playful articulation, expressive vibrant heroine voice acting"
+        ),
+        "qwen_instruct": "17岁二次元元气少女女主角，清脆明亮略带俏皮笑意，语调灵动活泼，富有青春动画感染力。",
+    },
+    "anime_zh_cool_sis": {
+        "id": "anime_zh_cool_sis",
+        "name": "国漫御姐 · 沈夜霜（高冷清冽）",
+        "gender": "female",
+        "style": "国漫 · 高冷御姐",
+        "description": "清冷疏离、咬字干脆克制的强气御姐声线，气场凌厉，适合仙侠师姐、机甲指挥官与智囊角色。",
+        "seed": 202623,
+        "speaker_id": "",
+        "preview_text": "愚蠢的试探到此为止。把剑收起来，现在能救这座城的，只有你背后那道尚未开启的星门。",
+        "voxcpm_prompt": (
+            "A 26-year-old cool poised Chinese anime mature female voice, crisp icy alto timbre, "
+            "composed authoritative understated delivery, cinematic anime dubbing"
+        ),
+        "qwen_instruct": "26岁高冷清冽的二次元御姐角色，中低音区干净冷峻，吐字从容克制，自带压迫感与神秘气场。",
+    },
+    "anime_zh_villain": {
+        "id": "anime_zh_villain",
+        "name": "国漫反派 · 墨渊（低沉魅惑）",
+        "gender": "male",
+        "style": "国漫 · 腹黑反派",
+        "description": "低沉磁性且略带慵懒玩味的反派男声，压迫感与危险戏剧张力拉满。",
+        "seed": 202624,
+        "speaker_id": "",
+        "preview_text": "真是感人至深的觉悟啊。可惜，从你踏进这座镜渊迷宫的第一秒起，所有的棋子就已经落定了。",
+        "voxcpm_prompt": (
+            "A 30-year-old charismatic Chinese anime villain male voice, deep velvety low baritone "
+            "with playful sinister undertones, dramatic theatrical pacing"
+        ),
+        "qwen_instruct": "30岁腹黑魅惑的动漫反派男声，低沉磁性带着一丝漫不经心的危险笑意，极具戏剧张力与压迫感。",
+    },
+    "anime_zh_wuxia": {
+        "id": "anime_zh_wuxia",
+        "name": "古风侠客 · 萧清风（潇洒温润）",
+        "gender": "male",
+        "style": "国漫 · 古风侠客",
+        "description": "温润洒脱、朗润带侠气的青年公子声线，适合古风仙侠、武侠权谋漫剧。",
+        "seed": 202625,
+        "speaker_id": "",
+        "preview_text": "一壶清酒，三尺青锋。江湖路远，既然今日有缘相逢于此，不妨与在下共赏这一场江南夜雨。",
+        "voxcpm_prompt": (
+            "A 23-year-old graceful Chinese wuxia anime swordsman voice, clear warm lyrical tenor, "
+            "poised chivalrous cadence with classical elegance"
+        ),
+        "qwen_instruct": "23岁古风仙侠青年侠客声线，清朗温润、洒脱风雅，咬字自带古韵书卷与江湖侠气。",
+    },
+    "anime_zh_narrator": {
+        "id": "anime_zh_narrator",
+        "name": "漫剧旁白 · 陆沧海（史诗悬疑）",
+        "gender": "male",
+        "style": "国漫 · 史诗旁白",
+        "description": "深沉浑厚、极具画面纵深感的电影级漫剧开场旁白，适合世界观铺陈与章节收尾。",
+        "seed": 202626,
+        "speaker_id": "",
+        "preview_text": "旧历三百零九年，苍穹裂开第一道绯红缝隙。没有人知道，那一夜坠落的并非流星，而是沉睡千年的神明遗骸。",
+        "voxcpm_prompt": (
+            "A 42-year-old epic Chinese anime narrator voice, deep resonant cinematic bass-baritone, "
+            "measured dramatic gravitas, atmospheric storytelling"
+        ),
+        "qwen_instruct": "42岁电影级动漫史诗旁白男声，浑厚低沉、节奏沉稳克制，富有悬疑与宏大世界观叙事张力。",
+    },
+    "anime_ja_shonen": {
+        "id": "anime_ja_shonen",
+        "name": "日漫少年 · 蒼真 (Soma · 熱血)",
+        "gender": "male",
+        "style": "日漫 · 熱血少年",
+        "description": "王道少年番男主角日语声线，爆发力强、清澈率直，适合热血战斗与青春成长番剧。",
+        "seed": 202627,
+        "speaker_id": "",
+        "anchor_text": COLABONE_VOICE_PRESET_ANCHOR_TEXT_JA,
+        "preview_text": "諦めるな！俺たちの約束は、こんなところで終わるはずがないだろう！今すぐ限界を超えてみせる！",
+        "voxcpm_prompt": (
+            "An 18-year-old Japanese shonen anime male voice actor, energetic clear passionate tenor, "
+            "determined emotional Japanese anime delivery"
+        ),
+        "qwen_instruct": "18歳の王道少年アニメ主人公の日本語男性ボイス。明るく真っ直ぐで力強い熱血トーン。",
+    },
+    "anime_ja_heroine": {
+        "id": "anime_ja_heroine",
+        "name": "日漫少女 · 陽菜 (Hina · 元気)",
+        "gender": "female",
+        "style": "日漫 · 元気ヒロイン",
+        "description": "明亮清甜的日系元气女主角声线，节奏轻快表情丰富，适合学园恋爱与奇幻冒险番剧。",
+        "seed": 202628,
+        "speaker_id": "",
+        "anchor_text": COLABONE_VOICE_PRESET_ANCHOR_TEXT_JA,
+        "preview_text": "ねえ、待ってよ！放課後の屋上、約束したでしょ？今日の空、すっごく綺麗だから一緒に見ようよ！",
+        "voxcpm_prompt": (
+            "A 17-year-old bright Japanese anime heroine female voice actor, lively sweet clear timbre, "
+            "expressive playful anime dialogue cadence"
+        ),
+        "qwen_instruct": "17歳の元気で明るい日本アニメヒロインの女性ボイス。透明感があり感情豊かで軽やかな語り口。",
+    },
+    "anime_ja_oneesan": {
+        "id": "anime_ja_oneesan",
+        "name": "日漫御姐 · 玲奈 (Reina · クール)",
+        "gender": "female",
+        "style": "日漫 · クールお姉さん",
+        "description": "冷静知性的日系高冷御姐声线，吐字沉稳利落，适合神秘前辈、战斗精英与推理角色。",
+        "seed": 202629,
+        "speaker_id": "",
+        "anchor_text": COLABONE_VOICE_PRESET_ANCHOR_TEXT_JA,
+        "preview_text": "無駄な抵抗はやめなさい。この結界が解けるまで、あと三十秒しか残っていないのよ。",
+        "voxcpm_prompt": (
+            "A 26-year-old cool composed Japanese anime mature woman voice actor, crisp sleek alto, "
+            "calm authoritative cinematic Japanese anime acting"
+        ),
+        "qwen_instruct": "26歳のクールで知的な日本アニメお姉さんボイス。落ち着いた中低音で凛とした品格のある表現。",
+    },
+    "anime_ja_rival": {
+        "id": "anime_ja_rival",
+        "name": "日漫对手 · 蓮 (Ren · 低音クール)",
+        "gender": "male",
+        "style": "日漫 · 低音ライバル",
+        "description": "低沉克制、带冷峻锐气的日系宿敌/男二声线，适合高冷剑客、反派与悬疑主角。",
+        "seed": 202630,
+        "speaker_id": "",
+        "anchor_text": COLABONE_VOICE_PRESET_ANCHOR_TEXT_JA,
+        "preview_text": "ふん、ようやく本気を出す気になったか。だが、その程度の刃では俺の影すら斬れない。",
+        "voxcpm_prompt": (
+            "A 24-year-old cool deep Japanese anime rival male voice actor, sleek low baritone, "
+            "restrained intense stoic anime delivery"
+        ),
+        "qwen_instruct": "24歳のクールな低音ライバル系日本アニメ男性ボイス。低く艶があり、冷静で鋭い緊張感を帯びた話し方。",
+    },
+    "anime_ja_healing": {
+        "id": "anime_ja_healing",
+        "name": "日漫治愈 · 紬 (Tsumugi · 癒やし)",
+        "gender": "female",
+        "style": "日漫 · 癒やし系少女",
+        "description": "轻柔透明、气息温暖细腻的治愈系日语少女声线，适合日常番、奇幻抒情与回忆独白。",
+        "seed": 202631,
+        "speaker_id": "",
+        "anchor_text": COLABONE_VOICE_PRESET_ANCHOR_TEXT_JA,
+        "preview_text": "大丈夫だよ。夜がどれだけ長くても、朝はちゃんとやってくるから。ほら、温かい紅茶を淹れたよ。",
+        "voxcpm_prompt": (
+            "A 19-year-old gentle healing Japanese anime female voice actor, soft airy delicate tone, "
+            "warm comforting lyrical Japanese dialogue"
+        ),
+        "qwen_instruct": "19歳の優しく透明感のある癒やし系日本アニメ少女ボイス。柔らかな息遣いで包み込むような穏やかな口調。",
+    },
+    "anime_ja_narrator": {
+        "id": "anime_ja_narrator",
+        "name": "日漫旁白 · 源蔵 (Genzo · 重厚)",
+        "gender": "male",
+        "style": "日漫 · 番剧旁白",
+        "description": "浑厚庄重的日系番剧开篇与预告旁白声线，沉稳富有史诗宿命感。",
+        "seed": 202632,
+        "speaker_id": "",
+        "anchor_text": COLABONE_VOICE_PRESET_ANCHOR_TEXT_JA,
+        "preview_text": "かつて世界を分かつ蒼い星が堕ちた日、人類は初めて、空の向こう側に待つ真実を知ることになった。",
+        "voxcpm_prompt": (
+            "A 45-year-old authoritative Japanese anime narrator voice actor, deep dignified resonant bass-baritone, "
+            "dramatic theatrical pacing"
+        ),
+        "qwen_instruct": "45歳の重厚で荘厳な日本アニメナレーター男性ボイス。深みのある低音で壮大な物語を語る抑揚。",
     },
 }
 _VOICE_PRESET_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -6753,7 +6943,11 @@ class ColabOneRemoteTtsRunner:
             else 42
         )
         vox_revision = str((self.engines_by_id.get("voxcpm2") or {}).get("revision") or "")
-        anchor_text = COLABONE_VOICE_PRESET_ANCHOR_TEXT
+        anchor_text = str(
+            preset.get("anchor_text")
+            or canonical.get("anchor_text")
+            or COLABONE_VOICE_PRESET_ANCHOR_TEXT
+        ).strip() or COLABONE_VOICE_PRESET_ANCHOR_TEXT
         expected_meta = {
             "voxcpm_revision": vox_revision,
             "vox_prompt": vox_prompt,
@@ -6820,7 +7014,9 @@ class ColabOneRemoteTtsRunner:
         if not _VOICE_PRESET_ID_RE.fullmatch(preset_id):
             raise ValueError(f"非法的内置音色预设编号：{preset_id!r}")
         preset_name = str(preset.get("name") or preset_id).strip()
-        anchor_text = COLABONE_VOICE_PRESET_ANCHOR_TEXT
+        anchor_text = str(
+            expected_meta.get("anchor_text") or COLABONE_VOICE_PRESET_ANCHOR_TEXT
+        ).strip() or COLABONE_VOICE_PRESET_ANCHOR_TEXT
 
         if self.engines_dir.is_symlink():
             raise ValueError("TTS 引擎目录不能是符号链接")

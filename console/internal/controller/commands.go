@@ -2030,6 +2030,51 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 	case "fashion.output.refine_hands":
 		return c.handleFashionOutputRefineHands(ctx, payload)
 
+	case "anime.cast.list":
+		return c.handleAnimeCastList(ctx, payload)
+
+	case "anime.cast.save":
+		return c.handleAnimeCastSave(ctx, payload)
+
+	case "anime.cast.delete":
+		return c.handleAnimeCastDelete(ctx, payload)
+
+	case "anime.cast.asset":
+		return c.handleAnimeCastAsset(ctx, payload)
+
+	case "anime.cast.generate_views":
+		return c.handleAnimeCastGenerateViews(ctx, payload)
+
+	case "anime.projects.list":
+		return c.handleAnimeProjectsList(ctx, payload)
+
+	case "anime.projects.get":
+		return c.handleAnimeProjectsGet(ctx, payload)
+
+	case "anime.projects.save":
+		return c.handleAnimeProjectsSave(ctx, payload)
+
+	case "anime.projects.delete":
+		return c.handleAnimeProjectsDelete(ctx, payload)
+
+	case "anime.projects.asset":
+		return c.handleAnimeProjectsAsset(ctx, payload)
+
+	case "anime.director.breakdown":
+		return c.handleAnimeDirectorBreakdown(ctx, payload)
+
+	case "anime.keyframe.generate":
+		return c.handleAnimeKeyframeGenerate(ctx, payload)
+
+	case "anime.keyframe.edit":
+		return c.handleAnimeKeyframeEdit(ctx, payload)
+
+	case "anime.cache.status":
+		return c.handleAnimeCacheStatus(ctx, payload)
+
+	case "anime.cache.clear":
+		return c.handleAnimeCacheClear(ctx, payload)
+
 	case "runtime.share_policy":
 		return c.handleRuntimeSharePolicy(ctx, payload)
 

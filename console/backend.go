@@ -93,6 +93,9 @@ func colabOneMethodTimeout(method string) time.Duration {
 		"comfyui.live.avatars.list", "comfyui.live.driving.list",
 		"ai.providers.get", "ai.providers.save", "ai.providers.clear",
 		"fashion.models.list", "fashion.models.delete", "fashion.models.asset",
+		"anime.cast.list", "anime.cast.delete", "anime.cast.asset",
+		"anime.projects.list", "anime.projects.get", "anime.projects.delete", "anime.projects.asset",
+		"anime.cache.status",
 		"workflow.presets.list", "workflow.presets.save", "workflow.presets.delete",
 		"runtime.share_policy", "runtime.share_force_release",
 		"share.cleanup", "share.guest_config.summary":
@@ -101,10 +104,11 @@ func colabOneMethodTimeout(method string) time.Duration {
 		"ai.providers.test":
 		// 30s DELETE RPC + RefreshRemote headroom, or notification/provider network round-trip.
 		return 45 * time.Second
-	case "ai.prompts.generate":
+	case "ai.prompts.generate", "anime.director.breakdown":
 		return 90 * time.Second
-	case "fashion.model.generate_hero", "fashion.model.generate_views":
-		// Includes first-use model downloads and sequential multi-view inference;
+	case "fashion.model.generate_hero", "fashion.model.generate_views",
+		"anime.cast.generate_views", "anime.keyframe.generate", "anime.keyframe.edit":
+		// Includes first-use model downloads and sequential multi-view / keyframe inference;
 		// keep headroom beyond the controller's bounded 30-minute generation request.
 		return 31 * time.Minute
 	case "runtime.start":
@@ -113,7 +117,8 @@ func colabOneMethodTimeout(method string) time.Duration {
 	case "runtime.release", "runtime.release.all", "runtime.upgrade",
 		"drive.connect", "drive.sync", "auth.colab.auto", "comfyui.output.asset",
 		"comfyui.output.export_drive", "comfyui.draft.media.save", "comfyui.draft.media.read",
-		"fashion.models.save", "fashion.models.drive.sync", "fashion.tryon.run_api":
+		"fashion.models.save", "fashion.models.drive.sync", "fashion.tryon.run_api",
+		"anime.cast.save", "anime.projects.save", "anime.cache.clear":
 		return 300 * time.Second
 	case "comfyui.input.upload", "comfyui.live.avatars.clip.upload", "comfyui.live.driving.upload":
 		// 300s upload RPC + RefreshRemote headroom.

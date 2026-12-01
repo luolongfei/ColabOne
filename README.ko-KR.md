@@ -7,7 +7,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="License: GPL-3.0" /></a>
     <img src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%20x64-475569?style=flat-square" alt="Platform: macOS Apple Silicon | Windows x64" />
     <img src="https://img.shields.io/badge/OpenAI%20API-Responses%20%26%20Chat-0f766e?style=flat-square" alt="OpenAI Responses & Chat API" />
-    <img src="https://img.shields.io/badge/ComfyUI-v0.46.0-7c3aed?style=flat-square" alt="ComfyUI v0.46.0" />
+    <img src="https://img.shields.io/badge/ComfyUI-v0.47.0-7c3aed?style=flat-square" alt="ComfyUI v0.47.0" />
   </p>
 
   <p>
@@ -31,7 +31,7 @@ ColabOne은 **macOS (Apple Silicon)** 및 **Windows (x64)** 환경에서 빠른 
 - **멀티 GPU 관리 및 실시간 텔레메트리 (`원격 기기`)** — 여러 대의 Colab GPU(`T4`, `L4`, `A100`, `H100`, `G4` RTX PRO 6000)를 시작·전환하고 원하는 인스턴스만 선택적으로 해제할 수 있으며, Google 계정에서 실행 중인 외부 인스턴스도 함께 조회할 수 있습니다. 실시간 과금 상태, `CU/시간` 소모 속도, 남은 CU 잔액, 예상 사용 가능 시간, 인스턴스 리전 국기와 함께 GPU VRAM·코어 부하, 시스템 RAM, 디스크 I/O, CPU의 60초 실시간 차트를 한눈에 확인합니다.
 - **스마트 유휴 자동 해제** — 설정 가능한 유휴 카운트다운(기본값 **30분**, `15분`~`2시간` 선택 가능)으로 컴퓨팅 잔액을 보호합니다. 원격 VM에서 직접 동작하므로 ColabOne을 종료해도 보호가 유지되며, 모델 다운로드, VRAM 로드, API 추론, ComfyUI 작업 중에는 카운트다운이 자동으로 일시 정지됩니다.
 - **OpenAI 호환 LLM 게이트웨이 (`외부 API`)** — 내장 **모델 선택** 패널에서 Hugging Face GGUF 모델을 직접 탐색하고 로드할 수 있습니다. 실시간 VRAM 및 디스크 적합성 검사, 자동 VRAM + RAM 하이브리드 로드(`--fit on`), 16/32스레드 병렬 다운로드 및 SHA-256 무결성 검증, `8K`~`128K` 컨텍스트 프리셋을 지원합니다. 개인 Cloudflare Named Tunnel을 통해 `/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/responses/compact` 엔드포인트를 안전하게 공개할 수 있습니다.
-- **ComfyUI 워크플로 스튜디오 및 네이티브 캔버스 (`ComfyUI`)** — 원격 **ComfyUI `v0.46.0`** 버전을 두 가지 모드로 실행합니다. **워크플로 스튜디오**는 ComfyUI API JSON을 깔끔한 파라미터 입력 폼으로 자동 변환하고 SHA-256으로 검증된 미리보기와 로컬 내보내기를 제공하며, **네이티브 캔버스**는 토큰 인증 터널을 통해 전용 앱 창이나 브라우저에서 전체 노드 편집기를 바로 열어줍니다.
+- **ComfyUI 워크플로 스튜디오 및 네이티브 캔버스 (`ComfyUI`)** — 원격 **ComfyUI `v0.47.0`** 버전을 두 가지 모드로 실행합니다. **워크플로 스튜디오**는 ComfyUI API JSON을 깔끔한 파라미터 입력 폼으로 자동 변환하고 SHA-256으로 검증된 미리보기와 로컬 내보내기를 제공하며, **네이티브 캔버스**는 토큰 인증 터널을 통해 전용 앱 창이나 브라우저에서 전체 노드 편집기를 바로 열어줍니다.
 - **Google 드라이브 자동 영구 보관** — 앱 전용 `drive.file` 권한으로 모델 목록, ComfyUI 워크플로, 생성 결과물을 `My Drive / ColabOne_Drive`에 자동 저장합니다. 별도 설정 없이 Colab 네이티브 DriveFS(새 VM당 1회 클릭)로 바로 동작하며, 무료 Google Cloud 서비스 약관에 한 번 동의하면 팝업 없는 영구 헤드리스 `rclone` 자동 마운트로 업그레이드됩니다.
 - **일상 사용에 맞춘 설계** — 순수 Go 단일 바이너리 데스크톱 앱(MyGo `v0.10.0` + 인프로세스 Go 컨트롤러; 로컬 Python 런타임이나 동일 경로의 `runtime/`·`site-packages/` 폴더 불필요, 로컬에 Python·Go·Node.js 설치 불필요)으로 제공되며, 6개 UI 언어, 라이트/다크/시스템 설정 테마, 로컬 `0600` AES-256-GCM 암호화 보관함(`vault.enc`, OS 키체인 팝업 없음), 선택형 GPU 할당 전용 프록시, 원클릭 원격 서비스 핫 업데이트, 민감 정보가 자동 마스킹되는 실시간 **실행 로그** 패널(`Ctrl+J`)을 지원합니다.
 
@@ -97,7 +97,7 @@ for event in stream:
 
 ## 🎨 ComfyUI 워크스페이스
 
-ColabOne은 원격 Colab GPU(`127.0.0.1:8188`)에만 **ComfyUI `v0.46.0`** 버전을 배포하며 이중 레이어 워크스페이스를 제공합니다.
+ColabOne은 원격 Colab GPU(`127.0.0.1:8188`)에만 **ComfyUI `v0.47.0`** 버전을 배포하며 이중 레이어 워크스페이스를 제공합니다.
 
 - **워크플로 스튜디오**
   - GPU를 시작하기 전 오프라인 상태에서도 ComfyUI의 **Save (API Format)** JSON 워크플로를 가져와 타입별 파라미터 입력 폼을 자동 생성할 수 있습니다.
@@ -211,10 +211,10 @@ ColabOne을 함께 만들고 개선해 주신 모든 분들께 감사드립니�
 - **[Colab-yoga](https://github.com/incredible404-rgb/Colab-yoga)** *(Apache-2.0)* — Google Colab GPU 할당, 런타임 준비 확인 및 하트비트 수명 주기 관리 설계에 참고했습니다.
 - **[EasyColab](https://github.com/wy51ai/easycolab)** *(Apache-2.0)* — 데스크톱-Colab 제어 아키텍처와 헤드리스 `rclone` Google 드라이브 마운트 패턴을 참고했습니다.
 - **[colab-gpu-llm-service](https://github.com/incredible404-rgb/colab-gpu-llm-service)** *(MIT)* — 모델 매니페스트, 고정 버전 `llama.cpp` CUDA 배포 및 병렬 범위 다운로드 전략을 참고했습니다.
-- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** *(MIT)* 및 **[ComfyUI](https://github.com/Comfy-Org/ComfyUI)** (`v0.46.0`, GPL-3.0) — 원격 GGUF LLM 추론 엔진과 노드 기반 이미지·비디오·멀티모달 워크플로 엔진으로 통합되어 있습니다.
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** *(MIT)* 및 **[ComfyUI](https://github.com/Comfy-Org/ComfyUI)** (`v0.47.0`, GPL-3.0) — 원격 GGUF LLM 추론 엔진과 노드 기반 이미지·비디오·멀티모달 워크플로 엔진으로 통합되어 있습니다.
 - **데스크톱 및 프론트엔드 UI 스택** — **[MyGo](https://github.com/egoist/mygo)** (`v0.10.0`, MIT), **[coder/websocket](https://github.com/coder/websocket)** *(ISC)*, **[Vue 3](https://github.com/vuejs/core)**, **[Vite](https://github.com/vitejs/vite)**, **[Ant Design Vue](https://github.com/vueComponent/ant-design-vue)**, **[Phosphor Icons](https://github.com/phosphor-icons/vue)**, **[Shiki](https://github.com/shikijs/shiki)**, **[flag-icons](https://github.com/lipis/flag-icons)** *(MIT)* 및 **[Sarasa Gothic](https://github.com/be5invis/Sarasa-Gothic)** *(SIL OFL 1.1)*.
 - **원격 서비스, 터널 및 드라이브 스택** — **[FastAPI](https://github.com/fastapi/fastapi)** *(MIT)*, **[Google Colab CLI](https://github.com/googlecolab/google-colab-cli)** *(Apache-2.0)*, **[cloudflared](https://github.com/cloudflare/cloudflared)** *(Apache-2.0)* 및 **[rclone](https://github.com/rclone/rclone)** *(MIT)*.
 
 ## 📜 라이선스
 
-ColabOne은 원격 연동되는 [ComfyUI](https://github.com/Comfy-Org/ComfyUI) (`v0.46.0`, GPL-3.0)에 맞추어 **GNU General Public License v3.0** ([LICENSE](LICENSE)) 라이선스로 배포됩니다. 모든 업스트림 라이선스 및 저작권 고지는 [NOTICE](NOTICE)와 [third_party/SOURCES.md](third_party/SOURCES.md)에 보존되어 있습니다. 원격 Colab 런타임으로 온디맨드 다운로드되는 디지털 휴먼 플래그십 TTS 모델 가중치는 비상업적/연구 전용 모델(`Fish Audio Drama 3`, `Breeze TTS 2`, `IndexTTS-2.5`, `Fish Speech S2-Pro`)을 포함해 각 업스트림 라이선스를 따르며, 번들 통합된 디지털 휴먼 플래그십 TTS 파이프라인은 개인 학습·실험 및 비상업적 연구 목적에만 엄격히 제한됩니다.
+ColabOne은 원격 연동되는 [ComfyUI](https://github.com/Comfy-Org/ComfyUI) (`v0.47.0`, GPL-3.0)에 맞추어 **GNU General Public License v3.0** ([LICENSE](LICENSE)) 라이선스로 배포됩니다. 모든 업스트림 라이선스 및 저작권 고지는 [NOTICE](NOTICE)와 [third_party/SOURCES.md](third_party/SOURCES.md)에 보존되어 있습니다. 원격 Colab 런타임으로 온디맨드 다운로드되는 디지털 휴먼 플래그십 TTS 모델 가중치는 비상업적/연구 전용 모델(`Fish Audio Drama 3`, `Breeze TTS 2`, `IndexTTS-2.5`, `Fish Speech S2-Pro`)을 포함해 각 업스트림 라이선스를 따르며, 번들 통합된 디지털 휴먼 플래그십 TTS 파이프라인은 개인 학습·실험 및 비상업적 연구 목적에만 엄격히 제한됩니다.

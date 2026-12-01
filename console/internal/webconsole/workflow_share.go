@@ -3851,6 +3851,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 	}
 	allowsDH := allowsDigitalHumanWorkflow(expandedIDs)
 	allowsFashion := allowedSet["fashion-tryon-h3"]
+	allowsAnime := allowedSet["anime-drama-2d"]
 
 	payload := req.Payload
 	if payload == nil {
@@ -4612,6 +4613,123 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		}
 		scoped["_forbid_loopback"] = forbidLoopback
 		res, err := w.opts.CallBridge(r.Context(), "ai.prompts.generate", scoped)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		writeRawJSON(res)
+		return
+
+	case "anime.cast.list", "anime.cast.save", "anime.cast.delete", "anime.cast.asset",
+		"anime.projects.list", "anime.projects.get", "anime.projects.save", "anime.projects.delete", "anime.projects.asset":
+		if !allowsAnime {
+			writeJSONError(rw, http.StatusForbidden, "当前分享链接未授权 2D 动漫 / 漫剧工坊")
+			return
+		}
+		if (action == "anime.cast.save" || action == "anime.projects.save") && releaseUploadSlot == nil {
+			var acquired bool
+			releaseUploadSlot, acquired = w.acquireShareUploadSlot(r.Context())
+			if !acquired {
+				rw.Header().Set("Retry-After", "2")
+				writeJSONError(rw, http.StatusTooManyRequests, "当前上传任务较多，请稍后再试")
+				return
+			}
+			defer releaseUploadSlot()
+		}
+		scoped := cloneShallowMap(payload)
+		scoped["_share_id"] = shareID
+		scoped["_forbid_loopback"] = forbidLoopback
+		res, err := w.opts.CallBridge(r.Context(), action, scoped)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		writeRawJSON(res)
+		return
+
+	case "anime.director.breakdown":
+		if !allowsAnime {
+			writeJSONError(rw, http.StatusForbidden, "当前分享链接未授权 2D 动漫 / 漫剧工坊")
+			return
+		}
+		scoped := cloneShallowMap(payload)
+		scoped["_share_id"] = shareID
+		scoped["_allow_host_api_keys"] = rec.AllowExternalAPI && rec.AllowHostAPIKeys
+		scoped["_forbid_loopback"] = forbidLoopback
+		if !rec.AllowExternalAPI {
+			scoped["provider"] = "offline"
+		}
+		res, err := w.opts.CallBridge(r.Context(), action, scoped)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		writeRawJSON(res)
+		return
+
+	case "anime.cast.generate_views", "anime.keyframe.generate", "anime.keyframe.edit":
+		if !allowsAnime {
+			writeJSONError(rw, http.StatusForbidden, "当前分享链接未授权 2D 动漫 / 漫剧工坊")
+			return
+		}
+		if status, msg := checkShareGPUAllowed(rec, false, false); status != 0 {
+			writeJSONError(rw, status, msg)
+			return
+		}
+		requestCtx, taskID, err := w.beginShareFashionModelTask(r.Context(), shareID, "", false)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		defer w.finishShareFashionModelTask(taskID)
+		snapRaw, snapErr := w.opts.CallBridge(requestCtx, "snapshot", nil)
+		if snapErr != nil {
+			writeBridgeErr(snapErr)
+			return
+		}
+		var snap map[string]any
+		if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+			writeJSONError(rw, http.StatusServiceUnavailable, "无法确认宿主机当前运行状态，请稍后再试")
+			return
+		}
+		rt := shareAsMap(snap["runtime"])
+		if strings.TrimSpace(shareAsString(rt["state"])) != "ready" {
+			writeJSONError(rw, http.StatusBadRequest, "当前算力服务暂未就绪，请先启动云端 GPU")
+			return
+		}
+		if !runtimeExplicitlySupportsCapability(rt, "comfyui_anime_gen_task_id") {
+			writeJSONError(rw, http.StatusBadRequest, "宿主机当前算力版本暂不支持分享动漫生成任务管理，请联系分享者升级算力服务后再试")
+			return
+		}
+		hostRuntimeID := strings.TrimSpace(shareAsString(rt["id"]))
+		if err := w.bindShareFashionModelTaskRuntime(taskID, hostRuntimeID); err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		if isHostBusyWithExclusiveWorkload(rt) {
+			writeJSONError(rw, http.StatusConflict, "云端算力当前正忙，暂不可执行该操作，请稍后再试")
+			return
+		}
+		if releaseUploadSlot == nil {
+			var acquired bool
+			releaseUploadSlot, acquired = w.acquireShareUploadSlot(requestCtx)
+			if !acquired {
+				rw.Header().Set("Retry-After", "2")
+				writeJSONError(rw, http.StatusTooManyRequests, "当前上传任务较多，请稍后再试")
+				return
+			}
+			defer releaseUploadSlot()
+		}
+		scoped := cloneShallowMap(payload)
+		scoped["_share_id"] = shareID
+		scoped["_forbid_loopback"] = forbidLoopback
+		scoped["_share_task_id"] = taskID
+		scoped["_share_runtime_id"] = hostRuntimeID
+		if err := requestCtx.Err(); err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		res, err := w.opts.CallBridge(requestCtx, action, scoped)
 		if err != nil {
 			writeBridgeErr(err)
 			return

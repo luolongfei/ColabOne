@@ -1,0 +1,604 @@
+"""Offline unit tests for 2D Anime / Manga Drama (漫剧) remote engine, ComfyUI v0.47.0 hybrid offload, SFX, and post-production."""
+
+from __future__ import annotations
+
+import json
+import re
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from common.comfyui import (
+    ColabOneAnimeEpisodeSpec,
+    ComfyCatalog,
+    validate_comfy_api_workflow,
+)
+from server.anime_drama import (
+    COLABONE_ANIME_MODEL_FILES,
+    ColabOneAnimeDramaRunner,
+    anime_final_dimensions,
+    anime_render_dimensions,
+    build_acestep_15_bgm_graph,
+    build_anime_keyframe_edit_graph,
+    build_anime_keyframe_graph,
+    build_anime_style_prompt,
+    build_anime_upscale_2x_graph,
+    build_anisora_v32_or_wan22_i2v_graph,
+    build_colabone_25d_parallax_ffmpeg_cmd,
+    build_colabone_anime_mix_cmd,
+    build_colabone_bilingual_ass,
+    build_colabone_rgba_cutout_from_matte,
+    build_infinitetalk_multi_graph,
+    build_ltx23_ia2v_graph,
+    build_wan22_s2v_graph,
+    compute_colabone_anime_stage_hash,
+    resolve_colabone_anime_runtime_profile,
+    resolve_colabone_anime_shot_engine,
+)
+from server.anime_sfx_engines import (
+    COLABONE_ANIME_SFX_ENGINES,
+    COLABONE_MMAUDIO_HF_REPO,
+    COLABONE_PROCEDURAL_ANIME_SFX_TAGS,
+    HUNYUAN_FOLEY_WORKER_BODY,
+    MMAUDIO_V2_WORKER_BODY,
+    normalize_anime_sfx_tags,
+    resolve_colabone_sfx_engine,
+    synthesize_colabone_anime_sfx_tag,
+)
+from server.comfyui import colabone_comfy_hybrid_launch_args
+
+
+def test_comfy_v0470_catalog_and_anime_template_valid():
+    cat_path = Path(__file__).resolve().parents[1] / "catalog" / "comfyui.json"
+    data = json.loads(cat_path.read_text(encoding="utf-8"))
+    catalog = ComfyCatalog.model_validate(data)
+    assert catalog.tag == "v0.47.0"
+    assert catalog.commit == "4ff9e8438fef74e5953a852e9ce22b738f0c837a"
+
+    tmpl = next((t for t in catalog.templates if t.id == "anime-drama-2d"), None)
+    assert tmpl is not None
+    assert tmpl.pipeline is not None
+    assert tmpl.pipeline.kind == "anime_drama"
+    assert tmpl.pipeline.video_backend == "anime_wan_hybrid"
+    assert tmpl.pipeline.upscale_mode == "anime_2x_sharp"
+
+    # All 8 TTS engines should include the 12 new bilingual CN/JP anime voice presets.
+    anime_ids = {
+        "anime_zh_shonen",
+        "anime_zh_genki",
+        "anime_zh_cool_sis",
+        "anime_zh_villain",
+        "anime_zh_wuxia",
+        "anime_zh_narrator",
+        "anime_ja_shonen",
+        "anime_ja_heroine",
+        "anime_ja_oneesan",
+        "anime_ja_rival",
+        "anime_ja_healing",
+        "anime_ja_narrator",
+    }
+    assert len(catalog.tts_engines) >= 8
+    for eng in catalog.tts_engines:
+        preset_ids = {p.id for p in eng.voice_presets}
+        assert anime_ids.issubset(preset_ids), f"engine {eng.id} missing anime presets"
+
+
+def test_all_anime_model_files_have_valid_sha256_and_sizes():
+    hex64 = re.compile(r"^[0-9a-f]{64}$")
+    hex40 = re.compile(r"^[0-9a-f]{40}$")
+    assert len(COLABONE_ANIME_MODEL_FILES) >= 18
+    for key, spec in COLABONE_ANIME_MODEL_FILES.items():
+        assert hex40.fullmatch(spec["revision"]), f"{key} invalid revision"
+        assert hex64.fullmatch(spec["sha256"]), f"{key} invalid sha256"
+        assert int(spec["size"]) > 1_000_000, f"{key} invalid size"
+        assert spec["target_dir"] in {
+            "diffusion_models",
+            "text_encoders",
+            "vae",
+            "loras",
+            "audio_encoders",
+            "upscale_models",
+            "checkpoints",
+            "wav2vec2",
+            "clip_vision",
+        }
+
+
+def test_comfy_hybrid_launch_args_vram_tiers():
+    # 96G / 80G flagship GPU: full GPU-resident, zero async RAM offload.
+    assert colabone_comfy_hybrid_launch_args(98304, 131072) == ["--disable-mmap"]
+    assert colabone_comfy_hybrid_launch_args(81920, 85000) == ["--disable-mmap"]
+
+    # 40G A100 with >= 48G Host RAM: async offload + 2.0 GB headroom.
+    args_40 = colabone_comfy_hybrid_launch_args(40960, 85000)
+    assert "--async-offload" in args_40
+    assert "--vram-headroom" in args_40
+    assert "2.0" in args_40
+
+    # 24G L4 with >= 48G Host RAM: async offload + 2.5 GB headroom.
+    args_24 = colabone_comfy_hybrid_launch_args(24576, 54000)
+    assert "--async-offload" in args_24
+    assert "2.5" in args_24
+
+    # 24G L4 with small Host RAM (< 24G): avoid aggressive async offload.
+    args_24_low_ram = colabone_comfy_hybrid_launch_args(24576, 16000)
+    assert args_24_low_ram == []
+
+    # Unknown / CPU fallback.
+    assert colabone_comfy_hybrid_launch_args(0, 0) == []
+
+
+def test_runtime_profile_hybrid_vram_ram_offload():
+    p96 = resolve_colabone_anime_runtime_profile(98304, 131072, "auto")
+    assert p96["precision_tier"] == "bf16"
+    assert p96["hybrid_ram_offload"] is False
+    assert p96["wan_blocks_to_swap"] == 0
+    assert p96["clip_device"] == "default"
+
+    p40_auto = resolve_colabone_anime_runtime_profile(40960, 85000, "auto")
+    assert p40_auto["precision_tier"] == "fp8"
+    assert p40_auto["hybrid_ram_offload"] is True
+    assert p40_auto["wan_blocks_to_swap"] == 10
+
+    p24_bf16 = resolve_colabone_anime_runtime_profile(24576, 54000, "bf16_hybrid")
+    assert p24_bf16["precision_tier"] == "bf16"
+    assert p24_bf16["hybrid_ram_offload"] is True
+    assert p24_bf16["clip_device"] == "cpu"
+    assert p24_bf16["wan_blocks_to_swap"] == 24
+    assert p24_bf16["vae_tiled"] is True
+
+    # Insufficient RAM refuses forced bf16_hybrid on 24G.
+    p24_low = resolve_colabone_anime_runtime_profile(24576, 24000, "bf16_hybrid")
+    assert p24_low["precision_tier"] == "fp8"
+
+
+def test_shot_engine_routing():
+    assert resolve_colabone_anime_shot_engine("talking_single", "wan_hybrid", dialogue_count=1) == "wan22_s2v"
+    assert resolve_colabone_anime_shot_engine("talking_single", "wan_hybrid", dialogue_count=0) == "anisora_v32"
+    assert resolve_colabone_anime_shot_engine("talking_dual", "wan_hybrid", dialogue_count=2) == "infinitetalk_multi"
+    assert resolve_colabone_anime_shot_engine("action_i2v", "wan_hybrid") == "anisora_v32"
+    assert resolve_colabone_anime_shot_engine("action_flf2v", "wan_hybrid") == "wan22_flf2v"
+    assert resolve_colabone_anime_shot_engine("parallax_25d", "wan_hybrid") == "parallax_25d"
+    assert resolve_colabone_anime_shot_engine("action_i2v", "ltx23") == "ltx23"
+    assert resolve_colabone_anime_shot_engine("talking_dual", "ltx23", dialogue_count=2) == "infinitetalk_multi"
+    assert resolve_colabone_anime_shot_engine("action_i2v", "wan_hybrid", shot_override="ltx23") == "ltx23"
+
+
+def test_all_comfy_v0470_anime_graph_builders_validate():
+    prof_bf16 = resolve_colabone_anime_runtime_profile(98304, 131072, "auto")
+    prof_24g = resolve_colabone_anime_runtime_profile(24576, 54000, "bf16_hybrid")
+
+    g_kf_qwen = build_anime_keyframe_graph(
+        prompt_text="silver hair anime heroine holding glowing katana",
+        anime_style="jp_cel",
+        aspect_ratio="16:9",
+        engine="qwen21",
+        reference_images=["cast1.png", "scene1.png"],
+        precision_tier="bf16",
+    )
+    validate_comfy_api_workflow(g_kf_qwen)
+    assert any(n["class_type"] == "TextEncodeQwenImage21" for n in g_kf_qwen.values())
+
+    g_kf_mm = build_anime_keyframe_graph(
+        prompt_text="cinematic donghua hero standing on snowy rooftop",
+        anime_style="cn_cinematic",
+        aspect_ratio="9:16",
+        engine="minimax_h3",
+        reference_images=["cast1.png"],
+        precision_tier="fp8",
+    )
+    validate_comfy_api_workflow(g_kf_mm)
+
+    g_edit = build_anime_keyframe_edit_graph(
+        source_image="shot1.png",
+        edit_instruction="change expression to shocked gasp with anime sweat drop",
+        anime_style="jp_cel",
+        aspect_ratio="16:9",
+        extra_refs=["cast1.png"],
+    )
+    validate_comfy_api_workflow(g_edit)
+
+    g_anisora = build_anisora_v32_or_wan22_i2v_graph(
+        start_image="shot1.png",
+        prompt_text="wind blows silver hair dramatically",
+        anime_style="jp_cel",
+        aspect_ratio="16:9",
+        use_anisora=True,
+        runtime_profile=prof_24g,
+    )
+    validate_comfy_api_workflow(g_anisora)
+    assert any(n["class_type"] == "WanImageToVideo" for n in g_anisora.values())
+    assert any(n["class_type"] == "VAEDecodeTiled" for n in g_anisora.values())
+
+    g_flf = build_anisora_v32_or_wan22_i2v_graph(
+        start_image="shot1_start.png",
+        end_image="shot1_end.png",
+        prompt_text="sword slash transition",
+        anime_style="cn_cinematic",
+        aspect_ratio="16:9",
+        use_anisora=False,
+        runtime_profile=prof_bf16,
+    )
+    validate_comfy_api_workflow(g_flf)
+    assert any(n["class_type"] == "WanFirstLastFrameToVideo" for n in g_flf.values())
+    assert any(n["class_type"] == "LoraLoaderModelOnly" for n in g_flf.values())
+
+    g_s2v = build_wan22_s2v_graph(
+        ref_image="shot2.png",
+        audio_file="dlg.wav",
+        prompt_text="heroine speaks passionately",
+        anime_style="jp_cel",
+        aspect_ratio="16:9",
+        runtime_profile=prof_24g,
+    )
+    validate_comfy_api_workflow(g_s2v)
+    assert any(n["class_type"] == "WanSoundImageToVideo" for n in g_s2v.values())
+
+    g_multi = build_infinitetalk_multi_graph(
+        ref_image="shot3.png",
+        audio_file_1="spk0.wav",
+        audio_file_2="spk1.wav",
+        mask_1_image="m1.png",
+        mask_2_image="m2.png",
+        prompt_text="two rivals argue in rain",
+        anime_style="jp_cel",
+        aspect_ratio="16:9",
+        runtime_profile=prof_24g,
+    )
+    validate_comfy_api_workflow(g_multi)
+    assert any(n["class_type"] == "MultiTalkModelLoader" for n in g_multi.values())
+    assert any(n["class_type"] == "WanVideoBlockSwap" for n in g_multi.values())
+
+    g_ltx = build_ltx23_ia2v_graph(
+        start_image="shot4.png",
+        prompt_text="rooftop battle charge",
+        anime_style="cn_cinematic",
+        aspect_ratio="16:9",
+        audio_file="dlg.wav",
+        runtime_profile=prof_bf16,
+    )
+    validate_comfy_api_workflow(g_ltx)
+    assert any(n["class_type"] == "LTXVConcatAVLatent" for n in g_ltx.values())
+
+    g_bgm = build_acestep_15_bgm_graph(
+        tags_prompt="epic orchestral anime battle theme",
+        duration_seconds=32.0,
+        bpm=136,
+    )
+    validate_comfy_api_workflow(g_bgm)
+    assert any(n["class_type"] == "TextEncodeAceStepAudio1.5" for n in g_bgm.values())
+
+    g_up = build_anime_upscale_2x_graph(video_path_input="/tmp/shot.mp4", fps=24)
+    validate_comfy_api_workflow(g_up)
+    assert any(n["class_type"] == "ImageUpscaleWithModel" for n in g_up.values())
+
+
+def test_procedural_anime_sfx_tags_and_engine_selection(tmp_path: Path):
+    assert resolve_colabone_sfx_engine("auto", 49152) == "hunyuan_foley"
+    assert resolve_colabone_sfx_engine("auto", 24576) == "mmaudio_v2"
+    assert resolve_colabone_sfx_engine("off", 98304) == "off"
+    assert normalize_anime_sfx_tags("whoosh, sparkle, invalid_tag, impact_heavy") == [
+        "whoosh",
+        "sparkle",
+        "impact_heavy",
+    ]
+    for tag in COLABONE_PROCEDURAL_ANIME_SFX_TAGS:
+        out_wav = tmp_path / f"{tag}.wav"
+        res = synthesize_colabone_anime_sfx_tag(tag, out_wav, sample_rate=48000)
+        assert res.is_file()
+        with wave.open(str(res), "rb") as wf:
+            assert wf.getnchannels() == 2
+            assert wf.getframerate() == 48000
+            assert wf.getnframes() >= 12000
+
+
+def test_25d_parallax_bilingual_ass_and_4track_ducking_mix(tmp_path: Path):
+    bg = tmp_path / "bg.png"
+    fg = tmp_path / "fg.png"
+    bg.write_bytes(b"fake")
+    fg.write_bytes(b"fake")
+    out_mp4 = tmp_path / "out.mp4"
+
+    cmd = build_colabone_25d_parallax_ffmpeg_cmd(
+        ffmpeg_bin="ffmpeg",
+        bg_image=bg,
+        fg_rgba_image=fg,
+        out_mp4=out_mp4,
+        duration_seconds=4.5,
+        aspect_ratio="9:16",
+        fps=24,
+        camera_motion="pan_right",
+    )
+    filt = cmd[cmd.index("-filter_complex") + 1]
+    assert "zoompan" in filt and "overlay=0:0" in filt
+    assert "1080x1920" in filt
+
+    ass_169 = build_colabone_bilingual_ass(
+        [
+            {
+                "start": 0.2,
+                "end": 2.8,
+                "speaker": "林渊",
+                "text_primary": "决不会让你们再前进一步！",
+                "text_secondary": "これ以上、一歩も通さない！",
+                "language": "zh",
+            }
+        ],
+        aspect_ratio="16:9",
+        subtitle_mode="bilingual_zh_ja",
+    )
+    assert "PlayResX: 1920" in ass_169
+    assert "AnimePrimary" in ass_169 and "AnimeSecondary" in ass_169
+    assert "决不会让你们再前进一步！" in ass_169
+    assert "これ以上、一歩も通さない！" in ass_169
+
+    ass_916 = build_colabone_bilingual_ass(
+        [{"start": 0.0, "end": 1.5, "speaker": "主角", "text_primary": "出发吧", "text_secondary": ""}],
+        aspect_ratio="9:16",
+        subtitle_mode="zh",
+    )
+    assert "PlayResX: 1080" in ass_916 and "PlayResY: 1920" in ass_916
+    assert ",260," in ass_916  # 9:16 safe bottom margin clears short-video UI chrome
+
+    dlg = tmp_path / "dlg.wav"
+    sfx = tmp_path / "sfx.wav"
+    bgm = tmp_path / "bgm.wav"
+    for p in (dlg, sfx, bgm):
+        p.write_bytes(b"RIFF")
+    mix_cmd = build_colabone_anime_mix_cmd(
+        ffmpeg_bin="ffmpeg",
+        dialogue_wav=dlg,
+        sfx_wav=sfx,
+        bgm_wav=bgm,
+        out_master_wav=tmp_path / "master.wav",
+        total_duration=12.0,
+    )
+    mix_fc = mix_cmd[mix_cmd.index("-filter_complex") + 1]
+    assert "sidechaincompress=" in mix_fc
+    assert "loudnorm=I=-14" in mix_fc
+
+
+def test_anime_cache_inspect_clear_and_episode_spec(tmp_path: Path):
+    models_dir = tmp_path / "comfyui-models"
+    (models_dir / "diffusion_models").mkdir(parents=True)
+    ltx_name = Path(COLABONE_ANIME_MODEL_FILES["ltx23_dit_fp8"]["path"]).name
+    ltx_file = models_dir / "diffusion_models" / ltx_name
+    ltx_file.write_bytes(b"0" * 4096)
+
+    runtime = SimpleNamespace(root=tmp_path, gpu_info=lambda: {"total_mib": 49152})
+    comfy = SimpleNamespace(runtime=runtime, models_dir=models_dir)
+    runner = ColabOneAnimeDramaRunner(comfy, MagicMock())
+
+    status = runner.inspect_model_cache()
+    ltx_group = next(g for g in status["groups"] if g["group"] == "ltx23")
+    assert ltx_group["cached_files"] == 1
+    assert ltx_group["cached_bytes"] == 4096
+
+    cleared = runner.clear_model_cache(["ltx23"])
+    assert cleared["removed_files"] == 1
+    assert cleared["freed_bytes"] == 4096
+    assert not ltx_file.exists()
+
+    # Deterministic stage hash stability check.
+    h1 = compute_colabone_anime_stage_hash({"a": 1, "b": "测试"})
+    h2 = compute_colabone_anime_stage_hash({"b": "测试", "a": 1})
+    assert h1 == h2
+
+    # Episode spec validation & dimension helpers.
+    ep = ColabOneAnimeEpisodeSpec.model_validate({
+        "project_id": "ep_test_01",
+        "title": "第一话·雨夜邂逅",
+        "shots": [{"shot_id": "shot_01", "visual_prompt": "anime street in neon rain"}],
+    })
+    assert ep.project_id == "ep_test_01"
+    assert anime_render_dimensions("16:9", for_keyframe=True) == (1536, 896)
+    assert anime_final_dimensions("9:16") == (1080, 1920)
+    pos, neg = build_anime_style_prompt("hero leaps", "jp_cel", "push_in", is_video=True)
+    assert "cel-shaded" in pos and "3D render" in neg
+
+
+def test_audit_regressions_comfy_loaders_masks_loras_and_ffmpeg_mix(tmp_path: Path):
+    # 1. ComfyUI v0.47.0 LTXAVTextEncoderLoader / LTXVAudioVAELoader strictly read from models/checkpoints/.
+    assert COLABONE_ANIME_MODEL_FILES["ltx23_text_proj"]["target_dir"] == "checkpoints"
+    assert COLABONE_ANIME_MODEL_FILES["ltx23_audio_vae"]["target_dir"] == "checkpoints"
+
+    # 2. All 5 InfiniteTalk-Multi base models must be registered in COLABONE_ANIME_MODEL_FILES.
+    for req_key in (
+        "wan21_i2v_14b_fp8",
+        "wav2vec2_cn_fp16",
+        "wan21_umt5_fp8",
+        "wan21_lightx2v_lora",
+        "wan21_vae_bf16",
+    ):
+        assert req_key in COLABONE_ANIME_MODEL_FILES
+
+    # 3. InfiniteTalk-Multi wires speaker masks (ImageBatch + ImageToMask -> ref_target_masks) and LightX2V LoRA.
+    g_multi = build_infinitetalk_multi_graph(
+        ref_image="shot.png",
+        audio_file_1="spk0.wav",
+        audio_file_2="spk1.wav",
+        mask_1_image="m1.png",
+        mask_2_image="m2.png",
+        prompt_text="two anime heroes converse",
+        anime_style="jp_cel",
+        aspect_ratio="16:9",
+    )
+    assert g_multi["17"]["class_type"] == "ImageBatch"
+    assert g_multi["18"]["class_type"] == "ImageToMask"
+    assert g_multi["10"]["inputs"]["ref_target_masks"] == ["18", 0]
+    assert g_multi["19"]["class_type"] == "WanVideoLoraSelect"
+    assert g_multi["8"]["inputs"]["lora"] == ["19", 0]
+
+    # 4. LTX-2.3 enforces 32-aligned width & height.
+    for ar in ("16:9", "9:16"):
+        g_ltx = build_ltx23_ia2v_graph(
+            start_image="shot.png",
+            prompt_text="action",
+            anime_style="jp_cel",
+            aspect_ratio=ar,
+        )
+        assert g_ltx["8"]["inputs"]["width"] % 32 == 0
+        assert g_ltx["8"]["inputs"]["height"] % 32 == 0
+
+    # 5. ACE-Step 1.5 passes all required ComfyUI v0.47.0 V3 Schema inputs.
+    g_bgm = build_acestep_15_bgm_graph(tags_prompt="anime battle", duration_seconds=20.0)
+    for node_id in ("2", "3"):
+        for req_in in ("cfg_scale", "temperature", "top_p", "top_k", "min_p"):
+            assert req_in in g_bgm[node_id]["inputs"]
+
+    # 6. VHS_LoadVideo does not pass deprecated force_size input.
+    g_up = build_anime_upscale_2x_graph(video_path_input="shot_raw.mp4", fps=24)
+    assert "force_size" not in g_up["1"]["inputs"]
+
+    # 7. FFmpeg 4-track mix must NOT leave dangling [dlg_sc] pad when BGM is absent.
+    dlg = tmp_path / "dlg.wav"
+    sfx = tmp_path / "sfx.wav"
+    dlg.write_bytes(b"RIFF")
+    sfx.write_bytes(b"RIFF")
+    no_bgm_cmd = build_colabone_anime_mix_cmd(
+        ffmpeg_bin="ffmpeg",
+        dialogue_wav=dlg,
+        sfx_wav=sfx,
+        bgm_wav=None,
+        out_master_wav=tmp_path / "master_nobgm.wav",
+        total_duration=6.0,
+    )
+    fc_nobgm = no_bgm_cmd[no_bgm_cmd.index("-filter_complex") + 1]
+    assert "[dlg_sc]" not in fc_nobgm
+    assert "asplit=" not in fc_nobgm
+    assert "[dlg_mix]" in fc_nobgm
+
+
+def test_audit_regressions_rmbg_rgba_cutout_sfx_workers_and_media_ref_isolation(tmp_path: Path):
+    from PIL import Image
+
+    # 1. Bria RMBG 3.0 matte -> true RGBA cutout conversion + degenerate matte rejection.
+    rgb_path = tmp_path / "orig.png"
+    matte_path = tmp_path / "matte.png"
+    out_rgba = tmp_path / "cutout.png"
+    Image.new("RGB", (64, 64), (220, 80, 90)).save(rgb_path, format="PNG")
+    matte = Image.new("L", (64, 64), 0)
+    for y in range(16, 48):
+        for x in range(16, 48):
+            matte.putpixel((x, y), 255)
+    matte.save(matte_path, format="PNG")
+
+    res_rgba = build_colabone_rgba_cutout_from_matte(rgb_path, matte_path, out_rgba)
+    assert res_rgba == out_rgba and out_rgba.is_file()
+    with Image.open(out_rgba) as im:
+        assert im.mode == "RGBA"
+        assert im.getpixel((0, 0))[3] == 0
+        assert im.getpixel((32, 32))[3] == 255
+
+    # Empty (all-black) and full (all-white) mattes must be rejected cleanly.
+    all_black = tmp_path / "black.png"
+    all_white = tmp_path / "white.png"
+    Image.new("L", (32, 32), 0).save(all_black, format="PNG")
+    Image.new("L", (32, 32), 255).save(all_white, format="PNG")
+    assert build_colabone_rgba_cutout_from_matte(rgb_path, all_black, tmp_path / "o1.png") is None
+    assert build_colabone_rgba_cutout_from_matte(rgb_path, all_white, tmp_path / "o2.png") is None
+
+    # 2. SFX worker security & upstream compatibility invariants.
+    assert COLABONE_MMAUDIO_HF_REPO == "hkchengrex/MMAudio"
+    mmaudio_patterns = COLABONE_ANIME_SFX_ENGINES["mmaudio_v2"]["allow_patterns"]
+    assert all(p.endswith(".pth") for p in mmaudio_patterns)
+    assert "hunyuanvideo-foley-{model_size}.yaml" in HUNYUAN_FOLEY_WORKER_BODY
+    assert "wav_t.ndim == 3" in HUNYUAN_FOLEY_WORKER_BODY
+    assert "mmaudio_large_44k_v2.pth" in MMAUDIO_V2_WORKER_BODY
+
+    sfx_src = (Path(__file__).resolve().parents[1] / "server" / "anime_sfx_engines.py").read_text(encoding="utf-8")
+    assert '"token": hf_token' not in sfx_src
+    assert "os.environ.get('HF_TOKEN')" in sfx_src
+    assert "os.sys.executable" not in sfx_src
+
+    # 3. _resolve_media_ref resolves input_id:<id> + touches store, and blocks arbitrary host paths.
+    inputs_dir = tmp_path / "comfyui-inputs"
+    inputs_dir.mkdir(parents=True)
+    uploaded = inputs_dir / "abc123.png"
+    uploaded.write_bytes(b"PNGDATA")
+    outside = tmp_path / "secret_outside.txt"
+    outside.write_text("SECRET", encoding="utf-8")
+
+    touched: list[str] = []
+    store = SimpleNamespace(
+        inputs_dir=inputs_dir,
+        input_file=lambda aid: ("abc123.png", uploaded) if aid == "abc123" else (_ for _ in ()).throw(KeyError(aid)),
+        touch_inputs=lambda ids: touched.extend(ids),
+    )
+    runtime = SimpleNamespace(root=tmp_path, gpu_info=lambda: {"total_mib": 49152})
+    comfy = SimpleNamespace(runtime=runtime, models_dir=tmp_path / "models", store=store)
+    runner = ColabOneAnimeDramaRunner(comfy, MagicMock())
+
+    dest_dir = tmp_path / "anime-projects" / "ep1"
+    dest_dir.mkdir(parents=True)
+    assert runner._resolve_media_ref("input_id:abc123", {}, dest_dir, "f.png") == uploaded
+    assert touched == ["abc123"]
+    assert runner._resolve_media_ref(str(outside), {}, dest_dir, "f.png") is None
+
+
+def test_pass2_audit_regressions_clip_vision_overrides_duplicate_ids_and_ja_tts_anchor(tmp_path: Path):
+    from pydantic import ValidationError
+    from server.tts_engines import (
+        COLABONE_TTS_VOICE_PRESETS,
+        COLABONE_VOICE_PRESET_ANCHOR_TEXT,
+        COLABONE_VOICE_PRESET_ANCHOR_TEXT_JA,
+        ColabOneRemoteTtsRunner,
+    )
+
+    # 1. InfiniteTalk-Multi includes CLIPVisionLoader + WanVideoClipVisionEncode + ImageResizeKJv2
+    #    and only attaches WanVideoBlockSwap when blocks_to_swap > 0.
+    assert COLABONE_ANIME_MODEL_FILES["wan21_clip_vision_h"]["target_dir"] == "clip_vision"
+    prof_96g = resolve_colabone_anime_runtime_profile(98304, 131072, "auto")
+    g_flagship = build_infinitetalk_multi_graph(
+        ref_image="shot.png",
+        audio_file_1="spk0.wav",
+        audio_file_2="spk1.wav",
+        mask_1_image="m1.png",
+        mask_2_image="m2.png",
+        prompt_text="dual anime dialogue",
+        anime_style="jp_cel",
+        aspect_ratio="16:9",
+        runtime_profile=prof_96g,
+    )
+    validate_comfy_api_workflow(g_flagship)
+    assert g_flagship["20"]["class_type"] == "ImageResizeKJv2"
+    assert g_flagship["21"]["class_type"] == "CLIPVisionLoader"
+    assert g_flagship["22"]["class_type"] == "WanVideoClipVisionEncode"
+    assert g_flagship["13"]["inputs"]["clip_embeds"] == ["22", 0]
+    assert g_flagship["11"]["inputs"]["quantization"] == "fp8_e4m3fn"
+    assert "7" not in g_flagship
+    assert "block_swap_args" not in g_flagship["8"]["inputs"]
+
+    # 2. Per-shot overrides normalize infinitetalk & wan22_i2v cleanly.
+    assert resolve_colabone_anime_shot_engine("talking_dual", "wan_hybrid", shot_override="infinitetalk", dialogue_count=2) == "infinitetalk_multi"
+    assert resolve_colabone_anime_shot_engine("talking_single", "wan_hybrid", shot_override="infinitetalk", dialogue_count=1) == "infinitetalk_single"
+    assert resolve_colabone_anime_shot_engine("action_i2v", "wan_hybrid", shot_override="wan22_i2v") == "wan22_flf2v"
+
+    # 3. EpisodeSpec rejects duplicate shot_id and duplicate scene_id.
+    with pytest.raises(ValidationError):
+        ColabOneAnimeEpisodeSpec.model_validate({
+            "project_id": "ep_dup",
+            "shots": [
+                {"shot_id": "shot_01", "visual_prompt": "a"},
+                {"shot_id": "shot_01", "visual_prompt": "b"},
+            ],
+        })
+    with pytest.raises(ValidationError):
+        ColabOneAnimeEpisodeSpec.model_validate({
+            "project_id": "ep_dup_sc",
+            "scenes": [
+                {"scene_id": "scene_1", "title": "A"},
+                {"scene_id": "scene_1", "title": "B"},
+            ],
+            "shots": [{"shot_id": "shot_01", "visual_prompt": "a"}],
+        })
+
+    # 4. Japanese anime voice presets use Japanese anchor text while Chinese presets stay unchanged.
+    tts_runner = ColabOneRemoteTtsRunner(tmp_path, {})
+    _, _, _, ja_meta = tts_runner._preset_anchor_fingerprint(COLABONE_TTS_VOICE_PRESETS["anime_ja_heroine"])
+    _, _, _, zh_meta = tts_runner._preset_anchor_fingerprint(COLABONE_TTS_VOICE_PRESETS["anime_zh_shonen"])
+    assert ja_meta["anchor_text"] == COLABONE_VOICE_PRESET_ANCHOR_TEXT_JA
+    assert zh_meta["anchor_text"] == COLABONE_VOICE_PRESET_ANCHOR_TEXT

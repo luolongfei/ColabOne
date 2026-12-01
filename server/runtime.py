@@ -1094,6 +1094,9 @@ class ColabOneRuntime:
                 "comfyui_share_guard",
                 "idle_release_modes",
                 "comfyui_workflow_queue",
+                "comfyui_anime_drama",
+                "comfyui_anime_gen",
+                "comfyui_anime_gen_task_id",
             ],
             "comfyui": comfy_status,
             "live_studio": live_status,
@@ -2839,6 +2842,7 @@ class ColabOneRuntime:
                             "comfyui_run",
                             "comfyui_tts_preview",
                             "comfyui_fashion_model_gen",
+                            "comfyui_anime_gen",
                             "live_build_pack",
                         )
                     ]
@@ -4211,6 +4215,100 @@ class ColabOneRuntime:
                     final_error=final_error,
                 )
 
+    def run_anime_gpu_action(
+        self, action: str, payload: dict, *, cancel_event: threading.Event | None = None,
+    ) -> dict:
+        """Reserve the shared GPU and run an interactive 2D anime cast/keyframe/edit GPU action."""
+        action_key = str(action or "").strip().lower()
+        labels = {
+            "cast_generate": "2D 动漫定妆照生成",
+            "keyframe_generate": "2D 分镜关键帧生成",
+            "keyframe_edit": "2D 分镜局部精修",
+        }
+        if action_key not in labels:
+            raise ValueError(f"不支持的动漫远端动作：{action_key}")
+        task_id = payload.get("task_id")
+        if task_id is not None and (
+            not isinstance(task_id, str) or not _WORKFLOW_TASK_ID_RE.fullmatch(task_id)
+        ):
+            raise ValueError("动漫生成任务编号格式不合法")
+        self._refresh_comfy_queue_if_needed()
+        with self.lock:
+            if task_id is not None and task_id in self.tasks:
+                raise ColabOneConflictError("动漫生成任务编号已存在")
+            if self.quiescing or self.stopping.is_set() or self._comfy_stopping:
+                raise ColabOneConflictError("实例或 ComfyUI 引擎正在停止")
+            if self.busy():
+                raise ColabOneConflictError("请等待当前任务完成，或先停止它")
+        self._stop_live_for_exclusive_gpu("comfyui_anime_gen")
+        with self._comfy_lifecycle_lock:
+            self._refresh_comfy_queue_if_needed()
+            with self.lock:
+                if task_id is not None and task_id in self.tasks:
+                    raise ColabOneConflictError("动漫生成任务编号已存在")
+                if self.quiescing or self.stopping.is_set() or self._comfy_stopping:
+                    raise ColabOneConflictError("实例或 ComfyUI 引擎正在停止")
+                if self.busy():
+                    raise ColabOneConflictError("请等待当前任务完成，或先停止它")
+                task = ColabOneTask(
+                    "comfyui_anime_gen",
+                    action_key,
+                    workflow_name=labels[action_key],
+                    guest_share=task_id is not None,
+                )
+                if task_id is not None:
+                    task.id = task_id
+                if cancel_event is not None:
+                    task.cancel = cancel_event
+                task.check()
+                self._evict_finished_tasks_locked()
+                self.tasks[task.id] = task
+                self.last_active = time.time()
+
+        final_state, final_error = "failed", ""
+        try:
+            self.comfy.tts.cancel_prefetch_and_release_warm_worker("comfyui_anime_gen")
+            if action_key == "cast_generate":
+                result = self.comfy.anime_drama.generate_cast_views(task, payload)
+            elif action_key == "keyframe_generate":
+                result = self.comfy.anime_drama.generate_shot_keyframe(task, payload)
+            else:
+                result = self.comfy.anime_drama.edit_shot_keyframe(task, payload)
+            task.check()
+            final_state = "completed"
+            return {**result, "task_id": task.id}
+        except ColabOneCancelledError:
+            final_state = "cancelled"
+            raise
+        except Exception as exc:
+            final_error = _scrub_secret_text(str(exc) or type(exc).__name__, payload.get("hf_token", ""))[:500]
+            if isinstance(exc, ValueError):
+                raise ValueError(final_error) from None
+            raise RuntimeError(final_error) from None
+        finally:
+            with self.lock:
+                self._finalize_task_locked(
+                    task,
+                    final_state=final_state,
+                    final_progress=1.0 if final_state == "completed" else None,
+                    final_error=final_error,
+                )
+
+    def get_anime_cache_status(self) -> dict:
+        self.touch()
+        return self.comfy.anime_drama.inspect_model_cache()
+
+    def clear_anime_cache(self, payload: dict | None = None) -> dict:
+        self.touch()
+        with self.lock:
+            if self.busy():
+                raise ColabOneConflictError("任务运行期间无法清理远端模型缓存，请等待当前任务完成")
+        body = payload if isinstance(payload, dict) else {}
+        groups = body.get("groups") or body.get("engine_groups") or []
+        if not isinstance(groups, list):
+            raise ValueError("groups 必须为引擎组名称列表")
+        return self.comfy.anime_drama.clear_model_cache([str(g) for g in groups])
+
     def run_comfyui_workflow(self, request_data: dict | WorkflowRunRequest):
         raw_token_secret = (
             request_data.get("hf_token", "")
@@ -4643,6 +4741,7 @@ class ColabOneRuntime:
                         "comfyui_run",
                         "comfyui_tts_preview",
                         "comfyui_fashion_model_gen",
+                        "comfyui_anime_gen",
                         "live_build_pack",
                     )
                 ]
@@ -4831,6 +4930,7 @@ class ColabOneRuntime:
                             "comfyui_run",
                             "comfyui_tts_preview",
                             "comfyui_fashion_model_gen",
+                            "comfyui_anime_gen",
                             "live_build_pack",
                         )
                         for t in self.tasks.values()

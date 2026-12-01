@@ -164,9 +164,14 @@ export interface ColabOneVoicePreviewMeta {
   voiceLabel?: string;
 }
 export interface ColabOneComfyPipelineSpec {
-  kind: "comfy_standard" | "digital_human" | "fashion_tryon";
+  kind: "comfy_standard" | "digital_human" | "fashion_tryon" | "anime_drama";
   video_backend?:
-    "infinitetalk" | "longcat_avatar" | "longcat_avatar_native" | "custom";
+    | "infinitetalk"
+    | "longcat_avatar"
+    | "longcat_avatar_native"
+    | "anime_wan_hybrid"
+    | "anime_ltx23"
+    | "custom";
   default_tts_engine?: string;
   supported_tts_engines?: string[];
   max_segment_seconds?: number;
@@ -181,7 +186,8 @@ export interface ColabOneComfyPipelineSpec {
     | "auto"
     | "seedvr2_7b"
     | "seedvr2_7b_sharp"
-    | "flashvsr_plus";
+    | "flashvsr_plus"
+    | "anime_2x_sharp";
   audio_node_key?: string;
   image_node_key?: string;
   prompt_node_key?: string;
@@ -297,6 +303,129 @@ export interface ColabOneWorkflowPreset {
   config: ColabOneOutputRunConfig;
   created_at: number;
   updated_at: number;
+}
+
+export type ColabOneAnimeCastCategory = "character" | "scene" | "prop";
+
+export interface ColabOneAnimeCastImageItem {
+  id: string;
+  role: string;
+  filename: string;
+  mime: string;
+  size?: number;
+  sha256?: string;
+  data_url?: string;
+}
+
+export interface ColabOneAnimeCastRecord {
+  id: string;
+  name: string;
+  category: ColabOneAnimeCastCategory;
+  style?: string;
+  appearance_prompt_zh?: string;
+  appearance_prompt_en?: string;
+  tts_engine?: string;
+  voice_preset?: string;
+  voice_language?: "zh" | "ja" | string;
+  voice_prompt?: string;
+  voice_ref_text?: string;
+  voice_ref_filename?: string;
+  voice_ref_mime?: string;
+  has_voice_ref?: boolean;
+  images: ColabOneAnimeCastImageItem[];
+  thumbnail_data_url?: string;
+  created_at?: number;
+  updated_at?: number;
+}
+
+export interface ColabOneAnimeDialogueLine {
+  speaker_id: string;
+  speaker_name: string;
+  text_primary: string;
+  text_secondary: string;
+  language: "zh" | "ja" | string;
+  tts_engine: string;
+  voice_preset: string;
+  voice_prompt: string;
+  emotion_prompt: string;
+  voice_ref_audio?: string;
+  voice_ref_text?: string;
+  emotion_ref_audio?: string;
+}
+
+export type ColabOneAnimeShotType =
+  | "talking_single"
+  | "talking_dual"
+  | "action_i2v"
+  | "action_flf2v"
+  | "establishing"
+  | "parallax_25d";
+
+export interface ColabOneAnimeShotSpec {
+  shot_id: string;
+  scene_id: string;
+  title: string;
+  shot_type: ColabOneAnimeShotType;
+  video_engine_override: string;
+  cast_ids: string[];
+  cast_images?: string[];
+  scene_cast_id?: string;
+  scene_image?: string;
+  start_keyframe?: string;
+  end_keyframe?: string;
+  visual_prompt: string;
+  camera_motion: string;
+  duration_seconds: number;
+  dialogues: ColabOneAnimeDialogueLine[];
+  sfx_prompt: string;
+  anime_sfx_tags: string[];
+  custom_sfx_audio?: string;
+  custom_sfx_filename?: string;
+  seed: number;
+}
+
+export interface ColabOneAnimeSceneSpec {
+  scene_id: string;
+  title: string;
+  location_cast_id?: string;
+  location_image?: string;
+  bgm_mode: "ace_step_1_5" | "custom_audio" | "none" | string;
+  bgm_prompt: string;
+  bgm_bpm: number;
+  bgm_audio?: string;
+  bgm_filename?: string;
+  bgm_seed: number;
+}
+
+export interface ColabOneAnimeProjectRecord {
+  id: string;
+  title: string;
+  story_outline?: string;
+  anime_style: "jp_cel" | "cn_cinematic" | string;
+  aspect_ratio: "16:9" | "9:16" | string;
+  target_fps: number;
+  keyframe_engine: "qwen21" | "minimax_h3" | string;
+  video_engine: string;
+  precision_mode: "auto" | "bf16_hybrid" | "fp8_fast" | string;
+  sfx_engine: "auto" | "hunyuan_foley" | "mmaudio_v2" | "off" | string;
+  upscale_mode: "anime_2x_sharp" | "flashvsr_plus" | "none" | string;
+  deflicker_enabled: boolean;
+  subtitle_mode: "bilingual_zh_ja" | "zh" | "ja" | "none" | string;
+  subtitle_burn_in: boolean;
+  export_stems_pack: boolean;
+  scenes: ColabOneAnimeSceneSpec[];
+  shots: ColabOneAnimeShotSpec[];
+  shot_count?: number;
+  created_at?: number;
+  updated_at?: number;
+}
+
+export interface ColabOneAnimeCacheGroup {
+  group: string;
+  files: number;
+  cached_files: number;
+  cached_bytes: number;
+  expected_bytes: number;
 }
 
 export interface WorkflowOutput {

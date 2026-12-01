@@ -339,7 +339,7 @@ class ComfyTtsEngineSpec(BaseModel):
     pip_packages: list[str] = Field(default_factory=list, max_length=64)
     source_repo: str = Field(default="", max_length=300)
     source_commit: str = Field(default="", pattern=r"^(?:[a-fA-F0-9]{40})?$")
-    voice_presets: list[ComfyTtsVoicePreset] = Field(default_factory=list, max_length=24)
+    voice_presets: list[ComfyTtsVoicePreset] = Field(default_factory=list, max_length=48)
 
     @field_validator("name")
     @classmethod
@@ -408,9 +408,16 @@ class ComfyTtsEngineSpec(BaseModel):
 
 class ComfyPipelineSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    kind: Literal["comfy_standard", "digital_human", "fashion_tryon"] = "comfy_standard"
+    kind: Literal["comfy_standard", "digital_human", "fashion_tryon", "anime_drama"] = (
+        "comfy_standard"
+    )
     video_backend: Literal[
-        "infinitetalk", "longcat_avatar", "longcat_avatar_native", "custom"
+        "infinitetalk",
+        "longcat_avatar",
+        "longcat_avatar_native",
+        "anime_wan_hybrid",
+        "anime_ltx23",
+        "custom",
     ] = "custom"
     default_tts_engine: str = Field(
         default="voxcpm2", max_length=80, pattern=r"^(?:[a-zA-Z0-9_-]{1,80})?$"
@@ -424,6 +431,7 @@ class ComfyPipelineSpec(BaseModel):
     upscale_mode: Literal[
         "none",
         "ai_2x",
+        "anime_2x_sharp",
         "lanczos",
         "auto",
         "seedvr2_7b",
@@ -1296,6 +1304,105 @@ class ComfyCatalog(BaseModel):
                         raise ValueError(
                             f"模板 {tmpl.id!r} 引用了未在 tts_engines 中声明的 TTS 引擎: {engine_id!r}"
                         )
+        return self
+
+
+class ColabOneAnimeDialogueLine(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    speaker_id: str = Field(default="", max_length=80)
+    speaker_name: str = Field(default="", max_length=120)
+    text_primary: str = Field(default="", max_length=1200)
+    text_secondary: str = Field(default="", max_length=1200)
+    language: Literal["zh", "ja", "en"] = "zh"
+    tts_engine: str = Field(default="", max_length=80)
+    voice_preset: str = Field(default="", max_length=64)
+    voice_prompt: str = Field(default="", max_length=600)
+    voice_ref_audio: str = Field(default="", max_length=256)
+    voice_ref_text: str = Field(default="", max_length=600)
+    emotion_prompt: str = Field(default="", max_length=240)
+    emotion_ref_audio: str = Field(default="", max_length=256)
+    speaker_box: list[float] | None = Field(default=None, min_length=4, max_length=4)
+
+
+class ColabOneAnimeShotSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    shot_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    scene_id: str = Field(default="scene_1", pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    title: str = Field(default="", max_length=160)
+    shot_type: Literal[
+        "talking_single",
+        "talking_dual",
+        "action_i2v",
+        "action_flf2v",
+        "parallax_25d",
+        "establishing",
+    ] = "action_i2v"
+    video_engine_override: Literal[
+        "", "auto", "anisora_v32", "wan22_i2v", "wan22_s2v", "infinitetalk", "ltx23", "parallax_25d"
+    ] = ""
+    cast_ids: list[str] = Field(default_factory=list, max_length=8)
+    cast_images: list[str] = Field(default_factory=list, max_length=12)
+    scene_image: str = Field(default="", max_length=256)
+    start_keyframe: str = Field(default="", max_length=256)
+    end_keyframe: str = Field(default="", max_length=256)
+    visual_prompt: str = Field(default="", max_length=4000)
+    end_frame_prompt: str = Field(default="", max_length=2000)
+    negative_prompt: str = Field(default="", max_length=2000)
+    camera_motion: str = Field(default="auto", max_length=120)
+    duration_seconds: float = Field(default=4.0, ge=1.5, le=20.0)
+    dialogues: list[ColabOneAnimeDialogueLine] = Field(default_factory=list, max_length=4)
+    sfx_prompt: str = Field(default="", max_length=600)
+    anime_sfx_tags: list[str] = Field(default_factory=list, max_length=8)
+    custom_sfx_audio: str = Field(default="", max_length=256)
+    transition_out: Literal["cut", "crossfade", "flash_white", "fade_black"] = "cut"
+    seed: int = Field(default=42, ge=0, le=2147483647)
+
+
+class ColabOneAnimeSceneSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    scene_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    title: str = Field(default="", max_length=160)
+    location_image: str = Field(default="", max_length=256)
+    bgm_mode: Literal["ace_step_1_5", "custom_audio", "none"] = "ace_step_1_5"
+    bgm_prompt: str = Field(default="", max_length=800)
+    bgm_bpm: int = Field(default=100, ge=40, le=220)
+    bgm_audio: str = Field(default="", max_length=256)
+    bgm_seed: int = Field(default=1024, ge=0, le=2147483647)
+
+
+class ColabOneAnimeEpisodeSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    project_id: str = Field(default="quick_episode", pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    title: str = Field(default="", max_length=160)
+    anime_style: Literal["jp_cel", "cn_cinematic"] = "jp_cel"
+    aspect_ratio: Literal["16:9", "9:16"] = "16:9"
+    target_fps: int = Field(default=24, ge=12, le=30)
+    keyframe_engine: Literal["qwen21", "minimax_h3"] = "qwen21"
+    video_engine: Literal[
+        "wan_hybrid", "anisora_v32", "wan22_s2v", "infinitetalk", "ltx23", "parallax_25d"
+    ] = "wan_hybrid"
+    precision_mode: Literal["auto", "bf16_hybrid", "fp8_fast"] = "auto"
+    sfx_engine: Literal["auto", "hunyuan_foley", "mmaudio_v2", "off"] = "auto"
+    upscale_mode: Literal["anime_2x_sharp", "flashvsr_plus", "none"] = "anime_2x_sharp"
+    deflicker_enabled: bool = True
+    subtitle_mode: Literal["bilingual_zh_ja", "zh", "ja", "none"] = "bilingual_zh_ja"
+    subtitle_burn_in: bool = True
+    export_stems_pack: bool = True
+    scenes: list[ColabOneAnimeSceneSpec] = Field(default_factory=list, max_length=32)
+    shots: list[ColabOneAnimeShotSpec] = Field(min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def _validate_unique_ids(self) -> ColabOneAnimeEpisodeSpec:
+        seen_shots: set[str] = set()
+        for sh in self.shots:
+            if sh.shot_id in seen_shots:
+                raise ValueError(f"分镜编号重复：{sh.shot_id!r}")
+            seen_shots.add(sh.shot_id)
+        seen_scenes: set[str] = set()
+        for sc in self.scenes:
+            if sc.scene_id in seen_scenes:
+                raise ValueError(f"场次编号重复：{sc.scene_id!r}")
+            seen_scenes.add(sc.scene_id)
         return self
 
 

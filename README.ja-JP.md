@@ -7,7 +7,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="ライセンス: GPL-3.0" /></a>
     <img src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20%7C%20Windows%20x64-475569?style=flat-square" alt="対応プラットフォーム: macOS Apple Silicon | Windows x64" />
     <img src="https://img.shields.io/badge/OpenAI%20API-Responses%20%26%20Chat-0f766e?style=flat-square" alt="OpenAI Responses & Chat API" />
-    <img src="https://img.shields.io/badge/ComfyUI-v0.46.0-7c3aed?style=flat-square" alt="ComfyUI v0.46.0" />
+    <img src="https://img.shields.io/badge/ComfyUI-v0.47.0-7c3aed?style=flat-square" alt="ComfyUI v0.47.0" />
   </p>
 
   <p>
@@ -31,7 +31,7 @@ ColabOne は、**macOS (Apple Silicon)** および **Windows (x64)** 向けの�
 - **マルチ GPU 管理とリアルタイム監視（`リモートデバイス`）** — 複数の Colab GPU（`T4`、`L4`、`A100`、`H100`、`G4` RTX PRO 6000）を起動・切り替え・選択解放でき、同じ Google アカウント上で外部起動されたインスタンスの状態も確認できます。課金ステータス、`CU/時` の消費レート、残り CU 残高、連続稼働目安、リージョン国旗アイコンに加え、GPU VRAM／負荷・システムメモリ (RAM)・ディスク I/O・CPU の 60 秒リアルタイムグラフを監視できます。
 - **スマートアイドル自動解放** — 設定可能なアイドルカウントダウン（デフォルト **30 分**、`15 分`〜`2 時間` から選択可能）で不要なコンピュート残高の消費を防ぎます。保護機能はリモート VM 側で実行されるため ColabOne を終了しても継続して動作し、ダウンロード・VRAM への読み込み・API 推論・ComfyUI の実行中は自動で一時停止します。
 - **OpenAI 互換 LLM ゲートウェイ（`外部 API`）** — 内蔵の **モデル選択** パネルから Hugging Face の GGUF モデルを直接検索・読み込みできます。リアルタイムの VRAM・ディスク適合判定、VRAM + RAM 自動ハイブリッド読み込み（`--fit on`）、16／32 スレッド並列の SHA-256 検証付きダウンロード、`8K`〜`128K` のコンテキストプリセットに対応。ご自身の Cloudflare Named Tunnel 経由で `/v1/models`、`/v1/chat/completions`、`/v1/responses`、`/v1/responses/compact` を公開できます。
-- **ComfyUI ワークフロー工房とネイティブキャンバス（`ComfyUI`）** — リモートの **ComfyUI `v0.46.0`** を 2 つのモードで利用できます。**ワークフロー工房** では任意の ComfyUI API JSON から操作しやすいパラメータフォームを自動生成し、SHA-256 検証済みのプレビューやローカル保存が可能。**ネイティブキャンバス** ではトークン認証付きトンネル経由で、専用ウィンドウまたはブラウザ上にフル機能のノードエディタを開けます。
+- **ComfyUI ワークフロー工房とネイティブキャンバス（`ComfyUI`）** — リモートの **ComfyUI `v0.47.0`** を 2 つのモードで利用できます。**ワークフロー工房** では任意の ComfyUI API JSON から操作しやすいパラメータフォームを自動生成し、SHA-256 検証済みのプレビューやローカル保存が可能。**ネイティブキャンバス** ではトークン認証付きトンネル経由で、専用ウィンドウまたはブラウザ上にフル機能のノードエディタを開けます。
 - **Google ドライブへの自動永続化** — アプリ専用スコープの `drive.file` 権限を使い、モデル一覧・ComfyUI ワークフロー・生成物を `My Drive / ColabOne_Drive` へ自動保存します。標準では Colab ネイティブ DriveFS によりすぐ利用でき（新規 VM ごとに 1 クリックで許可）、無料の Google Cloud 利用規約に一度同意すれば、確認不要の永久ヘッドレス `rclone` 自動マウントへアップグレードできます。
 - **日常利用に配慮した設計** — ピュア Go 単一バイナリ構成（MyGo `v0.10.0` + インプロセス Go コントローラ。ローカル Python ランタイムや同階層の `runtime/`・`site-packages/` フォルダは一切不要で、ローカルへの Python・Go・Node 導入も不要）、6 言語 UI、ライト／ダーク／システムに従うのテーマ切替、ローカル `0600` AES-256-GCM 暗号化ボールト（`vault.enc`、OS キーチェーンの確認ダイアログなし）、任意設定の GPU 割り当て専用プロキシ、ワンクリックのリモートサービスホットアップデート、機密情報をマスク済みのリアルタイム実行ログパネル（`Ctrl+J`）を備えています。
 
@@ -97,7 +97,7 @@ for event in stream:
 
 ## 🎨 ComfyUI ワークスペース
 
-ColabOne は **ComfyUI `v0.46.0`** をリモートの Colab GPU 上（`127.0.0.1:8188`）のみにデプロイし、2 層構成のワークスペースを提供します。
+ColabOne は **ComfyUI `v0.47.0`** をリモートの Colab GPU 上（`127.0.0.1:8188`）のみにデプロイし、2 層構成のワークスペースを提供します。
 
 - **ワークフロー工房**
   - ComfyUI の **Save (API Format)** JSON ワークフローを取り込み（GPU 起動前のオフライン状態でも可能）、型付きのパラメータ入力フォームを自動生成します。
@@ -211,10 +211,10 @@ ColabOne の開発と改善に協力してくださった皆様に感謝いた�
 - **[Colab-yoga](https://github.com/incredible404-rgb/Colab-yoga)** *(Apache-2.0)* — Google Colab の GPU 割り当て、ランタイム起動確認、ハートビートによるライフサイクル管理の設計で参考にさせていただきました。
 - **[EasyColab](https://github.com/wy51ai/easycolab)** *(Apache-2.0)* — デスクトップアプリと Colab 間の制御構成およびヘッドレス `rclone` による Google ドライブマウント手法の設計で参考にさせていただきました。
 - **[colab-gpu-llm-service](https://github.com/incredible404-rgb/colab-gpu-llm-service)** *(MIT)* — モデルマニフェスト、バージョン固定済み `llama.cpp` CUDA デプロイ、並列レンジダウンロード戦略の設計で参考にさせていただきました。
-- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** *(MIT)*・**[ComfyUI](https://github.com/Comfy-Org/ComfyUI)** (`v0.46.0`, GPL-3.0) — リモートの GGUF LLM 推論エンジンおよびノードベース画像・動画・マルチモーダルワークフローエンジンとして統合しています。
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** *(MIT)*・**[ComfyUI](https://github.com/Comfy-Org/ComfyUI)** (`v0.47.0`, GPL-3.0) — リモートの GGUF LLM 推論エンジンおよびノードベース画像・動画・マルチモーダルワークフローエンジンとして統合しています。
 - **デスクトップ・UI スタック** — **[MyGo](https://github.com/egoist/mygo)** (`v0.10.0`, MIT)、**[coder/websocket](https://github.com/coder/websocket)** *(ISC)*、**[Vue 3](https://github.com/vuejs/core)**、**[Vite](https://github.com/vitejs/vite)**、**[Ant Design Vue](https://github.com/vueComponent/ant-design-vue)**、**[Phosphor Icons](https://github.com/phosphor-icons/vue)**、**[Shiki](https://github.com/shikijs/shiki)**、**[flag-icons](https://github.com/lipis/flag-icons)** *(MIT)*、および **[Sarasa Gothic](https://github.com/be5invis/Sarasa-Gothic)** *(SIL OFL 1.1)*。
 - **リモートサービス・トンネル・ドライブ基盤** — **[FastAPI](https://github.com/fastapi/fastapi)** *(MIT)*、**[Google Colab CLI](https://github.com/googlecolab/google-colab-cli)** *(Apache-2.0)*、**[cloudflared](https://github.com/cloudflare/cloudflared)** *(Apache-2.0)*、および **[rclone](https://github.com/rclone/rclone)** *(MIT)*。
 
 ## 📜 ライセンス
 
-ColabOne は、リモート統合している [ComfyUI](https://github.com/Comfy-Org/ComfyUI)（`v0.46.0`、GPL-3.0）に合わせ、**GNU General Public License v3.0**（[LICENSE](LICENSE)）の下でライセンスされています。すべてのアップストリームライセンスおよび著作権表記は [NOTICE](NOTICE) と [third_party/SOURCES.md](third_party/SOURCES.md) に保持されています。リモート実行環境へオンデマンド取得されるデジタルヒューマン向けフラッグシップ TTS モデルの重みは、非商用・研究目的専用ライセンスを含む各アップストリームライセンス（`Fish Audio Drama 3`、`Breeze TTS 2`、`IndexTTS-2.5`、`Fish Speech S2-Pro`）に従うものとし、統合されたデジタルヒューマン向けフラッグシップ TTS パイプラインは個人の学習・実験・非商用研究目的に限定されます。
+ColabOne は、リモート統合している [ComfyUI](https://github.com/Comfy-Org/ComfyUI)（`v0.47.0`、GPL-3.0）に合わせ、**GNU General Public License v3.0**（[LICENSE](LICENSE)）の下でライセンスされています。すべてのアップストリームライセンスおよび著作権表記は [NOTICE](NOTICE) と [third_party/SOURCES.md](third_party/SOURCES.md) に保持されています。リモート実行環境へオンデマンド取得されるデジタルヒューマン向けフラッグシップ TTS モデルの重みは、非商用・研究目的専用ライセンスを含む各アップストリームライセンス（`Fish Audio Drama 3`、`Breeze TTS 2`、`IndexTTS-2.5`、`Fish Speech S2-Pro`）に従うものとし、統合されたデジタルヒューマン向けフラッグシップ TTS パイプラインは個人の学習・実験・非商用研究目的に限定されます。

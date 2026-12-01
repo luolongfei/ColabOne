@@ -438,7 +438,7 @@ def test_schema_negative_validation_for_new_models():
         {"voice_presets": [{"id": "../bad", "name": "Bad"}]},
         {
             "voice_presets": [
-                {"id": f"voice_{idx}", "name": f"Voice {idx}"} for idx in range(25)
+                {"id": f"voice_{idx}", "name": f"Voice {idx}"} for idx in range(49)
             ]
         },
         {"unexpected": 1},
@@ -1993,10 +1993,14 @@ def test_longcat_avatar_15_catalog_and_pipeline_frame_cap(
     ):
         eng = tts_by_id[eid]
         universal = [p for p in eng.voice_presets if not p.speaker_id]
-        assert [p.id for p in universal] == expected_voice_ids
-        assert [p.gender for p in universal[:5]] == ["female"] * 5
-        assert [p.gender for p in universal[5:]] == ["male"] * 5
-        assert [p.seed for p in universal] == list(range(202601, 202611))
+        base_universal = [p for p in universal if not p.id.startswith("anime_")]
+        anime_universal = [p for p in universal if p.id.startswith("anime_")]
+        assert [p.id for p in base_universal] == expected_voice_ids
+        assert [p.gender for p in base_universal[:5]] == ["female"] * 5
+        assert [p.gender for p in base_universal[5:]] == ["male"] * 5
+        assert [p.seed for p in base_universal] == list(range(202601, 202611))
+        assert len(anime_universal) == 12
+        assert [p.seed for p in anime_universal] == list(range(202621, 202633))
         assert all(p.name.strip() != "" for p in eng.voice_presets)
         assert all(p.preview_text.strip() != "" for p in eng.voice_presets)
     qwen_official = [p for p in tts_by_id["qwen3_tts"].voice_presets if p.speaker_id]

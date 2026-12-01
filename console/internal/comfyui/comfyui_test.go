@@ -598,7 +598,7 @@ func TestComfyCatalogFileAndValidation(t *testing.T) {
 						t.Fatalf("catalog template %q pipeline should be object or null, got %#v", tpl.ID, rawPipe)
 					}
 					kind, _ := pipeObj["kind"].(string)
-					if kind != "comfy_standard" && kind != "digital_human" && kind != "fashion_tryon" {
+					if kind != "comfy_standard" && kind != "digital_human" && kind != "fashion_tryon" && kind != "anime_drama" {
 						t.Fatalf("catalog template %q has invalid pipeline.kind=%q", tpl.ID, kind)
 					}
 				}
@@ -3407,30 +3407,30 @@ func TestComfyTtsVoicePresetValidation(t *testing.T) {
 		t.Fatalf("engine round-trip mismatch:\ngot:  %+v\nwant: %+v", engRoundTrip, engWithFive)
 	}
 
-	// Exact 24 voice presets accepted; 25 rejected.
-	presets24 := make([]map[string]any, 24)
-	for i := range presets24 {
-		presets24[i] = map[string]any{
+	// Exact 48 voice presets accepted; 49 rejected.
+	presets48 := make([]map[string]any, 0, 48)
+	for i := 0; i < 48; i++ {
+		presets48 = append(presets48, map[string]any{
 			"id":   fmt.Sprintf("voice_%02d", i),
 			"name": fmt.Sprintf("Voice %02d", i),
 			"seed": 100 + i,
-		}
+		})
 	}
-	var eng24 ColabOneComfyTtsEngineSpec
-	if err := unmarshalAndValidateSchema(mustMarshalJSON(t, makeEngineWithPresets(presets24)), &eng24); err != nil {
-		t.Fatalf("engine with 24 voice presets should pass: %v", err)
+	var eng48 ColabOneComfyTtsEngineSpec
+	if err := unmarshalAndValidateSchema(mustMarshalJSON(t, makeEngineWithPresets(presets48)), &eng48); err != nil {
+		t.Fatalf("engine with 48 voice presets should pass: %v", err)
 	}
-	if len(eng24.VoicePresets) != 24 || eng24.VoicePresets[0].Gender != "female" {
-		t.Fatalf("unexpected 24-preset result: len=%d first=%+v", len(eng24.VoicePresets), eng24.VoicePresets[0])
+	if len(eng48.VoicePresets) != 48 || eng48.VoicePresets[0].Gender != "female" {
+		t.Fatalf("unexpected 48-preset result: len=%d first=%+v", len(eng48.VoicePresets), eng48.VoicePresets[0])
 	}
 
-	presets25 := append(append([]map[string]any{}, presets24...), map[string]any{
-		"id":   "voice_24",
-		"name": "Voice 24",
+	presets49 := append(append([]map[string]any{}, presets48...), map[string]any{
+		"id":   "voice_48",
+		"name": "Voice 48",
 	})
-	var eng25 ColabOneComfyTtsEngineSpec
-	if err := unmarshalAndValidateSchema(mustMarshalJSON(t, makeEngineWithPresets(presets25)), &eng25); err == nil || !strings.Contains(err.Error(), "24") {
-		t.Fatalf("engine with 25 voice presets should fail with 24-limit error, got %v", err)
+	var eng49 ColabOneComfyTtsEngineSpec
+	if err := unmarshalAndValidateSchema(mustMarshalJSON(t, makeEngineWithPresets(presets49)), &eng49); err == nil || !strings.Contains(err.Error(), "48") {
+		t.Fatalf("engine with 49 voice presets should fail with 48-limit error, got %v", err)
 	}
 
 	// Direct Go struct Validate() normalizes nil VoicePresets to non-nil empty slice.

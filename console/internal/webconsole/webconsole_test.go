@@ -2388,6 +2388,11 @@ func TestCommandBodyLimitsAndMediaUploadExemption(t *testing.T) {
 		"fashion.models.save",
 		"fashion.model.generate_views",
 		"fashion.tryon.run_api",
+		"anime.cast.save",
+		"anime.cast.generate_views",
+		"anime.projects.save",
+		"anime.keyframe.generate",
+		"anime.keyframe.edit",
 	} {
 		mediaOK := fmt.Sprintf(`{"action":%q,"payload":{"data":%q}}`, action, strings.Repeat("b", 20<<10))
 		if w := postCmd(mediaOK, false); w.Code != http.StatusOK {
