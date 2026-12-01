@@ -16,6 +16,7 @@ import {
   PhImage,
   PhMagicWand,
   PhMicrophone,
+  PhMusicNotes,
   PhPlay,
   PhPlus,
   PhSparkle,
@@ -24,6 +25,9 @@ import {
   PhUploadSimple,
   PhUserFocus,
 } from "@phosphor-icons/vue";
+import ColabOneAudioLibraryModal, {
+  type ColabOnePickedAudioAsset,
+} from "./ColabOneAudioLibraryModal.vue";
 import {
   colabOneCommand,
   colabOneDeleteAnimeCast,
@@ -96,6 +100,29 @@ const viewUploadRole = ref("front");
 
 const imageFileInputRef = ref<HTMLInputElement | null>(null);
 const voiceFileInputRef = ref<HTMLInputElement | null>(null);
+const audioLibPickerOpen = ref(false);
+
+function handlePickedVoiceFromLibrary(picked: ColabOnePickedAudioAsset) {
+  if ((picked.item.size || 0) > 32 * 1024 * 1024) {
+    emit("notify", t("audioLib.animeCastTooLarge"), "warning");
+    return;
+  }
+  editVoiceRefDataUrl.value = picked.data_url;
+  editVoiceRefFilename.value = picked.filename || `${picked.item.name}.wav`;
+  editHasVoiceRef.value = true;
+  editClearVoiceRef.value = false;
+  if (picked.item.ref_text && picked.item.ref_text.trim()) {
+    editVoiceRefText.value = picked.item.ref_text.trim();
+  }
+  if (picked.item.language === "ja" || picked.item.language === "zh") {
+    editVoiceLanguage.value = picked.item.language;
+  }
+  emit(
+    "notify",
+    t("audioLib.pickedAppliedToast", { name: picked.item.name }),
+    "success",
+  );
+}
 
 const canUseGpu = computed(
   () => props.gpuReady && props.allowGpuUse !== false,
@@ -935,6 +962,15 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
                     {{ editHasVoiceRef ? "更换参考音" : "上传参考音 WAV/MP3" }}
                   </AButton>
                   <AButton
+                    size="small"
+                    type="primary"
+                    ghost
+                    @click="audioLibPickerOpen = true"
+                  >
+                    <template #icon><PhMusicNotes :size="13" /></template>
+                    {{ t("audioLib.pickFromLibraryBtn") }}
+                  </AButton>
+                  <AButton
                     v-if="editHasVoiceRef"
                     size="small"
                     type="text"
@@ -996,6 +1032,15 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
             </AButton>
           </div>
         </section>
+
+    <ColabOneAudioLibraryModal
+      v-model:open="audioLibPickerOpen"
+      mode="picker"
+      initial-category="voice_clone"
+      :share-mode="shareMode"
+      @select="handlePickedVoiceFromLibrary"
+      @notify="(msg, kind) => emit('notify', msg, kind)"
+    />
       </div>
     </div>
 

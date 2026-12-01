@@ -598,7 +598,7 @@ func TestComfyCatalogFileAndValidation(t *testing.T) {
 						t.Fatalf("catalog template %q pipeline should be object or null, got %#v", tpl.ID, rawPipe)
 					}
 					kind, _ := pipeObj["kind"].(string)
-					if kind != "comfy_standard" && kind != "digital_human" && kind != "fashion_tryon" && kind != "anime_drama" {
+					if kind != "comfy_standard" && kind != "digital_human" && kind != "fashion_tryon" && kind != "anime_drama" && kind != "audio_extract" {
 						t.Fatalf("catalog template %q has invalid pipeline.kind=%q", tpl.ID, kind)
 					}
 				}

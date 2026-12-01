@@ -1853,6 +1853,16 @@ describe("ColabOne ComfyUI catalog & digital human backend i18n", () => {
         expect(promptField, `${tpl.id} must have pipeline.quick_prompt`).toBeTruthy();
         continue;
       }
+      if (tpl.pipeline?.kind === "audio_extract") {
+        expect(tpl.id).toBe("audio-extract-studio");
+        expect(tpl.commercial_ok).toBe(false);
+        expect(tpl.license_notice).toContain("非商业用途");
+        const sceneField = tpl.fields.find(
+          (f) => f.key === "pipeline.scene_mode",
+        );
+        expect(sceneField, `${tpl.id} must have pipeline.scene_mode`).toBeTruthy();
+        continue;
+      }
       if (
         tpl.id === "digital-human-longcat" ||
         tpl.pipeline?.video_backend === "longcat_avatar_native"

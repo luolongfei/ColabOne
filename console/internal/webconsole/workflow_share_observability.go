@@ -1232,6 +1232,20 @@ func describeGuestShareCommand(action string, payload map[string]any) (category,
 		return "workflow", "anime_keyframe.generate", "生成 2D 漫剧分镜关键帧", "anime-drama-2d", "", true
 	case "anime.keyframe.edit":
 		return "workflow", "anime_keyframe.edit", "局部精修 2D 漫剧分镜关键帧", "anime-drama-2d", "", true
+	case "audio.library.save":
+		return "workflow", "audio_library.save", "保存音频至访客声音素材库", "", "", true
+	case "audio.library.update":
+		return "workflow", "audio_library.update", "更新访客声音素材元信息", "", "", true
+	case "audio.library.delete":
+		return "workflow", "audio_library.delete", "删除访客声音素材", "", "", true
+	case "audio.library.import_output":
+		return "workflow", "audio_library.import_output", "导入提取成果至访客声音素材库", "audio-extract-studio", "", true
+	case "audio.library.apply_to_anime_cast":
+		return "workflow", "audio_library.apply_anime_cast", "将声音素材绑定至动漫角色声纹", "anime-drama-2d", "", true
+	case "audio.extract.probe":
+		return "workflow", "audio_extract.probe", "解析源音视频并检测片中人物头像", "audio-extract-studio", "", true
+	case "audio.extract.sam3_preview":
+		return "workflow", "audio_extract.sam3_preview", "预览 Meta SAM 3 视频画布选区掩码", "audio-extract-studio", "", true
 	case "fashion.models.save":
 		name := strings.TrimSpace(shareAsString(payload["name"]))
 		if name != "" {

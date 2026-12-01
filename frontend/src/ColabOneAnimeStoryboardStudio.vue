@@ -46,6 +46,9 @@ import {
   colabOneSaveAnimeProject,
 } from "./api";
 import { t } from "./i18n";
+import ColabOneAudioLibraryModal, {
+  type ColabOnePickedAudioAsset,
+} from "./ColabOneAudioLibraryModal.vue";
 import type {
   ColabOneAnimeCacheGroup,
   ColabOneAnimeCastRecord,
@@ -115,6 +118,46 @@ const previewImageUrl = ref("");
 const kfUploadInputRef = ref<HTMLInputElement | null>(null);
 const kfUploadTarget = ref<{ shotIdx: number; slot: "start" | "end" } | null>(null);
 const bgmUploadInputRef = ref<HTMLInputElement | null>(null);
+const audioLibPickerOpen = ref(false);
+const audioLibPickerCategory = ref<"bgm" | "sfx" | "voice_clone">("bgm");
+const audioLibTargetShotIdx = ref<number>(-1);
+
+function openAudioLibraryForBgm() {
+  audioLibPickerCategory.value = "bgm";
+  audioLibTargetShotIdx.value = -1;
+  audioLibPickerOpen.value = true;
+}
+
+function openAudioLibraryForShotSfx(shotIdx: number) {
+  audioLibPickerCategory.value = "sfx";
+  audioLibTargetShotIdx.value = shotIdx;
+  audioLibPickerOpen.value = true;
+}
+
+function handlePickedAudioLibraryAsset(picked: ColabOnePickedAudioAsset) {
+  if (audioLibPickerCategory.value === "bgm") {
+    if (project.value.scenes[0]) {
+      project.value.scenes[0].bgm_mode = "custom_audio";
+      project.value.scenes[0].bgm_audio = picked.data_url;
+      project.value.scenes[0].bgm_filename =
+        picked.filename || `${picked.item.name}.wav`;
+    }
+  } else if (
+    audioLibPickerCategory.value === "sfx" &&
+    audioLibTargetShotIdx.value >= 0
+  ) {
+    const shot = project.value.shots[audioLibTargetShotIdx.value];
+    if (shot) {
+      shot.custom_sfx_audio = picked.data_url;
+      shot.custom_sfx_filename = picked.filename || `${picked.item.name}.wav`;
+    }
+  }
+  emit(
+    "notify",
+    t("audioLib.pickedAppliedToast", { name: picked.item.name }),
+    "success",
+  );
+}
 const sfxUploadInputRef = ref<HTMLInputElement | null>(null);
 const sfxUploadShotIdx = ref(-1);
 
@@ -1303,6 +1346,15 @@ async function handleSyncAndRenderEpisode() {
             <template #icon><PhUploadSimple :size="13" /></template>
             选择音频文件
           </AButton>
+          <AButton
+            size="small"
+            type="primary"
+            ghost
+            @click="openAudioLibraryForBgm"
+          >
+            <template #icon><PhMusicNotes :size="13" /></template>
+            {{ t("audioLib.pickFromLibraryBtn") }}
+          </AButton>
           <span class="co-anime-sb-muted">
             {{ project.scenes[0].bgm_filename || "未选择" }}
           </span>
@@ -1638,6 +1690,14 @@ async function handleSyncAndRenderEpisode() {
                 <template #icon><PhUploadSimple :size="12" /></template>
                 {{ shot.custom_sfx_filename ? "已传音效" : "自定义音效" }}
               </AButton>
+              <AButton
+                size="small"
+                type="link"
+                @click="openAudioLibraryForShotSfx(sIdx)"
+              >
+                <template #icon><PhMusicNotes :size="12" /></template>
+                {{ t("audioLib.pickFromLibraryShort") }}
+              </AButton>
             </div>
           </div>
         </article>
@@ -1658,6 +1718,15 @@ async function handleSyncAndRenderEpisode() {
         @change="onCustomSfxUploadChange"
       />
     </div>
+
+    <ColabOneAudioLibraryModal
+      v-model:open="audioLibPickerOpen"
+      mode="picker"
+      :initial-category="audioLibPickerCategory"
+      :share-mode="shareMode"
+      @select="handlePickedAudioLibraryAsset"
+      @notify="(msg, kind) => emit('notify', msg, kind)"
+    />
 
     <!-- Qwen-Image-Edit 2511 Surgical Keyframe Refinement Modal -->
     <AModal

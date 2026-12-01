@@ -154,6 +154,7 @@ var (
 		"digital_human":  true,
 		"fashion_tryon":  true,
 		"anime_drama":    true,
+		"audio_extract":  true,
 	}
 
 	allowedVideoBackends = map[string]bool{

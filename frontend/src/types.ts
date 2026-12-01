@@ -164,7 +164,12 @@ export interface ColabOneVoicePreviewMeta {
   voiceLabel?: string;
 }
 export interface ColabOneComfyPipelineSpec {
-  kind: "comfy_standard" | "digital_human" | "fashion_tryon" | "anime_drama";
+  kind:
+    | "comfy_standard"
+    | "digital_human"
+    | "fashion_tryon"
+    | "anime_drama"
+    | "audio_extract";
   video_backend?:
     | "infinitetalk"
     | "longcat_avatar"
@@ -1650,4 +1655,182 @@ export function evaluateColabOneRuntimeUpgrade(
     activeItems,
     disabledReason,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Global Cross-Workflow Audio Asset Library & Universal Audio Extract Studio
+// ---------------------------------------------------------------------------
+
+export type ColabOneAudioAssetCategory =
+  | "voice_clone"
+  | "bgm"
+  | "sfx"
+  | "instrument"
+  | "dialogue";
+
+export type ColabOneAudioAssetGender = "male" | "female" | "mixed" | "unknown";
+
+export type ColabOneAudioAssetLanguage = "zh" | "ja" | "en" | "ko" | "other";
+
+export interface ColabOneAudioAssetRecord {
+  id: string;
+  name: string;
+  category: ColabOneAudioAssetCategory;
+  tags: string[];
+  language?: ColabOneAudioAssetLanguage | string;
+  gender?: ColabOneAudioAssetGender | string;
+  emotion?: string;
+  ref_text?: string;
+  notes?: string;
+  duration_sec?: number;
+  sample_rate?: number;
+  channels?: number;
+  snr_db?: number;
+  f0_median_hz?: number;
+  is_golden_clip?: boolean;
+  source_workflow_id?: string;
+  source_task_id?: string;
+  source_label?: string;
+  filename: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  created_at: number;
+  updated_at: number;
+  drive_synced?: boolean;
+  drive_folder_id?: string;
+  drive_file_id?: string;
+}
+
+export interface ColabOneAudioLibraryListResponse {
+  ok: boolean;
+  items: ColabOneAudioAssetRecord[];
+  counts: Record<string, number>;
+  total: number;
+  max_count: number;
+  can_drive_sync: boolean;
+  uploaded?: number;
+  downloaded?: number;
+}
+
+export interface ColabOneAudioLibraryAssetPayload {
+  ok: boolean;
+  item: ColabOneAudioAssetRecord;
+  id: string;
+  filename: string;
+  mime: string;
+  size: number;
+  data: string;
+  data_url: string;
+}
+
+export interface ColabOneAudioExtractPoint {
+  x: number;
+  y: number;
+  label: 0 | 1;
+}
+
+export interface ColabOneAudioExtractVisualPrompt {
+  mode: "none" | "face_cards" | "sam3_canvas";
+  frame_sec: number;
+  points: ColabOneAudioExtractPoint[];
+  box?: [number, number, number, number] | null;
+  text_hint?: string;
+  face_track_ids?: string[];
+  face_bboxes?: Array<[number, number, number, number]>;
+}
+
+export interface ColabOneAudioExtractFaceCard {
+  face_id: string;
+  label: string;
+  thumbnail_data_url: string;
+  representative_time_sec: number;
+  bbox: [number, number, number, number];
+  appearances: number[];
+  count: number;
+}
+
+export interface ColabOneAudioExtractKeyframe {
+  index: number;
+  time_sec: number;
+  data_url: string;
+}
+
+export interface ColabOneAudioExtractProbeResult {
+  ok: boolean;
+  media_input_id: string;
+  filename: string;
+  duration_sec: number;
+  has_video: boolean;
+  has_audio: boolean;
+  width: number;
+  height: number;
+  fps: number;
+  sample_rate: number;
+  channels: number;
+  keyframes: ColabOneAudioExtractKeyframe[];
+  faces: ColabOneAudioExtractFaceCard[];
+}
+
+export interface ColabOneAudioExtractSam3PreviewResult {
+  ok: boolean;
+  gated_required?: boolean;
+  repo?: string;
+  error?: string;
+  frame_data_url?: string;
+  mask_data_url?: string;
+  bbox?: [number, number, number, number];
+  coverage?: number;
+  score?: number;
+  width?: number;
+  height?: number;
+}
+
+export interface ColabOneAudioExtractStemMeta {
+  output_id: string;
+  stem_key: string;
+  filename: string;
+  label: string;
+  category: ColabOneAudioAssetCategory;
+  gender?: ColabOneAudioAssetGender | string;
+  f0_median_hz?: number;
+  language?: string;
+  emotion?: string;
+  ref_text?: string;
+  duration_sec?: number;
+  sample_rate?: number;
+  channels?: number;
+  snr_db?: number;
+  is_golden_clip?: boolean;
+  parent_speaker_id?: string;
+  similarity?: number;
+  engine_used?: string;
+  mime?: string;
+  size?: number;
+}
+
+export interface ColabOneAudioExtractGatedModelInfo {
+  id: string;
+  name: string;
+  repo: string;
+  url: string;
+  gated: string;
+  purpose: string;
+}
+
+export interface ColabOneAudioExtractCapabilities {
+  ok: boolean;
+  gpu_ready: boolean;
+  remote_supported: boolean;
+  hf_token_ready: boolean;
+  gated_models: ColabOneAudioExtractGatedModelInfo[];
+}
+
+export interface ColabOneAudioExtractCacheGroup {
+  id: string;
+  label: string;
+  path: string;
+  exists: boolean;
+  size_bytes: number;
+  size_mib: number;
 }

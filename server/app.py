@@ -555,6 +555,56 @@ def create_colabone_app(runtime, token, background=False):
     def comfyui_anime_cache_clear(body: dict = Body(default={})):
         return runtime.clear_anime_cache(dict(body or {}))
 
+    async def _run_cancellable_audio_extract_action(
+        action: str, payload: dict, request: Request
+    ):
+        cancelled = threading.Event()
+        worker = asyncio.create_task(
+            asyncio.to_thread(
+                runtime.run_audio_extract_action, action, payload, cancel_event=cancelled
+            )
+        )
+        worker.add_done_callback(
+            lambda done: None if done.cancelled() else done.exception()
+        )
+        try:
+            while not worker.done():
+                if await request.is_disconnected():
+                    cancelled.set()
+                await asyncio.wait({worker}, timeout=0.25)
+            return await worker
+        finally:
+            if not worker.done():
+                cancelled.set()
+
+    @app.post("/api/v1/comfyui/audio_extract/upload/init", dependencies=auth)
+    def comfyui_audio_extract_upload_init(body: dict = Body(default={})):
+        return runtime.audio_extract_upload_init(dict(body or {}))
+
+    @app.post("/api/v1/comfyui/audio_extract/upload/chunk", dependencies=auth)
+    def comfyui_audio_extract_upload_chunk(body: dict = Body(default={})):
+        return runtime.audio_extract_upload_chunk(dict(body or {}))
+
+    @app.post("/api/v1/comfyui/audio_extract/upload/finish", dependencies=auth)
+    def comfyui_audio_extract_upload_finish(body: dict = Body(default={})):
+        return runtime.audio_extract_upload_finish(dict(body or {}))
+
+    @app.post("/api/v1/comfyui/audio_extract/probe", dependencies=auth)
+    async def comfyui_audio_extract_probe(request: Request, body: dict = Body(default={})):
+        return await _run_cancellable_audio_extract_action("probe", dict(body or {}), request)
+
+    @app.post("/api/v1/comfyui/audio_extract/sam3_preview", dependencies=auth)
+    async def comfyui_audio_extract_sam3_preview(request: Request, body: dict = Body(default={})):
+        return await _run_cancellable_audio_extract_action("sam3_preview", dict(body or {}), request)
+
+    @app.get("/api/v1/comfyui/audio_extract/cache", dependencies=auth)
+    def comfyui_audio_extract_cache_status():
+        return runtime.get_audio_extract_cache_status()
+
+    @app.post("/api/v1/comfyui/audio_extract/cache/clear", dependencies=auth)
+    def comfyui_audio_extract_cache_clear(body: dict = Body(default={})):
+        return runtime.clear_audio_extract_cache(dict(body or {}))
+
     @app.post("/api/v1/comfyui/queue/clear", dependencies=auth)
     def comfyui_clear_queue(
         body: ColabOneClearWorkflowQueueRequest | None = Body(default=None),

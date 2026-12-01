@@ -394,6 +394,25 @@ def _build_workflow_task_summary(
                 summary = "上传音频"
             elif inputs:
                 summary = f"已选 {len(inputs)} 个素材"
+    elif pipeline_kind == "audio_extract":
+        scene_labels = {
+            "cinema_drama": "影视/访谈",
+            "anime_voice": "动漫角色",
+            "music_mv": "音乐 6 轨",
+            "universal_prompt": "万能抠音",
+        }
+        scene = scene_labels.get(
+            str(overrides.get("pipeline.scene_mode") or "").strip(), "声音提取"
+        )
+        fname = _trim_single_line(
+            str(overrides.get("pipeline.media_filename") or "").strip(), 22
+        )
+        prompt_snip = _trim_single_line(
+            _scrub_secret_text(str(overrides.get("pipeline.text_prompt") or ""), token_secret),
+            20,
+        )
+        parts = [p for p in (scene, fname, prompt_snip) if p]
+        summary = " · ".join(parts)
     else:
         raw_fields = wf_dict.get("fields") or []
         if not raw_fields and isinstance(wf_dict.get("workflow"), dict):
@@ -1097,6 +1116,8 @@ class ColabOneRuntime:
                 "comfyui_anime_drama",
                 "comfyui_anime_gen",
                 "comfyui_anime_gen_task_id",
+                "comfyui_audio_extract",
+                "comfyui_audio_extract_task_id",
             ],
             "comfyui": comfy_status,
             "live_studio": live_status,
@@ -2843,6 +2864,7 @@ class ColabOneRuntime:
                             "comfyui_tts_preview",
                             "comfyui_fashion_model_gen",
                             "comfyui_anime_gen",
+                            "comfyui_audio_extract",
                             "live_build_pack",
                         )
                     ]
@@ -4309,6 +4331,135 @@ class ColabOneRuntime:
             raise ValueError("groups 必须为引擎组名称列表")
         return self.comfy.anime_drama.clear_model_cache([str(g) for g in groups])
 
+    def audio_extract_upload_init(self, payload: dict) -> dict:
+        from common.comfyui import ColabOneAudioExtractUploadInitRequest
+
+        self.touch()
+        req = ColabOneAudioExtractUploadInitRequest.model_validate(payload or {})
+        return self.comfy.audio_extract.init_chunk_upload(req)
+
+    def audio_extract_upload_chunk(self, payload: dict) -> dict:
+        from common.comfyui import ColabOneAudioExtractUploadChunkRequest
+
+        self.touch()
+        req = ColabOneAudioExtractUploadChunkRequest.model_validate(payload or {})
+        return self.comfy.audio_extract.append_chunk_upload(req)
+
+    def audio_extract_upload_finish(self, payload: dict) -> dict:
+        from common.comfyui import ColabOneAudioExtractUploadFinishRequest
+
+        self.touch()
+        req = ColabOneAudioExtractUploadFinishRequest.model_validate(payload or {})
+        return self.comfy.audio_extract.finish_chunk_upload(req)
+
+    def run_audio_extract_action(
+        self, action: str, payload: dict, *, cancel_event: threading.Event | None = None,
+    ) -> dict:
+        """Run an interactive audio extraction probe (keyframes + face cards) or SAM 3 mask preview."""
+        from common.comfyui import (
+            ColabOneAudioExtractProbeRequest,
+            ColabOneAudioExtractSam3PreviewRequest,
+        )
+
+        action_key = str(action or "").strip().lower()
+        labels = {
+            "probe": "媒体解析与人物头像检测",
+            "sam3_preview": "Meta SAM 3 视频帧掩码预览",
+        }
+        if action_key not in labels:
+            raise ValueError(f"不支持的声音提取远端动作：{action_key}")
+        body = dict(payload or {})
+        raw_tid = body.get("task_id")
+        task_id: str | None = None
+        if raw_tid is not None and str(raw_tid).strip() != "":
+            if not isinstance(raw_tid, str) or not _WORKFLOW_TASK_ID_RE.fullmatch(raw_tid):
+                raise ValueError("声音提取任务编号格式不合法")
+            task_id = raw_tid
+        self._refresh_comfy_queue_if_needed()
+        with self.lock:
+            if task_id is not None and task_id in self.tasks:
+                raise ColabOneConflictError("声音提取任务编号已存在")
+            if self.quiescing or self.stopping.is_set() or self._comfy_stopping:
+                raise ColabOneConflictError("实例或 ComfyUI 引擎正在停止")
+            if action_key == "sam3_preview" and self.busy():
+                raise ColabOneConflictError("请等待当前任务完成，或先停止它")
+        if action_key == "sam3_preview":
+            self._stop_live_for_exclusive_gpu("comfyui_audio_extract")
+        with self._comfy_lifecycle_lock:
+            self._refresh_comfy_queue_if_needed()
+            with self.lock:
+                if task_id is not None and task_id in self.tasks:
+                    raise ColabOneConflictError("声音提取任务编号已存在")
+                if self.quiescing or self.stopping.is_set() or self._comfy_stopping:
+                    raise ColabOneConflictError("实例或 ComfyUI 引擎正在停止")
+                if action_key == "sam3_preview" and self.busy():
+                    raise ColabOneConflictError("请等待当前任务完成，或先停止它")
+                task = ColabOneTask(
+                    "comfyui_audio_extract",
+                    action_key,
+                    workflow_name=labels[action_key],
+                    guest_share=task_id is not None,
+                )
+                if task_id is not None:
+                    task.id = task_id
+                if cancel_event is not None:
+                    task.cancel = cancel_event
+                task.check()
+                self._evict_finished_tasks_locked()
+                self.tasks[task.id] = task
+                self.last_active = time.time()
+
+        final_state, final_error = "failed", ""
+        if action_key == "sam3_preview":
+            task.cancel_hook = lambda: self.comfy.audio_extract.env_mgr.cancel_task_workers(task.id)
+        try:
+            if action_key == "sam3_preview":
+                self.comfy.tts.cancel_prefetch_and_release_warm_worker("comfyui_audio_extract")
+                req_sam = ColabOneAudioExtractSam3PreviewRequest.model_validate(body)
+                result = self.comfy.audio_extract.preview_sam3_mask(
+                    req_sam,
+                    is_cancelled=lambda: task.cancel.is_set(),
+                    on_progress=lambda p, m: task.update(progress=max(0.0, min(0.99, p / 100.0)), message=m),
+                )
+            else:
+                req_probe = ColabOneAudioExtractProbeRequest.model_validate(body)
+                result = self.comfy.audio_extract.probe_media(req_probe)
+            task.check()
+            final_state = "completed"
+            return {**result, "task_id": task.id}
+        except ColabOneCancelledError:
+            final_state = "cancelled"
+            raise
+        except Exception as exc:
+            final_error = _scrub_secret_text(str(exc) or type(exc).__name__, body.get("hf_token", ""))[:500]
+            if isinstance(exc, ValueError):
+                raise ValueError(final_error) from None
+            raise RuntimeError(final_error) from None
+        finally:
+            task.cancel_hook = None
+            with self.lock:
+                self._finalize_task_locked(
+                    task,
+                    final_state=final_state,
+                    final_progress=1.0 if final_state == "completed" else None,
+                    final_error=final_error,
+                )
+
+    def get_audio_extract_cache_status(self) -> dict:
+        self.touch()
+        return self.comfy.audio_extract.inspect_model_cache()
+
+    def clear_audio_extract_cache(self, payload: dict | None = None) -> dict:
+        self.touch()
+        with self.lock:
+            if self.busy():
+                raise ColabOneConflictError("任务运行期间无法清理远端声音提取模型缓存，请等待当前任务完成")
+        body = payload if isinstance(payload, dict) else {}
+        groups = body.get("groups") or []
+        if not isinstance(groups, list):
+            raise ValueError("groups 必须为缓存组名称列表")
+        return self.comfy.audio_extract.clear_model_cache([str(g) for g in groups])
+
     def run_comfyui_workflow(self, request_data: dict | WorkflowRunRequest):
         raw_token_secret = (
             request_data.get("hf_token", "")
@@ -4742,6 +4893,7 @@ class ColabOneRuntime:
                         "comfyui_tts_preview",
                         "comfyui_fashion_model_gen",
                         "comfyui_anime_gen",
+                        "comfyui_audio_extract",
                         "live_build_pack",
                     )
                 ]
@@ -4931,6 +5083,7 @@ class ColabOneRuntime:
                             "comfyui_tts_preview",
                             "comfyui_fashion_model_gen",
                             "comfyui_anime_gen",
+                            "comfyui_audio_extract",
                             "live_build_pack",
                         )
                         for t in self.tasks.values()

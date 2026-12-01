@@ -253,6 +253,8 @@ def test_server_app_boots_offline_with_protocol_7_and_auth_contract(tmp_path, mo
             "comfyui_anime_drama",
             "comfyui_anime_gen",
             "comfyui_anime_gen_task_id",
+            "comfyui_audio_extract",
+            "comfyui_audio_extract_task_id",
         ]
         assert status["state"] == "ready"
         assert status["idle_minutes"] == 30
@@ -1579,6 +1581,9 @@ def test_webconsole_command_body_size_limits_and_upload_allowlist():
         "anime.projects.save",
         "anime.keyframe.generate",
         "anime.keyframe.edit",
+        "audio.library.save",
+        "audio.library.import_output",
+        "audio.extract.upload.chunk",
     }
     assert allowed_uploads == expected_uploads, (
         f"mediaUploadWebCommands mismatch: expected {sorted(expected_uploads)}, got {sorted(allowed_uploads)}"
@@ -1606,6 +1611,9 @@ def test_webconsole_command_body_size_limits_and_upload_allowlist():
         "anime.projects.save",
         "anime.keyframe.generate",
         "anime.keyframe.edit",
+        "audio.library.save",
+        "audio.library.import_output",
+        "audio.extract.upload.chunk",
     }
     assert share_allowed_uploads == expected_share_uploads, (
         f"shareMediaUploadCommands mismatch: expected {sorted(expected_share_uploads)}, got {sorted(share_allowed_uploads)}"

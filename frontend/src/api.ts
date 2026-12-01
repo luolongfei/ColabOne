@@ -7,6 +7,14 @@ import type {
   ColabOneAnimeProjectRecord,
   ColabOneAnimeSceneSpec,
   ColabOneAnimeShotSpec,
+  ColabOneAudioAssetRecord,
+  ColabOneAudioExtractCacheGroup,
+  ColabOneAudioExtractCapabilities,
+  ColabOneAudioExtractPoint,
+  ColabOneAudioExtractProbeResult,
+  ColabOneAudioExtractSam3PreviewResult,
+  ColabOneAudioLibraryAssetPayload,
+  ColabOneAudioLibraryListResponse,
   ColabOneOutputRunConfig,
   ColabOneWorkflowPreset,
 } from "./types";
@@ -1525,6 +1533,269 @@ export async function colabOneClearAnimeCache(
   groups: string[],
 ): Promise<{ freed_bytes: number; removed_files: number }> {
   return colabOneCommand("anime.cache.clear", { groups });
+}
+
+// ---------------------------------------------------------------------------
+// Global Cross-Workflow Audio Asset Library & Universal Audio Extract APIs
+// ---------------------------------------------------------------------------
+
+export async function colabOneListAudioLibrary(params?: {
+  category?: string;
+  gender?: string;
+  language?: string;
+  query?: string;
+}): Promise<ColabOneAudioLibraryListResponse> {
+  return colabOneCommand("audio.library.list", params || {});
+}
+
+export async function colabOneSaveAudioLibrary(payload: {
+  id?: string;
+  name?: string;
+  category?: string;
+  tags?: string[] | string;
+  language?: string;
+  gender?: string;
+  emotion?: string;
+  ref_text?: string;
+  notes?: string;
+  duration_sec?: number;
+  sample_rate?: number;
+  channels?: number;
+  snr_db?: number;
+  f0_median_hz?: number;
+  is_golden_clip?: boolean;
+  source_workflow_id?: string;
+  source_task_id?: string;
+  source_label?: string;
+  filename: string;
+  data: string;
+}): Promise<{ ok: boolean; item: ColabOneAudioAssetRecord }> {
+  return colabOneCommand("audio.library.save", payload);
+}
+
+export async function colabOneUpdateAudioLibrary(payload: {
+  id: string;
+  name?: string;
+  category?: string;
+  tags?: string[] | string;
+  language?: string;
+  gender?: string;
+  emotion?: string;
+  ref_text?: string;
+  notes?: string;
+}): Promise<{ ok: boolean; item: ColabOneAudioAssetRecord }> {
+  return colabOneCommand("audio.library.update", payload);
+}
+
+export async function colabOneDeleteAudioLibrary(
+  id: string,
+  deleteDrive = false,
+): Promise<{ ok: boolean; id: string; drive_trashed?: boolean }> {
+  return colabOneCommand("audio.library.delete", {
+    id,
+    delete_drive: deleteDrive,
+  });
+}
+
+export async function colabOneGetAudioLibraryAsset(
+  id: string,
+): Promise<ColabOneAudioLibraryAssetPayload> {
+  return colabOneCommand("audio.library.asset", { id });
+}
+
+export async function colabOneImportOutputToAudioLibrary(payload: {
+  output_id?: string;
+  data?: string;
+  filename?: string;
+  mime?: string;
+  name?: string;
+  category?: string;
+  tags?: string[] | string;
+  language?: string;
+  gender?: string;
+  emotion?: string;
+  ref_text?: string;
+  notes?: string;
+  duration_sec?: number;
+  sample_rate?: number;
+  channels?: number;
+  snr_db?: number;
+  f0_median_hz?: number;
+  is_golden_clip?: boolean;
+  source_workflow_id?: string;
+  source_task_id?: string;
+  source_label?: string;
+}): Promise<{ ok: boolean; item: ColabOneAudioAssetRecord }> {
+  return colabOneCommand("audio.library.import_output", payload);
+}
+
+export async function colabOneApplyAudioToAnimeCast(
+  assetId: string,
+  castId: string,
+): Promise<{ ok: boolean; cast_id: string; asset_id: string }> {
+  return colabOneCommand("audio.library.apply_to_anime_cast", {
+    asset_id: assetId,
+    cast_id: castId,
+  });
+}
+
+export async function colabOneSyncAudioLibraryDrive(): Promise<ColabOneAudioLibraryListResponse> {
+  return colabOneCommand("audio.library.drive.sync", {});
+}
+
+export async function colabOneAudioExtractCapabilities(): Promise<ColabOneAudioExtractCapabilities> {
+  return colabOneCommand("audio.extract.capabilities", {});
+}
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    parts.push(
+      String.fromCharCode.apply(
+        null,
+        Array.from(bytes.subarray(i, i + chunkSize)),
+      ),
+    );
+  }
+  return btoa(parts.join(""));
+}
+
+async function computeFileSha256Hex(file: File): Promise<string> {
+  if (
+    typeof crypto === "undefined" ||
+    !crypto.subtle ||
+    file.size > 256 * 1024 * 1024
+  ) {
+    return "";
+  }
+  try {
+    const buf = await file.arrayBuffer();
+    const digest = await crypto.subtle.digest("SHA-256", buf);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  } catch {
+    return "";
+  }
+}
+
+export async function colabOneUploadAudioExtractMedia(
+  file: File,
+  onProgress?: (pct: number) => void,
+): Promise<{
+  media_input_id: string;
+  filename: string;
+  size: number;
+  has_video: boolean;
+}> {
+  if (file.size <= 0) {
+    throw new Error("所选音视频文件为空");
+  }
+  if (file.size > 512 * 1024 * 1024) {
+    throw new Error("单个音视频文件不能超过 512 MiB");
+  }
+  onProgress?.(1);
+  const sha256 = await computeFileSha256Hex(file);
+  const initRes = await colabOneCommand<{
+    ok: boolean;
+    upload_id: string;
+    media_input_id?: string;
+    already_exists?: boolean;
+    chunk_size?: number;
+    filename?: string;
+    size?: number;
+    has_video?: boolean;
+  }>("audio.extract.upload.init", {
+    filename: file.name,
+    total_size: file.size,
+    sha256,
+  });
+  if (initRes.already_exists && initRes.media_input_id) {
+    onProgress?.(100);
+    return {
+      media_input_id: initRes.media_input_id,
+      filename: initRes.filename || file.name,
+      size: initRes.size || file.size,
+      has_video: Boolean(initRes.has_video),
+    };
+  }
+  const uploadId = initRes.upload_id;
+  const chunkSize = Math.min(
+    4 * 1024 * 1024,
+    Math.max(512 * 1024, Number(initRes.chunk_size || 4 * 1024 * 1024)),
+  );
+  let offset = 0;
+  while (offset < file.size) {
+    const end = Math.min(file.size, offset + chunkSize);
+    const sliceBuf = await file.slice(offset, end).arrayBuffer();
+    const b64 = arrayBufferToBase64(sliceBuf);
+    await colabOneCommand("audio.extract.upload.chunk", {
+      upload_id: uploadId,
+      offset,
+      data: b64,
+    });
+    offset = end;
+    onProgress?.(Math.min(98, Math.round((offset / file.size) * 96) + 2));
+  }
+  const finRes = await colabOneCommand<{
+    ok: boolean;
+    media_input_id: string;
+    filename: string;
+    size: number;
+    has_video: boolean;
+  }>("audio.extract.upload.finish", {
+    upload_id: uploadId,
+    sha256,
+  });
+  onProgress?.(100);
+  return {
+    media_input_id: finRes.media_input_id,
+    filename: finRes.filename || file.name,
+    size: finRes.size || file.size,
+    has_video: Boolean(finRes.has_video),
+  };
+}
+
+export async function colabOneAudioExtractProbe(payload: {
+  media_input_id: string;
+  start_sec?: number;
+  end_sec?: number;
+  detect_faces?: boolean;
+  max_keyframes?: number;
+}): Promise<ColabOneAudioExtractProbeResult> {
+  return colabOneCommand("audio.extract.probe", payload);
+}
+
+export async function colabOneAudioExtractSam3Preview(payload: {
+  media_input_id: string;
+  frame_sec: number;
+  points?: ColabOneAudioExtractPoint[];
+  box?: [number, number, number, number] | null;
+  text_hint?: string;
+}): Promise<ColabOneAudioExtractSam3PreviewResult> {
+  return colabOneCommand("audio.extract.sam3_preview", payload);
+}
+
+export async function colabOneGetAudioExtractCacheStatus(): Promise<{
+  ok: boolean;
+  total_bytes: number;
+  total_mib: number;
+  groups: ColabOneAudioExtractCacheGroup[];
+}> {
+  return colabOneCommand("audio.extract.cache.status", {});
+}
+
+export async function colabOneClearAudioExtractCache(
+  groups: string[],
+): Promise<{
+  ok: boolean;
+  cleared_groups: string[];
+  freed_bytes: number;
+  freed_mib: number;
+}> {
+  return colabOneCommand("audio.extract.cache.clear", { groups });
 }
 
 export interface ColabOneNavigatePayload {

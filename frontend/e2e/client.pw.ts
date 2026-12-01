@@ -2957,9 +2957,9 @@ test("ComfyUI built-in digital human unified entry shows beginner essentials fir
   ).toBeVisible();
 
   const cards = page.locator(".co-comfy-workflow-list .co-comfy-workflow-item");
-  await expect(cards).toHaveCount(3);
-  await expect(page.locator(".co-comfy-count-tag")).toContainText("3 个工作流");
-  await expect(page.locator(".co-comfy-tab-badge")).toContainText("3");
+  await expect(cards).toHaveCount(4);
+  await expect(page.locator(".co-comfy-count-tag")).toContainText("4 个工作流");
+  await expect(page.locator(".co-comfy-tab-badge")).toContainText("4");
 
   const digitalHumanCard = cards.first();
   await expect(digitalHumanCard).toHaveAttribute(
@@ -2973,6 +2973,10 @@ test("ComfyUI built-in digital human unified entry shows beginner essentials fir
   await expect(cards.nth(2)).toHaveAttribute(
     "data-workflow-entry-key",
     "anime-drama-2d",
+  );
+  await expect(cards.nth(3)).toHaveAttribute(
+    "data-workflow-entry-key",
+    "audio-extract-studio",
   );
   await expect(
     digitalHumanCard.locator(".co-comfy-wf-card-title"),
@@ -3097,9 +3101,9 @@ test("ComfyUI built-in digital human unified entry translates cleanly to Japanes
   ).toBeVisible();
 
   const cards = page.locator(".co-comfy-workflow-list .co-comfy-workflow-item");
-  await expect(cards).toHaveCount(3);
+  await expect(cards).toHaveCount(4);
   await expect(page.locator(".co-comfy-count-tag")).toContainText(
-    "3 件のワークフロー",
+    "4 件のワークフロー",
   );
 
   const digitalHumanCard = cards.first();
@@ -3236,13 +3240,13 @@ test("ComfyUI built-in digital human unified entry translates cleanly to Japanes
   await expect(paramDrawer).not.toContainText("仅非商用");
   await expect(paramDrawer).not.toContainText("面壁智能开源");
 
-  // Switch to en-US to verify English plural workflow count ("3 workflows") and clean engine labels.
+  // Switch to en-US to verify English plural workflow count ("4 workflows") and clean engine labels.
   await page.keyboard.press("Escape");
   await expect(paramDrawer).toBeHidden();
   await page.getByTestId("topbar-locale-trigger").click();
   await page.locator('.co-locale-menu-item[data-locale="en-US"]').click();
   await expect(page.locator("html")).toHaveAttribute("lang", "en-US");
-  await expect(page.locator(".co-comfy-count-tag")).toHaveText("3 workflows");
+  await expect(page.locator(".co-comfy-count-tag")).toHaveText("4 workflows");
   await expect(
     digitalHumanCard.locator(".co-comfy-wf-card-title"),
   ).toHaveText("Talking Digital Human");
@@ -3681,12 +3685,12 @@ test("ComfyUI unified digital human card preserves common inputs across engine s
     page.getByRole("heading", { name: "ComfyUI 工作流引擎", exact: true }),
   ).toBeVisible();
 
-  // 1. Built-in catalog collapses the 2 digital human engines into 1 unified card alongside AI Fashion Try-On and 2D Anime Drama (count 3 in 2-column grid, half-grid width).
+  // 1. Built-in catalog collapses the 2 digital human engines into 1 unified card alongside AI Fashion Try-On, 2D Anime Drama, and Universal Audio Extract (count 4 in 2-column grid, half-grid width).
   const workflowList = page.locator(".co-comfy-workflow-list");
   const cards = workflowList.locator(".co-comfy-workflow-item");
-  await expect(cards).toHaveCount(3);
-  await expect(page.locator(".co-comfy-count-tag")).toContainText("3 个工作流");
-  await expect(page.locator(".co-comfy-tab-badge")).toContainText("3");
+  await expect(cards).toHaveCount(4);
+  await expect(page.locator(".co-comfy-count-tag")).toContainText("4 个工作流");
+  await expect(page.locator(".co-comfy-tab-badge")).toContainText("4");
 
   const unifiedCard = cards.first();
   await expect(unifiedCard).toHaveAttribute(
@@ -3959,7 +3963,7 @@ test("ComfyUI fresh-VM longcat_avatar_native runs directly while ComfyUI is stop
   const workflowList = page.locator('.co-comfy-workflow-list[role="list"]');
   await expect(workflowList).toBeVisible();
   const cards = workflowList.locator('.co-comfy-workflow-item[role="listitem"]');
-  await expect(cards).toHaveCount(3);
+  await expect(cards).toHaveCount(4);
 
   const unifiedCard = cards.first();
   const cardSpecs = unifiedCard.locator(".co-comfy-wf-specs");

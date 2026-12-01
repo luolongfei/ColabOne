@@ -33,6 +33,15 @@ import ColabOneAnimeCastStudio, {
   type ColabOneAppliedAnimeCastPayload,
 } from "./ColabOneAnimeCastStudio.vue";
 import ColabOneAnimeStoryboardStudio from "./ColabOneAnimeStoryboardStudio.vue";
+import ColabOneAudioExtractStudio from "./ColabOneAudioExtractStudio.vue";
+import ColabOneAudioLibraryModal, {
+  type ColabOnePickedAudioAsset,
+} from "./ColabOneAudioLibraryModal.vue";
+import {
+  COLABONE_AUDIO_EXTRACT_MANAGED_FIELD_KEYS,
+  dataUrlToColabOneAudioFile,
+  inferAudioLibraryCategoryForField,
+} from "./colabOneAudioExtract";
 import ColabOneFashionModelStudio, {
   type ColabOneAppliedModelMeta,
   type ColabOneAppliedModelView,
@@ -141,6 +150,7 @@ import {
   PhVideoCamera,
   PhWarningCircle,
   PhWaveform,
+  PhMusicNotes,
   PhWifiSlash,
 } from "@phosphor-icons/vue";
 import {
@@ -1084,6 +1094,103 @@ const isFashionTryOnWorkflow = computed(
 const isAnimeDramaWorkflow = computed(
   () => selectedWorkflow.value?.pipeline?.kind === "anime_drama",
 );
+const isAudioExtractWorkflow = computed(
+  () => selectedWorkflow.value?.pipeline?.kind === "audio_extract",
+);
+const audioExtractStudioRef = ref<InstanceType<
+  typeof ColabOneAudioExtractStudio
+> | null>(null);
+const audioLibraryModalOpen = ref(false);
+const audioLibraryModalMode = ref<"manage" | "picker">("manage");
+const audioLibraryModalCategory = ref<
+  "all" | "voice_clone" | "bgm" | "sfx" | "instrument" | "dialogue"
+>("all");
+const audioLibraryTargetField = ref<WorkflowField | null>(null);
+
+function openAudioLibraryModal(opts?: {
+  mode?: "manage" | "picker";
+  category?: string;
+  targetField?: string;
+}) {
+  audioLibraryModalMode.value = opts?.mode === "picker" ? "picker" : "manage";
+  const cat = String(opts?.category || "all");
+  audioLibraryModalCategory.value = (
+    ["all", "voice_clone", "bgm", "sfx", "instrument", "dialogue"].includes(cat)
+      ? cat
+      : "all"
+  ) as "all" | "voice_clone" | "bgm" | "sfx" | "instrument" | "dialogue";
+  if (opts?.targetField && selectedWorkflow.value) {
+    audioLibraryTargetField.value =
+      selectedWorkflow.value.fields.find((f) => f.key === opts.targetField) ||
+      null;
+  } else {
+    audioLibraryTargetField.value = null;
+  }
+  audioLibraryModalOpen.value = true;
+}
+
+function openAudioLibraryPickerForField(field: WorkflowField) {
+  audioLibraryTargetField.value = field;
+  audioLibraryModalMode.value = "picker";
+  audioLibraryModalCategory.value = inferAudioLibraryCategoryForField(
+    field.key,
+  );
+  audioLibraryModalOpen.value = true;
+}
+
+async function handleAudioLibraryPicked(picked: ColabOnePickedAudioAsset) {
+  const target = audioLibraryTargetField.value;
+  if (!target) return;
+  try {
+    const file = dataUrlToColabOneAudioFile(
+      picked.data_url,
+      picked.filename || `${picked.item.name}.wav`,
+      picked.mime || "audio/wav",
+    );
+    await handleMediaFile(target, file);
+    if (
+      target.key === "pipeline.voice_ref_audio" &&
+      picked.item.ref_text &&
+      picked.item.ref_text.trim()
+    ) {
+      const refTextField = selectedWorkflow.value?.fields.find(
+        (f) => f.key === "pipeline.voice_ref_text",
+      );
+      if (refTextField) {
+        onFieldValueUpdate(refTextField, picked.item.ref_text.trim());
+      } else {
+        fieldValues.value["pipeline.voice_ref_text"] =
+          picked.item.ref_text.trim();
+      }
+    }
+    emit(
+      "notify",
+      t("audioLib.pickedAppliedToast", { name: picked.item.name }),
+      "success",
+    );
+  } catch (err) {
+    emit(
+      "notify",
+      err instanceof Error ? err.message : t("audioLib.loadFailed"),
+      "error",
+    );
+  } finally {
+    audioLibraryTargetField.value = null;
+  }
+}
+
+function handleAudioExtractUpdateField(
+  key: string,
+  val: string | number | boolean,
+) {
+  const wf = selectedWorkflow.value;
+  const field = wf?.fields.find((f) => f.key === key);
+  if (field) {
+    onFieldValueUpdate(field, val);
+  } else {
+    fieldValues.value[key] = val;
+  }
+}
 const animeCastStudioOpen = ref(false);
 const animeStoryboardOpen = ref(false);
 const animeRunExtraInputs = ref<Record<string, string>>({});
@@ -1536,21 +1643,31 @@ const fieldPartitions = computed(() => {
 });
 const standardPrimaryFields = computed(() => {
   const list = fieldPartitions.value.primary;
-  if (!isFashionTryOnWorkflow.value) {
-    return list;
+  if (isFashionTryOnWorkflow.value) {
+    return list.filter(
+      (field) => !COLABONE_FASHION_MANAGED_FIELD_KEYS.has(field.key),
+    );
   }
-  return list.filter(
-    (field) => !COLABONE_FASHION_MANAGED_FIELD_KEYS.has(field.key),
-  );
+  if (isAudioExtractWorkflow.value) {
+    return list.filter(
+      (field) => !COLABONE_AUDIO_EXTRACT_MANAGED_FIELD_KEYS.has(field.key),
+    );
+  }
+  return list;
 });
 const standardAdvancedFields = computed(() => {
   const list = fieldPartitions.value.advanced;
-  if (!isFashionTryOnWorkflow.value) {
-    return list;
+  if (isFashionTryOnWorkflow.value) {
+    return list.filter(
+      (field) => !COLABONE_FASHION_MANAGED_FIELD_KEYS.has(field.key),
+    );
   }
-  return list.filter(
-    (field) => !COLABONE_FASHION_MANAGED_FIELD_KEYS.has(field.key),
-  );
+  if (isAudioExtractWorkflow.value) {
+    return list.filter(
+      (field) => !COLABONE_AUDIO_EXTRACT_MANAGED_FIELD_KEYS.has(field.key),
+    );
+  }
+  return list;
 });
 
 function clearAllReservedFashionSlots() {
@@ -7749,6 +7866,9 @@ watch(
     }
     uploadedInputIds.value = {};
     animeRunExtraInputs.value = {};
+    if (isAudioExtractWorkflow.value && fieldValues.value["pipeline.media_input_id"]) {
+      fieldValues.value["pipeline.media_input_id"] = "";
+    }
     if (wf) {
       pruneFashionPhotoRoles(wf, { persist: false });
       const loadGen = draftLoadGen;
@@ -8770,6 +8890,20 @@ async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
   if (!skipPediatricPose3dGuard && mismatchedAdultPose3dShots.value.length > 0) {
     pediatricPose3dGuardModalOpen.value = true;
     return;
+  }
+
+  if (isAudioExtractWorkflow.value && audioExtractStudioRef.value) {
+    const clipCheck = audioExtractStudioRef.value.validateClipRange();
+    if (!clipCheck.valid) {
+      reportError(clipCheck.error);
+      return;
+    }
+    if (audioExtractStudioRef.value.hasPendingLocalMedia()) {
+      const uploadedMid = await audioExtractStudioRef.value.ensureUploadedToRemote();
+      if (!uploadedMid) {
+        return;
+      }
+    }
   }
 
   const targetRuntimeId = props.state.runtime.id;
@@ -11493,13 +11627,19 @@ function triggerRecentImagePreviews(_list?: WorkflowOutput[]) {
   }
 }
 
-async function loadOutputPreview(item: WorkflowOutput) {
+async function loadOutputPreview(
+  item: WorkflowOutput,
+  opts?: { allowParamDrawer?: boolean },
+) {
+  const drawerAllowsPreview = () =>
+    outputsDrawerOpen.value ||
+    (Boolean(opts?.allowParamDrawer) && paramDrawerOpen.value);
   if (
     isOutputTooLargeForPreview(item) ||
     getOutputPreviewSrc(item) ||
     fetchingOutputs.value[item.id] ||
     !canLoadOutputAsset(item) ||
-    !outputsDrawerOpen.value
+    !drawerAllowsPreview()
   ) {
     return;
   }
@@ -11531,7 +11671,7 @@ async function loadOutputPreview(item: WorkflowOutput) {
         disposed ||
         controller.signal.aborted ||
         outputFetchControllers.get(item.id) !== controller ||
-        !outputsDrawerOpen.value ||
+        !drawerAllowsPreview() ||
         (!driveBacked && props.state.runtime.id !== targetRuntimeId) ||
         !latestStreamItem ||
         !canLoadOutputAsset(latestStreamItem)
@@ -11561,7 +11701,7 @@ async function loadOutputPreview(item: WorkflowOutput) {
       disposed ||
       controller.signal.aborted ||
       outputFetchControllers.get(item.id) !== controller ||
-      !outputsDrawerOpen.value ||
+      !drawerAllowsPreview() ||
       (!driveBacked && props.state.runtime.id !== targetRuntimeId) ||
       !latestBlobItem ||
       !canLoadOutputAsset(latestBlobItem)
@@ -13817,7 +13957,8 @@ defineExpose({
                   'is-pipeline':
                     entry.primary.pipeline?.kind === 'digital_human' ||
                     entry.primary.pipeline?.kind === 'fashion_tryon' ||
-                    entry.primary.pipeline?.kind === 'anime_drama',
+                    entry.primary.pipeline?.kind === 'anime_drama' ||
+                    entry.primary.pipeline?.kind === 'audio_extract',
                 }"
                 aria-hidden="true"
               >
@@ -13833,6 +13974,11 @@ defineExpose({
                 />
                 <PhFilmSlate
                   v-else-if="entry.primary.pipeline?.kind === 'anime_drama'"
+                  :size="20"
+                  weight="duotone"
+                />
+                <PhWaveform
+                  v-else-if="entry.primary.pipeline?.kind === 'audio_extract'"
                   :size="20"
                   weight="duotone"
                 />
@@ -14135,6 +14281,12 @@ defineExpose({
                   </span>
                 </AButton>
                 <AButton
+                  @click="openAudioLibraryModal({ mode: 'manage' })"
+                >
+                  <template #icon><PhMusicNotes :size="15" /></template>
+                  {{ t("audioLib.openBtn") }}
+                </AButton>
+                <AButton
                   type="primary"
                   @click="openImportModal"
                 >
@@ -14294,7 +14446,8 @@ defineExpose({
                         'is-pipeline':
                           entry.primary.pipeline?.kind === 'digital_human' ||
                           entry.primary.pipeline?.kind === 'fashion_tryon' ||
-                          entry.primary.pipeline?.kind === 'anime_drama',
+                          entry.primary.pipeline?.kind === 'anime_drama' ||
+                          entry.primary.pipeline?.kind === 'audio_extract',
                       }"
                       aria-hidden="true"
                     >
@@ -14313,6 +14466,13 @@ defineExpose({
                       <PhFilmSlate
                         v-else-if="
                           entry.primary.pipeline?.kind === 'anime_drama'
+                        "
+                        :size="20"
+                        weight="duotone"
+                      />
+                      <PhWaveform
+                        v-else-if="
+                          entry.primary.pipeline?.kind === 'audio_extract'
                         "
                         :size="20"
                         weight="duotone"
@@ -15792,6 +15952,25 @@ defineExpose({
                   @open-ai-provider="() => openAIProviderModal('openai')"
                 />
               </template>
+              <ColabOneAudioExtractStudio
+                v-if="isAudioExtractWorkflow"
+                ref="audioExtractStudioRef"
+                :field-values="fieldValues"
+                :outputs="outputs"
+                :get-output-preview-src="getOutputPreviewSrc"
+                :load-output-preview="(item) => loadOutputPreview(item, { allowParamDrawer: true })"
+                :is-output-preview-loading="(id) => Boolean(fetchingOutputs[id])"
+                :runtime-id="props.state.runtime.id"
+                :gpu-ready="gpuReady"
+                :running="submittingRun"
+                :share-mode="isShareMode"
+                :can-apply-anime-cast="
+                  !isShareMode || workflows.some((w) => w.id === 'anime-drama-2d')
+                "
+                @update-field="handleAudioExtractUpdateField"
+                @open-audio-library="openAudioLibraryModal"
+                @notify="(msg, kind) => emit('notify', msg, kind)"
+              />
               <ComfyWorkflowField
                 v-for="field in standardPrimaryFields"
                 :key="field.key"
@@ -15831,6 +16010,7 @@ defineExpose({
                 @field-blur="onFieldBlur"
                 @media-select="handleMediaFile"
                 @media-clear="clearMediaField"
+                @audio-library-pick="openAudioLibraryPickerForField"
                 @update:voice-preview-text="onVoicePreviewTextUpdate"
                 @voice-preview-reset="onVoicePreviewReset"
                 @voice-preview-play="triggerVoicePreview"
@@ -15935,6 +16115,7 @@ defineExpose({
                     @field-blur="onFieldBlur"
                     @media-select="handleMediaFile"
                     @media-clear="clearMediaField"
+                    @audio-library-pick="openAudioLibraryPickerForField"
                     @update:voice-preview-text="onVoicePreviewTextUpdate"
                     @voice-preview-reset="onVoicePreviewReset"
                     @voice-preview-play="triggerVoicePreview"
@@ -18639,6 +18820,16 @@ defineExpose({
       :allow-external-api="shareAllowExternalApi"
       @open-cast="animeCastStudioOpen = true"
       @submit-episode="handleSubmitAnimeEpisode"
+      @notify="(msg, kind) => emit('notify', msg, kind)"
+    />
+
+    <!-- Global Cross-Workflow Audio Asset Library Modal -->
+    <ColabOneAudioLibraryModal
+      v-model:open="audioLibraryModalOpen"
+      :mode="audioLibraryModalMode"
+      :initial-category="audioLibraryModalCategory"
+      :share-mode="isShareMode"
+      @select="handleAudioLibraryPicked"
       @notify="(msg, kind) => emit('notify', msg, kind)"
     />
 

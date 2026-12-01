@@ -892,6 +892,7 @@ func (c *ColabOneController) handleShareCleanup(payload map[string]any) (any, er
 		c.cleanupShareAIProviders(shareID),
 		c.cleanupShareFashionModels(shareID),
 		c.cleanupShareWorkflowPresets(shareID),
+		c.cleanupShareAudioLibrary(shareID),
 	); err != nil {
 		return nil, err
 	}

@@ -704,12 +704,21 @@ export function hasColabOneDraftContent(
   return false;
 }
 
+const EPHEMERAL_REMOTE_DRAFT_FIELD_KEYS = new Set<string>([
+  "pipeline.media_input_id",
+  "pipeline.media_filename",
+  "pipeline.visual_prompt_json",
+]);
+
 export function sanitizeColabOneDraftFieldsForSave(
   fields: WorkflowField[],
   values: Record<string, string | number | boolean>,
 ): Record<string, string | number | boolean> {
   const sanitized: Record<string, string | number | boolean> = {};
   for (const field of fields || []) {
+    if (EPHEMERAL_REMOTE_DRAFT_FIELD_KEYS.has(field.key)) {
+      continue;
+    }
     if (!hasOwn(values, field.key)) {
       continue;
     }

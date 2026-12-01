@@ -988,6 +988,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if c.builtinTemplatePipelineKind(wfID) == "fashion_tryon" && requestUsesFashionPoseStudio(req) && c.readyRemoteLacksCapability("comfyui_fashion_pose_studio") {
 			return nil, errors.New(colabOneFashionPoseStudioUpgradeHint)
 		}
+		if c.builtinTemplatePipelineKind(wfID) == "audio_extract" && c.readyRemoteLacksCapability(colabOneAudioExtractCapability) {
+			return nil, errors.New(colabOneAudioExtractRemoteUpgradeHint)
+		}
 		if err := c.ensureRemoteWorkflow(ctx, wfID); err != nil {
 			return nil, err
 		}
@@ -2074,6 +2077,54 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 
 	case "anime.cache.clear":
 		return c.handleAnimeCacheClear(ctx, payload)
+
+	case "audio.library.list":
+		return c.handleAudioLibraryList(payload)
+
+	case "audio.library.save":
+		return c.handleAudioLibrarySave(ctx, payload)
+
+	case "audio.library.update":
+		return c.handleAudioLibraryUpdate(ctx, payload)
+
+	case "audio.library.delete":
+		return c.handleAudioLibraryDelete(ctx, payload)
+
+	case "audio.library.asset":
+		return c.handleAudioLibraryAsset(payload)
+
+	case "audio.library.import_output":
+		return c.handleAudioLibraryImportOutput(ctx, payload)
+
+	case "audio.library.apply_to_anime_cast":
+		return c.handleAudioLibraryApplyToAnimeCast(ctx, payload)
+
+	case "audio.library.drive.sync":
+		return c.handleAudioLibraryDriveSync(ctx)
+
+	case "audio.extract.upload.init":
+		return c.handleAudioExtractUploadInit(ctx, payload)
+
+	case "audio.extract.upload.chunk":
+		return c.handleAudioExtractUploadChunk(ctx, payload)
+
+	case "audio.extract.upload.finish":
+		return c.handleAudioExtractUploadFinish(ctx, payload)
+
+	case "audio.extract.probe":
+		return c.handleAudioExtractProbe(ctx, payload)
+
+	case "audio.extract.sam3_preview":
+		return c.handleAudioExtractSam3Preview(ctx, payload)
+
+	case "audio.extract.cache.status":
+		return c.handleAudioExtractCacheStatus(ctx, payload)
+
+	case "audio.extract.cache.clear":
+		return c.handleAudioExtractCacheClear(ctx, payload)
+
+	case "audio.extract.capabilities":
+		return c.handleAudioExtractCapabilities(payload)
 
 	case "runtime.share_policy":
 		return c.handleRuntimeSharePolicy(ctx, payload)

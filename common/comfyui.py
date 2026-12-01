@@ -29,6 +29,8 @@ MAX_WORKFLOW_NESTING_DEPTH = 32
 MAX_OUTPUT_BYTES = 512 * 1024 * 1024  # 512 MiB
 MAX_IMAGE_INPUT_BYTES = 16 * 1024 * 1024  # 16 MiB
 MAX_AUDIO_INPUT_BYTES = 64 * 1024 * 1024  # 64 MiB
+MAX_MEDIA_EXTRACT_INPUT_BYTES = 512 * 1024 * 1024  # 512 MiB
+MAX_MEDIA_EXTRACT_CHUNK_BYTES = 6 * 1024 * 1024  # 6 MiB per chunk (4 MiB raw default)
 MAX_OVERRIDE_STRING_LENGTH = 200_000
 
 ALLOWED_OUTPUT_MIME: dict[str, tuple[Literal["image", "video", "audio"], str]] = {
@@ -54,6 +56,27 @@ ALLOWED_INPUT_EXTENSIONS: set[str] = {
     "flac",
     "ogg",
     "m4a",
+}
+
+ALLOWED_VIDEO_INPUT_EXTENSIONS: set[str] = {
+    "mp4",
+    "mov",
+    "mkv",
+    "webm",
+    "m4v",
+}
+
+ALLOWED_AUDIO_EXTRACT_INPUT_EXTENSIONS: set[str] = {
+    "wav",
+    "mp3",
+    "flac",
+    "ogg",
+    "m4a",
+    "mp4",
+    "mov",
+    "mkv",
+    "webm",
+    "m4v",
 }
 
 ALLOWED_MODEL_TARGET_DIRS: tuple[str, ...] = (
@@ -408,9 +431,13 @@ class ComfyTtsEngineSpec(BaseModel):
 
 class ComfyPipelineSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    kind: Literal["comfy_standard", "digital_human", "fashion_tryon", "anime_drama"] = (
-        "comfy_standard"
-    )
+    kind: Literal[
+        "comfy_standard",
+        "digital_human",
+        "fashion_tryon",
+        "anime_drama",
+        "audio_extract",
+    ] = "comfy_standard"
     video_backend: Literal[
         "infinitetalk",
         "longcat_avatar",
@@ -1403,6 +1430,193 @@ class ColabOneAnimeEpisodeSpec(BaseModel):
             if sc.scene_id in seen_scenes:
                 raise ValueError(f"场次编号重复：{sc.scene_id!r}")
             seen_scenes.add(sc.scene_id)
+        return self
+
+
+class ColabOneAudioExtractPoint(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    x: float = Field(ge=0.0, le=1.0)
+    y: float = Field(ge=0.0, le=1.0)
+    label: Literal[0, 1] = 1
+
+
+class ColabOneAudioExtractVisualPrompt(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    mode: Literal["none", "face_cards", "sam3_canvas"] = "none"
+    frame_sec: float = Field(default=0.0, ge=0.0, le=86400.0)
+    points: list[ColabOneAudioExtractPoint] = Field(default_factory=list, max_length=32)
+    box: list[float] | None = Field(default=None, min_length=4, max_length=4)
+    text_hint: str = Field(default="", max_length=240)
+    face_track_ids: list[str] = Field(default_factory=list, max_length=8)
+    face_bboxes: list[list[float]] = Field(default_factory=list, max_length=8)
+
+    @field_validator("box")
+    @classmethod
+    def _valid_box(cls, val: list[float] | None) -> list[float] | None:
+        if val is None:
+            return None
+        x1, y1, x2, y2 = val
+        if not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0):
+            raise ValueError("画布框选坐标必须在 [0, 1] 范围内且满足 x1 < x2、y1 < y2")
+        return val
+
+    @field_validator("face_bboxes")
+    @classmethod
+    def _valid_face_bboxes(cls, val: list[list[float]]) -> list[list[float]]:
+        out: list[list[float]] = []
+        for b in val:
+            if not isinstance(b, list) or len(b) != 4:
+                raise ValueError("人物框坐标必须包含 4 个归一化数值")
+            x1, y1, x2, y2 = [float(v) for v in b]
+            if not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0):
+                raise ValueError("人物框坐标必须在 [0, 1] 范围内且满足 x1 < x2、y1 < y2")
+            out.append([x1, y1, x2, y2])
+        return out
+
+    @field_validator("face_track_ids")
+    @classmethod
+    def _valid_face_ids(cls, val: list[str]) -> list[str]:
+        out: list[str] = []
+        for item in val:
+            cleaned = str(item or "").strip()
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", cleaned):
+                raise ValueError(f"非法的人物编号：{item!r}")
+            if cleaned not in out:
+                out.append(cleaned)
+        return out
+
+
+class ColabOneAudioExtractSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    scene_mode: Literal[
+        "cinema_drama",
+        "anime_voice",
+        "music_mv",
+        "universal_prompt",
+    ] = "cinema_drama"
+    quality_tier: Literal["high_fidelity", "ceiling_ensemble"] = "ceiling_ensemble"
+    extraction_targets: Literal[
+        "all_stems_and_speakers",
+        "speakers_only",
+        "gender_split",
+        "target_speaker_ref",
+        "visual_face_av_tse",
+        "visual_sam3_audio",
+        "text_prompt_sound",
+        "instruments_6stem",
+        "dialogue_bgm_sfx",
+    ] = "all_stems_and_speakers"
+    gender_filter: Literal["all", "male_only", "female_only", "split_both"] = "all"
+    text_prompt: str = Field(default="", max_length=400)
+    tse_engine: Literal["voiceprint_hybrid", "solospeech"] = "voiceprint_hybrid"
+    start_sec: float = Field(default=0.0, ge=0.0, le=86400.0)
+    end_sec: float = Field(default=0.0, ge=0.0, le=86400.0)
+    dereverb_enabled: bool = True
+    enhance_48k: bool = True
+    super_res_48k: bool = True
+    remove_crowd: bool = False
+    auto_asr_golden: bool = True
+    output_format: Literal["wav", "flac"] = "wav"
+    max_speakers: int = Field(default=0, ge=0, le=20)
+    window_seconds: float = Field(default=45.0, ge=15.0, le=120.0)
+    visual_prompt: ColabOneAudioExtractVisualPrompt = Field(
+        default_factory=ColabOneAudioExtractVisualPrompt
+    )
+
+    @model_validator(mode="after")
+    def _valid_clip_range(self) -> ColabOneAudioExtractSpec:
+        if self.end_sec > 0.0 and self.end_sec <= self.start_sec:
+            raise ValueError("结束裁切时间必须大于开始裁切时间")
+        return self
+
+
+class ColabOneAudioExtractUploadInitRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    filename: str = Field(min_length=1, max_length=255)
+    total_size: int = Field(ge=1, le=MAX_MEDIA_EXTRACT_INPUT_BYTES)
+    sha256: str = Field(default="", max_length=64)
+    owner_scope: str = Field(default="host", max_length=80)
+
+    @field_validator("owner_scope")
+    @classmethod
+    def _valid_owner_scope(cls, val: str) -> str:
+        s = str(val or "host").strip()
+        if not s:
+            return "host"
+        if not re.fullmatch(r"(?:host|share:[a-z0-9]{8,32})", s):
+            raise ValueError("上传作用域标识格式不合法")
+        return s
+
+    @field_validator("sha256")
+    @classmethod
+    def _valid_sha(cls, val: str) -> str:
+        s = val.strip().lower()
+        if s and not re.fullmatch(r"[0-9a-f]{64}", s):
+            raise ValueError("sha256 必须为 64 位十六进制字符串")
+        return s
+
+
+class ColabOneAudioExtractUploadChunkRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    upload_id: str = Field(pattern=r"^[a-f0-9]{16,64}$")
+    offset: int = Field(ge=0, le=MAX_MEDIA_EXTRACT_INPUT_BYTES)
+    data: str = Field(min_length=1)
+
+
+class ColabOneAudioExtractUploadFinishRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    upload_id: str = Field(pattern=r"^[a-f0-9]{16,64}$")
+    sha256: str = Field(default="", max_length=64)
+
+    @field_validator("sha256")
+    @classmethod
+    def _valid_sha(cls, val: str) -> str:
+        s = val.strip().lower()
+        if s and not re.fullmatch(r"[0-9a-f]{64}", s):
+            raise ValueError("sha256 必须为 64 位十六进制字符串")
+        return s
+
+
+class ColabOneAudioExtractProbeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    media_input_id: str = Field(pattern=r"^[a-f0-9]{16,64}$")
+    start_sec: float = Field(default=0.0, ge=0.0, le=86400.0)
+    end_sec: float = Field(default=0.0, ge=0.0, le=86400.0)
+    detect_faces: bool = True
+    max_keyframes: int = Field(default=8, ge=1, le=16)
+    task_id: str = Field(default="", max_length=64)
+
+    @model_validator(mode="after")
+    def _valid_probe_range(self) -> ColabOneAudioExtractProbeRequest:
+        if self.end_sec > 0.0 and self.end_sec <= self.start_sec:
+            raise ValueError("结束裁切时间必须大于开始裁切时间")
+        return self
+
+
+class ColabOneAudioExtractSam3PreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    media_input_id: str = Field(pattern=r"^[a-f0-9]{16,64}$")
+    frame_sec: float = Field(default=0.0, ge=0.0, le=86400.0)
+    points: list[ColabOneAudioExtractPoint] = Field(default_factory=list, max_length=32)
+    box: list[float] | None = Field(default=None, min_length=4, max_length=4)
+    text_hint: str = Field(default="", max_length=240)
+    hf_token: str = Field(default="", max_length=512)
+    task_id: str = Field(default="", max_length=64)
+
+    @field_validator("box")
+    @classmethod
+    def _valid_preview_box(cls, val: list[float] | None) -> list[float] | None:
+        if val is None:
+            return None
+        x1, y1, x2, y2 = val
+        if not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0):
+            raise ValueError("画布框选坐标必须在 [0, 1] 范围内且满足 x1 < x2、y1 < y2")
+        return val
+
+    @model_validator(mode="after")
+    def _has_any_prompt(self) -> ColabOneAudioExtractSam3PreviewRequest:
+        if not self.points and self.box is None and not self.text_hint.strip():
+            raise ValueError("请至少提供一个画布标点、框选区域或文本提示")
         return self
 
 

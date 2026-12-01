@@ -44,6 +44,9 @@ var (
 		"anime.projects.save":          true,
 		"anime.keyframe.generate":      true,
 		"anime.keyframe.edit":          true,
+		"audio.library.save":           true,
+		"audio.library.import_output":  true,
+		"audio.extract.upload.chunk":   true,
 	}
 )
 

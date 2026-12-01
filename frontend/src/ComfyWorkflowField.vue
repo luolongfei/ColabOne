@@ -14,6 +14,7 @@ import {
 import {
   PhArrowCounterClockwise,
   PhImage,
+  PhMusicNotes,
   PhPlay,
   PhSpeakerHigh,
   PhStop,
@@ -81,6 +82,7 @@ const emit = defineEmits<{
   "field-blur": [field: WorkflowField];
   "media-select": [field: WorkflowField, file: File];
   "media-clear": [field: WorkflowField];
+  "audio-library-pick": [field: WorkflowField];
   "update:voice-preview-text": [string];
   "voice-preview-reset": [];
   "voice-preview-play": [];
@@ -568,9 +570,22 @@ function onMediaDrop(event: DragEvent) {
             >*</span
           >
         </span>
-        <small v-if="nodeMeta" class="co-comfy-field-node">
-          {{ nodeMeta }}
-        </small>
+        <div class="co-comfy-field-label-right">
+          <AButton
+            v-if="field.field_type === 'audio'"
+            size="small"
+            type="link"
+            class="co-comfy-audio-lib-pick-btn"
+            :disabled="!!uploading || !!disabled"
+            @click="emit('audio-library-pick', field)"
+          >
+            <template #icon><PhMusicNotes :size="13" /></template>
+            {{ t("audioLib.pickFromLibraryBtn") }}
+          </AButton>
+          <small v-if="nodeMeta" class="co-comfy-field-node">
+            {{ nodeMeta }}
+          </small>
+        </div>
       </div>
 
       <label
@@ -1259,6 +1274,18 @@ function onMediaDrop(event: DragEvent) {
   font-size: 13px;
   font-weight: 550;
   color: var(--co-text);
+}
+
+.co-comfy-field-label-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.co-comfy-audio-lib-pick-btn {
+  padding: 0 4px;
+  height: auto;
+  font-size: 12px;
 }
 
 .co-comfy-field-required {

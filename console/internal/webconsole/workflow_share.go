@@ -3866,6 +3866,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 	allowsDH := allowsDigitalHumanWorkflow(expandedIDs)
 	allowsFashion := allowedSet["fashion-tryon-h3"]
 	allowsAnime := allowedSet["anime-drama-2d"]
+	allowsAudioExtract := allowedSet["audio-extract-studio"]
 
 	payload := req.Payload
 	if payload == nil {
@@ -3938,6 +3939,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 	if rec.Paused {
 		switch action {
 		case "ai.providers.get", "fashion.models.list", "fashion.models.asset",
+			"audio.library.list", "audio.library.asset", "audio.extract.capabilities",
 			"comfyui.tts.preview.cache.lookup", "comfyui.tts.preview.cache.read",
 			"comfyui.output.asset", "workflow.presets.list":
 			// Read-only commands allowed while paused.
@@ -4096,6 +4098,16 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 				}
 			}
 		}
+		if rawOverrides, hasOv := cleanPayload["overrides"]; hasOv && rawOverrides != nil {
+			if ovMap, ok := rawOverrides.(map[string]any); ok {
+				if mid := strings.TrimSpace(shareAsString(ovMap["pipeline.media_input_id"])); mid != "" {
+					if !w.ownsInputForShare(shareID, mid) {
+						writeJSONError(rw, http.StatusForbidden, "无权使用该音视频媒体输入素材")
+						return
+					}
+				}
+			}
+		}
 
 		// Inspect pre-run host state for exclusive workload / auto_release protection,
 		// workflow override schema validation, and pre-existing outputs (fail closed).
@@ -4154,6 +4166,13 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			}
 			if guestRequestUsesFashionPoseStudio(cleanPayload) && !runtimeExplicitlySupportsCapability(rt, "comfyui_fashion_pose_studio") {
 				writeJSONError(rw, http.StatusBadRequest, "宿主机当前算力版本暂不支持姿势工作台与姿势参考图功能，请联系分享者升级算力服务后再试")
+				return
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(shareAsString(rt["state"])), "ready") &&
+			strings.EqualFold(strings.TrimSpace(shareAsString(shareAsMap(targetWF["pipeline"])["kind"])), "audio_extract") {
+			if !runtimeExplicitlySupportsCapability(rt, "comfyui_audio_extract") {
+				writeJSONError(rw, http.StatusBadRequest, "宿主机当前算力版本暂不支持万能声音提取工作流，请联系分享者升级算力服务后再试")
 				return
 			}
 		}
@@ -4735,6 +4754,168 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			defer releaseUploadSlot()
 		}
 		scoped := cloneShallowMap(payload)
+		scoped["_share_id"] = shareID
+		scoped["_forbid_loopback"] = forbidLoopback
+		scoped["_share_task_id"] = taskID
+		scoped["_share_runtime_id"] = hostRuntimeID
+		if err := requestCtx.Err(); err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		res, err := w.opts.CallBridge(requestCtx, action, scoped)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		writeRawJSON(res)
+		return
+
+	case "audio.library.list", "audio.library.save", "audio.library.update",
+		"audio.library.delete", "audio.library.asset", "audio.library.import_output",
+		"audio.library.apply_to_anime_cast":
+		if action == "audio.library.apply_to_anime_cast" && !allowsAnime {
+			writeJSONError(rw, http.StatusForbidden, "当前分享链接未授权 2D 动漫 / 漫剧工坊")
+			return
+		}
+		if action == "audio.library.import_output" {
+			outID := strings.TrimSpace(shareAsString(payload["output_id"]))
+			rawInline := strings.TrimSpace(shareAsString(payload["data"]))
+			if rawInline == "" && (outID == "" || !w.ownsOutputForShare(shareID, outID)) {
+				writeJSONError(rw, http.StatusForbidden, "无权导入该音频输出")
+				return
+			}
+		}
+		if (action == "audio.library.save" || action == "audio.library.import_output") && releaseUploadSlot == nil {
+			var acquired bool
+			releaseUploadSlot, acquired = w.acquireShareUploadSlot(r.Context())
+			if !acquired {
+				rw.Header().Set("Retry-After", "2")
+				writeJSONError(rw, http.StatusTooManyRequests, "当前上传任务较多，请稍后再试")
+				return
+			}
+			defer releaseUploadSlot()
+		}
+		scoped := cloneShallowMap(payload)
+		delete(scoped, "delete_drive")
+		scoped["_share_id"] = shareID
+		scoped["_forbid_loopback"] = forbidLoopback
+		res, err := w.opts.CallBridge(r.Context(), action, scoped)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		writeRawJSON(res)
+		return
+
+	case "audio.extract.capabilities":
+		if !allowsAudioExtract {
+			writeJSONError(rw, http.StatusForbidden, "当前分享链接未授权万能声音提取工作流")
+			return
+		}
+		scoped := map[string]any{"_share_id": shareID}
+		res, err := w.opts.CallBridge(r.Context(), action, scoped)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		writeRawJSON(res)
+		return
+
+	case "audio.extract.upload.init", "audio.extract.upload.chunk", "audio.extract.upload.finish":
+		if !allowsAudioExtract {
+			writeJSONError(rw, http.StatusForbidden, "当前分享链接未授权万能声音提取工作流")
+			return
+		}
+		if status, msg := checkShareGPUAllowed(rec, false, false); status != 0 {
+			writeJSONError(rw, status, msg)
+			return
+		}
+		if action != "audio.extract.upload.init" {
+			uid := strings.TrimSpace(shareAsString(payload["upload_id"]))
+			if uid == "" || !w.ownsInputForShare(shareID, uid) {
+				writeJSONError(rw, http.StatusForbidden, "无权操作该上传会话")
+				return
+			}
+		}
+		if releaseUploadSlot == nil {
+			var acquired bool
+			releaseUploadSlot, acquired = w.acquireShareUploadSlot(r.Context())
+			if !acquired {
+				rw.Header().Set("Retry-After", "2")
+				writeJSONError(rw, http.StatusTooManyRequests, "当前上传任务较多，请稍后再试")
+				return
+			}
+			defer releaseUploadSlot()
+		}
+		scoped := cloneShallowMap(payload)
+		scoped["_share_id"] = shareID
+		res, err := w.opts.CallBridge(r.Context(), action, scoped)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		var parsed map[string]any
+		if json.Unmarshal([]byte(res), &parsed) == nil && parsed != nil {
+			if uid := strings.TrimSpace(shareAsString(parsed["upload_id"])); outputIDRe.MatchString(uid) {
+				w.recordShareInput(shareID, uid)
+			}
+			if mid := strings.TrimSpace(shareAsString(parsed["media_input_id"])); outputIDRe.MatchString(mid) {
+				w.recordShareInput(shareID, mid)
+			}
+		}
+		writeRawJSON(res)
+		return
+
+	case "audio.extract.probe", "audio.extract.sam3_preview":
+		if !allowsAudioExtract {
+			writeJSONError(rw, http.StatusForbidden, "当前分享链接未授权万能声音提取工作流")
+			return
+		}
+		mid := strings.TrimSpace(shareAsString(payload["media_input_id"]))
+		if mid == "" || !w.ownsInputForShare(shareID, mid) {
+			writeJSONError(rw, http.StatusForbidden, "无权解析该音视频素材")
+			return
+		}
+		if status, msg := checkShareGPUAllowed(rec, false, false); status != 0 {
+			writeJSONError(rw, status, msg)
+			return
+		}
+		requestCtx, taskID, err := w.beginShareFashionModelTask(r.Context(), shareID, "", false)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		defer w.finishShareFashionModelTask(taskID)
+		snapRaw, snapErr := w.opts.CallBridge(requestCtx, "snapshot", nil)
+		if snapErr != nil {
+			writeBridgeErr(snapErr)
+			return
+		}
+		var snap map[string]any
+		if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+			writeJSONError(rw, http.StatusServiceUnavailable, "无法确认宿主机当前运行状态，请稍后再试")
+			return
+		}
+		rt := shareAsMap(snap["runtime"])
+		if strings.TrimSpace(shareAsString(rt["state"])) != "ready" {
+			writeJSONError(rw, http.StatusBadRequest, "当前算力服务暂未就绪，请先启动云端 GPU")
+			return
+		}
+		if !runtimeExplicitlySupportsCapability(rt, "comfyui_audio_extract_task_id") {
+			writeJSONError(rw, http.StatusBadRequest, "宿主机当前算力版本暂不支持分享声音提取任务管理，请联系分享者升级算力服务后再试")
+			return
+		}
+		hostRuntimeID := strings.TrimSpace(shareAsString(rt["id"]))
+		if err := w.bindShareFashionModelTaskRuntime(taskID, hostRuntimeID); err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		if action == "audio.extract.sam3_preview" && isHostBusyWithExclusiveWorkload(rt) {
+			writeJSONError(rw, http.StatusConflict, "云端算力当前正忙，暂不可执行该操作，请稍后再试")
+			return
+		}
+		scoped := cloneShallowMap(payload)
+		delete(scoped, "hf_token")
 		scoped["_share_id"] = shareID
 		scoped["_forbid_loopback"] = forbidLoopback
 		scoped["_share_task_id"] = taskID

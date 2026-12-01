@@ -119,6 +119,8 @@ def test_status_and_snapshot_report_protocol_7_and_comfyui_capabilities(
             "comfyui_anime_drama",
             "comfyui_anime_gen",
             "comfyui_anime_gen_task_id",
+            "comfyui_audio_extract",
+            "comfyui_audio_extract_task_id",
         ]
         assert "comfyui" in st
         assert "live_studio" in st

@@ -227,6 +227,11 @@ type ColabOneController struct {
 	animeProjectsIndex *colabOneAnimeProjectsIndex
 	shareAnimeProjects map[string]*colabOneAnimeProjectsIndex
 
+	audioLibraryOpSem chan struct{}
+	audioLibraryMu    sync.Mutex
+	audioLibraryIndex *colabOneAudioLibraryIndex
+	shareAudioLibrary map[string]*colabOneAudioLibraryIndex
+
 	provenanceMu      sync.Mutex
 	provenanceStore   *colabOneOutputProvenanceStore
 	workflowPresetsMu sync.Mutex

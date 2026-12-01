@@ -96,6 +96,9 @@ func colabOneMethodTimeout(method string) time.Duration {
 		"anime.cast.list", "anime.cast.delete", "anime.cast.asset",
 		"anime.projects.list", "anime.projects.get", "anime.projects.delete", "anime.projects.asset",
 		"anime.cache.status",
+		"audio.library.list", "audio.library.update", "audio.library.delete", "audio.library.asset",
+		"audio.library.apply_to_anime_cast", "audio.extract.capabilities", "audio.extract.cache.status",
+		"audio.extract.upload.init",
 		"workflow.presets.list", "workflow.presets.save", "workflow.presets.delete",
 		"runtime.share_policy", "runtime.share_force_release",
 		"share.cleanup", "share.guest_config.summary":
@@ -118,7 +121,10 @@ func colabOneMethodTimeout(method string) time.Duration {
 		"drive.connect", "drive.sync", "auth.colab.auto", "comfyui.output.asset",
 		"comfyui.output.export_drive", "comfyui.draft.media.save", "comfyui.draft.media.read",
 		"fashion.models.save", "fashion.models.drive.sync", "fashion.tryon.run_api",
-		"anime.cast.save", "anime.projects.save", "anime.cache.clear":
+		"anime.cast.save", "anime.projects.save", "anime.cache.clear",
+		"audio.library.save", "audio.library.import_output", "audio.library.drive.sync",
+		"audio.extract.upload.chunk", "audio.extract.upload.finish",
+		"audio.extract.probe", "audio.extract.sam3_preview", "audio.extract.cache.clear":
 		return 300 * time.Second
 	case "comfyui.input.upload", "comfyui.live.avatars.clip.upload", "comfyui.live.driving.upload":
 		// 300s upload RPC + RefreshRemote headroom.

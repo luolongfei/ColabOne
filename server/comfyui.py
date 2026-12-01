@@ -1351,6 +1351,7 @@ from server.digital_human import (
     resolve_longcat_native_preset,
 )
 from server.anime_drama import ColabOneAnimeDramaRunner
+from server.audio_extract import ColabOneAudioExtractRunner
 from server.fashion_model_gen import ColabOneFashionModelGenRunner
 from server.fashion_tryon import ColabOneFashionTryOnRunner
 from server.tts_engines import ColabOneRemoteTtsRunner
@@ -1431,6 +1432,7 @@ class ColabOneComfyManager:
         self.fashion_tryon = ColabOneFashionTryOnRunner(self)
         self.fashion_model_gen = ColabOneFashionModelGenRunner(self)
         self.anime_drama = ColabOneAnimeDramaRunner(self, self.tts)
+        self.audio_extract = ColabOneAudioExtractRunner(self)
 
     def is_installed(self) -> bool:
         marker = self.install_dir / ".complete"
@@ -1952,6 +1954,11 @@ class ColabOneComfyManager:
     def stop_server(self) -> None:
         if callable(getattr(self.tts, "cancel_prefetch_and_release_warm_worker", None)):
             self.tts.cancel_prefetch_and_release_warm_worker("comfy_stop_server")
+        if getattr(self, "audio_extract", None) is not None:
+            try:
+                self.audio_extract.env_mgr.cancel_active_workers()
+            except Exception:
+                pass
         try:
             self.canvas.stop()
         finally:
@@ -2148,6 +2155,14 @@ class ColabOneComfyManager:
             return
         if pipeline_kind == "anime_drama":
             self.anime_drama.ensure_ready(
+                task,
+                wf,
+                hf_token=hf_token,
+                progress_range=progress_range,
+            )
+            return
+        if pipeline_kind == "audio_extract":
+            self.audio_extract.ensure_ready(
                 task,
                 wf,
                 hf_token=hf_token,
@@ -2951,6 +2966,8 @@ class ColabOneComfyManager:
                 return self.fashion_tryon.run(task, wf, req, resolved_inputs)
             if (wf.get("pipeline") or {}).get("kind") == "anime_drama":
                 return self.anime_drama.run(task, wf, req, resolved_inputs)
+            if (wf.get("pipeline") or {}).get("kind") == "audio_extract":
+                return self.audio_extract.run(task, wf, req, resolved_inputs)
 
             self.ensure_template_ready(task, wf, hf_token=hf_token)
             task.check()
