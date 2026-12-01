@@ -65,7 +65,6 @@ import {
 import {
   PhArrowSquareOut,
   PhCaretRight,
-  PhCloud,
   PhCloudArrowUp,
   PhCloudCheck,
   PhDotsThree,
@@ -76,6 +75,7 @@ import {
   PhVideoCamera,
   PhWaveform,
 } from "@phosphor-icons/vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
 import { buildColabOnePrivacyContext } from "./colabOnePrivacy";
@@ -383,8 +383,7 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
           :class="{ 'is-connected': driveConnected || !!exportResult }"
           aria-hidden="true"
         >
-          <PhCloudCheck v-if="driveConnected || exportResult" :size="18" weight="duotone" />
-          <PhCloudArrowUp v-else :size="18" weight="duotone" />
+          <ColabOneBrandIcon name="google-drive" :size="18" />
         </span>
         <span class="co-drive-modal-title-text">
           {{
@@ -450,7 +449,7 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
       <!-- STATE 1: Export Completed -->
       <div v-if="exportResult" class="co-drive-state-card is-success" role="status">
         <div class="co-drive-state-head">
-          <PhCloudCheck :size="20" weight="fill" class="co-drive-state-icon" />
+          <ColabOneBrandIcon name="google-drive" :size="20" class="co-drive-state-icon" />
           <strong>
             {{
               exportResult.alreadyExists
@@ -489,6 +488,7 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
             <span>{{ t("comfy.driveModalAuthStep1") }}</span>
             <div v-if="state.account.email" class="co-drive-account-row">
               <span class="co-drive-account-chip">
+                <ColabOneBrandIcon name="google" :size="13" />
                 <ColabOnePrivacyText
                   :text="state.account.email"
                   kind="email"
@@ -582,7 +582,7 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
       <!-- STATE 6: Drive Connected & Ready -->
       <div v-else-if="driveConnected" class="co-drive-state-card is-success">
         <div class="co-drive-state-head">
-          <PhCloudCheck :size="20" weight="fill" class="co-drive-state-icon" />
+          <ColabOneBrandIcon name="google-drive" :size="20" class="co-drive-state-icon" />
           <strong>{{ t("comfy.driveModalConnectedTitle") }}</strong>
         </div>
         <p class="co-drive-state-desc">
@@ -720,7 +720,7 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
                   size="small"
                   @click="emit('open-url', GCP_CONSOLE_URL)"
                 >
-                  <template #icon><PhArrowSquareOut :size="14" /></template>
+                  <template #icon><ColabOneBrandIcon name="google-cloud" :size="14" /></template>
                   {{ t("settings.driveOpenGcpConsole") }}
                 </AButton>
                 <AButton
@@ -744,7 +744,7 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
       <div class="co-drive-modal-footer">
         <template v-if="exportResult">
           <AButton @click="emit('open-url', GOOGLE_DRIVE_HOME_URL)">
-            <template #icon><PhArrowSquareOut :size="14" /></template>
+            <template #icon><ColabOneBrandIcon name="google-drive" :size="14" /></template>
             {{ t("comfy.driveOpenGoogleDrive") }}
           </AButton>
           <AButton type="primary" @click="requestClose">
@@ -910,7 +910,7 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
 
         <template v-else-if="driveConnected">
           <AButton @click="emit('open-url', GOOGLE_DRIVE_HOME_URL)">
-            <template #icon><PhArrowSquareOut :size="14" /></template>
+            <template #icon><ColabOneBrandIcon name="google-drive" :size="14" /></template>
             {{ t("comfy.driveOpenGoogleDrive") }}
           </AButton>
           <AButton
@@ -968,7 +968,7 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
             :disabled="Boolean(state.operation)"
             @click="emit('connect')"
           >
-            <template #icon><PhCloud :size="15" /></template>
+            <template #icon><ColabOneBrandIcon name="google-drive" :size="15" badge="rounded" /></template>
             {{
               isAutoReleasePurpose
                 ? state.setup.drive_headless
@@ -1003,8 +1003,8 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
   width: 28px;
   height: 28px;
   border-radius: 8px;
-  background: var(--co-selected);
-  color: var(--co-accent);
+  background: var(--co-subtle);
+  border: 1px solid var(--co-border-secondary);
   display: grid;
   place-items: center;
   flex-shrink: 0;
@@ -1012,11 +1012,7 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
 
 .co-drive-modal-icon.is-connected {
   background: var(--co-success-bg);
-  color: var(--co-success-text);
-}
-
-:root[data-theme="dark"] .co-drive-modal-icon:not(.is-connected) {
-  color: var(--co-accent-strong);
+  border-color: var(--co-success-border);
 }
 
 .co-drive-modal-title-text {
@@ -1224,6 +1220,7 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
 .co-drive-account-chip {
   display: inline-flex;
   align-items: center;
+  gap: 6px;
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;

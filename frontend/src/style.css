@@ -1678,6 +1678,21 @@ input.co-privacy-masked-input.is-peeking.ant-input {
   align-items: center;
 }
 
+.co-brand-inline-opt,
+.co-live-select-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ant-tag.co-brand-tag-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .co-sk-reveal,
   .co-select-overflow-tooltip.is-positioned.is-top,

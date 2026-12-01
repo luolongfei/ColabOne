@@ -72,6 +72,11 @@ import {
 } from "./colabOnePrivacy";
 import { attachColabOneRightDrawerSwipe } from "./colabOneDrawerSwipe";
 import { registerColabOneOverlayBack } from "./colabOneMobileHistory";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
+import {
+  resolveColabOneEngineBrand,
+  resolveColabOneProvenanceBrand,
+} from "./colabOneBrandIcons";
 import { colabOneExtractTunnelToken } from "./colabOneSecretToken";
 import {
   colabOneShareAlbumCanExportToDrive,
@@ -92,7 +97,6 @@ import {
   PhCheck,
   PhCheckCircle,
   PhClock,
-  PhCloud,
   PhCloudArrowDown,
   PhCloudArrowUp,
   PhCloudCheck,
@@ -12690,7 +12694,7 @@ defineExpose({
     >
       <div class="co-comfy-engine-head">
         <div class="co-comfy-engine-icon" aria-hidden="true">
-          <PhTreeStructure :size="22" />
+          <ColabOneBrandIcon name="comfyui" :size="22" />
         </div>
 
         <div class="co-comfy-engine-meta">
@@ -13447,7 +13451,7 @@ defineExpose({
                   :size="20"
                   weight="duotone"
                 />
-                <PhTreeStructure v-else :size="20" weight="duotone" />
+                <ColabOneBrandIcon v-else name="comfyui" :size="18" />
               </div>
 
               <div class="co-comfy-wf-card-heading">
@@ -13893,7 +13897,7 @@ defineExpose({
                         :size="20"
                         weight="duotone"
                       />
-                      <PhTreeStructure v-else :size="20" weight="duotone" />
+                      <ColabOneBrandIcon v-else name="comfyui" :size="18" />
                     </div>
 
                     <div class="co-comfy-wf-card-heading">
@@ -14159,7 +14163,13 @@ defineExpose({
 
             <div class="co-comfy-canvas-grid">
               <!-- Fixed-Domain Tunnel & Lifecycle Card -->
-              <ACard class="co-comfy-card" :title="t('comfy.canvasConfigTitle')">
+              <ACard class="co-comfy-card">
+                <template #title>
+                  <span class="co-comfy-card-title-brand">
+                    <ColabOneBrandIcon name="cloudflare" :size="17" />
+                    <span>{{ t("comfy.canvasConfigTitle") }}</span>
+                  </span>
+                </template>
                 <div class="co-comfy-named-fields">
                   <p class="co-comfy-canvas-help">
                     {{ t("comfy.canvasConfigDesc") }}
@@ -14221,6 +14231,7 @@ defineExpose({
                           class="co-inline-link co-comfy-inline-link"
                           @click="openExternalURL('https://one.dash.cloudflare.com/')"
                         >
+                          <ColabOneBrandIcon name="cloudflare" :size="14" />
                           {{ t("api.openDashboard") }}
                           <PhArrowSquareOut :size="14" />
                         </AButton>
@@ -14564,7 +14575,7 @@ defineExpose({
               :size="16"
               weight="duotone"
             />
-            <PhTreeStructure v-else :size="16" weight="duotone" />
+            <ColabOneBrandIcon v-else name="comfyui" :size="15" />
           </span>
           <span class="co-comfy-drawer-title-text">
             {{
@@ -14875,7 +14886,12 @@ defineExpose({
               <span class="co-comfy-engine-option-head">
                 <span class="co-comfy-engine-option-title-group">
                   <strong class="co-comfy-engine-option-title">
-                    {{ formatDigitalHumanEngineTitle(engineWf) }}
+                    <ColabOneBrandIcon
+                      v-if="resolveColabOneEngineBrand(engineWf.pipeline?.video_backend || engineWf.id)"
+                      :name="resolveColabOneEngineBrand(engineWf.pipeline?.video_backend || engineWf.id)!"
+                      :size="15"
+                    />
+                    <span>{{ formatDigitalHumanEngineTitle(engineWf) }}</span>
                   </strong>
                   <span
                     v-if="isDigitalHumanEngineRecommendedBadgeShown(engineWf)"
@@ -14936,6 +14952,12 @@ defineExpose({
                       class="co-comfy-wf-spec-icon"
                       aria-hidden="true"
                     />
+                    <ColabOneBrandIcon
+                      v-else-if="badge.kind === 'engine' && resolveColabOneEngineBrand(badge.value)"
+                      :name="resolveColabOneEngineBrand(badge.value)!"
+                      :size="11"
+                      class="co-comfy-wf-spec-icon"
+                    />
                     <span class="co-comfy-wf-spec-copy"
                       ><span
                         v-if="badge.label"
@@ -14995,9 +15017,10 @@ defineExpose({
               "
               @click="selectFashionRunEngine('colab_minimax')"
             >
-              <span class="co-fashion-engine-pill-title">{{
-                t("comfy.fashionRunEngineColab")
-              }}</span>
+              <span class="co-fashion-engine-pill-title">
+                <ColabOneBrandIcon name="minimax" :size="14" />
+                <span>{{ t("comfy.fashionRunEngineColab") }}</span>
+              </span>
               <span class="co-fashion-engine-pill-sub">{{
                 t("comfy.fashionRunEngineColabSub")
               }}</span>
@@ -15016,9 +15039,10 @@ defineExpose({
               "
               @click="selectFashionRunEngine('colab_flux2')"
             >
-              <span class="co-fashion-engine-pill-title">{{
-                t("comfy.fashionRunEngineFlux2")
-              }}</span>
+              <span class="co-fashion-engine-pill-title">
+                <ColabOneBrandIcon name="flux" :size="14" />
+                <span>{{ t("comfy.fashionRunEngineFlux2") }}</span>
+              </span>
               <span class="co-fashion-engine-pill-sub">{{
                 t("comfy.fashionRunEngineFlux2Sub")
               }}</span>
@@ -15037,9 +15061,10 @@ defineExpose({
               "
               @click="selectFashionRunEngine('colab_qwen_edit')"
             >
-              <span class="co-fashion-engine-pill-title">{{
-                t("comfy.fashionRunEngineQwenEdit")
-              }}</span>
+              <span class="co-fashion-engine-pill-title">
+                <ColabOneBrandIcon name="qwen" :size="14" />
+                <span>{{ t("comfy.fashionRunEngineQwenEdit") }}</span>
+              </span>
               <span class="co-fashion-engine-pill-sub">{{
                 t("comfy.fashionRunEngineQwenEditSub")
               }}</span>
@@ -15055,9 +15080,10 @@ defineExpose({
               :disabled="submittingRun || hasUploadingField"
               @click="selectFashionRunEngine('api_volcengine')"
             >
-              <span class="co-fashion-engine-pill-title">{{
-                t("comfy.fashionRunEngineVolc")
-              }}</span>
+              <span class="co-fashion-engine-pill-title">
+                <ColabOneBrandIcon name="volcengine" :size="14" />
+                <span>{{ t("comfy.fashionRunEngineVolc") }}</span>
+              </span>
               <span class="co-fashion-engine-pill-sub">{{
                 t("comfy.fashionRunEngineApiZeroGpuSub")
               }}</span>
@@ -15073,9 +15099,10 @@ defineExpose({
               :disabled="submittingRun || hasUploadingField"
               @click="selectFashionRunEngine('api_openai')"
             >
-              <span class="co-fashion-engine-pill-title">{{
-                t("comfy.fashionRunEngineOpenAI")
-              }}</span>
+              <span class="co-fashion-engine-pill-title">
+                <ColabOneBrandIcon name="openai" :size="14" />
+                <span>{{ t("comfy.fashionRunEngineOpenAI") }}</span>
+              </span>
               <span class="co-fashion-engine-pill-sub">{{
                 t("comfy.fashionRunEngineApiZeroGpuSub")
               }}</span>
@@ -15114,9 +15141,10 @@ defineExpose({
                 :disabled="submittingRun || hasUploadingField"
                 @click="selectFashionHandRefinerEngine('colab_flux_fill')"
               >
-                <span class="co-fashion-engine-pill-title">{{
-                  t("comfy.fashionHandRefinerFluxFill")
-                }}</span>
+                <span class="co-fashion-engine-pill-title">
+                  <ColabOneBrandIcon name="flux" :size="13" />
+                  <span>{{ t("comfy.fashionHandRefinerFluxFill") }}</span>
+                </span>
                 <span class="co-fashion-engine-pill-sub">{{
                   t("comfy.fashionHandRefinerFluxFillSub")
                 }}</span>
@@ -15131,9 +15159,10 @@ defineExpose({
                 :disabled="submittingRun || hasUploadingField"
                 @click="selectFashionHandRefinerEngine('colab_minimax')"
               >
-                <span class="co-fashion-engine-pill-title">{{
-                  t("comfy.fashionHandRefinerMinimax")
-                }}</span>
+                <span class="co-fashion-engine-pill-title">
+                  <ColabOneBrandIcon name="minimax" :size="13" />
+                  <span>{{ t("comfy.fashionHandRefinerMinimax") }}</span>
+                </span>
                 <span class="co-fashion-engine-pill-sub">{{
                   t("comfy.fashionHandRefinerMinimaxSub")
                 }}</span>
@@ -15149,9 +15178,10 @@ defineExpose({
                 :disabled="submittingRun || hasUploadingField"
                 @click="selectFashionHandRefinerEngine('api_openai')"
               >
-                <span class="co-fashion-engine-pill-title">{{
-                  t("comfy.fashionHandRefinerOpenAI")
-                }}</span>
+                <span class="co-fashion-engine-pill-title">
+                  <ColabOneBrandIcon name="openai" :size="13" />
+                  <span>{{ t("comfy.fashionHandRefinerOpenAI") }}</span>
+                </span>
                 <span class="co-fashion-engine-pill-sub">{{
                   t("comfy.fashionHandRefinerLocalKeySub")
                 }}</span>
@@ -15167,9 +15197,10 @@ defineExpose({
                 :disabled="submittingRun || hasUploadingField"
                 @click="selectFashionHandRefinerEngine('api_volcengine')"
               >
-                <span class="co-fashion-engine-pill-title">{{
-                  t("comfy.fashionHandRefinerVolc")
-                }}</span>
+                <span class="co-fashion-engine-pill-title">
+                  <ColabOneBrandIcon name="volcengine" :size="13" />
+                  <span>{{ t("comfy.fashionHandRefinerVolc") }}</span>
+                </span>
                 <span class="co-fashion-engine-pill-sub">{{
                   t("comfy.fashionHandRefinerLocalKeySub")
                 }}</span>
@@ -15863,7 +15894,7 @@ defineExpose({
             data-testid="comfy-outputs-drive-pill"
             @click="openDriveSetupModal(null, false)"
           >
-            <template #icon><PhCloud :size="14" weight="duotone" /></template>
+            <template #icon><ColabOneBrandIcon name="google-drive" :size="14" /></template>
             {{ t("comfy.outputsDriveWaitingPill") }}
           </AButton>
           <AButton
@@ -15894,7 +15925,7 @@ defineExpose({
               data-testid="comfy-outputs-drive-pill"
               @click="openDriveSetupModal(null, false)"
             >
-              <template #icon><PhCloudCheck :size="14" weight="duotone" /></template>
+              <template #icon><ColabOneBrandIcon name="google-drive" :size="14" /></template>
               {{ t("comfy.outputsDriveConnectedPill") }}
             </AButton>
           </ColabOneTooltip>
@@ -15912,7 +15943,7 @@ defineExpose({
               data-testid="comfy-outputs-drive-pill"
               @click="openExternalURL(GOOGLE_DRIVE_HOME_URL)"
             >
-              <template #icon><PhCloudCheck :size="14" weight="duotone" /></template>
+              <template #icon><ColabOneBrandIcon name="google-drive" :size="14" /></template>
               {{ t("comfy.outputsDriveOfflineLinkedPill") }}
             </AButton>
           </ColabOneTooltip>
@@ -15939,7 +15970,7 @@ defineExpose({
               data-testid="comfy-outputs-drive-pill"
               @click="openDriveSetupModal(null, false)"
             >
-              <template #icon><PhCloud :size="14" weight="duotone" /></template>
+              <template #icon><ColabOneBrandIcon name="google-drive" :size="14" /></template>
               {{ t("comfy.outputsDriveSetupPill") }}
             </AButton>
           </ColabOneTooltip>
@@ -15966,17 +15997,16 @@ defineExpose({
           }"
           data-testid="comfy-outputs-storage-bar"
         >
-          <PhCloudCheck
+          <ColabOneBrandIcon
             v-if="
               state.setup.drive ||
               (!gpuReady &&
                 state.setup.colab &&
                 (driveOutputsCanDirectRead || hasDriveOutputRecords))
             "
+            name="google-drive"
             :size="16"
-            weight="duotone"
             class="co-comfy-outputs-storage-icon"
-            aria-hidden="true"
           />
           <PhInfo
             v-else
@@ -16492,10 +16522,10 @@ defineExpose({
                         :size="20"
                         weight="duotone"
                       />
-                      <PhCloudCheck
+                      <ColabOneBrandIcon
                         v-else-if="!canLoadOutputAsset(coverItem) && !isShareMode"
+                        name="google-drive"
                         :size="20"
-                        weight="duotone"
                       />
                       <PhImage v-else :size="20" weight="duotone" />
                     </div>
@@ -16677,7 +16707,7 @@ defineExpose({
                       class="co-comfy-meta-tag co-comfy-drive-linked-tag"
                       data-testid="comfy-output-drive-tag"
                     >
-                      <PhCloudCheck :size="12" aria-hidden="true" />
+                      <ColabOneBrandIcon name="google-drive" :size="12" />
                       <span>{{
                         isGroupFullyExportedToDrive(group)
                           ? t("comfy.outputTagSavedInDrive")
@@ -16756,7 +16786,14 @@ defineExpose({
                       :title="badge.tooltip || `${badge.label}: ${badge.value}`"
                     >
                       <span class="co-comfy-prov-k">{{ badge.label }}</span>
-                      <span class="co-comfy-prov-v">{{ badge.value }}</span>
+                      <span class="co-comfy-prov-v">
+                        <ColabOneBrandIcon
+                          v-if="resolveColabOneProvenanceBrand(badge)"
+                          :name="resolveColabOneProvenanceBrand(badge)!"
+                          :size="11"
+                        />
+                        <span>{{ badge.value }}</span>
+                      </span>
                     </span>
                   </div>
                   <div
@@ -17245,9 +17282,9 @@ defineExpose({
                   class="co-comfy-drive-offline-frame"
                   data-testid="comfy-output-drive-offline-frame"
                 >
-                  <PhCloudCheck
+                  <ColabOneBrandIcon
+                    name="google-drive"
                     :size="28"
-                    weight="duotone"
                     class="co-comfy-drive-offline-icon"
                   />
                   <span class="co-comfy-drive-offline-title">
@@ -17508,7 +17545,7 @@ defineExpose({
                       class="co-comfy-meta-tag co-comfy-drive-linked-tag"
                       data-testid="comfy-output-drive-tag"
                     >
-                      <PhCloudCheck :size="12" aria-hidden="true" />
+                      <ColabOneBrandIcon name="google-drive" :size="12" />
                       <span>{{
                         isOutputExportedToDrive(item)
                           ? t("comfy.outputTagSavedInDrive")
@@ -17576,7 +17613,14 @@ defineExpose({
                       :title="badge.tooltip || `${badge.label}: ${badge.value}`"
                     >
                       <span class="co-comfy-prov-k">{{ badge.label }}</span>
-                      <span class="co-comfy-prov-v">{{ badge.value }}</span>
+                      <span class="co-comfy-prov-v">
+                        <ColabOneBrandIcon
+                          v-if="resolveColabOneProvenanceBrand(badge)"
+                          :name="resolveColabOneProvenanceBrand(badge)!"
+                          :size="11"
+                        />
+                        <span>{{ badge.value }}</span>
+                      </span>
                     </span>
                   </div>
                   <div
@@ -18380,16 +18424,23 @@ defineExpose({
   width: 44px;
   height: 44px;
   border-radius: 12px;
-  border: 1px solid rgba(59, 130, 246, 0.18);
-  background: var(--co-selected);
-  color: var(--co-accent);
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  background: #171717;
+  color: #f0ff41;
   display: grid;
   place-items: center;
   flex-shrink: 0;
 }
 
 :root[data-theme="dark"] .co-comfy-engine-icon {
-  color: var(--co-accent-strong);
+  border-color: rgba(240, 255, 65, 0.24);
+  color: #f0ff41;
+}
+
+.co-comfy-card-title-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .co-comfy-engine-meta {
@@ -19469,6 +19520,9 @@ defineExpose({
 }
 
 .co-comfy-engine-option-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 13.5px;
   font-weight: 600;
   line-height: 1.35;
@@ -21748,6 +21802,9 @@ defineExpose({
 }
 
 .co-fashion-engine-pill-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
   font-weight: 700;
 }
@@ -21962,6 +22019,9 @@ defineExpose({
 }
 
 .co-comfy-prov-v {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   color: var(--co-text);
   font-weight: 600;
 }

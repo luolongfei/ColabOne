@@ -10,18 +10,17 @@ import {
 } from "ant-design-vue";
 import {
   PhArrowClockwise,
-  PhArrowSquareOut,
   PhArrowsClockwise,
   PhCaretDown,
   PhCaretUp,
   PhCheck,
   PhClockCounterClockwise,
   PhDownloadSimple,
-  PhGithubLogo,
   PhInfo,
   PhSparkle,
   PhWarningCircle,
 } from "@phosphor-icons/vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import { colabOneLocaleCode, t, type ColabOneMessageKey } from "./i18n";
 import type {
   ColabOneRollbackVersion,
@@ -557,7 +556,7 @@ function handleOpenReleasePage(url?: string) {
             data-testid="update-releases-link"
             @click="handleOpenReleasePage()"
           >
-            <PhGithubLogo :size="15" weight="fill" aria-hidden="true" />
+            <ColabOneBrandIcon name="github" :size="14" />
             <span>{{ t("update.btnViewReleases") }}</span>
           </button>
         </div>
@@ -842,7 +841,7 @@ function handleOpenReleasePage(url?: string) {
                     @click="handleOpenReleasePage()"
                   >
                     <template #icon>
-                      <PhArrowSquareOut :size="14" />
+                      <ColabOneBrandIcon name="github" :size="14" />
                     </template>
                     {{ t("update.btnOpenReleases") }}
                   </AButton>
@@ -912,7 +911,7 @@ function handleOpenReleasePage(url?: string) {
                   @click="handleOpenReleasePage()"
                 >
                   <template #icon>
-                    <PhArrowSquareOut :size="13" />
+                    <ColabOneBrandIcon name="github" :size="13" />
                   </template>
                   {{ t("update.btnOpenReleases") }}
                 </AButton>
@@ -940,7 +939,7 @@ function handleOpenReleasePage(url?: string) {
                   @click="handleOpenReleasePage()"
                 >
                   <template #icon>
-                    <PhArrowSquareOut :size="14" />
+                    <ColabOneBrandIcon name="github" :size="14" />
                   </template>
                   {{ t("update.btnOpenReleases") }}
                 </AButton>
@@ -1128,7 +1127,7 @@ function handleOpenReleasePage(url?: string) {
                 @click="handleConfirmRollback"
               >
                 <template #icon>
-                  <PhArrowSquareOut :size="14" />
+                  <ColabOneBrandIcon name="github" :size="14" />
                 </template>
                 {{
                   t("update.btnDownloadVersion", {

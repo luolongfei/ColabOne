@@ -8,6 +8,7 @@ import {
   Space as ASpace,
   Tag as ATag,
 } from "ant-design-vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import ColabOneSkeleton from "./ColabOneSkeleton.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
 import {
@@ -16,7 +17,6 @@ import {
   PhCaretUp,
   PhCheck,
   PhDownloadSimple,
-  PhFlowArrow,
   PhInfo,
   PhPlay,
   PhPushPin,
@@ -414,7 +414,7 @@ async function openRepoHome() {
 
       <div class="co-vp-comfy-actions">
         <AButton type="primary" size="small" @click="emit('goComfyui')">
-          <template #icon><PhFlowArrow :size="14" /></template>
+          <template #icon><ColabOneBrandIcon name="comfyui" :size="14" /></template>
           {{ t("models.pickerGoComfyWorkspace") }}
         </AButton>
         <AButton
@@ -423,6 +423,7 @@ async function openRepoHome() {
           class="co-inline-link"
           @click="openRepoHome"
         >
+          <ColabOneBrandIcon name="huggingface" :size="13" />
           {{ t("models.pickerRepoHome") }}
           <PhArrowSquareOut :size="12" />
         </AButton>
@@ -603,6 +604,7 @@ async function openRepoHome() {
           :aria-label="t('models.pickerRepoHomeAria', { repo })"
           @click="openRepoHome"
         >
+          <ColabOneBrandIcon name="huggingface" :size="13" />
           {{ t("models.pickerRepoHomeShort") }}
           <PhArrowSquareOut :size="12" />
         </AButton>

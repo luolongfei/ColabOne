@@ -17,7 +17,9 @@ import {
 import ColabOneCodeBlock from "./ColabOneCodeBlock.vue";
 import ColabOnePrivacyInput from "./ColabOnePrivacyInput.vue";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import ColabOneSecretInput from "./ColabOneSecretInput.vue";
+import type { ColabOneBrandIconName } from "./colabOneBrandIcons";
 import ColabOneSkeleton from "./ColabOneSkeleton.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
 import {
@@ -137,10 +139,22 @@ const busy = ref(false);
 const awaitingApiReady = ref(false);
 const language = ref<"curl" | "python" | "codex">("curl");
 
-const languageOptions = [
-  { label: "cURL", value: "curl" },
-  { label: "Python", value: "python" },
-  { label: "Codex", value: "codex" },
+const languageOptions: {
+  value: "curl" | "python" | "codex";
+  title: string;
+  payload: { label: string; brand: ColabOneBrandIconName };
+}[] = [
+  { value: "curl", title: "cURL", payload: { label: "cURL", brand: "curl" } },
+  {
+    value: "python",
+    title: "Python",
+    payload: { label: "Python", brand: "python" },
+  },
+  {
+    value: "codex",
+    title: "Codex",
+    payload: { label: "Codex", brand: "codex" },
+  },
 ];
 
 watch(
@@ -870,7 +884,13 @@ onUnmounted(() => {
     </AAlert>
 
     <div class="co-api-grid">
-      <ACard :title="t('api.connectionCardTitle')" class="co-api-connection">
+      <ACard class="co-api-connection">
+        <template #title>
+          <span class="co-api-card-title-brand">
+            <ColabOneBrandIcon name="cloudflare" :size="17" />
+            <span>{{ t("api.connectionCardTitle") }}</span>
+          </span>
+        </template>
         <div class="co-mode-panel">
           <p class="co-field-help">
             {{ t("api.connectionCardDesc", { stream: "stream=true" }) }}
@@ -937,6 +957,7 @@ onUnmounted(() => {
                   class="co-inline-link co-inline-link-btn"
                   @click="openExternalURL('https://one.dash.cloudflare.com/')"
                 >
+                  <ColabOneBrandIcon name="cloudflare" :size="13" />
                   {{ t("api.openDashboard") }}
                   <PhArrowSquareOut :size="13" />
                 </AButton>
@@ -1562,7 +1583,18 @@ onUnmounted(() => {
             :options="languageOptions"
             :aria-label="t('api.codeLanguageAria')"
             @change="onLanguageChange"
-          />
+          >
+            <template #label="{ title, payload }">
+              <span class="co-api-lang-opt">
+                <ColabOneBrandIcon
+                  v-if="payload?.brand"
+                  :name="payload.brand"
+                  :size="13"
+                />
+                <span>{{ payload?.label || title }}</span>
+              </span>
+            </template>
+          </ASegmented>
           <AButton size="small" @click="copy(code, 'code')">
             <template #icon>
               <PhCheck v-if="copiedField === 'code'" :size="14" />
@@ -2501,5 +2533,12 @@ onUnmounted(() => {
   .co-api-model-sub {
     column-gap: 10px;
   }
+}
+
+.co-api-card-title-brand,
+.co-api-lang-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 </style>

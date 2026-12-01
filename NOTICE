@@ -34,6 +34,8 @@ Desktop UI typography bundles Simplified Chinese WOFF2 subsets of Sarasa UI SC (
 
 Desktop language switcher flag icons are sourced from flag-icons (v7.6.0, https://github.com/lipis/flag-icons), Copyright (c) 2013 Panayiotis Lipiridis, licensed under the MIT License. See third_party/SOURCES.md.
 
+Desktop third-party brand and model vector icons bundled offline in frontend/src/colabOneBrandIcons.ts are sourced from @lobehub/icons-static-svg (v1.107.0, https://github.com/lobehub/lobe-icons), Copyright (c) 2023-present LobeHub, licensed under the MIT License; @iconify-json/vscode-icons (v1.2.102, https://github.com/vscode-icons/vscode-icons), Copyright (c) 2016 Roberto Huertas, licensed under the MIT License; @iconify-json/logos (v1.2.21, https://github.com/gilbarbara/logos), dedicated to the public domain under CC0-1.0; and Simple Icons (v16.39.0, https://github.com/simple-icons/simple-icons), dedicated to the public domain under CC0-1.0. Trademarks and logos remain the property of their respective owners. See third_party/SOURCES.md.
+
 Desktop code block syntax highlighting uses Shiki (@shikijs/core, @shikijs/engine-javascript, @shikijs/langs, @shikijs/themes, v4.6.0, https://github.com/shikijs/shiki), Copyright (c) 2021 Pine Wu and Copyright (c) 2023 Anthony Fu, licensed under the MIT License. See third_party/SOURCES.md.
 
 Desktop interactive 3D pose mannequin workbench uses Three.js (three 0.187.0, https://github.com/mrdoob/three.js), Copyright (c) 2010-2026 three.js authors, licensed under the MIT License. See third_party/SOURCES.md.

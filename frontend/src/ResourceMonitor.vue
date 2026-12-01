@@ -18,8 +18,10 @@ import {
   SelectOption as ASelectOption,
   Tag as ATag,
 } from "ant-design-vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import ColabOneSkeleton from "./ColabOneSkeleton.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
+import { resolveColabOneGpuBrand } from "./colabOneBrandIcons";
 import { colabOneMonitorSkeletonState } from "./skeletonState";
 import {
   ColabOneTelemetryTracker,
@@ -998,7 +1000,12 @@ const stackedRows = computed<StackedRowItem[]>(() => {
               :bordered="false"
               class="co-rm-hw-tag co-rm-hw-gpu"
             >
-              <PhGraphicsCard :size="12" aria-hidden="true" />
+              <ColabOneBrandIcon
+                v-if="resolveColabOneGpuBrand(activeGpuDisplayName)"
+                :name="resolveColabOneGpuBrand(activeGpuDisplayName)!"
+                :size="13"
+              />
+              <PhGraphicsCard v-else :size="12" aria-hidden="true" />
               <span>{{ activeGpuDisplayName }}</span>
             </ATag>
             <ColabOneTooltip
@@ -1747,15 +1754,16 @@ const stackedRows = computed<StackedRowItem[]>(() => {
             <ATag
               v-if="effectiveDriveConnected"
               :bordered="false"
-              class="co-rm-drive-badge co-rm-mono"
+              class="co-rm-drive-badge co-rm-mono co-brand-tag-inline"
             >
-              {{
+              <ColabOneBrandIcon name="google-drive" :size="11" />
+              <span>{{
                 effectiveDriveFreeBytes !== null && effectiveDriveFreeBytes > 0
                   ? t("monitor.driveFree", {
                       size: formatMetricBytes(effectiveDriveFreeBytes),
                     })
                   : t("monitor.driveMounted")
-              }}
+              }}</span>
             </ATag>
           </template>
         </div>
@@ -2073,9 +2081,10 @@ const stackedRows = computed<StackedRowItem[]>(() => {
               <ATag
                 v-if="!monitorSk.panels && row.driveBadge"
                 :bordered="false"
-                class="co-rm-drive-badge co-rm-mono"
+                class="co-rm-drive-badge co-rm-mono co-brand-tag-inline"
               >
-                {{ row.driveBadge }}
+                <ColabOneBrandIcon name="google-drive" :size="11" />
+                <span>{{ row.driveBadge }}</span>
               </ATag>
             </div>
           </div>

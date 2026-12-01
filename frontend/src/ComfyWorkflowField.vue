@@ -20,8 +20,10 @@ import {
   PhWarningCircle,
   PhWaveform,
 } from "@phosphor-icons/vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import ColabOneSkeleton from "./ColabOneSkeleton.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
+import { resolveColabOneEngineBrand } from "./colabOneBrandIcons";
 import {
   formatColabOneDiskGiB,
   formatColabOneVramGiB,
@@ -833,7 +835,13 @@ function onMediaDrop(event: DragEvent) {
   >
     <div class="co-comfy-tts-strip-head">
       <div class="co-comfy-tts-strip-title">
-        <PhWaveform :size="15" class="co-comfy-tts-strip-icon" />
+        <ColabOneBrandIcon
+          v-if="resolveColabOneEngineBrand(selectedTtsEngine.id || selectedTtsEngine.name)"
+          :name="resolveColabOneEngineBrand(selectedTtsEngine.id || selectedTtsEngine.name)!"
+          :size="15"
+          class="co-comfy-tts-strip-icon"
+        />
+        <PhWaveform v-else :size="15" class="co-comfy-tts-strip-icon" />
         <span class="co-comfy-tts-strip-eyebrow">
           {{ t("comfy.ttsEngineCardTitle") }}
         </span>
@@ -1170,6 +1178,11 @@ function onMediaDrop(event: DragEvent) {
           class="co-comfy-meta-tag co-comfy-voice-preview-engine-tag"
           :title="tb(voicePreviewMeta.engineName)"
         >
+          <ColabOneBrandIcon
+            v-if="resolveColabOneEngineBrand(voicePreviewMeta.engineName)"
+            :name="resolveColabOneEngineBrand(voicePreviewMeta.engineName)!"
+            :size="11"
+          />
           <span class="co-comfy-voice-preview-engine-text">{{
             tb(voicePreviewMeta.engineName)
           }}</span>
@@ -1848,6 +1861,12 @@ function onMediaDrop(event: DragEvent) {
 
 .co-comfy-media-clear-btn {
   flex-shrink: 0;
+}
+
+.co-comfy-voice-preview-engine-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 </style>
 

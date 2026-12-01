@@ -67,6 +67,11 @@ import {
   setColabOnePrivacyDefault,
   toggleColabOnePrivacyActive,
 } from "./colabOnePrivacy";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
+import {
+  resolveColabOneGpuBrand,
+  type ColabOneBrandIconName,
+} from "./colabOneBrandIcons";
 import { colabOneExtractHfToken } from "./colabOneSecretToken";
 import { isColabOneElementHorizontallyOverflowing } from "./colabOneSelectOverflow";
 import {
@@ -79,19 +84,16 @@ import {
   PhCheck,
   PhCheckCircle,
   PhClock,
-  PhCloud,
   PhCloudArrowDown,
   PhCopy,
   PhDesktop,
   PhDownloadSimple,
   PhEye,
   PhEyeSlash,
-  PhFlowArrow,
   PhGearSix,
   PhGlobe,
   PhHardDrives,
   PhImage,
-  PhKey,
   PhMoon,
   PhPackage,
   PhPlay,
@@ -106,7 +108,6 @@ import {
   PhTerminalWindow,
   PhTray,
   PhUploadSimple,
-  PhUserCircle,
 } from "@phosphor-icons/vue";
 import rawAppIcon from "../../console/resources/icon.svg?raw";
 import {
@@ -950,10 +951,10 @@ watch(
 );
 
 const nav = computed(() => [
-  { id: "device", label: t("nav.device"), icon: PhHardDrives },
-  { id: "api", label: t("nav.api"), icon: PhGlobe },
-  { id: "comfyui", label: t("nav.comfy"), icon: PhFlowArrow },
-  { id: "settings", label: t("nav.settings"), icon: PhGearSix },
+  { id: "device", label: t("nav.device"), icon: PhHardDrives, brandIcon: null as ColabOneBrandIconName | null },
+  { id: "api", label: t("nav.api"), icon: PhGlobe, brandIcon: null as ColabOneBrandIconName | null },
+  { id: "comfyui", label: t("nav.comfy"), icon: null, brandIcon: "comfyui" as ColabOneBrandIconName },
+  { id: "settings", label: t("nav.settings"), icon: PhGearSix, brandIcon: null as ColabOneBrandIconName | null },
 ]);
 
 const modelsDrawerOpen = ref(false);
@@ -6336,7 +6337,14 @@ onUnmounted(() => {
                   :title="`${item.label} (Alt+${idx + 1})`"
                   @click="selectPage(item.id)"
                 >
+                  <ColabOneBrandIcon
+                    v-if="item.brandIcon"
+                    :name="item.brandIcon"
+                    :size="15"
+                    class="co-nav-pill-icon"
+                  />
                   <component
+                    v-else-if="item.icon"
                     :is="item.icon"
                     :size="16"
                     class="co-nav-pill-icon"
@@ -6754,7 +6762,10 @@ onUnmounted(() => {
                     {{ t("device.subtitle") }}
                   </p>
                 </div>
-                <ATag color="blue" :bordered="false">Google Colab</ATag>
+                <ATag color="blue" :bordered="false" class="co-brand-tag-inline">
+                  <ColabOneBrandIcon name="google-colab" :size="14" />
+                  <span>Google Colab</span>
+                </ATag>
               </div>
 
               <!-- Unauthenticated Google Callout -->
@@ -6764,7 +6775,7 @@ onUnmounted(() => {
               >
                 <div class="co-callout-row">
                   <div class="co-callout-icon" aria-hidden="true">
-                    <PhUserCircle :size="26" weight="duotone" />
+                    <ColabOneBrandIcon name="google" :size="24" />
                   </div>
                   <div class="co-callout-copy">
                     <h3>{{ t("device.connectTitle") }}</h3>
@@ -6777,7 +6788,7 @@ onUnmounted(() => {
                       @click="beginLogin"
                     >
                       <template #icon>
-                        <PhArrowSquareOut :size="15" />
+                        <ColabOneBrandIcon name="google" :size="16" badge="circle" />
                       </template>
                       {{ t("device.signInGoogle") }}
                     </AButton>
@@ -6894,8 +6905,21 @@ onUnmounted(() => {
 
                 <template v-else>
                 <div class="co-device-head co-device-title co-sk-reveal">
-                  <div class="co-device-icon" aria-hidden="true">
-                    <PhHardDrives :size="26" weight="duotone" />
+                  <div
+                    class="co-device-icon"
+                    :class="{
+                      'is-nvidia': Boolean(
+                        resolveColabOneGpuBrand(state.runtime.gpu?.name),
+                      ),
+                    }"
+                    aria-hidden="true"
+                  >
+                    <ColabOneBrandIcon
+                      v-if="resolveColabOneGpuBrand(state.runtime.gpu?.name)"
+                      :name="resolveColabOneGpuBrand(state.runtime.gpu?.name)!"
+                      :size="26"
+                    />
+                    <PhHardDrives v-else :size="26" weight="duotone" />
                   </div>
                   <div class="co-device-title-main">
                     <h2>{{ tb(state.runtime.gpu?.name) || t("device.fallbackGpuName") }}</h2>
@@ -6976,8 +7000,9 @@ onUnmounted(() => {
                       v-if="ready && state.setup.drive"
                       color="success"
                       :bordered="false"
+                      class="co-brand-tag-inline"
                     >
-                      <PhCloud :size="13" />
+                      <ColabOneBrandIcon name="google-drive" :size="13" />
                       <span>{{ t("device.driveMounted") }}</span>
                     </ATag>
                     <ATag :color="ready ? 'success' : 'default'">
@@ -7304,7 +7329,7 @@ onUnmounted(() => {
                     class="co-drive-strip co-sync-note"
                   >
                     <div class="co-drive-info">
-                      <PhCloud :size="16" class="co-drive-icon" />
+                      <ColabOneBrandIcon name="google-drive" :size="16" class="co-drive-icon" />
                       <span
                         class="co-drive-text"
                         :class="{
@@ -7694,8 +7719,10 @@ onUnmounted(() => {
                             v-if="inst.drive_connected"
                             color="success"
                             :bordered="false"
+                            class="co-brand-tag-inline"
                           >
-                            {{ t("device.driveMounted") }}
+                            <ColabOneBrandIcon name="google-drive" :size="12" />
+                            <span>{{ t("device.driveMounted") }}</span>
                           </ATag>
                           <ATag
                             v-if="
@@ -7947,8 +7974,8 @@ onUnmounted(() => {
                         <div class="co-sr-info">
                           <div class="co-sr-title-line">
                             <span class="co-sr-title-group">
-                              <span class="co-sr-icon is-blue" aria-hidden="true">
-                                <PhUserCircle :size="14" weight="duotone" />
+                              <span class="co-sr-icon is-brand" aria-hidden="true">
+                                <ColabOneBrandIcon name="google" :size="14" />
                               </span>
                               <h3 class="co-sr-title">{{ t("settings.googleCardTitle") }}</h3>
                             </span>
@@ -8029,7 +8056,11 @@ onUnmounted(() => {
                               @click="beginLogin"
                             >
                               <template #icon>
-                                <PhArrowSquareOut :size="15" />
+                                <ColabOneBrandIcon
+                                  name="google"
+                                  :size="state.setup.colab ? 14 : 16"
+                                  :badge="state.setup.colab ? 'none' : 'circle'"
+                                />
                               </template>
                               {{
                                 state.setup.colab
@@ -8113,8 +8144,8 @@ onUnmounted(() => {
                         <div class="co-sr-info">
                           <div class="co-sr-title-line">
                             <span class="co-sr-title-group">
-                              <span class="co-sr-icon is-emerald" aria-hidden="true">
-                                <PhCloud :size="14" weight="duotone" />
+                              <span class="co-sr-icon is-brand" aria-hidden="true">
+                                <ColabOneBrandIcon name="google-drive" :size="14" />
                               </span>
                               <h3 class="co-sr-title">{{ t("settings.driveHeading") }}</h3>
                             </span>
@@ -8177,7 +8208,7 @@ onUnmounted(() => {
                               "
                             >
                               <template #icon>
-                                <PhCloud :size="15" />
+                                <ColabOneBrandIcon name="google-drive" :size="15" />
                               </template>
                               {{
                                 state.setup.drive
@@ -8248,6 +8279,9 @@ onUnmounted(() => {
                             size="small"
                             @click="openExternalURL('https://console.cloud.google.com/')"
                           >
+                            <template #icon>
+                              <ColabOneBrandIcon name="google-cloud" :size="14" />
+                            </template>
                             {{ t("settings.driveOpenGcpConsole") }}
                           </AButton>
                           <AButton
@@ -8289,8 +8323,8 @@ onUnmounted(() => {
                         <div class="co-sr-info">
                           <div class="co-sr-title-line">
                             <span class="co-sr-title-group">
-                              <span class="co-sr-icon is-violet" aria-hidden="true">
-                                <PhKey :size="14" weight="duotone" />
+                              <span class="co-sr-icon is-brand" aria-hidden="true">
+                                <ColabOneBrandIcon name="huggingface" :size="15" />
                               </span>
                               <h3 class="co-sr-title">{{ t("settings.hfCardTitle") }}</h3>
                             </span>
@@ -9140,8 +9174,8 @@ onUnmounted(() => {
                         <div class="co-sr-info">
                           <div class="co-sr-title-line">
                             <span class="co-sr-title-group">
-                              <span class="co-sr-icon is-slate" aria-hidden="true">
-                                <PhDesktop :size="14" weight="duotone" />
+                              <span class="co-sr-icon is-brand" aria-hidden="true">
+                                <ColabOneBrandIcon name="windows" :size="13" />
                               </span>
                               <h3 id="shortcuts-heading" class="co-sr-title">
                                 {{ t("settings.shortcutsTitle") }}
@@ -9319,6 +9353,9 @@ onUnmounted(() => {
                               data-testid="settings-update-releases-btn"
                               @click="handleOpenReleasePage()"
                             >
+                              <template #icon>
+                                <ColabOneBrandIcon name="github" :size="14" />
+                              </template>
                               {{ t("update.btnOpenReleases") }}
                             </AButton>
                           </ASpace>
@@ -9837,7 +9874,14 @@ onUnmounted(() => {
             @click="selectPage(item.id)"
           >
             <span class="co-mobile-tab-icon-wrap" aria-hidden="true">
+              <ColabOneBrandIcon
+                v-if="item.brandIcon"
+                :name="item.brandIcon"
+                :size="18"
+                class="co-mobile-tab-icon"
+              />
               <component
+                v-else-if="item.icon"
                 :is="item.icon"
                 :size="20"
                 :weight="page === item.id ? 'fill' : 'regular'"
@@ -11494,13 +11538,13 @@ onUnmounted(() => {
   width: 44px;
   height: 44px;
   border-radius: 12px;
-  background: var(--co-selected);
+  background: var(--co-subtle);
   color: var(--co-accent);
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  border: 1px solid rgba(59, 130, 246, 0.18);
+  border: 1px solid var(--co-border-secondary);
 }
 
 .co-callout-copy {
@@ -11580,6 +11624,16 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+}
+
+.co-device-icon.is-nvidia {
+  background: rgba(116, 183, 27, 0.12);
+  border-color: rgba(116, 183, 27, 0.28);
+}
+
+:root[data-theme="dark"] .co-device-icon.is-nvidia {
+  background: rgba(116, 183, 27, 0.16);
+  border-color: rgba(116, 183, 27, 0.34);
 }
 
 .co-device-title-main {
@@ -12008,6 +12062,11 @@ onUnmounted(() => {
 .co-sr-icon.is-slate {
   background: var(--co-track);
   color: var(--co-secondary-text);
+}
+
+.co-sr-icon.is-brand {
+  background: var(--co-subtle);
+  border: 1px solid var(--co-border-secondary);
 }
 
 .co-sr-title {

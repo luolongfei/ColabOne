@@ -25,7 +25,6 @@ import {
   PhCheck,
   PhCheckCircle,
   PhClock,
-  PhCloudCheck,
   PhCopy,
   PhCpu,
   PhDownloadSimple,
@@ -62,9 +61,14 @@ import {
   PhWaveform,
   PhWifiSlash,
 } from "@phosphor-icons/vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import ColabOneOutputGalleryModal, {
   type ColabOneGalleryModalItem,
 } from "./ColabOneOutputGalleryModal.vue";
+import {
+  resolveColabOneGpuBrand,
+  resolveColabOneProvenanceBrand,
+} from "./colabOneBrandIcons";
 import ColabOneOutputShareModal from "./ColabOneOutputShareModal.vue";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
 import {
@@ -1152,6 +1156,7 @@ function groupAvailableWorkIds(group: ColabOneOutputGroup): string[] {
 function groupAvailabilityBadge(group: ColabOneOutputGroup): {
   label: string;
   color: string;
+  isDrive?: boolean;
 } {
   let hasLive = false;
   let hasLocalApi = false;
@@ -1172,7 +1177,11 @@ function groupAvailabilityBadge(group: ColabOneOutputGroup): {
     return { label: t("workflowShare.workSourceApi"), color: "purple" };
   }
   if (hasDrive) {
-    return { label: t("workflowShare.workSourceDrive"), color: "blue" };
+    return {
+      label: t("workflowShare.workSourceDrive"),
+      color: "blue",
+      isDrive: true,
+    };
   }
   return { label: t("workflowShare.workSourceOffline"), color: "default" };
 }
@@ -2679,12 +2688,19 @@ watch(
                   :bordered="false"
                   class="co-ws-status-tag"
                 >
-                  {{ detail.runtime_gpu_name }}
-                  <template
-                    v-if="detail.runtime_rate && detail.runtime_rate > 0"
-                  >
-                    · {{ formatCU(detail.runtime_rate) }} CU/h
-                  </template>
+                  <ColabOneBrandIcon
+                    v-if="resolveColabOneGpuBrand(detail.runtime_gpu_name)"
+                    :name="resolveColabOneGpuBrand(detail.runtime_gpu_name)!"
+                    :size="12"
+                  />
+                  <span>
+                    {{ detail.runtime_gpu_name }}
+                    <template
+                      v-if="detail.runtime_rate && detail.runtime_rate > 0"
+                    >
+                      · {{ formatCU(detail.runtime_rate) }} CU/h
+                    </template>
+                  </span>
                 </ATag>
               </div>
 
@@ -2966,7 +2982,12 @@ watch(
                       :bordered="false"
                       class="co-ws-mini-tag"
                     >
-                      {{ ipSourceBadgeLabel(sess.ip_source) }}
+                      <ColabOneBrandIcon
+                        v-if="ipSourceBadgeLabel(sess.ip_source) === 'Cloudflare'"
+                        name="cloudflare"
+                        :size="12"
+                      />
+                      <span>{{ ipSourceBadgeLabel(sess.ip_source) }}</span>
                     </ATag>
                     <span
                       v-if="sess.device"
@@ -3666,7 +3687,10 @@ watch(
 
               <div class="co-ws-kv-list">
                 <div class="co-ws-kv-row">
-                  <span class="co-ws-kv-label">OpenAI API</span>
+                  <span class="co-ws-kv-label">
+                    <ColabOneBrandIcon name="openai" :size="13" />
+                    <span>OpenAI API</span>
+                  </span>
                   <span class="co-ws-kv-val">
                     <ATag
                       v-if="detail.guest_config.openai_configured"
@@ -3689,7 +3713,10 @@ watch(
                 </div>
 
                 <div class="co-ws-kv-row">
-                  <span class="co-ws-kv-label">Seedream API</span>
+                  <span class="co-ws-kv-label">
+                    <ColabOneBrandIcon name="volcengine" :size="13" />
+                    <span>Seedream API</span>
+                  </span>
                   <span class="co-ws-kv-val">
                     <ATag
                       v-if="detail.guest_config.volcengine_configured"
@@ -3915,13 +3942,13 @@ watch(
                           </div>
                         </template>
                         <div v-else class="co-ws-album-tile-fallback">
-                          <PhCloudCheck
+                          <ColabOneBrandIcon
                             v-if="
                               workById.get(coverItem.id)?.availability ===
                               'drive'
                             "
+                            name="google-drive"
                             :size="18"
-                            weight="duotone"
                           />
                           <PhWifiSlash v-else :size="18" weight="duotone" />
                         </div>
@@ -3944,7 +3971,12 @@ watch(
                       :bordered="false"
                       class="co-ws-work-badge"
                     >
-                      {{ groupAvailabilityBadge(group).label }}
+                      <ColabOneBrandIcon
+                        v-if="groupAvailabilityBadge(group).isDrive"
+                        name="google-drive"
+                        :size="11"
+                      />
+                      <span>{{ groupAvailabilityBadge(group).label }}</span>
                     </ATag>
 
                     <div class="co-ws-album-count-pill">
@@ -4045,7 +4077,14 @@ watch(
                           :title="badge.tooltip || `${badge.label}: ${badge.value}`"
                         >
                           <span class="co-ws-prov-k">{{ badge.label }}</span>
-                          <span class="co-ws-prov-v">{{ badge.value }}</span>
+                          <span class="co-ws-prov-v">
+                            <ColabOneBrandIcon
+                              v-if="resolveColabOneProvenanceBrand(badge)"
+                              :name="resolveColabOneProvenanceBrand(badge)!"
+                              :size="11"
+                            />
+                            <span>{{ badge.value }}</span>
+                          </span>
                         </span>
                       </div>
                       <AButton
@@ -4213,13 +4252,13 @@ watch(
                     </template>
 
                     <div v-else class="co-ws-work-placeholder is-offline">
-                      <PhCloudCheck
+                      <ColabOneBrandIcon
                         v-if="
                           workById.get(group.items[0].id)?.availability ===
                           'drive'
                         "
+                        name="google-drive"
                         :size="22"
-                        weight="duotone"
                       />
                       <PhWifiSlash v-else :size="22" weight="duotone" />
                       <span>{{ groupAvailabilityBadge(group).label }}</span>
@@ -4230,7 +4269,12 @@ watch(
                       :bordered="false"
                       class="co-ws-work-badge"
                     >
-                      {{ groupAvailabilityBadge(group).label }}
+                      <ColabOneBrandIcon
+                        v-if="groupAvailabilityBadge(group).isDrive"
+                        name="google-drive"
+                        :size="11"
+                      />
+                      <span>{{ groupAvailabilityBadge(group).label }}</span>
                     </ATag>
 
                     <span class="co-ws-work-zoom-hint" aria-hidden="true">
@@ -4302,7 +4346,14 @@ watch(
                           :title="badge.tooltip || `${badge.label}: ${badge.value}`"
                         >
                           <span class="co-ws-prov-k">{{ badge.label }}</span>
-                          <span class="co-ws-prov-v">{{ badge.value }}</span>
+                          <span class="co-ws-prov-v">
+                            <ColabOneBrandIcon
+                              v-if="resolveColabOneProvenanceBrand(badge)"
+                              :name="resolveColabOneProvenanceBrand(badge)!"
+                              :size="11"
+                            />
+                            <span>{{ badge.value }}</span>
+                          </span>
                         </span>
                       </div>
                       <AButton
@@ -6080,6 +6131,9 @@ watch(
 
 .co-ws-status-tag,
 .co-ws-mini-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   margin-inline-end: 0;
   font-size: 11px;
   line-height: 18px;
@@ -6469,6 +6523,9 @@ watch(
 }
 
 .co-ws-kv-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   color: var(--co-muted);
   white-space: nowrap;
 }
@@ -6705,6 +6762,9 @@ watch(
   position: absolute;
   top: 6px;
   left: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   margin-inline-end: 0;
   font-size: 10.5px;
   line-height: 16px;
@@ -7271,6 +7331,9 @@ watch(
 }
 
 .co-ws-prov-v {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   color: var(--co-text);
   font-weight: 500;
 }

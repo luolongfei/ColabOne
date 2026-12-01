@@ -9,6 +9,7 @@ import {
   Popconfirm as APopconfirm,
   Progress as AProgress,
   Select as ASelect,
+  SelectOption as ASelectOption,
   Switch as ASwitch,
   Tag as ATag,
 } from "ant-design-vue";
@@ -23,7 +24,9 @@ import {
   PhTrash,
   PhWarningCircle,
 } from "@phosphor-icons/vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import ColabOneDatePicker from "./ColabOneDatePicker.vue";
+import { resolveColabOneCuPlanBrand } from "./colabOneBrandIcons";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
 import { colabOneCommand } from "./api";
@@ -525,11 +528,26 @@ function closeModal() {
             <span class="co-ce-field-label">{{ t("cuExpiry.planPresetLabel") }}</span>
             <ASelect
               :value="planPreset"
-              :options="presetOptions"
               class="co-ce-select"
               :disabled="!setupColab || savingPlan"
               @change="onPresetChange"
-            />
+            >
+              <ASelectOption
+                v-for="opt in presetOptions"
+                :key="opt.value"
+                :value="opt.value"
+                :title="opt.label"
+              >
+                <span class="co-brand-inline-opt">
+                  <ColabOneBrandIcon
+                    v-if="resolveColabOneCuPlanBrand(opt.value)"
+                    :name="resolveColabOneCuPlanBrand(opt.value)!"
+                    :size="13"
+                  />
+                  <span>{{ opt.label }}</span>
+                </span>
+              </ASelectOption>
+            </ASelect>
           </label>
 
           <label v-if="!isNonePreset" class="co-ce-field">

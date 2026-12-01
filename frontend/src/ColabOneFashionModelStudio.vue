@@ -16,7 +16,6 @@ import {
   PhCheck,
   PhCheckCircle,
   PhClock,
-  PhCloudArrowUp,
   PhFloppyDisk,
   PhFolderUser,
   PhKey,
@@ -28,6 +27,11 @@ import {
   PhTrash,
   PhUserFocus,
 } from "@phosphor-icons/vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
+import {
+  resolveColabOneEngineBrand,
+  type ColabOneBrandIconName,
+} from "./colabOneBrandIcons";
 import ColabOneImageLightboxModal, {
   type ColabOneImageLightboxItem,
 } from "./ColabOneImageLightboxModal.vue";
@@ -450,6 +454,7 @@ const engineOptions = computed(() => {
   const all = [
     {
       id: "colab_qwen21" as ModelEngineId,
+      brand: "qwen" as ColabOneBrandIconName,
       title: t("comfy.fashionModelEngineQwenTitle"),
       badge: t("comfy.fashionModelEngineDefaultBadge"),
       desc: t("comfy.fashionModelEngineQwenDesc"),
@@ -458,6 +463,7 @@ const engineOptions = computed(() => {
     },
     {
       id: "colab_flux2" as ModelEngineId,
+      brand: "flux" as ColabOneBrandIconName,
       title: t("comfy.fashionModelEngineFlux2Title"),
       badge: t("comfy.fashionModelEngineOptionalBadge"),
       desc: t("comfy.fashionModelEngineFlux2Desc"),
@@ -466,6 +472,7 @@ const engineOptions = computed(() => {
     },
     {
       id: "api_volcengine" as ModelEngineId,
+      brand: "volcengine" as ColabOneBrandIconName,
       title: t("comfy.fashionModelEngineVolcTitle"),
       badge: t("comfy.fashionModelEngineZeroGpuBadge"),
       desc: t("comfy.fashionModelEngineVolcDesc"),
@@ -474,6 +481,7 @@ const engineOptions = computed(() => {
     },
     {
       id: "api_openai" as ModelEngineId,
+      brand: "openai" as ColabOneBrandIconName,
       title: t("comfy.fashionModelEngineOpenAITitle"),
       badge: t("comfy.fashionModelEngineZeroGpuBadge"),
       desc: t("comfy.fashionModelEngineOpenAIDesc"),
@@ -1318,7 +1326,10 @@ watch(
               @click="selectedEngine = eng.id"
             >
               <div class="co-ms-engine-top">
-                <span class="co-ms-engine-title">{{ eng.title }}</span>
+                <span class="co-ms-engine-title">
+                  <ColabOneBrandIcon :name="eng.brand" :size="15" />
+                  <span>{{ eng.title }}</span>
+                </span>
                 <ATag
                   :color="
                     eng.id === 'colab_qwen21'
@@ -1557,7 +1568,12 @@ watch(
                 </div>
                 <div class="co-ms-progress-metrics">
                   <ATag color="blue" class="co-ms-mini-tag">
-                    {{ genProgressSpecBadge }}
+                    <ColabOneBrandIcon
+                      v-if="resolveColabOneEngineBrand(selectedEngine)"
+                      :name="resolveColabOneEngineBrand(selectedEngine)!"
+                      :size="11"
+                    />
+                    <span>{{ genProgressSpecBadge }}</span>
                   </ATag>
                   <span class="co-ms-progress-elapsed">
                     <PhClock :size="12" aria-hidden="true" />
@@ -1838,7 +1854,7 @@ watch(
               data-testid="model-library-drive-sync-btn"
               @click="handleLibraryDriveSync"
             >
-              <template #icon><PhCloudArrowUp :size="14" /></template>
+              <template #icon><ColabOneBrandIcon name="google-drive" :size="14" /></template>
               {{ t("comfy.fashionModelDriveSyncBtn") }}
             </AButton>
           </div>
@@ -1889,7 +1905,8 @@ watch(
                 color="success"
                 class="co-ms-lib-drive-tag"
               >
-                {{ t("comfy.fashionModelDriveSyncedTag") }}
+                <ColabOneBrandIcon name="google-drive" :size="11" />
+                <span>{{ t("comfy.fashionModelDriveSyncedTag") }}</span>
               </ATag>
             </div>
             <div class="co-ms-lib-meta">
@@ -1902,9 +1919,14 @@ watch(
                     })
                   }}
                 </ATag>
-                <ATag v-if="m.engine" class="co-ms-mini-tag">{{
-                  m.engine
-                }}</ATag>
+                <ATag v-if="m.engine" class="co-ms-mini-tag">
+                  <ColabOneBrandIcon
+                    v-if="resolveColabOneEngineBrand(m.engine)"
+                    :name="resolveColabOneEngineBrand(m.engine)!"
+                    :size="11"
+                  />
+                  <span>{{ m.engine }}</span>
+                </ATag>
               </div>
               <div class="co-ms-lib-card-actions">
                 <AButton
@@ -2103,12 +2125,18 @@ watch(
 }
 
 .co-ms-engine-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12.5px;
   font-weight: 700;
   color: var(--co-text);
 }
 
 .co-ms-mini-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   margin-inline-end: 0;
   font-size: 10.5px;
   line-height: 16px;
@@ -2660,6 +2688,9 @@ watch(
   position: absolute;
   top: 6px;
   right: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   margin-inline-end: 0;
   font-size: 10.5px;
 }

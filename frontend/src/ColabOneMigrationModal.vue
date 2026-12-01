@@ -20,8 +20,9 @@ import {
   PhShieldCheck,
   PhSlidersHorizontal,
   PhUploadSimple,
-  PhUserCircle,
 } from "@phosphor-icons/vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
+import { resolveColabOneOsBrand } from "./colabOneBrandIcons";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
 import ColabOneSecretInput from "./ColabOneSecretInput.vue";
 import type {
@@ -453,7 +454,7 @@ function moduleDesc(id: string): string {
 function moduleIconClass(id: string): string {
   switch (id) {
     case "account":
-      return "is-blue";
+      return "";
     case "credentials":
       return "is-violet";
     case "settings":
@@ -614,7 +615,7 @@ function libraryCompactText(mod: ColabOneMigrationModuleSummary): string {
             @update:checked="(v) => toggleExportModule(mod.id, Boolean(v))"
           />
           <span class="co-mig-mod-icon" :class="moduleIconClass(mod.id)" aria-hidden="true">
-            <PhUserCircle v-if="mod.id === 'account'" :size="15" weight="duotone" />
+            <ColabOneBrandIcon v-if="mod.id === 'account'" name="google" :size="15" />
             <PhKey v-else-if="mod.id === 'credentials'" :size="15" weight="duotone" />
             <PhSlidersHorizontal v-else-if="mod.id === 'settings'" :size="15" weight="duotone" />
             <PhCube v-else-if="mod.id === 'library_workflows'" :size="15" weight="duotone" />
@@ -835,8 +836,13 @@ function libraryCompactText(mod: ColabOneMigrationModuleSummary): string {
         <span class="co-mig-meta-chip co-mig-meta-filename">
           <strong>{{ importPreview?.filename }}</strong>
         </span>
-        <span v-if="importPreview?.source_os" class="co-mig-meta-chip">
-          {{ t("migration.metaSourceOS") }}: {{ formatMigrationSourceOS(importPreview.source_os) }}
+        <span v-if="importPreview?.source_os" class="co-mig-meta-chip co-brand-inline-opt">
+          <ColabOneBrandIcon
+            v-if="resolveColabOneOsBrand(importPreview.source_os)"
+            :name="resolveColabOneOsBrand(importPreview.source_os)!"
+            :size="12"
+          />
+          <span>{{ t("migration.metaSourceOS") }}: {{ formatMigrationSourceOS(importPreview.source_os) }}</span>
         </span>
         <span v-if="importPreview?.app_version" class="co-mig-meta-chip">
           {{ importPreview.app_version }}
@@ -896,7 +902,7 @@ function libraryCompactText(mod: ColabOneMigrationModuleSummary): string {
             @update:checked="(v) => toggleImportModule(mod, Boolean(v))"
           />
           <span class="co-mig-mod-icon" :class="moduleIconClass(mod.id)" aria-hidden="true">
-            <PhUserCircle v-if="mod.id === 'account'" :size="15" weight="duotone" />
+            <ColabOneBrandIcon v-if="mod.id === 'account'" name="google" :size="15" />
             <PhKey v-else-if="mod.id === 'credentials'" :size="15" weight="duotone" />
             <PhSlidersHorizontal v-else-if="mod.id === 'settings'" :size="15" weight="duotone" />
             <PhCube v-else-if="mod.id === 'library_workflows'" :size="15" weight="duotone" />

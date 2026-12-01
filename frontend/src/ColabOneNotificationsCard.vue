@@ -18,10 +18,11 @@ import {
   PhDeviceMobile,
   PhEnvelopeSimple,
   PhLightning,
-  PhPaperPlaneTilt,
   PhSlidersHorizontal,
   PhWarningCircle,
 } from "@phosphor-icons/vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
+import { resolveColabOneSmtpPresetBrand } from "./colabOneBrandIcons";
 import ColabOnePrivacyInput from "./ColabOnePrivacyInput.vue";
 import ColabOneSecretInput from "./ColabOneSecretInput.vue";
 import ColabOneSkeleton from "./ColabOneSkeleton.vue";
@@ -1169,8 +1170,8 @@ async function testChannel(channel: ColabOneNotificationChannel) {
         <div class="co-sr-info">
           <div class="co-sr-title-line">
             <span class="co-sr-title-group">
-              <span class="co-sr-icon is-blue" aria-hidden="true">
-                <PhPaperPlaneTilt :size="14" weight="duotone" />
+              <span class="co-sr-icon is-brand" aria-hidden="true">
+                <ColabOneBrandIcon name="telegram" :size="15" />
               </span>
               <h3 class="co-sr-title">{{ t("notifications.telegramTitle") }}</h3>
             </span>
@@ -1878,7 +1879,13 @@ async function testChannel(channel: ColabOneNotificationChannel) {
               :data-testid="`notif-email-preset-${preset.id}`"
               @click="applySmtpPreset(preset)"
             >
-              {{ t(preset.labelKey) }}
+              <ColabOneBrandIcon
+                v-if="resolveColabOneSmtpPresetBrand(preset.id)"
+                :name="resolveColabOneSmtpPresetBrand(preset.id)!"
+                :size="13"
+              />
+              <PhEnvelopeSimple v-else :size="13" aria-hidden="true" />
+              <span>{{ t(preset.labelKey) }}</span>
             </button>
           </div>
         </div>
@@ -2255,6 +2262,11 @@ async function testChannel(channel: ColabOneNotificationChannel) {
   color: #a78bfa;
 }
 
+.co-sr-icon.is-brand {
+  background: var(--co-subtle);
+  border: 1px solid var(--co-border-secondary);
+}
+
 .co-sr-title {
   margin: 0;
   font-size: 14px;
@@ -2515,6 +2527,9 @@ async function testChannel(channel: ColabOneNotificationChannel) {
 }
 
 .co-notif-preset-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   padding: 4px 10px;
   border-radius: 9999px;
   border: 1px solid var(--co-border);

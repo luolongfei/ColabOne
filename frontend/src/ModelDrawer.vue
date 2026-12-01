@@ -17,15 +17,16 @@ import {
   Tabs as ATabs,
   Tag as ATag,
 } from "ant-design-vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import ColabOneSkeleton from "./ColabOneSkeleton.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
+import { resolveColabOneModelFamilyBrand } from "./colabOneBrandIcons";
 import {
   PhCaretDown,
   PhCaretRight,
   PhCheck,
   PhCpu,
   PhCube,
-  PhGlobe,
   PhMagnifyingGlass,
   PhPlay,
   PhPushPin,
@@ -1069,7 +1070,14 @@ onUnmounted(() => {
               </span>
             </template>
           </ATabPane>
-          <ATabPane key="hub" :tab="t('models.tabHub')" />
+          <ATabPane key="hub">
+            <template #tab>
+              <span class="co-tab-label">
+                <ColabOneBrandIcon name="huggingface" :size="14" />
+                <span>{{ t("models.tabHub") }}</span>
+              </span>
+            </template>
+          </ATabPane>
         </ATabs>
 
         <div class="co-gpu-adapter-controls">
@@ -1250,7 +1258,22 @@ onUnmounted(() => {
             <div class="co-model-row-main">
               <div class="co-model-info">
                 <div class="co-model-title-row">
-                  <h3 class="co-model-name">{{ model.name }}</h3>
+                  <h3 class="co-model-name">
+                    <ColabOneBrandIcon
+                      v-if="
+                        resolveColabOneModelFamilyBrand(
+                          model.repo || model.files?.[0]?.repo || model.name,
+                        )
+                      "
+                      :name="
+                        resolveColabOneModelFamilyBrand(
+                          model.repo || model.files?.[0]?.repo || model.name,
+                        )!
+                      "
+                      :size="14"
+                    />
+                    <span>{{ model.name }}</span>
+                  </h3>
                   <ATag
                     v-if="conciseStatusBadge(model)"
                     :color="conciseStatusBadge(model)!.color"
@@ -1626,7 +1649,14 @@ onUnmounted(() => {
               <div class="co-model-info">
                 <div class="co-model-title-row">
                   <h3 class="co-model-name">
-                    {{ bm.name || bm.repo.split("/").pop() || bm.repo }}
+                    <ColabOneBrandIcon
+                      v-if="resolveColabOneModelFamilyBrand(bm.repo)"
+                      :name="resolveColabOneModelFamilyBrand(bm.repo)!"
+                      :size="14"
+                    />
+                    <span>{{
+                      bm.name || bm.repo.split("/").pop() || bm.repo
+                    }}</span>
                   </h3>
                 </div>
                 <div class="co-model-sub">
@@ -1743,7 +1773,7 @@ onUnmounted(() => {
                 size="small"
                 @click="onModelTabChange('hub')"
               >
-                <template #icon><PhGlobe :size="14" /></template>
+                <template #icon><ColabOneBrandIcon name="huggingface" :size="14" /></template>
                 {{ t("models.discoverInCommunity") }}
               </AButton>
             </AEmpty>
@@ -2138,6 +2168,11 @@ onUnmounted(() => {
 
 .co-model-name {
   margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
   font-size: 14px;
   font-weight: 600;
   line-height: 1.4;

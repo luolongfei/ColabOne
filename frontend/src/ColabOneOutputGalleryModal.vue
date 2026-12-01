@@ -52,6 +52,7 @@ import {
   PhWifiSlash,
   PhX,
 } from "@phosphor-icons/vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import ColabOneSkeleton from "./ColabOneSkeleton.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
 import {
@@ -1305,7 +1306,10 @@ onBeforeUnmount(() => {
                       data-testid="output-gallery-refine-provider-openai"
                       @click="refineHandsProvider = 'openai'"
                     >
-                      <span class="co-gal-refine-pill-name">{{ t("comfy.fashionRunEngineOpenAI") }}</span>
+                      <span class="co-gal-refine-pill-name">
+                        <ColabOneBrandIcon name="openai" :size="13" />
+                        <span>{{ t("comfy.fashionRunEngineOpenAI") }}</span>
+                      </span>
                       <span class="co-gal-refine-pill-sub">
                         {{ handRefineOpenaiReady ? t("outputGallery.refineHandsAlphaMaskSub") : t("outputGallery.refineHandsNeedKey") }}
                       </span>
@@ -1319,7 +1323,10 @@ onBeforeUnmount(() => {
                       data-testid="output-gallery-refine-provider-volcengine"
                       @click="refineHandsProvider = 'volcengine'"
                     >
-                      <span class="co-gal-refine-pill-name">{{ t("comfy.fashionRunEngineVolc") }}</span>
+                      <span class="co-gal-refine-pill-name">
+                        <ColabOneBrandIcon name="volcengine" :size="13" />
+                        <span>{{ t("comfy.fashionRunEngineVolc") }}</span>
+                      </span>
                       <span class="co-gal-refine-pill-sub">
                         {{ handRefineVolcReady ? t("outputGallery.refineHandsLocalEditSub") : t("outputGallery.refineHandsNeedKey") }}
                       </span>
@@ -2845,6 +2852,9 @@ onBeforeUnmount(() => {
 }
 
 .co-gal-refine-pill-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 11.5px;
   font-weight: 700;
 }

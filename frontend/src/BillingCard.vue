@@ -9,6 +9,7 @@ import {
   Statistic as AStatistic,
   Tag as ATag,
 } from "ant-design-vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
 import {
@@ -526,6 +527,9 @@ function onIdleMinutesChange(event: Event) {
               :disabled="busy"
               @click="emit('openSettings')"
             >
+              <template #icon>
+                <ColabOneBrandIcon name="google" :size="16" badge="circle" />
+              </template>
               {{ t("billing.cardSignInGoogle") }}
             </AButton>
           </div>

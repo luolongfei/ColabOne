@@ -11,14 +11,13 @@ import {
 } from "ant-design-vue";
 import {
   PhCheckCircle,
-  PhCloudCheck,
   PhKey,
   PhPlugsConnected,
   PhShieldCheck,
-  PhSparkle,
   PhSpinnerGap,
   PhTrash,
 } from "@phosphor-icons/vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import {
   colabOneCommand,
   isColabOneWebRuntime,
@@ -487,7 +486,7 @@ async function handleClear() {
           "
         >
           <span class="co-aip-tab-main">
-            <PhSparkle :size="15" weight="duotone" />
+            <ColabOneBrandIcon name="volcengine" :size="16" />
             <span>{{ t("comfy.aiProviderVolcTitle") }}</span>
           </span>
           <ATag
@@ -516,7 +515,7 @@ async function handleClear() {
           "
         >
           <span class="co-aip-tab-main">
-            <PhCloudCheck :size="15" weight="duotone" />
+            <ColabOneBrandIcon name="openai" :size="16" />
             <span>{{ t("comfy.aiProviderOpenAITitle") }}</span>
           </span>
           <ATag

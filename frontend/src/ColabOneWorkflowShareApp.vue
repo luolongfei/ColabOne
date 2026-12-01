@@ -37,6 +37,8 @@ import {
 } from "@phosphor-icons/vue";
 import rawAppIcon from "../../console/resources/icon.svg?raw";
 import ColabOneAIProviderModal from "./ColabOneAIProviderModal.vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
+import { resolveColabOneGpuBrand } from "./colabOneBrandIcons";
 import ColabOneToastHost from "./ColabOneToastHost.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
 import ComfyPanel from "./ComfyPanel.vue";
@@ -1512,8 +1514,21 @@ onUnmounted(() => {
           >
             <div class="co-share-gpu-top">
               <div class="co-share-gpu-identity">
-                <span class="co-share-gpu-icon" aria-hidden="true">
-                  <PhCpu :size="18" weight="duotone" />
+                <span
+                  class="co-share-gpu-icon"
+                  :class="{
+                    'is-nvidia': Boolean(
+                      gpuReady && resolveColabOneGpuBrand(snapshot.runtime.gpu?.name),
+                    ),
+                  }"
+                  aria-hidden="true"
+                >
+                  <ColabOneBrandIcon
+                    v-if="gpuReady && resolveColabOneGpuBrand(snapshot.runtime.gpu?.name)"
+                    :name="resolveColabOneGpuBrand(snapshot.runtime.gpu?.name)!"
+                    :size="18"
+                  />
+                  <PhCpu v-else :size="18" weight="duotone" />
                 </span>
                 <div class="co-share-gpu-heading">
                   <div class="co-share-gpu-title-row">
@@ -2775,6 +2790,16 @@ onUnmounted(() => {
   background: color-mix(in srgb, var(--co-accent) 12%, transparent);
   color: var(--co-accent);
   flex-shrink: 0;
+}
+
+.co-share-gpu-icon.is-nvidia {
+  background: rgba(116, 183, 27, 0.12);
+  border: 1px solid rgba(116, 183, 27, 0.28);
+}
+
+:root[data-theme="dark"] .co-share-gpu-icon.is-nvidia {
+  background: rgba(116, 183, 27, 0.16);
+  border-color: rgba(116, 183, 27, 0.34);
 }
 
 .co-share-gpu-heading {

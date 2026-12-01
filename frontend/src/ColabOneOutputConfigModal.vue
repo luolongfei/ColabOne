@@ -21,6 +21,8 @@ import {
   PhShareNetwork,
   PhSlidersHorizontal,
 } from "@phosphor-icons/vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
+import { resolveColabOneProvenanceBrand } from "./colabOneBrandIcons";
 import {
   buildColabOneOutputConfigDetail,
   buildColabOneOutputTitleInfo,
@@ -395,9 +397,14 @@ function handleSavePreset() {
             :title="badge.tooltip || `${badge.label}: ${badge.value}`"
           >
             <span class="co-output-cfg-k">{{ badge.label }}</span>
-            <span class="co-output-cfg-v">{{
-              badge.tooltip || badge.value
-            }}</span>
+            <span class="co-output-cfg-v">
+              <ColabOneBrandIcon
+                v-if="resolveColabOneProvenanceBrand(badge)"
+                :name="resolveColabOneProvenanceBrand(badge)!"
+                :size="13"
+              />
+              <span>{{ badge.tooltip || badge.value }}</span>
+            </span>
           </div>
         </div>
       </section>
@@ -775,6 +782,9 @@ function handleSavePreset() {
 }
 
 .co-output-cfg-v {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 12.5px;
   font-weight: 600;
   color: var(--co-text);

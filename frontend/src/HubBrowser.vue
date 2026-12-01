@@ -11,15 +11,16 @@ import {
   Space as ASpace,
   Tag as ATag,
 } from "ant-design-vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
 import ColabOneSkeleton from "./ColabOneSkeleton.vue";
+import { resolveColabOneModelFamilyBrand } from "./colabOneBrandIcons";
 import {
   PhArrowSquareOut,
   PhCaretDown,
   PhCaretRight,
   PhChatText,
   PhDownloadSimple,
-  PhFlowArrow,
   PhHeart,
   PhImage,
   PhLock,
@@ -825,7 +826,12 @@ onUnmounted(() => {
             :aria-pressed="family === fam.id"
             @click="selectFamily(fam.id)"
           >
-            {{ fam.label }}
+            <ColabOneBrandIcon
+              v-if="resolveColabOneModelFamilyBrand(fam.id)"
+              :name="resolveColabOneModelFamilyBrand(fam.id)!"
+              :size="13"
+            />
+            <span>{{ fam.label }}</span>
           </button>
         </div>
       </div>
@@ -837,7 +843,7 @@ onUnmounted(() => {
       role="note"
     >
       <div class="co-comfy-banner-text">
-        <PhFlowArrow :size="15" class="co-comfy-banner-icon" />
+        <ColabOneBrandIcon name="comfyui" :size="15" class="co-comfy-banner-icon" />
         <span>
           {{
             t("models.hubComfyOnlyBanner", {
@@ -882,7 +888,14 @@ onUnmounted(() => {
       <div class="co-hub-repo-main">
         <div class="co-hub-repo-body">
           <div class="co-hub-repo-title">
-            <h3>{{ chosen }}</h3>
+            <h3 class="co-brand-inline-opt">
+              <ColabOneBrandIcon
+                v-if="resolveColabOneModelFamilyBrand(chosen)"
+                :name="resolveColabOneModelFamilyBrand(chosen)!"
+                :size="14"
+              />
+              <span>{{ chosen }}</span>
+            </h3>
             <ATag
               v-if="chosenComfyOnly"
               :color="modalityBadgeMeta(chosenModality).color"
@@ -902,6 +915,7 @@ onUnmounted(() => {
           class="co-inline-link"
           @click="openExternalURL(repoHomeURL(chosen))"
         >
+          <ColabOneBrandIcon name="huggingface" :size="13" />
           {{ t("models.hubViewRepo") }}
           <PhArrowSquareOut :size="12" />
         </AButton>
@@ -1072,10 +1086,17 @@ onUnmounted(() => {
         <div class="co-hub-repo-main">
           <div class="co-hub-repo-body">
             <div class="co-hub-repo-title">
-              <h3>
-                <span v-if="repoAuthor(repo.repo)" class="co-repo-author"
-                  >{{ repoAuthor(repo.repo) }}/</span
-                >{{ repoShortName(repo.repo) }}
+              <h3 class="co-brand-inline-opt">
+                <ColabOneBrandIcon
+                  v-if="resolveColabOneModelFamilyBrand(repo.repo)"
+                  :name="resolveColabOneModelFamilyBrand(repo.repo)!"
+                  :size="14"
+                />
+                <span>
+                  <span v-if="repoAuthor(repo.repo)" class="co-repo-author"
+                    >{{ repoAuthor(repo.repo) }}/</span
+                  >{{ repoShortName(repo.repo) }}
+                </span>
               </h3>
               <ATag
                 v-if="repo.params"

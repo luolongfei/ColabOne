@@ -42,7 +42,6 @@ import {
   PhPaperPlaneTilt,
   PhPencilSimple,
   PhPlay,
-  PhPlug,
   PhPlus,
   PhQrCode,
   PhShoppingBag,
@@ -59,7 +58,12 @@ import {
   PhWaveform,
   PhX,
 } from "@phosphor-icons/vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import ColabOnePrivacyInput from "./ColabOnePrivacyInput.vue";
+import {
+  resolveColabOneModelFamilyBrand,
+  type ColabOneBrandIconName,
+} from "./colabOneBrandIcons";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
 import ColabOneSecretInput from "./ColabOneSecretInput.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
@@ -994,8 +998,22 @@ const directorModeOptions = computed(() => [
 ]);
 
 const llmModeOptions = computed(() => [
-  { label: t("live.llmModeLocal"), value: "local_gguf" },
-  { label: t("live.llmModeExternal"), value: "external_api" },
+  {
+    value: "local_gguf",
+    title: t("live.llmModeLocal"),
+    payload: {
+      label: t("live.llmModeLocal"),
+      brand: null as ColabOneBrandIconName | null,
+    },
+  },
+  {
+    value: "external_api",
+    title: t("live.llmModeExternal"),
+    payload: {
+      label: t("live.llmModeExternal"),
+      brand: "openai" as ColabOneBrandIconName,
+    },
+  },
 ]);
 
 const visibleTranscripts = computed(() => transcripts.value.slice(-3));
@@ -3281,8 +3299,11 @@ onUnmounted(() => {
             :disabled="isLivePreparing"
             @change="onTtsEngineChange"
           >
-            <ASelectOption value="qwen3_tts">
-              {{ t("live.engineQwen3Tts") }}
+            <ASelectOption value="qwen3_tts" :title="t('live.engineQwen3Tts')">
+              <span class="co-live-select-opt">
+                <ColabOneBrandIcon name="qwen" :size="13" />
+                <span>{{ t("live.engineQwen3Tts") }}</span>
+              </span>
             </ASelectOption>
             <ASelectOption value="voxcpm2">
               {{ t("live.engineVoxCpm2") }}
@@ -3335,7 +3356,7 @@ onUnmounted(() => {
       show-icon
       class="co-live-prereq-alert"
     >
-      <template #icon><PhPlug :size="18" /></template>
+      <template #icon><ColabOneBrandIcon name="cloudflare" :size="18" /></template>
       <template #message>{{ t("live.tunnelRequiredTitle") }}</template>
       <template #description>
         <div class="co-live-alert-body">
@@ -4265,16 +4286,35 @@ onUnmounted(() => {
             size="small"
             class="co-live-llm-segment"
             @change="onLlmModeChange"
-          />
+          >
+            <template #label="{ title, payload }">
+              <span class="co-live-seg-label">
+                <ColabOneBrandIcon
+                  v-if="payload?.brand"
+                  :name="payload.brand"
+                  :size="13"
+                />
+                <span>{{ payload?.label || title }}</span>
+              </span>
+            </template>
+          </ASegmented>
 
           <div v-if="llmMode === 'local_gguf'" class="co-live-llm-local-box">
             <p>{{ t("live.llmLocalHint") }}</p>
-            <ATag :color="loadedLocalModelName ? 'success' : 'default'">
-              {{
+            <ATag
+              :color="loadedLocalModelName ? 'success' : 'default'"
+              class="co-live-llm-local-tag"
+            >
+              <ColabOneBrandIcon
+                v-if="resolveColabOneModelFamilyBrand(loadedLocalModelName)"
+                :name="resolveColabOneModelFamilyBrand(loadedLocalModelName)!"
+                :size="12"
+              />
+              <span>{{
                 loadedLocalModelName
                   ? t("live.llmLocalLoaded", { name: loadedLocalModelName })
                   : t("live.llmLocalNotLoaded")
-              }}
+              }}</span>
             </ATag>
             <div class="co-live-llm-actions">
               <AButton
@@ -6017,5 +6057,13 @@ onUnmounted(() => {
     align-items: flex-start;
     gap: 4px;
   }
+}
+
+.co-live-select-opt,
+.co-live-seg-label,
+.co-live-llm-local-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 </style>

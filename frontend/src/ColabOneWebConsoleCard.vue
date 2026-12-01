@@ -23,6 +23,7 @@ import {
   PhSignOut,
   PhWifiHigh,
 } from "@phosphor-icons/vue";
+import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import ColabOnePrivacyInput from "./ColabOnePrivacyInput.vue";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
 import ColabOneSecretInput from "./ColabOneSecretInput.vue";
@@ -766,10 +767,13 @@ defineExpose({
         ghost
         class="co-inline-collapse co-sr-collapse co-webconsole-guide"
       >
-        <ACollapsePanel
-          key="cloudflared"
-          :header="t('webConsole.cloudflaredGuideTitle')"
-        >
+        <ACollapsePanel key="cloudflared">
+          <template #header>
+            <span class="co-brand-inline-opt">
+              <ColabOneBrandIcon name="cloudflare" :size="15" />
+              <span>{{ t("webConsole.cloudflaredGuideTitle") }}</span>
+            </span>
+          </template>
           <div class="co-webconsole-guide-body">
             <div class="co-webconsole-guide-step">
               <p class="co-webconsole-guide-text">
@@ -831,9 +835,10 @@ defineExpose({
                 @click="emit('openUrl', 'https://one.dash.cloudflare.com/')"
               >
                 <template #icon>
-                  <PhArrowSquareOut :size="13" />
+                  <ColabOneBrandIcon name="cloudflare" :size="14" />
                 </template>
                 {{ t("webConsole.openCloudflareDash") }}
+                <PhArrowSquareOut :size="13" />
               </AButton>
             </div>
           </div>
