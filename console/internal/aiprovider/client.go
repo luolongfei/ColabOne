@@ -529,6 +529,28 @@ func (c *ColabOneAIProviderClient) callOpenAIImageEdits(ctx context.Context, pro
 			return nil, err
 		}
 	}
+	if len(req.Mask) > 0 {
+		if err := validateGeneratedImage(req.Mask); err != nil {
+			return nil, fmt.Errorf("编辑蒙版图像无效：%w", err)
+		}
+		if detectImageMIME(req.Mask) != "image/png" {
+			return nil, errors.New("OpenAI 局部编辑蒙版必须为带透明通道的 PNG 图片")
+		}
+		maskName := strings.TrimSpace(req.MaskFilename)
+		if maskName == "" {
+			maskName = "mask.png"
+		}
+		mh := make(textproto.MIMEHeader)
+		mh.Set("Content-Disposition", fmt.Sprintf(`form-data; name="mask"; filename="%s"`, sanitizeMultipartFilename(maskName)))
+		mh.Set("Content-Type", "image/png")
+		mpart, err := writer.CreatePart(mh)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := mpart.Write(req.Mask); err != nil {
+			return nil, err
+		}
+	}
 	if err := writer.Close(); err != nil {
 		return nil, err
 	}

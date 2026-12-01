@@ -72,6 +72,29 @@ MINIMAX_H3_REVISION = "a70325ac34ca5c0c83df578bb5e02237460c1d8d"
 BRIA_RMBG3_REPO = "briaai/RMBG-3.0-Comfy"
 BRIA_RMBG3_REVISION = "63880aa074782b09e7ae17184960dfd6de70ab85"
 
+FLUX2_DEV_REPO = "Comfy-Org/flux2-dev"
+FLUX2_DEV_REVISION = "9630c1b4b6e690497ae0c19bb6b1b35d4ebedcb7"
+
+QWEN_IMAGE_EDIT_REPO = "Comfy-Org/Qwen-Image-Edit"
+QWEN_IMAGE_EDIT_REVISION = "f68ace85e60b4a02a323e394253731947657b7d2"
+QWEN_IMAGE_COMFY_REPO = "Comfy-Org/Qwen-Image_ComfyUI"
+QWEN_IMAGE_COMFY_REVISION = "1f12b17be14c89b026c51a91d67c32f84bb047bc"
+
+FLUX1_FILL_BF16_REPO = "camenduru/FLUX.1-Fill-dev-ungated"
+FLUX1_FILL_BF16_REVISION = "da3981208deaf7da0e80f83d1ae892c23c8f7310"
+FLUX1_FILL_FP8_REPO = "wjndd/flux1-fill-dev-fp8"
+FLUX1_FILL_FP8_REVISION = "cda97224671fcac7cfcb95d922d2e20ca7d05e38"
+FLUX1_ENCODERS_REPO = "comfyanonymous/flux_text_encoders"
+FLUX1_ENCODERS_REVISION = "6af2a98e3f615bdfa612fbd85da93d1ed5f69ef5"
+FLUX1_VAE_REPO = "Comfy-Org/Lumina_Image_2.0_Repackaged"
+FLUX1_VAE_REVISION = "5b072540ef86570fecb8249c505f23d5bdeb88cd"
+
+COLABONE_FASHION_TRYON_ENGINES: tuple[str, ...] = (
+    "minimax_h3",
+    "flux2_dev",
+    "qwen_edit_2511",
+)
+
 COLABONE_FASHION_MODEL_FILES: dict[str, dict[str, Any]] = {
     "minimax_dit_bf16": {
         "repo": MINIMAX_H3_REPO,
@@ -152,6 +175,127 @@ COLABONE_FASHION_MODEL_FILES: dict[str, dict[str, Any]] = {
         "target_dir": "vae",
         "size": 336211292,
         "sha256": "868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3",
+    },
+    "flux2_dit_fp8mixed": {
+        "repo": FLUX2_DEV_REPO,
+        "revision": FLUX2_DEV_REVISION,
+        "path": "split_files/diffusion_models/flux2_dev_fp8mixed.safetensors",
+        "target_dir": "diffusion_models",
+        "size": 35455599592,
+        "sha256": "863a82e4ff950a42a6b0e80bea824828f129eb1a8fbbdbd9e8cb29859127b486",
+    },
+    "flux2_clip_bf16": {
+        "repo": FLUX2_DEV_REPO,
+        "revision": FLUX2_DEV_REVISION,
+        "path": "split_files/text_encoders/mistral_3_small_flux2_bf16.safetensors",
+        "target_dir": "text_encoders",
+        "size": 35584897447,
+        "sha256": "7d79902f60b1aeb3a6de2cfad02f4367b5e300a1387de3d03ac717cfa3df117c",
+    },
+    "flux2_clip_fp8": {
+        "repo": FLUX2_DEV_REPO,
+        "revision": FLUX2_DEV_REVISION,
+        "path": "split_files/text_encoders/mistral_3_small_flux2_fp8.safetensors",
+        "target_dir": "text_encoders",
+        "size": 18034640095,
+        "sha256": "e3467b7d912a234fb929cdf215dc08efdb011810b44bc21081c4234cc75b370e",
+    },
+    "flux2_vae": {
+        "repo": FLUX2_DEV_REPO,
+        "revision": FLUX2_DEV_REVISION,
+        "path": "split_files/vae/flux2-vae.safetensors",
+        "target_dir": "vae",
+        "local_name": "flux2-dev-vae.safetensors",
+        "size": 336213556,
+        "sha256": "d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5",
+    },
+    "qwen_edit_dit_bf16": {
+        "repo": QWEN_IMAGE_EDIT_REPO,
+        "revision": QWEN_IMAGE_EDIT_REVISION,
+        "path": "split_files/diffusion_models/qwen_image_edit_2511_bf16.safetensors",
+        "target_dir": "diffusion_models",
+        "size": 40861031560,
+        "sha256": "ae42d927b5fac4f278b9a894554c727e619727a63622976f2d95625be4bce08c",
+    },
+    "qwen_edit_dit_int8": {
+        "repo": QWEN_IMAGE_EDIT_REPO,
+        "revision": QWEN_IMAGE_EDIT_REVISION,
+        "path": "split_files/diffusion_models/qwen_image_edit_2511_int8_convrot.safetensors",
+        "target_dir": "diffusion_models",
+        "size": 20499083824,
+        "sha256": "11b5af5ac601821d73930c84846c9a158e67177356daf927ce1c8d10f3963829",
+    },
+    "qwen_edit_clip_bf16": {
+        "repo": QWEN_IMAGE_COMFY_REPO,
+        "revision": QWEN_IMAGE_COMFY_REVISION,
+        "path": "split_files/text_encoders/qwen_2.5_vl_7b.safetensors",
+        "target_dir": "text_encoders",
+        "size": 16584415576,
+        "sha256": "cfafd739459bc86257397259f612a9aee88e5b98e85b5c0d0d1717e898b3463a",
+    },
+    "qwen_edit_clip_fp8": {
+        "repo": QWEN_IMAGE_COMFY_REPO,
+        "revision": QWEN_IMAGE_COMFY_REVISION,
+        "path": "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
+        "target_dir": "text_encoders",
+        "size": 9384670680,
+        "sha256": "cb5636d852a0ea6a9075ab1bef496c0db7aef13c02350571e388aea959c5c0b4",
+    },
+    "qwen_edit_vae": {
+        "repo": QWEN_IMAGE_COMFY_REPO,
+        "revision": QWEN_IMAGE_COMFY_REVISION,
+        "path": "split_files/vae/qwen_image_vae.safetensors",
+        "target_dir": "vae",
+        "size": 253806246,
+        "sha256": "a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f",
+    },
+    "flux_fill_dit_bf16": {
+        "repo": FLUX1_FILL_BF16_REPO,
+        "revision": FLUX1_FILL_BF16_REVISION,
+        "path": "flux1-fill-dev.safetensors",
+        "target_dir": "diffusion_models",
+        "size": 23804922408,
+        "sha256": "03e289f530df51d014f48e675a9ffa2141bc003259bf5f25d75b957e920a41ca",
+    },
+    "flux_fill_dit_fp8": {
+        "repo": FLUX1_FILL_FP8_REPO,
+        "revision": FLUX1_FILL_FP8_REVISION,
+        "path": "flux1-fill-dev-fp8.safetensors",
+        "target_dir": "diffusion_models",
+        "size": 11902539328,
+        "sha256": "0320d505ca42bca99c5bd600b1839ced2b2e980ea985917965d411d98a710729",
+    },
+    "flux1_clip_l": {
+        "repo": FLUX1_ENCODERS_REPO,
+        "revision": FLUX1_ENCODERS_REVISION,
+        "path": "clip_l.safetensors",
+        "target_dir": "text_encoders",
+        "size": 246144152,
+        "sha256": "660c6f5b1abae9dc498ac2d21e1347d2abdb0cf6c0c0c8576cd796491d9a6cdd",
+    },
+    "flux1_t5xxl_fp16": {
+        "repo": FLUX1_ENCODERS_REPO,
+        "revision": FLUX1_ENCODERS_REVISION,
+        "path": "t5xxl_fp16.safetensors",
+        "target_dir": "text_encoders",
+        "size": 9787841024,
+        "sha256": "6e480b09fae049a72d2a8c5fbccb8d3e92febeb233bbe9dfe7256958a9167635",
+    },
+    "flux1_t5xxl_fp8": {
+        "repo": FLUX1_ENCODERS_REPO,
+        "revision": FLUX1_ENCODERS_REVISION,
+        "path": "t5xxl_fp8_e4m3fn_scaled.safetensors",
+        "target_dir": "text_encoders",
+        "size": 5157348688,
+        "sha256": "a498f0485dc9536735258018417c3fd7758dc3bccc0a645feaa472b34955557a",
+    },
+    "flux1_vae": {
+        "repo": FLUX1_VAE_REPO,
+        "revision": FLUX1_VAE_REVISION,
+        "path": "split_files/vae/ae.safetensors",
+        "target_dir": "vae",
+        "size": 335304388,
+        "sha256": "afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38",
     },
 }
 
@@ -1016,29 +1160,78 @@ def resolve_colabone_fashion_precision(
     return "int8"
 
 
+def resolve_colabone_fashion_tryon_engine(value: Any) -> str:
+    raw = str(value or "minimax_h3").strip().lower()
+    if raw in ("flux2", "flux2_dev", "colab_flux2", "flux.2-dev"):
+        return "flux2_dev"
+    if raw in ("qwen_edit", "qwen_edit_2511", "colab_qwen_edit", "qwen-image-edit-2511"):
+        return "qwen_edit_2511"
+    return "minimax_h3"
+
+
+def _model_local_filename(ref: dict[str, Any]) -> str:
+    local_name = str(ref.get("local_name") or "").strip()
+    if local_name:
+        return local_name
+    return Path(str(ref["path"])).name
+
+
 def resolve_colabone_fashion_models(
     precision: str,
     garment_cleanup: str = "rmbg3",
+    *,
+    tryon_engine: str = "minimax_h3",
+    hand_refiner_engine: str = "",
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """Return required HF model refs and exact ComfyUI filenames for the resolved precision."""
+    """Return required HF model refs and exact ComfyUI filenames for the resolved engine & precision."""
     tier = "bf16" if str(precision).strip().lower() == "bf16" else "int8"
     cleanup = str(garment_cleanup or "rmbg3").strip().lower()
+    engine = resolve_colabone_fashion_tryon_engine(tryon_engine)
+    refiner = str(hand_refiner_engine or "").strip().lower()
 
     models: list[dict[str, Any]] = []
     filenames: dict[str, str] = {}
 
-    if tier == "bf16":
-        dit_ref = COLABONE_FASHION_MODEL_FILES["minimax_dit_bf16"]
-        clip_ref = COLABONE_FASHION_MODEL_FILES["minimax_clip_int8"]
+    if engine == "flux2_dev":
+        dit_ref = COLABONE_FASHION_MODEL_FILES["flux2_dit_fp8mixed"]
+        clip_ref = (
+            COLABONE_FASHION_MODEL_FILES["flux2_clip_bf16"]
+            if tier == "bf16"
+            else COLABONE_FASHION_MODEL_FILES["flux2_clip_fp8"]
+        )
+        vae_ref = COLABONE_FASHION_MODEL_FILES["flux2_vae"]
+        models.extend([dict(dit_ref), dict(clip_ref), dict(vae_ref)])
+        filenames["flux2_dit"] = _model_local_filename(dit_ref)
+        filenames["flux2_clip"] = _model_local_filename(clip_ref)
+        filenames["flux2_vae"] = _model_local_filename(vae_ref)
+    elif engine == "qwen_edit_2511":
+        dit_ref = (
+            COLABONE_FASHION_MODEL_FILES["qwen_edit_dit_bf16"]
+            if tier == "bf16"
+            else COLABONE_FASHION_MODEL_FILES["qwen_edit_dit_int8"]
+        )
+        clip_ref = (
+            COLABONE_FASHION_MODEL_FILES["qwen_edit_clip_bf16"]
+            if tier == "bf16"
+            else COLABONE_FASHION_MODEL_FILES["qwen_edit_clip_fp8"]
+        )
+        vae_ref = COLABONE_FASHION_MODEL_FILES["qwen_edit_vae"]
+        models.extend([dict(dit_ref), dict(clip_ref), dict(vae_ref)])
+        filenames["qwen_edit_dit"] = _model_local_filename(dit_ref)
+        filenames["qwen_edit_clip"] = _model_local_filename(clip_ref)
+        filenames["qwen_edit_vae"] = _model_local_filename(vae_ref)
     else:
-        dit_ref = COLABONE_FASHION_MODEL_FILES["minimax_dit_int8"]
-        clip_ref = COLABONE_FASHION_MODEL_FILES["minimax_clip_nvfp4"]
-    vae_ref = COLABONE_FASHION_MODEL_FILES["minimax_vae"]
-
-    models.extend([dict(dit_ref), dict(clip_ref), dict(vae_ref)])
-    filenames["minimax_dit"] = Path(dit_ref["path"]).name
-    filenames["minimax_clip"] = Path(clip_ref["path"]).name
-    filenames["minimax_vae"] = Path(vae_ref["path"]).name
+        if tier == "bf16":
+            dit_ref = COLABONE_FASHION_MODEL_FILES["minimax_dit_bf16"]
+            clip_ref = COLABONE_FASHION_MODEL_FILES["minimax_clip_int8"]
+        else:
+            dit_ref = COLABONE_FASHION_MODEL_FILES["minimax_dit_int8"]
+            clip_ref = COLABONE_FASHION_MODEL_FILES["minimax_clip_nvfp4"]
+        vae_ref = COLABONE_FASHION_MODEL_FILES["minimax_vae"]
+        models.extend([dict(dit_ref), dict(clip_ref), dict(vae_ref)])
+        filenames["minimax_dit"] = _model_local_filename(dit_ref)
+        filenames["minimax_clip"] = _model_local_filename(clip_ref)
+        filenames["minimax_vae"] = _model_local_filename(vae_ref)
 
     if cleanup == "rmbg3":
         if tier == "bf16":
@@ -1049,9 +1242,40 @@ def resolve_colabone_fashion_models(
             rmbg_clip = COLABONE_FASHION_MODEL_FILES["rmbg3_clip_int8"]
         rmbg_vae = COLABONE_FASHION_MODEL_FILES["rmbg3_vae"]
         models.extend([dict(rmbg_dit), dict(rmbg_clip), dict(rmbg_vae)])
-        filenames["rmbg3_dit"] = Path(rmbg_dit["path"]).name
-        filenames["rmbg3_clip"] = Path(rmbg_clip["path"]).name
-        filenames["rmbg3_vae"] = Path(rmbg_vae["path"]).name
+        filenames["rmbg3_dit"] = _model_local_filename(rmbg_dit)
+        filenames["rmbg3_clip"] = _model_local_filename(rmbg_clip)
+        filenames["rmbg3_vae"] = _model_local_filename(rmbg_vae)
+
+    if refiner == "colab_flux_fill":
+        ff_dit = (
+            COLABONE_FASHION_MODEL_FILES["flux_fill_dit_bf16"]
+            if tier == "bf16"
+            else COLABONE_FASHION_MODEL_FILES["flux_fill_dit_fp8"]
+        )
+        ff_t5 = (
+            COLABONE_FASHION_MODEL_FILES["flux1_t5xxl_fp16"]
+            if tier == "bf16"
+            else COLABONE_FASHION_MODEL_FILES["flux1_t5xxl_fp8"]
+        )
+        ff_clip_l = COLABONE_FASHION_MODEL_FILES["flux1_clip_l"]
+        ff_vae = COLABONE_FASHION_MODEL_FILES["flux1_vae"]
+        models.extend([dict(ff_dit), dict(ff_clip_l), dict(ff_t5), dict(ff_vae)])
+        filenames["flux_fill_dit"] = _model_local_filename(ff_dit)
+        filenames["flux1_clip_l"] = _model_local_filename(ff_clip_l)
+        filenames["flux1_t5xxl"] = _model_local_filename(ff_t5)
+        filenames["flux1_vae"] = _model_local_filename(ff_vae)
+    elif refiner == "colab_minimax" and "minimax_dit" not in filenames:
+        if tier == "bf16":
+            mm_dit = COLABONE_FASHION_MODEL_FILES["minimax_dit_bf16"]
+            mm_clip = COLABONE_FASHION_MODEL_FILES["minimax_clip_int8"]
+        else:
+            mm_dit = COLABONE_FASHION_MODEL_FILES["minimax_dit_int8"]
+            mm_clip = COLABONE_FASHION_MODEL_FILES["minimax_clip_nvfp4"]
+        mm_vae = COLABONE_FASHION_MODEL_FILES["minimax_vae"]
+        models.extend([dict(mm_dit), dict(mm_clip), dict(mm_vae)])
+        filenames["minimax_dit"] = _model_local_filename(mm_dit)
+        filenames["minimax_clip"] = _model_local_filename(mm_clip)
+        filenames["minimax_vae"] = _model_local_filename(mm_vae)
 
     return models, filenames
 
@@ -1830,8 +2054,10 @@ def build_minimax_h3_tryon_prompt_text(
     color_fidelity: str = "strict",
     custom_style_prompt: str = "",
     model_audience: str = "auto",
+    picture_token_prefix: str = "",
+    use_subject_tags: bool = True,
 ) -> str:
-    """Compose a precise multi-reference instruction naming <Picture 1..N> roles and angles."""
+    """Compose a precise multi-reference instruction naming <Picture 1..N> (or generic Reference Image / Image 1..N) roles and angles."""
     by_role: dict[str, list[tuple[int, str]]] = {}
     for item in ref_roles:
         if len(item) >= 3:
@@ -1840,24 +2066,31 @@ def build_minimax_h3_tryon_prompt_text(
             pic_idx, role, angle = int(item[0]), str(item[1]), "auto"
         by_role.setdefault(role, []).append((pic_idx, angle))
 
+    pic_prefix = str(picture_token_prefix or "").strip()
+
+    def _pic_tok(idx: int) -> str:
+        return f"{pic_prefix} {idx}" if pic_prefix else f"<Picture {idx}>"
+
     def _fmt_pics(entries: list[tuple[int, str]], hint_map: dict[str, str] | None = None) -> str:
         formatted: list[str] = []
         for idx, angle in entries:
             hint = hint_map.get(angle, "") if hint_map else ""
+            tok = _pic_tok(idx)
             if hint:
-                formatted.append(f"<Picture {idx}> ({hint})")
+                formatted.append(f"{tok} ({hint})")
             else:
-                formatted.append(f"<Picture {idx}>")
+                formatted.append(tok)
         return " and ".join(formatted)
 
     def _fmt_pics_list(entries: list[tuple[int, str]], hint_map: dict[str, str] | None = None) -> str:
         formatted: list[str] = []
         for idx, angle in entries:
             hint = hint_map.get(angle, "") if hint_map else ""
+            tok = _pic_tok(idx)
             if hint:
-                formatted.append(f"<Picture {idx}> ({hint})")
+                formatted.append(f"{tok} ({hint})")
             else:
-                formatted.append(f"<Picture {idx}>")
+                formatted.append(tok)
         if len(formatted) <= 1:
             return "".join(formatted)
         if len(formatted) == 2:
@@ -1923,39 +2156,50 @@ def build_minimax_h3_tryon_prompt_text(
         borrows_lighting = bool(pose_ref_lighting_pics) and not is_pose3d
         pose_pic_desc = pose_3d_desc if is_pose3d else (pose_ref_lighting_desc if borrows_lighting else pose_ref_desc)
 
-        # Part 1: Natural reference-element <Subject N> definitions (monotonically aligned with <Picture 1..N>).
-        # Define ONLY the transferable pose/framing property from the pose image so clay texture,
-        # ball joints, donor identity, and donor clothing are never preserved.
-        pose_subj = _alloc_subj()
-        if is_pose3d and is_adult_mannequin_on_child:
-            parts.append(
-                f"The general 3D body posture, torso orientation, arm/leg directions, gentle hand gesture "
-                f"intent, head direction, and camera framing of the articulated 3D mannequin in "
-                f"{pose_pic_desc} is {pose_subj} (NOTE: the mannequin has oversized adult proportions; "
-                f"strictly re-scale all limbs, wrists, palms, and fingers down to petite child proportions "
-                f"roughly 55-60% of the mannequin's hand width/length, NEVER tracing the adult hand outline)."
-            )
-        elif is_pose3d:
-            parts.append(
-                f"The exact 3D body posture, torso orientation, limb angles, individual finger and hand "
-                f"gestures, head direction, and camera framing of the articulated 3D mannequin in "
-                f"{pose_pic_desc} is {pose_subj}."
-            )
-        elif borrows_lighting:
-            parts.append(
-                f"The exact body posture, limb positions, hand gesture, head angle, camera framing, "
-                f"lighting mood, and scene ambiance shown in {pose_pic_desc} is {pose_subj}."
-            )
+        # Part 1: Natural reference-element <Subject N> definitions (MiniMax-H3) or clean natural
+        # noun phrases (FLUX.2-dev / Qwen-Image-Edit-2511 where <Subject N> tags are not trained).
+        if use_subject_tags:
+            pose_subj = _alloc_subj()
+            if is_pose3d and is_adult_mannequin_on_child:
+                parts.append(
+                    f"The general 3D body posture, torso orientation, arm/leg directions, gentle hand gesture "
+                    f"intent, head direction, and camera framing of the articulated 3D mannequin in "
+                    f"{pose_pic_desc} is {pose_subj} (NOTE: the mannequin has oversized adult proportions; "
+                    f"strictly re-scale all limbs, wrists, palms, and fingers down to petite child proportions "
+                    f"roughly 55-60% of the mannequin's hand width/length, NEVER tracing the adult hand outline)."
+                )
+            elif is_pose3d:
+                parts.append(
+                    f"The exact 3D body posture, torso orientation, limb angles, individual finger and hand "
+                    f"gestures, head direction, and camera framing of the articulated 3D mannequin in "
+                    f"{pose_pic_desc} is {pose_subj}."
+                )
+            elif borrows_lighting:
+                parts.append(
+                    f"The exact body posture, limb positions, hand gesture, head angle, camera framing, "
+                    f"lighting mood, and scene ambiance shown in {pose_pic_desc} is {pose_subj}."
+                )
+            else:
+                parts.append(
+                    f"The exact body posture, limb positions, hand gesture, head turn, gaze direction, "
+                    f"and camera framing shown in {pose_pic_desc} is {pose_subj}."
+                )
         else:
-            parts.append(
-                f"The exact body posture, limb positions, hand gesture, head turn, gaze direction, "
-                f"and camera framing shown in {pose_pic_desc} is {pose_subj}."
-            )
+            pose_subj = f"the target pose in {pose_pic_desc}"
+            if is_pose3d and is_adult_mannequin_on_child:
+                parts.append(
+                    f"NOTE: the articulated 3D mannequin in {pose_pic_desc} has oversized adult proportions; "
+                    f"strictly re-scale all limbs, wrists, palms, and fingers down to petite child proportions "
+                    f"roughly 55-60% of the mannequin's hand width/length, NEVER tracing the adult hand outline."
+                )
 
         model_list_desc = _fmt_pics_list(model_pics, COLABONE_FASHION_MODEL_ROLE_HINTS)
         if model_pics:
-            model_subj = _alloc_subj()
-            parts.append(f"The real person shown in {model_list_desc} is {model_subj}.")
+            if use_subject_tags:
+                model_subj = _alloc_subj()
+                parts.append(f"The real person shown in {model_list_desc} is {model_subj}.")
+            else:
+                model_subj = f"the real model from {model_list_desc}"
         else:
             model_subj = "the target model"
 
@@ -1972,48 +2216,67 @@ def build_minimax_h3_tryon_prompt_text(
             primary_garment_pics = garment_detail_pics
 
         if primary_garment_pics:
-            garment_subj = _alloc_subj()
             primary_garment_list = _fmt_pics_list(
                 primary_garment_pics,
                 COLABONE_FASHION_GARMENT_ROLE_HINTS if primary_garment_mode != "detail" else None,
             )
-            garment_verb = "shown across" if len(primary_garment_pics) > 1 else "shown in"
-            if primary_garment_mode == "back":
-                parts.append(f"The rear view of the target garment {garment_verb} {primary_garment_list} is {garment_subj}.")
+            if use_subject_tags:
+                garment_subj = _alloc_subj()
+                garment_verb = "shown across" if len(primary_garment_pics) > 1 else "shown in"
+                if primary_garment_mode == "back":
+                    parts.append(f"The rear view of the target garment {garment_verb} {primary_garment_list} is {garment_subj}.")
+                else:
+                    parts.append(f"The target garment {garment_verb} {primary_garment_list} is {garment_subj}.")
             else:
-                parts.append(f"The target garment {garment_verb} {primary_garment_list} is {garment_subj}.")
+                garment_subj = (
+                    f"the rear view of the target garment in {primary_garment_list}"
+                    if primary_garment_mode == "back"
+                    else f"the target garment in {primary_garment_list}"
+                )
         else:
             garment_subj = "the target garment"
 
         detail_subj = ""
         if garment_detail_pics and primary_garment_mode != "detail":
-            detail_subj = _alloc_subj()
-            parts.append(
-                f"The close-up fabric weave, stitching, beading, and micro-details shown in "
-                f"{_fmt_pics_list(garment_detail_pics, None)} is {detail_subj}."
-            )
+            detail_list = _fmt_pics_list(garment_detail_pics, None)
+            if use_subject_tags:
+                detail_subj = _alloc_subj()
+                parts.append(
+                    f"The close-up fabric weave, stitching, beading, and micro-details shown in "
+                    f"{detail_list} is {detail_subj}."
+                )
+            else:
+                detail_subj = f"the close-up fabric details in {detail_list}"
 
         hero_subj = ""
         if hero_pics:
-            hero_subj = _alloc_subj()
-            parts.append(
-                f"The previously established lookbook styling of the same model wearing the target outfit "
-                f"in {_fmt_pics_list(hero_pics, None)} is {hero_subj}."
-            )
+            hero_list = _fmt_pics_list(hero_pics, None)
+            if use_subject_tags:
+                hero_subj = _alloc_subj()
+                parts.append(
+                    f"The previously established lookbook styling of the same model wearing the target outfit "
+                    f"in {hero_list} is {hero_subj}."
+                )
+            else:
+                hero_subj = f"the established lookbook styling in {hero_list}"
 
         scene_subj = ""
         if scene_pics:
-            scene_subj = _alloc_subj()
-            if borrows_lighting:
-                parts.append(
-                    f"The subtle studio backdrop surface texture of "
-                    f"{_fmt_pics_list(scene_pics, None)} is {scene_subj}."
-                )
+            scene_list = _fmt_pics_list(scene_pics, None)
+            if use_subject_tags:
+                scene_subj = _alloc_subj()
+                if borrows_lighting:
+                    parts.append(
+                        f"The subtle studio backdrop surface texture of "
+                        f"{scene_list} is {scene_subj}."
+                    )
+                else:
+                    parts.append(
+                        f"The studio setting, background tone, and lighting atmosphere of "
+                        f"{scene_list} is {scene_subj}."
+                    )
             else:
-                parts.append(
-                    f"The studio setting, background tone, and lighting atmosphere of "
-                    f"{_fmt_pics_list(scene_pics, None)} is {scene_subj}."
-                )
+                scene_subj = f"the studio setting in {scene_list}"
 
         # Part 2: Target overview foregrounding the pose transformation + independent relationship clauses.
         if borrows_lighting:
@@ -2240,6 +2503,8 @@ def build_minimax_h3_tryon_prompt_text(
                 f"age-appropriate skin and hair, and anatomically accurate age-matched five fingers matching "
                 f"{pose_subj} with zero text or watermark."
             )
+        if not use_subject_tags:
+            parts = [p[0].upper() + p[1:] if p else p for p in parts]
         return " ".join(parts)
 
     if hero_pics:
@@ -2461,6 +2726,446 @@ def build_minimax_h3_tryon_workflow(
     return wf
 
 
+def build_flux2_dev_tryon_prompt_text(
+    *,
+    shot: dict[str, Any],
+    ref_roles: list[tuple[int, str, str]],
+    scene_preset: str,
+    garment_notes: str = "",
+    keep_accessories: bool = False,
+    styling_match: str = "auto_match",
+    color_fidelity: str = "strict",
+    custom_style_prompt: str = "",
+    model_audience: str = "auto",
+) -> str:
+    """Build natural multi-reference instruction prompt tailored to FLUX.2-dev (Mistral-3-Small + ReferenceLatent)."""
+    return build_minimax_h3_tryon_prompt_text(
+        shot=shot,
+        ref_roles=ref_roles,
+        scene_preset=scene_preset,
+        garment_notes=garment_notes,
+        keep_accessories=keep_accessories,
+        styling_match=styling_match,
+        color_fidelity=color_fidelity,
+        custom_style_prompt=custom_style_prompt,
+        model_audience=model_audience,
+        picture_token_prefix="Reference Image",
+        use_subject_tags=False,
+    )
+
+
+def build_flux2_dev_tryon_workflow(
+    *,
+    reference_images: list[str],
+    prompt_text: str,
+    width: int,
+    height: int,
+    flux2_dit: str,
+    flux2_clip: str,
+    flux2_vae: str,
+    steps: int = 20,
+    guidance: float = 4.0,
+    seed: int = 42,
+    filename_prefix: str = "colabone_flux2_fashion",
+) -> dict[str, dict[str, Any]]:
+    """Build native ComfyUI v0.46.0 FLUX.2-dev multi-reference try-on API graph (up to 10 refs)."""
+    if not reference_images:
+        raise ValueError("FLUX.2-dev 至少需要 1 张参考图片")
+    refs = list(reference_images[:10])
+    # FLUX.2 uses 16px latent downscale stride.
+    aligned_w = max(512, min(2048, (int(width) // 16) * 16))
+    aligned_h = max(512, min(2048, (int(height) // 16) * 16))
+    safe_steps = max(12, min(32, int(steps)))
+
+    wf: dict[str, dict[str, Any]] = {
+        "1": {
+            "class_type": "UNETLoader",
+            "_meta": {"title": "加载 FLUX.2-dev 32B 扩散主模型"},
+            "inputs": {
+                "unet_name": flux2_dit,
+                "weight_dtype": "default",
+            },
+        },
+        "2": {
+            "class_type": "CLIPLoader",
+            "_meta": {"title": "加载 Mistral-3-Small FLUX.2 编码器"},
+            "inputs": {
+                "clip_name": flux2_clip,
+                "type": "flux2",
+                "device": "default",
+            },
+        },
+        "3": {
+            "class_type": "VAELoader",
+            "_meta": {"title": "加载 FLUX.2 VAE"},
+            "inputs": {
+                "vae_name": flux2_vae,
+            },
+        },
+        "4": {
+            "class_type": "CLIPTextEncode",
+            "_meta": {"title": "编码多图换装棚拍提示词"},
+            "inputs": {
+                "clip": ["2", 0],
+                "text": prompt_text,
+            },
+        },
+        "5": {
+            "class_type": "FluxGuidance",
+            "_meta": {"title": "FLUX.2 文本引导强度"},
+            "inputs": {
+                "conditioning": ["4", 0],
+                "guidance": max(1.5, min(8.0, float(guidance))),
+            },
+        },
+    }
+
+    cond_ref: list[Any] = ["5", 0]
+    for idx, img_name in enumerate(refs):
+        base = 10 + idx * 4
+        load_id = str(base)
+        scale_id = str(base + 1)
+        enc_id = str(base + 2)
+        ref_id = str(base + 3)
+        wf[load_id] = {
+            "class_type": "LoadImage",
+            "_meta": {"title": f"FLUX.2 参考图 {idx + 1}"},
+            "inputs": {"image": img_name},
+        }
+        wf[scale_id] = {
+            "class_type": "ImageScaleToTotalPixels",
+            "_meta": {"title": f"规范参考图 {idx + 1} 像素预算"},
+            "inputs": {
+                "image": [load_id, 0],
+                "upscale_method": "area",
+                "megapixels": 1.0,
+                "resolution_steps": 1,
+            },
+        }
+        wf[enc_id] = {
+            "class_type": "VAEEncode",
+            "_meta": {"title": f"编码参考潜空间 {idx + 1}"},
+            "inputs": {
+                "pixels": [scale_id, 0],
+                "vae": ["3", 0],
+            },
+        }
+        wf[ref_id] = {
+            "class_type": "ReferenceLatent",
+            "_meta": {"title": f"串联参考条件 {idx + 1}"},
+            "inputs": {
+                "conditioning": cond_ref,
+                "latent": [enc_id, 0],
+            },
+        }
+        cond_ref = [ref_id, 0]
+
+    wf["60"] = {
+        "class_type": "EmptyFlux2LatentImage",
+        "_meta": {"title": "创建 FLUX.2 目标画幅潜空间"},
+        "inputs": {
+            "width": aligned_w,
+            "height": aligned_h,
+            "batch_size": 1,
+        },
+    }
+    wf["61"] = {
+        "class_type": "Flux2Scheduler",
+        "_meta": {"title": "FLUX.2 采样时间表"},
+        "inputs": {
+            "steps": safe_steps,
+            "width": aligned_w,
+            "height": aligned_h,
+        },
+    }
+    wf["62"] = {
+        "class_type": "KSamplerSelect",
+        "_meta": {"title": "Euler 采样器"},
+        "inputs": {
+            "sampler_name": "euler",
+        },
+    }
+    wf["63"] = {
+        "class_type": "BasicGuider",
+        "_meta": {"title": "FLUX.2 多图引导器"},
+        "inputs": {
+            "model": ["1", 0],
+            "conditioning": cond_ref,
+        },
+    }
+    wf["64"] = {
+        "class_type": "RandomNoise",
+        "_meta": {"title": "随机种子噪声"},
+        "inputs": {
+            "noise_seed": int(seed) % 2_147_483_648,
+        },
+    }
+    wf["65"] = {
+        "class_type": "SamplerCustomAdvanced",
+        "_meta": {"title": "FLUX.2-dev 高保真采样"},
+        "inputs": {
+            "noise": ["64", 0],
+            "guider": ["63", 0],
+            "sampler": ["62", 0],
+            "sigmas": ["61", 0],
+            "latent_image": ["60", 0],
+        },
+    }
+    wf["66"] = {
+        "class_type": "VAEDecode",
+        "_meta": {"title": "解码 FLUX.2 棚拍成片"},
+        "inputs": {
+            "samples": ["65", 0],
+            "vae": ["3", 0],
+        },
+    }
+    wf["67"] = {
+        "class_type": "SaveImage",
+        "_meta": {"title": "保存 FLUX.2 棚拍成片"},
+        "inputs": {
+            "images": ["66", 0],
+            "filename_prefix": filename_prefix,
+        },
+    }
+    return wf
+
+
+def select_qwen_image_edit_references(
+    ref_list: list[str],
+    ref_roles: list[tuple[int, str, str]],
+) -> tuple[list[str], list[tuple[int, str, str]]]:
+    """Select the highest-priority 3 reference slots for Qwen-Image-Edit-2511 (image1, image2, image3)."""
+    if len(ref_list) <= 3:
+        return list(ref_list), list(ref_roles)
+
+    by_role: dict[str, list[tuple[str, str, str]]] = {}
+    for img_name, (_, role, angle) in zip(ref_list, ref_roles):
+        by_role.setdefault(role, []).append((img_name, role, angle))
+
+    chosen: list[tuple[str, str, str]] = []
+    seen_imgs: set[str] = set()
+
+    def _pick(*roles: str) -> None:
+        for role in roles:
+            for item in by_role.get(role, []):
+                if item[0] not in seen_imgs:
+                    chosen.append(item)
+                    seen_imgs.add(item[0])
+                    return
+
+    # Slot 1: Pose guide if present, otherwise Hero Master or Primary Model.
+    _pick("pose_3d", "pose_ref", "pose_ref_lighting", "hero", "model")
+    # Slot 2: Model identity (prefer Hero Master when pose guide took Slot 1, else primary model).
+    if chosen and chosen[0][1] in ("pose_3d", "pose_ref", "pose_ref_lighting"):
+        _pick("hero", "model")
+    else:
+        _pick("model", "hero")
+    # Slot 3: Primary target garment (back view on back shots, front view otherwise).
+    _pick("garment_back", "garment_front", "garment_detail", "scene_ref")
+
+    # Fill any remaining slot up to 3 in original priority order.
+    for img_name, (_, role, angle) in zip(ref_list, ref_roles):
+        if len(chosen) >= 3:
+            break
+        if img_name not in seen_imgs:
+            chosen.append((img_name, role, angle))
+            seen_imgs.add(img_name)
+
+    selected_imgs = [item[0] for item in chosen[:3]]
+    selected_roles = [(idx + 1, item[1], item[2]) for idx, item in enumerate(chosen[:3])]
+    return selected_imgs, selected_roles
+
+
+def build_qwen_image_edit_tryon_prompt_text(
+    *,
+    shot: dict[str, Any],
+    ref_roles: list[tuple[int, str, str]],
+    scene_preset: str,
+    garment_notes: str = "",
+    keep_accessories: bool = False,
+    styling_match: str = "auto_match",
+    color_fidelity: str = "strict",
+    custom_style_prompt: str = "",
+    model_audience: str = "auto",
+) -> str:
+    """Build multi-image instruction prompt tailored to Qwen-Image-Edit-2511 (Image 1..3)."""
+    return build_minimax_h3_tryon_prompt_text(
+        shot=shot,
+        ref_roles=ref_roles,
+        scene_preset=scene_preset,
+        garment_notes=garment_notes,
+        keep_accessories=keep_accessories,
+        styling_match=styling_match,
+        color_fidelity=color_fidelity,
+        custom_style_prompt=custom_style_prompt,
+        model_audience=model_audience,
+        picture_token_prefix="Image",
+        use_subject_tags=False,
+    )
+
+
+def build_qwen_image_edit_tryon_workflow(
+    *,
+    reference_images: list[str],
+    prompt_text: str,
+    width: int,
+    height: int,
+    qwen_edit_dit: str,
+    qwen_edit_clip: str,
+    qwen_edit_vae: str,
+    steps: int = 28,
+    cfg: float = 4.0,
+    seed: int = 42,
+    negative_prompt: str = "",
+    filename_prefix: str = "colabone_qwen_edit_fashion",
+) -> dict[str, dict[str, Any]]:
+    """Build native ComfyUI v0.46.0 Qwen-Image-Edit-2511 multi-reference API graph."""
+    if not reference_images:
+        raise ValueError("Qwen-Image-Edit-2511 至少需要 1 张参考图片")
+    refs = list(reference_images[:3])
+    aligned_w = max(512, min(2048, (int(width) // 16) * 16))
+    aligned_h = max(512, min(2048, (int(height) // 16) * 16))
+    safe_steps = max(12, min(40, int(steps)))
+    neg_text = str(negative_prompt or "").strip() or (
+        "oversized adult hands on child, extra fingers, fused fingers, deformed hands, "
+        "harsh dark finger outlines, bony knuckles, mannequin joints, blurry fabric, watermark, text"
+    )
+
+    wf: dict[str, dict[str, Any]] = {
+        "1": {
+            "class_type": "UNETLoader",
+            "_meta": {"title": "加载 Qwen-Image-Edit-2511 扩散主模型"},
+            "inputs": {
+                "unet_name": qwen_edit_dit,
+                "weight_dtype": "default",
+            },
+        },
+        "2": {
+            "class_type": "ModelSamplingAuraFlow",
+            "_meta": {"title": "AuraFlow 噪声偏移校准"},
+            "inputs": {
+                "model": ["1", 0],
+                "shift": 3.1,
+            },
+        },
+        "3": {
+            "class_type": "CFGNorm",
+            "_meta": {"title": "Qwen-Image CFG 归一化"},
+            "inputs": {
+                "model": ["2", 0],
+                "strength": 1.0,
+                "pre_cfg": False,
+            },
+        },
+        "4": {
+            "class_type": "CLIPLoader",
+            "_meta": {"title": "加载 Qwen2.5-VL-7B 多模态编码器"},
+            "inputs": {
+                "clip_name": qwen_edit_clip,
+                "type": "qwen_image",
+                "device": "default",
+            },
+        },
+        "5": {
+            "class_type": "VAELoader",
+            "_meta": {"title": "加载 Qwen-Image VAE"},
+            "inputs": {
+                "vae_name": qwen_edit_vae,
+            },
+        },
+    }
+
+    pos_inputs: dict[str, Any] = {
+        "clip": ["4", 0],
+        "vae": ["5", 0],
+        "prompt": prompt_text,
+    }
+    neg_inputs: dict[str, Any] = {
+        "clip": ["4", 0],
+        "vae": ["5", 0],
+        "prompt": neg_text,
+    }
+    for idx, img_name in enumerate(refs):
+        node_id = str(10 + idx)
+        wf[node_id] = {
+            "class_type": "LoadImage",
+            "_meta": {"title": f"Qwen 参考图 {idx + 1}"},
+            "inputs": {"image": img_name},
+        }
+        slot_key = f"image{idx + 1}"
+        pos_inputs[slot_key] = [node_id, 0]
+        neg_inputs[slot_key] = [node_id, 0]
+
+    wf["20"] = {
+        "class_type": "TextEncodeQwenImageEditPlus",
+        "_meta": {"title": "Qwen-Image-Edit 正向多图编码"},
+        "inputs": pos_inputs,
+    }
+    wf["21"] = {
+        "class_type": "TextEncodeQwenImageEditPlus",
+        "_meta": {"title": "Qwen-Image-Edit 负向多图编码"},
+        "inputs": neg_inputs,
+    }
+    wf["22"] = {
+        "class_type": "FluxKontextMultiReferenceLatentMethod",
+        "_meta": {"title": "正向多图参考模式"},
+        "inputs": {
+            "conditioning": ["20", 0],
+            "reference_latents_method": "index_timestep_zero",
+        },
+    }
+    wf["23"] = {
+        "class_type": "FluxKontextMultiReferenceLatentMethod",
+        "_meta": {"title": "负向多图参考模式"},
+        "inputs": {
+            "conditioning": ["21", 0],
+            "reference_latents_method": "index_timestep_zero",
+        },
+    }
+    wf["24"] = {
+        "class_type": "EmptySD3LatentImage",
+        "_meta": {"title": "创建目标画幅潜空间"},
+        "inputs": {
+            "width": aligned_w,
+            "height": aligned_h,
+            "batch_size": 1,
+        },
+    }
+    wf["25"] = {
+        "class_type": "KSampler",
+        "_meta": {"title": "Qwen-Image-Edit-2511 精修采样"},
+        "inputs": {
+            "model": ["3", 0],
+            "positive": ["22", 0],
+            "negative": ["23", 0],
+            "latent_image": ["24", 0],
+            "seed": int(seed) % 2_147_483_648,
+            "steps": safe_steps,
+            "cfg": max(1.0, min(8.0, float(cfg))),
+            "sampler_name": "euler",
+            "scheduler": "simple",
+            "denoise": 1.0,
+        },
+    }
+    wf["26"] = {
+        "class_type": "VAEDecode",
+        "_meta": {"title": "解码 Qwen-Image-Edit 成片"},
+        "inputs": {
+            "samples": ["25", 0],
+            "vae": ["5", 0],
+        },
+    }
+    wf["27"] = {
+        "class_type": "SaveImage",
+        "_meta": {"title": "保存 Qwen-Image-Edit 成片"},
+        "inputs": {
+            "images": ["26", 0],
+            "filename_prefix": filename_prefix,
+        },
+    }
+    return wf
+
+
 class ColabOneFashionTryOnRunner:
     """Remote multi-pose AI fashion try-on pipeline orchestrator backed by ComfyUI v0.45+."""
 
@@ -2497,6 +3202,11 @@ class ColabOneFashionTryOnRunner:
         progress_range: tuple[float, float] | None = (0.02, 0.24),
     ) -> tuple[str, dict[str, str]]:
         """Preflight hardware, download/verify VRAM-matched HF weights, and ensure ComfyUI is running."""
+        from .fashion_hand_guard import (
+            resolve_colabone_hand_guard_mode,
+            resolve_colabone_hand_refiner_engine,
+        )
+
         task.check()
         ov = dict(overrides or {})
         gpu_mib = self._detect_gpu_total_mib()
@@ -2505,11 +3215,24 @@ class ColabOneFashionTryOnRunner:
             gpu_total_mib=gpu_mib,
         )
         garment_cleanup = str(ov.get("pipeline.garment_cleanup") or "rmbg3").strip().lower()
+        tryon_engine = resolve_colabone_fashion_tryon_engine(ov.get("pipeline.tryon_engine"))
+        hand_guard_mode = resolve_colabone_hand_guard_mode(ov.get("pipeline.hand_proportion_guard"))
+        hand_refiner_raw = ov.get("pipeline.hand_refiner_engine")
+        if hand_guard_mode == "off":
+            effective_hand_refiner = ""
+        elif hand_refiner_raw is None or not str(hand_refiner_raw).strip():
+            effective_hand_refiner = "colab_flux_fill"
+        else:
+            effective_hand_refiner = resolve_colabone_hand_refiner_engine(hand_refiner_raw)
+
         required_models, filenames = resolve_colabone_fashion_models(
-            precision, garment_cleanup=garment_cleanup
+            precision,
+            garment_cleanup=garment_cleanup,
+            tryon_engine=tryon_engine,
+            hand_refiner_engine=effective_hand_refiner,
         )
 
-        # Dynamic preflight based on resolved precision & cleanup toggle.
+        # Dynamic preflight based on resolved engine, precision, cleanup, and hand refiner.
         total_bytes = sum(int(m["size"]) for m in required_models)
         min_vram_mib = (
             COLABONE_FASHION_MIN_VRAM_BF16_MIB
@@ -2533,13 +3256,33 @@ class ColabOneFashionTryOnRunner:
             self.comfy.prepare(task)
             task.check()
 
+        engine_zh = {
+            "minimax_h3": "MiniMax-H3-Image",
+            "flux2_dev": "FLUX.2-dev (32B)",
+            "qwen_edit_2511": "Qwen-Image-Edit-2511",
+        }.get(tryon_engine, tryon_engine)
         tier_label = (
             "满血 BF16 旗舰精度（80G/96G）"
             if precision == "bf16"
-            else "INT8 轻量量化精度（24G+）"
+            else "INT8/FP8 轻量量化精度（24G+）"
         )
         cleanup_label = " + Bria RMBG 3.0 软透明抠衣" if garment_cleanup == "rmbg3" else ""
-        task.note(f"AI 模特换装棚拍 · 已自动选择：{tier_label}{cleanup_label}")
+        refiner_label = (
+            " + FLUX.1-Fill-dev 原生蒙版修手"
+            if effective_hand_refiner == "colab_flux_fill"
+            else (
+                " + 本机 OpenAI API 接力修手"
+                if effective_hand_refiner == "api_openai"
+                else (
+                    " + 本机火山 Seedream API 接力修手"
+                    if effective_hand_refiner == "api_volcengine"
+                    else ""
+                )
+            )
+        )
+        task.note(
+            f"AI 模特换装棚拍 · 引擎：{engine_zh} · {tier_label}{cleanup_label}{refiner_label}"
+        )
 
         ensure_pack_fn = getattr(self.comfy.packs, "ensure_pack", None)
         ensure_pack_needs_restart = False
@@ -2868,6 +3611,8 @@ class ColabOneFashionTryOnRunner:
                 used_pose_3d_slots.append(p3d_slot)
                 p3d_fn, p3d_fp = input_map[p3d_slot]
                 _validate_fashion_image_input(p3d_fp, f"3D 人偶姿势图「{p3d_fn}」")
+        from .fashion_hand_guard import resolve_colabone_hand_refiner_engine
+
         width, height = resolve_colabone_fashion_dimensions(
             str(overrides.get("pipeline.aspect_preset") or "3x4_2k")
         )
@@ -2875,11 +3620,22 @@ class ColabOneFashionTryOnRunner:
         model_audience = resolve_colabone_fashion_audience(
             overrides.get("pipeline.model_audience")
         )
+        tryon_engine = resolve_colabone_fashion_tryon_engine(
+            overrides.get("pipeline.tryon_engine")
+        )
         hand_proportion_guard = str(
             overrides.get("pipeline.hand_proportion_guard") or "auto"
         ).strip().lower()
         if hand_proportion_guard not in ("auto", "always", "off"):
             hand_proportion_guard = "auto"
+        hand_refiner_engine = resolve_colabone_hand_refiner_engine(
+            overrides.get("pipeline.hand_refiner_engine")
+        )
+        engine_zh = {
+            "minimax_h3": "MiniMax-H3-Image",
+            "flux2_dev": "FLUX.2-dev (32B)",
+            "qwen_edit_2511": "Qwen-Image-Edit-2511",
+        }.get(tryon_engine, tryon_engine)
         garment_cleanup = str(overrides.get("pipeline.garment_cleanup") or "rmbg3").strip().lower()
         save_cleaned_garment = _parse_bool(overrides.get("pipeline.save_cleaned_garment"), False)
         garment_notes = str(overrides.get("pipeline.garment_notes") or "").strip()[
@@ -3021,7 +3777,7 @@ class ColabOneFashionTryOnRunner:
                 finally:
                     if attempted_rmbg3:
                         free_note = (
-                            "服装软透明抠图完成，正在释放 RMBG 3.0 显存以加载 MiniMax-H3-Image"
+                            f"服装软透明抠图完成，正在释放 RMBG 3.0 显存以加载 {engine_zh}"
                             if rmbg3_completed_ok
                             else "服装软透明抠图中断，正在释放 RMBG 3.0 显存"
                         )
@@ -3159,8 +3915,24 @@ class ColabOneFashionTryOnRunner:
                             )
 
                 # Stage 2: Generate Hero Master first, then multi-pose expansion.
+                # When hand refinement uses a different GPU model from the main generation engine
+                # (e.g. FLUX.1-Fill-dev after MiniMax-H3 / FLUX.2-dev / Qwen-Edit-2511), batch all
+                # hand refinements into Stage 3 so VRAM swaps ONLY ONCE per run instead of per shot.
+                use_stage3_hand_batch = (
+                    hand_proportion_guard != "off"
+                    and getattr(self, "hand_guard", None) is not None
+                    and (
+                        (hand_refiner_engine == "colab_flux_fill" and bool(filenames.get("flux_fill_dit")))
+                        or (
+                            hand_refiner_engine == "colab_minimax"
+                            and tryon_engine != "minimax_h3"
+                            and bool(filenames.get("minimax_dit"))
+                        )
+                    )
+                )
                 total_shots = len(shots)
-                gen_lo, gen_hi = 0.38, 0.98
+                gen_lo = 0.38
+                gen_hi = 0.78 if use_stage3_hand_batch else 0.98
                 gen_span = gen_hi - gen_lo
                 hero_comfy_name: str | None = None
                 hero_local_path: Path | None = None
@@ -3173,6 +3945,44 @@ class ColabOneFashionTryOnRunner:
                     and str(s.get("view") or "front").strip().lower() in ("front", "side")
                     for s in shots[:-1]
                 )
+                pending_stage3: list[dict[str, Any]] = []
+
+                def _save_shot_record(
+                    src_path: Path,
+                    friendly_filename: str,
+                    shot_elapsed: float,
+                    prompt_id: str,
+                    hand_audit: dict[str, Any] | None = None,
+                ) -> dict[str, Any]:
+                    nonlocal lookbook_count
+                    save_kwargs: dict[str, Any] = {
+                        "src_path": src_path,
+                        "workflow_id": wf["id"],
+                        "workflow_name": wf["name"],
+                        "filename": friendly_filename,
+                        "elapsed": shot_elapsed,
+                        "prompt_id": prompt_id,
+                        "task_id": task_id_str,
+                    }
+                    if hand_audit is not None:
+                        try:
+                            sig = inspect.signature(self.comfy.store.save_output_file)
+                            if "hand_audit" in sig.parameters or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in sig.parameters.values()
+                            ):
+                                save_kwargs["hand_audit"] = hand_audit
+                        except (TypeError, ValueError):
+                            pass
+                    rec = self.comfy.store.save_output_file(**save_kwargs)
+                    saved_records.append(rec)
+                    lookbook_count += 1
+                    if task_lock is not None:
+                        with task_lock:
+                            task.outputs.append(rec)
+                    else:
+                        task.outputs.append(rec)
+                    return rec
 
                 for idx, shot in enumerate(shots):
                     task.check()
@@ -3195,9 +4005,6 @@ class ColabOneFashionTryOnRunner:
                         ref_list.append(img_name)
                         ref_roles.append((len(ref_list), role, angle))
 
-                    # Place 3D mannequin or photo pose guide FIRST as <Picture 1> (images.image_0),
-                    # matching MiniMax-H3-Image's primary edit-base spatial layout canvas so the pose
-                    # drives body geometry instead of being overwhelmed by upright model/garment photos.
                     pose_angle = shot_view if shot_view in ("front", "side", "back", "detail") else "auto"
                     if pose_3d_comfy_name:
                         _push_ref(pose_3d_comfy_name, "pose_3d", pose_angle)
@@ -3208,9 +4015,6 @@ class ColabOneFashionTryOnRunner:
                             pose_angle,
                         )
 
-                    # On regular preset/text shots (no pose guide), Hero Master anchors <Picture 1>.
-                    # On pose-transfer shots, Hero Master is placed AFTER model & garment photos so
-                    # <Picture 1..N> maps monotonically to <Subject 1..K> and raw model/garment precede hero.
                     if not has_pose_guide and anchor_hero_shot and hero_comfy_name:
                         _push_ref(hero_comfy_name, "hero", hero_view)
 
@@ -3255,43 +4059,99 @@ class ColabOneFashionTryOnRunner:
                     )
                     shot_is_pediatric = is_colabone_pediatric_audience(shot_effective_audience)
                     shot_steps = max(8, min(16, steps)) if shot_is_pediatric else steps
-
-                    prompt_text = build_minimax_h3_tryon_prompt_text(
-                        shot=shot,
-                        ref_roles=ref_roles,
-                        scene_preset=scene_preset,
-                        garment_notes=garment_notes,
-                        keep_accessories=keep_accessories,
-                        styling_match=styling_match,
-                        color_fidelity=color_fidelity,
-                        custom_style_prompt=custom_style_prompt,
-                        model_audience=effective_model_audience,
-                    )
                     shot_seed = (base_seed + idx) % 2_147_483_648
-                    h3_graph = build_minimax_h3_tryon_workflow(
-                        reference_images=ref_list,
-                        prompt_text=prompt_text,
-                        width=width,
-                        height=height,
-                        minimax_dit=filenames["minimax_dit"],
-                        minimax_clip=filenames["minimax_clip"],
-                        minimax_vae=filenames["minimax_vae"],
-                        steps=shot_steps,
-                        seed=shot_seed,
-                        filename_prefix=f"colabone_fashion_{shot['id']}",
-                    )
+
+                    if tryon_engine == "flux2_dev":
+                        flux2_refs = ref_list[:10]
+                        flux2_roles = ref_roles[:10]
+                        prompt_text = build_flux2_dev_tryon_prompt_text(
+                            shot=shot,
+                            ref_roles=flux2_roles,
+                            scene_preset=scene_preset,
+                            garment_notes=garment_notes,
+                            keep_accessories=keep_accessories,
+                            styling_match=styling_match,
+                            color_fidelity=color_fidelity,
+                            custom_style_prompt=custom_style_prompt,
+                            model_audience=effective_model_audience,
+                        )
+                        shot_graph = build_flux2_dev_tryon_workflow(
+                            reference_images=flux2_refs,
+                            prompt_text=prompt_text,
+                            width=width,
+                            height=height,
+                            flux2_dit=filenames["flux2_dit"],
+                            flux2_clip=filenames["flux2_clip"],
+                            flux2_vae=filenames["flux2_vae"],
+                            steps=20,
+                            guidance=4.0,
+                            seed=shot_seed,
+                            filename_prefix=f"colabone_fashion_flux2_{shot['id']}",
+                        )
+                    elif tryon_engine == "qwen_edit_2511":
+                        qwen_refs, qwen_roles = select_qwen_image_edit_references(
+                            ref_list, ref_roles
+                        )
+                        prompt_text = build_qwen_image_edit_tryon_prompt_text(
+                            shot=shot,
+                            ref_roles=qwen_roles,
+                            scene_preset=scene_preset,
+                            garment_notes=garment_notes,
+                            keep_accessories=keep_accessories,
+                            styling_match=styling_match,
+                            color_fidelity=color_fidelity,
+                            custom_style_prompt=custom_style_prompt,
+                            model_audience=effective_model_audience,
+                        )
+                        shot_graph = build_qwen_image_edit_tryon_workflow(
+                            reference_images=qwen_refs,
+                            prompt_text=prompt_text,
+                            width=width,
+                            height=height,
+                            qwen_edit_dit=filenames["qwen_edit_dit"],
+                            qwen_edit_clip=filenames["qwen_edit_clip"],
+                            qwen_edit_vae=filenames["qwen_edit_vae"],
+                            steps=28,
+                            cfg=4.0,
+                            seed=shot_seed,
+                            filename_prefix=f"colabone_fashion_qwen_{shot['id']}",
+                        )
+                    else:
+                        prompt_text = build_minimax_h3_tryon_prompt_text(
+                            shot=shot,
+                            ref_roles=ref_roles,
+                            scene_preset=scene_preset,
+                            garment_notes=garment_notes,
+                            keep_accessories=keep_accessories,
+                            styling_match=styling_match,
+                            color_fidelity=color_fidelity,
+                            custom_style_prompt=custom_style_prompt,
+                            model_audience=effective_model_audience,
+                        )
+                        shot_graph = build_minimax_h3_tryon_workflow(
+                            reference_images=ref_list,
+                            prompt_text=prompt_text,
+                            width=width,
+                            height=height,
+                            minimax_dit=filenames["minimax_dit"],
+                            minimax_clip=filenames["minimax_clip"],
+                            minimax_vae=filenames["minimax_vae"],
+                            steps=shot_steps,
+                            seed=shot_seed,
+                            filename_prefix=f"colabone_fashion_{shot['id']}",
+                        )
 
                     shot_started = time.monotonic()
                     seg_label = f"第 {shot_num}/{total_shots} 张 · {shot['label']}"
                     shot_gen_hi = (
                         shot_lo + (shot_hi - shot_lo) * 0.90
-                        if hand_proportion_guard != "off"
+                        if (hand_proportion_guard != "off" and not use_stage3_hand_batch)
                         else shot_hi
                     )
                     raw_out = self.comfy._execute_single_prompt(
                         task,
                         wf,
-                        h3_graph,
+                        shot_graph,
                         progress_range=(shot_lo, shot_gen_hi),
                         segment_label=seg_label,
                         save_to_store=False,
@@ -3303,46 +4163,65 @@ class ColabOneFashionTryOnRunner:
                             raise RuntimeError(f"第 {shot_num} 张「{shot['label']}」未返回生成图像")
 
                         generated_path = Path(raw_out[0]["path"])
-                        if hand_proportion_guard != "off" and getattr(self, "hand_guard", None) is not None:
-                            primary_model_name = (
-                                uploaded_models[0]["comfy_name"] if uploaded_models else None
-                            )
-                            guard_outcome = self.hand_guard.maybe_refine_shot(
-                                task=task,
-                                wf=wf,
-                                shot=shot,
-                                image_path=generated_path,
-                                work_dir=work_dir,
-                                filenames=filenames,
-                                model_audience=effective_model_audience,
-                                guard_mode=hand_proportion_guard,
-                                primary_model_comfy_name=primary_model_name,
-                                steps=shot_steps,
-                                seed=shot_seed,
-                                shot_label=seg_label,
-                                progress_range=(shot_gen_hi, shot_hi),
-                                ref_hand_to_face=ref_hand_to_face,
-                                polish_pediatric_hands=shot_is_pediatric,
-                            )
-                            generated_path = guard_outcome.image_path
-                        shot_elapsed = max(0.0, time.monotonic() - shot_started)
+                        shot_prompt_id = str(raw_out[0].get("prompt_id") or "")
                         friendly_filename = f"{shot['filename_stem']}.png"
-                        record = self.comfy.store.save_output_file(
-                            src_path=generated_path,
-                            workflow_id=wf["id"],
-                            workflow_name=wf["name"],
-                            filename=friendly_filename,
-                            elapsed=shot_elapsed,
-                            prompt_id=str(raw_out[0].get("prompt_id") or ""),
-                            task_id=task_id_str,
-                        )
-                        saved_records.append(record)
-                        lookbook_count += 1
-                        if task_lock is not None:
-                            with task_lock:
-                                task.outputs.append(record)
+
+                        if use_stage3_hand_batch:
+                            staged_path = work_dir / f"colabone_stage2_shot_{shot_num:02d}_{shot['id']}.png"
+                            staged_path.write_bytes(generated_path.read_bytes())
+                            generated_for_hero = staged_path
+                            pending_stage3.append(
+                                {
+                                    "shot": shot,
+                                    "staged_path": staged_path,
+                                    "friendly_filename": friendly_filename,
+                                    "shot_started": shot_started,
+                                    "shot_elapsed_stage2": max(0.0, time.monotonic() - shot_started),
+                                    "prompt_id": shot_prompt_id,
+                                    "seg_label": seg_label,
+                                    "shot_steps": shot_steps,
+                                    "shot_seed": shot_seed,
+                                    "shot_is_pediatric": shot_is_pediatric,
+                                }
+                            )
                         else:
-                            task.outputs.append(record)
+                            hand_audit_meta: dict[str, Any] | None = None
+                            if (
+                                hand_proportion_guard != "off"
+                                and getattr(self, "hand_guard", None) is not None
+                            ):
+                                primary_model_name = (
+                                    uploaded_models[0]["comfy_name"] if uploaded_models else None
+                                )
+                                guard_outcome = self.hand_guard.maybe_refine_shot(
+                                    task=task,
+                                    wf=wf,
+                                    shot=shot,
+                                    image_path=generated_path,
+                                    work_dir=work_dir,
+                                    filenames=filenames,
+                                    model_audience=effective_model_audience,
+                                    guard_mode=hand_proportion_guard,
+                                    refiner_engine=hand_refiner_engine,
+                                    primary_model_comfy_name=primary_model_name,
+                                    steps=shot_steps,
+                                    seed=shot_seed,
+                                    shot_label=seg_label,
+                                    progress_range=(shot_gen_hi, shot_hi),
+                                    ref_hand_to_face=ref_hand_to_face,
+                                    polish_pediatric_hands=shot_is_pediatric,
+                                )
+                                generated_path = guard_outcome.image_path
+                                hand_audit_meta = guard_outcome.hand_audit
+                            shot_elapsed = max(0.0, time.monotonic() - shot_started)
+                            _save_shot_record(
+                                generated_path,
+                                friendly_filename,
+                                shot_elapsed,
+                                shot_prompt_id,
+                                hand_audit=hand_audit_meta,
+                            )
+                            generated_for_hero = generated_path
 
                         shot_summary_str = str(shot.get("pose_summary") or "")
                         is_extreme_pose3d = (
@@ -3361,13 +4240,13 @@ class ColabOneFashionTryOnRunner:
                         ):
                             task.check()
                             hero_comfy_name = self.comfy._upload_input_file(
-                                "colabone_hero_master.png", generated_path
+                                "colabone_hero_master.png", generated_for_hero
                             )
                             if hero_comfy_name:
                                 uploaded_io_inputs.append(hero_comfy_name)
                             try:
                                 local_hero_copy = work_dir / "colabone_hero_master_local.png"
-                                local_hero_copy.write_bytes(generated_path.read_bytes())
+                                local_hero_copy.write_bytes(generated_for_hero.read_bytes())
                                 hero_local_path = local_hero_copy
                             except OSError:
                                 hero_local_path = None
@@ -3377,6 +4256,78 @@ class ColabOneFashionTryOnRunner:
                             )
                     finally:
                         self._cleanup_comfy_io_output(raw_out)
+
+                # Stage 3: Single lazy VRAM swap into dedicated SOTA hand refiner (FLUX.1-Fill-dev)
+                # across all staged shots: only unloads the main engine once if at least one shot
+                # actually has visible hands needing GPU refinement.
+                if pending_stage3:
+                    refiner_zh = (
+                        "FLUX.1-Fill-dev 原生蒙版修手引擎"
+                        if hand_refiner_engine == "colab_flux_fill"
+                        else "MiniMax-H3 手部精修引擎"
+                    )
+                    stage3_vram_swapped = False
+
+                    def _ensure_stage3_vram_swapped() -> None:
+                        nonlocal stage3_vram_swapped
+                        if not stage3_vram_swapped:
+                            stage3_vram_swapped = True
+                            self._free_comfy_vram(
+                                task,
+                                f"全部 {len(pending_stage3)} 张主图生成完毕，正在释放 {engine_zh} 显存以切换加载 {refiner_zh}",
+                            )
+
+                    s3_lo, s3_hi = 0.78, 0.98
+                    s3_span = s3_hi - s3_lo
+                    primary_model_name = (
+                        uploaded_models[0]["comfy_name"] if uploaded_models else None
+                    )
+                    for s3_idx, item in enumerate(pending_stage3):
+                        task.check()
+                        p_lo = s3_lo + s3_span * (s3_idx / len(pending_stage3))
+                        p_hi = s3_lo + s3_span * ((s3_idx + 1) / len(pending_stage3))
+                        refine_started = time.monotonic()
+                        final_path = item["staged_path"]
+                        hand_audit_meta = None
+                        try:
+                            guard_outcome = self.hand_guard.maybe_refine_shot(
+                                task=task,
+                                wf=wf,
+                                shot=item["shot"],
+                                image_path=item["staged_path"],
+                                work_dir=work_dir,
+                                filenames=filenames,
+                                model_audience=effective_model_audience,
+                                guard_mode=hand_proportion_guard,
+                                refiner_engine=hand_refiner_engine,
+                                primary_model_comfy_name=primary_model_name,
+                                steps=item["shot_steps"],
+                                seed=item["shot_seed"],
+                                shot_label=item["seg_label"],
+                                progress_range=(p_lo, p_hi),
+                                ref_hand_to_face=ref_hand_to_face,
+                                polish_pediatric_hands=item["shot_is_pediatric"],
+                                before_gpu_refine=_ensure_stage3_vram_swapped,
+                            )
+                            final_path = guard_outcome.image_path
+                            hand_audit_meta = guard_outcome.hand_audit
+                        except Exception as exc:
+                            if type(exc).__name__ == "ColabOneCancelledError":
+                                raise
+                            task.note(
+                                f"手部精修阶段出现异常，已自动保留原主图（{item['seg_label']}）：{str(exc)[:160]}",
+                                "warning",
+                            )
+                        total_shot_elapsed = item["shot_elapsed_stage2"] + max(
+                            0.0, time.monotonic() - refine_started
+                        )
+                        _save_shot_record(
+                            final_path,
+                            item["friendly_filename"],
+                            total_shot_elapsed,
+                            item["prompt_id"],
+                            hand_audit=hand_audit_meta,
+                        )
             finally:
                 self._cleanup_comfy_io_inputs(uploaded_io_inputs)
 

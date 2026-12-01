@@ -181,6 +181,12 @@ type ColabOneController struct {
 	localAutoExportQueued map[string]bool
 	localAutoExportActive bool
 	localAutoExportCancel context.CancelFunc
+	handRefineRelayMu     sync.Mutex
+	handRefineRelayQueue  []colabOneHandRefineRelayItem
+	handRefineRelayQueued map[string]bool
+	handRefineRelayActive bool
+	handRefineRelayCancel context.CancelFunc
+	pendingHandRefineRelay []colabOneHandRefineRelayItem
 	localOutputsMu        sync.Mutex
 	localOutputsIndex     *colabOneLocalOutputsIndex
 	localTasksMu          sync.Mutex
@@ -1505,6 +1511,7 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 
 	c.resetOutputCacheForAccountSwitch()
 	c.resetLocalAutoExportForAccountSwitch()
+	c.resetAPIHandRefineRelayForAccountSwitch()
 
 	var pendingLogs []pendingActivityLog
 	c.mu.Lock()
@@ -1530,6 +1537,7 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 	clear(c.notifiedTasks)
 	clear(c.lastAuthNotifyAt)
 	c.pendingNotifications = nil
+	c.pendingHandRefineRelay = nil
 	c.remoteWorkflowVersions = make(map[string]float64)
 	c.resetDriveOutputsSyncStateLocked()
 
@@ -1558,6 +1566,7 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 	// commit Account A's bytes into Account B's cache namespace.
 	c.resetOutputCacheForAccountSwitch()
 	c.resetLocalAutoExportForAccountSwitch()
+	c.resetAPIHandRefineRelayForAccountSwitch()
 
 	c.flushActivityLogs(pendingLogs)
 	c.resetMonitorToAuto(true, true)
@@ -1575,14 +1584,22 @@ func (c *ColabOneController) flushActivityLogs(entries []pendingActivityLog) {
 		c.log(entry.message, entry.source, entry.level)
 	}
 	var pendingNotifs []pendingControllerNotification
+	var pendingHandRelays []colabOneHandRefineRelayItem
 	c.mu.Lock()
 	if len(c.pendingNotifications) > 0 {
 		pendingNotifs = c.pendingNotifications
 		c.pendingNotifications = nil
 	}
+	if len(c.pendingHandRefineRelay) > 0 {
+		pendingHandRelays = c.pendingHandRefineRelay
+		c.pendingHandRefineRelay = nil
+	}
 	c.mu.Unlock()
 	if len(pendingNotifs) > 0 {
 		c.emitPendingNotifications(pendingNotifs)
+	}
+	if len(pendingHandRelays) > 0 {
+		c.triggerBackgroundAPIHandRefineRelay(pendingHandRelays)
 	}
 }
 
@@ -1865,6 +1882,9 @@ func (c *ColabOneController) updateWithSessionsLocked(values map[string]any, ses
 	cacheDirty := false
 	for k, v := range values {
 		c.data[k] = deepCopyAny(v)
+		if k == "comfy_outputs" {
+			c.collectPendingAPIHandRefinementsLocked(asAnySlice(v))
+		}
 		if k == "runtime" || k == "models" || k == "workflows" || k == "tts_engines" || k == "comfy_outputs" || k == "live_avatars" || k == "live_driving_motions" || k == "live_catalog" {
 			cacheDirty = true
 		}

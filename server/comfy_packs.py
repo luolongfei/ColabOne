@@ -2729,7 +2729,11 @@ class ColabOneComfyPackManager:
         ):
             raise ValueError(f"模型文件路径不合法：{raw_path!r}")
 
-        filename = posix.name
+        raw_local_name = ref.get("local_name")
+        if raw_local_name is not None and str(raw_local_name).strip():
+            filename = str(raw_local_name).strip()
+        else:
+            filename = posix.name
         if (
             not filename
             or filename in (".", "..")
@@ -2738,6 +2742,7 @@ class ColabOneComfyPackManager:
             or "\\" in filename
             or ":" in filename
             or "\x00" in filename
+            or len(filename) > 200
         ):
             raise ValueError(f"模型文件名不合法：{filename!r}")
 
@@ -2749,7 +2754,7 @@ class ColabOneComfyPackManager:
         ):
             raise ValueError(f"模型文件名与保留控制文件冲突：{filename!r}")
 
-        suffix = posix.suffix.lower()
+        suffix = PurePosixPath(filename).suffix.lower()
         if suffix not in _COMFY_MODEL_EXTENSIONS or len(filename) <= len(suffix):
             raise ValueError(f"不支持的模型文件扩展名：{filename!r}")
 

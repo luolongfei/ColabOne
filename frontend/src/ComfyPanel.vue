@@ -1060,9 +1060,11 @@ const visibleFields = computed(() => {
       if (
         isFashionExternalApiMode.value &&
         [
+          "pipeline.tryon_engine",
           "pipeline.garment_cleanup",
           "pipeline.save_cleaned_garment",
           "pipeline.hand_proportion_guard",
+          "pipeline.hand_refiner_engine",
           "pipeline.precision_mode",
           "pipeline.anchor_hero_shot",
           "pipeline.steps",
@@ -2718,7 +2720,17 @@ function handleFashionChangeRole(
 // ---------------------------------------------------------------------------
 
 type ColabOneFashionRunEngine =
-  "colab_minimax" | "api_volcengine" | "api_openai";
+  | "colab_minimax"
+  | "colab_flux2"
+  | "colab_qwen_edit"
+  | "api_volcengine"
+  | "api_openai";
+
+type ColabOneFashionHandRefinerEngine =
+  | "colab_flux_fill"
+  | "colab_minimax"
+  | "api_openai"
+  | "api_volcengine";
 
 const fashionRunEngine = ref<ColabOneFashionRunEngine>("colab_minimax");
 const aiProviderModalOpen = ref(false);
@@ -2734,6 +2746,12 @@ const effectiveAIProviders = computed(
 );
 const aiPromptReady = computed(() =>
   Boolean(effectiveAIProviders.value?.openai?.prompt_ready),
+);
+const isFashionColabGpuEngine = computed(
+  () =>
+    fashionRunEngine.value === "colab_minimax" ||
+    fashionRunEngine.value === "colab_flux2" ||
+    fashionRunEngine.value === "colab_qwen_edit",
 );
 const isFashionExternalApiMode = computed(
   () =>
@@ -2752,6 +2770,92 @@ const selectedFashionApiConfigured = computed(() => {
   return false;
 });
 
+function selectFashionRunEngine(engine: ColabOneFashionRunEngine) {
+  fashionRunEngine.value = engine;
+  if (!isFashionTryOnWorkflow.value) return;
+  const backendMap: Record<string, string> = {
+    colab_minimax: "minimax_h3",
+    colab_flux2: "flux2_dev",
+    colab_qwen_edit: "qwen_edit_2511",
+  };
+  const backendEngine = backendMap[engine];
+  if (backendEngine && fieldValues.value["pipeline.tryon_engine"] !== backendEngine) {
+    fieldValues.value = {
+      ...fieldValues.value,
+      "pipeline.tryon_engine": backendEngine,
+    };
+    scheduleDraftSave(true);
+  }
+}
+
+const fashionHandRefinerEngine = computed<ColabOneFashionHandRefinerEngine>(() => {
+  const raw = String(fieldValues.value["pipeline.hand_refiner_engine"] || "colab_flux_fill")
+    .trim()
+    .toLowerCase();
+  if (
+    raw === "colab_flux_fill" ||
+    raw === "colab_minimax" ||
+    raw === "api_openai" ||
+    raw === "api_volcengine"
+  ) {
+    return raw;
+  }
+  return "colab_flux_fill";
+});
+
+const showFashionHandRefinerStrip = computed(
+  () =>
+    isFashionTryOnWorkflow.value &&
+    isFashionColabGpuEngine.value &&
+    String(fieldValues.value["pipeline.hand_proportion_guard"] || "auto")
+      .trim()
+      .toLowerCase() !== "off",
+);
+
+const fashionHandRefinerMissingApiKey = computed<"openai" | "volcengine" | null>(() => {
+  if (!showFashionHandRefinerStrip.value) return null;
+  if (
+    fashionHandRefinerEngine.value === "api_openai" &&
+    !effectiveAIProviders.value?.openai?.image_ready
+  ) {
+    return "openai";
+  }
+  if (
+    fashionHandRefinerEngine.value === "api_volcengine" &&
+    !effectiveAIProviders.value?.volcengine?.image_ready
+  ) {
+    return "volcengine";
+  }
+  return null;
+});
+
+function selectFashionHandRefinerEngine(engine: ColabOneFashionHandRefinerEngine) {
+  if (fieldValues.value["pipeline.hand_refiner_engine"] === engine) return;
+  fieldValues.value = {
+    ...fieldValues.value,
+    "pipeline.hand_refiner_engine": engine,
+  };
+  scheduleDraftSave(true);
+}
+
+watch(
+  [
+    () => isFashionTryOnWorkflow.value,
+    () => String(fieldValues.value["pipeline.tryon_engine"] || "minimax_h3"),
+  ],
+  ([isFashion, backendEngine]) => {
+    if (!isFashion || isFashionExternalApiMode.value) return;
+    if (backendEngine === "flux2_dev") {
+      fashionRunEngine.value = "colab_flux2";
+    } else if (backendEngine === "qwen_edit_2511") {
+      fashionRunEngine.value = "colab_qwen_edit";
+    } else {
+      fashionRunEngine.value = "colab_minimax";
+    }
+  },
+  { immediate: true },
+);
+
 watch(
   [
     isShareMode,
@@ -2762,7 +2866,7 @@ watch(
   ],
   ([share, isFashion, allowGpu, cuExhausted, allowApi]) => {
     if (!share || !isFashion) return;
-    if ((!allowGpu || cuExhausted) && allowApi && fashionRunEngine.value === "colab_minimax") {
+    if ((!allowGpu || cuExhausted) && allowApi && isFashionColabGpuEngine.value) {
       if (effectiveAIProviders.value?.volcengine?.image_ready) {
         fashionRunEngine.value = "api_volcengine";
       } else if (effectiveAIProviders.value?.openai?.image_ready) {
@@ -2770,8 +2874,8 @@ watch(
       } else {
         fashionRunEngine.value = "api_volcengine";
       }
-    } else if (!allowApi && fashionRunEngine.value !== "colab_minimax") {
-      fashionRunEngine.value = "colab_minimax";
+    } else if (!allowApi && !isFashionColabGpuEngine.value) {
+      selectFashionRunEngine("colab_minimax");
     }
   },
   { immediate: true },
@@ -3858,7 +3962,9 @@ function isWideAdvancedField(field: WorkflowField): boolean {
     field.key === "pipeline.garment_cleanup" ||
     field.key === "pipeline.styling_match" ||
     field.key === "pipeline.color_fidelity" ||
+    field.key === "pipeline.tryon_engine" ||
     field.key === "pipeline.hand_proportion_guard" ||
+    field.key === "pipeline.hand_refiner_engine" ||
     field.key === "pipeline.precision_mode"
   );
 }
@@ -9048,6 +9154,41 @@ function handleGalleryDownloadItem(modalItem: ColabOneGalleryModalItem) {
   }
 }
 
+const refiningHandOutputs = ref<Record<string, boolean>>({});
+
+async function handleGalleryRefineHands(
+  modalItem: ColabOneGalleryModalItem,
+  providerId: "openai" | "volcengine",
+  audience: string,
+) {
+  if (!modalItem?.id || refiningHandOutputs.value[modalItem.id]) return;
+  refiningHandOutputs.value = {
+    ...refiningHandOutputs.value,
+    [modalItem.id]: true,
+  };
+  try {
+    const res = await colabOneCommand<{
+      ok?: boolean;
+      output_id?: string;
+    }>("fashion.output.refine_hands", {
+      output_id: modalItem.id,
+      provider_id: providerId,
+      audience: audience || "auto",
+    });
+    emit("sync");
+    emit("notify", t("outputGallery.refineHandsSuccess"), "success");
+    if (res?.output_id && galleryModalOpen.value) {
+      galleryModalInitialItemId.value = res.output_id;
+    }
+  } catch (e) {
+    reportError(e);
+  } finally {
+    const next = { ...refiningHandOutputs.value };
+    delete next[modalItem.id];
+    refiningHandOutputs.value = next;
+  }
+}
+
 function handleGalleryDeleteItem(modalItem: ColabOneGalleryModalItem) {
   const real = outputs.value.find((o) => o.id === modalItem.id);
   if (real) {
@@ -13618,9 +13759,9 @@ defineExpose({
           </div>
         </div>
 
-        <!-- Dual-Track Fashion Try-On Engine Switcher (Colab Open-Source vs Official APIs) -->
+        <!-- Multi-Engine Fashion Try-On Switcher (Colab Open-Source SOTA + Official APIs) -->
         <div
-          v-if="isFashionTryOnWorkflow && (!isShareMode || shareAllowExternalApi)"
+          v-if="isFashionTryOnWorkflow"
           class="co-fashion-engine-switcher"
           data-testid="comfy-fashion-engine-switcher"
         >
@@ -13652,7 +13793,7 @@ defineExpose({
                 hasUploadingField ||
                 (isShareMode && (!shareAllowGpuUse || shareCuExhausted))
               "
-              @click="fashionRunEngine = 'colab_minimax'"
+              @click="selectFashionRunEngine('colab_minimax')"
             >
               <span class="co-fashion-engine-pill-title">{{
                 t("comfy.fashionRunEngineColab")
@@ -13665,11 +13806,54 @@ defineExpose({
               type="button"
               role="radio"
               class="co-fashion-engine-pill"
+              :class="{ 'is-selected': fashionRunEngine === 'colab_flux2' }"
+              :aria-checked="fashionRunEngine === 'colab_flux2'"
+              data-testid="fashion-run-engine-flux2"
+              :disabled="
+                submittingRun ||
+                hasUploadingField ||
+                (isShareMode && (!shareAllowGpuUse || shareCuExhausted))
+              "
+              @click="selectFashionRunEngine('colab_flux2')"
+            >
+              <span class="co-fashion-engine-pill-title">{{
+                t("comfy.fashionRunEngineFlux2")
+              }}</span>
+              <span class="co-fashion-engine-pill-sub">{{
+                t("comfy.fashionRunEngineFlux2Sub")
+              }}</span>
+            </button>
+            <button
+              type="button"
+              role="radio"
+              class="co-fashion-engine-pill"
+              :class="{ 'is-selected': fashionRunEngine === 'colab_qwen_edit' }"
+              :aria-checked="fashionRunEngine === 'colab_qwen_edit'"
+              data-testid="fashion-run-engine-qwen-edit"
+              :disabled="
+                submittingRun ||
+                hasUploadingField ||
+                (isShareMode && (!shareAllowGpuUse || shareCuExhausted))
+              "
+              @click="selectFashionRunEngine('colab_qwen_edit')"
+            >
+              <span class="co-fashion-engine-pill-title">{{
+                t("comfy.fashionRunEngineQwenEdit")
+              }}</span>
+              <span class="co-fashion-engine-pill-sub">{{
+                t("comfy.fashionRunEngineQwenEditSub")
+              }}</span>
+            </button>
+            <button
+              v-if="!isShareMode || shareAllowExternalApi"
+              type="button"
+              role="radio"
+              class="co-fashion-engine-pill"
               :class="{ 'is-selected': fashionRunEngine === 'api_volcengine' }"
               :aria-checked="fashionRunEngine === 'api_volcengine'"
               data-testid="fashion-run-engine-volcengine"
               :disabled="submittingRun || hasUploadingField"
-              @click="fashionRunEngine = 'api_volcengine'"
+              @click="selectFashionRunEngine('api_volcengine')"
             >
               <span class="co-fashion-engine-pill-title">{{
                 t("comfy.fashionRunEngineVolc")
@@ -13679,6 +13863,7 @@ defineExpose({
               }}</span>
             </button>
             <button
+              v-if="!isShareMode || shareAllowExternalApi"
               type="button"
               role="radio"
               class="co-fashion-engine-pill"
@@ -13686,7 +13871,7 @@ defineExpose({
               :aria-checked="fashionRunEngine === 'api_openai'"
               data-testid="fashion-run-engine-openai"
               :disabled="submittingRun || hasUploadingField"
-              @click="fashionRunEngine = 'api_openai'"
+              @click="selectFashionRunEngine('api_openai')"
             >
               <span class="co-fashion-engine-pill-title">{{
                 t("comfy.fashionRunEngineOpenAI")
@@ -13695,6 +13880,101 @@ defineExpose({
                 t("comfy.fashionRunEngineApiZeroGpuSub")
               }}</span>
             </button>
+          </div>
+
+          <!-- Dedicated SOTA Hand Refiner Selector (for Colab GPU Engines) -->
+          <div
+            v-if="showFashionHandRefinerStrip"
+            class="co-fashion-hand-refiner-strip"
+            data-testid="comfy-fashion-hand-refiner-strip"
+          >
+            <div class="co-fashion-engine-head">
+              <span class="co-fashion-hand-refiner-label">
+                {{ t("comfy.fashionHandRefinerLabel") }}
+              </span>
+              <button
+                v-if="fashionHandRefinerMissingApiKey"
+                type="button"
+                class="co-fashion-hand-refiner-warn-btn"
+                data-testid="fashion-hand-refiner-config-key"
+                @click="openAIProviderModal(fashionHandRefinerMissingApiKey)"
+              >
+                <PhWarningCircle :size="12" aria-hidden="true" />
+                <span>{{ t("comfy.fashionHandRefinerNeedKeyBtn") }}</span>
+              </button>
+            </div>
+            <div class="co-fashion-hand-refiner-pills" role="radiogroup">
+              <button
+                type="button"
+                role="radio"
+                class="co-fashion-engine-pill is-compact"
+                :class="{ 'is-selected': fashionHandRefinerEngine === 'colab_flux_fill' }"
+                :aria-checked="fashionHandRefinerEngine === 'colab_flux_fill'"
+                data-testid="fashion-hand-refiner-flux-fill"
+                :disabled="submittingRun || hasUploadingField"
+                @click="selectFashionHandRefinerEngine('colab_flux_fill')"
+              >
+                <span class="co-fashion-engine-pill-title">{{
+                  t("comfy.fashionHandRefinerFluxFill")
+                }}</span>
+                <span class="co-fashion-engine-pill-sub">{{
+                  t("comfy.fashionHandRefinerFluxFillSub")
+                }}</span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                class="co-fashion-engine-pill is-compact"
+                :class="{ 'is-selected': fashionHandRefinerEngine === 'colab_minimax' }"
+                :aria-checked="fashionHandRefinerEngine === 'colab_minimax'"
+                data-testid="fashion-hand-refiner-minimax"
+                :disabled="submittingRun || hasUploadingField"
+                @click="selectFashionHandRefinerEngine('colab_minimax')"
+              >
+                <span class="co-fashion-engine-pill-title">{{
+                  t("comfy.fashionHandRefinerMinimax")
+                }}</span>
+                <span class="co-fashion-engine-pill-sub">{{
+                  t("comfy.fashionHandRefinerMinimaxSub")
+                }}</span>
+              </button>
+              <button
+                v-if="!isShareMode"
+                type="button"
+                role="radio"
+                class="co-fashion-engine-pill is-compact"
+                :class="{ 'is-selected': fashionHandRefinerEngine === 'api_openai' }"
+                :aria-checked="fashionHandRefinerEngine === 'api_openai'"
+                data-testid="fashion-hand-refiner-openai"
+                :disabled="submittingRun || hasUploadingField"
+                @click="selectFashionHandRefinerEngine('api_openai')"
+              >
+                <span class="co-fashion-engine-pill-title">{{
+                  t("comfy.fashionHandRefinerOpenAI")
+                }}</span>
+                <span class="co-fashion-engine-pill-sub">{{
+                  t("comfy.fashionHandRefinerLocalKeySub")
+                }}</span>
+              </button>
+              <button
+                v-if="!isShareMode"
+                type="button"
+                role="radio"
+                class="co-fashion-engine-pill is-compact"
+                :class="{ 'is-selected': fashionHandRefinerEngine === 'api_volcengine' }"
+                :aria-checked="fashionHandRefinerEngine === 'api_volcengine'"
+                data-testid="fashion-hand-refiner-volcengine"
+                :disabled="submittingRun || hasUploadingField"
+                @click="selectFashionHandRefinerEngine('api_volcengine')"
+              >
+                <span class="co-fashion-engine-pill-title">{{
+                  t("comfy.fashionHandRefinerVolc")
+                }}</span>
+                <span class="co-fashion-engine-pill-sub">{{
+                  t("comfy.fashionHandRefinerLocalKeySub")
+                }}</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -16137,6 +16417,10 @@ defineExpose({
         Boolean(activeGalleryGroup && exportingAlbumZips[activeGalleryGroup.id])
       "
       :is-item-deleting="(it) => Boolean(deletingOutputs[it.id])"
+      :allow-hand-refine="!isShareMode"
+      :hand-refine-openai-ready="Boolean(effectiveAIProviders?.openai?.image_ready)"
+      :hand-refine-volc-ready="Boolean(effectiveAIProviders?.volcengine?.image_ready)"
+      :is-item-refining-hands="(it) => Boolean(refiningHandOutputs[it.id])"
       @close="closeOutputGallery"
       @active-change="handleGalleryActiveChange"
       @request-load="handleGalleryRequestLoad"
@@ -16145,6 +16429,8 @@ defineExpose({
       @download-item="handleGalleryDownloadItem"
       @download-zip="exportAlbumZip(activeGalleryGroup)"
       @delete-item="handleGalleryDeleteItem"
+      @refine-hands="handleGalleryRefineHands"
+      @open-ai-provider-config="(pid) => openAIProviderModal(pid)"
     />
 
     <!-- Output Artifact & Album Sharing Modal (Host Mode) -->
@@ -19588,12 +19874,52 @@ defineExpose({
 
 .co-fashion-engine-pills {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 8px;
 }
 
+.co-fashion-hand-refiner-strip {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--co-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.co-fashion-hand-refiner-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--co-secondary-text);
+}
+
+.co-fashion-hand-refiner-warn-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(250, 173, 20, 0.45);
+  background: rgba(250, 173, 20, 0.12);
+  color: #d48806;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.co-fashion-hand-refiner-pills {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 6px;
+}
+
+.co-fashion-engine-pill.is-compact {
+  padding: 6px 9px;
+}
+
 @media (max-width: 640px) {
-  .co-fashion-engine-pills {
+  .co-fashion-engine-pills,
+  .co-fashion-hand-refiner-pills {
     grid-template-columns: 1fr;
   }
 }

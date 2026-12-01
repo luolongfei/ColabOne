@@ -292,6 +292,7 @@ export interface WorkflowOutput {
   share_id?: string;
   share_label?: string;
   task_id?: string;
+  hand_audit?: Record<string, unknown> | null;
   is_inspect?: boolean;
 }
 export interface ColabOneDriveOutputsStatus {

@@ -24,6 +24,7 @@ import {
   Button as AButton,
   Modal as AModal,
   Popconfirm as APopconfirm,
+  Popover as APopover,
   Segmented as ASegmented,
   Spin as ASpin,
   Tag as ATag,
@@ -37,8 +38,10 @@ import {
   PhDownloadSimple,
   PhFileArchive,
   PhImage,
+  PhKey,
   PhMagnifyingGlassMinus,
   PhMagnifyingGlassPlus,
+  PhSparkle,
   PhTrash,
   PhVideoCamera,
   PhWarningCircle,
@@ -83,6 +86,10 @@ const props = withDefaults(
     downloadingItemId?: string;
     downloadingZip?: boolean;
     deletingItemId?: string;
+    allowHandRefine?: boolean;
+    handRefineOpenaiReady?: boolean;
+    handRefineVolcReady?: boolean;
+    isItemRefiningHands?: (item: ColabOneGalleryModalItem) => boolean;
   }>(),
   {
     initialItemId: "",
@@ -99,6 +106,10 @@ const props = withDefaults(
     downloadingItemId: "",
     downloadingZip: false,
     deletingItemId: "",
+    allowHandRefine: false,
+    handRefineOpenaiReady: false,
+    handRefineVolcReady: false,
+    isItemRefiningHands: undefined,
   },
 );
 
@@ -114,6 +125,12 @@ const emit = defineEmits<{
   "download-item": [item: ColabOneGalleryModalItem];
   "download-zip": [];
   "delete-item": [item: ColabOneGalleryModalItem];
+  "refine-hands": [
+    item: ColabOneGalleryModalItem,
+    providerId: "openai" | "volcengine",
+    audience: string,
+  ];
+  "open-ai-provider-config": [providerId: "openai" | "volcengine"];
 }>();
 
 const MIN_ZOOM = COLABONE_IMAGE_MIN_ZOOM;
@@ -127,6 +144,10 @@ const naturalHeight = ref(0);
 const stageImageLoaded = ref(false);
 const stageImageError = ref(false);
 const deleteConfirmOpen = ref(false);
+const refineHandsPopoverOpen = ref(false);
+const refineHandsProvider = ref<"openai" | "volcengine">("openai");
+const refineHandsAudience = ref<string>("auto");
+const pendingInitialItemId = ref("");
 const immersiveChromeHidden = ref(false);
 
 const modalRootRef = ref<HTMLElement | null>(null);
@@ -301,6 +322,51 @@ const canDeleteActiveItem = computed<boolean>(() => {
 const activeItemIsInspect = computed<boolean>(() =>
   activeItem.value ? isColabOneInspectOutput(activeItem.value) : false,
 );
+
+const canRefineHandsActiveItem = computed<boolean>(
+  () =>
+    Boolean(props.allowHandRefine) &&
+    viewMode.value === "stage" &&
+    activeItem.value?.kind === "image" &&
+    !activeItemIsInspect.value &&
+    activeItemAvailable.value,
+);
+
+const isActiveItemRefiningHands = computed<boolean>(() =>
+  activeItem.value && props.isItemRefiningHands
+    ? Boolean(props.isItemRefiningHands(activeItem.value))
+    : false,
+);
+
+const selectedRefineProviderReady = computed<boolean>(() =>
+  refineHandsProvider.value === "openai"
+    ? Boolean(props.handRefineOpenaiReady)
+    : Boolean(props.handRefineVolcReady),
+);
+
+function openRefineHandsPopover() {
+  if (!props.handRefineOpenaiReady && props.handRefineVolcReady) {
+    refineHandsProvider.value = "volcengine";
+  } else if (props.handRefineOpenaiReady) {
+    refineHandsProvider.value = "openai";
+  }
+}
+
+function submitRefineHands() {
+  if (!activeItem.value || isActiveItemRefiningHands.value) return;
+  if (!selectedRefineProviderReady.value) {
+    refineHandsPopoverOpen.value = false;
+    emit("open-ai-provider-config", refineHandsProvider.value);
+    return;
+  }
+  refineHandsPopoverOpen.value = false;
+  emit(
+    "refine-hands",
+    activeItem.value,
+    refineHandsProvider.value,
+    refineHandsAudience.value,
+  );
+}
 
 const canZoomActiveImage = computed<boolean>(
   () =>
@@ -690,6 +756,11 @@ function isArrowKeyControlTarget(target: EventTarget | null): boolean {
 function onKeydown(event: KeyboardEvent) {
   if (!props.open) return;
   if (event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.key === "Escape" && refineHandsPopoverOpen.value) {
+    event.preventDefault();
+    refineHandsPopoverOpen.value = false;
+    return;
+  }
   if (event.key === "Escape" && deleteConfirmOpen.value) {
     if (!isActiveItemDeleting.value) {
       event.preventDefault();
@@ -698,6 +769,7 @@ function onKeydown(event: KeyboardEvent) {
     return;
   }
   if (
+    refineHandsPopoverOpen.value ||
     deleteConfirmOpen.value ||
     isActiveItemDeleting.value ||
     hasHigherVisibleOverlay()
@@ -756,6 +828,10 @@ function unbindKeyboard() {
 function bindOverlayBack() {
   releaseOverlayBack?.();
   releaseOverlayBack = registerColabOneOverlayBack(() => {
+    if (refineHandsPopoverOpen.value) {
+      refineHandsPopoverOpen.value = false;
+      return false;
+    }
     if (deleteConfirmOpen.value && !isActiveItemDeleting.value) {
       deleteConfirmOpen.value = false;
       return false;
@@ -798,6 +874,8 @@ watch(
       stageImageLoaded.value = false;
       stageImageError.value = false;
       deleteConfirmOpen.value = false;
+      refineHandsPopoverOpen.value = false;
+      pendingInitialItemId.value = "";
       resetZoom();
       syncInitialSelection();
       if (activeItem.value?.id) {
@@ -816,6 +894,8 @@ watch(
       stageImageError.value = false;
       pauseStageMedia();
       deleteConfirmOpen.value = false;
+      refineHandsPopoverOpen.value = false;
+      pendingInitialItemId.value = "";
       unbindKeyboard();
       unbindOverlayBack();
       resetZoom();
@@ -826,11 +906,19 @@ watch(
 
 watch(
   () => [props.initialItemId ?? "", props.initialMode ?? "stage"] as const,
-  ([, nextMode]) => {
+  ([nextInitialId, nextMode]) => {
     if (!props.open) return;
+    if (nextInitialId && !safeItems.value.some((item) => item.id === nextInitialId)) {
+      // Wait for async sync to deliver the newly created item (e.g., refined hand twin)
+      // instead of clobbering the user's currently viewed photo back to index 0.
+      pendingInitialItemId.value = nextInitialId;
+      return;
+    }
+    pendingInitialItemId.value = "";
     pauseStageMedia();
     viewMode.value = safeItems.value.length > 1 ? nextMode : "stage";
     deleteConfirmOpen.value = false;
+    refineHandsPopoverOpen.value = false;
     naturalWidth.value = 0;
     naturalHeight.value = 0;
     stageImageLoaded.value = false;
@@ -898,6 +986,32 @@ watch(
         void nextTick(syncStageImageNaturalSize);
       }
       return;
+    }
+    if (pendingInitialItemId.value) {
+      const targetIdx = nextList.findIndex(
+        (item) => item.id === pendingInitialItemId.value,
+      );
+      if (targetIdx >= 0) {
+        pendingInitialItemId.value = "";
+        pauseStageMedia();
+        activeIndex.value = targetIdx;
+        deleteConfirmOpen.value = false;
+        refineHandsPopoverOpen.value = false;
+        naturalWidth.value = 0;
+        naturalHeight.value = 0;
+        stageImageLoaded.value = false;
+        stageImageError.value = false;
+        resetZoom();
+        if (activeItem.value?.id) {
+          emitActiveChangeIfNeeded(activeItem.value.id);
+        }
+        requestActiveAndNeighborMedia();
+        scrollActiveThumbIntoView();
+        if (viewMode.value === "stage") {
+          void nextTick(syncStageImageNaturalSize);
+        }
+        return;
+      }
     }
     const prevById = new Map(prevList.map((item) => [item.id, item]));
     const availabilityRecovered = nextList.some((item) => {
@@ -1154,6 +1268,103 @@ onBeforeUnmount(() => {
 
           <!-- Item & Album Actions -->
           <div class="co-gal-action-group">
+            <APopover
+              v-if="canRefineHandsActiveItem && activeItem"
+              v-model:open="refineHandsPopoverOpen"
+              trigger="click"
+              placement="bottomRight"
+              :overlay-style="{ zIndex: 1090 }"
+              @open-change="(v: boolean) => v && openRefineHandsPopover()"
+            >
+              <template #content>
+                <div class="co-gal-refine-pop" data-testid="output-gallery-refine-hands-popover">
+                  <div class="co-gal-refine-head">
+                    <span class="co-gal-refine-title">{{ t("outputGallery.refineHandsTitle") }}</span>
+                    <span class="co-gal-refine-badge">{{ t("outputGallery.refineHandsLocalKeyBadge") }}</span>
+                  </div>
+                  <div class="co-gal-refine-desc">{{ t("outputGallery.refineHandsDesc") }}</div>
+                  <div class="co-gal-refine-providers" role="radiogroup">
+                    <button
+                      type="button"
+                      role="radio"
+                      class="co-gal-refine-pill"
+                      :class="{ 'is-selected': refineHandsProvider === 'openai' }"
+                      :aria-checked="refineHandsProvider === 'openai'"
+                      data-testid="output-gallery-refine-provider-openai"
+                      @click="refineHandsProvider = 'openai'"
+                    >
+                      <span class="co-gal-refine-pill-name">{{ t("comfy.fashionRunEngineOpenAI") }}</span>
+                      <span class="co-gal-refine-pill-sub">
+                        {{ handRefineOpenaiReady ? t("outputGallery.refineHandsAlphaMaskSub") : t("outputGallery.refineHandsNeedKey") }}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      class="co-gal-refine-pill"
+                      :class="{ 'is-selected': refineHandsProvider === 'volcengine' }"
+                      :aria-checked="refineHandsProvider === 'volcengine'"
+                      data-testid="output-gallery-refine-provider-volcengine"
+                      @click="refineHandsProvider = 'volcengine'"
+                    >
+                      <span class="co-gal-refine-pill-name">{{ t("comfy.fashionRunEngineVolc") }}</span>
+                      <span class="co-gal-refine-pill-sub">
+                        {{ handRefineVolcReady ? t("outputGallery.refineHandsLocalEditSub") : t("outputGallery.refineHandsNeedKey") }}
+                      </span>
+                    </button>
+                  </div>
+                  <label class="co-gal-refine-field">
+                    <span>{{ t("outputGallery.refineHandsAudienceLabel") }}</span>
+                    <select
+                      v-model="refineHandsAudience"
+                      class="co-gal-refine-select"
+                      data-testid="output-gallery-refine-audience"
+                    >
+                      <option value="auto">{{ t("outputGallery.refineHandsAudAuto") }}</option>
+                      <option value="kids_toddler">{{ t("outputGallery.refineHandsAudToddler") }}</option>
+                      <option value="kids_young">{{ t("outputGallery.refineHandsAudYoung") }}</option>
+                      <option value="kids_older">{{ t("outputGallery.refineHandsAudOlder") }}</option>
+                      <option value="adult_female">{{ t("outputGallery.refineHandsAudAdultFemale") }}</option>
+                      <option value="adult_male">{{ t("outputGallery.refineHandsAudAdultMale") }}</option>
+                    </select>
+                  </label>
+                  <div class="co-gal-refine-foot">
+                    <AButton
+                      v-if="!selectedRefineProviderReady"
+                      size="small"
+                      block
+                      data-testid="output-gallery-refine-config-key"
+                      @click="submitRefineHands"
+                    >
+                      <template #icon><PhKey :size="14" /></template>
+                      <span>{{ t("outputGallery.refineHandsConfigureKeyBtn") }}</span>
+                    </AButton>
+                    <AButton
+                      v-else
+                      size="small"
+                      type="primary"
+                      block
+                      :loading="isActiveItemRefiningHands"
+                      data-testid="output-gallery-refine-submit"
+                      @click="submitRefineHands"
+                    >
+                      <template #icon><PhSparkle :size="14" /></template>
+                      <span>{{ t("outputGallery.refineHandsRunBtn") }}</span>
+                    </AButton>
+                  </div>
+                </div>
+              </template>
+              <AButton
+                size="small"
+                :loading="isActiveItemRefiningHands"
+                :disabled="isActiveItemDeleting"
+                data-testid="output-gallery-refine-hands-btn"
+              >
+                <template #icon><PhSparkle :size="15" /></template>
+                <span class="co-gal-btn-label">{{ t("outputGallery.refineHandsBtn") }}</span>
+              </AButton>
+            </APopover>
+
             <AButton
               v-if="allowDownload && activeItem && activeItemAvailable && viewMode === 'stage'"
               size="small"
@@ -2528,5 +2739,99 @@ onBeforeUnmount(() => {
   .co-gal-mobile-zoom-pill {
     transition: opacity 0.14s ease !important;
   }
+}
+
+.co-gal-refine-pop {
+  width: 288px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.co-gal-refine-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.co-gal-refine-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--co-text);
+}
+
+.co-gal-refine-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(22, 119, 255, 0.12);
+  color: var(--co-accent, #1677ff);
+}
+
+.co-gal-refine-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--co-secondary-text);
+}
+
+.co-gal-refine-providers {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.co-gal-refine-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  color: var(--co-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.co-gal-refine-pill.is-selected {
+  border-color: var(--co-accent, #1677ff);
+  box-shadow: 0 0 0 1px var(--co-accent, #1677ff);
+  background: rgba(22, 119, 255, 0.08);
+}
+
+.co-gal-refine-pill-name {
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.co-gal-refine-pill-sub {
+  font-size: 10.5px;
+  color: var(--co-secondary-text);
+}
+
+.co-gal-refine-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--co-text);
+}
+
+.co-gal-refine-select {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  color: var(--co-text);
+  font-size: 12px;
+}
+
+.co-gal-refine-foot {
+  padding-top: 2px;
 }
 </style>

@@ -42,9 +42,10 @@ type ColabOneLocalAPIOutputRecord struct {
 	SHA256          string  `json:"sha256"`
 	CreatedAt       float64 `json:"created_at"`
 	Elapsed         float64 `json:"elapsed"`
-	ProviderName    string  `json:"provider_name"`
-	TaskID          string  `json:"task_id,omitempty"`
-	DriveExported   bool    `json:"drive_exported,omitempty"`
+	ProviderName        string  `json:"provider_name"`
+	TaskID              string  `json:"task_id,omitempty"`
+	RefinedFromOutputID string  `json:"refined_from_output_id,omitempty"`
+	DriveExported       bool    `json:"drive_exported,omitempty"`
 	DrivePath       string  `json:"drive_path,omitempty"`
 	DriveFolder     string  `json:"drive_folder,omitempty"`
 	DriveFileID     string  `json:"drive_file_id,omitempty"`
@@ -116,6 +117,9 @@ func (r *ColabOneLocalAPIOutputRecord) toOutputMap() map[string]any {
 	if r.TaskID != "" {
 		m["task_id"] = r.TaskID
 	}
+	if r.RefinedFromOutputID != "" {
+		m["refined_from_output_id"] = r.RefinedFromOutputID
+	}
 	if r.DriveExported {
 		m["drive_exported"] = true
 		if r.DrivePath != "" {
@@ -132,6 +136,24 @@ func (r *ColabOneLocalAPIOutputRecord) toOutputMap() map[string]any {
 		}
 	}
 	return m
+}
+
+func (c *ColabOneController) hasLocalRefinedOutputForSource(sourceOutputID string) bool {
+	cleanID := strings.ToLower(strings.TrimSpace(sourceOutputID))
+	if !reHex32ID.MatchString(cleanID) {
+		return false
+	}
+	c.localOutputsMu.Lock()
+	defer c.localOutputsMu.Unlock()
+	if c.localOutputsIndex == nil {
+		return false
+	}
+	for _, rec := range c.localOutputsIndex.Items {
+		if rec != nil && strings.EqualFold(strings.TrimSpace(rec.RefinedFromOutputID), cleanID) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *ColabOneController) localOutputsDir() string {

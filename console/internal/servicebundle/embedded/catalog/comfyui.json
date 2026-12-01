@@ -3650,6 +3650,31 @@
           }
         },
         {
+          "key": "pipeline.tryon_engine",
+          "label": "Colab 开源换装主引擎",
+          "node_id": "pipeline",
+          "input_name": "tryon_engine",
+          "field_type": "select",
+          "default": "minimax_h3",
+          "options": [
+            "minimax_h3",
+            "flux2_dev",
+            "qwen_edit_2511"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "切换 Colab GPU 上的开源多参考图换装主引擎，方便直接对比 MiniMax-H3、FLUX.2-dev（32B）与 Qwen-Image-Edit-2511 的成片画质与手部自然度。",
+          "group": "advanced",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {
+            "minimax_h3": "MiniMax-H3-Image（16 图极速多参考 · 默认）",
+            "flux2_dev": "FLUX.2-dev 32B（多参考原生写实 · 顶级画质）",
+            "qwen_edit_2511": "Qwen-Image-Edit-2511（多图指令精修 · 强语义一致）"
+          }
+        },
+        {
           "key": "pipeline.hand_proportion_guard",
           "label": "手部年龄比例自动质检与局部精修",
           "node_id": "pipeline",
@@ -3672,6 +3697,33 @@
             "auto": "智能守护：童模全镜精细修手 + 成人异常精修（默认推荐）",
             "always": "每张成片都强制执行手部局部精修",
             "off": "关闭手部质检与局部精修（更快）"
+          }
+        },
+        {
+          "key": "pipeline.hand_refiner_engine",
+          "label": "专职手部精修引擎",
+          "node_id": "pipeline",
+          "input_name": "hand_refiner_engine",
+          "field_type": "select",
+          "default": "colab_flux_fill",
+          "options": [
+            "colab_flux_fill",
+            "colab_minimax",
+            "api_openai",
+            "api_volcengine"
+          ],
+          "min_value": null,
+          "max_value": null,
+          "step": null,
+          "description": "选择手部精修执行引擎：默认使用 Colab GPU 的 FLUX.1-Fill-dev 原生蒙版与 3D 缩放童手先验（全批完成后单次切显存）；也可选本机直连 OpenAI 或火山 Seedream API 接力精修（API Key 全程仅留本机）。",
+          "group": "advanced",
+          "required": false,
+          "visible_when": null,
+          "option_labels": {
+            "colab_flux_fill": "Colab FLUX.1-Fill-dev（原生蒙版 + 3D 童手先验 · 默认推荐）",
+            "colab_minimax": "Colab MiniMax-H3（复用显存 · 免额外下载）",
+            "api_openai": "本机 OpenAI API 接力精修（原生 Alpha 蒙版 · 密钥不离本机）",
+            "api_volcengine": "本机火山 Seedream API 接力精修（密钥不离本机）"
           }
         },
         {

@@ -2013,6 +2013,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 	case "fashion.tryon.run_api":
 		return c.handleFashionTryonRunAPI(ctx, payload)
 
+	case "fashion.output.refine_hands":
+		return c.handleFashionOutputRefineHands(ctx, payload)
+
 	case "runtime.share_policy":
 		return c.handleRuntimeSharePolicy(ctx, payload)
 

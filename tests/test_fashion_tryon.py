@@ -463,9 +463,10 @@ def test_fashion_tryon_runner_end_to_end_6_shots_with_rmbg3_hero_anchor_and_back
     records = runner.run(task, wf, req, resolved_inputs)
 
     # 96 GB GPU auto-selected BF16 tier (3 MiniMax BF16 + 3 RMBG 3.0 BF16 = 6 weights).
-    assert len(downloaded_models) == 6
+    assert len(downloaded_models) == 10
     assert any("minimax_h3_image_pruned_bf16.safetensors" in m["path"] for m in downloaded_models)
     assert any("rmbg3_bf16.safetensors" in m["path"] for m in downloaded_models)
+    assert any("flux1-fill-dev.safetensors" in m["path"] for m in downloaded_models)
 
     # Detail close-up automatically skipped RMBG 3.0! So only 2 RMBG passes (front + back)
     # + VRAM /free before & after Stage 1 + 6 MiniMax-H3-Image shots = 8 prompts total.
@@ -562,7 +563,11 @@ def test_audit_regressions_multi_back_cold_start_rgba_and_inf_overrides(tmp_path
     precision, _ = runner.ensure_ready(
         task,
         wf,
-        overrides={"pipeline.precision_mode": "auto", "pipeline.garment_cleanup": "crop_only"},
+        overrides={
+            "pipeline.precision_mode": "auto",
+            "pipeline.garment_cleanup": "crop_only",
+            "pipeline.hand_refiner_engine": "colab_minimax",
+        },
     )
     assert precision == "int8"
     assert call_order.index("start_server") < call_order.index("mark:fashion-tryon-h3")
@@ -1065,7 +1070,7 @@ def test_fashion_tryon_pack_routing_vram_eviction_finally_matte_fallback_io_clea
     )
     runner_r = ColabOneFashionTryOnRunner(comfy_r)
     runner_r.ensure_ready(task, wf, overrides={"pipeline.garment_cleanup": "crop_only"})
-    assert events == ["preflight", "ensure_pack:3", "stop_server", "start_server", "mark:fashion-tryon-h3"]
+    assert events == ["preflight", "ensure_pack:7", "stop_server", "start_server", "mark:fashion-tryon-h3"]
 
     # Legacy stub lacking ensure_pack falls back to _ensure_models and calls /free on already-running server.
     events.clear()
@@ -1088,7 +1093,7 @@ def test_fashion_tryon_pack_routing_vram_eviction_finally_matte_fallback_io_clea
     ColabOneFashionTryOnRunner(comfy_legacy).ensure_ready(
         task, wf, overrides={"pipeline.garment_cleanup": "crop_only"}
     )
-    assert events == ["preflight", "ensure_models:3", "free", "mark:fashion-tryon-h3"]
+    assert events == ["preflight", "ensure_models:7", "free", "mark:fashion-tryon-h3"]
 
     # 2. _free_comfy_vram logs warnings on non-2xx HTTP status and on exceptions.
     warn_notes: list[tuple[str, str]] = []
@@ -3317,6 +3322,7 @@ def test_auto_model_reference_profile_infers_child_and_calibrates_pipeline(tmp_p
             "pipeline.garment_cleanup": "off",
             "pipeline.model_audience": "auto",
             "pipeline.hand_proportion_guard": "auto",
+            "pipeline.hand_refiner_engine": "colab_minimax",
             "pipeline.steps": 6,
             COLABONE_FASHION_POSE_SHOTS_KEY: json.dumps([{"kind": "preset", "preset_id": "pose_1"}]),
         },
@@ -3566,3 +3572,484 @@ def test_erasure_guided_hand_refine_sleeve_guard_hull_stitch_and_multi_attempt(t
     assert polish_outcome.rolled_back_count == 1
     assert polish_outcome.image_path == shot_path
     assert any("已自动回滚" in n for n in polish_notes)
+
+
+def test_flux2_dev_and_qwen_image_edit_2511_engines_and_local_name_isolation(tmp_path: Path):
+    """Verify Scheme C engines (FLUX.2-dev 32B & Qwen-Image-Edit-2511):
+    1. Exact pinned HF weights resolve cleanly across BF16 and INT8/FP8 tiers.
+    2. flux2_vae local_name='flux2-dev-vae.safetensors' never collides with RMBG 3.0's flux2-vae.safetensors.
+    3. Native ComfyUI v0.46.0 API graphs emit valid node schemas for FLUX.2-dev & Qwen-Image-Edit-2511.
+    """
+    from server.comfy_packs import ColabOneComfyPackManager
+    from server.fashion_tryon import (
+        build_flux2_dev_tryon_prompt_text,
+        build_flux2_dev_tryon_workflow,
+        build_qwen_image_edit_tryon_prompt_text,
+        build_qwen_image_edit_tryon_workflow,
+        resolve_colabone_fashion_tryon_engine,
+        select_qwen_image_edit_references,
+    )
+
+    assert resolve_colabone_fashion_tryon_engine("flux2_dev") == "flux2_dev"
+    assert resolve_colabone_fashion_tryon_engine("colab_flux2") == "flux2_dev"
+    assert resolve_colabone_fashion_tryon_engine("qwen_edit_2511") == "qwen_edit_2511"
+    assert resolve_colabone_fashion_tryon_engine("colab_qwen_edit") == "qwen_edit_2511"
+    assert resolve_colabone_fashion_tryon_engine("unknown") == "minimax_h3"
+
+    flux2_models, flux2_names = resolve_colabone_fashion_models(
+        "bf16",
+        garment_cleanup="rmbg3",
+        tryon_engine="flux2_dev",
+        hand_refiner_engine="colab_flux_fill",
+    )
+    assert len(flux2_models) == 10
+    assert flux2_names["flux2_dit"] == "flux2_dev_fp8mixed.safetensors"
+    assert flux2_names["flux2_clip"] == "mistral_3_small_flux2_bf16.safetensors"
+    assert flux2_names["flux2_vae"] == "flux2-dev-vae.safetensors"
+    assert flux2_names["rmbg3_vae"] == "flux2-vae.safetensors"
+    assert flux2_names["flux_fill_dit"] == "flux1-fill-dev.safetensors"
+
+    # Verify ColabOneComfyPackManager._deduplicate_models accepts FLUX.2 VAE + RMBG 3.0 VAE together with zero collision!
+    install_dir = tmp_path / "comfy"
+    models_dir = tmp_path / "models"
+    install_dir.mkdir(parents=True, exist_ok=True)
+    models_dir.mkdir(parents=True, exist_ok=True)
+    packs = ColabOneComfyPackManager(SimpleNamespace(root=tmp_path), install_dir, models_dir)
+    deduped = packs._deduplicate_models(flux2_models)
+    target_names = [target.name for _, target in deduped]
+    assert "flux2-dev-vae.safetensors" in target_names
+    assert "flux2-vae.safetensors" in target_names
+    assert len(deduped) == 10
+
+    qwen_models, qwen_names = resolve_colabone_fashion_models(
+        "int8",
+        garment_cleanup="off",
+        tryon_engine="qwen_edit_2511",
+        hand_refiner_engine="colab_flux_fill",
+    )
+    assert len(qwen_models) == 7
+    assert qwen_names["qwen_edit_dit"] == "qwen_image_edit_2511_int8_convrot.safetensors"
+    assert qwen_names["qwen_edit_clip"] == "qwen_2.5_vl_7b_fp8_scaled.safetensors"
+    assert qwen_names["qwen_edit_vae"] == "qwen_image_vae.safetensors"
+    assert qwen_names["flux_fill_dit"] == "flux1-fill-dev-fp8.safetensors"
+
+    # Build native FLUX.2-dev multi-reference graph
+    shot = {"id": "pose_1", "view": "front", "kind": "preset", "label": "正面", "prompt": "standing pose"}
+    ref_roles = [(1, "model", "front"), (2, "garment_front", "front")]
+    f2_prompt = build_flux2_dev_tryon_prompt_text(
+        shot=shot, ref_roles=ref_roles, scene_preset="studio_light_gray", model_audience="kids_young"
+    )
+    assert "<Picture" not in f2_prompt
+    assert "Reference Image 1" in f2_prompt
+    f2_graph = build_flux2_dev_tryon_workflow(
+        reference_images=["m1.png", "g1.png"],
+        prompt_text=f2_prompt,
+        width=1728,
+        height=2304,
+        flux2_dit=flux2_names["flux2_dit"],
+        flux2_clip=flux2_names["flux2_clip"],
+        flux2_vae=flux2_names["flux2_vae"],
+        steps=20,
+        seed=99,
+    )
+    assert f2_graph["2"]["inputs"]["type"] == "flux2"
+    assert f2_graph["60"]["class_type"] == "EmptyFlux2LatentImage"
+    assert f2_graph["61"]["class_type"] == "Flux2Scheduler"
+    assert f2_graph["65"]["class_type"] == "SamplerCustomAdvanced"
+    ref_latent_nodes = [n for n in f2_graph.values() if n["class_type"] == "ReferenceLatent"]
+    assert len(ref_latent_nodes) == 2
+
+    # Build native Qwen-Image-Edit-2511 graph with >3 input refs compressed cleanly into top 3 priority slots
+    sel_imgs, sel_roles = select_qwen_image_edit_references(
+        ["pose3d.png", "m1.png", "m2.png", "g1.png", "hero.png"],
+        [
+            (1, "pose_3d", "front"),
+            (2, "model", "front"),
+            (3, "model", "side"),
+            (4, "garment_front", "front"),
+            (5, "hero", "front"),
+        ],
+    )
+    assert sel_imgs == ["pose3d.png", "hero.png", "g1.png"]
+    q_prompt = build_qwen_image_edit_tryon_prompt_text(
+        shot=shot, ref_roles=sel_roles, scene_preset="studio_light_gray", model_audience="kids_toddler"
+    )
+    assert "<Picture" not in q_prompt
+    assert "<Subject" not in q_prompt
+    assert " is ." not in q_prompt
+    assert " of  wearing " not in q_prompt
+    assert "Image 1" in q_prompt
+    assert "Image 3" in q_prompt
+    # Verify FLUX.2-dev prompt on a 3D pose-guided shot also emits clean natural English (no dangling <Subject> gaps)
+    f2_pose_prompt = build_flux2_dev_tryon_prompt_text(
+        shot={**shot, "kind": "pose3d", "pose_body_type": "female"},
+        ref_roles=[(1, "pose_3d", "front"), (2, "model", "front"), (3, "garment_front", "front")],
+        scene_preset="studio_light_gray",
+        model_audience="kids_young",
+    )
+    assert "<Picture" not in f2_pose_prompt
+    assert "<Subject" not in f2_pose_prompt
+    assert " is ." not in f2_pose_prompt
+    assert " of  wearing " not in f2_pose_prompt
+    assert "Reference Image 1" in f2_pose_prompt
+    assert "Reference Image 2" in f2_pose_prompt
+    assert "Reference Image 3" in f2_pose_prompt
+    q_graph = build_qwen_image_edit_tryon_workflow(
+        reference_images=sel_imgs,
+        prompt_text=q_prompt,
+        width=1728,
+        height=2304,
+        qwen_edit_dit=qwen_names["qwen_edit_dit"],
+        qwen_edit_clip=qwen_names["qwen_edit_clip"],
+        qwen_edit_vae=qwen_names["qwen_edit_vae"],
+        steps=28,
+        seed=101,
+    )
+    assert q_graph["2"]["class_type"] == "ModelSamplingAuraFlow"
+    assert q_graph["3"]["class_type"] == "CFGNorm"
+    assert q_graph["20"]["class_type"] == "TextEncodeQwenImageEditPlus"
+    assert q_graph["22"]["inputs"]["reference_latents_method"] == "index_timestep_zero"
+    assert q_graph["24"]["class_type"] == "EmptySD3LatentImage"
+
+
+def test_flux_fill_sota_hand_refiner_3d_prior_face_landmarker_back_view_stage3_and_scheme_b(
+    tmp_path: Path,
+):
+    """Verify Scheme A + A4 + Scheme B hand guard guarantees:
+    1. FaceLandmarker (source='face_landmarker') tight thresholds catch tiara-immune oversized hands,
+       adult-wide palms (wide_palm_vs_face), and crab-claw malformed fingers (malformed_fingers).
+    2. Face-contextual FLUX.1-Fill-dev crop includes the unmasked face; 3D child-hand prior produces
+       graded DifferentialDiffusion mask (0 on face/border, 255 in excess ring, ~226 on 3D child hand).
+    3. Back-view pediatric shots with visible hands are refined (mandatory A4 policy).
+    4. Stage 3 performs a SINGLE VRAM swap for the entire multi-shot batch when using FLUX.1-Fill-dev.
+    5. Scheme B ('api_openai') skips Colab GPU redrawing and persists hand_audit metadata with
+       refiner_pending=True on saved WorkflowOutputRecord for local Go relay.
+    """
+    from PIL import Image
+    from server.fashion_hand_guard import (
+        ColabOneFaceDetection,
+        ColabOneFashionHandGuard,
+        ColabOneFashionHandInspector,
+        build_colabone_hand_detection_from_landmarks,
+        compute_colabone_flux_fill_crop_box,
+        evaluate_colabone_hand_proportions,
+        prepare_colabone_flux_fill_hand_inputs,
+    )
+
+    def _clean_hand(wx: float, wy: float, palm_len: float, palm_w: float, finger_len: float):
+        pts = [(wx, wy)] * 21
+        pts[0] = (wx, wy)
+        # MCP knuckle row above wrist
+        pts[1] = (wx - palm_w * 0.45, wy - palm_len * 0.35)
+        pts[2] = (wx - palm_w * 0.65, wy - palm_len * 0.65)
+        pts[3] = (wx - palm_w * 0.78, wy - palm_len * 0.90)
+        pts[4] = (wx - palm_w * 0.85, wy - palm_len * 1.10)
+        for base, x_off, f_scale in ((5, -0.48, 0.92), (9, -0.14, 1.0), (13, 0.20, 0.94), (17, 0.50, 0.76)):
+            mx = wx + palm_w * x_off
+            my = wy - palm_len
+            pts[base] = (mx, my)
+            pts[base + 1] = (mx, my - finger_len * f_scale * 0.40)
+            pts[base + 2] = (mx, my - finger_len * f_scale * 0.72)
+            pts[base + 3] = (mx, my - finger_len * f_scale)
+        return pts
+
+    # 1. FaceLandmarker catches wide adult palm & borderline Run B Shot 2 ratio (0.82 > 0.76 toddler ceiling)
+    lm_face = ColabOneFaceDetection(bbox=(400.0, 120.0, 560.0, 340.0), source="face_landmarker")  # 160w x 220h
+    waving_adult_hand = build_colabone_hand_detection_from_landmarks(
+        _clean_hand(660.0, 420.0, palm_len=100.0, palm_w=110.0, finger_len=82.0),
+        handedness="left",
+    )
+    audit_wide = evaluate_colabone_hand_proportions(
+        lm_face, [waving_adult_hand], image_size=(1024, 1360), model_audience="kids_toddler", guard_mode="auto"
+    )
+    assert len(audit_wide.flagged) == 1
+    assert any(r.startswith("oversized_hand_vs_face") for r in audit_wide.flagged[0].reasons)
+    assert any(r.startswith("wide_palm_vs_face") for r in audit_wide.flagged[0].reasons)
+
+    # Crab-claw fused non-adjacent fingertips caught by detect_colabone_hand_malformation
+    crab_pts = _clean_hand(500.0, 700.0, palm_len=64.0, palm_w=54.0, finger_len=52.0)
+    crab_pts[16] = (crab_pts[8][0] + 1.0, crab_pts[8][1] + 1.0)  # ring tip collapsed onto index tip
+    crab_hand = build_colabone_hand_detection_from_landmarks(crab_pts, handedness="right")
+    audit_crab = evaluate_colabone_hand_proportions(
+        lm_face, [crab_hand], image_size=(1024, 1360), model_audience="kids_young", guard_mode="auto"
+    )
+    assert any(r.startswith("malformed_fingers") for r in audit_crab.flagged[0].reasons)
+
+    # 2. Face-contextual FLUX.1-Fill-dev crop & 3D child-hand prior mask checks
+    canvas = Image.new("RGB", (1024, 1360), (210, 220, 235))
+    # Fill cheek zone with luminous fair child skin
+    for py in range(210, 290):
+        for px in range(425, 535):
+            canvas.putpixel((px, py), (242, 214, 198))
+    crop_box = compute_colabone_flux_fill_crop_box(
+        canvas.size, waving_adult_hand.bbox, face_bbox=lm_face.bbox
+    )
+    # Face sits cleanly inside crop_box!
+    assert crop_box[0] <= lm_face.bbox[0] and crop_box[2] >= lm_face.bbox[2]
+    assert crop_box[1] <= lm_face.bbox[1] and crop_box[3] >= lm_face.bbox[3]
+
+    prior_crop, diff_mask = prepare_colabone_flux_fill_hand_inputs(
+        canvas,
+        crop_box,
+        waving_adult_hand,
+        face=lm_face,
+        model_audience="kids_toddler",
+        is_proportion_issue=True,
+        use_3d_prior=True,
+    )
+    assert prior_crop.size == diff_mask.size
+    # Protected face interior must be strictly 0 in the DifferentialDiffusion mask!
+    face_cx = int(round(480.0 - crop_box[0]))
+    face_cy = int(round(230.0 - crop_box[1]))
+    assert diff_mask.getpixel((face_cx, face_cy)) == 0
+    # Outer excess adult fingertip zone must have high inpaint mask (>200), and inner 3D prior must be graded (<255)
+    mask_vals = set(diff_mask.tobytes())
+    assert max(mask_vals) >= 245
+    assert any(180 <= v <= 238 for v in mask_vals)
+
+    # 3. Back-view pediatric shot with visible hand is NOT skipped (mandatory A4 policy)
+    shot_path = tmp_path / "back_child.png"
+    canvas.save(shot_path, format="PNG")
+    petite_hand = build_colabone_hand_detection_from_landmarks(
+        _clean_hand(660.0, 420.0, palm_len=66.0, palm_w=54.0, finger_len=52.0),
+        handedness="left",
+    )
+    executed_graphs: list[dict] = []
+    comfy_ff = MagicMock()
+    comfy_ff.io_in_dir = tmp_path / "ff_in"
+    comfy_ff.io_out_dir = tmp_path / "ff_out"
+    comfy_ff.io_in_dir.mkdir()
+    comfy_ff.io_out_dir.mkdir()
+    comfy_ff._upload_input_file.side_effect = lambda fn, fp: fn
+
+    def _exec_ff(_task, _wf, graph, **kw):
+        executed_graphs.append(graph)
+        out = Path(kw["output_dir"]) / f"ff_{len(executed_graphs)}.png"
+        out.write_bytes(_make_png(1024, 1024, (215, 222, 232)))
+        return [{"path": str(out), "filename": out.name}]
+
+    comfy_ff._execute_single_prompt.side_effect = _exec_ff
+    guard_ff = ColabOneFashionHandGuard(
+        comfy_ff,
+        inspector=ColabOneFashionHandInspector(
+            allow_download=False,
+            detector_fn=lambda p: (None, [petite_hand], "mock"),
+        ),
+    )
+    task = SimpleNamespace(check=lambda: None, note=lambda *_a: None)
+    back_out = guard_ff.maybe_refine_shot(
+        task=task,
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "pose_6", "view": "back", "label": "完整背面"},
+        image_path=shot_path,
+        work_dir=tmp_path,
+        filenames={
+            "flux_fill_dit": "flux1-fill-dev.safetensors",
+            "flux1_clip_l": "clip_l.safetensors",
+            "flux1_t5xxl": "t5xxl_fp16.safetensors",
+            "flux1_vae": "ae.safetensors",
+        },
+        model_audience="kids_toddler",
+        guard_mode="auto",
+        refiner_engine="colab_flux_fill",
+        polish_pediatric_hands=True,
+    )
+    assert back_out.refined_count == 1
+    assert back_out.refiner_engine == "colab_flux_fill"
+    assert executed_graphs[0]["11"]["class_type"] == "InpaintModelConditioning"
+    assert executed_graphs[0]["2"]["class_type"] == "DifferentialDiffusion"
+
+    # 4 & 5. Full runner test: Stage-3 single VRAM swap for 2-shot batch AND Scheme B audit-only metadata emission
+    raw_cat = json.loads((ROOT / "catalog" / "comfyui.json").read_text(encoding="utf-8"))
+    catalog = ComfyCatalog.model_validate(raw_cat)
+    wf_tpl = next(t.model_dump() for t in catalog.templates if t.id == "fashion-tryon-h3")
+    store = ColabOneComfyWorkflowStore(tmp_path / "store_b", builtin_templates=catalog.templates)
+
+    m_img = tmp_path / "m.png"
+    g_img = tmp_path / "g.png"
+    canvas.save(m_img, format="PNG")
+    canvas.save(g_img, format="PNG")
+
+    freed_notes: list[str] = []
+    prompt_classes: list[str] = []
+    comfy_r = MagicMock()
+    comfy_r.runtime = SimpleNamespace(
+        gpu_info=lambda: {"name": "A100", "total_mib": 81920},
+        http=SimpleNamespace(post=lambda *a, **kw: SimpleNamespace(status_code=200, ok=True)),
+    )
+    comfy_r.store = store
+    comfy_r.packs = MagicMock()
+    comfy_r.packs.ensure_pack.return_value = False
+    comfy_r.packs.needs_pip_restart.return_value = False
+    comfy_r.packs.active_pack_signature = ""
+    comfy_r._loaded_pack_signature = ""
+    comfy_r.base_url = "http://127.0.0.1:8188"
+    comfy_r.io_out_dir = None
+    comfy_r.is_running.return_value = True
+    comfy_r._upload_input_file.side_effect = lambda fn, fp: fn
+
+    def _exec_r(_task, _wf, graph, **kw):
+        classes = {n["class_type"] for n in graph.values()}
+        prompt_classes.append("flux_fill" if "InpaintModelConditioning" in classes else "main")
+        out = Path(kw["output_dir"]) / f"r_{len(prompt_classes)}.png"
+        canvas.save(out, format="PNG")
+        return [{"path": str(out), "filename": out.name, "prompt_id": f"pr{len(prompt_classes)}"}]
+
+    comfy_r._execute_single_prompt.side_effect = _exec_r
+    runner_s3 = ColabOneFashionTryOnRunner(comfy_r)
+    runner_s3.hand_guard = ColabOneFashionHandGuard(
+        comfy_r,
+        inspector=ColabOneFashionHandInspector(
+            allow_download=False,
+            detector_fn=lambda p: (lm_face, [petite_hand], "mediapipe_tasks"),
+        ),
+    )
+    orig_free = runner_s3._free_comfy_vram
+
+    def _track_free(task_arg, note_msg="free"):
+        freed_notes.append(note_msg)
+        return orig_free(task_arg, note_msg)
+
+    runner_s3._free_comfy_vram = _track_free  # type: ignore[method-assign]
+    t_s3 = SimpleNamespace(
+        id="t_s3", check=lambda: None, note=lambda *_a: None, outputs=[], progress=0.0, lock=None
+    )
+    req_s3 = WorkflowRunRequest(
+        workflow_id="fashion-tryon-h3",
+        overrides={
+            "pipeline.garment_cleanup": "off",
+            "pipeline.model_audience": "kids_young",
+            "pipeline.hand_proportion_guard": "auto",
+            "pipeline.hand_refiner_engine": "colab_flux_fill",
+            COLABONE_FASHION_POSE_SHOTS_KEY: json.dumps(
+                [{"kind": "preset", "preset_id": "pose_1"}, {"kind": "preset", "preset_id": "pose_6"}]
+            ),
+        },
+    )
+    recs_s3 = runner_s3.run(t_s3, wf_tpl, req_s3, [("1.image", "m.png", m_img), ("2.image", "g.png", g_img)])
+    assert len(recs_s3) == 2
+    # Both main shots run FIRST, then ONE VRAM swap, then BOTH FLUX.1-Fill-dev hand refinements!
+    assert prompt_classes == ["main", "main", "flux_fill", "flux_fill"]
+    assert any("单次" in m or "切换加载 FLUX.1-Fill-dev" in m for m in freed_notes)
+
+    # Scheme B ('api_openai'): ZERO FLUX Fill prompts on Colab, hand_audit metadata persisted with refiner_pending=True!
+    prompt_classes.clear()
+    req_b = WorkflowRunRequest(
+        workflow_id="fashion-tryon-h3",
+        overrides={
+            "pipeline.garment_cleanup": "off",
+            "pipeline.model_audience": "kids_toddler",
+            "pipeline.hand_proportion_guard": "auto",
+            "pipeline.hand_refiner_engine": "api_openai",
+            COLABONE_FASHION_POSE_SHOTS_KEY: json.dumps([{"kind": "preset", "preset_id": "pose_1"}]),
+        },
+    )
+    recs_b = runner_s3.run(t_s3, wf_tpl, req_b, [("1.image", "m.png", m_img), ("2.image", "g.png", g_img)])
+    assert prompt_classes == ["main"]
+    assert len(recs_b) == 1
+    ha = recs_b[0].get("hand_audit")
+    assert isinstance(ha, dict)
+    assert ha["refiner_pending"] is True
+    assert ha["refiner_engine"] == "api_openai"
+    assert ha["audience"] == "kids_toddler"
+    assert len(ha["hands"]) == 1
+    assert ha["face_source"] == "face_landmarker"
+
+
+def test_fashion_inspect_hands_http_route_requires_auth_and_runs_cpu_only():
+    """Verify POST /api/v1/comfyui/fashion/inspect-hands enforces auth and returns CPU landmark audit."""
+    import base64
+    from io import BytesIO
+    from fastapi.testclient import TestClient
+    from server.app import create_colabone_app
+
+    buf = BytesIO()
+    Image.new("RGB", (64, 64), (210, 200, 195)).save(buf, format="PNG")
+    b64_png = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    mock_guard = SimpleNamespace(
+        inspect_image_hand_audit_dict=MagicMock(
+            return_value={
+                "backend": "mediapipe_tasks",
+                "audience": "kids_young",
+                "face_source": "face_landmarker",
+                "face": {"x1": 20, "y1": 8, "x2": 44, "y2": 32},
+                "hands": [{"index": 0, "x1": 10, "y1": 36, "x2": 22, "y2": 48, "needs_refine": True}],
+            }
+        )
+    )
+    runtime_stub = SimpleNamespace(
+        touch=MagicMock(),
+        comfy=SimpleNamespace(fashion_tryon=SimpleNamespace(hand_guard=mock_guard)),
+    )
+    token = "offline-hand-inspect-test-token"
+    client = TestClient(create_colabone_app(runtime_stub, token))
+    unauth = client.post(
+        "/api/v1/comfyui/fashion/inspect-hands",
+        json={"data": b64_png, "audience": "kids_young"},
+    )
+    assert unauth.status_code == 401
+    res = client.post(
+        "/api/v1/comfyui/fashion/inspect-hands",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"data": b64_png, "audience": "kids_young"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["backend"] == "mediapipe_tasks"
+    assert body["face_source"] == "face_landmarker"
+    assert len(body["hands"]) == 1
+    mock_guard.inspect_image_hand_audit_dict.assert_called_once()
+    assert mock_guard.inspect_image_hand_audit_dict.call_args.kwargs["model_audience"] == "kids_young"
+
+
+def test_hand_guard_metric_comparability_and_nan_landmark_safety():
+    """Verify _are_hand_metrics_comparable covers wide_palm_vs_face + malformed_fingers and NaN landmarks never crash."""
+    from server.fashion_hand_guard import (
+        ColabOneFaceDetection,
+        ColabOneHandDetection,
+        ColabOneHandIssue,
+        _are_hand_metrics_comparable,
+        prepare_colabone_flux_fill_hand_inputs,
+    )
+
+    hand_no_lms = ColabOneHandDetection(bbox=(40.0, 40.0, 90.0, 90.0), hand_len=50.0, palm_width=32.0)
+    wide_issue = ColabOneHandIssue(
+        hand=hand_no_lms,
+        hand_to_face=0.7,
+        finger_to_palm=0.8,
+        area_to_face=0.5,
+        severity=0.25,
+        reasons=("wide_palm_vs_face(0.65>0.56)",),
+    )
+    assert _are_hand_metrics_comparable(wide_issue, None, hand_no_lms) is False
+    assert (
+        _are_hand_metrics_comparable(
+            wide_issue, ColabOneFaceDetection(bbox=(10.0, 10.0, 70.0, 70.0)), hand_no_lms
+        )
+        is True
+    )
+
+    malformed_issue = ColabOneHandIssue(
+        hand=hand_no_lms,
+        hand_to_face=0.7,
+        finger_to_palm=0.8,
+        area_to_face=0.5,
+        severity=0.4,
+        reasons=("malformed_fingers(collapsed_non_adjacent_tips)",),
+    )
+    assert _are_hand_metrics_comparable(malformed_issue, None, hand_no_lms) is False
+
+    nan_lms = tuple((float("nan") if i == 5 else 60.0 + i, 60.0 + i) for i in range(21))
+    hand_nan = ColabOneHandDetection(
+        bbox=(50.0, 50.0, 110.0, 110.0), landmarks=nan_lms, hand_len=60.0, palm_len=30.0
+    )
+    canvas = Image.new("RGB", (256, 256), (220, 210, 200))
+    prior_img, diff_mask = prepare_colabone_flux_fill_hand_inputs(
+        canvas, (0, 0, 256, 256), hand_nan, use_3d_prior=True
+    )
+    assert prior_img.size == (256, 256)
+    assert diff_mask.size == (256, 256)
+
+
+

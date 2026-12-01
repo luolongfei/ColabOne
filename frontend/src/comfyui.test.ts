@@ -6632,5 +6632,75 @@ describe("unified digital human workflow helpers", () => {
         ),
       ).toBeNull();
     });
+
+    it("exposes Scheme A/B/C try-on engines, hand refiner selector, and gallery on-demand hand refinement", async () => {
+      const templates = comfyCatalog.templates as unknown as WorkflowTemplate[];
+      const fashionWf = templates.find((w) => w.id === "fashion-tryon-h3");
+      expect(fashionWf).toBeDefined();
+
+      const defaults = defaultFieldValues(fashionWf!.fields, "zh-CN");
+      expect(defaults["pipeline.tryon_engine"]).toBe("minimax_h3");
+      expect(defaults["pipeline.hand_refiner_engine"]).toBe("colab_flux_fill");
+
+      const tryonEngineField = fashionWf!.fields.find(
+        (f) => f.key === "pipeline.tryon_engine",
+      );
+      expect(tryonEngineField?.group).toBe("advanced");
+      expect(tryonEngineField?.options ?? []).toEqual([
+        "minimax_h3",
+        "flux2_dev",
+        "qwen_edit_2511",
+      ]);
+
+      const handRefinerField = fashionWf!.fields.find(
+        (f) => f.key === "pipeline.hand_refiner_engine",
+      );
+      expect(handRefinerField?.group).toBe("advanced");
+      expect(handRefinerField?.options ?? []).toEqual([
+        "colab_flux_fill",
+        "colab_minimax",
+        "api_openai",
+        "api_volcengine",
+      ]);
+
+      const fsSpecifier = "node:fs";
+      const { readFileSync } = (await import(
+        /* @vite-ignore */ fsSpecifier
+      )) as unknown as {
+        readFileSync: (path: URL, encoding: string) => string;
+      };
+      const comfyPanelSrc = readFileSync(
+        new URL("./ComfyPanel.vue", import.meta.url),
+        "utf8",
+      );
+      for (const engineId of [
+        "colab_minimax",
+        "colab_flux2",
+        "colab_qwen_edit",
+        "api_volcengine",
+        "api_openai",
+      ]) {
+        expect(comfyPanelSrc).toContain(`"${engineId}"`);
+      }
+      expect(comfyPanelSrc).toContain("pipeline.tryon_engine");
+      expect(comfyPanelSrc).toContain("pipeline.hand_refiner_engine");
+      expect(comfyPanelSrc).toContain('"fashion.output.refine_hands"');
+      expect(comfyPanelSrc).toContain("@refine-hands=\"handleGalleryRefineHands\"");
+
+      const galleryModalSrc = readFileSync(
+        new URL("./ColabOneOutputGalleryModal.vue", import.meta.url),
+        "utf8",
+      );
+      expect(galleryModalSrc).toContain("allowHandRefine");
+      expect(galleryModalSrc).toContain("handRefineOpenaiReady");
+      expect(galleryModalSrc).toContain("handRefineVolcReady");
+      expect(galleryModalSrc).toContain("isItemRefiningHands");
+      expect(galleryModalSrc).toContain('"refine-hands"');
+      expect(galleryModalSrc).toContain('"open-ai-provider-config"');
+      expect(galleryModalSrc).toContain("outputGallery.refineHandsTitle");
+      expect(galleryModalSrc).toContain("outputGallery.refineHandsLocalKeyBadge");
+      expect(galleryModalSrc).toContain("outputGallery.refineHandsRunBtn");
+      expect(galleryModalSrc).toContain("output-gallery-refine-hands-popover");
+    });
   });
 });

@@ -81,6 +81,12 @@ class ColabOneComfyInputUpload(BaseModel):
     data: str = Field(max_length=98 * 1024**2)
 
 
+class ColabOneFashionInspectHandsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, allow_inf_nan=False)
+    data: str = Field(min_length=16, max_length=36 * 1024 * 1024, repr=False)
+    audience: str = Field(default="auto", max_length=64)
+
+
 class ColabOneClearWorkflowQueueRequest(BaseModel):
     task_ids: list[str] | None = None
 
@@ -490,6 +496,24 @@ def create_colabone_app(runtime, token, background=False):
             # A cancelled ASGI request must not leave a detached GPU/download job running.
             if not worker.done():
                 cancelled.set()
+
+    @app.post("/api/v1/comfyui/fashion/inspect-hands", dependencies=auth)
+    def comfyui_fashion_inspect_hands(body: ColabOneFashionInspectHandsRequest):
+        import tempfile
+        from server.comfyui import _decode_input_b64, _normalize_image_bytes
+
+        runtime.touch()
+        raw = _decode_input_b64(body.data, 24 * 1024 * 1024)
+        png_bytes = _normalize_image_bytes(raw)
+        with tempfile.TemporaryDirectory(prefix="colabone-hand-inspect-") as tmp_dir:
+            img_path = Path(tmp_dir) / "inspect.png"
+            img_path.write_bytes(png_bytes)
+            guard = getattr(getattr(runtime.comfy, "fashion_tryon", None), "hand_guard", None)
+            if guard is None:
+                return {"backend": "unavailable", "hands": []}
+            return guard.inspect_image_hand_audit_dict(
+                img_path, model_audience=body.audience or "auto"
+            )
 
     @app.post("/api/v1/comfyui/queue/clear", dependencies=auth)
     def comfyui_clear_queue(

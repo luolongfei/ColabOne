@@ -237,11 +237,33 @@ class ComfyModelRef(BaseModel):
     ]
     size: int = Field(gt=0)
     sha256: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
+    local_name: str = ""
 
     @field_validator("repo")
     @classmethod
     def valid_repo(cls, value: str) -> str:
         return _validate_owner_repo(value, "需要 Hugging Face 的 owner/repository")
+
+    @field_validator("local_name")
+    @classmethod
+    def valid_local_name(cls, value: str) -> str:
+        clean = str(value or "").strip()
+        if not clean:
+            return ""
+        p = PurePosixPath(clean)
+        if (
+            clean in (".", "..")
+            or clean.startswith(".")
+            or "/" in clean
+            or "\\" in clean
+            or ":" in clean
+            or "\x00" in clean
+            or len(clean) > 200
+            or p.suffix.lower() not in COMFY_MODEL_EXTENSIONS
+            or len(clean) <= len(p.suffix)
+        ):
+            raise ValueError("模型本地文件名不合法")
+        return clean
 
     @field_validator("path")
     @classmethod
@@ -1162,6 +1184,24 @@ class WorkflowOutputRecord(BaseModel):
     drive_file_id: str = Field(default="", max_length=256)
     drive_web_view_link: str = Field(default="", max_length=600)
     drive_mode: str = Field(default="", max_length=40)
+    hand_audit: dict[str, Any] | None = None
+
+    @field_validator("hand_audit")
+    @classmethod
+    def valid_hand_audit(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise ValueError("hand_audit 必须是字典")
+        import json as _json
+
+        try:
+            raw = _json.dumps(value, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("hand_audit 元数据格式不合法") from exc
+        if len(raw.encode("utf-8")) > 16384:
+            raise ValueError("hand_audit 元数据超过大小上限")
+        return value
 
     @field_validator("filename")
     @classmethod

@@ -408,13 +408,15 @@ type ColabOneReferenceImage struct {
 
 // ColabOneImageGenRequest captures parameters for an official image generation or edit call.
 type ColabOneImageGenRequest struct {
-	Prompt     string
-	Width      int
-	Height     int
-	Quality    string // "medium" | "high" (OpenAI) or "" for default
-	Count      int    // 1..4
-	Model      string // optional override
-	References []ColabOneReferenceImage
+	Prompt       string
+	Width        int
+	Height       int
+	Quality      string // "medium" | "high" (OpenAI) or "" for default
+	Count        int    // 1..4
+	Model        string // optional override
+	References   []ColabOneReferenceImage
+	Mask         []byte // optional PNG RGBA alpha mask for OpenAI /images/edits (alpha=0 marks editable area)
+	MaskFilename string
 }
 
 // ColabOneGeneratedImage holds raw image bytes decoded from a provider API response.
