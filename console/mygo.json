@@ -2,7 +2,7 @@
   "name": "ColabOne",
   "slug": "colabone",
   "identifier": "app.colabone.desktop",
-  "version": "0.1.36",
+  "version": "0.1.37",
   "description": "Remote GPU workspace",
   "icon": "resources/icon.png",
   "bindings": "../frontend/src/colabOneBridge.ts",
