@@ -457,6 +457,8 @@ export interface ColabOneWorkflowShareListState {
   total_active_sessions: number;
   total_online_sessions: number;
   total_online_unique_ips: number;
+  total_background_sessions: number;
+  presence_version?: number;
 }
 
 /**
@@ -471,6 +473,15 @@ export interface ColabOneWorkflowShareSessionView {
   device?: string;
   user_agent?: string;
   online: boolean;
+  /** "active" | "idle" | "background" | "offline" */
+  presence_state?: string;
+  page_visible?: boolean;
+  page_focused?: boolean;
+  current_activity?: string;
+  current_activity_kind?: string;
+  current_workflow_id?: string;
+  presence_since?: number;
+  tab_count?: number;
   created_at: number;
   last_seen: number;
   last_action?: string;
@@ -495,6 +506,7 @@ export interface ColabOneWorkflowShareSummary {
   active_sessions: number;
   online_sessions: number;
   online_unique_ips: number;
+  background_sessions: number;
   blocked_ip_count: number;
   output_count: number;
   url?: string;

@@ -211,6 +211,7 @@ type ColabOneWorkflowShareSummary struct {
 	ActiveSessions      int      `json:"active_sessions"`
 	OnlineSessions      int      `json:"online_sessions"`
 	OnlineUniqueIPs     int      `json:"online_unique_ips"`
+	BackgroundSessions  int      `json:"background_sessions"`
 	BlockedIPCount      int      `json:"blocked_ip_count"`
 	OutputCount         int      `json:"output_count"`
 	URL                 string   `json:"url,omitempty"`
@@ -238,11 +239,13 @@ type ColabOneWorkflowShareSummary struct {
 
 // ColabOneWorkflowShareListState aggregates all workflow shares and active guest session metrics.
 type ColabOneWorkflowShareListState struct {
-	Shares               []ColabOneWorkflowShareSummary `json:"shares"`
-	ActiveCount          int                            `json:"active_count"`
-	TotalActiveSessions  int                            `json:"total_active_sessions"`
-	TotalOnlineSessions  int                            `json:"total_online_sessions"`
-	TotalOnlineUniqueIPs int                            `json:"total_online_unique_ips"`
+	Shares                  []ColabOneWorkflowShareSummary `json:"shares"`
+	ActiveCount             int                            `json:"active_count"`
+	TotalActiveSessions     int                            `json:"total_active_sessions"`
+	TotalOnlineSessions     int                            `json:"total_online_sessions"`
+	TotalOnlineUniqueIPs    int                            `json:"total_online_unique_ips"`
+	TotalBackgroundSessions int                            `json:"total_background_sessions"`
+	PresenceVersion         int64                          `json:"presence_version,omitempty"`
 }
 
 // ColabOneWorkflowShareCapabilities advertises guest-mode capabilities on /api/share/capabilities.
@@ -348,19 +351,21 @@ type colabOneShareInputOwner struct {
 }
 
 type colabOneWorkflowShareSession struct {
-	sessionID         string
-	shareID           string
-	createdAt         time.Time
-	lastSeen          time.Time
-	expiresAt         time.Time
-	cookieRefreshedAt time.Time
-	clientIP          string
-	ipSource          string
-	country           string
-	userAgent         string
-	deviceLabel       string
-	lastAction        string
-	lastActionAt      time.Time
+	sessionID           string
+	shareID             string
+	createdAt           time.Time
+	lastSeen            time.Time
+	expiresAt           time.Time
+	cookieRefreshedAt   time.Time
+	clientIP            string
+	ipSource            string
+	country             string
+	userAgent           string
+	deviceLabel         string
+	lastAction          string
+	lastActionAt        time.Time
+	hasReportedPresence bool
+	tabs                map[string]colabOneShareTabPresence
 }
 
 type colabOnePersistedShareSession struct {
@@ -407,22 +412,14 @@ func (w *ColabOneWebConsole) workflowSharesPath() string {
 }
 
 func (w *ColabOneWebConsole) emitWorkflowSharesChange(state ColabOneWorkflowShareListState) {
-	w.mu.Lock()
+	w.mu.RLock()
 	closed := w.closed
-	if !closed {
-		synced := make(map[string]int, len(state.Shares))
-		for _, s := range state.Shares {
-			if s.OnlineSessions > 0 {
-				synced[s.ID] = s.OnlineSessions
-			}
-		}
-		w.shareLastOnlineCounts = synced
-	}
-	w.mu.Unlock()
-	if closed || w.opts.OnWorkflowSharesChange == nil {
+	onChange := w.opts.OnWorkflowSharesChange
+	w.mu.RUnlock()
+	if closed || onChange == nil {
 		return
 	}
-	w.opts.OnWorkflowSharesChange(state)
+	onChange(state)
 }
 
 // LookupSharedTaskOrOutput reports whether taskID or any outputID belongs to a workflow share,
@@ -1231,14 +1228,21 @@ func (w *ColabOneWebConsole) buildWorkflowShareSummaryLocked(
 	ownsActiveGPU := w.shareHasGPULocked(rec.ID)
 
 	onlineSessions := 0
+	backgroundSessions := 0
 	onlineIPSet := make(map[string]bool)
 	if rec.RevokedAt == 0 {
 		for _, s := range w.shareSessions {
-			if s.shareID == rec.ID && isShareSessionOnline(s, now) {
+			if s.shareID != rec.ID {
+				continue
+			}
+			pres := resolveShareSessionPresence(s, now)
+			if pres.Online {
 				onlineSessions++
 				if ip := strings.TrimSpace(s.clientIP); ip != "" {
 					onlineIPSet[ip] = true
 				}
+			} else if pres.State == sharePresenceBackground {
+				backgroundSessions++
 			}
 		}
 	}
@@ -1259,6 +1263,7 @@ func (w *ColabOneWebConsole) buildWorkflowShareSummaryLocked(
 		ActiveSessions:      sessionCounts[rec.ID],
 		OnlineSessions:      onlineSessions,
 		OnlineUniqueIPs:     len(onlineIPSet),
+		BackgroundSessions:  backgroundSessions,
 		BlockedIPCount:      len(rec.BlockedIPs),
 		OutputCount:         outputCounts[rec.ID],
 		URL:                 shareURL,
@@ -1305,7 +1310,10 @@ func (w *ColabOneWebConsole) workflowSharesStateForRequest(r *http.Request) Cola
 	if w.cfg.PublicOrigin == "" && w.cfg.BindMode == BindModeLAN && w.cfg.Port == cfgSnapshot.Port {
 		effectiveLANBase = lanBase
 	}
+	return w.buildWorkflowSharesStateLocked(effectiveLANBase, now)
+}
 
+func (w *ColabOneWebConsole) buildWorkflowSharesStateLocked(effectiveLANBase string, now time.Time) ColabOneWorkflowShareListState {
 	sessionCounts := make(map[string]int)
 	for _, s := range w.shareSessions {
 		if !now.Before(s.expiresAt) {
@@ -1325,6 +1333,7 @@ func (w *ColabOneWebConsole) workflowSharesStateForRequest(r *http.Request) Cola
 	activeCount := 0
 	totalActiveSessions := 0
 	totalOnlineSessions := 0
+	totalBackgroundSessions := 0
 	globalOnlineIPs := make(map[string]bool)
 	for _, s := range w.shareSessions {
 		if !isShareSessionOnline(s, now) {
@@ -1343,6 +1352,7 @@ func (w *ColabOneWebConsole) workflowSharesStateForRequest(r *http.Request) Cola
 		}
 		totalActiveSessions += summary.ActiveSessions
 		totalOnlineSessions += summary.OnlineSessions
+		totalBackgroundSessions += summary.BackgroundSessions
 		summaries = append(summaries, summary)
 	}
 
@@ -1354,11 +1364,13 @@ func (w *ColabOneWebConsole) workflowSharesStateForRequest(r *http.Request) Cola
 	})
 
 	return ColabOneWorkflowShareListState{
-		Shares:               summaries,
-		ActiveCount:          activeCount,
-		TotalActiveSessions:  totalActiveSessions,
-		TotalOnlineSessions:  totalOnlineSessions,
-		TotalOnlineUniqueIPs: len(globalOnlineIPs),
+		Shares:                  summaries,
+		ActiveCount:             activeCount,
+		TotalActiveSessions:     totalActiveSessions,
+		TotalOnlineSessions:     totalOnlineSessions,
+		TotalOnlineUniqueIPs:    len(globalOnlineIPs),
+		TotalBackgroundSessions: totalBackgroundSessions,
+		PresenceVersion:         w.sharePresenceVersion,
 	}
 }
 
@@ -1850,6 +1862,7 @@ func (w *ColabOneWebConsole) authenticateShareRequestDetailed(
 		return "", "", zeroDigest, true, false
 	}
 	wasOnline := isShareSessionOnline(s, now)
+	hasReportedPresence := s.hasReportedPresence
 	prevIP := s.clientIP
 	s.lastSeen = now
 	s.expiresAt = now.Add(SessionTTL)
@@ -1882,7 +1895,7 @@ func (w *ColabOneWebConsole) authenticateShareRequestDetailed(
 	} else if ipChanged {
 		w.persistWorkflowShareSessions()
 	}
-	if !wasOnline {
+	if !wasOnline && !hasReportedPresence && (r == nil || r.URL == nil || r.URL.Path != "/api/share/presence") {
 		w.maybeEmitSharePresenceChange()
 	}
 	return shareID, sessionID, digest, false, true
@@ -3405,7 +3418,8 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 		}
 	}
 
-	if hostOpActive && rec.AllowGPUUse && rec.AllowGPUStart && (startingByThisShare || ownsActiveGPU || hostState != "ready") {
+	hostOpKind := strings.TrimSpace(shareAsString(hostOp["kind"]))
+	if hostOpActive && rec.AllowGPUUse && ((rec.AllowGPUStart && (startingByThisShare || ownsActiveGPU || hostState != "ready")) || (hostState != "ready" && hostOpKind == "runtime_start")) {
 		opOut := map[string]any{
 			"active":      true,
 			"progress":    shareAsFloat64(hostOp["progress"]),

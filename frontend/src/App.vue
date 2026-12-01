@@ -5485,7 +5485,7 @@ async function handleOutputShareCopyText(
   );
 }
 
-const WEB_WORKFLOW_SHARES_POLL_MS = 5000;
+const WEB_WORKFLOW_SHARES_POLL_MS = 1500;
 let webWorkflowSharesPollTimer: ReturnType<typeof setInterval> | null = null;
 let webWorkflowSharesPollInFlight = false;
 
@@ -7950,6 +7950,7 @@ onUnmounted(() => {
               :can-share-workflows="capabilities.can_manage_workflow_shares"
               :active-share-count="workflowSharesState.active_count"
               :online-share-count="workflowSharesState.total_online_sessions"
+              :background-share-count="workflowSharesState.total_background_sessions"
               :web-console-state="effectiveWebConsoleState"
               :output-shares-state="outputSharesState"
               :can-enable-web-console="capabilities.can_manage_web_console"

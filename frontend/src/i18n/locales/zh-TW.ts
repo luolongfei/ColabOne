@@ -3679,4 +3679,30 @@ export const zhTWMessages: ColabOneMessages = {
   "workflowShare.configUsingHostKey": "使用管理員共享金鑰（已隱藏）",
   "workflowShare.configHostKeyBlockedByGlobal": "管理員全域已拒絕",
   "workflowShare.configGuestOwned": "訪客自配",
+
+  // Real-Time Share Visitor Presence & Activity
+  "workflowShare.topOnlineAndBgBadge": "{online} 在看 · {bg} 背景",
+  "workflowShare.topBackgroundBadge": "{count} 背景",
+  "workflowShare.topOnlineAndBgTooltip":
+    "目前有 {online} 位訪客正在檢視分享頁面，另有 {bg} 位訪客已切到背景",
+  "workflowShare.topBackgroundTooltip":
+    "目前有 {count} 位訪客已開啟分享頁面但切到了背景",
+  "workflowShare.metaOnlineViewing": "{count} 人在看",
+  "workflowShare.metaOnlineAndBg": "{online} 人在看 · {bg} 人背景",
+  "workflowShare.metaBackgroundOnly": "{count} 人背景",
+  "workflowShare.backgroundSummaryPill": "{count} 人已切背景",
+  "workflowShare.visitorStateActive": "正在瀏覽",
+  "workflowShare.visitorStateIdle": "停留失焦",
+  "workflowShare.visitorStateBackground": "已切背景",
+  "workflowShare.visitorTabsBadge": "{count} 個分頁",
+  "workflowShare.visitorActivityHome": "瀏覽工作流程首頁",
+  "workflowShare.visitorActivityWorkflow": "設定「{name}」參數",
+  "workflowShare.visitorActivityWorkflowGeneric": "設定工作流程參數",
+  "workflowShare.visitorActivityOutputs": "檢視作品輸出",
+  "workflowShare.visitorActivityAiConfig": "設定外部 AI 服務商",
+  "workflowShare.visitorActivityModelStudio": "管理 AI 模特庫",
+  "workflowShare.visitorActivityPoseStudio": "調整 3D 姿態",
+  "workflowShare.visitorActivityRunning": "執行「{name}」",
+  "workflowShare.visitorActivityRunningGeneric": "執行工作流程任務",
+  "workflowShare.visitorStateSince": "已持續 {time}",
 };

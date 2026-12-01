@@ -15,6 +15,7 @@ import {
   Progress as AProgress,
   Select as ASelect,
   SelectOption as ASelectOption,
+  Spin as ASpin,
   Tag as ATag,
 } from "ant-design-vue";
 import {
@@ -57,6 +58,11 @@ import {
   resetColabOneWorkflowShareSnapshotCache,
   type ColabOneWorkflowShareCapabilities,
 } from "./api";
+import { colabOneReportWorkflowSharePresence } from "./colabOneWorkflowShare";
+import {
+  createColabOneSharePresenceTracker,
+  type ColabOneShareGuestActivity,
+} from "./colabOneSharePresence";
 import {
   colabOneEffectiveAppearance,
   setColabOneAppearance,
@@ -509,9 +515,12 @@ const shareHostLoggedIn = computed(
   () => shareMeta.value?.host_account_logged_in ?? true,
 );
 const shareRuntimeOp = computed(() => snapshot.value.runtime.operation || null);
+const gpuStartingRequest = ref(false);
 const shareGpuStarting = computed(() =>
   Boolean(
-    shareMeta.value?.starting_by_this_share || shareRuntimeOp.value?.active,
+    gpuStartingRequest.value ||
+      shareMeta.value?.starting_by_this_share ||
+      shareRuntimeOp.value?.active,
   ),
 );
 
@@ -660,6 +669,7 @@ async function handleGuestStartGpu() {
     return;
   }
   gpuActionBusy.value = true;
+  gpuStartingRequest.value = true;
   try {
     const idleVal = selectedShareIdlePolicy.value;
     const res = await colabOneCommand<{ reused?: boolean }>("runtime.start", {
@@ -681,6 +691,7 @@ async function handleGuestStartGpu() {
   } catch (err) {
     handleError(err instanceof Error ? err.message : String(err));
   } finally {
+    gpuStartingRequest.value = false;
     gpuActionBusy.value = false;
   }
 }
@@ -1065,6 +1076,7 @@ function markSessionExpired() {
   resetComfyDrawerState();
   resetColabOneWorkflowShareSnapshotCache();
   snapshotPoller.stop();
+  presenceTracker.stop(false);
 }
 
 async function syncSnapshot() {
@@ -1117,6 +1129,7 @@ async function syncSnapshot() {
     snapshot.value = next;
     hasSnapshot.value = true;
     initialLoading.value = false;
+    presenceTracker.start();
     if (prevShareId && nextShareId && nextShareId !== prevShareId) {
       resetComfyDrawerState();
       void fetchColabOneWorkflowShareCapabilities()
@@ -1154,6 +1167,39 @@ const snapshotPoller = createColabOneVisibilityPoller({
   tick: syncSnapshot,
 });
 
+const comfyGuestActivity = ref<ColabOneShareGuestActivity>({ kind: "home" });
+const effectiveGuestActivity = computed<ColabOneShareGuestActivity>(() => {
+  if (guestApiModalOpen.value) {
+    return { kind: "ai_config" };
+  }
+  if (comfyGuestActivity.value.kind && comfyGuestActivity.value.kind !== "home") {
+    return comfyGuestActivity.value;
+  }
+  if (hasGuestRunningTask.value && activeTask.value) {
+    return {
+      kind: "running",
+      workflowId: activeTask.value.model_id || "",
+      label: activeTask.value.workflow_name || "",
+    };
+  }
+  return { kind: "home" };
+});
+
+const presenceTracker = createColabOneSharePresenceTracker({
+  report: (payload, opts) => {
+    if (stopped || sessionExpired.value) return false;
+    return colabOneReportWorkflowSharePresence(payload, opts);
+  },
+});
+
+watch(
+  effectiveGuestActivity,
+  (next) => {
+    presenceTracker.setActivity(next);
+  },
+  { immediate: true, deep: true },
+);
+
 async function bootstrapShareSession(options?: { fromRecheck?: boolean }) {
   if (stopped) return;
   checkingSession.value = true;
@@ -1170,6 +1216,7 @@ async function bootstrapShareSession(options?: { fromRecheck?: boolean }) {
     sessionExpired.value = false;
     pollFailures.value = 0;
     snapshotPoller.start();
+    presenceTracker.start();
   } catch (err) {
     if (stopped) return;
     if (colabOneWorkflowShareSessionExpired.value) {
@@ -1274,6 +1321,7 @@ onMounted(() => {
 onUnmounted(() => {
   stopped = true;
   snapshotPoller.stop();
+  presenceTracker.stop(true);
   if (clockTimer !== null) {
     clearInterval(clockTimer);
     clockTimer = null;
@@ -1328,7 +1376,18 @@ onUnmounted(() => {
                   :class="`is-${headerStatus.kind}`"
                   data-testid="workflow-share-status-pill"
                 >
-                  <span class="co-share-status-dot" aria-hidden="true" />
+                  <span
+                    v-if="
+                      !connectionLost &&
+                      !sharePaused &&
+                      shareGpuStarting &&
+                      !gpuReady
+                    "
+                    class="co-share-status-spinner"
+                    data-testid="workflow-share-header-gpu-spinner"
+                    aria-hidden="true"
+                  />
+                  <span v-else class="co-share-status-dot" aria-hidden="true" />
                   <span>{{ headerStatus.label }}</span>
                 </span>
               </div>
@@ -1575,9 +1634,13 @@ onUnmounted(() => {
                       v-else-if="shareGpuStarting"
                       color="processing"
                       :bordered="false"
-                      class="co-share-gpu-tag"
+                      class="co-share-gpu-tag is-starting"
                     >
-                      {{ t("workflowShare.guestStatusStarting") }}
+                      <span
+                        class="co-share-status-spinner is-tag"
+                        aria-hidden="true"
+                      />
+                      <span>{{ t("workflowShare.guestStatusStarting") }}</span>
                     </ATag>
                     <ATag
                       v-else
@@ -1668,23 +1731,32 @@ onUnmounted(() => {
             <div
               v-if="shareGpuStarting && !gpuReady"
               class="co-share-gpu-op"
+              role="status"
               data-testid="workflow-share-gpu-starting"
             >
-              <div class="co-share-gpu-op-copy">
-                <strong>{{
-                  shareRuntimeOp?.title
-                    ? tb(shareRuntimeOp.title)
-                    : t("workflowShare.guestStatusStarting")
-                }}</strong>
-                <span v-if="shareRuntimeOp?.detail">{{
-                  tb(shareRuntimeOp.detail)
-                }}</span>
+              <div class="co-share-gpu-op-main">
+                <ASpin
+                  size="small"
+                  class="co-share-gpu-op-spinner"
+                  data-testid="workflow-share-gpu-starting-spinner"
+                />
+                <div class="co-share-gpu-op-copy">
+                  <strong>{{
+                    shareRuntimeOp?.title
+                      ? tb(shareRuntimeOp.title)
+                      : t("workflowShare.guestStatusStarting")
+                  }}</strong>
+                  <span v-if="shareRuntimeOp?.detail">{{
+                    tb(shareRuntimeOp.detail)
+                  }}</span>
+                </div>
               </div>
               <AButton
                 v-if="shareRuntimeOp?.cancellable"
                 size="small"
                 danger
                 :loading="gpuActionBusy"
+                class="co-share-gpu-op-cancel"
                 data-testid="workflow-share-gpu-cancel-btn"
                 @click="handleGuestCancelStartGpu"
               >
@@ -1863,6 +1935,7 @@ onUnmounted(() => {
               !initialLoading &&
               !sharePaused &&
               !gpuReady &&
+              !shareGpuStarting &&
               shareAllowGpuUse &&
               !shareAllowGpuStart
             "
@@ -1949,6 +2022,7 @@ onUnmounted(() => {
             @error="handleError"
             @clear-error="handleClearError"
             @drawer-state="onComfyDrawerState"
+            @guest-activity="comfyGuestActivity = $event"
           />
         </template>
       </main>
@@ -2245,6 +2319,28 @@ onUnmounted(() => {
   border-radius: 9999px;
   background: currentColor;
   flex-shrink: 0;
+}
+
+.co-share-status-spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 9999px;
+  border: 1.8px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-top-color: currentColor;
+  flex-shrink: 0;
+  animation: co-share-spin 0.85s linear infinite;
+}
+
+.co-share-status-spinner.is-tag {
+  width: 10px;
+  height: 10px;
+  border-width: 1.6px;
+}
+
+@keyframes co-share-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .co-share-status-pill.is-ready {
@@ -2881,6 +2977,12 @@ onUnmounted(() => {
   font-size: 12px;
 }
 
+.co-share-gpu-tag.is-starting {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
 .co-share-cu-box {
   display: flex;
   flex-direction: column;
@@ -2929,11 +3031,28 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 8px 12px;
+  gap: 10px 12px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
   border-radius: 10px;
   background: color-mix(in srgb, var(--co-accent) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--co-accent) 22%, transparent);
   font-size: 12.5px;
+}
+
+.co-share-gpu-op-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.co-share-gpu-op-spinner {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
 }
 
 .co-share-gpu-op-copy {
@@ -2943,9 +3062,19 @@ onUnmounted(() => {
   min-width: 0;
 }
 
+.co-share-gpu-op-copy strong,
+.co-share-gpu-op-copy span {
+  overflow-wrap: anywhere;
+}
+
 .co-share-gpu-op-copy span {
   color: var(--co-text-secondary);
   font-size: 12px;
+}
+
+.co-share-gpu-op-cancel {
+  flex-shrink: 0;
+  margin-left: auto;
 }
 
 .co-share-gpu-note {

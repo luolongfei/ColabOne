@@ -3756,4 +3756,30 @@ export const koKRMessages: ColabOneMessages = {
   "workflowShare.configUsingHostKey": "관리자 공유 키 사용 중(비공개)",
   "workflowShare.configHostKeyBlockedByGlobal": "관리자 전역 설정으로 차단됨",
   "workflowShare.configGuestOwned": "게스트 개인 키",
+
+  // Real-Time Share Visitor Presence & Activity
+  "workflowShare.topOnlineAndBgBadge": "{online} 보는 중 · {bg} 백그라운드",
+  "workflowShare.topBackgroundBadge": "{count} 백그라운드",
+  "workflowShare.topOnlineAndBgTooltip":
+    "현재 방문자 {online}명이 공유 페이지를 보는 중이며 {bg}명은 백그라운드 상태입니다",
+  "workflowShare.topBackgroundTooltip":
+    "현재 방문자 {count}명이 공유 페이지를 백그라운드 탭에 열어 두고 있습니다",
+  "workflowShare.metaOnlineViewing": "{count}명 보는 중",
+  "workflowShare.metaOnlineAndBg": "{online}명 보는 중 · {bg}명 백그라운드",
+  "workflowShare.metaBackgroundOnly": "{count}명 백그라운드",
+  "workflowShare.backgroundSummaryPill": "{count}명 백그라운드",
+  "workflowShare.visitorStateActive": "보는 중",
+  "workflowShare.visitorStateIdle": "비활성 / 포커스 벗어남",
+  "workflowShare.visitorStateBackground": "백그라운드",
+  "workflowShare.visitorTabsBadge": "탭 {count}개",
+  "workflowShare.visitorActivityHome": "워크플로 홈 탐색 중",
+  "workflowShare.visitorActivityWorkflow": "\"{name}\" 파라미터 설정 중",
+  "workflowShare.visitorActivityWorkflowGeneric": "워크플로 파라미터 설정 중",
+  "workflowShare.visitorActivityOutputs": "출력 결과 확인 중",
+  "workflowShare.visitorActivityAiConfig": "외부 AI 공급자 설정 중",
+  "workflowShare.visitorActivityModelStudio": "AI 모델 라이브러리 관리 중",
+  "workflowShare.visitorActivityPoseStudio": "3D 포즈 편집 중",
+  "workflowShare.visitorActivityRunning": "\"{name}\" 실행 중",
+  "workflowShare.visitorActivityRunningGeneric": "워크플로 작업 실행 중",
+  "workflowShare.visitorStateSince": "{time} 유지",
 };

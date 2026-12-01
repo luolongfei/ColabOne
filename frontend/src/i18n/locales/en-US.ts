@@ -3773,4 +3773,30 @@ export const enUSMessages: ColabOneMessages = {
   "workflowShare.configUsingHostKey": "Using Admin Shared Key (Hidden)",
   "workflowShare.configHostKeyBlockedByGlobal": "Blocked by Admin Global Switch",
   "workflowShare.configGuestOwned": "Guest Key",
+
+  // Real-Time Share Visitor Presence & Activity
+  "workflowShare.topOnlineAndBgBadge": "{online} viewing · {bg} bg",
+  "workflowShare.topBackgroundBadge": "{count} bg",
+  "workflowShare.topOnlineAndBgTooltip":
+    "{online} visitor(s) actively viewing shared pages, plus {bg} in background tabs",
+  "workflowShare.topBackgroundTooltip":
+    "{count} visitor(s) currently have the shared page open in background tabs",
+  "workflowShare.metaOnlineViewing": "{count} viewing",
+  "workflowShare.metaOnlineAndBg": "{online} viewing · {bg} bg",
+  "workflowShare.metaBackgroundOnly": "{count} in background",
+  "workflowShare.backgroundSummaryPill": "{count} in background",
+  "workflowShare.visitorStateActive": "Viewing",
+  "workflowShare.visitorStateIdle": "Idle / Unfocused",
+  "workflowShare.visitorStateBackground": "Background",
+  "workflowShare.visitorTabsBadge": "{count} tabs",
+  "workflowShare.visitorActivityHome": "Browsing workflow hub",
+  "workflowShare.visitorActivityWorkflow": "Configuring \"{name}\"",
+  "workflowShare.visitorActivityWorkflowGeneric": "Configuring workflow",
+  "workflowShare.visitorActivityOutputs": "Viewing outputs",
+  "workflowShare.visitorActivityAiConfig": "Configuring external AI",
+  "workflowShare.visitorActivityModelStudio": "Managing AI models",
+  "workflowShare.visitorActivityPoseStudio": "Editing 3D pose",
+  "workflowShare.visitorActivityRunning": "Running \"{name}\"",
+  "workflowShare.visitorActivityRunningGeneric": "Running workflow",
+  "workflowShare.visitorStateSince": "for {time}",
 };

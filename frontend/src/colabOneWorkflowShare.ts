@@ -87,6 +87,32 @@ export interface ColabOneWorkflowShareBlockedIP {
   country?: string;
 }
 
+export type ColabOneWorkflowSharePresenceState =
+  | "active"
+  | "idle"
+  | "background"
+  | "offline";
+
+export type ColabOneWorkflowShareActivityKind =
+  | ""
+  | "home"
+  | "workflow"
+  | "outputs"
+  | "ai_config"
+  | "model_studio"
+  | "pose_studio"
+  | "running";
+
+export interface ColabOneWorkflowSharePresenceReport {
+  tab_id: string;
+  state: ColabOneWorkflowSharePresenceState;
+  visible: boolean;
+  focused: boolean;
+  activity_kind?: ColabOneWorkflowShareActivityKind;
+  workflow_id?: string;
+  activity?: string;
+}
+
 export interface ColabOneWorkflowShareSessionView {
   session_id: string;
   client_ip: string;
@@ -95,6 +121,14 @@ export interface ColabOneWorkflowShareSessionView {
   device?: string;
   user_agent?: string;
   online: boolean;
+  presence_state?: ColabOneWorkflowSharePresenceState;
+  page_visible?: boolean;
+  page_focused?: boolean;
+  current_activity?: string;
+  current_activity_kind?: ColabOneWorkflowShareActivityKind;
+  current_workflow_id?: string;
+  presence_since?: number;
+  tab_count?: number;
   created_at: number;
   last_seen: number;
   last_action?: string;
@@ -136,6 +170,7 @@ export interface ColabOneWorkflowShareSummary {
   active_sessions: number;
   online_sessions: number;
   online_unique_ips: number;
+  background_sessions: number;
   blocked_ip_count: number;
   output_count: number;
   url?: string;
@@ -167,6 +202,8 @@ export interface ColabOneWorkflowShareListState {
   total_active_sessions: number;
   total_online_sessions: number;
   total_online_unique_ips: number;
+  total_background_sessions: number;
+  presence_version?: number;
 }
 
 export interface ColabOneWorkflowShareActiveTask {
@@ -338,6 +375,7 @@ export function createColabOneDefaultWorkflowShareListState(): ColabOneWorkflowS
     total_active_sessions: 0,
     total_online_sessions: 0,
     total_online_unique_ips: 0,
+    total_background_sessions: 0,
   };
 }
 
@@ -414,6 +452,7 @@ export function normalizeColabOneWorkflowShareSummary(
     active_sessions: normalizeNonNegativeInt(rec.active_sessions),
     online_sessions: normalizeNonNegativeInt(rec.online_sessions),
     online_unique_ips: normalizeNonNegativeInt(rec.online_unique_ips),
+    background_sessions: normalizeNonNegativeInt(rec.background_sessions),
     blocked_ip_count: normalizeNonNegativeInt(rec.blocked_ip_count),
     output_count: normalizeNonNegativeInt(rec.output_count),
     uses_public_host: Boolean(rec.uses_public_host),
@@ -512,6 +551,10 @@ export function normalizeColabOneWorkflowShareListState(
     (sum, s) => sum + s.online_sessions,
     0,
   );
+  const computedTotalBackground = shares.reduce(
+    (sum, s) => sum + s.background_sessions,
+    0,
+  );
 
   const activeCount = hasSharesArray
     ? computedActiveCount
@@ -533,6 +576,10 @@ export function normalizeColabOneWorkflowShareListState(
     ? computedTotalOnline
     : normalizeNonNegativeInt(rec.total_online_sessions);
 
+  const totalBackgroundSessions = hasSharesArray
+    ? computedTotalBackground
+    : normalizeNonNegativeInt(rec.total_background_sessions);
+
   const totalOnlineUniqueIPs =
     typeof rec.total_online_unique_ips === "number" &&
     Number.isFinite(rec.total_online_unique_ips) &&
@@ -540,12 +587,16 @@ export function normalizeColabOneWorkflowShareListState(
       ? Math.floor(rec.total_online_unique_ips)
       : totalOnlineSessions;
 
+  const presenceVersion = normalizeNonNegativeInt(rec.presence_version);
+
   return {
     shares,
     active_count: activeCount,
     total_active_sessions: totalActiveSessions,
     total_online_sessions: totalOnlineSessions,
     total_online_unique_ips: totalOnlineUniqueIPs,
+    total_background_sessions: totalBackgroundSessions,
+    ...(presenceVersion > 0 ? { presence_version: presenceVersion } : {}),
   };
 }
 
@@ -782,6 +833,49 @@ export function normalizeColabOneWorkflowShareDetail(
             ? { user_agent: it.user_agent.trim() }
             : {}),
           online: Boolean(it.online),
+          presence_state: (
+            it.presence_state === "active" ||
+            it.presence_state === "idle" ||
+            it.presence_state === "background" ||
+            it.presence_state === "offline"
+              ? it.presence_state
+              : Boolean(it.online)
+                ? "active"
+                : "offline"
+          ) as ColabOneWorkflowSharePresenceState,
+          ...(typeof it.page_visible === "boolean"
+            ? { page_visible: it.page_visible }
+            : {}),
+          ...(typeof it.page_focused === "boolean"
+            ? { page_focused: it.page_focused }
+            : {}),
+          ...(typeof it.current_activity === "string" &&
+          it.current_activity.trim()
+            ? { current_activity: it.current_activity.trim() }
+            : {}),
+          ...(typeof it.current_activity_kind === "string" &&
+          (it.current_activity_kind === "home" ||
+            it.current_activity_kind === "workflow" ||
+            it.current_activity_kind === "outputs" ||
+            it.current_activity_kind === "ai_config" ||
+            it.current_activity_kind === "model_studio" ||
+            it.current_activity_kind === "pose_studio" ||
+            it.current_activity_kind === "running")
+            ? {
+                current_activity_kind:
+                  it.current_activity_kind as ColabOneWorkflowShareActivityKind,
+              }
+            : {}),
+          ...(typeof it.current_workflow_id === "string" &&
+          it.current_workflow_id.trim()
+            ? { current_workflow_id: it.current_workflow_id.trim() }
+            : {}),
+          ...(normalizeNonNegativeNumber(it.presence_since) > 0
+            ? { presence_since: normalizeNonNegativeNumber(it.presence_since) }
+            : {}),
+          ...(normalizeNonNegativeInt(it.tab_count) > 0
+            ? { tab_count: normalizeNonNegativeInt(it.tab_count) }
+            : {}),
           created_at: normalizeNonNegativeNumber(it.created_at),
           last_seen: normalizeNonNegativeNumber(it.last_seen),
           ...(typeof it.last_action === "string" && it.last_action.trim()
@@ -1051,6 +1145,33 @@ export async function fetchColabOneWorkflowShareCapabilities(): Promise<ColabOne
     colabOneWorkflowShareSessionExpired.value = false;
   }
   return caps;
+}
+
+export async function colabOneReportWorkflowSharePresence(
+  payload: ColabOneWorkflowSharePresenceReport,
+  options?: { keepalive?: boolean },
+): Promise<boolean> {
+  if (typeof fetch !== "function") return false;
+  try {
+    const res = await fetch("/api/share/presence", {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      keepalive: Boolean(options?.keepalive),
+      headers: {
+        "Content-Type": "application/json",
+        [COLABONE_SHARE_CLIENT_HEADER]: COLABONE_SHARE_CLIENT_VALUE,
+      },
+      body: JSON.stringify(payload),
+    });
+    if (res.status === 401 && !options?.keepalive) {
+      notifyColabOneShareAuthRequired();
+      return false;
+    }
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 export async function colabOneWorkflowShareSnapshotRaw(): Promise<string> {

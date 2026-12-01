@@ -87,6 +87,7 @@ import {
   colabOneShareAlbumCanExportToDrive,
   colabOneShareOutputCanExportToDrive,
 } from "./colabOneShareOutputDrive";
+import type { ColabOneShareGuestActivity } from "./colabOneSharePresence";
 import {
   PhAppWindow,
   PhArrowSquareOut,
@@ -320,6 +321,7 @@ const props = defineProps<{
   canShareWorkflows?: boolean;
   activeShareCount?: number;
   onlineShareCount?: number;
+  backgroundShareCount?: number;
   webConsoleState?: ColabOneWebConsoleState;
   outputSharesState?: ColabOneOutputShareListState;
   canEnableWebConsole?: boolean;
@@ -350,6 +352,7 @@ const emit = defineEmits<{
   clearError: [];
   error: [string];
   "drawer-state": [{ open: boolean; width: number; rootSelector: string }];
+  "guest-activity": [ColabOneShareGuestActivity];
 }>();
 
 const isShareMode = computed(() => Boolean(props.shareMode));
@@ -3114,6 +3117,36 @@ const aiProvidersOverride = ref<
 >(null);
 const modelStudioOpen = ref(false);
 const modelStudioInitialTab = ref<"create" | "library">("create");
+
+const guestLiveActivity = computed<ColabOneShareGuestActivity>(() => {
+  if (!isShareMode.value) return { kind: "home" };
+  if (aiProviderModalOpen.value) {
+    return { kind: "ai_config" };
+  }
+  if (modelStudioOpen.value) {
+    return { kind: "model_studio" };
+  }
+  if (outputsDrawerOpen.value) {
+    return { kind: "outputs" };
+  }
+  if (paramDrawerOpen.value && selectedWorkflow.value) {
+    return {
+      kind: "workflow",
+      workflowId: selectedWorkflow.value.id,
+      label: selectedWorkflow.value.name,
+    };
+  }
+  return { kind: "home" };
+});
+
+watch(
+  guestLiveActivity,
+  (next) => {
+    if (!isShareMode.value) return;
+    emit("guest-activity", next);
+  },
+  { immediate: true, deep: true },
+);
 
 const effectiveAIProviders = computed(
   () => aiProvidersOverride.value || props.state.ai_providers || null,
@@ -14000,15 +14033,42 @@ defineExpose({
                     class="co-comfy-share-online-badge co-comfy-mono"
                     data-testid="comfy-share-workflows-online-badge"
                     :title="
-                      t('workflowShare.topOnlineBadgeTooltip', {
-                        count: props.onlineShareCount ?? 0,
-                      })
+                      (props.backgroundShareCount || 0) > 0
+                        ? t('workflowShare.topOnlineAndBgTooltip', {
+                            online: props.onlineShareCount ?? 0,
+                            bg: props.backgroundShareCount ?? 0,
+                          })
+                        : t('workflowShare.topOnlineBadgeTooltip', {
+                            count: props.onlineShareCount ?? 0,
+                          })
                     "
                   >
                     <span class="co-comfy-online-dot" aria-hidden="true" />
                     <span>{{
-                      t("workflowShare.topOnlineBadge", {
-                        count: props.onlineShareCount ?? 0,
+                      (props.backgroundShareCount || 0) > 0
+                        ? t("workflowShare.topOnlineAndBgBadge", {
+                            online: props.onlineShareCount ?? 0,
+                            bg: props.backgroundShareCount ?? 0,
+                          })
+                        : t("workflowShare.topOnlineBadge", {
+                            count: props.onlineShareCount ?? 0,
+                          })
+                    }}</span>
+                  </span>
+                  <span
+                    v-else-if="(props.backgroundShareCount || 0) > 0"
+                    class="co-comfy-share-bg-badge co-comfy-mono"
+                    data-testid="comfy-share-workflows-bg-badge"
+                    :title="
+                      t('workflowShare.topBackgroundTooltip', {
+                        count: props.backgroundShareCount ?? 0,
+                      })
+                    "
+                  >
+                    <span class="co-comfy-bg-dot" aria-hidden="true" />
+                    <span>{{
+                      t("workflowShare.topBackgroundBadge", {
+                        count: props.backgroundShareCount ?? 0,
                       })
                     }}</span>
                   </span>
@@ -22279,6 +22339,36 @@ defineExpose({
   border-radius: 50%;
   background: #22c55e;
   box-shadow: 0 0 0 2px color-mix(in srgb, #22c55e 30%, transparent);
+}
+
+:root[data-theme="dark"] .co-comfy-share-online-badge {
+  color: #4ade80;
+}
+
+.co-comfy-share-bg-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  color: #d97706;
+  background: color-mix(in srgb, #f59e0b 14%, transparent);
+  border: 1px solid color-mix(in srgb, #f59e0b 36%, transparent);
+}
+
+:root[data-theme="dark"] .co-comfy-share-bg-badge {
+  color: #fbbf24;
+}
+
+.co-comfy-bg-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #f59e0b;
 }
 
 /* Workflow Config Presets & Export/Import Toolbar */

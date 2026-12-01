@@ -111,6 +111,7 @@ import {
   type ColabOneWorkflowShareCreateRequest,
   type ColabOneWorkflowShareDetail,
   type ColabOneWorkflowShareListState,
+  type ColabOneWorkflowSharePresenceState,
   type ColabOneWorkflowShareSessionView,
   type ColabOneWorkflowShareStatus,
   type ColabOneWorkflowShareSummary,
@@ -150,7 +151,7 @@ type ShareLogFilter =
   | "gpu";
 
 const CU_LIMIT_PRESETS = [50, 100, 200, 500, 0] as const;
-const DETAIL_POLL_INTERVAL_MS = 3000;
+const DETAIL_POLL_INTERVAL_MS = 1500;
 const INITIAL_COVER_PREFETCH_LIMIT = 24;
 
 const props = withDefaults(
@@ -313,6 +314,9 @@ const adminOutputShareGroupIds = ref<string[]>([]);
 
 let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 let detailPollTimer: ReturnType<typeof setInterval> | null = null;
+let presenceClockTimer: ReturnType<typeof setInterval> | null = null;
+let presenceRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+const presenceClockSec = ref<number>(Math.floor(Date.now() / 1000));
 const detailRequests = new ColabOneWorkflowShareDetailScope();
 const modalRequests = new ColabOneWorkflowShareDetailScope();
 let previewAbortController: AbortController | null = null;
@@ -620,6 +624,12 @@ const detailSessions = computed<ColabOneWorkflowShareSessionView[]>(() =>
 
 const detailOnlineSessionsCount = computed<number>(() =>
   detailSessions.value.filter((s) => s.online).length,
+);
+
+const detailBackgroundSessionsCount = computed<number>(() =>
+  detailSessions.value.filter(
+    (s) => !s.online && resolveSessionPresenceState(s) === "background",
+  ).length,
 );
 
 const detailOnlineUniqueIPCount = computed<number>(() => {
@@ -1060,23 +1070,71 @@ function stopDetailPolling() {
     clearInterval(detailPollTimer);
     detailPollTimer = null;
   }
+  if (presenceClockTimer !== null) {
+    clearInterval(presenceClockTimer);
+    presenceClockTimer = null;
+  }
+  if (presenceRefreshTimer !== null) {
+    clearTimeout(presenceRefreshTimer);
+    presenceRefreshTimer = null;
+  }
 }
 
 function startDetailPolling() {
   stopDetailPolling();
   if (!props.open || !selectedShareId.value) return;
+  presenceClockSec.value = Math.floor(Date.now() / 1000);
+  presenceClockTimer = setInterval(() => {
+    if (typeof document !== "undefined" && document.hidden) return;
+    presenceClockSec.value = Math.floor(Date.now() / 1000);
+  }, 1000);
   detailPollTimer = setInterval(() => {
     if (
       !props.open ||
       !selectedShareId.value ||
       detailRequests.hasPending("detail") ||
-      isMutating.value
+      isMutating.value ||
+      (typeof document !== "undefined" && document.hidden)
     ) {
       return;
     }
     void fetchShareDetail(selectedShareId.value, { silent: true });
   }, DETAIL_POLL_INTERVAL_MS);
 }
+
+watch(
+  () => [
+    props.sharesState?.presence_version,
+    props.sharesState?.total_online_sessions,
+    props.sharesState?.total_background_sessions,
+  ],
+  () => {
+    if (
+      !props.open ||
+      !inDetailView.value ||
+      !selectedShareId.value ||
+      isMutating.value
+    ) {
+      return;
+    }
+    if (presenceRefreshTimer !== null) {
+      clearTimeout(presenceRefreshTimer);
+    }
+    presenceRefreshTimer = setTimeout(() => {
+      presenceRefreshTimer = null;
+      if (
+        !props.open ||
+        !inDetailView.value ||
+        !selectedShareId.value ||
+        detailRequests.hasPending("detail") ||
+        isMutating.value
+      ) {
+        return;
+      }
+      void fetchShareDetail(selectedShareId.value, { silent: true });
+    }, 220);
+  },
+);
 
 function closeWorkGallery() {
   galleryOpen.value = false;
@@ -2217,7 +2275,8 @@ function normalizeCountryCode(country?: string): string {
 
 function formatRelativeSecondsAgo(epochSec?: number): string {
   if (!epochSec || !Number.isFinite(epochSec) || epochSec <= 0) return "";
-  const delta = Math.max(0, Math.floor(Date.now() / 1000 - epochSec));
+  const nowSec = Math.max(presenceClockSec.value, Math.floor(Date.now() / 1000));
+  const delta = Math.max(0, Math.floor(nowSec - epochSec));
   if (delta <= 8) return t("workflowShare.timeJustNow");
   if (delta < 60) return t("workflowShare.timeSecondsAgo", { count: delta });
   const mins = Math.floor(delta / 60);
@@ -2226,6 +2285,109 @@ function formatRelativeSecondsAgo(epochSec?: number): string {
   if (hrs < 24) return t("workflowShare.timeHoursAgo", { count: hrs });
   const days = Math.floor(hrs / 24);
   return t("workflowShare.timeDaysAgo", { count: days });
+}
+
+function resolveSessionPresenceState(
+  sess: ColabOneWorkflowShareSessionView,
+): ColabOneWorkflowSharePresenceState {
+  if (
+    sess.presence_state === "active" ||
+    sess.presence_state === "idle" ||
+    sess.presence_state === "background" ||
+    sess.presence_state === "offline"
+  ) {
+    return sess.presence_state;
+  }
+  return sess.online ? "active" : "offline";
+}
+
+function sessionPresenceLabel(sess: ColabOneWorkflowShareSessionView): string {
+  switch (resolveSessionPresenceState(sess)) {
+    case "active":
+      return t("workflowShare.visitorStateActive");
+    case "idle":
+      return t("workflowShare.visitorStateIdle");
+    case "background":
+      return t("workflowShare.visitorStateBackground");
+    default:
+      return t("workflowShare.visitorOfflineTag");
+  }
+}
+
+function formatSessionActivityLabel(
+  sess: ColabOneWorkflowShareSessionView,
+): string {
+  const state = resolveSessionPresenceState(sess);
+  if (state === "offline") return "";
+  const kind = sess.current_activity_kind || "";
+  const rawWfId = (sess.current_workflow_id || "").trim();
+  const resolvedWfName = rawWfId
+    ? resolveShareWorkflowNames([rawWfId])[0] || ""
+    : "";
+  const fallbackActivity = sess.current_activity ? tb(sess.current_activity) : "";
+  const wfLabel =
+    resolvedWfName && resolvedWfName !== rawWfId
+      ? resolvedWfName
+      : fallbackActivity || resolvedWfName;
+  switch (kind) {
+    case "home":
+      return t("workflowShare.visitorActivityHome");
+    case "workflow":
+      return wfLabel
+        ? t("workflowShare.visitorActivityWorkflow", { name: wfLabel })
+        : t("workflowShare.visitorActivityWorkflowGeneric");
+    case "outputs":
+      return t("workflowShare.visitorActivityOutputs");
+    case "ai_config":
+      return t("workflowShare.visitorActivityAiConfig");
+    case "model_studio":
+      return t("workflowShare.visitorActivityModelStudio");
+    case "pose_studio":
+      return t("workflowShare.visitorActivityPoseStudio");
+    case "running":
+      return wfLabel
+        ? t("workflowShare.visitorActivityRunning", { name: wfLabel })
+        : t("workflowShare.visitorActivityRunningGeneric");
+    default:
+      return wfLabel;
+  }
+}
+
+function formatPresenceDuration(epochSec?: number): string {
+  if (!epochSec || !Number.isFinite(epochSec) || epochSec <= 0) return "";
+  const nowSec = Math.max(presenceClockSec.value, Math.floor(Date.now() / 1000));
+  const delta = Math.max(0, Math.floor(nowSec - epochSec));
+  if (delta < 10) return "";
+  if (delta < 60) {
+    return t("workflowShare.visitorStateSince", {
+      time: t("common.secondsShort", { value: delta }),
+    });
+  }
+  const mins = Math.floor(delta / 60);
+  if (mins < 60) {
+    return t("workflowShare.visitorStateSince", {
+      time: t("common.minutes", { value: mins }),
+    });
+  }
+  const hrs = Math.floor(mins / 60);
+  return t("workflowShare.visitorStateSince", {
+    time: t("common.hours", { value: hrs }),
+  });
+}
+
+function formatShareCardPresenceText(share: ColabOneWorkflowShareSummary): string {
+  const online = share.online_sessions || 0;
+  const bg = share.background_sessions || 0;
+  if (online > 0 && bg > 0) {
+    return t("workflowShare.metaOnlineAndBg", { online, bg });
+  }
+  if (online > 0) {
+    return t("workflowShare.metaOnlineViewing", { count: online });
+  }
+  if (bg > 0) {
+    return t("workflowShare.metaBackgroundOnly", { count: bg });
+  }
+  return t("workflowShare.metaOnlineNow", { count: 0 });
 }
 
 function formatAuditTimestamp(epochMs?: number): string {
@@ -2974,6 +3136,22 @@ watch(
                   </span>
                 </ATag>
                 <ATag
+                  v-if="detailBackgroundSessionsCount > 0"
+                  color="warning"
+                  :bordered="false"
+                  class="co-ws-status-tag co-ws-online-pill"
+                  data-testid="workflow-share-detail-bg-pill"
+                >
+                  <span class="co-ws-presence-dot is-background" />
+                  <span>
+                    {{
+                      t("workflowShare.backgroundSummaryPill", {
+                        count: detailBackgroundSessionsCount,
+                      })
+                    }}
+                  </span>
+                </ATag>
+                <ATag
                   v-if="detailSessions.length > 0"
                   :bordered="false"
                   class="co-ws-status-tag"
@@ -3016,22 +3194,52 @@ watch(
                 v-for="sess in detailSessions"
                 :key="sess.session_id"
                 class="co-ws-session-row"
-                :class="{ 'is-online': sess.online }"
+                :class="[
+                  `is-${resolveSessionPresenceState(sess)}`,
+                  { 'is-online': sess.online },
+                ]"
                 :data-testid="`workflow-share-session-${sess.session_id}`"
               >
                 <div class="co-ws-session-main">
                   <div class="co-ws-session-head">
                     <span
                       class="co-ws-presence-dot"
-                      :class="{ 'is-online': sess.online }"
+                      :class="[
+                        `is-${resolveSessionPresenceState(sess)}`,
+                        { 'is-online': sess.online },
+                      ]"
                     />
-                    <span class="co-ws-session-status">
-                      {{
-                        sess.online
-                          ? t("workflowShare.visitorOnlineTag")
-                          : t("workflowShare.visitorOfflineTag")
-                      }}
+                    <span
+                      class="co-ws-session-status"
+                      :class="`is-${resolveSessionPresenceState(sess)}`"
+                      :data-testid="`workflow-share-session-state-${sess.session_id}`"
+                    >
+                      {{ sessionPresenceLabel(sess) }}
                     </span>
+                    <ATag
+                      v-if="formatSessionActivityLabel(sess)"
+                      :color="
+                        resolveSessionPresenceState(sess) === 'active'
+                          ? 'blue'
+                          : 'default'
+                      "
+                      :bordered="false"
+                      class="co-ws-mini-tag co-ws-session-activity-tag"
+                      :data-testid="`workflow-share-session-activity-${sess.session_id}`"
+                    >
+                      {{ formatSessionActivityLabel(sess) }}
+                    </ATag>
+                    <ATag
+                      v-if="sess.tab_count && sess.tab_count > 1"
+                      :bordered="false"
+                      class="co-ws-mini-tag"
+                    >
+                      {{
+                        t("workflowShare.visitorTabsBadge", {
+                          count: sess.tab_count,
+                        })
+                      }}
+                    </ATag>
                     <button
                       type="button"
                       class="co-ws-ip-pill"
@@ -3101,6 +3309,15 @@ watch(
                           time: formatRelativeSecondsAgo(sess.last_seen),
                         })
                       }}
+                    </span>
+                    <span
+                      v-if="
+                        resolveSessionPresenceState(sess) !== 'offline' &&
+                        formatPresenceDuration(sess.presence_since)
+                      "
+                      class="co-ws-session-duration"
+                    >
+                      · {{ formatPresenceDuration(sess.presence_since) }}
                     </span>
                     <span v-if="sess.last_action" class="co-ws-session-action">
                       · {{ sess.last_action }}
@@ -5467,19 +5684,29 @@ watch(
                     <span>{{ formatShareExpiry(share) }}</span>
                   </span>
                   <span class="co-ws-meta-dot" aria-hidden="true">·</span>
-                  <span class="co-ws-meta-item">
+                  <span
+                    class="co-ws-meta-item"
+                    :data-testid="`workflow-share-card-presence-${share.id}`"
+                  >
                     <span
                       class="co-ws-presence-dot"
-                      :class="{ 'is-online': share.online_sessions > 0 }"
+                      :class="{
+                        'is-online': share.online_sessions > 0,
+                        'is-active': share.online_sessions > 0,
+                        'is-background':
+                          share.online_sessions === 0 &&
+                          share.background_sessions > 0,
+                      }"
                     />
                     <span
-                      :class="{ 'co-ws-online-text': share.online_sessions > 0 }"
+                      :class="{
+                        'co-ws-online-text': share.online_sessions > 0,
+                        'co-ws-bg-text':
+                          share.online_sessions === 0 &&
+                          share.background_sessions > 0,
+                      }"
                     >
-                      {{
-                        t("workflowShare.metaOnlineNow", {
-                          count: share.online_sessions,
-                        })
-                      }}
+                      {{ formatShareCardPresenceText(share) }}
                     </span>
                   </span>
                   <span class="co-ws-meta-dot" aria-hidden="true">·</span>
@@ -7401,9 +7628,20 @@ watch(
   flex-shrink: 0;
 }
 
-.co-ws-presence-dot.is-online {
+.co-ws-presence-dot.is-online,
+.co-ws-presence-dot.is-active {
   background: #22c55e;
   box-shadow: 0 0 0 3px color-mix(in srgb, #22c55e 26%, transparent);
+}
+
+.co-ws-presence-dot.is-idle {
+  background: #eab308;
+  box-shadow: 0 0 0 3px color-mix(in srgb, #eab308 24%, transparent);
+}
+
+.co-ws-presence-dot.is-background {
+  background: #f59e0b;
+  box-shadow: 0 0 0 2px color-mix(in srgb, #f59e0b 22%, transparent);
 }
 
 .co-ws-online-pill {
@@ -7415,6 +7653,15 @@ watch(
 .co-ws-online-text {
   color: #22c55e;
   font-weight: 600;
+}
+
+.co-ws-bg-text {
+  color: #d97706;
+  font-weight: 600;
+}
+
+:root[data-theme="dark"] .co-ws-bg-text {
+  color: #fbbf24;
 }
 
 .co-ws-blocked-meta {
@@ -7447,9 +7694,58 @@ watch(
   background: var(--co-surface-subtle, rgba(148, 163, 184, 0.06));
 }
 
-.co-ws-session-row.is-online {
+.co-ws-session-row.is-online,
+.co-ws-session-row.is-active {
   border-color: color-mix(in srgb, #22c55e 36%, var(--co-border));
   background: color-mix(in srgb, #22c55e 6%, var(--co-surface-subtle, transparent));
+}
+
+.co-ws-session-row.is-idle {
+  border-color: color-mix(in srgb, #eab308 38%, var(--co-border));
+  background: color-mix(in srgb, #eab308 6%, var(--co-surface-subtle, transparent));
+}
+
+.co-ws-session-row.is-background {
+  border-color: color-mix(in srgb, #f59e0b 32%, var(--co-border));
+  background: color-mix(in srgb, #f59e0b 5%, var(--co-surface-subtle, transparent));
+}
+
+.co-ws-session-status.is-active {
+  color: #16a34a;
+  font-weight: 600;
+}
+
+.co-ws-session-status.is-idle {
+  color: #ca8a04;
+  font-weight: 600;
+}
+
+.co-ws-session-status.is-background {
+  color: #d97706;
+  font-weight: 600;
+}
+
+:root[data-theme="dark"] .co-ws-session-status.is-active {
+  color: #4ade80;
+}
+
+:root[data-theme="dark"] .co-ws-session-status.is-idle {
+  color: #facc15;
+}
+
+:root[data-theme="dark"] .co-ws-session-status.is-background {
+  color: #fbbf24;
+}
+
+.co-ws-session-activity-tag {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-ws-session-duration {
+  color: var(--co-secondary-text);
 }
 
 .co-ws-session-main {

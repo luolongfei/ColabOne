@@ -3759,4 +3759,30 @@ export const jaJPMessages: ColabOneMessages = {
   "workflowShare.configUsingHostKey": "管理者共有キーを使用中（非表示）",
   "workflowShare.configHostKeyBlockedByGlobal": "管理者グローバル設定で拒否中",
   "workflowShare.configGuestOwned": "ゲスト独自設定",
+
+  // Real-Time Share Visitor Presence & Activity
+  "workflowShare.topOnlineAndBgBadge": "{online} 閲覧中 · {bg} バックグラウンド",
+  "workflowShare.topBackgroundBadge": "{count} バックグラウンド",
+  "workflowShare.topOnlineAndBgTooltip":
+    "現在 {online} 名が共有ページを閲覧中、{bg} 名がバックグラウンド待機中です",
+  "workflowShare.topBackgroundTooltip":
+    "現在 {count} 名が共有ページをバックグラウンドタブで開いています",
+  "workflowShare.metaOnlineViewing": "{count} 名閲覧中",
+  "workflowShare.metaOnlineAndBg": "{online} 名閲覧中 · {bg} 名バックグラウンド",
+  "workflowShare.metaBackgroundOnly": "{count} 名バックグラウンド",
+  "workflowShare.backgroundSummaryPill": "{count} 名バックグラウンド",
+  "workflowShare.visitorStateActive": "閲覧中",
+  "workflowShare.visitorStateIdle": "非アクティブ",
+  "workflowShare.visitorStateBackground": "バックグラウンド",
+  "workflowShare.visitorTabsBadge": "{count} タブ",
+  "workflowShare.visitorActivityHome": "ワークフロー一覧を閲覧中",
+  "workflowShare.visitorActivityWorkflow": "「{name}」を設定中",
+  "workflowShare.visitorActivityWorkflowGeneric": "ワークフローを設定中",
+  "workflowShare.visitorActivityOutputs": "出力作品を閲覧中",
+  "workflowShare.visitorActivityAiConfig": "外部 AI 設定中",
+  "workflowShare.visitorActivityModelStudio": "AI モデルライブラリを管理中",
+  "workflowShare.visitorActivityPoseStudio": "3D ポーズを調整中",
+  "workflowShare.visitorActivityRunning": "「{name}」を実行中",
+  "workflowShare.visitorActivityRunningGeneric": "ワークフローを実行中",
+  "workflowShare.visitorStateSince": "{time} 継続",
 };

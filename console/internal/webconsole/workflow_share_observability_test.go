@@ -730,3 +730,279 @@ func TestGuestWorkflowPresetsAllowedWorkflowFilteringAndLastActionHydration(t *t
 		t.Fatalf("expected refined output %s to inherit share ownership %s, got owned=%v owner=%+v", refinedOutID, wfShare.ID, refinedOwned, refinedOwner)
 	}
 }
+
+func TestWorkflowShareRealTimePresenceStatesMultiTabActivityAndLeave(t *testing.T) {
+	dir := t.TempDir()
+	vault := newMemoryVault()
+	clock := newFakeClock(time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC))
+
+	var mu sync.Mutex
+	var events []ColabOneWorkflowShareListState
+
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir: dir,
+		Vault:     vault,
+		Now:       clock.Now,
+		OnWorkflowSharesChange: func(st ColabOneWorkflowShareListState) {
+			mu.Lock()
+			events = append(events, st)
+			mu.Unlock()
+		},
+		CallBridge: func(_ context.Context, action string, _ map[string]any) (string, error) {
+			switch action {
+			case "snapshot":
+				return `{"runtime":{"state":"ready","gpu":{"name":"T4"}},"workflows":[{"id":"fashion-tryon-h3","name":"AI Try-On"}]}`, nil
+			case "share.guest_config.summary":
+				return `{"ok":true,"ai_providers":{},"model_count":0}`, nil
+			default:
+				return `{"ok":true}`, nil
+			}
+		},
+	})
+	defer wc.Close()
+
+	if _, err := wc.Update(ColabOneWebConsoleUpdateRequest{
+		Enabled:  boolPtr(true),
+		BindMode: strPtr("loopback"),
+	}); err != nil {
+		t.Fatalf("enable webconsole: %v", err)
+	}
+	host := strings.TrimPrefix(wc.State().LocalURL, "http://")
+
+	share, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
+		Label:       "Live Presence Share",
+		WorkflowIDs: []string{"fashion-tryon-h3"},
+		TTLMode:     "24h",
+	})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+	guestCookie := activateShareCookie(t, wc.Handler(), host, extractShareKeyFromURL(t, share.LocalURL))
+
+	postPresence := func(body string, includeClientHeader bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://"+host+"/api/share/presence", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if includeClientHeader {
+			req.Header.Set(ClientHeaderName, WorkflowShareClientHeaderValue)
+		}
+		if guestCookie != nil {
+			req.AddCookie(guestCookie)
+		}
+		rec := httptest.NewRecorder()
+		wc.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Security: missing X-ColabOne-Client header rejected with 403; oversized body rejected with 413.
+	if rec := postPresence(`{"tab_id":"tab_a","state":"active"}`, false); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected missing client header to return 403, got %d", rec.Code)
+	}
+	if rec := postPresence(`{"tab_id":"tab_a","state":"active","activity":"`+strings.Repeat("a", 3000)+`"}`, true); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected oversized presence body to return 413, got %d", rec.Code)
+	}
+
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+
+	// 1. Tab A reports active viewing on workflow drawer -> online=1, bg=0, immediate event push!
+	if rec := postPresence(`{"tab_id":"tab_a","state":"active","visible":true,"focused":true,"activity_kind":"workflow","workflow_id":"fashion-tryon-h3","activity":"AI Try-On"}`, true); rec.Code != http.StatusOK {
+		t.Fatalf("presence active expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	st := wc.WorkflowSharesState()
+	if st.TotalOnlineSessions != 1 || st.TotalBackgroundSessions != 0 || st.PresenceVersion == 0 {
+		t.Fatalf("expected 1 online / 0 background with presence_version>0, got %+v", st)
+	}
+	det, err := wc.GetWorkflowShareDetail(context.Background(), share.ID)
+	if err != nil || len(det.Sessions) != 1 {
+		t.Fatalf("detail active failed: err=%v sessions=%+v", err, det.Sessions)
+	}
+	s0 := det.Sessions[0]
+	if !s0.Online || s0.PresenceState != "active" || !s0.PageVisible || !s0.PageFocused || s0.CurrentActivityKind != "workflow" || s0.CurrentWorkflowID != "fashion-tryon-h3" || s0.TabCount != 1 {
+		t.Fatalf("unexpected active session view: %+v", s0)
+	}
+
+	// 2. Tab A blurs (idle/unfocused) -> still counts as visible online=1, PresenceState=idle.
+	if rec := postPresence(`{"tab_id":"tab_a","state":"idle","visible":true,"focused":false,"activity_kind":"workflow","workflow_id":"fashion-tryon-h3"}`, true); rec.Code != http.StatusOK {
+		t.Fatalf("presence idle expected 200, got %d", rec.Code)
+	}
+	det, _ = wc.GetWorkflowShareDetail(context.Background(), share.ID)
+	if !det.Sessions[0].Online || det.Sessions[0].PresenceState != "idle" || det.Sessions[0].PageFocused {
+		t.Fatalf("expected idle unfocused session, got %+v", det.Sessions[0])
+	}
+
+	// 3. Tab A switches to background (hidden tab) -> IMMEDIATELY moves to online=0, background=1!
+	if rec := postPresence(`{"tab_id":"tab_a","state":"background","visible":false,"focused":false,"activity_kind":"workflow","workflow_id":"fashion-tryon-h3"}`, true); rec.Code != http.StatusOK {
+		t.Fatalf("presence background expected 200, got %d", rec.Code)
+	}
+	st = wc.WorkflowSharesState()
+	if st.TotalOnlineSessions != 0 || st.TotalBackgroundSessions != 1 {
+		t.Fatalf("expected 0 online / 1 background after hiding tab, got %+v", st)
+	}
+	det, _ = wc.GetWorkflowShareDetail(context.Background(), share.ID)
+	if det.Sessions[0].Online || det.Sessions[0].PresenceState != "background" || det.Share.BackgroundSessions != 1 {
+		t.Fatalf("expected background session in detail, got share=%+v sess=%+v", det.Share, det.Sessions[0])
+	}
+
+	// 4. Same visitor opens Tab B in foreground viewing outputs -> upgrades to active, TabCount=2!
+	if rec := postPresence(`{"tab_id":"tab_b","state":"active","visible":true,"focused":true,"activity_kind":"outputs"}`, true); rec.Code != http.StatusOK {
+		t.Fatalf("presence tab_b active expected 200, got %d", rec.Code)
+	}
+	st = wc.WorkflowSharesState()
+	if st.TotalOnlineSessions != 1 || st.TotalBackgroundSessions != 0 {
+		t.Fatalf("expected 1 online / 0 background with active tab_b, got %+v", st)
+	}
+	det, _ = wc.GetWorkflowShareDetail(context.Background(), share.ID)
+	if det.Sessions[0].PresenceState != "active" || det.Sessions[0].CurrentActivityKind != "outputs" || det.Sessions[0].TabCount != 2 {
+		t.Fatalf("expected multi-tab active outputs view, got %+v", det.Sessions[0])
+	}
+
+	// 5. Closing Tab B (offline beacon) immediately drops back to Tab A's background state!
+	if rec := postPresence(`{"tab_id":"tab_b","state":"offline"}`, true); rec.Code != http.StatusOK {
+		t.Fatalf("presence tab_b offline expected 200, got %d", rec.Code)
+	}
+	st = wc.WorkflowSharesState()
+	if st.TotalOnlineSessions != 0 || st.TotalBackgroundSessions != 1 {
+		t.Fatalf("expected fallback to tab_a background after tab_b closes, got %+v", st)
+	}
+
+	// 6. Closing Tab A (offline beacon) immediately drops to offline (0ms lag)!
+	if rec := postPresence(`{"tab_id":"tab_a","state":"offline"}`, true); rec.Code != http.StatusOK {
+		t.Fatalf("presence tab_a offline expected 200, got %d", rec.Code)
+	}
+	st = wc.WorkflowSharesState()
+	if st.TotalOnlineSessions != 0 || st.TotalBackgroundSessions != 0 {
+		t.Fatalf("expected immediate 0 online / 0 background after last tab closes, got %+v", st)
+	}
+	det, _ = wc.GetWorkflowShareDetail(context.Background(), share.ID)
+	if det.Sessions[0].Online || det.Sessions[0].PresenceState != "offline" || det.Sessions[0].TabCount != 0 {
+		t.Fatalf("expected immediate offline state, got %+v", det.Sessions[0])
+	}
+
+	// 7. Timeout verification: active tab expires after 8s; background tab stays alive at 15s and expires after 25s.
+	if rec := postPresence(`{"tab_id":"tab_c","state":"active","visible":true,"focused":true,"activity_kind":"home"}`, true); rec.Code != http.StatusOK {
+		t.Fatalf("presence tab_c active failed: %d", rec.Code)
+	}
+	clock.Advance(9 * time.Second)
+	wc.maybeEmitSharePresenceChange()
+	if st := wc.WorkflowSharesState(); st.TotalOnlineSessions != 0 {
+		t.Fatalf("expected active tab_c expired after 9s, got %+v", st)
+	}
+
+	if rec := postPresence(`{"tab_id":"tab_d","state":"background","visible":false,"focused":false,"activity_kind":"home"}`, true); rec.Code != http.StatusOK {
+		t.Fatalf("presence tab_d background failed: %d", rec.Code)
+	}
+	clock.Advance(15 * time.Second)
+	if st := wc.WorkflowSharesState(); st.TotalBackgroundSessions != 1 {
+		t.Fatalf("expected background tab_d still alive at 15s, got %+v", st)
+	}
+	clock.Advance(12 * time.Second)
+	wc.maybeEmitSharePresenceChange()
+	if st := wc.WorkflowSharesState(); st.TotalBackgroundSessions != 0 {
+		t.Fatalf("expected background tab_d expired at 27s, got %+v", st)
+	}
+
+	// 8. Equal-priority multi-tab heartbeats must stay pinned to the most recently active/changed tab
+	//    without ping-ponging activity or churning PresenceVersion on passive heartbeats.
+	if rec := postPresence(`{"tab_id":"tab_x","state":"background","visible":false,"focused":false,"activity_kind":"workflow","workflow_id":"wf-a","activity":"Workflow A"}`, true); rec.Code != http.StatusOK {
+		t.Fatalf("presence tab_x failed: %d", rec.Code)
+	}
+	clock.Advance(1 * time.Second)
+	if rec := postPresence(`{"tab_id":"tab_y","state":"background","visible":false,"focused":false,"activity_kind":"outputs"}`, true); rec.Code != http.StatusOK {
+		t.Fatalf("presence tab_y failed: %d", rec.Code)
+	}
+	vStable := wc.WorkflowSharesState().PresenceVersion
+	clock.Advance(2 * time.Second)
+	// Passive heartbeat on older tab_x must NOT hijack primary activity from tab_y or bump PresenceVersion.
+	if rec := postPresence(`{"tab_id":"tab_x","state":"background","visible":false,"focused":false,"activity_kind":"workflow","workflow_id":"wf-a","activity":"Workflow A"}`, true); rec.Code != http.StatusOK {
+		t.Fatalf("passive heartbeat tab_x failed: %d", rec.Code)
+	}
+	if st := wc.WorkflowSharesState(); st.PresenceVersion != vStable {
+		t.Fatalf("passive multi-tab heartbeat must not churn PresenceVersion: want %d got %d", vStable, st.PresenceVersion)
+	}
+	det, _ = wc.GetWorkflowShareDetail(context.Background(), share.ID)
+	if det.Sessions[0].CurrentActivityKind != "outputs" || det.Sessions[0].TabCount != 2 {
+		t.Fatalf("expected primary activity pinned to tab_y (outputs), got %+v", det.Sessions[0])
+	}
+
+	// 9. Non-presence emitWorkflowSharesChange (e.g. share update) must NOT swallow a pending presence change.
+	wc.emitWorkflowSharesChange(wc.WorkflowSharesState())
+	if rec := postPresence(`{"tab_id":"tab_x","state":"offline"}`, true); rec.Code != http.StatusOK {
+		t.Fatalf("tab_x offline failed: %d", rec.Code)
+	}
+	if rec := postPresence(`{"tab_id":"tab_y","state":"offline"}`, true); rec.Code != http.StatusOK {
+		t.Fatalf("tab_y offline failed: %d", rec.Code)
+	}
+	if st := wc.WorkflowSharesState(); st.PresenceVersion <= vStable || st.TotalBackgroundSessions != 0 {
+		t.Fatalf("expected offline transition to increment PresenceVersion and clear background count, got %+v", st)
+	}
+
+	mu.Lock()
+	pushedCount := len(events)
+	mu.Unlock()
+	if pushedCount < 5 {
+		t.Fatalf("expected live presence push callbacks on transitions, got %d", pushedCount)
+	}
+}
+
+func TestWorkflowShareReuseOnlyExposesRuntimeStartOperation(t *testing.T) {
+	currentSnap := `{"runtime":{"state":"stopped"},"operation":{"running":true,"kind":"runtime_start","title":"正在分配 G4 GPU","cancellable":true},"workflows":[],"comfy_outputs":[]}`
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir: t.TempDir(),
+		Vault:     newMemoryVault(),
+		FetchSnapshot: func(context.Context) (string, error) {
+			return currentSnap, nil
+		},
+		CallBridge: func(_ context.Context, action string, _ map[string]any) (string, error) {
+			if action == "snapshot" {
+				return currentSnap, nil
+			}
+			return `{"ok":true}`, nil
+		},
+	})
+	defer wc.Close()
+	if _, err := wc.Update(ColabOneWebConsoleUpdateRequest{Enabled: boolPtr(true), BindMode: strPtr("loopback")}); err != nil {
+		t.Fatalf("enable console: %v", err)
+	}
+	host := strings.TrimPrefix(wc.State().LocalURL, "http://")
+	share, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
+		Label:         "Reuse-Only Share",
+		WorkflowIDs:   []string{"fashion-tryon-h3"},
+		TTLMode:       "24h",
+		AllowGPUUse:   boolPtr(true),
+		AllowGPUStart: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+	cookie := activateShareCookie(t, wc.Handler(), host, extractShareKeyFromURL(t, share.LocalURL))
+
+	fetchGuestSnap := func() map[string]any {
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/api/share/snapshot", nil)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		wc.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("guest snapshot expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode guest snapshot: %v", err)
+		}
+		return out
+	}
+
+	// 1. Host runtime_start is exposed to reuse-only guests as non-cancellable so mobile shows the spinner banner.
+	snap1 := fetchGuestSnap()
+	op1 := shareAsMap(shareAsMap(snap1["runtime"])["operation"])
+	if op1 == nil || !shareAsBool(op1["active"]) || shareAsBool(op1["cancellable"]) || shareAsString(op1["title"]) != "正在分配 G4 GPU" {
+		t.Fatalf("expected active non-cancellable runtime_start operation for reuse-only share, got %+v", op1)
+	}
+
+	// 2. Host drive_connect must NOT be exposed to reuse-only guests.
+	currentSnap = `{"runtime":{"state":"stopped"},"operation":{"running":true,"kind":"drive_connect","title":"挂载云盘","cancellable":true},"workflows":[],"comfy_outputs":[]}`
+	snap2 := fetchGuestSnap()
+	if op2 := shareAsMap(shareAsMap(snap2["runtime"])["operation"]); op2 != nil {
+		t.Fatalf("drive_connect operation must not leak to reuse-only guest, got %+v", op2)
+	}
+}

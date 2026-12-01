@@ -310,6 +310,8 @@ type ColabOneWebConsole struct {
 	shareAuditLogs            map[string][]ColabOneWorkflowShareAuditEntry
 	shareBlockedLogThrottle   map[string]time.Time
 	shareLastOnlineCounts     map[string]int
+	shareLastPresenceSig      string
+	sharePresenceVersion      int64
 	shareAllowLoopbackForTest bool
 
 	outputShareHMACKey              []byte
@@ -1268,6 +1270,7 @@ func (w *ColabOneWebConsole) Close() {
 	clear(w.shareAuditLogs)
 	clear(w.shareBlockedLogThrottle)
 	clear(w.shareLastOnlineCounts)
+	w.shareLastPresenceSig = ""
 	clear(w.outputShareSessions)
 	clear(w.outputSharePasswords)
 	w.mu.Unlock()
@@ -1304,7 +1307,7 @@ func (w *ColabOneWebConsole) serveInBackground(srv *http.Server, listeners []net
 		presenceStop := make(chan struct{})
 		defer close(presenceStop)
 		go func() {
-			ticker := time.NewTicker(5 * time.Second)
+			ticker := time.NewTicker(1 * time.Second)
 			defer ticker.Stop()
 			for {
 				select {
@@ -1769,6 +1772,27 @@ func (w *ColabOneWebConsole) serveHTTP(rw http.ResponseWriter, r *http.Request) 
 			return
 		}
 		w.handleShareSnapshot(rw, r, shareID)
+		return
+
+	case reqPath == "/api/share/presence":
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(rw, "POST")
+			return
+		}
+		shareID, sessionID, digest, blocked, ok := w.authenticateShareRequestDetailed(rw, r)
+		if !ok {
+			if blocked {
+				writeJSONError(rw, http.StatusForbidden, "当前 IP 已被管理员限制访问此工作流分享")
+				return
+			}
+			writeJSONError(rw, http.StatusUnauthorized, "未登录或分享会话已失效")
+			return
+		}
+		if !w.validateSameOriginShareRequest(r) {
+			writeJSONError(rw, http.StatusForbidden, "跨源请求已被拒绝")
+			return
+		}
+		w.handleSharePresence(rw, r, shareID, sessionID, digest)
 		return
 
 	case reqPath == "/api/share/command":

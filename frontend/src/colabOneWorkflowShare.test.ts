@@ -52,6 +52,7 @@ import {
   colabOneWorkflowShareId,
   colabOneWorkflowShareMode,
   colabOneWorkflowShareOutputPreviewURL,
+  colabOneReportWorkflowSharePresence,
   colabOneWorkflowShareSessionExpired,
   colabOneWorkflowShareSnapshotRaw,
   createColabOneDefaultWorkflowShareListState,
@@ -183,6 +184,7 @@ describe("workflow share state normalization", () => {
       total_active_sessions: 0,
       total_online_sessions: 0,
       total_online_unique_ips: 0,
+      total_background_sessions: 0,
     });
     expect(normalizeColabOneWorkflowShareSummary(null)).toBeNull();
     expect(normalizeColabOneWorkflowShareSummary({})).toBeNull();
@@ -229,6 +231,7 @@ describe("workflow share state normalization", () => {
       active_sessions: 2,
       online_sessions: 1,
       online_unique_ips: 1,
+      background_sessions: 0,
       blocked_ip_count: 3,
       output_count: 0,
       url: "https://example.com/s/token",
@@ -1759,5 +1762,96 @@ describe("api.ts desktop-only web runtime guards", () => {
       host_volcengine_configured: true,
       fashion_model_count: 2,
     });
+  });
+
+  it("normalizes background presence counts, 4-state visitor sessions, and posts /api/share/presence with keepalive", async () => {
+    const listState = normalizeColabOneWorkflowShareListState({
+      presence_version: 7,
+      shares: [
+        {
+          id: "s-live",
+          label: "Live",
+          workflow_ids: ["fashion-tryon-h3"],
+          ttl_mode: "24h",
+          status: "active",
+          online_sessions: 1,
+          online_unique_ips: 1,
+          background_sessions: 2,
+        },
+      ],
+    });
+    expect(listState.total_online_sessions).toBe(1);
+    expect(listState.total_background_sessions).toBe(2);
+    expect(listState.presence_version).toBe(7);
+
+    const detail = normalizeColabOneWorkflowShareDetail({
+      share: {
+        id: "s-live",
+        label: "Live",
+        workflow_ids: ["fashion-tryon-h3"],
+        ttl_mode: "24h",
+        status: "active",
+        online_sessions: 1,
+        background_sessions: 1,
+      },
+      sessions: [
+        {
+          session_id: "sess-bg",
+          client_ip: "203.0.113.5",
+          online: false,
+          presence_state: "background",
+          page_visible: false,
+          page_focused: false,
+          current_activity_kind: "workflow",
+          current_workflow_id: "fashion-tryon-h3",
+          current_activity: "AI Try-On",
+          presence_since: 1700000100,
+          tab_count: 2,
+          created_at: 1700000000,
+          last_seen: 1700000110,
+        },
+      ],
+    });
+    expect(detail?.sessions[0]).toMatchObject({
+      session_id: "sess-bg",
+      online: false,
+      presence_state: "background",
+      page_visible: false,
+      page_focused: false,
+      current_activity_kind: "workflow",
+      current_workflow_id: "fashion-tryon-h3",
+      current_activity: "AI Try-On",
+      presence_since: 1700000100,
+      tab_count: 2,
+    });
+
+    const originalFetch = globalThis.fetch;
+    const fetchMock = vi.fn().mockResolvedValue(makeResponse('{"ok":true}'));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    try {
+      const ok = await colabOneReportWorkflowSharePresence(
+        {
+          tab_id: "t_abc",
+          state: "offline",
+          visible: false,
+          focused: false,
+        },
+        { keepalive: true },
+      );
+      expect(ok).toBe(true);
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/share/presence",
+        expect.objectContaining({
+          method: "POST",
+          credentials: "same-origin",
+          keepalive: true,
+          headers: expect.objectContaining({
+            [COLABONE_SHARE_CLIENT_HEADER]: COLABONE_SHARE_CLIENT_VALUE,
+          }),
+        }),
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

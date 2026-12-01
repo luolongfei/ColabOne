@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -23,7 +25,14 @@ const (
 	// WorkflowShareAuditLogsFilename is the JSON file persisted in ConfigDir holding per-share operation logs.
 	WorkflowShareAuditLogsFilename = "workflow-share-logs.json"
 
-	workflowShareOnlineWindow            = 15 * time.Second
+	workflowShareOnlineWindow            = 10 * time.Second
+	workflowShareActiveOnlineWindow      = 8 * time.Second
+	workflowShareBackgroundOnlineWindow  = 25 * time.Second
+	maxWorkflowShareTabsPerSession       = 12
+	maxWorkflowSharePresenceBodyBytes    = 2048
+	maxWorkflowShareTabIDRunes           = 48
+	maxWorkflowShareActivityRunes        = 80
+	maxWorkflowShareWorkflowIDRunes      = 80
 	maxWorkflowShareAuditEntriesPerShare = 500
 	maxWorkflowShareBlockedIPs           = 256
 	workflowShareBlockedLogCooldown      = 30 * time.Second
@@ -32,6 +41,11 @@ const (
 	maxWorkflowShareBlockReasonRunes     = 120
 	maxWorkflowShareAuditSummaryRunes    = 240
 	maxWorkflowShareAuditDetailRunes     = 320
+
+	sharePresenceActive     = "active"
+	sharePresenceIdle       = "idle"
+	sharePresenceBackground = "background"
+	sharePresenceOffline    = "offline"
 )
 
 var cgnatProxyPrefix = netip.MustParsePrefix("100.64.0.0/10")
@@ -47,18 +61,60 @@ type ColabOneWorkflowShareBlockedIP struct {
 // ColabOneWorkflowShareSessionView exposes a sanitized live/recent visitor session
 // for the host Share Detail View.
 type ColabOneWorkflowShareSessionView struct {
-	SessionID    string `json:"session_id"`
-	ClientIP     string `json:"client_ip"`
-	IPSource     string `json:"ip_source,omitempty"`
-	Country      string `json:"country,omitempty"`
-	Device       string `json:"device,omitempty"`
-	UserAgent    string `json:"user_agent,omitempty"`
-	Online       bool   `json:"online"`
-	CreatedAt    int64  `json:"created_at"`
-	LastSeen     int64  `json:"last_seen"`
-	LastAction   string `json:"last_action,omitempty"`
-	LastActionAt int64  `json:"last_action_at,omitempty"`
-	ActiveTasks  int    `json:"active_tasks,omitempty"`
+	SessionID           string `json:"session_id"`
+	ClientIP            string `json:"client_ip"`
+	IPSource            string `json:"ip_source,omitempty"`
+	Country             string `json:"country,omitempty"`
+	Device              string `json:"device,omitempty"`
+	UserAgent           string `json:"user_agent,omitempty"`
+	Online              bool   `json:"online"`
+	PresenceState       string `json:"presence_state,omitempty"` // "active" | "idle" | "background" | "offline"
+	PageVisible         bool   `json:"page_visible,omitempty"`
+	PageFocused         bool   `json:"page_focused,omitempty"`
+	CurrentActivity     string `json:"current_activity,omitempty"`
+	CurrentActivityKind string `json:"current_activity_kind,omitempty"`
+	CurrentWorkflowID   string `json:"current_workflow_id,omitempty"`
+	PresenceSince       int64  `json:"presence_since,omitempty"`
+	TabCount            int    `json:"tab_count,omitempty"`
+	CreatedAt           int64  `json:"created_at"`
+	LastSeen            int64  `json:"last_seen"`
+	LastAction          string `json:"last_action,omitempty"`
+	LastActionAt        int64  `json:"last_action_at,omitempty"`
+	ActiveTasks         int    `json:"active_tasks,omitempty"`
+}
+
+type colabOneShareTabPresence struct {
+	State          string
+	Visible        bool
+	Focused        bool
+	Activity       string
+	ActivityKind   string
+	WorkflowID     string
+	UpdatedAt      time.Time
+	StateChangedAt time.Time
+	LastActiveAt   time.Time
+}
+
+type colabOneResolvedSharePresence struct {
+	Online         bool
+	State          string // "active" | "idle" | "background" | "offline"
+	Visible        bool
+	Focused        bool
+	Activity       string
+	ActivityKind   string
+	WorkflowID     string
+	StateChangedAt time.Time
+	TabCount       int
+}
+
+type colabOneSharePresenceRequest struct {
+	TabID        string `json:"tab_id"`
+	State        string `json:"state"`
+	Visible      *bool  `json:"visible,omitempty"`
+	Focused      *bool  `json:"focused,omitempty"`
+	ActivityKind string `json:"activity_kind,omitempty"`
+	WorkflowID   string `json:"workflow_id,omitempty"`
+	Activity     string `json:"activity,omitempty"`
 }
 
 // ColabOneWorkflowShareAuditEntry records one persisted guest or admin action for a workflow share.
@@ -371,12 +427,271 @@ func generateShareAuditID() string {
 	return fmt.Sprintf("%x", time.Now().UnixNano())
 }
 
-func isShareSessionOnline(s colabOneWorkflowShareSession, now time.Time) bool {
-	if !now.Before(s.expiresAt) || s.lastSeen.IsZero() {
+func sharePresencePriority(state string) int {
+	switch state {
+	case sharePresenceActive:
+		return 3
+	case sharePresenceIdle:
+		return 2
+	case sharePresenceBackground:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func isShareTabAlive(tab colabOneShareTabPresence, now time.Time) bool {
+	if tab.UpdatedAt.IsZero() {
 		return false
 	}
+	delta := now.Sub(tab.UpdatedAt)
+	if delta < -5*time.Second {
+		return false
+	}
+	if tab.State == sharePresenceBackground {
+		return delta <= workflowShareBackgroundOnlineWindow
+	}
+	return delta <= workflowShareActiveOnlineWindow
+}
+
+func resolveShareSessionPresence(s colabOneWorkflowShareSession, now time.Time) colabOneResolvedSharePresence {
+	if !now.Before(s.expiresAt) {
+		return colabOneResolvedSharePresence{State: sharePresenceOffline}
+	}
+	if len(s.tabs) > 0 {
+		var best colabOneShareTabPresence
+		bestID := ""
+		bestPri := 0
+		liveTabs := 0
+		for tid, tab := range s.tabs {
+			if !isShareTabAlive(tab, now) {
+				continue
+			}
+			liveTabs++
+			pri := sharePresencePriority(tab.State)
+			better := false
+			if pri != bestPri {
+				better = pri > bestPri
+			} else if !tab.LastActiveAt.Equal(best.LastActiveAt) {
+				better = tab.LastActiveAt.After(best.LastActiveAt)
+			} else if !tab.StateChangedAt.Equal(best.StateChangedAt) {
+				better = tab.StateChangedAt.After(best.StateChangedAt)
+			} else if bestID == "" || tid < bestID {
+				better = true
+			}
+			if better {
+				best = tab
+				bestID = tid
+				bestPri = pri
+			}
+		}
+		if liveTabs > 0 && bestPri > 0 {
+			return colabOneResolvedSharePresence{
+				Online:         best.State == sharePresenceActive || best.State == sharePresenceIdle,
+				State:          best.State,
+				Visible:        best.Visible,
+				Focused:        best.Focused,
+				Activity:       best.Activity,
+				ActivityKind:   best.ActivityKind,
+				WorkflowID:     best.WorkflowID,
+				StateChangedAt: best.StateChangedAt,
+				TabCount:       liveTabs,
+			}
+		}
+	}
+	if s.hasReportedPresence {
+		return colabOneResolvedSharePresence{State: sharePresenceOffline}
+	}
+	if s.lastSeen.IsZero() {
+		return colabOneResolvedSharePresence{State: sharePresenceOffline}
+	}
 	delta := now.Sub(s.lastSeen)
-	return delta >= -5*time.Second && delta <= workflowShareOnlineWindow
+	if delta >= -5*time.Second && delta <= workflowShareOnlineWindow {
+		return colabOneResolvedSharePresence{
+			Online:         true,
+			State:          sharePresenceActive,
+			Visible:        true,
+			Focused:        true,
+			StateChangedAt: s.createdAt,
+			TabCount:       1,
+		}
+	}
+	return colabOneResolvedSharePresence{State: sharePresenceOffline}
+}
+
+func isShareSessionOnline(s colabOneWorkflowShareSession, now time.Time) bool {
+	return resolveShareSessionPresence(s, now).Online
+}
+
+func sanitizeShareTabID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	count := 0
+	for _, r := range trimmed {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+			count++
+			if count >= maxWorkflowShareTabIDRunes {
+				break
+			}
+		}
+	}
+	return b.String()
+}
+
+func normalizeSharePresenceState(raw string, visible, focused *bool) (string, bool, bool) {
+	state := strings.ToLower(strings.TrimSpace(raw))
+	switch state {
+	case sharePresenceOffline:
+		return sharePresenceOffline, false, false
+	case sharePresenceBackground:
+		return sharePresenceBackground, false, false
+	case sharePresenceIdle:
+		v := true
+		if visible != nil {
+			v = *visible
+		}
+		if !v {
+			return sharePresenceBackground, false, false
+		}
+		f := false
+		if focused != nil {
+			f = *focused
+		}
+		return sharePresenceIdle, true, f
+	case sharePresenceActive:
+		if visible != nil && !*visible {
+			return sharePresenceBackground, false, false
+		}
+		f := true
+		if focused != nil {
+			f = *focused
+		}
+		if !f {
+			return sharePresenceIdle, true, false
+		}
+		return sharePresenceActive, true, true
+	default:
+		if visible != nil && !*visible {
+			return sharePresenceBackground, false, false
+		}
+		if focused != nil && !*focused {
+			return sharePresenceIdle, true, false
+		}
+		return sharePresenceActive, true, true
+	}
+}
+
+func normalizeShareActivityKind(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "home", "workflow", "outputs", "ai_config", "model_studio", "pose_studio", "running":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return ""
+	}
+}
+
+func (w *ColabOneWebConsole) handleSharePresence(
+	rw http.ResponseWriter,
+	r *http.Request,
+	shareID, _ string,
+	digest [32]byte,
+) {
+	r.Body = http.MaxBytesReader(rw, r.Body, maxWorkflowSharePresenceBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	var req colabOneSharePresenceRequest
+	if err := dec.Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(rw, http.StatusRequestEntityTooLarge, "请求体超出限制")
+			return
+		}
+		writeJSONError(rw, http.StatusBadRequest, "在线状态参数格式无效")
+		return
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeJSONError(rw, http.StatusBadRequest, "在线状态参数格式无效")
+		return
+	}
+
+	tabID := sanitizeShareTabID(req.TabID)
+	if tabID == "" {
+		tabID = "default"
+	}
+	state, visible, focused := normalizeSharePresenceState(req.State, req.Visible, req.Focused)
+	activityKind := normalizeShareActivityKind(req.ActivityKind)
+	workflowID := sanitizeBoundedText(req.WorkflowID, maxWorkflowShareWorkflowIDRunes)
+	activity := sanitizeBoundedText(req.Activity, maxWorkflowShareActivityRunes)
+	now := w.now()
+
+	w.mu.Lock()
+	s, ok := w.shareSessions[digest]
+	if !ok || s.shareID != shareID || !now.Before(s.expiresAt) {
+		w.mu.Unlock()
+		writeJSONError(rw, http.StatusUnauthorized, "未登录或分享会话已失效")
+		return
+	}
+	s.hasReportedPresence = true
+	if s.tabs == nil {
+		s.tabs = make(map[string]colabOneShareTabPresence, 2)
+	}
+	// Prune stale tabs under lock.
+	for tid, tab := range s.tabs {
+		if !isShareTabAlive(tab, now) {
+			delete(s.tabs, tid)
+		}
+	}
+	if state == sharePresenceOffline {
+		delete(s.tabs, tabID)
+	} else {
+		prev, existed := s.tabs[tabID]
+		if !existed && len(s.tabs) >= maxWorkflowShareTabsPerSession {
+			oldestID := ""
+			var oldestAt time.Time
+			for tid, tab := range s.tabs {
+				if oldestID == "" || tab.UpdatedAt.Before(oldestAt) {
+					oldestID = tid
+					oldestAt = tab.UpdatedAt
+				}
+			}
+			if oldestID != "" {
+				delete(s.tabs, oldestID)
+			}
+		}
+		changedAt := now
+		if existed && prev.State == state && !prev.StateChangedAt.IsZero() {
+			changedAt = prev.StateChangedAt
+		}
+		lastActiveAt := prev.LastActiveAt
+		activityChanged := !existed ||
+			prev.ActivityKind != activityKind ||
+			prev.WorkflowID != workflowID ||
+			prev.Activity != activity
+		if !existed || lastActiveAt.IsZero() || activityChanged || (state == sharePresenceActive && prev.State != sharePresenceActive) {
+			lastActiveAt = now
+		}
+		s.tabs[tabID] = colabOneShareTabPresence{
+			State:          state,
+			Visible:        visible,
+			Focused:        focused,
+			Activity:       activity,
+			ActivityKind:   activityKind,
+			WorkflowID:     workflowID,
+			UpdatedAt:      now,
+			StateChangedAt: changedAt,
+			LastActiveAt:   lastActiveAt,
+		}
+		s.lastSeen = now
+	}
+	w.shareSessions[digest] = s
+	w.mu.Unlock()
+
+	w.maybeEmitSharePresenceChange()
+	writeJSON(rw, http.StatusOK, map[string]any{"ok": true})
 }
 
 func isShareIPBlockedLocked(rec colabOneWorkflowShareRecord, rawIP string) bool {
@@ -665,27 +980,44 @@ func (w *ColabOneWebConsole) buildWorkflowShareSessionViewsLocked(
 		if sid == "" {
 			sid = deriveFallbackShareSessionID(digest)
 		}
-		online := isShareSessionOnline(s, now)
+		pres := resolveShareSessionPresence(s, now)
 		lastActAt := int64(0)
 		if !s.lastActionAt.IsZero() {
 			lastActAt = s.lastActionAt.Unix()
 		}
+		presSince := int64(0)
+		if !pres.StateChangedAt.IsZero() {
+			presSince = pres.StateChangedAt.Unix()
+		}
 		views = append(views, ColabOneWorkflowShareSessionView{
-			SessionID:    sid,
-			ClientIP:     s.clientIP,
-			IPSource:     s.ipSource,
-			Country:      s.country,
-			Device:       s.deviceLabel,
-			UserAgent:    s.userAgent,
-			Online:       online,
-			CreatedAt:    s.createdAt.Unix(),
-			LastSeen:     s.lastSeen.Unix(),
-			LastAction:   s.lastAction,
-			LastActionAt: lastActAt,
-			ActiveTasks:  activeTasksBySession[sid],
+			SessionID:           sid,
+			ClientIP:            s.clientIP,
+			IPSource:            s.ipSource,
+			Country:             s.country,
+			Device:              s.deviceLabel,
+			UserAgent:           s.userAgent,
+			Online:              pres.Online,
+			PresenceState:       pres.State,
+			PageVisible:         pres.Visible,
+			PageFocused:         pres.Focused,
+			CurrentActivity:     pres.Activity,
+			CurrentActivityKind: pres.ActivityKind,
+			CurrentWorkflowID:   pres.WorkflowID,
+			PresenceSince:       presSince,
+			TabCount:            pres.TabCount,
+			CreatedAt:           s.createdAt.Unix(),
+			LastSeen:            s.lastSeen.Unix(),
+			LastAction:          s.lastAction,
+			LastActionAt:        lastActAt,
+			ActiveTasks:         activeTasksBySession[sid],
 		})
 	}
 	sort.Slice(views, func(i, j int) bool {
+		pi := sharePresencePriority(views[i].PresenceState)
+		pj := sharePresencePriority(views[j].PresenceState)
+		if pi != pj {
+			return pi > pj
+		}
 		if views[i].Online != views[j].Online {
 			return views[i].Online
 		}
@@ -722,25 +1054,86 @@ func (w *ColabOneWebConsole) snapshotOnlineCountsLocked(now time.Time) map[strin
 	return current
 }
 
-// maybeEmitSharePresenceChange checks whether per-share online session counts have
-// changed since the last broadcast and pushes a live WorkflowSharesState event if so.
+func (w *ColabOneWebConsole) snapshotPresenceSignatureLocked(now time.Time) string {
+	parts := make([]string, 0, len(w.shareSessions))
+	for digest, s := range w.shareSessions {
+		rec, ok := w.workflowShares[s.shareID]
+		if !ok || rec.RevokedAt > 0 {
+			continue
+		}
+		pres := resolveShareSessionPresence(s, now)
+		if pres.State == sharePresenceOffline {
+			continue
+		}
+		sid := s.sessionID
+		if sid == "" {
+			sid = deriveFallbackShareSessionID(digest)
+		}
+		parts = append(parts, fmt.Sprintf("%s|%s|%s|%s|%s|%s|%d",
+			s.shareID,
+			sid,
+			pres.State,
+			pres.ActivityKind,
+			pres.WorkflowID,
+			pres.Activity,
+			pres.TabCount,
+		))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "\n")
+}
+
+// maybeEmitSharePresenceChange checks whether per-share online/background presence or live
+// visitor activity has changed since the last broadcast and pushes a live WorkflowSharesState event.
 func (w *ColabOneWebConsole) maybeEmitSharePresenceChange() {
+	w.mu.RLock()
+	if w.closed {
+		w.mu.RUnlock()
+		return
+	}
+	cfgSnapshot := w.cfg
+	w.mu.RUnlock()
+	lanBase := w.resolveWorkflowShareLANBase(nil, cfgSnapshot)
+
 	now := w.now()
+	var emittedState ColabOneWorkflowShareListState
+	var onChange func(ColabOneWorkflowShareListState)
 	changed := false
+
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
 		return
 	}
-	if len(w.shareSessions) == 0 && len(w.shareLastOnlineCounts) == 0 {
+	if len(w.shareSessions) == 0 && len(w.shareLastOnlineCounts) == 0 && w.shareLastPresenceSig == "" {
 		w.mu.Unlock()
 		return
 	}
+	// Opportunistically prune expired tab entries under write lock so disconnected sessions stay bounded.
+	for digest, s := range w.shareSessions {
+		if len(s.tabs) == 0 {
+			continue
+		}
+		pruned := false
+		for tid, tab := range s.tabs {
+			if !isShareTabAlive(tab, now) {
+				delete(s.tabs, tid)
+				pruned = true
+			}
+		}
+		if pruned {
+			w.shareSessions[digest] = s
+		}
+	}
 	current := w.snapshotOnlineCountsLocked(now)
+	sig := w.snapshotPresenceSignatureLocked(now)
 	if w.shareLastOnlineCounts == nil {
 		w.shareLastOnlineCounts = make(map[string]int)
 	}
-	if len(current) != len(w.shareLastOnlineCounts) {
+	if sig != w.shareLastPresenceSig || len(current) != len(w.shareLastOnlineCounts) {
 		changed = true
 	} else {
 		for sid, cnt := range current {
@@ -752,11 +1145,21 @@ func (w *ColabOneWebConsole) maybeEmitSharePresenceChange() {
 	}
 	if changed {
 		w.shareLastOnlineCounts = current
+		w.shareLastPresenceSig = sig
+		w.sharePresenceVersion++
+		if w.opts.OnWorkflowSharesChange != nil {
+			effectiveLANBase := ""
+			if w.cfg.PublicOrigin == "" && w.cfg.BindMode == BindModeLAN && w.cfg.Port == cfgSnapshot.Port {
+				effectiveLANBase = lanBase
+			}
+			emittedState = w.buildWorkflowSharesStateLocked(effectiveLANBase, now)
+			onChange = w.opts.OnWorkflowSharesChange
+		}
 	}
 	w.mu.Unlock()
 
-	if changed {
-		w.emitWorkflowSharesChange(w.WorkflowSharesState())
+	if changed && onChange != nil {
+		onChange(emittedState)
 	}
 }
 
