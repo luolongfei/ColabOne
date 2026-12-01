@@ -21687,6 +21687,7 @@ defineExpose({
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -21772,6 +21773,11 @@ defineExpose({
   flex-direction: column;
   align-items: flex-start;
   gap: 2px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
   padding: 8px 10px;
   border-radius: 10px;
   border: 1px solid var(--co-border);
@@ -21852,8 +21858,8 @@ defineExpose({
 }
 
 .co-comfy-preset-popover {
-  width: 300px;
-  max-width: 82vw;
+  width: min(300px, calc(100vw - 48px));
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   gap: 8px;

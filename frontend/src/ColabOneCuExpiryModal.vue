@@ -904,7 +904,10 @@ function closeModal() {
   gap: 16px;
   padding-top: 6px;
   max-height: 76vh;
+  max-height: min(76dvh, calc(100dvh - 140px));
   overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
   padding-right: 2px;
 }
 
@@ -1264,7 +1267,7 @@ function closeModal() {
 .co-ce-lot-note {
   font-size: 11.5px;
   color: var(--co-muted);
-  max-width: 180px;
+  max-width: min(180px, 100%);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1375,11 +1378,41 @@ function closeModal() {
   margin-top: 2px;
 }
 
+@media (max-width: 680px), (pointer: coarse) and (max-height: 540px) {
+  .co-ce-body {
+    max-height: none;
+    overflow: visible;
+    padding-right: 0;
+  }
+}
+
 @media (max-width: 640px) {
   .co-ce-overview,
   .co-ce-form-grid,
   .co-ce-add-lot-grid {
     grid-template-columns: 1fr;
+  }
+
+  .co-ce-pending-row,
+  .co-ce-section-head,
+  .co-ce-plan-actions,
+  .co-ce-amount-with-chips,
+  .co-ce-add-lot-actions {
+    flex-wrap: wrap;
+  }
+
+  .co-ce-pending-info {
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .co-ce-pending-actions {
+    margin-left: auto;
+  }
+
+  .co-ce-amount-with-chips .co-ce-number-input {
+    flex: 1 1 140px;
+    min-width: 0;
   }
 }
 </style>

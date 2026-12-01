@@ -1547,6 +1547,7 @@ onUnmounted(() => {
   inset: 0;
   background: rgba(15, 23, 42, 0.58);
   backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
   color: #ffffff;
   font-size: 20px;
   font-weight: 700;
@@ -1567,6 +1568,7 @@ onUnmounted(() => {
   border-radius: 9999px;
   background: rgba(15, 23, 42, 0.74);
   backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   color: #ffffff;
   font-size: 11.5px;
   font-weight: 600;
@@ -1617,6 +1619,7 @@ onUnmounted(() => {
   border-radius: 9999px;
   background: rgba(15, 23, 42, 0.74);
   backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   color: #ffffff;
   font-size: 11.5px;
   font-weight: 500;

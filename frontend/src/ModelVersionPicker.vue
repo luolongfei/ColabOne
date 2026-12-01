@@ -1455,7 +1455,7 @@ async function openRepoHome() {
   min-width: 0;
   max-width: 100%;
   font-size: 11px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--co-font-mono);
   color: var(--co-muted);
   opacity: 0.78;
   white-space: nowrap;

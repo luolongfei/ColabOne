@@ -13636,7 +13636,6 @@ onUnmounted(() => {
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
     gap: 5px;
     padding-right: 8px;
     box-sizing: border-box;

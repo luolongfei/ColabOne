@@ -10,7 +10,8 @@
   --co-font-mono:
     ui-monospace, SFMono-Regular, Menlo, Monaco, "Cascadia Mono", Consolas,
     "Liberation Mono", "DejaVu Sans Mono", "Roboto Mono", "Droid Sans Mono",
-    "Noto Sans Mono", "Ubuntu Mono", "Sarasa UI SC", monospace;
+    "Noto Sans Mono", "Ubuntu Mono", "Sarasa UI SC", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", monospace;
   font-family: var(--co-font-sans);
   font-size: 14px;
   line-height: 1.5;
@@ -1744,6 +1745,42 @@ input.co-privacy-masked-input.is-peeking.ant-input {
   gap: 6px;
   min-width: 0;
   max-width: 100%;
+  vertical-align: middle;
+}
+
+.co-brand-inline-opt > svg,
+.co-live-select-opt > svg,
+.co-brand-inline-opt > .co-brand-mark,
+.co-live-select-opt > .co-brand-mark,
+.co-brand-inline-opt > .co-brand-mark-badge,
+.co-live-select-opt > .co-brand-mark-badge {
+  flex-shrink: 0;
+}
+
+/* Keep brand-icon Select labels cleanly clipped before the right dropdown arrow
+ * without forcing single-line truncation on headings or collapse headers */
+.ant-select-single .ant-select-selector .ant-select-selection-item {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ant-select-single .ant-select-selector .ant-select-selection-item > .co-brand-inline-opt,
+.ant-select-single .ant-select-selector .ant-select-selection-item > .co-live-select-opt,
+.ant-select-dropdown .ant-select-item-option-content > .co-brand-inline-opt,
+.ant-select-dropdown .ant-select-item-option-content > .co-live-select-opt {
+  display: flex;
+  width: 100%;
+  overflow: hidden;
+}
+
+.ant-select-single .ant-select-selector .ant-select-selection-item > .co-brand-inline-opt > span:not(.co-brand-mark-badge),
+.ant-select-single .ant-select-selector .ant-select-selection-item > .co-live-select-opt > span:not(.co-brand-mark-badge),
+.ant-select-dropdown .ant-select-item-option-content > .co-brand-inline-opt > span:not(.co-brand-mark-badge),
+.ant-select-dropdown .ant-select-item-option-content > .co-live-select-opt > span:not(.co-brand-mark-badge) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ant-tag.co-brand-tag-inline {

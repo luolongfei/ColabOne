@@ -796,7 +796,10 @@ async function handleClear() {
   flex-direction: column;
   gap: 14px;
   max-height: 76vh;
+  max-height: min(76dvh, calc(100dvh - 140px));
   overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
   padding-right: 4px;
 }
 
@@ -810,6 +813,12 @@ async function handleClear() {
   border: 1px solid var(--co-border);
   font-size: 12px;
   color: var(--co-text-secondary);
+  min-width: 0;
+}
+
+.co-aip-privacy-strip > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .co-aip-privacy-icon {
@@ -821,6 +830,8 @@ async function handleClear() {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
+  width: 100%;
+  min-width: 0;
 }
 
 .co-aip-tab {
@@ -828,11 +839,17 @@ async function handleClear() {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--co-border);
   background: var(--co-surface);
   color: var(--co-text);
+  text-align: left;
+  overflow: hidden;
   cursor: pointer;
   transition:
     border-color 0.16s ease,
@@ -852,11 +869,27 @@ async function handleClear() {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
   font-weight: 600;
   font-size: 13px;
 }
 
+.co-aip-tab-main :deep(svg),
+.co-aip-tab-main :deep(.co-brand-mark),
+.co-aip-tab-main :deep(.co-brand-mark-badge) {
+  flex-shrink: 0;
+}
+
+.co-aip-tab-main > span:not(.co-brand-mark-badge) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
 .co-aip-status-tag {
+  flex-shrink: 0;
   margin-inline-end: 0;
   font-size: 11px;
 }
@@ -865,6 +898,7 @@ async function handleClear() {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
 }
 
 .co-aip-desc {
@@ -878,6 +912,8 @@ async function handleClear() {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .co-aip-field-row {
@@ -885,10 +921,13 @@ async function handleClear() {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   align-items: start;
+  min-width: 0;
 }
 
 .co-aip-select {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .co-aip-custom-model-input {
@@ -899,6 +938,7 @@ async function handleClear() {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--co-text);
+  overflow-wrap: anywhere;
 }
 
 .co-aip-saved-hint {
@@ -912,6 +952,7 @@ async function handleClear() {
 .co-aip-field-hint {
   font-size: 11.5px;
   color: var(--co-text-tertiary, var(--co-text-secondary));
+  overflow-wrap: anywhere;
 }
 
 .co-aip-alert-wrap {
@@ -926,14 +967,74 @@ async function handleClear() {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
   padding-top: 8px;
   border-top: 1px solid var(--co-border);
+  min-width: 0;
 }
 
 .co-aip-actions-right {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
+}
+
+@media (max-width: 680px), (pointer: coarse) and (max-height: 540px) {
+  .co-aip-body {
+    max-height: none;
+    overflow: visible;
+    padding-right: 0;
+  }
+}
+
+@media (max-width: 600px) {
+  .co-aip-tabs {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .co-aip-field-row {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+}
+
+@media (max-width: 560px) {
+  .co-aip-actions {
+    flex-direction: column-reverse;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .co-aip-actions > :deep(.ant-btn) {
+    align-self: center;
+    max-width: 100%;
+  }
+
+  .co-aip-actions-right {
+    display: flex;
+    flex-wrap: nowrap;
+    width: 100%;
+    gap: 8px;
+  }
+
+  .co-aip-actions-right :deep(.ant-btn) {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .co-aip-actions-right :deep(
+    .ant-btn > span:not(.ant-btn-icon):not(.ant-btn-loading-icon)
+  ) {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 }
 
 .co-spin {

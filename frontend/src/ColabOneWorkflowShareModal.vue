@@ -5540,7 +5540,9 @@ watch(
 
 .co-ws-create-scroll {
   max-height: 68vh;
+  max-height: min(68dvh, calc(100dvh - 160px));
   overflow-y: auto;
+  overflow-x: hidden;
   padding-right: 2px;
 }
 
@@ -6340,7 +6342,9 @@ watch(
   flex-direction: column;
   gap: 12px;
   max-height: 70vh;
+  max-height: min(70dvh, calc(100dvh - 160px));
   overflow-y: auto;
+  overflow-x: hidden;
   padding-right: 3px;
 }
 
@@ -6705,6 +6709,7 @@ watch(
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   backdrop-filter: blur(1px);
+  -webkit-backdrop-filter: blur(1px);
 }
 
 .co-ws-album-count-pill {
@@ -6722,6 +6727,7 @@ watch(
   font-weight: 600;
   line-height: 1.3;
   backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
 }
 
 .co-ws-album-hover-pill {
@@ -6889,6 +6895,15 @@ watch(
 .co-ws-confirm-check-row :deep(.ant-checkbox-wrapper > span:last-child) {
   flex: 1;
   min-width: 0;
+}
+
+@media (max-width: 680px), (pointer: coarse) and (max-height: 540px) {
+  .co-ws-create-scroll,
+  .co-ws-detail-scroll {
+    max-height: none;
+    overflow: visible;
+    padding-right: 0;
+  }
 }
 
 @media (max-width: 740px) {

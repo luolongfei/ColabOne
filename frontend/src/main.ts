@@ -3,6 +3,7 @@ import "ant-design-vue/dist/reset.css";
 import "./style.css";
 import "./mobile.css";
 import { installColabOneWindowFocusGuard } from "./colabOneFocusGuard";
+import { installColabOneMobileSafariGuard } from "./colabOneMobileSafariGuard";
 import { isColabOneDesktopRuntime } from "./colabOneWebConsole";
 import {
   colabOneOutputShareMode,
@@ -14,6 +15,7 @@ import {
 } from "./colabOneWorkflowShare";
 
 const windowFocusGuard = installColabOneWindowFocusGuard();
+installColabOneMobileSafariGuard();
 
 // ColabOne auto-hiding 4px capsule scrollbar activator.
 const scrollTimers = new WeakMap<Element, ReturnType<typeof setTimeout>>();

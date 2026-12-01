@@ -542,7 +542,7 @@ function handleClearConfirm() {
 
 @media (max-width: 520px) {
   .co-wf-queue-panel {
-    min-width: 260px;
+    min-width: min(260px, calc(100vw - 48px));
     max-width: calc(100vw - 44px);
   }
   .co-wf-queue-remove-text {

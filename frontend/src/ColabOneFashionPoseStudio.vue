@@ -3082,7 +3082,6 @@ function applyTextChip(chip: string) {
   padding: 2px;
   scrollbar-width: none;
   -ms-overflow-style: none;
-  -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
   touch-action: pan-x pan-y;
   user-select: none;
@@ -3418,7 +3417,6 @@ function applyTextChip(chip: string) {
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
-  -webkit-overflow-scrolling: touch;
 }
 
 .co-pose-tabs::-webkit-scrollbar {
@@ -3841,6 +3839,13 @@ function applyTextChip(chip: string) {
   border: 1px solid var(--co-input-border);
   background: var(--co-subtle);
   color: var(--co-text);
+}
+
+@media (hover: none) and (pointer: coarse), (pointer: coarse) and (max-width: 1024px) {
+  .co-pose-ref-note-input {
+    height: 32px;
+    min-height: 32px;
+  }
 }
 
 .co-pose-ref-note-input:focus {

@@ -656,8 +656,19 @@ function handleSavePreset() {
   flex-direction: column;
   gap: 14px;
   max-height: 68vh;
+  max-height: min(68dvh, calc(100dvh - 140px));
   overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
   padding: 4px 2px 2px;
+}
+
+@media (max-width: 680px), (pointer: coarse) and (max-height: 540px) {
+  .co-output-cfg-body {
+    max-height: none;
+    overflow: visible;
+    padding: 4px 0 2px;
+  }
 }
 
 .co-output-cfg-hero {
@@ -749,7 +760,7 @@ function handleSavePreset() {
 
 .co-output-cfg-summary-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr));
   gap: 8px;
 }
 
@@ -919,7 +930,7 @@ function handleSavePreset() {
 
 .co-output-cfg-pose-text {
   flex: 1;
-  min-width: 140px;
+  min-width: min(140px, 100%);
   display: flex;
   flex-direction: column;
   gap: 2px;

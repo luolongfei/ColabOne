@@ -847,6 +847,7 @@ function onRoleChange(slotKey: string, val: unknown) {
   opacity: 0;
   transition: opacity 150ms ease;
   backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
 }
 
 .co-fashion-thumb-trigger:hover .co-fashion-zoom-pill,
@@ -901,6 +902,7 @@ function onRoleChange(slotKey: string, val: unknown) {
   color: var(--co-text);
   border: 1px solid var(--co-border);
   backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
 }
 
 .co-fashion-card-actions {
@@ -923,6 +925,7 @@ function onRoleChange(slotKey: string, val: unknown) {
   align-items: center;
   justify-content: center;
   backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
   transition:
     color 140ms ease,
     border-color 140ms ease,

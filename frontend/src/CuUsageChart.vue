@@ -2078,7 +2078,7 @@ onBeforeUnmount(() => {
 
 .co-cu-cal-weekdays {
   display: grid;
-  grid-template-columns: repeat(7, 1fr);
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   margin-bottom: 4px;
 }
 
@@ -2092,7 +2092,7 @@ onBeforeUnmount(() => {
 
 .co-cu-cal-grid {
   display: grid;
-  grid-template-columns: repeat(7, 1fr);
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 2px;
 }
 
@@ -2492,6 +2492,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--co-border);
   box-shadow: var(--co-toast-shadow);
   backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   pointer-events: none;
   color: var(--co-text);
 }

@@ -5307,6 +5307,7 @@ onUnmounted(() => {
   font-weight: 500;
   cursor: pointer;
   backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   transition: background-color 0.14s ease, opacity 0.14s ease;
 }
 
@@ -5334,6 +5335,7 @@ onUnmounted(() => {
   background: rgba(15, 23, 42, 0.76);
   border: 1px solid rgba(255, 255, 255, 0.16);
   backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
 
 .co-live-icon-btn {

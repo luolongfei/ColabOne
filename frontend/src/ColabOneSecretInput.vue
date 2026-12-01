@@ -571,6 +571,12 @@ defineExpose({ hide, focus });
     min-width: 36px;
     min-height: 36px;
   }
+
+  .co-secret-toggle {
+    width: 30px;
+    height: 30px;
+    margin: -3px -4px -3px 0;
+  }
 }
 
 :root[data-motion="reduce"] .co-secret-copy-check {
@@ -578,7 +584,7 @@ defineExpose({ hide, focus });
 }
 
 .co-secret-input.is-revealed :deep(input) {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--co-font-mono);
   font-size: 13px;
   line-height: 22px;
 }

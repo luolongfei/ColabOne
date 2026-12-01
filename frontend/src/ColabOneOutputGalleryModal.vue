@@ -2278,6 +2278,7 @@ onBeforeUnmount(() => {
   border-radius: 9999px;
   background: color-mix(in srgb, var(--co-surface) 78%, transparent);
   backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   border: 1px solid var(--co-border-secondary);
   color: var(--co-muted);
   font-size: 11.5px;
@@ -2324,7 +2325,6 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  -webkit-overflow-scrolling: touch;
   padding: 18px 20px 24px;
   background: var(--co-subtle);
   display: grid;
@@ -2482,7 +2482,6 @@ onBeforeUnmount(() => {
   background: var(--co-surface);
   overflow-x: auto;
   overflow-y: hidden;
-  -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
 }
 
@@ -2786,7 +2785,8 @@ onBeforeUnmount(() => {
 }
 
 .co-gal-refine-pop {
-  width: 288px;
+  width: min(288px, calc(100vw - 48px));
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -2831,6 +2831,11 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: flex-start;
   gap: 2px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
   padding: 7px 8px;
   border-radius: 8px;
   border: 1px solid var(--co-border);

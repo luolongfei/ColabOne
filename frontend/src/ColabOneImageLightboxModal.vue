@@ -935,7 +935,6 @@ onBeforeUnmount(() => {
   background: var(--co-surface);
   overflow-x: auto;
   overflow-y: hidden;
-  -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
 }
 

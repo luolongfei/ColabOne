@@ -1729,6 +1729,7 @@ onBeforeUnmount(() => {
   padding: 16px;
   background: rgba(15, 23, 42, 0.56);
   backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
 }
 
 .co-pose3d-dialog {
@@ -2012,6 +2013,7 @@ onBeforeUnmount(() => {
   background: rgba(255, 255, 255, 0.86);
   border: 1px solid rgba(15, 23, 42, 0.12);
   backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   pointer-events: auto;
   box-shadow: 0 4px 14px rgba(15, 23, 42, 0.1);
 }
@@ -2074,6 +2076,7 @@ onBeforeUnmount(() => {
   background: rgba(255, 255, 255, 0.86);
   border: 1px solid rgba(15, 23, 42, 0.12);
   backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   pointer-events: auto;
   scrollbar-width: none;
 }

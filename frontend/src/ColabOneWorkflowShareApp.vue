@@ -2115,6 +2115,7 @@ onUnmounted(() => {
   gap: 12px;
   min-width: 0;
   flex: 1 1 auto;
+  overflow: hidden;
 }
 
 .co-share-brand-icon {
@@ -2177,6 +2178,9 @@ onUnmounted(() => {
   align-items: center;
   gap: 6px;
   height: 24px;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   padding: 0 10px;
   border-radius: 9999px;
   font-size: 12px;
@@ -2186,7 +2190,15 @@ onUnmounted(() => {
   background: var(--co-surface);
   color: var(--co-secondary-text);
   white-space: nowrap;
+  overflow: hidden;
   flex-shrink: 0;
+}
+
+.co-share-status-pill > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .co-share-status-dot {
@@ -2731,12 +2743,13 @@ onUnmounted(() => {
 }
 
 .co-share-api-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 36px;
-  padding: 0 12px;
-  border-radius: 10px;
+  height: 38px;
+  padding: 0 13px;
+  border-radius: 9999px;
   font-weight: 500;
   white-space: nowrap;
 }
@@ -2955,14 +2968,35 @@ onUnmounted(() => {
     display: none;
   }
 
+  .co-share-api-btn {
+    width: 34px;
+    min-width: 34px;
+    height: 34px;
+    padding: 0 !important;
+    justify-content: center;
+    gap: 0;
+  }
+
+  .co-share-api-btn .co-share-api-dot {
+    position: absolute;
+    top: 5px;
+    right: 5px;
+  }
+
   .co-share-cu-box {
     width: 100%;
+    min-width: 0;
     max-width: none;
   }
 
   .co-share-gpu-controls {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  .co-share-gpu-field {
+    min-width: 0;
+    width: 100%;
   }
 
   .co-share-gpu-select,
@@ -2978,6 +3012,25 @@ onUnmounted(() => {
 }
 
 @media (max-width: 420px) {
+  .co-share-header-inner {
+    padding: 9px 12px;
+    gap: 6px;
+  }
+
+  .co-share-brand-group {
+    gap: 8px;
+  }
+
+  .co-share-header-actions {
+    gap: 5px;
+  }
+
+  .co-share-api-btn {
+    width: 32px;
+    min-width: 32px;
+    height: 32px;
+  }
+
   .co-share-outputs-btn {
     height: 32px;
   }

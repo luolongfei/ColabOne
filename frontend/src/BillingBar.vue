@@ -1366,7 +1366,6 @@ onUnmounted(() => {
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
   }
 
   .co-billing-strip-inner::-webkit-scrollbar {
