@@ -3978,7 +3978,7 @@ test("ComfyUI fresh-VM longcat_avatar_native runs directly while ComfyUI is stop
   ).toContainText("显存 22 GB+");
   await expect(
     fashionSpecs.locator('.co-comfy-wf-spec-badge[data-spec-kind="disk"]'),
-  ).toContainText("磁盘 ~52 GB");
+  ).toContainText("磁盘 约 52 GB");
   await expect(fashionCard.locator(".co-comfy-noncommercial-pill")).toHaveCount(0);
   await expect(fashionCard).not.toContainText("非商用");
 
@@ -4007,7 +4007,7 @@ test("ComfyUI fresh-VM longcat_avatar_native runs directly while ComfyUI is stop
   await advancedToggle.click();
   await expect(advancedToggle).toHaveAttribute("aria-expanded", "true");
   const specsStrip = paramDrawer.locator(".co-comfy-specs-pills");
-  await expect(specsStrip).toContainText("推荐磁盘 ~78 GB");
+  await expect(specsStrip).toContainText("推荐磁盘 约 78 GB");
   await expect(specsStrip).not.toContainText("非商用");
 
   // While ComfyUI is stopped on a fresh GPU VM, LongCat 1.6 native shows Run directly (NOT "Start ComfyUI first").

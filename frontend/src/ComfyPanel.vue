@@ -843,6 +843,7 @@ const recommendedDigitalHumanWorkflowId = computed(
   () => digitalHumanSelection.value.recommendedWorkflowId,
 );
 const fieldValues = ref<Record<string, string | number | boolean>>({});
+const appliedFashionModelRef = ref<{ id: string; name: string } | null>(null);
 
 const paramDrawerOpen = ref(false);
 const outputsDrawerOpen = ref(false);
@@ -9424,7 +9425,6 @@ function handleMarkAllOutputsRead() {
 // ---------------------------------------------------------------------------
 // Output Provenance Badges, Smart Titles, Config Export/Import & Presets
 // ---------------------------------------------------------------------------
-const appliedFashionModelRef = ref<{ id: string; name: string } | null>(null);
 const expandedOutputProvenanceIds = ref<Record<string, boolean>>({});
 const workflowPresets = ref<ColabOneWorkflowPreset[]>([]);
 const workflowPresetsLoading = ref(false);
