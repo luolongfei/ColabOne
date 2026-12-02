@@ -3730,7 +3730,7 @@ export const zhHKMessages: ColabOneMessages = {
   "anime.castUploadViewBtn": "上傳參考圖",
   "anime.castVoiceSection": "角色綁定配音（中日雙語聲優 + 聲音複製）",
   "anime.castAuditionBtn": "試聽角色聲線",
-  "anime.castEmpty": "暫無資產，點擊「新增資產」上傳定妝照或使用 AI 一鍵生成四視圖。",
+  "anime.castEmpty": "暫無已儲存資產。按右側步驟完成定妝並點擊「儲存資產」，就會自動收錄到這裡。",
   "anime.storyboardTitle": "2D 動漫 / 漫劇全螢幕導演分鏡工作台",
   "anime.projectNewBtn": "新增劇集",
   "anime.projectSaveBtn": "儲存劇集",

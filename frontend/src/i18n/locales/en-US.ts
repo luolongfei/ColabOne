@@ -3832,7 +3832,7 @@ export const enUSMessages: ColabOneMessages = {
   "anime.castUploadViewBtn": "Upload Ref Image",
   "anime.castVoiceSection": "Character Voice Binding (CN/JP Presets + Voice Cloning)",
   "anime.castAuditionBtn": "Audition Voice",
-  "anime.castEmpty": "No assets yet. Create one to upload character sheets or generate 4 views with AI.",
+  "anime.castEmpty": "No saved assets yet. Follow the steps on the right and click Save Asset to add one here.",
   "anime.storyboardTitle": "2D Anime & Manga Drama Storyboard Workbench",
   "anime.projectNewBtn": "New Episode",
   "anime.projectSaveBtn": "Save Episode",

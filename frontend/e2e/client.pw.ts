@@ -12621,7 +12621,7 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
       });
   };
 
-  // Compact desktop viewport (1024x640): modal header, left list, right editor, all 3 voice selects, and pinned footer stay inside dialog bounds.
+  // Compact desktop viewport (1024x640): modal header, left list, pinned stepper, right editor, and footer stay inside dialog bounds.
   await assertModalFitsViewport(".co-anime-cast-modal-wrap");
 
   // Active category tab uses real ColabOne accent border rather than falling back to black currentColor.
@@ -12631,29 +12631,18 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
   expect(activeTabBorder).not.toBe("rgb(17, 24, 39)");
   expect(activeTabBorder).not.toBe("rgb(0, 0, 0)");
 
-  // Primary voice row selects (默认配音语种 + 声优音色预设) fit horizontally inside the modal.
-  const voiceSection = castWrap
-    .locator(".co-anime-section-box")
-    .filter({ hasText: "角色专属配音" });
-  const voiceSelectsFit = await castWrap.evaluate((wrap) => {
-    const contentRect = wrap
-      .querySelector<HTMLElement>(".ant-modal-content")!
-      .getBoundingClientRect();
-    const section = Array.from(
-      wrap.querySelectorAll<HTMLElement>(".co-anime-section-box"),
-    ).find((el) => el.textContent?.includes("角色专属配音"));
-    const selects = Array.from(
-      section?.querySelectorAll<HTMLElement>(".co-anime-form-row-2 .ant-select") ?? [],
-    );
-    return (
-      selects.length === 2 &&
-      selects.every((sel) => {
-        const r = sel.getBoundingClientRect();
-        return r.width >= 80 && r.right <= contentRect.right + 1;
-      })
-    );
-  });
-  expect(voiceSelectsFit).toBe(true);
+  // Empty cast library opens directly on Step 1 of the 4-step character wizard without showing the redundant "+ 捏一个新角色" button.
+  await expect(castWrap.getByTestId("anime-cast-new-asset-btn")).toHaveCount(0);
+  await expect(castWrap.getByTestId("anime-cast-reset-draft-btn")).toHaveCount(0);
+  await expect(castWrap.locator(".co-ac-step-item")).toHaveCount(4);
+  await expect(castWrap.getByTestId("anime-cast-step-setup")).toHaveClass(/is-active/);
+
+  // Switching to Scene category switches the stepper to 3 steps (no character voice step); switching back restores 4 steps.
+  await castWrap.locator(".co-anime-cast-tab").nth(1).click();
+  await expect(castWrap.locator(".co-ac-step-item")).toHaveCount(3);
+  await expect(castWrap.getByTestId("anime-cast-step-voice")).toHaveCount(0);
+  await castWrap.locator(".co-anime-cast-tab").first().click();
+  await expect(castWrap.locator(".co-ac-step-item")).toHaveCount(4);
 
   // Helper: clicking an AntD Select inside a high-z-index modal must open a visible dropdown
   // strictly above the modal that passes hit-testing via document.elementFromPoint.
@@ -12716,22 +12705,61 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
     }
   };
 
-  // Cast Studio toolbar tabs and primary "+ 新建资产" button align at matching 30px height.
+  // Cast Studio toolbar category tabs share a uniform 30px height.
   const castToolbarDelta = await castWrap.evaluate((wrap) => {
     const items = Array.from(
-      wrap.querySelectorAll<HTMLElement>(
-        ".co-anime-cast-toolbar .co-anime-cast-tab, .co-anime-cast-toolbar > .ant-btn",
-      ),
+      wrap.querySelectorAll<HTMLElement>(".co-anime-cast-toolbar .co-anime-cast-tab"),
     ).map((el) => el.getBoundingClientRect().height);
     return Math.max(...items) - Math.min(...items);
   });
   expect(castToolbarDelta).toBeLessThanOrEqual(2);
 
-  // Clicking portrait-studio action select and primary voice language select inside Cast Studio (z-index 1065) opens dropdowns above the modal.
+  // Clicking an inspiration chip fills draft content and surfaces the subtle "重置草稿" action.
+  await castWrap.locator(".co-ac-chip-btn").first().click();
+  await expect(castWrap.getByTestId("anime-cast-reset-draft-btn")).toBeVisible();
+
+  // Advance to Step 2 (主定妆照) via footer "下一步" button and verify viewport fit + select dropdown stacking.
+  await castWrap.getByTestId("anime-cast-next-step-btn").click();
+  await expect(castWrap.getByTestId("anime-cast-step-hero")).toHaveClass(/is-active/);
+  await assertModalFitsViewport(".co-anime-cast-modal-wrap");
   await assertSelectOpensClickableAboveModal(
     ".co-anime-cast-modal-wrap",
     castWrap.locator(".co-anime-section-actions .ant-select").first(),
   );
+
+  // Clicking Step 3 (多视角与微调) before locking a primary portrait shows a clear prerequisite guide.
+  await castWrap.getByTestId("anime-cast-step-views").click();
+  await expect(castWrap.locator(".co-ac-prereq-card")).toBeVisible();
+  await assertModalFitsViewport(".co-anime-cast-modal-wrap");
+
+  // Jump to Step 4 (配音与保存) via stepper bar and verify voice selects fit horizontally and open above the modal.
+  await castWrap.getByTestId("anime-cast-step-voice").click();
+  await expect(castWrap.getByTestId("anime-cast-step-voice")).toHaveClass(/is-active/);
+  await assertModalFitsViewport(".co-anime-cast-modal-wrap");
+
+  const voiceSection = castWrap
+    .locator(".co-anime-section-box")
+    .filter({ hasText: "角色专属配音" });
+  const voiceSelectsFit = await castWrap.evaluate((wrap) => {
+    const contentRect = wrap
+      .querySelector<HTMLElement>(".ant-modal-content")!
+      .getBoundingClientRect();
+    const section = Array.from(
+      wrap.querySelectorAll<HTMLElement>(".co-anime-section-box"),
+    ).find((el) => el.textContent?.includes("角色专属配音"));
+    const selects = Array.from(
+      section?.querySelectorAll<HTMLElement>(".co-anime-form-row-2 .ant-select") ?? [],
+    );
+    return (
+      selects.length === 2 &&
+      selects.every((sel) => {
+        const r = sel.getBoundingClientRect();
+        return r.width >= 80 && r.right <= contentRect.right + 1;
+      })
+    );
+  });
+  expect(voiceSelectsFit).toBe(true);
+
   await assertSelectOpensClickableAboveModal(
     ".co-anime-cast-modal-wrap",
     voiceSection.locator(".co-anime-form-row-2 .ant-select").first(),

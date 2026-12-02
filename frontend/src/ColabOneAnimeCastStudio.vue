@@ -12,8 +12,10 @@ import {
   Tag as ATag,
 } from "ant-design-vue";
 import {
+  PhArrowCounterClockwise,
   PhArrowsClockwise,
   PhCaretDown,
+  PhCaretLeft,
   PhCaretRight,
   PhCheck,
   PhCheckCircle,
@@ -38,6 +40,7 @@ import {
   PhTrash,
   PhUploadSimple,
   PhUserFocus,
+  PhWarningCircle,
 } from "@phosphor-icons/vue";
 import ColabOneAnimeImageEditModal from "./ColabOneAnimeImageEditModal.vue";
 import ColabOneAudioLibraryModal, {
@@ -85,6 +88,18 @@ type CastEngineId =
   | "colab_flux2"
   | "api_volcengine"
   | "api_openai";
+
+type CastWizardStepId = "setup" | "hero" | "views" | "voice";
+
+interface CastWizardStepItem {
+  id: CastWizardStepId;
+  index: number;
+  title: string;
+  subtitle: string;
+  optional?: boolean;
+  done: boolean;
+  busy: boolean;
+}
 
 const props = withDefaults(
   defineProps<{
@@ -150,9 +165,11 @@ const editHasVoiceRef = ref(false);
 const editClearVoiceRef = ref(false);
 const editImages = ref<Array<ColabOneAnimeCastImageItem & { data_url?: string }>>([]);
 
-// Progressive disclosure toggles
+// Progressive disclosure & guided stepper state
 const advancedPromptOpen = ref(false);
 const advancedVoiceOpen = ref(false);
+const currentStep = ref<CastWizardStepId>("setup");
+const editorBodyRef = ref<HTMLElement | null>(null);
 
 // 5-Engine selection & Two-step character creation state
 const selectedEngine = ref<CastEngineId>("colab_qwen21");
@@ -365,11 +382,211 @@ const primaryAnchorImage = computed(() => {
   );
 });
 
-const selectedEngineTitle = computed(
+const primaryAnchorViewIndex = computed(() => {
+  if (editImages.value[0]?.data_url) return 0;
+  const frontIdx = editImages.value.findIndex(
+    (i) =>
+      Boolean(i.data_url) &&
+      (i.role === "front" || i.role === "scene_wide" || i.role === "prop_main"),
+  );
+  if (frontIdx >= 0) return frontIdx;
+  return editImages.value.findIndex((i) => Boolean(i.data_url));
+});
+
+const selectedEngineSpec = computed(
   () =>
-    engineOptions.value.find((e) => e.id === selectedEngine.value)?.title ||
-    selectedEngine.value,
+    engineOptions.value.find((e) => e.id === selectedEngine.value) ||
+    engineOptions.value[0] ||
+    null,
 );
+
+const selectedEngineTitle = computed(
+  () => selectedEngineSpec.value?.title || selectedEngine.value,
+);
+
+const categoryLabel = computed(() =>
+  editCategory.value === "scene"
+    ? "场景"
+    : editCategory.value === "prop"
+      ? "道具"
+      : "角色",
+);
+
+const newAssetBtnLabel = computed(() =>
+  activeCategory.value === "scene"
+    ? "新建场景"
+    : activeCategory.value === "prop"
+      ? "新建道具"
+      : "捏一个新角色",
+);
+
+const heroActionLabel = computed(() =>
+  editCategory.value === "scene"
+    ? "生成主场景候选"
+    : editCategory.value === "prop"
+      ? "生成道具主图候选"
+      : "生成正面定妆候选",
+);
+
+const hasDraftContent = computed(() =>
+  Boolean(
+    editName.value.trim() ||
+      editPromptZh.value.trim() ||
+      editPromptEn.value.trim() ||
+      editImages.value.length > 0 ||
+      heroCandidates.value.length > 0 ||
+      editHasVoiceRef.value ||
+      editVoicePrompt.value.trim(),
+  ),
+);
+
+const selectedVoicePresetLabel = computed(() => {
+  const found = sortedVoicePresets.value.find(
+    (p) => p.id === editVoicePreset.value,
+  );
+  return found?.name || editVoicePreset.value || "默认音色";
+});
+
+const wizardSteps = computed<CastWizardStepItem[]>(() => {
+  const isCharacter = editCategory.value === "character";
+  const hasPrompt = Boolean(editPromptZh.value.trim() || editPromptEn.value.trim());
+  const hasName = Boolean(editName.value.trim());
+  const hasAnchor = Boolean(primaryAnchorImage.value);
+  const imageCount = editImages.value.filter((i) => Boolean(i.data_url)).length;
+
+  const steps: CastWizardStepItem[] = [
+    {
+      id: "setup",
+      index: 0,
+      title: "设定与引擎",
+      subtitle: hasName
+        ? `${editName.value.trim()} · ${selectedEngineTitle.value}`
+        : hasPrompt
+          ? `已填设定 · ${selectedEngineTitle.value}`
+          : "名称、设定与引擎",
+      done: Boolean(
+        editId.value || (hasName && (hasPrompt || imageCount > 0)),
+      ),
+      busy: aiChipsLoading.value || aiExpandLoading.value,
+    },
+    {
+      id: "hero",
+      index: 1,
+      title:
+        editCategory.value === "scene"
+          ? "主场景图"
+          : editCategory.value === "prop"
+            ? "道具主图"
+            : "主定妆照",
+      subtitle: heroGenerating.value
+        ? "正在生成候选..."
+        : hasAnchor
+          ? heroCandidates.value.length > 0
+            ? "已选定主锚点"
+            : "已锁定主图"
+          : "生成候选或上传主图",
+      done: hasAnchor,
+      busy: heroGenerating.value,
+    },
+    {
+      id: "views",
+      index: 2,
+      title:
+        editCategory.value === "scene"
+          ? "多机位与保存"
+          : editCategory.value === "prop"
+            ? "细节图与保存"
+            : "多视角与微调",
+      subtitle:
+        viewsGenerating.value || regenViewIdx.value >= 0
+          ? "正在绘制视角..."
+          : imageCount >= 2
+            ? `已收集 ${imageCount}/8 张`
+            : imageCount === 1
+              ? isCharacter
+                ? "1/8 张 · 可跳过"
+                : "已收集 1/8 张"
+              : isCharacter
+                ? "锁脸扩图与画廊"
+                : "补充视角与画廊",
+      optional: isCharacter,
+      done: Boolean(imageCount >= 2 || (editId.value && imageCount >= 1)),
+      busy: viewsGenerating.value || regenViewIdx.value >= 0,
+    },
+  ];
+
+  if (isCharacter) {
+    steps.push({
+      id: "voice",
+      index: 3,
+      title: "配音与保存",
+      subtitle: editHasVoiceRef.value
+        ? "已绑定克隆干声"
+        : `${editVoiceLanguage.value === "ja" ? "日语" : "中文"} · ${selectedVoicePresetLabel.value}`,
+      done: Boolean(editId.value),
+      busy: auditionLoading.value || saving.value,
+    });
+  }
+
+  return steps;
+});
+
+const activeStepId = computed<CastWizardStepId>(() => {
+  if (wizardSteps.value.some((s) => s.id === currentStep.value)) {
+    return currentStep.value;
+  }
+  return wizardSteps.value[wizardSteps.value.length - 1]?.id || "setup";
+});
+
+const activeStepIndex = computed(() => {
+  const idx = wizardSteps.value.findIndex((s) => s.id === activeStepId.value);
+  return idx >= 0 ? idx : 0;
+});
+
+const activeStepSpec = computed(
+  () => wizardSteps.value[activeStepIndex.value] || wizardSteps.value[0] || null,
+);
+
+const prevStepSpec = computed(
+  () => wizardSteps.value[activeStepIndex.value - 1] || null,
+);
+
+const nextStepSpec = computed(
+  () => wizardSteps.value[activeStepIndex.value + 1] || null,
+);
+
+const isFirstStep = computed(() => activeStepIndex.value <= 0);
+const isLastStep = computed(
+  () => activeStepIndex.value >= wizardSteps.value.length - 1,
+);
+
+const validImageCount = computed(
+  () => editImages.value.filter((i) => Boolean(i.data_url)).length,
+);
+
+const canQuickSave = computed(
+  () => !isLastStep.value && validImageCount.value > 0,
+);
+
+function goToStep(stepId: CastWizardStepId) {
+  if (!wizardSteps.value.some((s) => s.id === stepId)) return;
+  currentStep.value = stepId;
+  if (editorBodyRef.value) {
+    editorBodyRef.value.scrollTop = 0;
+  }
+}
+
+function goPrevStep() {
+  if (prevStepSpec.value) {
+    goToStep(prevStepSpec.value.id);
+  }
+}
+
+function goNextStep() {
+  if (nextStepSpec.value) {
+    goToStep(nextStepSpec.value.id);
+  }
+}
 
 const generationStatusMessage = computed(() => {
   if (heroGenerating.value) {
@@ -675,6 +892,10 @@ function resetDraft(category: ColabOneAnimeCastCategory = activeCategory.value) 
         : ["side", "back", "expression_happy"];
   viewUploadRole.value =
     category === "scene" ? "scene_wide" : category === "prop" ? "prop_main" : "front";
+  currentStep.value = "setup";
+  if (editorBodyRef.value) {
+    editorBodyRef.value.scrollTop = 0;
+  }
   refreshOfflineInspirations();
 }
 
@@ -701,10 +922,27 @@ async function selectCastItem(item: ColabOneAnimeCastRecord) {
   editVoiceRefDataUrl.value = "";
   editHasVoiceRef.value = Boolean(item.has_voice_ref);
   editClearVoiceRef.value = false;
+  editImages.value = [];
   heroCandidates.value = [];
   selectedHeroId.value = "";
   feedback.value = null;
   advancedVoiceOpen.value = Boolean(item.has_voice_ref || item.voice_prompt);
+  targetViews.value =
+    editCategory.value === "scene"
+      ? ["scene_wide"]
+      : editCategory.value === "prop"
+        ? ["prop_detail"]
+        : ["side", "back", "expression_happy"];
+  viewUploadRole.value =
+    editCategory.value === "scene"
+      ? "scene_wide"
+      : editCategory.value === "prop"
+        ? "prop_main"
+        : "front";
+  currentStep.value = "views";
+  if (editorBodyRef.value) {
+    editorBodyRef.value.scrollTop = 0;
+  }
 
   const hydrated: Array<ColabOneAnimeCastImageItem & { data_url?: string }> = [];
   for (const img of item.images || []) {
@@ -916,7 +1154,7 @@ async function handleGenerateHeroCandidates() {
   if (!prompt) {
     feedback.value = {
       tone: "warning",
-      text: "请先填写外貌/场景描述，或点选上方一条灵感胶囊！",
+      text: "请先在第 1 步填写外貌/场景描述，或点选一条灵感胶囊后再生成！",
     };
     return;
   }
@@ -952,7 +1190,7 @@ async function handleGenerateHeroCandidates() {
     syncHeroIntoEditImages(list[0]);
     feedback.value = {
       tone: "success",
-      text: `已生成 ${list.length} 张主定妆候选！点选最满意的 1 张（可先局部微调），再点击下方「② 锁定生成其余多视角」。`,
+      text: `已生成 ${list.length} 张主定妆候选！点选最满意的 1 张（可先画笔微调），再点击右下角「下一步」扩展多视角或直接保存。`,
     };
   } catch (err) {
     feedback.value = {
@@ -973,8 +1211,9 @@ async function handleGenerateTurnaroundViews() {
   if (!anchor && !prompt) {
     feedback.value = {
       tone: "warning",
-      text: "请先完成第 1 步生成/上传 1 张主定妆照作为锁脸锚点",
+      text: "请先在第 2 步生成或上传 1 张主定妆照作为锁脸锚点",
     };
+    goToStep("hero");
     return;
   }
   const roles = [...targetViews.value];
@@ -1018,7 +1257,10 @@ async function handleGenerateTurnaroundViews() {
     }
     feedback.value = {
       tone: "success",
-      text: `已锁定主定妆照生成 ${views.length} 张多视角定妆！满意后别忘了点右下角「保存资产」。`,
+      text:
+        editCategory.value === "character"
+          ? `已锁定主定妆照生成 ${views.length} 张多视角定妆！可以点「下一步」配置配音，或直接保存资产。`
+          : `已锁定主图生成 ${views.length} 张补充视角！满意后点右下角「保存资产」即可入库。`,
     };
   } catch (err) {
     feedback.value = {
@@ -1175,6 +1417,9 @@ async function handleSaveAsset(pickAfterSave = false): Promise<ColabOneAnimeCast
       tone: "warning",
       text: "请先给角色/场景起个名字（如：林渊 · 银发剑士）",
     };
+    if (activeStepId.value !== "setup" && !isLastStep.value) {
+      goToStep("setup");
+    }
     return null;
   }
   const validImages = editImages.value.filter((i) => i.data_url);
@@ -1183,6 +1428,9 @@ async function handleSaveAsset(pickAfterSave = false): Promise<ColabOneAnimeCast
       tone: "warning",
       text: "请至少先生成或上传 1 张定妆照",
     };
+    if (activeStepId.value !== "hero") {
+      goToStep("hero");
+    }
     return null;
   }
   saving.value = true;
@@ -1466,7 +1714,16 @@ function filterVoicePresetOption(
     </template>
 
     <div class="co-anime-cast-shell" data-testid="anime-cast-studio-modal">
-      <!-- Category Tabs + New Button -->
+      <input
+        ref="imageFileInputRef"
+        type="file"
+        accept="image/png,image/jpeg,image/webp"
+        multiple
+        style="display: none"
+        @change="onUploadImagesChange"
+      />
+
+      <!-- Category Tabs -->
       <div class="co-anime-cast-toolbar">
         <div class="co-anime-cast-tabs" role="tablist">
           <button
@@ -1501,25 +1758,32 @@ function filterVoicePresetOption(
           </button>
         </div>
 
-        <AButton
-          type="primary"
-          size="small"
-          @click="resetDraft(activeCategory)"
+        <ATag
+          v-if="pickModeLabel"
+          color="blue"
+          :bordered="false"
+          class="co-ac-toolbar-pick-tag"
         >
-          <template #icon><PhPlus :size="14" /></template>
-          {{
-            activeCategory === "scene"
-              ? "新建场景"
-              : activeCategory === "prop"
-                ? "新建道具"
-                : "捏一个新角色"
-          }}
-        </AButton>
+          选择模式 · {{ pickModeLabel }}
+        </ATag>
       </div>
 
       <div class="co-anime-cast-grid">
         <!-- Left Sidebar: Saved Cast Library -->
         <aside class="co-anime-cast-list-pane">
+          <AButton
+            v-if="Boolean(editId)"
+            type="primary"
+            size="small"
+            block
+            class="co-ac-sidebar-new-btn"
+            data-testid="anime-cast-new-asset-btn"
+            @click="resetDraft(activeCategory)"
+          >
+            <template #icon><PhPlus :size="14" /></template>
+            {{ newAssetBtnLabel }}
+          </AButton>
+
           <div class="co-ac-search-wrap">
             <AInput
               v-model:value="searchQuery"
@@ -1609,716 +1873,1116 @@ function filterVoicePresetOption(
           </div>
         </aside>
 
-        <!-- Right Editor Pane -->
+        <!-- Right Editor Pane: Pinned Stepper Header + Focused Single-Step Body -->
         <section class="co-anime-cast-editor">
-          <AAlert
-            v-if="feedback"
-            :type="feedback.tone"
-            show-icon
-            closable
-            :message="feedback.text"
-            @close="feedback = null"
-          />
-
-          <!-- Basic Identity Row -->
-          <div class="co-anime-form-row-2">
-            <label class="co-anime-field">
-              <span class="co-ac-label-row">
-                <span>{{
-                  editCategory === "scene"
-                    ? "场景名称"
-                    : editCategory === "prop"
-                      ? "道具名称"
-                      : "角色名称"
-                }}</span>
-              </span>
-              <AInput
-                v-model:value="editName"
-                placeholder="例如：林渊（银发剑士）/ 樱花天台"
-              />
-            </label>
-            <div class="co-anime-field">
-              <span class="co-ac-label-row">
-                <span>2D 画风锚点</span>
-                <ColabOneHelpBadge
-                  title="2D 画风锚点是什么意思？"
-                  content="决定生成定妆照和后续分镜的整体绘画风格，不会跑偏成 3D 塑料感。"
-                  :items="[
-                    { label: '日系赛璐璐', desc: '经典日本 TV 番剧风格：线条锐利清晰、色块平涂干净明快（类似常见热血/日常日漫）。' },
-                    { label: '国漫厚涂光影', desc: '精致国漫电影/壁纸风格：强调层次笔触、氛围光效、景深与大片打光质感。' }
-                  ]"
-                  tip="新手推荐：想人物线条最稳定不易糊，选默认的「日系赛璐璐」。"
-                />
-              </span>
-              <ASelect
-                v-model:value="editStyle"
-                style="width: 100%"
-                :dropdown-match-select-width="false"
-              >
-                <ASelectOption value="jp_cel">
-                  日系赛璐璐（清晰线条 · 经典日漫番剧风）
-                </ASelectOption>
-                <ASelectOption value="cn_cinematic">
-                  国漫厚涂光影（精致笔触 · 电影氛围光效）
-                </ASelectOption>
-              </ASelect>
-            </div>
-          </div>
-
-          <!-- Dual-Track Prompt Inspiration Workshop -->
-          <div class="co-anime-section-box">
-            <div class="co-anime-section-head">
-              <strong class="co-ac-label-row">
-                <PhSparkle :size="14" weight="duotone" class="co-ac-accent-icon" />
-                <span>{{
-                  editCategory === "scene"
-                    ? "场景画面设定与灵感工坊"
-                    : editCategory === "prop"
-                      ? "道具外形设定与灵感工坊"
-                      : "角色人设与提示词灵感工坊"
-                }}</span>
-                <ColabOneHelpBadge
-                  title="不知道怎么写人设描述？"
-                  content="点选下方现成灵感胶囊就会自动填入；点「内置换一换」可免费无限刷新组合，点「AI 换一批」可调用已配置的大模型 API 创作全新设定。"
-                  tip="写好大致想法后，还可以点「AI 智能扩写」一键润色成更稳的中英双语生图提示词。"
-                />
-              </strong>
-              <div class="co-anime-section-actions">
-                <AButton
-                  size="small"
-                  :disabled="generationBusy"
-                  @click="refreshOfflineInspirations"
+          <div class="co-ac-wizard-header">
+            <div class="co-ac-mode-bar">
+              <div class="co-ac-mode-left">
+                <span
+                  class="co-ac-mode-pill"
+                  :class="editId ? 'is-edit' : 'is-new'"
                 >
-                  <template #icon><PhShuffle :size="13" /></template>
-                  内置换一换
-                </AButton>
-                <AButton
-                  v-if="externalApiAllowed"
-                  size="small"
-                  type="primary"
-                  ghost
-                  :loading="aiChipsLoading"
-                  :disabled="generationBusy"
-                  data-testid="anime-cast-ai-chips-btn"
-                  @click="refreshAIInspirations"
-                >
-                  <template #icon><PhSparkle :size="13" /></template>
-                  AI 换一批
-                </AButton>
-              </div>
-            </div>
-
-            <!-- Archetype Filter Pills (for Characters) -->
-            <div v-if="editCategory === 'character'" class="co-ac-pill-row">
-              <button
-                v-for="arch in archetypeOptions"
-                :key="arch.id"
-                type="button"
-                class="co-ac-arch-pill"
-                :class="{ 'is-active': selectedArchetype === arch.id }"
-                :disabled="generationBusy"
-                @click="selectedArchetype = arch.id"
-              >
-                {{ arch.label }}
-              </button>
-            </div>
-
-            <!-- Clickable Inspiration Chips -->
-            <div class="co-ac-chips-wrap" data-testid="anime-cast-inspiration-chips">
-              <button
-                v-for="(chip, idx) in inspirationChips"
-                :key="idx"
-                type="button"
-                class="co-ac-chip-btn"
-                :disabled="generationBusy"
-                @click="applyInspirationChip(chip)"
-              >
-                {{ chip.text }}
-              </button>
-            </div>
-
-            <!-- Main Chinese Prompt -->
-            <AInput.TextArea
-              v-model:value="editPromptZh"
-              :rows="2"
-              :disabled="generationBusy"
-              placeholder="输入发型发色、瞳色、服装配色与配饰（或直接点选上方一条灵感胶囊填入）"
-              data-testid="anime-cast-prompt-zh"
-            />
-
-            <div class="co-ac-prompt-tools-bar">
-              <div class="co-ac-prompt-tools-left">
-                <AButton
-                  v-if="externalApiAllowed"
-                  size="small"
-                  :loading="aiExpandLoading"
-                  :disabled="generationBusy"
-                  data-testid="anime-cast-ai-expand-btn"
-                  @click="handleAIExpandPrompt"
-                >
-                  <template #icon><PhMagicWand :size="13" /></template>
-                  AI 智能扩写提示词
-                </AButton>
-                <ATag v-if="editPromptEn.trim()" color="success" :bordered="false" class="co-ac-mini-tag">
-                  已含英文精细词
-                </ATag>
+                  {{ editId ? `编辑${categoryLabel}` : `新建${categoryLabel}` }}
+                </span>
+                <strong class="co-ac-mode-title">
+                  {{ editName.trim() || `新${categoryLabel}向导` }}
+                </strong>
+                <span class="co-ac-mode-meta">
+                  第 {{ activeStepIndex + 1 }}/{{ wizardSteps.length }} 步 ·
+                  {{ activeStepSpec?.title }}
+                </span>
               </div>
 
-              <button
-                type="button"
-                class="co-ac-collapse-btn"
-                @click="advancedPromptOpen = !advancedPromptOpen"
+              <APopconfirm
+                v-if="!editId && hasDraftContent"
+                title="确定清空当前草稿并重新开始吗？"
+                ok-text="清空重置"
+                cancel-text="取消"
+                :ok-button-props="{ danger: true }"
+                @confirm="resetDraft(activeCategory)"
               >
-                <PhCaretDown v-if="advancedPromptOpen" :size="12" />
-                <PhCaretRight v-else :size="12" />
-                <span>高级提示词与画幅（{{ editAspectRatio }}）</span>
-              </button>
+                <AButton
+                  size="small"
+                  type="text"
+                  class="co-ac-reset-draft-btn"
+                  :disabled="generationBusy"
+                  data-testid="anime-cast-reset-draft-btn"
+                >
+                  <template #icon><PhArrowCounterClockwise :size="13" /></template>
+                  重置草稿
+                </AButton>
+              </APopconfirm>
             </div>
 
-            <div v-if="advancedPromptOpen" class="co-ac-advanced-box">
-              <div class="co-anime-form-row-2">
-                <label class="co-anime-field">
-                  <span class="co-ac-label-row">
-                    <span>英文提示词（可选，留空自动用上方中文）</span>
-                    <ColabOneHelpBadge
-                      title="为什么提供英文提示词？"
-                      content="部分生图模型对英文细节词还原更稳；你只需写中文，点「AI 智能扩写」会自动同步生成英文词，也可以在这里微调。"
-                    />
-                  </span>
-                  <AInput.TextArea
-                    v-model:value="editPromptEn"
-                    :rows="2"
-                    placeholder="silver high ponytail anime girl, amber eyes, black and gold coat"
+            <!-- Horizontal Guided Stepper -->
+            <div
+              class="co-ac-stepper"
+              role="tablist"
+              aria-label="定妆创建步骤"
+              :style="{ '--co-step-count': String(wizardSteps.length) }"
+              data-testid="anime-cast-stepper"
+            >
+              <button
+                v-for="step in wizardSteps"
+                :key="step.id"
+                type="button"
+                role="tab"
+                class="co-ac-step-item"
+                :class="{
+                  'is-active': activeStepId === step.id,
+                  'is-done': step.done && activeStepId !== step.id,
+                  'is-busy': step.busy,
+                }"
+                :aria-selected="activeStepId === step.id"
+                :aria-current="activeStepId === step.id ? 'step' : undefined"
+                :data-testid="`anime-cast-step-${step.id}`"
+                @click="goToStep(step.id)"
+              >
+                <span class="co-ac-step-badge">
+                  <PhSpinnerGap v-if="step.busy" :size="12" class="co-spin" />
+                  <PhCheck
+                    v-else-if="step.done && activeStepId !== step.id"
+                    :size="12"
+                    weight="bold"
                   />
-                </label>
-                <div class="co-anime-field">
-                  <span class="co-ac-label-row">
-                    <span>定妆照画幅比例</span>
-                    <ColabOneHelpBadge
-                      title="定妆照画幅怎么选？"
-                      content="人物立绘推荐 3:4 或 9:16 竖图（从头到脚构图最完整），场景背景推荐 16:9 横图，道具推荐 1:1 方图。"
-                    />
+                  <span v-else>{{ step.index + 1 }}</span>
+                </span>
+                <span class="co-ac-step-text">
+                  <span class="co-ac-step-title-row">
+                    <span class="co-ac-step-title">{{ step.title }}</span>
+                    <span v-if="step.optional" class="co-ac-step-opt">可选</span>
                   </span>
-                  <ASelect
-                    v-model:value="editAspectRatio"
-                    style="width: 100%"
-                    :dropdown-match-select-width="false"
-                  >
-                    <ASelectOption value="3:4">3:4 竖版全身立绘（推荐）</ASelectOption>
-                    <ASelectOption value="9:16">9:16 漫剧竖屏</ASelectOption>
-                    <ASelectOption value="1:1">1:1 居中方图</ASelectOption>
-                    <ASelectOption value="16:9">16:9 横屏场景</ASelectOption>
-                  </ASelect>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- 5-Engine Selector -->
-          <div class="co-anime-section-box">
-            <div class="co-anime-section-head">
-              <strong class="co-ac-label-row">
-                <span>选择捏角色生图引擎（支持 SOTA 开源模型与零 GPU 第三方 API）</span>
-                <ColabOneHelpBadge
-                  title="5 款生图引擎有什么区别？"
-                  :items="[
-                    { label: 'Qwen-Image-2.1（默认）', desc: '云端 Colab 开源免费跑，2D 二次元线条最稳、多图锁脸能力极佳。' },
-                    { label: 'MiniMax-H3', desc: '云端 6 步极速出图，适合已有参考图时快速批量生成多视角。' },
-                    { label: 'FLUX.2 [dev]', desc: '云端开源，画风更偏华丽厚涂、电影光效与精细质感。' },
-                    { label: '火山方舟 Seedream', desc: '第三方官方 API，不用开 GPU，秒出 2K 高清 2D 动漫定妆照。' },
-                    { label: 'OpenAI 官方/兼容', desc: '第三方官方 API，听懂复杂穿搭和细节设定，零显卡即点即用。' }
-                  ]"
-                  tip="没启动云端 GPU 时，直接选「火山方舟 Seedream」或「OpenAI」就能立即捏角色！"
-                />
-              </strong>
-            </div>
-
-            <div class="co-ac-engine-grid">
-              <button
-                v-for="eng in engineOptions"
-                :key="eng.id"
-                type="button"
-                class="co-ac-engine-card"
-                :class="{ 'is-selected': selectedEngine === eng.id }"
-                :disabled="generationBusy"
-                :data-testid="`anime-cast-engine-${eng.id}`"
-                @click="selectedEngine = eng.id"
-              >
-                <div class="co-ac-engine-top">
-                  <span class="co-ac-engine-name">
-                    <ColabOneBrandIcon :name="eng.brand" :size="14" />
-                    <span>{{ eng.title }}</span>
+                  <span class="co-ac-step-sub" :title="step.subtitle">
+                    {{ step.subtitle }}
                   </span>
-                  <ATag
-                    :bordered="false"
-                    :color="eng.isApi ? 'green' : eng.id === 'colab_qwen21' ? 'blue' : 'default'"
-                    class="co-ac-mini-tag"
-                  >
-                    {{ eng.badge }}
-                  </ATag>
-                </div>
-                <p class="co-ac-engine-desc">{{ eng.desc }}</p>
-                <div class="co-ac-engine-foot">
-                  <span
-                    class="co-ac-engine-status"
-                    :class="eng.ready ? 'is-ready' : 'is-pending'"
-                    @click.stop="
-                      !eng.ready && eng.isApi
-                        ? emit(
-                            'open-provider-config',
-                            eng.id === 'api_openai' ? 'openai' : 'volcengine',
-                          )
-                        : (selectedEngine = eng.id)
-                    "
-                  >
-                    <PhCheckCircle v-if="eng.ready" :size="12" weight="fill" />
-                    <span>
-                      {{
-                        eng.ready
-                          ? "已就绪"
-                          : eng.isApi
-                            ? "去配置 API Key"
-                            : "需先启动云端 GPU"
-                      }}
-                    </span>
-                  </span>
-                </div>
+                </span>
               </button>
             </div>
-          </div>
 
-          <!-- Two-Step Curated Portrait Generation Studio -->
-          <div class="co-anime-section-box">
             <AAlert
               v-if="generationStatusMessage"
               type="info"
               show-icon
               :message="generationStatusMessage"
             />
-            <!-- Step 1: Pick Hero Candidate or Upload -->
-            <div class="co-anime-section-head">
-              <strong class="co-ac-label-row">
-                <span>第 1 步：生成主定妆候选（或上传已有定妆照）</span>
-                <ColabOneHelpBadge
-                  title="为什么要先挑 1 张主定妆照？"
-                  content="像电影选角一样，先出 2 到 4 张正面方案挑出最满意的颜值与服装（还可以先局部微调头发、瞳色或服饰），锁定它之后再生成侧面、背面和表情，全套人物才不会长变样。"
-                />
-              </strong>
-              <div class="co-anime-section-actions">
-                <ASelect
-                  v-model:value="heroCount"
-                  size="small"
-                  style="width: 96px"
-                  :disabled="generationBusy"
-                  :dropdown-match-select-width="false"
-                >
-                  <ASelectOption :value="2">生成 2 张</ASelectOption>
-                  <ASelectOption :value="3">生成 3 张</ASelectOption>
-                  <ASelectOption :value="4">生成 4 张</ASelectOption>
-                </ASelect>
-                <AButton
-                  size="small"
-                  type="primary"
-                  :loading="heroGenerating"
-                  :disabled="generationBusy"
-                  data-testid="anime-cast-gen-hero-btn"
-                  @click="handleGenerateHeroCandidates"
-                >
-                  <template #icon>
-                    <PhSpinnerGap v-if="heroGenerating" :size="13" class="co-spin" />
-                    <PhSparkle v-else :size="13" />
-                  </template>
-                  ① 生成正面定妆候选
-                </AButton>
-                <ASelect
-                  v-model:value="viewUploadRole"
-                  size="small"
-                  style="width: 118px"
-                  :dropdown-match-select-width="false"
-                >
-                  <ASelectOption
-                    v-for="(lbl, key) in roleLabelMap"
-                    :key="key"
-                    :value="key"
-                  >
-                    {{ lbl }}
-                  </ASelectOption>
-                </ASelect>
-                <AButton size="small" @click="imageFileInputRef?.click()">
-                  <template #icon><PhUploadSimple :size="13" /></template>
-                  上传定妆照
-                </AButton>
-              </div>
-              <input
-                ref="imageFileInputRef"
-                type="file"
-                accept="image/png,image/jpeg,image/webp"
-                multiple
-                style="display: none"
-                @change="onUploadImagesChange"
-              />
-            </div>
-
-            <!-- Hero Candidates Selection Strip -->
-            <div v-if="heroCandidates.length > 0" class="co-ac-hero-strip">
-              <div class="co-ac-hero-strip-sub">
-                点选最满意的 1 张作为锁脸主定妆照（可点画笔先做局部微调，再进入第 2 步）：
-              </div>
-              <div class="co-ac-hero-grid">
-                <div
-                  v-for="(cand, idx) in heroCandidates"
-                  :key="cand.id || idx"
-                  class="co-ac-hero-card"
-                  :class="{ 'is-selected': selectedHero?.id === cand.id }"
-                  @click="selectHeroCandidate(cand)"
-                >
-                  <img
-                    :src="cand.data_url"
-                    :alt="cand.filename"
-                    class="co-ac-hero-img"
-                  />
-                  <span
-                    v-if="selectedHero?.id === cand.id"
-                    class="co-ac-hero-picked"
-                  >
-                    <PhCheck :size="12" weight="bold" />
-                    主锚点
-                  </span>
-                  <div class="co-ac-hero-float-actions" @click.stop>
-                    <button
-                      type="button"
-                      class="co-ac-icon-pill"
-                      title="放大预览"
-                      @click="openLightbox('hero', cand.id || `hero-${idx}`)"
-                    >
-                      <PhMagnifyingGlassPlus :size="13" />
-                    </button>
-                    <button
-                      type="button"
-                      class="co-ac-icon-pill"
-                      title="微调 / 局部改图"
-                      @click="openHeroFineTune(cand)"
-                    >
-                      <PhPaintBrush :size="13" />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <!-- Step 2: Anchor Primary Image & Generate Turnaround / Expressions -->
-            <div v-if="primaryAnchorImage" class="co-ac-step2-box">
-              <div class="co-anime-section-head">
-                <strong class="co-ac-label-row">
-                  <span>第 2 步：锁定主图，一键生成其余多视角 / 表情</span>
-                  <ColabOneHelpBadge
-                    title="多视角定妆照有什么用？"
-                    content="给 AI 提供正面+侧面+背面+常用表情后，角色在分镜里转身、侧脸对话、情绪爆发时依然稳定保持同一张脸和同一套衣服。"
-                  />
-                </strong>
-                <AButton
-                  size="small"
-                  type="primary"
-                  ghost
-                  :loading="viewsGenerating"
-                  :disabled="generationBusy || !targetViews.length"
-                  data-testid="anime-cast-gen-views-btn"
-                  @click="handleGenerateTurnaroundViews"
-                >
-                  <template #icon><PhArrowsClockwise :size="13" /></template>
-                  ② 锁定主图生成所选视角（{{ targetViews.length }}）
-                </AButton>
-              </div>
-              <div class="co-ac-angle-checks">
-                <ACheckbox
-                  v-for="opt in step2AngleOptions"
-                  :key="opt.id"
-                  :checked="targetViews.includes(opt.id)"
-                  :disabled="generationBusy"
-                  @change="(e: any) => toggleTargetView(opt.id, Boolean(e.target?.checked))"
-                >
-                  {{ opt.label }}
-                </ACheckbox>
-              </div>
-            </div>
-
-            <!-- Saved / Active Views Gallery -->
-            <div class="co-ac-gallery-head">
-              <span>当前定妆照画廊（已收集 {{ editImages.length }}/8 · 点画笔可随时局部微调）</span>
-            </div>
-            <div
-              v-if="editImages.length === 0"
-              class="co-anime-views-empty"
-            >
-              还没有定妆照：点上方「① 生成正面定妆候选」开始捏角色，或直接点击「上传定妆照」。
-            </div>
-            <div v-else class="co-anime-views-grid">
-              <div
-                v-for="(img, idx) in editImages"
-                :key="img.id || idx"
-                class="co-anime-view-tile"
-                :class="{ 'is-primary': idx === 0 }"
-              >
-                <div class="co-ac-view-media">
-                  <img
-                    v-if="img.data_url"
-                    :src="img.data_url"
-                    :alt="img.role"
-                    class="co-anime-view-img"
-                    @click="openLightbox('views', `view-${idx}`)"
-                  />
-                  <span v-if="idx === 0" class="co-ac-cover-badge">
-                    <PhStar :size="11" weight="fill" />
-                    主封面
-                  </span>
-                  <div class="co-ac-view-overlay-btns">
-                    <button
-                      v-if="idx > 0"
-                      type="button"
-                      class="co-ac-icon-pill"
-                      title="设为主封面"
-                      @click.stop="setAsPrimaryCover(idx)"
-                    >
-                      <PhStar :size="12" />
-                    </button>
-                    <button
-                      type="button"
-                      class="co-ac-icon-pill"
-                      title="放大预览"
-                      @click.stop="openLightbox('views', `view-${idx}`)"
-                    >
-                      <PhMagnifyingGlassPlus :size="12" />
-                    </button>
-                  </div>
-                </div>
-                <div class="co-ac-view-controls">
-                  <ASelect
-                    v-model:value="img.role"
-                    size="small"
-                    class="co-ac-role-select"
-                    :dropdown-match-select-width="false"
-                  >
-                    <ASelectOption
-                      v-for="(lbl, key) in roleLabelMap"
-                      :key="key"
-                      :value="key"
-                    >
-                      {{ lbl }}
-                    </ASelectOption>
-                  </ASelect>
-                  <div class="co-ac-view-btn-row">
-                    <AButton
-                      size="small"
-                      type="link"
-                      :disabled="generationBusy"
-                      @click="openViewFineTune(idx)"
-                    >
-                      <template #icon><PhPaintBrush :size="12" /></template>
-                      微调
-                    </AButton>
-                    <AButton
-                      size="small"
-                      type="link"
-                      :loading="regenViewIdx === idx"
-                      :disabled="generationBusy"
-                      @click="handleRegenerateSingleView(idx)"
-                    >
-                      <template #icon><PhArrowsClockwise :size="12" /></template>
-                      重绘
-                    </AButton>
-                    <AButton
-                      size="small"
-                      type="text"
-                      danger
-                      :disabled="generationBusy"
-                      aria-label="移除视图"
-                      @click="editImages.splice(idx, 1)"
-                    >
-                      <template #icon><PhTrash :size="12" /></template>
-                    </AButton>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <AAlert
+              v-if="feedback"
+              :type="feedback.tone"
+              show-icon
+              closable
+              :message="feedback.text"
+              @close="feedback = null"
+            />
           </div>
 
-          <!-- Character Voice Binding (Beginner Simple + Collapsible Advanced Cloning) -->
-          <div
-            v-if="editCategory === 'character'"
-            class="co-anime-section-box"
-          >
-            <div class="co-anime-section-head">
-              <strong class="co-ac-label-row">
-                <PhMicrophone :size="14" class="co-ac-accent-icon" />
-                <span>角色专属配音</span>
-                <ColabOneHelpBadge
-                  title="角色专属配音怎么用？"
-                  content="给角色选好默认语言和声优音色后，只要这个角色在分镜里说话，系统就会自动用同一副声音配音。需要更像某段真人/动漫声线时，展开下方「高级配音与声音克隆」即可上传 3-10 秒干声。"
-                />
-              </strong>
-              <div class="co-anime-section-actions">
-                <AButton
-                  size="small"
-                  :loading="auditionLoading"
-                  :disabled="!canUseGpu"
-                  @click="handleAuditionVoice"
-                >
-                  <template #icon>
-                    <PhStop v-if="auditionPlaying" :size="13" />
-                    <PhPlay v-else :size="13" />
-                  </template>
-                  {{ auditionPlaying ? "停止试听" : t("anime.castAuditionBtn") }}
-                </AButton>
-              </div>
-            </div>
-
-            <!-- Simple Primary Voice Row -->
-            <div class="co-anime-form-row-2">
-              <div class="co-anime-field">
-                <span>默认配音语种</span>
-                <ASelect
-                  v-model:value="editVoiceLanguage"
-                  style="width: 100%"
-                  :dropdown-match-select-width="false"
-                >
-                  <ASelectOption value="zh">中文（国漫配音）</ASelectOption>
-                  <ASelectOption value="ja">日语（日番声优）</ASelectOption>
-                </ASelect>
-              </div>
-
-              <div class="co-anime-field">
-                <span>声优音色预设</span>
-                <ASelect
-                  v-model:value="editVoicePreset"
-                  show-search
-                  :filter-option="filterVoicePresetOption"
-                  style="width: 100%"
-                  :dropdown-match-select-width="false"
-                >
-                  <ASelectOption
-                    v-for="p in sortedVoicePresets"
-                    :key="p.id"
-                    :value="p.id"
-                    :label="`${p.name}${p.style ? ` · ${p.style}` : ''}`"
-                  >
-                    {{ p.name }}{{ p.style ? ` · ${p.style}` : "" }}
-                  </ASelectOption>
-                </ASelect>
-              </div>
-            </div>
-
-            <!-- Collapsible Advanced Voice & Cloning Section -->
-            <div class="co-ac-adv-toggle-row">
-              <button
-                type="button"
-                class="co-ac-collapse-btn"
-                @click="advancedVoiceOpen = !advancedVoiceOpen"
-              >
-                <PhSlidersHorizontal :size="13" />
-                <span>高级配音引擎与声音克隆</span>
-                <ATag v-if="editHasVoiceRef" color="purple" :bordered="false" class="co-ac-mini-tag">
-                  已绑定克隆干声
-                </ATag>
-                <PhCaretDown v-if="advancedVoiceOpen" :size="12" />
-                <PhCaretRight v-else :size="12" />
-              </button>
-            </div>
-
-            <div v-if="advancedVoiceOpen" class="co-ac-advanced-box">
+          <div ref="editorBodyRef" class="co-ac-step-body">
+            <!-- STEP 1: Setup Identity, Style, Prompt & Engine -->
+            <template v-if="activeStepId === 'setup'">
               <div class="co-anime-form-row-2">
+                <label class="co-anime-field">
+                  <span class="co-ac-label-row">
+                    <span>{{
+                      editCategory === "scene"
+                        ? "场景名称"
+                        : editCategory === "prop"
+                          ? "道具名称"
+                          : "角色名称"
+                    }}</span>
+                  </span>
+                  <AInput
+                    v-model:value="editName"
+                    placeholder="例如：林渊（银发剑士）/ 樱花天台"
+                  />
+                </label>
                 <div class="co-anime-field">
                   <span class="co-ac-label-row">
-                    <span>配音引擎</span>
+                    <span>2D 画风锚点</span>
                     <ColabOneHelpBadge
-                      title="配音引擎是什么？"
-                      content="决定用哪套 AI 语音合成模型给角色配音。默认引擎对中日二次元情绪表现很稳，通常无需修改。"
+                      title="2D 画风锚点是什么意思？"
+                      content="决定生成定妆照和后续分镜的整体绘画风格，不会跑偏成 3D 塑料感。"
+                      :items="[
+                        { label: '日系赛璐璐', desc: '经典日本 TV 番剧风格：线条锐利清晰、色块平涂干净明快（类似常见热血/日常日漫）。' },
+                        { label: '国漫厚涂光影', desc: '精致国漫电影/壁纸风格：强调层次笔触、氛围光效、景深与大片打光质感。' }
+                      ]"
+                      tip="新手推荐：想人物线条最稳定不易糊，选默认的「日系赛璐璐」。"
                     />
                   </span>
                   <ASelect
-                    v-model:value="editTtsEngine"
+                    v-model:value="editStyle"
                     style="width: 100%"
                     :dropdown-match-select-width="false"
                   >
-                    <ASelectOption
-                      v-for="eng in availableTtsEngines"
-                      :key="eng.id"
-                      :value="eng.id"
-                    >
-                      {{ eng.name }}
+                    <ASelectOption value="jp_cel">
+                      日系赛璐璐（清晰线条 · 经典日漫番剧风）
+                    </ASelectOption>
+                    <ASelectOption value="cn_cinematic">
+                      国漫厚涂光影（精致笔触 · 电影氛围光效）
                     </ASelectOption>
                   </ASelect>
                 </div>
-
-                <label class="co-anime-field">
-                  <span class="co-ac-label-row">
-                    <span>声线风格补充（可选）</span>
-                    <ColabOneHelpBadge
-                      title="声线风格补充"
-                      content="用简短中文描述说话气质（如清冷、语速偏慢、带笑意），让配音更有角色辨识度。"
-                    />
-                  </span>
-                  <AInput
-                    v-model:value="editVoicePrompt"
-                    placeholder="例如：清冷少年音、语速克制、带轻微呼吸感"
-                  />
-                </label>
               </div>
 
-              <div class="co-anime-field">
-                <span class="co-ac-label-row">
-                  <span>专属声音克隆参考音频（可选 3-10 秒无背景音干声）</span>
-                  <ColabOneHelpBadge
-                    title="什么是声音克隆参考干声？"
-                    content="上传一段 3 到 10 秒没有背景音乐的清晰人声，AI 会直接复刻这个音色来念所有台词；也可以从 ColabOne 声音素材库直接选取。"
-                  />
-                </span>
-                <div class="co-anime-voice-upload-row">
-                  <AButton size="small" @click="voiceFileInputRef?.click()">
-                    <template #icon><PhUploadSimple :size="13" /></template>
-                    {{ editHasVoiceRef ? "更换参考音" : "上传参考音 WAV/MP3" }}
-                  </AButton>
-                  <AButton
-                    size="small"
-                    type="primary"
-                    ghost
-                    @click="audioLibPickerOpen = true"
+              <!-- Dual-Track Prompt Inspiration Workshop -->
+              <div class="co-anime-section-box">
+                <div class="co-anime-section-head">
+                  <strong class="co-ac-label-row">
+                    <PhSparkle :size="14" weight="duotone" class="co-ac-accent-icon" />
+                    <span>{{
+                      editCategory === "scene"
+                        ? "场景画面设定与灵感工坊"
+                        : editCategory === "prop"
+                          ? "道具外形设定与灵感工坊"
+                          : "角色人设与提示词灵感工坊"
+                    }}</span>
+                    <ColabOneHelpBadge
+                      title="不知道怎么写人设描述？"
+                      content="点选下方现成灵感胶囊就会自动填入；点「内置换一换」可免费无限刷新组合，点「AI 换一批」可调用已配置的大模型 API 创作全新设定。"
+                      tip="写好大致想法后，还可以点「AI 智能扩写」一键润色成更稳的中英双语生图提示词。"
+                    />
+                  </strong>
+                  <div class="co-anime-section-actions">
+                    <AButton
+                      size="small"
+                      :disabled="generationBusy"
+                      @click="refreshOfflineInspirations"
+                    >
+                      <template #icon><PhShuffle :size="13" /></template>
+                      内置换一换
+                    </AButton>
+                    <AButton
+                      v-if="externalApiAllowed"
+                      size="small"
+                      type="primary"
+                      ghost
+                      :loading="aiChipsLoading"
+                      :disabled="generationBusy"
+                      data-testid="anime-cast-ai-chips-btn"
+                      @click="refreshAIInspirations"
+                    >
+                      <template #icon><PhSparkle :size="13" /></template>
+                      AI 换一批
+                    </AButton>
+                  </div>
+                </div>
+
+                <div v-if="editCategory === 'character'" class="co-ac-pill-row">
+                  <button
+                    v-for="arch in archetypeOptions"
+                    :key="arch.id"
+                    type="button"
+                    class="co-ac-arch-pill"
+                    :class="{ 'is-active': selectedArchetype === arch.id }"
+                    :disabled="generationBusy"
+                    @click="selectedArchetype = arch.id"
                   >
-                    <template #icon><PhMusicNotes :size="13" /></template>
-                    {{ t("audioLib.pickFromLibraryBtn") }}
-                  </AButton>
-                  <AButton
-                    v-if="editHasVoiceRef"
-                    size="small"
-                    type="text"
-                    danger
-                    @click="handleClearVoiceRef"
+                    {{ arch.label }}
+                  </button>
+                </div>
+
+                <div class="co-ac-chips-wrap" data-testid="anime-cast-inspiration-chips">
+                  <button
+                    v-for="(chip, idx) in inspirationChips"
+                    :key="idx"
+                    type="button"
+                    class="co-ac-chip-btn"
+                    :disabled="generationBusy"
+                    @click="applyInspirationChip(chip)"
                   >
-                    清除参考音
-                  </AButton>
-                  <span class="co-anime-voice-fname">
-                    {{
-                      editVoiceRefFilename ||
-                      (editHasVoiceRef ? "已绑定参考音" : "未上传（使用上方声优预设）")
-                    }}
-                  </span>
-                  <input
-                    ref="voiceFileInputRef"
-                    type="file"
-                    accept="audio/wav,audio/mpeg,audio/mp3,audio/flac,audio/ogg,audio/mp4"
-                    style="display: none"
-                    @change="onUploadVoiceRefChange"
-                  />
+                    {{ chip.text }}
+                  </button>
+                </div>
+
+                <AInput.TextArea
+                  v-model:value="editPromptZh"
+                  :rows="2"
+                  :disabled="generationBusy"
+                  placeholder="输入发型发色、瞳色、服装配色与配饰（或直接点选上方一条灵感胶囊填入）"
+                  data-testid="anime-cast-prompt-zh"
+                />
+
+                <div class="co-ac-prompt-tools-bar">
+                  <div class="co-ac-prompt-tools-left">
+                    <AButton
+                      v-if="externalApiAllowed"
+                      size="small"
+                      :loading="aiExpandLoading"
+                      :disabled="generationBusy"
+                      data-testid="anime-cast-ai-expand-btn"
+                      @click="handleAIExpandPrompt"
+                    >
+                      <template #icon><PhMagicWand :size="13" /></template>
+                      AI 智能扩写提示词
+                    </AButton>
+                    <ATag
+                      v-if="editPromptEn.trim()"
+                      color="success"
+                      :bordered="false"
+                      class="co-ac-mini-tag"
+                    >
+                      已含英文精细词
+                    </ATag>
+                  </div>
+
+                  <button
+                    type="button"
+                    class="co-ac-collapse-btn"
+                    @click="advancedPromptOpen = !advancedPromptOpen"
+                  >
+                    <PhCaretDown v-if="advancedPromptOpen" :size="12" />
+                    <PhCaretRight v-else :size="12" />
+                    <span>高级提示词与画幅（{{ editAspectRatio }}）</span>
+                  </button>
+                </div>
+
+                <div v-if="advancedPromptOpen" class="co-ac-advanced-box">
+                  <div class="co-anime-form-row-2">
+                    <div class="co-anime-field">
+                      <span class="co-ac-label-row">
+                        <span>英文提示词（可选，留空自动用上方中文）</span>
+                        <ColabOneHelpBadge
+                          title="为什么提供英文提示词？"
+                          content="部分生图模型对英文细节词还原更稳；你只需写中文，点「AI 智能扩写」会自动同步生成英文词，也可以在这里微调。"
+                        />
+                      </span>
+                      <AInput.TextArea
+                        v-model:value="editPromptEn"
+                        :rows="2"
+                        placeholder="silver high ponytail anime girl, amber eyes, black and gold coat"
+                      />
+                    </div>
+                    <div class="co-anime-field">
+                      <span class="co-ac-label-row">
+                        <span>定妆照画幅比例</span>
+                        <ColabOneHelpBadge
+                          title="定妆照画幅怎么选？"
+                          content="人物立绘推荐 3:4 或 9:16 竖图（从头到脚构图最完整），场景背景推荐 16:9 横图，道具推荐 1:1 方图。"
+                        />
+                      </span>
+                      <ASelect
+                        v-model:value="editAspectRatio"
+                        style="width: 100%"
+                        :dropdown-match-select-width="false"
+                      >
+                        <ASelectOption value="3:4">3:4 竖版全身立绘（推荐）</ASelectOption>
+                        <ASelectOption value="9:16">9:16 漫剧竖屏</ASelectOption>
+                        <ASelectOption value="1:1">1:1 居中方图</ASelectOption>
+                        <ASelectOption value="16:9">16:9 横屏场景</ASelectOption>
+                      </ASelect>
+                    </div>
+                  </div>
                 </div>
               </div>
 
-              <label v-if="editHasVoiceRef" class="co-anime-field">
-                <span>参考音对应台词文本（声音克隆引擎必填）</span>
-                <AInput
-                  v-model:value="editVoiceRefText"
-                  placeholder="请逐字填写上传的 3-10 秒参考音频中所说的完整台词"
-                />
-              </label>
-            </div>
+              <!-- 5-Engine Selector -->
+              <div class="co-anime-section-box">
+                <div class="co-anime-section-head">
+                  <strong class="co-ac-label-row">
+                    <span>选择生图引擎（支持 SOTA 开源模型与零 GPU 第三方 API）</span>
+                    <ColabOneHelpBadge
+                      title="5 款生图引擎有什么区别？"
+                      :items="[
+                        { label: 'Qwen-Image-2.1（默认）', desc: '云端 Colab 开源免费跑，2D 二次元线条最稳、多图锁脸能力极佳。' },
+                        { label: 'MiniMax-H3', desc: '云端 6 步极速出图，适合已有参考图时快速批量生成多视角。' },
+                        { label: 'FLUX.2 [dev]', desc: '云端开源，画风更偏华丽厚涂、电影光效与精细质感。' },
+                        { label: '火山方舟 Seedream', desc: '第三方官方 API，不用开 GPU，秒出 2K 高清 2D 动漫定妆照。' },
+                        { label: 'OpenAI 官方/兼容', desc: '第三方官方 API，听懂复杂穿搭和细节设定，零显卡即点即用。' }
+                      ]"
+                      tip="如果准备直接上传本地定妆照，可跳过选引擎直接点「下一步」。"
+                    />
+                  </strong>
+                </div>
+
+                <div class="co-ac-engine-grid">
+                  <button
+                    v-for="eng in engineOptions"
+                    :key="eng.id"
+                    type="button"
+                    class="co-ac-engine-card"
+                    :class="{ 'is-selected': selectedEngine === eng.id }"
+                    :disabled="generationBusy"
+                    :data-testid="`anime-cast-engine-${eng.id}`"
+                    @click="selectedEngine = eng.id"
+                  >
+                    <div class="co-ac-engine-top">
+                      <span class="co-ac-engine-name">
+                        <ColabOneBrandIcon :name="eng.brand" :size="14" />
+                        <span>{{ eng.title }}</span>
+                      </span>
+                      <ATag
+                        :bordered="false"
+                        :color="eng.isApi ? 'green' : eng.id === 'colab_qwen21' ? 'blue' : 'default'"
+                        class="co-ac-mini-tag"
+                      >
+                        {{ eng.badge }}
+                      </ATag>
+                    </div>
+                    <p class="co-ac-engine-desc">{{ eng.desc }}</p>
+                    <div class="co-ac-engine-foot">
+                      <span
+                        class="co-ac-engine-status"
+                        :class="eng.ready ? 'is-ready' : 'is-pending'"
+                        @click.stop="
+                          !eng.ready && eng.isApi
+                            ? emit(
+                                'open-provider-config',
+                                eng.id === 'api_openai' ? 'openai' : 'volcengine',
+                              )
+                            : (selectedEngine = eng.id)
+                        "
+                      >
+                        <PhCheckCircle v-if="eng.ready" :size="12" weight="fill" />
+                        <span>
+                          {{
+                            eng.ready
+                              ? "已就绪"
+                              : eng.isApi
+                                ? "去配置 API Key"
+                                : "需先启动云端 GPU"
+                          }}
+                        </span>
+                      </span>
+                    </div>
+                  </button>
+                </div>
+              </div>
+            </template>
+
+            <!-- STEP 2: Generate Hero Candidates or Upload Primary Image -->
+            <template v-else-if="activeStepId === 'hero'">
+              <!-- Compact Step 1 Context Summary -->
+              <div class="co-ac-context-strip">
+                <div class="co-ac-context-info">
+                  <ATag :bordered="false" color="blue" class="co-ac-mini-tag">
+                    {{ editStyle === "cn_cinematic" ? "国漫厚涂" : "日系赛璐璐" }}
+                  </ATag>
+                  <ATag :bordered="false" class="co-ac-mini-tag">
+                    {{ editAspectRatio }}
+                  </ATag>
+                  <span
+                    class="co-ac-context-prompt"
+                    :class="{ 'is-empty': !(editPromptZh.trim() || editPromptEn.trim()) }"
+                    :title="editPromptZh.trim() || editPromptEn.trim() || '尚未填写描述'"
+                  >
+                    {{
+                      editPromptZh.trim() ||
+                      editPromptEn.trim() ||
+                      "未填文字设定（如仅上传本地定妆照可直接上传）"
+                    }}
+                  </span>
+                </div>
+                <div class="co-ac-context-actions">
+                  <ASelect
+                    v-model:value="selectedEngine"
+                    size="small"
+                    class="co-ac-inline-engine-select"
+                    :disabled="generationBusy"
+                    :dropdown-match-select-width="false"
+                  >
+                    <ASelectOption
+                      v-for="eng in engineOptions"
+                      :key="eng.id"
+                      :value="eng.id"
+                    >
+                      {{ eng.title }}{{ eng.ready ? "" : "（未就绪）" }}
+                    </ASelectOption>
+                  </ASelect>
+                  <AButton size="small" type="link" @click="goToStep('setup')">
+                    修改设定
+                  </AButton>
+                </div>
+              </div>
+
+              <div class="co-anime-section-box">
+                <div class="co-anime-section-head">
+                  <strong class="co-ac-label-row">
+                    <span>生成主定妆候选，或上传本地定妆照</span>
+                    <ColabOneHelpBadge
+                      title="为什么要先挑 1 张主定妆照？"
+                      content="像电影选角一样，先出 2 到 4 张正面方案挑出最满意的颜值与服装（还可以先局部微调头发、瞳色或服饰），锁定它之后再到下一步生成侧面、背面和表情，全套人物才不会长变样。"
+                    />
+                  </strong>
+                  <div class="co-anime-section-actions">
+                    <ASelect
+                      v-model:value="heroCount"
+                      size="small"
+                      style="width: 96px"
+                      :disabled="generationBusy"
+                      :dropdown-match-select-width="false"
+                    >
+                      <ASelectOption :value="2">生成 2 张</ASelectOption>
+                      <ASelectOption :value="3">生成 3 张</ASelectOption>
+                      <ASelectOption :value="4">生成 4 张</ASelectOption>
+                    </ASelect>
+                    <AButton
+                      size="small"
+                      type="primary"
+                      :loading="heroGenerating"
+                      :disabled="generationBusy"
+                      data-testid="anime-cast-gen-hero-btn"
+                      @click="handleGenerateHeroCandidates"
+                    >
+                      <template v-if="!heroGenerating" #icon>
+                        <PhSparkle :size="13" />
+                      </template>
+                      {{ heroActionLabel }}
+                    </AButton>
+                    <span class="co-ac-action-sep">或</span>
+                    <ASelect
+                      v-model:value="viewUploadRole"
+                      size="small"
+                      style="width: 112px"
+                      :dropdown-match-select-width="false"
+                    >
+                      <ASelectOption
+                        v-for="(lbl, key) in roleLabelMap"
+                        :key="key"
+                        :value="key"
+                      >
+                        {{ lbl }}
+                      </ASelectOption>
+                    </ASelect>
+                    <AButton
+                      size="small"
+                      :disabled="generationBusy"
+                      @click="imageFileInputRef?.click()"
+                    >
+                      <template #icon><PhUploadSimple :size="13" /></template>
+                      上传定妆照
+                    </AButton>
+                  </div>
+                </div>
+
+                <!-- Hero Candidates Grid -->
+                <div v-if="heroCandidates.length > 0" class="co-ac-hero-strip">
+                  <div class="co-ac-hero-strip-sub">
+                    点选最满意的 1 张作为锁脸主定妆照（点画笔可局部微调，选好后点右下角「下一步」扩展多视角）：
+                  </div>
+                  <div class="co-ac-hero-grid">
+                    <div
+                      v-for="(cand, idx) in heroCandidates"
+                      :key="cand.id || idx"
+                      class="co-ac-hero-card"
+                      :class="{ 'is-selected': selectedHero?.id === cand.id }"
+                      @click="selectHeroCandidate(cand)"
+                    >
+                      <img
+                        :src="cand.data_url"
+                        :alt="cand.filename"
+                        class="co-ac-hero-img"
+                      />
+                      <span
+                        v-if="selectedHero?.id === cand.id"
+                        class="co-ac-hero-picked"
+                      >
+                        <PhCheck :size="12" weight="bold" />
+                        主锚点
+                      </span>
+                      <div class="co-ac-hero-float-actions" @click.stop>
+                        <button
+                          type="button"
+                          class="co-ac-icon-pill"
+                          title="放大预览"
+                          @click="openLightbox('hero', cand.id || `hero-${idx}`)"
+                        >
+                          <PhMagnifyingGlassPlus :size="13" />
+                        </button>
+                        <button
+                          type="button"
+                          class="co-ac-icon-pill"
+                          title="微调 / 局部改图"
+                          @click="openHeroFineTune(cand)"
+                        >
+                          <PhPaintBrush :size="13" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Locked Uploaded / Existing Primary Portrait Showcase -->
+                <div v-else-if="primaryAnchorImage" class="co-ac-locked-hero-card">
+                  <div class="co-ac-locked-hero-media">
+                    <img
+                      :src="primaryAnchorImage"
+                      alt="主定妆照"
+                      class="co-ac-locked-hero-img"
+                      @click="
+                        primaryAnchorViewIndex >= 0 &&
+                          openLightbox('views', `view-${primaryAnchorViewIndex}`)
+                      "
+                    />
+                    <span class="co-ac-hero-picked">
+                      <PhCheck :size="12" weight="bold" />
+                      当前主锚点
+                    </span>
+                  </div>
+                  <div class="co-ac-locked-hero-meta">
+                    <strong>已锁定主定妆照</strong>
+                    <p>
+                      {{
+                        validImageCount > 1
+                          ? `画廊共收集 ${validImageCount} 张视角图。你可以直接进入「下一步」继续扩展或管理多视角，也可以点上方按钮重新生成候选替换主图。`
+                          : "这张主图将作为锁脸锚点。你可以先局部微调，或直接点右下角「下一步」生成多视角与表情。"
+                      }}
+                    </p>
+                    <div class="co-ac-locked-hero-btns">
+                      <AButton
+                        v-if="primaryAnchorViewIndex >= 0"
+                        size="small"
+                        @click="openLightbox('views', `view-${primaryAnchorViewIndex}`)"
+                      >
+                        <template #icon><PhMagnifyingGlassPlus :size="13" /></template>
+                        放大预览
+                      </AButton>
+                      <AButton
+                        v-if="primaryAnchorViewIndex >= 0"
+                        size="small"
+                        :disabled="generationBusy"
+                        @click="openViewFineTune(primaryAnchorViewIndex)"
+                      >
+                        <template #icon><PhPaintBrush :size="13" /></template>
+                        局部微调
+                      </AButton>
+                      <AButton
+                        v-if="primaryAnchorViewIndex >= 0"
+                        size="small"
+                        :loading="regenViewIdx === primaryAnchorViewIndex"
+                        :disabled="generationBusy"
+                        @click="handleRegenerateSingleView(primaryAnchorViewIndex)"
+                      >
+                        <template v-if="regenViewIdx !== primaryAnchorViewIndex" #icon>
+                          <PhArrowsClockwise :size="13" />
+                        </template>
+                        单图重绘
+                      </AButton>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Empty State before First Portrait -->
+                <div v-else class="co-anime-views-empty">
+                  还没有主定妆照：点击上方「{{ heroActionLabel }}」让 AI 绘制多张候选方案挑选，或直接点击「上传定妆照」导入本地图片。
+                </div>
+
+                <div v-if="primaryAnchorImage" class="co-ac-ready-hint">
+                  <PhCheckCircle :size="14" weight="fill" />
+                  <span>
+                    主定妆照已就绪！点右下角「下一步」可一键生成其余多视角，不需要多视角也可以点「直接保存」。
+                  </span>
+                </div>
+              </div>
+            </template>
+
+            <!-- STEP 3: Turnaround Views & Active Gallery -->
+            <template v-else-if="activeStepId === 'views'">
+              <!-- Missing Anchor Guide -->
+              <div v-if="!primaryAnchorImage" class="co-ac-prereq-card">
+                <PhWarningCircle :size="24" weight="duotone" class="co-ac-prereq-icon" />
+                <div class="co-ac-prereq-text">
+                  <strong>还没有锁定主定妆照</strong>
+                  <p>
+                    请先在第 2 步生成或上传至少 1 张主图作为锁脸锚点，再在这里一键扩展侧面、背面与表情定妆照。
+                  </p>
+                </div>
+                <div class="co-ac-prereq-actions">
+                  <AButton type="primary" size="small" @click="goToStep('hero')">
+                    前往第 2 步：{{
+                      editCategory === "scene"
+                        ? "主场景图"
+                        : editCategory === "prop"
+                          ? "道具主图"
+                          : "主定妆照"
+                    }}
+                  </AButton>
+                  <AButton size="small" @click="imageFileInputRef?.click()">
+                    <template #icon><PhUploadSimple :size="13" /></template>
+                    直接上传图片
+                  </AButton>
+                </div>
+              </div>
+
+              <template v-else>
+                <!-- Locked Anchor Reference Bar -->
+                <div class="co-ac-anchor-bar">
+                  <div class="co-ac-anchor-left">
+                    <img
+                      :src="primaryAnchorImage"
+                      alt="锁脸主锚点"
+                      class="co-ac-anchor-thumb"
+                      @click="
+                        primaryAnchorViewIndex >= 0 &&
+                          openLightbox('views', `view-${primaryAnchorViewIndex}`)
+                      "
+                    />
+                    <div class="co-ac-anchor-meta">
+                      <span class="co-ac-anchor-title">当前锁脸主锚点</span>
+                      <span class="co-ac-anchor-sub">
+                        后续生成的新视角将严格保持这张图的五官、发色与服装设定
+                      </span>
+                    </div>
+                  </div>
+                  <div class="co-ac-anchor-actions">
+                    <ASelect
+                      v-model:value="selectedEngine"
+                      size="small"
+                      class="co-ac-inline-engine-select"
+                      :disabled="generationBusy"
+                      :dropdown-match-select-width="false"
+                    >
+                      <ASelectOption
+                        v-for="eng in engineOptions"
+                        :key="eng.id"
+                        :value="eng.id"
+                      >
+                        {{ eng.title }}{{ eng.ready ? "" : "（未就绪）" }}
+                      </ASelectOption>
+                    </ASelect>
+                    <AButton
+                      v-if="primaryAnchorViewIndex >= 0"
+                      size="small"
+                      :disabled="generationBusy"
+                      @click="openViewFineTune(primaryAnchorViewIndex)"
+                    >
+                      <template #icon><PhPaintBrush :size="12" /></template>
+                      微调主图
+                    </AButton>
+                    <AButton size="small" type="link" @click="goToStep('hero')">
+                      更换主图
+                    </AButton>
+                  </div>
+                </div>
+
+                <!-- Batch Turnaround Generator -->
+                <div class="co-anime-section-box">
+                  <div class="co-anime-section-head">
+                    <strong class="co-ac-label-row">
+                      <span>{{
+                        editCategory === "scene"
+                          ? "锁定主场景，补充不同机位全景（可选）"
+                          : editCategory === "prop"
+                            ? "锁定主道具，生成细节与纹饰特写（可选）"
+                            : "锁定主图，一键生成其余多视角 / 表情（可选）"
+                      }}</span>
+                      <ColabOneHelpBadge
+                        title="多视角定妆照有什么用？"
+                        content="给 AI 提供正面+侧面+背面+常用表情后，角色在分镜里转身、侧脸对话、情绪爆发时依然稳定保持同一张脸和同一套衣服。"
+                      />
+                    </strong>
+                    <AButton
+                      size="small"
+                      type="primary"
+                      :loading="viewsGenerating"
+                      :disabled="generationBusy || !targetViews.length"
+                      data-testid="anime-cast-gen-views-btn"
+                      @click="handleGenerateTurnaroundViews"
+                    >
+                      <template v-if="!viewsGenerating" #icon>
+                        <PhArrowsClockwise :size="13" />
+                      </template>
+                      锁定主图生成所选视角（{{ targetViews.length }}）
+                    </AButton>
+                  </div>
+                  <div class="co-ac-angle-checks">
+                    <ACheckbox
+                      v-for="opt in step2AngleOptions"
+                      :key="opt.id"
+                      :checked="targetViews.includes(opt.id)"
+                      :disabled="generationBusy"
+                      @change="(e: any) => toggleTargetView(opt.id, Boolean(e.target?.checked))"
+                    >
+                      {{ opt.label }}
+                    </ACheckbox>
+                  </div>
+                </div>
+
+                <!-- Active Views Gallery -->
+                <div class="co-anime-section-box">
+                  <div class="co-anime-section-head">
+                    <strong class="co-ac-label-row">
+                      <span>当前定妆照画廊（已收集 {{ editImages.length }}/8 · 点画笔可随时局部微调）</span>
+                    </strong>
+                    <div class="co-anime-section-actions">
+                      <ASelect
+                        v-model:value="viewUploadRole"
+                        size="small"
+                        style="width: 112px"
+                        :dropdown-match-select-width="false"
+                      >
+                        <ASelectOption
+                          v-for="(lbl, key) in roleLabelMap"
+                          :key="key"
+                          :value="key"
+                        >
+                          {{ lbl }}
+                        </ASelectOption>
+                      </ASelect>
+                      <AButton
+                        size="small"
+                        :disabled="generationBusy || editImages.length >= 8"
+                        @click="imageFileInputRef?.click()"
+                      >
+                        <template #icon><PhUploadSimple :size="13" /></template>
+                        上传补充图
+                      </AButton>
+                    </div>
+                  </div>
+
+                  <div class="co-anime-views-grid">
+                    <div
+                      v-for="(img, idx) in editImages"
+                      :key="img.id || idx"
+                      class="co-anime-view-tile"
+                      :class="{ 'is-primary': idx === 0 }"
+                    >
+                      <div class="co-ac-view-media">
+                        <img
+                          v-if="img.data_url"
+                          :src="img.data_url"
+                          :alt="img.role"
+                          class="co-anime-view-img"
+                          @click="openLightbox('views', `view-${idx}`)"
+                        />
+                        <span v-if="idx === 0" class="co-ac-cover-badge">
+                          <PhStar :size="11" weight="fill" />
+                          主封面
+                        </span>
+                        <div class="co-ac-view-overlay-btns">
+                          <button
+                            v-if="idx > 0"
+                            type="button"
+                            class="co-ac-icon-pill"
+                            title="设为主封面"
+                            @click.stop="setAsPrimaryCover(idx)"
+                          >
+                            <PhStar :size="12" />
+                          </button>
+                          <button
+                            type="button"
+                            class="co-ac-icon-pill"
+                            title="放大预览"
+                            @click.stop="openLightbox('views', `view-${idx}`)"
+                          >
+                            <PhMagnifyingGlassPlus :size="12" />
+                          </button>
+                        </div>
+                      </div>
+                      <div class="co-ac-view-controls">
+                        <ASelect
+                          v-model:value="img.role"
+                          size="small"
+                          class="co-ac-role-select"
+                          :dropdown-match-select-width="false"
+                        >
+                          <ASelectOption
+                            v-for="(lbl, key) in roleLabelMap"
+                            :key="key"
+                            :value="key"
+                          >
+                            {{ lbl }}
+                          </ASelectOption>
+                        </ASelect>
+                        <div class="co-ac-view-btn-row">
+                          <AButton
+                            size="small"
+                            type="link"
+                            :disabled="generationBusy"
+                            @click="openViewFineTune(idx)"
+                          >
+                            <template #icon><PhPaintBrush :size="12" /></template>
+                            微调
+                          </AButton>
+                          <AButton
+                            size="small"
+                            type="link"
+                            :loading="regenViewIdx === idx"
+                            :disabled="generationBusy"
+                            @click="handleRegenerateSingleView(idx)"
+                          >
+                            <template v-if="regenViewIdx !== idx" #icon>
+                              <PhArrowsClockwise :size="12" />
+                            </template>
+                            重绘
+                          </AButton>
+                          <AButton
+                            size="small"
+                            type="text"
+                            danger
+                            :disabled="generationBusy"
+                            aria-label="移除视图"
+                            @click="editImages.splice(idx, 1)"
+                          >
+                            <template #icon><PhTrash :size="12" /></template>
+                          </AButton>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Inline Name Completion for Scene / Prop Final Step -->
+                <div
+                  v-if="editCategory !== 'character' && !editName.trim()"
+                  class="co-ac-inline-name-bar"
+                >
+                  <PhWarningCircle :size="15" weight="fill" class="co-ac-warn-icon" />
+                  <span>保存前请给{{ categoryLabel }}起个名字：</span>
+                  <AInput
+                    v-model:value="editName"
+                    size="small"
+                    class="co-ac-inline-name-input"
+                    :placeholder="
+                      editCategory === 'scene'
+                        ? '例如：樱花天台 · 黄昏'
+                        : '例如：星陨长剑'
+                    "
+                  />
+                </div>
+              </template>
+            </template>
+
+            <!-- STEP 4: Character Voice Binding & Final Review (Character Only) -->
+            <template v-else-if="activeStepId === 'voice' && editCategory === 'character'">
+              <!-- Pre-save Review Strip -->
+              <div class="co-ac-review-bar">
+                <div class="co-ac-review-left">
+                  <div v-if="validImageCount > 0" class="co-ac-review-thumbs">
+                    <img
+                      v-for="(img, idx) in editImages.filter((i) => i.data_url).slice(0, 4)"
+                      :key="img.id || idx"
+                      :src="img.data_url"
+                      :alt="img.role"
+                      class="co-ac-review-thumb"
+                      @click="openLightbox('views', `view-${idx}`)"
+                    />
+                  </div>
+                  <div v-else class="co-ac-review-empty-thumb">
+                    <PhWarningCircle :size="18" />
+                  </div>
+
+                  <div class="co-ac-review-meta">
+                    <div class="co-ac-review-title-row">
+                      <template v-if="editName.trim()">
+                        <strong>{{ editName.trim() }}</strong>
+                      </template>
+                      <AInput
+                        v-else
+                        v-model:value="editName"
+                        size="small"
+                        class="co-ac-inline-name-input"
+                        placeholder="保存前请输入角色名称..."
+                      />
+                      <ATag :bordered="false" class="co-ac-mini-tag">
+                        {{ editStyle === "cn_cinematic" ? "国漫厚涂" : "日系赛璐璐" }}
+                      </ATag>
+                      <ATag
+                        :bordered="false"
+                        :color="validImageCount > 0 ? 'blue' : 'warning'"
+                        class="co-ac-mini-tag"
+                      >
+                        {{
+                          validImageCount > 0
+                            ? `${validImageCount} 张定妆照`
+                            : "尚未添加定妆照"
+                        }}
+                      </ATag>
+                    </div>
+                    <span class="co-ac-review-sub">
+                      {{
+                        validImageCount > 0
+                          ? "选好角色专属声线后，点击右下角「保存资产」即可入库复用。"
+                          : "保存前还需要至少 1 张定妆照，可先返回第 2 步生成或上传。"
+                      }}
+                    </span>
+                  </div>
+                </div>
+                <AButton
+                  size="small"
+                  type="link"
+                  @click="goToStep(validImageCount > 0 ? 'views' : 'hero')"
+                >
+                  {{ validImageCount > 0 ? "管理定妆照" : "去添加定妆照" }}
+                </AButton>
+              </div>
+
+              <!-- Character Voice Binding -->
+              <div class="co-anime-section-box">
+                <div class="co-anime-section-head">
+                  <strong class="co-ac-label-row">
+                    <PhMicrophone :size="14" class="co-ac-accent-icon" />
+                    <span>角色专属配音</span>
+                    <ColabOneHelpBadge
+                      title="角色专属配音怎么用？"
+                      content="给角色选好默认语言和声优音色后，只要这个角色在分镜里说话，系统就会自动用同一副声音配音。需要更像某段真人/动漫声线时，展开下方「高级配音与声音克隆」即可上传 3-10 秒干声。"
+                    />
+                  </strong>
+                  <div class="co-anime-section-actions">
+                    <AButton
+                      size="small"
+                      :loading="auditionLoading"
+                      :disabled="!canUseGpu"
+                      @click="handleAuditionVoice"
+                    >
+                      <template v-if="!auditionLoading" #icon>
+                        <PhStop v-if="auditionPlaying" :size="13" />
+                        <PhPlay v-else :size="13" />
+                      </template>
+                      {{ auditionPlaying ? "停止试听" : t("anime.castAuditionBtn") }}
+                    </AButton>
+                  </div>
+                </div>
+
+                <div class="co-anime-form-row-2">
+                  <div class="co-anime-field">
+                    <span>默认配音语种</span>
+                    <ASelect
+                      v-model:value="editVoiceLanguage"
+                      style="width: 100%"
+                      :dropdown-match-select-width="false"
+                    >
+                      <ASelectOption value="zh">中文（国漫配音）</ASelectOption>
+                      <ASelectOption value="ja">日语（日番声优）</ASelectOption>
+                    </ASelect>
+                  </div>
+
+                  <div class="co-anime-field">
+                    <span>声优音色预设</span>
+                    <ASelect
+                      v-model:value="editVoicePreset"
+                      show-search
+                      :filter-option="filterVoicePresetOption"
+                      style="width: 100%"
+                      :dropdown-match-select-width="false"
+                    >
+                      <ASelectOption
+                        v-for="p in sortedVoicePresets"
+                        :key="p.id"
+                        :value="p.id"
+                        :label="`${p.name}${p.style ? ` · ${p.style}` : ''}`"
+                      >
+                        {{ p.name }}{{ p.style ? ` · ${p.style}` : "" }}
+                      </ASelectOption>
+                    </ASelect>
+                  </div>
+                </div>
+
+                <div class="co-ac-adv-toggle-row">
+                  <button
+                    type="button"
+                    class="co-ac-collapse-btn"
+                    @click="advancedVoiceOpen = !advancedVoiceOpen"
+                  >
+                    <PhSlidersHorizontal :size="13" />
+                    <span>高级配音引擎与声音克隆</span>
+                    <ATag
+                      v-if="editHasVoiceRef"
+                      color="purple"
+                      :bordered="false"
+                      class="co-ac-mini-tag"
+                    >
+                      已绑定克隆干声
+                    </ATag>
+                    <PhCaretDown v-if="advancedVoiceOpen" :size="12" />
+                    <PhCaretRight v-else :size="12" />
+                  </button>
+                </div>
+
+                <div v-if="advancedVoiceOpen" class="co-ac-advanced-box">
+                  <div class="co-anime-form-row-2">
+                    <div class="co-anime-field">
+                      <span class="co-ac-label-row">
+                        <span>配音引擎</span>
+                        <ColabOneHelpBadge
+                          title="配音引擎是什么？"
+                          content="决定用哪套 AI 语音合成模型给角色配音。默认引擎对中日二次元情绪表现很稳，通常无需修改。"
+                        />
+                      </span>
+                      <ASelect
+                        v-model:value="editTtsEngine"
+                        style="width: 100%"
+                        :dropdown-match-select-width="false"
+                      >
+                        <ASelectOption
+                          v-for="eng in availableTtsEngines"
+                          :key="eng.id"
+                          :value="eng.id"
+                        >
+                          {{ eng.name }}
+                        </ASelectOption>
+                      </ASelect>
+                    </div>
+
+                    <div class="co-anime-field">
+                      <span class="co-ac-label-row">
+                        <span>声线风格补充（可选）</span>
+                        <ColabOneHelpBadge
+                          title="声线风格补充"
+                          content="用简短中文描述说话气质（如清冷、语速偏慢、带笑意），让配音更有角色辨识度。"
+                        />
+                      </span>
+                      <AInput
+                        v-model:value="editVoicePrompt"
+                        placeholder="例如：清冷少年音、语速克制、带轻微呼吸感"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="co-anime-field">
+                    <span class="co-ac-label-row">
+                      <span>专属声音克隆参考音频（可选 3-10 秒无背景音干声）</span>
+                      <ColabOneHelpBadge
+                        title="什么是声音克隆参考干声？"
+                        content="上传一段 3 到 10 秒没有背景音乐的清晰人声，AI 会直接复刻这个音色来念所有台词；也可以从 ColabOne 声音素材库直接选取。"
+                      />
+                    </span>
+                    <div class="co-anime-voice-upload-row">
+                      <AButton size="small" @click="voiceFileInputRef?.click()">
+                        <template #icon><PhUploadSimple :size="13" /></template>
+                        {{ editHasVoiceRef ? "更换参考音" : "上传参考音 WAV/MP3" }}
+                      </AButton>
+                      <AButton
+                        size="small"
+                        type="primary"
+                        ghost
+                        @click="audioLibPickerOpen = true"
+                      >
+                        <template #icon><PhMusicNotes :size="13" /></template>
+                        {{ t("audioLib.pickFromLibraryBtn") }}
+                      </AButton>
+                      <AButton
+                        v-if="editHasVoiceRef"
+                        size="small"
+                        type="text"
+                        danger
+                        @click="handleClearVoiceRef"
+                      >
+                        清除参考音
+                      </AButton>
+                      <span class="co-anime-voice-fname">
+                        {{
+                          editVoiceRefFilename ||
+                          (editHasVoiceRef ? "已绑定参考音" : "未上传（使用上方声优预设）")
+                        }}
+                      </span>
+                      <input
+                        ref="voiceFileInputRef"
+                        type="file"
+                        accept="audio/wav,audio/mpeg,audio/mp3,audio/flac,audio/ogg,audio/mp4"
+                        style="display: none"
+                        @change="onUploadVoiceRefChange"
+                      />
+                    </div>
+                  </div>
+
+                  <label v-if="editHasVoiceRef" class="co-anime-field">
+                    <span>参考音对应台词文本（声音克隆引擎必填）</span>
+                    <AInput
+                      v-model:value="editVoiceRefText"
+                      placeholder="请逐字填写上传的 3-10 秒参考音频中所说的完整台词"
+                    />
+                  </label>
+                </div>
+              </div>
+            </template>
           </div>
         </section>
       </div>
@@ -2327,34 +2991,91 @@ function filterVoicePresetOption(
         <AButton @click="emit('update:open', false)">关闭</AButton>
         <div class="co-ac-footer-right">
           <AButton
-            v-if="pickModeLabel"
-            :loading="saving"
-            :disabled="generationBusy"
-            @click="handleSaveAsset(false)"
+            v-if="!isFirstStep"
+            :disabled="saving"
+            data-testid="anime-cast-prev-step-btn"
+            @click="goPrevStep"
           >
-            <template #icon><PhFloppyDisk :size="15" /></template>
-            仅保存
+            <template #icon><PhCaretLeft :size="13" /></template>
+            上一步
           </AButton>
-          <AButton
-            v-if="pickModeLabel"
-            type="primary"
-            :loading="saving"
-            :disabled="generationBusy"
-            @click="handleSaveAsset(true)"
-          >
-            <template #icon><PhCheck :size="15" /></template>
-            保存并{{ pickModeLabel }}
-          </AButton>
-          <AButton
-            v-else
-            type="primary"
-            :loading="saving"
-            :disabled="generationBusy"
-            @click="handleSaveAsset(false)"
-          >
-            <template #icon><PhFloppyDisk :size="15" /></template>
-            {{ t("anime.castSaveBtn") }}
-          </AButton>
+
+          <template v-if="!isLastStep">
+            <AButton
+              v-if="canQuickSave && !editId"
+              :loading="saving"
+              :disabled="generationBusy"
+              data-testid="anime-cast-quick-save-btn"
+              @click="handleSaveAsset(Boolean(pickModeLabel))"
+            >
+              <template v-if="!saving" #icon>
+                <PhCheck v-if="pickModeLabel" :size="14" />
+                <PhFloppyDisk v-else :size="14" />
+              </template>
+              {{ pickModeLabel ? `直接保存并${pickModeLabel}` : "直接保存" }}
+            </AButton>
+
+            <AButton
+              :type="editId && canQuickSave ? 'default' : 'primary'"
+              :disabled="saving"
+              data-testid="anime-cast-next-step-btn"
+              @click="goNextStep"
+            >
+              <span class="co-ac-btn-inline">
+                <span>下一步：{{ nextStepSpec?.title }}</span>
+                <PhCaretRight :size="13" />
+              </span>
+            </AButton>
+
+            <AButton
+              v-if="editId && canQuickSave"
+              type="primary"
+              :loading="saving"
+              :disabled="generationBusy"
+              data-testid="anime-cast-save-btn"
+              @click="handleSaveAsset(Boolean(pickModeLabel))"
+            >
+              <template v-if="!saving" #icon>
+                <PhCheck v-if="pickModeLabel" :size="14" />
+                <PhFloppyDisk v-else :size="14" />
+              </template>
+              {{ pickModeLabel ? `保存并${pickModeLabel}` : t("anime.castSaveBtn") }}
+            </AButton>
+          </template>
+
+          <template v-else>
+            <AButton
+              v-if="pickModeLabel"
+              :loading="saving"
+              :disabled="generationBusy"
+              @click="handleSaveAsset(false)"
+            >
+              <template v-if="!saving" #icon><PhFloppyDisk :size="15" /></template>
+              仅保存
+            </AButton>
+            <AButton
+              v-if="pickModeLabel"
+              type="primary"
+              :loading="saving"
+              :disabled="generationBusy"
+              data-testid="anime-cast-save-btn"
+              @click="handleSaveAsset(true)"
+            >
+              <template v-if="!saving" #icon><PhCheck :size="15" /></template>
+              保存并{{ pickModeLabel }}
+            </AButton>
+            <AButton
+              v-else
+              type="primary"
+              :loading="saving"
+              :disabled="generationBusy"
+              data-testid="anime-cast-save-btn"
+              @click="handleSaveAsset(false)"
+            >
+              <template v-if="!saving" #icon><PhFloppyDisk :size="15" /></template>
+              {{ t("anime.castSaveBtn") }}
+            </AButton>
+          </template>
         </div>
       </div>
     </div>
@@ -2515,6 +3236,12 @@ function filterVoicePresetOption(
   color: var(--co-muted);
 }
 
+.co-ac-toolbar-pick-tag {
+  margin-inline-end: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .co-anime-cast-grid {
   display: grid;
   grid-template-columns: 268px minmax(0, 1fr);
@@ -2537,6 +3264,11 @@ function filterVoicePresetOption(
   min-height: 0;
   min-width: 0;
   overflow: hidden;
+}
+
+.co-ac-sidebar-new-btn {
+  flex-shrink: 0;
+  height: 30px;
 }
 
 .co-ac-search-wrap {
@@ -2644,13 +3376,571 @@ function filterVoicePresetOption(
 .co-anime-cast-editor {
   display: flex;
   flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.co-ac-wizard-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.co-ac-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 26px;
+  min-width: 0;
+}
+
+.co-ac-mode-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.co-ac-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+
+.co-ac-mode-pill.is-new {
+  background: var(--co-selected);
+  color: var(--co-accent-strong);
+  border: 1px solid var(--co-accent);
+}
+
+.co-ac-mode-pill.is-edit {
+  background: var(--co-surface);
+  color: var(--co-secondary-text);
+  border: 1px solid var(--co-border);
+}
+
+.co-ac-mode-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--co-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+}
+
+.co-ac-mode-meta {
+  font-size: 12px;
+  color: var(--co-muted);
+  white-space: nowrap;
+}
+
+.co-ac-reset-draft-btn {
+  color: var(--co-muted);
+  flex-shrink: 0;
+}
+
+.co-ac-reset-draft-btn:hover {
+  color: var(--co-danger-text, #ef4444);
+}
+
+.co-ac-stepper {
+  display: grid;
+  grid-template-columns: repeat(var(--co-step-count, 4), minmax(0, 1fr));
+  gap: 10px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-subtle);
+  min-width: 0;
+}
+
+.co-ac-step-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+  transition:
+    border-color 0.16s ease,
+    background-color 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.co-ac-step-item:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: -10px;
+  width: 8px;
+  height: 2px;
+  transform: translateY(-50%);
+  border-radius: 999px;
+  background: var(--co-border);
+  pointer-events: none;
+}
+
+.co-ac-step-item.is-done:not(:last-child)::after {
+  background: var(--co-success);
+}
+
+.co-ac-step-item:hover {
+  background: var(--co-soft-hover);
+}
+
+.co-ac-step-item.is-active {
+  background: var(--co-surface);
+  border-color: var(--co-accent);
+  box-shadow: var(--co-card-shadow);
+}
+
+.co-ac-btn-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.co-ac-step-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  color: var(--co-muted);
+  font-size: 11.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+  transition:
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease;
+}
+
+.co-ac-step-item.is-active .co-ac-step-badge {
+  background: var(--co-accent);
+  border-color: var(--co-accent);
+  color: var(--co-on-accent);
+}
+
+.co-ac-step-item.is-done .co-ac-step-badge {
+  background: var(--co-success-bg);
+  border-color: var(--co-success-border);
+  color: var(--co-success-text);
+}
+
+.co-ac-step-item.is-busy .co-ac-step-badge {
+  background: var(--co-selected);
+  border-color: var(--co-accent);
+  color: var(--co-accent-strong);
+}
+
+.co-ac-step-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.co-ac-step-title-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.co-ac-step-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--co-secondary-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.co-ac-step-item.is-active .co-ac-step-title,
+.co-ac-step-item.is-done .co-ac-step-title {
+  color: var(--co-text);
+  font-weight: 600;
+}
+
+.co-ac-step-opt {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--co-soft-hover);
+  color: var(--co-muted);
+  font-size: 10px;
+  line-height: 1.45;
+  flex-shrink: 0;
+}
+
+.co-ac-step-sub {
+  font-size: 11px;
+  color: var(--co-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.co-ac-step-item.is-active .co-ac-step-sub {
+  color: var(--co-accent-strong);
+}
+
+.co-ac-step-body {
+  display: flex;
+  flex-direction: column;
   gap: 12px;
+  flex: 1 1 auto;
   min-height: 0;
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
   padding-right: 4px;
+}
+
+.co-ac-context-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  min-width: 0;
+}
+
+.co-ac-context-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.co-ac-context-prompt {
+  font-size: 12px;
+  color: var(--co-secondary-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.co-ac-context-prompt.is-empty {
+  color: var(--co-muted);
+  font-style: italic;
+}
+
+.co-ac-context-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.co-ac-inline-engine-select {
+  width: 162px;
+}
+
+.co-ac-action-sep {
+  font-size: 12px;
+  color: var(--co-muted);
+  padding: 0 2px;
+}
+
+.co-ac-locked-hero-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 12px;
+  border-radius: 9px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+}
+
+.co-ac-locked-hero-media {
+  position: relative;
+  width: 148px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 2px solid var(--co-accent);
+  background: var(--co-subtle);
+}
+
+.co-ac-locked-hero-img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  object-fit: cover;
+  cursor: zoom-in;
+}
+
+.co-ac-locked-hero-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.co-ac-locked-hero-meta strong {
+  font-size: 13.5px;
+  color: var(--co-text);
+}
+
+.co-ac-locked-hero-meta p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--co-secondary-text);
+  line-height: 1.55;
+}
+
+.co-ac-locked-hero-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-ac-ready-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--co-success-border);
+  background: var(--co-success-bg);
+  color: var(--co-success-text);
+  font-size: 12px;
+}
+
+.co-ac-prereq-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 30px 20px;
+  border-radius: 10px;
+  border: 1px dashed var(--co-border);
+  background: var(--co-subtle);
+}
+
+.co-ac-prereq-icon {
+  color: var(--co-warning);
+}
+
+.co-ac-prereq-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 440px;
+}
+
+.co-ac-prereq-text strong {
+  font-size: 14px;
+  color: var(--co-text);
+}
+
+.co-ac-prereq-text p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--co-secondary-text);
+  line-height: 1.5;
+}
+
+.co-ac-prereq-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-ac-anchor-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+}
+
+.co-ac-anchor-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.co-ac-anchor-thumb {
+  width: 40px;
+  height: 52px;
+  border-radius: 6px;
+  object-fit: cover;
+  border: 1.5px solid var(--co-accent);
+  cursor: zoom-in;
+  flex-shrink: 0;
+}
+
+.co-ac-anchor-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.co-ac-anchor-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--co-text);
+}
+
+.co-ac-anchor-sub {
+  font-size: 11.5px;
+  color: var(--co-muted);
+}
+
+.co-ac-anchor-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.co-ac-review-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+}
+
+.co-ac-review-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.co-ac-review-thumbs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.co-ac-review-thumb {
+  width: 38px;
+  height: 50px;
+  border-radius: 6px;
+  object-fit: cover;
+  border: 1px solid var(--co-border);
+  cursor: zoom-in;
+}
+
+.co-ac-review-empty-thumb {
+  width: 40px;
+  height: 50px;
+  border-radius: 6px;
+  border: 1px dashed var(--co-warning-border);
+  background: var(--co-warning-bg);
+  color: var(--co-warning-text);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.co-ac-review-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.co-ac-review-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+  color: var(--co-text);
+}
+
+.co-ac-review-sub {
+  font-size: 12px;
+  color: var(--co-muted);
+}
+
+.co-ac-inline-name-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--co-warning-border);
+  background: var(--co-warning-bg);
+  color: var(--co-warning-text);
+  font-size: 12.5px;
+}
+
+.co-ac-warn-icon {
+  color: var(--co-warning);
+  flex-shrink: 0;
+}
+
+.co-ac-inline-name-input {
+  width: 220px;
+  max-width: 100%;
+}
+
+.co-spin {
+  animation: co-ac-spin 1s linear infinite;
+}
+
+@keyframes co-ac-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .co-anime-form-row-2 {
@@ -2954,26 +4244,10 @@ function filterVoicePresetOption(
   background: var(--co-accent);
 }
 
-.co-ac-step2-box {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px;
-  border-radius: 8px;
-  border: 1px dashed var(--co-accent);
-  background: var(--co-surface);
-}
-
 .co-ac-angle-checks {
   display: flex;
   flex-wrap: wrap;
   gap: 8px 14px;
-}
-
-.co-ac-gallery-head {
-  font-size: 12px;
-  color: var(--co-secondary-text);
-  font-weight: 500;
 }
 
 .co-anime-views-empty {
@@ -3110,6 +4384,18 @@ function filterVoicePresetOption(
 
   .co-anime-cast-list-pane {
     max-height: 190px;
+  }
+
+  .co-ac-stepper {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .co-ac-step-item:not(:last-child)::after {
+    display: none;
+  }
+
+  .co-ac-locked-hero-card {
+    flex-direction: column;
   }
 
   .co-anime-form-row-2 {

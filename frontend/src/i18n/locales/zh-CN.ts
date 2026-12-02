@@ -3721,7 +3721,7 @@ export const zhCNMessages = {
   "anime.castUploadViewBtn": "上传参考图",
   "anime.castVoiceSection": "角色绑定配音（中日双语声优 + 声音克隆）",
   "anime.castAuditionBtn": "试听角色声线",
-  "anime.castEmpty": "暂无资产，点击「新建资产」上传定妆照或使用 AI 一键生成四视图。",
+  "anime.castEmpty": "暂无已保存资产。按右侧步骤完成定妆并点击「保存资产」，就会自动收录到这里。",
   "anime.storyboardTitle": "2D 动漫 / 漫剧全屏导演分镜工作台",
   "anime.projectNewBtn": "新建剧集",
   "anime.projectSaveBtn": "保存剧集",

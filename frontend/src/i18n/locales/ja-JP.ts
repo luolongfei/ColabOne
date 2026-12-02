@@ -3817,7 +3817,7 @@ export const jaJPMessages: ColabOneMessages = {
   "anime.castUploadViewBtn": "参考画像をアップロード",
   "anime.castVoiceSection": "キャラクター音声設定（日中プリセット + ボイスクローン）",
   "anime.castAuditionBtn": "音声を試聴",
-  "anime.castEmpty": "アセットがありません。「新規作成」から設定画をアップロードするか AI で 4 面図を生成してください。",
+  "anime.castEmpty": "保存済みアセットはまだありません。右側のステップに沿って作成し「アセットを保存」を押すとここに追加されます。",
   "anime.storyboardTitle": "2D アニメ / 漫画動画 監督絵コンテスタジオ",
   "anime.projectNewBtn": "新規エピソード",
   "anime.projectSaveBtn": "エピソード保存",

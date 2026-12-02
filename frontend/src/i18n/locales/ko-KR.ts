@@ -3813,7 +3813,7 @@ export const koKRMessages: ColabOneMessages = {
   "anime.castUploadViewBtn": "참고 이미지 업로드",
   "anime.castVoiceSection": "캐릭터 음성 바인딩 (중/일 성우 프리셋 + 음성 복제)",
   "anime.castAuditionBtn": "음성 미리듣기",
-  "anime.castEmpty": "저장된 에셋이 없습니다. '새 에셋'으로 설정화를 올리거나 AI로 4면 시트를 생성해 보세요.",
+  "anime.castEmpty": "저장된 에셋이 없습니다. 오른쪽 단계를 따라 완성한 뒤 '에셋 저장'을 누르면 여기에 추가됩니다.",
   "anime.storyboardTitle": "2D 애니 / 웹툰 드라마 전체 화면 스토리보드 워크벤치",
   "anime.projectNewBtn": "새 에피소드",
   "anime.projectSaveBtn": "에피소드 저장",
