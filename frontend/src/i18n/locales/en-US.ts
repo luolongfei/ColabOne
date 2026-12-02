@@ -2199,6 +2199,8 @@ export const enUSMessages: ColabOneMessages = {
     "Current GPU VRAM is insufficient (requires {required} GB, available {available} GB; {gpu} recommended). Please ask the host to adjust the compute tier.",
   "comfy.preflightDiskInsufficient":
     "Insufficient remote disk space (requires about {required} GB, available {available} GB)",
+  "comfy.preflightDiskWillReclaim":
+    "{available} GB free remotely (requires about {required} GB); idle workflow models (~{reclaimable} GB reclaimable) will be auto-cleaned on demand",
   "comfy.preflightPackReady": "Workflow pack and models are ready",
   "comfy.preflightPackWillDownload":
     "First run will download about {size} of models and custom nodes remotely",

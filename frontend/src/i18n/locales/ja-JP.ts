@@ -2183,6 +2183,8 @@ export const jaJPMessages: ColabOneMessages = {
     "現在の GPU VRAM が不足しています（必要 {required} GB、現在 {available} GB、推奨 {gpu}）。共有者に計算リソースの調整を依頼してください。",
   "comfy.preflightDiskInsufficient":
     "リモートディスク容量が不足しています（約 {required} GB 必要、現在 {available} GB 空き）",
+  "comfy.preflightDiskWillReclaim":
+    "リモートの空き容量は {available} GB（約 {required} GB 必要）ですが、実行時に未使用ワークフローモデル（約 {reclaimable} GB 回収可能）を自動整理します",
   "comfy.preflightPackReady": "ワークフローパックとモデルは準備完了です",
   "comfy.preflightPackWillDownload":
     "初回実行時に約 {size} のモデルとノード依存関係をリモートで自動ダウンロードします",

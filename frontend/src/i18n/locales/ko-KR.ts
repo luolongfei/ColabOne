@@ -2180,6 +2180,8 @@ export const koKRMessages: ColabOneMessages = {
     "현재 GPU VRAM이 부족합니다(필요 {required} GB, 현재 {available} GB, 권장 {gpu}). 공유자에게 연산 사양 조정을 요청해 주세요.",
   "comfy.preflightDiskInsufficient":
     "원격 디스크 공간이 부족합니다(약 {required} GB 필요, 현재 {available} GB 여유)",
+  "comfy.preflightDiskWillReclaim":
+    "원격 여유 공간 {available} GB(약 {required} GB 필요)이지만 실행 시 유휴 워크플로 모델(약 {reclaimable} GB 확보 가능)을 자동으로 정리합니다",
   "comfy.preflightPackReady": "워크플로 팩과 모델이 준비되어 바로 실행할 수 있습니다",
   "comfy.preflightPackWillDownload":
     "첫 실행 시 원격에서 약 {size}의 모델과 노드 종속성을 자동 다운로드합니다",

@@ -6077,6 +6077,90 @@ class ColabOneRemoteTtsRunner:
             return vox_mib if vox_mib > 0 else _VOXCPM2_BOOTSTRAP_DISK_MIB
         return _VOXCPM2_BOOTSTRAP_DISK_MIB
 
+    def _prune_unreferenced_shared_blobs(self) -> None:
+        if self.engines_dir.is_symlink():
+            return
+        hf_cache = self.engines_dir / "_hf_cache"
+        if hf_cache.is_symlink() or not hf_cache.is_dir():
+            return
+        shared_blobs = hf_cache / "blobs"
+        if shared_blobs.is_symlink() or not shared_blobs.is_dir():
+            return
+        try:
+            shared_resolved = shared_blobs.resolve(strict=True)
+        except OSError:
+            return
+        referenced: set[Path] = set()
+        try:
+            for repo_dir in hf_cache.iterdir():
+                if (
+                    repo_dir.is_symlink()
+                    or not repo_dir.is_dir()
+                    or not repo_dir.name.startswith("models--")
+                ):
+                    continue
+                for sub_name in ("blobs", "snapshots"):
+                    sub = repo_dir / sub_name
+                    if sub.is_symlink() or not sub.is_dir():
+                        continue
+                    for root_str, _dirs, files in os.walk(sub, followlinks=False):
+                        root_p = Path(root_str)
+                        for fname in files:
+                            fp = root_p / fname
+                            if fp.is_symlink():
+                                try:
+                                    tgt = fp.resolve(strict=True)
+                                    if tgt.is_relative_to(shared_resolved):
+                                        referenced.add(tgt)
+                                except (OSError, ValueError):
+                                    pass
+        except OSError:
+            return
+
+        try:
+            for root_str, _dirs, files in os.walk(shared_blobs, followlinks=False):
+                root_p = Path(root_str)
+                for fname in files:
+                    if fname.endswith(".refs") or fname.endswith(".lock"):
+                        continue
+                    fp = root_p / fname
+                    if fp.is_symlink():
+                        continue
+                    try:
+                        fp_resolved = fp.resolve(strict=True)
+                    except OSError:
+                        continue
+                    if fp_resolved not in referenced:
+                        try:
+                            fp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        refs_file = root_p / f"{fname}.refs"
+                        if refs_file.exists() and not refs_file.is_symlink():
+                            try:
+                                refs_file.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+        except OSError:
+            pass
+
+    def _touch_engine_model_cache_mtime(self, engine: dict[str, Any]) -> None:
+        if self.engines_dir.is_symlink():
+            return
+        hf_cache = self.engines_dir / "_hf_cache"
+        if hf_cache.is_symlink() or not hf_cache.is_dir():
+            return
+        for repo_key in ("repo", "aux_repo", "custom_voice_repo"):
+            repo_val = str(engine.get(repo_key) or "").strip()
+            if not repo_val or "/" not in repo_val:
+                continue
+            repo_dir = hf_cache / ("models--" + repo_val.replace("/", "--"))
+            try:
+                if repo_dir.is_dir() and not repo_dir.is_symlink():
+                    os.utime(repo_dir, None)
+            except OSError:
+                pass
+
     def reclaim_unused_model_cache(
         self,
         required_free_bytes: int,
@@ -6148,73 +6232,11 @@ class ColabOneRemoteTtsRunner:
 
         candidates.sort(key=lambda item: item[0])
 
-        def _prune_unreferenced_shared_blobs() -> None:
-            shared_blobs = hf_cache / "blobs"
-            if shared_blobs.is_symlink() or not shared_blobs.is_dir():
-                return
-            try:
-                shared_resolved = shared_blobs.resolve(strict=True)
-            except OSError:
-                return
-            referenced: set[Path] = set()
-            try:
-                for repo_dir in hf_cache.iterdir():
-                    if (
-                        repo_dir.is_symlink()
-                        or not repo_dir.is_dir()
-                        or not repo_dir.name.startswith("models--")
-                    ):
-                        continue
-                    for sub_name in ("blobs", "snapshots"):
-                        sub = repo_dir / sub_name
-                        if sub.is_symlink() or not sub.is_dir():
-                            continue
-                        for root_str, _dirs, files in os.walk(sub, followlinks=False):
-                            root_p = Path(root_str)
-                            for fname in files:
-                                fp = root_p / fname
-                                if fp.is_symlink():
-                                    try:
-                                        tgt = fp.resolve(strict=True)
-                                        if tgt.is_relative_to(shared_resolved):
-                                            referenced.add(tgt)
-                                    except (OSError, ValueError):
-                                        pass
-            except OSError:
-                return
-
-            try:
-                for root_str, _dirs, files in os.walk(shared_blobs, followlinks=False):
-                    root_p = Path(root_str)
-                    for fname in files:
-                        if fname.endswith(".refs") or fname.endswith(".lock"):
-                            continue
-                        fp = root_p / fname
-                        if fp.is_symlink():
-                            continue
-                        try:
-                            fp_resolved = fp.resolve(strict=True)
-                        except OSError:
-                            continue
-                        if fp_resolved not in referenced:
-                            try:
-                                fp.unlink(missing_ok=True)
-                            except OSError:
-                                pass
-                            refs_file = root_p / f"{fname}.refs"
-                            if refs_file.exists() and not refs_file.is_symlink():
-                                try:
-                                    refs_file.unlink(missing_ok=True)
-                                except OSError:
-                                    pass
-            except OSError:
-                pass
-
         evicted_names: list[str] = []
         for _mtime, repo_dir in candidates:
             shutil.rmtree(repo_dir, ignore_errors=True)
             evicted_names.append(repo_dir.name)
-            _prune_unreferenced_shared_blobs()
+            self._prune_unreferenced_shared_blobs()
             try:
                 cur_free = int(shutil.disk_usage(hf_cache).free)
             except OSError:
@@ -6252,9 +6274,12 @@ class ColabOneRemoteTtsRunner:
         if allow_unavailable:
             return
         min_disk_mib = max(0, int(engine.get("min_disk_mib") or 0))
+        has_engine_cache = self._has_engine_model_cache(engine)
+        if has_engine_cache:
+            self._touch_engine_model_cache_mtime(engine)
         engine_needed_mib = (
             0
-            if (min_disk_mib <= 0 or self._has_engine_model_cache(engine))
+            if (min_disk_mib <= 0 or has_engine_cache)
             else min_disk_mib
         )
         bootstrap_needed_mib = self._estimate_preset_bootstrap_disk_mib(
@@ -6279,6 +6304,37 @@ class ColabOneRemoteTtsRunner:
                 f"无法检测远端磁盘空间，{label} 需要至少 {required_mib} MiB 可用磁盘空间"
             )
         required_bytes = required_mib * 1024 * 1024
+        if free_bytes < required_bytes:
+            keep_ids = [
+                eid
+                for eid in (
+                    str(engine.get("id") or "").strip(),
+                    "voxcpm2" if bootstrap_needed_mib > 0 else "",
+                )
+                if eid
+            ]
+            from unittest.mock import NonCallableMock
+
+            unified_reclaim = (
+                None
+                if isinstance(self.runtime, NonCallableMock)
+                else getattr(self.runtime, "reclaim_workflow_disk_caches", None)
+            )
+            if callable(unified_reclaim):
+                try:
+                    from server.disk_reclaim import ColabOneDiskKeepSet
+
+                    unified_reclaim(
+                        required_bytes,
+                        active_keep=ColabOneDiskKeepSet(
+                            tts_engines=set(keep_ids),
+                            keep_longcat=bool(preserve_longcat),
+                        ),
+                        usage_path=usage_path,
+                    )
+                    free_bytes = int(shutil.disk_usage(usage_path).free)
+                except Exception:
+                    pass
         if free_bytes < required_bytes:
             keep_ids = [str(engine.get("id") or "").strip()]
             if bootstrap_needed_mib > 0:

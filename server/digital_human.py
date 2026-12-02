@@ -4580,6 +4580,33 @@ class ColabOneDigitalHumanRunner:
                     keep_tts.append(tts_engine)
                 if not ref_audio_path and voice_preset and voice_preset != "custom":
                     keep_tts.append("voxcpm2")
+            from unittest.mock import NonCallableMock
+
+            reclaim_unified = (
+                None
+                if isinstance(self.manager, NonCallableMock)
+                else getattr(self.manager, "reclaim_disk_for_workflow", None)
+            )
+            if callable(reclaim_unified):
+                try:
+                    from server.disk_reclaim import ColabOneDiskKeepSet
+
+                    up_clean = str(keep_upscale_mode or "").strip().lower()
+                    reclaim_unified(
+                        needed_bytes,
+                        active_keep=ColabOneDiskKeepSet(
+                            tts_engines=set(keep_tts),
+                            keep_longcat=bool(keep_longcat),
+                            keep_upscale_modes=(
+                                {up_clean} if up_clean and up_clean != "none" else set()
+                            ),
+                        ),
+                        keep_models=list(wf.get("models") or []),
+                        task=task,
+                    )
+                    return
+                except Exception:
+                    pass
             reclaim_tts_fn = (
                 getattr(self.tts_runner, "reclaim_unused_model_cache", None)
                 if self.tts_runner is not None

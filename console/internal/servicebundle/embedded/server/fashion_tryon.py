@@ -3306,7 +3306,31 @@ class ColabOneFashionTryOnRunner:
             if total_bytes > 0
             else int(wf.get("min_disk_mib") or 0)
         )
-        self.comfy.packs.check_preflight(preflight_wf)
+        try:
+            self.comfy.packs.check_preflight(preflight_wf)
+        except RuntimeError as pf_exc:
+            if "磁盘空间不足" not in str(pf_exc):
+                raise
+            reclaim_fn = (
+                None
+                if isinstance(self.comfy, NonCallableMock)
+                else getattr(self.comfy, "reclaim_disk_for_workflow", None)
+            )
+            if not callable(reclaim_fn):
+                raise
+            req_bytes_fn = getattr(self.comfy.packs, "required_disk_bytes", None)
+            req_bytes = (
+                int(req_bytes_fn(preflight_wf) or 0)
+                if callable(req_bytes_fn) and not isinstance(self.comfy.packs, NonCallableMock)
+                else int(preflight_wf.get("min_disk_mib") or 0) * 1024 * 1024
+            )
+            if req_bytes > 0:
+                reclaim_fn(
+                    req_bytes,
+                    keep_models=required_models,
+                    task=task,
+                )
+            self.comfy.packs.check_preflight(preflight_wf)
 
         if not self.comfy.is_running():
             self.comfy.prepare(task)

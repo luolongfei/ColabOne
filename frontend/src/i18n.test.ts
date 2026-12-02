@@ -5172,4 +5172,54 @@ describe("Guest output share locale isolation and cold-load bootstrap", () => {
       ),
     ).toContain("25s");
   });
+
+  it("translates queue-aware disk reclaim and verified Drive sync barrier messages across all 6 locales", () => {
+    const cjkLeakRe = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/;
+    const forbiddenZhTwRe =
+      /工作流(?!程)|显存|顯存|尾帧|尾幀|渲染|视频|視頻|音频|音頻|默认|保存|缓存|緩存/;
+    const samples = [
+      "正在等待上一任务作品同步至 Google 云盘…",
+      "正在等待上一任务作品完成 Google 云盘同步与校验",
+      "工作流已完成，正在同步并校验作品至 Google 云盘…",
+      "工作流已完成，正在将输出作品同步并校验写入 Google 云盘",
+      "写入 Google 云盘后校验不一致，请重试",
+      "远端磁盘空间紧张，已按需自动清理空闲工作流模型缓存（释放 74.2 GiB），继续执行当前任务",
+      "正在同步作品至 Google 云盘 (2/6) · 02_lookbook.png",
+      "已将 6 件输出作品同步并校验写入 Google 云盘",
+      "作品「01_hero.png」同步至 Google 云盘失败（导出到 Google 云盘超时，请稍后重试），正在进行第 2/3 次重试…",
+      "有 2 件作品同步至 Google 云盘失败（写入 Google 云盘后校验不一致，请重试），已保留在远端实例，请稍后手动导出或检查云盘连接",
+      "作品「clip.mp4」自动同步至 Google 云盘失败（导出到 Google 云盘超时，请稍后重试），已保留在远端实例，请稍后手动导出或检查云盘连接",
+      "校验 Google 云盘写入结果失败：I/O error",
+    ];
+    for (const loc of ALL_LOCALES) {
+      setColabOneLocale(loc, { persist: false, syncNative: false });
+      const preflightNotice = t("comfy.preflightDiskWillReclaim", {
+        required: 142,
+        available: "82.1",
+        reclaimable: "95.0",
+      });
+      expect(preflightNotice.length).toBeGreaterThan(10);
+      if (loc === "en-US" || loc === "ko-KR") {
+        expect(cjkLeakRe.test(preflightNotice), `${loc}: ${preflightNotice}`).toBe(false);
+      }
+      if (loc === "zh-TW") {
+        expect(forbiddenZhTwRe.test(preflightNotice), `zh-TW leak: ${preflightNotice}`).toBe(false);
+      }
+      for (const sample of samples) {
+        const out = translateColabOneBackendText(sample, loc);
+        expect(tb(sample), `tb parity for ${loc}: ${sample}`).toBe(out);
+        if (loc === "zh-CN") {
+          expect(out).toBe(sample);
+          continue;
+        }
+        expect(out, `${loc} must translate "${sample}"`).not.toBe(sample);
+        if (loc === "en-US" || loc === "ko-KR") {
+          expect(cjkLeakRe.test(out), `CJK/fullwidth leak in ${loc}: "${sample}" => "${out}"`).toBe(false);
+        }
+        if (loc === "zh-TW") {
+          expect(forbiddenZhTwRe.test(out), `zh-TW terminology leak: "${out}"`).toBe(false);
+        }
+      }
+    }
+  });
 });

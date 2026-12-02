@@ -1807,6 +1807,10 @@ class ColabOneAvatarEngineManager:
                     revision=revision,
                     required_patterns=required_patterns,
                 ):
+                    try:
+                        os.utime(local_dir, None)
+                    except OSError:
+                        pass
                     return local_dir
 
                 def _drive_has_space(needed_bytes: int) -> bool:

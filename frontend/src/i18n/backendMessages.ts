@@ -15810,6 +15810,151 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
+    re: /^远端磁盘空间紧张，已按需自动清理空闲工作流模型缓存（释放 ([0-9.]+) GiB），继续执行当前任务$/,
+    format: (m, loc) => {
+      const [, freedGib] = m;
+      switch (loc) {
+        case "en-US":
+          return `Remote disk space was low; automatically reclaimed ${freedGib} GiB of idle workflow model caches and continuing the current task`;
+        case "zh-TW":
+          return `遠端磁碟空間緊張，已按需自動清理閒置工作流程模型快取（釋放 ${freedGib} GiB），繼續執行目前任務`;
+        case "zh-HK":
+          return `遠端磁碟空間緊張，已按需自動清理閒置工作流模型快取（釋放 ${freedGib} GiB），繼續執行目前任務`;
+        case "ja-JP":
+          return `リモートのディスク空き容量が逼迫していたため、未使用ワークフローモデルキャッシュを自動整理しました（${freedGib} GiB 解放）。現在のタスクを続行します`;
+        case "ko-KR":
+          return `원격 디스크 공간이 부족하여 유휴 워크플로 모델 캐시를 자동으로 정리했습니다(${freedGib} GiB 확보). 현재 작업을 계속 실행합니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^正在同步作品至 Google 云盘 \((\d+)\/(\d+)\) · (.+)$/,
+    format: (m, loc) => {
+      const [, idx, total, fname] = m;
+      switch (loc) {
+        case "en-US":
+          return `Syncing outputs to Google Drive (${idx}/${total}) · ${fname}`;
+        case "zh-TW":
+          return `正在同步作品至 Google 雲端硬碟 (${idx}/${total}) · ${fname}`;
+        case "zh-HK":
+          return `正在同步作品至 Google 雲端硬碟 (${idx}/${total}) · ${fname}`;
+        case "ja-JP":
+          return `Google ドライブへ作品を同期中 (${idx}/${total}) · ${fname}`;
+        case "ko-KR":
+          return `Google 드라이브에 결과물 동기화 중 (${idx}/${total}) · ${fname}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^已将 (\d+) 件输出作品同步并校验写入 Google 云盘$/,
+    format: (m, loc) => {
+      const [, count] = m;
+      switch (loc) {
+        case "en-US":
+          return `Synced and verified ${count} output(s) to Google Drive`;
+        case "zh-TW":
+          return `已將 ${count} 件輸出作品同步並驗證寫入 Google 雲端硬碟`;
+        case "zh-HK":
+          return `已將 ${count} 件輸出作品同步並校驗寫入 Google 雲端硬碟`;
+        case "ja-JP":
+          return `${count} 件の出力作品を Google ドライブへ同期・検証しました`;
+        case "ko-KR":
+          return `${count}개의 출력 결과물을 Google 드라이브에 동기화 및 검증 저장했습니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^作品「(.+)」同步至 Google 云盘失败（(.+)），正在进行第 (\d+)\/(\d+) 次重试…$/,
+    format: (m, loc) => {
+      const fname = m[1]!;
+      const detail = translateInner(m[2]!, loc);
+      const attempt = m[3]!;
+      const maxAttempts = m[4]!;
+      switch (loc) {
+        case "en-US":
+          return `Failed to sync "${fname}" to Google Drive (${detail}); retrying (${attempt}/${maxAttempts})…`;
+        case "zh-TW":
+          return `作品「${fname}」同步至 Google 雲端硬碟失敗（${detail}），正在進行第 ${attempt}/${maxAttempts} 次重試…`;
+        case "zh-HK":
+          return `作品「${fname}」同步至 Google 雲端硬碟失敗（${detail}），正在進行第 ${attempt}/${maxAttempts} 次重試…`;
+        case "ja-JP":
+          return `作品「${fname}」の Google ドライブ同期に失敗しました（${detail}）。再試行中 (${attempt}/${maxAttempts})…`;
+        case "ko-KR":
+          return `결과물 "${fname}"의 Google 드라이브 동기화 실패(${detail}), 재시도 중 (${attempt}/${maxAttempts})…`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^有 (\d+) 件作品同步至 Google 云盘失败（(.+)），已保留在远端实例，请稍后手动导出或检查云盘连接$/,
+    format: (m, loc) => {
+      const count = m[1]!;
+      const detail = translateInner(m[2]!, loc);
+      switch (loc) {
+        case "en-US":
+          return `${count} output(s) failed to sync to Google Drive (${detail}); kept safely on the remote instance. Please export manually later or check your Drive connection`;
+        case "zh-TW":
+          return `有 ${count} 件作品同步至 Google 雲端硬碟失敗（${detail}），已保留在遠端執行個體，請稍後手動匯出或檢查雲端硬碟連線`;
+        case "zh-HK":
+          return `有 ${count} 件作品同步至 Google 雲端硬碟失敗（${detail}），已保留在遠端實例，請稍後手動匯出或檢查雲端硬碟連線`;
+        case "ja-JP":
+          return `${count} 件の作品の Google ドライブ同期に失敗しました（${detail}）。リモートインスタンスに安全に保持されています。後で手動エクスポートするかドライブ接続を確認してください`;
+        case "ko-KR":
+          return `${count}개의 결과물을 Google 드라이브에 동기화하지 못했습니다(${detail}). 원격 인스턴스에 안전하게 보관되어 있으니 나중에 수동 내보내기하거나 드라이브 연결을 확인해 주세요`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^作品「(.+)」自动同步至 Google 云盘失败（(.+)），已保留在远端实例，请稍后手动导出或检查云盘连接$/,
+    format: (m, loc) => {
+      const fname = m[1]!;
+      const detail = translateInner(m[2]!, loc);
+      switch (loc) {
+        case "en-US":
+          return `Auto-sync of "${fname}" to Google Drive failed (${detail}); kept safely on the remote instance. Please export manually later or check your Drive connection`;
+        case "zh-TW":
+          return `作品「${fname}」自動同步至 Google 雲端硬碟失敗（${detail}），已保留在遠端執行個體，請稍後手動匯出或檢查雲端硬碟連線`;
+        case "zh-HK":
+          return `作品「${fname}」自動同步至 Google 雲端硬碟失敗（${detail}），已保留在遠端實例，請稍後手動匯出或檢查雲端硬碟連線`;
+        case "ja-JP":
+          return `作品「${fname}」の Google ドライブ自動同期に失敗しました（${detail}）。リモートインスタンスに安全に保持されています。後で手動エクスポートするかドライブ接続を確認してください`;
+        case "ko-KR":
+          return `결과물 "${fname}"의 Google 드라이브 자동 동기화에 실패했습니다(${detail}). 원격 인스턴스에 안전하게 보관되어 있으니 나중에 수동 내보내기하거나 드라이브 연결을 확인해 주세요`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^校验 Google 云盘写入结果失败：(.+)$/,
+    format: (m, loc) => {
+      const detail = translateInner(m[1]!, loc);
+      switch (loc) {
+        case "en-US":
+          return `Failed to verify Google Drive write result: ${detail}`;
+        case "zh-TW":
+          return `驗證 Google 雲端硬碟寫入結果失敗：${detail}`;
+        case "zh-HK":
+          return `校驗 Google 雲端硬碟寫入結果失敗：${detail}`;
+        case "ja-JP":
+          return `Google ドライブへの書き込み結果の検証に失敗しました: ${detail}`;
+        case "ko-KR":
+          return `Google 드라이브 기록 결과 검증 실패: ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
     re: /^作品导出到 Google 云盘失败（(.+)），已保留当前实例$/,
     format: (m, loc) => {
       const detail = translateInner(m[1]!, loc);

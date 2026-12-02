@@ -2150,7 +2150,13 @@ class ColabOneLiveStudioManager:
     ) -> Path | None:
         cid = validate_colabone_live_id(comp_id, "组件 ID")
         if self._is_component_cached(cid):
-            return self.root / "cache" / "live-studio" / cid
+            comp_dir = self.root / "cache" / "live-studio" / cid
+            try:
+                if comp_dir.is_dir() and not comp_dir.is_symlink():
+                    os.utime(comp_dir, None)
+            except OSError:
+                pass
+            return comp_dir
 
         # Also check shared Hugging Face cache snapshots under tts-envs/_hf_cache.
         # For qwen3_tts in live mode, VoiceDesign/CustomVoice repos are required
@@ -3034,6 +3040,38 @@ class ColabOneLiveStudioManager:
                 f"流式 TTS 引擎 {eid} 的模型权重下载完成后未通过完整性校验"
             )
 
+    def _reclaim_idle_workflow_disk(
+        self,
+        required_disk_mib: int,
+        *,
+        tts_engine: str = "",
+        task: Any = None,
+    ) -> int:
+        """On low disk, reclaim idle ComfyUI/workflow model caches via runtime LRU reclaimer."""
+        if required_disk_mib <= 0:
+            return self._free_disk_mib()
+        reclaim_fn = getattr(self.runtime, "reclaim_workflow_disk_caches", None)
+        if callable(reclaim_fn):
+            try:
+                from server.disk_reclaim import ColabOneDiskKeepSet
+
+                keep_live = {"sensevoice_small"}
+                clean_tts = str(tts_engine or "").strip()
+                if clean_tts:
+                    keep_live.add(clean_tts)
+                reclaim_fn(
+                    int(required_disk_mib) * 1024 * 1024,
+                    active_keep=ColabOneDiskKeepSet(
+                        tts_engines={clean_tts} if clean_tts else set(),
+                        live_components=keep_live,
+                    ),
+                    task=task,
+                    usage_path=self.root,
+                )
+            except Exception:
+                pass
+        return self._free_disk_mib()
+
     def ensure_session_dependencies(
         self,
         task: Any,
@@ -3062,6 +3100,10 @@ class ColabOneLiveStudioManager:
             )
         )
         free_disk_mib = self._free_disk_mib()
+        if free_disk_mib < required_disk_mib:
+            free_disk_mib = self._reclaim_idle_workflow_disk(
+                required_disk_mib, tts_engine=req.tts_engine, task=task
+            )
         if free_disk_mib < required_disk_mib:
             raise ValueError(
                 f"磁盘空间不足（剩余 {free_disk_mib} MiB，至少需要 {required_disk_mib} MiB）"
@@ -3480,6 +3522,11 @@ class ColabOneLiveStudioManager:
                         ) + _MIN_FREE_DISK_HEADROOM_MIB
                         free_disk_mib = self._free_disk_mib()
                         if free_disk_mib < required_disk_mib:
+                            free_disk_mib = self._reclaim_idle_workflow_disk(
+                                required_disk_mib,
+                                tts_engine=candidate_cfg.tts_engine,
+                            )
+                        if free_disk_mib < required_disk_mib:
                             raise ValueError(
                                 f"磁盘空间不足（剩余 {free_disk_mib} MiB，至少需要 {required_disk_mib} MiB）"
                             )
@@ -3750,6 +3797,12 @@ class ColabOneLiveStudioManager:
                 )
             )
             free_disk_mib = self._free_disk_mib()
+            if free_disk_mib < required_disk_mib:
+                free_disk_mib = self._reclaim_idle_workflow_disk(
+                    required_disk_mib,
+                    tts_engine=req.tts_engine,
+                    task=task,
+                )
             if free_disk_mib < required_disk_mib:
                 raise ValueError(
                     f"磁盘空间不足（剩余 {free_disk_mib} MiB，至少需要 {required_disk_mib} MiB）"

@@ -1707,6 +1707,43 @@ class ColabOneAudioExtractRunner:
         source_stem = _safe_filename(Path(str(media_meta.get("filename") or media_path.name)).stem, "extract")
         out_ext = "flac" if spec.output_format == "flac" else "wav"
 
+        # Proactive on-demand LRU reclaim of idle workflow weights when remote disk is tight.
+        min_disk_mib = int(wf.get("min_disk_mib") or 20_480)
+        if min_disk_mib > 0:
+            try:
+                cached_ae_bytes = int(self.env_mgr.inspect_cache().get("total_bytes") or 0)
+            except Exception:
+                cached_ae_bytes = 0
+            req_bytes = max(4 * 1024**3, min_disk_mib * 1024 * 1024 - cached_ae_bytes)
+            usage_path = self.env_mgr.cache_root if self.env_mgr.cache_root.exists() else self.env_mgr.root
+            try:
+                free_bytes = int(shutil.disk_usage(usage_path).free)
+            except OSError:
+                free_bytes = req_bytes
+            if free_bytes < req_bytes:
+                reclaim_fn = getattr(self.comfy, "reclaim_disk_for_workflow", None)
+                if callable(reclaim_fn):
+                    try:
+                        from server.disk_reclaim import ColabOneDiskKeepSet
+
+                        keep_groups = {
+                            gid
+                            for gid in COLABONE_AUDIO_CACHE_GROUPS
+                            if gid != "audio_extract_uploads"
+                        }
+                        reclaim_fn(
+                            req_bytes,
+                            active_keep=ColabOneDiskKeepSet(
+                                audio_extract_groups=keep_groups,
+                                keep_audio_extract_hf_cache=True,
+                                live_components={"sensevoice_small"},
+                            ),
+                            task=task,
+                            usage_path=usage_path,
+                        )
+                    except Exception:
+                        pass
+
         with tempfile.TemporaryDirectory(prefix="co_ae_run_") as td:
             work_dir = Path(td)
             report(4.0, "Stage 0：正在无损抽取 48kHz PCM 音轨并校验裁切区间...")

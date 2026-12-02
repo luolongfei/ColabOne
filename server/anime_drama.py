@@ -1775,7 +1775,22 @@ class ColabOneAnimeDramaRunner:
             stub_id=stub_id,
             stub_name=stub_name,
         )
-        self.comfy.ensure_template_ready(task, wf_stub, hf_token=hf_token)
+        pref_keep = getattr(self, "_active_episode_preferred_keep", None)
+        ensure_fn = self.comfy.ensure_template_ready
+        ensure_kwargs: dict[str, Any] = {"hf_token": hf_token}
+        if pref_keep is not None:
+            try:
+                import inspect as _inspect
+
+                sig = _inspect.signature(ensure_fn)
+                if "preferred_keep" in sig.parameters or any(
+                    p.kind == _inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                ):
+                    ensure_kwargs["preferred_keep"] = pref_keep
+            except (TypeError, ValueError):
+                pass
+        ensure_fn(task, wf_stub, **ensure_kwargs)
         return wf_stub
 
     def inspect_model_cache(self) -> dict[str, Any]:
@@ -2322,6 +2337,27 @@ class ColabOneAnimeDramaRunner:
         resolved_inputs: list[tuple[str, str, Path]],
     ) -> list[dict[str, Any]]:
         """Execute full 6-stage serial full-VRAM 2D Anime / Manga Drama production pipeline."""
+        prev_keep = getattr(self, "_active_episode_preferred_keep", None)
+        try:
+            from server.disk_reclaim import colabone_infer_workflow_keep_set
+
+            self._active_episode_preferred_keep = colabone_infer_workflow_keep_set(
+                self.comfy, wf, req
+            )
+        except Exception:
+            self._active_episode_preferred_keep = None
+        try:
+            return self._run_episode_body(task, wf, req, resolved_inputs)
+        finally:
+            self._active_episode_preferred_keep = prev_keep
+
+    def _run_episode_body(
+        self,
+        task: Any,
+        wf: dict[str, Any],
+        req: WorkflowRunRequest,
+        resolved_inputs: list[tuple[str, str, Path]],
+    ) -> list[dict[str, Any]]:
         started = time.monotonic()
         hf_token = str(getattr(req, "hf_token", "") or "")
         input_files = {field_key: Path(fpath) for field_key, _fname, fpath in resolved_inputs}

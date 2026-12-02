@@ -2150,6 +2150,8 @@ export const zhTWMessages: ColabOneMessages = {
     "目前算力顯示記憶體不足（需 {required} GB，目前 {available} GB，建議 {gpu}），請聯絡分享者調整算力規格",
   "comfy.preflightDiskInsufficient":
     "遠端可用磁碟空間不足（需預留約 {required} GB，目前剩餘 {available} GB）",
+  "comfy.preflightDiskWillReclaim":
+    "遠端剩餘 {available} GB（需約 {required} GB），執行時將自動清理閒置工作流程模型（可釋放約 {reclaimable} GB）",
   "comfy.preflightPackReady": "相依套件與模型已就緒，可直接執行",
   "comfy.preflightPackWillDownload":
     "首次執行將自動在遠端下載約 {size} 權重與節點相依套件",

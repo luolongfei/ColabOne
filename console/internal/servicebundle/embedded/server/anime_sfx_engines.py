@@ -363,6 +363,30 @@ class ColabOneAnimeSfxRunner:
         # Snapshot HF model weights lazily; pass HF_TOKEN strictly via env, never CLI args.
         wt_marker = model_dir / ".colabone_rev"
         if not wt_marker.is_file() or wt_marker.read_text(encoding="utf-8").strip() != spec["hf_rev"]:
+            min_disk_mib = int(spec.get("min_disk_mib") or 0)
+            if min_disk_mib > 0 and self.runtime is not None:
+                req_bytes = min_disk_mib * 1024 * 1024
+                usage_base = self.models_dir if self.models_dir.exists() else self.root
+                try:
+                    free_bytes = int(shutil.disk_usage(usage_base).free)
+                except OSError:
+                    free_bytes = req_bytes
+                if free_bytes < req_bytes:
+                    reclaim_fn = getattr(self.runtime, "reclaim_workflow_disk_caches", None)
+                    if callable(reclaim_fn):
+                        try:
+                            from server.disk_reclaim import ColabOneDiskKeepSet
+
+                            reclaim_fn(
+                                req_bytes,
+                                active_keep=ColabOneDiskKeepSet(
+                                    anime_sfx_engines={engine_id}
+                                ),
+                                task=task,
+                                usage_path=usage_base,
+                            )
+                        except Exception:
+                            pass
             if task is not None:
                 task.note(f"正在下载拟音模型权重（{spec['hf_repo']}）")
             model_dir.mkdir(parents=True, exist_ok=True)
@@ -385,6 +409,12 @@ class ColabOneAnimeSfxRunner:
                 env=hf_env,
             )
             wt_marker.write_text(spec["hf_rev"], encoding="utf-8")
+        else:
+            try:
+                if model_dir.is_dir() and not model_dir.is_symlink():
+                    os.utime(model_dir, None)
+            except OSError:
+                pass
 
         return py_bin, src_dir, model_dir
 

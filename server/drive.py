@@ -2016,12 +2016,31 @@ class ColabOneDrive:
             except OSError as exc:
                 raise RuntimeError(f"写入 Google 云盘失败：{exc}") from None
 
+            try:
+                if (
+                    target_dst.is_symlink()
+                    or not target_dst.is_file()
+                    or target_dst.stat().st_size != actual_size
+                    or _hash_file(target_dst, "sha256") != _ensure_src_sha256()
+                ):
+                    if not target_dst.is_symlink():
+                        try:
+                            target_dst.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    raise RuntimeError("写入 Google 云盘后校验不一致，请重试")
+            except RuntimeError:
+                raise
+            except OSError as exc:
+                raise RuntimeError(f"校验 Google 云盘写入结果失败：{exc}") from None
+
             with self.lock:
                 self.error = ""
                 self._invalidate_space_cache_locked(clear_values=False)
             return {
                 "ok": True,
                 "already_exists": False,
+                "verified": True,
                 "filename": target_dst.name,
                 "remote_folder": remote_folder,
                 "drive_path": f"My Drive/{remote_folder}/{target_dst.name}",
@@ -2131,16 +2150,36 @@ class ColabOneDrive:
             raise RuntimeError(format_rclone_error(res.stderr or ""))
 
         drive_file_id = ""
+        verified_remote = False
         try:
             post_status, post_payload = self._inspect_rclone_remote_file(
                 binary, f"{remote_dir}/{final_name}"
             )
             if post_status == "exists" and isinstance(post_payload, dict):
+                if post_payload.get("IsDir"):
+                    raise RuntimeError("写入 Google 云盘后校验不一致，请重试")
+                remote_size = post_payload.get("Size")
+                if isinstance(remote_size, int) and remote_size >= 0 and remote_size != actual_size:
+                    raise RuntimeError("写入 Google 云盘后校验不一致，请重试")
+                raw_hashes = post_payload.get("Hashes")
+                if isinstance(raw_hashes, dict) and any(
+                    str(k).lower().replace("-", "") in ("sha256", "md5")
+                    and isinstance(v, str)
+                    and v.strip()
+                    for k, v in raw_hashes.items()
+                ):
+                    if not _entry_matches_src(post_payload):
+                        raise RuntimeError("写入 Google 云盘后校验不一致，请重试")
+                    verified_remote = True
+                elif isinstance(remote_size, int) and remote_size == actual_size:
+                    verified_remote = True
                 raw_id = post_payload.get("ID")
                 if isinstance(raw_id, str):
                     cand_id = raw_id.strip()
                     if _DRIVE_FILE_ID_RE.fullmatch(cand_id):
                         drive_file_id = cand_id
+        except RuntimeError:
+            raise
         except Exception:
             drive_file_id = ""
 
@@ -2150,6 +2189,7 @@ class ColabOneDrive:
         payload_out = {
             "ok": True,
             "already_exists": False,
+            "verified": verified_remote,
             "filename": final_name,
             "remote_folder": remote_folder,
             "drive_path": f"My Drive/{remote_folder}/{final_name}",

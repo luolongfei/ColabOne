@@ -572,6 +572,27 @@ class ColabOneAudioExtractEnvManager:
         py_bin, script_path = self.ensure_worker_env(worker_kind, on_progress=on_progress)
         if callable(is_cancelled) and is_cancelled():
             raise self._cancelled_error("音频提取任务已取消")
+        # Refresh LRU mtime on cache directories touched by this worker kind.
+        _touch_groups = {
+            "audio_sep": ("audio_sep_roformer", "audio_clearvoice"),
+            "audio_diar": ("audio_diar_voiceprint",),
+            "audio_sam": ("audio_sam_suite", "audio_solospeech", "audio_flowsep"),
+            "audio_asr": ("audio_asr_sensevoice",),
+        }.get(worker_kind, ())
+        for gid in _touch_groups:
+            gdir = self.group_dir(gid)
+            try:
+                if gdir.is_dir() and not gdir.is_symlink():
+                    os.utime(gdir, None)
+            except OSError:
+                pass
+        for sub_name in ("hf_home", "torch_home"):
+            cdir = self.cache_root / sub_name
+            try:
+                if cdir.is_dir() and not cdir.is_symlink():
+                    os.utime(cdir, None)
+            except OSError:
+                pass
         with tempfile.TemporaryDirectory(prefix=f"co_ae_{worker_kind}_") as td:
             try:
                 os.chmod(td, 0o700)

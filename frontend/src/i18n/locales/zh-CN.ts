@@ -2151,6 +2151,8 @@ export const zhCNMessages = {
     "当前算力显存不足（需 {required} GB，当前 {available} GB，建议 {gpu}），请联系分享者调整算力规格",
   "comfy.preflightDiskInsufficient":
     "远端可用磁盘不足（需预留约 {required} GB，当前剩余 {available} GB）",
+  "comfy.preflightDiskWillReclaim":
+    "远端剩余 {available} GB（需约 {required} GB），运行时将自动清理空闲工作流模型（可释放约 {reclaimable} GB）",
   "comfy.preflightPackReady": "依赖包与模型已就绪，可直接运行",
   "comfy.preflightPackWillDownload":
     "首次运行将自动在远端下载约 {size} 权重与节点依赖",

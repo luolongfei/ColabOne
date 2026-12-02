@@ -4080,18 +4080,40 @@ const workflowPreflightItems = computed<WorkflowPreflightItem[]>(() => {
           ? (ttsEngine.min_disk_mib || 0) * 1024 ** 2
           : 0;
       const requiredDiskBytes = wfDiskBytes + uncachedTtsDiskBytes;
+      const reclaimableDiskBytes = Number(
+        (
+          props.state.runtime.comfyui as
+            | { reclaimable_disk_bytes?: number }
+            | undefined
+        )?.reclaimable_disk_bytes || 0,
+      );
       if (requiredDiskBytes > 0 && diskFreeBytes < requiredDiskBytes) {
         const requiredGb = Math.max(
           1,
           Math.ceil(requiredDiskBytes / 1024 ** 3),
         );
-        items.push({
-          tone: "warning",
-          text: t("comfy.preflightDiskInsufficient", {
-            required: requiredGb,
-            available: formatGiBFloor(diskFreeBytes / 1024 ** 3),
-          }),
-        });
+        if (
+          Number.isFinite(reclaimableDiskBytes) &&
+          reclaimableDiskBytes > 0 &&
+          diskFreeBytes + reclaimableDiskBytes >= requiredDiskBytes
+        ) {
+          items.push({
+            tone: "info",
+            text: t("comfy.preflightDiskWillReclaim", {
+              required: requiredGb,
+              available: formatGiBFloor(diskFreeBytes / 1024 ** 3),
+              reclaimable: formatGiBFloor(reclaimableDiskBytes / 1024 ** 3),
+            }),
+          });
+        } else {
+          items.push({
+            tone: "warning",
+            text: t("comfy.preflightDiskInsufficient", {
+              required: requiredGb,
+              available: formatGiBFloor(diskFreeBytes / 1024 ** 3),
+            }),
+          });
+        }
       }
     }
   }

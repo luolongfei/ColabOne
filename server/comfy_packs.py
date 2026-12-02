@@ -2961,6 +2961,20 @@ class ColabOneComfyPackManager:
                 pass
         return freed_bytes
 
+    def required_disk_bytes(self, workflow_template: dict) -> int:
+        wf = _as_dict(workflow_template)
+        models = list(wf.get("models") or [])
+        min_disk_mib = int(wf.get("min_disk_mib") or 0)
+        cached_model_bytes = self.models_cached_bytes(models)
+        remaining_bytes = max(0, self.models_total_bytes(models) - cached_model_bytes)
+        effective_min_disk = max(0, min_disk_mib * 1024**2 - cached_model_bytes)
+        if min_disk_mib > 0 or remaining_bytes > 0:
+            return max(
+                effective_min_disk,
+                remaining_bytes + PREFLIGHT_DISK_HEADROOM_BYTES,
+            )
+        return 0
+
     def check_preflight(self, workflow_template: dict) -> None:
         wf = _as_dict(workflow_template)
         min_vram_mib = int(wf.get("min_vram_mib") or 0)
@@ -2987,16 +3001,8 @@ class ColabOneComfyPackManager:
                     f"当前 GPU 为 {current_desc}{rec_hint}"
                 )
 
-        models = list(wf.get("models") or [])
-        min_disk_mib = int(wf.get("min_disk_mib") or 0)
-        cached_model_bytes = self.models_cached_bytes(models)
-        remaining_bytes = max(0, self.models_total_bytes(models) - cached_model_bytes)
-        effective_min_disk = max(0, min_disk_mib * 1024**2 - cached_model_bytes)
-        if min_disk_mib > 0 or remaining_bytes > 0:
-            required_disk = max(
-                effective_min_disk,
-                remaining_bytes + PREFLIGHT_DISK_HEADROOM_BYTES,
-            )
+        required_disk = self.required_disk_bytes(wf)
+        if required_disk > 0:
             usage_path = self.models_dir if self.models_dir.exists() else self.root
             if not usage_path.exists():
                 usage_path = usage_path.parent if usage_path.parent.exists() else Path("/")
@@ -3961,6 +3967,10 @@ class ColabOneComfyPackManager:
                     stats.index = index
 
                 if self.is_model_verified(ref):
+                    try:
+                        os.utime(target, None)
+                    except OSError:
+                        pass
                     done += size
                     with stats.lock:
                         stats.downloaded = done

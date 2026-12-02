@@ -48,6 +48,7 @@ export interface TaskStatus {
   elapsed_seconds?: number | null;
   guest_share?: boolean;
   local_api?: boolean;
+  drive_sync_warning?: string;
   logs?: {
     seq: number;
     time: number;
@@ -529,6 +530,7 @@ export interface ComfyStatus {
   active_pack?: string;
   cached_tts_engines?: string[];
   tts_preview_prefetch?: ColabOneTtsPreviewPrefetchStatus | null;
+  reclaimable_disk_bytes?: number;
   auto_release?: ColabOneWorkflowAutoReleaseStatus | null;
   queue_running: number;
   queue_pending: number;

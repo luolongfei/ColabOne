@@ -538,6 +538,7 @@ class ColabOneTask:
         self.log_seq = 0
         self.outputs = []
         self.skip_auto_release = bool(guest_share)
+        self.drive_sync_warning = ""
 
     def mark_running(self) -> None:
         with self.lock:
@@ -623,6 +624,8 @@ class ColabOneTask:
             payload["summary"] = self.summary
         if self.guest_share:
             payload["guest_share"] = True
+        if self.drive_sync_warning:
+            payload["drive_sync_warning"] = self.drive_sync_warning
         payload["logs"] = list(self.logs)
         if transfer_snap is not None:
             payload["download"] = transfer_snap
@@ -668,6 +671,8 @@ class ColabOneTask:
                 value["queue_position"] = int(queue_position)
             if self.guest_share:
                 value["guest_share"] = True
+            if self.drive_sync_warning:
+                value["drive_sync_warning"] = self.drive_sync_warning
             value["logs"] = list(self.logs)
             transfer = self.transfer
         if transfer:
@@ -732,6 +737,7 @@ class ColabOneRuntime:
         self._auto_export_idle.set()
         self._auto_export_cancel = threading.Event()
         self._auto_export_release_wait_seconds = 15.0
+        self._workflow_drive_sync_retry_delays: tuple[float, ...] = (0.3, 0.7)
         self._auto_export_backend_by_id: dict[str, tuple[str, str]] = {}
         self.drive_restored = False
         self._drive_restored_backend: tuple[str, str] | None = None
@@ -3487,6 +3493,205 @@ class ColabOneRuntime:
             self._workflow_auto_release["task_id"] = next_task.id
         return next_item
 
+    def snapshot_pending_workflow_keep_set(self):
+        """Infer the union of model weights needed by workflows currently waiting in the queue."""
+        from server.disk_reclaim import (
+            ColabOneDiskKeepSet,
+            colabone_infer_workflow_keep_set,
+        )
+
+        keep = ColabOneDiskKeepSet()
+        with self.lock:
+            queued_items = [
+                item.get("req")
+                for item in self._workflow_queue
+                if item.get("req") is not None
+            ]
+        if not queued_items:
+            return keep
+        for req in queued_items:
+            wf_id = str(getattr(req, "workflow_id", "") or "").strip()
+            if not wf_id:
+                continue
+            try:
+                wf = self.comfy.store.get_workflow(wf_id)
+            except Exception:
+                continue
+            try:
+                keep.update(colabone_infer_workflow_keep_set(self.comfy, wf, req))
+            except Exception:
+                continue
+        return keep
+
+    def _invalidate_reclaimable_disk_cache(self) -> None:
+        inv_fn = getattr(self.comfy, "_invalidate_reclaimable_disk_cache", None)
+        if callable(inv_fn):
+            try:
+                inv_fn()
+            except Exception:
+                pass
+
+    def reclaim_workflow_disk_caches(
+        self,
+        required_free_bytes: int,
+        *,
+        active_keep=None,
+        preferred_keep=None,
+        task=None,
+        usage_path: Path | None = None,
+    ) -> dict:
+        """On-demand queue-aware global LRU disk reclaim across idle workflow/TTS/Live caches."""
+        from server.disk_reclaim import colabone_reclaim_workflow_disk
+
+        return colabone_reclaim_workflow_disk(
+            self,
+            required_free_bytes,
+            active_keep=active_keep,
+            preferred_keep=preferred_keep,
+            task=task,
+            usage_path=usage_path,
+        )
+
+    def _wait_for_pending_auto_drive_exports_before_workflow(self, task) -> None:
+        """Ensure in-flight background Drive uploads from an earlier host task finish before starting the next host workflow."""
+        if not self._has_active_auto_drive_exports():
+            return
+        task.update(message="正在等待上一任务作品同步至 Google 云盘…")
+        task.note("正在等待上一任务作品完成 Google 云盘同步与校验")
+        while not self._auto_export_idle.wait(timeout=0.1):
+            task.check()
+            with self.lock:
+                if self.quiescing or self.stopping.is_set() or self._comfy_stopping:
+                    raise ColabOneCancelledError("实例正在停止，已取消工作流执行")
+        task.update(message="")
+
+    def _sync_workflow_outputs_to_drive_verified(
+        self,
+        task,
+        outputs: list[dict],
+        exported_output_ids: set[str],
+        exported_records: list[dict],
+        *,
+        update_task_status: bool = True,
+        raw_token_secret: str = "",
+        token_secret: str = "",
+    ) -> None:
+        """Synchronously export and verify a completed host workflow's outputs to Google Drive with retries.
+
+        Called before transitioning to the next queued workflow so finished outputs are safely
+        backed up in Google Drive before subsequent workflows download or evict models.
+        If all retries fail, remote output files are preserved intact and an explicit warning is surfaced.
+        """
+        pending = [
+            dict(o)
+            for o in outputs
+            if isinstance(o, dict)
+            and str(o.get("id") or "")
+            and str(o.get("id") or "") not in exported_output_ids
+        ]
+        if not pending:
+            return
+        if not self._drive_ready_for_auto_export():
+            return
+
+        retry_delays = tuple(
+            max(0.0, float(d))
+            for d in (getattr(self, "_workflow_drive_sync_retry_delays", (0.3, 0.7)) or ())
+        )
+        max_attempts = 1 + len(retry_delays)
+
+        if task is not None:
+            if update_task_status:
+                task.update(
+                    progress=0.98,
+                    message="工作流已完成，正在同步并校验作品至 Google 云盘…",
+                    monotonic_progress=True,
+                )
+            task.note("工作流已完成，正在将输出作品同步并校验写入 Google 云盘")
+        try:
+            self.touch(hold_seconds=300)
+        except Exception:
+            pass
+
+        total_outputs = len(pending)
+        synced_count = 0
+        failed_items: list[tuple[str, str]] = []
+
+        for idx, item in enumerate(pending, 1):
+            if (
+                (task is not None and task.cancel.is_set())
+                or self.stopping.is_set()
+                or self.quiescing
+            ):
+                break
+            oid = str(item.get("id") or "")
+            fname = str(item.get("filename") or oid)
+            if task is not None and update_task_status:
+                task.update(
+                    message=f"正在同步作品至 Google 云盘 ({idx}/{total_outputs}) · {fname}"
+                )
+            with self.lock:
+                self._discard_pending_auto_export_locked(oid)
+
+            last_err = ""
+            exported_res: dict | None = None
+            for attempt in range(max_attempts):
+                if (
+                    (task is not None and task.cancel.is_set())
+                    or self.stopping.is_set()
+                    or self.quiescing
+                ):
+                    break
+                try:
+                    exported_res = self.export_comfy_output_to_drive(
+                        oid, reuse_exported=True
+                    )
+                    last_err = ""
+                    break
+                except Exception as exc:
+                    last_err = _scrub_secret_text(
+                        str(exc) or type(exc).__name__,
+                        raw_token_secret,
+                        token_secret,
+                    )
+                    if attempt + 1 < max_attempts:
+                        if task is not None:
+                            task.note(
+                                f"作品「{fname}」同步至 Google 云盘失败（{last_err}），"
+                                f"正在进行第 {attempt + 2}/{max_attempts} 次重试…",
+                                "warning",
+                            )
+                        delay = retry_delays[attempt]
+                        if delay > 0:
+                            deadline = time.monotonic() + delay
+                            while time.monotonic() < deadline:
+                                if (
+                                    (task is not None and task.cancel.is_set())
+                                    or self.stopping.is_set()
+                                    or self.quiescing
+                                ):
+                                    break
+                                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            if exported_res is not None:
+                synced_count += 1
+                exported_output_ids.add(oid)
+                exported_records.append(exported_res)
+            elif last_err:
+                failed_items.append((fname, last_err))
+
+        if failed_items:
+            first_err = failed_items[0][1]
+            warn_msg = (
+                f"有 {len(failed_items)} 件作品同步至 Google 云盘失败（{first_err}），"
+                f"已保留在远端实例，请稍后手动导出或检查云盘连接"
+            )
+            if task is not None:
+                with task.lock:
+                    task.drive_sync_warning = warn_msg
+                task.note(warn_msg, "warning")
+        elif synced_count > 0 and task is not None:
+            task.note(f"已将 {synced_count} 件输出作品同步并校验写入 Google 云盘")
+
     def _run_workflow_worker(self, first_item: dict) -> None:
         current: dict | None = first_item
         batch_had_completed_host_task = False
@@ -3548,6 +3753,8 @@ class ColabOneRuntime:
                         )
                     if stopping_now:
                         raise ColabOneCancelledError("实例正在停止，已取消工作流执行")
+                    if not skip_auto_release:
+                        self._wait_for_pending_auto_drive_exports_before_workflow(task)
                     self._stop_live_for_exclusive_gpu("comfyui_run", task=task)
                     self.comfy.run_workflow(task, req)
                     task.check()
@@ -3586,6 +3793,7 @@ class ColabOneRuntime:
                     if final_state != "cancelled" and newly_harvested:
                         with self.lock:
                             ar_enabled = bool(self._workflow_auto_release.get("enabled"))
+                            has_next_queued = bool(self._workflow_queue)
                         if ar_enabled:
                             try:
                                 export_outcome = self._export_outputs_for_auto_release(
@@ -3618,6 +3826,16 @@ class ColabOneRuntime:
                                 per_task_export_cancelled = True
                                 final_state = "cancelled"
                                 final_progress = None
+                        elif has_next_queued and self._drive_ready_for_auto_export():
+                            self._sync_workflow_outputs_to_drive_verified(
+                                task,
+                                newly_harvested,
+                                batch_exported_output_ids,
+                                batch_exported_records,
+                                update_task_status=(final_state == "completed"),
+                                raw_token_secret=raw_token_secret,
+                                token_secret=token_secret,
+                            )
                         else:
                             self._enqueue_auto_drive_exports(
                                 [str(o.get("id") or "") for o in newly_harvested]
@@ -6256,12 +6474,47 @@ class ColabOneRuntime:
             return
         if not self._drive_ready_for_auto_export():
             return
-        try:
-            self._export_comfy_output_to_drive_core(
-                output_id, reuse_exported=True, auto_mode=True
-            )
-        except Exception:
-            pass
+        retry_delays = tuple(
+            max(0.0, float(d))
+            for d in (getattr(self, "_workflow_drive_sync_retry_delays", (0.3, 0.7)) or ())
+        )
+        max_attempts = 1 + len(retry_delays)
+        last_err = ""
+        for attempt in range(max_attempts):
+            if self._auto_export_cancel.is_set() or self.stopping.is_set():
+                return
+            try:
+                self._export_comfy_output_to_drive_core(
+                    output_id, reuse_exported=True, auto_mode=True
+                )
+                return
+            except Exception as exc:
+                last_err = _scrub_secret_text(str(exc) or type(exc).__name__)
+                if attempt + 1 < max_attempts:
+                    delay = retry_delays[attempt]
+                    if delay > 0 and self._auto_export_cancel.wait(timeout=delay):
+                        return
+        if not last_err or self._auto_export_cancel.is_set() or self.stopping.is_set():
+            return
+        fname = output_id
+        task_id = ""
+        with self.comfy.store.lock:
+            item = self.comfy.store.outputs.get(output_id)
+            if isinstance(item, dict):
+                fname = str(item.get("filename") or output_id)
+                task_id = str(item.get("task_id") or "").strip()
+        warn_msg = (
+            f"作品「{fname}」自动同步至 Google 云盘失败（{last_err}），"
+            f"已保留在远端实例，请稍后手动导出或检查云盘连接"
+        )
+        if task_id:
+            with self.lock:
+                origin_task = self.tasks.get(task_id)
+            if origin_task is not None:
+                with origin_task.lock:
+                    if not origin_task.drive_sync_warning:
+                        origin_task.drive_sync_warning = warn_msg
+                origin_task.note(warn_msg, "warning")
 
     def _export_comfy_output_to_drive_core(
         self,

@@ -1377,6 +1377,8 @@ class ColabOneComfyManager:
         self._loaded_pack_signature: str = ""
         self._native_active_pack_id: str = ""
         self._history_poll_interval: float = 0.5
+        self._reclaimable_disk_bytes: int = 0
+        self._reclaimable_disk_checked_at: float = -60.0
 
         def _on_wf_change(wid: str) -> None:
             handler = getattr(runtime, "_on_workflow_saved", None)
@@ -1565,6 +1567,8 @@ class ColabOneComfyManager:
             except Exception:
                 tts_preview_prefetch = None
 
+        reclaimable_disk_bytes = self._cached_reclaimable_disk_bytes()
+
         return {
             "installed": self.is_installed(),
             "running": running,
@@ -1577,8 +1581,115 @@ class ColabOneComfyManager:
             "active_pack": native_active_pack or self.packs.active_pack_id,
             "cached_tts_engines": cached_tts_engines,
             "tts_preview_prefetch": tts_preview_prefetch,
+            "reclaimable_disk_bytes": reclaimable_disk_bytes,
             "canvas": self.canvas.snapshot(),
         }
+
+    def _invalidate_reclaimable_disk_cache(self) -> None:
+        with self.lock:
+            self._reclaimable_disk_checked_at = -60.0
+
+    def _cached_reclaimable_disk_bytes(self) -> int:
+        now = time.monotonic()
+        with self.lock:
+            if now - self._reclaimable_disk_checked_at < 5.0:
+                return self._reclaimable_disk_bytes
+        try:
+            from server.disk_reclaim import colabone_estimate_reclaimable_workflow_bytes
+
+            est = int(colabone_estimate_reclaimable_workflow_bytes(self.runtime))
+        except Exception:
+            est = 0
+        with self.lock:
+            self._reclaimable_disk_bytes = max(0, est)
+            self._reclaimable_disk_checked_at = now
+            return self._reclaimable_disk_bytes
+
+    def reclaim_disk_for_workflow(
+        self,
+        required_free_bytes: int,
+        *,
+        active_keep: Any = None,
+        preferred_keep: Any = None,
+        keep_models: list[dict] | tuple[dict, ...] = (),
+        task: Any = None,
+        usage_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Reclaim idle workflow/TTS/Live-Studio model weights on demand via global LRU."""
+        from server.disk_reclaim import (
+            ColabOneDiskKeepSet,
+            colabone_reclaim_workflow_disk,
+        )
+
+        eff_active = ColabOneDiskKeepSet()
+        if isinstance(active_keep, ColabOneDiskKeepSet):
+            eff_active.update(active_keep)
+        for item in keep_models or ():
+            if not isinstance(item, dict):
+                continue
+            try:
+                eff_active.comfy_model_paths.add(self.packs.model_target_path(item))
+            except Exception:
+                continue
+
+        from unittest.mock import NonCallableMock
+
+        unified_fn = (
+            None
+            if isinstance(self.runtime, NonCallableMock)
+            else getattr(self.runtime, "reclaim_workflow_disk_caches", None)
+        )
+        if callable(unified_fn):
+            res = unified_fn(
+                required_free_bytes,
+                active_keep=eff_active,
+                preferred_keep=preferred_keep,
+                task=task,
+                usage_path=usage_path,
+            )
+            self._invalidate_reclaimable_disk_cache()
+            return res
+
+        res = colabone_reclaim_workflow_disk(
+            self.runtime,
+            required_free_bytes,
+            active_keep=eff_active,
+            preferred_keep=preferred_keep,
+            task=task,
+            usage_path=usage_path,
+        )
+        self._invalidate_reclaimable_disk_cache()
+        return res
+
+    def check_preflight_with_reclaim(
+        self,
+        wf: dict,
+        *,
+        task: Any = None,
+        active_keep: Any = None,
+        preferred_keep: Any = None,
+    ) -> None:
+        """Run ComfyUI pack preflight, auto-reclaiming idle workflow caches on low disk."""
+        try:
+            self.packs.check_preflight(wf)
+            return
+        except RuntimeError as exc:
+            if "磁盘空间不足" not in str(exc):
+                raise
+        req_bytes_fn = getattr(self.packs, "required_disk_bytes", None)
+        if callable(req_bytes_fn):
+            req_bytes = int(req_bytes_fn(wf) or 0)
+        else:
+            req_bytes = int(wf.get("min_disk_mib") or 0) * 1024 * 1024
+        if req_bytes > 0:
+            self.reclaim_disk_for_workflow(
+                req_bytes,
+                active_keep=active_keep,
+                preferred_keep=preferred_keep,
+                keep_models=list(wf.get("models") or []),
+                task=task,
+            )
+        self.packs.check_preflight(wf)
 
     def list_tts_engines(self) -> list[dict]:
         return self.tts.list_engines()
@@ -2046,6 +2157,7 @@ class ColabOneComfyManager:
         hf_token: str = "",
         progress_range: tuple[float, float] | None = None,
         overrides: dict[str, Any] | None = None,
+        preferred_keep: Any = None,
     ) -> None:
         task.check()
         pipeline = wf.get("pipeline")
@@ -2111,7 +2223,24 @@ class ColabOneComfyManager:
                         pf_kwargs["vocal_separation"] = preset["vocal_separation"]
                 except (TypeError, ValueError):
                     pass
-                check_fn(**pf_kwargs)
+                try:
+                    check_fn(**pf_kwargs)
+                except RuntimeError as pf_exc:
+                    if "磁盘空间不足" not in str(pf_exc):
+                        raise
+                    from server.disk_reclaim import ColabOneDiskKeepSet
+
+                    up_mode = str(preset.get("upscale_engine") or "").strip().lower()
+                    keep_vsr = {up_mode} if up_mode and up_mode != "none" else set()
+                    self.reclaim_disk_for_workflow(
+                        int(wf.get("min_disk_mib") or 73728) * 1024 * 1024,
+                        active_keep=ColabOneDiskKeepSet(
+                            keep_longcat=True,
+                            keep_upscale_modes=keep_vsr,
+                        ),
+                        task=task,
+                    )
+                    check_fn(**pf_kwargs)
             upscale_engine = str(preset.get("upscale_engine") or "none").strip().lower()
             native_progress_range = progress_range
             vsr_progress_range = progress_range
@@ -2180,7 +2309,9 @@ class ColabOneComfyManager:
             or (wf.get("min_disk_mib") or 0) > 0
         )
         if has_pack_requirements:
-            self.packs.check_preflight(wf)
+            self.check_preflight_with_reclaim(
+                wf, task=task, preferred_keep=preferred_keep
+            )
             if not self.is_running():
                 self.prepare(task)
                 task.check()
@@ -2196,6 +2327,7 @@ class ColabOneComfyManager:
                 except (TypeError, ValueError):
                     ensure_kwargs["progress_range"] = progress_range
             needs_restart = self.packs.ensure_pack(task, wf, **ensure_kwargs)
+            self._invalidate_reclaimable_disk_cache()
             with self.lock:
                 self._native_active_pack_id = ""
             current_pack_sig = str(

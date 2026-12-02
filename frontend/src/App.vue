@@ -571,6 +571,7 @@ let clearingStateError: {
   completedAtSeq: number | null;
 } | null = null;
 const shownFailedTaskIds = new Set<string>();
+const shownDriveSyncWarningKeys = new Set<string>();
 const observedRunningComfyTaskIds = new Set<string>();
 const shownCompletedComfyTaskIds = new Set<string>();
 const seededRuntimeTaskIds = new Set<string>();
@@ -789,6 +790,10 @@ watch(
         if (item.state === "failed") {
           shownFailedTaskIds.add(item.id);
         }
+        const rawSyncWarn = String(item.drive_sync_warning ?? "").trim();
+        if (rawSyncWarn) {
+          shownDriveSyncWarningKeys.add(`${item.id}:${rawSyncWarn}`);
+        }
       }
       return;
     }
@@ -807,6 +812,10 @@ watch(
         }
         if (item.state === "failed") {
           shownFailedTaskIds.add(item.id);
+        }
+        const rawSyncWarn = String(item.drive_sync_warning ?? "").trim();
+        if (rawSyncWarn) {
+          shownDriveSyncWarningKeys.add(`${item.id}:${rawSyncWarn}`);
         }
       }
       return;
@@ -941,6 +950,25 @@ watch(
           }
           return t("comfy.noticeRunCompletedNoDuration", { name });
         },
+      });
+    }
+    for (const item of tasks) {
+      const rawSyncWarn = String(item.drive_sync_warning ?? "").trim();
+      if (!rawSyncWarn) continue;
+      const warnKey = `${item.id}:${rawSyncWarn}`;
+      if (shownDriveSyncWarningKeys.has(warnKey)) continue;
+      shownDriveSyncWarningKeys.add(warnKey);
+      while (shownDriveSyncWarningKeys.size > 200) {
+        const oldest = shownDriveSyncWarningKeys.values().next().value;
+        if (oldest === undefined) break;
+        shownDriveSyncWarningKeys.delete(oldest);
+      }
+      toastManager.push({
+        kind: "warning",
+        group: "drive-sync-warning",
+        dedupeKey: `drive-sync-warning:${item.id}`,
+        durationMs: 10000,
+        resolveText: () => tb(rawSyncWarn),
       });
     }
     const unseenFailed = tasks.filter(
