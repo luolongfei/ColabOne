@@ -1150,33 +1150,37 @@ func buildAnimePromptGenMessages(mode, domain string, req ColabOnePromptGenReque
 	}
 
 	if mode == "chips" {
+		directionClause := ""
+		if dir := strings.TrimSpace(req.UserInput); dir != "" {
+			directionClause = "\n用户指定方向与关键词（必须严格遵循并围绕其发散创作）：" + dir
+		}
 		switch domain {
 		case "anime_scene":
 			sys := "你是顶级 2D 动漫美术指导与场景概念设计师。请严格输出合法 JSON 对象，格式为 {\"chips\": [\"...\", ...]}，不要输出额外解释。"
 			user := fmt.Sprintf(
-				"请创作 %d 条画面感极强、风格各异的中文「2D 动漫场景背景」灵感短句（每条 18 到 40 个汉字）。\n目标画风：%s%s\n要求：点出时间光影、建筑/自然环境、天气氛围与色彩基调，适合直接拿来画 2D 动漫空镜或背景图（不要描写人物）。",
-				count, animeStyleDesc, excludeClause,
+				"请创作 %d 条画面感极强、风格各异的中文「2D 动漫场景背景」灵感短句（每条 18 到 40 个汉字）。\n目标画风：%s%s%s\n要求：点出时间光影、建筑/自然环境、天气氛围与色彩基调，适合直接拿来画 2D 动漫空镜或背景图（不要描写人物）。",
+				count, animeStyleDesc, directionClause, excludeClause,
 			)
 			return sys, user
 		case "anime_prop":
 			sys := "你是顶级 2D 动漫道具与武器概念设计师。请严格输出合法 JSON 对象，格式为 {\"chips\": [\"...\", ...]}，不要输出额外解释。"
 			user := fmt.Sprintf(
-				"请创作 %d 条辨识度极高的中文「2D 动漫关键道具/武器」设定灵感短句（每条 16 到 36 个汉字）。\n目标画风：%s%s\n要求：写清材质、造型轮廓、核心配色与发光/符文细节，适合直接生成干净背景的道具定妆图。",
-				count, animeStyleDesc, excludeClause,
+				"请创作 %d 条辨识度极高的中文「2D 动漫关键道具/武器」设定灵感短句（每条 16 到 36 个汉字）。\n目标画风：%s%s%s\n要求：写清材质、造型轮廓、核心配色与发光/符文细节，适合直接生成干净背景的道具定妆图。",
+				count, animeStyleDesc, directionClause, excludeClause,
 			)
 			return sys, user
 		case "anime_story":
 			sys := "你是顶级 2D 动漫编剧与分镜导演。请严格输出合法 JSON 对象，格式为 {\"chips\": [\"...\", ...]}，不要输出额外解释。"
 			user := fmt.Sprintf(
-				"请创作 %d 条精彩有画面感的中文「2D 动漫/漫剧短剧情大纲」灵感（每条 38 到 75 个汉字）。\n目标画风：%s%s\n要求：包含具体场景、出场人物冲突/情绪转折和一个燃点或治愈高潮，适合直接交给 AI 导演拆成 4 到 6 个分镜。",
-				count, animeStyleDesc, excludeClause,
+				"请创作 %d 条精彩有画面感的中文「2D 动漫/漫剧短剧情大纲」灵感（每条 38 到 75 个汉字）。\n目标画风：%s%s%s\n要求：包含具体场景、出场人物冲突/情绪转折和一个燃点或治愈高潮，适合直接交给 AI 导演拆成 4 到 6 个分镜。",
+				count, animeStyleDesc, directionClause, excludeClause,
 			)
 			return sys, user
 		default: // anime_character
 			sys := "你是顶级 2D 动漫人设原画师与角色总设计。请严格输出合法 JSON 对象，格式为 {\"chips\": [\"...\", ...]}，不要输出额外解释。所有角色设定必须健康积极、辨识度极强，适合绘制多视角 2D 动漫角色定妆照。"
 			user := fmt.Sprintf(
-				"请随机创作 %d 条彼此差异显著、视觉记忆点强的中文「2D 动漫角色外貌与服装人设」灵感短句（每条 20 到 42 个汉字）。\n角色类型偏好：%s\n目标画风：%s%s\n要求：每条包含「发型发色、瞳色神态、标志性服装配色与小配饰/武器」，让人一眼爱上并可直接用于生成 2D 动漫定妆照。",
-				count, archetypeDesc, animeStyleDesc, excludeClause,
+				"请随机创作 %d 条彼此差异显著、视觉记忆点强的中文「2D 动漫角色外貌与服装人设」灵感短句（每条 20 到 42 个汉字）。\n角色类型偏好：%s\n目标画风：%s%s%s\n要求：每条包含「发型发色、瞳色神态、标志性服装配色与小配饰/武器」，让人一眼爱上并可直接用于生成 2D 动漫定妆照。",
+				count, archetypeDesc, animeStyleDesc, directionClause, excludeClause,
 			)
 			return sys, user
 		}
@@ -1264,18 +1268,22 @@ func buildPromptGenMessages(mode, domain string, req ColabOnePromptGenRequest, c
 	}
 
 	if mode == "chips" {
+		directionClause := ""
+		if dir := strings.TrimSpace(req.UserInput); dir != "" {
+			directionClause = "\n用户指定方向与关键词（必须严格遵循并围绕其发散创作）：" + dir
+		}
 		if domain == "pose" {
 			sys := "你是顶级商业服装与童装电商棚拍摄影指导。请严格输出合法 JSON 对象，格式为 {\"chips\": [\"...\", ...]}，不要输出任何额外说明。所有姿势必须适合合法、得体、健康的商业服装与童装棚拍。"
 			user := fmt.Sprintf(
-				"请随机创作 %d 条彼此风格明显不同的中文棚拍动作与景别灵感短句（每条 14 到 32 个汉字），用于服装换装工作台的文字姿势描述。\n目标人群：%s\n风格方向：%s%s\n要求：每条包含清晰动作、神态与景别（如全身正面、微侧回眸、半身特写等），生动自然可直接用于电商主图或详情页。",
-				count, audDesc, styleHint, excludeClause,
+				"请随机创作 %d 条彼此风格明显不同的中文棚拍动作与景别灵感短句（每条 14 到 32 个汉字），用于服装换装工作台的文字姿势描述。\n目标人群：%s\n风格方向：%s%s%s\n要求：每条包含清晰动作、神态与景别（如全身正面、微侧回眸、半身特写等），生动自然可直接用于电商主图或详情页。",
+				count, audDesc, styleHint, directionClause, excludeClause,
 			)
 			return sys, user
 		}
 		sys := "你是顶级商业服装与童装选角导演及棚拍摄影师。请严格输出合法 JSON 对象，格式为 {\"chips\": [\"...\", ...]}，不要输出任何额外说明。所有模特描述必须健康得体、完全符合商业童装/成衣电商目录规范，且穿着极简纯色修身打底衣以便后续虚拟换装。"
 		user := fmt.Sprintf(
-			"请随机创作 %d 条彼此差异化显著、充满新鲜感的中文「AI 模特人设灵感」短句（每条 18 到 38 个汉字）。\n目标人群：%s\n风格方向：%s%s\n要求：每条精准点出年龄感、气质/地域风格、发型、自然表情与纯色极简打底服特征，让人一看就能直接拿来生成专属多视角模特。",
-			count, audDesc, styleHint, excludeClause,
+			"请随机创作 %d 条彼此差异化显著、充满新鲜感的中文「AI 模特人设灵感」短句（每条 18 到 38 个汉字）。\n目标人群：%s\n风格方向：%s%s%s\n要求：每条精准点出年龄感、气质/地域风格、发型、自然表情与纯色极简打底服特征，让人一看就能直接拿来生成专属多视角模特。",
+			count, audDesc, styleHint, directionClause, excludeClause,
 		)
 		return sys, user
 	}

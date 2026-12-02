@@ -498,3 +498,63 @@ func TestOpenAIImageBatchTopUpAndFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildPromptGenMessagesChipsIncludesUserDirection(t *testing.T) {
+	t.Run("anime_character_direction", func(t *testing.T) {
+		_, user := buildPromptGenMessages("chips", "anime_character", ColabOnePromptGenRequest{
+			Mode:      "chips",
+			Domain:    "anime_character",
+			Audience:  "heroine",
+			Style:     "jp_cel",
+			UserInput: "性别/年龄：少女；世界观题材：赛博都市；气质：清冷高岭；关键词：银发、太刀、蓝白配",
+		}, 6)
+		if !strings.Contains(user, "用户指定方向与关键词") {
+			t.Fatalf("expected direction clause in anime_character chips prompt, got:\n%s", user)
+		}
+		if !strings.Contains(user, "银发、太刀、蓝白配") {
+			t.Fatalf("expected user keywords in anime_character chips prompt, got:\n%s", user)
+		}
+	})
+
+	t.Run("anime_scene_and_prop_direction", func(t *testing.T) {
+		_, sceneUser := buildPromptGenMessages("chips", "anime_scene", ColabOnePromptGenRequest{
+			Mode:      "chips",
+			Domain:    "anime_scene",
+			UserInput: "时间光影：雨夜霓虹；关键词：浮空轨道",
+		}, 6)
+		if !strings.Contains(sceneUser, "浮空轨道") {
+			t.Fatalf("expected user direction in anime_scene chips prompt, got:\n%s", sceneUser)
+		}
+		_, propUser := buildPromptGenMessages("chips", "anime_prop", ColabOnePromptGenRequest{
+			Mode:      "chips",
+			Domain:    "anime_prop",
+			UserInput: "道具类别：冷兵器；关键词：星蓝结晶",
+		}, 6)
+		if !strings.Contains(propUser, "星蓝结晶") {
+			t.Fatalf("expected user direction in anime_prop chips prompt, got:\n%s", propUser)
+		}
+	})
+
+	t.Run("fashion_model_direction", func(t *testing.T) {
+		_, user := buildPromptGenMessages("chips", "model", ColabOnePromptGenRequest{
+			Mode:      "chips",
+			Domain:    "model",
+			Audience:  "adult_female",
+			Style:     "韩系买手风",
+			UserInput: "气质：清冷高级；关键词：黑长直、极简米白",
+		}, 6)
+		if !strings.Contains(user, "用户指定方向与关键词") || !strings.Contains(user, "黑长直、极简米白") {
+			t.Fatalf("expected direction clause in fashion model chips prompt, got:\n%s", user)
+		}
+	})
+
+	t.Run("empty_direction_omitted", func(t *testing.T) {
+		_, user := buildPromptGenMessages("chips", "anime_character", ColabOnePromptGenRequest{
+			Mode:   "chips",
+			Domain: "anime_character",
+		}, 6)
+		if strings.Contains(user, "用户指定方向与关键词") {
+			t.Fatalf("expected empty user_input to omit direction clause, got:\n%s", user)
+		}
+	})
+}

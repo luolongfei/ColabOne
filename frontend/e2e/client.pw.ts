@@ -12090,19 +12090,49 @@ test("Model Studio separates original vs Chinese AI-expanded prompts and renders
   const studioModal = page.getByTestId("fashion-model-studio-modal");
   await expect(studioModal).toBeVisible();
 
-  // Model Studio opens on Step 1 of the 3-step top hero wizard stepper.
+  // Model Studio opens on Step 1 (merged setup + front portrait gacha) of the 2-step top wizard stepper.
   await expect(
     studioModal.locator('[data-testid="model-studio-stepper"] .co-wizard-step-item'),
-  ).toHaveCount(3);
-  await expect(studioModal.getByTestId("model-studio-step-setup")).toHaveClass(
+  ).toHaveCount(2);
+  await expect(studioModal.getByTestId("model-studio-step-hero")).toHaveClass(
     /is-active/,
   );
+
+  // Inspiration Workshop modal opens strictly above Model Studio modal with directional style/vibe filters.
+  await studioModal.getByTestId("model-studio-open-inspiration-btn").click();
+  const modelInspModal = page.getByTestId("model-studio-inspiration-modal");
+  await expect(modelInspModal).toBeVisible();
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const parentEl = document.querySelector<HTMLElement>(
+          ".co-model-studio-modal-wrap",
+        );
+        const inspEl = document.querySelector<HTMLElement>(
+          ".co-ms-insp-modal-wrap",
+        );
+        const parentZ = Number.parseInt(
+          parentEl ? getComputedStyle(parentEl).zIndex || "0" : "0",
+          10,
+        );
+        const inspZ = Number.parseInt(
+          inspEl ? getComputedStyle(inspEl).zIndex || "0" : "0",
+          10,
+        );
+        return inspZ > parentZ;
+      }),
+    )
+    .toBe(true);
+  await modelInspModal.getByTestId("model-studio-dir-style-korean").click();
+  await modelInspModal.getByTestId("model-studio-insp-card-0").click();
+  await expect(modelInspModal).not.toBeVisible();
 
   const origBlock = studioModal.getByTestId(
     "model-studio-prompt-original-block",
   );
   await expect(origBlock).toContainText("原版提示词");
   const origInput = studioModal.getByTestId("model-studio-prompt-input");
+  await expect(origInput).toHaveValue(/韩系/);
   await origInput.fill("4岁江南小女童，低扎双麻花辫");
 
   await studioModal.getByTestId("model-studio-ai-expand-btn").click();
@@ -12117,12 +12147,7 @@ test("Model Studio separates original vs Chinese AI-expanded prompts and renders
     studioModal.getByTestId("model-studio-prompt-en-input"),
   ).toHaveValue(/四岁江南气质小女童全身正面棚拍定妆照/);
 
-  // Advance to Step 2 (正面定妆候选) and trigger front-portrait generation.
-  await studioModal.getByTestId("model-studio-next-step-btn").click();
-  await expect(studioModal.getByTestId("model-studio-step-hero")).toHaveClass(
-    /is-active/,
-  );
-
+  // Roll front hero directly on Step 1 without switching steps, verify progress & rolling pool card.
   await studioModal.getByTestId("model-studio-gen-hero-btn").click();
   const progressCard = studioModal.getByTestId("model-studio-progress-card");
   await expect(progressCard).toBeVisible();
@@ -12137,6 +12162,28 @@ test("Model Studio separates original vs Chinese AI-expanded prompts and renders
 
   await page.evaluate(() => (window as any).__finishFashionHero());
   await expect(progressCard).not.toBeVisible();
+  await expect(studioModal.getByTestId("model-studio-pool-count")).toContainText("1/20");
+  await expect(studioModal.getByTestId("model-studio-hero-card-0")).toBeVisible();
+
+  // Advance to Step 2 (多视角与应用) and verify modal width/height stay locked with zero jitter.
+  const modelModalRectStep1 = await page
+    .locator(".co-model-studio-modal-wrap .ant-modal-content")
+    .evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { width: Math.round(r.width), height: Math.round(r.height) };
+    });
+  await studioModal.getByTestId("model-studio-next-step-btn").click();
+  await expect(studioModal.getByTestId("model-studio-step-views")).toHaveClass(
+    /is-active/,
+  );
+  const modelModalRectStep2 = await page
+    .locator(".co-model-studio-modal-wrap .ant-modal-content")
+    .evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { width: Math.round(r.width), height: Math.round(r.height) };
+    });
+  expect(Math.abs(modelModalRectStep2.width - modelModalRectStep1.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(modelModalRectStep2.height - modelModalRectStep1.height)).toBeLessThanOrEqual(1);
 
   // Clicking "我的模特库" in the header opens the slide-over Model Library Drawer strictly above the modal.
   await page.getByTestId("model-studio-tab-library").click();
@@ -12737,11 +12784,11 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
   expect(activeTabBorder).not.toBe("rgb(17, 24, 39)");
   expect(activeTabBorder).not.toBe("rgb(0, 0, 0)");
 
-  // Empty cast library opens directly on Step 1 of the 4-step character wizard with a full-width top stepper and no permanently docked sidebar.
+  // Empty cast library opens directly on Step 1 (merged setup + hero gacha) of the 3-step character wizard.
   await expect(castWrap.getByTestId("anime-cast-new-asset-btn")).toHaveCount(0);
   await expect(castWrap.getByTestId("anime-cast-reset-draft-btn")).toHaveCount(0);
-  await expect(castWrap.locator(".co-wizard-step-item")).toHaveCount(4);
-  await expect(castWrap.getByTestId("anime-cast-step-setup")).toHaveClass(/is-active/);
+  await expect(castWrap.locator(".co-wizard-step-item")).toHaveCount(3);
+  await expect(castWrap.getByTestId("anime-cast-step-hero")).toHaveClass(/is-active/);
 
   // Top stepper sits above the category/mode strip and spans almost the full modal body width.
   const topStepperGeometry = await castWrap.evaluate((wrap) => {
@@ -12762,15 +12809,15 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
   expect(topStepperGeometry).toEqual({
     stepperAboveToolbar: true,
     fullWidth: true,
-    connectorCount: 3,
+    connectorCount: 2,
   });
 
-  // Switching to Scene category switches the stepper to 3 steps (no character voice step); switching back restores 4 steps.
+  // Switching to Scene category switches the stepper to 2 steps (no character voice step); switching back restores 3 steps.
   await castWrap.locator(".co-anime-cast-tab").nth(1).click();
-  await expect(castWrap.locator(".co-wizard-step-item")).toHaveCount(3);
+  await expect(castWrap.locator(".co-wizard-step-item")).toHaveCount(2);
   await expect(castWrap.getByTestId("anime-cast-step-voice")).toHaveCount(0);
   await castWrap.locator(".co-anime-cast-tab").first().click();
-  await expect(castWrap.locator(".co-wizard-step-item")).toHaveCount(4);
+  await expect(castWrap.locator(".co-wizard-step-item")).toHaveCount(3);
 
   // Clicking "已保存资产库" opens the slide-over results Drawer strictly above the modal without clobbering the main draft.
   await castWrap.getByTestId("anime-cast-open-library-btn").click();
@@ -12883,28 +12930,91 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
   });
   expect(castToolbarDelta).toBeLessThanOrEqual(2);
 
-  // Clicking an inspiration chip fills draft content and surfaces the subtle "重置草稿" action.
-  await castWrap.locator(".co-ac-chip-btn").first().click();
+  // Opening Directional Inspiration Workshop modal stacks strictly above Cast Studio modal; picking filters + card fills prompt and surfaces "重置草稿".
+  await castWrap.getByTestId("anime-cast-open-inspiration-btn").click();
+  const castInspModal = page.getByTestId("anime-cast-inspiration-modal");
+  await expect(castInspModal).toBeVisible();
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const castEl = document.querySelector<HTMLElement>(".co-anime-cast-modal-wrap");
+        const inspEl = document.querySelector<HTMLElement>(".co-ac-insp-modal-wrap");
+        const castZ = Number.parseInt(castEl ? getComputedStyle(castEl).zIndex || "0" : "0", 10);
+        const inspZ = Number.parseInt(inspEl ? getComputedStyle(inspEl).zIndex || "0" : "0", 10);
+        return inspZ > castZ;
+      }),
+    )
+    .toBe(true);
+  await castInspModal.getByTestId("anime-cast-dir-gender-girl").click();
+  await castInspModal.getByTestId("anime-cast-dir-world-cyber").click();
+  await castInspModal.getByTestId("anime-cast-dir-vibe-aloof").click();
+  await castInspModal.getByTestId("anime-cast-insp-keywords").fill("银发、太刀");
+  await castInspModal.getByTestId("anime-cast-offline-chips-btn").click();
+  await castInspModal.getByTestId("anime-cast-insp-card-0").click();
+  await expect(castInspModal).not.toBeVisible();
+  await expect(castWrap.getByTestId("anime-cast-prompt-zh")).toHaveValue(/银发、太刀/);
   await expect(castWrap.getByTestId("anime-cast-reset-draft-btn")).toBeVisible();
 
-  // Advance to Step 2 (主定妆照) via footer "下一步" button and verify viewport fit + select dropdown stacking.
-  await castWrap.getByTestId("anime-cast-next-step-btn").click();
-  await expect(castWrap.getByTestId("anime-cast-step-hero")).toHaveClass(/is-active/);
-  await assertModalFitsViewport(".co-anime-cast-modal-wrap");
+  // Verify Step 1 select dropdown stacking (engine select + hero count select).
+  await assertSelectOpensClickableAboveModal(
+    ".co-anime-cast-modal-wrap",
+    castWrap.getByTestId("anime-cast-engine-select"),
+  );
   await assertSelectOpensClickableAboveModal(
     ".co-anime-cast-modal-wrap",
     castWrap.locator(".co-anime-section-actions .ant-select").first(),
   );
 
-  // Clicking Step 3 (多视角与微调) before locking a primary portrait shows a clear prerequisite guide.
-  await castWrap.getByTestId("anime-cast-step-views").click();
+  // Advance to Step 2 (多视角与微调) via footer "下一步" button and verify full-height prerequisite guide & zero modal resize jitter.
+  const castModalRectStep1 = await castWrap
+    .locator(".ant-modal-content")
+    .evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { width: Math.round(r.width), height: Math.round(r.height) };
+    });
+  await castWrap.getByTestId("anime-cast-next-step-btn").click();
+  await expect(castWrap.getByTestId("anime-cast-step-views")).toHaveClass(/is-active/);
   await expect(castWrap.locator(".co-ac-prereq-card")).toBeVisible();
   await assertModalFitsViewport(".co-anime-cast-modal-wrap");
+  const castModalRectStep2 = await castWrap
+    .locator(".ant-modal-content")
+    .evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { width: Math.round(r.width), height: Math.round(r.height) };
+    });
+  expect(Math.abs(castModalRectStep2.width - castModalRectStep1.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(castModalRectStep2.height - castModalRectStep1.height)).toBeLessThanOrEqual(1);
+  const castStep2PrereqGap = await castWrap.evaluate((wrap) => {
+    const body = wrap.querySelector<HTMLElement>(".co-ac-step-body")!;
+    const prereq = wrap.querySelector<HTMLElement>(".co-ac-prereq-card")!;
+    return Math.abs(body.getBoundingClientRect().bottom - prereq.getBoundingClientRect().bottom);
+  });
+  expect(castStep2PrereqGap).toBeLessThanOrEqual(4);
 
-  // Jump to Step 4 (配音与保存) via stepper bar and verify voice selects fit horizontally and open above the modal.
+  // Stepping backwards via footer "上一步" also keeps modal width and height completely locked.
+  await castWrap.getByTestId("anime-cast-prev-step-btn").click();
+  await expect(castWrap.getByTestId("anime-cast-step-hero")).toHaveClass(/is-active/);
+  const castModalRectBackToStep1 = await castWrap
+    .locator(".ant-modal-content")
+    .evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { width: Math.round(r.width), height: Math.round(r.height) };
+    });
+  expect(Math.abs(castModalRectBackToStep1.width - castModalRectStep1.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(castModalRectBackToStep1.height - castModalRectStep1.height)).toBeLessThanOrEqual(1);
+
+  // Jump to Step 3 (配音与保存) via stepper bar and verify voice selects fit horizontally and open above the modal.
   await castWrap.getByTestId("anime-cast-step-voice").click();
   await expect(castWrap.getByTestId("anime-cast-step-voice")).toHaveClass(/is-active/);
   await assertModalFitsViewport(".co-anime-cast-modal-wrap");
+  const castModalRectStep3 = await castWrap
+    .locator(".ant-modal-content")
+    .evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { width: Math.round(r.width), height: Math.round(r.height) };
+    });
+  expect(Math.abs(castModalRectStep3.width - castModalRectStep1.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(castModalRectStep3.height - castModalRectStep1.height)).toBeLessThanOrEqual(1);
 
   const voiceSection = castWrap
     .locator(".co-anime-section-box")
@@ -13121,16 +13231,38 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
     .evaluate((el) => el.getBoundingClientRect().height <= 42);
   expect(togglesSingleRow).toBe(true);
 
-  // Step navigation advances cleanly through Step 2 (分镜与关键帧) and Step 3 (配乐与整集渲染).
+  // Step navigation advances cleanly through Step 2 (分镜与关键帧) and Step 3 (配乐与整集渲染) without modal size jitter.
+  const sbModalRectStep1 = await sbWrap
+    .locator(".ant-modal-content")
+    .evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { width: Math.round(r.width), height: Math.round(r.height) };
+    });
   await sbWrap.getByTestId("storyboard-next-step-btn").click();
   await expect(sbWrap.getByTestId("anime-sb-step-shots")).toHaveClass(/is-active/);
   await expect(sbWrap.getByTestId("storyboard-panel-shots")).toBeVisible();
   await assertModalFitsViewport(".co-anime-sb-modal-wrap");
+  const sbModalRectStep2 = await sbWrap
+    .locator(".ant-modal-content")
+    .evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { width: Math.round(r.width), height: Math.round(r.height) };
+    });
+  expect(Math.abs(sbModalRectStep2.width - sbModalRectStep1.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(sbModalRectStep2.height - sbModalRectStep1.height)).toBeLessThanOrEqual(1);
 
   await sbWrap.getByTestId("storyboard-next-step-btn").click();
   await expect(sbWrap.getByTestId("anime-sb-step-render")).toHaveClass(/is-active/);
   await expect(sbWrap.getByTestId("storyboard-panel-render")).toBeVisible();
   await assertModalFitsViewport(".co-anime-sb-modal-wrap");
+  const sbModalRectStep3 = await sbWrap
+    .locator(".ant-modal-content")
+    .evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { width: Math.round(r.width), height: Math.round(r.height) };
+    });
+  expect(Math.abs(sbModalRectStep3.width - sbModalRectStep1.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(sbModalRectStep3.height - sbModalRectStep1.height)).toBeLessThanOrEqual(1);
 
   // Mobile portrait viewport (390x844): Storyboard scroll body maintains zero horizontal overflow.
   await page.setViewportSize({ width: 390, height: 844 });

@@ -43,6 +43,7 @@ import {
   PhUploadSimple,
   PhUserFocus,
   PhWarningCircle,
+  PhX,
 } from "@phosphor-icons/vue";
 import ColabOneAnimeImageEditModal from "./ColabOneAnimeImageEditModal.vue";
 import ColabOneAudioLibraryModal, {
@@ -65,9 +66,25 @@ import {
   colabOneSnapshot,
 } from "./api";
 import {
+  COLABONE_ANIME_GENDER_AGE_OPTIONS,
+  COLABONE_ANIME_PROP_EFFECT_OPTIONS,
+  COLABONE_ANIME_PROP_TYPE_OPTIONS,
+  COLABONE_ANIME_SCENE_LIGHTING_OPTIONS,
+  COLABONE_ANIME_SCENE_SETTING_OPTIONS,
+  COLABONE_ANIME_VIBE_OPTIONS,
+  COLABONE_ANIME_WORLD_THEME_OPTIONS,
+  formatColabOneAnimeDirectionPrompt,
   mixColabOneAnimeChips,
-  type ColabOneAnimeArchetypeId,
+  resolveColabOneAnimeArchetypeHint,
+  type ColabOneAnimeDirectionFilter,
+  type ColabOneAnimeGenderAgeId,
   type ColabOneAnimeMixedChip,
+  type ColabOneAnimePropEffectId,
+  type ColabOneAnimePropTypeId,
+  type ColabOneAnimeSceneLightingId,
+  type ColabOneAnimeSceneSettingId,
+  type ColabOneAnimeVibeId,
+  type ColabOneAnimeWorldThemeId,
 } from "./colabOneAnimePromptMixer";
 import type { ColabOneBrandIconName } from "./colabOneBrandIcons";
 import { t } from "./i18n";
@@ -92,7 +109,20 @@ type CastEngineId =
   | "api_volcengine"
   | "api_openai";
 
-type CastWizardStepId = "setup" | "hero" | "views" | "voice";
+type CastWizardStepId = "hero" | "views" | "voice";
+
+interface CastHeroCandidate extends ColabOneAnimeCastImageItem {
+  data_url: string;
+  engineId?: CastEngineId;
+  engineTitle?: string;
+  promptZh?: string;
+  promptEn?: string;
+  style?: "jp_cel" | "cn_cinematic";
+  aspectRatio?: "3:4" | "9:16" | "1:1" | "16:9";
+  batchSeq?: number;
+}
+
+const MAX_HERO_CANDIDATE_POOL = 20;
 
 interface CastWizardStepItem {
   id: CastWizardStepId;
@@ -171,7 +201,7 @@ const editImages = ref<Array<ColabOneAnimeCastImageItem & { data_url?: string }>
 // Progressive disclosure, guided stepper & library drawer state
 const advancedPromptOpen = ref(false);
 const advancedVoiceOpen = ref(false);
-const currentStep = ref<CastWizardStepId>("setup");
+const currentStep = ref<CastWizardStepId>("hero");
 const editorBodyRef = ref<HTMLElement | null>(null);
 const libraryDrawerOpen = ref(false);
 const drawerCategory = ref<ColabOneAnimeCastCategory>("character");
@@ -185,24 +215,54 @@ function setActiveCategorySilently(cat: ColabOneAnimeCastCategory) {
   activeCategory.value = cat;
 }
 
-// 5-Engine selection & Two-step character creation state
+// 5-Engine selection & Single-Screen Gacha Pool state
 const selectedEngine = ref<CastEngineId>("colab_qwen21");
 const heroCount = ref<number>(2);
 const heroGenerating = ref(false);
-const heroCandidates = ref<Array<ColabOneAnimeCastImageItem & { data_url: string }>>([]);
+const heroCandidates = ref<CastHeroCandidate[]>([]);
 const selectedHeroId = ref("");
+const heroBatchSeq = ref(0);
 const targetViews = ref<string[]>(["side", "back", "expression_happy"]);
 const viewsGenerating = ref(false);
 const regenViewIdx = ref<number>(-1);
 const viewUploadRole = ref("front");
 
-// Dual-track prompt inspiration state
-const selectedArchetype = ref<ColabOneAnimeArchetypeId>("all");
+// Dual-track directional prompt inspiration modal state
+const inspirationModalOpen = ref(false);
+const dirGenderAge = ref<ColabOneAnimeGenderAgeId>("all");
+const dirWorldTheme = ref<ColabOneAnimeWorldThemeId>("all");
+const dirVibe = ref<ColabOneAnimeVibeId>("all");
+const dirSceneLighting = ref<ColabOneAnimeSceneLightingId>("all");
+const dirSceneSetting = ref<ColabOneAnimeSceneSettingId>("all");
+const dirPropType = ref<ColabOneAnimePropTypeId>("all");
+const dirPropEffect = ref<ColabOneAnimePropEffectId>("all");
+const dirKeywords = ref("");
 const inspirationChips = ref<ColabOneAnimeMixedChip[]>([]);
 const recentChipsHistory = ref<string[]>([]);
 const aiChipsLoading = ref(false);
 const aiExpandLoading = ref(false);
+const inspFeedback = ref<{ tone: "info" | "success" | "warning" | "error"; text: string } | null>(null);
 const feedback = ref<{ tone: "info" | "success" | "warning" | "error"; text: string } | null>(null);
+
+function onUserEditPromptZh(val: string) {
+  editPromptZh.value = val;
+  // Clear stale AI-expanded English prompt & turnaround overrides whenever user manually tweaks promptZh.
+  editPromptEn.value = "";
+  editViewPrompts.value = {};
+}
+
+function onUserEditPromptEn(val: string) {
+  editPromptEn.value = val;
+  editViewPrompts.value = {};
+}
+
+function heroAspectClass(ratio?: string): string {
+  const r = ratio || editAspectRatio.value;
+  if (r === "16:9") return "is-aspect-16-9";
+  if (r === "1:1") return "is-aspect-1-1";
+  if (r === "9:16") return "is-aspect-9-16";
+  return "";
+}
 
 // Sub-modals & file inputs
 const imageFileInputRef = ref<HTMLInputElement | null>(null);
@@ -304,16 +364,6 @@ const sortedVoicePresets = computed(() => {
     return aAnime - bAnime;
   });
 });
-
-const archetypeOptions: Array<{ id: ColabOneAnimeArchetypeId; label: string }> = [
-  { id: "all", label: "全部随机" },
-  { id: "shonen", label: "热血少年" },
-  { id: "heroine", label: "高颜少女" },
-  { id: "guofeng", label: "古风仙侠" },
-  { id: "cyber", label: "赛博都市" },
-  { id: "mystery", label: "高冷气场" },
-  { id: "cute", label: "元气萌系" },
-];
 
 const engineOptions = computed(() => {
   const all: Array<{
@@ -469,13 +519,65 @@ const newAssetBtnLabel = computed(() =>
       : "捏一个新角色",
 );
 
-const heroActionLabel = computed(() =>
-  editCategory.value === "scene"
+const heroActionLabel = computed(() => {
+  if (heroCandidates.value.length > 0) {
+    return `继续抽 ${heroCount.value} 张`;
+  }
+  return editCategory.value === "scene"
     ? "生成主场景候选"
     : editCategory.value === "prop"
       ? "生成道具主图候选"
-      : "生成正面定妆候选",
-);
+      : "抽一批正面定妆";
+});
+
+const currentDirectionFilter = computed<ColabOneAnimeDirectionFilter>(() => ({
+  genderAge: dirGenderAge.value,
+  worldTheme: dirWorldTheme.value,
+  vibe: dirVibe.value,
+  sceneLighting: dirSceneLighting.value,
+  sceneSetting: dirSceneSetting.value,
+  propType: dirPropType.value,
+  propEffect: dirPropEffect.value,
+  keywords: dirKeywords.value.trim(),
+}));
+
+const activeDirectionCount = computed(() => {
+  let count = 0;
+  if (editCategory.value === "character") {
+    if (dirGenderAge.value !== "all") count += 1;
+    if (dirWorldTheme.value !== "all") count += 1;
+    if (dirVibe.value !== "all") count += 1;
+  } else if (editCategory.value === "scene") {
+    if (dirSceneLighting.value !== "all") count += 1;
+    if (dirSceneSetting.value !== "all") count += 1;
+  } else {
+    if (dirPropType.value !== "all") count += 1;
+    if (dirPropEffect.value !== "all") count += 1;
+  }
+  if (dirKeywords.value.trim()) count += 1;
+  return count;
+});
+
+function resetDirectionFilters() {
+  dirGenderAge.value = "all";
+  dirWorldTheme.value = "all";
+  dirVibe.value = "all";
+  dirSceneLighting.value = "all";
+  dirSceneSetting.value = "all";
+  dirPropType.value = "all";
+  dirPropEffect.value = "all";
+  dirKeywords.value = "";
+  inspFeedback.value = null;
+  refreshOfflineInspirations();
+}
+
+function openInspirationModal() {
+  inspFeedback.value = null;
+  if (!inspirationChips.value.length) {
+    refreshOfflineInspirations();
+  }
+  inspirationModalOpen.value = true;
+}
 
 const hasDraftContent = computed(() =>
   Boolean(
@@ -502,44 +604,35 @@ const wizardSteps = computed<CastWizardStepItem[]>(() => {
   const hasName = Boolean(editName.value.trim());
   const hasAnchor = Boolean(primaryAnchorImage.value);
   const imageCount = editImages.value.filter((i) => Boolean(i.data_url)).length;
+  const poolCount = heroCandidates.value.length;
 
   const steps: CastWizardStepItem[] = [
     {
-      id: "setup",
-      index: 0,
-      title: "设定与引擎",
-      subtitle: hasName
-        ? `${editName.value.trim()} · ${selectedEngineTitle.value}`
-        : hasPrompt
-          ? `已填设定 · ${selectedEngineTitle.value}`
-          : "名称、设定与引擎",
-      done: Boolean(
-        editId.value || (hasName && (hasPrompt || imageCount > 0)),
-      ),
-      busy: aiChipsLoading.value || aiExpandLoading.value,
-    },
-    {
       id: "hero",
-      index: 1,
+      index: 0,
       title:
         editCategory.value === "scene"
-          ? "主场景图"
+          ? "设定与主场景图"
           : editCategory.value === "prop"
-            ? "道具主图"
-            : "主定妆照",
+            ? "设定与道具主图"
+            : "设定与主定妆",
       subtitle: heroGenerating.value
-        ? "正在生成候选..."
-        : hasAnchor
-          ? heroCandidates.value.length > 0
-            ? "已选定主锚点"
-            : "已锁定主图"
-          : "生成候选或上传主图",
+        ? `正在用 ${selectedEngineTitle.value} 抽卡...`
+        : aiChipsLoading.value || aiExpandLoading.value
+          ? "正在生成 AI 灵感..."
+          : hasAnchor
+            ? poolCount > 0
+              ? `已选主锚点 · 池中 ${poolCount}/${MAX_HERO_CANDIDATE_POOL}`
+              : `已锁定主图 · ${selectedEngineTitle.value}`
+            : hasName || hasPrompt
+              ? `${editName.value.trim() || "已填设定"} · ${selectedEngineTitle.value}`
+              : `设定、选模型并抽主图`,
       done: hasAnchor,
-      busy: heroGenerating.value,
+      busy: heroGenerating.value || aiChipsLoading.value || aiExpandLoading.value,
     },
     {
       id: "views",
-      index: 2,
+      index: 1,
       title:
         editCategory.value === "scene"
           ? "多机位与保存"
@@ -567,7 +660,7 @@ const wizardSteps = computed<CastWizardStepItem[]>(() => {
   if (isCharacter) {
     steps.push({
       id: "voice",
-      index: 3,
+      index: 2,
       title: "配音与保存",
       subtitle: editHasVoiceRef.value
         ? "已绑定克隆干声"
@@ -584,7 +677,7 @@ const activeStepId = computed<CastWizardStepId>(() => {
   if (wizardSteps.value.some((s) => s.id === currentStep.value)) {
     return currentStep.value;
   }
-  return wizardSteps.value[wizardSteps.value.length - 1]?.id || "setup";
+  return wizardSteps.value[wizardSteps.value.length - 1]?.id || "hero";
 });
 
 const activeStepIndex = computed(() => {
@@ -658,6 +751,7 @@ const lightboxItems = computed<ColabOneImageLightboxItem[]>(() => {
       src: cand.data_url,
       filename: cand.filename || `候选 #${idx + 1}`,
       primaryBadge: selectedHero.value?.id === cand.id ? "已选主图" : `候选 #${idx + 1}`,
+      secondaryBadge: cand.engineTitle || undefined,
       thumbLabel: `#${idx + 1}`,
     }));
   }
@@ -712,7 +806,7 @@ function pickSmartDefaultEngine() {
 function refreshOfflineInspirations() {
   const mixed = mixColabOneAnimeChips({
     category: editCategory.value,
-    archetype: selectedArchetype.value,
+    direction: currentDirectionFilter.value,
     count: 6,
     exclude: recentChipsHistory.value.slice(-18),
   });
@@ -726,15 +820,17 @@ function refreshOfflineInspirations() {
 async function refreshAIInspirations() {
   if (aiChipsLoading.value || generationBusy.value) return;
   if (!anyPromptLLMReady.value) {
-    feedback.value = {
-      tone: "warning",
-      text: "请先在「外部 AI 服务商配置」中填写 OpenAI 或火山方舟 API Key，即可让大模型源源不断生成新灵感",
+    const warn = {
+      tone: "warning" as const,
+      text: "请先在「外部 AI 服务商配置」中填写 OpenAI 或火山方舟 API Key，即可让大模型按选定方向源源不断生成新灵感",
     };
+    inspFeedback.value = warn;
+    feedback.value = warn;
     emit("open-provider-config");
     return;
   }
   aiChipsLoading.value = true;
-  feedback.value = null;
+  inspFeedback.value = null;
   try {
     const domain =
       editCategory.value === "scene"
@@ -742,14 +838,23 @@ async function refreshAIInspirations() {
         : editCategory.value === "prop"
           ? "anime_prop"
           : "anime_character";
+    const directionText = formatColabOneAnimeDirectionPrompt(
+      editCategory.value,
+      currentDirectionFilter.value,
+    );
+    const audienceHint =
+      editCategory.value === "character"
+        ? resolveColabOneAnimeArchetypeHint(currentDirectionFilter.value)
+        : "all";
     const res = await colabOneCommand<{ ok?: boolean; chips?: string[] }>(
       "ai.prompts.generate",
       {
         provider_id: "auto",
         mode: "chips",
         domain,
-        audience: selectedArchetype.value,
+        audience: audienceHint,
         style: editStyle.value,
+        user_input: directionText,
         count: 6,
         exclude: recentChipsHistory.value.slice(-12),
       },
@@ -758,17 +863,19 @@ async function refreshAIInspirations() {
     if (!chips.length) {
       throw new Error("大模型未返回有效灵感词，请重试");
     }
+    const dirLabel = activeDirectionCount.value > 0 ? "AI 定向" : "AI 灵感";
     inspirationChips.value = chips.map((text, idx) => ({
       text,
       suggestedName: `${editCategory.value === "scene" ? "AI 场景" : editCategory.value === "prop" ? "AI 道具" : "AI 角色"} ${idx + 1}`,
+      styleTag: dirLabel,
     }));
     recentChipsHistory.value = [...recentChipsHistory.value.slice(-18), ...chips];
-    feedback.value = {
+    inspFeedback.value = {
       tone: "success",
-      text: `大模型已生成 ${chips.length} 条全新 2D 动漫灵感，点击任意一条即可直接填入`,
+      text: `AI 已按当前方向生成 ${chips.length} 条全新灵感，点卡片填入提示词或直接「填入并抽一批」`,
     };
   } catch (err) {
-    feedback.value = {
+    inspFeedback.value = {
       tone: "error",
       text: err instanceof Error ? err.message : "调用 AI 生成灵感失败",
     };
@@ -777,7 +884,7 @@ async function refreshAIInspirations() {
   }
 }
 
-function applyInspirationChip(chip: ColabOneAnimeMixedChip) {
+function applyInspirationChip(chip: ColabOneAnimeMixedChip, closeModal = true) {
   if (generationBusy.value) return;
   editPromptZh.value = chip.text;
   editPromptEn.value = "";
@@ -785,6 +892,15 @@ function applyInspirationChip(chip: ColabOneAnimeMixedChip) {
   if (!editName.value.trim() && chip.suggestedName) {
     editName.value = chip.suggestedName;
   }
+  if (closeModal) {
+    inspirationModalOpen.value = false;
+  }
+}
+
+async function applyInspirationAndGenerate(chip: ColabOneAnimeMixedChip) {
+  if (generationBusy.value) return;
+  applyInspirationChip(chip, true);
+  await handleGenerateHeroCandidates();
 }
 
 async function handleAIExpandPrompt() {
@@ -793,7 +909,7 @@ async function handleAIExpandPrompt() {
   if (!raw) {
     feedback.value = {
       tone: "warning",
-      text: "请先输入简单想法（或点击上方一条灵感胶囊），再点 AI 智能扩写",
+      text: "请先输入简单想法（或点「灵感工坊」挑选一条提示词），再点 AI 智能扩写",
     };
     return;
   }
@@ -823,7 +939,10 @@ async function handleAIExpandPrompt() {
       provider_id: "auto",
       mode: "expand",
       domain,
-      audience: selectedArchetype.value,
+      audience:
+        editCategory.value === "character"
+          ? resolveColabOneAnimeArchetypeHint(currentDirectionFilter.value)
+          : "all",
       style: editStyle.value,
       user_input: raw,
       target_engine: selectedEngine.value,
@@ -911,9 +1030,13 @@ async function refreshList() {
 function resetDraft(category: ColabOneAnimeCastCategory = activeCategory.value) {
   selectItemReqId += 1;
   stopAudition();
+  const prevCategory = editCategory.value;
   editId.value = "";
   editName.value = "";
   editCategory.value = category;
+  if (prevCategory !== category) {
+    dirKeywords.value = "";
+  }
   editStyle.value = "jp_cel";
   editPromptZh.value = "";
   editPromptEn.value = "";
@@ -931,6 +1054,9 @@ function resetDraft(category: ColabOneAnimeCastCategory = activeCategory.value) 
   editImages.value = [];
   heroCandidates.value = [];
   selectedHeroId.value = "";
+  heroBatchSeq.value = 0;
+  inspirationModalOpen.value = false;
+  inspFeedback.value = null;
   feedback.value = null;
   advancedVoiceOpen.value = false;
   targetViews.value =
@@ -941,7 +1067,7 @@ function resetDraft(category: ColabOneAnimeCastCategory = activeCategory.value) 
         : ["side", "back", "expression_happy"];
   viewUploadRole.value =
     category === "scene" ? "scene_wide" : category === "prop" ? "prop_main" : "front";
-  currentStep.value = "setup";
+  currentStep.value = "hero";
   if (editorBodyRef.value) {
     editorBodyRef.value.scrollTop = 0;
   }
@@ -953,9 +1079,13 @@ let selectItemReqId = 0;
 async function selectCastItem(item: ColabOneAnimeCastRecord) {
   const reqId = ++selectItemReqId;
   stopAudition();
+  const prevCategory = editCategory.value;
   editId.value = item.id;
   editName.value = item.name || "";
   editCategory.value = (item.category || "character") as ColabOneAnimeCastCategory;
+  if (prevCategory !== editCategory.value) {
+    dirKeywords.value = "";
+  }
   editStyle.value = item.style === "cn_cinematic" ? "cn_cinematic" : "jp_cel";
   editPromptZh.value = item.appearance_prompt_zh || "";
   editPromptEn.value = item.appearance_prompt_en || "";
@@ -974,6 +1104,9 @@ async function selectCastItem(item: ColabOneAnimeCastRecord) {
   editImages.value = [];
   heroCandidates.value = [];
   selectedHeroId.value = "";
+  heroBatchSeq.value = 0;
+  inspirationModalOpen.value = false;
+  inspFeedback.value = null;
   feedback.value = null;
   advancedVoiceOpen.value = Boolean(item.has_voice_ref || item.voice_prompt);
   targetViews.value =
@@ -1049,6 +1182,7 @@ watch(
       stopAudition();
       closeLightbox();
       libraryDrawerOpen.value = false;
+      inspirationModalOpen.value = false;
       applyCastReqId += 1;
       applyingCastId.value = "";
     }
@@ -1082,11 +1216,20 @@ watch(editTtsEngine, () => {
   }
 });
 
-watch(selectedArchetype, () => {
-  if (editCategory.value === "character") {
+watch(
+  [
+    dirGenderAge,
+    dirWorldTheme,
+    dirVibe,
+    dirSceneLighting,
+    dirSceneSetting,
+    dirPropType,
+    dirPropEffect,
+  ],
+  () => {
     refreshOfflineInspirations();
-  }
-});
+  },
+);
 
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -1102,17 +1245,49 @@ async function onUploadImagesChange(evt: Event) {
   const files = Array.from(input.files || []);
   input.value = "";
   if (!files.length) return;
+  const primaryRole =
+    editCategory.value === "scene"
+      ? "scene_wide"
+      : editCategory.value === "prop"
+        ? "prop_main"
+        : "front";
+  const uploadRole = viewUploadRole.value || primaryRole;
+  const uploadAsHero = activeStepId.value === "hero" && uploadRole === primaryRole;
+
   for (const f of files) {
-    if (editImages.value.length >= 8) break;
+    if (!uploadAsHero && editImages.value.length >= 8) break;
     try {
       const dataUrl = await readFileAsDataUrl(f);
-      editImages.value.push({
-        id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        role: viewUploadRole.value || "front",
-        filename: f.name,
-        mime: f.type || "image/png",
-        data_url: dataUrl,
-      });
+      const itemId = `local_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      if (uploadAsHero) {
+        const uploadedHero: CastHeroCandidate = {
+          id: itemId,
+          role: primaryRole,
+          filename: f.name,
+          mime: f.type || "image/png",
+          data_url: dataUrl,
+          engineTitle: "本地上传",
+          promptZh: editPromptZh.value,
+          promptEn: editPromptEn.value,
+          style: editStyle.value,
+          aspectRatio: editAspectRatio.value,
+        };
+        heroCandidates.value = mergeHeroCandidatePool(
+          [uploadedHero],
+          heroCandidates.value,
+          itemId,
+        );
+        selectedHeroId.value = itemId;
+        syncHeroIntoEditImages(uploadedHero);
+      } else {
+        editImages.value.push({
+          id: itemId,
+          role: uploadRole,
+          filename: f.name,
+          mime: f.type || "image/png",
+          data_url: dataUrl,
+        });
+      }
     } catch (err) {
       emit("notify", err instanceof Error ? err.message : "图片读取失败", "error");
     }
@@ -1171,7 +1346,7 @@ function ensureSelectedEngineReady(): boolean {
   return true;
 }
 
-function syncHeroIntoEditImages(hero: ColabOneAnimeCastImageItem & { data_url: string }) {
+function syncHeroIntoEditImages(hero: CastHeroCandidate) {
   const primaryRole =
     editCategory.value === "scene"
       ? "scene_wide"
@@ -1197,62 +1372,150 @@ function syncHeroIntoEditImages(hero: ColabOneAnimeCastImageItem & { data_url: s
   }
 }
 
-function selectHeroCandidate(cand: ColabOneAnimeCastImageItem & { data_url: string }) {
+function selectHeroCandidate(cand: CastHeroCandidate) {
   if (generationBusy.value) return;
   selectedHeroId.value = cand.id || "";
   syncHeroIntoEditImages(cand);
 }
 
-// Step 1: Generate 2-4 front hero candidates so the user can pick their favorite face/design.
+function mergeHeroCandidatePool(
+  incoming: CastHeroCandidate[],
+  existing: CastHeroCandidate[],
+  lockedId: string,
+): CastHeroCandidate[] {
+  const combined = [...incoming, ...existing];
+  if (combined.length <= MAX_HERO_CANDIDATE_POOL) return combined;
+  const sliced = combined.slice(0, MAX_HERO_CANDIDATE_POOL);
+  if (lockedId && !sliced.some((c) => c.id === lockedId)) {
+    const locked = existing.find((c) => c.id === lockedId);
+    if (locked) {
+      sliced[MAX_HERO_CANDIDATE_POOL - 1] = locked;
+    }
+  }
+  return sliced;
+}
+
+function reuseHeroCandidateSettings(cand: CastHeroCandidate) {
+  if (generationBusy.value) return;
+  if (cand.promptZh !== undefined) editPromptZh.value = cand.promptZh;
+  if (cand.promptEn !== undefined) editPromptEn.value = cand.promptEn;
+  editViewPrompts.value = {};
+  if (cand.style) editStyle.value = cand.style;
+  if (cand.aspectRatio) editAspectRatio.value = cand.aspectRatio;
+  if (cand.engineId && engineOptions.value.some((e) => e.id === cand.engineId)) {
+    selectedEngine.value = cand.engineId;
+  }
+  feedback.value = {
+    tone: "info",
+    text: `已回填「${cand.engineTitle || selectedEngineTitle.value}」对应的提示词与模型设定，可直接微调并继续抽卡`,
+  };
+}
+
+function removeHeroCandidate(candId: string) {
+  if (generationBusy.value) return;
+  const idx = heroCandidates.value.findIndex((c) => c.id === candId);
+  if (idx < 0) return;
+  const wasSelected = selectedHeroId.value === candId;
+  const nextPool = [
+    ...heroCandidates.value.slice(0, idx),
+    ...heroCandidates.value.slice(idx + 1),
+  ];
+  heroCandidates.value = nextPool;
+  if (wasSelected) {
+    if (nextPool.length > 0) {
+      const fallback = nextPool[Math.min(idx, nextPool.length - 1)];
+      selectedHeroId.value = fallback.id;
+      syncHeroIntoEditImages(fallback);
+    } else {
+      selectedHeroId.value = "";
+      editImages.value = editImages.value.filter((img) => img.id !== candId);
+    }
+  }
+}
+
+function clearHeroCandidatePool() {
+  if (generationBusy.value) return;
+  const poolIds = new Set(heroCandidates.value.map((c) => c.id));
+  heroCandidates.value = [];
+  selectedHeroId.value = "";
+  heroBatchSeq.value = 0;
+  editImages.value = editImages.value.filter((img) => !poolIds.has(img.id));
+}
+
+// Step 1: Roll 2-4 front hero candidates and retain up to 20 rolling history cards.
 async function handleGenerateHeroCandidates() {
   if (generationBusy.value || !ensureSelectedEngineReady()) return;
   const prompt = (editPromptEn.value || editPromptZh.value || editName.value).trim();
   if (!prompt) {
     feedback.value = {
       tone: "warning",
-      text: "请先在第 1 步填写外貌/场景描述，或点选一条灵感胶囊后再生成！",
+      text: "请先输入外貌/场景描述，或点「灵感工坊」挑选一条提示词后再抽卡！",
     };
     return;
   }
+  const snapEngineId = selectedEngine.value;
+  const snapEngineTitle = selectedEngineTitle.value;
+  const snapPromptZh = editPromptZh.value;
+  const snapPromptEn = editPromptEn.value;
+  const snapStyle = editStyle.value;
+  const snapAspectRatio = editAspectRatio.value;
+  const nextBatch = heroBatchSeq.value + 1;
+
   heroGenerating.value = true;
   feedback.value = null;
   emit("sync");
   try {
     const res = await colabOneGenerateAnimeCastViews({
       step: "hero",
-      engine: selectedEngine.value,
+      engine: snapEngineId,
       category: editCategory.value,
-      anime_style: editStyle.value,
-      aspect_ratio: editAspectRatio.value,
+      anime_style: snapStyle,
+      aspect_ratio: snapAspectRatio,
       prompt,
       view_prompts: editViewPrompts.value,
       count: heroCount.value,
       seed: Math.floor(Math.random() * 900000) + 10000,
     });
-    const list = (res?.views || [])
+    const ts = Date.now();
+    const list: CastHeroCandidate[] = (res?.views || [])
       .filter((v) => Boolean(v.data_url))
       .map((v, idx) => ({
-        id: (v as { id?: string }).id || `hero_${Date.now()}_${idx}`,
+        id: `hero_${ts}_${nextBatch}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
         role: v.role || "front",
-        filename: v.filename || `hero_${idx + 1}.png`,
+        filename: v.filename || `hero_${nextBatch}_${idx + 1}.png`,
         mime: v.mime || "image/png",
         data_url: v.data_url,
+        engineId: snapEngineId,
+        engineTitle: snapEngineTitle,
+        promptZh: snapPromptZh,
+        promptEn: snapPromptEn,
+        style: snapStyle,
+        aspectRatio: snapAspectRatio,
+        batchSeq: nextBatch,
       }));
     if (!list.length) {
       throw new Error("未收到主定妆候选图，请重试");
     }
-    heroCandidates.value = list;
-    selectedHeroId.value = list[0].id;
-    syncHeroIntoEditImages(list[0]);
+    heroBatchSeq.value = nextBatch;
+    const prevLockedId = selectedHeroId.value;
+    const hadLocked = Boolean(
+      prevLockedId && heroCandidates.value.some((c) => c.id === prevLockedId),
+    );
+    const merged = mergeHeroCandidatePool(list, heroCandidates.value, prevLockedId);
+    heroCandidates.value = merged;
+    if (!hadLocked) {
+      selectedHeroId.value = list[0].id;
+      syncHeroIntoEditImages(list[0]);
+    }
     feedback.value =
       list.length < heroCount.value
         ? {
             tone: "warning",
-            text: `本次请求生成 ${heroCount.value} 张，接口实际返回 ${list.length} 张主定妆候选（可能受所选模型或第三方中转限流/过滤影响）。你可以先从中挑选 1 张，或再次点击生成补充。`,
+            text: `本次请求 ${heroCount.value} 张，实际返回 ${list.length} 张（已追加到候选池，共 ${merged.length}/${MAX_HERO_CANDIDATE_POOL} 张）。你可以直接微调提示词或切换模型继续抽卡。`,
           }
         : {
             tone: "success",
-            text: `已生成 ${list.length} 张主定妆候选！点选最满意的 1 张（可先画笔微调），再点击右下角「下一步」扩展多视角或直接保存。`,
+            text: `已用 ${snapEngineTitle} 新抽 ${list.length} 张候选（候选池共 ${merged.length}/${MAX_HERO_CANDIDATE_POOL} 张）！点选最满意的 1 张锁定主锚点，或继续改词/换模型抽卡。`,
           };
   } catch (err) {
     feedback.value = {
@@ -1273,7 +1536,7 @@ async function handleGenerateTurnaroundViews() {
   if (!anchor && !prompt) {
     feedback.value = {
       tone: "warning",
-      text: "请先在第 2 步生成或上传 1 张主定妆照作为锁脸锚点",
+      text: "请先在第 1 步生成或上传 1 张主定妆照作为锁脸锚点",
     };
     goToStep("hero");
     return;
@@ -1359,11 +1622,20 @@ async function handleRegenerateSingleView(idx: number) {
     if (next?.data_url) {
       editImages.value.splice(idx, 1, {
         ...item,
-        id: `regen_${Date.now()}`,
+        id: item.id || `regen_${Date.now()}`,
         filename: next.filename || item.filename,
         mime: next.mime || "image/png",
         data_url: next.data_url,
       });
+      if (idx === 0 && selectedHero.value) {
+        const hIdx = heroCandidates.value.findIndex((c) => c.id === selectedHero.value?.id);
+        if (hIdx >= 0) {
+          heroCandidates.value.splice(hIdx, 1, {
+            ...heroCandidates.value[hIdx],
+            data_url: next.data_url,
+          });
+        }
+      }
       feedback.value = {
         tone: "success",
         text: `已重新绘制「${roleLabelMap[item.role] || item.role}」`,
@@ -1386,7 +1658,7 @@ function setAsPrimaryCover(idx: number) {
   emit("notify", "已设为主封面定妆照", "info");
 }
 
-function openHeroFineTune(cand: ColabOneAnimeCastImageItem & { data_url: string }) {
+function openHeroFineTune(cand: CastHeroCandidate) {
   imageEditSource.value = cand.data_url;
   imageEditTarget.value = { kind: "hero", id: cand.id };
   imageEditTitle.value = "微调主定妆候选（自然语言 / 画笔局部改图）";
@@ -1419,7 +1691,7 @@ function handleApplyFineTunedImage(newDataUrl: string) {
     if (existing) {
       editImages.value.splice(target.idx, 1, {
         ...existing,
-        id: `edited_${Date.now()}`,
+        id: existing.id || `edited_${Date.now()}`,
         data_url: newDataUrl,
       });
       if (target.idx === 0 && selectedHero.value) {
@@ -1479,8 +1751,8 @@ async function handleSaveAsset(pickAfterSave = false): Promise<ColabOneAnimeCast
       tone: "warning",
       text: "请先给角色/场景起个名字（如：林渊 · 银发剑士）",
     };
-    if (activeStepId.value !== "setup") {
-      goToStep("setup");
+    if (activeStepId.value !== "hero") {
+      goToStep("hero");
     }
     return null;
   }
@@ -1937,329 +2209,242 @@ function filterVoicePresetOption(
         </div>
 
         <div ref="editorBodyRef" class="co-ac-step-body">
-            <!-- STEP 1: Setup Identity, Style, Prompt & Engine -->
-            <template v-if="activeStepId === 'setup'">
-              <div class="co-anime-form-row-2">
-                <label class="co-anime-field">
-                  <span class="co-ac-label-row">
-                    <span>{{
-                      editCategory === "scene"
-                        ? "场景名称"
-                        : editCategory === "prop"
-                          ? "道具名称"
-                          : "角色名称"
-                    }}</span>
-                  </span>
-                  <AInput
-                    v-model:value="editName"
-                    placeholder="例如：林渊（银发剑士）/ 樱花天台"
+            <!-- STEP 1: Unified Setup, Model Switcher & Rolling Gacha Candidate Pool -->
+            <template v-if="activeStepId === 'hero'">
+              <!-- Compact Casting Workbench -->
+              <div class="co-anime-section-box co-ac-workbench">
+                <div class="co-ac-wb-meta-row">
+                  <label class="co-anime-field">
+                    <span class="co-ac-label-row">
+                      <span>{{
+                        editCategory === "scene"
+                          ? "场景名称"
+                          : editCategory === "prop"
+                            ? "道具名称"
+                            : "角色名称"
+                      }}</span>
+                    </span>
+                    <AInput
+                      v-model:value="editName"
+                      placeholder="例如：林渊（银发剑士）/ 可留空自动填"
+                      data-testid="anime-cast-name-input"
+                    />
+                  </label>
+
+                  <div class="co-anime-field">
+                    <span class="co-ac-label-row">
+                      <span>2D 画风</span>
+                      <ColabOneHelpBadge
+                        title="2D 画风锚点是什么意思？"
+                        content="决定生成定妆照和后续分镜的整体绘画风格，不会跑偏成 3D 塑料感。"
+                        :items="[
+                          { label: '日系赛璐璐', desc: '经典日本 TV 番剧风格：线条锐利清晰、色块平涂干净明快。' },
+                          { label: '国漫厚涂光影', desc: '精致国漫电影/壁纸风格：强调层次笔触、氛围光效与景深质感。' }
+                        ]"
+                      />
+                    </span>
+                    <ASelect
+                      v-model:value="editStyle"
+                      style="width: 100%"
+                      :disabled="generationBusy"
+                      :dropdown-match-select-width="false"
+                    >
+                      <ASelectOption value="jp_cel">日系赛璐璐（经典番剧）</ASelectOption>
+                      <ASelectOption value="cn_cinematic">国漫厚涂光影（电影氛围）</ASelectOption>
+                    </ASelect>
+                  </div>
+
+                  <div class="co-anime-field">
+                    <span class="co-ac-label-row">
+                      <span>画幅</span>
+                    </span>
+                    <ASelect
+                      v-model:value="editAspectRatio"
+                      style="width: 100%"
+                      :disabled="generationBusy"
+                      :dropdown-match-select-width="false"
+                    >
+                      <ASelectOption value="3:4">3:4 竖版立绘</ASelectOption>
+                      <ASelectOption value="9:16">9:16 竖屏</ASelectOption>
+                      <ASelectOption value="1:1">1:1 方图</ASelectOption>
+                      <ASelectOption value="16:9">16:9 横屏</ASelectOption>
+                    </ASelect>
+                  </div>
+
+                  <div class="co-anime-field">
+                    <span class="co-ac-label-row co-ac-engine-label-row">
+                      <span class="co-ac-label-row">
+                        <span>生图引擎</span>
+                        <ColabOneHelpBadge
+                          title="随时切换引擎抽卡对比"
+                          :items="[
+                            { label: 'Qwen-Image-2.1（默认）', desc: '云端开源免费跑，2D 线条极稳、多图锁脸一致。' },
+                            { label: 'MiniMax-H3', desc: '云端 6 步极速出图，适合快速批量多视角。' },
+                            { label: 'FLUX.2 [dev]', desc: '云端开源，华丽厚涂与电影光影插画质感。' },
+                            { label: '火山方舟 Seedream', desc: '零 GPU 高速 2K API，无需启动云端显卡。' },
+                            { label: 'OpenAI 官方/兼容', desc: '零 GPU 官方 API，复杂人设细节理解极准。' }
+                          ]"
+                        />
+                      </span>
+                      <button
+                        v-if="selectedEngineSpec && !selectedEngineSpec.ready && selectedEngineSpec.isApi"
+                        type="button"
+                        class="co-ac-inline-config-link"
+                        @click="
+                          emit(
+                            'open-provider-config',
+                            selectedEngineSpec.id === 'api_openai' ? 'openai' : 'volcengine',
+                          )
+                        "
+                      >
+                        去配置 API Key
+                      </button>
+                    </span>
+                    <ASelect
+                      v-model:value="selectedEngine"
+                      style="width: 100%"
+                      :disabled="generationBusy"
+                      :dropdown-match-select-width="false"
+                      data-testid="anime-cast-engine-select"
+                    >
+                      <ASelectOption
+                        v-for="eng in engineOptions"
+                        :key="eng.id"
+                        :value="eng.id"
+                      >
+                        <div class="co-ac-engine-opt">
+                          <span class="co-ac-engine-opt-left">
+                            <ColabOneBrandIcon :name="eng.brand" :size="14" />
+                            <span>{{ eng.title }}</span>
+                          </span>
+                          <span class="co-ac-engine-opt-right">
+                            <span class="co-ac-engine-opt-badge">{{ eng.badge }}</span>
+                            <span
+                              class="co-ac-engine-dot"
+                              :class="eng.ready ? 'is-ready' : 'is-pending'"
+                              :title="eng.ready ? '已就绪' : eng.isApi ? '需配置 API Key' : '需启动云端 GPU'"
+                            />
+                          </span>
+                        </div>
+                      </ASelectOption>
+                    </ASelect>
+                  </div>
+                </div>
+
+                <!-- Prompt Editor & Quick Inspiration Workshop Entry -->
+                <div class="co-ac-wb-prompt-block">
+                  <div class="co-ac-wb-prompt-head">
+                    <span class="co-ac-label-row">
+                      <strong>{{
+                        editCategory === "scene"
+                          ? "场景画面提示词"
+                          : editCategory === "prop"
+                            ? "道具外形提示词"
+                            : "角色外貌与服装提示词"
+                      }}</strong>
+                      <ATag
+                        v-if="editPromptEn.trim()"
+                        color="success"
+                        :bordered="false"
+                        class="co-ac-mini-tag"
+                      >
+                        已含英文精细词
+                      </ATag>
+                    </span>
+
+                    <div class="co-ac-wb-prompt-actions">
+                      <AButton
+                        size="small"
+                        type="primary"
+                        ghost
+                        :disabled="generationBusy"
+                        data-testid="anime-cast-open-inspiration-btn"
+                        @click="openInspirationModal"
+                      >
+                        <template #icon><PhSparkle :size="13" /></template>
+                        <span>灵感工坊</span>
+                        <span v-if="activeDirectionCount > 0" class="co-ac-dir-count">
+                          {{ activeDirectionCount }}
+                        </span>
+                      </AButton>
+                      <AButton
+                        v-if="externalApiAllowed"
+                        size="small"
+                        :loading="aiExpandLoading"
+                        :disabled="generationBusy"
+                        data-testid="anime-cast-ai-expand-btn"
+                        @click="handleAIExpandPrompt"
+                      >
+                        <template v-if="!aiExpandLoading" #icon>
+                          <PhMagicWand :size="13" />
+                        </template>
+                        AI 智能扩写
+                      </AButton>
+                      <button
+                        type="button"
+                        class="co-ac-collapse-btn"
+                        @click="advancedPromptOpen = !advancedPromptOpen"
+                      >
+                        <PhCaretDown v-if="advancedPromptOpen" :size="12" />
+                        <PhCaretRight v-else :size="12" />
+                        <span>高级英文词</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <AInput.TextArea
+                    :value="editPromptZh"
+                    :rows="2"
+                    :disabled="generationBusy"
+                    placeholder="直接输入或微调发型发色、瞳色、服装配色后立即抽卡（也可以点右侧「灵感工坊」按方向挑词或让 AI 定向发散）"
+                    data-testid="anime-cast-prompt-zh"
+                    @update:value="onUserEditPromptZh"
                   />
-                </label>
-                <div class="co-anime-field">
-                  <span class="co-ac-label-row">
-                    <span>2D 画风锚点</span>
-                    <ColabOneHelpBadge
-                      title="2D 画风锚点是什么意思？"
-                      content="决定生成定妆照和后续分镜的整体绘画风格，不会跑偏成 3D 塑料感。"
-                      :items="[
-                        { label: '日系赛璐璐', desc: '经典日本 TV 番剧风格：线条锐利清晰、色块平涂干净明快（类似常见热血/日常日漫）。' },
-                        { label: '国漫厚涂光影', desc: '精致国漫电影/壁纸风格：强调层次笔触、氛围光效、景深与大片打光质感。' }
-                      ]"
-                      tip="新手推荐：想人物线条最稳定不易糊，选默认的「日系赛璐璐」。"
-                    />
-                  </span>
-                  <ASelect
-                    v-model:value="editStyle"
-                    style="width: 100%"
-                    :dropdown-match-select-width="false"
-                  >
-                    <ASelectOption value="jp_cel">
-                      日系赛璐璐（清晰线条 · 经典日漫番剧风）
-                    </ASelectOption>
-                    <ASelectOption value="cn_cinematic">
-                      国漫厚涂光影（精致笔触 · 电影氛围光效）
-                    </ASelectOption>
-                  </ASelect>
-                </div>
-              </div>
 
-              <!-- Dual-Track Prompt Inspiration Workshop -->
-              <div class="co-anime-section-box">
-                <div class="co-anime-section-head">
-                  <strong class="co-ac-label-row">
-                    <PhSparkle :size="14" weight="duotone" class="co-ac-accent-icon" />
-                    <span>{{
-                      editCategory === "scene"
-                        ? "场景画面设定与灵感工坊"
-                        : editCategory === "prop"
-                          ? "道具外形设定与灵感工坊"
-                          : "角色人设与提示词灵感工坊"
-                    }}</span>
-                    <ColabOneHelpBadge
-                      title="不知道怎么写人设描述？"
-                      content="点选下方现成灵感胶囊就会自动填入；点「内置换一换」可免费无限刷新组合，点「AI 换一批」可调用已配置的大模型 API 创作全新设定。"
-                      tip="写好大致想法后，还可以点「AI 智能扩写」一键润色成更稳的中英双语生图提示词。"
-                    />
-                  </strong>
-                  <div class="co-anime-section-actions">
-                    <AButton
-                      size="small"
-                      :disabled="generationBusy"
-                      @click="refreshOfflineInspirations"
-                    >
-                      <template #icon><PhShuffle :size="13" /></template>
-                      内置换一换
-                    </AButton>
-                    <AButton
-                      v-if="externalApiAllowed"
-                      size="small"
-                      type="primary"
-                      ghost
-                      :loading="aiChipsLoading"
-                      :disabled="generationBusy"
-                      data-testid="anime-cast-ai-chips-btn"
-                      @click="refreshAIInspirations"
-                    >
-                      <template #icon><PhSparkle :size="13" /></template>
-                      AI 换一批
-                    </AButton>
-                  </div>
-                </div>
-
-                <div v-if="editCategory === 'character'" class="co-ac-pill-row">
-                  <button
-                    v-for="arch in archetypeOptions"
-                    :key="arch.id"
-                    type="button"
-                    class="co-ac-arch-pill"
-                    :class="{ 'is-active': selectedArchetype === arch.id }"
-                    :disabled="generationBusy"
-                    @click="selectedArchetype = arch.id"
-                  >
-                    {{ arch.label }}
-                  </button>
-                </div>
-
-                <div class="co-ac-chips-wrap" data-testid="anime-cast-inspiration-chips">
-                  <button
-                    v-for="(chip, idx) in inspirationChips"
-                    :key="idx"
-                    type="button"
-                    class="co-ac-chip-btn"
-                    :disabled="generationBusy"
-                    @click="applyInspirationChip(chip)"
-                  >
-                    {{ chip.text }}
-                  </button>
-                </div>
-
-                <AInput.TextArea
-                  v-model:value="editPromptZh"
-                  :rows="2"
-                  :disabled="generationBusy"
-                  placeholder="输入发型发色、瞳色、服装配色与配饰（或直接点选上方一条灵感胶囊填入）"
-                  data-testid="anime-cast-prompt-zh"
-                />
-
-                <div class="co-ac-prompt-tools-bar">
-                  <div class="co-ac-prompt-tools-left">
-                    <AButton
-                      v-if="externalApiAllowed"
-                      size="small"
-                      :loading="aiExpandLoading"
-                      :disabled="generationBusy"
-                      data-testid="anime-cast-ai-expand-btn"
-                      @click="handleAIExpandPrompt"
-                    >
-                      <template #icon><PhMagicWand :size="13" /></template>
-                      AI 智能扩写提示词
-                    </AButton>
-                    <ATag
-                      v-if="editPromptEn.trim()"
-                      color="success"
-                      :bordered="false"
-                      class="co-ac-mini-tag"
-                    >
-                      已含英文精细词
-                    </ATag>
-                  </div>
-
-                  <button
-                    type="button"
-                    class="co-ac-collapse-btn"
-                    @click="advancedPromptOpen = !advancedPromptOpen"
-                  >
-                    <PhCaretDown v-if="advancedPromptOpen" :size="12" />
-                    <PhCaretRight v-else :size="12" />
-                    <span>高级提示词与画幅（{{ editAspectRatio }}）</span>
-                  </button>
-                </div>
-
-                <div v-if="advancedPromptOpen" class="co-ac-advanced-box">
-                  <div class="co-anime-form-row-2">
+                  <div v-if="advancedPromptOpen" class="co-ac-advanced-box">
                     <div class="co-anime-field">
                       <span class="co-ac-label-row">
-                        <span>英文提示词（可选，留空自动用上方中文）</span>
+                        <span>英文精细提示词（可选，留空自动使用上方中文）</span>
                         <ColabOneHelpBadge
                           title="为什么提供英文提示词？"
-                          content="部分生图模型对英文细节词还原更稳；你只需写中文，点「AI 智能扩写」会自动同步生成英文词，也可以在这里微调。"
+                          content="部分生图模型对英文细节词还原更稳；你只需写中文，点「AI 智能扩写」会自动同步生成英文词，也可以在这里手动微调。"
                         />
                       </span>
                       <AInput.TextArea
-                        v-model:value="editPromptEn"
+                        :value="editPromptEn"
                         :rows="2"
+                        :disabled="generationBusy"
                         placeholder="silver high ponytail anime girl, amber eyes, black and gold coat"
+                        @update:value="onUserEditPromptEn"
                       />
-                    </div>
-                    <div class="co-anime-field">
-                      <span class="co-ac-label-row">
-                        <span>定妆照画幅比例</span>
-                        <ColabOneHelpBadge
-                          title="定妆照画幅怎么选？"
-                          content="人物立绘推荐 3:4 或 9:16 竖图（从头到脚构图最完整），场景背景推荐 16:9 横图，道具推荐 1:1 方图。"
-                        />
-                      </span>
-                      <ASelect
-                        v-model:value="editAspectRatio"
-                        style="width: 100%"
-                        :dropdown-match-select-width="false"
-                      >
-                        <ASelectOption value="3:4">3:4 竖版全身立绘（推荐）</ASelectOption>
-                        <ASelectOption value="9:16">9:16 漫剧竖屏</ASelectOption>
-                        <ASelectOption value="1:1">1:1 居中方图</ASelectOption>
-                        <ASelectOption value="16:9">16:9 横屏场景</ASelectOption>
-                      </ASelect>
                     </div>
                   </div>
                 </div>
               </div>
 
-              <!-- 5-Engine Selector -->
-              <div class="co-anime-section-box">
+              <!-- Full-Height Rolling Gacha Candidate Pool -->
+              <div class="co-anime-section-box co-ac-fill-section">
                 <div class="co-anime-section-head">
                   <strong class="co-ac-label-row">
-                    <span>选择生图引擎（支持 SOTA 开源模型与零 GPU 第三方 API）</span>
-                    <ColabOneHelpBadge
-                      title="5 款生图引擎有什么区别？"
-                      :items="[
-                        { label: 'Qwen-Image-2.1（默认）', desc: '云端 Colab 开源免费跑，2D 二次元线条最稳、多图锁脸能力极佳。' },
-                        { label: 'MiniMax-H3', desc: '云端 6 步极速出图，适合已有参考图时快速批量生成多视角。' },
-                        { label: 'FLUX.2 [dev]', desc: '云端开源，画风更偏华丽厚涂、电影光效与精细质感。' },
-                        { label: '火山方舟 Seedream', desc: '第三方官方 API，不用开 GPU，秒出 2K 高清 2D 动漫定妆照。' },
-                        { label: 'OpenAI 官方/兼容', desc: '第三方官方 API，听懂复杂穿搭和细节设定，零显卡即点即用。' }
-                      ]"
-                      tip="如果准备直接上传本地定妆照，可跳过选引擎直接点「下一步」。"
-                    />
-                  </strong>
-                </div>
-
-                <div class="co-ac-engine-grid">
-                  <button
-                    v-for="eng in engineOptions"
-                    :key="eng.id"
-                    type="button"
-                    class="co-ac-engine-card"
-                    :class="{ 'is-selected': selectedEngine === eng.id }"
-                    :disabled="generationBusy"
-                    :data-testid="`anime-cast-engine-${eng.id}`"
-                    @click="selectedEngine = eng.id"
-                  >
-                    <div class="co-ac-engine-top">
-                      <span class="co-ac-engine-name">
-                        <ColabOneBrandIcon :name="eng.brand" :size="14" />
-                        <span>{{ eng.title }}</span>
-                      </span>
-                      <ATag
-                        :bordered="false"
-                        :color="eng.isApi ? 'green' : eng.id === 'colab_qwen21' ? 'blue' : 'default'"
-                        class="co-ac-mini-tag"
-                      >
-                        {{ eng.badge }}
-                      </ATag>
-                    </div>
-                    <p class="co-ac-engine-desc">{{ eng.desc }}</p>
-                    <div class="co-ac-engine-foot">
-                      <span
-                        class="co-ac-engine-status"
-                        :class="eng.ready ? 'is-ready' : 'is-pending'"
-                        @click.stop="
-                          !eng.ready && eng.isApi
-                            ? emit(
-                                'open-provider-config',
-                                eng.id === 'api_openai' ? 'openai' : 'volcengine',
-                              )
-                            : (selectedEngine = eng.id)
-                        "
-                      >
-                        <PhCheckCircle v-if="eng.ready" :size="12" weight="fill" />
-                        <span>
-                          {{
-                            eng.ready
-                              ? "已就绪"
-                              : eng.isApi
-                                ? "去配置 API Key"
-                                : "需先启动云端 GPU"
-                          }}
-                        </span>
-                      </span>
-                    </div>
-                  </button>
-                </div>
-              </div>
-            </template>
-
-            <!-- STEP 2: Generate Hero Candidates or Upload Primary Image -->
-            <template v-else-if="activeStepId === 'hero'">
-              <!-- Compact Step 1 Context Summary -->
-              <div class="co-ac-context-strip">
-                <div class="co-ac-context-info">
-                  <ATag :bordered="false" color="blue" class="co-ac-mini-tag">
-                    {{ editStyle === "cn_cinematic" ? "国漫厚涂" : "日系赛璐璐" }}
-                  </ATag>
-                  <ATag :bordered="false" class="co-ac-mini-tag">
-                    {{ editAspectRatio }}
-                  </ATag>
-                  <span
-                    class="co-ac-context-prompt"
-                    :class="{ 'is-empty': !(editPromptZh.trim() || editPromptEn.trim()) }"
-                    :title="editPromptZh.trim() || editPromptEn.trim() || '尚未填写描述'"
-                  >
-                    {{
-                      editPromptZh.trim() ||
-                      editPromptEn.trim() ||
-                      "未填文字设定（如仅上传本地定妆照可直接上传）"
-                    }}
-                  </span>
-                </div>
-                <div class="co-ac-context-actions">
-                  <ASelect
-                    v-model:value="selectedEngine"
-                    size="small"
-                    class="co-ac-inline-engine-select"
-                    :disabled="generationBusy"
-                    :dropdown-match-select-width="false"
-                  >
-                    <ASelectOption
-                      v-for="eng in engineOptions"
-                      :key="eng.id"
-                      :value="eng.id"
+                    <span>{{
+                      editCategory === "scene"
+                        ? "主场景候选池"
+                        : editCategory === "prop"
+                          ? "道具主图候选池"
+                          : "主定妆候选池"
+                    }}</span>
+                    <ATag
+                      v-if="heroCandidates.length > 0"
+                      :bordered="false"
+                      color="blue"
+                      class="co-ac-mini-tag"
+                      data-testid="anime-cast-pool-count"
                     >
-                      {{ eng.title }}{{ eng.ready ? "" : "（未就绪）" }}
-                    </ASelectOption>
-                  </ASelect>
-                  <AButton size="small" type="link" @click="goToStep('setup')">
-                    修改设定
-                  </AButton>
-                </div>
-              </div>
-
-              <div class="co-anime-section-box">
-                <div class="co-anime-section-head">
-                  <strong class="co-ac-label-row">
-                    <span>生成主定妆候选，或上传本地定妆照</span>
+                      已抽 {{ heroCandidates.length }}/{{ MAX_HERO_CANDIDATE_POOL }}
+                    </ATag>
                     <ColabOneHelpBadge
-                      title="为什么要先挑 1 张主定妆照？"
-                      content="像电影选角一样，先出 2 到 4 张正面方案挑出最满意的颜值与服装（还可以先局部微调头发、瞳色或服饰），锁定它之后再到下一步生成侧面、背面和表情，全套人物才不会长变样。"
+                      title="怎么高效抽卡选角色？"
+                      content="每次抽卡都会追加保留在候选池中（最多保留最近 20 张），并标记所用模型。随时改提示词或换模型继续抽，点击卡片底部「复用设定」可一键回填那张图的提示词与引擎；点选最满意的 1 张锁定为主锚点后即可进入下一步扩展多视角。"
                     />
                   </strong>
                   <div class="co-anime-section-actions">
@@ -2310,51 +2495,113 @@ function filterVoicePresetOption(
                       <template #icon><PhUploadSimple :size="13" /></template>
                       上传定妆照
                     </AButton>
+                    <APopconfirm
+                      v-if="heroCandidates.length > 0"
+                      title="确定清空当前候选池中的所有抽卡记录吗？"
+                      ok-text="清空"
+                      cancel-text="取消"
+                      :ok-button-props="{ danger: true }"
+                      :overlay-style="{ zIndex: 1082 }"
+                      @confirm="clearHeroCandidatePool"
+                    >
+                      <AButton
+                        size="small"
+                        type="text"
+                        danger
+                        :disabled="generationBusy"
+                        data-testid="anime-cast-clear-pool-btn"
+                      >
+                        清空池
+                      </AButton>
+                    </APopconfirm>
                   </div>
                 </div>
 
-                <!-- Hero Candidates Grid -->
+                <!-- Rolling History Candidate Grid -->
                 <div v-if="heroCandidates.length > 0" class="co-ac-hero-strip">
                   <div class="co-ac-hero-strip-sub">
-                    点选最满意的 1 张作为锁脸主定妆照（点画笔可局部微调，选好后点右下角「下一步」扩展多视角）：
+                    点选最满意的 1 张锁定为主锚点；可随时修改上方提示词或切换引擎继续抽卡对比（新批次排在最前）：
                   </div>
-                  <div class="co-ac-hero-grid">
+                  <div
+                    class="co-ac-hero-grid"
+                    :class="{ 'is-scene': editCategory === 'scene' }"
+                    data-testid="anime-cast-hero-grid"
+                  >
                     <div
                       v-for="(cand, idx) in heroCandidates"
                       :key="cand.id || idx"
                       class="co-ac-hero-card"
                       :class="{ 'is-selected': selectedHero?.id === cand.id }"
+                      :data-testid="`anime-cast-hero-card-${idx}`"
                       @click="selectHeroCandidate(cand)"
                     >
-                      <img
-                        :src="cand.data_url"
-                        :alt="cand.filename"
-                        class="co-ac-hero-img"
-                      />
-                      <span
-                        v-if="selectedHero?.id === cand.id"
-                        class="co-ac-hero-picked"
-                      >
-                        <PhCheck :size="12" weight="bold" />
-                        主锚点
-                      </span>
-                      <div class="co-ac-hero-float-actions" @click.stop>
+                      <div class="co-ac-hero-media">
+                        <img
+                          :src="cand.data_url"
+                          :alt="cand.filename"
+                          class="co-ac-hero-img"
+                          :class="heroAspectClass(cand.aspectRatio)"
+                        />
+                        <span
+                          v-if="selectedHero?.id === cand.id"
+                          class="co-ac-hero-picked"
+                        >
+                          <PhCheck :size="12" weight="bold" />
+                          主锚点
+                        </span>
+                        <span
+                          v-else-if="heroBatchSeq > 1 && cand.batchSeq === heroBatchSeq"
+                          class="co-ac-hero-new-pill"
+                        >
+                          最新
+                        </span>
                         <button
                           type="button"
-                          class="co-ac-icon-pill"
-                          title="放大预览"
-                          @click="openLightbox('hero', cand.id || `hero-${idx}`)"
+                          class="co-ac-hero-remove-btn"
+                          title="从候选池移除"
+                          :disabled="generationBusy"
+                          data-testid="anime-cast-hero-remove-btn"
+                          @click.stop="removeHeroCandidate(cand.id)"
                         >
-                          <PhMagnifyingGlassPlus :size="13" />
+                          <PhX :size="12" weight="bold" />
                         </button>
-                        <button
-                          type="button"
-                          class="co-ac-icon-pill"
-                          title="微调 / 局部改图"
-                          @click="openHeroFineTune(cand)"
+                      </div>
+                      <div class="co-ac-hero-meta-bar" @click.stop>
+                        <span
+                          class="co-ac-hero-engine-tag"
+                          :title="`${cand.engineTitle || selectedEngineTitle}${cand.promptZh ? ' · ' + cand.promptZh : ''}`"
                         >
-                          <PhPaintBrush :size="13" />
-                        </button>
+                          {{ cand.engineTitle || selectedEngineTitle }}
+                        </span>
+                        <div class="co-ac-hero-card-actions">
+                          <button
+                            type="button"
+                            class="co-ac-card-mini-btn"
+                            title="复用此图的提示词与模型设定"
+                            :disabled="generationBusy"
+                            data-testid="anime-cast-hero-reuse-btn"
+                            @click="reuseHeroCandidateSettings(cand)"
+                          >
+                            <PhArrowCounterClockwise :size="12" />
+                          </button>
+                          <button
+                            type="button"
+                            class="co-ac-card-mini-btn"
+                            title="微调 / 局部改图"
+                            :disabled="generationBusy"
+                            @click="openHeroFineTune(cand)"
+                          >
+                            <PhPaintBrush :size="12" />
+                          </button>
+                          <button
+                            type="button"
+                            class="co-ac-card-mini-btn"
+                            title="放大预览"
+                            @click="openLightbox('hero', cand.id || `hero-${idx}`)"
+                          >
+                            <PhMagnifyingGlassPlus :size="12" />
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -2382,7 +2629,7 @@ function filterVoicePresetOption(
                     <p>
                       {{
                         validImageCount > 1
-                          ? `画廊共收集 ${validImageCount} 张视角图。你可以直接进入「下一步」继续扩展或管理多视角，也可以点上方按钮重新生成候选替换主图。`
+                          ? `画廊共收集 ${validImageCount} 张视角图。你可以直接进入「下一步」继续扩展或管理多视角，也可以在上方微调提示词或换引擎继续抽一批新候选。`
                           : "这张主图将作为锁脸锚点。你可以先局部微调，或直接点右下角「下一步」生成多视角与表情。"
                       }}
                     </p>
@@ -2420,21 +2667,23 @@ function filterVoicePresetOption(
                   </div>
                 </div>
 
-                <!-- Empty State before First Portrait -->
+                <!-- Empty State before First Roll -->
                 <div v-else class="co-anime-views-empty">
-                  还没有主定妆照：点击上方「{{ heroActionLabel }}」让 AI 绘制多张候选方案挑选，或直接点击「上传定妆照」导入本地图片。
+                  <span>
+                    还没有主定妆照：直接编辑上方提示词（或点「灵感工坊」按方向挑词）后点击「{{ heroActionLabel }}」抽一批候选，也可以点击「上传定妆照」导入本地图片。
+                  </span>
                 </div>
 
                 <div v-if="primaryAnchorImage" class="co-ac-ready-hint">
                   <PhCheckCircle :size="14" weight="fill" />
                   <span>
-                    主定妆照已就绪！点右下角「下一步」可一键生成其余多视角，不需要多视角也可以点「直接保存」。
+                    主定妆照已就绪！可以继续改词或换模型抽更多候选对比，满意后点右下角「下一步」扩多视角或「直接保存」。
                   </span>
                 </div>
               </div>
             </template>
 
-            <!-- STEP 3: Turnaround Views & Active Gallery -->
+            <!-- STEP 2: Turnaround Views & Active Gallery -->
             <template v-else-if="activeStepId === 'views'">
               <!-- Missing Anchor Guide -->
               <div v-if="!primaryAnchorImage" class="co-ac-prereq-card">
@@ -2442,17 +2691,17 @@ function filterVoicePresetOption(
                 <div class="co-ac-prereq-text">
                   <strong>还没有锁定主定妆照</strong>
                   <p>
-                    请先在第 2 步生成或上传至少 1 张主图作为锁脸锚点，再在这里一键扩展侧面、背面与表情定妆照。
+                    请先在第 1 步抽卡生成或上传至少 1 张主图作为锁脸锚点，再在这里一键扩展侧面、背面与表情定妆照。
                   </p>
                 </div>
                 <div class="co-ac-prereq-actions">
                   <AButton type="primary" size="small" @click="goToStep('hero')">
-                    前往第 2 步：{{
+                    前往第 1 步：{{
                       editCategory === "scene"
-                        ? "主场景图"
+                        ? "设定与主场景图"
                         : editCategory === "prop"
-                          ? "道具主图"
-                          : "主定妆照"
+                          ? "设定与道具主图"
+                          : "设定与主定妆"
                     }}
                   </AButton>
                   <AButton size="small" @click="imageFileInputRef?.click()">
@@ -2557,7 +2806,7 @@ function filterVoicePresetOption(
                 </div>
 
                 <!-- Active Views Gallery -->
-                <div class="co-anime-section-box">
+                <div class="co-anime-section-box co-ac-fill-section">
                   <div class="co-anime-section-head">
                     <strong class="co-ac-label-row">
                       <span>当前定妆照画廊（已收集 {{ editImages.length }}/8 · 点画笔可随时局部微调）</span>
@@ -2751,7 +3000,7 @@ function filterVoicePresetOption(
                       {{
                         validImageCount > 0
                           ? "选好角色专属声线后，点击右下角「保存资产」即可入库复用。"
-                          : "保存前还需要至少 1 张定妆照，可先返回第 2 步生成或上传。"
+                          : "保存前还需要至少 1 张定妆照，可先返回第 1 步抽卡生成或上传。"
                       }}
                     </span>
                   </div>
@@ -2766,7 +3015,7 @@ function filterVoicePresetOption(
               </div>
 
               <!-- Character Voice Binding -->
-              <div class="co-anime-section-box">
+              <div class="co-anime-section-box co-ac-fill-section">
                 <div class="co-anime-section-head">
                   <strong class="co-ac-label-row">
                     <PhMicrophone :size="14" class="co-ac-accent-icon" />
@@ -3226,6 +3475,267 @@ function filterVoicePresetOption(
       </div>
     </ADrawer>
 
+    <!-- Directional Prompt Inspiration Workshop Modal -->
+    <AModal
+      :open="inspirationModalOpen"
+      :width="'min(92vw, 760px)'"
+      :centered="true"
+      :footer="null"
+      :z-index="1085"
+      wrap-class-name="co-ac-insp-modal-wrap"
+      @update:open="(val) => (inspirationModalOpen = val)"
+    >
+      <template #title>
+        <div class="co-ac-insp-modal-title">
+          <PhSparkle :size="17" weight="duotone" class="co-ac-accent-icon" />
+          <span>{{
+            editCategory === "scene"
+              ? "2D 场景灵感工坊"
+              : editCategory === "prop"
+                ? "2D 道具灵感工坊"
+                : "2D 角色灵感工坊"
+          }}</span>
+          <ATag v-if="activeDirectionCount > 0" :bordered="false" color="blue" class="co-ac-mini-tag">
+            已选 {{ activeDirectionCount }} 项方向
+          </ATag>
+        </div>
+      </template>
+
+      <div class="co-ac-insp-body" data-testid="anime-cast-inspiration-modal">
+        <!-- Direction Controls -->
+        <div class="co-ac-insp-filters">
+          <template v-if="editCategory === 'character'">
+            <div class="co-ac-insp-filter-row">
+              <span class="co-ac-insp-filter-label">性别与年龄</span>
+              <div class="co-ac-pill-row">
+                <button
+                  v-for="opt in COLABONE_ANIME_GENDER_AGE_OPTIONS"
+                  :key="opt.id"
+                  type="button"
+                  class="co-ac-arch-pill"
+                  :class="{ 'is-active': dirGenderAge === opt.id }"
+                  :data-testid="`anime-cast-dir-gender-${opt.id}`"
+                  @click="dirGenderAge = opt.id"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+            </div>
+
+            <div class="co-ac-insp-filter-row">
+              <span class="co-ac-insp-filter-label">题材世界观</span>
+              <div class="co-ac-pill-row">
+                <button
+                  v-for="opt in COLABONE_ANIME_WORLD_THEME_OPTIONS"
+                  :key="opt.id"
+                  type="button"
+                  class="co-ac-arch-pill"
+                  :class="{ 'is-active': dirWorldTheme === opt.id }"
+                  :data-testid="`anime-cast-dir-world-${opt.id}`"
+                  @click="dirWorldTheme = opt.id"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+            </div>
+
+            <div class="co-ac-insp-filter-row">
+              <span class="co-ac-insp-filter-label">性格与气质</span>
+              <div class="co-ac-pill-row">
+                <button
+                  v-for="opt in COLABONE_ANIME_VIBE_OPTIONS"
+                  :key="opt.id"
+                  type="button"
+                  class="co-ac-arch-pill"
+                  :class="{ 'is-active': dirVibe === opt.id }"
+                  :data-testid="`anime-cast-dir-vibe-${opt.id}`"
+                  @click="dirVibe = opt.id"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+            </div>
+          </template>
+
+          <template v-else-if="editCategory === 'scene'">
+            <div class="co-ac-insp-filter-row">
+              <span class="co-ac-insp-filter-label">时间与光影</span>
+              <div class="co-ac-pill-row">
+                <button
+                  v-for="opt in COLABONE_ANIME_SCENE_LIGHTING_OPTIONS"
+                  :key="opt.id"
+                  type="button"
+                  class="co-ac-arch-pill"
+                  :class="{ 'is-active': dirSceneLighting === opt.id }"
+                  @click="dirSceneLighting = opt.id"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+            </div>
+
+            <div class="co-ac-insp-filter-row">
+              <span class="co-ac-insp-filter-label">场景类型</span>
+              <div class="co-ac-pill-row">
+                <button
+                  v-for="opt in COLABONE_ANIME_SCENE_SETTING_OPTIONS"
+                  :key="opt.id"
+                  type="button"
+                  class="co-ac-arch-pill"
+                  :class="{ 'is-active': dirSceneSetting === opt.id }"
+                  @click="dirSceneSetting = opt.id"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+            </div>
+          </template>
+
+          <template v-else>
+            <div class="co-ac-insp-filter-row">
+              <span class="co-ac-insp-filter-label">道具类别</span>
+              <div class="co-ac-pill-row">
+                <button
+                  v-for="opt in COLABONE_ANIME_PROP_TYPE_OPTIONS"
+                  :key="opt.id"
+                  type="button"
+                  class="co-ac-arch-pill"
+                  :class="{ 'is-active': dirPropType === opt.id }"
+                  @click="dirPropType = opt.id"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+            </div>
+
+            <div class="co-ac-insp-filter-row">
+              <span class="co-ac-insp-filter-label">材质与特效</span>
+              <div class="co-ac-pill-row">
+                <button
+                  v-for="opt in COLABONE_ANIME_PROP_EFFECT_OPTIONS"
+                  :key="opt.id"
+                  type="button"
+                  class="co-ac-arch-pill"
+                  :class="{ 'is-active': dirPropEffect === opt.id }"
+                  @click="dirPropEffect = opt.id"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+            </div>
+          </template>
+
+          <div class="co-ac-insp-filter-row">
+            <span class="co-ac-insp-filter-label">自定义关键词</span>
+            <AInput
+              v-model:value="dirKeywords"
+              size="small"
+              allow-clear
+              :placeholder="
+                editCategory === 'scene'
+                  ? '可选：如 樱花瓣、积水倒影、浮空轨道（按回车刷新内置词，或点 AI 定向换一批）'
+                  : editCategory === 'prop'
+                    ? '可选：如 星蓝结晶、黑金雕花、发光符文（按回车刷新内置词，或点 AI 定向换一批）'
+                    : '可选：如 银发、太刀、蓝白配、猫耳耳机（按回车刷新内置词，或点 AI 定向换一批）'
+              "
+              data-testid="anime-cast-insp-keywords"
+              @press-enter="refreshOfflineInspirations"
+            />
+          </div>
+
+          <div class="co-ac-insp-toolbar">
+            <AButton
+              v-if="activeDirectionCount > 0"
+              size="small"
+              type="text"
+              data-testid="anime-cast-insp-reset-btn"
+              @click="resetDirectionFilters"
+            >
+              <template #icon><PhArrowCounterClockwise :size="13" /></template>
+              重置方向
+            </AButton>
+            <span v-else class="co-ac-insp-hint">
+              可多维度组合筛选，再点右侧按钮免费洗牌或让 AI 按方向创作
+            </span>
+            <div class="co-anime-section-actions">
+              <AButton
+                size="small"
+                :disabled="generationBusy"
+                data-testid="anime-cast-offline-chips-btn"
+                @click="refreshOfflineInspirations"
+              >
+                <template #icon><PhShuffle :size="13" /></template>
+                内置换一批
+              </AButton>
+              <AButton
+                v-if="externalApiAllowed"
+                size="small"
+                type="primary"
+                :loading="aiChipsLoading"
+                :disabled="generationBusy"
+                data-testid="anime-cast-ai-chips-btn"
+                @click="refreshAIInspirations"
+              >
+                <template v-if="!aiChipsLoading" #icon><PhSparkle :size="13" /></template>
+                AI 定向换一批
+              </AButton>
+            </div>
+          </div>
+        </div>
+
+        <AAlert
+          v-if="inspFeedback"
+          :type="inspFeedback.tone"
+          show-icon
+          closable
+          :message="inspFeedback.text"
+          @close="inspFeedback = null"
+        />
+
+        <!-- Inspiration Cards Grid -->
+        <div class="co-ac-insp-cards" data-testid="anime-cast-inspiration-chips">
+          <div
+            v-for="(chip, idx) in inspirationChips"
+            :key="idx"
+            class="co-ac-insp-card"
+            :data-testid="`anime-cast-insp-card-${idx}`"
+            @click="applyInspirationChip(chip, true)"
+          >
+            <div class="co-ac-insp-card-head">
+              <strong class="co-ac-insp-card-name">
+                {{ chip.suggestedName || `方案 #${idx + 1}` }}
+              </strong>
+              <ATag v-if="chip.styleTag" :bordered="false" color="blue" class="co-ac-mini-tag">
+                {{ chip.styleTag }}
+              </ATag>
+            </div>
+            <p class="co-ac-insp-card-text">{{ chip.text }}</p>
+            <div class="co-ac-insp-card-actions" @click.stop>
+              <AButton
+                size="small"
+                type="text"
+                :disabled="generationBusy"
+                @click="applyInspirationChip(chip, true)"
+              >
+                填入提示词
+              </AButton>
+              <AButton
+                size="small"
+                type="primary"
+                ghost
+                :disabled="generationBusy"
+                data-testid="anime-cast-insp-apply-roll-btn"
+                @click="applyInspirationAndGenerate(chip)"
+              >
+                <template #icon><PhSparkle :size="12" /></template>
+                填入并抽一批
+              </AButton>
+            </div>
+          </div>
+        </div>
+      </div>
+    </AModal>
+
     <ColabOneAudioLibraryModal
       v-model:open="audioLibPickerOpen"
       mode="picker"
@@ -3271,6 +3781,7 @@ function filterVoicePresetOption(
 
 <style scoped>
 :global(.co-anime-cast-modal-wrap .ant-modal) {
+  width: min(95vw, 1220px) !important;
   max-width: calc(100vw - 32px);
   padding-bottom: 0;
 }
@@ -3278,9 +3789,13 @@ function filterVoicePresetOption(
 :global(.co-anime-cast-modal-wrap .ant-modal-content) {
   display: flex;
   flex-direction: column;
+  width: 100%;
+  height: min(820px, calc(100vh - 32px));
+  height: min(820px, calc(100dvh - 32px));
   max-height: calc(100vh - 32px);
   max-height: calc(100dvh - 32px);
   overflow: hidden;
+  box-sizing: border-box;
 }
 
 :global(.co-anime-cast-modal-wrap .ant-modal-header) {
@@ -3292,7 +3807,21 @@ function filterVoicePresetOption(
   min-height: 0;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: hidden !important;
+}
+
+@media (max-width: 680px), (pointer: coarse) and (max-height: 540px) {
+  :global(.co-anime-cast-modal-wrap .ant-modal) {
+    width: calc(100vw - 20px) !important;
+    max-width: calc(100vw - 20px);
+  }
+
+  :global(.co-anime-cast-modal-wrap .ant-modal-content) {
+    height: calc(100vh - 24px);
+    height: calc(100dvh - 24px - var(--co-safe-top, 0px) - var(--co-safe-bottom, 0px));
+    max-height: calc(100vh - 24px);
+    max-height: calc(100dvh - 24px - var(--co-safe-top, 0px) - var(--co-safe-bottom, 0px));
+  }
 }
 
 .co-ac-modal-head {
@@ -3648,6 +4177,7 @@ function filterVoicePresetOption(
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  scrollbar-gutter: stable;
   overscroll-behavior: contain;
   padding-right: 4px;
 }
@@ -3706,9 +4236,10 @@ function filterVoicePresetOption(
 
 .co-ac-locked-hero-card {
   display: flex;
-  align-items: flex-start;
-  gap: 14px;
-  padding: 12px;
+  align-items: center;
+  gap: 16px;
+  flex: 1 0 auto;
+  padding: 16px;
   border-radius: 9px;
   border: 1px solid var(--co-border);
   background: var(--co-surface);
@@ -3778,6 +4309,8 @@ function filterVoicePresetOption(
   justify-content: center;
   text-align: center;
   gap: 10px;
+  flex: 1 0 auto;
+  min-height: 220px;
   padding: 30px 20px;
   border-radius: 10px;
   border: 1px dashed var(--co-border);
@@ -4007,6 +4540,11 @@ function filterVoicePresetOption(
   flex-direction: column;
   gap: 10px;
   min-width: 0;
+  flex-shrink: 0;
+}
+
+.co-anime-section-box.co-ac-fill-section {
+  flex: 1 0 auto;
 }
 
 .co-anime-section-head {
@@ -4195,10 +4733,125 @@ function filterVoicePresetOption(
   color: var(--co-warning, #f59e0b);
 }
 
+.co-ac-workbench {
+  padding: 10px 12px;
+  gap: 8px;
+}
+
+.co-ac-wb-meta-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.25fr) minmax(155px, 1.05fr) minmax(110px, 0.72fr) minmax(195px, 1.35fr);
+  gap: 10px;
+  align-items: end;
+  min-width: 0;
+}
+
+.co-ac-engine-label-row {
+  width: 100%;
+  justify-content: space-between;
+}
+
+.co-ac-inline-config-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--co-accent);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.co-ac-inline-config-link:hover {
+  text-decoration: underline;
+}
+
+.co-ac-engine-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.co-ac-engine-opt-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.co-ac-engine-opt-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.co-ac-engine-opt-badge {
+  font-size: 10.5px;
+  color: var(--co-muted);
+}
+
+.co-ac-engine-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.co-ac-engine-dot.is-ready {
+  background: var(--co-success, #22c55e);
+}
+
+.co-ac-engine-dot.is-pending {
+  background: var(--co-warning, #f59e0b);
+}
+
+.co-ac-wb-prompt-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.co-ac-wb-prompt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--co-text);
+}
+
+.co-ac-wb-prompt-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.co-ac-dir-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  margin-left: 3px;
+  border-radius: 999px;
+  background: var(--co-accent);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+
 .co-ac-hero-strip {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  flex: 1 0 auto;
   padding: 10px;
   border-radius: 8px;
   border: 1px solid var(--co-border);
@@ -4212,12 +4865,17 @@ function filterVoicePresetOption(
 
 .co-ac-hero-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(188px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 10px;
+}
+
+.co-ac-hero-grid.is-scene {
+  grid-template-columns: repeat(auto-fill, minmax(236px, 1fr));
 }
 
 .co-ac-hero-card {
-  position: relative;
+  display: flex;
+  flex-direction: column;
   border-radius: 8px;
   overflow: hidden;
   border: 2px solid var(--co-border);
@@ -4230,11 +4888,29 @@ function filterVoicePresetOption(
   border-color: var(--co-accent);
 }
 
+.co-ac-hero-media {
+  position: relative;
+  overflow: hidden;
+  background: var(--co-subtle);
+}
+
 .co-ac-hero-img {
   display: block;
   width: 100%;
   aspect-ratio: 3 / 4;
   object-fit: cover;
+}
+
+.co-ac-hero-img.is-aspect-16-9 {
+  aspect-ratio: 16 / 9;
+}
+
+.co-ac-hero-img.is-aspect-1-1 {
+  aspect-ratio: 1 / 1;
+}
+
+.co-ac-hero-img.is-aspect-9-16 {
+  aspect-ratio: 9 / 16;
 }
 
 .co-ac-hero-picked {
@@ -4252,12 +4928,198 @@ function filterVoicePresetOption(
   font-weight: 600;
 }
 
-.co-ac-hero-float-actions {
+.co-ac-hero-new-pill {
   position: absolute;
+  top: 6px;
+  left: 6px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.72);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.co-ac-hero-remove-btn {
+  position: absolute;
+  top: 6px;
   right: 6px;
-  bottom: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(15, 23, 42, 0.65);
+  color: #fff;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease, background-color 0.15s ease;
+}
+
+.co-ac-hero-card:hover .co-ac-hero-remove-btn,
+.co-ac-hero-remove-btn:focus-visible {
+  opacity: 1;
+}
+
+.co-ac-hero-remove-btn:hover {
+  background: #ef4444;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .co-ac-hero-remove-btn {
+    opacity: 0.9;
+  }
+}
+
+.co-ac-hero-meta-bar {
   display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 4px;
+  padding: 5px 7px;
+  border-top: 1px solid var(--co-border);
+  background: var(--co-surface);
+}
+
+.co-ac-hero-engine-tag {
+  font-size: 11px;
+  color: var(--co-secondary-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.co-ac-hero-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.co-ac-card-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--co-secondary-text);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.co-ac-card-mini-btn:hover {
+  background: var(--co-soft-hover);
+  color: var(--co-accent);
+}
+
+.co-ac-insp-modal-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.co-ac-insp-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: min(72vh, 620px);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.co-ac-insp-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-subtle);
+}
+
+.co-ac-insp-filter-row {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.co-ac-insp-filter-label {
+  font-size: 12px;
+  color: var(--co-secondary-text);
+  font-weight: 500;
+}
+
+.co-ac-insp-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px dashed var(--co-border);
+}
+
+.co-ac-insp-hint {
+  font-size: 11.5px;
+  color: var(--co-muted);
+}
+
+.co-ac-insp-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.co-ac-insp-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.co-ac-insp-card:hover {
+  border-color: var(--co-accent);
+  background: var(--co-selected);
+}
+
+.co-ac-insp-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.co-ac-insp-card-name {
+  font-size: 12.5px;
+  color: var(--co-text);
+}
+
+.co-ac-insp-card-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--co-secondary-text);
+  flex: 1 1 auto;
+}
+
+.co-ac-insp-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 4px;
 }
 
 .co-ac-icon-pill {
@@ -4284,9 +5146,16 @@ function filterVoicePresetOption(
 }
 
 .co-anime-views-empty {
-  padding: 18px 12px;
+  flex: 1 1 auto;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
   text-align: center;
   font-size: 12.5px;
+  line-height: 1.6;
   color: var(--co-muted);
   border: 1px dashed var(--co-border);
   border-radius: 8px;
@@ -4404,6 +5273,10 @@ function filterVoicePresetOption(
 }
 
 @media (max-width: 900px) {
+  .co-ac-wb-meta-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .co-ac-engine-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -4414,7 +5287,12 @@ function filterVoicePresetOption(
     flex-direction: column;
   }
 
-  .co-anime-form-row-2 {
+  .co-anime-form-row-2,
+  .co-ac-insp-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .co-ac-insp-filter-row {
     grid-template-columns: minmax(0, 1fr);
   }
 }

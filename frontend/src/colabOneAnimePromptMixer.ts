@@ -14,6 +14,151 @@ export type ColabOneAnimeArchetypeId =
   | "mystery"
   | "cute";
 
+export type ColabOneAnimeGenderAgeId =
+  | "all"
+  | "girl"
+  | "boy"
+  | "woman"
+  | "man"
+  | "kid";
+
+export type ColabOneAnimeWorldThemeId =
+  | "all"
+  | "campus"
+  | "guofeng"
+  | "cyber"
+  | "fantasy"
+  | "wafu"
+  | "tactical";
+
+export type ColabOneAnimeVibeId =
+  | "all"
+  | "energetic"
+  | "aloof"
+  | "gentle"
+  | "villain"
+  | "cool"
+  | "sweet";
+
+export type ColabOneAnimeSceneLightingId =
+  | "all"
+  | "sunset"
+  | "night"
+  | "morning"
+  | "snow_rain";
+
+export type ColabOneAnimeSceneSettingId =
+  | "all"
+  | "campus_city"
+  | "guofeng"
+  | "fantasy"
+  | "seaside";
+
+export type ColabOneAnimePropTypeId =
+  | "all"
+  | "weapon"
+  | "magic"
+  | "sci_fi"
+  | "relic";
+
+export type ColabOneAnimePropEffectId =
+  | "all"
+  | "glow"
+  | "gold"
+  | "crystal";
+
+export interface ColabOneAnimeDirectionFilter {
+  genderAge?: ColabOneAnimeGenderAgeId;
+  worldTheme?: ColabOneAnimeWorldThemeId;
+  vibe?: ColabOneAnimeVibeId;
+  sceneLighting?: ColabOneAnimeSceneLightingId;
+  sceneSetting?: ColabOneAnimeSceneSettingId;
+  propType?: ColabOneAnimePropTypeId;
+  propEffect?: ColabOneAnimePropEffectId;
+  keywords?: string;
+}
+
+export const COLABONE_ANIME_GENDER_AGE_OPTIONS: ReadonlyArray<{
+  id: ColabOneAnimeGenderAgeId;
+  label: string;
+}> = [
+  { id: "all", label: "不限" },
+  { id: "girl", label: "少女" },
+  { id: "boy", label: "少年" },
+  { id: "woman", label: "御姐" },
+  { id: "man", label: "青年男" },
+  { id: "kid", label: "萌童" },
+];
+
+export const COLABONE_ANIME_WORLD_THEME_OPTIONS: ReadonlyArray<{
+  id: ColabOneAnimeWorldThemeId;
+  label: string;
+}> = [
+  { id: "all", label: "不限" },
+  { id: "campus", label: "现代校园" },
+  { id: "guofeng", label: "古风仙侠" },
+  { id: "cyber", label: "赛博都市" },
+  { id: "fantasy", label: "西幻魔法" },
+  { id: "wafu", label: "和风物语" },
+  { id: "tactical", label: "机能特工" },
+];
+
+export const COLABONE_ANIME_VIBE_OPTIONS: ReadonlyArray<{
+  id: ColabOneAnimeVibeId;
+  label: string;
+}> = [
+  { id: "all", label: "不限" },
+  { id: "energetic", label: "热血元气" },
+  { id: "aloof", label: "清冷高岭" },
+  { id: "gentle", label: "温柔治愈" },
+  { id: "villain", label: "腹黑反派" },
+  { id: "cool", label: "慵懒酷飒" },
+  { id: "sweet", label: "软萌甜美" },
+];
+
+export const COLABONE_ANIME_SCENE_LIGHTING_OPTIONS: ReadonlyArray<{
+  id: ColabOneAnimeSceneLightingId;
+  label: string;
+}> = [
+  { id: "all", label: "不限" },
+  { id: "sunset", label: "黄昏夕阳" },
+  { id: "night", label: "夜景霓虹" },
+  { id: "morning", label: "清晨微光" },
+  { id: "snow_rain", label: "雨雪氛围" },
+];
+
+export const COLABONE_ANIME_SCENE_SETTING_OPTIONS: ReadonlyArray<{
+  id: ColabOneAnimeSceneSettingId;
+  label: string;
+}> = [
+  { id: "all", label: "不限" },
+  { id: "campus_city", label: "校园都市" },
+  { id: "guofeng", label: "古风仙境" },
+  { id: "fantasy", label: "奇幻秘境" },
+  { id: "seaside", label: "海滨风光" },
+];
+
+export const COLABONE_ANIME_PROP_TYPE_OPTIONS: ReadonlyArray<{
+  id: ColabOneAnimePropTypeId;
+  label: string;
+}> = [
+  { id: "all", label: "不限" },
+  { id: "weapon", label: "冷兵器" },
+  { id: "magic", label: "魔导法器" },
+  { id: "sci_fi", label: "科幻装备" },
+  { id: "relic", label: "配饰信物" },
+];
+
+export const COLABONE_ANIME_PROP_EFFECT_OPTIONS: ReadonlyArray<{
+  id: ColabOneAnimePropEffectId;
+  label: string;
+}> = [
+  { id: "all", label: "不限" },
+  { id: "glow", label: "发光符文" },
+  { id: "gold", label: "黑金鎏金" },
+  { id: "crystal", label: "水晶玉石" },
+];
+
 export interface ColabOneAnimeMixedChip {
   text: string;
   suggestedName: string;
@@ -425,6 +570,352 @@ export const COLABONE_ANIME_EDIT_QUICK_CHIPS: Record<
   ],
 };
 
+const ANIME_GENDER_AGE_SNIPPETS: Record<
+  Exclude<ColabOneAnimeGenderAgeId, "all">,
+  { tag: string; intro: string[]; names: string[] }
+> = {
+  girl: {
+    tag: "少女",
+    intro: ["灵动清秀的二次元少女", "身形修长的学院派少女", "比例精致的高颜值少女"],
+    names: ["林渊", "白川汐", "朝仓晴", "苏晚樱", "璃月", "云舒"],
+  },
+  boy: {
+    tag: "少年",
+    intro: ["朝气俊朗的二次元少年", "身手敏捷的锐气少年", "眉目清俊的少年主角"],
+    names: ["凌炎", "星野岚", "赤羽翔", "陆川", "苍真", "谢云舟"],
+  },
+  woman: {
+    tag: "御姐",
+    intro: ["高挑冷艳的成熟御姐", "气场优雅从容的长腿御姐", "轮廓立体的干练御姐"],
+    names: ["夜未央", "黑川怜", "绯音", "沈清辞", "赛琳娜"],
+  },
+  man: {
+    tag: "青年男",
+    intro: ["修长挺拔的俊美青年", "肩宽腿长的沉稳青年男主", "气质凌厉的冷峻青年"],
+    names: ["司徒烬", "裴景行", "莫言", "陆离", "谢云舟"],
+  },
+  kid: {
+    tag: "萌童",
+    intro: ["圆眼可爱的元气小萌童", "娇小灵动的二次元幼龄角色", "软萌活泼的童颜小主角"],
+    names: ["小桃", "米可", "星糖", "小满", "糯米团"],
+  },
+};
+
+const ANIME_WORLD_THEME_SNIPPETS: Record<
+  Exclude<ColabOneAnimeWorldThemeId, "all">,
+  {
+    tag: string;
+    archetype: Exclude<ColabOneAnimeArchetypeId, "all">;
+    outfits: string[];
+    accessories: string[];
+  }
+> = {
+  campus: {
+    tag: "现代校园",
+    archetype: "heroine",
+    outfits: [
+      "深蓝镶边学院西装外套配格纹领结与百褶裙/西裤",
+      "奶白针织开衫内搭白衬衫与学院风领带",
+      "藏青水手领制服配轻盈披肩与乐福鞋",
+      "街头运动校服外套配连帽卫衣与复古板鞋",
+    ],
+    accessories: [
+      "斜挎贴满徽章的学院单肩包",
+      "颈间挂着复古金属耳机与学生证挂绳",
+      "手握系着樱花书签的精装笔记本",
+      "发间别着极简银色星芒发夹",
+    ],
+  },
+  guofeng: {
+    tag: "古风仙侠",
+    archetype: "guofeng",
+    outfits: [
+      "青白渐变云纹广袖仙袍配鎏金腰封与轻纱披帛",
+      "玄黑暗金麒麟纹劲装长袍配流苏玉带",
+      "霜白绣竹立领大袖道袍配墨青长衫",
+      "朱红鎏金飞天飘带古风衣裙配镂空臂钏",
+    ],
+    accessories: [
+      "背负一柄寒光缭绕的青霜古剑",
+      "手持水墨山河折扇与灵玉坠饰",
+      "腰悬温润发亮的灵玉佩与竹笛",
+      "指尖环绕微光灵符与青莲虚影",
+    ],
+  },
+  cyber: {
+    tag: "赛博都市",
+    archetype: "cyber",
+    outfits: [
+      "透明镭射反光机能夹克内搭黑色战术背心与工装裤",
+      "哑光黑配荧光青灯带紧身作战服与悬浮短靴",
+      "银灰拼接科技感长风衣配发光数据立领",
+      "霓虹涂鸦街头飞行夹克配机械护膝",
+    ],
+    accessories: [
+      "头戴透明发光猫耳全息耳机",
+      "手中握着蓝光脉冲高频战刃",
+      "鼻梁架着半透明 HUD 全息护目镜",
+      "左臂配流线型白金机械义肢",
+    ],
+  },
+  fantasy: {
+    tag: "西幻魔法",
+    archetype: "heroine",
+    outfits: [
+      "星轨刺绣靛蓝斗篷配白色修身骑士装与高筒长靴",
+      "黑金滚边魔法学院礼服外套配镀金肩饰",
+      "象牙白蕾丝领圣殿法师袍配宝石束腰",
+      "深红天鹅绒猎魔人短披风配银扣皮甲",
+    ],
+    accessories: [
+      "手持细长水晶星纹细剑",
+      "手握漂浮金色符文光粒的魔导圣典",
+      "腰畔垂挂鎏金星盘怀表与魔晶瓶",
+      "手持顶端悬浮蓝宝石的星盘法杖",
+    ],
+  },
+  wafu: {
+    tag: "和风物语",
+    archetype: "shonen",
+    outfits: [
+      "绯红织纹和风短羽织配修身深色袴裙与绷带护腕",
+      "杏白拼橘红枫叶纹振袖短打配木屐短袜",
+      "墨蓝浮世绘波浪纹浴衣外套配赤红组纽腰带",
+      "樱粉配素白巫女改良狩衣配金铃结绳",
+    ],
+    accessories: [
+      "腰间佩挂散发微光的银刃太刀",
+      "手提暖橘纸灯笼与狐面具挂饰",
+      "腰挂转动中的纸风车与朱红御守",
+      "发侧别着山茶花鎏金流苏发簪",
+    ],
+  },
+  tactical: {
+    tag: "机能特工",
+    archetype: "mystery",
+    outfits: [
+      "黑金高领立领战术风衣配束腿工装裤与军靴",
+      "深墨双排扣特工长风衣配皮质枪套与黑手套",
+      "炭灰拼接多口袋防风冲锋衣配亮橙织带束腰",
+      "冷白与黑曜撞色修身特勤制服配金属肩扣",
+    ],
+    accessories: [
+      "背负可折叠双刃合金战术长刀",
+      "耳畔佩戴微型通讯耳麦与战术腕表",
+      "腰挂模块化战术腰包与银色徽章",
+      "戴着单边银链战术镜片与露指战术手套",
+    ],
+  },
+};
+
+const ANIME_VIBE_SNIPPETS: Record<
+  Exclude<ColabOneAnimeVibeId, "all">,
+  { tag: string; eyes: string[] }
+> = {
+  energetic: {
+    tag: "热血元气",
+    eyes: [
+      "炽热琥珀金瞳、眼神坚定燃魂且充满干劲",
+      "锐利明朗眼眸、嘴角扬起自信张扬笑意",
+      "清亮翠绿双瞳、眉宇透着无畏冲劲",
+    ],
+  },
+  aloof: {
+    tag: "清冷高岭",
+    eyes: [
+      "寒霜灰蓝眼瞳、神色清冷克制自带距离感",
+      "清冷绯红凤眼、目光疏离宛如高岭之花",
+      "冰蓝琉璃瞳、眉目淡然如雪",
+    ],
+  },
+  gentle: {
+    tag: "温柔治愈",
+    eyes: [
+      "清澈琥珀暖瞳、眼神温柔笃定极具治愈感",
+      "温润含笑杏眼、神情柔和令人安心",
+      "明澈海蓝双眸、唇角带着浅淡暖意微笑",
+    ],
+  },
+  villain: {
+    tag: "腹黑反派",
+    eyes: [
+      "狭长冷金竖瞳、神态从容压迫感十足",
+      "深邃酒红魅眸、唇角噙着神秘危险弧度",
+      "暗紫幽光眼眸、眉梢微挑透着腹黑算计",
+    ],
+  },
+  cool: {
+    tag: "慵懒酷飒",
+    eyes: [
+      "半垂烟灰冷眸、带着随性慵懒的不羁神态",
+      "异色金蓝双瞳、眼神酷飒利落漫不经心",
+      "深邃冷青双眸、微抬下巴气场洒脱",
+    ],
+  },
+  sweet: {
+    tag: "软萌甜美",
+    eyes: [
+      "圆润亮晶晶琥珀大眼、元气满满灿烂甜笑",
+      "水汪汪樱粉圆瞳、微微歪头软萌讨喜",
+      "清甜薄荷绿星眼、脸颊泛着柔粉红晕",
+    ],
+  },
+};
+
+interface ColabOneAnimeTaggedChip extends ColabOneAnimeMixedChip {
+  lighting?: Exclude<ColabOneAnimeSceneLightingId, "all">;
+  setting?: Exclude<ColabOneAnimeSceneSettingId, "all">;
+  propType?: Exclude<ColabOneAnimePropTypeId, "all">;
+  propEffect?: Exclude<ColabOneAnimePropEffectId, "all">;
+}
+
+const ANIME_SCENE_TAGGED_POOLS: ColabOneAnimeTaggedChip[] = [
+  {
+    ...ANIME_SCENE_POOLS[0],
+    lighting: "night",
+    setting: "campus_city",
+  },
+  {
+    ...ANIME_SCENE_POOLS[1],
+    lighting: "sunset",
+    setting: "campus_city",
+  },
+  {
+    ...ANIME_SCENE_POOLS[2],
+    lighting: "morning",
+    setting: "guofeng",
+  },
+  {
+    ...ANIME_SCENE_POOLS[3],
+    lighting: "night",
+    setting: "guofeng",
+  },
+  {
+    ...ANIME_SCENE_POOLS[4],
+    lighting: "sunset",
+    setting: "seaside",
+  },
+  {
+    ...ANIME_SCENE_POOLS[5],
+    lighting: "night",
+    setting: "fantasy",
+  },
+  {
+    ...ANIME_SCENE_POOLS[6],
+    lighting: "morning",
+    setting: "campus_city",
+  },
+  {
+    ...ANIME_SCENE_POOLS[7],
+    lighting: "snow_rain",
+    setting: "guofeng",
+  },
+  {
+    ...ANIME_SCENE_POOLS[8],
+    lighting: "morning",
+    setting: "fantasy",
+  },
+  {
+    ...ANIME_SCENE_POOLS[9],
+    lighting: "snow_rain",
+    setting: "fantasy",
+  },
+];
+
+const ANIME_PROP_TAGGED_POOLS: ColabOneAnimeTaggedChip[] = [
+  {
+    ...ANIME_PROP_POOLS[0],
+    propType: "weapon",
+    propEffect: "crystal",
+  },
+  {
+    ...ANIME_PROP_POOLS[1],
+    propType: "magic",
+    propEffect: "gold",
+  },
+  {
+    ...ANIME_PROP_POOLS[2],
+    propType: "relic",
+    propEffect: "crystal",
+  },
+  {
+    ...ANIME_PROP_POOLS[3],
+    propType: "sci_fi",
+    propEffect: "glow",
+  },
+  {
+    ...ANIME_PROP_POOLS[4],
+    propType: "relic",
+    propEffect: "gold",
+  },
+  {
+    ...ANIME_PROP_POOLS[5],
+    propType: "relic",
+    propEffect: "gold",
+  },
+  {
+    ...ANIME_PROP_POOLS[6],
+    propType: "magic",
+    propEffect: "glow",
+  },
+  {
+    ...ANIME_PROP_POOLS[7],
+    propType: "sci_fi",
+    propEffect: "glow",
+  },
+];
+
+function optionLabel<T extends string>(
+  list: ReadonlyArray<{ id: T; label: string }>,
+  id: T | undefined,
+): string {
+  if (!id || id === "all") return "";
+  return list.find((item) => item.id === id)?.label || "";
+}
+
+export function resolveColabOneAnimeArchetypeHint(
+  direction?: ColabOneAnimeDirectionFilter,
+  fallback: ColabOneAnimeArchetypeId = "all",
+): ColabOneAnimeArchetypeId {
+  if (!direction) return fallback;
+  if (direction.worldTheme === "guofeng") return "guofeng";
+  if (direction.worldTheme === "cyber") return "cyber";
+  if (direction.vibe === "villain" || direction.genderAge === "woman") return "mystery";
+  if (direction.vibe === "sweet" || direction.genderAge === "kid") return "cute";
+  if (direction.genderAge === "boy" || direction.vibe === "energetic") return "shonen";
+  if (direction.genderAge === "girl" || direction.worldTheme === "campus") return "heroine";
+  return fallback;
+}
+
+export function formatColabOneAnimeDirectionPrompt(
+  category: "character" | "scene" | "prop",
+  direction?: ColabOneAnimeDirectionFilter,
+): string {
+  if (!direction) return "";
+  const clauses: string[] = [];
+  if (category === "character") {
+    const genderLabel = optionLabel(COLABONE_ANIME_GENDER_AGE_OPTIONS, direction.genderAge);
+    const worldLabel = optionLabel(COLABONE_ANIME_WORLD_THEME_OPTIONS, direction.worldTheme);
+    const vibeLabel = optionLabel(COLABONE_ANIME_VIBE_OPTIONS, direction.vibe);
+    if (genderLabel) clauses.push(`性别与年龄感：${genderLabel}`);
+    if (worldLabel) clauses.push(`题材世界观：${worldLabel}`);
+    if (vibeLabel) clauses.push(`性格与气质：${vibeLabel}`);
+  } else if (category === "scene") {
+    const lightLabel = optionLabel(COLABONE_ANIME_SCENE_LIGHTING_OPTIONS, direction.sceneLighting);
+    const settingLabel = optionLabel(COLABONE_ANIME_SCENE_SETTING_OPTIONS, direction.sceneSetting);
+    if (lightLabel) clauses.push(`时间光影：${lightLabel}`);
+    if (settingLabel) clauses.push(`场景类型：${settingLabel}`);
+  } else {
+    const typeLabel = optionLabel(COLABONE_ANIME_PROP_TYPE_OPTIONS, direction.propType);
+    const effectLabel = optionLabel(COLABONE_ANIME_PROP_EFFECT_OPTIONS, direction.propEffect);
+    if (typeLabel) clauses.push(`道具类别：${typeLabel}`);
+    if (effectLabel) clauses.push(`材质特效：${effectLabel}`);
+  }
+  const kw = (direction.keywords || "").trim();
+  if (kw) clauses.push(`核心元素关键词：${kw}`);
+  return clauses.join("；");
+}
+
 function pickRandom<T>(arr: readonly T[]): T {
   return arr[Math.floor(Math.random() * arr.length)];
 }
@@ -432,24 +923,107 @@ function pickRandom<T>(arr: readonly T[]): T {
 export function mixColabOneAnimeChips(options: {
   category: "character" | "scene" | "prop";
   archetype?: ColabOneAnimeArchetypeId;
+  direction?: ColabOneAnimeDirectionFilter;
   count?: number;
   exclude?: string[];
 }): ColabOneAnimeMixedChip[] {
   const count = Math.max(1, Math.min(8, options.count ?? 6));
   const excludeSet = new Set((options.exclude || []).map((s) => s.trim()));
+  const direction = options.direction;
+  const keywords = (direction?.keywords || "").trim();
 
   if (options.category === "scene" || options.category === "prop") {
-    const src = options.category === "scene" ? ANIME_SCENE_POOLS : ANIME_PROP_POOLS;
-    const fresh = src.filter((item) => !excludeSet.has(item.text));
-    const pool = fresh.length >= count ? [...fresh] : [...src];
-    for (let i = pool.length - 1; i > 0; i -= 1) {
+    const src =
+      options.category === "scene"
+        ? ANIME_SCENE_TAGGED_POOLS
+        : ANIME_PROP_TAGGED_POOLS;
+    const matched = src.filter((item) => {
+      if (options.category === "scene") {
+        const lightOk =
+          !direction?.sceneLighting ||
+          direction.sceneLighting === "all" ||
+          item.lighting === direction.sceneLighting;
+        const setOk =
+          !direction?.sceneSetting ||
+          direction.sceneSetting === "all" ||
+          item.setting === direction.sceneSetting;
+        return lightOk && setOk;
+      }
+      const typeOk =
+        !direction?.propType ||
+        direction.propType === "all" ||
+        item.propType === direction.propType;
+      const effOk =
+        !direction?.propEffect ||
+        direction.propEffect === "all" ||
+        item.propEffect === direction.propEffect;
+      return typeOk && effOk;
+    });
+
+    const primary = matched.length > 0 ? matched : src;
+    const secondary = src.filter((item) => !primary.includes(item));
+    const ordered = [...primary, ...secondary];
+    const fresh = ordered.filter((item) => !excludeSet.has(item.text));
+    const basePool = fresh.length >= count ? [...fresh] : [...ordered];
+    // Shuffle within primary matches first so directional picks stay on top
+    const primaryCount = Math.min(primary.length, basePool.length);
+    for (let i = primaryCount - 1; i > 0; i -= 1) {
       const j = Math.floor(Math.random() * (i + 1));
-      [pool[i], pool[j]] = [pool[j], pool[i]];
+      [basePool[i], basePool[j]] = [basePool[j], basePool[i]];
     }
-    return pool.slice(0, count);
+    for (let i = basePool.length - 1; i > primaryCount; i -= 1) {
+      const j =
+        primaryCount + Math.floor(Math.random() * (i - primaryCount + 1));
+      [basePool[i], basePool[j]] = [basePool[j], basePool[i]];
+    }
+    const extraPrefix =
+      options.category === "scene"
+        ? [
+            optionLabel(COLABONE_ANIME_SCENE_LIGHTING_OPTIONS, direction?.sceneLighting),
+            optionLabel(COLABONE_ANIME_SCENE_SETTING_OPTIONS, direction?.sceneSetting),
+          ]
+            .filter(Boolean)
+            .join("·")
+        : [
+            optionLabel(COLABONE_ANIME_PROP_TYPE_OPTIONS, direction?.propType),
+            optionLabel(COLABONE_ANIME_PROP_EFFECT_OPTIONS, direction?.propEffect),
+          ]
+            .filter(Boolean)
+            .join("·");
+
+    return basePool.slice(0, count).map((item) => {
+      let text = item.text;
+      if (keywords) {
+        text = `${text}，点缀${keywords}视觉元素`;
+      } else if (extraPrefix && !matched.includes(item)) {
+        text = `${extraPrefix}氛围，${text}`;
+      }
+      return {
+        text,
+        suggestedName: item.suggestedName,
+        styleTag: extraPrefix || item.styleTag,
+      };
+    });
   }
 
-  const arch = options.archetype || "all";
+  const genderAge =
+    direction?.genderAge && direction.genderAge !== "all"
+      ? direction.genderAge
+      : undefined;
+  const worldTheme =
+    direction?.worldTheme && direction.worldTheme !== "all"
+      ? direction.worldTheme
+      : undefined;
+  const vibe =
+    direction?.vibe && direction.vibe !== "all" ? direction.vibe : undefined;
+
+  const hasDirection = Boolean(genderAge || worldTheme || vibe || keywords);
+  const arch =
+    options.archetype && options.archetype !== "all"
+      ? options.archetype
+      : worldTheme
+        ? ANIME_WORLD_THEME_SNIPPETS[worldTheme].archetype
+        : "all";
   const pools =
     arch === "all"
       ? ANIME_CHARACTER_POOLS
@@ -460,22 +1034,43 @@ export function mixColabOneAnimeChips(options: {
   const localSeen = new Set<string>(excludeSet);
   let attempts = 0;
 
-  while (out.length < count && attempts < count * 12) {
+  while (out.length < count && attempts < count * 16) {
     attempts += 1;
     const pool = activePools[(out.length + attempts) % activePools.length];
-    const name = pickRandom(pool.names);
+    const genderSpec = genderAge ? ANIME_GENDER_AGE_SNIPPETS[genderAge] : undefined;
+    const worldSpec = worldTheme ? ANIME_WORLD_THEME_SNIPPETS[worldTheme] : undefined;
+    const vibeSpec = vibe ? ANIME_VIBE_SNIPPETS[vibe] : undefined;
+
+    const name = genderSpec ? pickRandom(genderSpec.names) : pickRandom(pool.names);
     const hair = pickRandom(pool.hairs);
-    const eye = pickRandom(pool.eyes);
-    const outfit = pickRandom(pool.outfits);
-    const acc = pickRandom(pool.accessories);
-    const text = `${hair}、${eye}，身着${outfit}，${acc}`;
+    const eye = vibeSpec ? pickRandom(vibeSpec.eyes) : pickRandom(pool.eyes);
+    const outfit = worldSpec ? pickRandom(worldSpec.outfits) : pickRandom(pool.outfits);
+    const acc = worldSpec ? pickRandom(worldSpec.accessories) : pickRandom(pool.accessories);
+
+    let text = genderSpec
+      ? `${pickRandom(genderSpec.intro)}，${hair}、${eye}，身着${outfit}，${acc}`
+      : `${hair}、${eye}，身着${outfit}，${acc}`;
+    if (keywords) {
+      text = `${text}，融合${keywords}设计亮点`;
+    }
     if (localSeen.has(text)) continue;
     localSeen.add(text);
+
+    const tagParts = [
+      worldSpec?.tag,
+      vibeSpec?.tag,
+      genderSpec?.tag,
+    ].filter(Boolean) as string[];
+    const displayTag =
+      hasDirection && tagParts.length > 0
+        ? tagParts.slice(0, 2).join("·")
+        : pool.styleTag;
+
     out.push({
       text,
-      suggestedName: `${name}（${pool.styleTag}）`,
-      archetype: pool.archetype,
-      styleTag: pool.styleTag,
+      suggestedName: `${name}（${displayTag}）`,
+      archetype: worldSpec?.archetype ?? pool.archetype,
+      styleTag: displayTag,
     });
   }
 

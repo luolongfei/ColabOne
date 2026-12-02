@@ -3001,6 +3001,7 @@ async function handleSyncAndRenderEpisode() {
 
 <style scoped>
 :global(.co-anime-sb-modal-wrap .ant-modal) {
+  width: min(97vw, 1380px) !important;
   max-width: calc(100vw - 32px);
   padding-bottom: 0;
 }
@@ -3008,9 +3009,13 @@ async function handleSyncAndRenderEpisode() {
 :global(.co-anime-sb-modal-wrap .ant-modal-content) {
   display: flex;
   flex-direction: column;
+  width: 100%;
+  height: min(860px, calc(100vh - 32px));
+  height: min(860px, calc(100dvh - 32px));
   max-height: calc(100vh - 32px);
   max-height: calc(100dvh - 32px);
   overflow: hidden;
+  box-sizing: border-box;
 }
 
 :global(.co-anime-sb-modal-wrap .ant-modal-header) {
@@ -3022,7 +3027,21 @@ async function handleSyncAndRenderEpisode() {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: hidden !important;
+}
+
+@media (max-width: 680px), (pointer: coarse) and (max-height: 540px) {
+  :global(.co-anime-sb-modal-wrap .ant-modal) {
+    width: calc(100vw - 20px) !important;
+    max-width: calc(100vw - 20px);
+  }
+
+  :global(.co-anime-sb-modal-wrap .ant-modal-content) {
+    height: calc(100vh - 24px);
+    height: calc(100dvh - 24px - var(--co-safe-top, 0px) - var(--co-safe-bottom, 0px));
+    max-height: calc(100vh - 24px);
+    max-height: calc(100dvh - 24px - var(--co-safe-top, 0px) - var(--co-safe-bottom, 0px));
+  }
 }
 
 .co-sb-modal-head {
@@ -3102,6 +3121,7 @@ async function handleSyncAndRenderEpisode() {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  flex: 1 0 auto;
   min-width: 0;
 }
 
@@ -3135,6 +3155,7 @@ async function handleSyncAndRenderEpisode() {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  flex: 1 0 auto;
   padding: 12px 14px;
   border-radius: 10px;
   border: 1px solid var(--co-border);
@@ -3412,6 +3433,7 @@ async function handleSyncAndRenderEpisode() {
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  scrollbar-gutter: stable;
   overscroll-behavior: contain;
   padding-right: 4px;
 }
@@ -3552,7 +3574,7 @@ async function handleSyncAndRenderEpisode() {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  flex-shrink: 0;
+  flex: 1 0 auto;
   min-width: 0;
 }
 
@@ -3686,6 +3708,7 @@ async function handleSyncAndRenderEpisode() {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  flex: 1 0 auto;
   min-width: 0;
 }
 

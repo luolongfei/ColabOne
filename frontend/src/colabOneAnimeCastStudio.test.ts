@@ -81,16 +81,15 @@ function mountCastStudio(initialProps: Record<string, unknown> = {}) {
 }
 
 describe("ColabOneAnimeCastStudio guided stepper workflow", () => {
-  it("uses 4 steps for characters and 3 steps for scenes and props", async () => {
+  it("uses 3 steps for characters and 2 steps for scenes and props", async () => {
     const { state, unmount } = mountCastStudio();
     expect(state.wizardSteps.map((s: any) => s.id)).toEqual([
-      "setup",
       "hero",
       "views",
       "voice",
     ]);
-    expect(state.wizardSteps[2].optional).toBe(true);
-    expect(state.activeStepId).toBe("setup");
+    expect(state.wizardSteps[1].optional).toBe(true);
+    expect(state.activeStepId).toBe("hero");
 
     state.goToStep("voice");
     expect(state.activeStepId).toBe("voice");
@@ -99,11 +98,10 @@ describe("ColabOneAnimeCastStudio guided stepper workflow", () => {
     state.resetDraft("scene");
     await nextTick();
     expect(state.wizardSteps.map((s: any) => s.id)).toEqual([
-      "setup",
       "hero",
       "views",
     ]);
-    expect(state.activeStepId).toBe("setup");
+    expect(state.activeStepId).toBe("hero");
 
     state.goToStep("views");
     expect(state.isLastStep).toBe(true);
@@ -113,7 +111,6 @@ describe("ColabOneAnimeCastStudio guided stepper workflow", () => {
     state.currentStep = "voice";
     await nextTick();
     expect(state.wizardSteps.map((s: any) => s.id)).toEqual([
-      "setup",
       "hero",
       "views",
     ]);
@@ -133,9 +130,8 @@ describe("ColabOneAnimeCastStudio guided stepper workflow", () => {
     state.editPromptZh = "银发剑士，琥珀瞳";
     await nextTick();
     expect(state.hasDraftContent).toBe(true);
-    expect(state.wizardSteps[0].done).toBe(true);
 
-    // Locking a primary image enables quick-save on non-final steps and completes Step 2.
+    // Locking a primary image enables quick-save on non-final steps and completes Step 1 (hero).
     state.editImages = [
       {
         id: "img1",
@@ -146,7 +142,7 @@ describe("ColabOneAnimeCastStudio guided stepper workflow", () => {
       },
     ];
     await nextTick();
-    expect(state.wizardSteps[1].done).toBe(true);
+    expect(state.wizardSteps[0].done).toBe(true);
     expect(state.canQuickSave).toBe(true);
 
     // Selecting an existing saved cast record defaults to the gallery/views step with all steps accessible.
@@ -162,39 +158,172 @@ describe("ColabOneAnimeCastStudio guided stepper workflow", () => {
     expect(state.activeStepId).toBe("views");
     expect(state.editImages.length).toBe(1);
 
-    // Clicking contextual "new asset" resets back to Step 1 and clears editId.
+    // Clicking contextual "new asset" resets back to Step 1 (hero) and clears editId.
     state.resetDraft("character");
     expect(state.editId).toBe("");
-    expect(state.activeStepId).toBe("setup");
+    expect(state.activeStepId).toBe("hero");
     expect(state.hasDraftContent).toBe(false);
 
     unmount();
   });
 
-  it("guides the user to the missing step when saving without name or images", async () => {
+  it("guides the user to Step 1 (hero) when saving without name or images", async () => {
     const { state, unmount } = mountCastStudio();
     state.resetDraft("character");
-    state.goToStep("hero");
+    state.goToStep("views");
 
-    // Missing name on non-final step OR final step jumps back to setup with warning feedback.
+    // Missing name on non-final step OR final step jumps back to hero with warning feedback.
     const resNoName = await state.handleSaveAsset(false);
     expect(resNoName).toBeNull();
-    expect(state.activeStepId).toBe("setup");
+    expect(state.activeStepId).toBe("hero");
     expect(state.feedback?.tone).toBe("warning");
 
     state.goToStep("voice");
     const resNoNameFinal = await state.handleSaveAsset(false);
     expect(resNoNameFinal).toBeNull();
-    expect(state.activeStepId).toBe("setup");
+    expect(state.activeStepId).toBe("hero");
     expect(state.feedback?.tone).toBe("warning");
 
-    // With name but no image, attempting save jumps to Step 2 (hero).
+    // With name but no image, attempting save jumps to Step 1 (hero).
     state.editName = "白夜";
     state.goToStep("voice");
     const resNoImg = await state.handleSaveAsset(false);
     expect(resNoImg).toBeNull();
     expect(state.activeStepId).toBe("hero");
     expect(state.feedback?.tone).toBe("warning");
+
+    unmount();
+  });
+
+  it("appends rolling gacha batches up to 20 cards, preserves locked anchor, supports settings reuse and deletion", async () => {
+    const api = await import("./api");
+    const genMock = vi.mocked(api.colabOneGenerateAnimeCastViews);
+    genMock.mockReset();
+
+    const { state, unmount } = mountCastStudio({
+      open: true,
+      providers: {
+        volcengine: { image_ready: true, prompt_ready: true },
+        openai: { image_ready: true, prompt_ready: true },
+      },
+    });
+    state.resetDraft("character");
+    state.editPromptZh = "银发高马尾剑士";
+    state.selectedEngine = "colab_qwen21";
+    state.heroCount = 2;
+
+    genMock.mockResolvedValueOnce({
+      views: [
+        { role: "front", filename: "b1_1.png", mime: "image/png", data_url: "data:image/png;base64,MQ==" },
+        { role: "front", filename: "b1_2.png", mime: "image/png", data_url: "data:image/png;base64,Mg==" },
+      ],
+    });
+    await state.handleGenerateHeroCandidates();
+    expect(state.heroCandidates).toHaveLength(2);
+    const firstPickedId = state.selectedHeroId;
+    expect(firstPickedId).toBeTruthy();
+    expect(state.heroCandidates[0].engineId).toBe("colab_qwen21");
+    expect(state.heroCandidates[0].promptZh).toBe("银发高马尾剑士");
+
+    // Switch prompt & engine and roll again: new batch prepends, locked anchor stays selected.
+    state.editPromptZh = "黑长直赛博少女";
+    state.selectedEngine = "api_volcengine";
+    genMock.mockResolvedValueOnce({
+      views: [
+        { role: "front", filename: "b2_1.png", mime: "image/png", data_url: "data:image/png;base64,Mw==" },
+        { role: "front", filename: "b2_2.png", mime: "image/png", data_url: "data:image/png;base64,NA==" },
+      ],
+    });
+    await state.handleGenerateHeroCandidates();
+    expect(state.heroCandidates).toHaveLength(4);
+    expect(state.heroCandidates[0].engineId).toBe("api_volcengine");
+    expect(state.selectedHeroId).toBe(firstPickedId);
+
+    // Reusing settings from an older Qwen card restores prompt & engine back into the workbench.
+    const olderQwenCard = state.heroCandidates.find((c: any) => c.engineId === "colab_qwen21");
+    state.reuseHeroCandidateSettings(olderQwenCard);
+    expect(state.editPromptZh).toBe("银发高马尾剑士");
+    expect(state.selectedEngine).toBe("colab_qwen21");
+
+    // Rolling past 20 cards caps pool at 20 while keeping the locked anchor pinned.
+    for (let i = 0; i < 6; i++) {
+      genMock.mockResolvedValueOnce({
+        views: [
+          { role: "front", filename: `x_${i}_1.png`, mime: "image/png", data_url: `data:image/png;base64,X${i}1` },
+          { role: "front", filename: `x_${i}_2.png`, mime: "image/png", data_url: `data:image/png;base64,X${i}2` },
+          { role: "front", filename: `x_${i}_3.png`, mime: "image/png", data_url: `data:image/png;base64,X${i}3` },
+        ],
+      });
+      await state.handleGenerateHeroCandidates();
+    }
+    expect(state.heroCandidates).toHaveLength(20);
+    expect(state.heroCandidates.some((c: any) => c.id === firstPickedId)).toBe(true);
+
+    // Removing the locked anchor falls back to another candidate cleanly.
+    state.removeHeroCandidate(firstPickedId);
+    expect(state.heroCandidates).toHaveLength(19);
+    expect(state.selectedHeroId).toBeTruthy();
+    expect(state.selectedHeroId).not.toBe(firstPickedId);
+
+    // Clearing pool empties candidates & removes pool-derived images.
+    state.clearHeroCandidatePool();
+    expect(state.heroCandidates).toHaveLength(0);
+    expect(state.selectedHeroId).toBe("");
+
+    unmount();
+  });
+
+  it("opens directional inspiration modal and passes selected directions to AI chips command", async () => {
+    const api = await import("./api");
+    const cmdMock = vi.mocked(api.colabOneCommand);
+    cmdMock.mockReset();
+
+    const { state, unmount } = mountCastStudio({
+      open: true,
+      providers: {
+        openai: { image_ready: true, prompt_ready: true },
+      },
+    });
+    state.resetDraft("character");
+    state.openInspirationModal();
+    expect(state.inspirationModalOpen).toBe(true);
+
+    state.dirGenderAge = "girl";
+    state.dirWorldTheme = "cyber";
+    state.dirVibe = "aloof";
+    state.dirKeywords = "银发、太刀";
+    await nextTick();
+    expect(state.activeDirectionCount).toBe(4);
+
+    cmdMock.mockResolvedValueOnce({
+      ok: true,
+      chips: ["银发高马尾冷冽赛博少女，手握蓝光太刀"],
+    });
+    await state.refreshAIInspirations();
+    expect(cmdMock).toHaveBeenCalledWith(
+      "ai.prompts.generate",
+      expect.objectContaining({
+        mode: "chips",
+        domain: "anime_character",
+        user_input: expect.stringContaining("银发、太刀"),
+      }),
+    );
+
+    state.applyInspirationChip(state.inspirationChips[0], true);
+    expect(state.inspirationModalOpen).toBe(false);
+    expect(state.editPromptZh).toContain("银发高马尾冷冽赛博少女");
+
+    // Manual edit of promptZh clears stale AI-expanded promptEn and viewPrompts so next gacha roll uses new prompt.
+    state.editPromptEn = "old english prompt";
+    state.editViewPrompts = { side: "old side" };
+    state.onUserEditPromptZh("红发热血少年，黑色战斗夹克");
+    expect(state.editPromptZh).toBe("红发热血少年，黑色战斗夹克");
+    expect(state.editPromptEn).toBe("");
+    expect(state.editViewPrompts).toEqual({});
+
+    // Switching category via resetDraft clears cross-category keywords.
+    state.resetDraft("scene");
+    expect(state.dirKeywords).toBe("");
 
     unmount();
   });
@@ -244,7 +373,7 @@ describe("ColabOneAnimeCastStudio guided stepper workflow", () => {
     await nextTick();
     expect(state.activeCategory).toBe("character");
     expect(state.editId).toBe("");
-    expect(state.activeStepId).toBe("setup");
+    expect(state.activeStepId).toBe("hero");
 
     unmount();
   });

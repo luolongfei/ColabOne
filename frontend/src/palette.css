@@ -31,6 +31,7 @@
   --co-border: #e5e7eb;
   --co-border-secondary: #eef0f4;
   --co-input-border: #d1d5db;
+  --co-step-wait-border: rgba(0, 0, 0, 0.25);
   --co-accent: #3b82f6;
   --co-accent-strong: #1d4ed8;
   --co-accent-hover: #2563eb;
@@ -144,6 +145,7 @@
   --co-border: #2a2c36;
   --co-border-secondary: rgba(255, 255, 255, 0.09);
   --co-input-border: #2e313d;
+  --co-step-wait-border: rgba(255, 255, 255, 0.28);
   --co-accent: #3b82f6;
   --co-accent-strong: #93c5fd;
   --co-accent-hover: #60a5fa;

@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { PhCheck, PhSpinnerGap } from "@phosphor-icons/vue";
 
 export interface ColabOneWizardStepItem {
   id: string;
@@ -73,62 +72,72 @@ function handleStepKeydown(evt: KeyboardEvent, idx: number) {
       :aria-label="ariaLabel"
       :data-testid="testId"
     >
-      <div
+      <button
         v-for="(step, idx) in steps"
         :key="step.id"
-        class="co-wizard-step-node"
+        type="button"
+        role="tab"
+        class="co-wizard-step-item"
         :class="{
           'is-last': idx === steps.length - 1,
           'is-active': activeId === step.id,
-          'is-done': Boolean(step.done) && activeId !== step.id,
+          'is-done': Boolean(step.done) && activeId !== step.id && !step.busy,
           'is-passed': idx < activeIndex || Boolean(step.done),
           'is-busy': Boolean(step.busy),
         }"
+        :tabindex="activeId === step.id ? 0 : -1"
+        :aria-selected="activeId === step.id"
+        :aria-current="activeId === step.id ? 'step' : undefined"
+        :data-testid="stepTestIdPrefix ? `${stepTestIdPrefix}-${step.id}` : undefined"
+        @click="emit('select', step.id)"
+        @keydown="handleStepKeydown($event, idx)"
       >
-        <button
-          type="button"
-          role="tab"
-          class="co-wizard-step-item"
-          :class="{
-            'is-active': activeId === step.id,
-            'is-done': Boolean(step.done) && activeId !== step.id,
-            'is-busy': Boolean(step.busy),
-          }"
-          :tabindex="activeId === step.id ? 0 : -1"
-          :aria-selected="activeId === step.id"
-          :aria-current="activeId === step.id ? 'step' : undefined"
-          :data-testid="stepTestIdPrefix ? `${stepTestIdPrefix}-${step.id}` : undefined"
-          @click="emit('select', step.id)"
-          @keydown="handleStepKeydown($event, idx)"
-        >
-          <span class="co-wizard-step-badge">
-            <PhSpinnerGap v-if="step.busy" :size="compact ? 12 : 14" class="co-wizard-spin" />
-            <PhCheck
-              v-else-if="step.done && activeId !== step.id"
-              :size="compact ? 12 : 14"
-              weight="bold"
+        <span class="co-wizard-step-badge" aria-hidden="true">
+          <svg
+            v-if="step.busy"
+            class="co-wizard-spin"
+            :width="compact ? 13 : 15"
+            :height="compact ? 13 : 15"
+            viewBox="0 0 1024 1024"
+            fill="currentColor"
+          >
+            <path
+              d="M988 548c-19.9 0-36-16.1-36-36 0-59.4-11.6-117-34.6-171.3a440.45 440.45 0 00-94.3-139.9 437.71 437.71 0 00-139.9-94.3C629 83.6 571.4 72 512 72c-19.9 0-36-16.1-36-36s16.1-36 36-36c69.1 0 136.2 13.5 199.3 40.3C772.3 66 827 103 874 150c47 47 83.9 101.8 109.7 162.7 26.7 63.1 40.2 130.2 40.2 199.3.1 19.9-16 36-35.9 36z"
             />
-            <span v-else>{{ idx + 1 }}</span>
-          </span>
-          <span class="co-wizard-step-text">
-            <span class="co-wizard-step-title-row">
-              <span class="co-wizard-step-title" :title="step.title">{{ step.title }}</span>
-              <span v-if="step.optional" class="co-wizard-step-opt">
-                {{ step.optionalLabel || "可选" }}
-              </span>
+          </svg>
+          <svg
+            v-else-if="step.done && activeId !== step.id"
+            :width="compact ? 12 : 14"
+            :height="compact ? 12 : 14"
+            viewBox="64 64 896 896"
+            fill="currentColor"
+          >
+            <path
+              d="M912 190h-69.9c-9.8 0-19.1 4.5-25.1 12.2L404.7 724.5 207 474a32 32 0 00-25.1-12.2H112c-6.7 0-10.4 7.7-6.3 12.9l273.9 347c12.8 16.2 37.4 16.2 50.3 0l488.4-618.9c4.1-5.1.4-12.8-6.3-12.8z"
+            />
+          </svg>
+          <span v-else>{{ idx + 1 }}</span>
+        </span>
+        <span class="co-wizard-step-content">
+          <span class="co-wizard-step-head">
+            <span class="co-wizard-step-title" :title="step.title">{{ step.title }}</span>
+            <span v-if="step.optional" class="co-wizard-step-opt">
+              {{ step.optionalLabel || "可选" }}
             </span>
-            <span v-if="step.subtitle" class="co-wizard-step-sub" :title="step.subtitle">
-              {{ step.subtitle }}
+            <span
+              v-if="idx < steps.length - 1"
+              class="co-wizard-step-connector"
+              :class="{ 'is-filled': Boolean(step.done) || idx < activeIndex }"
+              aria-hidden="true"
+            >
+              <span class="co-wizard-step-connector-fill" />
             </span>
           </span>
-        </button>
-        <div
-          v-if="idx < steps.length - 1"
-          class="co-wizard-step-connector"
-          :class="{ 'is-filled': Boolean(step.done) || idx < activeIndex }"
-          aria-hidden="true"
-        />
-      </div>
+          <span v-if="step.subtitle" class="co-wizard-step-sub" :title="step.subtitle">
+            {{ step.subtitle }}
+          </span>
+        </span>
+      </button>
     </div>
   </div>
 </template>
@@ -143,203 +152,231 @@ function handleStepKeydown(evt: KeyboardEvent, idx: number) {
 
 .co-wizard-stepper {
   display: flex;
-  align-items: center;
-  padding: 12px 16px;
-  border-radius: 12px;
-  border: 1px solid var(--co-border);
-  background: var(--co-subtle);
+  align-items: flex-start;
   width: 100%;
   min-width: 0;
+  padding: 4px 2px 12px;
+  border-bottom: 1px solid var(--co-border-secondary);
+  background: transparent;
   box-sizing: border-box;
 }
 
 .co-wizard-stepper.is-compact {
-  padding: 9px 12px;
-  border-radius: 10px;
-}
-
-.co-wizard-step-node {
-  flex: 1 1 0;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-}
-
-.co-wizard-step-node.is-last {
-  flex: 0 1 auto;
+  padding: 2px 2px 9px;
 }
 
 .co-wizard-step-item {
-  display: inline-flex;
-  align-items: center;
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
   gap: 10px;
-  padding: 5px 10px;
-  margin: -5px -4px;
-  border-radius: 9px;
-  border: 1px solid transparent;
+  padding: 0 0 0 16px;
+  margin: 0;
+  border: 0;
+  border-radius: 6px;
   background: transparent;
   cursor: pointer;
   text-align: left;
-  min-width: 0;
-  max-width: 100%;
-  transition:
-    border-color 0.16s ease,
-    background-color 0.16s ease,
-    box-shadow 0.16s ease;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.co-wizard-step-item:first-child {
+  padding-left: 0;
+}
+
+.co-wizard-step-item.is-last {
+  flex: 0 1 auto;
 }
 
 .co-wizard-stepper.is-compact .co-wizard-step-item {
   gap: 8px;
-  padding: 4px 8px;
-  margin: -4px -3px;
+  padding-left: 12px;
 }
 
-.co-wizard-step-item:hover {
-  background: var(--co-soft-hover);
+.co-wizard-stepper.is-compact .co-wizard-step-item:first-child {
+  padding-left: 0;
 }
 
 .co-wizard-step-item:focus-visible {
   outline: 2px solid var(--co-accent);
-  outline-offset: 2px;
-}
-
-.co-wizard-step-item.is-active {
-  background: var(--co-surface);
-  border-color: var(--co-accent);
-  box-shadow: var(--co-card-shadow);
+  outline-offset: 3px;
 }
 
 .co-wizard-step-badge {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   border-radius: 999px;
-  border: 1.5px solid var(--co-input-border);
-  background: var(--co-surface);
+  border: 1px solid var(--co-step-wait-border, var(--co-input-border));
+  background: transparent;
   color: var(--co-muted);
-  font-size: 12.5px;
-  font-weight: 700;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1;
   flex-shrink: 0;
   transition:
-    background-color 0.16s ease,
-    border-color 0.16s ease,
-    color 0.16s ease,
-    box-shadow 0.16s ease;
+    background-color 0.24s ease,
+    border-color 0.24s ease,
+    color 0.24s ease;
 }
 
 .co-wizard-stepper.is-compact .co-wizard-step-badge {
   width: 24px;
   height: 24px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .co-wizard-step-item.is-active .co-wizard-step-badge {
   background: var(--co-accent);
   border-color: var(--co-accent);
   color: var(--co-on-accent);
-  box-shadow: 0 0 0 3px var(--co-focus-ring);
 }
 
 .co-wizard-step-item.is-done .co-wizard-step-badge {
-  background: var(--co-success);
-  border-color: var(--co-success);
-  color: #ffffff;
+  background: transparent;
+  border-color: var(--co-accent);
+  color: var(--co-accent);
 }
 
 .co-wizard-step-item.is-busy .co-wizard-step-badge {
-  background: var(--co-selected);
+  background: transparent;
   border-color: var(--co-accent);
-  color: var(--co-accent-strong);
+  color: var(--co-accent);
 }
 
-.co-wizard-step-text {
+.co-wizard-step-item:not(.is-active):hover .co-wizard-step-badge {
+  border-color: var(--co-accent);
+  color: var(--co-accent);
+}
+
+.co-wizard-step-content {
+  flex: 1 1 0;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+}
+
+.co-wizard-step-item.is-last .co-wizard-step-content {
+  flex: 0 1 auto;
+}
+
+.co-wizard-step-head {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
   min-width: 0;
 }
 
-.co-wizard-step-title-row {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
+.co-wizard-stepper.is-compact .co-wizard-step-head {
+  min-height: 24px;
 }
 
 .co-wizard-step-title {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
-  color: var(--co-secondary-text);
+  line-height: 1.4;
+  color: var(--co-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  transition: color 0.22s ease;
 }
 
 .co-wizard-stepper.is-compact .co-wizard-step-title {
-  font-size: 12px;
+  font-size: 13px;
 }
 
-.co-wizard-step-item.is-active .co-wizard-step-title,
-.co-wizard-step-item.is-done .co-wizard-step-title {
+.co-wizard-step-item.is-active .co-wizard-step-title {
   color: var(--co-text);
-  font-weight: 700;
+  font-weight: 600;
+}
+
+.co-wizard-step-item.is-done .co-wizard-step-title,
+.co-wizard-step-item.is-busy .co-wizard-step-title {
+  color: var(--co-text);
+  font-weight: 500;
+}
+
+.co-wizard-step-item.is-active.is-busy .co-wizard-step-title {
+  font-weight: 600;
+}
+
+.co-wizard-step-item:not(.is-active):hover .co-wizard-step-title,
+.co-wizard-step-item:not(.is-active):hover .co-wizard-step-opt,
+.co-wizard-step-item:not(.is-active):hover .co-wizard-step-sub {
+  color: var(--co-accent);
 }
 
 .co-wizard-step-opt {
-  padding: 0 5px;
-  border-radius: 4px;
-  background: var(--co-soft-hover);
+  margin-left: 6px;
   color: var(--co-muted);
-  font-size: 10px;
-  line-height: 1.5;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+  white-space: nowrap;
   flex-shrink: 0;
+  transition: color 0.22s ease;
 }
 
 .co-wizard-step-sub {
-  font-size: 11.5px;
+  font-size: 12px;
+  line-height: 1.45;
   color: var(--co-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 170px;
+  max-width: 210px;
+  margin-top: 2px;
+  transition: color 0.22s ease;
 }
 
 .co-wizard-stepper.is-compact .co-wizard-step-sub {
-  font-size: 11px;
-  max-width: 120px;
+  max-width: 150px;
 }
 
-.co-wizard-step-item.is-active .co-wizard-step-sub {
-  color: var(--co-accent-strong);
+.co-wizard-step-item.is-active .co-wizard-step-sub,
+.co-wizard-step-item.is-busy .co-wizard-step-sub {
+  color: var(--co-secondary-text);
 }
 
 .co-wizard-step-connector {
+  position: relative;
   flex: 1 1 20px;
-  height: 2px;
-  min-width: 14px;
-  margin: 0 12px;
+  min-width: 18px;
+  height: 1px;
+  margin-left: 14px;
   border-radius: 999px;
   background: var(--co-border);
-  transition: background-color 0.2s ease;
+  overflow: hidden;
 }
 
 .co-wizard-stepper.is-compact .co-wizard-step-connector {
-  margin: 0 8px;
-  min-width: 10px;
+  min-width: 12px;
+  margin-left: 10px;
 }
 
-.co-wizard-step-connector.is-filled {
+.co-wizard-step-connector-fill {
+  position: absolute;
+  inset: 0;
   background: var(--co-accent);
+  transform-origin: left center;
+  transform: scaleX(0);
+  transition: transform 0.34s cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-.co-wizard-step-node.is-done .co-wizard-step-connector.is-filled {
-  background: var(--co-success);
+.co-wizard-step-connector.is-filled .co-wizard-step-connector-fill {
+  transform: scaleX(1);
 }
 
 .co-wizard-spin {
+  display: inline-block;
   animation: co-wizard-spin 1s linear infinite;
+  animation-play-state: running;
 }
 
 @keyframes co-wizard-spin {
@@ -351,22 +388,21 @@ function handleStepKeydown(evt: KeyboardEvent, idx: number) {
   }
 }
 
-@container (max-width: 980px) {
-  .co-wizard-stepper {
-    padding: 10px 12px;
-  }
-
+@container (max-width: 960px) {
   .co-wizard-step-item {
     gap: 8px;
-    padding: 4px 8px;
+  }
+
+  .co-wizard-step-item:not(:first-child) {
+    padding-left: 12px;
   }
 
   .co-wizard-step-sub {
-    max-width: 116px;
+    max-width: 136px;
   }
 
   .co-wizard-step-connector {
-    margin: 0 8px;
+    margin-left: 10px;
     min-width: 12px;
   }
 }
@@ -375,20 +411,20 @@ function handleStepKeydown(evt: KeyboardEvent, idx: number) {
   .co-wizard-stepper {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-    align-items: stretch;
-  }
-
-  .co-wizard-step-node,
-  .co-wizard-step-node.is-last {
-    flex: initial;
-    width: 100%;
+    gap: 10px 14px;
+    align-items: start;
   }
 
   .co-wizard-step-item,
+  .co-wizard-step-item.is-last,
   .co-wizard-stepper.is-compact .co-wizard-step-item {
+    flex: initial;
     width: 100%;
-    margin: 0;
+    padding-left: 0;
+  }
+
+  .co-wizard-step-item.is-last .co-wizard-step-content {
+    flex: 1 1 0;
   }
 
   .co-wizard-step-connector {
@@ -401,7 +437,7 @@ function handleStepKeydown(evt: KeyboardEvent, idx: number) {
   }
 }
 
-@container (max-width: 340px) {
+@container (max-width: 360px) {
   .co-wizard-stepper {
     grid-template-columns: minmax(0, 1fr);
   }

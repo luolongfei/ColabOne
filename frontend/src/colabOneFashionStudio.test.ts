@@ -632,46 +632,103 @@ describe("fashion model generation lifecycle", () => {
     expect(state.libraryModels).toEqual([]);
   });
 
-  it("guides creation through 3 top wizard steps and isolates the model library in a slide-over drawer", async () => {
+  it("guides creation through 2 top wizard steps, rolling 20-card pool, directional inspiration, and slide-over library drawer", async () => {
     const { state } = studio({ initialTab: "library" });
     await nextTick();
     expect(state.libraryDrawerOpen).toBe(true);
     expect(state.activeTab).toBe("library");
     expect(state.wizardSteps.map((s: any) => s.id)).toEqual([
-      "setup",
       "hero",
       "views",
     ]);
-    expect(state.wizardSteps[2].optional).toBe(true);
+    expect(state.wizardSteps[1].optional).toBe(true);
 
     state.closeLibraryDrawer();
     await nextTick();
     expect(state.libraryDrawerOpen).toBe(false);
     expect(state.activeTab).toBe("create");
-    expect(state.activeStepId).toBe("setup");
+    expect(state.activeStepId).toBe("hero");
 
-    // Empty prompt when triggering generate on Step 2 guides the user back to Step 1 (setup).
-    state.goToStep("hero");
+    // Empty prompt when triggering generate stays on Step 1 (hero) with a warning.
+    state.goToStep("views");
     await state.handleGenerateHero();
-    expect(state.activeStepId).toBe("setup");
+    expect(state.activeStepId).toBe("hero");
     expect(state.feedback?.tone).toBe("warning");
 
-    // Generating hero from setup automatically transitions to Step 2 (hero) and warns if fewer images return than requested.
-    state.promptZh = "甜美运动风女模特";
+    // Directional inspiration modal sends style + user_input constraints to AI chips command.
+    state.openInspirationModal();
+    expect(state.inspirationModalOpen).toBe(true);
+    state.dirStyle = "korean";
+    state.dirVibe = "cool";
+    state.dirKeywords = "黑长直";
+    await nextTick();
+    expect(state.activeDirectionCount).toBe(3);
+    mocks.command.mockResolvedValueOnce({
+      ok: true,
+      chips: ["清冷韩系黑长直女装模特，穿极简纯白打底"],
+    });
+    await state.refreshAIChips();
+    expect(mocks.command).toHaveBeenCalledWith(
+      "ai.prompts.generate",
+      expect.objectContaining({
+        mode: "chips",
+        domain: "model",
+        style: expect.stringContaining("韩系"),
+        user_input: expect.stringContaining("黑长直"),
+      }),
+    );
+    state.applyChipToPrompt(state.currentChips[0], true);
+    expect(state.inspirationModalOpen).toBe(false);
+    expect(state.promptZh).toContain("黑长直");
+
+    // First roll completes Step 1 (hero) and warns if fewer images return than requested.
+    state.selectedEngine = "colab_qwen21";
+    state.selectedAudience = "adult_female";
+    state.promptEn = "扩写后的中文专业提示词";
     state.heroCount = 4;
     mocks.command.mockResolvedValueOnce({ candidates: [heroA, heroB] });
     await state.handleGenerateHero();
     expect(state.activeStepId).toBe("hero");
-    expect(state.wizardSteps[1].done).toBe(true);
+    expect(state.wizardSteps[0].done).toBe(true);
     expect(state.feedback?.tone).toBe("warning");
     expect(state.feedback?.text).toBe("comfy.fashionModelHeroPartialHint");
+    const lockedId = state.selectedHeroId;
+    expect(lockedId).toBe("a");
+    state.generatedViews = [sideA];
+
+    // Second roll appends to pool without clobbering locked anchor or its generated views.
+    state.selectedEngine = "api_volcengine";
+    state.selectedAudience = "kids_young";
+    await nextTick();
+    state.promptZh = "5岁甜美童模";
+    mocks.command.mockResolvedValueOnce({
+      candidates: [{ ...heroA, id: "c", filename: "c.png" }],
+    });
+    await state.handleGenerateHero();
+    expect(state.heroCandidates).toHaveLength(3);
+    expect(state.heroCandidates[0].engineId).toBe("api_volcengine");
+    expect(state.selectedHeroId).toBe(lockedId);
+    expect(state.generatedViews).toEqual([sideA]);
+
+    // Reusing settings from the older adult_female card restores promptZh, promptEn, audience, and engine intact.
+    const olderCard = state.heroCandidates.find((c: any) => c.id === "a");
+    state.reuseHeroCandidateSettings(olderCard);
+    await nextTick();
+    expect(state.selectedAudience).toBe("adult_female");
+    expect(state.selectedEngine).toBe("colab_qwen21");
+    expect(state.promptEn).toBe("扩写后的中文专业提示词");
+
+    // Removing the locked anchor switches cleanly to another card; clearing pool empties all cards.
+    state.removeHeroCandidate("a");
+    expect(state.heroCandidates).toHaveLength(2);
+    expect(state.selectedHeroId).not.toBe("a");
 
     state.goNextStep();
     expect(state.activeStepId).toBe("views");
 
-    // Resetting draft returns to Step 1 and clears candidates/prompt.
+    // Resetting draft returns to Step 1 (hero) and clears candidates/prompt.
     state.resetDraft();
-    expect(state.activeStepId).toBe("setup");
+    expect(state.activeStepId).toBe("hero");
     expect(state.heroCandidates).toEqual([]);
     expect(state.promptZh).toBe("");
   });

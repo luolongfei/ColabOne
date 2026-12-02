@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  formatColabOneModelDirectionPrompt,
   mixColabOneModelChips,
   mixColabOnePoseChips,
 } from "./colabOneFashionPromptMixer";
@@ -218,5 +219,41 @@ describe("colabOneFashionPromptMixer", () => {
     ).toHaveLength(6);
     expect(mixColabOneModelChips({ count: 2.7 })).toHaveLength(2);
     expect(mixColabOnePoseChips({ count: 2.7 })).toHaveLength(2);
+  });
+
+  it("applies directional style, vibe, and keywords across locales", () => {
+    const formatted = formatColabOneModelDirectionPrompt({
+      style: "korean",
+      vibe: "cool",
+      keywords: "黑长直、极简米白",
+    });
+    expect(formatted.styleHint).toContain("韩系");
+    expect(formatted.userInput).toContain("清冷高级");
+    expect(formatted.userInput).toContain("黑长直、极简米白");
+
+    const zhChips = mixColabOneModelChips({
+      audience: "adult_female",
+      direction: { style: "korean", vibe: "cool", keywords: "黑长直" },
+      count: 4,
+      locale: "zh-CN",
+      rng: seededRng(3),
+    });
+    expect(zhChips).toHaveLength(4);
+    expect(zhChips.every((c) => c.text.includes("韩系买手店简约风"))).toBe(true);
+    expect(zhChips.every((c) => c.text.includes("清冷高级松弛气场"))).toBe(true);
+    expect(zhChips.every((c) => c.text.includes("黑长直"))).toBe(true);
+
+    const enChips = mixColabOneModelChips({
+      audience: "adult_female",
+      direction: { style: "editorial", vibe: "cool", keywords: "sleek bun" },
+      count: 4,
+      locale: "en-US",
+      rng: seededRng(3),
+    });
+    expect(enChips).toHaveLength(4);
+    expect(
+      enChips.every((c) => !/[\u3400-\u9fff]/.test(c.text + c.styleTag)),
+    ).toBe(true);
+    expect(enChips.every((c) => c.text.includes("sleek bun"))).toBe(true);
   });
 });

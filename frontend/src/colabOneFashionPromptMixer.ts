@@ -22,6 +22,46 @@ export type ColabOneFashionAudienceId =
 export type ColabOneFashionPoseMixerCategory =
   "all" | "kids" | "adult_female" | "adult_male" | "detail";
 
+export type ColabOneModelStyleDirectionId =
+  | "all"
+  | "jiangnan"
+  | "korean"
+  | "japanese"
+  | "guofeng"
+  | "editorial"
+  | "minimal";
+
+export type ColabOneModelVibeDirectionId =
+  | "all"
+  | "sunny"
+  | "cool"
+  | "gentle"
+  | "playful";
+
+export interface ColabOneModelDirectionFilter {
+  style?: ColabOneModelStyleDirectionId;
+  vibe?: ColabOneModelVibeDirectionId;
+  keywords?: string;
+}
+
+export const COLABONE_MODEL_STYLE_DIRECTION_IDS: ReadonlyArray<ColabOneModelStyleDirectionId> = [
+  "all",
+  "jiangnan",
+  "korean",
+  "japanese",
+  "guofeng",
+  "editorial",
+  "minimal",
+];
+
+export const COLABONE_MODEL_VIBE_DIRECTION_IDS: ReadonlyArray<ColabOneModelVibeDirectionId> = [
+  "all",
+  "sunny",
+  "cool",
+  "gentle",
+  "playful",
+];
+
 export interface ColabOneMixedChip {
   text: string;
   audience: Exclude<ColabOneFashionAudienceId, "all" | "kids_all">;
@@ -1082,9 +1122,119 @@ function colabOnePosePromptParts(
   };
 }
 
+const COLABONE_MODEL_STYLE_DIRECTION_PHRASES: Record<
+  ColabOnePromptLocale,
+  Record<Exclude<ColabOneModelStyleDirectionId, "all">, string>
+> = {
+  "zh-CN": {
+    jiangnan: "江南清甜画报感",
+    korean: "韩系买手店简约风",
+    japanese: "日系森系杂志感",
+    guofeng: "新中式国风雅致感",
+    editorial: "欧美高定画报质感",
+    minimal: "极简商业电商棚拍风",
+  },
+  "zh-Hant": {
+    jiangnan: "江南清甜畫報感",
+    korean: "韓系買手店簡約風",
+    japanese: "日系森系雜誌感",
+    guofeng: "新中式國風雅緻感",
+    editorial: "歐美高訂畫報質感",
+    minimal: "極簡商業電商棚拍風",
+  },
+  en: {
+    jiangnan: "soft Jiangnan boutique lookbook style",
+    korean: "Korean select-shop minimalist aesthetic",
+    japanese: "natural Japanese Mori magazine feel",
+    guofeng: "modern Neo-Chinese elegant aesthetic",
+    editorial: "Western high-fashion editorial presence",
+    minimal: "clean minimalist studio e-commerce look",
+  },
+  ja: {
+    jiangnan: "上品で爽やかな東アジアブティック感",
+    korean: "韓国セレクトショップ風の洗練ミニマル感",
+    japanese: "自然な森ガール雑誌テイスト",
+    guofeng: "モダンなネオチャイニーズ上品感",
+    editorial: "欧米ファッション誌のハイエンド感",
+    minimal: "シンプルな商用スタジオECテイスト",
+  },
+  ko: {
+    jiangnan: "청아한 동아시아 부티크 화보 무드",
+    korean: "한국 편집숍 미니멀 룩북 무드",
+    japanese: "내추럴 일본 모리 매거진 무드",
+    guofeng: "모던 오리엔탈 우아한 무드",
+    editorial: "유럽 하이패션 매거진 화보 무드",
+    minimal: "깔끔한 미니멀 커머셜 스튜디오 무드",
+  },
+};
+
+const COLABONE_MODEL_VIBE_DIRECTION_PHRASES: Record<
+  ColabOnePromptLocale,
+  Record<Exclude<ColabOneModelVibeDirectionId, "all">, string>
+> = {
+  "zh-CN": {
+    sunny: "阳光元气明朗神态",
+    cool: "清冷高级松弛气场",
+    gentle: "温柔亲和治愈微笑",
+    playful: "灵动俏皮鲜活表现力",
+  },
+  "zh-Hant": {
+    sunny: "陽光元氣明朗神態",
+    cool: "清冷高級鬆弛氣場",
+    gentle: "溫柔親和治癒微笑",
+    playful: "靈動俏皮鮮活表現力",
+  },
+  en: {
+    sunny: "bright sunny energetic expression",
+    cool: "cool composed editorial poise",
+    gentle: "warm gentle approachable smile",
+    playful: "lively playful expressive charm",
+  },
+  ja: {
+    sunny: "明るく爽やかな元気表情",
+    cool: "クールで洗練された余裕ある佇まい",
+    gentle: "優しく親しみやすい癒やし微笑み",
+    playful: "生き生きとしたお茶目な表現力",
+  },
+  ko: {
+    sunny: "밝고 생기 넘치는 환한 표정",
+    cool: "시크하고 세련된 여유로운 무드",
+    gentle: "따뜻하고 친근한 부드러운 미소",
+    playful: "발랄하고 생동감 있는 표현력",
+  },
+};
+
+export function formatColabOneModelDirectionPrompt(
+  direction?: ColabOneModelDirectionFilter,
+): { styleHint: string; userInput: string } {
+  if (!direction) return { styleHint: "", userInput: "" };
+  const styleId =
+    direction.style && direction.style !== "all" ? direction.style : undefined;
+  const vibeId =
+    direction.vibe && direction.vibe !== "all" ? direction.vibe : undefined;
+  const keywords = (direction.keywords || "").trim();
+
+  const styleHint = styleId
+    ? COLABONE_MODEL_STYLE_DIRECTION_PHRASES["zh-CN"][styleId]
+    : "";
+  const clauses: string[] = [];
+  if (styleHint) clauses.push(`视觉风格：${styleHint}`);
+  if (vibeId) {
+    clauses.push(
+      `气质神态：${COLABONE_MODEL_VIBE_DIRECTION_PHRASES["zh-CN"][vibeId]}`,
+    );
+  }
+  if (keywords) clauses.push(`核心细节关键词：${keywords}`);
+  return {
+    styleHint,
+    userInput: clauses.join("；"),
+  };
+}
+
 /** Generate fresh model descriptions without duplicates or excluded suggestions. */
 export function mixColabOneModelChips(options: {
   audience?: ColabOneFashionAudienceId;
+  direction?: ColabOneModelDirectionFilter;
   count?: number;
   exclude?: string[];
   locale?: string;
@@ -1095,6 +1245,15 @@ export function mixColabOneModelChips(options: {
   const seen = new Set((options.exclude || []).map((s) => s.trim()));
   const rng = options.rng || Math.random;
   const locale = colabOnePromptLocale(options.locale);
+  const styleId =
+    options.direction?.style && options.direction.style !== "all"
+      ? options.direction.style
+      : undefined;
+  const vibeId =
+    options.direction?.vibe && options.direction.vibe !== "all"
+      ? options.direction.vibe
+      : undefined;
+  const keywords = (options.direction?.keywords || "").trim();
   const separator =
     locale === "zh-CN" || locale === "zh-Hant"
       ? "，"
@@ -1110,13 +1269,19 @@ export function mixColabOneModelChips(options: {
   );
   if (!pools.length) pools = COLABONE_MODEL_PERSONA_POOLS;
   const results: ColabOneMixedChip[] = [];
+  const styleOverride = styleId
+    ? COLABONE_MODEL_STYLE_DIRECTION_PHRASES[locale][styleId]
+    : "";
+  const vibeOverride = vibeId
+    ? COLABONE_MODEL_VIBE_DIRECTION_PHRASES[locale][vibeId]
+    : "";
   const candidates = pools.map((pool) => {
     const parts = colabOneModelPromptParts(pool, locale);
     const dimensions = [
       parts.ages,
       parts.hairs,
-      parts.expressions,
-      parts.vibes,
+      vibeOverride ? parts.expressions.map((exp) => `${exp}${separator}${vibeOverride}`) : parts.expressions,
+      styleOverride ? [styleOverride] : parts.vibes,
       parts.basewear,
     ];
     return {
@@ -1133,13 +1298,14 @@ export function mixColabOneModelChips(options: {
       return part;
     });
     if (locale === "zh-CN") parts[4] = "穿" + parts[4];
+    if (keywords) parts.push(keywords);
     const text = parts.join(separator);
     if (seen.has(text)) return;
     seen.add(text);
     results.push({
       text,
       audience: candidate.pool.audience,
-      styleTag: pickRandom(candidate.parts.styleTags, rng),
+      styleTag: styleOverride || pickRandom(candidate.parts.styleTags, rng),
     });
   }
   for (
