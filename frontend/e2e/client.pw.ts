@@ -1253,6 +1253,34 @@ async function mock(page: any, ready = false, path = "/") {
               if (wfId) delete drafts[wfId];
               return JSON.stringify({ ok: true });
             }
+            if (action === "workflow.presets.list") {
+              const presets = ((window as any).__workflowPresets ||= []);
+              return JSON.stringify({ presets: [...presets] });
+            }
+            if (action === "workflow.presets.save") {
+              const presets = ((window as any).__workflowPresets ||= []);
+              const entry = {
+                id: String(payload?.id || `preset-mock-${presets.length + 1}`),
+                name: String(payload?.name || ""),
+                note: String(payload?.note || ""),
+                workflow_id: String(payload?.workflow_id || ""),
+                workflow_name: String(payload?.workflow_name || ""),
+                created_at: Date.now() / 1000,
+                updated_at: Date.now() / 1000,
+                config: payload?.config || {},
+              };
+              const idx = presets.findIndex((p: any) => p.id === entry.id);
+              if (idx >= 0) presets[idx] = entry;
+              else presets.unshift(entry);
+              return JSON.stringify({ preset: entry, presets: [...presets] });
+            }
+            if (action === "workflow.presets.delete") {
+              const id = String(payload?.id || "");
+              const prev = ((window as any).__workflowPresets ||= []);
+              const next = prev.filter((p: any) => p.id !== id);
+              (window as any).__workflowPresets = next;
+              return JSON.stringify({ presets: [...next] });
+            }
             if (action === "comfyui.output.export_drive") {
               const target = (state.comfy_outputs || []).find(
                 (o: any) => o.id === payload?.id,
@@ -3864,10 +3892,20 @@ test("ComfyUI unified digital human card preserves common inputs across engine s
     "26.6 GB",
   );
 
-  // Clicking "恢复默认" resets form inputs while preserving the manually selected engine.
+  // Clicking "恢复默认" inside the header overflow menu resets form inputs while preserving the manually selected engine.
+  await expect(paramDrawer.getByTestId("comfy-workflow-preset-bar")).toHaveCount(
+    0,
+  );
   await scriptInput.fill("恢复默认前临时口播内容");
   await expect(scriptInput).toHaveValue("恢复默认前临时口播内容");
-  await paramDrawer.locator(".co-comfy-reset-btn").click();
+  await paramDrawer.getByTestId("comfy-drawer-more-btn").click();
+  const moreMenu = page.getByTestId("comfy-workflow-more-menu");
+  await expect(moreMenu).toBeVisible();
+  await expect(moreMenu.getByTestId("comfy-save-preset-btn")).toBeVisible();
+  await expect(moreMenu.getByTestId("comfy-export-config-btn")).toBeVisible();
+  await expect(moreMenu.getByTestId("comfy-import-config-btn")).toBeVisible();
+  await moreMenu.getByTestId("comfy-reset-defaults-btn").click();
+  await expect(moreMenu).toBeHidden();
   await expect(scriptInput).toHaveValue("");
   await expect(infiniteTalkOpt).toHaveAttribute("aria-checked", "true");
   await expect(longCatOpt).toHaveAttribute("aria-checked", "false");
@@ -3899,6 +3937,150 @@ test("ComfyUI unified digital human card preserves common inputs across engine s
   expect(submittedRunCalls[0]?.payload?.workflow_id).toBe(
     "digital-human-infinitetalk",
   );
+});
+
+test("ComfyUI param drawer header overflow menu supports Escape layering, preset save/apply/delete confirm, config import, and reset", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 860 });
+  const comfyCatalog = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
+      "utf8",
+    ),
+  );
+  await mock(page, true);
+  await page.evaluate((cat: any) => {
+    const s = (window as any).__state;
+    s.workflows = cat.templates;
+    s.tts_engines = cat.tts_engines;
+    s.runtime.active_engine = "comfyui";
+    s.runtime.comfyui.running = true;
+    s.runtime.comfyui.state = "ready";
+    s.runtime.gpu = {
+      name: "NVIDIA RTX PRO 6000 Blackwell",
+      total_mib: 98304,
+      used_mib: 1024,
+    };
+  }, comfyCatalog);
+
+  await navItem(page, "ComfyUI").click();
+  await page.locator(".co-comfy-workflow-item").first().click();
+  const paramDrawer = page.locator(
+    ".co-comfy-param-drawer-root .ant-drawer-content",
+  );
+  await expect(paramDrawer).toBeVisible();
+  await expect(paramDrawer.getByTestId("comfy-workflow-preset-bar")).toHaveCount(
+    0,
+  );
+
+  const moreBtn = paramDrawer.getByTestId("comfy-drawer-more-btn");
+  const moreMenu = page.getByTestId("comfy-workflow-more-menu");
+  const scriptInput = paramDrawer.locator("#comfy-field-pipeline_script_text");
+
+  // 1. Opening the overflow menu and pressing Escape closes only the menu, leaving the drawer open.
+  await expect(moreBtn.getByTestId("comfy-drawer-more-dot")).toHaveCount(0);
+  await moreBtn.click();
+  await expect(moreMenu).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(moreMenu).toBeHidden();
+  await expect(paramDrawer).toBeVisible();
+
+  // 2. Save current parameters as a template via the header overflow menu.
+  await scriptInput.fill("口播配置模板初始台词");
+  await moreBtn.click();
+  await expect(moreMenu).toBeVisible();
+  await moreMenu.getByTestId("comfy-save-preset-btn").click();
+  await expect(moreMenu).toBeHidden();
+
+  const presetNameInput = page.getByTestId("comfy-save-preset-name-input");
+  await expect(presetNameInput).toBeVisible();
+  await presetNameInput.fill("旗舰口播常用模板");
+  await page
+    .locator(".ant-modal-wrap:visible")
+    .getByRole("button", { name: /保\s*存/ })
+    .click();
+  await expect(presetNameInput).toBeHidden();
+  await expect(moreBtn.getByTestId("comfy-drawer-more-dot")).toBeVisible();
+
+  // 3. Modify form field, then reapply the saved template from the overflow menu.
+  await scriptInput.fill("临时修改后的口播内容");
+  await expect(scriptInput).toHaveValue("临时修改后的口播内容");
+  await moreBtn.click();
+  await expect(moreMenu).toBeVisible();
+  await expect(moreMenu).toContainText("配置模板 (1)");
+  await moreMenu.locator(".co-comfy-preset-apply").first().click();
+  await expect(moreMenu).toBeHidden();
+  await expect(scriptInput).toHaveValue("口播配置模板初始台词");
+
+  // 4. Nested delete Popconfirm: stays inside viewport, Escape & Cancel close only Popconfirm while keeping menu open, and confirm deletes cleanly.
+  await moreBtn.click();
+  await expect(moreMenu).toBeVisible();
+  const menuBox = await moreMenu.boundingBox();
+  expect(menuBox).not.toBeNull();
+  expect(menuBox!.x).toBeGreaterThanOrEqual(0);
+  expect(menuBox!.y).toBeGreaterThanOrEqual(0);
+  expect(menuBox!.x + menuBox!.width).toBeLessThanOrEqual(1280);
+
+  const deleteTrigger = moreMenu
+    .locator(".co-comfy-preset-item")
+    .first()
+    .getByRole("button", { name: "删除" });
+  await deleteTrigger.click();
+  const popconfirm = moreMenu.locator(".ant-popconfirm");
+  await expect(popconfirm).toBeVisible();
+  const popconfirmBox = await popconfirm.boundingBox();
+  expect(popconfirmBox).not.toBeNull();
+  expect(popconfirmBox!.x).toBeGreaterThanOrEqual(0);
+  expect(popconfirmBox!.y).toBeGreaterThanOrEqual(0);
+  expect(popconfirmBox!.x + popconfirmBox!.width).toBeLessThanOrEqual(1280);
+
+  await page.keyboard.press("Escape");
+  await expect(popconfirm).toBeHidden();
+  await expect(moreMenu).toBeVisible();
+
+  await deleteTrigger.click();
+  await expect(popconfirm).toBeVisible();
+  await popconfirm.getByRole("button", { name: /取\s*消/ }).click();
+  await expect(popconfirm).toBeHidden();
+  await expect(moreMenu).toBeVisible();
+
+  await deleteTrigger.click();
+  await expect(popconfirm).toBeVisible();
+  await popconfirm.getByRole("button", { name: /删\s*除/ }).click();
+  await expect(popconfirm).toBeHidden();
+  await expect(moreMenu).toBeVisible();
+  await expect(moreMenu.locator(".co-comfy-preset-item")).toHaveCount(0);
+  await expect(moreBtn.getByTestId("comfy-drawer-more-dot")).toHaveCount(0);
+
+  // 5. Importing a JSON config file via the external file input works cleanly after closing the menu.
+  const [fileChooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    moreMenu.getByTestId("comfy-import-config-btn").click(),
+  ]);
+  await expect(moreMenu).toBeHidden();
+  const portableConfig = {
+    format: "colabone.workflow_config",
+    version: 1,
+    name: "导入测试配置",
+    workflow_id: "digital-human-longcat",
+    params: {
+      "pipeline.script_text": "通过配置文件导入的口播台词",
+    },
+  };
+  await fileChooser.setFiles({
+    name: "digital-human-config.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(portableConfig), "utf8"),
+  });
+  await expect(scriptInput).toHaveValue("通过配置文件导入的口播台词");
+
+  // 6. Reset defaults closes the menu and clears the script input.
+  await moreBtn.click();
+  await expect(moreMenu).toBeVisible();
+  await moreMenu.getByTestId("comfy-reset-defaults-btn").click();
+  await expect(moreMenu).toBeHidden();
+  await expect(scriptInput).toHaveValue("");
 });
 
 test("ComfyUI fresh-VM longcat_avatar_native runs directly while ComfyUI is stopped, shows processing status, prompts start for InfiniteTalk, and renders clean card specs and disk footprint", async ({

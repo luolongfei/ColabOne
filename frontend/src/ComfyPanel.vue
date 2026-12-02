@@ -116,6 +116,7 @@ import {
   PhCloudArrowUp,
   PhCloudCheck,
   PhCoins,
+  PhDotsThree,
   PhDownloadSimple,
   PhExport,
   PhFileArchive,
@@ -942,6 +943,14 @@ watch(
     };
 
     releaseComfyDrawerBack = registerColabOneOverlayBack(() => {
+      if (deletePresetConfirmId.value) {
+        deletePresetConfirmId.value = "";
+        return false;
+      }
+      if (presetsPopoverOpen.value) {
+        presetsPopoverOpen.value = false;
+        return false;
+      }
       if (mobileAutoReleasePopoverOpen.value) {
         mobileAutoReleasePopoverOpen.value = false;
         return false;
@@ -959,7 +968,8 @@ watch(
       canClose: () =>
         activeDrawerState.value.open &&
         activeDrawerState.value.rootSelector === rootSelector &&
-        !mobileAutoReleasePopoverOpen.value,
+        !mobileAutoReleasePopoverOpen.value &&
+        !presetsPopoverOpen.value,
       onClose: closeActiveDrawer,
     });
   },
@@ -8823,6 +8833,8 @@ async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
   const willEnqueueBeforeSubmit = willEnqueueOnSubmit.value;
   mobileAutoReleasePopoverOpen.value = false;
   drawerQueuePopoverOpen.value = false;
+  presetsPopoverOpen.value = false;
+  deletePresetConfirmId.value = "";
   cancelVoicePreviewPrefetch();
 
   const wf = selectedWorkflow.value;
@@ -9944,6 +9956,46 @@ const workflowPresetsLoading = ref(false);
 const workflowPresetsSaving = ref(false);
 const workflowPresetsDeletingId = ref("");
 const presetsPopoverOpen = ref(false);
+const deletePresetConfirmId = ref("");
+
+function getDrawerMorePopupContainer(triggerNode?: HTMLElement): HTMLElement {
+  return (
+    (triggerNode?.closest(".co-comfy-drawer-more-menu") as HTMLElement | null) ||
+    document.body
+  );
+}
+
+watch(
+  () => [paramDrawerOpen.value, selectedWorkflow.value?.id ?? ""] as const,
+  () => {
+    deletePresetConfirmId.value = "";
+    presetsPopoverOpen.value = false;
+  },
+);
+
+watch(presetsPopoverOpen, (open) => {
+  if (!open) {
+    deletePresetConfirmId.value = "";
+  }
+});
+
+watch(
+  [
+    () => Boolean(isShareMode.value && sharePaused.value),
+    () => currentWorkflowPresets.value.map((p) => p.id).join(","),
+  ] as const,
+  ([paused]) => {
+    if (
+      paused ||
+      (deletePresetConfirmId.value &&
+        !currentWorkflowPresets.value.some(
+          (p) => p.id === deletePresetConfirmId.value,
+        ))
+    ) {
+      deletePresetConfirmId.value = "";
+    }
+  },
+);
 const savePresetModalOpen = ref(false);
 const savePresetName = ref("");
 const savePresetNote = ref("");
@@ -10617,6 +10669,7 @@ async function handleDeleteWorkflowPreset(id: string) {
   ) {
     return;
   }
+  deletePresetConfirmId.value = "";
   workflowPresetsDeletingId.value = id;
   try {
     workflowPresets.value = await colabOneDeleteWorkflowPreset(id);
@@ -13048,6 +13101,19 @@ function handlePanelKeydown(e: KeyboardEvent) {
     deleteConfirmOutputId.value = "";
     return;
   }
+  if (deletePresetConfirmId.value) {
+    e.stopImmediatePropagation();
+    deletePresetConfirmId.value = "";
+    return;
+  }
+  if (presetsPopoverOpen.value) {
+    if (hasVisibleAntPopconfirm()) {
+      return;
+    }
+    e.stopImmediatePropagation();
+    presetsPopoverOpen.value = false;
+    return;
+  }
   if (mobileAutoReleasePopoverOpen.value) {
     e.stopImmediatePropagation();
     mobileAutoReleasePopoverOpen.value = false;
@@ -15187,17 +15253,203 @@ defineExpose({
       </template>
 
       <template #extra>
-        <AButton
-          v-if="selectedWorkflow && selectedWorkflow.fields.length"
-          type="text"
-          size="small"
-          class="co-comfy-reset-btn"
-          :disabled="submittingRun || hasUploadingField"
-          @click="resetFields"
+        <APopover
+          v-if="selectedWorkflow"
+          v-model:open="presetsPopoverOpen"
+          trigger="click"
+          placement="bottomRight"
+          overlay-class-name="co-comfy-drawer-more-popover"
+          :z-index="1030"
+          :destroy-tooltip-on-hide="true"
         >
-          <template #icon><PhArrowsClockwise :size="14" /></template>
-          {{ t("comfy.resetDefaults") }}
-        </AButton>
+          <template #content>
+            <div
+              class="co-comfy-drawer-more-menu"
+              data-testid="comfy-workflow-more-menu"
+            >
+              <div class="co-comfy-preset-popover-head">
+                <span class="co-comfy-preset-popover-title">
+                  <PhBookmarkSimple :size="13" aria-hidden="true" />
+                  <strong>
+                    {{
+                      currentWorkflowPresets.length > 0
+                        ? t("outputProvenance.presetsBtnCount", {
+                            count: currentWorkflowPresets.length,
+                          })
+                        : t("outputProvenance.presetsBtn")
+                    }}
+                  </strong>
+                </span>
+                <AButton
+                  size="small"
+                  type="link"
+                  class="co-comfy-preset-save-inline"
+                  data-testid="comfy-save-preset-btn"
+                  :disabled="
+                    submittingRun ||
+                    hasUploadingField ||
+                    (isShareMode && sharePaused)
+                  "
+                  @click="
+                    presetsPopoverOpen = false;
+                    openSavePresetModal();
+                  "
+                >
+                  <template #icon><PhPlus :size="12" /></template>
+                  {{ t("outputProvenance.savePresetShort") }}
+                </AButton>
+              </div>
+              <div
+                v-if="currentWorkflowPresets.length === 0"
+                class="co-comfy-preset-empty"
+              >
+                {{ t("outputProvenance.presetsEmpty") }}
+              </div>
+              <div v-else class="co-comfy-preset-list">
+                <div
+                  v-for="preset in currentWorkflowPresets"
+                  :key="preset.id"
+                  class="co-comfy-preset-item"
+                >
+                  <button
+                    type="button"
+                    class="co-comfy-preset-apply"
+                    :disabled="
+                      submittingRun ||
+                      hasUploadingField ||
+                      (isShareMode && sharePaused)
+                    "
+                    @click="handleApplyWorkflowPreset(preset)"
+                  >
+                    <span class="co-comfy-preset-name">{{ preset.name }}</span>
+                    <span
+                      v-if="preset.note || preset.config.engine_label"
+                      class="co-comfy-preset-sub"
+                    >
+                      {{
+                        [
+                          preset.config.engine_label,
+                          preset.config.hand_refiner_label,
+                          preset.note,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")
+                      }}
+                    </span>
+                  </button>
+                  <APopconfirm
+                    :open="deletePresetConfirmId === preset.id"
+                    placement="bottomRight"
+                    :title="t('outputProvenance.deletePresetConfirm')"
+                    :ok-text="t('common.delete')"
+                    :cancel-text="t('common.cancel')"
+                    :ok-button-props="{ danger: true }"
+                    :z-index="1040"
+                    :destroy-tooltip-on-hide="true"
+                    :get-popup-container="getDrawerMorePopupContainer"
+                    :disabled="isShareMode && sharePaused"
+                    @update:open="
+                      (val) => {
+                        if (val) {
+                          deletePresetConfirmId = preset.id;
+                        } else if (deletePresetConfirmId === preset.id) {
+                          deletePresetConfirmId = '';
+                        }
+                      }
+                    "
+                    @confirm="handleDeleteWorkflowPreset(preset.id)"
+                  >
+                    <AButton
+                      size="small"
+                      type="text"
+                      danger
+                      :disabled="isShareMode && sharePaused"
+                      :loading="workflowPresetsDeletingId === preset.id"
+                      :aria-label="t('common.delete')"
+                    >
+                      <template #icon><PhTrash :size="12" /></template>
+                    </AButton>
+                  </APopconfirm>
+                </div>
+              </div>
+
+              <div class="co-comfy-drawer-more-divider" role="separator" />
+              <div class="co-comfy-drawer-more-actions" role="group">
+                <button
+                  type="button"
+                  class="co-comfy-drawer-more-item"
+                  data-testid="comfy-export-config-btn"
+                  @click="
+                    presetsPopoverOpen = false;
+                    handleExportCurrentWorkflowConfig();
+                  "
+                >
+                  <PhExport :size="14" aria-hidden="true" />
+                  <span>{{ t("outputProvenance.exportConfigShort") }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="co-comfy-drawer-more-item"
+                  data-testid="comfy-import-config-btn"
+                  :disabled="
+                    submittingRun ||
+                    hasUploadingField ||
+                    (isShareMode && sharePaused)
+                  "
+                  @click="
+                    presetsPopoverOpen = false;
+                    handleTriggerConfigImport();
+                  "
+                >
+                  <PhUploadSimple :size="14" aria-hidden="true" />
+                  <span>{{ t("outputProvenance.importConfigShort") }}</span>
+                </button>
+              </div>
+
+              <template v-if="selectedWorkflow.fields.length">
+                <div class="co-comfy-drawer-more-divider" role="separator" />
+                <div class="co-comfy-drawer-more-actions" role="group">
+                  <button
+                    type="button"
+                    class="co-comfy-drawer-more-item is-danger co-comfy-reset-btn"
+                    data-testid="comfy-reset-defaults-btn"
+                    :disabled="submittingRun || hasUploadingField"
+                    @click="
+                      presetsPopoverOpen = false;
+                      resetFields();
+                    "
+                  >
+                    <PhArrowsClockwise :size="14" aria-hidden="true" />
+                    <span>{{ t("comfy.resetDefaults") }}</span>
+                  </button>
+                </div>
+              </template>
+            </div>
+          </template>
+          <AButton
+            type="text"
+            size="small"
+            class="co-comfy-drawer-more-trigger"
+            :class="{ 'is-open': presetsPopoverOpen }"
+            data-testid="comfy-drawer-more-btn"
+            :aria-label="t('common.moreActions')"
+            aria-haspopup="dialog"
+            :aria-expanded="presetsPopoverOpen"
+            :title="
+              currentWorkflowPresets.length > 0
+                ? `${t('common.moreActions')} · ${t('outputProvenance.presetsBtnCount', { count: currentWorkflowPresets.length })}`
+                : t('common.moreActions')
+            "
+          >
+            <PhDotsThree :size="18" weight="bold" aria-hidden="true" />
+            <span
+              v-if="currentWorkflowPresets.length > 0"
+              class="co-comfy-drawer-more-dot"
+              data-testid="comfy-drawer-more-dot"
+              aria-hidden="true"
+            />
+          </AButton>
+        </APopover>
       </template>
 
       <div
@@ -15206,167 +15458,6 @@ defineExpose({
         role="region"
         :aria-label="t('comfy.paramDrawerAria')"
       >
-        <!-- Workflow Config Templates & Export/Import Toolbar -->
-        <div
-          class="co-comfy-preset-bar"
-          data-testid="comfy-workflow-preset-bar"
-        >
-          <APopover
-            v-model:open="presetsPopoverOpen"
-            trigger="click"
-            placement="bottomLeft"
-            :overlay-style="{ zIndex: 1080 }"
-          >
-            <template #content>
-              <div class="co-comfy-preset-popover">
-                <div class="co-comfy-preset-popover-head">
-                  <strong>{{ t("outputProvenance.presetsPopoverTitle") }}</strong>
-                  <AButton
-                    size="small"
-                    type="link"
-                    :disabled="
-                      submittingRun ||
-                      hasUploadingField ||
-                      (isShareMode && sharePaused)
-                    "
-                    @click="
-                      presetsPopoverOpen = false;
-                      openSavePresetModal();
-                    "
-                  >
-                    <template #icon><PhPlus :size="12" /></template>
-                    {{ t("outputProvenance.savePresetShort") }}
-                  </AButton>
-                </div>
-                <div
-                  v-if="currentWorkflowPresets.length === 0"
-                  class="co-comfy-preset-empty"
-                >
-                  {{ t("outputProvenance.presetsEmpty") }}
-                </div>
-                <div v-else class="co-comfy-preset-list">
-                  <div
-                    v-for="preset in currentWorkflowPresets"
-                    :key="preset.id"
-                    class="co-comfy-preset-item"
-                  >
-                    <button
-                      type="button"
-                      class="co-comfy-preset-apply"
-                      :disabled="
-                        submittingRun ||
-                        hasUploadingField ||
-                        (isShareMode && sharePaused)
-                      "
-                      @click="handleApplyWorkflowPreset(preset)"
-                    >
-                      <span class="co-comfy-preset-name">{{ preset.name }}</span>
-                      <span
-                        v-if="preset.note || preset.config.engine_label"
-                        class="co-comfy-preset-sub"
-                      >
-                        {{
-                          [
-                            preset.config.engine_label,
-                            preset.config.hand_refiner_label,
-                            preset.note,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")
-                        }}
-                      </span>
-                    </button>
-                    <APopconfirm
-                      :title="t('outputProvenance.deletePresetConfirm')"
-                      :ok-text="t('common.delete')"
-                      :cancel-text="t('common.cancel')"
-                      :ok-button-props="{ danger: true }"
-                      :overlay-style="{ zIndex: 1090 }"
-                      :disabled="isShareMode && sharePaused"
-                      @confirm="handleDeleteWorkflowPreset(preset.id)"
-                    >
-                      <AButton
-                        size="small"
-                        type="text"
-                        danger
-                        :disabled="isShareMode && sharePaused"
-                        :loading="workflowPresetsDeletingId === preset.id"
-                        :aria-label="t('common.delete')"
-                      >
-                        <template #icon><PhTrash :size="12" /></template>
-                      </AButton>
-                    </APopconfirm>
-                  </div>
-                </div>
-              </div>
-            </template>
-            <AButton
-              size="small"
-              class="co-comfy-preset-btn"
-              data-testid="comfy-presets-trigger-btn"
-            >
-              <template #icon><PhBookmarkSimple :size="13" /></template>
-              <span>
-                {{
-                  currentWorkflowPresets.length > 0
-                    ? t("outputProvenance.presetsBtnCount", {
-                        count: currentWorkflowPresets.length,
-                      })
-                    : t("outputProvenance.presetsBtn")
-                }}
-              </span>
-            </AButton>
-          </APopover>
-
-          <AButton
-            size="small"
-            class="co-comfy-preset-btn"
-            :disabled="
-              submittingRun ||
-              hasUploadingField ||
-              (isShareMode && sharePaused)
-            "
-            data-testid="comfy-save-preset-btn"
-            @click="openSavePresetModal()"
-          >
-            <template #icon><PhPlus :size="13" /></template>
-            <span>{{ t("outputProvenance.savePresetShort") }}</span>
-          </AButton>
-
-          <AButton
-            size="small"
-            class="co-comfy-preset-btn"
-            data-testid="comfy-export-config-btn"
-            @click="handleExportCurrentWorkflowConfig"
-          >
-            <template #icon><PhExport :size="13" /></template>
-            <span>{{ t("outputProvenance.exportConfigShort") }}</span>
-          </AButton>
-
-          <AButton
-            size="small"
-            class="co-comfy-preset-btn"
-            :disabled="
-              submittingRun ||
-              hasUploadingField ||
-              (isShareMode && sharePaused)
-            "
-            data-testid="comfy-import-config-btn"
-            @click="handleTriggerConfigImport"
-          >
-            <template #icon><PhUploadSimple :size="13" /></template>
-            <span>{{ t("outputProvenance.importConfigShort") }}</span>
-          </AButton>
-
-          <input
-            ref="configImportInputRef"
-            type="file"
-            accept=".json,application/json"
-            style="display: none"
-            @change="handleConfigImportFileChange"
-          />
-        </div>
-
         <!-- Clean Beginner Guide Strip -->
         <div v-if="isDigitalHumanWorkflow" class="co-comfy-beginner-guide">
           <div class="co-comfy-beginner-guide-io">
@@ -16191,6 +16282,14 @@ defineExpose({
           </template>
         </form>
       </div>
+
+      <input
+        ref="configImportInputRef"
+        type="file"
+        accept=".json,application/json"
+        style="display: none"
+        @change="handleConfigImportFileChange"
+      />
 
       <template #footer>
         <div v-if="selectedWorkflow" class="co-comfy-param-drawer-footer-shell">
@@ -20042,13 +20141,34 @@ defineExpose({
   line-height: 18px;
 }
 
-.co-comfy-reset-btn {
+.co-comfy-drawer-more-trigger {
+  position: relative;
+  width: 30px;
+  height: 30px;
+  padding: 0 !important;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--co-muted);
-  white-space: nowrap;
 }
 
-.co-comfy-reset-btn:hover {
+.co-comfy-drawer-more-trigger:hover,
+.co-comfy-drawer-more-trigger.is-open {
   color: var(--co-text);
+  background: var(--co-soft-hover);
+}
+
+.co-comfy-drawer-more-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--co-accent);
+  box-shadow: 0 0 0 1.5px var(--co-elevated);
+  pointer-events: none;
 }
 
 /* Drawer 1: Workflow Parameter Configuration Drawer */
@@ -22063,11 +22183,6 @@ defineExpose({
     max-width: none;
   }
 
-  .co-comfy-reset-btn {
-    padding-inline: 8px !important;
-    font-size: 12px;
-  }
-
   :global(.ant-drawer.co-comfy-outputs-drawer-root .ant-drawer-header) {
     flex-wrap: wrap;
     row-gap: 8px;
@@ -22232,10 +22347,6 @@ defineExpose({
 
   .co-comfy-drawer-title {
     gap: 5px;
-  }
-
-  .co-comfy-reset-btn {
-    padding-inline: 6px !important;
   }
 }
 
@@ -22562,53 +22673,72 @@ defineExpose({
   background: #f59e0b;
 }
 
-/* Workflow Config Presets & Export/Import Toolbar */
-.co-comfy-preset-bar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 12px;
-  padding: 8px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--co-border);
-  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.06));
+/* Workflow Drawer Header Overflow Menu (Presets / Import-Export / Reset) */
+:global(.co-comfy-drawer-more-popover > .ant-popover-content > .ant-popover-inner) {
+  padding: 10px;
+  border-radius: 12px;
 }
 
-.co-comfy-preset-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 12px;
-}
-
-.co-comfy-preset-popover {
-  width: min(300px, calc(100vw - 48px));
+.co-comfy-drawer-more-menu {
+  position: relative;
+  width: min(300px, calc(100vw - 32px));
   max-width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .co-comfy-preset-popover-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 12.5px;
+  gap: 8px;
+  padding: 2px 4px;
+}
+
+.co-comfy-preset-popover-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--co-secondary-text);
+  min-width: 0;
+}
+
+.co-comfy-preset-popover-title > svg {
+  flex-shrink: 0;
+}
+
+.co-comfy-preset-popover-title strong {
+  font-weight: 600;
+  color: var(--co-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-comfy-preset-save-inline {
+  padding-inline: 4px !important;
+  height: 22px;
+  font-size: 12px;
+  flex-shrink: 0;
 }
 
 .co-comfy-preset-empty {
-  padding: 10px 6px;
+  padding: 8px 10px;
   font-size: 12px;
-  color: var(--co-secondary-text);
-  text-align: center;
+  line-height: 1.5;
+  color: var(--co-muted);
+  text-align: left;
+  border-radius: 8px;
+  background: var(--co-soft-hover);
 }
 
 .co-comfy-preset-list {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  max-height: 240px;
+  gap: 4px;
+  max-height: 220px;
   overflow-y: auto;
 }
 
@@ -22617,14 +22747,21 @@ defineExpose({
   align-items: center;
   gap: 6px;
   padding: 5px 7px;
-  border-radius: 7px;
-  border: 1px solid var(--co-border);
+  border-radius: 8px;
+  border: 1px solid var(--co-border-secondary);
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.co-comfy-preset-item:hover {
+  background: var(--co-soft-hover);
+  border-color: var(--co-border);
 }
 
 .co-comfy-preset-apply {
   flex: 1;
   min-width: 0;
   border: none;
+  border-radius: 6px;
   background: transparent;
   padding: 0;
   text-align: left;
@@ -22632,6 +22769,16 @@ defineExpose({
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.co-comfy-preset-apply:focus-visible {
+  outline: 2px solid var(--co-focus);
+  outline-offset: 2px;
+}
+
+.co-comfy-preset-apply:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .co-comfy-preset-name {
@@ -22649,6 +22796,67 @@ defineExpose({
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.co-comfy-drawer-more-divider {
+  height: 1px;
+  background: var(--co-border-secondary);
+  margin: 2px 0;
+}
+
+.co-comfy-drawer-more-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.co-comfy-drawer-more-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--co-text);
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.co-comfy-drawer-more-item > svg {
+  flex-shrink: 0;
+  color: var(--co-muted);
+}
+
+.co-comfy-drawer-more-item:hover:not(:disabled) {
+  background: var(--co-soft-hover);
+}
+
+.co-comfy-drawer-more-item:focus-visible {
+  outline: 2px solid var(--co-focus);
+  outline-offset: -2px;
+}
+
+.co-comfy-drawer-more-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.co-comfy-drawer-more-item.is-danger {
+  color: var(--co-danger-text);
+}
+
+.co-comfy-drawer-more-item.is-danger > svg {
+  color: currentColor;
+}
+
+.co-comfy-drawer-more-item.is-danger:hover:not(:disabled) {
+  background: var(--co-danger-bg);
+  color: var(--co-danger-text);
 }
 
 .co-comfy-save-preset-form {
