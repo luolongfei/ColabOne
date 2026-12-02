@@ -18,6 +18,7 @@ func colabOneLifecycleShare(t *testing.T, wc *ColabOneWebConsole, ttl string) Co
 	t.Helper()
 	share, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
 		Label: "Lifecycle", WorkflowIDs: []string{"fashion-tryon-h3"}, TTLMode: ttl,
+		GPUMode: WorkflowShareGPUModeDedicated,
 		CULimit: float64Ptr(100),
 	})
 	if err != nil {
@@ -491,7 +492,14 @@ func TestWorkflowShareLifecycleDeleteWaitsForInFlightTaskRegistration(t *testing
 				},
 			})
 			defer wc.Close()
-			share := colabOneLifecycleShare(t, wc, "24h")
+			share, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
+				Label: "Lifecycle Shared", WorkflowIDs: []string{"fashion-tryon-h3"}, TTLMode: "24h",
+				GPUMode: WorkflowShareGPUModeShared,
+				CULimit: float64Ptr(100),
+			})
+			if err != nil {
+				t.Fatalf("create share: %v", err)
+			}
 			response := make(chan *httptest.ResponseRecorder, 1)
 			go func() {
 				response <- colabOneLifecycleCommand(wc, share.ID, action, map[string]any{"workflow_id": "fashion-tryon-h3"})

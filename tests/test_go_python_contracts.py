@@ -1920,7 +1920,7 @@ def test_comfyui_output_delete_evicts_local_output_cache_across_all_paths():
 
     remote_delete_block = _extract_go_block(
         delete_block,
-        "if gpuReady && (c.hasLiveRemoteOutput(identity) || !c.hasDriveOutputRecord(identity))",
+        "if gpuReady && (liveRec != nil || !c.hasDriveOutputRecord(identity))",
     )
     assert "c.evictLocalOutputCache(" in remote_delete_block, (
         "remote comfyui.output.delete path must call c.evictLocalOutputCache"

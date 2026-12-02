@@ -67,6 +67,7 @@ type colabOneBridge struct {
 	shareMonitorHook           func(context.Context, controller.ColabOneShareMonitorTick)
 	shareTaskLookupHook        func(taskID string, outputIDs []string) (string, string, bool)
 	shareExternalAPIPolicyHook func(shareID string) (bool, bool, bool)
+	shareLabelLookupHook       func(shareID string) string
 	starting             bool
 	startDone            chan struct{}
 	closedCh             chan struct{}
@@ -75,7 +76,7 @@ type colabOneBridge struct {
 
 func colabOneMethodTimeout(method string) time.Duration {
 	switch method {
-	case "snapshot", "billing.usage",
+	case "snapshot", "share.runtime.snapshot", "billing.usage",
 		"billing.expiry.plan.save", "billing.expiry.plan.clear",
 		"billing.expiry.lot.add", "billing.expiry.lot.confirm", "billing.expiry.lot.delete",
 		"logs.clear", "error.clear", "drive.cancel", "drive.confirm", "drive.probe",
@@ -212,6 +213,7 @@ func (b *colabOneBridge) ensureController(ctx context.Context) (*controller.Cola
 		shareMonitorHook := b.shareMonitorHook
 		shareTaskLookupHook := b.shareTaskLookupHook
 		shareExternalAPIPolicyHook := b.shareExternalAPIPolicyHook
+		shareLabelLookupHook := b.shareLabelLookupHook
 		b.mu.Unlock()
 
 		var ctrl *controller.ColabOneController
@@ -248,6 +250,9 @@ func (b *colabOneBridge) ensureController(ctx context.Context) (*controller.Cola
 				}
 				if shareExternalAPIPolicyHook != nil {
 					ctrl.SetShareExternalAPIPolicyHook(shareExternalAPIPolicyHook)
+				}
+				if shareLabelLookupHook != nil {
+					ctrl.SetShareLabelLookupHook(shareLabelLookupHook)
 				}
 			}
 			finished = true
@@ -387,6 +392,20 @@ func (b *colabOneBridge) setShareExternalAPIPolicyHook(fn func(shareID string) (
 	b.mu.Unlock()
 	if ctrl != nil && !closed {
 		ctrl.SetShareExternalAPIPolicyHook(fn)
+	}
+}
+
+func (b *colabOneBridge) setShareLabelLookupHook(fn func(shareID string) string) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.shareLabelLookupHook = fn
+	ctrl := b.ctrl
+	closed := b.closed
+	b.mu.Unlock()
+	if ctrl != nil && !closed {
+		ctrl.SetShareLabelLookupHook(fn)
 	}
 }
 

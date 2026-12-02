@@ -68,13 +68,13 @@ func TestWorkflowShareLegacyMigrationAndNewDefaults(t *testing.T) {
 		t.Fatalf("expected 1 legacy share, got %d", len(state.Shares))
 	}
 	leg := state.Shares[0]
-	if !leg.AllowGPUUse || leg.AllowGPUStart || leg.CULimit != 0 ||
+	if !leg.AllowGPUUse || leg.GPUMode != WorkflowShareGPUModeShared || leg.AllowGPUStart || leg.CULimit != 0 ||
 		!leg.AllowExternalAPI || !leg.AllowDownloadOutput || !leg.AllowDeleteOutput || !leg.AllowDriveExport {
 		t.Fatalf("unexpected legacy migrated defaults: %+v", leg)
 	}
 
-	// Newly created share (omitting optional fields) gets modern flexible defaults:
-	// allow_gpu_use=true, allow_gpu_start=true, cu_limit=100, entitlements=true.
+	// Newly created share (omitting optional fields) defaults to shared host GPU mode:
+	// allow_gpu_use=true, gpu_mode=shared, allow_gpu_start=false, cu_limit=100, entitlements=true.
 	created, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
 		Label:       "Modern Link",
 		WorkflowIDs: []string{"fashion-tryon-h3"},
@@ -83,7 +83,7 @@ func TestWorkflowShareLegacyMigrationAndNewDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWorkflowShare failed: %v", err)
 	}
-	if !created.AllowGPUUse || !created.AllowGPUStart || created.CULimit != 100 ||
+	if !created.AllowGPUUse || created.GPUMode != WorkflowShareGPUModeShared || created.AllowGPUStart || created.CULimit != 100 ||
 		!created.AllowExternalAPI || !created.AllowDownloadOutput || !created.AllowDeleteOutput || !created.AllowDriveExport {
 		t.Fatalf("unexpected new share defaults: %+v", created)
 	}
@@ -397,12 +397,13 @@ func TestWorkflowShareHostGovernanceAndGuestParityEndToEnd(t *testing.T) {
 	passcode, _ := wc.Passcode()
 	hostCookie := loginForCookie(t, wc.Handler(), host, passcode, nil)
 
-	// 1. Host creates share with allowed_gpus=["L4","T4"], cu_limit=50.
+	// 1. Host creates dedicated-GPU share with allowed_gpus=["L4","T4"], cu_limit=50.
 	share, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
 		Label:       "VIP Designer",
 		Title:       "Try-On Space",
 		WorkflowIDs: []string{"fashion-tryon-h3"},
 		TTLMode:     "24h",
+		GPUMode:     WorkflowShareGPUModeDedicated,
 		CULimit:     float64Ptr(50),
 		AllowedGPUs: []string{"L4", "T4"},
 	})
@@ -412,7 +413,7 @@ func TestWorkflowShareHostGovernanceAndGuestParityEndToEnd(t *testing.T) {
 	guestCookie := activateShareCookie(t, wc.Handler(), host, extractShareKeyFromURL(t, share.LocalURL))
 
 	// 2. Host /api/command MUST block internal share commands.
-	for _, internal := range []string{"runtime.share_policy", "runtime.share_force_release", "share.cleanup", "share.guest_config.summary"} {
+	for _, internal := range []string{"runtime.share_policy", "runtime.share_force_release", "share.cleanup", "share.guest_config.summary", "share.runtime.snapshot"} {
 		req := httptest.NewRequest(http.MethodPost, "http://"+host+"/api/command", strings.NewReader(`{"action":"`+internal+`","payload":{}}`))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set(ClientHeaderName, ClientHeaderValue)

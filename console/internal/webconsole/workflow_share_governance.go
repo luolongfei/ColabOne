@@ -14,10 +14,16 @@ import (
 )
 
 const (
+	// WorkflowShareGPUModeShared reuses the host's active GPU without exposing start/release controls to guests.
+	WorkflowShareGPUModeShared = "shared"
+	// WorkflowShareGPUModeDedicated isolates this share onto its own dedicated GPU instance managed independently.
+	WorkflowShareGPUModeDedicated = "dedicated"
+
 	workflowSharePolicyVersionCurrent = 2
 	defaultWorkflowShareCULimit       = 100.0
 	defaultWorkflowShareIdleMinutes   = 30
 	defaultWorkflowShareReleaseMode   = "idle"
+	defaultWorkflowShareGPUMode       = WorkflowShareGPUModeShared
 	maxWorkflowShareCULimit           = 100000.0
 	shareForceReleaseCooldown         = 15 * time.Second
 	shareCUPersistMinDelta            = 0.05
@@ -108,6 +114,7 @@ type ColabOneWorkflowShareUpdateRequest struct {
 	WorkflowIDs         *[]string `json:"workflow_ids,omitempty"`
 	Paused              *bool     `json:"paused,omitempty"`
 	AllowGPUUse         *bool     `json:"allow_gpu_use,omitempty"`
+	GPUMode             *string   `json:"gpu_mode,omitempty"`
 	AllowGPUStart       *bool     `json:"allow_gpu_start,omitempty"`
 	CULimit             *float64  `json:"cu_limit,omitempty"`
 	AllowedGPUs         *[]string `json:"allowed_gpus,omitempty"`
@@ -329,6 +336,27 @@ func roundShareCUDisplay(v float64) float64 {
 	return math.Round(v*100) / 100
 }
 
+func normalizeWorkflowShareGPUMode(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case WorkflowShareGPUModeShared:
+		return WorkflowShareGPUModeShared, true
+	case WorkflowShareGPUModeDedicated:
+		return WorkflowShareGPUModeDedicated, true
+	default:
+		return "", false
+	}
+}
+
+func effectiveWorkflowShareGPUMode(rec colabOneWorkflowShareRecord) string {
+	if norm, ok := normalizeWorkflowShareGPUMode(rec.GPUMode); ok {
+		return norm
+	}
+	if rec.AllowGPUStart {
+		return WorkflowShareGPUModeDedicated
+	}
+	return defaultWorkflowShareGPUMode
+}
+
 func applyLegacyWorkflowShareMigration(rec *colabOneWorkflowShareRecord) {
 	if rec == nil {
 		return
@@ -340,6 +368,7 @@ func applyLegacyWorkflowShareMigration(rec *colabOneWorkflowShareRecord) {
 		// Backward-compatible defaults for shares created before v2 governance.
 		rec.PolicyVersion = workflowSharePolicyVersionCurrent
 		rec.AllowGPUUse = true
+		rec.GPUMode = WorkflowShareGPUModeShared
 		rec.AllowGPUStart = false
 		rec.CULimit = 0
 		rec.AllowExternalAPI = true
@@ -347,9 +376,14 @@ func applyLegacyWorkflowShareMigration(rec *colabOneWorkflowShareRecord) {
 		rec.AllowDeleteOutput = true
 		rec.AllowDriveExport = true
 	}
-	if !rec.AllowGPUUse {
-		rec.AllowGPUStart = false
+	if normMode, ok := normalizeWorkflowShareGPUMode(rec.GPUMode); ok {
+		rec.GPUMode = normMode
+	} else if rec.AllowGPUStart {
+		rec.GPUMode = WorkflowShareGPUModeDedicated
+	} else {
+		rec.GPUMode = WorkflowShareGPUModeShared
 	}
+	rec.AllowGPUStart = rec.AllowGPUUse && rec.GPUMode == WorkflowShareGPUModeDedicated
 	if rec.CULimit < 0 || math.IsNaN(rec.CULimit) || math.IsInf(rec.CULimit, 0) {
 		rec.CULimit = 0
 	}
@@ -386,8 +420,8 @@ func checkShareGPUAllowed(rec colabOneWorkflowShareRecord, needStart bool, allow
 	if !rec.AllowGPUUse {
 		return http.StatusForbidden, "当前分享未开放云端 GPU 使用权限"
 	}
-	if needStart && !rec.AllowGPUStart {
-		return http.StatusForbidden, "当前分享未开放自主启动或停止 GPU 权限"
+	if needStart && effectiveWorkflowShareGPUMode(rec) != WorkflowShareGPUModeDedicated {
+		return http.StatusForbidden, "当前分享使用复用宿主算力模式，未开放自主启动或停止 GPU 权限"
 	}
 	if !allowWhenExhausted && isShareCUExhausted(rec) {
 		return http.StatusForbidden, "本分享的计算单元（CU）配额已用尽，暂不可继续使用云端 GPU"
@@ -491,6 +525,7 @@ func (w *ColabOneWebConsole) updateWorkflowShareForRequest(
 		normLabel   string
 		normTitle   string
 		normWfIDs   []string
+		normGPUMode string
 		normCULimit float64
 		normGPUs    []string
 		err         error
@@ -512,6 +547,13 @@ func (w *ColabOneWebConsole) updateWorkflowShareForRequest(
 		normWfIDs, ok = validateWorkflowShareIDs(*req.WorkflowIDs)
 		if !ok {
 			return ColabOneWorkflowShareDetail{}, errors.New("请至少选择一个有效的工作流（最多 64 项）")
+		}
+	}
+	if req.GPUMode != nil {
+		var ok bool
+		normGPUMode, ok = normalizeWorkflowShareGPUMode(*req.GPUMode)
+		if !ok {
+			return ColabOneWorkflowShareDetail{}, errors.New("不支持的 GPU 算力模式")
 		}
 	}
 	if req.CULimit != nil {
@@ -563,13 +605,19 @@ func (w *ColabOneWebConsole) updateWorkflowShareForRequest(
 	}
 	if req.AllowGPUUse != nil {
 		rec.AllowGPUUse = *req.AllowGPUUse
-		if !rec.AllowGPUUse {
-			rec.AllowGPUStart = false
+	}
+	if req.GPUMode != nil {
+		rec.GPUMode = normGPUMode
+	} else if req.AllowGPUStart != nil {
+		if *req.AllowGPUStart {
+			rec.GPUMode = WorkflowShareGPUModeDedicated
+		} else {
+			rec.GPUMode = WorkflowShareGPUModeShared
 		}
+	} else {
+		rec.GPUMode = effectiveWorkflowShareGPUMode(rec)
 	}
-	if req.AllowGPUStart != nil {
-		rec.AllowGPUStart = *req.AllowGPUStart && rec.AllowGPUUse
-	}
+	rec.AllowGPUStart = rec.AllowGPUUse && rec.GPUMode == WorkflowShareGPUModeDedicated
 	if req.CULimit != nil {
 		if normCULimit > rec.CULimit {
 			rec.QuotaVersion++
@@ -648,7 +696,7 @@ func (w *ColabOneWebConsole) updateWorkflowShareForRequest(
 	auditAct := "admin.update"
 	auditSum := "管理员更新分享权限与配额配置"
 	if req.Paused != nil && req.Label == nil && req.Title == nil && req.WorkflowIDs == nil &&
-		req.AllowGPUUse == nil && req.AllowGPUStart == nil && req.CULimit == nil &&
+		req.AllowGPUUse == nil && req.GPUMode == nil && req.AllowGPUStart == nil && req.CULimit == nil &&
 		req.AllowedGPUs == nil && req.AllowExternalAPI == nil && req.AllowHostAPIKeys == nil &&
 		req.AllowDownloadOutput == nil && req.AllowDeleteOutput == nil && req.AllowDriveExport == nil {
 		if *req.Paused {
@@ -692,18 +740,33 @@ func (w *ColabOneWebConsole) getWorkflowShareDetailForRequest(
 		return ColabOneWorkflowShareDetail{}, errors.New("分享编号无效")
 	}
 
-	// Fetch live host snapshot first (outside locks) and reconcile any newly completed outputs.
-	snap := w.fetchSnapshotMap(ctx)
-	if snap != nil {
-		w.reconcileShareOutputsMap(snap, false)
-
-	}
-
-	// Fetch secret-redacted guest config summary from controller.
+	// Read current share record first so dedicated-mode details inspect the share's own GPU.
 	w.mu.RLock()
 	recPre, recPreExists := w.workflowShares[shareID]
 	recAllowHostKeys := recPreExists && recPre.AllowExternalAPI && recPre.AllowHostAPIKeys
 	w.mu.RUnlock()
+
+	// Fetch share-scoped runtime snapshot (dedicated endpoint or host active runtime)
+	// and host snapshot (for persisted Drive works availability).
+	var snap map[string]any
+	distinctHostSnap := false
+	if recPreExists {
+		if scopedSnap, _, snapErr := w.fetchShareRuntimeSnapshot(ctx, shareID, recPre); snapErr == nil && scopedSnap != nil {
+			snap = scopedSnap
+		}
+	}
+	hostSnap := w.fetchSnapshotMap(ctx)
+	if snap == nil {
+		snap = hostSnap
+	} else if hostSnap != nil {
+		distinctHostSnap = true
+	}
+	if snap != nil {
+		w.reconcileShareOutputsMap(snap, false)
+	}
+	if distinctHostSnap {
+		w.reconcileShareOutputsMap(hostSnap, false)
+	}
 
 	var guestCfg ColabOneWorkflowShareGuestConfig
 	if w.opts.CallBridge != nil {
@@ -859,8 +922,20 @@ func (w *ColabOneWebConsole) getWorkflowShareDetailForRequest(
 	})
 	summary.ActiveTaskCount = len(activeTasks)
 
-	// Index live outputs from host snapshot for overlay.
+	// Index live outputs from share runtime snapshot and host Drive/local outputs for overlay.
 	liveOutputsByID := make(map[string]map[string]any)
+	if distinctHostSnap {
+		for _, rawOut := range shareAsSlice(hostSnap["comfy_outputs"]) {
+			if om := shareAsMap(rawOut); om != nil {
+				if oid := strings.ToLower(strings.TrimSpace(shareAsString(om["id"]))); outputIDRe.MatchString(oid) {
+					storage := strings.ToLower(strings.TrimSpace(shareAsString(om["storage"])))
+					if storage == "drive" || storage == "local_api" {
+						liveOutputsByID[oid] = om
+					}
+				}
+			}
+		}
+	}
 	for _, rawOut := range shareAsSlice(snap["comfy_outputs"]) {
 		if om := shareAsMap(rawOut); om != nil {
 			if oid := strings.ToLower(strings.TrimSpace(shareAsString(om["id"]))); outputIDRe.MatchString(oid) {
@@ -1623,8 +1698,8 @@ func (w *ColabOneWebConsole) handleShareOutputsZipWithSession(rw http.ResponseWr
 		}
 	}
 
-	snap := w.fetchSnapshotMap(r.Context())
-	if snap == nil {
+	snap, _, snapErr := w.fetchShareRuntimeSnapshot(r.Context(), shareID, rec)
+	if snapErr != nil || snap == nil {
 		writeHeadAwareJSONError(rw, r, http.StatusServiceUnavailable, "当前无法访问作品文件，请稍后再试")
 		return
 	}

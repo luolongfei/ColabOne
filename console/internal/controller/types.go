@@ -620,6 +620,7 @@ type ColabOneRPCOptions struct {
 // ColabOneStartOptions configures GPU runtime allocation and startup.
 type ColabOneStartOptions struct {
 	CreateNew         bool
+	KeepActive        bool
 	RcloneConf        string
 	AssignProxy       string
 	MaxAttempts       int

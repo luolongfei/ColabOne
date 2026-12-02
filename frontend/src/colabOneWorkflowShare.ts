@@ -9,12 +9,25 @@ import {
 } from "./colabOneWebConsole";
 
 export type ColabOneWorkflowShareTTLMode = "once" | "24h" | "7d" | "forever";
+export type ColabOneWorkflowShareGPUMode = "shared" | "dedicated";
 export type ColabOneWorkflowShareStatus =
   | "active"
   | "paused"
   | "expired"
   | "used"
   | "revoked";
+
+export function normalizeColabOneWorkflowShareGPUMode(
+  rawMode: unknown,
+  allowGpuStart?: unknown,
+): ColabOneWorkflowShareGPUMode {
+  if (typeof rawMode === "string") {
+    const clean = rawMode.trim().toLowerCase();
+    if (clean === "dedicated") return "dedicated";
+    if (clean === "shared") return "shared";
+  }
+  return allowGpuStart === true ? "dedicated" : "shared";
+}
 
 export const COLABONE_WORKFLOW_SHARE_GPU_TIERS = [
   "T4",
@@ -30,6 +43,7 @@ export interface ColabOneWorkflowShareCreateRequest {
   workflow_ids: string[];
   ttl_mode: ColabOneWorkflowShareTTLMode;
   allow_gpu_use?: boolean;
+  gpu_mode?: ColabOneWorkflowShareGPUMode;
   allow_gpu_start?: boolean;
   cu_limit?: number;
   allowed_gpus?: string[];
@@ -46,6 +60,7 @@ export interface ColabOneWorkflowShareUpdateRequest {
   workflow_ids?: string[];
   paused?: boolean;
   allow_gpu_use?: boolean;
+  gpu_mode?: ColabOneWorkflowShareGPUMode;
   allow_gpu_start?: boolean;
   cu_limit?: number;
   allowed_gpus?: string[];
@@ -179,6 +194,7 @@ export interface ColabOneWorkflowShareSummary {
   can_copy_link: boolean;
   paused: boolean;
   allow_gpu_use: boolean;
+  gpu_mode: ColabOneWorkflowShareGPUMode;
   allow_gpu_start: boolean;
   cu_limit: number;
   cu_used: number;
@@ -309,6 +325,7 @@ export interface ColabOneWorkflowShareCapabilities {
   allowed_workflow_ids: string[];
   paused: boolean;
   allow_gpu_use: boolean;
+  gpu_mode: ColabOneWorkflowShareGPUMode;
   allow_gpu_start: boolean;
   allow_external_api: boolean;
   allow_host_api_keys: boolean;
@@ -433,9 +450,11 @@ export function normalizeColabOneWorkflowShareSummary(
 
   const allowGPUUse =
     typeof rec.allow_gpu_use === "boolean" ? rec.allow_gpu_use : true;
-  const allowGPUStart =
-    allowGPUUse &&
-    (typeof rec.allow_gpu_start === "boolean" ? rec.allow_gpu_start : false);
+  const gpuMode = normalizeColabOneWorkflowShareGPUMode(
+    rec.gpu_mode,
+    rec.allow_gpu_start,
+  );
+  const allowGPUStart = allowGPUUse && gpuMode === "dedicated";
   const cuLimit = normalizeNonNegativeNumber(rec.cu_limit);
   const cuUsed = normalizeNonNegativeNumber(rec.cu_used);
   const summary: ColabOneWorkflowShareSummary = {
@@ -459,6 +478,7 @@ export function normalizeColabOneWorkflowShareSummary(
     can_copy_link: Boolean(rec.can_copy_link),
     paused: Boolean(rec.paused) || status === "paused",
     allow_gpu_use: allowGPUUse,
+    gpu_mode: gpuMode,
     allow_gpu_start: allowGPUStart,
     cu_limit: cuLimit,
     cu_used: cuUsed,
@@ -609,6 +629,10 @@ function normalizeShareCapabilitiesPayload(
       : {};
   const allowGpuUse =
     typeof rec.allow_gpu_use === "boolean" ? rec.allow_gpu_use : true;
+  const gpuMode = normalizeColabOneWorkflowShareGPUMode(
+    rec.gpu_mode,
+    rec.allow_gpu_start,
+  );
   return {
     runtime: "web-share",
     version: typeof rec.version === "string" ? rec.version : "",
@@ -617,9 +641,8 @@ function normalizeShareCapabilitiesPayload(
     allowed_workflow_ids: normalizeStringList(rec.allowed_workflow_ids),
     paused: Boolean(rec.paused),
     allow_gpu_use: allowGpuUse,
-    allow_gpu_start:
-      allowGpuUse &&
-      (typeof rec.allow_gpu_start === "boolean" ? rec.allow_gpu_start : false),
+    gpu_mode: gpuMode,
+    allow_gpu_start: allowGpuUse && gpuMode === "dedicated",
     allow_external_api:
       typeof rec.allow_external_api === "boolean"
         ? rec.allow_external_api

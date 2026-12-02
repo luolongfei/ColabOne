@@ -494,11 +494,14 @@ type AllocateOptions struct {
 	AssignProxy       string
 	MaxAttempts       int
 	UnlimitedAttempts bool
+	// KeepActive preserves the current active endpoint instead of switching to the newly allocated runtime.
+	KeepActive bool
 }
 
 // StartOptions configures end-to-end GPU allocation, readiness check, and remote service deployment.
 type StartOptions struct {
 	CreateNew    bool
+	KeepActive   bool
 	RcloneConf   string
 	OnTelemetry  TelemetryFn
 	OnLog        LogFn

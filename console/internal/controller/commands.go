@@ -561,12 +561,18 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		}, nil, nil)
 
 	case "comfyui.start":
+		ep := asTrimmedString(payload["_share_endpoint"])
+		if ep != "" {
+			if _, exists := c.vaultSessions()[ep]; !exists {
+				return nil, errors.New("目标实例已释放")
+			}
+		}
 		c.log("请求启动远端 ComfyUI 引擎", "ComfyUI", "info")
-		res, err := c.remote(ctx, "POST", "comfyui/start", nil, "", 0)
+		res, err := c.remote(ctx, "POST", "comfyui/start", nil, ep, 0)
 		if err != nil {
 			return nil, err
 		}
-		if err := c.RefreshRemote(ctx, ""); err != nil {
+		if err := c.RefreshRemote(ctx, ep); err != nil {
 			return nil, err
 		}
 		c.log("远端已受理 ComfyUI 启动任务", "ComfyUI", "info")
@@ -877,6 +883,12 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		return map[string]any{"ok": true}, nil
 
 	case "comfyui.input.upload":
+		ep := asTrimmedString(payload["_share_endpoint"])
+		if ep != "" {
+			if _, exists := c.vaultSessions()[ep]; !exists {
+				return nil, errors.New("目标实例已释放")
+			}
+		}
 		rawFname := asString(payload["filename"])
 		rawData := asString(payload["data"])
 		if uploadValidator, ok := c.comfy.(ComfyInputUploadValidator); ok {
@@ -893,7 +905,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		res, err := c.remote(ctx, "POST", "comfyui/inputs", map[string]any{
 			"filename": fname,
 			"data":     rawData,
-		}, "", 300*time.Second)
+		}, ep, 300*time.Second)
 		if err != nil {
 			return nil, err
 		}
@@ -907,6 +919,13 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		reqCopy := deepCopyMap(payload)
 		if reqCopy == nil {
 			reqCopy = map[string]any{}
+		}
+		ep := asTrimmedString(reqCopy["_share_endpoint"])
+		delete(reqCopy, "_share_endpoint")
+		if ep != "" {
+			if _, exists := c.vaultSessions()[ep]; !exists {
+				return nil, errors.New("目标实例已释放")
+			}
 		}
 		runMeta := asMap(reqCopy["_run_meta"])
 		delete(reqCopy, "_run_meta")
@@ -931,7 +950,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			}
 		}
 		if explicitTok == "" {
-			if _, hasTok := reqCopy["hf_token"]; !hasTok && c.hasRemoteCapability("comfyui_hf_token") {
+			if _, hasTok := reqCopy["hf_token"]; !hasTok && c.runtimeHasCapability(ep, "comfyui_hf_token") {
 				if v, ok := c.vault.Get("hf"); ok {
 					if s, ok := v.(string); ok {
 						cleaned, err := validateCleanHFToken(s)
@@ -950,11 +969,12 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			return nil, err
 		}
 		if asBool(req["auto_release_after_sync"]) {
-			if len(c.vaultSessions()) == 0 {
+			sessions := c.vaultSessions()
+			if len(sessions) == 0 || (ep == "" && c.activeEndpointFrom(sessions) == "") {
 				return nil, errors.New("请先启动远端 GPU 实例")
 			}
 			c.mu.Lock()
-			rt := deepCopyMap(asMap(c.data["runtime"]))
+			rt := deepCopyMap(c.runtimeForEndpointLocked(ep))
 			c.mu.Unlock()
 			if asString(rt["state"]) != "ready" {
 				return nil, errors.New("请先启动远端 GPU 实例")
@@ -962,41 +982,44 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			if !asBool(asMap(rt["drive"])["connected"]) {
 				return nil, errors.New("当前实例尚未连接 Google 云盘，请先完成云盘授权与挂载")
 			}
-			if caps := asAnySlice(rt["capabilities"]); len(caps) > 0 && !c.hasRemoteCapability("comfyui_workflow_auto_release") {
+			if caps := asAnySlice(rt["capabilities"]); len(caps) > 0 && !runtimeSupportsCapability(rt, "comfyui_workflow_auto_release") {
 				return nil, errors.New(colabOneWorkflowAutoRelUpgrHint)
 			}
 		} else {
 			delete(req, "auto_release_after_sync")
 		}
 		if asBool(req["skip_auto_release"]) {
-			if !c.hasRemoteCapability("comfyui_share_guard") {
+			if !c.runtimeHasCapability(ep, "comfyui_share_guard") {
 				delete(req, "skip_auto_release")
 			}
 		} else {
 			delete(req, "skip_auto_release")
 		}
 		wfID := asString(req["workflow_id"])
-		if c.builtinTemplateVideoBackend(wfID) == "longcat_avatar_native" && c.readyRemoteLacksCapability("comfyui_longcat_native") {
+		if c.builtinTemplateVideoBackend(wfID) == "longcat_avatar_native" && c.readyRuntimeLacksCapability(ep, "comfyui_longcat_native") {
 			return nil, errors.New(colabOneLongCatNativeUpgradeHint)
 		}
-		if c.builtinTemplatePipelineKind(wfID) == "fashion_tryon" && c.readyRemoteLacksCapability("comfyui_fashion_tryon") {
+		if c.builtinTemplatePipelineKind(wfID) == "fashion_tryon" && c.readyRuntimeLacksCapability(ep, "comfyui_fashion_tryon") {
 			return nil, errors.New(colabOneFashionTryonUpgradeHint)
 		}
-		if c.builtinTemplatePipelineKind(wfID) == "fashion_tryon" && requestUsesFashionPose3d(req) && c.readyRemoteLacksCapability("comfyui_fashion_pose_3d") {
+		if c.builtinTemplatePipelineKind(wfID) == "fashion_tryon" && requestUsesFashionPose3d(req) && c.readyRuntimeLacksCapability(ep, "comfyui_fashion_pose_3d") {
 			return nil, errors.New(colabOneFashionPose3dUpgradeHint)
 		}
-		if c.builtinTemplatePipelineKind(wfID) == "fashion_tryon" && requestUsesFashionPoseStudio(req) && c.readyRemoteLacksCapability("comfyui_fashion_pose_studio") {
+		if c.builtinTemplatePipelineKind(wfID) == "fashion_tryon" && requestUsesFashionPoseStudio(req) && c.readyRuntimeLacksCapability(ep, "comfyui_fashion_pose_studio") {
 			return nil, errors.New(colabOneFashionPoseStudioUpgradeHint)
 		}
-		if c.builtinTemplatePipelineKind(wfID) == "audio_extract" && c.readyRemoteLacksCapability(colabOneAudioExtractCapability) {
+		if c.builtinTemplatePipelineKind(wfID) == "audio_extract" && c.readyRuntimeLacksCapability(ep, colabOneAudioExtractCapability) {
 			return nil, errors.New(colabOneAudioExtractRemoteUpgradeHint)
 		}
-		if err := c.ensureRemoteWorkflow(ctx, wfID); err != nil {
+		if err := c.ensureRemoteWorkflow(ctx, wfID, ep); err != nil {
 			return nil, err
 		}
 		c.log("请求运行 ComfyUI 工作流："+wfID, "ComfyUI", "info")
-		runEP := c.activeEndpoint()
-		res, err := c.remote(ctx, "POST", "comfyui/run", req, "", 0)
+		runEP := ep
+		if runEP == "" {
+			runEP = c.activeEndpoint()
+		}
+		res, err := c.remote(ctx, "POST", "comfyui/run", req, ep, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1046,7 +1069,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 				c.mu.Unlock()
 			}
 		}
-		if err := c.RefreshRemote(ctx, ""); err != nil {
+		if err := c.RefreshRemote(ctx, ep); err != nil {
 			if taskState == "queued" {
 				c.log("远端已将 ComfyUI 工作流加入等待队列，但刷新状态失败（将自动重试）："+errTypeName(err), "ComfyUI", "warning")
 			} else {
@@ -1136,22 +1159,20 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if !ok {
 			return nil, errors.New("自动释放开关参数不合法")
 		}
-		if len(c.vaultSessions()) == 0 {
-			return nil, errors.New("请先启动远端 GPU 实例")
+		ep, rt, targetErr := c.shareCommandRuntime(payload)
+		if targetErr != nil {
+			return nil, targetErr
 		}
-		c.mu.Lock()
-		rt := deepCopyMap(asMap(c.data["runtime"]))
-		c.mu.Unlock()
 		if asString(rt["state"]) != "ready" {
 			return nil, errors.New("请先启动远端 GPU 实例")
 		}
 		if enabled && !asBool(asMap(rt["drive"])["connected"]) {
 			return nil, errors.New("当前实例尚未连接 Google 云盘，请先完成云盘授权与挂载")
 		}
-		if caps := asAnySlice(rt["capabilities"]); len(caps) > 0 && !c.hasRemoteCapability("comfyui_workflow_auto_release") {
+		if caps := asAnySlice(rt["capabilities"]); len(caps) > 0 && !runtimeSupportsCapability(rt, "comfyui_workflow_auto_release") {
 			return nil, errors.New(colabOneWorkflowAutoRelUpgrHint)
 		}
-		res, err := c.remote(ctx, "POST", "comfyui/auto-release", map[string]any{"enabled": enabled}, "", 30*time.Second)
+		res, err := c.remote(ctx, "POST", "comfyui/auto-release", map[string]any{"enabled": enabled}, ep, 30*time.Second)
 		if err != nil {
 			if isMissingRemoteRoute404(err) {
 				return nil, errors.New(colabOneWorkflowAutoRelUpgrHint)
@@ -1160,9 +1181,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			if strings.Contains(errMsg, "Google 云盘连接已断开") ||
 				strings.Contains(errMsg, "未检测到云盘凭据") ||
 				strings.Contains(errMsg, "尚未连接 Google 云盘") {
+				activeEP := c.activeEndpoint()
 				c.mu.Lock()
-				nextRT := deepCopyMap(asMap(c.data["runtime"]))
-				c.mu.Unlock()
+				nextRT := deepCopyMap(c.runtimeForEndpointLocked(ep))
 				if nextRT != nil {
 					driveMap := deepCopyMap(asMap(nextRT["drive"]))
 					if driveMap == nil {
@@ -1171,7 +1192,18 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 					driveMap["connected"] = false
 					driveMap["mode"] = "disabled"
 					nextRT["drive"] = driveMap
-					c.Update(map[string]any{"runtime": nextRT})
+					if ep == "" || ep == activeEP {
+						pendingLogs := c.updateLocked(map[string]any{"runtime": nextRT})
+						c.mu.Unlock()
+						c.flushActivityLogs(pendingLogs)
+					} else if st := c.instanceStates[ep]; st != nil {
+						st.Runtime = nextRT
+						c.mu.Unlock()
+					} else {
+						c.mu.Unlock()
+					}
+				} else {
+					c.mu.Unlock()
 				}
 			}
 			return nil, err
@@ -1180,16 +1212,30 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			sessions := c.vaultSessions()
 			activeEP := c.activeEndpointFrom(sessions)
 			c.mu.Lock()
-			if nextRT := deepCopyMap(asMap(c.data["runtime"])); nextRT != nil {
+			if ep == "" || ep == activeEP {
+				if nextRT := deepCopyMap(asMap(c.data["runtime"])); nextRT != nil {
+					comfyMap := deepCopyMap(asMap(nextRT["comfyui"]))
+					if comfyMap == nil {
+						comfyMap = map[string]any{}
+					}
+					comfyMap["auto_release"] = deepCopyMap(arMap)
+					nextRT["comfyui"] = comfyMap
+					pendingLogs := c.updateWithSessionsLocked(map[string]any{"runtime": nextRT}, sessions, activeEP)
+					c.mu.Unlock()
+					c.flushActivityLogs(pendingLogs)
+				} else {
+					c.mu.Unlock()
+				}
+			} else if st := c.instanceStates[ep]; st != nil && st.Runtime != nil {
+				nextRT := deepCopyMap(st.Runtime)
 				comfyMap := deepCopyMap(asMap(nextRT["comfyui"]))
 				if comfyMap == nil {
 					comfyMap = map[string]any{}
 				}
 				comfyMap["auto_release"] = deepCopyMap(arMap)
 				nextRT["comfyui"] = comfyMap
-				pendingLogs := c.updateWithSessionsLocked(map[string]any{"runtime": nextRT}, sessions, activeEP)
+				st.Runtime = nextRT
 				c.mu.Unlock()
-				c.flushActivityLogs(pendingLogs)
 			} else {
 				c.mu.Unlock()
 			}
@@ -1199,20 +1245,27 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		} else {
 			c.log("已关闭工作流完成后自动同步释放", "云盘", "info")
 		}
-		_ = c.RefreshRemote(ctx, "")
+		_ = c.RefreshRemote(ctx, ep)
 		return res, nil
 
 	case "comfyui.outputs.drive.sync":
 		return c.SyncDriveOutputs(ctx)
 
 	case "comfyui.tts.preview":
-		if c.remoteExplicitlyLacksCapability("comfyui_tts_preview") {
+		ep := asTrimmedString(payload["_share_endpoint"])
+		if ep != "" {
+			if _, exists := c.vaultSessions()[ep]; !exists {
+				return nil, errors.New("目标实例已释放")
+			}
+		}
+		if c.runtimeExplicitlyLacksCapability(ep, "comfyui_tts_preview") {
 			return nil, errors.New(colabOneTtsPreviewUpgradeHint)
 		}
 		reqCopy := deepCopyMap(payload)
 		if reqCopy == nil {
 			reqCopy = map[string]any{}
 		}
+		delete(reqCopy, "_share_endpoint")
 		skipLocalCache := asBool(reqCopy["skip_local_cache"])
 		delete(reqCopy, "skip_local_cache")
 		explicitTok := ""
@@ -1236,7 +1289,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			}
 		}
 		if explicitTok == "" {
-			if _, hasTok := reqCopy["hf_token"]; !hasTok && (c.hasRemoteCapability("comfyui_hf_token") || c.hasRemoteCapability("comfyui_tts_preview")) {
+			if _, hasTok := reqCopy["hf_token"]; !hasTok && (c.runtimeHasCapability(ep, "comfyui_hf_token") || c.runtimeHasCapability(ep, "comfyui_tts_preview")) {
 				if v, ok := c.vault.Get("hf"); ok {
 					if s, ok := v.(string); ok {
 						cleaned, err := validateCleanHFToken(s)
@@ -1262,9 +1315,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		}
 		engineID := asString(req["engine_id"])
 		c.log("请求合成 TTS 音色试听："+engineID, "ComfyUI", "info")
-		res, err := c.remote(ctx, "POST", "comfyui/tts-preview", req, "", 120*time.Second)
+		res, err := c.remote(ctx, "POST", "comfyui/tts-preview", req, ep, 120*time.Second)
 		if err != nil {
-			if !c.hasRemoteCapability("comfyui_tts_preview") && isMissingRemoteRoute404(err) {
+			if !c.runtimeHasCapability(ep, "comfyui_tts_preview") && isMissingRemoteRoute404(err) {
 				return nil, errors.New(colabOneTtsPreviewUpgradeHint)
 			}
 			return nil, err
@@ -1286,7 +1339,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			if !skipLocalCache {
 				c.rememberPendingTtsPreviewReq(asString(resMap["preview_id"]), req)
 			}
-			if err := c.RefreshRemote(ctx, ""); err != nil {
+			if err := c.RefreshRemote(ctx, ep); err != nil {
 				c.log("远端已受理 TTS 音色试听任务，但刷新状态失败（将自动重试）："+errTypeName(err), "ComfyUI", "warning")
 				return res, nil
 			}
@@ -1447,6 +1500,12 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		return res, nil
 
 	case "comfyui.tts.preview.asset":
+		ep := asTrimmedString(payload["_share_endpoint"])
+		if ep != "" {
+			if _, exists := c.vaultSessions()[ep]; !exists {
+				return nil, errors.New("目标实例已释放")
+			}
+		}
 		previewID := asString(payload["preview_id"])
 		if previewID == "" {
 			previewID = asString(payload["id"])
@@ -1454,7 +1513,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if !reHex32ID.MatchString(previewID) {
 			return nil, errors.New("试听音频编号不合法")
 		}
-		if c.remoteExplicitlyLacksCapability("comfyui_tts_preview") {
+		if c.runtimeExplicitlyLacksCapability(ep, "comfyui_tts_preview") {
 			return nil, errors.New(colabOneTtsPreviewUpgradeHint)
 		}
 		var buf bytes.Buffer
@@ -1466,9 +1525,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		for iter := 0; iter < colabOneMaxTtsPreviewChunks; iter++ {
 			reqOffset := offset
 			chunkPath := fmt.Sprintf("comfyui/tts-previews/%s?offset=%d&length=%d", previewID, reqOffset, colabOneTtsPreviewChunkBytes)
-			rawChunk, err := c.remote(ctx, "GET", chunkPath, nil, "", 60*time.Second)
+			rawChunk, err := c.remote(ctx, "GET", chunkPath, nil, ep, 60*time.Second)
 			if err != nil {
-				if iter == 0 && !c.hasRemoteCapability("comfyui_tts_preview") && isMissingRemoteRoute404(err) {
+				if iter == 0 && !c.runtimeHasCapability(ep, "comfyui_tts_preview") && isMissingRemoteRoute404(err) {
 					return nil, errors.New(colabOneTtsPreviewUpgradeHint)
 				}
 				return nil, err
@@ -1603,12 +1662,45 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if c.hasLocalAPIOutput(identity) {
 			return c.handleLocalAPIOutputCommand(ctx, action, identity, payload)
 		}
+		reqEP := asTrimmedString(payload["_share_endpoint"])
+		if reqEP != "" {
+			if _, exists := c.vaultSessions()[reqEP]; !exists {
+				reqEP = ""
+			}
+		}
 		if action == "comfyui.output.export_drive" {
-			if len(c.vaultSessions()) == 0 {
+			sessions := c.vaultSessions()
+			if len(sessions) == 0 {
 				return nil, errors.New("请先启动远端 GPU 实例")
 			}
+			targetEP := reqEP
 			c.mu.Lock()
-			rt := deepCopyMap(asMap(c.data["runtime"]))
+			var rt map[string]any
+			if targetEP != "" {
+				rt = deepCopyMap(c.runtimeForEndpointLocked(targetEP))
+			} else {
+				rt = deepCopyMap(asMap(c.data["runtime"]))
+				if asString(rt["state"]) != "ready" {
+					if foundEP, foundRT, _ := c.findLiveOutputEndpointLocked(sessions, identity, false); foundEP != "" {
+						targetEP = foundEP
+						rt = deepCopyMap(foundRT)
+					}
+				} else {
+					foundOnActive := false
+					for _, rawItem := range asAnySlice(c.data["comfy_outputs"]) {
+						if strings.EqualFold(asString(asMap(rawItem)["id"]), identity) {
+							foundOnActive = true
+							break
+						}
+					}
+					if !foundOnActive {
+						if foundEP, foundRT, _ := c.findLiveOutputEndpointLocked(sessions, identity, false); foundEP != "" {
+							targetEP = foundEP
+							rt = deepCopyMap(foundRT)
+						}
+					}
+				}
+			}
 			c.mu.Unlock()
 			if asString(rt["state"]) != "ready" {
 				return nil, errors.New("请先启动远端 GPU 实例")
@@ -1617,7 +1709,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			if !asBool(driveMap["connected"]) {
 				return nil, errors.New("当前实例尚未连接 Google 云盘，请先完成云盘授权与挂载")
 			}
-			if caps := asAnySlice(rt["capabilities"]); len(caps) > 0 && !c.hasRemoteCapability("comfyui_drive_export") {
+			if caps := asAnySlice(rt["capabilities"]); len(caps) > 0 && !runtimeSupportsCapability(rt, "comfyui_drive_export") {
 				return nil, errors.New("当前远端服务版本暂不支持作品直传 Google 云盘，请先点击顶部「立即热更新」升级远端服务后再试")
 			}
 			baseDriveFolder := strings.TrimSpace(asString(driveMap["remote_folder"]))
@@ -1629,7 +1721,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 				}
 			}
 			c.log(fmt.Sprintf("正在将 ComfyUI 作品直传导出至 Google 云盘 (%s/outputs)", baseDriveFolder), "云盘", "info")
-			res, err := c.remoteLong(ctx, "POST", "comfyui/outputs/"+identity+"/export-drive", nil, 240*time.Second)
+			res, err := c.remote(ctx, "POST", "comfyui/outputs/"+identity+"/export-drive", nil, targetEP, 240*time.Second)
 			if err != nil {
 				if isNotFoundError(err) && !strings.Contains(err.Error(), "资源不存在") {
 					return nil, errors.New("当前远端服务版本暂不支持作品直传 Google 云盘，请先点击顶部「立即热更新」升级远端服务后再试")
@@ -1638,9 +1730,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 				if strings.Contains(errMsg, "Google 云盘连接已断开") ||
 					strings.Contains(errMsg, "未检测到云盘凭据") ||
 					strings.Contains(errMsg, "尚未连接 Google 云盘") {
+					activeEP := c.activeEndpoint()
 					c.mu.Lock()
-					nextRT := deepCopyMap(asMap(c.data["runtime"]))
-					c.mu.Unlock()
+					nextRT := deepCopyMap(c.runtimeForEndpointLocked(targetEP))
 					if nextRT != nil {
 						driveMap := deepCopyMap(asMap(nextRT["drive"]))
 						if driveMap == nil {
@@ -1649,7 +1741,18 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 						driveMap["connected"] = false
 						driveMap["mode"] = "disabled"
 						nextRT["drive"] = driveMap
-						c.Update(map[string]any{"runtime": nextRT})
+						if targetEP == "" || targetEP == activeEP {
+							pendingLogs := c.updateLocked(map[string]any{"runtime": nextRT})
+							c.mu.Unlock()
+							c.flushActivityLogs(pendingLogs)
+						} else if st := c.instanceStates[targetEP]; st != nil {
+							st.Runtime = nextRT
+							c.mu.Unlock()
+						} else {
+							c.mu.Unlock()
+						}
+					} else {
+						c.mu.Unlock()
 					}
 				}
 				return nil, err
@@ -1671,17 +1774,64 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			}
 			return res, nil
 		}
-		c.mu.Lock()
-		gpuReady := asString(asMap(c.data["runtime"])["state"]) == "ready"
-		c.mu.Unlock()
+		cleanID := strings.ToLower(strings.TrimSpace(identity))
 		runtimeOnly := asBool(payload["runtime_only"])
+		resolveOutputEndpoint := func() (targetEP string, gpuReady bool, liveRec *ColabOneDriveOutputRecord, rtDrive map[string]any) {
+			sessions := c.vaultSessions()
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if reqEP != "" {
+				rt, outs := c.runtimeAndOutputsForEndpointLocked(reqEP)
+				targetEP = reqEP
+				gpuReady = asString(rt["state"]) == "ready"
+				rtDrive = deepCopyMap(asMap(rt["drive"]))
+				if gpuReady {
+					for _, rawItem := range outs {
+						m := asMap(rawItem)
+						if runtimeOnly && strings.EqualFold(strings.TrimSpace(asString(m["storage"])), "drive") {
+							continue
+						}
+						if strings.EqualFold(asString(m["id"]), cleanID) {
+							liveRec = driveOutputRecordFromMap(m)
+							break
+						}
+					}
+				}
+				return
+			}
+			activeRT := asMap(c.data["runtime"])
+			if asString(activeRT["state"]) == "ready" {
+				gpuReady = true
+				rtDrive = deepCopyMap(asMap(activeRT["drive"]))
+				for _, rawItem := range asAnySlice(c.data["comfy_outputs"]) {
+					m := asMap(rawItem)
+					if runtimeOnly && strings.EqualFold(strings.TrimSpace(asString(m["storage"])), "drive") {
+						continue
+					}
+					if strings.EqualFold(asString(m["id"]), cleanID) {
+						liveRec = driveOutputRecordFromMap(m)
+						break
+					}
+				}
+			}
+			if liveRec == nil {
+				if foundEP, foundRT, foundRec := c.findLiveOutputEndpointLocked(sessions, cleanID, runtimeOnly); foundEP != "" {
+					targetEP = foundEP
+					gpuReady = true
+					liveRec = foundRec
+					rtDrive = deepCopyMap(asMap(foundRT["drive"]))
+				}
+			}
+			return
+		}
+		targetEP, gpuReady, liveRec, rtDrive := resolveOutputEndpoint()
 		if action == "comfyui.output.delete" {
 			if runtimeOnly {
 				if !gpuReady {
 					return nil, errors.New("当前算力服务暂未就绪，暂不可访问该作品文件")
 				}
 				c.log("正在删除远端 ComfyUI 作品文件", "ComfyUI", "info")
-				res, err := c.remote(ctx, "DELETE", "comfyui/outputs/"+identity+"?runtime_only=1", nil, "", 0)
+				res, err := c.remote(ctx, "DELETE", "comfyui/outputs/"+identity+"?runtime_only=1", nil, targetEP, 0)
 				if err != nil {
 					return nil, err
 				}
@@ -1690,15 +1840,15 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 				if !c.hasExportedDriveOutput(identity) {
 					c.removeDriveOutputRecord(identity)
 				}
-				if err := c.RefreshRemote(ctx, ""); err != nil {
+				if err := c.RefreshRemote(ctx, targetEP); err != nil {
 					return nil, err
 				}
 				c.log("已删除远端 ComfyUI 作品文件", "ComfyUI", "info")
 				return res, nil
 			}
-			if gpuReady && (c.hasLiveRemoteOutput(identity) || !c.hasDriveOutputRecord(identity)) {
+			if gpuReady && (liveRec != nil || !c.hasDriveOutputRecord(identity)) {
 				c.log("正在删除远端 ComfyUI 作品文件", "ComfyUI", "info")
-				res, err := c.remote(ctx, "DELETE", "comfyui/outputs/"+identity, nil, "", 0)
+				res, err := c.remote(ctx, "DELETE", "comfyui/outputs/"+identity, nil, targetEP, 0)
 				if err != nil {
 					if isNotFoundError(err) && c.hasDriveOutputRecord(identity) {
 						offRes, offErr := c.deleteDriveOutputOffline(ctx, identity)
@@ -1713,16 +1863,6 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 					}
 					return nil, err
 				}
-				var liveRec *ColabOneDriveOutputRecord
-				c.mu.Lock()
-				for _, rawItem := range asAnySlice(c.data["comfy_outputs"]) {
-					m := asMap(rawItem)
-					if strings.EqualFold(asString(m["id"]), identity) {
-						liveRec = driveOutputRecordFromMap(m)
-						break
-					}
-				}
-				c.mu.Unlock()
 				c.evictLocalOutputCache(identity)
 				c.pruneOutputFromSnapshot(identity)
 				keepExportedRecord := false
@@ -1731,10 +1871,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 					exportFileID := sanitizeDriveFileID(rec.DriveFileID)
 					wsFileID := sanitizeDriveFileID(rec.DriveWorkspaceFileID)
 					wsMetaID := sanitizeDriveFileID(rec.DriveWorkspaceMetaID)
-					c.mu.Lock()
-					driveMap := asMap(asMap(c.data["runtime"])["drive"])
-					remoteDriveDisconnected := driveMap != nil && !asBool(driveMap["connected"])
-					c.mu.Unlock()
+					remoteDriveDisconnected := rtDrive != nil && !asBool(rtDrive["connected"])
 					needsSyncForExport := exportFileID == "" && rec.DriveExported && rec.DriveMode != "colab_drivefs"
 					needsSyncForWorkspace := remoteDriveDisconnected && rec.DriveSynced && rec.DriveMode != "colab_drivefs" && (wsFileID == "" || wsMetaID == "")
 					if needsSyncForExport || needsSyncForWorkspace {
@@ -1834,7 +1971,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 				} else {
 					c.deleteDriveOutputRecordPersistently(identity, liveRec)
 				}
-				if err := c.RefreshRemote(ctx, ""); err != nil {
+				if err := c.RefreshRemote(ctx, targetEP); err != nil {
 					return nil, err
 				}
 				if manualCloudCleanupReason != "" {
@@ -1877,30 +2014,16 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if offset < 0 || offset > colabOneMaxOutputAssetOffset {
 			return nil, errors.New("读取范围不合法")
 		}
-		cleanID := strings.ToLower(strings.TrimSpace(identity))
-		var liveRec *ColabOneDriveOutputRecord
 		var driveRec *ColabOneDriveOutputRecord
-		c.mu.Lock()
-		if gpuReady {
-			for _, rawItem := range asAnySlice(c.data["comfy_outputs"]) {
-				m := asMap(rawItem)
-				if runtimeOnly && strings.EqualFold(strings.TrimSpace(asString(m["storage"])), "drive") {
-					continue
-				}
-				if strings.EqualFold(asString(m["id"]), cleanID) {
-					liveRec = driveOutputRecordFromMap(m)
-					break
-				}
-			}
-		}
 		if !runtimeOnly {
+			c.mu.Lock()
 			if acctKey := c.currentDriveAccountKeyLocked(); acctKey != "" && c.driveOutputs != nil {
 				if bucket := c.driveOutputs[acctKey]; bucket != nil {
 					driveRec = bucket[cleanID].clone()
 				}
 			}
+			c.mu.Unlock()
 		}
-		c.mu.Unlock()
 		if runtimeOnly {
 			if !gpuReady {
 				return nil, errors.New("当前算力服务暂未就绪，暂不可访问该作品文件")
@@ -1910,7 +2033,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 					return cached, nil
 				}
 			}
-			return c.remote(ctx, "GET", fmt.Sprintf("comfyui/outputs/%s/asset?offset=%d", identity, offset), nil, "", 0)
+			return c.remote(ctx, "GET", fmt.Sprintf("comfyui/outputs/%s/asset?offset=%d", identity, offset), nil, targetEP, 0)
 		}
 		if gpuReady && (liveRec != nil || driveRec == nil) {
 			if liveRec != nil {
@@ -1918,7 +2041,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 					return cached, nil
 				}
 			}
-			res, err := c.remote(ctx, "GET", fmt.Sprintf("comfyui/outputs/%s/asset?offset=%d", identity, offset), nil, "", 0)
+			res, err := c.remote(ctx, "GET", fmt.Sprintf("comfyui/outputs/%s/asset?offset=%d", identity, offset), nil, targetEP, 0)
 			if err != nil && isNotFoundError(err) && c.hasDriveOutputRecord(identity) {
 				return c.readDriveOutputAssetChunk(ctx, identity, offset)
 			}
@@ -2137,6 +2260,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 
 	case "share.guest_config.summary":
 		return c.handleShareGuestConfigSummary(payload)
+
+	case "share.runtime.snapshot":
+		return c.handleShareRuntimeSnapshot(payload)
 
 	case "workflow.presets.list":
 		return c.handleWorkflowPresetsList(payload)
@@ -2639,6 +2765,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 	case "runtime.release":
 		targetEP := asString(payload["endpoint"])
 		force := asBool(payload["force"])
+		skipForcePrompt := asBool(payload["_share_skip_force_prompt"])
 		title := "释放远端 GPU"
 		if targetEP != "" {
 			title = "释放远端实例 " + targetEP
@@ -2649,11 +2776,12 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		}
 		meta := map[string]any{
 			"kind":            "runtime_release",
+			"endpoint":        targetEP,
 			"stage":           stage,
 			"timeout_seconds": c.gracefulReleaseTimeoutSeconds(),
 		}
 		return c.asyncOperation(title, func() error {
-			return c.Release(c.rootCtx, force, targetEP)
+			return c.releaseEndpointWithOptions(c.rootCtx, force, false, skipForcePrompt, targetEP)
 		}, meta, nil)
 
 	case "model.import":

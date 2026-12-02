@@ -584,7 +584,7 @@ export function resolveColabOneMonitorFallback(
   const options: MonitorOption[] = ordered.map((item) => ({
     id: item.id,
     managed: Boolean(item.managed),
-    active: Boolean(item.managed && (item.active || item.id === activeId)),
+    active: Boolean(item.managed && !item.share_id && (item.active || item.id === activeId)),
     accelerator: item.accelerator || (item.variant === "CPU" ? "CPU" : "GPU"),
     variant: item.variant || "GPU",
     shape: item.shape || "",
@@ -593,6 +593,8 @@ export function resolveColabOneMonitorFallback(
     loaded_model: item.loaded_model || "",
     source: item.managed ? "local" : "remote_readonly",
     state: item.managed ? item.state || "ready" : "connecting",
+    ...(item.share_id ? { share_id: item.share_id } : {}),
+    ...(item.share_label ? { share_label: item.share_label } : {}),
   }));
 
   if (managed.length > 0 || snapshot.runtime?.state !== "stopped") {

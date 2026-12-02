@@ -341,6 +341,7 @@ func (c *ColabOneController) ResolveOutputMediaMetaWithOptions(
 	}
 
 	targetEP := strings.TrimSpace(opts.Endpoint)
+	sessions := c.vaultSessions()
 	c.mu.Lock()
 	var (
 		gpuReady    bool
@@ -370,6 +371,13 @@ func (c *ColabOneController) ResolveOutputMediaMetaWithOptions(
 				liveRec = driveOutputRecordFromMap(m)
 				break
 			}
+		}
+	}
+	if targetEP == "" && liveRec == nil {
+		if foundEP, _, foundRec := c.findLiveOutputEndpointLocked(sessions, cleanID, opts.RuntimeOnly); foundEP != "" {
+			targetEP = foundEP
+			gpuReady = true
+			liveRec = foundRec
 		}
 	}
 	var driveRec *ColabOneDriveOutputRecord

@@ -76,6 +76,17 @@ func (w *ColabOneWebConsole) ownsShareGPULocked(shareID, endpoint string) bool {
 	return endpoint != "" && w.gpuOwnerRuntimeID == endpoint && w.gpuOwnerShareID == shareID
 }
 
+func (w *ColabOneWebConsole) isAnyShareOwnedGPULocked(endpoint string) bool {
+	ep := strings.TrimSpace(endpoint)
+	if ep == "" {
+		return false
+	}
+	if owner, ok := w.shareGPUOwners[ep]; ok && strings.TrimSpace(owner.ShareID) != "" {
+		return true
+	}
+	return w.gpuOwnerRuntimeID == ep && strings.TrimSpace(w.gpuOwnerShareID) != ""
+}
+
 func (w *ColabOneWebConsole) shareHasGPULocked(shareID string) bool {
 	for _, owner := range w.shareGPUOwners {
 		if owner.ShareID == shareID {

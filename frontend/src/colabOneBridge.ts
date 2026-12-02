@@ -406,6 +406,7 @@ export interface ColabOneWorkflowShareCreateRequest {
   workflow_ids: string[];
   ttl_mode: string;
   allow_gpu_use?: boolean;
+  gpu_mode?: string;
   allow_gpu_start?: boolean;
   cu_limit?: number;
   allowed_gpus?: string[];
@@ -515,6 +516,7 @@ export interface ColabOneWorkflowShareSummary {
   can_copy_link: boolean;
   paused: boolean;
   allow_gpu_use: boolean;
+  gpu_mode: string;
   allow_gpu_start: boolean;
   cu_limit: number;
   cu_used: number;
@@ -542,6 +544,7 @@ export interface ColabOneWorkflowShareUpdateRequest {
   workflow_ids?: string[];
   paused?: boolean;
   allow_gpu_use?: boolean;
+  gpu_mode?: string;
   allow_gpu_start?: boolean;
   cu_limit?: number;
   allowed_gpus?: string[];

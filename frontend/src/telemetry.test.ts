@@ -636,6 +636,38 @@ describe("multi-instance monitor fallback & labels", () => {
       "gpu-t4-local",
       "gpu-g4-remote",
     ]);
+
+    const withShare = {
+      ...mixed,
+      active_endpoint: "gpu-host-1",
+      runtime: { ...mixed.runtime, id: "gpu-host-1", state: "ready" },
+      account: {
+        ...mixed.account,
+        instances: [
+          {
+            id: "gpu-host-1",
+            managed: true,
+            active: true,
+            accelerator: "A100",
+            variant: "GPU",
+          },
+          {
+            id: "gpu-share-1",
+            managed: true,
+            active: true,
+            accelerator: "L4",
+            variant: "GPU",
+            share_id: "sharea123456",
+            share_label: "VIP Demo",
+          },
+        ],
+      },
+    } as typeof mixed;
+    const shareMon = resolveColabOneMonitorFallback(withShare);
+    const shareOpt = shareMon.options.find((o) => o.id === "gpu-share-1");
+    expect(shareOpt?.share_id).toBe("sharea123456");
+    expect(shareOpt?.share_label).toBe("VIP Demo");
+    expect(shareOpt?.active).toBe(false);
   });
 
   it("formats monitor source labels and compact endpoint identifiers", () => {

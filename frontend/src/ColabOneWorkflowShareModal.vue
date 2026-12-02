@@ -105,12 +105,14 @@ import {
 import type { ColabOneWebConsoleState } from "./colabOneWebConsole";
 import {
   COLABONE_WORKFLOW_SHARE_GPU_TIERS,
+  normalizeColabOneWorkflowShareGPUMode,
   type ColabOneWorkflowShareActionKind,
   type ColabOneWorkflowShareActiveTask,
   type ColabOneWorkflowShareAuditEntry,
   type ColabOneWorkflowShareBlockedIP,
   type ColabOneWorkflowShareCreateRequest,
   type ColabOneWorkflowShareDetail,
+  type ColabOneWorkflowShareGPUMode,
   type ColabOneWorkflowShareListState,
   type ColabOneWorkflowSharePresenceState,
   type ColabOneWorkflowShareSessionView,
@@ -242,7 +244,7 @@ const labelDraft = ref("");
 const titleDraft = ref("");
 const ttlMode = ref<ColabOneWorkflowShareTTLMode>("24h");
 const createAllowGpuUse = ref(true);
-const createAllowGpuStart = ref(true);
+const createGpuMode = ref<ColabOneWorkflowShareGPUMode>("shared");
 const createCuLimit = ref<number>(100);
 const createAllowedGpus = ref<string[]>([]);
 const createAllowExternalApi = ref(true);
@@ -274,7 +276,7 @@ const editLabel = ref("");
 const editTitle = ref("");
 const editWorkflowIds = ref<string[]>([]);
 const editAllowGpuUse = ref(true);
-const editAllowGpuStart = ref(true);
+const editGpuMode = ref<ColabOneWorkflowShareGPUMode>("shared");
 const editCuLimit = ref<number>(100);
 const editAllowedGpus = ref<string[]>([]);
 const editAllowExternalApi = ref(true);
@@ -284,8 +286,9 @@ const editAllowDeleteOutput = ref(true);
 const editAllowDriveExport = ref(true);
 const detailFormError = ref("");
 
-// Mid-flight disable GPU confirmation modal
+// Mid-flight disable GPU or switch-to-shared confirmation modal
 const disableGpuConfirmOpen = ref(false);
+const disableGpuConfirmMode = ref<"disable" | "switch_shared">("disable");
 const disableGpuStopActive = ref(true);
 const disableGpuConfirmBusy = ref(false);
 
@@ -526,15 +529,16 @@ const isDetailDirty = computed<boolean>(() => {
   const share = detail.value?.share;
   if (!share) return false;
   const normalizedLimit = Math.max(0, Number(editCuLimit.value) || 0);
-  const effectiveGpuStart = editAllowGpuUse.value
-    ? editAllowGpuStart.value
-    : false;
+  const currentGpuMode = normalizeColabOneWorkflowShareGPUMode(
+    share.gpu_mode,
+    share.allow_gpu_start,
+  );
   return (
     editLabel.value.trim() !== (share.label || "").trim() ||
     editTitle.value.trim() !== (share.title || "").trim() ||
     !arraysEqualSorted(editWorkflowIds.value, share.workflow_ids || []) ||
     editAllowGpuUse.value !== share.allow_gpu_use ||
-    effectiveGpuStart !== share.allow_gpu_start ||
+    (editAllowGpuUse.value && editGpuMode.value !== currentGpuMode) ||
     Math.abs(normalizedLimit - (share.cu_limit || 0)) > 1e-6 ||
     !arraysEqualSorted(editAllowedGpus.value, share.allowed_gpus || []) ||
     editAllowExternalApi.value !== share.allow_external_api ||
@@ -995,7 +999,7 @@ function resetCreateForm() {
   titleDraft.value = "";
   ttlMode.value = "24h";
   createAllowGpuUse.value = true;
-  createAllowGpuStart.value = true;
+  createGpuMode.value = "shared";
   createCuLimit.value = 100;
   createAllowedGpus.value = [];
   createAllowExternalApi.value = true;
@@ -1023,8 +1027,9 @@ function syncDetailDraftFromShare(share: ColabOneWorkflowShareSummary) {
   editTitle.value = share.title || "";
   editWorkflowIds.value = [...(share.workflow_ids || [])];
   editAllowGpuUse.value = Boolean(share.allow_gpu_use);
-  editAllowGpuStart.value = Boolean(
-    share.allow_gpu_use && share.allow_gpu_start,
+  editGpuMode.value = normalizeColabOneWorkflowShareGPUMode(
+    share.gpu_mode,
+    share.allow_gpu_start,
   );
   editCuLimit.value = Math.max(0, Number(share.cu_limit) || 0);
   editAllowedGpus.value = [...(share.allowed_gpus || [])];
@@ -1739,7 +1744,6 @@ async function runDetailAction(
 function handleDetailAllowGpuUseChange(checked: boolean) {
   if (!detail.value) {
     editAllowGpuUse.value = checked;
-    if (!checked) editAllowGpuStart.value = false;
     return;
   }
   const share = detail.value.share;
@@ -1749,14 +1753,36 @@ function handleDetailAllowGpuUseChange(checked: boolean) {
     (share.owns_active_gpu || detailHasActiveGpuTasks.value)
   ) {
     // Ask host immediately whether to also stop running GPU tasks & release GPU.
+    disableGpuConfirmMode.value = "disable";
     disableGpuStopActive.value = true;
     disableGpuConfirmOpen.value = true;
     return;
   }
   editAllowGpuUse.value = checked;
-  if (!checked) {
-    editAllowGpuStart.value = false;
+}
+
+function handleDetailGpuModeChange(mode: ColabOneWorkflowShareGPUMode) {
+  if (!detailCanMutatePolicy.value || !editAllowGpuUse.value || isMutating.value) {
+    return;
   }
+  if (mode === editGpuMode.value) return;
+  const share = detail.value?.share;
+  const currentMode = share
+    ? normalizeColabOneWorkflowShareGPUMode(share.gpu_mode, share.allow_gpu_start)
+    : "shared";
+  if (
+    mode === "shared" &&
+    share &&
+    share.allow_gpu_use &&
+    currentMode === "dedicated" &&
+    (share.owns_active_gpu || detailHasActiveGpuTasks.value)
+  ) {
+    disableGpuConfirmMode.value = "switch_shared";
+    disableGpuStopActive.value = true;
+    disableGpuConfirmOpen.value = true;
+    return;
+  }
+  editGpuMode.value = mode;
 }
 
 async function confirmDisableGpuPermission() {
@@ -1765,24 +1791,42 @@ async function confirmDisableGpuPermission() {
   const request = beginDetailMutation();
   if (!request) return;
   const stopActive = disableGpuStopActive.value;
+  const confirmMode = disableGpuConfirmMode.value;
   disableGpuConfirmBusy.value = true;
   try {
-    const res = await colabOneUpdateWorkflowShare(shareId, {
-      allow_gpu_use: false,
-      allow_gpu_start: false,
-      stop_active_gpu: stopActive,
-    });
+    const req: ColabOneWorkflowShareUpdateRequest =
+      confirmMode === "switch_shared"
+        ? {
+            allow_gpu_use: true,
+            gpu_mode: "shared",
+            allow_gpu_start: false,
+            stop_active_gpu: stopActive,
+          }
+        : {
+            allow_gpu_use: false,
+            allow_gpu_start: false,
+            stop_active_gpu: stopActive,
+          };
+    const res = await colabOneUpdateWorkflowShare(shareId, req);
     if (!isUnmounted) emit("refreshShares");
     if (!applyDetailResult(request, res, "preserve")) return;
     editAllowGpuUse.value = res.share.allow_gpu_use;
-    editAllowGpuStart.value = res.share.allow_gpu_start;
+    editGpuMode.value = normalizeColabOneWorkflowShareGPUMode(
+      res.share.gpu_mode,
+      res.share.allow_gpu_start,
+    );
     disableGpuConfirmOpen.value = false;
     emit("notify", {
-      text: stopActive
-        ? t("workflowShare.toastGpuDisabledAndStopped")
-        : t("workflowShare.toastGpuDisabled"),
+      text:
+        confirmMode === "switch_shared"
+          ? stopActive
+            ? t("workflowShare.toastGpuSwitchedSharedAndStopped")
+            : t("workflowShare.toastGpuSwitchedShared")
+          : stopActive
+            ? t("workflowShare.toastGpuDisabledAndStopped")
+            : t("workflowShare.toastGpuDisabled"),
       kind: "info",
-      dedupeKey: `workflow-share-gpu-disable-${shareId}`,
+      dedupeKey: `workflow-share-gpu-policy-${confirmMode}-${shareId}`,
     });
   } catch (err) {
     if (!isCurrentDetailRequest(request)) return;
@@ -1817,7 +1861,9 @@ async function handleSaveDetailPolicy() {
       title: editTitle.value.trim(),
       workflow_ids: [...editWorkflowIds.value],
       allow_gpu_use: editAllowGpuUse.value,
-      allow_gpu_start: editAllowGpuUse.value ? editAllowGpuStart.value : false,
+      gpu_mode: editGpuMode.value,
+      allow_gpu_start:
+        editAllowGpuUse.value && editGpuMode.value === "dedicated",
       cu_limit: Math.max(0, Number(editCuLimit.value) || 0),
       allowed_gpus: [...editAllowedGpus.value],
       allow_external_api: editAllowExternalApi.value,
@@ -2091,9 +2137,6 @@ function onWorkFilterChange(value: string | number) {
 
 function handleCreateAllowGpuUseChange(checked: boolean) {
   createAllowGpuUse.value = checked;
-  if (!checked) {
-    createAllowGpuStart.value = false;
-  }
 }
 
 function handleCreate() {
@@ -2116,9 +2159,9 @@ function handleCreate() {
     workflow_ids: workflowIds,
     ttl_mode: ttlMode.value,
     allow_gpu_use: createAllowGpuUse.value,
-    allow_gpu_start: createAllowGpuUse.value
-      ? createAllowGpuStart.value
-      : false,
+    gpu_mode: createGpuMode.value,
+    allow_gpu_start:
+      createAllowGpuUse.value && createGpuMode.value === "dedicated",
     cu_limit: Math.max(0, Number(createCuLimit.value) || 0),
     allowed_gpus: [...createAllowedGpus.value],
     allow_external_api: createAllowExternalApi.value,
@@ -2199,10 +2242,15 @@ function gpuPermissionBadgeText(share: ColabOneWorkflowShareSummary): string {
   if (!share.allow_gpu_use) {
     return t("workflowShare.badgeGpuDisabled");
   }
-  if (share.allow_gpu_start) {
-    return t("workflowShare.badgeGpuStartAllowed");
+  if (
+    normalizeColabOneWorkflowShareGPUMode(
+      share.gpu_mode,
+      share.allow_gpu_start,
+    ) === "dedicated"
+  ) {
+    return t("workflowShare.badgeGpuDedicated");
   }
-  return t("workflowShare.badgeGpuReuseOnly");
+  return t("workflowShare.badgeGpuShared");
 }
 
 function canDeleteShare(share: ColabOneWorkflowShareSummary): boolean {
@@ -3782,30 +3830,59 @@ watch(
                 </div>
 
                 <div
-                  class="co-ws-toggle-row"
-                  :class="{ 'is-dimmed': !editAllowGpuUse }"
+                  v-if="editAllowGpuUse"
+                  class="co-ws-policy-block co-ws-gpu-mode-block"
+                  data-testid="workflow-share-edit-gpu-mode"
                 >
-                  <div class="co-ws-toggle-copy">
-                    <span class="co-ws-toggle-title">
-                      {{ t("workflowShare.policyAllowGpuStart") }}
-                    </span>
-                    <span class="co-ws-toggle-hint">
-                      {{ t("workflowShare.policyAllowGpuStartHint") }}
+                  <div class="co-ws-policy-row-head">
+                    <span class="co-ws-field-label">
+                      {{ t("workflowShare.policyGpuModeLabel") }}
                     </span>
                   </div>
-                  <ASwitch
-                    :checked="editAllowGpuUse && editAllowGpuStart"
-                    :disabled="
-                      !detailCanMutatePolicy || !editAllowGpuUse || isMutating
-                    "
-                    size="small"
-                    data-testid="workflow-share-edit-allow-gpu-start"
-                    @update:checked="
-                      (val) => {
-                        editAllowGpuStart = Boolean(val);
-                      }
-                    "
-                  />
+                  <div class="co-ws-gpu-mode-grid" role="radiogroup">
+                    <button
+                      type="button"
+                      role="radio"
+                      :aria-checked="editGpuMode === 'shared'"
+                      class="co-ws-gpu-mode-card"
+                      :class="{ 'is-active': editGpuMode === 'shared' }"
+                      :disabled="!detailCanMutatePolicy || isMutating"
+                      data-testid="workflow-share-edit-gpu-mode-shared"
+                      @click="handleDetailGpuModeChange('shared')"
+                    >
+                      <div class="co-ws-gpu-mode-head">
+                        <span class="co-ws-gpu-mode-title">
+                          {{ t("workflowShare.gpuModeSharedTitle") }}
+                        </span>
+                        <span class="co-ws-gpu-mode-badge">
+                          {{ t("workflowShare.gpuModeRecommendedBadge") }}
+                        </span>
+                      </div>
+                      <span class="co-ws-gpu-mode-desc">
+                        {{ t("workflowShare.gpuModeSharedDesc") }}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="radio"
+                      :aria-checked="editGpuMode === 'dedicated'"
+                      class="co-ws-gpu-mode-card"
+                      :class="{ 'is-active': editGpuMode === 'dedicated' }"
+                      :disabled="!detailCanMutatePolicy || isMutating"
+                      data-testid="workflow-share-edit-gpu-mode-dedicated"
+                      @click="handleDetailGpuModeChange('dedicated')"
+                    >
+                      <div class="co-ws-gpu-mode-head">
+                        <span class="co-ws-gpu-mode-title">
+                          {{ t("workflowShare.gpuModeDedicatedTitle") }}
+                        </span>
+                      </div>
+                      <span class="co-ws-gpu-mode-desc">
+                        {{ t("workflowShare.gpuModeDedicatedDesc") }}
+                      </span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -3861,10 +3938,10 @@ watch(
                 </p>
               </div>
 
-              <!-- Allowed GPU Tiers -->
+              <!-- Allowed GPU Tiers (Dedicated mode only) -->
               <div
+                v-if="editAllowGpuUse && editGpuMode === 'dedicated'"
                 class="co-ws-policy-block"
-                :class="{ 'is-dimmed': !editAllowGpuUse }"
               >
                 <div class="co-ws-policy-row-head">
                   <span class="co-ws-field-label">
@@ -4298,30 +4375,49 @@ watch(
 
                 <div class="co-ws-kv-row">
                   <span class="co-ws-kv-label">
-                    {{ t("workflowShare.guestGpuPrefLabel") }}
+                    {{ t("workflowShare.policyGpuModeLabel") }}
                   </span>
                   <span class="co-ws-kv-val">
-                    {{
-                      detail.share.preferred_gpu ||
-                      t("workflowShare.guestGpuPrefAuto")
-                    }}
+                    {{ gpuPermissionBadgeText(detail.share) }}
                   </span>
                 </div>
 
-                <div class="co-ws-kv-row">
-                  <span class="co-ws-kv-label">
-                    {{ t("workflowShare.guestIdlePolicyLabel") }}
-                  </span>
-                  <span class="co-ws-kv-val">
-                    {{
-                      detail.share.release_mode === "never"
-                        ? t("workflowShare.guestIdleNever")
-                        : t("workflowShare.guestIdleMinutes", {
-                            minutes: detail.share.idle_minutes || 30,
-                          })
-                    }}
-                  </span>
-                </div>
+                <template
+                  v-if="
+                    detail.share.allow_gpu_use &&
+                    normalizeColabOneWorkflowShareGPUMode(
+                      detail.share.gpu_mode,
+                      detail.share.allow_gpu_start,
+                    ) === 'dedicated'
+                  "
+                >
+                  <div class="co-ws-kv-row">
+                    <span class="co-ws-kv-label">
+                      {{ t("workflowShare.guestGpuPrefLabel") }}
+                    </span>
+                    <span class="co-ws-kv-val">
+                      {{
+                        detail.share.preferred_gpu ||
+                        t("workflowShare.guestGpuPrefAuto")
+                      }}
+                    </span>
+                  </div>
+
+                  <div class="co-ws-kv-row">
+                    <span class="co-ws-kv-label">
+                      {{ t("workflowShare.guestIdlePolicyLabel") }}
+                    </span>
+                    <span class="co-ws-kv-val">
+                      {{
+                        detail.share.release_mode === "never"
+                          ? t("workflowShare.guestIdleNever")
+                          : t("workflowShare.guestIdleMinutes", {
+                              minutes: detail.share.idle_minutes || 30,
+                            })
+                      }}
+                    </span>
+                  </div>
+                </template>
               </div>
 
               <div class="co-ws-isolation-note">
@@ -5319,22 +5415,58 @@ watch(
 
                 <div
                   v-if="createAllowGpuUse"
-                  class="co-ws-toggle-row is-nested"
+                  class="co-ws-policy-block co-ws-gpu-mode-block"
+                  data-testid="workflow-share-create-gpu-mode"
                 >
-                  <div class="co-ws-toggle-copy">
-                    <span class="co-ws-toggle-title">
-                      {{ t("workflowShare.policyAllowGpuStart") }}
-                    </span>
-                    <span class="co-ws-toggle-hint">
-                      {{ t("workflowShare.policyAllowGpuStartHint") }}
+                  <div class="co-ws-policy-row-head">
+                    <span class="co-ws-field-label">
+                      {{ t("workflowShare.policyGpuModeLabel") }}
                     </span>
                   </div>
-                  <ASwitch
-                    v-model:checked="createAllowGpuStart"
-                    :disabled="creating"
-                    size="small"
-                    data-testid="workflow-share-create-allow-gpu-start"
-                  />
+                  <div class="co-ws-gpu-mode-grid" role="radiogroup">
+                    <button
+                      type="button"
+                      role="radio"
+                      :aria-checked="createGpuMode === 'shared'"
+                      class="co-ws-gpu-mode-card"
+                      :class="{ 'is-active': createGpuMode === 'shared' }"
+                      :disabled="creating"
+                      data-testid="workflow-share-create-gpu-mode-shared"
+                      @click="createGpuMode = 'shared'"
+                    >
+                      <div class="co-ws-gpu-mode-head">
+                        <span class="co-ws-gpu-mode-title">
+                          {{ t("workflowShare.gpuModeSharedTitle") }}
+                        </span>
+                        <span class="co-ws-gpu-mode-badge">
+                          {{ t("workflowShare.gpuModeRecommendedBadge") }}
+                        </span>
+                      </div>
+                      <span class="co-ws-gpu-mode-desc">
+                        {{ t("workflowShare.gpuModeSharedDesc") }}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="radio"
+                      :aria-checked="createGpuMode === 'dedicated'"
+                      class="co-ws-gpu-mode-card"
+                      :class="{ 'is-active': createGpuMode === 'dedicated' }"
+                      :disabled="creating"
+                      data-testid="workflow-share-create-gpu-mode-dedicated"
+                      @click="createGpuMode = 'dedicated'"
+                    >
+                      <div class="co-ws-gpu-mode-head">
+                        <span class="co-ws-gpu-mode-title">
+                          {{ t("workflowShare.gpuModeDedicatedTitle") }}
+                        </span>
+                      </div>
+                      <span class="co-ws-gpu-mode-desc">
+                        {{ t("workflowShare.gpuModeDedicatedDesc") }}
+                      </span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -5385,7 +5517,10 @@ watch(
                   </div>
                 </div>
 
-                <div v-if="createAllowGpuStart" class="co-ws-policy-block">
+                <div
+                  v-if="createGpuMode === 'dedicated'"
+                  class="co-ws-policy-block"
+                >
                   <div class="co-ws-policy-row-head">
                     <span class="co-ws-field-label">
                       {{ t("workflowShare.policyAllowedGpus") }}
@@ -6068,10 +6203,14 @@ watch(
       </ATabs>
     </div>
 
-    <!-- Nested Confirm Modal: Mid-flight Disable GPU Permission -->
+    <!-- Nested Confirm Modal: Mid-flight Disable GPU Permission / Switch to Shared Mode -->
     <AModal
       :open="disableGpuConfirmOpen"
-      :title="t('workflowShare.disableGpuConfirmTitle')"
+      :title="
+        disableGpuConfirmMode === 'switch_shared'
+          ? t('workflowShare.switchSharedGpuConfirmTitle')
+          : t('workflowShare.disableGpuConfirmTitle')
+      "
       :width="460"
       :centered="true"
       :z-index="1070"
@@ -6082,7 +6221,11 @@ watch(
     >
       <div class="co-ws-confirm-body">
         <p class="co-ws-confirm-desc">
-          {{ t("workflowShare.disableGpuConfirmDesc") }}
+          {{
+            disableGpuConfirmMode === "switch_shared"
+              ? t("workflowShare.switchSharedGpuConfirmDesc")
+              : t("workflowShare.disableGpuConfirmDesc")
+          }}
         </p>
         <label class="co-ws-confirm-check-row">
           <ACheckbox
@@ -6106,7 +6249,11 @@ watch(
             data-testid="workflow-share-disable-gpu-confirm-btn"
             @click="confirmDisableGpuPermission"
           >
-            {{ t("workflowShare.disableGpuConfirmOkBtn") }}
+            {{
+              disableGpuConfirmMode === "switch_shared"
+                ? t("workflowShare.switchSharedGpuConfirmOkBtn")
+                : t("workflowShare.disableGpuConfirmOkBtn")
+            }}
           </AButton>
         </div>
       </div>
@@ -6669,6 +6816,91 @@ watch(
 }
 
 .co-ws-toggle-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--co-muted);
+}
+
+.co-ws-gpu-mode-block {
+  padding-top: 2px;
+}
+
+.co-ws-gpu-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 560px) {
+  .co-ws-gpu-mode-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.co-ws-gpu-mode-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.16s ease,
+    background-color 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.co-ws-gpu-mode-card:hover:not(:disabled) {
+  border-color: var(--co-accent);
+}
+
+.co-ws-gpu-mode-card.is-active {
+  border-color: var(--co-accent);
+  background: var(--co-selected);
+  box-shadow: 0 0 0 1px var(--co-accent);
+}
+
+.co-ws-gpu-mode-card:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.co-ws-gpu-mode-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.co-ws-gpu-mode-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--co-text);
+  line-height: 1.3;
+}
+
+.co-ws-gpu-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  font-size: 10.5px;
+  font-weight: 560;
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+  line-height: 1.4;
+}
+
+:root[data-theme="dark"] .co-ws-gpu-mode-badge {
+  background: rgba(52, 211, 153, 0.18);
+  color: #34d399;
+}
+
+.co-ws-gpu-mode-desc {
   font-size: 11.5px;
   line-height: 1.45;
   color: var(--co-muted);

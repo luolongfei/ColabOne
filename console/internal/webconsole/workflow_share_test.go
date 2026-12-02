@@ -723,6 +723,9 @@ func TestWorkflowShareCommandWhitelistOwnershipAndSanitization(t *testing.T) {
 				b, _ := json.Marshal(snap)
 				return string(b), nil
 
+			case "runtime.start":
+				return `{"ok":true,"started":true}`, nil
+
 			case "comfyui.start":
 				return `{"id":"` + guestTaskID + `","kind":"comfyui_start","state":"running"}`, nil
 
@@ -786,34 +789,30 @@ func TestWorkflowShareCommandWhitelistOwnershipAndSanitization(t *testing.T) {
 		t.Fatalf("expected 403 when X-ColabOne-Client=web instead of web-share, got %d", rec.Code)
 	}
 
-	// Non-whitelisted host commands (and runtime.release/comfyui.auto_release on a host-started GPU) MUST be blocked with 403.
+	// Non-whitelisted host commands (and runtime.start/runtime.release/comfyui.auto_release in default shared mode) MUST be blocked with 403.
 	for _, blocked := range []string{
-		"runtime.release", "settings.save", "settings.hf_token",
+		"runtime.start", "runtime.release", "settings.save", "settings.hf_token",
 		"notifications.save", "notifications.test", "notifications.secret",
 		"comfyui.workflow.delete", "comfyui.auto_release", "api.key", "drive.connect",
-		"runtime.share_policy", "runtime.share_force_release", "share.cleanup", "share.guest_config.summary",
+		"runtime.share_policy", "runtime.share_force_release", "share.cleanup", "share.guest_config.summary", "share.runtime.snapshot",
 	} {
 		if rec := doShareCommand(t, wc.Handler(), host, dhCookie, blocked, map[string]any{}, nil); rec.Code != http.StatusForbidden {
 			t.Fatalf("command %q expected 403 in share mode, got %d", blocked, rec.Code)
 		}
 	}
-	// runtime.start is allowed by default (reusing existing running GPU), and blocked with 403 when allow_gpu_start=false.
-	if rec := doShareCommand(t, wc.Handler(), host, dhCookie, "runtime.start", map[string]any{}, nil); rec.Code != http.StatusOK {
-		t.Fatalf("runtime.start with default allow_gpu_start=true expected 200 (reuse), got %d: %s", rec.Code, rec.Body.String())
-	}
-	noStart := false
-	noStartShare, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
-		Label:         "只读算力",
-		WorkflowIDs:   []string{"digital-human-longcat"},
-		TTLMode:       WorkflowShareTTL24h,
-		AllowGPUStart: &noStart,
+	// Dedicated GPU share can invoke runtime.start even when host has a GPU running.
+	dedicatedShare, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
+		Label:       "独立算力",
+		WorkflowIDs: []string{"digital-human-longcat"},
+		TTLMode:     WorkflowShareTTL24h,
+		GPUMode:     WorkflowShareGPUModeDedicated,
 	})
 	if err != nil {
-		t.Fatalf("create no-start share: %v", err)
+		t.Fatalf("create dedicated share: %v", err)
 	}
-	noStartCookie := activateShareCookie(t, wc.Handler(), host, extractShareKeyFromURL(t, noStartShare.URL))
-	if rec := doShareCommand(t, wc.Handler(), host, noStartCookie, "runtime.start", map[string]any{}, nil); rec.Code != http.StatusForbidden {
-		t.Fatalf("runtime.start with allow_gpu_start=false expected 403, got %d", rec.Code)
+	dedicatedCookie := activateShareCookie(t, wc.Handler(), host, extractShareKeyFromURL(t, dedicatedShare.URL))
+	if rec := doShareCommand(t, wc.Handler(), host, dedicatedCookie, "runtime.start", map[string]any{}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("runtime.start in dedicated mode expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	// comfyui.start fails with 400 when host runtime is not ready.
@@ -2138,6 +2137,9 @@ func TestWorkflowShareTaskTrackingFallbackLiveStudioAndAutoRelease(t *testing.T)
 				}
 				b, _ := json.Marshal(snap)
 				return string(b), nil
+			case "runtime.start":
+				return `{"ok":true,"started":true}`, nil
+
 			case "comfyui.start":
 				return `{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"comfyui_start","state":"running"}`, nil
 			case "comfyui.tts.preview":
@@ -2760,6 +2762,9 @@ func TestWorkflowShareOverridesAllowlistLoadedLLMBusyUploadConcurrencyAndSingleU
 				return `{"id":"11111111111111111111111111111111","filename":"ok.png"}`, nil
 			case "comfyui.run":
 				return `{"id":"22222222222222222222222222222222","kind":"comfyui_run","state":"running"}`, nil
+			case "runtime.start":
+				return `{"ok":true,"started":true}`, nil
+
 			case "comfyui.start":
 				return `{"id":"33333333333333333333333333333333","kind":"comfyui_start","state":"running"}`, nil
 			case "comfyui.tts.preview":

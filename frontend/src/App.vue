@@ -101,6 +101,7 @@ import {
   PhPlus,
   PhQueue,
   PhQuestion,
+  PhShareNetwork,
   PhShieldCheck,
   PhSignOut,
   PhSlidersHorizontal,
@@ -1648,6 +1649,29 @@ const activeLocation = computed(() => {
 const managedInstances = computed(() =>
   accountInstances.value.filter((i) => i.managed),
 );
+const hostManagedInstances = computed(() =>
+  accountInstances.value.filter((i) => i.managed && !i.share_id),
+);
+const shareManagedInstances = computed(() =>
+  accountInstances.value.filter((i) => i.managed && Boolean(i.share_id)),
+);
+const shareRunningChipTooltip = computed(() => {
+  const names = shareManagedInstances.value.map((inst) => {
+    const label = (inst.share_label || inst.share_id || "").trim();
+    const accel = (inst.accelerator || "GPU").trim();
+    return label ? `${label} (${accel})` : accel;
+  });
+  return t("status.shareDedicatedRunningChipTooltip", {
+    summary: names.join(" / "),
+  });
+});
+function onShareRunningChipClick() {
+  if (page.value !== "device") {
+    openDevice();
+    return;
+  }
+  openWorkflowShareModal();
+}
 function formatColabOneTopbarInstanceLabel(inst: AccountInstance): string {
   const parts = [inst.accelerator || "GPU"];
   if (inst.location?.country) {
@@ -4352,9 +4376,9 @@ async function openRelease(onlyEndpoint?: string) {
         notify(t("device.releaseTargetMissing"), "info");
       }
     } else {
-      selectedReleaseIds.value = plan.instances.map(
-        (item: AccountInstance) => item.id,
-      );
+      selectedReleaseIds.value = plan.instances
+        .filter((item: AccountInstance) => !item.share_id)
+        .map((item: AccountInstance) => item.id);
     }
   }
 }
@@ -4377,10 +4401,17 @@ function toggleReleaseSelection(id: string, checked: boolean) {
   }
 }
 
+function selectHostReleaseOnly() {
+  if (!releasePlan.value) return;
+  selectedReleaseIds.value = releasePlan.value.instances
+    .filter((item) => !item.share_id)
+    .map((item) => item.id);
+}
+
 function selectManagedReleaseOnly() {
   if (!releasePlan.value) return;
   selectedReleaseIds.value = releasePlan.value.instances
-    .filter((item) => item.managed)
+    .filter((item) => item.managed && !item.share_id)
     .map((item) => item.id);
 }
 
@@ -6892,7 +6923,7 @@ onUnmounted(() => {
               </ColabOneTooltip>
 
               <ASelect
-                v-if="managedInstances.length > 1"
+                v-if="hostManagedInstances.length > 1"
                 size="small"
                 class="co-instance-select co-topbar-instance-select"
                 :aria-label="t('status.activeInstanceAria')"
@@ -6902,7 +6933,7 @@ onUnmounted(() => {
                 @change="(val) => switchInstance(String(val ?? ''))"
               >
                 <ASelectOption
-                  v-for="inst in managedInstances"
+                  v-for="inst in hostManagedInstances"
                   :key="inst.id"
                   :value="inst.id"
                   :data-co-full-title="formatColabOneTopbarInstanceLabel(inst)"
@@ -6910,6 +6941,29 @@ onUnmounted(() => {
                   {{ formatColabOneTopbarInstanceLabel(inst) }}
                 </ASelectOption>
               </ASelect>
+
+              <ColabOneTooltip
+                v-if="shareManagedInstances.length > 0"
+                :title="shareRunningChipTooltip"
+                placement="bottom"
+              >
+                <AButton
+                  size="small"
+                  class="co-share-running-chip"
+                  data-testid="topbar-share-running-chip"
+                  @click="onShareRunningChipClick"
+                >
+                  <ABadge status="processing" />
+                  <PhShareNetwork :size="13" weight="duotone" aria-hidden="true" />
+                  <span class="co-share-running-chip-text">
+                    {{
+                      t("status.shareDedicatedRunningChip", {
+                        count: shareManagedInstances.length,
+                      })
+                    }}
+                  </span>
+                </AButton>
+              </ColabOneTooltip>
             </div>
 
             <div class="co-topbar-right co-header-right">
@@ -7906,10 +7960,16 @@ onUnmounted(() => {
                       />
                       <span v-else class="co-card-title-sub">
                         {{
-                          t("device.instancesBreakdown", {
-                            managed: managedInstances.length,
-                            external: externalInstances.length,
-                          })
+                          shareManagedInstances.length > 0
+                            ? t("device.instancesBreakdownWithShare", {
+                                host: hostManagedInstances.length,
+                                share: shareManagedInstances.length,
+                                external: externalInstances.length,
+                              })
+                            : t("device.instancesBreakdown", {
+                                managed: managedInstances.length,
+                                external: externalInstances.length,
+                              })
                         }}
                       </span>
                     </div>
@@ -8005,12 +8065,26 @@ onUnmounted(() => {
                       v-for="inst in accountInstances"
                       :key="inst.id"
                       class="co-instance-row co-instance-card"
-                      :class="{ 'is-active': inst.active && inst.managed }"
+                      :class="{
+                        'is-active': inst.active && inst.managed && !inst.share_id,
+                      }"
                     >
                       <div class="co-instance-main">
                         <div class="co-instance-tags">
                           <ATag
-                            v-if="inst.active && inst.managed"
+                            v-if="inst.managed && inst.share_id"
+                            color="purple"
+                          >
+                            {{
+                              inst.share_label
+                                ? t("device.tagShareDedicatedWithLabel", {
+                                    label: inst.share_label,
+                                  })
+                                : t("device.tagShareDedicated")
+                            }}
+                          </ATag>
+                          <ATag
+                            v-else-if="inst.active && inst.managed"
                             color="success"
                           >
                             {{ t("device.tagCurrent") }}
@@ -8130,7 +8204,7 @@ onUnmounted(() => {
                           {{ t("device.viewMonitor") }}
                         </AButton>
                         <AButton
-                          v-if="inst.managed && !inst.active"
+                          v-if="inst.managed && !inst.active && !inst.share_id"
                           size="small"
                           :disabled="busy || !!state.operation"
                           @click="switchInstance(inst.id)"
@@ -10408,7 +10482,23 @@ onUnmounted(() => {
               </AButton>
               <AButton
                 v-if="
-                  releasePlan.instances.some((i) => i.managed) &&
+                  releasePlan.instances.some((i) => Boolean(i.share_id)) &&
+                  releasePlan.instances.some((i) => !i.share_id)
+                "
+                type="link"
+                size="small"
+                @click="selectHostReleaseOnly"
+              >
+                {{
+                  t("device.releaseSelectHostOnly", {
+                    count: releasePlan.instances.filter((i) => !i.share_id)
+                      .length,
+                  })
+                }}
+              </AButton>
+              <AButton
+                v-if="
+                  releasePlan.instances.some((i) => i.managed && !i.share_id) &&
                   releasePlan.instances.some((i) => !i.managed)
                 "
                 type="link"
@@ -10417,11 +10507,24 @@ onUnmounted(() => {
               >
                 {{
                   t("device.releaseSelectManaged", {
-                    count: releasePlan.instances.filter((i) => i.managed).length,
+                    count: releasePlan.instances.filter(
+                      (i) => i.managed && !i.share_id,
+                    ).length,
                   })
                 }}
               </AButton>
             </div>
+
+            <AAlert
+              v-if="
+                !releaseTargetEndpoint &&
+                releasePlan.instances.some((i) => Boolean(i.share_id))
+              "
+              type="info"
+              show-icon
+              class="co-release-share-note"
+              :message="t('device.releaseShareExcludedHint')"
+            />
 
             <div class="co-release-list">
               <div
@@ -10442,6 +10545,18 @@ onUnmounted(() => {
                   <div class="co-release-item-info">
                     <div class="co-release-item-top">
                       <code class="co-mono">{{ instance.id }}</code>
+                      <ATag
+                        v-if="instance.share_id"
+                        color="purple"
+                      >
+                        {{
+                          instance.share_label
+                            ? t("device.tagShareDedicatedWithLabel", {
+                                label: instance.share_label,
+                              })
+                            : t("device.tagShareDedicated")
+                        }}
+                      </ATag>
                       <ATag v-if="instance.accelerator">{{
                         instance.accelerator
                       }}</ATag>
@@ -10474,23 +10589,27 @@ onUnmounted(() => {
                       </ATag>
                     </div>
                     <span class="co-release-item-desc">{{
-                      instance.managed
-                        ? instance.active
-                          ? t("device.releaseInstCurrent", {
-                              model: instance.loaded_model
-                                ? t("device.releaseInstModelSuffix", {
-                                    model: instance.loaded_model,
-                                  })
-                                : "",
-                            })
-                          : t("device.releaseInstManaged", {
-                              model: instance.loaded_model
-                                ? t("device.releaseInstModelSuffix", {
-                                    model: instance.loaded_model,
-                                  })
-                                : "",
-                            })
-                        : t("device.releaseInstExternal")
+                      instance.share_id
+                        ? t("device.releaseInstShareDedicated", {
+                            label: instance.share_label || instance.share_id,
+                          })
+                        : instance.managed
+                          ? instance.active
+                            ? t("device.releaseInstCurrent", {
+                                model: instance.loaded_model
+                                  ? t("device.releaseInstModelSuffix", {
+                                      model: instance.loaded_model,
+                                    })
+                                  : "",
+                              })
+                            : t("device.releaseInstManaged", {
+                                model: instance.loaded_model
+                                  ? t("device.releaseInstModelSuffix", {
+                                      model: instance.loaded_model,
+                                    })
+                                  : "",
+                              })
+                          : t("device.releaseInstExternal")
                     }}</span>
                   </div>
                 </ACheckbox>
@@ -11381,18 +11500,56 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
+.co-share-running-chip {
+  height: 28px;
+  border-radius: 9999px !important;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-color: rgba(139, 92, 246, 0.35) !important;
+  background: rgba(139, 92, 246, 0.09) !important;
+  color: #6d28d9 !important;
+}
+
+.co-share-running-chip:hover {
+  border-color: rgba(139, 92, 246, 0.6) !important;
+  background: rgba(139, 92, 246, 0.15) !important;
+}
+
+:root[data-theme="dark"] .co-share-running-chip {
+  border-color: rgba(167, 139, 250, 0.36) !important;
+  background: rgba(167, 139, 250, 0.14) !important;
+  color: #ddd6fe !important;
+}
+
+:root[data-theme="dark"] .co-share-running-chip:hover {
+  border-color: rgba(196, 181, 253, 0.56) !important;
+  background: rgba(167, 139, 250, 0.22) !important;
+}
+
+.co-share-running-chip-text {
+  font-size: 12px;
+  font-weight: 560;
+  white-space: nowrap;
+}
+
+.co-release-share-note {
+  margin-bottom: 10px;
+}
+
 @container co-status-bar (max-width: 1120px) {
-  .co-status-bar-inner:has(.co-model-chip, .co-instance-select) {
+  .co-status-bar-inner:has(.co-model-chip, .co-instance-select, .co-share-running-chip) {
     flex-wrap: wrap;
     row-gap: 6px;
   }
 
-  .co-status-bar-inner:has(.co-model-chip, .co-instance-select) .co-topbar-left {
+  .co-status-bar-inner:has(.co-model-chip, .co-instance-select, .co-share-running-chip) .co-topbar-left {
     flex: 1 1 100%;
     min-width: 0;
   }
 
-  .co-status-bar-inner:has(.co-model-chip, .co-instance-select) .co-topbar-right {
+  .co-status-bar-inner:has(.co-model-chip, .co-instance-select, .co-share-running-chip) .co-topbar-right {
     margin-left: 0;
   }
 }

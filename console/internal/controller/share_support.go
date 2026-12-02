@@ -289,6 +289,151 @@ func (c *ColabOneController) shareRemoteDeadline(endpoint string, supportsDeadli
 	return policy.Deadline, constrained, nil
 }
 
+func (c *ColabOneController) isShareOwnedEndpointLocked(endpoint string) bool {
+	ep := strings.TrimSpace(endpoint)
+	if ep == "" || c.shareReleaseOverrides == nil {
+		return false
+	}
+	return strings.TrimSpace(c.shareReleaseOverrides[ep].ShareID) != ""
+}
+
+func (c *ColabOneController) isShareOwnedEndpoint(endpoint string) bool {
+	ep := strings.TrimSpace(endpoint)
+	if ep == "" {
+		return false
+	}
+	c.mu.Lock()
+	owned := c.isShareOwnedEndpointLocked(ep)
+	c.mu.Unlock()
+	return owned
+}
+
+func (c *ColabOneController) shareOwnerSnapshot() map[string]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.shareReleaseOverrides) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(c.shareReleaseOverrides))
+	for ep, policy := range c.shareReleaseOverrides {
+		if sid := strings.TrimSpace(policy.ShareID); sid != "" {
+			out[ep] = sid
+		}
+	}
+	return out
+}
+
+func (c *ColabOneController) runtimeForEndpointLocked(endpoint string) map[string]any {
+	ep := strings.TrimSpace(endpoint)
+	activeRT := asMap(c.data["runtime"])
+	if ep == "" || ep == strings.TrimSpace(asString(activeRT["id"])) {
+		return activeRT
+	}
+	if st := c.instanceStates[ep]; st != nil {
+		return st.Runtime
+	}
+	return nil
+}
+
+func (c *ColabOneController) runtimeAndOutputsForEndpointLocked(endpoint string) (map[string]any, []any) {
+	ep := strings.TrimSpace(endpoint)
+	activeRT := asMap(c.data["runtime"])
+	if ep == "" || ep == strings.TrimSpace(asString(activeRT["id"])) {
+		return activeRT, asAnySlice(c.data["comfy_outputs"])
+	}
+	if st := c.instanceStates[ep]; st != nil {
+		return st.Runtime, st.ComfyOutputs
+	}
+	return nil, nil
+}
+
+func (c *ColabOneController) findLiveOutputEndpointLocked(sessions map[string]map[string]any, outputID string, runtimeOnly bool) (string, map[string]any, *ColabOneDriveOutputRecord) {
+	cleanID := strings.ToLower(strings.TrimSpace(outputID))
+	if cleanID == "" {
+		return "", nil, nil
+	}
+	matchOutputs := func(outputs []any) *ColabOneDriveOutputRecord {
+		for _, rawItem := range outputs {
+			m := asMap(rawItem)
+			if m == nil {
+				continue
+			}
+			if runtimeOnly && strings.EqualFold(strings.TrimSpace(asString(m["storage"])), "drive") {
+				continue
+			}
+			if strings.EqualFold(asString(m["id"]), cleanID) {
+				return driveOutputRecordFromMap(m)
+			}
+		}
+		return nil
+	}
+	if activeRT := asMap(c.data["runtime"]); asString(activeRT["state"]) == "ready" {
+		if rec := matchOutputs(asAnySlice(c.data["comfy_outputs"])); rec != nil {
+			return strings.TrimSpace(asString(activeRT["id"])), activeRT, rec
+		}
+	}
+	eps := make([]string, 0, len(c.instanceStates))
+	for ep := range c.instanceStates {
+		if _, exists := sessions[ep]; !exists {
+			continue
+		}
+		eps = append(eps, ep)
+	}
+	sort.Strings(eps)
+	for _, ep := range eps {
+		st := c.instanceStates[ep]
+		if st == nil || asString(asMap(st.Runtime)["state"]) != "ready" {
+			continue
+		}
+		if rec := matchOutputs(st.ComfyOutputs); rec != nil {
+			return ep, st.Runtime, rec
+		}
+	}
+	return "", nil, nil
+}
+
+func (c *ColabOneController) runtimeHasCapability(endpoint, capability string) bool {
+	if strings.TrimSpace(endpoint) == "" {
+		return c.hasRemoteCapability(capability)
+	}
+	c.mu.Lock()
+	rt := c.runtimeForEndpointLocked(endpoint)
+	ok := runtimeSupportsCapability(rt, capability)
+	c.mu.Unlock()
+	return ok
+}
+
+func (c *ColabOneController) runtimeExplicitlyLacksCapability(endpoint, capability string) bool {
+	if strings.TrimSpace(endpoint) == "" {
+		return c.remoteExplicitlyLacksCapability(capability)
+	}
+	c.mu.Lock()
+	rt := c.runtimeForEndpointLocked(endpoint)
+	if rt == nil {
+		c.mu.Unlock()
+		return false
+	}
+	caps := asAnySlice(rt["capabilities"])
+	lacks := len(caps) > 0 && !runtimeSupportsCapability(rt, capability)
+	c.mu.Unlock()
+	return lacks
+}
+
+func (c *ColabOneController) readyRuntimeLacksCapability(endpoint, capability string) bool {
+	if strings.TrimSpace(endpoint) == "" {
+		return c.readyRemoteLacksCapability(capability)
+	}
+	c.mu.Lock()
+	rt := c.runtimeForEndpointLocked(endpoint)
+	if rt == nil || asString(rt["state"]) != "ready" {
+		c.mu.Unlock()
+		return false
+	}
+	lacks := !runtimeSupportsCapability(rt, capability)
+	c.mu.Unlock()
+	return lacks
+}
+
 func (c *ColabOneController) shareCommandRuntime(payload map[string]any) (string, map[string]any, error) {
 	ep := asTrimmedString(payload["_share_endpoint"])
 	sessions := c.vaultSessions()
@@ -299,23 +444,143 @@ func (c *ColabOneController) shareCommandRuntime(payload map[string]any) (string
 		if _, exists := sessions[ep]; !exists {
 			return "", nil, errors.New("目标实例已释放")
 		}
+	} else if c.activeEndpointFrom(sessions) == "" {
+		return "", nil, errors.New("请先启动远端 GPU 实例")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	rt := asMap(c.data["runtime"])
-	if ep != "" && ep != asString(rt["id"]) {
-		rt = nil
-		if st := c.instanceStates[ep]; st != nil {
-			rt = st.Runtime
+	rt := c.runtimeForEndpointLocked(ep)
+	return ep, deepCopyMap(rt), nil
+}
+
+func (c *ColabOneController) handleShareRuntimeSnapshot(payload map[string]any) (any, error) {
+	ep := asTrimmedString(payload["_share_endpoint"])
+	sessions := c.vaultSessions()
+	activeEP := c.activeEndpointFrom(sessions)
+
+	c.mu.Lock()
+	acct := deepCopyMap(asMap(c.data["account"]))
+	op := deepCopyMap(asMap(c.data["operation"]))
+	settings := deepCopyMap(c.settings)
+	var rt map[string]any
+	var remoteWorkflows []map[string]any
+	var remoteTtsEngines []map[string]any
+	var rawOutputs []any
+	endpointAlive := false
+	if ep != "" {
+		if _, exists := sessions[ep]; exists {
+			endpointAlive = true
+			if ep == activeEP {
+				rt = deepCopyMap(asMap(c.data["runtime"]))
+				remoteWorkflows = deepCopyMapSlice(asMapSlice(c.data["workflows"]))
+				remoteTtsEngines = deepCopyMapSlice(asMapSlice(c.data["tts_engines"]))
+				rawOutputs = deepCopySlice(asAnySlice(c.data["comfy_outputs"]))
+			} else if st := c.instanceStates[ep]; st != nil {
+				rt = deepCopyMap(st.Runtime)
+				remoteWorkflows = deepCopyMapSlice(st.Workflows)
+				remoteTtsEngines = deepCopyMapSlice(st.TtsEngines)
+				rawOutputs = deepCopySlice(st.ComfyOutputs)
+			}
+			if rt == nil {
+				rt = map[string]any{"state": "starting", "id": ep}
+			} else if strings.TrimSpace(asString(rt["id"])) == "" {
+				rt["id"] = ep
+			}
 		}
 	}
-	return ep, deepCopyMap(rt), nil
+	if rt == nil {
+		rt = map[string]any{"state": "stopped"}
+	}
+	if asString(rt["state"]) == "stopped" {
+		remoteWorkflows = nil
+		remoteTtsEngines = nil
+		rawOutputs = nil
+	}
+	c.mu.Unlock()
+
+	if acct == nil {
+		acct = map[string]any{"logged_in": false}
+	}
+	rates, _, _ := colabOneShareRuntimeRates(acct, sessions)
+	endpointRate := 0.0
+	if ep != "" && endpointAlive {
+		endpointRate = rates[ep]
+	}
+
+	c.mergeLocalTasksIntoRuntime(rt)
+
+	mergedOutputs := normalizeColabOneOutputsWorkflowNames(rawOutputs)
+	if mergedOutputs == nil {
+		mergedOutputs = []any{}
+	}
+	mergedOutputs = c.enrichOutputsWithProvenance(c.mergeLocalAPIOutputsForSnapshot(mergedOutputs))
+
+	driveAuthorized := false
+	needsQuota := false
+	if c.auth != nil {
+		driveAuthorized = c.auth.HasDriveScope()
+		needsQuota = c.auth.RequiresDriveQuotaProject()
+	}
+	cloudProject, _ := c.vault.Get("cloud_project")
+	driveHeadless := driveAuthorized && (!needsQuota || asBool(cloudProject))
+	canDirectRead, _ := c.driveDirectReadReady()
+
+	publicSettings := map[string]any{
+		"gpu":                      asString(settings["gpu"]),
+		"allow_share_host_ai_keys": asBool(settings["allow_share_host_ai_keys"]),
+	}
+	accountOut := map[string]any{
+		"logged_in": asBool(acct["logged_in"]),
+		"rate":      endpointRate,
+	}
+
+	out := map[string]any{
+		"endpoint_alive": endpointAlive,
+		"runtime":        rt,
+		"workflows":      c.mergeWorkflows(remoteWorkflows),
+		"tts_engines":    c.mergeTtsEngines(remoteTtsEngines),
+		"comfy_outputs":  mergedOutputs,
+		"account":        accountOut,
+		"settings":       publicSettings,
+		"setup": map[string]any{
+			"drive_headless": driveHeadless,
+		},
+		"drive_outputs_status": map[string]any{
+			"can_direct_read": canDirectRead,
+		},
+	}
+	if op != nil {
+		out["operation"] = op
+	}
+	return out, nil
 }
 
 type colabOneShareOrigin struct {
 	ShareID    string
 	ShareLabel string
 	RecordedAt int64
+}
+
+// SetShareLabelLookupHook registers a read-only lookup callback into webconsole
+// so host instance lists and release previews can label share-owned GPUs.
+func (c *ColabOneController) SetShareLabelLookupHook(fn func(shareID string) string) {
+	c.shareHookMu.Lock()
+	c.shareLabelLookupHook = fn
+	c.shareHookMu.Unlock()
+}
+
+func (c *ColabOneController) lookupShareLabel(shareID string) string {
+	sid := strings.TrimSpace(shareID)
+	if sid == "" {
+		return ""
+	}
+	c.shareHookMu.RLock()
+	hook := c.shareLabelLookupHook
+	c.shareHookMu.RUnlock()
+	if hook != nil {
+		return strings.TrimSpace(hook(sid))
+	}
+	return ""
 }
 
 // SetShareTaskLookupHook registers a read-only lookup callback into webconsole

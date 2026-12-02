@@ -184,6 +184,7 @@ type ColabOneWorkflowShareCreateRequest struct {
 	WorkflowIDs         []string `json:"workflow_ids"`
 	TTLMode             string   `json:"ttl_mode"`
 	AllowGPUUse         *bool    `json:"allow_gpu_use,omitempty"`
+	GPUMode             string   `json:"gpu_mode,omitempty"`
 	AllowGPUStart       *bool    `json:"allow_gpu_start,omitempty"`
 	CULimit             *float64 `json:"cu_limit,omitempty"`
 	AllowedGPUs         []string `json:"allowed_gpus,omitempty"`
@@ -220,6 +221,7 @@ type ColabOneWorkflowShareSummary struct {
 	CanCopyLink         bool     `json:"can_copy_link"`
 	Paused              bool     `json:"paused"`
 	AllowGPUUse         bool     `json:"allow_gpu_use"`
+	GPUMode             string   `json:"gpu_mode"`
 	AllowGPUStart       bool     `json:"allow_gpu_start"`
 	CULimit             float64  `json:"cu_limit"`
 	CUUsed              float64  `json:"cu_used"`
@@ -257,6 +259,7 @@ type ColabOneWorkflowShareCapabilities struct {
 	AllowedWorkflowIDs   []string `json:"allowed_workflow_ids"`
 	Paused               bool     `json:"paused"`
 	AllowGPUUse          bool     `json:"allow_gpu_use"`
+	GPUMode              string   `json:"gpu_mode"`
 	AllowGPUStart        bool     `json:"allow_gpu_start"`
 	AllowExternalAPI     bool     `json:"allow_external_api"`
 	AllowHostAPIKeys     bool     `json:"allow_host_api_keys"`
@@ -282,6 +285,7 @@ type colabOneWorkflowShareRecord struct {
 	PolicyVersion       int      `json:"policy_version,omitempty"`
 	Paused              bool     `json:"paused,omitempty"`
 	AllowGPUUse         bool     `json:"allow_gpu_use"`
+	GPUMode             string   `json:"gpu_mode,omitempty"`
 	AllowGPUStart       bool     `json:"allow_gpu_start"`
 	CULimit             float64  `json:"cu_limit"`
 	CUUsed              float64  `json:"cu_used"`
@@ -467,6 +471,33 @@ func (w *ColabOneWebConsole) LookupSharedTaskOrOutput(taskID string, outputIDs [
 		}
 	}
 	return "", "", false
+}
+
+// LookupShareLabel returns the human-readable label (or title) for a workflow share ID.
+func (w *ColabOneWebConsole) LookupShareLabel(shareID string) string {
+	if w == nil {
+		return ""
+	}
+	sid := strings.TrimSpace(shareID)
+	if sid == "" {
+		return ""
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.closed {
+		return ""
+	}
+	rec, ok := w.workflowShares[sid]
+	if !ok {
+		return ""
+	}
+	if lbl := strings.TrimSpace(rec.Label); lbl != "" {
+		return lbl
+	}
+	if title := strings.TrimSpace(rec.Title); title != "" {
+		return title
+	}
+	return sid
 }
 
 func (w *ColabOneWebConsole) hasWorkflowShares() bool {
@@ -1272,7 +1303,8 @@ func (w *ColabOneWebConsole) buildWorkflowShareSummaryLocked(
 		CanCopyLink:         canCopy,
 		Paused:              rec.Paused,
 		AllowGPUUse:         rec.AllowGPUUse,
-		AllowGPUStart:       rec.AllowGPUUse && rec.AllowGPUStart,
+		GPUMode:             effectiveWorkflowShareGPUMode(rec),
+		AllowGPUStart:       rec.AllowGPUUse && effectiveWorkflowShareGPUMode(rec) == WorkflowShareGPUModeDedicated,
 		CULimit:             rec.CULimit,
 		CUUsed:              roundShareCUDisplay(rec.CUUsed),
 		CUExhausted:         isShareCUExhausted(rec),
@@ -1406,10 +1438,21 @@ func (w *ColabOneWebConsole) createWorkflowShareForRequest(
 	if req.AllowGPUUse != nil {
 		allowGPUUse = *req.AllowGPUUse
 	}
-	allowGPUStart := allowGPUUse
-	if req.AllowGPUStart != nil {
-		allowGPUStart = *req.AllowGPUStart && allowGPUUse
+	gpuMode := defaultWorkflowShareGPUMode
+	if strings.TrimSpace(req.GPUMode) != "" {
+		var modeOK bool
+		gpuMode, modeOK = normalizeWorkflowShareGPUMode(req.GPUMode)
+		if !modeOK {
+			return ColabOneWorkflowShareSummary{}, errors.New("不支持的 GPU 算力模式")
+		}
+	} else if req.AllowGPUStart != nil {
+		if *req.AllowGPUStart {
+			gpuMode = WorkflowShareGPUModeDedicated
+		} else {
+			gpuMode = WorkflowShareGPUModeShared
+		}
 	}
+	allowGPUStart := allowGPUUse && gpuMode == WorkflowShareGPUModeDedicated
 	cuLimit := defaultWorkflowShareCULimit
 	if req.CULimit != nil {
 		cuLimit, err = normalizeWorkflowShareCULimit(*req.CULimit)
@@ -1516,6 +1559,7 @@ func (w *ColabOneWebConsole) createWorkflowShareForRequest(
 		PolicyVersion:       workflowSharePolicyVersionCurrent,
 		Paused:              false,
 		AllowGPUUse:         allowGPUUse,
+		GPUMode:             gpuMode,
 		AllowGPUStart:       allowGPUStart,
 		CULimit:             cuLimit,
 		CUUsed:              0,
@@ -2262,6 +2306,133 @@ func (w *ColabOneWebConsole) ownsOutputForShare(shareID, outputID string) bool {
 	return ok && owner.ShareID == shareID
 }
 
+func synthesizeStoppedShareSnapshot(base map[string]any) map[string]any {
+	out := map[string]any{}
+	for _, key := range []string{"account", "settings", "workflows", "tts_engines", "operation", "setup", "drive_outputs_status"} {
+		if base != nil {
+			if val, exists := base[key]; exists {
+				out[key] = val
+			}
+		}
+	}
+	localTasks := make([]any, 0)
+	if base != nil {
+		if baseRT := shareAsMap(base["runtime"]); baseRT != nil {
+			for _, rawTask := range shareAsSlice(baseRT["tasks"]) {
+				if tm := shareAsMap(rawTask); tm != nil && shareAsBool(tm["local_api"]) {
+					localTasks = append(localTasks, tm)
+				}
+			}
+		}
+	}
+	rt := map[string]any{"state": "stopped"}
+	if len(localTasks) > 0 {
+		rt["tasks"] = localTasks
+	}
+	out["runtime"] = rt
+
+	localOutputs := make([]any, 0)
+	if base != nil {
+		for _, rawOut := range shareAsSlice(base["comfy_outputs"]) {
+			if om := shareAsMap(rawOut); om != nil && strings.EqualFold(strings.TrimSpace(shareAsString(om["storage"])), "local_api") {
+				localOutputs = append(localOutputs, om)
+			}
+		}
+	}
+	out["comfy_outputs"] = localOutputs
+	return out
+}
+
+func (w *ColabOneWebConsole) shareDedicatedOwnedEndpoint(shareID string) string {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if endpoints := w.shareOwnedEndpointsLocked(shareID); len(endpoints) > 0 {
+		return endpoints[0]
+	}
+	if w.gpuOwnerShareID == shareID && strings.TrimSpace(w.gpuOwnerRuntimeID) != "" {
+		return strings.TrimSpace(w.gpuOwnerRuntimeID)
+	}
+	return ""
+}
+
+func attachShareEndpoint(payload map[string]any, endpoint string) {
+	if payload == nil || strings.TrimSpace(endpoint) == "" {
+		return
+	}
+	payload["_share_endpoint"] = strings.TrimSpace(endpoint)
+}
+
+// fetchShareRuntimeSnapshot resolves the isolated runtime snapshot for one share:
+//   - dedicated mode: queries ONLY this share's own dedicated GPU endpoint (or returns
+//     a stopped runtime when this share owns no GPU), never leaking host or other-share GPUs.
+//   - shared mode: queries the host's active runtime while defensively hiding any runtime
+//     owned by a workflow share.
+func (w *ColabOneWebConsole) fetchShareRuntimeSnapshot(
+	ctx context.Context,
+	shareID string,
+	rec colabOneWorkflowShareRecord,
+) (map[string]any, string, error) {
+	if w.opts.CallBridge == nil {
+		return nil, "", errors.New("控制器桥接未初始化")
+	}
+	gpuMode := effectiveWorkflowShareGPUMode(rec)
+	if gpuMode == WorkflowShareGPUModeDedicated {
+		ownedEP := w.shareDedicatedOwnedEndpoint(shareID)
+		raw, err := w.opts.CallBridge(ctx, "share.runtime.snapshot", map[string]any{
+			"_share_endpoint": ownedEP,
+		})
+		if err == nil {
+			var parsed map[string]any
+			if json.Unmarshal([]byte(raw), &parsed) == nil && parsed != nil {
+				if rt := shareAsMap(parsed["runtime"]); rt != nil {
+					rtID := strings.TrimSpace(shareAsString(rt["id"]))
+					if ownedEP == "" || (rtID != "" && rtID != ownedEP) {
+						return synthesizeStoppedShareSnapshot(parsed), ownedEP, nil
+					}
+					return parsed, ownedEP, nil
+				}
+			}
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			return nil, ownedEP, err
+		}
+		// Fallback for lightweight test stubs that only implement "snapshot".
+		fallbackRaw, fallbackErr := w.opts.CallBridge(ctx, "snapshot", nil)
+		if fallbackErr != nil {
+			return nil, ownedEP, fallbackErr
+		}
+		var fallbackSnap map[string]any
+		if json.Unmarshal([]byte(fallbackRaw), &fallbackSnap) != nil || fallbackSnap == nil {
+			return nil, ownedEP, errors.New("宿主机快照格式无效")
+		}
+		rt := shareAsMap(fallbackSnap["runtime"])
+		rtID := strings.TrimSpace(shareAsString(rt["id"]))
+		if ownedEP != "" && rtID == ownedEP {
+			return fallbackSnap, ownedEP, nil
+		}
+		return synthesizeStoppedShareSnapshot(fallbackSnap), ownedEP, nil
+	}
+
+	raw, err := w.opts.CallBridge(ctx, "snapshot", nil)
+	if err != nil {
+		return nil, "", err
+	}
+	var snap map[string]any
+	if json.Unmarshal([]byte(raw), &snap) != nil || snap == nil {
+		return nil, "", errors.New("宿主机快照格式无效")
+	}
+	rt := shareAsMap(snap["runtime"])
+	rtID := strings.TrimSpace(shareAsString(rt["id"]))
+	if rtID != "" {
+		w.mu.RLock()
+		isShareOwned := w.isAnyShareOwnedGPULocked(rtID)
+		w.mu.RUnlock()
+		if isShareOwned {
+			return synthesizeStoppedShareSnapshot(snap), "", nil
+		}
+	}
+	return snap, "", nil
+}
+
 func (w *ColabOneWebConsole) requireShareLiveOutput(ctx context.Context, shareID, outID string) (int, string) {
 	if !outputIDRe.MatchString(outID) {
 		return http.StatusBadRequest, "输出文件 ID 无效"
@@ -2272,15 +2443,20 @@ func (w *ColabOneWebConsole) requireShareLiveOutput(ctx context.Context, shareID
 	if w.opts.CallBridge == nil {
 		return http.StatusServiceUnavailable, "控制器桥接未初始化"
 	}
-	snapRaw, err := w.opts.CallBridge(ctx, "snapshot", nil)
+	w.mu.RLock()
+	rec, exists := w.workflowShares[shareID]
+	w.mu.RUnlock()
+	if !exists || rec.RevokedAt > 0 {
+		return http.StatusUnauthorized, "分享会话已失效"
+	}
+	snap, _, err := w.fetchShareRuntimeSnapshot(ctx, shareID, rec)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return http.StatusGatewayTimeout, sanitizeGuestBridgeError(err.Error())
 		}
 		return http.StatusBadRequest, "当前算力服务暂未就绪，暂不可访问该作品文件"
 	}
-	var snap map[string]any
-	if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+	if snap == nil {
 		return http.StatusBadRequest, "当前算力服务暂未就绪，暂不可访问该作品文件"
 	}
 	runtimeReady := strings.TrimSpace(shareAsString(shareAsMap(snap["runtime"])["state"])) == "ready"
@@ -3308,6 +3484,7 @@ func (w *ColabOneWebConsole) handleShareCapabilities(rw http.ResponseWriter, sha
 		return
 	}
 	expanded := expandWorkflowShareIDs(rec.WorkflowIDs)
+	gpuMode := effectiveWorkflowShareGPUMode(rec)
 	writeJSON(rw, http.StatusOK, ColabOneWorkflowShareCapabilities{
 		Runtime:              WorkflowShareClientHeaderValue,
 		Version:              w.opts.AppVersion,
@@ -3316,7 +3493,8 @@ func (w *ColabOneWebConsole) handleShareCapabilities(rw http.ResponseWriter, sha
 		AllowedWorkflowIDs:   expanded,
 		Paused:               rec.Paused,
 		AllowGPUUse:          rec.AllowGPUUse,
-		AllowGPUStart:        rec.AllowGPUUse && rec.AllowGPUStart,
+		GPUMode:              gpuMode,
+		AllowGPUStart:        rec.AllowGPUUse && gpuMode == WorkflowShareGPUModeDedicated,
 		AllowExternalAPI:     rec.AllowExternalAPI,
 		AllowHostAPIKeys:     rec.AllowExternalAPI && rec.AllowHostAPIKeys,
 		CanDownloadOutput:    rec.AllowDownloadOutput,
@@ -3330,7 +3508,14 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 		writeJSONError(rw, http.StatusServiceUnavailable, "控制器桥接未初始化")
 		return
 	}
-	raw, err := w.opts.CallBridge(r.Context(), "snapshot", nil)
+	w.mu.RLock()
+	recPre, existsPre := w.workflowShares[shareID]
+	w.mu.RUnlock()
+	if !existsPre || recPre.RevokedAt > 0 {
+		writeJSONError(rw, http.StatusUnauthorized, "分享会话已失效")
+		return
+	}
+	hostSnap, _, err := w.fetchShareRuntimeSnapshot(r.Context(), shareID, recPre)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			writeJSONError(rw, http.StatusGatewayTimeout, sanitizeGuestBridgeError(err.Error()))
@@ -3339,9 +3524,7 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 		writeJSONError(rw, http.StatusInternalServerError, sanitizeGuestBridgeError(err.Error()))
 		return
 	}
-
-	var hostSnap map[string]any
-	if err := json.Unmarshal([]byte(raw), &hostSnap); err != nil || hostSnap == nil {
+	if hostSnap == nil {
 		writeJSONError(rw, http.StatusInternalServerError, "宿主机快照格式无效")
 		return
 	}
@@ -3356,6 +3539,10 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 	}
 	hostRuntimeID := strings.TrimSpace(shareAsString(hostRuntime["id"]))
 	hostOp, hostOpActive := shareSnapshotOperation(hostSnap)
+	hostOpKind := strings.TrimSpace(shareAsString(hostOp["kind"]))
+	hostOpShareID := strings.TrimSpace(shareAsString(hostOp["share_id"]))
+	hostOpStartToken := strings.TrimSpace(shareAsString(hostOp["share_start_token"]))
+	hostOpEndpoint := strings.TrimSpace(shareAsString(hostOp["endpoint"]))
 
 	w.mu.Lock()
 	rec, exists := w.workflowShares[shareID]
@@ -3364,11 +3551,15 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 		writeJSONError(rw, http.StatusUnauthorized, "分享会话已失效")
 		return
 	}
+	gpuMode := effectiveWorkflowShareGPUMode(rec)
 	hmacKeyCopy := append([]byte(nil), w.shareHMACKey...)
 	entryIDs := append([]string{}, rec.WorkflowIDs...)
 	shareTitle := rec.Title
-	ownsActiveGPU := hostState == "ready" && w.ownsShareGPULocked(shareID, hostRuntimeID)
-	startingByThisShare := w.gpuStartShareID == shareID && hostOpActive
+	ownsActiveGPU := gpuMode == WorkflowShareGPUModeDedicated && hostState == "ready" && hostRuntimeID != "" && w.ownsShareGPULocked(shareID, hostRuntimeID)
+	startToken, hasShareStart := w.shareGPUStartLocked(shareID)
+	startingByThisShare := gpuMode == WorkflowShareGPUModeDedicated && hasShareStart && hostOpActive &&
+		(hostOpShareID == "" || hostOpShareID == shareID) &&
+		(hostOpStartToken == "" || startToken == "" || hostOpStartToken == startToken)
 	ownedOutputs := make(map[string]bool)
 	for outID, owner := range w.shareOutputOwners {
 		if owner.ShareID == shareID {
@@ -3418,8 +3609,11 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 		}
 	}
 
-	hostOpKind := strings.TrimSpace(shareAsString(hostOp["kind"]))
-	if hostOpActive && rec.AllowGPUUse && ((rec.AllowGPUStart && (startingByThisShare || ownsActiveGPU || hostState != "ready")) || (hostState != "ready" && hostOpKind == "runtime_start")) {
+	showDedicatedOp := gpuMode == WorkflowShareGPUModeDedicated && rec.AllowGPUUse &&
+		(startingByThisShare || (ownsActiveGPU && (hostOpKind == "runtime_release" || hostOpKind == "share_force_release") && (hostOpEndpoint == "" || hostOpEndpoint == hostRuntimeID)))
+	showSharedHostStartOp := gpuMode == WorkflowShareGPUModeShared && rec.AllowGPUUse &&
+		hostState != "ready" && hostOpKind == "runtime_start" && hostOpShareID == ""
+	if hostOpActive && (showDedicatedOp || showSharedHostStartOp) {
 		opOut := map[string]any{
 			"active":      true,
 			"progress":    shareAsFloat64(hostOp["progress"]),
@@ -3723,9 +3917,10 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 			hourlyRate = rVal
 		}
 	}
-	canAutoRelease := rec.AllowGPUUse && rec.AllowGPUStart && !rec.Paused && ownsActiveGPU &&
+	allowDedicatedStart := rec.AllowGPUUse && gpuMode == WorkflowShareGPUModeDedicated
+	canAutoRelease := allowDedicatedStart && !rec.Paused && ownsActiveGPU &&
 		hostDriveConnected && runtimeSupportsCapability(hostRuntime, "comfyui_workflow_auto_release")
-	canStopGPU := rec.AllowGPUUse && rec.AllowGPUStart && !rec.Paused && ownsActiveGPU &&
+	canStopGPU := allowDedicatedStart && !rec.Paused && ownsActiveGPU &&
 		!busyOther && !hasOtherActiveGPUTask
 
 	guestSnap := map[string]any{
@@ -3741,10 +3936,11 @@ func (w *ColabOneWebConsole) handleShareSnapshot(rw http.ResponseWriter, r *http
 			"queue_limit":                  wfQueueLimit,
 			"queue_pending":                wfQueuePending,
 			"queue_running_other":          queueRunningOther,
-			"host_auto_release_armed":      hostAutoReleaseArmed && !ownsActiveGPU,
+			"host_auto_release_armed":      gpuMode == WorkflowShareGPUModeShared && hostAutoReleaseArmed && !ownsActiveGPU,
 			"paused":                       rec.Paused,
 			"allow_gpu_use":                rec.AllowGPUUse,
-			"allow_gpu_start":              rec.AllowGPUUse && rec.AllowGPUStart,
+			"gpu_mode":                     gpuMode,
+			"allow_gpu_start":              allowDedicatedStart,
 			"cu_limit":                     rec.CULimit,
 			"cu_used":                      roundShareCUDisplay(rec.CUUsed),
 			"cu_exhausted":                 isShareCUExhausted(rec),
@@ -3997,7 +4193,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, status, msg)
 			return
 		}
-		snapRaw, snapErr := w.opts.CallBridge(r.Context(), "snapshot", nil)
+		snap, targetEP, snapErr := w.fetchShareRuntimeSnapshot(r.Context(), shareID, rec)
 		if snapErr != nil {
 			if errors.Is(snapErr, context.DeadlineExceeded) {
 				writeJSONError(rw, http.StatusGatewayTimeout, sanitizeGuestBridgeError(snapErr.Error()))
@@ -4006,14 +4202,17 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, http.StatusBadRequest, "当前算力服务暂未就绪，请联系分享者开启")
 			return
 		}
-		var snap map[string]any
-		if json.Unmarshal([]byte(snapRaw), &snap) != nil {
+		if snap == nil {
 			writeJSONError(rw, http.StatusBadRequest, "当前算力服务暂未就绪，请联系分享者开启")
 			return
 		}
 		rt := shareAsMap(snap["runtime"])
 		if strings.TrimSpace(shareAsString(rt["state"])) != "ready" {
-			writeJSONError(rw, http.StatusBadRequest, "当前算力服务暂未就绪，请联系分享者开启")
+			if effectiveWorkflowShareGPUMode(rec) == WorkflowShareGPUModeDedicated {
+				writeJSONError(rw, http.StatusBadRequest, "当前算力服务暂未就绪，请先启动云端 GPU")
+			} else {
+				writeJSONError(rw, http.StatusBadRequest, "当前算力服务暂未就绪，请联系分享者开启")
+			}
 			return
 		}
 		if isHostBusyWithExclusiveWorkload(rt) {
@@ -4021,7 +4220,9 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			return
 		}
 		hostRuntimeID := strings.TrimSpace(shareAsString(rt["id"]))
-		res, err := w.opts.CallBridge(r.Context(), "comfyui.start", map[string]any{})
+		startPayload := map[string]any{}
+		attachShareEndpoint(startPayload, targetEP)
+		res, err := w.opts.CallBridge(r.Context(), "comfyui.start", startPayload)
 		if err != nil {
 			writeBridgeErr(err)
 			return
@@ -4040,6 +4241,14 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		return
 
 	case "comfyui.input.upload":
+		uploadEP := ""
+		if effectiveWorkflowShareGPUMode(rec) == WorkflowShareGPUModeDedicated {
+			uploadEP = w.shareDedicatedOwnedEndpoint(shareID)
+			if uploadEP == "" {
+				writeJSONError(rw, http.StatusBadRequest, "当前算力服务暂未就绪，请先启动云端 GPU")
+				return
+			}
+		}
 		if releaseUploadSlot == nil {
 			var acquired bool
 			releaseUploadSlot, acquired = w.acquireShareUploadSlot(r.Context())
@@ -4050,7 +4259,9 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			}
 			defer releaseUploadSlot()
 		}
-		res, err := w.opts.CallBridge(r.Context(), "comfyui.input.upload", payload)
+		uploadPayload := cloneShallowMap(payload)
+		attachShareEndpoint(uploadPayload, uploadEP)
+		res, err := w.opts.CallBridge(r.Context(), "comfyui.input.upload", uploadPayload)
 		if err != nil {
 			writeBridgeErr(err)
 			return
@@ -4132,30 +4343,33 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			}
 		}
 
-		// Inspect pre-run host state for exclusive workload / auto_release protection,
+		// Inspect pre-run runtime state for exclusive workload / auto_release protection,
 		// workflow override schema validation, and pre-existing outputs (fail closed).
 		preSnapOK := false
 		var hostRuntimeID string
 		var targetWF map[string]any
 		var preExistingIDs []string
-		snapRaw, snapErr := w.opts.CallBridge(r.Context(), "snapshot", nil)
+		snap, targetEP, snapErr := w.fetchShareRuntimeSnapshot(r.Context(), shareID, rec)
 		if snapErr != nil {
 			writeBridgeErr(snapErr)
 			return
 		}
-		var snap map[string]any
-		if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+		if snap == nil {
 			writeJSONError(rw, http.StatusServiceUnavailable, "无法确认宿主机当前运行状态，请稍后再试")
 			return
 		}
 		preSnapOK = true
 		rt := shareAsMap(snap["runtime"])
 		hostRuntimeID = strings.TrimSpace(shareAsString(rt["id"]))
+		if effectiveWorkflowShareGPUMode(rec) == WorkflowShareGPUModeDedicated && strings.TrimSpace(shareAsString(rt["state"])) != "ready" {
+			writeJSONError(rw, http.StatusBadRequest, "当前算力服务暂未就绪，请先启动云端 GPU")
+			return
+		}
 		if isHostBusyWithExclusiveWorkload(rt) {
 			writeJSONError(rw, http.StatusConflict, "云端算力当前正忙，暂不可执行该操作，请稍后再试")
 			return
 		}
-		if isHostAutoReleaseArmed(rt) {
+		if effectiveWorkflowShareGPUMode(rec) == WorkflowShareGPUModeShared && isHostAutoReleaseArmed(rt) {
 			writeJSONError(rw, http.StatusConflict, "宿主机已开启任务完成后自动释放算力，暂不可新入队")
 			return
 		}
@@ -4199,19 +4413,21 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 				return
 			}
 		}
-		// Allow guest auto_release_after_sync ONLY when this share owns the active GPU
-		// and host Drive is connected; otherwise always set skip_auto_release so guests
+		// Allow guest auto_release_after_sync ONLY in dedicated mode when this share owns
+		// its GPU and Drive is connected; otherwise always set skip_auto_release so guests
 		// never trigger or disarm host workflow_auto_release.
-		ownsActiveGPU := strings.TrimSpace(shareAsString(rt["state"])) == "ready" &&
+		ownsActiveGPU := effectiveWorkflowShareGPUMode(rec) == WorkflowShareGPUModeDedicated &&
+			strings.TrimSpace(shareAsString(rt["state"])) == "ready" &&
 			hostRuntimeID != "" &&
 			w.ownsShareGPU(shareID, hostRuntimeID)
-		if wantAutoRelease && ownsActiveGPU && rec.AllowGPUStart &&
+		if wantAutoRelease && ownsActiveGPU &&
 			shareAsBool(shareAsMap(rt["drive"])["connected"]) &&
 			runtimeSupportsCapability(rt, "comfyui_workflow_auto_release") {
 			cleanPayload["auto_release_after_sync"] = true
 		} else {
 			cleanPayload["skip_auto_release"] = true
 		}
+		attachShareEndpoint(cleanPayload, targetEP)
 
 		res, err := w.opts.CallBridge(r.Context(), "comfyui.run", cleanPayload)
 		if err != nil {
@@ -4268,13 +4484,12 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		return
 
 	case "comfyui.queue.clear":
-		snapRaw, snapErr := w.opts.CallBridge(r.Context(), "snapshot", nil)
+		snap, targetEP, snapErr := w.fetchShareRuntimeSnapshot(r.Context(), shareID, rec)
 		if snapErr != nil {
 			writeBridgeErr(snapErr)
 			return
 		}
-		var snap map[string]any
-		if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+		if snap == nil {
 			writeJSONError(rw, http.StatusServiceUnavailable, "无法确认宿主机当前运行状态，请稍后再试")
 			return
 		}
@@ -4328,9 +4543,11 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			if end > len(ownedQueuedIDs) {
 				end = len(ownedQueuedIDs)
 			}
-			res, err := w.opts.CallBridge(r.Context(), "comfyui.queue.clear", map[string]any{
+			clearPayload := map[string]any{
 				"task_ids": ownedQueuedIDs[start:end],
-			})
+			}
+			attachShareEndpoint(clearPayload, targetEP)
+			res, err := w.opts.CallBridge(r.Context(), "comfyui.queue.clear", clearPayload)
 			if err != nil {
 				writeBridgeErr(err)
 				return
@@ -4369,18 +4586,21 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			return
 		}
 		var hostRuntimeID string
-		snapRaw, snapErr := w.opts.CallBridge(r.Context(), "snapshot", nil)
+		snap, targetEP, snapErr := w.fetchShareRuntimeSnapshot(r.Context(), shareID, rec)
 		if snapErr != nil {
 			writeBridgeErr(snapErr)
 			return
 		}
-		var snap map[string]any
-		if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+		if snap == nil {
 			writeJSONError(rw, http.StatusServiceUnavailable, "无法确认宿主机当前运行状态，请稍后再试")
 			return
 		}
 		rt := shareAsMap(snap["runtime"])
 		hostRuntimeID = strings.TrimSpace(shareAsString(rt["id"]))
+		if effectiveWorkflowShareGPUMode(rec) == WorkflowShareGPUModeDedicated && strings.TrimSpace(shareAsString(rt["state"])) != "ready" {
+			writeJSONError(rw, http.StatusBadRequest, "当前算力服务暂未就绪，请先启动云端 GPU")
+			return
+		}
 		if isHostBusyWithExclusiveWorkload(rt) {
 			writeJSONError(rw, http.StatusConflict, "云端算力当前正忙，暂不可执行该操作，请稍后再试")
 			return
@@ -4388,6 +4608,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		cleanPayload := cloneShallowMap(payload)
 		delete(cleanPayload, "hf_token")
 		cleanPayload["skip_local_cache"] = true
+		attachShareEndpoint(cleanPayload, targetEP)
 		for _, field := range []string{"ref_audio_input_id", "emotion_ref_input_id"} {
 			if rawVal, exists := cleanPayload[field]; exists && rawVal != nil {
 				inputID, ok := rawVal.(string)
@@ -4445,6 +4666,9 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			"preview_id":       previewID,
 			"skip_local_cache": true,
 		}
+		if effectiveWorkflowShareGPUMode(rec) == WorkflowShareGPUModeDedicated {
+			attachShareEndpoint(assetPayload, w.shareDedicatedOwnedEndpoint(shareID))
+		}
 		if offVal, hasOff := payload["offset"]; hasOff {
 			assetPayload["offset"] = offVal
 		}
@@ -4500,6 +4724,9 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			"id":           outID,
 			"runtime_only": true,
 		}
+		if effectiveWorkflowShareGPUMode(rec) == WorkflowShareGPUModeDedicated {
+			attachShareEndpoint(assetPayload, w.shareDedicatedOwnedEndpoint(shareID))
+		}
 		if offsetVal, hasOffset := payload["offset"]; hasOffset {
 			assetPayload["offset"] = offsetVal
 		}
@@ -4532,10 +4759,14 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, http.StatusForbidden, "该作品已被管理员对外分享，暂不可删除")
 			return
 		}
-		res, err := w.opts.CallBridge(r.Context(), "comfyui.output.delete", map[string]any{
+		deletePayload := map[string]any{
 			"id":           outID,
 			"runtime_only": true,
-		})
+		}
+		if effectiveWorkflowShareGPUMode(rec) == WorkflowShareGPUModeDedicated {
+			attachShareEndpoint(deletePayload, w.shareDedicatedOwnedEndpoint(shareID))
+		}
+		res, err := w.opts.CallBridge(r.Context(), "comfyui.output.delete", deletePayload)
 		if err != nil {
 			writeBridgeErr(err)
 			return
@@ -4558,7 +4789,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, http.StatusForbidden, "无权导出该作品文件")
 			return
 		}
-		snapRaw, snapErr := w.opts.CallBridge(r.Context(), "snapshot", nil)
+		snap, targetEP, snapErr := w.fetchShareRuntimeSnapshot(r.Context(), shareID, rec)
 		if snapErr != nil {
 			if errors.Is(snapErr, context.DeadlineExceeded) {
 				writeJSONError(rw, http.StatusGatewayTimeout, sanitizeGuestBridgeError(snapErr.Error()))
@@ -4567,8 +4798,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, http.StatusBadRequest, "宿主机尚未连接云盘，暂不可保存到宿主云盘")
 			return
 		}
-		var snap map[string]any
-		if json.Unmarshal([]byte(snapRaw), &snap) != nil {
+		if snap == nil {
 			writeJSONError(rw, http.StatusBadRequest, "宿主机尚未连接云盘，暂不可保存到宿主云盘")
 			return
 		}
@@ -4612,7 +4842,11 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, http.StatusNotFound, "作品文件不存在或已清理")
 			return
 		}
-		res, err := w.opts.CallBridge(r.Context(), "comfyui.output.export_drive", map[string]any{"id": outID})
+		exportPayload := map[string]any{"id": outID}
+		if !isLocalAPIOut {
+			attachShareEndpoint(exportPayload, targetEP)
+		}
+		res, err := w.opts.CallBridge(r.Context(), "comfyui.output.export_drive", exportPayload)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				writeJSONError(rw, http.StatusGatewayTimeout, sanitizeGuestBridgeError(err.Error()))
@@ -4765,17 +4999,18 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			return
 		}
 		defer w.finishShareFashionModelTask(taskID)
+		var targetEP string
 		if !isAPI {
-			snapRaw, snapErr := w.opts.CallBridge(requestCtx, "snapshot", nil)
+			snap, resolvedEP, snapErr := w.fetchShareRuntimeSnapshot(requestCtx, shareID, rec)
 			if snapErr != nil {
 				writeBridgeErr(snapErr)
 				return
 			}
-			var snap map[string]any
-			if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+			if snap == nil {
 				writeJSONError(rw, http.StatusServiceUnavailable, "无法确认宿主机当前运行状态，请稍后再试")
 				return
 			}
+			targetEP = resolvedEP
 			rt := shareAsMap(snap["runtime"])
 			if strings.TrimSpace(shareAsString(rt["state"])) != "ready" {
 				writeJSONError(rw, http.StatusBadRequest, "当前算力服务暂未就绪，请先启动云端 GPU")
@@ -4817,6 +5052,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		scoped["_share_task_id"] = taskID
 		if !isAPI {
 			scoped["_share_runtime_id"] = hostRuntimeID
+			attachShareEndpoint(scoped, targetEP)
 		}
 		if err := requestCtx.Err(); err != nil {
 			writeBridgeErr(err)
@@ -4873,6 +5109,21 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			return
 		}
 		scoped := map[string]any{"_share_id": shareID}
+		if effectiveWorkflowShareGPUMode(rec) == WorkflowShareGPUModeDedicated {
+			ownedEP := w.shareDedicatedOwnedEndpoint(shareID)
+			if ownedEP == "" {
+				// Dedicated share has no running GPU yet; report gpu_ready=false without probing host GPU.
+				writeJSON(rw, http.StatusOK, map[string]any{
+					"ok":               true,
+					"gpu_ready":        false,
+					"remote_supported": false,
+					"hf_token_ready":   false,
+					"gated_models":     []any{},
+				})
+				return
+			}
+			attachShareEndpoint(scoped, ownedEP)
+		}
 		res, err := w.opts.CallBridge(r.Context(), action, scoped)
 		if err != nil {
 			writeBridgeErr(err)
@@ -4889,6 +5140,14 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		if status, msg := checkShareGPUAllowed(rec, false, false); status != 0 {
 			writeJSONError(rw, status, msg)
 			return
+		}
+		uploadEP := ""
+		if effectiveWorkflowShareGPUMode(rec) == WorkflowShareGPUModeDedicated {
+			uploadEP = w.shareDedicatedOwnedEndpoint(shareID)
+			if uploadEP == "" {
+				writeJSONError(rw, http.StatusBadRequest, "当前算力服务暂未就绪，请先启动云端 GPU")
+				return
+			}
 		}
 		if action != "audio.extract.upload.init" {
 			uid := strings.TrimSpace(shareAsString(payload["upload_id"]))
@@ -4909,6 +5168,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		}
 		scoped := cloneShallowMap(payload)
 		scoped["_share_id"] = shareID
+		attachShareEndpoint(scoped, uploadEP)
 		res, err := w.opts.CallBridge(r.Context(), action, scoped)
 		if err != nil {
 			writeBridgeErr(err)
@@ -4946,13 +5206,12 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			return
 		}
 		defer w.finishShareFashionModelTask(taskID)
-		snapRaw, snapErr := w.opts.CallBridge(requestCtx, "snapshot", nil)
+		snap, targetEP, snapErr := w.fetchShareRuntimeSnapshot(requestCtx, shareID, rec)
 		if snapErr != nil {
 			writeBridgeErr(snapErr)
 			return
 		}
-		var snap map[string]any
-		if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+		if snap == nil {
 			writeJSONError(rw, http.StatusServiceUnavailable, "无法确认宿主机当前运行状态，请稍后再试")
 			return
 		}
@@ -4980,6 +5239,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		scoped["_forbid_loopback"] = forbidLoopback
 		scoped["_share_task_id"] = taskID
 		scoped["_share_runtime_id"] = hostRuntimeID
+		attachShareEndpoint(scoped, targetEP)
 		if err := requestCtx.Err(); err != nil {
 			writeBridgeErr(err)
 			return
@@ -5046,17 +5306,18 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			return
 		}
 		defer w.finishShareFashionModelTask(taskID)
+		var fashionTargetEP string
 		if !isAPI {
-			snapRaw, snapErr := w.opts.CallBridge(requestCtx, "snapshot", nil)
+			snap, resolvedEP, snapErr := w.fetchShareRuntimeSnapshot(requestCtx, shareID, rec)
 			if snapErr != nil {
 				writeBridgeErr(snapErr)
 				return
 			}
-			var snap map[string]any
-			if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+			if snap == nil {
 				writeJSONError(rw, http.StatusServiceUnavailable, "无法确认宿主机当前运行状态，请稍后再试")
 				return
 			}
+			fashionTargetEP = resolvedEP
 			rt := shareAsMap(snap["runtime"])
 			if strings.TrimSpace(shareAsString(rt["state"])) != "ready" {
 				writeJSONError(rw, http.StatusBadRequest, "当前算力服务暂未就绪，请先启动云端 GPU")
@@ -5098,6 +5359,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		scoped["_share_task_id"] = taskID
 		if !isAPI {
 			scoped["_share_runtime_id"] = hostRuntimeID
+			attachShareEndpoint(scoped, fashionTargetEP)
 		}
 		if err := requestCtx.Err(); err != nil {
 			writeBridgeErr(err)
@@ -5297,19 +5559,18 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, status, msg)
 			return
 		}
-		snapRaw, snapErr := w.opts.CallBridge(r.Context(), "snapshot", nil)
+		snap, ownedEP, snapErr := w.fetchShareRuntimeSnapshot(r.Context(), shareID, rec)
 		if snapErr != nil {
 			writeBridgeErr(snapErr)
 			return
 		}
-		var snap map[string]any
-		if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+		if snap == nil {
 			writeJSONError(rw, http.StatusServiceUnavailable, "无法确认宿主机当前运行状态，请稍后再试")
 			return
 		}
 		rt := shareAsMap(snap["runtime"])
-		if strings.TrimSpace(shareAsString(rt["state"])) == "ready" {
-			// Reuse existing running GPU instead of spawning a second instance.
+		if ownedEP != "" && strings.TrimSpace(shareAsString(rt["state"])) == "ready" {
+			// Enforce max 1 dedicated GPU per share by reusing this share's own running instance.
 			writeJSON(rw, http.StatusOK, map[string]any{
 				"ok":     true,
 				"reused": true,
@@ -5317,7 +5578,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			return
 		}
 		if _, running := shareSnapshotOperation(snap); running {
-			writeJSONError(rw, http.StatusConflict, "云端算力正在启动或操作中，请稍候")
+			writeJSONError(rw, http.StatusConflict, "当前正有另一台云端算力正在启动或释放，请稍后再试")
 			return
 		}
 		if !shareAsBool(shareAsMap(snap["account"])["logged_in"]) {
@@ -5490,20 +5751,19 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, status, msg)
 			return
 		}
-		snapRaw, snapErr := w.opts.CallBridge(r.Context(), "snapshot", nil)
+		snap, ownedEP, snapErr := w.fetchShareRuntimeSnapshot(r.Context(), shareID, rec)
 		if snapErr != nil {
 			writeBridgeErr(snapErr)
 			return
 		}
-		var snap map[string]any
-		if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+		if snap == nil {
 			writeJSONError(rw, http.StatusServiceUnavailable, "无法确认宿主机当前运行状态，请稍后再试")
 			return
 		}
 		rt := shareAsMap(snap["runtime"])
 		rtState := strings.TrimSpace(shareAsString(rt["state"]))
 		rtID := strings.TrimSpace(shareAsString(rt["id"]))
-		if rtState != "ready" || rtID == "" || !w.ownsShareGPU(shareID, rtID) {
+		if rtState != "ready" || rtID == "" || ownedEP == "" || rtID != ownedEP || !w.ownsShareGPU(shareID, rtID) {
 			writeJSONError(rw, http.StatusForbidden, "当前 GPU 并非由本分享启动，访客无权停止宿主机算力")
 			return
 		}
@@ -5527,7 +5787,8 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			}
 		}
 		if _, err := w.opts.CallBridge(r.Context(), "runtime.release", map[string]any{
-			"endpoint": rtID,
+			"endpoint":                 rtID,
+			"_share_skip_force_prompt": true,
 		}); err != nil {
 			writeBridgeErr(err)
 			return
@@ -5550,20 +5811,19 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, http.StatusBadRequest, "自动释放开关参数不合法")
 			return
 		}
-		snapRaw, snapErr := w.opts.CallBridge(r.Context(), "snapshot", nil)
+		snap, ownedEP, snapErr := w.fetchShareRuntimeSnapshot(r.Context(), shareID, rec)
 		if snapErr != nil {
 			writeBridgeErr(snapErr)
 			return
 		}
-		var snap map[string]any
-		if json.Unmarshal([]byte(snapRaw), &snap) != nil || snap == nil {
+		if snap == nil {
 			writeJSONError(rw, http.StatusServiceUnavailable, "无法确认宿主机当前运行状态，请稍后再试")
 			return
 		}
 		rt := shareAsMap(snap["runtime"])
 		rtState := strings.TrimSpace(shareAsString(rt["state"]))
 		rtID := strings.TrimSpace(shareAsString(rt["id"]))
-		if rtState != "ready" || rtID == "" || !w.ownsShareGPU(shareID, rtID) {
+		if rtState != "ready" || rtID == "" || ownedEP == "" || rtID != ownedEP || !w.ownsShareGPU(shareID, rtID) {
 			writeJSONError(rw, http.StatusForbidden, "仅本分享启动的 GPU 实例支持设置完成后自动释放")
 			return
 		}
@@ -5575,9 +5835,11 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, http.StatusBadRequest, "宿主机尚未连接云盘，暂不可开启完成后自动释放")
 			return
 		}
-		res, err := w.opts.CallBridge(r.Context(), "comfyui.auto_release", map[string]any{
+		autoRelPayload := map[string]any{
 			"enabled": enabledVal,
-		})
+		}
+		attachShareEndpoint(autoRelPayload, rtID)
+		res, err := w.opts.CallBridge(r.Context(), "comfyui.auto_release", autoRelPayload)
 		if err != nil {
 			writeBridgeErr(err)
 			return

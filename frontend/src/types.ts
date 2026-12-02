@@ -891,6 +891,8 @@ export interface AccountInstance {
   drive_connected?: boolean;
   drive_pending?: number;
   resources?: SystemResources;
+  share_id?: string;
+  share_label?: string;
 }
 export type MonitorSource =
   "none" | "local" | "remote_colabone" | "remote_readonly";
@@ -906,6 +908,8 @@ export interface MonitorOption {
   loaded_model?: string;
   source: Exclude<MonitorSource, "none">;
   state: string;
+  share_id?: string;
+  share_label?: string;
 }
 export interface MonitorSnapshot {
   mode: "auto" | "manual";
@@ -1157,6 +1161,7 @@ export interface ColabOneWorkflowShareSnapshotMeta {
   host_auto_release_armed?: boolean;
   paused?: boolean;
   allow_gpu_use?: boolean;
+  gpu_mode?: "shared" | "dedicated" | string;
   allow_gpu_start?: boolean;
   cu_limit?: number;
   cu_used?: number;

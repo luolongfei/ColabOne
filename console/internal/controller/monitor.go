@@ -223,6 +223,12 @@ func (c *ColabOneController) buildMonitorSnapshot(
 			"source":       optSource,
 			"state":        optState,
 		}
+		if sid := asTrimmedString(item["share_id"]); sid != "" {
+			opt["share_id"] = sid
+		}
+		if slbl := asTrimmedString(item["share_label"]); slbl != "" {
+			opt["share_label"] = slbl
+		}
 		if len(loc) > 0 {
 			opt["location"] = deepCopyMap(loc)
 		}
@@ -928,8 +934,27 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 					curEP := strings.TrimSpace(asString(curRT["id"]))
 					if curEP != "" {
 						if _, stillOwned := sessions[curEP]; !stillOwned {
-							if nextActive := c.activeEndpointFrom(sessions); nextActive != "" {
+							if nextActive := c.activeEndpointFromLocked(sessions); nextActive != "" {
 								c.activateCachedWithSessionsLocked(nextActive, sessions)
+							} else if rtState := asString(curRT["state"]); rtState == "ready" || rtState == "disconnected" || rtState == "releasing" {
+								c.lastHeartbeat = 0
+								c.lastConfig = 0
+								c.lastLegacyKeepalive = 0
+								c.lastCUReleasePoll = 0
+								c.lastCUAutoReleaseAttempt = 0
+								c.remoteWorkflowVersions = make(map[string]float64)
+								c.taskActivity = make(map[string]taskActivitySig)
+								c.taskLogCursor = make(map[string]int64)
+								pendingLogs = c.updateLocked(map[string]any{
+									"runtime":              map[string]any{"state": "stopped"},
+									"models":               c.Presets(),
+									"workflows":            c.mergeWorkflowsLocked(nil),
+									"tts_engines":          c.builtinTtsEngines(),
+									"comfy_outputs":        []any{},
+									"live_avatars":         []map[string]any{},
+									"live_driving_motions": []map[string]any{},
+									"live_catalog":         map[string]any{},
+								})
 							}
 						}
 					}
@@ -1115,6 +1140,24 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 								c.pruneNotifiedTasksForEndpointLocked(activeEP, nil)
 								if nextActive != "" {
 									c.activateCachedWithSessionsLocked(nextActive, remainingSessions)
+								} else {
+									c.lastConfig = 0
+									c.lastLegacyKeepalive = 0
+									c.lastCUReleasePoll = 0
+									c.lastCUAutoReleaseAttempt = 0
+									c.remoteWorkflowVersions = make(map[string]float64)
+									c.taskActivity = make(map[string]taskActivitySig)
+									c.taskLogCursor = make(map[string]int64)
+									_ = c.updateLocked(map[string]any{
+										"runtime":              map[string]any{"state": "stopped"},
+										"models":               c.Presets(),
+										"workflows":            c.mergeWorkflowsLocked(nil),
+										"tts_engines":          c.builtinTtsEngines(),
+										"comfy_outputs":        []any{},
+										"live_avatars":         []map[string]any{},
+										"live_driving_motions": []map[string]any{},
+										"live_catalog":         map[string]any{},
+									})
 								}
 							}
 						}
@@ -1512,6 +1555,10 @@ func (c *ColabOneController) checkCUAutoRelease(ctx context.Context, now float64
 	if c.isShuttingDown(ctx) || c.opBusy.Load() || len(sessions) == 0 {
 		return
 	}
+	if c.activeEndpointFrom(sessions) == "" {
+		// Only share-owned GPUs are running; each share enforces its own independent CU quota.
+		return
+	}
 	if now <= 0 {
 		now = nowUnixFloat()
 	}
@@ -1582,8 +1629,12 @@ func (c *ColabOneController) triggerCUAutoRelease(consumed, cuLimit float64) boo
 				"warning",
 			)
 			sessionsMap := c.vaultSessions()
+			shareOwned := c.shareOwnerSnapshot()
 			eps := make([]string, 0, len(sessionsMap))
 			for ep := range sessionsMap {
+				if shareOwned != nil && shareOwned[ep] != "" {
+					continue
+				}
 				eps = append(eps, ep)
 			}
 			sort.Strings(eps)
@@ -1659,31 +1710,38 @@ func (c *ColabOneController) effectiveMonitorWait() time.Duration {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	rt := asMap(c.data["runtime"])
-	if rt == nil {
-		return wait
-	}
-	for _, rawTask := range asAnySlice(rt["tasks"]) {
-		t := asMap(rawTask)
-		if t == nil || asString(t["state"]) != "running" {
-			continue
+	inspectRT := func(rt map[string]any) {
+		if rt == nil {
+			return
 		}
-		kind := asString(t["kind"])
-		if kind == "comfyui_tts_preview" {
-			if fast := 350 * time.Millisecond; fast < wait {
-				wait = fast
+		for _, rawTask := range asAnySlice(rt["tasks"]) {
+			t := asMap(rawTask)
+			if t == nil || asString(t["state"]) != "running" {
+				continue
 			}
-		} else if kind == "live_start" || kind == "live_build_pack" {
-			if fast := 700 * time.Millisecond; fast < wait {
-				wait = fast
+			kind := asString(t["kind"])
+			if kind == "comfyui_tts_preview" {
+				if fast := 350 * time.Millisecond; fast < wait {
+					wait = fast
+				}
+			} else if kind == "live_start" || kind == "live_build_pack" {
+				if fast := 700 * time.Millisecond; fast < wait {
+					wait = fast
+				}
+			}
+		}
+		if comfy := asMap(rt["comfyui"]); comfy != nil {
+			if pf := asMap(comfy["tts_preview_prefetch"]); pf != nil && asBool(pf["active"]) {
+				if fast := 700 * time.Millisecond; fast < wait {
+					wait = fast
+				}
 			}
 		}
 	}
-	if comfy := asMap(rt["comfyui"]); comfy != nil {
-		if pf := asMap(comfy["tts_preview_prefetch"]); pf != nil && asBool(pf["active"]) {
-			if fast := 700 * time.Millisecond; fast < wait {
-				wait = fast
-			}
+	inspectRT(asMap(c.data["runtime"]))
+	for _, st := range c.instanceStates {
+		if st != nil {
+			inspectRT(st.Runtime)
 		}
 	}
 	return wait

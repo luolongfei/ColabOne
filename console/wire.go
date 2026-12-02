@@ -1253,6 +1253,7 @@ func (w *wireControllerProviderAdapter) Start(ctx context.Context, gpu string, n
 	}
 	return w.p.Start(ctx, gpu, notify, provider.StartOptions{
 		CreateNew:         opts.CreateNew,
+		KeepActive:        opts.KeepActive,
 		RcloneConf:        opts.RcloneConf,
 		OnTelemetry:       opts.OnTelemetry,
 		OnLog:             onLog,

@@ -1751,7 +1751,7 @@ func (p *ColabOneProvider) Allocate(ctx context.Context, gpu string, opts Alloca
 	// Record ownership immediately before readiness/deployment can fail.
 	// If local vault persistence fails, immediately unassign the VM via the
 	// regular non-proxy client so it is never orphaned while billing.
-	if saveErr := p.SaveSession(session, true); saveErr != nil {
+	if saveErr := p.SaveSession(session, !opts.KeepActive); saveErr != nil {
 		var rollbackClient ColabClient
 		if usingAssignProxy {
 			rollbackClient, _ = p.regularClient()
@@ -3024,7 +3024,7 @@ func (p *ColabOneProvider) Start(
 					return nil, errors.New("启动失败且释放未确认。实例记录已保留，请在「远端设备」页立即重试停止实例")
 				}
 			}
-			if previousActive != "" {
+			if !opts.KeepActive && previousActive != "" {
 				for _, ep := range p.ManagedEndpoints() {
 					if ep == previousActive {
 						_, _ = p.SetActive(previousActive)
@@ -3049,6 +3049,7 @@ func (p *ColabOneProvider) Start(
 		AssignProxy:       strings.TrimSpace(opts.AssignProxy),
 		MaxAttempts:       opts.MaxAttempts,
 		UnlimitedAttempts: opts.UnlimitedAttempts,
+		KeepActive:        opts.KeepActive,
 	})
 	if err != nil {
 		return rollback(err)
@@ -3101,7 +3102,7 @@ func (p *ColabOneProvider) Start(
 	if len(initialLoc) > 0 {
 		remote["location"] = initialLoc
 	}
-	if err := p.SaveRemote(remote, true); err != nil {
+	if err := p.SaveRemote(remote, !opts.KeepActive); err != nil {
 		return rollback(err)
 	}
 
@@ -3355,7 +3356,7 @@ func (p *ColabOneProvider) Start(
 		return rollback(errors.New("远端初始化未完成；可查看 Colab 内核日志"))
 	}
 
-	if err := p.SaveRemote(remote, true); err != nil {
+	if err := p.SaveRemote(remote, !opts.KeepActive); err != nil {
 		return rollback(err)
 	}
 	emitLog(opts.OnLog, "远端管理服务引导完成", "远端", "info")

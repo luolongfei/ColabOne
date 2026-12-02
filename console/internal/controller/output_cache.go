@@ -505,23 +505,33 @@ func (c *ColabOneController) pruneOutputFromSnapshot(identity string) {
 	if !reHex32ID.MatchString(cleanID) {
 		return
 	}
+	pruneSlice := func(raw []any) ([]any, bool) {
+		if len(raw) == 0 {
+			return raw, false
+		}
+		filtered := make([]any, 0, len(raw))
+		removed := false
+		for _, item := range raw {
+			if strings.EqualFold(strings.TrimSpace(asString(asMap(item)["id"])), cleanID) {
+				removed = true
+				continue
+			}
+			filtered = append(filtered, item)
+		}
+		return filtered, removed
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	raw := asAnySlice(c.data["comfy_outputs"])
-	if len(raw) == 0 {
-		return
+	if filtered, removed := pruneSlice(asAnySlice(c.data["comfy_outputs"])); removed {
+		c.data["comfy_outputs"] = filtered
 	}
-	filtered := make([]any, 0, len(raw))
-	removed := false
-	for _, item := range raw {
-		if strings.EqualFold(strings.TrimSpace(asString(asMap(item)["id"])), cleanID) {
-			removed = true
+	for _, st := range c.instanceStates {
+		if st == nil {
 			continue
 		}
-		filtered = append(filtered, item)
-	}
-	if removed {
-		c.data["comfy_outputs"] = filtered
+		if filtered, removed := pruneSlice(st.ComfyOutputs); removed {
+			st.ComfyOutputs = filtered
+		}
 	}
 }
 

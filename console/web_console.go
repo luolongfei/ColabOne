@@ -169,6 +169,7 @@ func (d *ColabOneDesktop) initWebConsoleWithFS(
 	if d.bridge != nil {
 		d.bridge.setShareTaskLookupHook(wc.LookupSharedTaskOrOutput)
 		d.bridge.setShareExternalAPIPolicyHook(wc.LookupShareExternalAPIPolicy)
+		d.bridge.setShareLabelLookupHook(wc.LookupShareLabel)
 		d.bridge.setShareMonitorHook(func(ctx context.Context, tick controller.ColabOneShareMonitorTick) {
 			convertTasks := func(source []controller.ColabOneShareMonitorTask) []webconsole.ColabOneShareMonitorTask {
 				tasks := make([]webconsole.ColabOneShareMonitorTask, 0, len(source))

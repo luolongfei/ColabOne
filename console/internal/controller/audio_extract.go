@@ -24,13 +24,21 @@ func (c *ColabOneController) shareAudioExtractTaskTarget(shareID string, payload
 		return "", "", errors.New("分享声音提取任务编号无效")
 	}
 	endpoint := asTrimmedString(payload["_share_runtime_id"])
+	if endpoint == "" {
+		endpoint = asTrimmedString(payload["_share_endpoint"])
+	}
+	if endpoint == "" {
+		return "", "", errors.New("分享使用的算力实例已切换或暂未就绪，请刷新后重试")
+	}
+	if _, exists := c.vaultSessions()[endpoint]; !exists {
+		return "", "", errors.New("分享使用的算力实例已切换或暂未就绪，请刷新后重试")
+	}
 	c.mu.Lock()
-	rt := asMap(c.data["runtime"])
+	rt := c.runtimeForEndpointLocked(endpoint)
 	ready := asString(rt["state"]) == "ready"
-	currentEP := asTrimmedString(rt["id"])
 	supported := runtimeSupportsCapability(rt, colabOneAudioExtractTaskCapability)
 	c.mu.Unlock()
-	if endpoint == "" || !ready || endpoint != currentEP {
+	if !ready {
 		return "", "", errors.New("分享使用的算力实例已切换或暂未就绪，请刷新后重试")
 	}
 	if !supported {
@@ -51,7 +59,12 @@ func (c *ColabOneController) forwardAudioExtractRemotePost(
 	if err != nil {
 		return nil, err
 	}
-	endpoint := strings.TrimSpace(c.activeEndpoint())
+	endpoint := asTrimmedString(payload["_share_endpoint"])
+	if endpoint == "" {
+		endpoint = strings.TrimSpace(c.activeEndpoint())
+	} else if _, exists := c.vaultSessions()[endpoint]; !exists {
+		return nil, errors.New("目标实例已释放")
+	}
 	taskID := ""
 	if shareID != "" && bindShareTask {
 		var pinnedEP string
@@ -150,8 +163,9 @@ func (c *ColabOneController) handleAudioExtractCapabilities(payload map[string]a
 	if err := c.hydrateVaultHFToken(probe); err == nil {
 		hasHFToken = strings.TrimSpace(asString(probe["hf_token"])) != ""
 	}
+	ep := asTrimmedString(payload["_share_endpoint"])
 	c.mu.Lock()
-	rt := asMap(c.data["runtime"])
+	rt := c.runtimeForEndpointLocked(ep)
 	ready := asString(rt["state"]) == "ready"
 	remoteSupported := runtimeSupportsCapability(rt, colabOneAudioExtractCapability)
 	c.mu.Unlock()

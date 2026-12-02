@@ -1578,11 +1578,11 @@ func (c *ColabOneController) handleFashionModelGenerateHero(ctx context.Context,
 	if engine != "colab_qwen21" && engine != "colab_flux2" {
 		return nil, fmt.Errorf("不支持的模特生成引擎：%s", engine)
 	}
-	if err := c.ensureColabModelGenReady(); err != nil {
-		return nil, err
-	}
 	taskID, endpoint, err := c.shareFashionModelTaskTarget(shareID, payload)
 	if err != nil {
+		return nil, err
+	}
+	if err := c.ensureColabModelGenReadyForEndpoint(endpoint); err != nil {
 		return nil, err
 	}
 	steps := 32
@@ -1823,11 +1823,11 @@ func (c *ColabOneController) handleFashionModelGenerateViews(ctx context.Context
 	if engine != "colab_qwen21" && engine != "colab_flux2" {
 		return nil, fmt.Errorf("不支持的模特生成引擎：%s", engine)
 	}
-	if err := c.ensureColabModelGenReady(); err != nil {
-		return nil, err
-	}
 	taskID, endpoint, err := c.shareFashionModelTaskTarget(shareID, payload)
 	if err != nil {
+		return nil, err
+	}
+	if err := c.ensureColabModelGenReadyForEndpoint(endpoint); err != nil {
 		return nil, err
 	}
 	steps := 32
@@ -1882,16 +1882,24 @@ func colabOneFashionShareTaskID(shareID string, payload map[string]any) (string,
 func (c *ColabOneController) shareFashionModelTaskTarget(shareID string, payload map[string]any) (string, string, error) {
 	taskID, err := colabOneFashionShareTaskID(shareID, payload)
 	if err != nil || shareID == "" {
-		return "", "", err
+		return "", asTrimmedString(payload["_share_endpoint"]), err
 	}
 	endpoint := asTrimmedString(payload["_share_runtime_id"])
+	if endpoint == "" {
+		endpoint = asTrimmedString(payload["_share_endpoint"])
+	}
+	if endpoint == "" {
+		return "", "", errors.New("分享使用的算力实例已切换或暂未就绪，请刷新后重试")
+	}
+	if _, exists := c.vaultSessions()[endpoint]; !exists {
+		return "", "", errors.New("分享使用的算力实例已切换或暂未就绪，请刷新后重试")
+	}
 	c.mu.Lock()
-	rt := asMap(c.data["runtime"])
+	rt := c.runtimeForEndpointLocked(endpoint)
 	ready := asString(rt["state"]) == "ready"
-	currentEP := asTrimmedString(rt["id"])
 	supported := runtimeSupportsCapability(rt, colabOneFashionModelTaskCapability)
 	c.mu.Unlock()
-	if endpoint == "" || !ready || endpoint != currentEP {
+	if !ready {
 		return "", "", errors.New("分享使用的算力实例已切换或暂未就绪，请刷新后重试")
 	}
 	if !supported {
@@ -1901,16 +1909,27 @@ func (c *ColabOneController) shareFashionModelTaskTarget(shareID string, payload
 }
 
 func (c *ColabOneController) ensureColabModelGenReady() error {
-	if len(c.vaultSessions()) == 0 {
+	return c.ensureColabModelGenReadyForEndpoint("")
+}
+
+func (c *ColabOneController) ensureColabModelGenReadyForEndpoint(endpoint string) error {
+	sessions := c.vaultSessions()
+	ep := strings.TrimSpace(endpoint)
+	if len(sessions) == 0 || (ep == "" && c.activeEndpointFrom(sessions) == "") {
 		return errors.New("当前尚未启动远端 Colab GPU 实例。你也可以在顶部切换为「火山 Seedream」或「OpenAI」官方 API 直接零显卡生成")
 	}
+	if ep != "" {
+		if _, exists := sessions[ep]; !exists {
+			return errors.New("目标实例已释放")
+		}
+	}
 	c.mu.Lock()
-	rt := deepCopyMap(asMap(c.data["runtime"]))
+	rt := deepCopyMap(c.runtimeForEndpointLocked(ep))
 	c.mu.Unlock()
 	if asString(rt["state"]) != "ready" {
 		return errors.New("远端 Colab GPU 尚未就绪，请等待启动完成或切换为第三方官方 API 直接生成")
 	}
-	if c.remoteExplicitlyLacksCapability(colabOneFashionModelGenCapability) {
+	if c.runtimeExplicitlyLacksCapability(ep, colabOneFashionModelGenCapability) {
 		return errors.New(colabOneFashionModelGenUpgradeHint)
 	}
 	return nil

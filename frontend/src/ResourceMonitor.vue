@@ -306,6 +306,11 @@ const isCpuOnlyOnline = computed<boolean>(
 
 function formatMonitorSourceTag(opt: MonitorOption): string {
   if (opt.managed) {
+    if (opt.share_id) {
+      return opt.share_label
+        ? t("monitor.sourceShareDedicatedLabel", { label: opt.share_label })
+        : t("monitor.sourceShareDedicated");
+    }
     return opt.active
       ? t("monitor.sourceLocalCurrent")
       : t("monitor.sourceLocal");
@@ -333,7 +338,9 @@ function formatMonitorOptionFullTitle(opt: MonitorOption): string {
 
 function formatMonitorTriggerLabel(opt: MonitorOption): string {
   const prefix = opt.managed
-    ? t("monitor.sourceLocal")
+    ? opt.share_id
+      ? t("monitor.sourceShareDedicated")
+      : t("monitor.sourceLocal")
     : opt.source === "remote_colabone"
       ? t("monitor.sourceRemoteColabOne")
       : t("monitor.sourceRemoteReadonly");
@@ -1104,7 +1111,9 @@ const stackedRows = computed<StackedRowItem[]>(() => {
                 class="co-rm-opt-tag"
                 :class="
                   opt.managed
-                    ? 'is-local'
+                    ? opt.share_id
+                      ? 'is-share'
+                      : 'is-local'
                     : opt.source === 'remote_colabone'
                       ? 'is-remote-co'
                       : 'is-remote'
@@ -3300,6 +3309,11 @@ const stackedRows = computed<StackedRowItem[]>(() => {
   color: #059669;
 }
 
+.co-rm-opt-tag.is-share {
+  background: rgba(139, 92, 246, 0.12);
+  color: #7c3aed;
+}
+
 .co-rm-opt-tag.is-remote-co {
   background: rgba(59, 130, 246, 0.12);
   color: #2563eb;
@@ -3346,6 +3360,11 @@ const stackedRows = computed<StackedRowItem[]>(() => {
 :root[data-theme="dark"] .co-rm-opt-tag.is-local {
   background: rgba(52, 211, 153, 0.16);
   color: #34d399;
+}
+
+:root[data-theme="dark"] .co-rm-opt-tag.is-share {
+  background: rgba(167, 139, 250, 0.18);
+  color: #c4b5fd;
 }
 
 :root[data-theme="dark"] .co-rm-opt-tag.is-remote-co {

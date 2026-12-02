@@ -903,8 +903,15 @@ func (c *ColabOneController) fetchOutputAudioBytes(ctx context.Context, outputID
 		return buf, filename, nil
 	}
 
-	// 2. Fallback: pull directly from active remote runtime output store
-	endpoint := strings.TrimSpace(c.activeEndpoint())
+	// 2. Fallback: pull directly from matching live remote runtime output store
+	sessions := c.vaultSessions()
+	c.mu.Lock()
+	foundEP, _, _ := c.findLiveOutputEndpointLocked(sessions, cleanID, false)
+	c.mu.Unlock()
+	endpoint := strings.TrimSpace(foundEP)
+	if endpoint == "" {
+		endpoint = strings.TrimSpace(c.activeEndpoint())
+	}
 	if endpoint == "" {
 		return nil, "", errors.New("未在本地缓存中找到该音频，且当前无运行中的远端 GPU 实例")
 	}

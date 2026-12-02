@@ -66,7 +66,11 @@ import {
   resetColabOneWorkflowShareSnapshotCache,
   type ColabOneWorkflowShareCapabilities,
 } from "./api";
-import { colabOneReportWorkflowSharePresence } from "./colabOneWorkflowShare";
+import {
+  colabOneReportWorkflowSharePresence,
+  normalizeColabOneWorkflowShareGPUMode,
+  type ColabOneWorkflowShareGPUMode,
+} from "./colabOneWorkflowShare";
 import {
   createColabOneSharePresenceTracker,
   type ColabOneShareGuestActivity,
@@ -430,13 +434,19 @@ const sharePaused = computed(() =>
 const shareAllowGpuUse = computed(
   () => shareMeta.value?.allow_gpu_use ?? capabilities.value?.allow_gpu_use ?? true,
 );
-const shareAllowGpuStart = computed(
-  () =>
-    shareAllowGpuUse.value &&
-    (shareMeta.value?.allow_gpu_start ??
-      capabilities.value?.allow_gpu_start ??
-      false),
+const shareGpuMode = computed<ColabOneWorkflowShareGPUMode>(() =>
+  normalizeColabOneWorkflowShareGPUMode(
+    shareMeta.value?.gpu_mode ?? capabilities.value?.gpu_mode,
+    shareMeta.value?.allow_gpu_start ?? capabilities.value?.allow_gpu_start,
+  ),
 );
+const shareIsDedicatedGpu = computed(
+  () => shareAllowGpuUse.value && shareGpuMode.value === "dedicated",
+);
+const shareIsSharedGpu = computed(
+  () => shareAllowGpuUse.value && shareGpuMode.value === "shared",
+);
+const shareAllowGpuStart = computed(() => shareIsDedicatedGpu.value);
 const shareAllowExternalApi = computed(
   () =>
     shareMeta.value?.allow_external_api ??
@@ -1888,7 +1898,11 @@ onUnmounted(() => {
                       {{
                         gpuReady && snapshot.runtime.gpu?.name
                           ? snapshot.runtime.gpu.name
-                          : t("workflowShare.guestGpuIdleTitle")
+                          : shareIsSharedGpu
+                            ? t("workflowShare.guestGpuHostStoppedTitle")
+                            : shareIsDedicatedGpu
+                              ? t("workflowShare.guestGpuDedicatedIdleTitle")
+                              : t("workflowShare.guestGpuIdleTitle")
                       }}
                     </strong>
                     <ATag
@@ -1936,12 +1950,22 @@ onUnmounted(() => {
                       {{ t("workflowShare.guestGpuTagStopped") }}
                     </ATag>
                     <ATag
-                      v-if="gpuReady && shareOwnsActiveGpu"
+                      v-if="gpuReady && shareIsDedicatedGpu && shareOwnsActiveGpu"
                       color="blue"
                       :bordered="false"
                       class="co-share-gpu-tag"
+                      data-testid="workflow-share-gpu-dedicated-badge"
                     >
-                      {{ t("workflowShare.guestGpuOwnedBadge") }}
+                      {{ t("workflowShare.guestGpuDedicatedOwnedBadge") }}
+                    </ATag>
+                    <ATag
+                      v-else-if="gpuReady && shareIsSharedGpu"
+                      color="cyan"
+                      :bordered="false"
+                      class="co-share-gpu-tag"
+                      data-testid="workflow-share-gpu-hosted-badge"
+                    >
+                      {{ t("workflowShare.guestGpuHostedBadge") }}
                     </ATag>
                   </div>
                 </div>
@@ -2081,9 +2105,9 @@ onUnmounted(() => {
               </span>
             </div>
 
-            <!-- Interactive Guest GPU Control Row -->
+            <!-- Interactive Guest GPU Control Row (Dedicated GPU mode only) -->
             <div
-              v-if="shareAllowGpuUse && shareAllowGpuStart"
+              v-if="shareIsDedicatedGpu"
               class="co-share-gpu-controls"
               data-testid="workflow-share-gpu-controls"
             >
@@ -2221,8 +2245,8 @@ onUnmounted(() => {
               !sharePaused &&
               !gpuReady &&
               !shareGpuStarting &&
-              shareAllowGpuUse &&
-              !shareAllowGpuStart
+              shareIsSharedGpu &&
+              !shareCuExhausted
             "
             class="co-share-banner is-offline"
             role="status"
@@ -2233,7 +2257,12 @@ onUnmounted(() => {
             </div>
             <div class="co-share-banner-copy">
               <strong>{{ t("workflowShare.guestOfflineBannerTitle") }}</strong>
-              <p>{{ t("workflowShare.guestOfflineBannerDesc") }}</p>
+              <p>
+                {{ t("workflowShare.guestOfflineBannerDesc") }}
+                <template v-if="shareAllowExternalApi">
+                  {{ t("workflowShare.guestApiFallbackHint") }}
+                </template>
+              </p>
             </div>
           </div>
           <div

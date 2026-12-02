@@ -58,6 +58,7 @@ import {
   createColabOneDefaultWorkflowShareListState,
   fetchColabOneWorkflowShareCapabilities,
   isColabOneWorkflowSharePath,
+  normalizeColabOneWorkflowShareGPUMode,
   normalizeColabOneWorkflowShareDetail,
   normalizeColabOneWorkflowShareListState,
   normalizeColabOneWorkflowShareSummary,
@@ -239,6 +240,7 @@ describe("workflow share state normalization", () => {
       can_copy_link: true,
       paused: false,
       allow_gpu_use: true,
+      gpu_mode: "shared",
       allow_gpu_start: false,
       cu_limit: 0,
       cu_used: 0,
@@ -254,6 +256,45 @@ describe("workflow share state normalization", () => {
       active_task_count: 0,
       owns_active_gpu: false,
     });
+    expect(summary?.gpu_mode).toBe("shared");
+    expect(summary?.allow_gpu_start).toBe(false);
+  });
+
+  it("normalizes gpu_mode consistently from explicit values and legacy allow_gpu_start", () => {
+    expect(normalizeColabOneWorkflowShareGPUMode(undefined, undefined)).toBe(
+      "shared",
+    );
+    expect(normalizeColabOneWorkflowShareGPUMode(undefined, true)).toBe(
+      "dedicated",
+    );
+    expect(normalizeColabOneWorkflowShareGPUMode("DEDICATED", false)).toBe(
+      "dedicated",
+    );
+    expect(normalizeColabOneWorkflowShareGPUMode("shared", true)).toBe(
+      "shared",
+    );
+
+    const dedicatedSummary = normalizeColabOneWorkflowShareSummary({
+      id: "share-ded",
+      workflow_ids: ["wf-1"],
+      ttl_mode: "24h",
+      status: "active",
+      allow_gpu_use: true,
+      gpu_mode: "dedicated",
+    });
+    expect(dedicatedSummary?.gpu_mode).toBe("dedicated");
+    expect(dedicatedSummary?.allow_gpu_start).toBe(true);
+
+    const disabledGpuSummary = normalizeColabOneWorkflowShareSummary({
+      id: "share-off",
+      workflow_ids: ["wf-1"],
+      ttl_mode: "24h",
+      status: "active",
+      allow_gpu_use: false,
+      gpu_mode: "dedicated",
+    });
+    expect(disabledGpuSummary?.gpu_mode).toBe("dedicated");
+    expect(disabledGpuSummary?.allow_gpu_start).toBe(false);
   });
 
   it("normalizes share list state, deduplicates shares, and computes fallback counts", () => {
@@ -419,6 +460,7 @@ describe("workflow share HTTP transport", () => {
       allowed_workflow_ids: ["wf-1", "wf-2"],
       paused: false,
       allow_gpu_use: true,
+      gpu_mode: "shared",
       allow_gpu_start: false,
       allow_external_api: true,
       allow_host_api_keys: false,
