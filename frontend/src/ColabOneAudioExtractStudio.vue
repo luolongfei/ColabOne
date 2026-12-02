@@ -14,6 +14,8 @@ import {
   Textarea as ATextarea,
 } from "ant-design-vue";
 import {
+  PhCaretLeft,
+  PhCaretRight,
   PhCheck,
   PhCrosshair,
   PhFilmStrip,
@@ -31,6 +33,9 @@ import {
   PhUserCircle,
   PhWaveform,
 } from "@phosphor-icons/vue";
+import ColabOneWizardStepper, {
+  type ColabOneWizardStepItem,
+} from "./ColabOneWizardStepper.vue";
 import {
   colabOneApplyAudioToAnimeCast,
   colabOneAudioExtractCapabilities,
@@ -199,6 +204,118 @@ const otherStems = computed(() =>
   extractedStems.value.filter(
     (s) => s.stem.category !== "voice_clone" && !s.stem.is_golden_clip,
   ),
+);
+
+// Guided top stepper state
+type AudioExtractWizardStepId = "media" | "scene" | "visual" | "results";
+const currentStep = ref<AudioExtractWizardStepId>("media");
+const showVisualStep = computed(() =>
+  Boolean(localIsVideo.value || probeResult.value?.has_video || activeFrameDataUrl.value),
+);
+const hasVisualTarget = computed(
+  () =>
+    selectedFaceIds.value.length > 0 ||
+    canvasPoints.value.length > 0 ||
+    Boolean(canvasBox.value) ||
+    Boolean(sam3TextHint.value.trim()),
+);
+const currentSceneModeLabel = computed(() => {
+  const found = SCENE_MODE_OPTIONS.find((m) => m.id === sceneMode.value);
+  return found ? t(found.labelKey) : sceneMode.value;
+});
+
+const wizardSteps = computed<ColabOneWizardStepItem[]>(() => {
+  const steps: ColabOneWizardStepItem[] = [
+    {
+      id: "media",
+      title: t("audioExtract.stepMediaShort"),
+      subtitle: mediaFilename.value || t("audioExtract.stepMediaPendingSub"),
+      done: Boolean(mediaFilename.value || mediaInputId.value),
+      busy: uploading.value,
+    },
+    {
+      id: "scene",
+      title: t("audioExtract.stepSceneShort"),
+      subtitle: `${currentSceneModeLabel.value} · ${
+        qualityTier.value === "ceiling_ensemble"
+          ? t("audioExtract.tierCeilingShort")
+          : t("audioExtract.tierStandardShort")
+      }`,
+      done: Boolean(sceneMode.value),
+      busy: false,
+    },
+  ];
+  if (showVisualStep.value) {
+    steps.push({
+      id: "visual",
+      title: t("audioExtract.stepVisualShort"),
+      subtitle: hasVisualTarget.value
+        ? t("audioExtract.stepVisualReadySub")
+        : t("audioExtract.stepVisualOptionalSub"),
+      optional: true,
+      optionalLabel: t("audioExtract.stepOptionalTag"),
+      done: hasVisualTarget.value,
+      busy: probing.value || sam3Previewing.value,
+    });
+  }
+  steps.push({
+    id: "results",
+    title: t("audioExtract.stepResultsShort"),
+    subtitle:
+      extractedStems.value.length > 0
+        ? t("audioExtract.stepResultsCountSub", {
+            count: String(extractedStems.value.length),
+          })
+        : t("audioExtract.stepResultsPendingSub"),
+    done: extractedStems.value.length > 0,
+    busy: Boolean(props.running),
+  });
+  return steps;
+});
+
+const activeStepId = computed<AudioExtractWizardStepId>(() => {
+  if (wizardSteps.value.some((s) => s.id === currentStep.value)) {
+    return currentStep.value;
+  }
+  return "scene";
+});
+const activeStepIndex = computed(() => {
+  const idx = wizardSteps.value.findIndex((s) => s.id === activeStepId.value);
+  return idx >= 0 ? idx : 0;
+});
+const nextStepMeta = computed(
+  () => wizardSteps.value[activeStepIndex.value + 1] || null,
+);
+
+function goToStep(stepId: string) {
+  if (wizardSteps.value.some((s) => s.id === stepId)) {
+    currentStep.value = stepId as AudioExtractWizardStepId;
+  }
+}
+
+function goPrevStep() {
+  if (activeStepIndex.value > 0) {
+    goToStep(wizardSteps.value[activeStepIndex.value - 1].id);
+  }
+}
+
+function goNextStep() {
+  if (activeStepIndex.value < wizardSteps.value.length - 1) {
+    goToStep(wizardSteps.value[activeStepIndex.value + 1].id);
+  }
+}
+
+watch(
+  () => `${extractedStems.value.length}:${extractedStems.value[0]?.output.id || ""}`,
+  (nextSig, prevSig) => {
+    if (
+      prevSig !== undefined &&
+      nextSig !== prevSig &&
+      extractedStems.value.length > 0
+    ) {
+      currentStep.value = "results";
+    }
+  },
 );
 
 async function refreshCapabilities() {
@@ -424,6 +541,7 @@ function captureCurrentVideoFrame() {
   canvasBox.value = null;
   sam3Preview.value = null;
   visualTab.value = "sam3_canvas";
+  currentStep.value = "visual";
   syncVisualPromptField();
 }
 
@@ -502,6 +620,9 @@ async function runProbeVideo() {
       visualTab.value = "sam3_canvas";
       emit("notify", t("audioExtract.probeNoFaces"), "info");
     }
+    if (res.has_video || res.faces?.length || res.keyframes?.length) {
+      currentStep.value = "visual";
+    }
   } catch (err) {
     emit(
       "notify",
@@ -535,6 +656,7 @@ function selectKeyframe(kf: { time_sec: number; data_url: string }) {
   canvasBox.value = null;
   sam3Preview.value = null;
   visualTab.value = "sam3_canvas";
+  currentStep.value = "visual";
   syncVisualPromptField();
 }
 
@@ -881,8 +1003,31 @@ defineExpose({
       </div>
     </div>
 
+    <!-- Top Compact Guided Wizard Stepper -->
+    <ColabOneWizardStepper
+      :steps="wizardSteps"
+      :active-id="activeStepId"
+      :aria-label="t('audioExtract.wizardAria')"
+      test-id="audio-extract-stepper"
+      step-test-id-prefix="audio-extract-step"
+      compact
+      @select="goToStep"
+    />
+
+    <input
+      ref="fileInputRef"
+      type="file"
+      accept=".mp4,.mov,.mkv,.webm,.m4v,.wav,.flac,.mp3,.ogg,.m4a,video/*,audio/*"
+      class="co-visually-hidden"
+      @change="onFileInputChange"
+    />
+
     <!-- Step 1: Media Import, Local Player & Clip Trim -->
-    <div class="co-ae-card">
+    <div
+      v-show="activeStepId === 'media'"
+      class="co-ae-card"
+      data-testid="audio-extract-panel-media"
+    >
       <div class="co-ae-section-head">
         <span><PhFilmStrip :size="15" /> {{ t("audioExtract.stepMedia") }}</span>
         <div class="co-ae-section-ops">
@@ -912,13 +1057,6 @@ defineExpose({
         </div>
       </div>
 
-      <input
-        ref="fileInputRef"
-        type="file"
-        accept=".mp4,.mov,.mkv,.webm,.m4v,.wav,.flac,.mp3,.ogg,.m4a,video/*,audio/*"
-        class="co-visually-hidden"
-        @change="onFileInputChange"
-      />
       <div
         class="co-ae-dropzone"
         @click="onChooseFileClick"
@@ -1021,7 +1159,11 @@ defineExpose({
     </div>
 
     <!-- Step 2: Scene Mode & Quality Tier Selector -->
-    <div class="co-ae-card">
+    <div
+      v-if="activeStepId === 'scene'"
+      class="co-ae-card"
+      data-testid="audio-extract-panel-scene"
+    >
       <div class="co-ae-section-head">
         <span><PhSparkle :size="15" /> {{ t("audioExtract.stepScene") }}</span>
         <div class="co-ae-tier-switch">
@@ -1082,8 +1224,9 @@ defineExpose({
 
     <!-- Step 3: Dual Visual Interactive Extraction (Face Cards + SAM 3 Canvas) -->
     <div
-      v-if="localIsVideo || probeResult?.has_video || activeFrameDataUrl"
+      v-else-if="activeStepId === 'visual' && showVisualStep"
       class="co-ae-card"
+      data-testid="audio-extract-panel-visual"
     >
       <div class="co-ae-section-head">
         <span>
@@ -1258,6 +1401,21 @@ defineExpose({
         </div>
         <div v-else class="co-ae-empty-visual">
           <p>{{ t("audioExtract.sam3FrameEmptyHint") }}</p>
+          <div class="co-ae-section-ops">
+            <AButton
+              size="small"
+              type="primary"
+              ghost
+              :loading="probing || uploading"
+              :disabled="!gpuReady"
+              @click="runProbeVideo"
+            >
+              {{ t("audioExtract.probeVideoBtn") }}
+            </AButton>
+            <AButton size="small" @click="goToStep('media')">
+              {{ t("audioExtract.stepMediaShort") }}
+            </AButton>
+          </div>
         </div>
         <div v-if="sam3Preview?.ok" class="co-ae-sam3-stats">
           <ATag color="cyan">
@@ -1273,7 +1431,11 @@ defineExpose({
     </div>
 
     <!-- Step 4: Extracted Multi-Stem Result Board with 1-Click Archive to Audio Library -->
-    <div v-if="extractedStems.length > 0" class="co-ae-card">
+    <div
+      v-else-if="activeStepId === 'results'"
+      class="co-ae-card"
+      data-testid="audio-extract-panel-results"
+    >
       <div class="co-ae-section-head">
         <span>
           <PhPlay :size="15" />
@@ -1288,6 +1450,10 @@ defineExpose({
         >
           {{ t("audioLib.openBtn") }}
         </AButton>
+      </div>
+
+      <div v-if="extractedStems.length === 0" class="co-ae-empty-visual">
+        <p>{{ t("audioExtract.stepResultsEmptyHint") }}</p>
       </div>
 
       <div
@@ -1422,6 +1588,33 @@ defineExpose({
         </div>
       </div>
     </div>
+
+    <!-- Compact Step Navigation Footer -->
+    <div class="co-ae-step-nav">
+      <AButton
+        v-if="activeStepIndex > 0"
+        size="small"
+        data-testid="audio-extract-prev-step-btn"
+        @click="goPrevStep"
+      >
+        <template #icon><PhCaretLeft :size="13" /></template>
+        {{ t("audioExtract.stepPrevBtn") }}
+      </AButton>
+      <span v-else />
+      <AButton
+        v-if="nextStepMeta"
+        size="small"
+        type="primary"
+        ghost
+        data-testid="audio-extract-next-step-btn"
+        @click="goNextStep"
+      >
+        {{
+          t("audioExtract.stepNextBtn", { step: nextStepMeta.title })
+        }}
+        <PhCaretRight :size="13" style="margin-left: 3px" />
+      </AButton>
+    </div>
   </div>
 </template>
 
@@ -1431,6 +1624,13 @@ defineExpose({
   flex-direction: column;
   gap: 12px;
   margin-bottom: 14px;
+}
+
+.co-ae-step-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .co-ae-banner {

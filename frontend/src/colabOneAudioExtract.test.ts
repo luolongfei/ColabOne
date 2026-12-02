@@ -1,4 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import {
+  createRenderer,
+  h,
+  nextTick,
+  reactive,
+  ssrContextKey,
+  type Component,
+} from "vue";
+import ColabOneAudioExtractStudio from "./ColabOneAudioExtractStudio.vue";
 import {
   dataUrlToColabOneAudioFile,
   extractColabOneAudioStemsFromOutputs,
@@ -10,6 +19,41 @@ import {
   validateColabOneClipRange,
 } from "./colabOneAudioExtract";
 import type { WorkflowOutput } from "./types";
+
+vi.mock("ant-design-vue", () => ({
+  Alert: {},
+  Button: {},
+  Input: {},
+  InputNumber: {},
+  Popover: {},
+  Progress: {},
+  Select: {},
+  SelectOption: {},
+  Switch: {},
+  Tag: {},
+  Textarea: {},
+}));
+vi.mock("@phosphor-icons/vue", () =>
+  new Proxy(
+    {},
+    {
+      get: () => ({}),
+    },
+  ),
+);
+vi.mock("./ColabOneWizardStepper.vue", () => ({ default: {} }));
+vi.mock("./api", () => ({
+  colabOneApplyAudioToAnimeCast: vi.fn(),
+  colabOneAudioExtractCapabilities: vi.fn().mockResolvedValue(null),
+  colabOneAudioExtractProbe: vi.fn(),
+  colabOneAudioExtractSam3Preview: vi.fn(),
+  colabOneClearAudioExtractCache: vi.fn(),
+  colabOneGetAudioExtractCacheStatus: vi.fn(),
+  colabOneImportOutputToAudioLibrary: vi.fn(),
+  colabOneListAnimeCast: vi.fn().mockResolvedValue([]),
+  colabOneUpdateAudioLibrary: vi.fn(),
+  colabOneUploadAudioExtractMedia: vi.fn(),
+}));
 
 describe("colabOneAudioExtract helpers", () => {
   it("formats media durations accurately", () => {
@@ -109,5 +153,108 @@ describe("colabOneAudioExtract helpers", () => {
     expect(f.name).toBe("voice_clip.wav");
     expect(f.type).toBe("audio/wav");
     expect(f.size).toBe(4);
+  });
+
+  it("drives Audio Extract Studio through 3 audio steps or 4 video steps and jumps to results when stems arrive", async () => {
+    const renderer = createRenderer<object, object>({
+      patchProp() {},
+      insert() {},
+      remove() {},
+      createElement: () => ({}),
+      createText: () => ({}),
+      createComment: () => ({}),
+      setText() {},
+      setElementText() {},
+      parentNode: () => null,
+      nextSibling: () => null,
+    });
+    const props = reactive<{
+      fieldValues: Record<string, string | number | boolean | undefined>;
+      outputs: WorkflowOutput[];
+      getOutputPreviewSrc: (item: WorkflowOutput) => string;
+      gpuReady: boolean;
+      running: boolean;
+    }>({
+      fieldValues: {},
+      outputs: [],
+      getOutputPreviewSrc: () => "",
+      gpuReady: true,
+      running: false,
+    });
+    const bare: Component = {
+      ...(ColabOneAudioExtractStudio as Component),
+      render: () => null,
+    };
+    const app = renderer.createApp({ render: () => h(bare, props) });
+    app.provide(ssrContextKey, { modules: new Set() });
+    app.mount({});
+    const state = (app as any)._instance.subTree.component.setupState;
+
+    // Audio-only flow has 3 steps (no visual canvas step).
+    expect(state.wizardSteps.map((s: any) => s.id)).toEqual([
+      "media",
+      "scene",
+      "results",
+    ]);
+    expect(state.activeStepId).toBe("media");
+
+    // Enabling a video source unlocks the optional 3rd "visual" step.
+    state.localIsVideo = true;
+    await nextTick();
+    expect(state.wizardSteps.map((s: any) => s.id)).toEqual([
+      "media",
+      "scene",
+      "visual",
+      "results",
+    ]);
+    state.goToStep("visual");
+    expect(state.activeStepId).toBe("visual");
+
+    // Removing video cleanly falls back to a valid step.
+    state.localIsVideo = false;
+    await nextTick();
+    expect(state.activeStepId).toBe("scene");
+
+    // Receiving new extracted stem outputs automatically switches to "results".
+    props.outputs = [
+      {
+        id: "out_stem_1",
+        workflow_id: "audio-extract-studio",
+        workflow_name: "Audio Extract",
+        filename: "vocals.wav",
+        extension: "wav",
+        kind: "audio",
+        mime: "audio/wav",
+        size: 1024,
+        elapsed: 5,
+        created_at: 1700000001,
+        task_id: "t2",
+        run_config: {
+          audio_extract_stem: {
+            stem_key: "vocals",
+            label: "主唱干声",
+            category: "voice_clone",
+            is_golden_clip: true,
+          },
+        } as unknown as WorkflowOutput["run_config"],
+      },
+    ];
+    await nextTick();
+    expect(state.activeStepId).toBe("results");
+
+    // Returning to media and receiving a new run with the same stem count still jumps to results.
+    state.goToStep("media");
+    expect(state.activeStepId).toBe("media");
+    props.outputs = [
+      {
+        ...props.outputs[0],
+        id: "out_stem_2",
+        task_id: "t3",
+      },
+    ];
+    await nextTick();
+    expect(state.activeStepId).toBe("results");
+
+    app.unmount();
   });
 });

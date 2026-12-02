@@ -16,6 +16,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -538,12 +539,166 @@ func normalizeOpenAIImageQuality(model, raw string) string {
 	}
 }
 
+type openAIImageCallError struct {
+	statusCode int
+	rawBody    []byte
+	err        error
+}
+
+func (e *openAIImageCallError) Error() string { return e.err.Error() }
+func (e *openAIImageCallError) Unwrap() error { return e.err }
+
+func isOpenAISingleImageOnlyModel(model string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "dall-e-3")
+}
+
+func isOpenAIUnsupportedBatchError(model string, statusCode int, body []byte) bool {
+	if statusCode != http.StatusBadRequest && statusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+	lowBody := strings.ToLower(string(body))
+	if strings.Contains(lowBody, "safety") ||
+		strings.Contains(lowBody, "moderation") ||
+		strings.Contains(lowBody, "content_policy") ||
+		strings.Contains(lowBody, "sensitive") ||
+		strings.Contains(lowBody, "api key") ||
+		strings.Contains(lowBody, "credential") {
+		return false
+	}
+	if isOpenAISingleImageOnlyModel(model) {
+		return true
+	}
+	return strings.Contains(lowBody, "n=1") ||
+		strings.Contains(lowBody, "n must be") ||
+		strings.Contains(lowBody, "must be <= 1") ||
+		strings.Contains(lowBody, "only 1 image") ||
+		strings.Contains(lowBody, "one image") ||
+		strings.Contains(lowBody, "single image") ||
+		strings.Contains(lowBody, `"param":"n"`) ||
+		strings.Contains(lowBody, `"param": "n"`) ||
+		strings.Contains(lowBody, "parameter n") ||
+		strings.Contains(lowBody, `"n"`) ||
+		strings.Contains(lowBody, "`n`") ||
+		strings.Contains(lowBody, "'n'")
+}
+
+// executeOpenAIImageBatch sends a native batched n=Count request first so standard
+// OpenAI endpoints return all candidates in a single round-trip, and automatically
+// tops up remaining images with bounded-concurrency n=1 calls when an OpenAI-compatible
+// gateway or model silently caps responses to fewer than Count images or rejects n>1.
+func executeOpenAIImageBatch(
+	ctx context.Context,
+	model string,
+	count int,
+	singleCall func(callCtx context.Context, n int) ([]ColabOneGeneratedImage, error),
+) ([]ColabOneGeneratedImage, error) {
+	unwrapErr := func(err error) error {
+		var callErr *openAIImageCallError
+		if errors.As(err, &callErr) && callErr.err != nil {
+			return callErr.err
+		}
+		return err
+	}
+	if count <= 1 {
+		imgs, err := singleCall(ctx, 1)
+		return imgs, unwrapErr(err)
+	}
+
+	results := make([]ColabOneGeneratedImage, 0, count)
+	if !isOpenAISingleImageOnlyModel(model) {
+		firstImgs, err := singleCall(ctx, count)
+		if err != nil {
+			var callErr *openAIImageCallError
+			if !errors.As(err, &callErr) || !isOpenAIUnsupportedBatchError(model, callErr.statusCode, callErr.rawBody) {
+				return nil, unwrapErr(err)
+			}
+		} else {
+			if len(firstImgs) >= count {
+				return firstImgs[:count], nil
+			}
+			results = append(results, firstImgs...)
+		}
+	}
+
+	remaining := count - len(results)
+	if remaining <= 0 {
+		return results[:count], nil
+	}
+
+	type slotResult struct {
+		imgs []ColabOneGeneratedImage
+		err  error
+	}
+	slots := make([]slotResult, remaining)
+	maxWorkers := 2
+	if remaining < maxWorkers {
+		maxWorkers = remaining
+	}
+	sem := make(chan struct{}, maxWorkers)
+	var wg sync.WaitGroup
+	for i := 0; i < remaining; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				slots[idx] = slotResult{err: ctx.Err()}
+				return
+			}
+			if ctx.Err() != nil {
+				slots[idx] = slotResult{err: ctx.Err()}
+				return
+			}
+			imgs, callErr := singleCall(ctx, 1)
+			slots[idx] = slotResult{imgs: imgs, err: unwrapErr(callErr)}
+		}(i)
+	}
+	wg.Wait()
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return nil, ctx.Err()
+	}
+
+	var firstErr error
+	for _, slot := range slots {
+		if slot.err != nil && firstErr == nil {
+			firstErr = slot.err
+		}
+		for _, img := range slot.imgs {
+			if len(results) >= count {
+				break
+			}
+			results = append(results, img)
+		}
+	}
+	if len(results) == 0 {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		return nil, errors.New("OpenAI 未返回任何图像数据")
+	}
+	return results, nil
+}
+
 func (c *ColabOneAIProviderClient) callOpenAIImageGenerations(ctx context.Context, profile ColabOneAIProviderProfile, req ColabOneImageGenRequest) ([]ColabOneGeneratedImage, error) {
+	return executeOpenAIImageBatch(ctx, req.Model, req.Count, func(callCtx context.Context, n int) ([]ColabOneGeneratedImage, error) {
+		return c.callOpenAIImageGenerationsOnce(callCtx, profile, req, n)
+	})
+}
+
+func (c *ColabOneAIProviderClient) callOpenAIImageGenerationsOnce(ctx context.Context, profile ColabOneAIProviderProfile, req ColabOneImageGenRequest, n int) ([]ColabOneGeneratedImage, error) {
 	quality := normalizeOpenAIImageQuality(req.Model, req.Quality)
 	payload := map[string]any{
 		"model":   req.Model,
 		"prompt":  req.Prompt,
-		"n":       req.Count,
+		"n":       n,
 		"size":    resolveOpenAIImageSizeForModel(req.Model, req.Width, req.Height),
 		"quality": quality,
 	}
@@ -569,18 +724,39 @@ func (c *ColabOneAIProviderClient) callOpenAIImageGenerations(ctx context.Contex
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, formatAPIError(ColabOneProviderOpenAI, resp.StatusCode, respBytes, profile.APIKey)
+		return nil, &openAIImageCallError{
+			statusCode: resp.StatusCode,
+			rawBody:    respBytes,
+			err:        formatAPIError(ColabOneProviderOpenAI, resp.StatusCode, respBytes, profile.APIKey),
+		}
 	}
 	return c.decodeImageResponsePayload(ctx, ColabOneProviderOpenAI, profile.BaseURL, respBytes)
 }
 
 func (c *ColabOneAIProviderClient) callOpenAIImageEdits(ctx context.Context, profile ColabOneAIProviderProfile, req ColabOneImageGenRequest) ([]ColabOneGeneratedImage, error) {
+	if len(req.References) > 16 {
+		return nil, errors.New("OpenAI 每次请求最多支持 16 张参考图")
+	}
+	if len(req.Mask) > 0 {
+		if err := validateGeneratedImage(req.Mask); err != nil {
+			return nil, fmt.Errorf("编辑蒙版图像无效：%w", err)
+		}
+		if detectImageMIME(req.Mask) != "image/png" {
+			return nil, errors.New("OpenAI 局部编辑蒙版必须为带透明通道的 PNG 图片")
+		}
+	}
+	return executeOpenAIImageBatch(ctx, req.Model, req.Count, func(callCtx context.Context, n int) ([]ColabOneGeneratedImage, error) {
+		return c.callOpenAIImageEditsOnce(callCtx, profile, req, n)
+	})
+}
+
+func (c *ColabOneAIProviderClient) callOpenAIImageEditsOnce(ctx context.Context, profile ColabOneAIProviderProfile, req ColabOneImageGenRequest, n int) ([]ColabOneGeneratedImage, error) {
 	var bodyBuf bytes.Buffer
 	writer := multipart.NewWriter(&bodyBuf)
 
 	_ = writer.WriteField("model", req.Model)
 	_ = writer.WriteField("prompt", req.Prompt)
-	_ = writer.WriteField("n", fmt.Sprintf("%d", req.Count))
+	_ = writer.WriteField("n", fmt.Sprintf("%d", n))
 	_ = writer.WriteField("size", resolveOpenAIImageSizeForModel(req.Model, req.Width, req.Height))
 	quality := normalizeOpenAIImageQuality(req.Model, req.Quality)
 	_ = writer.WriteField("quality", quality)
@@ -589,9 +765,6 @@ func (c *ColabOneAIProviderClient) callOpenAIImageEdits(ctx context.Context, pro
 	}
 
 	refs := req.References
-	if len(refs) > 16 {
-		return nil, errors.New("OpenAI 每次请求最多支持 16 张参考图")
-	}
 	fieldName := "image[]"
 	if len(refs) == 1 {
 		fieldName = "image"
@@ -618,12 +791,6 @@ func (c *ColabOneAIProviderClient) callOpenAIImageEdits(ctx context.Context, pro
 		}
 	}
 	if len(req.Mask) > 0 {
-		if err := validateGeneratedImage(req.Mask); err != nil {
-			return nil, fmt.Errorf("编辑蒙版图像无效：%w", err)
-		}
-		if detectImageMIME(req.Mask) != "image/png" {
-			return nil, errors.New("OpenAI 局部编辑蒙版必须为带透明通道的 PNG 图片")
-		}
 		maskName := strings.TrimSpace(req.MaskFilename)
 		if maskName == "" {
 			maskName = "mask.png"
@@ -661,7 +828,11 @@ func (c *ColabOneAIProviderClient) callOpenAIImageEdits(ctx context.Context, pro
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, formatAPIError(ColabOneProviderOpenAI, resp.StatusCode, respBytes, profile.APIKey)
+		return nil, &openAIImageCallError{
+			statusCode: resp.StatusCode,
+			rawBody:    respBytes,
+			err:        formatAPIError(ColabOneProviderOpenAI, resp.StatusCode, respBytes, profile.APIKey),
+		}
 	}
 	return c.decodeImageResponsePayload(ctx, ColabOneProviderOpenAI, profile.BaseURL, respBytes)
 }

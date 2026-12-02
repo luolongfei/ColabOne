@@ -4,6 +4,7 @@ import {
   Alert as AAlert,
   Button as AButton,
   Checkbox as ACheckbox,
+  Drawer as ADrawer,
   Input as AInput,
   InputNumber as AInputNumber,
   Modal as AModal,
@@ -14,10 +15,13 @@ import {
   Tag as ATag,
 } from "ant-design-vue";
 import {
+  PhArrowCounterClockwise,
   PhArrowDown,
   PhArrowUp,
   PhCaretDown,
+  PhCaretLeft,
   PhCaretRight,
+  PhCheck,
   PhCopy,
   PhFilmSlate,
   PhFloppyDisk,
@@ -25,16 +29,20 @@ import {
   PhImage,
   PhKey,
   PhMagicWand,
+  PhMagnifyingGlass,
   PhMusicNotes,
   PhPaintBrush,
+  PhPencilSimple,
   PhPlay,
   PhPlus,
   PhSlidersHorizontal,
   PhSparkle,
+  PhStack,
   PhTrash,
   PhUploadSimple,
   PhUserFocus,
   PhUserPlus,
+  PhWarningCircle,
 } from "@phosphor-icons/vue";
 import ColabOneAnimeImageEditModal from "./ColabOneAnimeImageEditModal.vue";
 import ColabOneAudioLibraryModal, {
@@ -44,6 +52,9 @@ import ColabOneHelpBadge from "./ColabOneHelpBadge.vue";
 import ColabOneImageLightboxModal, {
   type ColabOneImageLightboxItem,
 } from "./ColabOneImageLightboxModal.vue";
+import ColabOneWizardStepper, {
+  type ColabOneWizardStepItem,
+} from "./ColabOneWizardStepper.vue";
 import {
   colabOneAnimeDirectorBreakdown,
   colabOneClearAnimeCache,
@@ -128,7 +139,13 @@ const batchKfLoading = ref(false);
 const shotBusyMap = ref<Record<string, boolean>>({});
 const submitting = ref(false);
 
-// Progressive disclosure: hide complex engine & per-shot tuning behind clean collapsible sections.
+// Progressive disclosure, guided stepper & saved projects drawer
+type StoryboardWizardStepId = "script" | "shots" | "render";
+const currentStep = ref<StoryboardWizardStepId>("script");
+const scrollBodyRef = ref<HTMLElement | null>(null);
+const projectsDrawerOpen = ref(false);
+const projectSearchQuery = ref("");
+let loadProjectReqId = 0;
 const globalAdvancedOpen = ref(false);
 const shotAdvancedOpenMap = ref<Record<string, boolean>>({});
 
@@ -138,7 +155,6 @@ const directorLanguage = ref<"bilingual_zh_ja" | "zh" | "ja">("bilingual_zh_ja")
 const directorProvider = ref<"auto" | "openai" | "volcengine" | "offline">(
   props.allowExternalApi === false ? "offline" : "auto",
 );
-const directorCollapsed = ref(false);
 const storyPresets = ref<ColabOneAnimeStoryChip[]>([...COLABONE_ANIME_STORY_PRESETS]);
 const aiStoriesLoading = ref(false);
 
@@ -189,6 +205,9 @@ const characterCast = computed(() =>
 );
 const sceneCast = computed(() =>
   castItems.value.filter((c) => c.category === "scene"),
+);
+const propCast = computed(() =>
+  castItems.value.filter((c) => c.category === "prop"),
 );
 
 const proceduralSfxOptions = [
@@ -374,6 +393,131 @@ const totalEstimatedSeconds = computed(() =>
   ),
 );
 
+const keyframesReadyCount = computed(
+  () => project.value.shots.filter((s) => Boolean(s.start_keyframe)).length,
+);
+
+const shotsWithPromptCount = computed(
+  () =>
+    project.value.shots.filter((s) => Boolean((s.visual_prompt || "").trim()))
+      .length,
+);
+
+const totalDialogueLinesCount = computed(() =>
+  project.value.shots.reduce(
+    (sum, s) =>
+      sum +
+      (s.dialogues || []).filter((d) => Boolean((d.text_primary || "").trim()))
+        .length,
+    0,
+  ),
+);
+
+const anyShotBusy = computed(() =>
+  Object.values(shotBusyMap.value).some(Boolean),
+);
+
+const hasDraftContent = computed(() => {
+  const title = (project.value.title || "").trim();
+  const defaultTitle = "第一话 · 2D 动漫新剧集";
+  return (
+    Boolean((project.value.story_outline || "").trim()) ||
+    project.value.shots.length > 1 ||
+    keyframesReadyCount.value > 0 ||
+    shotsWithPromptCount.value > 0 ||
+    totalDialogueLinesCount.value > 0 ||
+    (Boolean(title) && title !== defaultTitle)
+  );
+});
+
+const filteredProjectList = computed(() => {
+  const q = projectSearchQuery.value.trim().toLowerCase();
+  if (!q) return projectList.value;
+  return projectList.value.filter((p) =>
+    `${p.title || ""} ${p.story_outline || ""}`.toLowerCase().includes(q),
+  );
+});
+
+const bgmModeShortLabel = computed(() => {
+  const sc = project.value.scenes[0];
+  if (!sc || sc.bgm_mode === "none") return "无背景音乐";
+  if (sc.bgm_mode === "custom_audio") {
+    return sc.bgm_filename ? "自定义音频" : "待选音频";
+  }
+  return "AI 连续配乐";
+});
+
+const wizardSteps = computed<ColabOneWizardStepItem[]>(() => {
+  const styleShort =
+    project.value.anime_style === "cn_cinematic" ? "国漫厚涂" : "日系赛璐璐";
+  const hasStory = Boolean((project.value.story_outline || "").trim());
+  const shotTotal = project.value.shots.length;
+  const kfReady = keyframesReadyCount.value;
+  return [
+    {
+      id: "script",
+      title: "剧本与全局设定",
+      subtitle: `${styleShort} · ${project.value.aspect_ratio}${hasStory ? " · 已填剧本" : ""}`,
+      done: hasStory || shotsWithPromptCount.value > 0 || kfReady > 0,
+      busy: directorLoading.value,
+    },
+    {
+      id: "shots",
+      title: "分镜与关键帧",
+      subtitle:
+        shotTotal > 0
+          ? `共 ${shotTotal} 镜 · 已备 ${kfReady}/${shotTotal} 帧`
+          : "待拆镜或添加分镜",
+      done: shotTotal > 0 && (kfReady > 0 || shotsWithPromptCount.value > 0),
+      busy: batchKfLoading.value || anyShotBusy.value,
+    },
+    {
+      id: "render",
+      title: "配乐与整集渲染",
+      subtitle: `${bgmModeShortLabel.value} · 约 ${totalEstimatedSeconds.value.toFixed(1)}s`,
+      done: false,
+      busy: submitting.value,
+    },
+  ];
+});
+
+const activeStepId = computed<StoryboardWizardStepId>(() => currentStep.value);
+const activeStepIndex = computed(() => {
+  const idx = wizardSteps.value.findIndex((s) => s.id === activeStepId.value);
+  return idx >= 0 ? idx : 0;
+});
+const activeStepMeta = computed(
+  () => wizardSteps.value[activeStepIndex.value] || wizardSteps.value[0],
+);
+const nextStepMeta = computed(
+  () => wizardSteps.value[activeStepIndex.value + 1] || null,
+);
+const isLastStep = computed(
+  () => activeStepIndex.value >= wizardSteps.value.length - 1,
+);
+
+function goToStep(stepId: string) {
+  currentStep.value =
+    stepId === "shots" || stepId === "render" ? stepId : "script";
+  scrollBodyRef.value?.scrollTo?.({ top: 0, behavior: "smooth" });
+}
+
+function goPrevStep() {
+  if (activeStepIndex.value > 0) {
+    goToStep(wizardSteps.value[activeStepIndex.value - 1].id);
+  }
+}
+
+function goNextStep() {
+  if (activeStepIndex.value < wizardSteps.value.length - 1) {
+    goToStep(wizardSteps.value[activeStepIndex.value + 1].id);
+  }
+}
+
+function openProjectsDrawer() {
+  projectsDrawerOpen.value = true;
+}
+
 const keyframeEngineLabelMap: Record<string, string> = {
   qwen21: "Qwen-2.1",
   minimax_h3: "MiniMax-H3",
@@ -471,7 +615,12 @@ async function refreshWorkspaceData() {
         selectedProjectId.value = "";
       }
     }
-    if (!selectedProjectId.value && projs.length > 0 && !project.value.id) {
+    if (
+      !selectedProjectId.value &&
+      projs.length > 0 &&
+      !project.value.id &&
+      !hasDraftContent.value
+    ) {
       await loadProjectById(projs[0].id);
     }
   } catch (err) {
@@ -492,6 +641,7 @@ watch(
       await refreshWorkspaceData();
     } else {
       lightboxActiveKey.value = null;
+      projectsDrawerOpen.value = false;
     }
   },
 );
@@ -525,14 +675,21 @@ watch(
   },
 );
 
-async function loadProjectById(id: string) {
+async function loadProjectById(
+  id: string,
+  options?: { closeDrawer?: boolean; jumpToShots?: boolean },
+) {
+  const reqId = ++loadProjectReqId;
   if (!id) {
     selectedProjectId.value = "";
     project.value = createDefaultProject();
+    currentStep.value = "script";
+    if (options?.closeDrawer) projectsDrawerOpen.value = false;
     return;
   }
   try {
     const res = await colabOneGetAnimeProject(id);
+    if (reqId !== loadProjectReqId) return;
     if (res?.project) {
       const p = res.project;
       if (!Array.isArray(p.scenes) || p.scenes.length === 0) {
@@ -543,15 +700,31 @@ async function loadProjectById(id: string) {
       }
       project.value = p;
       selectedProjectId.value = p.id;
+      const hasShotContent = p.shots.some((s) =>
+        Boolean((s.visual_prompt || "").trim() || s.start_keyframe),
+      );
+      if (options?.jumpToShots !== false) {
+        currentStep.value = hasShotContent ? "shots" : "script";
+      }
+      if (options?.closeDrawer) {
+        projectsDrawerOpen.value = false;
+      }
     }
   } catch (err) {
+    if (reqId !== loadProjectReqId) return;
     emit("notify", err instanceof Error ? err.message : "打开剧集失败", "error");
   }
 }
 
-function handleNewProject() {
+function handleNewProject(closeDrawer = false) {
+  loadProjectReqId += 1;
   selectedProjectId.value = "";
   project.value = createDefaultProject();
+  currentStep.value = "script";
+  if (closeDrawer) {
+    projectsDrawerOpen.value = false;
+  }
+  scrollBodyRef.value?.scrollTo?.({ top: 0, behavior: "smooth" });
 }
 
 async function handleSaveProject(silent = false): Promise<ColabOneAnimeProjectRecord | null> {
@@ -577,18 +750,25 @@ async function handleSaveProject(silent = false): Promise<ColabOneAnimeProjectRe
   }
 }
 
-async function handleDeleteCurrentProject() {
-  if (!project.value.id) return;
+async function handleDeleteProjectById(id: string) {
+  if (!id) return;
   try {
-    const res = await colabOneDeleteAnimeProject(project.value.id);
+    const res = await colabOneDeleteAnimeProject(id);
     if (Array.isArray(res?.items)) {
       projectList.value = res.items;
     }
-    handleNewProject();
+    if (project.value.id === id) {
+      handleNewProject(false);
+    }
     emit("notify", "已删除该剧集工程", "info");
   } catch (err) {
     emit("notify", err instanceof Error ? err.message : "删除剧集失败", "error");
   }
+}
+
+async function handleDeleteCurrentProject() {
+  if (!project.value.id) return;
+  await handleDeleteProjectById(project.value.id);
 }
 
 function applyStoryPreset(preset: ColabOneAnimeStoryChip) {
@@ -710,10 +890,10 @@ async function handleDirectorBreakdown() {
         };
       });
     }
-    directorCollapsed.value = true;
+    goToStep("shots");
     emit(
       "notify",
-      `AI 导演（${res.provider}${res.model ? `/${res.model}` : ""}）已拆解出 ${project.value.shots.length} 个分镜`,
+      `AI 导演（${res.provider}${res.model ? `/${res.model}` : ""}）已拆解出 ${project.value.shots.length} 个分镜，已进入第 2 步「分镜与关键帧」`,
       "success",
     );
   } catch (err) {
@@ -1328,83 +1508,26 @@ async function handleSyncAndRenderEpisode() {
           <span>{{ t("anime.storyboardTitle") }}</span>
           <ColabOneHelpBadge
             title="小白 3 步快速出片"
-            content="不需要懂复杂参数！只需 3 步就能做出一集 2D 动漫："
+            content="按顶部步骤条顺序操作，3 步就能做出一集 2D 动漫："
             :items="[
-              { label: '第 1 步 · 捏角色（可选）', desc: '点「角色定妆与声优库」先捏好主角外观和声音，全集不换脸。' },
-              { label: '第 2 步 · 拆剧本', desc: '贴一段故事（或点现成示例故事），让 AI 导演自动拆出镜头、台词和配乐。' },
-              { label: '第 3 步 · 渲染成片', desc: '满意后点右上角「同步分镜并一键渲染整集」即可自动合成视频与配音！' }
+              { label: '第 1 步 · 剧本与全局设定', desc: '选好画风与画幅，粘贴故事大纲（或点现成示例故事）让 AI 导演一键拆出分镜与台词。' },
+              { label: '第 2 步 · 分镜与关键帧', desc: '为每个镜头绑定角色定妆照、生成或微调首帧关键帧，编辑对白与镜头动作。' },
+              { label: '第 3 步 · 配乐与整集渲染', desc: '配置场景背景音乐并预览全集摘要，确认后一键渲染整集 MP4！' }
             ]"
-            tip="其余复杂引擎与后处理参数已预设最佳默认值，收纳在「高级配置」中。"
+            tip="已保存的历史剧集收纳在右上角「已保存剧集」抽屉中，随时打开切换或复用。"
           />
         </div>
-        <AButton
-          v-if="!externalApiDisabled"
-          size="small"
-          @click="emit('open-provider-config')"
-        >
-          <template #icon><PhKey :size="13" /></template>
-          配置第三方 API
-        </AButton>
-      </div>
-    </template>
-
-    <div class="co-anime-sb-shell" data-testid="anime-storyboard-modal">
-      <!-- Top Episode & Action Bar -->
-      <header class="co-anime-sb-topbar">
-        <div class="co-anime-sb-proj-controls">
-          <ASelect
-            :value="selectedProjectId || undefined"
-            size="small"
-            class="co-anime-sb-project-select"
-            placeholder="切换已保存剧集工程"
-            :dropdown-match-select-width="false"
-            :loading="loadingProjects"
-            allow-clear
-            @change="(v) => loadProjectById(String(v || ''))"
-          >
-            <ASelectOption
-              v-for="p in projectList"
-              :key="p.id"
-              :value="p.id"
-            >
-              {{ p.title }}（{{ p.shot_count ?? p.shots?.length ?? 0 }} 镜）
-            </ASelectOption>
-          </ASelect>
-
-          <AInput
-            v-model:value="project.title"
-            size="small"
-            class="co-anime-sb-title-input"
-            placeholder="剧集标题"
-          />
-
-          <AButton size="small" @click="handleNewProject">
-            <template #icon><PhPlus :size="13" /></template>
-            {{ t("anime.projectNewBtn") }}
-          </AButton>
+        <div class="co-sb-modal-head-actions">
           <AButton
             size="small"
-            :loading="savingProject"
-            @click="handleSaveProject(false)"
+            class="co-sb-head-drawer-btn"
+            data-testid="storyboard-open-projects-btn"
+            @click="openProjectsDrawer"
           >
-            <template #icon><PhFloppyDisk :size="13" /></template>
-            {{ t("anime.projectSaveBtn") }}
+            <template #icon><PhStack :size="14" weight="duotone" /></template>
+            <span>已保存剧集</span>
+            <span class="co-sb-head-count-pill">{{ projectList.length }}</span>
           </AButton>
-          <APopconfirm
-            v-if="project.id"
-            title="确定删除当前剧集工程？"
-            ok-text="删除"
-            cancel-text="取消"
-            :ok-button-props="{ danger: true }"
-            @confirm="handleDeleteCurrentProject"
-          >
-            <AButton size="small" danger type="text">
-              <template #icon><PhTrash :size="13" /></template>
-            </AButton>
-          </APopconfirm>
-        </div>
-
-        <div class="co-anime-sb-top-actions">
           <AButton
             size="small"
             type="primary"
@@ -1413,25 +1536,111 @@ async function handleSyncAndRenderEpisode() {
             @click="emit('open-cast', { category: 'character', startNew: false })"
           >
             <template #icon><PhUserFocus :size="14" /></template>
-            {{ t("anime.openCastStudioBtn") }}（{{ castItems.length }}）
+            <span>{{ t("anime.openCastStudioBtn") }}</span>
+            <span class="co-sb-head-count-pill">{{ castItems.length }}</span>
           </AButton>
           <AButton v-if="!shareMode" size="small" @click="openCacheManager">
             <template #icon><PhHardDrives :size="14" /></template>
             {{ t("anime.cacheManageBtn") }}
           </AButton>
           <AButton
+            v-if="!externalApiDisabled"
+            size="small"
+            @click="emit('open-provider-config')"
+          >
+            <template #icon><PhKey :size="13" /></template>
+            配置第三方 API
+          </AButton>
+        </div>
+      </div>
+    </template>
+
+    <div class="co-anime-sb-shell" data-testid="anime-storyboard-modal">
+      <!-- Top Full-Width Guided Wizard Stepper -->
+      <ColabOneWizardStepper
+        :steps="wizardSteps"
+        :active-id="activeStepId"
+        aria-label="动漫分镜制作步骤"
+        test-id="anime-sb-stepper"
+        step-test-id-prefix="anime-sb-step"
+        @select="goToStep"
+      />
+
+      <!-- Compact Episode Context Bar -->
+      <header class="co-anime-sb-topbar">
+        <div class="co-anime-sb-proj-controls">
+          <span
+            class="co-sb-mode-pill"
+            :class="project.id ? 'is-edit' : 'is-new'"
+          >
+            {{ project.id ? "已保存剧集" : "新建剧集" }}
+          </span>
+          <AInput
+            v-model:value="project.title"
+            size="small"
+            class="co-anime-sb-title-input"
+            placeholder="剧集标题"
+            data-testid="storyboard-title-input"
+          />
+          <span class="co-sb-step-progress-pill">
+            第 {{ activeStepIndex + 1 }}/{{ wizardSteps.length }} 步 ·
+            {{ activeStepMeta?.title }}
+          </span>
+        </div>
+
+        <div class="co-anime-sb-top-actions">
+          <AButton
+            v-if="Boolean(project.id)"
             size="small"
             type="primary"
-            :loading="submitting"
-            @click="handleSyncAndRenderEpisode"
+            ghost
+            data-testid="storyboard-new-project-btn"
+            @click="handleNewProject(false)"
           >
-            <template #icon><PhPlay :size="14" weight="fill" /></template>
-            {{ t("anime.submitEpisodeBtn") }}
+            <template #icon><PhPlus :size="13" /></template>
+            {{ t("anime.projectNewBtn") }}
           </AButton>
+          <APopconfirm
+            v-else-if="hasDraftContent"
+            title="确定清空当前剧集草稿并重新开始吗？"
+            ok-text="清空重置"
+            cancel-text="取消"
+            :ok-button-props="{ danger: true }"
+            :overlay-style="{ zIndex: 1072 }"
+            @confirm="handleNewProject(false)"
+          >
+            <AButton
+              size="small"
+              type="text"
+              data-testid="storyboard-reset-draft-btn"
+            >
+              <template #icon><PhArrowCounterClockwise :size="13" /></template>
+              重置草稿
+            </AButton>
+          </APopconfirm>
+          <APopconfirm
+            v-if="project.id"
+            title="确定删除当前剧集工程？"
+            ok-text="删除"
+            cancel-text="取消"
+            :ok-button-props="{ danger: true }"
+            :overlay-style="{ zIndex: 1072 }"
+            @confirm="handleDeleteCurrentProject"
+          >
+            <AButton size="small" danger type="text" title="删除当前剧集">
+              <template #icon><PhTrash :size="13" /></template>
+            </AButton>
+          </APopconfirm>
         </div>
       </header>
 
-      <div class="co-anime-sb-scroll-body">
+      <div ref="scrollBodyRef" class="co-anime-sb-scroll-body">
+        <!-- STEP 1: Script, Cast Readiness & Global Config -->
+        <div
+          v-if="activeStepId === 'script'"
+          class="co-sb-step-panel"
+          data-testid="storyboard-panel-script"
+        >
         <!-- Core Beginner Global Config Bar (3 intuitive essentials + Collapsible Advanced Drawer) -->
         <section class="co-anime-sb-global-card">
           <div class="co-anime-sb-core-row">
@@ -1680,7 +1889,28 @@ async function handleSyncAndRenderEpisode() {
           </div>
         </section>
 
-        <!-- Collapsible AI Director Script Breakdown -->
+        <!-- Cast Readiness Summary Strip -->
+        <section class="co-sb-cast-ready-strip">
+          <div class="co-sb-cast-ready-left">
+            <PhUserFocus :size="15" weight="duotone" class="co-sb-accent-icon" />
+            <strong>已备定妆资产</strong>
+            <span class="co-anime-sb-muted">
+              角色 {{ characterCast.length }} · 场景 {{ sceneCast.length }} · 道具 {{ propCast.length }}
+            </span>
+            <span v-if="characterCast.length === 0" class="co-sb-cast-hint">
+              （可选：先定妆主角，AI 拆镜时会自动把角色名与外观绑定进分镜）
+            </span>
+          </div>
+          <AButton
+            size="small"
+            @click="emit('open-cast', { category: 'character', startNew: characterCast.length === 0 })"
+          >
+            <template #icon><PhUserPlus :size="13" /></template>
+            {{ characterCast.length > 0 ? "管理角色与声优" : "去捏主角定妆" }}
+          </AButton>
+        </section>
+
+        <!-- AI Director Script Breakdown -->
         <section class="co-anime-sb-director-box">
           <div class="co-anime-sb-director-head">
             <div class="co-anime-sb-director-title">
@@ -1694,16 +1924,9 @@ async function handleSyncAndRenderEpisode() {
                 自动拆解画面、运镜、中日双语对白、情绪、SFX 与 BGM
               </ATag>
             </div>
-            <AButton
-              size="small"
-              type="link"
-              @click="directorCollapsed = !directorCollapsed"
-            >
-              {{ directorCollapsed ? "展开剧本区" : "收起" }}
-            </AButton>
           </div>
 
-          <div v-if="!directorCollapsed" class="co-anime-sb-director-body">
+          <div class="co-anime-sb-director-body">
             <!-- Quick 1-Click Story Inspiration Chips for Beginners -->
             <div class="co-sb-story-chips-row">
               <span class="co-sb-story-chips-label">试试示例故事：</span>
@@ -1730,7 +1953,7 @@ async function handleSyncAndRenderEpisode() {
 
             <AInput.TextArea
               v-model:value="project.story_outline"
-              :rows="3"
+              :rows="5"
               placeholder="粘贴你的动漫大纲、漫剧剧本或小说片段（也可以直接点上方「试试示例故事」一键体验）"
             />
             <div class="co-anime-sb-director-bar">
@@ -1787,6 +2010,7 @@ async function handleSyncAndRenderEpisode() {
                 type="primary"
                 size="small"
                 :loading="directorLoading"
+                data-testid="storyboard-director-run-btn"
                 @click="handleDirectorBreakdown"
               >
                 <template #icon><PhMagicWand :size="14" /></template>
@@ -1795,91 +2019,23 @@ async function handleSyncAndRenderEpisode() {
             </div>
           </div>
         </section>
+        </div>
 
-        <!-- Scene Continuous BGM Strip -->
-        <section v-if="project.scenes[0]" class="co-anime-sb-bgm-strip">
-          <div class="co-anime-sb-bgm-label">
-            <PhMusicNotes :size="15" weight="duotone" />
-            <strong>场景背景音乐 BGM</strong>
-            <ColabOneHelpBadge
-              title="场景连续背景音乐"
-              content="贯穿整个场景的连续纯音乐配乐，角色开口说话时系统会自动把背景音乐压低（专业闪避混音），不会盖住人声。"
-            />
-          </div>
-          <ASelect
-            v-model:value="project.scenes[0].bgm_mode"
-            size="small"
-            style="width: 196px"
-            :dropdown-match-select-width="false"
-          >
-            <ASelectOption value="ace_step_1_5">
-              AI 自动作曲（推荐）
-            </ASelectOption>
-            <ASelectOption value="custom_audio">上传自定义音乐</ASelectOption>
-            <ASelectOption value="none">无背景音乐</ASelectOption>
-          </ASelect>
-          <AInput
-            v-if="project.scenes[0].bgm_mode === 'ace_step_1_5'"
-            v-model:value="project.scenes[0].bgm_prompt"
-            size="small"
-            class="co-anime-sb-bgm-input"
-            placeholder="配乐风格，如：emotional piano and strings, anime soundtrack, instrumental"
-          />
-          <label
-            v-if="project.scenes[0].bgm_mode === 'ace_step_1_5'"
-            class="co-anime-sb-inline-ctrl"
-          >
-            <span class="co-sb-label-row">
-              <span>节奏 BPM</span>
-              <ColabOneHelpBadge
-                title="BPM（每分钟节拍数）"
-                content="数字越小越舒缓抒情（如 75-95），数字越大越紧凑热血（如 120-160）。"
-              />
-            </span>
-            <AInputNumber
-              v-model:value="project.scenes[0].bgm_bpm"
-              size="small"
-              :min="50"
-              :max="200"
-              style="width: 68px"
-            />
-          </label>
-          <div
-            v-if="project.scenes[0].bgm_mode === 'custom_audio'"
-            class="co-anime-sb-inline-ctrl"
-            style="flex: 1"
-          >
-            <AButton size="small" @click="bgmUploadInputRef?.click()">
-              <template #icon><PhUploadSimple :size="13" /></template>
-              选择音频文件
-            </AButton>
-            <AButton
-              size="small"
-              type="primary"
-              ghost
-              @click="openAudioLibraryForBgm"
-            >
-              <template #icon><PhMusicNotes :size="13" /></template>
-              {{ t("audioLib.pickFromLibraryBtn") }}
-            </AButton>
-            <span class="co-anime-sb-muted">
-              {{ project.scenes[0].bgm_filename || "未选择" }}
-            </span>
-          </div>
-          <input
-            ref="bgmUploadInputRef"
-            type="file"
-            accept="audio/*"
-            style="display: none"
-            @change="onCustomBgmUploadChange"
-          />
-        </section>
-
+        <!-- STEP 2: Storyboard Shot Timeline & Keyframes -->
+        <div
+          v-else-if="activeStepId === 'shots'"
+          class="co-sb-step-panel"
+          data-testid="storyboard-panel-shots"
+        >
         <!-- Storyboard Shot List Toolbar -->
         <div class="co-anime-sb-shots-head">
           <div class="co-anime-sb-shots-meta">
-            <PhFilmSlate :size="16" weight="duotone" />
-            <strong>分镜时间线（共 {{ project.shots.length }} 镜 · 预估约 {{ totalEstimatedSeconds.toFixed(1) }} 秒）</strong>
+            <PhFilmSlate :size="16" weight="duotone" class="co-sb-accent-icon" />
+            <strong>
+              分镜时间线（共 {{ project.shots.length }} 镜 · 已备
+              {{ keyframesReadyCount }}/{{ project.shots.length }} 帧 · 预估约
+              {{ totalEstimatedSeconds.toFixed(1) }} 秒）
+            </strong>
           </div>
           <div class="co-anime-sb-shots-actions">
             <AButton
@@ -2355,6 +2511,196 @@ async function handleSyncAndRenderEpisode() {
             </div>
           </article>
         </div>
+        </div>
+
+        <!-- STEP 3: Scene BGM & Pre-Render Episode Review -->
+        <div
+          v-else-if="activeStepId === 'render'"
+          class="co-sb-step-panel"
+          data-testid="storyboard-panel-render"
+        >
+          <!-- Scene Continuous BGM Strip -->
+          <section v-if="project.scenes[0]" class="co-anime-sb-bgm-strip">
+            <div class="co-anime-sb-bgm-label">
+              <PhMusicNotes :size="15" weight="duotone" class="co-sb-accent-icon" />
+              <strong>场景背景音乐 BGM</strong>
+              <ColabOneHelpBadge
+                title="场景连续背景音乐"
+                content="贯穿整个场景的连续纯音乐配乐，角色开口说话时系统会自动把背景音乐压低（专业闪避混音），不会盖住人声。"
+              />
+            </div>
+            <ASelect
+              v-model:value="project.scenes[0].bgm_mode"
+              size="small"
+              style="width: 196px"
+              :dropdown-match-select-width="false"
+            >
+              <ASelectOption value="ace_step_1_5">
+                AI 自动作曲（推荐）
+              </ASelectOption>
+              <ASelectOption value="custom_audio">上传自定义音乐</ASelectOption>
+              <ASelectOption value="none">无背景音乐</ASelectOption>
+            </ASelect>
+            <AInput
+              v-if="project.scenes[0].bgm_mode === 'ace_step_1_5'"
+              v-model:value="project.scenes[0].bgm_prompt"
+              size="small"
+              class="co-anime-sb-bgm-input"
+              placeholder="配乐风格，如：emotional piano and strings, anime soundtrack, instrumental"
+            />
+            <div
+              v-if="project.scenes[0].bgm_mode === 'ace_step_1_5'"
+              class="co-anime-sb-inline-ctrl"
+            >
+              <span class="co-sb-label-row">
+                <span>节奏 BPM</span>
+                <ColabOneHelpBadge
+                  title="BPM（每分钟节拍数）"
+                  content="数字越小越舒缓抒情（如 75-95），数字越大越紧凑热血（如 120-160）。"
+                />
+              </span>
+              <AInputNumber
+                v-model:value="project.scenes[0].bgm_bpm"
+                size="small"
+                :min="50"
+                :max="200"
+                style="width: 68px"
+              />
+            </div>
+            <div
+              v-if="project.scenes[0].bgm_mode === 'custom_audio'"
+              class="co-anime-sb-inline-ctrl"
+              style="flex: 1"
+            >
+              <AButton size="small" @click="bgmUploadInputRef?.click()">
+                <template #icon><PhUploadSimple :size="13" /></template>
+                选择音频文件
+              </AButton>
+              <AButton
+                size="small"
+                type="primary"
+                ghost
+                @click="openAudioLibraryForBgm"
+              >
+                <template #icon><PhMusicNotes :size="13" /></template>
+                {{ t("audioLib.pickFromLibraryBtn") }}
+              </AButton>
+              <span class="co-anime-sb-muted">
+                {{ project.scenes[0].bgm_filename || "未选择" }}
+              </span>
+            </div>
+          </section>
+
+          <!-- Pre-render Episode Summary & Keyframe Filmstrip -->
+          <section class="co-sb-render-summary">
+            <div class="co-sb-render-summary-head">
+              <div class="co-sb-render-summary-title">
+                <PhFilmSlate :size="16" weight="duotone" class="co-sb-accent-icon" />
+                <strong>整集渲染前确认</strong>
+              </div>
+              <div class="co-sb-render-summary-links">
+                <AButton size="small" type="link" @click="goToStep('script')">
+                  <template #icon><PhPencilSimple :size="12" /></template>
+                  调整画风与全局设定
+                </AButton>
+                <AButton size="small" type="link" @click="goToStep('shots')">
+                  <template #icon><PhPencilSimple :size="12" /></template>
+                  返回修改分镜
+                </AButton>
+              </div>
+            </div>
+
+            <div class="co-sb-metrics-grid">
+              <div class="co-sb-metric-card">
+                <span class="co-sb-metric-label">剧集与画风</span>
+                <strong class="co-sb-metric-val">
+                  {{ project.title || "未命名剧集" }}
+                </strong>
+                <span class="co-sb-metric-sub">
+                  {{ project.anime_style === "cn_cinematic" ? "国漫厚涂光影" : "日系赛璐璐" }}
+                  · {{ project.aspect_ratio }} · {{ project.target_fps || 24 }}fps
+                </span>
+              </div>
+              <div class="co-sb-metric-card">
+                <span class="co-sb-metric-label">分镜与总时长</span>
+                <strong class="co-sb-metric-val">
+                  {{ project.shots.length }} 个镜头
+                </strong>
+                <span class="co-sb-metric-sub">
+                  预估约 {{ totalEstimatedSeconds.toFixed(1) }} 秒 ·
+                  {{ totalDialogueLinesCount }} 条配音对白
+                </span>
+              </div>
+              <div class="co-sb-metric-card">
+                <span class="co-sb-metric-label">首帧关键帧就绪</span>
+                <strong class="co-sb-metric-val">
+                  {{ keyframesReadyCount }} / {{ project.shots.length }} 帧
+                </strong>
+                <span class="co-sb-metric-sub">
+                  {{
+                    keyframesReadyCount === project.shots.length
+                      ? "全部镜头已锁图，直接合成视频"
+                      : "未生成帧将在云端渲染时自动补画"
+                  }}
+                </span>
+              </div>
+              <div class="co-sb-metric-card">
+                <span class="co-sb-metric-label">配乐与后期管线</span>
+                <strong class="co-sb-metric-val">
+                  {{ bgmModeShortLabel }}
+                </strong>
+                <span class="co-sb-metric-sub" :title="globalAdvancedSummary">
+                  {{ globalAdvancedSummary }}
+                </span>
+              </div>
+            </div>
+
+            <AAlert
+              v-if="!canUseGpu"
+              type="warning"
+              show-icon
+              message="当前云端 GPU 尚未就绪：点击渲染前请先启动 Colab GPU 实例；现在可以先保存剧集草稿。"
+            />
+            <AAlert
+              v-else-if="keyframesReadyCount < project.shots.length"
+              type="info"
+              show-icon
+              :message="`还有 ${project.shots.length - keyframesReadyCount} 个分镜未预生成首帧关键帧：直接点击下方「同步分镜并一键渲染整集」会在云端自动补齐，也可以先回到第 2 步逐镜预画精修。`"
+            />
+
+            <div class="co-sb-filmstrip">
+              <div
+                v-for="(shot, idx) in project.shots"
+                :key="shot.shot_id + '_rev_' + idx"
+                class="co-sb-filmstrip-card"
+              >
+                <div class="co-sb-filmstrip-thumb">
+                  <img
+                    v-if="shot.start_keyframe"
+                    :src="shot.start_keyframe"
+                    :alt="shot.title"
+                    class="co-anime-kf-img"
+                    @click="lightboxActiveKey = `start-${idx}`"
+                  />
+                  <div v-else class="co-sb-filmstrip-empty">
+                    <PhImage :size="18" />
+                    <span>渲染时自动生成</span>
+                  </div>
+                  <span class="co-sb-filmstrip-badge">#{{ idx + 1 }}</span>
+                </div>
+                <div class="co-sb-filmstrip-meta">
+                  <strong :title="shot.title || shot.shot_id">
+                    {{ shot.title || `镜头 ${idx + 1}` }}
+                  </strong>
+                  <span>
+                    {{ shotTypeShortLabel(shot.shot_type) }} ·
+                    {{ Number(shot.duration_seconds || 4).toFixed(1) }}s
+                  </span>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
 
         <input
           ref="kfUploadInputRef"
@@ -2370,8 +2716,171 @@ async function handleSyncAndRenderEpisode() {
           style="display: none"
           @change="onCustomSfxUploadChange"
         />
+        <input
+          ref="bgmUploadInputRef"
+          type="file"
+          accept="audio/*"
+          style="display: none"
+          @change="onCustomBgmUploadChange"
+        />
       </div>
+
+      <!-- Pinned Stepper Footer -->
+      <footer class="co-anime-sb-footer">
+        <div class="co-anime-sb-footer-left">
+          <AButton @click="emit('update:open', false)">关闭</AButton>
+          <AButton
+            :loading="savingProject"
+            data-testid="storyboard-save-project-btn"
+            @click="handleSaveProject(false)"
+          >
+            <template #icon><PhFloppyDisk :size="14" /></template>
+            {{ t("anime.projectSaveBtn") }}
+          </AButton>
+        </div>
+        <div class="co-anime-sb-footer-right">
+          <AButton
+            v-if="activeStepIndex > 0"
+            data-testid="storyboard-prev-step-btn"
+            @click="goPrevStep"
+          >
+            <template #icon><PhCaretLeft :size="14" /></template>
+            上一步
+          </AButton>
+          <AButton
+            v-if="activeStepId === 'shots' && project.shots.length > 0"
+            :loading="submitting"
+            data-testid="storyboard-quick-render-btn"
+            @click="handleSyncAndRenderEpisode"
+          >
+            <template #icon><PhPlay :size="13" weight="fill" /></template>
+            直接渲染整集
+          </AButton>
+          <AButton
+            v-if="!isLastStep"
+            type="primary"
+            data-testid="storyboard-next-step-btn"
+            @click="goNextStep"
+          >
+            下一步：{{ nextStepMeta?.title }}
+            <PhCaretRight :size="14" style="margin-left: 4px" />
+          </AButton>
+          <AButton
+            v-else
+            type="primary"
+            :loading="submitting"
+            data-testid="storyboard-submit-episode-btn"
+            @click="handleSyncAndRenderEpisode"
+          >
+            <template #icon><PhPlay :size="14" weight="fill" /></template>
+            {{ t("anime.submitEpisodeBtn") }}
+          </AButton>
+        </div>
+      </footer>
     </div>
+
+    <!-- Slide-Over Saved Episodes Drawer -->
+    <ADrawer
+      v-model:open="projectsDrawerOpen"
+      placement="right"
+      :width="'min(92vw, 440px)'"
+      :z-index="1062"
+      :root-style="{ zIndex: 1062 }"
+      root-class-name="co-anime-sb-projects-drawer-root"
+    >
+      <template #title>
+        <div class="co-sb-drawer-title">
+          <PhStack :size="17" weight="duotone" class="co-sb-accent-icon" />
+          <span>已保存剧集工程</span>
+          <span class="co-sb-head-count-pill">{{ projectList.length }}</span>
+        </div>
+      </template>
+      <template #extra>
+        <AButton
+          size="small"
+          type="primary"
+          ghost
+          data-testid="storyboard-drawer-new-btn"
+          @click="handleNewProject(true)"
+        >
+          <template #icon><PhPlus :size="13" /></template>
+          {{ t("anime.projectNewBtn") }}
+        </AButton>
+      </template>
+
+      <div class="co-sb-drawer-body" data-testid="storyboard-projects-drawer">
+        <AInput
+          v-model:value="projectSearchQuery"
+          size="small"
+          allow-clear
+          placeholder="搜索已保存剧集标题或剧本..."
+        >
+          <template #prefix><PhMagnifyingGlass :size="13" /></template>
+        </AInput>
+
+        <div v-if="loadingProjects" class="co-sb-drawer-empty">
+          正在加载剧集工程列表...
+        </div>
+        <div
+          v-else-if="filteredProjectList.length === 0"
+          class="co-sb-drawer-empty"
+        >
+          <PhWarningCircle :size="24" weight="duotone" />
+          <p>
+            {{
+              projectList.length === 0
+                ? "暂无已保存剧集。按顶部步骤完成剧本拆镜后，点击左下角「保存剧集」即可收纳到这里。"
+                : "未找到匹配的剧集工程。"
+            }}
+          </p>
+        </div>
+        <div v-else class="co-sb-drawer-list">
+          <div
+            v-for="p in filteredProjectList"
+            :key="p.id"
+            class="co-sb-drawer-card"
+            :class="{ 'is-active': p.id === project.id }"
+            :data-testid="`storyboard-project-item-${p.id}`"
+            @click="loadProjectById(p.id, { closeDrawer: true, jumpToShots: true })"
+          >
+            <div class="co-sb-drawer-card-head">
+              <strong class="co-sb-drawer-card-title" :title="p.title">
+                {{ p.title || "未命名剧集" }}
+              </strong>
+              <div class="co-sb-drawer-card-ops" @click.stop>
+                <ATag v-if="p.id === project.id" color="blue" :bordered="false" class="co-sb-mini-tag">
+                  <PhCheck :size="11" /> 编辑中
+                </ATag>
+                <APopconfirm
+                  title="确定删除该剧集工程？"
+                  ok-text="删除"
+                  cancel-text="取消"
+                  :ok-button-props="{ danger: true }"
+                  :overlay-style="{ zIndex: 1072 }"
+                  @confirm="handleDeleteProjectById(p.id)"
+                >
+                  <AButton size="small" type="text" danger title="删除剧集">
+                    <template #icon><PhTrash :size="13" /></template>
+                  </AButton>
+                </APopconfirm>
+              </div>
+            </div>
+            <div class="co-sb-drawer-card-tags">
+              <ATag class="co-sb-mini-tag">
+                {{ p.shot_count ?? p.shots?.length ?? 0 }} 镜
+              </ATag>
+              <ATag class="co-sb-mini-tag">
+                {{ p.anime_style === "cn_cinematic" ? "国漫厚涂" : "日系赛璐璐" }}
+              </ATag>
+              <ATag class="co-sb-mini-tag">{{ p.aspect_ratio || "16:9" }}</ATag>
+            </div>
+            <p v-if="p.story_outline" class="co-sb-drawer-card-desc">
+              {{ p.story_outline }}
+            </p>
+          </div>
+        </div>
+      </div>
+    </ADrawer>
 
     <ColabOneAudioLibraryModal
       v-model:open="audioLibPickerOpen"
@@ -2521,6 +3030,7 @@ async function handleSyncAndRenderEpisode() {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  flex-wrap: wrap;
   padding-right: 28px;
 }
 
@@ -2529,6 +3039,337 @@ async function handleSyncAndRenderEpisode() {
   align-items: center;
   gap: 6px;
   font-weight: 600;
+}
+
+.co-sb-modal-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.co-sb-head-drawer-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.co-sb-head-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  margin-left: 3px;
+  border-radius: 999px;
+  background: var(--co-soft-hover);
+  color: var(--co-secondary-text);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.co-sb-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.co-sb-mode-pill.is-new {
+  background: var(--co-selected);
+  color: var(--co-accent-strong);
+  border: 1px solid var(--co-accent);
+}
+
+.co-sb-mode-pill.is-edit {
+  background: var(--co-soft-hover);
+  color: var(--co-text);
+  border: 1px solid var(--co-border);
+}
+
+.co-sb-step-progress-pill {
+  font-size: 12px;
+  color: var(--co-muted);
+  white-space: nowrap;
+}
+
+.co-sb-step-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.co-sb-cast-ready-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  font-size: 12.5px;
+}
+
+.co-sb-cast-ready-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.co-sb-cast-hint {
+  font-size: 11.5px;
+  color: var(--co-muted);
+}
+
+.co-sb-render-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+}
+
+.co-sb-render-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-sb-render-summary-title,
+.co-sb-render-summary-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.co-sb-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.co-sb-metric-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--co-border);
+  background: var(--co-subtle);
+  min-width: 0;
+}
+
+.co-sb-metric-label {
+  font-size: 11.5px;
+  color: var(--co-muted);
+}
+
+.co-sb-metric-val {
+  font-size: 13.5px;
+  color: var(--co-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.co-sb-metric-sub {
+  font-size: 11.5px;
+  color: var(--co-secondary-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.co-sb-filmstrip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 10px;
+}
+
+.co-sb-filmstrip-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--co-border);
+  background: var(--co-subtle);
+  min-width: 0;
+}
+
+.co-sb-filmstrip-thumb {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.co-sb-filmstrip-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--co-muted);
+}
+
+.co-sb-filmstrip-badge {
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.72);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.co-sb-filmstrip-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--co-secondary-text);
+}
+
+.co-sb-filmstrip-meta strong {
+  color: var(--co-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.co-anime-sb-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--co-border);
+  flex-shrink: 0;
+}
+
+.co-anime-sb-footer-left,
+.co-anime-sb-footer-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-sb-drawer-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.co-sb-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.co-sb-drawer-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 36px 16px;
+  text-align: center;
+  color: var(--co-muted);
+  font-size: 12.5px;
+}
+
+.co-sb-drawer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.co-sb-drawer-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.co-sb-drawer-card:hover {
+  border-color: var(--co-accent);
+  background: var(--co-soft-hover);
+}
+
+.co-sb-drawer-card.is-active {
+  border-color: var(--co-accent);
+  background: var(--co-selected);
+}
+
+.co-sb-drawer-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.co-sb-drawer-card-title {
+  font-size: 13.5px;
+  color: var(--co-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-sb-drawer-card-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.co-sb-drawer-card-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.co-sb-drawer-card-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--co-secondary-text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .co-sb-accent-icon {
@@ -3113,7 +3954,8 @@ async function handleSyncAndRenderEpisode() {
 
 @media (max-width: 1080px) {
   .co-anime-sb-core-row,
-  .co-anime-sb-global-advanced {
+  .co-anime-sb-global-advanced,
+  .co-sb-metrics-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -3129,7 +3971,8 @@ async function handleSyncAndRenderEpisode() {
 
 @media (max-width: 560px) {
   .co-anime-sb-core-row,
-  .co-anime-sb-global-advanced {
+  .co-anime-sb-global-advanced,
+  .co-sb-metrics-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 

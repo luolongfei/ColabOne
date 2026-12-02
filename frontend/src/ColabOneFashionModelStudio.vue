@@ -4,15 +4,20 @@ import {
   Alert as AAlert,
   Button as AButton,
   Checkbox as ACheckbox,
+  Drawer as ADrawer,
   Input as AInput,
   Modal as AModal,
+  Popconfirm as APopconfirm,
   Progress as AProgress,
   Select as ASelect,
   SelectOption as ASelectOption,
   Tag as ATag,
 } from "ant-design-vue";
 import {
+  PhArrowCounterClockwise,
   PhArrowsClockwise,
+  PhCaretLeft,
+  PhCaretRight,
   PhCheck,
   PhCheckCircle,
   PhClock,
@@ -21,11 +26,13 @@ import {
   PhKey,
   PhMagicWand,
   PhMagnifyingGlassPlus,
+  PhPencilSimple,
   PhShuffle,
   PhSparkle,
   PhSpinnerGap,
   PhTrash,
   PhUserFocus,
+  PhWarningCircle,
 } from "@phosphor-icons/vue";
 import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import {
@@ -35,6 +42,9 @@ import {
 import ColabOneImageLightboxModal, {
   type ColabOneImageLightboxItem,
 } from "./ColabOneImageLightboxModal.vue";
+import ColabOneWizardStepper, {
+  type ColabOneWizardStepItem,
+} from "./ColabOneWizardStepper.vue";
 import { colabOneCommand } from "./api";
 import {
   formatColabOneDuration,
@@ -66,6 +76,7 @@ export interface ColabOneAppliedModelView {
 }
 
 type StudioTab = "create" | "library";
+type ModelWizardStepId = "setup" | "hero" | "views";
 type ModelEngineId =
   "colab_qwen21" | "colab_flux2" | "api_volcengine" | "api_openai";
 
@@ -98,6 +109,9 @@ const emit = defineEmits<{
 }>();
 
 const activeTab = ref<StudioTab>("create");
+const currentStep = ref<ModelWizardStepId>("setup");
+const stepScrollRef = ref<HTMLElement | null>(null);
+const libraryDrawerOpen = ref(false);
 const selectedEngine = ref<ModelEngineId>("colab_qwen21");
 const selectedAudience = ref<ColabOneFashionAudienceId>("kids_young");
 const heroCount = ref<number>(2);
@@ -566,6 +580,136 @@ const allCurrentViewsForApply = computed<ColabOneAppliedModelView[]>(() => {
   return out.slice(0, 6);
 });
 
+const currentEngineTitle = computed(
+  () =>
+    engineOptions.value.find((e) => e.id === selectedEngine.value)?.title ||
+    selectedEngine.value,
+);
+
+const currentAudienceLabel = computed(() => {
+  const item = audienceOptions.find((a) => a.id === selectedAudience.value);
+  return item ? t(item.labelKey) : "";
+});
+
+const hasDraftContent = computed(() =>
+  Boolean(
+    promptZh.value.trim() ||
+      promptEn.value.trim() ||
+      modelName.value.trim() ||
+      heroCandidates.value.length > 0 ||
+      generatedViews.value.length > 0,
+  ),
+);
+
+const wizardSteps = computed<ColabOneWizardStepItem[]>(() => {
+  const hasPrompt = Boolean(promptZh.value.trim() || promptEn.value.trim());
+  const heroCountReady = heroCandidates.value.length;
+  return [
+    {
+      id: "setup",
+      title: t("comfy.fashionModelStepSetupTitle"),
+      subtitle: hasPrompt
+        ? `${currentEngineTitle.value} · ${currentAudienceLabel.value}`
+        : t("comfy.fashionModelStepSetupEmptySub"),
+      done: hasPrompt,
+      busy: aiExpandLoading.value || aiChipsLoading.value,
+    },
+    {
+      id: "hero",
+      title: t("comfy.fashionModelStepHeroTitle"),
+      subtitle:
+        heroCountReady > 0
+          ? t("comfy.fashionModelStepHeroReadySub", {
+              count: String(heroCountReady),
+            })
+          : t("comfy.fashionModelStepHeroPendingSub"),
+      done: Boolean(selectedHero.value),
+      busy: heroGenerating.value || remoteGenActive.value,
+    },
+    {
+      id: "views",
+      title: t("comfy.fashionModelStepViewsTitle"),
+      optional: true,
+      optionalLabel: t("comfy.fashionModelStepOptionalTag"),
+      subtitle:
+        generatedViews.value.length > 0
+          ? t("comfy.fashionModelStepViewsCountSub", {
+              count: String(allCurrentViewsForApply.value.length),
+            })
+          : selectedHero.value
+            ? t("comfy.fashionModelStepViewsOptionalSub")
+            : t("comfy.fashionModelStepViewsNeedHeroSub"),
+      done: generatedViews.value.length > 0,
+      busy:
+        viewsGenerating.value ||
+        Boolean(regenRoleBusy.value) ||
+        savingToLibrary.value,
+    },
+  ];
+});
+
+const activeStepId = computed<ModelWizardStepId>(() => currentStep.value);
+const activeStepIndex = computed(() => {
+  const idx = wizardSteps.value.findIndex((s) => s.id === activeStepId.value);
+  return idx >= 0 ? idx : 0;
+});
+const nextStepMeta = computed(
+  () => wizardSteps.value[activeStepIndex.value + 1] || null,
+);
+const isLastStep = computed(
+  () => activeStepIndex.value >= wizardSteps.value.length - 1,
+);
+
+function goToStep(stepId: string) {
+  currentStep.value =
+    stepId === "hero" || stepId === "views" ? stepId : "setup";
+  stepScrollRef.value?.scrollTo?.({ top: 0, behavior: "smooth" });
+}
+
+function goPrevStep() {
+  if (activeStepIndex.value > 0) {
+    goToStep(wizardSteps.value[activeStepIndex.value - 1].id);
+  }
+}
+
+function goNextStep() {
+  if (activeStepIndex.value < wizardSteps.value.length - 1) {
+    goToStep(wizardSteps.value[activeStepIndex.value + 1].id);
+  }
+}
+
+function openLibraryDrawer() {
+  activeTab.value = "library";
+  libraryDrawerOpen.value = true;
+  void loadLibrary();
+}
+
+function closeLibraryDrawer() {
+  libraryDrawerOpen.value = false;
+  activeTab.value = "create";
+}
+
+function resetDraft() {
+  if (creationBusy.value) return;
+  promptZh.value = "";
+  promptEn.value = "";
+  viewPrompts.value = {};
+  modelName.value = "";
+  safetyNote.value = "";
+  heroCandidates.value = [];
+  selectedHeroId.value = "";
+  generatedViews.value = [];
+  generatedHeroAudience.value = null;
+  feedback.value = null;
+  goToStep("setup");
+}
+
+watch(libraryDrawerOpen, (open) => {
+  if (!open && activeTab.value === "library") {
+    activeTab.value = "create";
+  }
+});
+
 function refreshOfflineChips() {
   chipRequest++;
   const mixed = mixColabOneModelChips({
@@ -720,9 +864,13 @@ async function handleGenerateHero() {
       tone: "warning",
       text: t("comfy.fashionModelInputEmptyHint"),
     };
+    if (activeStepId.value !== "setup") {
+      goToStep("setup");
+    }
     return;
   }
   heroGenerating.value = true;
+  currentStep.value = "hero";
   feedback.value = null;
   const requestedAudience = selectedAudience.value;
   try {
@@ -746,10 +894,19 @@ async function handleGenerateHero() {
     generatedHeroAudience.value = requestedAudience;
     selectedHeroId.value = list[0]?.id || "";
     generatedViews.value = [];
-    feedback.value = {
-      tone: "success",
-      text: t("comfy.fashionModelHeroDoneHint", { count: String(list.length) }),
-    };
+    feedback.value =
+      list.length < heroCount.value
+        ? {
+            tone: "warning",
+            text: t("comfy.fashionModelHeroPartialHint", {
+              requested: String(heroCount.value),
+              count: String(list.length),
+            }),
+          }
+        : {
+            tone: "success",
+            text: t("comfy.fashionModelHeroDoneHint", { count: String(list.length) }),
+          };
   } catch (err: unknown) {
     if (disposed) return;
     feedback.value = {
@@ -1030,6 +1187,7 @@ async function handleApplyLibraryModel(model: ColabOneFashionModelRecord) {
     }
     if (!applied.length) throw new Error(t("comfy.fashionModelAssetMissing"));
     if (applied.length > 0) {
+      libraryDrawerOpen.value = false;
       emit("apply-views", applied, {
         audience: model.audience || undefined,
         modelId: model.id || undefined,
@@ -1208,6 +1366,8 @@ watch(
     releaseStudioBack = null;
     if (!isOpen) {
       closeStudioPreview();
+      libraryDrawerOpen.value = false;
+      activeTab.value = "create";
       cancelFeedbackScroll?.();
       cancelFeedbackScroll = null;
       applyRequest++;
@@ -1215,11 +1375,22 @@ watch(
       return;
     }
     releaseStudioBack = registerColabOneOverlayBack(() => {
+      if (libraryDrawerOpen.value) {
+        closeLibraryDrawer();
+        return;
+      }
       emit("update:open", false);
     });
     feedback.value = null;
-    if (props.initialTab) {
-      activeTab.value = props.initialTab;
+    if (props.initialTab === "library") {
+      activeTab.value = "library";
+      libraryDrawerOpen.value = true;
+    } else {
+      activeTab.value = "create";
+      libraryDrawerOpen.value = false;
+      if (remoteGenActive.value) {
+        currentStep.value = "hero";
+      }
     }
     if (!currentChips.value.length) {
       refreshOfflineChips();
@@ -1252,6 +1423,16 @@ watch(
         <div class="co-ms-head-right">
           <AButton
             size="small"
+            class="co-ms-lib-drawer-btn"
+            data-testid="model-studio-tab-library"
+            @click="openLibraryDrawer"
+          >
+            <template #icon><PhFolderUser :size="14" weight="duotone" /></template>
+            <span>{{ t("comfy.fashionModelStudioTabLibrary") }}</span>
+            <span class="co-ms-count-pill">{{ libraryModels.length }}</span>
+          </AButton>
+          <AButton
+            size="small"
             data-testid="model-studio-open-api-config"
             @click="emit('open-provider-config')"
           >
@@ -1263,261 +1444,387 @@ watch(
     </template>
 
     <div class="co-ms-root" data-testid="fashion-model-studio-modal">
-      <!-- Top Mode Tabs -->
-      <div class="co-ms-nav-tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          class="co-ms-nav-tab"
-          :class="{ 'is-active': activeTab === 'create' }"
-          data-testid="model-studio-tab-create"
-          @click="activeTab = 'create'"
-        >
-          <PhSparkle :size="15" weight="duotone" />
-          <span>{{ t("comfy.fashionModelStudioTabCreate") }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="co-ms-nav-tab"
-          :class="{ 'is-active': activeTab === 'library' }"
-          data-testid="model-studio-tab-library"
-          @click="
-            activeTab = 'library';
-            loadLibrary();
-          "
-        >
-          <PhFolderUser :size="15" weight="duotone" />
-          <span>{{ t("comfy.fashionModelStudioTabLibrary") }}</span>
-          <span class="co-ms-count-pill">{{ libraryModels.length }}</span>
-        </button>
-      </div>
+      <!-- Top Full-Width Guided Wizard Stepper -->
+      <ColabOneWizardStepper
+        :steps="wizardSteps"
+        :active-id="activeStepId"
+        :aria-label="t('comfy.fashionModelWizardAria')"
+        test-id="model-studio-stepper"
+        step-test-id-prefix="model-studio-step"
+        @select="goToStep"
+      />
 
+      <!-- Scrollable Focused Single-Step Body -->
       <div
-        v-if="feedback"
-        ref="feedbackBannerRef"
-        class="co-ms-alert-wrap"
-        data-testid="model-studio-feedback-banner"
+        ref="stepScrollRef"
+        class="co-ms-step-scroll"
+        data-testid="model-studio-step-body"
       >
-        <AAlert
-          :type="feedback.tone"
-          show-icon
-          closable
-          :message="feedback.text"
-          class="co-ms-alert"
-          @close="feedback = null"
-        />
-      </div>
+        <div
+          v-if="feedback"
+          ref="feedbackBannerRef"
+          class="co-ms-alert-wrap"
+          data-testid="model-studio-feedback-banner"
+        >
+          <AAlert
+            :type="feedback.tone"
+            show-icon
+            closable
+            :message="feedback.text"
+            class="co-ms-alert"
+            @close="feedback = null"
+          />
+        </div>
 
-      <!-- TAB 1: Two-Step AI Model Studio -->
-      <div v-if="activeTab === 'create'" class="co-ms-create-pane">
-        <!-- Engine Selector (4 options: Qwen-Image-2.1 default | FLUX.2 | Volcengine Seedream | OpenAI) -->
-        <div class="co-ms-section">
-          <div class="co-ms-section-head">
-            <span class="co-ms-section-title">{{
-              t("comfy.fashionModelEngineLabel")
-            }}</span>
+        <!-- Live Deployment, Weight Download & Generation Progress Card -->
+        <div
+          v-if="showGenProgress"
+          ref="progressCardRef"
+          class="co-ms-progress-card"
+          role="status"
+          aria-live="polite"
+          data-testid="model-studio-progress-card"
+        >
+          <div class="co-ms-progress-head">
+            <div class="co-ms-progress-title-row">
+              <PhSpinnerGap :size="15" class="co-spin co-ms-progress-spin" />
+              <strong class="co-ms-progress-msg">{{
+                genProgressMessage
+              }}</strong>
+            </div>
+            <div class="co-ms-progress-metrics">
+              <ATag color="blue" class="co-ms-mini-tag">
+                <ColabOneBrandIcon
+                  v-if="resolveColabOneEngineBrand(selectedEngine)"
+                  :name="resolveColabOneEngineBrand(selectedEngine)!"
+                  :size="11"
+                />
+                <span>{{ genProgressSpecBadge }}</span>
+              </ATag>
+              <span class="co-ms-progress-elapsed">
+                <PhClock :size="12" aria-hidden="true" />
+                <span>{{
+                  t("task.elapsedLive", { duration: genElapsedText })
+                }}</span>
+              </span>
+              <span
+                v-if="genProgressPercent !== null"
+                class="co-ms-progress-pct"
+              >
+                {{ genProgressPercent }}%
+              </span>
+            </div>
           </div>
-          <div class="co-ms-engine-grid">
-            <button
-              v-for="eng in engineOptions"
-              :key="eng.id"
-              type="button"
-              class="co-ms-engine-card"
-              :disabled="creationBusy"
-              :class="{ 'is-selected': selectedEngine === eng.id }"
-              :data-testid="`model-engine-${eng.id}`"
-              @click="selectedEngine = eng.id"
+
+          <AProgress
+            :percent="genProgressPercent ?? 12"
+            status="active"
+            :show-info="false"
+            size="small"
+          />
+
+          <div
+            v-if="genDownloadSummary"
+            class="co-ms-progress-dl"
+            data-testid="model-studio-progress-download"
+          >
+            <span>{{ genDownloadSummary.primary }}</span>
+            <span v-if="genDownloadSummary.etaText" aria-hidden="true">·</span>
+            <span v-if="genDownloadSummary.etaText">{{
+              genDownloadSummary.etaText
+            }}</span>
+            <span v-if="genDownloadSummary.filename" aria-hidden="true">·</span>
+            <span
+              v-if="genDownloadSummary.filename"
+              class="co-ms-progress-dl-file"
             >
-              <div class="co-ms-engine-top">
-                <span class="co-ms-engine-title">
-                  <ColabOneBrandIcon :name="eng.brand" :size="15" />
-                  <span>{{ eng.title }}</span>
-                </span>
-                <ATag
-                  :color="
-                    eng.id === 'colab_qwen21'
-                      ? 'blue'
-                      : eng.isApi
-                        ? 'green'
-                        : 'default'
-                  "
-                  class="co-ms-mini-tag"
-                >
-                  {{ eng.badge }}
-                </ATag>
-              </div>
-              <p class="co-ms-engine-desc">{{ eng.desc }}</p>
-              <div class="co-ms-engine-foot">
-                <span
-                  class="co-ms-engine-status"
-                  :class="eng.ready ? 'is-ready' : 'is-pending'"
-                >
-                  <PhCheckCircle v-if="eng.ready" :size="12" weight="fill" />
-                  {{
-                    eng.ready
-                      ? t("comfy.fashionModelEngineReady")
-                      : eng.isApi
-                        ? t("comfy.fashionModelEngineNeedApi")
-                        : t("comfy.fashionModelEngineNeedGpu")
-                  }}
-                </span>
-              </div>
-            </button>
+              {{
+                genDownloadSummary.fileCounter
+                  ? `[${genDownloadSummary.fileCounter}] ${genDownloadSummary.filename}`
+                  : genDownloadSummary.filename
+              }}
+            </span>
+          </div>
+
+          <div
+            v-if="genRecentLogs.length > 0"
+            class="co-ms-progress-logs"
+            data-testid="model-studio-progress-logs"
+          >
+            <div
+              v-for="entry in genRecentLogs"
+              :key="entry.seq"
+              class="co-ms-progress-log-line"
+            >
+              {{ tb(entry.message) }}
+            </div>
           </div>
         </div>
 
-        <!-- Audience & Dual-Track Dynamic Prompt Workshop -->
-        <div class="co-ms-section">
-          <div class="co-ms-section-head">
-            <span class="co-ms-section-title">{{
-              t("comfy.fashionModelPromptSectionTitle")
-            }}</span>
-            <div class="co-ms-prompt-tools">
-              <AButton size="small" @click="refreshOfflineChips">
-                <template #icon><PhShuffle :size="13" /></template>
-                {{ t("comfy.fashionPromptShuffleBtn") }}
-              </AButton>
-              <AButton
-                v-if="externalApiAllowed"
-                size="small"
-                :loading="aiChipsLoading"
-                @click="refreshAIChips"
-              >
-                <template #icon><PhSparkle :size="13" /></template>
-                {{ t("comfy.fashionPromptAiRefreshBtn") }}
-              </AButton>
+        <!-- STEP 1: Engine & Model Persona Setup -->
+        <div
+          v-if="activeStepId === 'setup'"
+          class="co-ms-create-pane"
+          data-testid="model-studio-panel-setup"
+        >
+          <!-- Engine Selector (4 options: Qwen-Image-2.1 default | FLUX.2 | Volcengine Seedream | OpenAI) -->
+          <div class="co-ms-section">
+            <div class="co-ms-section-head">
+              <span class="co-ms-section-title">{{
+                t("comfy.fashionModelEngineLabel")
+              }}</span>
             </div>
-          </div>
-
-          <div class="co-ms-audience-pills">
-            <button
-              v-for="aud in audienceOptions"
-              :key="aud.id"
-              type="button"
-              class="co-ms-aud-pill"
-              :disabled="creationBusy"
-              :class="{ 'is-active': selectedAudience === aud.id }"
-              @click="selectedAudience = aud.id"
-            >
-              {{ t(aud.labelKey) }}
-            </button>
-          </div>
-
-          <div class="co-ms-chips-wrap">
-            <button
-              v-for="(chip, idx) in currentChips"
-              :key="idx"
-              type="button"
-              class="co-ms-chip-btn"
-              :disabled="creationBusy"
-              @click="applyChipToPrompt(chip)"
-            >
-              {{ chip }}
-            </button>
-          </div>
-
-          <div class="co-ms-prompt-box">
-            <!-- Block 1: User's Original Prompt -->
-            <div
-              class="co-ms-prompt-block"
-              data-testid="model-studio-prompt-original-block"
-            >
-              <div class="co-ms-prompt-block-head">
-                <span class="co-ms-prompt-block-title">
-                  {{ t("comfy.fashionModelPromptOriginalTitle") }}
-                </span>
-                <span class="co-ms-prompt-block-sub">
-                  {{ t("comfy.fashionModelPromptOriginalSub") }}
-                </span>
-              </div>
-              <AInput.TextArea
-                :value="promptZh"
+            <div class="co-ms-engine-grid">
+              <button
+                v-for="eng in engineOptions"
+                :key="eng.id"
+                type="button"
+                class="co-ms-engine-card"
                 :disabled="creationBusy"
-                :rows="3"
-                :placeholder="t('comfy.fashionModelPromptPlaceholder')"
-                data-testid="model-studio-prompt-input"
-                @update:value="onUserEditPromptZh"
-              />
-            </div>
-
-            <!-- Block 2: Separate AI-Expanded Chinese Prompt -->
-            <div
-              v-if="promptEn"
-              class="co-ms-prompt-block is-expanded"
-              data-testid="model-studio-prompt-expanded-block"
-            >
-              <div class="co-ms-prompt-block-head">
-                <div class="co-ms-prompt-block-title-wrap">
-                  <PhSparkle
-                    :size="13"
-                    weight="duotone"
-                    class="co-ms-prompt-block-icon"
-                  />
-                  <span class="co-ms-prompt-block-title">
-                    {{ t("comfy.fashionModelPromptExpandedTitle") }}
+                :class="{ 'is-selected': selectedEngine === eng.id }"
+                :data-testid="`model-engine-${eng.id}`"
+                @click="selectedEngine = eng.id"
+              >
+                <div class="co-ms-engine-top">
+                  <span class="co-ms-engine-title">
+                    <ColabOneBrandIcon :name="eng.brand" :size="15" />
+                    <span>{{ eng.title }}</span>
                   </span>
-                  <ATag color="success" class="co-ms-mini-tag">
-                    {{ t("comfy.fashionModelPromptExpandedActiveTag") }}
+                  <ATag
+                    :color="
+                      eng.id === 'colab_qwen21'
+                        ? 'blue'
+                        : eng.isApi
+                          ? 'green'
+                          : 'default'
+                    "
+                    class="co-ms-mini-tag"
+                  >
+                    {{ eng.badge }}
                   </ATag>
                 </div>
-                <AButton
-                  size="small"
-                  type="text"
-                  :disabled="creationBusy"
-                  data-testid="model-studio-clear-expanded-btn"
-                  @click="clearExpandedPrompt"
-                >
-                  {{ t("comfy.fashionModelPromptClearExpandedBtn") }}
-                </AButton>
-              </div>
-              <AInput.TextArea
-                :value="promptEn"
-                @update:value="onUserEditPromptEn"
-                :disabled="creationBusy"
-                :rows="4"
-                class="co-ms-en-textarea"
-                data-testid="model-studio-prompt-en-input"
-              />
+                <p class="co-ms-engine-desc">{{ eng.desc }}</p>
+                <div class="co-ms-engine-foot">
+                  <span
+                    class="co-ms-engine-status"
+                    :class="eng.ready ? 'is-ready' : 'is-pending'"
+                  >
+                    <PhCheckCircle v-if="eng.ready" :size="12" weight="fill" />
+                    {{
+                      eng.ready
+                        ? t("comfy.fashionModelEngineReady")
+                        : eng.isApi
+                          ? t("comfy.fashionModelEngineNeedApi")
+                          : t("comfy.fashionModelEngineNeedGpu")
+                    }}
+                  </span>
+                </div>
+              </button>
             </div>
+          </div>
 
-            <div class="co-ms-prompt-bar">
-              <div class="co-ms-prompt-bar-left">
+          <!-- Audience & Dual-Track Dynamic Prompt Workshop -->
+          <div class="co-ms-section">
+            <div class="co-ms-section-head">
+              <span class="co-ms-section-title">{{
+                t("comfy.fashionModelPromptSectionTitle")
+              }}</span>
+              <div class="co-ms-prompt-tools">
+                <AButton size="small" @click="refreshOfflineChips">
+                  <template #icon><PhShuffle :size="13" /></template>
+                  {{ t("comfy.fashionPromptShuffleBtn") }}
+                </AButton>
                 <AButton
                   v-if="externalApiAllowed"
                   size="small"
-                  :loading="aiExpandLoading"
-                  :disabled="creationBusy"
-                  data-testid="model-studio-ai-expand-btn"
-                  @click="handleAIExpandPrompt"
+                  :loading="aiChipsLoading"
+                  @click="refreshAIChips"
                 >
-                  <template #icon><PhMagicWand :size="13" /></template>
-                  {{ t("comfy.fashionModelAiExpandBtn") }}
+                  <template #icon><PhSparkle :size="13" /></template>
+                  {{ t("comfy.fashionPromptAiRefreshBtn") }}
                 </AButton>
-                <span v-if="promptEn" class="co-ms-expanded-badge">
-                  <PhCheck :size="12" weight="bold" />
-                  {{ t("comfy.fashionModelExpandedReady") }}
-                </span>
+              </div>
+            </div>
+
+            <div class="co-ms-audience-pills">
+              <button
+                v-for="aud in audienceOptions"
+                :key="aud.id"
+                type="button"
+                class="co-ms-aud-pill"
+                :disabled="creationBusy"
+                :class="{ 'is-active': selectedAudience === aud.id }"
+                @click="selectedAudience = aud.id"
+              >
+                {{ t(aud.labelKey) }}
+              </button>
+            </div>
+
+            <div class="co-ms-chips-wrap">
+              <button
+                v-for="(chip, idx) in currentChips"
+                :key="idx"
+                type="button"
+                class="co-ms-chip-btn"
+                :disabled="creationBusy"
+                @click="applyChipToPrompt(chip)"
+              >
+                {{ chip }}
+              </button>
+            </div>
+
+            <div class="co-ms-prompt-box">
+              <!-- Block 1: User's Original Prompt -->
+              <div
+                class="co-ms-prompt-block"
+                data-testid="model-studio-prompt-original-block"
+              >
+                <div class="co-ms-prompt-block-head">
+                  <span class="co-ms-prompt-block-title">
+                    {{ t("comfy.fashionModelPromptOriginalTitle") }}
+                  </span>
+                  <span class="co-ms-prompt-block-sub">
+                    {{ t("comfy.fashionModelPromptOriginalSub") }}
+                  </span>
+                </div>
+                <AInput.TextArea
+                  :value="promptZh"
+                  :disabled="creationBusy"
+                  :rows="3"
+                  :placeholder="t('comfy.fashionModelPromptPlaceholder')"
+                  data-testid="model-studio-prompt-input"
+                  @update:value="onUserEditPromptZh"
+                />
               </div>
 
-              <div class="co-ms-prompt-bar-right">
-                <ASelect
+              <!-- Block 2: Separate AI-Expanded Chinese Prompt -->
+              <div
+                v-if="promptEn"
+                class="co-ms-prompt-block is-expanded"
+                data-testid="model-studio-prompt-expanded-block"
+              >
+                <div class="co-ms-prompt-block-head">
+                  <div class="co-ms-prompt-block-title-wrap">
+                    <PhSparkle
+                      :size="13"
+                      weight="duotone"
+                      class="co-ms-prompt-block-icon"
+                    />
+                    <span class="co-ms-prompt-block-title">
+                      {{ t("comfy.fashionModelPromptExpandedTitle") }}
+                    </span>
+                    <ATag color="success" class="co-ms-mini-tag">
+                      {{ t("comfy.fashionModelPromptExpandedActiveTag") }}
+                    </ATag>
+                  </div>
+                  <AButton
+                    size="small"
+                    type="text"
+                    :disabled="creationBusy"
+                    data-testid="model-studio-clear-expanded-btn"
+                    @click="clearExpandedPrompt"
+                  >
+                    {{ t("comfy.fashionModelPromptClearExpandedBtn") }}
+                  </AButton>
+                </div>
+                <AInput.TextArea
+                  :value="promptEn"
+                  @update:value="onUserEditPromptEn"
                   :disabled="creationBusy"
-                  v-model:value="aspectPreset"
-                  size="small"
-                  style="width: 96px"
-                  :dropdown-match-select-width="false"
-                >
-                  <ASelectOption value="3:4">{{
-                    t("comfy.fashionModelAspectPortrait")
-                  }}</ASelectOption>
-                  <ASelectOption value="4:5">{{
-                    t("comfy.fashionModelAspectCommerce")
-                  }}</ASelectOption>
-                  <ASelectOption value="1:1">{{
-                    t("comfy.fashionModelAspectSquare")
-                  }}</ASelectOption>
-                </ASelect>
+                  :rows="4"
+                  class="co-ms-en-textarea"
+                  data-testid="model-studio-prompt-en-input"
+                />
+              </div>
+
+              <div class="co-ms-prompt-bar">
+                <div class="co-ms-prompt-bar-left">
+                  <AButton
+                    v-if="externalApiAllowed"
+                    size="small"
+                    :loading="aiExpandLoading"
+                    :disabled="creationBusy"
+                    data-testid="model-studio-ai-expand-btn"
+                    @click="handleAIExpandPrompt"
+                  >
+                    <template #icon><PhMagicWand :size="13" /></template>
+                    {{ t("comfy.fashionModelAiExpandBtn") }}
+                  </AButton>
+                  <span v-if="promptEn" class="co-ms-expanded-badge">
+                    <PhCheck :size="12" weight="bold" />
+                    {{ t("comfy.fashionModelExpandedReady") }}
+                  </span>
+                </div>
+
+                <div class="co-ms-prompt-bar-right">
+                  <ASelect
+                    :disabled="creationBusy"
+                    v-model:value="aspectPreset"
+                    size="small"
+                    style="width: 102px"
+                    :dropdown-match-select-width="false"
+                  >
+                    <ASelectOption value="3:4">{{
+                      t("comfy.fashionModelAspectPortrait")
+                    }}</ASelectOption>
+                    <ASelectOption value="4:5">{{
+                      t("comfy.fashionModelAspectCommerce")
+                    }}</ASelectOption>
+                    <ASelectOption value="1:1">{{
+                      t("comfy.fashionModelAspectSquare")
+                    }}</ASelectOption>
+                  </ASelect>
+                </div>
+              </div>
+              <p v-if="safetyNote" class="co-ms-safety-note">{{ safetyNote }}</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- STEP 2: Generate & Lock Front Portrait Candidate -->
+        <div
+          v-else-if="activeStepId === 'hero'"
+          class="co-ms-create-pane"
+          data-testid="model-studio-panel-hero"
+        >
+          <!-- Compact Step 1 Context Summary -->
+          <div class="co-ms-context-strip">
+            <div class="co-ms-context-meta">
+              <ATag color="blue" class="co-ms-mini-tag">
+                <ColabOneBrandIcon
+                  v-if="resolveColabOneEngineBrand(selectedEngine)"
+                  :name="resolveColabOneEngineBrand(selectedEngine)!"
+                  :size="11"
+                />
+                <span>{{ currentEngineTitle }}</span>
+              </ATag>
+              <ATag class="co-ms-mini-tag">{{ currentAudienceLabel }}</ATag>
+              <ATag class="co-ms-mini-tag">{{ aspectPreset }}</ATag>
+              <span
+                class="co-ms-context-prompt"
+                :title="promptEn || promptZh || ''"
+              >
+                {{ promptEn || promptZh || t("comfy.fashionModelStepSetupEmptySub") }}
+              </span>
+            </div>
+            <AButton size="small" type="link" @click="goToStep('setup')">
+              <template #icon><PhPencilSimple :size="12" /></template>
+              {{ t("comfy.fashionModelStepEditSetupBtn") }}
+            </AButton>
+          </div>
+
+          <!-- Generate Controls & Hero Candidates Grid -->
+          <div class="co-ms-section">
+            <div class="co-ms-section-head">
+              <div>
+                <span class="co-ms-section-title">{{
+                  t("comfy.fashionModelStep1GridTitle")
+                }}</span>
+                <span v-if="heroCandidates.length > 0" class="co-ms-section-sub" style="margin-left: 8px">
+                  {{ t("comfy.fashionModelStep1GridSub") }}
+                </span>
+              </div>
+              <div class="co-ms-prompt-bar-right">
                 <ASelect
                   :disabled="creationBusy"
                   v-model:value="heroCount"
@@ -1555,281 +1862,292 @@ watch(
                 </AButton>
               </div>
             </div>
-            <p v-if="safetyNote" class="co-ms-safety-note">{{ safetyNote }}</p>
 
-            <!-- Live Deployment, Weight Download & Generation Progress Card -->
-            <div
-              v-if="showGenProgress"
-              ref="progressCardRef"
-              class="co-ms-progress-card"
-              role="status"
-              aria-live="polite"
-              data-testid="model-studio-progress-card"
-            >
-              <div class="co-ms-progress-head">
-                <div class="co-ms-progress-title-row">
-                  <PhSpinnerGap :size="15" class="co-spin co-ms-progress-spin" />
-                  <strong class="co-ms-progress-msg">{{
-                    genProgressMessage
-                  }}</strong>
-                </div>
-                <div class="co-ms-progress-metrics">
-                  <ATag color="blue" class="co-ms-mini-tag">
-                    <ColabOneBrandIcon
-                      v-if="resolveColabOneEngineBrand(selectedEngine)"
-                      :name="resolveColabOneEngineBrand(selectedEngine)!"
-                      :size="11"
-                    />
-                    <span>{{ genProgressSpecBadge }}</span>
-                  </ATag>
-                  <span class="co-ms-progress-elapsed">
-                    <PhClock :size="12" aria-hidden="true" />
-                    <span>{{
-                      t("task.elapsedLive", { duration: genElapsedText })
-                    }}</span>
-                  </span>
+            <div v-if="heroCandidates.length > 0" class="co-ms-hero-grid">
+              <div
+                v-for="(cand, idx) in heroCandidates"
+                :key="cand.id || idx"
+                class="co-ms-hero-card-wrap"
+              >
+                <button
+                  type="button"
+                  class="co-ms-hero-card"
+                  :disabled="creationBusy"
+                  :class="{ 'is-selected': selectedHero?.id === cand.id }"
+                  @click="selectHero(cand.id || '')"
+                >
+                  <img
+                    :src="cand.data_url"
+                    :alt="cand.filename"
+                    class="co-ms-hero-img"
+                  />
                   <span
-                    v-if="genProgressPercent !== null"
-                    class="co-ms-progress-pct"
+                    v-if="selectedHero?.id === cand.id"
+                    class="co-ms-hero-check"
                   >
-                    {{ genProgressPercent }}%
+                    <PhCheck :size="13" weight="bold" />
+                    {{ t("comfy.fashionModelHeroPickedBadge") }}
                   </span>
-                </div>
+                </button>
+                <button
+                  v-if="cand.data_url"
+                  type="button"
+                  class="co-ms-img-zoom-btn"
+                  :title="t('outputGallery.viewFullImage')"
+                  :aria-label="t('outputGallery.viewFullImage')"
+                  :data-testid="`model-studio-hero-zoom-${cand.id || idx}`"
+                  @click.stop="openStudioPreview('hero', cand.id || `hero-${idx}`)"
+                >
+                  <PhMagnifyingGlassPlus :size="14" aria-hidden="true" />
+                </button>
               </div>
-
-              <AProgress
-                :percent="genProgressPercent ?? 12"
-                status="active"
-                :show-info="false"
-                size="small"
-              />
-
-              <div
-                v-if="genDownloadSummary"
-                class="co-ms-progress-dl"
-                data-testid="model-studio-progress-download"
-              >
-                <span>{{ genDownloadSummary.primary }}</span>
-                <span v-if="genDownloadSummary.etaText" aria-hidden="true"
-                  >·</span
-                >
-                <span v-if="genDownloadSummary.etaText">{{
-                  genDownloadSummary.etaText
-                }}</span>
-                <span v-if="genDownloadSummary.filename" aria-hidden="true"
-                  >·</span
-                >
-                <span
-                  v-if="genDownloadSummary.filename"
-                  class="co-ms-progress-dl-file"
-                >
-                  {{
-                    genDownloadSummary.fileCounter
-                      ? `[${genDownloadSummary.fileCounter}] ${genDownloadSummary.filename}`
-                      : genDownloadSummary.filename
-                  }}
-                </span>
-              </div>
-
-              <div
-                v-if="genRecentLogs.length > 0"
-                class="co-ms-progress-logs"
-                data-testid="model-studio-progress-logs"
-              >
-                <div
-                  v-for="entry in genRecentLogs"
-                  :key="entry.seq"
-                  class="co-ms-progress-log-line"
-                >
-                  {{ tb(entry.message) }}
-                </div>
-              </div>
+            </div>
+            <div v-else class="co-ms-step-empty">
+              <PhSparkle :size="26" weight="duotone" class="co-ms-empty-icon" />
+              <p>{{ t("comfy.fashionModelStepHeroEmptyHint") }}</p>
             </div>
           </div>
         </div>
 
-        <!-- Step 1 Result: Pick Hero Front Face -->
-        <div v-if="heroCandidates.length > 0" class="co-ms-section">
-          <div class="co-ms-section-head">
-            <span class="co-ms-section-title">{{
-              t("comfy.fashionModelStep1GridTitle")
-            }}</span>
-            <span class="co-ms-section-sub">{{
-              t("comfy.fashionModelStep1GridSub")
-            }}</span>
-          </div>
-          <div class="co-ms-hero-grid">
-            <div
-              v-for="(cand, idx) in heroCandidates"
-              :key="cand.id || idx"
-              class="co-ms-hero-card-wrap"
-            >
-              <button
-                type="button"
-                class="co-ms-hero-card"
-                :disabled="creationBusy"
-                :class="{ 'is-selected': selectedHero?.id === cand.id }"
-                @click="selectHero(cand.id || '')"
-              >
-                <img
-                  :src="cand.data_url"
-                  :alt="cand.filename"
-                  class="co-ms-hero-img"
-                />
-                <span
-                  v-if="selectedHero?.id === cand.id"
-                  class="co-ms-hero-check"
-                >
-                  <PhCheck :size="13" weight="bold" />
-                  {{ t("comfy.fashionModelHeroPickedBadge") }}
-                </span>
-              </button>
-              <button
-                v-if="cand.data_url"
-                type="button"
-                class="co-ms-img-zoom-btn"
-                :title="t('outputGallery.viewFullImage')"
-                :aria-label="t('outputGallery.viewFullImage')"
-                :data-testid="`model-studio-hero-zoom-${cand.id || idx}`"
-                @click.stop="openStudioPreview('hero', cand.id || `hero-${idx}`)"
-              >
-                <PhMagnifyingGlassPlus :size="14" aria-hidden="true" />
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Step 2: Anchor Hero & Generate Multi-View Turnaround -->
-        <div v-if="selectedHero" class="co-ms-section">
-          <div class="co-ms-section-head">
-            <span class="co-ms-section-title">{{
-              t("comfy.fashionModelStep2Title")
-            }}</span>
-            <AButton
-              type="primary"
-              ghost
-              :loading="viewsGenerating"
-              :disabled="creationBusy || aiExpandLoading || !targetViews.length"
-              data-testid="model-studio-gen-views-btn"
-              @click="handleGenerateViews()"
-            >
-              <template #icon><PhArrowsClockwise :size="14" /></template>
-              {{ t("comfy.fashionModelStep2Btn") }}
+        <!-- STEP 3: Optional Multi-View Turnaround, Naming & Apply -->
+        <div
+          v-else-if="activeStepId === 'views'"
+          class="co-ms-create-pane"
+          data-testid="model-studio-panel-views"
+        >
+          <div v-if="!selectedHero" class="co-ms-prereq-card">
+            <PhWarningCircle :size="28" weight="duotone" class="co-ms-head-icon" />
+            <strong>{{ t("comfy.fashionModelStepNeedHeroTitle") }}</strong>
+            <p>{{ t("comfy.fashionModelStepNeedHeroDesc") }}</p>
+            <AButton type="primary" @click="goToStep('hero')">
+              {{ t("comfy.fashionModelStepGoHeroBtn") }}
             </AButton>
           </div>
 
-          <div class="co-ms-angle-checks">
-            <ACheckbox
-              v-for="ang in viewAngleOptions"
-              :key="ang.id"
-              :checked="targetViews.includes(ang.id)"
-              :disabled="creationBusy"
-              @change="
-                (e: any) => toggleTargetView(ang.id, Boolean(e.target?.checked))
-              "
-            >
-              {{ t(ang.labelKey) }}
-            </ACheckbox>
-          </div>
-
-          <div v-if="generatedViews.length > 0" class="co-ms-views-grid">
-            <div class="co-ms-view-card is-anchor">
-              <button
-                type="button"
-                class="co-ms-view-img-btn"
-                :title="t('outputGallery.viewFullImage')"
-                :aria-label="`${viewRoleLabel('front')} - ${t('outputGallery.viewFullImage')}`"
-                data-testid="model-studio-view-zoom-front"
-                @click="openStudioPreview('views', 'front-0')"
-              >
-                <img
-                  :src="selectedHero.data_url"
-                  alt="front"
-                  class="co-ms-view-img"
-                />
-                <span class="co-ms-view-zoom-pill" aria-hidden="true">
-                  <PhMagnifyingGlassPlus :size="14" />
-                </span>
-              </button>
-              <div class="co-ms-view-foot">
-                <ATag color="blue" class="co-ms-mini-tag">{{
-                  viewRoleLabel("front")
-                }}</ATag>
-                <span class="co-ms-anchor-tag">{{
-                  t("comfy.fashionModelAnchorTag")
-                }}</span>
-              </div>
-            </div>
-            <div
-              v-for="(vw, vwIdx) in generatedViews"
-              :key="vw.role"
-              class="co-ms-view-card"
-            >
-              <button
-                type="button"
-                class="co-ms-view-img-btn"
-                :title="t('outputGallery.viewFullImage')"
-                :aria-label="`${viewRoleLabel(vw.role)} - ${t('outputGallery.viewFullImage')}`"
-                :data-testid="`model-studio-view-zoom-${vw.role}`"
-                @click="openStudioPreview('views', `${vw.role}-${vwIdx + 1}`)"
-              >
-                <img :src="vw.data_url" :alt="vw.role" class="co-ms-view-img" />
-                <span class="co-ms-view-zoom-pill" aria-hidden="true">
-                  <PhMagnifyingGlassPlus :size="14" />
-                </span>
-              </button>
-              <div class="co-ms-view-foot">
-                <ATag class="co-ms-mini-tag">{{ viewRoleLabel(vw.role) }}</ATag>
-                <AButton
-                  size="small"
-                  type="text"
-                  :loading="regenRoleBusy === vw.role"
-                  :disabled="creationBusy || aiExpandLoading"
-                  @click="handleGenerateViews(vw.role)"
-                >
-                  {{ t("comfy.fashionModelRegenAngleBtn") }}
-                </AButton>
-              </div>
-            </div>
-          </div>
-
-          <!-- Final Footer Actions: Save to Library & Apply to Try-On -->
-          <div class="co-ms-apply-bar">
-            <AInput
-              v-model:value="modelName"
-              :placeholder="t('comfy.fashionModelNamePlaceholder')"
-              style="max-width: 280px"
-            />
-            <div class="co-ms-apply-actions">
-              <AButton
-                :loading="savingToLibrary"
-                :disabled="creationBusy || libraryBusy"
-                data-testid="model-studio-save-lib-btn"
-                @click="handleSaveToLibrary"
-              >
-                <template #icon><PhFloppyDisk :size="14" /></template>
-                {{ t("comfy.fashionModelSaveLibBtn") }}
-              </AButton>
+          <div v-else class="co-ms-section">
+            <div class="co-ms-section-head">
+              <span class="co-ms-section-title">{{
+                t("comfy.fashionModelStep2Title")
+              }}</span>
               <AButton
                 type="primary"
-                data-testid="model-studio-apply-tryon-btn"
-                :disabled="creationBusy || libraryBusy"
-                @click="handleApplyCurrentToTryOn"
+                ghost
+                :loading="viewsGenerating"
+                :disabled="creationBusy || aiExpandLoading || !targetViews.length"
+                data-testid="model-studio-gen-views-btn"
+                @click="handleGenerateViews()"
               >
-                <template #icon><PhCheckCircle :size="14" /></template>
-                {{
-                  t("comfy.fashionModelApplyTryOnBtn", {
-                    count: String(allCurrentViewsForApply.length),
-                  })
-                }}
+                <template #icon><PhArrowsClockwise :size="14" /></template>
+                {{ t("comfy.fashionModelStep2Btn") }}
               </AButton>
+            </div>
+
+            <div class="co-ms-angle-checks">
+              <ACheckbox
+                v-for="ang in viewAngleOptions"
+                :key="ang.id"
+                :checked="targetViews.includes(ang.id)"
+                :disabled="creationBusy"
+                @change="
+                  (e: any) => toggleTargetView(ang.id, Boolean(e.target?.checked))
+                "
+              >
+                {{ t(ang.labelKey) }}
+              </ACheckbox>
+            </div>
+
+            <div class="co-ms-views-grid">
+              <div class="co-ms-view-card is-anchor">
+                <button
+                  type="button"
+                  class="co-ms-view-img-btn"
+                  :title="t('outputGallery.viewFullImage')"
+                  :aria-label="`${viewRoleLabel('front')} - ${t('outputGallery.viewFullImage')}`"
+                  data-testid="model-studio-view-zoom-front"
+                  @click="openStudioPreview('views', 'front-0')"
+                >
+                  <img
+                    :src="selectedHero.data_url"
+                    alt="front"
+                    class="co-ms-view-img"
+                  />
+                  <span class="co-ms-view-zoom-pill" aria-hidden="true">
+                    <PhMagnifyingGlassPlus :size="14" />
+                  </span>
+                </button>
+                <div class="co-ms-view-foot">
+                  <ATag color="blue" class="co-ms-mini-tag">{{
+                    viewRoleLabel("front")
+                  }}</ATag>
+                  <span class="co-ms-anchor-tag">{{
+                    t("comfy.fashionModelAnchorTag")
+                  }}</span>
+                </div>
+              </div>
+              <div
+                v-for="(vw, vwIdx) in generatedViews"
+                :key="vw.role"
+                class="co-ms-view-card"
+              >
+                <button
+                  type="button"
+                  class="co-ms-view-img-btn"
+                  :title="t('outputGallery.viewFullImage')"
+                  :aria-label="`${viewRoleLabel(vw.role)} - ${t('outputGallery.viewFullImage')}`"
+                  :data-testid="`model-studio-view-zoom-${vw.role}`"
+                  @click="openStudioPreview('views', `${vw.role}-${vwIdx + 1}`)"
+                >
+                  <img :src="vw.data_url" :alt="vw.role" class="co-ms-view-img" />
+                  <span class="co-ms-view-zoom-pill" aria-hidden="true">
+                    <PhMagnifyingGlassPlus :size="14" />
+                  </span>
+                </button>
+                <div class="co-ms-view-foot">
+                  <ATag class="co-ms-mini-tag">{{ viewRoleLabel(vw.role) }}</ATag>
+                  <AButton
+                    size="small"
+                    type="text"
+                    :loading="regenRoleBusy === vw.role"
+                    :disabled="creationBusy || aiExpandLoading"
+                    @click="handleGenerateViews(vw.role)"
+                  >
+                    {{ t("comfy.fashionModelRegenAngleBtn") }}
+                  </AButton>
+                </div>
+              </div>
+            </div>
+
+            <div class="co-ms-name-bar">
+              <AInput
+                v-model:value="modelName"
+                :placeholder="t('comfy.fashionModelNamePlaceholder')"
+                style="max-width: 360px"
+              />
             </div>
           </div>
         </div>
       </div>
 
-      <!-- TAB 2: Persistent AI Model Library + Google Drive Sync -->
-      <div v-else class="co-ms-library-pane">
+      <!-- Pinned Stepper Footer -->
+      <footer class="co-ms-footer">
+        <div class="co-ms-footer-left">
+          <AButton @click="emit('update:open', false)">
+            {{ t("common.close") }}
+          </AButton>
+          <APopconfirm
+            v-if="hasDraftContent"
+            :title="t('comfy.fashionModelStepResetConfirm')"
+            :ok-text="t('common.confirm')"
+            :cancel-text="t('common.cancel')"
+            :ok-button-props="{ danger: true }"
+            :overlay-style="{ zIndex: 1045 }"
+            @confirm="resetDraft"
+          >
+            <AButton
+              type="text"
+              :disabled="creationBusy"
+              data-testid="model-studio-reset-draft-btn"
+            >
+              <template #icon><PhArrowCounterClockwise :size="13" /></template>
+              {{ t("comfy.fashionModelStepResetDraftBtn") }}
+            </AButton>
+          </APopconfirm>
+        </div>
+        <div class="co-ms-footer-right">
+          <AButton
+            v-if="activeStepIndex > 0"
+            data-testid="model-studio-prev-step-btn"
+            @click="goPrevStep"
+          >
+            <template #icon><PhCaretLeft :size="14" /></template>
+            {{ t("comfy.fashionModelStepPrevBtn") }}
+          </AButton>
+          <AButton
+            v-if="activeStepId === 'hero' && selectedHero"
+            :disabled="creationBusy || libraryBusy"
+            data-testid="model-studio-quick-apply-btn"
+            @click="handleApplyCurrentToTryOn"
+          >
+            <template #icon><PhCheckCircle :size="14" /></template>
+            {{
+              t("comfy.fashionModelApplyTryOnBtn", {
+                count: String(allCurrentViewsForApply.length),
+              })
+            }}
+          </AButton>
+          <AButton
+            v-if="!isLastStep"
+            type="primary"
+            data-testid="model-studio-next-step-btn"
+            @click="goNextStep"
+          >
+            {{
+              t("comfy.fashionModelStepNextBtn", {
+                step: nextStepMeta?.title || "",
+              })
+            }}
+            <PhCaretRight :size="14" style="margin-left: 4px" />
+          </AButton>
+          <template v-else-if="selectedHero">
+            <AButton
+              :loading="savingToLibrary"
+              :disabled="creationBusy || libraryBusy"
+              data-testid="model-studio-save-lib-btn"
+              @click="handleSaveToLibrary"
+            >
+              <template #icon><PhFloppyDisk :size="14" /></template>
+              {{ t("comfy.fashionModelSaveLibBtn") }}
+            </AButton>
+            <AButton
+              type="primary"
+              data-testid="model-studio-apply-tryon-btn"
+              :disabled="creationBusy || libraryBusy"
+              @click="handleApplyCurrentToTryOn"
+            >
+              <template #icon><PhCheckCircle :size="14" /></template>
+              {{
+                t("comfy.fashionModelApplyTryOnBtn", {
+                  count: String(allCurrentViewsForApply.length),
+                })
+              }}
+            </AButton>
+          </template>
+        </div>
+      </footer>
+    </div>
+
+    <!-- Slide-Over Persistent AI Model Library Drawer -->
+    <ADrawer
+      v-model:open="libraryDrawerOpen"
+      placement="right"
+      :width="'min(92vw, 520px)'"
+      :z-index="1038"
+      :root-style="{ zIndex: 1038 }"
+      root-class-name="co-model-studio-library-drawer-root"
+    >
+      <template #title>
+        <div class="co-ms-drawer-title">
+          <PhFolderUser :size="18" weight="duotone" class="co-ms-head-icon" />
+          <span>{{ t("comfy.fashionModelStudioTabLibrary") }}</span>
+          <span class="co-ms-count-pill">{{ libraryModels.length }}</span>
+        </div>
+      </template>
+
+      <div class="co-ms-library-pane" data-testid="model-studio-library-drawer">
+        <div
+          v-if="feedback"
+          class="co-ms-alert-wrap"
+          data-testid="model-studio-drawer-feedback-banner"
+        >
+          <AAlert
+            :type="feedback.tone"
+            show-icon
+            closable
+            :message="feedback.text"
+            class="co-ms-alert"
+            @close="feedback = null"
+          />
+        </div>
         <div class="co-ms-lib-toolbar">
           <div class="co-ms-lib-info">
             <span class="co-ms-section-title">
@@ -1873,7 +2191,7 @@ watch(
         >
           <PhFolderUser :size="36" weight="duotone" class="co-ms-empty-icon" />
           <p>{{ t("comfy.fashionModelLibEmptyDesc") }}</p>
-          <AButton type="primary" @click="activeTab = 'create'">
+          <AButton type="primary" @click="closeLibraryDrawer">
             {{ t("comfy.fashionModelLibGoCreateBtn") }}
           </AButton>
         </div>
@@ -1961,7 +2279,7 @@ watch(
           </div>
         </div>
       </div>
-    </div>
+    </ADrawer>
 
     <ColabOneImageLightboxModal
       :open="studioLightboxOpen"
@@ -1982,6 +2300,8 @@ watch(
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
   padding-right: 28px;
 }
 
@@ -1992,11 +2312,43 @@ watch(
   font-weight: 600;
 }
 
+.co-ms-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.co-ms-lib-drawer-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
 .co-ms-head-icon {
   color: var(--co-accent, #1677ff);
 }
 
+:global(.co-model-studio-modal-wrap .ant-modal) {
+  max-width: calc(100vw - 32px);
+  padding-bottom: 0;
+}
+
+:global(.co-model-studio-modal-wrap .ant-modal-content) {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow: hidden;
+}
+
+:global(.co-model-studio-modal-wrap .ant-modal-header) {
+  flex-shrink: 0;
+}
+
 :global(.co-model-studio-modal-wrap .ant-modal-body) {
+  flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -2005,44 +2357,112 @@ watch(
 .co-ms-root {
   display: flex;
   flex-direction: column;
+  gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.co-ms-step-scroll {
+  display: flex;
+  flex-direction: column;
   gap: 14px;
   flex: 1 1 auto;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
-  min-width: 0;
   padding-right: 4px;
 }
 
-.co-ms-nav-tabs {
+.co-ms-context-strip {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  max-width: 100%;
-  border-bottom: 1px solid var(--co-border);
-  padding-bottom: 10px;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  min-width: 0;
 }
 
-.co-ms-nav-tab {
+.co-ms-context-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.co-ms-context-prompt {
+  font-size: 12px;
+  color: var(--co-secondary-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.co-ms-step-empty,
+.co-ms-prereq-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 36px 20px;
+  border-radius: 10px;
+  border: 1px dashed var(--co-border);
+  background: var(--co-surface);
+  text-align: center;
+  color: var(--co-secondary-text);
+  font-size: 13px;
+}
+
+.co-ms-prereq-card strong {
+  font-size: 14px;
+  color: var(--co-text);
+}
+
+.co-ms-prereq-card p,
+.co-ms-step-empty p {
+  margin: 0;
+  max-width: 460px;
+}
+
+.co-ms-name-bar {
+  padding-top: 10px;
+  border-top: 1px solid var(--co-border);
+}
+
+.co-ms-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--co-border);
+  flex-shrink: 0;
+}
+
+.co-ms-footer-left,
+.co-ms-footer-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-ms-drawer-title {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 14px;
-  border-radius: 999px;
-  border: 1px solid var(--co-border);
-  background: var(--co-surface);
-  color: var(--co-secondary-text);
-  font-size: 13px;
   font-weight: 600;
-  cursor: pointer;
-}
-
-.co-ms-nav-tab.is-active {
-  border-color: var(--co-accent, #1677ff);
-  background: var(--co-selected);
-  color: var(--co-accent, #1677ff);
 }
 
 .co-ms-count-pill {
@@ -2050,11 +2470,14 @@ watch(
   align-items: center;
   justify-content: center;
   min-width: 18px;
-  height: 18px;
+  height: 17px;
   padding: 0 5px;
+  margin-left: 2px;
   border-radius: 999px;
   font-size: 11px;
-  background: var(--co-track);
+  font-weight: 600;
+  background: var(--co-soft-hover);
+  color: var(--co-secondary-text);
 }
 
 .co-ms-alert-wrap,
@@ -2112,9 +2535,7 @@ watch(
 }
 
 @media (max-width: 680px), (pointer: coarse) and (max-height: 540px) {
-  .co-ms-root {
-    max-height: none;
-    overflow: visible;
+  .co-ms-step-scroll {
     padding-right: 0;
   }
 }
@@ -2695,12 +3116,17 @@ watch(
 
 .co-ms-lib-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
 
+@media (max-width: 420px) {
+  .co-ms-lib-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 820px) {
-  .co-ms-lib-grid,
   .co-ms-hero-grid,
   .co-ms-views-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

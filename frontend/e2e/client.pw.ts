@@ -12090,6 +12090,14 @@ test("Model Studio separates original vs Chinese AI-expanded prompts and renders
   const studioModal = page.getByTestId("fashion-model-studio-modal");
   await expect(studioModal).toBeVisible();
 
+  // Model Studio opens on Step 1 of the 3-step top hero wizard stepper.
+  await expect(
+    studioModal.locator('[data-testid="model-studio-stepper"] .co-wizard-step-item'),
+  ).toHaveCount(3);
+  await expect(studioModal.getByTestId("model-studio-step-setup")).toHaveClass(
+    /is-active/,
+  );
+
   const origBlock = studioModal.getByTestId(
     "model-studio-prompt-original-block",
   );
@@ -12109,6 +12117,12 @@ test("Model Studio separates original vs Chinese AI-expanded prompts and renders
     studioModal.getByTestId("model-studio-prompt-en-input"),
   ).toHaveValue(/四岁江南气质小女童全身正面棚拍定妆照/);
 
+  // Advance to Step 2 (正面定妆候选) and trigger front-portrait generation.
+  await studioModal.getByTestId("model-studio-next-step-btn").click();
+  await expect(studioModal.getByTestId("model-studio-step-hero")).toHaveClass(
+    /is-active/,
+  );
+
   await studioModal.getByTestId("model-studio-gen-hero-btn").click();
   const progressCard = studioModal.getByTestId("model-studio-progress-card");
   await expect(progressCard).toBeVisible();
@@ -12123,6 +12137,80 @@ test("Model Studio separates original vs Chinese AI-expanded prompts and renders
 
   await page.evaluate(() => (window as any).__finishFashionHero());
   await expect(progressCard).not.toBeVisible();
+
+  // Clicking "我的模特库" in the header opens the slide-over Model Library Drawer strictly above the modal.
+  await page.getByTestId("model-studio-tab-library").click();
+  const libDrawer = page.locator(".co-model-studio-library-drawer-root");
+  await expect(
+    libDrawer.getByTestId("model-studio-library-drawer"),
+  ).toBeVisible();
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const modalEl = document.querySelector<HTMLElement>(
+          ".co-model-studio-modal-wrap",
+        );
+        const drawerWrap =
+          document.querySelector<HTMLElement>(
+            ".ant-drawer.co-model-studio-library-drawer-root",
+          ) ||
+          document.querySelector<HTMLElement>(
+            ".co-model-studio-library-drawer-root",
+          );
+        const drawerPanel = document.querySelector<HTMLElement>(
+          ".co-model-studio-library-drawer-root .ant-drawer-content-wrapper",
+        );
+        const modalZ = Number.parseInt(
+          modalEl ? getComputedStyle(modalEl).zIndex || "0" : "0",
+          10,
+        );
+        const drawerZ = Number.parseInt(
+          drawerWrap ? getComputedStyle(drawerWrap).zIndex || "0" : "0",
+          10,
+        );
+        const r = drawerPanel?.getBoundingClientRect();
+        const settled = Boolean(
+          r && r.width > 240 && r.left >= 0 && r.right <= window.innerWidth + 2,
+        );
+        const hitEl =
+          settled && r
+            ? document.elementFromPoint(
+                Math.min(window.innerWidth - 4, Math.max(4, r.left + r.width / 2)),
+                Math.min(window.innerHeight - 4, Math.max(4, r.top + r.height / 2)),
+              )
+            : null;
+        return {
+          aboveModal: drawerZ > modalZ,
+          visibleWidth: settled,
+          hitOk: Boolean(hitEl && drawerPanel && drawerPanel.contains(hitEl)),
+        };
+      }),
+    )
+    .toEqual({ aboveModal: true, visibleWidth: true, hitOk: true });
+  await libDrawer.locator(".ant-drawer-close").click();
+  await expect(
+    libDrawer.getByTestId("model-studio-library-drawer"),
+  ).not.toBeVisible();
+
+  // Model Studio also clamps cleanly inside a 390x844 mobile viewport with zero horizontal overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobileFits = await page.evaluate(() => {
+    const content = document.querySelector<HTMLElement>(
+      ".co-model-studio-modal-wrap .ant-modal-content",
+    );
+    const body = document.querySelector<HTMLElement>(
+      '[data-testid="model-studio-step-body"]',
+    );
+    if (!content || !body) return false;
+    const r = content.getBoundingClientRect();
+    return (
+      r.left >= -1 &&
+      r.right <= window.innerWidth + 2 &&
+      r.bottom <= window.innerHeight + 2 &&
+      body.scrollWidth <= body.clientWidth + 2
+    );
+  });
+  expect(mobileFits).toBe(true);
 });
 
 test("Model Studio auto-scrolls error banner into view with top gap when scrolled down", async ({
@@ -12148,40 +12236,58 @@ test("Model Studio auto-scrolls error banner into view with top gap when scrolle
   const studioModal = page.getByTestId("fashion-model-studio-modal");
   await expect(studioModal).toBeVisible();
 
-  const initialScroll = await studioModal.evaluate((el) => {
+  const stepBody = studioModal.getByTestId("model-studio-step-body");
+  const initialScroll = await stepBody.evaluate((el) => {
     el.scrollTop = el.scrollHeight;
     return el.scrollTop;
   });
   expect(initialScroll).toBeGreaterThan(80);
 
-  await studioModal.getByTestId("model-studio-gen-hero-btn").click();
+  await studioModal.getByTestId("model-studio-ai-expand-btn").click();
   const banner = studioModal.getByTestId("model-studio-feedback-banner");
   await expect(banner).toBeVisible();
 
   await expect
     .poll(async () =>
-      studioModal.evaluate((container) => {
-        const b = container.querySelector(
+      studioModal.evaluate((root) => {
+        const container = root.querySelector<HTMLElement>(
+          '[data-testid="model-studio-step-body"]',
+        );
+        const stepper = root.querySelector<HTMLElement>(
+          '[data-testid="model-studio-stepper"]',
+        );
+        const b = root.querySelector<HTMLElement>(
           '[data-testid="model-studio-feedback-banner"]',
         );
-        if (!b) return false;
+        if (!container || !stepper || !b) return false;
         const cRect = container.getBoundingClientRect();
+        const sRect = stepper.getBoundingClientRect();
         const bRect = b.getBoundingClientRect();
-        const topGap = Math.round(bRect.top - cRect.top);
-        return topGap >= 12 && bRect.bottom <= cRect.bottom;
+        const visualTopGap = Math.round(bRect.top - sRect.bottom);
+        return (
+          bRect.top >= cRect.top - 1 &&
+          bRect.bottom <= cRect.bottom + 1 &&
+          visualTopGap >= 12
+        );
       }),
     )
     .toBe(true);
 
-  const metrics = await studioModal.evaluate((container) => {
-    const b = container.querySelector(
+  const metrics = await studioModal.evaluate((root) => {
+    const container = root.querySelector<HTMLElement>(
+      '[data-testid="model-studio-step-body"]',
+    )!;
+    const stepper = root.querySelector<HTMLElement>(
+      '[data-testid="model-studio-stepper"]',
+    )!;
+    const b = root.querySelector<HTMLElement>(
       '[data-testid="model-studio-feedback-banner"]',
     )!;
-    const cRect = container.getBoundingClientRect();
+    const sRect = stepper.getBoundingClientRect();
     const bRect = b.getBoundingClientRect();
     return {
       scrollTop: container.scrollTop,
-      topGap: Math.round(bRect.top - cRect.top),
+      topGap: Math.round(bRect.top - sRect.bottom),
     };
   });
   expect(metrics.scrollTop).toBeLessThan(initialScroll);
@@ -12631,18 +12737,81 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
   expect(activeTabBorder).not.toBe("rgb(17, 24, 39)");
   expect(activeTabBorder).not.toBe("rgb(0, 0, 0)");
 
-  // Empty cast library opens directly on Step 1 of the 4-step character wizard without showing the redundant "+ 捏一个新角色" button.
+  // Empty cast library opens directly on Step 1 of the 4-step character wizard with a full-width top stepper and no permanently docked sidebar.
   await expect(castWrap.getByTestId("anime-cast-new-asset-btn")).toHaveCount(0);
   await expect(castWrap.getByTestId("anime-cast-reset-draft-btn")).toHaveCount(0);
-  await expect(castWrap.locator(".co-ac-step-item")).toHaveCount(4);
+  await expect(castWrap.locator(".co-wizard-step-item")).toHaveCount(4);
   await expect(castWrap.getByTestId("anime-cast-step-setup")).toHaveClass(/is-active/);
+
+  // Top stepper sits above the category/mode strip and spans almost the full modal body width.
+  const topStepperGeometry = await castWrap.evaluate((wrap) => {
+    const shell = wrap.querySelector<HTMLElement>(".co-anime-cast-shell")!;
+    const stepper = wrap.querySelector<HTMLElement>(
+      '[data-testid="anime-cast-stepper"]',
+    )!;
+    const toolbar = wrap.querySelector<HTMLElement>(".co-anime-cast-toolbar")!;
+    const sRect = shell.getBoundingClientRect();
+    const stRect = stepper.getBoundingClientRect();
+    const tbRect = toolbar.getBoundingClientRect();
+    return {
+      stepperAboveToolbar: stRect.bottom <= tbRect.top + 2,
+      fullWidth: stRect.width >= sRect.width - 6,
+      connectorCount: stepper.querySelectorAll(".co-wizard-step-connector").length,
+    };
+  });
+  expect(topStepperGeometry).toEqual({
+    stepperAboveToolbar: true,
+    fullWidth: true,
+    connectorCount: 3,
+  });
 
   // Switching to Scene category switches the stepper to 3 steps (no character voice step); switching back restores 4 steps.
   await castWrap.locator(".co-anime-cast-tab").nth(1).click();
-  await expect(castWrap.locator(".co-ac-step-item")).toHaveCount(3);
+  await expect(castWrap.locator(".co-wizard-step-item")).toHaveCount(3);
   await expect(castWrap.getByTestId("anime-cast-step-voice")).toHaveCount(0);
   await castWrap.locator(".co-anime-cast-tab").first().click();
-  await expect(castWrap.locator(".co-ac-step-item")).toHaveCount(4);
+  await expect(castWrap.locator(".co-wizard-step-item")).toHaveCount(4);
+
+  // Clicking "已保存资产库" opens the slide-over results Drawer strictly above the modal without clobbering the main draft.
+  await castWrap.getByTestId("anime-cast-open-library-btn").click();
+  const drawerRoot = page.locator(".co-anime-cast-drawer-root");
+  await expect(drawerRoot.getByTestId("anime-cast-library-drawer")).toBeVisible();
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const castEl = document.querySelector<HTMLElement>(".co-anime-cast-modal-wrap");
+        const drawerPanel = document.querySelector<HTMLElement>(
+          ".co-anime-cast-drawer-root .ant-drawer-content-wrapper",
+        );
+        const drawerWrap =
+          document.querySelector<HTMLElement>(".ant-drawer.co-anime-cast-drawer-root") ||
+          document.querySelector<HTMLElement>(".co-anime-cast-drawer-root");
+        const castZ = Number.parseInt(castEl ? getComputedStyle(castEl).zIndex || "0" : "0", 10);
+        const drawerZ = Number.parseInt(
+          drawerWrap ? getComputedStyle(drawerWrap).zIndex || "0" : "0",
+          10,
+        );
+        const r = drawerPanel?.getBoundingClientRect();
+        const settledInViewport = Boolean(
+          r && r.width > 240 && r.left >= 0 && r.right <= window.innerWidth + 2,
+        );
+        const hitEl =
+          settledInViewport && r
+            ? document.elementFromPoint(
+                Math.min(window.innerWidth - 4, Math.max(4, r.left + r.width / 2)),
+                Math.min(window.innerHeight - 4, Math.max(4, r.top + r.height / 2)),
+              )
+            : null;
+        return {
+          aboveCast: drawerZ > castZ,
+          visibleWidth: settledInViewport,
+          hitOk: Boolean(hitEl && drawerPanel && drawerPanel.contains(hitEl)),
+        };
+      }),
+    )
+    .toEqual({ aboveCast: true, visibleWidth: true, hitOk: true });
+  await drawerRoot.locator(".ant-drawer-close").click();
+  await expect(drawerRoot.getByTestId("anime-cast-library-drawer")).not.toBeVisible();
 
   // Helper: clicking an AntD Select inside a high-z-index modal must open a visible dropdown
   // strictly above the modal that passes hit-testing via document.elementFromPoint.
@@ -12836,11 +13005,91 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
   await castWrap.locator(".ant-modal-close").click();
   await expect(castWrap.locator(".ant-modal-content")).toBeHidden();
 
-  // Storyboard Studio also stays clamped inside 1024x640 with zero overflow, uniform topbar control height, and clickable selects above the modal.
+  // Storyboard Studio also stays clamped inside 1024x640 with a full-width top 3-step stepper, slide-over saved episodes drawer, and clickable selects above the modal.
   await page.getByTestId("anime-open-storyboard-btn").click();
   const sbWrap = page.locator(".co-anime-sb-modal-wrap");
   await expect(sbWrap.locator(".ant-modal-content")).toBeVisible();
   await assertModalFitsViewport(".co-anime-sb-modal-wrap");
+
+  // Full-width top 3-step stepper sits directly above the episode context strip.
+  await expect(
+    sbWrap.locator('[data-testid="anime-sb-stepper"] .co-wizard-step-item'),
+  ).toHaveCount(3);
+  await expect(sbWrap.getByTestId("anime-sb-step-script")).toHaveClass(/is-active/);
+  const sbStepperGeo = await sbWrap.evaluate((wrap) => {
+    const shell = wrap.querySelector<HTMLElement>(".co-anime-sb-shell")!;
+    const stepper = wrap.querySelector<HTMLElement>(
+      '[data-testid="anime-sb-stepper"]',
+    )!;
+    const topbar = wrap.querySelector<HTMLElement>(".co-anime-sb-topbar")!;
+    const sRect = shell.getBoundingClientRect();
+    const stRect = stepper.getBoundingClientRect();
+    const tbRect = topbar.getBoundingClientRect();
+    return {
+      stepperAboveTopbar: stRect.bottom <= tbRect.top + 2,
+      fullWidth: stRect.width >= sRect.width - 6,
+      connectorCount: stepper.querySelectorAll(".co-wizard-step-connector").length,
+    };
+  });
+  expect(sbStepperGeo).toEqual({
+    stepperAboveTopbar: true,
+    fullWidth: true,
+    connectorCount: 2,
+  });
+
+  // Clicking "已保存剧集" opens the slide-over Saved Episodes Drawer strictly above Storyboard Studio.
+  await sbWrap.getByTestId("storyboard-open-projects-btn").click();
+  const sbDrawerRoot = page.locator(".co-anime-sb-projects-drawer-root");
+  await expect(
+    sbDrawerRoot.getByTestId("storyboard-projects-drawer"),
+  ).toBeVisible();
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const sbEl = document.querySelector<HTMLElement>(
+          ".co-anime-sb-modal-wrap",
+        );
+        const drawerWrap =
+          document.querySelector<HTMLElement>(
+            ".ant-drawer.co-anime-sb-projects-drawer-root",
+          ) ||
+          document.querySelector<HTMLElement>(
+            ".co-anime-sb-projects-drawer-root",
+          );
+        const drawerPanel = document.querySelector<HTMLElement>(
+          ".co-anime-sb-projects-drawer-root .ant-drawer-content-wrapper",
+        );
+        const sbZ = Number.parseInt(
+          sbEl ? getComputedStyle(sbEl).zIndex || "0" : "0",
+          10,
+        );
+        const drawerZ = Number.parseInt(
+          drawerWrap ? getComputedStyle(drawerWrap).zIndex || "0" : "0",
+          10,
+        );
+        const r = drawerPanel?.getBoundingClientRect();
+        const settled = Boolean(
+          r && r.width > 240 && r.left >= 0 && r.right <= window.innerWidth + 2,
+        );
+        const hitEl =
+          settled && r
+            ? document.elementFromPoint(
+                Math.min(window.innerWidth - 4, Math.max(4, r.left + r.width / 2)),
+                Math.min(window.innerHeight - 4, Math.max(4, r.top + r.height / 2)),
+              )
+            : null;
+        return {
+          aboveStoryboard: drawerZ > sbZ,
+          visibleWidth: settled,
+          hitOk: Boolean(hitEl && drawerPanel && drawerPanel.contains(hitEl)),
+        };
+      }),
+    )
+    .toEqual({ aboveStoryboard: true, visibleWidth: true, hitOk: true });
+  await sbDrawerRoot.locator(".ant-drawer-close").click();
+  await expect(
+    sbDrawerRoot.getByTestId("storyboard-projects-drawer"),
+  ).not.toBeVisible();
 
   const sbTopbarDelta = await sbWrap.evaluate((wrap) => {
     const items = Array.from(
@@ -12850,6 +13099,7 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
     )
       .filter((el) => el.getBoundingClientRect().height > 0)
       .map((el) => el.getBoundingClientRect().height);
+    if (items.length <= 1) return 0;
     return Math.max(...items) - Math.min(...items);
   });
   expect(sbTopbarDelta).toBeLessThanOrEqual(2);
@@ -12870,6 +13120,17 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
     .locator(".co-anime-sb-toggles")
     .evaluate((el) => el.getBoundingClientRect().height <= 42);
   expect(togglesSingleRow).toBe(true);
+
+  // Step navigation advances cleanly through Step 2 (分镜与关键帧) and Step 3 (配乐与整集渲染).
+  await sbWrap.getByTestId("storyboard-next-step-btn").click();
+  await expect(sbWrap.getByTestId("anime-sb-step-shots")).toHaveClass(/is-active/);
+  await expect(sbWrap.getByTestId("storyboard-panel-shots")).toBeVisible();
+  await assertModalFitsViewport(".co-anime-sb-modal-wrap");
+
+  await sbWrap.getByTestId("storyboard-next-step-btn").click();
+  await expect(sbWrap.getByTestId("anime-sb-step-render")).toHaveClass(/is-active/);
+  await expect(sbWrap.getByTestId("storyboard-panel-render")).toBeVisible();
+  await assertModalFitsViewport(".co-anime-sb-modal-wrap");
 
   // Mobile portrait viewport (390x844): Storyboard scroll body maintains zero horizontal overflow.
   await page.setViewportSize({ width: 390, height: 844 });

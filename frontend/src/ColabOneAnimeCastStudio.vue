@@ -4,6 +4,7 @@ import {
   Alert as AAlert,
   Button as AButton,
   Checkbox as ACheckbox,
+  Drawer as ADrawer,
   Input as AInput,
   Modal as AModal,
   Popconfirm as APopconfirm,
@@ -29,12 +30,13 @@ import {
   PhMicrophone,
   PhMusicNotes,
   PhPaintBrush,
+  PhPencilSimple,
   PhPlay,
   PhPlus,
   PhShuffle,
   PhSlidersHorizontal,
   PhSparkle,
-  PhSpinnerGap,
+  PhStack,
   PhStar,
   PhStop,
   PhTrash,
@@ -51,6 +53,7 @@ import ColabOneHelpBadge from "./ColabOneHelpBadge.vue";
 import ColabOneImageLightboxModal, {
   type ColabOneImageLightboxItem,
 } from "./ColabOneImageLightboxModal.vue";
+import ColabOneWizardStepper from "./ColabOneWizardStepper.vue";
 import {
   colabOneCommand,
   colabOneDeleteAnimeCast,
@@ -165,11 +168,22 @@ const editHasVoiceRef = ref(false);
 const editClearVoiceRef = ref(false);
 const editImages = ref<Array<ColabOneAnimeCastImageItem & { data_url?: string }>>([]);
 
-// Progressive disclosure & guided stepper state
+// Progressive disclosure, guided stepper & library drawer state
 const advancedPromptOpen = ref(false);
 const advancedVoiceOpen = ref(false);
 const currentStep = ref<CastWizardStepId>("setup");
 const editorBodyRef = ref<HTMLElement | null>(null);
+const libraryDrawerOpen = ref(false);
+const drawerCategory = ref<ColabOneAnimeCastCategory>("character");
+let suppressedCategoryTarget: ColabOneAnimeCastCategory | null = null;
+const applyingCastId = ref("");
+let applyCastReqId = 0;
+
+function setActiveCategorySilently(cat: ColabOneAnimeCastCategory) {
+  if (activeCategory.value === cat) return;
+  suppressedCategoryTarget = cat;
+  activeCategory.value = cat;
+}
 
 // 5-Engine selection & Two-step character creation state
 const selectedEngine = ref<CastEngineId>("colab_qwen21");
@@ -235,6 +249,41 @@ const filteredCastItems = computed(() => {
     return hay.includes(q);
   });
 });
+
+const drawerFilteredCastItems = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase();
+  return castItems.value.filter((item) => {
+    if ((item.category || "character") !== drawerCategory.value) return false;
+    if (!q) return true;
+    const hay = `${item.name || ""} ${item.appearance_prompt_zh || ""} ${item.appearance_prompt_en || ""}`.toLowerCase();
+    return hay.includes(q);
+  });
+});
+
+function openLibraryDrawer() {
+  drawerCategory.value = activeCategory.value;
+  libraryDrawerOpen.value = true;
+}
+
+async function selectCastItemFromDrawer(item: ColabOneAnimeCastRecord) {
+  const cat = (item.category || "character") as ColabOneAnimeCastCategory;
+  setActiveCategorySilently(cat);
+  libraryDrawerOpen.value = false;
+  await selectCastItem(item);
+}
+
+async function duplicateCastItemFromDrawer(item: ColabOneAnimeCastRecord) {
+  const cat = (item.category || "character") as ColabOneAnimeCastCategory;
+  setActiveCategorySilently(cat);
+  libraryDrawerOpen.value = false;
+  await duplicateCastItem(item);
+}
+
+function startNewAssetFromDrawer(cat: ColabOneAnimeCastCategory = drawerCategory.value) {
+  setActiveCategorySilently(cat);
+  libraryDrawerOpen.value = false;
+  resetDraft(cat);
+}
 
 const availableTtsEngines = computed<ComfyTtsEngineSpec[]>(() =>
   Array.isArray(props.ttsEngines) ? props.ttsEngines : [],
@@ -980,7 +1029,7 @@ watch(
   async (isOpen) => {
     if (isOpen) {
       if (props.initialCategory) {
-        activeCategory.value = props.initialCategory;
+        setActiveCategorySilently(props.initialCategory);
       }
       pickSmartDefaultEngine();
       await refreshList();
@@ -999,11 +1048,18 @@ watch(
     } else {
       stopAudition();
       closeLightbox();
+      libraryDrawerOpen.value = false;
+      applyCastReqId += 1;
+      applyingCastId.value = "";
     }
   },
 );
 
 watch(activeCategory, async (cat) => {
+  if (suppressedCategoryTarget === cat) {
+    suppressedCategoryTarget = null;
+    return;
+  }
   if (!props.open) return;
   if (editCategory.value !== cat) {
     const firstInCat = castItems.value.find(
@@ -1188,10 +1244,16 @@ async function handleGenerateHeroCandidates() {
     heroCandidates.value = list;
     selectedHeroId.value = list[0].id;
     syncHeroIntoEditImages(list[0]);
-    feedback.value = {
-      tone: "success",
-      text: `已生成 ${list.length} 张主定妆候选！点选最满意的 1 张（可先画笔微调），再点击右下角「下一步」扩展多视角或直接保存。`,
-    };
+    feedback.value =
+      list.length < heroCount.value
+        ? {
+            tone: "warning",
+            text: `本次请求生成 ${heroCount.value} 张，接口实际返回 ${list.length} 张主定妆候选（可能受所选模型或第三方中转限流/过滤影响）。你可以先从中挑选 1 张，或再次点击生成补充。`,
+          }
+        : {
+            tone: "success",
+            text: `已生成 ${list.length} 张主定妆候选！点选最满意的 1 张（可先画笔微调），再点击右下角「下一步」扩展多视角或直接保存。`,
+          };
   } catch (err) {
     feedback.value = {
       tone: "error",
@@ -1417,7 +1479,7 @@ async function handleSaveAsset(pickAfterSave = false): Promise<ColabOneAnimeCast
       tone: "warning",
       text: "请先给角色/场景起个名字（如：林渊 · 银发剑士）",
     };
-    if (activeStepId.value !== "setup" && !isLastStep.value) {
+    if (activeStepId.value !== "setup") {
       goToStep("setup");
     }
     return null;
@@ -1478,6 +1540,11 @@ async function handleSaveAsset(pickAfterSave = false): Promise<ColabOneAnimeCast
     if (pickAfterSave && res?.item) {
       emit("pick-cast", res.item);
       emit("update:open", false);
+    } else {
+      feedback.value = {
+        tone: "success",
+        text: `已保存资产「${cleanName}」到资产库！你可以继续微调，或点击右上角「已保存资产库」查看与调用全部成果。`,
+      };
     }
     return res?.item || null;
   } catch (err) {
@@ -1626,47 +1693,61 @@ async function handleAuditionVoice() {
 }
 
 async function handleApplyCardAction(item: ColabOneAnimeCastRecord) {
+  if (applyingCastId.value) return;
   if (props.pickModeLabel) {
+    libraryDrawerOpen.value = false;
     emit("pick-cast", item);
     emit("update:open", false);
     return;
   }
-  const imgs: Array<{ role: string; filename: string; data_url: string }> = [];
-  for (const img of (item.images || []).slice(0, 4)) {
-    const fname = img.filename || img.id;
-    if (!fname) continue;
-    try {
-      const res = await colabOneGetAnimeCastImage(item.id, fname);
-      if (res?.data_url) {
-        imgs.push({
-          role: img.role || "front",
-          filename: img.filename || "cast.png",
-          data_url: res.data_url,
-        });
+  const reqId = ++applyCastReqId;
+  applyingCastId.value = item.id;
+  try {
+    const imgs: Array<{ role: string; filename: string; data_url: string }> = [];
+    for (const img of (item.images || []).slice(0, 4)) {
+      const fname = img.filename || img.id;
+      if (!fname) continue;
+      try {
+        const res = await colabOneGetAnimeCastImage(item.id, fname);
+        if (reqId !== applyCastReqId || !props.open) return;
+        if (res?.data_url) {
+          imgs.push({
+            role: img.role || "front",
+            filename: img.filename || "cast.png",
+            data_url: res.data_url,
+          });
+        }
+      } catch {
+        // skip missing
       }
-    } catch {
-      // skip missing
+    }
+    let voiceRef: { filename: string; data_url: string } | null = null;
+    if (item.has_voice_ref && item.voice_ref_filename) {
+      try {
+        const vres = await colabOneGetAnimeCastVoiceAudio(
+          item.id,
+          item.voice_ref_filename,
+        );
+        if (reqId !== applyCastReqId || !props.open) return;
+        if (vres?.data_url) {
+          voiceRef = {
+            filename: vres.filename || item.voice_ref_filename || "voice_ref.wav",
+            data_url: vres.data_url,
+          };
+        }
+      } catch {
+        voiceRef = null;
+      }
+    }
+    if (reqId !== applyCastReqId || !props.open) return;
+    libraryDrawerOpen.value = false;
+    emit("apply-to-quick", { cast: item, images: imgs, voiceRef });
+    emit("update:open", false);
+  } finally {
+    if (reqId === applyCastReqId) {
+      applyingCastId.value = "";
     }
   }
-  let voiceRef: { filename: string; data_url: string } | null = null;
-  if (item.has_voice_ref && item.voice_ref_filename) {
-    try {
-      const vres = await colabOneGetAnimeCastVoiceAudio(
-        item.id,
-        item.voice_ref_filename,
-      );
-      if (vres?.data_url) {
-        voiceRef = {
-          filename: vres.filename || item.voice_ref_filename || "voice_ref.wav",
-          data_url: vres.data_url,
-        };
-      }
-    } catch {
-      voiceRef = null;
-    }
-  }
-  emit("apply-to-quick", { cast: item, images: imgs, voiceRef });
-  emit("update:open", false);
 }
 
 function filterVoicePresetOption(
@@ -1698,18 +1779,32 @@ function filterVoicePresetOption(
           <ColabOneHelpBadge
             title="为什么要先建角色定妆照？"
             content="先给主角捏一套正面/侧面/背面/表情定妆照并绑定声音，后面生成几十个镜头时 AI 都会参照这套定妆照画图和配音，保证全集不换脸、不串音。"
-            tip="新手推荐：点一条现成灵感，用云端模型或第三方 API 两步就能捏出专属主角！"
+            tip="新手推荐：跟着最顶部步骤条一步步操作即可；已保存的成果随时点右上角「已保存资产库」抽屉查看。"
           />
         </div>
-        <AButton
-          v-if="externalApiAllowed"
-          size="small"
-          data-testid="anime-cast-open-api-config"
-          @click="emit('open-provider-config')"
-        >
-          <template #icon><PhKey :size="13" /></template>
-          配置第三方 API
-        </AButton>
+        <div class="co-ac-modal-head-actions">
+          <AButton
+            size="small"
+            :type="castItems.length > 0 ? 'primary' : 'default'"
+            :ghost="castItems.length > 0"
+            class="co-ac-head-lib-btn"
+            data-testid="anime-cast-open-library-btn"
+            @click="openLibraryDrawer"
+          >
+            <template #icon><PhStack :size="13" /></template>
+            <span>已保存资产库</span>
+            <span class="co-ac-head-lib-count">{{ castItems.length }}</span>
+          </AButton>
+          <AButton
+            v-if="externalApiAllowed"
+            size="small"
+            data-testid="anime-cast-open-api-config"
+            @click="emit('open-provider-config')"
+          >
+            <template #icon><PhKey :size="13" /></template>
+            配置第三方 API
+          </AButton>
+        </div>
       </div>
     </template>
 
@@ -1723,259 +1818,125 @@ function filterVoicePresetOption(
         @change="onUploadImagesChange"
       />
 
-      <!-- Category Tabs -->
+      <!-- Full-Width Top Hero Stepper -->
+      <ColabOneWizardStepper
+        :steps="wizardSteps"
+        :active-id="activeStepId"
+        aria-label="定妆创建步骤"
+        test-id="anime-cast-stepper"
+        step-test-id-prefix="anime-cast-step"
+        @select="(id) => goToStep(id as CastWizardStepId)"
+      />
+
+      <!-- Compact Category & Mode Strip -->
       <div class="co-anime-cast-toolbar">
-        <div class="co-anime-cast-tabs" role="tablist">
-          <button
-            type="button"
-            class="co-anime-cast-tab"
-            :class="{ 'is-active': activeCategory === 'character' }"
-            @click="activeCategory = 'character'"
+        <div class="co-ac-toolbar-left">
+          <div class="co-anime-cast-tabs" role="tablist">
+            <button
+              type="button"
+              class="co-anime-cast-tab"
+              :class="{ 'is-active': activeCategory === 'character' }"
+              @click="activeCategory = 'character'"
+            >
+              <PhUserFocus :size="14" />
+              <span>{{ t("anime.castTabCharacter") }}</span>
+              <span class="co-ac-tab-count">{{ categoryCounts.character }}</span>
+            </button>
+            <button
+              type="button"
+              class="co-anime-cast-tab"
+              :class="{ 'is-active': activeCategory === 'scene' }"
+              @click="activeCategory = 'scene'"
+            >
+              <PhImage :size="14" />
+              <span>{{ t("anime.castTabScene") }}</span>
+              <span class="co-ac-tab-count">{{ categoryCounts.scene }}</span>
+            </button>
+            <button
+              type="button"
+              class="co-anime-cast-tab"
+              :class="{ 'is-active': activeCategory === 'prop' }"
+              @click="activeCategory = 'prop'"
+            >
+              <PhSparkle :size="14" />
+              <span>{{ t("anime.castTabProp") }}</span>
+              <span class="co-ac-tab-count">{{ categoryCounts.prop }}</span>
+            </button>
+          </div>
+
+          <span
+            class="co-ac-mode-pill"
+            :class="editId ? 'is-edit' : 'is-new'"
           >
-            <PhUserFocus :size="15" />
-            <span>{{ t("anime.castTabCharacter") }}</span>
-            <span class="co-ac-tab-count">{{ categoryCounts.character }}</span>
-          </button>
-          <button
-            type="button"
-            class="co-anime-cast-tab"
-            :class="{ 'is-active': activeCategory === 'scene' }"
-            @click="activeCategory = 'scene'"
+            {{ editId ? `编辑中 · ${editName.trim() || categoryLabel}` : `新建${categoryLabel}` }}
+          </span>
+
+          <ATag
+            v-if="pickModeLabel"
+            color="blue"
+            :bordered="false"
+            class="co-ac-toolbar-pick-tag"
           >
-            <PhImage :size="15" />
-            <span>{{ t("anime.castTabScene") }}</span>
-            <span class="co-ac-tab-count">{{ categoryCounts.scene }}</span>
-          </button>
-          <button
-            type="button"
-            class="co-anime-cast-tab"
-            :class="{ 'is-active': activeCategory === 'prop' }"
-            @click="activeCategory = 'prop'"
-          >
-            <PhSparkle :size="15" />
-            <span>{{ t("anime.castTabProp") }}</span>
-            <span class="co-ac-tab-count">{{ categoryCounts.prop }}</span>
-          </button>
+            选择模式 · {{ pickModeLabel }}
+          </ATag>
         </div>
 
-        <ATag
-          v-if="pickModeLabel"
-          color="blue"
-          :bordered="false"
-          class="co-ac-toolbar-pick-tag"
-        >
-          选择模式 · {{ pickModeLabel }}
-        </ATag>
-      </div>
-
-      <div class="co-anime-cast-grid">
-        <!-- Left Sidebar: Saved Cast Library -->
-        <aside class="co-anime-cast-list-pane">
+        <div class="co-ac-toolbar-right">
           <AButton
             v-if="Boolean(editId)"
             type="primary"
+            ghost
             size="small"
-            block
-            class="co-ac-sidebar-new-btn"
             data-testid="anime-cast-new-asset-btn"
             @click="resetDraft(activeCategory)"
           >
-            <template #icon><PhPlus :size="14" /></template>
+            <template #icon><PhPlus :size="13" /></template>
             {{ newAssetBtnLabel }}
           </AButton>
 
-          <div class="co-ac-search-wrap">
-            <AInput
-              v-model:value="searchQuery"
-              size="small"
-              allow-clear
-              placeholder="搜索已保存资产..."
-            >
-              <template #prefix>
-                <PhMagnifyingGlass :size="13" style="opacity: 0.55" />
-              </template>
-            </AInput>
-          </div>
-
-          <div v-if="loadingList" class="co-anime-cast-empty">
-            正在加载资产库...
-          </div>
-          <div
-            v-else-if="filteredCastItems.length === 0"
-            class="co-anime-cast-empty"
+          <APopconfirm
+            v-else-if="hasDraftContent"
+            title="确定清空当前草稿并重新开始吗？"
+            ok-text="清空重置"
+            cancel-text="取消"
+            :ok-button-props="{ danger: true }"
+            :overlay-style="{ zIndex: 1082 }"
+            @confirm="resetDraft(activeCategory)"
           >
-            {{
-              searchQuery.trim()
-                ? "没有匹配的资产，试试换个关键词。"
-                : t("anime.castEmpty")
-            }}
-          </div>
-          <div v-else class="co-anime-cast-cards">
-            <div
-              v-for="item in filteredCastItems"
-              :key="item.id"
-              class="co-anime-cast-card"
-              :class="{ 'is-selected': editId === item.id }"
-              @click="selectCastItem(item)"
+            <AButton
+              size="small"
+              type="text"
+              class="co-ac-reset-draft-btn"
+              :disabled="generationBusy"
+              data-testid="anime-cast-reset-draft-btn"
             >
-              <img
-                v-if="item.thumbnail_data_url"
-                :src="item.thumbnail_data_url"
-                :alt="item.name"
-                class="co-anime-cast-thumb"
-              />
-              <div v-else class="co-anime-cast-thumb is-placeholder">
-                <PhUserFocus :size="20" />
-              </div>
-              <div class="co-anime-cast-card-meta">
-                <strong class="co-anime-cast-card-name" :title="item.name">
-                  {{ item.name }}
-                </strong>
-                <div class="co-anime-cast-card-tags">
-                  <ATag :bordered="false" color="blue" class="co-ac-mini-tag">
-                    {{ (item.images || []).length }} 视角
-                  </ATag>
-                  <ATag :bordered="false" class="co-ac-mini-tag">
-                    {{ item.style === "cn_cinematic" ? "国漫厚涂" : "日系赛璐璐" }}
-                  </ATag>
-                </div>
-                <div class="co-anime-cast-card-actions" @click.stop>
-                  <AButton
-                    size="small"
-                    type="link"
-                    @click="handleApplyCardAction(item)"
-                  >
-                    <template #icon><PhCheck :size="12" /></template>
-                    {{ pickModeLabel || t("anime.castApplyQuickBtn") }}
-                  </AButton>
-                  <AButton
-                    size="small"
-                    type="text"
-                    title="复制一份创建变体"
-                    @click="duplicateCastItem(item)"
-                  >
-                    <template #icon><PhCopy :size="12" /></template>
-                  </AButton>
-                  <APopconfirm
-                    title="确定删除这项动漫资产吗？"
-                    ok-text="删除"
-                    cancel-text="取消"
-                    :ok-button-props="{ danger: true }"
-                    @confirm="handleDeleteAsset(item.id)"
-                  >
-                    <AButton size="small" type="text" danger>
-                      <template #icon><PhTrash :size="12" /></template>
-                    </AButton>
-                  </APopconfirm>
-                </div>
-              </div>
-            </div>
-          </div>
-        </aside>
+              <template #icon><PhArrowCounterClockwise :size="13" /></template>
+              重置草稿
+            </AButton>
+          </APopconfirm>
+        </div>
+      </div>
 
-        <!-- Right Editor Pane: Pinned Stepper Header + Focused Single-Step Body -->
-        <section class="co-anime-cast-editor">
-          <div class="co-ac-wizard-header">
-            <div class="co-ac-mode-bar">
-              <div class="co-ac-mode-left">
-                <span
-                  class="co-ac-mode-pill"
-                  :class="editId ? 'is-edit' : 'is-new'"
-                >
-                  {{ editId ? `编辑${categoryLabel}` : `新建${categoryLabel}` }}
-                </span>
-                <strong class="co-ac-mode-title">
-                  {{ editName.trim() || `新${categoryLabel}向导` }}
-                </strong>
-                <span class="co-ac-mode-meta">
-                  第 {{ activeStepIndex + 1 }}/{{ wizardSteps.length }} 步 ·
-                  {{ activeStepSpec?.title }}
-                </span>
-              </div>
+      <!-- Full-Width Focused Step Content -->
+      <section class="co-anime-cast-editor">
+        <div v-if="generationStatusMessage || feedback" class="co-ac-banners">
+          <AAlert
+            v-if="generationStatusMessage"
+            type="info"
+            show-icon
+            :message="generationStatusMessage"
+          />
+          <AAlert
+            v-if="feedback"
+            :type="feedback.tone"
+            show-icon
+            closable
+            :message="feedback.text"
+            @close="feedback = null"
+          />
+        </div>
 
-              <APopconfirm
-                v-if="!editId && hasDraftContent"
-                title="确定清空当前草稿并重新开始吗？"
-                ok-text="清空重置"
-                cancel-text="取消"
-                :ok-button-props="{ danger: true }"
-                @confirm="resetDraft(activeCategory)"
-              >
-                <AButton
-                  size="small"
-                  type="text"
-                  class="co-ac-reset-draft-btn"
-                  :disabled="generationBusy"
-                  data-testid="anime-cast-reset-draft-btn"
-                >
-                  <template #icon><PhArrowCounterClockwise :size="13" /></template>
-                  重置草稿
-                </AButton>
-              </APopconfirm>
-            </div>
-
-            <!-- Horizontal Guided Stepper -->
-            <div
-              class="co-ac-stepper"
-              role="tablist"
-              aria-label="定妆创建步骤"
-              :style="{ '--co-step-count': String(wizardSteps.length) }"
-              data-testid="anime-cast-stepper"
-            >
-              <button
-                v-for="step in wizardSteps"
-                :key="step.id"
-                type="button"
-                role="tab"
-                class="co-ac-step-item"
-                :class="{
-                  'is-active': activeStepId === step.id,
-                  'is-done': step.done && activeStepId !== step.id,
-                  'is-busy': step.busy,
-                }"
-                :aria-selected="activeStepId === step.id"
-                :aria-current="activeStepId === step.id ? 'step' : undefined"
-                :data-testid="`anime-cast-step-${step.id}`"
-                @click="goToStep(step.id)"
-              >
-                <span class="co-ac-step-badge">
-                  <PhSpinnerGap v-if="step.busy" :size="12" class="co-spin" />
-                  <PhCheck
-                    v-else-if="step.done && activeStepId !== step.id"
-                    :size="12"
-                    weight="bold"
-                  />
-                  <span v-else>{{ step.index + 1 }}</span>
-                </span>
-                <span class="co-ac-step-text">
-                  <span class="co-ac-step-title-row">
-                    <span class="co-ac-step-title">{{ step.title }}</span>
-                    <span v-if="step.optional" class="co-ac-step-opt">可选</span>
-                  </span>
-                  <span class="co-ac-step-sub" :title="step.subtitle">
-                    {{ step.subtitle }}
-                  </span>
-                </span>
-              </button>
-            </div>
-
-            <AAlert
-              v-if="generationStatusMessage"
-              type="info"
-              show-icon
-              :message="generationStatusMessage"
-            />
-            <AAlert
-              v-if="feedback"
-              :type="feedback.tone"
-              show-icon
-              closable
-              :message="feedback.text"
-              @close="feedback = null"
-            />
-          </div>
-
-          <div ref="editorBodyRef" class="co-ac-step-body">
+        <div ref="editorBodyRef" class="co-ac-step-body">
             <!-- STEP 1: Setup Identity, Style, Prompt & Engine -->
             <template v-if="activeStepId === 'setup'">
               <div class="co-anime-form-row-2">
@@ -2983,9 +2944,8 @@ function filterVoicePresetOption(
                 </div>
               </div>
             </template>
-          </div>
-        </section>
-      </div>
+        </div>
+      </section>
 
       <div class="co-anime-editor-footer">
         <AButton @click="emit('update:open', false)">关闭</AButton>
@@ -3080,6 +3040,192 @@ function filterVoicePresetOption(
       </div>
     </div>
 
+    <!-- Slide-Over Saved Assets / Results Drawer -->
+    <ADrawer
+      :open="libraryDrawerOpen"
+      placement="right"
+      :width="'min(92vw, 440px)'"
+      :z-index="1072"
+      :root-style="{ zIndex: 1072 }"
+      :header-style="{ padding: '14px 18px' }"
+      :body-style="{ padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: '10px', overflow: 'hidden' }"
+      root-class-name="co-anime-cast-drawer-root"
+      @update:open="(val) => (libraryDrawerOpen = val)"
+    >
+      <template #title>
+        <div class="co-ac-drawer-title">
+          <div class="co-ac-drawer-title-left">
+            <PhStack :size="17" weight="duotone" class="co-ac-accent-icon" />
+            <span>已保存资产库</span>
+            <span class="co-ac-tab-count">{{ castItems.length }}</span>
+          </div>
+          <AButton
+            v-if="Boolean(editId)"
+            size="small"
+            type="primary"
+            ghost
+            @click="startNewAssetFromDrawer(drawerCategory)"
+          >
+            <template #icon><PhPlus :size="13" /></template>
+            {{
+              drawerCategory === "scene"
+                ? "新建场景"
+                : drawerCategory === "prop"
+                  ? "新建道具"
+                  : "捏一个新角色"
+            }}
+          </AButton>
+        </div>
+      </template>
+
+      <div class="co-ac-drawer-shell" data-testid="anime-cast-library-drawer">
+        <div class="co-anime-cast-tabs" role="tablist">
+          <button
+            type="button"
+            class="co-anime-cast-tab"
+            :class="{ 'is-active': drawerCategory === 'character' }"
+            @click="drawerCategory = 'character'"
+          >
+            <PhUserFocus :size="14" />
+            <span>{{ t("anime.castTabCharacter") }}</span>
+            <span class="co-ac-tab-count">{{ categoryCounts.character }}</span>
+          </button>
+          <button
+            type="button"
+            class="co-anime-cast-tab"
+            :class="{ 'is-active': drawerCategory === 'scene' }"
+            @click="drawerCategory = 'scene'"
+          >
+            <PhImage :size="14" />
+            <span>{{ t("anime.castTabScene") }}</span>
+            <span class="co-ac-tab-count">{{ categoryCounts.scene }}</span>
+          </button>
+          <button
+            type="button"
+            class="co-anime-cast-tab"
+            :class="{ 'is-active': drawerCategory === 'prop' }"
+            @click="drawerCategory = 'prop'"
+          >
+            <PhSparkle :size="14" />
+            <span>{{ t("anime.castTabProp") }}</span>
+            <span class="co-ac-tab-count">{{ categoryCounts.prop }}</span>
+          </button>
+        </div>
+
+        <div class="co-ac-search-wrap">
+          <AInput
+            v-model:value="searchQuery"
+            size="small"
+            allow-clear
+            placeholder="搜索已保存资产..."
+          >
+            <template #prefix>
+              <PhMagnifyingGlass :size="13" style="opacity: 0.55" />
+            </template>
+          </AInput>
+        </div>
+
+        <div v-if="loadingList" class="co-anime-cast-empty">
+          正在加载资产库...
+        </div>
+        <div
+          v-else-if="drawerFilteredCastItems.length === 0"
+          class="co-anime-cast-empty co-ac-drawer-empty"
+        >
+          <PhStack :size="28" weight="duotone" class="co-ac-drawer-empty-icon" />
+          <p>
+            {{
+              searchQuery.trim()
+                ? "没有匹配的资产，试试换个关键词。"
+                : t("anime.castEmpty")
+            }}
+          </p>
+        </div>
+        <div v-else class="co-anime-cast-cards">
+          <div
+            v-for="item in drawerFilteredCastItems"
+            :key="item.id"
+            class="co-anime-cast-card"
+            :class="{ 'is-selected': editId === item.id }"
+            @click="selectCastItemFromDrawer(item)"
+          >
+            <img
+              v-if="item.thumbnail_data_url"
+              :src="item.thumbnail_data_url"
+              :alt="item.name"
+              class="co-anime-cast-thumb"
+            />
+            <div v-else class="co-anime-cast-thumb is-placeholder">
+              <PhUserFocus :size="22" />
+            </div>
+            <div class="co-anime-cast-card-meta">
+              <strong class="co-anime-cast-card-name" :title="item.name">
+                {{ item.name }}
+              </strong>
+              <div class="co-anime-cast-card-tags">
+                <ATag :bordered="false" color="blue" class="co-ac-mini-tag">
+                  {{ (item.images || []).length }} 视角
+                </ATag>
+                <ATag :bordered="false" class="co-ac-mini-tag">
+                  {{ item.style === "cn_cinematic" ? "国漫厚涂" : "日系赛璐璐" }}
+                </ATag>
+                <ATag
+                  v-if="(item.category || 'character') === 'character' && item.has_voice_ref"
+                  :bordered="false"
+                  color="purple"
+                  class="co-ac-mini-tag"
+                >
+                  克隆声线
+                </ATag>
+              </div>
+              <div class="co-anime-cast-card-actions" @click.stop>
+                <AButton
+                  size="small"
+                  type="link"
+                  :loading="applyingCastId === item.id"
+                  :disabled="Boolean(applyingCastId) && applyingCastId !== item.id"
+                  @click="handleApplyCardAction(item)"
+                >
+                  <template v-if="applyingCastId !== item.id" #icon><PhCheck :size="12" /></template>
+                  {{ pickModeLabel || t("anime.castApplyQuickBtn") }}
+                </AButton>
+                <div class="co-ac-card-icon-btns">
+                  <AButton
+                    size="small"
+                    type="text"
+                    title="打开编辑"
+                    @click="selectCastItemFromDrawer(item)"
+                  >
+                    <template #icon><PhPencilSimple :size="12" /></template>
+                  </AButton>
+                  <AButton
+                    size="small"
+                    type="text"
+                    title="复制一份创建变体"
+                    @click="duplicateCastItemFromDrawer(item)"
+                  >
+                    <template #icon><PhCopy :size="12" /></template>
+                  </AButton>
+                  <APopconfirm
+                    title="确定删除这项动漫资产吗？"
+                    ok-text="删除"
+                    cancel-text="取消"
+                    :ok-button-props="{ danger: true }"
+                    :overlay-style="{ zIndex: 1082 }"
+                    @confirm="handleDeleteAsset(item.id)"
+                  >
+                    <AButton size="small" type="text" danger>
+                      <template #icon><PhTrash :size="12" /></template>
+                    </AButton>
+                  </APopconfirm>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </ADrawer>
+
     <ColabOneAudioLibraryModal
       v-model:open="audioLibPickerOpen"
       mode="picker"
@@ -3155,6 +3301,7 @@ function filterVoicePresetOption(
   justify-content: space-between;
   gap: 10px;
   padding-right: 28px;
+  flex-wrap: wrap;
 }
 
 .co-ac-modal-head-left {
@@ -3162,6 +3309,32 @@ function filterVoicePresetOption(
   align-items: center;
   gap: 6px;
   font-weight: 600;
+}
+
+.co-ac-modal-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.co-ac-head-lib-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.co-ac-head-lib-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--co-soft-hover);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
 }
 
 .co-ac-accent-icon {
@@ -3183,30 +3356,45 @@ function filterVoicePresetOption(
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px 12px;
-  padding-bottom: 10px;
+  gap: 8px 12px;
+  padding-bottom: 8px;
   border-bottom: 1px solid var(--co-border);
+  flex-shrink: 0;
+}
+
+.co-ac-toolbar-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.co-ac-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   flex-shrink: 0;
 }
 
 .co-anime-cast-tabs {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 
 .co-anime-cast-tab {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 12px;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
   border-radius: 8px;
   border: 1px solid var(--co-border);
   background: var(--co-surface);
   color: var(--co-secondary-text);
   cursor: pointer;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   line-height: 1;
   transition:
@@ -3242,33 +3430,46 @@ function filterVoicePresetOption(
   line-height: 1.5;
 }
 
-.co-anime-cast-grid {
-  display: grid;
-  grid-template-columns: 268px minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
-  gap: 16px;
+.co-ac-drawer-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.co-ac-drawer-title-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.co-ac-drawer-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   flex: 1 1 auto;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
 }
 
-.co-anime-cast-list-pane {
-  border: 1px solid var(--co-border);
-  border-radius: 10px;
-  background: var(--co-subtle);
-  padding: 10px;
+.co-ac-drawer-empty {
   display: flex;
   flex-direction: column;
+  align-items: center;
+  justify-content: center;
   gap: 8px;
-  min-height: 0;
-  min-width: 0;
-  overflow: hidden;
+  padding: 40px 18px;
 }
 
-.co-ac-sidebar-new-btn {
-  flex-shrink: 0;
-  height: 30px;
+.co-ac-drawer-empty-icon {
+  color: var(--co-muted);
+  opacity: 0.65;
+}
+
+.co-ac-drawer-empty p {
+  margin: 0;
 }
 
 .co-ac-search-wrap {
@@ -3280,7 +3481,7 @@ function filterVoicePresetOption(
   text-align: center;
   font-size: 12.5px;
   color: var(--co-muted);
-  line-height: 1.5;
+  line-height: 1.55;
 }
 
 .co-anime-cast-cards {
@@ -3295,9 +3496,9 @@ function filterVoicePresetOption(
 
 .co-anime-cast-card {
   display: flex;
-  gap: 10px;
-  padding: 8px;
-  border-radius: 9px;
+  gap: 11px;
+  padding: 9px;
+  border-radius: 10px;
   border: 1px solid var(--co-border);
   background: var(--co-surface);
   cursor: pointer;
@@ -3316,8 +3517,8 @@ function filterVoicePresetOption(
 }
 
 .co-anime-cast-thumb {
-  width: 54px;
-  height: 70px;
+  width: 60px;
+  height: 78px;
   border-radius: 7px;
   object-fit: cover;
   flex-shrink: 0;
@@ -3340,7 +3541,7 @@ function filterVoicePresetOption(
 }
 
 .co-anime-cast-card-name {
-  font-size: 13px;
+  font-size: 13.5px;
   color: var(--co-text);
   white-space: nowrap;
   overflow: hidden;
@@ -3363,8 +3564,14 @@ function filterVoicePresetOption(
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 2px;
+  gap: 4px;
   margin-top: auto;
+}
+
+.co-ac-card-icon-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
 }
 
 .co-anime-cast-card-actions :deep(.ant-btn-link) {
@@ -3377,45 +3584,32 @@ function filterVoicePresetOption(
   display: flex;
   flex-direction: column;
   gap: 10px;
+  flex: 1 1 auto;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
 }
 
-.co-ac-wizard-header {
+.co-ac-banners {
   display: flex;
   flex-direction: column;
   gap: 8px;
   flex-shrink: 0;
-  min-width: 0;
-}
-
-.co-ac-mode-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 26px;
-  min-width: 0;
-}
-
-.co-ac-mode-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  flex-wrap: wrap;
 }
 
 .co-ac-mode-pill {
   display: inline-flex;
   align-items: center;
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
-  line-height: 1.4;
+  line-height: 1.45;
   flex-shrink: 0;
+  max-width: 240px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .co-ac-mode-pill.is-new {
@@ -3430,22 +3624,6 @@ function filterVoicePresetOption(
   border: 1px solid var(--co-border);
 }
 
-.co-ac-mode-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--co-text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 240px;
-}
-
-.co-ac-mode-meta {
-  font-size: 12px;
-  color: var(--co-muted);
-  white-space: nowrap;
-}
-
 .co-ac-reset-draft-btn {
   color: var(--co-muted);
   flex-shrink: 0;
@@ -3455,155 +3633,10 @@ function filterVoicePresetOption(
   color: var(--co-danger-text, #ef4444);
 }
 
-.co-ac-stepper {
-  display: grid;
-  grid-template-columns: repeat(var(--co-step-count, 4), minmax(0, 1fr));
-  gap: 10px;
-  padding: 5px;
-  border-radius: 10px;
-  border: 1px solid var(--co-border);
-  background: var(--co-subtle);
-  min-width: 0;
-}
-
-.co-ac-step-item {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 9px;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  background: transparent;
-  cursor: pointer;
-  text-align: left;
-  min-width: 0;
-  transition:
-    border-color 0.16s ease,
-    background-color 0.16s ease,
-    box-shadow 0.16s ease;
-}
-
-.co-ac-step-item:not(:last-child)::after {
-  content: "";
-  position: absolute;
-  top: 50%;
-  right: -10px;
-  width: 8px;
-  height: 2px;
-  transform: translateY(-50%);
-  border-radius: 999px;
-  background: var(--co-border);
-  pointer-events: none;
-}
-
-.co-ac-step-item.is-done:not(:last-child)::after {
-  background: var(--co-success);
-}
-
-.co-ac-step-item:hover {
-  background: var(--co-soft-hover);
-}
-
-.co-ac-step-item.is-active {
-  background: var(--co-surface);
-  border-color: var(--co-accent);
-  box-shadow: var(--co-card-shadow);
-}
-
 .co-ac-btn-inline {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-}
-
-.co-ac-step-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 999px;
-  border: 1px solid var(--co-border);
-  background: var(--co-surface);
-  color: var(--co-muted);
-  font-size: 11.5px;
-  font-weight: 700;
-  flex-shrink: 0;
-  transition:
-    background-color 0.16s ease,
-    border-color 0.16s ease,
-    color 0.16s ease;
-}
-
-.co-ac-step-item.is-active .co-ac-step-badge {
-  background: var(--co-accent);
-  border-color: var(--co-accent);
-  color: var(--co-on-accent);
-}
-
-.co-ac-step-item.is-done .co-ac-step-badge {
-  background: var(--co-success-bg);
-  border-color: var(--co-success-border);
-  color: var(--co-success-text);
-}
-
-.co-ac-step-item.is-busy .co-ac-step-badge {
-  background: var(--co-selected);
-  border-color: var(--co-accent);
-  color: var(--co-accent-strong);
-}
-
-.co-ac-step-text {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-  flex: 1;
-}
-
-.co-ac-step-title-row {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-}
-
-.co-ac-step-title {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--co-secondary-text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.co-ac-step-item.is-active .co-ac-step-title,
-.co-ac-step-item.is-done .co-ac-step-title {
-  color: var(--co-text);
-  font-weight: 600;
-}
-
-.co-ac-step-opt {
-  padding: 0 4px;
-  border-radius: 4px;
-  background: var(--co-soft-hover);
-  color: var(--co-muted);
-  font-size: 10px;
-  line-height: 1.45;
-  flex-shrink: 0;
-}
-
-.co-ac-step-sub {
-  font-size: 11px;
-  color: var(--co-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.co-ac-step-item.is-active .co-ac-step-sub {
-  color: var(--co-accent-strong);
 }
 
 .co-ac-step-body {
@@ -4179,8 +4212,8 @@ function filterVoicePresetOption(
 
 .co-ac-hero-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fill, minmax(188px, 1fr));
+  gap: 12px;
 }
 
 .co-ac-hero-card {
@@ -4370,30 +4403,13 @@ function filterVoicePresetOption(
   gap: 8px;
 }
 
-@media (max-width: 1080px) {
+@media (max-width: 900px) {
   .co-ac-engine-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 820px) {
-  .co-anime-cast-grid {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto minmax(0, 1fr);
-  }
-
-  .co-anime-cast-list-pane {
-    max-height: 190px;
-  }
-
-  .co-ac-stepper {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .co-ac-step-item:not(:last-child)::after {
-    display: none;
-  }
-
   .co-ac-locked-hero-card {
     flex-direction: column;
   }

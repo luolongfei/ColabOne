@@ -6,6 +6,7 @@ vi.mock("ant-design-vue", () => ({
   Alert: {},
   Button: {},
   Checkbox: {},
+  Drawer: {},
   Input: Object.assign({}, { TextArea: {} }),
   Modal: {},
   Popconfirm: {},
@@ -28,6 +29,7 @@ vi.mock("./ColabOneAudioLibraryModal.vue", () => ({ default: {} }));
 vi.mock("./ColabOneBrandIcon.vue", () => ({ default: {} }));
 vi.mock("./ColabOneHelpBadge.vue", () => ({ default: {} }));
 vi.mock("./ColabOneImageLightboxModal.vue", () => ({ default: {} }));
+vi.mock("./ColabOneWizardStepper.vue", () => ({ default: {} }));
 
 vi.mock("./api", () => ({
   colabOneCommand: vi.fn(),
@@ -174,9 +176,15 @@ describe("ColabOneAnimeCastStudio guided stepper workflow", () => {
     state.resetDraft("character");
     state.goToStep("hero");
 
-    // Missing name on non-final step jumps back to setup with warning feedback.
+    // Missing name on non-final step OR final step jumps back to setup with warning feedback.
     const resNoName = await state.handleSaveAsset(false);
     expect(resNoName).toBeNull();
+    expect(state.activeStepId).toBe("setup");
+    expect(state.feedback?.tone).toBe("warning");
+
+    state.goToStep("voice");
+    const resNoNameFinal = await state.handleSaveAsset(false);
+    expect(resNoNameFinal).toBeNull();
     expect(state.activeStepId).toBe("setup");
     expect(state.feedback?.tone).toBe("warning");
 
@@ -187,6 +195,56 @@ describe("ColabOneAnimeCastStudio guided stepper workflow", () => {
     expect(resNoImg).toBeNull();
     expect(state.activeStepId).toBe("hero");
     expect(state.feedback?.tone).toBe("warning");
+
+    unmount();
+  });
+
+  it("opens saved library drawer without clobbering an active draft and loads selected assets cleanly", async () => {
+    const { state, unmount } = mountCastStudio({ open: true });
+    state.resetDraft("character");
+    state.editName = "未保存主角";
+    state.editPromptZh = "银发剑士";
+    await nextTick();
+
+    // Opening drawer and browsing Scene tab keeps the in-progress Character draft intact.
+    state.openLibraryDrawer();
+    expect(state.libraryDrawerOpen).toBe(true);
+    expect(state.drawerCategory).toBe("character");
+
+    state.drawerCategory = "scene";
+    await nextTick();
+    expect(state.editCategory).toBe("character");
+    expect(state.editName).toBe("未保存主角");
+
+    // Selecting a saved scene from the drawer switches category cleanly, closes drawer, and lands on views step.
+    await state.selectCastItemFromDrawer({
+      id: "scene_01",
+      name: "樱花天台",
+      category: "scene",
+      style: "jp_cel",
+      appearance_prompt_zh: "黄昏樱花校园天台",
+      images: [{ id: "s1", role: "scene_wide", filename: "s1.png" }],
+    });
+    expect(state.libraryDrawerOpen).toBe(false);
+    expect(state.activeCategory).toBe("scene");
+    expect(state.editId).toBe("scene_01");
+    expect(state.activeStepId).toBe("views");
+
+    // Starting a new character from the drawer switches category cleanly without the watcher reverting to a saved asset.
+    state.castItems = [
+      {
+        id: "char_01",
+        name: "已存角色",
+        category: "character",
+        style: "jp_cel",
+        images: [{ id: "c1", role: "front", filename: "c1.png" }],
+      },
+    ];
+    state.startNewAssetFromDrawer("character");
+    await nextTick();
+    expect(state.activeCategory).toBe("character");
+    expect(state.editId).toBe("");
+    expect(state.activeStepId).toBe("setup");
 
     unmount();
   });

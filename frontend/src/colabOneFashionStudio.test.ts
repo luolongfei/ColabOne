@@ -26,38 +26,26 @@ vi.mock("./i18n", async () => {
   };
 });
 vi.mock("./ColabOneSecretInput.vue", () => ({ default: {} }));
+vi.mock("./ColabOneWizardStepper.vue", () => ({ default: {} }));
 vi.mock("ant-design-vue", () => ({
   Alert: {},
   Button: {},
   Checkbox: {},
+  Drawer: {},
   Input: {},
   Modal: {},
+  Popconfirm: {},
   Progress: {},
   Select: {},
   SelectOption: {},
   Tag: {},
 }));
 vi.mock("@phosphor-icons/vue", () =>
-  Object.fromEntries(
-    [
-      "PhCheckCircle",
-      "PhClock",
-      "PhCloudCheck",
-      "PhKey",
-      "PhPlugsConnected",
-      "PhShieldCheck",
-      "PhSparkle",
-      "PhSpinnerGap",
-      "PhTrash",
-      "PhArrowsClockwise",
-      "PhCheck",
-      "PhCloudArrowUp",
-      "PhFloppyDisk",
-      "PhFolderUser",
-      "PhMagicWand",
-      "PhShuffle",
-      "PhUserFocus",
-    ].map((name) => [name, {}]),
+  new Proxy(
+    {},
+    {
+      get: () => ({}),
+    },
   ),
 );
 
@@ -642,6 +630,50 @@ describe("fashion model generation lifecycle", () => {
     request.resolve({ models: [model] });
     await pending;
     expect(state.libraryModels).toEqual([]);
+  });
+
+  it("guides creation through 3 top wizard steps and isolates the model library in a slide-over drawer", async () => {
+    const { state } = studio({ initialTab: "library" });
+    await nextTick();
+    expect(state.libraryDrawerOpen).toBe(true);
+    expect(state.activeTab).toBe("library");
+    expect(state.wizardSteps.map((s: any) => s.id)).toEqual([
+      "setup",
+      "hero",
+      "views",
+    ]);
+    expect(state.wizardSteps[2].optional).toBe(true);
+
+    state.closeLibraryDrawer();
+    await nextTick();
+    expect(state.libraryDrawerOpen).toBe(false);
+    expect(state.activeTab).toBe("create");
+    expect(state.activeStepId).toBe("setup");
+
+    // Empty prompt when triggering generate on Step 2 guides the user back to Step 1 (setup).
+    state.goToStep("hero");
+    await state.handleGenerateHero();
+    expect(state.activeStepId).toBe("setup");
+    expect(state.feedback?.tone).toBe("warning");
+
+    // Generating hero from setup automatically transitions to Step 2 (hero) and warns if fewer images return than requested.
+    state.promptZh = "甜美运动风女模特";
+    state.heroCount = 4;
+    mocks.command.mockResolvedValueOnce({ candidates: [heroA, heroB] });
+    await state.handleGenerateHero();
+    expect(state.activeStepId).toBe("hero");
+    expect(state.wizardSteps[1].done).toBe(true);
+    expect(state.feedback?.tone).toBe("warning");
+    expect(state.feedback?.text).toBe("comfy.fashionModelHeroPartialHint");
+
+    state.goNextStep();
+    expect(state.activeStepId).toBe("views");
+
+    // Resetting draft returns to Step 1 and clears candidates/prompt.
+    state.resetDraft();
+    expect(state.activeStepId).toBe("setup");
+    expect(state.heroCandidates).toEqual([]);
+    expect(state.promptZh).toBe("");
   });
 });
 
