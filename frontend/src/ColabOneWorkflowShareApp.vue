@@ -1955,7 +1955,7 @@ onUnmounted(() => {
                 data-testid="workflow-share-cu-box"
               >
                 <div class="co-share-cu-meta">
-                  <span class="co-share-cu-numbers co-share-mono">
+                  <span class="co-share-cu-numbers">
                     <template v-if="shareCuLimit > 0">
                       {{
                         t("workflowShare.guestCuUsageRatio", {
@@ -1976,7 +1976,7 @@ onUnmounted(() => {
                   </span>
                   <span
                     v-if="gpuReady && shareRatePerHour > 0"
-                    class="co-share-cu-rate co-share-mono"
+                    class="co-share-cu-rate"
                   >
                     {{
                       t("workflowShare.guestCuRateLabel", {
@@ -3208,7 +3208,7 @@ onUnmounted(() => {
   border-radius: 14px;
   background: var(--co-surface);
   border: 1px solid var(--co-border-secondary);
-  box-shadow: var(--co-shadow-xs, 0 1px 3px rgba(15, 23, 42, 0.04));
+  box-shadow: var(--co-card-shadow);
 }
 
 .co-share-gpu-card.is-ready {
@@ -3292,7 +3292,7 @@ onUnmounted(() => {
   max-width: 340px;
   padding: 6px 10px;
   border-radius: 10px;
-  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.08));
+  background: var(--co-subtle);
   border: 1px solid var(--co-border-secondary);
 }
 
@@ -3316,11 +3316,13 @@ onUnmounted(() => {
 .co-share-cu-numbers {
   font-weight: 600;
   color: var(--co-text);
+  font-variant-numeric: tabular-nums;
 }
 
 .co-share-cu-rate {
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
   font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
 }
 
 .co-share-cu-progress {
@@ -3369,7 +3371,7 @@ onUnmounted(() => {
 }
 
 .co-share-gpu-op-copy span {
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
   font-size: 12px;
 }
 
@@ -3385,8 +3387,8 @@ onUnmounted(() => {
   padding: 8px 12px;
   border-radius: 10px;
   font-size: 12.5px;
-  color: var(--co-text-secondary);
-  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.08));
+  color: var(--co-secondary-text);
+  background: var(--co-subtle);
 }
 
 .co-share-gpu-note.is-danger {
@@ -3414,7 +3416,7 @@ onUnmounted(() => {
 
 .co-share-gpu-field-label {
   font-size: 12px;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-share-gpu-select {

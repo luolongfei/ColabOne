@@ -6,6 +6,8 @@ import {
   Button as AButton,
   Card as ACard,
   Progress as AProgress,
+  Select as ASelect,
+  SelectOption as ASelectOption,
   Statistic as AStatistic,
   Tag as ATag,
 } from "ant-design-vue";
@@ -384,8 +386,8 @@ const idleProgressPercent = computed(() => {
   return Math.min(100, Math.max(0, ratio));
 });
 
-function onIdleMinutesChange(event: Event) {
-  const minutes = Number((event.target as HTMLSelectElement).value);
+function onIdleMinutesChange(value: unknown) {
+  const minutes = Number(value);
   if (Number.isFinite(minutes) && minutes > 0) {
     emit("changeIdleMinutes", minutes);
   }
@@ -1006,35 +1008,37 @@ function onIdleMinutesChange(event: Event) {
           {{ t("billing.cardResetCountdown") }}
         </AButton>
 
-        <label class="co-idle-select-group">
+        <div class="co-idle-select-group">
           <span class="co-idle-select-label">{{
             t("billing.cardIdleSelectLabel")
           }}</span>
-          <select
+          <ASelect
+            size="small"
             class="co-idle-select"
             :value="selectedIdleMinutes"
             :title="selectedIdleOptionLabel"
             :aria-label="t('billing.cardIdleSelectAria')"
+            :dropdown-match-select-width="false"
             :disabled="busy"
             @change="onIdleMinutesChange"
           >
-            <option
+            <ASelectOption
               v-if="hasCustomIdleOption"
               :value="selectedIdleMinutes"
               :title="customIdleOptionLabel"
             >
               {{ customIdleOptionLabel }}
-            </option>
-            <option
+            </ASelectOption>
+            <ASelectOption
               v-for="opt in COLABONE_IDLE_RELEASE_OPTIONS"
               :key="opt.value"
               :value="opt.value"
               :title="opt.label"
             >
               {{ opt.label }}
-            </option>
-          </select>
-        </label>
+            </ASelectOption>
+          </ASelect>
+        </div>
       </div>
     </div>
   </ACard>
@@ -1697,15 +1701,7 @@ function onIdleMinutesChange(event: Event) {
 }
 
 .co-idle-select {
-  padding: 6px 12px;
-  border-radius: 10px;
-  font-size: 13.5px;
-  font-weight: 550;
-  background: var(--co-surface);
-  color: var(--co-text);
-  border: 1px solid var(--co-input-border);
   min-width: 136px;
-  cursor: pointer;
 }
 
 @container (max-width: 820px) {

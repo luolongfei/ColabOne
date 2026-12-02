@@ -1069,8 +1069,10 @@ async function handleSyncAndRenderEpisode() {
         <div class="co-anime-sb-proj-controls">
           <ASelect
             :value="selectedProjectId || undefined"
+            size="small"
+            class="co-anime-sb-project-select"
             placeholder="切换已保存剧集工程"
-            style="width: 220px"
+            :dropdown-match-select-width="false"
             :loading="loadingProjects"
             allow-clear
             @change="(v) => loadProjectById(String(v || ''))"
@@ -1086,8 +1088,9 @@ async function handleSyncAndRenderEpisode() {
 
           <AInput
             v-model:value="project.title"
+            size="small"
+            class="co-anime-sb-title-input"
             placeholder="剧集标题"
-            style="width: 220px"
           />
 
           <AButton size="small" @click="handleNewProject">
@@ -1126,6 +1129,7 @@ async function handleSyncAndRenderEpisode() {
             {{ t("anime.cacheManageBtn") }}
           </AButton>
           <AButton
+            size="small"
             type="primary"
             :loading="submitting"
             @click="handleSyncAndRenderEpisode"
@@ -1136,74 +1140,107 @@ async function handleSyncAndRenderEpisode() {
         </div>
       </header>
 
-      <!-- Global Production Config Strip -->
-      <section class="co-anime-sb-global-bar">
-        <label class="co-anime-sb-mini-field">
-          <span>2D 画风</span>
-          <ASelect v-model:value="project.anime_style" size="small">
-            <ASelectOption value="jp_cel">日系赛璐璐</ASelectOption>
-            <ASelectOption value="cn_cinematic">国漫厚涂光影</ASelectOption>
-          </ASelect>
-        </label>
-        <label class="co-anime-sb-mini-field">
-          <span>画幅</span>
-          <ASelect v-model:value="project.aspect_ratio" size="small">
-            <ASelectOption value="16:9">16:9 横屏番剧</ASelectOption>
-            <ASelectOption value="9:16">9:16 竖屏漫剧</ASelectOption>
-          </ASelect>
-        </label>
-        <label class="co-anime-sb-mini-field">
-          <span>关键帧引擎</span>
-          <ASelect v-model:value="project.keyframe_engine" size="small">
-            <ASelectOption value="qwen21">Qwen-Image-2.1</ASelectOption>
-            <ASelectOption value="minimax_h3">MiniMax-H3</ASelectOption>
-          </ASelect>
-        </label>
-        <label class="co-anime-sb-mini-field">
-          <span>视频路由</span>
-          <ASelect v-model:value="project.video_engine" size="small">
-            <ASelectOption value="wan_hybrid">旗舰智能路由（推荐）</ASelectOption>
-            <ASelectOption value="anisora_v32">Index-AniSora V3.2</ASelectOption>
-            <ASelectOption value="wan22_s2v">Wan2.2-S2V 14B</ASelectOption>
-            <ASelectOption value="infinitetalk">InfiniteTalk</ASelectOption>
-            <ASelectOption value="ltx23">LTX-2.3 22B（懒加载）</ASelectOption>
-            <ASelectOption value="parallax_25d">2.5D 轻动态视差</ASelectOption>
-          </ASelect>
-        </label>
-        <label class="co-anime-sb-mini-field">
-          <span>显存/内存协同</span>
-          <ASelect v-model:value="project.precision_mode" size="small">
-            <ASelectOption value="auto">自动自适应</ASelectOption>
-            <ASelectOption value="bf16_hybrid">强制 BF16 内存卸载</ASelectOption>
-            <ASelectOption value="fp8_fast">FP8 极速省显存</ASelectOption>
-          </ASelect>
-        </label>
-        <label class="co-anime-sb-mini-field">
-          <span>拟音 SFX</span>
-          <ASelect v-model:value="project.sfx_engine" size="small">
-            <ASelectOption value="auto">自动选择</ASelectOption>
-            <ASelectOption value="hunyuan_foley">HunyuanVideo-Foley</ASelectOption>
-            <ASelectOption value="mmaudio_v2">MMAudio V2</ASelectOption>
-            <ASelectOption value="off">关闭 AI 拟音</ASelectOption>
-          </ASelect>
-        </label>
-        <label class="co-anime-sb-mini-field">
-          <span>2D 超分</span>
-          <ASelect v-model:value="project.upscale_mode" size="small">
-            <ASelectOption value="anime_2x_sharp">2x-AnimeSharpV4（推荐）</ASelectOption>
-            <ASelectOption value="flashvsr_plus">FlashVSR+（扩散超分）</ASelectOption>
-            <ASelectOption value="none">关闭超分</ASelectOption>
-          </ASelect>
-        </label>
-        <label class="co-anime-sb-mini-field">
-          <span>字幕模式</span>
-          <ASelect v-model:value="project.subtitle_mode" size="small">
-            <ASelectOption value="bilingual_zh_ja">中日双语</ASelectOption>
-            <ASelectOption value="zh">仅中文</ASelectOption>
-            <ASelectOption value="ja">仅日文</ASelectOption>
-            <ASelectOption value="none">关闭字幕</ASelectOption>
-          </ASelect>
-        </label>
+      <div class="co-anime-sb-scroll-body">
+        <!-- Global Production Config Strip -->
+        <section class="co-anime-sb-global-bar">
+          <div class="co-anime-sb-mini-field">
+            <span>2D 画风</span>
+            <ASelect
+              v-model:value="project.anime_style"
+              size="small"
+              :dropdown-match-select-width="false"
+            >
+              <ASelectOption value="jp_cel">日系赛璐璐</ASelectOption>
+              <ASelectOption value="cn_cinematic">国漫厚涂光影</ASelectOption>
+            </ASelect>
+          </div>
+          <div class="co-anime-sb-mini-field">
+            <span>画幅</span>
+            <ASelect
+              v-model:value="project.aspect_ratio"
+              size="small"
+              :dropdown-match-select-width="false"
+            >
+              <ASelectOption value="16:9">16:9 横屏番剧</ASelectOption>
+              <ASelectOption value="9:16">9:16 竖屏漫剧</ASelectOption>
+            </ASelect>
+          </div>
+          <div class="co-anime-sb-mini-field">
+            <span>关键帧引擎</span>
+            <ASelect
+              v-model:value="project.keyframe_engine"
+              size="small"
+              :dropdown-match-select-width="false"
+            >
+              <ASelectOption value="qwen21">Qwen-Image-2.1</ASelectOption>
+              <ASelectOption value="minimax_h3">MiniMax-H3</ASelectOption>
+            </ASelect>
+          </div>
+          <div class="co-anime-sb-mini-field">
+            <span>视频路由</span>
+            <ASelect
+              v-model:value="project.video_engine"
+              size="small"
+              :dropdown-match-select-width="false"
+            >
+              <ASelectOption value="wan_hybrid">旗舰智能路由（推荐）</ASelectOption>
+              <ASelectOption value="anisora_v32">Index-AniSora V3.2</ASelectOption>
+              <ASelectOption value="wan22_s2v">Wan2.2-S2V 14B</ASelectOption>
+              <ASelectOption value="infinitetalk">InfiniteTalk</ASelectOption>
+              <ASelectOption value="ltx23">LTX-2.3 22B（懒加载）</ASelectOption>
+              <ASelectOption value="parallax_25d">2.5D 轻动态视差</ASelectOption>
+            </ASelect>
+          </div>
+          <div class="co-anime-sb-mini-field">
+            <span>显存/内存协同</span>
+            <ASelect
+              v-model:value="project.precision_mode"
+              size="small"
+              :dropdown-match-select-width="false"
+            >
+              <ASelectOption value="auto">自动自适应</ASelectOption>
+              <ASelectOption value="bf16_hybrid">强制 BF16 内存卸载</ASelectOption>
+              <ASelectOption value="fp8_fast">FP8 极速省显存</ASelectOption>
+            </ASelect>
+          </div>
+          <div class="co-anime-sb-mini-field">
+            <span>拟音 SFX</span>
+            <ASelect
+              v-model:value="project.sfx_engine"
+              size="small"
+              :dropdown-match-select-width="false"
+            >
+              <ASelectOption value="auto">自动选择</ASelectOption>
+              <ASelectOption value="hunyuan_foley">HunyuanVideo-Foley</ASelectOption>
+              <ASelectOption value="mmaudio_v2">MMAudio V2</ASelectOption>
+              <ASelectOption value="off">关闭 AI 拟音</ASelectOption>
+            </ASelect>
+          </div>
+          <div class="co-anime-sb-mini-field">
+            <span>2D 超分</span>
+            <ASelect
+              v-model:value="project.upscale_mode"
+              size="small"
+              :dropdown-match-select-width="false"
+            >
+              <ASelectOption value="anime_2x_sharp">2x-AnimeSharpV4（推荐）</ASelectOption>
+              <ASelectOption value="flashvsr_plus">FlashVSR+（扩散超分）</ASelectOption>
+              <ASelectOption value="none">关闭超分</ASelectOption>
+            </ASelect>
+          </div>
+          <div class="co-anime-sb-mini-field">
+            <span>字幕模式</span>
+            <ASelect
+              v-model:value="project.subtitle_mode"
+              size="small"
+              :dropdown-match-select-width="false"
+            >
+              <ASelectOption value="bilingual_zh_ja">中日双语</ASelectOption>
+              <ASelectOption value="zh">仅中文</ASelectOption>
+              <ASelectOption value="ja">仅日文</ASelectOption>
+              <ASelectOption value="none">关闭字幕</ASelectOption>
+            </ASelect>
+          </div>
         <div class="co-anime-sb-toggles">
           <label>
             <ASwitch v-model:checked="project.deflicker_enabled" size="small" />
@@ -1226,7 +1263,7 @@ async function handleSyncAndRenderEpisode() {
           <div class="co-anime-sb-director-title">
             <PhSparkle :size="15" weight="duotone" />
             <strong>{{ t("anime.directorSectionTitle") }}</strong>
-            <ATag :bordered="false" color="blue">
+            <ATag :bordered="false" color="blue" class="co-anime-sb-director-tag">
               自动拆解画面、运镜、中日双语对白、情绪、SFX 与 BGM
             </ATag>
           </div>
@@ -1256,24 +1293,26 @@ async function handleSyncAndRenderEpisode() {
                 style="width: 68px"
               />
             </label>
-            <label class="co-anime-sb-inline-ctrl">
+            <div class="co-anime-sb-inline-ctrl">
               <span>台词语言</span>
               <ASelect
                 v-model:value="directorLanguage"
                 size="small"
                 style="width: 120px"
+                :dropdown-match-select-width="false"
               >
                 <ASelectOption value="bilingual_zh_ja">中日双语</ASelectOption>
                 <ASelectOption value="zh">中文国漫</ASelectOption>
                 <ASelectOption value="ja">日语日番</ASelectOption>
               </ASelect>
-            </label>
-            <label class="co-anime-sb-inline-ctrl">
+            </div>
+            <div class="co-anime-sb-inline-ctrl">
               <span>导演模型</span>
               <ASelect
                 v-model:value="directorProvider"
                 size="small"
-                style="width: 148px"
+                style="width: 204px"
+                :dropdown-match-select-width="false"
               >
                 <ASelectOption value="auto" :disabled="externalApiDisabled">
                   自动（优先已配 LLM）
@@ -1286,7 +1325,7 @@ async function handleSyncAndRenderEpisode() {
                 </ASelectOption>
                 <ASelectOption value="offline">内置离线拆解</ASelectOption>
               </ASelect>
-            </label>
+            </div>
             <AButton
               type="primary"
               size="small"
@@ -1309,7 +1348,8 @@ async function handleSyncAndRenderEpisode() {
         <ASelect
           v-model:value="project.scenes[0].bgm_mode"
           size="small"
-          style="width: 185px"
+          style="width: 205px"
+          :dropdown-match-select-width="false"
         >
           <ASelectOption value="ace_step_1_5">
             ACE-Step v1.5 原生作曲
@@ -1321,8 +1361,8 @@ async function handleSyncAndRenderEpisode() {
           v-if="project.scenes[0].bgm_mode === 'ace_step_1_5'"
           v-model:value="project.scenes[0].bgm_prompt"
           size="small"
+          class="co-anime-sb-bgm-input"
           placeholder="配乐风格提示词，如：epic anime orchestral battle theme, strings and taiko, instrumental"
-          style="flex: 1"
         />
         <label
           v-if="project.scenes[0].bgm_mode === 'ace_step_1_5'"
@@ -1519,9 +1559,13 @@ async function handleSyncAndRenderEpisode() {
           <!-- Right Shot Configuration Column -->
           <div class="co-anime-shot-config">
             <div class="co-anime-shot-row-4">
-              <label class="co-anime-sb-mini-field">
+              <div class="co-anime-sb-mini-field">
                 <span>镜头类型与路由</span>
-                <ASelect v-model:value="shot.shot_type" size="small">
+                <ASelect
+                  v-model:value="shot.shot_type"
+                  size="small"
+                  :dropdown-match-select-width="false"
+                >
                   <ASelectOption
                     v-for="opt in shotTypeOptions"
                     :key="opt.value"
@@ -1530,9 +1574,9 @@ async function handleSyncAndRenderEpisode() {
                     {{ opt.label }}
                   </ASelectOption>
                 </ASelect>
-              </label>
+              </div>
 
-              <label class="co-anime-sb-mini-field">
+              <div class="co-anime-sb-mini-field">
                 <span>出场角色（绑定定妆照）</span>
                 <ASelect
                   v-model:value="shot.cast_ids"
@@ -1540,6 +1584,7 @@ async function handleSyncAndRenderEpisode() {
                   size="small"
                   placeholder="选择角色"
                   :max-tag-count="2"
+                  :dropdown-match-select-width="false"
                 >
                   <ASelectOption
                     v-for="c in characterCast"
@@ -1549,15 +1594,16 @@ async function handleSyncAndRenderEpisode() {
                     {{ c.name }}
                   </ASelectOption>
                 </ASelect>
-              </label>
+              </div>
 
-              <label class="co-anime-sb-mini-field">
+              <div class="co-anime-sb-mini-field">
                 <span>背景场景（可选）</span>
                 <ASelect
                   v-model:value="shot.scene_cast_id"
                   size="small"
                   allow-clear
                   placeholder="默认场景"
+                  :dropdown-match-select-width="false"
                 >
                   <ASelectOption
                     v-for="sc in sceneCast"
@@ -1567,7 +1613,7 @@ async function handleSyncAndRenderEpisode() {
                     {{ sc.name }}
                   </ASelectOption>
                 </ASelect>
-              </label>
+              </div>
 
               <div class="co-anime-shot-mini-pair">
                 <label class="co-anime-sb-mini-field">
@@ -1625,6 +1671,7 @@ async function handleSyncAndRenderEpisode() {
                   size="small"
                   style="width: 120px"
                   placeholder="角色"
+                  :dropdown-match-select-width="false"
                   @change="(val) => onDialogueSpeakerChange(line, String(val))"
                 >
                   <ASelectOption
@@ -1639,13 +1686,13 @@ async function handleSyncAndRenderEpisode() {
                   v-model:value="line.text_primary"
                   size="small"
                   placeholder="主配音台词（中文或日文）"
-                  style="flex: 1.4"
+                  style="flex: 1.4 1 160px; min-width: 140px"
                 />
                 <AInput
                   v-model:value="line.text_secondary"
                   size="small"
                   placeholder="副双语字幕（可选）"
-                  style="flex: 1.1"
+                  style="flex: 1.1 1 140px; min-width: 120px"
                 />
                 <AInput
                   v-model:value="line.emotion_prompt"
@@ -1717,6 +1764,7 @@ async function handleSyncAndRenderEpisode() {
         style="display: none"
         @change="onCustomSfxUploadChange"
       />
+      </div>
     </div>
 
     <ColabOneAudioLibraryModal
@@ -1724,6 +1772,7 @@ async function handleSyncAndRenderEpisode() {
       mode="picker"
       :initial-category="audioLibPickerCategory"
       :share-mode="shareMode"
+      :z-index="1075"
       @select="handlePickedAudioLibraryAsset"
       @notify="(msg, kind) => emit('notify', msg, kind)"
     />
@@ -1825,6 +1874,7 @@ async function handleSyncAndRenderEpisode() {
     <!-- Fullscreen Keyframe Preview -->
     <AModal
       :open="Boolean(previewImageUrl)"
+      title="预览分镜关键帧"
       :footer="null"
       :width="820"
       :centered="true"
@@ -1842,11 +1892,39 @@ async function handleSyncAndRenderEpisode() {
 </template>
 
 <style scoped>
+:global(.co-anime-sb-modal-wrap .ant-modal) {
+  max-width: calc(100vw - 32px);
+  padding-bottom: 0;
+}
+
+:global(.co-anime-sb-modal-wrap .ant-modal-content) {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow: hidden;
+}
+
+:global(.co-anime-sb-modal-wrap .ant-modal-header) {
+  flex-shrink: 0;
+}
+
+:global(.co-anime-sb-modal-wrap .ant-modal-body) {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .co-anime-sb-shell {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  max-height: 82vh;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .co-anime-sb-topbar {
@@ -1857,6 +1935,20 @@ async function handleSyncAndRenderEpisode() {
   flex-wrap: wrap;
   padding-bottom: 10px;
   border-bottom: 1px solid var(--co-border);
+  flex-shrink: 0;
+}
+
+.co-anime-sb-scroll-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding-right: 4px;
 }
 
 .co-anime-sb-proj-controls,
@@ -1867,33 +1959,56 @@ async function handleSyncAndRenderEpisode() {
   flex-wrap: wrap;
 }
 
+.co-anime-sb-project-select,
+.co-anime-sb-title-input {
+  width: 185px;
+  max-width: 100%;
+}
+
+.co-anime-sb-bgm-input {
+  flex: 1 1 200px;
+  min-width: 160px;
+}
+
 .co-anime-sb-global-bar {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px 10px;
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--co-border);
-  background: var(--co-surface-subtle, var(--co-surface));
+  background: var(--co-subtle);
+  flex-shrink: 0;
+  min-width: 0;
 }
 
 .co-anime-sb-mini-field {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
   font-size: 11.5px;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
+}
+
+.co-anime-sb-mini-field :deep(.ant-select),
+.co-anime-sb-mini-field :deep(.ant-input),
+.co-anime-sb-mini-field :deep(.ant-input-number) {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .co-anime-sb-toggles {
+  grid-column: 1 / -1;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 16px;
   flex-wrap: wrap;
   font-size: 12px;
-  color: var(--co-text-secondary);
-  align-self: end;
-  padding-bottom: 2px;
+  color: var(--co-secondary-text);
+  padding-top: 6px;
+  border-top: 1px dashed var(--co-border-secondary);
 }
 
 .co-anime-sb-toggles label {
@@ -1911,6 +2026,8 @@ async function handleSyncAndRenderEpisode() {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  flex-shrink: 0;
+  min-width: 0;
 }
 
 .co-anime-sb-director-head {
@@ -1925,30 +2042,50 @@ async function handleSyncAndRenderEpisode() {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
   font-size: 13px;
   color: var(--co-text);
+}
+
+.co-anime-sb-director-tag {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  line-height: 1.45;
+  padding-block: 2px;
+  margin-inline-end: 0;
 }
 
 .co-anime-sb-director-body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }
 
 .co-anime-sb-director-bar {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px 12px;
   flex-wrap: wrap;
   justify-content: flex-end;
+  min-width: 0;
 }
 
 .co-anime-sb-inline-ctrl {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
+  max-width: 100%;
+  min-width: 0;
   font-size: 12px;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
+}
+
+.co-anime-sb-inline-ctrl :deep(.ant-select),
+.co-anime-sb-bgm-strip :deep(.ant-select) {
+  max-width: 100%;
 }
 
 .co-anime-sb-bgm-strip {
@@ -1960,6 +2097,8 @@ async function handleSyncAndRenderEpisode() {
   border-radius: 10px;
   border: 1px solid var(--co-border);
   background: var(--co-surface);
+  flex-shrink: 0;
+  min-width: 0;
 }
 
 .co-anime-sb-bgm-label {
@@ -1976,6 +2115,7 @@ async function handleSyncAndRenderEpisode() {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 .co-anime-sb-shots-meta {
@@ -1996,26 +2136,25 @@ async function handleSyncAndRenderEpisode() {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  overflow-y: auto;
-  padding-right: 4px;
-  flex: 1;
-  min-height: 260px;
+  min-width: 0;
 }
 
 .co-anime-shot-card {
   display: grid;
-  grid-template-columns: 270px 1fr;
+  grid-template-columns: 270px minmax(0, 1fr);
   gap: 14px;
   padding: 12px;
   border-radius: 10px;
   border: 1px solid var(--co-border);
   background: var(--co-surface);
+  min-width: 0;
 }
 
 .co-anime-shot-visual {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }
 
 .co-anime-shot-badge-row {
@@ -2037,7 +2176,7 @@ async function handleSyncAndRenderEpisode() {
   border-radius: 8px;
   overflow: hidden;
   border: 1px solid var(--co-border);
-  background: var(--co-surface-subtle, var(--co-surface));
+  background: var(--co-subtle);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2061,7 +2200,7 @@ async function handleSyncAndRenderEpisode() {
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  color: var(--co-text-muted);
+  color: var(--co-muted);
 }
 
 .co-anime-kf-btn-row {
@@ -2083,7 +2222,7 @@ async function handleSyncAndRenderEpisode() {
   align-items: center;
   justify-content: space-between;
   font-size: 11.5px;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-anime-shot-config {
@@ -2095,32 +2234,37 @@ async function handleSyncAndRenderEpisode() {
 
 .co-anime-shot-row-4 {
   display: grid;
-  grid-template-columns: 1.2fr 1.2fr 0.9fr 1fr;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.2fr) minmax(0, 0.9fr) minmax(0, 1fr);
   gap: 8px;
+  min-width: 0;
 }
 
 .co-anime-shot-mini-pair {
   display: grid;
-  grid-template-columns: 1.2fr 0.8fr;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr);
   gap: 6px;
+  min-width: 0;
 }
 
 .co-anime-shot-dialogue-box {
   border: 1px solid var(--co-border);
   border-radius: 8px;
   padding: 8px 10px;
-  background: var(--co-surface-subtle, var(--co-surface));
+  background: var(--co-subtle);
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .co-anime-shot-subhead {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
   font-size: 11.5px;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-anime-dialogue-row {
@@ -2128,6 +2272,7 @@ async function handleSyncAndRenderEpisode() {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .co-anime-shot-sfx-row {
@@ -2135,6 +2280,7 @@ async function handleSyncAndRenderEpisode() {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .co-anime-sfx-chips {
@@ -2149,21 +2295,24 @@ async function handleSyncAndRenderEpisode() {
   border-radius: 999px;
   border: 1px solid var(--co-border);
   background: var(--co-surface);
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
   font-size: 11.5px;
   cursor: pointer;
-  transition: all 0.14s ease;
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease,
+    color 0.14s ease;
 }
 
 .co-anime-sfx-chip.is-active {
-  border-color: var(--co-primary);
-  background: color-mix(in srgb, var(--co-primary) 14%, var(--co-surface));
-  color: var(--co-primary);
+  border-color: var(--co-accent);
+  background: var(--co-selected);
+  color: var(--co-accent-strong);
 }
 
 .co-anime-sb-muted {
   font-size: 12px;
-  color: var(--co-text-muted);
+  color: var(--co-muted);
 }
 
 .co-anime-edit-modal-body,
@@ -2197,9 +2346,30 @@ async function handleSyncAndRenderEpisode() {
 }
 
 @media (max-width: 980px) {
+  .co-anime-sb-global-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .co-anime-shot-card,
   .co-anime-shot-row-4 {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 560px) {
+  .co-anime-sb-global-bar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .co-anime-sb-proj-controls,
+  .co-anime-sb-top-actions {
+    width: 100%;
+  }
+
+  .co-anime-sb-project-select,
+  .co-anime-sb-title-input {
+    flex: 1 1 100%;
+    width: 100%;
   }
 }
 </style>

@@ -2864,7 +2864,6 @@ watch(
               :ok-text="t('workflowShare.revokeBtn')"
               :cancel-text="t('common.cancel')"
               :ok-button-props="{ danger: true }"
-              :overlay-style="{ zIndex: 1080 }"
               :disabled="isMutating"
               @open-change="
                 (val) =>
@@ -2976,7 +2975,6 @@ watch(
                   :ok-text="t('workflowShare.stopAllTasksBtn')"
                   :cancel-text="t('common.cancel')"
                   :ok-button-props="{ danger: true }"
-                  :overlay-style="{ zIndex: 1080 }"
                   :disabled="isMutating"
                   @open-change="
                     (val) => setConfirmOpen('action:stop_all_tasks', val)
@@ -3004,7 +3002,6 @@ watch(
                   :ok-text="t('workflowShare.forceReleaseGpuBtn')"
                   :cancel-text="t('common.cancel')"
                   :ok-button-props="{ danger: true }"
-                  :overlay-style="{ zIndex: 1080 }"
                   :disabled="isMutating"
                   @open-change="
                     (val) => setConfirmOpen('action:release_gpu', val)
@@ -3036,7 +3033,6 @@ watch(
                   "
                   :ok-text="t('workflowShare.kickSessionsBtn')"
                   :cancel-text="t('common.cancel')"
-                  :overlay-style="{ zIndex: 1080 }"
                   :disabled="isMutating"
                   @open-change="
                     (val) => setConfirmOpen('action:kick_sessions', val)
@@ -3361,7 +3357,6 @@ watch(
                     :title="t('workflowShare.kickSingleConfirmTitle')"
                     :ok-text="t('workflowShare.kickSingleBtn')"
                     :cancel-text="t('common.cancel')"
-                    :overlay-style="{ zIndex: 1080 }"
                     :disabled="isMutating"
                     @open-change="
                       (val) => setConfirmOpen(`kick:${sess.session_id}`, val)
@@ -3397,7 +3392,6 @@ watch(
                     :ok-text="t('workflowShare.blockIpBtn')"
                     :cancel-text="t('common.cancel')"
                     :ok-button-props="{ danger: true }"
-                    :overlay-style="{ zIndex: 1080 }"
                     :disabled="isMutating"
                     @open-change="
                       (val) => setConfirmOpen(`block:${sess.session_id}`, val)
@@ -3671,7 +3665,6 @@ watch(
                     :description="t('workflowShare.resetCuConfirmDesc')"
                     :ok-text="t('workflowShare.resetCuBtn')"
                     :cancel-text="t('common.cancel')"
-                    :overlay-style="{ zIndex: 1080 }"
                     :disabled="
                       isMutating ||
                       !detailCanMutatePolicy ||
@@ -4635,7 +4628,6 @@ watch(
                         :ok-text="t('common.confirmDelete')"
                         :cancel-text="t('common.cancel')"
                         :ok-button-props="{ danger: true }"
-                        :overlay-style="{ zIndex: 1080 }"
                         :disabled="isMutating"
                         @open-change="
                           (val) => setConfirmOpen(`del-group:${group.id}`, val)
@@ -4906,7 +4898,6 @@ watch(
                         :ok-text="t('common.confirmDelete')"
                         :cancel-text="t('common.cancel')"
                         :ok-button-props="{ danger: true }"
-                        :overlay-style="{ zIndex: 1080 }"
                         :disabled="isMutating"
                         @open-change="
                           (val) => setConfirmOpen(`del-group:${group.id}`, val)
@@ -5836,7 +5827,6 @@ watch(
                     :ok-text="t('workflowShare.revokeBtn')"
                     :cancel-text="t('common.cancel')"
                     :ok-button-props="{ danger: true }"
-                    :overlay-style="{ zIndex: 1080 }"
                     :disabled="
                       isMutating ||
                       revokingId === share.id ||
@@ -5876,7 +5866,6 @@ watch(
                     :ok-text="t('workflowShare.deleteRecordBtn')"
                     :cancel-text="t('common.cancel')"
                     :ok-button-props="{ danger: true }"
-                    :overlay-style="{ zIndex: 1080 }"
                     :disabled="
                       isMutating ||
                       revokingId === share.id ||
@@ -6024,6 +6013,12 @@ watch(
 </template>
 
 <style scoped>
+:global(.co-workflow-share-modal-wrap .ant-modal-body) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .co-ws-title {
   display: inline-flex;
   align-items: center;
@@ -6063,11 +6058,14 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding-top: 2px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .co-ws-offline-alert {
   border-radius: 10px;
+  flex-shrink: 0;
 }
 
 .co-ws-offline-desc {
@@ -6099,6 +6097,7 @@ watch(
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  flex-shrink: 0;
   padding: 8px 12px;
   border-radius: 10px;
   border: 1px solid var(--co-border-secondary);
@@ -6145,8 +6144,41 @@ watch(
   word-break: break-all;
 }
 
+.co-ws-tabs {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .co-ws-tabs :deep(.ant-tabs-nav) {
+  flex-shrink: 0;
   margin-bottom: 12px;
+}
+
+.co-ws-tabs :deep(.ant-tabs-content-holder) {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.co-ws-tabs :deep(.ant-tabs-content) {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.co-ws-tabs :deep(.ant-tabs-tabpane-active) {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .co-ws-manage-tab-label {
@@ -6175,14 +6207,16 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding-right: 4px;
 }
 
 .co-ws-create-scroll {
-  max-height: 68vh;
-  max-height: min(68dvh, calc(100dvh - 160px));
-  overflow-y: auto;
-  overflow-x: hidden;
-  padding-right: 2px;
+  min-width: 0;
 }
 
 .co-ws-section {
@@ -6726,8 +6760,11 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-height: 460px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
   padding-right: 2px;
 }
 
@@ -6946,6 +6983,9 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .co-ws-detail-bar {
@@ -6954,6 +6994,7 @@ watch(
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+  flex-shrink: 0;
   padding-bottom: 10px;
   border-bottom: 1px solid var(--co-border-secondary);
 }
@@ -6997,11 +7038,13 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 12px;
-  max-height: 70vh;
-  max-height: min(70dvh, calc(100dvh - 160px));
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   padding-right: 3px;
+  min-width: 0;
 }
 
 .co-ws-detail-card {
@@ -7103,7 +7146,7 @@ watch(
   display: grid;
   grid-template-columns: minmax(0, 1.55fr) minmax(240px, 1fr);
   gap: 12px;
-  align-items: start;
+  align-items: stretch;
 }
 
 .co-ws-cu-panel {
@@ -7554,7 +7597,14 @@ watch(
 }
 
 @media (max-width: 680px), (pointer: coarse) and (max-height: 540px) {
+  .co-ws-body,
+  .co-ws-tabs,
+  .co-ws-tabs :deep(.ant-tabs-content-holder),
+  .co-ws-tabs :deep(.ant-tabs-tabpane-active),
+  .co-ws-tab-panel,
   .co-ws-create-scroll,
+  .co-ws-share-list,
+  .co-ws-detail-view,
   .co-ws-detail-scroll {
     max-height: none;
     overflow: visible;
@@ -7673,7 +7723,7 @@ watch(
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--co-muted-text, #64748b);
+  background: var(--co-muted);
   flex-shrink: 0;
 }
 
@@ -7740,23 +7790,23 @@ watch(
   padding: 9px 12px;
   border-radius: 9px;
   border: 1px solid var(--co-border);
-  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.06));
+  background: var(--co-subtle);
 }
 
 .co-ws-session-row.is-online,
 .co-ws-session-row.is-active {
   border-color: color-mix(in srgb, #22c55e 36%, var(--co-border));
-  background: color-mix(in srgb, #22c55e 6%, var(--co-surface-subtle, transparent));
+  background: color-mix(in srgb, #22c55e 6%, var(--co-subtle));
 }
 
 .co-ws-session-row.is-idle {
   border-color: color-mix(in srgb, #eab308 38%, var(--co-border));
-  background: color-mix(in srgb, #eab308 6%, var(--co-surface-subtle, transparent));
+  background: color-mix(in srgb, #eab308 6%, var(--co-subtle));
 }
 
 .co-ws-session-row.is-background {
   border-color: color-mix(in srgb, #f59e0b 32%, var(--co-border));
-  background: color-mix(in srgb, #f59e0b 5%, var(--co-surface-subtle, transparent));
+  background: color-mix(in srgb, #f59e0b 5%, var(--co-subtle));
 }
 
 .co-ws-session-status.is-active {
@@ -7990,7 +8040,7 @@ watch(
   padding: 7px 10px;
   border-radius: 7px;
   border: 1px solid var(--co-border);
-  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.04));
+  background: var(--co-subtle);
   font-size: 12px;
   line-height: 1.45;
 }
@@ -8087,7 +8137,7 @@ watch(
   padding: 6px 8px;
   border-radius: 7px;
   border: 1px solid var(--co-border);
-  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.06));
+  background: var(--co-subtle);
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -8134,7 +8184,7 @@ watch(
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--co-border);
-  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.06));
+  background: var(--co-subtle);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -8210,11 +8260,11 @@ watch(
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-shrink: 0;
   padding: 10px 12px;
-  margin-bottom: 10px;
   border-radius: 10px;
   border: 1px solid var(--co-border);
-  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.06));
+  background: var(--co-subtle);
 }
 
 .co-ws-manage-global-bar.is-enabled {

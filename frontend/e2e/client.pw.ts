@@ -11874,6 +11874,41 @@ test("AI provider modal supports model dropdowns, custom input, and closes with 
   const modal = page.getByTestId("ai-provider-config-modal");
   await expect(modal).toBeVisible();
 
+  // Verify the External AI Provider modal is centered both horizontally and vertically and keeps action buttons visible inside the dialog bounds.
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const content = document.querySelector<HTMLElement>(
+          ".co-ai-provider-modal-wrap .ant-modal-content",
+        );
+        const saveBtn = document.querySelector<HTMLElement>(
+          '[data-testid="ai-provider-save-btn"]',
+        );
+        if (!content || !saveBtn) return null;
+        const r = content.getBoundingClientRect();
+        const sr = saveBtn.getBoundingClientRect();
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        return {
+          centeredX: Math.abs((r.left + r.right) / 2 - vw / 2) <= 2,
+          centeredY: Math.abs((r.top + r.bottom) / 2 - vh / 2) <= 2,
+          fitsViewport:
+            r.top >= -1 &&
+            r.bottom <= vh + 1 &&
+            r.left >= -1 &&
+            r.right <= vw + 1,
+          saveFullyVisible:
+            sr.top >= r.top && sr.bottom <= r.bottom + 1 && sr.bottom <= vh + 1,
+        };
+      }),
+    )
+    .toEqual({
+      centeredX: true,
+      centeredY: true,
+      fitsViewport: true,
+      saveFullyVisible: true,
+    });
+
   const textSelect = modal.getByTestId("ai-provider-openai-text-model-select");
   await expect(textSelect).toContainText("gpt-6-luna");
   await textSelect.click();
@@ -11906,8 +11941,14 @@ test("AI provider modal supports model dropdowns, custom input, and closes with 
   await customTextInput.fill("custom-gpt-6-relay");
 
   const imgSelect = modal.getByTestId("ai-provider-openai-image-model-select");
-  await expect(imgSelect).toContainText("gpt-image-2.6-sunburst");
+  await expect(imgSelect).toContainText("gpt-image-2");
   await imgSelect.click();
+  await expect(
+    visibleDropdown
+      .locator(".ant-select-item-option")
+      .filter({ hasText: /^gpt-image-2$/ })
+      .first(),
+  ).toBeVisible();
   await expect(
     visibleDropdown
       .locator(".ant-select-item-option")
@@ -12430,4 +12471,340 @@ test("bottom task progress dock truncates long header text with ellipsis on one 
   await dockCopy.hover();
   await page.waitForTimeout(220);
   await expect(tooltip).toHaveCount(0);
+});
+
+test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside viewport without overflow or z-index inversion", async ({
+  page,
+}) => {
+  const comfyCatalog = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
+      "utf8",
+    ),
+  );
+  const animeTemplate = (comfyCatalog.templates || []).find(
+    (item: any) => item.id === "anime-drama-2d",
+  );
+  expect(animeTemplate).toBeTruthy();
+
+  await page.setViewportSize({ width: 1024, height: 640 });
+  await mock(page, false);
+
+  await page.evaluate(
+    ({ animeTemplate, ttsEngines }) => {
+      const s = (window as any).__state;
+      s.workflows = [
+        {
+          ...animeTemplate,
+          built_in: true,
+          source: "builtin",
+          created_at: Date.now() / 1000,
+          updated_at: Date.now() / 1000,
+        },
+      ];
+      s.tts_engines = ttsEngines;
+    },
+    { animeTemplate, ttsEngines: comfyCatalog.tts_engines || [] },
+  );
+
+  await navItem(page, "ComfyUI").click();
+  await expect(
+    page.getByRole("heading", { name: "ComfyUI 工作流引擎", exact: true }),
+  ).toBeVisible();
+
+  // Wait for refreshed snapshot containing the injected built-in anime workflow.
+  const animeCard = page.getByText("2D 动漫 / 漫剧工坊").first();
+  await expect(animeCard).toBeVisible();
+  await animeCard.click();
+
+  const castBtn = page.getByTestId("anime-open-cast-btn");
+  await expect(castBtn).toBeVisible();
+  await castBtn.click();
+
+  const castWrap = page.locator(".co-anime-cast-modal-wrap");
+  await expect(castWrap.locator(".ant-modal-content")).toBeVisible();
+
+  const assertModalFitsViewport = async (wrapSelector: string) => {
+    await expect
+      .poll(async () =>
+        page.evaluate((sel) => {
+          const wrap = document.querySelector<HTMLElement>(sel);
+          const content = wrap?.querySelector<HTMLElement>(".ant-modal-content");
+          const header = wrap?.querySelector<HTMLElement>(".ant-modal-header");
+          const body = wrap?.querySelector<HTMLElement>(".ant-modal-body");
+          if (!wrap || !content || !header || !body) {
+            return { missing: true };
+          }
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          const cRect = content.getBoundingClientRect();
+          const hRect = header.getBoundingClientRect();
+          const overflowItems: string[] = [];
+
+          const candidates = body.querySelectorAll<HTMLElement>(
+            "aside, section, .co-anime-section-box, .co-anime-editor-footer, .co-anime-gpu-alert, .co-anime-field, .ant-select, .co-audio-lib-footer",
+          );
+          for (const el of candidates) {
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 && r.height === 0) continue;
+            let insideScrollClip = false;
+            let p = el.parentElement;
+            while (p && p !== content) {
+              const cs = getComputedStyle(p);
+              if (
+                cs.overflowY === "auto" ||
+                cs.overflowY === "scroll" ||
+                cs.overflowY === "hidden"
+              ) {
+                const pr = p.getBoundingClientRect();
+                if (r.bottom > pr.bottom + 2 || r.top < pr.top - 2) {
+                  insideScrollClip = true;
+                }
+              }
+              p = p.parentElement;
+            }
+            if (!insideScrollClip && r.bottom > cRect.bottom + 2) {
+              overflowItems.push(`bottom:${el.className}`);
+            }
+            if (r.right > cRect.right + 2) {
+              overflowItems.push(`right:${el.className}`);
+            }
+          }
+
+          const editor = wrap.querySelector<HTMLElement>(".co-anime-cast-editor");
+          const sbScroll = wrap.querySelector<HTMLElement>(
+            ".co-anime-sb-scroll-body",
+          );
+
+          return {
+            missing: false,
+            contentWithinViewport:
+              cRect.top >= -1 &&
+              cRect.bottom <= vh + 1 &&
+              cRect.left >= -1 &&
+              cRect.right <= vw + 1,
+            headerVisible: hRect.top >= -1 && hRect.height >= 20,
+            editorHorizontalClean:
+              !editor || editor.scrollWidth <= editor.clientWidth + 2,
+            sbHorizontalClean:
+              !sbScroll || sbScroll.scrollWidth <= sbScroll.clientWidth + 2,
+            overflowItems,
+          };
+        }, wrapSelector),
+      )
+      .toEqual({
+        missing: false,
+        contentWithinViewport: true,
+        headerVisible: true,
+        editorHorizontalClean: true,
+        sbHorizontalClean: true,
+        overflowItems: [],
+      });
+  };
+
+  // Compact desktop viewport (1024x640): modal header, left list, right editor, all 3 voice selects, and pinned footer stay inside dialog bounds.
+  await assertModalFitsViewport(".co-anime-cast-modal-wrap");
+
+  // Active category tab uses real ColabOne accent border rather than falling back to black currentColor.
+  const activeTabBorder = await castWrap
+    .locator(".co-anime-cast-tab.is-active")
+    .evaluate((el) => getComputedStyle(el).borderColor);
+  expect(activeTabBorder).not.toBe("rgb(17, 24, 39)");
+  expect(activeTabBorder).not.toBe("rgb(0, 0, 0)");
+
+  // All 3 voice row selects (including the 3rd column "默认配音语种") fit horizontally inside the modal.
+  const voiceSelectsFit = await castWrap.evaluate((wrap) => {
+    const contentRect = wrap
+      .querySelector<HTMLElement>(".ant-modal-content")!
+      .getBoundingClientRect();
+    const selects = Array.from(
+      wrap.querySelectorAll<HTMLElement>(".co-anime-form-row-3 .ant-select"),
+    );
+    return (
+      selects.length === 3 &&
+      selects.every((sel) => {
+        const r = sel.getBoundingClientRect();
+        return r.width >= 80 && r.right <= contentRect.right + 1;
+      })
+    );
+  });
+  expect(voiceSelectsFit).toBe(true);
+
+  // Helper: clicking an AntD Select inside a high-z-index modal must open a visible dropdown
+  // strictly above the modal that passes hit-testing via document.elementFromPoint.
+  const assertSelectOpensClickableAboveModal = async (
+    wrapSelector: string,
+    selectLocator: ReturnType<typeof page.locator>,
+    optionToPick?: RegExp,
+  ) => {
+    await selectLocator.scrollIntoViewIfNeeded();
+    await selectLocator.click();
+    await expect
+      .poll(async () =>
+        page.evaluate((sel) => {
+          const wrap = document.querySelector<HTMLElement>(sel);
+          const modalZ = Number.parseInt(
+            wrap ? getComputedStyle(wrap).zIndex || "0" : "0",
+            10,
+          );
+          const drops = Array.from(
+            document.querySelectorAll<HTMLElement>(
+              "body .ant-select-dropdown:not(.ant-select-dropdown-hidden)",
+            ),
+          ).filter((d) => {
+            const r = d.getBoundingClientRect();
+            return (
+              getComputedStyle(d).display !== "none" &&
+              r.width > 10 &&
+              r.height > 10
+            );
+          });
+          if (!drops.length) return { opened: false, aboveModal: false, hitOk: false };
+          const drop = drops[drops.length - 1];
+          const dropZ = Number.parseInt(getComputedStyle(drop).zIndex || "0", 10);
+          const opt =
+            drop.querySelector<HTMLElement>(".ant-select-item-option") || drop;
+          const r = opt.getBoundingClientRect();
+          const hitEl = document.elementFromPoint(
+            Math.min(window.innerWidth - 2, Math.max(2, r.left + r.width / 2)),
+            Math.min(window.innerHeight - 2, Math.max(2, r.top + r.height / 2)),
+          );
+          return {
+            opened: true,
+            aboveModal: dropZ > modalZ,
+            hitOk: Boolean(hitEl && drop.contains(hitEl)),
+          };
+        }, wrapSelector),
+      )
+      .toEqual({ opened: true, aboveModal: true, hitOk: true });
+
+    if (optionToPick) {
+      await page
+        .locator(
+          "body .ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option",
+        )
+        .filter({ hasText: optionToPick })
+        .first()
+        .click();
+    } else {
+      await page.locator(`${wrapSelector} .ant-modal-title`).first().click({ force: true });
+    }
+  };
+
+  // Cast Studio toolbar tabs and primary "+ 新建资产" button align at matching 30px height.
+  const castToolbarDelta = await castWrap.evaluate((wrap) => {
+    const items = Array.from(
+      wrap.querySelectorAll<HTMLElement>(
+        ".co-anime-cast-toolbar .co-anime-cast-tab, .co-anime-cast-toolbar > .ant-btn",
+      ),
+    ).map((el) => el.getBoundingClientRect().height);
+    return Math.max(...items) - Math.min(...items);
+  });
+  expect(castToolbarDelta).toBeLessThanOrEqual(2);
+
+  // Clicking both multi-view role select and voice engine select inside Cast Studio (z-index 1065) opens dropdowns above the modal.
+  await assertSelectOpensClickableAboveModal(
+    ".co-anime-cast-modal-wrap",
+    castWrap.locator(".co-anime-section-actions .ant-select").first(),
+  );
+  await assertSelectOpensClickableAboveModal(
+    ".co-anime-cast-modal-wrap",
+    castWrap.locator(".co-anime-form-row-3 .ant-select").first(),
+  );
+
+  // Voice preset show-search filters by localized Chinese display label (not only internal ID).
+  const voicePresetSelect = castWrap.locator(".co-anime-form-row-3 .ant-select").nth(1);
+  await voicePresetSelect.click();
+  await voicePresetSelect.locator("input").fill("凌炎");
+  await expect(
+    page
+      .locator(
+        "body .ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option",
+      )
+      .filter({ hasText: /凌炎/ })
+      .first(),
+  ).toBeVisible();
+  await castWrap.locator(".ant-modal-title").first().click({ force: true });
+
+  // Clicking "从声音素材库选取" (uniquely resolved, not hijacked by an enclosing <label>) opens Audio Library above Cast Studio with no exposed native file input.
+  await castWrap
+    .getByRole("button", { name: "从声音素材库选取", exact: true })
+    .click();
+  const audioWrap = page.locator(".co-audio-lib-modal-wrap");
+  await expect(audioWrap.locator(".ant-modal-content")).toBeVisible();
+  await assertModalFitsViewport(".co-audio-lib-modal-wrap");
+
+  // Audio Library (z-index 1075) toolbar search input, selects, and buttons share uniform height and its selects open above the modal.
+  const audioToolbarDelta = await audioWrap.evaluate((wrap) => {
+    const items = Array.from(
+      wrap.querySelectorAll<HTMLElement>(
+        ".co-audio-lib-actions > .ant-input-affix-wrapper, .co-audio-lib-actions > .ant-select, .co-audio-lib-actions > .ant-btn",
+      ),
+    ).map((el) => el.getBoundingClientRect().height);
+    return Math.max(...items) - Math.min(...items);
+  });
+  expect(audioToolbarDelta).toBeLessThanOrEqual(2);
+  await assertSelectOpensClickableAboveModal(
+    ".co-audio-lib-modal-wrap",
+    audioWrap.locator(".co-audio-lib-gender-sel"),
+  );
+
+  const audioStackCheck = await page.evaluate(() => {
+    const castEl = document.querySelector<HTMLElement>(".co-anime-cast-modal-wrap");
+    const audioEl = document.querySelector<HTMLElement>(".co-audio-lib-modal-wrap");
+    const fileInput = audioEl?.querySelector<HTMLElement>('input[type="file"]');
+    const fileRect = fileInput?.getBoundingClientRect();
+    return {
+      aboveCast:
+        Number(getComputedStyle(audioEl!).zIndex || 0) >
+        Number(getComputedStyle(castEl!).zIndex || 0),
+      fileInputHidden:
+        Boolean(fileRect) && fileRect!.width <= 2 && fileRect!.height <= 2,
+    };
+  });
+  expect(audioStackCheck).toEqual({
+    aboveCast: true,
+    fileInputHidden: true,
+  });
+
+  await audioWrap.locator(".ant-modal-close").click();
+  await expect(audioWrap.locator(".ant-modal-content")).toBeHidden();
+  await castWrap.locator(".ant-modal-close").click();
+  await expect(castWrap.locator(".ant-modal-content")).toBeHidden();
+
+  // Storyboard Studio also stays clamped inside 1024x640 with zero overflow, uniform topbar control height, and clickable selects above the modal.
+  await page.getByTestId("anime-open-storyboard-btn").click();
+  const sbWrap = page.locator(".co-anime-sb-modal-wrap");
+  await expect(sbWrap.locator(".ant-modal-content")).toBeVisible();
+  await assertModalFitsViewport(".co-anime-sb-modal-wrap");
+
+  const sbTopbarDelta = await sbWrap.evaluate((wrap) => {
+    const items = Array.from(
+      wrap.querySelectorAll<HTMLElement>(
+        ".co-anime-sb-topbar .ant-select, .co-anime-sb-topbar .ant-input, .co-anime-sb-topbar .ant-btn",
+      ),
+    )
+      .filter((el) => el.getBoundingClientRect().height > 0)
+      .map((el) => el.getBoundingClientRect().height);
+    return Math.max(...items) - Math.min(...items);
+  });
+  expect(sbTopbarDelta).toBeLessThanOrEqual(2);
+
+  // Clicking the first global config select (2D 画风) opens above Storyboard Studio (z-index 1055) and commits the selected option.
+  const styleSelect = sbWrap.locator(".co-anime-sb-global-bar .ant-select").first();
+  await assertSelectOpensClickableAboveModal(
+    ".co-anime-sb-modal-wrap",
+    styleSelect,
+    /国漫厚涂光影/,
+  );
+  await expect(styleSelect).toContainText("国漫厚涂光影");
+
+  const togglesSingleRow = await sbWrap
+    .locator(".co-anime-sb-toggles")
+    .evaluate((el) => el.getBoundingClientRect().height <= 42);
+  expect(togglesSingleRow).toBe(true);
+
+  // Mobile portrait viewport (390x844): Storyboard scroll body maintains zero horizontal overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await assertModalFitsViewport(".co-anime-sb-modal-wrap");
 });

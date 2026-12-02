@@ -48,6 +48,10 @@
 /* Touch landscape phones (e.g. iPhone 844x390 where width > 680px but height <= 540px):
  * override AntD's desktop top: 100px and clamp modal height to the dynamic viewport */
 @media (pointer: coarse) and (max-height: 540px) {
+  .ant-modal-wrap.ant-modal-centered:not(.co-gallery-modal-wrap):not(.co-lightbox-modal-wrap) {
+    padding: max(8px, var(--co-safe-top, 0px)) 8px max(8px, var(--co-safe-bottom, 0px));
+  }
+
   .ant-modal-wrap:not(.ant-modal-centered):not(.co-gallery-modal-wrap):not(.co-lightbox-modal-wrap) .ant-modal {
     top: max(8px, var(--co-safe-top, 0px)) !important;
     padding-bottom: calc(8px + var(--co-safe-bottom, 0px)) !important;
@@ -168,6 +172,10 @@
   /* Full-bleed mobile sheets & viewport-clamped modals (applies globally to all drawers/modals) */
   .ant-modal-wrap:not(.co-gallery-modal-wrap):not(.co-lightbox-modal-wrap) {
     overflow-x: hidden;
+  }
+
+  .ant-modal-wrap.ant-modal-centered:not(.co-gallery-modal-wrap):not(.co-lightbox-modal-wrap) {
+    padding: max(12px, var(--co-safe-top, 0px)) 10px max(12px, var(--co-safe-bottom, 0px));
   }
 
   .ant-modal-wrap .ant-modal {
@@ -574,15 +582,40 @@
     font-size: 16px !important;
   }
 
-  .ant-input-sm,
-  .ant-input-affix-wrapper-sm,
-  .ant-input-number-sm {
+  body .ant-input.ant-input-sm,
+  body .ant-input-affix-wrapper.ant-input-affix-wrapper-sm {
+    height: 32px;
+    min-height: 32px;
+    padding-top: 0;
+    padding-bottom: 0;
+    line-height: 30px;
+    align-items: center;
+  }
+
+  body .ant-input-affix-wrapper.ant-input-affix-wrapper-sm > input.ant-input {
+    height: 100%;
+    padding-top: 0;
+    padding-bottom: 0;
+    line-height: 30px;
+  }
+
+  body .ant-input-number.ant-input-number-sm {
+    height: 32px;
     min-height: 32px;
   }
 
   body .ant-input-number.ant-input-number-sm input.ant-input-number-input {
     height: 30px;
     min-height: 30px;
+  }
+
+  body .ant-btn.ant-btn-sm:not(.ant-btn-circle) {
+    height: 32px;
+    min-height: 32px;
+  }
+
+  body .ant-btn.ant-btn-sm.ant-btn-icon-only:not(.ant-btn-circle) {
+    width: 32px;
   }
 
   body .ant-select-single.ant-select-sm:not(.ant-select-customize-input) .ant-select-selector {

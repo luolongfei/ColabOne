@@ -631,6 +631,16 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
   emit("apply-to-quick", { cast: item, images: imgs, voiceRef });
   emit("update:open", false);
 }
+
+function filterVoicePresetOption(
+  input: string,
+  option?: { label?: unknown; value?: unknown },
+): boolean {
+  const query = String(input || "").trim().toLowerCase();
+  if (!query) return true;
+  const hay = `${option?.label ?? ""} ${option?.value ?? ""}`.toLowerCase();
+  return hay.includes(query);
+}
 </script>
 
 <template>
@@ -767,9 +777,13 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
                 placeholder="例如：林渊（银发剑士）/ 樱花天台"
               />
             </label>
-            <label class="co-anime-field">
+            <div class="co-anime-field">
               <span>2D 画风锚点</span>
-              <ASelect v-model:value="editStyle" style="width: 100%">
+              <ASelect
+                v-model:value="editStyle"
+                style="width: 100%"
+                :dropdown-match-select-width="false"
+              >
                 <ASelectOption value="jp_cel">
                   日系赛璐璐（平涂锐利线条）
                 </ASelectOption>
@@ -777,7 +791,7 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
                   国漫电影厚涂光影
                 </ASelectOption>
               </ASelect>
-            </label>
+            </div>
           </div>
 
           <div class="co-anime-form-row-2">
@@ -809,7 +823,8 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
                 <ASelect
                   v-model:value="viewUploadRole"
                   size="small"
-                  style="width: 132px"
+                  style="width: 136px"
+                  :dropdown-match-select-width="false"
                 >
                   <ASelectOption
                     v-for="(lbl, key) in roleLabelMap"
@@ -829,7 +844,8 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
                 <ASelect
                   v-model:value="viewGenEngine"
                   size="small"
-                  style="width: 140px"
+                  style="width: 156px"
+                  :dropdown-match-select-width="false"
                 >
                   <ASelectOption value="qwen21">Qwen-Image-2.1</ASelectOption>
                   <ASelectOption value="minimax_h3">MiniMax-H3</ASelectOption>
@@ -914,9 +930,13 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
             </div>
 
             <div class="co-anime-form-row-3">
-              <label class="co-anime-field">
+              <div class="co-anime-field">
                 <span>配音引擎</span>
-                <ASelect v-model:value="editTtsEngine" style="width: 100%">
+                <ASelect
+                  v-model:value="editTtsEngine"
+                  style="width: 100%"
+                  :dropdown-match-select-width="false"
+                >
                   <ASelectOption
                     v-for="eng in availableTtsEngines"
                     :key="eng.id"
@@ -925,36 +945,43 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
                     {{ eng.name }}
                   </ASelectOption>
                 </ASelect>
-              </label>
+              </div>
 
-              <label class="co-anime-field">
+              <div class="co-anime-field">
                 <span>二次元 / 声优音色预设</span>
                 <ASelect
                   v-model:value="editVoicePreset"
                   show-search
+                  :filter-option="filterVoicePresetOption"
                   style="width: 100%"
+                  :dropdown-match-select-width="false"
                 >
                   <ASelectOption
                     v-for="p in sortedVoicePresets"
                     :key="p.id"
                     :value="p.id"
+                    :label="`${p.name}${p.style ? ` · ${p.style}` : ''}`"
                   >
                     {{ p.name }}{{ p.style ? ` · ${p.style}` : "" }}
                   </ASelectOption>
                 </ASelect>
-              </label>
+              </div>
 
-              <label class="co-anime-field">
+              <div class="co-anime-field">
                 <span>默认配音语种</span>
-                <ASelect v-model:value="editVoiceLanguage" style="width: 100%">
+                <ASelect
+                  v-model:value="editVoiceLanguage"
+                  style="width: 100%"
+                  :dropdown-match-select-width="false"
+                >
                   <ASelectOption value="zh">中文（国漫配音）</ASelectOption>
                   <ASelectOption value="ja">日语（日番声优）</ASelectOption>
                 </ASelect>
-              </label>
+              </div>
             </div>
 
             <div class="co-anime-form-row-2">
-              <label class="co-anime-field">
+              <div class="co-anime-field">
                 <span>专属声音克隆参考音频（可选 3-10 秒干声）</span>
                 <div class="co-anime-voice-upload-row">
                   <AButton size="small" @click="voiceFileInputRef?.click()">
@@ -993,7 +1020,7 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
                     @change="onUploadVoiceRefChange"
                   />
                 </div>
-              </label>
+              </div>
 
               <label class="co-anime-field">
                 <span>声线风格补充（可选）</span>
@@ -1015,38 +1042,41 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
 
           <AAlert
             v-if="!canUseGpu"
+            class="co-anime-gpu-alert"
             type="info"
             show-icon
             :message="t('anime.gpuRequiredHint')"
           />
-
-          <div class="co-anime-editor-footer">
-            <AButton @click="emit('update:open', false)">关闭</AButton>
-            <AButton
-              type="primary"
-              :loading="saving"
-              @click="handleSaveAsset"
-            >
-              <template #icon><PhFloppyDisk :size="15" /></template>
-              {{ t("anime.castSaveBtn") }}
-            </AButton>
-          </div>
         </section>
+      </div>
+
+      <div class="co-anime-editor-footer">
+        <AButton @click="emit('update:open', false)">关闭</AButton>
+        <AButton
+          type="primary"
+          :loading="saving"
+          @click="handleSaveAsset"
+        >
+          <template #icon><PhFloppyDisk :size="15" /></template>
+          {{ t("anime.castSaveBtn") }}
+        </AButton>
+      </div>
+    </div>
 
     <ColabOneAudioLibraryModal
       v-model:open="audioLibPickerOpen"
       mode="picker"
       initial-category="voice_clone"
       :share-mode="shareMode"
+      :z-index="1075"
       @select="handlePickedVoiceFromLibrary"
       @notify="(msg, kind) => emit('notify', msg, kind)"
     />
-      </div>
-    </div>
 
     <!-- Fullscreen View Lightbox -->
     <AModal
       :open="Boolean(previewImageUrl)"
+      title="预览定妆照"
       :footer="null"
       :width="760"
       :centered="true"
@@ -1064,23 +1094,55 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
 </template>
 
 <style scoped>
+:global(.co-anime-cast-modal-wrap .ant-modal) {
+  max-width: calc(100vw - 32px);
+  padding-bottom: 0;
+}
+
+:global(.co-anime-cast-modal-wrap .ant-modal-content) {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow: hidden;
+}
+
+:global(.co-anime-cast-modal-wrap .ant-modal-header) {
+  flex-shrink: 0;
+}
+
+:global(.co-anime-cast-modal-wrap .ant-modal-body) {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .co-anime-cast-shell {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .co-anime-cast-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
   padding-bottom: 10px;
   border-bottom: 1px solid var(--co-border);
+  flex-shrink: 0;
 }
 
 .co-anime-cast-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -1088,41 +1150,60 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 14px;
+  height: 30px;
+  padding: 0 13px;
   border-radius: 8px;
   border: 1px solid var(--co-border);
   background: var(--co-surface);
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
   cursor: pointer;
   font-size: 13px;
   font-weight: 500;
-  transition: all 0.16s ease;
+  line-height: 1;
+  transition:
+    border-color 0.16s ease,
+    background-color 0.16s ease,
+    color 0.16s ease;
+}
+
+.co-anime-cast-tab:hover {
+  border-color: var(--co-input-border);
+  background: var(--co-soft-hover);
+  color: var(--co-text);
 }
 
 .co-anime-cast-tab.is-active {
-  border-color: var(--co-primary);
-  background: color-mix(in srgb, var(--co-primary) 12%, var(--co-surface));
-  color: var(--co-primary);
+  border-color: var(--co-accent);
+  background: var(--co-selected);
+  color: var(--co-accent-strong);
+  font-weight: 600;
 }
 
 .co-anime-cast-grid {
   display: grid;
-  grid-template-columns: 280px 1fr;
+  grid-template-columns: 260px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 16px;
-  min-height: 500px;
-  max-height: 74vh;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .co-anime-cast-list-pane {
   border: 1px solid var(--co-border);
   border-radius: 10px;
-  background: var(--co-surface-subtle, var(--co-surface));
+  background: var(--co-subtle);
   padding: 10px;
+  min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
 }
 
 .co-anime-cast-empty {
-  color: var(--co-text-muted);
+  color: var(--co-muted);
   font-size: 12.5px;
   text-align: center;
   padding: 36px 12px;
@@ -1146,9 +1227,13 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
   transition: border-color 0.15s ease;
 }
 
+.co-anime-cast-card:hover {
+  border-color: var(--co-input-border);
+}
+
 .co-anime-cast-card.is-selected {
-  border-color: var(--co-primary);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--co-primary) 35%, transparent);
+  border-color: var(--co-accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--co-accent) 35%, transparent);
 }
 
 .co-anime-cast-thumb {
@@ -1164,7 +1249,7 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--co-text-muted);
+  color: var(--co-muted);
 }
 
 .co-anime-cast-card-meta {
@@ -1199,39 +1284,56 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
 .co-anime-cast-editor {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
+  min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
   padding-right: 4px;
 }
 
 .co-anime-form-row-2 {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+  min-width: 0;
 }
 
 .co-anime-form-row-3 {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.25fr) minmax(0, 0.85fr);
   gap: 10px;
+  min-width: 0;
 }
 
 .co-anime-field {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
   font-size: 12.5px;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
+}
+
+.co-anime-field :deep(.ant-select),
+.co-anime-field :deep(.ant-input),
+.co-anime-field :deep(.ant-input-affix-wrapper) {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .co-anime-section-box {
   border: 1px solid var(--co-border);
   border-radius: 10px;
-  padding: 12px;
+  padding: 10px 12px;
   background: var(--co-surface);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
+  flex-shrink: 0;
 }
 
 .co-anime-section-head {
@@ -1249,13 +1351,14 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .co-anime-views-empty {
   font-size: 12.5px;
-  color: var(--co-text-muted);
+  color: var(--co-muted);
   text-align: center;
-  padding: 20px;
+  padding: 14px 16px;
   border: 1px dashed var(--co-border);
   border-radius: 8px;
 }
@@ -1270,7 +1373,7 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
   border: 1px solid var(--co-border);
   border-radius: 8px;
   overflow: hidden;
-  background: var(--co-surface-subtle, var(--co-surface));
+  background: var(--co-subtle);
 }
 
 .co-anime-view-img {
@@ -1287,48 +1390,81 @@ async function handleApplyCastToQuick(item: ColabOneAnimeCastRecord) {
   justify-content: space-between;
   padding: 4px 8px;
   font-size: 11.5px;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-anime-view-del {
   border: none;
   background: transparent;
-  color: var(--co-text-muted);
+  color: var(--co-muted);
   cursor: pointer;
   padding: 2px;
 }
 
 .co-anime-view-del:hover {
-  color: #ef4444;
+  color: var(--co-danger);
 }
 
 .co-anime-voice-upload-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
 }
 
 .co-anime-voice-fname {
+  flex: 1 1 140px;
+  min-width: 0;
+  max-width: 100%;
   font-size: 12px;
-  color: var(--co-text-muted);
+  color: var(--co-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.co-anime-gpu-alert {
+  flex-shrink: 0;
 }
 
 .co-anime-editor-footer {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
-  padding-top: 8px;
+  padding-top: 10px;
   border-top: 1px solid var(--co-border);
+  flex-shrink: 0;
+}
+
+@media (hover: none) and (pointer: coarse), (pointer: coarse) and (max-width: 1024px) {
+  .co-anime-cast-tab {
+    height: 32px;
+  }
 }
 
 @media (max-width: 820px) {
-  .co-anime-cast-grid,
+  .co-anime-cast-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    padding-right: 2px;
+  }
+
+  .co-anime-cast-list-pane {
+    max-height: 200px;
+  }
+
+  .co-anime-cast-editor {
+    overflow-y: visible;
+    padding-right: 0;
+  }
+
   .co-anime-form-row-2,
   .co-anime-form-row-3 {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 </style>

@@ -201,7 +201,8 @@ describe("AI provider form lifecycle", () => {
     expect(state.openaiTextModelPreset).toBe("gpt-6-luna");
     expect(state.openaiTextModel).toBe("gpt-6-luna");
     expect(state.isOpenaiTextModelCustom).toBe(false);
-    expect(state.openaiImageModelPreset).toBe("gpt-image-2.6-sunburst");
+    expect(state.openaiImageModelPreset).toBe("gpt-image-2");
+    expect(state.COLABONE_OPENAI_IMAGE_MODEL_OPTIONS[0]).toBe("gpt-image-2");
     expect(state.COLABONE_OPENAI_IMAGE_MODEL_OPTIONS).toContain(
       "gpt-image-2.6-sunburst",
     );

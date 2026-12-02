@@ -655,10 +655,6 @@ function handleSavePreset() {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  max-height: 68vh;
-  max-height: min(68dvh, calc(100dvh - 140px));
-  overflow-y: auto;
-  overflow-x: hidden;
   min-width: 0;
   padding: 4px 2px 2px;
 }

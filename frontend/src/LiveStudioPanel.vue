@@ -3278,6 +3278,7 @@ onUnmounted(() => {
             :value="visualEngine"
             size="small"
             class="co-live-engine-select"
+            :dropdown-match-select-width="false"
             :disabled="isLivePreparing"
             @change="onVisualEngineChange"
           >
@@ -3296,6 +3297,7 @@ onUnmounted(() => {
             :value="ttsEngine"
             size="small"
             class="co-live-tts-select"
+            :dropdown-match-select-width="false"
             :disabled="isLivePreparing"
             @change="onTtsEngineChange"
           >
@@ -3835,7 +3837,6 @@ onUnmounted(() => {
 
               <AButton
                 v-if="micMode === 'ptt' && micActive"
-                size="small"
                 :type="pttPressed ? 'primary' : 'default'"
                 :aria-pressed="pttPressed"
                 @mousedown="setPttHolding(true)"
@@ -4428,6 +4429,7 @@ onUnmounted(() => {
     <AModal
       v-model:open="buildPackModalOpen"
       :title="t('live.buildPackModalTitle')"
+      :centered="true"
       :confirm-loading="buildPackSubmitting"
       :closable="!buildPackSubmitting"
       :mask-closable="!buildPackSubmitting"
@@ -4507,6 +4509,7 @@ onUnmounted(() => {
           ? t('live.productModalEditTitle')
           : t('live.productModalAddTitle')
       "
+      :centered="true"
       :confirm-loading="productSaving"
       :closable="!productSaving"
       :mask-closable="!productSaving"
@@ -4986,7 +4989,7 @@ onUnmounted(() => {
   padding: 8px 12px;
   border-radius: var(--co-radius-md);
   border: 1px solid var(--co-border-secondary);
-  background: var(--co-surface-subtle, rgba(127, 127, 127, 0.06));
+  background: var(--co-subtle);
   font-size: 12.5px;
 }
 

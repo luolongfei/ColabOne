@@ -27,6 +27,8 @@ import {
   Popconfirm as APopconfirm,
   Popover as APopover,
   Segmented as ASegmented,
+  Select as ASelect,
+  SelectOption as ASelectOption,
   Spin as ASpin,
   Tag as ATag,
 } from "ant-design-vue";
@@ -1196,7 +1198,6 @@ onBeforeUnmount(() => {
           >
             <ColabOneTooltip
               :title="t('outputGallery.zoomOut')"
-              :overlay-style="{ zIndex: 1090 }"
             >
               <AButton
                 size="small"
@@ -1213,7 +1214,6 @@ onBeforeUnmount(() => {
 
             <ColabOneTooltip
               :title="t('outputGallery.zoomReset')"
-              :overlay-style="{ zIndex: 1090 }"
             >
               <button
                 type="button"
@@ -1228,7 +1228,6 @@ onBeforeUnmount(() => {
 
             <ColabOneTooltip
               :title="t('outputGallery.zoomIn')"
-              :overlay-style="{ zIndex: 1090 }"
             >
               <AButton
                 size="small"
@@ -1245,7 +1244,6 @@ onBeforeUnmount(() => {
 
             <ColabOneTooltip
               :title="t('outputGallery.zoomReset')"
-              :overlay-style="{ zIndex: 1090 }"
             >
               <AButton
                 size="small"
@@ -1261,7 +1259,6 @@ onBeforeUnmount(() => {
 
             <ColabOneTooltip
               :title="t('outputGallery.zoomActual')"
-              :overlay-style="{ zIndex: 1090 }"
             >
               <AButton
                 size="small"
@@ -1283,7 +1280,6 @@ onBeforeUnmount(() => {
               v-model:open="refineHandsPopoverOpen"
               trigger="click"
               placement="bottomRight"
-              :overlay-style="{ zIndex: 1090 }"
               @open-change="(v: boolean) => v && openRefineHandsPopover()"
             >
               <template #content>
@@ -1329,21 +1325,23 @@ onBeforeUnmount(() => {
                       </span>
                     </button>
                   </div>
-                  <label class="co-gal-refine-field">
+                  <div class="co-gal-refine-field">
                     <span>{{ t("outputGallery.refineHandsAudienceLabel") }}</span>
-                    <select
-                      v-model="refineHandsAudience"
+                    <ASelect
+                      v-model:value="refineHandsAudience"
+                      size="small"
                       class="co-gal-refine-select"
+                      :dropdown-match-select-width="false"
                       data-testid="output-gallery-refine-audience"
                     >
-                      <option value="auto">{{ t("outputGallery.refineHandsAudAuto") }}</option>
-                      <option value="kids_toddler">{{ t("outputGallery.refineHandsAudToddler") }}</option>
-                      <option value="kids_young">{{ t("outputGallery.refineHandsAudYoung") }}</option>
-                      <option value="kids_older">{{ t("outputGallery.refineHandsAudOlder") }}</option>
-                      <option value="adult_female">{{ t("outputGallery.refineHandsAudAdultFemale") }}</option>
-                      <option value="adult_male">{{ t("outputGallery.refineHandsAudAdultMale") }}</option>
-                    </select>
-                  </label>
+                      <ASelectOption value="auto">{{ t("outputGallery.refineHandsAudAuto") }}</ASelectOption>
+                      <ASelectOption value="kids_toddler">{{ t("outputGallery.refineHandsAudToddler") }}</ASelectOption>
+                      <ASelectOption value="kids_young">{{ t("outputGallery.refineHandsAudYoung") }}</ASelectOption>
+                      <ASelectOption value="kids_older">{{ t("outputGallery.refineHandsAudOlder") }}</ASelectOption>
+                      <ASelectOption value="adult_female">{{ t("outputGallery.refineHandsAudAdultFemale") }}</ASelectOption>
+                      <ASelectOption value="adult_male">{{ t("outputGallery.refineHandsAudAdultMale") }}</ASelectOption>
+                    </ASelect>
+                  </div>
                   <div class="co-gal-refine-foot">
                     <AButton
                       v-if="!selectedRefineProviderReady"
@@ -1449,14 +1447,12 @@ onBeforeUnmount(() => {
               :ok-text="t('common.delete')"
               :cancel-text="t('common.cancel')"
               :ok-button-props="{ danger: true }"
-              :overlay-style="{ zIndex: 1080 }"
               :disabled="isActiveItemDeleting"
               @confirm="emit('delete-item', activeItem)"
             >
               <ColabOneTooltip
                 :title="t('common.delete')"
                 :disabled="deleteConfirmOpen"
-                :overlay-style="{ zIndex: 1090 }"
               >
                 <AButton
                   size="small"
@@ -1472,7 +1468,6 @@ onBeforeUnmount(() => {
 
             <ColabOneTooltip
               :title="t('common.close')"
-              :overlay-style="{ zIndex: 1090 }"
             >
               <AButton
                 size="small"
@@ -2874,13 +2869,7 @@ onBeforeUnmount(() => {
 }
 
 .co-gal-refine-select {
-  height: 30px;
-  padding: 0 8px;
-  border-radius: 7px;
-  border: 1px solid var(--co-border);
-  background: var(--co-surface);
-  color: var(--co-text);
-  font-size: 12px;
+  width: 100%;
 }
 
 .co-gal-refine-foot {

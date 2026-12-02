@@ -26,8 +26,8 @@ const (
 	ColabOneDefaultOpenAIBaseURL = "https://api.openai.com/v1"
 	// ColabOneDefaultOpenAITextModel is the default fast low-cost OpenAI prompt model.
 	ColabOneDefaultOpenAITextModel = "gpt-6-luna"
-	// ColabOneDefaultOpenAIImageModel is the default flagship OpenAI image generation/editing model.
-	ColabOneDefaultOpenAIImageModel = "gpt-image-2.6-sunburst"
+	// ColabOneDefaultOpenAIImageModel is the default OpenAI image generation/editing model.
+	ColabOneDefaultOpenAIImageModel = "gpt-image-2"
 
 	// ColabOneDefaultVolcengineBaseURL is the canonical Volcengine Ark v3 base URL.
 	ColabOneDefaultVolcengineBaseURL = "https://ark.cn-beijing.volces.com/api/v3"

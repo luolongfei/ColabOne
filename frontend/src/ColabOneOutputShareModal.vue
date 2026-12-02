@@ -997,7 +997,6 @@ onBeforeUnmount(() => {
                   v-model:open="addMoreOpen"
                   trigger="click"
                   placement="bottomRight"
-                  :overlay-style="{ zIndex: 1080 }"
                 >
                   <template #content>
                     <div class="co-os-add-popover">
@@ -1614,7 +1613,6 @@ onBeforeUnmount(() => {
                     :ok-text="t('outputShare.revokeBtn')"
                     :cancel-text="t('common.cancel')"
                     :ok-button-props="{ danger: true }"
-                    :overlay-style="{ zIndex: 1080 }"
                     :disabled="
                       isMutating ||
                       revokingId === share.id ||
@@ -1649,7 +1647,6 @@ onBeforeUnmount(() => {
                     :ok-text="t('outputShare.deleteBtn')"
                     :cancel-text="t('common.cancel')"
                     :ok-button-props="{ danger: true }"
-                    :overlay-style="{ zIndex: 1080 }"
                     :disabled="
                       isMutating ||
                       revokingId === share.id ||
@@ -1712,11 +1709,14 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding-top: 2px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .co-os-offline-alert {
   border-radius: 10px;
+  flex-shrink: 0;
 }
 
 .co-os-offline-desc {
@@ -1742,6 +1742,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
   padding: 8px 12px;
   border-radius: 10px;
   border: 1px solid var(--co-border-secondary);
@@ -1756,8 +1757,47 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
+:global(.co-output-share-modal-wrap .ant-modal-body) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.co-os-tabs {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .co-os-tabs :deep(.ant-tabs-nav) {
+  flex-shrink: 0;
   margin-bottom: 12px;
+}
+
+.co-os-tabs :deep(.ant-tabs-content-holder) {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.co-os-tabs :deep(.ant-tabs-content) {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.co-os-tabs :deep(.ant-tabs-tabpane-active) {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .co-os-manage-tab-label {
@@ -1786,6 +1826,24 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding-right: 4px;
+}
+
+@media (max-width: 680px), (pointer: coarse) and (max-height: 540px) {
+  .co-os-body,
+  .co-os-tabs,
+  .co-os-tabs :deep(.ant-tabs-content-holder),
+  .co-os-tabs :deep(.ant-tabs-tabpane-active),
+  .co-os-tab-panel,
+  .co-os-share-list {
+    overflow: visible;
+    padding-right: 0;
+  }
 }
 
 /* Created Share Banner */
@@ -2327,8 +2385,11 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-height: 430px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
   padding-right: 2px;
 }
 

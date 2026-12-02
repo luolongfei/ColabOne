@@ -9,6 +9,17 @@ export const colabOneLocale = zhCN;
 export const COLABONE_BUTTON_RADIUS = 10;
 export const COLABONE_PILL_RADIUS = 9999;
 export const COLABONE_CARD_RADIUS = 16;
+/**
+ * Unified transient popup z-index ladder.
+ * All ColabOne drawers & modals occupy 1000..1160 and toasts sit at 1200,
+ * so body-portaled transient popups (Popover, Select, Dropdown, DatePicker,
+ * Popconfirm, Tooltip) always stack strictly above every modal and below toasts.
+ */
+export const COLABONE_Z_INDEX_POPOVER = 1175;
+export const COLABONE_Z_INDEX_POPUP = 1180;
+export const COLABONE_Z_INDEX_POPCONFIRM = 1185;
+export const COLABONE_Z_INDEX_TOOLTIP = 1190;
+export const COLABONE_Z_INDEX_IMAGE_PREVIEW = 1195;
 export const COLABONE_UI_FONT_FAMILY =
   '"Sarasa UI SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei", sans-serif';
 
@@ -114,12 +125,34 @@ export function buildColabOneTheme(
       Select: {
         borderRadius: COLABONE_BUTTON_RADIUS,
         borderRadiusSM: 8,
+        zIndexPopup: COLABONE_Z_INDEX_POPUP,
+      },
+      Dropdown: {
+        zIndexPopup: COLABONE_Z_INDEX_POPUP,
       },
       DatePicker: {
         borderRadius: COLABONE_BUTTON_RADIUS,
         borderRadiusSM: 8,
         borderRadiusLG: 12,
-        zIndexPopup: 1080,
+        zIndexPopup: COLABONE_Z_INDEX_POPUP,
+      },
+      Mentions: {
+        zIndexPopup: COLABONE_Z_INDEX_POPUP,
+      },
+      Tabs: {
+        zIndexPopup: COLABONE_Z_INDEX_POPUP,
+      },
+      Popover: {
+        zIndexPopup: COLABONE_Z_INDEX_POPOVER,
+      },
+      Popconfirm: {
+        zIndexPopup: COLABONE_Z_INDEX_POPCONFIRM,
+      },
+      Tooltip: {
+        zIndexPopup: COLABONE_Z_INDEX_TOOLTIP,
+      },
+      Image: {
+        zIndexPopup: COLABONE_Z_INDEX_IMAGE_PREVIEW,
       },
       Layout: {
         colorBgHeader: isDark ? "#0b0c0e" : "#fafbfc",
@@ -135,6 +168,7 @@ export function buildColabOneTheme(
         colorItemBg: "transparent",
         colorSubItemBg: "transparent",
         colorActiveBarBorderSize: 0,
+        zIndexPopup: COLABONE_Z_INDEX_POPUP,
       },
     },
   };

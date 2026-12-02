@@ -130,8 +130,8 @@ func TestReferenceImagesAreNeverSilentlyDropped(t *testing.T) {
 }
 
 func TestOpenAIImageModelSpecificOptions(t *testing.T) {
-	if def := DefaultColabOneAIProviderProfile(ColabOneProviderOpenAI); def.TextModel != "gpt-6-luna" || def.ImageModel != "gpt-image-2.6-sunburst" {
-		t.Fatalf("expected default OpenAI models gpt-6-luna / gpt-image-2.6-sunburst, got %q / %q", def.TextModel, def.ImageModel)
+	if def := DefaultColabOneAIProviderProfile(ColabOneProviderOpenAI); def.TextModel != "gpt-6-luna" || def.ImageModel != "gpt-image-2" {
+		t.Fatalf("expected default OpenAI models gpt-6-luna / gpt-image-2, got %q / %q", def.TextModel, def.ImageModel)
 	}
 	if size := resolveOpenAIImageSizeForModel("gpt-image-2", 1728, 2304); size != "1728x2304" {
 		t.Fatalf("requested 3:4 aspect ratio lost: %s", size)

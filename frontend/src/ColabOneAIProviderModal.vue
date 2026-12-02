@@ -35,7 +35,7 @@ const COLABONE_CUSTOM_MODEL_OPTION = "__custom__";
 
 const COLABONE_DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
 const COLABONE_DEFAULT_OPENAI_TEXT_MODEL = "gpt-6-luna";
-const COLABONE_DEFAULT_OPENAI_IMAGE_MODEL = "gpt-image-2.6-sunburst";
+const COLABONE_DEFAULT_OPENAI_IMAGE_MODEL = "gpt-image-2";
 
 const COLABONE_DEFAULT_VOLC_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3";
 const COLABONE_DEFAULT_VOLC_IMAGE_MODEL = "doubao-seedream-5-5-261028";
@@ -48,11 +48,11 @@ const COLABONE_OPENAI_TEXT_MODEL_OPTIONS = [
 ] as const;
 
 const COLABONE_OPENAI_IMAGE_MODEL_OPTIONS = [
+  "gpt-image-2",
   "gpt-image-2.6-sunburst",
   "gpt-image-2.6-flare",
   "gpt-image-2.5-sunburst",
   "gpt-image-2.5-flare",
-  "gpt-image-2",
   "gpt-image-1.5",
 ] as const;
 
@@ -518,6 +518,7 @@ async function handleClear() {
   <AModal
     :open="open"
     :width="640"
+    :centered="true"
     :footer="null"
     :mask-closable="true"
     :z-index="1040"
@@ -533,7 +534,8 @@ async function handleClear() {
     </template>
 
     <div class="co-aip-body" data-testid="ai-provider-config-modal">
-      <div class="co-aip-privacy-strip">
+      <div class="co-aip-scroll">
+        <div class="co-aip-privacy-strip">
         <PhShieldCheck :size="15" weight="fill" class="co-aip-privacy-icon" />
         <span>{{
           isShareMode
@@ -879,6 +881,7 @@ async function handleClear() {
           class="co-aip-alert"
         />
       </div>
+      </div>
 
       <div class="co-aip-actions">
         <AButton
@@ -926,6 +929,12 @@ async function handleClear() {
 </template>
 
 <style scoped>
+:global(.co-ai-provider-modal-wrap .ant-modal-body) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .co-aip-head {
   display: inline-flex;
   align-items: center;
@@ -934,18 +943,29 @@ async function handleClear() {
 }
 
 .co-aip-head-icon {
-  color: var(--co-accent, #1677ff);
+  color: var(--co-accent);
 }
 
 .co-aip-body {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  max-height: 76vh;
-  max-height: min(76dvh, calc(100dvh - 140px));
+  gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.co-aip-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  min-width: 0;
+  overscroll-behavior: contain;
   padding-right: 4px;
 }
 
@@ -955,10 +975,10 @@ async function handleClear() {
   gap: 8px;
   padding: 8px 12px;
   border-radius: 8px;
-  background: var(--co-surface-subtle, rgba(0, 0, 0, 0.03));
+  background: var(--co-subtle);
   border: 1px solid var(--co-border);
   font-size: 12px;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
   min-width: 0;
 }
 
@@ -968,7 +988,7 @@ async function handleClear() {
 }
 
 .co-aip-privacy-icon {
-  color: #10b981;
+  color: var(--co-success);
   flex-shrink: 0;
 }
 
@@ -980,12 +1000,12 @@ async function handleClear() {
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--co-border);
-  background: var(--co-surface-subtle, rgba(0, 0, 0, 0.025));
+  background: var(--co-subtle);
 }
 
 .co-aip-share-policy-card.is-allowed {
-  border-color: color-mix(in srgb, #10b981 36%, var(--co-border));
-  background: color-mix(in srgb, #10b981 6%, transparent);
+  border-color: color-mix(in srgb, var(--co-success) 36%, var(--co-border));
+  background: color-mix(in srgb, var(--co-success) 6%, transparent);
 }
 
 .co-aip-share-policy-copy {
@@ -1011,7 +1031,7 @@ async function handleClear() {
 .co-aip-share-policy-desc {
   font-size: 11.5px;
   line-height: 1.45;
-  color: var(--co-text-secondary, var(--co-secondary-text));
+  color: var(--co-secondary-text);
 }
 
 .co-aip-host-shared-alert {
@@ -1049,12 +1069,12 @@ async function handleClear() {
 }
 
 .co-aip-tab:hover {
-  border-color: var(--co-accent, #1677ff);
+  border-color: var(--co-accent);
 }
 
 .co-aip-tab.is-active {
-  border-color: var(--co-accent, #1677ff);
-  background: var(--co-accent-soft, rgba(22, 119, 255, 0.08));
+  border-color: var(--co-accent);
+  background: var(--co-selected);
 }
 
 .co-aip-tab-main {
@@ -1097,7 +1117,7 @@ async function handleClear() {
   margin: 0;
   font-size: 12.5px;
   line-height: 1.55;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-aip-field {
@@ -1136,14 +1156,14 @@ async function handleClear() {
 .co-aip-saved-hint {
   font-weight: 400;
   font-family: var(--co-font-mono, monospace);
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
   font-size: 11.5px;
   margin-left: 6px;
 }
 
 .co-aip-field-hint {
   font-size: 11.5px;
-  color: var(--co-text-tertiary, var(--co-text-secondary));
+  color: var(--co-muted);
   overflow-wrap: anywhere;
 }
 
@@ -1161,8 +1181,9 @@ async function handleClear() {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
-  padding-top: 8px;
+  padding-top: 10px;
   border-top: 1px solid var(--co-border);
+  flex-shrink: 0;
   min-width: 0;
 }
 
@@ -1175,9 +1196,7 @@ async function handleClear() {
 }
 
 @media (max-width: 680px), (pointer: coarse) and (max-height: 540px) {
-  .co-aip-body {
-    max-height: none;
-    overflow: visible;
+  .co-aip-scroll {
     padding-right: 0;
   }
 }

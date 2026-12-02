@@ -5,6 +5,11 @@ import {
   COLABONE_CARD_RADIUS,
   COLABONE_PILL_RADIUS,
   COLABONE_UI_FONT_FAMILY,
+  COLABONE_Z_INDEX_IMAGE_PREVIEW,
+  COLABONE_Z_INDEX_POPCONFIRM,
+  COLABONE_Z_INDEX_POPOVER,
+  COLABONE_Z_INDEX_POPUP,
+  COLABONE_Z_INDEX_TOOLTIP,
   buildColabOneTheme,
   colabOneLocale,
 } from "./colabOneTheme";
@@ -100,5 +105,33 @@ describe("colabOneTheme", () => {
     expect(css).toMatch(
       /:root\[data-motion="reduce"\]\s+\.ant-wave\s*\{\s*display:\s*none;\s*\}/,
     );
+  });
+
+  it("stacks all Ant Design transient popups above every modal (<= 1160) and below toasts (1200)", () => {
+    for (const mode of ["light", "dark"] as const) {
+      const cfg = buildColabOneTheme(mode);
+      const popoverZ = cfg.components?.Popover?.zIndexPopup ?? 0;
+      const selectZ = cfg.components?.Select?.zIndexPopup ?? 0;
+      const dropdownZ = cfg.components?.Dropdown?.zIndexPopup ?? 0;
+      const datePickerZ = cfg.components?.DatePicker?.zIndexPopup ?? 0;
+      const popconfirmZ = cfg.components?.Popconfirm?.zIndexPopup ?? 0;
+      const tooltipZ = cfg.components?.Tooltip?.zIndexPopup ?? 0;
+      const imageZ = cfg.components?.Image?.zIndexPopup ?? 0;
+
+      expect(popoverZ).toBe(COLABONE_Z_INDEX_POPOVER);
+      expect(selectZ).toBe(COLABONE_Z_INDEX_POPUP);
+      expect(dropdownZ).toBe(COLABONE_Z_INDEX_POPUP);
+      expect(datePickerZ).toBe(COLABONE_Z_INDEX_POPUP);
+      expect(popconfirmZ).toBe(COLABONE_Z_INDEX_POPCONFIRM);
+      expect(tooltipZ).toBe(COLABONE_Z_INDEX_TOOLTIP);
+      expect(imageZ).toBe(COLABONE_Z_INDEX_IMAGE_PREVIEW);
+
+      // Strictly above highest modal (1160) and below Toast host (1200)
+      expect(popoverZ).toBeGreaterThan(1160);
+      expect(selectZ).toBeGreaterThan(1160);
+      expect(popconfirmZ).toBeGreaterThan(popoverZ);
+      expect(tooltipZ).toBeGreaterThan(popconfirmZ);
+      expect(imageZ).toBeLessThan(1200);
+    }
   });
 });

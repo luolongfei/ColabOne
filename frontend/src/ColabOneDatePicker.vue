@@ -220,7 +220,7 @@ function handleChange(val: Dayjs | string | null, dateString: string) {
 <style>
 .co-date-picker-dropdown .ant-picker-panel-container {
   border: 1px solid var(--co-border-secondary);
-  box-shadow: var(--co-shadow-lg, 0 12px 32px rgba(0, 0, 0, 0.28));
+  box-shadow: var(--co-toast-shadow);
 }
 
 .co-date-picker-dropdown .ant-picker-cell-inner,

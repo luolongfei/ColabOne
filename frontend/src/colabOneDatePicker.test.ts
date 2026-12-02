@@ -6,7 +6,7 @@ import {
   isValidColabOneDateString,
   normalizeColabOneIsoDate,
 } from "./colabOneDatePicker";
-import { buildColabOneTheme } from "./colabOneTheme";
+import { buildColabOneTheme, COLABONE_Z_INDEX_POPUP } from "./colabOneTheme";
 import {
   COLABONE_DAYJS_LOCALES,
   setColabOneLocale,
@@ -38,7 +38,9 @@ describe("colabOneDatePicker helpers", () => {
   it("configures DatePicker theme tokens above modals in both light and dark modes", () => {
     for (const mode of ["light", "dark"] as const) {
       const cfg = buildColabOneTheme(mode, "zh-CN");
-      expect(cfg.components?.DatePicker?.zIndexPopup).toBe(1080);
+      expect(cfg.components?.DatePicker?.zIndexPopup).toBe(
+        COLABONE_Z_INDEX_POPUP,
+      );
       expect(cfg.components?.DatePicker?.borderRadius).toBe(10);
     }
   });

@@ -60,6 +60,7 @@ const props = defineProps<{
   mode?: "manage" | "picker";
   initialCategory?: ColabOneAudioAssetCategory | "all";
   shareMode?: boolean;
+  zIndex?: number;
 }>();
 
 const emit = defineEmits<{
@@ -478,10 +479,13 @@ function genderLabel(g?: string): string {
   <AModal
     :open="open"
     :title="modalTitle"
-    :width="920"
+    :width="'min(94vw, 920px)'"
+    :centered="true"
     :footer="null"
+    :z-index="zIndex ?? 1075"
     destroy-on-close
     class="co-audio-lib-modal"
+    wrap-class-name="co-audio-lib-modal-wrap"
     @update:open="(v: boolean) => emit('update:open', v)"
   >
     <div class="co-audio-lib-shell">
@@ -528,6 +532,7 @@ function genderLabel(g?: string): string {
             v-model:value="genderFilter"
             size="small"
             class="co-audio-lib-gender-sel"
+            :dropdown-match-select-width="false"
           >
             <ASelectOption value="all">{{
               t("audioLib.genderAll")
@@ -551,6 +556,7 @@ function genderLabel(g?: string): string {
             v-model:value="uploadCategory"
             size="small"
             class="co-audio-lib-upload-cat"
+            :dropdown-match-select-width="false"
           >
             <ASelectOption
               v-for="cat in COLABONE_AUDIO_LIBRARY_CATEGORIES"
@@ -715,7 +721,11 @@ function genderLabel(g?: string): string {
                   size="small"
                   :placeholder="t('audioLib.namePlaceholder')"
                 />
-                <ASelect v-model:value="editCategory" size="small">
+                <ASelect
+                  v-model:value="editCategory"
+                  size="small"
+                  :dropdown-match-select-width="false"
+                >
                   <ASelectOption
                     v-for="cat in COLABONE_AUDIO_LIBRARY_CATEGORIES"
                     :key="cat.key"
@@ -724,7 +734,11 @@ function genderLabel(g?: string): string {
                     {{ t(cat.labelKey) }}
                   </ASelectOption>
                 </ASelect>
-                <ASelect v-model:value="editGender" size="small">
+                <ASelect
+                  v-model:value="editGender"
+                  size="small"
+                  :dropdown-match-select-width="false"
+                >
                   <ASelectOption value="unknown">{{
                     t("audioLib.genderUnknown")
                   }}</ASelectOption>
@@ -738,7 +752,11 @@ function genderLabel(g?: string): string {
                     t("audioLib.genderMixed")
                   }}</ASelectOption>
                 </ASelect>
-                <ASelect v-model:value="editLanguage" size="small">
+                <ASelect
+                  v-model:value="editLanguage"
+                  size="small"
+                  :dropdown-match-select-width="false"
+                >
                   <ASelectOption value="zh">ZH</ASelectOption>
                   <ASelectOption value="ja">JA</ASelectOption>
                   <ASelectOption value="en">EN</ASelectOption>
@@ -801,16 +819,46 @@ function genderLabel(g?: string): string {
 </template>
 
 <style scoped>
+:global(.co-audio-lib-modal-wrap .ant-modal) {
+  max-width: calc(100vw - 32px);
+  padding-bottom: 0;
+}
+
+:global(.co-audio-lib-modal-wrap .ant-modal-content) {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow: hidden;
+}
+
+:global(.co-audio-lib-modal-wrap .ant-modal-header) {
+  flex-shrink: 0;
+}
+
+:global(.co-audio-lib-modal-wrap .ant-modal-body) {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .co-audio-lib-shell {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .co-audio-lib-toolbar {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  flex-shrink: 0;
 }
 
 .co-audio-lib-tabs {
@@ -825,18 +873,27 @@ function genderLabel(g?: string): string {
   gap: 6px;
   padding: 5px 11px;
   border-radius: 999px;
-  border: 1px solid var(--co-border-subtle, rgba(148, 163, 184, 0.25));
-  background: var(--co-surface-2, rgba(148, 163, 184, 0.08));
-  color: var(--co-text-secondary, inherit);
+  border: 1px solid var(--co-border);
+  background: var(--co-subtle);
+  color: var(--co-secondary-text);
   font-size: 12px;
   cursor: pointer;
-  transition: all 0.16s ease;
+  transition:
+    border-color 0.16s ease,
+    background-color 0.16s ease,
+    color 0.16s ease;
+}
+
+.co-audio-lib-tab:hover {
+  border-color: var(--co-input-border);
+  background: var(--co-soft-hover);
+  color: var(--co-text);
 }
 
 .co-audio-lib-tab.is-active {
-  border-color: var(--co-accent, #0ea5e9);
-  background: rgba(14, 165, 233, 0.14);
-  color: var(--co-text-primary, inherit);
+  border-color: var(--co-accent);
+  background: var(--co-selected);
+  color: var(--co-accent-strong);
   font-weight: 600;
 }
 
@@ -865,16 +922,23 @@ function genderLabel(g?: string): string {
   width: 124px;
 }
 
+.co-audio-lib-tip {
+  flex-shrink: 0;
+}
+
 .co-audio-lib-body {
-  max-height: 54vh;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
   padding-right: 4px;
 }
 
 .co-audio-lib-empty {
   padding: 36px 0;
   text-align: center;
-  opacity: 0.8;
+  color: var(--co-muted);
 }
 
 .co-audio-lib-grid {
@@ -886,8 +950,8 @@ function genderLabel(g?: string): string {
 .co-audio-lib-card {
   padding: 12px;
   border-radius: 12px;
-  border: 1px solid var(--co-border-subtle, rgba(148, 163, 184, 0.22));
-  background: var(--co-surface-1, rgba(15, 23, 42, 0.03));
+  border: 1px solid var(--co-border);
+  background: var(--co-subtle);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -895,7 +959,7 @@ function genderLabel(g?: string): string {
 }
 
 .co-audio-lib-card.is-playing {
-  border-color: var(--co-accent, #0ea5e9);
+  border-color: var(--co-accent);
 }
 
 .co-audio-lib-card-head {
@@ -914,6 +978,7 @@ function genderLabel(g?: string): string {
 
 .co-audio-lib-card-name {
   font-size: 14px;
+  color: var(--co-text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -936,14 +1001,15 @@ function genderLabel(g?: string): string {
   font-size: 12px;
   padding: 6px 10px;
   border-radius: 8px;
-  background: var(--co-surface-2, rgba(148, 163, 184, 0.1));
+  background: var(--co-track);
+  color: var(--co-secondary-text);
   line-height: 1.5;
 }
 
 .co-audio-lib-reftext-label {
   font-weight: 600;
   margin-right: 6px;
-  opacity: 0.78;
+  color: var(--co-text);
 }
 
 .co-audio-lib-editor {
@@ -951,7 +1017,7 @@ function genderLabel(g?: string): string {
   flex-direction: column;
   gap: 8px;
   padding-top: 8px;
-  border-top: 1px dashed var(--co-border-subtle, rgba(148, 163, 184, 0.25));
+  border-top: 1px dashed var(--co-border);
 }
 
 .co-audio-lib-editor-row {
@@ -972,9 +1038,10 @@ function genderLabel(g?: string): string {
   flex-wrap: wrap;
   gap: 8px;
   font-size: 12px;
-  opacity: 0.78;
-  padding-top: 6px;
-  border-top: 1px solid var(--co-border-subtle, rgba(148, 163, 184, 0.2));
+  color: var(--co-muted);
+  padding-top: 8px;
+  border-top: 1px solid var(--co-border);
+  flex-shrink: 0;
 }
 
 .co-audio-lib-quota,

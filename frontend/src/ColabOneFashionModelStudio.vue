@@ -226,7 +226,7 @@ const genElapsedText = computed(() => {
 const genProgressSpecBadge = computed(() => {
   const eng = props.activeGenTask?.model_id || selectedEngine.value;
   if (eng === "api_openai") {
-    const model = props.providers?.openai?.image_model || "gpt-image-2.6-sunburst";
+    const model = props.providers?.openai?.image_model || "gpt-image-2";
     return `OpenAI · ${model}`;
   }
   if (eng === "api_volcengine") {
@@ -914,7 +914,10 @@ async function loadLibrary() {
       drive_folder?: string;
     }>("fashion.models.list");
     if (disposed || request !== libraryRequest) return;
-    libraryModels.value = res?.models || [];
+    libraryModels.value = (res?.models || []).map((m) => ({
+      ...m,
+      views: Array.isArray(m?.views) ? m.views : [],
+    }));
     libraryCanDriveSync.value = Boolean(res?.can_drive_sync);
     if (res?.drive_folder) {
       libraryDriveFolder.value = res.drive_folder;
@@ -1233,6 +1236,7 @@ watch(
   <AModal
     :open="open"
     :width="980"
+    :centered="true"
     :footer="null"
     :mask-closable="true"
     :z-index="1030"
@@ -1502,6 +1506,7 @@ watch(
                   v-model:value="aspectPreset"
                   size="small"
                   style="width: 96px"
+                  :dropdown-match-select-width="false"
                 >
                   <ASelectOption value="3:4">{{
                     t("comfy.fashionModelAspectPortrait")
@@ -1518,6 +1523,7 @@ watch(
                   v-model:value="heroCount"
                   size="small"
                   style="width: 96px"
+                  :dropdown-match-select-width="false"
                 >
                   <ASelectOption :value="2">{{
                     t("comfy.fashionModelCandidateCount", { count: "2" })
@@ -1530,6 +1536,7 @@ watch(
                   }}</ASelectOption>
                 </ASelect>
                 <AButton
+                  size="small"
                   type="primary"
                   :loading="heroGenerating"
                   :disabled="creationBusy || aiExpandLoading"
@@ -1989,14 +1996,21 @@ watch(
   color: var(--co-accent, #1677ff);
 }
 
+:global(.co-model-studio-modal-wrap .ant-modal-body) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .co-ms-root {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  max-height: 76vh;
-  max-height: min(76dvh, calc(100dvh - 140px));
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   min-width: 0;
   padding-right: 4px;
 }
@@ -2019,7 +2033,7 @@ watch(
   border-radius: 999px;
   border: 1px solid var(--co-border);
   background: var(--co-surface);
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
@@ -2027,7 +2041,7 @@ watch(
 
 .co-ms-nav-tab.is-active {
   border-color: var(--co-accent, #1677ff);
-  background: var(--co-accent-soft, rgba(22, 119, 255, 0.1));
+  background: var(--co-selected);
   color: var(--co-accent, #1677ff);
 }
 
@@ -2040,7 +2054,7 @@ watch(
   padding: 0 5px;
   border-radius: 999px;
   font-size: 11px;
-  background: var(--co-surface-subtle, rgba(0, 0, 0, 0.08));
+  background: var(--co-track);
 }
 
 .co-ms-alert-wrap,
@@ -2062,7 +2076,7 @@ watch(
   padding: 12px 14px;
   border-radius: 12px;
   border: 1px solid var(--co-border);
-  background: var(--co-surface-subtle, rgba(0, 0, 0, 0.02));
+  background: var(--co-subtle);
 }
 
 .co-ms-section-head {
@@ -2081,7 +2095,7 @@ watch(
 
 .co-ms-section-sub {
   font-size: 12px;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-ms-engine-grid {
@@ -2175,7 +2189,7 @@ watch(
   margin: 0;
   font-size: 11.5px;
   line-height: 1.45;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-ms-engine-foot {
@@ -2195,7 +2209,7 @@ watch(
 }
 
 .co-ms-engine-status.is-pending {
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-ms-prompt-tools {
@@ -2217,7 +2231,7 @@ watch(
   border-radius: 999px;
   border: 1px solid var(--co-border);
   background: var(--co-surface);
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
   font-size: 12px;
   cursor: pointer;
 }
@@ -2268,8 +2282,8 @@ watch(
 }
 
 .co-ms-prompt-block.is-expanded {
-  border-color: var(--co-accent-border, rgba(59, 130, 246, 0.36));
-  background: var(--co-accent-soft, rgba(22, 119, 255, 0.06));
+  border-color: color-mix(in srgb, var(--co-accent) 36%, var(--co-border));
+  background: var(--co-selected);
 }
 
 .co-ms-prompt-block-head {
@@ -2300,7 +2314,7 @@ watch(
 
 .co-ms-prompt-block-sub {
   font-size: 11.5px;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-ms-en-textarea {
@@ -2314,8 +2328,8 @@ watch(
   gap: 8px;
   padding: 12px 14px;
   border-radius: 10px;
-  border: 1px solid var(--co-accent-border, rgba(59, 130, 246, 0.36));
-  background: var(--co-accent-soft, rgba(22, 119, 255, 0.07));
+  border: 1px solid color-mix(in srgb, var(--co-accent) 36%, var(--co-border));
+  background: var(--co-selected);
 }
 
 .co-ms-progress-head {
@@ -2358,7 +2372,7 @@ watch(
   gap: 4px;
   font-size: 12px;
   font-family: var(--co-font-mono, monospace);
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-ms-progress-pct {
@@ -2375,7 +2389,7 @@ watch(
   flex-wrap: wrap;
   font-size: 11.5px;
   font-family: var(--co-font-mono, monospace);
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-ms-progress-dl-file {
@@ -2395,7 +2409,7 @@ watch(
   border: 1px solid var(--co-border);
   font-size: 11.5px;
   font-family: var(--co-font-mono, monospace);
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-ms-progress-log-line {
@@ -2611,7 +2625,7 @@ watch(
 
 .co-ms-anchor-tag {
   font-size: 11px;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-ms-apply-bar {
@@ -2652,7 +2666,7 @@ watch(
 .co-ms-lib-drive-path {
   font-size: 12px;
   font-family: var(--co-font-mono, monospace);
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
   overflow-wrap: anywhere;
 }
 
@@ -2672,7 +2686,7 @@ watch(
   gap: 10px;
   padding: 40px 20px;
   text-align: center;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-ms-empty-icon {
@@ -2705,7 +2719,7 @@ watch(
 .co-ms-lib-thumb-wrap {
   position: relative;
   aspect-ratio: 3 / 4;
-  background: var(--co-surface-subtle, rgba(0, 0, 0, 0.04));
+  background: var(--co-subtle);
 }
 
 .co-ms-lib-thumb {
@@ -2721,7 +2735,7 @@ watch(
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-ms-lib-drive-tag {

@@ -19074,6 +19074,7 @@ defineExpose({
     <AModal
       v-model:open="pediatricPose3dGuardModalOpen"
       :title="t('comfy.pose3dPreRunGuardTitle')"
+      :centered="true"
       :mask-closable="!pose3dBatchConverting"
       :closable="!pose3dBatchConverting"
       :keyboard="!pose3dBatchConverting"
@@ -20962,7 +20963,7 @@ defineExpose({
   margin: 0;
   font-size: 13.5px;
   line-height: 1.65;
-  color: var(--co-ink-soft);
+  color: var(--co-secondary-text);
 }
 
 .co-comfy-import-modal-footer {
@@ -22910,7 +22911,7 @@ defineExpose({
   padding: 8px 9px;
   border-radius: 8px;
   border: 1px solid var(--co-border);
-  background: var(--co-surface-subtle, rgba(148, 163, 184, 0.06));
+  background: var(--co-subtle);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -23086,8 +23087,8 @@ defineExpose({
   gap: 8px;
   padding: 12px 14px;
   border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--co-primary) 28%, var(--co-border));
-  background: color-mix(in srgb, var(--co-primary) 6%, var(--co-surface));
+  border: 1px solid color-mix(in srgb, var(--co-accent) 28%, var(--co-border));
+  background: color-mix(in srgb, var(--co-accent) 6%, var(--co-surface));
 }
 
 .co-anime-launch-strip-head {
@@ -23117,6 +23118,6 @@ defineExpose({
   margin: 0;
   font-size: 12px;
   line-height: 1.55;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 </style>

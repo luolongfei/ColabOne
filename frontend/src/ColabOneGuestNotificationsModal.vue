@@ -1892,10 +1892,7 @@ function onEmailSecurityChange(val: unknown) {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  max-height: min(74dvh, calc(100dvh - 150px));
-  overflow-y: auto;
-  overflow-x: hidden;
-  padding-right: 2px;
+  min-width: 0;
 }
 
 .co-gn-lead {

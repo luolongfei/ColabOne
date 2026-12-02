@@ -2074,3 +2074,142 @@ def test_frontend_scoped_css_dark_root_and_scroll_card_invariants():
     assert "scrollbar-width: none;" in pose_studio
     assert "box-shadow: inset 0 -1px 0 var(--co-border);" in pose_studio
 
+
+def test_all_frontend_modals_are_centered_and_openai_image_default_in_sync():
+    src_dir = ROOT / "frontend" / "src"
+    modal_tag_re = re.compile(r"<AModal\b[^>]*>", re.DOTALL)
+    uncentered = []
+    total_modals = 0
+    for vue_path in sorted(src_dir.rglob("*.vue")):
+        text = vue_path.read_text(encoding="utf-8")
+        for m in modal_tag_re.finditer(text):
+            total_modals += 1
+            if "centered" not in m.group(0):
+                line_no = text[: m.start()].count("\n") + 1
+                uncentered.append(f"{vue_path.relative_to(ROOT)}:{line_no}")
+    assert total_modals > 0
+    assert uncentered == [], (
+        "Every <AModal> must pass `centered` / `:centered=\"true\"` so dialogs stay "
+        f"vertically and horizontally centered instead of using AntD's top: 100px: {uncentered}"
+    )
+
+    go_types = (ROOT / "console" / "internal" / "aiprovider" / "types.go").read_text(
+        encoding="utf-8"
+    )
+    vue_modal = (src_dir / "ColabOneAIProviderModal.vue").read_text(encoding="utf-8")
+    assert 'ColabOneDefaultOpenAIImageModel = "gpt-image-2"' in go_types
+    assert 'COLABONE_DEFAULT_OPENAI_IMAGE_MODEL = "gpt-image-2"' in vue_modal
+
+
+def test_frontend_popup_z_index_above_modals_and_no_label_wrapped_selects():
+    src_dir = ROOT / "frontend" / "src"
+
+    # 1. No <label> may wrap complex AntD dropdown/picker/button controls (Chromium forwards
+    # a synthetic second click to inner search <input>, immediately closing <ASelect> popups).
+    label_block_re = re.compile(r"<label\b[^>]*>(.*?)</label>", re.DOTALL)
+    forbidden_child_re = re.compile(
+        r"<(ASelect|ADatePicker|ColabOneDatePicker|ACascader|ATreeSelect|AButton)\b"
+    )
+    bad_labels = []
+    for vue_path in sorted(src_dir.rglob("*.vue")):
+        text = vue_path.read_text(encoding="utf-8")
+        for m in label_block_re.finditer(text):
+            if forbidden_child_re.search(m.group(1)):
+                line_no = text[: m.start()].count("\n") + 1
+                bad_labels.append(f"{vue_path.relative_to(ROOT)}:{line_no}")
+    assert bad_labels == [], (
+        "Do not wrap AntD Select/DatePicker/Button inside <label>; use a container <div> "
+        f"so native label click-forwarding does not double-toggle popups: {bad_labels}"
+    )
+
+    # 2. Every transient AntD popup layer in colabOneTheme.ts must sit strictly above the
+    # highest modal :z-index across frontend/src and strictly below ColabOneToastHost (1200).
+    modal_z_re = re.compile(r"<AModal\b[^>]*?:z-index=\"(\d+)\"", re.DOTALL)
+    max_modal_z = 1000
+    for vue_path in sorted(src_dir.rglob("*.vue")):
+        text = vue_path.read_text(encoding="utf-8")
+        for m in modal_z_re.finditer(text):
+            max_modal_z = max(max_modal_z, int(m.group(1)))
+
+    theme_ts = (src_dir / "colabOneTheme.ts").read_text(encoding="utf-8")
+
+    def read_const(name: str) -> int:
+        m = re.search(rf"export const {name}\s*=\s*(\d+);", theme_ts)
+        assert m, f"Missing {name} in colabOneTheme.ts"
+        return int(m.group(1))
+
+    z_popover = read_const("COLABONE_Z_INDEX_POPOVER")
+    z_popup = read_const("COLABONE_Z_INDEX_POPUP")
+    z_popconfirm = read_const("COLABONE_Z_INDEX_POPCONFIRM")
+    z_tooltip = read_const("COLABONE_Z_INDEX_TOOLTIP")
+
+    assert max_modal_z < z_popover < z_popup < z_popconfirm < z_tooltip < 1200, (
+        f"Popup z-index ladder inverted: max_modal_z={max_modal_z}, "
+        f"popover={z_popover}, popup={z_popup}, popconfirm={z_popconfirm}, tooltip={z_tooltip}"
+    )
+
+    # 3. No raw native <select> elements in Vue templates (use Ant Design <ASelect> for dark/light
+    # theme consistency and unified popup z-index stacking).
+    raw_select_re = re.compile(r"<select\b", re.IGNORECASE)
+    raw_selects = []
+    # 4. Every <ASelect show-search> must declare :filter-option or option-filter-prop so
+    # localized display text (not just internal option values) is searchable.
+    select_tag_re = re.compile(r"<ASelect\b[^>]*>", re.DOTALL)
+    unfiltered_search_selects = []
+    for vue_path in sorted(src_dir.rglob("*.vue")):
+        text = vue_path.read_text(encoding="utf-8")
+        tpl_m = re.search(r"<template>(.*)</template>", text, re.DOTALL)
+        if not tpl_m:
+            continue
+        tpl_body = tpl_m.group(1)
+        tpl_offset = tpl_m.start(1)
+        for m in raw_select_re.finditer(tpl_body):
+            line_no = text[: tpl_offset + m.start()].count("\n") + 1
+            raw_selects.append(f"{vue_path.relative_to(ROOT)}:{line_no}")
+        for m in select_tag_re.finditer(tpl_body):
+            tag = m.group(0)
+            if "show-search" in tag or "showSearch" in tag:
+                if not any(
+                    k in tag
+                    for k in (
+                        "filter-option",
+                        "filterOption",
+                        "option-filter-prop",
+                        "optionFilterProp",
+                    )
+                ):
+                    line_no = text[: tpl_offset + m.start()].count("\n") + 1
+                    unfiltered_search_selects.append(
+                        f"{vue_path.relative_to(ROOT)}:{line_no}"
+                    )
+    assert raw_selects == [], (
+        f"Replace raw native <select> with Ant Design <ASelect>: {raw_selects}"
+    )
+    assert unfiltered_search_selects == [], (
+        "Every <ASelect show-search> must configure :filter-option or option-filter-prop "
+        f"so Chinese/localized labels are searchable: {unfiltered_search_selects}"
+    )
+
+    # 5. --co-font-mono must list bundled "Sarasa UI SC" BEFORE generic ui-monospace/monospace
+    # so CJK glyphs inside monospace elements never short-circuit to tofu boxes, and brand-icon
+    # Select options must suppress the trailing ::after strut that causes vertical drift on mobile.
+    style_css = (src_dir / "style.css").read_text(encoding="utf-8")
+    mono_m = re.search(r"--co-font-mono\s*:\s*([^;]+);", style_css)
+    assert mono_m, "Missing --co-font-mono declaration in style.css"
+    mono_val = mono_m.group(1)
+    assert '"Sarasa UI SC"' in mono_val
+    sarasa_idx = mono_val.index('"Sarasa UI SC"')
+    for generic in ("ui-monospace", "monospace"):
+        if generic in mono_val:
+            assert sarasa_idx < mono_val.index(generic), (
+                f'--co-font-mono places generic "{generic}" before "Sarasa UI SC", '
+                "breaking CJK fallback in Chromium"
+            )
+    assert (
+        ".ant-select-single .ant-select-selector .ant-select-selection-item:has(> .co-brand-inline-opt)::after"
+        in style_css
+    )
+
+
+
+

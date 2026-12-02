@@ -1441,8 +1441,8 @@ defineExpose({
   gap: 10px;
   padding: 10px 14px;
   border-radius: 12px;
-  border: 1px solid var(--co-border-subtle, rgba(148, 163, 184, 0.25));
-  background: var(--co-surface-2, rgba(14, 165, 233, 0.06));
+  border: 1px solid var(--co-border);
+  background: var(--co-subtle);
 }
 
 .co-ae-banner-title,
@@ -1474,8 +1474,8 @@ defineExpose({
 .co-ae-card {
   padding: 12px 14px;
   border-radius: 12px;
-  border: 1px solid var(--co-border-subtle, rgba(148, 163, 184, 0.22));
-  background: var(--co-surface-1, rgba(15, 23, 42, 0.03));
+  border: 1px solid var(--co-border);
+  background: var(--co-subtle);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1526,8 +1526,8 @@ defineExpose({
   gap: 12px;
   padding: 14px 16px;
   border-radius: 10px;
-  border: 1.5px dashed var(--co-border-strong, rgba(148, 163, 184, 0.42));
-  background: var(--co-surface-2, rgba(148, 163, 184, 0.06));
+  border: 1.5px dashed var(--co-input-border);
+  background: var(--co-surface);
   cursor: pointer;
   transition: border-color 0.16s ease;
 }
@@ -1601,16 +1601,16 @@ defineExpose({
   text-align: left;
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid var(--co-border-subtle, rgba(148, 163, 184, 0.25));
-  background: var(--co-surface-2, rgba(148, 163, 184, 0.06));
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
   color: inherit;
   cursor: pointer;
   transition: all 0.16s ease;
 }
 
 .co-ae-scene-btn.is-active {
-  border-color: var(--co-accent, #0ea5e9);
-  background: rgba(14, 165, 233, 0.14);
+  border-color: var(--co-accent);
+  background: var(--co-selected);
 }
 
 .co-ae-scene-btn small {
@@ -1644,15 +1644,15 @@ defineExpose({
   gap: 6px;
   padding: 8px;
   border-radius: 10px;
-  border: 1.5px solid var(--co-border-subtle, rgba(148, 163, 184, 0.26));
-  background: var(--co-surface-2, rgba(148, 163, 184, 0.05));
+  border: 1.5px solid var(--co-border);
+  background: var(--co-surface);
   color: inherit;
   cursor: pointer;
 }
 
 .co-ae-face-card.is-selected {
-  border-color: var(--co-accent, #0ea5e9);
-  background: rgba(14, 165, 233, 0.14);
+  border-color: var(--co-accent);
+  background: var(--co-selected);
 }
 
 .co-ae-face-img {
@@ -1678,14 +1678,14 @@ defineExpose({
   padding: 3px;
   border-radius: 8px;
   border: 1.5px solid transparent;
-  background: var(--co-surface-2, rgba(148, 163, 184, 0.08));
+  background: var(--co-track);
   color: inherit;
   cursor: pointer;
   font-size: 11px;
 }
 
 .co-ae-kf-thumb.is-active {
-  border-color: var(--co-accent, #0ea5e9);
+  border-color: var(--co-accent);
 }
 
 .co-ae-kf-thumb img {
@@ -1714,7 +1714,7 @@ defineExpose({
   margin: 0 auto;
   border-radius: 10px;
   overflow: hidden;
-  border: 1px solid var(--co-border-subtle, rgba(148, 163, 184, 0.3));
+  border: 1px solid var(--co-border);
   cursor: crosshair;
   user-select: none;
 }
@@ -1792,8 +1792,8 @@ defineExpose({
 .co-ae-stem-card {
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid var(--co-border-subtle, rgba(148, 163, 184, 0.22));
-  background: var(--co-surface-2, rgba(148, 163, 184, 0.05));
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
   display: flex;
   flex-direction: column;
   gap: 8px;

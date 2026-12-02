@@ -7397,7 +7397,6 @@ onUnmounted(() => {
                           />
                           <span class="co-cu-limit-unit">CU</span>
                           <AButton
-                            size="small"
                             :type="cuLimitNeedsApply ? 'primary' : 'default'"
                             :loading="savingIdle"
                             :disabled="savingIdle || !cuLimitCanApply"
@@ -8864,7 +8863,6 @@ onUnmounted(() => {
                               />
                               <span class="co-cu-limit-unit">CU</span>
                               <AButton
-                                size="small"
                                 :type="cuLimitNeedsApply ? 'primary' : 'default'"
                                 :loading="savingIdle"
                                 :disabled="savingIdle || !cuLimitCanApply"
@@ -12115,8 +12113,7 @@ onUnmounted(() => {
 }
 
 .co-cu-limit-apply-btn {
-  height: 30px;
-  padding-inline: 10px;
+  padding-inline: 12px;
 }
 
 .co-cu-limit-warn {

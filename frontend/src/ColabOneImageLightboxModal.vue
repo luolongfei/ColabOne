@@ -432,7 +432,7 @@ onBeforeUnmount(() => {
           <div class="co-lightbox-zoom-group">
             <ColabOneTooltip
               :title="t('outputGallery.zoomOut')"
-              :overlay-style="{ zIndex: zIndex + 20 }"
+              :overlay-style="{ zIndex: Math.max(zIndex + 20, 1190) }"
             >
               <AButton
                 size="small"
@@ -448,7 +448,7 @@ onBeforeUnmount(() => {
 
             <ColabOneTooltip
               :title="t('outputGallery.zoomReset')"
-              :overlay-style="{ zIndex: zIndex + 20 }"
+              :overlay-style="{ zIndex: Math.max(zIndex + 20, 1190) }"
             >
               <button
                 type="button"
@@ -462,7 +462,7 @@ onBeforeUnmount(() => {
 
             <ColabOneTooltip
               :title="t('outputGallery.zoomIn')"
-              :overlay-style="{ zIndex: zIndex + 20 }"
+              :overlay-style="{ zIndex: Math.max(zIndex + 20, 1190) }"
             >
               <AButton
                 size="small"
@@ -479,7 +479,7 @@ onBeforeUnmount(() => {
 
           <ColabOneTooltip
             :title="t('common.close')"
-            :overlay-style="{ zIndex: zIndex + 20 }"
+            :overlay-style="{ zIndex: Math.max(zIndex + 20, 1190) }"
           >
             <AButton
               size="small"

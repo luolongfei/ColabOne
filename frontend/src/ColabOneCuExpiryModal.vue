@@ -524,7 +524,7 @@ function closeModal() {
         </div>
 
         <div class="co-ce-form-grid">
-          <label class="co-ce-field">
+          <div class="co-ce-field">
             <span class="co-ce-field-label">{{ t("cuExpiry.planPresetLabel") }}</span>
             <ASelect
               :value="planPreset"
@@ -548,7 +548,7 @@ function closeModal() {
                 </span>
               </ASelectOption>
             </ASelect>
-          </label>
+          </div>
 
           <label v-if="!isNonePreset" class="co-ce-field">
             <span class="co-ce-field-label">{{
@@ -903,12 +903,7 @@ function closeModal() {
   flex-direction: column;
   gap: 16px;
   padding-top: 6px;
-  max-height: 76vh;
-  max-height: min(76dvh, calc(100dvh - 140px));
-  overflow-y: auto;
-  overflow-x: hidden;
   min-width: 0;
-  padding-right: 2px;
 }
 
 .co-ce-mono {
