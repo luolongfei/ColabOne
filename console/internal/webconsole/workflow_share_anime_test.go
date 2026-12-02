@@ -179,3 +179,59 @@ func TestWorkflowShareAnimeGenerationTrackedAndMetered(t *testing.T) {
 		t.Fatal("anime generation response blocked")
 	}
 }
+
+func TestWorkflowShareAnimeExternalAPIWithoutGPU(t *testing.T) {
+	const shareID = "animeapi0123"
+	var sawBridgeCall bool
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir: t.TempDir(),
+		Vault:     newMemoryVault(),
+		CallBridge: func(_ context.Context, method string, payload map[string]any) (string, error) {
+			if method == "snapshot" {
+				t.Fatalf("external API anime action must not probe GPU runtime snapshot")
+			}
+			sawBridgeCall = true
+			if payload["_share_runtime_id"] != nil {
+				t.Fatalf("external API anime action must not pin a Colab runtime")
+			}
+			return `{"ok":true,"views":[]}`, nil
+		},
+	})
+	defer wc.Close()
+
+	// AllowExternalAPI=false -> 403 even for api_volcengine.
+	wc.workflowShares[shareID] = colabOneWorkflowShareRecord{
+		ID:               shareID,
+		WorkflowIDs:      []string{"anime-drama-2d"},
+		AllowGPUUse:      false,
+		AllowExternalAPI: false,
+	}
+	if rec := colabOneAnimeShareCommand(wc, shareID, "anime.cast.generate_views", map[string]any{
+		"engine": "api_volcengine",
+		"prompt": "silver hair anime girl",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when AllowExternalAPI=false, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// AllowExternalAPI=true & AllowGPUUse=false -> 200 zero-GPU API allowed!
+	wc.mu.Lock()
+	r := wc.workflowShares[shareID]
+	r.AllowExternalAPI = true
+	wc.workflowShares[shareID] = r
+	wc.mu.Unlock()
+	if rec := colabOneAnimeShareCommand(wc, shareID, "anime.cast.generate_views", map[string]any{
+		"engine": "api_volcengine",
+		"prompt": "silver hair anime girl",
+	}); rec.Code != http.StatusOK || !sawBridgeCall {
+		t.Fatalf("expected 200 for guest anime external API without GPU, got %d body=%s saw=%v", rec.Code, rec.Body.String(), sawBridgeCall)
+	}
+
+	// Non-canonical alias ("seedream") must NOT be routed as external API when AllowGPUUse=false.
+	sawBridgeCall = false
+	if rec := colabOneAnimeShareCommand(wc, shareID, "anime.cast.generate_views", map[string]any{
+		"engine": "seedream",
+		"prompt": "silver hair anime girl",
+	}); rec.Code != http.StatusForbidden || sawBridgeCall {
+		t.Fatalf("expected 403 for non-canonical engine alias without GPU, got %d saw=%v body=%s", rec.Code, sawBridgeCall, rec.Body.String())
+	}
+}

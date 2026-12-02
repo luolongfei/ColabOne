@@ -607,13 +607,21 @@ func (c *ColabOneController) handleAIPromptsGenerate(ctx context.Context, payloa
 	allowHost := parseColabOneAllowHostAPIKeys(shareID, payload)
 	allowLoopback := !asBool(payload["_forbid_loopback"])
 	providerID := strings.ToLower(strings.TrimSpace(asString(payload["provider_id"])))
-	if providerID == "" {
+	autoPick := providerID == "" || providerID == "auto"
+	if autoPick {
 		providerID = aiprovider.ColabOneProviderOpenAI
 	}
 	if providerID != aiprovider.ColabOneProviderOpenAI && providerID != aiprovider.ColabOneProviderVolcengine {
-		return nil, errors.New("提示词生成目前支持 OpenAI 兼容 API")
+		return nil, errors.New("提示词生成目前支持 OpenAI 兼容 API 或字节火山方舟 API")
 	}
 	resolved := c.resolveAIProviderForScope(shareID, providerID, allowHost)
+	if autoPick && !resolved.Profile.Summarize().PromptReady {
+		alt := c.resolveAIProviderForScope(shareID, aiprovider.ColabOneProviderVolcengine, allowHost)
+		if alt.Profile.Summarize().PromptReady {
+			resolved = alt
+			providerID = aiprovider.ColabOneProviderVolcengine
+		}
+	}
 	prof := resolved.Profile
 	if !allowLoopback && !resolved.UsingHostKey {
 		if _, urlErr := aiprovider.ValidateColabOneProviderBaseURLWithOptions(prof.BaseURL, false); urlErr != nil {
@@ -621,7 +629,7 @@ func (c *ColabOneController) handleAIPromptsGenerate(ctx context.Context, payloa
 		}
 	}
 	if prof.APIKey == "" && ((!allowLoopback && !resolved.UsingHostKey) || !live.IsColabOneLoopbackURL(prof.BaseURL)) {
-		return nil, errors.New("请先在「外部 AI 服务商配置」中填写 OpenAI API Key 后再使用 AI 动态提示词生成")
+		return nil, errors.New("请先在「外部 AI 服务商配置」中填写 OpenAI 或火山方舟 API Key 后再使用 AI 动态提示词生成")
 	}
 
 	var exclude []string

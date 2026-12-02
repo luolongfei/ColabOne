@@ -1,9 +1,16 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -292,5 +299,335 @@ func TestAnimeCastEightViewsPropRoleAndGuestLoopbackSSRFGuard(t *testing.T) {
 		"provider":         "openai",
 	}); err == nil {
 		t.Fatalf("expected loopback BaseURL to be rejected when _forbid_loopback=true")
+	}
+}
+
+func makeSolidRGBAEncodedPNG(w, h int, c color.NRGBA) []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func makeCenterHoleMaskPNG(w, h int) []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if x >= w/4 && x < 3*w/4 && y >= h/4 && y < 3*h/4 {
+				// Transparent hole = user-brushed region to edit
+				img.SetNRGBA(x, y, color.NRGBA{0, 0, 0, 0})
+			} else {
+				// Opaque = locked region to keep identical
+				img.SetNRGBA(x, y, color.NRGBA{255, 255, 255, 255})
+			}
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func TestAnimeCastDualTrackExternalAPIHeroViewsAndMaskedEdit(t *testing.T) {
+	redPNG := makeSolidRGBAEncodedPNG(64, 64, color.NRGBA{220, 40, 40, 255})
+	bluePNG := makeSolidRGBAEncodedPNG(64, 64, color.NRGBA{30, 120, 240, 255})
+	maskPNG := makeCenterHoleMaskPNG(64, 64)
+
+	redB64 := base64.StdEncoding.EncodeToString(redPNG)
+	blueB64 := base64.StdEncoding.EncodeToString(bluePNG)
+	redDataURL := "data:image/png;base64," + redB64
+	maskDataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(maskPNG)
+
+	var sawOpenAIMask bool
+	var sawVolcChatFallback bool
+	var sawOpenAIGenCount int
+
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if asString(body["model"]) == "doubao-seed-test" {
+				sawVolcChatFallback = true
+			}
+			msgs := asAnySlice(body["messages"])
+			userMsg := ""
+			if len(msgs) > 1 {
+				userMsg = asString(asMap(msgs[1])["content"])
+			}
+			if strings.Contains(userMsg, "扩写") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"message": map[string]any{
+							"content": `{"summary_zh":"林渊 · 银发剑士","prompt_zh":"银发琥珀瞳少女剑士","prompt_en":"silver-haired anime swordswoman, amber eyes","view_prompts":{"front":"front full body","side":"side profile"},"safety_note":""}`,
+						},
+					}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"content": `{"chips":["银发高马尾剑士少女，琥珀金瞳，黑金学院风战衣","墨黑长发玉冠古风剑修，青白广袖仙袍"]}`,
+					},
+				}},
+			})
+		case strings.HasSuffix(r.URL.Path, "/images/generations"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			n := 1
+			if nv, ok := asInt(body["n"]); ok && nv > 0 {
+				n = nv
+				sawOpenAIGenCount = nv
+			}
+			data := make([]map[string]any, 0, n)
+			for i := 0; i < n; i++ {
+				data = append(data, map[string]any{"b64_json": blueB64})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		case strings.HasSuffix(r.URL.Path, "/images/edits"):
+			if err := r.ParseMultipartForm(16 << 20); err == nil {
+				if _, _, err := r.FormFile("mask"); err == nil {
+					sawOpenAIMask = true
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"b64_json": blueB64}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockSrv.Close()
+
+	vault := NewColabOneMemoryVault()
+	// Configure ONLY Volcengine first to verify auto-fallback for ai.prompts.generate!
+	if err := vault.Set(aiProvidersVaultKeyForScope(""), map[string]any{
+		aiprovider.ColabOneProviderVolcengine: map[string]any{
+			"api_key":     "ark-test-key",
+			"base_url":    mockSrv.URL + "/v1",
+			"text_model":  "doubao-seed-test",
+			"image_model": "doubao-seedream-test",
+		},
+	}); err != nil {
+		t.Fatalf("vault.Set failed: %v", err)
+	}
+	ctrl := &ColabOneController{
+		directory: t.TempDir(),
+		vault:     vault,
+		data:      map[string]any{"runtime": map[string]any{}},
+	}
+	ctx := context.Background()
+
+	// 1. Auto-fallback ai.prompts.generate to Volcengine Ark when OpenAI is unconfigured.
+	chipsRes, err := ctrl.handleAIPromptsGenerate(ctx, map[string]any{
+		"provider_id": "auto",
+		"mode":        "chips",
+		"domain":      "anime_character",
+		"style":       "jp_cel",
+		"count":       2,
+	})
+	if err != nil {
+		t.Fatalf("ai.prompts.generate chips via Volcengine fallback failed: %v", err)
+	}
+	if !sawVolcChatFallback || len(chipsRes.(map[string]any)["chips"].([]string)) != 2 {
+		t.Fatalf("expected Volcengine fallback with 2 anime chips, saw=%v res=%#v", sawVolcChatFallback, chipsRes)
+	}
+
+	expRes, err := ctrl.handleAIPromptsGenerate(ctx, map[string]any{
+		"provider_id": "auto",
+		"mode":        "expand",
+		"domain":      "anime_character",
+		"style":       "jp_cel",
+		"user_input":  "银发少女剑士",
+	})
+	if err != nil {
+		t.Fatalf("ai.prompts.generate expand failed: %v", err)
+	}
+	expMap := expRes.(map[string]any)
+	if asString(expMap["prompt_zh"]) != "银发琥珀瞳少女剑士" || asString(expMap["prompt_en"]) != "silver-haired anime swordswoman, amber eyes" {
+		t.Fatalf("expected distinct anime prompt_zh & prompt_en, got %#v", expMap)
+	}
+
+	// 2. Step 1 Hero candidates via Volcengine Seedream (zero GPU!).
+	volcHero, err := ctrl.handleAnimeCastGenerateViews(ctx, map[string]any{
+		"step":         "hero",
+		"engine":       "api_volcengine",
+		"category":     "character",
+		"anime_style":  "cn_cinematic",
+		"aspect_ratio": "3:4",
+		"prompt":       "白衣剑修",
+		"count":        2,
+	})
+	if err != nil {
+		t.Fatalf("Volcengine anime hero generation failed: %v", err)
+	}
+	if len(volcHero.(map[string]any)["views"].([]map[string]any)) != 2 {
+		t.Fatalf("expected 2 Volcengine hero views, got %#v", volcHero)
+	}
+
+	// 3. Seedream masked local edit MUST keep unbrushed corner pixel exact red and turn center blue!
+	volcEdit, err := ctrl.handleAnimeKeyframeEdit(ctx, map[string]any{
+		"engine":       "api_volcengine",
+		"source_image": redDataURL,
+		"mask_image":   maskDataURL,
+		"instruction":  "把中间区域改成蓝色发光徽章",
+		"anime_style":  "jp_cel",
+	})
+	if err != nil {
+		t.Fatalf("Volcengine masked edit failed: %v", err)
+	}
+	editMap := volcEdit.(map[string]any)
+	if !asBool(editMap["masked_composite"]) {
+		t.Fatalf("expected masked_composite=true for Seedream brush edit")
+	}
+	blendedBytes, _, err := decodeBase64ImageInput(asString(editMap["data_url"]))
+	if err != nil {
+		t.Fatalf("decode blended edit output failed: %v", err)
+	}
+	blendedImg, _, err := image.Decode(bytes.NewReader(blendedBytes))
+	if err != nil {
+		t.Fatalf("image.Decode blended failed: %v", err)
+	}
+	cr, _, cb, _ := blendedImg.At(2, 2).RGBA()
+	mr, _, mb, _ := blendedImg.At(32, 32).RGBA()
+	if (cr >> 8) < 200 || (cb >> 8) > 60 {
+		t.Fatalf("unmasked corner must stay red (source), got r=%d b=%d", cr>>8, cb>>8)
+	}
+	if (mb >> 8) < 200 || (mr >> 8) > 60 {
+		t.Fatalf("brushed center must turn blue (edited), got r=%d b=%d", mr>>8, mb>>8)
+	}
+
+	// 4. Add OpenAI provider & verify Hero + Multi-View + Native Mask Edit.
+	if err := vault.Set(aiProvidersVaultKeyForScope(""), map[string]any{
+		aiprovider.ColabOneProviderOpenAI: map[string]any{
+			"api_key":     "sk-test-openai",
+			"base_url":    mockSrv.URL + "/v1",
+			"text_model":  "gpt-4o-mini",
+			"image_model": "gpt-image-2",
+		},
+	}); err != nil {
+		t.Fatalf("vault.Set openai failed: %v", err)
+	}
+
+	oaiHero, err := ctrl.handleAnimeCastGenerateViews(ctx, map[string]any{
+		"step":        "hero",
+		"engine":      "api_openai",
+		"category":    "character",
+		"anime_style": "jp_cel",
+		"prompt":      "银发少女",
+		"count":       3,
+	})
+	if err != nil || sawOpenAIGenCount != 3 || len(oaiHero.(map[string]any)["views"].([]map[string]any)) != 3 {
+		t.Fatalf("OpenAI hero generation failed: err=%v count=%d res=%#v", err, sawOpenAIGenCount, oaiHero)
+	}
+
+	oaiViews, err := ctrl.handleAnimeCastGenerateViews(ctx, map[string]any{
+		"step":             "views",
+		"engine":           "api_openai",
+		"category":         "character",
+		"anime_style":      "jp_cel",
+		"prompt":           "银发少女",
+		"roles":            []any{"side", "back"},
+		"reference_images": []any{redDataURL},
+	})
+	if err != nil || len(oaiViews.(map[string]any)["views"].([]map[string]any)) != 2 {
+		t.Fatalf("OpenAI multi-view generation failed: err=%v res=%#v", err, oaiViews)
+	}
+
+	oaiEdit, err := ctrl.handleAnimeKeyframeEdit(ctx, map[string]any{
+		"engine":       "api_openai",
+		"source_image": redDataURL,
+		"mask_image":   maskDataURL,
+		"instruction":  "给中间加上星光特效",
+		"anime_style":  "jp_cel",
+	})
+	if err != nil || !sawOpenAIMask || asString(oaiEdit.(map[string]any)["data_url"]) == "" {
+		t.Fatalf("OpenAI native mask edit failed: err=%v sawMask=%v res=%#v", err, sawOpenAIMask, oaiEdit)
+	}
+}
+
+func TestAnimeReviewRegressionsSizingEngineNormalizationAndEditAspectRatio(t *testing.T) {
+	// 1. Seedream 4.5/5.x requires >= 3,686,400 pixels (2K floor) across all aspect ratios.
+	for _, ar := range []string{"16:9", "9:16", "1:1", "3:4"} {
+		w, h := animeDimensionsForEngine("api_volcengine", ar)
+		if w*h < 3_686_400 {
+			t.Fatalf("api_volcengine %s returned %dx%d (%d px), below 3,686,400 Seedream 2K floor", ar, w, h, w*h)
+		}
+	}
+	if w, h := animeDimensionsForEngine("api_volcengine", "16:9"); w != 2560 || h != 1440 {
+		t.Fatalf("expected api_volcengine 16:9 to be 2560x1440, got %dx%d", w, h)
+	}
+
+	// 2. Non-canonical external API aliases MUST NOT resolve to external API engines
+	// (prevents share-gate vs controller parser-differential bypass).
+	for _, raw := range []string{"seedream", "volcengine", "gpt_image", "openai"} {
+		if eng := normalizeAnimeImageEngine(raw); isAnimeExternalAPIEngine(eng) {
+			t.Fatalf("non-canonical engine %q must not resolve to external API engine (got %q)", raw, eng)
+		}
+	}
+	if !isAnimeExternalAPIEngine(normalizeAnimeImageEngine("api_volcengine")) ||
+		!isAnimeExternalAPIEngine(normalizeAnimeImageEngine("api_openai")) {
+		t.Fatal("canonical api_volcengine and api_openai must resolve as external API engines")
+	}
+
+	// 3. handleAnimeKeyframeEdit derives canonical aspect ratio from actual decoded source image
+	// dimensions (128x64 -> 16:9 -> 2560x1440) even if caller passes a mismatched aspect_ratio.
+	wideImg := image.NewRGBA(image.Rect(0, 0, 128, 64))
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 128; x++ {
+			wideImg.SetRGBA(x, y, color.RGBA{R: 200, G: 80, B: 80, A: 255})
+		}
+	}
+	var wideBuf bytes.Buffer
+	if err := png.Encode(&wideBuf, wideImg); err != nil {
+		t.Fatalf("encode wide test png failed: %v", err)
+	}
+	wideB64 := base64.StdEncoding.EncodeToString(wideBuf.Bytes())
+	wideDataURL := "data:image/png;base64," + wideB64
+
+	var capturedSize string
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		capturedSize = asString(body["size"])
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{{"b64_json": wideB64}},
+		})
+	}))
+	defer mockSrv.Close()
+
+	vault := NewColabOneMemoryVault()
+	if err := vault.Set(aiProvidersVaultKeyForScope(""), map[string]any{
+		aiprovider.ColabOneProviderVolcengine: map[string]any{
+			"api_key":     "ark-test-aspect",
+			"base_url":    mockSrv.URL + "/api/v3",
+			"image_model": "doubao-seedream-5-0-260128",
+		},
+	}); err != nil {
+		t.Fatalf("vault.Set failed: %v", err)
+	}
+	ctrl := &ColabOneController{
+		directory: t.TempDir(),
+		vault:     vault,
+		data:      map[string]any{"runtime": map[string]any{}},
+	}
+	if _, err := ctrl.handleAnimeKeyframeEdit(context.Background(), map[string]any{
+		"engine":       "api_volcengine",
+		"source_image": wideDataURL,
+		"aspect_ratio": "3:4", // deliberately mismatched against 128x64 source
+		"instruction":  "微调天空云彩光效",
+		"anime_style":  "jp_cel",
+	}); err != nil {
+		t.Fatalf("handleAnimeKeyframeEdit failed: %v", err)
+	}
+	if capturedSize != "2560x1440" {
+		t.Fatalf("expected 16:9 size 2560x1440 derived from 128x64 source image, got %q", capturedSize)
 	}
 }

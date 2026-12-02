@@ -1246,6 +1246,7 @@ export async function colabOneSaveAnimeCast(
     kind: payload.kind || payload.category || "character",
     name: payload.name || "",
     style_preset: payload.style_preset || payload.style || "jp_cel",
+    engine: payload.engine || "",
     appearance_prompt_zh: payload.appearance_prompt_zh || "",
     appearance_prompt_en: payload.appearance_prompt_en || "",
     views: rawImgs.slice(0, 8),

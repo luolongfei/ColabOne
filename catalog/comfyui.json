@@ -5741,7 +5741,8 @@
           "default": "qwen21",
           "options": [
             "qwen21",
-            "minimax_h3"
+            "minimax_h3",
+            "colab_flux2"
           ],
           "min_value": null,
           "max_value": null,
@@ -5752,7 +5753,8 @@
           "visible_when": null,
           "option_labels": {
             "qwen21": "Qwen-Image-2.1（16 图参考 · 2D 线稿极佳 · 推荐）",
-            "minimax_h3": "MiniMax-H3-Image（16 图参考 · 6 步极速 · 多人构图强）"
+            "minimax_h3": "MiniMax-H3-Image（16 图参考 · 6 步极速 · 多人构图强）",
+            "colab_flux2": "FLUX.2 [dev]（8 图参考 · 厚涂光影电影感强）"
           }
         },
         {

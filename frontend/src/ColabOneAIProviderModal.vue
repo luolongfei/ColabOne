@@ -521,7 +521,7 @@ async function handleClear() {
     :centered="true"
     :footer="null"
     :mask-closable="true"
-    :z-index="1040"
+    :z-index="1105"
     destroy-on-close
     wrap-class-name="co-ai-provider-modal-wrap"
     @cancel="closeModal"

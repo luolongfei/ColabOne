@@ -528,18 +528,6 @@ func (c *ColabOneController) forwardAnimeRemotePost(ctx context.Context, remoteP
 	return res, nil
 }
 
-func (c *ColabOneController) handleAnimeCastGenerateViews(ctx context.Context, payload map[string]any) (any, error) {
-	return c.forwardAnimeRemotePost(ctx, "comfyui/anime/cast-generate", payload, 30*time.Minute, true)
-}
-
-func (c *ColabOneController) handleAnimeKeyframeGenerate(ctx context.Context, payload map[string]any) (any, error) {
-	return c.forwardAnimeRemotePost(ctx, "comfyui/anime/keyframe-generate", payload, 30*time.Minute, true)
-}
-
-func (c *ColabOneController) handleAnimeKeyframeEdit(ctx context.Context, payload map[string]any) (any, error) {
-	return c.forwardAnimeRemotePost(ctx, "comfyui/anime/keyframe-edit", payload, 20*time.Minute, true)
-}
-
 func (c *ColabOneController) handleAnimeCacheStatus(ctx context.Context, _ map[string]any) (any, error) {
 	endpoint := strings.TrimSpace(c.activeEndpoint())
 	if endpoint == "" {

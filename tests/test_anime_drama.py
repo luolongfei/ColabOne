@@ -602,3 +602,39 @@ def test_pass2_audit_regressions_clip_vision_overrides_duplicate_ids_and_ja_tts_
     _, _, _, zh_meta = tts_runner._preset_anchor_fingerprint(COLABONE_TTS_VOICE_PRESETS["anime_zh_shonen"])
     assert ja_meta["anchor_text"] == COLABONE_VOICE_PRESET_ANCHOR_TEXT_JA
     assert zh_meta["anchor_text"] == COLABONE_VOICE_PRESET_ANCHOR_TEXT
+
+
+def test_anime_flux2_keyframe_graph_and_portrait_aspect_ratios():
+    assert anime_render_dimensions("3:4", for_keyframe=True) == (1024, 1344)
+    assert anime_render_dimensions("1:1", for_keyframe=True) == (1024, 1024)
+    assert anime_render_dimensions("9:16", for_keyframe=True) == (896, 1536)
+    assert anime_render_dimensions("16:9", for_keyframe=True) == (1536, 896)
+
+    g_flux2 = build_anime_keyframe_graph(
+        prompt_text="silver-haired anime swordswoman standing on rooftop",
+        anime_style="cn_cinematic",
+        aspect_ratio="3:4",
+        engine="colab_flux2",
+        reference_images=["anchor_front.png"],
+        precision_tier="bf16",
+        seed=42,
+    )
+    validate_comfy_api_workflow(g_flux2)
+    class_types = {node["class_type"] for node in g_flux2.values()}
+    assert "EmptyFlux2LatentImage" in class_types
+    assert "Flux2Scheduler" in class_types
+    assert "ReferenceLatent" in class_types
+
+    # Episode schema and catalog must both accept colab_flux2 for full episode Stage 2 rendering.
+    ep_flux = ColabOneAnimeEpisodeSpec.model_validate({
+        "project_id": "ep_flux2",
+        "keyframe_engine": "colab_flux2",
+        "shots": [{"shot_id": "shot_01", "visual_prompt": "anime swordswoman under neon rain"}],
+    })
+    assert ep_flux.keyframe_engine == "colab_flux2"
+    import json
+    catalog_data = json.loads((Path(__file__).resolve().parents[1] / "catalog" / "comfyui.json").read_text(encoding="utf-8"))
+    anime_wf = next(w for w in catalog_data["templates"] if w["id"] == "anime-drama-2d")
+    kf_field = next(f for f in anime_wf["fields"] if f["key"] == "pipeline.keyframe_engine")
+    assert "colab_flux2" in kf_field["options"]
+    assert "colab_flux2" in kf_field["option_labels"]

@@ -16,26 +16,39 @@ import {
 import {
   PhArrowDown,
   PhArrowUp,
+  PhCaretDown,
+  PhCaretRight,
   PhCopy,
   PhFilmSlate,
   PhFloppyDisk,
   PhHardDrives,
   PhImage,
+  PhKey,
   PhMagicWand,
   PhMusicNotes,
-  PhPencilSimple,
+  PhPaintBrush,
   PhPlay,
   PhPlus,
+  PhSlidersHorizontal,
   PhSparkle,
   PhTrash,
   PhUploadSimple,
   PhUserFocus,
+  PhUserPlus,
 } from "@phosphor-icons/vue";
+import ColabOneAnimeImageEditModal from "./ColabOneAnimeImageEditModal.vue";
+import ColabOneAudioLibraryModal, {
+  type ColabOnePickedAudioAsset,
+} from "./ColabOneAudioLibraryModal.vue";
+import ColabOneHelpBadge from "./ColabOneHelpBadge.vue";
+import ColabOneImageLightboxModal, {
+  type ColabOneImageLightboxItem,
+} from "./ColabOneImageLightboxModal.vue";
 import {
   colabOneAnimeDirectorBreakdown,
   colabOneClearAnimeCache,
+  colabOneCommand,
   colabOneDeleteAnimeProject,
-  colabOneEditAnimeKeyframe,
   colabOneGenerateAnimeKeyframe,
   colabOneGetAnimeCacheStatus,
   colabOneGetAnimeCastImage,
@@ -45,12 +58,15 @@ import {
   colabOneListAnimeProjects,
   colabOneSaveAnimeProject,
 } from "./api";
+import {
+  COLABONE_ANIME_STORY_PRESETS,
+  type ColabOneAnimeStoryChip,
+} from "./colabOneAnimePromptMixer";
 import { t } from "./i18n";
-import ColabOneAudioLibraryModal, {
-  type ColabOnePickedAudioAsset,
-} from "./ColabOneAudioLibraryModal.vue";
 import type {
+  ColabOneAIProvidersState,
   ColabOneAnimeCacheGroup,
+  ColabOneAnimeCastCategory,
   ColabOneAnimeCastRecord,
   ColabOneAnimeDialogueLine,
   ColabOneAnimeProjectRecord,
@@ -59,18 +75,44 @@ import type {
   ComfyTtsEngineSpec,
 } from "./types";
 
-const props = defineProps<{
-  open: boolean;
-  gpuReady: boolean;
-  ttsEngines: ComfyTtsEngineSpec[];
-  shareMode?: boolean;
-  allowGpuUse?: boolean;
-  allowExternalApi?: boolean;
-}>();
+export interface ColabOneStoryboardOpenCastOptions {
+  category?: ColabOneAnimeCastCategory;
+  startNew?: boolean;
+  targetShotIdx?: number;
+}
+
+export interface ColabOnePickedCastBindEvent {
+  tick: number;
+  shotIdx: number;
+  cast: ColabOneAnimeCastRecord;
+}
+
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    gpuReady: boolean;
+    ttsEngines: ComfyTtsEngineSpec[];
+    providers?: ColabOneAIProvidersState | null;
+    shareMode?: boolean;
+    allowGpuUse?: boolean;
+    allowExternalApi?: boolean;
+    castRefreshTick?: number;
+    pickedCastEvent?: ColabOnePickedCastBindEvent | null;
+  }>(),
+  {
+    providers: null,
+    shareMode: false,
+    allowGpuUse: true,
+    allowExternalApi: true,
+    castRefreshTick: 0,
+    pickedCastEvent: null,
+  },
+);
 
 const emit = defineEmits<{
   "update:open": [boolean];
-  "open-cast": [];
+  "open-cast": [options?: ColabOneStoryboardOpenCastOptions];
+  "open-provider-config": [provider?: "openai" | "volcengine"];
   "submit-episode": [episodePayload: Record<string, unknown>];
   notify: [message: string, kind?: "info" | "success" | "warning" | "error"];
 }>();
@@ -86,6 +128,10 @@ const batchKfLoading = ref(false);
 const shotBusyMap = ref<Record<string, boolean>>({});
 const submitting = ref(false);
 
+// Progressive disclosure: hide complex engine & per-shot tuning behind clean collapsible sections.
+const globalAdvancedOpen = ref(false);
+const shotAdvancedOpenMap = ref<Record<string, boolean>>({});
+
 // AI Director controls
 const directorShotCount = ref(6);
 const directorLanguage = ref<"bilingual_zh_ja" | "zh" | "ja">("bilingual_zh_ja");
@@ -93,19 +139,31 @@ const directorProvider = ref<"auto" | "openai" | "volcengine" | "offline">(
   props.allowExternalApi === false ? "offline" : "auto",
 );
 const directorCollapsed = ref(false);
+const storyPresets = ref<ColabOneAnimeStoryChip[]>([...COLABONE_ANIME_STORY_PRESETS]);
+const aiStoriesLoading = ref(false);
+
 const externalApiDisabled = computed(() => props.allowExternalApi === false);
+const anyPromptLLMReady = computed(
+  () =>
+    Boolean(props.providers?.openai?.prompt_ready) ||
+    Boolean(props.providers?.volcengine?.prompt_ready),
+);
+const volcImageReady = computed(() => Boolean(props.providers?.volcengine?.image_ready));
+const openaiImageReady = computed(() => Boolean(props.providers?.openai?.image_ready));
+
 watch(externalApiDisabled, (disabled) => {
   if (disabled && (directorProvider.value === "openai" || directorProvider.value === "volcengine")) {
     directorProvider.value = "offline";
   }
 });
 
-// Qwen-Edit surgical refinement modal state
+// Surgical / Brush-mask edit modal state
 const editModalOpen = ref(false);
 const editModalShotIdx = ref(-1);
 const editModalTargetSlot = ref<"start" | "end">("start");
-const editModalInstruction = ref("");
-const editModalRunning = ref(false);
+const editModalSourceImage = ref("");
+const editModalRefs = ref<string[]>([]);
+const editModalInitialInstruction = ref("");
 
 // Remote model cache manager modal state
 const cacheModalOpen = ref(false);
@@ -114,13 +172,86 @@ const cacheClearing = ref(false);
 const cacheGroups = ref<ColabOneAnimeCacheGroup[]>([]);
 const selectedCacheGroups = ref<string[]>([]);
 
-const previewImageUrl = ref("");
+const lightboxActiveKey = ref<string | null>(null);
 const kfUploadInputRef = ref<HTMLInputElement | null>(null);
 const kfUploadTarget = ref<{ shotIdx: number; slot: "start" | "end" } | null>(null);
 const bgmUploadInputRef = ref<HTMLInputElement | null>(null);
 const audioLibPickerOpen = ref(false);
 const audioLibPickerCategory = ref<"bgm" | "sfx" | "voice_clone">("bgm");
 const audioLibTargetShotIdx = ref<number>(-1);
+const sfxUploadInputRef = ref<HTMLInputElement | null>(null);
+const sfxUploadShotIdx = ref(-1);
+
+const canUseGpu = computed(() => props.gpuReady && props.allowGpuUse !== false);
+
+const characterCast = computed(() =>
+  castItems.value.filter((c) => (c.category || "character") === "character"),
+);
+const sceneCast = computed(() =>
+  castItems.value.filter((c) => c.category === "scene"),
+);
+
+const proceduralSfxOptions = [
+  { id: "whoosh", label: "疾风转场" },
+  { id: "sparkle", label: "星光闪耀" },
+  { id: "impact_heavy", label: "重击冲击" },
+  { id: "heartbeat", label: "紧张心跳" },
+  { id: "suspense_boom", label: "悬疑低音" },
+];
+
+const shotTypeOptions: Array<{ value: ColabOneAnimeShotType; label: string; short: string }> = [
+  { value: "talking_single", label: "单人对白（Wan2.2-S2V）", short: "单人对白" },
+  { value: "talking_dual", label: "双人对手戏（InfiniteTalk-Multi）", short: "双人对手戏" },
+  { value: "action_i2v", label: "动作/氛围（AniSora V3.2）", short: "动作氛围" },
+  { value: "action_flf2v", label: "首尾帧控制（Wan2.2 FLF2V）", short: "首尾帧控制" },
+  { value: "establishing", label: "空镜转场（AniSora V3.2）", short: "空镜转场" },
+  { value: "parallax_25d", label: "2.5D 漫剧轻动态视差", short: "2.5D 轻动态" },
+];
+
+const cameraMotionPresets = [
+  { value: "slow_push_in", label: "缓缓推近（强调情绪）" },
+  { value: "pan_left", label: "横向摇镜（展示环境）" },
+  { value: "orbit", label: "环绕运镜（热血高光）" },
+  { value: "static_medium", label: "稳定固定中景（适合对话）" },
+  { value: "dynamic_tracking", label: "动感跟拍（打斗追逐）" },
+];
+
+function normalizeCameraMotionValue(raw?: string): string {
+  const s = String(raw || "").trim();
+  if (!s) return "slow_push_in";
+  const slug = s.toLowerCase().replace(/[\s-]+/g, "_");
+  if (cameraMotionPresets.some((p) => p.value === slug)) {
+    return slug;
+  }
+  return s;
+}
+
+function cameraMotionShortLabel(val?: string): string {
+  const norm = normalizeCameraMotionValue(val);
+  const found = cameraMotionPresets.find((c) => c.value === norm);
+  if (found) return found.label.split("（")[0];
+  return (val || "自动运镜").slice(0, 14);
+}
+
+function isCustomCameraMotion(val?: string): boolean {
+  const s = String(val || "").trim();
+  return Boolean(s) && !cameraMotionPresets.some((p) => p.value === s);
+}
+
+function shotTypeShortLabel(val?: string): string {
+  return shotTypeOptions.find((o) => o.value === val)?.short || "自动镜头";
+}
+
+function isShotAdvancedOpen(shotId: string): boolean {
+  return Boolean(shotAdvancedOpenMap.value[shotId]);
+}
+
+function toggleShotAdvanced(shotId: string) {
+  shotAdvancedOpenMap.value = {
+    ...shotAdvancedOpenMap.value,
+    [shotId]: !shotAdvancedOpenMap.value[shotId],
+  };
+}
 
 function openAudioLibraryForBgm() {
   audioLibPickerCategory.value = "bgm";
@@ -158,36 +289,6 @@ function handlePickedAudioLibraryAsset(picked: ColabOnePickedAudioAsset) {
     "success",
   );
 }
-const sfxUploadInputRef = ref<HTMLInputElement | null>(null);
-const sfxUploadShotIdx = ref(-1);
-
-const canUseGpu = computed(
-  () => props.gpuReady && props.allowGpuUse !== false,
-);
-
-const characterCast = computed(() =>
-  castItems.value.filter((c) => (c.category || "character") === "character"),
-);
-const sceneCast = computed(() =>
-  castItems.value.filter((c) => c.category === "scene"),
-);
-
-const proceduralSfxOptions = [
-  { id: "whoosh", label: "疾风转场" },
-  { id: "sparkle", label: "星光闪耀" },
-  { id: "impact_heavy", label: "重击冲击" },
-  { id: "heartbeat", label: "紧张心跳" },
-  { id: "suspense_boom", label: "悬疑低音" },
-];
-
-const shotTypeOptions: Array<{ value: ColabOneAnimeShotType; label: string }> = [
-  { value: "talking_single", label: "单人对白（Wan2.2-S2V）" },
-  { value: "talking_dual", label: "双人对手戏（InfiniteTalk-Multi）" },
-  { value: "action_i2v", label: "动作/氛围（AniSora V3.2）" },
-  { value: "action_flf2v", label: "首尾帧控制（Wan2.2 FLF2V）" },
-  { value: "establishing", label: "空镜转场（AniSora V3.2）" },
-  { value: "parallax_25d", label: "2.5D 漫剧轻动态视差" },
-];
 
 function nextUniqueShotId(shots: ColabOneAnimeShotSpec[]): string {
   const used = new Set(shots.map((s) => String(s.shot_id || "").trim()));
@@ -273,6 +374,71 @@ const totalEstimatedSeconds = computed(() =>
   ),
 );
 
+const keyframeEngineLabelMap: Record<string, string> = {
+  qwen21: "Qwen-2.1",
+  minimax_h3: "MiniMax-H3",
+  colab_flux2: "FLUX.2",
+  api_volcengine: "Seedream API",
+  api_openai: "OpenAI API",
+};
+
+const videoEngineLabelMap: Record<string, string> = {
+  wan_hybrid: "智能路由",
+  anisora_v32: "AniSora V3.2",
+  wan22_s2v: "Wan2.2-S2V",
+  infinitetalk: "InfiniteTalk",
+  ltx23: "LTX-2.3",
+  parallax_25d: "2.5D 轻动态",
+};
+
+const upscaleLabelMap: Record<string, string> = {
+  anime_2x_sharp: "AnimeSharpV4",
+  flashvsr_plus: "FlashVSR+",
+  none: "原分辨率",
+};
+
+const globalAdvancedSummary = computed(() => {
+  const kf = keyframeEngineLabelMap[project.value.keyframe_engine || "qwen21"] || "Qwen-2.1";
+  const vid = videoEngineLabelMap[project.value.video_engine || "wan_hybrid"] || "智能路由";
+  const up = upscaleLabelMap[project.value.upscale_mode || "anime_2x_sharp"] || "AnimeSharpV4";
+  const flags: string[] = [];
+  if (project.value.deflicker_enabled) flags.push("去闪烁");
+  if (project.value.subtitle_burn_in) flags.push("硬字幕");
+  if (project.value.export_stems_pack) flags.push("导出分轨");
+  return `${kf} · ${vid} · ${up}${flags.length ? ` · ${flags.join("/")}` : ""}`;
+});
+
+const keyframeLightboxItems = computed<ColabOneImageLightboxItem[]>(() => {
+  const out: ColabOneImageLightboxItem[] = [];
+  project.value.shots.forEach((shot, idx) => {
+    if (shot.start_keyframe) {
+      out.push({
+        key: `start-${idx}`,
+        src: shot.start_keyframe,
+        filename: `${shot.title || `镜头 ${idx + 1}`} · 首帧`,
+        primaryBadge: `#${idx + 1} 首帧`,
+        thumbLabel: `#${idx + 1}`,
+      });
+    }
+    if (shot.end_keyframe) {
+      out.push({
+        key: `end-${idx}`,
+        src: shot.end_keyframe,
+        filename: `${shot.title || `镜头 ${idx + 1}`} · 尾帧`,
+        primaryBadge: `#${idx + 1} 尾帧`,
+        thumbLabel: `#${idx + 1}尾`,
+      });
+    }
+  });
+  return out;
+});
+
+const keyframeLightboxOpen = computed(
+  () =>
+    Boolean(lightboxActiveKey.value) &&
+    keyframeLightboxItems.value.some((i) => i.key === lightboxActiveKey.value),
+);
+
 function formatBytesGB(bytes: number): string {
   const b = Number(bytes) || 0;
   if (b <= 0) return "0 MB";
@@ -280,6 +446,14 @@ function formatBytesGB(bytes: number): string {
     return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   }
   return `${(b / (1024 * 1024)).toFixed(0)} MB`;
+}
+
+async function refreshCastListOnly() {
+  try {
+    castItems.value = await colabOneListAnimeCast();
+  } catch {
+    // ignore silent refresh errors
+  }
 }
 
 async function refreshWorkspaceData() {
@@ -316,7 +490,38 @@ watch(
   async (isOpen) => {
     if (isOpen) {
       await refreshWorkspaceData();
+    } else {
+      lightboxActiveKey.value = null;
     }
+  },
+);
+
+watch(
+  () => props.castRefreshTick,
+  async () => {
+    if (props.open) {
+      await refreshCastListOnly();
+    }
+  },
+);
+
+watch(
+  () => props.pickedCastEvent,
+  async (evt) => {
+    if (!evt || !evt.cast?.id) return;
+    await refreshCastListOnly();
+    const shot = project.value.shots[evt.shotIdx];
+    if (!shot) return;
+    if (evt.cast.category === "scene") {
+      shot.scene_cast_id = evt.cast.id;
+    } else {
+      const existing = Array.isArray(shot.cast_ids) ? [...shot.cast_ids] : [];
+      if (!existing.includes(evt.cast.id)) {
+        existing.push(evt.cast.id);
+        shot.cast_ids = existing;
+      }
+    }
+    emit("notify", `已将「${evt.cast.name}」绑定到分镜 #${evt.shotIdx + 1}`, "success");
   },
 );
 
@@ -386,10 +591,50 @@ async function handleDeleteCurrentProject() {
   }
 }
 
+function applyStoryPreset(preset: ColabOneAnimeStoryChip) {
+  project.value.story_outline = preset.outline;
+  project.value.anime_style = preset.style;
+  if (!project.value.title || project.value.title.includes("2D 动漫新剧集")) {
+    project.value.title = preset.title;
+  }
+}
+
+async function handleAIStoryIdeas() {
+  if (aiStoriesLoading.value || externalApiDisabled.value) return;
+  if (!anyPromptLLMReady.value) {
+    emit("notify", "请先配置 OpenAI 或火山方舟 API Key，即可让 AI 创作全新剧本灵感", "warning");
+    emit("open-provider-config");
+    return;
+  }
+  aiStoriesLoading.value = true;
+  try {
+    const res = await colabOneCommand<{ chips?: string[] }>("ai.prompts.generate", {
+      provider_id: "auto",
+      mode: "chips",
+      domain: "anime_story",
+      style: project.value.anime_style,
+      count: 4,
+      exclude: storyPresets.value.map((s) => s.outline).slice(0, 8),
+    });
+    const chips = Array.isArray(res?.chips) ? res.chips.filter(Boolean) : [];
+    if (!chips.length) throw new Error("大模型未返回故事灵感，请重试");
+    storyPresets.value = chips.map((outline, idx) => ({
+      title: `AI 灵感 ${idx + 1}`,
+      outline,
+      style: project.value.anime_style === "cn_cinematic" ? "cn_cinematic" : "jp_cel",
+    }));
+    emit("notify", `已生成 ${chips.length} 条全新动漫剧本灵感`, "success");
+  } catch (err) {
+    emit("notify", err instanceof Error ? err.message : "获取 AI 故事灵感失败", "error");
+  } finally {
+    aiStoriesLoading.value = false;
+  }
+}
+
 async function handleDirectorBreakdown() {
   const outline = (project.value.story_outline || "").trim();
   if (!outline) {
-    emit("notify", "请先输入故事梗概、小说片段或分场剧本", "warning");
+    emit("notify", "请先输入故事梗概，或点选上方一条「示例故事灵感」试试！", "warning");
     return;
   }
   directorLoading.value = true;
@@ -456,7 +701,7 @@ async function handleDirectorBreakdown() {
           start_keyframe: sh.start_keyframe || "",
           end_keyframe: sh.end_keyframe || "",
           visual_prompt: sh.visual_prompt || "",
-          camera_motion: sh.camera_motion || "slow_push_in",
+          camera_motion: normalizeCameraMotionValue(sh.camera_motion),
           duration_seconds: Number(sh.duration_seconds) || 4.0,
           dialogues,
           sfx_prompt: sh.sfx_prompt || "",
@@ -468,7 +713,7 @@ async function handleDirectorBreakdown() {
     directorCollapsed.value = true;
     emit(
       "notify",
-      `AI 导演（${res.provider}/${res.model}）已拆解出 ${project.value.shots.length} 个分镜`,
+      `AI 导演（${res.provider}${res.model ? `/${res.model}` : ""}）已拆解出 ${project.value.shots.length} 个分镜`,
       "success",
     );
   } catch (err) {
@@ -537,19 +782,45 @@ async function collectCastReferenceDataUrls(shot: ColabOneAnimeShotSpec): Promis
   return (sceneRef ? [...charRefs, sceneRef] : charRefs).slice(0, 10);
 }
 
+function ensureKeyframeEngineReady(): boolean {
+  const eng = project.value.keyframe_engine || "qwen21";
+  if (eng === "api_volcengine") {
+    if (!volcImageReady.value) {
+      emit("notify", "请先配置字节火山方舟 Seedream API Key", "warning");
+      emit("open-provider-config", "volcengine");
+      return false;
+    }
+    return true;
+  }
+  if (eng === "api_openai") {
+    if (!openaiImageReady.value) {
+      emit("notify", "请先配置 OpenAI 官方/兼容 API Key", "warning");
+      emit("open-provider-config", "openai");
+      return false;
+    }
+    return true;
+  }
+  if (!canUseGpu.value) {
+    emit(
+      "notify",
+      "当前云端 GPU 未启动；你可以启动 GPU，或在「高级配置」中把关键帧引擎切换为 Seedream / OpenAI 零显卡生成关键帧。",
+      "warning",
+    );
+    return false;
+  }
+  return true;
+}
+
 async function handleGenerateShotKeyframe(
   shotIdx: number,
   slot: "start" | "end" = "start",
 ): Promise<boolean> {
-  if (!canUseGpu.value) {
-    emit("notify", t("anime.gpuRequiredHint"), "warning");
-    return false;
-  }
+  if (!ensureKeyframeEngineReady()) return false;
   const shot = project.value.shots[shotIdx];
   if (!shot) return false;
   const prompt = (shot.visual_prompt || shot.title || "").trim();
   if (!prompt) {
-    emit("notify", "请先填写该镜头的画面视觉提示词", "warning");
+    emit("notify", "请先填写该镜头的画面描述", "warning");
     return false;
   }
   shotBusyMap.value = { ...shotBusyMap.value, [shot.shot_id]: true };
@@ -594,15 +865,12 @@ async function handleGenerateShotKeyframe(
 }
 
 async function handleBatchGenerateMissingKeyframes() {
-  if (!canUseGpu.value) {
-    emit("notify", t("anime.gpuRequiredHint"), "warning");
-    return;
-  }
+  if (!ensureKeyframeEngineReady()) return;
   const targets = project.value.shots
     .map((s, idx) => ({ s, idx }))
     .filter(({ s }) => !s.start_keyframe && (s.visual_prompt || "").trim());
   if (!targets.length) {
-    emit("notify", "所有分镜已有关键帧（或缺少视觉提示词）", "info");
+    emit("notify", "所有分镜已有关键帧（或缺少画面描述）", "info");
     return;
   }
   batchKfLoading.value = true;
@@ -623,7 +891,7 @@ async function handleBatchGenerateMissingKeyframes() {
   }
 }
 
-function openSurgicalEditModal(shotIdx: number, slot: "start" | "end") {
+async function openSurgicalEditModal(shotIdx: number, slot: "start" | "end") {
   const shot = project.value.shots[shotIdx];
   if (!shot || !shot.start_keyframe) {
     emit("notify", "请先生成或上传该镜头的首帧关键帧后再进行局部精修", "warning");
@@ -631,52 +899,25 @@ function openSurgicalEditModal(shotIdx: number, slot: "start" | "end") {
   }
   editModalShotIdx.value = shotIdx;
   editModalTargetSlot.value = slot;
-  editModalInstruction.value =
+  editModalSourceImage.value =
+    slot === "end" && shot.end_keyframe ? shot.end_keyframe : shot.start_keyframe;
+  editModalRefs.value = (await collectCastReferenceDataUrls(shot)).slice(0, 2);
+  editModalInitialInstruction.value =
     slot === "end"
       ? "保持同一角色与背景，将角色姿势调整为挥剑完成后的收势动作，飘落花瓣与动态风效"
       : "保持同一角色服装与背景，把人物表情改成震惊张口，并加上经典动漫额头汗滴";
   editModalOpen.value = true;
 }
 
-async function handleRunSurgicalEdit() {
-  if (!canUseGpu.value) {
-    emit("notify", t("anime.gpuRequiredHint"), "warning");
-    return;
-  }
+function handleApplyEditedKeyframe(dataUrl: string) {
   const shot = project.value.shots[editModalShotIdx.value];
-  if (!shot || !shot.start_keyframe) return;
-  const instr = editModalInstruction.value.trim();
-  if (!instr) {
-    emit("notify", "请输入局部精修指令", "warning");
-    return;
+  if (!shot || !dataUrl) return;
+  if (editModalTargetSlot.value === "end") {
+    shot.end_keyframe = dataUrl;
+  } else {
+    shot.start_keyframe = dataUrl;
   }
-  editModalRunning.value = true;
-  try {
-    const refs = await collectCastReferenceDataUrls(shot);
-    const res = await colabOneEditAnimeKeyframe({
-      shot_id: shot.shot_id,
-      anime_style: project.value.anime_style,
-      aspect_ratio: project.value.aspect_ratio,
-      precision_mode: project.value.precision_mode,
-      source_image: shot.start_keyframe,
-      reference_images: refs.slice(0, 2),
-      instruction: instr,
-      seed: (shot.seed || 202601) + 51,
-    });
-    if (res?.data_url) {
-      if (editModalTargetSlot.value === "end") {
-        shot.end_keyframe = res.data_url;
-      } else {
-        shot.start_keyframe = res.data_url;
-      }
-      editModalOpen.value = false;
-      emit("notify", "Qwen-Image-Edit 2511 局部精修完成", "success");
-    }
-  } catch (err) {
-    emit("notify", err instanceof Error ? err.message : "局部精修失败", "error");
-  } finally {
-    editModalRunning.value = false;
-  }
+  emit("notify", "已应用微调后的分镜关键帧", "success");
 }
 
 function addShot() {
@@ -880,10 +1121,10 @@ async function handleSyncAndRenderEpisode() {
     const saved = await handleSaveProject(true);
     const baseProj = saved || project.value;
 
-    // Build strictly schema-whitelisted scenes & shots matching ColabOneAnimeEpisodeSpec (extra="forbid").
-    const rawScenes = Array.isArray(baseProj.scenes) && baseProj.scenes.length > 0
-      ? baseProj.scenes
-      : createDefaultProject().scenes;
+    const rawScenes =
+      Array.isArray(baseProj.scenes) && baseProj.scenes.length > 0
+        ? baseProj.scenes
+        : createDefaultProject().scenes;
     const seenSceneIds = new Set<string>();
     const cleanScenes: Array<Record<string, unknown>> = [];
     for (let si = 0; si < Math.min(rawScenes.length, 32); si += 1) {
@@ -898,7 +1139,10 @@ async function handleSyncAndRenderEpisode() {
           ? sc.bgm_mode
           : "ace_step_1_5";
       const bpm = Math.max(40, Math.min(220, Math.round(Number(sc.bgm_bpm) || 96)));
-      const bgmSeed = Math.max(0, Math.min(2147483647, Math.round(Number(sc.bgm_seed) || 1024)));
+      const bgmSeed = Math.max(
+        0,
+        Math.min(2147483647, Math.round(Number(sc.bgm_seed) || 1024)),
+      );
       cleanScenes.push({
         scene_id: scId,
         title: String(sc.title || `场景 ${si + 1}`).slice(0, 160),
@@ -935,7 +1179,10 @@ async function handleSyncAndRenderEpisode() {
     const hydratedShots: Array<Record<string, unknown>> = [];
     for (let idx = 0; idx < Math.min(baseProj.shots.length, 64); idx += 1) {
       const shot = baseProj.shots[idx];
-      let shotId = sanitizeSafeSlug(shot.shot_id, `shot_${String(idx + 1).padStart(2, "0")}`);
+      let shotId = sanitizeSafeSlug(
+        shot.shot_id,
+        `shot_${String(idx + 1).padStart(2, "0")}`,
+      );
       while (seenShotIds.has(shotId)) {
         shotId = `shot_${String(idx + 1).padStart(2, "0")}_${seenShotIds.size + 1}`;
       }
@@ -971,7 +1218,9 @@ async function handleSyncAndRenderEpisode() {
           text_secondary: String(line.text_secondary || "").slice(0, 1200),
           language: lang,
           tts_engine: String(line.tts_engine || rec?.tts_engine || "indextts2").slice(0, 80),
-          voice_preset: String(line.voice_preset || rec?.voice_preset || "anime_zh_shonen").slice(0, 64),
+          voice_preset: String(
+            line.voice_preset || rec?.voice_preset || "anime_zh_shonen",
+          ).slice(0, 64),
           voice_prompt: String(line.voice_prompt || rec?.voice_prompt || "").slice(0, 600),
           voice_ref_audio: voiceRefAudio,
           voice_ref_text: voiceRefText,
@@ -982,7 +1231,10 @@ async function handleSyncAndRenderEpisode() {
       const rawOverride = String(shot.video_engine_override || "").trim().toLowerCase();
       const rawShotType = String(shot.shot_type || "action_i2v").trim().toLowerCase();
       const dur = Math.max(1.5, Math.min(20.0, Number(shot.duration_seconds) || 4.0));
-      const seed = Math.max(0, Math.min(2147483647, Math.round(Number(shot.seed) || 202601 + idx * 37)));
+      const seed = Math.max(
+        0,
+        Math.min(2147483647, Math.round(Number(shot.seed) || 202601 + idx * 37)),
+      );
       hydratedShots.push({
         shot_id: shotId,
         scene_id: seenSceneIds.has(scId) ? scId : defaultSceneId,
@@ -1013,7 +1265,14 @@ async function handleSyncAndRenderEpisode() {
       anime_style: baseProj.anime_style === "cn_cinematic" ? "cn_cinematic" : "jp_cel",
       aspect_ratio: baseProj.aspect_ratio === "9:16" ? "9:16" : "16:9",
       target_fps: Math.max(12, Math.min(30, Math.round(Number(baseProj.target_fps) || 24))),
-      keyframe_engine: baseProj.keyframe_engine === "minimax_h3" ? "minimax_h3" : "qwen21",
+      // Remote render schema accepts qwen21 | minimax_h3 | colab_flux2 for missing-keyframe synthesis;
+      // shots that already pre-generated keyframes via Seedream/OpenAI use start_keyframe directly.
+      keyframe_engine:
+        baseProj.keyframe_engine === "minimax_h3"
+          ? "minimax_h3"
+          : baseProj.keyframe_engine === "colab_flux2"
+            ? "colab_flux2"
+            : "qwen21",
       video_engine: baseProj.video_engine || "wan_hybrid",
       precision_mode:
         baseProj.precision_mode === "bf16_hybrid" || baseProj.precision_mode === "fp8_fast"
@@ -1055,7 +1314,6 @@ async function handleSyncAndRenderEpisode() {
 <template>
   <AModal
     :open="open"
-    :title="t('anime.storyboardTitle')"
     :width="'min(97vw, 1380px)'"
     :centered="true"
     :footer="null"
@@ -1063,7 +1321,34 @@ async function handleSyncAndRenderEpisode() {
     wrap-class-name="co-anime-sb-modal-wrap"
     @update:open="(val) => emit('update:open', val)"
   >
-    <div class="co-anime-sb-shell">
+    <template #title>
+      <div class="co-sb-modal-head">
+        <div class="co-sb-modal-head-left">
+          <PhFilmSlate :size="19" weight="duotone" class="co-sb-accent-icon" />
+          <span>{{ t("anime.storyboardTitle") }}</span>
+          <ColabOneHelpBadge
+            title="小白 3 步快速出片"
+            content="不需要懂复杂参数！只需 3 步就能做出一集 2D 动漫："
+            :items="[
+              { label: '第 1 步 · 捏角色（可选）', desc: '点「角色定妆与声优库」先捏好主角外观和声音，全集不换脸。' },
+              { label: '第 2 步 · 拆剧本', desc: '贴一段故事（或点现成示例故事），让 AI 导演自动拆出镜头、台词和配乐。' },
+              { label: '第 3 步 · 渲染成片', desc: '满意后点右上角「同步分镜并一键渲染整集」即可自动合成视频与配音！' }
+            ]"
+            tip="其余复杂引擎与后处理参数已预设最佳默认值，收纳在「高级配置」中。"
+          />
+        </div>
+        <AButton
+          v-if="!externalApiDisabled"
+          size="small"
+          @click="emit('open-provider-config')"
+        >
+          <template #icon><PhKey :size="13" /></template>
+          配置第三方 API
+        </AButton>
+      </div>
+    </template>
+
+    <div class="co-anime-sb-shell" data-testid="anime-storyboard-modal">
       <!-- Top Episode & Action Bar -->
       <header class="co-anime-sb-topbar">
         <div class="co-anime-sb-proj-controls">
@@ -1120,7 +1405,13 @@ async function handleSyncAndRenderEpisode() {
         </div>
 
         <div class="co-anime-sb-top-actions">
-          <AButton size="small" @click="emit('open-cast')">
+          <AButton
+            size="small"
+            type="primary"
+            ghost
+            data-testid="storyboard-open-cast-btn"
+            @click="emit('open-cast', { category: 'character', startNew: false })"
+          >
             <template #icon><PhUserFocus :size="14" /></template>
             {{ t("anime.openCastStudioBtn") }}（{{ castItems.length }}）
           </AButton>
@@ -1141,629 +1432,944 @@ async function handleSyncAndRenderEpisode() {
       </header>
 
       <div class="co-anime-sb-scroll-body">
-        <!-- Global Production Config Strip -->
-        <section class="co-anime-sb-global-bar">
-          <div class="co-anime-sb-mini-field">
-            <span>2D 画风</span>
-            <ASelect
-              v-model:value="project.anime_style"
-              size="small"
-              :dropdown-match-select-width="false"
-            >
-              <ASelectOption value="jp_cel">日系赛璐璐</ASelectOption>
-              <ASelectOption value="cn_cinematic">国漫厚涂光影</ASelectOption>
-            </ASelect>
-          </div>
-          <div class="co-anime-sb-mini-field">
-            <span>画幅</span>
-            <ASelect
-              v-model:value="project.aspect_ratio"
-              size="small"
-              :dropdown-match-select-width="false"
-            >
-              <ASelectOption value="16:9">16:9 横屏番剧</ASelectOption>
-              <ASelectOption value="9:16">9:16 竖屏漫剧</ASelectOption>
-            </ASelect>
-          </div>
-          <div class="co-anime-sb-mini-field">
-            <span>关键帧引擎</span>
-            <ASelect
-              v-model:value="project.keyframe_engine"
-              size="small"
-              :dropdown-match-select-width="false"
-            >
-              <ASelectOption value="qwen21">Qwen-Image-2.1</ASelectOption>
-              <ASelectOption value="minimax_h3">MiniMax-H3</ASelectOption>
-            </ASelect>
-          </div>
-          <div class="co-anime-sb-mini-field">
-            <span>视频路由</span>
-            <ASelect
-              v-model:value="project.video_engine"
-              size="small"
-              :dropdown-match-select-width="false"
-            >
-              <ASelectOption value="wan_hybrid">旗舰智能路由（推荐）</ASelectOption>
-              <ASelectOption value="anisora_v32">Index-AniSora V3.2</ASelectOption>
-              <ASelectOption value="wan22_s2v">Wan2.2-S2V 14B</ASelectOption>
-              <ASelectOption value="infinitetalk">InfiniteTalk</ASelectOption>
-              <ASelectOption value="ltx23">LTX-2.3 22B（懒加载）</ASelectOption>
-              <ASelectOption value="parallax_25d">2.5D 轻动态视差</ASelectOption>
-            </ASelect>
-          </div>
-          <div class="co-anime-sb-mini-field">
-            <span>显存/内存协同</span>
-            <ASelect
-              v-model:value="project.precision_mode"
-              size="small"
-              :dropdown-match-select-width="false"
-            >
-              <ASelectOption value="auto">自动自适应</ASelectOption>
-              <ASelectOption value="bf16_hybrid">强制 BF16 内存卸载</ASelectOption>
-              <ASelectOption value="fp8_fast">FP8 极速省显存</ASelectOption>
-            </ASelect>
-          </div>
-          <div class="co-anime-sb-mini-field">
-            <span>拟音 SFX</span>
-            <ASelect
-              v-model:value="project.sfx_engine"
-              size="small"
-              :dropdown-match-select-width="false"
-            >
-              <ASelectOption value="auto">自动选择</ASelectOption>
-              <ASelectOption value="hunyuan_foley">HunyuanVideo-Foley</ASelectOption>
-              <ASelectOption value="mmaudio_v2">MMAudio V2</ASelectOption>
-              <ASelectOption value="off">关闭 AI 拟音</ASelectOption>
-            </ASelect>
-          </div>
-          <div class="co-anime-sb-mini-field">
-            <span>2D 超分</span>
-            <ASelect
-              v-model:value="project.upscale_mode"
-              size="small"
-              :dropdown-match-select-width="false"
-            >
-              <ASelectOption value="anime_2x_sharp">2x-AnimeSharpV4（推荐）</ASelectOption>
-              <ASelectOption value="flashvsr_plus">FlashVSR+（扩散超分）</ASelectOption>
-              <ASelectOption value="none">关闭超分</ASelectOption>
-            </ASelect>
-          </div>
-          <div class="co-anime-sb-mini-field">
-            <span>字幕模式</span>
-            <ASelect
-              v-model:value="project.subtitle_mode"
-              size="small"
-              :dropdown-match-select-width="false"
-            >
-              <ASelectOption value="bilingual_zh_ja">中日双语</ASelectOption>
-              <ASelectOption value="zh">仅中文</ASelectOption>
-              <ASelectOption value="ja">仅日文</ASelectOption>
-              <ASelectOption value="none">关闭字幕</ASelectOption>
-            </ASelect>
-          </div>
-        <div class="co-anime-sb-toggles">
-          <label>
-            <ASwitch v-model:checked="project.deflicker_enabled" size="small" />
-            <span>去闪烁</span>
-          </label>
-          <label>
-            <ASwitch v-model:checked="project.subtitle_burn_in" size="small" />
-            <span>烧录字幕</span>
-          </label>
-          <label>
-            <ASwitch v-model:checked="project.export_stems_pack" size="small" />
-            <span>导出分轨</span>
-          </label>
-        </div>
-      </section>
-
-      <!-- Collapsible AI Director Script Breakdown -->
-      <section class="co-anime-sb-director-box">
-        <div class="co-anime-sb-director-head">
-          <div class="co-anime-sb-director-title">
-            <PhSparkle :size="15" weight="duotone" />
-            <strong>{{ t("anime.directorSectionTitle") }}</strong>
-            <ATag :bordered="false" color="blue" class="co-anime-sb-director-tag">
-              自动拆解画面、运镜、中日双语对白、情绪、SFX 与 BGM
-            </ATag>
-          </div>
-          <AButton
-            size="small"
-            type="link"
-            @click="directorCollapsed = !directorCollapsed"
-          >
-            {{ directorCollapsed ? "展开剧本区" : "收起" }}
-          </AButton>
-        </div>
-
-        <div v-if="!directorCollapsed" class="co-anime-sb-director-body">
-          <AInput.TextArea
-            v-model:value="project.story_outline"
-            :rows="3"
-            placeholder="粘贴你的动漫大纲、漫剧剧本或小说片段。例如：雨夜霓虹天台上，银发少女林渊拔出太刀迎战宿敌，两人激烈对峙后少女纵身跃起一剑破风..."
-          />
-          <div class="co-anime-sb-director-bar">
-            <label class="co-anime-sb-inline-ctrl">
-              <span>分镜数</span>
-              <AInputNumber
-                v-model:value="directorShotCount"
-                size="small"
-                :min="2"
-                :max="16"
-                style="width: 68px"
-              />
-            </label>
-            <div class="co-anime-sb-inline-ctrl">
-              <span>台词语言</span>
+        <!-- Core Beginner Global Config Bar (3 intuitive essentials + Collapsible Advanced Drawer) -->
+        <section class="co-anime-sb-global-card">
+          <div class="co-anime-sb-core-row">
+            <div class="co-anime-sb-mini-field">
+              <span class="co-sb-label-row">
+                <span>2D 画风</span>
+                <ColabOneHelpBadge
+                  title="2D 画风怎么选？"
+                  content="决定整集动漫的视觉绘画风格，后台会自动加入画风约束避免变成 3D 塑料感。"
+                  :items="[
+                    { label: '日系赛璐璐', desc: '最经典的日本 TV 番剧风格：线条锐利清晰、色块平涂干净明快（类似常见热血/日常日漫）。' },
+                    { label: '国漫厚涂光影', desc: '精致国漫电影/壁纸风格：层层笔触与光影渐变、大片打光和氛围感强。' }
+                  ]"
+                  tip="新手推荐：想线条最稳不易糊，直接选默认的「日系赛璐璐」。"
+                />
+              </span>
               <ASelect
-                v-model:value="directorLanguage"
+                v-model:value="project.anime_style"
                 size="small"
-                style="width: 120px"
+                :dropdown-match-select-width="false"
+              >
+                <ASelectOption value="jp_cel">日系赛璐璐（清晰线稿 · 经典日漫风）</ASelectOption>
+                <ASelectOption value="cn_cinematic">国漫厚涂光影（精致光影 · 电影质感）</ASelectOption>
+              </ASelect>
+            </div>
+
+            <div class="co-anime-sb-mini-field">
+              <span class="co-sb-label-row">
+                <span>画幅</span>
+                <ColabOneHelpBadge
+                  title="视频画幅比例"
+                  :items="[
+                    { label: '16:9 横屏番剧', desc: '电脑/电视/B站/YouTube 常见横屏动画比例（1920×1080）。' },
+                    { label: '9:16 竖屏漫剧', desc: '抖音/小红书/短视频平台全屏竖版漫剧比例（1080×1920）。' }
+                  ]"
+                />
+              </span>
+              <ASelect
+                v-model:value="project.aspect_ratio"
+                size="small"
+                :dropdown-match-select-width="false"
+              >
+                <ASelectOption value="16:9">16:9 横屏番剧</ASelectOption>
+                <ASelectOption value="9:16">9:16 竖屏漫剧</ASelectOption>
+              </ASelect>
+            </div>
+
+            <div class="co-anime-sb-mini-field">
+              <span class="co-sb-label-row">
+                <span>字幕模式</span>
+                <ColabOneHelpBadge
+                  title="动漫描边字幕显示方式"
+                  content="控制成品视频里的双语/单语字幕样式，会自动避开手机和横屏安全区。"
+                />
+              </span>
+              <ASelect
+                v-model:value="project.subtitle_mode"
+                size="small"
                 :dropdown-match-select-width="false"
               >
                 <ASelectOption value="bilingual_zh_ja">中日双语</ASelectOption>
-                <ASelectOption value="zh">中文国漫</ASelectOption>
-                <ASelectOption value="ja">日语日番</ASelectOption>
+                <ASelectOption value="zh">仅中文</ASelectOption>
+                <ASelectOption value="ja">仅日文</ASelectOption>
+                <ASelectOption value="none">关闭字幕</ASelectOption>
               </ASelect>
             </div>
-            <div class="co-anime-sb-inline-ctrl">
-              <span>导演模型</span>
+
+            <div class="co-sb-adv-trigger-col">
+              <button
+                type="button"
+                class="co-sb-adv-toggle-btn"
+                :class="{ 'is-open': globalAdvancedOpen }"
+                data-testid="storyboard-global-advanced-toggle"
+                @click="globalAdvancedOpen = !globalAdvancedOpen"
+              >
+                <PhSlidersHorizontal :size="14" />
+                <span>高级配置</span>
+                <PhCaretDown v-if="globalAdvancedOpen" :size="12" />
+                <PhCaretRight v-else :size="12" />
+              </button>
+              <span class="co-sb-adv-summary" :title="globalAdvancedSummary">
+                {{ globalAdvancedSummary }}
+              </span>
+            </div>
+          </div>
+
+          <!-- Collapsible Global Advanced Settings -->
+          <div
+            v-if="globalAdvancedOpen"
+            class="co-anime-sb-global-advanced"
+            data-testid="storyboard-global-advanced-body"
+          >
+            <div class="co-anime-sb-mini-field">
+              <span class="co-sb-label-row">
+                <span>关键帧引擎</span>
+                <ColabOneHelpBadge
+                  title="什么是关键帧引擎？"
+                  content="每个镜头动起来之前，先画出第一张高精度 2D 定格画面（关键帧）。"
+                  :items="[
+                    { label: 'Qwen-Image-2.1（推荐）', desc: '云端开源，2D 线条极佳，支持多张定妆照同时锁脸。' },
+                    { label: 'MiniMax-H3', desc: '云端 6 步极速出图，多人同框构图稳。' },
+                    { label: 'FLUX.2 [dev]', desc: '云端开源，更偏电影厚涂与丰富光影细节。' },
+                    { label: 'Seedream / OpenAI API', desc: '零 GPU 官方 API，不开显卡也能先预览精修每条分镜关键帧！' }
+                  ]"
+                />
+              </span>
               <ASelect
-                v-model:value="directorProvider"
+                v-model:value="project.keyframe_engine"
                 size="small"
-                style="width: 204px"
                 :dropdown-match-select-width="false"
               >
-                <ASelectOption value="auto" :disabled="externalApiDisabled">
-                  自动（优先已配 LLM）
+                <ASelectOption value="qwen21">Qwen-Image-2.1（云端默认）</ASelectOption>
+                <ASelectOption value="minimax_h3">MiniMax-H3（云端极速）</ASelectOption>
+                <ASelectOption value="colab_flux2">FLUX.2 [dev]（云端厚涂）</ASelectOption>
+                <ASelectOption
+                  v-if="!externalApiDisabled"
+                  value="api_volcengine"
+                >
+                  火山方舟 Seedream（零 GPU API）
                 </ASelectOption>
-                <ASelectOption value="openai" :disabled="externalApiDisabled">
-                  OpenAI
+                <ASelectOption
+                  v-if="!externalApiDisabled"
+                  value="api_openai"
+                >
+                  OpenAI 官方/兼容（零 GPU API）
                 </ASelectOption>
-                <ASelectOption value="volcengine" :disabled="externalApiDisabled">
-                  火山引擎 Ark
-                </ASelectOption>
-                <ASelectOption value="offline">内置离线拆解</ASelectOption>
               </ASelect>
             </div>
+
+            <div class="co-anime-sb-mini-field">
+              <span class="co-sb-label-row">
+                <span>视频路由</span>
+                <ColabOneHelpBadge
+                  title="视频路由策略是什么意思？"
+                  content="不同镜头最擅长的 AI 视频模型不同。选「旗舰智能路由」时，系统会自动把打斗分给 AniSora、单人说话分给 Wan2.2-S2V、双人对话分给 InfiniteTalk，省心又稳。"
+                />
+              </span>
+              <ASelect
+                v-model:value="project.video_engine"
+                size="small"
+                :dropdown-match-select-width="false"
+              >
+                <ASelectOption value="wan_hybrid">旗舰智能路由（推荐）</ASelectOption>
+                <ASelectOption value="anisora_v32">Index-AniSora V3.2</ASelectOption>
+                <ASelectOption value="wan22_s2v">Wan2.2-S2V 14B</ASelectOption>
+                <ASelectOption value="infinitetalk">InfiniteTalk</ASelectOption>
+                <ASelectOption value="ltx23">LTX-2.3 22B（懒加载）</ASelectOption>
+                <ASelectOption value="parallax_25d">2.5D 轻动态视差</ASelectOption>
+              </ASelect>
+            </div>
+
+            <div class="co-anime-sb-mini-field">
+              <span class="co-sb-label-row">
+                <span>显存/内存协同</span>
+                <ColabOneHelpBadge
+                  title="显存与内存协同卸载"
+                  content="自动根据你当前的 Colab GPU 显存大小切换满血 BF16 或省显存 FP8 精度，防止爆显存报错。一般保持「自动自适应」即可。"
+                />
+              </span>
+              <ASelect
+                v-model:value="project.precision_mode"
+                size="small"
+                :dropdown-match-select-width="false"
+              >
+                <ASelectOption value="auto">自动自适应（推荐）</ASelectOption>
+                <ASelectOption value="bf16_hybrid">强制 BF16 内存卸载</ASelectOption>
+                <ASelectOption value="fp8_fast">FP8 极速省显存</ASelectOption>
+              </ASelect>
+            </div>
+
+            <div class="co-anime-sb-mini-field">
+              <span class="co-sb-label-row">
+                <span>拟音 SFX</span>
+                <ColabOneHelpBadge
+                  title="什么是拟音 SFX（Foley）？"
+                  content="AI 根据画面自动配上的环境声与动作音效（如下雨声、拔剑金属声、脚步声），让动漫更有临场感。"
+                />
+              </span>
+              <ASelect
+                v-model:value="project.sfx_engine"
+                size="small"
+                :dropdown-match-select-width="false"
+              >
+                <ASelectOption value="auto">自动选择（推荐）</ASelectOption>
+                <ASelectOption value="hunyuan_foley">HunyuanVideo-Foley</ASelectOption>
+                <ASelectOption value="mmaudio_v2">MMAudio V2</ASelectOption>
+                <ASelectOption value="off">关闭 AI 拟音</ASelectOption>
+              </ASelect>
+            </div>
+
+            <div class="co-anime-sb-mini-field">
+              <span class="co-sb-label-row">
+                <span>2D 超分</span>
+                <ColabOneHelpBadge
+                  title="什么是 2D 超分（画质放大）？"
+                  content="把视频模型生成的画面高清放大到 1080P，同时修复模糊边缘。"
+                  :items="[
+                    { label: '2x-AnimeSharpV4（推荐）', desc: '专为日漫赛璐璐优化，保护清晰线条不锯齿、速度极快。' },
+                    { label: 'FlashVSR+ 扩散超分', desc: '偏国漫电影厚涂风格可选，光影质感更细腻但耗时稍长。' }
+                  ]"
+                />
+              </span>
+              <ASelect
+                v-model:value="project.upscale_mode"
+                size="small"
+                :dropdown-match-select-width="false"
+              >
+                <ASelectOption value="anime_2x_sharp">2x-AnimeSharpV4（推荐）</ASelectOption>
+                <ASelectOption value="flashvsr_plus">FlashVSR+（扩散超分）</ASelectOption>
+                <ASelectOption value="none">关闭超分</ASelectOption>
+              </ASelect>
+            </div>
+
+            <div class="co-anime-sb-toggles">
+              <div class="co-anime-sb-toggle-item">
+                <label>
+                  <ASwitch v-model:checked="project.deflicker_enabled" size="small" />
+                  <span>去闪烁</span>
+                </label>
+                <ColabOneHelpBadge
+                  title="2D 去闪烁（Deflicker）"
+                  content="平滑消除 AI 动画帧与帧之间色块和线条轻微抖动，建议保持开启。"
+                />
+              </div>
+              <div class="co-anime-sb-toggle-item">
+                <label>
+                  <ASwitch v-model:checked="project.subtitle_burn_in" size="small" />
+                  <span>烧录字幕</span>
+                </label>
+                <ColabOneHelpBadge
+                  title="硬烧录动漫字幕"
+                  content="开启后直接把动漫描边字幕压进 MP4 视频画面里，手机和网页播放都能直接看到。"
+                />
+              </div>
+              <div class="co-anime-sb-toggle-item">
+                <label>
+                  <ASwitch v-model:checked="project.export_stems_pack" size="small" />
+                  <span>导出分轨</span>
+                </label>
+                <ColabOneHelpBadge
+                  title="导出单镜与四轨分轨音频"
+                  content="除了整集成片 MP4 外，顺便打包每个独立镜头和「人声 / 音效 / 背景音乐」分轨 WAV，方便你导进剪映/PR 做二次精剪。"
+                />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Collapsible AI Director Script Breakdown -->
+        <section class="co-anime-sb-director-box">
+          <div class="co-anime-sb-director-head">
+            <div class="co-anime-sb-director-title">
+              <PhSparkle :size="15" weight="duotone" class="co-sb-accent-icon" />
+              <strong>{{ t("anime.directorSectionTitle") }}</strong>
+              <ColabOneHelpBadge
+                title="AI 导演一键拆解剧本"
+                content="把你的故事大纲或小说片段贴进来，AI 会自动帮你拆成多个分镜，写好每个镜头的画面、对白、情绪和配乐；就算没配置第三方 API 也可以离线拆解。"
+              />
+              <ATag :bordered="false" color="blue" class="co-anime-sb-director-tag">
+                自动拆解画面、运镜、中日双语对白、情绪、SFX 与 BGM
+              </ATag>
+            </div>
             <AButton
-              type="primary"
               size="small"
-              :loading="directorLoading"
-              @click="handleDirectorBreakdown"
+              type="link"
+              @click="directorCollapsed = !directorCollapsed"
             >
-              <template #icon><PhMagicWand :size="14" /></template>
-              {{ t("anime.directorRunBtn") }}
+              {{ directorCollapsed ? "展开剧本区" : "收起" }}
+            </AButton>
+          </div>
+
+          <div v-if="!directorCollapsed" class="co-anime-sb-director-body">
+            <!-- Quick 1-Click Story Inspiration Chips for Beginners -->
+            <div class="co-sb-story-chips-row">
+              <span class="co-sb-story-chips-label">试试示例故事：</span>
+              <button
+                v-for="(preset, pIdx) in storyPresets"
+                :key="pIdx"
+                type="button"
+                class="co-sb-story-chip"
+                @click="applyStoryPreset(preset)"
+              >
+                {{ preset.title }}
+              </button>
+              <AButton
+                v-if="!externalApiDisabled"
+                size="small"
+                type="link"
+                :loading="aiStoriesLoading"
+                @click="handleAIStoryIdeas"
+              >
+                <template #icon><PhSparkle :size="12" /></template>
+                AI 换一批故事灵感
+              </AButton>
+            </div>
+
+            <AInput.TextArea
+              v-model:value="project.story_outline"
+              :rows="3"
+              placeholder="粘贴你的动漫大纲、漫剧剧本或小说片段（也可以直接点上方「试试示例故事」一键体验）"
+            />
+            <div class="co-anime-sb-director-bar">
+              <label class="co-anime-sb-inline-ctrl">
+                <span>分镜数</span>
+                <AInputNumber
+                  v-model:value="directorShotCount"
+                  size="small"
+                  :min="2"
+                  :max="16"
+                  style="width: 68px"
+                />
+              </label>
+              <div class="co-anime-sb-inline-ctrl">
+                <span>台词语言</span>
+                <ASelect
+                  v-model:value="directorLanguage"
+                  size="small"
+                  style="width: 120px"
+                  :dropdown-match-select-width="false"
+                >
+                  <ASelectOption value="bilingual_zh_ja">中日双语</ASelectOption>
+                  <ASelectOption value="zh">中文国漫</ASelectOption>
+                  <ASelectOption value="ja">日语日番</ASelectOption>
+                </ASelect>
+              </div>
+              <div class="co-anime-sb-inline-ctrl">
+                <span class="co-sb-label-row">
+                  <span>导演模型</span>
+                  <ColabOneHelpBadge
+                    title="导演拆镜模型"
+                    content="选择谁来帮你的故事拆成分镜脚本：配置了 OpenAI 或火山方舟时会用大模型智能编剧，没配置时自动用内置离线拆解。"
+                  />
+                </span>
+                <ASelect
+                  v-model:value="directorProvider"
+                  size="small"
+                  style="width: 190px"
+                  :dropdown-match-select-width="false"
+                >
+                  <ASelectOption value="auto" :disabled="externalApiDisabled">
+                    自动（优先已配 LLM）
+                  </ASelectOption>
+                  <ASelectOption value="openai" :disabled="externalApiDisabled">
+                    OpenAI
+                  </ASelectOption>
+                  <ASelectOption value="volcengine" :disabled="externalApiDisabled">
+                    火山引擎 Ark
+                  </ASelectOption>
+                  <ASelectOption value="offline">内置离线拆解</ASelectOption>
+                </ASelect>
+              </div>
+              <AButton
+                type="primary"
+                size="small"
+                :loading="directorLoading"
+                @click="handleDirectorBreakdown"
+              >
+                <template #icon><PhMagicWand :size="14" /></template>
+                {{ t("anime.directorRunBtn") }}
+              </AButton>
+            </div>
+          </div>
+        </section>
+
+        <!-- Scene Continuous BGM Strip -->
+        <section v-if="project.scenes[0]" class="co-anime-sb-bgm-strip">
+          <div class="co-anime-sb-bgm-label">
+            <PhMusicNotes :size="15" weight="duotone" />
+            <strong>场景背景音乐 BGM</strong>
+            <ColabOneHelpBadge
+              title="场景连续背景音乐"
+              content="贯穿整个场景的连续纯音乐配乐，角色开口说话时系统会自动把背景音乐压低（专业闪避混音），不会盖住人声。"
+            />
+          </div>
+          <ASelect
+            v-model:value="project.scenes[0].bgm_mode"
+            size="small"
+            style="width: 196px"
+            :dropdown-match-select-width="false"
+          >
+            <ASelectOption value="ace_step_1_5">
+              AI 自动作曲（推荐）
+            </ASelectOption>
+            <ASelectOption value="custom_audio">上传自定义音乐</ASelectOption>
+            <ASelectOption value="none">无背景音乐</ASelectOption>
+          </ASelect>
+          <AInput
+            v-if="project.scenes[0].bgm_mode === 'ace_step_1_5'"
+            v-model:value="project.scenes[0].bgm_prompt"
+            size="small"
+            class="co-anime-sb-bgm-input"
+            placeholder="配乐风格，如：emotional piano and strings, anime soundtrack, instrumental"
+          />
+          <label
+            v-if="project.scenes[0].bgm_mode === 'ace_step_1_5'"
+            class="co-anime-sb-inline-ctrl"
+          >
+            <span class="co-sb-label-row">
+              <span>节奏 BPM</span>
+              <ColabOneHelpBadge
+                title="BPM（每分钟节拍数）"
+                content="数字越小越舒缓抒情（如 75-95），数字越大越紧凑热血（如 120-160）。"
+              />
+            </span>
+            <AInputNumber
+              v-model:value="project.scenes[0].bgm_bpm"
+              size="small"
+              :min="50"
+              :max="200"
+              style="width: 68px"
+            />
+          </label>
+          <div
+            v-if="project.scenes[0].bgm_mode === 'custom_audio'"
+            class="co-anime-sb-inline-ctrl"
+            style="flex: 1"
+          >
+            <AButton size="small" @click="bgmUploadInputRef?.click()">
+              <template #icon><PhUploadSimple :size="13" /></template>
+              选择音频文件
+            </AButton>
+            <AButton
+              size="small"
+              type="primary"
+              ghost
+              @click="openAudioLibraryForBgm"
+            >
+              <template #icon><PhMusicNotes :size="13" /></template>
+              {{ t("audioLib.pickFromLibraryBtn") }}
+            </AButton>
+            <span class="co-anime-sb-muted">
+              {{ project.scenes[0].bgm_filename || "未选择" }}
+            </span>
+          </div>
+          <input
+            ref="bgmUploadInputRef"
+            type="file"
+            accept="audio/*"
+            style="display: none"
+            @change="onCustomBgmUploadChange"
+          />
+        </section>
+
+        <!-- Storyboard Shot List Toolbar -->
+        <div class="co-anime-sb-shots-head">
+          <div class="co-anime-sb-shots-meta">
+            <PhFilmSlate :size="16" weight="duotone" />
+            <strong>分镜时间线（共 {{ project.shots.length }} 镜 · 预估约 {{ totalEstimatedSeconds.toFixed(1) }} 秒）</strong>
+          </div>
+          <div class="co-anime-sb-shots-actions">
+            <AButton
+              size="small"
+              :loading="batchKfLoading"
+              @click="handleBatchGenerateMissingKeyframes"
+            >
+              <template #icon><PhImage :size="14" /></template>
+              {{ t("anime.batchKeyframeBtn") }}
+            </AButton>
+            <AButton size="small" type="primary" ghost @click="addShot">
+              <template #icon><PhPlus :size="14" /></template>
+              {{ t("anime.addShotBtn") }}
             </AButton>
           </div>
         </div>
-      </section>
 
-      <!-- Scene Continuous BGM Strip -->
-      <section v-if="project.scenes[0]" class="co-anime-sb-bgm-strip">
-        <div class="co-anime-sb-bgm-label">
-          <PhMusicNotes :size="15" weight="duotone" />
-          <strong>场景连续 BGM</strong>
-        </div>
-        <ASelect
-          v-model:value="project.scenes[0].bgm_mode"
-          size="small"
-          style="width: 205px"
-          :dropdown-match-select-width="false"
-        >
-          <ASelectOption value="ace_step_1_5">
-            ACE-Step v1.5 原生作曲
-          </ASelectOption>
-          <ASelectOption value="custom_audio">上传自定义 BGM</ASelectOption>
-          <ASelectOption value="none">无背景音乐</ASelectOption>
-        </ASelect>
-        <AInput
-          v-if="project.scenes[0].bgm_mode === 'ace_step_1_5'"
-          v-model:value="project.scenes[0].bgm_prompt"
-          size="small"
-          class="co-anime-sb-bgm-input"
-          placeholder="配乐风格提示词，如：epic anime orchestral battle theme, strings and taiko, instrumental"
-        />
-        <label
-          v-if="project.scenes[0].bgm_mode === 'ace_step_1_5'"
-          class="co-anime-sb-inline-ctrl"
-        >
-          <span>BPM</span>
-          <AInputNumber
-            v-model:value="project.scenes[0].bgm_bpm"
-            size="small"
-            :min="50"
-            :max="200"
-            style="width: 68px"
-          />
-        </label>
-        <div
-          v-if="project.scenes[0].bgm_mode === 'custom_audio'"
-          class="co-anime-sb-inline-ctrl"
-          style="flex: 1"
-        >
-          <AButton size="small" @click="bgmUploadInputRef?.click()">
-            <template #icon><PhUploadSimple :size="13" /></template>
-            选择音频文件
-          </AButton>
-          <AButton
-            size="small"
-            type="primary"
-            ghost
-            @click="openAudioLibraryForBgm"
+        <!-- Shot Cards List -->
+        <div class="co-anime-sb-shots-scroll">
+          <article
+            v-for="(shot, sIdx) in project.shots"
+            :key="shot.shot_id + '_' + sIdx"
+            class="co-anime-shot-card"
           >
-            <template #icon><PhMusicNotes :size="13" /></template>
-            {{ t("audioLib.pickFromLibraryBtn") }}
-          </AButton>
-          <span class="co-anime-sb-muted">
-            {{ project.scenes[0].bgm_filename || "未选择" }}
-          </span>
-        </div>
-        <input
-          ref="bgmUploadInputRef"
-          type="file"
-          accept="audio/*"
-          style="display: none"
-          @change="onCustomBgmUploadChange"
-        />
-      </section>
-
-      <!-- Storyboard Shot List Toolbar -->
-      <div class="co-anime-sb-shots-head">
-        <div class="co-anime-sb-shots-meta">
-          <PhFilmSlate :size="16" weight="duotone" />
-          <strong>分镜时间线（共 {{ project.shots.length }} 镜 · 预估约 {{ totalEstimatedSeconds.toFixed(1) }} 秒）</strong>
-        </div>
-        <div class="co-anime-sb-shots-actions">
-          <AButton
-            size="small"
-            :loading="batchKfLoading"
-            :disabled="!canUseGpu"
-            @click="handleBatchGenerateMissingKeyframes"
-          >
-            <template #icon><PhImage :size="14" /></template>
-            {{ t("anime.batchKeyframeBtn") }}
-          </AButton>
-          <AButton size="small" type="primary" ghost @click="addShot">
-            <template #icon><PhPlus :size="14" /></template>
-            {{ t("anime.addShotBtn") }}
-          </AButton>
-        </div>
-      </div>
-
-      <!-- Shot Cards List -->
-      <div class="co-anime-sb-shots-scroll">
-        <article
-          v-for="(shot, sIdx) in project.shots"
-          :key="shot.shot_id + '_' + sIdx"
-          class="co-anime-shot-card"
-        >
-          <!-- Left Visual Keyframe Preview Column -->
-          <div class="co-anime-shot-visual">
-            <div class="co-anime-shot-badge-row">
-              <ATag color="blue" :bordered="false">
-                #{{ sIdx + 1 }} · {{ shot.shot_id }}
-              </ATag>
-              <div class="co-anime-shot-order-btns">
-                <AButton
-                  size="small"
-                  type="text"
-                  :disabled="sIdx === 0"
-                  @click="moveShot(sIdx, -1)"
-                >
-                  <template #icon><PhArrowUp :size="12" /></template>
-                </AButton>
-                <AButton
-                  size="small"
-                  type="text"
-                  :disabled="sIdx === project.shots.length - 1"
-                  @click="moveShot(sIdx, 1)"
-                >
-                  <template #icon><PhArrowDown :size="12" /></template>
-                </AButton>
-                <AButton
-                  size="small"
-                  type="text"
-                  @click="duplicateShot(sIdx)"
-                >
-                  <template #icon><PhCopy :size="12" /></template>
-                </AButton>
-                <AButton
-                  size="small"
-                  type="text"
-                  danger
-                  @click="removeShot(sIdx)"
-                >
-                  <template #icon><PhTrash :size="12" /></template>
-                </AButton>
-              </div>
-            </div>
-
-            <div class="co-anime-kf-frame">
-              <img
-                v-if="shot.start_keyframe"
-                :src="shot.start_keyframe"
-                :alt="shot.title"
-                class="co-anime-kf-img"
-                @click="previewImageUrl = shot.start_keyframe || ''"
-              />
-              <div v-else class="co-anime-kf-placeholder">
-                <PhImage :size="24" />
-                <span>待生成 2D 首帧关键帧</span>
-              </div>
-            </div>
-
-            <div class="co-anime-kf-btn-row">
-              <AButton
-                size="small"
-                type="primary"
-                ghost
-                :loading="Boolean(shotBusyMap[shot.shot_id])"
-                :disabled="!canUseGpu"
-                @click="handleGenerateShotKeyframe(sIdx, 'start')"
-              >
-                <template #icon><PhMagicWand :size="12" /></template>
-                {{ t("anime.genKeyframeBtn") }}
-              </AButton>
-              <AButton
-                size="small"
-                :disabled="!canUseGpu || !shot.start_keyframe"
-                @click="openSurgicalEditModal(sIdx, 'start')"
-              >
-                <template #icon><PhPencilSimple :size="12" /></template>
-                {{ t("anime.editKeyframeBtn") }}
-              </AButton>
-              <AButton
-                size="small"
-                @click="triggerKeyframeUpload(sIdx, 'start')"
-              >
-                <template #icon><PhUploadSimple :size="12" /></template>
-              </AButton>
-            </div>
-
-            <!-- Optional End Keyframe (for FLF2V Start+End interpolation) -->
-            <div
-              v-if="shot.shot_type === 'action_flf2v'"
-              class="co-anime-end-kf-box"
-            >
-              <div class="co-anime-end-kf-head">
-                <span>尾帧（FLF2V 首尾帧控制）</span>
-                <div class="co-anime-end-kf-actions">
+            <!-- Left Visual Keyframe Preview Column -->
+            <div class="co-anime-shot-visual">
+              <div class="co-anime-shot-badge-row">
+                <ATag color="blue" :bordered="false">
+                  #{{ sIdx + 1 }} · {{ shot.shot_id }}
+                </ATag>
+                <div class="co-anime-shot-order-btns">
                   <AButton
                     size="small"
-                    type="link"
-                    :disabled="!canUseGpu"
-                    @click="openSurgicalEditModal(sIdx, 'end')"
+                    type="text"
+                    :disabled="sIdx === 0"
+                    @click="moveShot(sIdx, -1)"
                   >
-                    AI 生成尾帧
+                    <template #icon><PhArrowUp :size="12" /></template>
                   </AButton>
                   <AButton
                     size="small"
-                    type="link"
-                    @click="triggerKeyframeUpload(sIdx, 'end')"
+                    type="text"
+                    :disabled="sIdx === project.shots.length - 1"
+                    @click="moveShot(sIdx, 1)"
                   >
-                    上传
+                    <template #icon><PhArrowDown :size="12" /></template>
+                  </AButton>
+                  <AButton
+                    size="small"
+                    type="text"
+                    @click="duplicateShot(sIdx)"
+                  >
+                    <template #icon><PhCopy :size="12" /></template>
+                  </AButton>
+                  <AButton
+                    size="small"
+                    type="text"
+                    danger
+                    @click="removeShot(sIdx)"
+                  >
+                    <template #icon><PhTrash :size="12" /></template>
                   </AButton>
                 </div>
               </div>
-              <img
-                v-if="shot.end_keyframe"
-                :src="shot.end_keyframe"
-                alt="尾帧"
-                class="co-anime-kf-img is-small"
-                @click="previewImageUrl = shot.end_keyframe || ''"
-              />
-            </div>
-          </div>
 
-          <!-- Right Shot Configuration Column -->
-          <div class="co-anime-shot-config">
-            <div class="co-anime-shot-row-4">
-              <div class="co-anime-sb-mini-field">
-                <span>镜头类型与路由</span>
-                <ASelect
-                  v-model:value="shot.shot_type"
-                  size="small"
-                  :dropdown-match-select-width="false"
-                >
-                  <ASelectOption
-                    v-for="opt in shotTypeOptions"
-                    :key="opt.value"
-                    :value="opt.value"
-                  >
-                    {{ opt.label }}
-                  </ASelectOption>
-                </ASelect>
+              <div class="co-anime-kf-frame">
+                <img
+                  v-if="shot.start_keyframe"
+                  :src="shot.start_keyframe"
+                  :alt="shot.title"
+                  class="co-anime-kf-img"
+                  @click="lightboxActiveKey = `start-${sIdx}`"
+                />
+                <div v-else class="co-anime-kf-placeholder">
+                  <PhImage :size="24" />
+                  <span>待生成 2D 首帧关键帧</span>
+                </div>
               </div>
 
-              <div class="co-anime-sb-mini-field">
-                <span>出场角色（绑定定妆照）</span>
-                <ASelect
-                  v-model:value="shot.cast_ids"
-                  mode="multiple"
-                  size="small"
-                  placeholder="选择角色"
-                  :max-tag-count="2"
-                  :dropdown-match-select-width="false"
-                >
-                  <ASelectOption
-                    v-for="c in characterCast"
-                    :key="c.id"
-                    :value="c.id"
-                  >
-                    {{ c.name }}
-                  </ASelectOption>
-                </ASelect>
-              </div>
-
-              <div class="co-anime-sb-mini-field">
-                <span>背景场景（可选）</span>
-                <ASelect
-                  v-model:value="shot.scene_cast_id"
-                  size="small"
-                  allow-clear
-                  placeholder="默认场景"
-                  :dropdown-match-select-width="false"
-                >
-                  <ASelectOption
-                    v-for="sc in sceneCast"
-                    :key="sc.id"
-                    :value="sc.id"
-                  >
-                    {{ sc.name }}
-                  </ASelectOption>
-                </ASelect>
-              </div>
-
-              <div class="co-anime-shot-mini-pair">
-                <label class="co-anime-sb-mini-field">
-                  <span>运镜</span>
-                  <AInput
-                    v-model:value="shot.camera_motion"
-                    size="small"
-                    placeholder="slow_push_in"
-                  />
-                </label>
-                <label class="co-anime-sb-mini-field">
-                  <span>时长(秒)</span>
-                  <AInputNumber
-                    v-model:value="shot.duration_seconds"
-                    size="small"
-                    :min="1.5"
-                    :max="12"
-                    :step="0.5"
-                    style="width: 100%"
-                  />
-                </label>
-              </div>
-            </div>
-
-            <label class="co-anime-sb-mini-field">
-              <span>2D 分镜画面与动作提示词</span>
-              <AInput.TextArea
-                v-model:value="shot.visual_prompt"
-                :rows="2"
-                placeholder="描述人物表情、动作、构图和光影，例如：2D anime medium close-up, silver-haired heroine turns toward camera on neon rainy rooftop, dramatic lighting"
-              />
-            </label>
-
-            <!-- Bilingual Dialogue Lines -->
-            <div class="co-anime-shot-dialogue-box">
-              <div class="co-anime-shot-subhead">
-                <span>角色对白与双语字幕（音频优先驱动口型与节奏；添加 2 条即启用双人对手戏）</span>
+              <div class="co-anime-kf-btn-row">
                 <AButton
                   size="small"
-                  type="link"
-                  @click="addDialogueLine(shot)"
+                  type="primary"
+                  ghost
+                  :loading="Boolean(shotBusyMap[shot.shot_id])"
+                  @click="handleGenerateShotKeyframe(sIdx, 'start')"
                 >
-                  <template #icon><PhPlus :size="12" /></template>
-                  添加对白
+                  <template #icon><PhMagicWand :size="12" /></template>
+                  {{ t("anime.genKeyframeBtn") }}
+                </AButton>
+                <AButton
+                  size="small"
+                  :disabled="!shot.start_keyframe"
+                  @click="openSurgicalEditModal(sIdx, 'start')"
+                >
+                  <template #icon><PhPaintBrush :size="12" /></template>
+                  微调 / 局部改图
+                </AButton>
+                <AButton
+                  size="small"
+                  title="上传本地图片作为首帧"
+                  @click="triggerKeyframeUpload(sIdx, 'start')"
+                >
+                  <template #icon><PhUploadSimple :size="12" /></template>
                 </AButton>
               </div>
 
+              <!-- Optional End Keyframe (for FLF2V Start+End interpolation) -->
               <div
-                v-for="(line, dIdx) in shot.dialogues"
-                :key="dIdx"
-                class="co-anime-dialogue-row"
+                v-if="shot.shot_type === 'action_flf2v'"
+                class="co-anime-end-kf-box"
               >
-                <ASelect
-                  :value="line.speaker_id"
-                  size="small"
-                  style="width: 120px"
-                  placeholder="角色"
-                  :dropdown-match-select-width="false"
-                  @change="(val) => onDialogueSpeakerChange(line, String(val))"
-                >
-                  <ASelectOption
-                    v-for="c in characterCast"
-                    :key="c.id"
-                    :value="c.id"
+                <div class="co-anime-end-kf-head">
+                  <span class="co-sb-label-row">
+                    <span>尾帧（首尾帧过渡）</span>
+                    <ColabOneHelpBadge
+                      title="什么是首尾帧（FLF2V）？"
+                      content="同时给定这个镜头的开头画面（首帧）和结束画面（尾帧），AI 会自动生成中间流畅的过渡动画。"
+                    />
+                  </span>
+                  <div class="co-anime-end-kf-actions">
+                    <AButton
+                      size="small"
+                      type="link"
+                      @click="openSurgicalEditModal(sIdx, 'end')"
+                    >
+                      AI 生成/微调尾帧
+                    </AButton>
+                    <AButton
+                      size="small"
+                      type="link"
+                      @click="triggerKeyframeUpload(sIdx, 'end')"
+                    >
+                      上传
+                    </AButton>
+                  </div>
+                </div>
+                <img
+                  v-if="shot.end_keyframe"
+                  :src="shot.end_keyframe"
+                  alt="尾帧"
+                  class="co-anime-kf-img is-small"
+                  @click="lightboxActiveKey = `end-${sIdx}`"
+                />
+              </div>
+            </div>
+
+            <!-- Right Shot Configuration Column (Core Up Front + Per-Card Advanced Drawer) -->
+            <div class="co-anime-shot-config">
+              <!-- Core Row: Cast Selection + Direct "Create Character" Button -->
+              <div class="co-sb-shot-cast-row">
+                <div class="co-anime-sb-mini-field" style="flex: 1">
+                  <span class="co-sb-label-row">
+                    <span>出场角色（绑定定妆照与声优）</span>
+                    <ColabOneHelpBadge
+                      title="绑定出场角色"
+                      content="选中角色库里的主角后，系统会自动带入该角色的多视角定妆照（保持长相与服装一致）以及绑定的声优音色。"
+                    />
+                  </span>
+                  <div class="co-sb-cast-picker-inline">
+                    <ASelect
+                      v-model:value="shot.cast_ids"
+                      mode="multiple"
+                      size="small"
+                      placeholder="从角色库选择出场角色"
+                      :max-tag-count="3"
+                      :dropdown-match-select-width="false"
+                      style="flex: 1"
+                    >
+                      <ASelectOption
+                        v-for="c in characterCast"
+                        :key="c.id"
+                        :value="c.id"
+                      >
+                        {{ c.name }}
+                      </ASelectOption>
+                    </ASelect>
+                    <AButton
+                      size="small"
+                      type="primary"
+                      ghost
+                      data-testid="shot-quick-create-cast-btn"
+                      @click="
+                        emit('open-cast', {
+                          category: 'character',
+                          startNew: true,
+                          targetShotIdx: sIdx,
+                        })
+                      "
+                    >
+                      <template #icon><PhUserPlus :size="13" /></template>
+                      捏新角色
+                    </AButton>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Core Visual Description -->
+              <label class="co-anime-sb-mini-field">
+                <span class="co-sb-label-row">
+                  <span>画面与动作描述</span>
+                  <ColabOneHelpBadge
+                    title="画面描述怎么写效果最好？"
+                    content="用大白话写清「谁 + 在哪 + 做什么动作 + 什么表情/光线」即可，中英文都支持。"
+                  />
+                </span>
+                <AInput.TextArea
+                  v-model:value="shot.visual_prompt"
+                  :rows="2"
+                  placeholder="例如：雨夜霓虹天台上，银发少女缓缓转头望向镜头，风吹起发丝，戏剧化逆光"
+                />
+              </label>
+
+              <!-- Core Bilingual Dialogue Lines -->
+              <div class="co-anime-shot-dialogue-box">
+                <div class="co-anime-shot-subhead">
+                  <span class="co-sb-label-row">
+                    <span>角色对白与字幕（有对白自动配音对口型；加 2 条自动双人对手戏）</span>
+                    <ColabOneHelpBadge
+                      title="音频优先对口型"
+                      content="系统会先按台词合成角色语音，再严格按语音节奏驱动角色嘴巴说话，并自动生成同步字幕。"
+                    />
+                  </span>
+                  <AButton
+                    size="small"
+                    type="link"
+                    @click="addDialogueLine(shot)"
                   >
-                    {{ c.name }}
-                  </ASelectOption>
-                </ASelect>
-                <AInput
-                  v-model:value="line.text_primary"
-                  size="small"
-                  placeholder="主配音台词（中文或日文）"
-                  style="flex: 1.4 1 160px; min-width: 140px"
-                />
-                <AInput
-                  v-model:value="line.text_secondary"
-                  size="small"
-                  placeholder="副双语字幕（可选）"
-                  style="flex: 1.1 1 140px; min-width: 120px"
-                />
-                <AInput
-                  v-model:value="line.emotion_prompt"
-                  size="small"
-                  placeholder="情绪（如：激动/低语）"
-                  style="width: 130px"
-                />
-                <AButton
-                  size="small"
-                  type="text"
-                  danger
-                  @click="shot.dialogues.splice(dIdx, 1)"
-                >
-                  <template #icon><PhTrash :size="12" /></template>
-                </AButton>
-              </div>
-            </div>
+                    <template #icon><PhPlus :size="12" /></template>
+                    添加对白
+                  </AButton>
+                </div>
 
-            <!-- SFX Foley & Procedural Anime Cue Chips -->
-            <div class="co-anime-shot-sfx-row">
-              <AInput
-                v-model:value="shot.sfx_prompt"
-                size="small"
-                placeholder="AI 拟音提示词（如：rain on concrete, metallic sword draw）"
-                style="flex: 1"
-              />
-              <div class="co-anime-sfx-chips">
+                <div
+                  v-for="(line, dIdx) in shot.dialogues"
+                  :key="dIdx"
+                  class="co-anime-dialogue-row"
+                >
+                  <ASelect
+                    :value="line.speaker_id"
+                    size="small"
+                    style="width: 120px"
+                    placeholder="说话角色"
+                    :dropdown-match-select-width="false"
+                    @change="(val) => onDialogueSpeakerChange(line, String(val))"
+                  >
+                    <ASelectOption
+                      v-for="c in characterCast"
+                      :key="c.id"
+                      :value="c.id"
+                    >
+                      {{ c.name }}
+                    </ASelectOption>
+                  </ASelect>
+                  <AInput
+                    v-model:value="line.text_primary"
+                    size="small"
+                    placeholder="主配音台词（中文或日文）"
+                    style="flex: 1.4 1 160px; min-width: 140px"
+                  />
+                  <AInput
+                    v-model:value="line.text_secondary"
+                    size="small"
+                    placeholder="双语对照副字幕（可选）"
+                    style="flex: 1.1 1 140px; min-width: 120px"
+                  />
+                  <AInput
+                    v-model:value="line.emotion_prompt"
+                    size="small"
+                    placeholder="语气情绪（如：激动/低语）"
+                    style="width: 132px"
+                  />
+                  <AButton
+                    size="small"
+                    type="text"
+                    danger
+                    @click="shot.dialogues.splice(dIdx, 1)"
+                  >
+                    <template #icon><PhTrash :size="12" /></template>
+                  </AButton>
+                </div>
+              </div>
+
+              <!-- Collapsible Per-Shot Advanced Parameters -->
+              <div class="co-sb-shot-adv-wrap">
                 <button
-                  v-for="tag in proceduralSfxOptions"
-                  :key="tag.id"
                   type="button"
-                  class="co-anime-sfx-chip"
-                  :class="{
-                    'is-active': (shot.anime_sfx_tags || []).includes(tag.id),
-                  }"
-                  @click="toggleSfxTag(shot, tag.id)"
+                  class="co-sb-shot-adv-toggle"
+                  :data-testid="`shot-advanced-toggle-${sIdx}`"
+                  @click="toggleShotAdvanced(shot.shot_id)"
                 >
-                  {{ tag.label }}
+                  <span class="co-sb-shot-adv-left">
+                    <PhCaretDown v-if="isShotAdvancedOpen(shot.shot_id)" :size="12" />
+                    <PhCaretRight v-else :size="12" />
+                    <span>进阶镜头设置（类型 / 场景 / 运镜 / 时长 / 拟音）</span>
+                  </span>
+                  <span class="co-sb-shot-adv-pills">
+                    <ATag :bordered="false" class="co-sb-mini-tag">
+                      {{ shotTypeShortLabel(shot.shot_type) }}
+                    </ATag>
+                    <ATag :bordered="false" class="co-sb-mini-tag">
+                      {{ Number(shot.duration_seconds || 4).toFixed(1) }} 秒
+                    </ATag>
+                    <ATag :bordered="false" class="co-sb-mini-tag">
+                      {{ cameraMotionShortLabel(shot.camera_motion) }}
+                    </ATag>
+                    <ATag
+                      v-if="(shot.anime_sfx_tags || []).length > 0 || shot.sfx_prompt || shot.custom_sfx_filename"
+                      color="purple"
+                      :bordered="false"
+                      class="co-sb-mini-tag"
+                    >
+                      含音效
+                    </ATag>
+                  </span>
                 </button>
-              </div>
-              <AButton size="small" @click="triggerSfxUpload(sIdx)">
-                <template #icon><PhUploadSimple :size="12" /></template>
-                {{ shot.custom_sfx_filename ? "已传音效" : "自定义音效" }}
-              </AButton>
-              <AButton
-                size="small"
-                type="link"
-                @click="openAudioLibraryForShotSfx(sIdx)"
-              >
-                <template #icon><PhMusicNotes :size="12" /></template>
-                {{ t("audioLib.pickFromLibraryShort") }}
-              </AButton>
-            </div>
-          </div>
-        </article>
-      </div>
 
-      <input
-        ref="kfUploadInputRef"
-        type="file"
-        accept="image/png,image/jpeg,image/webp"
-        style="display: none"
-        @change="onKeyframeUploadChange"
-      />
-      <input
-        ref="sfxUploadInputRef"
-        type="file"
-        accept="audio/*"
-        style="display: none"
-        @change="onCustomSfxUploadChange"
-      />
+                <div
+                  v-if="isShotAdvancedOpen(shot.shot_id)"
+                  class="co-sb-shot-adv-body"
+                  :data-testid="`shot-advanced-body-${sIdx}`"
+                >
+                  <div class="co-anime-shot-row-4">
+                    <div class="co-anime-sb-mini-field">
+                      <span class="co-sb-label-row">
+                        <span>镜头类型与路由</span>
+                        <ColabOneHelpBadge
+                          title="镜头类型怎么选？"
+                          :items="[
+                            { label: '单人对白 / 双人对手戏', desc: '人物特写说话对口型专用。' },
+                            { label: '动作/氛围', desc: '打斗、奔跑、风吹发丝等动态镜头。' },
+                            { label: '首尾帧控制', desc: '固定开头和结尾两张图，中间自动过渡。' },
+                            { label: '2.5D 轻动态视差', desc: '把 2D 插画分层做电影推拉，极速且零崩坏，适合旁白/漫剧。' }
+                          ]"
+                        />
+                      </span>
+                      <ASelect
+                        v-model:value="shot.shot_type"
+                        size="small"
+                        :dropdown-match-select-width="false"
+                      >
+                        <ASelectOption
+                          v-for="opt in shotTypeOptions"
+                          :key="opt.value"
+                          :value="opt.value"
+                        >
+                          {{ opt.label }}
+                        </ASelectOption>
+                      </ASelect>
+                    </div>
+
+                    <div class="co-anime-sb-mini-field">
+                      <span class="co-sb-label-row">
+                        <span>背景场景（可选）</span>
+                        <ColabOneHelpBadge
+                          title="绑定统一背景场景"
+                          content="从场景库选一张背景图，同一场戏里多个镜头的建筑和天气就能保持完全一致。"
+                        />
+                      </span>
+                      <div class="co-sb-cast-picker-inline">
+                        <ASelect
+                          v-model:value="shot.scene_cast_id"
+                          size="small"
+                          allow-clear
+                          placeholder="默认场景"
+                          :dropdown-match-select-width="false"
+                          style="flex: 1"
+                        >
+                          <ASelectOption
+                            v-for="sc in sceneCast"
+                            :key="sc.id"
+                            :value="sc.id"
+                          >
+                            {{ sc.name }}
+                          </ASelectOption>
+                        </ASelect>
+                        <AButton
+                          size="small"
+                          type="text"
+                          title="去场景库新建场景"
+                          @click="
+                            emit('open-cast', {
+                              category: 'scene',
+                              startNew: true,
+                              targetShotIdx: sIdx,
+                            })
+                          "
+                        >
+                          <template #icon><PhPlus :size="12" /></template>
+                        </AButton>
+                      </div>
+                    </div>
+
+                    <div class="co-anime-sb-mini-field">
+                      <span class="co-sb-label-row">
+                        <span>运镜方式</span>
+                        <ColabOneHelpBadge
+                          title="什么是运镜？"
+                          content="镜头摄像机的移动方式：比如慢慢推近特写、横向扫过场景，或环绕主角旋转。"
+                        />
+                      </span>
+                      <ASelect
+                        v-model:value="shot.camera_motion"
+                        size="small"
+                        :dropdown-match-select-width="false"
+                      >
+                        <ASelectOption
+                          v-if="isCustomCameraMotion(shot.camera_motion)"
+                          :value="shot.camera_motion"
+                        >
+                          自定义：{{ shot.camera_motion }}
+                        </ASelectOption>
+                        <ASelectOption
+                          v-for="cm in cameraMotionPresets"
+                          :key="cm.value"
+                          :value="cm.value"
+                        >
+                          {{ cm.label }}
+                        </ASelectOption>
+                      </ASelect>
+                    </div>
+
+                    <label class="co-anime-sb-mini-field">
+                      <span>时长(秒)</span>
+                      <AInputNumber
+                        v-model:value="shot.duration_seconds"
+                        size="small"
+                        :min="1.5"
+                        :max="12"
+                        :step="0.5"
+                        style="width: 100%"
+                      />
+                    </label>
+                  </div>
+
+                  <!-- SFX Foley & Procedural Anime Cue Chips -->
+                  <div class="co-anime-shot-sfx-row">
+                    <AInput
+                      v-model:value="shot.sfx_prompt"
+                      size="small"
+                      placeholder="AI 拟音提示词（如：rain on concrete, metallic sword draw）"
+                      style="flex: 1; min-width: 180px"
+                    />
+                    <div class="co-anime-sfx-chips">
+                      <button
+                        v-for="tag in proceduralSfxOptions"
+                        :key="tag.id"
+                        type="button"
+                        class="co-anime-sfx-chip"
+                        :class="{
+                          'is-active': (shot.anime_sfx_tags || []).includes(tag.id),
+                        }"
+                        @click="toggleSfxTag(shot, tag.id)"
+                      >
+                        {{ tag.label }}
+                      </button>
+                    </div>
+                    <AButton size="small" @click="triggerSfxUpload(sIdx)">
+                      <template #icon><PhUploadSimple :size="12" /></template>
+                      {{ shot.custom_sfx_filename ? "已传音效" : "自定义音效" }}
+                    </AButton>
+                    <AButton
+                      size="small"
+                      type="link"
+                      @click="openAudioLibraryForShotSfx(sIdx)"
+                    >
+                      <template #icon><PhMusicNotes :size="12" /></template>
+                      {{ t("audioLib.pickFromLibraryShort") }}
+                    </AButton>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <input
+          ref="kfUploadInputRef"
+          type="file"
+          accept="image/png,image/jpeg,image/webp"
+          style="display: none"
+          @change="onKeyframeUploadChange"
+        />
+        <input
+          ref="sfxUploadInputRef"
+          type="file"
+          accept="audio/*"
+          style="display: none"
+          @change="onCustomSfxUploadChange"
+        />
       </div>
     </div>
 
@@ -1777,33 +2383,31 @@ async function handleSyncAndRenderEpisode() {
       @notify="(msg, kind) => emit('notify', msg, kind)"
     />
 
-    <!-- Qwen-Image-Edit 2511 Surgical Keyframe Refinement Modal -->
-    <AModal
+    <!-- Upgraded Keyframe Fine-Tune & Optional Brush-Mask Editor -->
+    <ColabOneAnimeImageEditModal
       v-model:open="editModalOpen"
       :title="
         editModalTargetSlot === 'end'
-          ? 'Qwen-Image-Edit 2511 · 基于首帧生成 FLF2V 尾帧'
-          : 'Qwen-Image-Edit 2511 · 单镜局部精修'
+          ? '基于首帧生成/微调 FLF2V 尾帧'
+          : '分镜关键帧微调与画笔局部改图'
       "
-      :width="560"
-      :centered="true"
-      :z-index="1080"
-      ok-text="开始远端精修"
-      cancel-text="取消"
-      :confirm-loading="editModalRunning"
-      @ok="handleRunSurgicalEdit"
-    >
-      <div class="co-anime-edit-modal-body">
-        <p class="co-anime-sb-muted">
-          自动锁定当前分镜的原始画风、背景与人物身份，只按指令修改表情、手势、道具或动作收尾姿态。
-        </p>
-        <AInput.TextArea
-          v-model:value="editModalInstruction"
-          :rows="4"
-          placeholder="请输入精修指令，例如：把人物改成惊喜微笑并举起发光法杖"
-        />
-      </div>
-    </AModal>
+      :source-image="editModalSourceImage"
+      :anime-style="project.anime_style"
+      :aspect-ratio="project.aspect_ratio"
+      :precision-mode="project.precision_mode"
+      :shot-id="project.shots[editModalShotIdx]?.shot_id || 'shot'"
+      :reference-images="editModalRefs"
+      :target-kind="editModalTargetSlot === 'end' ? 'endframe' : 'keyframe'"
+      :initial-instruction="editModalInitialInstruction"
+      :gpu-ready="gpuReady"
+      :providers="providers"
+      :allow-gpu-use="allowGpuUse"
+      :allow-external-api="allowExternalApi"
+      :z-index="1082"
+      @apply="handleApplyEditedKeyframe"
+      @open-provider-config="(pid) => emit('open-provider-config', pid)"
+      @notify="(msg, kind) => emit('notify', msg, kind)"
+    />
 
     <!-- Remote Colab Model Cache Manager Modal -->
     <AModal
@@ -1871,23 +2475,18 @@ async function handleSyncAndRenderEpisode() {
       </div>
     </AModal>
 
-    <!-- Fullscreen Keyframe Preview -->
-    <AModal
-      :open="Boolean(previewImageUrl)"
+    <!-- Fullscreen Keyframe Preview Lightbox -->
+    <ColabOneImageLightboxModal
+      :open="keyframeLightboxOpen"
       title="预览分镜关键帧"
-      :footer="null"
-      :width="820"
-      :centered="true"
+      :items="keyframeLightboxItems"
+      :active-key="lightboxActiveKey"
       :z-index="1095"
-      @cancel="previewImageUrl = ''"
-    >
-      <img
-        v-if="previewImageUrl"
-        :src="previewImageUrl"
-        alt="预览分镜关键帧"
-        style="width: 100%; max-height: 80vh; object-fit: contain; border-radius: 8px"
-      />
-    </AModal>
+      modal-test-id="anime-sb-preview-modal"
+      test-id-prefix="anime-sb-preview"
+      @update:active-key="(k) => (lightboxActiveKey = k)"
+      @close="lightboxActiveKey = null"
+    />
   </AModal>
 </template>
 
@@ -1915,6 +2514,31 @@ async function handleSyncAndRenderEpisode() {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.co-sb-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-right: 28px;
+}
+
+.co-sb-modal-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.co-sb-accent-icon {
+  color: var(--co-accent);
+}
+
+.co-sb-label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
 }
 
 .co-anime-sb-shell {
@@ -1970,16 +2594,71 @@ async function handleSyncAndRenderEpisode() {
   min-width: 160px;
 }
 
-.co-anime-sb-global-bar {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px 10px;
+.co-anime-sb-global-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--co-border);
   background: var(--co-subtle);
   flex-shrink: 0;
   min-width: 0;
+}
+
+.co-anime-sb-core-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 0.9fr) minmax(0, 0.85fr) minmax(0, 1.15fr);
+  gap: 8px 12px;
+  align-items: end;
+}
+
+.co-sb-adv-trigger-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  min-width: 0;
+}
+
+.co-sb-adv-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  color: var(--co-text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.co-sb-adv-toggle-btn:hover,
+.co-sb-adv-toggle-btn.is-open {
+  border-color: var(--co-accent);
+  background: var(--co-selected);
+  color: var(--co-accent-strong);
+}
+
+.co-sb-adv-summary {
+  max-width: 100%;
+  font-size: 11px;
+  color: var(--co-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.co-anime-sb-global-advanced {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--co-border);
 }
 
 .co-anime-sb-mini-field {
@@ -2011,6 +2690,12 @@ async function handleSyncAndRenderEpisode() {
   border-top: 1px dashed var(--co-border-secondary);
 }
 
+.co-anime-sb-toggle-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .co-anime-sb-toggles label {
   display: inline-flex;
   align-items: center;
@@ -2040,7 +2725,7 @@ async function handleSyncAndRenderEpisode() {
 .co-anime-sb-director-title {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
   min-width: 0;
   font-size: 13px;
@@ -2063,6 +2748,35 @@ async function handleSyncAndRenderEpisode() {
   min-width: 0;
 }
 
+.co-sb-story-chips-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.co-sb-story-chips-label {
+  font-size: 12px;
+  color: var(--co-muted);
+}
+
+.co-sb-story-chip {
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--co-border);
+  background: var(--co-subtle);
+  color: var(--co-secondary-text);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.co-sb-story-chip:hover {
+  border-color: var(--co-accent);
+  background: var(--co-selected);
+  color: var(--co-accent-strong);
+}
+
 .co-anime-sb-director-bar {
   display: flex;
   align-items: center;
@@ -2083,11 +2797,6 @@ async function handleSyncAndRenderEpisode() {
   color: var(--co-secondary-text);
 }
 
-.co-anime-sb-inline-ctrl :deep(.ant-select),
-.co-anime-sb-bgm-strip :deep(.ant-select) {
-  max-width: 100%;
-}
-
 .co-anime-sb-bgm-strip {
   display: flex;
   align-items: center;
@@ -2104,7 +2813,7 @@ async function handleSyncAndRenderEpisode() {
 .co-anime-sb-bgm-label {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   font-size: 12.5px;
   color: var(--co-text);
 }
@@ -2232,18 +2941,16 @@ async function handleSyncAndRenderEpisode() {
   min-width: 0;
 }
 
-.co-anime-shot-row-4 {
-  display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.2fr) minmax(0, 0.9fr) minmax(0, 1fr);
+.co-sb-shot-cast-row {
+  display: flex;
   gap: 8px;
-  min-width: 0;
+  align-items: flex-end;
 }
 
-.co-anime-shot-mini-pair {
-  display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr);
+.co-sb-cast-picker-inline {
+  display: flex;
+  align-items: center;
   gap: 6px;
-  min-width: 0;
 }
 
 .co-anime-shot-dialogue-box {
@@ -2275,6 +2982,69 @@ async function handleSyncAndRenderEpisode() {
   min-width: 0;
 }
 
+.co-sb-shot-adv-wrap {
+  border: 1px dashed var(--co-border);
+  border-radius: 8px;
+  background: var(--co-subtle);
+  overflow: hidden;
+}
+
+.co-sb-shot-adv-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border: none;
+  background: transparent;
+  color: var(--co-secondary-text);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.co-sb-shot-adv-toggle:hover {
+  background: var(--co-soft-hover);
+  color: var(--co-text);
+}
+
+.co-sb-shot-adv-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 500;
+}
+
+.co-sb-shot-adv-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.co-sb-mini-tag {
+  margin-inline-end: 0;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.co-sb-shot-adv-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px 10px;
+  border-top: 1px dashed var(--co-border);
+}
+
+.co-anime-shot-row-4 {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.1fr) minmax(0, 1.1fr) minmax(0, 0.7fr);
+  gap: 8px;
+  min-width: 0;
+}
+
 .co-anime-shot-sfx-row {
   display: flex;
   align-items: center;
@@ -2298,10 +3068,7 @@ async function handleSyncAndRenderEpisode() {
   color: var(--co-secondary-text);
   font-size: 11.5px;
   cursor: pointer;
-  transition:
-    border-color 0.14s ease,
-    background-color 0.14s ease,
-    color 0.14s ease;
+  transition: all 0.14s ease;
 }
 
 .co-anime-sfx-chip.is-active {
@@ -2315,7 +3082,6 @@ async function handleSyncAndRenderEpisode() {
   color: var(--co-muted);
 }
 
-.co-anime-edit-modal-body,
 .co-anime-cache-body {
   display: flex;
   flex-direction: column;
@@ -2345,9 +3111,14 @@ async function handleSyncAndRenderEpisode() {
   border-top: 1px solid var(--co-border);
 }
 
-@media (max-width: 980px) {
-  .co-anime-sb-global-bar {
+@media (max-width: 1080px) {
+  .co-anime-sb-core-row,
+  .co-anime-sb-global-advanced {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .co-sb-adv-trigger-col {
+    align-items: flex-start;
   }
 
   .co-anime-shot-card,
@@ -2357,7 +3128,8 @@ async function handleSyncAndRenderEpisode() {
 }
 
 @media (max-width: 560px) {
-  .co-anime-sb-global-bar {
+  .co-anime-sb-core-row,
+  .co-anime-sb-global-advanced {
     grid-template-columns: minmax(0, 1fr);
   }
 

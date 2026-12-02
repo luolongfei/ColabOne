@@ -32,7 +32,10 @@ import ColabOneAIProviderModal from "./ColabOneAIProviderModal.vue";
 import ColabOneAnimeCastStudio, {
   type ColabOneAppliedAnimeCastPayload,
 } from "./ColabOneAnimeCastStudio.vue";
-import ColabOneAnimeStoryboardStudio from "./ColabOneAnimeStoryboardStudio.vue";
+import ColabOneAnimeStoryboardStudio, {
+  type ColabOnePickedCastBindEvent,
+  type ColabOneStoryboardOpenCastOptions,
+} from "./ColabOneAnimeStoryboardStudio.vue";
 import ColabOneAudioExtractStudio from "./ColabOneAudioExtractStudio.vue";
 import ColabOneAudioLibraryModal, {
   type ColabOnePickedAudioAsset,
@@ -307,6 +310,7 @@ import {
   type ColabOneToastKind,
 } from "./colabOneToast";
 import type {
+  ColabOneAnimeCastRecord,
   ColabOneComfyTtsPreviewRequest,
   ColabOneFashionModelRecord,
   ColabOneOutputRunConfig,
@@ -1201,7 +1205,42 @@ function handleAudioExtractUpdateField(
   }
 }
 const animeCastStudioOpen = ref(false);
+const animeCastInitialCategory = ref<"character" | "scene" | "prop">("character");
+const animeCastStartNewDraft = ref(false);
+const animeCastTargetShotIdx = ref<number>(-1);
+const animeCastRefreshTick = ref(0);
+const animePickedCastEvent = ref<ColabOnePickedCastBindEvent | null>(null);
 const animeStoryboardOpen = ref(false);
+
+function openAnimeCastStudio(options?: ColabOneStoryboardOpenCastOptions) {
+  animeCastInitialCategory.value = options?.category || "character";
+  animeCastStartNewDraft.value = Boolean(options?.startNew);
+  animeCastTargetShotIdx.value =
+    typeof options?.targetShotIdx === "number" ? options.targetShotIdx : -1;
+  animeCastStudioOpen.value = true;
+}
+
+watch(animeCastStudioOpen, (isOpen) => {
+  if (!isOpen) {
+    animeCastStartNewDraft.value = false;
+    animeCastTargetShotIdx.value = -1;
+  }
+});
+
+function handleAnimeCastUpdated() {
+  animeCastRefreshTick.value += 1;
+}
+
+function handleAnimeCastPickedForShot(item: ColabOneAnimeCastRecord) {
+  if (animeCastTargetShotIdx.value >= 0) {
+    animePickedCastEvent.value = {
+      tick: Date.now(),
+      shotIdx: animeCastTargetShotIdx.value,
+      cast: item,
+    };
+  }
+  animeCastRefreshTick.value += 1;
+}
 const animeRunExtraInputs = ref<Record<string, string>>({});
 const COLABONE_ANIME_QUICK_MEDIA_KEYS = new Set([
   "1.image",
@@ -15561,7 +15600,7 @@ defineExpose({
               <AButton
                 size="small"
                 data-testid="anime-open-cast-btn"
-                @click="animeCastStudioOpen = true"
+                @click="openAnimeCastStudio()"
               >
                 <template #icon><PhUserFocus :size="14" /></template>
                 {{ t("anime.openCastStudioBtn") }}
@@ -18953,10 +18992,23 @@ defineExpose({
       v-model:open="animeCastStudioOpen"
       :gpu-ready="gpuReady"
       :tts-engines="ttsEngines"
+      :providers="effectiveAIProviders"
       :share-mode="isShareMode"
       :allow-gpu-use="shareAllowGpuUse && !shareCuExhausted"
+      :allow-external-api="shareAllowExternalApi"
+      :initial-category="animeCastInitialCategory"
+      :start-new-draft="animeCastStartNewDraft"
+      :pick-mode-label="
+        animeCastTargetShotIdx >= 0
+          ? `加入分镜 #${animeCastTargetShotIdx + 1}`
+          : ''
+      "
+      @updated="handleAnimeCastUpdated"
       @apply-to-quick="handleApplyAnimeCastToQuick"
+      @pick-cast="handleAnimeCastPickedForShot"
+      @open-provider-config="(pid) => openAIProviderModal(pid)"
       @notify="(msg, kind) => emit('notify', msg, kind)"
+      @sync="emit('sync')"
     />
 
     <!-- 2D Anime / Manga Drama Full-Screen Storyboard Workbench -->
@@ -18964,10 +19016,14 @@ defineExpose({
       v-model:open="animeStoryboardOpen"
       :gpu-ready="gpuReady"
       :tts-engines="ttsEngines"
+      :providers="effectiveAIProviders"
       :share-mode="isShareMode"
       :allow-gpu-use="shareAllowGpuUse && !shareCuExhausted"
       :allow-external-api="shareAllowExternalApi"
-      @open-cast="animeCastStudioOpen = true"
+      :cast-refresh-tick="animeCastRefreshTick"
+      :picked-cast-event="animePickedCastEvent"
+      @open-cast="openAnimeCastStudio"
+      @open-provider-config="(pid) => openAIProviderModal(pid)"
       @submit-episode="handleSubmitAnimeEpisode"
       @notify="(msg, kind) => emit('notify', msg, kind)"
     />

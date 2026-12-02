@@ -16678,6 +16678,14 @@ export const EXACT_MESSAGES: Record<string, ColabOneLocaleTable> = {
     "MiniMax-H3-Image（最大16枚参照・6ステップ高速・複数キャラ対応）",
     "MiniMax-H3-Image (16장 참조, 6스텝 초고속, 다인 구도 강점)",
   ),
+  "FLUX.2 [dev]（8 图参考 · 厚涂光影电影感强）": row(
+    "FLUX.2 [dev]（8 图参考 · 厚涂光影电影感强）",
+    "FLUX.2 [dev] (8 Refs, Painterly Cinematic Lighting)",
+    "FLUX.2 [dev]（8 圖參考 · 厚塗光影電影感強）",
+    "FLUX.2 [dev]（8 圖參考 · 厚塗光影電影感強）",
+    "FLUX.2 [dev]（最大8枚参照・厚塗り映画ライティング）",
+    "FLUX.2 [dev] (8장 참조, 두꺼운 채색 시네마틱 조명)",
+  ),
   "视频生成引擎路由策略": row(
     "视频生成引擎路由策略",
     "Video Engine Routing Strategy",

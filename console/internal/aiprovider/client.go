@@ -215,7 +215,9 @@ func (c *ColabOneAIProviderClient) GeneratePrompts(ctx context.Context, profile 
 		mode = "chips"
 	}
 	domain := strings.ToLower(strings.TrimSpace(req.Domain))
-	if domain != "pose" {
+	switch domain {
+	case "pose", "anime_character", "anime_scene", "anime_prop", "anime_story":
+	default:
 		domain = "model"
 	}
 	count := req.Count
@@ -333,17 +335,30 @@ func (c *ColabOneAIProviderClient) GeneratePrompts(ctx context.Context, profile 
 	if expandedPrompt == "" {
 		return nil, errors.New("大模型未返回扩写提示词，请重试")
 	}
+	isAnimeDomain := strings.HasPrefix(domain, "anime_")
 	views := make(map[string]string)
-	for _, k := range []string{"front", "side", "back", "closeup", "full_body"} {
+	allowedViewKeys := []string{"front", "side", "back", "closeup", "full_body"}
+	if isAnimeDomain {
+		allowedViewKeys = []string{
+			"front", "side", "back", "closeup",
+			"expression_happy", "expression_angry", "expression_sad",
+			"scene_wide", "prop_main", "prop_detail",
+		}
+	}
+	for _, k := range allowedViewKeys {
 		if v := strings.TrimSpace(parsed.ViewPrompts[k]); v != "" {
 			views[k] = v
 		}
+	}
+	outPromptEn := expandedPrompt
+	if isAnimeDomain && strings.TrimSpace(parsed.PromptEn) != "" {
+		outPromptEn = strings.TrimSpace(parsed.PromptEn)
 	}
 	return &ColabOnePromptGenResult{
 		Mode:        "expand",
 		SummaryZh:   strings.TrimSpace(parsed.SummaryZh),
 		PromptZh:    expandedPrompt,
-		PromptEn:    expandedPrompt,
+		PromptEn:    outPromptEn,
 		ViewPrompts: views,
 		SafetyNote:  strings.TrimSpace(parsed.SafetyNote),
 		Model:       modelName,
@@ -945,7 +960,120 @@ func extractJSONObject(raw string) string {
 	return ""
 }
 
+func buildAnimePromptGenMessages(mode, domain string, req ColabOnePromptGenRequest, count int, excludeClause string) (string, string) {
+	animeStyleDesc := "日系 2D 赛璐璐番剧画风（锐利干净的二次元线稿、明快平涂色块、清晰阴影层次）"
+	if strings.EqualFold(strings.TrimSpace(req.Style), "cn_cinematic") {
+		animeStyleDesc = "国漫电影 2D 厚涂光影画风（精致插画级笔触、电影氛围打光、丰富色彩层次）"
+	}
+	archetypeMap := map[string]string{
+		"shonen":  "热血少年主角",
+		"heroine": "高颜值二次元少女",
+		"guofeng": "国风古装仙侠角色",
+		"cyber":   "赛博都市/科幻角色",
+		"mystery": "高冷御姐/气场反派",
+		"cute":    "元气萌系/治愈角色",
+	}
+	archetypeDesc := archetypeMap[strings.ToLower(strings.TrimSpace(req.Audience))]
+	if archetypeDesc == "" {
+		archetypeDesc = "不限题材（覆盖热血少年、高颜少女、古风仙侠、赛博都市、学院治愈等多样二次元人设）"
+	}
+
+	if mode == "chips" {
+		switch domain {
+		case "anime_scene":
+			sys := "你是顶级 2D 动漫美术指导与场景概念设计师。请严格输出合法 JSON 对象，格式为 {\"chips\": [\"...\", ...]}，不要输出额外解释。"
+			user := fmt.Sprintf(
+				"请创作 %d 条画面感极强、风格各异的中文「2D 动漫场景背景」灵感短句（每条 18 到 40 个汉字）。\n目标画风：%s%s\n要求：点出时间光影、建筑/自然环境、天气氛围与色彩基调，适合直接拿来画 2D 动漫空镜或背景图（不要描写人物）。",
+				count, animeStyleDesc, excludeClause,
+			)
+			return sys, user
+		case "anime_prop":
+			sys := "你是顶级 2D 动漫道具与武器概念设计师。请严格输出合法 JSON 对象，格式为 {\"chips\": [\"...\", ...]}，不要输出额外解释。"
+			user := fmt.Sprintf(
+				"请创作 %d 条辨识度极高的中文「2D 动漫关键道具/武器」设定灵感短句（每条 16 到 36 个汉字）。\n目标画风：%s%s\n要求：写清材质、造型轮廓、核心配色与发光/符文细节，适合直接生成干净背景的道具定妆图。",
+				count, animeStyleDesc, excludeClause,
+			)
+			return sys, user
+		case "anime_story":
+			sys := "你是顶级 2D 动漫编剧与分镜导演。请严格输出合法 JSON 对象，格式为 {\"chips\": [\"...\", ...]}，不要输出额外解释。"
+			user := fmt.Sprintf(
+				"请创作 %d 条精彩有画面感的中文「2D 动漫/漫剧短剧情大纲」灵感（每条 38 到 75 个汉字）。\n目标画风：%s%s\n要求：包含具体场景、出场人物冲突/情绪转折和一个燃点或治愈高潮，适合直接交给 AI 导演拆成 4 到 6 个分镜。",
+				count, animeStyleDesc, excludeClause,
+			)
+			return sys, user
+		default: // anime_character
+			sys := "你是顶级 2D 动漫人设原画师与角色总设计。请严格输出合法 JSON 对象，格式为 {\"chips\": [\"...\", ...]}，不要输出额外解释。所有角色设定必须健康积极、辨识度极强，适合绘制多视角 2D 动漫角色定妆照。"
+			user := fmt.Sprintf(
+				"请随机创作 %d 条彼此差异显著、视觉记忆点强的中文「2D 动漫角色外貌与服装人设」灵感短句（每条 20 到 42 个汉字）。\n角色类型偏好：%s\n目标画风：%s%s\n要求：每条包含「发型发色、瞳色神态、标志性服装配色与小配饰/武器」，让人一眼爱上并可直接用于生成 2D 动漫定妆照。",
+				count, archetypeDesc, animeStyleDesc, excludeClause,
+			)
+			return sys, user
+		}
+	}
+
+	// mode == "expand"
+	switch domain {
+	case "anime_scene":
+		sys := `你是顶级 2D 动漫背景美术总监。请仅输出严格合法的 JSON 对象，包含：
+{
+  "summary_zh": "简短易记的中文场景名（6-16字）",
+  "prompt_zh": "完整精致的简体中文 2D 动漫场景背景描述（70-150字，不含人物）",
+  "prompt_en": "Concise high-precision English 2D anime background art prompt (no characters, clean 2D anime painting)",
+  "view_prompts": {
+    "scene_wide": "全景 2D 动漫背景主视图英文提示词"
+  },
+  "safety_note": ""
+}`
+		user := fmt.Sprintf("用户场景想法：%s\n目标画风：%s\n请忠实保留核心意象，扩写为可直接生成 2D 动漫背景定妆图的中英双语 JSON。", strings.TrimSpace(req.UserInput), animeStyleDesc)
+		return sys, user
+	case "anime_prop":
+		sys := `你是顶级 2D 动漫道具原画师。请仅输出严格合法的 JSON 对象，包含：
+{
+  "summary_zh": "简短易记的中文道具名（6-14字）",
+  "prompt_zh": "完整精致的简体中文 2D 动漫道具设定描述（60-130字，纯色简洁背景）",
+  "prompt_en": "Concise high-precision English 2D anime prop design sheet prompt on clean neutral studio background",
+  "view_prompts": {
+    "prop_main": "道具主视图英文提示词",
+    "prop_detail": "道具局部纹饰与材质特写英文提示词"
+  },
+  "safety_note": ""
+}`
+		user := fmt.Sprintf("用户道具想法：%s\n目标画风：%s\n请忠实保留核心意象，扩写为可直接生成 2D 动漫道具定妆图的中英双语 JSON。", strings.TrimSpace(req.UserInput), animeStyleDesc)
+		return sys, user
+	default: // anime_character
+		sys := `你是顶级 2D 动漫角色原画总监，擅长设计极具辨识度的二次元角色定妆三视图与表情表。
+请仅输出严格合法的 JSON 对象，包含以下键：
+{
+  "summary_zh": "简短有记忆点的中文角色名与称号（6-16字，如：林渊 · 银发剑士）",
+  "prompt_zh": "完整精致的简体中文 2D 动漫角色外貌与服装全身定妆设定（80-160字），清晰涵盖发型发色、五官瞳色、体型气质、服装层次配色与标志配饰，强调纯色干净背景、纯 2D 手绘动漫质感（绝非 3D 渲染）",
+  "prompt_en": "Clean, vivid English 2D anime character design sheet prompt matching the exact Chinese design (strictly 2D hand-drawn anime style, clean neutral studio background, full-body front standing pose, no 3D render)",
+  "view_prompts": {
+    "front": "Full-body front standing character sheet prompt in English",
+    "side": "45-degree three-quarter side profile full-body view keeping exact same character hair and outfit",
+    "back": "Complete rear back full-body view showing back hairstyle and outfit details",
+    "expression_happy": "Bust close-up portrait of the exact same character with a warm bright joyful smile",
+    "expression_angry": "Bust close-up portrait of the exact same character with fierce determined battle gaze",
+    "expression_sad": "Bust close-up portrait of the exact same character with gentle melancholic expression"
+  },
+  "safety_note": ""
+}`
+		user := fmt.Sprintf("用户角色想法：%s\n角色类型：%s\n目标画风：%s\n请保留用户全部设定亮点，扩写为稳定出图的 2D 动漫角色多视角定妆 JSON。", strings.TrimSpace(req.UserInput), archetypeDesc, animeStyleDesc)
+		return sys, user
+	}
+}
+
 func buildPromptGenMessages(mode, domain string, req ColabOnePromptGenRequest, count int) (string, string) {
+	excludeClause := ""
+	if len(req.Exclude) > 0 {
+		capList := req.Exclude
+		if len(capList) > 12 {
+			capList = capList[:12]
+		}
+		excludeClause = "\n避免与以下最近已展示的灵感重复：" + strings.Join(capList, "；")
+	}
+	if strings.HasPrefix(domain, "anime_") {
+		return buildAnimePromptGenMessages(mode, domain, req, count, excludeClause)
+	}
 	audienceMap := map[string]string{
 		"kids_toddler": "2-3岁婴幼童装模特（身高约90-100cm，天真自然）",
 		"kids_young":   "4-6岁小童装模特（身高约110-120cm，灵动乖巧）",
@@ -962,14 +1090,6 @@ func buildPromptGenMessages(mode, domain string, req ColabOnePromptGenRequest, c
 	styleHint := strings.TrimSpace(req.Style)
 	if styleHint == "" {
 		styleHint = "不限，多样化商业电商棚拍风格（如江南清甜、韩系买手风、日系森系、新中式国风、欧美杂志画报等）"
-	}
-	excludeClause := ""
-	if len(req.Exclude) > 0 {
-		capList := req.Exclude
-		if len(capList) > 12 {
-			capList = capList[:12]
-		}
-		excludeClause = "\n避免与以下最近已展示的灵感重复：" + strings.Join(capList, "；")
 	}
 
 	if mode == "chips" {

@@ -1404,7 +1404,7 @@ class ColabOneAnimeEpisodeSpec(BaseModel):
     anime_style: Literal["jp_cel", "cn_cinematic"] = "jp_cel"
     aspect_ratio: Literal["16:9", "9:16"] = "16:9"
     target_fps: int = Field(default=24, ge=12, le=30)
-    keyframe_engine: Literal["qwen21", "minimax_h3"] = "qwen21"
+    keyframe_engine: Literal["qwen21", "minimax_h3", "colab_flux2"] = "qwen21"
     video_engine: Literal[
         "wan_hybrid", "anisora_v32", "wan22_s2v", "infinitetalk", "ltx23", "parallax_25d"
     ] = "wan_hybrid"

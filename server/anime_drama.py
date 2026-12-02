@@ -62,6 +62,7 @@ from server.digital_human import (
     _resolve_ffmpeg_cfr_args,
 )
 from server.fashion_model_gen import (
+    build_flux2_dev_model_workflow,
     build_qwen_image_21_model_workflow,
     resolve_colabone_model_gen_models,
 )
@@ -491,12 +492,18 @@ def resolve_colabone_anime_shot_engine(
 
 
 def anime_render_dimensions(aspect_ratio: str, *, for_keyframe: bool = False) -> tuple[int, int]:
-    """Return 16-aligned (or 32-aligned for keyframes) dimensions matching 16:9 or 9:16."""
-    vertical = str(aspect_ratio or "16:9").strip() == "9:16"
+    """Return 16-aligned (or 32-aligned for keyframes) dimensions matching 16:9, 9:16, 3:4, or 1:1."""
+    ar = str(aspect_ratio or "16:9").strip()
     if for_keyframe:
-        return (896, 1536) if vertical else (1536, 896)
+        if ar == "9:16":
+            return (896, 1536)
+        if ar == "3:4":
+            return (1024, 1344)
+        if ar == "1:1":
+            return (1024, 1024)
+        return (1536, 896)
     # Video diffusion native base resolution (upscaled 2x by 2x-AnimeSharpV4 to 1080p+).
-    return (480, 832) if vertical else (832, 480)
+    return (480, 832) if ar == "9:16" else (832, 480)
 
 
 def anime_final_dimensions(aspect_ratio: str) -> tuple[int, int]:
@@ -562,12 +569,13 @@ def build_anime_keyframe_graph(
     seed: int = 202601,
     filename_prefix: str = "colabone_anime_kf",
 ) -> dict[str, Any]:
-    """Build native ComfyUI v0.47.0 2D keyframe graph using Qwen-Image-2.1 or MiniMax-H3-Image."""
+    """Build native ComfyUI v0.47.0 2D keyframe graph using Qwen-Image-2.1, MiniMax-H3, or FLUX.2 [dev]."""
     w, h = anime_render_dimensions(aspect_ratio, for_keyframe=True)
     pos_prompt, _ = build_anime_style_prompt(prompt_text, anime_style, is_video=False)
     refs = [str(r).strip() for r in (reference_images or []) if str(r).strip()][:16]
+    eng = str(engine or "qwen21").strip().lower()
 
-    if engine == "minimax_h3" and refs:
+    if eng in ("minimax_h3", "colab_minimax_h3") and refs:
         dit_key = "minimax_dit_bf16" if precision_tier == "bf16" else "minimax_dit_int8"
         clip_key = "minimax_clip_int8" if precision_tier == "bf16" else "minimax_clip_nvfp4"
         return build_minimax_h3_tryon_workflow(
@@ -580,6 +588,24 @@ def build_anime_keyframe_graph(
             reference_images=refs,
             seed=seed,
             steps=6,
+            filename_prefix=filename_prefix,
+        )
+
+    if eng in ("flux2", "colab_flux2"):
+        _, _, filenames = resolve_colabone_model_gen_models(
+            "colab_flux2",
+            precision_mode="bf16" if precision_tier == "bf16" else "auto",
+        )
+        return build_flux2_dev_model_workflow(
+            prompt_text=pos_prompt,
+            width=w,
+            height=h,
+            dit_name=filenames["dit"],
+            clip_name=filenames["clip"],
+            vae_name=filenames["vae"],
+            reference_images=refs[:8],
+            seed=seed,
+            steps=28,
             filename_prefix=filename_prefix,
         )
 
@@ -1863,13 +1889,24 @@ class ColabOneAnimeDramaRunner:
         raise RuntimeError("ComfyUI 未返回生成的 2D 动漫图像")
 
     def generate_cast_views(self, task: Any, payload: dict[str, Any]) -> dict[str, Any]:
-        """Generate 2D anime 4-view turnaround / expression sheets from a prompt or seed portrait."""
+        """Generate 2D anime hero candidates or multi-view turnaround / expression sheets."""
         hf_token = str(payload.get("hf_token") or "")
-        engine = str(payload.get("engine") or "qwen21").strip().lower()
+        raw_engine = str(payload.get("engine") or "qwen21").strip().lower()
+        engine = (
+            "minimax_h3"
+            if raw_engine in ("minimax_h3", "colab_minimax_h3")
+            else "flux2"
+            if raw_engine in ("flux2", "colab_flux2")
+            else "qwen21"
+        )
         anime_style = str(payload.get("anime_style") or "jp_cel").strip().lower()
-        aspect_ratio = str(payload.get("aspect_ratio") or "9:16").strip()
+        category = str(payload.get("category") or "character").strip().lower()
+        aspect_ratio = str(payload.get("aspect_ratio") or ("16:9" if category == "scene" else "3:4")).strip()
         base_prompt = str(payload.get("prompt") or "").strip()
+        step = str(payload.get("step") or "views").strip().lower()
+        count = max(1, min(4, int(payload.get("count") or 2)))
         roles = list(payload.get("roles") or ["front", "side", "back", "expression_happy"])[:6]
+        raw_view_prompts = payload.get("view_prompts") if isinstance(payload.get("view_prompts"), dict) else {}
         seed = int(payload.get("seed") or 202601)
         prof = self._runtime_profile(str(payload.get("precision_mode") or "auto"))
         raw_refs = [str(r).strip() for r in list(payload.get("reference_images") or [])[:4] if str(r).strip()]
@@ -1886,6 +1923,14 @@ class ColabOneAnimeDramaRunner:
                     )
                     wf_stub = self._ensure_stage_ready(
                         task, keys, hf_token=hf_token, stub_id="anime-cast-minimax", stub_name="2D 动漫定妆照生成"
+                    )
+                elif effective_engine == "flux2":
+                    _, models, _ = resolve_colabone_model_gen_models(
+                        "colab_flux2",
+                        precision_mode="bf16" if prof["precision_tier"] == "bf16" else "auto",
+                    )
+                    wf_stub = self._ensure_stage_ready(
+                        task, extra_models=models, hf_token=hf_token, stub_id="anime-cast-flux2", stub_name="2D 动漫定妆照生成"
                     )
                 else:
                     _, models, _ = resolve_colabone_model_gen_models(
@@ -1904,17 +1949,47 @@ class ColabOneAnimeDramaRunner:
                     "front": "character reference sheet, front full-body standing view, clean neutral white studio background, symmetrical design",
                     "side": "same exact 2D anime character from reference image, clean 45-degree side profile full-body view, exact same hair and outfit, neutral background",
                     "back": "same exact 2D anime character from reference image, full-body back view showing hair back and costume details, neutral background",
+                    "closeup": "same exact 2D anime character close-up bust portrait facing camera, crisp anime eyes and hair detail, neutral background",
                     "expression_happy": "same exact 2D anime character close-up bust portrait, bright cheerful joyful smile expression, clean anime eyes, neutral background",
                     "expression_angry": "same exact 2D anime character close-up bust portrait, fierce determined angry battle expression, sharp eyebrows, neutral background",
                     "expression_sad": "same exact 2D anime character close-up bust portrait, gentle melancholic teary expression, soft dramatic shading, neutral background",
                     "scene_wide": "wide establishing 2D anime background art, no characters, atmospheric lighting, rich architectural detail",
+                    "prop_main": "centered 2D anime prop design sheet, clean neutral studio background, crisp silhouette and glowing material details",
+                    "prop_detail": "close-up 2D anime prop detail sheet highlighting engravings, materials, and texture accents, neutral background",
                 }
 
                 views_out: list[dict[str, Any]] = []
+                if step == "hero":
+                    primary_role = (
+                        "scene_wide" if category == "scene" else "prop_main" if category == "prop" else "front"
+                    )
+                    override = str(raw_view_prompts.get(primary_role) or "").strip()
+                    desc = f"{base_prompt}, {override or role_prompts.get(primary_role, role_prompts['front'])}".strip(", ")
+                    for idx in range(count):
+                        task.check()
+                        graph = build_anime_keyframe_graph(
+                            prompt_text=desc,
+                            anime_style=anime_style,
+                            aspect_ratio=aspect_ratio,
+                            engine=effective_engine,
+                            reference_images=uploaded_refs,
+                            precision_tier=prof["precision_tier"],
+                            seed=seed + idx * 97,
+                            filename_prefix=f"colabone_cast_hero_{idx + 1}",
+                        )
+                        res = self._execute_image_graph_and_read_b64(
+                            task, wf_stub, graph, work_dir, segment_label=f"主定妆候选 ({idx + 1}/{count})"
+                        )
+                        res["id"] = f"hero_{idx + 1}_{str(res.get('sha256') or '')[:8]}"
+                        res["role"] = primary_role
+                        views_out.append(res)
+                    return {"views": views_out, "engine": effective_engine, "precision_tier": prof["precision_tier"]}
+
                 for idx, role in enumerate(roles):
                     task.check()
                     rkey = str(role or "front").strip().lower()
-                    desc = f"{base_prompt}, {role_prompts.get(rkey, role_prompts['front'])}".strip(", ")
+                    override = str(raw_view_prompts.get(rkey) or "").strip()
+                    desc = f"{base_prompt}, {override or role_prompts.get(rkey, role_prompts['front'])}".strip(", ")
                     graph = build_anime_keyframe_graph(
                         prompt_text=desc,
                         anime_style=anime_style,
@@ -1928,6 +2003,7 @@ class ColabOneAnimeDramaRunner:
                     res = self._execute_image_graph_and_read_b64(
                         task, wf_stub, graph, work_dir, segment_label=f"定妆视图 {rkey} ({idx + 1}/{len(roles)})"
                     )
+                    res["id"] = f"view_{rkey}_{str(res.get('sha256') or '')[:8]}"
                     res["role"] = rkey
                     views_out.append(res)
                     if idx == 0 and not uploaded_refs:
@@ -1943,7 +2019,14 @@ class ColabOneAnimeDramaRunner:
     def generate_shot_keyframe(self, task: Any, payload: dict[str, Any]) -> dict[str, Any]:
         """Generate a single storyboard shot's 2D start (and optional end) keyframe for pre-render review."""
         hf_token = str(payload.get("hf_token") or "")
-        engine = str(payload.get("engine") or "qwen21").strip().lower()
+        raw_engine = str(payload.get("engine") or "qwen21").strip().lower()
+        engine = (
+            "minimax_h3"
+            if raw_engine in ("minimax_h3", "colab_minimax_h3")
+            else "flux2"
+            if raw_engine in ("flux2", "colab_flux2")
+            else "qwen21"
+        )
         anime_style = str(payload.get("anime_style") or "jp_cel").strip().lower()
         aspect_ratio = str(payload.get("aspect_ratio") or "16:9").strip()
         prompt_text = str(payload.get("prompt") or "").strip()
@@ -1963,6 +2046,14 @@ class ColabOneAnimeDramaRunner:
                     )
                     wf_stub = self._ensure_stage_ready(
                         task, keys, hf_token=hf_token, stub_id="anime-kf-minimax", stub_name="2D 分镜关键帧生成"
+                    )
+                elif effective_engine == "flux2":
+                    _, models, _ = resolve_colabone_model_gen_models(
+                        "colab_flux2",
+                        precision_mode="bf16" if prof["precision_tier"] == "bf16" else "auto",
+                    )
+                    wf_stub = self._ensure_stage_ready(
+                        task, extra_models=models, hf_token=hf_token, stub_id="anime-kf-flux2", stub_name="2D 分镜关键帧生成"
                     )
                 else:
                     _, models, _ = resolve_colabone_model_gen_models(
@@ -2486,7 +2577,15 @@ class ColabOneAnimeDramaRunner:
                 if rp is not None and rp.is_file():
                     ref_paths.append(rp)
 
-            eff_kf_engine = episode.keyframe_engine if (episode.keyframe_engine != "minimax_h3" or ref_paths) else "qwen21"
+            raw_kf_engine = str(episode.keyframe_engine or "qwen21").strip().lower()
+            norm_kf_engine = (
+                "minimax_h3"
+                if raw_kf_engine in ("minimax_h3", "colab_minimax_h3")
+                else "flux2"
+                if raw_kf_engine in ("flux2", "colab_flux2")
+                else "qwen21"
+            )
+            eff_kf_engine = norm_kf_engine if (norm_kf_engine != "minimax_h3" or ref_paths) else "qwen21"
             if eff_kf_engine == "minimax_h3":
                 kf_keys = (
                     ["minimax_dit_bf16", "minimax_clip_int8", "minimax_vae"]
@@ -2495,6 +2594,14 @@ class ColabOneAnimeDramaRunner:
                 )
                 kf_stub = self._ensure_stage_ready(
                     task, kf_keys, custom_nodes=custom_nodes, hf_token=hf_token, stub_id="anime-stage-kf-minimax"
+                )
+            elif eff_kf_engine == "flux2":
+                _, f_models, _ = resolve_colabone_model_gen_models(
+                    "colab_flux2",
+                    precision_mode="bf16" if prof["precision_tier"] == "bf16" else "auto",
+                )
+                kf_stub = self._ensure_stage_ready(
+                    task, extra_models=f_models, custom_nodes=custom_nodes, hf_token=hf_token, stub_id="anime-stage-kf-flux2"
                 )
             else:
                 _, q_models, _ = resolve_colabone_model_gen_models(
