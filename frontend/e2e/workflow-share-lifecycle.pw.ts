@@ -1706,3 +1706,512 @@ test("workflow card quick-share button sits left of Configure and skips workflow
       .locator('input[type="checkbox"]'),
   ).not.toBeChecked();
 });
+
+test("workflow outputs support per-card locked drawer entry and global workflow filter dropdown", async ({
+  page,
+}) => {
+  const png1x1 = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const baseOutputs = [
+    {
+      id: "out-dh-it",
+      workflow_id: "digital-human-infinitetalk",
+      workflow_name: "口播数字人 · 长视频推荐版",
+      task_id: "task-dh-1",
+      kind: "video",
+      filename: "dh_infinitetalk.mp4",
+      extension: "mp4",
+      mime: "video/mp4",
+      size: 2048,
+      created_at: 1_800_000_100,
+      elapsed: 18,
+      storage: "runtime",
+    },
+    {
+      id: "out-dh-lc",
+      workflow_id: "digital-human-longcat",
+      workflow_name: "口播数字人 · 96GB 电影级旗舰版",
+      task_id: "task-dh-2",
+      kind: "video",
+      filename: "dh_longcat.mp4",
+      extension: "mp4",
+      mime: "video/mp4",
+      size: 4096,
+      created_at: 1_800_000_200,
+      elapsed: 24,
+      storage: "runtime",
+    },
+    {
+      id: "out-fashion-1",
+      workflow_id: "fashion-tryon-h3",
+      workflow_name: "AI 模特换装棚拍",
+      task_id: "task-ft-1",
+      kind: "image",
+      filename: "fashion_look_1.png",
+      extension: "png",
+      mime: "image/png",
+      size: 1024,
+      created_at: 1_800_000_300,
+      elapsed: 12,
+      storage: "local_api",
+    },
+    {
+      id: "out-deleted-custom",
+      workflow_id: "wf-removed-legacy",
+      workflow_name: "已删除历史工作流",
+      task_id: "task-old-1",
+      kind: "image",
+      filename: "legacy_custom.png",
+      extension: "png",
+      mime: "image/png",
+      size: 1024,
+      created_at: 1_800_000_050,
+      elapsed: 9,
+      storage: "local_api",
+    },
+  ];
+  let liveOutputs = [...baseOutputs];
+
+  const snapshotBase = {
+    ...makeSnapshot(),
+    runtime: {
+      ...makeSnapshot().runtime,
+      state: "ready",
+      id: "rt-outputs-filter",
+      tasks: [
+        {
+          id: "task-fashion-running",
+          kind: "comfyui_run",
+          state: "running",
+          model_id: "fashion-tryon-h3",
+          summary: "AI 模特换装棚拍",
+          progress: 42,
+          message: "正在生成服装棚拍成片",
+          elapsed_seconds: 15,
+        },
+        {
+          id: "task-dh-queued",
+          kind: "comfyui_run",
+          state: "queued",
+          model_id: "digital-human-infinitetalk",
+          workflow_name: "口播数字人 · 长视频推荐版",
+          summary: "排队中",
+          queue_position: 1,
+          created_at: 1_800_000_400,
+        },
+        {
+          id: "task-fashion-queued",
+          kind: "comfyui_run",
+          state: "queued",
+          model_id: "fashion-tryon-h3",
+          workflow_name: "AI 模特换装棚拍",
+          summary: "排队中",
+          queue_position: 2,
+          created_at: 1_800_000_410,
+        },
+      ],
+      capabilities: ["comfyui_workflow_queue"],
+      comfyui: {
+        installed: true,
+        running: true,
+        state: "ready",
+        queue_running: 1,
+        queue_pending: 2,
+      },
+    },
+    workflows: [
+      {
+        id: "digital-human-infinitetalk",
+        name: "口播数字人 · 长视频推荐版",
+        description: "InfiniteTalk 长视频数字人",
+        source: "builtin",
+        fields: [],
+        node_count: 1,
+        min_vram_mib: 16384,
+        pipeline: { kind: "digital_human", video_backend: "infinitetalk" },
+      },
+      {
+        id: "digital-human-longcat",
+        name: "口播数字人 · 96GB 电影级旗舰版",
+        description: "LongCat 旗舰数字人",
+        source: "builtin",
+        fields: [],
+        node_count: 1,
+        min_vram_mib: 81920,
+        pipeline: {
+          kind: "digital_human",
+          video_backend: "longcat_avatar_native",
+        },
+      },
+      {
+        id: "fashion-tryon-h3",
+        name: "AI 模特换装棚拍",
+        description: "模特与服装一键棚拍换装",
+        source: "builtin",
+        fields: [],
+        node_count: 1,
+        min_vram_mib: 16384,
+        pipeline: { kind: "fashion_tryon" },
+      },
+      {
+        id: "anime-drama-2d",
+        name: "2D 动漫 / 漫剧工坊",
+        description: "2D 动漫分镜与视频生成",
+        source: "builtin",
+        fields: [],
+        node_count: 1,
+        min_vram_mib: 16384,
+        pipeline: { kind: "anime_drama" },
+      },
+    ],
+  };
+
+  // Seed read baseline so dh_longcat + fashion_look_1 start unread while dh_infinitetalk + legacy are already read via baselineAt.
+  await page.addInitScript(() => {
+    window.localStorage.setItem(
+      "colabone.outputs.read.v1",
+      JSON.stringify({
+        version: 1,
+        initialized: true,
+        baselineAt: 1_800_000_150,
+        readIds: [],
+        unreadIds: [],
+      }),
+    );
+  });
+
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/web/capabilities") {
+      await json(route, {
+        runtime: "web",
+        version: "0.1.39",
+        can_manage_workflow_shares: true,
+        can_manage_web_console: false,
+        can_download_output: true,
+      });
+    } else if (path === "/api/snapshot") {
+      await json(route, { ...snapshotBase, comfy_outputs: liveOutputs });
+    } else if (path === "/api/workflow-shares") {
+      await json(route, { shares: [], active_count: 0, total_active_sessions: 0 });
+    } else if (path === "/api/output-shares") {
+      await json(route, {
+        shares: [],
+        items: [],
+        active_count: 0,
+        total_active_sessions: 0,
+      });
+    } else if (path.startsWith("/api/outputs/")) {
+      await route.fulfill({ contentType: "image/png", body: png1x1 });
+    } else {
+      await json(route, { ok: true });
+    }
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("nav-web-mode-badge")).toBeVisible();
+  await page.getByRole("button", { name: "ComfyUI", exact: true }).click();
+
+  // 1. Verify card outputs entry sits left of Share & Configure, merges digital human engines, and shows unread dots.
+  const dhCard = page.locator(
+    '.co-comfy-workflow-item[data-workflow-entry-key="colabone-digital-human-group"]',
+  );
+  const dhOutputsBtn = dhCard.getByTestId(
+    "comfy-wf-outputs-colabone-digital-human-group",
+  );
+  const dhShareBtn = dhCard.getByTestId(
+    "comfy-wf-quick-share-colabone-digital-human-group",
+  );
+  await expect(dhOutputsBtn).toBeVisible();
+  await expect(
+    dhCard.getByTestId("comfy-wf-outputs-count-colabone-digital-human-group"),
+  ).toHaveText("2");
+  await expect(
+    dhCard.getByTestId("comfy-wf-outputs-unread-colabone-digital-human-group"),
+  ).toBeVisible();
+  const outBox = await dhOutputsBtn.boundingBox();
+  const shareBox = await dhShareBtn.boundingBox();
+  expect(outBox).not.toBeNull();
+  expect(shareBox).not.toBeNull();
+  expect(outBox!.x + outBox!.width).toBeLessThanOrEqual(shareBox!.x + 1);
+
+  const fashionCard = page.locator(
+    '.co-comfy-workflow-item[data-workflow-entry-key="fashion-tryon-h3"]',
+  );
+  await expect(
+    fashionCard.getByTestId("comfy-wf-outputs-count-fashion-tryon-h3"),
+  ).toHaveText("1");
+  await expect(
+    fashionCard.getByTestId("comfy-wf-outputs-unread-fashion-tryon-h3"),
+  ).toBeVisible();
+
+  const animeCard = page.locator(
+    '.co-comfy-workflow-item[data-workflow-entry-key="anime-drama-2d"]',
+  );
+  await expect(
+    animeCard.getByTestId("comfy-wf-outputs-count-anime-drama-2d"),
+  ).toHaveCount(0);
+
+  // 2. Opening Digital Human outputs locks drawer to that workflow, hides filter dropdown, and excludes unrelated fashion items/running card.
+  await dhOutputsBtn.click();
+  const drawer = page.locator(
+    ".co-comfy-outputs-drawer-root .ant-drawer-content",
+  );
+  await expect(drawer).toBeVisible();
+  await expect(drawer.getByTestId("comfy-outputs-drawer-title")).toContainText(
+    "口播数字人 · 输出结果",
+  );
+  await expect(drawer.getByTestId("comfy-outputs-count-tag")).toContainText(
+    "2 件",
+  );
+  await expect(drawer.getByTestId("comfy-outputs-filter-bar")).toHaveCount(0);
+  await expect(drawer.locator(".co-comfy-output-generating")).toHaveCount(0);
+  await expect(drawer.locator(".co-comfy-output-item")).toHaveCount(2);
+  await expect(drawer).toContainText("dh_infinitetalk.mp4");
+  await expect(drawer).toContainText("dh_longcat.mp4");
+  await expect(drawer).not.toContainText("fashion_look_1.png");
+
+  // Scoped queue strip shows ONLY this workflow's 1 queued task and hides global Clear All so hidden workflows' tasks cannot be wiped.
+  const queueStrip = drawer.getByTestId("comfy-outputs-queue-strip");
+  await expect(queueStrip).toBeVisible();
+  await queueStrip.getByTestId("comfy-outputs-queue-strip-toggle").click();
+  await expect(queueStrip.getByTestId("workflow-queue-pending-item")).toHaveCount(1);
+  await expect(queueStrip).toContainText("1/10");
+  await expect(
+    queueStrip.getByTestId("workflow-queue-clear-all-btn"),
+  ).toHaveCount(0);
+
+  // Scoped Mark-All-Read clears ONLY Digital Human unread state without bloating readIds with already-read items, leaving Fashion unread intact.
+  await drawer.getByTestId("comfy-outputs-mark-all-read").click();
+  await expect(drawer.getByTestId("comfy-outputs-unread-badge")).toHaveCount(0);
+  const storedReadAfterScoped = await page.evaluate(() =>
+    JSON.parse(window.localStorage.getItem("colabone.outputs.read.v1") || "{}"),
+  );
+  expect(storedReadAfterScoped.readIds).toEqual(["out-dh-lc"]);
+  await drawer.locator(".ant-drawer-close").click();
+  await expect(drawer).toBeHidden();
+  await expect(
+    dhCard.getByTestId("comfy-wf-outputs-unread-colabone-digital-human-group"),
+  ).toHaveCount(0);
+  await expect(
+    fashionCard.getByTestId("comfy-wf-outputs-unread-fashion-tryon-h3"),
+  ).toBeVisible();
+
+  // 3. Opening a workflow with 0 outputs shows scoped empty state with direct Configure CTA.
+  await animeCard.getByTestId("comfy-wf-outputs-anime-drama-2d").click();
+  await expect(drawer).toBeVisible();
+  await expect(drawer.getByTestId("comfy-outputs-filter-bar")).toHaveCount(0);
+  await expect(drawer.getByTestId("comfy-outputs-empty-state")).toContainText(
+    "「2D 动漫 / 漫剧工坊」暂无输出结果",
+  );
+  await drawer.getByTestId("comfy-outputs-empty-configure-btn").click();
+  await expect(
+    page.locator(".co-comfy-param-drawer-root .ant-drawer-content"),
+  ).toBeVisible();
+  await page.getByTestId("comfy-param-drawer-close-btn").click();
+
+  // 4. Opening global Outputs Drawer shows filter dropdown, all workflows + deleted legacy outputs, and switches cleanly.
+  await page.locator(".co-comfy-outputs-trigger").click();
+  await expect(drawer).toBeVisible();
+  await expect(drawer.getByTestId("comfy-outputs-drawer-title")).toContainText(
+    "作品输出区",
+  );
+  await expect(drawer.getByTestId("comfy-outputs-count-tag")).toContainText(
+    "4 件",
+  );
+  const filterBar = drawer.getByTestId("comfy-outputs-filter-bar");
+  await expect(filterBar).toBeVisible();
+  await expect(drawer.locator(".co-comfy-output-generating")).toHaveCount(1);
+  await expect(drawer).toContainText("legacy_custom.png");
+  // Global queue strip shows all 2 queued tasks and allows Clear All.
+  await queueStrip.getByTestId("comfy-outputs-queue-strip-toggle").click();
+  await expect(queueStrip.getByTestId("workflow-queue-pending-item")).toHaveCount(2);
+  await expect(
+    queueStrip.getByTestId("workflow-queue-clear-all-btn"),
+  ).toBeVisible();
+
+  // Filter to Fashion Try-On via dropdown; expanded queue strip collapses & hides Clear All since Digital Human also has a queued task.
+  await filterBar.getByTestId("comfy-outputs-workflow-filter").click();
+  const dropdown = page.locator(
+    ".ant-select-dropdown:not(.ant-select-dropdown-hidden)",
+  );
+  await expect(dropdown).toBeVisible();
+  await dropdown
+    .locator(".ant-select-item-option")
+    .filter({ hasText: "AI 模特换装棚拍" })
+    .click();
+  await expect(drawer.getByTestId("comfy-outputs-count-tag")).toContainText(
+    "1 件",
+  );
+  await expect(drawer.locator(".co-comfy-output-generating")).toHaveCount(1);
+  await expect(drawer).toContainText("fashion_look_1.png");
+  await expect(drawer).not.toContainText("dh_longcat.mp4");
+  await expect(drawer).not.toContainText("legacy_custom.png");
+  await expect(
+    queueStrip.getByTestId("comfy-outputs-queue-strip-toggle"),
+  ).toHaveAttribute("aria-expanded", "false");
+  await queueStrip.getByTestId("comfy-outputs-queue-strip-toggle").click();
+  await expect(queueStrip.getByTestId("workflow-queue-pending-item")).toHaveCount(1);
+  await expect(
+    queueStrip.getByTestId("workflow-queue-clear-all-btn"),
+  ).toHaveCount(0);
+
+  // Reset filter via quick reset button
+  await filterBar.getByTestId("comfy-outputs-filter-reset").click();
+  await expect(drawer.getByTestId("comfy-outputs-count-tag")).toContainText(
+    "4 件",
+  );
+  await expect(drawer).toContainText("dh_longcat.mp4");
+  await expect(drawer).toContainText("legacy_custom.png");
+});
+
+test("guest share enables per-workflow outputs entry and filter dropdown for multi-workflow shares and hides them for single-workflow shares", async ({
+  page,
+}) => {
+  const png1x1 = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  let workflowsForGuest = [
+    {
+      id: "fashion-tryon-h3",
+      name: "AI 模特换装棚拍",
+      description: "模特与服装一键棚拍换装",
+      source: "builtin",
+      fields: [],
+      node_count: 1,
+      min_vram_mib: 16384,
+      pipeline: { kind: "fashion_tryon" },
+    },
+    {
+      id: "anime-drama-2d",
+      name: "2D 动漫 / 漫剧工坊",
+      description: "2D 动漫分镜与视频生成",
+      source: "builtin",
+      fields: [],
+      node_count: 1,
+      min_vram_mib: 16384,
+      pipeline: { kind: "anime_drama" },
+    },
+  ];
+  let guestOutputs = [
+    {
+      id: "g-out-ft",
+      workflow_id: "fashion-tryon-h3",
+      workflow_name: "AI 模特换装棚拍",
+      task_id: "gt-1",
+      kind: "image",
+      filename: "guest_fashion.png",
+      extension: "png",
+      mime: "image/png",
+      size: 256,
+      created_at: 1_800_000_200,
+      storage: "local_api",
+    },
+    {
+      id: "g-out-anime",
+      workflow_id: "anime-drama-2d",
+      workflow_name: "2D 动漫 / 漫剧工坊",
+      task_id: "gt-2",
+      kind: "image",
+      filename: "guest_anime.png",
+      extension: "png",
+      mime: "image/png",
+      size: 256,
+      created_at: 1_800_000_100,
+      storage: "local_api",
+    },
+  ];
+
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/share/capabilities") {
+      await json(route, {
+        runtime: "web-share",
+        version: "0.1.39",
+        share_id: "guest-filter-test",
+        title: "访客筛选测试空间",
+        allowed_workflow_ids: workflowsForGuest.map((w) => w.id),
+        allow_external_api: true,
+        allow_gpu_use: false,
+        allow_gpu_start: false,
+        paused: false,
+        can_download_output: true,
+        can_delete_output: true,
+      });
+    } else if (path === "/api/share/snapshot") {
+      await json(route, {
+        ...makeSnapshot(),
+        workflows: workflowsForGuest,
+        comfy_outputs: guestOutputs,
+        share: {
+          id: "guest-filter-test",
+          title: "访客筛选测试空间",
+          allowed_workflow_ids: workflowsForGuest.map((w) => w.id),
+          allow_gpu_use: false,
+          allow_external_api: true,
+          can_download_output: true,
+          can_delete_output: true,
+          paused: false,
+        },
+      });
+    } else if (path.startsWith("/api/share/outputs/")) {
+      await route.fulfill({ contentType: "image/png", body: png1x1 });
+    } else {
+      await json(route, { ok: true });
+    }
+  });
+
+  // 1. Multi-workflow guest share: shows per-card outputs entry + global filter dropdown.
+  await page.goto("/share");
+  const guestFashionOutputsBtn = page.getByTestId(
+    "comfy-wf-outputs-fashion-tryon-h3",
+  );
+  await expect(guestFashionOutputsBtn).toBeVisible();
+  await expect(
+    page.getByTestId("comfy-wf-outputs-count-fashion-tryon-h3"),
+  ).toHaveText("1");
+  await guestFashionOutputsBtn.click();
+  const drawer = page.locator(
+    ".co-comfy-outputs-drawer-root .ant-drawer-content",
+  );
+  await expect(drawer).toBeVisible();
+  await expect(drawer.getByTestId("comfy-outputs-drawer-title")).toContainText(
+    "AI 模特换装棚拍 · 输出结果",
+  );
+  await expect(drawer.getByTestId("comfy-outputs-filter-bar")).toHaveCount(0);
+  await expect(drawer).toContainText("guest_fashion.png");
+  await expect(drawer).not.toContainText("guest_anime.png");
+  await drawer.locator(".ant-drawer-close").click();
+  await expect(drawer).toBeHidden();
+
+  // Global guest outputs drawer shows filter bar and filters to 2D Anime.
+  await page.getByTestId("workflow-share-outputs-btn").click();
+  await expect(drawer).toBeVisible();
+  await expect(drawer.getByTestId("comfy-outputs-filter-bar")).toBeVisible();
+  await drawer.getByTestId("comfy-outputs-workflow-filter").click();
+  await page
+    .locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option")
+    .filter({ hasText: "2D 动漫 / 漫剧工坊" })
+    .click();
+  await expect(drawer).toContainText("guest_anime.png");
+  await expect(drawer).not.toContainText("guest_fashion.png");
+  await drawer.locator(".ant-drawer-close").click();
+
+  // 2. Single-workflow guest share: hides redundant card outputs button & global filter bar.
+  workflowsForGuest = [workflowsForGuest[0]];
+  guestOutputs = [guestOutputs[0]];
+  await page.goto("/share");
+  await expect(
+    page.locator('.co-comfy-workflow-item[data-workflow-entry-key="fashion-tryon-h3"]'),
+  ).toBeVisible();
+  await expect(
+    page.getByTestId("comfy-wf-outputs-fashion-tryon-h3"),
+  ).toHaveCount(0);
+  await page.getByTestId("workflow-share-outputs-btn").click();
+  await expect(drawer).toBeVisible();
+  await expect(drawer.getByTestId("comfy-outputs-filter-bar")).toHaveCount(0);
+  await expect(drawer).toContainText("guest_fashion.png");
+});

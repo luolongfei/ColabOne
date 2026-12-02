@@ -31,6 +31,7 @@ const props = withDefaults(
     hasOtherRunningWorkflow?: boolean;
     cancellingTaskId?: string | null;
     clearingQueue?: boolean;
+    allowClearAll?: boolean;
     showRunningSection?: boolean;
     compact?: boolean;
     runningElapsedText?: string;
@@ -43,6 +44,7 @@ const props = withDefaults(
     hasOtherRunningWorkflow: false,
     cancellingTaskId: null,
     clearingQueue: false,
+    allowClearAll: true,
     showRunningSection: true,
     compact: false,
     runningElapsedText: "",
@@ -149,9 +151,10 @@ watch(
     () => props.queuedTasks.length,
     () => Boolean(props.cancellingTaskId),
     () => props.clearingQueue,
+    () => props.allowClearAll,
   ] as const,
-  ([count, cancelling, clearing]) => {
-    if (count === 0 || cancelling || clearing) {
+  ([count, cancelling, clearing, allowClearAll]) => {
+    if (count === 0 || cancelling || clearing || !allowClearAll) {
       clearConfirmOpen.value = false;
     }
   },
@@ -248,7 +251,7 @@ function handleClearConfirm() {
           }}</span>
         </span>
         <APopconfirm
-          v-if="queuedTasks.length > 0"
+          v-if="allowClearAll && queuedTasks.length > 0"
           v-model:open="clearConfirmOpen"
           :title="t('comfy.queueClearConfirm', { count: queuedTasks.length })"
           :ok-text="t('common.confirm')"

@@ -436,3 +436,236 @@ export function buildColabOneOutputShareGroupInputs(
   }
   return result;
 }
+
+export const COLABONE_OUTPUT_WORKFLOW_FILTER_ALL = "all";
+export const COLABONE_OUTPUT_WORKFLOW_FILTER_OTHER = "__other__";
+
+const DIGITAL_HUMAN_WORKFLOW_ID_RE =
+  /^(?:colabone-digital-human-group|digital[-_]human(?:[-_].*)?)$/i;
+const DIGITAL_HUMAN_WORKFLOW_NAME_RE =
+  /^(?:口播数字人|口播數位人|口播數碼人|digital human|デジタルヒューマン|디지털 휴먼)(?:\s|$|[·•\-:：(（])/i;
+
+export interface ColabOneOutputWorkflowBucketRef {
+  key: string;
+  label: string;
+  workflowIds: readonly string[];
+  matchNames?: readonly string[];
+  isDigitalHumanGroup?: boolean;
+}
+
+export interface ColabOneOutputWorkflowFilterOption {
+  key: string;
+  label: string;
+  count: number;
+  unreadCount: number;
+  isStudioEntry: boolean;
+}
+
+export interface ColabOneOutputWorkflowFilterSummary {
+  totalCount: number;
+  totalUnreadCount: number;
+  countByKey: Record<string, number>;
+  unreadByKey: Record<string, number>;
+  options: ColabOneOutputWorkflowFilterOption[];
+}
+
+const RESERVED_OUTPUT_WORKFLOW_KEY_PREFIXES = [
+  "legacy:",
+  "name:",
+  "studio:",
+] as const;
+
+function escapeColabOneLegacyWorkflowBucketId(rawId: string): string {
+  if (
+    rawId === COLABONE_OUTPUT_WORKFLOW_FILTER_ALL ||
+    rawId === COLABONE_OUTPUT_WORKFLOW_FILTER_OTHER ||
+    RESERVED_OUTPUT_WORKFLOW_KEY_PREFIXES.some((prefix) =>
+      rawId.startsWith(prefix),
+    )
+  ) {
+    return `legacy:${rawId}`;
+  }
+  return rawId;
+}
+
+export function resolveColabOneOutputWorkflowBucketKey(
+  workflowId: string | undefined | null,
+  workflowName: string | undefined | null,
+  buckets: readonly ColabOneOutputWorkflowBucketRef[],
+): string {
+  const wfId = typeof workflowId === "string" ? workflowId.trim() : "";
+  const wfName = normalizeColabOneWorkflowDisplayName(workflowName);
+
+  if (wfId) {
+    for (const bucket of buckets) {
+      if (bucket.workflowIds.includes(wfId)) {
+        return bucket.key;
+      }
+    }
+    for (const bucket of buckets) {
+      if (bucket.key === wfId) {
+        return bucket.key;
+      }
+    }
+    const dhBucket = buckets.find((b) => b.isDigitalHumanGroup);
+    if (dhBucket && DIGITAL_HUMAN_WORKFLOW_ID_RE.test(wfId)) {
+      return dhBucket.key;
+    }
+    // Keep explicit historical/deleted workflow IDs isolated instead of
+    // fuzzy-merging them into an unrelated studio workflow by display name.
+    return escapeColabOneLegacyWorkflowBucketId(wfId);
+  }
+
+  if (wfName) {
+    const wfNameLower = wfName.toLowerCase();
+    for (const bucket of buckets) {
+      if (bucket.label && bucket.label.trim().toLowerCase() === wfNameLower) {
+        return bucket.key;
+      }
+      if (
+        bucket.matchNames?.some(
+          (candidate) =>
+            normalizeColabOneWorkflowDisplayName(candidate).toLowerCase() ===
+            wfNameLower,
+        )
+      ) {
+        return bucket.key;
+      }
+    }
+    const dhBucket = buckets.find((b) => b.isDigitalHumanGroup);
+    if (dhBucket && DIGITAL_HUMAN_WORKFLOW_NAME_RE.test(wfName)) {
+      return dhBucket.key;
+    }
+    return `name:${wfName}`;
+  }
+
+  return COLABONE_OUTPUT_WORKFLOW_FILTER_OTHER;
+}
+
+export function resolveColabOneGroupWorkflowBucketKey(
+  group: ColabOneOutputGroup,
+  buckets: readonly ColabOneOutputWorkflowBucketRef[],
+): string {
+  const wfId =
+    group.workflowId ||
+    group.items.find((it) => it.run_config?.workflow_id)?.run_config
+      ?.workflow_id ||
+    "";
+  const wfName =
+    group.workflowName ||
+    group.items.find((it) => it.run_config?.workflow_name)?.run_config
+      ?.workflow_name ||
+    "";
+  return resolveColabOneOutputWorkflowBucketKey(wfId, wfName, buckets);
+}
+
+export function filterColabOneOutputGroupsByWorkflow(
+  groups: readonly ColabOneOutputGroup[],
+  filterKey: string | undefined | null,
+  buckets: readonly ColabOneOutputWorkflowBucketRef[],
+): ColabOneOutputGroup[] {
+  const cleanKey = typeof filterKey === "string" ? filterKey.trim() : "";
+  if (!cleanKey || cleanKey === COLABONE_OUTPUT_WORKFLOW_FILTER_ALL) {
+    return groups.slice();
+  }
+  return groups.filter(
+    (group) =>
+      resolveColabOneGroupWorkflowBucketKey(group, buckets) === cleanKey,
+  );
+}
+
+export function buildColabOneOutputWorkflowFilterSummary(
+  groups: readonly ColabOneOutputGroup[],
+  buckets: readonly ColabOneOutputWorkflowBucketRef[],
+  opts?: {
+    isGroupUnread?: (group: ColabOneOutputGroup) => boolean;
+    resolveFallbackLabel?: (rawName: string) => string;
+    otherLabel?: string;
+  },
+): ColabOneOutputWorkflowFilterSummary {
+  const countByKey: Record<string, number> = {};
+  const unreadByKey: Record<string, number> = {};
+  const studioKeySet = new Set(buckets.map((b) => b.key));
+  const extraBuckets = new Map<
+    string,
+    { label: string; latestCreatedAt: number }
+  >();
+
+  let totalUnreadCount = 0;
+  for (const group of groups) {
+    const key = resolveColabOneGroupWorkflowBucketKey(group, buckets);
+    countByKey[key] = (countByKey[key] || 0) + 1;
+    const unread = opts?.isGroupUnread ? Boolean(opts.isGroupUnread(group)) : false;
+    if (unread) {
+      unreadByKey[key] = (unreadByKey[key] || 0) + 1;
+      totalUnreadCount += 1;
+    }
+    if (!studioKeySet.has(key)) {
+      const existing = extraBuckets.get(key);
+      const rawName =
+        normalizeColabOneWorkflowDisplayName(
+          group.workflowName ||
+            group.items.find((it) => it.run_config?.workflow_name)?.run_config
+              ?.workflow_name ||
+            "",
+        ) || "";
+      const resolvedLabel =
+        key === COLABONE_OUTPUT_WORKFLOW_FILTER_OTHER
+          ? opts?.otherLabel || "Other"
+          : (rawName && opts?.resolveFallbackLabel
+              ? opts.resolveFallbackLabel(rawName)
+              : rawName) ||
+            group.workflowId ||
+            opts?.otherLabel ||
+            "Other";
+      if (!existing) {
+        extraBuckets.set(key, {
+          label: resolvedLabel,
+          latestCreatedAt: group.createdAt || 0,
+        });
+      } else {
+        if ((group.createdAt || 0) > existing.latestCreatedAt) {
+          existing.latestCreatedAt = group.createdAt || 0;
+        }
+        if (
+          !existing.label &&
+          resolvedLabel
+        ) {
+          existing.label = resolvedLabel;
+        }
+      }
+    }
+  }
+
+  const options: ColabOneOutputWorkflowFilterOption[] = [];
+  for (const bucket of buckets) {
+    options.push({
+      key: bucket.key,
+      label: bucket.label,
+      count: countByKey[bucket.key] || 0,
+      unreadCount: unreadByKey[bucket.key] || 0,
+      isStudioEntry: true,
+    });
+  }
+
+  const sortedExtras = [...extraBuckets.entries()].sort(
+    (a, b) => b[1].latestCreatedAt - a[1].latestCreatedAt,
+  );
+  for (const [key, meta] of sortedExtras) {
+    options.push({
+      key,
+      label: meta.label,
+      count: countByKey[key] || 0,
+      unreadCount: unreadByKey[key] || 0,
+      isStudioEntry: false,
+    });
+  }
+
+  return {
+    totalCount: groups.length,
+    totalUnreadCount,
+    countByKey,
+    unreadByKey,
+    options,
+  };
+}

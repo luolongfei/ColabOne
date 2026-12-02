@@ -1,12 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
   buildColabOneOutputShareGroupInputs,
+  buildColabOneOutputWorkflowFilterSummary,
+  COLABONE_OUTPUT_WORKFLOW_FILTER_ALL,
+  COLABONE_OUTPUT_WORKFLOW_FILTER_OTHER,
   computeColabOneGroupCU,
+  filterColabOneOutputGroupsByWorkflow,
   groupColabOneOutputs,
   isColabOneInspectOutput,
   resolveColabOneCoverItems,
+  resolveColabOneOutputWorkflowBucketKey,
   sanitizeColabOneShareGroupId,
   sortColabOneGalleryItems,
+  type ColabOneOutputWorkflowBucketRef,
 } from "./colabOneOutputGallery";
 import type { WorkflowOutput } from "./types";
 
@@ -487,5 +493,218 @@ describe("sortColabOneGalleryItems & resolveColabOneCoverItems", () => {
     expect(groups.find((g) => g.workflowId === "custom-wf")?.title).toBe(
       "自定义人像工作流",
     );
+  });
+});
+
+describe("workflow output filtering and bucketing", () => {
+  const studioBuckets: ColabOneOutputWorkflowBucketRef[] = [
+    {
+      key: "colabone-digital-human-group",
+      label: "口播数字人",
+      workflowIds: ["digital-human-infinitetalk", "digital-human-longcat"],
+      matchNames: ["口播数字人", "口播数字人 · 长视频推荐版", "口播数字人 · 96GB 电影级旗舰版"],
+      isDigitalHumanGroup: true,
+    },
+    {
+      key: "fashion-tryon-h3",
+      label: "AI 模特换装棚拍",
+      workflowIds: ["fashion-tryon-h3"],
+      matchNames: ["AI 模特换装棚拍"],
+    },
+    {
+      key: "anime-drama-2d",
+      label: "2D 动漫 / 漫剧工坊",
+      workflowIds: ["anime-drama-2d"],
+      matchNames: ["2D 动漫 / 漫剧工坊"],
+    },
+  ];
+
+  it("merges built-in digital human sub-engines into the unified group bucket and tracks per-workflow counts and unread counts", () => {
+    const groups = groupColabOneOutputs([
+      makeOutput({
+        id: "dh-1",
+        task_id: "t-dh-1",
+        workflow_id: "digital-human-infinitetalk",
+        workflow_name: "口播数字人 · 长视频推荐版",
+        kind: "video",
+        filename: "talk_1.mp4",
+        extension: "mp4",
+        mime: "video/mp4",
+        created_at: 1700000100,
+      }),
+      makeOutput({
+        id: "dh-2",
+        task_id: "t-dh-2",
+        workflow_id: "digital-human-longcat",
+        workflow_name: "口播数字人 · 96GB 电影级旗舰版",
+        kind: "video",
+        filename: "talk_2.mp4",
+        extension: "mp4",
+        mime: "video/mp4",
+        created_at: 1700000200,
+      }),
+      makeOutput({
+        id: "ft-1",
+        task_id: "t-ft-1",
+        workflow_id: "fashion-tryon-h3",
+        workflow_name: "AI 模特换装棚拍",
+        created_at: 1700000300,
+      }),
+      makeOutput({
+        id: "ft-2",
+        task_id: "t-ft-1",
+        workflow_id: "fashion-tryon-h3",
+        workflow_name: "AI 模特换装棚拍",
+        created_at: 1700000301,
+      }),
+      makeOutput({
+        id: "deleted-wf-1",
+        task_id: "t-del-1",
+        workflow_id: "custom-deleted-1",
+        workflow_name: "已删除的旧工作流",
+        created_at: 1700000150,
+      }),
+      makeOutput({
+        id: "legacy-no-id",
+        task_id: "",
+        workflow_id: "",
+        workflow_name: "AI 模特换装棚拍（仅非商用）",
+        created_at: 1700000050,
+      }),
+      makeOutput({
+        id: "orphan-1",
+        task_id: "",
+        workflow_id: "",
+        workflow_name: "",
+        created_at: 1700000010,
+      }),
+    ]);
+
+    const unreadIds = new Set(["dh-2", "ft-1"]);
+    const summary = buildColabOneOutputWorkflowFilterSummary(
+      groups,
+      studioBuckets,
+      {
+        isGroupUnread: (g) => g.items.some((it) => unreadIds.has(it.id)),
+        otherLabel: "其他工作流",
+      },
+    );
+
+    // 2 digital human + 2 fashion (1 album + 1 legacy single) + 1 deleted custom + 1 orphan = 6 groups
+    expect(summary.totalCount).toBe(6);
+    expect(summary.totalUnreadCount).toBe(2);
+    expect(summary.countByKey["colabone-digital-human-group"]).toBe(2);
+    expect(summary.unreadByKey["colabone-digital-human-group"]).toBe(1);
+    expect(summary.countByKey["fashion-tryon-h3"]).toBe(2);
+    expect(summary.unreadByKey["fashion-tryon-h3"]).toBe(1);
+    expect(summary.countByKey["anime-drama-2d"]).toBeUndefined();
+    expect(summary.countByKey["custom-deleted-1"]).toBe(1);
+    expect(summary.countByKey[COLABONE_OUTPUT_WORKFLOW_FILTER_OTHER]).toBe(1);
+
+    // Studio options appear first in studio order, followed by historical extras newest-first
+    expect(summary.options.map((o) => [o.key, o.label, o.count, o.isStudioEntry])).toEqual([
+      ["colabone-digital-human-group", "口播数字人", 2, true],
+      ["fashion-tryon-h3", "AI 模特换装棚拍", 2, true],
+      ["anime-drama-2d", "2D 动漫 / 漫剧工坊", 0, true],
+      ["custom-deleted-1", "已删除的旧工作流", 1, false],
+      [COLABONE_OUTPUT_WORKFLOW_FILTER_OTHER, "其他工作流", 1, false],
+    ]);
+
+    expect(
+      filterColabOneOutputGroupsByWorkflow(
+        groups,
+        COLABONE_OUTPUT_WORKFLOW_FILTER_ALL,
+        studioBuckets,
+      ),
+    ).toHaveLength(6);
+    expect(
+      filterColabOneOutputGroupsByWorkflow(
+        groups,
+        "colabone-digital-human-group",
+        studioBuckets,
+      ).map((g) => g.items[0].id),
+    ).toEqual(["dh-2", "dh-1"]);
+    expect(
+      filterColabOneOutputGroupsByWorkflow(
+        groups,
+        "fashion-tryon-h3",
+        studioBuckets,
+      ),
+    ).toHaveLength(2);
+    expect(
+      filterColabOneOutputGroupsByWorkflow(
+        groups,
+        "anime-drama-2d",
+        studioBuckets,
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("keeps deleted custom workflows with explicit workflow_id isolated from similarly named studio buckets", () => {
+    expect(
+      resolveColabOneOutputWorkflowBucketKey(
+        "custom-dh-v1",
+        "口播数字人 定制版",
+        studioBuckets,
+      ),
+    ).toBe("custom-dh-v1");
+    expect(
+      resolveColabOneOutputWorkflowBucketKey(
+        "custom-ft-clone",
+        "AI 模特换装棚拍",
+        studioBuckets,
+      ),
+    ).toBe("custom-ft-clone");
+    // Legacy outputs with empty workflow_id still resolve by display name.
+    expect(
+      resolveColabOneOutputWorkflowBucketKey(
+        "",
+        "口播数字人 · 老版本",
+        studioBuckets,
+      ),
+    ).toBe("colabone-digital-human-group");
+  });
+
+  it("avoids sentinel and reserved-prefix collisions and prioritizes explicit bucket workflowIds", () => {
+    expect(
+      resolveColabOneOutputWorkflowBucketKey("all", "Custom All", studioBuckets),
+    ).toBe("legacy:all");
+    expect(
+      resolveColabOneOutputWorkflowBucketKey(
+        COLABONE_OUTPUT_WORKFLOW_FILTER_OTHER,
+        "Custom Other",
+        studioBuckets,
+      ),
+    ).toBe(`legacy:${COLABONE_OUTPUT_WORKFLOW_FILTER_OTHER}`);
+    expect(
+      resolveColabOneOutputWorkflowBucketKey(
+        "name:already-prefixed",
+        "Prefixed",
+        studioBuckets,
+      ),
+    ).toBe("legacy:name:already-prefixed");
+    expect(
+      resolveColabOneOutputWorkflowBucketKey(
+        "studio:custom",
+        "Prefixed",
+        studioBuckets,
+      ),
+    ).toBe("legacy:studio:custom");
+    // Active studio bucket whose workflowIds explicitly owns the virtual key ID wins over bucket.key.
+    const collidingBuckets: ColabOneOutputWorkflowBucketRef[] = [
+      ...studioBuckets,
+      {
+        key: "custom:colabone-digital-human-group",
+        label: "Custom Collision",
+        workflowIds: ["colabone-digital-human-group"],
+      },
+    ];
+    expect(
+      resolveColabOneOutputWorkflowBucketKey(
+        "colabone-digital-human-group",
+        "Custom Collision",
+        collidingBuckets,
+      ),
+    ).toBe("custom:colabone-digital-human-group");
   });
 });
