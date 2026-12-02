@@ -12,6 +12,7 @@ import (
 	"image/png"
 	"math"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -205,110 +206,234 @@ func resizeRGBABilinear(src *image.RGBA, dstW, dstH int) *image.RGBA {
 	return dst
 }
 
-// computeColabOneGoHandCropBox computes a square crop box around handBBox that includes
-// faceBBox as a live scale & skin-tone anchor whenever the hand still spans >= 14% of the crop.
-func computeColabOneGoHandCropBox(imgW, imgH int, handBBox [4]float64, faceBBox *[4]float64) (image.Rectangle, bool) {
+// computeColabOneGoJointHandsCropBox computes a square crop box covering 1 or 2 hands jointly
+// and includes faceBBox as a live scale & skin-tone anchor whenever the smallest target hand
+// still spans >= 9.5% of the crop side.
+func computeColabOneGoJointHandsCropBox(imgW, imgH int, handBBoxes [][4]float64, faceBBox *[4]float64) (image.Rectangle, bool) {
 	maxSide := imgW
 	if imgH < maxSide {
 		maxSide = imgH
 	}
-	if maxSide < 64 {
+	if maxSide < 64 || len(handBBoxes) == 0 {
 		return image.Rect(0, 0, imgW, imgH), faceBBox != nil
 	}
-	hx0, hy0, hx1, hy1 := handBBox[0], handBBox[1], handBBox[2], handBBox[3]
-	handSpan := math.Max(16.0, math.Max(hx1-hx0, hy1-hy0))
+	clampRect := func(cx, cy, reqSide float64) image.Rectangle {
+		side := int(math.Round(reqSide))
+		if side < 512 && 512 <= maxSide {
+			side = 512
+		}
+		if side > maxSide {
+			side = maxSide
+		}
+		x0 := int(math.Round(cx - float64(side)*0.5))
+		y0 := int(math.Round(cy - float64(side)*0.5))
+		if x0 < 0 {
+			x0 = 0
+		}
+		if y0 < 0 {
+			y0 = 0
+		}
+		if x0+side > imgW {
+			x0 = imgW - side
+		}
+		if y0+side > imgH {
+			y0 = imgH - side
+		}
+		return image.Rect(x0, y0, x0+side, y0+side)
+	}
+
+	hx0, hy0, hx1, hy1 := handBBoxes[0][0], handBBoxes[0][1], handBBoxes[0][2], handBBoxes[0][3]
+	minSpan := math.Max(16.0, math.Max(hx1-hx0, hy1-hy0))
+	maxSpan := minSpan
+	for _, hb := range handBBoxes[1:] {
+		if hb[0] < hx0 {
+			hx0 = hb[0]
+		}
+		if hb[1] < hy0 {
+			hy0 = hb[1]
+		}
+		if hb[2] > hx1 {
+			hx1 = hb[2]
+		}
+		if hb[3] > hy1 {
+			hy1 = hb[3]
+		}
+		sp := math.Max(16.0, math.Max(hb[2]-hb[0], hb[3]-hb[1]))
+		if sp < minSpan {
+			minSpan = sp
+		}
+		if sp > maxSpan {
+			maxSpan = sp
+		}
+	}
+
+	padH := maxSpan * 0.45
+	hux0, huy0 := hx0-padH, hy0-padH
+	hux1, huy1 := hx1+padH, hy1+padH
+	reqHands := math.Max(math.Max(hux1-hux0, huy1-huy0), maxSpan*2.8)
 
 	if faceBBox != nil {
 		fx0, fy0, fx1, fy1 := faceBBox[0], faceBBox[1], faceBBox[2], faceBBox[3]
 		faceSpan := math.Max(16.0, math.Max(fx1-fx0, fy1-fy0))
-		ux0 := math.Min(hx0-handSpan*0.45, fx0-faceSpan*0.25)
-		uy0 := math.Min(hy0-handSpan*0.45, fy0-faceSpan*0.20)
-		ux1 := math.Max(hx1+handSpan*0.45, fx1+faceSpan*0.25)
-		uy1 := math.Max(hy1+handSpan*0.45, fy1+faceSpan*0.20)
-		reqSide := math.Max(math.Max(ux1-ux0, uy1-uy0), handSpan*2.8)
-		if reqSide <= float64(maxSide) && (handSpan/math.Max(1.0, reqSide)) >= 0.14 {
-			side := int(math.Round(reqSide))
-			if side < 512 && 512 <= maxSide {
-				side = 512
-			}
-			if side > maxSide {
-				side = maxSide
-			}
-			cx := (ux0 + ux1) * 0.5
-			cy := (uy0 + uy1) * 0.5
-			x0 := int(math.Round(cx - float64(side)*0.5))
-			y0 := int(math.Round(cy - float64(side)*0.5))
-			if x0 < 0 {
-				x0 = 0
-			}
-			if y0 < 0 {
-				y0 = 0
-			}
-			if x0+side > imgW {
-				x0 = imgW - side
-			}
-			if y0+side > imgH {
-				y0 = imgH - side
-			}
-			return image.Rect(x0, y0, x0+side, y0+side), true
+		ux0 := math.Min(hux0, fx0-faceSpan*0.22)
+		uy0 := math.Min(huy0, fy0-faceSpan*0.18)
+		ux1 := math.Max(hux1, fx1+faceSpan*0.22)
+		uy1 := math.Max(huy1, fy1+faceSpan*0.18)
+		reqSide := math.Max(math.Max(ux1-ux0, uy1-uy0), reqHands)
+		minFrac := 0.095
+		if len(handBBoxes) == 1 {
+			minFrac = 0.12
+		}
+		if reqSide <= float64(maxSide) && (minSpan/math.Max(1.0, reqSide)) >= minFrac {
+			r := clampRect((ux0+ux1)*0.5, (uy0+uy1)*0.5, reqSide)
+			incFace := fx0 >= float64(r.Min.X)-16 && fy0 >= float64(r.Min.Y)-16 &&
+				fx1 <= float64(r.Max.X)+16 && fy1 <= float64(r.Max.Y)+16
+			return r, incFace
 		}
 	}
 
-	side := int(math.Round(handSpan * 3.1))
-	if side < 512 && 512 <= maxSide {
-		side = 512
+	reqFallback := math.Max(math.Max(hux1-hux0, huy1-huy0), maxSpan*3.1)
+	r := clampRect((hux0+hux1)*0.5, (huy0+huy1)*0.5, reqFallback)
+	incFace := false
+	if faceBBox != nil {
+		incFace = faceBBox[0] >= float64(r.Min.X)-16 && faceBBox[1] >= float64(r.Min.Y)-16 &&
+			faceBBox[2] <= float64(r.Max.X)+16 && faceBBox[3] <= float64(r.Max.Y)+16
 	}
-	if side > maxSide {
-		side = maxSide
-	}
-	cx := (hx0 + hx1) * 0.5
-	cy := (hy0 + hy1) * 0.5
-	x0 := int(math.Round(cx - float64(side)*0.5))
-	y0 := int(math.Round(cy - float64(side)*0.5))
-	if x0 < 0 {
-		x0 = 0
-	}
-	if y0 < 0 {
-		y0 = 0
-	}
-	if x0+side > imgW {
-		x0 = imgW - side
-	}
-	if y0+side > imgH {
-		y0 = imgH - side
-	}
-	return image.Rect(x0, y0, x0+side, y0+side), false
+	return r, incFace
 }
 
-// buildColabOneGoHandMaskAlpha computes per-pixel edit strength in [0, 1] inside cropBox.
+// groupColabOneGoHandsForJointRefine merges 2 detected hands into ONE joint single-pass refinement
+// whenever both hands fit cleanly inside one square crop (halving API calls, eliminating overlapping
+// stitch ghosts between touching fingers, and enforcing left-right bilateral symmetry).
+func groupColabOneGoHandsForJointRefine(imgW, imgH int, hands []colabOneHandAuditHand, faceBBox *[4]float64) [][]colabOneHandAuditHand {
+	if len(hands) <= 1 {
+		if len(hands) == 0 {
+			return nil
+		}
+		return [][]colabOneHandAuditHand{{hands[0]}}
+	}
+	maxSide := imgW
+	if imgH < maxSide {
+		maxSide = imgH
+	}
+	pair := hands[:2]
+	sp0 := math.Max(16.0, math.Max(pair[0].BBox[2]-pair[0].BBox[0], pair[0].BBox[3]-pair[0].BBox[1]))
+	sp1 := math.Max(16.0, math.Max(pair[1].BBox[2]-pair[1].BBox[0], pair[1].BBox[3]-pair[1].BBox[1]))
+	minSpan := math.Min(sp0, sp1)
+	maxSpan := math.Max(sp0, sp1)
+	hx0 := math.Min(pair[0].BBox[0], pair[1].BBox[0])
+	hy0 := math.Min(pair[0].BBox[1], pair[1].BBox[1])
+	hx1 := math.Max(pair[0].BBox[2], pair[1].BBox[2])
+	hy1 := math.Max(pair[0].BBox[3], pair[1].BBox[3])
+	pad := maxSpan * 0.45
+	reqHands := math.Max(math.Max((hx1-hx0)+pad*2.0, (hy1-hy0)+pad*2.0), maxSpan*2.8)
+
+	canJoint := false
+	if faceBBox != nil {
+		fx0, fy0, fx1, fy1 := faceBBox[0], faceBBox[1], faceBBox[2], faceBBox[3]
+		faceSpan := math.Max(16.0, math.Max(fx1-fx0, fy1-fy0))
+		ux0 := math.Min(hx0-pad, fx0-faceSpan*0.22)
+		uy0 := math.Min(hy0-pad, fy0-faceSpan*0.18)
+		ux1 := math.Max(hx1+pad, fx1+faceSpan*0.22)
+		uy1 := math.Max(hy1+pad, fy1+faceSpan*0.18)
+		reqAll := math.Max(math.Max(ux1-ux0, uy1-uy0), reqHands)
+		if reqAll <= float64(maxSide) && (minSpan/math.Max(1.0, reqAll)) >= 0.095 {
+			canJoint = true
+		}
+	}
+	if !canJoint && reqHands <= float64(maxSide) && (minSpan/math.Max(1.0, reqHands)) >= 0.11 {
+		canJoint = true
+	}
+	if canJoint {
+		return [][]colabOneHandAuditHand{{pair[0], pair[1]}}
+	}
+	return [][]colabOneHandAuditHand{{pair[0]}, {pair[1]}}
+}
+
+// computeColabOneGoHandCropBox computes a square crop box around handBBox that includes
+// faceBBox as a live scale & skin-tone anchor whenever the hand still spans >= 12% of the crop.
+func computeColabOneGoHandCropBox(imgW, imgH int, handBBox [4]float64, faceBBox *[4]float64) (image.Rectangle, bool) {
+	return computeColabOneGoJointHandsCropBox(imgW, imgH, [][4]float64{handBBox}, faceBBox)
+}
+
+func distPointToSegment2D(px, py, ax, ay, bx, by float64) float64 {
+	dx, dy := bx-ax, by-ay
+	lenSq := dx*dx + dy*dy
+	if lenSq <= 1e-6 {
+		return math.Hypot(px-ax, py-ay)
+	}
+	t := ((px-ax)*dx + (py-ay)*dy) / lenSq
+	if t < 0 {
+		t = 0
+	} else if t > 1 {
+		t = 1
+	}
+	projX := ax + t*dx
+	projY := ay + t*dy
+	return math.Hypot(px-projX, py-projY)
+}
+
+// buildColabOneGoJointHandsMaskAlpha computes unified per-pixel edit strength in [0, 1] inside
+// cropBox across 1 or 2 hands (with a smooth capsule bridge when two hands are close/touching).
 // 1.0 = editable hand core, 0.0 = strictly preserved background/garment/face/border.
-func buildColabOneGoHandMaskAlpha(
+func buildColabOneGoJointHandsMaskAlpha(
 	imgW, imgH int,
 	cropBox image.Rectangle,
-	handBBox [4]float64,
+	handBBoxes [][4]float64,
 	faceBBox *[4]float64,
 	outW, outH int,
 ) []float64 {
 	alpha := make([]float64, outW*outH)
 	cropW := float64(cropBox.Dx())
 	cropH := float64(cropBox.Dy())
-	if cropW <= 0 || cropH <= 0 || outW <= 0 || outH <= 0 {
+	if cropW <= 0 || cropH <= 0 || outW <= 0 || outH <= 0 || len(handBBoxes) == 0 {
 		return alpha
 	}
-	hx0, hy0, hx1, hy1 := handBBox[0], handBBox[1], handBBox[2], handBBox[3]
-	hw := math.Max(12.0, hx1-hx0)
-	hh := math.Max(12.0, hy1-hy0)
-	hcx := (hx0 + hx1) * 0.5
-	hcy := (hy0 + hy1) * 0.5
-	rx := hw * 0.72
-	ry := hh * 0.72
+
+	type handOval struct {
+		cx, cy, rx, ry float64
+	}
+	ovals := make([]handOval, 0, len(handBBoxes))
+	for _, hb := range handBBoxes {
+		hw := math.Max(12.0, hb[2]-hb[0])
+		hh := math.Max(12.0, hb[3]-hb[1])
+		span := math.Max(hw, hh)
+		ovals = append(ovals, handOval{
+			cx: (hb[0] + hb[2]) * 0.5,
+			cy: (hb[1] + hb[3]) * 0.5,
+			rx: math.Max(hw, span*0.74) * 0.72,
+			ry: math.Max(hh, span*0.74) * 0.72,
+		})
+	}
+
+	hasBridge := false
+	var brAX, brAY, brBX, brBY, brRad float64
+	if len(ovals) >= 2 {
+		cDist := math.Hypot(ovals[1].cx-ovals[0].cx, ovals[1].cy-ovals[0].cy)
+		rSum := math.Max(ovals[0].rx, ovals[0].ry) + math.Max(ovals[1].rx, ovals[1].ry)
+		if cDist <= rSum*1.32 {
+			hasBridge = true
+			brAX, brAY = ovals[0].cx, ovals[0].cy
+			brBX, brBY = ovals[1].cx, ovals[1].cy
+			brRad = math.Min(math.Min(ovals[0].rx, ovals[0].ry), math.Min(ovals[1].rx, ovals[1].ry)) * 0.78
+			if brRad < 8.0 {
+				brRad = 8.0
+			}
+		}
+	}
 
 	hasFaceProtect := false
 	var pfx0, pfy0, pfx1, pfy1 float64
 	if faceBBox != nil {
 		hasFaceProtect = true
 		fx0, fy0, fx1, fy1 := faceBBox[0], faceBBox[1], faceBBox[2], faceBBox[3]
-		overlaps := !(hx1 < fx0 || hx0 > fx1 || hy1 < fy0 || hy0 > fy1)
+		overlaps := false
+		for _, hb := range handBBoxes {
+			if !(hb[2] < fx0 || hb[0] > fx1 || hb[3] < fy0 || hb[1] > fy1) {
+				overlaps = true
+				break
+			}
+		}
 		protY1 := fy1
 		if overlaps {
 			protY1 = fy0 + (fy1-fy0)*0.80
@@ -322,22 +447,36 @@ func buildColabOneGoHandMaskAlpha(
 	interiorBottom := cropBox.Max.Y < imgH
 	borderPx := math.Max(6.0, math.Min(16.0, float64(outW)*0.015))
 
+	smoothWeight := func(dist float64) float64 {
+		if dist <= 0.78 {
+			return 1.0
+		}
+		if dist < 1.15 {
+			t := (dist - 0.78) / (1.15 - 0.78)
+			return 0.5 * (1.0 + math.Cos(math.Pi*t))
+		}
+		return 0.0
+	}
+
 	for y := 0; y < outH; y++ {
 		imgY := float64(cropBox.Min.Y) + (float64(y)+0.5)*(cropH/float64(outH))
-		dy := (imgY - hcy) / ry
-		dy2 := dy * dy
 		for x := 0; x < outW; x++ {
 			imgX := float64(cropBox.Min.X) + (float64(x)+0.5)*(cropW/float64(outW))
-			dx := (imgX - hcx) / rx
-			dist := math.Sqrt(dx*dx + dy2)
-			var w float64
-			if dist <= 0.78 {
-				w = 1.0
-			} else if dist < 1.15 {
-				t := (dist - 0.78) / (1.15 - 0.78)
-				w = 0.5 * (1.0 + math.Cos(math.Pi*t))
-			} else {
-				w = 0.0
+			w := 0.0
+			for _, ov := range ovals {
+				dx := (imgX - ov.cx) / ov.rx
+				dy := (imgY - ov.cy) / ov.ry
+				ow := smoothWeight(math.Sqrt(dx*dx + dy*dy))
+				if ow > w {
+					w = ow
+				}
+			}
+			if hasBridge && w < 1.0 {
+				dSeg := distPointToSegment2D(imgX, imgY, brAX, brAY, brBX, brBY)
+				bw := smoothWeight(dSeg / brRad)
+				if bw > w {
+					w = bw
+				}
 			}
 			if w <= 0 {
 				continue
@@ -347,7 +486,6 @@ func buildColabOneGoHandMaskAlpha(
 			if hasFaceProtect && imgX >= pfx0 && imgX <= pfx1 && imgY >= pfy0 && imgY <= pfy1 {
 				w = 0.0
 			} else if hasFaceProtect {
-				// Soft 6px ramp right outside the face box.
 				dxF := 0.0
 				if imgX < pfx0 {
 					dxF = pfx0 - imgX
@@ -388,6 +526,17 @@ func buildColabOneGoHandMaskAlpha(
 		}
 	}
 	return alpha
+}
+
+// buildColabOneGoHandMaskAlpha computes per-pixel edit strength in [0, 1] inside cropBox for one hand.
+func buildColabOneGoHandMaskAlpha(
+	imgW, imgH int,
+	cropBox image.Rectangle,
+	handBBox [4]float64,
+	faceBBox *[4]float64,
+	outW, outH int,
+) []float64 {
+	return buildColabOneGoJointHandsMaskAlpha(imgW, imgH, cropBox, [][4]float64{handBBox}, faceBBox, outW, outH)
 }
 
 func encodeOpenAIAlphaMaskPNG(editAlpha []float64, w, h int) ([]byte, error) {
@@ -490,24 +639,24 @@ func matchColabOneGoBorderColor(
 	}
 }
 
-func stitchColabOneGoHandPatch(
+func stitchColabOneGoJointHandsPatch(
 	base *image.RGBA,
 	refined image.Image,
 	cropBox image.Rectangle,
-	handBBox [4]float64,
+	handBBoxes [][4]float64,
 	faceBBox *[4]float64,
 ) *image.RGBA {
 	out := cloneImageToRGBA(base)
 	cropW, cropH := cropBox.Dx(), cropBox.Dy()
-	if cropW <= 0 || cropH <= 0 {
+	if cropW <= 0 || cropH <= 0 || len(handBBoxes) == 0 {
 		return out
 	}
 	refRGBA := resizeRGBABilinear(cloneImageToRGBA(refined), cropW, cropH)
-	blendAlpha := buildColabOneGoHandMaskAlpha(
+	blendAlpha := buildColabOneGoJointHandsMaskAlpha(
 		out.Bounds().Dx(),
 		out.Bounds().Dy(),
 		cropBox,
-		handBBox,
+		handBBoxes,
 		faceBBox,
 		cropW,
 		cropH,
@@ -539,19 +688,41 @@ func stitchColabOneGoHandPatch(
 	return out
 }
 
-func buildColabOneGoAPIHandRefinePrompt(audience string, localized bool, includesFace bool, useNativeMask bool) string {
+func stitchColabOneGoHandPatch(
+	base *image.RGBA,
+	refined image.Image,
+	cropBox image.Rectangle,
+	handBBox [4]float64,
+	faceBBox *[4]float64,
+) *image.RGBA {
+	return stitchColabOneGoJointHandsPatch(base, refined, cropBox, [][4]float64{handBBox}, faceBBox)
+}
+
+func buildColabOneGoAPIHandRefinePrompt(audience string, localized bool, includesFace bool, useNativeMask bool, handCount int) string {
 	ageGuidance := fashionTryonHandAgeGuidance(audience, false)
+	jointTwo := handCount >= 2
 	var b strings.Builder
 	if localized && useNativeMask {
-		b.WriteString("Localized surgical hand inpainting strictly inside the transparent masked region. ")
+		if jointTwo {
+			b.WriteString("Localized surgical joint two-hand inpainting strictly inside the transparent masked region. ")
+		} else {
+			b.WriteString("Localized surgical hand inpainting strictly inside the transparent masked region. ")
+		}
 	} else if localized {
-		b.WriteString("Localized surgical hand retouching of ONLY the hand, wrist transition, and five fingers in this cropped studio fashion photograph. ")
+		if jointTwo {
+			b.WriteString("Localized surgical joint two-hand retouching of ONLY both hands, sleeve-cuff wrist transitions, and all fingers in this cropped studio fashion photograph. ")
+		} else {
+			b.WriteString("Localized surgical hand retouching of ONLY the hand, wrist transition, and five fingers in this cropped studio fashion photograph. ")
+		}
 	} else {
 		b.WriteString("Localized surgical hand-only retouching of this studio fashion lookbook photograph. ")
 	}
-	b.WriteString("Keep EVERY pixel outside the model's hand(s) — including the face, expression, hair, clothing fabric, tulle, embroidery, sequins, lighting, shadows, pose, and background — 100% pixel-identical to the input photo. ")
+	b.WriteString("Keep EVERY pixel outside the model's hand(s) (including the face, expression, hair, clothing fabric, tulle, embroidery, sequins, lighting, shadows, pose, and background) 100% pixel-identical to the input photo. ")
 	if includesFace {
 		b.WriteString("Use the visible face in the frame as the exact ground-truth biological age, petite scale anchor, and luminous skin-tone reference. ")
+	}
+	if jointTwo {
+		b.WriteString("BILATERAL SYMMETRY LOCK (CRITICAL): Redraw BOTH left and right hands together emerging naturally from both sleeve cuffs at STRICTLY IDENTICAL, symmetrically matched proportions, palm width, finger length, and luminous skin tone, NEVER making one hand larger or more adult than the other. ")
 	}
 	b.WriteString("Redraw the hand(s) emerging naturally from the sleeve cuff so they are anatomically natural, five-fingered with a natural visible thumb, properly proportioned, and cleanly restoring any uncovered dress fabric or studio backdrop where oversized adult fingers previously overlapped. ")
 	b.WriteString(ageGuidance)
@@ -577,8 +748,18 @@ func buildRefinedHandFilename(origName string, ext string) string {
 	if stem == "" {
 		stem = "hand_refined"
 	}
-	if !strings.HasSuffix(stem, "_手部精修") {
-		stem += "_手部精修"
+	const suffix = "_手部精修"
+	if strings.HasSuffix(stem, suffix) {
+		stem = stem + "_2"
+	} else if idx := strings.LastIndex(stem, suffix+"_"); idx >= 0 {
+		numPart := stem[idx+len(suffix)+1:]
+		if n, err := strconv.Atoi(numPart); err == nil && n >= 2 && n < 999 {
+			stem = stem[:idx+len(suffix)+1] + strconv.Itoa(n+1)
+		} else {
+			stem += suffix
+		}
+	} else {
+		stem += suffix
 	}
 	return stem + "." + cleanExt
 }
@@ -801,15 +982,27 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 			ordered = ordered[:colabOneGoHandRefineMaxHands]
 		}
 
-		for idx, hand := range ordered {
+		// Cluster 2 hands into ONE joint single-pass refinement whenever they fit in one square crop
+		// (halves API cost/latency, guarantees bilateral left-right symmetry, and eliminates
+		// overlapping stitch ghosting between adjacent or touching fingers).
+		groups := groupColabOneGoHandsForJointRefine(imgW, imgH, ordered, facePtr)
+		for gIdx, grp := range groups {
 			if err := ctx.Err(); err != nil {
 				return nil, 0, err
 			}
-			if progressCb != nil {
-				p := 0.22 + 0.68*(float64(idx)/float64(len(ordered)))
-				progressCb(p, fmt.Sprintf("正在通过 %s 局部精修第 %d/%d 处手部...", fashionTryonProviderLabel(pid), idx+1, len(ordered)))
+			handBoxes := make([][4]float64, 0, len(grp))
+			for _, h := range grp {
+				handBoxes = append(handBoxes, h.BBox)
 			}
-			cropBox, includesFace := computeColabOneGoHandCropBox(imgW, imgH, hand.BBox, facePtr)
+			if progressCb != nil {
+				p := 0.22 + 0.68*(float64(gIdx)/float64(len(groups)))
+				if len(grp) >= 2 {
+					progressCb(p, fmt.Sprintf("正在通过 %s 执行双手联合单次精修（保持左右对称）...", fashionTryonProviderLabel(pid)))
+				} else {
+					progressCb(p, fmt.Sprintf("正在通过 %s 局部精修第 %d/%d 处手部...", fashionTryonProviderLabel(pid), gIdx+1, len(groups)))
+				}
+			}
+			cropBox, includesFace := computeColabOneGoJointHandsCropBox(imgW, imgH, handBoxes, facePtr)
 			sub := image.NewRGBA(image.Rect(0, 0, cropBox.Dx(), cropBox.Dy()))
 			draw.Draw(sub, sub.Bounds(), workRGBA, cropBox.Min, draw.Src)
 			resizedCrop := resizeRGBABilinear(sub, colabOneGoHandRefineCropSide, colabOneGoHandRefineCropSide)
@@ -822,8 +1015,8 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 			var maskPNG []byte
 			useNativeMask := pid == aiprovider.ColabOneProviderOpenAI
 			if useNativeMask {
-				alpha := buildColabOneGoHandMaskAlpha(
-					imgW, imgH, cropBox, hand.BBox, facePtr,
+				alpha := buildColabOneGoJointHandsMaskAlpha(
+					imgW, imgH, cropBox, handBoxes, facePtr,
 					colabOneGoHandRefineCropSide, colabOneGoHandRefineCropSide,
 				)
 				var maskErr error
@@ -833,7 +1026,7 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 				}
 			}
 
-			prompt := buildColabOneGoAPIHandRefinePrompt(effectiveAudience, true, includesFace, useNativeMask)
+			prompt := buildColabOneGoAPIHandRefinePrompt(effectiveAudience, true, includesFace, useNativeMask, len(grp))
 			imgs, apiErr := client.GenerateOrEditImages(ctx, prof, aiprovider.ColabOneImageGenRequest{
 				Prompt:  prompt,
 				Width:   colabOneGoHandRefineCropSide,
@@ -842,14 +1035,14 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 				Count:   1,
 				References: []aiprovider.ColabOneReferenceImage{
 					{
-						Filename: fmt.Sprintf("hand_crop_%d.png", idx+1),
+						Filename: fmt.Sprintf("hand_crop_%d.png", gIdx+1),
 						MIME:     "image/png",
 						Data:     cropPNG.Bytes(),
 						Role:     "source",
 					},
 				},
 				Mask:         maskPNG,
-				MaskFilename: fmt.Sprintf("hand_mask_%d.png", idx+1),
+				MaskFilename: fmt.Sprintf("hand_mask_%d.png", gIdx+1),
 			})
 			if apiErr != nil {
 				if resolved.UsingHostKey {
@@ -864,8 +1057,8 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 			if pDecErr != nil {
 				return nil, 0, fmt.Errorf("解码手部精修结果失败：%w", pDecErr)
 			}
-			workRGBA = stitchColabOneGoHandPatch(workRGBA, patchImg, cropBox, hand.BBox, facePtr)
-			refinedHandsCount++
+			workRGBA = stitchColabOneGoJointHandsPatch(workRGBA, patchImg, cropBox, handBoxes, facePtr)
+			refinedHandsCount += len(grp)
 		}
 		var outBuf bytes.Buffer
 		if encErr := png.Encode(&outBuf, workRGBA); encErr != nil {
@@ -878,7 +1071,7 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 		if progressCb != nil {
 			progressCb(0.35, fmt.Sprintf("正在通过 %s 执行整图手部定向精修...", fashionTryonProviderLabel(pid)))
 		}
-		prompt := buildColabOneGoAPIHandRefinePrompt(effectiveAudience, false, true, false)
+		prompt := buildColabOneGoAPIHandRefinePrompt(effectiveAudience, false, true, false, 2)
 		imgs, apiErr := client.GenerateOrEditImages(ctx, prof, aiprovider.ColabOneImageGenRequest{
 			Prompt:  prompt,
 			Width:   imgW,

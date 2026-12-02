@@ -138,6 +138,18 @@ export function formatColabOneShortHandRefiner(
     return "";
   }
   switch (key) {
+    case "colab_flux2":
+    case "flux2":
+    case "flux2_dev":
+      return "FLUX.2修手";
+    case "colab_qwen_edit":
+    case "qwen_edit":
+    case "qwen_edit_2511":
+      return "Qwen修手";
+    case "colab_minimax":
+    case "minimax":
+    case "minimax_h3":
+      return "H3修手";
     case "colab_flux_fill":
     case "flux_fill":
       return "FLUX修手";

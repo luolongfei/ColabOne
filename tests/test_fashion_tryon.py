@@ -462,11 +462,11 @@ def test_fashion_tryon_runner_end_to_end_6_shots_with_rmbg3_hero_anchor_and_back
 
     records = runner.run(task, wf, req, resolved_inputs)
 
-    # 96 GB GPU auto-selected BF16 tier (3 MiniMax BF16 + 3 RMBG 3.0 BF16 = 6 weights).
-    assert len(downloaded_models) == 10
+    # 96 GB GPU auto-selected BF16 tier (3 MiniMax BF16 + 3 RMBG 3.0 BF16 + 3 FLUX.2-dev hand refiner = 9 weights).
+    assert len(downloaded_models) == 9
     assert any("minimax_h3_image_pruned_bf16.safetensors" in m["path"] for m in downloaded_models)
     assert any("rmbg3_bf16.safetensors" in m["path"] for m in downloaded_models)
-    assert any("flux1-fill-dev.safetensors" in m["path"] for m in downloaded_models)
+    assert any("flux2_dev_fp8mixed.safetensors" in m["path"] for m in downloaded_models)
 
     # Detail close-up automatically skipped RMBG 3.0! So only 2 RMBG passes (front + back)
     # + VRAM /free before & after Stage 1 + 6 MiniMax-H3-Image shots = 8 prompts total.
@@ -1070,7 +1070,7 @@ def test_fashion_tryon_pack_routing_vram_eviction_finally_matte_fallback_io_clea
     )
     runner_r = ColabOneFashionTryOnRunner(comfy_r)
     runner_r.ensure_ready(task, wf, overrides={"pipeline.garment_cleanup": "crop_only"})
-    assert events == ["preflight", "ensure_pack:7", "stop_server", "start_server", "mark:fashion-tryon-h3"]
+    assert events == ["preflight", "ensure_pack:6", "stop_server", "start_server", "mark:fashion-tryon-h3"]
 
     # Legacy stub lacking ensure_pack falls back to _ensure_models and calls /free on already-running server.
     events.clear()
@@ -1093,7 +1093,7 @@ def test_fashion_tryon_pack_routing_vram_eviction_finally_matte_fallback_io_clea
     ColabOneFashionTryOnRunner(comfy_legacy).ensure_ready(
         task, wf, overrides={"pipeline.garment_cleanup": "crop_only"}
     )
-    assert events == ["preflight", "ensure_models:7", "free", "mark:fashion-tryon-h3"]
+    assert events == ["preflight", "ensure_models:6", "free", "mark:fashion-tryon-h3"]
 
     # 2. _free_comfy_vram logs warnings on non-2xx HTTP status and on exceptions.
     warn_notes: list[tuple[str, str]] = []
@@ -3600,14 +3600,27 @@ def test_flux2_dev_and_qwen_image_edit_2511_engines_and_local_name_isolation(tmp
         "bf16",
         garment_cleanup="rmbg3",
         tryon_engine="flux2_dev",
-        hand_refiner_engine="colab_flux_fill",
+        hand_refiner_engine="colab_flux2",
     )
-    assert len(flux2_models) == 10
+    # Zero extra downloads when main engine and hand refiner share FLUX.2-dev weights!
+    assert len(flux2_models) == 6
     assert flux2_names["flux2_dit"] == "flux2_dev_fp8mixed.safetensors"
     assert flux2_names["flux2_clip"] == "mistral_3_small_flux2_bf16.safetensors"
     assert flux2_names["flux2_vae"] == "flux2-dev-vae.safetensors"
     assert flux2_names["rmbg3_vae"] == "flux2-vae.safetensors"
-    assert flux2_names["flux_fill_dit"] == "flux1-fill-dev.safetensors"
+
+    # Secondary FLUX.2-dev hand refiner alongside MiniMax-H3 + RMBG 3.0 uses FP8 clip + isolated VAE local_name
+    mm_f2_models, mm_f2_names = resolve_colabone_fashion_models(
+        "bf16",
+        garment_cleanup="rmbg3",
+        tryon_engine="minimax_h3",
+        hand_refiner_engine="colab_flux2",
+    )
+    assert len(mm_f2_models) == 9
+    assert mm_f2_names["flux2_dit"] == "flux2_dev_fp8mixed.safetensors"
+    assert mm_f2_names["flux2_clip"] == "mistral_3_small_flux2_fp8.safetensors"
+    assert mm_f2_names["flux2_vae"] == "flux2-dev-vae.safetensors"
+    assert mm_f2_names["rmbg3_vae"] == "flux2-vae.safetensors"
 
     # Verify ColabOneComfyPackManager._deduplicate_models accepts FLUX.2 VAE + RMBG 3.0 VAE together with zero collision!
     install_dir = tmp_path / "comfy"
@@ -3615,23 +3628,23 @@ def test_flux2_dev_and_qwen_image_edit_2511_engines_and_local_name_isolation(tmp
     install_dir.mkdir(parents=True, exist_ok=True)
     models_dir.mkdir(parents=True, exist_ok=True)
     packs = ColabOneComfyPackManager(SimpleNamespace(root=tmp_path), install_dir, models_dir)
-    deduped = packs._deduplicate_models(flux2_models)
+    deduped = packs._deduplicate_models(mm_f2_models)
     target_names = [target.name for _, target in deduped]
     assert "flux2-dev-vae.safetensors" in target_names
     assert "flux2-vae.safetensors" in target_names
-    assert len(deduped) == 10
+    assert len(deduped) == 9
 
     qwen_models, qwen_names = resolve_colabone_fashion_models(
         "int8",
         garment_cleanup="off",
         tryon_engine="qwen_edit_2511",
-        hand_refiner_engine="colab_flux_fill",
+        hand_refiner_engine="colab_qwen_edit",
     )
-    assert len(qwen_models) == 7
+    # Zero extra downloads when main engine and hand refiner share Qwen-Image-Edit-2511 weights!
+    assert len(qwen_models) == 3
     assert qwen_names["qwen_edit_dit"] == "qwen_image_edit_2511_int8_convrot.safetensors"
     assert qwen_names["qwen_edit_clip"] == "qwen_2.5_vl_7b_fp8_scaled.safetensors"
     assert qwen_names["qwen_edit_vae"] == "qwen_image_vae.safetensors"
-    assert qwen_names["flux_fill_dit"] == "flux1-fill-dev-fp8.safetensors"
 
     # Build native FLUX.2-dev multi-reference graph
     shot = {"id": "pose_1", "view": "front", "kind": "preset", "label": "正面", "prompt": "standing pose"}
@@ -3641,6 +3654,7 @@ def test_flux2_dev_and_qwen_image_edit_2511_engines_and_local_name_isolation(tmp
     )
     assert "<Picture" not in f2_prompt
     assert "Reference Image 1" in f2_prompt
+    assert "STRICTLY ONE person" in f2_prompt
     f2_graph = build_flux2_dev_tryon_workflow(
         reference_images=["m1.png", "g1.png"],
         prompt_text=f2_prompt,
@@ -3659,7 +3673,8 @@ def test_flux2_dev_and_qwen_image_edit_2511_engines_and_local_name_isolation(tmp
     ref_latent_nodes = [n for n in f2_graph.values() if n["class_type"] == "ReferenceLatent"]
     assert len(ref_latent_nodes) == 2
 
-    # Build native Qwen-Image-Edit-2511 graph with >3 input refs compressed cleanly into top 3 priority slots
+    # Build native Qwen-Image-Edit-2511 graph with strict solo-person guard:
+    # 1. Pose-guided shot keeps [pose3d, hero, garment] (at most ONE person!)
     sel_imgs, sel_roles = select_qwen_image_edit_references(
         ["pose3d.png", "m1.png", "m2.png", "g1.png", "hero.png"],
         [
@@ -3669,8 +3684,45 @@ def test_flux2_dev_and_qwen_image_edit_2511_engines_and_local_name_isolation(tmp
             (4, "garment_front", "front"),
             (5, "hero", "front"),
         ],
+        shot_view="front",
     )
     assert sel_imgs == ["pose3d.png", "hero.png", "g1.png"]
+    # 2. Shot 1 with 2 model photos + 1 garment MUST drop the 2nd model photo (never two girls!)
+    shot1_imgs, shot1_roles = select_qwen_image_edit_references(
+        ["m1.png", "m2.png", "g1.png"],
+        [(1, "model", "front"), (2, "model", "side"), (3, "garment_front", "front")],
+        shot_view="front",
+    )
+    assert shot1_imgs == ["m1.png", "g1.png"]
+    assert sum(1 for _, role, _ in shot1_roles if role in ("hero", "model")) == 1
+    # 3. Shots 2..6 with hero + model + garment + detail MUST drop raw model photo (never [hero, model]!)
+    shot2_imgs, shot2_roles = select_qwen_image_edit_references(
+        ["hero.png", "m1.png", "m2.png", "g1.png", "detail.png"],
+        [
+            (1, "hero", "front"),
+            (2, "model", "front"),
+            (3, "model", "side"),
+            (4, "garment_front", "front"),
+            (5, "garment_detail", "detail"),
+        ],
+        shot_view="side",
+    )
+    assert shot2_imgs == ["hero.png", "g1.png", "detail.png"]
+    assert sum(1 for _, role, _ in shot2_roles if role in ("hero", "model")) == 1
+    # 4. Back view with back model photo selects ONLY the back model + back garment
+    back_imgs, back_roles = select_qwen_image_edit_references(
+        ["hero.png", "m_front.png", "m_back.png", "g_back.png"],
+        [
+            (1, "hero", "front"),
+            (2, "model", "front"),
+            (3, "model", "back"),
+            (4, "garment_back", "back"),
+        ],
+        shot_view="back",
+    )
+    assert back_imgs == ["m_back.png", "g_back.png"]
+    assert sum(1 for _, role, _ in back_roles if role in ("hero", "model")) == 1
+
     q_prompt = build_qwen_image_edit_tryon_prompt_text(
         shot=shot, ref_roles=sel_roles, scene_preset="studio_light_gray", model_audience="kids_toddler"
     )
@@ -3678,8 +3730,10 @@ def test_flux2_dev_and_qwen_image_edit_2511_engines_and_local_name_isolation(tmp
     assert "<Subject" not in q_prompt
     assert " is ." not in q_prompt
     assert " of  wearing " not in q_prompt
-    assert "Image 1" in q_prompt
-    assert "Image 3" in q_prompt
+    # Matches ComfyUI v0.47.0 TextEncodeQwenImageEditPlus native "Picture 1..3" tokens + solo subject lock!
+    assert "Picture 1" in q_prompt
+    assert "Picture 3" in q_prompt
+    assert "SOLO SUBJECT LOCK" in q_prompt
     # Verify FLUX.2-dev prompt on a 3D pose-guided shot also emits clean natural English (no dangling <Subject> gaps)
     f2_pose_prompt = build_flux2_dev_tryon_prompt_text(
         shot={**shot, "kind": "pose3d", "pose_body_type": "female"},
@@ -3715,15 +3769,18 @@ def test_flux2_dev_and_qwen_image_edit_2511_engines_and_local_name_isolation(tmp
 def test_flux_fill_sota_hand_refiner_3d_prior_face_landmarker_back_view_stage3_and_scheme_b(
     tmp_path: Path,
 ):
-    """Verify Scheme A + A4 + Scheme B hand guard guarantees:
-    1. FaceLandmarker (source='face_landmarker') tight thresholds catch tiara-immune oversized hands,
-       adult-wide palms (wide_palm_vs_face), and crab-claw malformed fingers (malformed_fingers).
-    2. Face-contextual FLUX.1-Fill-dev crop includes the unmasked face; 3D child-hand prior produces
-       graded DifferentialDiffusion mask (0 on face/border, 255 in excess ring, ~226 on 3D child hand).
-    3. Back-view pediatric shots with visible hands are refined (mandatory A4 policy).
-    4. Stage 3 performs a SINGLE VRAM swap for the entire multi-shot batch when using FLUX.1-Fill-dev.
-    5. Scheme B ('api_openai') skips Colab GPU redrawing and persists hand_audit metadata with
-       refiner_pending=True on saved WorkflowOutputRecord for local Go relay.
+    """Verify 2026 SOTA VLM hand refiner guarantees (FLUX.2-dev 32B & Qwen-Image-Edit-2511):
+    1. FaceLandmarker catches tiara-immune oversized hands, adult-wide palms, crab-claw fingers,
+       AND back-view long adult fingers (hand_to_face=0.69 + finger_to_palm=1.12 no longer slips!).
+    2. Joint two-hand clustering merges nearby/touching hands + face into ONE square crop with a
+       generous smooth oval/bridge DifferentialDiffusion mask (0 on face/border, 255 over both hands).
+    3. Bilateral symmetry hard constraint + best-of-3 rejects one-child/one-adult outputs and weak
+       jitter, accepting only symmetrically converged petite child hands.
+    4. Shot-level bilateral symmetry guard rolls back separated-hand partial refinement if one hand
+       succeeded while the other failed, preventing asymmetric mutant outputs.
+    5. Native ComfyUI v0.47.0 FLUX.2-dev and Qwen-Image-Edit-2511 hand inpaint graphs, back-view
+       mandatory refinement, Stage-3 single VRAM swap (and zero swap when main engine matches!),
+       and Scheme B ('api_openai') audit-only metadata emission.
     """
     from PIL import Image
     from server.fashion_hand_guard import (
@@ -3731,15 +3788,22 @@ def test_flux_fill_sota_hand_refiner_3d_prior_face_landmarker_back_view_stage3_a
         ColabOneFashionHandGuard,
         ColabOneFashionHandInspector,
         build_colabone_hand_detection_from_landmarks,
-        compute_colabone_flux_fill_crop_box,
+        compute_colabone_hand_asymmetry,
+        compute_colabone_sota_hand_crop_box,
         evaluate_colabone_hand_proportions,
-        prepare_colabone_flux_fill_hand_inputs,
+        group_colabone_hands_for_joint_refine,
+        prepare_colabone_sota_hand_inpaint_inputs,
+        resolve_colabone_hand_refiner_engine,
     )
+
+    assert resolve_colabone_hand_refiner_engine(None) == "colab_flux2"
+    assert resolve_colabone_hand_refiner_engine("colab_flux_fill") == "colab_flux2"
+    assert resolve_colabone_hand_refiner_engine("colab_qwen_edit") == "colab_qwen_edit"
+    assert resolve_colabone_hand_refiner_engine("api_openai") == "api_openai"
 
     def _clean_hand(wx: float, wy: float, palm_len: float, palm_w: float, finger_len: float):
         pts = [(wx, wy)] * 21
         pts[0] = (wx, wy)
-        # MCP knuckle row above wrist
         pts[1] = (wx - palm_w * 0.45, wy - palm_len * 0.35)
         pts[2] = (wx - palm_w * 0.65, wy - palm_len * 0.65)
         pts[3] = (wx - palm_w * 0.78, wy - palm_len * 0.90)
@@ -3753,7 +3817,7 @@ def test_flux_fill_sota_hand_refiner_3d_prior_face_landmarker_back_view_stage3_a
             pts[base + 3] = (mx, my - finger_len * f_scale)
         return pts
 
-    # 1. FaceLandmarker catches wide adult palm & borderline Run B Shot 2 ratio (0.82 > 0.76 toddler ceiling)
+    # 1a. FaceLandmarker catches wide adult palm & oversized hand
     lm_face = ColabOneFaceDetection(bbox=(400.0, 120.0, 560.0, 340.0), source="face_landmarker")  # 160w x 220h
     waving_adult_hand = build_colabone_hand_detection_from_landmarks(
         _clean_hand(660.0, 420.0, palm_len=100.0, palm_w=110.0, finger_len=82.0),
@@ -3766,100 +3830,255 @@ def test_flux_fill_sota_hand_refiner_3d_prior_face_landmarker_back_view_stage3_a
     assert any(r.startswith("oversized_hand_vs_face") for r in audit_wide.flagged[0].reasons)
     assert any(r.startswith("wide_palm_vs_face") for r in audit_wide.flagged[0].reasons)
 
-    # Crab-claw fused non-adjacent fingertips caught by detect_colabone_hand_malformation
+    # 1b. Back-view long-finger bug fix: hand_to_face ~0.69 + finger_to_palm=1.12 MUST be flagged!
+    back_long_hand = build_colabone_hand_detection_from_landmarks(
+        _clean_hand(500.0, 760.0, palm_len=74.0, palm_w=64.0, finger_len=83.0),  # f2p = 1.12, h2f ~ 0.69
+        handedness="right",
+    )
+    audit_back_long = evaluate_colabone_hand_proportions(
+        lm_face, [back_long_hand], image_size=(1024, 1360), model_audience="kids_young", guard_mode="auto"
+    )
+    assert len(audit_back_long.flagged) == 1
+    assert any(r.startswith("elongated_fingers") for r in audit_back_long.flagged[0].reasons)
+    assert audit_back_long.flagged[0].severity >= 0.20
+
+    # 1c. Crab-claw fused non-adjacent fingertips caught by detect_colabone_hand_malformation
     crab_pts = _clean_hand(500.0, 700.0, palm_len=64.0, palm_w=54.0, finger_len=52.0)
-    crab_pts[16] = (crab_pts[8][0] + 1.0, crab_pts[8][1] + 1.0)  # ring tip collapsed onto index tip
+    crab_pts[16] = (crab_pts[8][0] + 1.0, crab_pts[8][1] + 1.0)
     crab_hand = build_colabone_hand_detection_from_landmarks(crab_pts, handedness="right")
     audit_crab = evaluate_colabone_hand_proportions(
         lm_face, [crab_hand], image_size=(1024, 1360), model_audience="kids_young", guard_mode="auto"
     )
     assert any(r.startswith("malformed_fingers") for r in audit_crab.flagged[0].reasons)
 
-    # 2. Face-contextual FLUX.1-Fill-dev crop & 3D child-hand prior mask checks
+    # 2. Joint two-hand clustering + face-contextual crop + smooth oval/bridge DifferentialDiffusion mask
     canvas = Image.new("RGB", (1024, 1360), (210, 220, 235))
-    # Fill cheek zone with luminous fair child skin
-    for py in range(210, 290):
-        for px in range(425, 535):
-            canvas.putpixel((px, py), (242, 214, 198))
-    crop_box = compute_colabone_flux_fill_crop_box(
-        canvas.size, waving_adult_hand.bbox, face_bbox=lm_face.bbox
+    giant_left = build_colabone_hand_detection_from_landmarks(
+        _clean_hand(370.0, 820.0, palm_len=110.0, palm_w=96.0, finger_len=112.0), handedness="left"
     )
-    # Face sits cleanly inside crop_box!
+    giant_right = build_colabone_hand_detection_from_landmarks(
+        _clean_hand(590.0, 820.0, palm_len=108.0, palm_w=94.0, finger_len=110.0), handedness="right"
+    )
+    joint_audit = evaluate_colabone_hand_proportions(
+        lm_face, [giant_left, giant_right], image_size=canvas.size, model_audience="kids_young", guard_mode="auto"
+    )
+    assert len(joint_audit.flagged) == 2
+    groups = group_colabone_hands_for_joint_refine(
+        canvas.size, list(joint_audit.flagged), face_bbox=lm_face.bbox
+    )
+    assert len(groups) == 1 and len(groups[0]) == 2  # Merged into ONE joint single pass!
+    crop_box, includes_face = compute_colabone_sota_hand_crop_box(
+        canvas.size, [giant_left.bbox, giant_right.bbox], face_bbox=lm_face.bbox
+    )
+    assert includes_face is True
     assert crop_box[0] <= lm_face.bbox[0] and crop_box[2] >= lm_face.bbox[2]
-    assert crop_box[1] <= lm_face.bbox[1] and crop_box[3] >= lm_face.bbox[3]
 
-    prior_crop, diff_mask = prepare_colabone_flux_fill_hand_inputs(
+    inpaint_crop, diff_mask = prepare_colabone_sota_hand_inpaint_inputs(
         canvas,
         crop_box,
-        waving_adult_hand,
+        [giant_left, giant_right],
         face=lm_face,
-        model_audience="kids_toddler",
-        is_proportion_issue=True,
-        use_3d_prior=True,
+        proportion_flags=[True, True],
+        mask_expand=1.0,
     )
-    assert prior_crop.size == diff_mask.size
-    # Protected face interior must be strictly 0 in the DifferentialDiffusion mask!
+    assert inpaint_crop.size == diff_mask.size
     face_cx = int(round(480.0 - crop_box[0]))
     face_cy = int(round(230.0 - crop_box[1]))
-    assert diff_mask.getpixel((face_cx, face_cy)) == 0
-    # Outer excess adult fingertip zone must have high inpaint mask (>200), and inner 3D prior must be graded (<255)
-    mask_vals = set(diff_mask.tobytes())
-    assert max(mask_vals) >= 245
-    assert any(180 <= v <= 238 for v in mask_vals)
+    assert diff_mask.getpixel((face_cx, face_cy)) == 0  # Face strictly protected!
+    # Both hand centers + bridge midpoint sit solidly in the mask (>=240)
+    l_cx = int(round((giant_left.bbox[0] + giant_left.bbox[2]) * 0.5 - crop_box[0]))
+    l_cy = int(round((giant_left.bbox[1] + giant_left.bbox[3]) * 0.5 - crop_box[1]))
+    r_cx = int(round((giant_right.bbox[0] + giant_right.bbox[2]) * 0.5 - crop_box[0]))
+    r_cy = int(round((giant_right.bbox[1] + giant_right.bbox[3]) * 0.5 - crop_box[1]))
+    assert diff_mask.getpixel((l_cx, l_cy)) >= 240
+    assert diff_mask.getpixel((r_cx, r_cy)) >= 240
+    assert diff_mask.getpixel(((l_cx + r_cx) // 2, (l_cy + r_cy) // 2)) >= 200
 
-    # 3. Back-view pediatric shot with visible hand is NOT skipped (mandatory A4 policy)
+    # 3. Bilateral symmetry + best-of-3 on FLUX.2-dev:
+    #    Attempt 1 = asymmetric (left child, right STILL giant adult -> REJECTED!)
+    #    Attempt 2 = weak jitter (both still giant -> REJECTED!)
+    #    Attempt 3 = BOTH hands symmetrically petite child size -> ACCEPTED!
+    petite_left = build_colabone_hand_detection_from_landmarks(
+        _clean_hand(370.0, 820.0, palm_len=66.0, palm_w=54.0, finger_len=52.0), handedness="left"
+    )
+    petite_right = build_colabone_hand_detection_from_landmarks(
+        _clean_hand(590.0, 820.0, palm_len=65.0, palm_w=53.0, finger_len=51.0), handedness="right"
+    )
+    jitter_left = build_colabone_hand_detection_from_landmarks(
+        _clean_hand(370.0, 820.0, palm_len=104.0, palm_w=92.0, finger_len=106.0), handedness="left"
+    )
+    jitter_right = build_colabone_hand_detection_from_landmarks(
+        _clean_hand(590.0, 820.0, palm_len=103.0, palm_w=91.0, finger_len=105.0), handedness="right"
+    )
+    assert compute_colabone_hand_asymmetry([petite_left, giant_right]) > 0.50
+    assert compute_colabone_hand_asymmetry([petite_left, petite_right]) < 0.05
+
+    joint_shot_path = tmp_path / "shot5_joint.png"
+    canvas.save(joint_shot_path, format="PNG")
+    executed_f2: list[dict] = []
+    comfy_f2 = MagicMock()
+    comfy_f2.io_in_dir = tmp_path / "f2_in"
+    comfy_f2.io_out_dir = tmp_path / "f2_out"
+    comfy_f2.io_in_dir.mkdir()
+    comfy_f2.io_out_dir.mkdir()
+    comfy_f2._upload_input_file.side_effect = lambda fn, fp: fn
+
+    def _exec_f2(_task, _wf, graph, **kw):
+        executed_f2.append(graph)
+        out = Path(kw["output_dir"]) / f"f2_{len(executed_f2)}.png"
+        out.write_bytes(_make_png(1024, 1024, (215, 222, 232)))
+        return [{"path": str(out), "filename": out.name}]
+
+    comfy_f2._execute_single_prompt.side_effect = _exec_f2
+
+    def _det_best_of_3(p: Path):
+        if "_a3_" in p.name:
+            return lm_face, [petite_left, petite_right], "mediapipe_tasks"
+        if "_a2_" in p.name:
+            return lm_face, [jitter_left, jitter_right], "mediapipe_tasks"
+        if "stitched" in p.name:
+            # Attempt 1 produces one child hand + one giant adult hand -> MUST BE REJECTED!
+            return lm_face, [petite_left, giant_right], "mediapipe_tasks"
+        return lm_face, [giant_left, giant_right], "mediapipe_tasks"
+
+    guard_f2 = ColabOneFashionHandGuard(
+        comfy_f2,
+        inspector=ColabOneFashionHandInspector(allow_download=False, detector_fn=_det_best_of_3),
+    )
+    task = SimpleNamespace(check=lambda: None, note=lambda *_a: None)
+    f2_out = guard_f2.maybe_refine_shot(
+        task=task,
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "pose_5", "view": "front", "label": "双手轻叠"},
+        image_path=joint_shot_path,
+        work_dir=tmp_path,
+        filenames={
+            "flux2_dit": "flux2_dev_fp8mixed.safetensors",
+            "flux2_clip": "mistral_3_small_flux2_fp8.safetensors",
+            "flux2_vae": "flux2-dev-vae.safetensors",
+        },
+        model_audience="kids_young",
+        guard_mode="auto",
+        refiner_engine="colab_flux2",
+        polish_pediatric_hands=True,
+    )
+    assert len(executed_f2) == 3  # Rejected asymmetric a1 & jitter a2, accepted symmetric a3!
+    assert "_a3_" in f2_out.image_path.name
+    assert f2_out.refined_count == 2
+    assert f2_out.rolled_back_count == 0
+    assert f2_out.final_flagged == 0
+    assert f2_out.refiner_engine == "colab_flux2"
+    assert executed_f2[0]["2"]["class_type"] == "DifferentialDiffusion"
+    assert executed_f2[0]["9"]["class_type"] == "ReferenceLatent"
+    assert executed_f2[0]["12"]["class_type"] == "SetLatentNoiseMask"
+    assert executed_f2[0]["13"]["class_type"] == "Flux2Scheduler"
+    assert executed_f2[0]["17"]["class_type"] == "SamplerCustomAdvanced"
+    assert "BILATERAL SYMMETRY LOCK" in executed_f2[0]["5"]["inputs"]["text"]
+
+    # 3b. Back-view pediatric shot with Qwen-Image-Edit-2511 native VLM inpaint graph
     shot_path = tmp_path / "back_child.png"
     canvas.save(shot_path, format="PNG")
     petite_hand = build_colabone_hand_detection_from_landmarks(
         _clean_hand(660.0, 420.0, palm_len=66.0, palm_w=54.0, finger_len=52.0),
         handedness="left",
     )
-    executed_graphs: list[dict] = []
-    comfy_ff = MagicMock()
-    comfy_ff.io_in_dir = tmp_path / "ff_in"
-    comfy_ff.io_out_dir = tmp_path / "ff_out"
-    comfy_ff.io_in_dir.mkdir()
-    comfy_ff.io_out_dir.mkdir()
-    comfy_ff._upload_input_file.side_effect = lambda fn, fp: fn
+    executed_qe: list[dict] = []
+    comfy_qe = MagicMock()
+    comfy_qe.io_in_dir = tmp_path / "qe_in"
+    comfy_qe.io_out_dir = tmp_path / "qe_out"
+    comfy_qe.io_in_dir.mkdir()
+    comfy_qe.io_out_dir.mkdir()
+    comfy_qe._upload_input_file.side_effect = lambda fn, fp: fn
 
-    def _exec_ff(_task, _wf, graph, **kw):
-        executed_graphs.append(graph)
-        out = Path(kw["output_dir"]) / f"ff_{len(executed_graphs)}.png"
+    def _exec_qe(_task, _wf, graph, **kw):
+        executed_qe.append(graph)
+        out = Path(kw["output_dir"]) / f"qe_{len(executed_qe)}.png"
         out.write_bytes(_make_png(1024, 1024, (215, 222, 232)))
         return [{"path": str(out), "filename": out.name}]
 
-    comfy_ff._execute_single_prompt.side_effect = _exec_ff
-    guard_ff = ColabOneFashionHandGuard(
-        comfy_ff,
+    comfy_qe._execute_single_prompt.side_effect = _exec_qe
+    guard_qe = ColabOneFashionHandGuard(
+        comfy_qe,
         inspector=ColabOneFashionHandInspector(
             allow_download=False,
             detector_fn=lambda p: (None, [petite_hand], "mock"),
         ),
     )
-    task = SimpleNamespace(check=lambda: None, note=lambda *_a: None)
-    back_out = guard_ff.maybe_refine_shot(
+    back_out = guard_qe.maybe_refine_shot(
         task=task,
         wf={"id": "fashion-tryon-h3", "name": "test"},
         shot={"id": "pose_6", "view": "back", "label": "完整背面"},
         image_path=shot_path,
         work_dir=tmp_path,
         filenames={
-            "flux_fill_dit": "flux1-fill-dev.safetensors",
-            "flux1_clip_l": "clip_l.safetensors",
-            "flux1_t5xxl": "t5xxl_fp16.safetensors",
-            "flux1_vae": "ae.safetensors",
+            "qwen_edit_dit": "qwen_image_edit_2511_int8_convrot.safetensors",
+            "qwen_edit_clip": "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+            "qwen_edit_vae": "qwen_image_vae.safetensors",
         },
         model_audience="kids_toddler",
         guard_mode="auto",
-        refiner_engine="colab_flux_fill",
+        refiner_engine="colab_qwen_edit",
         polish_pediatric_hands=True,
     )
     assert back_out.refined_count == 1
-    assert back_out.refiner_engine == "colab_flux_fill"
-    assert executed_graphs[0]["11"]["class_type"] == "InpaintModelConditioning"
-    assert executed_graphs[0]["2"]["class_type"] == "DifferentialDiffusion"
+    assert back_out.refiner_engine == "colab_qwen_edit"
+    assert executed_qe[0]["4"]["class_type"] == "DifferentialDiffusion"
+    assert executed_qe[0]["10"]["class_type"] == "TextEncodeQwenImageEditPlus"
+    assert executed_qe[0]["15"]["class_type"] == "SetLatentNoiseMask"
+    assert "Picture 1" in executed_qe[0]["10"]["inputs"]["prompt"]
 
-    # 4 & 5. Full runner test: Stage-3 single VRAM swap for 2-shot batch AND Scheme B audit-only metadata emission
+    # 3c. Shot-level bilateral symmetry rollback guard when 2 far-apart hands run in 2 separate groups
+    #     and Group 1 shrinks while Group 2 fails (prevents one-child/one-adult partial rollback!)
+    wide_canvas = Image.new("RGB", (2000, 1200), (210, 220, 235))
+    wide_shot = tmp_path / "wide_split.png"
+    wide_canvas.save(wide_shot, format="PNG")
+    far_left_giant = build_colabone_hand_detection_from_landmarks(
+        _clean_hand(140.0, 900.0, palm_len=80.0, palm_w=68.0, finger_len=84.0), handedness="left"
+    )
+    far_right_giant = build_colabone_hand_detection_from_landmarks(
+        _clean_hand(1860.0, 900.0, palm_len=80.0, palm_w=68.0, finger_len=84.0), handedness="right"
+    )
+    far_left_petite = build_colabone_hand_detection_from_landmarks(
+        _clean_hand(140.0, 900.0, palm_len=46.0, palm_w=38.0, finger_len=38.0), handedness="left"
+    )
+    wide_face = ColabOneFaceDetection(bbox=(930.0, 120.0, 1070.0, 280.0), source="face_landmarker")
+    split_notes: list[str] = []
+    split_task = SimpleNamespace(check=lambda: None, note=lambda m, *_a: split_notes.append(m))
+
+    def _det_partial_fail(p: Path):
+        if "_1.png" in p.name:
+            return wide_face, [far_left_petite, far_right_giant], "mediapipe_tasks"
+        if "_2.png" in p.name:
+            # Group 2 never improves (stays giant right hand)
+            return wide_face, [far_left_petite, far_right_giant], "mediapipe_tasks"
+        return wide_face, [far_left_giant, far_right_giant], "mediapipe_tasks"
+
+    guard_split = ColabOneFashionHandGuard(
+        comfy_f2,
+        inspector=ColabOneFashionHandInspector(allow_download=False, detector_fn=_det_partial_fail),
+    )
+    split_out = guard_split.maybe_refine_shot(
+        task=split_task,
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "pose_wide", "view": "front", "label": "展开双臂"},
+        image_path=wide_shot,
+        work_dir=tmp_path,
+        filenames={
+            "flux2_dit": "flux2_dev_fp8mixed.safetensors",
+            "flux2_clip": "mistral_3_small_flux2_fp8.safetensors",
+            "flux2_vae": "flux2-dev-vae.safetensors",
+        },
+        model_audience="kids_young",
+        guard_mode="auto",
+        refiner_engine="colab_flux2",
+        polish_pediatric_hands=True,
+    )
+    assert split_out.refined_count == 0
+    assert split_out.image_path == wide_shot
+    assert any("大小手" in n or "整张回滚" in n for n in split_notes)
+
+    # 4 & 5. Full runner test: Stage-3 single VRAM swap for MiniMax -> FLUX.2-dev hand refiner,
+    #        ZERO swap when main engine is already FLUX.2-dev, AND Scheme B audit-only metadata emission!
     raw_cat = json.loads((ROOT / "catalog" / "comfyui.json").read_text(encoding="utf-8"))
     catalog = ComfyCatalog.model_validate(raw_cat)
     wf_tpl = next(t.model_dump() for t in catalog.templates if t.id == "fashion-tryon-h3")
@@ -3890,7 +4109,7 @@ def test_flux_fill_sota_hand_refiner_3d_prior_face_landmarker_back_view_stage3_a
 
     def _exec_r(_task, _wf, graph, **kw):
         classes = {n["class_type"] for n in graph.values()}
-        prompt_classes.append("flux_fill" if "InpaintModelConditioning" in classes else "main")
+        prompt_classes.append("flux2_hand" if "SetLatentNoiseMask" in classes else "main")
         out = Path(kw["output_dir"]) / f"r_{len(prompt_classes)}.png"
         canvas.save(out, format="PNG")
         return [{"path": str(out), "filename": out.name, "prompt_id": f"pr{len(prompt_classes)}"}]
@@ -3918,9 +4137,10 @@ def test_flux_fill_sota_hand_refiner_3d_prior_face_landmarker_back_view_stage3_a
         workflow_id="fashion-tryon-h3",
         overrides={
             "pipeline.garment_cleanup": "off",
+            "pipeline.tryon_engine": "minimax_h3",
             "pipeline.model_audience": "kids_young",
             "pipeline.hand_proportion_guard": "auto",
-            "pipeline.hand_refiner_engine": "colab_flux_fill",
+            "pipeline.hand_refiner_engine": "colab_flux2",
             COLABONE_FASHION_POSE_SHOTS_KEY: json.dumps(
                 [{"kind": "preset", "preset_id": "pose_1"}, {"kind": "preset", "preset_id": "pose_6"}]
             ),
@@ -3928,11 +4148,32 @@ def test_flux_fill_sota_hand_refiner_3d_prior_face_landmarker_back_view_stage3_a
     )
     recs_s3 = runner_s3.run(t_s3, wf_tpl, req_s3, [("1.image", "m.png", m_img), ("2.image", "g.png", g_img)])
     assert len(recs_s3) == 2
-    # Both main shots run FIRST, then ONE VRAM swap, then BOTH FLUX.1-Fill-dev hand refinements!
-    assert prompt_classes == ["main", "main", "flux_fill", "flux_fill"]
-    assert any("单次" in m or "切换加载 FLUX.1-Fill-dev" in m for m in freed_notes)
+    # Both MiniMax main shots run FIRST, then ONE VRAM swap, then BOTH FLUX.2-dev hand refinements!
+    assert prompt_classes == ["main", "main", "flux2_hand", "flux2_hand"]
+    assert any("切换加载 FLUX.2-dev" in m for m in freed_notes)
 
-    # Scheme B ('api_openai'): ZERO FLUX Fill prompts on Colab, hand_audit metadata persisted with refiner_pending=True!
+    # Same-engine reuse: FLUX.2-dev main + colab_flux2 hand refiner runs inline with ZERO VRAM swaps!
+    prompt_classes.clear()
+    freed_notes.clear()
+    req_reuse = WorkflowRunRequest(
+        workflow_id="fashion-tryon-h3",
+        overrides={
+            "pipeline.garment_cleanup": "off",
+            "pipeline.tryon_engine": "flux2_dev",
+            "pipeline.model_audience": "kids_young",
+            "pipeline.hand_proportion_guard": "auto",
+            "pipeline.hand_refiner_engine": "colab_flux2",
+            COLABONE_FASHION_POSE_SHOTS_KEY: json.dumps(
+                [{"kind": "preset", "preset_id": "pose_1"}, {"kind": "preset", "preset_id": "pose_6"}]
+            ),
+        },
+    )
+    recs_reuse = runner_s3.run(t_s3, wf_tpl, req_reuse, [("1.image", "m.png", m_img), ("2.image", "g.png", g_img)])
+    assert len(recs_reuse) == 2
+    assert prompt_classes == ["main", "flux2_hand", "main", "flux2_hand"]
+    assert not any("切换加载" in m for m in freed_notes)
+
+    # Scheme B ('api_openai'): ZERO hand prompts on Colab, hand_audit metadata persisted with refiner_pending=True!
     prompt_classes.clear()
     req_b = WorkflowRunRequest(
         workflow_id="fashion-tryon-h3",

@@ -473,6 +473,12 @@ func TestFashionOutputRefineHandsOpenAIMaskAndRelayAccountIsolation(t *testing.T
 	if got := buildRefinedHandFilename("01_look.png", "jpg"); got != "01_look_手部精修.jpg" {
 		t.Fatalf("buildRefinedHandFilename jpg = %q", got)
 	}
+	if got := buildRefinedHandFilename("01_look_手部精修.png", "png"); got != "01_look_手部精修_2.png" {
+		t.Fatalf("buildRefinedHandFilename repeat #2 = %q", got)
+	}
+	if got := buildRefinedHandFilename("01_look_手部精修_2.png", "png"); got != "01_look_手部精修_3.png" {
+		t.Fatalf("buildRefinedHandFilename repeat #3 = %q", got)
+	}
 
 	// Account switch clears queue & dedup state cleanly.
 	ctrl.resetAPIHandRefineRelayForAccountSwitch()
@@ -482,4 +488,168 @@ func TestFashionOutputRefineHandsOpenAIMaskAndRelayAccountIsolation(t *testing.T
 		t.Fatalf("expected resetAPIHandRefineRelayForAccountSwitch to clear queue & dedup map")
 	}
 	ctrl.handRefineRelayMu.Unlock()
+}
+
+func TestColabOneGoJointTwoHandSinglePassOpenAIRefine(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var openAICalls int
+	var lastPrompt string
+	var lastMaskPNG []byte
+
+	refinedPNGBytes := makeLargeTestPNG(
+		t, 256, 256,
+		color.RGBA{R: 30, G: 225, B: 60, A: 255},
+		image.Rect(0, 0, 1, 1),
+		color.RGBA{R: 30, G: 225, B: 60, A: 255},
+	)
+	refinedB64 := base64.StdEncoding.EncodeToString(refinedPNGBytes)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/images/edits" && r.Method == http.MethodPost {
+			_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil {
+				http.Error(w, "bad multipart", http.StatusBadRequest)
+				return
+			}
+			mr := multipart.NewReader(r.Body, params["boundary"])
+			var gotPrompt string
+			var gotMask []byte
+			for {
+				p, perr := mr.NextPart()
+				if perr == io.EOF {
+					break
+				}
+				if perr != nil {
+					http.Error(w, perr.Error(), http.StatusBadRequest)
+					return
+				}
+				data, _ := io.ReadAll(p)
+				switch p.FormName() {
+				case "prompt":
+					gotPrompt = string(data)
+				case "mask":
+					gotMask = data
+				}
+			}
+			mu.Lock()
+			openAICalls++
+			lastPrompt = gotPrompt
+			lastMaskPNG = gotMask
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"data":[{"b64_json":"` + refinedB64 + `"}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	ctrl, _, _ := newLiveStudioTestController(t, nil)
+	if _, err := ctrl.Command(ctx, "ai.providers.save", map[string]any{
+		"provider_id": "openai",
+		"base_url":    srv.URL + "/v1",
+		"api_key":     "sk-joint-hand-secret",
+		"image_model": "gpt-image-2",
+	}); err != nil {
+		t.Fatalf("save openai provider: %v", err)
+	}
+
+	origPNG := makeLargeTestPNG(
+		t, 1024, 1360,
+		color.RGBA{R: 150, G: 180, B: 220, A: 255},
+		image.Rect(420, 120, 600, 320),
+		color.RGBA{R: 244, G: 215, B: 200, A: 255},
+	)
+	savedOrig, err := ctrl.saveLocalAPIOutput(ColabOneLocalAPIOutputRecord{
+		WorkflowID:   "fashion-tryon-h3",
+		WorkflowName: "AI 模特换装棚拍",
+		Filename:     "05_双手轻叠.png",
+		Extension:    "png",
+		TaskID:       "joint-album-001",
+	}, origPNG)
+	if err != nil {
+		t.Fatalf("saveLocalAPIOutput: %v", err)
+	}
+
+	// Two adjacent touching hands + face (Shot 5 geometry) must execute in ONE single OpenAI call!
+	ctrl.mu.Lock()
+	ctrl.data["comfy_outputs"] = []any{
+		map[string]any{
+			"id":            savedOrig.ID,
+			"workflow_id":   savedOrig.WorkflowID,
+			"workflow_name": savedOrig.WorkflowName,
+			"kind":          "image",
+			"filename":      savedOrig.Filename,
+			"extension":     "png",
+			"mime":          "image/png",
+			"size":          savedOrig.Size,
+			"task_id":       "joint-album-001",
+			"storage":       "local_api",
+			"hand_audit": map[string]any{
+				"width":     1024,
+				"height":    1360,
+				"audience":  "kids_young",
+				"face_bbox": []any{420.0, 120.0, 600.0, 320.0},
+				"hands": []any{
+					map[string]any{"bbox": []any{320.0, 740.0, 510.0, 930.0}, "flagged": true},
+					map[string]any{"bbox": []any{515.0, 740.0, 705.0, 930.0}, "flagged": true},
+				},
+			},
+		},
+	}
+	ctrl.mu.Unlock()
+
+	rawRes, err := ctrl.Command(ctx, "fashion.output.refine_hands", map[string]any{
+		"output_id":   savedOrig.ID,
+		"provider_id": "openai",
+		"audience":    "kids_young",
+	})
+	if err != nil {
+		t.Fatalf("joint two-hand refine failed: %v", err)
+	}
+	resMap := asMap(rawRes)
+	if gotHands, _ := asInt(resMap["refined_hands"]); gotHands != 2 {
+		t.Fatalf("expected refined_hands=2, got %v", resMap["refined_hands"])
+	}
+
+	mu.Lock()
+	calls := openAICalls
+	prompt := lastPrompt
+	maskBytes := lastMaskPNG
+	mu.Unlock()
+
+	if calls != 1 {
+		t.Fatalf("expected 1 joint OpenAI call for two adjacent hands (not 2 sequential calls), got %d", calls)
+	}
+	if !strings.Contains(prompt, "BILATERAL SYMMETRY LOCK") {
+		t.Fatalf("expected bilateral symmetry lock in joint prompt, got %q", prompt)
+	}
+	maskImg, err := png.Decode(bytes.NewReader(maskBytes))
+	if err != nil {
+		t.Fatalf("decode joint mask png: %v", err)
+	}
+	// Verify bridge midpoint between both touching hands is transparent (A=0 = editable)
+	// while face center remains opaque (A=255 = preserved)!
+	faceBox := [4]float64{420, 120, 600, 320}
+	cropBox, incFace := computeColabOneGoJointHandsCropBox(
+		1024, 1360,
+		[][4]float64{{320, 740, 510, 930}, {515, 740, 705, 930}},
+		&faceBox,
+	)
+	if !incFace {
+		t.Fatalf("expected joint crop to include face")
+	}
+	midX := int((512.0 - float64(cropBox.Min.X)) * 1024.0 / float64(cropBox.Dx()))
+	midY := int((835.0 - float64(cropBox.Min.Y)) * 1024.0 / float64(cropBox.Dy()))
+	_, _, _, midA := maskImg.At(midX, midY).RGBA()
+	if midA != 0 {
+		t.Fatalf("expected bridge midpoint between touching hands to be transparent A=0, got A=%d", midA>>8)
+	}
+	fx := int((510.0 - float64(cropBox.Min.X)) * 1024.0 / float64(cropBox.Dx()))
+	fy := int((220.0 - float64(cropBox.Min.Y)) * 1024.0 / float64(cropBox.Dy()))
+	_, _, _, faceA := maskImg.At(fx, fy).RGBA()
+	if faceA>>8 != 255 {
+		t.Fatalf("expected face center to stay strictly opaque A=255, got A=%d", faceA>>8)
+	}
 }

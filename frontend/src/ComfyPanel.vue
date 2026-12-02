@@ -3285,7 +3285,8 @@ type ColabOneFashionRunEngine =
   | "api_openai";
 
 type ColabOneFashionHandRefinerEngine =
-  | "colab_flux_fill"
+  | "colab_flux2"
+  | "colab_qwen_edit"
   | "colab_minimax"
   | "api_openai"
   | "api_volcengine";
@@ -3377,18 +3378,19 @@ function selectFashionRunEngine(engine: ColabOneFashionRunEngine) {
 }
 
 const fashionHandRefinerEngine = computed<ColabOneFashionHandRefinerEngine>(() => {
-  const raw = String(fieldValues.value["pipeline.hand_refiner_engine"] || "colab_flux_fill")
+  const raw = String(fieldValues.value["pipeline.hand_refiner_engine"] || "colab_flux2")
     .trim()
     .toLowerCase();
   if (
-    raw === "colab_flux_fill" ||
+    raw === "colab_flux2" ||
+    raw === "colab_qwen_edit" ||
     raw === "colab_minimax" ||
     raw === "api_openai" ||
     raw === "api_volcengine"
   ) {
     return raw;
   }
-  return "colab_flux_fill";
+  return "colab_flux2";
 });
 
 const showFashionHandRefinerStrip = computed(
@@ -10615,7 +10617,7 @@ function buildCurrentFormRunConfig(): ColabOneOutputRunConfig | null {
     const refiner =
       guard === "off"
         ? "off"
-        : String(vals["pipeline.hand_refiner_engine"] || "colab_flux_fill").trim();
+        : String(vals["pipeline.hand_refiner_engine"] || "colab_flux2").trim();
     cfg.hand_refiner = refiner;
     const refinerLabel = formatColabOneShortHandRefiner(refiner, "", guard);
     if (refinerLabel) {
@@ -16371,18 +16373,36 @@ defineExpose({
                 type="button"
                 role="radio"
                 class="co-fashion-engine-pill is-compact"
-                :class="{ 'is-selected': fashionHandRefinerEngine === 'colab_flux_fill' }"
-                :aria-checked="fashionHandRefinerEngine === 'colab_flux_fill'"
-                data-testid="fashion-hand-refiner-flux-fill"
+                :class="{ 'is-selected': fashionHandRefinerEngine === 'colab_flux2' }"
+                :aria-checked="fashionHandRefinerEngine === 'colab_flux2'"
+                data-testid="fashion-hand-refiner-flux2"
                 :disabled="submittingRun || hasUploadingField"
-                @click="selectFashionHandRefinerEngine('colab_flux_fill')"
+                @click="selectFashionHandRefinerEngine('colab_flux2')"
               >
                 <span class="co-fashion-engine-pill-title">
                   <ColabOneBrandIcon name="flux" :size="13" />
-                  <span>{{ t("comfy.fashionHandRefinerFluxFill") }}</span>
+                  <span>{{ t("comfy.fashionHandRefinerFlux2") }}</span>
                 </span>
                 <span class="co-fashion-engine-pill-sub">{{
-                  t("comfy.fashionHandRefinerFluxFillSub")
+                  t("comfy.fashionHandRefinerFlux2Sub")
+                }}</span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                class="co-fashion-engine-pill is-compact"
+                :class="{ 'is-selected': fashionHandRefinerEngine === 'colab_qwen_edit' }"
+                :aria-checked="fashionHandRefinerEngine === 'colab_qwen_edit'"
+                data-testid="fashion-hand-refiner-qwen-edit"
+                :disabled="submittingRun || hasUploadingField"
+                @click="selectFashionHandRefinerEngine('colab_qwen_edit')"
+              >
+                <span class="co-fashion-engine-pill-title">
+                  <ColabOneBrandIcon name="qwen" :size="13" />
+                  <span>{{ t("comfy.fashionHandRefinerQwenEdit") }}</span>
+                </span>
+                <span class="co-fashion-engine-pill-sub">{{
+                  t("comfy.fashionHandRefinerQwenEditSub")
                 }}</span>
               </button>
               <button

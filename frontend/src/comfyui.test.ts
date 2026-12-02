@@ -6643,7 +6643,7 @@ describe("unified digital human workflow helpers", () => {
 
       const defaults = defaultFieldValues(fashionWf!.fields, "zh-CN");
       expect(defaults["pipeline.tryon_engine"]).toBe("minimax_h3");
-      expect(defaults["pipeline.hand_refiner_engine"]).toBe("colab_flux_fill");
+      expect(defaults["pipeline.hand_refiner_engine"]).toBe("colab_flux2");
 
       const tryonEngineField = fashionWf!.fields.find(
         (f) => f.key === "pipeline.tryon_engine",
@@ -6660,7 +6660,8 @@ describe("unified digital human workflow helpers", () => {
       );
       expect(handRefinerField?.group).toBe("advanced");
       expect(handRefinerField?.options ?? []).toEqual([
-        "colab_flux_fill",
+        "colab_flux2",
+        "colab_qwen_edit",
         "colab_minimax",
         "api_openai",
         "api_volcengine",

@@ -1246,24 +1246,36 @@ def resolve_colabone_fashion_models(
         filenames["rmbg3_clip"] = _model_local_filename(rmbg_clip)
         filenames["rmbg3_vae"] = _model_local_filename(rmbg_vae)
 
-    if refiner == "colab_flux_fill":
-        ff_dit = (
-            COLABONE_FASHION_MODEL_FILES["flux_fill_dit_bf16"]
-            if tier == "bf16"
-            else COLABONE_FASHION_MODEL_FILES["flux_fill_dit_fp8"]
-        )
-        ff_t5 = (
-            COLABONE_FASHION_MODEL_FILES["flux1_t5xxl_fp16"]
-            if tier == "bf16"
-            else COLABONE_FASHION_MODEL_FILES["flux1_t5xxl_fp8"]
-        )
-        ff_clip_l = COLABONE_FASHION_MODEL_FILES["flux1_clip_l"]
-        ff_vae = COLABONE_FASHION_MODEL_FILES["flux1_vae"]
-        models.extend([dict(ff_dit), dict(ff_clip_l), dict(ff_t5), dict(ff_vae)])
-        filenames["flux_fill_dit"] = _model_local_filename(ff_dit)
-        filenames["flux1_clip_l"] = _model_local_filename(ff_clip_l)
-        filenames["flux1_t5xxl"] = _model_local_filename(ff_t5)
-        filenames["flux1_vae"] = _model_local_filename(ff_vae)
+    # Normalize legacy/alias hand refiner names so old drafts migrate seamlessly to SOTA FLUX.2-dev.
+    if refiner in ("colab_flux_fill", "flux_fill", "flux1_fill", "flux.1-fill-dev", "flux2", "flux2_dev", "flux.2-dev"):
+        refiner = "colab_flux2"
+    elif refiner in ("qwen_edit", "qwen_edit_2511", "qwen-image-edit-2511"):
+        refiner = "colab_qwen_edit"
+    elif refiner in ("minimax", "minimax_h3"):
+        refiner = "colab_minimax"
+
+    if refiner == "colab_flux2":
+        # Reuse already-selected FLUX.2-dev weights with zero extra download when main engine is flux2_dev.
+        if "flux2_dit" not in filenames:
+            f2_dit = COLABONE_FASHION_MODEL_FILES["flux2_dit_fp8mixed"]
+            # Use FP8 Mistral-3-Small when FLUX.2 is loaded as a secondary refiner to save 17.6 GB disk
+            # on Colab while preserving full 32B FLUX.2-dev DiT hand synthesis fidelity.
+            f2_clip = COLABONE_FASHION_MODEL_FILES["flux2_clip_fp8"]
+            f2_vae = COLABONE_FASHION_MODEL_FILES["flux2_vae"]
+            models.extend([dict(f2_dit), dict(f2_clip), dict(f2_vae)])
+            filenames["flux2_dit"] = _model_local_filename(f2_dit)
+            filenames["flux2_clip"] = _model_local_filename(f2_clip)
+            filenames["flux2_vae"] = _model_local_filename(f2_vae)
+    elif refiner == "colab_qwen_edit":
+        # Reuse already-selected Qwen-Image-Edit-2511 weights with zero extra download when main engine matches.
+        if "qwen_edit_dit" not in filenames:
+            qe_dit = COLABONE_FASHION_MODEL_FILES["qwen_edit_dit_int8"]
+            qe_clip = COLABONE_FASHION_MODEL_FILES["qwen_edit_clip_fp8"]
+            qe_vae = COLABONE_FASHION_MODEL_FILES["qwen_edit_vae"]
+            models.extend([dict(qe_dit), dict(qe_clip), dict(qe_vae)])
+            filenames["qwen_edit_dit"] = _model_local_filename(qe_dit)
+            filenames["qwen_edit_clip"] = _model_local_filename(qe_clip)
+            filenames["qwen_edit_vae"] = _model_local_filename(qe_vae)
     elif refiner == "colab_minimax" and "minimax_dit" not in filenames:
         if tier == "bf16":
             mm_dit = COLABONE_FASHION_MODEL_FILES["minimax_dit_bf16"]
@@ -2551,9 +2563,11 @@ def build_minimax_h3_tryon_prompt_text(
         )
 
     parts.append(
-        "IDENTITY & PROPORTION LOCK (HARD CONSTRAINT): Maintain the exact same person's facial identity, hairstyle, "
-        "age appearance, shoulder width, limb proportions, and head-to-body ratio across every shot while allowing "
-        "natural facial expressions matching the requested pose—never change the model's body size or height."
+        "IDENTITY & PROPORTION LOCK (HARD CONSTRAINT): Render a single solo fashion lookbook photograph containing "
+        "STRICTLY ONE person (never render two people, twins, split screens, or side-by-side copies). Maintain the "
+        "exact same person's facial identity, hairstyle, age appearance, shoulder width, limb proportions, and "
+        "head-to-body ratio across every shot while allowing natural facial expressions matching the requested pose, "
+        "never changing the model's body size or height."
     )
     parts.append(
         f"HAND & SKIN AGE PROPORTION LOCK (HARD CONSTRAINT): "
@@ -2933,43 +2947,79 @@ def build_flux2_dev_tryon_workflow(
 def select_qwen_image_edit_references(
     ref_list: list[str],
     ref_roles: list[tuple[int, str, str]],
+    *,
+    shot_view: str = "front",
 ) -> tuple[list[str], list[tuple[int, str, str]]]:
-    """Select the highest-priority 3 reference slots for Qwen-Image-Edit-2511 (image1, image2, image3)."""
-    if len(ref_list) <= 3:
-        return list(ref_list), list(ref_roles)
+    """Select up to 3 reference slots for Qwen-Image-Edit-2511 (image1..image3) with strict solo-person guard.
 
+    CRITICAL: TextEncodeQwenImageEditPlus interprets two distinct person photos (e.g. [hero, model]
+    or [model_1, model_2]) as a two-person group portrait and renders two girls side by side.
+    This selector strictly allows AT MOST ONE person image (role in {"hero", "model"}) across all slots,
+    paired with the primary target garment and optional pose guide / garment detail / scene reference.
+    """
+    view = str(shot_view or "front").strip().lower()
     by_role: dict[str, list[tuple[str, str, str]]] = {}
     for img_name, (_, role, angle) in zip(ref_list, ref_roles):
-        by_role.setdefault(role, []).append((img_name, role, angle))
+        by_role.setdefault(role, []).append((img_name, role, str(angle or "auto").strip().lower()))
 
     chosen: list[tuple[str, str, str]] = []
     seen_imgs: set[str] = set()
 
-    def _pick(*roles: str) -> None:
+    def _add(item: tuple[str, str, str] | None) -> bool:
+        if item is None or item[0] in seen_imgs or len(chosen) >= 3:
+            return False
+        chosen.append(item)
+        seen_imgs.add(item[0])
+        return True
+
+    def _pick_first(*roles: str) -> bool:
         for role in roles:
             for item in by_role.get(role, []):
                 if item[0] not in seen_imgs:
-                    chosen.append(item)
-                    seen_imgs.add(item[0])
-                    return
+                    return _add(item)
+        return False
 
-    # Slot 1: Pose guide if present, otherwise Hero Master or Primary Model.
-    _pick("pose_3d", "pose_ref", "pose_ref_lighting", "hero", "model")
-    # Slot 2: Model identity (prefer Hero Master when pose guide took Slot 1, else primary model).
-    if chosen and chosen[0][1] in ("pose_3d", "pose_ref", "pose_ref_lighting"):
-        _pick("hero", "model")
+    # Choose AT MOST ONE person image: prefer hero (already wearing the target dress) except on a
+    # back view where a dedicated back model photo exists; otherwise pick the single best model angle.
+    models = by_role.get("model", [])
+    heroes = by_role.get("hero", [])
+    back_models = [m for m in models if m[2] == "back"]
+    person_item: tuple[str, str, str] | None = None
+    if heroes and not (view == "back" and back_models):
+        person_item = heroes[0]
+    elif models:
+        matched = [m for m in models if m[2] == view]
+        front_like = [m for m in models if m[2] in ("front", "full_body", "auto")]
+        person_item = (matched or front_like or models)[0]
+    elif heroes:
+        person_item = heroes[0]
+
+    has_pose = any(by_role.get(r) for r in ("pose_3d", "pose_ref", "pose_ref_lighting"))
+    garment_order = (
+        ("garment_back", "garment_front", "garment_detail")
+        if view == "back"
+        else ("garment_front", "garment_back", "garment_detail")
+    )
+
+    if has_pose:
+        # Slot 1: Pose guide; Slot 2: Single person; Slot 3: Primary target garment.
+        _pick_first("pose_3d", "pose_ref", "pose_ref_lighting")
+        _add(person_item)
+        _pick_first(*garment_order, "scene_ref")
     else:
-        _pick("model", "hero")
-    # Slot 3: Primary target garment (back view on back shots, front view otherwise).
-    _pick("garment_back", "garment_front", "garment_detail", "scene_ref")
+        # Slot 1: Single person; Slot 2: Primary target garment; Slot 3: Detail or scene (never 2nd person).
+        _add(person_item)
+        _pick_first(*garment_order)
+        _pick_first("garment_detail", "scene_ref", *garment_order)
 
-    # Fill any remaining slot up to 3 in original priority order.
+    # Never backfill with a second person photo ("hero" or "model"); 2 clean slots beat 2 duplicate people.
+    person_roles = {"hero", "model"}
     for img_name, (_, role, angle) in zip(ref_list, ref_roles):
         if len(chosen) >= 3:
             break
-        if img_name not in seen_imgs:
-            chosen.append((img_name, role, angle))
-            seen_imgs.add(img_name)
+        if role in person_roles or img_name in seen_imgs:
+            continue
+        _add((img_name, role, str(angle or "auto").strip().lower()))
 
     selected_imgs = [item[0] for item in chosen[:3]]
     selected_roles = [(idx + 1, item[1], item[2]) for idx, item in enumerate(chosen[:3])]
@@ -2988,8 +3038,8 @@ def build_qwen_image_edit_tryon_prompt_text(
     custom_style_prompt: str = "",
     model_audience: str = "auto",
 ) -> str:
-    """Build multi-image instruction prompt tailored to Qwen-Image-Edit-2511 (Image 1..3)."""
-    return build_minimax_h3_tryon_prompt_text(
+    """Build multi-image instruction prompt tailored to Qwen-Image-Edit-2511 (native 'Picture 1..3' tokens)."""
+    body = build_minimax_h3_tryon_prompt_text(
         shot=shot,
         ref_roles=ref_roles,
         scene_preset=scene_preset,
@@ -2999,8 +3049,13 @@ def build_qwen_image_edit_tryon_prompt_text(
         color_fidelity=color_fidelity,
         custom_style_prompt=custom_style_prompt,
         model_audience=model_audience,
-        picture_token_prefix="Image",
+        picture_token_prefix="Picture",
         use_subject_tags=False,
+    )
+    return (
+        "SOLO SUBJECT LOCK (CRITICAL): Output a single clean photograph of ONLY ONE solo model wearing the "
+        "target outfit. NEVER draw two people, twins, side-by-side figures, or duplicate copies of the model.\n"
+        + body
     )
 
 
@@ -3019,7 +3074,7 @@ def build_qwen_image_edit_tryon_workflow(
     negative_prompt: str = "",
     filename_prefix: str = "colabone_qwen_edit_fashion",
 ) -> dict[str, dict[str, Any]]:
-    """Build native ComfyUI v0.46.0 Qwen-Image-Edit-2511 multi-reference API graph."""
+    """Build native ComfyUI v0.47.0 Qwen-Image-Edit-2511 multi-reference API graph."""
     if not reference_images:
         raise ValueError("Qwen-Image-Edit-2511 至少需要 1 张参考图片")
     refs = list(reference_images[:3])
@@ -3027,7 +3082,8 @@ def build_qwen_image_edit_tryon_workflow(
     aligned_h = max(512, min(2048, (int(height) // 16) * 16))
     safe_steps = max(12, min(40, int(steps)))
     neg_text = str(negative_prompt or "").strip() or (
-        "oversized adult hands on child, extra fingers, fused fingers, deformed hands, "
+        "two people, duplicate person, twin, side by side people, split screen, group portrait, "
+        "oversized adult hands on child, mismatched hand sizes, extra fingers, fused fingers, deformed hands, "
         "harsh dark finger outlines, bony knuckles, mannequin joints, blurry fabric, watermark, text"
     )
 
@@ -3221,7 +3277,7 @@ class ColabOneFashionTryOnRunner:
         if hand_guard_mode == "off":
             effective_hand_refiner = ""
         elif hand_refiner_raw is None or not str(hand_refiner_raw).strip():
-            effective_hand_refiner = "colab_flux_fill"
+            effective_hand_refiner = "colab_flux2"
         else:
             effective_hand_refiner = resolve_colabone_hand_refiner_engine(hand_refiner_raw)
 
@@ -3267,19 +3323,13 @@ class ColabOneFashionTryOnRunner:
             else "INT8/FP8 轻量量化精度（24G+）"
         )
         cleanup_label = " + Bria RMBG 3.0 软透明抠衣" if garment_cleanup == "rmbg3" else ""
-        refiner_label = (
-            " + FLUX.1-Fill-dev 原生蒙版修手"
-            if effective_hand_refiner == "colab_flux_fill"
-            else (
-                " + 本机 OpenAI API 接力修手"
-                if effective_hand_refiner == "api_openai"
-                else (
-                    " + 本机火山 Seedream API 接力修手"
-                    if effective_hand_refiner == "api_volcengine"
-                    else ""
-                )
-            )
-        )
+        refiner_label = {
+            "colab_flux2": " + FLUX.2-dev (32B) 双手联合精修",
+            "colab_qwen_edit": " + Qwen-Image-Edit-2511 VLM 双手联合精修",
+            "colab_minimax": " + MiniMax-H3 手部精修",
+            "api_openai": " + 本机 OpenAI API 接力修手",
+            "api_volcengine": " + 本机火山 Seedream API 接力修手",
+        }.get(effective_hand_refiner, "")
         task.note(
             f"AI 模特换装棚拍 · 引擎：{engine_zh} · {tier_label}{cleanup_label}{refiner_label}"
         )
@@ -3915,13 +3965,24 @@ class ColabOneFashionTryOnRunner:
 
                 # Stage 2: Generate Hero Master first, then multi-pose expansion.
                 # When hand refinement uses a different GPU model from the main generation engine
-                # (e.g. FLUX.1-Fill-dev after MiniMax-H3 / FLUX.2-dev / Qwen-Edit-2511), batch all
-                # hand refinements into Stage 3 so VRAM swaps ONLY ONCE per run instead of per shot.
+                # (e.g. FLUX.2-dev or Qwen-Image-Edit-2511 after MiniMax-H3), batch all hand
+                # refinements into Stage 3 so VRAM swaps ONLY ONCE per run instead of per shot.
+                # When main engine and hand refiner share the exact same model (e.g. FLUX.2 + colab_flux2
+                # or Qwen-Edit + colab_qwen_edit), refine inline per shot with ZERO VRAM swap!
                 use_stage3_hand_batch = (
                     hand_proportion_guard != "off"
                     and getattr(self, "hand_guard", None) is not None
                     and (
-                        (hand_refiner_engine == "colab_flux_fill" and bool(filenames.get("flux_fill_dit")))
+                        (
+                            hand_refiner_engine == "colab_flux2"
+                            and tryon_engine != "flux2_dev"
+                            and bool(filenames.get("flux2_dit"))
+                        )
+                        or (
+                            hand_refiner_engine == "colab_qwen_edit"
+                            and tryon_engine != "qwen_edit_2511"
+                            and bool(filenames.get("qwen_edit_dit"))
+                        )
                         or (
                             hand_refiner_engine == "colab_minimax"
                             and tryon_engine != "minimax_h3"
@@ -3988,7 +4049,7 @@ class ColabOneFashionTryOnRunner:
                                 "hand_refiner": (
                                     "off"
                                     if str(hand_proportion_guard or "").strip().lower() == "off"
-                                    else str(hand_refiner_engine or "colab_flux_fill")
+                                    else str(hand_refiner_engine or "colab_flux2")
                                 ),
                                 "hand_guard": str(hand_proportion_guard or "auto"),
                                 "scene_preset": str(scene_preset or ""),
@@ -4086,8 +4147,21 @@ class ColabOneFashionTryOnRunner:
                     shot_seed = (base_seed + idx) % 2_147_483_648
 
                     if tryon_engine == "flux2_dev":
-                        flux2_refs = ref_list[:10]
-                        flux2_roles = ref_roles[:10]
+                        # When Hero Master is already present, cap redundant raw model photos to 1 primary
+                        # angle so FLUX.2-dev focuses sharply on one single solo subject + outfit details.
+                        has_hero_in_refs = any(role == "hero" for _, role, _ in ref_roles)
+                        flux2_refs: list[str] = []
+                        flux2_roles: list[tuple[int, str, str]] = []
+                        model_kept = 0
+                        for img_n, (_, r_role, r_ang) in zip(ref_list, ref_roles):
+                            if has_hero_in_refs and r_role == "model":
+                                if model_kept >= 1:
+                                    continue
+                                model_kept += 1
+                            if len(flux2_refs) >= 10:
+                                break
+                            flux2_refs.append(img_n)
+                            flux2_roles.append((len(flux2_refs), r_role, r_ang))
                         prompt_text = build_flux2_dev_tryon_prompt_text(
                             shot=shot,
                             ref_roles=flux2_roles,
@@ -4114,7 +4188,7 @@ class ColabOneFashionTryOnRunner:
                         )
                     elif tryon_engine == "qwen_edit_2511":
                         qwen_refs, qwen_roles = select_qwen_image_edit_references(
-                            ref_list, ref_roles
+                            ref_list, ref_roles, shot_view=shot_view
                         )
                         prompt_text = build_qwen_image_edit_tryon_prompt_text(
                             shot=shot,
@@ -4281,15 +4355,15 @@ class ColabOneFashionTryOnRunner:
                     finally:
                         self._cleanup_comfy_io_output(raw_out)
 
-                # Stage 3: Single lazy VRAM swap into dedicated SOTA hand refiner (FLUX.1-Fill-dev)
-                # across all staged shots: only unloads the main engine once if at least one shot
-                # actually has visible hands needing GPU refinement.
+                # Stage 3: Single lazy VRAM swap into dedicated SOTA hand refiner (FLUX.2-dev 32B /
+                # Qwen-Image-Edit-2511 / MiniMax-H3) across all staged shots: only unloads the main
+                # engine once if at least one shot actually has visible hands needing GPU refinement.
                 if pending_stage3:
-                    refiner_zh = (
-                        "FLUX.1-Fill-dev 原生蒙版修手引擎"
-                        if hand_refiner_engine == "colab_flux_fill"
-                        else "MiniMax-H3 手部精修引擎"
-                    )
+                    refiner_zh = {
+                        "colab_flux2": "FLUX.2-dev (32B) 双手联合精修引擎",
+                        "colab_qwen_edit": "Qwen-Image-Edit-2511 VLM 双手联合精修引擎",
+                        "colab_minimax": "MiniMax-H3 手部精修引擎",
+                    }.get(hand_refiner_engine, "FLUX.2-dev (32B) 双手联合精修引擎")
                     stage3_vram_swapped = False
 
                     def _ensure_stage3_vram_swapped() -> None:

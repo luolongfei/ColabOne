@@ -98,6 +98,12 @@ func canonicalTryonBaseModelName(engine string) string {
 
 func canonicalHandRefinerLabel(refiner string) string {
 	switch strings.ToLower(strings.TrimSpace(refiner)) {
+	case "colab_flux2", "flux2", "flux2_dev":
+		return "FLUX.2-dev 修手"
+	case "colab_qwen_edit", "qwen_edit", "qwen_edit_2511":
+		return "Qwen-Edit 修手"
+	case "colab_minimax", "minimax", "minimax_h3":
+		return "MiniMax-H3 修手"
 	case "colab_flux_fill", "flux_fill":
 		return "FLUX.1-Fill-dev 修手"
 	case "api_openai", "openai":
@@ -417,7 +423,7 @@ func (c *ColabOneController) buildRunConfigFromComfyRun(wfID string, req map[str
 		if handGuard == "off" {
 			handRefiner = "off"
 		} else if handRefiner == "" {
-			handRefiner = "colab_flux_fill"
+			handRefiner = "colab_flux2"
 		}
 		cfg.HandRefiner = handRefiner
 		cfg.HandRefinerLabel = canonicalHandRefinerLabel(handRefiner)

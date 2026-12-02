@@ -58,8 +58,12 @@ describe("output provenance title & badge formatting", () => {
     expect(formatColabOneShortEngineName("longcat")).toBe("LongCat");
     expect(formatColabOneShortEngineName("comfyui", "ComfyUI")).toBe("");
 
+    expect(formatColabOneShortHandRefiner("colab_flux2")).toBe("FLUX.2修手");
+    expect(formatColabOneShortHandRefiner("colab_qwen_edit")).toBe("Qwen修手");
+    expect(formatColabOneShortHandRefiner("colab_minimax")).toBe("H3修手");
     expect(formatColabOneShortHandRefiner("colab_flux_fill")).toBe("FLUX修手");
     expect(formatColabOneShortHandRefiner("api_openai")).toBe("OpenAI修手");
+    expect(formatColabOneShortHandRefiner("colab_flux2", "", "off")).toBe("");
     expect(formatColabOneShortHandRefiner("colab_flux_fill", "", "off")).toBe("");
     expect(formatColabOneShortHandRefiner("off")).toBe("");
 
