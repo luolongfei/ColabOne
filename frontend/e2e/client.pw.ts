@@ -5011,7 +5011,7 @@ test("fullscreen widescreen layout aligns navbar, status bar and cards across al
     rmCardCount: 4,
   });
 
-  // API page: wide aligned rails + 2-column form inputs + independent-height cards aligned at top
+  // API page: wide aligned rails + 2-column form inputs + equal-height cards aligned at top
   await navItem(page, "对外 API").click();
   await expect(
     page.getByRole("heading", { name: "对外 API", exact: true }),
@@ -5038,7 +5038,7 @@ test("fullscreen widescreen layout aligns navbar, status bar and cards across al
   expect(apiLayout).toEqual({
     topAligned: true,
     sideBySide: true,
-    gridAlignItems: "start",
+    gridAlignItems: "stretch",
     formSideBySide: true,
   });
 
@@ -12631,16 +12631,22 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
   expect(activeTabBorder).not.toBe("rgb(17, 24, 39)");
   expect(activeTabBorder).not.toBe("rgb(0, 0, 0)");
 
-  // All 3 voice row selects (including the 3rd column "默认配音语种") fit horizontally inside the modal.
+  // Primary voice row selects (默认配音语种 + 声优音色预设) fit horizontally inside the modal.
+  const voiceSection = castWrap
+    .locator(".co-anime-section-box")
+    .filter({ hasText: "角色专属配音" });
   const voiceSelectsFit = await castWrap.evaluate((wrap) => {
     const contentRect = wrap
       .querySelector<HTMLElement>(".ant-modal-content")!
       .getBoundingClientRect();
+    const section = Array.from(
+      wrap.querySelectorAll<HTMLElement>(".co-anime-section-box"),
+    ).find((el) => el.textContent?.includes("角色专属配音"));
     const selects = Array.from(
-      wrap.querySelectorAll<HTMLElement>(".co-anime-form-row-3 .ant-select"),
+      section?.querySelectorAll<HTMLElement>(".co-anime-form-row-2 .ant-select") ?? [],
     );
     return (
-      selects.length === 3 &&
+      selects.length === 2 &&
       selects.every((sel) => {
         const r = sel.getBoundingClientRect();
         return r.width >= 80 && r.right <= contentRect.right + 1;
@@ -12721,18 +12727,20 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
   });
   expect(castToolbarDelta).toBeLessThanOrEqual(2);
 
-  // Clicking both multi-view role select and voice engine select inside Cast Studio (z-index 1065) opens dropdowns above the modal.
+  // Clicking portrait-studio action select and primary voice language select inside Cast Studio (z-index 1065) opens dropdowns above the modal.
   await assertSelectOpensClickableAboveModal(
     ".co-anime-cast-modal-wrap",
     castWrap.locator(".co-anime-section-actions .ant-select").first(),
   );
   await assertSelectOpensClickableAboveModal(
     ".co-anime-cast-modal-wrap",
-    castWrap.locator(".co-anime-form-row-3 .ant-select").first(),
+    voiceSection.locator(".co-anime-form-row-2 .ant-select").first(),
   );
 
   // Voice preset show-search filters by localized Chinese display label (not only internal ID).
-  const voicePresetSelect = castWrap.locator(".co-anime-form-row-3 .ant-select").nth(1);
+  const voicePresetSelect = voiceSection
+    .locator(".co-anime-form-row-2 .ant-select")
+    .nth(1);
   await voicePresetSelect.click();
   await voicePresetSelect.locator("input").fill("凌炎");
   await expect(
@@ -12744,6 +12752,15 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
       .first(),
   ).toBeVisible();
   await castWrap.locator(".ant-modal-title").first().click({ force: true });
+
+  // Expanding advanced voice & cloning reveals voice engine select (opening above modal) and Audio Library picker trigger.
+  await voiceSection
+    .getByRole("button", { name: /高级配音引擎与声音克隆/ })
+    .click();
+  await assertSelectOpensClickableAboveModal(
+    ".co-anime-cast-modal-wrap",
+    voiceSection.locator(".co-ac-advanced-box .ant-select").first(),
+  );
 
   // Clicking "从声音素材库选取" (uniquely resolved, not hijacked by an enclosing <label>) opens Audio Library above Cast Studio with no exposed native file input.
   await castWrap
@@ -12810,7 +12827,7 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
   expect(sbTopbarDelta).toBeLessThanOrEqual(2);
 
   // Clicking the first global config select (2D 画风) opens above Storyboard Studio (z-index 1055) and commits the selected option.
-  const styleSelect = sbWrap.locator(".co-anime-sb-global-bar .ant-select").first();
+  const styleSelect = sbWrap.locator(".co-anime-sb-core-row .ant-select").first();
   await assertSelectOpensClickableAboveModal(
     ".co-anime-sb-modal-wrap",
     styleSelect,
@@ -12818,6 +12835,9 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
   );
   await expect(styleSelect).toContainText("国漫厚涂光影");
 
+  // Expanding global advanced settings reveals single-row toggles without overflow.
+  await sbWrap.getByTestId("storyboard-global-advanced-toggle").click();
+  await expect(sbWrap.getByTestId("storyboard-global-advanced-body")).toBeVisible();
   const togglesSingleRow = await sbWrap
     .locator(".co-anime-sb-toggles")
     .evaluate((el) => el.getBoundingClientRect().height <= 42);
