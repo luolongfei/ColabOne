@@ -1652,6 +1652,9 @@ export const enUSMessages: ColabOneMessages = {
   "comfy.requiredFieldHint": "Please provide required field: {label}",
   "comfy.pipelineDigitalHumanTag": "Long-Video Digital Human",
   "comfy.openOutputsBtn": "Outputs",
+  "comfy.quickShareWorkflowBtn": "Share",
+  "comfy.quickShareWorkflowTooltip": "Quick-share this workflow",
+  "comfy.quickShareWorkflowAria": "Quick-share workflow: {name}",
   "comfy.configureAndRun": "Configure",
   "comfy.paramDrawerAria": "Workflow parameter drawer",
   "comfy.outputsDrawerAria": "Output results drawer",
@@ -2805,6 +2808,9 @@ export const enUSMessages: ColabOneMessages = {
   "workflowShare.selectWorkflowsLabel": "Select Workflows to Share",
   "workflowShare.selectWorkflowsHint":
     "Guests who open the link will only see and run the workflows checked here.",
+  "workflowShare.scopedWorkflowLabel": "Workflow to Share",
+  "workflowShare.scopedWorkflowHint":
+    "Guests who open the link will only see and run this workflow.",
   "workflowShare.digitalHumanGroupSub":
     "Includes InfiniteTalk Long-Video and LongCat 96GB Flagship",
   "workflowShare.noWorkflowsHint": "No workflows are currently available to share.",

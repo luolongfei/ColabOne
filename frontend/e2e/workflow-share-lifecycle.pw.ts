@@ -1466,3 +1466,243 @@ test("web console Settings shows Browser Notifications row, orders Bark before T
   expect(notifState?.sent.length).toBe(1);
   expect(notifState?.sent[0].title).toContain("ColabOne");
 });
+
+test("workflow card quick-share button sits left of Configure and skips workflow selection", async ({
+  page,
+}) => {
+  const snapshot = {
+    ...makeSnapshot(),
+    workflows: [
+      {
+        id: "digital-human-infinitetalk",
+        name: "口播数字人 · 长视频推荐版",
+        description: "InfiniteTalk 长视频数字人",
+        source: "builtin",
+        fields: [],
+        node_count: 1,
+        min_vram_mib: 16384,
+        pipeline: {
+          kind: "digital_human",
+          video_backend: "infinitetalk",
+        },
+      },
+      {
+        id: "digital-human-longcat",
+        name: "口播数字人 · 96GB 电影级旗舰版",
+        description: "LongCat 旗舰数字人",
+        source: "builtin",
+        fields: [],
+        node_count: 1,
+        min_vram_mib: 81920,
+        pipeline: {
+          kind: "digital_human",
+          video_backend: "longcat_avatar_native",
+        },
+      },
+      {
+        id: "fashion-tryon-h3",
+        name: "AI 模特换装棚拍",
+        description: "模特与服装一键棚拍换装",
+        source: "builtin",
+        fields: [],
+        node_count: 1,
+        min_vram_mib: 16384,
+        pipeline: {
+          kind: "fashion_tryon",
+        },
+      },
+      {
+        id: "wf-custom-portrait",
+        name: "自定义人像工作流",
+        description: "用户导入的自定义 ComfyUI 工作流",
+        source: "custom",
+        fields: [],
+        node_count: 4,
+        min_vram_mib: 0,
+      },
+    ],
+  };
+
+  const createdRequests: Array<Record<string, unknown>> = [];
+  const shares: ColabOneShareFixture[] = [];
+
+  await page.route("**/api/**", async (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (path === "/api/web/capabilities") {
+      await json(route, {
+        runtime: "web",
+        version: "0.1.38",
+        can_manage_workflow_shares: true,
+        can_manage_web_console: false,
+        can_reveal_host_secrets: false,
+        can_download_output: true,
+        public_origin: "https://share.example.invalid",
+      });
+    } else if (path === "/api/snapshot") {
+      await json(route, snapshot);
+    } else if (path === "/api/workflow-shares") {
+      if (req.method() === "POST") {
+        const body = JSON.parse(req.postData() || "{}") as Record<
+          string,
+          unknown
+        >;
+        createdRequests.push(body);
+        const created = {
+          ...makeShare(`quick-${createdRequests.length}`, 100),
+          label: String(body.label || ""),
+          title: String(body.title || ""),
+          workflow_ids: Array.isArray(body.workflow_ids)
+            ? body.workflow_ids.map(String)
+            : [],
+          url: `https://share.example.invalid/share/s_quick_${createdRequests.length}`,
+        };
+        shares.unshift(created);
+        await json(route, created);
+      } else {
+        await json(route, {
+          shares,
+          active_count: shares.length,
+          total_active_sessions: 0,
+        });
+      }
+    } else if (path === "/api/output-shares") {
+      await json(route, {
+        shares: [],
+        items: [],
+        active_count: 0,
+        total_active_sessions: 0,
+      });
+    } else {
+      await json(route, { ok: true });
+    }
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("nav-web-mode-badge")).toBeVisible();
+  await page.getByRole("button", { name: "ComfyUI", exact: true }).click();
+
+  // 1. Verify quick-share button sits immediately to the left of the Configure button on a single workflow card.
+  const fashionCard = page.locator(
+    '.co-comfy-workflow-item[data-workflow-entry-key="fashion-tryon-h3"]',
+  );
+  await expect(fashionCard).toBeVisible();
+  const quickShareFashionBtn = fashionCard.getByTestId(
+    "comfy-wf-quick-share-fashion-tryon-h3",
+  );
+  const configureFashionBtn = fashionCard.locator(".co-comfy-wf-cta");
+  await expect(quickShareFashionBtn).toBeVisible();
+  await expect(configureFashionBtn).toBeVisible();
+
+  const shareBox = await quickShareFashionBtn.boundingBox();
+  const configBox = await configureFashionBtn.boundingBox();
+  expect(shareBox).not.toBeNull();
+  expect(configBox).not.toBeNull();
+  expect(shareBox!.x + shareBox!.width).toBeLessThanOrEqual(configBox!.x + 1);
+  expect(Math.abs(shareBox!.y - configBox!.y)).toBeLessThan(12);
+
+  // 2. Clicking quick-share does not open the parameter drawer, hides workflow selection, and submits directly for that workflow.
+  await quickShareFashionBtn.click();
+  await expect(
+    page.locator(".co-comfy-param-drawer-root .ant-drawer-content"),
+  ).toBeHidden();
+  await expect(page.getByTestId("workflow-share-modal")).toBeVisible();
+  await expect(
+    page.getByTestId("workflow-share-workflow-section"),
+  ).toHaveCount(0);
+  const scopedSection = page.getByTestId("workflow-share-scoped-workflow");
+  await expect(scopedSection).toBeVisible();
+  await expect(scopedSection).toContainText("AI 模特换装棚拍");
+  await expect(scopedSection.locator('input[type="checkbox"]')).toHaveCount(0);
+
+  await page.getByTestId("workflow-share-label-input").fill("快捷分享模特换装");
+  await page.getByTestId("workflow-share-create-btn").click();
+  await expect(page.getByTestId("workflow-share-created-card")).toBeVisible();
+  await expect(page.getByTestId("workflow-share-created-card")).toContainText(
+    "https://share.example.invalid/share/s_quick_1",
+  );
+  expect(createdRequests).toHaveLength(1);
+  expect(createdRequests[0]).toMatchObject({
+    label: "快捷分享模特换装",
+    workflow_ids: ["fashion-tryon-h3"],
+  });
+
+  // Close modal
+  await page
+    .getByRole("dialog", { name: "分享工作流" })
+    .getByRole("button", { name: "Close", exact: true })
+    .click();
+  await expect(page.getByTestId("workflow-share-modal")).toBeHidden();
+
+  // 3. Clicking quick-share on the unified Digital Human group card scopes to colabone-digital-human-group.
+  const dhQuickShareBtn = page.getByTestId(
+    "comfy-wf-quick-share-colabone-digital-human-group",
+  );
+  await expect(dhQuickShareBtn).toBeVisible();
+  await dhQuickShareBtn.click();
+  await expect(page.getByTestId("workflow-share-modal")).toBeVisible();
+  await expect(
+    page.getByTestId("workflow-share-scoped-colabone-digital-human-group"),
+  ).toBeVisible();
+  await expect(
+    page.getByTestId("workflow-share-workflow-section"),
+  ).toHaveCount(0);
+  await page.getByTestId("workflow-share-create-btn").click();
+  await expect(page.getByTestId("workflow-share-created-card")).toContainText(
+    "https://share.example.invalid/share/s_quick_2",
+  );
+  expect(createdRequests).toHaveLength(2);
+  expect(createdRequests[1]).toMatchObject({
+    workflow_ids: ["colabone-digital-human-group"],
+  });
+
+  await page
+    .getByRole("dialog", { name: "分享工作流" })
+    .getByRole("button", { name: "Close", exact: true })
+    .click();
+  await expect(page.getByTestId("workflow-share-modal")).toBeHidden();
+
+  // 4. Custom workflow card: clicking quick-share dismisses any open delete Popconfirm and scopes cleanly.
+  const customCard = page.locator(
+    '.co-comfy-workflow-item[data-workflow-entry-key="wf-custom-portrait"]',
+  );
+  await expect(customCard).toBeVisible();
+  await customCard.locator(".co-comfy-wf-delete-btn").click();
+  await expect(page.locator(".ant-popconfirm:visible")).toHaveCount(1);
+  await customCard.getByTestId("comfy-wf-quick-share-wf-custom-portrait").click();
+  await expect(page.locator(".ant-popconfirm:visible")).toHaveCount(0);
+  await expect(page.getByTestId("workflow-share-modal")).toBeVisible();
+  await expect(
+    page.getByTestId("workflow-share-scoped-wf-custom-portrait"),
+  ).toBeVisible();
+  await page
+    .getByRole("dialog", { name: "分享工作流" })
+    .getByRole("button", { name: "Close", exact: true })
+    .click();
+  await expect(page.getByTestId("workflow-share-modal")).toBeHidden();
+
+  // 5. Clicking the Configure button still opens the parameter drawer cleanly.
+  await configureFashionBtn.click();
+  await expect(
+    page.locator(".co-comfy-param-drawer-root .ant-drawer-content"),
+  ).toBeVisible();
+  await page.getByTestId("comfy-param-drawer-close-btn").click();
+  await expect(
+    page.locator(".co-comfy-param-drawer-root .ant-drawer-content"),
+  ).toBeHidden();
+
+  // 6. Re-opening via the top toolbar button restores the full multi-select workflow checklist.
+  await page.getByTestId("comfy-share-workflows-btn").click();
+  await expect(page.getByTestId("workflow-share-modal")).toBeVisible();
+  await expect(page.getByTestId("workflow-share-scoped-workflow")).toHaveCount(
+    0,
+  );
+  await expect(
+    page.getByTestId("workflow-share-workflow-section"),
+  ).toBeVisible();
+  await expect(
+    page
+      .getByTestId("workflow-share-wf-fashion-tryon-h3")
+      .locator('input[type="checkbox"]'),
+  ).not.toBeChecked();
+});

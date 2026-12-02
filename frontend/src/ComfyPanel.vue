@@ -350,7 +350,7 @@ const emit = defineEmits<{
   settings: [];
   upgrade: [];
   sync: [];
-  openShareModal: [];
+  openShareModal: [workflowId?: string];
   refreshOutputShares: [];
   createOutputShare: [req: ColabOneOutputShareCreateRequest];
   revokeOutputShare: [id: string];
@@ -925,11 +925,10 @@ watch(
 );
 
 watch(
-  () =>
-    [
-      activeDrawerState.value.open,
-      activeDrawerState.value.rootSelector,
-    ] as const,
+  [
+    () => activeDrawerState.value.open,
+    () => activeDrawerState.value.rootSelector,
+  ] as const,
   ([isOpen, rootSelector]) => {
     cleanupComfyDrawerMobileGestures();
     if (!isOpen || !rootSelector) return;
@@ -7306,6 +7305,22 @@ function openStudioEntryDrawer(entry: ColabOneStudioWorkflowEntry) {
   openWorkflowDrawer(targetId);
 }
 
+function studioEntryShareId(entry: ColabOneStudioWorkflowEntry): string {
+  return entry.isGroup ? COLABONE_DIGITAL_HUMAN_GROUP_KEY : entry.primary.id;
+}
+
+function studioEntryDisplayName(entry: ColabOneStudioWorkflowEntry): string {
+  return entry.isGroup
+    ? t("comfy.digitalHumanUnifiedName")
+    : tb(entry.primary.name);
+}
+
+function openQuickShareForEntry(entry: ColabOneStudioWorkflowEntry) {
+  if (!props.canShareWorkflows) return;
+  deleteConfirmWorkflowId.value = "";
+  emit("openShareModal", studioEntryShareId(entry));
+}
+
 function switchDigitalHumanEngine(targetWorkflowId: string) {
   if (submittingRun.value || hasUploadingField.value) return;
   const groupWfs = activeDigitalHumanGroup.value?.workflows || [];
@@ -9966,8 +9981,11 @@ function getDrawerMorePopupContainer(triggerNode?: HTMLElement): HTMLElement {
 }
 
 watch(
-  () => [paramDrawerOpen.value, selectedWorkflow.value?.id ?? ""] as const,
-  () => {
+  [paramDrawerOpen, () => selectedWorkflow.value?.id ?? ""] as const,
+  ([open, workflowId], prev) => {
+    if (prev && open === prev[0] && workflowId === prev[1]) {
+      return;
+    }
     deletePresetConfirmId.value = "";
     presetsPopoverOpen.value = false;
   },
@@ -10179,14 +10197,11 @@ async function refreshWorkflowPresets() {
   }
 }
 
-watch(
-  () => [paramDrawerOpen.value, selectedWorkflowId.value],
-  ([open]) => {
-    if (open) {
-      void refreshWorkflowPresets();
-    }
-  },
-);
+watch([paramDrawerOpen, selectedWorkflowId] as const, ([open]) => {
+  if (open) {
+    void refreshWorkflowPresets();
+  }
+});
 
 function buildCurrentFormRunConfig(): ColabOneOutputRunConfig | null {
   const wf = selectedWorkflow.value;
@@ -14236,7 +14251,10 @@ defineExpose({
                     'has-online': (props.onlineShareCount || 0) > 0,
                   }"
                   data-testid="comfy-share-workflows-btn"
-                  @click="emit('openShareModal')"
+                  @click="
+                    deleteConfirmWorkflowId = '';
+                    emit('openShareModal');
+                  "
                 >
                   <template #icon><PhShareNetwork :size="15" /></template>
                   <span>{{ t("comfy.shareWorkflowBtn") }}</span>
@@ -14482,7 +14500,7 @@ defineExpose({
                 v-for="entry in studioEntries"
                 :key="entry.key"
                 role="listitem"
-                class="co-comfy-workflow-item"
+                class="co-comfy-workflow-item is-split-footer"
                 :class="{
                   'is-selected':
                     paramDrawerOpen &&
@@ -14548,9 +14566,7 @@ defineExpose({
 
                     <div class="co-comfy-wf-card-heading">
                       <strong class="co-comfy-wf-card-title">{{
-                        entry.isGroup
-                          ? t("comfy.digitalHumanUnifiedName")
-                          : tb(entry.primary.name)
+                        studioEntryDisplayName(entry)
                       }}</strong>
                       <ATag
                         :color="
@@ -14603,74 +14619,108 @@ defineExpose({
                       {{ t("comfy.ioOutputFashionTryOn") }}
                     </div>
                   </div>
-
-                  <div class="co-comfy-wf-card-footer">
-                    <div class="co-comfy-wf-specs">
-                      <ColabOneTooltip
-                        v-for="badge in getStudioEntrySpecBadges(entry)"
-                        :key="badge.key"
-                        :title="badge.tooltip"
-                        placement="top"
-                      >
-                        <span
-                          class="co-comfy-wf-spec-badge"
-                          :class="`is-${badge.kind}`"
-                          :data-spec-kind="badge.kind"
-                        >
-                          <PhGraphicsCard
-                            v-if="badge.kind === 'vram'"
-                            :size="12"
-                            weight="duotone"
-                            class="co-comfy-wf-spec-icon"
-                            aria-hidden="true"
-                          />
-                          <PhHardDrives
-                            v-else-if="badge.kind === 'disk'"
-                            :size="12"
-                            weight="duotone"
-                            class="co-comfy-wf-spec-icon"
-                            aria-hidden="true"
-                          />
-                          <PhStack
-                            v-else-if="badge.kind === 'engines'"
-                            :size="12"
-                            weight="duotone"
-                            class="co-comfy-wf-spec-icon"
-                            aria-hidden="true"
-                          />
-                          <PhTreeStructure
-                            v-else-if="badge.kind === 'nodes'"
-                            :size="12"
-                            weight="duotone"
-                            class="co-comfy-wf-spec-icon"
-                            aria-hidden="true"
-                          />
-                          <PhSlidersHorizontal
-                            v-else-if="badge.kind === 'fields'"
-                            :size="12"
-                            weight="duotone"
-                            class="co-comfy-wf-spec-icon"
-                            aria-hidden="true"
-                          />
-                          <span class="co-comfy-wf-spec-copy"
-                            ><span
-                              v-if="badge.label"
-                              class="co-comfy-wf-spec-label"
-                              >{{ badge.label }}</span
-                            ><template v-if="badge.label">{{ " " }}</template
-                            ><span class="co-comfy-wf-spec-value">{{
-                              badge.value
-                            }}</span></span
-                          >
-                        </span>
-                      </ColabOneTooltip>
-                    </div>
-                    <span class="co-comfy-wf-cta" aria-hidden="true">
-                      <PhSlidersHorizontal :size="14" />
-                      <span>{{ t("comfy.configureAndRun") }}</span>
-                    </span>
-                  </div>
                 </button>
+
+                <div
+                  class="co-comfy-wf-card-footer"
+                  @click="
+                    !submittingRun &&
+                    !hasUploadingField &&
+                    openStudioEntryDrawer(entry)
+                  "
+                >
+                  <div class="co-comfy-wf-specs">
+                    <ColabOneTooltip
+                      v-for="badge in getStudioEntrySpecBadges(entry)"
+                      :key="badge.key"
+                      :title="badge.tooltip"
+                      placement="top"
+                    >
+                      <span
+                        class="co-comfy-wf-spec-badge"
+                        :class="`is-${badge.kind}`"
+                        :data-spec-kind="badge.kind"
+                      >
+                        <PhGraphicsCard
+                          v-if="badge.kind === 'vram'"
+                          :size="12"
+                          weight="duotone"
+                          class="co-comfy-wf-spec-icon"
+                          aria-hidden="true"
+                        />
+                        <PhHardDrives
+                          v-else-if="badge.kind === 'disk'"
+                          :size="12"
+                          weight="duotone"
+                          class="co-comfy-wf-spec-icon"
+                          aria-hidden="true"
+                        />
+                        <PhStack
+                          v-else-if="badge.kind === 'engines'"
+                          :size="12"
+                          weight="duotone"
+                          class="co-comfy-wf-spec-icon"
+                          aria-hidden="true"
+                        />
+                        <PhTreeStructure
+                          v-else-if="badge.kind === 'nodes'"
+                          :size="12"
+                          weight="duotone"
+                          class="co-comfy-wf-spec-icon"
+                          aria-hidden="true"
+                        />
+                        <PhSlidersHorizontal
+                          v-else-if="badge.kind === 'fields'"
+                          :size="12"
+                          weight="duotone"
+                          class="co-comfy-wf-spec-icon"
+                          aria-hidden="true"
+                        />
+                        <span class="co-comfy-wf-spec-copy"
+                          ><span
+                            v-if="badge.label"
+                            class="co-comfy-wf-spec-label"
+                            >{{ badge.label }}</span
+                          ><template v-if="badge.label">{{ " " }}</template
+                          ><span class="co-comfy-wf-spec-value">{{
+                            badge.value
+                          }}</span></span
+                        >
+                      </span>
+                    </ColabOneTooltip>
+                  </div>
+                  <div class="co-comfy-wf-footer-actions">
+                    <ColabOneTooltip
+                      v-if="props.canShareWorkflows"
+                      :title="t('comfy.quickShareWorkflowTooltip')"
+                      placement="top"
+                    >
+                      <button
+                        type="button"
+                        class="co-comfy-wf-share-btn"
+                        :data-testid="`comfy-wf-quick-share-${studioEntryShareId(entry)}`"
+                        :aria-label="
+                          t('comfy.quickShareWorkflowAria', {
+                            name: studioEntryDisplayName(entry),
+                          })
+                        "
+                        @click.stop="openQuickShareForEntry(entry)"
+                      >
+                        <PhShareNetwork :size="14" aria-hidden="true" />
+                        <span>{{ t("comfy.quickShareWorkflowBtn") }}</span>
+                      </button>
+                    </ColabOneTooltip>
+                    <button
+                      type="button"
+                      class="co-comfy-wf-cta"
+                      :disabled="submittingRun || hasUploadingField"
+                      @click.stop="openStudioEntryDrawer(entry)"
+                    >
+                      <PhSlidersHorizontal :size="14" aria-hidden="true" />
+                      <span>{{ t("comfy.configureAndRun") }}</span>
+                    </button>
+                  </div>
+                </div>
 
                 <div
                   v-if="!entry.isGroup && entry.primary.source === 'custom'"
@@ -19708,6 +19758,23 @@ defineExpose({
   cursor: not-allowed;
 }
 
+.co-comfy-workflow-item.is-split-footer .co-comfy-wf-card-trigger {
+  padding: 18px 20px 12px;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.co-comfy-workflow-item.is-split-footer > .co-comfy-wf-card-footer {
+  margin-top: 0;
+  margin-inline: 20px;
+  padding: 12px 0 16px;
+  cursor: pointer;
+}
+
+.co-comfy-workflow-item.is-split-footer.is-disabled > .co-comfy-wf-card-footer {
+  cursor: not-allowed;
+}
+
 .co-comfy-workflow-item.has-actions .co-comfy-wf-card-head {
   padding-right: 34px;
 }
@@ -20021,6 +20088,15 @@ defineExpose({
   font-weight: 650;
 }
 
+.co-comfy-wf-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.co-comfy-wf-share-btn,
 .co-comfy-wf-cta {
   display: inline-flex;
   align-items: center;
@@ -20028,11 +20104,44 @@ defineExpose({
   font-size: 12.5px;
   font-weight: 550;
   color: var(--co-secondary-text);
+  white-space: nowrap;
   flex-shrink: 0;
   transition: color 0.16s ease;
 }
 
-.co-comfy-workflow-item:hover .co-comfy-wf-cta,
+.co-comfy-wf-share-btn,
+button.co-comfy-wf-cta {
+  height: 26px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+button.co-comfy-wf-cta {
+  margin-right: -6px;
+}
+
+.co-comfy-wf-share-btn:hover {
+  color: var(--co-accent);
+}
+
+button.co-comfy-wf-cta:disabled {
+  cursor: not-allowed;
+}
+
+.co-comfy-wf-share-btn:focus-visible,
+button.co-comfy-wf-cta:focus-visible {
+  outline: 2px solid var(--co-focus);
+  outline-offset: 1px;
+}
+
+.co-comfy-workflow-item:hover:not(.is-disabled):not(
+    :has(.co-comfy-wf-share-btn:hover)
+  )
+  .co-comfy-wf-cta,
 .co-comfy-workflow-item.is-selected .co-comfy-wf-cta {
   color: var(--co-accent);
 }
@@ -22133,6 +22242,11 @@ defineExpose({
 }
 
 @media (max-width: 680px) {
+  .co-comfy-wf-share-btn,
+  button.co-comfy-wf-cta {
+    height: 30px;
+  }
+
   .co-comfy-task-head-main {
     flex: 1 1 100%;
   }

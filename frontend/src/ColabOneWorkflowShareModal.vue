@@ -30,6 +30,7 @@ import {
   PhDownloadSimple,
   PhExport,
   PhFileArchive,
+  PhFilmSlate,
   PhGearSix,
   PhGlobe,
   PhImage,
@@ -158,6 +159,7 @@ const INITIAL_COVER_PREFETCH_LIMIT = 24;
 const props = withDefaults(
   defineProps<{
     open: boolean;
+    scopedWorkflowId?: string;
     workflows: WorkflowTemplate[];
     webConsoleState: ColabOneWebConsoleState;
     sharesState: ColabOneWorkflowShareListState;
@@ -182,6 +184,7 @@ const props = withDefaults(
     copyLink?: (url: string) => Promise<boolean> | boolean;
   }>(),
   {
+    scopedWorkflowId: "",
     outputSharesState: undefined,
     outputShareCreating: false,
     outputShareRevokingId: "",
@@ -206,6 +209,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   "update:open": [value: boolean];
+  afterClose: [];
   create: [req: ColabOneWorkflowShareCreateRequest];
   revoke: [shareId: string];
   delete: [shareId: string];
@@ -333,6 +337,32 @@ let escapeBound = false;
 const studioEntries = computed<ColabOneStudioWorkflowEntry[]>(() =>
   buildColabOneStudioWorkflowEntries(props.workflows),
 );
+
+const normalizedScopedWorkflowId = computed<string>(() =>
+  (props.scopedWorkflowId || "").trim(),
+);
+
+const scopedWorkflowEntry = computed<ColabOneStudioWorkflowEntry | null>(() => {
+  const targetId = normalizedScopedWorkflowId.value;
+  if (!targetId) return null;
+  return (
+    studioEntries.value.find((entry) => entryShareId(entry) === targetId) ||
+    studioEntries.value.find((entry) =>
+      entry.workflows.some((wf) => wf.id === targetId),
+    ) ||
+    null
+  );
+});
+
+function isPipelineEntry(entry: ColabOneStudioWorkflowEntry): boolean {
+  const kind = entry.primary.pipeline?.kind;
+  return (
+    kind === "digital_human" ||
+    kind === "fashion_tryon" ||
+    kind === "anime_drama" ||
+    kind === "audio_extract"
+  );
+}
 
 const sharesList = computed<ColabOneWorkflowShareSummary[]>(() =>
   Array.isArray(props.sharesState?.shares) ? props.sharesState.shares : [],
@@ -975,7 +1005,9 @@ function resetCreateForm() {
   createAllowDriveExport.value = true;
   createMoreEntitlementsOpen.value = false;
   validationError.value = "";
-  selectedWorkflowIds.value = [];
+  selectedWorkflowIds.value = scopedWorkflowEntry.value
+    ? [entryShareId(scopedWorkflowEntry.value)]
+    : [];
 }
 
 function pruneSelectedWorkflows() {
@@ -1854,6 +1886,23 @@ watch(studioEntries, () => {
   pruneSelectedWorkflows();
 });
 
+watch(
+  [
+    () => props.open,
+    () => (scopedWorkflowEntry.value ? entryShareId(scopedWorkflowEntry.value) : ""),
+  ] as const,
+  ([isOpen, scopedId], prev) => {
+    if (!isOpen) return;
+    const prevScopedId = prev?.[1] || "";
+    if (scopedId) {
+      selectedWorkflowIds.value = [scopedId];
+      validationError.value = "";
+    } else if (prevScopedId) {
+      selectedWorkflowIds.value = [];
+    }
+  },
+);
+
 watch(activeTab, (tab) => {
   if (tab !== "create") {
     cancelPendingWorkflowScroll();
@@ -2051,7 +2100,10 @@ function handleCreate() {
   if (!props.webConsoleState?.running || isMutating.value) {
     return;
   }
-  if (selectedWorkflowIds.value.length === 0) {
+  const workflowIds = scopedWorkflowEntry.value
+    ? [entryShareId(scopedWorkflowEntry.value)]
+    : [...selectedWorkflowIds.value];
+  if (workflowIds.length === 0) {
     validationError.value = t("workflowShare.errSelectWorkflow");
     scrollWorkflowSelectionIntoView();
     return;
@@ -2061,7 +2113,7 @@ function handleCreate() {
   emit("create", {
     label: labelDraft.value.trim(),
     title: titleDraft.value.trim(),
-    workflow_ids: [...selectedWorkflowIds.value],
+    workflow_ids: workflowIds,
     ttl_mode: ttlMode.value,
     allow_gpu_use: createAllowGpuUse.value,
     allow_gpu_start: createAllowGpuUse.value
@@ -2618,6 +2670,7 @@ watch(
     :keyboard="canClose && !hasInnerOverlayOpen"
     :footer="null"
     :z-index="1050"
+    :after-close="() => emit('afterClose')"
     wrap-class-name="co-workflow-share-modal-wrap"
     @cancel="requestClose"
   >
@@ -4941,8 +4994,105 @@ watch(
             class="co-ws-tab-panel co-ws-create-scroll"
             data-testid="workflow-share-create-panel"
           >
-            <!-- Workflow checklist -->
+            <!-- Single-workflow summary when opened from a workflow card quick-share button -->
             <div
+              v-if="scopedWorkflowEntry"
+              class="co-ws-section co-ws-scoped-workflow"
+              data-testid="workflow-share-scoped-workflow"
+            >
+              <div class="co-ws-section-head">
+                <span class="co-ws-section-title">
+                  {{ t("workflowShare.scopedWorkflowLabel") }}
+                </span>
+                <span class="co-ws-section-hint">
+                  {{ t("workflowShare.scopedWorkflowHint") }}
+                </span>
+              </div>
+              <div
+                class="co-ws-wf-item is-selected is-locked"
+                :data-testid="`workflow-share-scoped-${entryShareId(scopedWorkflowEntry)}`"
+              >
+                <span
+                  class="co-ws-wf-icon"
+                  :class="{
+                    'is-pipeline': isPipelineEntry(scopedWorkflowEntry),
+                  }"
+                  aria-hidden="true"
+                >
+                  <PhVideoCamera
+                    v-if="
+                      scopedWorkflowEntry.primary.pipeline?.kind ===
+                      'digital_human'
+                    "
+                    :size="16"
+                    weight="duotone"
+                  />
+                  <PhTShirt
+                    v-else-if="
+                      scopedWorkflowEntry.primary.pipeline?.kind ===
+                      'fashion_tryon'
+                    "
+                    :size="16"
+                    weight="duotone"
+                  />
+                  <PhFilmSlate
+                    v-else-if="
+                      scopedWorkflowEntry.primary.pipeline?.kind ===
+                      'anime_drama'
+                    "
+                    :size="16"
+                    weight="duotone"
+                  />
+                  <PhWaveform
+                    v-else-if="
+                      scopedWorkflowEntry.primary.pipeline?.kind ===
+                      'audio_extract'
+                    "
+                    :size="16"
+                    weight="duotone"
+                  />
+                  <PhTreeStructure v-else :size="16" weight="duotone" />
+                </span>
+                <div class="co-ws-wf-copy">
+                  <div class="co-ws-wf-head">
+                    <span class="co-ws-wf-name">
+                      {{
+                        scopedWorkflowEntry.isGroup
+                          ? t("comfy.digitalHumanUnifiedName")
+                          : tb(scopedWorkflowEntry.primary.name)
+                      }}
+                    </span>
+                    <ATag
+                      :color="
+                        scopedWorkflowEntry.isGroup ||
+                        scopedWorkflowEntry.primary.source === 'builtin'
+                          ? 'blue'
+                          : 'default'
+                      "
+                      :bordered="false"
+                      class="co-ws-wf-tag"
+                    >
+                      {{
+                        scopedWorkflowEntry.isGroup ||
+                        scopedWorkflowEntry.primary.source === "builtin"
+                          ? t("comfy.sourceBuiltin")
+                          : t("comfy.sourceCustom")
+                      }}
+                    </ATag>
+                  </div>
+                  <p
+                    v-if="entrySubtitle(scopedWorkflowEntry)"
+                    class="co-ws-wf-desc"
+                  >
+                    {{ entrySubtitle(scopedWorkflowEntry) }}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <!-- Workflow checklist (multi-select when opened from top toolbar or settings) -->
+            <div
+              v-else
               ref="workflowSectionRef"
               class="co-ws-section"
               :class="{ 'is-error': Boolean(validationError) }"
@@ -4996,9 +5146,7 @@ watch(
                   <span
                     class="co-ws-wf-icon"
                     :class="{
-                      'is-pipeline':
-                        entry.primary.pipeline?.kind === 'digital_human' ||
-                        entry.primary.pipeline?.kind === 'fashion_tryon',
+                      'is-pipeline': isPipelineEntry(entry),
                     }"
                     aria-hidden="true"
                   >
@@ -5010,6 +5158,20 @@ watch(
                     <PhTShirt
                       v-else-if="
                         entry.primary.pipeline?.kind === 'fashion_tryon'
+                      "
+                      :size="16"
+                      weight="duotone"
+                    />
+                    <PhFilmSlate
+                      v-else-if="
+                        entry.primary.pipeline?.kind === 'anime_drama'
+                      "
+                      :size="16"
+                      weight="duotone"
+                    />
+                    <PhWaveform
+                      v-else-if="
+                        entry.primary.pipeline?.kind === 'audio_extract'
                       "
                       :size="16"
                       weight="duotone"
@@ -6277,8 +6439,12 @@ watch(
     background-color 0.15s ease;
 }
 
-.co-ws-wf-item:hover:not(.is-disabled) {
+.co-ws-wf-item:hover:not(.is-disabled):not(.is-locked) {
   border-color: var(--co-border);
+}
+
+.co-ws-wf-item.is-locked {
+  cursor: default;
 }
 
 .co-ws-section.is-error .co-ws-empty-wf,

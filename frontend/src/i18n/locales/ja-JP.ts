@@ -1636,6 +1636,9 @@ export const jaJPMessages: ColabOneMessages = {
   "comfy.requiredFieldHint": "必須項目を入力またはアップロードしてください: {label}",
   "comfy.pipelineDigitalHumanTag": "長尺動画デジタルヒューマン",
   "comfy.openOutputsBtn": "出力結果",
+  "comfy.quickShareWorkflowBtn": "共有",
+  "comfy.quickShareWorkflowTooltip": "このワークフローをすばやく共有",
+  "comfy.quickShareWorkflowAria": "ワークフローを共有：{name}",
   "comfy.configureAndRun": "パラメータ設定",
   "comfy.paramDrawerAria": "ワークフローパラメータ設定ドロワー",
   "comfy.outputsDrawerAria": "出力結果ドロワー",
@@ -2787,6 +2790,9 @@ export const jaJPMessages: ColabOneMessages = {
   "workflowShare.selectWorkflowsLabel": "共有するワークフローを選択",
   "workflowShare.selectWorkflowsHint":
     "リンクを開いたゲストには、ここでチェックしたワークフローのみが表示・実行可能になります。",
+  "workflowShare.scopedWorkflowLabel": "共有するワークフロー",
+  "workflowShare.scopedWorkflowHint":
+    "リンクを開いたゲストには、このワークフローのみが表示・実行可能になります。",
   "workflowShare.digitalHumanGroupSub":
     "InfiniteTalk 長尺安定版と LongCat 96GB フラッグシップ版を含む",
   "workflowShare.noWorkflowsHint": "現在共有できるワークフローはありません。",

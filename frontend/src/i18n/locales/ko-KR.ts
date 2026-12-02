@@ -1633,6 +1633,9 @@ export const koKRMessages: ColabOneMessages = {
   "comfy.requiredFieldHint": "필수 항목을 먼저 입력하거나 업로드해 주세요: {label}",
   "comfy.pipelineDigitalHumanTag": "장시간 영상 디지털 휴먼",
   "comfy.openOutputsBtn": "출력 결과",
+  "comfy.quickShareWorkflowBtn": "공유",
+  "comfy.quickShareWorkflowTooltip": "이 워크플로 빠르게 공유",
+  "comfy.quickShareWorkflowAria": "워크플로 공유: {name}",
   "comfy.configureAndRun": "파라미터 설정",
   "comfy.paramDrawerAria": "워크플로 파라미터 설정 서랍",
   "comfy.outputsDrawerAria": "출력 결과 서랍",
@@ -2783,6 +2786,9 @@ export const koKRMessages: ColabOneMessages = {
   "workflowShare.selectWorkflowsLabel": "공유할 워크플로 선택",
   "workflowShare.selectWorkflowsHint":
     "링크를 연 방문자는 여기에서 선택한 워크플로만 보고 실행할 수 있습니다.",
+  "workflowShare.scopedWorkflowLabel": "공유할 워크플로",
+  "workflowShare.scopedWorkflowHint":
+    "링크를 연 방문자는 이 워크플로만 보고 실행할 수 있습니다.",
   "workflowShare.digitalHumanGroupSub":
     "InfiniteTalk 장편 영상 버전 및 LongCat 96GB 플래그십 버전 포함",
   "workflowShare.noWorkflowsHint": "현재 공유할 수 있는 워크플로가 없습니다.",

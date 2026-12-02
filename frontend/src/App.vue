@@ -5504,6 +5504,7 @@ const workflowSharesState = ref<ColabOneWorkflowShareListState>(
 );
 const workflowSharesLoaded = ref(false);
 const workflowShareModalOpen = ref(false);
+const workflowShareScopedWorkflowId = ref("");
 const workflowShareCreating = ref(false);
 const workflowShareRevokingId = ref("");
 const workflowShareDeletingId = ref("");
@@ -5763,6 +5764,7 @@ watch(
   ([open, allowed, expired]) => {
     if (!allowed) {
       workflowShareModalOpen.value = false;
+      workflowShareScopedWorkflowId.value = "";
     }
     if (isColabOneDesktopRuntime() || !open || !allowed || expired) {
       stopWebWorkflowSharesPoll();
@@ -5859,8 +5861,16 @@ async function handleToggleAllowShareHostAiKeys(next: boolean) {
   }
 }
 
-function openWorkflowShareModal() {
+function handleWorkflowShareModalAfterClose() {
+  if (!workflowShareModalOpen.value) {
+    workflowShareScopedWorkflowId.value = "";
+  }
+}
+
+function openWorkflowShareModal(scopedWorkflowId?: string) {
   if (!capabilities.value.can_manage_workflow_shares) return;
+  workflowShareScopedWorkflowId.value =
+    typeof scopedWorkflowId === "string" ? scopedWorkflowId.trim() : "";
   workflowShareLastCreated.value = null;
   workflowShareLastCreatedCopied.value = false;
   workflowShareModalOpen.value = true;
@@ -10801,6 +10811,7 @@ onUnmounted(() => {
       <ColabOneWorkflowShareModal
         v-if="capabilities.can_manage_workflow_shares"
         :open="workflowShareModalOpen"
+        :scoped-workflow-id="workflowShareScopedWorkflowId"
         :workflows="state.workflows || []"
         :web-console-state="effectiveWebConsoleState"
         :shares-state="workflowSharesState"
@@ -10826,6 +10837,7 @@ onUnmounted(() => {
         :last-created-copied="workflowShareLastCreatedCopied"
         :copy-link="handleWorkflowShareCopyLink"
         @update:open="workflowShareModalOpen = $event"
+        @after-close="handleWorkflowShareModalAfterClose"
         @create="handleWorkflowShareCreate"
         @revoke="handleWorkflowShareRevoke"
         @delete="handleWorkflowShareDelete"

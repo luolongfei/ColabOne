@@ -3978,9 +3978,18 @@ test("ComfyUI param drawer header overflow menu supports Escape layering, preset
   const moreMenu = page.getByTestId("comfy-workflow-more-menu");
   const scriptInput = paramDrawer.locator("#comfy-field-pipeline_script_text");
 
-  // 1. Opening the overflow menu and pressing Escape closes only the menu, leaving the drawer open.
+  // 1. Opening the overflow menu stays open across live snapshot refreshes, and pressing Escape closes only the menu, leaving the drawer open.
   await expect(moreBtn.getByTestId("comfy-drawer-more-dot")).toHaveCount(0);
   await moreBtn.click();
+  await expect(moreMenu).toBeVisible();
+  await page.evaluate(() => {
+    const s = (window as any).__state;
+    s.runtime.gpu = {
+      ...(s.runtime.gpu || {}),
+      used_mib: ((s.runtime.gpu && s.runtime.gpu.used_mib) || 1024) + 128,
+    };
+  });
+  await page.waitForTimeout(1400);
   await expect(moreMenu).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(moreMenu).toBeHidden();
@@ -4028,6 +4037,16 @@ test("ComfyUI param drawer header overflow menu supports Escape layering, preset
     .getByRole("button", { name: "删除" });
   await deleteTrigger.click();
   const popconfirm = moreMenu.locator(".ant-popconfirm");
+  await expect(popconfirm).toBeVisible();
+  await page.evaluate(() => {
+    const s = (window as any).__state;
+    s.runtime.gpu = {
+      ...(s.runtime.gpu || {}),
+      used_mib: ((s.runtime.gpu && s.runtime.gpu.used_mib) || 1024) + 256,
+    };
+  });
+  await page.waitForTimeout(1400);
+  await expect(moreMenu).toBeVisible();
   await expect(popconfirm).toBeVisible();
   const popconfirmBox = await popconfirm.boundingBox();
   expect(popconfirmBox).not.toBeNull();
