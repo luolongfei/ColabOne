@@ -1069,6 +1069,7 @@ export interface ColabOneOperation {
   retry_kind?: "capacity" | "server_busy" | "network" | string;
   allocated?: boolean;
   gpu?: string;
+  share_id?: string;
   timeout_seconds?: number;
 }
 export interface ColabOneReleaseForcePrompt {
@@ -1240,6 +1241,20 @@ export interface ColabOneFashionModelImageItem {
   revised_prompt?: string;
 }
 
+export interface ColabOneOneShotWorkflowState {
+  id: string;
+  workflow_id: string;
+  workflow_name: string;
+  target_gpu: string;
+  auto_release: boolean;
+  state: "waiting_gpu" | "mounting_drive" | "uploading" | "submitting" | "failed";
+  message: string;
+  error: string;
+  created_at?: number;
+  updated_at?: number;
+  started_new_gpu?: boolean;
+}
+
 export interface ColabOneSnapshot {
   active_endpoint?: string;
   share?: ColabOneWorkflowShareSnapshotMeta;
@@ -1288,6 +1303,7 @@ export interface ColabOneSnapshot {
     cu_expiry?: ColabOneCuExpirySummary | null;
   };
   operation: null | ColabOneOperation;
+  one_shot_workflow?: null | ColabOneOneShotWorkflowState;
   error: string;
   auth_url: string;
   drive_auth_hint?: string;
@@ -1426,6 +1442,7 @@ export const createColabOneSnapshot = (): ColabOneSnapshot => ({
   comfy_outputs: [],
   account: { logged_in: false },
   operation: null,
+  one_shot_workflow: null,
   error: "",
   auth_url: "",
   drive_auth_hint: "",

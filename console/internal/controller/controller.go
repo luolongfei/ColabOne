@@ -135,6 +135,10 @@ type ColabOneController struct {
 	cachedBuiltinTtsEngines  []map[string]any
 	upgradeAttempted         map[string]bool
 	releasePlan              *releasePlanState
+	oneShotRun               *colabOneOneShotRun
+	oneShotForceDrive        bool
+	oneShotMediaStages       map[string]*colabOneOneShotAudioStage
+	hostStartTracker         *colabOneHostStartTracker
 
 	opBusy           atomic.Bool
 	opGen            atomic.Uint64
@@ -451,6 +455,7 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 	c.loadLocalAPIOutputs()
 	c.loadOutputProvenance()
 	c.loadFashionModels()
+	c.cleanupAllOneShotTempDirs()
 	c.localTasks = make(map[string]*colabOneLocalTask)
 	c.cuUsage = NewColabOneCUUsageStore(configDir, nil)
 
@@ -515,12 +520,14 @@ func (c *ColabOneController) Close() {
 		c.driveConfirm.Set()
 		c.driveProbe.Set()
 		c.observerWake.Set()
+		c.cancelOneShotForAccountSwitchOrClose()
 		c.cancelRoot()
 		if c.cuUsage != nil {
 			_ = c.cuUsage.Flush()
 		}
 		c.closeExternalObserver("", true)
 		c.wg.Wait()
+		c.cleanupAllOneShotTempDirs()
 		c.mu.Lock()
 		var ownedDriveClient *http.Client
 		if c.driveHTTPClientOwned && c.driveHTTPClient != nil {
@@ -1334,9 +1341,11 @@ func (c *ColabOneController) Snapshot() map[string]any {
 	}
 	publicSettings["assign_proxy_enabled"] = assignProxyEnabled
 	publicSettings["allow_share_host_ai_keys"] = asBool(c.settings["allow_share_host_ai_keys"])
+	oneShotSnap := c.oneShotSnapshotLocked()
 	c.mu.Unlock()
 
 	value["settings"] = publicSettings
+	value["one_shot_workflow"] = oneShotSnap
 	maskedURL := ""
 	hasAuth := false
 	if assignProxySpec != nil {
@@ -1621,6 +1630,7 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 	c.resetOutputCacheForAccountSwitch()
 	c.resetLocalAutoExportForAccountSwitch()
 	c.resetAPIHandRefineRelayForAccountSwitch()
+	c.cancelOneShotForAccountSwitchOrClose()
 
 	var pendingLogs []pendingActivityLog
 	c.mu.Lock()
@@ -1677,6 +1687,7 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 	c.resetOutputCacheForAccountSwitch()
 	c.resetLocalAutoExportForAccountSwitch()
 	c.resetAPIHandRefineRelayForAccountSwitch()
+	c.cancelOneShotForAccountSwitchOrClose()
 
 	c.flushActivityLogs(pendingLogs)
 	c.resetMonitorToAuto(true, true)
@@ -2009,6 +2020,10 @@ func (c *ColabOneController) updateWithSessionsLocked(values map[string]any, ses
 }
 
 func (c *ColabOneController) asyncOperation(title string, fn func() error, meta map[string]any, onStart func() error) (map[string]any, error) {
+	return c.asyncOperationWithDone(title, fn, meta, onStart, nil)
+}
+
+func (c *ColabOneController) asyncOperationWithDone(title string, fn func() error, meta map[string]any, onStart func() error, onDone func(error)) (map[string]any, error) {
 	if !c.opBusy.CompareAndSwap(false, true) {
 		return nil, errors.New("请等待当前操作完成")
 	}
@@ -2032,18 +2047,22 @@ func (c *ColabOneController) asyncOperation(title string, fn func() error, meta 
 	})
 
 	started := c.spawn(func() {
+		var opErr error
 		defer func() {
 			c.Update(map[string]any{"operation": nil})
 			c.opGen.Add(1)
 			c.opBusy.Store(false)
+			if onDone != nil {
+				onDone(opErr)
+			}
 		}()
-		err := fn()
-		if err == nil {
+		opErr = fn()
+		if opErr == nil {
 			c.log(title+"：完成", "客户端", "info")
 			return
 		}
 		var cancelled *ColabOneOperationCancelled
-		if errors.As(err, &cancelled) {
+		if errors.As(opErr, &cancelled) {
 			src := cancelled.Source
 			if src == "" {
 				src = "客户端"
@@ -2052,15 +2071,15 @@ func (c *ColabOneController) asyncOperation(title string, fn func() error, meta 
 			return
 		}
 		var forceReq *colabOneReleaseForceRequiredError
-		if errors.As(err, &forceReq) {
+		if errors.As(opErr, &forceReq) {
 			c.log(truncateRunes(SafeMessage(forceReq.Error()), 300), "GPU", "warning")
 			return
 		}
 		var message string
-		if code := httpStatusCode(err); code > 0 {
+		if code := httpStatusCode(opErr); code > 0 {
 			message = fmt.Sprintf("服务返回 HTTP %d，请检查授权和配置", code)
 		} else {
-			message = truncateRunes(SafeMessage(err.Error()), 500)
+			message = truncateRunes(SafeMessage(opErr.Error()), 500)
 		}
 		c.Update(map[string]any{"error": SafeMessage(message)})
 	})
@@ -2068,6 +2087,9 @@ func (c *ColabOneController) asyncOperation(title string, fn func() error, meta 
 		c.Update(map[string]any{"operation": nil})
 		c.opGen.Add(1)
 		c.opBusy.Store(false)
+		if onDone != nil {
+			onDone(errors.New("客户端正在关闭"))
+		}
 		return nil, errors.New("客户端正在关闭")
 	}
 	return map[string]any{"ok": true}, nil
@@ -3697,7 +3719,8 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 	if targetGPU == "" {
 		targetGPU = asString(c.settings["gpu"])
 	}
-	autoDrive := asBoolDefault(c.settings, "auto_drive", true)
+	oneShotForceDrive := c.consumeOneShotForceDriveLocked()
+	autoDrive := asBoolDefault(c.settings, "auto_drive", true) || oneShotForceDrive
 	proxyEnabled := asBool(c.settings["assign_proxy_enabled"])
 	idleMin, _ := asInt(c.settings["idle_minutes"])
 	assignMaxAttempts, ok := asExactInt(c.settings["assign_max_attempts"])
@@ -4240,7 +4263,7 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 	rtIdleMin, _ := asInt(activeStartRT["idle_minutes"])
 	rtReleaseMode := normalizeColabOneReleaseMode(activeStartRT["release_mode"])
 	startSupportsReleaseModes := runtimeSupportsCapability(activeStartRT, "idle_release_modes")
-	liveAutoDrive := asBool(c.settings["auto_drive"])
+	liveAutoDrive := asBool(c.settings["auto_drive"]) || oneShotForceDrive || c.hasActiveOneShotAutoReleaseLocked()
 	c.mu.Unlock()
 	expectedRTIdle := liveIdleMin
 	if liveReleaseMode != COLABONE_RELEASE_MODE_IDLE {
@@ -4484,6 +4507,11 @@ func (c *ColabOneController) releaseEndpointWithOptions(ctx context.Context, for
 		target = activeEP
 	}
 	useExplicit := endpoint != "" && endpoint != activeEP
+	if !useExplicit {
+		c.mu.Lock()
+		c.cancelOneShotLocked(false)
+		c.mu.Unlock()
+	}
 
 	if !skipForceLog && !skipForcePrompt {
 		c.Update(map[string]any{"release_force_prompt": nil})
@@ -4755,6 +4783,14 @@ func (c *ColabOneController) ReleaseAll(ctx context.Context, planID string, forc
 	c.Update(map[string]any{"release_force_prompt": nil})
 	sessions := c.vaultSessions()
 	activeEP := c.activeEndpointFrom(sessions)
+	for _, ep := range targets {
+		if ep == activeEP && activeEP != "" {
+			c.mu.Lock()
+			c.cancelOneShotLocked(false)
+			c.mu.Unlock()
+			break
+		}
+	}
 	c.log(fmt.Sprintf("开始按确认清单停止 %d 个远端实例", len(targets)), "GPU", "info")
 	hasOwnedTarget := false
 	for _, ep := range targets {

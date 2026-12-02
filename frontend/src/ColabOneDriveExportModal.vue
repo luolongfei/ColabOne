@@ -93,7 +93,7 @@ const props = withDefaults(
   defineProps<{
     open: boolean;
     state: ColabOneSnapshot;
-    purpose?: "config" | "export" | "auto_release";
+    purpose?: "config" | "export" | "auto_release" | "one_shot";
     targetOutput?: WorkflowOutput | null;
     exporting?: boolean;
     exportResult?: ColabOneDriveExportResult | null;
@@ -122,6 +122,9 @@ const props = withDefaults(
 
 const isAutoReleasePurpose = computed(
   () => props.purpose === "auto_release" && !props.targetOutput,
+);
+const isOneShotPurpose = computed(
+  () => props.purpose === "one_shot" && !props.targetOutput,
 );
 
 const emit = defineEmits<{
@@ -389,9 +392,11 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
           {{
             targetOutput
               ? t("comfy.driveModalTitleExport")
-              : isAutoReleasePurpose
-                ? t("comfy.driveModalTitleAutoRelease")
-                : t("comfy.driveModalTitleConfig")
+              : isOneShotPurpose
+                ? t("comfy.oneShotDriveModalTitle")
+                : isAutoReleasePurpose
+                  ? t("comfy.driveModalTitleAutoRelease")
+                  : t("comfy.driveModalTitleConfig")
           }}
         </span>
         <ATag :color="statusBadge.color" class="co-drive-modal-status-tag">
@@ -632,6 +637,20 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
           show-icon
           :message="t('comfy.driveModalNeedLoginTitle')"
           :description="t('comfy.driveModalNeedLoginDesc')"
+        />
+        <AAlert
+          v-else-if="isOneShotPurpose && !state.setup.drive_authorized"
+          type="warning"
+          show-icon
+          :message="t('comfy.oneShotNeedDriveAuthTitle')"
+          :description="t('comfy.oneShotNeedDriveAuthDesc')"
+        />
+        <AAlert
+          v-else-if="isOneShotPurpose && !gpuReady"
+          type="success"
+          show-icon
+          :message="t('comfy.oneShotDriveReadyTitle')"
+          :description="t('comfy.oneShotDriveReadyDesc')"
         />
         <AAlert
           v-else-if="!gpuReady"
@@ -941,7 +960,7 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
           </AButton>
         </template>
 
-        <template v-else-if="!state.setup.colab">
+        <template v-else-if="!state.setup.colab || (isOneShotPurpose && !state.setup.drive_authorized)">
           <AButton @click="requestClose">
             {{ t("common.cancel") }}
           </AButton>

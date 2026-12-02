@@ -1248,6 +1248,18 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		_ = c.RefreshRemote(ctx, ep)
 		return res, nil
 
+	case "comfyui.one_shot.stage_media_chunk":
+		return c.handleOneShotStageMediaChunk(payload)
+
+	case "comfyui.one_shot.start":
+		return c.handleOneShotStart(ctx, payload)
+
+	case "comfyui.one_shot.set_auto_release":
+		return c.handleOneShotSetAutoRelease(ctx, payload)
+
+	case "comfyui.one_shot.cancel":
+		return c.handleOneShotCancel(payload)
+
 	case "comfyui.outputs.drive.sync":
 		return c.SyncDriveOutputs(ctx)
 
@@ -2697,34 +2709,35 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if createNew {
 			title = "新增启动远端 GPU"
 		}
-		result, err := c.asyncOperation(
-			title,
-			func() error {
-				return c.Start(c.rootCtx, createNew, gpu)
-			},
-			map[string]any{
-				"kind":              "runtime_start",
-				"cancellable":       true,
-				"cancelling":        false,
-				"waiting_retry":     false,
-				"retry_at":          0.0,
-				"allocated":         false,
-				"gpu":               targetGPU,
-				"share_id":          shareID,
-				"share_start_token": shareStartToken,
-			},
-			func() error {
-				if hasSharePolicy || shareID != "" {
+		var result map[string]any
+		if !hasSharePolicy && shareID == "" {
+			result, err = c.startHostRuntimeOp(title, createNew, gpu, targetGPU, nil)
+		} else {
+			result, err = c.asyncOperation(
+				title,
+				func() error {
+					return c.Start(c.rootCtx, createNew, gpu)
+				},
+				map[string]any{
+					"kind":              "runtime_start",
+					"cancellable":       true,
+					"cancelling":        false,
+					"waiting_retry":     false,
+					"retry_at":          0.0,
+					"allocated":         false,
+					"gpu":               targetGPU,
+					"share_id":          shareID,
+					"share_start_token": shareStartToken,
+				},
+				func() error {
 					if err := c.acceptPendingShareStart(shareID, shareStartToken, shareRelMode, shareIdleMin, payload); err != nil {
 						return err
 					}
-				} else {
-					c.clearPendingShareReleaseOverride()
-				}
-				c.startCancel.Clear()
-				return nil
-			},
-		)
+					c.startCancel.Clear()
+					return nil
+				},
+			)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -2756,10 +2769,17 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		nextOp["waiting_retry"] = false
 		nextOp["retry_at"] = 0.0
 		c.startCancel.Set()
+		var oneShotCancelled bool
+		if asTrimmedString(payload["_share_start_token"]) == "" && asTrimmedString(op["share_id"]) == "" {
+			oneShotCancelled = c.cancelOneShotLocked(true)
+		}
 		pendingLogs := c.updateLocked(map[string]any{"operation": nextOp})
 		c.mu.Unlock()
 		c.flushActivityLogs(pendingLogs)
 		c.log("已请求取消 GPU 分配", "GPU", "info")
+		if oneShotCancelled {
+			c.log("已同步取消待执行的即跑即释任务", "ComfyUI", "info")
+		}
 		return map[string]any{"ok": true, "cancelled": true}, nil
 
 	case "runtime.release":

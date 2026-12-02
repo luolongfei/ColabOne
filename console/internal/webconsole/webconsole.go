@@ -404,6 +404,8 @@ var (
 		"audio.library.save":               true,
 		"audio.library.import_output":      true,
 		"audio.extract.upload.chunk":       true,
+		"comfyui.one_shot.start":           true,
+		"comfyui.one_shot.stage_media_chunk": true,
 	}
 
 	allowedOutputMIME = map[string]string{

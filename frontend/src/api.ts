@@ -1759,6 +1759,51 @@ export async function colabOneUploadAudioExtractMedia(
   };
 }
 
+export async function colabOneStageOneShotAudioExtractMedia(
+  file: File,
+): Promise<{
+  stage_id: string;
+  filename: string;
+  sha256: string;
+}> {
+  if (file.size <= 0) {
+    throw new Error("所选音视频文件为空");
+  }
+  if (file.size > 512 * 1024 * 1024) {
+    throw new Error("单个音视频文件不能超过 512 MiB");
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const stageId = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  const sha256 = await computeFileSha256Hex(file);
+  const chunkSize = 4 * 1024 * 1024;
+  let offset = 0;
+  while (offset < file.size) {
+    const end = Math.min(file.size, offset + chunkSize);
+    const sliceBuf = await file.slice(offset, end).arrayBuffer();
+    const b64 = arrayBufferToBase64(sliceBuf);
+    await colabOneCommand("comfyui.one_shot.stage_media_chunk", {
+      stage_id: stageId,
+      filename: file.name,
+      total_size: file.size,
+      offset,
+      data: b64,
+    });
+    offset = end;
+  }
+  return {
+    stage_id: stageId,
+    filename: file.name,
+    sha256,
+  };
+}
+
 export async function colabOneAudioExtractProbe(payload: {
   media_input_id: string;
   start_sec?: number;

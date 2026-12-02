@@ -135,6 +135,7 @@ import {
   PhImages,
   PhInfo,
   PhKey,
+  PhLightning,
   PhLink,
   PhLock,
   PhMagnifyingGlassPlus,
@@ -172,6 +173,7 @@ import {
   colabOneOutputPreviewURL,
   colabOneRuntimeCapabilities,
   colabOneSaveWorkflowPreset,
+  colabOneStageOneShotAudioExtractMedia,
   colabOneWriteClipboard,
   createColabOneDefaultOutputShareListState,
   createColabOneDefaultWebConsoleState,
@@ -202,6 +204,14 @@ import {
   triggerColabOneJsonDownload,
   type ColabOneOutputsReadState,
 } from "./colabOneOutputProvenance";
+import {
+  canCancelHostGpuStartForOneShot,
+  evaluateColabOneOneShotAvailability,
+  isColabOneOneShotActive,
+  isColabOneOneShotFailed,
+  resolveColabOneOneShotTargetGpu,
+  shouldShowColabOneOneShotButton,
+} from "./colabOneOneShotWorkflow";
 import { formatColabOneCULimitValue, formatIdlePolicyLabel } from "./billing";
 import {
   COLABONE_OUTPUT_WORKFLOW_FILTER_ALL,
@@ -1895,6 +1905,7 @@ const explicitRecommendedPose3dBodyType = computed<ColabOnePose3DBodyType | null
 
 const pose3dBatchConverting = ref(false);
 const pediatricPose3dGuardModalOpen = ref(false);
+const pendingPose3dGuardMode = ref<"normal" | "one_shot">("normal");
 let releasePediatricGuardBack: (() => void) | null = null;
 
 watch(pediatricPose3dGuardModalOpen, (isOpen) => {
@@ -2408,11 +2419,13 @@ async function handleFashionBatchConvertPose3d(
 }
 
 async function handlePediatricGuardConvertAndRun() {
-  if (pose3dBatchConverting.value || submittingRun.value) return;
+  if (pose3dBatchConverting.value || submittingRun.value || submittingOneShot.value) return;
+  const runMode = pendingPose3dGuardMode.value;
   const startLoadGen = draftLoadGen;
   const startWfId = selectedWorkflowId.value;
   const res = await handleFashionBatchConvertPose3d(preferredPose3dBodyType.value);
   pediatricPose3dGuardModalOpen.value = false;
+  pendingPose3dGuardMode.value = "normal";
   if (
     disposed ||
     startLoadGen !== draftLoadGen ||
@@ -2422,12 +2435,22 @@ async function handlePediatricGuardConvertAndRun() {
   ) {
     return;
   }
+  if (runMode === "one_shot") {
+    await executeOneShotWorkflowRun(true);
+    return;
+  }
   await executeWorkflowRun(true);
 }
 
 async function handlePediatricGuardContinueAnyway() {
-  if (pose3dBatchConverting.value || submittingRun.value) return;
+  if (pose3dBatchConverting.value || submittingRun.value || submittingOneShot.value) return;
+  const runMode = pendingPose3dGuardMode.value;
   pediatricPose3dGuardModalOpen.value = false;
+  pendingPose3dGuardMode.value = "normal";
+  if (runMode === "one_shot") {
+    await executeOneShotWorkflowRun(true);
+    return;
+  }
   await executeWorkflowRun(true);
 }
 
@@ -8968,6 +8991,7 @@ async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
       fashionGarmentPhotoItems.value.length > 0 &&
       fashionPoseShots.value.length > 0;
     if (canShowExternalGuard) {
+      pendingPose3dGuardMode.value = "normal";
       pediatricPose3dGuardModalOpen.value = true;
       return;
     }
@@ -9056,6 +9080,7 @@ async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
   }
 
   if (!skipPediatricPose3dGuard && mismatchedAdultPose3dShots.value.length > 0) {
+    pendingPose3dGuardMode.value = "normal";
     pediatricPose3dGuardModalOpen.value = true;
     return;
   }
@@ -9276,6 +9301,407 @@ async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
     }
   } finally {
     submittingRun.value = false;
+  }
+}
+
+// One-shot "Run & Release" (即跑即释) workflow state & handlers
+const submittingOneShot = ref(false);
+const oneShotBusy = ref(false);
+
+const oneShotWorkflow = computed(() =>
+  isShareMode.value ? null : props.state.one_shot_workflow || null,
+);
+const oneShotWorkflowActive = computed(() =>
+  isColabOneOneShotActive(oneShotWorkflow.value),
+);
+const oneShotWorkflowFailed = computed(() =>
+  isColabOneOneShotFailed(oneShotWorkflow.value),
+);
+const oneShotTargetGpuLabel = computed(() =>
+  resolveColabOneOneShotTargetGpu({
+    operation: props.state.operation,
+    defaultGpu: props.state.settings.gpu,
+    oneShot: oneShotWorkflow.value,
+  }),
+);
+const showOneShotButton = computed(() =>
+  shouldShowColabOneOneShotButton({
+    isShareMode: isShareMode.value,
+    gpuReady: gpuReady.value,
+    isExternalApiMode: isFashionExternalApiMode.value,
+    hasSelectedWorkflow: Boolean(selectedWorkflow.value),
+  }),
+);
+const oneShotAvailability = computed(() =>
+  evaluateColabOneOneShotAvailability({
+    isShareMode: isShareMode.value,
+    gpuReady: gpuReady.value,
+    isExternalApiMode: isFashionExternalApiMode.value,
+    hasSelectedWorkflow: Boolean(selectedWorkflow.value),
+    oneShot: oneShotWorkflow.value,
+    operation: props.state.operation,
+    submitting: submittingRun.value || submittingOneShot.value,
+    uploading: hasUploadingField.value,
+  }),
+);
+const canTriggerOneShot = computed(() => oneShotAvailability.value.canClick);
+const canCancelGpuFromOneShotBanner = computed(() =>
+  canCancelHostGpuStartForOneShot(props.state.operation),
+);
+const oneShotButtonTooltip = computed(() => {
+  const { blockReason, attachingToStartingGpu } = oneShotAvailability.value;
+  if (blockReason === "uploading") {
+    return t("comfy.runBlockedUploading");
+  }
+  if (blockReason === "active_one_shot") {
+    return t("comfy.oneShotBlockedActiveTooltip");
+  }
+  if (blockReason === "operation_busy") {
+    return t("comfy.oneShotBlockedBusyTooltip");
+  }
+  if (blockReason === "submitting") {
+    return "";
+  }
+  if (!props.state.setup.colab) {
+    return t("comfy.oneShotNeedLoginTooltip");
+  }
+  if (!props.state.setup.drive_authorized) {
+    return t("comfy.oneShotNeedDriveAuthTooltip");
+  }
+  if (attachingToStartingGpu) {
+    return t("comfy.oneShotAttachTooltip", {
+      gpu: oneShotTargetGpuLabel.value,
+    });
+  }
+  return t("comfy.oneShotStartTooltip", {
+    gpu: oneShotTargetGpuLabel.value,
+  });
+});
+
+async function runOneShotWorkflow() {
+  await executeOneShotWorkflowRun(false);
+}
+
+async function executeOneShotWorkflowRun(skipPediatricPose3dGuard: boolean) {
+  if (!canTriggerOneShot.value || !selectedWorkflow.value) {
+    return;
+  }
+  if (!props.state.setup.colab || !props.state.setup.drive_authorized) {
+    openDriveSetupModal(null, false, "one_shot", false);
+    return;
+  }
+
+  mobileAutoReleasePopoverOpen.value = false;
+  drawerQueuePopoverOpen.value = false;
+  presetsPopoverOpen.value = false;
+  deletePresetConfirmId.value = "";
+  cancelVoicePreviewPrefetch();
+
+  const wf = selectedWorkflow.value;
+  const isAnimeStoryboardRun =
+    isAnimeDramaWorkflow.value &&
+    String(fieldValues.value["pipeline.work_mode"] || "").trim() ===
+      "storyboard";
+  if (
+    isAnimeStoryboardRun &&
+    !String(fieldValues.value["pipeline.episode_json"] || "").trim()
+  ) {
+    reportError(t("comfy.oneShotAnimeStoryboardUnsupported"));
+    return;
+  }
+
+  const missing = missingRequiredWorkflowFields(
+    wf,
+    fieldValues.value,
+    {},
+    { ...draftMediaMeta.value, ...pendingUploads.value },
+  );
+  if (missing.length > 0) {
+    const firstMissing = missing[0];
+    const rawMissingLabel = tb(firstMissing.label);
+    const missingLabel =
+      rawMissingLabel
+        .replace(
+          /\s*(?:[（(]\s*(?:可选|可選|選填|任意|선택|optional)\s*[）)])\s*$/i,
+          "",
+        )
+        .trim() || rawMissingLabel;
+    reportError(t("comfy.requiredFieldHint", { label: missingLabel }));
+    const isInAdvanced = fieldPartitions.value.advanced.some(
+      (f) => f.key === firstMissing.key,
+    );
+    if (isInAdvanced && !advancedExpanded.value) {
+      advancedExpanded.value = true;
+    }
+    await nextTick();
+    if (!disposed) {
+      const targetEl = document.getElementById(fieldInputId(firstMissing));
+      if (targetEl) {
+        const prefersReducedMotion = isColabOneReducedMotion();
+        (targetEl.closest(".co-comfy-field") || targetEl).scrollIntoView?.({
+          behavior: prefersReducedMotion ? "auto" : "smooth",
+          block: "center",
+        });
+        targetEl.focus();
+      }
+    }
+    return;
+  }
+
+  if (
+    isColabOneFashionCustomPosesEmpty(
+      wf,
+      fieldValues.value,
+      settledPoseMediaSlotKeys(),
+    )
+  ) {
+    reportError(t("comfy.fashionPoseEmptyError"));
+    await nextTick();
+    if (!disposed) {
+      const targetEl = document.getElementById("co-fashion-pose-studio");
+      if (targetEl) {
+        const prefersReducedMotion = isColabOneReducedMotion();
+        targetEl.scrollIntoView?.({
+          behavior: prefersReducedMotion ? "auto" : "smooth",
+          block: "center",
+        });
+        targetEl.focus();
+      }
+    }
+    return;
+  }
+
+  if (
+    !skipPediatricPose3dGuard &&
+    mismatchedAdultPose3dShots.value.length > 0
+  ) {
+    pendingPose3dGuardMode.value = "one_shot";
+    pediatricPose3dGuardModalOpen.value = true;
+    return;
+  }
+
+  let pendingAudioFile: File | null = null;
+  if (isAudioExtractWorkflow.value && audioExtractStudioRef.value) {
+    const clipCheck = audioExtractStudioRef.value.validateClipRange();
+    if (!clipCheck.valid) {
+      reportError(clipCheck.error);
+      return;
+    }
+    // Always stage the local file for a newly booting GPU (never rely on a stale remote media_input_id).
+    pendingAudioFile = audioExtractStudioRef.value.getLocalFile();
+    if (!pendingAudioFile) {
+      reportError(t("comfy.oneShotNeedAudioMedia"));
+      return;
+    }
+  }
+
+  const targetWorkflowId = wf.id;
+  flushDraftSave(wf);
+  submittingOneShot.value = true;
+  try {
+    const visibleFieldKeySet = new Set(
+      visibleFields.value.map((field) => field.key),
+    );
+    const referencedPoseMediaSlots = new Set<string>();
+    if (isFashionTryOnWorkflow.value) {
+      for (const shot of fashionPoseShots.value) {
+        if (shot.kind === "reference" || shot.kind === "pose3d") {
+          referencedPoseMediaSlots.add(shot.slot_key);
+        }
+      }
+    }
+    const activeFields = wf.fields.filter((field) => {
+      if (
+        !visibleFieldKeySet.has(field.key) &&
+        field.key !== "pipeline.audio_source"
+      ) {
+        return false;
+      }
+      if (
+        isAnimeStoryboardRun &&
+        COLABONE_ANIME_QUICK_MEDIA_KEYS.has(field.key)
+      ) {
+        return false;
+      }
+      if (isFashionTryOnWorkflow.value) {
+        const isPoseSlot =
+          COLABONE_FASHION_POSE_REF_SLOT_KEYS.includes(
+            field.key as (typeof COLABONE_FASHION_POSE_REF_SLOT_KEYS)[number],
+          ) ||
+          COLABONE_FASHION_POSE_3D_SLOT_KEYS.includes(
+            field.key as (typeof COLABONE_FASHION_POSE_3D_SLOT_KEYS)[number],
+          );
+        if (isPoseSlot && !referencedPoseMediaSlots.has(field.key)) {
+          return false;
+        }
+      }
+      return true;
+    });
+    const activeFieldKeys = new Set(activeFields.map((field) => field.key));
+
+    const draftMediaRefs: { field_key: string; workflow_id: string }[] = [];
+    const inlineMedia: { field_key: string; filename: string; data: string }[] = [];
+    const pendingUploadKeyMap: Record<string, boolean> = {};
+
+    for (const key of activeFieldKeys) {
+      // Prefer disk-persisted draft_media_refs (tiny pointer) over inline base64 to avoid
+      // re-uploading multi-megabyte media over the desktop/WebConsole bridge.
+      if (draftMediaMeta.value[key]) {
+        draftMediaRefs.push({
+          field_key: key,
+          workflow_id: resolveDraftMediaWorkflowId(key, targetWorkflowId),
+        });
+        pendingUploadKeyMap[key] = true;
+        continue;
+      }
+      const pending = pendingUploads.value[key];
+      if (pending && pending.data) {
+        inlineMedia.push({
+          field_key: key,
+          filename: pending.filename,
+          data: pending.data,
+        });
+        pendingUploadKeyMap[key] = true;
+      }
+    }
+
+    let audioExtractStage:
+      | { stage_id: string; filename: string; sha256: string }
+      | undefined;
+    if (pendingAudioFile) {
+      audioExtractStage =
+        await colabOneStageOneShotAudioExtractMedia(pendingAudioFile);
+      if (disposed || selectedWorkflowId.value !== targetWorkflowId) {
+        return;
+      }
+    }
+
+    const { overrides, inputs } = buildColabOneWorkflowOverrides(
+      wf,
+      fieldValues.value,
+      activeFields,
+      {
+        uploadedInputIds: {},
+        pendingUploadKeys: pendingUploadKeyMap,
+      },
+    );
+    if (isAudioExtractWorkflow.value) {
+      delete overrides["pipeline.media_input_id"];
+    }
+
+    const res = await colabOneCommand<{
+      ok?: boolean;
+      attached?: boolean;
+      one_shot_workflow?: { target_gpu?: string };
+    }>("comfyui.one_shot.start", {
+      workflow_id: wf.id,
+      workflow_name: wf.name,
+      overrides,
+      inputs,
+      _run_meta: {
+        workflow_name: wf.name,
+        ...(isFashionTryOnWorkflow.value && appliedFashionModelRef.value?.id
+          ? { fashion_model_id: appliedFashionModelRef.value.id }
+          : {}),
+        ...(isFashionTryOnWorkflow.value && appliedFashionModelRef.value?.name
+          ? { fashion_model_name: appliedFashionModelRef.value.name }
+          : {}),
+      },
+      draft_media_refs: draftMediaRefs,
+      inline_media: inlineMedia,
+      ...(audioExtractStage ? { audio_extract_stage: audioExtractStage } : {}),
+    });
+    if (disposed) {
+      return;
+    }
+    paramDrawerOpen.value = false;
+    emit("sync");
+    const effectiveGpu =
+      String(res?.one_shot_workflow?.target_gpu || "").trim() ||
+      oneShotTargetGpuLabel.value;
+    setNoticeKey(
+      res?.attached
+        ? "comfy.oneShotNoticeAttached"
+        : "comfy.oneShotNoticeStarted",
+      {
+        name: tb(wf.name),
+        gpu: effectiveGpu,
+      },
+    );
+  } catch (e) {
+    if (!disposed) {
+      reportError(e);
+    }
+  } finally {
+    submittingOneShot.value = false;
+  }
+}
+
+async function onOneShotAutoReleaseToggle(checked: boolean | string | number) {
+  if (isShareMode.value || oneShotBusy.value) return;
+  const next = Boolean(checked);
+  oneShotBusy.value = true;
+  try {
+    await colabOneCommand("comfyui.one_shot.set_auto_release", {
+      enabled: next,
+    });
+    if (disposed) return;
+    emit("sync");
+    setNoticeKey(
+      next
+        ? "comfy.oneShotAutoReleaseEnabledNotice"
+        : "comfy.oneShotAutoReleaseDisabledNotice",
+    );
+  } catch (e) {
+    if (!disposed) {
+      emit("sync");
+      reportError(e);
+    }
+  } finally {
+    oneShotBusy.value = false;
+  }
+}
+
+async function cancelOneShotWorkflow(cancelGpuStart: boolean) {
+  if (isShareMode.value || oneShotBusy.value) return;
+  oneShotBusy.value = true;
+  try {
+    const res = await colabOneCommand<{
+      cancelled?: boolean;
+      gpu_cancelled?: boolean;
+    }>("comfyui.one_shot.cancel", {
+      cancel_gpu_start: cancelGpuStart,
+    });
+    if (disposed) return;
+    emit("sync");
+    if (res?.cancelled) {
+      setNoticeKey(
+        res?.gpu_cancelled
+          ? "comfy.oneShotCancelledWithGpuNotice"
+          : "comfy.oneShotCancelledNotice",
+      );
+    }
+  } catch (e) {
+    if (!disposed) {
+      emit("sync");
+      reportError(e);
+    }
+  } finally {
+    oneShotBusy.value = false;
+  }
+}
+
+async function dismissOneShotErrorAlert() {
+  if (isShareMode.value) return;
+  try {
+    await colabOneCommand("comfyui.one_shot.cancel", {
+      cancel_gpu_start: false,
+    });
+    if (!disposed) {
+      emit("sync");
+    }
+  } catch {
+    // Non-fatal dismiss
   }
 }
 
@@ -11534,7 +11960,7 @@ async function deleteOutputGroup(group: ColabOneOutputGroup) {
 
 // Google Drive setup & cloud-to-cloud export modal state
 const driveModalOpen = ref(false);
-const driveModalPurpose = ref<"config" | "export" | "auto_release">("config");
+const driveModalPurpose = ref<"config" | "export" | "auto_release" | "one_shot">("config");
 const driveModalTarget = ref<WorkflowOutput | null>(null);
 const driveModalTargetGroupId = ref("");
 const driveModalAutoExport = ref(false);
@@ -12680,7 +13106,7 @@ watch(driveModalOpen, (open) => {
 function openDriveSetupModal(
   target: WorkflowOutput | null = null,
   autoExport = false,
-  purpose: "config" | "export" | "auto_release" = target ? "export" : "config",
+  purpose: "config" | "export" | "auto_release" | "one_shot" = target ? "export" : "config",
   autoArmRelease = false,
   targetGroupId = "",
 ) {
@@ -13033,6 +13459,7 @@ function openSettingsFromDriveModal() {
   if (isShareMode.value) return;
   driveModalOpen.value = false;
   outputsDrawerOpen.value = false;
+  paramDrawerOpen.value = false;
   emit("settings");
 }
 
@@ -14117,6 +14544,89 @@ defineExpose({
           </div>
         </div>
       </div>
+
+      <!-- Active One-Shot "Run & Release" status strip -->
+      <div
+        v-if="!isShareMode && oneShotWorkflowActive && oneShotWorkflow"
+        class="co-comfy-oneshot-strip"
+        :class="{ 'is-armed': oneShotWorkflow.auto_release }"
+        role="status"
+        data-testid="comfy-oneshot-strip"
+      >
+        <div class="co-comfy-oneshot-strip-left">
+          <ASpin size="small" />
+          <ATag color="blue" class="co-comfy-meta-tag">
+            {{ t("comfy.oneShotTag") }}
+          </ATag>
+          <strong class="co-comfy-oneshot-name">
+            {{ tb(oneShotWorkflow.workflow_name || oneShotWorkflow.workflow_id) }}
+          </strong>
+          <span class="co-comfy-oneshot-msg">
+            {{ tb(oneShotWorkflow.message) }}
+          </span>
+        </div>
+        <div class="co-comfy-oneshot-strip-right">
+          <ColabOneTooltip :title="t('comfy.oneShotAutoReleaseToggleTooltip')">
+            <div
+              class="co-comfy-oneshot-release-toggle"
+              data-testid="comfy-oneshot-auto-release"
+            >
+              <span>{{ t("comfy.oneShotAutoReleaseShort") }}</span>
+              <ASwitch
+                size="small"
+                :checked="Boolean(oneShotWorkflow.auto_release)"
+                :loading="oneShotBusy"
+                data-testid="comfy-oneshot-auto-release-switch"
+                @change="onOneShotAutoReleaseToggle"
+              />
+            </div>
+          </ColabOneTooltip>
+          <AButton
+            size="small"
+            :disabled="oneShotBusy"
+            data-testid="comfy-oneshot-cancel-btn"
+            @click="cancelOneShotWorkflow(false)"
+          >
+            {{ t("comfy.oneShotCancelBtn") }}
+          </AButton>
+          <AButton
+            v-if="canCancelGpuFromOneShotBanner"
+            size="small"
+            danger
+            :disabled="oneShotBusy"
+            data-testid="comfy-oneshot-cancel-gpu-btn"
+            @click="cancelOneShotWorkflow(true)"
+          >
+            {{ t("comfy.oneShotCancelWithGpuBtn") }}
+          </AButton>
+        </div>
+      </div>
+
+      <AAlert
+        v-else-if="!isShareMode && oneShotWorkflowFailed && oneShotWorkflow"
+        type="warning"
+        show-icon
+        closable
+        class="co-comfy-card-alert"
+        data-testid="comfy-oneshot-error-alert"
+        @close="dismissOneShotErrorAlert"
+      >
+        <template #message>
+          {{
+            t("comfy.oneShotFailedTitle", {
+              name: tb(
+                oneShotWorkflow.workflow_name || oneShotWorkflow.workflow_id,
+              ),
+            })
+          }}
+        </template>
+        <template #description>
+          <ColabOnePrivacyText
+            :text="tb(oneShotWorkflow.error)"
+            :context="privacyContext"
+          />
+        </template>
+      </AAlert>
 
       <!-- Post-workflow auto-release status alert (releasing / sync failure kept alive) -->
       <AAlert
@@ -16845,6 +17355,45 @@ defineExpose({
 
       <template #footer>
         <div v-if="selectedWorkflow" class="co-comfy-param-drawer-footer-shell">
+          <div
+            v-if="!isShareMode && oneShotWorkflowActive && oneShotWorkflow"
+            class="co-comfy-drawer-oneshot-banner"
+            :class="{ 'is-armed': oneShotWorkflow.auto_release }"
+            role="status"
+            data-testid="comfy-drawer-oneshot-banner"
+          >
+            <div class="co-comfy-drawer-oneshot-banner-left">
+              <ASpin size="small" />
+              <ATag color="blue" class="co-comfy-meta-tag">
+                {{ t("comfy.oneShotTag") }}
+              </ATag>
+              <span class="co-comfy-drawer-oneshot-banner-text">
+                {{ tb(oneShotWorkflow.message) }}
+              </span>
+            </div>
+            <div class="co-comfy-drawer-oneshot-banner-right">
+              <ColabOneTooltip :title="t('comfy.oneShotAutoReleaseToggleTooltip')">
+                <div class="co-comfy-oneshot-release-toggle">
+                  <span>{{ t("comfy.oneShotAutoReleaseShort") }}</span>
+                  <ASwitch
+                    size="small"
+                    :checked="Boolean(oneShotWorkflow.auto_release)"
+                    :loading="oneShotBusy"
+                    data-testid="comfy-drawer-oneshot-auto-release-switch"
+                    @change="onOneShotAutoReleaseToggle"
+                  />
+                </div>
+              </ColabOneTooltip>
+              <AButton
+                size="small"
+                :disabled="oneShotBusy"
+                data-testid="comfy-drawer-oneshot-cancel-btn"
+                @click="cancelOneShotWorkflow(false)"
+              >
+                {{ t("comfy.oneShotCancelBtn") }}
+              </AButton>
+            </div>
+          </div>
           <Transition name="co-draft-status-fade">
             <div v-if="draftStatusLabel" class="co-comfy-draft-status-bar">
               <span
@@ -17070,6 +17619,30 @@ defineExpose({
                                       })
                                     : t("comfy.addToQueue")
                                   : t("comfy.runWorkflow")
+                    }}
+                  </AButton>
+                </ColabOneTooltip>
+              </div>
+              <div
+                v-if="showOneShotButton"
+                class="co-comfy-drawer-oneshot-wrap"
+              >
+                <ColabOneTooltip :title="oneShotButtonTooltip">
+                  <AButton
+                    type="primary"
+                    class="co-comfy-drawer-oneshot-btn"
+                    :loading="submittingOneShot"
+                    :disabled="!canTriggerOneShot"
+                    data-testid="comfy-drawer-one-shot-btn"
+                    @click="runOneShotWorkflow"
+                  >
+                    <template #icon>
+                      <PhLightning :size="14" weight="fill" />
+                    </template>
+                    {{
+                      submittingOneShot
+                        ? t("common.submitting")
+                        : t("comfy.oneShotBtn")
                     }}
                   </AButton>
                 </ColabOneTooltip>
@@ -21692,6 +22265,106 @@ button.co-comfy-wf-cta:focus-visible {
   align-items: center;
 }
 
+.co-comfy-drawer-oneshot-wrap {
+  display: inline-flex;
+  align-items: center;
+}
+
+.co-comfy-oneshot-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--co-primary) 7%, var(--co-surface));
+  border: 1px solid color-mix(in srgb, var(--co-primary) 30%, var(--co-border-secondary));
+}
+
+.co-comfy-oneshot-strip.is-armed {
+  border-color: color-mix(in srgb, var(--co-primary) 42%, var(--co-border-secondary));
+}
+
+.co-comfy-oneshot-strip-left {
+  display: flex;
+  align-items: center;
+  gap: 6px 8px;
+  flex-wrap: wrap;
+  flex: 1 1 240px;
+  min-width: 0;
+  font-size: 12.5px;
+}
+
+.co-comfy-oneshot-name {
+  color: var(--co-text);
+  font-weight: 600;
+}
+
+.co-comfy-oneshot-msg {
+  color: var(--co-text-secondary);
+}
+
+.co-comfy-oneshot-strip-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.co-comfy-oneshot-release-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--co-text-secondary);
+  background: var(--co-subtle);
+  border: 1px solid var(--co-border-secondary);
+  white-space: nowrap;
+}
+
+.co-comfy-drawer-oneshot-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  background: color-mix(in srgb, var(--co-primary) 7%, var(--co-surface));
+  border: 1px solid color-mix(in srgb, var(--co-primary) 30%, var(--co-border-secondary));
+}
+
+.co-comfy-drawer-oneshot-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.co-comfy-drawer-oneshot-banner-text {
+  color: var(--co-text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-comfy-drawer-oneshot-banner-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
 .co-comfy-autorelease-strip {
   flex: 1 0 100%;
   display: flex;
@@ -23296,6 +23969,33 @@ button.co-comfy-wf-cta:focus-visible {
   }
 
   .co-comfy-drawer-run-btn :deep(> span:not(.ant-btn-icon)) {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .co-comfy-drawer-oneshot-wrap {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+  }
+
+  .co-comfy-drawer-oneshot-wrap > * {
+    width: 100% !important;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .co-comfy-drawer-oneshot-btn {
+    width: 100%;
+    min-width: 0;
+    height: 36px;
+    padding-inline: 10px !important;
+    overflow: hidden;
+  }
+
+  .co-comfy-drawer-oneshot-btn :deep(> span:not(.ant-btn-icon)) {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;

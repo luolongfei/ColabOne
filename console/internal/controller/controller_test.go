@@ -721,11 +721,18 @@ func (mockComfy) ValidateWorkflowRun(raw map[string]any) (map[string]any, error)
 	if inputs == nil {
 		inputs = map[string]any{}
 	}
-	return map[string]any{
+	out := map[string]any{
 		"workflow_id": wid,
 		"overrides":   overrides,
 		"inputs":      inputs,
-	}, nil
+	}
+	if asBool(raw["auto_release_after_sync"]) {
+		out["auto_release_after_sync"] = true
+	}
+	if asBool(raw["skip_auto_release"]) {
+		out["skip_auto_release"] = true
+	}
+	return out, nil
 }
 
 func (mockComfy) ValidateCanvasConfig(raw map[string]any) (map[string]any, error) {

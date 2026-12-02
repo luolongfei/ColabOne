@@ -1590,6 +1590,8 @@ def test_webconsole_command_body_size_limits_and_upload_allowlist():
         "audio.library.save",
         "audio.library.import_output",
         "audio.extract.upload.chunk",
+        "comfyui.one_shot.start",
+        "comfyui.one_shot.stage_media_chunk",
     }
     assert allowed_uploads == expected_uploads, (
         f"mediaUploadWebCommands mismatch: expected {sorted(expected_uploads)}, got {sorted(allowed_uploads)}"

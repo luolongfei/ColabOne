@@ -901,6 +901,7 @@ async function clearCacheGroup(groupId: string) {
 
 defineExpose({
   ensureUploadedToRemote,
+  getLocalFile: () => localFile.value,
   hasPendingLocalMedia: () =>
     Boolean(
       localFile.value &&

@@ -130,6 +130,18 @@ func TestExternalURLsAreRestricted(t *testing.T) {
 	if got := colabOneMethodTimeout("comfyui.auto_release"); got != 30*time.Second {
 		t.Fatalf("expected 30s timeout for comfyui.auto_release, got %v", got)
 	}
+	if got := colabOneMethodTimeout("comfyui.one_shot.cancel"); got != 30*time.Second {
+		t.Fatalf("expected 30s timeout for comfyui.one_shot.cancel, got %v", got)
+	}
+	if got := colabOneMethodTimeout("comfyui.one_shot.set_auto_release"); got != 30*time.Second {
+		t.Fatalf("expected 30s timeout for comfyui.one_shot.set_auto_release, got %v", got)
+	}
+	if got := colabOneMethodTimeout("comfyui.one_shot.start"); got != 300*time.Second {
+		t.Fatalf("expected 300s timeout for comfyui.one_shot.start, got %v", got)
+	}
+	if got := colabOneMethodTimeout("comfyui.one_shot.stage_media_chunk"); got != 300*time.Second {
+		t.Fatalf("expected 300s timeout for comfyui.one_shot.stage_media_chunk, got %v", got)
+	}
 }
 
 func TestValidateCanvasURL(t *testing.T) {

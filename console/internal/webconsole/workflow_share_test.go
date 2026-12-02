@@ -794,6 +794,7 @@ func TestWorkflowShareCommandWhitelistOwnershipAndSanitization(t *testing.T) {
 		"runtime.start", "runtime.release", "settings.save", "settings.hf_token",
 		"notifications.save", "notifications.test", "notifications.secret",
 		"comfyui.workflow.delete", "comfyui.auto_release", "api.key", "drive.connect",
+		"comfyui.one_shot.start", "comfyui.one_shot.cancel", "comfyui.one_shot.set_auto_release", "comfyui.one_shot.stage_media_chunk",
 		"runtime.share_policy", "runtime.share_force_release", "share.cleanup", "share.guest_config.summary", "share.runtime.snapshot",
 	} {
 		if rec := doShareCommand(t, wc.Handler(), host, dhCookie, blocked, map[string]any{}, nil); rec.Code != http.StatusForbidden {

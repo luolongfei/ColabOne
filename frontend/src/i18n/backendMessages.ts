@@ -19929,6 +19929,132 @@ const PATTERN_RULES: PatternRule[] = [
       }
     },
   },
+  {
+    when: (s) => s.includes("就绪后将自动运行工作流"),
+    re: /^等待 (.+?) 就绪后将自动运行工作流，完成后同步云盘并释放$/,
+    format: (m, locale) => {
+      const gpu = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Waiting for ${gpu} to be ready; will run automatically and release after Drive sync`;
+        case "zh-TW":
+          return `等待 ${gpu} 就緒後將自動執行工作流程，完成後同步雲端硬碟並釋放`;
+        case "zh-HK":
+          return `等待 ${gpu} 就緒後將自動執行工作流，完成後同步雲端硬碟並釋放`;
+        case "ja-JP":
+          return `${gpu} の準備完了後に自動実行し、ドライブ同期後に解放します`;
+        case "ko-KR":
+          return `${gpu} 준비 후 워크플로를 자동 실행하고 드라이브 동기화 후 해제합니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.includes("就绪后将自动运行工作流"),
+    re: /^等待 (.+?) 就绪后将自动运行工作流（完成后保留 GPU）$/,
+    format: (m, locale) => {
+      const gpu = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Waiting for ${gpu} to be ready; will run automatically and keep the GPU afterward`;
+        case "zh-TW":
+          return `等待 ${gpu} 就緒後將自動執行工作流程（完成後保留 GPU）`;
+        case "zh-HK":
+          return `等待 ${gpu} 就緒後將自動執行工作流（完成後保留 GPU）`;
+        case "ja-JP":
+          return `${gpu} の準備完了後に自動実行します（完了後も GPU を維持）`;
+        case "ko-KR":
+          return `${gpu} 준비 후 워크플로를 자동 실행합니다(완료 후 GPU 유지)`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("正在上传本地素材 ("),
+    re: /^正在上传本地素材 \((\d+)\/(\d+)\)：(.+)$/,
+    format: (m, locale) => {
+      const [, idx, total, name] = m;
+      switch (locale) {
+        case "en-US":
+          return `Uploading local media (${idx}/${total}): ${name}`;
+        case "zh-TW":
+          return `正在上傳本機素材 (${idx}/${total})：${name}`;
+        case "zh-HK":
+          return `正在上傳本機素材 (${idx}/${total})：${name}`;
+        case "ja-JP":
+          return `ローカル素材をアップロード中 (${idx}/${total}): ${name}`;
+        case "ko-KR":
+          return `로컬 미디어 업로드 중 (${idx}/${total}): ${name}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("正在上传音视频素材："),
+    re: /^正在上传音视频素材：(.+)$/,
+    format: (m, locale) => {
+      const name = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Uploading audio/video media: ${name}`;
+        case "zh-TW":
+          return `正在上傳音訊/影片素材：${name}`;
+        case "zh-HK":
+          return `正在上傳音視頻素材：${name}`;
+        case "ja-JP":
+          return `音声・動画素材をアップロード中: ${name}`;
+        case "ko-KR":
+          return `오디오/동영상 미디어 업로드 중: ${name}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("GPU 启动失败，未能自动运行工作流："),
+    re: /^GPU 启动失败，未能自动运行工作流：(.+)$/,
+    format: (m, locale) => {
+      const detail = translateInner(m[1], locale);
+      switch (locale) {
+        case "en-US":
+          return `GPU startup failed; could not auto-run workflow: ${detail}`;
+        case "zh-TW":
+          return `GPU 啟動失敗，未能自動執行工作流程：${detail}`;
+        case "zh-HK":
+          return `GPU 啟動失敗，未能自動執行工作流：${detail}`;
+        case "ja-JP":
+          return `GPU の起動に失敗したためワークフローを自動実行できませんでした: ${detail}`;
+        case "ko-KR":
+          return `GPU 시작에 실패하여 워크플로를 자동 실행하지 못했습니다: ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("自动提交工作流失败："),
+    re: /^自动提交工作流失败：(.+)$/,
+    format: (m, locale) => {
+      const detail = translateInner(m[1], locale);
+      switch (locale) {
+        case "en-US":
+          return `Failed to auto-submit workflow: ${detail}`;
+        case "zh-TW":
+          return `自動提交工作流程失敗：${detail}`;
+        case "zh-HK":
+          return `自動提交工作流失敗：${detail}`;
+        case "ja-JP":
+          return `ワークフローの自動送信に失敗しました: ${detail}`;
+        case "ko-KR":
+          return `워크플로 자동 제출 실패: ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
 ];
 
 function translateNotificationChannelName(
