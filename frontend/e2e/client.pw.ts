@@ -4022,14 +4022,34 @@ test("ComfyUI param drawer header overflow menu supports Escape layering, preset
   await expect(moreMenu).toBeHidden();
   await expect(scriptInput).toHaveValue("口播配置模板初始台词");
 
-  // 4. Nested delete Popconfirm: stays inside viewport, Escape & Cancel close only Popconfirm while keeping menu open, and confirm deletes cleanly.
+  // 4. Nested delete Popconfirm: stays inside viewport, yields active toasts below the menu so clicks never deadlock, Escape & Cancel close only Popconfirm while keeping menu open, and confirm deletes cleanly.
+  const toastHost = page.locator(".co-toast-host");
+  await expect(toastHost).toHaveAttribute("data-toast-under-popup", "false");
   await moreBtn.click();
   await expect(moreMenu).toBeVisible();
-  const menuBox = await moreMenu.boundingBox();
-  expect(menuBox).not.toBeNull();
-  expect(menuBox!.x).toBeGreaterThanOrEqual(0);
-  expect(menuBox!.y).toBeGreaterThanOrEqual(0);
-  expect(menuBox!.x + menuBox!.width).toBeLessThanOrEqual(1280);
+  await expect(toastHost).toHaveAttribute("data-toast-under-popup", "true");
+  const stackingCheck = await page.evaluate(() => {
+    const host = document.querySelector<HTMLElement>(".co-toast-host");
+    const popover = document.querySelector<HTMLElement>(
+      ".co-comfy-drawer-more-popover",
+    );
+    return {
+      toastZ: host ? Number.parseInt(getComputedStyle(host).zIndex || "0", 10) : 0,
+      popoverZ: popover
+        ? Number.parseInt(getComputedStyle(popover).zIndex || "0", 10)
+        : 0,
+    };
+  });
+  expect(stackingCheck.popoverZ).toBeGreaterThan(stackingCheck.toastZ);
+  expect(stackingCheck.toastZ).toBeGreaterThan(1160);
+
+  await expect
+    .poll(async () => {
+      const box = await moreMenu.boundingBox();
+      if (!box) return false;
+      return box.x >= 0 && box.y >= 0 && box.x + box.width <= 1280;
+    })
+    .toBe(true);
 
   const deleteTrigger = moreMenu
     .locator(".co-comfy-preset-item")
@@ -4048,11 +4068,13 @@ test("ComfyUI param drawer header overflow menu supports Escape layering, preset
   await page.waitForTimeout(1400);
   await expect(moreMenu).toBeVisible();
   await expect(popconfirm).toBeVisible();
-  const popconfirmBox = await popconfirm.boundingBox();
-  expect(popconfirmBox).not.toBeNull();
-  expect(popconfirmBox!.x).toBeGreaterThanOrEqual(0);
-  expect(popconfirmBox!.y).toBeGreaterThanOrEqual(0);
-  expect(popconfirmBox!.x + popconfirmBox!.width).toBeLessThanOrEqual(1280);
+  await expect
+    .poll(async () => {
+      const box = await popconfirm.boundingBox();
+      if (!box) return false;
+      return box.x >= 0 && box.y >= 0 && box.x + box.width <= 1280;
+    })
+    .toBe(true);
 
   await page.keyboard.press("Escape");
   await expect(popconfirm).toBeHidden();
@@ -4078,6 +4100,7 @@ test("ComfyUI param drawer header overflow menu supports Escape layering, preset
     moreMenu.getByTestId("comfy-import-config-btn").click(),
   ]);
   await expect(moreMenu).toBeHidden();
+  await expect(toastHost).toHaveAttribute("data-toast-under-popup", "false");
   const portableConfig = {
     format: "colabone.workflow_config",
     version: 1,

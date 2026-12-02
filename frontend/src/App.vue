@@ -10142,7 +10142,6 @@ onUnmounted(() => {
                   v-model:open="dockQueuePopoverOpen"
                   trigger="click"
                   placement="topRight"
-                  :z-index="1030"
                   :destroy-tooltip-on-hide="true"
                   :title="t('comfy.queueTitle')"
                   overlay-class-name="co-dock-queue-popover"

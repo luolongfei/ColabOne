@@ -2148,6 +2148,68 @@ def test_frontend_popup_z_index_above_modals_and_no_label_wrapped_selects():
         f"popover={z_popover}, popup={z_popup}, popconfirm={z_popconfirm}, tooltip={z_tooltip}"
     )
 
+    toast_ts = (src_dir / "colabOneToast.ts").read_text(encoding="utf-8")
+    m_yield = re.search(
+        r"export const COLABONE_Z_INDEX_TOAST_UNDER_POPUP\s*=\s*(\d+);",
+        toast_ts,
+    )
+    assert m_yield, "Missing COLABONE_Z_INDEX_TOAST_UNDER_POPUP in colabOneToast.ts"
+    z_toast_yield = int(m_yield.group(1))
+    assert max_modal_z < z_toast_yield < z_popover, (
+        f"Toast popup-yield layer ({z_toast_yield}) must sit strictly above max modal "
+        f"({max_modal_z}) and strictly below popover ({z_popover})"
+    )
+    toast_host_vue = (src_dir / "ColabOneToastHost.vue").read_text(encoding="utf-8")
+    m_yield_css = re.search(
+        r"\.co-toast-host\.is-under-popup\s*\{[^}]*z-index:\s*(\d+)\s*;",
+        toast_host_vue,
+        re.DOTALL,
+    )
+    assert m_yield_css and int(m_yield_css.group(1)) == z_toast_yield, (
+        "ColabOneToastHost.vue .co-toast-host.is-under-popup z-index must match "
+        f"COLABONE_Z_INDEX_TOAST_UNDER_POPUP ({z_toast_yield})"
+    )
+
+    # Interactive popups must not hardcode legacy :z-index values below COLABONE_Z_INDEX_POPOVER,
+    # otherwise they undercut modals or the toast yield layer and deadlock pointer events.
+    low_popup_z = []
+    popup_tag_open_re = re.compile(
+        r"<(APopover|APopconfirm|ADropdown|ASelect|ADatePicker)\b"
+    )
+    for vue_path in sorted(src_dir.rglob("*.vue")):
+        text = vue_path.read_text(encoding="utf-8")
+        tpl_m = re.search(r"<template>(.*)</template>", text, re.DOTALL)
+        if not tpl_m:
+            continue
+        tpl_body = tpl_m.group(1)
+        tpl_offset = tpl_m.start(1)
+        for m in popup_tag_open_re.finditer(tpl_body):
+            # Scan to the closing '>' outside quoted attribute expressions
+            idx = m.end()
+            quote = ""
+            while idx < len(tpl_body):
+                ch = tpl_body[idx]
+                if quote:
+                    if ch == quote:
+                        quote = ""
+                else:
+                    if ch in ('"', "'"):
+                        quote = ch
+                    elif ch == ">":
+                        break
+                idx += 1
+            tag_text = tpl_body[m.start() : idx + 1]
+            zi = re.search(r":z-index=\"(\d+)\"", tag_text)
+            if zi and int(zi.group(1)) < z_popover:
+                line_no = text[: tpl_offset + m.start()].count("\n") + 1
+                low_popup_z.append(
+                    f"{vue_path.relative_to(ROOT)}:{line_no} (<{m.group(1)} :z-index={zi.group(1)}>)"
+                )
+    assert low_popup_z == [], (
+        "Interactive AntD popups must inherit unified theme z-index (>= "
+        f"{z_popover}) instead of hardcoding lower :z-index overrides: {low_popup_z}"
+    )
+
     # 3. No raw native <select> elements in Vue templates (use Ant Design <ASelect> for dark/light
     # theme consistency and unified popup z-index stacking).
     raw_select_re = re.compile(r"<select\b", re.IGNORECASE)

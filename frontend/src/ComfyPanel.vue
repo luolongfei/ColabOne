@@ -15773,7 +15773,6 @@ defineExpose({
           trigger="click"
           placement="bottomRight"
           overlay-class-name="co-comfy-drawer-more-popover"
-          :z-index="1030"
           :destroy-tooltip-on-hide="true"
         >
           <template #content>
@@ -15858,7 +15857,6 @@ defineExpose({
                     :ok-text="t('common.delete')"
                     :cancel-text="t('common.cancel')"
                     :ok-button-props="{ danger: true }"
-                    :z-index="1040"
                     :destroy-tooltip-on-hide="true"
                     :get-popup-container="getDrawerMorePopupContainer"
                     :disabled="isShareMode && sharePaused"
@@ -16851,7 +16849,6 @@ defineExpose({
                 v-model:open="mobileAutoReleasePopoverOpen"
                 trigger="click"
                 placement="topLeft"
-                :z-index="1030"
                 overlay-class-name="co-comfy-mobile-autorelease-popover"
               >
                 <template #content>
@@ -16916,7 +16913,6 @@ defineExpose({
                 v-model:open="drawerQueuePopoverOpen"
                 trigger="click"
                 placement="topLeft"
-                :z-index="1030"
                 :destroy-tooltip-on-hide="true"
               >
                 <template #title>

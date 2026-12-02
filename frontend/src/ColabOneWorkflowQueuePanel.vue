@@ -259,7 +259,6 @@ function handleClearConfirm() {
           ok-type="danger"
           placement="topRight"
           :disabled="Boolean(cancellingTaskId) || clearingQueue"
-          :z-index="1060"
           :destroy-tooltip-on-hide="true"
           @confirm="handleClearConfirm"
         >

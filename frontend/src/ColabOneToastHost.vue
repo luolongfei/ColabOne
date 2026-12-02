@@ -18,6 +18,8 @@ import { t } from "./i18n";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
 import type { ColabOnePrivacyContext } from "./colabOnePrivacy";
 import {
+  COLABONE_INTERACTIVE_POPUP_SELECTOR,
+  hasColabOneVisibleInteractivePopup,
   measureColabOneTopmostOverlaySurface,
   resolveColabOneOverlayToastPlacement,
   resolveColabOneToastText,
@@ -54,6 +56,7 @@ const focusedIds = reactive(new Set<number>());
 const hostRef = ref<HTMLElement | null>(null);
 const overlayPlacement = ref<ColabOneResolvedOverlayToastPlacement | null>(null);
 const overlaySurfaceKind = ref<"modal" | "drawer" | null>(null);
+const underInteractivePopup = ref(false);
 
 const OVERLAY_CONTAINER_SELECTOR = [
   ".ant-modal-root",
@@ -90,6 +93,14 @@ function isOverlayContainerNode(node: Node | null): boolean {
   return node.matches(OVERLAY_CONTAINER_SELECTOR);
 }
 
+function isInteractivePopupNode(node: Node | null): boolean {
+  if (!node || typeof Element === "undefined" || !(node instanceof Element)) {
+    return false;
+  }
+  if (hostRef.value && hostRef.value.contains(node)) return false;
+  return node.matches(COLABONE_INTERACTIVE_POPUP_SELECTOR);
+}
+
 function isRelevantChildMutationNode(node: Node | null, parent: Node | null): boolean {
   if (!node || typeof Element === "undefined" || !(node instanceof Element)) {
     return false;
@@ -103,7 +114,43 @@ function isRelevantChildMutationNode(node: Node | null, parent: Node | null): bo
   return false;
 }
 
+function isRelevantPopupChildMutationNode(node: Node | null): boolean {
+  if (!node || typeof Element === "undefined" || !(node instanceof Element)) {
+    return false;
+  }
+  if (hostRef.value && hostRef.value.contains(node)) return false;
+  if (node.matches(COLABONE_INTERACTIVE_POPUP_SELECTOR)) return true;
+  if (node.childElementCount > 0) {
+    return Boolean(node.querySelector(COLABONE_INTERACTIVE_POPUP_SELECTOR));
+  }
+  return false;
+}
+
+function releaseHoveredToastHolds() {
+  if (hoveredIds.size === 0) return;
+  const ids = Array.from(hoveredIds);
+  hoveredIds.clear();
+  for (const id of ids) {
+    syncHoldState(id);
+  }
+}
+
+function syncInteractivePopupStacking() {
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    if (underInteractivePopup.value) underInteractivePopup.value = false;
+    return;
+  }
+  const next = hasColabOneVisibleInteractivePopup(document, window);
+  if (underInteractivePopup.value !== next) {
+    underInteractivePopup.value = next;
+    if (next) {
+      releaseHoveredToastHolds();
+    }
+  }
+}
+
 function syncTopmostOverlayPlacement() {
+  syncInteractivePopupStacking();
   if (
     props.placement !== "top" ||
     typeof window === "undefined" ||
@@ -148,7 +195,11 @@ function scheduleTopmostOverlaySync() {
 }
 
 function onOverlayMotionEnd(event: Event) {
-  if (isOverlayContainerNode(event.target as Node | null)) {
+  const target = event.target as Node | null;
+  if (isInteractivePopupNode(target)) {
+    syncInteractivePopupStacking();
+  }
+  if (isOverlayContainerNode(target)) {
     scheduleTopmostOverlaySync();
   }
 }
@@ -163,42 +214,65 @@ onMounted(() => {
   document.addEventListener("animationend", onOverlayMotionEnd, true);
   if (typeof MutationObserver !== "undefined" && document.body) {
     surfaceObserver = new MutationObserver((records) => {
+      let overlayChanged = false;
+      let popupChanged = false;
       for (const rec of records) {
         if (rec.type === "attributes") {
-          if (isOverlayContainerNode(rec.target)) {
-            scheduleTopmostOverlaySync();
-            return;
+          if (!overlayChanged && isOverlayContainerNode(rec.target)) {
+            overlayChanged = true;
           }
+          if (!popupChanged && isInteractivePopupNode(rec.target)) {
+            popupChanged = true;
+          }
+          if (overlayChanged && popupChanged) break;
           continue;
         }
         if (rec.type === "childList") {
           if (
+            !overlayChanged &&
             rec.target instanceof Element &&
             rec.target.matches(OVERLAY_PORTAL_PARENT_SELECTOR)
           ) {
-            scheduleTopmostOverlaySync();
-            return;
+            overlayChanged = true;
           }
           for (const added of rec.addedNodes) {
-            if (isRelevantChildMutationNode(added, rec.target)) {
-              scheduleTopmostOverlaySync();
-              return;
+            if (!overlayChanged && isRelevantChildMutationNode(added, rec.target)) {
+              overlayChanged = true;
+            }
+            if (!popupChanged && isRelevantPopupChildMutationNode(added)) {
+              popupChanged = true;
+            }
+            if (overlayChanged && popupChanged) break;
+          }
+          if (!(overlayChanged && popupChanged)) {
+            for (const removed of rec.removedNodes) {
+              if (
+                !overlayChanged &&
+                isRelevantChildMutationNode(removed, rec.target)
+              ) {
+                overlayChanged = true;
+              }
+              if (!popupChanged && isRelevantPopupChildMutationNode(removed)) {
+                popupChanged = true;
+              }
+              if (overlayChanged && popupChanged) break;
             }
           }
-          for (const removed of rec.removedNodes) {
-            if (isRelevantChildMutationNode(removed, rec.target)) {
-              scheduleTopmostOverlaySync();
-              return;
-            }
-          }
+          if (overlayChanged && popupChanged) break;
         }
+      }
+      if (popupChanged) {
+        syncInteractivePopupStacking();
+      }
+      if (overlayChanged) {
+        scheduleTopmostOverlaySync();
       }
     });
     surfaceObserver.observe(document.body, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["class", "style"],
+      attributeFilter: ["class", "style", "data-co-safari-inert-popup"],
     });
   }
 });
@@ -334,9 +408,13 @@ function isAssertive(item: ColabOneToastItem): boolean {
   <section
     ref="hostRef"
     class="co-toast-host"
-    :class="`is-${props.placement}`"
+    :class="[
+      `is-${props.placement}`,
+      { 'is-under-popup': underInteractivePopup },
+    ]"
     :style="hostStyle"
     :data-toast-surface="effectiveSurfaceKind"
+    :data-toast-under-popup="underInteractivePopup ? 'true' : 'false'"
     :aria-label="t('common.notificationsAria')"
   >
     <TransitionGroup name="co-toast-stack" tag="div" class="co-toast-stack">
@@ -411,6 +489,10 @@ function isAssertive(item: ColabOneToastItem): boolean {
   display: flex;
   flex-direction: column;
   align-items: center;
+}
+
+.co-toast-host.is-under-popup {
+  z-index: 1165;
 }
 
 .co-toast-host.is-top {

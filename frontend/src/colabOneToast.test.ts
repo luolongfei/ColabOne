@@ -1,14 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  COLABONE_Z_INDEX_TOAST_UNDER_POPUP,
   computeColabOneModelDrawerWidth,
   computeColabOneToastDuration,
   createColabOneToastManager,
+  hasColabOneVisibleInteractivePopup,
   isPersistentColabOneError,
   pickColabOneTopmostOverlaySurface,
   resolveColabOneOverlayToastPlacement,
   resolveColabOneToastHorizontalBounds,
   resolveColabOneToastText,
 } from "./colabOneToast";
+import { COLABONE_Z_INDEX_POPOVER } from "./colabOneTheme";
 
 describe("ColabOne toast duration & classification", () => {
   it("classifies persistent connectivity errors separately from one-shot action errors", () => {
@@ -449,5 +452,86 @@ describe("ColabOne toast horizontal bounds & drawer centering", () => {
       rightOffsetPx: 0,
       topOffsetPx: 14,
     });
+  });
+
+  it("detects visible interactive popups so passive toasts yield below open menus without blocking clicks", () => {
+    expect(COLABONE_Z_INDEX_TOAST_UNDER_POPUP).toBeGreaterThan(1160);
+    expect(COLABONE_Z_INDEX_TOAST_UNDER_POPUP).toBeLessThan(
+      COLABONE_Z_INDEX_POPOVER,
+    );
+
+    type FakePopupNode = {
+      className: string;
+      attrs?: Record<string, string>;
+      style?: Partial<CSSStyleDeclaration>;
+    };
+
+    const makeEnv = (nodes: FakePopupNode[]) => {
+      const elements = nodes.map((n) => ({
+        className: n.className,
+        getAttribute: (name: string) => n.attrs?.[name] ?? null,
+        __style: {
+          display: "block",
+          visibility: "visible",
+          pointerEvents: "auto",
+          opacity: "1",
+          ...(n.style ?? {}),
+        },
+      }));
+      const doc = {
+        querySelectorAll: () => elements,
+      } as unknown as Document;
+      const win = {
+        getComputedStyle: (el: { __style: Partial<CSSStyleDeclaration> }) =>
+          el.__style as CSSStyleDeclaration,
+      } as unknown as Window;
+      return { doc, win };
+    };
+
+    // No open interactive popups
+    const emptyEnv = makeEnv([]);
+    expect(
+      hasColabOneVisibleInteractivePopup(emptyEnv.doc, emptyEnv.win),
+    ).toBe(false);
+
+    // Hidden, leaving, display:none, pointer-events:none, and Safari-inert popups are ignored
+    const hiddenEnv = makeEnv([
+      { className: "ant-popover ant-popover-hidden" },
+      { className: "ant-popover ant-zoom-big-leave ant-zoom-big-leave-active" },
+      { className: "ant-select-dropdown ant-select-dropdown-hidden" },
+      { className: "ant-dropdown", style: { display: "none" } },
+      { className: "ant-picker-dropdown", style: { pointerEvents: "none" } },
+      {
+        className: "ant-popover",
+        attrs: { "data-co-safari-inert-popup": "1" },
+      },
+      { className: "ant-popover", style: { opacity: "0" } },
+    ]);
+    expect(
+      hasColabOneVisibleInteractivePopup(hiddenEnv.doc, hiddenEnv.win),
+    ).toBe(false);
+
+    // Open Popover / Popconfirm / Select / Dropdown immediately yields toasts
+    for (const cls of [
+      "ant-popover co-comfy-drawer-more-popover",
+      "ant-popover ant-popconfirm",
+      "ant-select-dropdown",
+      "ant-dropdown",
+      "ant-picker-dropdown",
+    ]) {
+      const env = makeEnv([{ className: cls }]);
+      expect(hasColabOneVisibleInteractivePopup(env.doc, env.win)).toBe(true);
+    }
+
+    // Frame-0 entering animation (opacity: 0 during enter-prepare/enter) still yields immediately
+    const enteringEnv = makeEnv([
+      {
+        className: "ant-popover ant-zoom-big-enter ant-zoom-big-enter-prepare",
+        style: { opacity: "0" },
+      },
+    ]);
+    expect(
+      hasColabOneVisibleInteractivePopup(enteringEnv.doc, enteringEnv.win),
+    ).toBe(true);
   });
 });

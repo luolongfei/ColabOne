@@ -767,7 +767,6 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
             v-model:open="mobileMoreOpen"
             trigger="click"
             placement="topLeft"
-            :z-index="1080"
             overlay-class-name="co-drive-mobile-more-popover"
           >
             <template #content>
@@ -837,7 +836,6 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
             v-model:open="mobileMoreOpen"
             trigger="click"
             placement="topLeft"
-            :z-index="1080"
             overlay-class-name="co-drive-mobile-more-popover"
           >
             <template #content>

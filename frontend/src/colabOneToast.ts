@@ -48,6 +48,20 @@ export const COLABONE_MODEL_DRAWER_MAX_WIDTH = 720;
 export const COLABONE_MODEL_DRAWER_GUTTER = 48;
 export const COLABONE_MOBILE_FULL_DRAWER_BREAKPOINT = 560;
 export const COLABONE_DRAWER_TOAST_TOP_FALLBACK_PX = 68;
+/**
+ * Stacking layer for passive toasts while an interactive transient popup
+ * (Popover / Popconfirm / Dropdown / Select / DatePicker) is visibly open.
+ * Stays strictly above every modal & drawer (1000..1160) and strictly below
+ * every unified Ant Design popup (1175..1195) so passive toasts never block
+ * menu clicks or deadlock on hover-pause over an open menu item.
+ */
+export const COLABONE_Z_INDEX_TOAST_UNDER_POPUP = 1165;
+export const COLABONE_INTERACTIVE_POPUP_SELECTOR = [
+  ".ant-popover",
+  ".ant-dropdown",
+  ".ant-select-dropdown",
+  ".ant-picker-dropdown",
+].join(", ");
 
 export interface ColabOneToastHorizontalBounds {
   leftOffsetPx: number;
@@ -76,6 +90,52 @@ const COLABONE_ANT_LEAVE_CLASS_RE =
   /\bant-[\w-]+-leave(?:-(?:active|to|prepare|start))?\b/;
 const COLABONE_ANT_ENTER_CLASS_RE =
   /\bant-[\w-]+-(?:enter|appear)(?:-(?:active|to|prepare|start))?\b/;
+const COLABONE_INTERACTIVE_POPUP_HIDDEN_RE =
+  /\bant-(?:popover|dropdown|select-dropdown|picker-dropdown)-hidden\b/;
+
+/**
+ * Reports whether any user-opened interactive transient popup (Popover,
+ * Popconfirm, Dropdown, Select menu, or DatePicker popup) is currently open
+ * and interactive. Passive hover tooltips (.ant-tooltip) are excluded.
+ */
+export function hasColabOneVisibleInteractivePopup(
+  doc?: Document | null,
+  win?: Window | null,
+): boolean {
+  const targetWin = win ?? (typeof window !== "undefined" ? window : null);
+  const targetDoc = doc ?? targetWin?.document ?? null;
+  if (!targetWin || !targetDoc) return false;
+
+  const popups = targetDoc.querySelectorAll<HTMLElement>(
+    COLABONE_INTERACTIVE_POPUP_SELECTOR,
+  );
+  for (const el of popups) {
+    const cls = typeof el.className === "string" ? el.className : "";
+    if (
+      COLABONE_INTERACTIVE_POPUP_HIDDEN_RE.test(cls) ||
+      COLABONE_ANT_LEAVE_CLASS_RE.test(cls) ||
+      el.getAttribute("data-co-safari-inert-popup") === "1"
+    ) {
+      continue;
+    }
+    const style = targetWin.getComputedStyle(el);
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      style.pointerEvents === "none"
+    ) {
+      continue;
+    }
+    if (
+      !COLABONE_ANT_ENTER_CLASS_RE.test(cls) &&
+      Number.parseFloat(style.opacity || "1") <= 0.01
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
 
 function clamp(min: number, value: number, max: number): number {
   return Math.min(max, Math.max(min, value));
