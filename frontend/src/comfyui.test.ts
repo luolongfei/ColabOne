@@ -11,8 +11,10 @@ import {
   COLABONE_FASHION_MAX_REFS_PER_GROUP,
   COLABONE_FASHION_POSE_REF_SLOT_KEYS,
   COLABONE_FASHION_POSE_SHOTS_KEY,
+  COLABONE_FASHION_SOTA_DEFAULTS,
   COLABONE_LEGACY_VISUAL_PROMPTS,
   COLABONE_VOICE_PRESET_ID_RE,
+  applyColabOneFashionSotaDefaults,
   buildColabOneDigitalHumanEngineSpecBadges,
   buildColabOneStudioEntrySpecBadges,
   buildColabOneStudioWorkflowEntries,
@@ -6274,23 +6276,56 @@ describe("unified digital human workflow helpers", () => {
       expect(fashionEntry).toBeDefined();
       expect(fashionEntry?.isGroup).toBe(false);
 
-      // Dynamic preflight reflects auto BF16/INT8 + RMBG 3.0 toggle accurately
+      // Dynamic preflight reflects auto BF16/INT8 + RMBG 3.0 + default Qwen-Edit-2511 hand refiner accurately
       const bf16Rmbg = resolveColabOneFashionPreflight(defaults, 98304);
       expect(bf16Rmbg.precision).toBe("bf16");
       expect(bf16Rmbg.minVramMib).toBe(65536);
-      expect(bf16Rmbg.minDiskMib).toBeGreaterThan(90_000);
+      expect(bf16Rmbg.minDiskMib).toBeGreaterThan(120_000);
 
       const int8Rmbg = resolveColabOneFashionPreflight(defaults, 24576);
       expect(int8Rmbg.precision).toBe("int8");
       expect(int8Rmbg.minVramMib).toBe(22528);
-      expect(int8Rmbg.minDiskMib).toBeGreaterThan(50_000);
-      expect(int8Rmbg.minDiskMib).toBeLessThan(56_000);
+      expect(int8Rmbg.minDiskMib).toBeGreaterThan(80_000);
+      expect(int8Rmbg.minDiskMib).toBeLessThan(86_000);
 
-      const int8CropOnly = resolveColabOneFashionPreflight(
-        { ...defaults, "pipeline.garment_cleanup": "crop_only" },
+      // Disabling hand guard (or using local API refiner) drops the 30 GB secondary refiner weights
+      const int8NoRefiner = resolveColabOneFashionPreflight(
+        { ...defaults, "pipeline.hand_proportion_guard": "off" },
         24576,
       );
-      expect(int8CropOnly.minDiskMib).toBeLessThan(44_000);
+      expect(int8NoRefiner.minDiskMib).toBeGreaterThan(50_000);
+      expect(int8NoRefiner.minDiskMib).toBeLessThan(56_000);
+
+      const int8CropOnlyNoRefiner = resolveColabOneFashionPreflight(
+        {
+          ...defaults,
+          "pipeline.garment_cleanup": "crop_only",
+          "pipeline.hand_refiner_engine": "api_openai",
+        },
+        24576,
+      );
+      expect(int8CropOnlyNoRefiner.minDiskMib).toBeLessThan(44_000);
+
+      // Same-engine reuse: Qwen-Edit main + Qwen-Edit refiner incurs ZERO duplicate refiner download!
+      const qwenReuse = resolveColabOneFashionPreflight(
+        {
+          ...defaults,
+          "pipeline.tryon_engine": "qwen_edit_2511",
+          "pipeline.hand_refiner_engine": "colab_qwen_edit",
+          "pipeline.garment_cleanup": "off",
+        },
+        24576,
+      );
+      const qwenNoGuard = resolveColabOneFashionPreflight(
+        {
+          ...defaults,
+          "pipeline.tryon_engine": "qwen_edit_2511",
+          "pipeline.hand_proportion_guard": "off",
+          "pipeline.garment_cleanup": "off",
+        },
+        24576,
+      );
+      expect(qwenReuse.modelBytes).toBe(qwenNoGuard.modelBytes);
 
       const forcedBf16On24G = resolveColabOneFashionPreflight(
         { ...defaults, "pipeline.precision_mode": "bf16" },
@@ -6643,7 +6678,36 @@ describe("unified digital human workflow helpers", () => {
 
       const defaults = defaultFieldValues(fashionWf!.fields, "zh-CN");
       expect(defaults["pipeline.tryon_engine"]).toBe("minimax_h3");
-      expect(defaults["pipeline.hand_refiner_engine"]).toBe("colab_flux2");
+      expect(defaults["pipeline.hand_proportion_guard"]).toBe("auto");
+      expect(defaults["pipeline.hand_refiner_engine"]).toBe("colab_qwen_edit");
+      expect(defaults["pipeline.garment_cleanup"]).toBe("rmbg3");
+      expect(defaults["pipeline.precision_mode"]).toBe("auto");
+
+      // Opening config drawer enforces the recommended SOTA engine/quality combo while preserving
+      // all uploaded model/garment photos, audience, poses, scene, and aspect ratio!
+      const staleDraftValues: Record<string, string | number | boolean> = {
+        ...defaults,
+        "1.image": "child_model.png",
+        "2.image": "blue_velvet_dress.png",
+        "pipeline.model_audience": "kids_young",
+        "pipeline.scene_preset": "outdoor_garden",
+        "pipeline.tryon_engine": "flux2_dev",
+        "pipeline.garment_cleanup": "off",
+        "pipeline.precision_mode": "int8",
+        "pipeline.hand_proportion_guard": "always",
+        "pipeline.hand_refiner_engine": "colab_flux2",
+      };
+      const enforced = applyColabOneFashionSotaDefaults(
+        fashionWf!.fields,
+        staleDraftValues,
+      );
+      for (const [k, v] of Object.entries(COLABONE_FASHION_SOTA_DEFAULTS)) {
+        expect(enforced[k]).toBe(v);
+      }
+      expect(enforced["1.image"]).toBe("child_model.png");
+      expect(enforced["2.image"]).toBe("blue_velvet_dress.png");
+      expect(enforced["pipeline.model_audience"]).toBe("kids_young");
+      expect(enforced["pipeline.scene_preset"]).toBe("outdoor_garden");
 
       const tryonEngineField = fashionWf!.fields.find(
         (f) => f.key === "pipeline.tryon_engine",
@@ -6660,8 +6724,8 @@ describe("unified digital human workflow helpers", () => {
       );
       expect(handRefinerField?.group).toBe("advanced");
       expect(handRefinerField?.options ?? []).toEqual([
-        "colab_flux2",
         "colab_qwen_edit",
+        "colab_flux2",
         "colab_minimax",
         "api_openai",
         "api_volcengine",
@@ -6686,6 +6750,9 @@ describe("unified digital human workflow helpers", () => {
       ]) {
         expect(comfyPanelSrc).toContain(`"${engineId}"`);
       }
+      expect(comfyPanelSrc).toContain("applyColabOneFashionSotaDefaults");
+      expect(comfyPanelSrc).toContain("preserveEngines: true");
+      expect(comfyPanelSrc).toContain("syncFashionRunEngineFromConfig");
       expect(comfyPanelSrc).toContain("pipeline.tryon_engine");
       expect(comfyPanelSrc).toContain("pipeline.hand_refiner_engine");
       expect(comfyPanelSrc).toContain('"fashion.output.refine_hands"');

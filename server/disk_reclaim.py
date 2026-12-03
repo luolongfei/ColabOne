@@ -229,7 +229,7 @@ def colabone_infer_workflow_keep_set(
             if hand_guard_mode == "off":
                 effective_hand_refiner = ""
             elif hand_refiner_raw is None or not str(hand_refiner_raw).strip():
-                effective_hand_refiner = "colab_flux2"
+                effective_hand_refiner = "colab_qwen_edit"
             else:
                 effective_hand_refiner = resolve_colabone_hand_refiner_engine(
                     hand_refiner_raw

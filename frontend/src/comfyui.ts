@@ -415,6 +415,41 @@ export function resolveColabOneWorkflowFieldDefault(
   return hasDefault ? String(field.default) : "";
 }
 
+export const COLABONE_FASHION_SOTA_DEFAULTS: Readonly<Record<string, string>> = {
+  "pipeline.tryon_engine": "minimax_h3",
+  "pipeline.garment_cleanup": "rmbg3",
+  "pipeline.precision_mode": "auto",
+  "pipeline.hand_proportion_guard": "auto",
+  "pipeline.hand_refiner_engine": "colab_qwen_edit",
+};
+
+/**
+ * Enforce the latest recommended SOTA engine/quality combination for AI Fashion Try-On
+ * whenever the configuration drawer is opened, while keeping all uploaded photos, poses,
+ * model audience, scene, and aspect ratio selections strictly intact.
+ */
+export function applyColabOneFashionSotaDefaults(
+  fields: WorkflowField[] | undefined,
+  values: Record<string, string | number | boolean>,
+): Record<string, string | number | boolean> {
+  const next: Record<string, string | number | boolean> = { ...values };
+  for (const field of fields || []) {
+    if (!hasOwn(COLABONE_FASHION_SOTA_DEFAULTS, field.key)) {
+      continue;
+    }
+    const recommended = COLABONE_FASHION_SOTA_DEFAULTS[field.key];
+    if (
+      Array.isArray(field.options) &&
+      field.options.length > 0 &&
+      !field.options.includes(recommended)
+    ) {
+      continue;
+    }
+    next[field.key] = recommended;
+  }
+  return next;
+}
+
 export function defaultFieldValues(
   fields: WorkflowField[],
   locale?: ColabOneLocale,
@@ -2054,6 +2089,14 @@ const COLABONE_FASHION_INT8_MINIMAX_BYTES =
   20_979_314_802 + 15_687_142_551 + 1_168_505_312;
 const COLABONE_FASHION_INT8_RMBG3_BYTES =
   8_408_562_474 + 4_858_559_240 + 336_211_292;
+const COLABONE_FASHION_BF16_FLUX2_BYTES =
+  35_455_599_592 + 35_584_897_447 + 336_213_556;
+const COLABONE_FASHION_FP8_FLUX2_BYTES =
+  35_455_599_592 + 18_034_640_095 + 336_213_556;
+const COLABONE_FASHION_BF16_QWEN_EDIT_BYTES =
+  40_861_031_560 + 16_584_415_576 + 253_806_246;
+const COLABONE_FASHION_INT8_QWEN_EDIT_BYTES =
+  20_499_083_824 + 9_384_670_680 + 253_806_246;
 
 export interface ColabOneFashionPreflightSpec {
   precision: "bf16" | "int8";
@@ -2087,12 +2130,87 @@ export function resolveColabOneFashionPreflight(
         .toLowerCase()
     : "rmbg3";
   const includeRmbg3 = cleanup === "rmbg3";
-  const modelBytes =
-    precision === "bf16"
-      ? COLABONE_FASHION_BF16_MINIMAX_BYTES +
-        (includeRmbg3 ? COLABONE_FASHION_BF16_RMBG3_BYTES : 0)
-      : COLABONE_FASHION_INT8_MINIMAX_BYTES +
-        (includeRmbg3 ? COLABONE_FASHION_INT8_RMBG3_BYTES : 0);
+
+  const rawTryonEngine = hasOwn(values, "pipeline.tryon_engine")
+    ? String(values?.["pipeline.tryon_engine"] ?? "minimax_h3")
+        .trim()
+        .toLowerCase()
+    : "minimax_h3";
+  const tryonEngine: "minimax_h3" | "flux2_dev" | "qwen_edit_2511" =
+    rawTryonEngine === "flux2" ||
+    rawTryonEngine === "flux2_dev" ||
+    rawTryonEngine === "colab_flux2" ||
+    rawTryonEngine === "flux.2-dev"
+      ? "flux2_dev"
+      : rawTryonEngine === "qwen_edit" ||
+          rawTryonEngine === "qwen_edit_2511" ||
+          rawTryonEngine === "colab_qwen_edit" ||
+          rawTryonEngine === "qwen-image-edit-2511"
+        ? "qwen_edit_2511"
+        : "minimax_h3";
+
+  let modelBytes =
+    tryonEngine === "flux2_dev"
+      ? precision === "bf16"
+        ? COLABONE_FASHION_BF16_FLUX2_BYTES
+        : COLABONE_FASHION_FP8_FLUX2_BYTES
+      : tryonEngine === "qwen_edit_2511"
+        ? precision === "bf16"
+          ? COLABONE_FASHION_BF16_QWEN_EDIT_BYTES
+          : COLABONE_FASHION_INT8_QWEN_EDIT_BYTES
+        : precision === "bf16"
+          ? COLABONE_FASHION_BF16_MINIMAX_BYTES
+          : COLABONE_FASHION_INT8_MINIMAX_BYTES;
+
+  if (includeRmbg3) {
+    modelBytes +=
+      precision === "bf16"
+        ? COLABONE_FASHION_BF16_RMBG3_BYTES
+        : COLABONE_FASHION_INT8_RMBG3_BYTES;
+  }
+
+  const handGuard = hasOwn(values, "pipeline.hand_proportion_guard")
+    ? String(values?.["pipeline.hand_proportion_guard"] ?? "auto")
+        .trim()
+        .toLowerCase()
+    : "auto";
+  if (handGuard !== "off") {
+    const rawRefiner = hasOwn(values, "pipeline.hand_refiner_engine")
+      ? String(values?.["pipeline.hand_refiner_engine"] ?? "colab_qwen_edit")
+          .trim()
+          .toLowerCase()
+      : "colab_qwen_edit";
+    const refiner =
+      rawRefiner === "flux2" ||
+      rawRefiner === "flux2_dev" ||
+      rawRefiner === "colab_flux2" ||
+      rawRefiner === "flux.2-dev"
+        ? "colab_flux2"
+        : rawRefiner === "minimax" ||
+            rawRefiner === "minimax_h3" ||
+            rawRefiner === "colab_minimax"
+          ? "colab_minimax"
+          : rawRefiner === "api_openai" ||
+              rawRefiner === "openai" ||
+              rawRefiner === "gpt_image"
+            ? "api_openai"
+            : rawRefiner === "api_volcengine" ||
+                rawRefiner === "volcengine" ||
+                rawRefiner === "seedream"
+              ? "api_volcengine"
+              : "colab_qwen_edit";
+    if (refiner === "colab_qwen_edit" && tryonEngine !== "qwen_edit_2511") {
+      modelBytes += COLABONE_FASHION_INT8_QWEN_EDIT_BYTES;
+    } else if (refiner === "colab_flux2" && tryonEngine !== "flux2_dev") {
+      modelBytes += COLABONE_FASHION_FP8_FLUX2_BYTES;
+    } else if (refiner === "colab_minimax" && tryonEngine !== "minimax_h3") {
+      modelBytes +=
+        precision === "bf16"
+          ? COLABONE_FASHION_BF16_MINIMAX_BYTES
+          : COLABONE_FASHION_INT8_MINIMAX_BYTES;
+    }
+  }
+
   const minVramMib =
     precision === "bf16"
       ? COLABONE_FASHION_MIN_VRAM_BF16_MIB

@@ -4761,10 +4761,10 @@
           "node_id": "pipeline",
           "input_name": "hand_refiner_engine",
           "field_type": "select",
-          "default": "colab_flux2",
+          "default": "colab_qwen_edit",
           "options": [
-            "colab_flux2",
             "colab_qwen_edit",
+            "colab_flux2",
             "colab_minimax",
             "api_openai",
             "api_volcengine"
@@ -4772,13 +4772,13 @@
           "min_value": null,
           "max_value": null,
           "step": null,
-          "description": "选择手部精修执行引擎：默认使用 Colab GPU 的 FLUX.2-dev (32B) 原生椭圆蒙版双手联合精修与对称性硬校验（若主引擎同为 FLUX.2 零显存切换）；也可选 Qwen-Image-Edit-2511 VLM 看脸修手，或本机直连 OpenAI / 火山 Seedream API 接力精修（密钥仅留本机）。",
+          "description": "选择手部精修执行引擎：默认使用 Colab GPU 的 Qwen-Image-Edit-2511 VLM（视觉看脸定比例 + 3:4 竖构图同框 + 袖口半平面硬锁 + 双手联合精修，若主引擎同为 Qwen-Edit 零显存切换）；也可选 FLUX.2-dev (32B) 原生蒙版精修，或本机直连 OpenAI / 火山 Seedream API 接力精修（密钥仅留本机）。",
           "group": "advanced",
           "required": false,
           "visible_when": null,
           "option_labels": {
-            "colab_flux2": "Colab FLUX.2-dev 32B（双手联合蒙版 + 对称锁定 · 默认推荐）",
-            "colab_qwen_edit": "Colab Qwen-Image-Edit-2511（VLM 看脸定比例 · 双手联合精修）",
+            "colab_qwen_edit": "Colab Qwen-Image-Edit-2511（VLM 看脸定比例 + 锁袖口联合精修 · 默认推荐）",
+            "colab_flux2": "Colab FLUX.2-dev 32B（双手联合蒙版 + 对称锁定）",
             "colab_minimax": "Colab MiniMax-H3（复用显存 · 免额外下载）",
             "api_openai": "本机 OpenAI API 接力精修（原生 Alpha 蒙版 · 密钥不离本机）",
             "api_volcengine": "本机火山 Seedream API 接力精修（密钥不离本机）"

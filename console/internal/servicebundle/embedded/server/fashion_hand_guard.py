@@ -4,10 +4,11 @@ Detects anatomically oversized, adult-proportioned, asymmetric, or malformed han
 child models) using lightweight CPU landmarking (MediaPipe 468-point FaceLandmarker for exact
 forehead-to-chin facial height immune to hair/tiaras, 21-point HandLandmarker, and PoseLandmarker,
 with BlazeFace / Solutions fallbacks), then refines hands via 2026 SOTA VLM-grounded engines:
-1. FLUX.2-dev (32B) native ReferenceLatent + SetLatentNoiseMask + DifferentialDiffusion joint
-   two-hand smooth-oval inpainting with bilateral symmetry enforcement (default SOTA).
-2. Qwen-Image-Edit-2511 native Qwen2.5-VL-7B multimodal + SetLatentNoiseMask + DifferentialDiffusion
-   joint two-hand smooth-oval inpainting with bilateral symmetry enforcement.
+1. Qwen-Image-Edit-2511 native Qwen2.5-VL-7B multimodal + SetLatentNoiseMask + DifferentialDiffusion
+   aspect-adaptive face-contextual joint two-hand inpainting with wrist sleeve-cuff hard lock and
+   bilateral symmetry enforcement (default SOTA).
+2. FLUX.2-dev (32B) native ReferenceLatent + SetLatentNoiseMask + DifferentialDiffusion aspect-adaptive
+   joint two-hand smooth-oval inpainting with wrist sleeve-cuff hard lock and bilateral symmetry.
 3. MiniMax-H3-Image localized crop refinement (zero-extra-download option).
 4. Audit-only metadata emission for local Go desktop 3rd-party API hand refinement
    (OpenAI native alpha-mask / Volcengine Seedream), keeping user API keys strictly on desktop.
@@ -44,8 +45,8 @@ LOGGER = logging.getLogger("colabone.fashion_hand_guard")
 
 COLABONE_HAND_GUARD_MODES: tuple[str, ...] = ("auto", "always", "off")
 COLABONE_HAND_REFINER_ENGINES: tuple[str, ...] = (
-    "colab_flux2",
     "colab_qwen_edit",
+    "colab_flux2",
     "colab_minimax",
     "api_openai",
     "api_volcengine",
@@ -57,7 +58,7 @@ COLABONE_HAND_REFINE_MIN_STEPS = 8
 COLABONE_FLUX2_HAND_STEPS = 22
 COLABONE_FLUX2_HAND_GUIDANCE = 4.5
 COLABONE_QWEN_EDIT_HAND_STEPS = 24
-COLABONE_QWEN_EDIT_HAND_CFG = 4.0
+COLABONE_QWEN_EDIT_HAND_CFG = 4.5
 COLABONE_HAND_BILATERAL_MAX_ASYMMETRY = 0.18
 COLABONE_HAND_ASSET_RETRY_COOLDOWN_S = 60.0
 
@@ -263,20 +264,20 @@ def resolve_colabone_hand_guard_mode(value: Any) -> str:
 
 
 def resolve_colabone_hand_refiner_engine(value: Any) -> str:
-    engine = str(value or "colab_flux2").strip().lower()
+    engine = str(value or "colab_qwen_edit").strip().lower()
     if engine in COLABONE_HAND_REFINER_ENGINES:
         return engine
+    if engine in ("flux2", "flux2_dev", "flux.2-dev"):
+        return "colab_flux2"
     if engine in (
-        "flux2",
-        "flux2_dev",
-        "flux.2-dev",
+        "qwen_edit",
+        "qwen_edit_2511",
+        "qwen-image-edit-2511",
         "colab_flux_fill",
         "flux_fill",
         "flux1_fill",
         "flux.1-fill-dev",
     ):
-        return "colab_flux2"
-    if engine in ("qwen_edit", "qwen_edit_2511", "qwen-image-edit-2511"):
         return "colab_qwen_edit"
     if engine in ("minimax", "minimax_h3"):
         return "colab_minimax"
@@ -284,7 +285,7 @@ def resolve_colabone_hand_refiner_engine(value: Any) -> str:
         return "api_openai"
     if engine in ("volcengine", "seedream"):
         return "api_volcengine"
-    return "colab_flux2"
+    return "colab_qwen_edit"
 
 
 def detect_colabone_hand_malformation(hand: ColabOneHandDetection) -> list[str]:
@@ -374,6 +375,10 @@ def serialize_colabone_hand_audit_meta(
                 round(float(hand.landmarks[0][0]), 1),
                 round(float(hand.landmarks[0][1]), 1),
             ]
+            kx = sum(float(hand.landmarks[i][0]) for i in (5, 9, 13, 17)) * 0.25
+            ky = sum(float(hand.landmarks[i][1]) for i in (5, 9, 13, 17)) * 0.25
+            if math.isfinite(kx) and math.isfinite(ky):
+                entry["palm_center"] = [round(kx, 1), round(ky, 1)]
         iss = issue_by_hand.get(id(hand))
         if iss is not None:
             entry["flagged"] = True
@@ -607,18 +612,21 @@ def evaluate_colabone_hand_proportions(
                 f"wide_palm_vs_face({palm_to_face:.2f}>{thresholds.max_palm_to_face:.2f})"
             )
 
-        # Long sleeves covering the wrist on a genuinely tiny side-viewed hanging hand foreshorten
-        # both palm_len and palm_width simultaneously; require truly compact length, narrow area,
-        # and narrow palm width, and cap the relaxed ratio tightly at <= 1.10 so adult-long fingers
-        # (e.g. back-view finger_to_palm >= 1.11) can NEVER slip through as severity 0.00.
+        # Long sleeves covering the wrist on a genuinely compact side-viewed/hanging child hand
+        # shorten palm_len and inflate finger_to_palm up to ~1.03-1.09 while keeping overall
+        # hand area and palm width very small. Require truly compact length (<=0.92x), narrow
+        # convex-hull area (<=0.38x), and narrow palm width (<=0.68x), and cap the relaxed
+        # ratio tightly at <= 1.095 so adult-long fingers (e.g. f2p >= 1.11 or wider hands)
+        # ALWAYS trigger with full severity.
         is_clearly_small_hand = (
             hand_to_face is not None
-            and hand_to_face <= eff_max_hand_to_face * 0.74
-            and (area_to_face is None or area_to_face <= thresholds.max_area_to_face * 0.65)
-            and (palm_to_face is None or palm_to_face <= thresholds.max_palm_to_face * 0.72)
+            and hand_to_face <= eff_max_hand_to_face * 0.92
+            and area_to_face is not None
+            and area_to_face <= thresholds.max_area_to_face * 0.38
+            and (palm_to_face is None or palm_to_face <= thresholds.max_palm_to_face * 0.68)
         )
         eff_max_finger_to_palm = (
-            min(thresholds.max_finger_to_palm * 1.24, 1.10)
+            min(thresholds.max_finger_to_palm * 1.24, 1.095)
             if is_clearly_small_hand
             else thresholds.max_finger_to_palm
         )
@@ -1054,6 +1062,54 @@ def _clamp_square_crop(
     return (x0, y0, min(img_w, x0 + side), min(img_h, y0 + side))
 
 
+def _clamp_aspect_crop(
+    img_w: int,
+    img_h: int,
+    cx: float,
+    cy: float,
+    req_w: float,
+    req_h: float,
+    *,
+    min_side: int = 512,
+    min_aspect: float = 0.62,
+    max_aspect: float = 1.60,
+) -> tuple[int, int, int, int]:
+    """Clamp a rectangular crop box within image bounds while preserving healthy diffusion aspect ratios."""
+    w = max(float(req_w), float(min(min_side, img_w)))
+    h = max(float(req_h), float(min(min_side, img_h)))
+    if h > 0.0 and (w / h) < min_aspect:
+        w = h * min_aspect
+    elif h > 0.0 and (w / h) > max_aspect:
+        h = w / max_aspect
+    iw = max(1, min(img_w, int(round(w))))
+    ih = max(1, min(img_h, int(round(h))))
+    x0 = max(0, min(img_w - iw, int(round(cx - iw * 0.5))))
+    y0 = max(0, min(img_h - ih, int(round(cy - ih * 0.5))))
+    return (x0, y0, min(img_w, x0 + iw), min(img_h, y0 + ih))
+
+
+def compute_colabone_sota_render_size(
+    crop_box: tuple[int, int, int, int],
+    *,
+    target_pixels: int = COLABONE_HAND_REFINE_RESOLUTION * COLABONE_HAND_REFINE_RESOLUTION,
+    min_dim: int = 512,
+    max_dim: int = 1408,
+) -> tuple[int, int]:
+    """Compute a 32-aligned ``(width, height)`` matching ``crop_box`` aspect ratio at ~1MP budget."""
+    x0, y0, x1, y1 = crop_box
+    cw = max(1, int(x1) - int(x0))
+    ch = max(1, int(y1) - int(y0))
+    if abs(cw - ch) <= max(cw, ch) * 0.04:
+        side = max(min_dim, min(max_dim, int(round(math.sqrt(target_pixels) / 32.0)) * 32))
+        return (side, side)
+    aspect = max(0.55, min(1.80, float(cw) / float(ch)))
+    rw = int(round(math.sqrt(float(target_pixels) * aspect) / 32.0)) * 32
+    rh = int(round(math.sqrt(float(target_pixels) / aspect) / 32.0)) * 32
+    rw = max(min_dim, min(max_dim, rw))
+    rh = max(min_dim, min(max_dim, rh))
+    return (rw, rh)
+
+
 def compute_colabone_sota_hand_crop_box(
     image_size: tuple[int, int],
     hand_bboxes: list[tuple[float, float, float, float]] | tuple[tuple[float, float, float, float], ...],
@@ -1062,16 +1118,14 @@ def compute_colabone_sota_hand_crop_box(
     min_hand_fraction: float = 0.095,
     fallback_scale: float = 3.2,
 ) -> tuple[tuple[int, int, int, int], bool]:
-    """Compute a face-contextual square crop covering 1 or 2 hands jointly whenever feasible.
+    """Compute an aspect-adaptive face-contextual crop covering 1 or 2 hands jointly whenever feasible.
 
-    Returns ``(crop_box, includes_face)``. Whenever the union of the hand(s) and unmasked face
-    fits inside a square crop where the smallest target hand still spans at least
-    ``min_hand_fraction`` of the crop side (>=97px at 1024x1024), including the face gives
-    FLUX.2-dev / Qwen-Image-Edit-2511 a live ground-truth biological age, scale, and skin anchor.
+    Returns ``(crop_box, includes_face)``. Supports portrait/landscape rectangular crops (aspect ratio
+    clamped to [0.62, 1.60]) so vertical 3:4 half-body close-ups include BOTH the model's unmasked face
+    and both hands in the same frame instead of dropping the face at a 1:1 square limit.
     """
     img_w = max(1, int(image_size[0]))
     img_h = max(1, int(image_size[1]))
-    max_side = min(img_w, img_h)
     if not hand_bboxes:
         return (0, 0, img_w, img_h), face_bbox is not None
 
@@ -1088,7 +1142,8 @@ def compute_colabone_sota_hand_crop_box(
     hands_uy0 = hy0 - pad_h
     hands_ux1 = hx1 + pad_h
     hands_uy1 = hy1 + pad_h
-    hands_req_side = max(hands_ux1 - hands_ux0, hands_uy1 - hands_uy0, max_span * 2.8)
+    hands_req_w = max(hands_ux1 - hands_ux0, max_span * 2.8)
+    hands_req_h = max(hands_uy1 - hands_uy0, max_span * 2.8)
 
     if face_bbox is not None:
         fx0, fy0, fx1, fy1 = face_bbox
@@ -1097,10 +1152,19 @@ def compute_colabone_sota_hand_crop_box(
         uy0 = min(hands_uy0, fy0 - face_span * 0.18)
         ux1 = max(hands_ux1, fx1 + face_span * 0.22)
         uy1 = max(hands_uy1, fy1 + face_span * 0.18)
-        req_side = max(ux1 - ux0, uy1 - uy0, hands_req_side)
-        if req_side <= max_side and (min_span / max(1.0, req_side)) >= min_hand_fraction:
-            crop_box = _clamp_square_crop(
-                img_w, img_h, (ux0 + ux1) * 0.5, (uy0 + uy1) * 0.5, req_side, min_side=512
+        req_w = max(ux1 - ux0, hands_req_w)
+        req_h = max(uy1 - uy0, hands_req_h)
+        min_clamped = float(min(512, img_w, img_h))
+        long_axis = max(req_w, req_h, min_clamped)
+        if req_w <= img_w and req_h <= img_h and (min_span / max(1.0, long_axis)) >= min_hand_fraction:
+            crop_box = _clamp_aspect_crop(
+                img_w,
+                img_h,
+                (ux0 + ux1) * 0.5,
+                (uy0 + uy1) * 0.5,
+                req_w,
+                req_h,
+                min_side=512,
             )
             cx0, cy0, cx1, cy1 = crop_box
             includes_face = (
@@ -1108,13 +1172,15 @@ def compute_colabone_sota_hand_crop_box(
             )
             return crop_box, includes_face
 
-    req_no_face = max(hands_ux1 - hands_ux0, hands_uy1 - hands_uy0, max_span * fallback_scale)
-    crop_box = _clamp_square_crop(
+    req_no_face_w = max(hands_ux1 - hands_ux0, max_span * fallback_scale)
+    req_no_face_h = max(hands_uy1 - hands_uy0, max_span * fallback_scale)
+    crop_box = _clamp_aspect_crop(
         img_w,
         img_h,
         (hands_ux0 + hands_ux1) * 0.5,
         (hands_uy0 + hands_uy1) * 0.5,
-        req_no_face,
+        req_no_face_w,
+        req_no_face_h,
         min_side=512,
     )
     includes_face = False
@@ -1135,7 +1201,7 @@ def group_colabone_hands_for_joint_refine(
     min_joint_fraction_with_face: float = 0.095,
     min_joint_fraction_no_face: float = 0.11,
 ) -> list[list[ColabOneHandIssue]]:
-    """Cluster 2 target hands into ONE joint two-hand pass whenever both fit cleanly in one square crop.
+    """Cluster 2 target hands into ONE joint two-hand pass whenever both fit cleanly in one crop.
 
     Joint single-pass refinement eliminates sequential adult-hand cross-contamination, overlapping
     stitch ghosting between touching hands, and asymmetric one-child/one-adult failures.
@@ -1145,7 +1211,6 @@ def group_colabone_hands_for_joint_refine(
 
     img_w = max(1, int(image_size[0]))
     img_h = max(1, int(image_size[1]))
-    max_side = min(img_w, img_h)
     bboxes = [iss.hand.bbox for iss in issues[:2]]
     spans = [max(16.0, b[2] - b[0], b[3] - b[1]) for b in bboxes]
     min_span = min(spans)
@@ -1155,8 +1220,10 @@ def group_colabone_hands_for_joint_refine(
     hx1 = max(b[2] for b in bboxes)
     hy1 = max(b[3] for b in bboxes)
     pad = max_span * 0.45
-    req_hands = max((hx1 - hx0) + pad * 2.0, (hy1 - hy0) + pad * 2.0, max_span * 2.8)
+    req_hands_w = max((hx1 - hx0) + pad * 2.0, max_span * 2.8)
+    req_hands_h = max((hy1 - hy0) + pad * 2.0, max_span * 2.8)
 
+    min_clamped = float(min(512, img_w, img_h))
     can_joint = False
     if face_bbox is not None:
         fx0, fy0, fx1, fy1 = face_bbox
@@ -1165,10 +1232,22 @@ def group_colabone_hands_for_joint_refine(
         uy0 = min(hy0 - pad, fy0 - face_span * 0.18)
         ux1 = max(hx1 + pad, fx1 + face_span * 0.22)
         uy1 = max(hy1 + pad, fy1 + face_span * 0.18)
-        req_all = max(ux1 - ux0, uy1 - uy0, req_hands)
-        if req_all <= max_side and (min_span / max(1.0, req_all)) >= min_joint_fraction_with_face:
+        req_all_w = max(ux1 - ux0, req_hands_w)
+        req_all_h = max(uy1 - uy0, req_hands_h)
+        long_all = max(req_all_w, req_all_h, min_clamped)
+        if (
+            req_all_w <= img_w
+            and req_all_h <= img_h
+            and (min_span / max(1.0, long_all)) >= min_joint_fraction_with_face
+        ):
             can_joint = True
-    if not can_joint and req_hands <= max_side and (min_span / max(1.0, req_hands)) >= min_joint_fraction_no_face:
+    long_hands = max(req_hands_w, req_hands_h, min_clamped)
+    if (
+        not can_joint
+        and req_hands_w <= img_w
+        and req_hands_h <= img_h
+        and (min_span / max(1.0, long_hands)) >= min_joint_fraction_no_face
+    ):
         can_joint = True
 
     if can_joint:
@@ -1195,27 +1274,123 @@ def compute_colabone_flux_fill_crop_box(
     return crop_box
 
 
-def _draw_smooth_hands_oval_mask(
-    mask_im,
+def _hand_wrist_palm_axis(
+    hand: ColabOneHandDetection,
+    crop_box: tuple[int, int, int, int],
+) -> tuple[float, float, float, float, float] | None:
+    """Return crop-local ``(wx, wy, ux, uy, plen)`` pointing from wrist #0 into the palm/knuckles."""
+    if len(hand.landmarks) < 21:
+        return None
+    pts = hand.landmarks
+    wx_raw, wy_raw = float(pts[0][0]), float(pts[0][1])
+    knuckle_ids = (5, 9, 13, 17)
+    kx_raw = sum(float(pts[i][0]) for i in knuckle_ids) * 0.25
+    ky_raw = sum(float(pts[i][1]) for i in knuckle_ids) * 0.25
+    if not all(math.isfinite(v) for v in (wx_raw, wy_raw, kx_raw, ky_raw)):
+        return None
+    dx = kx_raw - wx_raw
+    dy = ky_raw - wy_raw
+    plen = math.hypot(dx, dy)
+    # Require a stable wrist-to-knuckle projection so heavily foreshortened hands pointing
+    # straight toward the camera (tiny noisy plen vs wide palm) never slice the palm off.
+    min_stable_plen = max(10.0, float(hand.palm_width) * 0.35)
+    if plen < min_stable_plen:
+        return None
+    x0, y0, _, _ = crop_box
+    return (wx_raw - x0, wy_raw - y0, dx / plen, dy / plen, plen)
+
+
+def _build_hand_cuff_halfplane_keep(
+    size: tuple[int, int],
+    wx: float,
+    wy: float,
+    ux: float,
+    uy: float,
+    plen: float,
+) -> Any:
+    """Build an L-mode keep mask strictly 0 behind wrist #0 (sleeve cuff) and 255 forward on palm/fingers."""
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+    crop_w, crop_h = size
+    diag = math.hypot(float(crop_w), float(crop_h)) * 2.2
+    px, py = -uy, ux  # perpendicular to palm forward axis
+
+    def _halfplane_poly(offset: float) -> list[tuple[float, float]]:
+        bx = wx + ux * offset
+        by = wy + uy * offset
+        return [
+            (bx - px * diag, by - py * diag),
+            (bx + px * diag, by + py * diag),
+            (bx + px * diag + ux * diag, by + py * diag + uy * diag),
+            (bx - px * diag + ux * diag, by - py * diag + uy * diag),
+        ]
+
+    soft_keep = Image.new("L", (crop_w, crop_h), 0)
+    ImageDraw.Draw(soft_keep).polygon(_halfplane_poly(plen * 0.04), fill=255)
+    cuff_blur = max(2, min(5, int(round(plen * 0.045))))
+    soft_keep = soft_keep.filter(ImageFilter.GaussianBlur(radius=cuff_blur))
+
+    # Hard cut behind -0.02 * plen so velvet/fabric sleeve cuffs are guaranteed 0 even after blur.
+    hard_keep = Image.new("L", (crop_w, crop_h), 0)
+    ImageDraw.Draw(hard_keep).polygon(_halfplane_poly(-plen * 0.02), fill=255)
+    return ImageChops.multiply(soft_keep, hard_keep)
+
+
+def _build_local_cuff_exclusion_keep(
+    size: tuple[int, int],
+    wx: float,
+    wy: float,
+    ux: float,
+    uy: float,
+    plen: float,
+    palm_w: float,
+) -> Any:
+    """Build an L-mode mask that is 255 everywhere except a local sleeve-cuff box strictly behind wrist #0."""
+    from PIL import Image, ImageDraw
+
+    crop_w, crop_h = size
+    keep = Image.new("L", (crop_w, crop_h), 255)
+    px, py = -uy, ux
+    lat_half = max(palm_w, plen) * 1.65
+    back_depth = max(plen * 2.8, 120.0)
+    front_cut = -plen * 0.02
+    fx = wx + ux * front_cut
+    fy = wy + uy * front_cut
+    bx = wx - ux * back_depth
+    by = wy - uy * back_depth
+    poly = [
+        (fx - px * lat_half, fy - py * lat_half),
+        (fx + px * lat_half, fy + py * lat_half),
+        (bx + px * lat_half, by + py * lat_half),
+        (bx - px * lat_half, by - py * lat_half),
+    ]
+    ImageDraw.Draw(keep).polygon(poly, fill=0)
+    return keep
+
+
+def _build_cuff_locked_hands_oval_mask(
+    size: tuple[int, int],
     crop_box: tuple[int, int, int, int],
     hands: list[ColabOneHandDetection] | tuple[ColabOneHandDetection, ...],
     *,
     expand_factor: float = 1.0,
-) -> list[tuple[float, float, float, float]]:
-    """Draw generous smooth rounded ovals around 1 or 2 hands (with bridge when touching).
+    feather_radius: int = 0,
+    lock_sleeve_cuffs: bool = True,
+):
+    """Build a smooth oval/bridge mask across 1-2 hands with per-hand wrist sleeve-cuff hard locking.
 
-    Unlike tight 5-finger convex-hull masks that force diffusion models to trace giant adult
-    finger lengths, a generous smooth oval lets VLM-grounded models cleanly reconstruct dress
-    fabric in the outer zone and paint brand-new petite child hands inside.
-    Returns a list of ``(cx, cy, rx, ry)`` in crop-local coordinates.
+    Each hand's oval is feathered and clipped against its own wrist half-plane BEFORE unioning, so
+    long-sleeve velvet/tulle cuffs behind wrist #0 stay strictly 0 (zero fake ruffle cuffs and zero
+    blurred wrist halos) while palm, thumb, and all 5 fingers stay at full 255.
     """
-    from PIL import ImageDraw
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
     x0, y0, x1, y1 = crop_box
-    crop_w = max(1, x1 - x0)
-    crop_h = max(1, y1 - y0)
-    draw = ImageDraw.Draw(mask_im)
+    crop_w, crop_h = max(1, int(size[0])), max(1, int(size[1]))
+    combined = Image.new("L", (crop_w, crop_h), 0)
     ovals: list[tuple[float, float, float, float]] = []
+    bridge_anchors: list[tuple[float, float]] = []
+    cuff_axes: list[tuple[float, float, float, float, float, float]] = []
 
     for hand in hands:
         hx0, hy0, hx1, hy1 = hand.bbox
@@ -1224,23 +1399,71 @@ def _draw_smooth_hands_oval_mask(
         span = max(hw, hh, hand.hand_len)
         cx = ((hx0 + hx1) * 0.5) - x0
         cy = ((hy0 + hy1) * 0.5) - y0
-        rx = max(hw, span * 0.74) * 0.72 * expand_factor
-        ry = max(hh, span * 0.74) * 0.72 * expand_factor
-        rx = min(rx, crop_w * 0.44)
-        ry = min(ry, crop_h * 0.44)
-        draw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=255)
+        rx = min(max(hw, span * 0.74) * 0.72 * expand_factor, crop_w * 0.44)
+        ry = min(max(hh, span * 0.74) * 0.72 * expand_factor, crop_h * 0.44)
+
+        single = Image.new("L", (crop_w, crop_h), 0)
+        ImageDraw.Draw(single).ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=255)
+        if feather_radius > 0:
+            single = single.filter(ImageFilter.GaussianBlur(radius=feather_radius))
+
+        axis = _hand_wrist_palm_axis(hand, crop_box) if lock_sleeve_cuffs else None
+        if axis is not None:
+            wx, wy, ux, uy, plen = axis
+            cuff_keep = _build_hand_cuff_halfplane_keep((crop_w, crop_h), wx, wy, ux, uy, plen)
+            single = ImageChops.multiply(single, cuff_keep)
+            bridge_anchors.append((cx + ux * (plen * 0.08), cy + uy * (plen * 0.08)))
+            cuff_axes.append((wx, wy, ux, uy, plen, max(hand.palm_width, plen * 0.72)))
+        else:
+            bridge_anchors.append((cx, cy))
+
+        combined = ImageChops.lighter(combined, single)
         ovals.append((cx, cy, rx, ry))
 
-    # Bridge the narrow gap between two close/touching hands so zero giant adult fingertip
-    # sliver remains unmasked between them.
+    # Bridge narrow gap between two close/touching hands while respecting BOTH wrist cuff exclusions.
     if len(ovals) >= 2:
         c0x, c0y, r0x, r0y = ovals[0]
         c1x, c1y, r1x, r1y = ovals[1]
         dist = math.hypot(c1x - c0x, c1y - c0y)
         r_sum = max(r0x, r0y) + max(r1x, r1y)
         if dist <= r_sum * 1.32:
-            bridge_w = max(8, int(round(min(r0x, r0y, r1x, r1y) * 1.45)))
-            draw.line([(c0x, c0y), (c1x, c1y)], fill=255, width=bridge_w)
+            bridge = Image.new("L", (crop_w, crop_h), 0)
+            bridge_w = max(8, int(round(min(r0x, r0y, r1x, r1y) * 1.35)))
+            ImageDraw.Draw(bridge).line(
+                [bridge_anchors[0], bridge_anchors[1]], fill=255, width=bridge_w
+            )
+            if feather_radius > 0:
+                bridge = bridge.filter(ImageFilter.GaussianBlur(radius=feather_radius))
+            for wx, wy, ux, uy, plen, pw in cuff_axes:
+                local_keep = _build_local_cuff_exclusion_keep(
+                    (crop_w, crop_h), wx, wy, ux, uy, plen, pw
+                )
+                bridge = ImageChops.multiply(bridge, local_keep)
+            combined = ImageChops.lighter(combined, bridge)
+
+    return combined, ovals
+
+
+def _draw_smooth_hands_oval_mask(
+    mask_im,
+    crop_box: tuple[int, int, int, int],
+    hands: list[ColabOneHandDetection] | tuple[ColabOneHandDetection, ...],
+    *,
+    expand_factor: float = 1.0,
+) -> list[tuple[float, float, float, float]]:
+    """Draw cuff-locked smooth rounded ovals around 1 or 2 hands onto ``mask_im``."""
+    from PIL import ImageChops
+
+    built, ovals = _build_cuff_locked_hands_oval_mask(
+        mask_im.size,
+        crop_box,
+        hands,
+        expand_factor=expand_factor,
+        feather_radius=0,
+        lock_sleeve_cuffs=True,
+    )
+    merged = ImageChops.lighter(mask_im, built)
+    mask_im.paste(merged)
     return ovals
 
 
@@ -1387,23 +1610,20 @@ def prepare_colabone_sota_hand_inpaint_inputs(
     face: ColabOneFaceDetection | None = None,
     proportion_flags: list[bool] | tuple[bool, ...] | None = None,
     mask_expand: float = 1.0,
+    erase_flagged: bool = False,
 ):
-    """Build ``(input_crop_rgb, diff_mask_l)`` for 2026 SOTA FLUX.2-dev / Qwen-Image-Edit-2511 hand inpainting.
+    """Build ``(input_crop_rgb, diff_mask_l)`` for 2026 SOTA Qwen-Image-Edit-2511 / FLUX.2-dev hand inpainting.
 
-    Key design (proven empirically against real adult-hand failures):
-    - Uses a generous smooth rounded oval/capsule mask (NEVER a tight 5-finger adult stencil and
-      NEVER crude PIL-painted 3D blobs) so the VLM-grounded diffusion model freely restores garment
-      fabric across the outer zone and paints brand-new petite child hands inside.
-    - Supports 1 or 2 hands jointly in a single crop so touching/adjacent hands are painted together
-      with matched left/right scale and zero cross-hand adult contamination.
-    - For proportion-flagged hands (``is_prop=True``): cleanly erases the entire oversized hand
-      into surrounding dress/backdrop color (preserving only a tiny forearm-side cuff hem anchor
-      so wide adult wrists do not protrude) and sets DifferentialDiffusion mask to full 255.
-    - For already-petite unflagged hands (``is_prop=False``): keeps original pixels un-erased and
-      caps DifferentialDiffusion mask around ~205/255 (~0.80) so micro-skin and fingers polish cleanly
-      while preserving petite placement (and acting as a live scale anchor for the opposite hand!).
+    Key design (empirically verified on real 1728x2304 shots):
+    - Uses per-hand cuff-locked smooth oval/bridge masks (0 behind wrist #0 so velvet/tulle sleeve
+      cuffs NEVER get blurred or turn into fake white lace ruffles; full 255 across palms & fingers).
+    - Default ``erase_flagged=False`` passes 100% crisp un-erased ``orig_crop`` into VLM /
+      ReferenceLatent conditioning so zero blurry smudge fog pollutes the wrist boundary;
+      SetLatentNoiseMask already replaces the masked hand latent with clean noise!
+    - When ``erase_flagged=True`` (last-resort fallback attempt only), distal hand erasure is
+      strictly clipped by the cuff-locked mask so sleeve cuffs remain 100% crisp.
     """
-    from PIL import Image, ImageChops, ImageDraw, ImageFilter
+    from PIL import Image, ImageChops
 
     rgb_base = base_img.convert("RGB")
     x0, y0, x1, y1 = crop_box
@@ -1427,32 +1647,17 @@ def prepare_colabone_sota_hand_inpaint_inputs(
     prop_hands = [h for h, is_p in zip(hand_list, prop_flags) if is_p]
     polish_hands = [h for h, is_p in zip(hand_list, prop_flags) if not is_p]
 
-    # Step 1: Build smooth oval mask for proportion-flagged hands (full 255) & cleanly erase them.
-    prop_mask = Image.new("L", (crop_w, crop_h), 0)
-    if prop_hands:
-        _draw_smooth_hands_oval_mask(prop_mask, crop_box, prop_hands, expand_factor=mask_expand)
-
+    # Step 1: Optional cuff-locked distal erasure ONLY when explicitly requested on stubborn fallback attempts.
     input_crop = orig_crop
-    if prop_hands:
-        erase_mask = prop_mask.copy()
-        # Preserve only a compact forearm-side cuff anchor behind wrist #0 so the sleeve cuff edge
-        # stays sharp while the entire wide adult wrist, palm, and 5 fingers are 100% erased.
-        edraw = ImageDraw.Draw(erase_mask)
-        for h in prop_hands:
-            if len(h.landmarks) >= 10:
-                wx_raw, wy_raw = float(h.landmarks[0][0]), float(h.landmarks[0][1])
-                mx_raw, my_raw = float(h.landmarks[9][0]), float(h.landmarks[9][1])
-                if all(math.isfinite(v) for v in (wx_raw, wy_raw, mx_raw, my_raw)):
-                    palm_dx = mx_raw - wx_raw
-                    palm_dy = my_raw - wy_raw
-                    # Shift slightly toward the sleeve/forearm side (away from the palm/fingers).
-                    cuff_x = (wx_raw - palm_dx * 0.22) - x0
-                    cuff_y = (wy_raw - palm_dy * 0.22) - y0
-                    cuff_r = max(4.0, min(20.0, max(h.palm_len, 24.0) * 0.16))
-                    edraw.ellipse(
-                        (cuff_x - cuff_r, cuff_y - cuff_r, cuff_x + cuff_r, cuff_y + cuff_r),
-                        fill=0,
-                    )
+    if prop_hands and erase_flagged:
+        erase_mask, _ = _build_cuff_locked_hands_oval_mask(
+            (crop_w, crop_h),
+            crop_box,
+            prop_hands,
+            expand_factor=mask_expand,
+            feather_radius=0,
+            lock_sleeve_cuffs=True,
+        )
         erase_mask = _apply_face_and_border_guards_to_mask(
             erase_mask,
             img_size=rgb_base.size,
@@ -1469,16 +1674,28 @@ def prepare_colabone_sota_hand_inpaint_inputs(
             span_px=max_span,
         )
 
-    # Step 2: Build smooth DifferentialDiffusion mask (255 on erased ovals, ~205 on polish-only ovals).
-    feather_r = max(6, min(22, int(round(max_span * 0.075))))
+    # Step 2: Build cuff-locked smooth DifferentialDiffusion mask (255 on flagged ovals, ~205 on polish-only).
+    feather_r = max(6, min(20, int(round(max_span * 0.07))))
     diff_mask = Image.new("L", (crop_w, crop_h), 0)
     if prop_hands:
-        prop_soft = prop_mask.filter(ImageFilter.GaussianBlur(radius=feather_r))
+        prop_soft, _ = _build_cuff_locked_hands_oval_mask(
+            (crop_w, crop_h),
+            crop_box,
+            prop_hands,
+            expand_factor=mask_expand,
+            feather_radius=feather_r,
+            lock_sleeve_cuffs=True,
+        )
         diff_mask = ImageChops.lighter(diff_mask, prop_soft)
     if polish_hands:
-        polish_mask = Image.new("L", (crop_w, crop_h), 0)
-        _draw_smooth_hands_oval_mask(polish_mask, crop_box, polish_hands, expand_factor=0.96)
-        polish_soft = polish_mask.filter(ImageFilter.GaussianBlur(radius=feather_r))
+        polish_soft, _ = _build_cuff_locked_hands_oval_mask(
+            (crop_w, crop_h),
+            crop_box,
+            polish_hands,
+            expand_factor=0.96,
+            feather_radius=feather_r,
+            lock_sleeve_cuffs=True,
+        )
         polish_capped = polish_soft.point(lambda v: int(round((v * 205.0) / 255.0)))
         diff_mask = ImageChops.lighter(diff_mask, polish_capped)
 
@@ -1521,14 +1738,15 @@ def build_sota_hand_inpaint_prompt(
     model_audience: str,
     issues: list[ColabOneHandIssue] | tuple[ColabOneHandIssue, ...],
     *,
-    engine: str = "colab_flux2",
+    engine: str = "colab_qwen_edit",
     pose_body_type: str = "",
     includes_face_in_crop: bool = False,
     skin_polish_only: bool = False,
     compact_emphasis: bool = False,
+    erased_guide: bool = False,
     target_hand_to_face: float | None = None,
 ) -> str:
-    """Build a VLM-grounded localized hand inpainting prompt for FLUX.2-dev (32B) or Qwen-Image-Edit-2511."""
+    """Build a VLM-grounded localized hand inpainting prompt for Qwen-Image-Edit-2511 or FLUX.2-dev (32B)."""
     from .fashion_tryon import (
         is_colabone_pediatric_audience,
         resolve_colabone_effective_fashion_audience,
@@ -1600,6 +1818,13 @@ def build_sota_hand_inpaint_prompt(
             f"from {cuff_noun} with five anatomically accurate slender fingers, natural thumbs, and smooth skin"
         )
 
+    cuff_pose_lock = (
+        f" SLEEVE CUFF & NATURAL POSE LOCK: Preserve the exact original fabric, color, hem edge, and crisp boundary "
+        f"of {cuff_noun} 100% untouched; NEVER invent extra white lace, tulle ruffles, mesh trim, mist, or glowing "
+        "halos around the wrist or cuff; keep fingers gently relaxed in a natural resting posture matching the pose "
+        "(NEVER stiffly splayed forward-facing flat palms)."
+    )
+
     symmetry_clause = (
         " BILATERAL SYMMETRY LOCK (CRITICAL): Render BOTH left and right hands at STRICTLY IDENTICAL, "
         "symmetrically matched proportions, palm width, finger length, and luminous skin tone, NEVER making "
@@ -1622,18 +1847,24 @@ def build_sota_hand_inpaint_prompt(
             f"Keep EVERY pixel outside {hand_noun} (face, hair, clothing fabric, tulle, embroidery, sleeve cuffs, "
             f"lighting, shadows, and background) 100% pixel-identical to {img_ref}. "
             f"Refine {hand_noun} into {age_hand_desc} while keeping the exact petite hand size and relaxed pose."
-            f"{scale_hint}{symmetry_clause} "
+            f"{scale_hint}{cuff_pose_lock}{symmetry_clause} "
             "Photorealistic editorial studio lens focus, zero extra or fused fingers, zero dark contour halos, zero text."
         )
+
+    region_intro = (
+        f"Inside the softly smoothed area below {cuff_noun}, paint brand-new {age_hand_desc}"
+        if erased_guide
+        else f"Inside the masked region below {cuff_noun}, replace the oversized hand(s) with brand-new {age_hand_desc}"
+    )
 
     return (
         f"Localized surgical studio photography inpainting strictly inside the masked region of {img_ref}. "
         f"{face_anchor}"
         f"Keep EVERY pixel outside the masked region (face, expression, hair, dress bodice, velvet/tulle texture, "
         f"embroidery, sleeve cuffs, background bokeh, and studio lighting) 100% identical to {img_ref}. "
-        f"Inside the softly erased area below {cuff_noun}, paint brand-new {age_hand_desc}, and seamlessly "
-        "reconstruct authentic underlying garment fabric, tulle pleats, or studio backdrop across every uncovered "
-        f"area around the smaller hands.{scale_hint}{compact_clause}{symmetry_clause} "
+        f"{region_intro}, and seamlessly reconstruct authentic underlying garment fabric, tulle pleats, or studio "
+        f"backdrop across every uncovered area around the smaller hands.{scale_hint}{compact_clause}"
+        f"{cuff_pose_lock}{symmetry_clause} "
         "Natural relaxed pose, crisp authentic surrounding clothing texture, photorealistic editorial photography, "
         "zero extra or fused fingers, zero adult hand wrinkles, zero dark outline halos, zero text."
     )
@@ -1651,13 +1882,16 @@ def build_flux2_dev_hand_inpaint_workflow(
     guidance: float = COLABONE_FLUX2_HAND_GUIDANCE,
     seed: int = 42,
     resolution: int = COLABONE_HAND_REFINE_RESOLUTION,
+    width: int | None = None,
+    height: int | None = None,
     filename_prefix: str = "colabone_flux2_hand",
 ) -> dict[str, Any]:
     """Build native ComfyUI v0.47.0 FLUX.2-dev (32B) + ReferenceLatent + DifferentialDiffusion hand inpaint graph."""
     safe_steps = max(12, min(32, int(steps)))
     safe_guidance = max(2.0, min(8.0, float(guidance)))
     safe_seed = int(seed) % 2_147_483_648
-    aligned_res = max(512, min(1536, (int(resolution) // 16) * 16))
+    aligned_w = max(512, min(1536, (int(width if width is not None else resolution) // 16) * 16))
+    aligned_h = max(512, min(1536, (int(height if height is not None else resolution) // 16) * 16))
     return {
         "1": {
             "class_type": "UNETLoader",
@@ -1745,8 +1979,8 @@ def build_flux2_dev_hand_inpaint_workflow(
             "class_type": "Flux2Scheduler",
             "inputs": {
                 "steps": safe_steps,
-                "width": aligned_res,
-                "height": aligned_res,
+                "width": aligned_w,
+                "height": aligned_h,
             },
         },
         "14": {
@@ -1814,9 +2048,11 @@ def build_qwen_edit_hand_inpaint_workflow(
     safe_cfg = max(1.5, min(7.0, float(cfg)))
     safe_seed = int(seed) % 2_147_483_648
     neg_text = str(negative_prompt or "").strip() or (
-        "oversized adult hands on child, mismatched hand sizes, one big hand and one small hand, "
-        "elongated adult fingers, extra fingers, fused fingers, deformed hands, bony knuckles, "
-        "harsh dark finger outlines, blurry fabric, artifacts, text, watermark"
+        "fake white tulle or lace sleeve cuffs, extra wrist ruffles, glowing mist halo around wrist, "
+        "blurred sleeve cuff, stiffly splayed flat palms, oversized adult hands on child, "
+        "mismatched hand sizes, one big hand and one small hand, elongated adult fingers, "
+        "extra fingers, fused fingers, deformed hands, bony knuckles, harsh dark finger outlines, "
+        "blurry fabric, artifacts, text, watermark"
     )
     return {
         "1": {
@@ -2040,7 +2276,7 @@ def stitch_colabone_refined_hands_patch(
     two touching hands across separate stitch passes), harmonizes outer-border color ONCE, and
     hard-locks protected facial pixels and interior crop borders at alpha = 0.
     """
-    from PIL import Image, ImageFilter
+    from PIL import Image
 
     out_img = base_img.convert("RGB").copy()
     x0, y0, x1, y1 = crop_box
@@ -2055,8 +2291,14 @@ def stitch_colabone_refined_hands_patch(
         (crop_w, crop_h), Image.Resampling.LANCZOS
     )
 
-    hard_mask = Image.new("L", (crop_w, crop_h), 0)
-    _draw_smooth_hands_oval_mask(hard_mask, crop_box, hand_list, expand_factor=mask_expand)
+    hard_mask, _ = _build_cuff_locked_hands_oval_mask(
+        (crop_w, crop_h),
+        crop_box,
+        hand_list,
+        expand_factor=mask_expand,
+        feather_radius=0,
+        lock_sleeve_cuffs=True,
+    )
 
     matched_refined = _match_border_color(orig_crop, resized_refined, hard_mask)
 
@@ -2064,8 +2306,15 @@ def stitch_colabone_refined_hands_patch(
         max(12.0, min(h.bbox[2] - h.bbox[0], h.bbox[3] - h.bbox[1]))
         for h in hand_list
     )
-    feather_radius = max(6, min(32, int(round(min_dim * 0.16))))
-    soft_mask = hard_mask.filter(ImageFilter.GaussianBlur(radius=feather_radius))
+    feather_radius = max(6, min(28, int(round(min_dim * 0.14))))
+    soft_mask, _ = _build_cuff_locked_hands_oval_mask(
+        (crop_w, crop_h),
+        crop_box,
+        hand_list,
+        expand_factor=mask_expand,
+        feather_radius=feather_radius,
+        lock_sleeve_cuffs=True,
+    )
     soft_mask = _apply_face_and_border_guards_to_mask(
         soft_mask,
         img_size=out_img.size,
@@ -3717,7 +3966,7 @@ class ColabOneFashionHandGuard:
         filenames: dict[str, str],
         model_audience: str = "auto",
         guard_mode: str = "auto",
-        refiner_engine: str = "colab_flux2",
+        refiner_engine: str = "colab_qwen_edit",
         primary_model_comfy_name: str | None = None,
         steps: int = 6,
         seed: int = 42,
@@ -3885,16 +4134,16 @@ class ColabOneFashionHandGuard:
             bool(filenames.get(k))
             for k in ("minimax_dit", "minimax_clip", "minimax_vae")
         )
-        if requested_engine == "colab_flux2" and has_flux2:
-            active_engine = "colab_flux2"
-        elif requested_engine == "colab_qwen_edit" and has_qwen_edit:
+        if requested_engine == "colab_qwen_edit" and has_qwen_edit:
             active_engine = "colab_qwen_edit"
+        elif requested_engine == "colab_flux2" and has_flux2:
+            active_engine = "colab_flux2"
         elif requested_engine == "colab_minimax" and has_minimax:
             active_engine = "colab_minimax"
-        elif has_flux2:
-            active_engine = "colab_flux2"
         elif has_qwen_edit:
             active_engine = "colab_qwen_edit"
+        elif has_flux2:
+            active_engine = "colab_flux2"
         elif has_minimax:
             active_engine = "colab_minimax"
         else:
@@ -4089,13 +4338,21 @@ class ColabOneFashionHandGuard:
                         attempt_hands = [src_audit_for_attempt.hands[e[0]] for e in live_entries]
                         attempt_issues = [e[1] for e in live_entries]
                         fallback_scale = 3.2 if attempt_idx == 1 else (3.5 if attempt_idx == 2 else 3.85)
-                        mask_expand = 1.0 if attempt_idx == 1 else (1.12 if attempt_idx == 2 else 1.18)
+                        mask_expand = 1.0 if attempt_idx == 1 else (1.08 if attempt_idx == 2 else 1.14)
+                        # Feed 100% crisp un-erased orig_crop on primary attempts (zero blurry smudge
+                        # pollution near sleeve cuffs); only apply cuff-locked distal erasure on final
+                        # stubborn fallback attempts if earlier attempts could not shrink oversized hands.
+                        use_erased_guide = bool(group_has_prop) and (
+                            (active_engine == "colab_qwen_edit" and attempt_idx >= 3)
+                            or (active_engine == "colab_flux2" and attempt_idx >= 2)
+                        )
                         crop_box, includes_face = compute_colabone_sota_hand_crop_box(
                             base_im.size,
                             [h.bbox for h in attempt_hands],
                             face_bbox=face_bbox_tuple,
                             fallback_scale=fallback_scale,
                         )
+                        render_w, render_h = compute_colabone_sota_render_size(crop_box)
                         inpaint_crop_im, diff_mask_im = prepare_colabone_sota_hand_inpaint_inputs(
                             base_im,
                             crop_box,
@@ -4103,13 +4360,13 @@ class ColabOneFashionHandGuard:
                             face=active_face,
                             proportion_flags=group_prop_flags,
                             mask_expand=mask_expand,
+                            erase_flagged=use_erased_guide,
                         )
-                        target_dim = COLABONE_HAND_REFINE_RESOLUTION
                         crop_resized = inpaint_crop_im.resize(
-                            (target_dim, target_dim), Image.Resampling.LANCZOS
+                            (render_w, render_h), Image.Resampling.LANCZOS
                         )
                         mask_resized = diff_mask_im.resize(
-                            (target_dim, target_dim), Image.Resampling.BILINEAR
+                            (render_w, render_h), Image.Resampling.BILINEAR
                         ).convert("RGB")
                         crop_local = work_dir / f"colabone_sota_hand_crop_{shot_id}_a{attempt_idx}_{g_idx}.png"
                         mask_local = work_dir / f"colabone_sota_hand_mask_{shot_id}_a{attempt_idx}_{g_idx}.png"
@@ -4128,8 +4385,9 @@ class ColabOneFashionHandGuard:
                             engine=active_engine,
                             pose_body_type=pose_body_type,
                             includes_face_in_crop=includes_face,
-                            skin_polish_only=group_all_skin_polish,
+                            skin_polish_only=(group_all_skin_polish or group_all_always_only),
                             compact_emphasis=(attempt_idx >= 2),
+                            erased_guide=use_erased_guide,
                             target_hand_to_face=ref_hand_to_face,
                         )
                         if active_engine == "colab_flux2":
@@ -4147,7 +4405,8 @@ class ColabOneFashionHandGuard:
                                     else (5.2 if attempt_idx == 2 else 5.6)
                                 ),
                                 seed=refine_seed,
-                                resolution=target_dim,
+                                width=render_w,
+                                height=render_h,
                                 filename_prefix=f"colabone_flux2_hand_{shot_id}_a{attempt_idx}_{g_idx}",
                             )
                         else:
@@ -4162,7 +4421,7 @@ class ColabOneFashionHandGuard:
                                 cfg=(
                                     COLABONE_QWEN_EDIT_HAND_CFG
                                     if attempt_idx == 1
-                                    else (4.5 if attempt_idx == 2 else 4.8)
+                                    else (5.2 if attempt_idx == 2 else 5.8)
                                 ),
                                 seed=refine_seed,
                                 filename_prefix=f"colabone_qwen_hand_{shot_id}_a{attempt_idx}_{g_idx}",
@@ -4251,7 +4510,11 @@ class ColabOneFashionHandGuard:
                         action_zh = (
                             f"{engine_zh} 童模全露手精修"
                             if group_all_skin_polish
-                            else f"{engine_zh} 手部比例重绘精修"
+                            else (
+                                f"{engine_zh} 手部局部精修"
+                                if group_all_always_only
+                                else f"{engine_zh} 手部比例重绘精修"
+                            )
                         )
                         metric_suffix = f" · {last_metrics_str}" if last_metrics_str else ""
                         task.note(
@@ -4311,7 +4574,7 @@ class ColabOneFashionHandGuard:
                             crop_box,
                             stitch_hands,
                             face_bbox=face_bbox_tuple,
-                            mask_expand=1.04 if attempt_idx == 1 else 1.14,
+                            mask_expand=1.02 if attempt_idx == 1 else (1.08 if attempt_idx == 2 else 1.14),
                         )
                     else:
                         stitched_im = stitch_colabone_refined_hand_patch(
@@ -4400,17 +4663,19 @@ class ColabOneFashionHandGuard:
                             )
 
                         # Bilateral symmetry hard gate: never accept an asymmetric one-child/one-adult pair!
+                        # Enforce on joint two-hand passes AND single-group runs where the other hand is untouched.
                         symmetry_ok = True
-                        if len(after_audit.hands) >= 2 and group_is_joint:
+                        if len(after_audit.hands) >= 2 and (group_is_joint or len(target_groups) == 1):
                             if group_before_asym > 0.24:
                                 symmetry_ok = (
                                     after_asym <= COLABONE_HAND_BILATERAL_MAX_ASYMMETRY
                                     or after_asym <= group_before_asym - 0.04
                                 )
                             else:
+                                tol = 0.03 if group_is_joint else 0.06
                                 symmetry_ok = after_asym <= max(
                                     COLABONE_HAND_BILATERAL_MAX_ASYMMETRY,
-                                    group_before_asym + 0.03,
+                                    group_before_asym + tol,
                                 )
 
                         group_after_sevs = [after_sev_map.get(ai, 0.0) for _, ai in matched_group_pairs]
@@ -4418,7 +4683,8 @@ class ColabOneFashionHandGuard:
                         after_sum_sev = sum(group_after_sevs)
 
                         if bystanders_ok and unmatched_extra_ok and metrics_ok and symmetry_ok:
-                            if group_all_skin_polish:
+                            if group_all_skin_polish or (mode == "always" and group_all_always_only):
+                                max_polish_sev = 0.04 if group_all_skin_polish else 0.08
                                 polish_ok = True
                                 for bi, ai in matched_group_pairs:
                                     bh = src_audit_for_attempt.hands[bi]
@@ -4426,12 +4692,10 @@ class ColabOneFashionHandGuard:
                                     before_span = max(bh.hand_len, bh.width, bh.height, 1.0)
                                     after_span = max(ah.hand_len, ah.width, ah.height, 0.0)
                                     span_ratio = after_span / before_span
-                                    if after_sev_map.get(ai, 0.0) > 0.04 or not (0.68 <= span_ratio <= 1.15):
+                                    if after_sev_map.get(ai, 0.0) > max_polish_sev or not (0.68 <= span_ratio <= 1.15):
                                         polish_ok = False
                                         break
                                 accepted = polish_ok
-                            elif mode == "always" and group_all_always_only:
-                                accepted = after_max_sev <= 0.08
                             elif is_sota_masked_engine:
                                 # Strict SOTA convergence: reject noisy 10% jitter (e.g. 0.56 -> 0.50);
                                 # require genuine proportion convergence (>=25-28% reduction or <=0.14).
@@ -4504,10 +4768,12 @@ class ColabOneFashionHandGuard:
                 current_path = best_candidate["path"]
                 current_audit = best_candidate["audit"]
                 refined_count += len(live_entries)
-                if group_all_skin_polish:
-                    polished_count += len(live_entries)
+                if group_all_skin_polish or group_all_always_only:
+                    if group_all_skin_polish:
+                        polished_count += len(live_entries)
+                    prefix_zh = "童模手部精修完成" if group_all_skin_polish else "手部精修完成"
                     task.note(
-                        f"{engine_zh} 童模手部精修完成并已通过无回退校验（{note_label} · {scope_zh}）"
+                        f"{engine_zh} {prefix_zh}并已通过无回退校验（{note_label} · {scope_zh}）"
                     )
                 else:
                     asym_note = (

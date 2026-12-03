@@ -423,7 +423,7 @@ func (c *ColabOneController) buildRunConfigFromComfyRun(wfID string, req map[str
 		if handGuard == "off" {
 			handRefiner = "off"
 		} else if handRefiner == "" {
-			handRefiner = "colab_flux2"
+			handRefiner = "colab_qwen_edit"
 		}
 		cfg.HandRefiner = handRefiner
 		cfg.HandRefinerLabel = canonicalHandRefinerLabel(handRefiner)

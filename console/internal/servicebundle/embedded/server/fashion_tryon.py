@@ -1246,10 +1246,18 @@ def resolve_colabone_fashion_models(
         filenames["rmbg3_clip"] = _model_local_filename(rmbg_clip)
         filenames["rmbg3_vae"] = _model_local_filename(rmbg_vae)
 
-    # Normalize legacy/alias hand refiner names so old drafts migrate seamlessly to SOTA FLUX.2-dev.
-    if refiner in ("colab_flux_fill", "flux_fill", "flux1_fill", "flux.1-fill-dev", "flux2", "flux2_dev", "flux.2-dev"):
+    # Normalize legacy/alias hand refiner names so old drafts migrate seamlessly to SOTA Qwen-Image-Edit-2511.
+    if refiner in ("flux2", "flux2_dev", "flux.2-dev"):
         refiner = "colab_flux2"
-    elif refiner in ("qwen_edit", "qwen_edit_2511", "qwen-image-edit-2511"):
+    elif refiner in (
+        "qwen_edit",
+        "qwen_edit_2511",
+        "qwen-image-edit-2511",
+        "colab_flux_fill",
+        "flux_fill",
+        "flux1_fill",
+        "flux.1-fill-dev",
+    ):
         refiner = "colab_qwen_edit"
     elif refiner in ("minimax", "minimax_h3"):
         refiner = "colab_minimax"
@@ -3277,7 +3285,7 @@ class ColabOneFashionTryOnRunner:
         if hand_guard_mode == "off":
             effective_hand_refiner = ""
         elif hand_refiner_raw is None or not str(hand_refiner_raw).strip():
-            effective_hand_refiner = "colab_flux2"
+            effective_hand_refiner = "colab_qwen_edit"
         else:
             effective_hand_refiner = resolve_colabone_hand_refiner_engine(hand_refiner_raw)
 
@@ -4073,7 +4081,7 @@ class ColabOneFashionTryOnRunner:
                                 "hand_refiner": (
                                     "off"
                                     if str(hand_proportion_guard or "").strip().lower() == "off"
-                                    else str(hand_refiner_engine or "colab_flux2")
+                                    else str(hand_refiner_engine or "colab_qwen_edit")
                                 ),
                                 "hand_guard": str(hand_proportion_guard or "auto"),
                                 "scene_preset": str(scene_preset or ""),
@@ -4384,10 +4392,10 @@ class ColabOneFashionTryOnRunner:
                 # engine once if at least one shot actually has visible hands needing GPU refinement.
                 if pending_stage3:
                     refiner_zh = {
-                        "colab_flux2": "FLUX.2-dev (32B) 双手联合精修引擎",
                         "colab_qwen_edit": "Qwen-Image-Edit-2511 VLM 双手联合精修引擎",
+                        "colab_flux2": "FLUX.2-dev (32B) 双手联合精修引擎",
                         "colab_minimax": "MiniMax-H3 手部精修引擎",
-                    }.get(hand_refiner_engine, "FLUX.2-dev (32B) 双手联合精修引擎")
+                    }.get(hand_refiner_engine, "Qwen-Image-Edit-2511 VLM 双手联合精修引擎")
                     stage3_vram_swapped = False
 
                     def _ensure_stage3_vram_swapped() -> None:

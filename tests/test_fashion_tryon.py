@@ -462,11 +462,11 @@ def test_fashion_tryon_runner_end_to_end_6_shots_with_rmbg3_hero_anchor_and_back
 
     records = runner.run(task, wf, req, resolved_inputs)
 
-    # 96 GB GPU auto-selected BF16 tier (3 MiniMax BF16 + 3 RMBG 3.0 BF16 + 3 FLUX.2-dev hand refiner = 9 weights).
+    # 96 GB GPU auto-selected BF16 tier (3 MiniMax BF16 + 3 RMBG 3.0 BF16 + 3 Qwen-Image-Edit-2511 hand refiner = 9 weights).
     assert len(downloaded_models) == 9
     assert any("minimax_h3_image_pruned_bf16.safetensors" in m["path"] for m in downloaded_models)
     assert any("rmbg3_bf16.safetensors" in m["path"] for m in downloaded_models)
-    assert any("flux2_dev_fp8mixed.safetensors" in m["path"] for m in downloaded_models)
+    assert any("qwen_image_edit_2511_int8_convrot.safetensors" in m["path"] for m in downloaded_models)
 
     # Detail close-up automatically skipped RMBG 3.0! So only 2 RMBG passes (front + back)
     # + VRAM /free before & after Stage 1 + 6 MiniMax-H3-Image shots = 8 prompts total.
@@ -3790,15 +3790,18 @@ def test_flux_fill_sota_hand_refiner_3d_prior_face_landmarker_back_view_stage3_a
         build_colabone_hand_detection_from_landmarks,
         compute_colabone_hand_asymmetry,
         compute_colabone_sota_hand_crop_box,
+        compute_colabone_sota_render_size,
         evaluate_colabone_hand_proportions,
         group_colabone_hands_for_joint_refine,
         prepare_colabone_sota_hand_inpaint_inputs,
         resolve_colabone_hand_refiner_engine,
+        stitch_colabone_refined_hands_patch,
     )
 
-    assert resolve_colabone_hand_refiner_engine(None) == "colab_flux2"
-    assert resolve_colabone_hand_refiner_engine("colab_flux_fill") == "colab_flux2"
+    assert resolve_colabone_hand_refiner_engine(None) == "colab_qwen_edit"
+    assert resolve_colabone_hand_refiner_engine("colab_flux_fill") == "colab_qwen_edit"
     assert resolve_colabone_hand_refiner_engine("colab_qwen_edit") == "colab_qwen_edit"
+    assert resolve_colabone_hand_refiner_engine("colab_flux2") == "colab_flux2"
     assert resolve_colabone_hand_refiner_engine("api_openai") == "api_openai"
 
     def _clean_hand(wx: float, wy: float, palm_len: float, palm_w: float, finger_len: float):
@@ -3830,9 +3833,9 @@ def test_flux_fill_sota_hand_refiner_3d_prior_face_landmarker_back_view_stage3_a
     assert any(r.startswith("oversized_hand_vs_face") for r in audit_wide.flagged[0].reasons)
     assert any(r.startswith("wide_palm_vs_face") for r in audit_wide.flagged[0].reasons)
 
-    # 1b. Back-view long-finger bug fix: hand_to_face ~0.69 + finger_to_palm=1.12 MUST be flagged!
+    # 1b. Back-view long-finger bug fix: hand_to_face ~0.71 + finger_to_palm=1.11 MUST be flagged!
     back_long_hand = build_colabone_hand_detection_from_landmarks(
-        _clean_hand(500.0, 760.0, palm_len=74.0, palm_w=64.0, finger_len=83.0),  # f2p = 1.12, h2f ~ 0.69
+        _clean_hand(500.0, 760.0, palm_len=74.0, palm_w=64.0, finger_len=83.0),  # f2p = 1.11, h2f ~ 0.71
         handedness="right",
     )
     audit_back_long = evaluate_colabone_hand_proportions(
@@ -3841,6 +3844,47 @@ def test_flux_fill_sota_hand_refiner_3d_prior_face_landmarker_back_view_stage3_a
     assert len(audit_back_long.flagged) == 1
     assert any(r.startswith("elongated_fingers") for r in audit_back_long.flagged[0].reasons)
     assert audit_back_long.flagged[0].severity >= 0.20
+
+    # 1b2. Long-sleeve wrist-occlusion false-alarm regression fix (Dec 2 Shots 3 & 4):
+    #      compact hanging child hand with sleeve covering upper palm (h2f ~0.73, a2f ~0.23, f2p ~1.03)
+    #      MUST NOT trigger false-positive elongated_fingers alarms in auto mode!
+    narrow_sleeve_hand = build_colabone_hand_detection_from_landmarks(
+        _clean_hand(500.0, 760.0, palm_len=78.0, palm_w=46.0, finger_len=80.0),  # h2f~0.72, a2f~0.19, f2p=1.03
+        handedness="right",
+    )
+    audit_narrow_sleeve = evaluate_colabone_hand_proportions(
+        lm_face, [narrow_sleeve_hand], image_size=(1024, 1360), model_audience="kids_young", guard_mode="auto"
+    )
+    assert len(audit_narrow_sleeve.flagged) == 0
+
+    # 1b3. Aspect-adaptive 3:4 portrait face-contextual crop (Dec 2 Shot 5 half-body close-up 1728x2304):
+    #      Old 1:1 square limit dropped the face (2050px > 1728px); new aspect-adaptive crop MUST
+    #      include BOTH the child's face AND both hands with non-square 16-aligned portrait render size!
+    shot5_face = (648.0, 240.0, 1080.0, 660.0)
+    shot5_hands = [(580.0, 1660.0, 880.0, 2080.0), (890.0, 1660.0, 1180.0, 2100.0)]
+    s5_crop, s5_inc_face = compute_colabone_sota_hand_crop_box(
+        (1728, 2304), shot5_hands, face_bbox=shot5_face
+    )
+    assert s5_inc_face is True
+    assert s5_crop[1] <= shot5_face[1] and s5_crop[3] >= shot5_hands[1][3]
+    s5_rw, s5_rh = compute_colabone_sota_render_size(s5_crop)
+    assert s5_rw % 32 == 0 and s5_rh % 32 == 0 and s5_rh > s5_rw
+
+    # 1b4. Foreshortening safety guard: a heavily foreshortened camera-facing hand with tiny noisy
+    #      wrist-to-knuckle projection (plen=7px vs palm_width=70px) MUST skip half-plane cuff clipping
+    #      so palm pixels are NEVER accidentally sliced off by landmark jitter!
+    foreshortened_pts = _clean_hand(500.0, 700.0, palm_len=7.0, palm_w=70.0, finger_len=60.0)
+    foreshortened_hand = build_colabone_hand_detection_from_landmarks(foreshortened_pts, handedness="right")
+    fs_crop, _ = compute_colabone_sota_hand_crop_box((1024, 1360), [foreshortened_hand.bbox])
+    _, fs_mask = prepare_colabone_sota_hand_inpaint_inputs(
+        Image.new("RGB", (1024, 1360), (210, 220, 235)),
+        fs_crop,
+        [foreshortened_hand],
+        proportion_flags=[True],
+    )
+    fs_cx = int(round((foreshortened_hand.bbox[0] + foreshortened_hand.bbox[2]) * 0.5 - fs_crop[0]))
+    fs_cy = int(round((foreshortened_hand.bbox[1] + foreshortened_hand.bbox[3]) * 0.5 - fs_crop[1]))
+    assert fs_mask.getpixel((fs_cx, fs_cy)) >= 240
 
     # 1c. Crab-claw fused non-adjacent fingertips caught by detect_colabone_hand_malformation
     crab_pts = _clean_hand(500.0, 700.0, palm_len=64.0, palm_w=54.0, finger_len=52.0)
@@ -3885,6 +3929,10 @@ def test_flux_fill_sota_hand_refiner_3d_prior_face_landmarker_back_view_stage3_a
     face_cx = int(round(480.0 - crop_box[0]))
     face_cy = int(round(230.0 - crop_box[1]))
     assert diff_mask.getpixel((face_cx, face_cy)) == 0  # Face strictly protected!
+    # Default erase_flagged=False keeps input_crop 100% crisp & pixel-identical to original crop
+    # (zero blurry fog pollution into Qwen-Edit VLM / FLUX.2 ReferenceLatent!).
+    orig_ref_crop = canvas.crop(crop_box)
+    assert inpaint_crop.tobytes() == orig_ref_crop.tobytes()
     # Both hand centers + bridge midpoint sit solidly in the mask (>=240)
     l_cx = int(round((giant_left.bbox[0] + giant_left.bbox[2]) * 0.5 - crop_box[0]))
     l_cy = int(round((giant_left.bbox[1] + giant_left.bbox[3]) * 0.5 - crop_box[1]))
@@ -3893,6 +3941,17 @@ def test_flux_fill_sota_hand_refiner_3d_prior_face_landmarker_back_view_stage3_a
     assert diff_mask.getpixel((l_cx, l_cy)) >= 240
     assert diff_mask.getpixel((r_cx, r_cy)) >= 240
     assert diff_mask.getpixel(((l_cx + r_cx) // 2, (l_cy + r_cy) // 2)) >= 200
+    # Wrist sleeve-cuff half-plane hard lock: pixels behind wrist #0 (forearm/cuff side, y > 820
+    # since _clean_hand points UP) MUST stay strictly 0 in BOTH diff_mask and stitch output!
+    cuff_lx = int(round(370.0 - crop_box[0]))
+    cuff_ly = int(round(836.0 - crop_box[1]))
+    assert diff_mask.getpixel((cuff_lx, cuff_ly)) == 0
+    neon_patch = Image.new("RGB", inpaint_crop.size, (10, 240, 20))
+    cuff_stitched = stitch_colabone_refined_hands_patch(
+        canvas, neon_patch, crop_box, [giant_left, giant_right], face_bbox=lm_face.bbox
+    )
+    assert cuff_stitched.getpixel((370, 836)) == (210, 220, 235)  # Velvet cuff strictly untouched!
+    assert cuff_stitched.getpixel((int(round(370.0)), int(round(710.0))))[1] > 200  # Palm updated!
 
     # 3. Bilateral symmetry + best-of-3 on FLUX.2-dev:
     #    Attempt 1 = asymmetric (left child, right STILL giant adult -> REJECTED!)
@@ -3972,8 +4031,10 @@ def test_flux_fill_sota_hand_refiner_3d_prior_face_landmarker_back_view_stage3_a
     assert executed_f2[0]["9"]["class_type"] == "ReferenceLatent"
     assert executed_f2[0]["12"]["class_type"] == "SetLatentNoiseMask"
     assert executed_f2[0]["13"]["class_type"] == "Flux2Scheduler"
+    assert executed_f2[0]["13"]["inputs"]["height"] > executed_f2[0]["13"]["inputs"]["width"]
     assert executed_f2[0]["17"]["class_type"] == "SamplerCustomAdvanced"
     assert "BILATERAL SYMMETRY LOCK" in executed_f2[0]["5"]["inputs"]["text"]
+    assert "SLEEVE CUFF & NATURAL POSE LOCK" in executed_f2[0]["5"]["inputs"]["text"]
 
     # 3b. Back-view pediatric shot with Qwen-Image-Edit-2511 native VLM inpaint graph
     shot_path = tmp_path / "back_child.png"
@@ -4026,6 +4087,33 @@ def test_flux_fill_sota_hand_refiner_3d_prior_face_landmarker_back_view_stage3_a
     assert executed_qe[0]["10"]["class_type"] == "TextEncodeQwenImageEditPlus"
     assert executed_qe[0]["15"]["class_type"] == "SetLatentNoiseMask"
     assert "Picture 1" in executed_qe[0]["10"]["inputs"]["prompt"]
+    assert "fake white tulle or lace sleeve cuffs" in executed_qe[0]["11"]["inputs"]["prompt"]
+    assert back_out.hand_audit is not None
+    assert "palm_center" in back_out.hand_audit["hands"][0]
+
+    # 3b2. guard_mode='always' on an already-healthy hand must log clean polish wording (never 0.00 -> 0.00!)
+    always_notes: list[str] = []
+    always_task = SimpleNamespace(check=lambda: None, note=lambda m, *_a: always_notes.append(m))
+    guard_qe.maybe_refine_shot(
+        task=always_task,
+        wf={"id": "fashion-tryon-h3", "name": "test"},
+        shot={"id": "pose_1", "view": "front", "label": "正面站姿"},
+        image_path=shot_path,
+        work_dir=tmp_path,
+        filenames={
+            "qwen_edit_dit": "qwen_image_edit_2511_int8_convrot.safetensors",
+            "qwen_edit_clip": "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+            "qwen_edit_vae": "qwen_image_vae.safetensors",
+        },
+        model_audience="kids_young",
+        guard_mode="always",
+        refiner_engine="colab_qwen_edit",
+        polish_pediatric_hands=False,
+    )
+    assert any("手部精修完成并已通过无回退校验" in n for n in always_notes)
+    assert not any("由 0.00 降至 0.00" in n for n in always_notes)
+    assert "retouching" in executed_qe[-1]["10"]["inputs"]["prompt"]
+    assert "replace the oversized" not in executed_qe[-1]["10"]["inputs"]["prompt"]
 
     # 3c. Shot-level bilateral symmetry rollback guard when 2 far-apart hands run in 2 separate groups
     #     and Group 1 shrinks while Group 2 fails (prevents one-child/one-adult partial rollback!)

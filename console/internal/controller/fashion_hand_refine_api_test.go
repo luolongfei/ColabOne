@@ -103,6 +103,7 @@ func TestFashionOutputRefineHandsOpenAIMaskAndRelayAccountIsolation(t *testing.T
 	var openAIAuth string
 	var openAICalls int
 	var volcCalls int
+	var volcLastBody string
 
 	refinedPNGBytes := makeLargeTestPNG(
 		t, 256, 256,
@@ -147,8 +148,10 @@ func TestFashionOutputRefineHandsOpenAIMaskAndRelayAccountIsolation(t *testing.T
 			return
 		}
 		if r.URL.Path == "/api/v3/images/generations" && r.Method == http.MethodPost {
+			bodyBytes, _ := io.ReadAll(r.Body)
 			mu.Lock()
 			volcCalls++
+			volcLastBody = string(bodyBytes)
 			mu.Unlock()
 			_, _ = w.Write([]byte(`{"data":[{"b64_json":"` + refinedB64 + `"}]}`))
 			return
@@ -292,6 +295,10 @@ func TestFashionOutputRefineHandsOpenAIMaskAndRelayAccountIsolation(t *testing.T
 	if volcCalls != 1 {
 		mu.Unlock()
 		t.Fatalf("expected 1 Volcengine call, got %d", volcCalls)
+	}
+	if !strings.Contains(volcLastBody, `"size":"1664x2496"`) {
+		mu.Unlock()
+		t.Fatalf("expected Volcengine portrait fallback to promote 640x800 to Seedream-safe 1664x2496, got body=%s", volcLastBody)
 	}
 	mu.Unlock()
 
@@ -625,9 +632,17 @@ func TestColabOneGoJointTwoHandSinglePassOpenAIRefine(t *testing.T) {
 	if !strings.Contains(prompt, "BILATERAL SYMMETRY LOCK") {
 		t.Fatalf("expected bilateral symmetry lock in joint prompt, got %q", prompt)
 	}
+	if !strings.Contains(prompt, "SLEEVE CUFF & NATURAL POSE LOCK") {
+		t.Fatalf("expected sleeve cuff & natural pose lock in joint prompt, got %q", prompt)
+	}
 	maskImg, err := png.Decode(bytes.NewReader(maskBytes))
 	if err != nil {
 		t.Fatalf("decode joint mask png: %v", err)
+	}
+	maskW := float64(maskImg.Bounds().Dx())
+	maskH := float64(maskImg.Bounds().Dy())
+	if maskW != 1024 || maskH != 1536 {
+		t.Fatalf("expected portrait aspect-adaptive OpenAI mask 1024x1536, got %vx%v", maskW, maskH)
 	}
 	// Verify bridge midpoint between both touching hands is transparent (A=0 = editable)
 	// while face center remains opaque (A=255 = preserved)!
@@ -640,16 +655,63 @@ func TestColabOneGoJointTwoHandSinglePassOpenAIRefine(t *testing.T) {
 	if !incFace {
 		t.Fatalf("expected joint crop to include face")
 	}
-	midX := int((512.0 - float64(cropBox.Min.X)) * 1024.0 / float64(cropBox.Dx()))
-	midY := int((835.0 - float64(cropBox.Min.Y)) * 1024.0 / float64(cropBox.Dy()))
+	midX := int((512.0 - float64(cropBox.Min.X)) * maskW / float64(cropBox.Dx()))
+	midY := int((835.0 - float64(cropBox.Min.Y)) * maskH / float64(cropBox.Dy()))
 	_, _, _, midA := maskImg.At(midX, midY).RGBA()
 	if midA != 0 {
 		t.Fatalf("expected bridge midpoint between touching hands to be transparent A=0, got A=%d", midA>>8)
 	}
-	fx := int((510.0 - float64(cropBox.Min.X)) * 1024.0 / float64(cropBox.Dx()))
-	fy := int((220.0 - float64(cropBox.Min.Y)) * 1024.0 / float64(cropBox.Dy()))
+	fx := int((510.0 - float64(cropBox.Min.X)) * maskW / float64(cropBox.Dx()))
+	fy := int((220.0 - float64(cropBox.Min.Y)) * maskH / float64(cropBox.Dy()))
 	_, _, _, faceA := maskImg.At(fx, fy).RGBA()
 	if faceA>>8 != 255 {
 		t.Fatalf("expected face center to stay strictly opaque A=255, got A=%d", faceA>>8)
+	}
+
+	// Verify Shot 5 3:4 half-body portrait (1728x2304) includes BOTH hands + face and maps to 1024x1536,
+	// AND wrist sleeve-cuff half-plane hard lock keeps sleeve cuff pixels strictly untouched!
+	s5Face := [4]float64{648, 240, 1080, 660}
+	s5Hands := [][4]float64{{580, 1660, 880, 2080}, {890, 1660, 1180, 2100}}
+	s5Crop, s5Inc := computeColabOneGoJointHandsCropBox(1728, 2304, s5Hands, &s5Face)
+	if !s5Inc {
+		t.Fatalf("expected Shot 5 3:4 portrait crop to include face, got crop=%v", s5Crop)
+	}
+	s5W, s5H := computeColabOneGoAPIRenderSize(s5Crop)
+	if s5W != 1024 || s5H != 1536 {
+		t.Fatalf("expected Shot 5 API render size 1024x1536, got %dx%d", s5W, s5H)
+	}
+	// Volcengine Seedream 4.5/5.0/5.5 requires >= 3,686,400 pixels for all aspect ratios!
+	vPortW, vPortH := computeColabOneGoAPIRenderSizeForProvider("volcengine", s5Crop)
+	if vPortW != 1664 || vPortH != 2496 || vPortW*vPortH < 3686400 {
+		t.Fatalf("expected Volcengine portrait render size 1664x2496 (>=3.68MP), got %dx%d", vPortW, vPortH)
+	}
+	vSqW, vSqH := computeColabOneGoAPIRenderSizeForProvider("volcengine", image.Rect(0, 0, 800, 800))
+	if vSqW != 2048 || vSqH != 2048 || vSqW*vSqH < 3686400 {
+		t.Fatalf("expected Volcengine square render size 2048x2048 (>=3.68MP), got %dx%d", vSqW, vSqH)
+	}
+	vLandW, vLandH := computeColabOneGoAPIRenderSizeForProvider("volcengine", image.Rect(0, 0, 1200, 800))
+	if vLandW != 2496 || vLandH != 1664 || vLandW*vLandH < 3686400 {
+		t.Fatalf("expected Volcengine landscape render size 2496x1664 (>=3.68MP), got %dx%d", vLandW, vLandH)
+	}
+
+	cuffHands := []colabOneHandAuditHand{
+		{
+			BBox:          [4]float64{580, 1660, 880, 2080},
+			HasWrist:      true,
+			Wrist:         [2]float64{730, 1670},
+			HasPalmCenter: true,
+			PalmCenter:    [2]float64{730, 1810}, // Hanging down -> pixels at y < 1665 are sleeve cuff!
+			Flagged:       true,
+		},
+	}
+	cuffAlpha := buildColabOneGoJointHandsMaskAlphaWithHands(1728, 2304, s5Crop, cuffHands, &s5Face, 256, 384)
+	cuffX := int((730.0 - float64(s5Crop.Min.X)) * 256.0 / float64(s5Crop.Dx()))
+	cuffY := int((1645.0 - float64(s5Crop.Min.Y)) * 384.0 / float64(s5Crop.Dy()))
+	if got := cuffAlpha[cuffY*256+cuffX]; got != 0.0 {
+		t.Fatalf("expected velvet sleeve cuff behind wrist to stay strictly 0.0, got %v", got)
+	}
+	palmY := int((1870.0 - float64(s5Crop.Min.Y)) * 384.0 / float64(s5Crop.Dy()))
+	if got := cuffAlpha[palmY*256+cuffX]; got < 0.95 {
+		t.Fatalf("expected palm center below wrist to remain fully editable (>=0.95), got %v", got)
 	}
 }

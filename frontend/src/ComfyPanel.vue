@@ -268,6 +268,7 @@ import {
   COLABONE_FASHION_POSE_3D_SLOT_KEYS,
   COLABONE_FASHION_POSE_REF_SLOT_KEYS,
   COLABONE_FASHION_POSE_SHOTS_KEY,
+  applyColabOneFashionSotaDefaults,
   buildColabOneDigitalHumanEngineSpecBadges,
   buildColabOneStudioEntrySpecBadges,
   buildColabOneStudioWorkflowEntries,
@@ -3308,8 +3309,8 @@ type ColabOneFashionRunEngine =
   | "api_openai";
 
 type ColabOneFashionHandRefinerEngine =
-  | "colab_flux2"
   | "colab_qwen_edit"
+  | "colab_flux2"
   | "colab_minimax"
   | "api_openai"
   | "api_volcengine";
@@ -3382,6 +3383,42 @@ const selectedFashionApiConfigured = computed(() => {
   return false;
 });
 
+function syncFashionRunEngineFromConfig(rawEngine?: string) {
+  const gpuDisallowedInShare =
+    isShareMode.value &&
+    (!shareAllowGpuUse.value || shareCuExhausted.value) &&
+    shareAllowExternalApi.value;
+  const norm = String(rawEngine || "").trim().toLowerCase();
+  if (
+    (norm === "api_openai" || norm === "openai" || norm === "gpt_image") &&
+    shareAllowExternalApi.value
+  ) {
+    fashionRunEngine.value = "api_openai";
+    return;
+  }
+  if (
+    (norm === "api_volcengine" || norm === "volcengine" || norm === "seedream") &&
+    shareAllowExternalApi.value
+  ) {
+    fashionRunEngine.value = "api_volcengine";
+    return;
+  }
+  if (gpuDisallowedInShare) {
+    return;
+  }
+  if (norm === "flux2_dev" || norm === "colab_flux2" || norm === "flux2") {
+    fashionRunEngine.value = "colab_flux2";
+  } else if (
+    norm === "qwen_edit_2511" ||
+    norm === "colab_qwen_edit" ||
+    norm === "qwen_edit"
+  ) {
+    fashionRunEngine.value = "colab_qwen_edit";
+  } else {
+    fashionRunEngine.value = "colab_minimax";
+  }
+}
+
 function selectFashionRunEngine(engine: ColabOneFashionRunEngine) {
   fashionRunEngine.value = engine;
   if (!isFashionTryOnWorkflow.value) return;
@@ -3401,19 +3438,19 @@ function selectFashionRunEngine(engine: ColabOneFashionRunEngine) {
 }
 
 const fashionHandRefinerEngine = computed<ColabOneFashionHandRefinerEngine>(() => {
-  const raw = String(fieldValues.value["pipeline.hand_refiner_engine"] || "colab_flux2")
+  const raw = String(fieldValues.value["pipeline.hand_refiner_engine"] || "colab_qwen_edit")
     .trim()
     .toLowerCase();
   if (
-    raw === "colab_flux2" ||
     raw === "colab_qwen_edit" ||
+    raw === "colab_flux2" ||
     raw === "colab_minimax" ||
     raw === "api_openai" ||
     raw === "api_volcengine"
   ) {
     return raw;
   }
-  return "colab_flux2";
+  return "colab_qwen_edit";
 });
 
 const showFashionHandRefinerStrip = computed(
@@ -7143,6 +7180,7 @@ async function restoreWorkflowDraft(
   }
 
   if (wf.pipeline?.kind === "fashion_tryon") {
+    mergedFields = applyColabOneFashionSotaDefaults(wf.fields, mergedFields);
     const restoredShots = resolveColabOneFashionPoseShotsFromValues(
       mergedFields,
       Object.keys(validMedia),
@@ -7187,6 +7225,12 @@ async function restoreWorkflowDraft(
   try {
     pediatricPose3dGuardModalOpen.value = false;
     fieldValues.value = mergedFields;
+    if (
+      wf.pipeline?.kind === "fashion_tryon" &&
+      !(isShareMode.value && (!shareAllowGpuUse.value || shareCuExhausted.value) && shareAllowExternalApi.value)
+    ) {
+      fashionRunEngine.value = "colab_minimax";
+    }
     draftMediaMeta.value = validMedia;
     draftMediaSourceIds.value = nextDraftMediaSourceIds;
     uploadedNames.value = nextUploadedNames;
@@ -7373,6 +7417,11 @@ function resetWorkflowEditorState(
   fieldValues.value = wf
     ? defaultFieldValues(wf.fields, colabOneLocaleCode.value)
     : {};
+  if (wf?.pipeline?.kind === "fashion_tryon") {
+    syncFashionRunEngineFromConfig(
+      String(fieldValues.value["pipeline.tryon_engine"] || "minimax_h3"),
+    );
+  }
   pendingUploads.value = {};
   uploadedInputIds.value = {};
   animeRunExtraInputs.value = {};
@@ -7392,9 +7441,35 @@ function selectWorkflow(id: string) {
   selectedWorkflowId.value = id;
 }
 
-function openWorkflowDrawer(id: string) {
+function openWorkflowDrawer(id: string, opts?: { preserveEngines?: boolean }) {
   if (submittingRun.value || hasUploadingField.value) return;
+  const alreadySelected = selectedWorkflowId.value === id;
   selectWorkflow(id);
+  if (!opts?.preserveEngines) {
+    const targetWf = (props.state.workflows || []).find((w) => w.id === id);
+    if (targetWf?.pipeline?.kind === "fashion_tryon") {
+      if (alreadySelected) {
+        draftRestoring = true;
+        try {
+          fieldValues.value = applyColabOneFashionSotaDefaults(
+            targetWf.fields,
+            fieldValues.value,
+          );
+        } finally {
+          draftRestoring = false;
+        }
+      }
+      if (
+        !(
+          isShareMode.value &&
+          (!shareAllowGpuUse.value || shareCuExhausted.value) &&
+          shareAllowExternalApi.value
+        )
+      ) {
+        fashionRunEngine.value = "colab_minimax";
+      }
+    }
+  }
   outputsDrawerOpen.value = false;
   paramDrawerOpen.value = true;
 }
@@ -8122,6 +8197,11 @@ function resetFields() {
   clearAllReservedFashionSlots();
   appliedFashionModelRef.value = null;
   fieldValues.value = defaultFieldValues(wf.fields, colabOneLocaleCode.value);
+  if (wf.pipeline?.kind === "fashion_tryon") {
+    syncFashionRunEngineFromConfig(
+      String(fieldValues.value["pipeline.tryon_engine"] || "minimax_h3"),
+    );
+  }
   pendingUploads.value = {};
   uploadedInputIds.value = {};
   animeRunExtraInputs.value = {};
@@ -11065,7 +11145,7 @@ function buildCurrentFormRunConfig(): ColabOneOutputRunConfig | null {
     const refiner =
       guard === "off"
         ? "off"
-        : String(vals["pipeline.hand_refiner_engine"] || "colab_flux2").trim();
+        : String(vals["pipeline.hand_refiner_engine"] || "colab_qwen_edit").trim();
     cfg.hand_refiner = refiner;
     const refinerLabel = formatColabOneShortHandRefiner(refiner, "", guard);
     if (refinerLabel) {
@@ -11161,7 +11241,7 @@ async function applyRunConfigToWorkflow(
   }
 
   if (selectedWorkflowId.value !== targetWf.id || !paramDrawerOpen.value) {
-    openWorkflowDrawer(targetWf.id);
+    openWorkflowDrawer(targetWf.id, { preserveEngines: true });
     await nextTick();
   }
 
@@ -11287,6 +11367,11 @@ async function applyRunConfigToWorkflow(
   }
 
   fieldValues.value = nextValues;
+  if (targetWf.id === "fashion-tryon-h3") {
+    syncFashionRunEngineFromConfig(
+      String(cfg.engine || nextValues["pipeline.tryon_engine"] || "minimax_h3"),
+    );
+  }
   scheduleDraftSave(true);
 
   let modelNote = "";
@@ -16903,24 +16988,6 @@ defineExpose({
                 type="button"
                 role="radio"
                 class="co-fashion-engine-pill is-compact"
-                :class="{ 'is-selected': fashionHandRefinerEngine === 'colab_flux2' }"
-                :aria-checked="fashionHandRefinerEngine === 'colab_flux2'"
-                data-testid="fashion-hand-refiner-flux2"
-                :disabled="submittingRun || hasUploadingField"
-                @click="selectFashionHandRefinerEngine('colab_flux2')"
-              >
-                <span class="co-fashion-engine-pill-title">
-                  <ColabOneBrandIcon name="flux" :size="13" />
-                  <span>{{ t("comfy.fashionHandRefinerFlux2") }}</span>
-                </span>
-                <span class="co-fashion-engine-pill-sub">{{
-                  t("comfy.fashionHandRefinerFlux2Sub")
-                }}</span>
-              </button>
-              <button
-                type="button"
-                role="radio"
-                class="co-fashion-engine-pill is-compact"
                 :class="{ 'is-selected': fashionHandRefinerEngine === 'colab_qwen_edit' }"
                 :aria-checked="fashionHandRefinerEngine === 'colab_qwen_edit'"
                 data-testid="fashion-hand-refiner-qwen-edit"
@@ -16933,6 +17000,24 @@ defineExpose({
                 </span>
                 <span class="co-fashion-engine-pill-sub">{{
                   t("comfy.fashionHandRefinerQwenEditSub")
+                }}</span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                class="co-fashion-engine-pill is-compact"
+                :class="{ 'is-selected': fashionHandRefinerEngine === 'colab_flux2' }"
+                :aria-checked="fashionHandRefinerEngine === 'colab_flux2'"
+                data-testid="fashion-hand-refiner-flux2"
+                :disabled="submittingRun || hasUploadingField"
+                @click="selectFashionHandRefinerEngine('colab_flux2')"
+              >
+                <span class="co-fashion-engine-pill-title">
+                  <ColabOneBrandIcon name="flux" :size="13" />
+                  <span>{{ t("comfy.fashionHandRefinerFlux2") }}</span>
+                </span>
+                <span class="co-fashion-engine-pill-sub">{{
+                  t("comfy.fashionHandRefinerFlux2Sub")
                 }}</span>
               </button>
               <button
