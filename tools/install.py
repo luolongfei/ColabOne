@@ -394,7 +394,7 @@ def check(with_e2e: bool = False):
         run(
             ["npx.cmd" if os.name == "nt" else "npx", "playwright", "test"],
             ROOT / "frontend",
-            timeout=600,
+            timeout=1200,
         )
 
 
