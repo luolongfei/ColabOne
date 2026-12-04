@@ -54,6 +54,14 @@ from server.tts_worker_breeze import BREEZE_TTS2_WORKER_BODY
 from server.tts_worker_drama3 import FISH_DRAMA3_WORKER_BODY
 from server.tts_worker_ming import MING_3_TTS_WORKER_BODY
 from server.tts_worker_moss import MOSS_TTS_V1_5_WORKER_BODY
+from server.tts_environment import (
+    COLABONE_TTS_COMPATIBILITY_CONSTRAINTS,
+    COLABONE_TTS_ENV_VERSION,
+    COLABONE_TTS_LOAD_CHECK,
+    colabone_collect_shared_torch,
+    colabone_link_shared_torch,
+    colabone_seed_pip,
+)
 
 TORCH_SKIP_PACKAGES = frozenset(
     {
@@ -121,6 +129,7 @@ _TTS_SETUP_STRIP_ENV_KEYS = frozenset(
         "PIP_CONSTRAINT",
         "PIP_REQUIRE_VIRTUALENV",
         "PYTHONUSERBASE",
+        "PYTHONHOME",
         "PYTHONPATH",
         "PYTHONNOUSERSITE",
     }
@@ -2796,11 +2805,15 @@ _PYTORCH_ONLY_WORKER_ENV: dict[str, str] = {
 
 
 def _sanitized_tts_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    return colabone_sanitized_subprocess_env(
+    env = colabone_sanitized_subprocess_env(
         extra,
         strip_keys=_TTS_SETUP_STRIP_ENV_KEYS,
+        strip_prefixes=("PIP_",),
         allow_extra_sensitive=False,
     )
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PIP_CONFIG_FILE"] = os.devnull
+    return env
 
 
 def _build_tts_worker_env(hf_cache_dir: str, hf_token: str = "") -> dict[str, str]:
@@ -5791,6 +5804,7 @@ class ColabOneRemoteTtsRunner:
         self._locks_guard = threading.Lock()
         self._preset_locks: dict[str, threading.Lock] = {}
         self._env_locks: dict[str, threading.Lock] = {}
+        self._checked_envs: dict[str, dict[str, Any]] = {}
 
         # Warm daemon worker & background preview prefetcher state.
         self._warm_lock = threading.RLock()
@@ -6479,6 +6493,56 @@ class ColabOneRemoteTtsRunner:
             append_log=append_log,
         )
 
+    def _colabone_check_engine_installation(
+        self, task: Any, engine_id: str, env_dir: Path, script: str, hf_token: str
+    ) -> None:
+        """Validate metadata and real imports before making an environment reusable."""
+        marker = env_dir / ".ready.json"
+        log = env_dir / "setup.log"
+        probe = env_dir / ".colabone-load-check.py"
+        report = env_dir / ".colabone-installed.json"
+        try:
+            for path in (marker, probe, report):
+                if path.is_symlink():
+                    raise ValueError("TTS 安装检查文件不能是符号链接")
+            report.unlink(missing_ok=True)
+            _atomic_write_text(probe, script)
+            python = str(self._require_venv_python(env_dir / ".venv", label=engine_id))
+            env = _build_tts_worker_env(str(env_dir / ".colabone-check-cache"))
+            env.update({
+                "CUDA_VISIBLE_DEVICES": "",
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+                "HF_DATASETS_OFFLINE": "1",
+                "HF_HUB_DISABLE_TELEMETRY": "1",
+            })
+            _safe_task_note(task, f"正在检查 TTS 依赖兼容性与引擎加载：{engine_id}")
+            self._invoke_command(
+                [python, "-m", "pip", "check"], task, log,
+                timeout=120, env=env, secret_to_scrub=hf_token, append_log=True,
+            )
+            source = env_dir / "source"
+            source_arg = str(source) if source.is_dir() and not source.is_symlink() else ""
+            # Imports with incidental cache writes run in a disposable directory.
+            with tempfile.TemporaryDirectory(prefix="colabone-tts-check-", dir=env_dir) as tmp:
+                self._invoke_command(
+                    [python, str(probe), engine_id, source_arg, str(report)], task, log,
+                    timeout=180, cwd=tmp, env=env, secret_to_scrub=hf_token, append_log=True,
+                )
+            if self.run_cmd_fn is None:
+                checked = json.loads(report.read_text(encoding="utf-8"))
+                if checked.get("engine_id") != engine_id or not checked.get("packages"):
+                    raise RuntimeError("TTS 引擎加载检查未生成完整结果")
+        except BaseException as exc:
+            marker.unlink(missing_ok=True)
+            self._checked_envs.pop(engine_id, None)
+            if _is_cancelled_error(exc) or not isinstance(exc, Exception):
+                raise
+            raise RuntimeError(
+                f"TTS 引擎 {engine_id} 安装后的依赖或加载检查失败，未标记为就绪："
+                f"{_scrub_secret(str(exc), hf_token)}"
+            ) from exc
+
     def ensure_engine_env(
         self, task: Any, engine: dict[str, Any], hf_token: str = ""
     ) -> Path:
@@ -6517,7 +6581,10 @@ class ColabOneRemoteTtsRunner:
         if venv_dir.is_symlink():
             raise ValueError("TTS 引擎虚拟环境目录不能是符号链接")
         source_dir = env_dir / "source"
-        torch_constraints = _collect_installed_torch_constraints()
+        shared = colabone_collect_shared_torch(required=self.run_cmd_fn is None)
+        torch_constraints = [f"{dist.name}=={dist.version}" for dist in shared]
+        compatibility = list(COLABONE_TTS_COMPATIBILITY_CONSTRAINTS.get(engine_id, ()))
+        load_check = _WORKER_COMMON_HEADER + COLABONE_TTS_LOAD_CHECK
 
         req_filename = _ENGINE_REQUIREMENTS_FILES.get(engine_id, "requirements.txt")
         expected_fingerprint = {
@@ -6533,7 +6600,11 @@ class ColabOneRemoteTtsRunner:
             "pip_packages": filtered_packages,
             "needs_source_checkout": needs_source,
             "requirements_file": req_filename if needs_source else "",
-            "venv_mode": "system-site-packages",
+            "venv_mode": COLABONE_TTS_ENV_VERSION,
+            "python": sys.version,
+            "shared_runtime": [dist.fingerprint() for dist in shared],
+            "compatibility_constraints": compatibility,
+            "load_check": hashlib.sha256(load_check.encode()).hexdigest(),
             "torch_constraints": torch_constraints,
         }
 
@@ -6548,7 +6619,6 @@ class ColabOneRemoteTtsRunner:
                 )
                 or self.run_cmd_fn is not None
             )
-            marker_mismatch = False
             if marker_path.is_file():
                 try:
                     cached = json.loads(marker_path.read_text(encoding="utf-8"))
@@ -6573,7 +6643,11 @@ class ColabOneRemoteTtsRunner:
                         and venv_present
                         and source_ok
                     ):
-                        _ensure_parent_venv_pth(venv_dir)
+                        if self._checked_envs.get(engine_id) != expected_fingerprint:
+                            self._colabone_check_engine_installation(
+                                task, engine_id, env_dir, load_check, hf_token
+                            )
+                            self._checked_envs[engine_id] = expected_fingerprint
                         self._require_venv_python(venv_dir, label=engine_name)
                         _safe_task_note(
                             task, f"复用已就绪的远端 TTS 引擎环境：{engine_name}"
@@ -6581,7 +6655,6 @@ class ColabOneRemoteTtsRunner:
                         return env_dir
                 except (OSError, ValueError):
                     pass
-                marker_mismatch = True
                 try:
                     marker_path.unlink(missing_ok=True)
                 except OSError:
@@ -6592,82 +6665,29 @@ class ColabOneRemoteTtsRunner:
             if log_path.is_symlink():
                 raise ValueError("TTS 安装日志路径不能是符号链接")
 
-            if marker_mismatch and (self.run_cmd_fn is None or venv_dir.exists()):
-                if venv_dir.exists():
-                    shutil.rmtree(venv_dir, ignore_errors=True)
-                has_venv_files = False
-            else:
-                has_venv_files = (
-                    (venv_dir / "pyvenv.cfg").is_file()
-                    and _find_venv_python_on_disk(venv_dir) is not None
-                )
-            if not has_venv_files:
-                if venv_dir.exists():
-                    shutil.rmtree(venv_dir, ignore_errors=True)
-                msg = f"正在为远端 TTS 引擎创建隔离虚拟环境：{engine_name}"
-                _safe_task_update(task, message=msg)
-                _safe_task_note(task, msg)
-                try:
-                    self._invoke_command(
-                        [
-                            sys.executable,
-                            "-m",
-                            "venv",
-                            "--without-pip",
-                            "--system-site-packages",
-                            str(venv_dir),
-                        ],
-                        task,
-                        log_path,
-                        timeout=300,
-                        env=sub_env,
-                        secret_to_scrub=hf_token,
-                        append_log=True,
-                    )
-                    _ensure_parent_venv_pth(venv_dir)
-                    venv_python_on_disk = _find_venv_python_on_disk(venv_dir)
-                    if venv_python_on_disk is not None:
-                        try:
-                            self._invoke_command(
-                                [str(venv_python_on_disk), "-m", "pip", "--version"],
-                                task,
-                                log_path,
-                                timeout=120,
-                                env=sub_env,
-                                secret_to_scrub=hf_token,
-                                append_log=True,
-                            )
-                        except RuntimeError as exc:
-                            if _is_cancelled_error(exc):
-                                raise
-                            self._invoke_command(
-                                [
-                                    str(venv_python_on_disk),
-                                    "-m",
-                                    "ensurepip",
-                                    "--upgrade",
-                                ],
-                                task,
-                                log_path,
-                                timeout=180,
-                                env=sub_env,
-                                secret_to_scrub=hf_token,
-                                append_log=True,
-                            )
-                    elif self.run_cmd_fn is None:
-                        raise RuntimeError(
-                            f"远端 TTS 引擎虚拟环境创建不完整，缺少 Python 可执行文件：{venv_dir}"
-                        )
-                except BaseException:
-                    shutil.rmtree(venv_dir, ignore_errors=True)
-                    raise
-            else:
-                _ensure_parent_venv_pth(venv_dir)
-
+            # Rebuild unchecked/legacy environments. Source and model caches remain
+            # outside the venv, so a failed install cannot poison the next attempt.
+            self._checked_envs.pop(engine_id, None)
+            if venv_dir.exists():
+                shutil.rmtree(venv_dir)
+            msg = f"正在为远端 TTS 引擎创建隔离虚拟环境：{engine_name}"
+            _safe_task_update(task, message=msg)
+            _safe_task_note(task, msg)
+            self._invoke_command(
+                [sys.executable, "-m", "venv", "--without-pip", str(venv_dir)],
+                task, log_path, timeout=300, env=sub_env,
+                secret_to_scrub=hf_token, append_log=True,
+            )
+            child_site = _find_venv_site_packages_dir(venv_dir)
+            if child_site is not None:
+                colabone_seed_pip(child_site)
+                colabone_link_shared_torch(child_site, shared)
+            elif self.run_cmd_fn is None:
+                raise RuntimeError("TTS 隔离环境创建不完整，缺少 site-packages")
             venv_python = str(self._require_venv_python(venv_dir, label=engine_name))
             constraints_path = _write_torch_constraints_file(
                 env_dir / ".colabone-torch-constraints.txt",
-                torch_constraints,
+                [*torch_constraints, *compatibility],
             )
 
             source_deps: list[str] = []
@@ -6894,6 +6914,9 @@ class ColabOneRemoteTtsRunner:
                         str(constraints_path),
                         "-r",
                         str(merged_req),
+                        # Ask pip to resolve the shared stack's non-CUDA dependencies
+                        # into this venv as well (filelock, sympy, numpy, etc.).
+                        *torch_constraints,
                     ],
                     task,
                     log_path,
@@ -6903,9 +6926,13 @@ class ColabOneRemoteTtsRunner:
                     append_log=True,
                 )
 
+            self._colabone_check_engine_installation(
+                task, engine_id, env_dir, load_check, hf_token
+            )
             marker_payload = dict(expected_fingerprint)
             marker_payload["ready_at"] = time.time()
             atomic_json(marker_path, marker_payload)
+            self._checked_envs[engine_id] = expected_fingerprint
             ready_msg = f"远端 TTS 引擎环境就绪：{engine_name}"
             _safe_task_update(task, message=ready_msg)
             _safe_task_note(task, ready_msg)

@@ -3429,7 +3429,7 @@ def test_r2_tts_engines_venv_voxcpm2_stereo_silence_pip_scrub_and_int16(
         normalize_audio_loudness,
     )
 
-    # 1. ensure_engine_env passes `venv --without-pip --system-site-packages`.
+    # 1. TTS environments bootstrap their own pip without inheriting host packages.
     recorded_cmds: list[list[str]] = []
     runner = ColabOneRemoteTtsRunner(
         runtime,
@@ -3440,12 +3440,11 @@ def test_r2_tts_engines_venv_voxcpm2_stereo_silence_pip_scrub_and_int16(
     env_dir = runner.ensure_engine_env(task, runner.get_engine("voxcpm2"))
     venv_cmds = [c for c in recorded_cmds if "venv" in c]
     assert len(venv_cmds) == 1
-    assert venv_cmds[0][:6] == [
+    assert venv_cmds[0] == [
         sys.executable,
         "-m",
         "venv",
         "--without-pip",
-        "--system-site-packages",
         str(env_dir / ".venv"),
     ]
 
