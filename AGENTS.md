@@ -1,6 +1,6 @@
 # ColabOne development
 
-- One pure Go single-binary desktop client (MyGo v0.10.0 + in-process Go controller; zero local Python runtime); inference, weights, API serving, ComfyUI workflows, and the embedded Python control service (`server/`, `common/`, `catalog/`) belong to the remote Colab runtime.
+- One pure Go single-binary desktop client (MyGo v0.11.1 + in-process Go controller; zero local Python runtime); inference, weights, API serving, ComfyUI workflows, and the embedded Python control service (`server/`, `common/`, `catalog/`) belong to the remote Colab runtime.
 - Run `python tools/install.py --root <temporary directory> --check` before commits. All tests are offline.
 - Whenever modifying `server/`, `common/`, or `catalog/`, run `python tools/sync_service_bundle.py` so `console/internal/servicebundle/embedded/` stays byte-for-byte in sync with source files (verified by `tests/test_go_python_contracts.py`).
 - On WSL2/Linux non-interactive shells, ALWAYS prepend `$HOME/.local/bin` to `PATH` and `$HOME/.local/sysroot/usr/lib/x86_64-linux-gnu` to `LD_LIBRARY_PATH`, and redirect stdin (`< /dev/null`). Never invoke Windows `/mnt/c/.../node.exe` or `npx.cmd` from Linux shells (they hang over WSL2 interop).

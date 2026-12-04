@@ -33,7 +33,7 @@ ColabOne은 **macOS (Apple Silicon)** 및 **Windows (x64)** 환경에서 빠른 
 - **OpenAI 호환 LLM 게이트웨이 (`외부 API`)** — 내장 **모델 선택** 패널에서 Hugging Face GGUF 모델을 직접 탐색하고 로드할 수 있습니다. 실시간 VRAM 및 디스크 적합성 검사, 자동 VRAM + RAM 하이브리드 로드(`--fit on`), 16/32스레드 병렬 다운로드 및 SHA-256 무결성 검증, `8K`~`128K` 컨텍스트 프리셋을 지원합니다. 개인 Cloudflare Named Tunnel을 통해 `/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/responses/compact` 엔드포인트를 안전하게 공개할 수 있습니다.
 - **ComfyUI 워크플로 스튜디오 및 네이티브 캔버스 (`ComfyUI`)** — 원격 **ComfyUI `v0.47.0`** 버전을 두 가지 모드로 실행합니다. **워크플로 스튜디오**는 ComfyUI API JSON을 깔끔한 파라미터 입력 폼으로 자동 변환하고 SHA-256으로 검증된 미리보기와 로컬 내보내기를 제공하며, **네이티브 캔버스**는 토큰 인증 터널을 통해 전용 앱 창이나 브라우저에서 전체 노드 편집기를 바로 열어줍니다.
 - **Google 드라이브 자동 영구 보관** — 앱 전용 `drive.file` 권한으로 모델 목록, ComfyUI 워크플로, 생성 결과물을 `My Drive / ColabOne_Drive`에 자동 저장합니다. 별도 설정 없이 Colab 네이티브 DriveFS(새 VM당 1회 클릭)로 바로 동작하며, 무료 Google Cloud 서비스 약관에 한 번 동의하면 팝업 없는 영구 헤드리스 `rclone` 자동 마운트로 업그레이드됩니다.
-- **일상 사용에 맞춘 설계** — 순수 Go 단일 바이너리 데스크톱 앱(MyGo `v0.10.0` + 인프로세스 Go 컨트롤러; 로컬 Python 런타임이나 동일 경로의 `runtime/`·`site-packages/` 폴더 불필요, 로컬에 Python·Go·Node.js 설치 불필요)으로 제공되며, 6개 UI 언어, 라이트/다크/시스템 설정 테마, 로컬 `0600` AES-256-GCM 암호화 보관함(`vault.enc`, OS 키체인 팝업 없음), 선택형 GPU 할당 전용 프록시, 원클릭 원격 서비스 핫 업데이트, 민감 정보가 자동 마스킹되는 실시간 **실행 로그** 패널(`Ctrl+J`)을 지원합니다.
+- **일상 사용에 맞춘 설계** — 순수 Go 단일 바이너리 데스크톱 앱(MyGo `v0.11.1` + 인프로세스 Go 컨트롤러; 로컬 Python 런타임이나 동일 경로의 `runtime/`·`site-packages/` 폴더 불필요, 로컬에 Python·Go·Node.js 설치 불필요)으로 제공되며, 6개 UI 언어, 라이트/다크/시스템 설정 테마, 로컬 `0600` AES-256-GCM 암호화 보관함(`vault.enc`, OS 키체인 팝업 없음), 선택형 GPU 할당 전용 프록시, 원클릭 원격 서비스 핫 업데이트, 민감 정보가 자동 마스킹되는 실시간 **실행 로그** 패널(`Ctrl+J`)을 지원합니다.
 
 ## 🚀 빠른 시작
 
@@ -150,8 +150,8 @@ ColabOne은 원격 Colab GPU(`127.0.0.1:8188`)에만 **ComfyUI `v0.47.0`** 버�
 
 ### 📋 사전 요구 사항
 
-- **Go** `1.27.3`
-- **Node.js** `24 LTS` (또는 `26`)
+- **Go** `1.27.4`
+- **Node.js** `26 LTS`
 - **Python** `3.12` + **`uv`** (또는 표준 `venv` + `pip`) — 빌드 및 테스트 단계 전용(내장 원격 서비스 번들 동기화, 원격 서비스 Python 테스트, 패키징 스크립트 실행)
 
 ### 🔨 환경 구성 및 빌드
@@ -212,7 +212,7 @@ ColabOne을 함께 만들고 개선해 주신 모든 분들께 감사드립니�
 - **[EasyColab](https://github.com/wy51ai/easycolab)** *(Apache-2.0)* — 데스크톱-Colab 제어 아키텍처와 헤드리스 `rclone` Google 드라이브 마운트 패턴을 참고했습니다.
 - **[colab-gpu-llm-service](https://github.com/incredible404-rgb/colab-gpu-llm-service)** *(MIT)* — 모델 매니페스트, 고정 버전 `llama.cpp` CUDA 배포 및 병렬 범위 다운로드 전략을 참고했습니다.
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)** *(MIT)* 및 **[ComfyUI](https://github.com/Comfy-Org/ComfyUI)** (`v0.47.0`, GPL-3.0) — 원격 GGUF LLM 추론 엔진과 노드 기반 이미지·비디오·멀티모달 워크플로 엔진으로 통합되어 있습니다.
-- **데스크톱 및 프론트엔드 UI 스택** — **[MyGo](https://github.com/egoist/mygo)** (`v0.10.0`, MIT), **[coder/websocket](https://github.com/coder/websocket)** *(ISC)*, **[Vue 3](https://github.com/vuejs/core)**, **[Vite](https://github.com/vitejs/vite)**, **[Ant Design Vue](https://github.com/vueComponent/ant-design-vue)**, **[Phosphor Icons](https://github.com/phosphor-icons/vue)**, **[Shiki](https://github.com/shikijs/shiki)**, **[flag-icons](https://github.com/lipis/flag-icons)** *(MIT)* 및 **[Sarasa Gothic](https://github.com/be5invis/Sarasa-Gothic)** *(SIL OFL 1.1)*.
+- **데스크톱 및 프론트엔드 UI 스택** — **[MyGo](https://github.com/egoist/mygo)** (`v0.11.1`, MIT), **[coder/websocket](https://github.com/coder/websocket)** *(ISC)*, **[Vue 3](https://github.com/vuejs/core)**, **[Vite](https://github.com/vitejs/vite)**, **[Ant Design Vue](https://github.com/vueComponent/ant-design-vue)**, **[Phosphor Icons](https://github.com/phosphor-icons/vue)**, **[Shiki](https://github.com/shikijs/shiki)**, **[flag-icons](https://github.com/lipis/flag-icons)** *(MIT)* 및 **[Sarasa Gothic](https://github.com/be5invis/Sarasa-Gothic)** *(SIL OFL 1.1)*.
 - **원격 서비스, 터널 및 드라이브 스택** — **[FastAPI](https://github.com/fastapi/fastapi)** *(MIT)*, **[Google Colab CLI](https://github.com/googlecolab/google-colab-cli)** *(Apache-2.0)*, **[cloudflared](https://github.com/cloudflare/cloudflared)** *(Apache-2.0)* 및 **[rclone](https://github.com/rclone/rclone)** *(MIT)*.
 
 ## 📜 라이선스

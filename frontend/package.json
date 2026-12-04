@@ -20,19 +20,19 @@
     "@shikijs/themes": "^4.6.0",
     "ant-design-vue": "^4.2.6",
     "flag-icons": "^7.6.0",
-    "mygo-runtime": "0.10.0",
+    "mygo-runtime": "0.11.1",
     "three": "^0.187.0",
-    "vue": "^3.5.46"
+    "vue": "^3.5.47"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.1",
+    "@playwright/test": "^1.65.2",
     "@resvg/resvg-js": "^2.6.2",
     "@types/three": "^0.187.0",
-    "@vitejs/plugin-vue": "^6.0.11",
-    "prettier": "^3.10.1",
-    "typescript": "^6.0.3",
-    "vite": "^8.3.8",
-    "vitest": "^5.1.1",
+    "@vitejs/plugin-vue": "^6.1.1",
+    "prettier": "^3.10.2",
+    "typescript": "~6.0.3",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2",
     "vue-tsc": "^3.3.14"
   }
 }

@@ -1975,6 +1975,17 @@ class ColabOneRuntime:
             or "no api key is set and cors allows all origins" in low
         )
 
+    COLABONE_FATAL_ENGINE_LOAD_MARKERS = (
+        "unknown model architecture",
+        "unknown pre-tokenizer type",
+        "unknown tokenizer",
+        "not a gguf file",
+        "invalid magic",
+        "gguf_init_from_file: failed to open",
+        "failed to open gguf",
+        "missing tensor",
+    )
+
     @classmethod
     def _summarize_engine_error(
         cls, log_text: str, returncode: int | None = None
@@ -2009,10 +2020,34 @@ class ColabOneRuntime:
         important: list[str] = []
         for ln in lines:
             low = ln.lower()
-            if any(marker in ln or marker in low for marker in key_markers):
+            if any(
+                marker in ln or marker in low
+                for marker in key_markers + cls.COLABONE_FATAL_ENGINE_LOAD_MARKERS
+            ):
                 if not important or important[-1] != ln:
                     important.append(ln)
-        selected = important[-4:] if important else lines[-4:]
+        # The final messages only describe teardown. Keep the actual loader
+        # failure, even when auto-fit and server cleanup repeat generic errors.
+        causes = [
+            ln for ln in important
+            if any(marker in ln.lower() for marker in cls.COLABONE_FATAL_ENGINE_LOAD_MARKERS)
+        ]
+        if not causes:
+            wrappers = (
+                "llama_model_load_from_file_impl: failed to load model",
+                "common_init_: failed to load model",
+                "load_model: failed to load model",
+                "exiting due to model loading error",
+                "common_fit_params: encountered an error while trying to fit params to free device memory: failed to load model",
+            )
+            causes = [ln for ln in important if not any(w in ln.lower() for w in wrappers)]
+        selected = causes[-4:] or important[-4:] or lines[-4:]
+        # Ignore timestamps when deduplicating the same error from fit/load.
+        unique: dict[str, str] = {}
+        for ln in selected:
+            key = re.sub(r"^\d[\d.:]*\s+[A-Z]\s+", "", ln)
+            unique.setdefault(key, ln)
+        selected = list(unique.values())
         summary = " | ".join(selected)
         if len(summary) > 420:
             summary = summary[:417].rstrip() + "..."
@@ -2021,32 +2056,14 @@ class ColabOneRuntime:
             return f"{oom_hint}：{summary}" if summary else oom_hint
         return summary
 
-    @staticmethod
-    def _is_fatal_non_retryable_load_error(log_text: str) -> bool:
+    @classmethod
+    def _is_fatal_non_retryable_load_error(cls, log_text: str) -> bool:
         low = (log_text or "").lower()
-        if any(
-            tok in low
-            for tok in (
-                "out of memory",
-                "cudamalloc",
-                "common_fit_params",
-                "cache type",
-                "flash_attn",
-                "does not support different k",
-                "does not divide",
-            )
-        ):
-            return False
+        # Auto-fit wraps tokenizer/architecture failures too; its presence is
+        # not evidence of memory pressure. Resource failures remain retryable
+        # unless an independent, definitive model-format failure is present.
         return any(
-            tok in low
-            for tok in (
-                "unknown model architecture",
-                "not a gguf file",
-                "invalid magic",
-                "gguf_init_from_file: failed to open",
-                "failed to open gguf",
-                "missing tensor",
-            )
+            tok in low for tok in cls.COLABONE_FATAL_ENGINE_LOAD_MARKERS
         )
 
     @staticmethod
@@ -2067,7 +2084,7 @@ class ColabOneRuntime:
     ) -> tuple[bool, list[tuple[str, list[str]]]]:
         """Build ordered scenario-based llama-server launch plans.
 
-        Verified against llama.cpp (b12032) `common/fit.cpp`:
+        Verified against llama.cpp (b12977) `common/fit.cpp`:
         - `common_fit_params()` aborts immediately if `n_gpu_layers != -1`
           (`auto`) OR if `tensor_buft_overrides` is non-empty (`-ot`,
           `--n-cpu-moe`, `--cpu-moe`).

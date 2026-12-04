@@ -33,7 +33,7 @@ ColabOne 是一款面向 **macOS (Apple Silicon)** 与 **Windows (x64)** 的原�
 - **OpenAI 兼容大模型网关（`对外 API`）** — 直接在内置**选择模型**抽屉中浏览并装载 Hugging Face GGUF 模型，支持实时显存与磁盘适配校验、显存 + 系统内存混合装载（`--fit on`）、16/32 线程 SHA-256 校验高速下载，以及 `8K`–`128K` 上下文档位。通过你自己的 Cloudflare Named Tunnel 对外提供 `/v1/models`、`/v1/chat/completions`、`/v1/responses` 与 `/v1/responses/compact` 接口。
 - **ComfyUI 工坊与原生画布（`ComfyUI`）** — 以双模式在远端运行 **ComfyUI `v0.47.0`**：**工作流工坊**可将任意 ComfyUI API JSON 自动解析为简洁的参数表单，支持经 SHA-256 校验的作品预览与导出到本地；**原生画布**则通过令牌鉴权隧道，在独立桌面窗口或系统浏览器中打开完整节点编辑器。
 - **Google 云盘自动持久化** — 使用应用专属的 `drive.file` 权限，将模型清单、ComfyUI 工作流与输出作品自动保存至 `My Drive / ColabOne_Drive`。开箱即支持 Colab 原生 DriveFS（每次新建实例点击授权一次），同意一次免费的 Google Cloud 服务条款后即可升级为永久免弹窗的无头 `rclone` 自动挂载。
-- **面向日常使用打磨** — 纯 Go 单文件原生桌面应用（MyGo `v0.10.0` + 进程内 Go 控制器，无需本机 Python 运行时或同级 `runtime/`、`site-packages/` 目录，也无需预装 Python、Go 或 Node），提供 6 种界面语言、浅色 / 深色 / 跟随系统主题、本地 `0600` AES-256-GCM 加密凭据文件存储（`vault.enc`，告别系统钥匙串弹窗）、可选的仅分配阶段 GPU 分配代理、一键应用内自动更新（基于 GitHub Releases，支持 Ed25519 签名校验、增量补丁及可选预发布通道）、一键热更新远端服务，以及自动脱敏的实时**运行日志**抽屉（`Ctrl+J`）。
+- **面向日常使用打磨** — 纯 Go 单文件原生桌面应用（MyGo `v0.11.1` + 进程内 Go 控制器，无需本机 Python 运行时或同级 `runtime/`、`site-packages/` 目录，也无需预装 Python、Go 或 Node），提供 6 种界面语言、浅色 / 深色 / 跟随系统主题、本地 `0600` AES-256-GCM 加密凭据文件存储（`vault.enc`，告别系统钥匙串弹窗）、可选的仅分配阶段 GPU 分配代理、一键应用内自动更新（基于 GitHub Releases，支持 Ed25519 签名校验、增量补丁及可选预发布通道）、一键热更新远端服务，以及自动脱敏的实时**运行日志**抽屉（`Ctrl+J`）。
 
 ## 🚀 快速开始
 
@@ -150,8 +150,8 @@ ColabOne 将 **ComfyUI `v0.47.0`** 完全部署在远端 Colab GPU（`127.0.0.1:
 
 ### 📋 环境要求
 
-- **Go** `1.27.3`
-- **Node.js** `24 LTS`（或 `26`）
+- **Go** `1.27.4`
+- **Node.js** `26 LTS`
 - **Python** `3.12` 与 **`uv`**（或标准 `venv` + `pip`）：仅用于构建与测试阶段（同步嵌入式远端服务包、运行远端 Python 单元测试与打包脚本）
 
 ### 🔨 安装依赖与构建
@@ -212,7 +212,7 @@ npm --prefix frontend run build
 - **[EasyColab](https://github.com/wy51ai/easycolab)**（Apache-2.0） — 参考了桌面端到 Colab 的控制架构以及无头 `rclone` 挂载 Google 云盘的实现模式。
 - **[colab-gpu-llm-service](https://github.com/incredible404-rgb/colab-gpu-llm-service)**（MIT） — 参考了模型清单设计、固定版本 `llama.cpp` CUDA 部署及多线程分片下载策略。
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)**（MIT）与 **[ComfyUI](https://github.com/Comfy-Org/ComfyUI)**（`v0.47.0`，GPL-3.0） — 分别作为远端 GGUF 大模型推理引擎与节点式图像、视频和多模态工作流引擎集成。
-- **桌面端与前端 UI 技术栈** — **[MyGo](https://github.com/egoist/mygo)**（`v0.10.0`，MIT）、**[coder/websocket](https://github.com/coder/websocket)**（ISC）、**[Vue 3](https://github.com/vuejs/core)**、**[Vite](https://github.com/vitejs/vite)**、**[Ant Design Vue](https://github.com/vueComponent/ant-design-vue)**、**[Phosphor Icons](https://github.com/phosphor-icons/vue)**、**[Shiki](https://github.com/shikijs/shiki)**、**[flag-icons](https://github.com/lipis/flag-icons)**（MIT）与 **[Sarasa Gothic](https://github.com/be5invis/Sarasa-Gothic)**（SIL OFL 1.1）。
+- **桌面端与前端 UI 技术栈** — **[MyGo](https://github.com/egoist/mygo)**（`v0.11.1`，MIT）、**[coder/websocket](https://github.com/coder/websocket)**（ISC）、**[Vue 3](https://github.com/vuejs/core)**、**[Vite](https://github.com/vitejs/vite)**、**[Ant Design Vue](https://github.com/vueComponent/ant-design-vue)**、**[Phosphor Icons](https://github.com/phosphor-icons/vue)**、**[Shiki](https://github.com/shikijs/shiki)**、**[flag-icons](https://github.com/lipis/flag-icons)**（MIT）与 **[Sarasa Gothic](https://github.com/be5invis/Sarasa-Gothic)**（SIL OFL 1.1）。
 - **远端服务、隧道与云盘依赖** — **[FastAPI](https://github.com/fastapi/fastapi)**（MIT）、**[Google Colab CLI](https://github.com/googlecolab/google-colab-cli)**（Apache-2.0）、**[cloudflared](https://github.com/cloudflare/cloudflared)**（Apache-2.0）与 **[rclone](https://github.com/rclone/rclone)**（MIT）。
 
 ## 📜 开源许可

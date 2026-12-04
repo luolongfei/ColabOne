@@ -456,6 +456,79 @@ def test_fatal_non_retryable_gguf_error_fast_fails_with_clean_summary(
     assert "系统内存不足 OOM" in oom_msg
 
 
+@pytest.mark.parametrize("cause", [
+    "error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'",
+    "unknown model architecture: 'future_arch'",
+    "missing tensor 'blk.0.attn_q.weight'",
+])
+def test_loader_cause_survives_fit_and_cleanup_without_retries(
+    runtime, spec, monkeypatch, cause
+):
+    install(runtime, spec)
+    monkeypatch.setattr(runtime, "gpu_info", lambda: {
+        "name": "NVIDIA RTX PRO 6000", "total_mib": 98304, "used_mib": 128,
+    })
+    monkeypatch.setattr(runtime, "prepare_engine", lambda _t: runtime.root / "llama-server")
+    attempts = []
+
+    def fake_popen(args, stdout=None, **kwargs):
+        attempts.append(list(args))
+        stdout.write((
+            f"0.00.241.220 E llama_model_load: error loading model: {cause}\n"
+            "0.00.241.226 E llama_model_load_from_file_impl: failed to load model\n"
+            "0.00.241.269 E common_fit_params: encountered an error while trying to fit params to free device memory: failed to load model\n"
+            f"0.00.316.763 E llama_model_load: error loading model: {cause}\n"
+            "0.00.316.768 E llama_model_load_from_file_impl: failed to load model\n"
+            "0.00.316.776 E cmn common_init_: failed to load model 'model.gguf'\n"
+            "0.00.316.782 E srv load_model: failed to load model, 'model.gguf'\n"
+            "0.00.317.432 E srv server_run_i: exiting due to model loading error\n"
+        ).encode())
+        stdout.flush()
+        proc = Mock()
+        proc.returncode = 1
+        proc.poll.return_value = 1
+        return proc
+
+    monkeypatch.setattr("server.runtime.subprocess.Popen", fake_popen)
+    task = wait_task(runtime, runtime.load(spec.id))
+    assert task.state == "failed"
+    assert len(attempts) == 1
+    assert task.error.count(cause) == 1
+    assert "exiting due to" not in task.error
+    assert runtime.loaded is None
+
+
+@pytest.mark.parametrize("cause", [
+    "cudaMalloc failed: out of memory",
+    "flash_attn does not support different K and V cache types",
+    "cache type block size does not divide head dimension",
+])
+def test_resource_error_remains_retryable_and_visible(runtime, cause):
+    log = (
+        f"0.00.241.220 E ggml_backend: {cause}\n"
+        "0.00.241.269 E common_fit_params: encountered an error while trying to fit params to free device memory: failed to load model\n"
+        "0.00.316.768 E llama_model_load_from_file_impl: failed to load model\n"
+        "0.00.316.776 E cmn common_init_: failed to load model 'model.gguf'\n"
+        "0.00.316.782 E srv load_model: failed to load model, 'model.gguf'\n"
+        "0.00.317.432 E srv server_run_i: exiting due to model loading error\n"
+    )
+    assert not runtime._is_fatal_non_retryable_load_error(log)
+    assert cause in runtime._summarize_engine_error(log, returncode=1)
+
+
+def test_tokenizer_cause_without_log_level_survives_cleanup(runtime):
+    cause = "unknown pre-tokenizer type: 'qwen4'"
+    log = (
+        f"llama_model_load: error loading model vocabulary: {cause}\n"
+        "llama_model_load_from_file_impl: failed to load model\n"
+        "common_init_: failed to load model 'model.gguf'\n"
+        "srv load_model: failed to load model, 'model.gguf'\n"
+        "srv server_run_i: exiting due to model loading error\n"
+    )
+    assert cause in runtime._summarize_engine_error(log, returncode=1)
+    assert runtime._is_fatal_non_retryable_load_error(log)
+
+
 def test_service_revision_reported_by_remote_status(runtime):
     from pathlib import Path
     from common.files import colabone_service_revision

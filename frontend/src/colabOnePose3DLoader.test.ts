@@ -61,7 +61,7 @@ interface FakeBrowserEnv {
   doc: Document;
   links: FakeLinkElement[];
   appendedLinks: FakeLinkElement[];
-  dispatchPreloadError(payload: unknown): void;
+  dispatchPreloadError(payload: unknown): Event;
 }
 
 function createFakeBrowserEnv(options?: {
@@ -157,10 +157,12 @@ function createFakeBrowserEnv(options?: {
     links,
     appendedLinks,
     dispatchPreloadError(payload: unknown) {
-      const ev = { type: "vite:preloadError", payload } as unknown as Event;
+      const ev = new Event("vite:preloadError", { cancelable: true });
+      Object.assign(ev, { payload });
       for (const cb of [...(winListeners.get("vite:preloadError") ?? [])]) {
         cb(ev);
       }
+      return ev;
     },
   };
 }
@@ -213,9 +215,11 @@ describe("colabOnePose3DLoader", () => {
       async () => {
         attempts += 1;
         if (attempts === 1) {
-          throw new TypeError(
+          const error = new TypeError(
             "Failed to fetch dynamically imported module: https://colab.example.com/assets/vendor-three-abc123.js",
           );
+          expect(env.dispatchPreloadError(error).defaultPrevented).toBe(false);
+          throw error;
         }
         return fakeMod;
       },
@@ -277,6 +281,36 @@ describe("colabOnePose3DLoader", () => {
     // The stale crossorigin stylesheet link should have been removed.
     expect(env.links.length).toBe(1);
     expect(env.links[0]).toBe(repaired);
+  });
+
+  it("repairs CSS before returning when Vite continues the import after a prevented preload error", async () => {
+    const cssUrl = "https://colab.example.com/assets/ColabOnePose3DModal-current.css";
+    let stylesLoaded = false;
+    const env = createFakeBrowserEnv({
+      onAppendLink(link) {
+        queueMicrotask(() => {
+          stylesLoaded = true;
+          link.dispatch("load");
+        });
+      },
+    });
+    const fakeMod = { default: { name: "ColabOnePose3DModal" } };
+    const loader = vi.fn(async () => {
+      const event = env.dispatchPreloadError(new Error(`Unable to preload CSS for ${cssUrl}`));
+      if (!event.defaultPrevented) throw new Error("CSS preload aborted module import");
+      expect(stylesLoaded).toBe(false);
+      return fakeMod;
+    });
+    const result = await colabOneLoadPose3DModule(loader, {
+      win: env.win,
+      doc: env.doc,
+      retryDelayMs: 0,
+      stylesheetTimeoutMs: 500,
+    });
+    expect(result).toBe(fakeMod);
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(stylesLoaded).toBe(true);
+    expect(env.appendedLinks[0].href).toBe(`${cssUrl}?_co_retry=1`);
   });
 
   it("fails fast without retry on SyntaxError and classifies as unsupported_browser", async () => {

@@ -87,7 +87,7 @@ DEFAULT_DOWNLOAD_THREADS = 16
 PREFLIGHT_DISK_HEADROOM_BYTES = 4 * 1024**3
 
 SAGEATTN_REPO_URL = "https://github.com/thu-ml/SageAttention.git"
-SAGEATTN_COMMIT = "d1a57a546c3d395b1ffcbeecc66d81db76f3b4b5"
+SAGEATTN_COMMIT = "eed55afe8c3213a2e32a7d6aec150fd79d6e49f5"
 _BLACKWELL_COMPUTE_CAPABILITIES = frozenset({(10, 0), (12, 0), (12, 1)})
 _SAGEATTN_WHEEL_LOCK = threading.RLock()
 _SAGEATTN_GEN_LOCK = threading.Lock()

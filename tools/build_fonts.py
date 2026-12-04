@@ -21,13 +21,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT_DIR = ROOT / "frontend/src/assets/fonts"
 
-SARASA_VERSION = "1.0.43"
+SARASA_VERSION = "1.0.44"
 SARASA_ARCHIVE = f"SarasaUiSC-TTF-{SARASA_VERSION}.7z"
 SARASA_URL = (
     f"https://github.com/be5invis/Sarasa-Gothic/releases/download/"
     f"v{SARASA_VERSION}/{SARASA_ARCHIVE}"
 )
-SARASA_SHA256 = "3dc0f534b2cfa5f98b58a574948d3e3f9eb140600bd738f259c3d077acb2de66"
+SARASA_SHA256 = "690fcaa6f872fcde520268c307cca6c37993223fadf6c9ff128bdb74c1fc92d2"
 
 WEIGHT_TARGETS: tuple[tuple[str, str], ...] = (
     ("SarasaUiSC-Regular.ttf", "sarasa-ui-sc-regular.woff2"),
@@ -201,7 +201,7 @@ def main() -> None:
         "--archive",
         type=Path,
         default=ROOT / "work/font-cache" / SARASA_ARCHIVE,
-        help="Path to the pinned SarasaUiSC-TTF-1.0.43.7z archive",
+        help="Path to the pinned SarasaUiSC-TTF-1.0.44.7z archive",
     )
     parser.add_argument(
         "--out",

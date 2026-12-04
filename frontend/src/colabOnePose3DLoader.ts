@@ -434,6 +434,7 @@ export async function colabOneLoadPose3DModule<T>(
     for (const u of cssUrls) {
       pendingFailedCssUrls.add(u);
     }
+    return cssUrls;
   };
 
   const ensurePostLoadStylesheetsRepaired = async () => {
@@ -460,7 +461,13 @@ export async function colabOneLoadPose3DModule<T>(
       capturedPreloadErrors.push(payload);
       // Record failed CSS URLs immediately so cancellation mid-load never loses
       // track of a stylesheet poisoned in Vite's internal preload seen-set.
-      recordPendingCssFromErrors([payload]);
+      const cssUrls = recordPendingCssFromErrors([payload]);
+      if (cssUrls.length > 0) {
+        // Let the module load while we repair its stylesheet before returning.
+        // Vite 8.4 retries failed CSS at its original URL; re-entering that
+        // preload can otherwise undo recovery through our cache-busted link.
+        ev.preventDefault();
+      }
     }
   };
 

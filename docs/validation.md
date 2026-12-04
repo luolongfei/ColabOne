@@ -2,7 +2,7 @@
 
 ## Pure Go single-binary desktop architecture (current)
 
-- The desktop client is now a pure Go single-binary native application (`MyGo v0.10.0` + in-process Go controller + `coder/websocket`), shipping zero local Python runtime, zero subprocess bridge pipes, and no sibling `runtime/` or `site-packages/` folders.
+- The desktop client is now a pure Go single-binary native application (`MyGo v0.11.1` + in-process Go controller + `coder/websocket`), shipping zero local Python runtime, zero subprocess bridge pipes, and no sibling `runtime/` or `site-packages/` folders.
 - The remote Python control service (`server/`, `common/`, `catalog/`) is embedded directly inside the Go binary (`console/internal/servicebundle/embedded/` via `go:embed`, synced with `tools/sync_service_bundle.py`) and deployed exclusively onto the remote Colab GPU runtime.
 - Offline validation (`tools/install.py --root work/check --check`) runs `go vet`/`go test` across all Go desktop/controller packages, cross-language contract tests (`tests/test_go_python_contracts.py`), remote-service & packaging pytest suites, Vitest frontend tests, and production frontend + native binary builds with zero live Google, Hugging Face, or GPU calls.
 - The dated `2026-11-15` entries below are historical records captured prior to retiring the legacy local Python bridge and bundled CPython runtime.
