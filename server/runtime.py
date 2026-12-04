@@ -36,6 +36,7 @@ from common.comfyui import (
     WorkflowRunRequest,
     WorkflowTemplate,
     apply_workflow_overrides,
+    colabone_anime_storyboard_input_ids,
     extract_workflow_fields,
     validate_colabone_hf_token,
 )
@@ -4726,6 +4727,8 @@ class ColabOneRuntime:
                 raise ColabOneConflictError("请等待当前任务完成，或先停止它")
 
         wf = self._lookup_comfy_workflow(req.workflow_id)
+        if (wf.get("pipeline") or {}).get("kind") == "anime_drama":
+            input_ids = tuple(sorted(set(input_ids) | colabone_anime_storyboard_input_ids(req)))
         workflow_name = str(wf.get("name") or req.workflow_id).strip()[:160]
         summary = _build_workflow_task_summary(wf, req)
 

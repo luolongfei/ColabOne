@@ -1007,6 +1007,52 @@ def test_protected_lru_input_cleanup_preserves_running_and_queued_inputs(
         assert rt.tasks[s1["id"]].state == "completed"
 
 
+def test_anime_direct_media_ids_are_verified_and_protected_while_queued(tmp_path, monkeypatch):
+    rt = _make_runtime(tmp_path)
+    rt.gpu_info = lambda: {"name": "Offline GPU", "total_mib": 98304, "used_mib": 256}
+    started = threading.Event()
+    release = threading.Event()
+
+    def hold(task, req):
+        started.set()
+        release.wait(timeout=10)
+        return []
+
+    monkeypatch.setattr(rt.comfy, "run_workflow", hold)
+    monkeypatch.setattr(comfy_mod, "MAX_TOTAL_INPUT_BYTES", 950)
+    running = rt.comfy.store.save_input("running.wav", base64.b64encode(b"a" * 300).decode())
+    queued = rt.comfy.store.save_input("queued.wav", base64.b64encode(b"b" * 300).decode())
+    unused = rt.comfy.store.save_input("unused.wav", base64.b64encode(b"c" * 300).decode())
+
+    def request(identity):
+        return {"workflow_id": "anime-drama-2d", "overrides": {
+            "pipeline.work_mode": "storyboard",
+            "pipeline.episode_json": json.dumps({"shots": [{
+                "shot_id": "shot_1", "custom_sfx_audio": f"input_id:{identity}",
+            }]}),
+        }}
+
+    try:
+        with pytest.raises(ValueError, match="输入文件已失效"):
+            rt.run_comfyui_workflow(request("0" * 32))
+        first = rt.run_comfyui_workflow(request(running["id"]))
+        assert started.wait(timeout=3)
+        second = rt.run_comfyui_workflow(request(queued["id"]))
+        assert second["state"] == "queued"
+        rt.comfy.store.inputs_index[running["id"]]["last_used"] = 1
+        rt.comfy.store.inputs_index[queued["id"]]["last_used"] = 2
+        rt.comfy.store.inputs_index[unused["id"]]["last_used"] = 9999999999
+        rt.comfy.store.save_input("fresh.wav", base64.b64encode(b"d" * 300).decode())
+        assert rt.comfy.store.input_file(running["id"])[1].is_file()
+        assert rt.comfy.store.input_file(queued["id"])[1].is_file()
+        with pytest.raises(ValueError, match="输入文件已失效"):
+            rt.comfy.store.input_file(unused["id"])
+    finally:
+        release.set()
+    assert _wait_until(lambda: rt.tasks[second["id"]].state == "completed")
+    assert rt.tasks[first["id"]].state == "completed"
+
+
 def test_cancel_running_auto_release_keeps_armed_with_queue_and_aborts_when_empty(
     tmp_path, monkeypatch
 ):

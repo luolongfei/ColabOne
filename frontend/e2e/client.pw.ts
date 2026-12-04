@@ -1213,7 +1213,7 @@ async function mock(page: any, ready = false, path = "/") {
             }
             if (action === "comfyui.input.upload") {
               return JSON.stringify({
-                id: `asset-mock-${calls.length}`,
+                id: calls.length.toString(16).padStart(32, "0"),
                 filename: payload?.filename || "upload.bin",
               });
             }
@@ -12666,6 +12666,73 @@ test("bottom task progress dock truncates long header text with ellipsis on one 
   await dockCopy.hover();
   await page.waitForTimeout(220);
   await expect(tooltip).toHaveCount(0);
+});
+
+test("2D Anime storyboard uploads keyframes with valid workflow input keys", async ({ page }) => {
+  const catalog = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
+      "utf8",
+    ),
+  );
+  const template = catalog.templates.find((item: any) => item.id === "anime-drama-2d");
+  await mock(page, true);
+  await page.evaluate((template) => {
+    const state = (window as any).__state;
+    state.workflows = [{ ...template, built_in: true, source: "builtin" }];
+    state.runtime.comfyui.running = true;
+    state.runtime.gpu.total_mib = 98304;
+    state.runtime.resources.gpu.total_mib = 98304;
+  }, template);
+  await navItem(page, "ComfyUI").click();
+  await page.getByText("2D 动漫 / 漫剧工坊").first().click();
+  await page.getByTestId("anime-open-storyboard-btn").click();
+  const storyboard = page.locator(".co-anime-sb-modal-wrap");
+  await storyboard.getByTestId("storyboard-next-step-btn").click();
+  const chooser = page.waitForEvent("filechooser");
+  await storyboard.getByTitle("上传本地图片作为首帧", { exact: true }).first().click();
+  await (await chooser).setFiles({
+    name: "keyframe.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=",
+      "base64",
+    ),
+  });
+  await expect(storyboard.locator(".co-anime-kf-img").first()).toBeVisible();
+  await storyboard.getByTestId("storyboard-next-step-btn").click();
+  await storyboard.getByTestId("storyboard-submit-episode-btn").click();
+  await expect.poll(() => page.evaluate(() =>
+    (window as any).__calls.filter((call: any) => call.action === "comfyui.run").length,
+  )).toBe(1);
+  const calls = await page.evaluate(() => (window as any).__calls);
+  const run = calls.find((call: any) => call.action === "comfyui.run").payload;
+  const uploads = calls.filter((call: any) => call.action === "comfyui.input.upload");
+  expect(uploads).toHaveLength(1);
+  expect(run.workflow_id).toBe("anime-drama-2d");
+  const episode = JSON.parse(run.overrides["pipeline.episode_json"]);
+  const reference = episode.shots[0].start_keyframe;
+  expect(reference).toMatch(/^input:/);
+  const key = reference.slice("input:".length);
+  // The desktop and remote validators both require node_id.input_name keys.
+  expect(key).toMatch(/^[A-Za-z0-9_-]+\.[^.]{1,80}$/);
+  expect(Object.keys(run.inputs)).toEqual([key]);
+  expect(run.inputs[key]).toBeTruthy();
+
+  // A runtime switch must invalidate the uploaded episode, even though its JSON remains in the draft.
+  await page.evaluate(() => {
+    const runtime = (window as any).__state.runtime;
+    runtime.id = "another-runtime";
+    runtime.gpu.name = "Offline second GPU";
+    runtime.resources.gpu.name = "Offline second GPU";
+  });
+  await expect(page.getByText("Offline second GPU", { exact: true }).first()).toBeVisible();
+  await page.getByText("2D 动漫 / 漫剧工坊").first().click();
+  await page.getByTestId("comfy-drawer-run-btn").click();
+  await expect(page.getByText("整集分镜模式请先启动 GPU 并在分镜工作台点击「同步分镜并一键渲染整集」").first()).toBeVisible();
+  expect(await page.evaluate(() =>
+    (window as any).__calls.filter((call: any) => call.action === "comfyui.run").length,
+  )).toBe(1);
 });
 
 test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside viewport without overflow or z-index inversion", async ({

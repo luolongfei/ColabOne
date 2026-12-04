@@ -1,5 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import {
+  colabOneUploadAnimeEpisodeMedia,
+  ColabOneAnimeRunScope,
+} from "./colabOneAnimeMedia";
 import { isColabOneReducedMotion } from "./colabOneMotion";
 import {
   Alert as AAlert,
@@ -1269,6 +1273,7 @@ function handleAnimeCastPickedForShot(item: ColabOneAnimeCastRecord) {
   animeCastRefreshTick.value += 1;
 }
 const animeRunExtraInputs = ref<Record<string, string>>({});
+const animeRunScope = new ColabOneAnimeRunScope();
 const COLABONE_ANIME_QUICK_MEDIA_KEYS = new Set([
   "1.image",
   "2.image",
@@ -1281,162 +1286,14 @@ const COLABONE_ANIME_QUICK_MEDIA_KEYS = new Set([
   "pipeline.bgm_audio",
 ]);
 
-function animeMimeToExt(mime: string, fallback: string): string {
-  const m = mime.toLowerCase();
-  if (m.includes("png")) return "png";
-  if (m.includes("jpeg") || m.includes("jpg")) return "jpg";
-  if (m.includes("webp")) return "webp";
-  if (m.includes("mpeg") || m.includes("mp3")) return "mp3";
-  if (m.includes("flac")) return "flac";
-  if (m.includes("ogg")) return "ogg";
-  if (m.includes("mp4") || m.includes("m4a")) return "m4a";
-  if (m.includes("wav")) return "wav";
-  return fallback;
-}
-
-async function uploadAnimeEpisodeDataUrls(
-  episodePayload: Record<string, unknown>,
-  targetRuntimeId: string | undefined,
-  targetWorkflowId: string,
-): Promise<{
-  cleanPayload: Record<string, unknown>;
-  extraInputs: Record<string, string>;
-}> {
-  const cloned = JSON.parse(JSON.stringify(episodePayload)) as Record<
-    string,
-    unknown
-  >;
-  const extraInputs: Record<string, string> = {};
-  const dedup = new Map<string, string>();
-  let uploadIndex = 0;
-
-  async function offloadIfDataUrl(
-    val: unknown,
-    prefix: string,
-    defaultExt: string,
-  ): Promise<unknown> {
-    if (typeof val !== "string") return val;
-    const trimmed = val.trim();
-    if (!trimmed.startsWith("data:")) return val;
-    const cached = dedup.get(trimmed);
-    if (cached) return cached;
-    const match = /^data:([^;]+);base64,(.+)$/s.exec(trimmed);
-    if (!match) return val;
-    const ext = animeMimeToExt(match[1], defaultExt);
-    const filename = `${prefix}_${uploadIndex + 1}.${ext}`;
-    const res = await colabOneCommand<{ id?: string }>("comfyui.input.upload", {
-      filename,
-      data: match[2],
-    });
-    if (
-      disposed ||
-      props.state.runtime.id !== targetRuntimeId ||
-      selectedWorkflowId.value !== targetWorkflowId
-    ) {
-      throw new Error("工作流或远端实例已切换，已取消本次分镜素材上传");
-    }
-    const assetId = typeof res?.id === "string" ? res.id.trim() : "";
-    if (!assetId) {
-      throw new Error(`远端上传分镜素材失败：${filename}`);
-    }
-    const idx = uploadIndex;
-    uploadIndex += 1;
-    let marker: string;
-    if (idx < 32) {
-      const slotKey = `anime_media_${idx}`;
-      extraInputs[slotKey] = assetId;
-      marker = `input:${slotKey}`;
-    } else {
-      marker = `input_id:${assetId}`;
-    }
-    dedup.set(trimmed, marker);
-    return marker;
-  }
-
-  if (Array.isArray(cloned.scenes)) {
-    for (let si = 0; si < cloned.scenes.length; si += 1) {
-      const sc = cloned.scenes[si];
-      if (!sc || typeof sc !== "object") continue;
-      const scObj = sc as Record<string, unknown>;
-      scObj.location_image = await offloadIfDataUrl(
-        scObj.location_image,
-        `anime_scene_${si + 1}_loc`,
-        "png",
-      );
-      scObj.bgm_audio = await offloadIfDataUrl(
-        scObj.bgm_audio,
-        `anime_scene_${si + 1}_bgm`,
-        "wav",
-      );
-    }
-  }
-
-  if (Array.isArray(cloned.shots)) {
-    for (let i = 0; i < cloned.shots.length; i += 1) {
-      const sh = cloned.shots[i];
-      if (!sh || typeof sh !== "object") continue;
-      const shObj = sh as Record<string, unknown>;
-      shObj.start_keyframe = await offloadIfDataUrl(
-        shObj.start_keyframe,
-        `anime_shot_${i + 1}_start`,
-        "png",
-      );
-      shObj.end_keyframe = await offloadIfDataUrl(
-        shObj.end_keyframe,
-        `anime_shot_${i + 1}_end`,
-        "png",
-      );
-      shObj.scene_image = await offloadIfDataUrl(
-        shObj.scene_image,
-        `anime_shot_${i + 1}_scene`,
-        "png",
-      );
-      shObj.custom_sfx_audio = await offloadIfDataUrl(
-        shObj.custom_sfx_audio,
-        `anime_shot_${i + 1}_sfx`,
-        "wav",
-      );
-      if (Array.isArray(shObj.cast_images)) {
-        const nextCast: unknown[] = [];
-        for (let ci = 0; ci < shObj.cast_images.length; ci += 1) {
-          nextCast.push(
-            await offloadIfDataUrl(
-              shObj.cast_images[ci],
-              `anime_shot_${i + 1}_cast_${ci + 1}`,
-              "png",
-            ),
-          );
-        }
-        shObj.cast_images = nextCast;
-      }
-      if (Array.isArray(shObj.dialogues)) {
-        for (let di = 0; di < shObj.dialogues.length; di += 1) {
-          const dlg = shObj.dialogues[di];
-          if (!dlg || typeof dlg !== "object") continue;
-          const dObj = dlg as Record<string, unknown>;
-          dObj.voice_ref_audio = await offloadIfDataUrl(
-            dObj.voice_ref_audio,
-            `anime_shot_${i + 1}_dlg_${di + 1}_voice`,
-            "wav",
-          );
-          dObj.emotion_ref_audio = await offloadIfDataUrl(
-            dObj.emotion_ref_audio,
-            `anime_shot_${i + 1}_dlg_${di + 1}_emo`,
-            "wav",
-          );
-        }
-      }
-    }
-  }
-
-  return { cleanPayload: cloned, extraInputs };
-}
-
 async function handleApplyAnimeCastToQuick(
   payload: ColabOneAppliedAnimeCastPayload,
 ) {
   const wf = selectedWorkflow.value;
-  if (!wf || !isAnimeDramaWorkflow.value) return;
+  if (!wf || !isAnimeDramaWorkflow.value || submittingRun.value) return;
+  animeRunScope.reset();
+  animeRunExtraInputs.value = {};
+  fieldValues.value["pipeline.episode_json"] = "";
   fieldValues.value["pipeline.work_mode"] = "quick_shot";
   const castSlotKeys = [
     "1.image",
@@ -1512,7 +1369,10 @@ async function handleSubmitAnimeEpisode(
   episodePayload: Record<string, unknown>,
 ) {
   const wf = selectedWorkflow.value;
-  if (!wf || !isAnimeDramaWorkflow.value) return;
+  if (!wf || !isAnimeDramaWorkflow.value || submittingRun.value) return;
+  animeRunScope.reset();
+  animeRunExtraInputs.value = {};
+  fieldValues.value["pipeline.episode_json"] = "";
   fieldValues.value["pipeline.work_mode"] = "storyboard";
   fieldValues.value["pipeline.project_id"] = String(
     episodePayload.project_id || "anime_episode",
@@ -1563,14 +1423,21 @@ async function handleSubmitAnimeEpisode(
 
   const targetRuntimeId = props.state.runtime.id;
   const targetWorkflowId = wf.id;
+  const generation = animeRunScope.generation;
+  const isCurrent = () =>
+    !disposed &&
+    animeRunScope.generation === generation &&
+    props.state.runtime.id === targetRuntimeId &&
+    selectedWorkflowId.value === targetWorkflowId;
   submittingRun.value = true;
   let readyToRun = false;
   try {
-    const { cleanPayload, extraInputs } = await uploadAnimeEpisodeDataUrls(
+    const { cleanPayload, extraInputs } = await colabOneUploadAnimeEpisodeMedia(
       episodePayload,
-      targetRuntimeId,
-      targetWorkflowId,
+      (payload) => colabOneCommand<{ id?: string }>("comfyui.input.upload", payload),
+      isCurrent,
     );
+    if (!isCurrent()) return;
     const serialized = JSON.stringify(cleanPayload);
     if (serialized.length > 195_000) {
       throw new Error(
@@ -1579,6 +1446,7 @@ async function handleSubmitAnimeEpisode(
     }
     animeRunExtraInputs.value = extraInputs;
     fieldValues.value["pipeline.episode_json"] = serialized;
+    animeRunScope.prepare(targetRuntimeId, targetWorkflowId, serialized);
     readyToRun = true;
   } catch (err) {
     if (!disposed) {
@@ -1587,7 +1455,7 @@ async function handleSubmitAnimeEpisode(
   } finally {
     submittingRun.value = false;
   }
-  if (readyToRun && !disposed) {
+  if (readyToRun && isCurrent()) {
     await runWorkflow();
   }
 }
@@ -7425,6 +7293,7 @@ function resetWorkflowEditorState(
   pendingUploads.value = {};
   uploadedInputIds.value = {};
   animeRunExtraInputs.value = {};
+  animeRunScope.reset();
   uploadedNames.value = {};
   revokeAllLocalPreviews();
   voicePreviewTextCustomEdited.value = false;
@@ -8130,6 +7999,7 @@ watch(
     }
     uploadedInputIds.value = {};
     animeRunExtraInputs.value = {};
+    animeRunScope.reset();
     if (isAudioExtractWorkflow.value && fieldValues.value["pipeline.media_input_id"]) {
       fieldValues.value["pipeline.media_input_id"] = "";
     }
@@ -8205,6 +8075,7 @@ function resetFields() {
   pendingUploads.value = {};
   uploadedInputIds.value = {};
   animeRunExtraInputs.value = {};
+  animeRunScope.reset();
   uploadedNames.value = {};
   revokeAllLocalPreviews();
   voicePreviewTextCustomEdited.value = false;
@@ -9059,6 +8930,18 @@ async function runWorkflow() {
 }
 
 async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
+  if (
+    isAnimeDramaWorkflow.value &&
+    fieldValues.value["pipeline.work_mode"] === "storyboard" &&
+    !animeRunScope.matches(
+      props.state.runtime.id,
+      selectedWorkflowId.value,
+      fieldValues.value["pipeline.episode_json"],
+    )
+  ) {
+    reportError(t("comfy.oneShotAnimeStoryboardUnsupported"));
+    return;
+  }
   if (!canSubmitWorkflowRun.value) {
     return;
   }
@@ -9482,10 +9365,7 @@ async function executeOneShotWorkflowRun(skipPediatricPose3dGuard: boolean) {
     isAnimeDramaWorkflow.value &&
     String(fieldValues.value["pipeline.work_mode"] || "").trim() ===
       "storyboard";
-  if (
-    isAnimeStoryboardRun &&
-    !String(fieldValues.value["pipeline.episode_json"] || "").trim()
-  ) {
+  if (isAnimeStoryboardRun) {
     reportError(t("comfy.oneShotAnimeStoryboardUnsupported"));
     return;
   }

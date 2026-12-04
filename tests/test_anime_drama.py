@@ -13,6 +13,8 @@ import pytest
 
 from common.comfyui import (
     ColabOneAnimeEpisodeSpec,
+    WorkflowRunRequest,
+    colabone_anime_storyboard_input_ids,
     ComfyCatalog,
     validate_comfy_api_workflow,
 )
@@ -49,6 +51,51 @@ from server.anime_sfx_engines import (
     synthesize_colabone_anime_sfx_tag,
 )
 from server.comfyui import colabone_comfy_hybrid_launch_args
+
+
+def test_storyboard_input_ids_cover_all_media_and_overflow_slots():
+    identities = [f"{index:032x}" for index in range(1, 10)]
+    refs = [f"input_id:{identity}" for identity in identities]
+    episode = {
+        "scenes": [{"scene_id": "scene_1", "location_image": refs[0], "bgm_audio": refs[1]}],
+        "shots": [{
+            "shot_id": "shot_1", "start_keyframe": "input:pipeline.anime_media_0",
+            "end_keyframe": refs[3], "scene_image": refs[4], "cast_images": [refs[5]],
+            "custom_sfx_audio": refs[6],
+            "dialogues": [{"voice_ref_audio": refs[7], "emotion_ref_audio": refs[8]}],
+        }],
+    }
+    request = WorkflowRunRequest(
+        workflow_id="anime-drama-2d",
+        inputs={"pipeline.anime_media_0": identities[2]},
+        overrides={"pipeline.work_mode": "storyboard", "pipeline.episode_json": json.dumps(episode)},
+    )
+    assert colabone_anime_storyboard_input_ids(request) == set(identities)
+
+
+@pytest.mark.parametrize("reference", ["input:anime_media_0", "input:pipeline.anime_media_0", "input_id:bad", "project_asset:old.png"])
+def test_storyboard_rejects_missing_or_unuploaded_media(reference):
+    request = WorkflowRunRequest(
+        workflow_id="anime-drama-2d",
+        overrides={"pipeline.work_mode": "storyboard", "pipeline.episode_json": json.dumps({
+            "shots": [{"shot_id": "shot_1", "start_keyframe": reference}],
+        })},
+    )
+    with pytest.raises(ValueError, match="分镜素材"):
+        colabone_anime_storyboard_input_ids(request)
+
+
+def test_storyboard_requires_episode_and_missing_refs_never_fall_back(tmp_path):
+    request = WorkflowRunRequest(workflow_id="anime-drama-2d", overrides={"pipeline.work_mode": "storyboard"})
+    with pytest.raises(ValueError, match="整集分镜为空"):
+        colabone_anime_storyboard_input_ids(request)
+    runner = ColabOneAnimeDramaRunner.__new__(ColabOneAnimeDramaRunner)
+    store = MagicMock()
+    store.input_file.side_effect = KeyError("missing")
+    runner.comfy = SimpleNamespace(store=store)
+    for reference in ("input:pipeline.anime_media_0", f"input_id:{'a' * 32}"):
+        with pytest.raises(ValueError, match="已失效"):
+            runner._resolve_media_ref(reference, {}, tmp_path, "frame.png")
 
 
 def test_comfy_v0470_catalog_and_anime_template_valid():

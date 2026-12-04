@@ -1433,6 +1433,41 @@ class ColabOneAnimeEpisodeSpec(BaseModel):
         return self
 
 
+def colabone_anime_storyboard_input_ids(req: WorkflowRunRequest) -> set[str]:
+    """Validate storyboard media references and include assets beyond the 32 input slots."""
+    if str(req.overrides.get("pipeline.work_mode") or "").strip().lower() != "storyboard":
+        return set()
+    raw = str(req.overrides.get("pipeline.episode_json") or "").strip()
+    if not raw:
+        raise ValueError("整集分镜为空，请在分镜工作台同步分镜后再运行")
+    episode = ColabOneAnimeEpisodeSpec.model_validate_json(raw)
+    refs = []
+    for scene in episode.scenes:
+        refs.extend((scene.location_image, scene.bgm_audio))
+    for shot in episode.shots:
+        refs.extend((shot.start_keyframe, shot.end_keyframe, shot.scene_image, shot.custom_sfx_audio))
+        refs.extend(shot.cast_images)
+        for dialogue in shot.dialogues:
+            refs.extend((dialogue.voice_ref_audio, dialogue.emotion_ref_audio))
+    identities: set[str] = set()
+    for value in refs:
+        ref = value.strip()
+        if not ref:
+            continue
+        if ref.startswith("input:"):
+            identity = req.inputs.get(ref[6:])
+            if not identity:
+                raise ValueError("分镜素材引用已失效，请在分镜工作台重新同步素材")
+        elif ref.startswith("input_id:"):
+            identity = ref[9:]
+            if not _ASSET_ID_RE.fullmatch(identity):
+                raise ValueError("分镜素材 ID 不合法，请在分镜工作台重新同步素材")
+        else:
+            raise ValueError("分镜素材尚未上传，请在分镜工作台重新同步素材")
+        identities.add(identity)
+    return identities
+
+
 class ColabOneAudioExtractPoint(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     x: float = Field(ge=0.0, le=1.0)

@@ -2292,10 +2292,12 @@ class ColabOneAnimeDramaRunner:
                     if hasattr(store, "touch_inputs"):
                         store.touch_inputs([asset_id])
                     return Path(fpath)
-                except Exception:
-                    return None
-            return None
-        if ref.startswith("input:") and ref[6:] in input_files:
+                except (KeyError, FileNotFoundError, ValueError) as exc:
+                    raise ValueError("分镜素材已失效，请在分镜工作台重新同步素材") from exc
+            raise ValueError("分镜素材已失效，请在分镜工作台重新同步素材")
+        if ref.startswith("input:"):
+            if ref[6:] not in input_files:
+                raise ValueError("分镜素材引用已失效，请在分镜工作台重新同步素材")
             return input_files[ref[6:]]
         if ref in input_files:
             return input_files[ref]
