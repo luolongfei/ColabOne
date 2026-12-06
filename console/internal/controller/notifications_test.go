@@ -574,7 +574,14 @@ func TestControllerNotificationMultiInstanceSwitchAndSecondaryEvents(t *testing.
 		return nil
 	}
 	h.ctrl.MonitorOnce(context.Background())
-	waitForCondition(t, 2*time.Second, func() bool { return countByPrefix("gpu-autoreleased-idle-ep-A") == 1 }, "active instance auto-release with remaining secondary session")
+	waitForCondition(t, 2*time.Second, func() bool { return countByPrefix("gpu-autoreleased-unknown-ep-A") == 1 }, "active instance auto-release with remaining secondary session")
+	mu.Lock()
+	defer mu.Unlock()
+	for _, req := range sysReqs {
+		if strings.HasPrefix(req.ID, "gpu-autoreleased-unknown-ep-A") && (strings.Contains(req.Body, "due to inactivity") || strings.Contains(req.Body, "因空闲")) {
+			t.Fatalf("unexplained disappearance must not claim idle release: %+v", req)
+		}
+	}
 }
 
 func TestControllerNotificationStartReuseCancelAndLocalization(t *testing.T) {

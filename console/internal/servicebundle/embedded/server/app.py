@@ -314,6 +314,7 @@ def create_colabone_app(runtime, token, background=False):
 
     @app.post("/api/v1/configure", dependencies=auth)
     def configure(body: ColabOneConfigureRequest):
+        guard_config_persisted = False
         effective_mode = body.release_mode
         if effective_mode is None:
             effective_mode = "never" if body.idle_minutes <= 0 else "idle"
@@ -323,6 +324,7 @@ def create_colabone_app(runtime, token, background=False):
             runtime.idle_countdown_seconds = body.idle_countdown_seconds
             runtime.deadline = body.deadline
             runtime.release_mode = effective_mode
+            runtime.colabone_log_release("configured")
         cfg_env = os.environ.get("COLABONE_REMOTE_CONFIG", "")
         if cfg_env:
             cfg_path = Path(cfg_env)
@@ -341,9 +343,17 @@ def create_colabone_app(runtime, token, background=False):
                             data["deadline"] = deadline
                             data["release_mode"] = release_mode
                             atomic_json(cfg_path, data)
-                except (OSError, ValueError):
-                    pass
-        return {"ok": True}
+                            guard_config_persisted = True
+                            runtime.colabone_log_release("guard_config_persisted", deadline=deadline, mode=release_mode, idle_minutes=idle_minutes)
+                        else:
+                            runtime.colabone_log_release("guard_config_invalid")
+                    else:
+                        runtime.colabone_log_release("guard_config_unavailable")
+                except (OSError, ValueError) as exc:
+                    runtime.colabone_log_release("guard_config_write_failed", error_type=type(exc).__name__)
+        else:
+            runtime.colabone_log_release("guard_config_unavailable")
+        return {"ok": True, "guard_config_persisted": guard_config_persisted, "server_time": time.time()}
 
     @app.post("/api/v1/activity", dependencies=auth)
     def activity(body: ColabOneActivityRequest):

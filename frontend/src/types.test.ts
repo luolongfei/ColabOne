@@ -135,7 +135,7 @@ describe("remote-only operation gates", () => {
     state.runtime.state = "ready";
     expect(canColabOneLoadModel({ ...model, downloaded: false }, state)).toBe(false);
   });
-  it("blocks a model switch during public API or ComfyUI execution", () => {
+  it("accepts a model switch during public API requests but keeps ComfyUI exclusive", () => {
     const state = createColabOneSnapshot();
     state.runtime.state = "ready";
     state.runtime.tasks = [
@@ -149,7 +149,7 @@ describe("remote-only operation gates", () => {
         error: "",
       },
     ];
-    expect(canColabOneLoadModel(model, state)).toBe(false);
+    expect(canColabOneLoadModel(model, state)).toBe(true);
 
     state.runtime.tasks = [
       {

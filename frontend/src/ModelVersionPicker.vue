@@ -62,6 +62,7 @@ const props = defineProps<{
   allowCustomName?: boolean;
   showSaveButton?: boolean;
   showUseLoaded?: boolean;
+  loadedFilename?: string;
   savedTagForFile?: (filename: string) => string;
   fileDiskState?: (filename: string) => ColabOneFileDiskState | undefined;
   downloadDisabledReason?: string;
@@ -276,6 +277,12 @@ const canSave = computed(
     !props.installing &&
     !!selectedOption.value &&
     !selectedOption.value.disabled,
+);
+
+const canUseLoaded = computed(() => props.showUseLoaded &&
+  props.selectedFilename === props.loadedFilename &&
+  props.contextLength === (props.runtime?.active_options?.context_length || 8192) &&
+  props.temperature === (props.runtime?.active_options?.temperature ?? 0.7),
 );
 
 function selectOption(opt: ColabOneVersionOption) {
@@ -1052,7 +1059,7 @@ async function openRepoHome() {
             {{ t("models.addToMine") }}
           </AButton>
           <AButton
-            v-if="showUseLoaded"
+            v-if="canUseLoaded"
             type="primary"
             ghost
             size="small"

@@ -490,6 +490,10 @@ func (c *ColabOneController) notifyShareGPUAutoReleased(shareID, endpoint, gpu, 
 	gpuLabel := strings.ToUpper(strings.TrimSpace(gpu))
 	var title, subtitle, body string
 	switch reasonKind {
+	case "unknown":
+		title = notifyLocalePick(loc, "GPU 实例已停止，原因未确认", "GPU 實例已停止，原因未確認", "GPU 實例已停止，原因未確認", "GPU Runtime Stopped; Cause Unconfirmed", "GPU が停止しました。原因は未確認です", "GPU 인스턴스 중지, 원인 미확인")
+		subtitle = notifyLocalePick(loc, "云端算力会话已结束", "雲端算力工作階段已結束", "雲端算力工作階段已結束", "Cloud compute session ended", "クラウド計算セッションが終了しました", "클라우드 컴퓨팅 세션이 종료되었습니다")
+		body = notifyLocalePick(loc, "实例已从活跃列表消失，尚未确认是远端释放还是 Colab 侧回收。", "實例已從活躍清單消失，尚未確認是遠端釋放還是 Colab 側回收。", "實例已從活躍清單消失，尚未確認是遠端釋放還是 Colab 側回收。", "The runtime disappeared from active assignments. Remote release or Colab reclamation has not been confirmed.", "アクティブ一覧からインスタンスが消えました。リモートでの解放か Colab 側の回収かは未確認です。", "활성 목록에서 인스턴스가 사라졌습니다. 원격 해제인지 Colab 회수인지 확인되지 않았습니다.")
 	case "cu_limit":
 		title = notifyLocalePick(loc, "算力配额已达上限，GPU 已自动释放", "算力配額已達上限，GPU 已自動釋放", "算力配額已達上限，GPU 已自動釋放", "Share Quota Reached — GPU Auto-Released", "配額上限により GPU を自動解放しました", "할당량 도달로 GPU 자동 해제됨")
 		subtitle = notifyLocalePick(loc, "本次云端算力会话已安全结束", "本次雲端算力工作階段已安全結束", "本次雲端算力工作階段已安全結束", "Cloud compute session ended safely", "計算セッションが安全に終了しました", "클라우드 컴퓨팅 세션이 안전하게 종료되었습니다")

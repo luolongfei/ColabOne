@@ -975,7 +975,7 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 					c.log("远端实例已完成作品同步至 Google 云盘并自动释放", "云盘", "info")
 					c.notifyGPUAutoReleasedForEndpoint(d.ep, d.gpu, "workflow_sync", "", nil)
 				} else if d.wasReady {
-					c.notifyGPUAutoReleasedForEndpoint(d.ep, d.gpu, "idle", "", nil)
+					c.notifyGPUAutoReleasedForEndpoint(d.ep, d.gpu, "unknown", "", nil)
 				}
 			}
 			if allManagedStopped {
@@ -1090,7 +1090,7 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 						c.log("远端实例已完成作品同步至 Google 云盘并自动释放", "云盘", "info")
 						c.notifyGPUAutoReleasedForEndpoint(activeEP, droppedGPU, "workflow_sync", "", nil)
 					} else if wasReadyBeforeDrop {
-						c.notifyGPUAutoReleasedForEndpoint(activeEP, droppedGPU, "idle", "", nil)
+						c.notifyGPUAutoReleasedForEndpoint(activeEP, droppedGPU, "unknown", "", nil)
 					}
 					c.endCUUsageRunIfNoExternal(nil, activeEP)
 					c.triggerBackgroundDriveOutputsSync()
@@ -1172,7 +1172,7 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 							c.notifyGPUAutoReleasedForEndpoint(activeEP, droppedGPU, "workflow_sync", "", nil)
 							c.triggerBackgroundDriveOutputsSync()
 						} else if wasReadyBeforeDrop {
-							c.notifyGPUAutoReleasedForEndpoint(activeEP, droppedGPU, "idle", "", nil)
+							c.notifyGPUAutoReleasedForEndpoint(activeEP, droppedGPU, "unknown", "", nil)
 							c.triggerBackgroundDriveOutputsSync()
 						}
 					}
@@ -1544,7 +1544,7 @@ func (c *ColabOneController) handleSecondarySessionDropped(ep string, expectedOp
 			c.triggerBackgroundDriveOutputsSync()
 		}
 	} else if wasReady {
-		c.notifyGPUAutoReleasedForEndpoint(ep, droppedGPU, "idle", "", nil)
+		c.notifyGPUAutoReleasedForEndpoint(ep, droppedGPU, "unknown", "", nil)
 		if triggerDriveSync {
 			c.triggerBackgroundDriveOutputsSync()
 		}

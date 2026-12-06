@@ -777,6 +777,8 @@ class ColabOneRuntime:
         self.release_mode = "idle"
         self.activity_until = 0.0
         self.deadline = 0.0
+        self.release_reason = ""
+        self.release_triggered_at = 0.0
         self.stopping = threading.Event()
         from server.public_api import ColabOnePublicGateway
         from server.comfyui import ColabOneComfyManager
@@ -1039,10 +1041,31 @@ class ColabOneRuntime:
             if budget_due or (
                 idle["phase"] == "countdown" and idle["remaining_seconds"] <= 0
             ):
+                self.release_reason = "deadline" if budget_due else "idle"
+                self.release_triggered_at = now
+                self.colabone_log_release("triggered", idle_seconds=idle["idle_seconds"])
                 self.quiescing = True
                 self.auto_releasing = True
                 return True
             return False
+
+    def colabone_log_release(self, event: str, **fields) -> None:
+        # Call sites supply fixed diagnostic scalars only; never config bodies,
+        # runtime addresses, tokens, exception messages, or task contents.
+        record = {
+            "event": event,
+            "server_time": time.time(),
+            "reason": self.release_reason,
+            "triggered_at": self.release_triggered_at,
+            "mode": self.release_mode,
+            "deadline": self.deadline,
+            "idle_minutes": self.idle_minutes,
+            **fields,
+        }
+        try:
+            print("COLABONE_RELEASE=" + json.dumps(record, separators=(",", ":")), flush=True)
+        except (OSError, ValueError):
+            pass  # Diagnostics must never interrupt release protection.
 
     def status(self):
         with self.lock:
@@ -1059,6 +1082,8 @@ class ColabOneRuntime:
             idle_minutes = self.idle_minutes
             release_mode = getattr(self, "release_mode", "idle")
             deadline = self.deadline
+            release_reason = self.release_reason
+            release_triggered_at = self.release_triggered_at
         comfy_status = dict(self.comfy.status())
         comfy_running = bool(comfy_status.get("running"))
         live_status = dict(self.live.status())
@@ -1144,6 +1169,8 @@ class ColabOneRuntime:
             "tasks": task_snapshots,
             "drive": self.drive.status(dirty_count),
             "deadline": deadline,
+            "release_reason": release_reason,
+            "release_triggered_at": release_triggered_at,
         }
 
     def detect_location(self) -> dict | None:
@@ -1265,12 +1292,23 @@ class ColabOneRuntime:
             self._mark_dirty("models")
         return updated.model_dump() | {"api_id": resolve_colabone_api_model_id(updated)}
 
-    def submit(self, kind, model_id, fn):
+    def submit(self, kind, model_id, fn, *, wait_for_public_api=False):
         self._refresh_comfy_queue_if_needed()
         with self.lock:
             if self.quiescing or self.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
-            if self.busy():
+            public_tasks = [
+                task for task in self.tasks.values()
+                if task.kind in ("public_chat", "public_responses", "public_compact")
+                and task.state == "running"
+            ] if wait_for_public_api else []
+            # Reserve the next GPU operation atomically. New API requests see
+            # this task as busy while the current response finishes normally.
+            can_wait = (
+                len(public_tasks) == 1
+                and not self.busy(_ignore_task_id=public_tasks[0].id)
+            )
+            if self.busy() and not can_wait:
                 raise ColabOneConflictError("请等待当前任务完成，或先停止它")
             # Evict oldest finished tasks once history exceeds 50 entries.
             finished_ids = [
@@ -1281,6 +1319,8 @@ class ColabOneRuntime:
             while len(finished_ids) >= 50:
                 self.tasks.pop(finished_ids.pop(0), None)
             t = ColabOneTask(kind, model_id)
+            if public_tasks:
+                t.update(message="正在等待当前 API 请求完成，随后应用所选模型配置")
             self.tasks[t.id] = t
             self.last_active = time.time()
 
@@ -1289,6 +1329,18 @@ class ColabOneRuntime:
             final_progress = None
             final_error = ""
             try:
+                for previous in public_tasks:
+                    while True:
+                        t.check()
+                        if self.quiescing or self.stopping.is_set():
+                            raise ColabOneCancelledError("操作已取消")
+                        with previous.lock:
+                            if previous.state not in ("running", "queued"):
+                                break
+                        t.cancel.wait(0.05)
+                t.check()
+                if public_tasks:
+                    t.update(message="正在应用所选模型配置")
                 fn(t)
                 t.check()
                 final_state = "completed"
@@ -1493,7 +1545,7 @@ class ColabOneRuntime:
                         raise RuntimeError(scrubbed) from None
                     raise
 
-            return self.submit(initial_kind, model_id, pipeline)
+            return self.submit(initial_kind, model_id, pipeline, wait_for_public_api=True)
 
     def _download(self, task, model, token, threads=16):
         clean_token = _validate_hf_token(token)
@@ -1965,7 +2017,7 @@ class ColabOneRuntime:
                     "实时直播正在推流，当前显存不足以同时装载该模型，请先停止直播或选择更小模型"
                 )
 
-        return self.submit("load", model_id, lambda t: self._load(t, m))
+        return self.submit("load", model_id, lambda t: self._load(t, m), wait_for_public_api=True)
 
     @staticmethod
     def _is_benign_engine_log_line(line: str) -> bool:
@@ -4258,15 +4310,19 @@ class ColabOneRuntime:
                 return True
             addr = os.environ.get("TBE_RUNTIME_ADDR", "")
             if not addr:
+                self.colabone_log_release("unassign_unavailable")
                 return False
             for attempt in range(3):
                 try:
+                    self.colabone_log_release("unassign_attempt", attempt=attempt + 1)
                     self._http_session().post(
                         f"http://{addr}/unassign", data=b"", timeout=10
                     ).raise_for_status()
                     self._unassigned = True
+                    self.colabone_log_release("unassign_succeeded", attempt=attempt + 1)
                     return True
-                except requests.RequestException:
+                except requests.RequestException as exc:
+                    self.colabone_log_release("unassign_failed", attempt=attempt + 1, error_type=type(exc).__name__)
                     if attempt < 2 and not self.stopping.is_set():
                         time.sleep(1.0)
             return False
@@ -4315,6 +4371,9 @@ class ColabOneRuntime:
             self._pending_workflow_auto_release = False
             self.auto_releasing = True
             self.quiescing = True
+            self.release_reason = "workflow_sync"
+            self.release_triggered_at = time.time()
+            self.colabone_log_release("triggered")
 
         if not self.release_prepared:
             try:
@@ -7367,6 +7426,10 @@ class ColabOneRuntime:
             with self.lock:
                 if self.release_prepared:
                     return {"ok": True}
+                if not self.auto_releasing:
+                    self.release_reason = "client_auto" if auto else "client_manual"
+                    self.release_triggered_at = time.time()
+                self.colabone_log_release("prepare", auto=auto)
                 self.quiescing = True
                 tasks = list(self.tasks.values())
 

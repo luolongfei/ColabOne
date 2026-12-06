@@ -81,6 +81,22 @@ export const REDACTION_TOKENS: Record<string, ColabOneLocaleTable> = {
 };
 
 export const EXACT_MESSAGES: Record<string, ColabOneLocaleTable> = {
+  "正在等待当前 API 请求完成，随后应用所选模型配置": row(
+    "正在等待当前 API 请求完成，随后应用所选模型配置",
+    "Waiting for the current API request to finish before applying the selected model configuration",
+    "正在等待目前 API 請求完成，隨後套用所選模型設定",
+    "正在等待目前 API 請求完成，隨後套用所選模型設定",
+    "現在の API リクエストが完了してから、選択したモデル設定を適用します",
+    "현재 API 요청이 완료되면 선택한 모델 설정을 적용합니다",
+  ),
+  "正在应用所选模型配置": row(
+    "正在应用所选模型配置",
+    "Applying the selected model configuration",
+    "正在套用所選模型設定",
+    "正在套用所選模型設定",
+    "選択したモデル設定を適用しています",
+    "선택한 모델 설정을 적용하는 중입니다",
+  ),
   // === English-source runtime errors (translated even in zh-CN) ===
   "ColabOne service failed to start": row(
     "远端管理服务启动失败",

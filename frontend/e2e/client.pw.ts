@@ -2553,6 +2553,85 @@ test("idle countdown decrements locally and only real interaction resets remote 
   await expect(page.locator(".co-idle-timer")).toContainText(/暂停(自动)?释放/);
 });
 
+test("API model switching accepts edited options during inference and reports pending, failure and completion", async ({ page }) => {
+  await mock(page, true);
+  await page.evaluate(() => {
+    const w = window as any;
+    const state = w.__state;
+    state.models[0].downloaded = true;
+    state.models[0].loaded = true;
+    state.runtime.loaded_model = "qwen";
+    state.runtime.active_options = { context_length: 8192, temperature: 0.7 };
+    state.runtime.public_api = { enabled: true, state: "ready", base_url: "https://api.example.com/v1" };
+    state.runtime.tasks = [{ id: "api-request", kind: "public_responses", state: "running", model_id: "qwen" }];
+    const original = w.mygo.call;
+    w.mygo.call = async (method: string, request: any) => {
+      if (method === "ColabOneDesktop.Command" && request?.action === "model.load") {
+        w.__calls.push(request);
+        await new Promise<void>((resolve) => { w.__acceptModelSwitch = resolve; });
+        const task = { id: `model-switch-${w.__calls.filter((call: any) => call.action === 'model.load').length}`, kind: "load", state: "running", model_id: request.payload.id,
+          message: "正在等待当前 API 请求完成，随后应用所选模型配置" };
+        state.runtime.tasks.push(task);
+        return JSON.stringify(task);
+      }
+      return original(method, request);
+    };
+  });
+  const drawer = await openApiModelDrawer(page);
+  const config = drawer.locator(".co-model-config-drawer");
+  await expect(config).toBeVisible();
+  await config.getByRole("button", { name: "32K", exact: true }).click();
+  const apply = drawer.locator(".co-vram-console").getByRole("button", { name: "应用并重新装载" });
+  await expect(apply).toBeEnabled();
+  await apply.click();
+  await expect(drawer.locator(".co-model-switch-feedback")).toContainText("32K");
+  await expect(apply).toHaveClass(/ant-btn-loading/);
+  expect(await page.evaluate(() => (window as any).__calls.filter((c: any) => c.action === "model.load").length)).toBe(1);
+  await page.evaluate(() => (window as any).__acceptModelSwitch());
+  await expect(drawer.locator(".co-model-switch-feedback")).toContainText("等待当前 API 请求完成");
+  // The current model remains loaded while the API response finishes, but the API card shows the pending operation.
+  await expect(page.locator(".co-api-model-slot")).toContainText("等待当前 API 请求完成");
+  await page.evaluate(() => {
+    const state = (window as any).__state;
+    state.runtime.tasks[0].state = "completed";
+    state.runtime.tasks[1].state = "failed";
+    state.runtime.tasks[1].error = "模型加载失败";
+  });
+  await expect(drawer.locator(".co-model-switch-feedback")).toContainText("模型加载失败");
+  await expect(config.getByRole("button", { name: "32K", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(apply).toBeEnabled();
+  await page.evaluate(() => { (window as any).__state.runtime.tasks = []; });
+  await config.getByRole("button", { name: "64K", exact: true }).click();
+  await apply.click();
+  await page.evaluate(() => (window as any).__acceptModelSwitch());
+  await page.evaluate(() => {
+    const state = (window as any).__state;
+    state.runtime.tasks[0].state = "completed";
+    state.runtime.active_options = { context_length: 65536, temperature: 0.7 };
+  });
+  await expect(drawer.locator(".co-model-switch-feedback")).toContainText("配置已应用");
+  const calls = await page.evaluate(() => (window as any).__calls.filter((c: any) => c.action === "model.load"));
+  expect(calls.map((c: any) => c.payload)).toEqual([
+    { id: "qwen", context_length: 32768, temperature: 0.7 },
+    { id: "qwen", context_length: 65536, temperature: 0.7 },
+  ]);
+  await drawer.locator(".co-vram-console").getByRole("button", { name: "使用此模型" }).click();
+  await expect(drawer).toBeHidden();
+  await expect(page.locator(".co-api-model-slot")).toContainText("64K · 温度 0.7");
+  await openApiModelDrawer(page);
+  await config.getByRole("button", { name: "128K", exact: true }).click();
+  await apply.click();
+  await page.evaluate(() => (window as any).__acceptModelSwitch());
+  await page.evaluate(() => {
+    const state = (window as any).__state;
+    state.runtime.tasks.at(-1).state = "completed";
+    state.runtime.active_options = { context_length: 32768, temperature: 0.7 };
+  });
+  await expect(drawer.locator(".co-model-switch-feedback")).toContainText("远端调整了上下文");
+  await expect(drawer.locator(".co-model-switch-feedback")).toContainText("32K");
+  await expect(config.getByRole("button", { name: "128K", exact: true })).toHaveAttribute("aria-pressed", "true");
+});
+
 test("model load options pass real context settings from API drawer and top capsule navbar adapts across viewports", async ({
   page,
 }) => {

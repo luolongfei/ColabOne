@@ -2348,8 +2348,10 @@ func (c *ColabOneController) configureRemote(ctx context.Context, endpoint strin
 	c.mu.Unlock()
 	if needsConfigure {
 		if _, err := c.remote(ctx, "POST", "configure", cfgPayload, endpoint, 0); err != nil {
+			c.logReleasePolicyDiagnostic(targetEP, releaseMode, cuLimit, effectiveIdle, effectiveDeadline, supportsReleaseModes, shareConstrained, "failed")
 			return false, err
 		}
+		c.logReleasePolicyDiagnostic(targetEP, releaseMode, cuLimit, effectiveIdle, effectiveDeadline, supportsReleaseModes, shareConstrained, "applied")
 	}
 	c.mu.Lock()
 	if c.sharePolicyApplied == nil {

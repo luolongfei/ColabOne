@@ -154,7 +154,7 @@ describe("ColabOneSnapshot & ModelSpec defaults and library gating", () => {
       false,
     );
     expect(canColabOneLoadModel(makeModel({ downloaded: true, loaded: true }), snap)).toBe(
-      false,
+      true,
     );
     expect(canColabOneLoadModel(makeModel({ downloaded: false, loaded: true }), snap)).toBe(
       false,
@@ -211,7 +211,7 @@ describe("ColabOneSnapshot & ModelSpec defaults and library gating", () => {
         }),
         snap,
       ),
-    ).toBe(false);
+    ).toBe(true);
     expect(
       canColabOneLoadModel(
         makeModel({
@@ -238,7 +238,7 @@ describe("ColabOneSnapshot & ModelSpec defaults and library gating", () => {
     expect(canColabOneLoadModel(model, pendingOp)).toBe(false);
   });
 
-  it("blocks loading only while at least one runtime task is in running state", () => {
+  it("allows API requests to finish before switching but blocks conflicting model tasks", () => {
     const model = makeModel({ custom: true, downloaded: true, loaded: false });
 
     const noTasks = readySnapshot();
@@ -266,6 +266,12 @@ describe("ColabOneSnapshot & ModelSpec defaults and library gating", () => {
         state: "running",
       }),
     ];
+    expect(canColabOneLoadModel(model, activeTask)).toBe(false);
+    for (const kind of ["public_chat", "public_responses", "public_compact"]) {
+      activeTask.runtime.tasks = [makeTask({ kind, state: "running" })];
+      expect(canColabOneLoadModel(model, activeTask)).toBe(true);
+    }
+    activeTask.runtime.tasks = [makeTask({ kind: "load", state: "queued" })];
     expect(canColabOneLoadModel(model, activeTask)).toBe(false);
   });
 });

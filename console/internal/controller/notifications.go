@@ -1003,6 +1003,18 @@ func (c *ColabOneController) notifyGPUAutoReleasedForEndpoint(endpoint, gpu, rea
 	cleanGPU := strings.ToUpper(strings.TrimSpace(gpu))
 	var title, subtitle, defaultBody string
 	switch reasonKind {
+	case "unknown":
+		c.logUnexpectedRuntimeStop(cleanEP)
+		title = notifyLocalePick(loc, "GPU 实例已停止，原因未确认", "GPU 實例已停止，原因未確認", "GPU 實例已停止，原因未確認", "GPU Runtime Stopped; Cause Unconfirmed", "GPU が停止しました。原因は未確認です", "GPU 인스턴스 중지, 원인 미확인")
+		subtitle = notifyLocalePick(loc, "实例已从活跃列表消失", "實例已從活躍清單消失", "實例已從活躍清單消失", "Runtime disappeared from active assignments", "アクティブ一覧からインスタンスが消えました", "활성 목록에서 인스턴스가 사라졌습니다")
+		defaultBody = notifyLocalePick(loc,
+			"尚未确认是远端释放还是 Colab 侧回收，不能据此认定已达到 CU 上限。诊断信息已写入本地日志。",
+			"尚未確認是遠端釋放還是 Colab 側回收，不能據此認定已達到 CU 上限。診斷資訊已寫入本機日誌。",
+			"尚未確認是遠端釋放還是 Colab 側回收，不能據此認定已達到 CU 上限。診斷資訊已寫入本機日誌。",
+			"Remote release or Colab reclamation has not been confirmed. This does not establish that the CU limit was reached. Diagnostics were saved locally.",
+			"リモートでの解放か Colab 側の回収かは未確認です。CU 上限に達したとは断定できません。診断情報をローカルに保存しました。",
+			"원격 해제인지 Colab 회수인지 확인되지 않았습니다. CU 한도 도달을 의미하지 않습니다. 진단 정보가 로컬에 저장되었습니다.",
+		)
 	case "cu_limit":
 		title = notifyLocalePick(loc, "已达 CU 上限，GPU 实例已自动释放", "已達 CU 上限，GPU 實例已自動釋放", "已達 CU 上限，GPU 實例已自動釋放", "GPU Auto-Released at CU Limit", "CU 上限により GPU を自動解放しました", "CU 한도 도달로 GPU 자동 해제됨")
 		subtitle = notifyLocalePick(loc, "已完成云盘同步并停止计费", "已完成雲端硬碟同步並停止計費", "已完成雲端硬碟同步並停止計費", "Drive synced and billing stopped", "ドライブ同期完了・課金停止済み", "드라이브 동기화 완료 및 과금 중단")

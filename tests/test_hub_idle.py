@@ -410,6 +410,8 @@ def test_release_modes_never_and_cu_limit_and_prepare_release_auto(tmp_path, mon
             headers=headers,
         )
         assert resp2.status_code == 200
+        assert resp2.json()["guard_config_persisted"] is True
+        assert resp2.json()["server_time"] > 0
         assert rt.release_mode == "cu_limit"
         assert rt.idle_status(2400)["phase"] == "disabled"
         assert not rt.claim_auto_release(2400)

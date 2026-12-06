@@ -136,6 +136,7 @@ const modelIdDraft = ref("");
 const savingModelId = ref(false);
 const cancellingRequestIds = ref<Record<string, boolean>>({});
 const busy = ref(false);
+const modelSwitchStatus = ref("");
 const awaitingApiReady = ref(false);
 const language = ref<"curl" | "python" | "codex">("curl");
 
@@ -189,10 +190,9 @@ const activeTask = computed(() =>
     : props.state.runtime.tasks?.find((t) => t.state === "running"),
 );
 const activeModelTask = computed(() =>
-  activeTask.value &&
-  (activeTask.value.kind === "download" || activeTask.value.kind === "load")
-    ? activeTask.value
-    : undefined,
+  props.state.runtime.tasks?.find((task) =>
+    (task.state === "running" || task.state === "queued") &&
+    (task.kind === "download" || task.kind === "load")),
 );
 const activeModelTaskSpec = computed(() =>
   activeModelTask.value
@@ -328,6 +328,7 @@ async function act(action: string, payload = {}) {
 
 async function unloadModel() {
   if ((await act("model.unload")) && !unmounted) {
+    modelSwitchStatus.value = "";
     emit("notify", t("api.unloadedToast"), "success");
   }
 }
@@ -704,7 +705,7 @@ onUnmounted(() => {
       class="co-api-model-slot"
       :class="{
         loaded: !props.loading && !!model,
-        busy: !props.loading && !!activeModelTask && !model,
+        busy: !props.loading && !!activeModelTask,
         warning: !props.loading && ready && !model && !activeModelTask,
       }"
       :aria-label="t('api.currentModelAria')"
@@ -748,7 +749,7 @@ onUnmounted(() => {
       <div v-else class="co-api-model-row co-sk-reveal">
         <div class="co-api-model-main">
           <div class="co-api-model-head">
-            <ASpin v-if="activeModelTask && !model" size="small" />
+            <ASpin v-if="activeModelTask" size="small" />
             <PhCube
               v-else
               :size="18"
@@ -757,7 +758,7 @@ onUnmounted(() => {
               aria-hidden="true"
             />
             <span class="co-api-model-eyebrow">{{ t("api.servingModelEyebrow") }}</span>
-            <template v-if="model">
+            <template v-if="model && !activeModelTask">
               <strong class="co-api-model-name">{{ model.name }}</strong>
               <ATag color="success" class="co-api-model-tag">
                 <ABadge status="processing" color="#52c41a" />
@@ -810,7 +811,7 @@ onUnmounted(() => {
           </div>
 
           <div class="co-api-model-sub">
-            <template v-if="model">
+            <template v-if="model && !activeModelTask">
               <span>{{ t("api.modelIdLabel") }}<code>{{ activeApiModelId }}</code></span>
               <template v-if="state.runtime.gpu">
                 <span class="co-sep-dot">·</span>
@@ -869,6 +870,9 @@ onUnmounted(() => {
             }}
           </AButton>
         </ASpace>
+      </div>
+      <div v-if="modelSwitchStatus" role="status" aria-live="polite" class="co-api-model-sub">
+        {{ modelSwitchStatus }}
       </div>
     </ACard>
 
@@ -1662,6 +1666,7 @@ onUnmounted(() => {
     </div>
 
     <ModelDrawer
+      @model-status="(message) => (modelSwitchStatus = message)"
       v-model:open="drawerOpen"
       :state="props.state"
       :busy="props.busy"

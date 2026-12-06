@@ -3582,6 +3582,7 @@ func (p *ColabOneProvider) RPC(
 				Duration: time.Since(started),
 				ReqBytes: reqBytes,
 				OK:       retErr == nil,
+				Detail:   colabOneReleaseRPCDetail(path, body, result),
 			}
 			if retErr != nil {
 				ev.StatusCode = httpStatusCode(retErr)

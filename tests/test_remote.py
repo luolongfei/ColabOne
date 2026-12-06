@@ -674,15 +674,18 @@ def test_reloading_same_model_stops_previous_engine_before_measuring_vram(
     runtime.unload()
 
 
-def test_busy_guards_switch_delete_and_unload(runtime, spec):
+@pytest.mark.parametrize("kind", ["load", "public_chat"])
+def test_busy_guards_switch_delete_and_unload(runtime, spec, kind):
     install(runtime, spec)
-    task = ColabOneTask("public_chat")
+    task = ColabOneTask(kind)
     runtime.tasks[task.id] = task
-    for fn in (
-        lambda: runtime.load(spec.id),
+    actions = [
         lambda: runtime.delete(spec.id),
         runtime.unload,
-    ):
+    ]
+    if kind == "load":
+        actions.append(lambda: runtime.load(spec.id))
+    for fn in actions:
         with pytest.raises(ColabOneConflictError):
             fn()
 

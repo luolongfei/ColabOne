@@ -70,6 +70,7 @@ import {
 } from "./modelCompatibility";
 import {
   canColabOneLoadModel,
+  colabOneModelBlockingTask,
   type CommonRepo,
   type ModelSpec,
   type ColabOneSnapshot,
@@ -96,11 +97,23 @@ const emit = defineEmits<{
   sync: [];
   notify: [string, ColabOneToastKind?];
   error: [string];
+  "model-status": [string];
 }>();
 
 const localBusy = ref(false);
 const repoInstalling = ref(false);
-const isBusy = computed(() => localBusy.value || repoInstalling.value || !!props.busy);
+let modelRequestId = 0;
+const pendingModel = ref<{
+  id: string;
+  name: string;
+  context_length: number;
+  temperature: number;
+  taskId: string;
+  accepted: boolean;
+} | null>(null);
+const modelFeedback = ref("");
+const modelFeedbackType = ref<"info" | "success" | "warning" | "error">("info");
+const isBusy = computed(() => localBusy.value || repoInstalling.value || !!props.busy || !!pendingModel.value);
 
 const viewportWidth = ref(
   typeof window !== "undefined" ? window.innerWidth : 1280,
@@ -116,8 +129,50 @@ function onWindowResize() {
 const ready = computed(() => props.state.runtime.state === "ready");
 const gpuStarting = computed(() => props.state.runtime.state === "starting");
 const task = computed(() =>
-  props.state.runtime.tasks?.find((t) => t.state === "running"),
+  props.state.runtime.tasks?.find((t) => t.state === "running" || t.state === "queued"),
 );
+const blockingTask = computed(() => colabOneModelBlockingTask(props.state));
+const modelTask = computed(() => props.state.runtime.tasks?.find(
+  (task) => (task.state === "running" || task.state === "queued") &&
+    (task.kind === "load" || task.kind === "download"),
+));
+
+function setModelFeedback(message: string, type: "info" | "success" | "warning" | "error" = "info") {
+  modelFeedback.value = message;
+  modelFeedbackType.value = type;
+  emit("model-status", message);
+}
+
+function updateModelFeedback() {
+  const pending = pendingModel.value;
+  if (!pending?.accepted) return;
+  const remote = props.state.runtime.tasks?.find((task) => task.id === pending.taskId);
+  if (remote?.state === "failed" || remote?.state === "cancelled") {
+    setModelFeedback(remote.error ? tb(remote.error) : t(remote.state === "cancelled" ? "models.switchCancelled" : "status.failed"), "error");
+    pendingModel.value = null;
+  } else if (remote?.state === "completed" || (
+    !pending.taskId && props.state.runtime.loaded_model === pending.id &&
+    props.state.runtime.active_options?.context_length === pending.context_length &&
+    props.state.runtime.active_options?.temperature === pending.temperature
+  )) {
+    const actual = props.state.runtime.active_options;
+    const adjusted = actual?.context_length && actual.context_length !== pending.context_length;
+    const summary = t("models.paramContextTempSummary", {
+      ctx: Math.round((actual?.context_length || pending.context_length) / 1024),
+      temp: (actual?.temperature ?? pending.temperature).toFixed(1),
+    });
+    setModelFeedback(
+      t(adjusted ? "models.switchAdjusted" : "models.switchComplete", { name: pending.name }) + " · " + summary,
+      adjusted ? "warning" : "success",
+    );
+    pendingModel.value = null;
+    emit("notify", modelFeedback.value);
+  } else if (remote?.message) {
+    setModelFeedback(tb(remote.message));
+  }
+}
+
+watch(() => props.state.runtime, updateModelFeedback, { deep: true });
 
 const search = ref("");
 const modelTab = ref<ModelLibraryTab>("common");
@@ -193,13 +248,17 @@ let repoFileGen = 0;
 watch(
   () => props.open,
   (isOpen) => {
-    if (!isOpen) {
-      configModelId.value = "";
+    if (isOpen) {
+      const active = props.state.models.find((model) => isModelLoaded(model));
+      if (active) {
+        optsFor(active);
+        configModelId.value = active.id;
+      }
+    } else {
       hubTargetQuery.value = "";
       deleteTarget.value = null;
       manualGpuTarget.value = null;
       onlyRunnable.value = false;
-      modelOptions.value = {};
       resetRepoPicker();
     }
   },
@@ -208,7 +267,11 @@ watch(
 watch(
   () => props.state.runtime.id,
   () => {
+    ++modelRequestId;
     modelOptions.value = {};
+    configModelId.value = "";
+    pendingModel.value = null;
+    setModelFeedback("");
   },
 );
 
@@ -566,7 +629,7 @@ function repoFileSavedTag(repo: string, fileName: string): string {
 const downloadDisabledReason = computed(() => {
   if (!ready.value) return t("models.disabledStartGpu");
   if (props.state.operation) return tb(props.state.operation.title);
-  if (task.value) return t("models.disabledWaitTask");
+  if (blockingTask.value) return t("models.disabledWaitTask");
   if (!props.state.runtime.protocol) return t("models.disabledSyncingRemote");
   return "";
 });
@@ -574,7 +637,7 @@ const downloadDisabledReason = computed(() => {
 const loadDisabledReason = computed(() => {
   if (!ready.value) return t("models.disabledStartGpu");
   if (props.state.operation) return tb(props.state.operation.title);
-  if (task.value) return t("models.disabledWaitTask");
+  if (blockingTask.value) return t("models.disabledWaitTask");
   return "";
 });
 
@@ -655,12 +718,13 @@ async function installFromMyRepo(mode: "load" | "download" | "save") {
   ) {
     return;
   }
-  if (mode !== "save" && (!ready.value || !!task.value || isBusy.value)) {
+  if (mode !== "save" && (!ready.value || !!blockingTask.value || isBusy.value)) {
     return;
   }
   const gen = repoFileGen;
   repoInstalling.value = true;
   repoFilesError.value = "";
+  if (mode !== "save") setModelFeedback("");
   try {
     const payload: Record<string, unknown> = {
       repo: expandedRepo.value,
@@ -729,6 +793,19 @@ function setModelTemperature(model: ModelSpec, raw: unknown) {
   }
 }
 
+function modelOptionsChanged(model: ModelSpec) {
+  const opts = optsFor(model);
+  return isModelLoaded(model) && (
+    opts.context_length !== (props.state.runtime.active_options?.context_length || model.context_length || 8192) ||
+    opts.temperature !== (props.state.runtime.active_options?.temperature ?? model.temperature ?? 0.7)
+  );
+}
+
+function useModel(model: ModelSpec) {
+  if (modelOptionsChanged(model)) void loadModel(model);
+  else closeDrawer();
+}
+
 function toggleConfig(model: ModelSpec) {
   if (configModelId.value === model.id) {
     configModelId.value = "";
@@ -762,41 +839,45 @@ async function removeMyRepo(repo: CommonRepo) {
 }
 
 async function downloadModel(model: ModelSpec, loadAfter: boolean) {
-  const payload: Record<string, unknown> = { id: model.id };
-  if (loadAfter) {
-    payload.load = true;
-    const opts = optsFor(model);
-    payload.context_length = opts.context_length;
-    payload.temperature = opts.temperature;
-  }
-  const res = await act("model.download", payload);
+  if (loadAfter) return loadModel(model, true);
+  const res = await act("model.download", { id: model.id });
   if (res) {
-    if (loadAfter) configModelId.value = "";
-    emit(
-      "notify",
-      loadAfter
-        ? t("models.toastDownloadAndLoad")
-        : t("models.toastDownloadingModel"),
-    );
+    emit("notify", t("models.toastDownloadingModel"));
   }
 }
 
-async function loadModel(model: ModelSpec) {
+async function loadModel(model: ModelSpec, download = false) {
+  if (isBusy.value || loadDisabledReason.value ||
+    (!download && !canColabOneLoadModel(model, props.state)) ||
+    (download && !props.state.runtime.protocol)) return;
   const opts = optsFor(model);
   const payload: Record<string, unknown> = {
     id: model.id,
     context_length: opts.context_length,
     temperature: opts.temperature,
   };
-  const res = await act("model.load", payload);
-  if (res) {
-    configModelId.value = "";
-    emit("notify", t("models.toastLoadingVram"));
+  if (download) payload.load = true;
+  const requestId = ++modelRequestId;
+  pendingModel.value = { id: model.id, name: model.name, ...opts, taskId: "", accepted: false };
+  setModelFeedback(t("models.switchSubmitting", { name: model.name, ctx: Math.round(opts.context_length / 1024), temp: opts.temperature.toFixed(1) }));
+  try {
+    const res = await colabOneCommand(download ? "model.download" : "model.load", payload);
+    if (requestId !== modelRequestId || !pendingModel.value) return;
+    pendingModel.value.taskId = res?.id || "";
+    pendingModel.value.accepted = true;
+    if (res?.message) setModelFeedback(tb(res.message));
+    emit("sync");
+    updateModelFeedback();
+  } catch (error) {
+    if (requestId !== modelRequestId) return;
+    pendingModel.value = null;
+    setModelFeedback(tb(String(error)), "error");
+    emit("error", String(error));
   }
 }
 
 async function unloadModel() {
-  await act("model.unload");
+  if (await act("model.unload")) setModelFeedback("");
 }
 
 async function confirmDeleteModel() {
@@ -814,6 +895,7 @@ function onHubRepoUpdated(message: string) {
 }
 
 function onHubInstalled(mode: "save" | "download" | "load") {
+  if (mode !== "save") setModelFeedback("");
   hubTargetQuery.value = "";
   modelTab.value = "common";
   emit("sync");
@@ -1014,9 +1096,12 @@ onUnmounted(() => {
           </span>
         </div>
         <ASpace :size="6">
-          <AButton type="primary" size="small" @click="closeDrawer">
+          <AButton type="primary" size="small"
+            :loading="pendingModel?.id === activeVramModel.id"
+            :disabled="modelOptionsChanged(activeVramModel) && (!!loadDisabledReason || isBusy)"
+            @click="useModel(activeVramModel)">
             <template #icon><PhCheck :size="13" /></template>
-            {{ t("models.useThisModel") }}
+            {{ t(modelOptionsChanged(activeVramModel) ? "models.applyAndReload" : "models.useThisModel") }}
           </AButton>
           <AButton
             size="small"
@@ -1126,12 +1211,22 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <AAlert
+        v-if="modelFeedback || modelTask"
+        class="co-model-switch-feedback"
+        role="status"
+        aria-live="polite"
+        show-icon
+        :type="modelTask ? 'info' : modelFeedbackType"
+        :message="modelTask ? tb(modelTask.message || '') || (pendingModel ? modelFeedback : t('models.toastLoadingVram')) : modelFeedback"
+      />
+
       <!-- Entry 2: Community -->
       <HubBrowser
         v-if="modelTab === 'hub'"
         :ready="ready"
         :disabled="
-          !!task || isBusy || !!state.operation || !state.runtime.protocol
+          !!blockingTask || isBusy || !!state.operation || !state.runtime.protocol
         "
         :download-disabled-reason="downloadDisabledReason"
         :common-repos="state.common_repos"
@@ -1360,10 +1455,12 @@ onUnmounted(() => {
                     type="primary"
                     ghost
                     size="small"
-                    @click="closeDrawer"
+                    :loading="pendingModel?.id === model.id"
+                    :disabled="modelOptionsChanged(model) && (!!loadDisabledReason || isBusy)"
+                    @click="useModel(model)"
                   >
                     <template #icon><PhCheck :size="13" /></template>
-                    {{ t("models.useThisModel") }}
+                    {{ t(modelOptionsChanged(model) ? "models.applyAndReload" : "models.useThisModel") }}
                   </AButton>
                   <AButton
                     size="small"
@@ -1400,6 +1497,7 @@ onUnmounted(() => {
                       :disabled="
                         !canColabOneLoadModel(model, state) || isBusy
                       "
+                      :loading="pendingModel?.id === model.id"
                       @click="loadModel(model)"
                     >
                       <template #icon><PhPlay :size="13" weight="fill" /></template>
@@ -1413,9 +1511,10 @@ onUnmounted(() => {
                     <AButton
                       type="primary"
                       size="small"
+                      :loading="pendingModel?.id === model.id"
                       :disabled="
                         !ready ||
-                        !!task ||
+                        !!blockingTask ||
                         isBusy ||
                         !!state.operation ||
                         !state.runtime.protocol
@@ -1604,7 +1703,8 @@ onUnmounted(() => {
                   v-if="isModelLoaded(model)"
                   type="primary"
                   size="small"
-                  :disabled="!!task || isBusy || !!state.operation"
+                  :disabled="!canColabOneLoadModel(model, state) || isBusy"
+                  :loading="pendingModel?.id === model.id"
                   @click="loadModel(model)"
                 >
                   {{ t("models.applyAndReload") }}
@@ -1614,6 +1714,7 @@ onUnmounted(() => {
                   type="primary"
                   size="small"
                   :disabled="!canColabOneLoadModel(model, state) || isBusy"
+                  :loading="pendingModel?.id === model.id"
                   @click="loadModel(model)"
                 >
                   <template #icon><PhPlay :size="13" weight="fill" /></template>
@@ -1623,9 +1724,10 @@ onUnmounted(() => {
                   v-else
                   type="primary"
                   size="small"
+                  :loading="pendingModel?.id === model.id"
                   :disabled="
                     !ready ||
-                    !!task ||
+                    !!blockingTask ||
                     isBusy ||
                     !!state.operation ||
                     !state.runtime.protocol
@@ -1719,7 +1821,7 @@ onUnmounted(() => {
                 :runtime="state.runtime"
                 :ready="ready"
                 :disabled="
-                  !!task || isBusy || !!state.operation || !state.runtime.protocol
+                  !!blockingTask || isBusy || !!state.operation || !state.runtime.protocol
                 "
                 :installing="repoInstalling"
                 :selected-filename="repoSelectedFile"
@@ -1727,6 +1829,7 @@ onUnmounted(() => {
                 :temperature="repoTemperature"
                 :show-save-button="false"
                 :show-use-loaded="!!loadedModelForRepo(bm.repo)"
+                :loaded-filename="loadedModelForRepo(bm.repo)?.files?.find((file) => file.path.endsWith('.gguf'))?.path"
                 :saved-tag-for-file="(fn) => repoFileSavedTag(bm.repo, fn)"
                 :file-disk-state="(fn) => repoFileDiskState(bm.repo, fn)"
                 :download-disabled-reason="downloadDisabledReason"

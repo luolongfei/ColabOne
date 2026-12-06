@@ -1524,6 +1524,14 @@ export function colabOneModelQuantTag(
   return "";
 }
 
+export function colabOneModelBlockingTask(state: ColabOneSnapshot) {
+  return state.runtime.tasks?.find(
+    (task) =>
+      (task.state === "running" || task.state === "queued") &&
+      !["public_chat", "public_responses", "public_compact"].includes(task.kind),
+  );
+}
+
 export function canColabOneLoadModel(
   model: ModelSpec,
   state: ColabOneSnapshot,
@@ -1531,9 +1539,8 @@ export function canColabOneLoadModel(
   return (
     state.runtime.state === "ready" &&
     model.downloaded &&
-    !model.loaded &&
     !state.operation &&
-    !state.runtime.tasks?.some((t) => t.state === "running")
+    !colabOneModelBlockingTask(state)
   );
 }
 

@@ -41,6 +41,10 @@ def colabone_boot():
         "cfg_path=Path(%r)\n"
         "fallback_deadline=%r\n"
         "unassign_url=%r\n"
+        "last_logged=None\n"
+        "def log(event,**fields):\n"
+        " try: print('COLABONE_RELEASE='+json.dumps(dict(event=event,server_time=time.time(),**fields)),flush=True)\n"
+        " except (OSError,ValueError): pass\n"
         "while True:\n"
         " dl=fallback_deadline\n"
         " try:\n"
@@ -48,32 +52,58 @@ def colabone_boot():
         "  if d is not None:\n"
         "   dl=float(d)\n"
         "   fallback_deadline=dl\n"
-        " except Exception:\n"
-        "  pass\n"
+        " except Exception as exc:\n"
+        "  log('guard_config_read_failed',error_type=type(exc).__name__,fallback_deadline=fallback_deadline)\n"
+        " if dl!=last_logged:\n"
+        "  log('guard_deadline',deadline=dl)\n"
+        "  last_logged=dl\n"
         " if dl<=0:\n"
         "  time.sleep(30)\n"
         "  continue\n"
         " rem=(dl+40)-time.time()\n"
         " if rem<=0:\n"
+        "  log('guard_triggered',deadline=dl,grace_seconds=40)\n"
         "  break\n"
         " time.sleep(min(30,rem))\n"
         "while True:\n"
         " try:\n"
+        "  log('guard_unassign_attempt',deadline=dl)\n"
         "  urllib.request.build_opener(urllib.request.ProxyHandler({})).open(urllib.request.Request(unassign_url,data=b'',method='POST'),timeout=15)\n"
+        "  log('guard_unassign_succeeded')\n"
         "  break\n"
-        " except Exception: time.sleep(5)\n"
+        " except Exception as exc:\n"
+        "  log('guard_unassign_failed',error_type=type(exc).__name__)\n"
+        "  time.sleep(5)\n"
     ) % (
         str(config_path),
         float(config.get("deadline", 0) or 0),
         "http://" + addr + "/unassign",
     )
-    subprocess.Popen(
-        [sys.executable, "-c", guard],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    guard_log = None
+    try:
+        guard_log_fd = os.open(
+            "/content/colabone-release-guard.log",
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            guard_log = os.fdopen(guard_log_fd, "a", encoding="utf-8")
+        except BaseException:
+            os.close(guard_log_fd)
+            raise
+    except OSError:
+        emit_log("释放保护日志不可写，仍启动独立保护进程", source="GPU", level="warning")
+    try:
+        subprocess.Popen(
+            [sys.executable, "-c", guard],
+            stdin=subprocess.DEVNULL,
+            stdout=guard_log if guard_log is not None else subprocess.DEVNULL,
+            stderr=guard_log if guard_log is not None else subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    finally:
+        if guard_log is not None:
+            guard_log.close()
     emit_log("已启动远端自动释放保护守护进程")
     emit_log("正在解压管理服务程序包")
     shutil.rmtree("/content/colabone", ignore_errors=True)

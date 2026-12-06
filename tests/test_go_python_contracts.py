@@ -283,7 +283,9 @@ def test_server_app_boots_offline_with_protocol_7_and_auth_contract(tmp_path, mo
             headers=headers,
         )
         assert ok_cfg.status_code == 200
-        assert ok_cfg.json() == {"ok": True}
+        assert ok_cfg.json()["ok"] is True
+        assert ok_cfg.json()["guard_config_persisted"] is False
+        assert ok_cfg.json()["server_time"] > 0
         assert runtime.idle_minutes == 45
 
         bad_cfg = client.post(
