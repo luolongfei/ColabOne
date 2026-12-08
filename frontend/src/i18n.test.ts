@@ -4212,6 +4212,7 @@ describe("ColabOne ComfyUI catalog & digital human backend i18n", () => {
       "SenseVoice-Small 语音识别 加速下载失败，自动关闭 hf_transfer 并回退标准下载重试一次",
       "复用已缓存的流式语音模型权重：CosyVoice3",
       "SenseVoice 语音识别权重下载失败（已跳过，不影响开播）：timeout",
+      "SenseVoice 语音识别准备失败（已跳过，不影响开播）：timeout",
       "正在预热流式语音模型：CosyVoice3",
       "正在下载模型权重：SenseVoice-Small 语音识别（FunAudioLLM/SenseVoiceSmall）...",
       // Canonical rules retained after duplicate cleanup

@@ -57,6 +57,39 @@ COLABONE_LIVE_WS_REPLACED_CLOSE_CODE = 4409
 COLABONE_LIVE_HEADER_FORMAT = "!BIQ"
 COLABONE_LIVE_HEADER_SIZE = 13
 
+
+class ColabOnePcmFrameClock:
+    """Integer sample boundaries shared by rendering and continuous audio muxing.
+
+    Rounding each frame duration independently drifts at rates such as 29 FPS.
+    Round cumulative boundaries instead, keeping error below half a sample.
+    """
+    def __init__(self, fps: int, *, sample_rate: int = 24000, frame_index: int = 0):
+        if fps <= 0 or sample_rate <= 0 or frame_index < 0:
+            raise ValueError("Invalid PCM frame clock")
+        self.fps, self.sample_rate, self.frame_index = fps, sample_rate, frame_index
+
+    def boundary(self, index: int) -> int:
+        return (index * self.sample_rate * 2 + self.fps) // (2 * self.fps)
+
+    @property
+    def sample_index(self) -> int:
+        return self.boundary(self.frame_index)
+
+    def samples_for_frames(self, count: int) -> int:
+        return self.boundary(self.frame_index + count) - self.sample_index
+
+    def frames_for_samples(self, samples: int) -> int:
+        count = max(1, (samples * self.fps + self.sample_rate - 1) // self.sample_rate)
+        while count > 1 and self.samples_for_frames(count - 1) >= samples:
+            count -= 1
+        while self.samples_for_frames(count) < samples:
+            count += 1
+        return count
+
+    def advance(self, count: int) -> None:
+        self.frame_index += count
+
 COLABONE_LIVE_DIRECTOR_STATES: tuple[str, ...] = (
     "IDLE",
     "LISTENING",
@@ -647,6 +680,7 @@ class ColabOneLiveCatalogVisualSpec(BaseModel):
     repo: str = Field(min_length=1, max_length=300)
     revision: str = Field(default="", max_length=120)
     source_repo: str = Field(default="", max_length=300)
+    source_commit: str = Field(default="", max_length=120)
     license: str = Field(min_length=1, max_length=120)
     commercial_ok: bool = True
     license_notice: str = Field(default="", max_length=600)
@@ -662,7 +696,7 @@ class ColabOneLiveCatalogVisualSpec(BaseModel):
     def check_id(cls, value: str) -> str:
         return validate_colabone_live_id(value, "视觉引擎 ID")
 
-    @field_validator("revision")
+    @field_validator("revision", "source_commit")
     @classmethod
     def check_revision(cls, value: str) -> str:
         return _validate_revision_ref(value)

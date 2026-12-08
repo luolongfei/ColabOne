@@ -142,17 +142,17 @@ def test_live_studio_catalog_validates_and_matches_contract():
         "personalive_dance",
     }
     assert visual["flashhead_lite"].min_vram_mib == 6656
-    assert visual["flashhead_lite"].min_disk_mib == 10240
+    assert visual["flashhead_lite"].min_disk_mib == 20480
     assert visual["flashhead_lite"].commercial_ok is True
     assert visual["flashhead_lite"].experimental is False
 
     assert visual["musetalk_bank"].min_vram_mib == 7680
-    assert visual["musetalk_bank"].min_disk_mib == 12288
+    assert visual["musetalk_bank"].min_disk_mib == 20480
     assert visual["musetalk_bank"].license == "MIT"
     assert visual["musetalk_bank"].commercial_ok is True
 
     assert visual["personalive_dance"].min_vram_mib == 12288
-    assert visual["personalive_dance"].min_disk_mib == 16384
+    assert visual["personalive_dance"].min_disk_mib == 28672
     assert visual["personalive_dance"].experimental is True
     assert visual["personalive_dance"].commercial_ok is False
     assert visual["personalive_dance"].license_notice != ""
@@ -3480,7 +3480,7 @@ def test_personalive_hotswap_gpu_wiring_visual_encoder_and_crud_atomicity(tmp_pa
     assert mgr._is_component_cached("qwen3_tts") is True
     cfg_d = ColabOneLiveSessionConfig(visual_engine="flashhead_lite", tts_engine="qwen3_tts")
     # Uncached components sum + 2048 MiB headroom
-    assert mgr._required_disk_mib(cfg_d, synthetic=False) == (32 + 1536 + 10240) + 2048
+    assert mgr._required_disk_mib(cfg_d, synthetic=False) == (32 + 1536 + 20480) + 2048
 
     # synthetic=False fails fast when isolated TTS venv is missing (never silent mock fallback)
     with pytest.raises(RuntimeError, match="独立运行环境"):
@@ -3710,6 +3710,11 @@ def test_live_studio_auto_provisioning_progress_and_worker_env(tmp_path: Path, m
 
     mgr._env_installer_fn = fake_env_installer
     mgr._weight_downloader_fn = fake_weight_downloader
+    # This test isolates TTS provisioning; visual provisioning has separate
+    # process and asset-contract tests and must never perform live downloads.
+    monkeypatch.setattr(mgr, "_ensure_visual_ready", lambda *a, **k: (tmp_path / "py", tmp_path / "visual"))
+    from server.live_worker_visual import ColabOneSyntheticVisualEngine
+    monkeypatch.setattr(mgr, "_build_visual_engine", lambda *a, **k: ColabOneSyntheticVisualEngine())
     monkeypatch.setattr(
         "server.live_studio.create_colabone_streaming_tts_engine",
         lambda eid, **_kw: _FakeTts(eid),
@@ -3742,6 +3747,7 @@ def test_live_studio_auto_provisioning_progress_and_worker_env(tmp_path: Path, m
         "venv:qwen3_tts",
         "dl:qwen3_tts:Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
         "dl:sensevoice_small:FunAudioLLM/SenseVoiceSmall",
+        "venv:sensevoice_small",
     ]
     assert len(seen_transfers) == 2
     assert seen_transfers[0]["downloaded_bytes"] == 500
@@ -3773,6 +3779,17 @@ def test_live_studio_auto_provisioning_progress_and_worker_env(tmp_path: Path, m
     assert status2["running"] is True
     assert events == []
     mgr.stop()
+
+    # An optional ASR interpreter failure must also leave text broadcasting usable.
+    with monkeypatch.context() as patch:
+        ensure_env = mgr._ensure_engine_venv
+        def fail_asr_env(task, section, engine_id, **kwargs):
+            if engine_id == "sensevoice_small":
+                raise RuntimeError("offline ASR interpreter failure")
+            return ensure_env(task, section, engine_id, **kwargs)
+        patch.setattr(mgr, "_ensure_engine_venv", fail_asr_env)
+        deps = mgr.ensure_session_dependencies(None, live_cfg, min_free_disk_mib=0)
+        assert deps["asr_model_dir"] == ""
 
     # 4. Best-effort ASR failure logs warning and still starts cleanly
     shutil.rmtree(mgr.root / "cache" / "live-studio" / "sensevoice_small")

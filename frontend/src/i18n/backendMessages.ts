@@ -19326,20 +19326,20 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^SenseVoice 语音识别权重下载失败（已跳过，不影响开播）[：:]\s*(.+)$/s,
+    re: /^SenseVoice 语音识别(?:权重下载|准备)失败（已跳过，不影响开播）[：:]\s*(.+)$/s,
     format: (m, loc) => {
       const detail = translateInner(m[1]!, loc);
       switch (loc) {
         case "en-US":
-          return `SenseVoice speech recognition weights download failed (skipped; live broadcast unaffected): ${detail}`;
+          return `SenseVoice speech recognition setup failed (skipped; live broadcast unaffected): ${detail}`;
         case "zh-TW":
-          return `SenseVoice 語音辨識權重下載失敗（已略過，不影響開播）：${detail}`;
+          return `SenseVoice 語音辨識準備失敗（已略過，不影響開播）：${detail}`;
         case "zh-HK":
-          return `SenseVoice 語音識別權重下載失敗（已跳過，不影響開播）：${detail}`;
+          return `SenseVoice 語音識別準備失敗（已跳過，不影響開播）：${detail}`;
         case "ja-JP":
-          return `SenseVoice 音声認識ウェイトのダウンロードに失敗しました（スキップ済み・配信開始には影響しません）: ${detail}`;
+          return `SenseVoice 音声認識の準備に失敗しました（スキップ済み・配信開始には影響しません）: ${detail}`;
         case "ko-KR":
-          return `SenseVoice 음성 인식 가중치 다운로드에 실패했습니다 (건너뜀, 방송 시작에는 영향 없음): ${detail}`;
+          return `SenseVoice 음성 인식 준비에 실패했습니다 (건너뜀, 방송 시작에는 영향 없음): ${detail}`;
         default:
           return m[0];
       }

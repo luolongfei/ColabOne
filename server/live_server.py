@@ -12,6 +12,7 @@ import asyncio
 import base64
 from collections import deque
 from contextlib import asynccontextmanager
+from dataclasses import replace
 import hmac
 import io
 import ipaddress
@@ -60,6 +61,7 @@ from common.live_studio import (
     ColabOneLiveDirectiveParser,
     ColabOneLiveExternalLLMConfig,
     ColabOneLiveSessionConfig,
+    ColabOnePcmFrameClock,
     build_colabone_live_system_prompt,
     pack_colabone_live_frame,
     scrub_colabone_live_secrets,
@@ -314,13 +316,27 @@ class ColabOneSenseVoiceAsrAdapter:
         model_dir: str = "",
         device: str = "cuda",
         transcribe_fn: Callable[[bytes, str], dict[str, Any] | str] | None = None,
+        venv_python: str = "",
+        require_model: bool = False,
     ) -> None:
         self.model_dir = str(model_dir or "").strip()
         self.device = device
         self._transcribe_fn = transcribe_fn
+        self._require_model = require_model
         self._model: Any = None
         self._model_load_attempted = False
         self._lock = threading.Lock()
+        self._worker = None
+        if venv_python and self.model_dir:
+            from server.live_asr_runtime import ColabOneResidentAsrWorker
+            self._worker = ColabOneResidentAsrWorker(
+                [venv_python, "-u", str(Path(__file__).with_name("live_asr_runtime.py")),
+                 "--model-dir", self.model_dir, "--device", device],
+                env=_sanitized_live_subprocess_env())
+
+    def close(self) -> None:
+        if self._worker is not None:
+            self._worker.close()
 
     def _ensure_model(self) -> Any:
         if self._model is not None:
@@ -400,6 +416,13 @@ class ColabOneSenseVoiceAsrAdapter:
                     "elapsed_ms": float(raw.get("elapsed_ms", elapsed_ms)),
                 }
 
+        if self._worker is not None:
+            raw_text = self._worker.transcribe(pcm_16k, language)
+            text, emotion, detected = self._parse_sensevoice_output(raw_text, language)
+            return {"text": text, "emotion": emotion, "language": detected,
+                    "elapsed_ms": round((time.monotonic() - started) * 1000, 2)}
+        if (self.model_dir or self._require_model) and self._transcribe_fn is None:
+            raise RuntimeError("语音识别独立运行环境尚未就绪，请重新准备直播依赖")
         model = self._ensure_model()
         if model is not None:
             try:
@@ -882,6 +905,7 @@ class ColabOneLiveVideoEncoder:
             "-hide_banner",
             "-loglevel",
             "error",
+            "-analyzeduration", "0", "-probesize", "32",
             "-protocol_whitelist",
             "pipe",
             "-f",
@@ -901,6 +925,7 @@ class ColabOneLiveVideoEncoder:
                     [
                         "-protocol_whitelist",
                         "file,pipe",
+                        "-analyzeduration", "0", "-probesize", "32",
                         "-f",
                         "s16le",
                         "-ar",
@@ -1029,6 +1054,9 @@ class ColabOneLiveVideoEncoder:
                 proc.wait(timeout=0.5)
             except Exception:
                 pass
+        audio_pipe = getattr(proc, "_colabone_audio_pipe", None)
+        if audio_pipe is not None:
+            audio_pipe.close()
         cur_thread = threading.current_thread()
         for reader in (t_out, t_err):
             if reader is not None and reader is not cur_thread:
@@ -1071,6 +1099,12 @@ class ColabOneLiveVideoEncoder:
                 return
             if self._proc is not None and self._proc.poll() is None:
                 return
+            audio_pipe = None
+            if self.rtmp_url:
+                if os.name == "nt":
+                    raise RuntimeError("RTMP 音视频推流必须在远端 Linux 运行时执行")
+                from server.live_audio_pipe import ColabOneLiveAudioPipe
+                audio_pipe = ColabOneLiveAudioPipe(fps=self.fps)
             cmd = self.build_ffmpeg_command(
                 self.mode,
                 self.width,
@@ -1078,14 +1112,24 @@ class ColabOneLiveVideoEncoder:
                 self.fps,
                 ffmpeg_bin=found,
                 rtmp_url=self.rtmp_url,
+                audio_input=f"pipe:{audio_pipe.read_fd}" if audio_pipe is not None else "",
             )
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE if not self.rtmp_url else subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                env=_sanitized_live_subprocess_env(),
-            )
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE if not self.rtmp_url else subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    env=_sanitized_live_subprocess_env(),
+                    **({"pass_fds": (audio_pipe.read_fd,)} if audio_pipe is not None else {}),
+                )
+            except BaseException:
+                if audio_pipe is not None:
+                    audio_pipe.close()
+                raise
+            if audio_pipe is not None:
+                proc._colabone_audio_pipe = audio_pipe
+                audio_pipe.parent_close_read()
             out_lock = threading.Lock()
             out_q: deque[bytes] = deque()
             stderr_lines: deque[str] = deque(maxlen=64)
@@ -1300,6 +1344,9 @@ class ColabOneLiveVideoEncoder:
                     else:
                         try:
                             # Never hold self._lock across blocking stdin write/flush so close() cannot deadlock.
+                            audio_pipe = getattr(proc, "_colabone_audio_pipe", None)
+                            if audio_pipe is not None:
+                                audio_pipe.submit(frame.audio_pcm_24k)
                             proc.stdin.write(frame.rgb_bytes)
                             proc.stdin.flush()
                             if not self.rtmp_url and out_q is not None:
@@ -2573,6 +2620,11 @@ def create_colabone_live_app(
             except Exception:
                 pass
         await _stop_app_frame_pump()
+        if callable(getattr(asr_adapter, "close", None)):
+            try:
+                await asyncio.to_thread(asr_adapter.close)
+            except Exception:
+                pass
         await _drain_tts_producers(timeout_s=1.5)
         await _restore_base_visual_engine()
         for enc_attr in ("encoder", "base_encoder"):
@@ -2942,6 +2994,8 @@ def create_colabone_live_app(
                 audio_base_pts_ms: int | None = None
                 audio_samples_sent = 0
                 audio_wall_origin: float | None = None
+                visual_audio_origin_pts_ms: int | None = None
+                video_clock = ColabOnePcmFrameClock(app.state.config.target_fps)
 
                 async def _render_and_broadcast_video_window(
                     pcm_window: bytes,
@@ -2949,7 +3003,11 @@ def create_colabone_live_app(
                     cur_tts_ref: ColabOneStreamingTtsBase,
                     clause_cancel_ev: threading.Event,
                 ) -> bool:
+                    nonlocal visual_audio_origin_pts_ms, first_audio_ms, audio_wall_origin, audio_samples_sent
                     assert epoch is not None and sync_cancel is not None
+                    frame_count = video_clock.frames_for_samples(len(pcm_window) // 2)
+                    padded_samples = video_clock.samples_for_frames(frame_count)
+                    audio_samples_sent += padded_samples - len(pcm_window) // 2
                     render_lock = _get_render_lock()
                     async with render_lock:
                         if (
@@ -2968,30 +3026,48 @@ def create_colabone_live_app(
                             or getattr(cur_encoder, "_closed", False)
                         ):
                             return True
-                        vframe = await asyncio.to_thread(
-                            cur_visual.render_frame,
+                        render_window = getattr(cur_visual, "render_audio_window", None)
+                        generated = await asyncio.to_thread(
+                            render_window if callable(render_window) else cur_visual.render_frame,
                             pcm_window,
                             epoch=epoch,
                             pts_ms=v_pts_ms,
                             state="SPEAKING",
+                            **({"audio_frame_index": video_clock.frame_index} if callable(render_window) else {}),
                         )
+                        vframes = generated if isinstance(generated, list) else [generated]
+                        if len(vframes) != frame_count:
+                            raise RuntimeError("视觉模型返回的帧数量、尺寸或轮次不匹配")
                     if sync_cancel.is_set() or director.turn_epoch != epoch:
                         clause_cancel_ev.set()
                         cur_tts_ref.abort(epoch)
                         return False
-                    ok_video = await _encode_and_broadcast_video(
-                        vframe,
-                        cur_encoder,
-                        epoch,
-                        v_pts_ms,
-                        is_still_valid=lambda: (
-                            not sync_cancel.is_set() and director.turn_epoch == epoch
-                        ),
-                    )
-                    if not ok_video:
-                        clause_cancel_ev.set()
-                        cur_tts_ref.abort(epoch)
-                        return False
+                    pcm_window = pcm_window.ljust(padded_samples * 2, b"\0")
+                    if int(getattr(cur_visual, "audio_window_frames", 1)) > 1:
+                        if visual_audio_origin_pts_ms is None:
+                            visual_audio_origin_pts_ms = _now_pts_ms()
+                            audio_wall_origin = time.monotonic()
+                            first_audio_ms = round((time.monotonic() - turn_started) * 1000, 1)
+                        offset = v_pts_ms - (audio_base_pts_ms if audio_base_pts_ms is not None else v_pts_ms)
+                        v_pts_ms = visual_audio_origin_pts_ms + offset
+                        await _broadcast_bytes(pack_colabone_live_frame(
+                            COLABONE_LIVE_FRAME_AUDIO_PCM, epoch, v_pts_ms, pcm_window))
+                    for index, vframe in enumerate(vframes):
+                        frame_pts = v_pts_ms + round(index * 1000 / cur_visual.fps)
+                        begin = video_clock.samples_for_frames(index) * 2
+                        end = video_clock.samples_for_frames(index + 1) * 2
+                        vframe = replace(vframe, pts_ms=frame_pts, audio_pcm_24k=pcm_window[begin:end])
+                        ok_video = await _encode_and_broadcast_video(
+                            vframe, cur_encoder, epoch, frame_pts,
+                            is_still_valid=lambda: (
+                                not sync_cancel.is_set() and director.turn_epoch == epoch
+                            ),
+                        )
+                        if not ok_video:
+                            clause_cancel_ev.set()
+                            cur_tts_ref.abort(epoch)
+                            return False
+                    video_clock.advance(frame_count)
                     return True
 
                 async def _dispatch_events(events: list[dict[str, str]]) -> None:
@@ -3146,9 +3222,8 @@ def create_colabone_live_app(
                             target_fps = max(
                                 1, int(getattr(app.state.config, "target_fps", 25) or 25)
                             )
-                            frame_window_bytes = max(
-                                2, int(round(sample_rate / float(target_fps))) * 2
-                            )
+                            visual_window_frames = max(1, int(getattr(app.state.visual_engine, "audio_window_frames", 1)))
+                            frame_window_bytes = video_clock.samples_for_frames(visual_window_frames) * 2
                             should_pace_live = frame_pump_enabled and not isinstance(
                                 cur_tts, ColabOneMockStreamingTtsEngine
                             )
@@ -3186,14 +3261,15 @@ def create_colabone_live_app(
                                     chunk_samples = len(pcm_chunk) // 2
                                     audio_samples_sent += chunk_samples
 
-                                    await _broadcast_bytes(
-                                        pack_colabone_live_frame(
-                                            COLABONE_LIVE_FRAME_AUDIO_PCM,
-                                            epoch,
-                                            audio_pts_ms,
-                                            pcm_chunk,
+                                    if visual_window_frames == 1:
+                                        await _broadcast_bytes(
+                                            pack_colabone_live_frame(
+                                                COLABONE_LIVE_FRAME_AUDIO_PCM,
+                                                epoch,
+                                                audio_pts_ms,
+                                                pcm_chunk,
+                                            )
                                         )
-                                    )
 
                                     if not video_pcm_buf:
                                         window_start_pts_ms = audio_pts_ms
@@ -3212,13 +3288,8 @@ def create_colabone_live_app(
                                         )
                                         if not ok:
                                             return
-                                        window_ms = int(
-                                            round(
-                                                ((len(pcm_window) // 2) * 1000.0)
-                                                / float(sample_rate)
-                                            )
-                                        )
-                                        window_start_pts_ms = v_pts + max(1, window_ms)
+                                        window_start_pts_ms = audio_base_pts_ms + round(video_clock.sample_index * 1000 / sample_rate)
+                                        frame_window_bytes = video_clock.samples_for_frames(visual_window_frames) * 2
 
                                     if should_pace_live and audio_wall_origin is not None:
                                         audio_elapsed_s = audio_samples_sent / float(sample_rate)

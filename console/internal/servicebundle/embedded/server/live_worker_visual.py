@@ -34,7 +34,7 @@ from common.files import (
     COLABONE_SENSITIVE_SUBPROCESS_ENV_KEYS,
     colabone_sanitized_subprocess_env,
 )
-from common.live_studio import COLABONE_LIVE_CLIP_EXTENSIONS, validate_colabone_live_id
+from common.live_studio import COLABONE_LIVE_CLIP_EXTENSIONS, ColabOnePcmFrameClock, validate_colabone_live_id
 
 _SENSITIVE_VISUAL_ENV_KEYS = COLABONE_SENSITIVE_SUBPROCESS_ENV_KEYS
 
@@ -178,6 +178,7 @@ class ColabOneVisualFrame:
     action_id: str
     engine_id: str
     is_crossfading: bool = False
+    audio_pcm_24k: bytes = b""
 
 
 def parse_colabone_resolution(resolution: str) -> tuple[int, int]:
@@ -656,6 +657,14 @@ class ColabOneVisualEngineBase(ABC):
         self._loaded = False
         self._disposed = False
         self._lock = threading.RLock()
+        self._model_worker = None
+        self._inference_required = False
+        self._source_dir: Path | None = None
+        self.audio_window_frames = 1
+        self._render_epoch = 0
+        self._audio_epoch = None
+        self._audio_frame_index = 0
+        self._model_frames: deque[bytes] = deque()
 
         # Crossfade & live camera motion state
         self._last_rgb: bytes | None = None
@@ -675,6 +684,109 @@ class ColabOneVisualEngineBase(ABC):
     def _ensure_not_disposed(self) -> None:
         if self._disposed:
             raise RuntimeError(f"视觉引擎 {self.engine_id} 已卸载释放，无法继续使用")
+
+    def configure_model_runtime(self, *, source_dir: Path | str, required: bool = True) -> None:
+        self._source_dir = Path(source_dir)
+        self._inference_required = bool(required)
+
+    def _load_model_worker(self) -> None:
+        if not self._inference_required:
+            return
+        if self._model_worker is not None and self._model_worker.ready:
+            return
+        if self._model_worker is not None:
+            self._model_worker.close()
+        from server.live_visual_runtime import ColabOneResidentVisualWorker
+        py = getattr(self, "venv_python", None)
+        model = getattr(self, "model_dir", None)
+        if py is None or not Path(py).is_file() or model is None or not Path(model).is_dir():
+            raise RuntimeError(f"视觉引擎 {self.engine_id} 缺少已安装的运行环境或模型权重")
+        if self._source_dir is None or not self._source_dir.is_dir():
+            raise RuntimeError(f"视觉引擎 {self.engine_id} 缺少已安装的推理源码")
+        portrait = getattr(self, "portrait_path", None)
+        if self.engine_id != "musetalk_bank" and (portrait is None or not Path(portrait).is_file()):
+            raise RuntimeError(f"视觉引擎 {self.engine_id} 缺少有效的人像参考图片")
+        command = [str(py), "-u", str(Path(__file__).with_name("live_visual_runtime.py")),
+                   "--engine", self.engine_id, "--source-dir", str(self._source_dir),
+                   "--model-dir", str(model), "--portrait", str(portrait or ""),
+                   "--width", str(self.width), "--height", str(self.height), "--fps", str(self.fps)]
+        worker = ColabOneResidentVisualWorker(command, env=_sanitized_visual_subprocess_env(),
+                                              startup_timeout=600.0 if self.engine_id == "flashhead_lite" else 240.0)
+        self._model_worker = worker
+        if self._disposed:
+            worker.close()
+            self._ensure_not_disposed()
+        ready = worker.start()
+        self.audio_window_frames = int(ready["audio_window_frames"])
+        if not 1 <= self.audio_window_frames <= 64:
+            worker.close()
+            raise RuntimeError("视觉模型返回了无效的音频分块大小")
+
+    def _close_model_worker(self) -> None:
+        worker = self._model_worker
+        if worker is not None:
+            worker.close()
+        self._model_frames.clear()
+
+    def render_audio_window(self, audio_pcm_24k: bytes, *, epoch: int = 0,
+                            pts_ms: int = 0, state: str = "SPEAKING",
+                            audio_frame_index: int | None = None) -> list[ColabOneVisualFrame]:
+        if len(audio_pcm_24k) % 2:
+            raise ValueError("视觉音频必须包含完整的 PCM16 采样")
+        with self._lock:
+            if self._audio_epoch != epoch:
+                self._audio_frame_index = 0
+                self._audio_epoch = epoch
+            if audio_frame_index is not None:
+                self._audio_frame_index = audio_frame_index
+            clock = ColabOnePcmFrameClock(self.fps, frame_index=self._audio_frame_index)
+            count = clock.frames_for_samples(len(audio_pcm_24k) // 2)
+            def slice_pcm(start, end):
+                return audio_pcm_24k[clock.samples_for_frames(start) * 2:clock.samples_for_frames(end) * 2]
+            self._ensure_not_disposed()
+            if not self._loaded:
+                self.load()
+            worker = self._model_worker
+            if worker is None:
+                result = [self.render_frame(slice_pcm(i, i + 1),
+                                          epoch=epoch, pts_ms=pts_ms + round(i * 1000 / self.fps), state=state)
+                        for i in range(count)]
+                self._audio_frame_index += count
+                return result
+            if count > self.audio_window_frames:
+                raise ValueError("视觉音频超过单次推理窗口")
+            self._model_frames.clear()
+            self._render_epoch = epoch
+            result = []
+            while len(result) < count:
+                start = len(result)
+                remaining = count - start
+                source_frames = []
+                completed = False
+                if self.engine_id == "musetalk_bank":
+                    for _ in range(remaining):
+                        source_frames.append(self._next_source_frame())
+                        if self._pending_return_to_default:
+                            completed = True
+                            self._pending_return_to_default = False
+                            break
+                    remaining = len(source_frames)
+                elif self.engine_id == "personalive_dance":
+                    source_frames = [self._next_driving_source_rgb(b"", state=state)
+                                     for _ in range(remaining)]
+                    completed = self._driving_completed
+                    self._driving_completed = False
+                pcm = slice_pcm(start, start + remaining)
+                generated = worker.render(pcm, source_frames, epoch=epoch, count=remaining)
+                for index, raw in enumerate(generated):
+                    if completed and self.engine_id == "musetalk_bank" and index == len(generated) - 1:
+                        self._pending_return_to_default = True
+                    result.append(self._finalize_frame(raw, epoch=epoch,
+                        pts_ms=pts_ms + round((start + index) * 1000 / self.fps), state=state))
+                if completed and self.engine_id == "personalive_dance":
+                    self._driving_completed = True
+            self._audio_frame_index += count
+            return result
 
     @property
     def current_action(self) -> str:
@@ -769,8 +881,18 @@ class ColabOneVisualEngineBase(ABC):
             self._ensure_not_disposed()
             if not self._loaded:
                 self.load()
-            frame_action_id = self._action_id
+            if self._render_epoch != epoch:
+                self._model_frames.clear()
+            self._render_epoch = epoch
             raw_rgb = self._produce_raw_rgb(audio_pcm_24k, state=state)
+            return self._finalize_frame(raw_rgb, epoch=epoch, pts_ms=pts_ms, state=state)
+
+    def _finalize_frame(self, raw_rgb: bytes, *, epoch: int, pts_ms: int,
+                        state: str) -> ColabOneVisualFrame:
+        if len(raw_rgb) != self.width * self.height * 3:
+            raise RuntimeError("视觉模型返回了无效的 RGB 帧尺寸")
+        with self._lock:
+            frame_action_id = self._action_id
             rgb, is_crossfading = self._apply_crossfade(raw_rgb)
             self._frame_index += 1
             self._after_frame_rendered(rgb)
@@ -805,6 +927,9 @@ class ColabOneVisualEngineBase(ABC):
                 "action_id": self._action_id,
                 "frame_index": self._frame_index,
                 "crossfading": self._crossfade_from_rgb is not None,
+                "inference_ready": bool(self._model_worker and self._model_worker.ready),
+                "preview_only": self.engine_id != "synthetic" and not self._inference_required,
+                "audio_window_frames": self.audio_window_frames,
             }
 
 
@@ -895,9 +1020,12 @@ class ColabOneFlashHeadVisualEngine(ColabOneVisualEngineBase):
                     raise RuntimeError("FlashHead 视觉引擎缺少有效的人像参考图片")
             elif not self.allow_fallback:
                 raise RuntimeError("FlashHead 视觉引擎缺少有效的人像参考图片")
+            self._load_model_worker()
             self._loaded = True
 
     def unload(self) -> None:
+        self._disposed = True
+        self._close_model_worker()
         with self._lock:
             self._disposed = True
             self._loaded = False
@@ -913,8 +1041,10 @@ class ColabOneFlashHeadVisualEngine(ColabOneVisualEngineBase):
         py = str(self.venv_python) if self.venv_python else sys.executable
         return [
             py,
-            "-m",
-            "flashhead.streaming_worker",
+            "-u",
+            str(Path(__file__).with_name("live_visual_runtime.py")),
+            "--engine", self.engine_id,
+            "--source-dir", str(self._source_dir or ""),
             "--model-dir",
             str(self.model_dir or ""),
             "--portrait",
@@ -928,6 +1058,12 @@ class ColabOneFlashHeadVisualEngine(ColabOneVisualEngineBase):
         ]
 
     def _produce_raw_rgb(self, audio_pcm_24k: bytes, *, state: str) -> bytes:
+        if self._model_worker is not None:
+            if not self._model_frames:
+                count = self.audio_window_frames
+                pcm = audio_pcm_24k or bytes(count * (24000 // self.fps) * 2)
+                self._model_frames.extend(self._model_worker.render(pcm, [], epoch=self._render_epoch, count=count))
+            return self._model_frames.popleft()
         if audio_pcm_24k:
             self._audio_window.append(audio_pcm_24k)
         if self._portrait_rgb is not None:
@@ -1105,9 +1241,14 @@ class ColabOneMuseTalkVisualEngine(ColabOneVisualEngineBase):
                 cache_dir = self.latent_cache_dir()
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 self._preload_avatar_clips_locked()
+            if self._inference_required and not self.ring_buffer.has_clip(self.default_action):
+                raise RuntimeError("MuseTalk 缺少可解码的默认待机动作视频")
+            self._load_model_worker()
             self._loaded = True
 
     def unload(self) -> None:
+        self._disposed = True
+        self._close_model_worker()
         with self._lock:
             self._disposed = True
             self._loaded = False
@@ -1131,13 +1272,21 @@ class ColabOneMuseTalkVisualEngine(ColabOneVisualEngineBase):
         self._action_loop = True
         self.ring_buffer.reset_cursor(self.default_action)
 
-    def _produce_raw_rgb(self, audio_pcm_24k: bytes, *, state: str) -> bytes:
+    def _next_source_frame(self) -> bytes | None:
         frame, completed_oneshot = self.ring_buffer.next_frame(self._action_id)
         if completed_oneshot and self._action_id != self.default_action:
             # Display the final oneshot frame intact on this tick, then transition
             # back to default_action (with crossfade queued for the next frame).
             self._pending_return_to_default = True
+        if frame is None and self._inference_required:
+            raise RuntimeError(f"MuseTalk 动作 {self._action_id} 没有可解码视频帧")
+        return frame
+
+    def _produce_raw_rgb(self, audio_pcm_24k: bytes, *, state: str) -> bytes:
+        frame = self._next_source_frame()
         if frame is not None:
+            if self._model_worker is not None and audio_pcm_24k:
+                return self._model_worker.render(audio_pcm_24k, [frame], epoch=self._render_epoch, count=1)[0]
             return frame
         rms = compute_pcm16_rms(audio_pcm_24k)
         return _render_synthetic_rgb(
@@ -1177,6 +1326,7 @@ class ColabOnePersonaLiveVisualEngine(ColabOneVisualEngineBase):
         self._driving_duration_seconds = 0.0
         self._driving_completed = False
         self._hot_swapped_out = False
+        self._model_driving_completed = False
 
     def tensorrt_cache_path(self, resolution: str | None = None) -> Path:
         if self.cache_dir is None:
@@ -1213,6 +1363,8 @@ class ColabOnePersonaLiveVisualEngine(ColabOneVisualEngineBase):
             raise ValueError("驱动动作视频路径越界")
         size = resolved.stat().st_size
         decoded_frames = _decode_video_frames_rgb(resolved, self.width, self.height)
+        if not decoded_frames and self._inference_required:
+            raise ValueError("驱动动作视频不能解码，无法执行真实姿态迁移")
         with self._lock:
             self._ensure_not_disposed()
             self._driving_clip_path = resolved
@@ -1220,6 +1372,8 @@ class ColabOnePersonaLiveVisualEngine(ColabOneVisualEngineBase):
             self._driving_cursor = 0
             self._driving_duration_seconds = max(0.0, _finite_float(duration_seconds or 0.0, 0.0))
             self._driving_completed = False
+            self._model_frames.clear()
+            self._model_driving_completed = False
         return {
             "path": str(resolved),
             "size": size,
@@ -1238,6 +1392,8 @@ class ColabOnePersonaLiveVisualEngine(ColabOneVisualEngineBase):
             self._driving_frames = list(frames)
             self._driving_cursor = 0
             self._driving_completed = False
+            self._model_frames.clear()
+            self._model_driving_completed = False
 
     def _on_action_changed(
         self, action_id: str, *, loop: bool, clip_path: str
@@ -1245,6 +1401,8 @@ class ColabOnePersonaLiveVisualEngine(ColabOneVisualEngineBase):
         _ = (action_id, loop, clip_path)
         self._driving_cursor = 0
         self._driving_completed = False
+        self._model_frames.clear()
+        self._model_driving_completed = False
 
     def consume_driving_completed(self) -> bool:
         with self._lock:
@@ -1296,14 +1454,22 @@ class ColabOnePersonaLiveVisualEngine(ColabOneVisualEngineBase):
                 self._driving_completed = False
             self._loaded = True
             self._hot_swapped_out = False
+            try:
+                self._load_model_worker()
+            except BaseException:
+                self._loaded = False
+                raise
 
     def unload(self) -> None:
+        self._disposed = True
+        self._close_model_worker()
         with self._lock:
             self._disposed = True
             self._release_runtime_resources_locked()
 
     def hot_swap_unload(self) -> None:
         """Temporarily unload PersonaLive weights during hot-swap back to primary visual engine."""
+        self._close_model_worker()
         with self._lock:
             self._release_runtime_resources_locked()
             self._hot_swapped_out = True
@@ -1313,6 +1479,20 @@ class ColabOnePersonaLiveVisualEngine(ColabOneVisualEngineBase):
         self.load()
 
     def _produce_raw_rgb(self, audio_pcm_24k: bytes, *, state: str) -> bytes:
+        if self._model_worker is not None:
+            if not self._model_frames:
+                sources = [self._next_driving_source_rgb(audio_pcm_24k, state=state) for _ in range(4)]
+                self._model_driving_completed = self._driving_completed
+                self._driving_completed = False
+                self._model_frames.extend(self._model_worker.render(b"", sources, epoch=self._render_epoch, count=4))
+            frame = self._model_frames.popleft()
+            if not self._model_frames and self._model_driving_completed:
+                self._driving_completed = True
+                self._model_driving_completed = False
+            return frame
+        return self._next_driving_source_rgb(audio_pcm_24k, state=state)
+
+    def _next_driving_source_rgb(self, audio_pcm_24k: bytes, *, state: str) -> bytes:
         if self._driving_frames:
             n_frames = len(self._driving_frames)
             idx = self._driving_cursor % n_frames
@@ -1326,6 +1506,8 @@ class ColabOnePersonaLiveVisualEngine(ColabOneVisualEngineBase):
                 else:
                     self._driving_cursor = idx + 1
             return frame
+        if self._inference_required:
+            raise RuntimeError("PersonaLive 缺少可解码的驱动视频，无法生成动作")
         if not self._action_loop:
             total_frames = max(
                 2,

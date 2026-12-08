@@ -334,6 +334,9 @@ class _ColabOneProgressBar:
     def set_postfix(self, *args, **kwargs):
         pass
 
+    def set_description_str(self, desc=None, refresh=True):
+        self.set_description(desc, refresh=refresh)
+
     def refresh(self, *args, **kwargs):
         pass
 
@@ -896,6 +899,43 @@ def _snapshot_dir_has_verified_weights(snap_dir: Path, model_dir_resolved: Path)
                 return False
 
     return has_ready_marker or has_weight_file
+
+
+class _ColabOneSwitchTaskAdapter:
+    def __init__(self, studio_ref: Any, gen: int) -> None:
+        self.studio_ref = studio_ref
+        self.gen = gen
+        self.lock = threading.RLock()
+        self.cancel_hook: Callable[[], None] | None = None
+        self.transfer: Any = None
+
+    def check(self) -> None:
+        studio_ref, gen = self.studio_ref, self.gen
+        with studio_ref.lock:
+            aborted = (
+                studio_ref._stopping
+                or not studio_ref._running
+                or studio_ref._generation != gen
+            )
+        if aborted:
+            from server.runtime import ColabOneCancelledError
+
+            raise ColabOneCancelledError(
+                "实时直播会话正在停止，切换引擎已取消"
+            )
+
+    def snapshot(self) -> dict[str, Any]:
+        return {}
+
+    def trigger_cancel(self) -> None:
+        with self.lock:
+            hook = self.cancel_hook
+        if callable(hook):
+            try:
+                hook()
+            except Exception:
+                pass
+
 
 
 class _ColabOneTaskStageProxy:
@@ -1757,6 +1797,9 @@ class ColabOneLiveStudioManager:
         if synthetic:
             return _MIN_FREE_DISK_HEADROOM_MIB
         total = 0
+        for visual_id in [cfg.visual_engine] + (["personalive_dance"] if cfg.personalive_enabled else []):
+            if not (self.root / "cache" / "live-studio" / visual_id / ".visual-ready.json").is_file():
+                total += self._catalog_item_disk_mib("visual_engines", visual_id)
         if (
             self._resolve_component_model_dir(
                 "streaming_tts", cfg.tts_engine, require_live_compatible=True
@@ -2414,6 +2457,9 @@ class ColabOneLiveStudioManager:
         stopping = self._stopping_event()
         _task_check(task, stopping)
 
+        if section in ("visual_engines", "asr_vad") and self._env_installer_fn is None:
+            return self._ensure_visual_engine_venv(task, eid, entry, hf_token=hf_token)
+
         if self._env_installer_fn is not None:
             existing = self._resolve_engine_venv_python(eid)
             if existing is not None:
@@ -2656,6 +2702,7 @@ class ColabOneLiveStudioManager:
         hf_token: str = "",
         progress_range: tuple[float, float] = (0.42, 0.80),
         timeout: float = 3600.0,
+        allow_patterns: list[str] | None = None,
     ) -> Path:
         stopping = self._stopping_event()
         _task_check(task, stopping)
@@ -2703,6 +2750,7 @@ class ColabOneLiveStudioManager:
                 "revision": rev_clean,
                 "cache_dir": str(cache_dir) if cache_dir is not None else "",
                 "local_dir": str(local_dir) if local_dir is not None else "",
+                "allow_patterns": allow_patterns,
             },
             ensure_ascii=False,
         )
@@ -3072,6 +3120,195 @@ class ColabOneLiveStudioManager:
                 pass
         return self._free_disk_mib()
 
+    def _ensure_visual_engine_venv(self, task: Any, eid: str, entry: dict,
+                                   *, hf_token: str = "") -> Path:
+        # The remote host's Python can change independently of model dependencies.
+        # Use a real isolated interpreter, including its own CUDA-compatible torch.
+        env_dir = self.root / "live-envs" / eid
+        _ensure_safe_dir(env_dir, "视觉运行环境目录")
+        venv = env_dir / ".venv"
+        marker = env_dir / ".ready.json"
+        installing = env_dir / ".installing"
+        for path in (venv, marker, installing):
+            if path.is_symlink():
+                raise ValueError("视觉环境及状态标记不能是符号链接")
+        packages = list(entry.get("pip_packages") or [])
+        fingerprint = {"engine_id": eid, "python": "3.12", "torch": "2.7.1+cu128",
+                       "packages": packages, "environment_version": 1}
+        py = venv / "bin" / "python"
+        if py.is_file() and marker.is_file() and not installing.exists():
+            try:
+                if json.loads(marker.read_text()) == fingerprint:
+                    return py
+            except (OSError, ValueError):
+                pass
+        env = _sanitized_live_provision_env()
+        uv = shutil.which("uv")
+        if uv:
+            uv_command = [uv]
+        else:
+            bootstrap = self.root / "live-envs" / ".uv-bootstrap"
+            _ensure_safe_dir(bootstrap, "视觉环境安装工具目录")
+            self._run_provision_command(
+                [sys.executable, "-m", "pip", "install", "--no-input", "--target", str(bootstrap), "uv>=0.7,<1"],
+                task, env=env, timeout=300, stage_label="视觉环境安装工具")
+            env["PYTHONPATH"] = str(bootstrap)
+            uv_command = [sys.executable, "-m", "uv"]
+        _task_update(task, progress=.43, message=f"正在准备视觉模型独立运行环境：{entry.get('name', eid)}", monotonic_progress=True)
+        installing.write_text(str(time.time()), encoding="utf-8")
+        marker.unlink(missing_ok=True)
+        if venv.exists():
+            shutil.rmtree(venv)
+        self._run_provision_command([*uv_command, "venv", "--python", "3.12", str(venv)],
+            task, env=env, timeout=600, stage_label="视觉 Python 3.12 环境")
+        self._run_provision_command([*uv_command, "pip", "install", "--python", str(py),
+            "--index-url", "https://download.pytorch.org/whl/cu128", "torch==2.7.1", "torchvision==0.22.1", "torchaudio==2.7.1"],
+            task, env=env, timeout=1200, stage_label="视觉 CUDA 12.8 PyTorch")
+        constraint = env_dir / ".torch-constraints.txt"
+        if constraint.is_symlink():
+            raise ValueError("视觉依赖约束不能是符号链接")
+        constraint.write_text("torch==2.7.1\ntorchvision==0.22.1\ntorchaudio==2.7.1\n", encoding="utf-8")
+        self._run_provision_command([*uv_command, "pip", "install", "--python", str(py),
+            "-c", str(constraint), *packages], task, env=env, timeout=1200,
+            secret_to_scrub=hf_token, stage_label="视觉模型依赖")
+        atomic_json(marker, fingerprint)
+        installing.unlink()
+        return py
+
+    def _ensure_visual_ready(self, task: Any, engine_id: str, *, hf_token: str = "") -> tuple[Path, Path]:
+        eid = validate_colabone_live_id(engine_id, "视觉引擎 ID")
+        entry = self._catalog_entry("visual_engines", eid) or {}
+        commit = str(entry.get("source_commit") or "")
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise RuntimeError(f"视觉引擎 {eid} 没有固定的推理源码版本")
+        with self._env_lock_for(eid):
+            py = self._ensure_engine_venv(task, "visual_engines", eid, hf_token=hf_token,
+                                          progress_range=(0.42, 0.55))
+            env_dir = self.root / "live-envs" / eid
+            _ensure_safe_dir(env_dir, "视觉运行环境目录")
+            source = env_dir / "source"
+            source_marker = env_dir / ".source-ready.json"
+            for path in (source, source_marker):
+                if path.is_symlink():
+                    raise ValueError("视觉源码目录或状态文件不能是符号链接")
+            source_ready = False
+            if source_marker.is_file() and source.is_dir():
+                try:
+                    saved_source = json.loads(source_marker.read_text())
+                    source_ready = isinstance(saved_source, dict) and saved_source.get("commit") == commit
+                except (OSError, ValueError):
+                    pass
+            if not source_ready:
+                repo = str(entry.get("source_repo") or "")
+                match = re.fullmatch(r"https://github.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\.git", repo)
+                if not match:
+                    raise ValueError("视觉源码仓库地址无效")
+                url = f"https://api.github.com/repos/{match.group(1)}/tarball/{commit}"
+                script = (
+                    "import pathlib,sys,tempfile,urllib.request,tarfile,shutil\n"
+                    "target=pathlib.Path(sys.argv[1]); parent=target.parent\n"
+                    "with tempfile.TemporaryDirectory(prefix='source-',dir=parent) as temp:\n"
+                    " archive=pathlib.Path(temp)/'source.tar.gz'\n"
+                    " urllib.request.urlretrieve(sys.argv[2],archive)\n"
+                    " with tarfile.open(archive) as tf:\n"
+                    "  prefix=tf.getmembers()[0].name\n"
+                    "  tf.extractall(pathlib.Path(temp)/'unpacked',filter='data')\n"
+                    " extracted=pathlib.Path(temp)/'unpacked'/prefix\n"
+                    " if target.exists(): shutil.rmtree(target)\n"
+                    " shutil.move(str(extracted),str(target))\n"
+                )
+                self._run_provision_command([str(py), "-c", script, str(source), url], task,
+                                             env=_sanitized_live_provision_env(), timeout=600,
+                                             stage_label=f"{eid} 固定版本源码安装")
+                atomic_json(source_marker, {"commit": commit})
+            model = self.root / "cache" / "live-studio" / eid
+            _ensure_safe_dir(model, "视觉模型目录")
+            marker = model / ".visual-ready.json"
+            if marker.is_symlink():
+                raise ValueError("视觉模型状态文件不能是符号链接")
+            fingerprint = {"commit": commit, "revision": entry.get("revision"), "adapter": 3}
+            if marker.is_file():
+                try:
+                    saved = json.loads(marker.read_text())
+                    files = saved.get("files") if isinstance(saved, dict) else None
+                    if (source_ready and isinstance(files, dict) and files
+                            and saved.get("fingerprint") == fingerprint
+                            and all(isinstance(name, str) and not Path(name).is_absolute()
+                                    and ".." not in Path(name).parts and (model / name).is_file()
+                                    and (model / name).stat().st_size == size for name, size in files.items())):
+                        return py, model
+                except (OSError, ValueError):
+                    pass
+            patterns = {"flashhead_lite": ["Model_Lite/*", "VAE_LTX/*", "*.json", "LICENSE*", "NOTICE*"],
+                        "musetalk_bank": ["musetalkV15/*", "LICENSE*", "NOTICE*"],
+                        "personalive_dance": ["pretrained_weights/personalive/*", "LICENSE*", "NOTICE*"]}[eid]
+            self._download_hf_repo_with_progress(task, repo_id=entry["repo"], revision=entry["revision"],
+                label=str(entry.get("name") or eid), comp_id=eid, local_dir=model, venv_python=py,
+                hf_token=hf_token, allow_patterns=patterns, progress_range=(0.55, 0.68))
+            assets = {
+                "flashhead_lite": [("facebook/wav2vec2-base-960h", "22aad52d435eb6dbaf354bdad9b0da84ce7d6156", "wav2vec2")],
+                "musetalk_bank": [("stabilityai/sd-vae-ft-mse", "31f26fdeee1355a5c34592e401dd41e45d25a493", "sd-vae"),
+                                  ("openai/whisper-tiny", "169d4a4341b33bc18d8881c4b69c2e104e1cc0af", "whisper")],
+                "personalive_dance": [("lambda/sd-image-variations-diffusers", "42bc0ee1726b141d49f519a6ea02ccfbf073db2e", "pretrained_weights/sd-image-variations-diffusers"),
+                                      ("stabilityai/sd-vae-ft-mse", "31f26fdeee1355a5c34592e401dd41e45d25a493", "pretrained_weights/sd-vae-ft-mse")],
+            }[eid]
+            for repo, revision, folder in assets:
+                self._download_hf_repo_with_progress(task, repo_id=repo, revision=revision, label=f"{eid} 辅助权重 {folder}",
+                    comp_id=eid, local_dir=model / folder, venv_python=py, hf_token=hf_token,
+                    allow_patterns=["*.json", "*.safetensors", "*.bin", "*.txt"], progress_range=(0.68, 0.78))
+            if eid == "musetalk_bank":
+                face_dir = model / "face-parse-bisent"
+                _ensure_safe_dir(face_dir, "人脸分割模型目录")
+                script = (
+                    "import pathlib,sys,urllib.request,gdown\n"
+                    "root=pathlib.Path(sys.argv[1])\n"
+                    "face=root/'79999_iter.pth'; resnet=root/'resnet18-5c106cde.pth'\n"
+                    "def valid(p): return p.is_file() and p.stat().st_size>=1000000\n"
+                    "if not valid(face):\n"
+                    " temp=face.with_suffix('.partial')\n"
+                    " result=gdown.download(id='154JgKpzCPW82qINcVieuPH3fZ2e0P812',output=str(temp),quiet=False)\n"
+                    " if not result: raise RuntimeError('face parsing weight download failed')\n"
+                    " if not valid(temp): raise RuntimeError('invalid face parsing weights')\n"
+                    " temp.replace(face)\n"
+                    "for target,url in [(resnet,'https://download.pytorch.org/models/resnet18-5c106cde.pth'),(root/'s3fd.pth','https://www.adrianbulat.com/downloads/python-fan/s3fd-619a316812.pth')]:\n"
+                    " if not valid(target):\n"
+                    "  temp=target.with_suffix('.partial'); urllib.request.urlretrieve(url,temp)\n"
+                    "  if not valid(temp): raise RuntimeError('invalid face detector weights')\n"
+                    "  temp.replace(target)\n"
+                    "import tarfile,hashlib,torch\n"
+                    "if tarfile.is_tarfile(resnet):\n"
+                    " expected='5c106cde386e87d4033832f2996f5493238eda96ccf559d1d62760c4de0613f8'\n"
+                    " if hashlib.sha256(resnet.read_bytes()).hexdigest()!=expected: raise RuntimeError('unexpected legacy ResNet checksum')\n"
+                    " state=torch.load(resnet,map_location='cpu',weights_only=False)\n"
+                    " temp=resnet.with_suffix('.converted'); torch.save(state,temp); temp.replace(resnet)\n"
+                )
+                self._run_provision_command([str(py), "-c", script, str(face_dir)], task,
+                    env=_sanitized_live_provision_env(), timeout=600, stage_label="MuseTalk 人脸分割权重")
+                _ensure_safe_dir(source / "models", "MuseTalk 辅助模型目录")
+                link = source / "models" / "face-parse-bisent"
+                if link.is_symlink():
+                    if link.resolve() != face_dir.resolve():
+                        raise ValueError("MuseTalk models 链接指向非预期目录")
+                elif link.exists():
+                    raise ValueError("MuseTalk 源码 models 路径已被占用")
+                else:
+                    link.symlink_to(face_dir, target_is_directory=True)
+                detector = source / "musetalk/utils/face_detection/detection/sfd/s3fd.pth"
+                if detector.is_symlink():
+                    if detector.resolve() != (face_dir / "s3fd.pth").resolve():
+                        raise ValueError("MuseTalk 检测权重链接指向非预期文件")
+                elif not detector.exists():
+                    detector.symlink_to(face_dir / "s3fd.pth")
+            files = {p.relative_to(model).as_posix(): p.stat().st_size for p in model.rglob("*")
+                     if p.is_file() and ".cache" not in p.relative_to(model).parts
+                     and p.suffix in (".json", ".safetensors", ".bin", ".pth", ".pt")
+                     and p.name != ".visual-ready.json"}
+            if not any(size > 1000000 for size in files.values()):
+                raise RuntimeError("视觉模型下载未产生有效权重")
+            atomic_json(marker, {"fingerprint": fingerprint, "files": files})
+            atomic_json(model / ".colabone_ready", {"repo": entry["repo"], "revision": entry["revision"]})
+            return py, model
+
     def ensure_session_dependencies(
         self,
         task: Any,
@@ -3080,7 +3317,7 @@ class ColabOneLiveStudioManager:
         synthetic: bool = False,
         min_free_disk_mib: int | None = None,
     ) -> dict[str, Any]:
-        """Auto-install missing streaming TTS venv/weights and best-effort ASR weights."""
+        """Prepare real TTS and visual runtimes, plus optional speech recognition."""
         req = (
             config
             if isinstance(config, ColabOneLiveStartRequest)
@@ -3092,6 +3329,8 @@ class ColabOneLiveStudioManager:
         stopping = self._stopping_event()
         _task_check(task, stopping)
         session_cfg = req.to_session_config()
+        if not synthetic and req.visual_engine == "flashhead_lite" and req.target_fps != 25:
+            raise ValueError("FlashHead 必须使用原生 25 FPS，才能保持音频和口型同步")
         required_disk_mib = (
             max(0, int(min_free_disk_mib))
             if min_free_disk_mib is not None
@@ -3116,6 +3355,9 @@ class ColabOneLiveStudioManager:
             venv_range=(0.08, 0.42),
             weight_range=(0.42, 0.80),
         )
+        self._ensure_visual_ready(task, req.visual_engine, hf_token=req.hf_token)
+        if req.personalive_enabled:
+            self._ensure_visual_ready(task, "personalive_dance", hf_token=req.hf_token)
 
         # Best-effort SenseVoice-Small ASR weights (non-fatal if unavailable or low disk)
         asr_dir: Path | None = self._resolve_component_model_dir(
@@ -3178,6 +3420,16 @@ class ColabOneLiveStudioManager:
                     f"剩余磁盘空间不足以缓存 {asr_name} 语音识别权重（已跳过，不影响开播）",
                     level="warning",
                 )
+        if asr_dir is not None and self._auto_provision_asr:
+            try:
+                with self._env_lock_for("sensevoice_small"):
+                    self._ensure_engine_venv(task, "asr_vad", "sensevoice_small", hf_token=req.hf_token)
+            except Exception as asr_exc:
+                if _is_cancelled_error(asr_exc):
+                    raise
+                asr_dir = None
+                err_clean = scrub_colabone_live_secrets(str(asr_exc) or type(asr_exc).__name__, req.hf_token)
+                _task_note(task, f"SenseVoice 语音识别准备失败（已跳过，不影响开播）：{err_clean}", level="warning")
         _task_update(task, progress=0.88, monotonic_progress=True)
         return {
             "tts_engine": req.tts_engine,
@@ -3245,13 +3497,16 @@ class ColabOneLiveStudioManager:
                 if portrait_path is not None:
                     kwargs["portrait_path"] = portrait_path
                 kwargs["cache_dir"] = self.root / "live-cache"
-        return create_colabone_visual_engine(
+        visual = create_colabone_visual_engine(
             visual_engine,
             synthetic=synthetic,
             resolution=resolution,
             fps=fps,
             **kwargs,
         )
+        if not synthetic:
+            visual.configure_model_runtime(source_dir=self.root / "live-envs" / visual_engine / "source")
+        return visual
 
     def _build_video_encoder(
         self,
@@ -3321,6 +3576,12 @@ class ColabOneLiveStudioManager:
 
         if app is not None:
             state = getattr(app, "state", None)
+            asr = getattr(state, "asr", None)
+            if callable(getattr(asr, "close", None)):
+                try:
+                    asr.close()
+                except Exception:
+                    pass
             seen_engines: list[Any] = []
             for attr in ("tts_engine", "visual_engine", "base_visual_engine"):
                 eng = getattr(state, attr, None)
@@ -3450,19 +3711,46 @@ class ColabOneLiveStudioManager:
         new_tts: Any = None
         new_encoder: Any = None
         try:
+            if (not synthetic and self._last_auto_provision
+                    and candidate_cfg.personalive_enabled and not cur_cfg.personalive_enabled):
+                switch_task = _ColabOneSwitchTaskAdapter(self, gen)
+                with self.lock:
+                    switch_task.check()
+                    self._active_switch_tasks.add(switch_task)
+                try:
+                    self._ensure_visual_ready(switch_task, "personalive_dance", hf_token=hf_token)
+                    switch_task.check()
+                finally:
+                    with self.lock:
+                        self._active_switch_tasks.discard(switch_task)
             old_visual = getattr(app.state, "visual_engine", None)
             if (
                 candidate_cfg.visual_engine != cur_cfg.visual_engine
                 or candidate_cfg.avatar_id != cur_cfg.avatar_id
             ):
-                new_visual = self._build_visual_engine(
-                    candidate_cfg.visual_engine,
-                    synthetic=synthetic,
-                    resolution=candidate_cfg.resolution,
-                    fps=candidate_cfg.target_fps,
-                    portrait_path=portrait_path,
-                    avatar_dir=avatar_dir,
-                )
+                switch_task = _ColabOneSwitchTaskAdapter(self, gen)
+                with self.lock:
+                    switch_task.check()
+                    self._active_switch_tasks.add(switch_task)
+                try:
+                    if not synthetic and self._last_auto_provision:
+                        self._ensure_visual_ready(switch_task, candidate_cfg.visual_engine, hf_token=hf_token)
+                    new_visual = self._build_visual_engine(
+                        candidate_cfg.visual_engine,
+                        synthetic=synthetic,
+                        resolution=candidate_cfg.resolution,
+                        fps=candidate_cfg.target_fps,
+                        portrait_path=portrait_path,
+                        avatar_dir=avatar_dir,
+                    )
+                    switch_task.cancel_hook = new_visual.unload
+                    switch_task.check()
+                    new_visual.load()
+                    new_visual.render_frame(b"", state="IDLE")
+                    switch_task.check()
+                finally:
+                    with self.lock:
+                        self._active_switch_tasks.discard(switch_task)
                 cur_encoder = getattr(app.state, "encoder", None)
                 enc_mode = getattr(cur_encoder, "mode", "jpeg") or "jpeg"
                 new_encoder = ColabOneLiveVideoEncoder(
@@ -3531,41 +3819,7 @@ class ColabOneLiveStudioManager:
                                 f"磁盘空间不足（剩余 {free_disk_mib} MiB，至少需要 {required_disk_mib} MiB）"
                             )
 
-                        studio_ref = self
-
-                        class _ColabOneSwitchTaskAdapter:
-                            def __init__(self) -> None:
-                                self.lock = threading.RLock()
-                                self.cancel_hook: Callable[[], None] | None = None
-                                self.transfer: Any = None
-
-                            def check(self) -> None:
-                                with studio_ref.lock:
-                                    aborted = (
-                                        studio_ref._stopping
-                                        or not studio_ref._running
-                                        or studio_ref._generation != gen
-                                    )
-                                if aborted:
-                                    from server.runtime import ColabOneCancelledError
-
-                                    raise ColabOneCancelledError(
-                                        "实时直播会话正在停止，切换引擎已取消"
-                                    )
-
-                            def snapshot(self) -> dict[str, Any]:
-                                return {}
-
-                            def trigger_cancel(self) -> None:
-                                with self.lock:
-                                    hook = self.cancel_hook
-                                if callable(hook):
-                                    try:
-                                        hook()
-                                    except Exception:
-                                        pass
-
-                        switch_task = _ColabOneSwitchTaskAdapter()
+                        switch_task = _ColabOneSwitchTaskAdapter(self, gen)
                         with self.lock:
                             if self._stopping or not self._running or self._generation != gen:
                                 raise RuntimeError("实时直播会话正在停止，切换引擎已取消")
@@ -3697,6 +3951,8 @@ class ColabOneLiveStudioManager:
             cache_dir=self.root / "live-cache",
             **extra_kw,
         )
+        if not synthetic:
+            pl_engine.configure_model_runtime(source_dir=self.root / "live-envs" / "personalive_dance" / "source")
         pl_engine.load_driving_clip(
             clip_path,
             allowed_root=self.driving_dir,
@@ -3932,6 +4188,29 @@ class ColabOneLiveStudioManager:
                     portrait_path=portrait_path,
                     avatar_dir=avatar_dir,
                 )
+                if not synthetic:
+                    _task_update(task, progress=0.95, message="正在加载视觉模型并验证真实推理...", monotonic_progress=True)
+                    prev_hook = None
+                    installed_hook = None
+                    if task is not None and hasattr(task, "lock") and hasattr(task, "cancel_hook"):
+                        with task.lock:
+                            prev_hook = task.cancel_hook
+                            def _visual_cancel_hook() -> None:
+                                visual.unload()
+                                if callable(prev_hook):
+                                    prev_hook()
+                            installed_hook = _visual_cancel_hook
+                            task.cancel_hook = installed_hook
+                    try:
+                        _task_check(task, stopping)
+                        visual.load()
+                        visual.render_frame(b"", state="IDLE")
+                        _task_check(task, stopping)
+                    finally:
+                        if installed_hook is not None:
+                            with task.lock:
+                                if task.cancel_hook is installed_hook:
+                                    task.cancel_hook = prev_hook
                 encoder = self._build_video_encoder(
                     width=visual.width,
                     height=visual.height,
@@ -3946,7 +4225,9 @@ class ColabOneLiveStudioManager:
                         "asr_vad", "sensevoice_small"
                     )
                     asr_adapter = ColabOneSenseVoiceAsrAdapter(
-                        model_dir=str(asr_dir) if asr_dir is not None else ""
+                        model_dir=str(asr_dir) if asr_dir is not None else "",
+                        venv_python=str(self._resolve_engine_venv_python("sensevoice_small") or ""),
+                        require_model=True,
                     )
 
                 secret_list = [req.hf_token, req.rtmp_url]
