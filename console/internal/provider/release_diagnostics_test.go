@@ -26,4 +26,16 @@ func TestColabOneReleaseRPCDetailWhitelist(t *testing.T) {
 	if got := colabOneReleaseRPCDetail("configure", map[string]any{"release_mode": "secret-token", "deadline": "secret-token"}, nil); got != "" {
 		t.Fatalf("unexpected field types leaked: %s", got)
 	}
+	runtime["tasks"] = []any{map[string]any{"state": "running", "prompt": "private"}, map[string]any{"state": "completed"}}
+	runtime["public_api"] = map[string]any{"recent_requests": []any{map[string]any{"state": "running", "url": "secret-token"}, map[string]any{"state": "failed"}}}
+	for _, path := range []string{"snapshot", "status"} {
+		var result any = runtime
+		if path == "snapshot" {
+			result = map[string]any{"runtime": runtime}
+		}
+		detail := colabOneReleaseRPCDetail(path, nil, result)
+		if !strings.Contains(detail, `"tasks_running":1`) || !strings.Contains(detail, `"api_recent_running":1`) || strings.Contains(detail, "private") || strings.Contains(detail, "secret") || len(detail) > 320 {
+			t.Fatalf("unsafe or incomplete background work counts: %s", detail)
+		}
+	}
 }

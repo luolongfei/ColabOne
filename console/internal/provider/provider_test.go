@@ -2284,7 +2284,7 @@ func TestRPCRetriesIdempotentOnTransientDisconnectOnlyAndCleansEphemeralFile(t *
 // 8. Heartbeat & One-Time Location Probe Tests
 // ---------------------------------------------------------------------------
 
-func TestHeartbeatKeepAliveOneTimeLocationProbeAndPass(t *testing.T) {
+func TestHeartbeatWithoutRetiredKeepAliveOneTimeLocationProbeAndPass(t *testing.T) {
 	vault := newMemoryVault()
 	exp := time.Now().Add(time.Hour)
 	client := &fakeColabClient{
@@ -2334,8 +2334,8 @@ func TestHeartbeatKeepAliveOneTimeLocationProbeAndPass(t *testing.T) {
 	if err := p.Heartbeat(context.Background(), ""); err != nil {
 		t.Fatalf("Heartbeat 2 failed: %v", err)
 	}
-	if len(client.keepAlives) != 2 {
-		t.Fatalf("expected 2 KeepAlive calls, got %v", client.keepAlives)
+	if len(client.keepAlives) != 0 {
+		t.Fatalf("heartbeat called the retired KeepAlive endpoint: %v", client.keepAlives)
 	}
 	if len(executed) != 2 || !strings.Contains(executed[0], "COLABONE_LOC=") || executed[1] != "pass" {
 		t.Fatalf("expected [probe, pass], got %v", executed)
@@ -3192,9 +3192,12 @@ func TestReviewRegressionsRPCDetailTimeoutKeepAliveAndBareCR(t *testing.T) {
 		t.Fatalf("idempotent RPC wrongly double-retried kernel execution timeout: calls=%d", execCalls)
 	}
 
-	// 2. Heartbeat treats non-2xx /keep-alive/ as best-effort and runs kernel pass ping.
+	// 2. Heartbeat no longer depends on the retired /keep-alive/ endpoint.
 	if err := p.Heartbeat(context.Background(), "ep-rpc"); err != nil {
-		t.Fatalf("Heartbeat failed on non-2xx /keep-alive/: %v", err)
+		t.Fatalf("Heartbeat failed: %v", err)
+	}
+	if len(client.keepAlives) != 0 {
+		t.Fatal("heartbeat called the retired keep-alive endpoint")
 	}
 
 	// 3. splitAllLines splits bare \r lines (e.g. DriveFS progress + COLABONE_DRIVEFS_OK=1).

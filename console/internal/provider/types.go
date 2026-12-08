@@ -326,6 +326,8 @@ type SafeMessageFn func(string) string
 
 // ColabOneOutboundRPCEvent describes a completed outbound RPC sent to a remote ColabOne runtime.
 type ColabOneOutboundRPCEvent struct {
+	Component  string // Optional; defaults to remote_rpc.
+	Protocol   string // Optional; defaults to rpc.
 	Method     string
 	Path       string
 	Endpoint   string
@@ -342,32 +344,38 @@ type OutboundRPCLogFn func(ColabOneOutboundRPCEvent)
 
 // ColabOneSessionState stores local ownership and proxy credentials for a managed Colab runtime.
 type ColabOneSessionState struct {
-	Name           string     `json:"name"`
-	Token          string     `json:"token"`
-	URL            string     `json:"url"`
-	Endpoint       string     `json:"endpoint"`
-	TokenExpiresAt *time.Time `json:"token_expires_at,omitempty"`
-	Variant        string     `json:"variant"`
-	Accelerator    string     `json:"accelerator"`
-	MachineShape   string     `json:"machine_shape"`
-	KernelID       string     `json:"kernel_id,omitempty"`
-	SessionID      string     `json:"session_id,omitempty"`
+	Name               string     `json:"name"`
+	Token              string     `json:"token"`
+	URL                string     `json:"url"`
+	Endpoint           string     `json:"endpoint"`
+	TokenExpiresAt     *time.Time `json:"token_expires_at,omitempty"`
+	Variant            string     `json:"variant"`
+	Accelerator        string     `json:"accelerator"`
+	MachineShape       string     `json:"machine_shape"`
+	KernelID           string     `json:"kernel_id,omitempty"`
+	SessionID          string     `json:"session_id,omitempty"`
+	ServiceKernelID    string     `json:"service_kernel_id,omitempty"`
+	ServiceSessionID   string     `json:"service_session_id,omitempty"`
+	ServiceSupervision bool       `json:"service_supervision,omitempty"`
 }
 
 // UnmarshalJSON decodes ColabOneSessionState while accepting legacy Python/Pydantic ISO timestamps
 // and filling default Variant/Accelerator/MachineShape fields.
 func (s *ColabOneSessionState) UnmarshalJSON(data []byte) error {
 	type rawSession struct {
-		Name           string          `json:"name"`
-		Token          string          `json:"token"`
-		URL            string          `json:"url"`
-		Endpoint       string          `json:"endpoint"`
-		TokenExpiresAt json.RawMessage `json:"token_expires_at,omitempty"`
-		Variant        string          `json:"variant"`
-		Accelerator    string          `json:"accelerator"`
-		MachineShape   string          `json:"machine_shape"`
-		KernelID       string          `json:"kernel_id,omitempty"`
-		SessionID      string          `json:"session_id,omitempty"`
+		Name               string          `json:"name"`
+		Token              string          `json:"token"`
+		URL                string          `json:"url"`
+		Endpoint           string          `json:"endpoint"`
+		TokenExpiresAt     json.RawMessage `json:"token_expires_at,omitempty"`
+		Variant            string          `json:"variant"`
+		Accelerator        string          `json:"accelerator"`
+		MachineShape       string          `json:"machine_shape"`
+		KernelID           string          `json:"kernel_id,omitempty"`
+		SessionID          string          `json:"session_id,omitempty"`
+		ServiceKernelID    string          `json:"service_kernel_id,omitempty"`
+		ServiceSessionID   string          `json:"service_session_id,omitempty"`
+		ServiceSupervision bool            `json:"service_supervision,omitempty"`
 	}
 	var raw rawSession
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -382,6 +390,9 @@ func (s *ColabOneSessionState) UnmarshalJSON(data []byte) error {
 	s.MachineShape = raw.MachineShape
 	s.KernelID = raw.KernelID
 	s.SessionID = raw.SessionID
+	s.ServiceKernelID = raw.ServiceKernelID
+	s.ServiceSessionID = raw.ServiceSessionID
+	s.ServiceSupervision = raw.ServiceSupervision
 	s.TokenExpiresAt = parseFlexibleTime(raw.TokenExpiresAt)
 	s.applyDefaults()
 	return nil

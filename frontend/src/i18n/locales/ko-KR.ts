@@ -1,6 +1,13 @@
 import type { ColabOneMessages } from "./zh-CN";
 
 export const koKRMessages: ColabOneMessages = {
+  "accountType.label": "Google 계정 유형",
+  "accountType.placeholder": "계정 유형 선택",
+  "accountType.free": "무료",
+  "accountType.pro": "Pro",
+  "accountType.ultra": "Ultra",
+  "accountType.manualHint": "직접 선택하며 계정별로 저장됩니다. Google 멤버십 등급이나 백그라운드 실행 권한을 확인한 정보는 아닙니다.",
+  "accountType.saved": "계정 유형을 저장했습니다",
   // Common actions & units
   "common.copy": "복사",
   "common.copied": "복사됨",
@@ -404,6 +411,7 @@ export const koKRMessages: ColabOneMessages = {
   "cuExpiry.clearPlanBtn": "요금제 초기화",
   "cuExpiry.clearPlanConfirm": "현재 계정의 월간 요금제 설정을 초기화할까요? (수동 추가 및 자동 감지 충전 배치는 유지됩니다)",
   "cuExpiry.planPresetLabel": "구독 요금제",
+  "cuExpiry.planMembershipNote": "아래 수동 설정은 CU 지급과 만료 추정에만 사용됩니다. 회원 상태, 등급, 백그라운드 실행 혜택은 확인되지 않았습니다. CU 잔액이 있어도 유효한 회원 자격을 의미하지 않습니다.",
   "cuExpiry.planMonthlyCuLabel": "월간 지급량",
   "cuExpiry.planStartDateLabel": "최초 구독 / 지급일",
   "cuExpiry.planAutoRenewLabel": "매월 자동 반영",
@@ -661,6 +669,7 @@ export const koKRMessages: ColabOneMessages = {
   "device.releaseNeverLive": "자동 해제 안 함 · 수동 중지 또는 CU 소진 시까지 계속 실행",
   "device.releaseNeverSummary": "자동 해제 안 함 (수동 중지 또는 CU 소진 시까지 유지)",
   "device.releaseNeverHint": "자동 해제가 꺼져 있습니다. 계정 CU 잔액 소비에 유의하세요",
+  "device.freeRuntimeLimitHint": "활성 구독이 없는 무료 계정은 현재 계정의 실측 결과에 따라 세션당 최대 4시간으로 계획하세요. CU 해제 한도에 도달하기 전에도 Google이 세션을 조기에 종료할 수 있습니다.",
   "device.releaseCuLimitLive": "CU 상한 해제 · 이번 실행 {consumed} / {limit} CU 소비 (남은 한도 {remaining} CU)",
   "device.releaseCuLimitSummary": "이번 실행에서 {limit} CU 소비 시 자동 해제",
   "device.releaseCuLimitHint": "설정한 CU 상한에 도달하면 드라이브를 자동 저장하고 인스턴스를 해제합니다",

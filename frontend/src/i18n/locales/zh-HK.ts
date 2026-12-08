@@ -1,6 +1,13 @@
 import type { ColabOneMessages } from "./zh-CN";
 
 export const zhHKMessages: ColabOneMessages = {
+  "accountType.label": "Google 帳戶類型",
+  "accountType.placeholder": "請選擇帳戶類型",
+  "accountType.free": "免費帳戶",
+  "accountType.pro": "Pro",
+  "accountType.ultra": "Ultra",
+  "accountType.manualHint": "手動選擇並按帳戶儲存；不代表 Google 已驗證的會員級別或背景執行權益。",
+  "accountType.saved": "帳戶類型已儲存",
   // Common actions & units
   "common.copy": "複製",
   "common.copied": "已複製",
@@ -399,6 +406,7 @@ export const zhHKMessages: ColabOneMessages = {
   "cuExpiry.clearPlanBtn": "清除計劃",
   "cuExpiry.clearPlanConfirm": "確定要清除目前帳戶的週期訂閱設定嗎？（手動補錄與自動偵測的加購包會保留）",
   "cuExpiry.planPresetLabel": "訂閱計劃級別",
+  "cuExpiry.planMembershipNote": "以下為手動設定，僅用於 CU 發放與到期估算；會員狀態、級別及背景執行權益尚未驗證。CU 餘額不代表會員有效。",
   "cuExpiry.planMonthlyCuLabel": "每月發放額度",
   "cuExpiry.planStartDateLabel": "首次開通 / 發放日期",
   "cuExpiry.planAutoRenewLabel": "每月自動計入",
@@ -650,6 +658,7 @@ export const zhHKMessages: ColabOneMessages = {
   "device.releaseNeverLive": "長期不釋放 · 將持續運行直至手動停止或 CU 耗盡",
   "device.releaseNeverSummary": "長期不釋放（直至手動停止或 CU 耗盡）",
   "device.releaseNeverHint": "已關閉自動釋放，請留意帳戶計算單元餘額消耗",
+  "device.freeRuntimeLimitHint": "免費帳戶（無有效訂閱）請按單次最多 4 小時安排（根據目前帳戶實測）；即使未達 CU 釋放門檻，Google 亦可能提前中斷。",
   "device.releaseCuLimitLive": "CU 上限釋放 · 本次已消耗 {consumed} / {limit} CU（剩餘 {remaining} CU）",
   "device.releaseCuLimitSummary": "本次消耗達 {limit} CU 後自動釋放",
   "device.releaseCuLimitHint": "達到設定 CU 上限時自動保存雲端硬碟並釋放實例",

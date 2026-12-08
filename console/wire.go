@@ -480,9 +480,16 @@ func newColabOneWiredControllerWithOutboundLog(
 		Location:    wireLocationAdapter{},
 		SafeMessage: activity.SafeMessage,
 		OutboundRPCLog: func(ev provider.ColabOneOutboundRPCEvent) {
+			component, protocol := ev.Component, ev.Protocol
+			if component == "" {
+				component = "remote_rpc"
+			}
+			if protocol == "" {
+				protocol = "rpc"
+			}
 			outboundLog.Record(outboundlog.ColabOneOutboundRecord{
-				Component:  "remote_rpc",
-				Protocol:   "rpc",
+				Component:  component,
+				Protocol:   protocol,
 				Method:     ev.Method,
 				Scheme:     "remote",
 				Host:       ev.Endpoint,
@@ -652,10 +659,10 @@ type wireControllerAuthAdapter struct {
 	a *auth.ColabOneAuth
 }
 
-func (c *wireControllerAuthAdapter) Locale() string        { return c.a.Locale() }
-func (c *wireControllerAuthAdapter) SetLocale(loc string)  { c.a.SetLocale(loc) }
-func (c *wireControllerAuthAdapter) LoopbackActive() bool  { return c.a.LoopbackActive() }
-func (c *wireControllerAuthAdapter) HasDriveScope() bool   { return c.a.HasDriveScope() }
+func (c *wireControllerAuthAdapter) Locale() string       { return c.a.Locale() }
+func (c *wireControllerAuthAdapter) SetLocale(loc string) { c.a.SetLocale(loc) }
+func (c *wireControllerAuthAdapter) LoopbackActive() bool { return c.a.LoopbackActive() }
+func (c *wireControllerAuthAdapter) HasDriveScope() bool  { return c.a.HasDriveScope() }
 func (c *wireControllerAuthAdapter) InvalidateDriveQuotaProject() {
 	c.a.InvalidateDriveQuotaProject()
 }
@@ -1006,10 +1013,13 @@ func (w *wireKernelAdapter) ExecuteCode(ctx context.Context, code string, opts p
 	return out, nil
 }
 
-func (w *wireKernelAdapter) Abort()                                          { w.kc.Abort() }
-func (w *wireKernelAdapter) Stop(ctx context.Context, shutdown bool) error   { return w.kc.Stop(ctx, shutdown) }
-func (w *wireKernelAdapter) KernelID() string                                { return w.kc.KernelID() }
-func (w *wireKernelAdapter) SessionID() string                               { return w.kc.SessionID() }
+func (w *wireKernelAdapter) Abort()            { w.kc.Abort() }
+func (w *wireKernelAdapter) IsConnected() bool { return w.kc.IsConnected() }
+func (w *wireKernelAdapter) Stop(ctx context.Context, shutdown bool) error {
+	return w.kc.Stop(ctx, shutdown)
+}
+func (w *wireKernelAdapter) KernelID() string  { return w.kc.KernelID() }
+func (w *wireKernelAdapter) SessionID() string { return w.kc.SessionID() }
 
 // ---------------------------------------------------------------------------
 // DriveFS Mounter Adapter

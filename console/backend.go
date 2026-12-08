@@ -76,7 +76,7 @@ type colabOneBridge struct {
 
 func colabOneMethodTimeout(method string) time.Duration {
 	switch method {
-	case "snapshot", "share.runtime.snapshot", "billing.usage",
+	case "snapshot", "share.runtime.snapshot", "billing.usage", "account.type.save",
 		"billing.expiry.plan.save", "billing.expiry.plan.clear",
 		"billing.expiry.lot.add", "billing.expiry.lot.confirm", "billing.expiry.lot.delete",
 		"logs.clear", "error.clear", "drive.cancel", "drive.confirm", "drive.probe",

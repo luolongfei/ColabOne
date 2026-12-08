@@ -198,8 +198,10 @@ type ColabOneProvider struct {
 	closedOnce sync.Once
 	closedCh   chan struct{}
 
-	kernelMu sync.Mutex
-	kernels  map[string]*kernelSlot
+	kernelMu       sync.Mutex
+	kernels        map[string]*kernelSlot
+	serviceMu      sync.Mutex
+	serviceKernels map[string]*ColabOneServiceKernel
 
 	observerExecMu          sync.Mutex
 	observerMu              sync.Mutex
@@ -1116,6 +1118,20 @@ func (p *ColabOneProvider) session(ctx context.Context, refresh bool, endpoint s
 			if assignments[i].Endpoint == session.Endpoint {
 				matched = &assignments[i]
 				break
+			}
+		}
+		if session.ServiceSupervision {
+			p.logColabOneAssignmentObservation(session.Endpoint, "list_observed", len(assignments), matched != nil)
+			if matched == nil {
+				var missing bool
+				matched, missing, err = p.confirmColabOneMissingAssignment(ctx, client, &session, heldSlot)
+				if err != nil {
+					return nil, err
+				}
+				if !missing && matched == nil {
+					// Re-read ownership rather than returning a pre-release snapshot.
+					return p.session(ctx, false, session.Endpoint, false, heldSlot)
+				}
 			}
 		}
 		if matched == nil {
@@ -2063,6 +2079,7 @@ func (p *ColabOneProvider) closeKernelChannelWithHeldSlot(endpoint string, evict
 }
 
 func (p *ColabOneProvider) clearKernelChannels(endpoint string, heldSlot *kernelSlot) {
+	p.closeColabOneServiceKernels(endpoint)
 	if heldSlot != nil {
 		heldSlot.clearing.Store(true)
 		p.closeKernelChannelWithHeldSlot(endpoint, true, heldSlot)
@@ -2131,6 +2148,7 @@ func (p *ColabOneProvider) Close() {
 	// slot.mu so an active 300s ExecuteCode/Start unwinds immediately rather than
 	// stalling Close() and starving CloseObserver().
 	p.abortKernelExecution("")
+	p.closeColabOneServiceKernels("")
 
 	// Abort any live external observer runtime upfront as well so in-flight
 	// observer sampling unwinds immediately.
@@ -2972,6 +2990,9 @@ func (p *ColabOneProvider) Start(
 		if session != nil {
 			remote := p.RemoteInfo(session.Endpoint)
 			if remote != nil && strVal(remote["endpoint"]) == session.Endpoint {
+				if err := p.ensureColabOneServiceKernel(ctx, session.Endpoint); err != nil {
+					return nil, err
+				}
 				emitLog(opts.OnLog, fmt.Sprintf("检测到已连接实例，直接复用：%s", session.Endpoint), "GPU", "info")
 				reused := cloneMap(remote)
 				reused["reused"] = true
@@ -3360,6 +3381,30 @@ func (p *ColabOneProvider) Start(
 		return rollback(err)
 	}
 	emitLog(opts.OnLog, "远端管理服务引导完成", "远端", "info")
+	if strings.Contains(stdoutCombined, "COLABONE_SERVICE_SUPERVISION=1") {
+		if err := p.enableColabOneServiceSupervision(session.Endpoint); err != nil {
+			return rollback(err)
+		}
+		superviseCtx, cancelSupervision := context.WithCancel(ctx)
+		finishedSupervision := make(chan struct{})
+		go func() {
+			select {
+			case <-opts.CancelCh:
+				cancelSupervision()
+			case <-finishedSupervision:
+			case <-superviseCtx.Done():
+			}
+		}()
+		superviseErr := p.ensureColabOneServiceKernel(superviseCtx, session.Endpoint)
+		close(finishedSupervision)
+		cancelSupervision()
+		if superviseErr != nil {
+			return rollback(superviseErr)
+		}
+		if isCancelled(ctx, opts.CancelCh) {
+			return rollback(ErrStartCancelled)
+		}
+	}
 	return cloneMap(remote), nil
 }
 
@@ -3930,6 +3975,7 @@ func (p *ColabOneProvider) RPC(
 					}
 					return nil, errors.New(truncateRunes(p.safeMessage(errText), 500))
 				}
+				p.observeColabOneServiceSupport(session.Endpoint, path, res.Value)
 				return res.Value, nil
 			}
 		}
@@ -4030,8 +4076,8 @@ def _co_loc():
 print('COLABONE_LOC=' + _co_j.dumps(_co_loc()))
 `
 
-// Heartbeat sends the TFE keep-alive ping, performs a one-time VM geographic location probe
-// when location is still unknown, and executes a lightweight kernel heartbeat.
+// Heartbeat checks kernel connectivity and probes VM location once. These checks
+// do not extend the backend's runtime lifetime or guarantee background execution.
 func (p *ColabOneProvider) Heartbeat(ctx context.Context, endpoint string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -4053,27 +4099,10 @@ func (p *ColabOneProvider) Heartbeat(ctx context.Context, endpoint string) error
 		return err
 	}
 
-	// Run the external HTTP TFE KeepAlive BEFORE acquiring slot.mu so concurrent
-	// RPCs on this endpoint are never stalled behind 10s TFE network latency.
-	client, err := p.regularClient()
-	if err != nil {
-		return err
-	}
-	kaCtx, kaCancel := context.WithTimeout(ctx, 10*time.Second)
-	stopKAWatch := p.cancelOnClose(kaCancel)
-	kaErr := client.KeepAlive(kaCtx, targetEP)
-	stopKAWatch()
-	kaCancel()
-	if kaErr != nil {
-		if p.closed.Load() {
-			return ErrProviderClosed
-		}
-		// Mirror Python keep-alive semantics: non-2xx HTTP responses on /keep-alive/
-		// are non-fatal; the kernel execution below is the authoritative liveness check.
-		if !isColabRequestError(kaErr) {
-			return kaErr
-		}
-	}
+	// Colab retired /keep-alive/ in September 2026. Sample the server's kernel
+	// state before our probe changes it, without holding the execution lock.
+	// A failed diagnostic must never release a runtime or prevent its health check.
+	p.logColabOneKernelActivity(ctx, session)
 
 	if p.closed.Load() {
 		return ErrProviderClosed
@@ -4175,7 +4204,7 @@ func (p *ColabOneProvider) Heartbeat(ctx context.Context, endpoint string) error
 		}
 		p.stateMu.Unlock()
 	}
-	return nil
+	return p.maintainColabOneServiceKernel(ctx, session.Endpoint)
 }
 
 // ---------------------------------------------------------------------------

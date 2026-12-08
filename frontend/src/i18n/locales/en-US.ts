@@ -1,6 +1,13 @@
 import type { ColabOneMessages } from "./zh-CN";
 
 export const enUSMessages: ColabOneMessages = {
+  "accountType.label": "Google account type",
+  "accountType.placeholder": "Select account type",
+  "accountType.free": "Free",
+  "accountType.pro": "Pro",
+  "accountType.ultra": "Ultra",
+  "accountType.manualHint": "Selected manually and saved per account; this does not verify Google membership or background execution access.",
+  "accountType.saved": "Account type saved",
   // Common actions & units
   "common.copy": "Copy",
   "common.copied": "Copied",
@@ -405,6 +412,7 @@ export const enUSMessages: ColabOneMessages = {
   "cuExpiry.clearPlanBtn": "Clear Plan",
   "cuExpiry.clearPlanConfirm": "Clear the recurring subscription plan for this account? Manual and detected top-up batches will be kept.",
   "cuExpiry.planPresetLabel": "Subscription Tier",
+  "cuExpiry.planMembershipNote": "These manual settings only estimate CU grants and expiry. Membership status, tier, and background execution benefits have not been verified. A CU balance does not confirm an active membership.",
   "cuExpiry.planMonthlyCuLabel": "Monthly Allotment",
   "cuExpiry.planStartDateLabel": "Initial Start / Grant Date",
   "cuExpiry.planAutoRenewLabel": "Auto-Add Monthly",
@@ -665,6 +673,7 @@ export const enUSMessages: ColabOneMessages = {
   "device.releaseNeverLive": "Never Auto-Release · Runs until stopped manually or CU runs out",
   "device.releaseNeverSummary": "Never auto-release (until stopped manually or CU runs out)",
   "device.releaseNeverHint": "Auto-release is off; monitor your compute unit balance carefully",
+  "device.freeRuntimeLimitHint": "For free accounts without an active subscription, plan for at most 4 hours per session, based on observations of the current account. Google may end the session earlier, even before the CU release limit is reached.",
   "device.releaseCuLimitLive": "CU Limit · Used {consumed} / {limit} CU ({remaining} CU left)",
   "device.releaseCuLimitSummary": "Auto-release after using {limit} CU in this run",
   "device.releaseCuLimitHint": "Auto-saves Drive and releases the instance once the CU limit is reached",

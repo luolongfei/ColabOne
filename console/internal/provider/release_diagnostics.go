@@ -63,6 +63,19 @@ func colabOneReleaseRPCDetail(path string, body, result any) string {
 			}
 		}
 	}
+	if path == "snapshot" || path == "status" {
+		// ready describes the service, not Jupyter's execution_state. Retain
+		// counts to correlate real background work with jupyter_activity samples.
+		if tasks, ok := values["tasks"].([]any); ok {
+			detail["tasks_running"] = colabOneRunningCount(tasks)
+		}
+		if api, ok := values["public_api"].(map[string]any); ok {
+			if recent, ok := api["recent_requests"].([]any); ok {
+				// This is a bounded recent history, not an authoritative total.
+				detail["api_recent_running"] = colabOneRunningCount(recent)
+			}
+		}
+	}
 	if len(detail) == 0 {
 		return ""
 	}
@@ -71,4 +84,14 @@ func colabOneReleaseRPCDetail(path string, body, result any) string {
 		return ""
 	}
 	return string(raw)
+}
+
+func colabOneRunningCount(items []any) int {
+	count := 0
+	for _, item := range items {
+		if entry, ok := item.(map[string]any); ok && entry["state"] == "running" {
+			count++
+		}
+	}
+	return count
 }

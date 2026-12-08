@@ -1287,6 +1287,7 @@ func (c *ColabOneController) Snapshot() map[string]any {
 		value["account"] = account
 	}
 	acctCopy := deepCopyMap(account)
+	acctCopy["account_type"] = c.declaredAccountType(acctCopy)
 	enriched := make([]map[string]any, 0)
 	if instVal, exists := account["instances"]; (exists && instVal != nil) || len(sessions) > 0 {
 		enriched = c.enrichInstancesWith(account, sessions, remotes, activeEP)

@@ -25,6 +25,7 @@ import {
   PhWarningCircle,
 } from "@phosphor-icons/vue";
 import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
+import ColabOneAccountTypeBadge from "./ColabOneAccountTypeBadge.vue";
 import ColabOneDatePicker from "./ColabOneDatePicker.vue";
 import { resolveColabOneCuPlanBrand } from "./colabOneBrandIcons";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
@@ -380,6 +381,7 @@ function closeModal() {
           <span class="co-ce-modal-heading">{{ t("cuExpiry.modalTitle") }}</span>
           <small v-if="account.email" class="co-ce-modal-email">
             <ColabOnePrivacyText :text="account.email" kind="email" />
+            <ColabOneAccountTypeBadge v-if="setupColab" :account-type="account.account_type" />
           </small>
         </div>
       </div>
@@ -522,6 +524,8 @@ function closeModal() {
             </AButton>
           </APopconfirm>
         </div>
+
+        <p class="co-ce-membership-note">{{ t("cuExpiry.planMembershipNote") }}</p>
 
         <div class="co-ce-form-grid">
           <div class="co-ce-field">
@@ -1123,6 +1127,13 @@ function closeModal() {
 .co-ce-rule-note {
   font-size: 11.5px;
   color: var(--co-muted);
+}
+
+.co-ce-membership-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--co-secondary-text);
 }
 
 .co-ce-add-lot-card {

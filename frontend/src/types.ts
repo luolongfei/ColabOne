@@ -1293,6 +1293,8 @@ export interface ColabOneSnapshot {
   ai_providers?: ColabOneAIProvidersState;
   account: {
     logged_in: boolean;
+    /** User-selected label, not verified Google subscription or execution rights. */
+    account_type?: "free" | "pro" | "ultra" | "";
     balance?: number;
     rate?: number;
     email?: string;

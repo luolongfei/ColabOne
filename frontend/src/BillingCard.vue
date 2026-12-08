@@ -12,6 +12,7 @@ import {
   Tag as ATag,
 } from "ant-design-vue";
 import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
+import ColabOneAccountTypeBadge from "./ColabOneAccountTypeBadge.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
 import ColabOnePrivacyText from "./ColabOnePrivacyText.vue";
 import {
@@ -569,6 +570,7 @@ function onIdleMinutesChange(value: unknown) {
               />
             </template>
             <template v-else>{{ balanceSubtitle }}</template>
+            <ColabOneAccountTypeBadge :account-type="account.account_type" />
           </small>
           <ColabOneTooltip
             v-if="hasFiniteBalance || Boolean(props.account.cu_expiry?.configured)"

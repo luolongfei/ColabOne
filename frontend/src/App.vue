@@ -144,6 +144,7 @@ import {
 } from "./i18n";
 import BillingBar from "./BillingBar.vue";
 import BillingCard from "./BillingCard.vue";
+import ColabOneAccountTypeBadge from "./ColabOneAccountTypeBadge.vue";
 import CuUsageChart from "./CuUsageChart.vue";
 import LanguageSwitcher from "./LanguageSwitcher.vue";
 import LogDrawer from "./LogDrawer.vue";
@@ -3081,6 +3082,15 @@ async function refreshAccount() {
     }
   } finally {
     refreshingAccount.value = false;
+  }
+}
+
+async function colabOneSaveAccountType(accountType: unknown) {
+  if (await act("account.type.save", {
+    email: state.value.account.email,
+    account_type: accountType,
+  })) {
+    notify(t("accountType.saved"));
   }
 }
 
@@ -7725,6 +7735,13 @@ onUnmounted(() => {
                         {{ t("device.idlePolicyHint") }}
                       </span>
                     </template>
+                    <p
+                      v-if="state.setup.colab && state.account.account_type === 'free'"
+                      class="co-policy-hint co-runtime-limit-note"
+                      data-testid="free-runtime-limit-hint"
+                    >
+                      {{ t("device.freeRuntimeLimitHint") }}
+                    </p>
                   </div>
 
                   <!-- Drive Sync Bar inside Device Card when Ready -->
@@ -8415,6 +8432,10 @@ onUnmounted(() => {
                               {{ t("settings.connected") }}
                             </ATag>
                             <ATag v-else>{{ t("settings.disconnected") }}</ATag>
+                            <ColabOneAccountTypeBadge
+                              v-if="snapshotLoaded && state.setup.colab"
+                              :account-type="state.account.account_type"
+                            />
                           </div>
 
                           <p class="co-sr-desc">
@@ -8561,6 +8582,30 @@ onUnmounted(() => {
                           </div>
                         </ACollapsePanel>
                       </ACollapse>
+                    </div>
+
+                    <div v-if="snapshotLoaded && state.setup.colab" class="co-settings-row">
+                      <div class="co-sr-main">
+                        <div class="co-sr-info">
+                          <h3 class="co-sr-title">{{ t("accountType.label") }}</h3>
+                          <p class="co-sr-desc">{{ t("accountType.manualHint") }}</p>
+                        </div>
+                        <div class="co-sr-control">
+                          <ASelect
+                            :value="state.account.account_type || undefined"
+                            :placeholder="t('accountType.placeholder')"
+                            :aria-label="t('accountType.label')"
+                            :disabled="busy || !state.account.email"
+                            class="co-account-type-select"
+                            data-testid="account-type-select"
+                            @change="colabOneSaveAccountType"
+                          >
+                            <ASelectOption value="free">{{ t("accountType.free") }}</ASelectOption>
+                            <ASelectOption value="pro">{{ t("accountType.pro") }}</ASelectOption>
+                            <ASelectOption value="ultra">{{ t("accountType.ultra") }}</ASelectOption>
+                          </ASelect>
+                        </div>
+                      </div>
                     </div>
 
                     <!-- Row 1.2: Google Drive -->
@@ -8896,6 +8941,13 @@ onUnmounted(() => {
                                 })
                               }}
                             </template>
+                          </p>
+                          <p
+                            v-if="snapshotLoaded && state.setup.colab && state.account.account_type === 'free'"
+                            class="co-sr-desc"
+                            data-testid="free-runtime-limit-hint"
+                          >
+                            {{ t("device.freeRuntimeLimitHint") }}
                           </p>
                           <p
                             v-if="
@@ -12372,6 +12424,16 @@ onUnmounted(() => {
 .co-policy-hint {
   font-size: 12px;
   color: var(--co-muted);
+}
+
+.co-runtime-limit-note {
+  width: 100%;
+  margin: 0;
+  line-height: 1.6;
+}
+
+.co-account-type-select {
+  min-width: 180px;
 }
 
 .co-drive-strip {

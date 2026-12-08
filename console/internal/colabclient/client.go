@@ -371,6 +371,8 @@ func (c *ColabOneColabClient) Unassign(ctx context.Context, endpoint string) err
 
 // KeepAlive sends a Colab tunnel keep-alive ping to GET /tun/m/{endpoint}/keep-alive/
 // with header X-Colab-Tunnel: Google and a bounded 10-second timeout.
+// Deprecated: Colab retired this endpoint's liveness effect in September 2026.
+// The provider no longer calls it; a successful response does not renew a runtime.
 func (c *ColabOneColabClient) KeepAlive(ctx context.Context, endpoint string) error {
 	ep := strings.TrimSpace(endpoint)
 	if ep == "" {

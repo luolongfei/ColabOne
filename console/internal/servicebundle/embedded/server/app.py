@@ -255,7 +255,7 @@ def create_colabone_app(runtime, token, background=False):
     config_file_lock = threading.Lock()
     expected_auth = ("Bearer " + token).encode("utf-8")
 
-    def authorize(authorization: str = Header(default="")):
+    async def authorize(authorization: str = Header(default="")):
         if not hmac.compare_digest(authorization.encode("utf-8"), expected_auth):
             raise HTTPException(401, "Unauthorized")
 
@@ -286,6 +286,17 @@ def create_colabone_app(runtime, token, background=False):
         return {"ok": True, "version": "0.1.0"}
 
     auth = [Depends(authorize)]
+
+    @app.get("/api/v1/service-health", dependencies=auth)
+    async def service_health():
+        # Keep this independent of model locks, telemetry and the sync worker
+        # pool so long inference/control requests do not starve supervision.
+        return {
+            "runtime_id": runtime.runtime_id,
+            "pid": os.getpid(),
+            "stopping": runtime.stopping.is_set(),
+            "releasing": runtime.quiescing,
+        }
 
     @app.get("/api/v1/status", dependencies=auth)
     def status():

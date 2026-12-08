@@ -381,6 +381,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		}
 		return map[string]any{"ok": true, "cu_expiry": summary.ToMap()}, nil
 
+	case "account.type.save":
+		return c.saveAccountType(payload)
+
 	case "account.refresh":
 		if c.provider == nil {
 			return nil, errors.New("Provider 未配置")

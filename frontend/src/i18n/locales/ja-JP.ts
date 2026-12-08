@@ -1,6 +1,13 @@
 import type { ColabOneMessages } from "./zh-CN";
 
 export const jaJPMessages: ColabOneMessages = {
+  "accountType.label": "Google アカウントの種類",
+  "accountType.placeholder": "アカウントの種類を選択",
+  "accountType.free": "無料",
+  "accountType.pro": "Pro",
+  "accountType.ultra": "Ultra",
+  "accountType.manualHint": "手動で選択し、アカウントごとに保存します。Google の会員ランクやバックグラウンド実行権限を確認するものではありません。",
+  "accountType.saved": "アカウントの種類を保存しました",
   // Common actions & units
   "common.copy": "コピー",
   "common.copied": "コピーしました",
@@ -404,6 +411,7 @@ export const jaJPMessages: ColabOneMessages = {
   "cuExpiry.clearPlanBtn": "プランをクリア",
   "cuExpiry.clearPlanConfirm": "このアカウントの月次プラン設定をクリアしますか？（手動追加や検出済みの追加購入バッチは保持されます）",
   "cuExpiry.planPresetLabel": "プラン種別",
+  "cuExpiry.planMembershipNote": "以下は CU の付与と有効期限を推定するための手動設定です。会員状態、プラン、バックグラウンド実行の特典は未確認です。CU 残高があっても、有効な会員資格を示すものではありません。",
   "cuExpiry.planMonthlyCuLabel": "毎月の付与 CU",
   "cuExpiry.planStartDateLabel": "初回開始 / 付与日",
   "cuExpiry.planAutoRenewLabel": "毎月自動計上",
@@ -661,6 +669,7 @@ export const jaJPMessages: ColabOneMessages = {
   "device.releaseNeverLive": "自動解放なし · 手動停止または CU が尽きるまで稼働",
   "device.releaseNeverSummary": "自動解放なし（手動停止または CU が尽きるまで継続）",
   "device.releaseNeverHint": "自動解放はオフです。アカウントの CU 残高消費にご注意ください",
+  "device.freeRuntimeLimitHint": "有効なサブスクリプションのない無料アカウントは、現在のアカウントの実測に基づき、1 回の実行を最大 4 時間として計画してください。CU 解放上限に達する前でも、Google が早期に終了する場合があります。",
   "device.releaseCuLimitLive": "CU 上限解放 · 今回 {consumed} / {limit} CU 消費（残り {remaining} CU）",
   "device.releaseCuLimitSummary": "今回の消費が {limit} CU に達すると自動解放",
   "device.releaseCuLimitHint": "設定した CU 上限に達するとドライブを自動保存しインスタンスを解放します",

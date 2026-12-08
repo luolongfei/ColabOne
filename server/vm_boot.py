@@ -300,6 +300,7 @@ def colabone_boot():
         if telemetry_thread is not None:
             telemetry_thread.join(timeout=4)
     with print_lock:
+        print("\nCOLABONE_SERVICE_SUPERVISION=1", flush=True)
         print("\nCOLABONE_READY=1", flush=True)
 
 

@@ -81,6 +81,21 @@ export const REDACTION_TOKENS: Record<string, ColabOneLocaleTable> = {
 };
 
 export const EXACT_MESSAGES: Record<string, ColabOneLocaleTable> = {
+  "请选择免费、Pro 或 Ultra 账号类型": row(
+    "请选择免费、Pro 或 Ultra 账号类型", "Select Free, Pro, or Ultra as the account type",
+    "請選擇免費、Pro 或 Ultra 帳號類型", "請選擇免費、Pro 或 Ultra 帳戶類型",
+    "無料、Pro、Ultra のいずれかを選択してください", "무료, Pro 또는 Ultra 계정 유형을 선택하세요",
+  ),
+  "请先登录 Google 账号并等待账号信息加载": row(
+    "请先登录 Google 账号并等待账号信息加载", "Sign in to Google and wait for your account information to load",
+    "請先登入 Google 帳號並等待帳號資訊載入", "請先登入 Google 帳戶並等待帳戶資料載入",
+    "Google にログインし、アカウント情報が読み込まれるまでお待ちください", "Google에 로그인한 후 계정 정보가 로드될 때까지 기다려 주세요",
+  ),
+  "Google 账号已切换，请刷新后重试": row(
+    "Google 账号已切换，请刷新后重试", "The Google account has changed. Refresh and try again",
+    "Google 帳號已切換，請重新整理後再試", "Google 帳戶已切換，請重新整理後再試",
+    "Google アカウントが切り替わりました。更新して再試行してください", "Google 계정이 변경되었습니다. 새로 고친 후 다시 시도하세요",
+  ),
   "正在等待当前 API 请求完成，随后应用所选模型配置": row(
     "正在等待当前 API 请求完成，随后应用所选模型配置",
     "Waiting for the current API request to finish before applying the selected model configuration",

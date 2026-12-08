@@ -792,6 +792,9 @@ async function mock(page: any, ready = false, path = "/") {
             }
             calls.push(request);
             const { action, payload } = request;
+            if (action === "account.type.save") {
+              state.account.account_type = payload.account_type;
+            }
             if (action === "settings.save") {
               for (const k of [
                 "gpu",
@@ -2328,6 +2331,73 @@ test("connected settings omits device jump buttons, keeps non-clickable billing 
     /半小时|30\s*分钟/,
   );
   await expect(page.locator(".co-settings-page")).not.toContainText("闲置 3 分钟");
+});
+
+test("manual account type updates badges and shows the runtime notice only for free accounts", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await mock(page, true);
+  await page.evaluate(() => {
+    (window as any).__state.account.email = "member@example.com";
+  });
+  await navItem(page, "设置").click();
+  const selector = page.getByTestId("account-type-select");
+  await expect(selector).not.toHaveClass(/ant-select-disabled/);
+  await expect(selector).toContainText("请选择账号类型");
+  await expect(page.getByTestId("account-type-badge")).toHaveCount(0);
+  await expect(page.getByTestId("free-runtime-limit-hint")).toHaveCount(0);
+
+  for (const [value, label] of [["free", "免费账号"], ["pro", "Pro"], ["ultra", "Ultra"]]) {
+    await selector.click();
+    await page.locator(".ant-select-dropdown:visible .ant-select-item-option").getByText(label, { exact: true }).click();
+    await expect(page.getByTestId("account-type-badge").first()).toHaveText(label);
+    await expect(page.getByTestId("free-runtime-limit-hint")).toHaveCount(value === "free" ? 1 : 0);
+    expect(await page.evaluate(() => (window as any).__calls.filter((c: any) => c.action === "account.type.save").at(-1))).toEqual({
+      action: "account.type.save", payload: { email: "member@example.com", account_type: value },
+    });
+  }
+  await page.screenshot({ path: fileURLToPath(new URL("../../work/account-type-settings.png", import.meta.url)), fullPage: true });
+  await navItem(page, "远端设备").click();
+  await expect(page.getByTestId("billing-account-subtitle").getByTestId("account-type-badge")).toHaveText("Ultra");
+  await expect(page.getByTestId("free-runtime-limit-hint")).toHaveCount(0);
+  await page.getByTestId("billing-cu-expiry-trigger").click();
+  await expect(page.getByRole("dialog").getByTestId("account-type-badge")).toHaveText("Ultra");
+  await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
+
+  // A refreshed account identity must replace the old badge immediately.
+  await page.evaluate(() => {
+    const state = (window as any).__state;
+    state.account.email = "another@example.com";
+    state.account.account_type = "";
+  });
+  await expect(page.getByTestId("account-type-badge")).toHaveCount(0);
+  await navItem(page, "设置").click();
+  await expect(selector).toContainText("请选择账号类型");
+  await expect(page.getByTestId("free-runtime-limit-hint")).toHaveCount(0);
+});
+
+test("free account notice follows the selected type on the device page and disappears after logout", async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 800 });
+  await mock(page, true);
+  await page.evaluate(() => {
+    const state = (window as any).__state;
+    state.account.email = "free@example.com";
+    state.account.account_type = "free";
+    state.runtime.state = "stopped";
+    state.account.assignments = 0;
+    state.account.rate = 0;
+  });
+  await expect(page.getByTestId("free-runtime-limit-hint")).toContainText("单次最多 4 小时");
+  await expect(page.getByTestId("billing-account-subtitle").getByTestId("account-type-badge")).toHaveText("免费账号");
+  await page.screenshot({ path: fileURLToPath(new URL("../../work/account-type-free-device.png", import.meta.url)), fullPage: true });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2)).toBe(false);
+  await page.evaluate(() => {
+    (window as any).__state.setup.colab = false;
+    (window as any).__state.account.logged_in = false;
+  });
+  await expect(page.getByTestId("free-runtime-limit-hint")).toHaveCount(0);
+  await expect(page.getByTestId("account-type-badge")).toHaveCount(0);
+  await navItem(page, "设置").click();
+  await expect(page.getByTestId("account-type-select")).toHaveCount(0);
 });
 
 test("community search selects all shards and submits remote install with fixed revision", async ({

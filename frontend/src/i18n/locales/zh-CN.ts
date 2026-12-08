@@ -1,4 +1,11 @@
 export const zhCNMessages = {
+  "accountType.label": "Google 账号类型",
+  "accountType.placeholder": "请选择账号类型",
+  "accountType.free": "免费账号",
+  "accountType.pro": "Pro",
+  "accountType.ultra": "Ultra",
+  "accountType.manualHint": "手动选择并按账号保存；不代表 Google 已验证的会员等级或后台执行权益。",
+  "accountType.saved": "账号类型已保存",
   // Common actions & units
   "common.copy": "复制",
   "common.copied": "已复制",
@@ -397,6 +404,7 @@ export const zhCNMessages = {
   "cuExpiry.clearPlanBtn": "清除套餐",
   "cuExpiry.clearPlanConfirm": "确定清除当前账号的周期订阅设置吗？（手动补录与已捕获的加购包会保留）",
   "cuExpiry.planPresetLabel": "订阅套餐档位",
+  "cuExpiry.planMembershipNote": "以下为手动设置，仅用于 CU 发放与到期估算；会员状态、等级及后台执行权益尚未验证。CU 余额不代表会员有效。",
   "cuExpiry.planMonthlyCuLabel": "每月发放额度",
   "cuExpiry.planStartDateLabel": "首次开通 / 发放日期",
   "cuExpiry.planAutoRenewLabel": "每月自动记入",
@@ -648,6 +656,7 @@ export const zhCNMessages = {
   "device.releaseNeverLive": "长期不释放 · 将持续运行直至手动停止或 CU 耗尽",
   "device.releaseNeverSummary": "长期不释放（直至手动停止或 CU 耗尽）",
   "device.releaseNeverHint": "已关闭自动释放，请注意账号计算单元余额消耗",
+  "device.freeRuntimeLimitHint": "免费账号（无有效订阅）请按单次最多 4 小时安排（基于当前账号实测）；即使未达到 CU 释放阈值，Google 也可能提前中断。",
   "device.releaseCuLimitLive": "CU 上限释放 · 本次已消耗 {consumed} / {limit} CU（剩余 {remaining} CU）",
   "device.releaseCuLimitSummary": "本次消耗达 {limit} CU 后自动释放",
   "device.releaseCuLimitHint": "达到设定 CU 上限时自动保存云盘并释放实例",

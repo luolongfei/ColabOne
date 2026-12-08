@@ -1126,6 +1126,7 @@ class ColabOneRuntime:
         return {
             "protocol": 7,
             "service_revision": self.service_revision,
+            "service_supervision": True,
             "api_model_aliases": True,
             "public_api": self.public_api.snapshot(),
             "capabilities": [
