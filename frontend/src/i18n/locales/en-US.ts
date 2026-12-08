@@ -645,6 +645,14 @@ export const enUSMessages: ColabOneMessages = {
     "Google allocation service is busy; retrying {gpu} in {seconds}s (attempt {next}/{total})",
   "device.waitingRetryServerBusySoon":
     "Google allocation service is busy; retrying {gpu} now (attempt {next}/{total})",
+  "device.waitingRetryTimeout":
+    "Google Colab allocation request timed out. Retrying {gpu} in {seconds}s (attempt {next}/{total})",
+  "device.waitingRetryTimeoutSoon":
+    "Google Colab allocation request timed out. Retrying {gpu} shortly (attempt {next}/{total})",
+  "device.waitingRetryTimeoutUnlimited":
+    "Google Colab allocation request timed out. Retrying {gpu} in {seconds}s (attempt {next})",
+  "device.waitingRetryTimeoutUnlimitedSoon":
+    "Google Colab allocation request timed out. Retrying {gpu} shortly (attempt {next})",
   "device.waitingRetryNetwork":
     "Allocation attempt did not succeed; retrying {gpu} in {seconds}s (attempt {next}/{total})",
   "device.waitingRetryNetworkSoon":

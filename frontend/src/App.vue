@@ -3186,6 +3186,17 @@ const operationBannerTitle = computed(() => {
         );
     const remaining = startRetryRemainingSeconds.value;
     const kind = op.retry_kind;
+    if (kind === "timeout") {
+      const countingDown = remaining !== null && remaining > 0;
+      const key = unlimited
+        ? countingDown
+          ? "device.waitingRetryTimeoutUnlimited"
+          : "device.waitingRetryTimeoutUnlimitedSoon"
+        : countingDown
+          ? "device.waitingRetryTimeout"
+          : "device.waitingRetryTimeoutSoon";
+      return t(key, { seconds: remaining ?? 0, gpu, next, total });
+    }
     if (unlimited) {
       if (remaining !== null && remaining > 0) {
         if (kind === "capacity") {

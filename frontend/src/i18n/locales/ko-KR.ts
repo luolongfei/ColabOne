@@ -641,6 +641,14 @@ export const koKRMessages: ColabOneMessages = {
     "Google 할당 서비스 혼잡 · {seconds}초 후 {gpu} 할당 자동 재시도 ({next}/{total}회 시도)",
   "device.waitingRetryServerBusySoon":
     "Google 할당 서비스 혼잡 · 곧 {gpu} 할당 재시도 ({next}/{total}회 시도)",
+  "device.waitingRetryTimeout":
+    "Google Colab 할당 요청 시간이 초과되었습니다. {seconds}초 후 {gpu} 할당을 재시도합니다 ({next}/{total}회)",
+  "device.waitingRetryTimeoutSoon":
+    "Google Colab 할당 요청 시간이 초과되었습니다. 곧 {gpu} 할당을 재시도합니다 ({next}/{total}회)",
+  "device.waitingRetryTimeoutUnlimited":
+    "Google Colab 할당 요청 시간이 초과되었습니다. {seconds}초 후 {gpu} 할당을 재시도합니다 ({next}회)",
+  "device.waitingRetryTimeoutUnlimitedSoon":
+    "Google Colab 할당 요청 시간이 초과되었습니다. 곧 {gpu} 할당을 재시도합니다 ({next}회)",
   "device.waitingRetryNetwork":
     "할당 요청 실패 · {seconds}초 후 {gpu} 자동 재시도 ({next}/{total}회 시도)",
   "device.waitingRetryNetworkSoon":

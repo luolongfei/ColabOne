@@ -1900,6 +1900,43 @@ test("stop modal removes manual force checkbox and auto-prompts on sync block or
   await expect(page.locator(".co-billing-pill")).toContainText(/未扣费/);
 });
 
+test("GPU allocation timeout banner distinguishes retry causes in both attempt modes", async ({ page }) => {
+  await mock(page);
+  const banner = page.locator(".co-op-banner");
+  for (const unlimited of [false, true]) {
+    for (const countingDown of [true, false]) {
+      await page.evaluate(({ unlimited, countingDown }) => {
+        (window as any).__state.operation = {
+          kind: "runtime_start",
+          running: true,
+          cancellable: true,
+          title: "正在分配 G4",
+          waiting_retry: true,
+          retry_kind: "timeout",
+          retry_at: Date.now() / 1000 + (countingDown ? 60 : -1),
+          gpu: "G4",
+          attempt: 1,
+          next_attempt: 2,
+          total_attempts: unlimited ? 0 : 10,
+          unlimited_attempts: unlimited,
+        };
+      }, { unlimited, countingDown });
+      await expect(banner).toContainText("Google Colab 分配请求超时");
+      await expect(banner).toContainText(unlimited ? "第 2 次" : "第 2/10 次");
+      await expect(banner).toContainText(countingDown ? /\d+ 秒后自动重试分配 G4/ : "即将重试分配 G4");
+      await expect(banner).not.toContainText("算力紧张");
+    }
+  }
+  await page.evaluate(() => {
+    (window as any).__state.operation.retry_kind = "capacity";
+  });
+  await expect(banner).toContainText("Google 算力紧张");
+  await page.evaluate(() => {
+    (window as any).__state.operation.retry_kind = "network";
+  });
+  await expect(banner).toContainText("分配请求未成功");
+});
+
 test("activity sidebar follows progress across pages and can filter clear and collapse", async ({
   page,
 }) => {

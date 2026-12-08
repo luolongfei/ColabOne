@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -97,24 +98,25 @@ var (
 
 // ColabOneOutboundRecord is a single structured, credential-redacted outbound request entry.
 type ColabOneOutboundRecord struct {
-	Timestamp  string `json:"ts"`
-	Seq        uint64 `json:"seq"`
-	Component  string `json:"component"`
-	Protocol   string `json:"protocol,omitempty"`
-	Method     string `json:"method"`
-	Scheme     string `json:"scheme,omitempty"`
-	Host       string `json:"host,omitempty"`
-	Path       string `json:"path,omitempty"`
-	Query      string `json:"query,omitempty"`
-	StatusCode int    `json:"status_code,omitempty"`
-	OK         bool   `json:"ok"`
-	DurationMs int64  `json:"duration_ms"`
-	ReqBytes   int64  `json:"req_bytes,omitempty"`
-	RespBytes  int64  `json:"resp_bytes,omitempty"`
-	Proxy      string `json:"proxy,omitempty"`
-	Endpoint   string `json:"endpoint,omitempty"`
-	Detail     string `json:"detail,omitempty"`
-	Error      string `json:"error,omitempty"`
+	Timestamp  string             `json:"ts"`
+	Seq        uint64             `json:"seq"`
+	Component  string             `json:"component"`
+	Protocol   string             `json:"protocol,omitempty"`
+	Method     string             `json:"method"`
+	Scheme     string             `json:"scheme,omitempty"`
+	Host       string             `json:"host,omitempty"`
+	Path       string             `json:"path,omitempty"`
+	Query      string             `json:"query,omitempty"`
+	StatusCode int                `json:"status_code,omitempty"`
+	OK         bool               `json:"ok"`
+	DurationMs int64              `json:"duration_ms"`
+	ReqBytes   int64              `json:"req_bytes,omitempty"`
+	RespBytes  int64              `json:"resp_bytes,omitempty"`
+	Proxy      string             `json:"proxy,omitempty"`
+	Endpoint   string             `json:"endpoint,omitempty"`
+	Detail     string             `json:"detail,omitempty"`
+	Error      string             `json:"error,omitempty"`
+	HTTPTrace  *ColabOneHTTPTrace `json:"http_trace,omitempty"`
 }
 
 // ColabOneOutboundLogger appends structured JSONL outbound request records to a
@@ -430,7 +432,10 @@ func (t *ColabOneOutboundTransport) RoundTrip(req *http.Request) (*http.Response
 	}
 
 	started := time.Now()
-	resp, err := base.RoundTrip(req)
+	trace := &colabOneRequestTrace{now: time.Now}
+	tracedReq := req.WithContext(httptrace.WithClientTrace(req.Context(), trace.hooks()))
+	resp, err := base.RoundTrip(tracedReq)
+	timings := trace.snapshot(time.Now(), resp != nil)
 	elapsedMs := time.Since(started).Milliseconds()
 	if elapsedMs < 0 {
 		elapsedMs = 0
@@ -451,6 +456,7 @@ func (t *ColabOneOutboundTransport) RoundTrip(req *http.Request) (*http.Response
 		Method:     method,
 		DurationMs: elapsedMs,
 		Proxy:      t.Proxy,
+		HTTPTrace:  timings,
 	}
 	if req.ContentLength > 0 {
 		rec.ReqBytes = req.ContentLength
@@ -627,6 +633,7 @@ func sanitizeOutboundRecordInternal(rec ColabOneOutboundRecord, queryPreSanitize
 		RespBytes:  rec.RespBytes,
 		Proxy:      cleanSimpleField(scrubTokens(rec.Proxy), maxProxyRunes),
 		Endpoint:   cleanSimpleField(scrubTokens(rec.Endpoint), maxEndpointRunes),
+		HTTPTrace:  colabOneSanitizeHTTPTrace(rec.HTTPTrace),
 	}
 	if out.DurationMs < 0 {
 		out.DurationMs = 0

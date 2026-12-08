@@ -630,6 +630,14 @@ export const zhTWMessages: ColabOneMessages = {
     "Google 分配服務忙碌，{seconds} 秒後自動重試分配 {gpu}（第 {next}/{total} 次）",
   "device.waitingRetryServerBusySoon":
     "Google 分配服務忙碌，即將重試分配 {gpu}（第 {next}/{total} 次）",
+  "device.waitingRetryTimeout":
+    "Google Colab 分配請求逾時，{seconds} 秒後自動重試分配 {gpu}（第 {next}/{total} 次）",
+  "device.waitingRetryTimeoutSoon":
+    "Google Colab 分配請求逾時，即將重試分配 {gpu}（第 {next}/{total} 次）",
+  "device.waitingRetryTimeoutUnlimited":
+    "Google Colab 分配請求逾時，{seconds} 秒後自動重試分配 {gpu}（第 {next} 次）",
+  "device.waitingRetryTimeoutUnlimitedSoon":
+    "Google Colab 分配請求逾時，即將重試分配 {gpu}（第 {next} 次）",
   "device.waitingRetryNetwork":
     "分配請求未成功，{seconds} 秒後自動重試分配 {gpu}（第 {next}/{total} 次）",
   "device.waitingRetryNetworkSoon":

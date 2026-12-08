@@ -628,6 +628,14 @@ export const zhCNMessages = {
     "Google 分配服务繁忙，{seconds} 秒后自动重试分配 {gpu}（第 {next}/{total} 次）",
   "device.waitingRetryServerBusySoon":
     "Google 分配服务繁忙，即将重试分配 {gpu}（第 {next}/{total} 次）",
+  "device.waitingRetryTimeout":
+    "Google Colab 分配请求超时，{seconds} 秒后自动重试分配 {gpu}（第 {next}/{total} 次）",
+  "device.waitingRetryTimeoutSoon":
+    "Google Colab 分配请求超时，即将重试分配 {gpu}（第 {next}/{total} 次）",
+  "device.waitingRetryTimeoutUnlimited":
+    "Google Colab 分配请求超时，{seconds} 秒后自动重试分配 {gpu}（第 {next} 次）",
+  "device.waitingRetryTimeoutUnlimitedSoon":
+    "Google Colab 分配请求超时，即将重试分配 {gpu}（第 {next} 次）",
   "device.waitingRetryNetwork":
     "分配请求未成功，{seconds} 秒后自动重试分配 {gpu}（第 {next}/{total} 次）",
   "device.waitingRetryNetworkSoon":

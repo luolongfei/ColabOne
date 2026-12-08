@@ -1066,7 +1066,7 @@ export interface ColabOneOperation {
   next_attempt?: number;
   total_attempts?: number;
   unlimited_attempts?: boolean;
-  retry_kind?: "capacity" | "server_busy" | "network" | string;
+  retry_kind?: "capacity" | "server_busy" | "timeout" | "network" | string;
   allocated?: boolean;
   gpu?: string;
   share_id?: string;

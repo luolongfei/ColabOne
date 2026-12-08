@@ -1520,6 +1520,9 @@ func (p *ColabOneProvider) assignRuntime(
 		default:
 			consecutivePoolBusy = 0
 			lastRetryKind = "network"
+			if isTimeoutError(err) {
+				lastRetryKind = "timeout"
+			}
 		}
 
 		var delay time.Duration

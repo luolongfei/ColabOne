@@ -641,6 +641,14 @@ export const jaJPMessages: ColabOneMessages = {
     "Google の割り当てサービスが混雑中 · {seconds} 秒後に {gpu} の割り当てを自動再試行（{next}/{total} 回目）",
   "device.waitingRetryServerBusySoon":
     "Google の割り当てサービスが混雑中 · まもなく {gpu} の割り当てを再試行（{next}/{total} 回目）",
+  "device.waitingRetryTimeout":
+    "Google Colab の割り当てリクエストがタイムアウトしました。{seconds} 秒後に {gpu} を再試行します（{next}/{total} 回目）",
+  "device.waitingRetryTimeoutSoon":
+    "Google Colab の割り当てリクエストがタイムアウトしました。まもなく {gpu} を再試行します（{next}/{total} 回目）",
+  "device.waitingRetryTimeoutUnlimited":
+    "Google Colab の割り当てリクエストがタイムアウトしました。{seconds} 秒後に {gpu} を再試行します（{next} 回目）",
+  "device.waitingRetryTimeoutUnlimitedSoon":
+    "Google Colab の割り当てリクエストがタイムアウトしました。まもなく {gpu} を再試行します（{next} 回目）",
   "device.waitingRetryNetwork":
     "割り当てリクエストに失敗 · {seconds} 秒後に {gpu} を自動再試行（{next}/{total} 回目）",
   "device.waitingRetryNetworkSoon":
