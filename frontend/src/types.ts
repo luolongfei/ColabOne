@@ -632,7 +632,7 @@ export interface SystemResources {
   };
   history?: ResourceHistoryPoint[];
 }
-export type ColabOneLiveVisualEngine = "flashhead_lite" | "musetalk_bank";
+export type ColabOneLiveVisualEngine = "flashhead_lite" | "musetalk_bank" | "avatar_mini";
 export type ColabOneLiveTtsEngine = "qwen3_tts" | "voxcpm2";
 export type ColabOneLiveLlmMode = "local_gguf" | "external_api";
 export type ColabOneLiveDirectorMode = "dialogue" | "director";

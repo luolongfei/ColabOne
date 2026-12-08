@@ -67,6 +67,7 @@ const (
 var (
 	ColabOneLiveVisualEngines = map[string]bool{
 		"flashhead_lite": true,
+		"avatar_mini":    true,
 		"musetalk_bank":  true,
 	}
 
@@ -167,25 +168,26 @@ var (
 	}
 
 	colabOneStartConfigAllowedKeys = map[string]bool{
-		"visual_engine":       true,
-		"personalive_enabled": true,
-		"tts_engine":          true,
-		"voice_preset":        true,
-		"llm_mode":            true,
-		"local_llm_model_id":  true,
-		"director_mode":       true,
-		"mic_mode":            true,
-		"avatar_id":           true,
-		"target_fps":          true,
-		"resolution":          true,
-		"width":               true,
-		"height":              true,
-		"enable_rtmp":         true,
-		"rtmp_url":            true,
-		"external_llm":        true,
-		"hf_token":            true,
-		"portrait_input_id":   true,
-		"canvas_config":       true,
+		"visual_engine":           true,
+		"avatar_mini_description": true,
+		"personalive_enabled":     true,
+		"tts_engine":              true,
+		"voice_preset":            true,
+		"llm_mode":                true,
+		"local_llm_model_id":      true,
+		"director_mode":           true,
+		"mic_mode":                true,
+		"avatar_id":               true,
+		"target_fps":              true,
+		"resolution":              true,
+		"width":                   true,
+		"height":                  true,
+		"enable_rtmp":             true,
+		"rtmp_url":                true,
+		"external_llm":            true,
+		"hf_token":                true,
+		"portrait_input_id":       true,
+		"canvas_config":           true,
 	}
 
 	colabOneAvatarSaveAllowedKeys = map[string]bool{
@@ -994,6 +996,14 @@ func ValidateColabOneLiveStartConfig(raw map[string]any) (map[string]any, error)
 		return nil, fmt.Errorf("不支持的视觉驱动引擎：%s", visualEngine)
 	}
 	out["visual_engine"] = visualEngine
+	if description, has, err := validateStrictStringField(raw, "avatar_mini_description", "Avatar-Mini 人像与场景描述"); err != nil {
+		return nil, err
+	} else if has {
+		if len([]rune(description)) > 2000 {
+			return nil, errors.New("Avatar-Mini 人像与场景描述不能超过 2000 个字符")
+		}
+		out["avatar_mini_description"] = strings.TrimSpace(description)
+	}
 
 	if rawPL, hasPL := raw["personalive_enabled"]; hasPL && rawPL != nil {
 		b, ok := rawPL.(bool)
@@ -1138,6 +1148,17 @@ func ValidateColabOneLiveStartConfig(raw map[string]any) (map[string]any, error)
 	}
 
 	enableRTMP := false
+	if visualEngine == "avatar_mini" {
+		if out["target_fps"] != 24 || (normResolution != "480x864" && normResolution != "512x896") {
+			return nil, errors.New("Avatar-Mini 实验模式仅支持 24 FPS 和 512x896 / 480x864")
+		}
+		if description, _ := out["avatar_mini_description"].(string); description == "" {
+			return nil, errors.New("请填写 Avatar-Mini 人像与场景描述")
+		}
+		if out["personalive_enabled"] == true {
+			return nil, errors.New("Avatar-Mini 实验模式暂不支持 PersonaLive 动作切换")
+		}
+	}
 	if rawEnableRTMP, hasRTMP := raw["enable_rtmp"]; hasRTMP && rawEnableRTMP != nil {
 		b, ok := rawEnableRTMP.(bool)
 		if !ok {

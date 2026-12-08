@@ -76,6 +76,8 @@ class ColabOneResidentModelWorker:
         self._proc: subprocess.Popen | None = None
         self._closed = threading.Event()
         self._lock = threading.Lock()
+        self._termination_lock = threading.Lock()
+        self._group_terminated = False
         self._packets: queue.Queue = queue.Queue(maxsize=2)
         self._stderr: deque[str] = deque(maxlen=16)
         self._threads: list[threading.Thread] = []
@@ -218,14 +220,18 @@ class ColabOneResidentModelWorker:
         self._closed.set()
         proc = self._proc
         if proc is not None:
-            if proc.poll() is None:
-                try:
-                    if os.name != "nt":
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    else:
-                        proc.kill()
-                except ProcessLookupError:
-                    pass
+            # A failed worker may leave its scheduler children alive. Its owned
+            # process group must be terminated even if the leader has exited.
+            with self._termination_lock:
+                if not self._group_terminated:
+                    try:
+                        if os.name != "nt":
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        elif proc.poll() is None:
+                            proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    self._group_terminated = True
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -253,6 +259,7 @@ def colabone_visual_worker_main() -> None:
     parser.add_argument("--source-dir", required=True)
     parser.add_argument("--model-dir", required=True)
     parser.add_argument("--portrait", default="")
+    parser.add_argument("--avatar-mini-description", default="")
     parser.add_argument("--width", type=int, required=True)
     parser.add_argument("--height", type=int, required=True)
     parser.add_argument("--fps", type=int, required=True)
@@ -262,6 +269,7 @@ def colabone_visual_worker_main() -> None:
     source = Path(args.source_dir).resolve(strict=True)
     os.chdir(source)
     sys.path.insert(0, str(source))
+    backend = None
     try:
         from live_visual_backends import create_colabone_visual_backend
         backend = create_colabone_visual_backend(args)
@@ -292,6 +300,9 @@ def colabone_visual_worker_main() -> None:
         traceback.print_exc(file=sys.stderr)
         _write_packet(protocol_out, {"type": "error", "detail": f"{type(exc).__name__}: {exc}"[:2000]})
         raise SystemExit(1)
+    finally:
+        if backend is not None and callable(getattr(backend, "close", None)):
+            backend.close()
 
 
 if __name__ == "__main__":

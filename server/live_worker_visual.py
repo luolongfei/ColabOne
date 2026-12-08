@@ -24,6 +24,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -710,8 +711,10 @@ class ColabOneVisualEngineBase(ABC):
                    "--engine", self.engine_id, "--source-dir", str(self._source_dir),
                    "--model-dir", str(model), "--portrait", str(portrait or ""),
                    "--width", str(self.width), "--height", str(self.height), "--fps", str(self.fps)]
+        if self.engine_id == "avatar_mini":
+            command.extend(["--avatar-mini-description", self.avatar_mini_description])
         worker = ColabOneResidentVisualWorker(command, env=_sanitized_visual_subprocess_env(),
-                                              startup_timeout=600.0 if self.engine_id == "flashhead_lite" else 240.0)
+                                              startup_timeout=900.0 if self.engine_id == "avatar_mini" else 600.0 if self.engine_id == "flashhead_lite" else 240.0)
         self._model_worker = worker
         if self._disposed:
             worker.close()
@@ -1077,6 +1080,74 @@ class ColabOneFlashHeadVisualEngine(ColabOneVisualEngineBase):
             mouth_open=min(1.0, rms * 4.0),
             state=state,
         )
+
+
+class ColabOneAvatarMiniVisualEngine(ColabOneVisualEngineBase):
+    """Continuous 24 FPS experimental engine; bounded idle inference prefetch."""
+
+    engine_id = "avatar_mini"
+    fixed_audio_window = True
+
+    def __init__(self, *, width=480, height=864, fps=24, portrait_path=None,
+                 venv_python=None, model_dir=None, avatar_mini_description=""):
+        super().__init__(width=width, height=height, fps=fps)
+        if fps != 24 or (width, height) not in ((480, 864), (512, 896)):
+            raise ValueError("Avatar-Mini requires its native canvas and 24 FPS")
+        self.portrait_path = Path(portrait_path) if portrait_path else None
+        self.venv_python = Path(venv_python) if venv_python else None
+        self.model_dir = Path(model_dir) if model_dir else None
+        self.avatar_mini_description = avatar_mini_description
+        self.audio_window_frames = 12
+        self._prefetch_pool = None
+        self._idle_future = None
+
+    def load(self):
+        with self._lock:
+            self._ensure_not_disposed()
+            if self._loaded:
+                return
+            if (not self._inference_required or self.portrait_path is None
+                    or self.portrait_path.is_symlink() or not self.portrait_path.is_file()):
+                raise RuntimeError("Avatar-Mini 需要真实推理环境和有效的人像参考图片")
+            self._load_model_worker()
+            self._prefetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="colabone-avatar-idle")
+            self._loaded = True
+
+    def _produce_raw_rgb(self, audio_pcm_24k, *, state):
+        if not self._model_frames:
+            generated = (self._idle_future.result() if self._idle_future is not None else
+                         self._model_worker.render(bytes(24000), [], epoch=0, count=12))
+            self._idle_future = None
+            self._model_frames.extend(generated)
+        if self._idle_future is None:
+            self._idle_future = self._prefetch_pool.submit(
+                self._model_worker.render, bytes(24000), [], epoch=0, count=12)
+        return self._model_frames.popleft()
+
+    def render_audio_window(self, audio_pcm_24k, **kwargs):
+        with self._lock:
+            self._ensure_not_disposed()
+            if not self._loaded:
+                self.load()
+            if self._idle_future is not None:
+                # Drain the single prior silence request before submitting audio.
+                # Discard its playback on an interruption, but retain causal state.
+                self._idle_future.result()
+                self._idle_future = None
+            self._model_frames.clear()
+            if len(audio_pcm_24k) != 24000:
+                raise ValueError("Avatar-Mini 音频窗口必须为 0.5 秒")
+            return super().render_audio_window(audio_pcm_24k, **kwargs)
+
+    def unload(self):
+        self._disposed = True
+        self._close_model_worker()
+        with self._lock:
+            if self._prefetch_pool is not None:
+                self._prefetch_pool.shutdown(wait=False, cancel_futures=True)
+            self._prefetch_pool = self._idle_future = None
+            self._loaded = False
+            self._last_rgb = self._crossfade_from_rgb = None
 
 
 class ColabOneMuseTalkVisualEngine(ColabOneVisualEngineBase):
@@ -1552,6 +1623,8 @@ def create_colabone_visual_engine(
         return ColabOneSyntheticVisualEngine(width=width, height=height, fps=fps)
     if engine_id == "flashhead_lite":
         return ColabOneFlashHeadVisualEngine(width=width, height=height, fps=fps, **kwargs)
+    if engine_id == "avatar_mini":
+        return ColabOneAvatarMiniVisualEngine(width=width, height=height, fps=fps, **kwargs)
     if engine_id == "musetalk_bank":
         return ColabOneMuseTalkVisualEngine(width=width, height=height, fps=fps, **kwargs)
     if engine_id == "personalive_dance":

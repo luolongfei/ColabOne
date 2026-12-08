@@ -80,6 +80,7 @@ from server.live_worker_tts import (
     ColabOneStreamingTtsBase,
 )
 from server.live_worker_visual import (
+    ColabOneAvatarMiniVisualEngine,
     ColabOneFlashHeadVisualEngine,
     ColabOneLiveCameraPoseTracker,
     ColabOneMuseTalkVisualEngine,
@@ -1820,6 +1821,15 @@ def _recreate_visual_engine_clone(
             model_dir=old_engine.model_dir,
             allow_fallback=old_engine.allow_fallback,
         )
+    if isinstance(old_engine, ColabOneAvatarMiniVisualEngine):
+        clone = ColabOneAvatarMiniVisualEngine(width=old_engine.width, height=old_engine.height,
+            fps=old_engine.fps, portrait_path=old_engine.portrait_path,
+            venv_python=old_engine.venv_python, model_dir=old_engine.model_dir,
+            avatar_mini_description=old_engine.avatar_mini_description)
+        if old_engine._source_dir is not None:
+            clone.configure_model_runtime(source_dir=old_engine._source_dir,
+                                          required=old_engine._inference_required)
+        return clone
     if isinstance(old_engine, ColabOneMuseTalkVisualEngine):
         return ColabOneMuseTalkVisualEngine(
             width=old_engine.width,
@@ -3006,8 +3016,21 @@ def create_colabone_live_app(
                     nonlocal visual_audio_origin_pts_ms, first_audio_ms, audio_wall_origin, audio_samples_sent
                     assert epoch is not None and sync_cancel is not None
                     frame_count = video_clock.frames_for_samples(len(pcm_window) // 2)
+                    if getattr(app.state.visual_engine, "fixed_audio_window", False):
+                        frame_count = app.state.visual_engine.audio_window_frames
                     padded_samples = video_clock.samples_for_frames(frame_count)
                     audio_samples_sent += padded_samples - len(pcm_window) // 2
+                    if getattr(app.state.visual_engine, "fixed_audio_window", False):
+                        pcm_window = pcm_window.ljust(padded_samples * 2, b"\0")
+                    window_frames = int(getattr(app.state.visual_engine, "audio_window_frames", 1))
+                    if (frame_pump_enabled and window_frames > 1 and audio_wall_origin is not None
+                            and not isinstance(cur_tts_ref, ColabOneMockStreamingTtsEngine)):
+                        # Generate one window ahead of playback. Pacing incoming
+                        # TTS pieces here would add playback time to inference time.
+                        next_start = audio_wall_origin + video_clock.sample_index / 24000
+                        delay = next_start - window_frames / app.state.config.target_fps - time.monotonic()
+                        if delay > 0:
+                            await asyncio.sleep(delay)
                     render_lock = _get_render_lock()
                     async with render_lock:
                         if (
@@ -3291,7 +3314,7 @@ def create_colabone_live_app(
                                         window_start_pts_ms = audio_base_pts_ms + round(video_clock.sample_index * 1000 / sample_rate)
                                         frame_window_bytes = video_clock.samples_for_frames(visual_window_frames) * 2
 
-                                    if should_pace_live and audio_wall_origin is not None:
+                                    if should_pace_live and visual_window_frames == 1 and audio_wall_origin is not None:
                                         audio_elapsed_s = audio_samples_sent / float(sample_rate)
                                         wall_elapsed_s = time.monotonic() - audio_wall_origin
                                         ahead_s = audio_elapsed_s - wall_elapsed_s - 0.06
@@ -3409,6 +3432,15 @@ def create_colabone_live_app(
                 tail = parser.flush()
                 if tail:
                     await _dispatch_events(tail)
+
+                if (frame_pump_enabled and audio_wall_origin is not None
+                        and int(getattr(app.state.visual_engine, "audio_window_frames", 1)) > 1
+                        and not isinstance(app.state.tts_engine, ColabOneMockStreamingTtsEngine)):
+                    # Do not insert wall-clock idle frames before queued speech
+                    # finishes: that would move preview timestamps backwards.
+                    delay = audio_wall_origin + video_clock.sample_index / 24000 - time.monotonic()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
 
                 if not sync_cancel.is_set() and director.turn_epoch == epoch:
                     if spoken_parts:
@@ -4380,7 +4412,7 @@ def create_colabone_live_app(
                         req_persona = payload.get("personalive_enabled")
                         req_tts = str(payload.get("tts_engine") or "").strip()
                         req_avatar = str(payload.get("avatar_id") or "").strip()
-                        if req_vis and req_vis not in ("flashhead_lite", "musetalk_bank"):
+                        if req_vis and req_vis not in ("flashhead_lite", "musetalk_bank", "avatar_mini"):
                             await _send_json_safe(
                                 {
                                     "type": "error",
@@ -4388,6 +4420,10 @@ def create_colabone_live_app(
                                     "detail": f"不支持的视觉引擎: {req_vis}",
                                 }
                             )
+                            continue
+                        if req_vis and req_vis != app.state.config.visual_engine and "avatar_mini" in (req_vis, app.state.config.visual_engine):
+                            await _send_json_safe({"type": "error", "code": "restart_required",
+                                "detail": "切换 Avatar-Mini 前请先停止演播，再重新开启"})
                             continue
                         if req_tts and req_tts not in ("qwen3_tts", "voxcpm2"):
                             await _send_json_safe(
@@ -4412,6 +4448,10 @@ def create_colabone_live_app(
                                 continue
 
                         switch_req: dict[str, Any] = {}
+                        if app.state.config.visual_engine == "avatar_mini" and req_persona is True:
+                            await _send_json_safe({"type": "error", "code": "invalid_engine",
+                                "detail": "Avatar-Mini 实验模式暂不支持 PersonaLive 动作切换"})
+                            continue
                         if req_vis:
                             switch_req["visual_engine"] = req_vis
                         if isinstance(req_persona, bool):

@@ -911,7 +911,8 @@ class ColabOneLiveSessionConfig(BaseModel):
     model_config = ConfigDict(
         extra="forbid", allow_inf_nan=False, hide_input_in_errors=True
     )
-    visual_engine: Literal["flashhead_lite", "musetalk_bank"] = "flashhead_lite"
+    visual_engine: Literal["flashhead_lite", "musetalk_bank", "avatar_mini"] = "flashhead_lite"
+    avatar_mini_description: str = Field(default="", max_length=2000)
     personalive_enabled: bool = False
     tts_engine: Literal["qwen3_tts", "voxcpm2"] = "qwen3_tts"
     voice_preset: str = Field(
@@ -946,6 +947,13 @@ class ColabOneLiveSessionConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_rtmp_consistency(self) -> "ColabOneLiveSessionConfig":
+        if self.visual_engine == "avatar_mini":
+            if self.target_fps != 24 or self.resolution not in ("512x896", "480x864"):
+                raise ValueError("Avatar-Mini 实验模式仅支持 24 FPS 和 512x896 / 480x864")
+            if not self.avatar_mini_description.strip():
+                raise ValueError("请填写 Avatar-Mini 人像与场景描述")
+            if self.personalive_enabled:
+                raise ValueError("Avatar-Mini 实验模式暂不支持 PersonaLive 动作切换")
         if self.enable_rtmp and not self.rtmp_url:
             raise ValueError("启用 RTMP 推流时必须提供有效的 rtmp:// 或 rtmps:// 地址")
         return self
@@ -1190,6 +1198,7 @@ _DEFAULT_CATALOG_VRAM_MIB: dict[str, int] = {
     "qwen3_tts": 8192,
     "voxcpm2": 8192,
     "flashhead_lite": 6656,
+    "avatar_mini": 49152,
     "musetalk_bank": 7680,
     "personalive_dance": 12288,
 }

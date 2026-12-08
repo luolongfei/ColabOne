@@ -15,6 +15,40 @@ from server.live_worker_visual import ColabOneFlashHeadVisualEngine
 from tools.benchmark_avatar_mini import colabone_benchmark_summary
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Remote workers use POSIX process groups")
+def test_dead_worker_leader_still_cleans_its_owned_children_once(tmp_path, monkeypatch):
+    import signal
+    script = tmp_path / "orphan.py"
+    child_pid_file = tmp_path / "child.pid"
+    script.write_text("import subprocess,sys,os\n"
+        "from pathlib import Path\n"
+        "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])\n"
+        f"Path({str(child_pid_file)!r}).write_text(str(p.pid))\n"
+        "os._exit(1)\n")
+    calls = []
+    original = os.killpg
+    def kill_owned(group, sig):
+        calls.append(group)
+        return original(group, sig)
+    monkeypatch.setattr(os, "killpg", kill_owned)
+    worker = ColabOneResidentVisualWorker([sys.executable, str(script)], env=os.environ.copy(), startup_timeout=.5)
+    try:
+        with pytest.raises(RuntimeError):
+            worker.start()
+        worker.close()
+        assert calls == [worker._proc.pid]
+        child = int(child_pid_file.read_text())
+        stat = Path(f"/proc/{child}/stat")
+        deadline = time.monotonic() + 2
+        while stat.exists() and stat.read_text().split()[2] != "Z" and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert not stat.exists() or stat.read_text().split()[2] == "Z"
+    finally:
+        if child_pid_file.exists():
+            try: os.kill(int(child_pid_file.read_text()), signal.SIGKILL)
+            except ProcessLookupError: pass
+
+
 def test_persona_portrait_canvas_preserves_geometry():
     from server.live_visual_backends import _colabone_persona_canvas
     portrait = Image.new("RGB", (480, 864), (200, 100, 50))

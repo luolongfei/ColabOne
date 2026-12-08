@@ -3177,6 +3177,10 @@ class ColabOneLiveStudioManager:
 
     def _ensure_visual_ready(self, task: Any, engine_id: str, *, hf_token: str = "") -> tuple[Path, Path]:
         eid = validate_colabone_live_id(engine_id, "视觉引擎 ID")
+        if eid == "avatar_mini":
+            from server.avatar_mini_setup import ensure_colabone_avatar_mini
+            with self._env_lock_for(eid):
+                return ensure_colabone_avatar_mini(self, task, hf_token=hf_token)
         entry = self._catalog_entry("visual_engines", eid) or {}
         commit = str(entry.get("source_commit") or "")
         if not re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -3480,6 +3484,7 @@ class ColabOneLiveStudioManager:
         fps: int,
         portrait_path: Path | None,
         avatar_dir: Path | None,
+        avatar_mini_description: str = "",
     ) -> Any:
         kwargs: dict[str, Any] = {}
         if not synthetic:
@@ -3489,7 +3494,7 @@ class ColabOneLiveStudioManager:
                 kwargs["venv_python"] = venv_py
             if model_dir is not None:
                 kwargs["model_dir"] = model_dir
-            if visual_engine == "flashhead_lite" and portrait_path is not None:
+            if visual_engine in ("flashhead_lite", "avatar_mini") and portrait_path is not None:
                 kwargs["portrait_path"] = portrait_path
             elif visual_engine == "musetalk_bank" and avatar_dir is not None:
                 kwargs["avatar_dir"] = avatar_dir
@@ -3497,6 +3502,8 @@ class ColabOneLiveStudioManager:
                 if portrait_path is not None:
                     kwargs["portrait_path"] = portrait_path
                 kwargs["cache_dir"] = self.root / "live-cache"
+        if visual_engine == "avatar_mini":
+            kwargs["avatar_mini_description"] = avatar_mini_description
         visual = create_colabone_visual_engine(
             visual_engine,
             synthetic=synthetic,
@@ -3627,6 +3634,7 @@ class ColabOneLiveStudioManager:
             synthetic=synthetic,
             resolution=cur_cfg.resolution,
             fps=cur_cfg.target_fps,
+            avatar_mini_description=cur_cfg.avatar_mini_description,
             portrait_path=portrait_path,
             avatar_dir=avatar_dir,
         )
@@ -3650,7 +3658,9 @@ class ColabOneLiveStudioManager:
         for key in ("visual_engine", "personalive_enabled", "tts_engine", "avatar_id"):
             if key in switch_req:
                 updates[key] = switch_req[key]
-        candidate_cfg = cur_cfg.model_copy(update=updates)
+        if "visual_engine" in updates and updates["visual_engine"] != cur_cfg.visual_engine and "avatar_mini" in (updates["visual_engine"], cur_cfg.visual_engine):
+            raise ValueError("切换 Avatar-Mini 前请先停止演播，再重新开启")
+        candidate_cfg = ColabOneLiveSessionConfig.model_validate({**cur_cfg.model_dump(), **updates})
 
         # Read live loaded LLM VRAM & GPU info from runtime when available.
         actual_loaded_vram_mib = int(loaded_vram_mib or 0)
@@ -3740,6 +3750,7 @@ class ColabOneLiveStudioManager:
                         synthetic=synthetic,
                         resolution=candidate_cfg.resolution,
                         fps=candidate_cfg.target_fps,
+                        avatar_mini_description=candidate_cfg.avatar_mini_description,
                         portrait_path=portrait_path,
                         avatar_dir=avatar_dir,
                     )
@@ -4020,6 +4031,8 @@ class ColabOneLiveStudioManager:
         portrait_path = self._resolve_session_portrait_path(
             avatar_data, req.portrait_input_id
         )
+        if req.visual_engine == "avatar_mini" and portrait_path is None and not synthetic:
+            raise ValueError("Avatar-Mini 需要先上传人像或选择带有人像的主播包")
 
         # Auto-provision missing dependencies BEFORE acquiring _lifecycle_busy so stop()
         # or cancellation can never deadlock waiting on long downloads.
@@ -4185,6 +4198,7 @@ class ColabOneLiveStudioManager:
                     synthetic=synthetic,
                     resolution=req.resolution,
                     fps=req.target_fps,
+                    avatar_mini_description=req.avatar_mini_description,
                     portrait_path=portrait_path,
                     avatar_dir=avatar_dir,
                 )

@@ -94,3 +94,9 @@ Remote Universal Audio, Instrument, Gender and Character Voice Extraction workfl
 See third_party/SOURCES.md.
 
 Non-Commercial Compliance Summary: Because the bundled digital-human, 2D anime drama, and universal audio extraction flagship pipelines integrate non-commercial / research-only open-weight models (including Fish Audio Drama 3, Breeze TTS 2, IndexTTS-2.5, Fish Speech S2-Pro, MiniMax-H3-Image, Qwen-Image-2.1, Bria RMBG 3.0, 2x-AnimeSharpV4, LTX-2.3, HunyuanVideo-Foley, SoloSpeech, Meta SAM Audio, and Meta SAM 3), these integrated flagship pipelines are strictly restricted to personal study, experimentation, and non-commercial research/demonstration, and must NOT be used commercially or for hosted service resale.
+
+Avatar-Mini experimental integration:
+- This product is based on Vidu S3. The remote Avatar-Mini model weights are covered by the Vidu S3 Community Model License Agreement, dated December 6, 2026, including its territorial, revenue and use restrictions. See third_party/Vidu-S3/LICENSE and the upstream third-party notices. No model weights are distributed with ColabOne.
+- SGLang (https://github.com/sgl-project/sglang), Apache-2.0, integration pinned to 5a39075c97b65fb645a51940eac631ed64fe328c. ColabOne changes the realtime request ordering, refiner feedback and opt-in static caption caching in the remote checkout.
+- SageAttention (https://github.com/thu-ml/SageAttention), Apache-2.0, experimental runtime pinned to eb615cf6cf4d221338033340ee2de1c37fbdba4a; built with C++20 for the pinned PyTorch version.
+- T5Gemma is governed by the Gemma Terms of Use and Prohibited Use Policy. The experimental downloader selects original encoder weight shards and writes an encoder-only index; tensor values are not modified.

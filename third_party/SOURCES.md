@@ -83,3 +83,15 @@ Unsafe runtime source-string runners, local MCP forwarding, implicit model delet
   - `Meta SAM 3`, SAM License (gated), Git commit `31cb7e624e4fe95301b1be1d4e809111593d2e45` (https://github.com/facebookresearch/sam3), Hugging Face `facebook/sam3` rev `3c879f39826c281e95690f02c7821c4de09afae7`.
   - `FlowSep` (Audio-AGI), Apache-2.0, Git commit `d8164db58bd461ef5bb6df8ffd372b536ee6afb4` (https://github.com/Audio-AGI/FlowSep).
   - `SenseVoiceSmall` (FunAudioLLM), MIT, Hugging Face `FunAudioLLM/SenseVoiceSmall` rev `3847d57b6bdf2dd8875cb1508d2af43d80a16bf7`.
+
+## Avatar-Mini experimental Live Studio
+
+This product is based on Vidu S3. Model weights are downloaded only on the remote runtime and are not bundled with the desktop.
+
+- Vidu S3 source reference: `shengshu-ai/Vidu-S3`, commit `8bbc0e7fa769264212d85b4ab2eb1d3572b6bf85`. The [community model agreement](Vidu-S3/LICENSE) and [upstream notices](Vidu-S3/THIRD_PARTY_NOTICES.md) apply.
+- Avatar-Mini INT8 weights: `GensPI/Vidu-S3`, revision `7c4b7ba85b3d9fad8e88eb46010ab4bd595ecaf6`.
+- SGLang inference: `niehen6174/sglang`, commit `5a39075c97b65fb645a51940eac631ed64fe328c`, Apache-2.0; local corrections are recorded in `server/avatar_mini_patch.py`.
+- SageAttention: `thu-ml/SageAttention`, commit `eb615cf6cf4d221338033340ee2de1c37fbdba4a`, Apache-2.0.
+- T5Gemma: `google/t5gemma-9b-9b-prefixlm-it`, revision `b72b180286acafe42287e8287684dd49e0a7b846`, Gemma terms; only original encoder-containing shards are downloaded.
+- Wan2.2 VAE: `Wan-AI/Wan2.2-TI2V-5B`, revision `921dbaf3f1674a56f47e83fb80a34bac8a8f203e`, Apache-2.0.
+- wav2vec2: `facebook/wav2vec2-base-960h`, revision `22aad52d435eb6dbaf354bdad9b0da84ce7d6156`, Apache-2.0.

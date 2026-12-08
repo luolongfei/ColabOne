@@ -1,5 +1,6 @@
 """Offline end-to-end timing across batched video and partial TTS clauses."""
 import json
+import time
 
 from fastapi.testclient import TestClient
 
@@ -50,3 +51,49 @@ def test_fractional_fps_batched_clauses_share_one_audio_video_clock():
     assert audio[1][0] - audio[0][0] == round(clock.boundary(3) * 1000 / 24000)
     assert video[0] == audio[0][0] and video[3] == audio[1][0]
     assert all(b > a for a, b in zip(video, video[1:]))
+
+
+def test_batched_inference_overlaps_playback_and_drains_before_idle():
+    from server.live_worker_tts import ColabOneStreamingTtsBase
+    class ColabOneImmediateTts(ColabOneStreamingTtsBase):
+        def load(self): self._loaded = True
+        def unload(self): self._disposed = True
+        def synthesize_stream(self, *_args, **_kwargs):
+            for _ in range(75):
+                yield bytes(960)  # 1.5 seconds, available immediately.
+    starts, finishes = [], []
+    class ColabOneBatchedVisual(ColabOneSyntheticVisualEngine):
+        audio_window_frames = 12
+        def render_audio_window(self, *args, **kwargs):
+            starts.append(time.monotonic())
+            time.sleep(.05)
+            result = super().render_audio_window(*args, **kwargs)
+            finishes.append(time.monotonic())
+            return result
+    visual = ColabOneBatchedVisual(width=16, height=16, fps=24)
+    visual.audio_window_frames = 12
+    async def llm(*_args, **_kwargs): yield "连续播放测试。"
+    app = create_colabone_live_app(
+        verify_token=constant_time_token_verifier("offline-paced-token"),
+        session_config=ColabOneLiveSessionConfig(target_fps=24), visual_engine=visual,
+        tts_engine=ColabOneImmediateTts(), llm_stream_fn=llm, frame_pump_enabled=True)
+    with TestClient(app) as client, client.websocket_connect("/_colabone_live/ws") as ws:
+        ws.send_json({"type": "auth", "token": "offline-paced-token"})
+        assert ws.receive_json()["type"] == "auth_ok"
+        ws.send_json({"type": "text_input", "text": "测试"})
+        for _ in range(160):
+            message = ws.receive()
+            if message.get("text"):
+                event = json.loads(message["text"])
+                assert event.get("type") != "error", event
+                if event.get("type") == "turn_end":
+                    ended = time.monotonic()
+                    break
+        else:
+            raise AssertionError("turn did not finish")
+    assert len(starts) == 3
+    # Old pacing waited through playback before asking for the next window.
+    assert starts[1] - finishes[0] < .4
+    # New pacing bounds buffering to one future window, not the whole response.
+    assert starts[2] - finishes[0] >= .45
+    assert ended - finishes[0] >= 1.45

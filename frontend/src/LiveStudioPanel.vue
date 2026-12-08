@@ -342,6 +342,8 @@ const canStartLiveTunnel = computed(
 
 // Engine & mode controls
 const visualEngine = ref<ColabOneLiveVisualEngine>("flashhead_lite");
+const avatarMiniResolution = ref("480x864");
+const avatarMiniDescription = ref("");
 const ttsEngine = ref<ColabOneLiveTtsEngine>("qwen3_tts");
 const personaliveEnabled = ref(false);
 const directorMode = ref<ColabOneLiveDirectorMode>("dialogue");
@@ -854,7 +856,7 @@ const vramBudgetView = computed(() => {
           ? remote.fits
           : gpuTotalMib <= 0 || estimatedMib <= gpuTotalMib;
   } else {
-    const visualMib = visualEngine.value === "flashhead_lite" ? 6656 : 7680;
+    const visualMib = visualEngine.value === "avatar_mini" ? 49152 : visualEngine.value === "flashhead_lite" ? 6656 : 7680;
     const ttsMib = 8192;
     const asrMib = 1024;
     const nvencMib = 1024;
@@ -1040,7 +1042,7 @@ function formatMs(val: number | null | undefined): string {
 
 function hydrateControlsFromServer(raw: Record<string, unknown> | null | undefined) {
   if (!raw) return;
-  if (raw.visual_engine === "flashhead_lite" || raw.visual_engine === "musetalk_bank") {
+  if (raw.visual_engine === "flashhead_lite" || raw.visual_engine === "musetalk_bank" || raw.visual_engine === "avatar_mini") {
     visualEngine.value = raw.visual_engine;
   }
   if (raw.tts_engine === "qwen3_tts" || raw.tts_engine === "voxcpm2") {
@@ -1063,6 +1065,8 @@ function hydrateControlsFromServer(raw: Record<string, unknown> | null | undefin
   ) {
     selectedAvatarId.value = raw.avatar_id;
   }
+  if (typeof raw.avatar_mini_description === "string") avatarMiniDescription.value = raw.avatar_mini_description;
+  if (raw.resolution === "480x864" || raw.resolution === "512x896") avatarMiniResolution.value = raw.resolution;
   if (typeof raw.resolution === "string") {
     const [wRaw, hRaw] = raw.resolution.split("x");
     const w = Number(wRaw);
@@ -1859,8 +1863,9 @@ async function startLiveStudio() {
       personalive_enabled: personaliveEnabled.value,
       director_mode: directorMode.value,
       mic_mode: micMode.value,
-      resolution: liveResolutionForAspect(stageAspect.value),
-      target_fps: 25,
+      resolution: visualEngine.value === "avatar_mini" ? avatarMiniResolution.value : liveResolutionForAspect(stageAspect.value),
+      target_fps: visualEngine.value === "avatar_mini" ? 24 : 25,
+      avatar_mini_description: avatarMiniDescription.value,
     };
     const validAvatar = remoteAvatars.value.find(
       (a) => a.id === selectedAvatarId.value,
@@ -1953,7 +1958,12 @@ async function stopLiveStudio() {
 
 // Engine live switching
 function onVisualEngineChange(val: unknown) {
-  const next = val === "musetalk_bank" ? "musetalk_bank" : "flashhead_lite";
+  const next = val === "avatar_mini" ? "avatar_mini" : val === "musetalk_bank" ? "musetalk_bank" : "flashhead_lite";
+  if (liveRunning.value && (next === "avatar_mini" || visualEngine.value === "avatar_mini")) return;
+  if (next === "avatar_mini") {
+    personaliveEnabled.value = false;
+    stageAspect.value = "9:16";
+  }
   if (sessionClient?.isConnected()) {
     if (!pendingEngineRollback) {
       pendingEngineRollback = captureEngineSnapshot();
@@ -3276,16 +3286,20 @@ onUnmounted(() => {
           <span class="co-live-field-label">{{ t("live.engineVisualLabel") }}</span>
           <ASelect
             :value="visualEngine"
+            data-testid="live-visual-engine"
             size="small"
             class="co-live-engine-select"
             :dropdown-match-select-width="false"
             :disabled="isLivePreparing"
             @change="onVisualEngineChange"
           >
-            <ASelectOption value="flashhead_lite">
+            <ASelectOption value="avatar_mini" :disabled="liveRunning">
+              {{ t("live.engineAvatarMini") }}
+            </ASelectOption>
+            <ASelectOption value="flashhead_lite" :disabled="liveRunning && visualEngine === 'avatar_mini'">
               {{ t("live.engineFlashHead") }}
             </ASelectOption>
-            <ASelectOption value="musetalk_bank">
+            <ASelectOption value="musetalk_bank" :disabled="liveRunning && visualEngine === 'avatar_mini'">
               {{ t("live.engineMuseTalk") }}
             </ASelectOption>
           </ASelect>
@@ -3318,7 +3332,7 @@ onUnmounted(() => {
             <ASwitch
               size="small"
               :checked="personaliveEnabled"
-              :disabled="isLivePreparing"
+              :disabled="isLivePreparing || visualEngine === 'avatar_mini'"
               @change="onPersonaLiveChange"
             />
             <span class="co-live-personalive-text">
@@ -3331,6 +3345,18 @@ onUnmounted(() => {
         </ColabOneTooltip>
       </div>
     </div>
+
+    <AAlert v-if="visualEngine === 'avatar_mini'" type="warning" show-icon class="co-live-prereq-alert">
+      <template #message>{{ t("live.avatarMiniExperimental") }}</template>
+      <template #description>
+        <p>{{ t("live.avatarMiniHint") }}</p>
+        <ASelect v-model:value="avatarMiniResolution" :disabled="liveRunning || isLivePreparing" :aria-label="t('live.avatarMiniResolution')">
+          <ASelectOption value="480x864">480 × 864 · 24 FPS</ASelectOption>
+          <ASelectOption value="512x896">512 × 896 · 24 FPS</ASelectOption>
+        </ASelect>
+        <ATextarea v-model:value="avatarMiniDescription" :disabled="liveRunning || isLivePreparing" :maxlength="2000" :rows="3" :placeholder="t('live.avatarMiniDescription')" :aria-label="t('live.avatarMiniDescription')" />
+      </template>
+    </AAlert>
 
     <!-- Capability / Tunnel / Offline Inline Guidance -->
     <AAlert
@@ -3609,7 +3635,7 @@ onUnmounted(() => {
               <button
                 type="button"
                 class="co-live-stage-chip"
-                :disabled="liveRunning"
+                :disabled="liveRunning || visualEngine === 'avatar_mini'"
                 @click.stop="
                   stageAspect = stageAspect === '9:16' ? '16:9' : '9:16'
                 "

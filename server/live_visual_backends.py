@@ -245,6 +245,9 @@ def _colabone_rgb_bytes(frame: Any, args: Any) -> bytes:
 
 
 def create_colabone_visual_backend(args: Any):
+    if args.engine == "avatar_mini":
+        from live_avatar_mini import ColabOneAvatarMiniBackend
+        return ColabOneAvatarMiniBackend(args)
     import torch
     if not torch.cuda.is_available():
         raise RuntimeError("真实视觉推理需要 CUDA GPU")

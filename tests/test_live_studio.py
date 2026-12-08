@@ -140,6 +140,7 @@ def test_live_studio_catalog_validates_and_matches_contract():
         "flashhead_lite",
         "musetalk_bank",
         "personalive_dance",
+        "avatar_mini",
     }
     assert visual["flashhead_lite"].min_vram_mib == 6656
     assert visual["flashhead_lite"].min_disk_mib == 20480
@@ -156,6 +157,10 @@ def test_live_studio_catalog_validates_and_matches_contract():
     assert visual["personalive_dance"].experimental is True
     assert visual["personalive_dance"].commercial_ok is False
     assert visual["personalive_dance"].license_notice != ""
+    assert visual["avatar_mini"].experimental is True
+    assert visual["avatar_mini"].default_fps == 24
+    assert visual["avatar_mini"].min_vram_mib == 49152
+    assert "Community Model License" in visual["avatar_mini"].license
 
     actions = {item.id: item for item in catalog.default_actions}
     assert set(actions.keys()) == {
@@ -943,7 +948,7 @@ def test_manager_avatar_crud_driving_motions_and_security(tmp_path):
     mgr = ColabOneLiveStudioManager(tmp_path / "live_root", CATALOG_DIR)
     summary = mgr.catalog_summary()
     assert summary["port"] == 8190
-    assert len(summary["visual_engines"]) == 3
+    assert len(summary["visual_engines"]) == 4
 
     # Create avatar with portrait + product
     created = mgr.save_avatar(

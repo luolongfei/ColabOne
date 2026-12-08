@@ -208,6 +208,25 @@
         "peft==0.10.0",
         "scikit-image==0.22.0"
       ]
+    },
+    {
+      "id": "avatar_mini",
+      "name": "Vidu S3 Avatar-Mini (Experimental)",
+      "mode": "single_photo",
+      "experimental": true,
+      "repo": "GensPI/Vidu-S3",
+      "revision": "7c4b7ba85b3d9fad8e88eb46010ab4bd595ecaf6",
+      "source_repo": "https://github.com/niehen6174/sglang.git",
+      "source_commit": "5a39075c97b65fb645a51940eac631ed64fe328c",
+      "license": "Vidu S3 Community Model License (weights) / Apache-2.0 (SGLang)",
+      "min_vram_mib": 49152,
+      "pip_packages": [],
+      "commercial_ok": false,
+      "min_disk_mib": 73728,
+      "default_fps": 24,
+      "default_resolution": "480x864",
+      "description": "独立实验选项，原生 24 FPS，支持 480x864 和 512x896；不会替换默认直播引擎。",
+      "license_notice": "This product is based on Vidu S3. 权重遵循 Vidu S3 社区许可证，包含地域、营收及用途限制；T5Gemma 另遵循 Gemma 条款。"
     }
   ],
   "default_actions": [
