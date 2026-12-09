@@ -78,15 +78,17 @@ func TestColabOneHTTPTracePhaseTiming(t *testing.T) {
 
 func TestColabOneHTTPTraceLogsRealTransportAndPreservesHooks(t *testing.T) {
 	blocked := make(chan struct{})
+	releaseBlocked := make(chan struct{})
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/blocked" {
 			close(blocked)
-			<-r.Context().Done()
+			<-releaseBlocked
 			return
 		}
 		_, _ = io.WriteString(w, "ok")
 	}))
 	defer server.Close()
+	defer close(releaseBlocked)
 	path := filepath.Join(t.TempDir(), "requests.log")
 	logger := NewColabOneOutboundLogger(path, 0)
 	defer logger.Close()
