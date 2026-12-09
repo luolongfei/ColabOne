@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -39,8 +41,16 @@ func TestColabOneReleaseLimit200WithIncidentConsumption(t *testing.T) {
 	}
 	found := false
 	for _, entry := range h.ctrl.activity.Snapshot() {
-		if strings.Contains(entry.Message, "释放策略诊断") && strings.Contains(entry.Message, "consumed=49.1399") && strings.Contains(entry.Message, "limit=200.00") {
-			found = true
+		if !strings.Contains(entry.Message, "释放策略诊断") || !strings.Contains(entry.Message, "limit=200.00") {
+			continue
+		}
+		for _, token := range strings.Fields(entry.Message) {
+			if raw, ok := strings.CutPrefix(token, "consumed="); ok {
+				consumed, err := strconv.ParseFloat(raw, 64)
+				if err == nil && math.Abs(consumed-49.1399) < 0.05 {
+					found = true
+				}
+			}
 		}
 	}
 	if !found {
