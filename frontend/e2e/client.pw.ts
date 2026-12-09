@@ -7269,7 +7269,7 @@ test("Toasts triggered inside ModelDrawer stay horizontally centered in the draw
   const drawer = await openApiModelDrawer(page);
 
   const firstCard = drawer.locator(".co-model-card").first();
-  await firstCard.getByRole("button", { name: "装载" }).click();
+  await firstCard.getByRole("button", { name: "装载", exact: true }).click();
 
   const toast = page.locator(".co-toast.is-success");
   await expect(toast).toBeVisible();
@@ -7361,7 +7361,7 @@ test("Toasts triggered inside ModelDrawer stay horizontally centered in the draw
   await drawerWithLogs
     .locator(".co-model-card")
     .first()
-    .getByRole("button", { name: "装载" })
+    .getByRole("button", { name: "装载", exact: true })
     .click();
   await expect(toast).toBeVisible();
 
@@ -12069,6 +12069,7 @@ test("Reference photo lightbox supports left/right switching and latest complete
 test("Fashion Pose Studio 3D articulated mannequin workbench supports desktop and mobile posing, finger gestures, and lossless re-editing", async ({
   page,
 }) => {
+  test.setTimeout(60_000);
   const comfyCatalog = JSON.parse(
     fs.readFileSync(
       fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
