@@ -3024,9 +3024,115 @@ watch(
   }
 }
 
+@media (max-width: 680px) {
+  :global(body .ant-modal-wrap.co-model-studio-modal-wrap .ant-modal .ant-modal-header) {
+    padding: 12px 14px 8px 14px !important;
+  }
+
+  :global(body .ant-modal-wrap.co-model-studio-modal-wrap .ant-modal .ant-modal-body) {
+    padding: 8px 14px 12px !important;
+  }
+
+  .co-ms-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 7px;
+    padding-right: 0;
+  }
+
+  .co-ms-head-left {
+    padding-right: 34px;
+    font-size: 14.5px;
+    line-height: 1.3;
+    min-width: 0;
+  }
+
+  .co-ms-head-right {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 6px;
+    width: 100%;
+    padding-bottom: 1px;
+  }
+
+  .co-ms-head-right::-webkit-scrollbar {
+    display: none;
+  }
+
+  .co-ms-head-right > * {
+    flex-shrink: 0;
+  }
+}
+
+@media (pointer: coarse) and (max-height: 540px) and (min-width: 681px) {
+  :global(body .ant-modal-wrap.co-model-studio-modal-wrap .ant-modal .ant-modal-header) {
+    padding: 8px 42px 6px 14px !important;
+  }
+
+  :global(body .ant-modal-wrap.co-model-studio-modal-wrap .ant-modal .ant-modal-body) {
+    padding: 6px 14px 10px !important;
+  }
+
+  .co-ms-head {
+    flex-wrap: nowrap;
+    gap: 8px;
+    padding-right: 0;
+  }
+
+  .co-ms-head-left {
+    flex-shrink: 0;
+    font-size: 14px;
+  }
+
+  .co-ms-head-right {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    min-width: 0;
+  }
+
+  .co-ms-head-right::-webkit-scrollbar {
+    display: none;
+  }
+
+  .co-ms-head-right > * {
+    flex-shrink: 0;
+  }
+}
+
 @media (max-width: 680px), (pointer: coarse) and (max-height: 540px) {
+  .co-ms-root {
+    gap: 8px;
+  }
+
   .co-ms-step-scroll {
     padding-right: 0;
+    scrollbar-gutter: auto;
+  }
+
+  .co-ms-footer {
+    gap: 6px 8px;
+    padding-top: 8px;
+  }
+
+  .co-ms-footer :deep(.ant-btn) {
+    padding-inline: 10px;
+    font-size: 13px;
+  }
+
+  .co-ms-footer-left,
+  .co-ms-footer-right {
+    gap: 6px;
+  }
+
+  .co-ms-footer-right {
+    flex: 1 1 auto;
+    justify-content: flex-end;
   }
 }
 

@@ -1098,4 +1098,19 @@ onBeforeUnmount(() => {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+@media (max-width: 680px), (pointer: coarse) and (max-height: 540px) {
+  .co-ae-footer {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    padding-top: 8px;
+  }
+
+  .co-ae-footer-right {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+    flex: 1 1 auto;
+  }
+}
 </style>

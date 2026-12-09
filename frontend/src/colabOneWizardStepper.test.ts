@@ -5,6 +5,16 @@ import ColabOneWizardStepper, {
   type ColabOneWizardStepItem,
 } from "./ColabOneWizardStepper.vue";
 
+async function readLocalSource(relPath: string): Promise<string> {
+  const fsSpecifier = "node:fs";
+  const { readFileSync } = (await import(
+    /* @vite-ignore */ fsSpecifier
+  )) as unknown as {
+    readFileSync: (path: URL, encoding: string) => string;
+  };
+  return readFileSync(new URL(relPath, import.meta.url), "utf8");
+}
+
 const noopRenderer = createRenderer<object, object>({
   patchProp() {},
   insert() {},
@@ -72,6 +82,64 @@ describe("ColabOneWizardStepper", () => {
     // Optional label renders cleanly inline
     expect(html).toContain("co-wizard-step-opt");
     expect(html).toContain("可选");
+
+    // Compact mobile summary reflects the active step index, total, busy state, and subtitle
+    expect(html).toContain('data-testid="cast-stepper-mobile-summary"');
+    const summaryClasses = extractClassSets(html, "co-wizard-mobile-summary");
+    expect(summaryClasses).toHaveLength(1);
+    expect(summaryClasses[0].has("is-busy")).toBe(true);
+    expect(html).toContain("2/4");
+    expect(html).toContain("正在生成候选...");
+  });
+
+  it("surfaces optional label in mobile summary when active step is optional and omits summary when empty", async () => {
+    const optionalSteps: ColabOneWizardStepItem[] = [
+      { id: "hero", title: "设定与主定妆", subtitle: "已选主图", done: true },
+      { id: "views", title: "多视角与微调", subtitle: "锁脸扩图与画廊", optional: true },
+      { id: "voice", title: "配音与保存", subtitle: "中文 · 少年" },
+    ];
+    const htmlOpt = await renderToString(
+      createSSRApp({
+        render: () =>
+          h(ColabOneWizardStepper as Component, {
+            steps: optionalSteps,
+            activeId: "views",
+            testId: "anime-cast-stepper",
+          }),
+      }),
+    );
+    expect(htmlOpt).toContain('data-testid="anime-cast-stepper-mobile-summary"');
+    expect(htmlOpt).toContain("co-wizard-mobile-opt");
+    expect(htmlOpt).toContain("2/3");
+    expect(htmlOpt).toContain("锁脸扩图与画廊");
+
+    const plainSteps: ColabOneWizardStepItem[] = [
+      { id: "media", title: "导入与裁剪", done: true },
+      { id: "save", title: "保存音色" },
+    ];
+    const htmlPlain = await renderToString(
+      createSSRApp({
+        render: () =>
+          h(ColabOneWizardStepper as Component, {
+            steps: plainSteps,
+            activeId: "save",
+            compact: true,
+          }),
+      }),
+    );
+    expect(htmlPlain).not.toContain("co-wizard-mobile-summary");
+  });
+
+  it("keeps mobile horizontal layout, connector geometry, specificity reset, and hover guard in CSS", async () => {
+    const src = await readLocalSource("./ColabOneWizardStepper.vue");
+    expect(src).toContain("@container (max-width: 680px)");
+    expect(src).toContain(".co-wizard-step-item:not(:first-child)");
+    expect(src).toContain("grid-auto-flow: column;");
+    expect(src).toContain("left: calc(50% + 16px);");
+    expect(src).toContain("right: calc(-50% + 16px);");
+    expect(src).toContain("box-sizing: border-box;");
+    expect(src).toContain("@media (hover: hover)");
+    expect(src).toContain("@media (pointer: coarse) and (max-height: 540px)");
   });
 
   it("supports compact sizing and removes spinner once idle", async () => {

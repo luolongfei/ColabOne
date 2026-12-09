@@ -3197,3 +3197,189 @@ test("mobile web workflow 3D mannequin loader repairs CSS preload failure, class
     }
   }
 });
+
+test("mobile 2D Anime studio modals render compact horizontal steppers with progress connectors and ample scroll body", async ({
+  browser,
+}) => {
+  const catalog = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
+      "utf8",
+    ),
+  );
+  const animeTemplate = (catalog.templates || []).find(
+    (item: any) => item.id === "anime-drama-2d",
+  );
+  expect(animeTemplate).toBeTruthy();
+
+  const snapshot = makeBaseSnapshot(true);
+  (snapshot as any).workflows = [
+    { ...animeTemplate, built_in: true, source: "builtin" },
+  ];
+  (snapshot as any).tts_engines = catalog.tts_engines || [];
+
+  for (const vp of [
+    { width: 360, height: 740, minMainH: 340 },
+    { width: 390, height: 844, minMainH: 440 },
+    { width: 430, height: 932, minMainH: 520 },
+  ]) {
+    const mobileCtx = await browser.newContext({
+      viewport: { width: vp.width, height: vp.height },
+      isMobile: true,
+      hasTouch: true,
+      locale: "zh-CN",
+    });
+    const page = await mobileCtx.newPage();
+    try {
+      await page.route("**/api/**", async (route) => {
+        const u = route.request().url();
+        if (u.includes("/api/web/auth/status")) {
+          return route.fulfill({
+            json: { authenticated: true, role: "owner", auth_required: false },
+          });
+        }
+        if (u.includes("/api/snapshot")) {
+          return route.fulfill({ json: snapshot });
+        }
+        return route.fulfill({ json: { ok: true, items: [], providers: [] } });
+      });
+
+      await page.goto("/", { waitUntil: "networkidle" });
+      await page
+        .getByTestId("mobile-bottom-nav")
+        .getByRole("button", { name: /ComfyUI|工作流/ })
+        .click();
+      const animeCard = page.getByText("2D 动漫 / 漫剧工坊").first();
+      await expect(animeCard).toBeVisible();
+      await animeCard.click();
+
+      const assertMobileWizardModal = async (
+        wrapSelector: string,
+        stepperTestId: string,
+        step2TestId: string,
+        mainSelector: string,
+      ) => {
+        const wrap = page.locator(wrapSelector);
+        await expect(wrap.locator(".ant-modal-content")).toBeVisible();
+        await expect
+          .poll(async () =>
+            wrap.evaluate((el) => {
+              const c = el.querySelector<HTMLElement>(".ant-modal-content");
+              if (!c || c.clientWidth < 200) return false;
+              return Math.abs(c.getBoundingClientRect().width - c.clientWidth) <= 1;
+            }),
+          )
+          .toBe(true);
+        await expect(
+          wrap.getByTestId(`${stepperTestId}-mobile-summary`),
+        ).toBeVisible();
+
+        const measure = () =>
+          wrap.evaluate(
+            (el, { mainSel }) => {
+              const content = el.querySelector<HTMLElement>(".ant-modal-content")!;
+              const frame = el.querySelector<HTMLElement>(".co-wizard-stepper-frame")!;
+              const main = el.querySelector<HTMLElement>(mainSel)!;
+              const summary = el.querySelector<HTMLElement>(
+                ".co-wizard-mobile-summary",
+              );
+              const items = Array.from(
+                el.querySelectorAll<HTMLElement>(".co-wizard-step-item"),
+              ).map((item) => {
+                const r = item.getBoundingClientRect();
+                const badge = item
+                  .querySelector<HTMLElement>(".co-wizard-step-badge")!
+                  .getBoundingClientRect();
+                const conn = item.querySelector<HTMLElement>(
+                  ".co-wizard-step-connector",
+                );
+                const connRect = conn?.getBoundingClientRect();
+                return {
+                  top: Math.round(r.top),
+                  width: Math.round(r.width),
+                  badgeTop: Math.round(badge.top),
+                  badgeCenterY: badge.top + badge.height / 2,
+                  padLeft: getComputedStyle(item).paddingLeft,
+                  hasConnector: Boolean(conn),
+                  connVisible: conn
+                    ? getComputedStyle(conn).display !== "none" &&
+                      (connRect?.width || 0) >= 16
+                    : false,
+                  connCenterY: connRect
+                    ? connRect.top + connRect.height / 2
+                    : 0,
+                  connFilled: conn ? conn.classList.contains("is-filled") : false,
+                };
+              });
+              return {
+                stepperH: Math.round(frame.getBoundingClientRect().height),
+                mainH: Math.round(main.getBoundingClientRect().height),
+                summaryText: summary?.textContent?.trim() || "",
+                docOverflowX:
+                  document.documentElement.scrollWidth - window.innerWidth,
+                modalOverflowX: Math.round(
+                  content.scrollWidth - content.clientWidth,
+                ),
+                items,
+              };
+            },
+            { mainSel: mainSelector },
+          );
+
+        const s1 = await measure();
+        expect(s1.items).toHaveLength(3);
+        expect(s1.stepperH).toBeLessThanOrEqual(92);
+        expect(s1.mainH).toBeGreaterThanOrEqual(vp.minMainH);
+        expect(s1.docOverflowX).toBeLessThanOrEqual(1);
+        expect(s1.modalOverflowX).toBeLessThanOrEqual(1);
+        expect(s1.summaryText).toContain("1/3");
+
+        // All 3 steps align on one horizontal row with equal padding & visible progress connectors
+        for (let i = 0; i < s1.items.length; i++) {
+          expect(Math.abs(s1.items[i].top - s1.items[0].top)).toBeLessThanOrEqual(2);
+          expect(Math.abs(s1.items[i].badgeTop - s1.items[0].badgeTop)).toBeLessThanOrEqual(2);
+          expect(Math.abs(s1.items[i].width - s1.items[0].width)).toBeLessThanOrEqual(2);
+          expect(s1.items[i].padLeft).toBe(s1.items[0].padLeft);
+          if (i < s1.items.length - 1) {
+            expect(s1.items[i].connVisible).toBe(true);
+            expect(
+              Math.abs(s1.items[i].connCenterY - s1.items[i].badgeCenterY),
+            ).toBeLessThanOrEqual(1.5);
+          }
+        }
+
+        // Switching to Step 2 fills the first connector and updates the mobile summary strip
+        await wrap.getByTestId(step2TestId).click();
+        const s2 = await measure();
+        expect(s2.summaryText).toContain("2/3");
+        expect(s2.items[0].connFilled).toBe(true);
+        expect(s2.docOverflowX).toBeLessThanOrEqual(1);
+        expect(s2.modalOverflowX).toBeLessThanOrEqual(1);
+      };
+
+      // 1. Anime Cast Studio modal
+      await page.getByTestId("anime-open-cast-btn").click();
+      await assertMobileWizardModal(
+        ".co-anime-cast-modal-wrap",
+        "anime-cast-stepper",
+        "anime-cast-step-views",
+        ".co-anime-cast-main",
+      );
+      await page.locator(".co-anime-cast-modal-wrap .ant-modal-close").click();
+
+      // 2. Anime Storyboard Studio modal
+      await page.getByTestId("anime-open-storyboard-btn").click();
+      await assertMobileWizardModal(
+        ".co-anime-sb-modal-wrap",
+        "anime-sb-stepper",
+        "anime-sb-step-shots",
+        ".co-anime-sb-main",
+      );
+      await expect(
+        page.locator(".co-anime-sb-modal-wrap .co-sb-step-progress-pill"),
+      ).toBeHidden();
+    } finally {
+      await mobileCtx.close();
+    }
+  }
+});

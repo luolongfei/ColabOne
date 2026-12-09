@@ -143,6 +143,12 @@ const submitting = ref(false);
 type StoryboardWizardStepId = "script" | "shots" | "render";
 const currentStep = ref<StoryboardWizardStepId>("script");
 const scrollBodyRef = ref<HTMLElement | null>(null);
+const sbMainScrollRef = ref<HTMLElement | null>(null);
+
+function scrollStoryboardToTop() {
+  scrollBodyRef.value?.scrollTo?.({ top: 0, behavior: "smooth" });
+  sbMainScrollRef.value?.scrollTo?.({ top: 0, behavior: "smooth" });
+}
 const projectsDrawerOpen = ref(false);
 const projectSearchQuery = ref("");
 let loadProjectReqId = 0;
@@ -499,7 +505,7 @@ const isLastStep = computed(
 function goToStep(stepId: string) {
   currentStep.value =
     stepId === "shots" || stepId === "render" ? stepId : "script";
-  scrollBodyRef.value?.scrollTo?.({ top: 0, behavior: "smooth" });
+  scrollStoryboardToTop();
 }
 
 function goPrevStep() {
@@ -724,7 +730,7 @@ function handleNewProject(closeDrawer = false) {
   if (closeDrawer) {
     projectsDrawerOpen.value = false;
   }
-  scrollBodyRef.value?.scrollTo?.({ top: 0, behavior: "smooth" });
+  scrollStoryboardToTop();
 }
 
 async function handleSaveProject(silent = false): Promise<ColabOneAnimeProjectRecord | null> {
@@ -1566,8 +1572,10 @@ async function handleSyncAndRenderEpisode() {
         @select="goToStep"
       />
 
-      <!-- Compact Episode Context Bar -->
-      <header class="co-anime-sb-topbar">
+      <!-- Scrollable Region on Mobile (Episode Context Bar + Step Content); Desktop keeps Bar Fixed -->
+      <div ref="sbMainScrollRef" class="co-anime-sb-main">
+        <!-- Compact Episode Context Bar -->
+        <header class="co-anime-sb-topbar">
         <div class="co-anime-sb-proj-controls">
           <span
             class="co-sb-mode-pill"
@@ -2724,6 +2732,7 @@ async function handleSyncAndRenderEpisode() {
           @change="onCustomBgmUploadChange"
         />
       </div>
+      </div>
 
       <!-- Pinned Stepper Footer -->
       <footer class="co-anime-sb-footer">
@@ -3413,6 +3422,16 @@ async function handleSyncAndRenderEpisode() {
   overflow: hidden;
 }
 
+.co-anime-sb-main {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
 .co-anime-sb-topbar {
   display: flex;
   align-items: center;
@@ -3992,6 +4011,149 @@ async function handleSyncAndRenderEpisode() {
   }
 }
 
+@media (max-width: 680px) {
+  :global(body .ant-modal-wrap.co-anime-sb-modal-wrap .ant-modal .ant-modal-header) {
+    padding: 12px 14px 8px 14px !important;
+  }
+
+  :global(body .ant-modal-wrap.co-anime-sb-modal-wrap .ant-modal .ant-modal-body) {
+    padding: 8px 14px 12px !important;
+  }
+
+  .co-sb-modal-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 7px;
+    padding-right: 0;
+  }
+
+  .co-sb-modal-head-left {
+    padding-right: 34px;
+    font-size: 14.5px;
+    line-height: 1.3;
+    min-width: 0;
+  }
+
+  .co-sb-modal-head-actions {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 6px;
+    width: 100%;
+    padding-bottom: 1px;
+  }
+
+  .co-sb-modal-head-actions::-webkit-scrollbar {
+    display: none;
+  }
+
+  .co-sb-modal-head-actions > * {
+    flex-shrink: 0;
+  }
+}
+
+@media (pointer: coarse) and (max-height: 540px) and (min-width: 681px) {
+  :global(body .ant-modal-wrap.co-anime-sb-modal-wrap .ant-modal .ant-modal-header) {
+    padding: 8px 42px 6px 14px !important;
+  }
+
+  :global(body .ant-modal-wrap.co-anime-sb-modal-wrap .ant-modal .ant-modal-body) {
+    padding: 6px 14px 10px !important;
+  }
+
+  .co-sb-modal-head {
+    flex-wrap: nowrap;
+    gap: 8px;
+    padding-right: 0;
+  }
+
+  .co-sb-modal-head-left {
+    flex-shrink: 0;
+    font-size: 14px;
+  }
+
+  .co-sb-modal-head-actions {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    min-width: 0;
+  }
+
+  .co-sb-modal-head-actions::-webkit-scrollbar {
+    display: none;
+  }
+
+  .co-sb-modal-head-actions > * {
+    flex-shrink: 0;
+  }
+}
+
+@media (max-width: 680px), (pointer: coarse) and (max-height: 540px) {
+  .co-anime-sb-shell {
+    gap: 8px;
+  }
+
+  .co-anime-sb-main {
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    gap: 10px;
+  }
+
+  .co-anime-sb-scroll-body {
+    flex: 0 0 auto;
+    overflow: visible;
+    padding-right: 0;
+    scrollbar-gutter: auto;
+  }
+
+  .co-anime-sb-topbar {
+    padding-bottom: 8px;
+    gap: 6px 8px;
+  }
+
+  .co-anime-sb-proj-controls {
+    width: 100%;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+
+  .co-anime-sb-title-input {
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
+  }
+
+  .co-sb-step-progress-pill {
+    display: none;
+  }
+
+  .co-anime-sb-footer {
+    gap: 6px 8px;
+    padding-top: 8px;
+  }
+
+  .co-anime-sb-footer :deep(.ant-btn) {
+    padding-inline: 10px;
+    font-size: 13px;
+  }
+
+  .co-anime-sb-footer-left,
+  .co-anime-sb-footer-right {
+    gap: 6px;
+  }
+
+  .co-anime-sb-footer-right {
+    flex: 1 1 auto;
+    justify-content: flex-end;
+  }
+}
+
 @media (max-width: 560px) {
   .co-anime-sb-core-row,
   .co-anime-sb-global-advanced,
@@ -3999,13 +4161,11 @@ async function handleSyncAndRenderEpisode() {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .co-anime-sb-proj-controls,
   .co-anime-sb-top-actions {
     width: 100%;
   }
 
-  .co-anime-sb-project-select,
-  .co-anime-sb-title-input {
+  .co-anime-sb-project-select {
     flex: 1 1 100%;
     width: 100%;
   }

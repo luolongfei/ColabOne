@@ -203,6 +203,16 @@ const advancedPromptOpen = ref(false);
 const advancedVoiceOpen = ref(false);
 const currentStep = ref<CastWizardStepId>("hero");
 const editorBodyRef = ref<HTMLElement | null>(null);
+const castMainScrollRef = ref<HTMLElement | null>(null);
+
+function scrollEditorToTop() {
+  if (editorBodyRef.value) {
+    editorBodyRef.value.scrollTop = 0;
+  }
+  if (castMainScrollRef.value) {
+    castMainScrollRef.value.scrollTop = 0;
+  }
+}
 const libraryDrawerOpen = ref(false);
 const drawerCategory = ref<ColabOneAnimeCastCategory>("character");
 let suppressedCategoryTarget: ColabOneAnimeCastCategory | null = null;
@@ -713,9 +723,7 @@ const canQuickSave = computed(
 function goToStep(stepId: CastWizardStepId) {
   if (!wizardSteps.value.some((s) => s.id === stepId)) return;
   currentStep.value = stepId;
-  if (editorBodyRef.value) {
-    editorBodyRef.value.scrollTop = 0;
-  }
+  scrollEditorToTop();
 }
 
 function goPrevStep() {
@@ -1068,9 +1076,7 @@ function resetDraft(category: ColabOneAnimeCastCategory = activeCategory.value) 
   viewUploadRole.value =
     category === "scene" ? "scene_wide" : category === "prop" ? "prop_main" : "front";
   currentStep.value = "hero";
-  if (editorBodyRef.value) {
-    editorBodyRef.value.scrollTop = 0;
-  }
+  scrollEditorToTop();
   refreshOfflineInspirations();
 }
 
@@ -1122,9 +1128,7 @@ async function selectCastItem(item: ColabOneAnimeCastRecord) {
         ? "prop_main"
         : "front";
   currentStep.value = "views";
-  if (editorBodyRef.value) {
-    editorBodyRef.value.scrollTop = 0;
-  }
+  scrollEditorToTop();
 
   const hydrated: Array<ColabOneAnimeCastImageItem & { data_url?: string }> = [];
   for (const img of item.images || []) {
@@ -2100,8 +2104,10 @@ function filterVoicePresetOption(
         @select="(id) => goToStep(id as CastWizardStepId)"
       />
 
-      <!-- Compact Category & Mode Strip -->
-      <div class="co-anime-cast-toolbar">
+      <!-- Scrollable Region on Mobile (Toolbar + Step Content); Desktop keeps Toolbar Fixed -->
+      <div ref="castMainScrollRef" class="co-anime-cast-main">
+        <!-- Compact Category & Mode Strip -->
+        <div class="co-anime-cast-toolbar">
         <div class="co-ac-toolbar-left">
           <div class="co-anime-cast-tabs" role="tablist">
             <button
@@ -3195,6 +3201,7 @@ function filterVoicePresetOption(
             </template>
         </div>
       </section>
+      </div>
 
       <div class="co-anime-editor-footer">
         <AButton @click="emit('update:open', false)">关闭</AButton>
@@ -3871,6 +3878,16 @@ function filterVoicePresetOption(
 }
 
 .co-anime-cast-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.co-anime-cast-main {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -5293,6 +5310,165 @@ function filterVoicePresetOption(
   }
 
   .co-ac-insp-filter-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 680px) {
+  :global(body .ant-modal-wrap.co-anime-cast-modal-wrap .ant-modal .ant-modal-header) {
+    padding: 12px 14px 8px 14px !important;
+  }
+
+  :global(body .ant-modal-wrap.co-anime-cast-modal-wrap .ant-modal .ant-modal-body) {
+    padding: 8px 14px 12px !important;
+  }
+
+  .co-ac-modal-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 7px;
+    padding-right: 0;
+  }
+
+  .co-ac-modal-head-left {
+    padding-right: 34px;
+    font-size: 14.5px;
+    line-height: 1.3;
+    min-width: 0;
+  }
+
+  .co-ac-modal-head-actions {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 6px;
+    width: 100%;
+    padding-bottom: 1px;
+  }
+
+  .co-ac-modal-head-actions::-webkit-scrollbar {
+    display: none;
+  }
+
+  .co-ac-modal-head-actions > * {
+    flex-shrink: 0;
+  }
+}
+
+@media (pointer: coarse) and (max-height: 540px) and (min-width: 681px) {
+  :global(body .ant-modal-wrap.co-anime-cast-modal-wrap .ant-modal .ant-modal-header) {
+    padding: 8px 42px 6px 14px !important;
+  }
+
+  :global(body .ant-modal-wrap.co-anime-cast-modal-wrap .ant-modal .ant-modal-body) {
+    padding: 6px 14px 10px !important;
+  }
+
+  .co-ac-modal-head {
+    flex-wrap: nowrap;
+    gap: 8px;
+    padding-right: 0;
+  }
+
+  .co-ac-modal-head-left {
+    flex-shrink: 0;
+    font-size: 14px;
+  }
+
+  .co-ac-modal-head-actions {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    min-width: 0;
+  }
+
+  .co-ac-modal-head-actions::-webkit-scrollbar {
+    display: none;
+  }
+
+  .co-ac-modal-head-actions > * {
+    flex-shrink: 0;
+  }
+}
+
+@media (max-width: 680px), (pointer: coarse) and (max-height: 540px) {
+  .co-anime-cast-shell {
+    gap: 8px;
+  }
+
+  .co-anime-cast-main {
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    gap: 8px;
+  }
+
+  .co-anime-cast-editor {
+    flex: 0 0 auto;
+    overflow: visible;
+  }
+
+  .co-ac-step-body {
+    flex: 0 0 auto;
+    overflow: visible;
+    padding-right: 0;
+    scrollbar-gutter: auto;
+  }
+
+  .co-anime-cast-toolbar {
+    padding-bottom: 6px;
+    gap: 6px 8px;
+  }
+
+  .co-ac-toolbar-left {
+    width: 100%;
+    gap: 6px;
+  }
+
+  .co-anime-cast-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    width: 100%;
+    padding-bottom: 1px;
+  }
+
+  .co-anime-cast-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .co-anime-cast-tab {
+    flex-shrink: 0;
+  }
+
+  .co-anime-editor-footer {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    padding-top: 8px;
+  }
+
+  .co-anime-editor-footer :deep(.ant-btn) {
+    padding-inline: 10px;
+    font-size: 13px;
+  }
+
+  .co-ac-footer-right {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+    flex: 1 1 auto;
+  }
+}
+
+@media (max-width: 480px) {
+  .co-ac-wb-meta-row {
     grid-template-columns: minmax(0, 1fr);
   }
 }
