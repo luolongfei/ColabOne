@@ -539,6 +539,87 @@ export interface ComfyStatus {
   error: string;
   canvas?: ComfyCanvasStatus;
 }
+export type ColabOneCompactionMode = "auto" | "prune_only" | "off";
+export type ColabOneCompactionStage =
+  | "cache_hold"
+  | "prune"
+  | "summary"
+  | "truncate"
+  | "inline"
+  | "explicit"
+  | "";
+export type ColabOneCompactionTrigger =
+  | "proactive"
+  | "reactive_overflow"
+  | "reactive_kv_exhausted"
+  | "inline"
+  | "explicit_compact"
+  | "";
+
+export interface ColabOneCompactionPolicy {
+  mode: ColabOneCompactionMode;
+  trigger_pct: number;
+}
+
+export interface ColabOneCompactionStats {
+  total: number;
+  cache_hits: number;
+  saved_tokens_total: number;
+}
+
+export interface ColabOneCompactionPrunedTool {
+  name: string;
+  orig_tokens: number;
+  pruned_tokens: number;
+  preview?: string;
+}
+
+export interface ColabOneCompactionOutlineSegment {
+  index: number;
+  role: string;
+  tokens: number;
+  disposition: "system" | "summarized" | "pruned" | "truncated" | "kept" | string;
+  preview: string;
+}
+
+export interface ColabOneCompactionBeforeOutline {
+  total_messages: number;
+  total_groups: number;
+  roles_count: Record<string, number>;
+  tool_calls_count: number;
+  summarized_groups: number;
+  retained_recent_groups: number;
+  pruned_tools?: ColabOneCompactionPrunedTool[];
+  segments?: ColabOneCompactionOutlineSegment[];
+}
+
+export interface ColabOneCompactionDetail {
+  request_id: string;
+  seq: number;
+  kind: "chat" | "responses" | "compact" | string;
+  endpoint: string;
+  model: string;
+  created_at: number;
+  trigger: ColabOneCompactionTrigger;
+  policy_mode: ColabOneCompactionMode | "inline" | "explicit" | string;
+  header_override: boolean;
+  stage: ColabOneCompactionStage;
+  original_tokens: number;
+  compacted_tokens: number;
+  saved_tokens: number;
+  saved_pct: number;
+  context_length: number;
+  trigger_budget_tokens?: number | null;
+  duration_ms?: number | null;
+  cache_hit: boolean;
+  pruned_tool_outputs_count: number;
+  summarized_groups_count: number;
+  retained_groups_count: number;
+  chunks_count: number;
+  summary_text: string;
+  before_outline?: ColabOneCompactionBeforeOutline | null;
+}
+
 export interface PublicAPIRequestMetric {
   seq: number;
   id: string;
@@ -553,8 +634,13 @@ export interface PublicAPIRequestMetric {
   ttft_ms?: number | null;
   prompt_tokens?: number | null;
   original_prompt_tokens?: number | null;
+  compacted_prompt_tokens?: number | null;
   compacted?: boolean;
-  compaction_stage?: "prune" | "summary" | "truncate" | "inline" | "";
+  compaction_stage?: ColabOneCompactionStage;
+  compaction_trigger?: ColabOneCompactionTrigger;
+  compaction_cache_hit?: boolean;
+  compaction_duration_ms?: number | null;
+  has_compaction_detail?: boolean;
   completion_tokens?: number | null;
   tokens_per_second?: number | null;
   prompt_tokens_per_second?: number | null;
@@ -576,6 +662,8 @@ export interface PublicAPIStatus {
   last_request: number;
   last_tokens_per_second?: number | null;
   avg_tokens_per_second?: number | null;
+  compaction_policy?: ColabOneCompactionPolicy;
+  compaction_stats?: ColabOneCompactionStats;
   recent_requests?: PublicAPIRequestMetric[];
 }
 export interface DriveStatus {
@@ -1281,6 +1369,9 @@ export interface ColabOneSnapshot {
     domain: string;
     has_token: boolean;
     has_key: boolean;
+    compaction_mode?: ColabOneCompactionMode;
+    compaction_trigger_pct?: number;
+    supports_compaction_v2?: boolean;
   };
   comfy_canvas_settings?: {
     mode: "named";

@@ -897,6 +897,104 @@ async function mock(page: any, ready = false, path = "/") {
             if (action === "api.key") {
               return JSON.stringify({ key: "sk-test-privacy-key-999" });
             }
+            if (action === "api.compaction.save") {
+              const mode = payload?.mode || "auto";
+              const trigger_pct = Number(payload?.trigger_pct ?? 75);
+              state.api_settings = {
+                ...(state.api_settings || {
+                  mode: "named",
+                  domain: "",
+                  has_token: false,
+                  has_key: false,
+                }),
+                compaction_mode: mode,
+                compaction_trigger_pct: trigger_pct,
+                supports_compaction_v2: true,
+              };
+              if (state.runtime?.public_api) {
+                state.runtime.public_api.compaction_policy = { mode, trigger_pct };
+              }
+              return JSON.stringify({
+                ok: true,
+                mode,
+                trigger_pct,
+                synced: state.runtime?.state === "ready",
+              });
+            }
+            if (action === "api.compaction.detail") {
+              const custom = (window as any).__compactionDetails?.[payload?.request_id];
+              if (custom) return JSON.stringify(custom);
+              return JSON.stringify({
+                request_id: payload?.request_id || "req-cmp-1",
+                seq: 1,
+                kind: "responses",
+                endpoint: "/v1/responses",
+                model: "test-model",
+                created_at: Math.floor(Date.now() / 1000),
+                trigger: "proactive",
+                policy_mode: "auto",
+                header_override: false,
+                stage: "summary",
+                original_tokens: 28000,
+                compacted_tokens: 6400,
+                saved_tokens: 21600,
+                saved_pct: 77.1,
+                context_length: 32768,
+                trigger_budget_tokens: 24576,
+                duration_ms: 420,
+                cache_hit: false,
+                pruned_tool_outputs_count: 2,
+                summarized_groups_count: 8,
+                retained_groups_count: 3,
+                chunks_count: 2,
+                summary_text:
+                  "## Primary Goal & Constraints\n- Upgrade compaction pipeline safely\n" +
+                  "## Active State & Modified Artifacts\n- server/public_api.py\n" +
+                  "## Verified Findings & Decisions\n- Keep KV cache prefix immutable\n" +
+                  "## Failed Attempts & Dead Ends\n- None\n" +
+                  "## Open Issues & Risks\n- None\n" +
+                  "## Exact Next Step\n- Run offline checks",
+                before_outline: {
+                  total_messages: 18,
+                  total_groups: 11,
+                  roles_count: { system: 1, user: 6, assistant: 6, tool: 5 },
+                  tool_calls_count: 5,
+                  summarized_groups: 8,
+                  retained_recent_groups: 3,
+                  pruned_tools: [
+                    {
+                      name: "run_pytest",
+                      orig_tokens: 3400,
+                      pruned_tokens: 160,
+                      preview: "FAILED tests/test_auth.py::test_refresh",
+                    },
+                  ],
+                  segments: [
+                    {
+                      index: 0,
+                      role: "system",
+                      tokens: 420,
+                      disposition: "system",
+                      preview: "You are Codex.",
+                    },
+                    {
+                      index: 1,
+                      role: "user",
+                      tokens: 900,
+                      disposition: "summarized",
+                      preview: "Upgrade compaction pipeline safely",
+                    },
+                    {
+                      index: 11,
+                      role: "user",
+                      tokens: 220,
+                      disposition: "kept",
+                      preview: "Verify tests now",
+                    },
+                  ],
+                },
+              });
+            }
             if (action === "runtime.start.cancel") {
               if (
                 state.operation?.kind === "runtime_start" &&
@@ -13863,4 +13961,155 @@ test("2D Anime cast, storyboard, and audio library modals clamp cleanly inside v
   // Mobile portrait viewport (390x844): Storyboard scroll body maintains zero horizontal overflow.
   await page.setViewportSize({ width: 390, height: 844 });
   await assertModalFitsViewport(".co-anime-sb-modal-wrap");
+});
+
+test("Public API compaction policy hot-sync, Codex stagger, detail modal, and privacy mask", async ({
+  page,
+}) => {
+  await mock(page, true);
+  await page.evaluate(() => {
+    const s = (window as any).__state;
+    s.runtime.state = "ready";
+    s.runtime.capabilities = ["public_api", "public_api_compaction_v2"];
+    s.runtime.active_options = { context_length: 32768, temperature: 0.7 };
+    s.api_settings = {
+      mode: "named",
+      domain: "https://api.example.com",
+      has_token: true,
+      has_key: true,
+      compaction_mode: "auto",
+      compaction_trigger_pct: 75,
+      supports_compaction_v2: true,
+    };
+    s.runtime.public_api = {
+      state: "ready",
+      enabled: true,
+      mode: "named",
+      url: "https://api.example.com",
+      error: "",
+      streaming: true,
+      checked_at: Math.floor(Date.now() / 1000),
+      requests: 2,
+      active: 0,
+      completed: 2,
+      failed: 0,
+      last_request: Math.floor(Date.now() / 1000),
+      compaction_policy: { mode: "auto", trigger_pct: 75 },
+      compaction_stats: { total: 2, cache_hits: 1, saved_tokens_total: 42000 },
+      recent_requests: [
+        {
+          seq: 2,
+          id: "req-cmp-2",
+          kind: "responses",
+          endpoint: "/v1/responses",
+          model: "test-model",
+          stream: true,
+          state: "completed",
+          started_at: Math.floor(Date.now() / 1000) - 5,
+          duration_ms: 1450,
+          ttft_ms: 480,
+          prompt_tokens: 6400,
+          original_prompt_tokens: 28000,
+          compacted: true,
+          compaction_stage: "summary",
+          compaction_trigger: "proactive",
+          compaction_cache_hit: false,
+          compaction_duration_ms: 420,
+          has_compaction_detail: true,
+          completion_tokens: 180,
+          tokens_per_second: 62.5,
+          prompt_tokens_per_second: 910.0,
+        },
+      ],
+    };
+  });
+  await navItem(page, "对外 API").click();
+
+  // 1. Policy panel + aggregate stats pill visible; Codex snippet staggers limit at 70% (75% - 5%).
+  const compSection = page.locator(".co-compaction-section");
+  await expect(compSection).toBeVisible();
+  await expect(compSection).toContainText("累计压缩 2 次");
+  await segmentedItem(
+    page.locator('.ant-segmented[aria-label="调用示例语言"]'),
+    "Codex",
+  ).click();
+  await expect(page.locator(".co-api-examples pre")).toContainText(
+    "model_auto_compact_token_limit = 22938",
+  );
+
+  // 2. Adjusting the trigger watermark slider via keyboard ArrowRight hot-syncs 80% -> 85% with
+  //    monotonic token estimates (no 76% dead zone) and live Codex stagger updates.
+  await expect(compSection.locator(".co-compaction-trigger-value")).toContainText("24,576");
+  const sliderHandle = compSection.locator(".ant-slider-handle").first();
+  await expect(sliderHandle).toBeVisible();
+  await sliderHandle.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect
+    .poll(async () =>
+      page.evaluate(() =>
+        (window as any).__calls
+          .filter((c: any) => c.action === "api.compaction.save")
+          .map((c: any) => c.payload?.trigger_pct),
+      ),
+    )
+    .toContain(80);
+  await expect(compSection.locator(".co-compaction-trigger-value")).toContainText("26,214");
+  await expect(page.locator(".co-api-examples pre")).toContainText(
+    "model_auto_compact_token_limit = 24576",
+  );
+  await page.keyboard.press("ArrowRight");
+  await expect
+    .poll(async () =>
+      page.evaluate(() =>
+        (window as any).__calls
+          .filter((c: any) => c.action === "api.compaction.save")
+          .map((c: any) => c.payload?.trigger_pct),
+      ),
+    )
+    .toContain(85);
+  await expect(compSection.locator(".co-compaction-trigger-value")).toContainText("27,852");
+
+  // 3. Switching compaction mode triggers api.compaction.save hot-sync and hides slider on "关闭".
+  await segmentedItem(
+    page.locator('.ant-segmented[aria-label="上下文压缩策略模式"]'),
+    "仅裁剪工具",
+  ).click();
+  await expect
+    .poll(async () =>
+      page.evaluate(() =>
+        (window as any).__calls
+          .filter((c: any) => c.action === "api.compaction.save")
+          .map((c: any) => c.payload?.mode),
+      ),
+    )
+    .toContain("prune_only");
+
+  await segmentedItem(
+    page.locator('.ant-segmented[aria-label="上下文压缩策略模式"]'),
+    "关闭",
+  ).click();
+  await expect(compSection.locator(".co-compaction-slider-row")).toHaveCount(0);
+
+  // 4. Clicking the stage badge opens the centered compaction detail modal with summary & outline tabs.
+  const stageBtn = page.locator(".co-api-compaction-tag-btn").first();
+  await expect(stageBtn).toContainText("结构摘要");
+  await stageBtn.click();
+  const modal = page.locator(".co-compaction-detail-modal .ant-modal-content");
+  await expect(modal).toBeVisible();
+  await expect(modal).toContainText("Primary Goal & Constraints");
+  await expect(modal).toContainText("server/public_api.py");
+
+  // Switch to Pre-Compaction Outline tab.
+  await modal.locator('.ant-tabs-tab:has-text("压缩前上下文轮廓")').click();
+  await expect(modal).toContainText("run_pytest");
+  await expect(modal).toContainText("FAILED tests/test_auth.py::test_refresh");
+
+  // 4. Close modal, enable Privacy Mode, reopen modal -> summary and outline are masked.
+  await modal.locator(".ant-modal-close").click();
+  await expect(modal).toBeHidden();
+  await page.getByTestId("nav-privacy-toggle").click();
+  await stageBtn.click();
+  await expect(modal).toBeVisible();
+  await expect(modal).toContainText("已开启隐私保护模式");
+  await expect(modal).not.toContainText("server/public_api.py");
 });

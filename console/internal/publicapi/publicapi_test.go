@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -691,6 +692,65 @@ func TestColabOnePublicConfigStrictUnmarshalJSON(t *testing.T) {
 		var cfg ColabOnePublicConfig
 		if err := json.Unmarshal([]byte(bad), &cfg); err == nil {
 			t.Fatalf("expected strict UnmarshalJSON failure for %s", bad)
+		}
+	}
+}
+
+func TestColabOneCompactionPolicyNormalizeAndValidate(t *testing.T) {
+	// Normalize coerces out-of-range and unknown values into safe defaults/bounds.
+	pDefault := NormalizeCompactionPolicy(nil, nil)
+	if pDefault.Mode != CompactionModeAuto || pDefault.TriggerPct != DefaultCompactionTrigger {
+		t.Fatalf("unexpected default policy: %+v", pDefault)
+	}
+	pClampedLow := NormalizeCompactionPolicy(" PRUNE_ONLY ", 10)
+	if pClampedLow.Mode != CompactionModePruneOnly || pClampedLow.TriggerPct != MinCompactionTriggerPct {
+		t.Fatalf("unexpected low clamped policy: %+v", pClampedLow)
+	}
+	pClampedHigh := NormalizeCompactionPolicy("off", float64(99))
+	if pClampedHigh.Mode != CompactionModeOff || pClampedHigh.TriggerPct != MaxCompactionTriggerPct {
+		t.Fatalf("unexpected high clamped policy: %+v", pClampedHigh)
+	}
+	pUnknown := NormalizeCompactionPolicy("weird", true)
+	if pUnknown.Mode != CompactionModeAuto || pUnknown.TriggerPct != DefaultCompactionTrigger {
+		t.Fatalf("unexpected fallback policy: %+v", pUnknown)
+	}
+	pNaN := NormalizeCompactionPolicy("auto", math.NaN())
+	if pNaN.TriggerPct != DefaultCompactionTrigger {
+		t.Fatalf("expected default trigger on NaN, got %+v", pNaN)
+	}
+	pInf := NormalizeCompactionPolicy("auto", math.Inf(1))
+	if pInf.TriggerPct != DefaultCompactionTrigger {
+		t.Fatalf("expected default trigger on +Inf, got %+v", pInf)
+	}
+	pHuge := NormalizeCompactionPolicy("auto", float64(1e20))
+	if pHuge.TriggerPct != MaxCompactionTriggerPct {
+		t.Fatalf("expected clamped max trigger on huge float, got %+v", pHuge)
+	}
+
+	// Validate accepts valid inputs and rejects invalid mode or non-integer/out-of-range trigger_pct.
+	okPolicy, err := ValidateCompactionPolicy(map[string]any{"mode": "prune_only", "trigger_pct": float64(80)})
+	if err != nil || okPolicy.Mode != CompactionModePruneOnly || okPolicy.TriggerPct != 80 {
+		t.Fatalf("ValidateCompactionPolicy valid failed: %+v, %v", okPolicy, err)
+	}
+	okInt32, err := ValidateCompactionPolicy(map[string]any{"mode": "auto", "trigger_pct": int32(65)})
+	if err != nil || okInt32.TriggerPct != 65 {
+		t.Fatalf("ValidateCompactionPolicy int32 failed: %+v, %v", okInt32, err)
+	}
+	for _, bad := range []map[string]any{
+		{"mode": "invalid"},
+		{"mode": 123},
+		{"trigger_pct": 50},
+		{"trigger_pct": 95},
+		{"trigger_pct": 72.5},
+		{"trigger_pct": math.NaN()},
+		{"trigger_pct": math.Inf(1)},
+		{"trigger_pct": math.Inf(-1)},
+		{"trigger_pct": float64(1e20)},
+		{"trigger_pct": true},
+		{"trigger_pct": "75"},
+	} {
+		if _, err := ValidateCompactionPolicy(bad); err == nil {
+			t.Fatalf("expected ValidateCompactionPolicy error for %#v", bad)
 		}
 	}
 }

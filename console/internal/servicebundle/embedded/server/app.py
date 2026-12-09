@@ -36,7 +36,7 @@ from common.live_studio import (
     ColabOneLiveStartRequest,
 )
 from common.models import ModelSpec
-from common.public_api import ColabOnePublicConfig
+from common.public_api import ColabOneCompactionPolicy, ColabOnePublicConfig
 from server.runtime import ColabOneRuntime, ColabOneConflictError, _scrub_secret_text
 
 
@@ -322,6 +322,17 @@ def create_colabone_app(runtime, token, background=False):
     @app.post("/api/v1/public-api/stop", dependencies=auth)
     def public_stop():
         return runtime.public_api.stop()
+
+    @app.post("/api/v1/public-api/compaction", dependencies=auth)
+    def public_compaction_policy(body: ColabOneCompactionPolicy):
+        return runtime.public_api.update_compaction_policy(body.model_dump())
+
+    @app.get("/api/v1/public-api/compaction-detail/{request_id}", dependencies=auth)
+    def public_compaction_detail(request_id: str):
+        try:
+            return runtime.public_api.get_compaction_detail(request_id)
+        except KeyError:
+            raise HTTPException(404, "压缩详情不存在或已过期") from None
 
     @app.post("/api/v1/configure", dependencies=auth)
     def configure(body: ColabOneConfigureRequest):

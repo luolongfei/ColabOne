@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"regexp"
 	"strings"
@@ -24,15 +25,26 @@ const (
 
 	// MaxTunnelTokenLength is the maximum permitted rune length for a pasted tunnel install command or token.
 	MaxTunnelTokenLength = 8000
+
+	// Compaction policy defaults and bounds mirrored with common/public_api.py.
+	CompactionModeAuto       = "auto"
+	CompactionModePruneOnly  = "prune_only"
+	CompactionModeOff        = "off"
+	DefaultCompactionMode    = CompactionModeAuto
+	MinCompactionTriggerPct  = 55
+	MaxCompactionTriggerPct  = 90
+	DefaultCompactionTrigger = 75
 )
 
 // Exact user-facing Chinese error messages preserved for frontend i18n parity.
 var (
-	ErrTunnelTokenAmbiguous = errors.New("请粘贴 Cloudflare 的完整安装命令或唯一的 Tunnel Token")
-	ErrTunnelTokenInvalid   = errors.New("未识别到有效的 Cloudflare Tunnel Token")
-	ErrPublicOriginInvalid  = errors.New("请填写公网 HTTPS 固定域名，例如 api.example.com（不含端口或其他路径，不支持 trycloudflare.com 临时域名）")
-	ErrPublicModeInvalid    = errors.New("已不再支持临时域名，请配置固定域名和 Cloudflare Tunnel Token")
-	ErrAPIKeyInvalid        = errors.New("API Key 格式无效")
+	ErrTunnelTokenAmbiguous     = errors.New("请粘贴 Cloudflare 的完整安装命令或唯一的 Tunnel Token")
+	ErrTunnelTokenInvalid       = errors.New("未识别到有效的 Cloudflare Tunnel Token")
+	ErrPublicOriginInvalid      = errors.New("请填写公网 HTTPS 固定域名，例如 api.example.com（不含端口或其他路径，不支持 trycloudflare.com 临时域名）")
+	ErrPublicModeInvalid        = errors.New("已不再支持临时域名，请配置固定域名和 Cloudflare Tunnel Token")
+	ErrAPIKeyInvalid            = errors.New("API Key 格式无效")
+	ErrCompactionModeInvalid    = errors.New("压缩策略无效，仅支持 auto、prune_only 或 off")
+	ErrCompactionTriggerInvalid = errors.New("触发水位无效，必须在 55% 至 90% 之间")
 )
 
 var (
@@ -285,4 +297,122 @@ func (c ColabOnePublicConfig) String() string {
 // GoString redacts secret fields when formatted with %#v.
 func (c ColabOnePublicConfig) GoString() string {
 	return c.String()
+}
+
+// ColabOneCompactionPolicy defines hot-updatable external API context compaction settings.
+type ColabOneCompactionPolicy struct {
+	Mode       string `json:"mode"`
+	TriggerPct int    `json:"trigger_pct"`
+}
+
+// NormalizeCompactionPolicy coerces arbitrary persisted settings into a valid policy.
+func NormalizeCompactionPolicy(rawMode any, rawTriggerPct any) ColabOneCompactionPolicy {
+	mode := DefaultCompactionMode
+	if s, ok := rawMode.(string); ok {
+		cleaned := strings.ToLower(strings.TrimSpace(s))
+		switch cleaned {
+		case CompactionModeAuto, CompactionModePruneOnly, CompactionModeOff:
+			mode = cleaned
+		}
+	}
+	triggerPct := DefaultCompactionTrigger
+	switch v := rawTriggerPct.(type) {
+	case int:
+		triggerPct = v
+	case int32:
+		triggerPct = int(v)
+	case int64:
+		if v < MinCompactionTriggerPct {
+			triggerPct = MinCompactionTriggerPct
+		} else if v > MaxCompactionTriggerPct {
+			triggerPct = MaxCompactionTriggerPct
+		} else {
+			triggerPct = int(v)
+		}
+	case float64:
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && math.Trunc(v) == v {
+			if v < MinCompactionTriggerPct {
+				triggerPct = MinCompactionTriggerPct
+			} else if v > MaxCompactionTriggerPct {
+				triggerPct = MaxCompactionTriggerPct
+			} else {
+				triggerPct = int(v)
+			}
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			if n < MinCompactionTriggerPct {
+				triggerPct = MinCompactionTriggerPct
+			} else if n > MaxCompactionTriggerPct {
+				triggerPct = MaxCompactionTriggerPct
+			} else {
+				triggerPct = int(n)
+			}
+		}
+	}
+	if triggerPct < MinCompactionTriggerPct {
+		triggerPct = MinCompactionTriggerPct
+	} else if triggerPct > MaxCompactionTriggerPct {
+		triggerPct = MaxCompactionTriggerPct
+	}
+	return ColabOneCompactionPolicy{
+		Mode:       mode,
+		TriggerPct: triggerPct,
+	}
+}
+
+// ValidateCompactionPolicy strictly validates user-supplied compaction settings.
+func ValidateCompactionPolicy(raw map[string]any) (ColabOneCompactionPolicy, error) {
+	out := ColabOneCompactionPolicy{
+		Mode:       DefaultCompactionMode,
+		TriggerPct: DefaultCompactionTrigger,
+	}
+	if raw == nil {
+		return out, nil
+	}
+	if rawMode, exists := raw["mode"]; exists && rawMode != nil {
+		s, ok := rawMode.(string)
+		if !ok {
+			return out, ErrCompactionModeInvalid
+		}
+		cleaned := strings.ToLower(strings.TrimSpace(s))
+		switch cleaned {
+		case CompactionModeAuto, CompactionModePruneOnly, CompactionModeOff:
+			out.Mode = cleaned
+		default:
+			return out, ErrCompactionModeInvalid
+		}
+	}
+	if rawPct, exists := raw["trigger_pct"]; exists && rawPct != nil {
+		var pct int
+		switch v := rawPct.(type) {
+		case int:
+			pct = v
+		case int32:
+			pct = int(v)
+		case int64:
+			if v < MinCompactionTriggerPct || v > MaxCompactionTriggerPct {
+				return out, ErrCompactionTriggerInvalid
+			}
+			pct = int(v)
+		case float64:
+			if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < MinCompactionTriggerPct || v > MaxCompactionTriggerPct {
+				return out, ErrCompactionTriggerInvalid
+			}
+			pct = int(v)
+		case json.Number:
+			n, err := v.Int64()
+			if err != nil || n < MinCompactionTriggerPct || n > MaxCompactionTriggerPct {
+				return out, ErrCompactionTriggerInvalid
+			}
+			pct = int(n)
+		default:
+			return out, ErrCompactionTriggerInvalid
+		}
+		if pct < MinCompactionTriggerPct || pct > MaxCompactionTriggerPct {
+			return out, ErrCompactionTriggerInvalid
+		}
+		out.TriggerPct = pct
+	}
+	return out, nil
 }

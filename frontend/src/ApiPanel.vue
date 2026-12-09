@@ -7,11 +7,15 @@ import {
   Card as ACard,
   Divider as ADivider,
   Input as AInput,
+  Modal as AModal,
   Popconfirm as APopconfirm,
   Segmented as ASegmented,
+  Slider as ASlider,
   Space as ASpace,
   Spin as ASpin,
   Statistic as AStatistic,
+  TabPane as ATabPane,
+  Tabs as ATabs,
   Tag as ATag,
 } from "ant-design-vue";
 import ColabOneCodeBlock from "./ColabOneCodeBlock.vue";
@@ -44,6 +48,7 @@ import {
   PhKey,
   PhPencilSimple,
   PhPlay,
+  PhSlidersHorizontal,
   PhSpeedometer,
   PhStop,
   PhX,
@@ -70,6 +75,10 @@ import {
   COLABONE_AUTO_API_MODEL_ID,
   colabOneModelApiId,
   colabOneModelQuantTag,
+  type ColabOneCompactionDetail,
+  type ColabOneCompactionMode,
+  type ColabOneCompactionStage,
+  type ColabOneCompactionTrigger,
   type PublicAPIRequestMetric,
   type ColabOneSnapshot,
 } from "./types";
@@ -130,7 +139,26 @@ const keyTimer = ref<ReturnType<typeof setTimeout>>();
 let keySeq = 0;
 let unmounted = false;
 const copyTimer = ref<ReturnType<typeof setTimeout>>();
-const copiedField = ref<"" | "url" | "key" | "model" | "auto" | "code">("");
+const copiedField = ref<"" | "url" | "key" | "model" | "auto" | "code" | "summary">("");
+const compactionMode = ref<ColabOneCompactionMode>(
+  props.state.api_settings?.compaction_mode || "auto",
+);
+const compactionTriggerPct = ref<number>(
+  props.state.api_settings?.compaction_trigger_pct ?? 75,
+);
+const compactionSliderDragging = ref(false);
+const savingCompactionPolicy = ref(false);
+let pendingCompactionPolicy: {
+  mode: ColabOneCompactionMode;
+  triggerPct: number;
+} | null = null;
+const compactionDetailOpen = ref(false);
+const compactionDetailLoading = ref(false);
+const compactionDetailError = ref("");
+const compactionDetailReq = ref<PublicAPIRequestMetric | null>(null);
+const compactionDetail = ref<ColabOneCompactionDetail | null>(null);
+const compactionDetailTab = ref<"summary" | "outline">("summary");
+let compactionDetailSeq = 0;
 const editingModelId = ref(false);
 const modelIdDraft = ref("");
 const savingModelId = ref(false);
@@ -161,8 +189,19 @@ const languageOptions: {
 watch(
   () => props.state.api_settings,
   (next) => {
-    if (!next || settingsDirty.value) return;
-    domain.value = next.domain || "";
+    if (!next) return;
+    if (!settingsDirty.value) {
+      domain.value = next.domain || "";
+    }
+    if (!savingCompactionPolicy.value) {
+      if (next.compaction_mode) compactionMode.value = next.compaction_mode;
+      if (
+        !compactionSliderDragging.value &&
+        typeof next.compaction_trigger_pct === "number"
+      ) {
+        compactionTriggerPct.value = next.compaction_trigger_pct;
+      }
+    }
   },
   { deep: true },
 );
@@ -290,13 +329,303 @@ const canEditModelId = computed(
     !props.state.operation &&
     !isLegacyRemoteModelId.value,
 );
+watch(compactionDetailOpen, (isOpen) => {
+  if (!isOpen) {
+    compactionDetailSeq += 1;
+    compactionDetailLoading.value = false;
+    if (copiedField.value === "summary") copiedField.value = "";
+  }
+});
+watch(
+  () => props.loading || compactionMode.value === "off",
+  (blocked) => {
+    if (blocked) compactionSliderDragging.value = false;
+  },
+);
+
+const compactionModeOptions = computed<
+  { value: ColabOneCompactionMode; label: string }[]
+>(() => [
+  { value: "auto", label: t("api.compactionModeAuto") },
+  { value: "prune_only", label: t("api.compactionModePruneOnly") },
+  { value: "off", label: t("api.compactionModeOff") },
+]);
+const supportsCompactionV2 = computed(() => {
+  if (props.state.api_settings?.supports_compaction_v2) return true;
+  return (props.state.runtime.capabilities || []).includes("public_api_compaction_v2");
+});
+const compactionStats = computed(() => api.value?.compaction_stats || null);
+const compactionTriggerEstimatedTokens = computed(() => {
+  const ctx = activeContextTokens.value;
+  const pct = Math.max(55, Math.min(90, Math.round(compactionTriggerPct.value)));
+  const outputReserve = Math.min(Math.max(512, Math.floor(ctx / 5)), 24576);
+  const framingMargin = Math.max(128, Math.min(6144, Math.floor(ctx / 25)));
+  const rawBudget = ctx - outputReserve - framingMargin;
+  const safeCeiling =
+    ctx >= 1024
+      ? Math.max(256, Math.min(ctx - 256, Math.max(Math.floor(ctx / 3), rawBudget)))
+      : Math.max(256, rawBudget);
+  let effectiveCeiling = safeCeiling;
+  if (pct > 75) {
+    const minGenReserve = Math.max(256, Math.min(4096, Math.floor(ctx / 16)));
+    const minFraming = Math.max(128, Math.min(2048, Math.floor(ctx / 50)));
+    const highRaw = ctx - minGenReserve - minFraming;
+    const highCeiling =
+      ctx >= 1024
+        ? Math.max(256, Math.min(ctx - 256, highRaw))
+        : Math.max(256, highRaw);
+    effectiveCeiling = Math.max(safeCeiling, highCeiling);
+  }
+  const watermark = Math.max(256, Math.floor((ctx * pct) / 100));
+  return Math.min(effectiveCeiling, watermark);
+});
+const compactionModeDescription = computed(() => {
+  if (compactionMode.value === "prune_only") return t("api.compactionModePruneOnlyDesc");
+  if (compactionMode.value === "off") return t("api.compactionModeOffDesc");
+  return t("api.compactionModeAutoDesc");
+});
+const compactionParsedSections = computed<{ heading: string; body: string }[]>(() => {
+  const raw = (compactionDetail.value?.summary_text || "").trim();
+  if (!raw) return [];
+  const lines = raw.split(/\r?\n/);
+  const sections: { heading: string; body: string[] }[] = [];
+  for (const line of lines) {
+    const m = /^##\s+(.+)$/.exec(line.trim());
+    if (m) {
+      sections.push({ heading: m[1].trim(), body: [] });
+    } else if (sections.length > 0) {
+      sections[sections.length - 1].body.push(line);
+    } else {
+      sections.push({ heading: "", body: [line] });
+    }
+  }
+  return sections
+    .map((s) => ({ heading: s.heading, body: s.body.join("\n").trim() }))
+    .filter((s) => s.heading || s.body);
+});
+
+function compactionStageLabel(stage?: ColabOneCompactionStage | string): string {
+  switch (stage) {
+    case "cache_hold":
+      return t("api.compactionStageCacheHold");
+    case "prune":
+      return t("api.compactionStagePrune");
+    case "summary":
+      return t("api.compactionStageSummary");
+    case "truncate":
+      return t("api.compactionStageTruncate");
+    case "inline":
+      return t("api.compactionStageInline");
+    case "explicit":
+      return t("api.compactionStageExplicit");
+    default:
+      return t("api.reqCompactedTag");
+  }
+}
+
+function compactionTriggerLabel(trigger?: ColabOneCompactionTrigger | string): string {
+  switch (trigger) {
+    case "proactive":
+      return t("api.compactionTriggerProactive");
+    case "reactive_overflow":
+      return t("api.compactionTriggerReactiveOverflow");
+    case "reactive_kv_exhausted":
+      return t("api.compactionTriggerReactiveKv");
+    case "inline":
+      return t("api.compactionTriggerInline");
+    case "explicit_compact":
+      return t("api.compactionTriggerExplicit");
+    default:
+      return t("api.compactionTriggerProactive");
+  }
+}
+
+function compactionDispositionLabel(disposition: string): string {
+  switch (disposition) {
+    case "system":
+      return t("api.compactionDetailDispositionSystem");
+    case "summarized":
+      return t("api.compactionDetailDispositionSummarized");
+    case "pruned":
+      return t("api.compactionDetailDispositionPruned");
+    case "truncated":
+      return t("api.compactionDetailDispositionTruncated");
+    default:
+      return t("api.compactionDetailDispositionKept");
+  }
+}
+
+function compactionDispositionColor(disposition: string): string {
+  switch (disposition) {
+    case "system":
+      return "blue";
+    case "summarized":
+      return "purple";
+    case "pruned":
+      return "orange";
+    case "truncated":
+      return "red";
+    default:
+      return "green";
+  }
+}
+
+async function persistCompactionPolicy(
+  nextMode: ColabOneCompactionMode,
+  nextTriggerPct: number,
+) {
+  compactionMode.value = nextMode;
+  compactionTriggerPct.value = nextTriggerPct;
+  if (savingCompactionPolicy.value) {
+    pendingCompactionPolicy = { mode: nextMode, triggerPct: nextTriggerPct };
+    return;
+  }
+  savingCompactionPolicy.value = true;
+  let target: { mode: ColabOneCompactionMode; triggerPct: number } | null = {
+    mode: nextMode,
+    triggerPct: nextTriggerPct,
+  };
+  let lastCommittedMode: ColabOneCompactionMode =
+    props.state.api_settings?.compaction_mode || "auto";
+  let lastCommittedPct = props.state.api_settings?.compaction_trigger_pct ?? 75;
+  let toastMessage = "";
+  let errorMessage = "";
+  let didRun = false;
+  try {
+    while (target && !unmounted) {
+      const current = target;
+      target = null;
+      if (
+        current.mode === lastCommittedMode &&
+        current.triggerPct === lastCommittedPct
+      ) {
+        if (pendingCompactionPolicy) {
+          target = pendingCompactionPolicy;
+          pendingCompactionPolicy = null;
+        }
+        continue;
+      }
+      didRun = true;
+      errorMessage = "";
+      try {
+        const res = await colabOneCommand<{ synced?: boolean }>(
+          "api.compaction.save",
+          {
+            mode: current.mode,
+            trigger_pct: current.triggerPct,
+          },
+        );
+        if (unmounted) return;
+        lastCommittedMode = current.mode;
+        lastCommittedPct = current.triggerPct;
+        toastMessage = res?.synced
+          ? t("api.compactionSavedToast")
+          : t("api.compactionSavedLocalToast");
+      } catch (e) {
+        if (!unmounted) {
+          errorMessage = String(e);
+          pendingCompactionPolicy = null;
+          compactionMode.value = lastCommittedMode;
+          compactionTriggerPct.value = lastCommittedPct;
+        }
+        break;
+      }
+      if (pendingCompactionPolicy) {
+        target = pendingCompactionPolicy;
+        pendingCompactionPolicy = null;
+      }
+    }
+  } finally {
+    if (!unmounted) {
+      savingCompactionPolicy.value = false;
+      pendingCompactionPolicy = null;
+    }
+  }
+  if (unmounted || !didRun) return;
+  emit("sync");
+  if (errorMessage) {
+    emit("error", errorMessage);
+  } else if (toastMessage) {
+    emit("notify", toastMessage, "success");
+  }
+}
+
+function onCompactionModeChange(val: string | number) {
+  const nextMode: ColabOneCompactionMode =
+    val === "prune_only" || val === "off" ? val : "auto";
+  if (nextMode === compactionMode.value) return;
+  void persistCompactionPolicy(nextMode, compactionTriggerPct.value);
+}
+
+function onCompactionTriggerChange(val: number | [number, number]) {
+  const pct = Array.isArray(val) ? val[0] : val;
+  compactionSliderDragging.value = true;
+  compactionTriggerPct.value = Math.max(55, Math.min(90, Math.round(pct)));
+}
+
+function onCompactionTriggerAfterChange() {
+  // Ignore spurious VcSlider.onEnd() emissions when no @change occurred since the last commit
+  // (e.g. handle focus/blur or keyboard post-emit onEnd() carrying a stale sValue).
+  if (!compactionSliderDragging.value) return;
+  const target = compactionTriggerPct.value;
+  compactionSliderDragging.value = false;
+  void persistCompactionPolicy(compactionMode.value, target);
+}
+
+function requestCompactedAfterTokens(req: PublicAPIRequestMetric): number | null {
+  if (req.kind === "compact") {
+    return typeof req.compacted_prompt_tokens === "number" &&
+      req.compacted_prompt_tokens > 0
+      ? req.compacted_prompt_tokens
+      : null;
+  }
+  if (typeof req.prompt_tokens === "number" && req.prompt_tokens > 0) {
+    return req.prompt_tokens;
+  }
+  return typeof req.compacted_prompt_tokens === "number" &&
+    req.compacted_prompt_tokens > 0
+    ? req.compacted_prompt_tokens
+    : null;
+}
+
+async function openCompactionDetail(req: PublicAPIRequestMetric) {
+  if (!req.id) return;
+  const seq = ++compactionDetailSeq;
+  if (copiedField.value === "summary") copiedField.value = "";
+  compactionDetailReq.value = req;
+  compactionDetail.value = null;
+  compactionDetailError.value = "";
+  compactionDetailTab.value = "summary";
+  compactionDetailLoading.value = true;
+  compactionDetailOpen.value = true;
+  try {
+    const data = await colabOneCommand<ColabOneCompactionDetail>(
+      "api.compaction.detail",
+      { request_id: req.id },
+    );
+    if (unmounted || seq !== compactionDetailSeq) return;
+    compactionDetail.value = data;
+  } catch (e) {
+    if (unmounted || seq !== compactionDetailSeq) return;
+    compactionDetailError.value = tb(String(e)) || t("api.compactionDetailLoadFailed");
+  } finally {
+    if (!unmounted && seq === compactionDetailSeq) {
+      compactionDetailLoading.value = false;
+    }
+  }
+}
+
 const selectedModel = computed(() => activeApiModelId.value || "YOUR-MODEL-ID");
 const code = computed(() => {
   const id = selectedModel.value;
   const prompt = t("api.samplePrompt");
   if (language.value === "codex") {
     const ctx = activeContextTokens.value;
-    const compactLimit = Math.max(2048, Math.round(ctx * 0.75));
+    const codexRatio =
+      compactionMode.value === "off"
+        ? 0.75
+        : Math.max(0.5, (compactionTriggerPct.value - 5) / 100);
+    const compactLimit = Math.max(2048, Math.round(ctx * codexRatio));
     return `# ~/.codex/config.toml\nmodel = "${id}"\nmodel_provider = "colabone"\nmodel_context_window = ${ctx}\nmodel_auto_compact_token_limit = ${compactLimit}\n\n[model_providers.colabone]\nname = "ColabOne"\nbase_url = "${base.value}"\nenv_key = "COLABONE_API_KEY"\nwire_api = "responses"\nsupports_websockets = false`;
   }
   if (language.value === "python") {
@@ -488,7 +817,7 @@ async function saveModelId(reset = false) {
 
 async function copy(
   value: string,
-  field: "" | "url" | "key" | "model" | "auto" | "code" = "",
+  field: "" | "url" | "key" | "model" | "auto" | "code" | "summary" = "",
 ) {
   const markCopied = () => {
     if (unmounted) return;
@@ -1251,6 +1580,80 @@ onUnmounted(() => {
               <code>Authorization: Bearer</code>{{ t("api.credentialsFootSuffix") }}
             </span>
           </p>
+
+          <ADivider class="co-section-divider" />
+
+          <section class="co-compaction-section" :aria-label="t('api.compactionTitle')">
+            <div class="co-compaction-head">
+              <span class="co-compaction-title">
+                <PhSlidersHorizontal :size="14" weight="duotone" />
+                <span>{{ t("api.compactionTitle") }}</span>
+              </span>
+              <span
+                v-if="compactionStats && compactionStats.total > 0"
+                class="co-compaction-stats-pill co-tabular"
+              >
+                {{
+                  t("api.compactionStatsBadge", {
+                    count: compactionStats.total,
+                    hits: compactionStats.cache_hits,
+                    saved: formatTokenCount(compactionStats.saved_tokens_total),
+                  })
+                }}
+              </span>
+            </div>
+
+            <ASegmented
+              size="small"
+              block
+              :value="compactionMode"
+              :options="compactionModeOptions"
+              :disabled="props.loading || savingCompactionPolicy"
+              :aria-label="t('api.compactionModeAria')"
+              @change="onCompactionModeChange"
+            />
+
+            <p class="co-field-help co-compaction-desc">
+              {{ compactionModeDescription }}
+            </p>
+
+            <div v-if="compactionMode !== 'off'" class="co-compaction-slider-row">
+              <div class="co-compaction-slider-head">
+                <span class="co-field-label">{{ t("api.compactionTriggerLabel") }}</span>
+                <span class="co-compaction-trigger-value co-mono">
+                  {{
+                    t("api.compactionTriggerEstimate", {
+                      pct: compactionTriggerPct,
+                      budget: formatTokenCount(compactionTriggerEstimatedTokens),
+                      ctx: formatTokenCount(activeContextTokens),
+                    })
+                  }}
+                </span>
+              </div>
+              <ASlider
+                :value="compactionTriggerPct"
+                :min="55"
+                :max="90"
+                :step="5"
+                :disabled="props.loading"
+                :tooltip-open="false"
+                :aria-label="t('api.compactionTriggerAria')"
+                @change="onCompactionTriggerChange"
+                @after-change="onCompactionTriggerAfterChange"
+              />
+            </div>
+
+            <p class="co-field-help co-compaction-header-hint">
+              {{ t("api.compactionHeaderHintPrefix") }}
+              <code>X-ColabOne-Auto-Compact</code>{{ t("api.compactionHeaderHintSuffix") }}
+            </p>
+            <p
+              v-if="ready && !supportsCompactionV2"
+              class="co-field-help co-compaction-legacy-hint"
+            >
+              {{ t("api.compactionLegacyHint") }}
+            </p>
+          </section>
         </div>
       </ACard>
 
@@ -1421,22 +1824,41 @@ onUnmounted(() => {
                   <ColabOneTooltip
                     v-if="req.compacted"
                     :title="
-                      req.original_prompt_tokens &&
-                      req.prompt_tokens &&
-                      req.original_prompt_tokens > req.prompt_tokens
+                      (req.original_prompt_tokens &&
+                      requestCompactedAfterTokens(req) != null &&
+                      req.original_prompt_tokens > requestCompactedAfterTokens(req)!
                         ? t('api.reqCompactedTooltip', {
                             before: formatTokenCount(req.original_prompt_tokens),
-                            after: formatTokenCount(req.prompt_tokens),
+                            after: formatTokenCount(requestCompactedAfterTokens(req)!),
                           })
-                        : t('api.reqCompactedGenericTooltip')
+                        : t('api.reqCompactedGenericTooltip')) +
+                      (req.has_compaction_detail && req.id
+                        ? ' · ' + t('api.compactionViewDetailHint')
+                        : '')
                     "
                   >
+                    <button
+                      v-if="req.has_compaction_detail && req.id"
+                      type="button"
+                      class="co-api-compaction-tag-btn"
+                      :aria-label="t('api.compactionViewDetailHint')"
+                      @click="openCompactionDetail(req)"
+                    >
+                      <ATag
+                        color="purple"
+                        :bordered="false"
+                        class="co-api-request-tag is-interactive"
+                      >
+                        {{ compactionStageLabel(req.compaction_stage) }}
+                      </ATag>
+                    </button>
                     <ATag
+                      v-else
                       color="purple"
                       :bordered="false"
                       class="co-api-request-tag"
                     >
-                      {{ t("api.reqCompactedTag") }}
+                      {{ compactionStageLabel(req.compaction_stage) }}
                     </ATag>
                   </ColabOneTooltip>
                   <time class="co-api-request-time co-mono">
@@ -1518,15 +1940,14 @@ onUnmounted(() => {
                     req.compacted &&
                     req.original_prompt_tokens != null &&
                     req.original_prompt_tokens > 0 &&
-                    req.prompt_tokens != null &&
-                    req.prompt_tokens > 0 &&
-                    req.original_prompt_tokens > req.prompt_tokens
+                    requestCompactedAfterTokens(req) != null &&
+                    req.original_prompt_tokens > requestCompactedAfterTokens(req)!
                   "
                 >
                   {{
                     t("api.reqInputCompacted", {
                       before: formatTokenCount(req.original_prompt_tokens),
-                      after: formatTokenCount(req.prompt_tokens),
+                      after: formatTokenCount(requestCompactedAfterTokens(req)!),
                     })
                   }}
                 </span>
@@ -1534,6 +1955,19 @@ onUnmounted(() => {
                   {{
                     t("api.reqInputTokens", {
                       count: formatTokenCount(req.prompt_tokens),
+                    })
+                  }}
+                </span>
+                <span
+                  v-if="
+                    req.compacted &&
+                    req.compaction_duration_ms != null &&
+                    req.compaction_duration_ms >= 0
+                  "
+                >
+                  {{
+                    t("api.compactionDurationChip", {
+                      duration: formatDurationMs(req.compaction_duration_ms),
                     })
                   }}
                 </span>
@@ -1664,6 +2098,246 @@ onUnmounted(() => {
         </details>
       </ACard>
     </div>
+
+    <AModal
+      v-model:open="compactionDetailOpen"
+      centered
+      :footer="null"
+      :width="680"
+      :title="
+        t('api.compactionDetailTitle', {
+          seq: compactionDetail?.seq || compactionDetailReq?.seq || 0,
+        })
+      "
+      class="co-compaction-detail-modal"
+    >
+      <div v-if="compactionDetailLoading" class="co-compaction-detail-loading">
+        <ASpin />
+        <span>{{ t("api.compactionDetailLoading") }}</span>
+      </div>
+      <AAlert
+        v-else-if="compactionDetailError"
+        type="error"
+        show-icon
+        :message="compactionDetailError"
+      />
+      <div v-else-if="compactionDetail" class="co-compaction-detail-body">
+        <div class="co-compaction-kpi-grid co-tabular">
+          <div class="co-compaction-kpi">
+            <span class="co-compaction-kpi-label">{{
+              t("api.compactionDetailMetricRatio")
+            }}</span>
+            <strong class="co-compaction-kpi-val co-mono">
+              {{
+                t("api.reqInputCompacted", {
+                  before: formatTokenCount(compactionDetail.original_tokens),
+                  after: formatTokenCount(compactionDetail.compacted_tokens),
+                })
+              }}
+            </strong>
+            <span class="co-compaction-kpi-sub">
+              {{
+                t("api.compactionDetailMetricSaved", {
+                  pct: Number(compactionDetail.saved_pct ?? 0).toFixed(1),
+                  saved: formatTokenCount(compactionDetail.saved_tokens),
+                })
+              }}
+            </span>
+          </div>
+
+          <div class="co-compaction-kpi">
+            <span class="co-compaction-kpi-label">{{
+              t("api.compactionDetailMetricStage")
+            }}</span>
+            <strong class="co-compaction-kpi-val">
+              {{ compactionStageLabel(compactionDetail.stage) }}
+            </strong>
+            <span class="co-compaction-kpi-sub">
+              {{ compactionTriggerLabel(compactionDetail.trigger) }}
+              <template v-if="compactionDetail.header_override">
+                · {{ t("api.compactionDetailHeaderOverride") }}
+              </template>
+            </span>
+          </div>
+
+          <div class="co-compaction-kpi">
+            <span class="co-compaction-kpi-label">{{
+              t("api.compactionDetailMetricCache")
+            }}</span>
+            <strong class="co-compaction-kpi-val">
+              {{
+                compactionDetail.cache_hit
+                  ? t("api.compactionDetailCacheHit")
+                  : t("api.compactionDetailCacheMiss")
+              }}
+            </strong>
+            <span
+              v-if="compactionDetail.chunks_count > 0"
+              class="co-compaction-kpi-sub"
+            >
+              {{
+                t("api.compactionDetailChunks", {
+                  count: compactionDetail.chunks_count,
+                })
+              }}
+            </span>
+          </div>
+
+          <div class="co-compaction-kpi">
+            <span class="co-compaction-kpi-label">{{
+              t("api.compactionDetailMetricDuration")
+            }}</span>
+            <strong class="co-compaction-kpi-val co-mono">
+              {{
+                compactionDetail.duration_ms != null
+                  ? formatDurationMs(compactionDetail.duration_ms)
+                  : "--"
+              }}
+            </strong>
+            <span class="co-compaction-kpi-sub co-mono">
+              ctx {{ formatTokenCount(compactionDetail.context_length) }}
+            </span>
+          </div>
+        </div>
+
+        <AAlert
+          v-if="colabOnePrivacyActive"
+          type="info"
+          show-icon
+          :message="t('api.compactionDetailPrivacyNotice')"
+          class="co-compaction-privacy-alert"
+        />
+
+        <ATabs v-else v-model:activeKey="compactionDetailTab" size="small">
+          <ATabPane key="summary" :tab="t('api.compactionDetailTabSummary')">
+            <div class="co-compaction-summary-toolbar">
+              <AButton
+                v-if="compactionDetail.summary_text"
+                size="small"
+                @click="copy(compactionDetail.summary_text, 'summary')"
+              >
+                <template #icon>
+                  <PhCheck v-if="copiedField === 'summary'" :size="14" />
+                  <PhCopy v-else :size="14" />
+                </template>
+                {{
+                  copiedField === "summary"
+                    ? t("common.copied")
+                    : t("api.compactionDetailCopySummary")
+                }}
+              </AButton>
+            </div>
+            <div v-if="compactionParsedSections.length" class="co-compaction-sections">
+              <div
+                v-for="(sec, sIdx) in compactionParsedSections"
+                :key="sIdx"
+                class="co-compaction-section-card"
+              >
+                <h4 v-if="sec.heading" class="co-compaction-section-heading">
+                  {{ sec.heading }}
+                </h4>
+                <pre class="co-compaction-section-pre">{{ sec.body }}</pre>
+              </div>
+            </div>
+            <p v-else class="co-field-help">
+              {{ t("api.compactionDetailEmptySummary") }}
+            </p>
+          </ATabPane>
+
+          <ATabPane key="outline" :tab="t('api.compactionDetailTabOutline')">
+            <div v-if="compactionDetail.before_outline" class="co-compaction-outline">
+              <p class="co-field-help co-compaction-outline-meta">
+                {{
+                  t("api.compactionDetailOutlineStats", {
+                    messages: compactionDetail.before_outline.total_messages,
+                    groups: compactionDetail.before_outline.total_groups,
+                    summarized: compactionDetail.before_outline.summarized_groups,
+                    retained: compactionDetail.before_outline.retained_recent_groups,
+                    tools: compactionDetail.before_outline.tool_calls_count,
+                  })
+                }}
+              </p>
+
+              <div
+                v-if="compactionDetail.before_outline.pruned_tools?.length"
+                class="co-compaction-outline-block"
+              >
+                <h4 class="co-compaction-subhead">
+                  {{
+                    t("api.compactionDetailPrunedToolsTitle", {
+                      count: compactionDetail.before_outline.pruned_tools.length,
+                    })
+                  }}
+                </h4>
+                <div class="co-compaction-outline-list">
+                  <div
+                    v-for="(pt, pIdx) in compactionDetail.before_outline.pruned_tools"
+                    :key="pIdx"
+                    class="co-compaction-outline-item"
+                  >
+                    <div class="co-compaction-outline-item-top">
+                      <code class="co-mono">{{ pt.name }}</code>
+                      <span class="co-mono co-compaction-outline-tok">
+                        {{
+                          t("api.reqInputCompacted", {
+                            before: formatTokenCount(pt.orig_tokens),
+                            after: formatTokenCount(pt.pruned_tokens),
+                          })
+                        }}
+                      </span>
+                    </div>
+                    <p v-if="pt.preview" class="co-compaction-outline-preview">
+                      {{ pt.preview }}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div
+                v-if="compactionDetail.before_outline.segments?.length"
+                class="co-compaction-outline-block"
+              >
+                <h4 class="co-compaction-subhead">
+                  {{ t("api.compactionDetailSegmentsTitle") }}
+                </h4>
+                <div class="co-compaction-outline-list">
+                  <div
+                    v-for="seg in compactionDetail.before_outline.segments"
+                    :key="`${seg.index}-${seg.role}`"
+                    class="co-compaction-outline-item"
+                  >
+                    <div class="co-compaction-outline-item-top">
+                      <span class="co-compaction-outline-ident">
+                        <span class="co-mono">#{{ seg.index }}</span>
+                        <ATag :bordered="false" class="co-api-request-tag">
+                          {{ seg.role }}
+                        </ATag>
+                        <ATag
+                          :color="compactionDispositionColor(seg.disposition)"
+                          :bordered="false"
+                          class="co-api-request-tag"
+                        >
+                          {{ compactionDispositionLabel(seg.disposition) }}
+                        </ATag>
+                      </span>
+                      <span class="co-mono co-compaction-outline-tok">
+                        ~{{ formatTokenCount(seg.tokens) }}
+                      </span>
+                    </div>
+                    <p v-if="seg.preview" class="co-compaction-outline-preview">
+                      {{ seg.preview }}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <p v-else class="co-field-help">
+              {{ t("api.compactionDetailEmptyOutline") }}
+            </p>
+          </ATabPane>
+        </ATabs>
+      </div>
+    </AModal>
 
     <ModelDrawer
       @model-status="(message) => (modelSwitchStatus = message)"
@@ -2543,5 +3217,247 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+.co-compaction-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.co-compaction-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-compaction-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--co-ink);
+}
+
+.co-compaction-stats-pill {
+  font-size: 11.5px;
+  color: var(--co-muted);
+  background: var(--co-surface-2);
+  border: 1px solid var(--co-border);
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+
+.co-compaction-desc {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.co-compaction-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px 4px;
+  border-radius: var(--co-radius-md);
+  background: var(--co-surface-2);
+  border: 1px solid var(--co-border);
+}
+
+.co-compaction-slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-compaction-trigger-value {
+  font-size: 12px;
+  color: var(--co-ink);
+}
+
+.co-compaction-header-hint,
+.co-compaction-legacy-hint {
+  margin: 0;
+  font-size: 12px;
+}
+
+.co-compaction-legacy-hint {
+  color: var(--co-warning-text, var(--co-muted));
+}
+
+.co-api-compaction-tag-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.co-api-request-tag.is-interactive {
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+}
+
+.co-api-compaction-tag-btn:hover .co-api-request-tag.is-interactive {
+  opacity: 0.82;
+}
+
+.co-compaction-detail-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 28px 12px;
+  color: var(--co-muted);
+}
+
+.co-compaction-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.co-compaction-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.co-compaction-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: var(--co-radius-md);
+  background: var(--co-surface-2);
+  border: 1px solid var(--co-border);
+}
+
+.co-compaction-kpi-label {
+  font-size: 11.5px;
+  color: var(--co-muted);
+}
+
+.co-compaction-kpi-val {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--co-ink);
+  word-break: break-word;
+}
+
+.co-compaction-kpi-sub {
+  font-size: 11.5px;
+  color: var(--co-muted);
+}
+
+.co-compaction-summary-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 8px;
+}
+
+.co-compaction-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.co-compaction-section-card {
+  padding: 10px 12px;
+  border-radius: var(--co-radius-md);
+  background: var(--co-surface-2);
+  border: 1px solid var(--co-border);
+}
+
+.co-compaction-section-heading {
+  margin: 0 0 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--co-ink);
+}
+
+.co-compaction-section-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--co-font-mono, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--co-ink);
+}
+
+.co-compaction-outline {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 380px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.co-compaction-outline-meta {
+  margin: 0;
+}
+
+.co-compaction-subhead {
+  margin: 0 0 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--co-ink);
+}
+
+.co-compaction-outline-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.co-compaction-outline-item {
+  padding: 8px 10px;
+  border-radius: var(--co-radius-sm, 6px);
+  background: var(--co-surface-2);
+  border: 1px solid var(--co-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.co-compaction-outline-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-compaction-outline-ident {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.co-compaction-outline-tok {
+  font-size: 11.5px;
+  color: var(--co-muted);
+}
+
+.co-compaction-outline-preview {
+  margin: 0;
+  font-size: 12px;
+  color: var(--co-muted);
+  word-break: break-word;
+}
+
+.co-compaction-privacy-alert {
+  margin-top: 2px;
 }
 </style>

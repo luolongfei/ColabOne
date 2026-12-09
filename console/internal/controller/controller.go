@@ -19,6 +19,7 @@ import (
 	"github.com/luolongfei/ColabOne/console/internal/comfyui"
 	"github.com/luolongfei/ColabOne/console/internal/notifier"
 	"github.com/luolongfei/ColabOne/console/internal/outboundlog"
+	"github.com/luolongfei/ColabOne/console/internal/publicapi"
 )
 
 type taskActivitySig struct {
@@ -1368,6 +1369,7 @@ func (c *ColabOneController) Snapshot() map[string]any {
 	}
 	publicSettings["assign_proxy_enabled"] = assignProxyEnabled
 	publicSettings["allow_share_host_ai_keys"] = asBool(c.settings["allow_share_host_ai_keys"])
+	apiCompactionPolicy := c.currentAPICompactionPolicyLocked()
 	oneShotSnap := c.oneShotSnapshotLocked()
 	c.mu.Unlock()
 
@@ -1395,10 +1397,13 @@ func (c *ColabOneController) Snapshot() map[string]any {
 		}
 	}
 	value["api_settings"] = map[string]any{
-		"mode":      "named",
-		"domain":    asString(apiMap["domain"]),
-		"has_token": asBool(apiMap["tunnel_token"]),
-		"has_key":   asBool(apiMap["api_key"]),
+		"mode":                   "named",
+		"domain":                 asString(apiMap["domain"]),
+		"has_token":              asBool(apiMap["tunnel_token"]),
+		"has_key":                asBool(apiMap["api_key"]),
+		"compaction_mode":        apiCompactionPolicy.Mode,
+		"compaction_trigger_pct": apiCompactionPolicy.TriggerPct,
+		"supports_compaction_v2": runtimeSupportsCapability(rt, "public_api_compaction_v2"),
 	}
 
 	canvasMap := map[string]any{}
@@ -2414,7 +2419,139 @@ func (c *ColabOneController) configureRemote(ctx context.Context, endpoint strin
 		return true, nil
 	}
 	c.syncRemoteAPIIDOverrides(ctx, endpoint, background)
+	c.syncRemoteAPICompactionPolicy(ctx, endpoint, background, true)
 	return needsConfigure, nil
+}
+
+func (c *ColabOneController) currentAPICompactionPolicyLocked() publicapi.ColabOneCompactionPolicy {
+	return publicapi.NormalizeCompactionPolicy(
+		c.settings["api_compaction_mode"],
+		c.settings["api_compaction_trigger_pct"],
+	)
+}
+
+func (c *ColabOneController) syncRemoteAPICompactionPolicy(ctx context.Context, endpoint string, background bool, refresh bool) {
+	startOpGen := c.opGen.Load()
+	if background && c.opBusy.Load() {
+		return
+	}
+	activeEP := c.activeEndpoint()
+	c.mu.Lock()
+	var rt map[string]any
+	if endpoint == "" || endpoint == activeEP {
+		rt = asMap(c.data["runtime"])
+	} else if st := c.instanceStates[endpoint]; st != nil {
+		rt = st.Runtime
+	} else if curRT := asMap(c.data["runtime"]); asString(curRT["id"]) == endpoint {
+		rt = curRT
+	}
+	supportsV2 := runtimeSupportsCapability(rt, "public_api_compaction_v2")
+	policy := c.currentAPICompactionPolicyLocked()
+	remotePolicy := asMap(asMap(rt["public_api"])["compaction_policy"])
+	remoteMatches := remotePolicy != nil &&
+		asString(remotePolicy["mode"]) == policy.Mode &&
+		func() bool {
+			pct, ok := asInt(remotePolicy["trigger_pct"])
+			return ok && pct == policy.TriggerPct
+		}()
+	c.mu.Unlock()
+	if !supportsV2 || remoteMatches {
+		return
+	}
+	if background && (c.opBusy.Load() || c.opGen.Load() != startOpGen) {
+		return
+	}
+	payload := map[string]any{
+		"mode":        policy.Mode,
+		"trigger_pct": policy.TriggerPct,
+	}
+	if _, err := c.remote(ctx, "POST", "public-api/compaction", payload, endpoint, 15*time.Second); err == nil && refresh {
+		if background && (c.opBusy.Load() || c.opGen.Load() != startOpGen) {
+			return
+		}
+		_, _ = c.refreshRemote(ctx, endpoint, background)
+	}
+}
+
+// SaveAPICompactionPolicy persists external API compaction preferences and hot-syncs them to the active remote.
+func (c *ColabOneController) SaveAPICompactionPolicy(ctx context.Context, raw map[string]any) (map[string]any, error) {
+	var policy publicapi.ColabOneCompactionPolicy
+	var remoteReady bool
+	var supportsV2 bool
+	if err := func() error {
+		c.persistMu.Lock()
+		defer c.persistMu.Unlock()
+
+		c.mu.Lock()
+		cur := c.currentAPICompactionPolicyLocked()
+		merged := map[string]any{
+			"mode":        cur.Mode,
+			"trigger_pct": cur.TriggerPct,
+		}
+		if raw != nil {
+			if v, exists := raw["mode"]; exists {
+				merged["mode"] = v
+			}
+			if v, exists := raw["trigger_pct"]; exists {
+				merged["trigger_pct"] = v
+			}
+		}
+		validated, err := publicapi.ValidateCompactionPolicy(merged)
+		if err != nil {
+			c.mu.Unlock()
+			return err
+		}
+		policy = validated
+		prevSettingsCopy := deepCopyMap(c.settings)
+		c.settings["api_compaction_mode"] = policy.Mode
+		c.settings["api_compaction_trigger_pct"] = policy.TriggerPct
+		snapshotSettings := deepCopyMap(c.settings)
+		rt := asMap(c.data["runtime"])
+		remoteReady = rt != nil && asString(rt["state"]) == "ready"
+		supportsV2 = runtimeSupportsCapability(rt, "public_api_compaction_v2")
+		c.mu.Unlock()
+
+		if saveErr := AtomicJSON(filepath.Join(c.directory, "settings.json"), snapshotSettings); saveErr != nil {
+			c.mu.Lock()
+			c.settings = prevSettingsCopy
+			c.mu.Unlock()
+			return saveErr
+		}
+		return nil
+	}(); err != nil {
+		return nil, err
+	}
+
+	synced := false
+	if remoteReady && supportsV2 {
+		payload := map[string]any{
+			"mode":        policy.Mode,
+			"trigger_pct": policy.TriggerPct,
+		}
+		if _, err := c.remote(ctx, "POST", "public-api/compaction", payload, "", 15*time.Second); err != nil {
+			return nil, fmt.Errorf("已保存本地压缩策略，但热同步至远端失败：%w", err)
+		}
+		synced = true
+		_ = c.RefreshRemote(ctx, "")
+	}
+
+	modeLabels := map[string]string{
+		publicapi.CompactionModeAuto:      "自动压缩",
+		publicapi.CompactionModePruneOnly: "仅裁剪工具",
+		publicapi.CompactionModeOff:       "关闭自动压缩",
+	}
+	label := modeLabels[policy.Mode]
+	if policy.Mode == publicapi.CompactionModeOff {
+		c.log(fmt.Sprintf("已更新对外 API 压缩策略：%s", label), "API", "info")
+	} else {
+		c.log(fmt.Sprintf("已更新对外 API 压缩策略：%s（触发水位 %d%%）", label, policy.TriggerPct), "API", "info")
+	}
+	return map[string]any{
+		"ok":          true,
+		"mode":        policy.Mode,
+		"trigger_pct": policy.TriggerPct,
+		"synced":      synced,
+	}, nil
 }
 
 func (c *ColabOneController) runtimeSupportsAPIAliases(endpoint string) bool {
@@ -2908,6 +3045,7 @@ func (c *ColabOneController) restoreRemoteAfterUpgrade(ctx context.Context, plan
 			if _, err := c.remote(ctx, "POST", "public-api/start", apiConfig, endpoint, 0); err != nil {
 				c.log(fmt.Sprintf("自动恢复对外 API 失败，请手动开启：%v", err), "API", "warning")
 			} else {
+				c.syncRemoteAPICompactionPolicy(ctx, endpoint, false, false)
 				changed = true
 			}
 		}

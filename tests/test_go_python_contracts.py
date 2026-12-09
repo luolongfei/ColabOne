@@ -235,6 +235,7 @@ def test_server_app_boots_offline_with_protocol_7_and_auth_contract(tmp_path, mo
         assert status["api_model_aliases"] is True
         assert status["capabilities"] == [
             "public_api",
+            "public_api_compaction_v2",
             "comfyui",
             "comfyui_hf_token",
             "comfyui_drive_export",
@@ -287,6 +288,26 @@ def test_server_app_boots_offline_with_protocol_7_and_auth_contract(tmp_path, mo
         assert ok_cfg.json()["guard_config_persisted"] is False
         assert ok_cfg.json()["server_time"] > 0
         assert runtime.idle_minutes == 45
+
+        # Compaction v2 hot-update policy + on-demand detail 404 contract.
+        ok_cmp = client.post(
+            "/api/v1/public-api/compaction",
+            json={"mode": "prune_only", "trigger_pct": 65},
+            headers=headers,
+        )
+        assert ok_cmp.status_code == 200
+        assert ok_cmp.json()["compaction_policy"] == {"mode": "prune_only", "trigger_pct": 65}
+        bad_cmp = client.post(
+            "/api/v1/public-api/compaction",
+            json={"mode": "auto", "trigger_pct": 99},
+            headers=headers,
+        )
+        assert bad_cmp.status_code == 422
+        missing_detail = client.get(
+            "/api/v1/public-api/compaction-detail/nonexistent-id",
+            headers=headers,
+        )
+        assert missing_detail.status_code == 404
 
         bad_cfg = client.post(
             "/api/v1/configure",

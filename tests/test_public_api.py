@@ -572,22 +572,29 @@ def test_codex_compaction_endpoint_chunking_and_stateless_replay(gateway):
         body = comp.json()
         assert body["object"] == "response.compaction"
         assert body["id"].startswith("resp_")
-        assert body["usage"]["input_tokens"] == 2100
-        assert body["usage"]["output_tokens"] == 90
-        assert body["usage"]["total_tokens"] == 2190
-        assert len(body["output"]) == 2
+        assert body["usage"]["input_tokens"] >= 2100
+        assert body["usage"]["output_tokens"] >= 90
+        assert (
+            body["usage"]["total_tokens"]
+            == body["usage"]["input_tokens"] + body["usage"]["output_tokens"]
+        )
+        # Multi-user retention preserves both opening and recent user messages before the compaction item.
+        assert len(body["output"]) == 3
         assert body["output"][0]["type"] == "message"
         assert body["output"][0]["role"] == "user"
         assert body["output"][0]["content"][0]["text"] == "Refactor foo.py cleanly."
-        comp_item = body["output"][1]
+        assert body["output"][1]["type"] == "message"
+        assert body["output"][1]["role"] == "user"
+        assert body["output"][1]["content"][0]["text"] == "Also run pytest."
+        comp_item = body["output"][2]
         assert comp_item["type"] == "compaction"
         assert comp_item["encrypted_content"].startswith(COLABONE_COMPACTION_PREFIX)
         assert (
             decode_compaction_content(comp_item["encrypted_content"])
             == "Final summary: edited foo.py and tests pass."
         )
-        # Multi-chunk compaction triggered 2 summarization passes.
-        assert len(captured_requests) == 2
+        # Multi-chunk compaction triggered >= 2 summarization passes.
+        assert len(captured_requests) >= 2
 
         # Simulate GPU restart / new gateway instance -> stateless compaction blob still decodes cleanly!
         gateway.instance = "brand-new-instance-id"
@@ -2643,7 +2650,9 @@ def test_calibration_safety_and_stage0_pinned_hold_prevents_stage1_pingpong(gate
         )
         assert r_p2.status_code == 200, r_p2.text
         assert compact_calls == 1
-        assert gateway.snapshot()["recent_requests"][0]["compaction_stage"] == "summary"
+        rec_p2 = gateway.snapshot()["recent_requests"][0]
+        assert rec_p2["compaction_stage"] == "cache_hold"
+        assert rec_p2["compaction_cache_hit"] is True
         assert seen_main_msgs[1][: len(seen_main_msgs[0])] == seen_main_msgs[0]
 
         # Different leading developer prompt with SAME base instructions must NOT reuse Project A's summary!
@@ -3209,4 +3218,538 @@ def test_streaming_completion_finalizes_before_terminal_frame_prevents_false_can
         assert recent[1]["state"] == "completed"
     finally:
         gateway.shutdown()
+
+
+def test_compaction_v2_semantic_pruning_middle_digest_multi_user_policy_and_details(
+    gateway,
+):
+    from server.openai_compat import (
+        COMPACTION_REPLAY_GUARD_NOTE,
+        COMPACTION_SYSTEM_PROMPT,
+        chunk_grouped_transcript_blocks_by_tokens,
+        extract_retained_user_items_with_indices,
+        extract_semantic_tool_output,
+        prune_older_tool_outputs_with_stats,
+        response_items_to_chat_messages,
+    )
+
+    # 1) Structured 6-section prompt contract.
+    for section in (
+        "## Primary Goal & Constraints",
+        "## Active State & Modified Artifacts",
+        "## Verified Findings & Decisions",
+        "## Failed Attempts & Dead Ends",
+        "## Open Issues & Risks",
+        "## Exact Next Step",
+    ):
+        assert section in COMPACTION_SYSTEM_PROMPT
+
+    # 2) Semantic tool pruning keeps error lines, file:line locations, exit codes, and JSON locator keys.
+    noisy_test_log = "\n".join(
+        [
+            "pytest tests/test_auth.py -v",
+            *[f"collecting item {i} ... ok" for i in range(180)],
+            "FAILED tests/test_auth.py::test_refresh_token",
+            "server/auth.py:142: AssertionError: expired token rejected",
+            *[f"verbose debug line {i}" for i in range(180)],
+            "Process exited with code 1 (1 failed, 24 passed)",
+        ]
+    )
+    pruned_log = extract_semantic_tool_output(noisy_test_log, 160)
+    assert "pruned" in pruned_log
+    assert "FAILED tests/test_auth.py::test_refresh_token" in pruned_log
+    assert "server/auth.py:142" in pruned_log
+    assert "Process exited with code 1" in pruned_log
+
+    msgs_with_tool = [
+        {"role": "system", "content": "You are Codex."},
+        {"role": "user", "content": "Check auth failure."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_sem",
+                    "type": "function",
+                    "function": {
+                        "name": "edit_file",
+                        "arguments": json.dumps(
+                            {
+                                "path": "server/auth.py",
+                                "content": "x" * 7000,
+                            }
+                        ),
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_sem", "content": noisy_test_log},
+        {"role": "assistant", "content": "Investigating."},
+        {"role": "user", "content": "Fix it."},
+    ]
+    pruned_msgs, changed, prune_stats = prune_older_tool_outputs_with_stats(
+        msgs_with_tool, None, 600
+    )
+    assert changed is True
+    assert prune_stats["pruned_tool_outputs_count"] == 1
+    assert prune_stats["pruned_tool_args_count"] == 1
+    pruned_args_obj = json.loads(pruned_msgs[2]["tool_calls"][0]["function"]["arguments"])
+    assert pruned_args_obj["path"] == "server/auth.py"
+    assert pruned_args_obj["_pruned"] is True
+    assert "server/auth.py:142" in pruned_msgs[3]["content"]
+
+    # 3) Middle-history digest preserves key middle user/error signals when > max_chunks (6).
+    many_blocks = [
+        (0, "[USER]\nInitial project setup " + ("a " * 260)),
+        (1, "[ASSISTANT]\nWorking step 1 " + ("b " * 260)),
+        (2, "[USER]\nCritical middle constraint: never break auth.py " + ("c " * 240)),
+        (3, "[TOOL_OUTPUT]\nserver/auth.py:99: ValueError: missing salt\n" + ("d " * 240)),
+        (4, "[ASSISTANT]\nStep 4 " + ("e " * 260)),
+        (5, "[ASSISTANT]\nStep 5 " + ("f " * 260)),
+        (6, "[ASSISTANT]\nStep 6 " + ("g " * 260)),
+        (7, "[ASSISTANT]\nStep 7 " + ("h " * 260)),
+        (8, "[USER]\nFinal step 8 " + ("i " * 260)),
+    ]
+    condensed = chunk_grouped_transcript_blocks_by_tokens(many_blocks, 300, max_chunks=6)
+    assert len(condensed) == 6
+    assert condensed[0][1] == 0
+    assert "[MIDDLE_HISTORY_DIGEST" in condensed[1][0]
+    assert "Critical middle constraint: never break auth.py" in condensed[1][0]
+    assert condensed[1][1] is None
+
+    # 4) Multi-user retention keeps first + recent user messages in chronological order
+    #    and attaches replay guard note when replaying compacted history.
+    multi_items = [
+        {"type": "message", "role": "user", "content": "Goal 1: migrate auth"},
+        {"type": "message", "role": "assistant", "content": "Started migration"},
+        {"type": "message", "role": "user", "content": "Goal 2: keep backwards compat"},
+        {"type": "message", "role": "assistant", "content": "Noted"},
+        {"type": "message", "role": "user", "content": "Goal 3: add unit tests"},
+    ]
+    retained_users, retained_idxs = extract_retained_user_items_with_indices(
+        multi_items, max_tokens=1024
+    )
+    assert retained_idxs == [0, 2, 4]
+    assert [u["content"][0]["text"] for u in retained_users] == [
+        "Goal 1: migrate auth",
+        "Goal 2: keep backwards compat",
+        "Goal 3: add unit tests",
+    ]
+    replayed_msgs, _ = response_items_to_chat_messages(
+        [
+            *retained_users,
+            {
+                "type": "compaction",
+                "encrypted_content": encode_compaction_content("## Exact Next Step\n- Run pytest"),
+            },
+            {"type": "message", "role": "user", "content": "Continue now"},
+        ],
+        "You are Codex.",
+    )
+    assert any(
+        m["role"] == "assistant"
+        and COMPACTION_REPLAY_GUARD_NOTE in (m.get("content") or "")
+        and "Run pytest" in (m.get("content") or "")
+        for m in replayed_msgs
+    )
+
+    # 5) Policy hot-update (prune_only / off / auto + trigger_pct) & on-demand detail inspection.
+    gateway.runtime.active_options = {"context_length": 4096}
+    captured_calls: list[dict] = []
+
+    def upstream(request):
+        body = json.loads(request.content)
+        captured_calls.append(body)
+        is_compact = any(
+            "Compact the following conversation history" in (m.get("content") or "")
+            or "Update the running continuation summary" in (m.get("content") or "")
+            for m in body.get("messages") or []
+        )
+        if is_compact:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": (
+                                    "## Primary Goal & Constraints\n- SecretGoalToken fix auth\n"
+                                    "## Active State & Modified Artifacts\n- server/auth.py\n"
+                                    "## Verified Findings & Decisions\n- None\n"
+                                    "## Failed Attempts & Dead Ends\n- None\n"
+                                    "## Open Issues & Risks\n- None\n"
+                                    "## Exact Next Step\n- Apply patch"
+                                ),
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 900, "completion_tokens": 60, "total_tokens": 960},
+                },
+            )
+        if estimate_messages_tokens(body.get("messages") or []) > 4096:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": 400,
+                        "type": "exceed_context_size_error",
+                        "message": "request (5200 tokens) exceeds context size (4096 tokens)",
+                        "n_prompt_tokens": 5200,
+                        "n_ctx": 4096,
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"role": "assistant", "content": "Done!"}}],
+                "usage": {"prompt_tokens": 680, "completion_tokens": 10, "total_tokens": 690},
+            },
+        )
+
+    gateway.runtime.chat_transport = httpx.MockTransport(upstream)
+    heavy_no_tools = [
+        {"role": "user", "content": "Turn 1 SecretGoalToken " + ("alpha " * 1100)},
+        {"role": "assistant", "content": "Reply 1 " + ("beta " * 1100)},
+        {"role": "user", "content": "Turn 2 " + ("gamma " * 1100)},
+    ]
+
+    with TestClient(create_colabone_public_app(gateway)) as client:
+        # Policy prune_only refuses LLM summarization on non-tool overflow -> returns 400.
+        updated = gateway.update_compaction_policy({"mode": "prune_only", "trigger_pct": 70})
+        assert updated["compaction_policy"] == {"mode": "prune_only", "trigger_pct": 70}
+        r_prune_fail = client.post(
+            "/v1/chat/completions",
+            json={"model": "test-model", "messages": heavy_no_tools, "stream": False},
+            headers=AUTH,
+        )
+        assert r_prune_fail.status_code == 400
+        assert r_prune_fail.json()["error"]["code"] == "context_length_exceeded"
+
+        # Per-request header X-ColabOne-Auto-Compact: auto overrides prune_only policy!
+        r_override = client.post(
+            "/v1/chat/completions",
+            json={"model": "test-model", "messages": heavy_no_tools, "stream": False},
+            headers={**AUTH, "X-ColabOne-Auto-Compact": "auto"},
+        )
+        assert r_override.status_code == 200, r_override.text
+        snap = gateway.snapshot()
+        assert snap["compaction_policy"] == {"mode": "prune_only", "trigger_pct": 70}
+        assert snap["compaction_stats"]["total"] >= 1
+        # Polled snapshot MUST NEVER leak summary text or prompt secrets!
+        assert "SecretGoalToken" not in json.dumps(snap)
+        rec = snap["recent_requests"][0]
+        assert rec["compacted"] is True
+        assert rec["compaction_stage"] == "summary"
+        assert rec["has_compaction_detail"] is True
+        detail = gateway.get_compaction_detail(rec["id"])
+        assert detail["header_override"] is True
+        assert detail["policy_mode"] == "auto"
+        assert "## Primary Goal & Constraints" in detail["summary_text"]
+        assert "SecretGoalToken" in detail["summary_text"]
+        assert isinstance(detail["before_outline"], dict)
+        assert detail["before_outline"]["total_messages"] == 3
+
+        # Stopping gateway clears bounded compaction detail records while keeping policy,
+        # AND dynamically clears has_compaction_detail on existing request_history entries.
+        gateway.stop()
+        assert len(gateway.compaction_records) == 0
+        assert gateway.compaction_policy == {"mode": "prune_only", "trigger_pct": 70}
+        assert gateway.snapshot()["recent_requests"][0]["has_compaction_detail"] is False
+
+
+def test_compaction_v2_review_regression_guards(gateway):
+    from pydantic import ValidationError
+    from common.public_api import ColabOneCompactionPolicy
+    from server.openai_compat import (
+        build_compaction_before_outline,
+        extract_retained_user_items_with_indices,
+        extract_semantic_tool_output,
+    )
+
+    # 1) Strict Python policy validation matches Go: reject str, bool, non-integral float.
+    for bad in (
+        {"mode": "auto", "trigger_pct": "75"},
+        {"mode": "auto", "trigger_pct": True},
+        {"mode": "auto", "trigger_pct": 72.5},
+    ):
+        with pytest.raises(ValidationError):
+            ColabOneCompactionPolicy.model_validate(bad)
+    assert ColabOneCompactionPolicy.model_validate({"mode": "auto", "trigger_pct": 80.0}).trigger_pct == 80
+
+    # 2) Tight-budget semantic pruning preserves error & exit-code lines ahead of bulky diff headers.
+    heavy_diff_and_error = "\n".join(
+        [
+            "running long build command with lots of flags --verbose --strict --all-targets",
+            *[f"diff --git a/src/module_{i}.py b/src/module_{i}.py" for i in range(15)],
+            "src/auth.py:88: AssertionError: invalid signature",
+            "Process exited with code 1",
+        ]
+    )
+    tight_pruned = extract_semantic_tool_output(heavy_diff_and_error, 72)
+    assert "AssertionError: invalid signature" in tight_pruned
+    assert "Process exited with code 1" in tight_pruned
+
+    # 3) Retained user items filter out synthetic continuation notes.
+    retained, _ = extract_retained_user_items_with_indices(
+        [
+            {"type": "message", "role": "user", "content": "Real task 1"},
+            {"type": "message", "role": "user", "content": "Continue with the task based on the compacted summary above."},
+            {"type": "message", "role": "user", "content": "Continue."},
+            {"type": "message", "role": "user", "content": "Real task 2"},
+        ]
+    )
+    assert [u["content"][0]["text"] for u in retained] == ["Real task 1", "Real task 2"]
+
+    # 4) Pre-compaction outline strictly enforces <= 8 KiB even on CJK-heavy previews.
+    cjk_msgs = [
+        {"role": "user", "content": "中文测试上下文内容" * 300}
+        for _ in range(20)
+    ]
+    outline = build_compaction_before_outline(
+        cjk_msgs,
+        pruned_tools=[
+            {"name": "tool", "orig_tokens": 900, "pruned_tokens": 80, "preview": "中文预览" * 200}
+            for _ in range(12)
+        ],
+        stage="prune",
+    )
+    assert len(json.dumps(outline, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= 8 * 1024
+
+    # 5) Idempotent update_compaction_policy emits no duplicate log note when unchanged.
+    gateway.update_compaction_policy({"mode": "prune_only", "trigger_pct": 60})
+    logs_after_first = len(gateway.snapshot()["logs"])
+    gateway.update_compaction_policy({"mode": "prune_only", "trigger_pct": 60})
+    assert len(gateway.snapshot()["logs"]) == logs_after_first
+
+    # 6) prune_only accepts Stage 1 tool pruning that fits safely inside ctx_tokens even when
+    #    post-prune tokens remain slightly above the proactive trigger_pct watermark (60%).
+    gateway.runtime.active_options = {"context_length": 4096}
+    seen_calls: list[dict] = []
+
+    def upstream(request):
+        body = json.loads(request.content)
+        seen_calls.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"role": "assistant", "content": "Prune-only succeeded!"}}],
+                "usage": {"prompt_tokens": 2700, "completion_tokens": 12, "total_tokens": 2712},
+            },
+        )
+
+    gateway.runtime.chat_transport = httpx.MockTransport(upstream)
+    # 60% of 4096 = 2457 watermark; hard fit limit = 4096 - 512 = 3584.
+    # Older tool output is huge (~4500 tokens); non-tool turns are ~2750 tokens (between 2457 and 3584).
+    # Stage 1 prunes total from ~7250 down to ~2850: > 2457 watermark, <= 3584 hard fit limit -> must succeed!
+    prune_only_msgs = [
+        {"role": "system", "content": "You are Codex."},
+        {"role": "user", "content": "Base context " + ("word " * 1000)},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_big_po",
+                    "type": "function",
+                    "function": {"name": "shell", "arguments": '{"cmd":"pytest"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_big_po", "content": "verbose line\n" * 1200},
+        {"role": "assistant", "content": "Reviewed " + ("detail " * 600)},
+        {"role": "user", "content": "Proceed with fix."},
+    ]
+    with TestClient(create_colabone_public_app(gateway)) as client:
+        resp = client.post(
+            "/v1/chat/completions",
+            json={"model": "test-model", "messages": prune_only_msgs, "stream": False},
+            headers=AUTH,
+        )
+        assert resp.status_code == 200, resp.text
+        assert len(seen_calls) == 1
+        snap = gateway.snapshot()
+        rec = snap["recent_requests"][0]
+        assert rec["compacted"] is True
+        assert rec["compaction_stage"] == "prune"
+        # Finalized detail record synced to actual GPU prompt_tokens (2700).
+        detail = gateway.get_compaction_detail(rec["id"])
+        assert detail["compacted_tokens"] == 2700
+        assert detail["saved_tokens"] == detail["original_tokens"] - 2700
+        # Only the actually pruned tool group is labeled 'pruned' in before_outline.
+        pruned_segs = [
+            s for s in (detail["before_outline"] or {}).get("segments", [])
+            if s.get("disposition") == "pruned"
+        ]
+        assert len(pruned_segs) == 1
+
+    # 7) normalize_colabone_compaction_policy matches Go/Pydantic for integral floats.
+    from common.public_api import normalize_colabone_compaction_policy
+    from server.openai_compat import (
+        COMPACTION_REPLAY_GUARD_NOTE,
+        encode_compaction_content,
+        prune_older_tool_outputs_with_stats,
+        response_items_to_chat_messages,
+    )
+    from server.public_api import _compute_prune_fit_budget
+
+    assert normalize_colabone_compaction_policy({"mode": "prune_only", "trigger_pct": 80.0}) == {
+        "mode": "prune_only",
+        "trigger_pct": 80,
+    }
+    assert normalize_colabone_compaction_policy({"mode": "auto", "trigger_pct": 80.5}) == {
+        "mode": "auto",
+        "trigger_pct": 75,
+    }
+
+    # 8) Multi-user /compact replay merges consecutive user items so strict GGUF Jinja templates
+    #    always see alternating system -> user -> assistant -> user roles while keeping replay guard.
+    replayed_alt, _ = response_items_to_chat_messages(
+        [
+            {"type": "message", "role": "user", "content": "Opening goal A"},
+            {"type": "message", "role": "user", "content": "Follow-up constraint B"},
+            {"type": "message", "role": "user", "content": "Recent directive C"},
+            {
+                "type": "compaction",
+                "encrypted_content": encode_compaction_content("## Exact Next Step\n- Verify Jinja"),
+            },
+            {"type": "message", "role": "user", "content": "Proceed now"},
+        ],
+        "You are Codex.",
+    )
+    assert [m["role"] for m in replayed_alt] == ["system", "user", "assistant", "user"]
+    assert "Opening goal A" in replayed_alt[1]["content"]
+    assert "Follow-up constraint B" in replayed_alt[1]["content"]
+    assert "Recent directive C" in replayed_alt[1]["content"]
+    assert COMPACTION_REPLAY_GUARD_NOTE in replayed_alt[2]["content"]
+
+    # 9) Exact pruned_group_indices leaves short untouched tool groups labeled 'kept',
+    #    and truncate outline handles single-group + post-summary dispositions accurately.
+    mixed_tool_msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "start"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "c_short", "type": "function", "function": {"name": "ls", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c_short", "content": "ok"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "c_huge", "type": "function", "function": {"name": "pytest", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c_huge", "content": "line\n" * 800},
+        {"role": "user", "content": "latest question"},
+    ]
+    _, changed_m, pstats = prune_older_tool_outputs_with_stats(mixed_tool_msgs, None, 200)
+    assert changed_m is True
+    assert pstats["pruned_group_indices"] == [2]  # group 0=user, 1=short tool, 2=huge tool, 3=user
+    exact_outline = build_compaction_before_outline(
+        mixed_tool_msgs,
+        pruned_tools=pstats["pruned_tools"],
+        pruned_group_indices=pstats["pruned_group_indices"],
+        stage="prune",
+    )
+    seg_by_idx = {s["index"]: s["disposition"] for s in exact_outline["segments"]}
+    assert seg_by_idx[2] == "kept"  # short untouched tool group (g_idx=1 + system offset=1)
+    assert seg_by_idx[3] == "pruned"  # huge pruned tool group (g_idx=2 + system offset=1)
+
+    single_trunc = build_compaction_before_outline(
+        [{"role": "user", "content": "giant single message " * 500}],
+        stage="truncate",
+    )
+    assert single_trunc["segments"][0]["disposition"] == "truncated"
+    post_sum_trunc = build_compaction_before_outline(
+        [{"role": "user", "content": f"turn {i}"} for i in range(4)],
+        summarized_groups_count=2,
+        retained_groups_count=2,
+        stage="truncate",
+    )
+    assert [s["disposition"] for s in post_sum_trunc["segments"]] == [
+        "summarized",
+        "summarized",
+        "truncated",
+        "kept",
+    ]
+
+    # 10) _compute_prune_fit_budget scales down properly under high real-token ratios (CJK/code)
+    #     so reactive prune_only never accepts a pruned payload that still overflows real_ctx.
+    fit_high_ratio = _compute_prune_fit_budget(
+        4096, 1.2, 1200, est_prompt=2600, real_prompt=4680
+    )
+    # 4680 / 2600 = 1.8x -> (4096 - 512) / 1.8 = 1991 estimator tokens (<= 3584 real tokens).
+    assert 1900 <= fit_high_ratio <= 2050
+    assert int(fit_high_ratio * (4680 / 2600)) <= 4096 - 512
+
+    # 11) Explicit /v1/responses/compact original_tokens uses calibrated conversation size,
+    #     not inflated multi-chunk summarizer billing input_tokens.
+    def compact_inflated_usage(request):
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"role": "assistant", "content": "## Primary Goal & Constraints\n- Done"}}],
+                "usage": {"prompt_tokens": 9999, "completion_tokens": 20, "total_tokens": 10019},
+            },
+        )
+
+    gateway.runtime.chat_transport = httpx.MockTransport(compact_inflated_usage)
+    with TestClient(create_colabone_public_app(gateway)) as client:
+        cres = client.post(
+            "/v1/responses/compact",
+            json={
+                "model": "test-model",
+                "input": [{"type": "message", "role": "user", "content": "Short question about auth."}],
+            },
+            headers=AUTH,
+        )
+        assert cres.status_code == 200, cres.text
+        c_rec = gateway.snapshot()["recent_requests"][0]
+        assert c_rec["kind"] == "compact"
+        assert c_rec["original_prompt_tokens"] < 500  # NOT 9999 summarizer billing tokens!
+
+    # 12) High trigger_pct steps (80%, 85%, 90%) stay strictly monotonic (no dead zone at 76% default)
+    #     while preserving learned KV-exhaustion extra_reserve tightening.
+    from server.public_api import _compute_target_input_budget
+
+    budgets = [
+        _compute_target_input_budget(32768, trigger_pct=p)
+        for p in (55, 60, 65, 70, 75, 80, 85, 90)
+    ]
+    assert budgets == sorted(budgets)
+    assert len(set(budgets)) == len(budgets)
+    assert budgets[4] == 24576  # 75% unchanged
+    assert budgets[5] == 26214  # 80%
+    assert budgets[6] == 27852  # 85%
+    assert budgets[7] == 29491  # 90%
+    assert _compute_target_input_budget(32768, extra_reserve=4096, trigger_pct=90) < budgets[4]
+
+    # 13) Mid-stream developer/system items between consecutive user items still fold into a single
+    #     user turn so strict alternating GGUF Jinja templates never see adjacent user messages.
+    replayed_mid_dev, _ = response_items_to_chat_messages(
+        [
+            {"type": "message", "role": "user", "content": "Goal 1"},
+            {"type": "message", "role": "developer", "content": "Workspace rule"},
+            {"type": "message", "role": "user", "content": "Goal 2"},
+            {
+                "type": "compaction",
+                "encrypted_content": encode_compaction_content("## Exact Next Step\n- Continue"),
+            },
+            {"type": "message", "role": "user", "content": "Next action"},
+        ],
+        "System root.",
+    )
+    assert [m["role"] for m in replayed_mid_dev] == ["system", "user", "assistant", "user"]
+    assert "Goal 1" in replayed_mid_dev[1]["content"]
+    assert "Workspace rule" in replayed_mid_dev[1]["content"]
+    assert "Goal 2" in replayed_mid_dev[1]["content"]
+
+
+
+
 

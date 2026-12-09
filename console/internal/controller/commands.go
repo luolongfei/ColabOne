@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
@@ -24,6 +25,7 @@ const (
 	colabOneFashionPoseStudioUpgradeHint = "当前远端服务版本暂不支持姿势工作台与姿势参考图功能，请先点击顶部「立即热更新」升级远端服务后再试"
 	colabOneFashionPose3dUpgradeHint     = "当前远端服务版本暂不支持 3D 人偶摆姿功能，请先点击顶部「立即热更新」升级远端服务后再试"
 	colabOneWorkflowQueueUpgradeHint     = "当前远端服务版本暂不支持工作流排队，请点击顶部提示热更新远端服务"
+	colabOneCompactionV2UpgradeHint      = "当前远端服务版本暂不支持查看压缩详情，请先点击顶部「立即热更新」升级远端服务后再试"
 	colabOneTtsPreviewChunkBytes         = 512 * 1024
 	colabOneMaxTtsPreviewBytes           = 16 * 1024 * 1024
 	colabOneMaxTtsPreviewChunks          = 256
@@ -559,9 +561,36 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			if _, err := c.remote(c.rootCtx, "POST", "public-api/start", cfgCopy, "", 0); err != nil {
 				return err
 			}
+			c.syncRemoteAPICompactionPolicy(c.rootCtx, "", false, false)
 			c.log("远端已受理对外 API 启动请求，正在刷新状态", "API", "info")
 			return c.RefreshRemote(c.rootCtx, "")
 		}, nil, nil)
+
+	case "api.compaction.save":
+		return c.SaveAPICompactionPolicy(ctx, payload)
+
+	case "api.compaction.detail":
+		reqID := asTrimmedString(payload["request_id"])
+		if reqID == "" || len(reqID) > 128 {
+			return nil, errors.New("缺少有效的请求 ID")
+		}
+		for _, ch := range reqID {
+			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
+				return nil, errors.New("请求 ID 格式无效")
+			}
+		}
+		c.mu.Lock()
+		rt := asMap(c.data["runtime"])
+		rtReady := rt != nil && asString(rt["state"]) == "ready"
+		hasV2 := rtReady && runtimeSupportsCapability(rt, "public_api_compaction_v2")
+		c.mu.Unlock()
+		if !rtReady {
+			return nil, errors.New("请先启动远端 GPU 实例")
+		}
+		if !hasV2 {
+			return nil, errors.New(colabOneCompactionV2UpgradeHint)
+		}
+		return c.remote(ctx, "GET", "public-api/compaction-detail/"+url.PathEscape(reqID), nil, "", 20*time.Second)
 
 	case "api.stop":
 		return c.asyncOperation("关闭对外 API", func() error {

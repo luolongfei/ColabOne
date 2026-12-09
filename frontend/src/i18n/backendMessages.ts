@@ -2186,16 +2186,26 @@ function translateApiFinishPart(part: string, loc: ColabOneLocale): string {
       "ko-KR": `출력 ${n} tokens`,
     }[loc];
   }
-  const compMatch = s.match(/^自动压缩 (\d+) 至 (\d+) tokens$/);
+  const compMatch = s.match(/^(自动)?压缩 (\d+) 至 (\d+) tokens$/);
   if (compMatch) {
-    const [, before, after] = compMatch;
+    const [, isAuto, before, after] = compMatch;
+    if (isAuto) {
+      return {
+        "zh-CN": s,
+        "en-US": `auto-compacted ${before} to ${after} tokens`,
+        "zh-TW": `自動壓縮 ${before} 至 ${after} tokens`,
+        "zh-HK": `自動壓縮 ${before} 至 ${after} tokens`,
+        "ja-JP": `自動圧縮 ${before}〜${after} tokens`,
+        "ko-KR": `자동 압축 ${before}~${after} tokens`,
+      }[loc];
+    }
     return {
       "zh-CN": s,
-      "en-US": `auto-compacted ${before} to ${after} tokens`,
-      "zh-TW": `自動壓縮 ${before} 至 ${after} tokens`,
-      "zh-HK": `自動壓縮 ${before} 至 ${after} tokens`,
-      "ja-JP": `自動圧縮 ${before}〜${after} tokens`,
-      "ko-KR": `자동 압축 ${before}~${after} tokens`,
+      "en-US": `compacted ${before} to ${after} tokens`,
+      "zh-TW": `壓縮 ${before} 至 ${after} tokens`,
+      "zh-HK": `壓縮 ${before} 至 ${after} tokens`,
+      "ja-JP": `圧縮 ${before}〜${after} tokens`,
+      "ko-KR": `압축 ${before}~${after} tokens`,
     }[loc];
   }
   const ttftMatch = s.match(/^首字 (.+)$/);
@@ -7997,6 +8007,81 @@ const PATTERN_RULES: PatternRule[] = [
           return `入力コンテキストが現在のモデル上限（${ctxTok} tokens）を超えています`;
         case "ko-KR":
           return `입력 컨텍스트가 현재 모델 컨텍스트 상한(${ctxTok} tokens)을 초과했습니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^已保存本地压缩策略，但热同步至远端失败：(.+)$/,
+    format: (m, loc) => {
+      const detail = translateInner(m[1], loc);
+      switch (loc) {
+        case "en-US":
+          return `Saved compaction policy locally, but live sync to remote failed: ${detail}`;
+        case "zh-TW":
+          return `已儲存本機壓縮策略，但熱同步至遠端失敗：${detail}`;
+        case "zh-HK":
+          return `已儲存本機壓縮策略，但熱同步至遠端失敗：${detail}`;
+        case "ja-JP":
+          return `圧縮ポリシーをローカルに保存しましたが、リモートへの即時反映に失敗しました: ${detail}`;
+        case "ko-KR":
+          return `압축 정책을 로컬에 저장했으나 원격 실시간 동기화에 실패했습니다: ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^已更新对外 API (?:上下文)?压缩策略：(自动压缩|仅裁剪工具|关闭自动压缩)(?:（触发水位 (\d+)%）)?$/,
+    format: (m, loc) => {
+      const modeZh = m[1];
+      const pct = m[2];
+      const modeMap: Record<string, Record<string, string>> = {
+        自动压缩: {
+          "en-US": "Auto Compact",
+          "zh-TW": "自動壓縮",
+          "zh-HK": "自動壓縮",
+          "ja-JP": "自動圧縮",
+          "ko-KR": "자동 압축",
+        },
+        仅裁剪工具: {
+          "en-US": "Prune Tools Only",
+          "zh-TW": "僅裁剪工具",
+          "zh-HK": "只裁剪工具",
+          "ja-JP": "ツール出力のみ削減",
+          "ko-KR": "도구 출력만 정리",
+        },
+        关闭自动压缩: {
+          "en-US": "Off",
+          "zh-TW": "關閉自動壓縮",
+          "zh-HK": "關閉自動壓縮",
+          "ja-JP": "オフ",
+          "ko-KR": "자동 압축 끄기",
+        },
+      };
+      const localizedMode = modeMap[modeZh]?.[loc] || modeZh;
+      switch (loc) {
+        case "en-US":
+          return pct
+            ? `Updated Public API compaction policy: ${localizedMode} (trigger ${pct}%)`
+            : `Updated Public API compaction policy: ${localizedMode}`;
+        case "zh-TW":
+          return pct
+            ? `已更新對外 API 上下文壓縮策略：${localizedMode}（觸發水位 ${pct}%）`
+            : `已更新對外 API 上下文壓縮策略：${localizedMode}`;
+        case "zh-HK":
+          return pct
+            ? `已更新對外 API 上下文壓縮策略：${localizedMode}（觸發水位 ${pct}%）`
+            : `已更新對外 API 上下文壓縮策略：${localizedMode}`;
+        case "ja-JP":
+          return pct
+            ? `外部 API コンテキスト圧縮ポリシーを更新しました: ${localizedMode}（しきい値 ${pct}%）`
+            : `外部 API コンテキスト圧縮ポリシーを更新しました: ${localizedMode}`;
+        case "ko-KR":
+          return pct
+            ? `외부 API 컨텍스트 압축 정책을 업데이트했습니다: ${localizedMode} (임계치 ${pct}%)`
+            : `외부 API 컨텍스트 압축 정책을 업데이트했습니다: ${localizedMode}`;
         default:
           return m[0];
       }

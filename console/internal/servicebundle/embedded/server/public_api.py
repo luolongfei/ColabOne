@@ -25,13 +25,20 @@ from common.models import (
     colabone_model_owner,
     resolve_colabone_api_model_id,
 )
-from common.public_api import ColabOnePublicConfig
+from common.public_api import (
+    COLABONE_DEFAULT_COMPACTION_MODE,
+    COLABONE_DEFAULT_COMPACTION_TRIGGER_PCT,
+    ColabOneCompactionPolicy,
+    ColabOnePublicConfig,
+    normalize_colabone_compaction_policy,
+)
 from server.openai_compat import (
     COMPACTION_SYSTEM_PROMPT,
     MAX_BODY_BYTES,
     MAX_RESPONSE_BYTES,
     ColabOneResponsesStreamTranslator,
     assemble_compacted_chat_messages,
+    build_compaction_before_outline,
     build_compaction_response,
     chat_completion_to_response,
     chunk_grouped_transcript_blocks_by_tokens,
@@ -43,12 +50,14 @@ from server.openai_compat import (
     estimate_tokens,
     extract_anchor_user_item,
     extract_anchor_user_item_with_index,
+    extract_retained_user_items_with_indices,
     group_chat_messages,
     hash_message_group,
     normalize_chat_request,
     normalize_compact_request,
     normalize_responses_request,
     prune_older_tool_outputs,
+    prune_older_tool_outputs_with_stats,
     render_chat_messages_for_compaction,
     render_items_for_compaction,
     response_items_to_chat_messages,
@@ -62,6 +71,9 @@ MAX_SINGLE_STORED_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_REQUEST_HISTORY = 50
 MAX_COMPACTION_CACHE = 64
 MAX_COMPACTION_CACHE_BYTES = 2 * 1024 * 1024
+MAX_COMPACTION_DETAILS = 30
+MAX_COMPACTION_DETAILS_BYTES = 1 * 1024 * 1024
+MAX_COMPACTION_SUMMARY_PREVIEW_BYTES = 16 * 1024
 SSE_KEEPALIVE_INTERVAL_SECONDS = 15.0
 _MIN_TOKEN_SCALE = 0.78
 
@@ -136,11 +148,28 @@ class ColabOneEngineError(RuntimeError):
         return info
 
 
-def _parse_auto_compact_header(raw_value: str | None) -> bool:
+def _parse_compaction_mode_header(raw_value: str | None) -> str | None:
+    """Parse X-ColabOne-Auto-Compact header into an optional per-request override mode.
+
+    Returns ``None`` when omitted/blank (deferring to the gateway's configured policy), or
+    one of ``"auto"``, ``"prune_only"``, ``"off"``.
+    """
     if not isinstance(raw_value, str):
-        return True
+        return None
     cleaned = raw_value.strip().lower()
-    return cleaned not in ("0", "false", "off", "no", "none", "disabled")
+    if not cleaned:
+        return None
+    if cleaned in ("0", "false", "off", "no", "none", "disabled"):
+        return "off"
+    if cleaned in ("prune", "prune_only", "prune-only", "mask", "mask_only"):
+        return "prune_only"
+    if cleaned in ("1", "true", "on", "yes", "auto", "enabled"):
+        return "auto"
+    return None
+
+
+def _parse_auto_compact_header(raw_value: str | None) -> bool:
+    return _parse_compaction_mode_header(raw_value) != "off"
 
 
 def _parse_llama_error(
@@ -226,6 +255,7 @@ def _compute_target_input_budget(
     *,
     reasoning_effort: str | None = None,
     extra_reserve: int = 0,
+    trigger_pct: int | None = None,
 ) -> int:
     """Compute safe prompt token ceiling leaving ample headroom for reasoning/tool output and Jinja framing."""
     effort_low = reasoning_effort.strip().lower() if isinstance(reasoning_effort, str) else ""
@@ -247,8 +277,33 @@ def _compute_target_input_budget(
     framing_margin = max(128, min(6144, ctx_tokens // 25))
     raw_budget = ctx_tokens - output_reserve - framing_margin
     if ctx_tokens >= 1024:
-        return max(256, min(ctx_tokens - 256, max(ctx_tokens // 3, raw_budget)))
-    return max(256, raw_budget)
+        safe_ceiling = max(256, min(ctx_tokens - 256, max(ctx_tokens // 3, raw_budget)))
+    else:
+        safe_ceiling = max(256, raw_budget)
+    if isinstance(trigger_pct, int) and not isinstance(trigger_pct, bool):
+        clamped_pct = max(55, min(90, trigger_pct))
+        watermark = max(256, int(ctx_tokens * (clamped_pct / 100.0)))
+        effective_ceiling = safe_ceiling
+        # When the operator explicitly raises the trigger watermark above 75% (80-90%) under
+        # standard reasoning effort with no learned KV-exhaustion boost, allow the watermark up
+        # to a hard framing + minimum-generation safety cap (~91-92% of ctx) so 80%/85%/90% are
+        # distinct, active settings rather than clamped flat at the 76% default ceiling.
+        if (
+            clamped_pct > 75
+            and effort_low not in _HIGH_REASONING_EFFORTS
+            and not (isinstance(extra_reserve, int) and extra_reserve > 0)
+        ):
+            min_gen_reserve = max(256, min(4096, ctx_tokens // 16))
+            min_framing = max(128, min(2048, ctx_tokens // 50))
+            high_raw = ctx_tokens - min_gen_reserve - min_framing
+            high_ceiling = (
+                max(256, min(ctx_tokens - 256, high_raw))
+                if ctx_tokens >= 1024
+                else max(256, high_raw)
+            )
+            effective_ceiling = max(safe_ceiling, high_ceiling)
+        return min(effective_ceiling, watermark)
+    return safe_ceiling
 
 
 def _clamp_upstream_max_tokens(payload: dict[str, Any], ctx_tokens: int) -> int | None:
@@ -355,6 +410,28 @@ def _compute_reactive_tight_budget(
             calibrated = int(safe_real * (cur_est_prompt / real_prompt_tokens) * 0.90)
             candidates.append(calibrated)
     return max(256, min(candidates))
+
+
+def _compute_prune_fit_budget(
+    ctx_tokens: int,
+    scale: float,
+    min_budget: int,
+    *,
+    est_prompt: int | None = None,
+    real_prompt: int | None = None,
+) -> int:
+    """Compute calibrated estimator-space ceiling that safely fits inside ctx_tokens for prune_only."""
+    effective_scale = max(_MIN_TOKEN_SCALE, float(scale or 1.0))
+    if (
+        isinstance(est_prompt, int)
+        and est_prompt > 0
+        and isinstance(real_prompt, int)
+        and real_prompt > 0
+    ):
+        effective_scale = max(effective_scale, real_prompt / est_prompt)
+    headroom = max(256, min(2048, ctx_tokens // 8))
+    fit_real = max(256, ctx_tokens - headroom)
+    return max(min_budget, int(fit_real / effective_scale))
 
 
 def _positive_float(val: Any) -> float | None:
@@ -527,7 +604,11 @@ def _format_request_finish_log(rec: dict[str, Any]) -> str:
             parts.append(f"输出 {comp} tokens")
         if rec.get("compacted"):
             orig_in = rec.get("original_prompt_tokens")
-            after_in = rec.get("prompt_tokens")
+            after_in = (
+                rec.get("compacted_prompt_tokens")
+                if rec.get("kind") == "compact"
+                else rec.get("prompt_tokens")
+            )
             if (
                 isinstance(orig_in, int)
                 and isinstance(after_in, int)
@@ -535,7 +616,10 @@ def _format_request_finish_log(rec: dict[str, Any]) -> str:
                 and after_in > 0
                 and orig_in > after_in
             ):
-                parts.append(f"自动压缩 {orig_in} 至 {after_in} tokens")
+                if rec.get("kind") == "compact":
+                    parts.append(f"压缩 {orig_in} 至 {after_in} tokens")
+                else:
+                    parts.append(f"自动压缩 {orig_in} 至 {after_in} tokens")
         ttft = rec.get("ttft_ms")
         if isinstance(ttft, int) and ttft >= 0:
             parts.append(f"首字 {_format_duration_label(ttft)}")
@@ -569,6 +653,18 @@ class ColabOnePublicGateway:
         self.jobs = {}
         self.responses: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self.compaction_cache: OrderedDict[str, str] = OrderedDict()
+        self.compaction_records: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self.compaction_policy: dict[str, Any] = normalize_colabone_compaction_policy(
+            {
+                "mode": COLABONE_DEFAULT_COMPACTION_MODE,
+                "trigger_pct": COLABONE_DEFAULT_COMPACTION_TRIGGER_PCT,
+            }
+        )
+        self.compaction_stats: dict[str, int] = {
+            "total": 0,
+            "cache_hits": 0,
+            "saved_tokens_total": 0,
+        }
         self._token_scale_by_model: dict[str, float] = {}
         self._output_reserve_boost_by_model: dict[str, int] = {}
         self.completed, self.failed, self.total = 0, 0, 0
@@ -599,6 +695,10 @@ class ColabOnePublicGateway:
         completed_speeds: list[float] = []
         for rec in reversed(self.request_history):
             item = {k: v for k, v in rec.items() if not k.startswith("_")}
+            req_id = item.get("id")
+            item["has_compaction_detail"] = bool(
+                req_id and req_id in self.compaction_records
+            )
             if item["state"] == "running":
                 started_mono = rec.get("_started_mono")
                 if isinstance(started_mono, (int, float)):
@@ -643,6 +743,8 @@ class ColabOnePublicGateway:
                 "last_request": self.last_request,
                 "last_tokens_per_second": last_tps,
                 "avg_tokens_per_second": avg_tps,
+                "compaction_policy": dict(self.compaction_policy),
+                "compaction_stats": dict(self.compaction_stats),
                 "recent_requests": recent_requests,
                 "logs": list(self.logs),
             }
@@ -757,6 +859,7 @@ class ColabOnePublicGateway:
                             has_active_waiter = True
                     self.responses.clear()
                     self.compaction_cache.clear()
+                    self.compaction_records.clear()
                     self._token_scale_by_model.clear()
                     self._output_reserve_boost_by_model.clear()
                     if self.key:
@@ -923,8 +1026,13 @@ class ColabOnePublicGateway:
             "ttft_ms": None,
             "prompt_tokens": None,
             "original_prompt_tokens": None,
+            "compacted_prompt_tokens": None,
             "compacted": False,
             "compaction_stage": "",
+            "compaction_trigger": "",
+            "compaction_cache_hit": False,
+            "compaction_duration_ms": None,
+            "has_compaction_detail": False,
             "completion_tokens": 0,
             "tokens_per_second": None,
             "prompt_tokens_per_second": None,
@@ -1119,6 +1227,44 @@ class ColabOnePublicGateway:
             metric["prompt_tokens_per_second"] = prompt_tps
             metric["estimated"] = bool(estimated)
             metric["error"] = str(error or "")[:160] if state != "completed" else ""
+            # Keep detail record & cumulative stats aligned with the actual GPU prompt_tokens
+            # for auto-compacted chat/responses requests once upstream finishes.
+            if (
+                state == "completed"
+                and metric.get("compacted")
+                and metric.get("kind") != "compact"
+                and isinstance(prompt_tok, int)
+                and prompt_tok > 0
+            ):
+                req_id = str(metric.get("id") or "")
+                detail = (
+                    self.compaction_records.get(req_id)
+                    if req_id
+                    else metric.get("_pending_compaction_detail")
+                )
+                orig_tok = int(
+                    metric.get("original_prompt_tokens")
+                    or (detail.get("original_tokens") if isinstance(detail, dict) else 0)
+                    or 0
+                )
+                if orig_tok > 0:
+                    new_saved = max(0, orig_tok - prompt_tok)
+                    prev_saved = int(metric.get("_compaction_saved_tokens") or 0)
+                    if new_saved != prev_saved:
+                        self.compaction_stats["saved_tokens_total"] = max(
+                            0,
+                            self.compaction_stats["saved_tokens_total"]
+                            + (new_saved - prev_saved),
+                        )
+                        metric["_compaction_saved_tokens"] = new_saved
+                    metric["compacted_prompt_tokens"] = prompt_tok
+                    if isinstance(detail, dict):
+                        detail["original_tokens"] = orig_tok
+                        detail["compacted_tokens"] = prompt_tok
+                        detail["saved_tokens"] = new_saved
+                        detail["saved_pct"] = round(
+                            (new_saved / max(1, orig_tok)) * 100.0, 1
+                        )
             if metric.get("_registered") and not metric.get("_finish_logged"):
                 metric["_finish_logged"] = True
                 self.note(
@@ -1188,6 +1334,13 @@ class ColabOnePublicGateway:
                     f"API 请求 #{self.total} 上下文超限（约 {orig_toks} / {ctx_toks} tokens），已自动压缩为约 {comp_toks} tokens",
                     level="warning",
                 )
+            pending_detail = metric.pop("_pending_compaction_detail", None)
+            if isinstance(pending_detail, dict):
+                pending_detail["request_id"] = result["id"]
+                pending_detail["seq"] = self.total
+                pending_detail["model"] = display_model
+                self._store_compaction_detail_locked(result["id"], pending_detail)
+                metric["has_compaction_detail"] = True
             if metric["state"] != "running" and not metric.get("_finish_logged"):
                 metric["_finish_logged"] = True
                 self.note(
@@ -1430,6 +1583,88 @@ class ColabOnePublicGateway:
             return None
         return None
 
+    def update_compaction_policy(self, raw: Any) -> dict[str, Any]:
+        from pydantic import ValidationError
+
+        try:
+            policy = ColabOneCompactionPolicy.model_validate(raw)
+        except ValidationError as exc:
+            raise ValueError(str(exc)) from None
+        updated = policy.model_dump()
+        with self.lock:
+            changed = self.compaction_policy != updated
+            self.compaction_policy = dict(updated)
+        if changed:
+            mode_labels = {
+                "auto": "自动压缩",
+                "prune_only": "仅裁剪工具",
+                "off": "关闭自动压缩",
+            }
+            mode_zh = mode_labels.get(updated["mode"], updated["mode"])
+            if updated["mode"] == "off":
+                self.note(f"已更新对外 API 上下文压缩策略：{mode_zh}")
+            else:
+                self.note(
+                    f"已更新对外 API 上下文压缩策略：{mode_zh}（触发水位 {updated['trigger_pct']}%）"
+                )
+        return {"ok": True, "compaction_policy": dict(updated)}
+
+    def get_compaction_detail(self, request_id: str) -> dict[str, Any]:
+        rid = str(request_id or "").strip()
+        if not rid:
+            raise KeyError("压缩详情不存在或已过期")
+        with self.lock:
+            record = self.compaction_records.get(rid)
+            if record is None:
+                raise KeyError("压缩详情不存在或已过期")
+            self.compaction_records.move_to_end(rid)
+            return json.loads(json.dumps(record, ensure_ascii=False))
+
+    def _resolve_effective_compaction_policy(
+        self,
+        *,
+        auto_compact: bool = True,
+        compact_mode_override: str | None = None,
+    ) -> tuple[str, int, bool]:
+        with self.lock:
+            policy = dict(self.compaction_policy)
+        trigger_pct = int(policy.get("trigger_pct", COLABONE_DEFAULT_COMPACTION_TRIGGER_PCT))
+        if compact_mode_override in ("auto", "prune_only", "off"):
+            return compact_mode_override, trigger_pct, True
+        if not auto_compact:
+            return "off", trigger_pct, True
+        mode = str(policy.get("mode", COLABONE_DEFAULT_COMPACTION_MODE))
+        if mode not in ("auto", "prune_only", "off"):
+            mode = COLABONE_DEFAULT_COMPACTION_MODE
+        return mode, trigger_pct, False
+
+    def _store_compaction_detail_locked(
+        self, request_id: str, detail: dict[str, Any]
+    ) -> None:
+        if not request_id or not isinstance(detail, dict):
+            return
+        summary_text = str(detail.get("summary_text") or "")
+        summary_bytes = summary_text.encode("utf-8")
+        if len(summary_bytes) > MAX_COMPACTION_SUMMARY_PREVIEW_BYTES:
+            clipped = summary_bytes[:MAX_COMPACTION_SUMMARY_PREVIEW_BYTES].decode(
+                "utf-8", errors="ignore"
+            )
+            detail = {**detail, "summary_text": clipped + "\n[... truncated for preview ...]"}
+        self.compaction_records[request_id] = detail
+        self.compaction_records.move_to_end(request_id)
+
+        def _entry_bytes(item: dict[str, Any]) -> int:
+            return len(
+                json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            )
+
+        total_bytes = sum(_entry_bytes(v) for v in self.compaction_records.values())
+        while len(self.compaction_records) > MAX_COMPACTION_DETAILS or (
+            len(self.compaction_records) > 1 and total_bytes > MAX_COMPACTION_DETAILS_BYTES
+        ):
+            _, evicted = self.compaction_records.popitem(last=False)
+            total_bytes -= _entry_bytes(evicted)
+
     def _record_compaction_metric(
         self,
         slot: dict[str, Any],
@@ -1439,39 +1674,144 @@ class ColabOnePublicGateway:
         stage: str,
         ctx_tokens: int,
         log_note: bool = True,
+        trigger: str = "proactive",
+        policy_mode: str = "auto",
+        header_override: bool = False,
+        trigger_budget_tokens: int | None = None,
+        duration_ms: int | None = None,
+        cache_hit: bool = False,
+        pruned_tool_outputs_count: int = 0,
+        summarized_groups_count: int = 0,
+        retained_groups_count: int = 0,
+        chunks_count: int = 0,
+        summary_text: str = "",
+        before_outline: dict[str, Any] | None = None,
     ) -> None:
         metric = slot.get("metric")
         emit_now = False
         seq = 0
+        is_cache_hit = bool(cache_hit or stage == "cache_hold")
         with self.lock:
-            if isinstance(metric, dict):
-                prev_orig = metric.get("original_prompt_tokens")
-                metric["compacted"] = True
-                metric["original_prompt_tokens"] = (
-                    max(prev_orig, original_tokens)
-                    if isinstance(prev_orig, int) and prev_orig > 0
-                    else original_tokens
+            prev_orig = (
+                metric.get("original_prompt_tokens")
+                if isinstance(metric, dict)
+                else None
+            )
+            effective_orig = (
+                max(prev_orig, int(original_tokens))
+                if isinstance(prev_orig, int) and prev_orig > 0
+                else int(original_tokens)
+            )
+            effective_compacted = max(0, int(compacted_tokens))
+            saved_tokens = max(0, effective_orig - effective_compacted)
+            saved_pct = (
+                round((saved_tokens / max(1, effective_orig)) * 100.0, 1)
+                if effective_orig > 0
+                else 0.0
+            )
+            cumulative_duration_ms: int | None = None
+            if isinstance(duration_ms, int):
+                prev_dur = (
+                    metric.get("compaction_duration_ms")
+                    if isinstance(metric, dict)
+                    else None
                 )
+                cumulative_duration_ms = (
+                    max(0, int(prev_dur)) + max(0, int(duration_ms))
+                    if isinstance(prev_dur, int)
+                    else max(0, int(duration_ms))
+                )
+            detail_payload: dict[str, Any] = {
+                "request_id": "",
+                "seq": 0,
+                "kind": str(slot.get("kind") or ""),
+                "endpoint": _ENDPOINT_BY_KIND.get(str(slot.get("kind") or ""), ""),
+                "model": str(slot.get("public_model") or ""),
+                "created_at": time.time(),
+                "trigger": trigger,
+                "policy_mode": policy_mode,
+                "header_override": bool(header_override),
+                "stage": stage,
+                "original_tokens": effective_orig,
+                "compacted_tokens": effective_compacted,
+                "saved_tokens": saved_tokens,
+                "saved_pct": saved_pct,
+                "context_length": int(ctx_tokens),
+                "trigger_budget_tokens": (
+                    int(trigger_budget_tokens)
+                    if isinstance(trigger_budget_tokens, int) and trigger_budget_tokens > 0
+                    else None
+                ),
+                "duration_ms": cumulative_duration_ms,
+                "cache_hit": is_cache_hit,
+                "pruned_tool_outputs_count": max(0, int(pruned_tool_outputs_count)),
+                "summarized_groups_count": max(0, int(summarized_groups_count)),
+                "retained_groups_count": max(0, int(retained_groups_count)),
+                "chunks_count": max(0, int(chunks_count)),
+                "summary_text": str(summary_text or "").strip(),
+                "before_outline": before_outline if isinstance(before_outline, dict) else None,
+            }
+            already_counted = bool(isinstance(metric, dict) and metric.get("_compaction_counted"))
+            if not already_counted:
+                self.compaction_stats["total"] += 1
+                if is_cache_hit:
+                    self.compaction_stats["cache_hits"] += 1
+                self.compaction_stats["saved_tokens_total"] += saved_tokens
+            elif isinstance(metric, dict):
+                prev_saved = int(metric.get("_compaction_saved_tokens") or 0)
+                if saved_tokens != prev_saved:
+                    self.compaction_stats["saved_tokens_total"] = max(
+                        0,
+                        self.compaction_stats["saved_tokens_total"]
+                        + (saved_tokens - prev_saved),
+                    )
+                prev_hit = bool(metric.get("_compaction_cache_hit_counted"))
+                if prev_hit and not is_cache_hit:
+                    self.compaction_stats["cache_hits"] = max(
+                        0, self.compaction_stats["cache_hits"] - 1
+                    )
+                elif not prev_hit and is_cache_hit:
+                    self.compaction_stats["cache_hits"] += 1
+            if isinstance(metric, dict):
+                metric["_compaction_counted"] = True
+                metric["_compaction_cache_hit_counted"] = is_cache_hit
+                metric["_compaction_saved_tokens"] = saved_tokens
+                metric["compacted"] = True
+                metric["original_prompt_tokens"] = effective_orig
+                metric["compacted_prompt_tokens"] = effective_compacted
                 metric["compaction_stage"] = stage
+                metric["compaction_trigger"] = trigger
+                metric["compaction_cache_hit"] = is_cache_hit
+                if cumulative_duration_ms is not None:
+                    metric["compaction_duration_ms"] = cumulative_duration_ms
+                if metric.get("_registered") and metric.get("id"):
+                    detail_payload["request_id"] = str(metric["id"])
+                    detail_payload["seq"] = int(metric.get("seq") or 0)
+                    detail_payload["model"] = str(metric.get("model") or detail_payload["model"])
+                    self._store_compaction_detail_locked(str(metric["id"]), detail_payload)
+                    metric["has_compaction_detail"] = True
+                else:
+                    metric["_pending_compaction_detail"] = detail_payload
+                    metric["has_compaction_detail"] = True
                 if log_note:
                     if metric.get("_registered"):
                         seq = int(metric.get("seq") or 0)
                         emit_now = True
                     else:
                         metric.setdefault("_pending_compaction_notes", []).append(
-                            (original_tokens, compacted_tokens, ctx_tokens)
+                            (effective_orig, effective_compacted, ctx_tokens)
                         )
             elif log_note:
                 emit_now = True
             if emit_now:
                 if seq > 0:
                     self.note(
-                        f"API 请求 #{seq} 上下文超限（约 {original_tokens} / {ctx_tokens} tokens），已自动压缩为约 {compacted_tokens} tokens",
+                        f"API 请求 #{seq} 上下文超限（约 {effective_orig} / {ctx_tokens} tokens），已自动压缩为约 {effective_compacted} tokens",
                         level="warning",
                     )
                 else:
                     self.note(
-                        f"API 请求上下文超限（约 {original_tokens} / {ctx_tokens} tokens），已自动压缩为约 {compacted_tokens} tokens",
+                        f"API 请求上下文超限（约 {effective_orig} / {ctx_tokens} tokens），已自动压缩为约 {effective_compacted} tokens",
                         level="warning",
                     )
 
@@ -1546,10 +1886,13 @@ class ColabOnePublicGateway:
                 + trimmed_inst
             )
 
-        summary_max_tokens = min(1024, max(128, effective_ctx // 6))
+        if effective_ctx <= 16384:
+            summary_max_tokens = min(1024, max(128, effective_ctx // 6))
+        else:
+            summary_max_tokens = min(2048, max(1024, effective_ctx // 16))
         if isinstance(max_output_tokens, int) and max_output_tokens >= 128:
             summary_max_tokens = min(summary_max_tokens, max_output_tokens)
-        running_summary_cap = min(1024, max(128, effective_ctx // 8))
+        running_summary_cap = min(summary_max_tokens, max(128, effective_ctx // 8))
         reserved_tokens = (
             summary_max_tokens + running_summary_cap + estimate_tokens(sys_prompt) + 128
         )
@@ -1566,6 +1909,8 @@ class ColabOnePublicGateway:
                     blocks, chunk_token_budget
                 )
             ]
+        if status_out is not None:
+            status_out["chunks_count"] = len(chunk_pairs)
 
         running_summary = prior_summary.strip()
         total_in = 0
@@ -1597,12 +1942,17 @@ class ColabOnePublicGateway:
             while True:
                 if not cur_running:
                     user_prompt = (
-                        "Compact the following conversation history into a concise continuation handoff summary:\n\n"
+                        "Compact the following conversation history into a concise continuation "
+                        "handoff summary using the six required Markdown sections:\n\n"
                         + cur_chunk
                     )
                 else:
                     user_prompt = (
-                        "Update the running continuation summary by incorporating the next segment of conversation history.\n\n"
+                        "Update the running continuation summary in place by incorporating the "
+                        "next segment of conversation history. Preserve all six required Markdown "
+                        "sections, keep still-relevant file paths, symbols, verified facts, and "
+                        "failed attempts, move completed items out of Exact Next Step, and update "
+                        "Exact Next Step.\n\n"
                         f"[RUNNING_SUMMARY]\n{cur_running}\n\n"
                         f"[NEXT_HISTORY_SEGMENT]\n{cur_chunk}"
                     )
@@ -1743,6 +2093,7 @@ class ColabOnePublicGateway:
         instructions: str | None,
         *,
         keepalive_cb=None,
+        status_out: dict[str, Any] | None = None,
     ) -> tuple[str, dict[str, int], dict[str, Any]]:
         blocks = render_items_for_compaction(items)
         return await self._run_compaction_blocks(
@@ -1752,6 +2103,7 @@ class ColabOnePublicGateway:
             blocks,
             instructions,
             keepalive_cb=keepalive_cb,
+            status_out=status_out,
         )
 
     async def _auto_compact_chat_payload(
@@ -1767,17 +2119,24 @@ class ColabOnePublicGateway:
         force: bool = False,
         keepalive_cb=None,
         allow_cache: bool = True,
+        mode: str = "auto",
+        max_fit_budget: int | None = None,
     ) -> dict[str, Any]:
-        """Three-stage automatic context compactor:
+        """Three-stage automatic context compactor with policy mode and structured telemetry:
         0. Monotonic pinned-checkpoint hysteresis hold (zero GPU overhead, ~99% KV cache hit).
-        1. Fast pruning of bulky older tool outputs/arguments (zero GPU overhead).
-        2. Rolling semantic summary of older turns with incremental prefix cache.
+        1. Semantic-aware pruning of bulky older tool outputs/arguments (zero GPU overhead).
+        2. Rolling 6-section anchored semantic summary of older turns with incremental prefix cache.
         3. Extreme single-turn / tail safety clamp so messages always fit inside ctx_tokens.
         """
+        comp_started = time.perf_counter()
         raw_msgs = list(chat_payload.get("messages") or [])
         tools = chat_payload.get("tools")
         orig_tokens = estimate_messages_tokens(raw_msgs, tools)
-        if not force and orig_tokens <= target_input_budget:
+
+        def _elapsed_ms() -> int:
+            return max(0, int(round((time.perf_counter() - comp_started) * 1000)))
+
+        def _noop_result() -> dict[str, Any]:
             return {
                 "compacted": False,
                 "stage": "",
@@ -1785,7 +2144,18 @@ class ColabOnePublicGateway:
                 "compacted_tokens": orig_tokens,
                 "messages": raw_msgs,
                 "extra_usage": None,
+                "duration_ms": _elapsed_ms(),
+                "cache_hit": False,
+                "pruned_tool_outputs_count": 0,
+                "summarized_groups_count": 0,
+                "retained_groups_count": 0,
+                "chunks_count": 0,
+                "summary_text": "",
+                "before_outline": None,
             }
+
+        if mode == "off" or (not force and orig_tokens <= target_input_budget):
+            return _noop_result()
 
         leading_system, groups = group_chat_messages(raw_msgs)
         sys_hint = instructions
@@ -1829,7 +2199,7 @@ class ColabOnePublicGateway:
         # If a conversation is already running under a cached summary checkpoint, hold it
         # monotonically while it fits so Stage 1 never bounces back to raw pruned turns and
         # destroys llama-server's KV prefix cache.
-        if allow_cache and len(groups) > 1 and self._has_compaction_cache():
+        if mode == "auto" and allow_cache and len(groups) > 1 and self._has_compaction_cache():
             ensure_chain_hashes()
             if pinned_idx >= 0 and pinned_summary:
                 pinned_msgs = assemble_compacted_chat_messages(
@@ -1837,21 +2207,66 @@ class ColabOnePublicGateway:
                 )
                 pinned_tokens = estimate_messages_tokens(pinned_msgs, tools)
                 if pinned_tokens <= target_input_budget and pinned_tokens < orig_tokens:
+                    sum_cnt = pinned_idx + 1
+                    ret_cnt = max(0, len(groups) - sum_cnt)
                     return {
                         "compacted": True,
-                        "stage": "summary",
+                        "stage": "cache_hold",
                         "original_tokens": orig_tokens,
                         "compacted_tokens": pinned_tokens,
                         "messages": pinned_msgs,
                         "extra_usage": None,
+                        "duration_ms": _elapsed_ms(),
+                        "cache_hit": True,
+                        "pruned_tool_outputs_count": 0,
+                        "summarized_groups_count": sum_cnt,
+                        "retained_groups_count": ret_cnt,
+                        "chunks_count": 0,
+                        "summary_text": pinned_summary,
+                        "before_outline": build_compaction_before_outline(
+                            raw_msgs,
+                            summarized_groups_count=sum_cnt,
+                            retained_groups_count=ret_cnt,
+                            stage="cache_hold",
+                        ),
                     }
 
-        # Stage 1: fast tool output & argument pruning on older turns.
-        pruned_msgs, pruned_changed = prune_older_tool_outputs(
+        # Stage 1: semantic-aware tool output & locator-preserving argument pruning on older turns.
+        pruned_msgs, pruned_changed, prune_stats = prune_older_tool_outputs_with_stats(
             raw_msgs, tools, target_input_budget
         )
         pruned_tokens = estimate_messages_tokens(pruned_msgs, tools)
-        if pruned_changed and pruned_tokens <= target_input_budget:
+        pruned_out_cnt = int(prune_stats.get("pruned_tool_outputs_count") or 0)
+        pruned_arg_cnt = int(prune_stats.get("pruned_tool_args_count") or 0)
+        pruned_tools_list = list(prune_stats.get("pruned_tools") or [])
+        pruned_group_indices = list(prune_stats.get("pruned_group_indices") or [])
+        # In prune_only mode, accept Stage 1 whenever semantic pruning shrinks the prompt enough to
+        # safely fit inside ctx_tokens (in calibrated estimator space) even if above the proactive
+        # watermark, so we never discard valid tool pruning and spuriously fail with 400.
+        default_fit_limit = ctx_tokens - max(256, min(2048, ctx_tokens // 8))
+        prune_accept_limit = (
+            max(
+                target_input_budget,
+                int(max_fit_budget)
+                if isinstance(max_fit_budget, int) and max_fit_budget > 0
+                else default_fit_limit,
+            )
+            if mode == "prune_only"
+            else target_input_budget
+        )
+        if (
+            pruned_changed
+            and pruned_tokens < orig_tokens
+            and pruned_tokens <= prune_accept_limit
+        ):
+            prune_lines = [
+                "## Semantic Tool Pruning (Zero-LLM Stage 1)",
+                f"- Pruned {pruned_out_cnt} older tool outputs and {pruned_arg_cnt} oversized tool arguments while preserving recent turns verbatim.",
+            ]
+            for pt in pruned_tools_list[:8]:
+                prune_lines.append(
+                    f"- `{pt.get('name', 'tool')}`: ~{pt.get('orig_tokens', 0)} to ~{pt.get('pruned_tokens', 0)} tokens"
+                )
             return {
                 "compacted": True,
                 "stage": "prune",
@@ -1859,12 +2274,40 @@ class ColabOnePublicGateway:
                 "compacted_tokens": pruned_tokens,
                 "messages": pruned_msgs,
                 "extra_usage": None,
+                "duration_ms": _elapsed_ms(),
+                "cache_hit": False,
+                "pruned_tool_outputs_count": pruned_out_cnt,
+                "summarized_groups_count": 0,
+                "retained_groups_count": len(groups),
+                "chunks_count": 0,
+                "summary_text": "\n".join(prune_lines),
+                "before_outline": build_compaction_before_outline(
+                    raw_msgs,
+                    retained_groups_count=len(groups),
+                    pruned_tools=pruned_tools_list,
+                    pruned_group_indices=pruned_group_indices,
+                    stage="prune",
+                ),
             }
 
-        # Stage 2: rolling semantic summary of older atomic turn groups + hysteresis reset.
+        # In prune_only mode, never fall through to LLM summarization or hard truncation.
+        if mode == "prune_only":
+            return _noop_result()
+
+        # Stage 2: rolling 6-section anchored semantic summary of older atomic turn groups + hysteresis reset.
         candidate_msgs = pruned_msgs if pruned_changed else raw_msgs
+        effective_pruned_out_cnt = pruned_out_cnt if pruned_changed else 0
+        effective_pruned_tools = list(pruned_tools_list) if pruned_changed else []
+        effective_pruned_group_indices: list[int] | None = (
+            list(pruned_group_indices) if pruned_changed else None
+        )
         extra_usage: dict[str, int] | None = None
         had_summary = False
+        final_summary_text = ""
+        final_summarized_groups = 0
+        final_retained_groups = len(groups)
+        final_chunks_count = 0
+        final_cache_hit = False
 
         if len(groups) > 1:
             ensure_chain_hashes()
@@ -1931,6 +2374,7 @@ class ColabOnePublicGateway:
                 skip_stage2_summary = False
                 if cached_idx == len(chain_hashes) - 1 and prior_summary:
                     summary_text = prior_summary
+                    final_cache_hit = True
                 else:
                     delta_groups = older_groups[cached_idx + 1 :]
                     grouped_blocks: list[tuple[int, str]] = []
@@ -1946,12 +2390,15 @@ class ColabOnePublicGateway:
                     # target_input_budget with ZERO dropped turns. Otherwise summarize delta_groups
                     # so concise instructions in delta_groups are never silently dropped by Stage 3a.
                     shortcut_pruned_msgs: list[dict[str, Any]] | None = None
+                    shortcut_stats: dict[str, Any] = {}
                     if prior_summary and delta_tokens <= 256:
                         candidate_tail_msgs = assemble_compacted_chat_messages(
                             leading_system, prior_summary, groups[cached_idx + 1 :]
                         )
-                        pruned_cand, pruned_cand_changed = prune_older_tool_outputs(
-                            candidate_tail_msgs, tools, target_input_budget
+                        pruned_cand, pruned_cand_changed, shortcut_stats = (
+                            prune_older_tool_outputs_with_stats(
+                                candidate_tail_msgs, tools, target_input_budget
+                            )
                         )
                         if (
                             pruned_cand_changed
@@ -1960,20 +2407,43 @@ class ColabOnePublicGateway:
                             shortcut_pruned_msgs = pruned_cand
 
                     if shortcut_pruned_msgs is not None:
+                        sum_cnt = cached_idx + 1
+                        ret_cnt = max(0, len(groups) - sum_cnt)
                         return {
                             "compacted": True,
-                            "stage": "summary",
+                            "stage": "cache_hold",
                             "original_tokens": orig_tokens,
                             "compacted_tokens": estimate_messages_tokens(shortcut_pruned_msgs, tools),
                             "messages": shortcut_pruned_msgs,
                             "extra_usage": None,
+                            "duration_ms": _elapsed_ms(),
+                            "cache_hit": True,
+                            "pruned_tool_outputs_count": int(
+                                shortcut_stats.get("pruned_tool_outputs_count") or 0
+                            ),
+                            "summarized_groups_count": sum_cnt,
+                            "retained_groups_count": ret_cnt,
+                            "chunks_count": 0,
+                            "summary_text": prior_summary,
+                            "before_outline": build_compaction_before_outline(
+                                raw_msgs,
+                                summarized_groups_count=sum_cnt,
+                                retained_groups_count=ret_cnt,
+                                pruned_tools=list(shortcut_stats.get("pruned_tools") or []),
+                                stage="cache_hold",
+                            ),
                         }
 
+                    summary_ceiling = (
+                        2048
+                        if ctx_tokens >= 32768
+                        else (1536 if ctx_tokens >= 24576 else 1024)
+                    )
                     if prior_summary:
                         prior_toks = estimate_tokens(prior_summary)
                         summary_out_cap = min(
-                            1024,
-                            max(256, prior_toks + min(384, max(128, delta_tokens // 3))),
+                            summary_ceiling,
+                            max(256, prior_toks + min(512, max(128, delta_tokens // 3))),
                         )
                         if delta_tokens > 0:
                             summary_out_cap = min(
@@ -1981,15 +2451,18 @@ class ColabOnePublicGateway:
                                 max(256, prior_toks + max(0, delta_tokens - 128)),
                             )
                     else:
-                        summary_out_cap = min(1024, max(192, older_tokens // 2))
+                        summary_out_cap = min(summary_ceiling, max(192, older_tokens // 2))
 
                     # Request slightly tighter real BPE output cap when cap is at ceiling so
                     # normal high-vocab (e.g. Qwen3 ~0.84x) summaries stay under heuristic clip.
-                    request_max_tokens = (
-                        min(896, summary_out_cap)
-                        if summary_out_cap >= 960
-                        else summary_out_cap
-                    )
+                    if summary_out_cap >= 1920:
+                        request_max_tokens = min(1792, summary_out_cap)
+                    elif summary_out_cap >= 1440:
+                        request_max_tokens = min(1344, summary_out_cap)
+                    elif summary_out_cap >= 960:
+                        request_max_tokens = min(896, summary_out_cap)
+                    else:
+                        request_max_tokens = summary_out_cap
                     hard_clip_limit = summary_out_cap
 
                     # Cumulative token count for each older_groups prefix so intermediate checkpoints
@@ -2030,6 +2503,7 @@ class ColabOnePublicGateway:
                         on_checkpoint=cache_intermediate,
                         status_out=compact_status,
                     )
+                    final_chunks_count = int(compact_status.get("chunks_count") or 0)
                     all_clean = bool(compact_status.get("all_chunks_clean"))
                     had_clean_update = bool(compact_status.get("had_clean_update"))
                     last_clean_ckpt = compact_status.get("last_clean_checkpoint")
@@ -2062,48 +2536,136 @@ class ColabOnePublicGateway:
                         if should_cache_final:
                             self._compaction_cache_put(chain_hashes[-1], summary_text)
                         had_summary = True
+                        final_summary_text = summary_text
+                        final_retained_groups = len(recent_groups)
+                        final_summarized_groups = max(0, len(groups) - len(recent_groups))
                         candidate_msgs = summarized_msgs
+                        effective_pruned_out_cnt = 0
+                        effective_pruned_tools = []
+                        effective_pruned_group_indices = None
+                        resolved_stage = "cache_hold" if final_cache_hit else "summary"
                         if sum_tokens <= target_input_budget:
                             return {
                                 "compacted": True,
-                                "stage": "summary",
+                                "stage": resolved_stage,
                                 "original_tokens": orig_tokens,
                                 "compacted_tokens": sum_tokens,
                                 "messages": summarized_msgs,
                                 "extra_usage": extra_usage,
+                                "duration_ms": _elapsed_ms(),
+                                "cache_hit": final_cache_hit,
+                                "pruned_tool_outputs_count": 0,
+                                "summarized_groups_count": final_summarized_groups,
+                                "retained_groups_count": final_retained_groups,
+                                "chunks_count": final_chunks_count,
+                                "summary_text": final_summary_text,
+                                "before_outline": build_compaction_before_outline(
+                                    raw_msgs,
+                                    summarized_groups_count=final_summarized_groups,
+                                    retained_groups_count=final_retained_groups,
+                                    stage=resolved_stage,
+                                ),
                             }
                         # Before dropping entire recent turns in Stage 3, prune bulky tool outputs inside recent_groups.
-                        pruned_sum_msgs, pruned_sum_changed = prune_older_tool_outputs(
-                            summarized_msgs, tools, target_input_budget
+                        pruned_sum_msgs, pruned_sum_changed, tail_prune_stats = (
+                            prune_older_tool_outputs_with_stats(
+                                summarized_msgs, tools, target_input_budget
+                            )
                         )
                         if pruned_sum_changed:
                             pruned_sum_tokens = estimate_messages_tokens(pruned_sum_msgs, tools)
                             candidate_msgs = pruned_sum_msgs
+                            effective_pruned_out_cnt = int(
+                                tail_prune_stats.get("pruned_tool_outputs_count") or 0
+                            )
+                            effective_pruned_tools = list(
+                                tail_prune_stats.get("pruned_tools") or []
+                            )
                             if pruned_sum_tokens <= target_input_budget:
                                 return {
                                     "compacted": True,
-                                    "stage": "summary",
+                                    "stage": resolved_stage,
                                     "original_tokens": orig_tokens,
                                     "compacted_tokens": pruned_sum_tokens,
                                     "messages": pruned_sum_msgs,
                                     "extra_usage": extra_usage,
+                                    "duration_ms": _elapsed_ms(),
+                                    "cache_hit": final_cache_hit,
+                                    "pruned_tool_outputs_count": effective_pruned_out_cnt,
+                                    "summarized_groups_count": final_summarized_groups,
+                                    "retained_groups_count": final_retained_groups,
+                                    "chunks_count": final_chunks_count,
+                                    "summary_text": final_summary_text,
+                                    "before_outline": build_compaction_before_outline(
+                                        raw_msgs,
+                                        summarized_groups_count=final_summarized_groups,
+                                        retained_groups_count=final_retained_groups,
+                                        pruned_tools=effective_pruned_tools,
+                                        stage=resolved_stage,
+                                    ),
                                 }
 
         # Stage 3: extreme clamp for oversized single messages / system prompts / final tool outputs.
         clamped_msgs, clamped_changed = truncate_messages_to_budget(
             candidate_msgs, tools, target_input_budget
         )
+        if not (clamped_changed or had_summary or pruned_changed):
+            return _noop_result()
         clamped_tokens = estimate_messages_tokens(clamped_msgs, tools)
+        final_stage = (
+            "truncate"
+            if clamped_changed
+            else (("cache_hold" if final_cache_hit else "summary") if had_summary else "prune")
+        )
+        if final_summary_text:
+            fallback_summary_text = final_summary_text
+        elif final_stage == "prune":
+            prune_lines = [
+                "## Semantic Tool Pruning (Zero-LLM Stage 1)",
+                f"- Pruned {effective_pruned_out_cnt} older tool outputs while preserving recent turns verbatim.",
+            ]
+            for pt in effective_pruned_tools[:8]:
+                prune_lines.append(
+                    f"- `{pt.get('name', 'tool')}`: ~{pt.get('orig_tokens', 0)} to ~{pt.get('pruned_tokens', 0)} tokens"
+                )
+            fallback_summary_text = "\n".join(prune_lines)
+        else:
+            fallback_summary_text = (
+                "## Safety Clamp Truncation (Stage 3)\n"
+                f"- Reduced oversized payload from ~{orig_tokens} to ~{clamped_tokens} tokens to fit active context window."
+            )
         return {
-            "compacted": bool(clamped_changed or had_summary or pruned_changed),
-            "stage": "truncate" if clamped_changed else ("summary" if had_summary else "prune"),
+            "compacted": True,
+            "stage": final_stage,
             "original_tokens": orig_tokens,
             "compacted_tokens": clamped_tokens,
             "messages": clamped_msgs,
             "extra_usage": extra_usage,
+            "duration_ms": _elapsed_ms(),
+            "cache_hit": final_cache_hit,
+            "pruned_tool_outputs_count": effective_pruned_out_cnt,
+            "summarized_groups_count": final_summarized_groups,
+            "retained_groups_count": final_retained_groups,
+            "chunks_count": final_chunks_count,
+            "summary_text": fallback_summary_text,
+            "before_outline": build_compaction_before_outline(
+                raw_msgs,
+                summarized_groups_count=final_summarized_groups,
+                retained_groups_count=final_retained_groups,
+                pruned_tools=effective_pruned_tools,
+                pruned_group_indices=effective_pruned_group_indices,
+                stage=final_stage,
+            ),
         }
 
-    def chat(self, body, *, auto_compact: bool = True, _return_slot: bool = False):
+    def chat(
+        self,
+        body,
+        *,
+        auto_compact: bool = True,
+        compact_mode_override: str | None = None,
+        _return_slot: bool = False,
+    ):
         raw = body.model_dump(exclude_none=True) if hasattr(body, "model_dump") else body
         model, stream, payload = normalize_chat_request(raw)
         raw_reasoning_effort = (
@@ -2159,15 +2721,23 @@ class ColabOnePublicGateway:
                             explicit_max_tokens = _clamp_upstream_max_tokens(
                                 upstream_payload, effective_ctx
                             )
+                            effective_mode, effective_trigger_pct, header_override = (
+                                self._resolve_effective_compaction_policy(
+                                    auto_compact=auto_compact,
+                                    compact_mode_override=compact_mode_override,
+                                )
+                            )
+                            compaction_enabled = effective_mode != "off"
                             target_budget = _compute_target_input_budget(
                                 effective_ctx,
                                 explicit_max_tokens,
                                 reasoning_effort=raw_reasoning_effort,
                                 extra_reserve=self._get_output_reserve_boost(cal_key),
+                                trigger_pct=effective_trigger_pct,
                             )
 
                             if (
-                                auto_compact
+                                compaction_enabled
                                 and self.runtime.chat_transport is None
                                 and not self._has_token_scale(cal_key)
                                 and cur_est_prompt >= int(target_budget * 0.45)
@@ -2194,16 +2764,21 @@ class ColabOnePublicGateway:
                                 if stream:
                                     await self._enqueue(slot, task, b": compacting\n\n")
 
-                            if auto_compact and calibrated_prompt > target_budget:
+                            if compaction_enabled and calibrated_prompt > target_budget:
                                 est_target_budget = max(256, int(target_budget / scale))
+                                est_fit_budget = _compute_prune_fit_budget(
+                                    effective_ctx, scale, est_target_budget
+                                )
                                 comp_res = await self._auto_compact_chat_payload(
                                     http,
                                     task,
                                     internal_model,
                                     upstream_payload,
-                                    ctx_tokens=ctx_tokens,
+                                    ctx_tokens=effective_ctx,
                                     target_input_budget=est_target_budget,
                                     keepalive_cb=send_keepalive,
+                                    mode=effective_mode,
+                                    max_fit_budget=est_fit_budget,
                                 )
                                 if comp_res["compacted"]:
                                     upstream_payload["messages"] = comp_res["messages"]
@@ -2218,6 +2793,24 @@ class ColabOnePublicGateway:
                                         compacted_tokens=int(math.ceil(cur_est_prompt * scale)),
                                         stage=comp_res["stage"],
                                         ctx_tokens=ctx_tokens,
+                                        trigger="proactive",
+                                        policy_mode=effective_mode,
+                                        header_override=header_override,
+                                        trigger_budget_tokens=target_budget,
+                                        duration_ms=comp_res.get("duration_ms"),
+                                        cache_hit=bool(comp_res.get("cache_hit")),
+                                        pruned_tool_outputs_count=int(
+                                            comp_res.get("pruned_tool_outputs_count") or 0
+                                        ),
+                                        summarized_groups_count=int(
+                                            comp_res.get("summarized_groups_count") or 0
+                                        ),
+                                        retained_groups_count=int(
+                                            comp_res.get("retained_groups_count") or 0
+                                        ),
+                                        chunks_count=int(comp_res.get("chunks_count") or 0),
+                                        summary_text=str(comp_res.get("summary_text") or ""),
+                                        before_outline=comp_res.get("before_outline"),
                                     )
 
                             if stream:
@@ -2247,7 +2840,7 @@ class ColabOnePublicGateway:
                                                     cal_key, cur_est_prompt, err.prompt_tokens
                                                 )
                                             if (
-                                                auto_compact
+                                                compaction_enabled
                                                 and not reactive_retried
                                                 and err.error_code == "context_length_exceeded"
                                             ):
@@ -2266,6 +2859,14 @@ class ColabOnePublicGateway:
                                                     explicit_max_tokens,
                                                     reasoning_effort=raw_reasoning_effort,
                                                 )
+                                                reactive_scale = self._get_token_scale(cal_key)
+                                                reactive_fit_budget = _compute_prune_fit_budget(
+                                                    real_ctx,
+                                                    reactive_scale,
+                                                    tight_budget,
+                                                    est_prompt=cur_est_prompt,
+                                                    real_prompt=err.prompt_tokens,
+                                                )
                                                 comp_res = await self._auto_compact_chat_payload(
                                                     http,
                                                     task,
@@ -2276,6 +2877,8 @@ class ColabOnePublicGateway:
                                                     force=True,
                                                     keepalive_cb=send_keepalive,
                                                     allow_cache=not chat_auto_compacted,
+                                                    mode=effective_mode,
+                                                    max_fit_budget=reactive_fit_budget,
                                                 )
                                                 if comp_res["compacted"]:
                                                     upstream_payload["messages"] = comp_res["messages"]
@@ -2298,6 +2901,35 @@ class ColabOnePublicGateway:
                                                         ),
                                                         stage=comp_res["stage"],
                                                         ctx_tokens=real_ctx,
+                                                        trigger="reactive_overflow",
+                                                        policy_mode=effective_mode,
+                                                        header_override=header_override,
+                                                        trigger_budget_tokens=int(
+                                                            math.ceil(tight_budget * new_scale)
+                                                        ),
+                                                        duration_ms=comp_res.get("duration_ms"),
+                                                        cache_hit=bool(comp_res.get("cache_hit")),
+                                                        pruned_tool_outputs_count=int(
+                                                            comp_res.get("pruned_tool_outputs_count")
+                                                            or 0
+                                                        ),
+                                                        summarized_groups_count=int(
+                                                            comp_res.get("summarized_groups_count")
+                                                            or 0
+                                                        ),
+                                                        retained_groups_count=int(
+                                                            comp_res.get("retained_groups_count")
+                                                            or 0
+                                                        ),
+                                                        chunks_count=int(
+                                                            comp_res.get("chunks_count") or 0
+                                                        ),
+                                                        summary_text=str(
+                                                            comp_res.get("summary_text") or ""
+                                                        ),
+                                                        before_outline=comp_res.get(
+                                                            "before_outline"
+                                                        ),
                                                     )
                                                     continue
                                             raise err
@@ -2404,7 +3036,7 @@ class ColabOnePublicGateway:
                                         self._observe_real_prompt_tokens(
                                             cal_key, cur_est_prompt, err.prompt_tokens
                                         )
-                                    if auto_compact and err.error_code == "context_length_exceeded":
+                                    if compaction_enabled and err.error_code == "context_length_exceeded":
                                         real_ctx = effective_ctx
                                         real_in = err.prompt_tokens or int(
                                             math.ceil(
@@ -2418,6 +3050,14 @@ class ColabOnePublicGateway:
                                             explicit_max_tokens,
                                             reasoning_effort=raw_reasoning_effort,
                                         )
+                                        reactive_scale = self._get_token_scale(cal_key)
+                                        reactive_fit_budget = _compute_prune_fit_budget(
+                                            real_ctx,
+                                            reactive_scale,
+                                            tight_budget,
+                                            est_prompt=cur_est_prompt,
+                                            real_prompt=err.prompt_tokens,
+                                        )
                                         comp_res = await self._auto_compact_chat_payload(
                                             http,
                                             task,
@@ -2427,6 +3067,8 @@ class ColabOnePublicGateway:
                                             target_input_budget=tight_budget,
                                             force=True,
                                             allow_cache=not chat_auto_compacted,
+                                            mode=effective_mode,
+                                            max_fit_budget=reactive_fit_budget,
                                         )
                                         if not comp_res["compacted"]:
                                             raise
@@ -2449,6 +3091,26 @@ class ColabOnePublicGateway:
                                             ),
                                             stage=comp_res["stage"],
                                             ctx_tokens=real_ctx,
+                                            trigger="reactive_overflow",
+                                            policy_mode=effective_mode,
+                                            header_override=header_override,
+                                            trigger_budget_tokens=int(
+                                                math.ceil(tight_budget * new_scale)
+                                            ),
+                                            duration_ms=comp_res.get("duration_ms"),
+                                            cache_hit=bool(comp_res.get("cache_hit")),
+                                            pruned_tool_outputs_count=int(
+                                                comp_res.get("pruned_tool_outputs_count") or 0
+                                            ),
+                                            summarized_groups_count=int(
+                                                comp_res.get("summarized_groups_count") or 0
+                                            ),
+                                            retained_groups_count=int(
+                                                comp_res.get("retained_groups_count") or 0
+                                            ),
+                                            chunks_count=int(comp_res.get("chunks_count") or 0),
+                                            summary_text=str(comp_res.get("summary_text") or ""),
+                                            before_outline=comp_res.get("before_outline"),
                                         )
                                         result_json = await self._post_chat_json(
                                             http,
@@ -2482,13 +3144,14 @@ class ColabOnePublicGateway:
                                     new_boost = self._record_context_exhaustion_pressure(
                                         cal_key, effective_ctx
                                     )
-                                    if auto_compact:
+                                    if compaction_enabled:
                                         new_scale = self._get_token_scale(cal_key)
                                         retry_target = _compute_target_input_budget(
                                             effective_ctx,
                                             explicit_max_tokens,
                                             reasoning_effort=raw_reasoning_effort,
                                             extra_reserve=new_boost,
+                                            trigger_pct=effective_trigger_pct,
                                         )
                                         est_retry_target = max(
                                             256,
@@ -2506,6 +3169,8 @@ class ColabOnePublicGateway:
                                             target_input_budget=est_retry_target,
                                             force=True,
                                             allow_cache=not chat_auto_compacted,
+                                            mode=effective_mode,
+                                            max_fit_budget=est_retry_target,
                                         )
                                         if comp_res["compacted"]:
                                             upstream_payload["messages"] = comp_res["messages"]
@@ -2527,6 +3192,28 @@ class ColabOnePublicGateway:
                                                 ),
                                                 stage=comp_res["stage"],
                                                 ctx_tokens=effective_ctx,
+                                                trigger="reactive_kv_exhausted",
+                                                policy_mode=effective_mode,
+                                                header_override=header_override,
+                                                trigger_budget_tokens=retry_target,
+                                                duration_ms=comp_res.get("duration_ms"),
+                                                cache_hit=bool(comp_res.get("cache_hit")),
+                                                pruned_tool_outputs_count=int(
+                                                    comp_res.get("pruned_tool_outputs_count") or 0
+                                                ),
+                                                summarized_groups_count=int(
+                                                    comp_res.get("summarized_groups_count") or 0
+                                                ),
+                                                retained_groups_count=int(
+                                                    comp_res.get("retained_groups_count") or 0
+                                                ),
+                                                chunks_count=int(
+                                                    comp_res.get("chunks_count") or 0
+                                                ),
+                                                summary_text=str(
+                                                    comp_res.get("summary_text") or ""
+                                                ),
+                                                before_outline=comp_res.get("before_outline"),
                                             )
                                             result_json = await self._post_chat_json(
                                                 http,
@@ -2653,7 +3340,14 @@ class ColabOnePublicGateway:
                 raise
             return (identity, slot) if _return_slot else identity
 
-    def respond(self, raw_body: Any, *, auto_compact: bool = True, _return_slot: bool = False):
+    def respond(
+        self,
+        raw_body: Any,
+        *,
+        auto_compact: bool = True,
+        compact_mode_override: str | None = None,
+        _return_slot: bool = False,
+    ):
         spec = normalize_responses_request(raw_body, self._responses_snapshot())
         stream = spec["stream"]
         metric, acc = self._init_slot_metric("responses", spec["model"], stream)
@@ -2709,6 +3403,9 @@ class ColabOnePublicGateway:
                                 and est_in >= spec["compact_threshold"]
                             )
                             if should_compact and spec["input_items"]:
+                                inline_started = time.perf_counter()
+                                inline_status: dict[str, Any] = {}
+                                raw_pre_inline_msgs = list(chat_payload["messages"])
                                 summary, extra_usage, _ = await self._run_compaction_summary(
                                     http,
                                     task,
@@ -2716,30 +3413,45 @@ class ColabOnePublicGateway:
                                     spec["input_items"],
                                     spec["instructions"],
                                     keepalive_cb=send_keepalive,
+                                    status_out=inline_status,
+                                )
+                                inline_dur_ms = max(
+                                    0, int(round((time.perf_counter() - inline_started) * 1000))
+                                )
+                                user_budget = min(4096, max(1024, ctx_tokens // 10))
+                                retained_users, retained_indices = (
+                                    extract_retained_user_items_with_indices(
+                                        spec["input_items"], max_tokens=user_budget
+                                    )
                                 )
                                 comp_item = {
                                     "id": f"cmp_{secrets.token_hex(12)}",
                                     "type": "compaction",
-                                    "encrypted_content": encode_compaction_content(summary),
+                                    "encrypted_content": encode_compaction_content(
+                                        summary,
+                                        stats={
+                                            "retained_users": len(retained_users),
+                                            "input_items": len(spec["input_items"]),
+                                        },
+                                    ),
                                 }
                                 prefix_output.append(comp_item)
-                                compacted_items: list[dict[str, Any]] = []
-                                anchor, anchor_idx = extract_anchor_user_item_with_index(
-                                    spec["input_items"]
-                                )
-                                if anchor is not None:
-                                    compacted_items.append(anchor)
-                                compacted_items.append(comp_item)
-                                # Keep the trailing user turn if distinct from the anchor so the model answers it.
-                                last_item = spec["input_items"][-1]
-                                if (
+                                last_idx = len(spec["input_items"]) - 1
+                                last_item = spec["input_items"][last_idx]
+                                last_is_user = (
                                     last_item.get("role") == "user"
                                     and last_item.get("type") in (None, "message")
-                                    and (
-                                        anchor is None
-                                        or anchor_idx != len(spec["input_items"]) - 1
-                                    )
-                                ):
+                                )
+                                # Keep trailing user turn AFTER compaction item so the model answers it
+                                # directly, while earlier retained user turns sit before compaction item.
+                                pre_comp_users = [
+                                    u_item
+                                    for u_item, u_idx in zip(retained_users, retained_indices)
+                                    if not (last_is_user and u_idx == last_idx)
+                                ]
+                                compacted_items: list[dict[str, Any]] = list(pre_comp_users)
+                                compacted_items.append(comp_item)
+                                if last_is_user:
                                     compacted_items.append(last_item)
                                 compacted_msgs, _ = response_items_to_chat_messages(
                                     compacted_items, spec["instructions"]
@@ -2759,6 +3471,7 @@ class ColabOnePublicGateway:
                                 est_in = estimate_messages_tokens(
                                     compacted_msgs, chat_payload.get("tools")
                                 )
+                                _, pre_groups = group_chat_messages(raw_pre_inline_msgs)
                                 self._record_compaction_metric(
                                     slot,
                                     original_tokens=raw_est_in,
@@ -2766,6 +3479,20 @@ class ColabOnePublicGateway:
                                     stage="inline",
                                     ctx_tokens=ctx_tokens,
                                     log_note=False,
+                                    trigger="inline",
+                                    policy_mode="inline",
+                                    duration_ms=inline_dur_ms,
+                                    summarized_groups_count=len(pre_groups),
+                                    retained_groups_count=len(pre_comp_users) + int(last_is_user),
+                                    chunks_count=int(inline_status.get("chunks_count") or 0),
+                                    summary_text=summary,
+                                    before_outline=build_compaction_before_outline(
+                                        raw_pre_inline_msgs,
+                                        summarized_groups_count=len(pre_groups),
+                                        retained_groups_count=len(pre_comp_users)
+                                        + int(last_is_user),
+                                        stage="inline",
+                                    ),
                                 )
 
                             effective_ctx = ctx_tokens
@@ -2774,15 +3501,23 @@ class ColabOnePublicGateway:
                             explicit_max_tokens = _clamp_upstream_max_tokens(
                                 chat_payload, effective_ctx
                             )
+                            effective_mode, effective_trigger_pct, header_override = (
+                                self._resolve_effective_compaction_policy(
+                                    auto_compact=auto_compact,
+                                    compact_mode_override=compact_mode_override,
+                                )
+                            )
+                            compaction_enabled = effective_mode != "off"
                             target_budget = _compute_target_input_budget(
                                 effective_ctx,
                                 explicit_max_tokens,
                                 reasoning_effort=raw_reasoning_effort,
                                 extra_reserve=self._get_output_reserve_boost(cal_key),
+                                trigger_pct=effective_trigger_pct,
                             )
 
                             if (
-                                auto_compact
+                                compaction_enabled
                                 and self.runtime.chat_transport is None
                                 and not self._has_token_scale(cal_key)
                                 and est_in >= int(target_budget * 0.45)
@@ -2804,17 +3539,22 @@ class ColabOnePublicGateway:
                             scale = self._get_token_scale(cal_key)
                             calibrated_est_in = int(math.ceil(est_in * scale))
                             calibrated_raw_in = int(math.ceil(raw_est_in * scale))
-                            if auto_compact and calibrated_est_in > target_budget:
+                            if compaction_enabled and calibrated_est_in > target_budget:
                                 est_target_budget = max(256, int(target_budget / scale))
+                                est_fit_budget = _compute_prune_fit_budget(
+                                    effective_ctx, scale, est_target_budget
+                                )
                                 comp_res = await self._auto_compact_chat_payload(
                                     http,
                                     task,
                                     internal_model,
                                     chat_payload,
-                                    ctx_tokens=ctx_tokens,
+                                    ctx_tokens=effective_ctx,
                                     target_input_budget=est_target_budget,
                                     instructions=spec["instructions"],
                                     keepalive_cb=send_keepalive,
+                                    mode=effective_mode,
+                                    max_fit_budget=est_fit_budget,
                                 )
                                 if comp_res["compacted"]:
                                     chat_payload["messages"] = comp_res["messages"]
@@ -2833,6 +3573,24 @@ class ColabOnePublicGateway:
                                         compacted_tokens=int(math.ceil(est_in * scale)),
                                         stage=comp_res["stage"],
                                         ctx_tokens=ctx_tokens,
+                                        trigger="proactive",
+                                        policy_mode=effective_mode,
+                                        header_override=header_override,
+                                        trigger_budget_tokens=target_budget,
+                                        duration_ms=comp_res.get("duration_ms"),
+                                        cache_hit=bool(comp_res.get("cache_hit")),
+                                        pruned_tool_outputs_count=int(
+                                            comp_res.get("pruned_tool_outputs_count") or 0
+                                        ),
+                                        summarized_groups_count=int(
+                                            comp_res.get("summarized_groups_count") or 0
+                                        ),
+                                        retained_groups_count=int(
+                                            comp_res.get("retained_groups_count") or 0
+                                        ),
+                                        chunks_count=int(comp_res.get("chunks_count") or 0),
+                                        summary_text=str(comp_res.get("summary_text") or ""),
+                                        before_outline=comp_res.get("before_outline"),
                                     )
 
                             if stream:
@@ -2873,7 +3631,7 @@ class ColabOnePublicGateway:
                                                     cal_key, est_in, err.prompt_tokens
                                                 )
                                             if (
-                                                auto_compact
+                                                compaction_enabled
                                                 and not reactive_retried
                                                 and err.error_code == "context_length_exceeded"
                                             ):
@@ -2892,6 +3650,13 @@ class ColabOnePublicGateway:
                                                     explicit_max_tokens,
                                                     reasoning_effort=raw_reasoning_effort,
                                                 )
+                                                reactive_fit_budget = _compute_prune_fit_budget(
+                                                    real_ctx,
+                                                    new_scale,
+                                                    tight_budget,
+                                                    est_prompt=est_in,
+                                                    real_prompt=err.prompt_tokens,
+                                                )
                                                 comp_res = await self._auto_compact_chat_payload(
                                                     http,
                                                     task,
@@ -2903,6 +3668,8 @@ class ColabOnePublicGateway:
                                                     force=True,
                                                     keepalive_cb=send_keepalive,
                                                     allow_cache=not gateway_auto_compacted,
+                                                    mode=effective_mode,
+                                                    max_fit_budget=reactive_fit_budget,
                                                 )
                                                 if comp_res["compacted"]:
                                                     chat_payload["messages"] = comp_res["messages"]
@@ -2924,6 +3691,35 @@ class ColabOnePublicGateway:
                                                         compacted_tokens=compacted_disp,
                                                         stage=comp_res["stage"],
                                                         ctx_tokens=real_ctx,
+                                                        trigger="reactive_overflow",
+                                                        policy_mode=effective_mode,
+                                                        header_override=header_override,
+                                                        trigger_budget_tokens=int(
+                                                            math.ceil(tight_budget * new_scale)
+                                                        ),
+                                                        duration_ms=comp_res.get("duration_ms"),
+                                                        cache_hit=bool(comp_res.get("cache_hit")),
+                                                        pruned_tool_outputs_count=int(
+                                                            comp_res.get("pruned_tool_outputs_count")
+                                                            or 0
+                                                        ),
+                                                        summarized_groups_count=int(
+                                                            comp_res.get("summarized_groups_count")
+                                                            or 0
+                                                        ),
+                                                        retained_groups_count=int(
+                                                            comp_res.get("retained_groups_count")
+                                                            or 0
+                                                        ),
+                                                        chunks_count=int(
+                                                            comp_res.get("chunks_count") or 0
+                                                        ),
+                                                        summary_text=str(
+                                                            comp_res.get("summary_text") or ""
+                                                        ),
+                                                        before_outline=comp_res.get(
+                                                            "before_outline"
+                                                        ),
                                                     )
                                                     continue
                                             raise err
@@ -3031,7 +3827,7 @@ class ColabOnePublicGateway:
                                         self._observe_real_prompt_tokens(
                                             cal_key, est_in, err.prompt_tokens
                                         )
-                                    if auto_compact and err.error_code == "context_length_exceeded":
+                                    if compaction_enabled and err.error_code == "context_length_exceeded":
                                         real_ctx = effective_ctx
                                         new_scale = self._get_token_scale(cal_key)
                                         real_in = max(
@@ -3046,6 +3842,13 @@ class ColabOnePublicGateway:
                                             explicit_max_tokens,
                                             reasoning_effort=raw_reasoning_effort,
                                         )
+                                        reactive_fit_budget = _compute_prune_fit_budget(
+                                            real_ctx,
+                                            new_scale,
+                                            tight_budget,
+                                            est_prompt=est_in,
+                                            real_prompt=err.prompt_tokens,
+                                        )
                                         comp_res = await self._auto_compact_chat_payload(
                                             http,
                                             task,
@@ -3056,6 +3859,8 @@ class ColabOnePublicGateway:
                                             instructions=spec["instructions"],
                                             force=True,
                                             allow_cache=not gateway_auto_compacted,
+                                            mode=effective_mode,
+                                            max_fit_budget=reactive_fit_budget,
                                         )
                                         if not comp_res["compacted"]:
                                             raise
@@ -3071,6 +3876,26 @@ class ColabOnePublicGateway:
                                             compacted_tokens=int(math.ceil(est_in * new_scale)),
                                             stage=comp_res["stage"],
                                             ctx_tokens=real_ctx,
+                                            trigger="reactive_overflow",
+                                            policy_mode=effective_mode,
+                                            header_override=header_override,
+                                            trigger_budget_tokens=int(
+                                                math.ceil(tight_budget * new_scale)
+                                            ),
+                                            duration_ms=comp_res.get("duration_ms"),
+                                            cache_hit=bool(comp_res.get("cache_hit")),
+                                            pruned_tool_outputs_count=int(
+                                                comp_res.get("pruned_tool_outputs_count") or 0
+                                            ),
+                                            summarized_groups_count=int(
+                                                comp_res.get("summarized_groups_count") or 0
+                                            ),
+                                            retained_groups_count=int(
+                                                comp_res.get("retained_groups_count") or 0
+                                            ),
+                                            chunks_count=int(comp_res.get("chunks_count") or 0),
+                                            summary_text=str(comp_res.get("summary_text") or ""),
+                                            before_outline=comp_res.get("before_outline"),
                                         )
                                         chat_json = await self._post_chat_json(
                                             http,
@@ -3104,13 +3929,14 @@ class ColabOnePublicGateway:
                                     new_boost = self._record_context_exhaustion_pressure(
                                         cal_key, effective_ctx
                                     )
-                                    if auto_compact:
+                                    if compaction_enabled:
                                         new_scale = self._get_token_scale(cal_key)
                                         retry_target = _compute_target_input_budget(
                                             effective_ctx,
                                             explicit_max_tokens,
                                             reasoning_effort=raw_reasoning_effort,
                                             extra_reserve=new_boost,
+                                            trigger_pct=effective_trigger_pct,
                                         )
                                         est_retry_target = max(
                                             256,
@@ -3129,6 +3955,8 @@ class ColabOnePublicGateway:
                                             instructions=spec["instructions"],
                                             force=True,
                                             allow_cache=not gateway_auto_compacted,
+                                            mode=effective_mode,
+                                            max_fit_budget=est_retry_target,
                                         )
                                         if comp_res["compacted"]:
                                             chat_payload["messages"] = comp_res["messages"]
@@ -3149,6 +3977,28 @@ class ColabOnePublicGateway:
                                                 ),
                                                 stage=comp_res["stage"],
                                                 ctx_tokens=effective_ctx,
+                                                trigger="reactive_kv_exhausted",
+                                                policy_mode=effective_mode,
+                                                header_override=header_override,
+                                                trigger_budget_tokens=retry_target,
+                                                duration_ms=comp_res.get("duration_ms"),
+                                                cache_hit=bool(comp_res.get("cache_hit")),
+                                                pruned_tool_outputs_count=int(
+                                                    comp_res.get("pruned_tool_outputs_count") or 0
+                                                ),
+                                                summarized_groups_count=int(
+                                                    comp_res.get("summarized_groups_count") or 0
+                                                ),
+                                                retained_groups_count=int(
+                                                    comp_res.get("retained_groups_count") or 0
+                                                ),
+                                                chunks_count=int(
+                                                    comp_res.get("chunks_count") or 0
+                                                ),
+                                                summary_text=str(
+                                                    comp_res.get("summary_text") or ""
+                                                ),
+                                                before_outline=comp_res.get("before_outline"),
                                             )
                                             chat_json = await self._post_chat_json(
                                                 http,
@@ -3365,19 +4215,65 @@ class ColabOnePublicGateway:
                             transport=self.runtime.chat_transport,
                             timeout=httpx.Timeout(300, connect=10),
                         ) as http:
+                            internal_model = slot.get("internal_model") or spec["model"]
+                            ctx_tokens = self._active_context_length(internal_model)
+                            explicit_started = time.perf_counter()
+                            explicit_status: dict[str, Any] = {}
+                            pre_msgs, _ = response_items_to_chat_messages(
+                                spec["items"], spec["instructions"]
+                            )
+                            orig_est = estimate_messages_tokens(pre_msgs, None)
                             summary, usage, timings = await self._run_compaction_summary(
                                 http,
                                 task,
-                                slot.get("internal_model") or spec["model"],
+                                internal_model,
                                 spec["items"],
                                 spec["instructions"],
+                                status_out=explicit_status,
+                            )
+                            explicit_dur_ms = max(
+                                0, int(round((time.perf_counter() - explicit_started) * 1000))
+                            )
+                            compact_payload = build_compaction_response(
+                                spec["items"],
+                                summary,
+                                usage,
+                                context_length=ctx_tokens,
+                                stats={"chunks": int(explicit_status.get("chunks_count") or 0)},
+                            )
+                            post_msgs, _ = response_items_to_chat_messages(
+                                compact_payload["output"], spec["instructions"]
+                            )
+                            comp_est = estimate_messages_tokens(post_msgs, None)
+                            _, pre_groups = group_chat_messages(pre_msgs)
+                            retained_user_cnt = max(0, len(compact_payload["output"]) - 1)
+                            cal_key = self._calibration_key(internal_model, ctx_tokens)
+                            scale = self._get_token_scale(cal_key)
+                            self._record_compaction_metric(
+                                slot,
+                                original_tokens=int(math.ceil(orig_est * scale)),
+                                compacted_tokens=int(math.ceil(comp_est * scale)),
+                                stage="explicit",
+                                ctx_tokens=ctx_tokens,
+                                log_note=False,
+                                trigger="explicit_compact",
+                                policy_mode="explicit",
+                                duration_ms=explicit_dur_ms,
+                                summarized_groups_count=len(pre_groups),
+                                retained_groups_count=retained_user_cnt,
+                                chunks_count=int(explicit_status.get("chunks_count") or 0),
+                                summary_text=summary,
+                                before_outline=build_compaction_before_outline(
+                                    pre_msgs,
+                                    summarized_groups_count=len(pre_groups),
+                                    retained_groups_count=retained_user_cnt,
+                                    stage="explicit",
+                                ),
                             )
                             self._store_slot_payload(
                                 slot,
                                 "result",
-                                build_compaction_response(
-                                    spec["items"], summary, usage
-                                ),
+                                compact_payload,
                             )
                             self._finalize_request(
                                 slot,
@@ -3830,10 +4726,15 @@ def create_colabone_public_app(g):
     @app.post("/v1/chat/completions", dependencies=auth)
     async def chat(request: Request):
         raw = await read_json(request)
-        auto_compact = _parse_auto_compact_header(
+        compact_mode_override = _parse_compaction_mode_header(
             request.headers.get("x-colabone-auto-compact")
         )
-        _, slot = g.chat(raw, auto_compact=auto_compact, _return_slot=True)
+        _, slot = g.chat(
+            raw,
+            auto_compact=(compact_mode_override != "off"),
+            compact_mode_override=compact_mode_override,
+            _return_slot=True,
+        )
         is_stream = bool(isinstance(raw, dict) and raw.get("stream"))
         if not is_stream:
             try:
@@ -3923,11 +4824,14 @@ def create_colabone_public_app(g):
     @app.post("/v1/responses", dependencies=auth)
     async def responses(request: Request):
         raw = await read_json(request)
-        auto_compact = _parse_auto_compact_header(
+        compact_mode_override = _parse_compaction_mode_header(
             request.headers.get("x-colabone-auto-compact")
         )
         _, is_stream, slot = g.respond(
-            raw, auto_compact=auto_compact, _return_slot=True
+            raw,
+            auto_compact=(compact_mode_override != "off"),
+            compact_mode_override=compact_mode_override,
+            _return_slot=True,
         )
         if not is_stream:
             try:

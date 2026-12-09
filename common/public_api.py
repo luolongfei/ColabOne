@@ -2,10 +2,17 @@
 
 import base64
 import json
+import math
 import re
 from urllib.parse import urlsplit
-from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from typing import Any, Literal
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+COLABONE_COMPACTION_MODES = ("auto", "prune_only", "off")
+COLABONE_DEFAULT_COMPACTION_MODE = "auto"
+COLABONE_MIN_COMPACTION_TRIGGER_PCT = 55
+COLABONE_MAX_COMPACTION_TRIGGER_PCT = 90
+COLABONE_DEFAULT_COMPACTION_TRIGGER_PCT = 75
 
 
 def tunnel_token(text):
@@ -71,3 +78,61 @@ class ColabOnePublicConfig(BaseModel):
         self.domain = public_origin(self.domain)
         self.tunnel_token = tunnel_token(self.tunnel_token)
         return self
+
+
+class ColabOneCompactionPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["auto", "prune_only", "off"] = COLABONE_DEFAULT_COMPACTION_MODE
+    trigger_pct: int = Field(
+        default=COLABONE_DEFAULT_COMPACTION_TRIGGER_PCT,
+        ge=COLABONE_MIN_COMPACTION_TRIGGER_PCT,
+        le=COLABONE_MAX_COMPACTION_TRIGGER_PCT,
+    )
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _clean_mode(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("trigger_pct", mode="before")
+    @classmethod
+    def _validate_trigger_pct(cls, value: Any) -> Any:
+        if isinstance(value, bool) or isinstance(value, (str, bytes, bytearray)):
+            raise ValueError("trigger_pct 必须为整数百分比")
+        if isinstance(value, float):
+            if not math.isfinite(value) or not value.is_integer():
+                raise ValueError("trigger_pct 必须为整数百分比")
+            return int(value)
+        if not isinstance(value, int):
+            raise ValueError("trigger_pct 必须为整数百分比")
+        return value
+
+
+def normalize_colabone_compaction_policy(raw: Any = None) -> dict[str, Any]:
+    """Normalize a compaction policy dict safely with bounded defaults."""
+    mode = COLABONE_DEFAULT_COMPACTION_MODE
+    trigger_pct = COLABONE_DEFAULT_COMPACTION_TRIGGER_PCT
+    if isinstance(raw, dict):
+        raw_mode = raw.get("mode")
+        if isinstance(raw_mode, str):
+            cleaned = raw_mode.strip().lower()
+            if cleaned in COLABONE_COMPACTION_MODES:
+                mode = cleaned
+        raw_pct = raw.get("trigger_pct")
+        parsed_pct: int | None = None
+        if isinstance(raw_pct, int) and not isinstance(raw_pct, bool):
+            parsed_pct = raw_pct
+        elif (
+            isinstance(raw_pct, float)
+            and math.isfinite(raw_pct)
+            and raw_pct.is_integer()
+        ):
+            parsed_pct = int(raw_pct)
+        if parsed_pct is not None:
+            trigger_pct = max(
+                COLABONE_MIN_COMPACTION_TRIGGER_PCT,
+                min(COLABONE_MAX_COMPACTION_TRIGGER_PCT, parsed_pct),
+            )
+    return {"mode": mode, "trigger_pct": trigger_pct}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import secrets
 import time
 import zlib
@@ -36,19 +37,88 @@ _CLOUD_ONLY_TOOL_TYPES = frozenset(
 COMPACTED_SUMMARY_HEADER = "[Compacted earlier conversation summary]"
 COMPACTED_SUMMARY_FOOTER = "[End of compacted summary]"
 _COMPACTED_CONTINUATION_NOTE = "Continue the conversation from the compacted summary above."
+_SYNTHETIC_CONTINUATION_NOTES = frozenset(
+    {
+        _COMPACTED_CONTINUATION_NOTE,
+        "Continue with the task based on the compacted summary above.",
+        "Continue based on the context above.",
+        "Continue.",
+    }
+)
+COMPACTION_SCHEMA_VERSION = "structured_v1"
+COMPACTION_REPLAY_GUARD_NOTE = (
+    "Note: The earlier user messages above are retained prior history already reflected in the "
+    "compacted state below. Do not re-answer completed requests; continue only from any newer "
+    "user request or the Exact Next Step."
+)
 
 COMPACTION_SYSTEM_PROMPT = (
     "You are a precise conversation context compactor for an autonomous coding assistant (Codex). "
     "Produce a concise, high-signal continuation handoff summary of the conversation so the assistant "
     "can seamlessly continue the task without needing the full prior transcript.\n"
-    "Preserve:\n"
-    "1. User's primary goal, requirements, and explicit constraints.\n"
-    "2. Concrete progress already made, files created/modified, key symbols/functions, and verified command/test results.\n"
-    "3. Important technical facts, decisions, configurations, and error messages discovered.\n"
-    "4. Remaining tasks, open questions, and the exact next step.\n"
-    "Be factual and compact. Do not invent facts or repeat verbose raw tool output verbatim. "
-    "Output only the handoff summary directly without chain-of-thought preamble."
+    "Output ONLY these six Markdown sections in exact order (write 'None' if a section has no facts):\n"
+    "## Primary Goal & Constraints\n"
+    "- User's primary goal, explicit requirements, constraints, and acceptance criteria.\n"
+    "## Active State & Modified Artifacts\n"
+    "- Exact file paths created/modified/inspected, key symbol/function names, and current environment state.\n"
+    "## Verified Findings & Decisions\n"
+    "- Verified command/test results, important technical facts, and finalized decisions.\n"
+    "## Failed Attempts & Dead Ends\n"
+    "- Approaches tried that failed, exact error messages or exit codes, and root causes so they are not repeated.\n"
+    "## Open Issues & Risks\n"
+    "- Unresolved blockers, edge cases, or open questions.\n"
+    "## Exact Next Step\n"
+    "- The exact concrete next action the assistant should take immediately.\n\n"
+    "Rules: Preserve exact file paths, symbol names, commands, versions, and error codes verbatim. "
+    "Do not invent facts or copy verbose raw tool output verbatim. "
+    "Output only the six structured sections directly without chain-of-thought preamble."
 )
+
+_TOOL_SIGNAL_RE = re.compile(
+    r"(?:"
+    r"\b(?:error|exception|traceback|failed|fail|assertionerror|syntaxerror|typeerror|"
+    r"valueerror|keyerror|attributeerror|importerror|modulenotfounderror|runtimeerror|"
+    r"panic|fatal|segfault|oom|killed|timeout|timed out)\b"
+    r"|npm\s+ERR!"
+    r"|exit\s+code\b|exited\s+with\b|returned\s+non-zero"
+    r"|status[=:\s]+[45]\d\d\b"
+    r"|\b\d+\s+(?:failed|errors?|passed|skipped)\b"
+    r")",
+    re.IGNORECASE,
+)
+_DIFF_HEADER_RE = re.compile(
+    r"^(?:diff --git |--- |\+\+\+ |@@ |\*\*\* (?:Begin|Update|Add|Delete) File)"
+)
+_FILE_LINE_RE = re.compile(
+    r"[A-Za-z0-9_./-]+\.(?:py|go|ts|tsx|vue|js|jsx|rs|java|c|cc|cpp|h|hpp|json|yaml|yml|toml|sh|md):\d+"
+)
+_PRESERVED_TOOL_ARG_KEYS = (
+    "path",
+    "file_path",
+    "target_file",
+    "filename",
+    "file",
+    "dir",
+    "directory",
+    "cwd",
+    "workdir",
+    "command",
+    "cmd",
+    "query",
+    "pattern",
+    "regex",
+    "url",
+    "uri",
+    "symbol",
+    "name",
+    "id",
+    "line",
+    "start_line",
+    "end_line",
+    "mode",
+    "action",
+)
+_MAX_COMPACTION_OUTLINE_BYTES = 8 * 1024
 
 
 _HIGH_REASONING_EFFORTS = frozenset({"high", "xhigh", "ultra", "max", "persistent"})
@@ -193,15 +263,32 @@ def estimate_messages_tokens(
     return total
 
 
-def encode_compaction_content(summary: str) -> str:
+def encode_compaction_content(
+    summary: str,
+    *,
+    stats: dict[str, Any] | None = None,
+) -> str:
     cleaned = summary.strip()
-    raw = json.dumps(
-        {"v": 1, "summary": cleaned}, ensure_ascii=False, separators=(",", ":")
-    ).encode("utf-8")
+    envelope: dict[str, Any] = {
+        "v": 1,
+        "schema": COMPACTION_SCHEMA_VERSION,
+        "summary": cleaned,
+    }
+    if isinstance(stats, dict) and stats:
+        compact_stats = {
+            k: v
+            for k, v in stats.items()
+            if isinstance(k, str) and isinstance(v, (int, float, str, bool))
+        }
+        if compact_stats:
+            envelope["stats"] = compact_stats
+    raw = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(raw) > MAX_COMPACTION_DECOMPRESSED_BYTES:
         clipped = cleaned[: max(1000, MAX_COMPACTION_DECOMPRESSED_BYTES // 4)]
         raw = json.dumps(
-            {"v": 1, "summary": clipped}, ensure_ascii=False, separators=(",", ":")
+            {"v": 1, "schema": COMPACTION_SCHEMA_VERSION, "summary": clipped},
+            ensure_ascii=False,
+            separators=(",", ":"),
         ).encode("utf-8")
     compressed = zlib.compress(raw, level=6)
     token = base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
@@ -813,8 +900,10 @@ def response_items_to_chat_messages(
     seen_call_ids: set[str] = set()
     trigger_compaction = False
     has_user = False
+    user_count = 0
     total_compaction_bytes = 0
     pending_assistant_parts: list[str] | None = None
+    pending_user_parts: list[str] | None = None
 
     def flush_pending_assistant() -> None:
         nonlocal pending_assistant_parts
@@ -825,7 +914,39 @@ def response_items_to_chat_messages(
             }
             pending_assistant_parts = None
 
+    def flush_pending_user() -> None:
+        nonlocal pending_user_parts
+        if pending_user_parts is not None and messages:
+            messages[-1] = {
+                **messages[-1],
+                "content": "\n\n".join(pending_user_parts).strip(),
+            }
+            pending_user_parts = None
+
+    def append_user_message(text: str, *, count_turn: bool = True) -> None:
+        nonlocal has_user, user_count, pending_user_parts
+        flush_pending_assistant()
+        has_user = True
+        if count_turn:
+            user_count += 1
+        # Merge consecutive plain user turns (e.g. replayed multi-user /compact history)
+        # so strict GGUF Jinja chat templates that require alternating user/assistant roles never fail.
+        if (
+            messages
+            and messages[-1].get("role") == "user"
+            and not messages[-1].get("tool_calls")
+        ):
+            if pending_user_parts is None:
+                prev = messages[-1].get("content") or ""
+                pending_user_parts = [prev, text] if prev else [text]
+            else:
+                pending_user_parts.append(text)
+        else:
+            flush_pending_user()
+            messages.append({"role": "user", "content": text})
+
     def append_tool_call(call_id: str, name: str, arguments: str) -> None:
+        flush_pending_user()
         flush_pending_assistant()
         seen_call_ids.add(call_id)
         tc = {
@@ -847,15 +968,17 @@ def response_items_to_chat_messages(
     for item in items:
         item_type = item.get("type")
         if item_type == "message" or (item_type is None and "role" in item):
-            flush_pending_assistant()
             role = item.get("role", "user")
             if role not in ("system", "developer", "user", "assistant"):
                 raise ValueError("不支持的消息角色")
             mapped_role = "system" if role == "developer" else role
-            if mapped_role == "user":
-                has_user = True
             text = flatten_content(item.get("content", ""), allow_none=False) or ""
-            messages.append({"role": mapped_role, "content": text})
+            if mapped_role == "user":
+                append_user_message(text, count_turn=True)
+            else:
+                flush_pending_user()
+                flush_pending_assistant()
+                messages.append({"role": mapped_role, "content": text})
         elif item_type == "function_call":
             name = item.get("name")
             if not isinstance(name, str) or not name.strip():
@@ -875,10 +998,11 @@ def response_items_to_chat_messages(
             args = json.dumps({"input": raw_in_str}, ensure_ascii=False)
             append_tool_call(call_id, name, args)
         elif item_type in ("function_call_output", "custom_tool_call_output"):
-            flush_pending_assistant()
             call_id = str(item.get("call_id") or "").strip()
             output_text = _flatten_tool_output(item.get("output", ""))
             if call_id and call_id in seen_call_ids:
+                flush_pending_user()
+                flush_pending_assistant()
                 messages.append(
                     {
                         "role": "tool",
@@ -888,14 +1012,9 @@ def response_items_to_chat_messages(
                 )
             else:
                 # Standalone / cross-thread tool output without a paired call_id (Codex app-server edge case).
-                has_user = True
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": f"[Tool output]\n{output_text}",
-                    }
-                )
+                append_user_message(f"[Tool output]\n{output_text}", count_turn=False)
         elif item_type in ("compaction", "compaction_summary"):
+            flush_pending_user()
             summary, decomp_bytes = _decode_compaction_content_with_size(
                 item.get("encrypted_content")
             )
@@ -909,7 +1028,14 @@ def response_items_to_chat_messages(
                     raise ValueError("压缩历史内容总大小超出上限")
                 summary = raw_fallback.strip()
             if summary:
-                block = f"[Compacted conversation summary]\n{summary}"
+                if user_count >= 2:
+                    block = (
+                        f"[Compacted conversation summary]\n"
+                        f"{COMPACTION_REPLAY_GUARD_NOTE}\n\n"
+                        f"{summary}"
+                    )
+                else:
+                    block = f"[Compacted conversation summary]\n{summary}"
                 if (
                     messages
                     and messages[-1].get("role") == "assistant"
@@ -934,14 +1060,31 @@ def response_items_to_chat_messages(
         elif item_type in ("input_text", "output_text", "text") and isinstance(
             item.get("text"), str
         ):
-            flush_pending_assistant()
-            has_user = True
-            messages.append({"role": "user", "content": item["text"]})
+            append_user_message(item["text"], count_turn=True)
         else:
             continue
 
+    flush_pending_user()
     flush_pending_assistant()
     normalized = _normalize_role_sequence(messages)
+    # Collapse any remaining consecutive plain user turns created after folding mid-stream
+    # developer/system items so strict alternating GGUF Jinja templates always succeed.
+    merged_normalized: list[dict[str, Any]] = []
+    for msg in normalized:
+        if (
+            merged_normalized
+            and msg.get("role") == "user"
+            and not msg.get("tool_calls")
+            and merged_normalized[-1].get("role") == "user"
+            and not merged_normalized[-1].get("tool_calls")
+        ):
+            prev_c = merged_normalized[-1].get("content") or ""
+            next_c = msg.get("content") or ""
+            combined = f"{prev_c}\n\n{next_c}".strip() if (prev_c and next_c) else (prev_c or next_c)
+            merged_normalized[-1] = {**merged_normalized[-1], "content": combined}
+        else:
+            merged_normalized.append(msg)
+    normalized = merged_normalized
     if not normalized or all(m.get("role") == "system" for m in normalized):
         # Ensure llama-server always receives at least one user turn.
         normalized.append({"role": "user", "content": "Continue."})
@@ -1167,7 +1310,15 @@ def render_items_for_compaction(items: list[dict[str, Any]], max_item_chars: int
             blocks.append(f"[CUSTOM_TOOL_CALL: {name}]\n{clip(raw_in, 4000)}")
         elif item_type in ("function_call_output", "custom_tool_call_output"):
             out_text = _flatten_tool_output(item.get("output", ""))
-            blocks.append(f"[TOOL_OUTPUT]\n{clip(out_text, 4000)}")
+            if len(out_text) > 4000:
+                rendered_out = extract_semantic_tool_output(
+                    out_text,
+                    1100,
+                    pruned_label="tool output",
+                )
+            else:
+                rendered_out = clip(out_text, 4000)
+            blocks.append(f"[TOOL_OUTPUT]\n{rendered_out}")
         elif item_type in ("compaction", "compaction_summary"):
             prev, decomp_bytes = _decode_compaction_content_with_size(
                 item.get("encrypted_content")
@@ -1217,6 +1368,174 @@ def extract_anchor_user_item(items: list[dict[str, Any]], max_chars: int = 1200)
     """Extract a concise preserved user message item matching OpenAI /responses/compact output."""
     anchor, _ = extract_anchor_user_item_with_index(items, max_chars=max_chars)
     return anchor
+
+
+def extract_retained_user_items_with_indices(
+    items: list[dict[str, Any]],
+    *,
+    max_tokens: int = 2048,
+    max_items: int = 8,
+) -> tuple[list[dict[str, Any]], list[int]]:
+    """Retain the primary opening user message plus recent user messages within a token budget.
+
+    Returns ``(retained_message_items, original_indices)`` in chronological order, matching
+    OpenAI Responses ``/compact`` output semantics where user turns precede the compaction item.
+    """
+    candidates: list[tuple[int, str]] = []
+    synthetic_fallback: list[tuple[int, str]] = []
+    for idx, item in enumerate(items):
+        item_type = item.get("type")
+        if (item_type == "message" or (item_type is None and "role" in item)) and item.get(
+            "role"
+        ) == "user":
+            text = (flatten_content(item.get("content", ""), allow_none=False) or "").strip()
+            if not text:
+                continue
+            if text in _SYNTHETIC_CONTINUATION_NOTES:
+                synthetic_fallback.append((idx, text))
+                continue
+            candidates.append((idx, text))
+
+    if not candidates:
+        candidates = synthetic_fallback[:1]
+    if not candidates:
+        return [], []
+
+    total_budget = max(256, int(max_tokens))
+    limit_count = max(1, int(max_items))
+    per_item_cap = (
+        total_budget
+        if len(candidates) == 1
+        else max(256, min(1024, total_budget // 2))
+    )
+
+    first_idx, first_raw = candidates[0]
+    first_text = clip_text_to_token_budget(first_raw, min(per_item_cap, total_budget))
+    selected: dict[int, str] = {first_idx: first_text}
+    used_tokens = estimate_tokens(first_text) + 12
+
+    if len(candidates) > 1 and limit_count > 1:
+        for idx, raw_text in reversed(candidates[1:]):
+            if len(selected) >= limit_count:
+                break
+            remaining = total_budget - used_tokens
+            if remaining < 48:
+                break
+            item_cap = min(per_item_cap, remaining - 12 if remaining > 60 else remaining)
+            clipped = clip_text_to_token_budget(raw_text, max(24, item_cap))
+            item_toks = estimate_tokens(clipped) + 12
+            if item_toks > remaining and len(selected) >= 1:
+                continue
+            selected[idx] = clipped
+            used_tokens += item_toks
+
+    ordered_indices = sorted(selected.keys())
+    retained_items = [
+        {
+            "id": f"msg_{secrets.token_hex(12)}",
+            "type": "message",
+            "status": "completed",
+            "role": "user",
+            "content": [{"type": "input_text", "text": selected[idx]}],
+        }
+        for idx in ordered_indices
+    ]
+    return retained_items, ordered_indices
+
+
+def extract_retained_user_items(
+    items: list[dict[str, Any]],
+    *,
+    max_tokens: int = 2048,
+    max_items: int = 8,
+) -> list[dict[str, Any]]:
+    retained, _ = extract_retained_user_items_with_indices(
+        items, max_tokens=max_tokens, max_items=max_items
+    )
+    return retained
+
+
+def _build_middle_history_digest(
+    middle_chunks: list[tuple[str, int | None]],
+    token_budget: int,
+) -> str:
+    """Condense overflowing middle transcript chunks into a high-signal digest so no middle
+    user goals, tool actions, or errors are silently dropped when chunk count exceeds max_chunks.
+    """
+    budget = max(128, int(token_budget))
+    header = (
+        f"[MIDDLE_HISTORY_DIGEST: condensed {len(middle_chunks)} intermediate transcript "
+        "segments; prioritizing user requests, tool actions, and errors]"
+    )
+    footer = "[END_MIDDLE_HISTORY_DIGEST]"
+    overhead = estimate_tokens(f"{header}\n\n{footer}") + 8
+    body_budget = max(64, budget - overhead)
+
+    priority_lines: list[str] = []
+    secondary_lines: list[str] = []
+    seen: set[str] = set()
+
+    for seg_idx, (chunk_text, _) in enumerate(middle_chunks, start=1):
+        current_tag = ""
+        lines = chunk_text.splitlines()
+        seg_hits = 0
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                current_tag = line
+                if (
+                    line.startswith("[TOOL_CALL:")
+                    or line.startswith("[CUSTOM_TOOL_CALL:")
+                    or line in ("[USER]", "[PRIOR_SUMMARY]")
+                ):
+                    marker = f"(seg {seg_idx}) {line}"
+                    if marker not in seen:
+                        seen.add(marker)
+                        priority_lines.append(marker)
+                continue
+            compact_line = line if len(line) <= 220 else (line[:160] + " ... " + line[-45:])
+            is_high_signal = (
+                current_tag in ("[USER]", "[PRIOR_SUMMARY]")
+                or bool(_TOOL_SIGNAL_RE.search(line))
+                or bool(_DIFF_HEADER_RE.match(line))
+                or bool(_FILE_LINE_RE.search(line))
+            )
+            if is_high_signal and seg_hits < 6:
+                entry = f"(seg {seg_idx}) {compact_line}"
+                if entry not in seen:
+                    seen.add(entry)
+                    priority_lines.append(entry)
+                    seg_hits += 1
+            elif len(secondary_lines) < 24 and seg_hits == 0:
+                entry = f"(seg {seg_idx}) {compact_line}"
+                if entry not in seen:
+                    seen.add(entry)
+                    secondary_lines.append(entry)
+                    seg_hits += 1
+
+    ordered = priority_lines + secondary_lines
+    if not ordered:
+        combined_raw = "\n---\n".join(text[:400] for text, _ in middle_chunks)
+        clipped = clip_text_to_token_budget(combined_raw, body_budget)
+        return f"{header}\n{clipped}\n{footer}"
+
+    picked: list[str] = []
+    used = 0
+    for line in ordered:
+        t = estimate_tokens(line) + 1
+        if used + t > body_budget:
+            if not picked:
+                picked.append(clip_text_to_token_budget(line, body_budget))
+            break
+        picked.append(line)
+        used += t
+    digest_body = "\n".join(picked)
+    full = f"{header}\n{digest_body}\n{footer}"
+    if estimate_tokens(full) > budget:
+        return clip_text_to_token_budget(full, budget)
+    return full
 
 
 def chunk_grouped_transcript_blocks_by_tokens(
@@ -1301,11 +1620,20 @@ def chunk_grouped_transcript_blocks_by_tokens(
         chunks.append(("\n\n".join(current), current_end_idx))
 
     if len(chunks) > chunk_limit:
-        # Keep earliest context + most recent (chunk_limit - 1) chunks so compaction finishes fast.
+        # Keep earliest context + most recent chunks so compaction finishes fast.
+        # When chunk_limit >= 3, condense intermediate segments into one high-signal digest
+        # instead of silently dropping the middle of long sessions.
         # Chunk 0 retains its end_group_index ONLY if it ended cleanly on a complete group boundary;
-        # trailing chunks after dropped middle chunks never represent an unbroken prefix.
-        kept_tail = [(text, None) for text, _ in chunks[-(chunk_limit - 1) :]]
-        chunks = [chunks[0], *kept_tail]
+        # condensed middle and trailing chunks never represent an unbroken prefix.
+        if chunk_limit >= 3:
+            tail_slots = chunk_limit - 2
+            middle_slice = chunks[1:-tail_slots]
+            digest_text = _build_middle_history_digest(middle_slice, budget)
+            kept_tail = [(text, None) for text, _ in chunks[-tail_slots:]]
+            chunks = [chunks[0], (digest_text, None), *kept_tail]
+        else:
+            kept_tail = [(text, None) for text, _ in chunks[-(chunk_limit - 1) :]]
+            chunks = [chunks[0], *kept_tail]
     return chunks
 
 
@@ -1355,7 +1683,13 @@ def render_chat_messages_for_compaction(
         content = msg.get("content")
         if isinstance(content, str) and content.strip():
             if role == "TOOL":
-                blocks.append(f"[TOOL_OUTPUT]\n{clip(content, 4000)}")
+                if len(content) > 4000:
+                    rendered_tool = extract_semantic_tool_output(
+                        content, 1000, pruned_label="tool output"
+                    )
+                else:
+                    rendered_tool = clip(content, 4000)
+                blocks.append(f"[TOOL_OUTPUT]\n{rendered_tool}")
             else:
                 blocks.append(f"[{role}]\n{clip(content)}")
         tool_calls = msg.get("tool_calls")
@@ -1412,19 +1746,163 @@ def hash_message_group(group: list[dict[str, Any]]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def extract_semantic_tool_output(
+    text: str,
+    max_tokens: int,
+    *,
+    pruned_label: str = "earlier tool output",
+) -> str:
+    """Semantically prune bulky tool output while retaining exit codes, errors, diffs, and paths.
+
+    Falls back to head/tail token-budget clipping when the output has no extractable line structure.
+    Always ensures ``estimate_tokens(result) <= max_tokens`` and includes ``pruned`` in the marker.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    budget = max(24, int(max_tokens))
+    orig_tokens = estimate_tokens(cleaned)
+    if orig_tokens <= budget:
+        return cleaned
+
+    lines = [ln.rstrip() for ln in cleaned.splitlines()]
+    non_empty = [ln for ln in lines if ln.strip()]
+    if len(non_empty) < 4:
+        # Single-line or minimal-line blob: inspect JSON structure if applicable, else head/tail clip.
+        if (
+            len(cleaned) <= 256 * 1024
+            and (
+                (cleaned.startswith("{") and cleaned.endswith("}"))
+                or (cleaned.startswith("[") and cleaned.endswith("]"))
+            )
+        ):
+            try:
+                parsed = json.loads(cleaned)
+                struct_hint = ""
+                if isinstance(parsed, dict):
+                    keys = [str(k)[:40] for k in list(parsed.keys())[:12]]
+                    struct_hint = f"JSON object ({len(parsed)} keys: {', '.join(keys)})"
+                elif isinstance(parsed, list):
+                    struct_hint = f"JSON array ({len(parsed)} items)"
+                if struct_hint:
+                    header = f"[... pruned {len(cleaned)} chars of {pruned_label}; {struct_hint} ...]"
+                    rem = budget - estimate_tokens(header) - 6
+                    if rem >= 24:
+                        preview = clip_text_to_token_budget(cleaned, rem)
+                        cand = f"{header}\n{preview}"
+                        if estimate_tokens(cand) <= budget:
+                            return cand
+            except Exception:
+                pass
+        return clip_text_to_token_budget(
+            cleaned,
+            budget,
+            marker_template=f"\n[... pruned {{omitted}} chars of {pruned_label} ...]\n",
+        )
+
+    diff_lines: list[str] = []
+    signal_lines: list[str] = []
+    seen_lines: set[str] = set()
+
+    def _add_unique(bucket: list[str], raw_ln: str, *, max_len: int = 220, limit: int = 10) -> None:
+        if len(bucket) >= limit:
+            return
+        compact = raw_ln.strip()
+        if not compact:
+            return
+        if len(compact) > max_len:
+            compact = compact[: max_len - 40].rstrip() + " ... " + compact[-32:]
+        if compact not in seen_lines:
+            seen_lines.add(compact)
+            bucket.append(compact)
+
+    for ln in non_empty:
+        if _DIFF_HEADER_RE.match(ln):
+            _add_unique(diff_lines, ln, limit=12)
+        elif _TOOL_SIGNAL_RE.search(ln) or _FILE_LINE_RE.search(ln):
+            _add_unique(signal_lines, ln, limit=10)
+
+    # If the output has neither diff headers nor error/status/file:line signals,
+    # head/tail clipping preserves opening context and final outcome cleanly.
+    if not diff_lines and not signal_lines:
+        return clip_text_to_token_budget(
+            cleaned,
+            budget,
+            marker_template=f"\n[... pruned {{omitted}} chars of {pruned_label} ...]\n",
+        )
+
+    head_lines: list[str] = []
+    for ln in non_empty[:2]:
+        _add_unique(head_lines, ln, max_len=180, limit=2)
+    tail_lines: list[str] = []
+    for ln in non_empty[-3:]:
+        _add_unique(tail_lines, ln, max_len=180, limit=3)
+
+    # Prioritize high-signal error/exit-code lines and final status line before generic head/diff
+    # context so tight budgets (e.g. 72 tokens) never drop the root failure message.
+    ordered_sections: list[str] = []
+    if signal_lines:
+        ordered_sections.extend(signal_lines[:4])
+    if tail_lines:
+        ordered_sections.append(tail_lines[-1])
+    if diff_lines:
+        ordered_sections.extend(diff_lines)
+    if len(signal_lines) > 4:
+        ordered_sections.extend(signal_lines[4:])
+    if head_lines:
+        ordered_sections.extend(head_lines)
+    if len(tail_lines) > 1:
+        ordered_sections.extend(tail_lines[:-1])
+
+    header = (
+        f"[... pruned ~{len(cleaned)} chars ({len(non_empty)} lines) of {pruned_label}; "
+        "key signals preserved ...]"
+    )
+    header_toks = estimate_tokens(header) + 4
+    body_budget = budget - header_toks
+    if body_budget < 16:
+        return clip_text_to_token_budget(
+            cleaned,
+            budget,
+            marker_template=f"\n[... pruned {{omitted}} chars of {pruned_label} ...]\n",
+        )
+
+    kept_lines: list[str] = []
+    used = 0
+    for ln in ordered_sections:
+        t = estimate_tokens(ln) + 1
+        if used + t > body_budget:
+            if not kept_lines:
+                kept_lines.append(clip_text_to_token_budget(ln, body_budget))
+            break
+        kept_lines.append(ln)
+        used += t
+
+    candidate = f"{header}\n" + "\n".join(kept_lines)
+    if estimate_tokens(candidate) <= budget and estimate_tokens(candidate) < orig_tokens:
+        return candidate
+    return clip_text_to_token_budget(
+        candidate,
+        budget,
+        marker_template=f"\n[... pruned {{omitted}} chars of {pruned_label} ...]\n",
+    )
+
+
 def _prune_tool_call_arguments(args: str, max_tokens: int) -> str:
     budget = max(16, int(max_tokens))
     if not args or estimate_tokens(args) <= budget:
         return args
-    # Preserve valid JSON when the original arguments were a JSON object so strict Jinja templates never fail.
-    is_json_dict = False
+    # Preserve valid JSON AND high-value locator keys (path/cmd/query/url) when original args
+    # are a JSON object so strict Jinja templates never fail and file/command identity survives.
+    parsed_dict: dict[str, Any] | None = None
     try:
         parsed = json.loads(args)
-        is_json_dict = isinstance(parsed, dict)
+        if isinstance(parsed, dict):
+            parsed_dict = parsed
     except Exception:
-        is_json_dict = False
+        parsed_dict = None
 
-    if is_json_dict:
+    if parsed_dict is not None:
         minimal = json.dumps(
             {"_pruned": True, "_omitted_chars": len(args)},
             ensure_ascii=False,
@@ -1432,6 +1910,68 @@ def _prune_tool_call_arguments(args: str, max_tokens: int) -> str:
         )
         if budget <= 36:
             return minimal
+
+        # Build a locator-preserving summary object first.
+        preserved_obj: dict[str, Any] = {}
+        omitted_chars = 0
+        key_lookup = {str(k).lower(): k for k in parsed_dict.keys()}
+        used_keys: set[str] = set()
+        for locator in _PRESERVED_TOOL_ARG_KEYS:
+            orig_key = key_lookup.get(locator)
+            if orig_key is None or orig_key in used_keys:
+                continue
+            val = parsed_dict[orig_key]
+            used_keys.add(orig_key)
+            if isinstance(val, str):
+                if estimate_tokens(val) > 36:
+                    clipped_v = clip_text_to_token_budget(val, 32)
+                    omitted_chars += max(0, len(val) - len(clipped_v))
+                    preserved_obj[orig_key] = clipped_v
+                else:
+                    preserved_obj[orig_key] = val
+            elif isinstance(val, (int, float, bool)) or val is None:
+                preserved_obj[orig_key] = val
+            else:
+                raw_val = json.dumps(val, ensure_ascii=False, separators=(",", ":"))
+                omitted_chars += len(raw_val)
+                preserved_obj[orig_key] = f"[pruned {len(raw_val)} chars]"
+
+        for orig_key, val in parsed_dict.items():
+            if orig_key in used_keys:
+                continue
+            if isinstance(val, str):
+                if len(val) <= 48 and len(preserved_obj) < 6:
+                    preserved_obj[orig_key] = val
+                else:
+                    omitted_chars += len(val)
+                    preserved_obj[orig_key] = f"[pruned {len(val)} chars]"
+            elif isinstance(val, (int, float, bool)) or val is None:
+                if len(preserved_obj) < 8:
+                    preserved_obj[orig_key] = val
+            else:
+                raw_val = json.dumps(val, ensure_ascii=False, separators=(",", ":"))
+                omitted_chars += len(raw_val)
+                preserved_obj[orig_key] = f"[pruned {len(raw_val)} chars]"
+
+        if preserved_obj:
+            preserved_obj["_pruned"] = True
+            preserved_obj["_omitted_chars"] = max(omitted_chars, max(0, len(args) - 64))
+            wrapped_loc = json.dumps(preserved_obj, ensure_ascii=False, separators=(",", ":"))
+            if estimate_tokens(wrapped_loc) <= budget:
+                return wrapped_loc
+            # Trim non-locator placeholder keys if slightly over budget.
+            compact_loc = {
+                k: preserved_obj[k]
+                for k in preserved_obj
+                if k.lower() in _PRESERVED_TOOL_ARG_KEYS
+            }
+            if compact_loc:
+                compact_loc["_pruned"] = True
+                compact_loc["_omitted_chars"] = len(args)
+                wrapped_compact = json.dumps(compact_loc, ensure_ascii=False, separators=(",", ":"))
+                if estimate_tokens(wrapped_compact) <= budget:
+                    return wrapped_compact
+
         preview_budget = max(16, budget - 28)
         for _ in range(3):
             clipped_preview = clip_text_to_token_budget(
@@ -1462,15 +2002,25 @@ def _prune_tool_call_arguments(args: str, max_tokens: int) -> str:
     )
 
 
-def prune_older_tool_outputs(
+def prune_older_tool_outputs_with_stats(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None,
     target_tokens: int,
-) -> tuple[list[dict[str, Any]], bool]:
-    """Stage 1 fast compaction: collapse bulky older tool outputs/arguments while keeping recent turns intact."""
+) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
+    """Stage 1 fast compaction with structured observability stats.
+
+    Collapses bulky older tool outputs/arguments via semantic signal extraction while keeping
+    recent turns intact.
+    """
     leading_system, groups = group_chat_messages(messages)
+    empty_stats: dict[str, Any] = {
+        "pruned_tool_outputs_count": 0,
+        "pruned_tool_args_count": 0,
+        "pruned_tools": [],
+        "pruned_group_indices": [],
+    }
     if len(groups) < 2:
-        return messages, False
+        return messages, False, empty_stats
 
     def rebuild(sys_msg: dict[str, Any] | None, gs: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -1485,34 +2035,64 @@ def prune_older_tool_outputs(
         keep_recent = len(groups) - 1
     cutoff = len(groups) - keep_recent
 
+    # Map call_id -> tool name for clear observability metadata.
+    call_name_by_id: dict[str, str] = {}
+    for g in groups:
+        for msg in g:
+            if msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
+                for tc in msg["tool_calls"]:
+                    if isinstance(tc, dict):
+                        cid = str(tc.get("id") or "")
+                        fn = tc.get("function")
+                        if cid and isinstance(fn, dict) and isinstance(fn.get("name"), str):
+                            call_name_by_id[cid] = fn["name"]
+
     changed = False
     current_groups = [list(g) for g in groups]
+    pruned_outputs_by_key: dict[str, dict[str, Any]] = {}
+    pruned_args_keys: set[str] = set()
+    pruned_group_indices: set[int] = set()
 
-    for tool_tok_cap, arg_tok_cap in ((160, 140), (64, 64)):
+    for tool_tok_cap, arg_tok_cap in ((180, 140), (72, 64)):
         next_groups: list[list[dict[str, Any]]] = []
         for g_idx, group in enumerate(current_groups):
             if g_idx >= cutoff:
                 next_groups.append(group)
                 continue
             pruned_group: list[dict[str, Any]] = []
-            for msg in group:
+            for m_idx, msg in enumerate(group):
                 role = msg.get("role")
                 if role == "tool" and isinstance(msg.get("content"), str):
                     content = msg["content"]
-                    if estimate_tokens(content) > tool_tok_cap:
-                        pruned_text = clip_text_to_token_budget(
+                    orig_toks = estimate_tokens(content)
+                    if orig_toks > tool_tok_cap:
+                        pruned_text = extract_semantic_tool_output(
                             content,
                             tool_tok_cap,
-                            marker_template="\n[... pruned {omitted} chars of earlier tool output ...]\n",
+                            pruned_label="earlier tool output",
                         )
                         pruned_group.append({**msg, "content": pruned_text})
                         changed = True
+                        pruned_group_indices.add(g_idx)
+                        rec_key = f"tool:{g_idx}:{m_idx}"
+                        cid = str(msg.get("tool_call_id") or "")
+                        tool_name = call_name_by_id.get(cid) or str(msg.get("name") or "tool")
+                        prev_entry = pruned_outputs_by_key.get(rec_key)
+                        orig_baseline = (
+                            prev_entry["orig_tokens"] if prev_entry is not None else orig_toks
+                        )
+                        pruned_outputs_by_key[rec_key] = {
+                            "name": tool_name[:64],
+                            "orig_tokens": orig_baseline,
+                            "pruned_tokens": estimate_tokens(pruned_text),
+                            "preview": pruned_text.splitlines()[0][:140] if pruned_text else "",
+                        }
                     else:
                         pruned_group.append(msg)
                 elif role == "assistant" and isinstance(msg.get("tool_calls"), list):
                     new_calls = []
                     call_changed = False
-                    for tc in msg["tool_calls"]:
+                    for tc_idx, tc in enumerate(msg["tool_calls"]):
                         if not isinstance(tc, dict):
                             new_calls.append(tc)
                             continue
@@ -1523,6 +2103,8 @@ def prune_older_tool_outputs(
                             )
                             if pruned_args != fn["arguments"]:
                                 call_changed = True
+                                pruned_args_keys.add(f"arg:{g_idx}:{m_idx}:{tc_idx}")
+                                pruned_group_indices.add(g_idx)
                                 new_calls.append(
                                     {**tc, "function": {**fn, "arguments": pruned_args}}
                                 )
@@ -1539,9 +2121,31 @@ def prune_older_tool_outputs(
         current_groups = next_groups
         candidate = rebuild(leading_system, current_groups)
         if estimate_messages_tokens(candidate, tools) <= target_tokens:
-            return candidate, changed
+            stats = {
+                "pruned_tool_outputs_count": len(pruned_outputs_by_key),
+                "pruned_tool_args_count": len(pruned_args_keys),
+                "pruned_tools": list(pruned_outputs_by_key.values())[:12],
+                "pruned_group_indices": sorted(pruned_group_indices),
+            }
+            return candidate, changed, stats
 
-    return rebuild(leading_system, current_groups), changed
+    stats = {
+        "pruned_tool_outputs_count": len(pruned_outputs_by_key),
+        "pruned_tool_args_count": len(pruned_args_keys),
+        "pruned_tools": list(pruned_outputs_by_key.values())[:12],
+        "pruned_group_indices": sorted(pruned_group_indices),
+    }
+    return rebuild(leading_system, current_groups), changed, stats
+
+
+def prune_older_tool_outputs(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    target_tokens: int,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Stage 1 fast compaction: collapse bulky older tool outputs/arguments while keeping recent turns intact."""
+    pruned, changed, _ = prune_older_tool_outputs_with_stats(messages, tools, target_tokens)
+    return pruned, changed
 
 
 def split_groups_for_summary(
@@ -1897,21 +2501,180 @@ def truncate_messages_to_budget(
     return final_msgs, changed
 
 
+def build_compaction_before_outline(
+    messages: list[dict[str, Any]],
+    *,
+    summarized_groups_count: int = 0,
+    retained_groups_count: int = 0,
+    pruned_tools: list[dict[str, Any]] | None = None,
+    pruned_group_indices: list[int] | set[int] | None = None,
+    stage: str = "",
+) -> dict[str, Any]:
+    """Build a bounded (<= 8 KiB) pre-compaction context outline for desktop observability."""
+    leading_system, groups = group_chat_messages(messages)
+    roles_count = {"system": 0, "user": 0, "assistant": 0, "tool": 0}
+    tool_calls_count = 0
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        r = str(m.get("role") or "user").lower()
+        if r == "developer":
+            r = "system"
+        if r in roles_count:
+            roles_count[r] += 1
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list):
+            tool_calls_count += len(tcs)
+
+    def _msg_preview(group: list[dict[str, Any]]) -> tuple[str, str]:
+        if len(group) == 1:
+            m = group[0]
+            role = str(m.get("role") or "user")
+            raw = m.get("content")
+            text = raw.strip() if isinstance(raw, str) else ""
+            if not text and isinstance(m.get("tool_calls"), list):
+                names = [
+                    str(((tc.get("function") or {}).get("name") or "tool"))
+                    for tc in m["tool_calls"]
+                    if isinstance(tc, dict)
+                ]
+                text = f"tool_calls: {', '.join(names[:4])}"
+            first_line = " ".join(text.split())
+            return role, first_line[:140]
+        names: list[str] = []
+        for m in group:
+            if isinstance(m.get("tool_calls"), list):
+                for tc in m["tool_calls"]:
+                    if isinstance(tc, dict):
+                        n = str(((tc.get("function") or {}).get("name") or "tool"))
+                        if n not in names:
+                            names.append(n)
+        label = f"tool_turn({', '.join(names[:4])})" if names else "tool_turn"
+        return "tool_group", label[:140]
+
+    segments: list[dict[str, Any]] = []
+    if leading_system is not None:
+        sys_text = str(leading_system.get("content") or "")
+        segments.append(
+            {
+                "index": 0,
+                "role": "system",
+                "tokens": estimate_messages_tokens([leading_system], None),
+                "disposition": "system",
+                "preview": " ".join(sys_text.split())[:140],
+            }
+        )
+
+    total_groups = len(groups)
+    # Sample up to 14 turn groups (first 4 + last 10 when long) to stay well within 8 KiB.
+    if total_groups <= 14:
+        indices = list(range(total_groups))
+    else:
+        indices = list(range(4)) + list(range(total_groups - 10, total_groups))
+
+    pruned_group_set = (
+        {int(i) for i in pruned_group_indices}
+        if pruned_group_indices is not None
+        else None
+    )
+    for g_idx in indices:
+        grp = groups[g_idx]
+        role, preview = _msg_preview(grp)
+        if stage in ("summary", "cache_hold", "inline", "explicit"):
+            if summarized_groups_count > 0 and g_idx < summarized_groups_count:
+                disposition = "summarized"
+            else:
+                disposition = "kept"
+        elif stage == "prune":
+            if pruned_group_set is not None:
+                disposition = "pruned" if g_idx in pruned_group_set else "kept"
+            else:
+                keep_recent = min(4, max(1, total_groups // 4))
+                cutoff = max(1, total_groups - keep_recent)
+                has_tool = any(m.get("role") == "tool" or m.get("tool_calls") for m in grp)
+                disposition = "pruned" if (g_idx < cutoff and has_tool) else "kept"
+        elif stage == "truncate":
+            if summarized_groups_count > 0 and g_idx < summarized_groups_count:
+                disposition = "summarized"
+            elif total_groups <= 1:
+                disposition = "truncated"
+            else:
+                disposition = "kept" if g_idx == total_groups - 1 else "truncated"
+        else:
+            disposition = "kept"
+        segments.append(
+            {
+                "index": g_idx + (1 if leading_system is not None else 0),
+                "role": role,
+                "tokens": estimate_messages_tokens(grp, None),
+                "disposition": disposition,
+                "preview": preview,
+            }
+        )
+
+    outline: dict[str, Any] = {
+        "total_messages": len(messages),
+        "total_groups": total_groups,
+        "roles_count": roles_count,
+        "tool_calls_count": tool_calls_count,
+        "summarized_groups": max(0, int(summarized_groups_count)),
+        "retained_recent_groups": max(0, int(retained_groups_count)),
+        "pruned_tools": list(pruned_tools or [])[:12],
+        "segments": segments,
+    }
+    encoded = json.dumps(outline, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > _MAX_COMPACTION_OUTLINE_BYTES:
+        outline["segments"] = outline["segments"][:8]
+        outline["pruned_tools"] = outline["pruned_tools"][:6]
+        for seg in outline["segments"]:
+            seg["preview"] = str(seg.get("preview") or "")[:64]
+        for pt in outline["pruned_tools"]:
+            if isinstance(pt, dict) and "preview" in pt:
+                pt["preview"] = str(pt.get("preview") or "")[:64]
+        encoded = json.dumps(outline, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        while len(encoded) > _MAX_COMPACTION_OUTLINE_BYTES and (
+            outline["segments"] or outline["pruned_tools"]
+        ):
+            if len(outline["segments"]) >= len(outline["pruned_tools"]) and outline["segments"]:
+                outline["segments"].pop()
+            elif outline["pruned_tools"]:
+                outline["pruned_tools"].pop()
+            encoded = json.dumps(outline, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return outline
+
+
 def build_compaction_response(
     items: list[dict[str, Any]],
     summary_text: str,
     usage: dict[str, Any],
+    *,
+    context_length: int | None = None,
+    stats: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Assemble an OpenAI-compatible response.compaction JSON payload."""
-    output: list[dict[str, Any]] = []
-    anchor = extract_anchor_user_item(items)
-    if anchor is not None:
-        output.append(anchor)
+    """Assemble an OpenAI-compatible response.compaction JSON payload.
+
+    Preserves the opening user task anchor plus recent verbatim user messages within a
+    bounded token budget, followed by a single trailing ``type: "compaction"`` item.
+    """
+    user_budget = (
+        min(4096, max(1024, int(context_length) // 10))
+        if isinstance(context_length, int) and context_length > 0
+        else 2048
+    )
+    retained_users, _ = extract_retained_user_items_with_indices(
+        items, max_tokens=user_budget
+    )
+    output: list[dict[str, Any]] = list(retained_users)
+    merged_stats = dict(stats or {})
+    merged_stats.setdefault("retained_users", len(retained_users))
+    merged_stats.setdefault("input_items", len(items))
     output.append(
         {
             "id": f"cmp_{secrets.token_hex(12)}",
             "type": "compaction",
-            "encrypted_content": encode_compaction_content(summary_text),
+            "encrypted_content": encode_compaction_content(
+                summary_text, stats=merged_stats
+            ),
         }
     )
     return {

@@ -5191,6 +5191,10 @@ describe("Guest output share locale isolation and cold-load bootstrap", () => {
       "有 2 件作品同步至 Google 云盘失败（写入 Google 云盘后校验不一致，请重试），已保留在远端实例，请稍后手动导出或检查云盘连接",
       "作品「clip.mp4」自动同步至 Google 云盘失败（导出到 Google 云盘超时，请稍后重试），已保留在远端实例，请稍后手动导出或检查云盘连接",
       "校验 Google 云盘写入结果失败：I/O error",
+      "已更新对外 API 上下文压缩策略：仅裁剪工具（触发水位 80%）",
+      "已保存本地压缩策略，但热同步至远端失败：请先启动远端 GPU 实例",
+      "API 请求 #3 完成 · 48.2 tokens/s · 输出 200 tokens · 压缩 8000 至 1200 tokens · 首字 320ms · 耗时 1.25s",
+      "API 请求 #4 完成 · 52.0 tokens/s · 输出 180 tokens · 自动压缩 12000 至 3200 tokens · 耗时 2.10s",
     ];
     for (const loc of ALL_LOCALES) {
       setColabOneLocale(loc, { persist: false, syncNative: false });

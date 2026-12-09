@@ -10372,3 +10372,139 @@ func TestGracefulReleaseTimeoutAndForcePromptFlow(t *testing.T) {
 		}
 	})
 }
+
+func TestAPICompactionPolicyHotSyncAndDetailCommand(t *testing.T) {
+	h := newTestHarness(t, false)
+	defer h.ctrl.Close()
+
+	// 1. Default snapshot exposes compaction_mode="auto", compaction_trigger_pct=75, supports_compaction_v2=false when offline.
+	snap0 := asMap(h.ctrl.Snapshot()["api_settings"])
+	if asString(snap0["compaction_mode"]) != "auto" {
+		t.Fatalf("expected default compaction_mode=auto, got %#v", snap0)
+	}
+	if pct, _ := asInt(snap0["compaction_trigger_pct"]); pct != 75 {
+		t.Fatalf("expected default compaction_trigger_pct=75, got %#v", snap0)
+	}
+	if asBool(snap0["supports_compaction_v2"]) {
+		t.Fatalf("expected supports_compaction_v2=false when offline")
+	}
+	// Offline api.compaction.detail must report GPU not started, not a false upgrade hint.
+	if _, err := h.ctrl.Command(context.Background(), "api.compaction.detail", map[string]any{"request_id": "req-42"}); err == nil || err.Error() != "请先启动远端 GPU 实例" {
+		t.Fatalf("expected offline GPU error for api.compaction.detail, got %v", err)
+	}
+
+	// 2. Saving on a legacy remote (no public_api_compaction_v2 capability) persists locally without failing.
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":        "ready",
+			"id":           "ep-cmp",
+			"capabilities": []any{"public_api"},
+		},
+	})
+	var rpcPaths []string
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		rpcPaths = append(rpcPaths, method+" "+path)
+		if method == "GET" && path == "snapshot" {
+			return map[string]any{
+				"runtime": map[string]any{
+					"state":        "ready",
+					"id":           "ep-cmp",
+					"capabilities": []any{"public_api", "public_api_compaction_v2"},
+				},
+				"models": []any{},
+			}, nil
+		}
+		if method == "GET" && strings.HasPrefix(path, "public-api/compaction-detail/") {
+			return map[string]any{
+				"request_id":       "req-42",
+				"stage":            "summary",
+				"summary_text":     "## Primary Goal & Constraints\n- Ship compaction v2",
+				"original_tokens":  12000,
+				"compacted_tokens": 3200,
+			}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	resLegacy, err := h.ctrl.Command(context.Background(), "api.compaction.save", map[string]any{
+		"mode":        "prune_only",
+		"trigger_pct": 80,
+	})
+	if err != nil {
+		t.Fatalf("legacy api.compaction.save failed: %v", err)
+	}
+	if asBool(asMap(resLegacy)["synced"]) {
+		t.Fatalf("expected synced=false on legacy remote, got %#v", resLegacy)
+	}
+	if len(rpcPaths) != 0 {
+		t.Fatalf("must not call public-api/compaction on legacy remote, got %#v", rpcPaths)
+	}
+	if _, err := h.ctrl.Command(context.Background(), "api.compaction.detail", map[string]any{"request_id": "req-42"}); err == nil || err.Error() != colabOneCompactionV2UpgradeHint {
+		t.Fatalf("expected upgrade hint for legacy detail query, got %v", err)
+	}
+
+	// 3. When remote supports public_api_compaction_v2, api.compaction.save hot-syncs and detail command proxies cleanly.
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":        "ready",
+			"id":           "ep-cmp",
+			"capabilities": []any{"public_api", "public_api_compaction_v2"},
+		},
+	})
+	snapV2 := asMap(h.ctrl.Snapshot()["api_settings"])
+	if !asBool(snapV2["supports_compaction_v2"]) {
+		t.Fatalf("expected supports_compaction_v2=true with capability, got %#v", snapV2)
+	}
+	resLive, err := h.ctrl.Command(context.Background(), "api.compaction.save", map[string]any{
+		"mode":        "auto",
+		"trigger_pct": 70,
+	})
+	if err != nil {
+		t.Fatalf("live api.compaction.save failed: %v", err)
+	}
+	if !asBool(asMap(resLive)["synced"]) {
+		t.Fatalf("expected synced=true on v2 remote, got %#v", resLive)
+	}
+	foundPost := false
+	for _, p := range rpcPaths {
+		if p == "POST public-api/compaction" {
+			foundPost = true
+		}
+	}
+	if !foundPost {
+		t.Fatalf("expected POST public-api/compaction call, got %#v", rpcPaths)
+	}
+
+	// Path traversal / dot segments / invalid request_id are rejected before hitting remote.
+	for _, badID := range []string{"../secret", "..", ".", "foo.bar", "a/b"} {
+		if _, err := h.ctrl.Command(context.Background(), "api.compaction.detail", map[string]any{"request_id": badID}); err == nil {
+			t.Fatalf("expected invalid request_id error for %q", badID)
+		}
+	}
+	detailRaw, err := h.ctrl.Command(context.Background(), "api.compaction.detail", map[string]any{"request_id": "req-42"})
+	if err != nil {
+		t.Fatalf("api.compaction.detail failed: %v", err)
+	}
+	if asString(asMap(detailRaw)["stage"]) != "summary" {
+		t.Fatalf("unexpected detail response: %#v", detailRaw)
+	}
+
+	// 4. syncRemoteAPICompactionPolicy skips redundant POST when remote already matches local policy.
+	rpcPaths = nil
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":        "ready",
+			"id":           "ep-cmp",
+			"capabilities": []any{"public_api", "public_api_compaction_v2"},
+			"public_api": map[string]any{
+				"compaction_policy": map[string]any{
+					"mode":        "auto",
+					"trigger_pct": 70,
+				},
+			},
+		},
+	})
+	h.ctrl.syncRemoteAPICompactionPolicy(context.Background(), "", false, false)
+	if len(rpcPaths) != 0 {
+		t.Fatalf("expected redundant compaction policy sync skipped, got %#v", rpcPaths)
+	}
+}

@@ -1131,6 +1131,7 @@ class ColabOneRuntime:
             "public_api": self.public_api.snapshot(),
             "capabilities": [
                 "public_api",
+                "public_api_compaction_v2",
                 "comfyui",
                 "comfyui_hf_token",
                 "comfyui_drive_export",
