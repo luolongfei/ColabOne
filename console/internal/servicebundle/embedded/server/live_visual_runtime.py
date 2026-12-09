@@ -236,15 +236,16 @@ class ColabOneResidentModelWorker:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
+        for thread in self._threads:
+            if thread is not threading.current_thread():
+                thread.join(timeout=1)
+        if proc is not None:
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None:
                     try:
                         stream.close()
                     except OSError:
                         pass
-        for thread in self._threads:
-            if thread is not threading.current_thread():
-                thread.join(timeout=1)
         self._ready = {}
 
 

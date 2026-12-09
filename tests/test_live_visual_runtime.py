@@ -195,9 +195,11 @@ def test_rtmp_fractional_fps_preserves_speech_samples_across_idle_phase():
     from common.live_studio import ColabOnePcmFrameClock
     from server.live_audio_pipe import ColabOneLiveAudioPipe
     pipe = ColabOneLiveAudioPipe(fps=29)
+    read_fd = os.dup(pipe.read_fd)
+    pipe.parent_close_read()
     collected = bytearray()
     def drain():
-        while chunk := os.read(pipe.read_fd, 8192):
+        while chunk := os.read(read_fd, 8192):
             collected.extend(chunk)
     reader = threading.Thread(target=drain)
     reader.start()
@@ -221,6 +223,7 @@ def test_rtmp_fractional_fps_preserves_speech_samples_across_idle_phase():
     finally:
         pipe.close()
         reader.join(timeout=2)
+        os.close(read_fd)
 
 
 @pytest.mark.parametrize("behavior", ["hang_load", "hang_render"])

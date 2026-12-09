@@ -13,7 +13,8 @@ class ColabOneLiveAudioPipe:
         if fps <= 0:
             raise ValueError("fps must be positive")
         self.read_fd, self.write_fd = os.pipe()
-        os.set_blocking(self.write_fd, False)
+        if hasattr(os, "set_blocking"):
+            os.set_blocking(self.write_fd, False)
         self.fps = fps
         self.index = 0
         self.clock = ColabOnePcmFrameClock(fps)
@@ -57,7 +58,11 @@ class ColabOneLiveAudioPipe:
                 view = memoryview(data)
                 while view and not self.closed.is_set():
                     try:
-                        view = view[os.write(self.write_fd, view):]
+                        written = os.write(self.write_fd, view)
+                        if written <= 0:
+                            self.closed.wait(.01)
+                            continue
+                        view = view[written:]
                     except BlockingIOError:
                         self.closed.wait(.01)
         except OSError as exc:
@@ -68,7 +73,7 @@ class ColabOneLiveAudioPipe:
         with self._close_lock:
             self.closed.set()
             self.thread.join(timeout=1)
-            self.parent_close_read()
             if self.write_fd >= 0:
                 os.close(self.write_fd)
                 self.write_fd = -1
+            self.parent_close_read()
