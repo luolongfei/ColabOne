@@ -84,6 +84,19 @@ export const koKRMessages: ColabOneMessages = {
   "nav.logsExpandAria": "실행 로그 열기",
   "nav.languageTooltip": "표시 언어 변경",
   "nav.languageAria": "표시 언어 변경",
+  "nav.accountSwitcherAria": "Google 계정 전환 또는 관리",
+  "nav.accountSwitcherTooltip": "Google 계정 전환",
+  "nav.accountSwitcherSignedOutTooltip": "Google 계정 로그인 또는 전환",
+  "nav.accountActiveSession": "현재 활성 세션",
+  "nav.accountSignedOutTitle": "Google 계정 로그아웃됨",
+  "nav.accountSignedOutDesc": "아래 저장된 계정을 선택하거나 다른 계정을 추가하세요",
+  "nav.accountSignedOutEmptyDesc": "로그인하면 Colab GPU 할당과 드라이브 동기화를 이용할 수 있습니다",
+  "nav.accountManageBtn": "계정 관리",
+  "nav.accountSwitchSection": "계정 전환",
+  "nav.accountUseThisAction": "이 계정 사용",
+  "nav.accountAddAnother": "다른 계정 추가",
+  "nav.accountSingleActiveHint": "단일 활성 세션 · 본인 계정 수동 전환 전용",
+  "nav.accountReleaseBanner": "실행 중인 인스턴스를 해제한 후 계정을 전환하거나 로그아웃할 수 있습니다",
   "nav.languageCurrent": "현재 언어: {label}",
   "nav.languageSwitched": "언어를 {label}(으)로 변경했습니다",
 
@@ -2408,6 +2421,37 @@ export const koKRMessages: ColabOneMessages = {
   "settings.oauthBrowserHint": "브라우저에서 Google 계정을 선택하고 권한을 승인하면 자동으로 돌아옵니다.",
   "settings.accountConnectedNoEmail": "Google 계정이 연결되었습니다. 아래 버튼으로 다시 인증하거나 계정을 전환할 수 있습니다.",
   "settings.relogin": "다시 로그인",
+  "settings.logout": "로그아웃",
+  "settings.signedOutWithSavedHint":
+    "현재 로그아웃 상태입니다. 아래 저장된 계정으로 전환하거나 Google 계정으로 로그인하세요.",
+  "settings.savedAccountsTitle": "저장된 Google 계정",
+  "settings.addGoogleAccount": "계정 추가",
+  "settings.accountsReleaseFirstHint":
+    "계정을 전환하거나 추가하기 전에 현재 인스턴스를 먼저 해제해 주세요",
+  "settings.accountsLimitReachedHint":
+    "로컬에 저장할 수 있는 Google 계정은 최대 {max}개입니다. 사용하지 않는 계정을 먼저 삭제해 주세요",
+  "settings.accountCurrentTag": "사용 중",
+  "settings.accountDriveReadyMeta": "드라이브 팝업 없음 준비됨",
+  "settings.accountNeedsReauthMeta": "재인증 필요",
+  "settings.accountEditNoteTooltip": "로컬 메모 편집",
+  "settings.accountNotePlaceholder": "예: 개인, 업무, 학교",
+  "settings.accountNoteAria": "Google 계정 메모",
+  "settings.accountNoteTooLong": "계정 메모는 {max}자를 초과할 수 없습니다",
+  "settings.accountNoteInvalid": "계정 메모에 지원되지 않는 제어 문자가 포함되어 있습니다",
+  "settings.accountSwitchAction": "전환",
+  "settings.accountRemoveAction": "삭제",
+  "settings.accountRemoveConfirm":
+    "이 기기에서 해당 계정의 저장된 로그인 자격 증명을 삭제할까요? 다시 사용하려면 재인증 로그인이 필요합니다.",
+  "settings.accountRemoveActiveConfirm":
+    "현재 사용 중인 계정을 삭제할까요? 로그아웃되며 다른 계정으로 자동 전환되지 않습니다.",
+  "settings.accountRemoveActiveReleaseHint":
+    "현재 계정을 삭제하기 전에 현재 인스턴스를 먼저 해제해 주세요",
+  "settings.accountsComplianceNotice":
+    "본인의 용도별 Google 계정을 전환하기 위한 기능입니다. 한 번에 하나의 계정만 활성화되며, Colab 리소스 제한을 우회하기 위한 잦은 계정 전환은 피해 주세요.",
+  "settings.accountSwitchedToast": "Google 계정을 전환했습니다",
+  "settings.accountLoggedOutToast": "Google 계정에서 로그아웃했습니다",
+  "settings.accountRemovedToast": "저장된 Google 계정을 삭제했습니다",
+  "settings.accountNoteSavedToast": "계정 메모를 저장했습니다",
   "settings.reopenLoginPage": "로그인 페이지 다시 열기",
   "settings.loginSavedAutoRenew":
     "로그인 정보가 이 기기에 안전하게 저장되었으며 재시작 시 자동 복원·만료 시 자동 갱신됩니다.",

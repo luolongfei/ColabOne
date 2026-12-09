@@ -815,6 +815,9 @@ func (a *ColabOneAuth) Profile(ctx context.Context) (map[string]string, error) {
 			writeErr = credErr
 		} else if hasColab && (savedCreds.Token != "" || savedCreds.RefreshToken != "" || savedCreds.ClientID != "") {
 			writeErr = a.vaultSet("google_profile", prof)
+			if writeErr == nil {
+				_, _, _ = a.syncActiveToRegistryLocked(false)
+			}
 		}
 	}
 	a.quotaMu.Unlock()
@@ -877,8 +880,10 @@ func (a *ColabOneAuth) FetchProfile(ctx context.Context, accessToken string) (ma
 		}
 
 		var payload struct {
-			Email string `json:"email"`
-			Sub   string `json:"sub"`
+			Email   string `json:"email"`
+			Sub     string `json:"sub"`
+			Name    string `json:"name"`
+			Picture string `json:"picture"`
 		}
 		if err := json.Unmarshal(body, &payload); err != nil {
 			return nil, err
@@ -886,10 +891,17 @@ func (a *ColabOneAuth) FetchProfile(ctx context.Context, accessToken string) (ma
 		if payload.Sub == "" {
 			return nil, errors.New("userinfo response missing sub")
 		}
-		return map[string]string{
+		prof := map[string]string{
 			"email": payload.Email,
 			"sub":   payload.Sub,
-		}, nil
+		}
+		if name := colabOneSanitizeProfileName(payload.Name); name != "" {
+			prof["name"] = name
+		}
+		if pic := colabOneSanitizePictureURL(payload.Picture); pic != "" {
+			prof["picture"] = pic
+		}
+		return prof, nil
 	}
 	return nil, lastErr
 }
@@ -989,6 +1001,9 @@ func (a *ColabOneAuth) getCredentials(
 						if setErr := a.vaultSet(name, credsCopy); setErr != nil {
 							refErr = setErr
 						} else {
+							if name == "colab" {
+								a.mirrorActiveCredsToRegistryLocked(credsCopy)
+							}
 							flight.creds = credsCopy.Clone()
 						}
 					} else {
@@ -1202,6 +1217,7 @@ func (a *ColabOneAuth) InvalidateDriveQuotaProject() {
 	defer a.quotaMu.Unlock()
 	a.quotaEpoch++
 	_ = a.vaultDelete("cloud_project")
+	a.mirrorActiveCloudProjectToRegistryLocked("")
 	a.quotaProbeCache = nil
 }
 
@@ -1407,6 +1423,7 @@ func (a *ColabOneAuth) EnsureDriveQuotaProject(
 			return "", "account_changed"
 		}
 		_ = a.vaultSet("cloud_project", projectID)
+		a.mirrorActiveCloudProjectToRegistryLocked(projectID)
 		a.quotaProbeCache = &quotaProbeCacheEntry{
 			timestamp: a.now(),
 			projectID: projectID,
@@ -2256,19 +2273,140 @@ func (a *ColabOneAuth) colabFinishWithFlow(ctx context.Context, code string, exp
 	}
 
 	a.quotaMu.Lock()
-	a.quotaEpoch++
+	_, records, syncErr := a.syncActiveToRegistryLocked(false)
+	if syncErr != nil {
+		a.quotaMu.Unlock()
+		if errors.Is(syncErr, ErrMaxSavedAccountsReached) && (explicitFlow == nil || a.flow == targetFlow) {
+			a.flow = nil
+		}
+		return nil, syncErr
+	}
 	prev := a.getProfileMap()
-	if prev == nil || profile["sub"] != prev["sub"] {
-		_ = a.vaultDelete("cloud_project")
+	inSub := strings.TrimSpace(profile["sub"])
+	inEmail := strings.TrimSpace(profile["email"])
+	existingIdx := findSavedAccountIndex(records, inSub, inEmail)
+	if existingIdx < 0 && len(records) >= COLABONE_MAX_SAVED_GOOGLE_ACCOUNTS {
+		a.quotaMu.Unlock()
+		if explicitFlow == nil || a.flow == targetFlow {
+			a.flow = nil
+		}
+		return nil, ErrMaxSavedAccountsReached
+	}
+
+	targetCloudProj := ""
+	sameActiveAccount := prev != nil && profile["sub"] != "" && profile["sub"] == prev["sub"]
+	if sameActiveAccount {
+		if curProj := a.getVaultString("cloud_project"); isValidProjectID(curProj) {
+			targetCloudProj = curProj
+		}
+	}
+	if existingIdx >= 0 && targetCloudProj == "" && isValidProjectID(records[existingIdx].CloudProject) {
+		targetCloudProj = records[existingIdx].CloudProject
+	}
+
+	// Preserve cached display name/picture if re-authentication returned sparse fields.
+	storedProfile := make(map[string]string, len(profile))
+	for k, v := range profile {
+		storedProfile[k] = v
+	}
+	if existingIdx >= 0 {
+		if storedProfile["name"] == "" && records[existingIdx].Name != "" {
+			storedProfile["name"] = records[existingIdx].Name
+		}
+		if storedProfile["picture"] == "" && records[existingIdx].Picture != "" {
+			storedProfile["picture"] = records[existingIdx].Picture
+		}
+	}
+
+	prevSnap := a.captureActiveVaultSnapshotLocked()
+	prevQuotaEpoch := a.quotaEpoch
+	a.quotaEpoch++
+	if !sameActiveAccount {
+		var projErr error
+		if targetCloudProj != "" {
+			projErr = a.vaultSet("cloud_project", targetCloudProj)
+		} else {
+			projErr = a.vaultDelete("cloud_project")
+		}
+		if projErr != nil {
+			a.quotaEpoch = prevQuotaEpoch
+			a.quotaMu.Unlock()
+			return nil, projErr
+		}
 	}
 	a.quotaProbeCache = nil
-	if err := a.vaultSet("google_profile", profile); err != nil {
+	if err := a.vaultSet("google_profile", storedProfile); err != nil {
+		a.restoreActiveVaultSnapshotLocked(prevSnap)
+		a.quotaEpoch = prevQuotaEpoch
 		a.quotaMu.Unlock()
 		return nil, err
 	}
 	if err := a.vaultSet("colab", creds); err != nil {
+		a.restoreActiveVaultSnapshotLocked(prevSnap)
+		a.quotaEpoch = prevQuotaEpoch
 		a.quotaMu.Unlock()
 		return nil, err
+	}
+
+	nowTS := a.now().Unix()
+	nextRecords := append([]ColabOneSavedAccountRecord(nil), records...)
+	var savedID string
+	if existingIdx >= 0 {
+		rec := nextRecords[existingIdx]
+		if inSub != "" {
+			rec.Sub = inSub
+		}
+		if inEmail != "" {
+			rec.Email = inEmail
+		}
+		if storedProfile["name"] != "" {
+			rec.Name = colabOneSanitizeProfileName(storedProfile["name"])
+		}
+		if storedProfile["picture"] != "" {
+			rec.Picture = colabOneSanitizePictureURL(storedProfile["picture"])
+		}
+		rec.CloudProject = targetCloudProj
+		if rec.AddedAt == 0 {
+			rec.AddedAt = nowTS
+		}
+		rec.LastUsedAt = nowTS
+		nextRecords[existingIdx] = rec
+		savedID = rec.ID
+	} else {
+		savedID = ColabOneAccountID(inSub, inEmail)
+		if savedID != "" {
+			nextRecords = append(nextRecords, ColabOneSavedAccountRecord{
+				ID:           savedID,
+				Sub:          inSub,
+				Email:        inEmail,
+				Name:         colabOneSanitizeProfileName(storedProfile["name"]),
+				Picture:      colabOneSanitizePictureURL(storedProfile["picture"]),
+				CloudProject: targetCloudProj,
+				AddedAt:      nowTS,
+				LastUsedAt:   nowTS,
+			})
+		}
+	}
+	if savedID != "" {
+		var prevSavedCreds ColabOneCredentials
+		hadPrevSavedCreds, _ := a.vaultGetJSON(colabOneAccountCredsKey(savedID), &prevSavedCreds)
+		if err := a.vaultSet(colabOneAccountCredsKey(savedID), creds); err != nil {
+			a.restoreActiveVaultSnapshotLocked(prevSnap)
+			a.quotaEpoch = prevQuotaEpoch
+			a.quotaMu.Unlock()
+			return nil, err
+		}
+		if err := a.saveSavedAccountIndexLocked(nextRecords); err != nil {
+			if hadPrevSavedCreds {
+				_ = a.vaultSet(colabOneAccountCredsKey(savedID), &prevSavedCreds)
+			} else {
+				_ = a.vaultDelete(colabOneAccountCredsKey(savedID))
+			}
+			a.restoreActiveVaultSnapshotLocked(prevSnap)
+			a.quotaEpoch = prevQuotaEpoch
+			a.quotaMu.Unlock()
+			return nil, err
+		}
 	}
 	a.quotaMu.Unlock()
 	// Invalidate any in-flight OAuth token refresh for the previous account/tokens

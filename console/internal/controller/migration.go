@@ -11,8 +11,10 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/luolongfei/ColabOne/console/internal/aiprovider"
+	"github.com/luolongfei/ColabOne/console/internal/auth"
 	"github.com/luolongfei/ColabOne/console/internal/live"
 	"github.com/luolongfei/ColabOne/console/internal/migration"
 	"github.com/luolongfei/ColabOne/console/internal/notifier"
@@ -112,6 +114,8 @@ func (c *ColabOneController) exportMigrationAccount() *migration.ColabOneMigrati
 	if c.vault == nil {
 		return out
 	}
+	c.vaultConfigMu.Lock()
+	defer c.vaultConfigMu.Unlock()
 	if rawColab, ok := c.vault.Get("colab"); ok {
 		if m := asMap(rawColab); len(m) > 0 {
 			out.Colab = deepCopyMap(m)
@@ -472,9 +476,29 @@ func (c *ColabOneController) ApplyMigrationPayload(
 	defer unlockVaultConfig()
 
 	// 2a. Capture vault backup & write vault keys.
-	vaultKeysToTouch := make([]string, 0, 8)
+	var accountImportPlan *auth.ColabOneAccountImportPlan
+	if prepAccount != nil {
+		if mgr := c.accountManager(); mgr != nil {
+			plan, planErr := mgr.PlanAccountImportMerge(prepAccount.profile, prepAccount.cloudProject)
+			if planErr != nil {
+				return nil, planErr
+			}
+			accountImportPlan = plan
+		}
+	}
+
+	vaultKeysToTouch := make([]string, 0, 12)
 	if prepAccount != nil {
 		vaultKeysToTouch = append(vaultKeysToTouch, "colab", "google_profile", "cloud_project")
+		if accountImportPlan != nil {
+			vaultKeysToTouch = append(vaultKeysToTouch, auth.VaultAccountsIndexKey())
+			if accountImportPlan.PrevCredsKey != "" {
+				vaultKeysToTouch = append(vaultKeysToTouch, accountImportPlan.PrevCredsKey)
+			}
+			if accountImportPlan.CredsKey != "" && accountImportPlan.CredsKey != accountImportPlan.PrevCredsKey {
+				vaultKeysToTouch = append(vaultKeysToTouch, accountImportPlan.CredsKey)
+			}
+		}
 	}
 	if prepCreds != nil {
 		vaultKeysToTouch = append(vaultKeysToTouch, "hf", "assign_proxy", "public_api", "comfyui_canvas", colabOneVaultLiveExternalLLMKey, colabOneVaultAIProvidersKey, colabOneVaultNotificationSecretsKey)
@@ -516,13 +540,41 @@ func (c *ColabOneController) ApplyMigrationPayload(
 			rollbackVault()
 			return nil, fmt.Errorf("写入 Google 登录凭据失败：%w", err)
 		}
-		if err := applyVaultKey("google_profile", prepAccount.profile, len(prepAccount.profile) > 0); err != nil {
+		effectiveProfile := prepAccount.profile
+		if accountImportPlan != nil && len(prepAccount.colab) > 0 && len(accountImportPlan.EffectiveProfile) > 0 {
+			effectiveProfile = accountImportPlan.EffectiveProfile
+		}
+		if err := applyVaultKey("google_profile", effectiveProfile, len(effectiveProfile) > 0); err != nil {
 			rollbackVault()
 			return nil, fmt.Errorf("写入 Google 账号资料失败：%w", err)
 		}
-		if err := applyVaultKey("cloud_project", prepAccount.cloudProject, prepAccount.cloudProject != ""); err != nil {
+		effectiveCloudProj := prepAccount.cloudProject
+		if effectiveCloudProj == "" && accountImportPlan != nil && len(prepAccount.colab) > 0 {
+			effectiveCloudProj = accountImportPlan.EffectiveCloudProject
+		}
+		if err := applyVaultKey("cloud_project", effectiveCloudProj, effectiveCloudProj != ""); err != nil {
 			rollbackVault()
 			return nil, fmt.Errorf("写入 Google 云盘项目配置失败：%w", err)
+		}
+		if accountImportPlan != nil {
+			if accountImportPlan.PrevCredsKey != "" && accountImportPlan.PrevCreds != nil {
+				if err := applyVaultKey(accountImportPlan.PrevCredsKey, accountImportPlan.PrevCreds, true); err != nil {
+					rollbackVault()
+					return nil, fmt.Errorf("保留本机已保存 Google 账号失败：%w", err)
+				}
+			}
+			if accountImportPlan.CredsKey != "" && len(prepAccount.colab) > 0 {
+				if err := applyVaultKey(accountImportPlan.CredsKey, prepAccount.colab, true); err != nil {
+					rollbackVault()
+					return nil, fmt.Errorf("写入已保存 Google 账号凭据失败：%w", err)
+				}
+			}
+			if len(accountImportPlan.NextIndex) > 0 {
+				if err := applyVaultKey(auth.VaultAccountsIndexKey(), accountImportPlan.NextIndex, true); err != nil {
+					rollbackVault()
+					return nil, fmt.Errorf("更新已保存 Google 账号列表失败：%w", err)
+				}
+			}
 		}
 	}
 
@@ -796,14 +848,26 @@ func (c *ColabOneController) ApplyMigrationPayload(
 	if prepAccount != nil {
 		result.AccountImported = true
 		hasLogin := len(prepAccount.colab) > 0
-		email := strings.TrimSpace(prepAccount.profile["email"])
+		finalProfile := prepAccount.profile
+		if hasLogin && accountImportPlan != nil && len(accountImportPlan.EffectiveProfile) > 0 {
+			finalProfile = accountImportPlan.EffectiveProfile
+		}
+		email := strings.TrimSpace(finalProfile["email"])
+		name := strings.TrimSpace(finalProfile["name"])
 		result.AccountLoggedIn = hasLogin
 		result.AccountEmail = email
 
-		c.resetAccountStateForSwitch(map[string]any{
+		accountPatch := map[string]any{
 			"logged_in": hasLogin,
 			"email":     email,
-		}, true)
+		}
+		if hasLogin && name != "" {
+			accountPatch["name"] = name
+		}
+		if hasLogin && accountImportPlan != nil && accountImportPlan.AccountID != "" {
+			accountPatch["account_id"] = accountImportPlan.AccountID
+		}
+		c.resetAccountStateForSwitch(accountPatch, true)
 		if hasLogin {
 			c.triggerBackgroundDriveOutputsSync()
 		}
@@ -1033,6 +1097,17 @@ func validateMigrationAccount(src *migration.ColabOneMigrationAccountData) (*pre
 				}
 				if sub := strings.TrimSpace(rawSub); sub != "" {
 					prof["sub"] = sub
+				}
+			}
+			if rawName, exists := src.GoogleProfile["name"]; exists {
+				if hasMigrationControlChars(rawName) {
+					return nil, errors.New("迁移文件中的 Google 账号名称包含非法控制字符")
+				}
+				if name := strings.TrimSpace(rawName); name != "" {
+					if utf8.RuneCountInString(name) > 120 {
+						return nil, errors.New("迁移文件中的 Google 账号名称超出长度限制")
+					}
+					prof["name"] = name
 				}
 			}
 			if len(prof) > 0 {

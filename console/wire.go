@@ -669,6 +669,24 @@ func (c *wireControllerAuthAdapter) InvalidateDriveQuotaProject() {
 func (c *wireControllerAuthAdapter) ResetAccountState() {
 	c.a.ResetAccountState()
 }
+func (c *wireControllerAuthAdapter) SavedAccounts() ([]auth.ColabOneSavedAccount, string) {
+	return c.a.SavedAccounts()
+}
+func (c *wireControllerAuthAdapter) SwitchAccount(accountID string) (*auth.ColabOneSavedAccount, error) {
+	return c.a.SwitchAccount(accountID)
+}
+func (c *wireControllerAuthAdapter) Logout() (string, error) {
+	return c.a.Logout()
+}
+func (c *wireControllerAuthAdapter) RemoveAccount(accountID string) (string, bool, error) {
+	return c.a.RemoveAccount(accountID)
+}
+func (c *wireControllerAuthAdapter) SaveAccountNote(accountID, note string) (*auth.ColabOneSavedAccount, error) {
+	return c.a.SaveAccountNote(accountID, note)
+}
+func (c *wireControllerAuthAdapter) PlanAccountImportMerge(profile map[string]string, cloudProject string) (*auth.ColabOneAccountImportPlan, error) {
+	return c.a.PlanAccountImportMerge(profile, cloudProject)
+}
 func (c *wireControllerAuthAdapter) RequiresDriveQuotaProject() bool {
 	return c.a.RequiresDriveQuotaProject()
 }

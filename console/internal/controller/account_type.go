@@ -17,6 +17,22 @@ func colabOneAccountTypeKey(email string) string {
 	return "account_type:" + hex.EncodeToString(sum[:])
 }
 
+func (c *ColabOneController) declaredAccountTypeForEmail(email string) string {
+	if c.vault == nil {
+		return ""
+	}
+	cleanEmail := strings.TrimSpace(email)
+	if cleanEmail == "" {
+		return ""
+	}
+	value, _ := c.vault.Get(colabOneAccountTypeKey(cleanEmail))
+	kind := asString(value)
+	if !colabOneValidAccountType(kind) {
+		return ""
+	}
+	return kind
+}
+
 func (c *ColabOneController) declaredAccountType(account map[string]any) string {
 	if c.vault == nil {
 		return ""
@@ -30,15 +46,7 @@ func (c *ColabOneController) declaredAccountType(account map[string]any) string 
 		profile, _ := c.vault.Get("google_profile")
 		email = asTrimmedString(asMap(profile)["email"])
 	}
-	if email == "" {
-		return ""
-	}
-	value, _ := c.vault.Get(colabOneAccountTypeKey(email))
-	kind := asString(value)
-	if !colabOneValidAccountType(kind) {
-		return ""
-	}
-	return kind
+	return c.declaredAccountTypeForEmail(email)
 }
 
 func (c *ColabOneController) saveAccountType(payload map[string]any) (map[string]any, error) {

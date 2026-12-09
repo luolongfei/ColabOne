@@ -794,6 +794,58 @@ async function mock(page: any, ready = false, path = "/") {
             const { action, payload } = request;
             if (action === "account.type.save") {
               state.account.account_type = payload.account_type;
+              for (const item of state.saved_accounts || []) {
+                if (item.email && payload.email && item.email.toLowerCase() === String(payload.email).toLowerCase()) {
+                  item.account_type = payload.account_type;
+                }
+              }
+            }
+            if (action === "account.switch") {
+              const target = (state.saved_accounts || []).find((a: any) => a.id === payload?.account_id);
+              if (target) {
+                for (const item of state.saved_accounts || []) {
+                  item.active = item.id === target.id;
+                }
+                state.setup.colab = true;
+                state.setup.persistent_login = Boolean(target.persistent_login);
+                state.account = {
+                  logged_in: true,
+                  account_id: target.id,
+                  email: target.email,
+                  name: target.name || "",
+                  note: target.note || "",
+                  account_type: target.account_type || "",
+                  balance: state.account?.balance ?? 100,
+                  rate: 0,
+                  assignments: 0,
+                  checked_at: Date.now() / 1000,
+                };
+              }
+            }
+            if (action === "account.logout") {
+              for (const item of state.saved_accounts || []) {
+                item.active = false;
+              }
+              state.setup.colab = false;
+              state.account = { logged_in: false };
+            }
+            if (action === "account.remove") {
+              const list = state.saved_accounts || [];
+              const target = list.find((a: any) => a.id === payload?.account_id);
+              state.saved_accounts = list.filter((a: any) => a.id !== payload?.account_id);
+              if (target?.active) {
+                state.setup.colab = false;
+                state.account = { logged_in: false };
+              }
+            }
+            if (action === "account.note.save") {
+              const target = (state.saved_accounts || []).find((a: any) => a.id === payload?.account_id);
+              if (target) {
+                target.note = String(payload?.note || "").trim();
+                if (target.active) {
+                  state.account.note = target.note;
+                }
+              }
             }
             if (action === "settings.save") {
               for (const k of [
@@ -2435,6 +2487,239 @@ test("free account notice follows the selected type on the device page and disap
   await expect(page.getByTestId("account-type-badge")).toHaveCount(0);
   await navItem(page, "设置").click();
   await expect(page.getByTestId("account-type-select")).toHaveCount(0);
+});
+
+test("settings Google account switcher supports notes, switch, logout, remove, 5-account cap, and privacy masking", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await mock(page, false);
+  await page.evaluate(() => {
+    const state = (window as any).__state;
+    state.setup.colab = true;
+    state.setup.persistent_login = true;
+    state.account = {
+      logged_in: true,
+      account_id: "sub_alice",
+      email: "alice@example.org",
+      name: "Alice Chen",
+      note: "个人 Pro",
+      account_type: "pro",
+      balance: 200,
+      rate: 0,
+      assignments: 0,
+      checked_at: Date.now() / 1000,
+    };
+    state.saved_accounts = [
+      {
+        id: "sub_alice",
+        email: "alice@example.org",
+        name: "Alice Chen",
+        note: "个人 Pro",
+        active: true,
+        account_type: "pro",
+        persistent_login: true,
+        drive_authorized: true,
+        drive_headless: true,
+      },
+      {
+        id: "sub_bob",
+        email: "bob@corp.org",
+        name: "Bob Lin",
+        note: "公司号",
+        active: false,
+        account_type: "ultra",
+        persistent_login: true,
+        drive_authorized: true,
+        drive_headless: false,
+      },
+    ];
+    state.saved_accounts_max = 5;
+  });
+
+  await navItem(page, "设置").click();
+  const panel = page.getByTestId("saved-accounts-panel");
+  await expect(panel).toBeVisible();
+  await expect(page.getByTestId("saved-accounts-count")).toHaveText("2 / 5");
+  await expect(page.getByTestId("saved-account-item")).toHaveCount(2);
+  await expect(page.getByTestId("active-account-note-tag")).toHaveText("个人 Pro");
+
+  // Privacy mode masks both display names and emails in the saved account list.
+  await page.getByTestId("nav-privacy-toggle").click();
+  await expect(panel).not.toContainText("Alice Chen");
+  await expect(panel).not.toContainText("Bob Lin");
+  await expect(panel).not.toContainText("alice@example.org");
+  await expect(panel).not.toContainText("bob@corp.org");
+  await expect(panel.locator('[data-privacy-masked="true"]').first()).toBeVisible();
+  await page.getByTestId("nav-privacy-toggle").click();
+  await expect(panel).toContainText("Alice Chen");
+
+  // Running instance disables switch, logout, add, and active removal while keeping note editing available.
+  await page.evaluate(() => {
+    (window as any).__state.runtime.state = "ready";
+  });
+  await expect(page.getByTestId("add-google-account-btn")).toBeDisabled();
+  await expect(page.getByTestId("logout-google-account-btn")).toBeDisabled();
+  await expect(panel.locator('[data-account-id="sub_bob"]').getByTestId("saved-account-switch-btn")).toBeDisabled();
+  await expect(panel.locator('[data-account-id="sub_alice"]').getByTestId("saved-account-remove-btn")).toBeDisabled();
+  await expect(panel.locator('[data-account-id="sub_bob"]').getByTestId("saved-account-note-btn")).toBeEnabled();
+  await page.evaluate(() => {
+    (window as any).__state.runtime.state = "stopped";
+  });
+
+  // Edit local note on Bob's row.
+  const bobRow = panel.locator('[data-account-id="sub_bob"]');
+  await bobRow.getByTestId("saved-account-note-btn").click();
+  const noteInput = bobRow.getByTestId("saved-account-note-input");
+  await noteInput.fill("工作主力");
+  await bobRow.getByTestId("saved-account-note-save").click();
+  await expect(bobRow.getByTestId("saved-account-note-tag")).toHaveText("工作主力");
+
+  // Switch to Bob.
+  await bobRow.getByTestId("saved-account-switch-btn").click();
+  await expect(bobRow).toHaveAttribute("data-active", "true");
+  await expect(page.getByTestId("active-account-note-tag")).toHaveText("工作主力");
+
+  // Logout keeps both saved accounts in list without auto-switching.
+  await page.getByTestId("logout-google-account-btn").click();
+  await expect(page.getByTestId("logout-google-account-btn")).toHaveCount(0);
+  await expect(page.getByTestId("saved-account-item")).toHaveCount(2);
+  await expect(panel.locator('[data-active="true"]')).toHaveCount(0);
+
+  // Switch back to Alice, then remove active Alice -> signs out without auto-switching to Bob.
+  const aliceRow = panel.locator('[data-account-id="sub_alice"]');
+  await aliceRow.getByTestId("saved-account-switch-btn").click();
+  await expect(aliceRow).toHaveAttribute("data-active", "true");
+  await aliceRow.getByTestId("saved-account-remove-btn").click();
+  await page.locator(".ant-popover:visible .ant-btn-dangerous").click();
+  await expect(page.getByTestId("saved-account-item")).toHaveCount(1);
+  await expect(panel.locator('[data-active="true"]')).toHaveCount(0);
+
+  // At 5/5 saved accounts, Add Account button is disabled.
+  await page.evaluate(() => {
+    const state = (window as any).__state;
+    state.saved_accounts = [1, 2, 3, 4, 5].map((i) => ({
+      id: `sub_${i}`,
+      email: `user${i}@example.org`,
+      name: `User ${i}`,
+      note: "",
+      active: i === 1,
+      account_type: "free",
+      persistent_login: true,
+      drive_authorized: true,
+      drive_headless: true,
+    }));
+  });
+  await expect(page.getByTestId("saved-accounts-count")).toHaveText("5 / 5");
+  await expect(page.getByTestId("add-google-account-btn")).toBeDisabled();
+});
+
+test("topbar Google-style account switcher dropdown switches accounts, guards active runtime, logs out, and respects privacy mode", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await mock(page, false);
+  await page.evaluate(() => {
+    const state = (window as any).__state;
+    state.setup.colab = true;
+    state.setup.persistent_login = true;
+    state.setup.drive_headless = true;
+    state.account = {
+      logged_in: true,
+      account_id: "sub_alice",
+      email: "alice@example.org",
+      name: "Alice Chen",
+      note: "个人 Pro",
+      account_type: "pro",
+      balance: 200,
+      rate: 0,
+      assignments: 0,
+      checked_at: Date.now() / 1000,
+    };
+    state.saved_accounts = [
+      {
+        id: "sub_alice",
+        email: "alice@example.org",
+        name: "Alice Chen",
+        note: "个人 Pro",
+        active: true,
+        account_type: "pro",
+        persistent_login: true,
+        drive_authorized: true,
+        drive_headless: true,
+      },
+      {
+        id: "sub_bob",
+        email: "bob@corp.org",
+        name: "Bob Lin",
+        note: "公司号",
+        active: false,
+        account_type: "ultra",
+        persistent_login: true,
+        drive_authorized: true,
+        drive_headless: false,
+      },
+    ];
+    state.saved_accounts_max = 5;
+  });
+
+  // Open Google-style dropdown directly from the main Device page topbar.
+  const trigger = page.getByTestId("topbar-account-switcher-trigger");
+  await expect(trigger).toBeVisible();
+  await trigger.click();
+  const menu = page.getByTestId("topbar-account-switcher-menu");
+  await expect(menu).toBeVisible();
+  await expect(menu).toContainText("Alice Chen");
+  await expect(menu).toContainText("alice@example.org");
+  await expect(menu.getByTestId("topbar-active-account-note")).toHaveText("个人 Pro");
+  await expect(menu.getByTestId("topbar-account-count")).toHaveText("2 / 5");
+
+  // One-click switch to Bob closes dropdown and updates active account.
+  await menu.locator('[data-account-id="sub_bob"]').click();
+  await expect(menu).toHaveCount(0);
+  await trigger.click();
+  await expect(menu).toContainText("Bob Lin");
+  await expect(menu.getByTestId("topbar-active-account-note")).toHaveText("公司号");
+
+  // Running instance shows guard banner and disables switch/logout/add in dropdown.
+  await page.evaluate(() => {
+    (window as any).__state.runtime.state = "ready";
+  });
+  await expect(menu.getByTestId("topbar-account-runtime-guard")).toBeVisible();
+  await expect(menu.getByTestId("topbar-account-logout-btn")).toBeDisabled();
+  await expect(menu.getByTestId("topbar-account-add-btn")).toBeDisabled();
+  await expect(menu.locator('[data-account-id="sub_alice"]')).toBeDisabled();
+  await page.evaluate(() => {
+    (window as any).__state.runtime.state = "stopped";
+  });
+
+  // Privacy mode masks names and emails inside the dropdown card.
+  await trigger.click(); // close dropdown first
+  await page.getByTestId("nav-privacy-toggle").click();
+  await trigger.click();
+  await expect(menu).not.toContainText("Bob Lin");
+  await expect(menu).not.toContainText("bob@corp.org");
+  await expect(menu).not.toContainText("Alice Chen");
+  await expect(menu).not.toContainText("alice@example.org");
+  await trigger.click(); // close dropdown
+  await page.getByTestId("nav-privacy-toggle").click();
+
+  // Escape closes an open dropdown even when focus stays on the trigger button.
+  await trigger.click();
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+
+  // Logout from dropdown preserves saved accounts, keeps manage shortcut visible,
+  // and lets user sign back in with 1 click.
+  await trigger.click();
+  await menu.getByTestId("topbar-account-logout-btn").click();
+  await trigger.click();
+  await expect(menu.getByTestId("topbar-account-manage-btn")).toBeVisible();
+  await expect(menu.getByTestId("topbar-account-option")).toHaveCount(2);
+  await menu.locator('[data-account-id="sub_alice"]').click();
+  await trigger.click();
+  await expect(menu).toContainText("Alice Chen");
+
+  // Manage accounts button jumps straight to Settings page.
+  await menu.getByTestId("topbar-account-manage-btn").click();
+  await expect(page.getByTestId("saved-accounts-panel")).toBeVisible();
 });
 
 test("community search selects all shards and submits remote install with fixed revision", async ({

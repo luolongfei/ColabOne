@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luolongfei/ColabOne/console/internal/auth"
 	"github.com/luolongfei/ColabOne/console/internal/comfyui"
 )
 
@@ -383,6 +384,18 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 
 	case "account.type.save":
 		return c.saveAccountType(payload)
+
+	case "account.switch":
+		return c.switchGoogleAccount(ctx, payload)
+
+	case "account.logout":
+		return c.logoutGoogleAccount(ctx)
+
+	case "account.remove":
+		return c.removeSavedGoogleAccount(ctx, payload)
+
+	case "account.note.save":
+		return c.saveGoogleAccountNote(payload)
 
 	case "account.refresh":
 		if c.provider == nil {
@@ -2572,6 +2585,14 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if c.opBusy.Load() && !c.auth.LoopbackActive() {
 			return nil, errors.New("请等待当前操作完成")
 		}
+		if asTrimmedString(payload["mode"]) == "add" {
+			if c.hasRunningRuntimeOrSessions() {
+				return nil, auth.ErrActiveSessionsExist
+			}
+			if err := c.checkCanAddSavedAccount(); err != nil {
+				return nil, err
+			}
+		}
 		result, err := c.auth.ColabBegin(ctx)
 		if err != nil {
 			return nil, err
@@ -2583,6 +2604,14 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 	case "auth.colab.auto":
 		if c.auth == nil {
 			return nil, errors.New("AuthClient 未配置")
+		}
+		if asTrimmedString(payload["mode"]) == "add" {
+			if c.hasRunningRuntimeOrSessions() {
+				return nil, auth.ErrActiveSessionsExist
+			}
+			if err := c.checkCanAddSavedAccount(); err != nil {
+				return nil, err
+			}
 		}
 		return c.asyncOperation("等待 Google 登录", func() error {
 			c.log("已启动本地回调服务，等待浏览器完成 Google 授权", "登录", "info")

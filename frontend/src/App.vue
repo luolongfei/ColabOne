@@ -44,6 +44,8 @@ import {
   TypographyTitle as ATypographyTitle,
 } from "ant-design-vue";
 import ColabOneCloseModal from "./ColabOneCloseModal.vue";
+import ColabOneGoogleAccountSwitcher from "./ColabOneGoogleAccountSwitcher.vue";
+import ColabOneGoogleAccountsPanel from "./ColabOneGoogleAccountsPanel.vue";
 import ColabOneMigrationModal from "./ColabOneMigrationModal.vue";
 import ColabOneCuExpiryModal from "./ColabOneCuExpiryModal.vue";
 import ColabOneNotificationsCard from "./ColabOneNotificationsCard.vue";
@@ -3848,22 +3850,24 @@ function onAuthPasteToggle(keys: unknown) {
     : keys === "paste";
 }
 
-async function beginLogin() {
+async function beginLogin(mode?: unknown) {
+  const isAdd = mode === "add";
   if (!capabilities.value.can_loopback_oauth) {
     if (page.value !== "settings") {
       selectPage("settings");
     }
-    await manualLogin();
+    await manualLogin(isAdd ? "add" : undefined);
     return;
   }
-  await act("auth.colab.auto");
+  await act("auth.colab.auto", isAdd ? { mode: "add" } : {});
 }
-async function manualLogin() {
+async function manualLogin(mode?: unknown) {
+  const payload = mode === "add" ? { mode: "add" } : {};
   if (!isColabOneDesktopRuntime()) {
     let result: { url?: string } | null = null;
     try {
       await colabOneWebOpenDeferredTab(async () => {
-        result = await act("auth.colab.begin");
+        result = await act("auth.colab.begin", payload);
         if (!result) {
           return "";
         }
@@ -3884,13 +3888,45 @@ async function manualLogin() {
     }
     return;
   }
-  const result = await act("auth.colab.begin");
+  const result = await act("auth.colab.begin", payload);
   if (result) {
     showAuthPaste.value = true;
     if (result.url && result.url !== openedAuth) {
       openedAuth = result.url;
       await openExternalURL(result.url);
     }
+  }
+}
+const savedGoogleAccounts = computed(() => state.value.saved_accounts || []);
+const savedGoogleAccountsMax = computed(
+  () => state.value.saved_accounts_max,
+);
+async function switchGoogleAccount(accountId: string) {
+  if (await act("account.switch", { account_id: accountId })) {
+    notify(t("settings.accountSwitchedToast"));
+  }
+}
+async function logoutGoogleAccount() {
+  if (await act("account.logout")) {
+    notify(t("settings.accountLoggedOutToast"));
+  }
+}
+async function removeSavedGoogleAccount(accountId: string) {
+  if (await act("account.remove", { account_id: accountId })) {
+    notify(t("settings.accountRemovedToast"));
+  }
+}
+async function saveGoogleAccountNote(payload: {
+  accountId: string;
+  note: string;
+}) {
+  if (
+    await act("account.note.save", {
+      account_id: payload.accountId,
+      note: payload.note,
+    })
+  ) {
+    notify(t("settings.accountNoteSavedToast"));
   }
 }
 async function finishLogin() {
@@ -6865,6 +6901,23 @@ onUnmounted(() => {
                 </button>
               </ColabOneTooltip>
 
+              <ColabOneGoogleAccountSwitcher
+                :account="state.account"
+                :setup-colab="Boolean(state.setup.colab)"
+                :drive-headless="Boolean(state.setup.drive_headless)"
+                :saved-accounts="savedGoogleAccounts"
+                :max-accounts="savedGoogleAccountsMax"
+                :runtime-stopped="state.runtime.state === 'stopped'"
+                :busy="busy"
+                :operation-running="!!state.operation"
+                :snapshot-loaded="snapshotLoaded"
+                @switch="switchGoogleAccount"
+                @add="beginLogin('add')"
+                @sign-in="beginLogin()"
+                @logout="logoutGoogleAccount"
+                @manage="selectPage('settings')"
+              />
+
               <APopconfirm
                 v-if="isWebMode"
                 :title="t('webConsole.webSignOutConfirm')"
@@ -8447,6 +8500,13 @@ onUnmounted(() => {
                               v-if="snapshotLoaded && state.setup.colab"
                               :account-type="state.account.account_type"
                             />
+                            <span
+                              v-if="snapshotLoaded && state.setup.colab && state.account.note"
+                              class="co-account-header-note"
+                              data-testid="active-account-note-tag"
+                            >
+                              {{ state.account.note }}
+                            </span>
                           </div>
 
                           <p class="co-sr-desc">
@@ -8464,15 +8524,28 @@ onUnmounted(() => {
                               }}</span>
                             </span>
                             <span v-else class="co-sk-reveal">
-                              <ColabOnePrivacyText
-                                v-if="state.account.email"
-                                :text="state.account.email"
-                                kind="email"
-                              />
+                              <template v-if="state.account.email">
+                                <span
+                                  v-if="state.account.name"
+                                  class="co-account-header-name"
+                                >
+                                  <ColabOnePrivacyText
+                                    :text="state.account.name"
+                                    kind="name"
+                                  />
+                                </span>
+                                <span v-if="state.account.name" class="co-account-header-sep"> · </span>
+                                <ColabOnePrivacyText
+                                  :text="state.account.email"
+                                  kind="email"
+                                />
+                              </template>
                               <template v-else>{{
                                 state.setup.colab
                                   ? t("settings.accountConnectedNoEmail")
-                                  : t("settings.oauthBrowserHint")
+                                  : savedGoogleAccounts.length > 0
+                                    ? t("settings.signedOutWithSavedHint")
+                                    : t("settings.oauthBrowserHint")
                               }}</template>
                             </span>
                           </p>
@@ -8503,31 +8576,79 @@ onUnmounted(() => {
                             >
                               {{ t("settings.reopenLoginPage") }}
                             </AButton>
-                            <AButton
-                              :type="state.setup.colab ? 'default' : 'primary'"
-                              :disabled="
-                                busy ||
-                                !!state.operation ||
+                            <ColabOneTooltip
+                              :title="
                                 state.runtime.state !== 'stopped'
+                                  ? t('settings.accountsReleaseFirstHint')
+                                  : ''
                               "
-                              @click="beginLogin"
                             >
-                              <template #icon>
-                                <ColabOneBrandIcon
-                                  name="google"
-                                  :size="state.setup.colab ? 14 : 16"
-                                  :badge="state.setup.colab ? 'none' : 'circle'"
-                                />
-                              </template>
-                              {{
-                                state.setup.colab
-                                  ? t("settings.relogin")
-                                  : t("device.signInGoogle")
-                              }}
-                            </AButton>
+                              <span class="co-inline-btn-wrap">
+                                <AButton
+                                  :type="state.setup.colab ? 'default' : 'primary'"
+                                  :disabled="
+                                    busy ||
+                                    !!state.operation ||
+                                    state.runtime.state !== 'stopped'
+                                  "
+                                  @click="beginLogin()"
+                                >
+                                  <template #icon>
+                                    <ColabOneBrandIcon
+                                      name="google"
+                                      :size="state.setup.colab ? 14 : 16"
+                                      :badge="state.setup.colab ? 'none' : 'circle'"
+                                    />
+                                  </template>
+                                  {{
+                                    state.setup.colab
+                                      ? t("settings.relogin")
+                                      : t("device.signInGoogle")
+                                  }}
+                                </AButton>
+                              </span>
+                            </ColabOneTooltip>
+                            <ColabOneTooltip
+                              v-if="state.setup.colab"
+                              :title="
+                                state.runtime.state !== 'stopped'
+                                  ? t('settings.accountsReleaseFirstHint')
+                                  : ''
+                              "
+                            >
+                              <span class="co-inline-btn-wrap">
+                                <AButton
+                                  :disabled="
+                                    busy ||
+                                    !!state.operation ||
+                                    state.runtime.state !== 'stopped'
+                                  "
+                                  data-testid="logout-google-account-btn"
+                                  @click="logoutGoogleAccount"
+                                >
+                                  <template #icon>
+                                    <PhSignOut :size="14" />
+                                  </template>
+                                  {{ t("settings.logout") }}
+                                </AButton>
+                              </span>
+                            </ColabOneTooltip>
                           </ASpace>
                         </div>
                       </div>
+
+                      <ColabOneGoogleAccountsPanel
+                        v-if="snapshotLoaded && (savedGoogleAccounts.length > 0 || state.setup.colab)"
+                        :accounts="savedGoogleAccounts"
+                        :max-accounts="savedGoogleAccountsMax"
+                        :runtime-stopped="state.runtime.state === 'stopped'"
+                        :busy="busy"
+                        :operation-running="!!state.operation"
+                        @add="beginLogin('add')"
+                        @switch="switchGoogleAccount"
+                        @remove="removeSavedGoogleAccount"
+                        @save-note="saveGoogleAccountNote"
+                      />
 
                       <ACollapse
                         :active-key="showAuthPaste ? ['paste'] : []"
@@ -12111,6 +12232,28 @@ onUnmounted(() => {
     padding: 0 9px 0 10px;
     gap: 4px;
   }
+
+  .co-nav-right:has(.co-web-signout-btn) {
+    gap: 4px;
+  }
+
+  .co-nav-right :deep(.co-acct-sw-trigger) {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    justify-content: center;
+    gap: 0;
+  }
+
+  .co-nav-right :deep(.co-acct-sw-caret) {
+    display: none;
+  }
+
+  .co-nav-right :deep(.co-acct-sw-trigger-avatar) {
+    width: 26px;
+    height: 26px;
+    font-size: 11.5px;
+  }
 }
 
 @container co-navbar (max-width: 700px) {
@@ -12143,6 +12286,24 @@ onUnmounted(() => {
     height: 34px;
     padding: 0 8px 0 9px;
     gap: 4px;
+  }
+
+  .co-nav-right :deep(.co-acct-sw-trigger) {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    justify-content: center;
+    gap: 0;
+  }
+
+  .co-nav-right :deep(.co-acct-sw-caret) {
+    display: none;
+  }
+
+  .co-nav-right :deep(.co-acct-sw-trigger-avatar) {
+    width: 26px;
+    height: 26px;
+    font-size: 11.5px;
   }
 }
 
@@ -12732,6 +12893,36 @@ onUnmounted(() => {
   margin: 2px 0 0;
   font-size: 12px;
   line-height: 1.45;
+}
+
+.co-account-header-note {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--co-secondary-text);
+  background: var(--co-subtle);
+  border: 1px solid var(--co-border-secondary);
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-account-header-name {
+  font-weight: 600;
+  color: var(--co-secondary-text);
+}
+
+.co-account-header-sep {
+  color: var(--co-muted);
+}
+
+.co-inline-btn-wrap {
+  display: inline-flex;
 }
 
 .co-sr-control {
@@ -14075,7 +14266,7 @@ onUnmounted(() => {
 
   .co-nav-right {
     flex: 0 0 auto;
-    gap: 5px;
+    gap: 4px;
   }
 
   .co-nav-circle-btn,
@@ -14626,6 +14817,47 @@ onUnmounted(() => {
   .co-nav-right :deep(.co-locale-trigger) {
     height: 30px;
     padding: 0 5px 0 6px;
+    gap: 2px;
+  }
+
+  .co-nav-right :deep(.co-acct-sw-trigger) {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    justify-content: center;
+    gap: 0;
+  }
+
+  .co-nav-right :deep(.co-acct-sw-caret) {
+    display: none;
+  }
+
+  .co-nav-right :deep(.co-acct-sw-trigger-avatar) {
+    width: 24px;
+    height: 24px;
+    font-size: 11px;
+  }
+
+  .co-nav-right:has(.co-web-signout-btn) {
+    gap: 2px;
+  }
+
+  .co-nav-right:has(.co-web-signout-btn) .co-nav-circle-btn,
+  .co-nav-right:has(.co-web-signout-btn) .co-logs-trigger,
+  .co-nav-right:has(.co-web-signout-btn) :deep(.co-acct-sw-trigger) {
+    width: 28px;
+    height: 28px;
+  }
+
+  .co-nav-right:has(.co-web-signout-btn) :deep(.co-acct-sw-trigger-avatar) {
+    width: 22px;
+    height: 22px;
+    font-size: 10.5px;
+  }
+
+  .co-nav-right:has(.co-web-signout-btn) :deep(.co-locale-trigger) {
+    height: 28px;
+    padding: 0 4px 0 5px;
     gap: 2px;
   }
 }

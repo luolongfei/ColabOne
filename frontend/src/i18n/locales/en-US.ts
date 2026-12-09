@@ -85,6 +85,19 @@ export const enUSMessages: ColabOneMessages = {
   "nav.logsExpandAria": "Expand Logs",
   "nav.languageTooltip": "Switch language",
   "nav.languageAria": "Switch interface language",
+  "nav.accountSwitcherAria": "Switch or manage Google accounts",
+  "nav.accountSwitcherTooltip": "Switch Google account",
+  "nav.accountSwitcherSignedOutTooltip": "Sign in or switch Google account",
+  "nav.accountActiveSession": "Active session",
+  "nav.accountSignedOutTitle": "Not signed in to Google",
+  "nav.accountSignedOutDesc": "Pick a saved account below or add another account",
+  "nav.accountSignedOutEmptyDesc": "Sign in to allocate Colab GPUs and sync Google Drive",
+  "nav.accountManageBtn": "Manage accounts",
+  "nav.accountSwitchSection": "Switch account",
+  "nav.accountUseThisAction": "Use account",
+  "nav.accountAddAnother": "Add another account",
+  "nav.accountSingleActiveHint": "Single active session · manual switch for your own accounts",
+  "nav.accountReleaseBanner": "Release the active instance before switching or signing out",
   "nav.languageCurrent": "Language: {label}",
   "nav.languageSwitched": "Switched language to {label}",
 
@@ -2424,6 +2437,37 @@ export const enUSMessages: ColabOneMessages = {
   "settings.accountConnectedNoEmail":
     "Google account connected. Click below to re-authenticate or switch accounts.",
   "settings.relogin": "Re-authenticate",
+  "settings.logout": "Sign Out",
+  "settings.signedOutWithSavedHint":
+    "Signed out. Switch to a saved account below or sign in with a Google account.",
+  "settings.savedAccountsTitle": "Saved Google Accounts",
+  "settings.addGoogleAccount": "Add Account",
+  "settings.accountsReleaseFirstHint":
+    "Release the active instance before switching or adding accounts",
+  "settings.accountsLimitReachedHint":
+    "Up to {max} Google accounts can be saved locally. Remove an unused account first.",
+  "settings.accountCurrentTag": "Active",
+  "settings.accountDriveReadyMeta": "Headless Drive ready",
+  "settings.accountNeedsReauthMeta": "Re-auth needed",
+  "settings.accountEditNoteTooltip": "Edit local note",
+  "settings.accountNotePlaceholder": "e.g. Personal, Work, School",
+  "settings.accountNoteAria": "Google account note",
+  "settings.accountNoteTooLong": "Account note cannot exceed {max} characters",
+  "settings.accountNoteInvalid": "Account note contains unsupported control characters",
+  "settings.accountSwitchAction": "Switch",
+  "settings.accountRemoveAction": "Remove",
+  "settings.accountRemoveConfirm":
+    "Remove saved credentials for this account from this device? You will need to sign in again to reuse it.",
+  "settings.accountRemoveActiveConfirm":
+    "Remove the active account? This signs you out and will not automatically switch to another account.",
+  "settings.accountRemoveActiveReleaseHint":
+    "Release the active instance before removing the active account",
+  "settings.accountsComplianceNotice":
+    "For switching between your own separate Google accounts only. Only one account stays active at a time; do not rotate accounts to bypass Colab resource limits.",
+  "settings.accountSwitchedToast": "Switched Google account",
+  "settings.accountLoggedOutToast": "Signed out of Google account",
+  "settings.accountRemovedToast": "Removed saved Google account",
+  "settings.accountNoteSavedToast": "Account note saved",
   "settings.reopenLoginPage": "Reopen Sign-in Page",
   "settings.loginSavedAutoRenew":
     "Credentials saved securely on this device; restored on launch and renewed automatically.",

@@ -84,6 +84,19 @@ export const jaJPMessages: ColabOneMessages = {
   "nav.logsExpandAria": "実行ログを開く",
   "nav.languageTooltip": "表示言語を切り替え",
   "nav.languageAria": "表示言語の切り替え",
+  "nav.accountSwitcherAria": "Google アカウントの切替・管理",
+  "nav.accountSwitcherTooltip": "Google アカウントを切り替え",
+  "nav.accountSwitcherSignedOutTooltip": "Google アカウントにログインまたは切替",
+  "nav.accountActiveSession": "現在のアクティブセッション",
+  "nav.accountSignedOutTitle": "Google アカウント未ログイン",
+  "nav.accountSignedOutDesc": "下の保存済みアカウントから選ぶか、別のアカウントを追加できます",
+  "nav.accountSignedOutEmptyDesc": "ログインすると Colab GPU の割り当てとドライブ同期を利用できます",
+  "nav.accountManageBtn": "アカウント管理",
+  "nav.accountSwitchSection": "アカウントを切り替え",
+  "nav.accountUseThisAction": "このアカウントを使う",
+  "nav.accountAddAnother": "別のアカウントを追加",
+  "nav.accountSingleActiveHint": "単一セッション運用 · ご自身のアカウント手動切替専用",
+  "nav.accountReleaseBanner": "実行中のインスタンスを解放すると切替・ログアウトできます",
   "nav.languageCurrent": "現在の言語: {label}",
   "nav.languageSwitched": "言語を {label} に切り替えました",
 
@@ -2411,6 +2424,37 @@ export const jaJPMessages: ColabOneMessages = {
   "settings.oauthBrowserHint": "ブラウザで Google アカウントを選択し認可すると、自動でアプリへ戻ります。",
   "settings.accountConnectedNoEmail": "Google アカウントに連携済みです。下のボタンから再認可またはアカウント切替ができます。",
   "settings.relogin": "再ログイン",
+  "settings.logout": "ログアウト",
+  "settings.signedOutWithSavedHint":
+    "現在はログアウト中です。下の保存済みアカウントから切り替えるか、新しく Google ログインしてください。",
+  "settings.savedAccountsTitle": "保存済みの Google アカウント",
+  "settings.addGoogleAccount": "アカウント追加",
+  "settings.accountsReleaseFirstHint":
+    "アカウントの切替・追加前に現在のインスタンスを解放してください",
+  "settings.accountsLimitReachedHint":
+    "保存できる Google アカウントは最大 {max} 件です。不要なアカウントを削除してから追加してください",
+  "settings.accountCurrentTag": "使用中",
+  "settings.accountDriveReadyMeta": "ドライブ確認不要で準備完了",
+  "settings.accountNeedsReauthMeta": "再認可が必要",
+  "settings.accountEditNoteTooltip": "ローカルメモを編集",
+  "settings.accountNotePlaceholder": "例：個人、仕事、学校",
+  "settings.accountNoteAria": "Google アカウントメモ",
+  "settings.accountNoteTooLong": "アカウントメモは {max} 文字以内で入力してください",
+  "settings.accountNoteInvalid": "アカウントメモに使用できない制御文字が含まれています",
+  "settings.accountSwitchAction": "切替",
+  "settings.accountRemoveAction": "削除",
+  "settings.accountRemoveConfirm":
+    "このアカウントの本機ログイン情報を削除しますか？再利用するには再認可ログインが必要です。",
+  "settings.accountRemoveActiveConfirm":
+    "現在使用中のアカウントを削除しますか？ログアウト状態になり、他のアカウントへ自動切替はされません。",
+  "settings.accountRemoveActiveReleaseHint":
+    "現在のアカウントを削除する前に現在のインスタンスを解放してください",
+  "settings.accountsComplianceNotice":
+    "ご自身の用途別 Google アカウントを切り替えるための機能です。同時に有効にできるアカウントは 1 件のみで、Colab のリソース制限を回避する目的での頻繁な切替はお控えください。",
+  "settings.accountSwitchedToast": "Google アカウントを切り替えました",
+  "settings.accountLoggedOutToast": "Google アカウントからログアウトしました",
+  "settings.accountRemovedToast": "保存済みの Google アカウントを削除しました",
+  "settings.accountNoteSavedToast": "アカウントメモを保存しました",
   "settings.reopenLoginPage": "ログイン画面を再度開く",
   "settings.loginSavedAutoRenew":
     "ログイン情報は本機に安全に保管され、再起動時に自動復元・期限時に自動更新されます。",

@@ -1049,9 +1049,11 @@ func (p *ColabOneProvider) Account(ctx context.Context) (map[string]any, error) 
 	}
 
 	email := ""
+	name := ""
 	if p.auth != nil {
 		if profile, err := p.auth.Profile(ctx); err == nil && profile != nil {
 			email = profile["email"]
+			name = strings.TrimSpace(profile["name"])
 		}
 	}
 
@@ -1061,7 +1063,7 @@ func (p *ColabOneProvider) Account(ctx context.Context) (map[string]any, error) 
 		rate = sanitizeFloat(info.ConsumptionRateHourly)
 	}
 
-	return map[string]any{
+	out := map[string]any{
 		"logged_in":   true,
 		"email":       email,
 		"balance":     balance,
@@ -1069,7 +1071,11 @@ func (p *ColabOneProvider) Account(ctx context.Context) (map[string]any, error) 
 		"assignments": len(instances),
 		"instances":   instances,
 		"checked_at":  unixFloat(p.now()),
-	}, nil
+	}
+	if name != "" {
+		out["name"] = name
+	}
+	return out, nil
 }
 
 // ---------------------------------------------------------------------------

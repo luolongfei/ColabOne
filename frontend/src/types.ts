@@ -1255,6 +1255,23 @@ export interface ColabOneOneShotWorkflowState {
   started_new_gpu?: boolean;
 }
 
+export const COLABONE_MAX_SAVED_GOOGLE_ACCOUNTS = 5 as const;
+export const COLABONE_ACCOUNT_NOTE_MAX_LENGTH = 32 as const;
+
+export interface ColabOneSavedAccount {
+  id: string;
+  email: string;
+  name?: string;
+  note?: string;
+  active: boolean;
+  account_type?: "free" | "pro" | "ultra" | "";
+  persistent_login: boolean;
+  drive_authorized: boolean;
+  drive_headless: boolean;
+  added_at?: number;
+  last_used_at?: number;
+}
+
 export interface ColabOneSnapshot {
   active_endpoint?: string;
   share?: ColabOneWorkflowShareSnapshotMeta;
@@ -1293,6 +1310,9 @@ export interface ColabOneSnapshot {
   ai_providers?: ColabOneAIProvidersState;
   account: {
     logged_in: boolean;
+    account_id?: string;
+    name?: string;
+    note?: string;
     /** User-selected label, not verified Google subscription or execution rights. */
     account_type?: "free" | "pro" | "ultra" | "";
     balance?: number;
@@ -1304,6 +1324,8 @@ export interface ColabOneSnapshot {
     current_run?: ColabOneCuRunSummary | null;
     cu_expiry?: ColabOneCuExpirySummary | null;
   };
+  saved_accounts?: ColabOneSavedAccount[];
+  saved_accounts_max?: number;
   operation: null | ColabOneOperation;
   one_shot_workflow?: null | ColabOneOneShotWorkflowState;
   error: string;
@@ -1443,6 +1465,8 @@ export const createColabOneSnapshot = (): ColabOneSnapshot => ({
   tts_engines: [],
   comfy_outputs: [],
   account: { logged_in: false },
+  saved_accounts: [],
+  saved_accounts_max: COLABONE_MAX_SAVED_GOOGLE_ACCOUNTS,
   operation: null,
   one_shot_workflow: null,
   error: "",

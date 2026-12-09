@@ -27,6 +27,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/luolongfei/ColabOne/console/internal/activity"
+	"github.com/luolongfei/ColabOne/console/internal/auth"
 	"github.com/luolongfei/ColabOne/console/internal/notifier"
 	"github.com/luolongfei/ColabOne/console/internal/outboundlog"
 )
@@ -680,6 +681,17 @@ type AuthStateResetter interface {
 	ResetAccountState()
 }
 
+// ColabOneAccountManager is an optional interface implemented by AuthClient
+// adapters that support managing multiple locally saved Google accounts.
+type ColabOneAccountManager interface {
+	SavedAccounts() ([]auth.ColabOneSavedAccount, string)
+	SwitchAccount(accountID string) (*auth.ColabOneSavedAccount, error)
+	Logout() (string, error)
+	RemoveAccount(accountID string) (email string, wasActive bool, err error)
+	SaveAccountNote(accountID, note string) (*auth.ColabOneSavedAccount, error)
+	PlanAccountImportMerge(profile map[string]string, cloudProject string) (*auth.ColabOneAccountImportPlan, error)
+}
+
 // ProviderClient manages Colab runtime allocation, kernel RPCs, heartbeats, Drive, and telemetry observation.
 type ProviderClient interface {
 	Account(ctx context.Context) (map[string]any, error)
@@ -1177,10 +1189,18 @@ func asMap(v any) map[string]any {
 	if v == nil {
 		return nil
 	}
-	if m, ok := v.(map[string]any); ok {
+	switch m := v.(type) {
+	case map[string]any:
 		return m
+	case map[string]string:
+		out := make(map[string]any, len(m))
+		for k, val := range m {
+			out[k] = val
+		}
+		return out
+	default:
+		return nil
 	}
-	return nil
 }
 
 func asMapSlice(v any) []map[string]any {

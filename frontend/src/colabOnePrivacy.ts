@@ -539,6 +539,10 @@ export function buildColabOnePrivacyContext(
 
   const email = String(snapshot?.account?.email ?? "").trim();
   if (email) emails.add(email);
+  for (const saved of snapshot?.saved_accounts || []) {
+    const savedEmail = String(saved?.email ?? "").trim();
+    if (savedEmail) emails.add(savedEmail);
+  }
 
   const candidates = [
     snapshot?.api_settings?.domain,

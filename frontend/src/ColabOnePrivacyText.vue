@@ -13,6 +13,7 @@ import {
   type ColabOnePrivacyContext,
   type ColabOnePrivacySegment,
 } from "./colabOnePrivacy";
+import { colabOneMaskAccountDisplayName } from "./colabOneGoogleAccounts";
 import { t } from "./i18n";
 
 defineOptions({
@@ -22,7 +23,7 @@ defineOptions({
 const props = withDefaults(
   defineProps<{
     text: string;
-    kind?: "auto" | "email" | "host" | "url" | "secret";
+    kind?: "auto" | "email" | "host" | "url" | "secret" | "name";
     context?: ColabOnePrivacyContext;
     active?: boolean;
     allowPeek?: boolean;
@@ -90,6 +91,15 @@ const segments = computed<ColabOnePrivacySegment[]>(() => {
     return [
       {
         text: colabOneSynthesizeEmail(raw),
+        masked: true,
+        original: raw,
+      },
+    ];
+  }
+  if (props.kind === "name") {
+    return [
+      {
+        text: colabOneMaskAccountDisplayName(raw),
         masked: true,
         original: raw,
       },

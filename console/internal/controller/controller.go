@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/luolongfei/ColabOne/console/internal/auth"
 	"github.com/luolongfei/ColabOne/console/internal/comfyui"
 	"github.com/luolongfei/ColabOne/console/internal/notifier"
 	"github.com/luolongfei/ColabOne/console/internal/outboundlog"
@@ -1281,12 +1282,34 @@ func (c *ColabOneController) Snapshot() map[string]any {
 	}
 	value["common_repos"] = commonRepos
 
+	c.vaultConfigMu.Lock()
+	savedAccounts, activeSaved := c.savedAccountsSnapshot()
+	c.vaultConfigMu.Unlock()
+
 	account := asMap(value["account"])
 	if account == nil {
 		account = map[string]any{"logged_in": false}
 		value["account"] = account
 	}
 	acctCopy := deepCopyMap(account)
+	var colabCreds any
+	if c.vault != nil {
+		colabCreds, _ = c.vault.Get("colab")
+	}
+	if activeSaved != nil && (asBool(acctCopy["logged_in"]) || asBool(colabCreds)) {
+		acctCopy["account_id"] = activeSaved.ID
+		if asTrimmedString(acctCopy["email"]) == "" && activeSaved.Email != "" {
+			acctCopy["email"] = activeSaved.Email
+		}
+		if asTrimmedString(acctCopy["name"]) == "" && activeSaved.Name != "" {
+			acctCopy["name"] = activeSaved.Name
+		}
+		if activeSaved.Note != "" {
+			acctCopy["note"] = activeSaved.Note
+		} else {
+			delete(acctCopy, "note")
+		}
+	}
 	acctCopy["account_type"] = c.declaredAccountType(acctCopy)
 	enriched := make([]map[string]any, 0)
 	if instVal, exists := account["instances"]; (exists && instVal != nil) || len(sessions) > 0 {
@@ -1296,7 +1319,6 @@ func (c *ColabOneController) Snapshot() map[string]any {
 			acctCopy["assignments"] = len(enriched)
 		}
 	}
-	colabCreds, _ := c.vault.Get("colab")
 	if c.cuUsage != nil && (asBool(acctCopy["logged_in"]) || asBool(colabCreds)) {
 		email := asTrimmedString(acctCopy["email"])
 		if email == "" && c.vault != nil {
@@ -1314,6 +1336,8 @@ func (c *ColabOneController) Snapshot() map[string]any {
 		acctCopy["cu_expiry"] = c.cuUsage.ExpirySummary(email, balPtr, "", nil).ToMap()
 	}
 	value["account"] = acctCopy
+	value["saved_accounts"] = savedAccounts
+	value["saved_accounts_max"] = auth.COLABONE_MAX_SAVED_GOOGLE_ACCOUNTS
 
 	value["active_endpoint"] = activeEP
 	value["monitor"] = c.buildMonitorSnapshot(enriched, rt, decoratedModels, activeEP)
@@ -1609,17 +1633,23 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 	if accountPatch == nil {
 		hasLogin := false
 		email := ""
+		name := ""
 		if c.vault != nil {
 			if v, ok := c.vault.Get("colab"); ok && asBool(v) {
 				hasLogin = true
 			}
 			if profVal, ok := c.vault.Get("google_profile"); ok {
-				email = asTrimmedString(asMap(profVal)["email"])
+				profMap := asMap(profVal)
+				email = asTrimmedString(profMap["email"])
+				name = normalizeProfileNameFromVault(profMap)
 			}
 		}
 		accountPatch = map[string]any{
 			"logged_in": hasLogin,
 			"email":     email,
+		}
+		if name != "" {
+			accountPatch["name"] = name
 		}
 	}
 
