@@ -111,6 +111,9 @@ describe("colabOneGoogleAccounts helpers", () => {
       "已移除本地保存的 Google 账号",
       "迁移文件中的 Google 账号名称包含非法控制字符",
       "迁移文件中的 Google 账号名称超出长度限制",
+      "正在取消 Google 登录",
+      "已请求取消 Google 登录",
+      "已取消 Google 登录",
     ];
     const locales: ColabOneLocale[] = ["zh-CN", "en-US", "zh-TW", "zh-HK", "ja-JP", "ko-KR"];
     try {

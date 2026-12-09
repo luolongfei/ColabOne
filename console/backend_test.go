@@ -211,6 +211,7 @@ func TestMethodTimeoutsAllowLongGPUAllocation(t *testing.T) {
 		t.Fatalf("snapshot timeout = %v, want 30s", got)
 	}
 	for _, fastMethod := range []string{
+		"auth.colab.cancel",
 		"runtime.start.cancel",
 		"runtime.release.dismiss_force_prompt",
 		"settings.assign_proxy",

@@ -2468,6 +2468,9 @@ export const enUSMessages: ColabOneMessages = {
   "settings.accountLoggedOutToast": "Signed out of Google account",
   "settings.accountRemovedToast": "Removed saved Google account",
   "settings.accountNoteSavedToast": "Account note saved",
+  "settings.cancellingGoogleLogin": "Cancelling…",
+  "settings.cancelGoogleLoginTooltip": "Cancel waiting for Google sign-in; you can sign in again anytime",
+  "settings.toastGoogleLoginCancelled": "Google sign-in cancelled",
   "settings.reopenLoginPage": "Reopen Sign-in Page",
   "settings.loginSavedAutoRenew":
     "Credentials saved securely on this device; restored on launch and renewed automatically.",

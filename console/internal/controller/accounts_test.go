@@ -408,3 +408,101 @@ func TestColabOneControllerAccountHardening(t *testing.T) {
 		t.Fatalf("expected profile name length error, got %v", err)
 	}
 }
+
+func TestColabOneControllerCancelGoogleLogin(t *testing.T) {
+	h := newTestHarness(t, false)
+	ctx := context.Background()
+
+	// Seed an existing active account so we can also confirm cancelling an
+	// "add another account" login never disturbs the signed-in account.
+	seedSavedGoogleAccountInVault(t, h.vault, "sub-alice", "alice@example.com", "Alice Chen", "tok-alice", "colabone-drive-alice01")
+	h.ctrl.resetAccountStateForSwitch(nil, false)
+
+	// 1. Cancelling while idle is an idempotent no-op.
+	idleRes, err := h.ctrl.Command(ctx, "auth.colab.cancel", nil)
+	if err != nil || asBool(asMap(idleRes)["cancelled"]) {
+		t.Fatalf("idle auth.colab.cancel = (%+v, %v), want cancelled=false", idleRes, err)
+	}
+
+	// 2. Start a blocking Google login and verify the operation banner exposes
+	// kind=google_login + cancellable=true, then cancel cleanly via auth.colab.cancel.
+	entered := make(chan struct{})
+	h.auth.mu.Lock()
+	h.auth.loginFn = func(loginCtx context.Context, onAuthURL func(string)) error {
+		if onAuthURL != nil {
+			onAuthURL("https://accounts.google.com/o/oauth2/auth?state=cancel-test")
+		}
+		close(entered)
+		<-loginCtx.Done()
+		return loginCtx.Err()
+	}
+	h.auth.mu.Unlock()
+
+	if _, err := h.ctrl.Command(ctx, "auth.colab.auto", map[string]any{"mode": "add"}); err != nil {
+		t.Fatalf("auth.colab.auto(mode=add) failed: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ColabLogin to start")
+	}
+
+	snap := h.ctrl.Snapshot()
+	op := asMap(snap["operation"])
+	if asString(op["kind"]) != "google_login" || !asBool(op["cancellable"]) || asBool(op["cancelling"]) {
+		t.Fatalf("expected cancellable google_login operation, got %+v", op)
+	}
+
+	cancelRes, err := h.ctrl.Command(ctx, "auth.colab.cancel", nil)
+	if err != nil || !asBool(asMap(cancelRes)["cancelled"]) {
+		t.Fatalf("auth.colab.cancel = (%+v, %v), want cancelled=true", cancelRes, err)
+	}
+
+	// Wait for the background operation goroutine to clear operation + opBusy.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur := h.ctrl.Snapshot()
+		if cur["operation"] == nil && !h.ctrl.opBusy.Load() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	after := h.ctrl.Snapshot()
+	if after["operation"] != nil {
+		t.Fatalf("expected operation cleared after cancel, got %+v", after["operation"])
+	}
+	if gotErr := asString(after["error"]); gotErr != "" {
+		t.Fatalf("expected zero error banner after voluntary login cancel, got %q", gotErr)
+	}
+	if gotURL := asString(after["auth_url"]); gotURL != "" {
+		t.Fatalf("expected auth_url cleared after cancel, got %q", gotURL)
+	}
+	if email := asString(asMap(after["account"])["email"]); email != "alice@example.com" {
+		t.Fatalf("expected existing signed-in account preserved after cancel, got %+v", after["account"])
+	}
+
+	// 3. Re-invoking auth.colab.cancel after cancellation is a clean no-op, and
+	// starting a fresh login immediately afterwards succeeds without getting stuck.
+	againRes, err := h.ctrl.Command(ctx, "auth.colab.cancel", nil)
+	if err != nil || asBool(asMap(againRes)["cancelled"]) {
+		t.Fatalf("second auth.colab.cancel = (%+v, %v), want cancelled=false", againRes, err)
+	}
+
+	doneSecond := make(chan struct{})
+	h.auth.mu.Lock()
+	h.auth.loginFn = func(loginCtx context.Context, onAuthURL func(string)) error {
+		close(doneSecond)
+		return nil
+	}
+	h.auth.mu.Unlock()
+
+	if _, err := h.ctrl.Command(ctx, "auth.colab.auto", map[string]any{"mode": "add"}); err != nil {
+		t.Fatalf("subsequent auth.colab.auto after cancel failed: %v", err)
+	}
+	select {
+	case <-doneSecond:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for subsequent auth.colab.auto")
+	}
+}

@@ -847,6 +847,14 @@ async function mock(page: any, ready = false, path = "/") {
                 }
               }
             }
+            if (action === "auth.colab.cancel") {
+              if (state.operation?.kind === "google_login" && state.operation?.cancellable) {
+                state.operation = null;
+                state.auth_url = "";
+                return JSON.stringify({ ok: true, cancelled: true });
+              }
+              return JSON.stringify({ ok: true, cancelled: false });
+            }
             if (action === "settings.save") {
               for (const k of [
                 "gpu",
@@ -2720,6 +2728,32 @@ test("topbar Google-style account switcher dropdown switches accounts, guards ac
   // Manage accounts button jumps straight to Settings page.
   await menu.getByTestId("topbar-account-manage-btn").click();
   await expect(page.getByTestId("saved-accounts-panel")).toBeVisible();
+
+  // Waiting for Google login banner renders a right-side Cancel button that exits cleanly.
+  await page.evaluate(() => {
+    const state = (window as any).__state;
+    state.auth_url = "https://accounts.google.com/o/oauth2/auth?state=e2e-cancel";
+    state.operation = {
+      title: "等待 Google 登录",
+      running: true,
+      kind: "google_login",
+      cancellable: true,
+      cancelling: false,
+    };
+  });
+  const cancelLoginBtn = page.getByTestId("op-cancel-google-login-btn");
+  await expect(cancelLoginBtn).toBeVisible();
+  await expect(cancelLoginBtn).toHaveText("取消");
+  await cancelLoginBtn.click();
+  await expect(cancelLoginBtn).toHaveCount(0);
+  await expect(page.locator(".co-op-banner")).toHaveCount(0);
+  await expect
+    .poll(async () =>
+      (await page.evaluate(() => (window as any).__calls)).some(
+        (c: any) => c.action === "auth.colab.cancel",
+      ),
+    )
+    .toBe(true);
 });
 
 test("community search selects all shards and submits remote install with fixed revision", async ({

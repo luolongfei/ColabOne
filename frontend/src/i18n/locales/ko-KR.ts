@@ -2452,6 +2452,9 @@ export const koKRMessages: ColabOneMessages = {
   "settings.accountLoggedOutToast": "Google 계정에서 로그아웃했습니다",
   "settings.accountRemovedToast": "저장된 Google 계정을 삭제했습니다",
   "settings.accountNoteSavedToast": "계정 메모를 저장했습니다",
+  "settings.cancellingGoogleLogin": "취소 중…",
+  "settings.cancelGoogleLoginTooltip": "Google 로그인 대기를 취소합니다. 나중에 언제든 다시 로그인할 수 있습니다",
+  "settings.toastGoogleLoginCancelled": "Google 로그인을 취소했습니다",
   "settings.reopenLoginPage": "로그인 페이지 다시 열기",
   "settings.loginSavedAutoRenew":
     "로그인 정보가 이 기기에 안전하게 저장되었으며 재시작 시 자동 복원·만료 시 자동 갱신됩니다.",

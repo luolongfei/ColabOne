@@ -2613,20 +2613,88 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 				return nil, err
 			}
 		}
-		return c.asyncOperation("等待 Google 登录", func() error {
-			c.log("已启动本地回调服务，等待浏览器完成 Google 授权", "登录", "info")
-			err := c.auth.ColabLogin(c.rootCtx, func(u string) {
-				c.Update(map[string]any{"auth_url": u})
-			})
-			c.Update(map[string]any{"auth_url": ""})
-			if err != nil {
-				return err
-			}
-			c.resetAccountStateForSwitch(nil, false)
-			c.log("Google 登录已保存到本机，后续自动续期", "登录", "info")
-			c.triggerBackgroundDriveOutputsSync()
-			return nil
-		}, nil, nil)
+		var (
+			loginCtx    context.Context
+			cancelLogin context.CancelFunc
+			loginSeq    uint64
+		)
+		return c.asyncOperationWithDone(
+			"等待 Google 登录",
+			func() error {
+				c.log("已启动本地回调服务，等待浏览器完成 Google 授权", "登录", "info")
+				err := c.auth.ColabLogin(loginCtx, func(u string) {
+					c.mu.Lock()
+					if loginCtx.Err() != nil {
+						c.mu.Unlock()
+						return
+					}
+					pendingLogs := c.updateLocked(map[string]any{"auth_url": u})
+					c.mu.Unlock()
+					c.flushActivityLogs(pendingLogs)
+				})
+				c.Update(map[string]any{"auth_url": ""})
+				if err != nil {
+					if errors.Is(err, context.Canceled) && c.rootCtx.Err() == nil {
+						return &ColabOneOperationCancelled{
+							Message: "已取消 Google 登录",
+							Source:  "登录",
+						}
+					}
+					return err
+				}
+				c.resetAccountStateForSwitch(nil, false)
+				c.log("Google 登录已保存到本机，后续自动续期", "登录", "info")
+				c.triggerBackgroundDriveOutputsSync()
+				return nil
+			},
+			map[string]any{
+				"kind":        "google_login",
+				"cancellable": true,
+				"cancelling":  false,
+			},
+			func() error {
+				loginCtx, cancelLogin = context.WithCancel(c.rootCtx)
+				c.mu.Lock()
+				c.authLoginSeq++
+				loginSeq = c.authLoginSeq
+				c.authLoginCancel = cancelLogin
+				c.mu.Unlock()
+				return nil
+			},
+			func(error) {
+				if cancelLogin != nil {
+					cancelLogin()
+				}
+				c.mu.Lock()
+				if c.authLoginSeq == loginSeq {
+					c.authLoginCancel = nil
+				}
+				c.mu.Unlock()
+			},
+		)
+
+	case "auth.colab.cancel":
+		c.mu.Lock()
+		op := asMap(c.data["operation"])
+		if op == nil || asString(op["kind"]) != "google_login" || !asBool(op["cancellable"]) {
+			c.mu.Unlock()
+			return map[string]any{"ok": true, "cancelled": false}, nil
+		}
+		nextOp := deepCopyMap(op)
+		nextOp["title"] = "正在取消 Google 登录"
+		nextOp["cancellable"] = false
+		nextOp["cancelling"] = true
+		if c.authLoginCancel != nil {
+			c.authLoginCancel()
+		}
+		pendingLogs := c.updateLocked(map[string]any{
+			"operation": nextOp,
+			"auth_url":  "",
+		})
+		c.mu.Unlock()
+		c.flushActivityLogs(pendingLogs)
+		c.log("已请求取消 Google 登录", "登录", "info")
+		return map[string]any{"ok": true, "cancelled": true}, nil
 
 	case "auth.colab.finish":
 		if c.auth == nil {

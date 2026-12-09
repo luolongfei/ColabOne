@@ -113,6 +113,7 @@ import {
   PhTerminalWindow,
   PhTray,
   PhUploadSimple,
+  PhX,
 } from "@phosphor-icons/vue";
 import rawAppIcon from "../../console/resources/icon.svg?raw";
 import {
@@ -3123,6 +3124,8 @@ let lastDriveProbeAt = 0;
 
 const cancellingStart = ref(false);
 const startCancelPendingToast = ref(false);
+const cancellingGoogleLogin = ref(false);
+const googleLoginCancelPendingToast = ref(false);
 
 const isStartOperationActive = computed(
   () => state.value.operation?.kind === "runtime_start",
@@ -3144,6 +3147,30 @@ const showStartCancelButton = computed(
     (Boolean(state.value.operation?.cancellable) ||
       Boolean(state.value.operation?.cancelling) ||
       cancellingStart.value),
+);
+
+const isGoogleLoginOperationActive = computed(
+  () => state.value.operation?.kind === "google_login",
+);
+const isGoogleLoginCancelling = computed(
+  () =>
+    cancellingGoogleLogin.value ||
+    Boolean(
+      isGoogleLoginOperationActive.value && state.value.operation?.cancelling,
+    ),
+);
+const canCancelGoogleLogin = computed(
+  () =>
+    isGoogleLoginOperationActive.value &&
+    Boolean(state.value.operation?.cancellable) &&
+    !isGoogleLoginCancelling.value,
+);
+const showGoogleLoginCancelButton = computed(
+  () =>
+    isGoogleLoginOperationActive.value &&
+    (Boolean(state.value.operation?.cancellable) ||
+      Boolean(state.value.operation?.cancelling) ||
+      cancellingGoogleLogin.value),
 );
 
 const startRetryRemainingSeconds = computed<number | null>(() => {
@@ -3302,6 +3329,41 @@ async function cancelStart() {
   }
 }
 
+async function cancelGoogleLogin() {
+  if (!canCancelGoogleLogin.value) return;
+  cancellingGoogleLogin.value = true;
+  googleLoginCancelPendingToast.value = true;
+  try {
+    const res = await colabOneCommand("auth.colab.cancel", {});
+    if (!res?.cancelled) {
+      googleLoginCancelPendingToast.value = false;
+    } else {
+      showAuthPaste.value = false;
+      code.value = "";
+    }
+    await syncSnapshot().catch(() => {});
+    if (!state.value.operation) {
+      cancellingGoogleLogin.value = false;
+      if (googleLoginCancelPendingToast.value && !state.value.error) {
+        googleLoginCancelPendingToast.value = false;
+        notify(
+          t("settings.toastGoogleLoginCancelled"),
+          "info",
+          "google-login-cancelled",
+        );
+      }
+    }
+  } catch (e) {
+    googleLoginCancelPendingToast.value = false;
+    cancellingGoogleLogin.value = false;
+    showError(e);
+  } finally {
+    if (!state.value.operation || !state.value.operation.cancelling) {
+      cancellingGoogleLogin.value = false;
+    }
+  }
+}
+
 function clearConfirmDriveTimer() {
   confirmingDriveAuth.value = false;
 }
@@ -3346,6 +3408,7 @@ watch(
     if (!op) {
       clearConfirmDriveTimer();
       cancellingStart.value = false;
+      cancellingGoogleLogin.value = false;
       if (startCancelPendingToast.value) {
         startCancelPendingToast.value = false;
         if (!state.value.error) {
@@ -3353,6 +3416,16 @@ watch(
             t("device.toastAllocationCancelled"),
             "info",
             "runtime-start-cancelled",
+          );
+        }
+      }
+      if (googleLoginCancelPendingToast.value) {
+        googleLoginCancelPendingToast.value = false;
+        if (!state.value.error) {
+          notify(
+            t("settings.toastGoogleLoginCancelled"),
+            "info",
+            "google-login-cancelled",
           );
         }
       }
@@ -7190,9 +7263,13 @@ onUnmounted(() => {
                   }}</span>
                 </span>
               </template>
-              <template v-if="showStartCancelButton" #action>
+              <template
+                v-if="showStartCancelButton || showGoogleLoginCancelButton"
+                #action
+              >
                 <ASpace :size="8" class="co-op-actions">
                   <ColabOneTooltip
+                    v-if="showStartCancelButton"
                     :title="t('device.cancelAllocationTooltip')"
                     placement="bottomRight"
                   >
@@ -7211,6 +7288,29 @@ onUnmounted(() => {
                         isStartCancelling
                           ? t("device.cancellingAllocation")
                           : t("device.cancelAllocation")
+                      }}
+                    </AButton>
+                  </ColabOneTooltip>
+                  <ColabOneTooltip
+                    v-else-if="showGoogleLoginCancelButton"
+                    :title="t('settings.cancelGoogleLoginTooltip')"
+                    placement="bottomRight"
+                  >
+                    <AButton
+                      size="small"
+                      class="co-op-cancel-btn"
+                      :loading="isGoogleLoginCancelling"
+                      :disabled="!canCancelGoogleLogin"
+                      data-testid="op-cancel-google-login-btn"
+                      @click="cancelGoogleLogin"
+                    >
+                      <template v-if="!isGoogleLoginCancelling" #icon>
+                        <PhX :size="13" />
+                      </template>
+                      {{
+                        isGoogleLoginCancelling
+                          ? t("settings.cancellingGoogleLogin")
+                          : t("common.cancel")
                       }}
                     </AButton>
                   </ColabOneTooltip>

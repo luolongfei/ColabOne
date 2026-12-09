@@ -140,6 +140,8 @@ type ColabOneController struct {
 	oneShotForceDrive        bool
 	oneShotMediaStages       map[string]*colabOneOneShotAudioStage
 	hostStartTracker         *colabOneHostStartTracker
+	authLoginSeq             uint64
+	authLoginCancel          context.CancelFunc
 
 	opBusy           atomic.Bool
 	opGen            atomic.Uint64

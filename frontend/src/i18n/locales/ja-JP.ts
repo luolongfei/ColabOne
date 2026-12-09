@@ -2455,6 +2455,9 @@ export const jaJPMessages: ColabOneMessages = {
   "settings.accountLoggedOutToast": "Google アカウントからログアウトしました",
   "settings.accountRemovedToast": "保存済みの Google アカウントを削除しました",
   "settings.accountNoteSavedToast": "アカウントメモを保存しました",
+  "settings.cancellingGoogleLogin": "キャンセル中…",
+  "settings.cancelGoogleLoginTooltip": "Google ログインの待機をキャンセルします（いつでも再度ログインできます）",
+  "settings.toastGoogleLoginCancelled": "Google ログインをキャンセルしました",
   "settings.reopenLoginPage": "ログイン画面を再度開く",
   "settings.loginSavedAutoRenew":
     "ログイン情報は本機に安全に保管され、再起動時に自動復元・期限時に自動更新されます。",
