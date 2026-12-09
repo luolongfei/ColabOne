@@ -279,10 +279,12 @@ const canSave = computed(
     !selectedOption.value.disabled,
 );
 
-const canUseLoaded = computed(() => props.showUseLoaded &&
-  props.selectedFilename === props.loadedFilename &&
-  props.contextLength === (props.runtime?.active_options?.context_length || 8192) &&
-  props.temperature === (props.runtime?.active_options?.temperature ?? 0.7),
+const canUseLoaded = computed(
+  () =>
+    props.showUseLoaded &&
+    (!props.loadedFilename || props.selectedFilename === props.loadedFilename) &&
+    props.contextLength === (props.runtime?.active_options?.context_length || 8192) &&
+    props.temperature === (props.runtime?.active_options?.temperature ?? 0.7),
 );
 
 function selectOption(opt: ColabOneVersionOption) {

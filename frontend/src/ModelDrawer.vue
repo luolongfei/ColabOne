@@ -255,6 +255,7 @@ watch(
         configModelId.value = active.id;
       }
     } else {
+      configModelId.value = "";
       hubTargetQuery.value = "";
       deleteTarget.value = null;
       manualGpuTarget.value = null;
@@ -670,7 +671,12 @@ function onDrawerOpenChange(next: boolean) {
 
 function onModelTabChange(raw: unknown) {
   hubTargetQuery.value = "";
-  modelTab.value = raw === "hub" ? "hub" : "common";
+  const nextTab: ModelLibraryTab = raw === "hub" ? "hub" : "common";
+  modelTab.value = nextTab;
+  if (nextTab !== "common") {
+    configModelId.value = "";
+    resetRepoPicker();
+  }
 }
 
 function searchInCommunity(keyword: string) {
@@ -963,9 +969,9 @@ function handleDrawerKeydown(e: KeyboardEvent) {
     e.stopImmediatePropagation();
     if (deleteTarget.value) {
       deleteTarget.value = null;
-    } else if (configModelId.value) {
+    } else if (modelTab.value === "common" && configModelId.value) {
       configModelId.value = "";
-    } else if (expandedRepo.value) {
+    } else if (modelTab.value === "common" && expandedRepo.value) {
       resetRepoPicker();
     } else {
       closeDrawer();

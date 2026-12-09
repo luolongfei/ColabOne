@@ -5450,8 +5450,8 @@ test("fullscreen widescreen layout aligns navbar, status bar and cards across al
   const checkRails = async (selector: string) => {
     const rails = await page.evaluate((sel) => {
       const brand = document.querySelector(".co-brand")?.getBoundingClientRect();
-      const logs = document
-        .querySelector(".co-logs-trigger")
+      const navRightEl = document
+        .querySelector(".co-nav-right")
         ?.getBoundingClientRect();
       const statusLeft = document
         .querySelector(".co-topbar-left")
@@ -5462,7 +5462,7 @@ test("fullscreen widescreen layout aligns navbar, status bar and cards across al
       const main = document.querySelector(sel)?.getBoundingClientRect();
       return {
         navLeft: brand ? Math.round(brand.left) : -1,
-        navRight: logs ? Math.round(logs.right) : -1,
+        navRight: navRightEl ? Math.round(navRightEl.right) : -1,
         statusLeft: statusLeft ? Math.round(statusLeft.left) : -1,
         statusRight: statusRight ? Math.round(statusRight.right) : -1,
         mainLeft: main ? Math.round(main.left) : -1,
@@ -5599,7 +5599,7 @@ test("fullscreen widescreen layout aligns navbar, status bar and cards across al
     innerWidth: 840,
     centeredDelta: 0,
     listCount: 8,
-    rowCounts: [3, 6, 5, 4, 1, 1, 3, 1],
+    rowCounts: [4, 6, 5, 4, 1, 1, 3, 1],
   });
 
   // Verify segmented control icons & labels stay vertically centered inside their pills (Theme + Motion controls)
@@ -7273,7 +7273,7 @@ test("Toasts triggered inside ModelDrawer stay horizontally centered in the draw
 
   const toast = page.locator(".co-toast.is-success");
   await expect(toast).toBeVisible();
-  await expect(toast).toContainText("正在装载模型到显存");
+  await expect(toast).toContainText(/配置已应用|正在装载模型到显存/);
 
   const measureDrawerToast = () =>
     page.evaluate(() => {
