@@ -441,6 +441,26 @@ def test_live_video_encoder_no_resurrection_and_no_rtmp_respawn_loop(monkeypatch
     assert spawn_count == 0
 
     # When an active RTMP ffmpeg process dies, encode_frame fails cleanly and does NOT respawn on subsequent frames.
+    from types import SimpleNamespace
+    from server import live_audio_pipe
+
+    class _FakeAudioPipe:
+        def __init__(self, *, fps: int):
+            self.fps = fps
+            self.read_fd = 99
+            self.closed_flag = False
+
+        def parent_close_read(self):
+            pass
+
+        def submit(self, pcm: bytes):
+            pass
+
+        def close(self):
+            self.closed_flag = True
+
+    monkeypatch.setattr(live_server, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(live_audio_pipe, "ColabOneLiveAudioPipe", _FakeAudioPipe)
     monkeypatch.setattr(live_server.shutil, "which", lambda name: "/usr/bin/ffmpeg")
     enc2 = live_server.ColabOneLiveVideoEncoder(
         width=4,
