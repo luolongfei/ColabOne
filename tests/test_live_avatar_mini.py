@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from common.live_studio import ColabOneLiveSessionConfig, unpack_colabone_live_frame
-from server.avatar_mini_setup import colabone_encoder_index
+from server.avatar_mini_setup import COLABONE_DEFAULT_CUDA_ARCH_LIST, colabone_detect_cuda_arch_list, colabone_encoder_index
 from server.live_avatar_mini import ColabOneAvatarMiniBackend, colabone_avatar_prompt
 from server.live_server import create_colabone_live_app, constant_time_token_verifier
 from server.live_worker_visual import ColabOneAvatarMiniVisualEngine, ColabOneSyntheticVisualEngine
@@ -20,7 +20,8 @@ def test_avatar_config_preserves_default_and_rejects_incompatible_timeline():
                  avatar_mini_description="A presenter in a blue shirt against a grey wall.")
     assert ColabOneLiveSessionConfig(**valid).target_fps == 24
     for changes in ({"target_fps": 25}, {"resolution": "720x1280"},
-                    {"avatar_mini_description": " "}, {"personalive_enabled": True}):
+                    {"avatar_mini_description": " "}, {"avatar_mini_description": "hello\x00world"},
+                    {"personalive_enabled": True}):
         with pytest.raises(ValueError):
             ColabOneLiveSessionConfig(**(valid | changes))
 
@@ -138,3 +139,76 @@ def test_partial_tts_clauses_use_full_fixed_windows_without_av_drift():
     assert all(len(pcm) == 24000 for _, pcm in audio)
     assert audio[1][0] - audio[0][0] == 500
     assert video[0] == audio[0][0] and video[12] == audio[1][0]
+
+
+def test_detect_cuda_arch_list_uses_detected_capability_or_fallback(monkeypatch, tmp_path):
+    seen_envs = []
+    def _fake_smi(cmd, **kwargs):
+        seen_envs.append((cmd[0], kwargs.get("env")))
+        if cmd[0] == "nvidia-smi":
+            return "12.0\n8.0\n12.0\n"
+        raise AssertionError("should not invoke python when nvidia-smi succeeds")
+    monkeypatch.setattr("server.avatar_mini_setup.subprocess.check_output", _fake_smi)
+    assert colabone_detect_cuda_arch_list(tmp_path / "python", env={"PYTHONPATH": "/bad", "PATH": "/usr/bin"}) == "8.0;12.0"
+    assert "PYTHONPATH" not in (seen_envs[0][1] or {})
+
+    def _fallback_torch(cmd, **kwargs):
+        if cmd[0] == "nvidia-smi":
+            raise OSError("nvidia-smi unavailable")
+        assert "PYTHONPATH" not in (kwargs.get("env") or {})
+        return "9.0\n"
+    monkeypatch.setattr("server.avatar_mini_setup.subprocess.check_output", _fallback_torch)
+    assert colabone_detect_cuda_arch_list(tmp_path / "python", env={"PYTHONPATH": "/bad"}) == "9.0"
+
+    monkeypatch.setattr("server.avatar_mini_setup.subprocess.check_output", lambda *a, **k: "invalid\n")
+    assert colabone_detect_cuda_arch_list(tmp_path / "python") == COLABONE_DEFAULT_CUDA_ARCH_LIST
+    def _boom(*_a, **_k):
+        raise OSError("no gpu")
+    monkeypatch.setattr("server.avatar_mini_setup.subprocess.check_output", _boom)
+    assert colabone_detect_cuda_arch_list(tmp_path / "python") == COLABONE_DEFAULT_CUDA_ARCH_LIST
+
+
+def test_avatar_mini_backend_close_terminates_proc_even_if_ws_close_raises():
+    events = []
+    class _BrokenWS:
+        def close(self):
+            events.append("ws_close")
+            raise RuntimeError("socket dead")
+    class _FakeProc:
+        def poll(self): return None
+        def terminate(self): events.append("terminate")
+        def wait(self, timeout=None): events.append(("wait", timeout))
+    backend = ColabOneAvatarMiniBackend.__new__(ColabOneAvatarMiniBackend)
+    backend.ws = _BrokenWS()
+    backend.proc = _FakeProc()
+    backend.close()
+    assert events == ["ws_close", "terminate", ("wait", 5)]
+    assert backend.ws is None and backend.proc is None
+
+
+def test_avatar_mini_clears_failed_idle_future_and_validates_audio_length_first():
+    from concurrent.futures import Future, ThreadPoolExecutor
+    visual = ColabOneAvatarMiniVisualEngine(avatar_mini_description="presenter")
+    visual._loaded = True
+    visual._prefetch_pool = ThreadPoolExecutor(max_workers=1)
+    class _FakeWorker:
+        def render(self, pcm, _frames, *, epoch, count):
+            return [bytes(480 * 864 * 3)] * count
+        def close(self): pass
+    visual._model_worker = _FakeWorker()
+    try:
+        failed = Future()
+        failed.set_exception(RuntimeError("boom"))
+        visual._idle_future = failed
+        with pytest.raises(ValueError, match="0.5"):
+            visual.render_audio_window(b"short", epoch=1, state="SPEAKING")
+        # Invalid length must not disturb pending idle future.
+        assert visual._idle_future is failed
+        with pytest.raises(RuntimeError, match="boom"):
+            visual.render_audio_window(bytes(24000), epoch=1, state="SPEAKING")
+        # Failed future must be cleared so subsequent calls can recover.
+        assert visual._idle_future is None
+    finally:
+        visual.unload()
+    with pytest.raises(RuntimeError, match="已卸载"):
+        visual.render_audio_window(b"short", epoch=1, state="SPEAKING")

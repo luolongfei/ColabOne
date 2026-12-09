@@ -97,6 +97,6 @@ Non-Commercial Compliance Summary: Because the bundled digital-human, 2D anime d
 
 Avatar-Mini experimental integration:
 - This product is based on Vidu S3. The remote Avatar-Mini model weights are covered by the Vidu S3 Community Model License Agreement, dated December 6, 2026, including its territorial, revenue and use restrictions. See third_party/Vidu-S3/LICENSE and the upstream third-party notices. No model weights are distributed with ColabOne.
-- SGLang (https://github.com/sgl-project/sglang), Apache-2.0, integration pinned to 5a39075c97b65fb645a51940eac631ed64fe328c. ColabOne changes the realtime request ordering, refiner feedback and opt-in static caption caching in the remote checkout.
+- SGLang (https://github.com/sgl-project/sglang), Apache-2.0, remote checkout pinned to fork niehen6174/sglang commit 5a39075c97b65fb645a51940eac631ed64fe328c (merged upstream as fba287ba3613bb3d0d997b1c655bcaddd6f1e2d6). ColabOne changes the realtime request ordering, refiner feedback and opt-in static caption caching in the remote checkout.
 - SageAttention (https://github.com/thu-ml/SageAttention), Apache-2.0, experimental runtime pinned to eb615cf6cf4d221338033340ee2de1c37fbdba4a; built with C++20 for the pinned PyTorch version.
 - T5Gemma is governed by the Gemma Terms of Use and Prohibited Use Policy. The experimental downloader selects original encoder weight shards and writes an encoder-only index; tensor values are not modified.

@@ -344,6 +344,12 @@ const canStartLiveTunnel = computed(
 const visualEngine = ref<ColabOneLiveVisualEngine>("flashhead_lite");
 const avatarMiniResolution = ref("480x864");
 const avatarMiniDescription = ref("");
+const avatarMiniDescError = ref(false);
+watch(avatarMiniDescription, (val) => {
+  if (avatarMiniDescError.value && val.trim()) {
+    avatarMiniDescError.value = false;
+  }
+});
 const ttsEngine = ref<ColabOneLiveTtsEngine>("qwen3_tts");
 const personaliveEnabled = ref(false);
 const directorMode = ref<ColabOneLiveDirectorMode>("dialogue");
@@ -1065,7 +1071,12 @@ function hydrateControlsFromServer(raw: Record<string, unknown> | null | undefin
   ) {
     selectedAvatarId.value = raw.avatar_id;
   }
-  if (typeof raw.avatar_mini_description === "string") avatarMiniDescription.value = raw.avatar_mini_description;
+  if (
+    typeof raw.avatar_mini_description === "string" &&
+    (raw.visual_engine === "avatar_mini" || raw.avatar_mini_description.trim().length > 0)
+  ) {
+    avatarMiniDescription.value = raw.avatar_mini_description;
+  }
   if (raw.resolution === "480x864" || raw.resolution === "512x896") avatarMiniResolution.value = raw.resolution;
   if (typeof raw.resolution === "string") {
     const [wRaw, hRaw] = raw.resolution.split("x");
@@ -1839,6 +1850,12 @@ function teardownMediaSession(opts?: {
 
 async function startLiveStudio() {
   if (startingOrStopping.value) return;
+  if (visualEngine.value === "avatar_mini" && !avatarMiniDescription.value.trim()) {
+    avatarMiniDescError.value = true;
+    reportError(tb("请填写 Avatar-Mini 人像与场景描述"));
+    return;
+  }
+  avatarMiniDescError.value = false;
   // Unlock Web Audio synchronously within user click gesture before any await.
   void ensureAudioPlayer()
     .resume()
@@ -1865,8 +1882,10 @@ async function startLiveStudio() {
       mic_mode: micMode.value,
       resolution: visualEngine.value === "avatar_mini" ? avatarMiniResolution.value : liveResolutionForAspect(stageAspect.value),
       target_fps: visualEngine.value === "avatar_mini" ? 24 : 25,
-      avatar_mini_description: avatarMiniDescription.value,
     };
+    if (visualEngine.value === "avatar_mini") {
+      startPayload.avatar_mini_description = avatarMiniDescription.value;
+    }
     const validAvatar = remoteAvatars.value.find(
       (a) => a.id === selectedAvatarId.value,
     );
@@ -1963,6 +1982,8 @@ function onVisualEngineChange(val: unknown) {
   if (next === "avatar_mini") {
     personaliveEnabled.value = false;
     stageAspect.value = "9:16";
+  } else {
+    avatarMiniDescError.value = false;
   }
   if (sessionClient?.isConnected()) {
     if (!pendingEngineRollback) {
@@ -3293,14 +3314,14 @@ onUnmounted(() => {
             :disabled="isLivePreparing"
             @change="onVisualEngineChange"
           >
-            <ASelectOption value="avatar_mini" :disabled="liveRunning">
-              {{ t("live.engineAvatarMini") }}
-            </ASelectOption>
             <ASelectOption value="flashhead_lite" :disabled="liveRunning && visualEngine === 'avatar_mini'">
               {{ t("live.engineFlashHead") }}
             </ASelectOption>
             <ASelectOption value="musetalk_bank" :disabled="liveRunning && visualEngine === 'avatar_mini'">
               {{ t("live.engineMuseTalk") }}
+            </ASelectOption>
+            <ASelectOption value="avatar_mini" :disabled="liveRunning">
+              {{ t("live.engineAvatarMini") }}
             </ASelectOption>
           </ASelect>
         </div>
@@ -3344,19 +3365,65 @@ onUnmounted(() => {
           </label>
         </ColabOneTooltip>
       </div>
-    </div>
 
-    <AAlert v-if="visualEngine === 'avatar_mini'" type="warning" show-icon class="co-live-prereq-alert">
-      <template #message>{{ t("live.avatarMiniExperimental") }}</template>
-      <template #description>
-        <p>{{ t("live.avatarMiniHint") }}</p>
-        <ASelect v-model:value="avatarMiniResolution" :disabled="liveRunning || isLivePreparing" :aria-label="t('live.avatarMiniResolution')">
-          <ASelectOption value="480x864">480 × 864 · 24 FPS</ASelectOption>
-          <ASelectOption value="512x896">512 × 896 · 24 FPS</ASelectOption>
-        </ASelect>
-        <ATextarea v-model:value="avatarMiniDescription" :disabled="liveRunning || isLivePreparing" :maxlength="2000" :rows="3" :placeholder="t('live.avatarMiniDescription')" :aria-label="t('live.avatarMiniDescription')" />
-      </template>
-    </AAlert>
+      <div
+        v-if="visualEngine === 'avatar_mini'"
+        class="co-live-avatar-mini-panel"
+        data-testid="live-avatar-mini-panel"
+      >
+        <div class="co-live-avatar-mini-head">
+          <div class="co-live-avatar-mini-title-group">
+            <span class="co-live-avatar-mini-title">
+              <PhSparkle :size="14" aria-hidden="true" />
+              <span>{{ t("live.avatarMiniExperimental") }}</span>
+            </span>
+            <ATag color="warning" class="co-live-exp-chip">
+              {{ t("live.personaLiveExperimental") }}
+            </ATag>
+            <span class="co-live-avatar-mini-meta">{{ t("live.avatarMiniHint") }}</span>
+          </div>
+
+          <div class="co-live-engine-field co-live-avatar-mini-res-field">
+            <span class="co-live-field-label">{{ t("live.avatarMiniResolution") }}</span>
+            <ASelect
+              v-model:value="avatarMiniResolution"
+              size="small"
+              class="co-live-avatar-mini-res-select"
+              :dropdown-match-select-width="false"
+              :disabled="liveRunning || isLivePreparing"
+              :aria-label="t('live.avatarMiniResolution')"
+            >
+              <ASelectOption value="480x864">
+                {{ t("live.avatarMiniRes480") }}
+              </ASelectOption>
+              <ASelectOption value="512x896">
+                {{ t("live.avatarMiniRes512") }}
+              </ASelectOption>
+            </ASelect>
+          </div>
+        </div>
+
+        <div class="co-live-avatar-mini-desc">
+          <div class="co-live-avatar-mini-desc-head">
+            <span class="co-live-avatar-mini-desc-label">
+              <span>{{ t("live.avatarMiniDescLabel") }}</span>
+              <span class="co-live-avatar-mini-required">{{ t("live.avatarMiniRequired") }}</span>
+            </span>
+            <span class="co-live-avatar-mini-desc-tip">{{ t("live.avatarMiniDescTip") }}</span>
+          </div>
+          <ATextarea
+            v-model:value="avatarMiniDescription"
+            class="co-live-avatar-mini-textarea"
+            :status="avatarMiniDescError ? 'error' : undefined"
+            :disabled="liveRunning || isLivePreparing"
+            :maxlength="2000"
+            :auto-size="{ minRows: 2, maxRows: 4 }"
+            :placeholder="t('live.avatarMiniDescription')"
+            :aria-label="t('live.avatarMiniDescLabel')"
+          />
+        </div>
+      </div>
+    </div>
 
     <!-- Capability / Tunnel / Offline Inline Guidance -->
     <AAlert
@@ -4848,6 +4915,113 @@ onUnmounted(() => {
   font-size: 11px;
   min-height: 19px;
   padding: 0 7px;
+}
+
+.co-live-avatar-mini-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--co-border-secondary);
+}
+
+.co-live-avatar-mini-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.co-live-avatar-mini-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.co-live-avatar-mini-title-group .co-live-exp-chip {
+  margin-inline-end: 0;
+}
+
+.co-live-avatar-mini-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--co-text);
+  white-space: nowrap;
+}
+
+.co-live-avatar-mini-meta {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--co-secondary-text);
+}
+
+.co-live-avatar-mini-res-select {
+  min-width: 240px;
+}
+
+.co-live-avatar-mini-desc {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.co-live-avatar-mini-desc-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.co-live-avatar-mini-desc-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--co-text);
+}
+
+.co-live-avatar-mini-required {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  height: 18px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--co-secondary-text);
+  background: var(--co-subtle);
+  border: 1px solid var(--co-border-secondary);
+}
+
+.co-live-avatar-mini-desc-tip {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--co-secondary-text);
+}
+
+.co-live-avatar-mini-textarea {
+  font-size: 13px;
+  line-height: 1.5;
+  border-radius: var(--co-radius-md);
+}
+
+@media (max-width: 680px) {
+  .co-live-avatar-mini-res-field {
+    width: 100%;
+  }
+
+  .co-live-avatar-mini-res-select {
+    min-width: 0;
+    flex: 1;
+  }
 }
 
 .co-live-prereq-alert {

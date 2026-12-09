@@ -1115,9 +1115,13 @@ class ColabOneAvatarMiniVisualEngine(ColabOneVisualEngineBase):
 
     def _produce_raw_rgb(self, audio_pcm_24k, *, state):
         if not self._model_frames:
-            generated = (self._idle_future.result() if self._idle_future is not None else
-                         self._model_worker.render(bytes(24000), [], epoch=0, count=12))
+            future = self._idle_future
             self._idle_future = None
+            generated = (
+                future.result()
+                if future is not None
+                else self._model_worker.render(bytes(24000), [], epoch=0, count=12)
+            )
             self._model_frames.extend(generated)
         if self._idle_future is None:
             self._idle_future = self._prefetch_pool.submit(
@@ -1127,16 +1131,17 @@ class ColabOneAvatarMiniVisualEngine(ColabOneVisualEngineBase):
     def render_audio_window(self, audio_pcm_24k, **kwargs):
         with self._lock:
             self._ensure_not_disposed()
-            if not self._loaded:
-                self.load()
-            if self._idle_future is not None:
-                # Drain the single prior silence request before submitting audio.
-                # Discard its playback on an interruption, but retain causal state.
-                self._idle_future.result()
-                self._idle_future = None
-            self._model_frames.clear()
             if len(audio_pcm_24k) != 24000:
                 raise ValueError("Avatar-Mini 音频窗口必须为 0.5 秒")
+            if not self._loaded:
+                self.load()
+            future = self._idle_future
+            self._idle_future = None
+            if future is not None:
+                # Drain the single prior silence request before submitting audio.
+                # Discard its playback on an interruption, but retain causal state.
+                future.result()
+            self._model_frames.clear()
             return super().render_audio_window(audio_pcm_24k, **kwargs)
 
     def unload(self):

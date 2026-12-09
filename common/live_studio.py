@@ -928,6 +928,13 @@ class ColabOneLiveSessionConfig(BaseModel):
     enable_rtmp: bool = False
     rtmp_url: str = Field(default="", max_length=1024, repr=False)
 
+    @field_validator("avatar_mini_description")
+    @classmethod
+    def check_avatar_mini_description(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Avatar-Mini 人像与场景描述包含非法空字符")
+        return value.strip()
+
     @field_validator("avatar_id")
     @classmethod
     def check_avatar_id(cls, value: str) -> str:

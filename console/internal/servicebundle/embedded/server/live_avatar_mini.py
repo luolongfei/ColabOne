@@ -67,32 +67,36 @@ class ColabOneAvatarMiniBackend:
         env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", TOKENIZERS_PARALLELISM="false")
         self.proc = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                      stdout=sys.stderr, stderr=sys.stderr, env=env)
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        deadline = time.monotonic() + 600
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                raise RuntimeError("Avatar-Mini inference service exited during startup")
-            try:
-                with opener.open(f"http://127.0.0.1:{port}/health", timeout=2) as response:
-                    if response.status == 200:
-                        break
-            except (OSError, TimeoutError):
-                pass
-            time.sleep(.25)
-        else:
-            raise RuntimeError("Avatar-Mini inference service startup timed out")
-        self.ws = connect(f"ws://127.0.0.1:{port}/v1/realtime_video/generate", proxy=None,
-                          compression=None, max_size=32 * 1024**2,
-                          open_timeout=10, close_timeout=2, ping_timeout=180)
-        self.ws.send(self.codec.encode({"type": "init", "prompt": self.prompt,
-            "first_frame": Path(args.portrait).read_bytes(), "seed": 42, "quality": "high",
-            "condition_inputs": {"size": f"{args.width}x{args.height}",
-                                 "colabone_refiner_feedback": True,
-                                 "colabone_portrait_reference": args.width == 480},
-            "realtime_output_format": "raw"}))
-        # Validate real inference and initialize its causal state before readiness.
-        for _ in range(10):
-            self.render(bytes(24000), [], count=12, epoch=0)
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            deadline = time.monotonic() + 600
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    raise RuntimeError("Avatar-Mini inference service exited during startup")
+                try:
+                    with opener.open(f"http://127.0.0.1:{port}/health", timeout=2) as response:
+                        if response.status == 200:
+                            break
+                except (OSError, TimeoutError):
+                    pass
+                time.sleep(.25)
+            else:
+                raise RuntimeError("Avatar-Mini inference service startup timed out")
+            self.ws = connect(f"ws://127.0.0.1:{port}/v1/realtime_video/generate", proxy=None,
+                              compression=None, max_size=32 * 1024**2,
+                              open_timeout=10, close_timeout=2, ping_timeout=180)
+            self.ws.send(self.codec.encode({"type": "init", "prompt": self.prompt,
+                "first_frame": Path(args.portrait).read_bytes(), "seed": 42, "quality": "high",
+                "condition_inputs": {"size": f"{args.width}x{args.height}",
+                                     "colabone_refiner_feedback": True,
+                                     "colabone_portrait_reference": args.width == 480},
+                "realtime_output_format": "raw"}))
+            # Validate real inference and initialize its causal state before readiness.
+            for _ in range(10):
+                self.render(bytes(24000), [], count=12, epoch=0)
+        except BaseException:
+            self.close()
+            raise
 
     def render(self, pcm: bytes, frames: list[bytes], *, count: int, epoch: int) -> list[bytes]:
         # Epochs invalidate playback, not the continuous model state. Each call
@@ -127,7 +131,24 @@ class ColabOneAvatarMiniBackend:
             return [payload[i:i + frame_size] for i in range(0, len(payload), frame_size)]
 
     def close(self):
-        if self.ws is not None:
-            self.ws.close()
-        if self.proc is not None and self.proc.poll() is None:
-            self.proc.terminate()
+        ws = self.ws
+        self.ws = None
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+        proc = self.proc
+        self.proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except OSError:
+                    pass
+            except OSError:
+                pass

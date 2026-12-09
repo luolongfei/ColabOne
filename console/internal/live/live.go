@@ -999,10 +999,16 @@ func ValidateColabOneLiveStartConfig(raw map[string]any) (map[string]any, error)
 	if description, has, err := validateStrictStringField(raw, "avatar_mini_description", "Avatar-Mini 人像与场景描述"); err != nil {
 		return nil, err
 	} else if has {
-		if len([]rune(description)) > 2000 {
+		if strings.ContainsRune(description, 0) {
+			return nil, errors.New("Avatar-Mini 人像与场景描述包含非法空字符")
+		}
+		trimmed := strings.TrimSpace(description)
+		if utf8.RuneCountInString(trimmed) > 2000 {
 			return nil, errors.New("Avatar-Mini 人像与场景描述不能超过 2000 个字符")
 		}
-		out["avatar_mini_description"] = strings.TrimSpace(description)
+		if visualEngine == "avatar_mini" {
+			out["avatar_mini_description"] = trimmed
+		}
 	}
 
 	if rawPL, hasPL := raw["personalive_enabled"]; hasPL && rawPL != nil {
