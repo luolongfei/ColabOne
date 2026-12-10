@@ -314,7 +314,7 @@ class ColabOneTunnel:
                                 if self.cancel.is_set() or time.monotonic() >= deadline:
                                     return 0, b""
                                 data.extend(chunk)
-                                if len(data) > 4096:
+                                if len(data) > 16384:
                                     raise ValueError("公网探测响应过大")
                             return response.status_code, data
 

@@ -959,13 +959,19 @@ export const jaJPMessages: ColabOneMessages = {
   "api.codexHintMid": " に設定し、以下の設定を",
   "api.codexHintMid2": " へ追加すると、Codex からリモートモデルをシームレスに利用でき、",
   "api.codexHintSuffix": " と自動コンテキスト圧縮にも対応します。",
+  "api.codexCatalogSummary": "Codex で colabone/auto の複数推論レベルを有効化（models.json）",
+  "api.codexCatalogDescPrefix": "ColabOne の /v1/models はロード済みモデルと",
+  "api.codexCatalogDescMid": "の両方に推論レベル情報を返します。お使いの Codex がカスタムプロバイダのリモートカタログを取得せず既定レベルのみ表示する場合は、下の JSON を",
+  "api.codexCatalogDescMid2": " に保存し、config.toml（他プロバイダの既定モデルを残す場合は [profiles.colabone]）で絶対パス指定の",
+  "api.codexCatalogDescSuffix": " を設定して Codex を再起動してください。",
+  "api.copyCodexCatalog": "カタログ JSON をコピー",
   "api.sdkHintPrefix": "キーを環境変数",
   "api.sdkHintSuffix":
     " に設定するだけで、cURL・OpenAI Python SDK・Codex・その他互換クライアントから接続できます。",
   "api.compatSummary":
     "OpenAI Responses API・Chat Completions・ツール呼び出し（function / custom）・Codex コンテキスト圧縮（/v1/responses/compact）に対応。画像・音声入力は未対応。単一インスタンス直列処理のため混雑時は 409 を返します。",
   "api.endpointsSummary": "エンドポイント一覧と制限",
-  "api.endpointModelsDesc": ": VRAM に読み込み済みの GGUF モデル情報を返します。",
+  "api.endpointModelsDesc": ": 現在ロード済みのモデルと colabone/auto ルーティングエイリアス（コンテキスト長・推論レベル情報付き）を返します。",
   "api.endpointResponsesDesc":
     "（および GET / DELETE /v1/responses/{id}）: SSE ストリーミング・ツール呼び出し・推論サマリー・compaction に対応した OpenAI Responses API（Codex wire_api = \"responses\" 互換）。",
   "api.endpointCompactDesc":

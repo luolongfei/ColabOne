@@ -1139,21 +1139,55 @@ def test_public_api_readable_model_id_auto_alias_legacy_compat_and_live_rename(
     ):
         ctrl_auth = {"Authorization": "Bearer private-control-key-at-least-32-long"}
 
-        # /v1/models exposes clean readable colabone/* ID & HF owner instead of hf-<hash>.
-        listed = public_client.get("/v1/models", headers=AUTH).json()
-        assert len(listed["data"]) == 1
+        # /v1/models exposes clean readable colabone/* ID, colabone/auto alias,
+        # HF owner, reasoning metadata, and Codex-compatible `models` catalog.
+        listed_resp = public_client.get("/v1/models", headers=AUTH)
+        assert listed_resp.status_code == 200
+        assert len(listed_resp.content) < 4096
+        listed = listed_resp.json()
+        assert len(listed["data"]) == 2
         assert listed["data"][0]["id"] == "colabone/qwen3.8-flash-next"
         assert listed["data"][0]["owned_by"] == "huihui-ai"
-
-        # /v1/models/{model_id:path} resolves readable ID, colabone/auto, and legacy internal ID.
-        for lookup in (
+        assert listed["data"][1]["id"] == "colabone/auto"
+        assert listed["data"][1]["alias_of"] == "colabone/qwen3.8-flash-next"
+        assert listed["data"][1]["owned_by"] == "huihui-ai"
+        expected_efforts = ["none", "low", "medium", "high", "xhigh"]
+        for entry in listed["data"]:
+            assert entry["default_reasoning_level"] == "medium"
+            assert [
+                lvl["effort"] for lvl in entry["supported_reasoning_levels"]
+            ] == expected_efforts
+            assert entry["supports_reasoning_summaries"] is True
+            assert entry["capabilities"]["reasoning"] is True
+        assert [m["slug"] for m in listed["models"]] == [
             "colabone/qwen3.8-flash-next",
             "colabone/auto",
+        ]
+        for codex_entry in listed["models"]:
+            assert codex_entry["visibility"] == "list"
+            assert codex_entry["supported_in_api"] is True
+            assert codex_entry["default_reasoning_level"] == "medium"
+            assert [
+                lvl["effort"] for lvl in codex_entry["supported_reasoning_levels"]
+            ] == expected_efforts
+            assert codex_entry["input_modalities"] == ["text"]
+
+        # /v1/models/{model_id:path} resolves readable ID, legacy internal ID, and colabone/auto.
+        for lookup in (
+            "colabone/qwen3.8-flash-next",
             hf_spec.id,
         ):
             r = public_client.get(f"/v1/models/{lookup}", headers=AUTH)
             assert r.status_code == 200
             assert r.json()["id"] == "colabone/qwen3.8-flash-next"
+        r_auto_detail = public_client.get("/v1/models/colabone/auto", headers=AUTH)
+        assert r_auto_detail.status_code == 200
+        assert r_auto_detail.json()["id"] == "colabone/auto"
+        assert r_auto_detail.json()["alias_of"] == "colabone/qwen3.8-flash-next"
+        assert [
+            lvl["effort"]
+            for lvl in r_auto_detail.json()["supported_reasoning_levels"]
+        ] == expected_efforts
         assert (
             public_client.get("/v1/models/colabone/other", headers=AUTH).status_code
             == 404
@@ -1208,10 +1242,12 @@ def test_public_api_readable_model_id_auto_alias_legacy_compat_and_live_rename(
         assert r_rename.status_code == 200
         assert r_rename.json()["api_id"] == "colabone/my-qwen"
         assert runtime.loaded == hf_spec.id
-        assert (
-            public_client.get("/v1/models", headers=AUTH).json()["data"][0]["id"]
-            == "colabone/my-qwen"
-        )
+        renamed_models = public_client.get("/v1/models", headers=AUTH).json()
+        assert renamed_models["data"][0]["id"] == "colabone/my-qwen"
+        assert renamed_models["data"][1]["id"] == "colabone/auto"
+        assert renamed_models["data"][1]["alias_of"] == "colabone/my-qwen"
+        assert renamed_models["models"][0]["slug"] == "colabone/my-qwen"
+        assert renamed_models["models"][1]["slug"] == "colabone/auto"
         assert (
             public_client.post(
                 "/v1/chat/completions",
@@ -1855,10 +1891,17 @@ def test_gateway_auto_adapts_reasoning_tiers_large_max_tokens_and_model_metadata
 
     gateway.runtime.chat_transport = httpx.MockTransport(upstream)
     with TestClient(create_colabone_public_app(gateway)) as client:
-        models = client.get("/v1/models", headers=AUTH).json()["data"]
+        models_payload = client.get("/v1/models", headers=AUTH).json()
+        models = models_payload["data"]
+        assert len(models) == 2
         assert models[0]["context_length"] == 8192
         assert models[0]["context_window"] == 8192
         assert models[0]["max_model_len"] == 8192
+        assert models[1]["id"] == "colabone/auto"
+        assert models[1]["alias_of"] == "test-model"
+        assert models[1]["context_window"] == 8192
+        assert models_payload["models"][1]["slug"] == "colabone/auto"
+        assert models_payload["models"][1]["context_window"] == 8192
 
         # Client configured for a 256K model with xhigh reasoning & huge max_output_tokens must adapt cleanly.
         resp = client.post(
@@ -1891,6 +1934,49 @@ def test_gateway_auto_adapts_reasoning_tiers_large_max_tokens_and_model_metadata
         assert chat_resp.status_code == 200, chat_resp.text
         assert seen_bodies[1]["reasoning_effort"] == "high"
         assert seen_bodies[1]["max_tokens"] == 8192 - 256
+
+        # colabone/auto routes all reasoning effort tiers identically (including xhigh and none).
+        auto_xhigh = client.post(
+            "/v1/responses",
+            json={
+                "model": "colabone/auto",
+                "input": "hello auto",
+                "reasoning": {"effort": "xhigh", "summary": "auto"},
+                "stream": False,
+            },
+            headers=AUTH,
+        )
+        assert auto_xhigh.status_code == 200, auto_xhigh.text
+        assert seen_bodies[2]["reasoning_effort"] == "high"
+        assert "chat_template_kwargs" not in seen_bodies[2]
+
+        auto_none_resp = client.post(
+            "/v1/responses",
+            json={
+                "model": "colabone/auto",
+                "input": "no thinking",
+                "reasoning": {"effort": "none"},
+                "stream": False,
+            },
+            headers=AUTH,
+        )
+        assert auto_none_resp.status_code == 200, auto_none_resp.text
+        assert seen_bodies[3]["reasoning_effort"] == "none"
+        assert seen_bodies[3]["chat_template_kwargs"] == {"enable_thinking": False}
+
+        auto_none_chat = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "colabone/auto",
+                "messages": [{"role": "user", "content": "fast answer"}],
+                "reasoning_effort": "none",
+                "stream": False,
+            },
+            headers=AUTH,
+        )
+        assert auto_none_chat.status_code == 200, auto_none_chat.text
+        assert seen_bodies[4]["reasoning_effort"] == "none"
+        assert seen_bodies[4]["chat_template_kwargs"] == {"enable_thinking": False}
 
 
 def test_gateway_self_calibrates_tokenizer_underestimation_and_proactively_compacts(gateway):
@@ -3748,6 +3834,213 @@ def test_compaction_v2_review_regression_guards(gateway):
     assert "Goal 1" in replayed_mid_dev[1]["content"]
     assert "Workspace rule" in replayed_mid_dev[1]["content"]
     assert "Goal 2" in replayed_mid_dev[1]["content"]
+
+
+def test_reasoning_none_strips_chat_template_kwargs_on_upstream_rejection(gateway):
+    """When an inference engine rejects injected chat_template_kwargs (400/422), retry cleanly once."""
+    seen_bodies: list[dict] = []
+
+    def upstream(request):
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        if "chat_template_kwargs" in body:
+            status = 422 if body.get("stream") else 400
+            return httpx.Response(
+                status,
+                json={"error": {"message": "unknown field: chat_template_kwargs"}},
+            )
+        if body.get("reasoning_effort") == "high":
+            return httpx.Response(
+                400,
+                json={"error": {"message": "synthetic bad request"}},
+            )
+        if body.get("stream"):
+            return httpx.Response(
+                200,
+                text=(
+                    'data: {"id":"cmpl-1","object":"chat.completion.chunk","model":"test-model",'
+                    '"choices":[{"index":0,"delta":{"role":"assistant","content":"Fast!"},"finish_reason":null}]}\n\n'
+                    'data: {"id":"cmpl-1","object":"chat.completion.chunk","model":"test-model",'
+                    '"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
+                    '"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}\n\n'
+                    "data: [DONE]\n\n"
+                ),
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl-2",
+                "object": "chat.completion",
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Fast!"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+            },
+        )
+
+    gateway.runtime.chat_transport = httpx.MockTransport(upstream)
+    with TestClient(create_colabone_public_app(gateway)) as client:
+        # 1. Non-streaming chat with colabone/auto + reasoning_effort=none retries without chat_template_kwargs.
+        r1 = client.post(
+            "/v1/chat/completions",
+            json=chat(model="colabone/auto", reasoning_effort="none", stream=False),
+            headers=AUTH,
+        )
+        assert r1.status_code == 200, r1.text
+        assert len(seen_bodies) == 2
+        assert seen_bodies[0]["chat_template_kwargs"] == {"enable_thinking": False}
+        assert "chat_template_kwargs" not in seen_bodies[1]
+        assert seen_bodies[1]["reasoning_effort"] == "none"
+
+        # 2. Streaming chat with colabone/auto + reasoning_effort=none retries cleanly.
+        r2 = client.post(
+            "/v1/chat/completions",
+            json=chat(model="colabone/auto", reasoning_effort="none", stream=True),
+            headers=AUTH,
+        )
+        assert r2.status_code == 200, r2.text
+        assert "Fast!" in r2.text
+        assert len(seen_bodies) == 4
+        assert "chat_template_kwargs" not in seen_bodies[3]
+        assert seen_bodies[3]["reasoning_effort"] == "none"
+
+        # 3. Non-streaming responses with colabone/auto + effort=none retries cleanly.
+        r3 = client.post(
+            "/v1/responses",
+            json={
+                "model": "colabone/auto",
+                "input": "hi",
+                "reasoning": {"effort": "none"},
+                "stream": False,
+            },
+            headers=AUTH,
+        )
+        assert r3.status_code == 200, r3.text
+        assert len(seen_bodies) == 6
+        assert "chat_template_kwargs" not in seen_bodies[5]
+        assert seen_bodies[5]["reasoning_effort"] == "none"
+
+        # 4. Streaming responses with colabone/auto + effort=none retries cleanly.
+        r4 = client.post(
+            "/v1/responses",
+            json={
+                "model": "colabone/auto",
+                "input": "hi",
+                "reasoning": {"effort": "none"},
+                "stream": True,
+            },
+            headers=AUTH,
+        )
+        assert r4.status_code == 200, r4.text
+        evs = parse_sse_events(r4.text)
+        assert evs[-1][0] == "response.completed"
+        assert len(seen_bodies) == 8
+        assert "chat_template_kwargs" not in seen_bodies[7]
+        assert seen_bodies[7]["reasoning_effort"] == "none"
+
+        # 5. Genuine 400 without chat_template_kwargs does NOT spuriously retry.
+        r5 = client.post(
+            "/v1/chat/completions",
+            json=chat(model="colabone/auto", reasoning_effort="high", stream=False),
+            headers=AUTH,
+        )
+        assert r5.status_code != 200
+        assert len(seen_bodies) == 9
+
+
+def test_models_endpoint_unloaded_long_id_and_tunnel_probe_compat(gateway, spec, monkeypatch):
+    """Unloaded state returns empty lists; 120-char IDs stay bounded and pass tunnel.probe()."""
+    import server.tunnel as tunnel_mod
+
+    runtime = gateway.runtime
+    with TestClient(create_colabone_public_app(gateway)) as client:
+        # Unloaded model state returns empty data and models lists, and 404 on colabone/auto detail.
+        prev_loaded = runtime.loaded
+        runtime.loaded = None
+        empty_resp = client.get("/v1/models", headers=AUTH)
+        assert empty_resp.status_code == 200
+        assert empty_resp.json() == {"object": "list", "data": [], "models": []}
+        assert client.get("/v1/models/colabone/auto", headers=AUTH).status_code == 404
+        runtime.loaded = prev_loaded
+
+        # Max-length 120-char custom API ID + 110-char display name stays cleanly bounded and passes probe.
+        long_api_id = "colabone/" + ("q" * 111)
+        assert len(long_api_id) == 120
+        long_spec = spec.model_copy(
+            update={
+                "id": "long-model-internal",
+                "api_id": long_api_id,
+                "name": "VeryLongModelDisplayName-" + ("X" * 95),
+            }
+        )
+        runtime.models[long_spec.id] = long_spec
+        runtime.loaded = long_spec.id
+        runtime.active_options = {"context_length": 32768}
+        gateway.update_compaction_policy({"mode": "auto", "trigger_pct": 80})
+
+        resp = client.get("/v1/models", headers=AUTH)
+        assert resp.status_code == 200
+        assert len(resp.content) < 4096
+        body = resp.json()
+        assert body["data"][0]["id"] == long_api_id
+        assert body["data"][1]["id"] == "colabone/auto"
+        assert body["data"][1]["alias_of"] == long_api_id
+        assert len(body["models"][0]["display_name"]) <= 80
+        # 80% trigger -> 75% Codex stagger = 24576
+        assert body["models"][0]["auto_compact_token_limit"] == 24576
+        assert body["models"][1]["auto_compact_token_limit"] == 24576
+
+        # Mixed-case COLABONE/AUTO detail resolves cleanly to canonical colabone/auto card.
+        mixed = client.get("/v1/models/COLABONE/AUTO", headers=AUTH)
+        assert mixed.status_code == 200
+        assert mixed.json()["id"] == "colabone/auto"
+        assert mixed.json()["alias_of"] == long_api_id
+
+        # Real /v1/models payload passes ColabOneTunnel.probe() cleanly.
+        health_bytes = client.get("/health").content
+        models_bytes = resp.content
+
+        class _FakeResp:
+            def __init__(self, status_code: int, raw: bytes):
+                self.status_code = status_code
+                self._raw = raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, n):
+                for idx in range(0, len(self._raw), n):
+                    yield self._raw[idx : idx + n]
+
+        class _FakeSession:
+            def __init__(self):
+                self.trust_env = True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url, **kwargs):
+                if url.endswith("/health"):
+                    return _FakeResp(200, health_bytes)
+                if kwargs.get("headers"):
+                    return _FakeResp(200, models_bytes)
+                return _FakeResp(401, b"{}")
+
+        monkeypatch.setattr(tunnel_mod, "public_addresses", lambda _origin: None)
+        monkeypatch.setattr(tunnel_mod.requests, "Session", _FakeSession)
+        assert gateway.tunnel.probe("https://api.example.com") is True
+
 
 
 

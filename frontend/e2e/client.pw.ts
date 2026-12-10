@@ -3379,11 +3379,26 @@ test("API setup uses fixed domain only, remains local until enabled, and include
     page.locator('.ant-segmented[aria-label="调用示例语言"]'),
     "Codex",
   ).click();
-  await expect(page.locator(".co-api-examples pre")).toContainText(
+  await expect(page.locator(".co-api-examples pre").first()).toContainText(
     'wire_api = "responses"',
   );
-  await expect(page.locator(".co-api-examples pre")).toContainText(
+  await expect(page.locator(".co-api-examples pre").first()).toContainText(
+    'model_reasoning_effort = "medium"',
+  );
+  await expect(page.locator(".co-api-examples pre").first()).toContainText(
     "model_auto_compact_token_limit",
+  );
+  const codexCatalogGuide = page.locator(".co-codex-catalog-guide");
+  await expect(codexCatalogGuide).toBeVisible();
+  await codexCatalogGuide.locator("summary").click();
+  await expect(codexCatalogGuide.locator("pre")).toContainText(
+    '"slug": "colabone/auto"',
+  );
+  await expect(codexCatalogGuide.locator("pre")).toContainText(
+    '"supported_reasoning_levels"',
+  );
+  await expect(codexCatalogGuide.locator("pre")).toContainText(
+    '"auto_compact_token_limit"',
   );
   const calls = await page.evaluate(() => (window as any).__calls);
   expect(JSON.stringify(calls)).not.toContain("runtime.start");

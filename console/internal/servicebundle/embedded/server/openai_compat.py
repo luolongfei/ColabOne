@@ -604,6 +604,8 @@ def normalize_chat_request(raw: Any) -> tuple[str, bool, dict[str, Any]]:
     upstream_effort, _ = normalize_reasoning_effort(raw.get("reasoning_effort"))
     if upstream_effort is not None:
         payload["reasoning_effort"] = upstream_effort
+        if upstream_effort == "none":
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
 
     return model, stream, payload
 
@@ -1190,6 +1192,8 @@ def normalize_responses_request(
         )
         if upstream_effort is not None:
             chat_payload["reasoning_effort"] = upstream_effort
+            if upstream_effort == "none":
+                chat_payload["chat_template_kwargs"] = {"enable_thinking": False}
 
     compact_threshold: int | None = None
     cm = raw.get("context_management")

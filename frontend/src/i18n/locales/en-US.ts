@@ -965,13 +965,19 @@ export const enUSMessages: ColabOneMessages = {
   "api.codexHintMid": ", then add this config to",
   "api.codexHintMid2": " to use your remote GPU seamlessly in Codex with",
   "api.codexHintSuffix": " and automatic context compaction.",
+  "api.codexCatalogSummary": "Unlock multi-level reasoning for colabone/auto in Codex (models.json)",
+  "api.codexCatalogDescPrefix": "ColabOne's /v1/models advertises multi-level reasoning metadata for both the active model and",
+  "api.codexCatalogDescMid": ". If your Codex build does not fetch remote catalogs for custom providers and only shows the default effort level, save the JSON below to",
+  "api.codexCatalogDescMid2": ", set an absolute path for",
+  "api.codexCatalogDescSuffix": " in config.toml (or under [profiles.colabone] to keep built-in models for other providers), and restart Codex.",
+  "api.copyCodexCatalog": "Copy Catalog JSON",
   "api.sdkHintPrefix": "Export your key as",
   "api.sdkHintSuffix":
     " to connect with cURL, the OpenAI Python SDK, Codex, or any OpenAI-compatible client.",
   "api.compatSummary":
     "Supports OpenAI Responses API, Chat Completions, function/custom tools, and Codex compaction (/v1/responses/compact). Text only for now; single-instance serial queue returns 409 when busy.",
   "api.endpointsSummary": "Endpoints & Limits",
-  "api.endpointModelsDesc": ": returns the GGUF model currently loaded in VRAM.",
+  "api.endpointModelsDesc": ": returns the active loaded model and the colabone/auto routing alias with context window and reasoning effort metadata.",
   "api.endpointResponsesDesc":
     " (plus GET / DELETE /v1/responses/{id}): OpenAI Responses API with SSE streaming, tool calling, reasoning summaries, and compaction replay for Codex wire_api = \"responses\".",
   "api.endpointCompactDesc":

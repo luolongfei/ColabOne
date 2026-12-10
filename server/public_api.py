@@ -68,6 +68,75 @@ from server.tunnel import ColabOneTunnel
 
 MAX_STORED_RESPONSES = 64
 MAX_SINGLE_STORED_RESPONSE_BYTES = 8 * 1024 * 1024
+
+COLABONE_DEFAULT_REASONING_LEVEL = "medium"
+COLABONE_SUPPORTED_REASONING_LEVELS: tuple[dict[str, str], ...] = (
+    {"effort": "none", "description": "No reasoning"},
+    {"effort": "low", "description": "Light reasoning"},
+    {"effort": "medium", "description": "Balanced reasoning"},
+    {"effort": "high", "description": "Deep reasoning"},
+    {"effort": "xhigh", "description": "Maximum reasoning"},
+)
+COLABONE_SUPPORTED_PARAMETERS: tuple[str, ...] = (
+    "reasoning",
+    "reasoning_effort",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "response_format",
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "stop",
+)
+
+
+def _colabone_reasoning_levels_copy() -> list[dict[str, str]]:
+    return [dict(item) for item in COLABONE_SUPPORTED_REASONING_LEVELS]
+
+
+def _colabone_codex_auto_compact_limit(
+    ctx_len: int, *, mode: str, trigger_pct: int
+) -> int:
+    ratio = 0.75 if mode == "off" else max(0.5, (trigger_pct - 5) / 100.0)
+    return min(ctx_len, max(2048, round(ctx_len * ratio)))
+
+
+def _colabone_codex_model_info(
+    *,
+    slug: str,
+    display_name: str,
+    description: str,
+    ctx_len: int,
+    auto_compact_token_limit: int,
+    priority: int,
+) -> dict[str, Any]:
+    return {
+        "slug": slug,
+        "display_name": display_name[:80],
+        "description": description,
+        "default_reasoning_level": COLABONE_DEFAULT_REASONING_LEVEL,
+        "supported_reasoning_levels": _colabone_reasoning_levels_copy(),
+        "shell_type": "shell_command",
+        "visibility": "list",
+        "supported_in_api": True,
+        "priority": priority,
+        "base_instructions": "You are a helpful coding assistant.",
+        "supports_reasoning_summaries": True,
+        "default_reasoning_summary": "auto",
+        "support_verbosity": False,
+        "apply_patch_tool_type": "freeform",
+        "prefer_websockets": False,
+        "context_window": ctx_len,
+        "auto_compact_token_limit": auto_compact_token_limit,
+        "truncation_policy": {
+            "mode": "tokens",
+            "limit": min(10000, max(1024, ctx_len // 4)),
+        },
+        "supports_parallel_tool_calls": True,
+        "experimental_supported_tools": [],
+        "input_modalities": ["text"],
+    }
 MAX_REQUEST_HISTORY = 50
 MAX_COMPACTION_CACHE = 64
 MAX_COMPACTION_CACHE_BYTES = 2 * 1024 * 1024
@@ -1832,27 +1901,41 @@ class ColabOnePublicGateway:
         *,
         default_ctx: int | None = None,
         error_param: str = "input",
+        retry_strip_template_kwargs: bool = False,
     ) -> dict[str, Any]:
-        async with http.stream(
-            "POST",
-            "http://127.0.0.1:8081/v1/chat/completions",
-            json=payload,
-        ) as response:
-            if response.status_code != 200:
-                err_body = await self._read_error_body(response)
-                raise _parse_llama_error(
-                    response.status_code,
-                    err_body,
-                    default_ctx=default_ctx,
-                    param=error_param,
-                )
-            data = bytearray()
-            async for chunk in response.aiter_bytes():
-                task.check()
-                data.extend(chunk)
-                if len(data) > MAX_RESPONSE_BYTES:
-                    raise _ColabOnePublicClientError("推理响应超过大小限制")
-            return json.loads(data)
+        stripped_template_kwargs = False
+        while True:
+            async with http.stream(
+                "POST",
+                "http://127.0.0.1:8081/v1/chat/completions",
+                json=payload,
+            ) as response:
+                if response.status_code != 200:
+                    err_body = await self._read_error_body(response)
+                    err = _parse_llama_error(
+                        response.status_code,
+                        err_body,
+                        default_ctx=default_ctx,
+                        param=error_param,
+                    )
+                    if (
+                        retry_strip_template_kwargs
+                        and not stripped_template_kwargs
+                        and "chat_template_kwargs" in payload
+                        and err.error_code != "context_length_exceeded"
+                        and response.status_code in (400, 422)
+                    ):
+                        stripped_template_kwargs = True
+                        payload.pop("chat_template_kwargs", None)
+                        continue
+                    raise err
+                data = bytearray()
+                async for chunk in response.aiter_bytes():
+                    task.check()
+                    data.extend(chunk)
+                    if len(data) > MAX_RESPONSE_BYTES:
+                        raise _ColabOnePublicClientError("推理响应超过大小限制")
+                return json.loads(data)
 
     async def _run_compaction_blocks(
         self,
@@ -2824,6 +2907,7 @@ class ColabOnePublicGateway:
 
                             if stream:
                                 reactive_retried = False
+                                stripped_template_kwargs = False
                                 while True:
                                     async with http.stream(
                                         "POST",
@@ -2838,6 +2922,17 @@ class ColabOnePublicGateway:
                                                 default_ctx=ctx_tokens,
                                                 param="messages",
                                             )
+                                            if (
+                                                not stripped_template_kwargs
+                                                and "chat_template_kwargs" in upstream_payload
+                                                and err.error_code != "context_length_exceeded"
+                                                and response.status_code in (400, 422)
+                                            ):
+                                                stripped_template_kwargs = True
+                                                upstream_payload.pop(
+                                                    "chat_template_kwargs", None
+                                                )
+                                                continue
                                             if err.error_code == "context_length_exceeded":
                                                 real_ctx = err.context_length or effective_ctx
                                                 if real_ctx != effective_ctx:
@@ -3033,6 +3128,7 @@ class ColabOnePublicGateway:
                                         upstream_payload,
                                         default_ctx=effective_ctx,
                                         error_param="messages",
+                                        retry_strip_template_kwargs=True,
                                     )
                                 except ColabOneEngineError as err:
                                     if err.error_code == "context_length_exceeded":
@@ -3127,6 +3223,7 @@ class ColabOnePublicGateway:
                                             upstream_payload,
                                             default_ctx=real_ctx,
                                             error_param="messages",
+                                            retry_strip_template_kwargs=True,
                                         )
                                     else:
                                         raise
@@ -3230,6 +3327,7 @@ class ColabOnePublicGateway:
                                                 upstream_payload,
                                                 default_ctx=effective_ctx,
                                                 error_param="messages",
+                                                retry_strip_template_kwargs=True,
                                             )
                                             retry_usage_in, _ = _extract_usage(result_json)
                                             retry_in, retry_allow_down = (
@@ -3615,6 +3713,7 @@ class ColabOnePublicGateway:
                                 for ev in translator.start():
                                     await self._enqueue(slot, task, ev)
                                 reactive_retried = False
+                                stripped_template_kwargs = False
                                 while True:
                                     async with http.stream(
                                         "POST",
@@ -3629,6 +3728,17 @@ class ColabOnePublicGateway:
                                                 default_ctx=ctx_tokens,
                                                 param="input",
                                             )
+                                            if (
+                                                not stripped_template_kwargs
+                                                and "chat_template_kwargs" in chat_payload
+                                                and err.error_code != "context_length_exceeded"
+                                                and response.status_code in (400, 422)
+                                            ):
+                                                stripped_template_kwargs = True
+                                                chat_payload.pop(
+                                                    "chat_template_kwargs", None
+                                                )
+                                                continue
                                             if err.error_code == "context_length_exceeded":
                                                 real_ctx = err.context_length or effective_ctx
                                                 if real_ctx != effective_ctx:
@@ -3824,6 +3934,7 @@ class ColabOnePublicGateway:
                                         chat_payload,
                                         default_ctx=effective_ctx,
                                         error_param="input",
+                                        retry_strip_template_kwargs=True,
                                     )
                                 except ColabOneEngineError as err:
                                     if err.error_code == "context_length_exceeded":
@@ -3912,6 +4023,7 @@ class ColabOnePublicGateway:
                                             chat_payload,
                                             default_ctx=real_ctx,
                                             error_param="input",
+                                            retry_strip_template_kwargs=True,
                                         )
                                     else:
                                         raise
@@ -4015,6 +4127,7 @@ class ColabOnePublicGateway:
                                                 chat_payload,
                                                 default_ctx=effective_ctx,
                                                 error_param="input",
+                                                retry_strip_template_kwargs=True,
                                             )
                                             retry_usage_in, _ = _extract_usage(chat_json)
                                             retry_in, retry_allow_down = (
@@ -4659,42 +4772,94 @@ def create_colabone_public_app(g):
     def health():
         return {"service": "ColabOne inference", "instance": g.instance}
 
-    def _loaded_model_card_and_id() -> tuple[dict[str, Any] | None, str | None]:
+    def _loaded_model_cards_and_id() -> tuple[
+        dict[str, Any] | None,
+        dict[str, Any] | None,
+        list[dict[str, Any]],
+        str | None,
+    ]:
+        comp_mode, comp_trigger_pct, _ = g._resolve_effective_compaction_policy()
         with g.runtime.lock:
             identity = g.runtime.loaded
             model = g.runtime.models.get(identity)
             if not model or getattr(model, "kind", "chat") != "chat":
-                return None, None
+                return None, None, [], None
             ctx_len = g._active_context_length(identity)
-            return (
-                {
-                    "id": resolve_colabone_api_model_id(model),
-                    "object": "model",
-                    "created": 0,
-                    "owned_by": colabone_model_owner(model),
-                    "kind": "chat",
-                    "context_length": ctx_len,
-                    "context_window": ctx_len,
-                    "max_model_len": ctx_len,
-                },
-                identity,
+            public_id = resolve_colabone_api_model_id(model)
+            owner = colabone_model_owner(model)
+            display_name = str(getattr(model, "name", "") or "").strip() or public_id
+            codex_compact_limit = _colabone_codex_auto_compact_limit(
+                ctx_len, mode=comp_mode, trigger_pct=comp_trigger_pct
             )
+            primary_card: dict[str, Any] = {
+                "id": public_id,
+                "object": "model",
+                "created": 0,
+                "owned_by": owner,
+                "kind": "chat",
+                "context_length": ctx_len,
+                "context_window": ctx_len,
+                "max_model_len": ctx_len,
+                "default_reasoning_level": COLABONE_DEFAULT_REASONING_LEVEL,
+                "supported_reasoning_levels": _colabone_reasoning_levels_copy(),
+                "supports_reasoning_summaries": True,
+                "default_reasoning_summary": "auto",
+                "supported_parameters": list(COLABONE_SUPPORTED_PARAMETERS),
+                "capabilities": {
+                    "reasoning": True,
+                    "tools": True,
+                    "structured_outputs": True,
+                },
+            }
+            auto_card: dict[str, Any] = {
+                **primary_card,
+                "id": COLABONE_AUTO_API_MODEL_ID,
+                "alias_of": public_id,
+                "supported_reasoning_levels": _colabone_reasoning_levels_copy(),
+                "supported_parameters": list(COLABONE_SUPPORTED_PARAMETERS),
+                "capabilities": dict(primary_card["capabilities"]),
+            }
+            codex_models = [
+                _colabone_codex_model_info(
+                    slug=public_id,
+                    display_name=display_name,
+                    description="Active ColabOne model",
+                    ctx_len=ctx_len,
+                    auto_compact_token_limit=codex_compact_limit,
+                    priority=0,
+                ),
+                _colabone_codex_model_info(
+                    slug=COLABONE_AUTO_API_MODEL_ID,
+                    display_name=COLABONE_AUTO_API_MODEL_ID,
+                    description="Auto-routes to active ColabOne model",
+                    ctx_len=ctx_len,
+                    auto_compact_token_limit=codex_compact_limit,
+                    priority=1,
+                ),
+            ]
+            return primary_card, auto_card, codex_models, identity
 
     @app.get("/v1/models", dependencies=auth)
     def models():
-        card, _ = _loaded_model_card_and_id()
-        return {"object": "list", "data": [card] if card else []}
+        primary_card, auto_card, codex_models, _ = _loaded_model_cards_and_id()
+        if not primary_card or not auto_card:
+            return {"object": "list", "data": [], "models": []}
+        return {
+            "object": "list",
+            "data": [primary_card, auto_card],
+            "models": codex_models,
+        }
 
     @app.get("/v1/models/{model_id:path}", dependencies=auth)
     def model_detail(model_id: str):
-        card, loaded_id = _loaded_model_card_and_id()
-        if not card:
+        primary_card, auto_card, _, loaded_id = _loaded_model_cards_and_id()
+        if not primary_card or not auto_card:
             raise KeyError(model_id)
-        if (
-            model_id in (card["id"], loaded_id)
-            or model_id.lower() == COLABONE_AUTO_API_MODEL_ID
-        ):
-            return card
+        lookup = (model_id or "").strip()
+        if lookup.lower() == COLABONE_AUTO_API_MODEL_ID:
+            return auto_card
+        if lookup in (primary_card["id"], loaded_id):
+            return primary_card
         raise KeyError(model_id)
 
     def _release_slot_payloads(slot: dict[str, Any]) -> None:

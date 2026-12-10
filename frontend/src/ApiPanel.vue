@@ -139,7 +139,9 @@ const keyTimer = ref<ReturnType<typeof setTimeout>>();
 let keySeq = 0;
 let unmounted = false;
 const copyTimer = ref<ReturnType<typeof setTimeout>>();
-const copiedField = ref<"" | "url" | "key" | "model" | "auto" | "code" | "summary">("");
+const copiedField = ref<
+  "" | "url" | "key" | "model" | "auto" | "code" | "codexCatalog" | "summary"
+>("");
 const compactionMode = ref<ColabOneCompactionMode>(
   props.state.api_settings?.compaction_mode || "auto",
 );
@@ -167,6 +169,7 @@ const busy = ref(false);
 const modelSwitchStatus = ref("");
 const awaitingApiReady = ref(false);
 const language = ref<"curl" | "python" | "codex">("curl");
+const codexCatalogOpen = ref(false);
 
 const languageOptions: {
   value: "curl" | "python" | "codex";
@@ -675,18 +678,23 @@ async function openCompactionDetail(req: PublicAPIRequestMetric) {
   }
 }
 
+const codexCompactTokenLimit = computed(() => {
+  const ctx = activeContextTokens.value;
+  const codexRatio =
+    compactionMode.value === "off"
+      ? 0.75
+      : Math.max(0.5, (compactionTriggerPct.value - 5) / 100);
+  return Math.min(ctx, Math.max(2048, Math.round(ctx * codexRatio)));
+});
+
 const selectedModel = computed(() => activeApiModelId.value || "YOUR-MODEL-ID");
 const code = computed(() => {
   const id = selectedModel.value;
   const prompt = t("api.samplePrompt");
   if (language.value === "codex") {
     const ctx = activeContextTokens.value;
-    const codexRatio =
-      compactionMode.value === "off"
-        ? 0.75
-        : Math.max(0.5, (compactionTriggerPct.value - 5) / 100);
-    const compactLimit = Math.max(2048, Math.round(ctx * codexRatio));
-    return `# ~/.codex/config.toml\nmodel = "${id}"\nmodel_provider = "colabone"\nmodel_context_window = ${ctx}\nmodel_auto_compact_token_limit = ${compactLimit}\n\n[model_providers.colabone]\nname = "ColabOne"\nbase_url = "${base.value}"\nenv_key = "COLABONE_API_KEY"\nwire_api = "responses"\nsupports_websockets = false`;
+    const compactLimit = codexCompactTokenLimit.value;
+    return `# ~/.codex/config.toml\nmodel = "${id}"\nmodel_provider = "colabone"\nmodel_reasoning_effort = "medium"\nmodel_context_window = ${ctx}\nmodel_auto_compact_token_limit = ${compactLimit}\n# Optional: unlock multi-level reasoning for colabone/auto (must be an absolute path)\n# model_catalog_json = "/path/to/.codex/colabone-models.json"\n\n[model_providers.colabone]\nname = "ColabOne"\nbase_url = "${base.value}"\nenv_key = "COLABONE_API_KEY"\nwire_api = "responses"\nsupports_websockets = false`;
   }
   if (language.value === "python") {
     return `import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url="${base.value}",\n    api_key=os.environ["COLABONE_API_KEY"],\n)\nreply = client.chat.completions.create(\n    model="${id}",\n    messages=[{"role": "user", "content": ${JSON.stringify(prompt)}}],\n    max_tokens=512,\n    stream=True,\n)\nfor chunk in reply:\n    if chunk.choices:\n        print(chunk.choices[0].delta.content or "", end="", flush=True)`;
@@ -694,9 +702,80 @@ const code = computed(() => {
   return `curl -N "${base.value}/chat/completions" \\\n  -H "Authorization: Bearer $COLABONE_API_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify({ model: id, messages: [{ role: "user", content: prompt }], max_tokens: 512, stream: true }, null, 2)}'`;
 });
 
+const codexCatalogJson = computed(() => {
+  const ctx = activeContextTokens.value;
+  const compactLimit = codexCompactTokenLimit.value;
+  const truncationLimit = Math.min(10000, Math.max(1024, Math.floor(ctx / 4)));
+  const reasoningLevels = [
+    { effort: "none", description: "No reasoning" },
+    { effort: "low", description: "Light reasoning" },
+    { effort: "medium", description: "Balanced reasoning" },
+    { effort: "high", description: "Deep reasoning" },
+    { effort: "xhigh", description: "Maximum reasoning" },
+  ];
+  const buildEntry = (
+    slug: string,
+    displayName: string,
+    description: string,
+    priority: number,
+  ) => ({
+    slug,
+    display_name: displayName.slice(0, 80),
+    description,
+    default_reasoning_level: "medium",
+    supported_reasoning_levels: reasoningLevels,
+    shell_type: "shell_command",
+    visibility: "list",
+    supported_in_api: true,
+    priority,
+    base_instructions: "You are a helpful coding assistant.",
+    supports_reasoning_summaries: true,
+    default_reasoning_summary: "auto",
+    support_verbosity: false,
+    apply_patch_tool_type: "freeform",
+    prefer_websockets: false,
+    context_window: ctx,
+    auto_compact_token_limit: compactLimit,
+    truncation_policy: { mode: "tokens", limit: truncationLimit },
+    supports_parallel_tool_calls: true,
+    experimental_supported_tools: [],
+    input_modalities: ["text"],
+  });
+  const entries = [
+    buildEntry(
+      COLABONE_AUTO_API_MODEL_ID,
+      COLABONE_AUTO_API_MODEL_ID,
+      "Auto-routes to active ColabOne model",
+      0,
+    ),
+  ];
+  if (
+    activeApiModelId.value &&
+    activeApiModelId.value.toLowerCase() !== COLABONE_AUTO_API_MODEL_ID
+  ) {
+    entries.push(
+      buildEntry(
+        activeApiModelId.value,
+        model.value?.name?.trim() || activeApiModelId.value,
+        "Active ColabOne model",
+        1,
+      ),
+    );
+  }
+  return JSON.stringify({ models: entries }, null, 2);
+});
+
 function onLanguageChange(val: string | number) {
   language.value =
     val === "python" ? "python" : val === "codex" ? "codex" : "curl";
+  if (language.value !== "codex") {
+    codexCatalogOpen.value = false;
+  }
+}
+
+function onCodexCatalogToggle(event: Event) {
+  const el = event.currentTarget as HTMLDetailsElement | null;
+  codexCatalogOpen.value = Boolean(el?.open);
 }
 
 async function act(action: string, payload = {}) {
@@ -877,7 +956,15 @@ async function saveModelId(reset = false) {
 
 async function copy(
   value: string,
-  field: "" | "url" | "key" | "model" | "auto" | "code" | "summary" = "",
+  field:
+    | ""
+    | "url"
+    | "key"
+    | "model"
+    | "auto"
+    | "code"
+    | "codexCatalog"
+    | "summary" = "",
 ) {
   const markCopied = () => {
     if (unmounted) return;
@@ -2189,6 +2276,46 @@ onUnmounted(() => {
           class="co-api-code-block co-sk-reveal"
         />
 
+        <details
+          v-if="language === 'codex' && !props.loading"
+          class="co-api-guide co-codex-catalog-guide"
+          :open="codexCatalogOpen"
+          @toggle="onCodexCatalogToggle"
+        >
+          <summary>{{ t("api.codexCatalogSummary") }}</summary>
+          <template v-if="codexCatalogOpen">
+            <p class="co-field-help co-codex-catalog-help">
+              {{ t("api.codexCatalogDescPrefix") }}
+              <code>{{ COLABONE_AUTO_API_MODEL_ID }}</code>{{ t("api.codexCatalogDescMid") }}
+              <code>~/.codex/colabone-models.json</code>{{ t("api.codexCatalogDescMid2") }}
+              <code>model_catalog_json</code>{{ t("api.codexCatalogDescSuffix") }}
+            </p>
+            <div class="co-codex-catalog-bar">
+              <code>~/.codex/colabone-models.json</code>
+              <AButton
+                size="small"
+                @click="copy(codexCatalogJson, 'codexCatalog')"
+              >
+                <template #icon>
+                  <PhCheck v-if="copiedField === 'codexCatalog'" :size="14" />
+                  <PhCopy v-else :size="14" />
+                </template>
+                {{
+                  copiedField === "codexCatalog"
+                    ? t("common.copied")
+                    : t("api.copyCodexCatalog")
+                }}
+              </AButton>
+            </div>
+            <ColabOneCodeBlock
+              :code="codexCatalogJson"
+              language="json"
+              max-height="240px"
+              class="co-api-code-block"
+            />
+          </template>
+        </details>
+
         <p class="co-field-help">
           {{ t("api.compatSummary") }}
         </p>
@@ -3206,6 +3333,23 @@ onUnmounted(() => {
 
 .co-api-guide li {
   margin: 6px 0;
+}
+
+.co-codex-catalog-guide {
+  margin-bottom: 10px;
+}
+
+.co-codex-catalog-help {
+  margin: 8px 0;
+}
+
+.co-codex-catalog-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
 }
 
 @media (max-width: 1020px) {

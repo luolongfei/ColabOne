@@ -957,13 +957,19 @@ export const koKRMessages: ColabOneMessages = {
   "api.codexHintMid": "로 설정한 뒤 아래 설정을",
   "api.codexHintMid2": " 파일에 추가하면 Codex에서 원격 모델을 바로 사용할 수 있으며",
   "api.codexHintSuffix": " 및 자동 컨텍스트 압축도 지원합니다.",
+  "api.codexCatalogSummary": "Codex에서 colabone/auto 다중 추론 강도 활성화 (models.json)",
+  "api.codexCatalogDescPrefix": "ColabOne의 /v1/models는 로드된 모델과",
+  "api.codexCatalogDescMid": " 모두에 다중 추론 강도 메타데이터를 제공합니다. 사용 중인 Codex 버전이 커스텀 공급자의 원격 목록을 가져오지 않아 기본 강도만 표시된다면 아래 JSON을",
+  "api.codexCatalogDescMid2": "에 저장하고 config.toml(다른 공급자의 기본 모델을 유지하려면 [profiles.colabone])에서 절대 경로로",
+  "api.codexCatalogDescSuffix": "을 설정한 뒤 Codex를 재시작하세요.",
+  "api.copyCodexCatalog": "카탈로그 JSON 복사",
   "api.sdkHintPrefix": "키를 환경 변수",
   "api.sdkHintSuffix":
     "로 설정하면 cURL, OpenAI Python SDK, Codex 또는 모든 OpenAI 호환 클라이언트에서 연결할 수 있습니다.",
   "api.compatSummary":
     "OpenAI Responses API, Chat Completions, 도구 호출(function / custom), Codex 컨텍스트 압축(/v1/responses/compact)을 지원합니다. 이미지·오디오 입력은 미지원이며 단일 인스턴스 순차 큐로 동작해 혼잡 시 409를 반환합니다.",
   "api.endpointsSummary": "엔드포인트 목록 및 제한",
-  "api.endpointModelsDesc": ": 현재 VRAM에 로드된 GGUF 모델 정보를 반환합니다.",
+  "api.endpointModelsDesc": ": 현재 로드된 모델과 colabone/auto 라우팅 별칭(컨텍스트 길이 및 추론 강도 메타데이터 포함)을 반환합니다.",
   "api.endpointResponsesDesc":
     " (및 GET / DELETE /v1/responses/{id}): SSE 스트리밍, 도구 호출, 추론 요약, compaction을 지원하는 OpenAI Responses API (Codex wire_api = \"responses\" 호환).",
   "api.endpointCompactDesc":

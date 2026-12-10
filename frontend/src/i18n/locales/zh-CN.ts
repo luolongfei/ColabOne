@@ -941,12 +941,18 @@ export const zhCNMessages = {
   "api.codexHintMid": "，再将下方配置写入",
   "api.codexHintMid2": "，即可在 Codex 中无缝使用远端模型并支持",
   "api.codexHintSuffix": "与自动上下文压缩。",
+  "api.codexCatalogSummary": "Codex 中为 colabone/auto 解锁多档思考程度（models.json）",
+  "api.codexCatalogDescPrefix": "ColabOne 的 /v1/models 已同时暴露当前模型与",
+  "api.codexCatalogDescMid": "的多档推理元数据；若当前版本 Codex 对自定义提供商未拉取远端目录导致只显示默认档位，可将下方 JSON 保存到",
+  "api.codexCatalogDescMid2": "并在 config.toml（或 [profiles.colabone] 以免覆盖其他内置模型）中以绝对路径配置",
+  "api.codexCatalogDescSuffix": "，然后完全重启 Codex。",
+  "api.copyCodexCatalog": "复制目录 JSON",
   "api.sdkHintPrefix": "先将密钥设置为环境变量",
   "api.sdkHintSuffix": "，即可用 cURL、OpenAI Python SDK、Codex 或任意兼容客户端接入。",
   "api.compatSummary":
     "兼容 OpenAI Responses API、Chat Completions、工具调用（function / custom）与 Codex 上下文压缩（/v1/responses/compact）；暂不支持图像或音频输入。单实例串行处理请求，并发繁忙时返回 409。",
   "api.endpointsSummary": "接口列表与限制",
-  "api.endpointModelsDesc": "：返回当前已装载到显存的 GGUF 模型。",
+  "api.endpointModelsDesc": "：返回当前已装载模型及 colabone/auto 路由别名（含上下文窗口与推理档位元数据）。",
   "api.endpointResponsesDesc":
     "（及 GET / DELETE /v1/responses/{id}）：OpenAI Responses API，支持 SSE 流式、工具调用、推理摘要与 compaction 续写，适配 Codex wire_api = \"responses\"。",
   "api.endpointCompactDesc":
