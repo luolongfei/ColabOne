@@ -1049,3 +1049,51 @@ def test_format_exception_label_redacts_secrets():
     assert "secret_abc_123" not in out
     assert "SuperSecretToken99" not in out
     assert "Bearer ***" in out
+
+
+def test_prefix_hasher_opens_files_with_o_binary_when_available(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+    from server.download import ColabOnePrefixHasher
+
+    payload = b"\x00\x1a\r\n" * 512  # includes Ctrl-Z (0x1A) and CRLF bytes sensitive to Windows text mode
+    partial = tmp_path / "binary.gguf.part"
+    partial.write_bytes(payload)
+    expected = hashlib.sha256(payload).hexdigest()
+
+    native_o_binary = getattr(os, "O_BINARY", 0)
+    expected_o_binary = native_o_binary or 0x8000
+    real_open = os.open
+    seen_flags: list[int] = []
+
+    def tracking_open(path, flags, *args, **kwargs):
+        if Path(path) == partial:
+            seen_flags.append(flags)
+            if not native_o_binary:
+                flags &= ~expected_o_binary
+        return real_open(path, flags, *args, **kwargs)
+
+    if not native_o_binary:
+        monkeypatch.setattr(os, "O_BINARY", expected_o_binary, raising=False)
+    monkeypatch.setattr(os, "open", tracking_open)
+
+    # Chunk mode
+    hasher_chunk = ColabOnePrefixHasher(
+        partial, len(payload), 1024, {0, 1}, ColabOneTask("download")
+    ).start()
+    assert hasher_chunk.finish() == expected
+
+    # Byte-stream mode
+    hasher_byte = ColabOnePrefixHasher(
+        partial,
+        len(payload),
+        1024,
+        set(),
+        ColabOneTask("download"),
+        initial_prefix_bytes=len(payload),
+        byte_mode=True,
+    ).start()
+    assert hasher_byte.finish() == expected
+
+    assert len(seen_flags) == 2
+    assert all((flags & expected_o_binary) == expected_o_binary for flags in seen_flags)

@@ -830,7 +830,9 @@ class ColabOnePrefixHasher:
                         return
                     idx = self._next_idx
                 if fd is None:
-                    fd = os.open(self.path, os.O_RDONLY)
+                    fd = os.open(
+                        self.path, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                    )
                 start = idx * self.chunk
                 length = min(self.chunk, self.size - start)
                 pos = start
@@ -880,7 +882,9 @@ class ColabOnePrefixHasher:
                     if self._hashed_bytes >= target_limit:
                         return
                 if fd is None:
-                    fd = os.open(self.path, os.O_RDONLY)
+                    fd = os.open(
+                        self.path, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                    )
                 while self._hashed_bytes < target_limit:
                     if self._should_stop():
                         return
