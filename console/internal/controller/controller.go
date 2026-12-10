@@ -2575,6 +2575,30 @@ func (c *ColabOneController) runtimeSupportsAPIAliases(endpoint string) bool {
 	return !asBool(rt["upgrade_available"])
 }
 
+func (c *ColabOneController) runtimeSupportsMultiEngine(endpoint string) bool {
+	activeEP := c.activeEndpoint()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var rt map[string]any
+	if endpoint == "" || endpoint == activeEP {
+		rt = asMap(c.data["runtime"])
+	} else if st := c.instanceStates[endpoint]; st != nil {
+		rt = st.Runtime
+	} else if curRT := asMap(c.data["runtime"]); asString(curRT["id"]) == endpoint {
+		rt = curRT
+	}
+	if rt == nil {
+		return false
+	}
+	if runtimeSupportsCapability(rt, "llm_multi_engine") {
+		return true
+	}
+	if len(asAnySlice(rt["capabilities"])) > 0 {
+		return false
+	}
+	return !asBool(rt["upgrade_available"])
+}
+
 func (c *ColabOneController) hasRemoteCapability(capability string) bool {
 	if capability == "" {
 		return false
@@ -2708,11 +2732,23 @@ func extractRestoreModelOptions(raw any) map[string]any {
 		return map[string]any{}
 	}
 	out := make(map[string]any)
-	if ctxLen, ok := asExactInt(m["context_length"]); ok && ctxLen >= 512 && ctxLen <= 262144 {
+	if ctxLen, ok := asExactInt(m["context_length"]); ok && ctxLen >= 512 && ctxLen <= 1048576 {
 		out["context_length"] = ctxLen
 	}
 	if temp, ok := asFloat(m["temperature"]); ok && temp >= 0 && temp <= 2 {
 		out["temperature"] = temp
+	}
+	switch engine := strings.ToLower(strings.TrimSpace(asString(m["engine"]))); engine {
+	case "auto", "seppia", "sglang", "llama_cpp":
+		out["engine"] = engine
+	}
+	switch specMode := strings.ToLower(strings.TrimSpace(asString(m["speculative_mode"]))); specMode {
+	case "auto", "dflash2", "mtp", "off":
+		out["speculative_mode"] = specMode
+	}
+	switch kvMode := strings.ToLower(strings.TrimSpace(asString(m["kv_cache_mode"]))); kvMode {
+	case "auto", "bf16", "q8_0", "seal4", "seal2", "q4_0":
+		out["kv_cache_mode"] = kvMode
 	}
 	return out
 }
@@ -5152,8 +5188,64 @@ func (c *ColabOneController) ReleaseAll(ctx context.Context, planID string, forc
 // Model library, API IDs, common repos, and workflow sync helpers
 // ---------------------------------------------------------------------------
 
+var colabOneMultiEngineSpecFields = []string{
+	"format",
+	"engine",
+	"speculative_mode",
+	"kv_cache_mode",
+	"drafter_id",
+}
+
+const colabOneLegacySafetensorsUpgradeHint = "当前远端服务版本暂不支持 Safetensors 格式，请先在「远端设备」升级远端服务"
+
+func isRemoteModelSchemaReject(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	status := httpStatusCode(err)
+	return status == 400 || status == 422 ||
+		strings.Contains(msg, "api_id") ||
+		strings.Contains(msg, "extra_forbidden") ||
+		strings.Contains(msg, "extra inputs are not permitted") ||
+		strings.Contains(msg, "http 400") ||
+		strings.Contains(msg, "http 422")
+}
+
+func stripMapKeys(src map[string]any, keys ...string) map[string]any {
+	drop := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		drop[k] = struct{}{}
+	}
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		if _, omit := drop[k]; !omit {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func hasAnyMapKey(m map[string]any, keys []string) bool {
+	for _, k := range keys {
+		if _, ok := m[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *ColabOneController) postRemoteModel(ctx context.Context, spec map[string]any, endpoint string) (any, error) {
 	payload := deepCopyMap(spec)
+	isSafetensors := strings.EqualFold(strings.TrimSpace(asString(payload["format"])), "safetensors")
+	if !c.runtimeSupportsMultiEngine(endpoint) {
+		if isSafetensors {
+			return nil, errors.New(colabOneLegacySafetensorsUpgradeHint)
+		}
+		for _, k := range colabOneMultiEngineSpecFields {
+			delete(payload, k)
+		}
+	}
 	if !c.runtimeSupportsAPIAliases(endpoint) {
 		delete(payload, "api_id")
 	}
@@ -5161,21 +5253,30 @@ func (c *ColabOneController) postRemoteModel(ctx context.Context, spec map[strin
 	if err == nil {
 		return res, nil
 	}
+	if !isRemoteModelSchemaReject(err) {
+		return nil, err
+	}
+	if isSafetensors {
+		return nil, errors.New(colabOneLegacySafetensorsUpgradeHint)
+	}
 	msg := strings.ToLower(err.Error())
-	status := httpStatusCode(err)
-	isSchemaReject := status == 400 || status == 422 ||
-		strings.Contains(msg, "api_id") ||
-		strings.Contains(msg, "extra_forbidden") ||
-		strings.Contains(msg, "extra inputs are not permitted") ||
-		strings.Contains(msg, "http 400") ||
-		strings.Contains(msg, "http 422")
-	if _, hasAPIID := payload["api_id"]; hasAPIID && isSchemaReject {
-		legacyPayload := make(map[string]any, len(payload))
-		for k, v := range payload {
-			if k != "api_id" {
-				legacyPayload[k] = v
-			}
+	hasMultiEngine := hasAnyMapKey(payload, colabOneMultiEngineSpecFields)
+	_, hasAPIID := payload["api_id"]
+	if hasMultiEngine && !strings.Contains(msg, "api_id") {
+		withoutMultiEngine := stripMapKeys(payload, colabOneMultiEngineSpecFields...)
+		res, retryErr := c.remote(ctx, "POST", "models", withoutMultiEngine, endpoint, 0)
+		if retryErr == nil {
+			return res, nil
 		}
+		if hasAPIID && isRemoteModelSchemaReject(retryErr) {
+			legacyPayload := stripMapKeys(withoutMultiEngine, "api_id")
+			return c.remote(ctx, "POST", "models", legacyPayload, endpoint, 0)
+		}
+		return nil, retryErr
+	}
+	if hasAPIID || hasMultiEngine {
+		dropKeys := append([]string{"api_id"}, colabOneMultiEngineSpecFields...)
+		legacyPayload := stripMapKeys(payload, dropKeys...)
 		return c.remote(ctx, "POST", "models", legacyPayload, endpoint, 0)
 	}
 	return nil, err

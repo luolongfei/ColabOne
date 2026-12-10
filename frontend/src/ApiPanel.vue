@@ -308,6 +308,50 @@ const base = computed(() =>
 );
 const activeApiModelId = computed(() => colabOneModelApiId(model.value));
 const activeQuantTag = computed(() => colabOneModelQuantTag(model.value));
+const activeLlmEngine = computed(() =>
+  props.state.runtime.state === "stopped"
+    ? null
+    : props.state.runtime.llm_engine || null,
+);
+const activeLlmEngineName = computed(() => {
+  const eng = activeLlmEngine.value;
+  if (!eng?.id) return "";
+  if (eng.label) return eng.label;
+  if (eng.id === "seppia") return "Seppia";
+  if (eng.id === "sglang") return "SGLang";
+  return "llama.cpp";
+});
+const activeLlmEngineColor = computed(() => {
+  const id = activeLlmEngine.value?.id;
+  if (id === "seppia") return "magenta";
+  if (id === "sglang") return "cyan";
+  return "blue";
+});
+const activeLlmSpecLabel = computed(() => {
+  const mode = activeLlmEngine.value?.speculative_mode;
+  if (mode === "dflash2") return t("models.specOptionDflash2");
+  if (mode === "hybrid") return "Hybrid";
+  if (mode === "mtp") return t("models.specOptionMtp");
+  return "";
+});
+const activeLlmAttnLabel = computed(() => {
+  const attn = activeLlmEngine.value?.attention_backend;
+  if (attn === "fa3") return "FA3";
+  if (attn === "flashinfer") return "FlashInfer";
+  return "";
+});
+const activeLlmKvLabel = computed(() => {
+  const kv = activeLlmEngine.value?.kv_cache_mode;
+  if (!kv || kv === "auto") return "";
+  const map: Record<string, string> = {
+    bf16: "BF16",
+    q8_0: "Q8_0",
+    seal4: "SealKV 4-bit",
+    seal2: "SealKV 2-bit",
+    q4_0: "Q4_0",
+  };
+  return t("api.engineKvTag", { mode: map[kv] || kv.toUpperCase() });
+});
 const isLegacyRemoteAliasService = computed(
   () =>
     ready.value &&
@@ -1103,6 +1147,53 @@ onUnmounted(() => {
               >
                 {{ activeQuantTag }}
               </ATag>
+              <ATag
+                v-if="activeLlmEngineName"
+                :color="activeLlmEngineColor"
+                :bordered="false"
+                class="co-api-model-spec-tag"
+              >
+                {{ activeLlmEngineName }}
+              </ATag>
+              <ATag
+                v-if="activeLlmEngine?.id === 'sglang'"
+                color="geekblue"
+                :bordered="false"
+                class="co-api-model-spec-tag"
+              >
+                {{ t("api.engineRadixTag") }}
+              </ATag>
+              <ATag
+                v-if="activeLlmAttnLabel"
+                color="geekblue"
+                :bordered="false"
+                class="co-api-model-spec-tag co-mono"
+              >
+                {{ activeLlmAttnLabel }}
+              </ATag>
+              <ATag
+                v-if="activeLlmSpecLabel"
+                color="gold"
+                :bordered="false"
+                class="co-api-model-spec-tag"
+              >
+                {{ activeLlmSpecLabel }}
+              </ATag>
+              <ATag
+                v-if="activeLlmKvLabel"
+                :bordered="false"
+                class="co-api-model-spec-tag co-mono"
+              >
+                {{ activeLlmKvLabel }}
+              </ATag>
+              <ATag
+                v-if="activeLlmEngine?.moe_cache_mib && activeLlmEngine.moe_cache_mib > 0"
+                color="purple"
+                :bordered="false"
+                class="co-api-model-spec-tag co-tabular"
+              >
+                {{ t("api.engineMoeCacheTag", { mib: activeLlmEngine.moe_cache_mib }) }}
+              </ATag>
             </template>
             <template v-else-if="activeModelTask">
               <strong class="co-api-model-name">
@@ -1151,6 +1242,17 @@ onUnmounted(() => {
                     })
                   }}
                 </span>
+              </template>
+              <template v-if="activeLlmEngine?.fallback_reason">
+                <span class="co-sep-dot">·</span>
+                <ATag color="warning" :bordered="false" class="co-api-model-spec-tag">
+                  {{
+                    t("api.engineFallbackNotice", {
+                      engine: activeLlmEngineName,
+                      reason: tb(activeLlmEngine.fallback_reason),
+                    })
+                  }}
+                </ATag>
               </template>
             </template>
             <template v-else-if="activeModelTask">

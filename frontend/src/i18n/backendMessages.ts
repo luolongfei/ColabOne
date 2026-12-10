@@ -20352,6 +20352,134 @@ const PATTERN_RULES: PatternRule[] = [
       }
     },
   },
+  {
+    when: (s) => s.startsWith("模型加载成功，远端 "),
+    re: /^模型加载成功，远端 (.+) 推理服务已就绪$/,
+    format: (m, locale) => {
+      const engine = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Model loaded; remote ${engine} inference server is ready`;
+        case "zh-TW":
+          return `模型載入成功，遠端 ${engine} 推論服務已就緒`;
+        case "zh-HK":
+          return `模型載入成功，遠端 ${engine} 推理服務已就緒`;
+        case "ja-JP":
+          return `モデルの読み込みが完了し、リモート ${engine} 推論サーバーが起動しました`;
+        case "ko-KR":
+          return `모델 로드 완료, 원격 ${engine} 추론 서버가 준비되었습니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("通过 ") && s.endsWith(" 加载到远端显存"),
+    re: /^通过 (.+) 加载到远端显存$/,
+    format: (m, locale) => {
+      const engine = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Loading into remote VRAM via ${engine}`;
+        case "zh-TW":
+          return `透過 ${engine} 載入至遠端 VRAM`;
+        case "zh-HK":
+          return `透過 ${engine} 載入至遠端 VRAM`;
+        case "ja-JP":
+          return `${engine} でリモート VRAM に読み込み中`;
+        case "ko-KR":
+          return `${engine} 엔진으로 원격 VRAM에 로드 중`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("安装远端 ") && s.endsWith(" 推理引擎"),
+    re: /^安装远端 (.+) 推理引擎$/,
+    format: (m, locale) => {
+      const engine = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Installing remote ${engine} inference engine`;
+        case "zh-TW":
+          return `安裝遠端 ${engine} 推論引擎`;
+        case "zh-HK":
+          return `安裝遠端 ${engine} 推理引擎`;
+        case "ja-JP":
+          return `リモート ${engine} 推論エンジンをインストール中`;
+        case "ko-KR":
+          return `원격 ${engine} 추론 엔진 설치 중`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("安装远端 SGLang ") && s.endsWith(" 推理环境"),
+    re: /^安装远端 SGLang (.+) 推理环境$/,
+    format: (m, locale) => {
+      const tag = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Installing remote SGLang ${tag} inference environment`;
+        case "zh-TW":
+          return `安裝遠端 SGLang ${tag} 推論環境`;
+        case "zh-HK":
+          return `安裝遠端 SGLang ${tag} 推理環境`;
+        case "ja-JP":
+          return `リモート SGLang ${tag} 推論環境をインストール中`;
+        case "ko-KR":
+          return `원격 SGLang ${tag} 추론 환경 설치 중`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.includes("未能完成装载（") && s.includes("自动无缝回退至 "),
+    re: /^(.+) 未能完成装载（(.+)），自动无缝回退至 (.+)[….]*$/,
+    format: (m, locale) => {
+      const fromEngine = m[1];
+      const reason = translateInner(m[2], locale);
+      const toEngine = m[3];
+      switch (locale) {
+        case "en-US":
+          return `${fromEngine} could not finish loading (${reason}); seamlessly falling back to ${toEngine}...`;
+        case "zh-TW":
+          return `${fromEngine} 未能完成載入（${reason}），自動無縫回退至 ${toEngine}…`;
+        case "zh-HK":
+          return `${fromEngine} 未能完成載入（${reason}），自動無縫回退至 ${toEngine}…`;
+        case "ja-JP":
+          return `${fromEngine} のロードに失敗しました（${reason}）。${toEngine} へ自動フォールバック中…`;
+        case "ko-KR":
+          return `${fromEngine} 로드 실패 (${reason}), ${toEngine} 엔진으로 자동 폴백 중...`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("模型加载失败（推理进程已退出，退出码 "),
+    re: /^模型加载失败（推理进程已退出，退出码 (-?\d+)）$/,
+    format: (m, locale) => {
+      const code = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Model load failed (inference process exited with code ${code})`;
+        case "zh-TW":
+          return `模型載入失敗（推論處理程序已結束，結束代碼 ${code}）`;
+        case "zh-HK":
+          return `模型載入失敗（推理進程已結束，退出碼 ${code}）`;
+        case "ja-JP":
+          return `モデルの読み込みに失敗しました（推論プロセスが終了コード ${code} で終了）`;
+        case "ko-KR":
+          return `모델 로드 실패 (추론 프로세스 종료 코드 ${code})`;
+        default:
+          return m[0];
+      }
+    },
+  },
 ];
 
 function translateNotificationChannelName(

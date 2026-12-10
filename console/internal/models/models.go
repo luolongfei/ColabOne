@@ -144,17 +144,49 @@ var (
 		"role":     {},
 	}
 	allowedModelSpecKeys = map[string]struct{}{
-		"id":             {},
-		"api_id":         {},
-		"name":           {},
-		"description":    {},
-		"min_vram_mib":   {},
-		"context_length": {},
-		"temperature":    {},
-		"cpu_moe_layers": {},
-		"source":         {},
-		"kind":           {},
-		"files":          {},
+		"id":               {},
+		"api_id":           {},
+		"name":             {},
+		"description":      {},
+		"min_vram_mib":     {},
+		"context_length":   {},
+		"temperature":      {},
+		"cpu_moe_layers":   {},
+		"format":           {},
+		"engine":           {},
+		"speculative_mode": {},
+		"kv_cache_mode":    {},
+		"drafter_id":       {},
+		"source":           {},
+		"kind":             {},
+		"files":            {},
+	}
+	safetensorsConfigSuffixes = []string{
+		".json", ".txt", ".model", ".jinja", ".tiktoken", ".vocab", ".bpe", ".py",
+	}
+	validModelFormats = map[string]struct{}{
+		"gguf":        {},
+		"safetensors": {},
+	}
+	validEngineChoices = map[string]struct{}{
+		"auto":      {},
+		"seppia":    {},
+		"sglang":    {},
+		"llama_cpp": {},
+	}
+	validSpeculativeChoices = map[string]struct{}{
+		"auto":    {},
+		"dflash2": {},
+		"mtp":     {},
+		"off":     {},
+	}
+	validKvCacheChoices = map[string]struct{}{
+		"auto":  {},
+		"bf16":  {},
+		"q8_0":  {},
+		"seal4": {},
+		"seal2": {},
+		"q4_0":  {},
 	}
 )
 
@@ -203,17 +235,33 @@ func (f *ColabOneModelFile) Validate() error {
 	if !commitSHARe.MatchString(f.Revision) {
 		return errors.New("模型必须固定到完整 commit SHA")
 	}
-	if !isValidRelativeGGUFPath(f.Path) {
+	if !isValidRelativeModelPath(f.Path, true) {
 		return errors.New("模型文件路径不合法")
 	}
 	if f.Size <= 0 {
 		return errors.New("文件大小必须大于 0")
 	}
-	if !sha256HexRe.MatchString(f.SHA256) {
-		return errors.New("文件需要可信的 SHA-256")
-	}
-	f.SHA256 = strings.ToLower(f.SHA256)
-	if f.Role != "model" && f.Role != "shard" {
+	lowPath := strings.ToLower(f.Path)
+	switch f.Role {
+	case "model", "shard", "drafter":
+		if !sha256HexRe.MatchString(f.SHA256) {
+			return errors.New("文件需要可信的 SHA-256")
+		}
+		f.SHA256 = strings.ToLower(f.SHA256)
+		if !strings.HasSuffix(lowPath, ".gguf") && !strings.HasSuffix(lowPath, ".safetensors") {
+			return errors.New("模型文件路径不合法")
+		}
+	case "config":
+		if f.SHA256 != "" {
+			if !sha256HexRe.MatchString(f.SHA256) {
+				return errors.New("文件需要可信的 SHA-256")
+			}
+			f.SHA256 = strings.ToLower(f.SHA256)
+		}
+		if !hasSafetensorsConfigSuffix(lowPath) {
+			return errors.New("模型文件路径不合法")
+		}
+	default:
 		return errors.New("聊天模型只能包含 GGUF 模型和分片")
 	}
 	return nil
@@ -268,29 +316,38 @@ func (f *ColabOneModelFile) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// ColabOneModelSpec is the data-only manifest describing a chat GGUF model.
+// ColabOneModelSpec is the data-only manifest describing a chat GGUF or Safetensors model.
 type ColabOneModelSpec struct {
-	ID            string              `json:"id"`
-	APIID         string              `json:"api_id"`
-	Name          string              `json:"name"`
-	Description   string              `json:"description"`
-	MinVRAMMib    int                 `json:"min_vram_mib"`
-	ContextLength int                 `json:"context_length"`
-	Temperature   float64             `json:"temperature"`
-	CPUMoELayers  int                 `json:"cpu_moe_layers"`
-	Source        string              `json:"source"`
-	Kind          string              `json:"kind"`
-	Files         []ColabOneModelFile `json:"files"`
+	ID              string              `json:"id"`
+	APIID           string              `json:"api_id"`
+	Name            string              `json:"name"`
+	Description     string              `json:"description"`
+	MinVRAMMib      int                 `json:"min_vram_mib"`
+	ContextLength   int                 `json:"context_length"`
+	Temperature     float64             `json:"temperature"`
+	CPUMoELayers    int                 `json:"cpu_moe_layers"`
+	Format          string              `json:"format,omitempty"`
+	Engine          string              `json:"engine,omitempty"`
+	SpeculativeMode string              `json:"speculative_mode,omitempty"`
+	KvCacheMode     string              `json:"kv_cache_mode,omitempty"`
+	DrafterID       string              `json:"drafter_id,omitempty"`
+	Source          string              `json:"source"`
+	Kind            string              `json:"kind"`
+	Files           []ColabOneModelFile `json:"files"`
 }
 
 // NewColabOneModelSpec constructs a ColabOneModelSpec initialized with
 // Pydantic-equivalent default field values (including Temperature = 0.7).
 func NewColabOneModelSpec() ColabOneModelSpec {
 	return ColabOneModelSpec{
-		ContextLength: defaultContextLength,
-		Temperature:   defaultTemperature,
-		Source:        defaultSource,
-		Kind:          defaultKind,
+		ContextLength:   defaultContextLength,
+		Temperature:     defaultTemperature,
+		Format:          "gguf",
+		Engine:          "auto",
+		SpeculativeMode: "auto",
+		KvCacheMode:     "auto",
+		Source:          defaultSource,
+		Kind:            defaultKind,
 	}
 }
 
@@ -302,6 +359,18 @@ func (s *ColabOneModelSpec) ApplyDefaults() {
 	}
 	if s.ContextLength == 0 {
 		s.ContextLength = defaultContextLength
+	}
+	if s.Format == "" {
+		s.Format = "gguf"
+	}
+	if s.Engine == "" {
+		s.Engine = "auto"
+	}
+	if s.SpeculativeMode == "" {
+		s.SpeculativeMode = "auto"
+	}
+	if s.KvCacheMode == "" {
+		s.KvCacheMode = "auto"
 	}
 	if s.Source == "" {
 		s.Source = defaultSource
@@ -346,14 +415,41 @@ func (s *ColabOneModelSpec) Validate() error {
 	if s.MinVRAMMib < 0 {
 		return errors.New("最小显存要求不能为负数")
 	}
-	if s.ContextLength < 512 || s.ContextLength > 262144 {
-		return errors.New("上下文长度需在 512 到 262144 之间")
+	if s.ContextLength < 512 || s.ContextLength > 1048576 {
+		return errors.New("上下文长度需在 512 到 1048576 之间")
 	}
 	if math.IsNaN(s.Temperature) || math.IsInf(s.Temperature, 0) || s.Temperature < 0 || s.Temperature > 2 {
 		return errors.New("采样温度需在 0 到 2 之间")
 	}
 	if s.CPUMoELayers < 0 || s.CPUMoELayers > 256 {
 		return errors.New("CPU MoE 层数需在 0 到 256 之间")
+	}
+	if s.Format == "" {
+		s.Format = "gguf"
+	}
+	if _, ok := validModelFormats[s.Format]; !ok {
+		return errors.New("模型格式仅支持 gguf 或 safetensors")
+	}
+	if s.Engine == "" {
+		s.Engine = "auto"
+	}
+	if _, ok := validEngineChoices[s.Engine]; !ok {
+		return errors.New("推理引擎配置不受支持")
+	}
+	if s.SpeculativeMode == "" {
+		s.SpeculativeMode = "auto"
+	}
+	if _, ok := validSpeculativeChoices[s.SpeculativeMode]; !ok {
+		return errors.New("投机解码模式不受支持")
+	}
+	if s.KvCacheMode == "" {
+		s.KvCacheMode = "auto"
+	}
+	if _, ok := validKvCacheChoices[s.KvCacheMode]; !ok {
+		return errors.New("KV 缓存精度模式不受支持")
+	}
+	if utf8.RuneCountInString(s.DrafterID) > 80 {
+		return errors.New("草稿模型 ID 长度不能超过 80")
 	}
 	if s.Kind != "chat" {
 		return errors.New("模型类型仅支持 chat")
@@ -367,10 +463,12 @@ func (s *ColabOneModelSpec) Validate() error {
 		}
 	}
 	modelCount := 0
+	var entryFile ColabOneModelFile
 	seenPaths := make(map[string]struct{}, len(s.Files))
 	for _, f := range s.Files {
 		if f.Role == "model" {
 			modelCount++
+			entryFile = f
 		}
 		seenPaths[f.Path] = struct{}{}
 	}
@@ -379,6 +477,21 @@ func (s *ColabOneModelSpec) Validate() error {
 	}
 	if len(seenPaths) != len(s.Files) {
 		return errors.New("文件路径重复")
+	}
+	if s.Format == "safetensors" {
+		if !strings.HasSuffix(strings.ToLower(entryFile.Path), ".safetensors") {
+			return errors.New("Safetensors 模型入口必须为 .safetensors 文件")
+		}
+		for _, f := range s.Files {
+			low := strings.ToLower(f.Path)
+			if (f.Role == "model" || f.Role == "shard") && !strings.HasSuffix(low, ".safetensors") {
+				return errors.New("Safetensors 模型权重分片必须为 .safetensors 文件")
+			}
+			if f.Role == "config" && !hasSafetensorsConfigSuffix(low) {
+				return errors.New("Safetensors 配置文件类型不受支持")
+			}
+		}
+		return nil
 	}
 	for _, f := range s.Files {
 		if (f.Role != "model" && f.Role != "shard") || !strings.HasSuffix(strings.ToLower(f.Path), ".gguf") {
@@ -406,10 +519,14 @@ func (s *ColabOneModelSpec) UnmarshalJSON(data []byte) error {
 		}
 	}
 	tmp := ColabOneModelSpec{
-		ContextLength: defaultContextLength,
-		Temperature:   defaultTemperature,
-		Source:        defaultSource,
-		Kind:          defaultKind,
+		ContextLength:   defaultContextLength,
+		Temperature:     defaultTemperature,
+		Format:          "gguf",
+		Engine:          "auto",
+		SpeculativeMode: "auto",
+		KvCacheMode:     "auto",
+		Source:          defaultSource,
+		Kind:            defaultKind,
 	}
 	for k, raw := range rawMap {
 		if k == "api_id" {
@@ -441,6 +558,16 @@ func (s *ColabOneModelSpec) UnmarshalJSON(data []byte) error {
 			err = json.Unmarshal(raw, &tmp.Temperature)
 		case "cpu_moe_layers":
 			err = json.Unmarshal(raw, &tmp.CPUMoELayers)
+		case "format":
+			err = json.Unmarshal(raw, &tmp.Format)
+		case "engine":
+			err = json.Unmarshal(raw, &tmp.Engine)
+		case "speculative_mode":
+			err = json.Unmarshal(raw, &tmp.SpeculativeMode)
+		case "kv_cache_mode":
+			err = json.Unmarshal(raw, &tmp.KvCacheMode)
+		case "drafter_id":
+			err = json.Unmarshal(raw, &tmp.DrafterID)
 		case "source":
 			err = json.Unmarshal(raw, &tmp.Source)
 		case "kind":
@@ -748,7 +875,8 @@ func ParseHFInput(repoOrURL, filename, revision string) (string, string, string)
 		}
 		if match[3] != "" && fn == "" {
 			candidate := percentUnescape(match[3])
-			if strings.HasSuffix(strings.ToLower(candidate), ".gguf") {
+			lowCand := strings.ToLower(candidate)
+			if strings.HasSuffix(lowCand, ".gguf") || strings.HasSuffix(lowCand, ".safetensors") {
 				fn = candidate
 			}
 		}
@@ -915,7 +1043,7 @@ func ResolveImport(ctx context.Context, opts ColabOneResolveImportOptions) (*Col
 		isAuxFn = isAuxiliaryGGUF
 	}
 
-	if isAuxFn(filename) {
+	if strings.HasSuffix(strings.ToLower(filename), ".gguf") && isAuxFn(filename) {
 		return nil, errors.New("该文件是量化校准或辅助文件，不是可直接装载的模型权重")
 	}
 
@@ -949,60 +1077,162 @@ func ResolveImport(ctx context.Context, opts ColabOneResolveImportOptions) (*Col
 		}
 	}
 
-	selected := []string{filename}
-	if match := shardFilenameRe.FindStringSubmatch(filename); len(match) == 3 {
-		count, convErr := strconv.Atoi(match[2])
-		if convErr != nil || count < 1 || count > 128 {
-			return nil, errors.New("分片数量需在 1 到 128 之间")
-		}
-		suffix := filename[len(filename)-5:]
-		selected = make([]string, 0, count)
-		for i := 1; i <= count; i++ {
-			selected = append(selected, fmt.Sprintf("%s-%05d-of-%05d%s", match[1], i, count, suffix))
-		}
-	}
-
 	commitSHA := stringFromAny(info["sha"])
-	files := make([]ColabOneModelFile, 0, len(selected))
-	for _, name := range selected {
-		item := siblings[name]
-		var lfs map[string]any
-		if item != nil {
-			if rawLFS, ok := item["lfs"].(map[string]any); ok {
-				lfs = rawLFS
+	isSafetensorsImport := strings.HasSuffix(strings.ToLower(filename), ".safetensors")
+	var files []ColabOneModelFile
+	var entryPath string
+	var quant string
+	modelFormat := "gguf"
+
+	if isSafetensorsImport {
+		weightPaths, configPaths := hub.CollectSafetensorsCheckpointFiles(siblings)
+		foundEntry := false
+		for _, wp := range weightPaths {
+			if wp == filename {
+				foundEntry = true
+				break
 			}
 		}
-		var size int64
-		var sha string
-		if lfs != nil {
-			if num, ok := lfs["size"].(json.Number); ok {
-				if parsed, nerr := num.Int64(); nerr == nil {
-					size = parsed
+		if len(weightPaths) == 0 || !foundEntry {
+			return nil, errors.New("未在仓库中找到完整的 Safetensors 权重分片与配置文件")
+		}
+		if len(weightPaths)+len(configPaths) > 128 {
+			return nil, errors.New("模型文件数量超过 128 个上限")
+		}
+		files = make([]ColabOneModelFile, 0, len(weightPaths)+len(configPaths))
+		for idx, name := range weightPaths {
+			item := siblings[name]
+			var lfs map[string]any
+			if item != nil {
+				if rawLFS, ok := item["lfs"].(map[string]any); ok {
+					lfs = rawLFS
 				}
 			}
-			if s, ok := lfs["sha256"].(string); ok {
-				sha = s
+			var size int64
+			var sha string
+			if lfs != nil {
+				if num, ok := lfs["size"].(json.Number); ok {
+					if parsed, nerr := num.Int64(); nerr == nil {
+						size = parsed
+					}
+				}
+				if s, ok := lfs["sha256"].(string); ok {
+					sha = s
+				}
+			}
+			role := "shard"
+			if idx == 0 {
+				role = "model"
+			}
+			mf := ColabOneModelFile{
+				Repo:     repo,
+				Revision: commitSHA,
+				Path:     name,
+				Size:     size,
+				SHA256:   sha,
+				Role:     role,
+			}
+			if err := mf.Validate(); err != nil {
+				return nil, err
+			}
+			files = append(files, mf)
+		}
+		for _, name := range configPaths {
+			item := siblings[name]
+			var size int64
+			var sha string
+			if item != nil {
+				if rawLFS, ok := item["lfs"].(map[string]any); ok {
+					if num, ok := rawLFS["size"].(json.Number); ok {
+						if parsed, nerr := num.Int64(); nerr == nil {
+							size = parsed
+						}
+					}
+					if s, ok := rawLFS["sha256"].(string); ok {
+						sha = s
+					}
+				}
+				if size == 0 {
+					if num, ok := item["size"].(json.Number); ok {
+						if parsed, nerr := num.Int64(); nerr == nil {
+							size = parsed
+						}
+					}
+				}
+			}
+			mf := ColabOneModelFile{
+				Repo:     repo,
+				Revision: commitSHA,
+				Path:     name,
+				Size:     size,
+				SHA256:   sha,
+				Role:     "config",
+			}
+			if err := mf.Validate(); err != nil {
+				return nil, err
+			}
+			files = append(files, mf)
+		}
+		entryPath = weightPaths[0]
+		quant = hub.InferSafetensorsQuantization(repo, entryPath)
+		modelFormat = "safetensors"
+	} else {
+		selected := []string{filename}
+		if match := shardFilenameRe.FindStringSubmatch(filename); len(match) == 3 {
+			count, convErr := strconv.Atoi(match[2])
+			if convErr != nil || count < 1 || count > 128 {
+				return nil, errors.New("分片数量需在 1 到 128 之间")
+			}
+			suffix := filename[len(filename)-5:]
+			selected = make([]string, 0, count)
+			for i := 1; i <= count; i++ {
+				selected = append(selected, fmt.Sprintf("%s-%05d-of-%05d%s", match[1], i, count, suffix))
 			}
 		}
-		role := "shard"
-		if len(files) == 0 {
-			role = "model"
+
+		files = make([]ColabOneModelFile, 0, len(selected))
+		for _, name := range selected {
+			item := siblings[name]
+			var lfs map[string]any
+			if item != nil {
+				if rawLFS, ok := item["lfs"].(map[string]any); ok {
+					lfs = rawLFS
+				}
+			}
+			var size int64
+			var sha string
+			if lfs != nil {
+				if num, ok := lfs["size"].(json.Number); ok {
+					if parsed, nerr := num.Int64(); nerr == nil {
+						size = parsed
+					}
+				}
+				if s, ok := lfs["sha256"].(string); ok {
+					sha = s
+				}
+			}
+			role := "shard"
+			if len(files) == 0 {
+				role = "model"
+			}
+			mf := ColabOneModelFile{
+				Repo:     repo,
+				Revision: commitSHA,
+				Path:     name,
+				Size:     size,
+				SHA256:   sha,
+				Role:     role,
+			}
+			if err := mf.Validate(); err != nil {
+				return nil, err
+			}
+			files = append(files, mf)
 		}
-		mf := ColabOneModelFile{
-			Repo:     repo,
-			Revision: commitSHA,
-			Path:     name,
-			Size:     size,
-			SHA256:   sha,
-			Role:     role,
-		}
-		if err := mf.Validate(); err != nil {
-			return nil, err
-		}
-		files = append(files, mf)
+		entryPath = selected[0]
+		quant = extractQuantFn(entryPath)
 	}
 
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s@%s:%s", repo, commitSHA, selected[0])))
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s@%s:%s", repo, commitSHA, entryPath)))
 	identity := hex.EncodeToString(sum[:])[:16]
 
 	displayName := truncateRunes(strings.TrimSpace(opts.CustomName), 200)
@@ -1011,25 +1241,28 @@ func ResolveImport(ctx context.Context, opts ColabOneResolveImportOptions) (*Col
 		displayName = repoParts[len(repoParts)-1]
 	}
 
-	quant := extractQuantFn(selected[0])
-	description := selected[0]
+	description := entryPath
 	if quant != "" && quant != "GGUF" {
-		description = quant + " · " + selected[0]
+		description = quant + " · " + entryPath
 	}
-	defaultAPIID := DefaultAPIModelID(repo, selected[0], displayName)
+	defaultAPIID := DefaultAPIModelID(repo, entryPath, displayName)
 
 	spec := &ColabOneModelSpec{
-		ID:            "hf-" + identity,
-		APIID:         defaultAPIID,
-		Name:          displayName,
-		Description:   description,
-		MinVRAMMib:    0,
-		ContextLength: defaultContextLength,
-		Temperature:   defaultTemperature,
-		CPUMoELayers:  0,
-		Source:        defaultSource,
-		Kind:          defaultKind,
-		Files:         files,
+		ID:              "hf-" + identity,
+		APIID:           defaultAPIID,
+		Name:            displayName,
+		Description:     description,
+		MinVRAMMib:      0,
+		ContextLength:   defaultContextLength,
+		Temperature:     defaultTemperature,
+		CPUMoELayers:    0,
+		Format:          modelFormat,
+		Engine:          "auto",
+		SpeculativeMode: "auto",
+		KvCacheMode:     "auto",
+		Source:          defaultSource,
+		Kind:            defaultKind,
+		Files:           files,
 	}
 	if err := spec.Validate(); err != nil {
 		return nil, err
@@ -1200,14 +1433,34 @@ func isValidHFRepo(repo string) bool {
 	return true
 }
 
+func hasSafetensorsConfigSuffix(low string) bool {
+	for _, suf := range safetensorsConfigSuffixes {
+		if strings.HasSuffix(low, suf) {
+			return true
+		}
+	}
+	return false
+}
+
 func isValidRelativeGGUFPath(p string) bool {
+	return isValidRelativeModelPath(p, false)
+}
+
+func isValidRelativeModelPath(p string, allowNonGGUF bool) bool {
 	if p == "" ||
 		strings.HasPrefix(p, "/") ||
 		strings.Contains(p, ":") ||
 		strings.Contains(p, "\\") ||
 		strings.ContainsRune(p, '\x00') ||
-		utf8.RuneCountInString(p) > 512 ||
-		!strings.HasSuffix(strings.ToLower(p), ".gguf") {
+		utf8.RuneCountInString(p) > 512 {
+		return false
+	}
+	low := strings.ToLower(p)
+	if allowNonGGUF {
+		if !strings.HasSuffix(low, ".gguf") && !strings.HasSuffix(low, ".safetensors") && !hasSafetensorsConfigSuffix(low) {
+			return false
+		}
+	} else if !strings.HasSuffix(low, ".gguf") {
 		return false
 	}
 	for _, seg := range strings.Split(p, "/") {

@@ -71,10 +71,14 @@ import {
 import {
   canColabOneLoadModel,
   colabOneModelBlockingTask,
+  type ColabOneEngineChoice,
+  type ColabOneKvCacheChoice,
+  type ColabOneSpeculativeChoice,
   type CommonRepo,
   type ModelSpec,
   type ColabOneSnapshot,
 } from "./types";
+import { recommendColabOneInferencePlan } from "./colabOneEngineAdvisor";
 import { t, tb } from "./i18n";
 
 const props = defineProps<{
@@ -108,6 +112,9 @@ const pendingModel = ref<{
   name: string;
   context_length: number;
   temperature: number;
+  engine: ColabOneEngineChoice;
+  speculative_mode: ColabOneSpeculativeChoice;
+  kv_cache_mode: ColabOneKvCacheChoice;
   taskId: string;
   accepted: boolean;
 } | null>(null);
@@ -153,7 +160,10 @@ function updateModelFeedback() {
   } else if (remote?.state === "completed" || (
     !pending.taskId && props.state.runtime.loaded_model === pending.id &&
     props.state.runtime.active_options?.context_length === pending.context_length &&
-    props.state.runtime.active_options?.temperature === pending.temperature
+    props.state.runtime.active_options?.temperature === pending.temperature &&
+    (props.state.runtime.active_options?.engine || "auto") === pending.engine &&
+    (props.state.runtime.active_options?.speculative_mode || "auto") === pending.speculative_mode &&
+    (props.state.runtime.active_options?.kv_cache_mode || "auto") === pending.kv_cache_mode
   )) {
     const actual = props.state.runtime.active_options;
     const adjusted = actual?.context_length && actual.context_length !== pending.context_length;
@@ -178,7 +188,16 @@ const search = ref("");
 const modelTab = ref<ModelLibraryTab>("common");
 const deleteTarget = ref<ModelSpec | null>(null);
 const modelOptions = ref<
-  Record<string, { context_length: number; temperature: number }>
+  Record<
+    string,
+    {
+      context_length: number;
+      temperature: number;
+      engine: ColabOneEngineChoice;
+      speculative_mode: ColabOneSpeculativeChoice;
+      kv_cache_mode: ColabOneKvCacheChoice;
+    }
+  >
 >({});
 const configModelId = ref("");
 const hubTargetQuery = ref("");
@@ -243,6 +262,9 @@ const repoFilesLoading = ref(false);
 const repoFilesError = ref("");
 const repoContextLength = ref(8192);
 const repoTemperature = ref(0.7);
+const repoEngine = ref<ColabOneEngineChoice>("auto");
+const repoSpeculativeMode = ref<ColabOneSpeculativeChoice>("auto");
+const repoKvCacheMode = ref<ColabOneKvCacheChoice>("auto");
 let repoFileGen = 0;
 
 watch(
@@ -281,6 +303,9 @@ watch(
     props.state.runtime.loaded_model,
     props.state.runtime.active_options?.context_length,
     props.state.runtime.active_options?.temperature,
+    props.state.runtime.active_options?.engine,
+    props.state.runtime.active_options?.speculative_mode,
+    props.state.runtime.active_options?.kv_cache_mode,
   ],
   ([loadedId]) => {
     if (
@@ -305,6 +330,9 @@ function resetRepoPicker() {
   repoFilesError.value = "";
   repoContextLength.value = 8192;
   repoTemperature.value = 0.7;
+  repoEngine.value = "auto";
+  repoSpeculativeMode.value = "auto";
+  repoKvCacheMode.value = "auto";
 }
 
 const isModelLoaded = (model: ModelSpec) =>
@@ -697,6 +725,9 @@ async function toggleRepoVersions(repo: string, forceOpen = false) {
   repoComfyOnly.value = false;
   repoSelectedFile.value = "";
   repoFilesError.value = "";
+  repoEngine.value = "auto";
+  repoSpeculativeMode.value = "auto";
+  repoKvCacheMode.value = "auto";
   repoFilesLoading.value = true;
   try {
     const result = await colabOneCommand("hub.files", { repo });
@@ -742,6 +773,9 @@ async function installFromMyRepo(mode: "load" | "download" | "save") {
       payload.load = true;
       payload.context_length = repoContextLength.value;
       payload.temperature = repoTemperature.value;
+      payload.engine = repoEngine.value;
+      payload.speculative_mode = repoSpeculativeMode.value;
+      payload.kv_cache_mode = repoKvCacheMode.value;
     }
     await colabOneCommand("hub.install", payload);
     if (gen === repoFileGen) {
@@ -766,18 +800,18 @@ async function installFromMyRepo(mode: "load" | "download" | "save") {
 function optsFor(model: ModelSpec) {
   let entry = modelOptions.value[model.id];
   if (!entry) {
+    const active = isModelLoaded(model)
+      ? props.state.runtime.active_options
+      : undefined;
     entry = {
       context_length:
-        (isModelLoaded(model) &&
-          props.state.runtime.active_options?.context_length) ||
-        model.context_length ||
-        8192,
+        active?.context_length || model.context_length || 8192,
       temperature:
-        (isModelLoaded(model)
-          ? props.state.runtime.active_options?.temperature
-          : undefined) ??
-        model.temperature ??
-        0.7,
+        active?.temperature ?? model.temperature ?? 0.7,
+      engine: active?.engine || model.engine || "auto",
+      speculative_mode:
+        active?.speculative_mode || model.speculative_mode || "auto",
+      kv_cache_mode: active?.kv_cache_mode || model.kv_cache_mode || "auto",
     };
     modelOptions.value[model.id] = entry;
   }
@@ -799,11 +833,42 @@ function setModelTemperature(model: ModelSpec, raw: unknown) {
   }
 }
 
+function setModelEngine(model: ModelSpec, next: ColabOneEngineChoice) {
+  optsFor(model).engine = next || "auto";
+}
+
+function setModelSpeculativeMode(
+  model: ModelSpec,
+  next: ColabOneSpeculativeChoice,
+) {
+  optsFor(model).speculative_mode = next || "auto";
+}
+
+function setModelKvCacheMode(model: ModelSpec, next: ColabOneKvCacheChoice) {
+  optsFor(model).kv_cache_mode = next || "auto";
+}
+
+function modelRecommendedEngine(model: ModelSpec) {
+  const gpu = targetGpu.value;
+  const rt = gpu.id === "CURRENT" ? props.state.runtime : null;
+  const opts = modelOptions.value[model.id];
+  return recommendColabOneInferencePlan(model, gpu, rt, {
+    context_length: opts?.context_length || model.context_length || 8192,
+    engine: opts?.engine || model.engine || "auto",
+    speculative_mode: opts?.speculative_mode || model.speculative_mode || "auto",
+    kv_cache_mode: opts?.kv_cache_mode || model.kv_cache_mode || "auto",
+  });
+}
+
 function modelOptionsChanged(model: ModelSpec) {
   const opts = optsFor(model);
+  const active = props.state.runtime.active_options;
   return isModelLoaded(model) && (
-    opts.context_length !== (props.state.runtime.active_options?.context_length || model.context_length || 8192) ||
-    opts.temperature !== (props.state.runtime.active_options?.temperature ?? model.temperature ?? 0.7)
+    opts.context_length !== (active?.context_length || model.context_length || 8192) ||
+    opts.temperature !== (active?.temperature ?? model.temperature ?? 0.7) ||
+    opts.engine !== (active?.engine || model.engine || "auto") ||
+    opts.speculative_mode !== (active?.speculative_mode || model.speculative_mode || "auto") ||
+    opts.kv_cache_mode !== (active?.kv_cache_mode || model.kv_cache_mode || "auto")
   );
 }
 
@@ -861,6 +926,9 @@ async function loadModel(model: ModelSpec, download = false) {
     id: model.id,
     context_length: opts.context_length,
     temperature: opts.temperature,
+    engine: opts.engine,
+    speculative_mode: opts.speculative_mode,
+    kv_cache_mode: opts.kv_cache_mode,
   };
   if (download) payload.load = true;
   const requestId = ++modelRequestId;
@@ -1397,6 +1465,19 @@ onUnmounted(() => {
                     {{ modelFitForTarget(model)!.label }}
                   </ATag>
                   <ATag
+                    :color="
+                      modelRecommendedEngine(model).effective_engine === 'seppia'
+                        ? 'magenta'
+                        : modelRecommendedEngine(model).effective_engine === 'sglang'
+                          ? 'cyan'
+                          : 'default'
+                    "
+                    :bordered="false"
+                    class="co-model-fit-pill"
+                  >
+                    {{ modelRecommendedEngine(model).engine_label }}
+                  </ATag>
+                  <ATag
                     v-if="modelDiskFitForTarget(model)?.label"
                     :color="modelDiskTagColor(modelDiskFitForTarget(model)!)"
                     :bordered="false"
@@ -1731,8 +1812,16 @@ onUnmounted(() => {
                 :temperature="optsFor(model).temperature"
                 :model-bytes="model.size"
                 :target-gpu="liveGpuTarget || targetGpu"
+                :runtime="state.runtime"
+                :model-input="model"
+                :engine="optsFor(model).engine"
+                :speculative-mode="optsFor(model).speculative_mode"
+                :kv-cache-mode="optsFor(model).kv_cache_mode"
                 @update:context-length="(v) => setModelContextLength(model, v)"
                 @update:temperature="(v) => setModelTemperature(model, v)"
+                @update:engine="(v) => setModelEngine(model, v)"
+                @update:speculative-mode="(v) => setModelSpeculativeMode(model, v)"
+                @update:kv-cache-mode="(v) => setModelKvCacheMode(model, v)"
               />
 
               <div class="co-config-actions">
@@ -1864,15 +1953,21 @@ onUnmounted(() => {
                 :selected-filename="repoSelectedFile"
                 :context-length="repoContextLength"
                 :temperature="repoTemperature"
+                :engine="repoEngine"
+                :speculative-mode="repoSpeculativeMode"
+                :kv-cache-mode="repoKvCacheMode"
                 :show-save-button="false"
                 :show-use-loaded="!!loadedModelForRepo(bm.repo)"
-                :loaded-filename="loadedModelForRepo(bm.repo)?.files?.find((file) => file.path.endsWith('.gguf'))?.path"
+                :loaded-filename="loadedModelForRepo(bm.repo)?.files?.find((file) => file.path.endsWith('.gguf') || file.path.endsWith('.safetensors'))?.path"
                 :saved-tag-for-file="(fn) => repoFileSavedTag(bm.repo, fn)"
                 :file-disk-state="(fn) => repoFileDiskState(bm.repo, fn)"
                 :download-disabled-reason="downloadDisabledReason"
                 @update:selected-filename="(v) => (repoSelectedFile = v)"
                 @update:context-length="(v) => (repoContextLength = v)"
                 @update:temperature="(v) => (repoTemperature = v)"
+                @update:engine="(v) => (repoEngine = v)"
+                @update:speculative-mode="(v) => (repoSpeculativeMode = v)"
+                @update:kv-cache-mode="(v) => (repoKvCacheMode = v)"
                 @retry="toggleRepoVersions(bm.repo, true)"
                 @install="installFromMyRepo"
                 @use-loaded="closeDrawer"

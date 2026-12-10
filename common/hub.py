@@ -285,6 +285,73 @@ def _is_valid_hub_repo(repo: object) -> bool:
     return owner not in (".", "..") and name not in (".", "..")
 
 
+_SAFETENSORS_CONFIG_SUFFIXES = (
+    ".json",
+    ".txt",
+    ".model",
+    ".jinja",
+    ".tiktoken",
+    ".vocab",
+    ".bpe",
+    ".py",
+)
+_SAFETENSORS_CONFIG_IGNORE_PREFIXES = (
+    "readme",
+    "license",
+    "notice",
+    ".git",
+)
+_SAFETENSORS_QUANT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("NVFP4", re.compile(r"(?<![A-Za-z0-9])nvfp4(?![A-Za-z0-9])", re.I)),
+    ("MXFP4", re.compile(r"(?<![A-Za-z0-9])mxfp4(?![A-Za-z0-9])", re.I)),
+    ("MXFP8", re.compile(r"(?<![A-Za-z0-9])mxfp8(?![A-Za-z0-9])", re.I)),
+    ("FP8", re.compile(r"(?<![A-Za-z0-9])fp8(?:_e4m3(?:fn)?|_e5m2)?(?![A-Za-z0-9])", re.I)),
+    ("AWQ", re.compile(r"(?<![A-Za-z0-9])awq(?![A-Za-z0-9])", re.I)),
+    ("GPTQ", re.compile(r"(?<![A-Za-z0-9])gptq(?![A-Za-z0-9])", re.I)),
+    ("INT4", re.compile(r"(?<![A-Za-z0-9])(?:w4a16|int4)(?![A-Za-z0-9])", re.I)),
+    ("INT8", re.compile(r"(?<![A-Za-z0-9])(?:w8a8|int8)(?![A-Za-z0-9])", re.I)),
+    ("BF16", re.compile(r"(?<![A-Za-z0-9])bf16(?![A-Za-z0-9])", re.I)),
+    ("F16", re.compile(r"(?<![A-Za-z0-9])(?:fp16|f16)(?![A-Za-z0-9])", re.I)),
+)
+
+
+def infer_safetensors_quantization(repo: str, filename: str = "") -> str:
+    """Infer normalized precision label for a Safetensors repository/checkpoint."""
+    for text in (filename, repo):
+        if not text:
+            continue
+        for label, pattern in _SAFETENSORS_QUANT_PATTERNS:
+            if pattern.search(text):
+                return label
+    return "BF16"
+
+
+def collect_safetensors_checkpoint_files(
+    siblings: dict[str, dict],
+) -> tuple[list[str], list[str]]:
+    """Collect root Safetensors weight shards and allowlisted config/tokenizer files."""
+    if not isinstance(siblings, dict) or "config.json" not in siblings:
+        return [], []
+    weights: list[str] = []
+    configs: list[str] = []
+    for name in sorted(siblings.keys()):
+        if not name or name.startswith(".") or "/" in name:
+            # Allow tokenizer-compat/* auxiliary files used by Qwen4 Safetensors repos.
+            if not name.startswith("tokenizer-compat/"):
+                continue
+        low = name.lower()
+        base = name.rsplit("/", 1)[-1].lower()
+        if any(base.startswith(pref) for pref in _SAFETENSORS_CONFIG_IGNORE_PREFIXES):
+            continue
+        if "/" not in name and low.endswith(".safetensors"):
+            if re.search(r"(?:^|[._-])(?:mmproj|projector|vision[-_]?proj|adapter)", base):
+                continue
+            weights.append(name)
+        elif low.endswith(_SAFETENSORS_CONFIG_SUFFIXES):
+            configs.append(name)
+    return weights, configs
+
+
 def _fetch_models_page(
     effective_query: str,
     sort: str,
@@ -294,16 +361,20 @@ def _fetch_models_page(
     cursor: str,
     token: str,
     session,
+    model_format: str = "gguf",
 ) -> tuple[list[dict], str]:
+    hf_filter = "safetensors" if model_format == "safetensors" else "gguf"
     params: dict = {
         "search": effective_query,
-        "filter": "gguf",
+        "filter": hf_filter,
         "sort": SORTS[sort],
         "direction": -1,
         "limit": limit,
     }
     if pipeline_tag:
         params["pipeline_tag"] = pipeline_tag
+    elif model_format == "safetensors" and norm_modality in ("text", "all"):
+        params["pipeline_tag"] = "text-generation"
     if cursor:
         params["cursor"] = cursor
     response = request(params=params, token=token, session=session)
@@ -412,6 +483,7 @@ def search_models(
     session=None,
     modality="all",
     family="",
+    model_format="gguf",
 ):
     if not isinstance(query, str) or len(query) > 200 or sort not in SORTS:
         raise ValueError("模型搜索条件不合法")
@@ -420,6 +492,9 @@ def search_models(
     norm_modality = str(modality or "all").strip().lower()
     if norm_modality not in MODALITIES:
         raise ValueError("模型类型筛选条件不合法")
+    norm_format = str(model_format or "gguf").strip().lower()
+    if norm_format not in ("gguf", "safetensors"):
+        raise ValueError("模型格式筛选条件不合法")
     if not isinstance(family, str) or len(family) > 64:
         raise ValueError("模型系列筛选条件不合法")
     clean_query = query.strip()
@@ -504,6 +579,7 @@ def search_models(
         cursor,
         token,
         session,
+        model_format=norm_format,
     )
     return {"models": models, "next_cursor": next_cursor}
 
@@ -561,6 +637,7 @@ def model_files(repo, token="", session=None):
         files.append(
             {
                 "filename": name,
+                "format": "gguf",
                 "size": sum(
                     m["size"]
                     for m in metadata
@@ -574,6 +651,55 @@ def model_files(repo, token="", session=None):
                 "reason": "" if supported else "缺少完整分片或 SHA-256 元数据",
             }
         )
+    if item_modality not in ("image", "video"):
+        st_weights, st_configs = collect_safetensors_checkpoint_files(siblings)
+        if st_weights:
+            total_file_count = len(st_weights) + len(st_configs)
+            st_supported = 0 < total_file_count <= 128
+            st_total_size = 0
+            for path in st_weights:
+                lfs = (siblings.get(path) or {}).get("lfs")
+                if not isinstance(lfs, dict):
+                    st_supported = False
+                    continue
+                sz = lfs.get("size")
+                sha = lfs.get("sha256")
+                if (
+                    isinstance(sz, int)
+                    and not isinstance(sz, bool)
+                    and sz > 0
+                    and isinstance(sha, str)
+                    and re.fullmatch(r"[a-fA-F0-9]{64}", sha)
+                ):
+                    st_total_size += sz
+                else:
+                    st_supported = False
+            for path in st_configs:
+                item = siblings.get(path) or {}
+                lfs = item.get("lfs") if isinstance(item.get("lfs"), dict) else {}
+                sz = lfs.get("size") if isinstance(lfs.get("size"), int) and not isinstance(lfs.get("size"), bool) else item.get("size")
+                if isinstance(sz, int) and not isinstance(sz, bool) and sz > 0:
+                    st_total_size += sz
+                else:
+                    st_supported = False
+            st_reason = ""
+            if not st_supported:
+                st_reason = (
+                    "模型文件数量超过 128 个上限"
+                    if total_file_count > 128
+                    else "缺少完整分片或 SHA-256 元数据"
+                )
+            files.append(
+                {
+                    "filename": st_weights[0],
+                    "format": "safetensors",
+                    "size": st_total_size,
+                    "shards": len(st_weights),
+                    "quantization": infer_safetensors_quantization(repo, st_weights[0]),
+                    "supported": bool(st_supported),
+                    "reason": st_reason,
+                }
+            )
     return {
         "repo": repo,
         "revision": revision,

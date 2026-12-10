@@ -153,6 +153,24 @@ func validateColabOneEngineCatalog(raw []byte) error {
 			URL    string `json:"url"`
 			SHA256 string `json:"sha256"`
 		} `json:"assets"`
+		Engines map[string]struct {
+			ID     string `json:"id"`
+			Tag    string `json:"tag"`
+			Assets []struct {
+				URL    string `json:"url"`
+				SHA256 string `json:"sha256"`
+			} `json:"assets"`
+		} `json:"engines"`
+		Drafters []struct {
+			ID       string `json:"id"`
+			Repo     string `json:"repo"`
+			Revision string `json:"revision"`
+			Files    []struct {
+				Path   string `json:"path"`
+				Size   int64  `json:"size"`
+				SHA256 string `json:"sha256"`
+			} `json:"files"`
+		} `json:"drafters"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return fmt.Errorf("parse engine.json: %w", err)
@@ -169,6 +187,29 @@ func validateColabOneEngineCatalog(raw []byte) error {
 		}
 		if !isValidColabOneSHA256Hex(asset.SHA256) {
 			return fmt.Errorf("validate engine.json: asset[%d] invalid sha256", i)
+		}
+	}
+	for name, eng := range doc.Engines {
+		if strings.TrimSpace(eng.Tag) == "" {
+			return fmt.Errorf("validate engine.json: engine %q missing tag", name)
+		}
+		for i, asset := range eng.Assets {
+			if !strings.HasPrefix(strings.TrimSpace(asset.URL), "https://") {
+				return fmt.Errorf("validate engine.json: engine %q asset[%d] url must use https", name, i)
+			}
+			if !isValidColabOneSHA256Hex(asset.SHA256) {
+				return fmt.Errorf("validate engine.json: engine %q asset[%d] invalid sha256", name, i)
+			}
+		}
+	}
+	for i, dr := range doc.Drafters {
+		if strings.TrimSpace(dr.ID) == "" || strings.TrimSpace(dr.Repo) == "" || len(strings.TrimSpace(dr.Revision)) != 40 {
+			return fmt.Errorf("validate engine.json: drafter[%d] invalid metadata", i)
+		}
+		for j, f := range dr.Files {
+			if strings.TrimSpace(f.Path) == "" || f.Size <= 0 || !isValidColabOneSHA256Hex(f.SHA256) {
+				return fmt.Errorf("validate engine.json: drafter[%d].files[%d] invalid", i, j)
+			}
 		}
 	}
 	return nil
@@ -1438,7 +1479,7 @@ type wireHubAdapter struct {
 	h *hub.ColabOneHubClient
 }
 
-func (w *wireHubAdapter) SearchModels(ctx context.Context, query, sort, cursor, token, modality, family string) (map[string]any, error) {
+func (w *wireHubAdapter) SearchModels(ctx context.Context, query, sort, cursor, token, modality, family, format string) (map[string]any, error) {
 	res, err := w.h.SearchModels(ctx, hub.ColabOneHubSearchOptions{
 		Query:    query,
 		Sort:     sort,
@@ -1446,6 +1487,7 @@ func (w *wireHubAdapter) SearchModels(ctx context.Context, query, sort, cursor, 
 		Token:    token,
 		Modality: modality,
 		Family:   family,
+		Format:   format,
 	})
 	if err != nil {
 		return nil, err

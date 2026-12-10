@@ -206,8 +206,12 @@ def _parse_llama_error(
         or "exceed_context_size" in low_msg
         or "context_length_exceeded" in low_msg
         or "maximum context length" in low_msg
+        or "maximum model length" in low_msg
+        or "max_model_len" in low_msg
         or "exceeds context window" in low_msg
+        or "exceeds max context" in low_msg
         or "prompt is too long" in low_msg
+        or "input length exceeds" in low_msg
     )
 
     if is_ctx_overflow:
@@ -1554,8 +1558,13 @@ class ColabOnePublicGateway:
         """Fail-open cold-start token count probe via llama-server's local /tokenize endpoint.
 
         Bounds the probed slice to 400K chars (head + tail) and scales proportionally on multi-MB
-        payloads so /tokenize stays fast and bounded in memory.
+        payloads so /tokenize stays fast and bounded in memory. Skips engines without /tokenize.
         """
+        active_engine_id = str(
+            (getattr(self.runtime, "active_llm_engine", None) or {}).get("id") or ""
+        ).lower()
+        if active_engine_id in ("seppia", "sglang"):
+            return None
         text, framing = _serialize_payload_for_tokenize(messages, tools)
         if not text:
             return None

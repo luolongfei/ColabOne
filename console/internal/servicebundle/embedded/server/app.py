@@ -45,8 +45,11 @@ class ColabOneDownloadRequest(BaseModel):
     hf_token: str = Field(default="", max_length=512, repr=False)
     threads: Literal[16, 32] = 16
     load: bool = False
-    context_length: int | None = Field(default=None, ge=512, le=262144)
+    context_length: int | None = Field(default=None, ge=512, le=1048576)
     temperature: float | None = Field(default=None, ge=0, le=2)
+    engine: Literal["auto", "seppia", "sglang", "llama_cpp"] | None = None
+    speculative_mode: Literal["auto", "dflash2", "mtp", "off"] | None = None
+    kv_cache_mode: Literal["auto", "bf16", "q8_0", "seal4", "seal2", "q4_0"] | None = None
 
     @field_validator("hf_token")
     @classmethod
@@ -68,8 +71,11 @@ class ColabOneActivityRequest(BaseModel):
 
 class ColabOneLoadOptions(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
-    context_length: int | None = Field(default=None, ge=512, le=262144)
+    context_length: int | None = Field(default=None, ge=512, le=1048576)
     temperature: float | None = Field(default=None, ge=0, le=2)
+    engine: Literal["auto", "seppia", "sglang", "llama_cpp"] | None = None
+    speculative_mode: Literal["auto", "dflash2", "mtp", "off"] | None = None
+    kv_cache_mode: Literal["auto", "bf16", "q8_0", "seal4", "seal2", "q4_0"] | None = None
 
 
 class ColabOneModelApiIdRequest(BaseModel):
@@ -400,7 +406,14 @@ def create_colabone_app(runtime, token, background=False):
     @app.post("/api/v1/models/{model_id}/download", dependencies=auth)
     def download(model_id: str, body: ColabOneDownloadRequest):
         options = body.model_dump(
-            include={"context_length", "temperature"}, exclude_none=True
+            include={
+                "context_length",
+                "temperature",
+                "engine",
+                "speculative_mode",
+                "kv_cache_mode",
+            },
+            exclude_none=True,
         )
         return runtime.download(
             model_id,

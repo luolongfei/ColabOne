@@ -1,12 +1,43 @@
 import { t } from "./i18n";
 
+export type ColabOneEngineChoice = "auto" | "seppia" | "sglang" | "llama_cpp";
+export type ColabOneConcreteEngine = "seppia" | "sglang" | "llama_cpp";
+export type ColabOneSpeculativeChoice = "auto" | "dflash2" | "mtp" | "off";
+export type ColabOneKvCacheChoice = "auto" | "bf16" | "q8_0" | "seal4" | "seal2" | "q4_0";
+export type ColabOneModelFormat = "gguf" | "safetensors";
+
+export interface ColabOneLlmEngineStatus {
+  id?: ColabOneConcreteEngine;
+  label?: string;
+  version?: string;
+  plan_label?: string;
+  speculative_mode?: "dflash2" | "hybrid" | "mtp" | "off";
+  drafter_id?: string;
+  kv_cache_mode?: string;
+  moe_cache_mib?: number;
+  attention_backend?: string;
+  recommended_engine?: ColabOneConcreteEngine;
+  fallback_reason?: string;
+  estimated_tps?: string;
+  speed_tier?: "ultra" | "fast" | "balanced" | "hybrid" | string;
+  precision_note?: string;
+  reason?: string;
+  full_vram?: boolean;
+}
+
 export interface ModelSpec {
   id: string;
   api_id?: string;
   pending_api_id?: string;
   kind?: "chat";
+  format?: ColabOneModelFormat;
+  engine?: ColabOneEngineChoice;
+  speculative_mode?: ColabOneSpeculativeChoice;
+  kv_cache_mode?: ColabOneKvCacheChoice;
+  drafter_id?: string;
   context_length?: number;
   temperature?: number;
+  cpu_moe_layers?: number;
   name: string;
   description: string;
   repo?: string;
@@ -17,7 +48,7 @@ export interface ModelSpec {
   size: number;
   cached_bytes?: number;
   min_vram_mib: number;
-  files: { repo: string; path: string }[];
+  files: { repo: string; path: string; size?: number; role?: string }[];
 }
 export interface CommonRepo {
   repo: string;
@@ -922,6 +953,7 @@ export interface RuntimeStatus {
   comfyui?: ComfyStatus;
   live_studio?: ColabOneLiveStudioStatus;
   active_engine?: "llama" | "comfyui" | "live_studio" | "llama+live_studio" | null;
+  llm_engine?: ColabOneLlmEngineStatus | null;
   drive?: DriveStatus;
   drive_export_ready?: boolean;
   location?: InstanceLocation | null;
@@ -932,6 +964,7 @@ export interface RuntimeStatus {
     name: string;
     total_mib: number;
     used_mib: number;
+    compute_cap?: string;
     util_percent?: number | null;
     temp_c?: number | null;
     power_w?: number | null;
@@ -946,7 +979,13 @@ export interface RuntimeStatus {
   service_revision?: string;
   api_model_aliases?: boolean;
   upgrade_available?: boolean;
-  active_options?: { context_length?: number; temperature?: number };
+  active_options?: {
+    context_length?: number;
+    temperature?: number;
+    engine?: ColabOneEngineChoice;
+    speculative_mode?: ColabOneSpeculativeChoice;
+    kv_cache_mode?: ColabOneKvCacheChoice;
+  };
   capabilities?: string[];
   idle?: {
     phase: string;

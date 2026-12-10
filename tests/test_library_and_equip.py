@@ -268,7 +268,10 @@ def test_remote_atomic_download_and_equip_with_options(runtime, spec, monkeypatc
         assert popen_calls[0][ctx_idx + 1] == "16384"
 
         assert runtime.loaded == spec.id
-        assert runtime.active_options == {"context_length": 16384, "temperature": 0.3}
+        assert runtime.active_options["context_length"] == 16384
+        assert runtime.active_options["temperature"] == 0.3
+        assert runtime.active_options["engine"] == "auto"
+        assert runtime.status()["llm_engine"]["id"] == "llama_cpp"
 
         # Base catalog manifest keeps its default values
         assert runtime.models[spec.id].context_length == 8192
@@ -367,5 +370,10 @@ def test_load_stops_existing_engine_first_before_loading_new_model(runtime, spec
     assert any("正在卸载当前模型" in entry["message"] for entry in task.logs)
     assert runtime.loaded == "second-model"
     assert runtime.proc is new_proc
-    assert runtime.active_options == {"context_length": 16384, "temperature": 0.3}
+    assert runtime.active_options["context_length"] == 16384
+    assert runtime.active_options["temperature"] == 0.3
+    assert runtime.active_options["engine"] == "auto"
+    assert runtime.active_llm_engine["id"] == "llama_cpp"
+    runtime.unload()
+    assert runtime.status()["llm_engine"] is None
 

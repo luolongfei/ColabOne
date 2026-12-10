@@ -317,14 +317,46 @@ def resolve_colabone_api_model_id(model: ModelSpec | Mapping[str, Any]) -> str:
     return internal_id
 
 
+_SAFETENSORS_CONFIG_SUFFIXES = (
+    ".json",
+    ".txt",
+    ".model",
+    ".jinja",
+    ".tiktoken",
+    ".vocab",
+    ".bpe",
+    ".py",
+)
+_MODEL_FILE_ALLOWED_SUFFIXES = (".gguf", ".safetensors", *_SAFETENSORS_CONFIG_SUFFIXES)
+
+
+def _is_valid_relative_model_path(value: str, *, allow_non_gguf: bool = False) -> bool:
+    p = PurePosixPath(value)
+    if (
+        not value
+        or p.is_absolute()
+        or ".." in p.parts
+        or "." in p.parts
+        or ":" in value
+        or "\\" in value
+        or "\x00" in value
+        or len(value) > 512
+    ):
+        return False
+    low = value.lower()
+    if allow_non_gguf:
+        return low.endswith(_MODEL_FILE_ALLOWED_SUFFIXES)
+    return low.endswith(".gguf")
+
+
 class ModelFile(BaseModel):
     model_config = ConfigDict(extra="forbid")
     repo: str
     revision: str
     path: str
     size: int = Field(gt=0)
-    sha256: str
-    role: Literal["model", "shard"] = "model"
+    sha256: str = ""
+    role: Literal["model", "shard", "config", "drafter"] = "model"
 
     @field_validator("repo")
     @classmethod
@@ -345,26 +377,32 @@ class ModelFile(BaseModel):
     @field_validator("path")
     @classmethod
     def relative_file(cls, value):
-        p = PurePosixPath(value)
-        if (
-            p.is_absolute()
-            or ".." in p.parts
-            or "." in p.parts
-            or ":" in value
-            or "\\" in value
-            or "\x00" in value
-            or len(value) > 512
-            or not value.lower().endswith(".gguf")
-        ):
+        if not _is_valid_relative_model_path(value, allow_non_gguf=True):
             raise ValueError("模型文件路径不合法")
         return value
 
     @field_validator("sha256")
     @classmethod
     def digest(cls, value):
-        if not re.fullmatch(r"[a-fA-F0-9]{64}", value or ""):
+        cleaned = str(value or "").strip()
+        if not cleaned:
+            return ""
+        if not re.fullmatch(r"[a-fA-F0-9]{64}", cleaned):
             raise ValueError("文件需要可信的 SHA-256")
-        return value.lower()
+        return cleaned.lower()
+
+    @model_validator(mode="after")
+    def role_constraints(self):
+        low = self.path.lower()
+        if self.role in ("model", "shard", "drafter"):
+            if not re.fullmatch(r"[a-fA-F0-9]{64}", self.sha256 or ""):
+                raise ValueError("文件需要可信的 SHA-256")
+            if not (low.endswith(".gguf") or low.endswith(".safetensors")):
+                raise ValueError("模型文件路径不合法")
+        elif self.role == "config":
+            if not low.endswith(_SAFETENSORS_CONFIG_SUFFIXES):
+                raise ValueError("模型文件路径不合法")
+        return self
 
 
 class ModelSpec(BaseModel):
@@ -374,9 +412,14 @@ class ModelSpec(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     description: str = ""
     min_vram_mib: int = Field(default=0, ge=0)
-    context_length: int = Field(default=8192, ge=512, le=262144)
+    context_length: int = Field(default=8192, ge=512, le=1048576)
     temperature: float = Field(default=0.7, ge=0, le=2)
     cpu_moe_layers: int = Field(default=0, ge=0, le=256)
+    format: Literal["gguf", "safetensors"] = "gguf"
+    engine: Literal["auto", "seppia", "sglang", "llama_cpp"] = "auto"
+    speculative_mode: Literal["auto", "dflash2", "mtp", "off"] = "auto"
+    kv_cache_mode: Literal["auto", "bf16", "q8_0", "seal4", "seal2", "q4_0"] = "auto"
+    drafter_id: str = Field(default="", max_length=80)
     source: str = "Hugging Face"
     kind: Literal["chat"] = "chat"
     files: list[ModelFile] = Field(min_length=1, max_length=128)
@@ -392,6 +435,17 @@ class ModelSpec(BaseModel):
             raise ValueError("需要且只能有一个入口模型文件")
         if len({f.path for f in self.files}) != len(self.files):
             raise ValueError("文件路径重复")
+        if self.format == "safetensors":
+            entry = next(f for f in self.files if f.role == "model")
+            if not entry.path.lower().endswith(".safetensors"):
+                raise ValueError("Safetensors 模型入口必须为 .safetensors 文件")
+            for f in self.files:
+                low = f.path.lower()
+                if f.role in ("model", "shard") and not low.endswith(".safetensors"):
+                    raise ValueError("Safetensors 模型权重分片必须为 .safetensors 文件")
+                if f.role == "config" and not low.endswith(_SAFETENSORS_CONFIG_SUFFIXES):
+                    raise ValueError("Safetensors 配置文件类型不受支持")
+            return self
         if any(
             f.role not in ("model", "shard") or not f.path.lower().endswith(".gguf")
             for f in self.files
@@ -417,7 +471,7 @@ def parse_hf_input(
             rev = match.group(2)
         if match.group(3) and not fn:
             candidate = unquote(match.group(3))
-            if candidate.lower().endswith(".gguf"):
+            if candidate.lower().endswith((".gguf", ".safetensors")):
                 fn = candidate
     return raw.strip("/"), fn, rev
 
@@ -462,9 +516,15 @@ def resolve_import(
     finally:
         if own_session:
             http.close()
-    from common.hub import classify_modality, extract_quantization, is_auxiliary_gguf
+    from common.hub import (
+        classify_modality,
+        collect_safetensors_checkpoint_files,
+        extract_quantization,
+        infer_safetensors_quantization,
+        is_auxiliary_gguf,
+    )
 
-    if is_auxiliary_gguf(filename):
+    if filename.lower().endswith(".gguf") and is_auxiliary_gguf(filename):
         raise ValueError("该文件是量化校准或辅助文件，不是可直接装载的模型权重")
     modality = classify_modality(
         str(info.get("pipeline_tag") or ""),
@@ -481,43 +541,86 @@ def resolve_import(
         for f in raw_siblings
         if isinstance(f, dict) and isinstance(f.get("rfilename"), str)
     }
-    selected = [filename]
-    match = re.fullmatch(r"(.+)-\d{5}-of-(\d{5})\.gguf", filename, re.IGNORECASE)
-    if match:
-        count = int(match[2])
-        if count < 1 or count > 128:
-            raise ValueError("分片数量需在 1 到 128 之间")
-        suffix = filename[-5:]
-        selected = [
-            f"{match[1]}-{i:05d}-of-{count:05d}{suffix}" for i in range(1, count + 1)
-        ]
-    files = []
     commit_sha = str(info.get("sha") or "")
-    for name in selected:
-        item = siblings.get(name) or {}
-        lfs = item.get("lfs") if isinstance(item.get("lfs"), dict) else {}
-        raw_size = lfs.get("size", 0)
-        raw_sha = lfs.get("sha256", "")
-        files.append(
-            ModelFile(
-                repo=repo,
-                revision=commit_sha,
-                path=name,
-                size=raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) else 0,
-                sha256=raw_sha if isinstance(raw_sha, str) else "",
-                role="model" if not files else "shard",
+    is_safetensors_import = filename.lower().endswith(".safetensors")
+    files: list[ModelFile] = []
+    if is_safetensors_import:
+        weight_paths, config_paths = collect_safetensors_checkpoint_files(siblings)
+        if not weight_paths or filename not in weight_paths:
+            raise ValueError("未在仓库中找到完整的 Safetensors 权重分片与配置文件")
+        if len(weight_paths) + len(config_paths) > 128:
+            raise ValueError("模型文件数量超过 128 个上限")
+        for idx, name in enumerate(weight_paths):
+            item = siblings.get(name) or {}
+            lfs = item.get("lfs") if isinstance(item.get("lfs"), dict) else {}
+            raw_size = lfs.get("size", 0)
+            raw_sha = lfs.get("sha256", "")
+            files.append(
+                ModelFile(
+                    repo=repo,
+                    revision=commit_sha,
+                    path=name,
+                    size=raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) else 0,
+                    sha256=raw_sha if isinstance(raw_sha, str) else "",
+                    role="model" if idx == 0 else "shard",
+                )
             )
-        )
+        for name in config_paths:
+            item = siblings.get(name) or {}
+            lfs = item.get("lfs") if isinstance(item.get("lfs"), dict) else {}
+            raw_size = lfs.get("size") if isinstance(lfs.get("size"), int) and not isinstance(lfs.get("size"), bool) else item.get("size", 0)
+            raw_sha = lfs.get("sha256", "")
+            files.append(
+                ModelFile(
+                    repo=repo,
+                    revision=commit_sha,
+                    path=name,
+                    size=raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) else 0,
+                    sha256=raw_sha if isinstance(raw_sha, str) else "",
+                    role="config",
+                )
+            )
+        entry_path = weight_paths[0]
+        quant = infer_safetensors_quantization(repo, entry_path)
+        model_format: Literal["gguf", "safetensors"] = "safetensors"
+    else:
+        selected = [filename]
+        match = re.fullmatch(r"(.+)-\d{5}-of-(\d{5})\.gguf", filename, re.IGNORECASE)
+        if match:
+            count = int(match[2])
+            if count < 1 or count > 128:
+                raise ValueError("分片数量需在 1 到 128 之间")
+            suffix = filename[-5:]
+            selected = [
+                f"{match[1]}-{i:05d}-of-{count:05d}{suffix}" for i in range(1, count + 1)
+            ]
+        for name in selected:
+            item = siblings.get(name) or {}
+            lfs = item.get("lfs") if isinstance(item.get("lfs"), dict) else {}
+            raw_size = lfs.get("size", 0)
+            raw_sha = lfs.get("sha256", "")
+            files.append(
+                ModelFile(
+                    repo=repo,
+                    revision=commit_sha,
+                    path=name,
+                    size=raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) else 0,
+                    sha256=raw_sha if isinstance(raw_sha, str) else "",
+                    role="model" if not files else "shard",
+                )
+            )
+        entry_path = selected[0]
+        quant = extract_quantization(entry_path)
+        model_format = "gguf"
     identity = hashlib.sha256(
-        f"{repo}@{commit_sha}:{selected[0]}".encode()
+        f"{repo}@{commit_sha}:{entry_path}".encode()
     ).hexdigest()[:16]
     display_name = (custom_name or "").strip()[:200] or repo.split("/")[-1]
-    quant = extract_quantization(selected[0])
     description = (
-        f"{quant} · {selected[0]}" if quant and quant != "GGUF" else selected[0]
+        f"{quant} · {entry_path}" if quant and quant != "GGUF" else entry_path
     )
     default_api_id = colabone_default_api_model_id(
-        repo=repo, filename=selected[0], name=display_name
+        repo=repo, filename=entry_path, name=display_name
     )
     return ModelSpec(
         id=f"hf-{identity}",
@@ -525,5 +628,6 @@ def resolve_import(
         name=display_name,
         description=description,
         min_vram_mib=0,
+        format=model_format,
         files=files,
     )

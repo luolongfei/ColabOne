@@ -193,6 +193,30 @@ def test_catalog_comfyui_and_pinned_remote_assets_validate():
         assert str(asset.get("url", "")).startswith("https://github.com/ggml-org/llama.cpp/")
         assert _HEX_64_RE.fullmatch(str(asset.get("sha256", "")).lower())
 
+    engines = engine.get("engines")
+    assert isinstance(engines, dict)
+    assert {"llama_cpp", "seppia", "sglang"}.issubset(engines.keys())
+    seppia = engines["seppia"]
+    assert isinstance(seppia.get("tag"), str) and seppia["tag"]
+    assert isinstance(seppia.get("assets"), list) and len(seppia["assets"]) >= 1
+    for asset in seppia["assets"]:
+        assert str(asset.get("url", "")).startswith("https://github.com/sfumato-ai/seppia/")
+        assert _HEX_64_RE.fullmatch(str(asset.get("sha256", "")).lower())
+    sglang = engines["sglang"]
+    assert isinstance(sglang.get("tag"), str) and sglang["tag"]
+    assert isinstance(sglang.get("pip_packages"), list) and len(sglang["pip_packages"]) >= 1
+
+    drafters = engine.get("drafters")
+    assert isinstance(drafters, list) and len(drafters) >= 1
+    drafters_by_id = {str(item.get("id")): item for item in drafters if isinstance(item, dict)}
+    assert "qwen4-35b-a3b-dflash2" in drafters_by_id
+    dr = drafters_by_id["qwen4-35b-a3b-dflash2"]
+    assert _HEX_40_RE.fullmatch(str(dr.get("revision", "")).lower())
+    assert isinstance(dr.get("files"), list) and len(dr["files"]) >= 2
+    for df in dr["files"]:
+        assert _HEX_64_RE.fullmatch(str(df.get("sha256", "")).lower())
+        assert int(df.get("size", 0)) > 0
+
 
 def test_server_app_boots_offline_with_protocol_7_and_auth_contract(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
@@ -256,6 +280,7 @@ def test_server_app_boots_offline_with_protocol_7_and_auth_contract(tmp_path, mo
             "comfyui_anime_gen_task_id",
             "comfyui_audio_extract",
             "comfyui_audio_extract_task_id",
+            "llm_multi_engine",
         ]
         assert status["state"] == "ready"
         assert status["idle_minutes"] == 30

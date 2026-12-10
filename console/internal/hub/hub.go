@@ -42,6 +42,7 @@ var (
 	ErrInvalidSearchQuery    = errors.New("模型搜索条件不合法")
 	ErrInvalidSearchCursor   = errors.New("搜索分页不合法")
 	ErrInvalidModalityFilter = errors.New("模型类型筛选条件不合法")
+	ErrInvalidFormatFilter   = errors.New("模型格式筛选条件不合法")
 	ErrInvalidFamilyFilter   = errors.New("模型系列筛选条件不合法")
 	ErrInvalidRepo           = errors.New("模型仓库不合法")
 	ErrHubAccessDenied       = errors.New("这个仓库需要访问权限，请在设置中保存有权限的 Hugging Face Token")
@@ -181,9 +182,30 @@ var (
 	commitSHARe = regexp.MustCompile(`^[a-fA-F0-9]{40}$`)
 	sha256Re    = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
 	splitGGUFRe = regexp.MustCompile(`(?i)^(.+)-(\d{5})-of-(\d{5})\.gguf$`)
+
+	safetensorsConfigSuffixes = []string{
+		".json", ".txt", ".model", ".jinja", ".tiktoken", ".vocab", ".bpe", ".py",
+	}
+	safetensorsIgnorePrefixes = []string{"readme", "license", "notice", ".git"}
+	safetensorsAuxWeightRe    = regexp.MustCompile(`(?i)(?:^|[._-])(?:mmproj|projector|vision[-_]?proj|adapter)`)
+	safetensorsQuantMatchers  = []struct {
+		label   string
+		pattern *regexp.Regexp
+	}{
+		{"NVFP4", regexp.MustCompile(`(?i)(?:^|[^a-z0-9])nvfp4(?:$|[^a-z0-9])`)},
+		{"MXFP4", regexp.MustCompile(`(?i)(?:^|[^a-z0-9])mxfp4(?:$|[^a-z0-9])`)},
+		{"MXFP8", regexp.MustCompile(`(?i)(?:^|[^a-z0-9])mxfp8(?:$|[^a-z0-9])`)},
+		{"FP8", regexp.MustCompile(`(?i)(?:^|[^a-z0-9])fp8(?:_e4m3(?:fn)?|_e5m2)?(?:$|[^a-z0-9])`)},
+		{"AWQ", regexp.MustCompile(`(?i)(?:^|[^a-z0-9])awq(?:$|[^a-z0-9])`)},
+		{"GPTQ", regexp.MustCompile(`(?i)(?:^|[^a-z0-9])gptq(?:$|[^a-z0-9])`)},
+		{"INT4", regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:w4a16|int4)(?:$|[^a-z0-9])`)},
+		{"INT8", regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:w8a8|int8)(?:$|[^a-z0-9])`)},
+		{"BF16", regexp.MustCompile(`(?i)(?:^|[^a-z0-9])bf16(?:$|[^a-z0-9])`)},
+		{"F16", regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:fp16|f16)(?:$|[^a-z0-9])`)},
+	}
 )
 
-// ColabOneHubSearchOptions configures a Hugging Face GGUF repository search.
+// ColabOneHubSearchOptions configures a Hugging Face repository search.
 type ColabOneHubSearchOptions struct {
 	Query    string `json:"query"`
 	Sort     string `json:"sort"`
@@ -191,6 +213,7 @@ type ColabOneHubSearchOptions struct {
 	Token    string `json:"token,omitempty"`
 	Modality string `json:"modality"`
 	Family   string `json:"family"`
+	Format   string `json:"format,omitempty"`
 }
 
 // String redacts Token so formatting or logging search options never leaks Hugging Face tokens.
@@ -235,9 +258,10 @@ type ColabOneHubSearchResult struct {
 	NextCursor string             `json:"next_cursor"`
 }
 
-// ColabOneHubFile describes a runnable GGUF artifact (single file or grouped shards).
+// ColabOneHubFile describes a runnable GGUF or Safetensors artifact (single file or grouped shards).
 type ColabOneHubFile struct {
 	Filename     string `json:"filename"`
+	Format       string `json:"format,omitempty"`
 	Size         int64  `json:"size"`
 	Shards       int    `json:"shards"`
 	Quantization string `json:"quantization"`
@@ -454,6 +478,13 @@ func (c *ColabOneHubClient) SearchModels(
 	if _, ok := validModalities[normModality]; !ok {
 		return nil, ErrInvalidModalityFilter
 	}
+	normFormat := strings.ToLower(strings.TrimSpace(opts.Format))
+	if normFormat == "" {
+		normFormat = "gguf"
+	}
+	if normFormat != "gguf" && normFormat != "safetensors" {
+		return nil, ErrInvalidFormatFilter
+	}
 	if utf8.RuneCountInString(opts.Family) > maxFamilyRunes {
 		return nil, ErrInvalidFamilyFilter
 	}
@@ -477,7 +508,7 @@ func (c *ColabOneHubClient) SearchModels(
 	if normModality == "text" {
 		limit = "30"
 	}
-	models, nextCursor, err := c.fetchHubModelsPage(ctx, effectiveQuery, sortParam, normModality, "", limit, opts.Cursor, opts.Token)
+	models, nextCursor, err := c.fetchHubModelsPage(ctx, effectiveQuery, sortParam, normModality, "", limit, opts.Cursor, opts.Token, normFormat)
 	if err != nil {
 		return nil, err
 	}
@@ -598,7 +629,7 @@ func (c *ColabOneHubClient) searchMultiPipelineModels(
 	pages := make([]pipelinePageResult, len(targets))
 	if len(targets) == 1 {
 		t := targets[0]
-		models, nextCur, err := c.fetchHubModelsPage(ctx, effectiveQuery, sortParam, normModality, t.pipeline, limit, t.cursor, token)
+		models, nextCur, err := c.fetchHubModelsPage(ctx, effectiveQuery, sortParam, normModality, t.pipeline, limit, t.cursor, token, "gguf")
 		pages[0] = pipelinePageResult{pipeline: t.pipeline, models: models, nextCursor: nextCur, err: err}
 	} else {
 		if ctx == nil {
@@ -611,7 +642,7 @@ func (c *ColabOneHubClient) searchMultiPipelineModels(
 		for i, t := range targets {
 			go func(idx int, target pipelineTarget) {
 				defer wg.Done()
-				models, nextCur, err := c.fetchHubModelsPage(reqCtx, effectiveQuery, sortParam, normModality, target.pipeline, limit, target.cursor, token)
+				models, nextCur, err := c.fetchHubModelsPage(reqCtx, effectiveQuery, sortParam, normModality, target.pipeline, limit, target.cursor, token, "gguf")
 				if errors.Is(err, ErrHubAccessDenied) || errors.Is(err, ErrHubRateLimited) {
 					cancel()
 				}
@@ -751,6 +782,73 @@ func sortHubModels(models []ColabOneHubModel, sortKey string) {
 	})
 }
 
+// InferSafetensorsQuantization infers a normalized precision label for a Safetensors checkpoint.
+func InferSafetensorsQuantization(repo, filename string) string {
+	for _, text := range []string{filename, repo} {
+		if text == "" {
+			continue
+		}
+		for _, entry := range safetensorsQuantMatchers {
+			if entry.pattern.MatchString(text) {
+				return entry.label
+			}
+		}
+	}
+	return "BF16"
+}
+
+// CollectSafetensorsCheckpointFiles collects root Safetensors weight shards and allowlisted config/tokenizer files.
+func CollectSafetensorsCheckpointFiles(siblings map[string]map[string]any) ([]string, []string) {
+	if _, hasCfg := siblings["config.json"]; !hasCfg {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(siblings))
+	for name := range siblings {
+		keys = append(keys, name)
+	}
+	sort.Strings(keys)
+	var weights []string
+	var configs []string
+	for _, name := range keys {
+		if name == "" || strings.HasPrefix(name, ".") {
+			continue
+		}
+		hasSlash := strings.Contains(name, "/")
+		if hasSlash && !strings.HasPrefix(name, "tokenizer-compat/") {
+			continue
+		}
+		low := strings.ToLower(name)
+		base := low
+		if idx := strings.LastIndexByte(low, '/'); idx >= 0 {
+			base = low[idx+1:]
+		}
+		ignored := false
+		for _, pref := range safetensorsIgnorePrefixes {
+			if strings.HasPrefix(base, pref) {
+				ignored = true
+				break
+			}
+		}
+		if ignored {
+			continue
+		}
+		if !hasSlash && strings.HasSuffix(low, ".safetensors") {
+			if safetensorsAuxWeightRe.MatchString(base) {
+				continue
+			}
+			weights = append(weights, name)
+			continue
+		}
+		for _, suffix := range safetensorsConfigSuffixes {
+			if strings.HasSuffix(low, suffix) {
+				configs = append(configs, name)
+				break
+			}
+		}
+	}
+	return weights, configs
+}
+
 func (c *ColabOneHubClient) fetchHubModelsPage(
 	ctx context.Context,
 	effectiveQuery string,
@@ -760,16 +858,23 @@ func (c *ColabOneHubClient) fetchHubModelsPage(
 	limit string,
 	cursor string,
 	token string,
+	modelFormat string,
 ) ([]ColabOneHubModel, string, error) {
+	hfFilter := "gguf"
+	if modelFormat == "safetensors" {
+		hfFilter = "safetensors"
+	}
 	params := url.Values{
 		"search":    {effectiveQuery},
-		"filter":    {"gguf"},
+		"filter":    {hfFilter},
 		"sort":      {sortParam},
 		"direction": {"-1"},
 		"limit":     {limit},
 	}
 	if pipelineTag != "" {
 		params.Set("pipeline_tag", pipelineTag)
+	} else if modelFormat == "safetensors" && (normModality == "text" || normModality == "all") {
+		params.Set("pipeline_tag", "text-generation")
 	}
 	if cursor != "" {
 		params.Set("cursor", cursor)
@@ -933,12 +1038,82 @@ func (c *ColabOneHubClient) ModelFiles(
 		}
 		files = append(files, ColabOneHubFile{
 			Filename:     name,
+			Format:       "gguf",
 			Size:         totalSize,
 			Shards:       count,
 			Quantization: ExtractQuantization(name),
 			Supported:    supported,
 			Reason:       reason,
 		})
+	}
+
+	if itemModality != "image" && itemModality != "video" {
+		stWeights, stConfigs := CollectSafetensorsCheckpointFiles(siblings)
+		if len(stWeights) > 0 {
+			totalFileCount := len(stWeights) + len(stConfigs)
+			stSupported := totalFileCount > 0 && totalFileCount <= maxGGUFShards
+			var stTotalSize int64
+			for _, wpath := range stWeights {
+				var lfs map[string]any
+				if sib := siblings[wpath]; sib != nil {
+					if rawLFS, ok := sib["lfs"].(map[string]any); ok {
+						lfs = rawLFS
+					}
+				}
+				size, sizeOK := parsePositiveJSONInt64(lfs["size"])
+				sha, shaOK := lfs["sha256"].(string)
+				if sizeOK && shaOK && sha256Re.MatchString(sha) {
+					if size > math.MaxInt64-stTotalSize {
+						stSupported = false
+						stTotalSize = math.MaxInt64
+					} else {
+						stTotalSize += size
+					}
+				} else {
+					stSupported = false
+				}
+			}
+			for _, cpath := range stConfigs {
+				sib := siblings[cpath]
+				var size int64
+				var sizeOK bool
+				if sib != nil {
+					if rawLFS, ok := sib["lfs"].(map[string]any); ok {
+						size, sizeOK = parsePositiveJSONInt64(rawLFS["size"])
+					}
+					if !sizeOK {
+						size, sizeOK = parsePositiveJSONInt64(sib["size"])
+					}
+				}
+				if sizeOK {
+					if size > math.MaxInt64-stTotalSize {
+						stSupported = false
+						stTotalSize = math.MaxInt64
+					} else {
+						stTotalSize += size
+					}
+				} else {
+					stSupported = false
+				}
+			}
+			stReason := ""
+			if !stSupported {
+				if totalFileCount > maxGGUFShards {
+					stReason = "模型文件数量超过 128 个上限"
+				} else {
+					stReason = missingMetaReason
+				}
+			}
+			files = append(files, ColabOneHubFile{
+				Filename:     stWeights[0],
+				Format:       "safetensors",
+				Size:         stTotalSize,
+				Shards:       len(stWeights),
+				Quantization: InferSafetensorsQuantization(repo, stWeights[0]),
+				Supported:    stSupported,
+				Reason:       stReason,
+			})
+		}
 	}
 
 	sort.Slice(files, func(i, j int) bool {

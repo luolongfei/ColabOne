@@ -2367,13 +2367,14 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			modality = "all"
 		}
 		family := asString(payload["family"])
+		format := asString(payload["format"])
 		hfTok := ""
 		if v, ok := c.vault.Get("hf"); ok {
 			if s, ok := v.(string); ok {
 				hfTok = s
 			}
 		}
-		return c.hub.SearchModels(ctx, query, sortBy, cursor, hfTok, modality, family)
+		return c.hub.SearchModels(ctx, query, sortBy, cursor, hfTok, modality, family, format)
 
 	case "hub.files":
 		if c.hub == nil {
@@ -2424,7 +2425,11 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 				}
 				if wantLoad {
 					dlBody["load"] = true
-					for _, k := range []string{"context_length", "temperature"} {
+					loadKeys := []string{"context_length", "temperature"}
+					if c.runtimeSupportsMultiEngine("") {
+						loadKeys = append(loadKeys, "engine", "speculative_mode", "kv_cache_mode")
+					}
+					for _, k := range loadKeys {
 						if val, exists := payloadCopy[k]; exists {
 							dlBody[k] = val
 						}
@@ -2973,7 +2978,11 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		}
 		if wantLoad {
 			dlBody["load"] = true
-			for _, k := range []string{"context_length", "temperature"} {
+			loadKeys := []string{"context_length", "temperature"}
+			if c.runtimeSupportsMultiEngine("") {
+				loadKeys = append(loadKeys, "engine", "speculative_mode", "kv_cache_mode")
+			}
+			for _, k := range loadKeys {
 				if val, exists := payload[k]; exists {
 					dlBody[k] = val
 				}
@@ -2997,7 +3006,11 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			return nil, err
 		}
 		options := make(map[string]any)
-		for _, k := range []string{"context_length", "temperature"} {
+		loadKeys := []string{"context_length", "temperature"}
+		if c.runtimeSupportsMultiEngine("") {
+			loadKeys = append(loadKeys, "engine", "speculative_mode", "kv_cache_mode")
+		}
+		for _, k := range loadKeys {
 			if val, exists := payload[k]; exists {
 				options[k] = val
 			}

@@ -733,7 +733,7 @@ type ActivityLogger interface {
 
 // HubClient queries Hugging Face model search and file listings.
 type HubClient interface {
-	SearchModels(ctx context.Context, query, sort, cursor, token, modality, family string) (map[string]any, error)
+	SearchModels(ctx context.Context, query, sort, cursor, token, modality, family, format string) (map[string]any, error)
 	ModelFiles(ctx context.Context, repo, token string) (map[string]any, error)
 }
 

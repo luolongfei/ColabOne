@@ -1850,7 +1850,7 @@ def download_files_parallel(
             not item.partial.exists()
             or item.partial.is_symlink()
             or item.partial.stat().st_size != item.size
-            or computed_sha256.lower() != item.sha256.lower()
+            or (bool(item.sha256) and computed_sha256.lower() != item.sha256.lower())
         ):
             if item.partial.exists() and not item.partial.is_dir():
                 item.partial.unlink(missing_ok=True)
@@ -2200,7 +2200,7 @@ def download_files_parallel(
                         if inline_hasher is not None
                         else prefix_hasher.finish()  # type: ignore[union-attr]
                     )
-                    if computed_sha256.lower() != item.sha256.lower():
+                    if item.sha256 and computed_sha256.lower() != item.sha256.lower():
                         # Corrupt Xet reconstruction: discard partial and allow HTTP range fallback once.
                         if item.partial.exists() and not item.partial.is_dir():
                             item.partial.unlink(missing_ok=True)
@@ -2949,7 +2949,7 @@ def download_files_parallel(
                             f"{file_label} {it.index}/{it.file_count} 本地缓存分块已完整，正在校验 SHA-256"
                         )
                         computed = _sha256_file_range(it.partial, it.size, task).hexdigest()
-                        if computed.lower() != it.sha256.lower():
+                        if it.sha256 and computed.lower() != it.sha256.lower():
                             it.partial.unlink(missing_ok=True)
                             metadata_path(it.partial).unlink(missing_ok=True)
                             with coord_lock:

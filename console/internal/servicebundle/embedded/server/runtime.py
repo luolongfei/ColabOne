@@ -51,12 +51,19 @@ from common.live_studio import (
     validate_colabone_live_relative_path,
 )
 from common.location import infer_location_from_endpoint, probe_vm_location
+from common.inference_engine import recommend_colabone_inference_plan
 from common.models import (
     ModelSpec,
     resolve_colabone_api_model_id,
     validate_colabone_api_model_id,
 )
 from server.drive import ColabOneDrive
+from server.inference_engines import (
+    ColabOneLlamaCppAdapter,
+    ColabOneSGLangAdapter,
+    ColabOneSeppiaAdapter,
+    prepare_colabone_drafter,
+)
 from server.telemetry import ColabOneResourceSampler
 from server.download import (
     ColabOneDownloadItem,
@@ -770,6 +777,7 @@ class ColabOneRuntime:
         self.tasks: dict[str, ColabOneTask] = {}
         self.loaded = None
         self.active_options = {}
+        self.active_llm_engine: dict[str, object] = {}
         self.proc = None
         self.chat_transport = None
         self.telemetry = ColabOneResourceSampler()
@@ -1075,12 +1083,14 @@ class ColabOneRuntime:
             if self.proc and self.proc.poll() is not None:
                 self.proc, self.loaded = None, None
                 self.active_options = {}
+                self.active_llm_engine = {}
             telemetry_alive = (
                 self._telemetry_thread is not None
                 and self._telemetry_thread.is_alive()
             )
             loaded = self.loaded
             active_options = self.active_options.copy()
+            active_llm_engine = copy.deepcopy(self.active_llm_engine)
             location = copy.deepcopy(self.location)
             idle_minutes = self.idle_minutes
             release_mode = getattr(self, "release_mode", "idle")
@@ -1155,10 +1165,12 @@ class ColabOneRuntime:
                 "comfyui_anime_gen_task_id",
                 "comfyui_audio_extract",
                 "comfyui_audio_extract_task_id",
+                "llm_multi_engine",
             ],
             "comfyui": comfy_status,
             "live_studio": live_status,
             "active_engine": active_engine,
+            "llm_engine": active_llm_engine or None,
             "idle": idle,
             "id": self.runtime_id,
             "state": "releasing" if quiescing else "ready",
@@ -1209,7 +1221,10 @@ class ColabOneRuntime:
                 (directory / "verified.json").read_text(encoding="utf-8")
             )
             return all(
-                receipt.get(f.path) == f.sha256
+                (
+                    (f.path in receipt and not f.sha256)
+                    or receipt.get(f.path) == f.sha256
+                )
                 and (directory / f.path).stat().st_size == f.size
                 for f in model.files
             )
@@ -1539,7 +1554,10 @@ class ColabOneRuntime:
                             progress=0.95,
                             message="正在将模型装载到远端 GPU 显存",
                         )
-                        self._load(t, load_spec)
+                        if clean_token:
+                            self._load(t, load_spec, hf_token=clean_token)
+                        else:
+                            self._load(t, load_spec)
                 except ColabOneCancelledError:
                     raise
                 except Exception as exc:
@@ -1606,11 +1624,17 @@ class ColabOneRuntime:
                 and target.is_file()
                 and target.stat().st_size == file.size
             ):
-                already_verified = existing_receipt.get(file.path) == file.sha256
+                already_verified = (
+                    (file.path in existing_receipt and not file.sha256)
+                    or existing_receipt.get(file.path) == file.sha256
+                )
                 if not already_verified:
-                    with stats.lock:
-                        stats.file, stats.index = file.path, index
-                    already_verified = self.sha256(target, task) == file.sha256
+                    if not file.sha256:
+                        already_verified = True
+                    else:
+                        with stats.lock:
+                            stats.file, stats.index = file.path, index
+                        already_verified = self.sha256(target, task) == file.sha256
                 if already_verified:
                     with receipt_lock:
                         receipt[file.path] = file.sha256
@@ -2231,6 +2255,9 @@ class ColabOneRuntime:
         is_ple_hybrid = needs_hybrid and any(
             tok in identity_text
             for tok in (
+                "qwen4",
+                "qwen-4",
+                "qwen_4",
                 "flash-next",
                 "flash_next",
                 "deepseek-v4",
@@ -2257,6 +2284,9 @@ class ColabOneRuntime:
             or any(
                 tok in arch_text
                 for tok in (
+                    "qwen4",
+                    "qwen-4",
+                    "qwen_4",
                     "flash-next",
                     "flash_next",
                     "qwen3-next",
@@ -2276,6 +2306,29 @@ class ColabOneRuntime:
                 )
             )
         )
+        llama_rec = recommend_colabone_inference_plan(
+            m,
+            gpu,
+            host_ram_avail_mib=host_avail_mib,
+            context_length=m.context_length,
+            requested_engine="llama_cpp",
+            requested_speculative=getattr(m, "speculative_mode", "auto"),
+            requested_kv_cache=getattr(m, "kv_cache_mode", "auto"),
+        )
+        use_native_mtp = llama_rec.get("speculative_mode") == "mtp"
+        llama_tuning = llama_rec.get("tuning") or {}
+        mtp_draft_n = int(llama_tuning.get("llama_mtp_draft_n") or 3)
+        moe_cache_mib = (
+            int(llama_rec.get("moe_cache_mib") or 0)
+            if (needs_hybrid and is_moe_arch)
+            else 0
+        )
+        req_kv_mode = str(getattr(m, "kv_cache_mode", "auto") or "auto").strip().lower()
+        primary_kv_type = "q8_0"
+        if req_kv_mode == "bf16":
+            primary_kv_type = "f16"
+        elif req_kv_mode in ("q4_0", "seal2") and not is_mla_arch:
+            primary_kv_type = "q4_0"
         # Reserve headroom for CUDA 12.8 / cuBLAS / Blackwell runtime workspace.
         if gpu_total_mib >= 75000:
             primary_margin_mib, wide_margin_mib = 2048, 4096
@@ -2307,19 +2360,27 @@ class ColabOneRuntime:
                 return None
             return max(2048, ctx // 32)
 
-        # Halve CPU MoE expert weight scans during prefill on 80-96 GiB hybrid MoE runs
-        # only (dense models get minimal PP gain from -ub 1024 while paying extra VRAM scratch
-        # that would cause --fit on to spill extra layers to CPU).
-        primary_ubatch_size = (
-            1024
-            if (
-                needs_hybrid
-                and is_moe_arch
-                and gpu_total_mib >= 75000
-                and m.context_length >= 8192
-            )
-            else None
-        )
+        # Tune prefill batch/ubatch per GPU tier:
+        # - 80-96 GiB full-VRAM runs with >=8 GiB headroom use -b 4096 -ub 2048 to saturate HBM3/GDDR7 prefill FLOPS.
+        # - 24-40 GiB full-VRAM runs with >=4 GiB headroom use -b 2048 -ub 1024.
+        # - 80-96 GiB hybrid MoE runs use -b 2048 -ub 1024 to halve CPU-resident expert scans.
+        # - T4 16 GiB & tight-VRAM runs keep lean defaults to preserve VRAM headroom.
+        tuned_batch_size = int(llama_tuning.get("llama_batch_size") or 0)
+        tuned_ubatch_size = int(llama_tuning.get("llama_ubatch_size") or 0)
+        if tuned_batch_size > 0 and tuned_ubatch_size > 0:
+            primary_batch_size: int | None = tuned_batch_size
+            primary_ubatch_size: int | None = tuned_ubatch_size
+        elif (
+            needs_hybrid
+            and is_moe_arch
+            and gpu_total_mib >= 75000
+            and m.context_length >= 8192
+        ):
+            primary_batch_size = 2048
+            primary_ubatch_size = 1024
+        else:
+            primary_batch_size = None
+            primary_ubatch_size = None
 
         def make_fit_cmd(
             *,
@@ -2333,6 +2394,9 @@ class ColabOneRuntime:
             ubatch_size: int | None = None,
             cache_ram_mib: int | None = tuned_cache_ram_mib,
             use_checkpoint_tuning: bool = True,
+            enable_mtp: bool = False,
+            enable_moe_cache: bool = False,
+            enable_lazy_ple: bool = False,
         ) -> list[str]:
             cmd = [
                 str(engine),
@@ -2365,6 +2429,19 @@ class ColabOneRuntime:
                 )
             if cache_ram_mib:
                 cmd.extend(["--cache-ram", str(cache_ram_mib)])
+            if enable_lazy_ple:
+                cmd.extend(["--load-mode", "mmap", "--lazy-mode", "on"])
+            if enable_moe_cache and moe_cache_mib > 0:
+                cmd.extend(
+                    [
+                        "--moe-cache-mib",
+                        str(moe_cache_mib),
+                        "--moe-cache-cpu-share",
+                        "0.05",
+                    ]
+                )
+            if enable_mtp:
+                cmd.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", str(mtp_draft_n)])
             cms = compute_checkpoint_step(ctx_size) if use_checkpoint_tuning else None
             if cms:
                 cmd.extend(["--checkpoint-min-step", str(cms)])
@@ -2374,21 +2451,30 @@ class ColabOneRuntime:
         plans: list[tuple[str, list[str]]] = []
 
         # Scenario 1: Primary optimal auto-fit (100% GPU residency when fitting in
-        # VRAM; native MoE/dense VRAM+RAM fit + native lazy-mmap PLE when oversized).
+        # VRAM; native MoE/dense VRAM+RAM fit + PR #29887 MoE LRU cache + native MTP + lazy-mmap PLE).
+        primary_tags: list[str] = ["--fit on", f"KV {primary_kv_type}"]
+        if use_native_mtp:
+            primary_tags.append(f"MTP×{mtp_draft_n}")
+        if moe_cache_mib > 0:
+            primary_tags.append(f"MoE 缓存 {moe_cache_mib} MiB")
+        tag_str = " · ".join(primary_tags)
         if is_ple_hybrid:
-            primary_label = "GPU 显存 + 内存 PLE 协同装配（--fit on · KV q8_0）"
+            primary_label = f"GPU 显存 + 内存 PLE 协同装配（{tag_str}）"
         elif needs_hybrid:
-            primary_label = "GPU 显存 + 系统内存智能混合装配（--fit on · KV q8_0）"
+            primary_label = f"GPU 显存 + 系统内存智能混合装配（{tag_str}）"
         else:
-            primary_label = "全量 GPU 驻留（FlashAttn · --fit on · KV q8_0）"
+            primary_label = f"全量 GPU 驻留（FlashAttn · {tag_str}）"
         plans.append(
             (
                 primary_label,
                 make_fit_cmd(
-                    kv_k="q8_0",
-                    kv_v="q8_0",
-                    batch_size=2048 if primary_ubatch_size else None,
+                    kv_k=primary_kv_type,
+                    kv_v=primary_kv_type,
+                    batch_size=primary_batch_size,
                     ubatch_size=primary_ubatch_size,
+                    enable_mtp=use_native_mtp,
+                    enable_moe_cache=moe_cache_mib > 0,
+                    enable_lazy_ple=is_ple_hybrid,
                 ),
             )
         )
@@ -2403,6 +2489,8 @@ class ColabOneRuntime:
                         kv_k="q4_0",
                         kv_v="q8_0",
                         fit_target_mib=wide_margin_mib,
+                        enable_moe_cache=moe_cache_mib > 0,
+                        enable_lazy_ple=is_ple_hybrid,
                     ),
                 )
             )
@@ -2413,6 +2501,7 @@ class ColabOneRuntime:
                     kv_k="q4_0",
                     kv_v="q4_0",
                     fit_target_mib=wide_margin_mib,
+                    enable_lazy_ple=is_ple_hybrid,
                 ),
             )
         )
@@ -2476,6 +2565,15 @@ class ColabOneRuntime:
             ]
             if tuned_cache_ram_mib:
                 manual_moe_cmd.extend(["--cache-ram", str(tuned_cache_ram_mib)])
+            if moe_cache_mib > 0:
+                manual_moe_cmd.extend(
+                    [
+                        "--moe-cache-mib",
+                        str(moe_cache_mib),
+                        "--moe-cache-cpu-share",
+                        "0.05",
+                    ]
+                )
             manual_cms = compute_checkpoint_step(m.context_length)
             if manual_cms:
                 manual_moe_cmd.extend(["--checkpoint-min-step", str(manual_cms)])
@@ -2508,7 +2606,7 @@ class ColabOneRuntime:
         )
         return needs_hybrid, plans
 
-    def _load(self, task, m):
+    def _load(self, task, m, hf_token: str = ""):
         if callable(
             getattr(self.comfy.tts, "cancel_prefetch_and_release_warm_worker", None)
         ):
@@ -2566,212 +2664,380 @@ class ColabOneRuntime:
             f"远端设备 {gpu.get('name', 'GPU')}，显存 {gpu['total_mib'] / 1024:.1f} GiB"
             + (f"，模型权重 {model_gib:.1f} GiB" if model_gib >= 0.5 else "")
         )
-        engine = self.prepare_engine(task)
-        task.check()
         file = next(f for f in m.files if f.role == "model")
         model_path = self.models_dir / m.id / file.path
-        env = _sanitized_subprocess_env()
+        base_env = _sanitized_subprocess_env()
         engine_base = self.root / "engine"
         try:
-            rel = engine.resolve().relative_to(engine_base.resolve())
-            lib_search_root = (
-                engine_base / rel.parts[0] if len(rel.parts) >= 2 else engine.parent
-            )
-        except ValueError:
-            lib_search_root = engine.parent
-        lib_dirs = (
-            {str(p.parent) for p in lib_search_root.rglob("*.so*")}
-            if lib_search_root.is_dir()
-            else set()
+            disk_free_mib = shutil.disk_usage(self.root).free // (1024 * 1024)
+        except OSError:
+            disk_free_mib = 0
+        recommendation = recommend_colabone_inference_plan(
+            m,
+            gpu,
+            host_ram_avail_mib=self.host_memory_mib(),
+            disk_free_mib=disk_free_mib,
+            context_length=m.context_length,
+            requested_engine=getattr(m, "engine", "auto"),
+            requested_speculative=getattr(m, "speculative_mode", "auto"),
+            requested_kv_cache=getattr(m, "kv_cache_mode", "auto"),
         )
-        ld_parts = sorted(lib_dirs)
-        if env.get("LD_LIBRARY_PATH"):
-            ld_parts.append(env["LD_LIBRARY_PATH"])
-        if ld_parts:
-            env["LD_LIBRARY_PATH"] = ":".join(ld_parts)
-        needs_hybrid, plans = self._build_llama_load_plans(engine, m, model_path, gpu)
-        if needs_hybrid:
+        if recommendation.get("override_rejected_reason"):
             task.note(
-                "模型体积大于当前显存，已自动启用 GPU 显存 + 系统内存混合装载（--fit on），溢出权重将自动分配至内存"
+                f"手动指定引擎不适用于当前环境（{recommendation['override_rejected_reason']}），已自动切换至 {recommendation['engine_label']}",
+                "warning",
             )
+        task.note(
+            f"硬件自适应推荐引擎：{recommendation['engine_label']}（{recommendation['reason']}；预计速度 {recommendation['estimated_tps']}）"
+        )
+
+        engine_chain: list[str] = [str(recommendation["effective_engine"])]
+        for fb in recommendation.get("fallback_engines") or []:
+            if fb not in engine_chain:
+                engine_chain.append(str(fb))
+
         log = self.root / "engine.log"
         last_error = "模型加载失败"
-        for attempt_idx, (plan_label, args) in enumerate(plans):
-            task.check()
-            task.note(f"启动 llama.cpp：{plan_label}")
-            effective_ctx = self._plan_context_length(args, m.context_length)
-            if log.is_symlink():
-                raise ValueError("推理引擎日志文件不能是符号链接")
-            log_flags = (
-                os.O_WRONLY
-                | os.O_CREAT
-                | os.O_TRUNC
-                | getattr(os, "O_NOFOLLOW", 0)
-            )
+        fallback_reason = ""
+
+        def _read_engine_log() -> str:
+            max_bytes = 32768
+            log_fd = -1
             try:
-                log_fd = os.open(log, log_flags, 0o600)
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    raise ValueError("推理引擎日志文件不能是符号链接") from None
-                raise
-            try:
+                if log.is_symlink():
+                    return ""
+                log_fd = os.open(
+                    str(log),
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_BINARY", 0),
+                )
                 st = os.fstat(log_fd)
                 if not stat.S_ISREG(st.st_mode):
-                    raise ValueError("推理引擎日志路径必须是普通文件")
-                if hasattr(os, "fchmod"):
-                    os.fchmod(log_fd, 0o600)
-                log_stream = os.fdopen(log_fd, "wb")
-            except BaseException:
-                os.close(log_fd)
-                raise
-            with log_stream as stream:
-                proc = self._start_engine(
-                    task,
-                    args,
-                    env=env,
-                    stdout=stream,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                )
-            raw_log = ""
-            attempt_detail = ""
+                    return ""
+                truncated = False
+                if st.st_size > max_bytes:
+                    os.lseek(log_fd, -max_bytes, os.SEEK_END)
+                    truncated = True
+                with os.fdopen(log_fd, "rb") as lf:
+                    log_fd = -1
+                    raw = lf.read(max_bytes)
+                if truncated and raw:
+                    idx = 0
+                    n = len(raw)
+                    while idx < n and (raw[idx] & 0xC0) == 0x80:
+                        idx += 1
+                    if idx:
+                        raw = raw[idx:]
+                return raw.decode("utf-8", errors="replace")
+            except OSError:
+                return ""
+            finally:
+                if log_fd >= 0:
+                    try:
+                        os.close(log_fd)
+                    except OSError:
+                        pass
 
-            def _read_engine_log() -> str:
-                max_bytes = 32768
-                log_fd = -1
-                try:
-                    if log.is_symlink():
-                        return ""
-                    log_fd = os.open(
-                        str(log),
-                        os.O_RDONLY
-                        | getattr(os, "O_NOFOLLOW", 0)
-                        | getattr(os, "O_BINARY", 0),
+        engine_names = {
+            "seppia": "Seppia",
+            "sglang": "SGLang",
+            "llama_cpp": "llama.cpp",
+        }
+        for eng_idx, engine_id in enumerate(engine_chain):
+            task.check()
+            eng_label = engine_names.get(engine_id, engine_id)
+            eng_rec = (
+                recommendation
+                if eng_idx == 0
+                else recommend_colabone_inference_plan(
+                    m,
+                    gpu,
+                    host_ram_avail_mib=self.host_memory_mib(),
+                    disk_free_mib=disk_free_mib,
+                    context_length=m.context_length,
+                    requested_engine=engine_id,
+                    requested_speculative=getattr(m, "speculative_mode", "auto"),
+                    requested_kv_cache=getattr(m, "kv_cache_mode", "auto"),
+                )
+            )
+            try:
+                drafter_dir = None
+                if eng_rec.get("speculative_mode") == "dflash2" and eng_rec.get("drafter_id"):
+                    try:
+                        drafter_dir = prepare_colabone_drafter(
+                            self,
+                            task,
+                            str(eng_rec["drafter_id"]),
+                            hf_token=hf_token,
+                        )
+                    except ColabOneCancelledError:
+                        raise
+                    except Exception as dr_exc:
+                        task.note(
+                            f"DFlash2 草稿模型准备失败（{dr_exc}），将自动降级为内置 MTP 或普通解码",
+                            "warning",
+                        )
+                        drafter_dir = None
+
+                if engine_id == "seppia":
+                    binary, eng_ver = ColabOneSeppiaAdapter.prepare(self, task)
+                    task.check()
+                    plans = ColabOneSeppiaAdapter.build_launch_plans(
+                        binary,
+                        eng_ver,
+                        m,
+                        model_path,
+                        gpu,
+                        eng_rec,
+                        drafter_dir=drafter_dir,
+                        base_env=base_env,
+                        engine_base=engine_base,
                     )
+                    needs_hybrid = any(p.needs_hybrid for p in plans)
+                elif engine_id == "sglang":
+                    py_bin, eng_ver = ColabOneSGLangAdapter.prepare(self, task)
+                    task.check()
+                    plans = ColabOneSGLangAdapter.build_launch_plans(
+                        py_bin,
+                        eng_ver,
+                        m,
+                        model_path,
+                        gpu,
+                        eng_rec,
+                        drafter_dir=drafter_dir,
+                        base_env=base_env,
+                    )
+                    needs_hybrid = False
+                else:
+                    binary, eng_ver = ColabOneLlamaCppAdapter.prepare(self, task)
+                    task.check()
+                    needs_hybrid, plans = ColabOneLlamaCppAdapter.build_launch_plans(
+                        self,
+                        binary,
+                        eng_ver,
+                        m,
+                        model_path,
+                        gpu,
+                        eng_rec,
+                        base_env=base_env,
+                        engine_base=engine_base,
+                    )
+                    if needs_hybrid:
+                        task.note(
+                            "模型体积大于当前显存，已自动启用 GPU 显存 + 系统内存混合装载（--fit on），溢出权重将自动分配至内存"
+                        )
+            except ColabOneCancelledError:
+                raise
+            except Exception as prep_exc:
+                last_error = f"{eng_label} 引擎准备失败：{prep_exc}"
+                if eng_idx + 1 < len(engine_chain):
+                    next_label = engine_names.get(
+                        engine_chain[eng_idx + 1], engine_chain[eng_idx + 1]
+                    )
+                    fallback_reason = str(prep_exc)
+                    task.note(
+                        f"{eng_label} 准备失败（{prep_exc}），正在自动回退至 {next_label}…",
+                        "warning",
+                    )
+                    continue
+                raise
+
+            engine_fatal = False
+            for attempt_idx, plan in enumerate(plans):
+                task.check()
+                plan_label = plan.label
+                args = plan.args
+                effective_ctx = plan.effective_ctx
+                task.note(f"启动 {eng_label}：{plan_label}")
+                if log.is_symlink():
+                    raise ValueError("推理引擎日志文件不能是符号链接")
+                log_flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_TRUNC
+                    | getattr(os, "O_NOFOLLOW", 0)
+                )
+                try:
+                    log_fd = os.open(log, log_flags, 0o600)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise ValueError("推理引擎日志文件不能是符号链接") from None
+                    raise
+                try:
                     st = os.fstat(log_fd)
                     if not stat.S_ISREG(st.st_mode):
-                        return ""
-                    truncated = False
-                    if st.st_size > max_bytes:
-                        os.lseek(log_fd, -max_bytes, os.SEEK_END)
-                        truncated = True
-                    with os.fdopen(log_fd, "rb") as lf:
-                        log_fd = -1
-                        raw = lf.read(max_bytes)
-                    if truncated and raw:
-                        idx = 0
-                        n = len(raw)
-                        while idx < n and (raw[idx] & 0xC0) == 0x80:
-                            idx += 1
-                        if idx:
-                            raw = raw[idx:]
-                    return raw.decode("utf-8", errors="replace")
-                except OSError:
-                    return ""
-                finally:
-                    if log_fd >= 0:
-                        try:
-                            os.close(log_fd)
-                        except OSError:
-                            pass
-
-            try:
-                load_started = time.monotonic()
-                load_last_note = load_started
-                deadline = load_started + 600
-                exited_early = False
-                while time.monotonic() < deadline:
-                    task.check()
-                    if proc.poll() is not None:
-                        exited_early = True
-                        raw_log = _read_engine_log()
-                        attempt_detail = self._summarize_engine_error(
-                            raw_log, proc.returncode
-                        )
-                        last_error = (
-                            f"模型加载失败（推理进程已退出，退出码 {proc.returncode}）"
-                            + (f"：{attempt_detail}" if attempt_detail else "")
-                        )
-                        break
-                    try:
-                        if (
-                            self._http_session().get(
-                                "http://127.0.0.1:8081/health", timeout=2
-                            ).status_code
-                            == 200
-                        ):
-                            task.note(
-                                f"模型权重已就绪（{plan_label}，耗时 {time.monotonic() - load_started:.1f} 秒）"
-                            )
-                            warmup_fatal = self._warmup_llama(task, proc, m.id)
-                            if proc.poll() is not None:
-                                exited_early = True
-                                raw_log = _read_engine_log()
-                                attempt_detail = self._summarize_engine_error(
-                                    raw_log, proc.returncode
-                                )
-                                last_error = (
-                                    f"模型预热失败（推理进程已退出，退出码 {proc.returncode}）"
-                                    + (f"：{attempt_detail}" if attempt_detail else "")
-                                )
-                                break
-                            if warmup_fatal:
-                                exited_early = True
-                                raw_log = _read_engine_log()
-                                attempt_detail = (
-                                    self._summarize_engine_error(raw_log)
-                                    or warmup_fatal
-                                )
-                                last_error = f"模型预热失败：{attempt_detail}"
-                                break
-                            if effective_ctx != m.context_length:
-                                task.note(
-                                    f"当前显存紧张，上下文已自动调整为 {effective_ctx} tokens 以完成装载",
-                                    "warning",
-                                )
-                            self._engine_ready(
-                                task,
-                                proc,
-                                m.id,
-                                {
-                                    "context_length": effective_ctx,
-                                    "temperature": m.temperature,
-                                },
-                            )
-                            task.note("模型加载成功，远端推理服务已就绪")
-                            return
-                    except requests.RequestException:
-                        pass
-                    now = time.monotonic()
-                    if now - load_last_note >= 10:
-                        load_last_note = now
-                        task.note(
-                            f"正在载入模型权重（已耗时 {int(now - load_started)} 秒）"
-                        )
-                    task.update(
-                        message="混合装载到显存与内存" if needs_hybrid else "加载到远端显存"
+                        raise ValueError("推理引擎日志路径必须是普通文件")
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(log_fd, 0o600)
+                    log_stream = os.fdopen(log_fd, "wb")
+                except BaseException:
+                    os.close(log_fd)
+                    raise
+                with log_stream as stream:
+                    proc = self._start_engine(
+                        task,
+                        args,
+                        env=plan.env,
+                        stdout=stream,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
                     )
-                    if task.cancel.wait(1):
+                raw_log = ""
+                attempt_detail = ""
+                try:
+                    load_started = time.monotonic()
+                    load_last_note = load_started
+                    deadline = load_started + plan.startup_timeout_seconds
+                    exited_early = False
+                    while time.monotonic() < deadline:
                         task.check()
-                if not exited_early:
-                    raise RuntimeError("模型加载超过 10 分钟")
-            except BaseException:
+                        if proc.poll() is not None:
+                            exited_early = True
+                            raw_log = _read_engine_log()
+                            attempt_detail = self._summarize_engine_error(
+                                raw_log, proc.returncode
+                            )
+                            last_error = (
+                                f"模型加载失败（推理进程已退出，退出码 {proc.returncode}）"
+                                + (f"：{attempt_detail}" if attempt_detail else "")
+                            )
+                            break
+                        try:
+                            if (
+                                self._http_session().get(
+                                    plan.health_url, timeout=2
+                                ).status_code
+                                == 200
+                            ):
+                                task.note(
+                                    f"模型权重已就绪（{plan_label}，耗时 {time.monotonic() - load_started:.1f} 秒）"
+                                )
+                                warmup_fatal = self._warmup_llama(task, proc, m.id)
+                                if proc.poll() is not None:
+                                    exited_early = True
+                                    raw_log = _read_engine_log()
+                                    attempt_detail = self._summarize_engine_error(
+                                        raw_log, proc.returncode
+                                    )
+                                    last_error = (
+                                        f"模型预热失败（推理进程已退出，退出码 {proc.returncode}）"
+                                        + (f"：{attempt_detail}" if attempt_detail else "")
+                                    )
+                                    break
+                                if warmup_fatal:
+                                    exited_early = True
+                                    raw_log = _read_engine_log()
+                                    attempt_detail = (
+                                        self._summarize_engine_error(raw_log)
+                                        or warmup_fatal
+                                    )
+                                    last_error = f"模型预热失败：{attempt_detail}"
+                                    break
+                                if effective_ctx != m.context_length:
+                                    task.note(
+                                        f"当前显存紧张，上下文已自动调整为 {effective_ctx} tokens 以完成装载",
+                                        "warning",
+                                    )
+                                llm_engine_meta = {
+                                    "id": plan.engine_id,
+                                    "label": eng_label,
+                                    "version": plan.engine_version,
+                                    "plan_label": plan.label,
+                                    "speculative_mode": plan.speculative_mode,
+                                    "drafter_id": plan.drafter_id,
+                                    "kv_cache_mode": plan.kv_cache_mode,
+                                    "moe_cache_mib": plan.moe_cache_mib,
+                                    "attention_backend": str(
+                                        plan.extra.get("attention_backend") or ""
+                                    ),
+                                    "recommended_engine": recommendation["recommended_engine"],
+                                    "fallback_reason": fallback_reason,
+                                    "estimated_tps": eng_rec.get("estimated_tps", ""),
+                                    "speed_tier": eng_rec.get("speed_tier", ""),
+                                    "precision_note": eng_rec.get("precision_note", ""),
+                                    "reason": eng_rec.get("reason", ""),
+                                    "full_vram": not plan.needs_hybrid,
+                                }
+                                self._engine_ready(
+                                    task,
+                                    proc,
+                                    m.id,
+                                    {
+                                        "context_length": effective_ctx,
+                                        "temperature": m.temperature,
+                                        "engine": getattr(m, "engine", "auto"),
+                                        "speculative_mode": getattr(
+                                            m, "speculative_mode", "auto"
+                                        ),
+                                        "kv_cache_mode": getattr(
+                                            m, "kv_cache_mode", "auto"
+                                        ),
+                                    },
+                                    llm_engine=llm_engine_meta,
+                                )
+                                task.note(f"模型加载成功，远端 {eng_label} 推理服务已就绪")
+                                return
+                        except requests.RequestException:
+                            pass
+                        now = time.monotonic()
+                        if now - load_last_note >= 10:
+                            load_last_note = now
+                            task.note(
+                                f"正在载入模型权重（已耗时 {int(now - load_started)} 秒）"
+                            )
+                        task.update(
+                            message=(
+                                "混合装载到显存与内存"
+                                if plan.needs_hybrid
+                                else f"通过 {eng_label} 加载到远端显存"
+                            )
+                        )
+                        if task.cancel.wait(1):
+                            task.check()
+                    if not exited_early:
+                        raw_log = _read_engine_log()
+                        attempt_detail = "启动超时"
+                        last_error = "模型加载超过超时上限"
+                except BaseException:
+                    self._stop_engine()
+                    raise
                 self._stop_engine()
-                raise
-            self._stop_engine()
-            if self._is_fatal_non_retryable_load_error(raw_log):
+                is_fatal_this_engine = (
+                    ColabOneSeppiaAdapter.is_fatal_error(raw_log)
+                    if engine_id == "seppia"
+                    else (
+                        ColabOneSGLangAdapter.is_fatal_error(raw_log)
+                        if engine_id == "sglang"
+                        else self._is_fatal_non_retryable_load_error(raw_log)
+                    )
+                )
+                if is_fatal_this_engine:
+                    engine_fatal = True
+                    break
+                if attempt_idx + 1 < len(plans):
+                    if attempt_detail:
+                        task.note(
+                            f"方案「{plan_label}」未启动成功（{attempt_detail}），自动尝试下一降级装载方案…",
+                            "warning",
+                        )
+                    else:
+                        task.note(
+                            f"方案「{plan_label}」未启动成功，自动尝试下一降级装载方案…",
+                            "warning",
+                        )
+            if eng_idx + 1 < len(engine_chain):
+                next_label = engine_names.get(
+                    engine_chain[eng_idx + 1], engine_chain[eng_idx + 1]
+                )
+                fallback_reason = attempt_detail or last_error
+                task.note(
+                    f"{eng_label} 未能完成装载（{fallback_reason}），自动无缝回退至 {next_label}…",
+                    "warning",
+                )
+                continue
+            if engine_fatal:
                 break
-            if attempt_idx + 1 < len(plans):
-                if attempt_detail:
-                    task.note(
-                        f"方案「{plan_label}」未启动成功（{attempt_detail}），自动尝试下一降级装载方案…",
-                        "warning",
-                    )
-                else:
-                    task.note(
-                        f"方案「{plan_label}」未启动成功，自动尝试下一降级装载方案…",
-                        "warning",
-                    )
         raise RuntimeError(last_error)
 
     def _warmup_llama(self, task, proc, model_id: str) -> str:
@@ -2879,13 +3145,14 @@ class ColabOneRuntime:
                 return self.proc
 
     @synchronized
-    def _engine_ready(self, task, proc, model_id, options=None):
+    def _engine_ready(self, task, proc, model_id, options=None, llm_engine=None):
         task.check()
         if self.quiescing or self.stopping.is_set():
             raise ColabOneCancelledError("实例正在停止，已取消模型加载")
         if self.proc is not proc or proc.poll() is not None:
             raise RuntimeError("推理进程已退出，模型未加载成功，请查看运行日志")
         self.loaded, self.active_options = model_id, options or {}
+        self.active_llm_engine = dict(llm_engine) if isinstance(llm_engine, dict) else {}
 
     @staticmethod
     def _terminate_engine_proc(proc) -> None:
@@ -2907,6 +3174,7 @@ class ColabOneRuntime:
                 proc = self.proc
                 self.proc, self.loaded = None, None
                 self.active_options = {}
+                self.active_llm_engine = {}
             self._terminate_engine_proc(proc)
 
     def unload(self):
@@ -2918,6 +3186,7 @@ class ColabOneRuntime:
                 proc = self.proc
                 self.proc, self.loaded = None, None
                 self.active_options = {}
+                self.active_llm_engine = {}
                 comfy_running = self.comfy.is_running()
             self._terminate_engine_proc(proc)
         if callable(

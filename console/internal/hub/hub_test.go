@@ -1654,3 +1654,59 @@ func TestInt64FieldNaNInfAndOverflow(t *testing.T) {
 		t.Fatalf("out-of-range downloads/likes must sanitize to 0, got downloads=%d likes=%d", res.Models[0].Downloads, res.Models[0].Likes)
 	}
 }
+
+func TestHubSafetensorsSearchAndModelFiles(t *testing.T) {
+	rev := strings.Repeat("c", 40)
+	sha1 := strings.Repeat("a", 64)
+	sha2 := strings.Repeat("b", 64)
+	var gotFilter string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/" || r.URL.Path == "":
+			gotFilter = r.URL.Query().Get("filter")
+			_, _ = w.Write([]byte(`[{"id":"Qwen/Qwen4-35B-A3B-FP8","downloads":12345,"likes":420,"pipeline_tag":"text-generation"}]`))
+		case r.URL.Path == "/Qwen/Qwen4-35B-A3B-FP8/revision/main":
+			_, _ = w.Write([]byte(`{
+				"id":"Qwen/Qwen4-35B-A3B-FP8",
+				"sha":"` + rev + `",
+				"pipeline_tag":"text-generation",
+				"siblings":[
+					{"rfilename":"model-00001-of-00002.safetensors","size":1000,"lfs":{"sha256":"` + sha1 + `","size":1000}},
+					{"rfilename":"model-00002-of-00002.safetensors","size":1200,"lfs":{"sha256":"` + sha2 + `","size":1200}},
+					{"rfilename":"config.json","size":256},
+					{"rfilename":"tokenizer.json","size":512}
+				]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := &ColabOneHubClient{BaseURL: srv.URL, HTTPClient: srv.Client()}
+	res, err := client.SearchModels(context.Background(), ColabOneHubSearchOptions{
+		Format:   "safetensors",
+		Modality: "text",
+	})
+	if err != nil {
+		t.Fatalf("SearchModels safetensors failed: %v", err)
+	}
+	if !strings.Contains(gotFilter, "safetensors") {
+		t.Fatalf("expected filter to include safetensors, got %q", gotFilter)
+	}
+	if len(res.Models) != 1 {
+		t.Fatalf("expected 1 safetensors model, got %d", len(res.Models))
+	}
+
+	mf, err := client.ModelFiles(context.Background(), "Qwen/Qwen4-35B-A3B-FP8", "")
+	if err != nil {
+		t.Fatalf("ModelFiles safetensors failed: %v", err)
+	}
+	if len(mf.Files) != 1 {
+		t.Fatalf("expected 1 grouped safetensors entry, got %d", len(mf.Files))
+	}
+	if mf.Files[0].Format != "safetensors" || mf.Files[0].Quantization != "FP8" || !mf.Files[0].Supported {
+		t.Fatalf("unexpected safetensors file summary: %+v", mf.Files[0])
+	}
+}

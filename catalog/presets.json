@@ -103,5 +103,61 @@
     "source": "colab-gpu-llm-service",
     "temperature": 1.0,
     "cpu_moe_layers": 19
+  },
+  {
+    "id": "qwen4-35b-a3b-q8",
+    "api_id": "colabone/qwen4-35b-a3b-q8",
+    "name": "Qwen4-35B-A3B (Q8_0 精度优先)",
+    "description": "35B-A3B MoE + 20B PLE / Q8_0 / Seppia DFlash2 热专家缓存",
+    "min_vram_mib": 0,
+    "context_length": 32768,
+    "files": [
+      {
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+        "path": "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+        "size": 38232743776,
+        "sha256": "6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04",
+        "role": "model"
+      },
+      {
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+        "path": "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+        "size": 21760487616,
+        "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+        "role": "shard"
+      }
+    ],
+    "source": "colab-gpu-llm-service",
+    "temperature": 0.7
+  },
+  {
+    "id": "qwen4-35b-a3b-iq4",
+    "api_id": "colabone/qwen4-35b-a3b-iq4",
+    "name": "Qwen4-35B-A3B (UD-IQ4_XS 24G 全显存)",
+    "description": "35B-A3B MoE + 20B PLE / UD-IQ4_XS / 24G 全显存 + SealKV 1M 上下文",
+    "min_vram_mib": 0,
+    "context_length": 65536,
+    "files": [
+      {
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+        "path": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        "size": 20516282464,
+        "sha256": "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832",
+        "role": "model"
+      },
+      {
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+        "path": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+        "size": 11520258240,
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+        "role": "shard"
+      }
+    ],
+    "source": "colab-gpu-llm-service",
+    "temperature": 0.7
   }
 ]

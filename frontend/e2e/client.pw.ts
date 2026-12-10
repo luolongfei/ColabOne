@@ -3136,8 +3136,22 @@ test("API model switching accepts edited options during inference and reports pe
   await expect(drawer.locator(".co-model-switch-feedback")).toContainText("配置已应用");
   const calls = await page.evaluate(() => (window as any).__calls.filter((c: any) => c.action === "model.load"));
   expect(calls.map((c: any) => c.payload)).toEqual([
-    { id: "qwen", context_length: 32768, temperature: 0.7 },
-    { id: "qwen", context_length: 65536, temperature: 0.7 },
+    {
+      id: "qwen",
+      context_length: 32768,
+      temperature: 0.7,
+      engine: "auto",
+      speculative_mode: "auto",
+      kv_cache_mode: "auto",
+    },
+    {
+      id: "qwen",
+      context_length: 65536,
+      temperature: 0.7,
+      engine: "auto",
+      speculative_mode: "auto",
+      kv_cache_mode: "auto",
+    },
   ]);
   await drawer.locator(".co-vram-console").getByRole("button", { name: "使用此模型" }).click();
   await expect(drawer).toBeHidden();
@@ -3185,6 +3199,9 @@ test("model load options pass real context settings from API drawer and top caps
     id: "qwen",
     context_length: 16384,
     temperature: 0.3,
+    engine: "auto",
+    speculative_mode: "auto",
+    kv_cache_mode: "auto",
   });
   await modelDrawer
     .locator(".co-vram-console")
@@ -6704,6 +6721,9 @@ test("model drawer supports GPU VRAM filtering, curated version cards, modality/
     id: "qwen",
     context_length: 16384,
     temperature: 0.2,
+    engine: "auto",
+    speculative_mode: "auto",
+    kv_cache_mode: "auto",
   });
 });
 
@@ -14112,4 +14132,98 @@ test("Public API compaction policy hot-sync, Codex stagger, detail modal, and pr
   await expect(modal).toBeVisible();
   await expect(modal).toContainText("已开启隐私保护模式");
   await expect(modal).not.toContainText("server/public_api.py");
+});
+
+test("multi-engine advisor recommends Seppia on L4, supports Safetensors Hub filter, and renders active engine telemetry", async ({
+  page,
+}) => {
+  await mock(page, true);
+  await page.evaluate(() => {
+    const state = (window as any).__state;
+    state.runtime.gpu = {
+      name: "NVIDIA L4",
+      compute_cap: "8.9",
+      total_mib: 23034,
+      used_mib: 400,
+    };
+    state.runtime.loaded_model = "qwen4-35b-a3b-q8";
+    state.runtime.llm_engine = {
+      id: "seppia",
+      label: "Seppia",
+      version: "v0.6.4",
+      speculative_mode: "dflash2",
+      kv_cache_mode: "seal4",
+      moe_cache_mib: 0,
+      fallback_reason: "",
+    };
+    state.models.unshift({
+      id: "qwen4-35b-a3b-q8",
+      api_id: "colabone/qwen4-35b-a3b-q8",
+      name: "Qwen4-35B-A3B (Q8_0 精度优先)",
+      description: "35B-A3B MoE + 20B PLE / Q8_0 / Seppia DFlash2 热专家缓存",
+      min_vram_mib: 16000,
+      context_length: 16384,
+      temperature: 0.7,
+      format: "gguf",
+      engine: "auto",
+      speculative_mode: "auto",
+      kv_cache_mode: "auto",
+      size: 36_200_000_000,
+      downloaded: true,
+      loaded: true,
+      common: true,
+      files: [
+        {
+          repo: "unsloth/Qwen4-35B-A3B-GGUF",
+          revision: "a".repeat(40),
+          path: "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+          size: 23_200_000_000,
+          sha256: "b".repeat(64),
+          role: "model",
+        },
+        {
+          repo: "unsloth/Qwen4-35B-A3B-GGUF",
+          revision: "a".repeat(40),
+          path: "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+          size: 13_000_000_000,
+          sha256: "c".repeat(64),
+          role: "shard",
+        },
+      ],
+    });
+  });
+
+  // 1. Public API model banner shows Seppia + DFlash2 + SealKV 4-bit telemetry pills.
+  await navItem(page, "对外 API").click();
+  await expect(page.getByRole("heading", { name: "对外 API", exact: true })).toBeVisible();
+  const modelBanner = page.locator(".co-api-model-slot");
+  await expect(modelBanner).toContainText("Seppia");
+  await expect(modelBanner).toContainText("DFlash2");
+  await expect(modelBanner).toContainText("KV SealKV 4-bit");
+
+  // 2. Model drawer renders the Hardware-Aware Recommendation Card with Seppia + DFlash2 + 256K/512K/1M context buttons.
+  const drawer = await openApiModelDrawer(page);
+  const advisorCard = drawer.locator(".co-engine-advisor-card").first();
+  await expect(advisorCard).toBeVisible();
+  await expect(advisorCard).toContainText("架构自动推荐");
+  await expect(advisorCard).toContainText("精度优先");
+  await expect(advisorCard).toContainText("Seppia");
+  await expect(advisorCard).toContainText("DFlash2");
+  await expect(advisorCard).toContainText("sm_89");
+  await expect(drawer.locator(".co-model-config-drawer").getByRole("button", { name: "1M", exact: true })).toBeVisible();
+
+  // 3. Switching to Hub tab reveals the GGUF / Safetensors format filter chips and forwards format=safetensors.
+  await drawer.locator('.ant-tabs-tab:has-text("社区")').click();
+  const stChip = drawer.getByRole("button", { name: /Safetensors/ });
+  await expect(stChip).toBeVisible();
+  await stChip.click();
+  await expect
+    .poll(async () =>
+      page.evaluate(() =>
+        (window as any).__calls
+          .filter((c: any) => c.action === "hub.search")
+          .map((c: any) => c.payload?.format),
+      ),
+    )
+    .toContain("safetensors");
 });

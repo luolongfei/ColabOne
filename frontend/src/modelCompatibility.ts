@@ -49,6 +49,7 @@ export interface ColabOneFamilyOption {
 
 export interface ColabOneHubFile {
   filename: string;
+  format?: "gguf" | "safetensors";
   size: number;
   shards: number;
   quantization: string;
@@ -443,6 +444,36 @@ export const COLABONE_CONTEXT_OPTIONS = [
     },
     get hint() {
       return t("models.compatCtx128kHint");
+    },
+  },
+  {
+    value: 262144,
+    label: "256K",
+    get approxChars() {
+      return t("models.compatCtx256kChars");
+    },
+    get hint() {
+      return t("models.compatCtx256kHint");
+    },
+  },
+  {
+    value: 524288,
+    label: "512K",
+    get approxChars() {
+      return t("models.compatCtx512kChars");
+    },
+    get hint() {
+      return t("models.compatCtx512kHint");
+    },
+  },
+  {
+    value: 1048576,
+    label: "1M",
+    get approxChars() {
+      return t("models.compatCtx1mChars");
+    },
+    get hint() {
+      return t("models.compatCtx1mHint");
     },
   },
 ] as const;
@@ -919,7 +950,27 @@ export function describeColabOneQuantization(
       defaultScore: 74,
     };
   }
-  if (/^(?:UD-)?Q8(?:_|$)|^FP8/.test(code)) {
+  if (/^(?:FP8|MXFP8)/.test(code)) {
+    return {
+      code,
+      title: t("models.compatQuantFp8Title"),
+      desc: t("models.compatQuantFp8Desc"),
+      bucket: "high",
+      qualityTier: 54,
+      defaultScore: 93,
+    };
+  }
+  if (/^NVFP4/.test(code)) {
+    return {
+      code,
+      title: t("models.compatQuantNvfp4Title"),
+      desc: t("models.compatQuantNvfp4Desc"),
+      bucket: "balanced",
+      qualityTier: 43,
+      defaultScore: 96,
+    };
+  }
+  if (/^(?:UD-)?Q8(?:_|$)/.test(code)) {
     return {
       code,
       title: t("models.compatQuantQ8Title"),
@@ -986,6 +1037,26 @@ export function describeColabOneQuantization(
       defaultScore: 32,
     };
   }
+  if (/^(?:AWQ|GPTQ)$/.test(code)) {
+    return {
+      code,
+      title: t("models.compatQuantQ4MainTitle"),
+      desc: t("models.compatQuantQ4MainDesc"),
+      bucket: "balanced",
+      qualityTier: 38,
+      defaultScore: 92,
+    };
+  }
+  if (code === "SAFETENSORS" || filename.toLowerCase().endsWith(".safetensors")) {
+    return {
+      code: code || "SAFETENSORS",
+      title: t("models.compatQuantSafetensorsTitle"),
+      desc: t("models.compatQuantSafetensorsDesc"),
+      bucket: "lossless",
+      qualityTier: 58,
+      defaultScore: 80,
+    };
+  }
   return {
     code: code || "GGUF",
     title: t("models.compatQuantStdTitle"),
@@ -997,20 +1068,21 @@ export function describeColabOneQuantization(
 }
 
 function inferQuantFromFilename(filename: string): string {
+  const isSafetensors = (filename || "").toLowerCase().endsWith(".safetensors");
   const clean = (filename || "")
-    .replace(/(?:-\d{5}-of-\d{5})?\.gguf$/i, "")
+    .replace(/(?:-\d{5}-of-\d{5})?\.(?:gguf|safetensors)$/i, "")
     .trim();
   const patterns = [
     /(?<![A-Za-z0-9])(UD-(?:IQ|Q|TQ)\d[A-Za-z0-9_]*)(?![A-Za-z0-9])/i,
     /(?<![A-Za-z0-9])((?:IQ|Q|TQ)\d(?:_[01K](?:_[A-Za-z0-9]+)?|_[A-Za-z]{1,4}))(?![A-Za-z0-9])/i,
-    /(?<![A-Za-z0-9])(MXFP4(?:_MOE)?|FP8(?:_E4M3(?:FN)?|_E5M2)?|BF16|F16|F32)(?![A-Za-z0-9])/i,
+    /(?<![A-Za-z0-9])(NVFP4|MXFP4(?:_MOE)?|MXFP8|FP8(?:_E4M3(?:FN)?|_E5M2)?|AWQ|GPTQ|BF16|F16|F32)(?![A-Za-z0-9])/i,
     /(?<![A-Za-z0-9])(Q[2-8])(?![A-Za-z0-9])/i,
   ];
   for (const re of patterns) {
     const m = clean.match(re);
     if (m && m[1]) return m[1].toUpperCase();
   }
-  return "GGUF";
+  return isSafetensors ? "SAFETENSORS" : "GGUF";
 }
 
 const COLABONE_DISK_SAFETY_MARGIN_GB = 0.5;

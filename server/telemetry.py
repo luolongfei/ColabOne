@@ -75,7 +75,7 @@ class ColabOneResourceSampler:
         return int(value)
 
     @staticmethod
-    def parse_nvidia_smi_line(line: str) -> dict:
+    def parse_nvidia_smi_line(line: str, *, has_compute_cap: bool | None = None) -> dict:
         first = next(
             (ln.strip() for ln in (line or "").splitlines() if ln.strip()), ""
         )
@@ -86,7 +86,35 @@ class ColabOneResourceSampler:
             raise ValueError(
                 f"Expected at least 3 CSV columns from nvidia-smi, got {len(parts)}"
             )
-        if len(parts) > 7:
+        compute_cap: str | None = None
+        treat_as_8col = False
+        if len(parts) >= 8:
+            if has_compute_cap is True:
+                treat_as_8col = True
+            elif has_compute_cap is None:
+                last_col = parts[-1].strip()
+                if (
+                    bool(re.fullmatch(r"\d{1,2}\.\d", last_col))
+                    or last_col.startswith("[")
+                    or last_col.lower() in {"n/a", "not supported", "none", "-"}
+                ):
+                    treat_as_8col = True
+        if treat_as_8col:
+            # Handle GPU names that may contain commas while preserving trailing 7 metric columns.
+            if len(parts) > 8:
+                parts = [", ".join(parts[:-7]).strip(), *parts[-7:]]
+            raw_cap = parts[7].strip()
+            if (
+                raw_cap
+                and not raw_cap.startswith("[")
+                and raw_cap.lower() not in {"n/a", "not supported", "none", "-"}
+            ):
+                from common.inference_engine import normalize_colabone_compute_cap
+
+                norm_cap = normalize_colabone_compute_cap(raw_cap)
+                if norm_cap:
+                    compute_cap = norm_cap
+        elif len(parts) > 7:
             parts = [", ".join(parts[:-6]).strip(), *parts[-6:]]
 
         name = parts[0]
@@ -114,7 +142,7 @@ class ColabOneResourceSampler:
             if len(parts) > 6
             else None
         )
-        return {
+        result = {
             "name": name,
             "total_mib": total_mib,
             "used_mib": used_mib,
@@ -123,11 +151,14 @@ class ColabOneResourceSampler:
             "power_w": power_w,
             "power_limit_w": power_limit_w,
         }
+        if compute_cap is not None:
+            result["compute_cap"] = compute_cap
+        return result
 
     @classmethod
     def gpu_info(cls) -> dict:
         queries = (
-            "name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw,power.limit",
+            "name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw,power.limit,compute_cap",
             "name,memory.total,memory.used",
         )
         for fields in queries:
@@ -150,7 +181,9 @@ class ColabOneResourceSampler:
                 ]
                 if not lines:
                     raise ValueError("Empty nvidia-smi output")
-                return cls.parse_nvidia_smi_line(lines[0])
+                return cls.parse_nvidia_smi_line(
+                    lines[0], has_compute_cap=fields.endswith(",compute_cap")
+                )
             except (subprocess.TimeoutExpired, FileNotFoundError):
                 break
             except (OSError, ValueError, IndexError, subprocess.SubprocessError):

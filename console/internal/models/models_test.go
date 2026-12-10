@@ -69,8 +69,8 @@ func TestValidatePresetsCatalog(t *testing.T) {
 	if err := json.Unmarshal(raw, &specs); err != nil {
 		t.Fatalf("unmarshal catalog/presets.json: %v", err)
 	}
-	if len(specs) != 4 {
-		t.Fatalf("expected 4 presets, got %d", len(specs))
+	if len(specs) != 6 {
+		t.Fatalf("expected 6 presets, got %d", len(specs))
 	}
 
 	expectedIDs := []string{
@@ -78,18 +78,24 @@ func TestValidatePresetsCatalog(t *testing.T) {
 		"gemma4-31b",
 		"qwen38-27b-rvn",
 		"glm53-flash",
+		"qwen4-35b-a3b-q8",
+		"qwen4-35b-a3b-iq4",
 	}
 	expectedAPIIDs := []string{
 		"colabone/qwen3.8-flash-next",
 		"colabone/gemma-4-31b",
 		"colabone/qwen3.8-27b",
 		"colabone/glm-5.3-flash",
+		"colabone/qwen4-35b-a3b-q8",
+		"colabone/qwen4-35b-a3b-iq4",
 	}
 	expectedOwners := []string{
 		"huihui-ai",
 		"mradermacher",
 		"0bserverx",
 		"GCSA-AiLab",
+		"unsloth",
+		"unsloth",
 	}
 
 	for i, spec := range specs {
@@ -1576,5 +1582,78 @@ func TestColabOneResolveImportOptionsRedactsToken(t *testing.T) {
 	var nilOpts *ColabOneResolveImportOptions
 	if got := fmt.Sprintf("%v %#v", nilOpts, nilOpts); got == "" {
 		t.Fatalf("nil options formatting failed")
+	}
+}
+
+func TestSafetensorsValidationAndResolveImport(t *testing.T) {
+	rev := strings.Repeat("a", 40)
+	sha1 := strings.Repeat("1", 64)
+	sha2 := strings.Repeat("2", 64)
+
+	valid := ColabOneModelSpec{
+		ID:              "qwen4-35b-a3b-fp8",
+		Name:            "Qwen4-35B-A3B-FP8",
+		Format:          "safetensors",
+		ContextLength:   1048576,
+		Engine:          "sglang",
+		SpeculativeMode: "dflash2",
+		KvCacheMode:     "seal4",
+		Kind:            "chat",
+		Files: []ColabOneModelFile{
+			{Repo: "Qwen/Qwen4-35B-A3B-FP8", Revision: rev, Path: "model-00001-of-00002.safetensors", Size: 1000, SHA256: sha1, Role: "model"},
+			{Repo: "Qwen/Qwen4-35B-A3B-FP8", Revision: rev, Path: "model-00002-of-00002.safetensors", Size: 1200, SHA256: sha2, Role: "shard"},
+			{Repo: "Qwen/Qwen4-35B-A3B-FP8", Revision: rev, Path: "config.json", Size: 256, SHA256: "", Role: "config"},
+			{Repo: "Qwen/Qwen4-35B-A3B-FP8", Revision: rev, Path: "tokenization_qwen4.py", Size: 512, SHA256: "", Role: "config"},
+		},
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("expected valid Safetensors spec, got error: %v", err)
+	}
+
+	// Missing SHA-256 on safetensors weight shard must fail
+	badShard := valid
+	badShard.Files = append([]ColabOneModelFile(nil), valid.Files...)
+	badShard.Files[1].SHA256 = ""
+	if err := badShard.Validate(); err == nil {
+		t.Fatalf("expected validation error for safetensors shard missing SHA-256")
+	}
+
+	// Invalid engine must fail
+	badEngine := valid
+	badEngine.Engine = "unknown_engine"
+	if err := badEngine.Validate(); err == nil {
+		t.Fatalf("expected validation error for unsupported engine")
+	}
+
+	// ResolveImport groups Safetensors shards + config files cleanly
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"sha":          rev,
+			"pipeline_tag": "text-generation",
+			"siblings": []map[string]any{
+				{"rfilename": "model-00001-of-00002.safetensors", "size": 1000, "lfs": map[string]any{"sha256": sha1, "size": 1000}},
+				{"rfilename": "model-00002-of-00002.safetensors", "size": 1200, "lfs": map[string]any{"sha256": sha2, "size": 1200}},
+				{"rfilename": "config.json", "size": 256},
+				{"rfilename": "model.safetensors.index.json", "size": 128},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	resolved, err := ResolveImport(context.Background(), ColabOneResolveImportOptions{
+		Repo:       "Qwen/Qwen4-35B-A3B-FP8",
+		Filename:   "model-00001-of-00002.safetensors",
+		Revision:   rev,
+		HTTPClient: srv.Client(),
+		BaseURL:    srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("ResolveImport safetensors failed: %v", err)
+	}
+	if resolved.Format != "safetensors" {
+		t.Fatalf("expected format=safetensors, got %q", resolved.Format)
+	}
+	if len(resolved.Files) != 4 {
+		t.Fatalf("expected 4 files (2 shards + 2 configs), got %d", len(resolved.Files))
 	}
 }

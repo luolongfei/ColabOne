@@ -2,13 +2,20 @@
 import { computed } from "vue";
 import { t } from "./i18n";
 import {
+  Alert as AAlert,
   Button as AButton,
   Input as AInput,
+  Select as ASelect,
+  SelectOption as ASelectOption,
   Slider as ASlider,
   Space as ASpace,
   Tag as ATag,
 } from "ant-design-vue";
-import { PhCheck, PhInfo, PhSparkle } from "@phosphor-icons/vue";
+import { PhCheck, PhCpu, PhInfo, PhLightning, PhSparkle } from "@phosphor-icons/vue";
+import {
+  recommendColabOneInferencePlan,
+  type ColabOneAdvisorModelInput,
+} from "./colabOneEngineAdvisor";
 import {
   COLABONE_CONTEXT_OPTIONS,
   COLABONE_PARAM_PRESETS,
@@ -20,12 +27,23 @@ import {
   type ColabOneGpuTarget,
   type ColabOneParamPreset,
 } from "./modelCompatibility";
+import type {
+  ColabOneEngineChoice,
+  ColabOneKvCacheChoice,
+  ColabOneSpeculativeChoice,
+  RuntimeStatus,
+} from "./types";
 
 const props = defineProps<{
   contextLength: number;
   temperature: number;
   modelBytes?: number;
   targetGpu?: ColabOneGpuTarget | null;
+  runtime?: RuntimeStatus | null;
+  modelInput?: ColabOneAdvisorModelInput | null;
+  engine?: ColabOneEngineChoice;
+  speculativeMode?: ColabOneSpeculativeChoice;
+  kvCacheMode?: ColabOneKvCacheChoice;
   customName?: string;
   customNamePlaceholder?: string;
   allowCustomName?: boolean;
@@ -35,7 +53,108 @@ const emit = defineEmits<{
   "update:contextLength": [number];
   "update:temperature": [number];
   "update:customName": [string];
+  "update:engine": [ColabOneEngineChoice];
+  "update:speculativeMode": [ColabOneSpeculativeChoice];
+  "update:kvCacheMode": [ColabOneKvCacheChoice];
 }>();
+
+const engineRecommendation = computed(() => {
+  if (!props.modelInput) return null;
+  return recommendColabOneInferencePlan(
+    props.modelInput,
+    props.targetGpu,
+    props.runtime,
+    {
+      context_length: props.contextLength,
+      engine: props.engine ?? "auto",
+      speculative_mode: props.speculativeMode ?? "auto",
+      kv_cache_mode: props.kvCacheMode ?? "auto",
+    },
+  );
+});
+
+const visibleContextOptions = computed(() => {
+  const eff = engineRecommendation.value?.effective_engine;
+  const allowUltraLong =
+    eff === "seppia" || eff === "sglang" || props.contextLength > 131072;
+  if (allowUltraLong) return COLABONE_CONTEXT_OPTIONS;
+  return COLABONE_CONTEXT_OPTIONS.filter((opt) => opt.value <= 131072);
+});
+
+const engineSelectValue = computed<ColabOneEngineChoice>(
+  () => props.engine ?? "auto",
+);
+const specSelectValue = computed<ColabOneSpeculativeChoice>(
+  () => props.speculativeMode ?? "auto",
+);
+const kvSelectValue = computed<ColabOneKvCacheChoice>(
+  () => props.kvCacheMode ?? "auto",
+);
+
+function formatSpecModeLabel(mode: "dflash2" | "mtp" | "off"): string {
+  if (mode === "dflash2") return t("models.specOptionDflash2");
+  if (mode === "mtp") return t("models.specOptionMtp");
+  return t("models.specOptionOff");
+}
+
+function formatKvModeLabel(mode: string): string {
+  switch (mode) {
+    case "bf16":
+      return "BF16";
+    case "q8_0":
+      return "Q8_0";
+    case "seal4":
+      return "SealKV 4-bit";
+    case "seal2":
+      return "SealKV 2-bit";
+    case "q4_0":
+      return "Q4_0";
+    default:
+      return mode.toUpperCase();
+  }
+}
+
+const kvOptions = computed(() => {
+  const eff = engineRecommendation.value?.effective_engine;
+  const autoMode = engineRecommendation.value?.kv_cache_mode || "q8_0";
+  const base: { value: ColabOneKvCacheChoice; label: string }[] = [
+    {
+      value: "auto",
+      label: t("models.kvOptionAuto", { mode: formatKvModeLabel(autoMode) }),
+    },
+    { value: "bf16", label: "BF16" },
+    { value: "q8_0", label: "Q8_0" },
+  ];
+  if (eff === "seppia") {
+    base.push(
+      { value: "seal4", label: "SealKV 4-bit" },
+      { value: "seal2", label: "SealKV 2-bit" },
+    );
+  } else if (eff === "llama_cpp") {
+    base.push({ value: "q4_0", label: "Q4_0" });
+  }
+  return base;
+});
+
+function formatCtxKLabel(ctx: number): string {
+  if (ctx >= 1048576) return "1M";
+  return `${Math.round(ctx / 1024)}K`;
+}
+
+function onEngineChange(raw: unknown) {
+  const val = String(raw || "auto") as ColabOneEngineChoice;
+  emit("update:engine", val);
+}
+
+function onSpecChange(raw: unknown) {
+  const val = String(raw || "auto") as ColabOneSpeculativeChoice;
+  emit("update:speculativeMode", val);
+}
+
+function onKvChange(raw: unknown) {
+  const val = String(raw || "auto") as ColabOneKvCacheChoice;
+  emit("update:kvCacheMode", val);
+}
 
 const paramInfo = computed(() =>
   describeColabOneRuntimeParams(props.contextLength, props.temperature),
@@ -96,6 +215,221 @@ function setTemp(raw: unknown) {
       />
     </div>
 
+    <div v-if="engineRecommendation" class="co-engine-advisor-card">
+      <div class="co-engine-advisor-head">
+        <div class="co-engine-advisor-title-wrap">
+          <PhSparkle :size="14" weight="fill" class="co-engine-advisor-icon" />
+          <strong class="co-engine-advisor-title">{{
+            t("models.engineAdvisorTitle")
+          }}</strong>
+          <ATag color="purple" :bordered="false" class="co-engine-pill">
+            {{ t("models.engineAdvisorPolicyBadge") }}
+          </ATag>
+        </div>
+        <span
+          v-if="engineRecommendation.gpu.name || engineRecommendation.gpu.sm_label"
+          class="co-engine-advisor-gpu co-tabular"
+        >
+          <PhCpu :size="12" />
+          <span>{{
+            engineRecommendation.gpu.sm_label && engineRecommendation.gpu.name
+              ? t("models.engineAdvisorGpuMeta", {
+                  gpu: engineRecommendation.gpu.name,
+                  sm: engineRecommendation.gpu.sm_label,
+                })
+              : engineRecommendation.gpu.name || engineRecommendation.gpu.sm_label
+          }}</span>
+        </span>
+      </div>
+
+      <div class="co-engine-advisor-tags">
+        <ATag
+          :color="
+            engineRecommendation.effective_engine === 'seppia'
+              ? 'magenta'
+              : engineRecommendation.effective_engine === 'sglang'
+                ? 'cyan'
+                : 'blue'
+          "
+          :bordered="false"
+          class="co-engine-pill"
+        >
+          {{ engineRecommendation.engine_label }}
+        </ATag>
+        <ATag
+          v-if="engineRecommendation.tuning.attention_backend === 'fa3'"
+          color="volcano"
+          :bordered="false"
+          class="co-engine-pill"
+        >
+          FA3
+        </ATag>
+        <ATag
+          v-else-if="engineRecommendation.tuning.attention_backend === 'flashinfer'"
+          color="geekblue"
+          :bordered="false"
+          class="co-engine-pill"
+        >
+          FlashInfer
+        </ATag>
+        <ATag
+          v-if="engineRecommendation.speculative_mode !== 'off'"
+          color="gold"
+          :bordered="false"
+          class="co-engine-pill"
+        >
+          <PhLightning :size="10" weight="fill" />
+          <span>{{ formatSpecModeLabel(engineRecommendation.speculative_mode) }}</span>
+        </ATag>
+        <ATag :bordered="false" class="co-engine-pill co-mono">
+          {{ t("api.engineKvTag", { mode: formatKvModeLabel(engineRecommendation.kv_cache_mode) }) }}
+        </ATag>
+        <ATag
+          v-if="engineRecommendation.moe_cache_mib > 0"
+          color="geekblue"
+          :bordered="false"
+          class="co-engine-pill co-tabular"
+        >
+          {{ t("api.engineMoeCacheTag", { mib: engineRecommendation.moe_cache_mib }) }}
+        </ATag>
+        <ATag
+          :color="
+            engineRecommendation.speed_tier === 'ultra'
+              ? 'success'
+              : engineRecommendation.speed_tier === 'fast'
+                ? 'processing'
+                : 'default'
+          "
+          :bordered="false"
+          class="co-engine-pill co-tabular"
+        >
+          {{ t("models.engineEstSpeed", { tps: engineRecommendation.estimated_tps }) }}
+        </ATag>
+        <AButton
+          v-if="engineRecommendation.recommended_context_length !== contextLength"
+          type="link"
+          size="small"
+          class="co-engine-apply-ctx"
+          @click="setContext(engineRecommendation.recommended_context_length)"
+        >
+          {{
+            t("models.engineAdvisorApplyCtx", {
+              ctx: formatCtxKLabel(engineRecommendation.recommended_context_length),
+            })
+          }}
+        </AButton>
+      </div>
+
+      <div class="co-engine-advisor-reason">
+        {{ engineRecommendation.reason }}
+      </div>
+      <div class="co-engine-advisor-precision">
+        {{ engineRecommendation.precision_note }}
+      </div>
+      <div
+        v-if="engineRecommendation.peak_tip"
+        class="co-engine-advisor-peak-tip"
+      >
+        {{ engineRecommendation.peak_tip }}
+      </div>
+
+      <AAlert
+        v-if="engineRecommendation.override_rejected_reason"
+        type="warning"
+        show-icon
+        :message="
+          t('models.engineOverrideNotice', {
+            engine: engineRecommendation.engine_label,
+            reason: engineRecommendation.override_rejected_reason,
+          })
+        "
+        class="co-engine-override-alert"
+      />
+
+      <div v-if="engine !== undefined" class="co-engine-controls-grid">
+        <div class="co-engine-control-item">
+          <label class="co-engine-control-label">{{ t("models.engineFieldLabel") }}</label>
+          <ASelect
+            :value="engineSelectValue"
+            size="small"
+            class="co-engine-select"
+            :dropdown-match-select-width="false"
+            @change="onEngineChange"
+          >
+            <ASelectOption value="auto">
+              {{
+                t("models.engineOptionAuto", {
+                  engine:
+                    engineRecommendation.candidates.find(
+                      (c) => c.id === engineRecommendation!.recommended_engine,
+                    )?.name || engineRecommendation.engine_label,
+                })
+              }}
+            </ASelectOption>
+            <ASelectOption
+              v-for="cand in engineRecommendation.candidates"
+              :key="cand.id"
+              :value="cand.id"
+              :disabled="!cand.available"
+              :title="cand.reason"
+            >
+              {{ cand.name }}
+            </ASelectOption>
+          </ASelect>
+        </div>
+
+        <div class="co-engine-control-item">
+          <label class="co-engine-control-label">{{ t("models.specFieldLabel") }}</label>
+          <ASelect
+            :value="specSelectValue"
+            size="small"
+            class="co-engine-select"
+            :dropdown-match-select-width="false"
+            @change="onSpecChange"
+          >
+            <ASelectOption value="auto">
+              {{
+                t("models.specOptionAuto", {
+                  mode: formatSpecModeLabel(engineRecommendation.speculative_mode),
+                })
+              }}
+            </ASelectOption>
+            <ASelectOption
+              value="dflash2"
+              :disabled="engineRecommendation.effective_engine === 'llama_cpp'"
+            >
+              {{ t("models.specOptionDflash2") }}
+            </ASelectOption>
+            <ASelectOption value="mtp">
+              {{ t("models.specOptionMtp") }}
+            </ASelectOption>
+            <ASelectOption value="off">
+              {{ t("models.specOptionOff") }}
+            </ASelectOption>
+          </ASelect>
+        </div>
+
+        <div class="co-engine-control-item">
+          <label class="co-engine-control-label">{{ t("models.kvFieldLabel") }}</label>
+          <ASelect
+            :value="kvSelectValue"
+            size="small"
+            class="co-engine-select"
+            :dropdown-match-select-width="false"
+            @change="onKvChange"
+          >
+            <ASelectOption
+              v-for="opt in kvOptions"
+              :key="opt.value"
+              :value="opt.value"
+            >
+              {{ opt.label }}
+            </ASelectOption>
+          </ASelect>
+        </div>
+      </div>
+    </div>
+
     <div class="co-param-section">
       <div class="co-param-section-head">
         <span class="co-param-field-label">{{ t("models.paramQuickPresets") }}</span>
@@ -150,7 +484,7 @@ function setTemp(raw: unknown) {
       </div>
       <ASpace :size="6" wrap>
         <AButton
-          v-for="opt in COLABONE_CONTEXT_OPTIONS"
+          v-for="opt in visibleContextOptions"
           :key="opt.value"
           size="small"
           :type="contextLength === opt.value ? 'primary' : 'default'"
@@ -422,12 +756,128 @@ function setTemp(raw: unknown) {
   color: var(--co-text);
 }
 
+.co-engine-advisor-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--co-border-secondary);
+  background: var(--co-surface);
+}
+
+.co-engine-advisor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-engine-advisor-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.co-engine-advisor-icon {
+  color: var(--co-accent);
+  flex-shrink: 0;
+}
+
+.co-engine-advisor-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--co-text);
+}
+
+.co-engine-advisor-gpu {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--co-muted);
+}
+
+.co-engine-advisor-tags {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.co-engine-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-inline-end: 0;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.co-engine-apply-ctx {
+  padding-inline: 4px;
+  height: 20px;
+  font-size: 11px;
+}
+
+.co-engine-advisor-reason {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--co-text);
+}
+
+.co-engine-advisor-precision {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--co-muted);
+}
+
+.co-engine-advisor-peak-tip {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--co-accent-strong);
+}
+
+.co-engine-override-alert {
+  padding: 5px 8px;
+  font-size: 11px;
+}
+
+.co-engine-controls-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--co-border-secondary);
+}
+
+.co-engine-control-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.co-engine-control-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--co-muted);
+}
+
+.co-engine-select {
+  width: 100%;
+}
+
 .co-param-effect-vram {
   color: var(--co-text);
   font-weight: 500;
 }
 
 @container (max-width: 340px) {
+  .co-engine-controls-grid {
+    grid-template-columns: 1fr;
+  }
   .co-temp-scale {
     display: flex;
     flex-wrap: wrap;

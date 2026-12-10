@@ -1,0 +1,735 @@
+"""Hardware-aware, precision-first multi-engine inference advisor for ColabOne."""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Literal, Mapping
+
+ColabOneEngineChoice = Literal["auto", "seppia", "sglang", "llama_cpp"]
+ColabOneConcreteEngine = Literal["seppia", "sglang", "llama_cpp"]
+ColabOneSpeculativeChoice = Literal["auto", "dflash2", "mtp", "off"]
+ColabOneKvCacheChoice = Literal["auto", "bf16", "q8_0", "seal4", "seal2", "q4_0"]
+ColabOneModelFormat = Literal["gguf", "safetensors"]
+
+COLABONE_ENGINE_CHOICES = ("auto", "seppia", "sglang", "llama_cpp")
+COLABONE_CONCRETE_ENGINES = ("seppia", "sglang", "llama_cpp")
+COLABONE_SPECULATIVE_CHOICES = ("auto", "dflash2", "mtp", "off")
+COLABONE_KV_CACHE_CHOICES = ("auto", "bf16", "q8_0", "seal4", "seal2", "q4_0")
+COLABONE_MODEL_FORMATS = ("gguf", "safetensors")
+
+COLABONE_SEPPIA_COMPUTE_CAPS = frozenset({"8.6", "8.9", "12.0"})
+COLABONE_SEPPIA_MODEL_FAMILIES = frozenset({"qwen4-35b-a3b", "inkling-2-mini"})
+COLABONE_DFLASH2_DRAFTER_BY_FAMILY = {
+    "qwen4-35b-a3b": "qwen4-35b-a3b-dflash2",
+}
+
+_MOE_TOKEN_RE = re.compile(r"(?:^|[^a-z0-9])(moe|a\d+(?:\.\d+)?b)(?:[^a-z0-9]|$)", re.I)
+_QWEN4_35B_RE = re.compile(r"qwen[-_.]?4[-_.\s]*35b[-_.\s]*a3b", re.I)
+_INKLING_2_MINI_RE = re.compile(r"(?:inkling|caveling)[-_.\s]*2[-_.\s]*mini", re.I)
+_COMPUTE_CAP_NUM_RE = re.compile(r"(\d+)\.(\d+)")
+_SM_RE = re.compile(r"sm_(\d{1,2})(\d)(?!\d)", re.I)
+_SPLIT_GGUF_RE = re.compile(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$", re.I)
+
+
+def normalize_colabone_compute_cap(raw_cap: Any, gpu_name: str = "") -> str:
+    """Normalize NVIDIA compute capability to 'major.minor' (e.g. '8.9', '12.0')."""
+    text = str(raw_cap or "").strip()
+    if text:
+        m = _COMPUTE_CAP_NUM_RE.search(text)
+        if m:
+            major, minor = int(m.group(1)), int(m.group(2))
+            if 1 <= major <= 20 and 0 <= minor <= 9:
+                return f"{major}.{minor}"
+        m_sm = _SM_RE.search(text)
+        if m_sm:
+            major, minor = int(m_sm.group(1)), int(m_sm.group(2))
+            if 1 <= major <= 20 and 0 <= minor <= 9:
+                return f"{major}.{minor}"
+        if text.isdigit() and len(text) in (2, 3):
+            major = int(text[:2]) if len(text) == 3 else int(text[0])
+            minor = int(text[2:]) if len(text) == 3 else int(text[1])
+            if 1 <= major <= 20 and 0 <= minor <= 9:
+                return f"{major}.{minor}"
+    name = str(gpu_name or "").upper()
+    if not name:
+        return ""
+    if any(tok in name for tok in ("RTX PRO 6000", "RTX 50", "BLACKWELL")) or re.search(r"\bG4\b", name):
+        return "12.0"
+    if any(tok in name for tok in ("B200", "B100", "GB200", "GB10")):
+        return "10.0"
+    if any(tok in name for tok in ("H200", "H100")):
+        return "9.0"
+    if any(tok in name for tok in ("L40", "RTX 40", "ADA")) or re.search(r"\bL4\b", name):
+        return "8.9"
+    if "A100" in name:
+        return "8.0"
+    if (
+        any(tok in name for tok in ("RTX 30", "A6000", "A5000"))
+        or re.search(r"\bA10\b", name)
+        or re.search(r"\bA40\b", name)
+    ):
+        return "8.6"
+    if re.search(r"\bT4\b", name):
+        return "7.5"
+    if re.search(r"\bV100\b", name):
+        return "7.0"
+    return ""
+
+
+def compute_cap_tuple(cap: str) -> tuple[int, int]:
+    m = _COMPUTE_CAP_NUM_RE.fullmatch(str(cap or "").strip())
+    if not m:
+        return (0, 0)
+    return (int(m.group(1)), int(m.group(2)))
+
+
+def format_colabone_sm_label(cap: str) -> str:
+    major, minor = compute_cap_tuple(cap)
+    if major <= 0:
+        return ""
+    return f"sm_{major}{minor}"
+
+
+def _attr_or_key(obj: Any, key: str, default: Any = None) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def infer_colabone_model_profile(model: Any) -> dict[str, Any]:
+    """Extract normalized architecture, format, precision, and shard layout from a ModelSpec or dict."""
+    mid = str(_attr_or_key(model, "id", "") or "")
+    name = str(_attr_or_key(model, "name", "") or "")
+    desc = str(_attr_or_key(model, "description", "") or "")
+    explicit_fmt = str(_attr_or_key(model, "format", "") or "").strip().lower()
+    cpu_moe_layers = int(_attr_or_key(model, "cpu_moe_layers", 0) or 0)
+    raw_files = list(_attr_or_key(model, "files", None) or [])
+
+    file_paths: list[str] = []
+    repos: list[str] = []
+    total_bytes = 0
+    weight_sizes: list[tuple[str, int]] = []
+    has_safetensors = False
+    has_gguf = False
+
+    for f in raw_files:
+        fp = str(_attr_or_key(f, "path", "") or "")
+        rp = str(_attr_or_key(f, "repo", "") or "")
+        sz = int(_attr_or_key(f, "size", 0) or 0)
+        role = str(_attr_or_key(f, "role", "model") or "model")
+        if fp:
+            file_paths.append(fp)
+            low_fp = fp.lower()
+            if low_fp.endswith(".safetensors"):
+                has_safetensors = True
+            elif low_fp.endswith(".gguf"):
+                has_gguf = True
+        if rp:
+            repos.append(rp)
+        if sz > 0:
+            total_bytes += sz
+            if role in ("model", "shard"):
+                weight_sizes.append((fp, sz))
+
+    if total_bytes <= 0:
+        total_bytes = int(_attr_or_key(model, "size", 0) or 0)
+
+    if explicit_fmt in COLABONE_MODEL_FORMATS:
+        fmt: ColabOneModelFormat = explicit_fmt  # type: ignore[assignment]
+    elif has_safetensors and not has_gguf:
+        fmt = "safetensors"
+    else:
+        fmt = "gguf"
+
+    # Avoid random hf-<16-hex> custom import IDs leaking false architecture tokens like "a3b".
+    arch_parts = [name, desc, *repos, *file_paths]
+    if mid and not mid.lower().startswith("hf-"):
+        arch_parts.insert(0, mid)
+    arch_text = " ".join(arch_parts)
+    arch_low = arch_text.lower()
+
+    if _QWEN4_35B_RE.search(arch_text):
+        arch_family = "qwen4-35b-a3b"
+    elif _INKLING_2_MINI_RE.search(arch_text):
+        arch_family = "inkling-2-mini"
+    elif any(tok in arch_low for tok in ("qwen3.8", "qwen3_8", "flash-next", "flash_next")):
+        arch_family = "qwen3.8"
+    elif any(tok in arch_low for tok in ("qwen4", "qwen-4", "qwen_4")):
+        arch_family = "qwen4"
+    elif any(tok in arch_low for tok in ("glm-5", "glm5")):
+        arch_family = "glm-5"
+    elif any(tok in arch_low for tok in ("deepseek-v4", "deepseek_v4", "deepseek4")):
+        arch_family = "deepseek-v4"
+    elif any(tok in arch_low for tok in ("deepseek-v3", "deepseek_v3", "deepseek-r1")):
+        arch_family = "deepseek-v3"
+    elif any(tok in arch_low for tok in ("gemma-4", "gemma4")):
+        arch_family = "gemma-4"
+    elif "qwen" in arch_low:
+        arch_family = "qwen"
+    else:
+        arch_family = "generic"
+
+    is_moe = (
+        cpu_moe_layers > 0
+        or arch_family in ("qwen4-35b-a3b", "qwen4", "qwen3.8", "glm-5", "deepseek-v4", "deepseek-v3", "inkling-2-mini")
+        or bool(_MOE_TOKEN_RE.search(arch_low))
+        or any(tok in arch_low for tok in ("mixtral", "qwen3-next", "qwen3_next", "kimi-k2", "kimi_k2"))
+    )
+    is_mla = any(tok in arch_low for tok in ("deepseek", "glm-5", "glm5", "kimi", "mla"))
+    is_ple_hybrid = arch_family in ("qwen4-35b-a3b", "qwen4", "qwen3.8", "deepseek-v4", "gemma-4") or any(
+        tok in arch_low for tok in ("flash-next", "flash_next", "engram", "ple")
+    )
+    has_native_mtp = arch_family in ("qwen4-35b-a3b", "qwen4", "deepseek-v3", "deepseek-v4", "glm-5")
+    dflash2_drafter_id = COLABONE_DFLASH2_DRAFTER_BY_FAMILY.get(arch_family, "")
+
+    # Qwen4 2-shard GGUF layout stores backbone + MTP in shard 1 and 20.5B PLE n-gram table in shard 2.
+    primary_bytes = total_bytes
+    ple_bytes = 0
+    if (
+        fmt == "gguf"
+        and arch_family in ("qwen4-35b-a3b", "qwen4")
+        and len(weight_sizes) == 2
+        and weight_sizes[0][1] > 0
+        and weight_sizes[1][1] > 0
+    ):
+        m1 = _SPLIT_GGUF_RE.fullmatch(weight_sizes[0][0])
+        m2 = _SPLIT_GGUF_RE.fullmatch(weight_sizes[1][0])
+        if m1 and m2 and m1.group(2) == "00001" and m2.group(2) == "00002":
+            primary_bytes = weight_sizes[0][1]
+            ple_bytes = weight_sizes[1][1]
+    elif fmt == "safetensors" and arch_family in ("qwen4-35b-a3b", "qwen4") and total_bytes > 0:
+        # Roughly 35% of Qwen4-35B-A3B total weights is the host-offloadable 20.5B PLE table.
+        ple_bytes = int(total_bytes * 0.35)
+        primary_bytes = max(1, total_bytes - ple_bytes)
+
+    from common.hub import extract_quantization
+
+    quant_hint = ""
+    for candidate in (*file_paths, desc, name, *repos):
+        q = extract_quantization(candidate)
+        if q and q != "GGUF":
+            quant_hint = q
+            break
+    if not quant_hint:
+        if "nvfp4" in arch_low:
+            quant_hint = "NVFP4"
+        elif "fp8" in arch_low:
+            quant_hint = "FP8"
+        elif "bf16" in arch_low:
+            quant_hint = "BF16"
+        elif "awq" in arch_low:
+            quant_hint = "AWQ"
+        elif "gptq" in arch_low:
+            quant_hint = "GPTQ"
+        else:
+            quant_hint = "SAFETENSORS" if fmt == "safetensors" else "GGUF"
+
+    return {
+        "format": fmt,
+        "arch_family": arch_family,
+        "is_moe": is_moe,
+        "is_mla": is_mla,
+        "is_ple_hybrid": is_ple_hybrid,
+        "has_native_mtp": has_native_mtp,
+        "dflash2_drafter_id": dflash2_drafter_id,
+        "seppia_supported_model": arch_family in COLABONE_SEPPIA_MODEL_FAMILIES,
+        "total_bytes": total_bytes,
+        "primary_bytes": primary_bytes,
+        "ple_bytes": ple_bytes,
+        "quantization": quant_hint,
+        "cpu_moe_layers": cpu_moe_layers,
+    }
+
+
+def _estimate_kv_mib(profile: dict[str, Any], ctx_tokens: int, kv_mode: str) -> int:
+    """Rough VRAM footprint (MiB) of KV cache for planning precision-first KV selection."""
+    ctx = max(512, int(ctx_tokens or 8192))
+    # Hybrid DeltaNet + QSA (Qwen4) uses ~1/4 full-attention layers -> tiny KV per token.
+    is_qwen4 = profile.get("arch_family") in ("qwen4-35b-a3b", "qwen4", "inkling-2-mini")
+    is_hybrid = is_qwen4 or bool(profile.get("is_ple_hybrid"))
+    # Base MiB per 8K tokens at bf16.
+    if is_qwen4:
+        bf16_per_8k = 192.0
+    elif is_hybrid:
+        bf16_per_8k = 320.0
+    else:
+        bf16_per_8k = 768.0
+    scale = {
+        "bf16": 1.0,
+        "q8_0": 0.55,
+        "seal4": 0.28,
+        "q4_0": 0.30,
+        "seal2": 0.16,
+    }.get(kv_mode, 0.55)
+    return max(64, int(round((ctx / 8192.0) * bf16_per_8k * scale)))
+
+
+def _compute_llama_moe_cache_mib(
+    vram_total_mib: int,
+    vram_free_mib: int,
+    primary_mib: float,
+    kv_mib: int,
+) -> int:
+    """Compute a dynamic GPU LRU MoE expert cache budget (MiB) scaled to device VRAM."""
+    if vram_free_mib <= 0 or primary_mib <= 0:
+        return 0
+    # Full residency does not need a host-to-GPU MoE LRU cache.
+    if primary_mib * 1.06 + kv_mib + 1280 <= vram_free_mib:
+        return 0
+
+    def _round_gib(mib: float) -> int:
+        return max(1024, int(round(mib / 1024.0)) * 1024)
+
+    if vram_total_mib >= 90000:
+        return min(24576, max(12288, _round_gib(vram_free_mib * 0.28)))
+    if vram_total_mib >= 75000:
+        return min(20480, max(12288, _round_gib(vram_free_mib * 0.25)))
+    if vram_total_mib >= 36000:
+        return min(8192, max(6144, _round_gib(vram_free_mib * 0.22)))
+    if vram_total_mib >= 20000:
+        return min(4096, max(3072, _round_gib(vram_free_mib * 0.18)))
+    if vram_total_mib >= 12000:
+        return 1536
+    return 0
+
+
+def _estimate_speed_band(
+    engine: ColabOneConcreteEngine,
+    spec_mode: str,
+    cap: str,
+    vram_total_mib: int,
+    full_vram: bool,
+    is_moe: bool,
+    gpu_name: str,
+) -> tuple[str, str]:
+    """Return (speed_tier, estimated_tps_range) calibrated to hardware bandwidth & engine."""
+    name_up = str(gpu_name or "").upper()
+    is_l4 = "L4" in name_up and "L40" not in name_up
+    is_t4 = "T4" in name_up
+    is_blackwell = cap in ("12.0", "10.0") or "G4" in name_up or "PRO 6000" in name_up
+    is_hopper = cap == "9.0" or "H100" in name_up or "H200" in name_up
+    is_a100 = cap == "8.0" or "A100" in name_up
+
+    if engine == "seppia":
+        if is_blackwell:
+            if spec_mode == "dflash2":
+                return ("ultra", "450-850 tok/s")
+            if spec_mode == "mtp":
+                return ("ultra", "320-600 tok/s")
+            return ("fast", "200-340 tok/s")
+        if is_l4:
+            if full_vram:
+                if spec_mode == "dflash2":
+                    return ("ultra", "180-280 tok/s")
+                if spec_mode == "mtp":
+                    return ("fast", "120-185 tok/s")
+                return ("fast", "80-120 tok/s")
+            # Precision-first Q8_0 on 24GB L4 via Seppia dynamic hot-expert VRAM pool + 0-VRAM PLE.
+            if spec_mode == "dflash2":
+                return ("fast", "85-160 tok/s")
+            if spec_mode == "mtp":
+                return ("balanced", "60-115 tok/s")
+            return ("balanced", "45-75 tok/s")
+        # RTX 3090/4090 or other sm_86/sm_89 workstation GPUs
+        if full_vram:
+            if spec_mode == "dflash2":
+                return ("ultra", "350-750 tok/s")
+            if spec_mode == "mtp":
+                return ("ultra", "280-550 tok/s")
+            return ("fast", "160-260 tok/s")
+        return ("fast", "110-220 tok/s" if spec_mode in ("dflash2", "mtp") else "65-120 tok/s")
+
+    if engine == "sglang":
+        if is_blackwell or is_hopper:
+            if spec_mode == "dflash2":
+                return ("ultra", "350-900+ tok/s")
+            if spec_mode == "mtp":
+                return ("ultra", "220-480 tok/s")
+            return ("ultra", "140-260 tok/s (单流) / 850+ tok/s (并发)")
+        if is_a100:
+            if spec_mode == "dflash2":
+                return ("ultra", "200-420 tok/s")
+            if spec_mode == "mtp":
+                return ("fast", "140-280 tok/s")
+            return ("fast", "95-160 tok/s (单流) / 500+ tok/s (并发)")
+        if is_l4:
+            if spec_mode == "dflash2":
+                return ("fast", "140-230 tok/s")
+            if spec_mode == "mtp":
+                return ("fast", "100-170 tok/s")
+            return ("balanced", "65-110 tok/s")
+        return ("fast", "100-220 tok/s")
+
+    # llama_cpp
+    if full_vram:
+        if is_blackwell or is_hopper:
+            return ("ultra" if spec_mode == "mtp" else "fast", "180-320 tok/s" if spec_mode == "mtp" else "110-190 tok/s")
+        if is_a100:
+            return ("fast", "110-190 tok/s" if spec_mode == "mtp" else "75-130 tok/s")
+        if is_l4:
+            return ("fast" if spec_mode == "mtp" else "balanced", "105-165 tok/s" if spec_mode == "mtp" else "75-115 tok/s")
+        if is_t4:
+            return ("balanced", "40-75 tok/s")
+        return ("fast", "80-150 tok/s")
+
+    # Hybrid / CPU-offloaded llama_cpp (now accelerated by --moe-cache-mib + MTP)
+    if is_moe:
+        if is_blackwell or is_hopper or is_a100:
+            return ("balanced", "55-110 tok/s" if spec_mode == "mtp" else "40-80 tok/s")
+        if is_l4:
+            return ("balanced", "45-85 tok/s" if spec_mode == "mtp" else "35-60 tok/s")
+    return ("hybrid", "15-40 tok/s")
+
+
+def recommend_colabone_inference_plan(
+    model: Any,
+    gpu: Mapping[str, Any] | None = None,
+    *,
+    host_ram_avail_mib: int = 0,
+    disk_free_mib: int = 0,
+    context_length: int | None = None,
+    requested_engine: str | None = None,
+    requested_speculative: str | None = None,
+    requested_kv_cache: str | None = None,
+) -> dict[str, Any]:
+    """Compute precision-first hardware-aware inference architecture recommendation."""
+    gpu_map = dict(gpu or {})
+    gpu_name = str(gpu_map.get("name") or "")
+    vram_total_mib = max(0, int(gpu_map.get("total_mib") or 0))
+    vram_used_mib = max(0, int(gpu_map.get("used_mib") or 0))
+    vram_free_mib = max(0, vram_total_mib - vram_used_mib) if vram_total_mib > 0 else 0
+    compute_cap = normalize_colabone_compute_cap(gpu_map.get("compute_cap"), gpu_name)
+    cap_tuple = compute_cap_tuple(compute_cap)
+
+    profile = infer_colabone_model_profile(model)
+    fmt: ColabOneModelFormat = profile["format"]
+    primary_mib = profile["primary_bytes"] / (1024 * 1024)
+    total_mib = profile["total_bytes"] / (1024 * 1024)
+    ple_mib = profile["ple_bytes"] / (1024 * 1024)
+
+    ctx = int(
+        context_length
+        if context_length is not None and int(context_length) > 0
+        else (_attr_or_key(model, "context_length", 8192) or 8192)
+    )
+    req_engine = str(
+        requested_engine
+        if requested_engine is not None
+        else (_attr_or_key(model, "engine", "auto") or "auto")
+    ).strip().lower()
+    if req_engine not in COLABONE_ENGINE_CHOICES:
+        req_engine = "auto"
+
+    req_spec = str(
+        requested_speculative
+        if requested_speculative is not None
+        else (_attr_or_key(model, "speculative_mode", "auto") or "auto")
+    ).strip().lower()
+    if req_spec not in COLABONE_SPECULATIVE_CHOICES:
+        req_spec = "auto"
+
+    req_kv = str(
+        requested_kv_cache
+        if requested_kv_cache is not None
+        else (_attr_or_key(model, "kv_cache_mode", "auto") or "auto")
+    ).strip().lower()
+    if req_kv not in COLABONE_KV_CACHE_CHOICES:
+        req_kv = "auto"
+
+    # Evaluate each engine's compatibility against hardware + model.
+    seppia_ok = False
+    seppia_reason = ""
+    if not profile["seppia_supported_model"]:
+        seppia_reason = "Seppia 当前仅专精 Qwen4-35B-A3B 与 Inkling-2-Mini 架构"
+    elif fmt not in ("gguf", "safetensors"):
+        seppia_reason = "模型格式不受 Seppia 支持"
+    elif compute_cap and compute_cap not in COLABONE_SEPPIA_COMPUTE_CAPS:
+        seppia_reason = (
+            f"Seppia 预编译核仅覆盖 sm_86 / sm_89 (L4) / sm_120 (G4)，当前显卡为 {format_colabone_sm_label(compute_cap) or compute_cap}"
+        )
+    elif not compute_cap and vram_total_mib > 0:
+        seppia_reason = "未能确认当前显卡是否支持 Seppia（需 sm_86 / sm_89 / sm_120）"
+    else:
+        seppia_ok = True
+        if primary_mib > 0 and vram_free_mib > 0 and primary_mib + 1536 > vram_free_mib:
+            seppia_reason = "0-VRAM Host PLE + 动态热专家显存 LRU 槽池 + DFlash2，高精度权重在 24G 卡上同样高效"
+        else:
+            seppia_reason = "全显存常驻 + 0-VRAM Host PLE + SealKV（最高 1M 上下文）+ DFlash2 极限解码"
+
+    sglang_ok = False
+    sglang_reason = ""
+    if fmt != "safetensors":
+        sglang_reason = "SGLang 需要 Safetensors (FP8 / NVFP4 / BF16 / AWQ) 权重格式，当前为 GGUF"
+    elif compute_cap and cap_tuple < (8, 0):
+        sglang_reason = f"SGLang 需要 Ampere (sm_80) 及以上显卡，当前为 {format_colabone_sm_label(compute_cap)}"
+    elif vram_total_mib > 0 and primary_mib > 0 and primary_mib * 1.05 > vram_total_mib:
+        # SGLang does not do dynamic CPU MoE expert spilling like Seppia/llama.cpp.
+        sglang_reason = "模型主干体积超出当前显存，SGLang 无法自动热专家卸载（请换大显存卡或使用 Seppia/GGUF）"
+    else:
+        sglang_ok = True
+        sglang_reason = "RadixAttention 自动前缀缓存 + Continuous Batching + DFlash2 块并行验证，高并发与长会话最强"
+
+    llama_ok = fmt == "gguf"
+    if not llama_ok:
+        llama_reason = "llama.cpp 仅装载 GGUF 格式权重，当前为 Safetensors"
+    else:
+        if profile["is_moe"] and vram_free_mib > 0 and primary_mib * 1.06 + 1536 > vram_free_mib:
+            llama_reason = "全显卡通用 + 原生 MTP 投机解码 + --moe-cache-mib 热专家显存 LRU 缓存"
+        elif profile["has_native_mtp"]:
+            llama_reason = "全显卡通用 + 原生 MTP 投机解码 + 高精度 KV 缓存"
+        else:
+            llama_reason = "全显卡与全社区 GGUF 通用主力引擎（FlashAttn + 智能显存装配）"
+
+    # Precision-first automatic engine selection.
+    if fmt == "safetensors":
+        if sglang_ok and (vram_total_mib >= 36000 or not seppia_ok):
+            recommended_engine: ColabOneConcreteEngine = "sglang"
+        elif seppia_ok:
+            recommended_engine = "seppia"
+        elif sglang_ok:
+            recommended_engine = "sglang"
+        else:
+            recommended_engine = "sglang"
+    else:
+        if seppia_ok:
+            recommended_engine = "seppia"
+        else:
+            recommended_engine = "llama_cpp"
+
+    engine_ok_map: dict[ColabOneConcreteEngine, bool] = {
+        "seppia": seppia_ok,
+        "sglang": sglang_ok,
+        "llama_cpp": llama_ok,
+    }
+    engine_reason_map: dict[ColabOneConcreteEngine, str] = {
+        "seppia": seppia_reason,
+        "sglang": sglang_reason,
+        "llama_cpp": llama_reason,
+    }
+
+    override_rejected_reason = ""
+    if req_engine == "auto":
+        effective_engine: ColabOneConcreteEngine = recommended_engine
+    else:
+        chosen = req_engine  # type: ignore[assignment]
+        if engine_ok_map.get(chosen, False):
+            effective_engine = chosen
+        else:
+            override_rejected_reason = engine_reason_map.get(chosen, "所选引擎不兼容当前硬件或模型格式")
+            effective_engine = recommended_engine
+
+    # Speculative decoding resolution.
+    drafter_id = ""
+    if req_spec == "off":
+        effective_spec = "off"
+    elif effective_engine == "seppia":
+        if req_spec in ("auto", "dflash2") and profile["dflash2_drafter_id"]:
+            effective_spec = "dflash2"
+            drafter_id = profile["dflash2_drafter_id"]
+        elif req_spec in ("auto", "mtp") and profile["has_native_mtp"]:
+            effective_spec = "mtp"
+        elif req_spec == "dflash2" and profile["has_native_mtp"]:
+            effective_spec = "mtp"
+        else:
+            effective_spec = "off"
+    elif effective_engine == "sglang":
+        if req_spec in ("auto", "dflash2") and profile["dflash2_drafter_id"]:
+            effective_spec = "dflash2"
+            drafter_id = profile["dflash2_drafter_id"]
+        elif req_spec in ("auto", "mtp") and profile["has_native_mtp"]:
+            effective_spec = "mtp"
+        else:
+            effective_spec = "off"
+    else:
+        # llama.cpp: Qwen4 DFlash2 GGUF hc_mixed is not executed by upstream llama.cpp yet -> use native MTP!
+        if profile["has_native_mtp"] and req_spec in ("auto", "mtp", "dflash2"):
+            effective_spec = "mtp"
+        else:
+            effective_spec = "off"
+
+    # Precision-first KV cache resolution.
+    drafter_vram_mib = 800 if effective_spec == "dflash2" else 0
+    headroom_mib = max(0.0, vram_free_mib - primary_mib - drafter_vram_mib - 1536.0)
+    if req_kv != "auto":
+        effective_kv = req_kv
+        if effective_engine == "llama_cpp" and effective_kv in ("seal4", "seal2"):
+            effective_kv = "q8_0" if effective_kv == "seal4" else "q4_0"
+        elif effective_engine == "sglang" and effective_kv in ("seal4", "seal2", "q4_0"):
+            effective_kv = "q8_0"
+    elif effective_engine == "seppia":
+        bf16_need = _estimate_kv_mib(profile, ctx, "bf16")
+        q8_need = _estimate_kv_mib(profile, ctx, "q8_0")
+        if headroom_mib >= bf16_need and ctx <= 65536:
+            effective_kv = "bf16"
+        elif headroom_mib >= q8_need and ctx <= 262144:
+            effective_kv = "q8_0"
+        elif ctx <= 262144:
+            effective_kv = "seal4"
+        else:
+            effective_kv = "seal2"
+    elif effective_engine == "sglang":
+        bf16_need = _estimate_kv_mib(profile, ctx, "bf16")
+        if headroom_mib >= bf16_need or cap_tuple < (8, 9):
+            effective_kv = "bf16"
+        else:
+            effective_kv = "q8_0"
+    else:
+        effective_kv = "q8_0"
+
+    kv_mib = _estimate_kv_mib(profile, ctx, effective_kv)
+    full_vram = vram_free_mib > 0 and (primary_mib * 1.06 + kv_mib + drafter_vram_mib + 1024 <= vram_free_mib)
+    moe_cache_mib = 0
+    if effective_engine == "llama_cpp" and profile["is_moe"] and not full_vram:
+        moe_cache_mib = _compute_llama_moe_cache_mib(vram_total_mib, vram_free_mib, primary_mib, kv_mib)
+
+    # Recommended context length (avoid forcing Codex 24K prompts into 8K compaction!).
+    if effective_engine == "seppia":
+        recommended_ctx = 131072 if full_vram else 32768
+    elif effective_engine == "sglang":
+        recommended_ctx = 131072 if vram_total_mib >= 75000 else 32768
+    else:
+        if full_vram and vram_total_mib >= 36000:
+            recommended_ctx = 65536
+        elif full_vram and vram_total_mib >= 20000:
+            recommended_ctx = 32768
+        elif profile["is_ple_hybrid"] and vram_total_mib >= 20000:
+            recommended_ctx = 32768
+        else:
+            recommended_ctx = 16384 if vram_total_mib >= 20000 else 8192
+
+    speed_tier, estimated_tps = _estimate_speed_band(
+        effective_engine,
+        effective_spec,
+        compute_cap,
+        vram_total_mib,
+        full_vram,
+        profile["is_moe"],
+        gpu_name,
+    )
+
+    if not full_vram and profile["is_moe"]:
+        if effective_engine == "seppia":
+            precision_note = "精度优先：保留高精度权重，启用 Seppia 动态热专家显存池 + 0-VRAM PLE 避免强制降量化"
+        elif moe_cache_mib > 0:
+            precision_note = f"精度优先：保留高精度权重，启用 {moe_cache_mib} MiB MoE 热专家显存 LRU 缓存"
+        else:
+            precision_note = "精度优先：GPU 显存与宿主机内存混合装配，保留原权重精度"
+    else:
+        precision_note = "精度优先：核心权重全显存常驻，配合高精度 KV 缓存"
+
+    # Per-device peak-performance tuning parameters.
+    is_hopper_gpu = cap_tuple == (9, 0) or "H100" in gpu_name.upper() or "H200" in gpu_name.upper()
+    is_blackwell_gpu = cap_tuple >= (10, 0) or "PRO 6000" in gpu_name.upper() or bool(re.search(r"\bG4\b", gpu_name.upper()))
+    is_l4_gpu = bool(re.search(r"\bL4\b", gpu_name.upper())) and "L40" not in gpu_name.upper()
+    is_t4_gpu = cap_tuple == (7, 5) or bool(re.search(r"\bT4\b", gpu_name.upper()))
+
+    if effective_engine == "sglang":
+        attention_backend = "fa3" if is_hopper_gpu else "flashinfer"
+    elif effective_engine == "seppia":
+        attention_backend = "sealkv_tc"
+    else:
+        attention_backend = "flash_attn"
+
+    if vram_total_mib >= 75000:
+        sg_mem_frac = 0.90 if (is_hopper_gpu or is_blackwell_gpu) else 0.88
+        sg_chunked = 16384 if (is_hopper_gpu or is_blackwell_gpu) else 8192
+    elif vram_total_mib >= 36000:
+        sg_mem_frac = 0.82 if effective_spec == "dflash2" else 0.86
+        sg_chunked = 8192
+    else:
+        sg_mem_frac = 0.81 if effective_spec == "dflash2" else 0.85
+        sg_chunked = 4096
+
+    if full_vram and vram_total_mib >= 75000 and headroom_mib >= 8192:
+        llama_batch_size, llama_ubatch_size = 4096, 2048
+    elif full_vram and vram_total_mib >= 20000 and headroom_mib >= 4096:
+        llama_batch_size, llama_ubatch_size = 2048, 1024
+    elif (not full_vram) and profile["is_moe"] and vram_total_mib >= 75000 and ctx >= 8192:
+        llama_batch_size, llama_ubatch_size = 2048, 1024
+    else:
+        llama_batch_size, llama_ubatch_size = 0, 0
+    llama_mtp_draft_n = 4 if (full_vram and vram_total_mib >= 75000) else 3
+
+    peak_tip = ""
+    if fmt == "gguf" and effective_engine == "llama_cpp" and vram_total_mib >= 75000 and cap_tuple >= (8, 0):
+        peak_tip = (
+            "当前高端显卡支持 SGLang 原生 FP8/BF16 与 FA3/FlashInfer，若选用 Safetensors (FP8/NVFP4) 可进一步释放 350-900+ tok/s 极限吞吐与高并发"
+            if (is_hopper_gpu or is_blackwell_gpu)
+            else "当前 A100 80G 支持 SGLang + FlashInfer + 连续批处理，搭配 Safetensors 权重可大幅提升高并发与长会话吞吐"
+        )
+    elif is_l4_gpu and effective_engine == "seppia" and not full_vram and profile["arch_family"] == "qwen4-35b-a3b":
+        peak_tip = "当前 L4 24G 已启用高精度热专家池；若希望全显存常驻达到 180-280 tok/s 极限速度与 1M 上下文，可选用 Qwen4 UD-IQ4_XS"
+    elif is_t4_gpu:
+        peak_tip = "T4 (sm_75 · 16G 显存 / 13G 内存) 已启用轻量化 FlashAttn + Q8_0 KV 与内存保护，兼顾稳定与吞吐"
+
+    fallback_engines: list[ColabOneConcreteEngine] = []
+    if effective_engine == "seppia" and llama_ok:
+        fallback_engines.append("llama_cpp")
+    elif effective_engine == "sglang" and seppia_ok:
+        fallback_engines.append("seppia")
+
+    engine_labels = {
+        "seppia": "Seppia",
+        "sglang": "SGLang",
+        "llama_cpp": "llama.cpp",
+    }
+    candidates = [
+        {
+            "id": eid,
+            "name": engine_labels[eid],
+            "available": engine_ok_map[eid],
+            "recommended": eid == recommended_engine,
+            "reason": engine_reason_map[eid],
+        }
+        for eid in COLABONE_CONCRETE_ENGINES
+    ]
+
+    return {
+        "policy": "precision_first",
+        "recommended_engine": recommended_engine,
+        "effective_engine": effective_engine,
+        "engine_label": engine_labels[effective_engine],
+        "requested_engine": req_engine,
+        "override_rejected_reason": override_rejected_reason,
+        "speculative_mode": effective_spec,
+        "drafter_id": drafter_id,
+        "kv_cache_mode": effective_kv,
+        "moe_cache_mib": moe_cache_mib,
+        "full_vram": full_vram,
+        "recommended_context_length": recommended_ctx,
+        "speed_tier": speed_tier,
+        "estimated_tps": estimated_tps,
+        "reason": engine_reason_map[effective_engine],
+        "precision_note": precision_note,
+        "peak_tip": peak_tip,
+        "tuning": {
+            "attention_backend": attention_backend,
+            "sglang_mem_fraction": sg_mem_frac,
+            "sglang_chunked_prefill": sg_chunked,
+            "llama_batch_size": llama_batch_size,
+            "llama_ubatch_size": llama_ubatch_size,
+            "llama_mtp_draft_n": llama_mtp_draft_n,
+        },
+        "fallback_engines": fallback_engines,
+        "gpu": {
+            "name": gpu_name,
+            "compute_cap": compute_cap,
+            "sm_label": format_colabone_sm_label(compute_cap),
+            "vram_total_mib": vram_total_mib,
+            "vram_free_mib": vram_free_mib,
+            "host_ram_avail_mib": max(0, int(host_ram_avail_mib or 0)),
+            "disk_free_mib": max(0, int(disk_free_mib or 0)),
+        },
+        "model_profile": {
+            "format": fmt,
+            "arch_family": profile["arch_family"],
+            "is_moe": profile["is_moe"],
+            "is_ple_hybrid": profile["is_ple_hybrid"],
+            "has_native_mtp": profile["has_native_mtp"],
+            "quantization": profile["quantization"],
+            "primary_mib": round(primary_mib, 1),
+            "ple_mib": round(ple_mib, 1),
+            "total_mib": round(total_mib, 1),
+        },
+        "candidates": candidates,
+    }

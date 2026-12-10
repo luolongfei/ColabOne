@@ -32,7 +32,15 @@ import {
 } from "@phosphor-icons/vue";
 import ModelVersionPicker from "./ModelVersionPicker.vue";
 import { colabOneCommand, colabOneOpenURL } from "./api";
-import type { CommonRepo, ModelSpec, RuntimeStatus } from "./types";
+import type {
+  ColabOneEngineChoice,
+  ColabOneKvCacheChoice,
+  ColabOneModelFormat,
+  ColabOneSpeculativeChoice,
+  CommonRepo,
+  ModelSpec,
+  RuntimeStatus,
+} from "./types";
 import { repoRemoteSummary } from "./modelLibrary";
 import {
   COLABONE_HUB_FAMILIES_BY_MODALITY,
@@ -114,6 +122,7 @@ const selection = ref<HTMLElement | HTMLElement[] | null>(null);
 const query = ref(props.initialRepo || props.initialQuery || "");
 const sort = ref("downloads");
 const modality = ref<ColabOneHubModality>("text");
+const format = ref<ColabOneModelFormat>("gguf");
 const family = ref("");
 const repos = ref<Repo[]>([]);
 const cursor = ref("");
@@ -134,6 +143,9 @@ const installingRepo = ref("");
 const togglingRepo = ref("");
 const contextLength = ref<number>(8192);
 const temperature = ref<number>(0.7);
+const engine = ref<ColabOneEngineChoice>("auto");
+const speculativeMode = ref<ColabOneSpeculativeChoice>("auto");
+const kvCacheMode = ref<ColabOneKvCacheChoice>("auto");
 
 const effectiveRuntime = computed<RuntimeStatus>(
   () => props.runtime || { state: props.ready ? "ready" : "stopped" },
@@ -428,6 +440,10 @@ async function search(more = false): Promise<boolean> {
       cursor: more ? cursor.value : "",
       modality: modality.value,
       family: family.value,
+      format:
+        modality.value === "text" || modality.value === "all"
+          ? format.value
+          : "gguf",
     });
     if (id !== searchGeneration) return false;
     const incoming: Repo[] = (result.models || []).map((r: Repo) => ({
@@ -470,7 +486,9 @@ function submitSearch() {
   if (urlMatch && urlMatch[1]) {
     const targetRepo = urlMatch[1];
     const targetFile =
-      urlMatch[3] && urlMatch[3].toLowerCase().endsWith(".gguf")
+      urlMatch[3] &&
+      (urlMatch[3].toLowerCase().endsWith(".gguf") ||
+        urlMatch[3].toLowerCase().endsWith(".safetensors"))
         ? urlMatch[3]
         : "";
     suppressQueryWatch = true;
@@ -503,17 +521,23 @@ function selectFamily(nextId: string) {
   family.value = family.value === nextId ? "" : nextId;
 }
 
+function selectFormat(next: ColabOneModelFormat) {
+  if (format.value === next) return;
+  format.value = next;
+}
+
 let suppressQueryWatch = false;
 let initialSearchDone = false;
 
 watch(
-  [query, sort, modality, family],
-  ([nextQuery, nextSort, nextModality, nextFamily], prev) => {
+  [query, sort, modality, family, format],
+  ([nextQuery, nextSort, nextModality, nextFamily, nextFormat], prev) => {
     const otherChanged = Boolean(
       prev &&
         (nextSort !== prev[1] ||
           nextModality !== prev[2] ||
-          nextFamily !== prev[3]),
+          nextFamily !== prev[3] ||
+          nextFormat !== prev[4]),
     );
     if (suppressQueryWatch) {
       suppressQueryWatch = false;
@@ -529,7 +553,9 @@ watch(
       initialSearchDone = true;
       const targetRepo = urlMatch[1];
       const targetFile =
-        urlMatch[3] && urlMatch[3].toLowerCase().endsWith(".gguf")
+        urlMatch[3] &&
+        (urlMatch[3].toLowerCase().endsWith(".gguf") ||
+          urlMatch[3].toLowerCase().endsWith(".safetensors"))
           ? urlMatch[3]
           : "";
       suppressQueryWatch = true;
@@ -606,6 +632,9 @@ async function choose(repo: string, forceOpen = false, preferredFile = "") {
     files.value = [];
     filename.value = "";
     preferredFilename.value = "";
+    engine.value = "auto";
+    speculativeMode.value = "auto";
+    kvCacheMode.value = "auto";
     filesLoading.value = false;
     fileError.value = "";
     return;
@@ -619,6 +648,9 @@ async function choose(repo: string, forceOpen = false, preferredFile = "") {
   files.value = [];
   filename.value = preferredFile || "";
   preferredFilename.value = preferredFile || "";
+  engine.value = "auto";
+  speculativeMode.value = "auto";
+  kvCacheMode.value = "auto";
   revision.value = "";
   fileError.value = "";
   filesLoading.value = true;
@@ -724,6 +756,9 @@ async function install(mode: "save" | "download" | "load" = "load") {
       payload.load = true;
       payload.context_length = contextLength.value;
       payload.temperature = temperature.value;
+      payload.engine = engine.value;
+      payload.speculative_mode = speculativeMode.value;
+      payload.kv_cache_mode = kvCacheMode.value;
     }
     if (customName.value.trim()) payload.name = customName.value.trim();
     await colabOneCommand("hub.install", payload);
@@ -835,6 +870,35 @@ onUnmounted(() => {
           </button>
         </div>
       </div>
+
+      <div
+        v-if="modality === 'text' || modality === 'all'"
+        class="co-filter-row"
+        role="group"
+        :aria-label="t('models.hubFormatAria')"
+      >
+        <span class="co-filter-label">{{ t("models.hubFormatLabel") }}</span>
+        <div class="co-chip-list">
+          <button
+            type="button"
+            class="co-filter-chip"
+            :class="{ active: format === 'gguf' }"
+            :aria-pressed="format === 'gguf'"
+            @click="selectFormat('gguf')"
+          >
+            <span>{{ t("models.hubFormatGguf") }}</span>
+          </button>
+          <button
+            type="button"
+            class="co-filter-chip"
+            :class="{ active: format === 'safetensors' }"
+            :aria-pressed="format === 'safetensors'"
+            @click="selectFormat('safetensors')"
+          >
+            <span>{{ t("models.hubFormatSafetensors") }}</span>
+          </button>
+        </div>
+      </div>
     </div>
 
     <div
@@ -937,17 +1001,23 @@ onUnmounted(() => {
         :preferred-filename="preferredFilename"
         :context-length="contextLength"
         :temperature="temperature"
+        :engine="engine"
+        :speculative-mode="speculativeMode"
+        :kv-cache-mode="kvCacheMode"
         :custom-name="customName"
         :allow-custom-name="true"
         :show-save-button="true"
         :show-use-loaded="!!loadedModelFor(chosen)"
-        :loaded-filename="loadedModelFor(chosen)?.files?.find((file) => file.path.endsWith('.gguf'))?.path"
+        :loaded-filename="loadedModelFor(chosen)?.files?.find((file) => file.path.endsWith('.gguf') || file.path.endsWith('.safetensors'))?.path"
         :saved-tag-for-file="fileSavedTag"
         :file-disk-state="fileDiskState"
         :download-disabled-reason="downloadDisabledReason"
         @update:selected-filename="(v) => (filename = v)"
         @update:context-length="(v) => (contextLength = v)"
         @update:temperature="(v) => (temperature = v)"
+        @update:engine="(v) => (engine = v)"
+        @update:speculative-mode="(v) => (speculativeMode = v)"
+        @update:kv-cache-mode="(v) => (kvCacheMode = v)"
         @update:custom-name="(v) => (customName = v)"
         @retry="choose(chosen, true)"
         @install="install"
@@ -1264,17 +1334,23 @@ onUnmounted(() => {
             :preferred-filename="preferredFilename"
             :context-length="contextLength"
             :temperature="temperature"
+            :engine="engine"
+            :speculative-mode="speculativeMode"
+            :kv-cache-mode="kvCacheMode"
             :custom-name="customName"
             :allow-custom-name="true"
             :show-save-button="true"
             :show-use-loaded="!!loadedModelFor(repo.repo)"
-            :loaded-filename="loadedModelFor(repo.repo)?.files?.find((file) => file.path.endsWith('.gguf'))?.path"
+            :loaded-filename="loadedModelFor(repo.repo)?.files?.find((file) => file.path.endsWith('.gguf') || file.path.endsWith('.safetensors'))?.path"
             :saved-tag-for-file="fileSavedTag"
             :file-disk-state="fileDiskState"
             :download-disabled-reason="downloadDisabledReason"
             @update:selected-filename="(v) => (filename = v)"
             @update:context-length="(v) => (contextLength = v)"
             @update:temperature="(v) => (temperature = v)"
+            @update:engine="(v) => (engine = v)"
+            @update:speculative-mode="(v) => (speculativeMode = v)"
+            @update:kv-cache-mode="(v) => (kvCacheMode = v)"
             @update:custom-name="(v) => (customName = v)"
             @retry="choose(repo.repo, true)"
             @install="install"

@@ -1,13 +1,104 @@
 {
-  "tag": "b12977",
+  "tag": "b13132",
   "assets": [
     {
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12977/cudart-llama-b12977-bin-ubuntu-cuda-12.8-x64.tar.gz",
-      "sha256": "55bdcd57443b431f9397a7256dc9d292ceb9b001e452405be0d72662bc948964"
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13132/cudart-llama-b13132-bin-ubuntu-cuda-12.8-x64.tar.gz",
+      "sha256": "1bc9525a3df676369a8ab0dfd1e5978002f27b2da272af70e2fc0259f19f90cc"
     },
     {
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12977/llama-b12977-bin-ubuntu-cuda-12.8-x64.tar.gz",
-      "sha256": "894a5a682bf6dd95782b2f3225da8eb042ec99dc1d934b0d6d8ac1088a2b9ef9"
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13132/llama-b13132-bin-ubuntu-cuda-12.8-x64.tar.gz",
+      "sha256": "bacf304de36f0c606f18c9d68a211365c3c9f238f2ff157c1c8adaf57e27a330"
+    }
+  ],
+  "engines": {
+    "llama_cpp": {
+      "id": "llama_cpp",
+      "name": "llama.cpp",
+      "tag": "b13132",
+      "license": "MIT",
+      "commercial_ok": true,
+      "supported_formats": ["gguf"],
+      "min_compute_cap": "7.5",
+      "supports_mtp": true,
+      "supports_dflash2": true,
+      "supports_moe_cache": true,
+      "assets": [
+        {
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13132/cudart-llama-b13132-bin-ubuntu-cuda-12.8-x64.tar.gz",
+          "sha256": "1bc9525a3df676369a8ab0dfd1e5978002f27b2da272af70e2fc0259f19f90cc"
+        },
+        {
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13132/llama-b13132-bin-ubuntu-cuda-12.8-x64.tar.gz",
+          "sha256": "bacf304de36f0c606f18c9d68a211365c3c9f238f2ff157c1c8adaf57e27a330"
+        }
+      ]
+    },
+    "seppia": {
+      "id": "seppia",
+      "name": "Seppia",
+      "tag": "v0.6.4",
+      "license": "BUSL-1.1",
+      "commercial_ok": false,
+      "license_notice": "Seppia 采用 BUSL-1.1 协议：个人、学术研究、非商用及年营收/融资低于 100 万美元可免费使用。",
+      "supported_formats": ["gguf", "safetensors"],
+      "supported_models": ["qwen4-35b-a3b", "inkling-2-mini"],
+      "supported_compute_caps": ["8.6", "8.9", "12.0"],
+      "supports_mtp": true,
+      "supports_dflash2": true,
+      "supports_moe_cache": true,
+      "supports_sealkv": true,
+      "max_context": 1048576,
+      "assets": [
+        {
+          "url": "https://github.com/sfumato-ai/seppia/releases/download/v0.6.4/seppia-linux-x86_64-cu128.tar.gz",
+          "sha256": "4a802e86524025473962f8354c9f41c522fc5cfb454df44ff120b593357cf5e3"
+        }
+      ]
+    },
+    "sglang": {
+      "id": "sglang",
+      "name": "SGLang",
+      "tag": "1.0.0",
+      "license": "Apache-2.0",
+      "commercial_ok": true,
+      "supported_formats": ["safetensors"],
+      "min_compute_cap": "8.0",
+      "supports_mtp": true,
+      "supports_dflash2": true,
+      "supports_radix_cache": true,
+      "supports_continuous_batching": true,
+      "pip_packages": ["sglang==1.0.0"]
+    }
+  },
+  "drafters": [
+    {
+      "id": "qwen4-35b-a3b-dflash2",
+      "name": "Qwen4-35B-A3B DFlash2",
+      "algorithm": "dflash2",
+      "target_family": "qwen4-35b-a3b",
+      "engines": ["seppia", "sglang"],
+      "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "revision": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+      "block_size": 8,
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+          "revision": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+          "path": "config.json",
+          "size": 2072,
+          "sha256": "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f",
+          "role": "config"
+        },
+        {
+          "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+          "revision": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+          "path": "model.safetensors",
+          "size": 790326352,
+          "sha256": "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+          "role": "drafter"
+        }
+      ]
     }
   ]
 }

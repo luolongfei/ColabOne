@@ -26,6 +26,10 @@ import {
 import RuntimeParamPresets from "./RuntimeParamPresets.vue";
 import { colabOneOpenURL } from "./api";
 import {
+  recommendColabOneInferencePlan,
+  type ColabOneAdvisorModelInput,
+} from "./colabOneEngineAdvisor";
+import {
   describeColabOneRuntimeParams,
   evaluateColabOneTargetDiskFit,
   evaluateColabOneVramFit,
@@ -40,7 +44,12 @@ import {
   type ColabOneHubFile,
   type ColabOneVersionOption,
 } from "./modelCompatibility";
-import type { RuntimeStatus } from "./types";
+import type {
+  ColabOneEngineChoice,
+  ColabOneKvCacheChoice,
+  ColabOneSpeculativeChoice,
+  RuntimeStatus,
+} from "./types";
 
 const props = defineProps<{
   repo: string;
@@ -58,6 +67,9 @@ const props = defineProps<{
   preferredFilename?: string;
   contextLength: number;
   temperature: number;
+  engine?: ColabOneEngineChoice;
+  speculativeMode?: ColabOneSpeculativeChoice;
+  kvCacheMode?: ColabOneKvCacheChoice;
   customName?: string;
   allowCustomName?: boolean;
   showSaveButton?: boolean;
@@ -72,6 +84,9 @@ const emit = defineEmits<{
   "update:selectedFilename": [string];
   "update:contextLength": [number];
   "update:temperature": [number];
+  "update:engine": [ColabOneEngineChoice];
+  "update:speculativeMode": [ColabOneSpeculativeChoice];
+  "update:kvCacheMode": [ColabOneKvCacheChoice];
   "update:customName": [string];
   retry: [];
   install: [mode: "load" | "download" | "save"];
@@ -135,6 +150,45 @@ const visibleOptions = computed(() =>
 const selectedOption = computed<ColabOneVersionOption | undefined>(() =>
   plan.value.all.find((o) => o.file.filename === props.selectedFilename),
 );
+
+function buildAdvisorInputForOption(
+  opt: ColabOneVersionOption,
+): ColabOneAdvisorModelInput {
+  const isSafetensors =
+    opt.file.format === "safetensors" ||
+    opt.file.filename.toLowerCase().endsWith(".safetensors");
+  return {
+    name: props.repo.split("/").pop() || props.repo,
+    repo: props.repo,
+    filename: opt.file.filename,
+    format: isSafetensors ? "safetensors" : "gguf",
+    size: opt.file.size,
+    context_length: props.ready ? props.contextLength : 8192,
+  };
+}
+
+const optionEngineByFile = computed(() => {
+  const map = new Map<
+    string,
+    ReturnType<typeof recommendColabOneInferencePlan>
+  >();
+  if (isComfyOnly.value) return map;
+  const gpu = props.targetGpu;
+  const rt = gpu.id === "CURRENT" ? props.runtime : null;
+  for (const opt of visibleOptions.value) {
+    if (!opt.file.supported) continue;
+    map.set(
+      opt.file.filename,
+      recommendColabOneInferencePlan(buildAdvisorInputForOption(opt), gpu, rt),
+    );
+  }
+  return map;
+});
+
+const selectedAdvisorInput = computed<ColabOneAdvisorModelInput | null>(() => {
+  if (!selectedOption.value || isComfyOnly.value) return null;
+  return buildAdvisorInputForOption(selectedOption.value);
+});
 
 // Reset local state before auto-selecting when switching repositories
 watch(
@@ -284,7 +338,15 @@ const canUseLoaded = computed(
     props.showUseLoaded &&
     (!props.loadedFilename || props.selectedFilename === props.loadedFilename) &&
     props.contextLength === (props.runtime?.active_options?.context_length || 8192) &&
-    props.temperature === (props.runtime?.active_options?.temperature ?? 0.7),
+    props.temperature === (props.runtime?.active_options?.temperature ?? 0.7) &&
+    (!props.engine ||
+      props.engine === (props.runtime?.active_options?.engine || "auto")) &&
+    (!props.speculativeMode ||
+      props.speculativeMode ===
+        (props.runtime?.active_options?.speculative_mode || "auto")) &&
+    (!props.kvCacheMode ||
+      props.kvCacheMode ===
+        (props.runtime?.active_options?.kv_cache_mode || "auto")),
 );
 
 function selectOption(opt: ColabOneVersionOption) {
@@ -741,6 +803,38 @@ async function openRepoHome() {
             </ATag>
 
             <ATag
+              v-if="
+                opt.file.format === 'safetensors' ||
+                opt.file.filename.toLowerCase().endsWith('.safetensors')
+              "
+              color="cyan"
+              :bordered="false"
+              class="co-vc-quant"
+            >
+              {{ t("models.pickerFormatSafetensors") }}
+            </ATag>
+
+            <ATag
+              v-if="optionEngineByFile.get(opt.file.filename)"
+              :color="
+                optionEngineByFile.get(opt.file.filename)!.effective_engine === 'seppia'
+                  ? 'magenta'
+                  : optionEngineByFile.get(opt.file.filename)!.effective_engine === 'sglang'
+                    ? 'purple'
+                    : 'default'
+              "
+              :bordered="false"
+              class="co-vc-fit-tag"
+            >
+              {{
+                t("models.pickerRecommendedEngineTag", {
+                  engine: optionEngineByFile.get(opt.file.filename)!.engine_label,
+                  tps: optionEngineByFile.get(opt.file.filename)!.estimated_tps,
+                })
+              }}
+            </ATag>
+
+            <ATag
               v-if="opt.recommended"
               color="processing"
               :bordered="false"
@@ -995,11 +1089,19 @@ async function openRepoHome() {
           :temperature="temperature"
           :model-bytes="selectedOption.file.size"
           :target-gpu="liveGpuTarget || targetGpu"
+          :runtime="runtime"
+          :model-input="selectedAdvisorInput"
+          :engine="engine ?? 'auto'"
+          :speculative-mode="speculativeMode ?? 'auto'"
+          :kv-cache-mode="kvCacheMode ?? 'auto'"
           :custom-name="customName"
           :custom-name-placeholder="repo.split('/').pop()"
           :allow-custom-name="allowCustomName"
           @update:context-length="(v) => emit('update:contextLength', v)"
           @update:temperature="(v) => emit('update:temperature', v)"
+          @update:engine="(v) => emit('update:engine', v)"
+          @update:speculative-mode="(v) => emit('update:speculativeMode', v)"
+          @update:kv-cache-mode="(v) => emit('update:kvCacheMode', v)"
           @update:custom-name="(v) => emit('update:customName', v)"
         />
       </div>

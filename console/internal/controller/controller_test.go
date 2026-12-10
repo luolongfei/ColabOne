@@ -841,7 +841,7 @@ type mockHub struct {
 	filesFn  func(ctx context.Context, repo, token string) (map[string]any, error)
 }
 
-func (h *mockHub) SearchModels(ctx context.Context, query, sortBy, cursor, token, modality, family string) (map[string]any, error) {
+func (h *mockHub) SearchModels(ctx context.Context, query, sortBy, cursor, token, modality, family, _ string) (map[string]any, error) {
 	if h.searchFn != nil {
 		return h.searchFn(ctx, query, sortBy, cursor, token, modality, family)
 	}
@@ -10506,5 +10506,170 @@ func TestAPICompactionPolicyHotSyncAndDetailCommand(t *testing.T) {
 	h.ctrl.syncRemoteAPICompactionPolicy(context.Background(), "", false, false)
 	if len(rpcPaths) != 0 {
 		t.Fatalf("expected redundant compaction policy sync skipped, got %#v", rpcPaths)
+	}
+}
+
+func TestPostRemoteModelMultiEngineBackwardCompatibilityAndRestoreOptions(t *testing.T) {
+	// 1. extractRestoreModelOptions supports up to 1M context and valid multi-engine options while dropping unknown/invalid keys.
+	restored := extractRestoreModelOptions(map[string]any{
+		"context_length":   1048576,
+		"temperature":      0.6,
+		"engine":           "seppia",
+		"speculative_mode": "dflash2",
+		"kv_cache_mode":    "seal4",
+		"ignored_opt":      "drop",
+	})
+	if restored["context_length"] != 1048576 || restored["temperature"] != 0.6 ||
+		restored["engine"] != "seppia" || restored["speculative_mode"] != "dflash2" ||
+		restored["kv_cache_mode"] != "seal4" {
+		t.Fatalf("unexpected restored options: %#v", restored)
+	}
+	if _, hasIgnored := restored["ignored_opt"]; hasIgnored {
+		t.Fatalf("expected ignored_opt dropped: %#v", restored)
+	}
+	badRestored := extractRestoreModelOptions(map[string]any{
+		"context_length":   2097152,
+		"engine":           "unknown_engine",
+		"speculative_mode": "invalid",
+		"kv_cache_mode":    "f16",
+	})
+	if len(badRestored) != 0 {
+		t.Fatalf("expected invalid restore options dropped, got %#v", badRestored)
+	}
+
+	// 2. Legacy remote (capabilities without llm_multi_engine) strips multi-engine fields for GGUF
+	// while keeping api_id, and rejects Safetensors with an upgrade hint.
+	h := newTestHarness(t, false)
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":             "ready",
+			"id":                "ep-v0146",
+			"protocol":          7,
+			"api_model_aliases": true,
+			"capabilities":      []any{"public_api", "comfyui"},
+		},
+	})
+	var postedBody map[string]any
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		if method == "POST" && path == "models" {
+			postedBody = deepCopyMap(asMap(body))
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	ggufSpec := map[string]any{
+		"id":               "hf-demo-gguf",
+		"api_id":           "colabone/demo-gguf",
+		"name":             "Demo GGUF",
+		"format":           "gguf",
+		"engine":           "auto",
+		"speculative_mode": "auto",
+		"kv_cache_mode":    "auto",
+		"drafter_id":       "",
+	}
+	if _, err := h.ctrl.postRemoteModel(context.Background(), ggufSpec, ""); err != nil {
+		t.Fatalf("legacy GGUF postRemoteModel failed: %v", err)
+	}
+	if postedBody["api_id"] != "colabone/demo-gguf" {
+		t.Fatalf("expected api_id preserved on v0.1.46 legacy remote, got %#v", postedBody)
+	}
+	for _, k := range colabOneMultiEngineSpecFields {
+		if _, exists := postedBody[k]; exists {
+			t.Fatalf("expected legacy remote payload to omit %q, got %#v", k, postedBody)
+		}
+	}
+
+	stSpec := deepCopyMap(ggufSpec)
+	stSpec["id"] = "hf-demo-st"
+	stSpec["format"] = "safetensors"
+	if _, err := h.ctrl.postRemoteModel(context.Background(), stSpec, ""); err == nil || !strings.Contains(err.Error(), "Safetensors") {
+		t.Fatalf("expected legacy Safetensors upgrade error, got %v", err)
+	}
+
+	// 3. Unprobed legacy remote returning 422 extra_forbidden on format retries without multi-engine fields first (keeping api_id).
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":             "ready",
+			"id":                "ep-unprobed",
+			"protocol":          7,
+			"api_model_aliases": true,
+			"upgrade_available": false,
+		},
+	})
+	attempts := 0
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		attempts++
+		b := asMap(body)
+		if attempts == 1 {
+			return nil, &ColabOneHTTPError{StatusCode: 422, Message: "extra_forbidden: format"}
+		}
+		if _, hasFormat := b["format"]; hasFormat {
+			t.Fatalf("expected retry payload without format, got %#v", b)
+		}
+		if b["api_id"] != "colabone/demo-gguf" {
+			t.Fatalf("expected retry payload to preserve api_id, got %#v", b)
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	if _, err := h.ctrl.postRemoteModel(context.Background(), ggufSpec, ""); err != nil {
+		t.Fatalf("expected 422 format retry to succeed, got %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts on 422 format reject, got %d", attempts)
+	}
+
+	// 4. model.load omits multi-engine options on legacy remotes and forwards them on llm_multi_engine remotes.
+	var lastLoadBody map[string]any
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		if method == "POST" && strings.HasSuffix(path, "/load") {
+			lastLoadBody = deepCopyMap(asMap(body))
+		}
+		return map[string]any{"id": "0123456789abcdef0123456789abcdef", "state": "running"}, nil
+	}
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":        "ready",
+			"id":           "ep-legacy-load",
+			"protocol":     7,
+			"capabilities": []any{"public_api"},
+		},
+		"models": []map[string]any{{"id": "gemma4-31b", "name": "Gemma 4", "downloaded": true}},
+	})
+	if _, err := h.ctrl.Command(context.Background(), "model.load", map[string]any{
+		"id":               "gemma4-31b",
+		"context_length":   16384,
+		"temperature":      0.7,
+		"engine":           "seppia",
+		"speculative_mode": "dflash2",
+		"kv_cache_mode":    "seal4",
+	}); err != nil {
+		t.Fatalf("legacy model.load failed: %v", err)
+	}
+	if _, hasEngine := lastLoadBody["engine"]; hasEngine {
+		t.Fatalf("expected legacy model.load to omit engine, got %#v", lastLoadBody)
+	}
+	if lastLoadBody["context_length"] != 16384 {
+		t.Fatalf("expected context_length preserved, got %#v", lastLoadBody)
+	}
+
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":        "ready",
+			"id":           "ep-modern-load",
+			"protocol":     7,
+			"capabilities": []any{"public_api", "llm_multi_engine"},
+		},
+	})
+	if _, err := h.ctrl.Command(context.Background(), "model.load", map[string]any{
+		"id":               "gemma4-31b",
+		"context_length":   16384,
+		"temperature":      0.7,
+		"engine":           "seppia",
+		"speculative_mode": "dflash2",
+		"kv_cache_mode":    "seal4",
+	}); err != nil {
+		t.Fatalf("modern model.load failed: %v", err)
+	}
+	if lastLoadBody["engine"] != "seppia" || lastLoadBody["speculative_mode"] != "dflash2" || lastLoadBody["kv_cache_mode"] != "seal4" {
+		t.Fatalf("expected modern model.load to forward multi-engine options, got %#v", lastLoadBody)
 	}
 }
