@@ -20493,6 +20493,310 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
+    when: (s) => s.startsWith("手动指定引擎不适用于当前环境（"),
+    re: /^手动指定引擎不适用于当前环境（(.+)），已自动切换至 (.+)$/,
+    format: (m, locale) => {
+      const reason = translateInner(m[1], locale);
+      const engine = m[2];
+      switch (locale) {
+        case "en-US":
+          return `Selected engine is incompatible with this environment (${reason}); switched to ${engine}`;
+        case "zh-TW":
+          return `手動指定引擎不適用於目前環境（${reason}），已自動切換至 ${engine}`;
+        case "zh-HK":
+          return `手動指定引擎不適用於現時環境（${reason}），已自動切換至 ${engine}`;
+        case "ja-JP":
+          return `指定されたエンジンはこの環境に非対応のため（${reason}）、${engine} に自動切替しました`;
+        case "ko-KR":
+          return `수동 지정한 엔진은 현재 환경에 적합하지 않아(${reason}) ${engine} 엔진으로 자동 전환했습니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Seppia 预编译核仅覆盖 "),
+    re: /^Seppia 预编译核仅覆盖 sm_86 \/ sm_89 \(L4\) \/ sm_120 \(G4\)，当前显卡为 (.+)$/,
+    format: (m, locale) => {
+      const sm = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Seppia prebuilt kernels cover sm_86 / sm_89 (L4) / sm_120 (G4); current GPU is ${sm}`;
+        case "zh-TW":
+          return `Seppia 預編譯核心僅涵蓋 sm_86 / sm_89 (L4) / sm_120 (G4)，目前顯示卡為 ${sm}`;
+        case "zh-HK":
+          return `Seppia 預編譯核僅覆蓋 sm_86 / sm_89 (L4) / sm_120 (G4)，現時顯卡為 ${sm}`;
+        case "ja-JP":
+          return `Seppia プリビルドカーネルは sm_86 / sm_89 (L4) / sm_120 (G4) 対応です（現在: ${sm}）`;
+        case "ko-KR":
+          return `Seppia 사전 빌드 커널은 sm_86 / sm_89 (L4) / sm_120 (G4)만 지원합니다 (현재: ${sm})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("SGLang 需要 Ampere (sm_80) 及以上显卡，当前为 "),
+    re: /^SGLang 需要 Ampere \(sm_80\) 及以上显卡，当前为 (.+)$/,
+    format: (m, locale) => {
+      const sm = m[1];
+      switch (locale) {
+        case "en-US":
+          return `SGLang requires Ampere (sm_80) or newer GPUs; current GPU is ${sm}`;
+        case "zh-TW":
+          return `SGLang 需要 Ampere (sm_80) 及以上顯示卡，目前為 ${sm}`;
+        case "zh-HK":
+          return `SGLang 需要 Ampere (sm_80) 及以上顯卡，現時為 ${sm}`;
+        case "ja-JP":
+          return `SGLang は Ampere (sm_80) 以降の GPU が必要です（現在: ${sm}）`;
+        case "ko-KR":
+          return `SGLang은 Ampere (sm_80) 이상 GPU가 필요합니다 (현재: ${sm})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("硬件自适应推荐引擎："),
+    re: /^硬件自适应推荐引擎：(.+?)（(.+)；预计速度 (.+?)）$/,
+    format: (m, locale) => {
+      const engine = m[1];
+      const reason = translateInner(m[2], locale);
+      let tps = m[3];
+      if (tps.includes("(单流)") || tps.includes("(并发)")) {
+        const singleLbl: Record<ColabOneLocale, string> = {
+          "zh-CN": "(单流)",
+          "en-US": "(single)",
+          "zh-TW": "(單流)",
+          "zh-HK": "(單流)",
+          "ja-JP": "(単一)",
+          "ko-KR": "(단일)",
+        };
+        const batchLbl: Record<ColabOneLocale, string> = {
+          "zh-CN": "(并发)",
+          "en-US": "(batch)",
+          "zh-TW": "(並發)",
+          "zh-HK": "(並發)",
+          "ja-JP": "(並列)",
+          "ko-KR": "(동시)",
+        };
+        tps = tps
+          .replace("(单流)", singleLbl[locale])
+          .replace("(并发)", batchLbl[locale]);
+      }
+      switch (locale) {
+        case "en-US":
+          return `Hardware-adaptive recommended engine: ${engine} (${reason}; est. ${tps})`;
+        case "zh-TW":
+          return `硬體自適應推薦引擎：${engine}（${reason}；預估速度 ${tps}）`;
+        case "zh-HK":
+          return `硬件自適應推薦引擎：${engine}（${reason}；預計速度 ${tps}）`;
+        case "ja-JP":
+          return `ハードウェア自動推奨エンジン：${engine}（${reason}；推定速度 ${tps}）`;
+        case "ko-KR":
+          return `하드웨어 자동 추천 엔진: ${engine} (${reason}; 예상 속도 ${tps})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Seppia 对 ") && s.includes("缺少快核且显存溢出"),
+    re: /^Seppia 对 (.+?) 量化缺少快核且显存溢出（约 (\d+)% 常驻），当前显卡更适合 llama\.cpp 保留精度$/,
+    format: (m, locale) => {
+      const quant = m[1];
+      const pct = m[2];
+      switch (locale) {
+        case "en-US":
+          return `Seppia lacks fast kernels for ${quant} and spills out of VRAM (~${pct}% resident); llama.cpp preserves precision better on this GPU`;
+        case "zh-TW":
+          return `Seppia 對 ${quant} 量化缺少快速核心且 VRAM 溢位（約 ${pct}% 常駐），目前顯示卡更適合 llama.cpp 保留精度`;
+        case "zh-HK":
+          return `Seppia 對 ${quant} 量化缺少快核且顯存溢出（約 ${pct}% 常駐），現時顯卡更適合 llama.cpp 保留精度`;
+        case "ja-JP":
+          return `Seppia は ${quant} 量子化向けの高速カーネルが無く VRAM を超過する（約 ${pct}% 常駐）ため、この GPU では llama.cpp で精度を維持します`;
+        case "ko-KR":
+          return `Seppia에 ${quant}용 고속 커널이 없고 VRAM을 초과하여(약 ${pct}% 상주) 현재 GPU에서는 llama.cpp가 정밀도 유지에 더 적합합니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("显存仅能常驻约 ") && s.includes("Seppia 跨 PCIe"),
+    re: /^显存仅能常驻约 (\d+)% MoE 专家，Seppia 跨 PCIe 搬运开销过大，建议换 llama\.cpp 或 Q5_K_M \/ Q6_K$/,
+    format: (m, locale) => {
+      const pct = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Only ~${pct}% of MoE experts fit in VRAM; Seppia PCIe transfer overhead is too high—prefer llama.cpp or Q5_K_M / Q6_K`;
+        case "zh-TW":
+          return `VRAM 僅能常駐約 ${pct}% MoE 專家，Seppia 跨 PCIe 搬運開銷過大，建議改用 llama.cpp 或 Q5_K_M / Q6_K`;
+        case "zh-HK":
+          return `顯存僅能常駐約 ${pct}% MoE 專家，Seppia 跨 PCIe 搬運開銷過大，建議改用 llama.cpp 或 Q5_K_M / Q6_K`;
+        case "ja-JP":
+          return `VRAM に常駐できる MoE エキスパートが約 ${pct}% のみで Seppia の PCIe 転送負荷が大きいため、llama.cpp または Q5_K_M / Q6_K を推奨します`;
+        case "ko-KR":
+          return `VRAM에 상주 가능한 MoE 엑스퍼트가 약 ${pct}%에 불과해 Seppia PCIe 전송 부담이 크므로 llama.cpp 또는 Q5_K_M / Q6_K를 권장합니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("0-VRAM Host PLE + Seppia 快核热专家显存池"),
+    re: /^0-VRAM Host PLE \+ Seppia 快核热专家显存池（约 (\d+)% 常驻）\+ 原生 MTP，近无损且避免 PCIe 抖动$/,
+    format: (m, locale) => {
+      const pct = m[1];
+      switch (locale) {
+        case "en-US":
+          return `0-VRAM Host PLE + Seppia fast-kernel hot-expert pool (~${pct}% resident) + native MTP; near-lossless without PCIe thrashing`;
+        case "zh-TW":
+          return `0-VRAM Host PLE + Seppia 快速核心熱專家 VRAM 池（約 ${pct}% 常駐）+ 原生 MTP，近無損且避免 PCIe 抖動`;
+        case "zh-HK":
+          return `0-VRAM Host PLE + Seppia 快核熱專家顯存池（約 ${pct}% 常駐）+ 原生 MTP，近無損且避免 PCIe 抖動`;
+        case "ja-JP":
+          return `0-VRAM Host PLE + Seppia 高速カーネルホットエキスパートプール（約 ${pct}% 常駐）+ ネイティブ MTP（ほぼ無劣化・PCIe スラッシング回避）`;
+        case "ko-KR":
+          return `0-VRAM Host PLE + Seppia 고속 커널 핫 엑스퍼트 풀(약 ${pct}% 상주) + 네이티브 MTP, 준무손실 및 PCIe 스래싱 방지`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("性能风险提示："),
+    re: /^性能风险提示：(.+)$/,
+    format: (m, locale) => {
+      const inner = translateInner(m[1], locale);
+      switch (locale) {
+        case "en-US":
+          return `Performance warning: ${inner}`;
+        case "zh-TW":
+          return `效能風險提示：${inner}`;
+        case "zh-HK":
+          return `效能風險提示：${inner}`;
+        case "ja-JP":
+          return `パフォーマンス警告：${inner}`;
+        case "ko-KR":
+          return `성능 위험 경고: ${inner}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Seppia 当前显存仅能常驻约 ") && s.includes("MoE 专家"),
+    re: /^Seppia 当前显存仅能常驻约 (\d+)% MoE 专家，跨 PCIe 换入开销高，首字与生成速度会显著下降；建议切换为 llama\.cpp 混合装配或改选更小量化。$/,
+    format: (m, locale) => {
+      const pct = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Seppia can only hold ~${pct}% of MoE experts in VRAM, causing heavy PCIe traffic that slows TTFT and TPS. Switch to llama.cpp hybrid placement or pick a smaller quantization.`;
+        case "zh-TW":
+          return `Seppia 目前 VRAM 僅能常駐約 ${pct}% MoE 專家，跨 PCIe 換入開銷高，首字與生成速度會大幅下降；建議切換為 llama.cpp 混合裝配或改選更小量化。`;
+        case "zh-HK":
+          return `Seppia 現時顯存僅能常駐約 ${pct}% MoE 專家，跨 PCIe 換入開銷高，首字與生成速度會顯著下降；建議切換為 llama.cpp 混合裝配或改選更小量化。`;
+        case "ja-JP":
+          return `Seppia は VRAM に約 ${pct}% の MoE エキスパートしか常駐できず PCIe 転送負荷が大きいため、初回応答と生成速度が大きく低下します。llama.cpp への切替か軽量量子化をおすすめします。`;
+        case "ko-KR":
+          return `Seppia가 VRAM에 상주할 수 있는 MoE 엑스퍼트가 약 ${pct}%에 불과해 PCIe 전송 부담이 커지고 첫 토큰 응답과 생성 속도가 크게 저하됩니다. llama.cpp 하이브리드 배치로 전환하거나 더 작은 양자화를 선택하세요.`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Seppia 对 ") && s.includes("缺少快速 CUDA 核且显存溢出"),
+    re: /^Seppia 对 (.+?) 量化缺少快速 CUDA 核且显存溢出（仅约 (\d+)% 专家在显存），首字与生成速度会显著下降；保留无损精度建议切用 llama\.cpp，或改用 Q6_K \/ Q5_K_M \/ Q4_K_M。$/,
+    format: (m, locale) => {
+      const quant = m[1];
+      const pct = m[2];
+      switch (locale) {
+        case "en-US":
+          return `Seppia has no fast CUDA MoE kernel for ${quant} while weights spill out of VRAM (~${pct}% resident), severely slowing TTFT and TPS. Switch to llama.cpp to keep lossless quality, or use Q6_K / Q5_K_M / Q4_K_M.`;
+        case "zh-TW":
+          return `Seppia 對 ${quant} 量化缺少快速 CUDA 核心且 VRAM 溢位（僅約 ${pct}% 專家在 VRAM），首字與生成速度會大幅下降；保留無損精度建議改用 llama.cpp，或改選 Q6_K / Q5_K_M / Q4_K_M。`;
+        case "zh-HK":
+          return `Seppia 對 ${quant} 量化缺少快速 CUDA 核且顯存溢出（僅約 ${pct}% 專家在顯存），首字與生成速度會顯著下降；保留無損精度建議改用 llama.cpp，或改選 Q6_K / Q5_K_M / Q4_K_M。`;
+        case "ja-JP":
+          return `Seppia は ${quant} 量子化向けの高速 CUDA カーネルが無く VRAM も溢れている（常駐約 ${pct}%）ため、初回応答と生成速度が大きく低下します。無劣化精度を保つなら llama.cpp へ切替、または Q6_K / Q5_K_M / Q4_K_M をご検討ください。`;
+        case "ko-KR":
+          return `Seppia에 ${quant}용 고속 CUDA 커널이 없고 VRAM 초과 상태(약 ${pct}% 상주)여서 첫 토큰 응답과 생성 속도가 크게 저하됩니다. 무손실 정밀도를 유지하려면 llama.cpp로 전환하거나 Q6_K / Q5_K_M / Q4_K_M을 선택하세요.`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Seppia 锁定约 ") && s.includes("PLE 词表"),
+    re: /^Seppia 锁定约 ([\d.]+) GB 宿主机内存存放 MoE 专家后，剩余内存不足以预热 ([\d.]+) GB PLE 词表，长提示词首字可能触发频繁磁盘随机读取。$/,
+    format: (m, locale) => {
+      const pinnedGb = m[1];
+      const pleGb = m[2];
+      switch (locale) {
+        case "en-US":
+          return `After Seppia pins ~${pinnedGb} GB of host RAM for MoE experts, remaining RAM cannot pre-warm the ${pleGb} GB PLE table, causing heavy random disk reads on long prompts.`;
+        case "zh-TW":
+          return `Seppia 鎖定約 ${pinnedGb} GB 主機記憶體存放 MoE 專家後，剩餘記憶體不足以預熱 ${pleGb} GB PLE 詞表，長提示詞首字可能觸發頻繁隨機磁碟讀取。`;
+        case "zh-HK":
+          return `Seppia 鎖定約 ${pinnedGb} GB 主機記憶體存放 MoE 專家後，剩餘記憶體不足以預熱 ${pleGb} GB PLE 詞表，長提示詞首字可能觸發頻繁磁碟隨機讀取。`;
+        case "ja-JP":
+          return `Seppia が MoE エキスパート用に約 ${pinnedGb} GB のホスト RAM を固定すると、残りメモリで ${pleGb} GB の PLE テーブルを予熱できず、長文入力の初回応答で大量のランダムディスク読取が発生します。`;
+        case "ko-KR":
+          return `Seppia가 MoE 엑스퍼트용으로 호스트 RAM 약 ${pinnedGb} GB를 고정하면 남은 메모리로 ${pleGb} GB PLE 테이블을 예열할 수 없어 긴 프롬프트 첫 토큰에서 잦은 디스크 랜덤 읽기가 발생합니다.`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("当前专家未全显存常驻（约 ") && s.includes("DFlash2"),
+    re: /^当前专家未全显存常驻（约 (\d+)%），开启 DFlash2 并行验证 8 个 token 会放大跨 PCIe 缓存缺失约 6 倍，拖慢出字速度。$/,
+    format: (m, locale) => {
+      const pct = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Experts are not fully VRAM-resident (~${pct}%). Enabling DFlash2 (8-token parallel verify) amplifies PCIe expert cache misses ~6x and slows token generation.`;
+        case "zh-TW":
+          return `目前專家未全 VRAM 常駐（約 ${pct}%），開啟 DFlash2 並行驗證 8 個 token 會將跨 PCIe 快取未命中放大約 6 倍，拖慢出字速度。`;
+        case "zh-HK":
+          return `當前專家未全顯存常駐（約 ${pct}%），開啟 DFlash2 並行驗證 8 個 token 會將跨 PCIe 快取未命中放大約 6 倍，拖慢出字速度。`;
+        case "ja-JP":
+          return `エキスパートが全 VRAM 常駐ではありません（約 ${pct}%）。DFlash2 の 8 トークン並列検証を有効にすると PCIe キャッシュミスが約 6 倍に増え、生成速度が低下します。`;
+        case "ko-KR":
+          return `엑스퍼트가 전체 VRAM 상주 상태가 아닙니다(약 ${pct}%). DFlash2(8토큰 병렬 검증)를 켜면 PCIe 캐시 미스가 약 6배 증폭되어 출력 속도가 느려집니다.`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) =>
+      (s.startsWith("在显存溢出状态下配置 ") || s.startsWith("在显存紧张状态下配置 ")) &&
+      s.includes("挤占 MoE 热专家"),
+    re: /^在显存(?:溢出|紧张)状态下配置 (.+?) 上下文与 KV (.+?)（峰值约 ([\d.]+) GB），对话变长后会自动挤占 MoE 热专家显存槽位导致越聊越慢。$/,
+    format: (m, locale) => {
+      const ctx = m[1];
+      const kv = m[2];
+      const kvGb = m[3];
+      switch (locale) {
+        case "en-US":
+          return `Under tight VRAM headroom, configuring ${ctx} context with ${kv} KV (~${kvGb} GB peak) steals hot-expert VRAM slots as conversations grow longer.`;
+        case "zh-TW":
+          return `在 VRAM 吃緊狀態下設定 ${ctx} 上下文與 KV ${kv}（峰值約 ${kvGb} GB），對話變長後會自動擠佔 MoE 熱專家 VRAM 槽位導致越聊越慢。`;
+        case "zh-HK":
+          return `在顯存緊張狀態下設定 ${ctx} 上下文與 KV ${kv}（峰值約 ${kvGb} GB），對話變長後會自動擠佔 MoE 熱專家顯存槽位導致越聊越慢。`;
+        case "ja-JP":
+          return `VRAM 余裕が厳しい状態で ${ctx} コンテキストと KV ${kv}（ピーク約 ${kvGb} GB）を設定すると、会話が長くなるにつれて MoE ホットエキスパート用 VRAM スロットが圧迫され徐々に遅くなります。`;
+        case "ko-KR":
+          return `VRAM 여유가 부족한 상태에서 ${ctx} 컨텍스트와 KV ${kv}(최대 약 ${kvGb} GB)를 설정하면 대화가 길어질수록 MoE 핫 엑스퍼트 VRAM 슬롯을 잠식해 점점 느려집니다.`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
     when: (s) => s.startsWith("模型加载失败（推理进程已退出，退出码 "),
     re: /^模型加载失败（推理进程已退出，退出码 (-?\d+)）$/,
     format: (m, locale) => {

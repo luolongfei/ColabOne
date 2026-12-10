@@ -108,7 +108,7 @@
     "id": "qwen4-35b-a3b-q8",
     "api_id": "colabone/qwen4-35b-a3b-q8",
     "name": "Qwen4-35B-A3B (Q8_0 精度优先)",
-    "description": "35B-A3B MoE + 20B PLE / Q8_0 / Seppia DFlash2 热专家缓存",
+    "description": "35B-A3B MoE + 20B PLE / Q8_0 / 40G+ 全显存极速 · 24G llama.cpp 精度优先",
     "min_vram_mib": 0,
     "context_length": 32768,
     "files": [

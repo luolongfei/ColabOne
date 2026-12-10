@@ -18,6 +18,7 @@ import ColabOneHelpBadge, {
 import {
   recommendColabOneInferencePlan,
   type ColabOneAdvisorModelInput,
+  type ColabOneEngineWarningAction,
 } from "./colabOneEngineAdvisor";
 import {
   COLABONE_CONTEXT_OPTIONS,
@@ -298,9 +299,33 @@ function formatCtxKLabel(ctx: number): string {
   return `${Math.round(ctx / 1024)}K`;
 }
 
+function sanitizeOptionsForEngine(nextEngine: ColabOneEngineChoice) {
+  if (nextEngine === "llama_cpp") {
+    if (props.speculativeMode === "dflash2") {
+      emit("update:speculativeMode", "auto");
+    }
+    if (props.kvCacheMode === "seal4" || props.kvCacheMode === "seal2") {
+      emit("update:kvCacheMode", "auto");
+    }
+  } else if (nextEngine === "seppia") {
+    if (props.kvCacheMode === "q4_0") {
+      emit("update:kvCacheMode", "auto");
+    }
+  } else if (nextEngine === "sglang") {
+    if (
+      props.kvCacheMode === "seal4" ||
+      props.kvCacheMode === "seal2" ||
+      props.kvCacheMode === "q4_0"
+    ) {
+      emit("update:kvCacheMode", "auto");
+    }
+  }
+}
+
 function onEngineChange(raw: unknown) {
   const val = String(raw || "auto") as ColabOneEngineChoice;
   emit("update:engine", val);
+  sanitizeOptionsForEngine(val);
 }
 
 function onSpecChange(raw: unknown) {
@@ -311,6 +336,23 @@ function onSpecChange(raw: unknown) {
 function onKvChange(raw: unknown) {
   const val = String(raw || "auto") as ColabOneKvCacheChoice;
   emit("update:kvCacheMode", val);
+}
+
+function applyEngineWarningAction(action?: ColabOneEngineWarningAction) {
+  if (!action) return;
+  if (action.engine) {
+    emit("update:engine", action.engine);
+    sanitizeOptionsForEngine(action.engine);
+  }
+  if (action.speculative_mode) {
+    emit("update:speculativeMode", action.speculative_mode);
+  }
+  if (action.kv_cache_mode) {
+    emit("update:kvCacheMode", action.kv_cache_mode);
+  }
+  if (action.context_length) {
+    emit("update:contextLength", action.context_length);
+  }
 }
 
 const paramInfo = computed(() =>
@@ -562,6 +604,34 @@ function setTemp(raw: unknown) {
         "
         class="co-engine-override-alert"
       />
+
+      <div
+        v-if="engineRecommendation.warnings.length > 0"
+        class="co-engine-warnings-list"
+      >
+        <AAlert
+          v-for="warn in engineRecommendation.warnings"
+          :key="warn.code"
+          :type="warn.severity === 'error' ? 'error' : 'warning'"
+          show-icon
+          class="co-engine-warning-alert"
+        >
+          <template #message>
+            <div class="co-engine-warning-body">
+              <span class="co-engine-warning-text">{{ warn.message }}</span>
+              <AButton
+                v-if="warn.action"
+                type="link"
+                size="small"
+                class="co-engine-warning-action"
+                @click="applyEngineWarningAction(warn.action)"
+              >
+                {{ warn.action.label }}
+              </AButton>
+            </div>
+          </template>
+        </AAlert>
+      </div>
 
       <div v-if="engine !== undefined" class="co-engine-controls-grid">
         <div class="co-engine-control-item">
@@ -1123,6 +1193,39 @@ function setTemp(raw: unknown) {
 .co-engine-override-alert {
   padding: 5px 8px;
   font-size: 11px;
+}
+
+.co-engine-warnings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.co-engine-warning-alert {
+  padding: 5px 8px;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.co-engine-warning-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-engine-warning-text {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.co-engine-warning-action {
+  padding-inline: 4px;
+  height: 20px;
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
 }
 
 .co-engine-controls-grid {

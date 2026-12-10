@@ -17,6 +17,26 @@ export interface ColabOneEngineCandidate {
   reason: string;
 }
 
+export interface ColabOneEngineWarningAction {
+  label: string;
+  engine?: ColabOneEngineChoice;
+  speculative_mode?: ColabOneSpeculativeChoice;
+  kv_cache_mode?: ColabOneKvCacheChoice;
+  context_length?: number;
+}
+
+export interface ColabOneEngineWarning {
+  code:
+    | "seppia_slow_quant_offload"
+    | "seppia_heavy_offload"
+    | "seppia_ple_ram_pressure"
+    | "seppia_dflash2_offload_thrash"
+    | "seppia_kv_starves_moe_cache";
+  severity: "warning" | "error";
+  message: string;
+  action?: ColabOneEngineWarningAction;
+}
+
 export interface ColabOneEngineRecommendation {
   policy: "precision_first";
   recommended_engine: ColabOneConcreteEngine;
@@ -53,7 +73,12 @@ export interface ColabOneEngineRecommendation {
     estimated_vram_mib: number;
     elastic_kv: boolean;
     supports_ultra_long_ctx: boolean;
+    seppia_fast_kernel: boolean;
+    moe_residency_pct: number;
+    pinned_moe_mib: number;
+    ple_fits_in_ram: boolean;
   };
+  warnings: ColabOneEngineWarning[];
   fallback_engines: ColabOneConcreteEngine[];
   gpu: {
     name: string;
@@ -109,6 +134,32 @@ const QWEN4_35B_RE = /qwen[-_.]?4[-_.\s]*35b[-_.\s]*a3b/i;
 const INKLING_2_MINI_RE = /(?:inkling|caveling)[-_.\s]*2[-_.\s]*mini/i;
 const COMPUTE_CAP_RE = /(\d+)\.(\d+)/;
 const SM_RE = /sm_(\d{1,2})(\d)(?!\d)/i;
+const SEPPIA_FAST_GGUF_RE =
+  /(?:^|[^A-Z0-9])(?:UD-)?(?:IQ4_XS|Q[456]_K(?:_[A-Z0-9]+)?|NVFP4|MXFP8)(?:$|[^A-Z0-9])/i;
+const SEPPIA_MIN_OFFLOAD_RESIDENCY = 0.65;
+const QUANT_EXTRACT_PATTERNS: RegExp[] = [
+  /(?<![A-Za-z0-9])(UD-(?:IQ|Q|TQ)\d(?:_[01K](?:_(?:XXS|XS|XL|S|M|L))?|_[A-Za-z]{1,4})?)(?![A-Za-z0-9])/i,
+  /(?<![A-Za-z0-9])((?:IQ|Q|TQ)\d(?:_[01K](?:_(?:XXS|XS|XL|S|M|L))?|_[A-Za-z]{1,4}))(?![A-Za-z0-9])/i,
+  /(?<![A-Za-z0-9])(NVFP4|MXFP4(?:_MOE)?|MXFP8|FP8(?:_E4M3(?:FN)?|_E5M2)?|AWQ|GPTQ|BF16|F16|F32)(?![A-Za-z0-9])/i,
+  /(?<![A-Za-z0-9])(Q[2-8])(?![A-Za-z0-9])/i,
+];
+
+export function isColabOneSeppiaFastQuant(
+  fmt: ColabOneModelFormat | string,
+  quantization: string,
+): boolean {
+  if (String(fmt || "").trim().toLowerCase() === "safetensors") return true;
+  return SEPPIA_FAST_GGUF_RE.test(String(quantization || "").trim().toUpperCase());
+}
+
+function inferDefaultHostRamAvailMib(vramTotalMib: number): number {
+  if (vramTotalMib >= 90000) return 150000;
+  if (vramTotalMib >= 70000) return 145000;
+  if (vramTotalMib >= 36000) return 74000;
+  if (vramTotalMib >= 20000) return 48000;
+  if (vramTotalMib >= 12000) return 11500;
+  return 0;
+}
 
 export function normalizeColabOneComputeCap(
   rawCap?: string | null,
@@ -303,11 +354,17 @@ function inferModelProfile(model: ColabOneAdvisorModelInput) {
   }
 
   let quantization = format === "safetensors" ? "BF16" : "GGUF";
-  const qMatch =
-    /\b(UD-(?:IQ|Q|TQ)\d[A-Za-z0-9_]*|(?:IQ|Q|TQ)\d(?:_[01K](?:_[A-Za-z0-9]+)?|_[A-Za-z]{1,4})|NVFP4|MXFP4(?:_MOE)?|MXFP8|FP8|AWQ|GPTQ|BF16|F16|Q[2-8])\b/i.exec(
-      `${filePaths.join(" ")} ${desc} ${name} ${repos.join(" ")}`,
-    );
-  if (qMatch) quantization = qMatch[1].toUpperCase();
+  const quantCandidates = [...filePaths, desc, name, ...repos].filter(Boolean);
+  outerQuant: for (const candidate of quantCandidates) {
+    const cleaned = candidate.replace(/(?:[-_]\d{5}-of-\d{5})?\.gguf$/i, "");
+    for (const pat of QUANT_EXTRACT_PATTERNS) {
+      const m = pat.exec(cleaned);
+      if (m && m[1]) {
+        quantization = m[1].toUpperCase();
+        break outerQuant;
+      }
+    }
+  }
 
   return {
     format,
@@ -399,6 +456,9 @@ function estimateSpeedBand(
   fullVram: boolean,
   isMoe: boolean,
   gpuName: string,
+  seppiaFastKernel = true,
+  seppiaMoeResidency = 1.0,
+  seppiaPleFitsInRam = true,
 ): ["ultra" | "fast" | "balanced" | "hybrid", string] {
   const nameUp = (gpuName || "").toUpperCase();
   const isL4 = /\bL4\b/.test(nameUp) && !nameUp.includes("L40");
@@ -408,27 +468,58 @@ function estimateSpeedBand(
   const isA100 = cap === "8.0" || nameUp.includes("A100");
 
   if (engine === "seppia") {
+    const seppiaCliff =
+      !fullVram &&
+      (!seppiaFastKernel ||
+        seppiaMoeResidency < SEPPIA_MIN_OFFLOAD_RESIDENCY ||
+        !seppiaPleFitsInRam);
     if (isBlackwell) {
-      if (specMode === "dflash2") return ["ultra", "450-850 tok/s"];
-      if (specMode === "mtp") return ["ultra", "320-600 tok/s"];
-      return ["fast", "200-340 tok/s"];
+      if (fullVram) {
+        if (!seppiaFastKernel) {
+          if (specMode === "dflash2") return ["ultra", "260-480 tok/s"];
+          if (specMode === "mtp") return ["fast", "190-340 tok/s"];
+          return ["fast", "130-220 tok/s"];
+        }
+        if (specMode === "dflash2") return ["ultra", "450-850 tok/s"];
+        if (specMode === "mtp") return ["ultra", "320-600 tok/s"];
+        return ["fast", "200-340 tok/s"];
+      }
+      if (seppiaCliff) return ["hybrid", "25-65 tok/s"];
+      return ["fast", specMode === "mtp" ? "180-320 tok/s" : "140-260 tok/s"];
     }
     if (isL4) {
       if (fullVram) {
+        if (!seppiaFastKernel) {
+          if (specMode === "dflash2") return ["fast", "110-180 tok/s"];
+          if (specMode === "mtp") return ["fast", "80-130 tok/s"];
+          return ["balanced", "55-90 tok/s"];
+        }
         if (specMode === "dflash2") return ["ultra", "180-280 tok/s"];
         if (specMode === "mtp") return ["fast", "120-185 tok/s"];
         return ["fast", "80-120 tok/s"];
       }
-      if (specMode === "dflash2") return ["fast", "85-160 tok/s"];
-      if (specMode === "mtp") return ["balanced", "60-115 tok/s"];
-      return ["balanced", "45-75 tok/s"];
+      if (seppiaCliff) return ["hybrid", "12-30 tok/s"];
+      if (specMode === "mtp") return ["fast", "85-145 tok/s"];
+      if (specMode === "dflash2") return ["balanced", "55-100 tok/s"];
+      return ["balanced", "55-95 tok/s"];
     }
     if (fullVram) {
+      if (!seppiaFastKernel) {
+        return ["fast", specMode !== "off" ? "180-340 tok/s" : "110-180 tok/s"];
+      }
       if (specMode === "dflash2") return ["ultra", "350-750 tok/s"];
       if (specMode === "mtp") return ["ultra", "280-550 tok/s"];
       return ["fast", "160-260 tok/s"];
     }
-    return ["fast", specMode !== "off" ? "110-220 tok/s" : "65-120 tok/s"];
+    if (seppiaCliff) return ["hybrid", "15-40 tok/s"];
+    return [
+      "fast",
+      specMode === "mtp"
+        ? "105-200 tok/s"
+        : specMode === "dflash2"
+          ? "75-150 tok/s"
+          : "65-120 tok/s",
+    ];
   }
 
   if (engine === "sglang") {
@@ -522,11 +613,32 @@ export function recommendColabOneInferencePlan(
             0,
         ),
       );
-  const vramUsedMib = useLiveGpu ? Math.max(0, Number(runtime?.gpu?.used_mib || 0)) : 300;
+  const hasReleasableWorkload =
+    useLiveGpu &&
+    Boolean(
+      runtime?.loaded_model ||
+        runtime?.active_engine === "llama" ||
+        runtime?.active_engine === "comfyui" ||
+        runtime?.comfyui?.running,
+    );
+  const vramUsedMib = useLiveGpu
+    ? hasReleasableWorkload
+      ? Math.min(350, Math.max(0, Number(runtime?.gpu?.used_mib || 0)))
+      : Math.max(0, Number(runtime?.gpu?.used_mib || 0))
+    : 300;
   const vramFreeMib = vramTotalMib > 0 ? Math.max(0, vramTotalMib - vramUsedMib) : 0;
+  const liveTotalRamBytes = Number(runtime?.resources?.memory?.total_bytes || 0);
+  const liveAvailRamBytes = Number(runtime?.resources?.memory?.available_bytes || 0);
   const hostRamAvailMib = useLiveGpu
-    ? Math.round(Number(runtime?.resources?.memory?.available_bytes || 0) / (1024 * 1024))
-    : Math.round(Number(targetGpu?.hostRamGb || 0) * 1024);
+    ? Math.round(
+        (hasReleasableWorkload && liveTotalRamBytes > 0
+          ? Math.max(liveAvailRamBytes, liveTotalRamBytes * 0.88)
+          : liveAvailRamBytes > 0
+            ? liveAvailRamBytes
+            : liveTotalRamBytes * 0.88) /
+          (1024 * 1024),
+      )
+    : Math.round(Number(targetGpu?.hostRamGb || 0) * 0.9 * 1024);
   const diskFreeMib = useLiveGpu
     ? Math.round(Number(runtime?.disk_free || 0) / (1024 * 1024))
     : Math.round(Number(targetGpu?.diskFreeGb || 0) * 1024);
@@ -553,7 +665,55 @@ export function recommendColabOneInferencePlan(
   const reqKv: ColabOneKvCacheChoice =
     overrides?.kv_cache_mode ?? model.kv_cache_mode ?? "auto";
 
+  // First-principles 3-tier storage + operator fast-path evaluation for Seppia.
+  const quantLabel = String(profile.quantization || "");
+  const seppiaFastKernel = isColabOneSeppiaFastQuant(fmt, quantLabel);
+  const effHostRamMib =
+    hostRamAvailMib > 0 ? hostRamAvailMib : inferDefaultHostRamAvailMib(vramTotalMib);
+  const usableVramMib = vramFreeMib > 0 ? Math.max(0, vramFreeMib - 512) : 0;
+  const seppiaInitKvMode =
+    reqKv === "bf16" || reqKv === "q8_0" || reqKv === "seal4" || reqKv === "seal2"
+      ? reqKv
+      : ctx > 262144
+        ? "seal2"
+        : primaryMib + 1536 > usableVramMib
+          ? "seal4"
+          : "q8_0";
+  const seppiaInitKvMib = estimateKvMib(
+    profile.arch_family,
+    profile.is_ple_hybrid,
+    primaryMib,
+    Math.min(ctx, 16384),
+    seppiaInitKvMode,
+  );
+  const seppiaMoeRatio = profile.is_moe ? 0.88 : 0;
+  const moeTotalMib = primaryMib * seppiaMoeRatio;
+  const denseNonExpertMib = primaryMib - moeTotalMib;
+  const seppiaInitFullVram =
+    vramFreeMib > 0 &&
+    primaryMib > 0 &&
+    primaryMib + seppiaInitKvMib + 768 <= usableVramMib;
+  const seppiaFullVramWithDflash2 =
+    vramFreeMib > 0 &&
+    primaryMib > 0 &&
+    primaryMib + seppiaInitKvMib + 768 + 768 <= usableVramMib;
+  let seppiaMoeResidencyBase = 1.0;
+  if (vramFreeMib > 0 && moeTotalMib > 0 && !seppiaInitFullVram) {
+    const vramForMoe = Math.max(
+      0,
+      usableVramMib - denseNonExpertMib - seppiaInitKvMib - 768,
+    );
+    seppiaMoeResidencyBase = Math.min(1.0, vramForMoe / moeTotalMib);
+  }
+  const seppiaPinnedMoeBaseMib = seppiaInitFullVram ? 0 : Math.round(moeTotalMib);
+  const seppiaEmbedPinnedMib = profile.is_ple_hybrid ? 970 : 0;
+  const seppiaPleFitsInRam =
+    pleMib <= 0 || effHostRamMib <= 0
+      ? true
+      : effHostRamMib - seppiaPinnedMoeBaseMib - seppiaEmbedPinnedMib >= pleMib + 4096;
+
   let seppiaOk = false;
+  let seppiaAutoSuitable = false;
   let seppiaReason = "";
   if (!profile.seppia_supported_model) {
     seppiaReason = t("models.engineReasonSeppiaUnsupportedModel");
@@ -565,10 +725,29 @@ export function recommendColabOneInferencePlan(
     seppiaReason = t("models.engineReasonSeppiaUnknownGpu");
   } else {
     seppiaOk = true;
-    seppiaReason =
-      primaryMib > 0 && vramFreeMib > 0 && primaryMib + 1536 > vramFreeMib
-        ? t("models.engineReasonSeppiaHybrid")
-        : t("models.engineReasonSeppiaFullVram");
+    seppiaAutoSuitable = true;
+    if (vramFreeMib > 0 && primaryMib > 0 && !seppiaInitFullVram) {
+      const hasCliff =
+        !seppiaFastKernel ||
+        seppiaMoeResidencyBase < SEPPIA_MIN_OFFLOAD_RESIDENCY ||
+        !seppiaPleFitsInRam;
+      const pct = Math.round(seppiaMoeResidencyBase * 100);
+      if (fmt === "gguf" && hasCliff) {
+        seppiaAutoSuitable = false;
+        seppiaReason = !seppiaFastKernel
+          ? t("models.engineReasonSeppiaSlowQuantOffload", {
+              quant: quantLabel || "GGUF",
+              pct,
+            })
+          : !seppiaPleFitsInRam
+            ? t("models.engineReasonSeppiaPleRamCliff")
+            : t("models.engineReasonSeppiaHeavyOffload", { pct });
+      } else {
+        seppiaReason = t("models.engineReasonSeppiaFastPool", { pct });
+      }
+    } else {
+      seppiaReason = t("models.engineReasonSeppiaFullVram");
+    }
   }
 
   let sglangOk = false;
@@ -605,7 +784,7 @@ export function recommendColabOneInferencePlan(
       recommendedEngine = "sglang";
     }
   } else {
-    recommendedEngine = seppiaOk ? "seppia" : "llama_cpp";
+    recommendedEngine = seppiaAutoSuitable ? "seppia" : "llama_cpp";
   }
 
   const okMap: Record<ColabOneConcreteEngine, boolean> = {
@@ -635,11 +814,28 @@ export function recommendColabOneInferencePlan(
   if (reqSpec === "off") {
     effectiveSpec = "off";
   } else if (effectiveEngine === "seppia") {
-    if ((reqSpec === "auto" || reqSpec === "dflash2") && profile.dflash2_drafter_id) {
-      effectiveSpec = "dflash2";
-      drafterId = profile.dflash2_drafter_id;
-    } else if ((reqSpec === "auto" || reqSpec === "mtp" || reqSpec === "dflash2") && profile.has_native_mtp) {
-      effectiveSpec = "mtp";
+    if (reqSpec === "dflash2") {
+      if (profile.dflash2_drafter_id) {
+        effectiveSpec = "dflash2";
+        drafterId = profile.dflash2_drafter_id;
+      } else if (profile.has_native_mtp) {
+        effectiveSpec = "mtp";
+      }
+    } else if (reqSpec === "mtp") {
+      if (profile.has_native_mtp) effectiveSpec = "mtp";
+    } else {
+      const canFullVramDflash2 = vramFreeMib <= 0 || seppiaFullVramWithDflash2;
+      if (canFullVramDflash2 && profile.dflash2_drafter_id) {
+        effectiveSpec = "dflash2";
+        drafterId = profile.dflash2_drafter_id;
+      } else if (
+        profile.has_native_mtp &&
+        (vramFreeMib <= 0 || seppiaMoeResidencyBase >= SEPPIA_MIN_OFFLOAD_RESIDENCY)
+      ) {
+        effectiveSpec = "mtp";
+      } else {
+        effectiveSpec = "off";
+      }
     }
   } else if (effectiveEngine === "sglang") {
     if ((reqSpec === "auto" || reqSpec === "dflash2") && profile.dflash2_drafter_id) {
@@ -715,7 +911,32 @@ export function recommendColabOneInferencePlan(
     ULTRA_LONG_CTX_FAMILIES.has(profile.arch_family) ||
     profile.is_ple_hybrid;
   const fullVram =
-    vramFreeMib > 0 && estimatedVramMib > 0 && estimatedVramMib <= vramFreeMib;
+    effectiveEngine === "seppia"
+      ? effectiveSpec === "dflash2"
+        ? seppiaFullVramWithDflash2
+        : seppiaInitFullVram
+      : vramFreeMib > 0 && estimatedVramMib > 0 && estimatedVramMib <= vramFreeMib;
+  let seppiaMoeResidencyEff = fullVram ? 1.0 : seppiaMoeResidencyBase;
+  if (effectiveEngine === "seppia" && vramFreeMib > 0 && moeTotalMib > 0 && !fullVram) {
+    const vramForMoeEff = Math.max(
+      0,
+      usableVramMib -
+        denseNonExpertMib -
+        seppiaInitKvMib -
+        768 -
+        (effectiveSpec === "dflash2" ? 768 : 0),
+    );
+    seppiaMoeResidencyEff = Math.min(1.0, vramForMoeEff / moeTotalMib);
+  }
+  const moeResidencyPct = Math.round(
+    Math.max(0, Math.min(1, seppiaMoeResidencyEff)) * 100,
+  );
+  const pinnedMoeMib =
+    effectiveEngine !== "seppia" || fullVram ? 0 : Math.round(moeTotalMib);
+  const pleFitsInRam =
+    effectiveEngine !== "seppia" || pleMib <= 0 || effHostRamMib <= 0
+      ? true
+      : effHostRamMib - pinnedMoeMib - seppiaEmbedPinnedMib >= pleMib + 4096;
   const moeCacheMib =
     effectiveEngine === "llama_cpp" && profile.is_moe && !fullVram
       ? computeLlamaMoeCacheMib(vramTotalMib, vramFreeMib, primaryMib, kvMib)
@@ -735,16 +956,113 @@ export function recommendColabOneInferencePlan(
     fullVram,
     profile.is_moe,
     gpuName,
+    seppiaFastKernel,
+    seppiaMoeResidencyEff,
+    pleFitsInRam,
   );
 
   const precisionNote =
     !fullVram && profile.is_moe
       ? effectiveEngine === "seppia"
-        ? t("models.enginePrecisionSeppiaPool")
+        ? t("models.enginePrecisionSeppiaPoolPct", { pct: moeResidencyPct })
         : moeCacheMib > 0
           ? t("models.enginePrecisionLlamaCache", { mib: moeCacheMib })
           : t("models.enginePrecisionHybrid")
       : t("models.enginePrecisionFullVram");
+
+  const warnings: ColabOneEngineWarning[] = [];
+  if (effectiveEngine === "seppia" && vramFreeMib > 0 && primaryMib > 0) {
+    if (!fullVram && !seppiaFastKernel) {
+      warnings.push({
+        code: "seppia_slow_quant_offload",
+        severity: "warning",
+        message: t("models.engineWarnSeppiaSlowQuantOffload", {
+          quant: quantLabel || "GGUF",
+          pct: moeResidencyPct,
+        }),
+        action: llamaOk
+          ? {
+              label: t("models.engineWarnActionSwitchLlama"),
+              engine: "llama_cpp",
+            }
+          : undefined,
+      });
+    }
+    if (
+      !fullVram &&
+      seppiaFastKernel &&
+      seppiaMoeResidencyEff < SEPPIA_MIN_OFFLOAD_RESIDENCY
+    ) {
+      warnings.push({
+        code: "seppia_heavy_offload",
+        severity: "warning",
+        message: t("models.engineWarnSeppiaHeavyOffload", {
+          pct: moeResidencyPct,
+        }),
+        action: llamaOk
+          ? {
+              label: t("models.engineWarnActionSwitchLlama"),
+              engine: "llama_cpp",
+            }
+          : undefined,
+      });
+    }
+    if (!fullVram && !pleFitsInRam && pinnedMoeMib > 0) {
+      warnings.push({
+        code: "seppia_ple_ram_pressure",
+        severity: "warning",
+        message: t("models.engineWarnSeppiaPleRamPressure", {
+          pinnedGb: (pinnedMoeMib / 1024).toFixed(1),
+          pleGb: (pleMib / 1024).toFixed(1),
+        }),
+        action: llamaOk
+          ? {
+              label: t("models.engineWarnActionSwitchLlama"),
+              engine: "llama_cpp",
+            }
+          : undefined,
+      });
+    }
+    if (!fullVram && effectiveSpec === "dflash2") {
+      const fallbackSpec: ColabOneSpeculativeChoice =
+        profile.has_native_mtp &&
+        seppiaMoeResidencyEff >= SEPPIA_MIN_OFFLOAD_RESIDENCY
+          ? "mtp"
+          : "off";
+      warnings.push({
+        code: "seppia_dflash2_offload_thrash",
+        severity: "warning",
+        message: t("models.engineWarnSeppiaDflash2Thrash", {
+          pct: moeResidencyPct,
+        }),
+        action: {
+          label:
+            fallbackSpec === "mtp"
+              ? t("models.engineWarnActionUseMtp")
+              : t("models.engineWarnActionDisableSpec"),
+          speculative_mode: fallbackSpec,
+        },
+      });
+    }
+    const kvExceedsVramHeadroom =
+      !fullVram || primaryMib + kvMib + drafterVramMib + 768 > usableVramMib;
+    if (kvExceedsVramHeadroom && effectiveKv !== "seal2" && kvMib >= 2048) {
+      const ctxLabel = ctx >= 1048576 ? "1M" : `${Math.round(ctx / 1024)}K`;
+      warnings.push({
+        code: "seppia_kv_starves_moe_cache",
+        severity: "warning",
+        message: t("models.engineWarnSeppiaKvStarvesMoe", {
+          ctx: ctxLabel,
+          kv: effectiveKv.toUpperCase(),
+          kvGb: (kvMib / 1024).toFixed(1),
+        }),
+        action: {
+          label: t("models.engineWarnActionUseSeal2"),
+          kv_cache_mode: "seal2",
+        },
+      });
+    }
+  }
 
   const gpuNameUp = gpuName.toUpperCase();
   const isHopperGpu = capTuple[0] === 9 || gpuNameUp.includes("H100") || gpuNameUp.includes("H200");
@@ -803,11 +1121,16 @@ export function recommendColabOneInferencePlan(
         : t("models.enginePeakTipA100Sglang");
   } else if (
     isL4Gpu &&
-    effectiveEngine === "seppia" &&
     !fullVram &&
     profile.arch_family === "qwen4-35b-a3b"
   ) {
-    peakTip = t("models.enginePeakTipL4Speed");
+    if (effectiveEngine === "llama_cpp" && !seppiaFastKernel) {
+      peakTip = t("models.enginePeakTipL4Q8Llama", {
+        quant: quantLabel || "Q8_0",
+      });
+    } else if (effectiveEngine === "seppia") {
+      peakTip = t("models.enginePeakTipL4Speed");
+    }
   } else if (isT4Gpu) {
     peakTip = t("models.enginePeakTipT4Safe");
   }
@@ -858,7 +1181,12 @@ export function recommendColabOneInferencePlan(
       estimated_vram_mib: estimatedVramMib,
       elastic_kv: effectiveEngine === "seppia",
       supports_ultra_long_ctx: supportsUltraLongCtx,
+      seppia_fast_kernel: seppiaFastKernel,
+      moe_residency_pct: moeResidencyPct,
+      pinned_moe_mib: pinnedMoeMib,
+      ple_fits_in_ram: pleFitsInRam,
     },
+    warnings,
     fallback_engines: fallbackEngines,
     gpu: {
       name: gpuName,

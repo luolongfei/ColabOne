@@ -2695,6 +2695,10 @@ class ColabOneRuntime:
         task.note(
             f"硬件自适应推荐引擎：{recommendation['engine_label']}（{recommendation['reason']}；预计速度 {recommendation['estimated_tps']}）"
         )
+        for warn in recommendation.get("warnings") or []:
+            msg = str(warn.get("message") or "").strip() if isinstance(warn, dict) else ""
+            if msg:
+                task.note(f"性能风险提示：{msg}", "warning")
 
         engine_chain: list[str] = [str(recommendation["effective_engine"])]
         for fb in recommendation.get("fallback_engines") or []:

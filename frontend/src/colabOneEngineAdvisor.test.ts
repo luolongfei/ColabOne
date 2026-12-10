@@ -93,8 +93,11 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
   });
 
   it("recommends precision-first Seppia, SGLang, and llama.cpp stacks across all Colab GPUs", () => {
-    const q8 = makeQwen4Gguf("Q8_0", 21.6, 12.1);
-    const iq4 = makeQwen4Gguf("UD-IQ4_XS", 12.8, 6.9);
+    const q8 = makeQwen4Gguf("Q8_0", 35.6, 20.3);
+    const q6 = makeQwen4Gguf("Q6_K", 27.0, 15.8);
+    const q5 = makeQwen4Gguf("Q5_K_M", 22.9, 13.7);
+    const q4 = makeQwen4Gguf("Q4_K_M", 19.6, 12.1);
+    const iq4 = makeQwen4Gguf("UD-IQ4_XS", 18.3, 11.4);
     const fp8 = makeQwen4Fp8(35.5);
 
     const l4 = resolveColabOneGpuTarget("L4");
@@ -102,28 +105,104 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     const h100 = resolveColabOneGpuTarget("H100");
     const t4 = resolveColabOneGpuTarget("T4");
 
-    // L4 + Qwen4 Q8_0 -> Seppia + DFlash2 + hot-expert pool (precision-first)
+    // L4 + Qwen4 Q8_0 -> auto-routes to llama.cpp + native MTP + MoE LRU cache to avoid Seppia Q8 offload/PLE cliff
     const l4Q8 = recommendColabOneInferencePlan(q8, l4);
-    expect(l4Q8.effective_engine).toBe("seppia");
-    expect(l4Q8.speculative_mode).toBe("dflash2");
-    expect(l4Q8.drafter_id).toBe("qwen4-35b-a3b-dflash2");
+    expect(l4Q8.effective_engine).toBe("llama_cpp");
+    expect(l4Q8.speculative_mode).toBe("mtp");
+    expect(l4Q8.moe_cache_mib).toBe(4096);
     expect(l4Q8.full_vram).toBe(false);
-    expect(l4Q8.fallback_engines).toEqual(["llama_cpp"]);
+    expect(l4Q8.memory.seppia_fast_kernel).toBe(false);
+    expect(l4Q8.warnings).toEqual([]);
 
-    // L4 + Qwen4 UD-IQ4_XS -> Seppia + DFlash2 + full VRAM ultra speed
-    const l4Iq4 = recommendColabOneInferencePlan(iq4, l4);
-    expect(l4Iq4.effective_engine).toBe("seppia");
-    expect(l4Iq4.full_vram).toBe(true);
-    expect(l4Iq4.speed_tier).toBe("ultra");
-    expect(l4Iq4.estimated_tps).toContain("180-280");
-    expect(l4Iq4.recommended_context_length).toBe(131072);
+    // L4 + Qwen4 Q6_K / Q5_K_M -> near-lossless fast k-quant -> Seppia fast pool + RAM-resident PLE + native MTP
+    const l4Q6 = recommendColabOneInferencePlan(q6, l4);
+    expect(l4Q6.effective_engine).toBe("seppia");
+    expect(l4Q6.speculative_mode).toBe("mtp");
+    expect(l4Q6.full_vram).toBe(false);
+    expect(l4Q6.memory.seppia_fast_kernel).toBe(true);
+    expect(l4Q6.memory.ple_fits_in_ram).toBe(true);
+    expect(l4Q6.memory.moe_residency_pct).toBeGreaterThanOrEqual(65);
+    expect(l4Q6.speed_tier).toBe("fast");
+    expect(l4Q6.estimated_tps).toContain("85-145");
+    expect(l4Q6.warnings).toEqual([]);
 
-    // G4 + Qwen4 Q8_0 -> Seppia + DFlash2 + BF16 KV + full VRAM
+    // Auto at 256K on Q6_K picks seal4 (~1.5 GB) with zero self-contradictory warnings
+    const l4Q6_256k = recommendColabOneInferencePlan(q6, l4, null, {
+      context_length: 262144,
+    });
+    expect(l4Q6_256k.effective_engine).toBe("seppia");
+    expect(l4Q6_256k.kv_cache_mode).toBe("seal4");
+    expect(l4Q6_256k.warnings).toEqual([]);
+
+    // Underscore-delimited quant filenames must extract identically to Python
+    const underscoreQ6: ColabOneAdvisorModelInput = {
+      id: "hf-underscore-q6",
+      name: "Qwen4-35B-A3B",
+      format: "gguf",
+      files: [
+        {
+          repo: "community/Qwen4-35B-A3B-GGUF",
+          path: "Qwen4_35B_A3B_Q6_K_00001-of-00002.gguf",
+          size: Math.round(27.0 * 1024 ** 3),
+          role: "model",
+        },
+        {
+          repo: "community/Qwen4-35B-A3B-GGUF",
+          path: "Qwen4_35B_A3B_Q6_K_00002-of-00002.gguf",
+          size: Math.round(15.8 * 1024 ** 3),
+          role: "shard",
+        },
+      ],
+    };
+    const recUnderscoreQ6 = recommendColabOneInferencePlan(underscoreQ6, l4);
+    expect(recUnderscoreQ6.model_profile.quantization).toBe("Q6_K");
+    expect(recUnderscoreQ6.memory.seppia_fast_kernel).toBe(true);
+    expect(recUnderscoreQ6.effective_engine).toBe("seppia");
+
+    // Manual seal4 at 1M on L4 Q4_K_M warns even when boot fits, while G4 96G does not
+    const l4Q4_1mSeal4 = recommendColabOneInferencePlan(q4, l4, null, {
+      context_length: 1048576,
+      kv_cache_mode: "seal4",
+    });
+    expect(l4Q4_1mSeal4.warnings.map((w) => w.code)).toEqual([
+      "seppia_kv_starves_moe_cache",
+    ]);
+    const g4Q4_1mSeal4 = recommendColabOneInferencePlan(q4, g4, null, {
+      context_length: 1048576,
+      kv_cache_mode: "seal4",
+    });
+    expect(g4Q4_1mSeal4.warnings).toEqual([]);
+
+    const l4Q5 = recommendColabOneInferencePlan(q5, l4);
+    expect(l4Q5.effective_engine).toBe("seppia");
+    expect(l4Q5.speculative_mode).toBe("mtp");
+    expect(l4Q5.warnings).toEqual([]);
+
+    // L4 + Qwen4 Q4_K_M / UD-IQ4_XS -> Seppia + DFlash2 + full VRAM ultra speed
+    for (const fullSpec of [q4, iq4]) {
+      const rec = recommendColabOneInferencePlan(fullSpec, l4);
+      expect(rec.effective_engine).toBe("seppia");
+      expect(rec.speculative_mode).toBe("dflash2");
+      expect(rec.drafter_id).toBe("qwen4-35b-a3b-dflash2");
+      expect(rec.full_vram).toBe(true);
+      expect(rec.speed_tier).toBe("ultra");
+      expect(rec.estimated_tps).toContain("180-280");
+      expect(rec.recommended_context_length).toBe(131072);
+      expect(rec.warnings).toEqual([]);
+    }
+
+    // G4 + Qwen4 Q8_0 -> Seppia + DFlash2 + BF16 KV + full VRAM (honest generic Q8_0 band)
     const g4Q8 = recommendColabOneInferencePlan(q8, g4);
     expect(g4Q8.effective_engine).toBe("seppia");
+    expect(g4Q8.speculative_mode).toBe("dflash2");
     expect(g4Q8.kv_cache_mode).toBe("bf16");
     expect(g4Q8.full_vram).toBe(true);
-    expect(g4Q8.estimated_tps).toContain("450-850");
+    expect(g4Q8.estimated_tps).toContain("260-480");
+    expect(g4Q8.warnings).toEqual([]);
+
+    // G4 + Qwen4 Q4_K_M -> full Blackwell fast k-quant band
+    const g4Q4 = recommendColabOneInferencePlan(q4, g4);
+    expect(g4Q4.estimated_tps).toContain("450-850");
 
     // H100 / T4 + Qwen4 Q8_0 -> llama.cpp + native MTP (+ MoE LRU cache on T4)
     const h100Q8 = recommendColabOneInferencePlan(q8, h100);
@@ -144,20 +223,107 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     expect(g4Fp8.effective_engine).toBe("sglang");
     expect(g4Fp8.fallback_engines).toEqual(["seppia"]);
 
-    // L4 + Qwen4 FP8 Safetensors -> SGLang overflows 24G VRAM -> Seppia hot-expert pool
+    // L4 + Qwen4 FP8 Safetensors -> SGLang overflows 24G VRAM -> Seppia hot-expert pool + native MTP (no DFlash2 thrash)
     const l4Fp8 = recommendColabOneInferencePlan(fp8, l4);
     expect(l4Fp8.effective_engine).toBe("seppia");
-    expect(l4Fp8.speculative_mode).toBe("dflash2");
+    expect(l4Fp8.speculative_mode).toBe("mtp");
 
     // Incompatible override rejected cleanly
-    const rejected = recommendColabOneInferencePlan(q8, l4, null, {
+    const rejected = recommendColabOneInferencePlan(q6, l4, null, {
       engine: "sglang",
     });
     expect(rejected.effective_engine).toBe("seppia");
     expect(rejected.override_rejected_reason).toContain("Safetensors");
 
+    // Manual override to slow cliff surfaces all 4 pre-load guardrail warnings with 1-click fixes
+    const forcedCliff = recommendColabOneInferencePlan(q8, l4, null, {
+      engine: "seppia",
+      speculative_mode: "dflash2",
+      kv_cache_mode: "seal4",
+      context_length: 1048576,
+    });
+    expect(forcedCliff.effective_engine).toBe("seppia");
+    expect(forcedCliff.speed_tier).toBe("hybrid");
+    expect(forcedCliff.estimated_tps).toContain("12-30");
+    expect(forcedCliff.memory.ple_fits_in_ram).toBe(false);
+    expect(forcedCliff.warnings.map((w) => w.code).sort()).toEqual([
+      "seppia_dflash2_offload_thrash",
+      "seppia_kv_starves_moe_cache",
+      "seppia_ple_ram_pressure",
+      "seppia_slow_quant_offload",
+    ]);
+    for (const w of forcedCliff.warnings) {
+      expect(w.action?.label.length).toBeGreaterThan(0);
+    }
+
+    // Live runtime with an already-loaded model or running ComfyUI must compute clean post-unload VRAM/RAM headroom
+    const liveRuntime = {
+      loaded_model: "qwen4-35b-a3b-q8",
+      gpu: {
+        name: "NVIDIA L4",
+        compute_cap: "8.9",
+        total_mib: 23034,
+        used_mib: 21700,
+      },
+      resources: {
+        memory: {
+          total_bytes: 53 * 1024 ** 3,
+          available_bytes: 16 * 1024 ** 3,
+        },
+      },
+    } as never;
+    const switchToIq4 = recommendColabOneInferencePlan(iq4, null, liveRuntime);
+    expect(switchToIq4.effective_engine).toBe("seppia");
+    expect(switchToIq4.full_vram).toBe(true);
+    expect(switchToIq4.speculative_mode).toBe("dflash2");
+    expect(switchToIq4.gpu.host_ram_avail_mib).toBeGreaterThan(45000);
+
+    const comfyLiveRuntime = {
+      loaded_model: "",
+      active_engine: "comfyui",
+      comfyui: { running: true },
+      gpu: {
+        name: "NVIDIA L4",
+        compute_cap: "8.9",
+        total_mib: 23034,
+        used_mib: 18500,
+      },
+      resources: {
+        memory: {
+          total_bytes: 53 * 1024 ** 3,
+          available_bytes: 30 * 1024 ** 3,
+        },
+      },
+    } as never;
+    const fromComfyToQ6 = recommendColabOneInferencePlan(q6, null, comfyLiveRuntime);
+    expect(fromComfyToQ6.effective_engine).toBe("seppia");
+    expect(fromComfyToQ6.memory.ple_fits_in_ram).toBe(true);
+
+    // Fast-kernel heavy offload (< 65% residency) auto-routes to llama.cpp and warns when manually overridden
+    const sm86_16gRuntime = {
+      loaded_model: "",
+      gpu: {
+        name: "NVIDIA RTX A4000",
+        compute_cap: "8.6",
+        total_mib: 16384,
+        used_mib: 300,
+      },
+      resources: {
+        memory: {
+          total_bytes: 64 * 1024 ** 3,
+          available_bytes: 56 * 1024 ** 3,
+        },
+      },
+    } as never;
+    expect(recommendColabOneInferencePlan(q6, null, sm86_16gRuntime).effective_engine).toBe("llama_cpp");
+    const forcedHeavy = recommendColabOneInferencePlan(q6, null, sm86_16gRuntime, {
+      engine: "seppia",
+    });
+    expect(forcedHeavy.effective_engine).toBe("seppia");
+    expect(forcedHeavy.warnings.map((w) => w.code)).toContain("seppia_heavy_offload");
+
     // Compatible override honored + dynamic per-GPU peak tuning
-    const forcedLlama = recommendColabOneInferencePlan(q8, l4, null, {
+    const forcedLlama = recommendColabOneInferencePlan(q6, l4, null, {
       engine: "llama_cpp",
     });
     expect(forcedLlama.effective_engine).toBe("llama_cpp");
@@ -174,6 +340,7 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     expect(h100Q8.tuning.llama_mtp_draft_n).toBe(4);
     expect(h100Q8.peak_tip.length).toBeGreaterThan(0);
     expect(l4Q8.peak_tip.length).toBeGreaterThan(0);
+    expect(l4Q6.peak_tip.length).toBeGreaterThan(0);
     expect(t4Q8.peak_tip.length).toBeGreaterThan(0);
   });
 
@@ -189,7 +356,22 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     expect(normalizeColabOneComputeCap("250.00")).toBe("");
     const samples = [
       "35B-A3B MoE + 20B PLE / Q8_0 / Seppia DFlash2 热专家缓存",
+      "35B-A3B MoE + 20B PLE / Q8_0 / 40G+ 全显存极速 · 24G llama.cpp 精度优先",
       "35B-A3B MoE + 20B PLE / UD-IQ4_XS / 24G 全显存 + SealKV 1M 上下文",
+      "性能风险提示：Seppia 对 Q8_0 量化缺少快速 CUDA 核且显存溢出（仅约 54% 专家在显存），首字与生成速度会显著下降；保留无损精度建议切用 llama.cpp，或改用 Q6_K / Q5_K_M / Q4_K_M。",
+      "性能风险提示：Seppia 当前显存仅能常驻约 48% MoE 专家，跨 PCIe 换入开销高，首字与生成速度会显著下降；建议切换为 llama.cpp 混合装配或改选更小量化。",
+      "性能风险提示：Seppia 锁定约 32.0 GB 宿主机内存存放 MoE 专家后，剩余内存不足以预热 20.3 GB PLE 词表，长提示词首字可能触发频繁磁盘随机读取。",
+      "性能风险提示：当前专家未全显存常驻（约 54%），开启 DFlash2 并行验证 8 个 token 会放大跨 PCIe 缓存缺失约 6 倍，拖慢出字速度。",
+      "性能风险提示：在显存紧张状态下配置 1M 上下文与 KV SEAL4（峰值约 5.7 GB），对话变长后会自动挤占 MoE 热专家显存槽位导致越聊越慢。",
+      "硬件自适应推荐引擎：llama.cpp（全显卡通用 + 原生全格式 CUDA 核 + 原生 MTP 投机解码 + --moe-cache-mib 热专家显存 LRU 缓存；预计速度 45-85 tok/s）",
+      "硬件自适应推荐引擎：Seppia（0-VRAM Host PLE + Seppia 快核热专家显存池（约 74% 常驻）+ 原生 MTP，近无损且避免 PCIe 抖动；预计速度 85-145 tok/s）",
+      "硬件自适应推荐引擎：SGLang（RadixAttention 自动前缀缓存 + Continuous Batching + DFlash2 块并行验证，高并发与长会话最强；预计速度 140-260 tok/s (单流) / 850+ tok/s (并发)）",
+      "手动指定引擎不适用于当前环境（Seppia 预编译核仅覆盖 sm_86 / sm_89 (L4) / sm_120 (G4)，当前显卡为 sm_90），已自动切换至 llama.cpp",
+      "手动指定引擎不适用于当前环境（SGLang 需要 Safetensors (FP8 / NVFP4 / BF16 / AWQ) 权重格式，当前为 GGUF），已自动切换至 Seppia",
+      "手动指定引擎不适用于当前环境（模型主干体积超出当前显存，SGLang 无法自动热专家卸载（请换大显存卡或使用 Seppia/GGUF）），已自动切换至 Seppia",
+      "Seppia 对 Q8_0 量化缺少快核且显存溢出（约 54% 常驻），当前显卡更适合 llama.cpp 保留精度",
+      "Seppia 锁定 MoE 专家后会挤占 PLE 词表内存触发磁盘缺页，当前显卡更适合 llama.cpp",
+      "显存仅能常驻约 48% MoE 专家，Seppia 跨 PCIe 搬运开销过大，建议换 llama.cpp 或 Q5_K_M / Q6_K",
       "模型加载成功，远端 Seppia 推理服务已就绪",
       "通过 SGLang 加载到远端显存",
       "Seppia 未能完成装载（CUDA OOM），自动无缝回退至 llama.cpp…",
@@ -223,6 +405,16 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
   it("computes first-principles physical VRAM, Host PLE separation, and 256K/512K/1M context descriptions across all engines", () => {
     const l4 = resolveColabOneGpuTarget("L4");
     const h100 = resolveColabOneGpuTarget("H100");
+    const q6: ColabOneAdvisorModelInput = {
+      id: "qwen4-q6",
+      name: "Qwen4-35B-A3B (Q6_K)",
+      description: "35B-A3B MoE + 20B PLE / Q6_K",
+      format: "gguf",
+      files: [
+        { path: "Qwen4-35B-A3B-Q6_K-00001-of-00002.gguf", size: 27.0 * 1024 ** 3 },
+        { path: "Qwen4-35B-A3B-Q6_K-00002-of-00002.gguf", size: 15.8 * 1024 ** 3 },
+      ],
+    };
     const q8: ColabOneAdvisorModelInput = {
       id: "qwen4-q8",
       name: "Qwen4-35B-A3B (Q8_0)",
@@ -234,20 +426,21 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
       ],
     };
 
-    const rec256 = recommendColabOneInferencePlan(q8, l4, null, { context_length: 262144 });
+    const rec256 = recommendColabOneInferencePlan(q6, l4, null, { context_length: 262144 });
+    expect(rec256.effective_engine).toBe("seppia");
     expect(rec256.kv_cache_mode).toBe("seal4");
     expect(rec256.memory.elastic_kv).toBe(true);
     expect(rec256.memory.supports_ultra_long_ctx).toBe(true);
-    expect(rec256.memory.host_ple_mib).toBeGreaterThan(11500);
+    expect(rec256.memory.host_ple_mib).toBeGreaterThan(15500);
     expect(rec256.memory.kv_delta_from_8k_mib).toBeGreaterThan(1200);
     expect(rec256.memory.kv_delta_from_8k_mib).toBeLessThan(1700);
 
-    const rec512 = recommendColabOneInferencePlan(q8, l4, null, { context_length: 524288 });
+    const rec512 = recommendColabOneInferencePlan(q6, l4, null, { context_length: 524288 });
     expect(rec512.kv_cache_mode).toBe("seal2");
     expect(rec512.memory.kv_delta_from_8k_mib).toBeGreaterThan(1400);
     expect(rec512.memory.kv_delta_from_8k_mib).toBeLessThan(1900);
 
-    const rec1m = recommendColabOneInferencePlan(q8, l4, null, { context_length: 1048576 });
+    const rec1m = recommendColabOneInferencePlan(q6, l4, null, { context_length: 1048576 });
     expect(rec1m.kv_cache_mode).toBe("seal2");
     expect(rec1m.memory.kv_delta_from_8k_mib).toBeGreaterThan(3000);
     expect(rec1m.memory.kv_delta_from_8k_mib).toBeLessThan(3700);

@@ -21,7 +21,11 @@ from server.inference_engines import (
     load_colabone_engine_catalog,
     prepare_colabone_drafter,
 )
-from server.public_api import ColabOnePublicGateway, _parse_llama_error
+from server.public_api import (
+    ColabOnePublicGateway,
+    _extract_seppia_stats_timings,
+    _parse_llama_error,
+)
 from server.runtime import ColabOneRuntime, ColabOneTask
 from server.telemetry import ColabOneResourceSampler
 
@@ -142,42 +146,167 @@ def test_compute_cap_normalization_and_telemetry_8_columns():
 
 
 def test_advisor_precision_first_matrix_across_gpu_tiers_and_formats():
-    q8 = _qwen4_gguf_spec(quant="Q8_0", shard1_gb=21.6, shard2_gb=12.1)
+    q8 = _qwen4_gguf_spec(quant="Q8_0", shard1_gb=35.6, shard2_gb=20.3)
+    q6 = _qwen4_gguf_spec(
+        spec_id="qwen4-35b-a3b-q6",
+        name="Qwen4-35B-A3B (Q6_K)",
+        quant="Q6_K",
+        shard1_gb=27.0,
+        shard2_gb=15.8,
+    )
+    q5 = _qwen4_gguf_spec(
+        spec_id="qwen4-35b-a3b-q5",
+        name="Qwen4-35B-A3B (Q5_K_M)",
+        quant="Q5_K_M",
+        shard1_gb=22.9,
+        shard2_gb=13.7,
+    )
+    q4 = _qwen4_gguf_spec(
+        spec_id="qwen4-35b-a3b-q4",
+        name="Qwen4-35B-A3B (Q4_K_M)",
+        quant="Q4_K_M",
+        shard1_gb=19.6,
+        shard2_gb=12.1,
+    )
     iq4 = _qwen4_gguf_spec(
         spec_id="qwen4-35b-a3b-iq4",
         name="Qwen4-35B-A3B (UD-IQ4_XS)",
         quant="UD-IQ4_XS",
-        shard1_gb=12.8,
-        shard2_gb=6.9,
+        shard1_gb=18.3,
+        shard2_gb=11.4,
     )
     fp8 = _qwen4_fp8_safetensors_spec(total_gb=35.5)
 
-    # 1. Qwen4 Q8_0 on L4 (24G sm_89): Seppia + DFlash2 + hot-expert pool (precision-first, no forced down-quant).
+    # 1. Qwen4 Q8_0 on L4 (24G sm_89): Q8_0 spills VRAM, lacks Seppia fast MoE kernel, and
+    #    starves Host RAM for PLE prefaulting -> auto-routes to llama.cpp + native MTP + MoE LRU cache.
     l4_gpu = {"name": "NVIDIA L4", "compute_cap": "8.9", "total_mib": 23034, "used_mib": 300}
-    rec_l4_q8 = recommend_colabone_inference_plan(q8, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=16384)
-    assert rec_l4_q8["effective_engine"] == "seppia"
-    assert rec_l4_q8["speculative_mode"] == "dflash2"
-    assert rec_l4_q8["drafter_id"] == "qwen4-35b-a3b-dflash2"
-    assert rec_l4_q8["full_vram"] is False
-    assert rec_l4_q8["fallback_engines"] == ["llama_cpp"]
-    assert "精度优先" in rec_l4_q8["precision_note"]
-
-    # 2. Qwen4 UD-IQ4_XS on L4 (24G sm_89): Seppia + DFlash2 + full VRAM ultra speed tier.
-    rec_l4_iq4 = recommend_colabone_inference_plan(iq4, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=16384)
-    assert rec_l4_iq4["effective_engine"] == "seppia"
-    assert rec_l4_iq4["full_vram"] is True
-    assert rec_l4_iq4["speed_tier"] == "ultra"
-    assert "180-280" in rec_l4_iq4["estimated_tps"]
-    assert rec_l4_iq4["recommended_context_length"] == 131072
-
-    # 3. Qwen4 Q8_0 on G4 (96G sm_120): Seppia + DFlash2 + BF16 KV + full VRAM.
     g4_gpu = {"name": "NVIDIA RTX PRO 6000 Blackwell", "compute_cap": "12.0", "total_mib": 97887, "used_mib": 400}
+    rec_l4_q8 = recommend_colabone_inference_plan(q8, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=16384)
+    assert rec_l4_q8["effective_engine"] == "llama_cpp"
+    assert rec_l4_q8["speculative_mode"] == "mtp"
+    assert rec_l4_q8["moe_cache_mib"] == 4096
+    assert rec_l4_q8["full_vram"] is False
+    assert rec_l4_q8["memory"]["seppia_fast_kernel"] is False
+    assert rec_l4_q8["warnings"] == []
+    assert "精度优先" in rec_l4_q8["precision_note"]
+    assert "Q6_K" in rec_l4_q8["peak_tip"]
+
+    # 1b. Near-lossless fast k-quant (Q6_K / Q5_K_M) on L4: Seppia fast kernel + RAM-resident PLE + native MTP.
+    rec_l4_q6 = recommend_colabone_inference_plan(q6, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=16384)
+    assert rec_l4_q6["effective_engine"] == "seppia"
+    assert rec_l4_q6["speculative_mode"] == "mtp"
+    assert rec_l4_q6["full_vram"] is False
+    assert rec_l4_q6["memory"]["seppia_fast_kernel"] is True
+    assert rec_l4_q6["memory"]["ple_fits_in_ram"] is True
+    assert rec_l4_q6["memory"]["moe_residency_pct"] >= 65
+    assert rec_l4_q6["speed_tier"] == "fast"
+    assert "85-145" in rec_l4_q6["estimated_tps"]
+    assert rec_l4_q6["warnings"] == []
+
+    # Underscore-delimited quant filename parity with frontend TypeScript extractor.
+    underscore_q6 = {
+        "id": "hf-underscore-q6",
+        "name": "Qwen4-35B-A3B",
+        "format": "gguf",
+        "files": [
+            {
+                "repo": "community/Qwen4-35B-A3B-GGUF",
+                "path": "Qwen4_35B_A3B_Q6_K_00001-of-00002.gguf",
+                "size": int(27.0 * 1024**3),
+                "role": "model",
+            },
+            {
+                "repo": "community/Qwen4-35B-A3B-GGUF",
+                "path": "Qwen4_35B_A3B_Q6_K_00002-of-00002.gguf",
+                "size": int(15.8 * 1024**3),
+                "role": "shard",
+            },
+        ],
+    }
+    rec_underscore_q6 = recommend_colabone_inference_plan(
+        underscore_q6, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=16384
+    )
+    assert rec_underscore_q6["model_profile"]["quantization"] == "Q6_K"
+    assert rec_underscore_q6["memory"]["seppia_fast_kernel"] is True
+    assert rec_underscore_q6["effective_engine"] == "seppia"
+
+    # Auto at 256K on Q6_K selects seal4 (~1.5 GB) and must NOT emit a self-contradictory KV warning.
+    rec_l4_q6_256k = recommend_colabone_inference_plan(
+        q6, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=262144
+    )
+    assert rec_l4_q6_256k["effective_engine"] == "seppia"
+    assert rec_l4_q6_256k["kv_cache_mode"] == "seal4"
+    assert rec_l4_q6_256k["warnings"] == []
+
+    # Manual seal4 at 1M on L4 Q4_K_M exceeds VRAM headroom even though boot fits -> warns with seal2 action,
+    # whereas on G4 96G it fits comfortably with zero warnings.
+    rec_l4_q4_1m_seal4 = recommend_colabone_inference_plan(
+        q4,
+        gpu=l4_gpu,
+        host_ram_avail_mib=48000,
+        context_length=1048576,
+        requested_kv_cache="seal4",
+    )
+    assert [w["code"] for w in rec_l4_q4_1m_seal4["warnings"]] == ["seppia_kv_starves_moe_cache"]
+    rec_g4_q4_1m_seal4 = recommend_colabone_inference_plan(
+        q4,
+        gpu=g4_gpu,
+        host_ram_avail_mib=150000,
+        context_length=1048576,
+        requested_kv_cache="seal4",
+    )
+    assert rec_g4_q4_1m_seal4["warnings"] == []
+
+    # Fast-kernel heavy offload (< 65% residency, e.g. 16G sm_86 GPU + Q6_K) auto-routes to llama_cpp,
+    # and manual Seppia override emits seppia_heavy_offload warning.
+    gpu_16g_sm86 = {"name": "NVIDIA RTX A4000", "compute_cap": "8.6", "total_mib": 16384, "used_mib": 300}
+    rec_16g_q6_auto = recommend_colabone_inference_plan(
+        q6, gpu=gpu_16g_sm86, host_ram_avail_mib=64000, context_length=16384
+    )
+    assert rec_16g_q6_auto["effective_engine"] == "llama_cpp"
+    rec_16g_q6_forced = recommend_colabone_inference_plan(
+        q6,
+        gpu=gpu_16g_sm86,
+        host_ram_avail_mib=64000,
+        context_length=16384,
+        requested_engine="seppia",
+    )
+    assert rec_16g_q6_forced["effective_engine"] == "seppia"
+    assert rec_16g_q6_forced["speculative_mode"] == "off"
+    assert "seppia_heavy_offload" in {w["code"] for w in rec_16g_q6_forced["warnings"]}
+
+    rec_l4_q5 = recommend_colabone_inference_plan(q5, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=16384)
+    assert rec_l4_q5["effective_engine"] == "seppia"
+    assert rec_l4_q5["speculative_mode"] == "mtp"
+    assert rec_l4_q5["full_vram"] is False
+    assert rec_l4_q5["warnings"] == []
+
+    # 2. Qwen4 Q4_K_M / UD-IQ4_XS on L4 (24G sm_89): Seppia + DFlash2 + full VRAM ultra speed tier.
+    for full_spec in (q4, iq4):
+        rec_full = recommend_colabone_inference_plan(full_spec, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=16384)
+        assert rec_full["effective_engine"] == "seppia"
+        assert rec_full["speculative_mode"] == "dflash2"
+        assert rec_full["drafter_id"] == "qwen4-35b-a3b-dflash2"
+        assert rec_full["full_vram"] is True
+        assert rec_full["speed_tier"] == "ultra"
+        assert "180-280" in rec_full["estimated_tps"]
+        assert rec_full["recommended_context_length"] == 131072
+        assert rec_full["warnings"] == []
+
+    # 3. Qwen4 Q8_0 on G4 (96G sm_120): Seppia + DFlash2 + BF16 KV + full VRAM (honest generic Q8_0 band),
+    #    while fast k-quant (Q4_K_M) reaches 450-850 tok/s on Blackwell.
     rec_g4_q8 = recommend_colabone_inference_plan(q8, gpu=g4_gpu, host_ram_avail_mib=150000, context_length=32768)
     assert rec_g4_q8["effective_engine"] == "seppia"
     assert rec_g4_q8["speculative_mode"] == "dflash2"
     assert rec_g4_q8["kv_cache_mode"] == "bf16"
     assert rec_g4_q8["full_vram"] is True
-    assert "450-850" in rec_g4_q8["estimated_tps"]
+    assert "260-480" in rec_g4_q8["estimated_tps"]
+    assert rec_g4_q8["warnings"] == []
+
+    rec_g4_q4 = recommend_colabone_inference_plan(q4, gpu=g4_gpu, host_ram_avail_mib=150000, context_length=32768)
+    assert rec_g4_q4["effective_engine"] == "seppia"
+    assert rec_g4_q4["speculative_mode"] == "dflash2"
+    assert "450-850" in rec_g4_q4["estimated_tps"]
 
     # 4. Qwen4 Q8_0 on H100 (sm_90) or T4 (sm_75): Seppia fatbin does not cover sm_90/sm_75 -> llama_cpp + native MTP.
     h100_gpu = {"name": "NVIDIA H100 80GB HBM3", "compute_cap": "9.0", "total_mib": 81559, "used_mib": 500}
@@ -202,14 +331,38 @@ def test_advisor_precision_first_matrix_across_gpu_tiers_and_formats():
     assert rec_g4_fp8["effective_engine"] == "sglang"
     assert rec_g4_fp8["fallback_engines"] == ["seppia"]
 
-    # 6. Qwen4 FP8 Safetensors on L4 (24G < 35.5G total, primary ~23.1G > 23034 * 0.95): SGLang VRAM overflow -> Seppia.
+    # 6. Qwen4 FP8 Safetensors on L4 (24G < 35.5G total, primary ~23.1G): SGLang VRAM overflow -> Seppia + native MTP (no DFlash2 offload thrash).
     rec_l4_fp8 = recommend_colabone_inference_plan(fp8, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=16384)
     assert rec_l4_fp8["effective_engine"] == "seppia"
-    assert rec_l4_fp8["speculative_mode"] == "dflash2"
+    assert rec_l4_fp8["speculative_mode"] == "mtp"
 
-    # 7. Manual overrides & incompatible override rejection.
-    forced_llama = recommend_colabone_inference_plan(
+    # 7. Manual overrides, pre-load guardrail warnings, & incompatible override rejection.
+    forced_seppia_cliff = recommend_colabone_inference_plan(
         q8,
+        gpu=l4_gpu,
+        host_ram_avail_mib=48000,
+        context_length=1048576,
+        requested_engine="seppia",
+        requested_speculative="dflash2",
+        requested_kv_cache="seal4",
+    )
+    assert forced_seppia_cliff["effective_engine"] == "seppia"
+    assert forced_seppia_cliff["override_rejected_reason"] == ""
+    assert forced_seppia_cliff["speed_tier"] == "hybrid"
+    assert "12-30" in forced_seppia_cliff["estimated_tps"]
+    assert forced_seppia_cliff["memory"]["ple_fits_in_ram"] is False
+    warn_codes = {w["code"] for w in forced_seppia_cliff["warnings"]}
+    assert warn_codes == {
+        "seppia_slow_quant_offload",
+        "seppia_ple_ram_pressure",
+        "seppia_dflash2_offload_thrash",
+        "seppia_kv_starves_moe_cache",
+    }
+    for w in forced_seppia_cliff["warnings"]:
+        assert w.get("action", {}).get("label")
+
+    forced_llama = recommend_colabone_inference_plan(
+        q6,
         gpu=l4_gpu,
         host_ram_avail_mib=48000,
         context_length=16384,
@@ -247,10 +400,11 @@ def test_advisor_precision_first_matrix_across_gpu_tiers_and_formats():
     assert recommend_colabone_inference_plan(fp8, gpu=h100_gpu)["tuning"]["attention_backend"] == "fa3"
     assert recommend_colabone_inference_plan(fp8, gpu=g4_gpu)["tuning"]["attention_backend"] == "flashinfer"
     assert recommend_colabone_inference_plan(q8, gpu=l4_gpu)["peak_tip"] != ""
+    assert recommend_colabone_inference_plan(q6, gpu=l4_gpu)["peak_tip"] != ""
     assert recommend_colabone_inference_plan(q8, gpu=t4_gpu)["peak_tip"] != ""
 
     rejected_sglang = recommend_colabone_inference_plan(
-        q8,
+        q6,
         gpu=l4_gpu,
         host_ram_avail_mib=48000,
         context_length=16384,
@@ -281,12 +435,19 @@ def test_advisor_precision_first_matrix_across_gpu_tiers_and_formats():
 
 
 def test_seppia_and_sglang_launch_plans_and_drafter_cache(tmp_path):
-    q8 = _qwen4_gguf_spec(quant="Q8_0", ctx=32768)
+    iq4 = _qwen4_gguf_spec(
+        spec_id="qwen4-35b-a3b-iq4",
+        name="Qwen4-35B-A3B (UD-IQ4_XS)",
+        quant="UD-IQ4_XS",
+        shard1_gb=18.3,
+        shard2_gb=11.4,
+        ctx=32768,
+    )
     fp8 = _qwen4_fp8_safetensors_spec()
     l4_gpu = {"name": "NVIDIA L4", "compute_cap": "8.9", "total_mib": 23034, "used_mib": 300}
     h100_gpu = {"name": "NVIDIA H100 80GB HBM3", "compute_cap": "9.0", "total_mib": 81559, "used_mib": 500}
 
-    # Seppia adapter launch plans
+    # Seppia adapter launch plans (full-VRAM UD-IQ4_XS on L4 gets DFlash2)
     engine_base = tmp_path / "remote" / "engine"
     fake_bin = engine_base / "seppia-v0.6.4" / "seppia"
     fake_bin.parent.mkdir(parents=True, exist_ok=True)
@@ -296,11 +457,11 @@ def test_seppia_and_sglang_launch_plans_and_drafter_cache(tmp_path):
     drafter_dir.mkdir(parents=True, exist_ok=True)
     (drafter_dir / "model.safetensors").write_bytes(b"fake")
 
-    rec_sep = recommend_colabone_inference_plan(q8, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=32768)
+    rec_sep = recommend_colabone_inference_plan(iq4, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=32768)
     plans = ColabOneSeppiaAdapter.build_launch_plans(
         fake_bin,
         "v0.6.4",
-        q8,
+        iq4,
         tmp_path / "model.gguf",
         l4_gpu,
         rec_sep,
@@ -464,20 +625,30 @@ def test_seppia_and_sglang_launch_plans_and_drafter_cache(tmp_path):
 
 def test_runtime_llama_qwen4_flags_and_seamless_seppia_fallback(tmp_path, monkeypatch):
     rt = ColabOneRuntime(tmp_path / "remote", ROOT / "catalog")
-    q8 = _qwen4_gguf_spec(quant="Q8_0")
+    q8 = _qwen4_gguf_spec(quant="Q8_0", shard1_gb=35.6, shard2_gb=20.3)
+    iq4 = _qwen4_gguf_spec(
+        spec_id="qwen4-35b-a3b-iq4",
+        name="Qwen4-35B-A3B (UD-IQ4_XS)",
+        quant="UD-IQ4_XS",
+        shard1_gb=18.3,
+        shard2_gb=11.4,
+    )
     rt.models[q8.id] = q8
+    rt.models[iq4.id] = iq4
 
-    model_dir = rt.models_dir / q8.id
-    model_dir.mkdir(parents=True, exist_ok=True)
-    primary = model_dir / q8.files[0].path
-    primary.write_bytes(b"GGUF")
-    (model_dir / q8.files[1].path).write_bytes(b"GGUF")
+    for spec in (q8, iq4):
+        model_dir = rt.models_dir / spec.id
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / spec.files[0].path).write_bytes(b"GGUF")
+        (model_dir / spec.files[1].path).write_bytes(b"GGUF")
+    primary = rt.models_dir / q8.id / q8.files[0].path
     monkeypatch.setattr(rt, "installed", lambda spec: True)
 
     l4_gpu = {"name": "NVIDIA L4", "compute_cap": "8.9", "total_mib": 23034, "used_mib": 300}
     monkeypatch.setattr(rt, "gpu_info", lambda: dict(l4_gpu))
+    monkeypatch.setattr(rt, "host_memory_mib", lambda: 48000)
 
-    # 1. Verify enhanced llama.cpp flags for Qwen4 on L4 (PLE mmap + native MTP + MoE LRU cache).
+    # 1. Verify enhanced llama.cpp flags for Qwen4 Q8_0 on L4 (PLE mmap + native MTP + MoE LRU cache).
     needs_hybrid, plans = rt._build_llama_load_plans(
         Path("/fake/llama-server"),
         q8,
@@ -531,14 +702,14 @@ def test_runtime_llama_qwen4_flags_and_seamless_seppia_fallback(tmp_path, monkey
     monkeypatch.setattr(rt, "_http_session", lambda: fake_http)
     monkeypatch.setattr(rt, "_warmup_llama", lambda *a, **kw: "")
 
-    task = ColabOneTask("load", model_id=q8.id)
-    rt._load(task, q8)
-    assert rt.loaded == q8.id
+    task = ColabOneTask("load", model_id=iq4.id)
+    rt._load(task, iq4)
+    assert rt.loaded == iq4.id
     assert rt.active_llm_engine is not None
     assert rt.active_llm_engine["id"] == "llama_cpp"
     assert "Simulated Seppia CUDA error" in rt.active_llm_engine["fallback_reason"]
     st = rt.status()
-    assert st["loaded_model"] == q8.id
+    assert st["loaded_model"] == iq4.id
     assert st["llm_engine"]["id"] == "llama_cpp"
     assert "llm_multi_engine" in st["capabilities"]
 
@@ -788,11 +959,18 @@ def test_seppia_startup_timeout_falls_back_to_llama_cpp_preserving_auto_options(
     from server.inference_engines import ColabOneEngineLaunchPlan
 
     rt = ColabOneRuntime(tmp_path / "remote", ROOT / "catalog")
-    q8 = _qwen4_gguf_spec(spec_id="qwen4-timeout-test", quant="Q8_0", ctx=16384)
-    rt.add_model(q8.model_dump())
-    model_dir = rt.models_dir / q8.id
+    iq4 = _qwen4_gguf_spec(
+        spec_id="qwen4-timeout-test",
+        name="Qwen4-35B-A3B (UD-IQ4_XS)",
+        quant="UD-IQ4_XS",
+        shard1_gb=18.3,
+        shard2_gb=11.4,
+        ctx=16384,
+    )
+    rt.add_model(iq4.model_dump())
+    model_dir = rt.models_dir / iq4.id
     model_dir.mkdir(parents=True, exist_ok=True)
-    for f in q8.files:
+    for f in iq4.files:
         p = model_dir / f.path
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"GGUF")
@@ -874,14 +1052,14 @@ def test_seppia_startup_timeout_falls_back_to_llama_cpp_preserving_auto_options(
 
     monkeypatch.setattr(rt, "_http_session", lambda: _FakeSession())
 
-    task = ColabOneTask("load", q8.id)
-    rt._load(task, q8)
+    task = ColabOneTask("load", iq4.id)
+    rt._load(task, iq4)
 
     # First attempt was hung Seppia (timed out immediately with timeout=0), then fallback to llama.cpp succeeded.
     assert started[0][0] == "fake-seppia"
     assert started[0][1].terminated is True
     assert started[-1][0] == "fake-llama"
-    assert rt.loaded == q8.id
+    assert rt.loaded == iq4.id
     # User's requested options remain 'auto', while llm_engine exposes concrete fallback metadata.
     assert rt.active_options["engine"] == "auto"
     assert rt.active_options["speculative_mode"] == "auto"
@@ -894,24 +1072,26 @@ def test_seppia_startup_timeout_falls_back_to_llama_cpp_preserving_auto_options(
 
 
 def test_first_principles_physical_vram_and_ultra_long_context(tmp_path):
+    q6 = _qwen4_gguf_spec(quant="Q6_K", shard1_gb=27.0, shard2_gb=15.8)
     q8 = _qwen4_gguf_spec(quant="Q8_0", shard1_gb=21.6, shard2_gb=12.1)
     l4_gpu = {"name": "NVIDIA L4", "compute_cap": "8.9", "total_mib": 23034, "used_mib": 300}
     h100_gpu = {"name": "NVIDIA H100 80GB HBM3", "compute_cap": "9.0", "total_mib": 81559, "used_mib": 500}
 
-    # 1. Qwen4 Q8_0 on L4: 0-VRAM Host PLE (~12.1 GiB) excluded from active VRAM, realistic physical KV deltas.
-    rec_256k = recommend_colabone_inference_plan(q8, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=262144)
+    # 1. Qwen4 Q6_K on L4: auto selects Seppia with 0-VRAM Host PLE (~15.8 GiB) excluded from active VRAM and elastic SealKV.
+    rec_256k = recommend_colabone_inference_plan(q6, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=262144)
+    assert rec_256k["effective_engine"] == "seppia"
     assert rec_256k["kv_cache_mode"] == "seal4"
     assert rec_256k["memory"]["elastic_kv"] is True
     assert rec_256k["memory"]["supports_ultra_long_ctx"] is True
-    assert 11500 <= rec_256k["memory"]["host_ple_mib"] <= 13000
-    assert 21500 <= rec_256k["memory"]["active_weight_mib"] <= 22800
+    assert 15500 <= rec_256k["memory"]["host_ple_mib"] <= 16500
+    assert 27000 <= rec_256k["memory"]["active_weight_mib"] <= 28200
     assert 1200 <= rec_256k["memory"]["kv_delta_from_8k_mib"] <= 1700
 
-    rec_512k = recommend_colabone_inference_plan(q8, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=524288)
+    rec_512k = recommend_colabone_inference_plan(q6, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=524288)
     assert rec_512k["kv_cache_mode"] == "seal2"
     assert 1400 <= rec_512k["memory"]["kv_delta_from_8k_mib"] <= 1900
 
-    rec_1m = recommend_colabone_inference_plan(q8, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=1048576)
+    rec_1m = recommend_colabone_inference_plan(q6, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=1048576)
     assert rec_1m["kv_cache_mode"] == "seal2"
     assert 3000 <= rec_1m["memory"]["kv_delta_from_8k_mib"] <= 3700
 
@@ -976,3 +1156,159 @@ def test_first_principles_physical_vram_and_ultra_long_context(tmp_path):
     )
     assert rec_mla["kv_cache_mode"] == "q8_0"
     assert rec_mla["memory"]["supports_ultra_long_ctx"] is True
+
+
+def test_seppia_stats_telemetry_extraction_and_fail_open(tmp_path):
+    sample_stats = {
+        "last_request": {
+            "prompt_tokens": 11806,
+            "reused_tokens": 1806,
+            "generated_tokens": 64,
+            "prefill_s": 4.0,
+            "decode_s": 0.32,
+            "ttft_s": 4.05,
+            "prefill_tok_s": 2500.0,
+            "decode_tok_s": 200.0,
+            "spec_rounds": 16,
+            "spec_accepted_tokens": 48,
+            "spec_tokens_per_round": 4.0,
+        }
+    }
+    parsed = _extract_seppia_stats_timings(
+        sample_stats,
+        expected_prompt_tokens=11806,
+        expected_completion_tokens=64,
+    )
+    assert parsed["prompt_n"] == 10000
+    assert parsed["cache_n"] == 1806
+    assert parsed["predicted_n"] == 64
+    assert parsed["prompt_per_second"] == 2500.0
+    assert parsed["predicted_per_second"] == 200.0
+    assert parsed["ttft_ms"] == pytest.approx(4050.0)
+    assert parsed["spec_tokens_per_round"] == 4.0
+
+    # Rejects stale mismatched stats when token counts diverge, missing prompt/gen when expected > 0, or zero-timing dicts.
+    assert (
+        _extract_seppia_stats_timings(
+            sample_stats,
+            expected_prompt_tokens=500,
+            expected_completion_tokens=64,
+        )
+        == {}
+    )
+    assert (
+        _extract_seppia_stats_timings(
+            {"last_request": {"prefill_tok_s": 2500.0}},
+            expected_prompt_tokens=500,
+            expected_completion_tokens=10,
+        )
+        == {}
+    )
+    assert (
+        _extract_seppia_stats_timings(
+            {"last_request": {"prompt_tokens": 0, "reused_tokens": 0, "generated_tokens": 0}}
+        )
+        == {}
+    )
+
+    # Handles 100% KV cache hit (prefill_s == 0) + 1-token reply gracefully.
+    cached_stats = {
+        "last_request": {
+            "prompt_tokens": 4096,
+            "reused_tokens": 4096,
+            "generated_tokens": 1,
+            "prefill_s": 0.0,
+            "decode_s": 0.0,
+            "ttft_s": 0.04,
+            "prefill_tok_s": 0.0,
+            "decode_tok_s": 0.0,
+        }
+    }
+    parsed_cached = _extract_seppia_stats_timings(
+        cached_stats, expected_prompt_tokens=4096, expected_completion_tokens=1
+    )
+    assert parsed_cached["prompt_n"] == 0
+    assert parsed_cached["cache_n"] == 4096
+    assert "prompt_per_second" not in parsed_cached
+    assert "predicted_per_second" not in parsed_cached
+    assert parsed_cached["ttft_ms"] == pytest.approx(40.0)
+
+    # Gateway fetches /v1/stats only for Seppia, populates _finalize_request metrics, and fails open on errors.
+    rt = ColabOneRuntime(tmp_path / "remote", ROOT / "catalog")
+    api = ColabOnePublicGateway(rt)
+
+    class _FakeStatsResp:
+        status_code = 200
+
+        def json(self):
+            return sample_stats
+
+    class _FakeHttp:
+        def __init__(self, should_fail: bool = False):
+            self.calls = 0
+            self.should_fail = should_fail
+
+        async def get(self, url, timeout=1.5):
+            self.calls += 1
+            assert url == "http://127.0.0.1:8081/v1/stats"
+            if self.should_fail:
+                raise RuntimeError("connection refused")
+            return _FakeStatsResp()
+
+    # Non-Seppia engine skips HTTP call completely.
+    rt.active_llm_engine = {"id": "llama_cpp", "name": "llama.cpp"}
+    http_skip = _FakeHttp()
+    assert (
+        asyncio.run(
+            api._fetch_seppia_last_request_timings(
+                http_skip, expected_prompt_tokens=11806, expected_completion_tokens=64
+            )
+        )
+        is None
+    )
+    assert http_skip.calls == 0
+
+    # Seppia engine populates prompt_tokens_per_second, tokens_per_second, and ttft_ms via _finalize_request.
+    rt.active_llm_engine = {"id": "seppia", "name": "Seppia"}
+    http_ok = _FakeHttp()
+    timings = asyncio.run(
+        api._fetch_seppia_last_request_timings(
+            http_ok, expected_prompt_tokens=11806, expected_completion_tokens=64
+        )
+    )
+    assert http_ok.calls == 1
+    assert timings is not None
+
+    metric, acc = api._init_slot_metric("responses", "colabone/qwen4", False)
+    slot = {"metric": metric, "acc": acc}
+    api._finalize_request(
+        slot,
+        state="completed",
+        usage_override={"prompt_tokens": 11806, "completion_tokens": 64},
+        timings_override=timings,
+    )
+    assert metric["prompt_tokens_per_second"] == 2500.0
+    assert metric["tokens_per_second"] == 200.0
+    assert metric["ttft_ms"] == 4050
+    assert metric["estimated"] is False
+
+    # When usage_override is omitted, prompt_tokens recovers full prompt_n + cache_n.
+    metric_no_usage, acc_no_usage = api._init_slot_metric("chat", "colabone/qwen4", False)
+    api._finalize_request(
+        {"metric": metric_no_usage, "acc": acc_no_usage},
+        state="completed",
+        timings_override=timings,
+    )
+    assert metric_no_usage["prompt_tokens"] == 11806
+
+    # Fail-open when /v1/stats raises an error.
+    http_err = _FakeHttp(should_fail=True)
+    assert (
+        asyncio.run(
+            api._fetch_seppia_last_request_timings(
+                http_err, expected_prompt_tokens=11806, expected_completion_tokens=64
+            )
+        )
+        is None
+    )
+    assert http_err.calls == 1

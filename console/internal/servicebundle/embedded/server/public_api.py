@@ -540,6 +540,67 @@ def _extract_timings(obj: Any) -> dict[str, Any]:
     return out
 
 
+def _extract_seppia_stats_timings(
+    data: Any,
+    *,
+    expected_prompt_tokens: int | None = None,
+    expected_completion_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Translate Seppia's native ``GET /v1/stats`` ``last_request`` block into gateway timings."""
+    if not isinstance(data, dict):
+        return {}
+    last = data.get("last_request")
+    if not isinstance(last, dict):
+        return {}
+    stat_prompt = _nonneg_int(last.get("prompt_tokens"))
+    stat_gen = _nonneg_int(last.get("generated_tokens"))
+    if expected_prompt_tokens is not None and expected_prompt_tokens > 0:
+        if stat_prompt is None or abs(stat_prompt - expected_prompt_tokens) > 2:
+            return {}
+    if expected_completion_tokens is not None and expected_completion_tokens > 0:
+        if stat_gen is None or abs(stat_gen - expected_completion_tokens) > 2:
+            return {}
+
+    out: dict[str, Any] = {}
+    reused = _nonneg_int(last.get("reused_tokens"))
+    if reused is not None:
+        out["cache_n"] = reused
+    if stat_prompt is not None:
+        out["prompt_n"] = max(0, stat_prompt - (reused or 0))
+    if stat_gen is not None:
+        out["predicted_n"] = stat_gen
+    prefill_s = _positive_float(last.get("prefill_s"))
+    if prefill_s is not None:
+        out["prompt_ms"] = prefill_s * 1000.0
+    prefill_tok_s = _positive_float(last.get("prefill_tok_s"))
+    if prefill_tok_s is not None:
+        out["prompt_per_second"] = prefill_tok_s
+    decode_s = _positive_float(last.get("decode_s"))
+    if decode_s is not None:
+        out["predicted_ms"] = decode_s * 1000.0
+    decode_tok_s = _positive_float(last.get("decode_tok_s"))
+    if decode_tok_s is not None:
+        out["predicted_per_second"] = decode_tok_s
+    ttft_s = _positive_float(last.get("ttft_s"))
+    if ttft_s is not None:
+        out["ttft_ms"] = ttft_s * 1000.0
+    spec_tpr = _positive_float(last.get("spec_tokens_per_round"))
+    if spec_tpr is not None:
+        out["spec_tokens_per_round"] = spec_tpr
+    if not any(
+        k in out
+        for k in (
+            "prompt_per_second",
+            "predicted_per_second",
+            "prompt_ms",
+            "predicted_ms",
+            "ttft_ms",
+        )
+    ):
+        return {}
+    return out
+
+
 def _authoritative_prompt_tokens(
     usage_prompt_tokens: int | None,
     timings: dict[str, Any] | None,
@@ -1245,7 +1306,7 @@ class ColabOnePublicGateway:
                 comp_tok = uc
 
         if prompt_tok is None and "prompt_n" in timings:
-            prompt_tok = timings["prompt_n"]
+            prompt_tok = timings["prompt_n"] + (timings.get("cache_n") or 0)
         if prompt_tok is None and fallback_prompt_tokens is not None:
             prompt_tok = fallback_prompt_tokens
 
@@ -1294,6 +1355,8 @@ class ColabOnePublicGateway:
             metric["duration_ms"] = max(0, int(round(elapsed_sec * 1000)))
             if first_elapsed is not None:
                 metric["ttft_ms"] = max(0, int(round(first_elapsed * 1000)))
+            elif _positive_float(timings.get("ttft_ms")) is not None:
+                metric["ttft_ms"] = max(0, int(round(float(timings["ttft_ms"]))))
             metric["prompt_tokens"] = prompt_tok
             metric["completion_tokens"] = comp_tok
             metric["tokens_per_second"] = round(tps, 1) if tps is not None else None
@@ -1660,6 +1723,38 @@ class ColabOnePublicGateway:
         except Exception:
             return None
         return None
+
+    async def _fetch_seppia_last_request_timings(
+        self,
+        http: httpx.AsyncClient,
+        *,
+        existing_timings: dict[str, Any] | None = None,
+        expected_prompt_tokens: int | None = None,
+        expected_completion_tokens: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Fail-open query to Seppia's native ``GET /v1/stats`` for GPU prefill/decode timings."""
+        active_engine_id = str(
+            (getattr(self.runtime, "active_llm_engine", None) or {}).get("id") or ""
+        ).lower()
+        if active_engine_id != "seppia":
+            return None
+        if isinstance(existing_timings, dict) and (
+            _positive_float(existing_timings.get("predicted_per_second")) is not None
+            and _positive_float(existing_timings.get("prompt_per_second")) is not None
+        ):
+            return None
+        try:
+            resp = await http.get("http://127.0.0.1:8081/v1/stats", timeout=1.5)
+            if resp.status_code != 200:
+                return None
+            parsed = _extract_seppia_stats_timings(
+                resp.json(),
+                expected_prompt_tokens=expected_prompt_tokens,
+                expected_completion_tokens=expected_completion_tokens,
+            )
+            return parsed or None
+        except Exception:
+            return None
 
     def update_compaction_policy(self, raw: Any) -> dict[str, Any]:
         from pydantic import ValidationError
@@ -3109,9 +3204,20 @@ class ColabOnePublicGateway:
                                     self._record_context_exhaustion_pressure(
                                         cal_key, effective_ctx
                                     )
+                                seppia_timings = (
+                                    await self._fetch_seppia_last_request_timings(
+                                        http,
+                                        existing_timings=acc.get("timings"),
+                                        expected_prompt_tokens=acc.get("prompt_tokens"),
+                                        expected_completion_tokens=acc.get(
+                                            "completion_tokens"
+                                        ),
+                                    )
+                                )
                                 self._finalize_request(
                                     slot,
                                     state="completed",
+                                    timings_override=seppia_timings,
                                     fallback_prompt_tokens=int(
                                         math.ceil(cur_est_prompt * self._get_token_scale(cal_key))
                                     ),
@@ -3348,11 +3454,21 @@ class ColabOnePublicGateway:
                                     and slot.get("public_model")
                                 ):
                                     result_json["model"] = slot["public_model"]
+                                stat_p, stat_c = _extract_usage(result_json)
+                                seppia_timings = (
+                                    await self._fetch_seppia_last_request_timings(
+                                        http,
+                                        existing_timings=_extract_timings(result_json),
+                                        expected_prompt_tokens=stat_p,
+                                        expected_completion_tokens=stat_c,
+                                    )
+                                )
                                 self._store_slot_payload(slot, "result", result_json)
                                 self._finalize_request(
                                     slot,
                                     state="completed",
                                     response_obj=result_json,
+                                    timings_override=seppia_timings,
                                     fallback_text=_extract_completion_text(result_json),
                                     fallback_prompt_tokens=int(
                                         math.ceil(cur_est_prompt * self._get_token_scale(cal_key))
@@ -3914,10 +4030,21 @@ class ColabOnePublicGateway:
                                         else (final_usage if isinstance(final_usage, dict) else None)
                                     )
                                 )
+                                seppia_timings = (
+                                    await self._fetch_seppia_last_request_timings(
+                                        http,
+                                        existing_timings=acc.get("timings"),
+                                        expected_prompt_tokens=acc.get("prompt_tokens"),
+                                        expected_completion_tokens=acc.get(
+                                            "completion_tokens"
+                                        ),
+                                    )
+                                )
                                 self._finalize_request(
                                     slot,
                                     state="completed",
                                     usage_override=metric_usage,
+                                    timings_override=seppia_timings,
                                     fallback_prompt_tokens=int(
                                         math.ceil(est_in * self._get_token_scale(cal_key))
                                     ),
@@ -4155,6 +4282,15 @@ class ColabOnePublicGateway:
                                 )
                                 if spec["store"]:
                                     self._store_response(resp_obj, stored_input_items)
+                                stat_p, stat_c = _extract_usage(chat_json)
+                                seppia_timings = (
+                                    await self._fetch_seppia_last_request_timings(
+                                        http,
+                                        existing_timings=_extract_timings(chat_json),
+                                        expected_prompt_tokens=stat_p,
+                                        expected_completion_tokens=stat_c,
+                                    )
+                                )
                                 self._store_slot_payload(slot, "result", resp_obj)
                                 metric_usage = (
                                     None
@@ -4170,6 +4306,7 @@ class ColabOnePublicGateway:
                                     state="completed",
                                     response_obj=chat_json,
                                     usage_override=metric_usage,
+                                    timings_override=seppia_timings,
                                     fallback_text=_extract_completion_text(chat_json),
                                     fallback_prompt_tokens=fallback_in_disp,
                                 )

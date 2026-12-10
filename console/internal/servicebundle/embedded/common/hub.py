@@ -139,7 +139,7 @@ def extract_quantization(path: str) -> str:
     parts = [p for p in path.split("/") if p]
     if not parts:
         return "GGUF"
-    base = re.sub(r"(?:-\d{5}-of-\d{5})?\.gguf$", "", parts[-1], flags=re.I)
+    base = re.sub(r"(?:[-_]\d{5}-of-\d{5})?\.gguf$", "", parts[-1], flags=re.I)
     candidates = [base]
     if len(parts) > 1:
         candidates.append("/".join(parts[:-1]))
