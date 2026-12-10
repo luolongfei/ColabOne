@@ -760,7 +760,12 @@ export const jaJPMessages: ColabOneMessages = {
     "ドライブ未マウント時はインスタンス解放で未エクスポートファイルが消去されます。先にエクスポートするか「設定」で自動マウントを有効にしてください。",
   "device.downloadVerifying": "SHA-256 検証中",
   "device.downloadEta": "残り目安 {eta}",
+  "device.downloadEtaVerifying": "残り目安 {eta} · 検証中 {count} 件",
   "device.downloadMeta": "{conns} 接続 · ファイル {idx}/{total}",
+  "device.downloadMetaParallel": "{conns} 接続 · {active} ファイル並列 · 完了 {done}/{total}",
+  "device.downloadParallelBadge": "並列 {active} · {done}/{total}",
+  "device.downloadBackendXet": "Xet",
+  "device.downloadBackendMixed": "Xet+HTTP",
   "device.releaseModalTitle": "停止するリモートインスタンスを選択",
   "device.releaseModalDesc":
     "停止するインスタンスを選択してください。チェックを外したインスタンスはそのまま稼働を続けます。停止したインスタンス上のモデルや未保存データは消去されます。",

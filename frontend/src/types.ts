@@ -68,6 +68,10 @@ export interface TaskStatus {
     filename: string;
     file_index: number;
     file_count: number;
+    active_files?: number;
+    completed_files?: number;
+    verifying_files?: number;
+    backend?: string;
   };
 }
 export interface ColabOneComfyNodePatch {

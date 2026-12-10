@@ -2329,6 +2329,61 @@ const dockTaskMiniSecondary = computed(() => {
   }
   return dockTaskCompactElapsedLabel.value || "";
 });
+const dockTaskDownloadEtaText = computed(() => {
+  const dl = dockTask.value?.download;
+  if (!dl) return "";
+  if (dl.phase === "verifying") {
+    return t("device.downloadVerifying");
+  }
+  const eta = duration(dl.eta_seconds);
+  const verifyingCount =
+    typeof dl.verifying_files === "number" && Number.isFinite(dl.verifying_files)
+      ? Math.max(0, Math.floor(dl.verifying_files))
+      : 0;
+  if (verifyingCount > 0) {
+    return t("device.downloadEtaVerifying", { eta, count: verifyingCount });
+  }
+  return t("device.downloadEta", { eta });
+});
+const dockTaskDownloadMetaText = computed(() => {
+  const dl = dockTask.value?.download;
+  if (!dl) return "";
+  const conns = `${dl.connections}/${dl.threads}`;
+  const backendTag =
+    dl.backend === "xet"
+      ? t("device.downloadBackendXet")
+      : dl.backend === "mixed"
+        ? t("device.downloadBackendMixed")
+        : "";
+  const prefix = backendTag ? `${backendTag} · ` : "";
+  const activeFiles =
+    typeof dl.active_files === "number" && Number.isFinite(dl.active_files)
+      ? Math.max(0, Math.floor(dl.active_files))
+      : 0;
+  const completedFiles =
+    typeof dl.completed_files === "number" && Number.isFinite(dl.completed_files)
+      ? Math.max(0, Math.floor(dl.completed_files))
+      : 0;
+  if (activeFiles > 1 && dl.file_count > 1) {
+    return (
+      prefix +
+      t("device.downloadMetaParallel", {
+        conns,
+        active: activeFiles,
+        done: completedFiles,
+        total: dl.file_count,
+      })
+    );
+  }
+  return (
+    prefix +
+    t("device.downloadMeta", {
+      conns,
+      idx: dl.file_index,
+      total: dl.file_count,
+    })
+  );
+});
 const dockTaskHeadFullText = computed(() => {
   const title = dockTaskTitleText.value;
   const msg = dockTaskMessageText.value;
@@ -10420,22 +10475,10 @@ onUnmounted(() => {
                     {{ bytes(dockTask.download.total_bytes) }}
                   </span>
                   <span>
-                    {{
-                      dockTask.download.phase === "verifying"
-                        ? t("device.downloadVerifying")
-                        : t("device.downloadEta", {
-                            eta: duration(dockTask.download.eta_seconds),
-                          })
-                    }}
+                    {{ dockTaskDownloadEtaText }}
                   </span>
                   <span class="co-tabular">
-                    {{
-                      t("device.downloadMeta", {
-                        conns: `${dockTask.download.connections}/${dockTask.download.threads}`,
-                        idx: dockTask.download.file_index,
-                        total: dockTask.download.file_count,
-                      })
-                    }}
+                    {{ dockTaskDownloadMetaText }}
                   </span>
                 </div>
                 <AProgress

@@ -763,7 +763,12 @@ export const enUSMessages: ColabOneMessages = {
     "Without Drive mounted, releasing an instance clears unexported files. Export first or enable auto-mount in Settings.",
   "device.downloadVerifying": "Verifying SHA-256",
   "device.downloadEta": "ETA {eta}",
+  "device.downloadEtaVerifying": "ETA {eta} · Verifying {count}",
   "device.downloadMeta": "{conns} conns · File {idx}/{total}",
+  "device.downloadMetaParallel": "{conns} conns · {active} files in parallel · {done}/{total} done",
+  "device.downloadParallelBadge": "{active} parallel · {done}/{total}",
+  "device.downloadBackendXet": "Xet",
+  "device.downloadBackendMixed": "Xet+HTTP",
   "device.releaseModalTitle": "Select Remote Instances to Stop",
   "device.releaseModalDesc":
     "Check the instances you want to stop; unchecked instances will keep running. Unexported files on stopped instances will be cleared.",

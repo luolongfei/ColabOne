@@ -828,11 +828,45 @@ const comfyTaskDownloadSummary = computed(() => {
         : formatComfyDownloadSpeed(dl.speed_bps || 0),
   });
   const etaStr = dl.phase !== "verifying" ? formatComfyEta(dl.eta_seconds) : "";
-  const etaText = etaStr ? t("device.downloadEta", { eta: etaStr }) : "";
-  const fileCounter =
-    dl.file_count && dl.file_count > 1 && dl.file_index
-      ? `${dl.file_index}/${dl.file_count}`
+  const verifyingCount =
+    typeof dl.verifying_files === "number" && Number.isFinite(dl.verifying_files)
+      ? Math.max(0, Math.floor(dl.verifying_files))
+      : 0;
+  const etaText = etaStr
+    ? verifyingCount > 0
+      ? t("device.downloadEtaVerifying", { eta: etaStr, count: verifyingCount })
+      : t("device.downloadEta", { eta: etaStr })
+    : "";
+  const activeFiles =
+    typeof dl.active_files === "number" && Number.isFinite(dl.active_files)
+      ? Math.max(0, Math.floor(dl.active_files))
+      : 0;
+  const completedFiles =
+    typeof dl.completed_files === "number" && Number.isFinite(dl.completed_files)
+      ? Math.max(0, Math.floor(dl.completed_files))
+      : 0;
+  const backendTag =
+    dl.backend === "xet"
+      ? t("device.downloadBackendXet")
+      : dl.backend === "mixed"
+        ? t("device.downloadBackendMixed")
+        : "";
+  const baseCounter =
+    dl.file_count && dl.file_count > 1
+      ? activeFiles > 1
+        ? t("device.downloadParallelBadge", {
+            active: activeFiles,
+            done: completedFiles,
+            total: dl.file_count,
+          })
+        : dl.file_index
+          ? `${dl.file_index}/${dl.file_count}`
+          : ""
       : "";
+  const fileCounter =
+    backendTag && baseCounter
+      ? `${backendTag} · ${baseCounter}`
+      : backendTag || baseCounter;
   return {
     primary,
     etaText,

@@ -747,7 +747,12 @@ export const zhHKMessages: ColabOneMessages = {
     "未掛載雲端硬碟時，釋放實例會清空未匯出的檔案；如需保留，請先匯出或在「設定」開啟自動掛載。",
   "device.downloadVerifying": "正在校驗 SHA-256",
   "device.downloadEta": "預計剩餘 {eta}",
+  "device.downloadEtaVerifying": "預計剩餘 {eta} · 後台校驗 {count} 個",
   "device.downloadMeta": "{conns} 個連線 · 檔案 {idx}/{total}",
+  "device.downloadMetaParallel": "{conns} 個連線 · 並行 {active} 個檔案 · 已完成 {done}/{total}",
+  "device.downloadParallelBadge": "並行 {active} · {done}/{total}",
+  "device.downloadBackendXet": "Xet",
+  "device.downloadBackendMixed": "Xet+HTTP",
   "device.releaseModalTitle": "選擇要停止的遠端實例",
   "device.releaseModalDesc":
     "勾選需要停止的實例，未勾選的實例將繼續運行。已選實例上的模型檔案及未匯出內容將會被清空。",

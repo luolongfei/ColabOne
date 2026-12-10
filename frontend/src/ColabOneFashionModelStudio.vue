@@ -314,22 +314,58 @@ const genDownloadSummary = computed(() => {
       ? t("device.downloadVerifying")
       : formatColabOneUpdateSpeed(dl.speed_bps || 0);
   const primary = t("comfy.downloadProgressMeta", { done, total, speed });
-  const etaText =
+  const etaDuration =
     dl.phase !== "verifying" &&
     typeof dl.eta_seconds === "number" &&
     Number.isFinite(dl.eta_seconds) &&
     dl.eta_seconds > 0
-      ? t("device.downloadEta", {
-          eta: formatColabOneDuration(Math.ceil(dl.eta_seconds), {
-            precision: "integer",
-            locale: colabOneLocaleCode.value,
-          }),
+      ? formatColabOneDuration(Math.ceil(dl.eta_seconds), {
+          precision: "integer",
+          locale: colabOneLocaleCode.value,
         })
       : "";
-  const fileCounter =
-    dl.file_count && dl.file_count > 1 && dl.file_index
-      ? `${dl.file_index}/${dl.file_count}`
+  const verifyingCount =
+    typeof dl.verifying_files === "number" && Number.isFinite(dl.verifying_files)
+      ? Math.max(0, Math.floor(dl.verifying_files))
+      : 0;
+  const etaText = etaDuration
+    ? verifyingCount > 0
+      ? t("device.downloadEtaVerifying", {
+          eta: etaDuration,
+          count: verifyingCount,
+        })
+      : t("device.downloadEta", { eta: etaDuration })
+    : "";
+  const activeFiles =
+    typeof dl.active_files === "number" && Number.isFinite(dl.active_files)
+      ? Math.max(0, Math.floor(dl.active_files))
+      : 0;
+  const completedFiles =
+    typeof dl.completed_files === "number" && Number.isFinite(dl.completed_files)
+      ? Math.max(0, Math.floor(dl.completed_files))
+      : 0;
+  const backendTag =
+    dl.backend === "xet"
+      ? t("device.downloadBackendXet")
+      : dl.backend === "mixed"
+        ? t("device.downloadBackendMixed")
+        : "";
+  const baseCounter =
+    dl.file_count && dl.file_count > 1
+      ? activeFiles > 1
+        ? t("device.downloadParallelBadge", {
+            active: activeFiles,
+            done: completedFiles,
+            total: dl.file_count,
+          })
+        : dl.file_index
+          ? `${dl.file_index}/${dl.file_count}`
+          : ""
       : "";
+  const fileCounter =
+    backendTag && baseCounter
+      ? `${backendTag} · ${baseCounter}`
+      : backendTag || baseCounter;
   return {
     primary,
     etaText,

@@ -7140,20 +7140,142 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^进度 ([\d.]+)% · ([\d.]+)\/([\d.]+) GiB · ([\d.]+) MiB\/s · (\d+) 个连接$/,
+    re: /^进度 ([\d.]+)% · ([\d.]+)\/([\d.]+) GiB · ([\d.]+) MiB\/s · (\d+) 个连接(?: · 并行 (\d+) 个文件)?(?: · (Xet(?:\+HTTP)?))?$/,
     format: (m, loc) => {
-      const [, pct, cur, tot, spd, conns] = m;
+      const [, pct, cur, tot, spd, conns, activeFiles, backend] = m;
+      const backendSuffix = backend ? ` · ${backend}` : "";
       switch (loc) {
         case "en-US":
-          return `${pct}% · ${cur}/${tot} GiB · ${spd} MiB/s · ${conns} connections`;
+          return `${pct}% · ${cur}/${tot} GiB · ${spd} MiB/s · ${conns} connections${activeFiles ? ` · ${activeFiles} files in parallel` : ""}${backendSuffix}`;
         case "zh-TW":
-          return `進度 ${pct}% · ${cur}/${tot} GiB · ${spd} MiB/s · ${conns} 個連線`;
+          return `進度 ${pct}% · ${cur}/${tot} GiB · ${spd} MiB/s · ${conns} 個連線${activeFiles ? ` · 並行 ${activeFiles} 個檔案` : ""}${backendSuffix}`;
         case "zh-HK":
-          return `進度 ${pct}% · ${cur}/${tot} GiB · ${spd} MiB/s · ${conns} 個連線`;
+          return `進度 ${pct}% · ${cur}/${tot} GiB · ${spd} MiB/s · ${conns} 個連線${activeFiles ? ` · 並行 ${activeFiles} 個檔案` : ""}${backendSuffix}`;
         case "ja-JP":
-          return `進捗 ${pct}% · ${cur}/${tot} GiB · ${spd} MiB/s · ${conns} 接続`;
+          return `進捗 ${pct}% · ${cur}/${tot} GiB · ${spd} MiB/s · ${conns} 接続${activeFiles ? ` · ${activeFiles} ファイル並列` : ""}${backendSuffix}`;
         case "ko-KR":
-          return `진행률 ${pct}% · ${cur}/${tot} GiB · ${spd} MiB/s · ${conns}개 연결`;
+          return `진행률 ${pct}% · ${cur}/${tot} GiB · ${spd} MiB/s · ${conns}개 연결${activeFiles ? ` · ${activeFiles}개 병렬` : ""}${backendSuffix}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^并行下载 (\d+) 个文件 · (.+)$/,
+    format: (m, loc) => {
+      const [, count, path] = m;
+      switch (loc) {
+        case "en-US":
+          return `Downloading ${count} files in parallel · ${path}`;
+        case "zh-TW":
+          return `並行下載 ${count} 個檔案 · ${path}`;
+        case "zh-HK":
+          return `並行下載 ${count} 個檔案 · ${path}`;
+        case "ja-JP":
+          return `${count} ファイルを並列ダウンロード中 · ${path}`;
+        case "ko-KR":
+          return `파일 ${count}개 병렬 다운로드 중 · ${path}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^启用 Hugging Face Xet 加速：并行下载 (\d+) 个文件（同时活跃最多 (\d+) 个，并发上限 (\d+)）$/,
+    format: (m, loc) => {
+      const [, total, maxActive, maxConns] = m;
+      switch (loc) {
+        case "en-US":
+          return `Hugging Face Xet acceleration enabled: downloading ${total} file(s) in parallel (up to ${maxActive} active, ${maxConns} max concurrency)`;
+        case "zh-TW":
+          return `已啟用 Hugging Face Xet 加速：並行下載 ${total} 個檔案（同時活躍最多 ${maxActive} 個，並發上限 ${maxConns}）`;
+        case "zh-HK":
+          return `已啟用 Hugging Face Xet 加速：並行下載 ${total} 個檔案（同時活躍最多 ${maxActive} 個，並發上限 ${maxConns}）`;
+        case "ja-JP":
+          return `Hugging Face Xet 高速化を有効化: ${total} ファイルを並列ダウンロード（最大同時 ${maxActive} 件・並列上限 ${maxConns}）`;
+        case "ko-KR":
+          return `Hugging Face Xet 가속 활성화: 파일 ${total}개 병렬 다운로드 (최대 동시 ${maxActive}개, 동시성 상한 ${maxConns})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^Xet 加速传输异常，自动回退 HTTP 多文件分块续传（(.+?)）：(.+)$/,
+    format: (m, loc) => {
+      const [, err, name] = m;
+      switch (loc) {
+        case "en-US":
+          return `Xet accelerated transfer failed; automatically falling back to parallel HTTP range resume (${err}): ${name}`;
+        case "zh-TW":
+          return `Xet 加速傳輸異常，已自動回退 HTTP 多檔案分塊續傳（${err}）：${name}`;
+        case "zh-HK":
+          return `Xet 加速傳輸異常，已自動回退 HTTP 多檔案分塊續傳（${err}）：${name}`;
+        case "ja-JP":
+          return `Xet 高速転送でエラーが発生したため、HTTP 並列レンジ再開に自動フォールバックします (${err}): ${name}`;
+        case "ko-KR":
+          return `Xet 가속 전송 오류로 HTTP 다중 파일 분할 이어받기로 자동 전환합니다 (${err}): ${name}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^Xet 传输校验不匹配，自动切换 HTTP 分块重新下载：(.+)$/,
+    format: (m, loc) => {
+      const name = m[1];
+      switch (loc) {
+        case "en-US":
+          return `Xet transfer checksum mismatch; switching to HTTP range download to retry: ${name}`;
+        case "zh-TW":
+          return `Xet 傳輸驗證不符，自動切換 HTTP 分塊重新下載：${name}`;
+        case "zh-HK":
+          return `Xet 傳輸校驗不符，自動切換 HTTP 分塊重新下載：${name}`;
+        case "ja-JP":
+          return `Xet 転送の検証が一致しないため、HTTP 分割ダウンロードに切り替えて再試行します: ${name}`;
+        case "ko-KR":
+          return `Xet 전송 체크섬이 일치하지 않아 HTTP 분할 다운로드로 전환해 다시 받습니다: ${name}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^Xet (凭据获取|会话初始化|连接组建立)失败，自动回退 HTTP 多文件分块下载（(.+?)）$/,
+    format: (m, loc) => {
+      const [, stage, err] = m;
+      switch (loc) {
+        case "en-US": {
+          const enStage =
+            stage === "凭据获取"
+              ? "credential fetch"
+              : stage === "会话初始化"
+                ? "session initialization"
+                : "connection setup";
+          return `Xet ${enStage} failed; automatically falling back to parallel HTTP range download (${err})`;
+        }
+        case "zh-TW": {
+          const twStage =
+            stage === "凭据获取"
+              ? "憑證取得"
+              : stage === "会话初始化"
+                ? "工作階段初始化"
+                : "連線組建立";
+          return `Xet ${twStage}失敗，已自動回退 HTTP 多檔案分塊下載（${err}）`;
+        }
+        case "zh-HK": {
+          const hkStage =
+            stage === "凭据获取"
+              ? "憑據獲取"
+              : stage === "会话初始化"
+                ? "會話初始化"
+                : "連線組建立";
+          return `Xet ${hkStage}失敗，已自動回退 HTTP 多檔案分塊下載（${err}）`;
+        }
+        case "ja-JP":
+          return `Xet の初期化に失敗したため、HTTP 並列レンジダウンロードに自動フォールバックします (${err})`;
+        case "ko-KR":
+          return `Xet 준비에 실패하여 HTTP 다중 파일 분할 다운로드로 자동 전환합니다 (${err})`;
         default:
           return m[0];
       }
@@ -8211,20 +8333,21 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^文件 (\d+)\/(\d+) · (.+?) · ([\d.]+) GiB$/,
+    re: /^文件 (\d+)\/(\d+) · (.+?) · ([\d.]+) GiB(?:（(Xet)）)?$/,
     format: (m, loc) => {
-      const [, idx, tot, path, gib] = m;
+      const [, idx, tot, path, gib, xet] = m;
+      const suffix = xet ? " (Xet)" : "";
       switch (loc) {
         case "en-US":
-          return `File ${idx}/${tot} · ${path} · ${gib} GiB`;
+          return `File ${idx}/${tot} · ${path} · ${gib} GiB${suffix}`;
         case "zh-TW":
-          return `檔案 ${idx}/${tot} · ${path} · ${gib} GiB`;
+          return `檔案 ${idx}/${tot} · ${path} · ${gib} GiB${xet ? "（Xet）" : ""}`;
         case "zh-HK":
-          return `檔案 ${idx}/${tot} · ${path} · ${gib} GiB`;
+          return `檔案 ${idx}/${tot} · ${path} · ${gib} GiB${xet ? "（Xet）" : ""}`;
         case "ja-JP":
-          return `ファイル ${idx}/${tot} · ${path} · ${gib} GiB`;
+          return `ファイル ${idx}/${tot} · ${path} · ${gib} GiB${suffix}`;
         case "ko-KR":
-          return `파일 ${idx}/${tot} · ${path} · ${gib} GiB`;
+          return `파일 ${idx}/${tot} · ${path} · ${gib} GiB${suffix}`;
         default:
           return m[0];
       }
@@ -8271,40 +8394,110 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^文件 (\d+)\/(\d+) 校验通过，已保存到远端$/,
+    re: /^文件 (\d+)\/(\d+) 校验通过，已保存到远端(?:：(.+))?$/,
     format: (m, loc) => {
-      const [, idx, tot] = m;
+      const [, idx, tot, name] = m;
       switch (loc) {
         case "en-US":
-          return `File ${idx}/${tot} verified and saved remotely`;
+          return name
+            ? `File ${idx}/${tot} verified and saved remotely: ${name}`
+            : `File ${idx}/${tot} verified and saved remotely`;
         case "zh-TW":
-          return `檔案 ${idx}/${tot} 驗證通過，已儲存至遠端`;
+          return name
+            ? `檔案 ${idx}/${tot} 驗證通過，已儲存至遠端：${name}`
+            : `檔案 ${idx}/${tot} 驗證通過，已儲存至遠端`;
         case "zh-HK":
-          return `檔案 ${idx}/${tot} 校驗通過，已儲存至遠端`;
+          return name
+            ? `檔案 ${idx}/${tot} 校驗通過，已儲存至遠端：${name}`
+            : `檔案 ${idx}/${tot} 校驗通過，已儲存至遠端`;
         case "ja-JP":
-          return `ファイル ${idx}/${tot} の検証に合格しリモートに保存しました`;
+          return name
+            ? `ファイル ${idx}/${tot} の検証に合格しリモートに保存しました: ${name}`
+            : `ファイル ${idx}/${tot} の検証に合格しリモートに保存しました`;
         case "ko-KR":
-          return `파일 ${idx}/${tot} 검증 통과 및 원격 저장 완료`;
+          return name
+            ? `파일 ${idx}/${tot} 검증 통과 및 원격 저장 완료: ${name}`
+            : `파일 ${idx}/${tot} 검증 통과 및 원격 저장 완료`;
         default:
           return m[0];
       }
     },
   },
   {
-    re: /^全部文件已验证：([\d.]+) GiB，用时 ([\d.]+) 秒，平均传输 ([\d.]+) MiB\/s；复用 ([\d.]+) MiB$/,
+    re: /^(文件|模型) (\d+)\/(\d+) 本地缓存分块已完整，正在校验 SHA-256$/,
     format: (m, loc) => {
-      const [, gib, sec, spd, reused] = m;
+      const [, kind, idx, tot] = m;
+      const isModel = kind === "模型";
       switch (loc) {
         case "en-US":
-          return `All files verified: ${gib} GiB in ${sec}s (avg ${spd} MiB/s; resumed ${reused} MiB)`;
+          return `${isModel ? "Model" : "File"} ${idx}/${tot} cached chunks complete; verifying SHA-256`;
         case "zh-TW":
-          return `所有檔案已驗證：${gib} GiB，耗時 ${sec} 秒，平均傳輸 ${spd} MiB/s；重複使用 ${reused} MiB`;
+          return `${isModel ? "模型" : "檔案"} ${idx}/${tot} 本機快取分塊已完整，正在驗證 SHA-256`;
         case "zh-HK":
-          return `全部檔案已驗證：${gib} GiB，用時 ${sec} 秒，平均傳輸 ${spd} MiB/s；複用 ${reused} MiB`;
+          return `${isModel ? "模型" : "檔案"} ${idx}/${tot} 本機緩存分塊已完整，正在校驗 SHA-256`;
         case "ja-JP":
-          return `全ファイル検証完了: ${gib} GiB、所要 ${sec} 秒、平均 ${spd} MiB/s（再利用 ${reused} MiB）`;
+          return `${isModel ? "モデル" : "ファイル"} ${idx}/${tot} のキャッシュ済みチャンクが完了しています。SHA-256 を検証中`;
         case "ko-KR":
-          return `모든 파일 검증 완료: ${gib} GiB, ${sec}초 소요, 평균 ${spd} MiB/s (재사용 ${reused} MiB)`;
+          return `${isModel ? "모델" : "파일"} ${idx}/${tot} 캐시 분할 데이터가 완료되어 SHA-256 검증 중`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^(文件|模型) (\d+)\/(\d+) 缓存分块校验失败，重新下载：(.+)$/,
+    format: (m, loc) => {
+      const [, kind, idx, tot, name] = m;
+      const isModel = kind === "模型";
+      switch (loc) {
+        case "en-US":
+          return `${isModel ? "Model" : "File"} ${idx}/${tot} cached chunks failed verification; re-downloading: ${name}`;
+        case "zh-TW":
+          return `${isModel ? "模型" : "檔案"} ${idx}/${tot} 快取分塊驗證失敗，重新下載：${name}`;
+        case "zh-HK":
+          return `${isModel ? "模型" : "檔案"} ${idx}/${tot} 緩存分塊校驗失敗，重新下載：${name}`;
+        case "ja-JP":
+          return `${isModel ? "モデル" : "ファイル"} ${idx}/${tot} のキャッシュ検証に失敗したため再ダウンロードします: ${name}`;
+        case "ko-KR":
+          return `${isModel ? "모델" : "파일"} ${idx}/${tot} 캐시 검증에 실패해 다시 다운로드합니다: ${name}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^全部文件已验证：([\d.]+) GiB，用时 ([\d.]+) 秒，平均传输 ([\d.]+) MiB\/s；复用 ([\d.]+) MiB(?:（(Xet 加速|Xet \+ HTTP 并行)）)?$/,
+    format: (m, loc) => {
+      const [, gib, sec, spd, reused, backend] = m;
+      const backendLabel = (targetLoc: string): string => {
+        if (!backend) return "";
+        const isMixed = backend.includes("HTTP");
+        switch (targetLoc) {
+          case "en-US":
+            return isMixed ? " (Xet + HTTP parallel)" : " (Xet accelerated)";
+          case "zh-TW":
+            return isMixed ? "（Xet + HTTP 並行）" : "（Xet 加速）";
+          case "zh-HK":
+            return isMixed ? "（Xet + HTTP 並行）" : "（Xet 加速）";
+          case "ja-JP":
+            return isMixed ? "（Xet + HTTP 並列）" : "（Xet 高速化）";
+          case "ko-KR":
+            return isMixed ? " (Xet + HTTP 병렬)" : " (Xet 가속)";
+          default:
+            return "";
+        }
+      };
+      switch (loc) {
+        case "en-US":
+          return `All files verified: ${gib} GiB in ${sec}s (avg ${spd} MiB/s; resumed ${reused} MiB)${backendLabel(loc)}`;
+        case "zh-TW":
+          return `所有檔案已驗證：${gib} GiB，耗時 ${sec} 秒，平均傳輸 ${spd} MiB/s；重複使用 ${reused} MiB${backendLabel(loc)}`;
+        case "zh-HK":
+          return `全部檔案已驗證：${gib} GiB，用時 ${sec} 秒，平均傳輸 ${spd} MiB/s；複用 ${reused} MiB${backendLabel(loc)}`;
+        case "ja-JP":
+          return `全ファイル検証完了: ${gib} GiB、所要 ${sec} 秒、平均 ${spd} MiB/s（再利用 ${reused} MiB）${backendLabel(loc)}`;
+        case "ko-KR":
+          return `모든 파일 검증 완료: ${gib} GiB, ${sec}초 소요, 평균 ${spd} MiB/s (재사용 ${reused} MiB)${backendLabel(loc)}`;
         default:
           return m[0];
       }
@@ -9969,20 +10162,21 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^模型 (\d+)\/(\d+) · (.+?) · ([\d.]+) GiB$/,
+    re: /^模型 (\d+)\/(\d+) · (.+?) · ([\d.]+) GiB(?:（(Xet)）)?$/,
     format: (m, loc) => {
-      const [, idx, total, name, gib] = m;
+      const [, idx, total, name, gib, xet] = m;
+      const suffix = xet ? " (Xet)" : "";
       switch (loc) {
         case "en-US":
-          return `Model ${idx}/${total} · ${name} · ${gib} GiB`;
+          return `Model ${idx}/${total} · ${name} · ${gib} GiB${suffix}`;
         case "zh-TW":
-          return `模型 ${idx}/${total} · ${name} · ${gib} GiB`;
+          return `模型 ${idx}/${total} · ${name} · ${gib} GiB${xet ? "（Xet）" : ""}`;
         case "zh-HK":
-          return `模型 ${idx}/${total} · ${name} · ${gib} GiB`;
+          return `模型 ${idx}/${total} · ${name} · ${gib} GiB${xet ? "（Xet）" : ""}`;
         case "ja-JP":
-          return `モデル ${idx}/${total} · ${name} · ${gib} GiB`;
+          return `モデル ${idx}/${total} · ${name} · ${gib} GiB${suffix}`;
         case "ko-KR":
-          return `모델 ${idx}/${total} · ${name} · ${gib} GiB`;
+          return `모델 ${idx}/${total} · ${name} · ${gib} GiB${suffix}`;
         default:
           return m[0];
       }
@@ -10049,20 +10243,38 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^工作流权重全部已验证：([\d.]+) GiB，用时 ([\d.]+) 秒，平均传输 ([\d.]+) MiB\/s；复用 ([\d.]+) MiB$/,
+    re: /^工作流权重全部已验证：([\d.]+) GiB，用时 ([\d.]+) 秒，平均传输 ([\d.]+) MiB\/s；复用 ([\d.]+) MiB(?:（(Xet 加速|Xet \+ HTTP 并行)）)?$/,
     format: (m, loc) => {
-      const [, gib, sec, speed, reused] = m;
+      const [, gib, sec, speed, reused, backend] = m;
+      const backendLabel = (targetLoc: string): string => {
+        if (!backend) return "";
+        const isMixed = backend.includes("HTTP");
+        switch (targetLoc) {
+          case "en-US":
+            return isMixed ? " (Xet + HTTP parallel)" : " (Xet accelerated)";
+          case "zh-TW":
+            return isMixed ? "（Xet + HTTP 並行）" : "（Xet 加速）";
+          case "zh-HK":
+            return isMixed ? "（Xet + HTTP 並行）" : "（Xet 加速）";
+          case "ja-JP":
+            return isMixed ? "（Xet + HTTP 並列）" : "（Xet 高速化）";
+          case "ko-KR":
+            return isMixed ? " (Xet + HTTP 병렬)" : " (Xet 가속)";
+          default:
+            return "";
+        }
+      };
       switch (loc) {
         case "en-US":
-          return `All workflow weights verified: ${gib} GiB in ${sec}s, avg ${speed} MiB/s; reused ${reused} MiB`;
+          return `All workflow weights verified: ${gib} GiB in ${sec}s, avg ${speed} MiB/s; reused ${reused} MiB${backendLabel(loc)}`;
         case "zh-TW":
-          return `工作流程權重全部驗證完成：${gib} GiB，耗時 ${sec} 秒，平均傳輸 ${speed} MiB/s；重複使用 ${reused} MiB`;
+          return `工作流程權重全部驗證完成：${gib} GiB，耗時 ${sec} 秒，平均傳輸 ${speed} MiB/s；重複使用 ${reused} MiB${backendLabel(loc)}`;
         case "zh-HK":
-          return `工作流權重全部已驗證：${gib} GiB，用時 ${sec} 秒，平均傳輸 ${speed} MiB/s；複用 ${reused} MiB`;
+          return `工作流權重全部已驗證：${gib} GiB，用時 ${sec} 秒，平均傳輸 ${speed} MiB/s；複用 ${reused} MiB${backendLabel(loc)}`;
         case "ja-JP":
-          return `すべてのワークフロー重みを検証しました: ${gib} GiB（所要 ${sec} 秒、平均 ${speed} MiB/s、再利用 ${reused} MiB）`;
+          return `すべてのワークフロー重みを検証しました: ${gib} GiB（所要 ${sec} 秒、平均 ${speed} MiB/s、再利用 ${reused} MiB）${backendLabel(loc)}`;
         case "ko-KR":
-          return `워크플로 가중치 전체 검증 완료: ${gib} GiB, 소요 ${sec}초, 평균 ${speed} MiB/s, 재사용 ${reused} MiB`;
+          return `워크플로 가중치 전체 검증 완료: ${gib} GiB, 소요 ${sec}초, 평균 ${speed} MiB/s, 재사용 ${reused} MiB${backendLabel(loc)}`;
         default:
           return m[0];
       }

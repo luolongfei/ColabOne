@@ -184,3 +184,868 @@ def test_cached_bytes_returns_zero_for_oversized_partial_without_meta(tmp_path):
     assert cached_bytes(part, 1024, digest, 512) == 0
     part.write_bytes(b"x" * 512)
     assert cached_bytes(part, 1024, digest, 512) == 512
+
+
+def test_streaming_prefix_hasher_out_of_order_and_resumed(tmp_path):
+    from server.download import ColabOnePrefixHasher
+
+    payload = bytes((i * 37) % 256 for i in range(4096))
+    part = tmp_path / "model.gguf.part"
+    part.write_bytes(b"\x00" * len(payload))
+    # Pre-populate chunk 0 as resumed on disk.
+    with part.open("r+b") as handle:
+        handle.seek(0)
+        handle.write(payload[0:1024])
+    task = ColabOneTask("download")
+    hasher = ColabOnePrefixHasher(part, len(payload), 1024, {0}, task).start()
+    # Write chunks 3, 2, 1 out of order while background hasher waits on chunk 1.
+    for idx in (3, 2, 1):
+        with part.open("r+b") as handle:
+            handle.seek(idx * 1024)
+            handle.write(payload[idx * 1024 : (idx + 1) * 1024])
+        hasher.mark_ready(idx)
+    assert hasher.finish() == hashlib.sha256(payload).hexdigest()
+
+
+def test_multi_file_balanced_concurrency_and_async_verification(tmp_path):
+    from server.download import ColabOneDownloadItem, download_files_parallel
+
+    payloads = {
+        "/shard1.gguf": bytes((i * 13 + 1) % 256 for i in range(8192)),
+        "/shard2.gguf": bytes((i * 17 + 2) % 256 for i in range(8192)),
+        "/shard3.gguf": bytes((i * 19 + 3) % 256 for i in range(8192)),
+    }
+    lock = threading.Lock()
+    state = {
+        "active_conns": 0,
+        "peak_conns": 0,
+        "active_paths": {},
+        "peak_concurrent_files": 0,
+    }
+
+    class MultiHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            data = payloads.get(self.path)
+            if data is None:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+
+        def do_GET(self):
+            data = payloads.get(self.path)
+            if data is None:
+                self.send_error(404)
+                return
+            start, end = map(int, self.headers["Range"][6:].split("-"))
+            with lock:
+                state["active_conns"] += 1
+                state["peak_conns"] = max(state["peak_conns"], state["active_conns"])
+                state["active_paths"][self.path] = state["active_paths"].get(self.path, 0) + 1
+                state["peak_concurrent_files"] = max(
+                    state["peak_concurrent_files"],
+                    sum(1 for cnt in state["active_paths"].values() if cnt > 0),
+                )
+            try:
+                time.sleep(0.025)
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                self.send_header("Content-Length", str(end - start + 1))
+                self.end_headers()
+                self.wfile.write(data[start : end + 1])
+            finally:
+                with lock:
+                    state["active_conns"] -= 1
+                    state["active_paths"][self.path] -= 1
+
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 128
+
+    srv = Server(("127.0.0.1", 0), MultiHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        verified: list[str] = []
+        items = []
+        for idx, (path_key, data) in enumerate(payloads.items(), 1):
+            name = path_key.lstrip("/")
+            target = tmp_path / name
+            items.append(
+                ColabOneDownloadItem(
+                    url=f"http://127.0.0.1:{srv.server_port}{path_key}",
+                    headers={},
+                    partial=target.with_name(name + ".part"),
+                    target=target,
+                    size=len(data),
+                    sha256=hashlib.sha256(data).hexdigest(),
+                    display_name=name,
+                    index=idx,
+                    file_count=len(payloads),
+                    on_verified=lambda n=name: verified.append(n),
+                )
+            )
+        task = ColabOneTask("download")
+        task.transfer = ColabOneTransfer(sum(len(v) for v in payloads.values()), 6)
+        task.transfer.count = len(items)
+        download_files_parallel(
+            items,
+            task,
+            threads=6,
+            max_concurrent_files=3,
+            chunk=1024,
+            retry_delay=0.001,
+            enable_xet=False,
+        )
+        assert state["peak_concurrent_files"] >= 2
+        assert 1 < state["peak_conns"] <= 6
+        assert sorted(verified) == ["shard1.gguf", "shard2.gguf", "shard3.gguf"]
+        for path_key, data in payloads.items():
+            target = tmp_path / path_key.lstrip("/")
+            assert target.read_bytes() == data
+            assert not target.with_name(target.name + ".part").exists()
+        snap = task.transfer.snapshot()
+        assert snap["completed_files"] == 3
+        assert snap["downloaded_bytes"] == sum(len(v) for v in payloads.values())
+        assert snap["connections"] == 0
+    finally:
+        srv.shutdown()
+        th.join()
+        srv.server_close()
+
+
+def test_cdn_redirect_pre_resolution_strips_auth_cross_origin(tmp_path):
+    from server.download import ColabOneDownloadItem, download_files_parallel
+
+    payload = bytes((i * 29) % 256 for i in range(4096))
+    cdn_auth_headers: list[str | None] = []
+    origin_head_auth: list[str | None] = []
+
+    class CdnHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            cdn_auth_headers.append(self.headers.get("Authorization"))
+            start, end = map(int, self.headers["Range"][6:].split("-"))
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.end_headers()
+            self.wfile.write(payload[start : end + 1])
+
+    cdn_srv = ThreadingHTTPServer(("127.0.0.1", 0), CdnHandler)
+    cdn_th = threading.Thread(target=cdn_srv.serve_forever, daemon=True)
+    cdn_th.start()
+
+    class OriginHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            origin_head_auth.append(self.headers.get("Authorization"))
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{cdn_srv.server_port}/signed/model.gguf")
+            self.end_headers()
+
+    origin_srv = ThreadingHTTPServer(("127.0.0.1", 0), OriginHandler)
+    origin_th = threading.Thread(target=origin_srv.serve_forever, daemon=True)
+    origin_th.start()
+    try:
+        target = tmp_path / "model.gguf"
+        item = ColabOneDownloadItem(
+            url=f"http://127.0.0.1:{origin_srv.server_port}/org/repo/resolve/rev/model.gguf",
+            headers={"Authorization": "Bearer hf_test_secret_token"},
+            partial=tmp_path / "model.gguf.part",
+            target=target,
+            size=len(payload),
+            sha256=hashlib.sha256(payload).hexdigest(),
+            display_name="model.gguf",
+            index=1,
+            file_count=1,
+        )
+        task = ColabOneTask("download")
+        task.transfer = ColabOneTransfer(len(payload), 4)
+        task.transfer.count = 1
+        download_files_parallel(
+            [item], task, threads=4, chunk=1024, retry_delay=0.001, enable_xet=False
+        )
+        assert target.read_bytes() == payload
+        assert origin_head_auth == ["Bearer hf_test_secret_token"]
+        assert cdn_auth_headers and all(h is None for h in cdn_auth_headers)
+    finally:
+        origin_srv.shutdown()
+        origin_th.join()
+        origin_srv.server_close()
+        cdn_srv.shutdown()
+        cdn_th.join()
+        cdn_srv.server_close()
+
+
+def test_xet_multi_file_streaming_and_partial_fallback_to_http(tmp_path, monkeypatch):
+    from server import download as dl_mod
+    from server.download import ColabOneDownloadItem, download_files_parallel
+
+    payload_ok = bytes((i * 11 + 5) % 256 for i in range(4096))
+    payload_fb = bytes((i * 23 + 7) % 256 for i in range(4096))
+    hash_ok = "a" * 64
+    hash_fb = "b" * 64
+    http_ranges_requested: dict[str, list[tuple[int, int]]] = {}
+    xet_config_seen: dict[str, object] = {}
+    xet_active = {"now": 0, "peak": 0}
+    xet_lock = threading.Lock()
+
+    class HubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            if self.path == "/f1.gguf":
+                self.send_response(302)
+                self.send_header("X-Xet-Hash", hash_ok)
+                self.send_header("Link", '</api/xet-read-token>; rel="xet-auth"')
+                self.send_header("Location", "/f1.gguf")
+                self.end_headers()
+            elif self.path == "/f2.gguf":
+                self.send_response(302)
+                self.send_header("X-Xet-Hash", hash_fb)
+                self.send_header("X-Xet-Refresh-Route", "/api/xet-read-token")
+                self.send_header("Location", "/f2.gguf")
+                self.end_headers()
+            else:
+                self.send_error(404)
+
+        def do_GET(self):
+            if self.path == "/api/xet-read-token":
+                self.send_response(200)
+                self.send_header("X-Xet-Cas-Url", "https://cas.xethub.hf.co")
+                self.send_header("X-Xet-Access-Token", "xet_jwt_token")
+                self.send_header("X-Xet-Token-Expiration", str(int(time.time()) + 3600))
+                self.end_headers()
+                return
+            data = payload_ok if self.path == "/f1.gguf" else payload_fb
+            start, end = map(int, self.headers["Range"][6:].split("-"))
+            http_ranges_requested.setdefault(self.path, []).append((start, end))
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.end_headers()
+            self.wfile.write(data[start : end + 1])
+
+    class FakeXetConfig:
+        def __init__(self, vals=None):
+            self.vals = dict(vals or {})
+
+        def with_config(self, key_or_map, value=None):
+            nxt = dict(self.vals)
+            if isinstance(key_or_map, dict):
+                nxt.update(key_or_map)
+            else:
+                nxt[key_or_map] = value
+            return FakeXetConfig(nxt)
+
+    class FakeXetFileInfo:
+        def __init__(self, file_hash, file_size=None):
+            self.hash = file_hash
+            self.file_size = file_size
+
+    class FakeStream:
+        def __init__(self, file_hash: str):
+            self.file_hash = file_hash
+            self.cancelled = False
+
+        def cancel(self):
+            self.cancelled = True
+
+        def __iter__(self):
+            with xet_lock:
+                xet_active["now"] += 1
+                xet_active["peak"] = max(xet_active["peak"], xet_active["now"])
+            try:
+                if self.file_hash == hash_ok:
+                    for pos in range(0, len(payload_ok), 1024):
+                        time.sleep(0.02)
+                        yield payload_ok[pos : pos + 1024]
+                else:
+                    # Emit 2 full chunks (2048 bytes), then simulate transient CAS drop.
+                    yield payload_fb[0:1024]
+                    time.sleep(0.02)
+                    yield payload_fb[1024:2048]
+                    raise RuntimeError("simulated CAS drop")
+            finally:
+                with xet_lock:
+                    xet_active["now"] -= 1
+
+    class FakeStreamGroup:
+        def download_stream(self, file_info, start=None, end=None):
+            return FakeStream(file_info.hash)
+
+        def abort(self):
+            pass
+
+        def finish(self):
+            pass
+
+    class FakeXetSession:
+        def __init__(self, config=None):
+            if config is not None:
+                xet_config_seen.update(config.vals)
+
+        def new_download_stream_group(self, **kwargs):
+            return FakeStreamGroup()
+
+    fake_xet = type(
+        "FakeHfXet",
+        (),
+        {
+            "XetConfig": FakeXetConfig,
+            "XetSession": FakeXetSession,
+            "XetFileInfo": FakeXetFileInfo,
+        },
+    )()
+
+    monkeypatch.setattr(dl_mod, "_import_hf_xet", lambda: fake_xet)
+    monkeypatch.setattr(dl_mod, "_has_xet_incompatible_env", lambda env=None: False)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), HubHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        items = [
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/f1.gguf",
+                headers={},
+                partial=tmp_path / "f1.gguf.part",
+                target=tmp_path / "f1.gguf",
+                size=len(payload_ok),
+                sha256=hashlib.sha256(payload_ok).hexdigest(),
+                display_name="f1.gguf",
+                index=1,
+                file_count=2,
+            ),
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/f2.gguf",
+                headers={},
+                partial=tmp_path / "f2.gguf.part",
+                target=tmp_path / "f2.gguf",
+                size=len(payload_fb),
+                sha256=hashlib.sha256(payload_fb).hexdigest(),
+                display_name="f2.gguf",
+                index=2,
+                file_count=2,
+            ),
+        ]
+        task = ColabOneTask("download")
+        task.transfer = ColabOneTransfer(len(payload_ok) + len(payload_fb), 8)
+        task.transfer.count = 2
+        download_files_parallel(
+            items,
+            task,
+            threads=8,
+            max_concurrent_files=2,
+            chunk=1024,
+            retry_delay=0.001,
+            enable_xet=True,
+        )
+        assert (tmp_path / "f1.gguf").read_bytes() == payload_ok
+        assert (tmp_path / "f2.gguf").read_bytes() == payload_fb
+        assert xet_active["peak"] >= 2
+        assert xet_config_seen.get("telemetry.enabled") is False
+        assert xet_config_seen.get("chunk_cache.size_bytes") == 0
+        # f1 completed purely via Xet; f2 resumed via HTTP ONLY for chunks 2 and 3 (2048..4095).
+        assert "/f1.gguf" not in http_ranges_requested
+        assert sorted(http_ranges_requested.get("/f2.gguf", [])) == [
+            (2048, 3071),
+            (3072, 4095),
+        ]
+        assert task.transfer.snapshot()["backend"] == "mixed"
+        assert any("自动回退 HTTP 多文件分块续传" in line["message"] for line in task.logs)
+    finally:
+        srv.shutdown()
+        th.join()
+        srv.server_close()
+
+
+def test_parse_xet_target_rejects_cross_origin_refresh_route():
+    from server.download import _parse_xet_target_from_response
+
+    fake_resp = type(
+        "Resp",
+        (),
+        {
+            "headers": {
+                "X-Xet-Hash": "c" * 64,
+                "X-Xet-Refresh-Route": "https://evil.example.com/steal-token",
+            },
+            "links": {},
+        },
+    )()
+    assert (
+        _parse_xet_target_from_response(
+            fake_resp, "https://huggingface.co/org/repo/resolve/main/model.gguf"
+        )
+        is None
+    )
+
+
+def test_runtime_multi_file_download_incremental_receipt_and_fast_resume(
+    tmp_path, monkeypatch
+):
+    from common.models import ModelSpec
+    from server import download as dl_mod
+    from server.runtime import ColabOneRuntime
+
+    p1 = b"shard-one-payload-0123456789"
+    p2 = b"shard-two-payload-abcdefghij"
+    h1 = hashlib.sha256(p1).hexdigest()
+    h2 = hashlib.sha256(p2).hexdigest()
+
+    spec = ModelSpec(
+        id="multi-shard-model",
+        name="Multi Shard",
+        files=[
+            {
+                "repo": "org/multi",
+                "revision": "a" * 40,
+                "path": "shard-00001-of-00002.gguf",
+                "size": len(p1),
+                "sha256": h1,
+                "role": "model",
+            },
+            {
+                "repo": "org/multi",
+                "revision": "a" * 40,
+                "path": "shard-00002-of-00002.gguf",
+                "size": len(p2),
+                "sha256": h2,
+                "role": "shard",
+            },
+        ],
+    )
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+    (catalog / "presets.json").write_text(
+        json.dumps([spec.model_dump()]), encoding="utf-8"
+    )
+    rt = ColabOneRuntime(tmp_path / "root", catalog)
+
+    fail_second = {"fail": True}
+
+    class FakeResp:
+        def __init__(self, body: bytes):
+            self.status_code = 200
+            self.headers = {"Content-Length": str(len(body))}
+            self._body = body
+
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, _chunk_size):
+            yield self._body
+
+        def close(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeHttp:
+        def get(self, url, **kwargs):
+            if "00001-of-00002" in url:
+                return FakeResp(p1)
+            if fail_second["fail"]:
+                raise OSError("temporary network drop on shard 2")
+            return FakeResp(p2)
+
+    rt.http = FakeHttp()
+    monkeypatch.setattr(dl_mod, "is_xet_available", lambda env=None: False)
+
+    # First run: shard 1 succeeds and writes incremental verified.json; shard 2 fails.
+    task1 = ColabOneTask("download", spec.id)
+    with pytest.raises(RuntimeError):
+        rt._download(task1, spec, "", threads=16)
+
+    model_dir = rt.models_dir / spec.id
+    assert (model_dir / "shard-00001-of-00002.gguf").read_bytes() == p1
+    partial_receipt = json.loads((model_dir / "verified.json").read_text(encoding="utf-8"))
+    assert partial_receipt.get("shard-00001-of-00002.gguf") == h1
+    assert not rt.installed(spec)
+
+    # Second run: shard 1 is fast-skipped via verified.json without re-hashing!
+    fail_second["fail"] = False
+    sha_calls: list[str] = []
+    orig_sha = rt.sha256
+    monkeypatch.setattr(
+        rt, "sha256", lambda path, task=None: (sha_calls.append(path.name), orig_sha(path, task))[1]
+    )
+    task2 = ColabOneTask("download", spec.id)
+    rt._download(task2, spec, "", threads=16)
+    assert rt.installed(spec)
+    assert (model_dir / "shard-00002-of-00002.gguf").read_bytes() == p2
+    assert "shard-00001-of-00002.gguf" not in sha_calls
+
+
+def test_comfy_pack_manager_concurrent_model_downloads(tmp_path, monkeypatch):
+    from server import download as dl_mod
+    from server.comfy_packs import ColabOneComfyPackManager
+    from server.runtime import ColabOneRuntime
+
+    w1 = b"comfy-weight-one-" * 200
+    w2 = b"comfy-weight-two-" * 200
+    h1 = hashlib.sha256(w1).hexdigest()
+    h2 = hashlib.sha256(w2).hexdigest()
+
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+    (catalog / "presets.json").write_text("[]", encoding="utf-8")
+    rt = ColabOneRuntime(tmp_path / "root", catalog)
+
+    lock = threading.Lock()
+    active = {"now": 0, "peak": 0}
+
+    class FakeResp:
+        def __init__(self, body: bytes):
+            self.status_code = 200
+            self.headers = {"Content-Length": str(len(body))}
+            self._body = body
+
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, _chunk_size):
+            with lock:
+                active["now"] += 1
+                active["peak"] = max(active["peak"], active["now"])
+            try:
+                time.sleep(0.03)
+                yield self._body
+            finally:
+                with lock:
+                    active["now"] -= 1
+
+        def close(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeHttp:
+        def get(self, url, **kwargs):
+            return FakeResp(w1 if "dit.safetensors" in url else w2)
+
+    rt.http = FakeHttp()
+    monkeypatch.setattr(dl_mod, "is_xet_available", lambda env=None: False)
+
+    mgr = ColabOneComfyPackManager(
+        rt, tmp_path / "comfy_install", tmp_path / "comfy_models"
+    )
+    models = [
+        {
+            "repo": "org/comfy-pack",
+            "revision": "a" * 40,
+            "path": "dit.safetensors",
+            "target_dir": "diffusion_models",
+            "filename": "dit.safetensors",
+            "size": len(w1),
+            "sha256": h1,
+        },
+        {
+            "repo": "org/comfy-pack",
+            "revision": "a" * 40,
+            "path": "vae.safetensors",
+            "target_dir": "vae",
+            "filename": "vae.safetensors",
+            "size": len(w2),
+            "sha256": h2,
+        },
+    ]
+    task = ColabOneTask("comfyui_run")
+    mgr._ensure_models(task, models, progress_range=(0.0, 0.5))
+    assert active["peak"] >= 2
+    assert mgr.is_model_verified(models[0])
+    assert mgr.is_model_verified(models[1])
+    assert task.transfer is None
+
+
+def test_multi_file_range_unsupported_fallback_does_not_abort_sibling_file(tmp_path):
+    from server.download import ColabOneDownloadItem, download_files_parallel
+
+    p_no_range = bytes((i * 7 + 1) % 256 for i in range(4096))
+    p_range = bytes((i * 13 + 3) % 256 for i in range(4096))
+
+    class MixedRangeHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def do_GET(self):
+            if self.path == "/norange.gguf":
+                time.sleep(0.02)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(p_no_range)))
+                self.end_headers()
+                try:
+                    self.wfile.write(p_no_range)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+            if self.path == "/range.gguf":
+                start, end = map(int, self.headers["Range"][6:].split("-"))
+                time.sleep(0.015)
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(p_range)}")
+                self.send_header("Content-Length", str(end - start + 1))
+                self.end_headers()
+                self.wfile.write(p_range[start : end + 1])
+                return
+            self.send_error(404)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), MixedRangeHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        items = [
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/norange.gguf",
+                headers={},
+                partial=tmp_path / "norange.gguf.part",
+                target=tmp_path / "norange.gguf",
+                size=len(p_no_range),
+                sha256=hashlib.sha256(p_no_range).hexdigest(),
+                display_name="norange.gguf",
+                index=1,
+                file_count=2,
+            ),
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/range.gguf",
+                headers={},
+                partial=tmp_path / "range.gguf.part",
+                target=tmp_path / "range.gguf",
+                size=len(p_range),
+                sha256=hashlib.sha256(p_range).hexdigest(),
+                display_name="range.gguf",
+                index=2,
+                file_count=2,
+            ),
+        ]
+        task = ColabOneTask("download")
+        task.transfer = ColabOneTransfer(len(p_no_range) + len(p_range), 8)
+        task.transfer.count = 2
+        download_files_parallel(
+            items,
+            task,
+            threads=8,
+            max_concurrent_files=2,
+            chunk=1024,
+            retry_delay=0.001,
+            enable_xet=False,
+        )
+        assert (tmp_path / "norange.gguf").read_bytes() == p_no_range
+        assert (tmp_path / "range.gguf").read_bytes() == p_range
+        assert any("自动切换为单连接下载" in line["message"] for line in task.logs)
+    finally:
+        srv.shutdown()
+        th.join()
+        srv.server_close()
+
+
+def test_signed_cdn_url_expiry_concurrent_reprobe_recovers_all_workers(tmp_path):
+    from server.download import ColabOneDownloadItem, download_files_parallel
+
+    payload = bytes((i * 31 + 9) % 256 for i in range(4096))
+    lock = threading.Lock()
+    head_calls = [0]
+
+    class CdnHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/v1/model.gguf":
+                time.sleep(0.02)
+                self.send_error(403)
+                return
+            if self.path == "/v2/model.gguf":
+                start, end = map(int, self.headers["Range"][6:].split("-"))
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                self.send_header("Content-Length", str(end - start + 1))
+                self.end_headers()
+                self.wfile.write(payload[start : end + 1])
+                return
+            self.send_error(404)
+
+    cdn_srv = ThreadingHTTPServer(("127.0.0.1", 0), CdnHandler)
+    cdn_th = threading.Thread(target=cdn_srv.serve_forever, daemon=True)
+    cdn_th.start()
+
+    class OriginHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            with lock:
+                head_calls[0] += 1
+                n = head_calls[0]
+            version = "v1" if n == 1 else "v2"
+            self.send_response(302)
+            self.send_header(
+                "Location", f"http://127.0.0.1:{cdn_srv.server_port}/{version}/model.gguf"
+            )
+            self.end_headers()
+
+    origin_srv = ThreadingHTTPServer(("127.0.0.1", 0), OriginHandler)
+    origin_th = threading.Thread(target=origin_srv.serve_forever, daemon=True)
+    origin_th.start()
+    try:
+        target = tmp_path / "model.gguf"
+        item = ColabOneDownloadItem(
+            url=f"http://127.0.0.1:{origin_srv.server_port}/org/repo/resolve/rev/model.gguf",
+            headers={"Authorization": "Bearer hf_test_token_12345"},
+            partial=tmp_path / "model.gguf.part",
+            target=target,
+            size=len(payload),
+            sha256=hashlib.sha256(payload).hexdigest(),
+            display_name="model.gguf",
+            index=1,
+            file_count=1,
+        )
+        task = ColabOneTask("download")
+        task.transfer = ColabOneTransfer(len(payload), 4)
+        task.transfer.count = 1
+        download_files_parallel(
+            [item], task, threads=4, chunk=1024, retry_delay=0.001, enable_xet=False
+        )
+        assert target.read_bytes() == payload
+        # Single-flight reprobe: 1 initial HEAD + 1 refresh HEAD even with 4 concurrent 403s.
+        assert head_calls[0] == 2
+    finally:
+        origin_srv.shutdown()
+        origin_th.join()
+        origin_srv.server_close()
+        cdn_srv.shutdown()
+        cdn_th.join()
+        cdn_srv.server_close()
+
+
+def test_xet_post_verify_callback_error_never_triggers_http_redownload(
+    tmp_path, monkeypatch
+):
+    from server import download as dl_mod
+    from server.download import ColabOneDownloadItem, download_files_parallel
+
+    payload = b"verified-xet-bytes-0123456789"
+    http_get_hits = [0]
+
+    class HubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            self.send_response(302)
+            self.send_header("X-Xet-Hash", "d" * 64)
+            self.send_header("X-Xet-Refresh-Route", "/api/xet-read-token")
+            self.send_header("Location", "/model.gguf")
+            self.end_headers()
+
+        def do_GET(self):
+            if self.path == "/api/xet-read-token":
+                self.send_response(200)
+                self.send_header("X-Xet-Cas-Url", "https://cas.xethub.hf.co")
+                self.send_header("X-Xet-Access-Token", "tok")
+                self.send_header("X-Xet-Token-Expiration", str(int(time.time()) + 3600))
+                self.end_headers()
+                return
+            http_get_hits[0] += 1
+            self.send_error(500)
+
+    class FakeCfg:
+        def with_config(self, *_a, **_k):
+            return self
+
+    class FakeInfo:
+        def __init__(self, h, s=None):
+            self.hash, self.file_size = h, s
+
+    class FakeGroup:
+        def download_stream(self, _info, **_k):
+            return iter([payload])
+
+        def abort(self):
+            pass
+
+        def finish(self):
+            pass
+
+    class FakeSess:
+        def __init__(self, config=None):
+            pass
+
+        def new_download_stream_group(self, **_k):
+            return FakeGroup()
+
+    monkeypatch.setattr(
+        dl_mod,
+        "_import_hf_xet",
+        lambda: type(
+            "FakeXet",
+            (),
+            {"XetConfig": FakeCfg, "XetSession": FakeSess, "XetFileInfo": FakeInfo},
+        )(),
+    )
+    monkeypatch.setattr(dl_mod, "_has_xet_incompatible_env", lambda env=None: False)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), HubHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        def failing_receipt():
+            raise OSError("simulated receipt disk full")
+
+        item = ColabOneDownloadItem(
+            url=f"http://127.0.0.1:{srv.server_port}/model.gguf",
+            headers={},
+            partial=tmp_path / "model.gguf.part",
+            target=tmp_path / "model.gguf",
+            size=len(payload),
+            sha256=hashlib.sha256(payload).hexdigest(),
+            display_name="model.gguf",
+            index=1,
+            file_count=1,
+            on_verified=failing_receipt,
+        )
+        task = ColabOneTask("download")
+        task.transfer = ColabOneTransfer(len(payload), 4)
+        task.transfer.count = 1
+        with pytest.raises(OSError, match="simulated receipt disk full"):
+            download_files_parallel(
+                [item], task, threads=4, chunk=1024, retry_delay=0.001, enable_xet=True
+            )
+        assert http_get_hits[0] == 0
+    finally:
+        srv.shutdown()
+        th.join()
+        srv.server_close()
+
+
+def test_format_exception_label_redacts_secrets():
+    from server.download import _format_exception_label
+
+    out = _format_exception_label(
+        RuntimeError("auth failed for Bearer secret_abc_123 and hf_SuperSecretToken99")
+    )
+    assert "secret_abc_123" not in out
+    assert "SuperSecretToken99" not in out
+    assert "Bearer ***" in out

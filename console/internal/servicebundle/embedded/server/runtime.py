@@ -59,7 +59,10 @@ from common.models import (
 from server.drive import ColabOneDrive
 from server.telemetry import ColabOneResourceSampler
 from server.download import (
+    ColabOneDownloadItem,
     ColabOneTransfer,
+    DEFAULT_MAX_CONCURRENT_FILES,
+    download_files_parallel,
     parallel_file,
     cached_bytes,
     metadata_path,
@@ -1567,94 +1570,143 @@ class ColabOneRuntime:
         )
         if free < remaining + 512 * 1024**2:
             raise RuntimeError("远端磁盘空间不足，请删除其他已下载模型")
-        receipt, done = {}, 0
+
+        receipt_path = directory / "verified.json"
+        if receipt_path.is_symlink():
+            raise ValueError("verified.json 不能是符号链接")
+        existing_receipt: dict[str, str] = {}
+        if receipt_path.exists():
+            try:
+                loaded_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_receipt, dict):
+                    existing_receipt = {
+                        str(k): str(v) for k, v in loaded_receipt.items()
+                    }
+            except (OSError, ValueError):
+                existing_receipt = {}
+
+        receipt: dict[str, str] = {}
+        receipt_lock = threading.Lock()
+        done = 0
+        skipped_files = 0
+        pending_items: list[ColabOneDownloadItem] = []
+        headers = {"Authorization": f"Bearer {clean_token}"} if clean_token else {}
+        stats = task.transfer
+
         for index, file in enumerate(model.files, 1):
             task.check()
             target = directory / file.path
             target.parent.mkdir(parents=True, exist_ok=True)
             partial = target.with_name(target.name + ".part")
-            stats = task.transfer
-            with stats.lock:
-                stats.file, stats.index = file.path, index
+            if target.is_dir() and not target.is_symlink():
+                raise ValueError(f"模型目标路径已存在同名目录：{file.path}")
             if (
                 target.exists()
+                and not target.is_symlink()
+                and target.is_file()
                 and target.stat().st_size == file.size
-                and self.sha256(target, task) == file.sha256
             ):
-                receipt[file.path] = file.sha256
-                done += file.size
-                with stats.lock:
-                    stats.downloaded = done
-                    stats.resumed += file.size
-                task.note(
-                    f"文件 {index}/{len(model.files)} 已存在且校验通过，跳过：{file.path}"
-                )
-                continue
-            # An invalid existing final file must not exempt this transfer from disk checks.
-            if target.exists():
+                already_verified = existing_receipt.get(file.path) == file.sha256
+                if not already_verified:
+                    with stats.lock:
+                        stats.file, stats.index = file.path, index
+                    already_verified = self.sha256(target, task) == file.sha256
+                if already_verified:
+                    with receipt_lock:
+                        receipt[file.path] = file.sha256
+                    done += file.size
+                    skipped_files += 1
+                    with stats.lock:
+                        stats.downloaded = done
+                        stats.resumed += file.size
+                        stats.completed_files = skipped_files
+                    if total > 0:
+                        task.update(progress=done / total)
+                    task.note(
+                        f"文件 {index}/{len(model.files)} 已存在且校验通过，跳过：{file.path}"
+                    )
+                    continue
                 target.unlink()
                 task.note("发现未通过校验的文件，重新下载", "warning")
-            required = max(0, file.size - cached_bytes(partial, file.size, file.sha256))
+            elif target.exists() or target.is_symlink():
+                target.unlink()
+                task.note("发现未通过校验的文件，重新下载", "warning")
+
+            url = f"https://huggingface.co/{file.repo}/resolve/{file.revision}/{quote(file.path)}"
+
+            def _make_on_verified(rel_path: str, digest: str):
+                def _record():
+                    with receipt_lock:
+                        receipt[rel_path] = digest
+                        atomic_json(receipt_path, dict(receipt))
+
+                return _record
+
+            pending_items.append(
+                ColabOneDownloadItem(
+                    url=url,
+                    headers=dict(headers),
+                    partial=partial,
+                    target=target,
+                    size=file.size,
+                    sha256=file.sha256,
+                    display_name=file.path,
+                    index=index,
+                    file_count=len(model.files),
+                    on_verified=_make_on_verified(file.path, file.sha256),
+                )
+            )
+
+        if receipt and receipt != existing_receipt:
+            with receipt_lock:
+                atomic_json(receipt_path, dict(receipt))
+
+        if pending_items:
+            with stats.lock:
+                stats.file = pending_items[0].display_name
+                stats.index = pending_items[0].index
+            # An invalid existing final file must not exempt this transfer from disk checks.
+            required = sum(
+                max(0, it.size - cached_bytes(it.partial, it.size, it.sha256))
+                for it in pending_items
+            )
             if shutil.disk_usage(directory).free < required + 512 * 1024**2:
                 raise RuntimeError("远端磁盘空间不足，请删除其他已下载模型")
-            task.update(message=file.path)
-            task.note(
-                f"文件 {index}/{len(model.files)} · {file.path} · {file.size / 1024**3:.2f} GiB"
+
+            custom_get = (
+                None if isinstance(self.http, requests.Session) else self.http.get
             )
-            headers = {"Authorization": f"Bearer {clean_token}"} if clean_token else {}
-            url = f"https://huggingface.co/{file.repo}/resolve/{file.revision}/{quote(file.path)}"
-            if file.size > CHUNK:
-                with stats.lock:
-                    resumed_before = stats.resumed
-                try:
-                    parallel_file(
-                        url,
-                        headers,
-                        partial,
-                        file.size,
-                        file.sha256,
-                        task,
-                        done,
-                        threads,
-                        get=None
-                        if isinstance(self.http, requests.Session)
-                        else self.http.get,
-                    )
-                except ColabOneRangeUnsupportedError:
-                    task.note("下载源忽略范围请求，自动切换为单连接下载", "warning")
-                    partial.unlink(missing_ok=True)
-                    metadata_path(partial).unlink(missing_ok=True)
-                    with stats.lock:
-                        stats.resumed = resumed_before
-                    self._download_single(url, headers, partial, file, task, done)
-            else:
-                self._download_single(url, headers, partial, file, task, done)
-            with stats.lock:
-                stats.phase = "verifying"
-            task.update(message="校验 SHA-256 · " + file.path)
-            task.note(f"文件 {index}/{len(model.files)} 传输完成，正在校验 SHA-256")
-            if (
-                partial.stat().st_size != file.size
-                or self.sha256(partial, task) != file.sha256
-            ):
-                partial.unlink(missing_ok=True)
-                metadata_path(partial).unlink(missing_ok=True)
-                raise RuntimeError("文件校验失败，请重新下载")
-            os.replace(partial, target)
-            metadata_path(partial).unlink(missing_ok=True)
-            receipt[file.path] = file.sha256
-            done += file.size
-            with stats.lock:
-                stats.downloaded = done
-            task.note(f"文件 {index}/{len(model.files)} 校验通过，已保存到远端")
+            download_files_parallel(
+                pending_items,
+                task,
+                done_initial=done,
+                completed_initial_files=skipped_files,
+                threads=threads,
+                max_concurrent_files=DEFAULT_MAX_CONCURRENT_FILES,
+                get=custom_get,
+                enable_xet=True,
+                file_label="文件",
+                abort_response_fn=lambda resp: _abort_response(resp),
+            )
+
         with task.transfer.lock:
+            task.transfer.downloaded = total
+            task.transfer.completed_files = len(model.files)
+            task.transfer.active_files = 0
+            task.transfer.verifying_files = 0
             elapsed = max(time.monotonic() - task.transfer.started, 0.1)
             received_bytes = task.transfer.received
             resumed_bytes = task.transfer.resumed
-        task.note(
-            f"全部文件已验证：{total / 1024**3:.2f} GiB，用时 {elapsed:.1f} 秒，平均传输 {received_bytes / elapsed / 1024**2:.1f} MiB/s；复用 {resumed_bytes / 1024**2:.1f} MiB"
+            backend_name = task.transfer.backend
+        backend_suffix = (
+            "（Xet 加速）"
+            if backend_name == "xet"
+            else ("（Xet + HTTP 并行）" if backend_name == "mixed" else "")
         )
-        atomic_json(directory / "verified.json", receipt)
+        task.note(
+            f"全部文件已验证：{total / 1024**3:.2f} GiB，用时 {elapsed:.1f} 秒，平均传输 {received_bytes / elapsed / 1024**2:.1f} MiB/s；复用 {resumed_bytes / 1024**2:.1f} MiB{backend_suffix}"
+        )
+        atomic_json(receipt_path, receipt)
 
     def _download_single(self, url, headers, partial, file, task, done):
         if partial.is_symlink():

@@ -25,6 +25,7 @@ Remote Colab control service dependencies (pinned with SHA-256 hashes in server/
 - requests 2.34.2 (https://github.com/psf/requests), Copyright 2019 Kenneth Reitz, Apache License, Version 2.0.
 - pydantic 2.14.4 (https://github.com/pydantic/pydantic), Copyright (c) 2017 to present Pydantic Services Inc. and individual contributors, MIT License.
 - httpx 0.29.0 (https://github.com/encode/httpx), Copyright (c) 2019, Encode OSS Ltd, BSD-3-Clause License.
+- hf-xet 1.8.2 (https://github.com/huggingface/xet-core), Copyright (c) Hugging Face Inc., Apache License, Version 2.0.
 - Pillow 13.0.0 (https://github.com/python-pillow/Pillow), Copyright (c) 2010 by Jeffrey 'Alex' Clark and contributors (with PIL portions Copyright (c) 1997-2011 by Secret Labs AB and Copyright (c) 1995-2011 by Fredrik Lundh and contributors), MIT-CMU License.
 See server/requirements.in, server/requirements.txt, and third_party/SOURCES.md.
 

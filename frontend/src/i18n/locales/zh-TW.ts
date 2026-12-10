@@ -747,7 +747,12 @@ export const zhTWMessages: ColabOneMessages = {
     "未掛載雲端硬碟時，釋放執行個體會清空未匯出的檔案；如需保留，請先匯出或至「設定」開啟自動掛載。",
   "device.downloadVerifying": "正在驗證 SHA-256",
   "device.downloadEta": "預估剩餘 {eta}",
+  "device.downloadEtaVerifying": "預估剩餘 {eta} · 背景驗證 {count} 個",
   "device.downloadMeta": "{conns} 個連線 · 檔案 {idx}/{total}",
+  "device.downloadMetaParallel": "{conns} 個連線 · 並行 {active} 個檔案 · 已完成 {done}/{total}",
+  "device.downloadParallelBadge": "並行 {active} · {done}/{total}",
+  "device.downloadBackendXet": "Xet",
+  "device.downloadBackendMixed": "Xet+HTTP",
   "device.releaseModalTitle": "選擇要停止的遠端執行個體",
   "device.releaseModalDesc":
     "勾選要停止的執行個體，未勾選的執行個體將繼續運作。已選執行個體上的模型檔案與未匯出內容將被清空。",

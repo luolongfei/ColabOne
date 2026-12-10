@@ -1654,6 +1654,19 @@ onUnmounted(() => {
                   v-if="modelRunningTask(model)!.download"
                   class="co-tabular co-muted"
                 >
+                  <template
+                    v-if="
+                      modelRunningTask(model)!.download!.backend === 'xet' ||
+                      modelRunningTask(model)!.download!.backend === 'mixed'
+                    "
+                  >
+                    {{
+                      modelRunningTask(model)!.download!.backend === "xet"
+                        ? t("device.downloadBackendXet")
+                        : t("device.downloadBackendMixed")
+                    }}
+                    ·
+                  </template>
                   {{
                     downloadSpeedMib(
                       modelRunningTask(model)!.download!.speed_bps,
@@ -1665,6 +1678,24 @@ onUnmounted(() => {
                   }}
                   /
                   {{ bytes(modelRunningTask(model)!.download!.total_bytes) }}
+                  <template
+                    v-if="
+                      (modelRunningTask(model)!.download!.active_files || 0) >
+                        1 && modelRunningTask(model)!.download!.file_count > 1
+                    "
+                  >
+                    ·
+                    {{
+                      t("device.downloadParallelBadge", {
+                        active:
+                          modelRunningTask(model)!.download!.active_files || 0,
+                        done:
+                          modelRunningTask(model)!.download!.completed_files ||
+                          0,
+                        total: modelRunningTask(model)!.download!.file_count,
+                      })
+                    }}
+                  </template>
                   <template
                     v-if="
                       modelRunningTask(model)!.download!.eta_seconds !== null &&

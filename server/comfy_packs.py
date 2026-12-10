@@ -42,11 +42,14 @@ import requests
 from common.comfyui import COMFY_MODEL_EXTENSIONS
 from common.files import atomic_json
 from server.download import (
+    ColabOneDownloadItem,
     ColabOneRangeUnsupportedError,
     ColabOneTransfer,
+    DEFAULT_MAX_CONCURRENT_FILES,
     ITER_CHUNK_BYTES,
     _abort_response,
     cached_bytes,
+    download_files_parallel,
     metadata_path,
     parallel_file,
     parse_retry_after,
@@ -3943,6 +3946,9 @@ class ColabOneComfyPackManager:
             )
 
             done = 0
+            skipped_files = 0
+            pending_items: list[ColabOneDownloadItem] = []
+
             for index, (ref, target) in enumerate(entries, 1):
                 task.check()
                 size = int(ref.get("size") or 0)
@@ -3962,19 +3968,20 @@ class ColabOneComfyPackManager:
                 if partial.is_dir():
                     raise ValueError(f"模型临时路径不能是目录：{partial.name}")
 
-                with stats.lock:
-                    stats.file = target.name
-                    stats.index = index
-
                 if self.is_model_verified(ref):
+                    with stats.lock:
+                        stats.file = target.name
+                        stats.index = index
                     try:
                         os.utime(target, None)
                     except OSError:
                         pass
                     done += size
+                    skipped_files += 1
                     with stats.lock:
                         stats.downloaded = done
                         stats.resumed += size
+                        stats.completed_files = skipped_files
                     if total > 0:
                         _set_task_attr(
                             task,
@@ -3997,9 +4004,11 @@ class ColabOneComfyPackManager:
                     ):
                         self._record_verified(target.parent, target.name, sha256)
                         done += size
+                        skipped_files += 1
                         with stats.lock:
                             stats.downloaded = done
                             stats.resumed += size
+                            stats.completed_files = skipped_files
                         if total > 0:
                             _set_task_attr(
                                 task,
@@ -4013,17 +4022,19 @@ class ColabOneComfyPackManager:
                     task.note(f"发现未通过校验的模型文件，重新下载：{target.name}", "warning")
 
                 url = f"https://huggingface.co/{repo}/resolve/{revision}/{quote(rel_path)}"
-                _set_task_attr(
-                    task, message=f"下载模型 {index}/{len(entries)} · {target.name}"
-                )
-                task.note(
-                    f"模型 {index}/{len(entries)} · {target.name} · {size / 1024**3:.2f} GiB"
-                )
-
-                with stats.lock:
-                    resumed_before = stats.resumed
-                try:
-                    if self.download_fn is not None:
+                if self.download_fn is not None:
+                    with stats.lock:
+                        stats.file = target.name
+                        stats.index = index
+                    _set_task_attr(
+                        task, message=f"下载模型 {index}/{len(entries)} · {target.name}"
+                    )
+                    task.note(
+                        f"模型 {index}/{len(entries)} · {target.name} · {size / 1024**3:.2f} GiB"
+                    )
+                    with stats.lock:
+                        resumed_before = stats.resumed
+                    try:
                         self._invoke_download_fn(
                             url=url,
                             headers=headers,
@@ -4036,84 +4047,121 @@ class ColabOneComfyPackManager:
                             model_ref=ref,
                             hf_token=clean_token,
                         )
-                    else:
-                        parallel_file(
+                    except ColabOneRangeUnsupportedError:
+                        task.note("下载源不支持分段请求，自动切换为单连接下载", "warning")
+                        partial.unlink(missing_ok=True)
+                        metadata_path(partial).unlink(missing_ok=True)
+                        with stats.lock:
+                            stats.resumed = resumed_before
+                        self._download_single(
                             url,
                             headers,
                             partial,
                             size,
-                            sha256,
                             task,
                             done,
-                            threads,
-                            get=custom_get,
                             progress_range=progress_range,
                         )
-                except ColabOneRangeUnsupportedError:
-                    task.note("下载源不支持分段请求，自动切换为单连接下载", "warning")
-                    partial.unlink(missing_ok=True)
-                    metadata_path(partial).unlink(missing_ok=True)
+
                     with stats.lock:
-                        stats.resumed = resumed_before
-                    self._download_single(
-                        url,
-                        headers,
-                        partial,
-                        size,
-                        task,
-                        done,
-                        progress_range=progress_range,
-                    )
+                        stats.phase = "verifying"
+                    _set_task_attr(task, message=f"校验 SHA-256 · {target.name}")
+                    task.note(f"模型 {index}/{len(entries)} 传输完成，正在校验 SHA-256")
 
-                with stats.lock:
-                    stats.phase = "verifying"
-                _set_task_attr(task, message=f"校验 SHA-256 · {target.name}")
-                task.note(f"模型 {index}/{len(entries)} 传输完成，正在校验 SHA-256")
-
-                verify_path = partial if partial.exists() else target
-                if (
-                    not verify_path.is_file()
-                    or verify_path.is_symlink()
-                    or verify_path.stat().st_size != size
-                    or _sha256_file(verify_path, task) != sha256
-                ):
-                    if partial.exists() and not partial.is_dir():
-                        partial.unlink(missing_ok=True)
-                    metadata_path(partial).unlink(missing_ok=True)
+                    verify_path = partial if partial.exists() else target
                     if (
-                        verify_path is target
-                        and target.exists()
-                        and not target.is_symlink()
-                        and not target.is_dir()
+                        not verify_path.is_file()
+                        or verify_path.is_symlink()
+                        or verify_path.stat().st_size != size
+                        or _sha256_file(verify_path, task) != sha256
                     ):
-                        target.unlink(missing_ok=True)
-                    raise RuntimeError(f"模型文件校验失败：{target.name}，请重新下载")
+                        if partial.exists() and not partial.is_dir():
+                            partial.unlink(missing_ok=True)
+                        metadata_path(partial).unlink(missing_ok=True)
+                        if (
+                            verify_path is target
+                            and target.exists()
+                            and not target.is_symlink()
+                            and not target.is_dir()
+                        ):
+                            target.unlink(missing_ok=True)
+                        raise RuntimeError(f"模型文件校验失败：{target.name}，请重新下载")
 
-                if verify_path is partial:
-                    os.replace(partial, target)
-                metadata_path(partial).unlink(missing_ok=True)
-                self._record_verified(target.parent, target.name, sha256)
-                done += size
-                with stats.lock:
-                    stats.downloaded = done
-                if total > 0:
-                    _set_task_attr(
-                        task,
-                        progress=_map_progress(done / total, progress_range),
+                    if verify_path is partial:
+                        os.replace(partial, target)
+                    metadata_path(partial).unlink(missing_ok=True)
+                    self._record_verified(target.parent, target.name, sha256)
+                    done += size
+                    skipped_files += 1
+                    with stats.lock:
+                        stats.downloaded = done
+                        stats.completed_files = skipped_files
+                    if total > 0:
+                        _set_task_attr(
+                            task,
+                            progress=_map_progress(done / total, progress_range),
+                        )
+                    task.note(
+                        f"模型 {index}/{len(entries)} 校验通过，已保存到远端：{target.name}"
                     )
-                task.note(
-                    f"模型 {index}/{len(entries)} 校验通过，已保存到远端：{target.name}"
+                else:
+                    def _make_record(subdir: Path, filename: str, expected_sha: str):
+                        return lambda: self._record_verified(
+                            subdir, filename, expected_sha
+                        )
+
+                    pending_items.append(
+                        ColabOneDownloadItem(
+                            url=url,
+                            headers=dict(headers),
+                            partial=partial,
+                            target=target,
+                            size=size,
+                            sha256=sha256,
+                            display_name=target.name,
+                            index=index,
+                            file_count=len(entries),
+                            on_verified=_make_record(target.parent, target.name, sha256),
+                        )
+                    )
+
+            if pending_items:
+                with stats.lock:
+                    stats.file = pending_items[0].display_name
+                    stats.index = pending_items[0].index
+                download_files_parallel(
+                    pending_items,
+                    task,
+                    done_initial=done,
+                    completed_initial_files=skipped_files,
+                    threads=threads,
+                    max_concurrent_files=DEFAULT_MAX_CONCURRENT_FILES,
+                    get=custom_get,
+                    progress_range=progress_range,
+                    enable_xet=True,
+                    file_label="模型",
+                    single_message_fn=lambda it: f"下载模型 {it.index}/{it.file_count} · {it.display_name}",
+                    verify_error_fn=lambda it: f"模型文件校验失败：{it.display_name}，请重新下载",
                 )
 
             elapsed = max(time.monotonic() - stats.started, 0.1)
             with stats.lock:
                 stats.phase = "completed"
                 stats.downloaded = total
+                stats.completed_files = len(entries)
+                stats.active_files = 0
+                stats.verifying_files = 0
                 received = stats.received
                 resumed = stats.resumed
+                backend_name = stats.backend
+            backend_suffix = (
+                "（Xet 加速）"
+                if backend_name == "xet"
+                else ("（Xet + HTTP 并行）" if backend_name == "mixed" else "")
+            )
             task.note(
                 f"工作流权重全部已验证：{total / 1024**3:.2f} GiB，用时 {elapsed:.1f} 秒，"
-                f"平均传输 {received / elapsed / 1024**2:.1f} MiB/s；复用 {resumed / 1024**2:.1f} MiB"
+                f"平均传输 {received / elapsed / 1024**2:.1f} MiB/s；复用 {resumed / 1024**2:.1f} MiB{backend_suffix}"
             )
             # Clear task.transfer upon successful download/verify completion so subsequent
             # rendering/TTS/ffmpeg stages never leak download state or log false download errors.

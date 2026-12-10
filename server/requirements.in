@@ -3,5 +3,6 @@ uvicorn==0.55.0
 requests==2.34.2
 pydantic==2.14.4
 httpx==0.29.0
+hf-xet==1.8.2
 
 Pillow==13.0.0

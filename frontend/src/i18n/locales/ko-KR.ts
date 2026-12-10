@@ -759,7 +759,12 @@ export const koKRMessages: ColabOneMessages = {
     "드라이브 미마운트 상태에서는 인스턴스 해제 시 내보내지 않은 파일이 삭제됩니다. 먼저 내보내거나 설정에서 자동 마운트를 켜세요.",
   "device.downloadVerifying": "SHA-256 무결성 검증 중",
   "device.downloadEta": "예상 남은 시간 {eta}",
+  "device.downloadEtaVerifying": "예상 남은 시간 {eta} · 검증 중 {count}개",
   "device.downloadMeta": "연결 {conns}개 · 파일 {idx}/{total}",
+  "device.downloadMetaParallel": "연결 {conns}개 · {active}개 병렬 · 완료 {done}/{total}",
+  "device.downloadParallelBadge": "병렬 {active} · {done}/{total}",
+  "device.downloadBackendXet": "Xet",
+  "device.downloadBackendMixed": "Xet+HTTP",
   "device.releaseModalTitle": "중지할 원격 인스턴스 선택",
   "device.releaseModalDesc":
     "중지할 인스턴스를 선택하세요. 선택하지 않은 인스턴스는 계속 실행됩니다. 중지된 인스턴스의 모델과 미저장 결과물은 삭제됩니다.",
