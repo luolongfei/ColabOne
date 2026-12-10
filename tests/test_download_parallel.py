@@ -1436,3 +1436,580 @@ def test_prefix_hasher_opens_files_with_o_binary_when_available(tmp_path, monkey
 
     assert len(seen_flags) == 2
     assert all((flags & expected_o_binary) == expected_o_binary for flags in seen_flags)
+
+
+def test_real_hf_xet_cancel_cleans_sparse_partial_and_crash_journal_prevents_corrupt_resume(
+    tmp_path, monkeypatch
+):
+    import os
+    from common.files import atomic_json
+    hf_xet = pytest.importorskip("hf_xet")
+    from server import download as dl_mod
+    from server.download import (
+        ColabOneDownloadItem,
+        ColabOneXetConnectionInfo,
+        cached_bytes,
+        download_files_parallel,
+        metadata_path,
+    )
+    from server.runtime import ColabOneCancelledError
+
+    cas_endpoint = f"local://{tmp_path / 'local_cas'}"
+    payload = os.urandom(96 * 1024 * 1024)
+    src = tmp_path / "src.gguf"
+    src.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+
+    seed_sess = hf_xet.XetSession(
+        hf_xet.XetConfig().with_config("telemetry.enabled", False)
+    )
+    with seed_sess.new_upload_commit(endpoint=cas_endpoint) as commit:
+        h1 = commit.start_upload_file(str(src))
+    xet_hash = h1.result().xet_info.hash
+
+    class HubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            self.send_response(302)
+            self.send_header("X-Xet-Hash", xet_hash)
+            self.send_header("Link", '</api/xet-read-token>; rel="xet-auth"')
+            self.send_header("Location", "/big.gguf")
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), HubHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        monkeypatch.setattr(dl_mod, "_has_xet_incompatible_env", lambda env=None: False)
+        monkeypatch.setattr(
+            dl_mod,
+            "_fetch_xet_connection_info",
+            lambda _sess, _route, _hdrs: ColabOneXetConnectionInfo(
+                endpoint=cas_endpoint,
+                access_token="offline_test_token",
+                expiration_unix_epoch=int(time.time()) + 3600,
+            ),
+        )
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        partial = out_dir / "big.gguf.part"
+        target = out_dir / "big.gguf"
+
+        # 1. Simulate a SIGKILL crash mid-flight leaving a sparse zero-holed partial
+        #    alongside the empty completed ranges journal written before Xet starts.
+        partial.write_bytes(b"\x00" * (16 * 1024 * 1024))
+        atomic_json(
+            metadata_path(partial),
+            {"size": len(payload), "sha256": digest, "chunk": 4 * 1024 * 1024, "completed": []},
+        )
+        assert cached_bytes(partial, len(payload), digest, chunk=4 * 1024 * 1024) == 0
+        assert dl_mod._contiguous_prefix_offset(
+            partial, len(payload), digest, chunk=4 * 1024 * 1024
+        ) == (True, 0)
+
+        # 2. Trigger cancel mid-flight during real XetFileDownloadGroup and verify cleanup.
+        task_cancel = ColabOneTask("download")
+        task_cancel.transfer = ColabOneTransfer(len(payload), 16)
+        task_cancel.transfer.count = 1
+        orig_new_group = hf_xet.XetSession.new_file_download_group
+
+        cancelled_flag = [False]
+
+        def _cancelling_group(self, **kwargs):
+            orig_cb = kwargs.get("progress_callback")
+
+            def _wrapped_cb(g, items):
+                if orig_cb is not None:
+                    orig_cb(g, items)
+                if not cancelled_flag[0] and items:
+                    cancelled_flag[0] = True
+                    # Signal cancel from a separate thread to avoid self-joining Rust progress thread.
+                    threading.Thread(
+                        target=task_cancel.request_cancel, daemon=True
+                    ).start()
+
+            kwargs["progress_callback"] = _wrapped_cb
+            kwargs["progress_interval_ms"] = 2
+            return orig_new_group(self, **kwargs)
+
+        item = ColabOneDownloadItem(
+            url=f"http://127.0.0.1:{srv.server_port}/big.gguf",
+            headers={},
+            partial=partial,
+            target=target,
+            size=len(payload),
+            sha256=digest,
+            display_name="big.gguf",
+            index=1,
+            file_count=1,
+        )
+        monkeypatch.setattr(hf_xet.XetSession, "new_file_download_group", _cancelling_group)
+        was_cancelled = False
+        try:
+            download_files_parallel(
+                [item],
+                task_cancel,
+                threads=16,
+                max_concurrent_files=1,
+                chunk=4 * 1024 * 1024,
+                enable_xet=True,
+            )
+            # Fast local disk may occasionally finish before cancel runs; if so target must be intact.
+            assert target.exists() and target.read_bytes() == payload
+        except ColabOneCancelledError:
+            was_cancelled = True
+            assert not partial.exists()
+            assert not metadata_path(partial).exists()
+            assert not target.exists()
+        assert cancelled_flag[0] or was_cancelled
+
+        # 3. Retry cleanly from scratch and verify exact payload & SHA-256.
+        monkeypatch.setattr(hf_xet.XetSession, "new_file_download_group", orig_new_group)
+        if target.exists():
+            target.unlink()
+        task_ok = ColabOneTask("download")
+        task_ok.transfer = ColabOneTransfer(len(payload), 16)
+        task_ok.transfer.count = 1
+        download_files_parallel(
+            [item],
+            task_ok,
+            threads=16,
+            max_concurrent_files=1,
+            chunk=4 * 1024 * 1024,
+            enable_xet=True,
+        )
+        assert target.read_bytes() == payload
+        assert not partial.exists()
+        assert not metadata_path(partial).exists()
+    finally:
+        srv.shutdown()
+        th.join()
+        srv.server_close()
+
+
+def test_real_hf_xet_partial_file_failure_falls_back_to_http_while_sibling_succeeds(
+    tmp_path, monkeypatch
+):
+    hf_xet = pytest.importorskip("hf_xet")
+    from server import download as dl_mod
+    from server.download import (
+        ColabOneDownloadItem,
+        ColabOneXetConnectionInfo,
+        download_files_parallel,
+    )
+
+    cas_endpoint = f"local://{tmp_path / 'local_cas'}"
+    p1 = bytes((i * 13 + 7) % 256 for i in range(512 * 1024))
+    p2 = bytes((i * 31 + 11) % 256 for i in range(600 * 1024))
+    src1 = tmp_path / "src1.gguf"
+    src1.write_bytes(p1)
+
+    seed_sess = hf_xet.XetSession(
+        hf_xet.XetConfig().with_config("telemetry.enabled", False)
+    )
+    with seed_sess.new_upload_commit(endpoint=cas_endpoint) as commit:
+        h1 = commit.start_upload_file(str(src1))
+    valid_xet_hash = h1.result().xet_info.hash
+    missing_xet_hash = "0" * 64
+
+    http_gets: list[str] = []
+
+    class HubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            if self.path == "/ok.gguf":
+                self.send_response(302)
+                self.send_header("X-Xet-Hash", valid_xet_hash)
+                self.send_header("Link", '</api/xet-read-token>; rel="xet-auth"')
+                self.send_header("Location", "/ok.gguf")
+                self.end_headers()
+            elif self.path == "/fallback.gguf":
+                self.send_response(302)
+                self.send_header("X-Xet-Hash", missing_xet_hash)
+                self.send_header("Link", '</api/xet-read-token>; rel="xet-auth"')
+                self.send_header("Location", "/fallback.gguf")
+                self.end_headers()
+            else:
+                self.send_error(404)
+
+        def do_GET(self):
+            http_gets.append(self.path)
+            data = p2 if self.path == "/fallback.gguf" else p1
+            rng = self.headers.get("Range", "")
+            if rng.startswith("bytes="):
+                start_s, end_s = rng[6:].split("-", 1)
+                start = int(start_s)
+                end = int(end_s) if end_s else len(data) - 1
+                body = data[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), HubHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        monkeypatch.setattr(dl_mod, "_has_xet_incompatible_env", lambda env=None: False)
+        monkeypatch.setattr(
+            dl_mod,
+            "_fetch_xet_connection_info",
+            lambda _sess, _route, _hdrs: ColabOneXetConnectionInfo(
+                endpoint=cas_endpoint,
+                access_token="offline_test_token",
+                expiration_unix_epoch=int(time.time()) + 3600,
+            ),
+        )
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        items = [
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/ok.gguf",
+                headers={},
+                partial=out_dir / "ok.gguf.part",
+                target=out_dir / "ok.gguf",
+                size=len(p1),
+                sha256=hashlib.sha256(p1).hexdigest(),
+                display_name="ok.gguf",
+                index=1,
+                file_count=2,
+            ),
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/fallback.gguf",
+                headers={},
+                partial=out_dir / "fallback.gguf.part",
+                target=out_dir / "fallback.gguf",
+                size=len(p2),
+                sha256=hashlib.sha256(p2).hexdigest(),
+                display_name="fallback.gguf",
+                index=2,
+                file_count=2,
+            ),
+        ]
+        task = ColabOneTask("download")
+        task.transfer = ColabOneTransfer(len(p1) + len(p2), 16)
+        task.transfer.count = 2
+        download_files_parallel(
+            items,
+            task,
+            threads=16,
+            max_concurrent_files=2,
+            chunk=256 * 1024,
+            enable_xet=True,
+        )
+        assert (out_dir / "ok.gguf").read_bytes() == p1
+        assert (out_dir / "fallback.gguf").read_bytes() == p2
+        assert "/ok.gguf" not in http_gets
+        assert "/fallback.gguf" in http_gets
+        snap = task.transfer.snapshot()
+        assert snap["backend"] == "mixed"
+        assert snap["completed_files"] == 2
+        assert snap["downloaded_bytes"] == len(p1) + len(p2)
+    finally:
+        srv.shutdown()
+        th.join()
+        srv.server_close()
+
+
+def test_real_hf_xet_many_shards_caps_active_files_and_verifies_all(
+    tmp_path, monkeypatch
+):
+    hf_xet = pytest.importorskip("hf_xet")
+    from server import download as dl_mod
+    from server.download import (
+        ColabOneDownloadItem,
+        ColabOneXetConnectionInfo,
+        download_files_parallel,
+    )
+
+    cas_endpoint = f"local://{tmp_path / 'local_cas'}"
+    payloads = [
+        bytes((i * (idx * 7 + 3) + idx) % 256 for i in range(256 * 1024))
+        for idx in range(1, 6)
+    ]
+    hashes: dict[int, str] = {}
+    seed_sess = hf_xet.XetSession(
+        hf_xet.XetConfig().with_config("telemetry.enabled", False)
+    )
+    with seed_sess.new_upload_commit(endpoint=cas_endpoint) as commit:
+        handles = []
+        for idx, data in enumerate(payloads, 1):
+            src = tmp_path / f"src_{idx}.bin"
+            src.write_bytes(data)
+            handles.append((idx, commit.start_upload_file(str(src))))
+    for idx, handle in handles:
+        hashes[idx] = handle.result().xet_info.hash
+
+    class HubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            idx = int(self.path.strip("/").split(".")[0])
+            self.send_response(302)
+            self.send_header("X-Xet-Hash", hashes[idx])
+            self.send_header("Link", '</api/xet-read-token>; rel="xet-auth"')
+            self.send_header("Location", self.path)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), HubHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        monkeypatch.setattr(dl_mod, "_has_xet_incompatible_env", lambda env=None: False)
+        monkeypatch.setattr(
+            dl_mod,
+            "_fetch_xet_connection_info",
+            lambda _sess, _route, _hdrs: ColabOneXetConnectionInfo(
+                endpoint=cas_endpoint,
+                access_token="offline_test_token",
+                expiration_unix_epoch=int(time.time()) + 3600,
+            ),
+        )
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        items = [
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/{idx}.bin",
+                headers={},
+                partial=out_dir / f"{idx}.bin.part",
+                target=out_dir / f"{idx}.bin",
+                size=len(data),
+                sha256=hashlib.sha256(data).hexdigest(),
+                display_name=f"shard-{idx}.bin",
+                index=idx,
+                file_count=len(payloads),
+            )
+            for idx, data in enumerate(payloads, 1)
+        ]
+        task = ColabOneTask("download")
+        total = sum(len(d) for d in payloads)
+        task.transfer = ColabOneTransfer(total, 16)
+        task.transfer.count = len(payloads)
+        download_files_parallel(
+            items,
+            task,
+            threads=16,
+            max_concurrent_files=2,
+            chunk=128 * 1024,
+            enable_xet=True,
+        )
+        for idx, data in enumerate(payloads, 1):
+            assert (out_dir / f"{idx}.bin").read_bytes() == data
+        snap = task.transfer.snapshot()
+        assert snap["backend"] == "xet"
+        assert snap["completed_files"] == len(payloads)
+        assert snap["downloaded_bytes"] == total
+    finally:
+        srv.shutdown()
+        th.join()
+        srv.server_close()
+
+
+def test_chunk_journal_thread_start_failure_never_deadlocks_flush_lock(
+    tmp_path, monkeypatch
+):
+    from server.download import ColabOneChunkJournal
+
+    meta = tmp_path / "m.part.ranges.json"
+    journal = ColabOneChunkJournal(
+        meta,
+        {"size": 1024, "sha256": "abc", "chunk": 256},
+        {0},
+        fd=None,
+        flush_interval=0.05,
+        max_pending=1,
+    )
+
+    def _fail_start(self):
+        raise RuntimeError("cannot start thread")
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_start)
+    with pytest.raises(RuntimeError, match="cannot start thread"):
+        journal.record_written(1)
+    # Lock must have been released so forced flush completes without deadlocking.
+    journal.flush(force=True)
+    assert journal.completed_snapshot() == {0, 1}
+
+
+def test_zero_byte_file_download_creates_empty_verified_target(tmp_path):
+    from server.download import ColabOneDownloadItem, download_files_parallel
+
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    item = ColabOneDownloadItem(
+        url="https://example.test/empty.txt",
+        headers={},
+        partial=tmp_path / "empty.txt.part",
+        target=tmp_path / "empty.txt",
+        size=0,
+        sha256=empty_sha,
+        display_name="empty.txt",
+        index=1,
+        file_count=1,
+    )
+    task = ColabOneTask("download")
+    task.transfer = ColabOneTransfer(0, 4)
+    task.transfer.count = 1
+    download_files_parallel([item], task, threads=4, get=lambda *a, **k: None)
+    assert (tmp_path / "empty.txt").exists()
+    assert (tmp_path / "empty.txt").read_bytes() == b""
+
+
+def test_mixed_xet_and_http_sibling_failure_aborts_xet_cleanly_without_hanging(
+    tmp_path, monkeypatch
+):
+    """Regression test: when a sibling HTTP file fails in mixed mode, global_abort cleanly aborts Xet."""
+    import types
+    from server import download as dl_mod
+    from server.download import (
+        ColabOneDownloadItem,
+        ColabOneXetConnectionInfo,
+        download_files_parallel,
+        metadata_path,
+    )
+
+    p_xet = b"X" * (256 * 1024)
+    p_http = b"H" * (256 * 1024)
+    aborted = threading.Event()
+    started = threading.Event()
+
+    class FakeHandle:
+        def task_id(self):
+            return "UniqueId(1)"
+
+        def try_result(self):
+            if aborted.is_set():
+                raise RuntimeError("User cancelled: aborted")
+            return None
+
+        def result(self):
+            aborted.wait(timeout=5.0)
+            raise RuntimeError("User cancelled: aborted")
+
+    class FakeGroup:
+        def start_download_file(self, _info, dest_path):
+            from pathlib import Path
+
+            Path(dest_path).write_bytes(b"\x00" * 4096)
+            started.set()
+            return FakeHandle()
+
+        def wait_to_finish(self):
+            aborted.wait(timeout=5.0)
+            raise RuntimeError("User cancelled: aborted")
+
+        def abort(self):
+            aborted.set()
+
+    class FakeCfg:
+        def with_config(self, *_a):
+            return self
+
+    class FakeSess:
+        def __init__(self, config=None):
+            pass
+
+        def new_file_download_group(self, **_kw):
+            return FakeGroup()
+
+    class FakeInfo:
+        def __init__(self, h, sz):
+            self.hash = h
+            self.file_size = sz
+
+    fake_xet = types.SimpleNamespace(
+        XetConfig=FakeCfg, XetSession=FakeSess, XetFileInfo=FakeInfo
+    )
+
+    class HubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            if self.path == "/xet.gguf":
+                self.send_response(302)
+                self.send_header("X-Xet-Hash", "c" * 64)
+                self.send_header("Link", '</api/xet-read-token>; rel="xet-auth"')
+                self.send_header("Location", "/xet.gguf")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(p_http)))
+                self.end_headers()
+
+        def do_GET(self):
+            started.wait(timeout=2.0)
+            self.send_error(404)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), HubHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        monkeypatch.setattr(dl_mod, "_import_hf_xet", lambda: fake_xet)
+        monkeypatch.setattr(dl_mod, "_has_xet_incompatible_env", lambda env=None: False)
+        monkeypatch.setattr(
+            dl_mod,
+            "_fetch_xet_connection_info",
+            lambda _s, _r, _h: ColabOneXetConnectionInfo(
+                endpoint="https://cas.example.test",
+                access_token="tok",
+                expiration_unix_epoch=int(time.time()) + 3600,
+            ),
+        )
+        out = tmp_path / "out"
+        out.mkdir()
+        items = [
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/xet.gguf",
+                headers={},
+                partial=out / "xet.gguf.part",
+                target=out / "xet.gguf",
+                size=len(p_xet),
+                sha256=hashlib.sha256(p_xet).hexdigest(),
+                display_name="xet.gguf",
+                index=1,
+                file_count=2,
+            ),
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/plain.gguf",
+                headers={},
+                partial=out / "plain.gguf.part",
+                target=out / "plain.gguf",
+                size=len(p_http),
+                sha256=hashlib.sha256(p_http).hexdigest(),
+                display_name="plain.gguf",
+                index=2,
+                file_count=2,
+            ),
+        ]
+        task = ColabOneTask("download")
+        task.transfer = ColabOneTransfer(len(p_xet) + len(p_http), 16)
+        task.transfer.count = 2
+        with pytest.raises(RuntimeError, match="404"):
+            download_files_parallel(
+                items,
+                task,
+                threads=16,
+                max_concurrent_files=2,
+                chunk=128 * 1024,
+                enable_xet=True,
+                attempts=1,
+            )
+        assert aborted.is_set()
+        assert not (out / "xet.gguf.part").exists()
+        assert not metadata_path(out / "xet.gguf.part").exists()
+    finally:
+        aborted.set()
+        srv.shutdown()
+        th.join()
+        srv.server_close()

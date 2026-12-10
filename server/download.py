@@ -346,6 +346,28 @@ def _hint_evict_page_cache(fd: int, offset: int, length: int) -> None:
         pass
 
 
+def _hint_sequential_read(fd: int, offset: int, length: int) -> None:
+    if length < 16 * 1024**2:
+        return
+    fadvise = getattr(os, "posix_fadvise", None)
+    sequential = getattr(os, "POSIX_FADV_SEQUENTIAL", None)
+    if fadvise is None or sequential is None:
+        return
+    try:
+        fadvise(fd, offset, length, sequential)
+    except OSError:
+        pass
+
+
+def _fsync_file_path(path: Path) -> None:
+    open_flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, open_flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _is_env_truthy(name: str, env: dict[str, str] | None = None) -> bool:
     source = os.environ if env is None else env
     raw = source.get(name, "")
@@ -729,11 +751,15 @@ class ColabOneChunkJournal:
                     finally:
                         self._flush_lock.release()
 
-                threading.Thread(
-                    target=_bg_flush,
-                    name="colabone-journal-flush",
-                    daemon=True,
-                ).start()
+                try:
+                    threading.Thread(
+                        target=_bg_flush,
+                        name="colabone-journal-flush",
+                        daemon=True,
+                    ).start()
+                except BaseException:
+                    self._flush_lock.release()
+                    raise
 
     def _flush_while_holding_lock(self) -> None:
         with self._state_lock:
@@ -1046,20 +1072,38 @@ def _contiguous_prefix_offset(
     return False, 0
 
 
-def _sha256_file_range(path: Path, length: int, task=None) -> hashlib._Hash:
+def _sha256_file_range(
+    path: Path,
+    length: int,
+    task=None,
+    abort_event: threading.Event | None = None,
+) -> hashlib._Hash:
     hasher = hashlib.sha256()
     if length <= 0:
         return hasher
     remaining = length
+    hashed = 0
+    evict_cursor = 0
     with path.open("rb") as handle:
+        fd = handle.fileno()
+        _hint_sequential_read(fd, 0, length)
         while remaining > 0:
             if task is not None and callable(getattr(task, "check", None)):
                 task.check()
+            if abort_event is not None and abort_event.is_set():
+                raise RuntimeError("其他文件下载失败，已暂停下载")
             block = handle.read(min(HASH_READ_BYTES, remaining))
             if not block:
                 raise RuntimeError("校验时读取部分文件不完整")
             hasher.update(block)
-            remaining -= len(block)
+            got = len(block)
+            remaining -= got
+            hashed += got
+            if hashed - evict_cursor >= CHUNK:
+                _hint_evict_page_cache(fd, evict_cursor, hashed - evict_cursor)
+                evict_cursor = hashed
+        if hashed > evict_cursor:
+            _hint_evict_page_cache(fd, evict_cursor, hashed - evict_cursor)
     return hasher
 
 
@@ -1097,7 +1141,9 @@ def _download_single_stream(
 
     on_progress(offset)
     if offset == size:
-        return _sha256_file_range(partial, size, task).hexdigest()
+        if size == 0 and not partial.exists():
+            partial.open("wb").close()
+        return _sha256_file_range(partial, size, task, abort_event=abort_event).hexdigest()
 
     hasher = _sha256_file_range(partial, offset, task) if offset > 0 else hashlib.sha256()
     max_requests = max(16, min(256, (size // (1024 * 1024)) + 16))
@@ -1877,22 +1923,32 @@ def download_files_parallel(
         updates: dict[int, tuple[ColabOneDownloadItem, int]],
         *,
         only_active: bool = False,
+        queued_pool: dict[int, ColabOneDownloadItem] | None = None,
     ) -> None:
         if not updates:
             return
         now = time.monotonic()
         with coord_lock:
             applied = False
+            promoted = False
             for idx, (item, amount) in updates.items():
+                clamped = max(0, min(item.size, int(amount)))
                 if only_active and idx not in active_downloading:
-                    continue
+                    if queued_pool is not None and idx in queued_pool:
+                        if clamped <= 0:
+                            continue
+                        queued_pool.pop(idx, None)
+                        active_downloading[idx] = item
+                        promoted = True
+                    else:
+                        continue
                 file_last_ui_sync[idx] = now
-                file_downloaded[idx] = max(0, min(item.size, int(amount)))
+                file_downloaded[idx] = clamped
                 applied = True
             if not applied:
                 return
             downloaded, total_bytes, should_report = _sync_transfer_locked(
-                update_message=False
+                update_message=promoted
             )
         _report_progress_if_due(downloaded, total_bytes, should_report)
 
@@ -2135,10 +2191,14 @@ def download_files_parallel(
             getattr(xet_session, "new_file_download_group", None)
         )
         direct_rows = [
-            row for row in runnable if supports_file_group and row[3] == 0
+            row
+            for row in runnable
+            if supports_file_group and row[3] == 0 and row[1].size > 0
         ]
         stream_rows = [
-            row for row in runnable if not (supports_file_group and row[3] == 0)
+            row
+            for row in runnable
+            if not (supports_file_group and row[3] == 0 and row[1].size > 0)
         ]
 
         try:
@@ -2162,247 +2222,296 @@ def download_files_parallel(
                         dict[str, ColabOneDownloadItem],
                         dict[str, ColabOneDownloadItem],
                         threading.Lock,
+                        threading.Thread,
                     ]
                 ] = []
                 group_wait_threads: list[threading.Thread] = []
                 group_wait_errors: list[tuple[tuple[str, str], BaseException]] = []
+                queued_direct_items: dict[int, ColabOneDownloadItem] = {}
+                direct_started_items: list[ColabOneDownloadItem] = []
+                direct_completed_indices: set[int] = set()
+                direct_aborted = False
+                verify_pool: ThreadPoolExecutor | None = None
+                pending_verify: set[Any] = set()
 
-                for key, key_entries in direct_by_key.items():
-                    task.check()
-                    conn_info = conn_by_key[key]
-                    refresh_route = key[0]
-                    sample_headers = groups[key][0][1].original_headers
-                    task_id_to_item: dict[str, ColabOneDownloadItem] = {}
-                    path_to_item: dict[str, ColabOneDownloadItem] = {}
-                    prog_lock = threading.Lock()
-                    last_total_completed = [0]
-
-                    def _make_progress_cb(
-                        id_map: dict[str, ColabOneDownloadItem],
-                        path_map: dict[str, ColabOneDownloadItem],
-                        last_ref: list[int],
-                        cb_lock: threading.Lock,
-                    ):
-                        def _on_xet_progress(grp_rep, item_reps) -> None:
-                            if global_abort.is_set() or _is_task_cancelled(task):
-                                return
-                            try:
-                                total_done = max(
-                                    0,
-                                    int(getattr(grp_rep, "total_bytes_completed", 0) or 0),
-                                )
-                                with cb_lock:
-                                    delta = max(0, total_done - last_ref[0])
-                                    if total_done > last_ref[0]:
-                                        last_ref[0] = total_done
-                                    id_snapshot = dict(id_map)
-                                    path_snapshot = dict(path_map)
-                                if delta > 0:
-                                    stats.wire(delta)
-                                batch_updates: dict[
-                                    int, tuple[ColabOneDownloadItem, int]
-                                ] = {}
-                                if isinstance(item_reps, dict):
-                                    for tid, rep in item_reps.items():
-                                        it = id_snapshot.get(str(tid))
-                                        if it is None:
-                                            rep_name = getattr(rep, "item_name", None)
-                                            if isinstance(rep_name, str) and rep_name:
-                                                it = path_snapshot.get(rep_name)
-                                        if it is None:
-                                            continue
-                                        b_done = max(
-                                            0,
-                                            int(getattr(rep, "bytes_completed", 0) or 0),
-                                        )
-                                        batch_updates[it.index] = (it, b_done)
-                                if batch_updates:
-                                    _update_many_file_bytes(
-                                        batch_updates, only_active=True
-                                    )
-                            except Exception:
-                                pass
-
-                        return _on_xet_progress
-
-                    try:
-                        fgrp = xet_session.new_file_download_group(
-                            endpoint=conn_info.endpoint,
-                            token=conn_info.access_token,
-                            token_expiry_unix_secs=conn_info.expiration_unix_epoch,
-                            token_refresh_url=refresh_route,
-                            token_refresh_headers=dict(sample_headers),
-                            custom_headers=_strip_sensitive_headers(sample_headers),
-                            progress_callback=_make_progress_cb(
-                                task_id_to_item,
-                                path_to_item,
-                                last_total_completed,
-                                prog_lock,
-                            ),
-                            progress_interval_ms=200,
-                        )
-                        with active_streams_lock:
-                            file_groups[key] = fgrp
-                        if _is_task_cancelled(task) or global_abort.is_set():
-                            _abort_xet()
-                            task.check()
-                        key_handles: list[
-                            tuple[
-                                Any,
-                                ColabOneDownloadItem,
-                                ColabOneResolvedSource,
-                                str,
-                                str,
-                                dict[str, ColabOneDownloadItem],
-                                dict[str, ColabOneDownloadItem],
-                                threading.Lock,
-                            ]
-                        ] = []
-                        for item, src in key_entries:
-                            assert src.xet is not None
-                            item.partial.parent.mkdir(parents=True, exist_ok=True)
-                            metadata_path(item.partial).unlink(missing_ok=True)
-                            _mark_downloading(item)
-                            task.note(
-                                f"{file_label} {item.index}/{item.file_count} · {item.display_name} · {item.size / 1024**3:.2f} GiB（Xet）"
-                            )
-                            resolved_partial = str(item.partial.resolve())
-                            with prog_lock:
-                                path_to_item[resolved_partial] = item
-                            handle = fgrp.start_download_file(
-                                hf_xet_mod.XetFileInfo(src.xet.file_hash, item.size),
-                                resolved_partial,
-                            )
-                            raw_tid = getattr(handle, "task_id", None)
-                            tid_val = raw_tid() if callable(raw_tid) else raw_tid
-                            tid_str = str(tid_val) if tid_val is not None else ""
-                            if tid_str:
-                                with prog_lock:
-                                    task_id_to_item[tid_str] = item
-                            key_handles.append(
-                                (
-                                    handle,
-                                    item,
-                                    src,
-                                    tid_str,
-                                    resolved_partial,
-                                    task_id_to_item,
-                                    path_to_item,
-                                    prog_lock,
-                                )
-                            )
-                        direct_handle_specs.extend(key_handles)
-                        _sync_xet_connections(1)
-
-                        def _run_wait_group(g_obj=fgrp, g_key=key) -> None:
-                            try:
-                                g_obj.wait_to_finish()
-                            except BaseException as exc:
-                                group_wait_errors.append((g_key, exc))
-                            finally:
-                                _sync_xet_connections(-1)
-
-                        wt = threading.Thread(
-                            target=_run_wait_group,
-                            name="colabone-xet-file-group",
-                            daemon=True,
-                        )
-                        wt.start()
-                        group_wait_threads.append(wt)
-                    except Exception as exc:
-                        with active_streams_lock:
-                            failed_grp = file_groups.pop(key, None)
-                        if failed_grp is not None:
-                            try:
-                                failed_grp.abort()
-                            except Exception:
-                                pass
-                        if (
-                            _is_task_cancelled(task)
-                            or type(exc).__name__ == "ColabOneCancelledError"
+                def _promote_queued_direct() -> None:
+                    with coord_lock:
+                        changed = False
+                        while (
+                            len(active_downloading) < xet_max_files
+                            and queued_direct_items
                         ):
-                            raise
-                        task.note(
-                            f"Xet 连接组建立失败，自动回退 HTTP 多文件分块下载（{_format_exception_label(exc)}）",
-                            "warning",
+                            next_idx = min(queued_direct_items)
+                            q_item = queued_direct_items.pop(next_idx)
+                            active_downloading[next_idx] = q_item
+                            changed = True
+                        if not changed:
+                            return
+                        downloaded, total_bytes, should_report = _sync_transfer_locked(
+                            update_message=True
                         )
-                        with fallback_lock:
-                            for item, src in key_entries:
-                                with coord_lock:
-                                    active_downloading.pop(item.index, None)
-                                    _sync_transfer_locked(update_message=True)
-                                fallback.append((item, src))
+                    _report_progress_if_due(downloaded, total_bytes, should_report)
 
-                if direct_handle_specs:
-                    def _watch_and_verify_direct(
-                        handle: Any,
-                        item: ColabOneDownloadItem,
-                        src: ColabOneResolvedSource,
-                        tid_str: str,
-                        resolved_partial: str,
-                        id_map: dict[str, ColabOneDownloadItem],
-                        path_map: dict[str, ColabOneDownloadItem],
-                        cb_lock: threading.Lock,
-                    ) -> None:
-                        computed_sha256 = ""
-                        xet_file_verified = False
+                try:
+                    for key, key_entries in direct_by_key.items():
+                        task.check()
+                        if global_abort.is_set():
+                            break
+                        conn_info = conn_by_key[key]
+                        refresh_route = key[0]
+                        sample_headers = groups[key][0][1].original_headers
+                        task_id_to_item: dict[str, ColabOneDownloadItem] = {}
+                        path_to_item: dict[str, ColabOneDownloadItem] = {}
+                        prog_lock = threading.Lock()
+                        last_total_completed = [0]
 
-                        def _detach_progress_tracking() -> None:
-                            with cb_lock:
-                                if tid_str:
-                                    id_map.pop(tid_str, None)
-                                path_map.pop(resolved_partial, None)
+                        def _make_progress_cb(
+                            id_map: dict[str, ColabOneDownloadItem],
+                            path_map: dict[str, ColabOneDownloadItem],
+                            last_ref: list[int],
+                            cb_lock: threading.Lock,
+                        ):
+                            def _on_xet_progress(grp_rep, item_reps) -> None:
+                                if global_abort.is_set() or _is_task_cancelled(task):
+                                    return
+                                try:
+                                    total_done = max(
+                                        0,
+                                        int(
+                                            getattr(
+                                                grp_rep, "total_bytes_completed", 0
+                                            )
+                                            or 0
+                                        ),
+                                    )
+                                    with cb_lock:
+                                        delta = max(0, total_done - last_ref[0])
+                                        if total_done > last_ref[0]:
+                                            last_ref[0] = total_done
+                                        id_snapshot = dict(id_map)
+                                        path_snapshot = dict(path_map)
+                                    if delta > 0:
+                                        stats.wire(delta)
+                                    batch_updates: dict[
+                                        int, tuple[ColabOneDownloadItem, int]
+                                    ] = {}
+                                    if isinstance(item_reps, dict):
+                                        for tid, rep in item_reps.items():
+                                            it = id_snapshot.get(str(tid))
+                                            if it is None:
+                                                rep_name = getattr(
+                                                    rep, "item_name", None
+                                                )
+                                                if (
+                                                    isinstance(rep_name, str)
+                                                    and rep_name
+                                                ):
+                                                    it = path_snapshot.get(rep_name)
+                                            if it is None:
+                                                continue
+                                            b_done = max(
+                                                0,
+                                                int(
+                                                    getattr(rep, "bytes_completed", 0)
+                                                    or 0
+                                                ),
+                                            )
+                                            batch_updates[it.index] = (it, b_done)
+                                    if batch_updates:
+                                        _update_many_file_bytes(
+                                            batch_updates,
+                                            only_active=True,
+                                            queued_pool=queued_direct_items,
+                                        )
+                                except Exception:
+                                    pass
+
+                            return _on_xet_progress
 
                         try:
-                            handle.result()
-                            _detach_progress_tracking()
-                            task.check()
-                            if global_abort.is_set():
-                                return
-                            _update_file_bytes(item, item.size, force=True)
-                            _mark_verifying(item)
-                            task.note(
-                                f"{file_label} {item.index}/{item.file_count} 传输完成，正在校验 SHA-256"
+                            fgrp = xet_session.new_file_download_group(
+                                endpoint=conn_info.endpoint,
+                                token=conn_info.access_token,
+                                token_expiry_unix_secs=conn_info.expiration_unix_epoch,
+                                token_refresh_url=refresh_route,
+                                token_refresh_headers=dict(sample_headers),
+                                custom_headers=_strip_sensitive_headers(sample_headers),
+                                progress_callback=_make_progress_cb(
+                                    task_id_to_item,
+                                    path_to_item,
+                                    last_total_completed,
+                                    prog_lock,
+                                ),
+                                progress_interval_ms=200,
                             )
-                            if (
-                                not item.partial.exists()
-                                or item.partial.is_symlink()
-                                or item.partial.stat().st_size != item.size
-                            ):
-                                raise RuntimeError("Xet 写入文件大小与清单不一致")
-                            computed_sha256 = _sha256_file_range(
-                                item.partial, item.size, task
-                            ).hexdigest()
-                            if (
-                                item.sha256
-                                and computed_sha256.lower() != item.sha256.lower()
-                            ):
+                            with active_streams_lock:
+                                file_groups[key] = fgrp
+                            if _is_task_cancelled(task) or global_abort.is_set():
+                                _abort_xet()
+                                task.check()
+                                break
+                            key_specs_raw: list[
+                                tuple[
+                                    Any,
+                                    ColabOneDownloadItem,
+                                    ColabOneResolvedSource,
+                                    str,
+                                    str,
+                                ]
+                            ] = []
+                            for item, src in key_entries:
+                                assert src.xet is not None
+                                item.partial.parent.mkdir(parents=True, exist_ok=True)
+                                direct_started_items.append(item)
                                 if item.partial.exists() and not item.partial.is_dir():
                                     item.partial.unlink(missing_ok=True)
-                                metadata_path(item.partial).unlink(missing_ok=True)
-                                with coord_lock:
-                                    file_downloaded[item.index] = 0
-                                    active_verifying.pop(item.index, None)
-                                    _sync_transfer_locked(update_message=True)
-                                task.note(
-                                    f"Xet 传输校验不匹配，自动切换 HTTP 分块重新下载：{item.display_name}",
-                                    "warning",
+                                # Persist an empty completed range journal BEFORE starting
+                                # out-of-order vectored writes so a crash or kill can never
+                                # mistake a sparse partial file for a valid sequential prefix.
+                                atomic_json(
+                                    metadata_path(item.partial),
+                                    {
+                                        "size": item.size,
+                                        "sha256": item.sha256,
+                                        "chunk": chunk,
+                                        "completed": [],
+                                    },
                                 )
-                                with fallback_lock:
-                                    fallback.append((item, src))
-                                return
-                            xet_file_verified = True
-                        except BaseException as exc:
-                            _detach_progress_tracking()
+                                resolved_partial = str(item.partial.resolve())
+                                with prog_lock:
+                                    path_to_item[resolved_partial] = item
+                                handle = fgrp.start_download_file(
+                                    hf_xet_mod.XetFileInfo(
+                                        src.xet.file_hash, item.size
+                                    ),
+                                    resolved_partial,
+                                )
+                                raw_tid = getattr(handle, "task_id", None)
+                                tid_val = raw_tid() if callable(raw_tid) else raw_tid
+                                tid_str = str(tid_val) if tid_val is not None else ""
+                                if tid_str:
+                                    with prog_lock:
+                                        task_id_to_item[tid_str] = item
+                                with coord_lock:
+                                    if len(active_downloading) < xet_max_files:
+                                        active_downloading[item.index] = item
+                                        _sync_transfer_locked(update_message=True)
+                                    else:
+                                        queued_direct_items[item.index] = item
+                                task.note(
+                                    f"{file_label} {item.index}/{item.file_count} · {item.display_name} · {item.size / 1024**3:.2f} GiB（Xet）"
+                                )
+                                key_specs_raw.append(
+                                    (handle, item, src, tid_str, resolved_partial)
+                                )
+
+                            _sync_xet_connections(1)
+
+                            def _run_wait_group(g_obj=fgrp, g_key=key) -> None:
+                                try:
+                                    g_obj.wait_to_finish()
+                                except BaseException as exc:
+                                    group_wait_errors.append((g_key, exc))
+                                finally:
+                                    _sync_xet_connections(-1)
+
+                            wt = threading.Thread(
+                                target=_run_wait_group,
+                                name="colabone-xet-file-group",
+                                daemon=True,
+                            )
+                            try:
+                                wt.start()
+                            except BaseException:
+                                _sync_xet_connections(-1)
+                                raise
+                            group_wait_threads.append(wt)
+                            for (
+                                handle,
+                                item,
+                                src,
+                                tid_str,
+                                resolved_partial,
+                            ) in key_specs_raw:
+                                direct_handle_specs.append(
+                                    (
+                                        handle,
+                                        item,
+                                        src,
+                                        tid_str,
+                                        resolved_partial,
+                                        task_id_to_item,
+                                        path_to_item,
+                                        prog_lock,
+                                        wt,
+                                    )
+                                )
+                        except Exception as exc:
+                            with active_streams_lock:
+                                failed_grp = file_groups.pop(key, None)
+                            if failed_grp is not None:
+                                try:
+                                    failed_grp.abort()
+                                except Exception:
+                                    pass
                             if (
                                 _is_task_cancelled(task)
                                 or type(exc).__name__ == "ColabOneCancelledError"
                             ):
                                 raise
+                            task.note(
+                                f"Xet 连接组建立失败，自动回退 HTTP 多文件分块下载（{_format_exception_label(exc)}）",
+                                "warning",
+                            )
+                            with fallback_lock:
+                                for item, src in key_entries:
+                                    if item.partial.exists() and not item.partial.is_dir():
+                                        item.partial.unlink(missing_ok=True)
+                                    metadata_path(item.partial).unlink(missing_ok=True)
+                                    with coord_lock:
+                                        active_downloading.pop(item.index, None)
+                                        queued_direct_items.pop(item.index, None)
+                                        _sync_transfer_locked(update_message=True)
+                                    fallback.append((item, src))
+                            _promote_queued_direct()
+
+                    if direct_handle_specs and not global_abort.is_set():
+                        def _detach_spec(
+                            tid_str: str,
+                            resolved_partial: str,
+                            id_map: dict[str, ColabOneDownloadItem],
+                            path_map: dict[str, ColabOneDownloadItem],
+                            cb_lock: threading.Lock,
+                        ) -> None:
+                            with cb_lock:
+                                if tid_str:
+                                    id_map.pop(tid_str, None)
+                                path_map.pop(resolved_partial, None)
+
+                        def _handle_direct_error(
+                            item: ColabOneDownloadItem,
+                            src: ColabOneResolvedSource,
+                            tid_str: str,
+                            resolved_partial: str,
+                            id_map: dict[str, ColabOneDownloadItem],
+                            path_map: dict[str, ColabOneDownloadItem],
+                            cb_lock: threading.Lock,
+                            exc: BaseException,
+                        ) -> None:
+                            _detach_spec(
+                                tid_str, resolved_partial, id_map, path_map, cb_lock
+                            )
+                            if (
+                                _is_task_cancelled(task)
+                                or type(exc).__name__ == "ColabOneCancelledError"
+                            ):
+                                raise exc
                             xet_auth_cls = getattr(
                                 hf_xet_mod, "XetAuthenticationError", None
                             )
-                            if xet_auth_cls is not None and isinstance(exc, xet_auth_cls):
+                            if xet_auth_cls is not None and isinstance(
+                                exc, xet_auth_cls
+                            ):
                                 raise RuntimeError(
                                     "模型下载鉴权失败（Xet 认证被拒），请在设置中检查 Hugging Face Token"
                                 ) from None
@@ -2414,64 +2523,307 @@ def download_files_parallel(
                             metadata_path(item.partial).unlink(missing_ok=True)
                             with coord_lock:
                                 active_downloading.pop(item.index, None)
+                                queued_direct_items.pop(item.index, None)
                                 active_verifying.pop(item.index, None)
                                 file_downloaded[item.index] = 0
                                 _sync_transfer_locked(update_message=True)
+                            _promote_queued_direct()
                             task.note(
                                 f"Xet 加速传输异常，自动回退 HTTP 多文件分块续传（{_format_exception_label(exc)}）：{item.display_name}",
                                 "warning",
                             )
                             with fallback_lock:
                                 fallback.append((item, src))
-                            return
 
-                        if xet_file_verified:
-                            _finalize_verified_file(item, computed_sha256)
-
-                    watcher_pool = ThreadPoolExecutor(
-                        max_workers=max(2, len(direct_handle_specs))
-                    )
-                    pending_watchers = {
-                        watcher_pool.submit(_watch_and_verify_direct, *spec)
-                        for spec in direct_handle_specs
-                    }
-                    try:
-                        while pending_watchers:
-                            if _is_task_cancelled(task):
-                                _abort_xet()
-                                for fut in pending_watchers:
-                                    fut.cancel()
+                        def _verify_and_finalize_direct(
+                            item: ColabOneDownloadItem,
+                            src: ColabOneResolvedSource,
+                            tid_str: str,
+                            resolved_partial: str,
+                            id_map: dict[str, ColabOneDownloadItem],
+                            path_map: dict[str, ColabOneDownloadItem],
+                            cb_lock: threading.Lock,
+                        ) -> None:
+                            computed_sha256 = ""
+                            xet_file_verified = False
+                            try:
+                                _detach_spec(
+                                    tid_str,
+                                    resolved_partial,
+                                    id_map,
+                                    path_map,
+                                    cb_lock,
+                                )
                                 task.check()
-                            done_futs, pending_watchers = wait(
-                                pending_watchers,
-                                timeout=0.1,
-                                return_when=FIRST_COMPLETED,
+                                if global_abort.is_set():
+                                    return
+                                with coord_lock:
+                                    queued_direct_items.pop(item.index, None)
+                                _update_file_bytes(item, item.size, force=True)
+                                _mark_verifying(item)
+                                _promote_queued_direct()
+                                task.note(
+                                    f"{file_label} {item.index}/{item.file_count} 传输完成，正在校验 SHA-256"
+                                )
+                                if (
+                                    not item.partial.exists()
+                                    or item.partial.is_symlink()
+                                    or item.partial.stat().st_size != item.size
+                                ):
+                                    raise RuntimeError("Xet 写入文件大小与清单不一致")
+                                computed_sha256 = _sha256_file_range(
+                                    item.partial,
+                                    item.size,
+                                    task,
+                                    abort_event=global_abort,
+                                ).hexdigest()
+                                if (
+                                    item.sha256
+                                    and computed_sha256.lower()
+                                    != item.sha256.lower()
+                                ):
+                                    if (
+                                        item.partial.exists()
+                                        and not item.partial.is_dir()
+                                    ):
+                                        item.partial.unlink(missing_ok=True)
+                                    metadata_path(item.partial).unlink(missing_ok=True)
+                                    with coord_lock:
+                                        file_downloaded[item.index] = 0
+                                        active_verifying.pop(item.index, None)
+                                        _sync_transfer_locked(update_message=True)
+                                    task.note(
+                                        f"Xet 传输校验不匹配，自动切换 HTTP 分块重新下载：{item.display_name}",
+                                        "warning",
+                                    )
+                                    with fallback_lock:
+                                        fallback.append((item, src))
+                                    return
+                                _fsync_file_path(item.partial)
+                                xet_file_verified = True
+                            except BaseException as exc:
+                                _handle_direct_error(
+                                    item,
+                                    src,
+                                    tid_str,
+                                    resolved_partial,
+                                    id_map,
+                                    path_map,
+                                    cb_lock,
+                                    exc,
+                                )
+                                return
+
+                            if xet_file_verified:
+                                _finalize_verified_file(item, computed_sha256)
+                                with coord_lock:
+                                    direct_completed_indices.add(item.index)
+
+                        use_try_result = all(
+                            callable(getattr(spec[0], "try_result", None))
+                            for spec in direct_handle_specs
+                        )
+                        if use_try_result:
+                            verify_pool = ThreadPoolExecutor(
+                                max_workers=max(2, xet_max_files)
                             )
-                            if _is_task_cancelled(task):
-                                _abort_xet()
-                                for fut in pending_watchers:
-                                    fut.cancel()
-                                task.check()
-                            for fut in done_futs:
-                                fut.result()
-                    except BaseException:
+                            remaining_specs = list(direct_handle_specs)
+                            cancel_ev = getattr(task, "cancel", None)
+                            while remaining_specs or pending_verify:
+                                if _is_task_cancelled(task):
+                                    _abort_xet()
+                                    for fut in pending_verify:
+                                        fut.cancel()
+                                    task.check()
+                                if global_abort.is_set():
+                                    _abort_xet()
+                                    for fut in pending_verify:
+                                        fut.cancel()
+                                    break
+                                progressed_any = False
+                                next_remaining = []
+                                for spec in remaining_specs:
+                                    (
+                                        handle,
+                                        item,
+                                        src,
+                                        tid_str,
+                                        resolved_partial,
+                                        id_map,
+                                        path_map,
+                                        cb_lock,
+                                        spec_wt,
+                                    ) = spec
+                                    try:
+                                        res = handle.try_result()
+                                        if res is None and not spec_wt.is_alive():
+                                            handle.result()
+                                            res = True
+                                    except BaseException as exc:
+                                        progressed_any = True
+                                        _handle_direct_error(
+                                            item,
+                                            src,
+                                            tid_str,
+                                            resolved_partial,
+                                            id_map,
+                                            path_map,
+                                            cb_lock,
+                                            exc,
+                                        )
+                                        continue
+                                    if res is not None:
+                                        progressed_any = True
+                                        pending_verify.add(
+                                            verify_pool.submit(
+                                                _verify_and_finalize_direct,
+                                                item,
+                                                src,
+                                                tid_str,
+                                                resolved_partial,
+                                                id_map,
+                                                path_map,
+                                                cb_lock,
+                                            )
+                                        )
+                                    else:
+                                        next_remaining.append(spec)
+                                remaining_specs = next_remaining
+                                if pending_verify:
+                                    done_futs, pending_verify = wait(
+                                        pending_verify,
+                                        timeout=0.0
+                                        if progressed_any
+                                        else (0.05 if remaining_specs else 0.1),
+                                        return_when=FIRST_COMPLETED,
+                                    )
+                                    if _is_task_cancelled(task):
+                                        _abort_xet()
+                                        for fut in pending_verify:
+                                            fut.cancel()
+                                        task.check()
+                                    for fut in done_futs:
+                                        fut.result()
+                                elif remaining_specs and not progressed_any:
+                                    if cancel_ev is not None:
+                                        if cancel_ev.wait(0.05):
+                                            _abort_xet()
+                                            task.check()
+                                    else:
+                                        time.sleep(0.05)
+                        else:
+                            def _blocking_watch_direct(spec) -> None:
+                                (
+                                    handle,
+                                    item,
+                                    src,
+                                    tid_str,
+                                    resolved_partial,
+                                    id_map,
+                                    path_map,
+                                    cb_lock,
+                                    _spec_wt,
+                                ) = spec
+                                try:
+                                    handle.result()
+                                except BaseException as exc:
+                                    _handle_direct_error(
+                                        item,
+                                        src,
+                                        tid_str,
+                                        resolved_partial,
+                                        id_map,
+                                        path_map,
+                                        cb_lock,
+                                        exc,
+                                    )
+                                    return
+                                _verify_and_finalize_direct(
+                                    item,
+                                    src,
+                                    tid_str,
+                                    resolved_partial,
+                                    id_map,
+                                    path_map,
+                                    cb_lock,
+                                )
+
+                            verify_pool = ThreadPoolExecutor(
+                                max_workers=max(2, len(direct_handle_specs))
+                            )
+                            pending_verify = {
+                                verify_pool.submit(_blocking_watch_direct, spec)
+                                for spec in direct_handle_specs
+                            }
+                            while pending_verify:
+                                if _is_task_cancelled(task):
+                                    _abort_xet()
+                                    for fut in pending_verify:
+                                        fut.cancel()
+                                    task.check()
+                                if global_abort.is_set():
+                                    _abort_xet()
+                                    for fut in pending_verify:
+                                        fut.cancel()
+                                    break
+                                done_futs, pending_verify = wait(
+                                    pending_verify,
+                                    timeout=0.1,
+                                    return_when=FIRST_COMPLETED,
+                                )
+                                if _is_task_cancelled(task):
+                                    _abort_xet()
+                                    for fut in pending_verify:
+                                        fut.cancel()
+                                    task.check()
+                                for fut in done_futs:
+                                    fut.result()
+                except BaseException:
+                    direct_aborted = True
+                    _abort_xet()
+                    for fut in pending_verify:
+                        fut.cancel()
+                    raise
+                finally:
+                    if (
+                        direct_aborted
+                        or _is_task_cancelled(task)
+                        or global_abort.is_set()
+                    ):
                         _abort_xet()
-                        for fut in pending_watchers:
-                            fut.cancel()
-                        raise
-                    finally:
-                        watcher_pool.shutdown(wait=True)
-                        for wt in group_wait_threads:
-                            wt.join(timeout=5.0)
-                        if _is_task_cancelled(task):
-                            task.check()
+                    if verify_pool is not None:
+                        verify_pool.shutdown(wait=True)
+                    for wt in group_wait_threads:
+                        wt.join(timeout=10.0)
+                    if (
+                        direct_aborted
+                        or _is_task_cancelled(task)
+                        or global_abort.is_set()
+                    ):
+                        # Reclaim unresumable sparse partial files after Rust writers stop.
+                        for item in direct_started_items:
+                            if item.index in direct_completed_indices:
+                                continue
+                            if item.partial.exists() and not item.partial.is_dir():
+                                try:
+                                    item.partial.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                            try:
+                                metadata_path(item.partial).unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                    if _is_task_cancelled(task):
+                        task.check()
 
             # 2. Stream path for resumed files (resume_offset > 0) or sessions without
             #    new_file_download_group.
-            if stream_rows:
+            if stream_rows and not global_abort.is_set():
                 stream_keys = {row[0] for row in stream_rows}
                 for key in stream_keys:
                     task.check()
+                    if global_abort.is_set():
+                        return fallback
                     conn_info = conn_by_key[key]
                     refresh_route = key[0]
                     sample_headers = groups[key][0][1].original_headers
@@ -2489,6 +2841,7 @@ def download_files_parallel(
                         if _is_task_cancelled(task) or global_abort.is_set():
                             _abort_xet()
                             task.check()
+                            return fallback
                     except Exception as exc:
                         if _is_task_cancelled(task) or type(exc).__name__ == "ColabOneCancelledError":
                             raise
@@ -2501,7 +2854,7 @@ def download_files_parallel(
                                 fallback.append((item, src))
                         stream_rows = [row for row in stream_rows if row[0] != key]
 
-            if not stream_rows:
+            if not stream_rows or global_abort.is_set():
                 return fallback
 
             def _download_one_xet(
@@ -2735,6 +3088,11 @@ def download_files_parallel(
                         for fut in pending_xet:
                             fut.cancel()
                         task.check()
+                    if global_abort.is_set():
+                        _abort_xet()
+                        for fut in pending_xet:
+                            fut.cancel()
+                        break
                     done_futs, pending_xet = wait(
                         pending_xet, timeout=0.1, return_when=FIRST_COMPLETED
                     )
@@ -3375,11 +3733,17 @@ def download_files_parallel(
                 try:
                     for it in cached_only:
                         task.check()
+                        if global_abort.is_set():
+                            return
                         _mark_verifying(it)
                         task.note(
                             f"{file_label} {it.index}/{it.file_count} 本地缓存分块已完整，正在校验 SHA-256"
                         )
-                        computed = _sha256_file_range(it.partial, it.size, task).hexdigest()
+                        computed = _sha256_file_range(
+                            it.partial, it.size, task, abort_event=global_abort
+                        ).hexdigest()
+                        if global_abort.is_set():
+                            return
                         if it.sha256 and computed.lower() != it.sha256.lower():
                             it.partial.unlink(missing_ok=True)
                             metadata_path(it.partial).unlink(missing_ok=True)
@@ -3412,50 +3776,60 @@ def download_files_parallel(
                     http_queue.extend(cached_redownload)
                     cached_redownload.clear()
 
-        if xet_queue and http_queue:
-            # Mixed Xet + non-Xet files: run both in parallel under the total thread budget!
-            http_budget = max(1, min(4, clamped_threads // 4, len(http_queue)))
-            xet_budget = max(4, clamped_threads - http_budget)
-            initial_http = list(http_queue)
-            http_queue.clear()
-            http_errors: list[BaseException] = []
+        try:
+            if xet_queue and http_queue:
+                # Mixed Xet + non-Xet files: run both in parallel under the total thread budget!
+                http_budget = max(1, min(4, clamped_threads // 4, len(http_queue)))
+                xet_budget = max(4, clamped_threads - http_budget)
+                initial_http = list(http_queue)
+                http_queue.clear()
+                http_errors: list[BaseException] = []
 
-            def _bg_http():
+                def _bg_http():
+                    try:
+                        _run_http_balanced_pool(initial_http, http_budget)
+                    except BaseException as exc:
+                        http_errors.append(exc)
+                        global_abort.set()
+                        _run_cancel_cbs()
+
+                bg_thread = threading.Thread(target=_bg_http, daemon=True)
+                bg_thread.start()
                 try:
-                    _run_http_balanced_pool(initial_http, http_budget)
-                except BaseException as exc:
-                    http_errors.append(exc)
+                    fallback_items = _run_xet_batch(xet_queue, xet_budget)
+                except BaseException:
                     global_abort.set()
                     _run_cancel_cbs()
+                    raise
+                finally:
+                    bg_thread.join()
+                if http_errors:
+                    raise http_errors[0]
+                if fallback_items:
+                    http_queue.extend(fallback_items)
+            elif xet_queue:
+                fallback_items = _run_xet_batch(xet_queue, clamped_threads)
+                if fallback_items:
+                    http_queue.extend(fallback_items)
 
-            bg_thread = threading.Thread(target=_bg_http, daemon=True)
-            bg_thread.start()
-            try:
-                fallback_items = _run_xet_batch(xet_queue, xet_budget)
-            except BaseException:
+            if cached_verify_thread is not None:
+                cached_verify_thread.join()
+                cached_verify_thread = None
+                if cached_verify_errors:
+                    raise cached_verify_errors[0]
+                if cached_redownload:
+                    http_queue.extend(cached_redownload)
+                    cached_redownload.clear()
+
+            if http_queue:
+                _run_http_balanced_pool(http_queue, clamped_threads)
+        except BaseException:
+            global_abort.set()
+            _run_cancel_cbs()
+            raise
+        finally:
+            if cached_verify_thread is not None:
                 global_abort.set()
-                _run_cancel_cbs()
-                raise
-            finally:
-                bg_thread.join()
-            if http_errors:
-                raise http_errors[0]
-            if fallback_items:
-                http_queue.extend(fallback_items)
-        elif xet_queue:
-            fallback_items = _run_xet_batch(xet_queue, clamped_threads)
-            if fallback_items:
-                http_queue.extend(fallback_items)
-
-        if cached_verify_thread is not None:
-            cached_verify_thread.join()
-            if cached_verify_errors:
-                raise cached_verify_errors[0]
-            if cached_redownload:
-                http_queue.extend(cached_redownload)
-                cached_redownload.clear()
-
-        if http_queue:
-            _run_http_balanced_pool(http_queue, clamped_threads)
+                cached_verify_thread.join(timeout=10.0)
     finally:
         _restore_task_cancel_hook(task, _run_cancel_cbs, prev_cancel_hook)
