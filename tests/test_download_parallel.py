@@ -1063,6 +1063,120 @@ def test_format_exception_label_redacts_secrets():
     assert "Bearer ***" in out
 
 
+def test_real_hf_xet_file_download_group_multi_file_offline_cas(tmp_path, monkeypatch):
+    hf_xet = pytest.importorskip("hf_xet")
+    from server import download as dl_mod
+    from server.download import (
+        ColabOneDownloadItem,
+        ColabOneXetConnectionInfo,
+        download_files_parallel,
+    )
+
+    cas_endpoint = f"local://{tmp_path / 'local_cas'}"
+    p1 = bytes((i * 17 + 3) % 256 for i in range(512 * 1024))
+    p2 = bytes((i * 29 + 7) % 256 for i in range(1024 * 1024))
+    src1 = tmp_path / "src1.gguf"
+    src2 = tmp_path / "src2.gguf"
+    src1.write_bytes(p1)
+    src2.write_bytes(p2)
+
+    seed_sess = hf_xet.XetSession(
+        hf_xet.XetConfig().with_config("telemetry.enabled", False)
+    )
+    with seed_sess.new_upload_commit(endpoint=cas_endpoint) as commit:
+        h1 = commit.start_upload_file(str(src1))
+        h2 = commit.start_upload_file(str(src2))
+    xet_hash_1 = h1.result().xet_info.hash
+    xet_hash_2 = h2.result().xet_info.hash
+
+    class HubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            if self.path == "/shard1.gguf":
+                self.send_response(302)
+                self.send_header("X-Xet-Hash", xet_hash_1)
+                self.send_header("Link", '</api/xet-read-token>; rel="xet-auth"')
+                self.send_header("Location", "/shard1.gguf")
+                self.end_headers()
+            elif self.path == "/shard2.gguf":
+                self.send_response(302)
+                self.send_header("X-Xet-Hash", xet_hash_2)
+                self.send_header("Link", '</api/xet-read-token>; rel="xet-auth"')
+                self.send_header("Location", "/shard2.gguf")
+                self.end_headers()
+            else:
+                self.send_error(404)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), HubHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        monkeypatch.setattr(dl_mod, "_has_xet_incompatible_env", lambda env=None: False)
+        monkeypatch.setattr(
+            dl_mod,
+            "_fetch_xet_connection_info",
+            lambda _sess, _route, _hdrs: ColabOneXetConnectionInfo(
+                endpoint=cas_endpoint,
+                access_token="offline_test_token",
+                expiration_unix_epoch=int(time.time()) + 3600,
+            ),
+        )
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        verified: list[str] = []
+        items = [
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/shard1.gguf",
+                headers={},
+                partial=out_dir / "shard1.gguf.part",
+                target=out_dir / "shard1.gguf",
+                size=len(p1),
+                sha256=hashlib.sha256(p1).hexdigest(),
+                display_name="shard1.gguf",
+                index=1,
+                file_count=2,
+                on_verified=lambda: verified.append("shard1.gguf"),
+            ),
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/shard2.gguf",
+                headers={},
+                partial=out_dir / "shard2.gguf.part",
+                target=out_dir / "shard2.gguf",
+                size=len(p2),
+                sha256=hashlib.sha256(p2).hexdigest(),
+                display_name="shard2.gguf",
+                index=2,
+                file_count=2,
+                on_verified=lambda: verified.append("shard2.gguf"),
+            ),
+        ]
+        task = ColabOneTask("download")
+        task.transfer = ColabOneTransfer(len(p1) + len(p2), 32)
+        task.transfer.count = 2
+        download_files_parallel(
+            items,
+            task,
+            threads=32,
+            max_concurrent_files=2,
+            chunk=256 * 1024,
+            enable_xet=True,
+        )
+        assert (out_dir / "shard1.gguf").read_bytes() == p1
+        assert (out_dir / "shard2.gguf").read_bytes() == p2
+        assert sorted(verified) == ["shard1.gguf", "shard2.gguf"]
+        snap = task.transfer.snapshot()
+        assert snap["backend"] == "xet"
+        assert snap["completed_files"] == 2
+        assert snap["downloaded_bytes"] == len(p1) + len(p2)
+        assert snap["connections"] == 0
+    finally:
+        srv.shutdown()
+        th.join()
+        srv.server_close()
+
+
 def test_prefix_hasher_opens_files_with_o_binary_when_available(tmp_path, monkeypatch):
     import os
     from pathlib import Path
