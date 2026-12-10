@@ -413,6 +413,7 @@ func (c *ColabOneController) loadSettings() {
 		"release_mode":           COLABONE_DEFAULT_RELEASE_MODE,
 		"release_cu_limit":       COLABONE_DEFAULT_RELEASE_CU_LIMIT,
 		"auto_drive":             true,
+		"auto_start_public_api":  true,
 		"download_threads":       16,
 		"assign_max_attempts":    COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS,
 		"assign_proxy_enabled":   false,
@@ -430,6 +431,7 @@ func (c *ColabOneController) loadSettings() {
 				"release_mode",
 				"release_cu_limit",
 				"auto_drive",
+				"auto_start_public_api",
 				"download_threads",
 				"assign_max_attempts",
 				"assign_proxy_enabled",
@@ -473,6 +475,9 @@ func (c *ColabOneController) loadSettings() {
 
 	if _, ok := isStrictBool(c.settings["auto_drive"]); !ok {
 		c.settings["auto_drive"] = true
+	}
+	if _, ok := isStrictBool(c.settings["auto_start_public_api"]); !ok {
+		c.settings["auto_start_public_api"] = true
 	}
 	if _, ok := isStrictBool(c.settings["assign_proxy_enabled"]); !ok {
 		c.settings["assign_proxy_enabled"] = false

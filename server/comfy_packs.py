@@ -4150,6 +4150,7 @@ class ColabOneComfyPackManager:
                 stats.downloaded = total
                 stats.completed_files = len(entries)
                 stats.active_files = 0
+                stats.active_filenames = []
                 stats.verifying_files = 0
                 received = stats.received
                 resumed = stats.resumed

@@ -1799,6 +1799,7 @@ const form = ref({
   release_mode: COLABONE_DEFAULT_RELEASE_MODE as ColabOneReleaseMode,
   release_cu_limit: COLABONE_DEFAULT_RELEASE_CU_LIMIT as number,
   auto_drive: true,
+  auto_start_public_api: true,
   download_threads: 16,
   assign_max_attempts: COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS as number,
   assign_proxy_enabled: false,
@@ -2864,6 +2865,7 @@ const SYNCED_SETTING_KEYS = [
   "release_mode",
   "release_cu_limit",
   "auto_drive",
+  "auto_start_public_api",
   "download_threads",
   "assign_max_attempts",
   "assign_proxy_enabled",
@@ -3941,6 +3943,38 @@ async function onAutoDriveChange(raw: unknown) {
   }
 }
 
+async function onAutoStartPublicApiChange(raw: unknown) {
+  const next = Boolean(raw);
+  const previous = form.value.auto_start_public_api;
+  form.value.auto_start_public_api = next;
+  lastSyncedSettings.auto_start_public_api = next;
+  beginPendingSetting(["auto_start_public_api"]);
+  try {
+    const res = await act(
+      "settings.save",
+      { auto_start_public_api: next },
+      { skipSync: true },
+    );
+    if (res) {
+      notify(
+        t("device.toastSettingsSaved"),
+        "success",
+        "setting-auto-start-public-api",
+      );
+    } else {
+      if (form.value.auto_start_public_api === next) {
+        form.value.auto_start_public_api = previous;
+      }
+      if (lastSyncedSettings.auto_start_public_api === next) {
+        lastSyncedSettings.auto_start_public_api = previous;
+      }
+    }
+  } finally {
+    const synced = await syncSnapshotQuietly();
+    endPendingSetting(["auto_start_public_api"], synced);
+  }
+}
+
 let lastAppearancePointer: { x: number; y: number; at: number } | null = null;
 
 function rememberAppearancePointer(event: PointerEvent | MouseEvent) {
@@ -4353,6 +4387,7 @@ async function save() {
     release_mode: effectiveReleaseMode,
     release_cu_limit: effectiveCuLimit,
     auto_drive: form.value.auto_drive,
+    auto_start_public_api: form.value.auto_start_public_api,
     download_threads: form.value.download_threads,
     assign_max_attempts: form.value.assign_max_attempts,
   };
@@ -4365,6 +4400,7 @@ async function save() {
     "release_mode",
     "release_cu_limit",
     "auto_drive",
+    "auto_start_public_api",
     "download_threads",
     "assign_max_attempts",
   ];
@@ -9385,6 +9421,42 @@ onUnmounted(() => {
                             :checked="form.auto_drive"
                             :disabled="busy"
                             @update:checked="onAutoDriveChange"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <!-- Row 2.4b: Auto-Start Public API after Model Load -->
+                    <div
+                      class="co-settings-row"
+                      data-testid="settings-auto-start-public-api-row"
+                    >
+                      <div class="co-sr-main">
+                        <div class="co-sr-info">
+                          <div class="co-sr-title-line">
+                            <h3 class="co-sr-title">
+                              {{ t("settings.autoStartPublicApiLabel") }}
+                            </h3>
+                          </div>
+                          <p class="co-sr-desc">
+                            {{ t("settings.autoStartPublicApiDesc") }}
+                          </p>
+                        </div>
+                        <div class="co-sr-control">
+                          <ColabOneSkeleton
+                            v-if="!snapshotLoaded"
+                            :width="44"
+                            :height="22"
+                            variant="pill"
+                            :delay="112"
+                          />
+                          <ASwitch
+                            v-else
+                            :checked="form.auto_start_public_api"
+                            :aria-label="t('settings.autoStartPublicApiLabel')"
+                            :disabled="busy"
+                            data-testid="settings-auto-start-public-api-switch"
+                            @update:checked="onAutoStartPublicApiChange"
                           />
                         </div>
                       </div>

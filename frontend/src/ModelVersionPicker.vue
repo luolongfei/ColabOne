@@ -131,17 +131,51 @@ const fileDiskStates = computed(() => {
   return map;
 });
 
-const plan = computed(() =>
-  planColabOneVersionOptions(
+function buildAdvisorInputForFile(
+  file: ColabOneHubFile,
+  ctxLength: number,
+): ColabOneAdvisorModelInput {
+  const isSafetensors =
+    file.format === "safetensors" ||
+    file.filename.toLowerCase().endsWith(".safetensors");
+  return {
+    name: props.repo.split("/").pop() || props.repo,
+    repo: props.repo,
+    filename: file.filename,
+    format: isSafetensors ? "safetensors" : "gguf",
+    size: file.size,
+    context_length: ctxLength,
+  };
+}
+
+const plan = computed(() => {
+  const effectiveCtx = props.ready ? props.contextLength : 8192;
+  const gpu = props.targetGpu;
+  const rt = gpu.id === "CURRENT" ? props.runtime : null;
+  return planColabOneVersionOptions(
     props.files,
-    props.targetGpu,
-    props.ready ? props.contextLength : 8192,
+    gpu,
+    effectiveCtx,
     props.selectedFilename,
     savedFilenames.value,
     isComfyOnly.value,
     fileDiskStates.value,
-  ),
-);
+    (file, ctx) => {
+      if (!file.supported || file.size <= 0) return 0;
+      return recommendColabOneInferencePlan(
+        buildAdvisorInputForFile(file, ctx),
+        gpu,
+        rt,
+        {
+          context_length: ctx,
+          engine: props.engine ?? "auto",
+          speculative_mode: props.speculativeMode ?? "auto",
+          kv_cache_mode: props.kvCacheMode ?? "auto",
+        },
+      ).memory.estimated_vram_mib;
+    },
+  );
+});
 
 const visibleOptions = computed(() =>
   showAllVersions.value ? plan.value.all : plan.value.curated,
@@ -154,17 +188,10 @@ const selectedOption = computed<ColabOneVersionOption | undefined>(() =>
 function buildAdvisorInputForOption(
   opt: ColabOneVersionOption,
 ): ColabOneAdvisorModelInput {
-  const isSafetensors =
-    opt.file.format === "safetensors" ||
-    opt.file.filename.toLowerCase().endsWith(".safetensors");
-  return {
-    name: props.repo.split("/").pop() || props.repo,
-    repo: props.repo,
-    filename: opt.file.filename,
-    format: isSafetensors ? "safetensors" : "gguf",
-    size: opt.file.size,
-    context_length: props.ready ? props.contextLength : 8192,
-  };
+  return buildAdvisorInputForFile(
+    opt.file,
+    props.ready ? props.contextLength : 8192,
+  );
 }
 
 const optionEngineByFile = computed(() => {
@@ -179,7 +206,12 @@ const optionEngineByFile = computed(() => {
     if (!opt.file.supported) continue;
     map.set(
       opt.file.filename,
-      recommendColabOneInferencePlan(buildAdvisorInputForOption(opt), gpu, rt),
+      recommendColabOneInferencePlan(buildAdvisorInputForOption(opt), gpu, rt, {
+        context_length: props.ready ? props.contextLength : 8192,
+        engine: props.engine ?? "auto",
+        speculative_mode: props.speculativeMode ?? "auto",
+        kv_cache_mode: props.kvCacheMode ?? "auto",
+      }),
     );
   }
   return map;
@@ -921,6 +953,17 @@ async function openRepoHome() {
                   }}
                 </template>
               </template>
+              <template
+                v-if="
+                  (optionEngineByFile.get(opt.file.filename)?.memory.host_ple_mib || 0) > 0
+                "
+              >{{ " " }}{{
+                  t("models.pickerHostPleInline", {
+                    gb: formatColabOneGb(
+                      optionEngineByFile.get(opt.file.filename)!.memory.host_ple_mib / 1024,
+                    ),
+                  })
+                }}</template>
             </span>
             <span class="co-sep-dot">·</span>
             <span>

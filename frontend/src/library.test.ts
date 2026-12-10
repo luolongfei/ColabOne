@@ -93,6 +93,7 @@ describe("ColabOneSnapshot & ModelSpec defaults and library gating", () => {
       release_cu_limit: 10,
       idle_countdown_seconds: 60,
       auto_drive: true,
+      auto_start_public_api: true,
       download_threads: 16,
       assign_max_attempts: 0,
       assign_proxy_enabled: false,

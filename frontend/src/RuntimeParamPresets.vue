@@ -77,9 +77,13 @@ const engineRecommendation = computed(() => {
 });
 
 const visibleContextOptions = computed(() => {
-  const eff = engineRecommendation.value?.effective_engine;
+  const rec = engineRecommendation.value;
+  const eff = rec?.effective_engine;
   const allowUltraLong =
-    eff === "seppia" || eff === "sglang" || props.contextLength > 131072;
+    Boolean(rec?.memory.supports_ultra_long_ctx) ||
+    eff === "seppia" ||
+    eff === "sglang" ||
+    props.contextLength > 131072;
   if (allowUltraLong) return COLABONE_CONTEXT_OPTIONS;
   return COLABONE_CONTEXT_OPTIONS.filter((opt) => opt.value <= 131072);
 });
@@ -315,24 +319,84 @@ const paramInfo = computed(() =>
 
 const activePresetId = computed(() => paramInfo.value.preset?.id || "");
 
-const extraVramByCtx = computed(() => {
-  const bytes = props.modelBytes || 0;
-  if (bytes <= 0) return new Map<number, number>();
-  const baseKv = estimateColabOneKvCacheMib(bytes, 8192);
-  const map = new Map<number, number>();
-  for (const opt of COLABONE_CONTEXT_OPTIONS) {
-    const deltaMib = Math.max(
-      0,
-      estimateColabOneKvCacheMib(bytes, opt.value) - baseKv,
-    );
-    map.set(opt.value, deltaMib / 1024);
+const currentKvDeltaGb = computed(() => {
+  const rec = engineRecommendation.value;
+  if (rec) {
+    return rec.memory.kv_delta_from_8k_mib / 1024;
   }
-  return map;
+  const bytes = props.modelBytes || 0;
+  if (bytes <= 0 || props.contextLength <= 8192) return 0;
+  const baseKv = estimateColabOneKvCacheMib(bytes, 8192);
+  const deltaMib = Math.max(
+    0,
+    estimateColabOneKvCacheMib(bytes, props.contextLength) - baseKv,
+  );
+  return deltaMib / 1024;
+});
+
+function formatKvDeltaSize(deltaGb: number): string {
+  if (!Number.isFinite(deltaGb) || deltaGb <= 0) return "";
+  if (deltaGb < 0.1) {
+    return `${Math.max(1, Math.round(deltaGb * 1024))} MB`;
+  }
+  return formatColabOneGb(deltaGb);
+}
+
+const currentKvDeltaLabel = computed(() => {
+  const deltaGb = currentKvDeltaGb.value;
+  if (deltaGb <= 0) return "";
+  const formatted = formatKvDeltaSize(deltaGb);
+  const rec = engineRecommendation.value;
+  if (rec) {
+    const kv = formatKvModeLabel(rec.kv_cache_mode);
+    if (rec.memory.elastic_kv) {
+      return t("models.paramExtraVramElastic", {
+        gb: formatted,
+        kv,
+      });
+    }
+    return t("models.paramExtraVramWithKv", {
+      gb: formatted,
+      kv,
+    });
+  }
+  return t("models.paramExtraVram", { gb: formatted });
 });
 
 const estimatedTotalGb = computed(() => {
+  const rec = engineRecommendation.value;
+  if (rec && rec.memory.estimated_vram_mib > 0) {
+    return rec.memory.estimated_vram_mib / 1024;
+  }
   if (!props.modelBytes || props.modelBytes <= 0) return 0;
   return estimateColabOneVramMib(props.modelBytes, props.contextLength) / 1024;
+});
+
+const hostPleGb = computed(() => {
+  const rec = engineRecommendation.value;
+  if (!rec || rec.memory.host_ple_mib <= 0) return 0;
+  return rec.memory.host_ple_mib / 1024;
+});
+
+const ultraLongPrefillHint = computed(() => {
+  if (props.contextLength < 524288) return "";
+  const vramMib =
+    engineRecommendation.value?.gpu.vram_total_mib ||
+    props.targetGpu?.vramMib ||
+    0;
+  if (vramMib <= 0 || vramMib > 26000) return "";
+  return t("models.paramUltraLongPrefillHint", {
+    ctx: formatCtxKLabel(props.contextLength),
+  });
+});
+
+const legacyRemoteBlocksUltraLong = computed(() => {
+  if (props.contextLength <= 262144) return false;
+  const rt = props.runtime;
+  if (!rt || rt.state !== "ready") return false;
+  const caps = Array.isArray(rt.capabilities) ? rt.capabilities : [];
+  if (caps.includes("llm_multi_engine")) return false;
+  return caps.length > 0 || Boolean(rt.upgrade_available);
 });
 
 function applyPreset(preset: ColabOneParamPreset) {
@@ -692,15 +756,24 @@ function setTemp(raw: unknown) {
         </AButton>
       </ASpace>
       <div
-        v-if="extraVramByCtx.get(contextLength)"
+        v-if="currentKvDeltaLabel"
         class="co-param-vram-delta co-tabular"
       >
-        {{
-          t("models.paramExtraVram", {
-            gb: formatColabOneGb(extraVramByCtx.get(contextLength)!),
-          })
-        }}
+        {{ currentKvDeltaLabel }}
       </div>
+      <div
+        v-if="ultraLongPrefillHint"
+        class="co-param-prefill-hint"
+      >
+        {{ ultraLongPrefillHint }}
+      </div>
+      <AAlert
+        v-if="legacyRemoteBlocksUltraLong"
+        type="warning"
+        show-icon
+        :message="t('models.paramLegacyRemoteUltraLongWarn')"
+        class="co-param-legacy-ctx-alert"
+      />
     </div>
 
     <div class="co-param-section">
@@ -733,7 +806,7 @@ function setTemp(raw: unknown) {
         <span v-if="estimatedTotalGb > 0" class="co-param-effect-vram co-tabular">
           {{ t("models.paramEstTotalVram", { gb: formatColabOneGb(estimatedTotalGb) }) }}<template v-if="targetGpu && targetGpu.vramGb > 0">
             / {{ targetGpu.vramGb }} GB ({{ targetGpu.shortLabel }})</template
-          >
+          ><template v-if="hostPleGb > 0">{{ " " }}{{ t("models.paramHostPleInline", { gb: formatColabOneGb(hostPleGb) }) }}</template>
           <template v-if="modelBytes && modelBytes > 0">
             {{ " " }}{{ t("models.paramEstDisk", { gb: formatColabOneFileSize(modelBytes) }) }}<template
               v-if="targetGpu && (targetGpu.diskFreeGb > 0 || targetGpu.isLiveDisk)"
@@ -891,6 +964,17 @@ function setTemp(raw: unknown) {
 .co-param-vram-delta {
   font-size: 11px;
   color: var(--co-warning-text);
+}
+
+.co-param-prefill-hint {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--co-muted);
+}
+
+.co-param-legacy-ctx-alert {
+  padding: 6px 9px;
+  font-size: 11px;
 }
 
 .co-param-temp-val {

@@ -1334,6 +1334,7 @@ func (c *ColabOneController) validateMigrationSettings(src *migration.ColabOneMi
 		"release_mode":                       COLABONE_DEFAULT_RELEASE_MODE,
 		"release_cu_limit":                   COLABONE_DEFAULT_RELEASE_CU_LIMIT,
 		"auto_drive":                         true,
+		"auto_start_public_api":              true,
 		"download_threads":                   16,
 		"assign_max_attempts":                COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS,
 		"assign_proxy_enabled":               false,
@@ -1366,6 +1367,9 @@ func (c *ColabOneController) validateMigrationSettings(src *migration.ColabOneMi
 		}
 		if v, ok := isStrictBool(raw["auto_drive"]); ok {
 			next["auto_drive"] = v
+		}
+		if v, ok := isStrictBool(raw["auto_start_public_api"]); ok {
+			next["auto_start_public_api"] = v
 		}
 		if v, ok := asExactInt(raw["download_threads"]); ok && (v == 16 || v == 32) {
 			next["download_threads"] = v

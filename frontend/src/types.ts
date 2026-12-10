@@ -100,6 +100,7 @@ export interface TaskStatus {
     file_index: number;
     file_count: number;
     active_files?: number;
+    active_filenames?: string[];
     completed_files?: number;
     verifying_files?: number;
     backend?: string;
@@ -1485,6 +1486,7 @@ export interface ColabOneSnapshot {
     release_mode?: ColabOneReleaseMode;
     release_cu_limit?: number;
     auto_drive: boolean;
+    auto_start_public_api?: boolean;
     download_threads: number;
     assign_max_attempts?: number;
     assign_proxy_enabled?: boolean;
@@ -1622,6 +1624,7 @@ export const createColabOneSnapshot = (): ColabOneSnapshot => ({
     release_mode: COLABONE_DEFAULT_RELEASE_MODE,
     release_cu_limit: COLABONE_DEFAULT_RELEASE_CU_LIMIT,
     auto_drive: true,
+    auto_start_public_api: true,
     download_threads: 16,
     assign_max_attempts: COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS,
     assign_proxy_enabled: false,

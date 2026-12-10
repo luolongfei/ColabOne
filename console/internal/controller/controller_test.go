@@ -10715,3 +10715,237 @@ func TestPostRemoteModelMultiEngineBackwardCompatibilityAndRestoreOptions(t *tes
 		t.Fatalf("expected modern model.load to forward multi-engine options, got %#v", lastLoadBody)
 	}
 }
+
+func TestAutoStartPublicAPIAfterModelLoad(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Default auto_start_public_api is true, rejects non-bool, and persists false across restart.
+	dir := t.TempDir()
+	ctrl0 := NewColabOneController(ColabOneControllerConfig{
+		ConfigDir:  dir,
+		Vault:      NewColabOneMemoryVault(),
+		PublicAPI:  mockPublicAPI{},
+		Background: false,
+	})
+	snap0 := ctrl0.Snapshot()
+	if !asBool(asMap(snap0["settings"])["auto_start_public_api"]) {
+		t.Fatalf("expected auto_start_public_api default true, got %#v", snap0["settings"])
+	}
+	if _, err := ctrl0.Command(ctx, "settings.save", map[string]any{"auto_start_public_api": "yes"}); err == nil {
+		t.Fatal("expected non-boolean auto_start_public_api to be rejected")
+	}
+	if _, err := ctrl0.Command(ctx, "settings.save", map[string]any{"auto_start_public_api": false}); err != nil {
+		t.Fatalf("settings.save(false) failed: %v", err)
+	}
+	ctrl0.Close()
+
+	ctrl0Reload := NewColabOneController(ColabOneControllerConfig{
+		ConfigDir:  dir,
+		Vault:      NewColabOneMemoryVault(),
+		PublicAPI:  mockPublicAPI{},
+		Background: false,
+	})
+	if asBool(asMap(ctrl0Reload.Snapshot()["settings"])["auto_start_public_api"]) {
+		t.Fatalf("expected persisted auto_start_public_api=false after reload, got %#v", ctrl0Reload.Snapshot()["settings"])
+	}
+	ctrl0Reload.Close()
+
+	// 2. End-to-end auto-start on load completion, no duplicate triggers, no restart after api.stop, and re-trigger on next load.
+	h := newTestHarness(t, false)
+	ep := "ep-auto-api"
+	h.provider.addManagedSession(ep, "L4", "STANDARD", true)
+	if err := h.vault.Set("public_api", map[string]any{
+		"mode":         "named",
+		"domain":       "https://api.example.dev",
+		"tunnel_token": validCFToken(),
+		"api_key":      "co_" + strings.Repeat("K", 44),
+	}); err != nil {
+		t.Fatalf("vault.Set(public_api) failed: %v", err)
+	}
+
+	var mu sync.Mutex
+	publicActive := false
+	loadedModel := ""
+	currentTasks := []map[string]any{}
+	startCalls := 0
+	var lastStartBody map[string]any
+
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case method == "GET" && path == "snapshot":
+			pubState := "stopped"
+			if publicActive {
+				pubState = "ready"
+			}
+			return map[string]any{
+				"runtime": map[string]any{
+					"id":           ep,
+					"state":        "ready",
+					"protocol":     7,
+					"loaded_model": loadedModel,
+					"tasks":        deepCopyMapSlice(currentTasks),
+					"public_api": map[string]any{
+						"enabled": publicActive,
+						"state":   pubState,
+					},
+					"capabilities": []any{"public_api", "llm_multi_engine"},
+				},
+				"models": []map[string]any{
+					{"id": "qwen4-q8", "name": "Qwen4 Q8_0", "downloaded": true, "loaded": loadedModel == "qwen4-q8"},
+				},
+			}, nil
+		case method == "POST" && path == "public-api/start":
+			startCalls++
+			lastStartBody = deepCopyMap(asMap(body))
+			publicActive = true
+			return map[string]any{"enabled": true, "state": "starting"}, nil
+		case method == "POST" && path == "public-api/stop":
+			publicActive = false
+			return map[string]any{"enabled": false, "state": "stopped"}, nil
+		case method == "POST" && strings.HasSuffix(path, "/load"):
+			return map[string]any{"id": "load-task-2", "state": "running"}, nil
+		default:
+			return map[string]any{"ok": true}, nil
+		}
+	}
+
+	// Seed live runtime with a running load task.
+	mu.Lock()
+	currentTasks = []map[string]any{{"id": "load-task-1", "kind": "load", "state": "running", "model_id": "qwen4-q8"}}
+	mu.Unlock()
+	if err := h.ctrl.RefreshRemote(ctx, ep); err != nil {
+		t.Fatalf("initial RefreshRemote failed: %v", err)
+	}
+	mu.Lock()
+	if startCalls != 0 {
+		t.Fatalf("expected 0 auto-start calls while model is still loading, got %d", startCalls)
+	}
+	// Transition load task to completed with model loaded.
+	loadedModel = "qwen4-q8"
+	currentTasks = []map[string]any{{"id": "load-task-1", "kind": "load", "state": "completed", "model_id": "qwen4-q8"}}
+	mu.Unlock()
+
+	if err := h.ctrl.RefreshRemote(ctx, ep); err != nil {
+		t.Fatalf("post-load RefreshRemote failed: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return startCalls == 1 && publicActive
+	})
+	mu.Lock()
+	if asString(lastStartBody["domain"]) != "https://api.example.dev" || asString(lastStartBody["api_key"]) == "" {
+		t.Fatalf("unexpected auto-start payload: %#v", lastStartBody)
+	}
+	mu.Unlock()
+
+	// Manual api.stop must NOT be undone by subsequent refreshes while the same model remains loaded.
+	if _, err := h.ctrl.Command(ctx, "api.stop", map[string]any{}); err != nil {
+		t.Fatalf("api.stop failed: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		return !h.ctrl.opBusy.Load()
+	})
+	if err := h.ctrl.RefreshRemote(ctx, ep); err != nil {
+		t.Fatalf("RefreshRemote after api.stop failed: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	if startCalls != 1 || publicActive {
+		t.Fatalf("expected api.stop to stay stopped (startCalls=1, publicActive=false), got startCalls=%d publicActive=%v", startCalls, publicActive)
+	}
+	mu.Unlock()
+
+	// Next explicit model.load + completion triggers auto-start again.
+	if _, err := h.ctrl.Command(ctx, "model.load", map[string]any{"id": "qwen4-q8"}); err != nil {
+		t.Fatalf("second model.load failed: %v", err)
+	}
+	mu.Lock()
+	currentTasks = []map[string]any{
+		{"id": "load-task-1", "kind": "load", "state": "completed", "model_id": "qwen4-q8"},
+		{"id": "load-task-2", "kind": "load", "state": "running", "model_id": "qwen4-q8"},
+	}
+	mu.Unlock()
+	if err := h.ctrl.RefreshRemote(ctx, ep); err != nil {
+		t.Fatalf("RefreshRemote running task 2 failed: %v", err)
+	}
+	mu.Lock()
+	currentTasks = []map[string]any{
+		{"id": "load-task-1", "kind": "load", "state": "completed", "model_id": "qwen4-q8"},
+		{"id": "load-task-2", "kind": "load", "state": "completed", "model_id": "qwen4-q8"},
+	}
+	mu.Unlock()
+	if err := h.ctrl.RefreshRemote(ctx, ep); err != nil {
+		t.Fatalf("RefreshRemote completed task 2 failed: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return startCalls == 2 && publicActive
+	})
+
+	// 3. When auto_start_public_api is turned off, completing a new model load does NOT call public-api/start.
+	if _, err := h.ctrl.Command(ctx, "settings.save", map[string]any{"auto_start_public_api": false}); err != nil {
+		t.Fatalf("disable auto_start_public_api failed: %v", err)
+	}
+	if _, err := h.ctrl.Command(ctx, "api.stop", map[string]any{}); err != nil {
+		t.Fatalf("second api.stop failed: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		return !h.ctrl.opBusy.Load()
+	})
+	mu.Lock()
+	currentTasks = []map[string]any{{"id": "load-task-3", "kind": "load", "state": "running", "model_id": "qwen4-q8"}}
+	mu.Unlock()
+	_ = h.ctrl.RefreshRemote(ctx, ep)
+	mu.Lock()
+	currentTasks = []map[string]any{{"id": "load-task-3", "kind": "load", "state": "completed", "model_id": "qwen4-q8"}}
+	mu.Unlock()
+	_ = h.ctrl.RefreshRemote(ctx, ep)
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	if startCalls != 2 || publicActive {
+		t.Fatalf("expected disabled auto_start_public_api not to call start (startCalls=2), got %d active=%v", startCalls, publicActive)
+	}
+	mu.Unlock()
+
+	// 4. When auto_start_public_api is enabled but vault public_api config is missing, skip cleanly without calling start.
+	h2 := newTestHarness(t, false)
+	ep2 := "ep-auto-api-unconfigured"
+	h2.provider.addManagedSession(ep2, "L4", "STANDARD", true)
+	var uncfgStartCalls int32
+	var uncfgTasks []map[string]any
+	uncfgLoaded := ""
+	h2.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		switch {
+		case method == "GET" && path == "snapshot":
+			return map[string]any{
+				"runtime": map[string]any{
+					"id":           ep2,
+					"state":        "ready",
+					"protocol":     7,
+					"loaded_model": uncfgLoaded,
+					"tasks":        deepCopyMapSlice(uncfgTasks),
+					"public_api":   map[string]any{"enabled": false, "state": "stopped"},
+				},
+				"models": []map[string]any{},
+			}, nil
+		case method == "POST" && path == "public-api/start":
+			atomic.AddInt32(&uncfgStartCalls, 1)
+			return map[string]any{"enabled": true}, nil
+		default:
+			return map[string]any{"ok": true}, nil
+		}
+	}
+	uncfgTasks = []map[string]any{{"id": "t-uncfg", "kind": "load", "state": "running", "model_id": "qwen4-q8"}}
+	_ = h2.ctrl.RefreshRemote(ctx, ep2)
+	uncfgLoaded = "qwen4-q8"
+	uncfgTasks = []map[string]any{{"id": "t-uncfg", "kind": "load", "state": "completed", "model_id": "qwen4-q8"}}
+	_ = h2.ctrl.RefreshRemote(ctx, ep2)
+	time.Sleep(80 * time.Millisecond)
+	if atomic.LoadInt32(&uncfgStartCalls) != 0 {
+		t.Fatalf("expected 0 start calls when public_api vault config is missing, got %d", atomic.LoadInt32(&uncfgStartCalls))
+	}
+}

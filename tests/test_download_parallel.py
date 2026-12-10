@@ -291,6 +291,15 @@ def test_multi_file_balanced_concurrency_and_async_verification(tmp_path):
         task = ColabOneTask("download")
         task.transfer = ColabOneTransfer(sum(len(v) for v in payloads.values()), 6)
         task.transfer.count = len(items)
+        seen_messages: list[str] = []
+        orig_update = task.update
+
+        def _spy_update(**kwargs):
+            if "message" in kwargs:
+                seen_messages.append(str(kwargs["message"]))
+            return orig_update(**kwargs)
+
+        task.update = _spy_update
         download_files_parallel(
             items,
             task,
@@ -301,6 +310,9 @@ def test_multi_file_balanced_concurrency_and_async_verification(tmp_path):
             enable_xet=False,
         )
         assert state["peak_concurrent_files"] >= 2
+        assert any(
+            "shard1.gguf、shard2.gguf" in m for m in seen_messages
+        ), f"Expected distinct concurrent filenames in task messages, got: {seen_messages}"
         assert 1 < state["peak_conns"] <= 6
         assert sorted(verified) == ["shard1.gguf", "shard2.gguf", "shard3.gguf"]
         for path_key, data in payloads.items():

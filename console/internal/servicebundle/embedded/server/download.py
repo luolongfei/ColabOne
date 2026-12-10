@@ -20,7 +20,7 @@ from http.cookiejar import DefaultCookiePolicy
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import random
 import re
 import socket
@@ -604,6 +604,7 @@ class ColabOneTransfer:
         self.phase, self.file = "connecting", ""
         self.index, self.count = 0, 0
         self.active_files = 0
+        self.active_filenames: list[str] = []
         self.completed_files = 0
         self.verifying_files = 0
         self.backend = ""
@@ -646,6 +647,7 @@ class ColabOneTransfer:
                 "file_index": self.index,
                 "file_count": self.count,
                 "active_files": self.active_files,
+                "active_filenames": list(self.active_filenames),
                 "completed_files": self.completed_files,
                 "verifying_files": self.verifying_files,
                 "backend": self.backend,
@@ -1738,21 +1740,32 @@ def download_files_parallel(
 
     prev_cancel_hook = _install_task_cancel_hook(task, _run_cancel_cbs)
 
+    def _format_parallel_message(sorted_active: list[ColabOneDownloadItem]) -> str:
+        names = [
+            PurePosixPath(it.display_name).name or it.display_name
+            for it in sorted_active
+        ]
+        if len(names) == 2:
+            return f"并行下载 2 个文件 · {names[0]}、{names[1]}"
+        return f"并行下载 {len(names)} 个文件 · {names[0]}、{names[1]} 等"
+
     def _sync_transfer_locked(*, update_message: bool = True) -> tuple[int, int, bool]:
         downloaded = done_initial + sum(file_downloaded.values())
         should_report = False
+        sorted_active = sorted(active_downloading.values(), key=lambda it: it.index)
         with stats.lock:
             stats.downloaded = downloaded
-            stats.active_files = len(active_downloading)
+            stats.active_files = len(sorted_active)
+            stats.active_filenames = [it.display_name for it in sorted_active]
             stats.verifying_files = len(active_verifying)
             stats.completed_files = completed_files
             if len(used_backends) > 1:
                 stats.backend = "mixed"
             elif len(used_backends) == 1:
                 stats.backend = next(iter(used_backends))
-            if active_downloading:
+            if sorted_active:
                 stats.phase = "downloading"
-                primary = min(active_downloading.values(), key=lambda it: it.index)
+                primary = sorted_active[0]
                 stats.file = primary.display_name
                 stats.index = primary.index
             elif active_verifying:
@@ -1762,18 +1775,15 @@ def download_files_parallel(
                 stats.index = primary.index
             total_bytes = stats.total
             now = time.monotonic()
-            if active_downloading and now - stats.last_report >= 5:
+            if sorted_active and now - stats.last_report >= 5:
                 stats.last_report = now
                 should_report = True
         msg_to_set: str | None = None
         if update_message:
-            if len(active_downloading) > 1:
-                primary = min(active_downloading.values(), key=lambda it: it.index)
-                msg_to_set = (
-                    f"并行下载 {len(active_downloading)} 个文件 · {primary.display_name}"
-                )
-            elif len(active_downloading) == 1:
-                only = next(iter(active_downloading.values()))
+            if len(sorted_active) > 1:
+                msg_to_set = _format_parallel_message(sorted_active)
+            elif len(sorted_active) == 1:
+                only = sorted_active[0]
                 msg_to_set = (
                     single_message_fn(only)
                     if single_message_fn is not None

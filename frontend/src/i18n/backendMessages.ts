@@ -7163,18 +7163,31 @@ const PATTERN_RULES: PatternRule[] = [
   {
     re: /^并行下载 (\d+) 个文件 · (.+)$/,
     format: (m, loc) => {
-      const [, count, path] = m;
+      const [, count, rawNames] = m;
+      const hasMore = rawNames.endsWith(" 等");
+      const trimmed = hasMore ? rawNames.slice(0, -2) : rawNames;
+      const parts = trimmed.split("、");
       switch (loc) {
-        case "en-US":
-          return `Downloading ${count} files in parallel · ${path}`;
-        case "zh-TW":
-          return `並行下載 ${count} 個檔案 · ${path}`;
-        case "zh-HK":
-          return `並行下載 ${count} 個檔案 · ${path}`;
-        case "ja-JP":
-          return `${count} ファイルを並列ダウンロード中 · ${path}`;
-        case "ko-KR":
-          return `파일 ${count}개 병렬 다운로드 중 · ${path}`;
+        case "en-US": {
+          const joined = parts.join(", ") + (hasMore ? ", etc." : "");
+          return `Downloading ${count} files in parallel · ${joined}`;
+        }
+        case "zh-TW": {
+          const joined = parts.join("、") + (hasMore ? " 等" : "");
+          return `並行下載 ${count} 個檔案 · ${joined}`;
+        }
+        case "zh-HK": {
+          const joined = parts.join("、") + (hasMore ? " 等" : "");
+          return `並行下載 ${count} 個檔案 · ${joined}`;
+        }
+        case "ja-JP": {
+          const joined = parts.join("、") + (hasMore ? " ほか" : "");
+          return `${count} ファイルを並列ダウンロード中 · ${joined}`;
+        }
+        case "ko-KR": {
+          const joined = parts.join(", ") + (hasMore ? " 외" : "");
+          return `파일 ${count}개 병렬 다운로드 중 · ${joined}`;
+        }
         default:
           return m[0];
       }
@@ -9761,6 +9774,26 @@ const PATTERN_RULES: PatternRule[] = [
           return `パブリック API の自動復元に失敗しました。手動で起動してください: ${detail}`;
         case "ko-KR":
           return `외부 API 자동 복원에 실패했습니다. 수동으로 켜 주세요: ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^模型已装载，自动开启对外 API 失败，请手动开启：(.+)$/s,
+    format: (m, loc) => {
+      const detail = translateInner(m[1], loc);
+      switch (loc) {
+        case "en-US":
+          return `Model loaded, but auto-starting Public API failed; please start it manually: ${detail}`;
+        case "zh-TW":
+          return `模型已載入，自動開啟對外 API 失敗，請手動開啟：${detail}`;
+        case "zh-HK":
+          return `模型已載入，自動開啟對外 API 失敗，請手動開啟：${detail}`;
+        case "ja-JP":
+          return `モデルを読み込みましたが、外部 API の自動開始に失敗しました。手動で開始してください: ${detail}`;
+        case "ko-KR":
+          return `모델을 로드했지만 외부 API 자동 시작에 실패했습니다. 수동으로 켜 주세요: ${detail}`;
         default:
           return m[0];
       }

@@ -891,3 +891,88 @@ def test_seppia_startup_timeout_falls_back_to_llama_cpp_preserving_auto_options(
     assert "超时" in st["llm_engine"]["fallback_reason"]
     rt.unload()
     assert rt.status()["llm_engine"] is None
+
+
+def test_first_principles_physical_vram_and_ultra_long_context(tmp_path):
+    q8 = _qwen4_gguf_spec(quant="Q8_0", shard1_gb=21.6, shard2_gb=12.1)
+    l4_gpu = {"name": "NVIDIA L4", "compute_cap": "8.9", "total_mib": 23034, "used_mib": 300}
+    h100_gpu = {"name": "NVIDIA H100 80GB HBM3", "compute_cap": "9.0", "total_mib": 81559, "used_mib": 500}
+
+    # 1. Qwen4 Q8_0 on L4: 0-VRAM Host PLE (~12.1 GiB) excluded from active VRAM, realistic physical KV deltas.
+    rec_256k = recommend_colabone_inference_plan(q8, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=262144)
+    assert rec_256k["kv_cache_mode"] == "seal4"
+    assert rec_256k["memory"]["elastic_kv"] is True
+    assert rec_256k["memory"]["supports_ultra_long_ctx"] is True
+    assert 11500 <= rec_256k["memory"]["host_ple_mib"] <= 13000
+    assert 21500 <= rec_256k["memory"]["active_weight_mib"] <= 22800
+    assert 1200 <= rec_256k["memory"]["kv_delta_from_8k_mib"] <= 1700
+
+    rec_512k = recommend_colabone_inference_plan(q8, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=524288)
+    assert rec_512k["kv_cache_mode"] == "seal2"
+    assert 1400 <= rec_512k["memory"]["kv_delta_from_8k_mib"] <= 1900
+
+    rec_1m = recommend_colabone_inference_plan(q8, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=1048576)
+    assert rec_1m["kv_cache_mode"] == "seal2"
+    assert 3000 <= rec_1m["memory"]["kv_delta_from_8k_mib"] <= 3700
+
+    # 2. Single-file / Hub-summary Qwen4 UD-IQ4_XS (30 GiB total) splits ~35% Host PLE and fits full VRAM on L4.
+    iq4_summary = {
+        "id": "qwen4-iq4-summary",
+        "name": "Qwen4-35B-A3B-UD-IQ4_XS",
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "filename": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        "format": "gguf",
+        "size": int(30.0 * 1024**3),
+    }
+    rec_iq4_l4 = recommend_colabone_inference_plan(iq4_summary, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=8192)
+    assert rec_iq4_l4["memory"]["host_ple_mib"] >= 10000
+    assert rec_iq4_l4["memory"]["estimated_vram_mib"] < 23000
+    assert rec_iq4_l4["full_vram"] is True
+
+    # 3. llama.cpp unlocks ultra-long context for hybrid families and auto-selects Q4_0 KV for non-MLA >= 256K.
+    rec_llama_512k = recommend_colabone_inference_plan(
+        q8,
+        gpu=h100_gpu,
+        host_ram_avail_mib=150000,
+        context_length=524288,
+        requested_engine="llama_cpp",
+        requested_kv_cache="auto",
+    )
+    assert rec_llama_512k["effective_engine"] == "llama_cpp"
+    assert rec_llama_512k["kv_cache_mode"] == "q4_0"
+    assert rec_llama_512k["memory"]["supports_ultra_long_ctx"] is True
+    assert rec_llama_512k["memory"]["elastic_kv"] is False
+
+    # Verify _build_llama_load_plans honors auto-selected q4_0 KV cache flags.
+    rt = ColabOneRuntime(tmp_path / "remote", ROOT / "catalog")
+    q8_512k = _qwen4_gguf_spec(quant="Q8_0", shard1_gb=21.6, shard2_gb=12.1, ctx=524288)
+    _needs_hybrid, plans = rt._build_llama_load_plans(
+        tmp_path / "llama-server",
+        q8_512k,
+        tmp_path / "model.gguf",
+        h100_gpu,
+    )
+    assert "--cache-type-k" in plans[0][1]
+    k_idx = plans[0][1].index("--cache-type-k")
+    v_idx = plans[0][1].index("--cache-type-v")
+    assert plans[0][1][k_idx + 1] == "q4_0"
+    assert plans[0][1][v_idx + 1] == "q4_0"
+
+    # 4. MLA models (DeepSeek-V4) stay on Q8_0 KV in llama.cpp even at 512K.
+    ds_mla = {
+        "id": "deepseek-v4-q4",
+        "name": "DeepSeek-V4-Q4_K_M",
+        "description": "DeepSeek-V4 MLA MoE",
+        "format": "gguf",
+        "size": int(45 * 1024**3),
+    }
+    rec_mla = recommend_colabone_inference_plan(
+        ds_mla,
+        gpu=h100_gpu,
+        host_ram_avail_mib=150000,
+        context_length=524288,
+        requested_engine="llama_cpp",
+        requested_kv_cache="auto",
+    )
+    assert rec_mla["kv_cache_mode"] == "q8_0"
+    assert rec_mla["memory"]["supports_ultra_long_ctx"] is True

@@ -266,6 +266,10 @@ type ColabOneController struct {
 	cachedDefaultLocale             atomic.Value
 	notifiedTasks                   map[string]bool
 	pendingNotifications            []pendingControllerNotification
+	autoStartAPIHandled             map[string]bool
+	autoStartAPIInFlight            map[string]bool
+	autoStartAPISuppressGen         map[string]uint64
+	pendingAutoStartAPI             []colabOneAutoStartAPITarget
 	lastAuthNotifyAt                map[string]time.Time
 	shareNotifyTestMu               sync.Mutex
 	shareNotifyTestTimes            map[string][]time.Time
@@ -424,6 +428,9 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 		outboundLoggerOwned:                     cfg.OutboundLoggerOwned,
 		notifyHooks:                             cfg.SystemNotifyHooks,
 		notifiedTasks:                           make(map[string]bool),
+		autoStartAPIHandled:                     make(map[string]bool),
+		autoStartAPIInFlight:                    make(map[string]bool),
+		autoStartAPISuppressGen:                 make(map[string]uint64),
 		lastAuthNotifyAt:                        make(map[string]time.Time),
 		rootCtx:                                 rootCtx,
 		cancelRoot:                              cancelRoot,
@@ -1369,6 +1376,7 @@ func (c *ColabOneController) Snapshot() map[string]any {
 	}
 	publicSettings["assign_proxy_enabled"] = assignProxyEnabled
 	publicSettings["allow_share_host_ai_keys"] = asBool(c.settings["allow_share_host_ai_keys"])
+	publicSettings["auto_start_public_api"] = asBoolDefault(c.settings, "auto_start_public_api", true)
 	apiCompactionPolicy := c.currentAPICompactionPolicyLocked()
 	oneShotSnap := c.oneShotSnapshotLocked()
 	c.mu.Unlock()
@@ -1744,6 +1752,7 @@ func (c *ColabOneController) flushActivityLogs(entries []pendingActivityLog) {
 	}
 	var pendingNotifs []pendingControllerNotification
 	var pendingHandRelays []colabOneHandRefineRelayItem
+	var pendingAutoStartAPIs []colabOneAutoStartAPITarget
 	c.mu.Lock()
 	if len(c.pendingNotifications) > 0 {
 		pendingNotifs = c.pendingNotifications
@@ -1753,12 +1762,19 @@ func (c *ColabOneController) flushActivityLogs(entries []pendingActivityLog) {
 		pendingHandRelays = c.pendingHandRefineRelay
 		c.pendingHandRefineRelay = nil
 	}
+	if len(c.pendingAutoStartAPI) > 0 {
+		pendingAutoStartAPIs = c.pendingAutoStartAPI
+		c.pendingAutoStartAPI = nil
+	}
 	c.mu.Unlock()
 	if len(pendingNotifs) > 0 {
 		c.emitPendingNotifications(pendingNotifs)
 	}
 	if len(pendingHandRelays) > 0 {
 		c.triggerBackgroundAPIHandRefineRelay(pendingHandRelays)
+	}
+	if len(pendingAutoStartAPIs) > 0 {
+		c.triggerAutoStartPublicAPIAfterModelLoad(pendingAutoStartAPIs)
 	}
 }
 
@@ -1905,12 +1921,19 @@ func (c *ColabOneController) updateWithSessionsLocked(values map[string]any, ses
 
 		tasks := asMapSlice(rt["tasks"])
 		activeTaskIDs := make(map[string]bool, len(tasks))
+		completedLoadTaskID := ""
+		hasActiveLoadTask := false
 		for _, task := range tasks {
 			if task == nil {
 				continue
 			}
 			tid := asString(task["id"])
 			activeTaskIDs[tid] = true
+			tKindCheck := asString(task["kind"])
+			tStateCheck := asString(task["state"])
+			if (tKindCheck == "load" || tKindCheck == "download") && (tStateCheck == "running" || tStateCheck == "queued") {
+				hasActiveLoadTask = true
+			}
 			cursor := c.taskLogCursor[tid]
 			for _, entry := range asMapSlice(task["logs"]) {
 				if entry == nil {
@@ -1954,6 +1977,9 @@ func (c *ColabOneController) updateWithSessionsLocked(values map[string]any, ses
 						c.notifiedTasks[notifyKey] = true
 						c.pendingNotifications = append(c.pendingNotifications, pn)
 					}
+				}
+				if tKind == "load" && tState == "completed" && tid != "" {
+					completedLoadTaskID = tid
 				}
 			}
 
@@ -2021,6 +2047,17 @@ func (c *ColabOneController) updateWithSessionsLocked(values map[string]any, ses
 				c.pruneNotifiedTasksForEndpointLocked(newEP, activeTaskIDs)
 			}
 		}
+
+		c.maybeQueueAutoStartPublicAPILocked(
+			newEP,
+			newState,
+			prevState,
+			sameEndpoint,
+			previous,
+			rt,
+			completedLoadTaskID,
+			hasActiveLoadTask,
+		)
 	}
 
 	if rt, ok := values["runtime"].(map[string]any); ok && asString(rt["state"]) == "stopped" {
@@ -3051,9 +3088,16 @@ func (c *ColabOneController) restoreRemoteAfterUpgrade(ctx context.Context, plan
 			c.log(fmt.Sprintf("自动重新装载模型 %s 失败，请手动装载：%v", label, err), "模型", "warning")
 		} else {
 			c.log(fmt.Sprintf("正在按更新前规格自动重新装载模型 %s%s", label, suffix), "模型", "info")
-			if _, err := c.remote(ctx, "POST", "models/"+loadedModel+"/load", modelOptions, endpoint, 0); err != nil {
+			if loadRes, err := c.remote(ctx, "POST", "models/"+loadedModel+"/load", modelOptions, endpoint, 0); err != nil {
 				c.log(fmt.Sprintf("自动重新装载模型 %s 失败，请手动装载：%v", label, err), "模型", "warning")
 			} else {
+				if !wantPublicAPI {
+					loadTaskID := ""
+					if m := asMap(loadRes); m != nil {
+						loadTaskID = asTrimmedString(m["id"])
+					}
+					c.markAutoStartPublicAPIHandled(endpoint, loadTaskID, loadedModel)
+				}
 				changed = true
 			}
 		}
@@ -3153,6 +3197,255 @@ func (c *ColabOneController) restoreRemoteAfterUpgrade(ctx context.Context, plan
 	if changed {
 		_ = c.RefreshRemote(ctx, endpoint)
 	}
+}
+
+type colabOneAutoStartAPITarget struct {
+	endpoint    string
+	modelID     string
+	suppressGen uint64
+}
+
+func isPublicAPIActive(pub map[string]any) bool {
+	if pub == nil {
+		return false
+	}
+	st := asString(pub["state"])
+	return asBool(pub["enabled"]) || st == "starting" || st == "ready" || st == "reconnecting"
+}
+
+func (c *ColabOneController) markAutoStartPublicAPIHandled(endpoint, taskID, modelID string) {
+	ep := strings.TrimSpace(endpoint)
+	if ep == "" {
+		ep = c.activeEndpoint()
+	}
+	if ep == "" {
+		return
+	}
+	c.mu.Lock()
+	if taskID != "" {
+		c.autoStartAPIHandled[ep+":"+taskID] = true
+	}
+	if modelID != "" {
+		c.autoStartAPIHandled[ep+":loaded:"+modelID] = true
+	}
+	c.mu.Unlock()
+}
+
+func (c *ColabOneController) suppressAutoStartPublicAPIForCurrentRuntime() {
+	sessions := c.vaultSessions()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	rt := asMap(c.data["runtime"])
+	ep := firstNonEmpty(asString(rt["id"]), c.activeEndpointFromLocked(sessions))
+	if ep == "" {
+		return
+	}
+	c.autoStartAPISuppressGen[ep]++
+	if loaded := asTrimmedString(rt["loaded_model"]); loaded != "" {
+		c.autoStartAPIHandled[ep+":loaded:"+loaded] = true
+	}
+	for _, task := range asMapSlice(rt["tasks"]) {
+		if task == nil {
+			continue
+		}
+		tid := asString(task["id"])
+		tKind := asString(task["kind"])
+		if tid != "" && (tKind == "load" || tKind == "download") {
+			c.autoStartAPIHandled[ep+":"+tid] = true
+		}
+	}
+}
+
+func (c *ColabOneController) clearAutoStartPublicAPIHandledModel(modelID string) {
+	mid := strings.TrimSpace(modelID)
+	if mid == "" {
+		return
+	}
+	ep := c.activeEndpoint()
+	c.mu.Lock()
+	if ep == "" {
+		ep = asString(asMap(c.data["runtime"])["id"])
+	}
+	if ep != "" {
+		delete(c.autoStartAPIHandled, ep+":loaded:"+mid)
+	}
+	c.mu.Unlock()
+}
+
+func (c *ColabOneController) maybeQueueAutoStartPublicAPILocked(
+	ep string,
+	newState string,
+	prevState string,
+	sameEndpoint bool,
+	previous map[string]any,
+	rt map[string]any,
+	completedLoadTaskID string,
+	hasActiveLoadTask bool,
+) {
+	if ep == "" {
+		return
+	}
+	if newState != "ready" {
+		if newState == "stopped" {
+			loadedPrefix := ep + ":loaded:"
+			for key := range c.autoStartAPIHandled {
+				if strings.HasPrefix(key, loadedPrefix) {
+					delete(c.autoStartAPIHandled, key)
+				}
+			}
+		}
+		return
+	}
+	newLoaded := asTrimmedString(rt["loaded_model"])
+	if newLoaded == "" {
+		loadedPrefix := ep + ":loaded:"
+		for key := range c.autoStartAPIHandled {
+			if strings.HasPrefix(key, loadedPrefix) {
+				delete(c.autoStartAPIHandled, key)
+			}
+		}
+		return
+	}
+	if !asBoolDefault(c.settings, "auto_start_public_api", true) {
+		return
+	}
+	if isPublicAPIActive(asMap(rt["public_api"])) {
+		return
+	}
+	if c.autoStartAPIInFlight[ep] {
+		return
+	}
+
+	handledKey := ""
+	if completedLoadTaskID != "" {
+		taskKey := ep + ":" + completedLoadTaskID
+		if !c.autoStartAPIHandled[taskKey] {
+			handledKey = taskKey
+		}
+	}
+	if handledKey == "" && sameEndpoint && prevState == "ready" && !hasActiveLoadTask {
+		prevLoaded := asTrimmedString(previous["loaded_model"])
+		if prevLoaded != newLoaded {
+			loadedKey := ep + ":loaded:" + newLoaded
+			if !c.autoStartAPIHandled[loadedKey] {
+				handledKey = loadedKey
+			}
+		}
+	}
+	if handledKey == "" {
+		return
+	}
+
+	c.autoStartAPIHandled[handledKey] = true
+	c.autoStartAPIHandled[ep+":loaded:"+newLoaded] = true
+	c.autoStartAPIInFlight[ep] = true
+	c.pendingAutoStartAPI = append(c.pendingAutoStartAPI, colabOneAutoStartAPITarget{
+		endpoint:    ep,
+		modelID:     newLoaded,
+		suppressGen: c.autoStartAPISuppressGen[ep],
+	})
+}
+
+func (c *ColabOneController) triggerAutoStartPublicAPIAfterModelLoad(targets []colabOneAutoStartAPITarget) {
+	for _, target := range targets {
+		tgt := target
+		if !c.spawn(func() {
+			c.autoStartPublicAPIAfterModelLoad(tgt)
+		}) {
+			c.mu.Lock()
+			delete(c.autoStartAPIInFlight, tgt.endpoint)
+			c.mu.Unlock()
+		}
+	}
+}
+
+func (c *ColabOneController) autoStartPublicAPIAfterModelLoad(target colabOneAutoStartAPITarget) {
+	defer func() {
+		c.mu.Lock()
+		delete(c.autoStartAPIInFlight, target.endpoint)
+		c.mu.Unlock()
+	}()
+
+	if c.stop.IsSet() || c.rootCtx.Err() != nil || c.opBusy.Load() {
+		return
+	}
+	if _, owned := c.vaultSessions()[target.endpoint]; !owned {
+		return
+	}
+
+	c.mu.Lock()
+	enabled := asBoolDefault(c.settings, "auto_start_public_api", true)
+	suppressed := c.autoStartAPISuppressGen[target.endpoint] != target.suppressGen
+	rt := asMap(c.data["runtime"])
+	rtReady := rt != nil && asString(rt["state"]) == "ready" && (asString(rt["id"]) == "" || asString(rt["id"]) == target.endpoint)
+	rtLoaded := asTrimmedString(rt["loaded_model"]) != ""
+	pubActive := isPublicAPIActive(asMap(rt["public_api"]))
+	c.mu.Unlock()
+
+	if !enabled || suppressed || !rtReady || !rtLoaded || pubActive {
+		return
+	}
+
+	c.vaultConfigMu.Lock()
+	saved := map[string]any{}
+	if v, ok := c.vault.Get("public_api"); ok {
+		if m := asMap(v); m != nil {
+			saved = deepCopyMap(m)
+		}
+	}
+	domain := asString(saved["domain"])
+	tunnelTok := asString(saved["tunnel_token"])
+	apiKey := asString(saved["api_key"])
+	generatedKey := false
+	if apiKey == "" && strings.TrimSpace(domain) != "" && strings.TrimSpace(tunnelTok) != "" {
+		apiKey = generateAPIKey()
+		generatedKey = true
+	}
+	apiConfig, err := c.validatePublicAPIConfig(map[string]any{
+		"mode":         "named",
+		"domain":       domain,
+		"tunnel_token": tunnelTok,
+		"api_key":      apiKey,
+	})
+	if err == nil && generatedKey {
+		stored := deepCopyMap(saved)
+		stored["mode"] = "named"
+		stored["api_key"] = asString(apiConfig["api_key"])
+		stored["domain"] = asString(apiConfig["domain"])
+		stored["tunnel_token"] = asString(apiConfig["tunnel_token"])
+		if setErr := c.vault.Set("public_api", stored); setErr != nil {
+			err = setErr
+		}
+	}
+	c.vaultConfigMu.Unlock()
+
+	if err != nil {
+		c.log("模型已装载，因尚未配置对外 API 固定域名或 Cloudflare Tunnel Token，已跳过自动开启对外 API", "API", "info")
+		return
+	}
+
+	// Re-check suppression & ownership immediately before dispatching the remote start request.
+	c.mu.Lock()
+	suppressedNow := c.autoStartAPISuppressGen[target.endpoint] != target.suppressGen || !asBoolDefault(c.settings, "auto_start_public_api", true)
+	c.mu.Unlock()
+	if suppressedNow || c.stop.IsSet() || c.opBusy.Load() {
+		return
+	}
+	if _, owned := c.vaultSessions()[target.endpoint]; !owned {
+		return
+	}
+
+	c.log("模型已装载，正在按系统设置自动开启对外 API 服务与公网隧道", "API", "info")
+	if _, err := c.remote(c.rootCtx, "POST", "public-api/start", apiConfig, target.endpoint, 0); err != nil {
+		if strings.Contains(err.Error(), "请先关闭当前 API 服务") {
+			return
+		}
+		c.log(fmt.Sprintf("模型已装载，自动开启对外 API 失败，请手动开启：%v", err), "API", "warning")
+		return
+	}
+	c.syncRemoteAPICompactionPolicy(c.rootCtx, target.endpoint, false, false)
+	c.log("模型已装载完成，已自动开启对外 API 服务与公网隧道", "API", "info")
+	_, _ = c.refreshRemote(c.rootCtx, target.endpoint, true)
 }
 
 // UpgradeService updates the remote ColabOne service bundle, optionally tearing down
@@ -3373,31 +3666,52 @@ func (c *ColabOneController) pruneNotifiedTasksForEndpointLocked(ep string, acti
 	if activeTaskIDs == nil {
 		delete(c.autoReleaseTasks, ep)
 	}
-	if len(c.notifiedTasks) == 0 {
-		return
-	}
 	prefix := ep + ":"
-	for key := range c.notifiedTasks {
-		if !strings.HasPrefix(key, prefix) {
-			continue
+	if len(c.notifiedTasks) > 0 {
+		for key := range c.notifiedTasks {
+			if !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			if activeTaskIDs == nil {
+				delete(c.notifiedTasks, key)
+				continue
+			}
+			rest := key[len(prefix):]
+			lastColon := strings.LastIndexByte(rest, ':')
+			if lastColon <= 0 {
+				delete(c.notifiedTasks, key)
+				continue
+			}
+			tid := rest[:lastColon]
+			if !activeTaskIDs[tid] {
+				delete(c.notifiedTasks, key)
+			}
 		}
-		if activeTaskIDs == nil {
-			delete(c.notifiedTasks, key)
-			continue
-		}
-		rest := key[len(prefix):]
-		lastColon := strings.LastIndexByte(rest, ':')
-		if lastColon <= 0 {
-			delete(c.notifiedTasks, key)
-			continue
-		}
-		tid := rest[:lastColon]
-		if !activeTaskIDs[tid] {
-			delete(c.notifiedTasks, key)
+		if len(c.notifiedTasks) > 512 {
+			clear(c.notifiedTasks)
 		}
 	}
-	if len(c.notifiedTasks) > 512 {
-		clear(c.notifiedTasks)
+	if len(c.autoStartAPIHandled) > 0 {
+		loadedPrefix := prefix + "loaded:"
+		for key := range c.autoStartAPIHandled {
+			if !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			if activeTaskIDs == nil {
+				delete(c.autoStartAPIHandled, key)
+				continue
+			}
+			if strings.HasPrefix(key, loadedPrefix) {
+				continue
+			}
+			tid := key[len(prefix):]
+			if !activeTaskIDs[tid] {
+				delete(c.autoStartAPIHandled, key)
+			}
+		}
+		if len(c.autoStartAPIHandled) > 512 {
+			clear(c.autoStartAPIHandled)
+		}
 	}
 }
 
@@ -5837,7 +6151,7 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 	c.mu.Unlock()
 
 	public := make(map[string]any)
-	for _, k := range []string{"gpu", "idle_minutes", "release_mode", "release_cu_limit", "auto_drive", "download_threads", "assign_max_attempts", "assign_proxy_enabled", "allow_share_host_ai_keys"} {
+	for _, k := range []string{"gpu", "idle_minutes", "release_mode", "release_cu_limit", "auto_drive", "auto_start_public_api", "download_threads", "assign_max_attempts", "assign_proxy_enabled", "allow_share_host_ai_keys"} {
 		if v, exists := payload[k]; exists {
 			public[k] = v
 		}
@@ -5921,6 +6235,11 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 			return nil, errors.New("自动挂载云盘设置不合法")
 		}
 	}
+	if v, exists := public["auto_start_public_api"]; exists {
+		if _, ok := isStrictBool(v); !ok {
+			return nil, errors.New("装载模型后自动开启对外 API 设置不合法")
+		}
+	}
 	if v, exists := public["assign_proxy_enabled"]; exists {
 		if _, ok := isStrictBool(v); !ok {
 			return nil, errors.New("分配代理开关设置不合法")
@@ -5970,6 +6289,7 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 	var (
 		prevProxyEnabled      bool
 		prevAllowShareHostKey bool
+		prevAutoStartAPI      bool
 		idleChanged           bool
 		snapshotSettings      map[string]any
 		existingProxy         string
@@ -6043,6 +6363,7 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 		prevMode, prevIdle, prevCULimit, _ := c.currentReleasePolicyLocked()
 		prevProxyEnabled = asBool(c.settings["assign_proxy_enabled"])
 		prevAllowShareHostKey = asBool(c.settings["allow_share_host_ai_keys"])
+		prevAutoStartAPI = asBoolDefault(c.settings, "auto_start_public_api", true)
 		for k, v := range public {
 			c.settings[k] = v
 		}
@@ -6121,6 +6442,13 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 			summaryParts = append(summaryParts, "已允许分享工作流使用管理员 API 密钥")
 		} else {
 			summaryParts = append(summaryParts, "已拒绝分享工作流使用管理员 API 密钥")
+		}
+	}
+	if _, exists := public["auto_start_public_api"]; exists && asBoolDefault(snapshotSettings, "auto_start_public_api", true) != prevAutoStartAPI {
+		if asBoolDefault(snapshotSettings, "auto_start_public_api", true) {
+			summaryParts = append(summaryParts, "已开启装载模型后自动启动对外 API")
+		} else {
+			summaryParts = append(summaryParts, "已关闭装载模型后自动启动对外 API")
 		}
 	}
 	c.log("已保存设置（"+strings.Join(summaryParts, " · ")+"）", "设置", "info")

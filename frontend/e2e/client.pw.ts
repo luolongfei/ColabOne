@@ -14261,6 +14261,131 @@ test("multi-engine advisor recommends Seppia on L4, supports Safetensors Hub fil
     .toContain("safetensors");
 });
 
+test("first-principles physical VRAM preview accurately sizes 256K/512K/1M KV, separates Host PLE, unlocks llama.cpp, and warns on legacy remotes", async ({
+  page,
+}) => {
+  await mock(page, true);
+  await page.evaluate(() => {
+    const state = (window as any).__state;
+    state.runtime.gpu = {
+      name: "NVIDIA L4",
+      compute_cap: "8.9",
+      total_mib: 23034,
+      used_mib: 400,
+    };
+    state.runtime.capabilities = ["basic_runtime"];
+    state.runtime.upgrade_available = true;
+    state.runtime.loaded_model = "qwen4-35b-a3b-q8";
+    state.models.unshift({
+      id: "qwen4-35b-a3b-q8",
+      api_id: "colabone/qwen4-35b-a3b-q8",
+      name: "Qwen4-35B-A3B (Q8_0 精度优先)",
+      description: "35B-A3B MoE + 20B PLE / Q8_0 / Seppia DFlash2 热专家缓存",
+      min_vram_mib: 16000,
+      context_length: 8192,
+      temperature: 0.7,
+      format: "gguf",
+      engine: "auto",
+      speculative_mode: "auto",
+      kv_cache_mode: "auto",
+      size: 36_200_000_000,
+      downloaded: true,
+      loaded: true,
+      common: true,
+      files: [
+        {
+          repo: "unsloth/Qwen4-35B-A3B-GGUF",
+          revision: "a".repeat(40),
+          path: "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+          size: 23_200_000_000,
+          sha256: "b".repeat(64),
+          role: "model",
+        },
+        {
+          repo: "unsloth/Qwen4-35B-A3B-GGUF",
+          revision: "a".repeat(40),
+          path: "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+          size: 13_000_000_000,
+          sha256: "c".repeat(64),
+          role: "shard",
+        },
+      ],
+    });
+  });
+
+  await navItem(page, "对外 API").click();
+  const drawer = await openApiModelDrawer(page);
+  const cfg = drawer.locator(".co-model-config-drawer").first();
+  await expect(cfg).toBeVisible();
+
+  // 1. Clicking 256K shows physical ~1.4 GB elastic SealKV 4-bit delta (not inflated +77.5 GB) and 19万字 copy.
+  await cfg.getByRole("button", { name: "256K", exact: true }).click();
+  await expect(cfg.locator(".co-param-live-note")).toContainText("19 万");
+  await expect(cfg.locator(".co-param-vram-delta")).toContainText("SealKV 4-bit");
+  await expect(cfg.locator(".co-param-vram-delta")).toContainText("按需弹性分配");
+  await expect(cfg.locator(".co-param-vram-delta")).not.toContainText("77.");
+  await expect(cfg.locator(".co-param-effect-vram")).toContainText("Host PLE");
+  await expect(cfg.locator(".co-param-legacy-ctx-alert")).toHaveCount(0);
+
+  // 2. Clicking 1M switches to SealKV 2-bit (~3.3 GB delta), shows 1M (not 1024K), shows L4 prefill notice & legacy upgrade warning.
+  await cfg.getByRole("button", { name: "1M", exact: true }).click();
+  await expect(cfg.locator(".co-param-live-note")).toContainText("75 万");
+  await expect(cfg.locator(".co-param-vram-delta")).toContainText("SealKV 2-bit");
+  await expect(cfg.locator(".co-param-vram-delta")).not.toContainText("317.");
+  await expect(cfg.locator(".co-param-prefill-hint")).toContainText("1M");
+  await expect(cfg.locator(".co-param-prefill-hint")).toContainText("Prefill");
+  await expect(cfg.locator(".co-param-legacy-ctx-alert")).toContainText("升级控制服务");
+  await expect(cfg.locator(".co-param-effect-box")).toContainText("1M 上下文");
+  await expect(cfg.locator(".co-param-effect-box")).not.toContainText("1024K");
+
+  // 3. Switching engine to llama.cpp keeps 512K/1M buttons unlocked and auto-selects Q4_0 KV cache.
+  const engineSelect = cfg.locator(".co-engine-select").nth(0);
+  await engineSelect.click();
+  await page.locator(".co-engine-select-dropdown:visible").getByText("llama.cpp", { exact: true }).click();
+  await expect(cfg.getByRole("button", { name: "512K", exact: true })).toBeVisible();
+  await expect(cfg.getByRole("button", { name: "1M", exact: true })).toBeVisible();
+  await expect(cfg.locator(".co-param-vram-delta")).toContainText("Q4_0 KV");
+});
+
+test("Settings shows auto-start Public API after model load toggle enabled by default and persists changes", async ({
+  page,
+}) => {
+  await mock(page, true);
+  await navItem(page, "设置").click();
+
+  const row = page.locator('[data-testid="settings-auto-start-public-api-row"]');
+  await expect(row).toBeVisible();
+  await expect(row).toContainText("装载模型后自动开启对外 API");
+
+  const sw = page.locator('[data-testid="settings-auto-start-public-api-switch"]');
+  await expect(sw).toBeVisible();
+  await expect(sw).toHaveAttribute("aria-checked", "true");
+
+  await sw.click();
+  await expect(sw).toHaveAttribute("aria-checked", "false");
+  await expect
+    .poll(async () =>
+      page.evaluate(() =>
+        (window as any).__calls
+          .filter((c: any) => c.action === "settings.save")
+          .map((c: any) => c.payload?.auto_start_public_api),
+      ),
+    )
+    .toContain(false);
+
+  await sw.click();
+  await expect(sw).toHaveAttribute("aria-checked", "true");
+  await expect
+    .poll(async () =>
+      page.evaluate(() =>
+        (window as any).__calls
+          .filter((c: any) => c.action === "settings.save")
+          .map((c: any) => c.payload?.auto_start_public_api),
+      ),
+    )
+    .toEqual([false, true]);
+});
+
 test("Community hub search automatically recognizes Hugging Face collection URLs and renders collection banner", async ({
   page,
 }) => {

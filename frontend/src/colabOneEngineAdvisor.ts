@@ -43,6 +43,17 @@ export interface ColabOneEngineRecommendation {
     llama_ubatch_size: number;
     llama_mtp_draft_n: number;
   };
+  memory: {
+    active_weight_mib: number;
+    host_ple_mib: number;
+    kv_cache_mib: number;
+    kv_delta_from_8k_mib: number;
+    drafter_mib: number;
+    runtime_overhead_mib: number;
+    estimated_vram_mib: number;
+    elastic_kv: boolean;
+    supports_ultra_long_ctx: boolean;
+  };
   fallback_engines: ColabOneConcreteEngine[];
   gpu: {
     name: string;
@@ -85,6 +96,14 @@ export interface ColabOneAdvisorModelInput {
 
 const SEPPIA_COMPUTE_CAPS = new Set(["8.6", "8.9", "12.0"]);
 const SEPPIA_MODEL_FAMILIES = new Set(["qwen4-35b-a3b", "inkling-2-mini"]);
+const ULTRA_LONG_CTX_FAMILIES = new Set([
+  "qwen4-35b-a3b",
+  "qwen4",
+  "inkling-2-mini",
+  "qwen3.8",
+  "gemma-4",
+  "deepseek-v4",
+]);
 const MOE_TOKEN_RE = /(?:^|[^a-z0-9])(moe|a\d+(?:\.\d+)?b)(?:[^a-z0-9]|$)/i;
 const QWEN4_35B_RE = /qwen[-_.]?4[-_.\s]*35b[-_.\s]*a3b/i;
 const INKLING_2_MINI_RE = /(?:inkling|caveling)[-_.\s]*2[-_.\s]*mini/i;
@@ -249,6 +268,11 @@ function inferModelProfile(model: ColabOneAdvisorModelInput) {
     MOE_TOKEN_RE.test(archLow) ||
     ["mixtral", "qwen3-next", "qwen3_next", "kimi-k2", "kimi_k2"].some((t) => archLow.includes(t));
 
+  const isMla =
+    ["deepseek-v3", "deepseek-v4", "glm-5"].includes(archFamily) ||
+    archLow.includes("kimi") ||
+    archLow.includes("mla");
+
   const isPleHybrid =
     ["qwen4-35b-a3b", "qwen4", "qwen3.8", "deepseek-v4", "gemma-4"].includes(archFamily) ||
     ["flash-next", "flash_next", "engram", "ple"].some((t) => archLow.includes(t));
@@ -289,6 +313,7 @@ function inferModelProfile(model: ColabOneAdvisorModelInput) {
     format,
     arch_family: archFamily,
     is_moe: isMoe,
+    is_mla: isMla,
     is_ple_hybrid: isPleHybrid,
     has_native_mtp: hasNativeMtp,
     dflash2_drafter_id: dflash2DrafterId,
@@ -300,18 +325,54 @@ function inferModelProfile(model: ColabOneAdvisorModelInput) {
   };
 }
 
-function estimateKvMib(archFamily: string, isPleHybrid: boolean, ctx: number, kvMode: string): number {
+function estimateKvMib(
+  archFamily: string,
+  isPleHybrid: boolean,
+  primaryMib: number,
+  ctx: number,
+  kvMode: string,
+): number {
   const safeCtx = Math.max(512, ctx || 8192);
-  const isQwen4 = ["qwen4-35b-a3b", "qwen4", "inkling-2-mini"].includes(archFamily);
-  const bf16Per8k = isQwen4 ? 192 : isPleHybrid ? 320 : 768;
+  let bf16Per8k: number;
+  let constStateMib: number;
+  if (["qwen4-35b-a3b", "qwen4", "inkling-2-mini"].includes(archFamily)) {
+    // 10 QSA layers (2 KV heads x 256 head_dim + block-4 MQA indexer) ~ 20.6 KiB/tok BF16 (~165 MiB / 8K)
+    // + 30 Gated DeltaNet linear-attention layers ~ 32 MiB O(1) constant state
+    bf16Per8k = 165;
+    constStateMib = 32;
+  } else if (["qwen3.8", "deepseek-v4", "deepseek-v3", "glm-5"].includes(archFamily)) {
+    bf16Per8k = 280;
+    constStateMib = 32;
+  } else if (archFamily === "gemma-4") {
+    bf16Per8k = 240;
+    constStateMib = 192;
+  } else if (isPleHybrid) {
+    bf16Per8k = 280;
+    constStateMib = 32;
+  } else {
+    constStateMib = 0;
+    if (primaryMib < 4096) bf16Per8k = 160;
+    else if (primaryMib < 12288) bf16Per8k = 320;
+    else if (primaryMib < 30720) bf16Per8k = 512;
+    else bf16Per8k = 1024;
+  }
   const scale: Record<string, number> = {
     bf16: 1.0,
-    q8_0: 0.55,
+    q8_0: 0.53,
     seal4: 0.28,
-    q4_0: 0.3,
+    q4_0: 0.29,
     seal2: 0.16,
   };
-  return Math.max(64, Math.round((safeCtx / 8192) * bf16Per8k * (scale[kvMode] ?? 0.55)));
+  return Math.max(
+    32,
+    Math.round(constStateMib + (safeCtx / 8192) * bf16Per8k * (scale[kvMode] ?? 0.53)),
+  );
+}
+
+function estimateRuntimeOverheadMib(primaryMib: number): number {
+  if (primaryMib <= 0) return 0;
+  if (primaryMib < 512) return Math.round(primaryMib * 0.15 + 128);
+  return Math.round(Math.min(1536, Math.max(384, primaryMib * 0.04 + 384)));
 }
 
 function computeLlamaMoeCacheMib(
@@ -425,6 +486,15 @@ function estimateSpeedBand(
   return ["hybrid", "15-40 tok/s"];
 }
 
+const STATIC_TIER_USABLE_VRAM_MIB: Record<string, number> = {
+  G4: 97887,
+  H100: 81559,
+  A100_80: 81920,
+  A100_40: 40960,
+  L4: 23034,
+  T4: 15360,
+};
+
 export function recommendColabOneInferencePlan(
   model: ColabOneAdvisorModelInput,
   targetGpu?: ColabOneGpuTarget | null,
@@ -444,8 +514,15 @@ export function recommendColabOneInferencePlan(
     : String(targetGpu?.label || targetGpu?.shortLabel || targetGpu?.id || "");
   const vramTotalMib = useLiveGpu
     ? Math.max(0, Number(runtime?.gpu?.total_mib || 0))
-    : Math.max(0, Number(targetGpu?.vramMib || 0));
-  const vramUsedMib = useLiveGpu ? Math.max(0, Number(runtime?.gpu?.used_mib || 0)) : 512;
+    : Math.max(
+        0,
+        Number(
+          (targetGpu?.id && STATIC_TIER_USABLE_VRAM_MIB[targetGpu.id]) ||
+            targetGpu?.vramMib ||
+            0,
+        ),
+      );
+  const vramUsedMib = useLiveGpu ? Math.max(0, Number(runtime?.gpu?.used_mib || 0)) : 300;
   const vramFreeMib = vramTotalMib > 0 ? Math.max(0, vramTotalMib - vramUsedMib) : 0;
   const hostRamAvailMib = useLiveGpu
     ? Math.round(Number(runtime?.resources?.memory?.available_bytes || 0) / (1024 * 1024))
@@ -575,36 +652,70 @@ export function recommendColabOneInferencePlan(
     effectiveSpec = "mtp";
   }
 
-  const drafterVramMib = effectiveSpec === "dflash2" ? 800 : 0;
-  const headroomMib = Math.max(0, vramFreeMib - primaryMib - drafterVramMib - 1536);
-  let effectiveKv: Exclude<ColabOneKvCacheChoice, "auto"> = "q8_0";
-  if (reqKv !== "auto") {
-    effectiveKv = reqKv;
-    if (effectiveEngine === "llama_cpp" && (effectiveKv === "seal4" || effectiveKv === "seal2")) {
-      effectiveKv = effectiveKv === "seal4" ? "q8_0" : "q4_0";
-    } else if (
-      effectiveEngine === "sglang" &&
-      (effectiveKv === "seal4" || effectiveKv === "seal2" || effectiveKv === "q4_0")
-    ) {
-      effectiveKv = "q8_0";
-    }
-  } else if (effectiveEngine === "seppia") {
-    const bf16Need = estimateKvMib(profile.arch_family, profile.is_ple_hybrid, ctx, "bf16");
-    const q8Need = estimateKvMib(profile.arch_family, profile.is_ple_hybrid, ctx, "q8_0");
-    if (headroomMib >= bf16Need && ctx <= 65536) effectiveKv = "bf16";
-    else if (headroomMib >= q8Need && ctx <= 262144) effectiveKv = "q8_0";
-    else if (ctx <= 262144) effectiveKv = "seal4";
-    else effectiveKv = "seal2";
-  } else if (effectiveEngine === "sglang") {
-    const bf16Need = estimateKvMib(profile.arch_family, profile.is_ple_hybrid, ctx, "bf16");
-    effectiveKv = headroomMib >= bf16Need || capTuple[0] < 8 || (capTuple[0] === 8 && capTuple[1] < 9) ? "bf16" : "q8_0";
-  } else {
-    effectiveKv = "q8_0";
-  }
+  const runtimeOverheadMib = estimateRuntimeOverheadMib(primaryMib);
+  const drafterVramMib = effectiveSpec === "dflash2" ? 760 : 0;
+  const headroomMib = Math.max(0, vramFreeMib - primaryMib - drafterVramMib - runtimeOverheadMib);
 
-  const kvMib = estimateKvMib(profile.arch_family, profile.is_ple_hybrid, ctx, effectiveKv);
+  const resolveKvForCtx = (targetCtx: number): Exclude<ColabOneKvCacheChoice, "auto"> => {
+    if (reqKv !== "auto") {
+      let chosen: Exclude<ColabOneKvCacheChoice, "auto"> = reqKv;
+      if (effectiveEngine === "llama_cpp" && (chosen === "seal4" || chosen === "seal2")) {
+        chosen = chosen === "seal4" ? "q8_0" : "q4_0";
+      } else if (
+        effectiveEngine === "sglang" &&
+        (chosen === "seal4" || chosen === "seal2" || chosen === "q4_0")
+      ) {
+        chosen = "q8_0";
+      }
+      return chosen;
+    }
+    if (effectiveEngine === "seppia") {
+      const bf16Need = estimateKvMib(profile.arch_family, profile.is_ple_hybrid, primaryMib, targetCtx, "bf16");
+      const q8Need = estimateKvMib(profile.arch_family, profile.is_ple_hybrid, primaryMib, targetCtx, "q8_0");
+      if (headroomMib >= bf16Need && targetCtx <= 65536) return "bf16";
+      if (headroomMib >= q8Need && targetCtx <= 262144) return "q8_0";
+      if (targetCtx <= 262144) return "seal4";
+      return "seal2";
+    }
+    if (effectiveEngine === "sglang") {
+      const bf16Need = estimateKvMib(profile.arch_family, profile.is_ple_hybrid, primaryMib, targetCtx, "bf16");
+      return headroomMib >= bf16Need || capTuple[0] < 8 || (capTuple[0] === 8 && capTuple[1] < 9)
+        ? "bf16"
+        : "q8_0";
+    }
+    const q8Need = estimateKvMib(profile.arch_family, profile.is_ple_hybrid, primaryMib, targetCtx, "q8_0");
+    if (
+      !profile.is_mla &&
+      (targetCtx >= 262144 || (vramFreeMib > 0 && headroomMib < q8Need && targetCtx >= 131072))
+    ) {
+      return "q4_0";
+    }
+    return "q8_0";
+  };
+
+  const effectiveKv = resolveKvForCtx(ctx);
+  const kvMib = estimateKvMib(profile.arch_family, profile.is_ple_hybrid, primaryMib, ctx, effectiveKv);
+  const baseKv8kMib = estimateKvMib(
+    profile.arch_family,
+    profile.is_ple_hybrid,
+    primaryMib,
+    8192,
+    resolveKvForCtx(8192),
+  );
+  const kvDeltaFrom8kMib = ctx > 8192 ? Math.max(0, kvMib - baseKv8kMib) : 0;
+  const activeWeightMib = Math.round(primaryMib);
+  const hostPleMib = Math.round(pleMib);
+  const estimatedVramMib =
+    activeWeightMib > 0
+      ? activeWeightMib + kvMib + drafterVramMib + runtimeOverheadMib
+      : 0;
+  const supportsUltraLongCtx =
+    effectiveEngine === "seppia" ||
+    effectiveEngine === "sglang" ||
+    ULTRA_LONG_CTX_FAMILIES.has(profile.arch_family) ||
+    profile.is_ple_hybrid;
   const fullVram =
-    vramFreeMib > 0 && primaryMib * 1.06 + kvMib + drafterVramMib + 1024 <= vramFreeMib;
+    vramFreeMib > 0 && estimatedVramMib > 0 && estimatedVramMib <= vramFreeMib;
   const moeCacheMib =
     effectiveEngine === "llama_cpp" && profile.is_moe && !fullVram
       ? computeLlamaMoeCacheMib(vramTotalMib, vramFreeMib, primaryMib, kvMib)
@@ -736,6 +847,17 @@ export function recommendColabOneInferencePlan(
       llama_batch_size: llamaBatchSize,
       llama_ubatch_size: llamaUbatchSize,
       llama_mtp_draft_n: llamaMtpDraftN,
+    },
+    memory: {
+      active_weight_mib: activeWeightMib,
+      host_ple_mib: hostPleMib,
+      kv_cache_mib: kvMib,
+      kv_delta_from_8k_mib: kvDeltaFrom8kMib,
+      drafter_mib: drafterVramMib,
+      runtime_overhead_mib: runtimeOverheadMib,
+      estimated_vram_mib: estimatedVramMib,
+      elastic_kv: effectiveEngine === "seppia",
+      supports_ultra_long_ctx: supportsUltraLongCtx,
     },
     fallback_engines: fallbackEngines,
     gpu: {

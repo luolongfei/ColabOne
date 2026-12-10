@@ -63,6 +63,7 @@ import {
   resolveColabOneDefaultGpuTarget,
   resolveColabOneGpuTarget,
   type ColabOneFileDiskState,
+  type ColabOneGpuTarget,
   type ColabOneGpuTargetId,
   type ColabOneHubFile,
   type ColabOneTargetDiskFit,
@@ -457,6 +458,25 @@ function modelFitTagColor(fit: ColabOneVramFit): string {
   return "blue";
 }
 
+function estimatePhysicalModelVramMib(
+  model: ModelSpec,
+  gpu: ColabOneGpuTarget,
+  ctx: number,
+): number {
+  const opts = modelOptions.value[model.id];
+  const rt = gpu.id === "CURRENT" ? props.state.runtime : null;
+  const rec = recommendColabOneInferencePlan(model, gpu, rt, {
+    context_length: ctx,
+    engine: opts?.engine || model.engine || "auto",
+    speculative_mode: opts?.speculative_mode || model.speculative_mode || "auto",
+    kv_cache_mode: opts?.kv_cache_mode || model.kv_cache_mode || "auto",
+  });
+  if (rec.memory.estimated_vram_mib > 0) {
+    return rec.memory.estimated_vram_mib;
+  }
+  return estimateColabOneModelVramMib(model, ctx);
+}
+
 function vramNotice(
   model: ModelSpec,
 ): { type: "info" | "warning"; message: string } | null {
@@ -471,7 +491,7 @@ function vramNotice(
   }
   const ctx =
     modelOptions.value[model.id]?.context_length || model.context_length || 8192;
-  const needMib = estimateColabOneModelVramMib(model, ctx);
+  const needMib = estimatePhysicalModelVramMib(model, liveGpuTarget.value, ctx);
   if (!needMib) return null;
   const fit = evaluateColabOneVramFit(needMib, liveGpuTarget.value);
   if (!fit.requiresHybrid) return null;
@@ -516,7 +536,7 @@ const modelFitById = computed(() => {
   for (const model of filtered.value) {
     const ctx =
       modelOptions.value[model.id]?.context_length || model.context_length || 8192;
-    const estMib = estimateColabOneModelVramMib(model, ctx);
+    const estMib = estimatePhysicalModelVramMib(model, targetGpu.value, ctx);
     map.set(
       model.id,
       estMib > 0 ? evaluateColabOneVramFit(estMib, targetGpu.value) : null,
@@ -531,7 +551,7 @@ function modelFitForTarget(model: ModelSpec): ColabOneVramFit | null {
   }
   const ctx =
     modelOptions.value[model.id]?.context_length || model.context_length || 8192;
-  const estMib = estimateColabOneModelVramMib(model, ctx);
+  const estMib = estimatePhysicalModelVramMib(model, targetGpu.value, ctx);
   if (estMib <= 0) return null;
   return evaluateColabOneVramFit(estMib, targetGpu.value);
 }

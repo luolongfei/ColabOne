@@ -1472,6 +1472,8 @@ describe("ColabOne ComfyUI catalog & digital human backend i18n", () => {
       "工作流权重全部已验证：26.57 GiB，用时 92.4 秒，平均传输 294.2 MiB/s；复用 128.0 MiB",
       "工作流权重全部已验证：26.57 GiB，用时 41.2 秒，平均传输 660.5 MiB/s；复用 0.0 MiB（Xet 加速）",
       "并行下载 2 个文件 · Q8_0/Qwen4-35B-A3B-Unbound-Q8_0-00001-of-00002.gguf",
+      "并行下载 2 个文件 · Qwen4-35B-A3B-Unbound-Q8_0-00001-of-00002.gguf、Qwen4-35B-A3B-Unbound-Q8_0-00002-of-00002.gguf",
+      "并行下载 3 个文件 · shard-00001.gguf、shard-00002.gguf 等",
       "启用 Hugging Face Xet 加速：并行下载 2 个文件（同时活跃最多 2 个，并发上限 32）",
       "进度 64.2% · 35.89/55.90 GiB · 482.5 MiB/s · 32 个连接 · 并行 2 个文件 · Xet",
       "Xet 加速传输异常，自动回退 HTTP 多文件分块续传（RuntimeError: timeout）：shard1.gguf",

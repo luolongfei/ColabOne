@@ -19,6 +19,9 @@ COLABONE_MODEL_FORMATS = ("gguf", "safetensors")
 
 COLABONE_SEPPIA_COMPUTE_CAPS = frozenset({"8.6", "8.9", "12.0"})
 COLABONE_SEPPIA_MODEL_FAMILIES = frozenset({"qwen4-35b-a3b", "inkling-2-mini"})
+COLABONE_ULTRA_LONG_CTX_FAMILIES = frozenset(
+    {"qwen4-35b-a3b", "qwen4", "inkling-2-mini", "qwen3.8", "gemma-4", "deepseek-v4"}
+)
 COLABONE_DFLASH2_DRAFTER_BY_FAMILY = {
     "qwen4-35b-a3b": "qwen4-35b-a3b-dflash2",
 }
@@ -197,9 +200,9 @@ def infer_colabone_model_profile(model: Any) -> dict[str, Any]:
         if m1 and m2 and m1.group(2) == "00001" and m2.group(2) == "00002":
             primary_bytes = weight_sizes[0][1]
             ple_bytes = weight_sizes[1][1]
-    elif fmt == "safetensors" and arch_family in ("qwen4-35b-a3b", "qwen4") and total_bytes > 0:
-        # Roughly 35% of Qwen4-35B-A3B total weights is the host-offloadable 20.5B PLE table.
-        ple_bytes = int(total_bytes * 0.35)
+    elif arch_family in ("qwen4-35b-a3b", "qwen4") and total_bytes > 0:
+        # 2-shard Qwen4 GGUF summary (size-only) / multi-shard / Safetensors: ~35% is host-offloadable 20.5B PLE table.
+        ple_bytes = int(round(total_bytes * 0.35))
         primary_bytes = max(1, total_bytes - ple_bytes)
 
     from common.hub import extract_quantization
@@ -242,26 +245,58 @@ def infer_colabone_model_profile(model: Any) -> dict[str, Any]:
 
 
 def _estimate_kv_mib(profile: dict[str, Any], ctx_tokens: int, kv_mode: str) -> int:
-    """Rough VRAM footprint (MiB) of KV cache for planning precision-first KV selection."""
+    """First-principles VRAM footprint (MiB) of KV cache + constant linear-attention state.
+
+    Physical equations:
+    - Qwen4-35B-A3B (40 layers = 30 Gated DeltaNet + 10 QSA, 2 KV heads x 256 head_dim + block-4 indexer):
+      ~20.6 KiB/token in BF16 (~165 MiB / 8K) + ~32 MiB O(1) linear-attention state.
+      SealKV 4-bit (~4.41 bit/val) -> ~1.5 GiB @ 256K, ~2.9 GiB @ 512K.
+      SealKV 2-bit (~2.41 bit/val) -> ~1.7 GiB @ 512K, ~3.3 GiB @ 1M.
+    - Hybrid MLA / DeltaNet (Qwen3.8, DeepSeek-V3/V4, GLM-5): ~280 MiB / 8K BF16 + 32 MiB state.
+    - Hybrid SWA (Gemma-4): ~240 MiB / 8K BF16 + 192 MiB sliding-window state.
+    - Generic dense/MoE GQA: scaled by active non-PLE weights instead of total disk bytes.
+    """
     ctx = max(512, int(ctx_tokens or 8192))
-    # Hybrid DeltaNet + QSA (Qwen4) uses ~1/4 full-attention layers -> tiny KV per token.
-    is_qwen4 = profile.get("arch_family") in ("qwen4-35b-a3b", "qwen4", "inkling-2-mini")
-    is_hybrid = is_qwen4 or bool(profile.get("is_ple_hybrid"))
-    # Base MiB per 8K tokens at bf16.
-    if is_qwen4:
-        bf16_per_8k = 192.0
-    elif is_hybrid:
-        bf16_per_8k = 320.0
+    arch = str(profile.get("arch_family") or "generic")
+    primary_mib = float(profile.get("primary_bytes") or 0) / (1024 * 1024)
+    if arch in ("qwen4-35b-a3b", "qwen4", "inkling-2-mini"):
+        bf16_per_8k = 165.0
+        const_state_mib = 32.0
+    elif arch in ("qwen3.8", "deepseek-v4", "deepseek-v3", "glm-5"):
+        bf16_per_8k = 280.0
+        const_state_mib = 32.0
+    elif arch == "gemma-4":
+        bf16_per_8k = 240.0
+        const_state_mib = 192.0
+    elif profile.get("is_ple_hybrid"):
+        bf16_per_8k = 280.0
+        const_state_mib = 32.0
     else:
-        bf16_per_8k = 768.0
+        const_state_mib = 0.0
+        if primary_mib < 4096:
+            bf16_per_8k = 160.0
+        elif primary_mib < 12288:
+            bf16_per_8k = 320.0
+        elif primary_mib < 30720:
+            bf16_per_8k = 512.0
+        else:
+            bf16_per_8k = 1024.0
     scale = {
         "bf16": 1.0,
-        "q8_0": 0.55,
+        "q8_0": 0.53,
         "seal4": 0.28,
-        "q4_0": 0.30,
+        "q4_0": 0.29,
         "seal2": 0.16,
-    }.get(kv_mode, 0.55)
-    return max(64, int(round((ctx / 8192.0) * bf16_per_8k * scale)))
+    }.get(kv_mode, 0.53)
+    return max(32, int(round(const_state_mib + (ctx / 8192.0) * bf16_per_8k * scale)))
+
+
+def _estimate_runtime_overhead_mib(primary_mib: float) -> int:
+    if primary_mib <= 0:
+        return 0
+    if primary_mib < 512:
+        return int(round(primary_mib * 0.15 + 128.0))
+    return int(round(min(1536.0, max(384.0, primary_mib * 0.04 + 384.0))))
 
 
 def _compute_llama_moe_cache_mib(
@@ -548,36 +583,57 @@ def recommend_colabone_inference_plan(
             effective_spec = "off"
 
     # Precision-first KV cache resolution.
-    drafter_vram_mib = 800 if effective_spec == "dflash2" else 0
-    headroom_mib = max(0.0, vram_free_mib - primary_mib - drafter_vram_mib - 1536.0)
-    if req_kv != "auto":
-        effective_kv = req_kv
-        if effective_engine == "llama_cpp" and effective_kv in ("seal4", "seal2"):
-            effective_kv = "q8_0" if effective_kv == "seal4" else "q4_0"
-        elif effective_engine == "sglang" and effective_kv in ("seal4", "seal2", "q4_0"):
-            effective_kv = "q8_0"
-    elif effective_engine == "seppia":
-        bf16_need = _estimate_kv_mib(profile, ctx, "bf16")
-        q8_need = _estimate_kv_mib(profile, ctx, "q8_0")
-        if headroom_mib >= bf16_need and ctx <= 65536:
-            effective_kv = "bf16"
-        elif headroom_mib >= q8_need and ctx <= 262144:
-            effective_kv = "q8_0"
-        elif ctx <= 262144:
-            effective_kv = "seal4"
-        else:
-            effective_kv = "seal2"
-    elif effective_engine == "sglang":
-        bf16_need = _estimate_kv_mib(profile, ctx, "bf16")
-        if headroom_mib >= bf16_need or cap_tuple < (8, 9):
-            effective_kv = "bf16"
-        else:
-            effective_kv = "q8_0"
-    else:
-        effective_kv = "q8_0"
+    runtime_overhead_mib = _estimate_runtime_overhead_mib(primary_mib)
+    drafter_vram_mib = 760 if effective_spec == "dflash2" else 0
+    headroom_mib = max(0.0, vram_free_mib - primary_mib - drafter_vram_mib - runtime_overhead_mib)
 
+    def _resolve_kv_for_ctx(target_ctx: int) -> str:
+        if req_kv != "auto":
+            chosen = req_kv
+            if effective_engine == "llama_cpp" and chosen in ("seal4", "seal2"):
+                chosen = "q8_0" if chosen == "seal4" else "q4_0"
+            elif effective_engine == "sglang" and chosen in ("seal4", "seal2", "q4_0"):
+                chosen = "q8_0"
+            return chosen
+        if effective_engine == "seppia":
+            bf16_need = _estimate_kv_mib(profile, target_ctx, "bf16")
+            q8_need = _estimate_kv_mib(profile, target_ctx, "q8_0")
+            if headroom_mib >= bf16_need and target_ctx <= 65536:
+                return "bf16"
+            if headroom_mib >= q8_need and target_ctx <= 262144:
+                return "q8_0"
+            if target_ctx <= 262144:
+                return "seal4"
+            return "seal2"
+        if effective_engine == "sglang":
+            bf16_need = _estimate_kv_mib(profile, target_ctx, "bf16")
+            return "bf16" if (headroom_mib >= bf16_need or cap_tuple < (8, 9)) else "q8_0"
+        # llama_cpp: keep Q8_0 by default; auto-compact to Q4_0 on ultra-long non-MLA contexts when VRAM is tight.
+        q8_need = _estimate_kv_mib(profile, target_ctx, "q8_0")
+        if (not profile.get("is_mla")) and (
+            target_ctx >= 262144
+            or (vram_free_mib > 0 and headroom_mib < q8_need and target_ctx >= 131072)
+        ):
+            return "q4_0"
+        return "q8_0"
+
+    effective_kv = _resolve_kv_for_ctx(ctx)
     kv_mib = _estimate_kv_mib(profile, ctx, effective_kv)
-    full_vram = vram_free_mib > 0 and (primary_mib * 1.06 + kv_mib + drafter_vram_mib + 1024 <= vram_free_mib)
+    base_kv_8k_mib = _estimate_kv_mib(profile, 8192, _resolve_kv_for_ctx(8192))
+    kv_delta_from_8k_mib = max(0, kv_mib - base_kv_8k_mib) if ctx > 8192 else 0
+    active_weight_mib = int(round(primary_mib))
+    host_ple_mib = int(round(ple_mib))
+    estimated_vram_mib = (
+        active_weight_mib + kv_mib + drafter_vram_mib + runtime_overhead_mib
+        if active_weight_mib > 0
+        else 0
+    )
+    supports_ultra_long_ctx = (
+        effective_engine in ("seppia", "sglang")
+        or profile["arch_family"] in COLABONE_ULTRA_LONG_CTX_FAMILIES
+        or bool(profile["is_ple_hybrid"])
+    )
+    full_vram = vram_free_mib > 0 and estimated_vram_mib > 0 and estimated_vram_mib <= vram_free_mib
     moe_cache_mib = 0
     if effective_engine == "llama_cpp" and profile["is_moe"] and not full_vram:
         moe_cache_mib = _compute_llama_moe_cache_mib(vram_total_mib, vram_free_mib, primary_mib, kv_mib)
@@ -709,6 +765,17 @@ def recommend_colabone_inference_plan(
             "llama_batch_size": llama_batch_size,
             "llama_ubatch_size": llama_ubatch_size,
             "llama_mtp_draft_n": llama_mtp_draft_n,
+        },
+        "memory": {
+            "active_weight_mib": active_weight_mib,
+            "host_ple_mib": host_ple_mib,
+            "kv_cache_mib": kv_mib,
+            "kv_delta_from_8k_mib": kv_delta_from_8k_mib,
+            "drafter_mib": drafter_vram_mib,
+            "runtime_overhead_mib": runtime_overhead_mib,
+            "estimated_vram_mib": estimated_vram_mib,
+            "elastic_kv": effective_engine == "seppia",
+            "supports_ultra_long_ctx": supports_ultra_long_ctx,
         },
         "fallback_engines": fallback_engines,
         "gpu": {

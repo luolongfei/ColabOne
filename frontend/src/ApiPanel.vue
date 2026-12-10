@@ -238,6 +238,22 @@ const activeModelTaskSpec = computed(() =>
     ? props.state.models.find((m) => m.id === activeModelTask.value!.model_id)
     : undefined,
 );
+const activeModelTaskSubText = computed(() => {
+  const task = activeModelTask.value;
+  if (!task) return "";
+  return task.message ? tb(task.message) : t("api.taskProgressFallback");
+});
+const visibleModelSwitchStatus = computed(() => {
+  const statusText = modelSwitchStatus.value.trim();
+  if (!statusText) return "";
+  if (
+    activeModelTask.value &&
+    statusText === activeModelTaskSubText.value.trim()
+  ) {
+    return "";
+  }
+  return statusText;
+});
 const activeContextTokens = computed(
   () =>
     props.state.runtime.active_options?.context_length ||
@@ -1258,11 +1274,7 @@ onUnmounted(() => {
             <template v-else-if="activeModelTask">
               <span>
                 <ColabOnePrivacyText
-                  :text="
-                    activeModelTask.message
-                      ? tb(activeModelTask.message)
-                      : t('api.taskProgressFallback')
-                  "
+                  :text="activeModelTaskSubText"
                   :context="privacyContext"
                 />
               </span>
@@ -1302,8 +1314,11 @@ onUnmounted(() => {
           </AButton>
         </ASpace>
       </div>
-      <div v-if="modelSwitchStatus" role="status" aria-live="polite" class="co-api-model-sub">
-        {{ modelSwitchStatus }}
+      <div v-if="visibleModelSwitchStatus" role="status" aria-live="polite" class="co-api-model-sub">
+        <ColabOnePrivacyText
+          :text="visibleModelSwitchStatus"
+          :context="privacyContext"
+        />
       </div>
     </ACard>
 

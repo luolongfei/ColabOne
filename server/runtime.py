@@ -1717,6 +1717,7 @@ class ColabOneRuntime:
             task.transfer.downloaded = total
             task.transfer.completed_files = len(model.files)
             task.transfer.active_files = 0
+            task.transfer.active_filenames = []
             task.transfer.verifying_files = 0
             elapsed = max(time.monotonic() - task.transfer.started, 0.1)
             received_bytes = task.transfer.received
@@ -2324,10 +2325,14 @@ class ColabOneRuntime:
             else 0
         )
         req_kv_mode = str(getattr(m, "kv_cache_mode", "auto") or "auto").strip().lower()
+        rec_llama_kv = str(llama_rec.get("kv_cache_mode") or "q8_0").strip().lower()
         primary_kv_type = "q8_0"
         if req_kv_mode == "bf16":
             primary_kv_type = "f16"
-        elif req_kv_mode in ("q4_0", "seal2") and not is_mla_arch:
+        elif (
+            req_kv_mode in ("q4_0", "seal2")
+            or (req_kv_mode == "auto" and rec_llama_kv == "q4_0")
+        ) and not is_mla_arch:
             primary_kv_type = "q4_0"
         # Reserve headroom for CUDA 12.8 / cuBLAS / Blackwell runtime workspace.
         if gpu_total_mib >= 75000:

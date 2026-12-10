@@ -42,6 +42,7 @@ import type {
   RuntimeStatus,
 } from "./types";
 import { repoRemoteSummary } from "./modelLibrary";
+import { recommendColabOneInferencePlan } from "./colabOneEngineAdvisor";
 import {
   buildColabOneCollectionURL,
   parseColabOneHubQuery,
@@ -300,6 +301,8 @@ function repoDiskStatesMap(repoName: string): Map<string, ColabOneFileDiskState>
 
 const fitByRepo = computed(() => {
   const map = new Map<string, ColabOneRepoFitSummary>();
+  const gpu = props.targetGpu;
+  const rt = gpu.id === "CURRENT" ? props.runtime : null;
   for (const r of repos.value) {
     if (r.sizeState === "ready" && r.files?.length) {
       const comfyOnly = Boolean(
@@ -309,10 +312,29 @@ const fitByRepo = computed(() => {
         r.repo,
         summarizeColabOneRepoFit(
           r.files,
-          props.targetGpu,
+          gpu,
           8192,
           comfyOnly,
           repoDiskStatesMap(r.repo),
+          (file, ctx) => {
+            if (!file.supported || file.size <= 0) return 0;
+            const isSafetensors =
+              file.format === "safetensors" ||
+              file.filename.toLowerCase().endsWith(".safetensors");
+            return recommendColabOneInferencePlan(
+              {
+                name: r.repo.split("/").pop() || r.repo,
+                repo: r.repo,
+                filename: file.filename,
+                format: isSafetensors ? "safetensors" : "gguf",
+                size: file.size,
+                context_length: ctx,
+              },
+              gpu,
+              rt,
+              { context_length: ctx },
+            ).memory.estimated_vram_mib;
+          },
         ),
       );
     }

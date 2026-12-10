@@ -7,7 +7,10 @@ import {
 } from "./colabOneEngineAdvisor";
 import {
   describeColabOneQuantization,
+  describeColabOneRuntimeParams,
+  planColabOneVersionOptions,
   resolveColabOneGpuTarget,
+  type ColabOneHubFile,
 } from "./modelCompatibility";
 import {
   setColabOneLocale,
@@ -193,6 +196,13 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
       "上下文长度需在 512 到 1048576 之间",
       "当前远端服务版本暂不支持 Safetensors 格式，请先在「远端设备」升级远端服务",
       "模型加载超过超时上限",
+      "装载模型后自动开启对外 API 设置不合法",
+      "已开启装载模型后自动启动对外 API",
+      "已关闭装载模型后自动启动对外 API",
+      "模型已装载，因尚未配置对外 API 固定域名或 Cloudflare Tunnel Token，已跳过自动开启对外 API",
+      "模型已装载，正在按系统设置自动开启对外 API 服务与公网隧道",
+      "模型已装载完成，已自动开启对外 API 服务与公网隧道",
+      "模型已装载，自动开启对外 API 失败，请手动开启：tunnel token invalid",
     ];
     for (const locale of ALL_LOCALES) {
       setColabOneLocale(locale, { persist: false, syncNative: false });
@@ -208,5 +218,109 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
       }
     }
     setColabOneLocale("zh-CN", { persist: false, syncNative: false });
+  });
+
+  it("computes first-principles physical VRAM, Host PLE separation, and 256K/512K/1M context descriptions across all engines", () => {
+    const l4 = resolveColabOneGpuTarget("L4");
+    const h100 = resolveColabOneGpuTarget("H100");
+    const q8: ColabOneAdvisorModelInput = {
+      id: "qwen4-q8",
+      name: "Qwen4-35B-A3B (Q8_0)",
+      description: "35B-A3B MoE + 20B PLE / Q8_0",
+      format: "gguf",
+      files: [
+        { path: "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", size: 21.6 * 1024 ** 3 },
+        { path: "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", size: 12.1 * 1024 ** 3 },
+      ],
+    };
+
+    const rec256 = recommendColabOneInferencePlan(q8, l4, null, { context_length: 262144 });
+    expect(rec256.kv_cache_mode).toBe("seal4");
+    expect(rec256.memory.elastic_kv).toBe(true);
+    expect(rec256.memory.supports_ultra_long_ctx).toBe(true);
+    expect(rec256.memory.host_ple_mib).toBeGreaterThan(11500);
+    expect(rec256.memory.kv_delta_from_8k_mib).toBeGreaterThan(1200);
+    expect(rec256.memory.kv_delta_from_8k_mib).toBeLessThan(1700);
+
+    const rec512 = recommendColabOneInferencePlan(q8, l4, null, { context_length: 524288 });
+    expect(rec512.kv_cache_mode).toBe("seal2");
+    expect(rec512.memory.kv_delta_from_8k_mib).toBeGreaterThan(1400);
+    expect(rec512.memory.kv_delta_from_8k_mib).toBeLessThan(1900);
+
+    const rec1m = recommendColabOneInferencePlan(q8, l4, null, { context_length: 1048576 });
+    expect(rec1m.kv_cache_mode).toBe("seal2");
+    expect(rec1m.memory.kv_delta_from_8k_mib).toBeGreaterThan(3000);
+    expect(rec1m.memory.kv_delta_from_8k_mib).toBeLessThan(3700);
+
+    // Version picker using physical VRAM recognizes Qwen4 UD-IQ4_XS (~30 GiB total = ~19.5 GiB core + ~10.5 GiB Host PLE) as full VRAM on L4 24G.
+    const iq4File: ColabOneHubFile = {
+      filename: "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+      quantization: "UD-IQ4_XS",
+      size: Math.round(30 * 1024 ** 3),
+      shards: 2,
+      supported: true,
+      reason: "",
+    };
+    const versionPlan = planColabOneVersionOptions(
+      [iq4File],
+      l4,
+      8192,
+      "",
+      undefined,
+      false,
+      undefined,
+      (file, ctx) =>
+        recommendColabOneInferencePlan(
+          {
+            name: "Qwen4-35B-A3B-GGUF",
+            repo: "unsloth/Qwen4-35B-A3B-GGUF",
+            filename: file.filename,
+            format: "gguf",
+            size: file.size,
+            context_length: ctx,
+          },
+          l4,
+          null,
+          { context_length: ctx },
+        ).memory.estimated_vram_mib,
+    );
+    expect(versionPlan.fullVramCount).toBe(1);
+    expect(versionPlan.all[0].fit.requiresHybrid).toBe(false);
+
+    // llama.cpp unlocks ultra-long contexts on hybrid families and auto-selects q4_0 KV for non-MLA >= 256K, but preserves q8_0 for MLA.
+    const llama512 = recommendColabOneInferencePlan(q8, h100, null, {
+      engine: "llama_cpp",
+      context_length: 524288,
+      kv_cache_mode: "auto",
+    });
+    expect(llama512.effective_engine).toBe("llama_cpp");
+    expect(llama512.kv_cache_mode).toBe("q4_0");
+    expect(llama512.memory.supports_ultra_long_ctx).toBe(true);
+    expect(llama512.memory.elastic_kv).toBe(false);
+
+    const dsMla = recommendColabOneInferencePlan(
+      {
+        name: "DeepSeek-V4-Q4_K_M",
+        description: "DeepSeek-V4 MLA MoE",
+        format: "gguf",
+        size: 45 * 1024 ** 3,
+      },
+      h100,
+      null,
+      { engine: "llama_cpp", context_length: 524288, kv_cache_mode: "auto" },
+    );
+    expect(dsMla.kv_cache_mode).toBe("q8_0");
+    expect(dsMla.memory.supports_ultra_long_ctx).toBe(true);
+
+    // 256K / 512K / 1M runtime param descriptions are distinct and 1M never renders "1024K".
+    setColabOneLocale("zh-CN", { persist: false, syncNative: false });
+    const d256 = describeColabOneRuntimeParams(262144, 0.7);
+    const d512 = describeColabOneRuntimeParams(524288, 0.7);
+    const d1m = describeColabOneRuntimeParams(1048576, 0.7);
+    expect(d256.contextEffect).toContain("19 万");
+    expect(d512.contextEffect).toContain("38 万");
+    expect(d1m.contextEffect).toContain("75 万");
+    expect(d1m.combinedEffect).toContain("1M 上下文");
+    expect(d1m.combinedEffect).not.toContain("1024K");
   });
 });

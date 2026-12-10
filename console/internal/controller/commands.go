@@ -480,6 +480,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 
 	case "api.rotate":
 		// Revoke the running gateway first. Never report a local-only rotation as successful.
+		c.suppressAutoStartPublicAPIForCurrentRuntime()
 		if len(c.vaultSessions()) > 0 {
 			c.log("正在停止运行中的对外 API 以吊销旧密钥", "API", "info")
 			if _, err := c.remote(ctx, "POST", "public-api/stop", nil, "", 0); err != nil {
@@ -593,11 +594,13 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		return c.remote(ctx, "GET", "public-api/compaction-detail/"+url.PathEscape(reqID), nil, "", 20*time.Second)
 
 	case "api.stop":
+		c.suppressAutoStartPublicAPIForCurrentRuntime()
 		return c.asyncOperation("关闭对外 API", func() error {
 			c.log("正在关闭远端对外 API 与 Cloudflare 隧道", "API", "info")
 			if _, err := c.remote(c.rootCtx, "POST", "public-api/stop", nil, "", 0); err != nil {
 				return err
 			}
+			c.suppressAutoStartPublicAPIForCurrentRuntime()
 			if err := c.RefreshRemote(c.rootCtx, ""); err != nil {
 				return err
 			}
@@ -2992,6 +2995,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if err != nil {
 			return nil, err
 		}
+		if wantLoad {
+			c.clearAutoStartPublicAPIHandledModel(mid)
+		}
 		c.log("远端下载任务已启动："+label, "模型", "info")
 		return res, nil
 
@@ -3019,6 +3025,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if err != nil {
 			return nil, err
 		}
+		c.clearAutoStartPublicAPIHandledModel(mid)
 		c.log("远端模型装载任务已启动："+label, "模型", "info")
 		return res, nil
 

@@ -1263,6 +1263,7 @@ export function planColabOneVersionOptions(
   savedFilenames?: ReadonlySet<string>,
   comfyOnly = false,
   fileDiskStates?: ReadonlyMap<string, ColabOneFileDiskState>,
+  estimateVramMib?: (file: ColabOneHubFile, contextLength: number) => number,
 ): ColabOneVersionPlan {
   const effectiveContext = comfyOnly ? 0 : contextLength;
   const evaluated: ColabOneVersionOption[] = files.map((file) => {
@@ -1270,7 +1271,14 @@ export function planColabOneVersionOptions(
       file.quantization,
       file.filename,
     );
-    const estMib = estimateColabOneVramMib(file.size, effectiveContext);
+    const rawEstMib =
+      !comfyOnly && estimateVramMib
+        ? estimateVramMib(file, effectiveContext)
+        : 0;
+    const estMib =
+      rawEstMib > 0
+        ? rawEstMib
+        : estimateColabOneVramMib(file.size, effectiveContext);
     const fit = evaluateColabOneVramFit(estMib, targetGpu, comfyOnly);
     const disk = evaluateColabOneTargetDiskFit(
       file.size,
@@ -1517,6 +1525,7 @@ export function summarizeColabOneRepoFit(
   contextLength = 8192,
   comfyOnly = false,
   fileDiskStates?: ReadonlyMap<string, ColabOneFileDiskState>,
+  estimateVramMib?: (file: ColabOneHubFile, contextLength: number) => number,
 ): ColabOneRepoFitSummary {
   const supported = files.filter((f) => f.supported && f.size > 0);
   if (!supported.length) {
@@ -1543,6 +1552,7 @@ export function summarizeColabOneRepoFit(
     undefined,
     comfyOnly,
     fileDiskStates,
+    estimateVramMib,
   );
   const estGbs = plan.all.map((o) => o.fit.estimatedVramGb);
   const minEstimatedGb = Math.min(...estGbs);
@@ -1715,8 +1725,14 @@ export function describeColabOneRuntimeParams(
     contextEffect = t("models.compatEffectCtx32k");
   } else if (contextLength <= 65536) {
     contextEffect = t("models.compatEffectCtx64k");
-  } else {
+  } else if (contextLength <= 131072) {
     contextEffect = t("models.compatEffectCtx128k");
+  } else if (contextLength <= 262144) {
+    contextEffect = t("models.compatEffectCtx256k");
+  } else if (contextLength <= 524288) {
+    contextEffect = t("models.compatEffectCtx512k");
+  } else {
+    contextEffect = t("models.compatEffectCtx1m");
   }
 
   let temperatureEffect: string;
@@ -1745,12 +1761,19 @@ export function describeColabOneRuntimeParams(
     contextK,
     contextEffect,
     temperatureEffect,
-    combinedEffect: t("models.compatCombinedEffect", {
-      ctx: contextK,
-      ctxEffect: contextEffect,
-      temp: temperature.toFixed(1),
-      tempEffect: temperatureEffect,
-    }),
+    combinedEffect:
+      contextLength >= 1048576
+        ? t("models.compatCombinedEffect1m", {
+            ctxEffect: contextEffect,
+            temp: temperature.toFixed(1),
+            tempEffect: temperatureEffect,
+          })
+        : t("models.compatCombinedEffect", {
+            ctx: contextK,
+            ctxEffect: contextEffect,
+            temp: temperature.toFixed(1),
+            tempEffect: temperatureEffect,
+          }),
   };
 }
 
