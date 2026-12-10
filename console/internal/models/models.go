@@ -72,7 +72,7 @@ var (
 	hubQuantAnchoredPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)^(UD-(?:IQ|Q|TQ)\d[A-Za-z0-9_]*)(?:$|[^A-Za-z0-9])`),
 		regexp.MustCompile(`(?i)^((?:IQ|Q|TQ)\d(?:_[01K](?:_[A-Za-z0-9]+)?|_[A-Za-z]{1,4}))(?:$|[^A-Za-z0-9])`),
-		regexp.MustCompile(`(?i)^(MXFP4(?:_MOE)?|FP8(?:_E4M3(?:FN)?|_E5M2)?|BF16|F16|F32)(?:$|[^A-Za-z0-9])`),
+		regexp.MustCompile(`(?i)^(EXL3|NVFP4|MXFP4(?:_MOE)?|MXFP8|FP8(?:_E4M3(?:FN)?|_E5M2)?|BF16|F16|F32)(?:$|[^A-Za-z0-9])`),
 		regexp.MustCompile(`(?i)^(Q[2-8])(?:$|[^A-Za-z0-9])`),
 	}
 	auxMMProjRe    = regexp.MustCompile(`(?:^|[._-])(?:mmproj|projector|vision[-_]?proj)(?:[._-]|\.gguf$)`)
@@ -115,6 +115,7 @@ var (
 		"ggml":      {},
 		"imatrix":   {},
 		"exl2":      {},
+		"exl3":      {},
 		"awq":       {},
 		"gptq":      {},
 		"mlx":       {},
@@ -186,6 +187,7 @@ var (
 	validEngineChoices = map[string]struct{}{
 		"auto":      {},
 		"seppia":    {},
+		"strata":    {},
 		"sglang":    {},
 		"llama_cpp": {},
 	}
@@ -200,6 +202,7 @@ var (
 		"bf16":  {},
 		"q8_0":  {},
 		"seal4": {},
+		"seal3": {},
 		"seal2": {},
 		"q4_0":  {},
 	}

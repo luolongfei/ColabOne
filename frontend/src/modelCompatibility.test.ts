@@ -885,4 +885,30 @@ describe("Copy & VRAM edge-case consistency", () => {
     expect(plan.suggestedGpuId).not.toBeNull();
     expect(plan.suggestedGpuId).not.toBe("T4");
   });
+
+  it("describes EXL3 near-lossless quantization and supports physics-based scoreOption ranking", () => {
+    const exl3Info = describeColabOneQuantization("EXL3");
+    expect(exl3Info.code).toBe("EXL3");
+    expect(exl3Info.bucket).toBe("high");
+    expect(exl3Info.qualityTier).toBe(50);
+
+    const files = [
+      makeFile("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 29.8, "UD-IQ4_XS"),
+      makeFile("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 33.8, "UD-Q4_K_XL"),
+      makeFile("Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", 55.9, "Q8_0"),
+    ];
+    const l4 = resolveColabOneGpuTarget("L4");
+    const plan = planColabOneVersionOptions(
+      files,
+      l4,
+      16384,
+      "",
+      undefined,
+      false,
+      undefined,
+      (file) => (file.quantization === "UD-IQ4_XS" ? 21000 : file.quantization === "UD-Q4_K_XL" ? 24800 : 38000),
+      (file) => (file.quantization === "UD-IQ4_XS" ? 130 : file.quantization === "UD-Q4_K_XL" ? 105 : 62),
+    );
+    expect(plan.recommendedFilename).toBe("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+  });
 });

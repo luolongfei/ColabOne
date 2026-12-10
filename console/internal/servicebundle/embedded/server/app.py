@@ -47,9 +47,9 @@ class ColabOneDownloadRequest(BaseModel):
     load: bool = False
     context_length: int | None = Field(default=None, ge=512, le=1048576)
     temperature: float | None = Field(default=None, ge=0, le=2)
-    engine: Literal["auto", "seppia", "sglang", "llama_cpp"] | None = None
+    engine: Literal["auto", "seppia", "strata", "sglang", "llama_cpp"] | None = None
     speculative_mode: Literal["auto", "dflash2", "mtp", "off"] | None = None
-    kv_cache_mode: Literal["auto", "bf16", "q8_0", "seal4", "seal2", "q4_0"] | None = None
+    kv_cache_mode: Literal["auto", "bf16", "q8_0", "seal4", "seal3", "seal2", "q4_0"] | None = None
 
     @field_validator("hf_token")
     @classmethod
@@ -73,9 +73,9 @@ class ColabOneLoadOptions(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
     context_length: int | None = Field(default=None, ge=512, le=1048576)
     temperature: float | None = Field(default=None, ge=0, le=2)
-    engine: Literal["auto", "seppia", "sglang", "llama_cpp"] | None = None
+    engine: Literal["auto", "seppia", "strata", "sglang", "llama_cpp"] | None = None
     speculative_mode: Literal["auto", "dflash2", "mtp", "off"] | None = None
-    kv_cache_mode: Literal["auto", "bf16", "q8_0", "seal4", "seal2", "q4_0"] | None = None
+    kv_cache_mode: Literal["auto", "bf16", "q8_0", "seal4", "seal3", "seal2", "q4_0"] | None = None
 
 
 class ColabOneModelApiIdRequest(BaseModel):

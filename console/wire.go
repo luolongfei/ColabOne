@@ -160,6 +160,10 @@ func validateColabOneEngineCatalog(raw []byte) error {
 				URL    string `json:"url"`
 				SHA256 string `json:"sha256"`
 			} `json:"assets"`
+			ShapeAssets map[string][]struct {
+				URL    string `json:"url"`
+				SHA256 string `json:"sha256"`
+			} `json:"shape_assets"`
 		} `json:"engines"`
 		Drafters []struct {
 			ID       string `json:"id"`
@@ -199,6 +203,19 @@ func validateColabOneEngineCatalog(raw []byte) error {
 			}
 			if !isValidColabOneSHA256Hex(asset.SHA256) {
 				return fmt.Errorf("validate engine.json: engine %q asset[%d] invalid sha256", name, i)
+			}
+		}
+		for shape, shapeAssets := range eng.ShapeAssets {
+			if strings.TrimSpace(shape) == "" || len(shapeAssets) == 0 {
+				return fmt.Errorf("validate engine.json: engine %q shape %q invalid assets", name, shape)
+			}
+			for i, asset := range shapeAssets {
+				if !strings.HasPrefix(strings.TrimSpace(asset.URL), "https://") {
+					return fmt.Errorf("validate engine.json: engine %q shape %q asset[%d] url must use https", name, shape, i)
+				}
+				if !isValidColabOneSHA256Hex(asset.SHA256) {
+					return fmt.Errorf("validate engine.json: engine %q shape %q asset[%d] invalid sha256", name, shape, i)
+				}
 			}
 		}
 	}

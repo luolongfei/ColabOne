@@ -62,6 +62,7 @@ from server.inference_engines import (
     ColabOneLlamaCppAdapter,
     ColabOneSGLangAdapter,
     ColabOneSeppiaAdapter,
+    ColabOneStrataAdapter,
     prepare_colabone_drafter,
 )
 from server.telemetry import ColabOneResourceSampler
@@ -1166,6 +1167,8 @@ class ColabOneRuntime:
                 "comfyui_audio_extract",
                 "comfyui_audio_extract_task_id",
                 "llm_multi_engine",
+                "llm_strata_engine",
+                "llm_seal3_kv",
             ],
             "comfyui": comfy_status,
             "live_studio": live_status,
@@ -2330,7 +2333,7 @@ class ColabOneRuntime:
         if req_kv_mode == "bf16":
             primary_kv_type = "f16"
         elif (
-            req_kv_mode in ("q4_0", "seal2")
+            req_kv_mode in ("q4_0", "seal3", "seal2")
             or (req_kv_mode == "auto" and rec_llama_kv == "q4_0")
         ) and not is_mla_arch:
             primary_kv_type = "q4_0"
@@ -2687,13 +2690,26 @@ class ColabOneRuntime:
             requested_speculative=getattr(m, "speculative_mode", "auto"),
             requested_kv_cache=getattr(m, "kv_cache_mode", "auto"),
         )
+        if not any(
+            bool(c.get("available"))
+            for c in (recommendation.get("candidates") or [])
+            if isinstance(c, dict)
+        ):
+            raise RuntimeError(
+                str(recommendation.get("reason") or "当前远端 GPU 不支持该模型格式或量化版本")
+            )
         if recommendation.get("override_rejected_reason"):
             task.note(
                 f"手动指定引擎不适用于当前环境（{recommendation['override_rejected_reason']}），已自动切换至 {recommendation['engine_label']}",
                 "warning",
             )
+        tps_suffix = (
+            f"；预计速度 {recommendation['estimated_tps']}"
+            if recommendation.get("estimated_tps")
+            else ""
+        )
         task.note(
-            f"硬件自适应推荐引擎：{recommendation['engine_label']}（{recommendation['reason']}；预计速度 {recommendation['estimated_tps']}）"
+            f"硬件自适应推荐引擎：{recommendation['engine_label']}（{recommendation['reason']}{tps_suffix}）"
         )
         for warn in recommendation.get("warnings") or []:
             msg = str(warn.get("message") or "").strip() if isinstance(warn, dict) else ""
@@ -2750,6 +2766,7 @@ class ColabOneRuntime:
 
         engine_names = {
             "seppia": "Seppia",
+            "strata": "Strata",
             "sglang": "SGLang",
             "llama_cpp": "llama.cpp",
         }
@@ -2804,6 +2821,30 @@ class ColabOneRuntime:
                         engine_base=engine_base,
                     )
                     needs_hybrid = any(p.needs_hybrid for p in plans)
+                elif engine_id == "strata":
+                    arch_family = str((eng_rec.get("model_profile") or {}).get("arch_family") or "qwen4-35b-a3b")
+                    control_root, engine_bin, eng_ver, shape = ColabOneStrataAdapter.prepare(
+                        self, task, arch_family=arch_family
+                    )
+                    task.check()
+                    workspace = ColabOneStrataAdapter.prepare_gguf_workspace(
+                        self, task, control_root, m, model_path, shape
+                    )
+                    task.check()
+                    plans = ColabOneStrataAdapter.build_launch_plans(
+                        self,
+                        control_root,
+                        engine_bin,
+                        eng_ver,
+                        shape,
+                        m,
+                        workspace,
+                        gpu,
+                        eng_rec,
+                        base_env=base_env,
+                        engine_base=engine_base,
+                    )
+                    needs_hybrid = any(p.needs_hybrid for p in plans)
                 elif engine_id == "sglang":
                     py_bin, eng_ver = ColabOneSGLangAdapter.prepare(self, task)
                     task.check()
@@ -2844,7 +2885,12 @@ class ColabOneRuntime:
                     next_label = engine_names.get(
                         engine_chain[eng_idx + 1], engine_chain[eng_idx + 1]
                     )
-                    fallback_reason = str(prep_exc)
+                    piece = str(prep_exc)
+                    fallback_reason = (
+                        f"{fallback_reason}；{eng_label}：{piece}"
+                        if fallback_reason
+                        else piece
+                    )
                     task.note(
                         f"{eng_label} 准备失败（{prep_exc}），正在自动回退至 {next_label}…",
                         "warning",
@@ -2913,12 +2959,21 @@ class ColabOneRuntime:
                             )
                             break
                         try:
-                            if (
-                                self._http_session().get(
-                                    plan.health_url, timeout=2
-                                ).status_code
-                                == 200
-                            ):
+                            health_resp = self._http_session().get(
+                                plan.health_url, timeout=2
+                            )
+                            is_ready = health_resp.status_code == 200
+                            if is_ready and plan.engine_id == "strata":
+                                try:
+                                    health_payload = health_resp.json()
+                                except (ValueError, AttributeError):
+                                    health_payload = None
+                                if (
+                                    isinstance(health_payload, dict)
+                                    and health_payload.get("loaded") is False
+                                ):
+                                    is_ready = False
+                            if is_ready:
                                 task.note(
                                     f"模型权重已就绪（{plan_label}，耗时 {time.monotonic() - load_started:.1f} 秒）"
                                 )
@@ -3016,9 +3071,13 @@ class ColabOneRuntime:
                     ColabOneSeppiaAdapter.is_fatal_error(raw_log)
                     if engine_id == "seppia"
                     else (
-                        ColabOneSGLangAdapter.is_fatal_error(raw_log)
-                        if engine_id == "sglang"
-                        else self._is_fatal_non_retryable_load_error(raw_log)
+                        ColabOneStrataAdapter.is_fatal_error(raw_log)
+                        if engine_id == "strata"
+                        else (
+                            ColabOneSGLangAdapter.is_fatal_error(raw_log)
+                            if engine_id == "sglang"
+                            else self._is_fatal_non_retryable_load_error(raw_log)
+                        )
                     )
                 )
                 if is_fatal_this_engine:
@@ -3039,9 +3098,14 @@ class ColabOneRuntime:
                 next_label = engine_names.get(
                     engine_chain[eng_idx + 1], engine_chain[eng_idx + 1]
                 )
-                fallback_reason = attempt_detail or last_error
+                piece = attempt_detail or last_error
+                fallback_reason = (
+                    f"{fallback_reason}；{eng_label}：{piece}"
+                    if fallback_reason
+                    else piece
+                )
                 task.note(
-                    f"{eng_label} 未能完成装载（{fallback_reason}），自动无缝回退至 {next_label}…",
+                    f"{eng_label} 未能完成装载（{piece}），自动无缝回退至 {next_label}…",
                     "warning",
                 )
                 continue
@@ -6603,6 +6667,8 @@ class ColabOneRuntime:
     def delete(self, model_id):
         self._refresh_comfy_queue_if_needed()
         trash_dir: Path | None = None
+        strata_trash_dir: Path | None = None
+        strata_cfg_files: list[Path] = []
         with self.lock:
             if self.busy() or self.loaded == model_id:
                 raise ColabOneConflictError("请先停止任务并卸载此模型")
@@ -6620,8 +6686,33 @@ class ColabOneRuntime:
                     trash_dir = candidate
                 except FileNotFoundError:
                     trash_dir = None
+            strata_prep_root = self.root / "engine" / "strata-prep"
+            strata_prep = strata_prep_root / m.id
+            if strata_prep.is_symlink():
+                strata_prep.unlink(missing_ok=True)
+            elif strata_prep.exists():
+                strata_candidate = (
+                    strata_prep_root / f".deleting-{m.id}-{uuid.uuid4().hex[:8]}"
+                )
+                try:
+                    os.replace(strata_prep, strata_candidate)
+                    strata_trash_dir = strata_candidate
+                except FileNotFoundError:
+                    strata_trash_dir = None
+            strata_cfg_root = self.root / "engine" / "strata-configs"
+            if strata_cfg_root.is_dir() and not strata_cfg_root.is_symlink():
+                for cfg_p in strata_cfg_root.glob(f"strata-{m.id}-plan*.json"):
+                    if not cfg_p.is_symlink() and cfg_p.is_file():
+                        strata_cfg_files.append(cfg_p)
         if trash_dir is not None:
             shutil.rmtree(trash_dir, ignore_errors=True)
+        if strata_trash_dir is not None:
+            shutil.rmtree(strata_trash_dir, ignore_errors=True)
+        for cfg_p in strata_cfg_files:
+            try:
+                cfg_p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _current_drive_backend_identity(self) -> tuple[str, str]:
         mode = str(getattr(self.drive, "mode", "disabled") or "disabled")

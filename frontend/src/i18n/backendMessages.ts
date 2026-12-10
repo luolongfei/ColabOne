@@ -1800,6 +1800,232 @@ function translateLoadPlanLabel(raw: string, loc: ColabOneLocale): string {
       "ko-KR": "GPU + RAM 절약 컨텍스트 로드 (--fit on · 4K · KV q4_0)",
     },
   };
+  const strataPlanMatch = s.match(
+    /^Strata (装载|紧凑装载)（(零内存 PLE 直读|自适应 PLE) · KV ([A-Za-z0-9_]+)( · 热专家缓存)?）$/,
+  );
+  if (strataPlanMatch) {
+    const isCompact = strataPlanMatch[1] === "紧凑装载";
+    const isDirect = strataPlanMatch[2] === "零内存 PLE 直读";
+    const kv = strataPlanMatch[3];
+    const hasCache = Boolean(strataPlanMatch[4]);
+    return {
+      "zh-CN": s,
+      "en-US": `Strata ${isCompact ? "compact load" : "load"} (${isDirect ? "zero-RAM direct PLE" : "adaptive PLE"} · KV ${kv}${hasCache ? " · hot-expert cache" : ""})`,
+      "zh-TW": `Strata ${isCompact ? "精簡載入" : "載入"}（${isDirect ? "零記憶體 PLE 直讀" : "自適應 PLE"} · KV ${kv}${hasCache ? " · 熱專家快取" : ""}）`,
+      "zh-HK": `Strata ${isCompact ? "緊湊載入" : "載入"}（${isDirect ? "零記憶體 PLE 直讀" : "自適應 PLE"} · KV ${kv}${hasCache ? " · 熱專家快取" : ""}）`,
+      "ja-JP": `Strata ${isCompact ? "コンパクトロード" : "ロード"}（${isDirect ? "ゼロ RAM PLE 直接読込" : "適応 PLE"} · KV ${kv}${hasCache ? " · ホットエキスパートキャッシュ" : ""}）`,
+      "ko-KR": `Strata ${isCompact ? "컴팩트 로드" : "로드"} (${isDirect ? "제로 RAM PLE 직접 읽기" : "적응형 PLE"} · KV ${kv}${hasCache ? " · 핫 엑스퍼트 캐시" : ""})`,
+    }[loc];
+  }
+  const strataCompatMatch = s.match(/^Strata 稳定兼容装载（(\d+K) · KV ([A-Za-z0-9_]+)）$/);
+  if (strataCompatMatch) {
+    const ctxK = strataCompatMatch[1];
+    const kv = strataCompatMatch[2];
+    return {
+      "zh-CN": s,
+      "en-US": `Strata compatibility load (${ctxK} · KV ${kv})`,
+      "zh-TW": `Strata 穩定相容載入（${ctxK} · KV ${kv}）`,
+      "zh-HK": `Strata 穩定兼容載入（${ctxK} · KV ${kv}）`,
+      "ja-JP": `Strata 安定互換ロード（${ctxK} · KV ${kv}）`,
+      "ko-KR": `Strata 안정 호환 로드 (${ctxK} · KV ${kv})`,
+    }[loc];
+  }
+  const seppiaPlanMatch = s.match(
+    /^Seppia (极速装载|SealKV 均衡装载|SealKV 紧凑装载|原生 MTP 兜底装载|标准解码兜底)（(.+)）$/,
+  );
+  if (seppiaPlanMatch) {
+    const kind = seppiaPlanMatch[1]!;
+    const innerRaw = seppiaPlanMatch[2]!;
+    const translateSeppiaToken = (tok: string): string => {
+      const tokMap: Record<string, ColabOneLocaleTable> = {
+        "全显存常驻": {
+          "zh-CN": tok,
+          "en-US": "full VRAM",
+          "zh-TW": "全 VRAM 常駐",
+          "zh-HK": "全顯存常駐",
+          "ja-JP": "全 VRAM 常駐",
+          "ko-KR": "전체 VRAM 상주",
+        },
+        "热专家显存 LRU 槽池": {
+          "zh-CN": tok,
+          "en-US": "hot-expert GPU LRU pool",
+          "zh-TW": "熱專家 VRAM LRU 槽池",
+          "zh-HK": "熱專家顯存 LRU 槽池",
+          "ja-JP": "ホットエキスパート GPU LRU プール",
+          "ko-KR": "핫 엑스퍼트 GPU LRU 풀",
+        },
+        "Hybrid 投机": {
+          "zh-CN": tok,
+          "en-US": "Hybrid speculative",
+          "zh-TW": "Hybrid 投機",
+          "zh-HK": "Hybrid 投機",
+          "ja-JP": "Hybrid 投機",
+          "ko-KR": "Hybrid 추측",
+        },
+        "原生 MTP": {
+          "zh-CN": tok,
+          "en-US": "native MTP",
+          "zh-TW": "原生 MTP",
+          "zh-HK": "原生 MTP",
+          "ja-JP": "ネイティブ MTP",
+          "ko-KR": "네이티브 MTP",
+        },
+        "无投机": {
+          "zh-CN": tok,
+          "en-US": "no speculative",
+          "zh-TW": "無投機",
+          "zh-HK": "無投機",
+          "ja-JP": "投機なし",
+          "ko-KR": "추측 없음",
+        },
+      };
+      return tokMap[tok]?.[loc] ?? tok;
+    };
+    const inner = innerRaw
+      .split(" · ")
+      .map((part) => translateSeppiaToken(part.trim()))
+      .join(" · ");
+    const kindMap: Record<string, ColabOneLocaleTable> = {
+      "极速装载": {
+        "zh-CN": kind,
+        "en-US": "fast load",
+        "zh-TW": "極速載入",
+        "zh-HK": "極速載入",
+        "ja-JP": "高速ロード",
+        "ko-KR": "고속 로드",
+      },
+      "SealKV 均衡装载": {
+        "zh-CN": kind,
+        "en-US": "SealKV balanced load",
+        "zh-TW": "SealKV 均衡載入",
+        "zh-HK": "SealKV 均衡載入",
+        "ja-JP": "SealKV バランスロード",
+        "ko-KR": "SealKV 균형 로드",
+      },
+      "SealKV 紧凑装载": {
+        "zh-CN": kind,
+        "en-US": "SealKV compact load",
+        "zh-TW": "SealKV 精簡載入",
+        "zh-HK": "SealKV 緊湊載入",
+        "ja-JP": "SealKV コンパクトロード",
+        "ko-KR": "SealKV 컴팩트 로드",
+      },
+      "原生 MTP 兜底装载": {
+        "zh-CN": kind,
+        "en-US": "native MTP fallback load",
+        "zh-TW": "原生 MTP 備援載入",
+        "zh-HK": "原生 MTP 兜底載入",
+        "ja-JP": "ネイティブ MTP フォールバックロード",
+        "ko-KR": "네이티브 MTP 폴백 로드",
+      },
+      "标准解码兜底": {
+        "zh-CN": kind,
+        "en-US": "plain decode fallback",
+        "zh-TW": "標準解碼備援",
+        "zh-HK": "標準解碼兜底",
+        "ja-JP": "通常デコードフォールバック",
+        "ko-KR": "표준 디코드 폴백",
+      },
+    };
+    const kLabel = kindMap[kind]?.[loc] ?? kind;
+    return loc === "en-US" || loc === "ko-KR"
+      ? `Seppia ${kLabel} (${inner})`
+      : `Seppia ${kLabel}（${inner}）`;
+  }
+  const sglangPlanMatch = s.match(
+    /^SGLang (RadixAttention 装载|紧凑显存装载|通用兼容兜底装载)（(.+)）$/,
+  );
+  if (sglangPlanMatch) {
+    const kind = sglangPlanMatch[1]!;
+    const innerRaw = sglangPlanMatch[2]!;
+    const translateSgToken = (tok: string): string => {
+      const tokMap: Record<string, ColabOneLocaleTable> = {
+        "DFlash2 块验证": {
+          "zh-CN": tok,
+          "en-US": "DFlash2 block verify",
+          "zh-TW": "DFlash2 區塊驗證",
+          "zh-HK": "DFlash2 區塊驗證",
+          "ja-JP": "DFlash2 ブロック検証",
+          "ko-KR": "DFlash2 블록 검증",
+        },
+        "NEXTN 原生 MTP": {
+          "zh-CN": tok,
+          "en-US": "NEXTN native MTP",
+          "zh-TW": "NEXTN 原生 MTP",
+          "zh-HK": "NEXTN 原生 MTP",
+          "ja-JP": "NEXTN ネイティブ MTP",
+          "ko-KR": "NEXTN 네이티브 MTP",
+        },
+        "标准解码": {
+          "zh-CN": tok,
+          "en-US": "standard decode",
+          "zh-TW": "標準解碼",
+          "zh-HK": "標準解碼",
+          "ja-JP": "通常デコード",
+          "ko-KR": "표준 디코드",
+        },
+        "BF16 高精度 KV": {
+          "zh-CN": tok,
+          "en-US": "BF16 high-precision KV",
+          "zh-TW": "BF16 高精度 KV",
+          "zh-HK": "BF16 高精度 KV",
+          "ja-JP": "BF16 高精度 KV",
+          "ko-KR": "BF16 고정밀 KV",
+        },
+        "连续批处理": {
+          "zh-CN": tok,
+          "en-US": "continuous batching",
+          "zh-TW": "連續批次處理",
+          "zh-HK": "連續批處理",
+          "ja-JP": "連続バッチ処理",
+          "ko-KR": "연속 배치 처리",
+        },
+        "无投机": {
+          "zh-CN": tok,
+          "en-US": "no speculative",
+          "zh-TW": "無投機",
+          "zh-HK": "無投機",
+          "ja-JP": "投機なし",
+          "ko-KR": "추측 없음",
+        },
+      };
+      return tokMap[tok]?.[loc] ?? tok;
+    };
+    const inner = innerRaw
+      .split(" · ")
+      .map((part) => translateSgToken(part.trim()))
+      .join(" · ");
+    const kindMap: Record<string, ColabOneLocaleTable> = {
+      "RadixAttention 装载": {
+        "zh-CN": kind,
+        "en-US": "RadixAttention load",
+        "zh-TW": "RadixAttention 載入",
+        "zh-HK": "RadixAttention 載入",
+        "ja-JP": "RadixAttention ロード",
+        "ko-KR": "RadixAttention 로드",
+      },
+      "紧凑显存装载": {
+        "zh-CN": kind,
+        "en-US": "compact VRAM load",
+        "zh-TW": "精簡 VRAM 載入",
+        "zh-HK": "緊湊顯存載入",
+        "ja-JP": "省 VRAM ロード",
+        "ko-KR": "컴팩트 VRAM 로드",
+      },
+      "通用兼容兜底装载": {
+        "zh-CN": kind,
+        "en-US": "universal compatibility fallback",
+        "zh-TW": "通用相容備援載入",
+        "zh-HK": "通用兼容兜底載入",
+        "ja-JP": "汎用互換フォールバック",
+        "ko-KR": "범용 호환 폴백 로드",
+      },
+    };
+    const kLabel = kindMap[kind]?.[loc] ?? kind;
+    return loc === "en-US" || loc === "ko-KR"
+      ? `SGLang ${kLabel} (${inner})`
+      : `SGLang ${kLabel}（${inner}）`;
+  }
   return exactPlan[s]?.[loc] ?? s;
 }
 
@@ -8669,20 +8895,21 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^启动 llama\.cpp：(.+)$/,
+    re: /^启动 (llama\.cpp|Seppia|Strata|SGLang)：(.+)$/,
     format: (m, loc) => {
-      const plan = translateLoadPlanLabel(m[1]!, loc);
+      const engine = m[1]!;
+      const plan = translateLoadPlanLabel(m[2]!, loc);
       switch (loc) {
         case "en-US":
-          return `Starting llama.cpp: ${plan}`;
+          return `Starting ${engine}: ${plan}`;
         case "zh-TW":
-          return `啟動 llama.cpp：${plan}`;
+          return `啟動 ${engine}：${plan}`;
         case "zh-HK":
-          return `啟動 llama.cpp：${plan}`;
+          return `啟動 ${engine}：${plan}`;
         case "ja-JP":
-          return `llama.cpp を起動: ${plan}`;
+          return `${engine} を起動: ${plan}`;
         case "ko-KR":
-          return `llama.cpp 시작: ${plan}`;
+          return `${engine} 시작: ${plan}`;
         default:
           return m[0];
       }
@@ -20812,6 +21039,306 @@ const PATTERN_RULES: PatternRule[] = [
           return `モデルの読み込みに失敗しました（推論プロセスが終了コード ${code} で終了）`;
         case "ko-KR":
           return `모델 로드 실패 (추론 프로세스 종료 코드 ${code})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Strata CUDA 12 预编译核需 sm_70 及以上显卡，当前为 "),
+    re: /^Strata CUDA 12 预编译核需 sm_70 及以上显卡，当前为 (.+)$/,
+    format: (m, locale) => {
+      const sm = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Strata CUDA 12 prebuilt kernels require sm_70 or newer GPUs; current GPU is ${sm}`;
+        case "zh-TW":
+          return `Strata CUDA 12 預編譯核心需 sm_70 及以上顯示卡，目前為 ${sm}`;
+        case "zh-HK":
+          return `Strata CUDA 12 預編譯核需 sm_70 及以上顯卡，現時為 ${sm}`;
+        case "ja-JP":
+          return `Strata CUDA 12 プリビルドカーネルは sm_70 以降の GPU が必要です（現在: ${sm}）`;
+        case "ko-KR":
+          return `Strata CUDA 12 사전 빌드 커널은 sm_70 이상 GPU가 필요합니다 (현재: ${sm})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Seppia 缺少 ") && s.includes("Safetensors 专用快核"),
+    re: /^Seppia 缺少 (.+?) Safetensors 专用快核，建议使用 SGLang 或 EXL3 \/ NVFP4$/,
+    format: (m, locale) => {
+      const quant = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Seppia has no fast Safetensors kernel for ${quant}; use SGLang or EXL3 / NVFP4 instead`;
+        case "zh-TW":
+          return `Seppia 缺少 ${quant} Safetensors 專用快速核心，建議使用 SGLang 或 EXL3 / NVFP4`;
+        case "zh-HK":
+          return `Seppia 缺少 ${quant} Safetensors 專用快核，建議使用 SGLang 或 EXL3 / NVFP4`;
+        case "ja-JP":
+          return `Seppia には ${quant} Safetensors 専用高速カーネルがありません。SGLang または EXL3 / NVFP4 をご使用ください`;
+        case "ko-KR":
+          return `Seppia에 ${quant} Safetensors 전용 고속 커널이 없습니다. SGLang 또는 EXL3 / NVFP4를 사용하세요`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Seppia 对 ") && s.includes("小内存下更适合 Strata"),
+    re: /^Seppia 对 (.+?) 量化缺少快核且显存溢出（约 (\d+)% 常驻），小内存下更适合 Strata 零内存 PLE 或 llama\.cpp$/,
+    format: (m, locale) => {
+      const quant = m[1];
+      const pct = m[2];
+      switch (locale) {
+        case "en-US":
+          return `Seppia lacks fast kernels for ${quant} and spills out of VRAM (~${pct}% resident); Strata zero-RAM PLE or llama.cpp fits better`;
+        case "zh-TW":
+          return `Seppia 對 ${quant} 量化缺少快速核心且 VRAM 溢位（約 ${pct}% 常駐），小記憶體下更適合 Strata 零記憶體 PLE 或 llama.cpp`;
+        case "zh-HK":
+          return `Seppia 對 ${quant} 量化缺少快核且顯存溢出（約 ${pct}% 常駐），小記憶體下更適合 Strata 零記憶體 PLE 或 llama.cpp`;
+        case "ja-JP":
+          return `Seppia は ${quant} 量子化向けの高速カーネルが無く VRAM を超過する（約 ${pct}% 常駐）ため、Strata ゼロ RAM PLE または llama.cpp が適しています`;
+        case "ko-KR":
+          return `Seppia에 ${quant}용 고속 커널이 없고 VRAM을 초과하여(약 ${pct}% 상주) 소형 RAM 환경에서는 Strata 제로 RAM PLE 또는 llama.cpp가 적합합니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("显存仅能常驻约 ") && s.includes("建议换 Strata"),
+    re: /^显存仅能常驻约 (\d+)% MoE 专家，Seppia 跨 PCIe 搬运开销过大，建议换 Strata 或 UD-Q4_K_XL \/ UD-IQ4_XS$/,
+    format: (m, locale) => {
+      const pct = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Only ~${pct}% of MoE experts fit in VRAM; Seppia PCIe transfer overhead is too high—prefer Strata or UD-Q4_K_XL / UD-IQ4_XS`;
+        case "zh-TW":
+          return `VRAM 僅能常駐約 ${pct}% MoE 專家，Seppia 跨 PCIe 搬運開銷過大，建議改用 Strata 或 UD-Q4_K_XL / UD-IQ4_XS`;
+        case "zh-HK":
+          return `顯存僅能常駐約 ${pct}% MoE 專家，Seppia 跨 PCIe 搬運開銷過大，建議改用 Strata 或 UD-Q4_K_XL / UD-IQ4_XS`;
+        case "ja-JP":
+          return `VRAM に常駐できる MoE エキスパートが約 ${pct}% のみで Seppia の PCIe 転送負荷が大きいため、Strata または UD-Q4_K_XL / UD-IQ4_XS を推奨します`;
+        case "ko-KR":
+          return `VRAM에 상주 가능한 MoE 엑스퍼트가 약 ${pct}%에 불과해 Seppia PCIe 전송 부담이 크므로 Strata 또는 UD-Q4_K_XL / UD-IQ4_XS를 권장합니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("当前 llama.cpp 仅约 ") && s.includes("开启 MTP 并行验证"),
+    re: /^当前 llama\.cpp 仅约 (\d+)% MoE 专家在显存，开启 MTP 并行验证会放大跨总线\/CPU 专家读取约 3-4 倍，建议关闭投机或改用 Strata。$/,
+    format: (m, locale) => {
+      const pct = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Only ~${pct}% of MoE experts are VRAM-resident in llama.cpp. Enabling MTP parallel verification amplifies PCIe/CPU expert reads ~3-4x; disable speculative decoding or switch to Strata.`;
+        case "zh-TW":
+          return `目前 llama.cpp 僅約 ${pct}% MoE 專家在 VRAM，開啟 MTP 並行驗證會將跨匯流排/CPU 專家讀取放大約 3-4 倍，建議關閉投機或改用 Strata。`;
+        case "zh-HK":
+          return `現時 llama.cpp 僅約 ${pct}% MoE 專家在顯存，開啟 MTP 並行驗證會將跨總線/CPU 專家讀取放大約 3-4 倍，建議關閉投機或改用 Strata。`;
+        case "ja-JP":
+          return `現在 llama.cpp の VRAM 常駐 MoE エキスパートは約 ${pct}% のみです。MTP 並列検証を有効にすると PCIe/CPU エキスパート読取が約 3-4 倍に増幅されるため、投機的デコードをオフにするか Strata への切替をおすすめします。`;
+        case "ko-KR":
+          return `현재 llama.cpp의 VRAM 상주 MoE 엑스퍼트가 약 ${pct}%에 불과합니다. MTP 병렬 검증을 켜면 PCIe/CPU 엑스퍼트 읽기가 약 3-4배 증폭되므로 추측 디코딩을 끄거나 Strata로 전환하세요.`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Seppia 对 ") && s.includes("EXL3-24GB"),
+    re: /^Seppia 对 (.+?) 量化缺少快速 CUDA 核且显存溢出（仅约 (\d+)% 专家在显存），首字与生成速度会显著下降；保留无损精度建议切用 Strata \/ llama\.cpp，或改用 EXL3-24GB \/ UD-Q4_K_XL \/ UD-IQ4_XS。$/,
+    format: (m, locale) => {
+      const quant = m[1];
+      const pct = m[2];
+      switch (locale) {
+        case "en-US":
+          return `Seppia has no fast CUDA MoE kernel for ${quant} while weights spill out of VRAM (~${pct}% resident), severely slowing TTFT and TPS. Switch to Strata / llama.cpp to keep lossless quality, or use EXL3-24GB / UD-Q4_K_XL / UD-IQ4_XS.`;
+        case "zh-TW":
+          return `Seppia 對 ${quant} 量化缺少快速 CUDA 核心且 VRAM 溢位（僅約 ${pct}% 專家在 VRAM），首字與生成速度會大幅下降；保留無損精度建議改用 Strata / llama.cpp，或改選 EXL3-24GB / UD-Q4_K_XL / UD-IQ4_XS。`;
+        case "zh-HK":
+          return `Seppia 對 ${quant} 量化缺少快速 CUDA 核且顯存溢出（僅約 ${pct}% 專家在顯存），首字與生成速度會顯著下降；保留無損精度建議改用 Strata / llama.cpp，或改選 EXL3-24GB / UD-Q4_K_XL / UD-IQ4_XS。`;
+        case "ja-JP":
+          return `Seppia は ${quant} 量子化向けの高速 CUDA カーネルが無く VRAM も溢れている（常駐約 ${pct}%）ため、初回応答と生成速度が大きく低下します。無劣化精度を保つなら Strata / llama.cpp へ切替、または EXL3-24GB / UD-Q4_K_XL / UD-IQ4_XS をご検討ください。`;
+        case "ko-KR":
+          return `Seppia에 ${quant}용 고속 CUDA 커널이 없고 VRAM 초과 상태(약 ${pct}% 상주)여서 첫 토큰 응답과 생성 속도가 크게 저하됩니다. 무손실 정밀도를 유지하려면 Strata / llama.cpp로 전환하거나 EXL3-24GB / UD-Q4_K_XL / UD-IQ4_XS를 선택하세요.`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Seppia 当前显存仅能常驻约 ") && s.includes("EXL3-24GB"),
+    re: /^Seppia 当前显存仅能常驻约 (\d+)% MoE 专家，跨 PCIe 换入开销高，首字与生成速度会显著下降；建议切换为 Strata \/ llama\.cpp 混合装配或改选 EXL3-24GB \/ UD-Q4_K_XL \/ UD-IQ4_XS。$/,
+    format: (m, locale) => {
+      const pct = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Seppia can only hold ~${pct}% of MoE experts in VRAM, causing heavy PCIe traffic that slows TTFT and TPS. Switch to Strata / llama.cpp hybrid placement or pick EXL3-24GB / UD-Q4_K_XL / UD-IQ4_XS.`;
+        case "zh-TW":
+          return `Seppia 目前 VRAM 僅能常駐約 ${pct}% MoE 專家，跨 PCIe 換入開銷高，首字與生成速度會大幅下降；建議切換為 Strata / llama.cpp 混合裝配或改選 EXL3-24GB / UD-Q4_K_XL / UD-IQ4_XS。`;
+        case "zh-HK":
+          return `Seppia 現時顯存僅能常駐約 ${pct}% MoE 專家，跨 PCIe 換入開銷高，首字與生成速度會顯著下降；建議切換為 Strata / llama.cpp 混合裝配或改選 EXL3-24GB / UD-Q4_K_XL / UD-IQ4_XS。`;
+        case "ja-JP":
+          return `Seppia は VRAM に約 ${pct}% の MoE エキスパートしか常駐できず PCIe 転送負荷が大きいため、初回応答と生成速度が大きく低下します。Strata / llama.cpp への切替か EXL3-24GB / UD-Q4_K_XL / UD-IQ4_XS をご検討ください。`;
+        case "ko-KR":
+          return `Seppia가 VRAM에 상주할 수 있는 MoE 엑스퍼트가 약 ${pct}%에 불과해 PCIe 전송 부담이 커지고 첫 토큰 응답과 생성 속도가 크게 저하됩니다. Strata / llama.cpp 하이브리드 배치로 전환하거나 EXL3-24GB / UD-Q4_K_XL / UD-IQ4_XS를 선택하세요.`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Strata Control ") && s.endsWith(" 安装完成"),
+    re: /^Strata Control (.+) 安装完成$/,
+    format: (m, locale) => {
+      const tag = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Strata Control ${tag} installed`;
+        case "zh-TW":
+          return `Strata Control ${tag} 安裝完成`;
+        case "zh-HK":
+          return `Strata Control ${tag} 安裝完成`;
+        case "ja-JP":
+          return `Strata Control ${tag} のインストールが完了しました`;
+        case "ko-KR":
+          return `Strata Control ${tag} 설치 완료`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("复用远端已安装的 Strata Control "),
+    re: /^复用远端已安装的 Strata Control (.+)$/,
+    format: (m, locale) => {
+      const tag = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Reusing remote Strata Control ${tag}`;
+        case "zh-TW":
+          return `重複使用遠端已安裝的 Strata Control ${tag}`;
+        case "zh-HK":
+          return `重用遠端已安裝的 Strata Control ${tag}`;
+        case "ja-JP":
+          return `リモートにインストール済みの Strata Control ${tag} を再利用`;
+        case "ko-KR":
+          return `원격에 설치된 Strata Control ${tag} 재사용`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Strata (") && s.endsWith(" 引擎安装完成"),
+    re: /^Strata \((.+?)\) (.+) 引擎安装完成$/,
+    format: (m, locale) => {
+      const shape = m[1];
+      const tag = m[2];
+      switch (locale) {
+        case "en-US":
+          return `Strata (${shape}) ${tag} engine installed`;
+        case "zh-TW":
+          return `Strata (${shape}) ${tag} 引擎安裝完成`;
+        case "zh-HK":
+          return `Strata (${shape}) ${tag} 引擎安裝完成`;
+        case "ja-JP":
+          return `Strata (${shape}) ${tag} エンジンのインストールが完了しました`;
+        case "ko-KR":
+          return `Strata (${shape}) ${tag} 엔진 설치 완료`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("复用远端已安装的 Strata ("),
+    re: /^复用远端已安装的 Strata \((.+?)\) (.+) 引擎$/,
+    format: (m, locale) => {
+      const shape = m[1];
+      const tag = m[2];
+      switch (locale) {
+        case "en-US":
+          return `Reusing remote Strata (${shape}) ${tag} engine`;
+        case "zh-TW":
+          return `重複使用遠端已安裝的 Strata (${shape}) ${tag} 引擎`;
+        case "zh-HK":
+          return `重用遠端已安裝的 Strata (${shape}) ${tag} 引擎`;
+        case "ja-JP":
+          return `リモートにインストール済みの Strata (${shape}) ${tag} エンジンを再利用`;
+        case "ko-KR":
+          return `원격에 설치된 Strata (${shape}) ${tag} 엔진 재사용`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("catalog/engine.json 缺少 Strata ") && s.endsWith(" 架构包配置"),
+    re: /^catalog\/engine\.json 缺少 Strata (.+) 架构包配置$/,
+    format: (m, locale) => {
+      const shape = m[1];
+      switch (locale) {
+        case "en-US":
+          return `catalog/engine.json is missing Strata ${shape} architecture package configuration`;
+        case "zh-TW":
+          return `catalog/engine.json 缺少 Strata ${shape} 架構套件設定`;
+        case "zh-HK":
+          return `catalog/engine.json 缺少 Strata ${shape} 架構包配置`;
+        case "ja-JP":
+          return `catalog/engine.json に Strata ${shape} アーキテクチャパッケージ設定がありません`;
+        case "ko-KR":
+          return `catalog/engine.json에 Strata ${shape} 아키텍처 패키지 설정이 없습니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Strata (") && s.endsWith(" 安装包中未找到可执行文件"),
+    re: /^Strata \((.+?)\) 安装包中未找到可执行文件$/,
+    format: (m, locale) => {
+      const shape = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Executable binary was not found inside the Strata (${shape}) package`;
+        case "zh-TW":
+          return `Strata (${shape}) 安裝套件中找不到可執行檔`;
+        case "zh-HK":
+          return `Strata (${shape}) 安裝包中找不到可執行檔`;
+        case "ja-JP":
+          return `Strata (${shape}) パッケージ内に実行ファイルが見つかりません`;
+        case "ko-KR":
+          return `Strata (${shape}) 패키지에서 실행 파일을 찾을 수 없습니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.includes(" 准备失败（") && s.includes("），正在自动回退至 "),
+    re: /^(.+?) 准备失败（([\s\S]+?)），正在自动回退至 (.+?)…$/,
+    format: (m, locale) => {
+      const eng = m[1]!;
+      const detail = translateInner(m[2]!, locale);
+      const next = m[3]!;
+      switch (locale) {
+        case "en-US":
+          return `${eng} preparation failed (${detail}); falling back to ${next} automatically…`;
+        case "zh-TW":
+          return `${eng} 準備失敗（${detail}），正在自動回退至 ${next}…`;
+        case "zh-HK":
+          return `${eng} 準備失敗（${detail}），正在自動回退至 ${next}…`;
+        case "ja-JP":
+          return `${eng} の準備に失敗しました（${detail}）。自動的に ${next} へフォールバックします…`;
+        case "ko-KR":
+          return `${eng} 준비 실패 (${detail}), 자동으로 ${next}로 전환 중…`;
         default:
           return m[0];
       }

@@ -960,6 +960,16 @@ export function describeColabOneQuantization(
       defaultScore: 93,
     };
   }
+  if (/^EXL3/.test(code)) {
+    return {
+      code,
+      title: t("models.compatQuantExl3Title"),
+      desc: t("models.compatQuantExl3Desc"),
+      bucket: "high",
+      qualityTier: 50,
+      defaultScore: 99,
+    };
+  }
   if (/^NVFP4/.test(code)) {
     return {
       code,
@@ -1075,7 +1085,7 @@ function inferQuantFromFilename(filename: string): string {
   const patterns = [
     /(?<![A-Za-z0-9])(UD-(?:IQ|Q|TQ)\d[A-Za-z0-9_]*)(?![A-Za-z0-9])/i,
     /(?<![A-Za-z0-9])((?:IQ|Q|TQ)\d(?:_[01K](?:_[A-Za-z0-9]+)?|_[A-Za-z]{1,4}))(?![A-Za-z0-9])/i,
-    /(?<![A-Za-z0-9])(NVFP4|MXFP4(?:_MOE)?|MXFP8|FP8(?:_E4M3(?:FN)?|_E5M2)?|AWQ|GPTQ|BF16|F16|F32)(?![A-Za-z0-9])/i,
+    /(?<![A-Za-z0-9])(EXL3|NVFP4|MXFP4(?:_MOE)?|MXFP8|FP8(?:_E4M3(?:FN)?|_E5M2)?|AWQ|GPTQ|BF16|F16|F32)(?![A-Za-z0-9])/i,
     /(?<![A-Za-z0-9])(Q[2-8])(?![A-Za-z0-9])/i,
   ];
   for (const re of patterns) {
@@ -1264,6 +1274,7 @@ export function planColabOneVersionOptions(
   comfyOnly = false,
   fileDiskStates?: ReadonlyMap<string, ColabOneFileDiskState>,
   estimateVramMib?: (file: ColabOneHubFile, contextLength: number) => number,
+  scoreOption?: (file: ColabOneHubFile, contextLength: number) => number,
 ): ColabOneVersionPlan {
   const effectiveContext = comfyOnly ? 0 : contextLength;
   const evaluated: ColabOneVersionOption[] = files.map((file) => {
@@ -1304,15 +1315,31 @@ export function planColabOneVersionOptions(
   // Pick single best recommended option among supported files:
   // prefer files that fit on disk first, then full-VRAM comfortable -> tight -> hybrid -> heavy_hybrid
   const eligible = evaluated.filter((item) => !item.disabled);
+  const scoreBoostByFilename = new Map<string, number>();
+  if (!comfyOnly && scoreOption) {
+    for (const item of eligible) {
+      const boost = scoreOption(item.file, effectiveContext);
+      if (Number.isFinite(boost) && boost !== 0) {
+        scoreBoostByFilename.set(item.file.filename, boost);
+      }
+    }
+  }
   let recommended: ColabOneVersionOption | undefined;
   if (eligible.length) {
     const sortedForRec = [...eligible].sort((a, b) => {
+      const aBoost = scoreBoostByFilename.get(a.file.filename) || 0;
+      const bBoost = scoreBoostByFilename.get(b.file.filename) || 0;
+      const aUnbootable = aBoost <= -100 ? 1 : 0;
+      const bUnbootable = bBoost <= -100 ? 1 : 0;
+      if (aUnbootable !== bUnbootable) return aUnbootable - bUnbootable;
       const diskDiff = diskTierRank(a.disk) - diskTierRank(b.disk);
       if (diskDiff !== 0) return diskDiff;
       const tierDiff = fitTierRank(a.fit.status) - fitTierRank(b.fit.status);
       if (tierDiff !== 0) return tierDiff;
-      if (b.quant.defaultScore !== a.quant.defaultScore) {
-        return b.quant.defaultScore - a.quant.defaultScore;
+      const aScore = a.quant.defaultScore + aBoost;
+      const bScore = b.quant.defaultScore + bBoost;
+      if (bScore !== aScore) {
+        return bScore - aScore;
       }
       if (b.quant.qualityTier !== a.quant.qualityTier) {
         return b.quant.qualityTier - a.quant.qualityTier;
@@ -1323,7 +1350,8 @@ export function planColabOneVersionOptions(
     if (
       recommended &&
       !recommended.disk.exceedsVm &&
-      recommended.fit.selectable
+      recommended.fit.selectable &&
+      (scoreBoostByFilename.get(recommended.file.filename) || 0) > -100
     ) {
       recommended.recommended = true;
     }

@@ -55,6 +55,47 @@
         }
       ]
     },
+    "strata": {
+      "id": "strata",
+      "name": "Strata",
+      "tag": "v0.2.29",
+      "license": "MIT",
+      "commercial_ok": true,
+      "supported_formats": ["gguf"],
+      "supported_models": ["qwen4-35b-a3b", "qwen3.8", "inkling-2-mini"],
+      "min_compute_cap": "7.0",
+      "supports_mtp": false,
+      "supports_dflash2": false,
+      "supports_moe_cache": true,
+      "supports_ple_direct_io": true,
+      "max_context": 1048576,
+      "assets": [
+        {
+          "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-control-0.1.78-linux-x86_64.tar.gz",
+          "sha256": "5b240a63b304ef15f5d02eb7997ff4a3a58aaa01675b412de74243d9f169eaa8"
+        }
+      ],
+      "shape_assets": {
+        "q4_lite": [
+          {
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda12.tar.gz",
+            "sha256": "e6e77574c29c99a69d4c3997058c7fbc15a4db94b6bdb4de3403d03264f9104c"
+          }
+        ],
+        "qwen38": [
+          {
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.25/strata-engine-0.1.73-linux-x86_64-cuda-cuda12.tar.gz",
+            "sha256": "cd273b6d354f6e0cc96fe71fde543b5b18e484b7e407b964c2151d6b76de9676"
+          }
+        ],
+        "inkling2": [
+          {
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.25/strata-inkling-0.1.73-linux-x86_64-cuda-cuda12.tar.gz",
+            "sha256": "3253833b3302480619dea38feefcd236f2cfe2b1bbb3edbae242330b59e1df93"
+          }
+        ]
+      }
+    },
     "sglang": {
       "id": "sglang",
       "name": "SGLang",

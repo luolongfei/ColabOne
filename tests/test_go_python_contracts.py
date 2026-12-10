@@ -161,7 +161,13 @@ def test_catalog_presets_validate_with_model_spec():
         assert spec.kind == "chat"
         assert sum(f.role == "model" for f in spec.files) == 1
         for mf in spec.files:
-            assert mf.path.lower().endswith(".gguf")
+            if spec.format == "safetensors":
+                if mf.role in ("model", "shard"):
+                    assert mf.path.lower().endswith(".safetensors")
+                else:
+                    assert mf.role == "config"
+            else:
+                assert mf.path.lower().endswith(".gguf")
             assert _HEX_40_RE.fullmatch(mf.revision.lower())
             assert _HEX_64_RE.fullmatch(mf.sha256)
             assert mf.size > 0
@@ -195,13 +201,26 @@ def test_catalog_comfyui_and_pinned_remote_assets_validate():
 
     engines = engine.get("engines")
     assert isinstance(engines, dict)
-    assert {"llama_cpp", "seppia", "sglang"}.issubset(engines.keys())
+    assert {"llama_cpp", "seppia", "strata", "sglang"}.issubset(engines.keys())
     seppia = engines["seppia"]
     assert isinstance(seppia.get("tag"), str) and seppia["tag"]
     assert isinstance(seppia.get("assets"), list) and len(seppia["assets"]) >= 1
     for asset in seppia["assets"]:
         assert str(asset.get("url", "")).startswith("https://github.com/sfumato-ai/seppia/")
         assert _HEX_64_RE.fullmatch(str(asset.get("sha256", "")).lower())
+    strata = engines["strata"]
+    assert isinstance(strata.get("tag"), str) and strata["tag"]
+    assert isinstance(strata.get("assets"), list) and len(strata["assets"]) >= 1
+    for asset in strata["assets"]:
+        assert str(asset.get("url", "")).startswith("https://github.com/Niko1221/Strata/")
+        assert _HEX_64_RE.fullmatch(str(asset.get("sha256", "")).lower())
+    strata_shapes = strata.get("shape_assets")
+    assert isinstance(strata_shapes, dict) and {"q4_lite", "qwen38", "inkling2"}.issubset(strata_shapes.keys())
+    for shape_list in strata_shapes.values():
+        assert isinstance(shape_list, list) and len(shape_list) >= 1
+        for asset in shape_list:
+            assert str(asset.get("url", "")).startswith("https://github.com/Niko1221/Strata/")
+            assert _HEX_64_RE.fullmatch(str(asset.get("sha256", "")).lower())
     sglang = engines["sglang"]
     assert isinstance(sglang.get("tag"), str) and sglang["tag"]
     assert isinstance(sglang.get("pip_packages"), list) and len(sglang["pip_packages"]) >= 1
@@ -281,6 +300,8 @@ def test_server_app_boots_offline_with_protocol_7_and_auth_contract(tmp_path, mo
             "comfyui_audio_extract",
             "comfyui_audio_extract_task_id",
             "llm_multi_engine",
+            "llm_strata_engine",
+            "llm_seal3_kv",
         ]
         assert status["state"] == "ready"
         assert status["idle_minutes"] == 30

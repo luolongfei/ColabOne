@@ -5,30 +5,45 @@ from __future__ import annotations
 import re
 from typing import Any, Literal, Mapping
 
-ColabOneEngineChoice = Literal["auto", "seppia", "sglang", "llama_cpp"]
-ColabOneConcreteEngine = Literal["seppia", "sglang", "llama_cpp"]
+ColabOneEngineChoice = Literal["auto", "seppia", "strata", "sglang", "llama_cpp"]
+ColabOneConcreteEngine = Literal["seppia", "strata", "sglang", "llama_cpp"]
 ColabOneSpeculativeChoice = Literal["auto", "dflash2", "mtp", "off"]
-ColabOneKvCacheChoice = Literal["auto", "bf16", "q8_0", "seal4", "seal2", "q4_0"]
+ColabOneKvCacheChoice = Literal["auto", "bf16", "q8_0", "seal4", "seal3", "seal2", "q4_0"]
 ColabOneModelFormat = Literal["gguf", "safetensors"]
 
-COLABONE_ENGINE_CHOICES = ("auto", "seppia", "sglang", "llama_cpp")
-COLABONE_CONCRETE_ENGINES = ("seppia", "sglang", "llama_cpp")
+COLABONE_ENGINE_CHOICES = ("auto", "seppia", "strata", "sglang", "llama_cpp")
+COLABONE_CONCRETE_ENGINES = ("seppia", "strata", "sglang", "llama_cpp")
 COLABONE_SPECULATIVE_CHOICES = ("auto", "dflash2", "mtp", "off")
-COLABONE_KV_CACHE_CHOICES = ("auto", "bf16", "q8_0", "seal4", "seal2", "q4_0")
+COLABONE_KV_CACHE_CHOICES = ("auto", "bf16", "q8_0", "seal4", "seal3", "seal2", "q4_0")
 COLABONE_MODEL_FORMATS = ("gguf", "safetensors")
 
 COLABONE_SEPPIA_COMPUTE_CAPS = frozenset({"8.6", "8.9", "12.0"})
 COLABONE_SEPPIA_MODEL_FAMILIES = frozenset({"qwen4-35b-a3b", "inkling-2-mini"})
+COLABONE_STRATA_MODEL_FAMILIES = frozenset({"qwen4-35b-a3b", "qwen3.8", "inkling-2-mini"})
 COLABONE_ULTRA_LONG_CTX_FAMILIES = frozenset(
     {"qwen4-35b-a3b", "qwen4", "inkling-2-mini", "qwen3.8", "gemma-4", "deepseek-v4"}
 )
 COLABONE_DFLASH2_DRAFTER_BY_FAMILY = {
     "qwen4-35b-a3b": "qwen4-35b-a3b-dflash2",
 }
+COLABONE_SEPPIA_FAST_SAFETENSORS_QUANTS = frozenset(
+    {"EXL3", "NVFP4", "MXFP8", "FP8", "INT4", "INT8", "GPTQ"}
+)
+COLABONE_STANDARD_CTX_LADDER = (
+    8192,
+    16384,
+    32768,
+    65536,
+    131072,
+    262144,
+    524288,
+    1048576,
+)
 
 _MOE_TOKEN_RE = re.compile(r"(?:^|[^a-z0-9])(moe|a\d+(?:\.\d+)?b)(?:[^a-z0-9]|$)", re.I)
 _QWEN4_35B_RE = re.compile(r"qwen[-_.]?4[-_.\s]*35b[-_.\s]*a3b", re.I)
 _INKLING_2_MINI_RE = re.compile(r"(?:inkling|caveling)[-_.\s]*2[-_.\s]*mini", re.I)
+_EXL3_TOKEN_RE = re.compile(r"(?:^|[^a-z0-9])exl3(?:[^a-z0-9]|$)", re.I)
 _COMPUTE_CAP_NUM_RE = re.compile(r"(\d+)\.(\d+)")
 _SM_RE = re.compile(r"sm_(\d{1,2})(\d)(?!\d)", re.I)
 _SPLIT_GGUF_RE = re.compile(r"^(.+)[-_](\d{5})-of-(\d{5})\.gguf$", re.I)
@@ -37,13 +52,20 @@ _SEPPIA_FAST_GGUF_RE = re.compile(
     re.I,
 )
 COLABONE_SEPPIA_MIN_OFFLOAD_RESIDENCY = 0.65
+COLABONE_LLAMA_MTP_MIN_OFFLOAD_RESIDENCY = 0.70
+COLABONE_STRATA_DIRECT_PLE_RAM_CEILING_MIB = 36864
+_EXL3_BF16_PLE_BYTES = int(round(40.96 * 1000**3))
 
 
 def is_colabone_seppia_fast_quant(fmt: str, quantization: str) -> bool:
     """Return True when Seppia v0.6.4 has a fast specialized MoE CUDA kernel (not generic fallback)."""
-    if str(fmt or "").strip().lower() == "safetensors":
-        return True
-    return bool(_SEPPIA_FAST_GGUF_RE.search(str(quantization or "").strip().upper()))
+    norm_fmt = str(fmt or "").strip().lower()
+    norm_quant = str(quantization or "").strip().upper()
+    if norm_fmt == "safetensors":
+        if not norm_quant or norm_quant == "SAFETENSORS":
+            return True
+        return norm_quant in COLABONE_SEPPIA_FAST_SAFETENSORS_QUANTS
+    return bool(_SEPPIA_FAST_GGUF_RE.search(norm_quant))
 
 
 def _infer_default_host_ram_avail_mib(vram_total_mib: int) -> int:
@@ -137,6 +159,7 @@ def infer_colabone_model_profile(model: Any) -> dict[str, Any]:
     file_paths: list[str] = []
     repos: list[str] = []
     total_bytes = 0
+    weight_bytes = 0
     weight_sizes: list[tuple[str, int]] = []
     has_safetensors = False
     has_gguf = False
@@ -158,10 +181,13 @@ def infer_colabone_model_profile(model: Any) -> dict[str, Any]:
         if sz > 0:
             total_bytes += sz
             if role in ("model", "shard"):
+                weight_bytes += sz
                 weight_sizes.append((fp, sz))
 
     if total_bytes <= 0:
         total_bytes = int(_attr_or_key(model, "size", 0) or 0)
+    if weight_bytes <= 0:
+        weight_bytes = total_bytes
 
     if explicit_fmt in COLABONE_MODEL_FORMATS:
         fmt: ColabOneModelFormat = explicit_fmt  # type: ignore[assignment]
@@ -198,6 +224,36 @@ def infer_colabone_model_profile(model: Any) -> dict[str, Any]:
     else:
         arch_family = "generic"
 
+    from common.hub import extract_quantization
+
+    quant_hint = ""
+    if _EXL3_TOKEN_RE.search(arch_text):
+        quant_hint = "EXL3"
+    if not quant_hint:
+        for candidate in (*file_paths, *repos, name, desc):
+            q = extract_quantization(candidate)
+            if q and q != "GGUF":
+                quant_hint = q
+                break
+    if not quant_hint:
+        if "nvfp4" in arch_low:
+            quant_hint = "NVFP4"
+        elif "mxfp8" in arch_low:
+            quant_hint = "MXFP8"
+        elif "fp8" in arch_low:
+            quant_hint = "FP8"
+        elif "awq" in arch_low:
+            quant_hint = "AWQ"
+        elif "gptq" in arch_low:
+            quant_hint = "GPTQ"
+        elif "bf16" in arch_low:
+            quant_hint = "BF16"
+        elif "f16" in arch_low or "fp16" in arch_low:
+            quant_hint = "F16"
+        else:
+            quant_hint = "SAFETENSORS" if fmt == "safetensors" else "GGUF"
+
+    is_exl3 = quant_hint == "EXL3" or bool(_EXL3_TOKEN_RE.search(arch_text))
     is_moe = (
         cpu_moe_layers > 0
         or arch_family in ("qwen4-35b-a3b", "qwen4", "qwen3.8", "glm-5", "deepseek-v4", "deepseek-v3", "inkling-2-mini")
@@ -208,11 +264,19 @@ def infer_colabone_model_profile(model: Any) -> dict[str, Any]:
     is_ple_hybrid = arch_family in ("qwen4-35b-a3b", "qwen4", "qwen3.8", "deepseek-v4", "gemma-4") or any(
         tok in arch_low for tok in ("flash-next", "flash_next", "engram", "ple")
     )
-    has_native_mtp = arch_family in ("qwen4-35b-a3b", "qwen4", "deepseek-v3", "deepseek-v4", "glm-5")
+    # Seppia v0.6.4 disables native MTP on EXL3 checkpoints (`exl3_mtp_disabled = true`); use DFlash2 instead.
+    has_native_mtp = (
+        arch_family in ("qwen4-35b-a3b", "qwen4", "deepseek-v3", "deepseek-v4", "glm-5")
+        and not is_exl3
+    )
     dflash2_drafter_id = COLABONE_DFLASH2_DRAFTER_BY_FAMILY.get(arch_family, "")
 
-    # Qwen4 2-shard GGUF layout stores backbone + MTP in shard 1 and 20.5B PLE n-gram table in shard 2.
-    primary_bytes = total_bytes
+    # Qwen4 weight/PLE split accounting:
+    # - 2-shard GGUF: shard 1 = backbone + MTP, shard 2 = 20.5B PLE n-gram table.
+    # - EXL3 Safetensors (e.g. Mia-AiLab EXL3-24GB): 18.51 GiB GPU weights + ~38.15 GiB BF16 Engram PLE
+    #   (or explicit ngram_embedding.safetensors when quantized to K=4).
+    # - Generic Qwen4 summary / FP8 Safetensors: ~35% host-offloadable PLE table.
+    primary_bytes = weight_bytes
     ple_bytes = 0
     if (
         fmt == "gguf"
@@ -226,32 +290,30 @@ def infer_colabone_model_profile(model: Any) -> dict[str, Any]:
         if m1 and m2 and m1.group(2) == "00001" and m2.group(2) == "00002":
             primary_bytes = weight_sizes[0][1]
             ple_bytes = weight_sizes[1][1]
-    elif arch_family in ("qwen4-35b-a3b", "qwen4") and total_bytes > 0:
-        # 2-shard Qwen4 GGUF summary (size-only) / multi-shard / Safetensors: ~35% is host-offloadable 20.5B PLE table.
-        ple_bytes = int(round(total_bytes * 0.35))
-        primary_bytes = max(1, total_bytes - ple_bytes)
-
-    from common.hub import extract_quantization
-
-    quant_hint = ""
-    for candidate in (*file_paths, desc, name, *repos):
-        q = extract_quantization(candidate)
-        if q and q != "GGUF":
-            quant_hint = q
-            break
-    if not quant_hint:
-        if "nvfp4" in arch_low:
-            quant_hint = "NVFP4"
-        elif "fp8" in arch_low:
-            quant_hint = "FP8"
-        elif "bf16" in arch_low:
-            quant_hint = "BF16"
-        elif "awq" in arch_low:
-            quant_hint = "AWQ"
-        elif "gptq" in arch_low:
-            quant_hint = "GPTQ"
+        elif m1 and m2 and m1.group(2) == "00002" and m2.group(2) == "00001":
+            primary_bytes = weight_sizes[1][1]
+            ple_bytes = weight_sizes[0][1]
+        elif weight_bytes > 0:
+            ple_bytes = int(round(weight_bytes * 0.35))
+            primary_bytes = max(1, weight_bytes - ple_bytes)
+    elif fmt == "safetensors" and is_exl3 and arch_family in ("qwen4-35b-a3b", "qwen4") and weight_bytes > 0:
+        ngram_bytes = sum(
+            sz for fp, sz in weight_sizes if "ngram" in fp.lower() or "engram" in fp.lower() or "ple" in fp.lower()
+        )
+        if 0 < ngram_bytes < weight_bytes:
+            ple_bytes = ngram_bytes
+            primary_bytes = max(1, weight_bytes - ple_bytes)
+        elif weight_bytes >= int(48 * 1024**3):
+            # Full BF16 PLE Engram table (~40.96 GB / 38.15 GiB) + ~1 GB embed_tokens kept on host RAM.
+            ple_bytes = min(_EXL3_BF16_PLE_BYTES, int(round(weight_bytes * 0.68)))
+            embed_host_bytes = int(round(1.02 * 1000**3))
+            primary_bytes = max(1, weight_bytes - ple_bytes - embed_host_bytes)
         else:
-            quant_hint = "SAFETENSORS" if fmt == "safetensors" else "GGUF"
+            ple_bytes = int(round(weight_bytes * 0.34))
+            primary_bytes = max(1, weight_bytes - ple_bytes)
+    elif arch_family in ("qwen4-35b-a3b", "qwen4") and weight_bytes > 0:
+        ple_bytes = int(round(weight_bytes * 0.35))
+        primary_bytes = max(1, weight_bytes - ple_bytes)
 
     return {
         "format": fmt,
@@ -259,9 +321,11 @@ def infer_colabone_model_profile(model: Any) -> dict[str, Any]:
         "is_moe": is_moe,
         "is_mla": is_mla,
         "is_ple_hybrid": is_ple_hybrid,
+        "is_exl3": is_exl3,
         "has_native_mtp": has_native_mtp,
         "dflash2_drafter_id": dflash2_drafter_id,
         "seppia_supported_model": arch_family in COLABONE_SEPPIA_MODEL_FAMILIES,
+        "strata_supported_model": arch_family in COLABONE_STRATA_MODEL_FAMILIES,
         "total_bytes": total_bytes,
         "primary_bytes": primary_bytes,
         "ple_bytes": ple_bytes,
@@ -276,8 +340,9 @@ def _estimate_kv_mib(profile: dict[str, Any], ctx_tokens: int, kv_mode: str) -> 
     Physical equations:
     - Qwen4-35B-A3B (40 layers = 30 Gated DeltaNet + 10 QSA, 2 KV heads x 256 head_dim + block-4 indexer):
       ~20.6 KiB/token in BF16 (~165 MiB / 8K) + ~32 MiB O(1) linear-attention state.
-      SealKV 4-bit (~4.41 bit/val) -> ~1.5 GiB @ 256K, ~2.9 GiB @ 512K.
-      SealKV 2-bit (~2.41 bit/val) -> ~1.7 GiB @ 512K, ~3.3 GiB @ 1M.
+      SealKV 4-bit (~4.41 bit/val, 4K KL 0.00106) -> ~1.5 GiB @ 256K, ~2.9 GiB @ 512K.
+      SealKV 3-bit (~3.41 bit/val, 4K KL 0.00205) -> ~1.1 GiB @ 256K, ~2.3 GiB @ 512K.
+      SealKV 2-bit (~2.41 bit/val, 4K KL 0.00465) -> ~1.7 GiB @ 512K, ~3.3 GiB @ 1M.
     - Hybrid MLA / DeltaNet (Qwen3.8, DeepSeek-V3/V4, GLM-5): ~280 MiB / 8K BF16 + 32 MiB state.
     - Hybrid SWA (Gemma-4): ~240 MiB / 8K BF16 + 192 MiB sliding-window state.
     - Generic dense/MoE GQA: scaled by active non-PLE weights instead of total disk bytes.
@@ -311,10 +376,33 @@ def _estimate_kv_mib(profile: dict[str, Any], ctx_tokens: int, kv_mode: str) -> 
         "bf16": 1.0,
         "q8_0": 0.53,
         "seal4": 0.28,
+        "seal3": 0.22,
         "q4_0": 0.29,
         "seal2": 0.16,
     }.get(kv_mode, 0.53)
     return max(32, int(round(const_state_mib + (ctx / 8192.0) * bf16_per_8k * scale)))
+
+
+def _compute_max_zero_eviction_ctx(
+    profile: dict[str, Any],
+    usable_vram_mib: float,
+    primary_mib: float,
+    drafter_vram_mib: float,
+    kv_mode: str,
+) -> int:
+    """Return the largest standard context length fitting in VRAM without evicting any MoE expert."""
+    if usable_vram_mib <= 0 or primary_mib <= 0:
+        return 0
+    free_for_kv = usable_vram_mib - primary_mib - drafter_vram_mib - 768.0
+    if free_for_kv <= 0:
+        return 0
+    best = 0
+    for step in COLABONE_STANDARD_CTX_LADDER:
+        if _estimate_kv_mib(profile, step, kv_mode) <= free_for_kv:
+            best = step
+        else:
+            break
+    return best
 
 
 def _estimate_runtime_overhead_mib(primary_mib: float) -> int:
@@ -330,8 +418,10 @@ def _compute_llama_moe_cache_mib(
     vram_free_mib: int,
     primary_mib: float,
     kv_mib: int,
+    *,
+    moe_residency: float = 1.0,
 ) -> int:
-    """Compute a dynamic GPU LRU MoE expert cache budget (MiB) scaled to device VRAM."""
+    """Compute a dynamic GPU LRU MoE expert cache budget (MiB) without starving static Prefill layers."""
     if vram_free_mib <= 0 or primary_mib <= 0:
         return 0
     # Full residency does not need a host-to-GPU MoE LRU cache.
@@ -348,6 +438,10 @@ def _compute_llama_moe_cache_mib(
     if vram_total_mib >= 36000:
         return min(8192, max(6144, _round_gib(vram_free_mib * 0.22)))
     if vram_total_mib >= 20000:
+        # Under heavy spill (<65% residency) on L4 24G, keep LRU cache lean (2 GiB) so static layers
+        # stay on GPU during long Prefill instead of spilling onto 6-core host CPU.
+        if moe_residency < 0.65:
+            return 2048
         return min(4096, max(3072, _round_gib(vram_free_mib * 0.18)))
     if vram_total_mib >= 12000:
         return 1536
@@ -366,6 +460,7 @@ def _estimate_speed_band(
     seppia_fast_kernel: bool = True,
     seppia_moe_residency: float = 1.0,
     seppia_ple_fits_in_ram: bool = True,
+    strata_ple_direct: bool = False,
 ) -> tuple[str, str]:
     """Return (speed_tier, estimated_tps_range) calibrated to hardware bandwidth, kernels, & 3-tier residency."""
     name_up = str(gpu_name or "").upper()
@@ -417,7 +512,13 @@ def _estimate_speed_band(
                 return ("fast", "80-120 tok/s")
             if seppia_cliff:
                 return ("hybrid", "12-30 tok/s")
-            # Fast k-quant light/moderate MoE offload (e.g. Q5_K_M / Q6_K) with PLE in RAM.
+            # Fast k-quant light/moderate MoE offload (e.g. UD-Q4_K_XL / UD-Q5_K_M) with PLE in RAM.
+            if seppia_moe_residency >= 0.82:
+                if spec_mode == "mtp":
+                    return ("fast", "95-155 tok/s")
+                if spec_mode == "dflash2":
+                    return ("balanced", "65-115 tok/s")
+                return ("balanced", "65-105 tok/s")
             if spec_mode == "mtp":
                 return ("fast", "85-145 tok/s")
             if spec_mode == "dflash2":
@@ -435,6 +536,27 @@ def _estimate_speed_band(
         if seppia_cliff:
             return ("hybrid", "15-40 tok/s")
         return ("fast", "105-200 tok/s" if spec_mode == "mtp" else ("75-150 tok/s" if spec_mode == "dflash2" else "65-120 tok/s"))
+
+    if engine == "strata":
+        if is_blackwell or is_hopper:
+            if full_vram:
+                return ("ultra", "240-420 tok/s" if spec_mode == "mtp" else "160-260 tok/s")
+            return ("fast", "95-170 tok/s" if spec_mode == "mtp" else "70-125 tok/s")
+        if is_a100:
+            if full_vram:
+                return ("fast", "165-280 tok/s" if spec_mode == "mtp" else "110-180 tok/s")
+            return ("fast", "80-140 tok/s" if spec_mode == "mtp" else "55-95 tok/s")
+        if is_l4:
+            if full_vram:
+                return ("fast", "110-175 tok/s" if spec_mode == "mtp" else "75-115 tok/s")
+            if strata_ple_direct:
+                return ("balanced", "45-85 tok/s" if spec_mode == "mtp" else "38-68 tok/s")
+            return ("balanced", "55-95 tok/s" if spec_mode == "mtp" else "45-75 tok/s")
+        if is_t4:
+            if full_vram:
+                return ("balanced", "55-90 tok/s" if spec_mode == "mtp" else "40-65 tok/s")
+            return ("balanced", "32-60 tok/s" if strata_ple_direct else "24-45 tok/s")
+        return ("fast", "90-160 tok/s" if full_vram else "55-110 tok/s")
 
     if engine == "sglang":
         if is_blackwell or is_hopper:
@@ -469,13 +591,19 @@ def _estimate_speed_band(
             return ("balanced", "40-75 tok/s")
         return ("fast", "80-150 tok/s")
 
-    # Hybrid / CPU-offloaded llama_cpp (now accelerated by --moe-cache-mib + MTP)
+    # Hybrid / CPU-offloaded llama_cpp (calibrated realistically for Colab virtualized PCIe / 6-core Xeon)
     if is_moe:
         if is_blackwell or is_hopper or is_a100:
-            return ("balanced", "55-110 tok/s" if spec_mode == "mtp" else "40-80 tok/s")
+            return ("balanced", "45-85 tok/s" if spec_mode == "mtp" else "35-65 tok/s")
         if is_l4:
-            return ("balanced", "45-85 tok/s" if spec_mode == "mtp" else "35-60 tok/s")
-    return ("hybrid", "15-40 tok/s")
+            return ("hybrid", "22-42 tok/s" if spec_mode == "mtp" else "18-35 tok/s")
+    return ("hybrid", "12-30 tok/s")
+
+
+def _format_ctx_label(ctx: int) -> str:
+    if ctx >= 1048576:
+        return "1M"
+    return f"{round(ctx / 1024)}K"
 
 
 def recommend_colabone_inference_plan(
@@ -489,7 +617,7 @@ def recommend_colabone_inference_plan(
     requested_speculative: str | None = None,
     requested_kv_cache: str | None = None,
 ) -> dict[str, Any]:
-    """Compute precision-first hardware-aware inference architecture recommendation."""
+    """Compute precision-first, 4-engine hardware-aware inference recommendation."""
     gpu_map = dict(gpu or {})
     gpu_name = str(gpu_map.get("name") or "")
     vram_total_mib = max(0, int(gpu_map.get("total_mib") or 0))
@@ -500,6 +628,7 @@ def recommend_colabone_inference_plan(
 
     profile = infer_colabone_model_profile(model)
     fmt: ColabOneModelFormat = profile["format"]
+    is_exl3 = bool(profile.get("is_exl3"))
     primary_mib = profile["primary_bytes"] / (1024 * 1024)
     total_mib = profile["total_bytes"] / (1024 * 1024)
     ple_mib = profile["ple_bytes"] / (1024 * 1024)
@@ -533,7 +662,7 @@ def recommend_colabone_inference_plan(
     if req_kv not in COLABONE_KV_CACHE_CHOICES:
         req_kv = "auto"
 
-    # First-principles 3-tier storage + operator fast-path evaluation for Seppia.
+    # First-principles 3-tier storage + operator fast-path evaluation.
     quant_label = str(profile.get("quantization") or "")
     seppia_fast_kernel = is_colabone_seppia_fast_quant(fmt, quant_label)
     eff_host_ram_mib = (
@@ -544,11 +673,15 @@ def recommend_colabone_inference_plan(
     usable_vram_mib = max(0.0, vram_free_mib - 512.0) if vram_free_mib > 0 else 0.0
     seppia_init_kv_mode = (
         req_kv
-        if req_kv in ("bf16", "q8_0", "seal4", "seal2")
+        if req_kv in ("bf16", "q8_0", "seal4", "seal3", "seal2")
         else (
             "seal2"
-            if ctx > 262144
-            else ("seal4" if primary_mib + 1536.0 > usable_vram_mib else "q8_0")
+            if ctx > 524288
+            else (
+                "seal3"
+                if ctx > 262144
+                else ("seal4" if primary_mib + 1536.0 > usable_vram_mib else "q8_0")
+            )
         )
     )
     seppia_init_kv_mib = _estimate_kv_mib(profile, min(ctx, 16384), seppia_init_kv_mode)
@@ -579,7 +712,11 @@ def recommend_colabone_inference_plan(
     seppia_pinned_moe_base_mib = (
         0 if seppia_init_full_vram else int(round(moe_total_mib))
     )
-    seppia_embed_pinned_mib = 970 if profile["is_ple_hybrid"] else 0
+    seppia_embed_pinned_mib = (
+        970
+        if (profile["is_ple_hybrid"] and (not seppia_init_full_vram or usable_vram_mib - primary_mib < 2560.0))
+        else 0
+    )
     seppia_ple_fits_in_ram = (
         True
         if (ple_mib <= 0 or eff_host_ram_mib <= 0)
@@ -589,7 +726,7 @@ def recommend_colabone_inference_plan(
         )
     )
 
-    # Evaluate each engine's compatibility against hardware + model.
+    # Evaluate each of the 4 engines against hardware + model physics.
     seppia_ok = False
     seppia_auto_suitable = False
     seppia_reason = ""
@@ -603,6 +740,10 @@ def recommend_colabone_inference_plan(
         )
     elif not compute_cap and vram_total_mib > 0:
         seppia_reason = "未能确认当前显卡是否支持 Seppia（需 sm_86 / sm_89 / sm_120）"
+    elif is_exl3 and vram_free_mib > 0 and primary_mib > 0 and not seppia_init_full_vram:
+        seppia_reason = "Seppia 原生 EXL3 格点核要求主干全显存常驻（当前显存不足以完整装下 EXL3 专家权重）"
+    elif is_exl3 and not seppia_ple_fits_in_ram:
+        seppia_reason = "当前宿主机可用内存不足以常驻 EXL3 的 BF16 PLE 词表（建议 L4 53G 及以上内存或换用 GGUF + Strata）"
     else:
         seppia_ok = True
         seppia_auto_suitable = True
@@ -616,32 +757,65 @@ def recommend_colabone_inference_plan(
                 seppia_auto_suitable = False
                 if not seppia_fast_kernel:
                     seppia_reason = (
-                        f"Seppia 对 {quant_label or '当前'} 量化缺少快核且显存溢出（约 {int(round(seppia_moe_residency_base * 100))}% 常驻），当前显卡更适合 llama.cpp 保留精度"
+                        f"Seppia 对 {quant_label or '当前'} 量化缺少快核且显存溢出（约 {int(round(seppia_moe_residency_base * 100))}% 常驻），小内存下更适合 Strata 零内存 PLE 或 llama.cpp"
                     )
                 elif not seppia_ple_fits_in_ram:
-                    seppia_reason = "Seppia 锁定 MoE 专家后会挤占 PLE 词表内存触发磁盘缺页，当前显卡更适合 llama.cpp"
+                    seppia_reason = "Seppia 锁定 MoE 专家后会挤占 PLE 词表内存触发磁盘缺页，更适合 Strata (--ple-io direct) 或 llama.cpp"
                 else:
                     seppia_reason = (
-                        f"显存仅能常驻约 {int(round(seppia_moe_residency_base * 100))}% MoE 专家，Seppia 跨 PCIe 搬运开销过大，建议换 llama.cpp 或 Q5_K_M / Q6_K"
+                        f"显存仅能常驻约 {int(round(seppia_moe_residency_base * 100))}% MoE 专家，Seppia 跨 PCIe 搬运开销过大，建议换 Strata 或 UD-Q4_K_XL / UD-IQ4_XS"
                     )
+            elif fmt == "safetensors" and not seppia_fast_kernel:
+                seppia_auto_suitable = False
+                seppia_reason = f"Seppia 缺少 {quant_label or '当前'} Safetensors 专用快核，建议使用 SGLang 或 EXL3 / NVFP4"
             else:
                 seppia_reason = (
                     f"0-VRAM Host PLE + Seppia 快核热专家显存池（约 {int(round(seppia_moe_residency_base * 100))}% 常驻）+ 原生 MTP，近无损且避免 PCIe 抖动"
                 )
+        elif is_exl3:
+            seppia_reason = "原生 EXL3 格点量化快核（全显存常驻 + 近 BF16 无损精度 + 0-VRAM PLE）+ SealKV（最高 1M）+ DFlash2 极速解码"
         elif not seppia_fast_kernel and fmt == "gguf":
             seppia_reason = "全显存常驻 + 0-VRAM Host PLE + SealKV（最高 1M 上下文）+ DFlash2 极速解码"
         else:
             seppia_reason = "全显存常驻 + 0-VRAM Host PLE + SealKV（最高 1M 上下文）+ DFlash2 极限解码"
 
+    # Strata (MIT license): wide CUDA sm_60-sm_120 coverage + --ple-io direct zero-RAM PLE streaming.
+    strata_ok = False
+    strata_reason = ""
+    strata_spill_mib = max(0.0, primary_mib - usable_vram_mib) if (vram_free_mib > 0 and primary_mib > 0) else 0.0
+    strata_needs_direct_ple = bool(
+        profile["is_ple_hybrid"]
+        and ple_mib > 0
+        and eff_host_ram_mib > 0
+        and (
+            eff_host_ram_mib <= COLABONE_STRATA_DIRECT_PLE_RAM_CEILING_MIB
+            or (not seppia_ple_fits_in_ram)
+            or (eff_host_ram_mib - strata_spill_mib < ple_mib + 4096.0)
+        )
+    )
+    if fmt != "gguf":
+        strata_reason = "Strata 当前仅加载 GGUF 权重格式，当前为 Safetensors"
+    elif not profile["strata_supported_model"]:
+        strata_reason = "Strata 当前专精 Qwen4-35B-A3B、Qwen3.8-Flash-Next 与 Inkling-2-Mini 架构"
+    elif compute_cap and cap_tuple < (7, 0):
+        strata_reason = f"Strata CUDA 12 预编译核需 sm_70 及以上显卡，当前为 {format_colabone_sm_label(compute_cap)}"
+    else:
+        strata_ok = True
+        if strata_needs_direct_ple:
+            strata_reason = "MIT 开源 + --ple-io direct 零内存 PLE 直读（把宿主机内存 100% 留给 MoE 专家）+ 全架构 CUDA 热专家缓存"
+        else:
+            strata_reason = "MIT 开源 + 全显卡 CUDA 12 覆盖（含 T4 / A100 / L4 / H100 / G4）+ 自适应 MoE 热专家显存池"
+
     sglang_ok = False
     sglang_reason = ""
     if fmt != "safetensors":
         sglang_reason = "SGLang 需要 Safetensors (FP8 / NVFP4 / BF16 / AWQ) 权重格式，当前为 GGUF"
+    elif is_exl3:
+        sglang_reason = "SGLang 不支持 EXL3 格点量化权重，请使用 Seppia 原生 EXL3 快核"
     elif compute_cap and cap_tuple < (8, 0):
         sglang_reason = f"SGLang 需要 Ampere (sm_80) 及以上显卡，当前为 {format_colabone_sm_label(compute_cap)}"
     elif vram_total_mib > 0 and primary_mib > 0 and primary_mib * 1.05 > vram_total_mib:
-        # SGLang does not do dynamic CPU MoE expert spilling like Seppia/llama.cpp.
-        sglang_reason = "模型主干体积超出当前显存，SGLang 无法自动热专家卸载（请换大显存卡或使用 Seppia/GGUF）"
+        sglang_reason = "模型主干体积超出当前显存，SGLang 无法自动热专家卸载（请换大显存卡或使用 Seppia/Strata/GGUF）"
     else:
         sglang_ok = True
         sglang_reason = "RadixAttention 自动前缀缓存 + Continuous Batching + DFlash2 块并行验证，高并发与长会话最强"
@@ -651,35 +825,52 @@ def recommend_colabone_inference_plan(
         llama_reason = "llama.cpp 仅装载 GGUF 格式权重，当前为 Safetensors"
     else:
         if profile["is_moe"] and vram_free_mib > 0 and primary_mib * 1.06 + 1536 > vram_free_mib:
-            llama_reason = "全显卡通用 + 原生全格式 CUDA 核 + 原生 MTP 投机解码 + --moe-cache-mib 热专家显存 LRU 缓存"
+            llama_reason = "全显卡通用 + 原生全格式 CUDA 核 + 自适应 MoE 热专家显存缓存（重度卸载自动规避投机抖动）"
         elif profile["has_native_mtp"]:
             llama_reason = "全显卡通用 + 原生 MTP 投机解码 + 高精度 KV 缓存"
         else:
             llama_reason = "全显卡与全社区 GGUF 通用主力引擎（FlashAttn + 智能显存装配）"
 
-    # First-principles hardware-aware automatic engine selection.
+    # First-principles 4-engine automatic selection.
     if fmt == "safetensors":
-        if sglang_ok and (vram_total_mib >= 36000 or not seppia_ok):
-            recommended_engine: ColabOneConcreteEngine = "sglang"
-        elif seppia_ok:
+        if is_exl3:
+            # EXL3 is exclusively handled by Seppia; never misroute to SGLang when GPU is incompatible.
+            recommended_engine: ColabOneConcreteEngine = "seppia"
+        elif sglang_ok and (vram_total_mib >= 36000 or not seppia_auto_suitable):
+            recommended_engine = "sglang"
+        elif seppia_auto_suitable:
             recommended_engine = "seppia"
         elif sglang_ok:
             recommended_engine = "sglang"
+        elif seppia_ok:
+            recommended_engine = "seppia"
         else:
             recommended_engine = "sglang"
     else:
+        # GGUF routing:
+        # 1) Seppia when full-VRAM or fast-kernel + >=65% residency + PLE fits in RAM.
+        # 2) Strata when Seppia cannot run cleanly AND host RAM is tight (--ple-io direct) or GPU VRAM spills.
+        # 3) llama.cpp as universal GGUF engine (instant full-VRAM load on H100/A100 80G + safety fallback).
+        strata_preferred_for_gguf = strata_ok and (
+            (not seppia_auto_suitable)
+            and (strata_needs_direct_ple or strata_spill_mib > 0)
+        )
         if seppia_auto_suitable:
             recommended_engine = "seppia"
+        elif strata_preferred_for_gguf:
+            recommended_engine = "strata"
         else:
             recommended_engine = "llama_cpp"
 
     engine_ok_map: dict[ColabOneConcreteEngine, bool] = {
         "seppia": seppia_ok,
+        "strata": strata_ok,
         "sglang": sglang_ok,
         "llama_cpp": llama_ok,
     }
     engine_reason_map: dict[ColabOneConcreteEngine, str] = {
         "seppia": seppia_reason,
+        "strata": strata_reason,
         "sglang": sglang_reason,
         "llama_cpp": llama_reason,
     }
@@ -695,11 +886,30 @@ def recommend_colabone_inference_plan(
             override_rejected_reason = engine_reason_map.get(chosen, "所选引擎不兼容当前硬件或模型格式")
             effective_engine = recommended_engine
 
-    # Speculative decoding resolution:
-    # Full VRAM resident -> uniformly enable DFlash2 when available;
-    # When experts spill off VRAM -> auto degrades to native MTP (light/moderate spill) or off (heavy spill).
+    effective_engine_available = bool(engine_ok_map.get(effective_engine, False))
+
+    # Estimate non-Seppia MoE residency for llama.cpp / Strata speculative & cache gating.
+    runtime_overhead_mib = _estimate_runtime_overhead_mib(primary_mib)
+    est_base_kv_mib = _estimate_kv_mib(profile, min(ctx, 32768), "q8_0")
+    if vram_free_mib > 0 and moe_total_mib > 0:
+        if primary_mib + est_base_kv_mib + runtime_overhead_mib <= vram_free_mib:
+            generic_moe_residency = 1.0
+        else:
+            vram_for_generic_moe = max(
+                0.0,
+                vram_free_mib - dense_non_expert_mib - est_base_kv_mib - runtime_overhead_mib,
+            )
+            generic_moe_residency = min(1.0, vram_for_generic_moe / moe_total_mib)
+    else:
+        generic_moe_residency = 1.0
+
+    # Speculative decoding resolution (consistent physics across ALL 4 engines):
+    # - Seppia: Full VRAM -> DFlash2 (or MTP); offload >=65% -> native MTP (unless EXL3); heavy spill -> off.
+    # - Strata: Native GGUF adapter currently runs plain `--spec 2` without an `--mtp` sidecar -> off.
+    # - SGLang: DFlash2 or NEXTN MTP when full VRAM.
+    # - llama.cpp: Native MTP ONLY when full VRAM or residency >=70%; heavy spill -> off (no 3.8x PCIe thrash!).
     drafter_id = ""
-    if req_spec == "off":
+    if (not effective_engine_available) or req_spec == "off":
         effective_spec = "off"
     elif effective_engine == "seppia":
         if req_spec == "dflash2":
@@ -713,7 +923,6 @@ def recommend_colabone_inference_plan(
         elif req_spec == "mtp":
             effective_spec = "mtp" if profile["has_native_mtp"] else "off"
         else:
-            # auto
             can_full_vram_dflash2 = vram_free_mib <= 0 or seppia_full_vram_with_dflash2
             if can_full_vram_dflash2 and profile["dflash2_drafter_id"]:
                 effective_spec = "dflash2"
@@ -725,6 +934,8 @@ def recommend_colabone_inference_plan(
                 effective_spec = "mtp"
             else:
                 effective_spec = "off"
+    elif effective_engine == "strata":
+        effective_spec = "off"
     elif effective_engine == "sglang":
         if req_spec in ("auto", "dflash2") and profile["dflash2_drafter_id"]:
             effective_spec = "dflash2"
@@ -734,35 +945,51 @@ def recommend_colabone_inference_plan(
         else:
             effective_spec = "off"
     else:
-        # llama.cpp: Qwen4 DFlash2 GGUF hc_mixed is not executed by upstream llama.cpp yet -> use native MTP!
-        if profile["has_native_mtp"] and req_spec in ("auto", "mtp", "dflash2"):
-            effective_spec = "mtp"
-        else:
+        # llama.cpp: never enable blind MTP×3 under heavy MoE CPU/PCIe offload.
+        if not profile["has_native_mtp"]:
             effective_spec = "off"
+        elif req_spec == "auto":
+            if (not profile["is_moe"]) or vram_free_mib <= 0 or generic_moe_residency >= COLABONE_LLAMA_MTP_MIN_OFFLOAD_RESIDENCY:
+                effective_spec = "mtp"
+            else:
+                effective_spec = "off"
+        else:
+            effective_spec = "mtp"
 
-    # Precision-first KV cache resolution.
-    runtime_overhead_mib = _estimate_runtime_overhead_mib(primary_mib)
+    # Large-context-first smooth KV cache resolution (bf16 -> q8_0 -> seal4 -> seal3 -> seal2).
     drafter_vram_mib = 760 if effective_spec == "dflash2" else 0
     headroom_mib = max(0.0, vram_free_mib - primary_mib - drafter_vram_mib - runtime_overhead_mib)
 
     def _resolve_kv_for_ctx(target_ctx: int) -> str:
         if req_kv != "auto":
             chosen = req_kv
-            if effective_engine == "llama_cpp" and chosen in ("seal4", "seal2"):
+            if effective_engine in ("llama_cpp", "strata") and chosen in ("seal4", "seal3", "seal2"):
                 chosen = "q8_0" if chosen == "seal4" else "q4_0"
-            elif effective_engine == "sglang" and chosen in ("seal4", "seal2", "q4_0"):
+            elif effective_engine == "sglang" and chosen in ("seal4", "seal3", "seal2", "q4_0"):
                 chosen = "q8_0"
             return chosen
         if effective_engine == "seppia":
             bf16_need = _estimate_kv_mib(profile, target_ctx, "bf16")
             q8_need = _estimate_kv_mib(profile, target_ctx, "q8_0")
+            seal4_need = _estimate_kv_mib(profile, target_ctx, "seal4")
+            seal3_need = _estimate_kv_mib(profile, target_ctx, "seal3")
+            if headroom_mib >= bf16_need + 512.0 and target_ctx <= 65536:
+                return "bf16"
+            if headroom_mib >= q8_need + 512.0 and target_ctx <= 262144:
+                return "q8_0"
+            if headroom_mib >= seal4_need or target_ctx <= 262144:
+                return "seal4"
+            if headroom_mib >= seal3_need or target_ctx <= 524288:
+                return "seal3"
+            return "seal2"
+        if effective_engine == "strata":
+            bf16_need = _estimate_kv_mib(profile, target_ctx, "bf16")
+            q8_need = _estimate_kv_mib(profile, target_ctx, "q8_0")
             if headroom_mib >= bf16_need and target_ctx <= 65536:
                 return "bf16"
-            if headroom_mib >= q8_need and target_ctx <= 262144:
+            if headroom_mib >= q8_need or target_ctx <= 262144:
                 return "q8_0"
-            if target_ctx <= 262144:
-                return "seal4"
-            return "seal2"
+            return "q4_0"
         if effective_engine == "sglang":
             bf16_need = _estimate_kv_mib(profile, target_ctx, "bf16")
             return "bf16" if (headroom_mib >= bf16_need or cap_tuple < (8, 9)) else "q8_0"
@@ -787,7 +1014,7 @@ def recommend_colabone_inference_plan(
         else 0
     )
     supports_ultra_long_ctx = (
-        effective_engine in ("seppia", "sglang")
+        effective_engine in ("seppia", "strata", "sglang")
         or profile["arch_family"] in COLABONE_ULTRA_LONG_CTX_FAMILIES
         or bool(profile["is_ple_hybrid"])
     )
@@ -809,10 +1036,13 @@ def recommend_colabone_inference_plan(
             - 768.0
             - (768.0 if effective_spec == "dflash2" else 0.0),
         )
-        seppia_moe_residency_eff = min(1.0, vram_for_moe_eff / moe_total_mib)
+        effective_moe_residency = min(1.0, vram_for_moe_eff / moe_total_mib)
+    elif effective_engine in ("llama_cpp", "strata") and not full_vram and moe_total_mib > 0:
+        effective_moe_residency = generic_moe_residency
     else:
-        seppia_moe_residency_eff = 1.0 if full_vram else seppia_moe_residency_base
-    moe_residency_pct = int(round(max(0.0, min(1.0, seppia_moe_residency_eff)) * 100))
+        effective_moe_residency = 1.0 if full_vram else seppia_moe_residency_base
+
+    moe_residency_pct = int(round(max(0.0, min(1.0, effective_moe_residency)) * 100))
     pinned_moe_mib = (
         0
         if (effective_engine != "seppia" or full_vram)
@@ -820,16 +1050,38 @@ def recommend_colabone_inference_plan(
     )
     ple_fits_in_ram = (
         True
-        if (effective_engine != "seppia" or ple_mib <= 0 or eff_host_ram_mib <= 0)
-        else (eff_host_ram_mib - pinned_moe_mib - seppia_embed_pinned_mib >= ple_mib + 4096.0)
+        if (effective_engine == "strata" and strata_needs_direct_ple)
+        else (
+            True
+            if (effective_engine != "seppia" or ple_mib <= 0 or eff_host_ram_mib <= 0)
+            else (eff_host_ram_mib - pinned_moe_mib - seppia_embed_pinned_mib >= ple_mib + 4096.0)
+        )
+    )
+    max_zero_eviction_ctx = _compute_max_zero_eviction_ctx(
+        profile,
+        usable_vram_mib,
+        primary_mib,
+        drafter_vram_mib,
+        effective_kv,
     )
     moe_cache_mib = 0
     if effective_engine == "llama_cpp" and profile["is_moe"] and not full_vram:
-        moe_cache_mib = _compute_llama_moe_cache_mib(vram_total_mib, vram_free_mib, primary_mib, kv_mib)
+        moe_cache_mib = _compute_llama_moe_cache_mib(
+            vram_total_mib,
+            vram_free_mib,
+            primary_mib,
+            kv_mib,
+            moe_residency=effective_moe_residency,
+        )
 
-    # Recommended context length (avoid forcing Codex 24K prompts into 8K compaction!).
+    # Recommended context length (large-context-first while respecting VRAM headroom).
     if effective_engine == "seppia":
-        recommended_ctx = 131072 if full_vram else 32768
+        if full_vram:
+            recommended_ctx = max(131072, min(262144, max_zero_eviction_ctx or 131072))
+        else:
+            recommended_ctx = 65536 if effective_moe_residency >= 0.80 else 32768
+    elif effective_engine == "strata":
+        recommended_ctx = 131072 if full_vram else (65536 if vram_total_mib >= 20000 else 32768)
     elif effective_engine == "sglang":
         recommended_ctx = 131072 if vram_total_mib >= 75000 else 32768
     else:
@@ -842,66 +1094,93 @@ def recommend_colabone_inference_plan(
         else:
             recommended_ctx = 16384 if vram_total_mib >= 20000 else 8192
 
-    speed_tier, estimated_tps = _estimate_speed_band(
-        effective_engine,
-        effective_spec,
-        compute_cap,
-        vram_total_mib,
-        full_vram,
-        profile["is_moe"],
-        gpu_name,
-        seppia_fast_kernel=seppia_fast_kernel,
-        seppia_moe_residency=seppia_moe_residency_eff,
-        seppia_ple_fits_in_ram=ple_fits_in_ram,
-    )
+    if not effective_engine_available:
+        speed_tier, estimated_tps = "hybrid", ""
+    else:
+        speed_tier, estimated_tps = _estimate_speed_band(
+            effective_engine,
+            effective_spec,
+            compute_cap,
+            vram_total_mib,
+            full_vram,
+            profile["is_moe"],
+            gpu_name,
+            seppia_fast_kernel=seppia_fast_kernel,
+            seppia_moe_residency=effective_moe_residency,
+            seppia_ple_fits_in_ram=ple_fits_in_ram,
+            strata_ple_direct=strata_needs_direct_ple,
+        )
 
-    if not full_vram and profile["is_moe"]:
+    if not effective_engine_available:
+        precision_note = ""
+    elif not full_vram and profile["is_moe"]:
         if effective_engine == "seppia":
             precision_note = (
                 f"精度优先：保留原权重精度，Seppia 显存可常驻约 {moe_residency_pct}% MoE 专家并开启 0-VRAM PLE"
+            )
+        elif effective_engine == "strata":
+            precision_note = (
+                "小内存高精度：Strata 启用 --ple-io direct 零内存 PLE 直读，把宿主机内存全部留给 MoE 专家"
+                if strata_needs_direct_ple
+                else f"精度优先：Strata 热专家显存池（约 {moe_residency_pct}% 常驻）保留原权重精度"
             )
         elif moe_cache_mib > 0:
             precision_note = f"精度优先：保留高精度权重，启用 {moe_cache_mib} MiB MoE 热专家显存 LRU 缓存"
         else:
             precision_note = "精度优先：GPU 显存与宿主机内存混合装配，保留原权重精度"
+    elif is_exl3 and effective_engine == "seppia":
+        precision_note = "格点量化近无损：EXL3 核心权重全显存常驻（相比 BF16 困惑度仅 +0.07%），配合 0-VRAM PLE"
     else:
         precision_note = "精度优先：核心权重全显存常驻，配合高精度 KV 缓存"
 
     # Pre-load physics guardrail warnings (surfaced when manual overrides hit known bottlenecks).
     warnings: list[dict[str, Any]] = []
-    if effective_engine == "seppia" and vram_free_mib > 0 and primary_mib > 0:
+    preferred_offload_engine: ColabOneConcreteEngine | None = (
+        "strata" if strata_ok else ("llama_cpp" if llama_ok else None)
+    )
+    preferred_offload_label = "切换为 Strata" if preferred_offload_engine == "strata" else "切换为 llama.cpp"
+
+    if not effective_engine_available:
+        warnings.append(
+            {
+                "code": "engine_unsupported_on_gpu",
+                "severity": "error",
+                "message": engine_reason_map[effective_engine],
+            }
+        )
+    elif effective_engine == "seppia" and vram_free_mib > 0 and primary_mib > 0:
         if (not full_vram) and (not seppia_fast_kernel):
             warn_item: dict[str, Any] = {
                 "code": "seppia_slow_quant_offload",
                 "severity": "warning",
                 "message": (
                     f"Seppia 对 {quant_label or '当前'} 量化缺少快速 CUDA 核且显存溢出（仅约 {moe_residency_pct}% 专家在显存），"
-                    "首字与生成速度会显著下降；保留无损精度建议切用 llama.cpp，或改用 Q6_K / Q5_K_M / Q4_K_M。"
+                    "首字与生成速度会显著下降；保留无损精度建议切用 Strata / llama.cpp，或改用 EXL3-24GB / UD-Q4_K_XL / UD-IQ4_XS。"
                 ),
             }
-            if llama_ok:
+            if preferred_offload_engine:
                 warn_item["action"] = {
-                    "label": "切换为 llama.cpp",
-                    "engine": "llama_cpp",
+                    "label": preferred_offload_label,
+                    "engine": preferred_offload_engine,
                 }
             warnings.append(warn_item)
         if (
             (not full_vram)
             and seppia_fast_kernel
-            and seppia_moe_residency_eff < COLABONE_SEPPIA_MIN_OFFLOAD_RESIDENCY
+            and effective_moe_residency < COLABONE_SEPPIA_MIN_OFFLOAD_RESIDENCY
         ):
             warn_item = {
                 "code": "seppia_heavy_offload",
                 "severity": "warning",
                 "message": (
                     f"Seppia 当前显存仅能常驻约 {moe_residency_pct}% MoE 专家，跨 PCIe 换入开销高，首字与生成速度会显著下降；"
-                    "建议切换为 llama.cpp 混合装配或改选更小量化。"
+                    "建议切换为 Strata / llama.cpp 混合装配或改选 EXL3-24GB / UD-Q4_K_XL / UD-IQ4_XS。"
                 ),
             }
-            if llama_ok:
+            if preferred_offload_engine:
                 warn_item["action"] = {
-                    "label": "切换为 llama.cpp",
-                    "engine": "llama_cpp",
+                    "label": preferred_offload_label,
+                    "engine": preferred_offload_engine,
                 }
             warnings.append(warn_item)
         if (not full_vram) and (not ple_fits_in_ram) and pinned_moe_mib > 0:
@@ -913,10 +1192,10 @@ def recommend_colabone_inference_plan(
                     f"{ple_mib / 1024:.1f} GB PLE 词表，长提示词首字可能触发频繁磁盘随机读取。"
                 ),
             }
-            if llama_ok:
+            if preferred_offload_engine:
                 warn_item["action"] = {
-                    "label": "切换为 llama.cpp",
-                    "engine": "llama_cpp",
+                    "label": "切换为 Strata（零内存 PLE）" if preferred_offload_engine == "strata" else "切换为 llama.cpp",
+                    "engine": preferred_offload_engine,
                 }
             warnings.append(warn_item)
         if (not full_vram) and effective_spec == "dflash2":
@@ -924,7 +1203,7 @@ def recommend_colabone_inference_plan(
                 "mtp"
                 if (
                     profile["has_native_mtp"]
-                    and seppia_moe_residency_eff >= COLABONE_SEPPIA_MIN_OFFLOAD_RESIDENCY
+                    and effective_moe_residency >= COLABONE_SEPPIA_MIN_OFFLOAD_RESIDENCY
                 )
                 else "off"
             )
@@ -945,21 +1224,73 @@ def recommend_colabone_inference_plan(
             primary_mib + kv_mib + drafter_vram_mib + 768.0 > usable_vram_mib
         )
         if kv_exceeds_vram_headroom and effective_kv != "seal2" and kv_mib >= 2048:
-            ctx_lbl = "1M" if ctx >= 1048576 else f"{round(ctx / 1024)}K"
-            warnings.append(
-                {
-                    "code": "seppia_kv_starves_moe_cache",
-                    "severity": "warning",
-                    "message": (
-                        f"在显存紧张状态下配置 {ctx_lbl} 上下文与 KV {effective_kv.upper()}（峰值约 {kv_mib / 1024:.1f} GB），"
-                        "对话变长后会自动挤占 MoE 热专家显存槽位导致越聊越慢。"
-                    ),
-                    "action": {
-                        "label": "切换为 SealKV 2-bit",
-                        "kv_cache_mode": "seal2",
-                    },
+            ctx_lbl = _format_ctx_label(ctx)
+            # Large-context-first smooth SealKV step-down: bf16/q8_0 -> seal4 -> seal3 -> seal2.
+            free_for_kv = max(0.0, usable_vram_mib - primary_mib - drafter_vram_mib - 768.0)
+            if effective_kv in ("bf16", "q8_0"):
+                if _estimate_kv_mib(profile, ctx, "seal4") <= free_for_kv:
+                    next_kv = "seal4"
+                elif _estimate_kv_mib(profile, ctx, "seal3") <= free_for_kv or ctx <= 524288:
+                    next_kv = "seal3"
+                else:
+                    next_kv = "seal2"
+            elif effective_kv == "seal4":
+                next_kv = (
+                    "seal3"
+                    if (_estimate_kv_mib(profile, ctx, "seal3") <= free_for_kv or ctx <= 524288)
+                    else "seal2"
+                )
+            else:
+                next_kv = "seal2"
+            next_kv_labels = {
+                "seal4": "切换为 SealKV 4-bit",
+                "seal3": "切换为 SealKV 3-bit",
+                "seal2": "切换为 SealKV 2-bit",
+            }
+            kv_warn: dict[str, Any] = {
+                "code": "seppia_kv_starves_moe_cache",
+                "severity": "warning",
+                "message": (
+                    f"在显存紧张状态下配置 {ctx_lbl} 上下文与 KV {effective_kv.upper()}（峰值约 {kv_mib / 1024:.1f} GB），"
+                    "对话变长后会自动挤占 MoE 热专家显存槽位导致越聊越慢。"
+                ),
+                "action": {
+                    "label": next_kv_labels[next_kv],
+                    "kv_cache_mode": next_kv,
+                },
+            }
+            if max_zero_eviction_ctx >= 16384 and max_zero_eviction_ctx < ctx:
+                kv_warn["secondary_action"] = {
+                    "label": f"缩至 {_format_ctx_label(max_zero_eviction_ctx)}（零驱逐 + 自动压缩）",
+                    "context_length": max_zero_eviction_ctx,
                 }
-            )
+            warnings.append(kv_warn)
+
+    if (
+        effective_engine_available
+        and effective_engine == "llama_cpp"
+        and profile["is_moe"]
+        and (not full_vram)
+        and effective_spec == "mtp"
+        and effective_moe_residency < COLABONE_LLAMA_MTP_MIN_OFFLOAD_RESIDENCY
+    ):
+        warn_llama_mtp: dict[str, Any] = {
+            "code": "llama_mtp_offload_thrash",
+            "severity": "warning",
+            "message": (
+                f"当前 llama.cpp 仅约 {moe_residency_pct}% MoE 专家在显存，开启 MTP 并行验证会放大跨总线/CPU 专家读取约 3-4 倍，建议关闭投机或改用 Strata。"
+            ),
+            "action": {
+                "label": "关闭投机解码",
+                "speculative_mode": "off",
+            },
+        }
+        if strata_ok:
+            warn_llama_mtp["secondary_action"] = {
+                "label": "切换为 Strata",
+                "engine": "strata",
+            }
+        warnings.append(warn_llama_mtp)
 
     # Per-device peak-performance tuning parameters.
     is_hopper_gpu = cap_tuple == (9, 0) or "H100" in gpu_name.upper() or "H200" in gpu_name.upper()
@@ -971,6 +1302,8 @@ def recommend_colabone_inference_plan(
         attention_backend = "fa3" if is_hopper_gpu else "flashinfer"
     elif effective_engine == "seppia":
         attention_backend = "sealkv_tc"
+    elif effective_engine == "strata":
+        attention_backend = "strata_cuda"
     else:
         attention_backend = "flash_attn"
 
@@ -992,37 +1325,73 @@ def recommend_colabone_inference_plan(
         llama_batch_size, llama_ubatch_size = 2048, 1024
     else:
         llama_batch_size, llama_ubatch_size = 0, 0
-    llama_mtp_draft_n = 4 if (full_vram and vram_total_mib >= 75000) else 3
+
+    if full_vram and vram_total_mib >= 75000:
+        llama_mtp_draft_n = 4
+    elif full_vram:
+        llama_mtp_draft_n = 3
+    elif effective_moe_residency >= COLABONE_LLAMA_MTP_MIN_OFFLOAD_RESIDENCY:
+        llama_mtp_draft_n = 2
+    else:
+        llama_mtp_draft_n = 1
+
+    seppia_embed_host = not (
+        full_vram
+        and vram_free_mib > 0
+        and (usable_vram_mib - primary_mib - drafter_vram_mib - kv_mib >= 2048.0)
+    )
+    strata_ple_io = "direct" if strata_needs_direct_ple else "auto"
 
     peak_tip = ""
-    if fmt == "gguf" and effective_engine == "llama_cpp" and vram_total_mib >= 75000 and cap_tuple >= (8, 0):
+    if not effective_engine_available:
+        peak_tip = ""
+    elif fmt == "gguf" and effective_engine == "llama_cpp" and vram_total_mib >= 75000 and cap_tuple >= (8, 0):
         peak_tip = (
             "当前高端显卡支持 SGLang 原生 FP8/BF16 与 FA3/FlashInfer，若选用 Safetensors (FP8/NVFP4) 可进一步释放 350-900+ tok/s 极限吞吐与高并发"
             if (is_hopper_gpu or is_blackwell_gpu)
             else "当前 A100 80G 支持 SGLang + FlashInfer + 连续批处理，搭配 Safetensors 权重可大幅提升高并发与长会话吞吐"
         )
     elif is_l4_gpu and profile["arch_family"] == "qwen4-35b-a3b" and not full_vram:
-        if effective_engine == "llama_cpp" and not seppia_fast_kernel:
+        if effective_engine == "strata":
             peak_tip = (
-                f"当前 L4 24G 运行 {quant_label or '高精度'} 已自动选用 llama.cpp 原生核保留无损精度；"
-                "若希望在 L4 上兼顾近无损画质与 Seppia 极速，推荐改选 Q6_K / Q5_K_M（快核热专家池）或 Q4_K_M / UD-IQ4_XS（24G 全显存 + DFlash2）"
+                f"当前 L4 24G 运行 {quant_label or '高精度'} 已启用 Strata 零内存 PLE 直读保留完整精度；"
+                "若追求 L4 全显存近无损满血速度（180-280 tok/s + DFlash2），推荐改选 EXL3-24GB（困惑度仅 +0.07%）或 UD-Q4_K_XL / UD-IQ4_XS"
+            )
+        elif effective_engine == "llama_cpp" and not seppia_fast_kernel:
+            peak_tip = (
+                f"当前 L4 24G 运行 {quant_label or '高精度'} 已选用 llama.cpp 保留无损精度并关闭重度卸载 MTP 抖动；"
+                "若希望在 L4 上兼顾近无损画质与极速，推荐改选 EXL3-24GB / UD-IQ4_XS（全显存 + DFlash2）或 UD-Q4_K_XL / UD-Q5_K_M（Seppia 快核高常驻）"
             )
         elif effective_engine == "seppia":
             peak_tip = (
                 "当前 L4 24G 已启用 Seppia 快核热专家池与原生 MTP；"
-                "若追求 180-280 tok/s 全显存常驻与 DFlash2 极速，可选用 Qwen4 Q4_K_M 或 UD-IQ4_XS"
+                "若追求 180-280 tok/s 全显存常驻与 DFlash2 极速，可选用 EXL3-24GB（近 BF16 无损）或 UD-IQ4_XS"
             )
     elif is_t4_gpu:
-        peak_tip = "T4 (sm_75 · 16G 显存 / 13G 内存) 已启用轻量化 FlashAttn + Q8_0 KV 与内存保护，兼顾稳定与吞吐"
+        if effective_engine == "strata":
+            peak_tip = "T4 (sm_75 · 16G 显存 / 13G 内存) 已启用 Strata --ple-io direct 零内存 PLE 直读，避免 13G 宿主机内存被 PLE 词表打穿"
+        else:
+            peak_tip = "T4 (sm_75 · 16G 显存 / 13G 内存) 已启用轻量化 FlashAttn + Q8_0 KV 与内存保护，兼顾稳定与吞吐"
 
     fallback_engines: list[ColabOneConcreteEngine] = []
-    if effective_engine == "seppia" and llama_ok:
-        fallback_engines.append("llama_cpp")
+    if not effective_engine_available:
+        fallback_engines = []
+    elif effective_engine == "seppia":
+        if strata_ok:
+            fallback_engines.append("strata")
+        if llama_ok:
+            fallback_engines.append("llama_cpp")
+    elif effective_engine == "strata":
+        if seppia_ok and seppia_auto_suitable:
+            fallback_engines.append("seppia")
+        if llama_ok:
+            fallback_engines.append("llama_cpp")
     elif effective_engine == "sglang" and seppia_ok:
         fallback_engines.append("seppia")
 
     engine_labels = {
         "seppia": "Seppia",
+        "strata": "Strata",
         "sglang": "SGLang",
         "llama_cpp": "llama.cpp",
     }
@@ -1062,6 +1431,8 @@ def recommend_colabone_inference_plan(
             "llama_batch_size": llama_batch_size,
             "llama_ubatch_size": llama_ubatch_size,
             "llama_mtp_draft_n": llama_mtp_draft_n,
+            "seppia_embed_host": seppia_embed_host,
+            "strata_ple_io": strata_ple_io,
         },
         "memory": {
             "active_weight_mib": active_weight_mib,
@@ -1077,6 +1448,7 @@ def recommend_colabone_inference_plan(
             "moe_residency_pct": moe_residency_pct,
             "pinned_moe_mib": pinned_moe_mib,
             "ple_fits_in_ram": ple_fits_in_ram,
+            "max_zero_eviction_ctx": max_zero_eviction_ctx,
         },
         "warnings": warnings,
         "fallback_engines": fallback_engines,
@@ -1094,6 +1466,7 @@ def recommend_colabone_inference_plan(
             "arch_family": profile["arch_family"],
             "is_moe": profile["is_moe"],
             "is_ple_hybrid": profile["is_ple_hybrid"],
+            "is_exl3": is_exl3,
             "has_native_mtp": profile["has_native_mtp"],
             "quantization": profile["quantization"],
             "primary_mib": round(primary_mib, 1),

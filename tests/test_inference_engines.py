@@ -18,6 +18,7 @@ from common.models import ModelFile, ModelSpec, resolve_import
 from server.inference_engines import (
     ColabOneSeppiaAdapter,
     ColabOneSGLangAdapter,
+    ColabOneStrataAdapter,
     load_colabone_engine_catalog,
     prepare_colabone_drafter,
 )
@@ -178,18 +179,83 @@ def test_advisor_precision_first_matrix_across_gpu_tiers_and_formats():
     fp8 = _qwen4_fp8_safetensors_spec(total_gb=35.5)
 
     # 1. Qwen4 Q8_0 on L4 (24G sm_89): Q8_0 spills VRAM, lacks Seppia fast MoE kernel, and
-    #    starves Host RAM for PLE prefaulting -> auto-routes to llama.cpp + native MTP + MoE LRU cache.
+    #    starves Host RAM for PLE prefaulting -> auto-routes to Strata (--ple-io direct) with llama_cpp fallback.
     l4_gpu = {"name": "NVIDIA L4", "compute_cap": "8.9", "total_mib": 23034, "used_mib": 300}
     g4_gpu = {"name": "NVIDIA RTX PRO 6000 Blackwell", "compute_cap": "12.0", "total_mib": 97887, "used_mib": 400}
     rec_l4_q8 = recommend_colabone_inference_plan(q8, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=16384)
-    assert rec_l4_q8["effective_engine"] == "llama_cpp"
-    assert rec_l4_q8["speculative_mode"] == "mtp"
-    assert rec_l4_q8["moe_cache_mib"] == 4096
+    assert rec_l4_q8["effective_engine"] == "strata"
+    assert rec_l4_q8["speculative_mode"] == "off"
+    assert rec_l4_q8["tuning"]["strata_ple_io"] == "direct"
+    assert rec_l4_q8["fallback_engines"] == ["llama_cpp"]
     assert rec_l4_q8["full_vram"] is False
     assert rec_l4_q8["memory"]["seppia_fast_kernel"] is False
     assert rec_l4_q8["warnings"] == []
-    assert "精度优先" in rec_l4_q8["precision_note"]
-    assert "Q6_K" in rec_l4_q8["peak_tip"]
+    assert "Strata" in rec_l4_q8["precision_note"]
+    assert "EXL3-24GB" in rec_l4_q8["peak_tip"]
+
+    # Manual llama_cpp on L4 Q8_0 gates off MTP under heavy offload (< 70% residency) and calibrates moe_cache_mib=2048.
+    rec_l4_q8_llama = recommend_colabone_inference_plan(
+        q8,
+        gpu=l4_gpu,
+        host_ram_avail_mib=48000,
+        context_length=16384,
+        requested_engine="llama_cpp",
+    )
+    assert rec_l4_q8_llama["effective_engine"] == "llama_cpp"
+    assert rec_l4_q8_llama["speculative_mode"] == "off"
+    assert rec_l4_q8_llama["moe_cache_mib"] == 2048
+    assert "18-35" in rec_l4_q8_llama["estimated_tps"]
+    assert rec_l4_q8_llama["warnings"] == []
+
+    # Forcing MTP on heavy-offload llama.cpp emits llama_mtp_offload_thrash with off + Strata actions.
+    rec_l4_q8_llama_mtp = recommend_colabone_inference_plan(
+        q8,
+        gpu=l4_gpu,
+        host_ram_avail_mib=48000,
+        context_length=16384,
+        requested_engine="llama_cpp",
+        requested_speculative="mtp",
+    )
+    assert [w["code"] for w in rec_l4_q8_llama_mtp["warnings"]] == ["llama_mtp_offload_thrash"]
+    assert rec_l4_q8_llama_mtp["warnings"][0]["action"]["speculative_mode"] == "off"
+    assert rec_l4_q8_llama_mtp["warnings"][0]["secondary_action"]["engine"] == "strata"
+
+    # Real Unsloth UD-Q6_K (27.18 + 20.27 GiB) exceeds L4 Seppia PLE RAM budget -> routes to Strata --ple-io direct.
+    real_ud_q6 = _qwen4_gguf_spec(
+        spec_id="qwen4-35b-a3b-ud-q6",
+        name="Qwen4-35B-A3B (UD-Q6_K)",
+        quant="UD-Q6_K",
+        shard1_gb=27.18,
+        shard2_gb=20.27,
+    )
+    rec_l4_real_q6 = recommend_colabone_inference_plan(
+        real_ud_q6, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=16384
+    )
+    assert rec_l4_real_q6["effective_engine"] == "strata"
+    assert rec_l4_real_q6["tuning"]["strata_ple_io"] == "direct"
+    assert rec_l4_real_q6["memory"]["ple_fits_in_ram"] is True
+    rec_l4_real_q6_seppia = recommend_colabone_inference_plan(
+        real_ud_q6, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=16384, requested_engine="seppia"
+    )
+    assert rec_l4_real_q6_seppia["memory"]["ple_fits_in_ram"] is False
+    assert "seppia_ple_ram_pressure" in {w["code"] for w in rec_l4_real_q6_seppia["warnings"]}
+
+    # Official UD-Q4_K_XL preset (23.02 + 10.73 GiB) on L4 -> Seppia fast pool + RAM-resident PLE + MTP.
+    q4xl = _qwen4_gguf_spec(
+        spec_id="qwen4-35b-a3b-q4xl",
+        name="Qwen4-35B-A3B (UD-Q4_K_XL)",
+        quant="UD-Q4_K_XL",
+        shard1_gb=23.02,
+        shard2_gb=10.73,
+    )
+    rec_l4_q4xl = recommend_colabone_inference_plan(
+        q4xl, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=32768
+    )
+    assert rec_l4_q4xl["effective_engine"] == "seppia"
+    assert rec_l4_q4xl["speculative_mode"] == "mtp"
+    assert rec_l4_q4xl["memory"]["ple_fits_in_ram"] is True
+    assert rec_l4_q4xl["memory"]["moe_residency_pct"] >= 80
+    assert rec_l4_q4xl["warnings"] == []
 
     # 1b. Near-lossless fast k-quant (Q6_K / Q5_K_M) on L4: Seppia fast kernel + RAM-resident PLE + native MTP.
     rec_l4_q6 = recommend_colabone_inference_plan(q6, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=16384)
@@ -238,8 +304,8 @@ def test_advisor_precision_first_matrix_across_gpu_tiers_and_formats():
     assert rec_l4_q6_256k["kv_cache_mode"] == "seal4"
     assert rec_l4_q6_256k["warnings"] == []
 
-    # Manual seal4 at 1M on L4 Q4_K_M exceeds VRAM headroom even though boot fits -> warns with seal2 action,
-    # whereas on G4 96G it fits comfortably with zero warnings.
+    # Manual seal4 at 1M on L4 Q4_K_M exceeds VRAM headroom even though boot fits -> warns with seal2 primary
+    # action AND secondary_action to shrink to zero-eviction context + Compaction v2, while G4 96G has zero warnings.
     rec_l4_q4_1m_seal4 = recommend_colabone_inference_plan(
         q4,
         gpu=l4_gpu,
@@ -248,6 +314,9 @@ def test_advisor_precision_first_matrix_across_gpu_tiers_and_formats():
         requested_kv_cache="seal4",
     )
     assert [w["code"] for w in rec_l4_q4_1m_seal4["warnings"]] == ["seppia_kv_starves_moe_cache"]
+    assert rec_l4_q4_1m_seal4["warnings"][0]["action"]["kv_cache_mode"] == "seal2"
+    assert rec_l4_q4_1m_seal4["warnings"][0]["secondary_action"]["context_length"] == rec_l4_q4_1m_seal4["memory"]["max_zero_eviction_ctx"]
+    assert rec_l4_q4_1m_seal4["memory"]["max_zero_eviction_ctx"] >= 16384
     rec_g4_q4_1m_seal4 = recommend_colabone_inference_plan(
         q4,
         gpu=g4_gpu,
@@ -257,13 +326,13 @@ def test_advisor_precision_first_matrix_across_gpu_tiers_and_formats():
     )
     assert rec_g4_q4_1m_seal4["warnings"] == []
 
-    # Fast-kernel heavy offload (< 65% residency, e.g. 16G sm_86 GPU + Q6_K) auto-routes to llama_cpp,
+    # Fast-kernel heavy offload (< 65% residency, e.g. 16G sm_86 GPU + Q6_K) auto-routes to Strata,
     # and manual Seppia override emits seppia_heavy_offload warning.
     gpu_16g_sm86 = {"name": "NVIDIA RTX A4000", "compute_cap": "8.6", "total_mib": 16384, "used_mib": 300}
     rec_16g_q6_auto = recommend_colabone_inference_plan(
         q6, gpu=gpu_16g_sm86, host_ram_avail_mib=64000, context_length=16384
     )
-    assert rec_16g_q6_auto["effective_engine"] == "llama_cpp"
+    assert rec_16g_q6_auto["effective_engine"] == "strata"
     rec_16g_q6_forced = recommend_colabone_inference_plan(
         q6,
         gpu=gpu_16g_sm86,
@@ -308,7 +377,8 @@ def test_advisor_precision_first_matrix_across_gpu_tiers_and_formats():
     assert rec_g4_q4["speculative_mode"] == "dflash2"
     assert "450-850" in rec_g4_q4["estimated_tps"]
 
-    # 4. Qwen4 Q8_0 on H100 (sm_90) or T4 (sm_75): Seppia fatbin does not cover sm_90/sm_75 -> llama_cpp + native MTP.
+    # 4. Qwen4 Q8_0 on H100 (sm_90) stays on llama_cpp + native MTP (100% VRAM),
+    #    while T4 (sm_75, 16G VRAM / 12G avail RAM) routes to Strata --ple-io direct!
     h100_gpu = {"name": "NVIDIA H100 80GB HBM3", "compute_cap": "9.0", "total_mib": 81559, "used_mib": 500}
     rec_h100_q8 = recommend_colabone_inference_plan(q8, gpu=h100_gpu, host_ram_avail_mib=150000, context_length=16384)
     assert rec_h100_q8["effective_engine"] == "llama_cpp"
@@ -317,9 +387,20 @@ def test_advisor_precision_first_matrix_across_gpu_tiers_and_formats():
 
     t4_gpu = {"name": "Tesla T4", "compute_cap": "7.5", "total_mib": 15360, "used_mib": 256}
     rec_t4_q8 = recommend_colabone_inference_plan(q8, gpu=t4_gpu, host_ram_avail_mib=12000, context_length=8192)
-    assert rec_t4_q8["effective_engine"] == "llama_cpp"
-    assert rec_t4_q8["speculative_mode"] == "mtp"
-    assert rec_t4_q8["moe_cache_mib"] == 1536
+    assert rec_t4_q8["effective_engine"] == "strata"
+    assert rec_t4_q8["tuning"]["strata_ple_io"] == "direct"
+    assert rec_t4_q8["speculative_mode"] == "off"
+    assert "Strata" in rec_t4_q8["peak_tip"]
+    rec_t4_q8_llama = recommend_colabone_inference_plan(
+        q8,
+        gpu=t4_gpu,
+        host_ram_avail_mib=12000,
+        context_length=8192,
+        requested_engine="llama_cpp",
+    )
+    assert rec_t4_q8_llama["effective_engine"] == "llama_cpp"
+    assert rec_t4_q8_llama["speculative_mode"] == "off"
+    assert rec_t4_q8_llama["moe_cache_mib"] == 1536
 
     # 5. Qwen4 FP8 Safetensors on H100 & G4 -> SGLang + DFlash2 (with Seppia fallback on G4).
     rec_h100_fp8 = recommend_colabone_inference_plan(fp8, gpu=h100_gpu, host_ram_avail_mib=150000, context_length=32768)
@@ -648,7 +729,7 @@ def test_runtime_llama_qwen4_flags_and_seamless_seppia_fallback(tmp_path, monkey
     monkeypatch.setattr(rt, "gpu_info", lambda: dict(l4_gpu))
     monkeypatch.setattr(rt, "host_memory_mib", lambda: 48000)
 
-    # 1. Verify enhanced llama.cpp flags for Qwen4 Q8_0 on L4 (PLE mmap + native MTP + MoE LRU cache).
+    # 1. Verify enhanced llama.cpp flags for Qwen4 Q8_0 on L4 (PLE mmap + heavy-offload MTP gated off + calibrated 2048 MiB MoE LRU cache).
     needs_hybrid, plans = rt._build_llama_load_plans(
         Path("/fake/llama-server"),
         q8,
@@ -660,15 +741,20 @@ def test_runtime_llama_qwen4_flags_and_seamless_seppia_fallback(tmp_path, monkey
     assert "--fit" in cmd0 and "on" in cmd0
     assert "--load-mode" in cmd0 and "mmap" in cmd0
     assert "--lazy-mode" in cmd0 and "on" in cmd0
-    assert "--spec-type" in cmd0 and "draft-mtp" in cmd0
-    assert "--moe-cache-mib" in cmd0 and "4096" in cmd0
+    assert "--spec-type" not in cmd0
+    assert "--moe-cache-mib" in cmd0 and "2048" in cmd0
 
-    # 2. Verify automatic seamless fallback from Seppia -> llama.cpp when Seppia fails to prepare.
+    # 2. Verify automatic seamless fallback from Seppia -> Strata -> llama.cpp when Seppia & Strata fail to prepare.
     monkeypatch.setattr("server.runtime.prepare_colabone_drafter", lambda *a, **kw: None)
     monkeypatch.setattr(
         ColabOneSeppiaAdapter,
         "prepare",
         classmethod(lambda cls, runtime, task: (_ for _ in ()).throw(RuntimeError("Simulated Seppia CUDA error"))),
+    )
+    monkeypatch.setattr(
+        ColabOneStrataAdapter,
+        "prepare",
+        classmethod(lambda cls, runtime, task: (_ for _ in ()).throw(RuntimeError("Simulated Strata error"))),
     )
     fake_llama_bin = tmp_path / "remote" / "engine" / "llama-server"
     fake_llama_bin.parent.mkdir(parents=True, exist_ok=True)
@@ -726,6 +812,8 @@ def test_public_api_skips_tokenize_for_seppia_sglang_and_maps_context_errors(tmp
 
     msgs = [{"role": "user", "content": "hello world"}]
     rt.active_llm_engine = {"id": "seppia", "name": "Seppia"}
+    assert asyncio.run(api._probe_exact_prompt_tokens(_FailIfCalledHttp(), msgs, None)) is None
+    rt.active_llm_engine = {"id": "strata", "name": "Strata"}
     assert asyncio.run(api._probe_exact_prompt_tokens(_FailIfCalledHttp(), msgs, None)) is None
     rt.active_llm_engine = {"id": "sglang", "name": "SGLang"}
     assert asyncio.run(api._probe_exact_prompt_tokens(_FailIfCalledHttp(), msgs, None)) is None
@@ -1013,6 +1101,10 @@ def test_seppia_startup_timeout_falls_back_to_llama_cpp_preserving_auto_options(
         ),
     )
     monkeypatch.setattr(
+        "server.runtime.ColabOneStrataAdapter.prepare",
+        classmethod(lambda cls, runtime, task: (_ for _ in ()).throw(RuntimeError("Simulated Strata unavailable"))),
+    )
+    monkeypatch.setattr(
         "server.runtime.ColabOneLlamaCppAdapter.prepare",
         classmethod(lambda cls, runtime, task: (llama_bin, "b13132")),
     )
@@ -1088,8 +1180,8 @@ def test_first_principles_physical_vram_and_ultra_long_context(tmp_path):
     assert 1200 <= rec_256k["memory"]["kv_delta_from_8k_mib"] <= 1700
 
     rec_512k = recommend_colabone_inference_plan(q6, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=524288)
-    assert rec_512k["kv_cache_mode"] == "seal2"
-    assert 1400 <= rec_512k["memory"]["kv_delta_from_8k_mib"] <= 1900
+    assert rec_512k["kv_cache_mode"] == "seal3"
+    assert 2000 <= rec_512k["memory"]["kv_delta_from_8k_mib"] <= 2600
 
     rec_1m = recommend_colabone_inference_plan(q6, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=1048576)
     assert rec_1m["kv_cache_mode"] == "seal2"
@@ -1312,3 +1404,513 @@ def test_seppia_stats_telemetry_extraction_and_fail_open(tmp_path):
         is None
     )
     assert http_err.calls == 1
+
+
+def test_exl3_seppia_embed_host_and_strata_adapter_end_to_end(tmp_path, monkeypatch):
+    sha = "e" * 64
+    rev = "f" * 40
+    l4_gpu = {"name": "NVIDIA L4", "compute_cap": "8.9", "total_mib": 23034, "used_mib": 300}
+    g4_gpu = {"name": "NVIDIA RTX PRO 6000 Blackwell", "compute_cap": "12.0", "total_mib": 97887, "used_mib": 400}
+    t4_gpu = {"name": "Tesla T4", "compute_cap": "7.5", "total_mib": 15360, "used_mib": 256}
+
+    # 1. Mia-AiLab EXL3-24GB: 18.51 GiB GPU + 38.15 GiB BF16 Host PLE -> Seppia full-VRAM + DFlash2 (no native MTP).
+    exl3 = ModelSpec(
+        id="qwen4-35b-a3b-exl3",
+        name="Qwen4-35B-A3B (EXL3-24GB)",
+        description="35B-A3B MoE + 20B BF16 PLE / EXL3 4.0bpw",
+        min_vram_mib=21000,
+        context_length=131072,
+        format="safetensors",
+        files=[
+            ModelFile(
+                repo="Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+                revision=rev,
+                path="model-00001-of-00014.safetensors",
+                size=int(56.66 * 1024**3),
+                sha256=sha,
+                role="model",
+            ),
+            ModelFile(
+                repo="Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+                revision=rev,
+                path="config.json",
+                size=4096,
+                sha256="",
+                role="config",
+            ),
+        ],
+    )
+    assert infer_safetensors_quantization("Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB") == "EXL3"
+
+    rec_l4_exl3 = recommend_colabone_inference_plan(exl3, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=131072)
+    assert rec_l4_exl3["model_profile"]["quantization"] == "EXL3"
+    assert rec_l4_exl3["model_profile"]["has_native_mtp"] is False
+    assert rec_l4_exl3["effective_engine"] == "seppia"
+    assert rec_l4_exl3["full_vram"] is True
+    assert rec_l4_exl3["speculative_mode"] == "dflash2"
+    assert rec_l4_exl3["speed_tier"] == "ultra"
+    assert "180-280" in rec_l4_exl3["estimated_tps"]
+    assert rec_l4_exl3["memory"]["host_ple_mib"] > 38000
+    assert rec_l4_exl3["memory"]["active_weight_mib"] < 20000
+    assert rec_l4_exl3["warnings"] == []
+
+    # Low host RAM rejects EXL3 on Seppia (38.15 GiB BF16 PLE cannot fit in 12 GiB RAM); SGLang rejects EXL3 too.
+    rec_low_ram_exl3 = recommend_colabone_inference_plan(exl3, gpu=l4_gpu, host_ram_avail_mib=12000, context_length=16384)
+    cand_map = {c["id"]: c for c in rec_low_ram_exl3["candidates"]}
+    assert cand_map["seppia"]["available"] is False
+    assert cand_map["sglang"]["available"] is False
+
+    # Plain BF16 Safetensors must NOT falsely register as a Seppia fast kernel.
+    bf16_st = ModelSpec(
+        id="qwen4-bf16",
+        name="Qwen4-35B-A3B-BF16",
+        format="safetensors",
+        context_length=16384,
+        files=[
+            ModelFile(
+                repo="Qwen/Qwen4-35B-A3B-BF16",
+                revision=rev,
+                path="model-00001-of-00002.safetensors",
+                size=int(70 * 1024**3),
+                sha256=sha,
+                role="model",
+            ),
+        ],
+    )
+    rec_bf16_l4 = recommend_colabone_inference_plan(bf16_st, gpu=l4_gpu, host_ram_avail_mib=48000)
+    assert rec_bf16_l4["memory"]["seppia_fast_kernel"] is False
+
+    # 2. Dynamic Seppia --embed-host (off on spacious G4, on on tight L4) + Plan 2 seal3 -> Plan 3 seal2.
+    fake_sep = tmp_path / "seppia"
+    fake_sep.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_sep.chmod(0o755)
+    q4 = _qwen4_gguf_spec(quant="Q4_K_M", shard1_gb=19.6, shard2_gb=12.1, ctx=32768)
+    rec_g4_q4 = recommend_colabone_inference_plan(q4, gpu=g4_gpu, host_ram_avail_mib=150000, context_length=32768)
+    assert rec_g4_q4["tuning"]["seppia_embed_host"] is False
+    g4_sep_plans = ColabOneSeppiaAdapter.build_launch_plans(
+        fake_sep, "v0.6.4", q4, tmp_path / "m.gguf", g4_gpu, rec_g4_q4, drafter_dir=None, base_env={}, engine_base=tmp_path
+    )
+    eh_idx = g4_sep_plans[0].args.index("--embed-host")
+    assert g4_sep_plans[0].args[eh_idx + 1] == "off"
+    assert any(p.kv_cache_mode == "seal3" for p in g4_sep_plans)
+    assert g4_sep_plans[-1].kv_cache_mode == "seal2"
+
+    rec_l4_q4 = recommend_colabone_inference_plan(q4, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=32768)
+    assert rec_l4_q4["tuning"]["seppia_embed_host"] is True
+    l4_sep_plans = ColabOneSeppiaAdapter.build_launch_plans(
+        fake_sep, "v0.6.4", q4, tmp_path / "m.gguf", l4_gpu, rec_l4_q4, drafter_dir=None, base_env={}, engine_base=tmp_path
+    )
+    eh_idx_l4 = l4_sep_plans[0].args.index("--embed-host")
+    assert l4_sep_plans[0].args[eh_idx_l4 + 1] == "on"
+
+    # 3. ColabOneStrataAdapter: cached prepare reuse (100% offline), GGUF split/pack workspace, launch plans with --ple-io direct, fatal errors.
+    rt = ColabOneRuntime(tmp_path / "remote", ROOT / "catalog")
+
+    class _NoNetworkHttp:
+        def get(self, *args, **kwargs):
+            raise AssertionError("Unit test must stay 100% offline")
+
+    rt.http = _NoNetworkHttp()
+    strata_cat = load_colabone_engine_catalog(ROOT / "catalog")["engines"]["strata"]
+    strata_tag = strata_cat["tag"]
+    ctrl_dir = rt.root / "engine" / f"strata-control-{strata_tag}"
+    (ctrl_dir / "serve").mkdir(parents=True, exist_ok=True)
+    (ctrl_dir / "serve" / "server.py").write_text("# mock\n", encoding="utf-8")
+    (ctrl_dir / "tools").mkdir(parents=True, exist_ok=True)
+    (ctrl_dir / "tools" / "qwen4_split_gguf.py").write_text("# mock\n", encoding="utf-8")
+    (ctrl_dir / "tools" / "iq_pack.py").write_text("# mock\n", encoding="utf-8")
+    (ctrl_dir / ".complete").write_text("ok\n", encoding="utf-8")
+    shape_dir = rt.root / "engine" / f"strata-q4_lite-{strata_tag}"
+    shape_dir.mkdir(parents=True, exist_ok=True)
+    # Upstream tarball ships both `strata-q4-lite` (.strata-only) and `strata` (GGUF);
+    # verify _find_engine_binary strictly ignores `strata-q4-lite` and picks `strata`.
+    wrong_bin = shape_dir / "strata-q4-lite"
+    wrong_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    wrong_bin.chmod(0o755)
+    assert ColabOneStrataAdapter._find_engine_binary(shape_dir) is None
+    strata_bin = shape_dir / "strata"
+    strata_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    strata_bin.chmod(0o755)
+    (shape_dir / ".complete").write_text("ok\n", encoding="utf-8")
+    # Bundled self-contained python inside strata-control is preferred over sys.executable.
+    bundled_py = ctrl_dir / "python" / "bin" / "python3"
+    bundled_py.parent.mkdir(parents=True, exist_ok=True)
+    bundled_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    bundled_py.chmod(0o755)
+
+    q8 = _qwen4_gguf_spec(quant="Q8_0", shard1_gb=35.6, shard2_gb=20.3, ctx=32768)
+    task = ColabOneTask("load", model_id=q8.id)
+    out_ctrl, out_bin, out_ver, out_shape = ColabOneStrataAdapter.prepare(
+        rt, task, arch_family="qwen4-35b-a3b"
+    )
+    assert out_ctrl == ctrl_dir
+    assert out_bin == strata_bin
+    assert out_ver == strata_tag
+    assert out_shape == "q4_lite"
+
+    # Workspace prep runs mocked qwen4_split_gguf.py + iq_pack.py once, then reuses cached artifacts.
+    model_dir = rt.models_dir / q8.id
+    model_dir.mkdir(parents=True, exist_ok=True)
+    s1 = model_dir / q8.files[0].path
+    s2 = model_dir / q8.files[1].path
+    s1.write_bytes(b"GGUF1")
+    s2.write_bytes(b"GGUF2")
+    prep_calls: list[list[str]] = []
+
+    def _fake_run_cancellable(cmd, task, **kwargs):
+        prep_calls.append(list(cmd))
+        out_path = Path(cmd[cmd.index("--out") + 1])
+        if str(cmd[1]).endswith("iq_pack.py"):
+            out_path.mkdir(parents=True, exist_ok=True)
+            (out_path / "native_experts.txt").write_text("ok\n", encoding="utf-8")
+            (out_path / "tokenizer").mkdir(exist_ok=True)
+        else:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(b"TRUNK")
+        return 0, ""
+
+    monkeypatch.setattr("server.inference_engines._run_cancellable_subprocess", _fake_run_cancellable)
+    ws1 = ColabOneStrataAdapter.prepare_gguf_workspace(rt, task, out_ctrl, q8, s1, out_shape)
+    assert ws1["trunk"] is not None and ws1["trunk"].exists()
+    assert ws1["ple_shard"] == s2
+    assert ws1["pack"] is not None and ws1["pack"].is_dir()
+    assert ws1["tokenizer"] is not None and ws1["tokenizer"].is_dir()
+    assert len(prep_calls) == 2
+    # Second call hits cache with zero subprocess invocations.
+    ws2 = ColabOneStrataAdapter.prepare_gguf_workspace(rt, task, out_ctrl, q8, s1, out_shape)
+    assert ws2 == ws1
+    assert len(prep_calls) == 2
+
+    rec_t4_q8 = recommend_colabone_inference_plan(q8, gpu=t4_gpu, host_ram_avail_mib=12000, context_length=32768)
+    assert rec_t4_q8["effective_engine"] == "strata"
+    assert rec_t4_q8["tuning"]["strata_ple_io"] == "direct"
+    strata_plans = ColabOneStrataAdapter.build_launch_plans(
+        rt,
+        out_ctrl,
+        out_bin,
+        out_ver,
+        out_shape,
+        q8,
+        ws1,
+        t4_gpu,
+        rec_t4_q8,
+        base_env={},
+        engine_base=rt.root / "engine",
+    )
+    assert len(strata_plans) >= 2
+    p0 = strata_plans[0]
+    assert p0.engine_id == "strata"
+    assert p0.args[0] == str(bundled_py)
+    assert p0.args[1:6] == ["-m", "serve.server", "--engine", "strata", "--config"]
+    assert "--no-api-key" in p0.args
+    assert "--offline" in p0.args
+    assert p0.speculative_mode == "off"
+    assert prep_calls[0][0] == str(bundled_py)
+    cfg_path = Path(p0.args[p0.args.index("--config") + 1])
+    cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert cfg_data["backend"] == "cuda"
+    assert cfg_data["lib_dirs"] == [str(strata_bin.parent)]
+    assert cfg_data["sampling"]["temperature"] == round(float(q8.temperature), 3)
+    ea = cfg_data["args"]
+    assert "--ple-io" in ea and "direct" in ea
+    assert "--ple-gguf" in ea and str(s2) in ea
+    assert "--pack" in ea and str(ws1["pack"]) in ea
+    assert "--expert-cache" in ea and "auto" in ea
+    assert p0.extra["ple_io"] == "direct"
+    # Plan 3 fallback preserves --ple-io direct so T4 13G RAM is never OOMed.
+    p2 = strata_plans[-1]
+    p2_cfg = json.loads(Path(p2.args[p2.args.index("--config") + 1]).read_text(encoding="utf-8"))
+    assert "--ple-io" in p2_cfg["args"] and "direct" in p2_cfg["args"]
+    assert p2.extra["ple_io"] == "direct"
+    assert ColabOneStrataAdapter.is_fatal_error("invalid gguf magic") is True
+    assert ColabOneStrataAdapter.is_fatal_error("temporary cuda oom") is False
+
+
+def test_forensic_review_strata_kv_disk_guard_exl3_unsupported_and_health_loaded(
+    tmp_path, monkeypatch
+):
+    from collections import namedtuple
+    from common.inference_engine import infer_colabone_model_profile
+    from server.inference_engines import ColabOneEngineLaunchPlan
+
+    # 1. Strata _map_kv_quant only emits real upstream `strata` GGUF `--kv` choices.
+    valid_strata_kv = {"fp16", "int8", "k8v4", "fp8", "q4_0"}
+    for mode in ("bf16", "q8_0", "seal4", "seal3", "seal2", "q4_0", "unknown"):
+        assert ColabOneStrataAdapter._map_kv_quant(mode) in valid_strata_kv
+    assert ColabOneStrataAdapter._map_kv_quant("seal4") == "k8v4"
+    assert ColabOneStrataAdapter._map_kv_quant("seal3") == "q4_0"
+    assert ColabOneStrataAdapter._map_kv_quant("seal2") == "q4_0"
+
+    # 1b. Reversed 2-shard GGUF order still resolves exact shard1=primary, shard2=PLE.
+    rev_q8 = ModelSpec(
+        id="qwen4-reversed-shards",
+        name="Qwen4-35B-A3B (Q8_0)",
+        format="gguf",
+        files=[
+            ModelFile(
+                repo="unsloth/Qwen4-35B-A3B-GGUF",
+                revision="e" * 40,
+                path="Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+                size=int(20.0 * 1024**3),
+                sha256="a" * 64,
+                role="shard",
+            ),
+            ModelFile(
+                repo="unsloth/Qwen4-35B-A3B-GGUF",
+                revision="e" * 40,
+                path="Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+                size=int(35.0 * 1024**3),
+                sha256="b" * 64,
+                role="model",
+            ),
+        ],
+    )
+    rev_prof = infer_colabone_model_profile(rev_q8)
+    assert rev_prof["primary_bytes"] == int(35.0 * 1024**3)
+    assert rev_prof["ple_bytes"] == int(20.0 * 1024**3)
+
+    # 1c. Seppia fallback Plans 2+ reclaim ~970 MiB VRAM with `--embed-host on`, and
+    #     plain-decode (`speculative_mode="off"`) >32K still emits a 32K safety net.
+    g4_gpu = {"name": "NVIDIA RTX PRO 6000 Blackwell", "compute_cap": "12.0", "total_mib": 97887, "used_mib": 500}
+    q4_big = _qwen4_gguf_spec(spec_id="qwen4-g4-fb", quant="Q4_K_M", shard1_gb=19.6, shard2_gb=12.1, ctx=131072)
+    q4_big = q4_big.model_copy(update={"speculative_mode": "off"})
+    rec_g4_off = recommend_colabone_inference_plan(
+        q4_big, gpu=g4_gpu, host_ram_avail_mib=150000, context_length=131072, requested_speculative="off"
+    )
+    assert rec_g4_off["tuning"]["seppia_embed_host"] is False
+    sep_bin = tmp_path / "seppia-fb"
+    sep_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    sep_bin.chmod(0o755)
+    g4_plans = ColabOneSeppiaAdapter.build_launch_plans(
+        sep_bin, "v0.6.4", q4_big, tmp_path / "m.gguf", g4_gpu, rec_g4_off, drafter_dir=None, base_env={}, engine_base=tmp_path
+    )
+    assert g4_plans[0].args[g4_plans[0].args.index("--embed-host") + 1] == "off"
+    for fb_plan in g4_plans[1:]:
+        assert fb_plan.args[fb_plan.args.index("--embed-host") + 1] == "on"
+    assert g4_plans[-1].effective_ctx == 32768
+    assert g4_plans[-1].kv_cache_mode == "seal2"
+
+    # 2. EXL3 on unsupported GPUs (H100 / T4 / A100) stays on Seppia, emits engine_unsupported_on_gpu,
+    #    clears estimated_tps / fallback_engines / precision_note, and runtime._load fails fast.
+    sha = "d" * 64
+    rev = "e" * 40
+    exl3 = ModelSpec(
+        id="qwen4-35b-a3b-exl3-test",
+        name="Qwen4-35B-A3B (EXL3-24GB)",
+        format="safetensors",
+        context_length=131072,
+        files=[
+            ModelFile(
+                repo="Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+                revision=rev,
+                path="model-00001-of-00004.safetensors",
+                size=int(57.6 * 1024**3),
+                sha256=sha,
+                role="model",
+            ),
+        ],
+    )
+    l4_gpu = {"name": "NVIDIA L4", "compute_cap": "8.9", "total_mib": 23034, "used_mib": 300}
+    h100_gpu = {"name": "NVIDIA H100 80GB HBM3", "compute_cap": "9.0", "total_mib": 81559, "used_mib": 500}
+    t4_gpu = {"name": "Tesla T4", "compute_cap": "7.5", "total_mib": 15360, "used_mib": 300}
+
+    # L4 + EXL3 @ 128K smoothly selects seal4 for safe CUDA allocator headroom; @ 32K keeps lossless bf16.
+    rec_l4_128k = recommend_colabone_inference_plan(exl3, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=131072)
+    assert rec_l4_128k["effective_engine"] == "seppia"
+    assert rec_l4_128k["kv_cache_mode"] == "seal4"
+    rec_l4_32k = recommend_colabone_inference_plan(exl3, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=32768)
+    assert rec_l4_32k["kv_cache_mode"] == "bf16"
+
+    for bad_gpu, ram in ((h100_gpu, 150000), (t4_gpu, 12000)):
+        rec_bad = recommend_colabone_inference_plan(exl3, gpu=bad_gpu, host_ram_avail_mib=ram, context_length=32768)
+        assert rec_bad["effective_engine"] == "seppia"
+        assert all(not c["available"] for c in rec_bad["candidates"])
+        assert rec_bad["estimated_tps"] == ""
+        assert rec_bad["fallback_engines"] == []
+        assert rec_bad["speculative_mode"] == "off"
+        assert rec_bad["precision_note"] == ""
+        assert [w["code"] for w in rec_bad["warnings"]] == ["engine_unsupported_on_gpu"]
+
+    # runtime._load fails fast on EXL3 + H100 without attempting to prepare any engine.
+    rt = ColabOneRuntime(tmp_path / "remote", ROOT / "catalog")
+    rt.add_model(exl3.model_dump())
+    exl3_path = rt.models_dir / exl3.id / exl3.files[0].path
+    exl3_path.parent.mkdir(parents=True, exist_ok=True)
+    exl3_path.write_bytes(b"ST")
+    monkeypatch.setattr(rt, "gpu_info", lambda: dict(h100_gpu))
+    monkeypatch.setattr(rt, "host_memory_mib", lambda: 150000)
+    monkeypatch.setattr(
+        ColabOneSeppiaAdapter,
+        "prepare",
+        classmethod(lambda cls, *a, **kw: (_ for _ in ()).throw(AssertionError("should fail fast"))),
+    )
+    with pytest.raises(RuntimeError, match="sm_86 / sm_89"):
+        rt._load(ColabOneTask("load", model_id=exl3.id), exl3)
+
+    # 3. Strata advisor reports speculative_mode == "off" and maps seal* KV cleanly.
+    q8 = _qwen4_gguf_spec(
+        spec_id="qwen4-35b-a3b-q8-strata-test",
+        quant="Q8_0",
+        shard1_gb=35.6,
+        shard2_gb=20.3,
+        ctx=32768,
+    )
+    rec_strata = recommend_colabone_inference_plan(
+        q8,
+        gpu=t4_gpu,
+        host_ram_avail_mib=12000,
+        requested_engine="strata",
+        requested_speculative="mtp",
+        requested_kv_cache="seal3",
+    )
+    assert rec_strata["effective_engine"] == "strata"
+    assert rec_strata["speculative_mode"] == "off"
+    assert rec_strata["kv_cache_mode"] == "q4_0"
+    assert rec_strata["memory"]["elastic_kv"] is False
+
+    # 4. Strata prepare_gguf_workspace disk-space pre-check, secret/env sanitization, and atomic cleanup.
+    ctrl_dir = tmp_path / "ctrl"
+    (ctrl_dir / "tools").mkdir(parents=True, exist_ok=True)
+    (ctrl_dir / "tools" / "qwen4_split_gguf.py").write_text("# mock\n", encoding="utf-8")
+    bundled_py = ctrl_dir / "python" / "bin" / "python3"
+    bundled_py.parent.mkdir(parents=True, exist_ok=True)
+    bundled_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    bundled_py.chmod(0o755)
+    src_model = tmp_path / "m-00001-of-00002.gguf"
+    src_model.write_bytes(b"X" * 4096)
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    monkeypatch.setattr(
+        "server.inference_engines.shutil.disk_usage",
+        lambda _p: DiskUsage(10**10, 9 * 10**9, 1024 * 1024),
+    )
+    with pytest.raises(RuntimeError, match="远端磁盘剩余空间不足"):
+        ColabOneStrataAdapter.prepare_gguf_workspace(
+            rt, ColabOneTask("load", q8.id), ctrl_dir, q8, src_model, "q4_lite"
+        )
+
+    # Disk space OK, secrets & PYTHONHOME stripped from subprocess env, and failed split cleans up tmp file.
+    monkeypatch.setenv("COLABONE_REMOTE_CONFIG", '{"token":"super-secret"}')
+    monkeypatch.setenv("HF_TOKEN", "hf_super_secret")
+    monkeypatch.setenv("TUNNEL_TOKEN", "cf_tunnel_secret")
+    monkeypatch.setenv("PYTHONHOME", "/bad/pythonhome")
+    monkeypatch.setattr(
+        "server.inference_engines.shutil.disk_usage",
+        lambda _p: DiskUsage(10**12, 10**11, 9 * 10**11),
+    )
+    captured_prep_env: dict[str, str] = {}
+
+    def _fail_split(cmd, task, **kwargs):
+        captured_prep_env.update(kwargs.get("env") or {})
+        out_p = Path(cmd[cmd.index("--out") + 1])
+        out_p.write_bytes(b"PARTIAL")
+        return 1, "simulated split crash"
+
+    monkeypatch.setattr("server.inference_engines._run_cancellable_subprocess", _fail_split)
+    with pytest.raises(RuntimeError, match="Strata 主干切分失败"):
+        ColabOneStrataAdapter.prepare_gguf_workspace(
+            rt, ColabOneTask("load", q8.id), ctrl_dir, q8, src_model, "q4_lite"
+        )
+    assert "COLABONE_REMOTE_CONFIG" not in captured_prep_env
+    assert "HF_TOKEN" not in captured_prep_env
+    assert "TUNNEL_TOKEN" not in captured_prep_env
+    assert "PYTHONHOME" not in captured_prep_env
+    assert captured_prep_env.get("PYTHONPATH") == str(ctrl_dir)
+    prep_root = rt.root / "engine" / "strata-prep" / q8.id
+    assert not (prep_root / "trunk40.tmp.gguf").exists()
+    assert not (prep_root / "trunk40.gguf").exists()
+
+    # 5. runtime._load waits for Strata `/health` JSON `loaded: true` (does not declare ready on `loaded: false`).
+    q8_t4 = q8.model_copy(update={"min_vram_mib": 0})
+    rt2 = ColabOneRuntime(tmp_path / "remote2", ROOT / "catalog")
+    rt2.add_model(q8_t4.model_dump())
+    for f in q8_t4.files:
+        p = rt2.models_dir / q8_t4.id / f.path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"GGUF")
+    monkeypatch.setattr(rt2, "gpu_info", lambda: dict(t4_gpu))
+    monkeypatch.setattr(rt2, "host_memory_mib", lambda: 12000)
+    monkeypatch.setattr(rt2, "_warmup_llama", lambda *a, **kw: "")
+    monkeypatch.setattr(
+        "server.runtime.ColabOneStrataAdapter.prepare",
+        classmethod(lambda cls, *a, **kw: (ctrl_dir, tmp_path / "strata", "v0.2.29", "q4_lite")),
+    )
+    monkeypatch.setattr(
+        "server.runtime.ColabOneStrataAdapter.prepare_gguf_workspace",
+        classmethod(lambda cls, *a, **kw: {"trunk": tmp_path / "t.gguf", "ple_shard": None, "pack": None, "tokenizer": None}),
+    )
+    monkeypatch.setattr(
+        "server.runtime.ColabOneStrataAdapter.build_launch_plans",
+        classmethod(
+            lambda cls, *a, **kw: [
+                ColabOneEngineLaunchPlan(
+                    engine_id="strata",
+                    engine_version="v0.2.29",
+                    label="Strata Loaded Wait Test",
+                    args=["python3", "-m", "serve.server"],
+                    env={},
+                    effective_ctx=32768,
+                    speculative_mode="off",
+                    kv_cache_mode="q8_0",
+                    startup_timeout_seconds=10,
+                )
+            ]
+        ),
+    )
+
+    class _AliveProc:
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _start_fake(task, args, **kw):
+        p = _AliveProc()
+        rt2.proc = p
+        return p
+
+    monkeypatch.setattr(rt2, "_start_engine", _start_fake)
+    health_calls = {"n": 0}
+
+    class _StrataHealthResp:
+        def __init__(self, loaded: bool):
+            self.status_code = 200
+            self._loaded = loaded
+
+        def json(self):
+            return {"status": "ok", "loaded": self._loaded}
+
+    class _StrataHealthHttp:
+        def get(self, url, timeout=2):
+            health_calls["n"] += 1
+            return _StrataHealthResp(loaded=health_calls["n"] >= 2)
+
+    monkeypatch.setattr(rt2, "_http_session", lambda: _StrataHealthHttp())
+    task2 = ColabOneTask("load", q8_t4.id)
+    monkeypatch.setattr(task2.cancel, "wait", lambda _t: False)
+    rt2._load(task2, q8_t4)
+    assert health_calls["n"] == 2
+    assert rt2.loaded == q8_t4.id
+    assert rt2.active_llm_engine is not None and rt2.active_llm_engine["id"] == "strata"
+    st2 = rt2.status()
+    assert "llm_strata_engine" in st2["capabilities"]
+    assert "llm_seal3_kv" in st2["capabilities"]
+
+    # 6. Deleting a model also frees its Strata prep workspace and plan configs (preventing 35 GiB leaks).
+    rt2.unload()
+    strata_prep_dir = rt2.root / "engine" / "strata-prep" / q8_t4.id
+    strata_prep_dir.mkdir(parents=True, exist_ok=True)
+    (strata_prep_dir / "trunk40.gguf").write_bytes(b"TRUNK")
+    strata_cfg_dir = rt2.root / "engine" / "strata-configs"
+    strata_cfg_dir.mkdir(parents=True, exist_ok=True)
+    cfg_file = strata_cfg_dir / f"strata-{q8_t4.id}-plan1.json"
+    cfg_file.write_text("{}", encoding="utf-8")
+    rt2.delete(q8_t4.id)
+    assert not (rt2.models_dir / q8_t4.id).exists()
+    assert not strata_prep_dir.exists()
+    assert not cfg_file.exists()
+
+

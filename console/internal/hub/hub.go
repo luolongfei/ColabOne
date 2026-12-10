@@ -198,6 +198,7 @@ var (
 		label   string
 		pattern *regexp.Regexp
 	}{
+		{"EXL3", regexp.MustCompile(`(?i)(?:^|[^a-z0-9])exl3(?:$|[^a-z0-9])`)},
 		{"NVFP4", regexp.MustCompile(`(?i)(?:^|[^a-z0-9])nvfp4(?:$|[^a-z0-9])`)},
 		{"MXFP4", regexp.MustCompile(`(?i)(?:^|[^a-z0-9])mxfp4(?:$|[^a-z0-9])`)},
 		{"MXFP8", regexp.MustCompile(`(?i)(?:^|[^a-z0-9])mxfp8(?:$|[^a-z0-9])`)},

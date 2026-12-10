@@ -2612,28 +2612,66 @@ func (c *ColabOneController) runtimeSupportsAPIAliases(endpoint string) bool {
 	return !asBool(rt["upgrade_available"])
 }
 
-func (c *ColabOneController) runtimeSupportsMultiEngine(endpoint string) bool {
+func (c *ColabOneController) runtimeForEndpoint(endpoint string) map[string]any {
 	activeEP := c.activeEndpoint()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var rt map[string]any
 	if endpoint == "" || endpoint == activeEP {
-		rt = asMap(c.data["runtime"])
-	} else if st := c.instanceStates[endpoint]; st != nil {
-		rt = st.Runtime
-	} else if curRT := asMap(c.data["runtime"]); asString(curRT["id"]) == endpoint {
-		rt = curRT
+		return asMap(c.data["runtime"])
 	}
+	if st := c.instanceStates[endpoint]; st != nil {
+		return st.Runtime
+	}
+	if curRT := asMap(c.data["runtime"]); asString(curRT["id"]) == endpoint {
+		return curRT
+	}
+	return nil
+}
+
+func (c *ColabOneController) runtimeSupportsCapabilityWithFallback(endpoint, capability string) bool {
+	rt := c.runtimeForEndpoint(endpoint)
 	if rt == nil {
 		return false
 	}
-	if runtimeSupportsCapability(rt, "llm_multi_engine") {
+	if runtimeSupportsCapability(rt, capability) {
 		return true
 	}
 	if len(asAnySlice(rt["capabilities"])) > 0 {
 		return false
 	}
 	return !asBool(rt["upgrade_available"])
+}
+
+func (c *ColabOneController) runtimeSupportsMultiEngine(endpoint string) bool {
+	return c.runtimeSupportsCapabilityWithFallback(endpoint, "llm_multi_engine")
+}
+
+func (c *ColabOneController) runtimeSupportsStrata(endpoint string) bool {
+	return c.runtimeSupportsCapabilityWithFallback(endpoint, "llm_strata_engine")
+}
+
+func (c *ColabOneController) runtimeSupportsSeal3(endpoint string) bool {
+	return c.runtimeSupportsCapabilityWithFallback(endpoint, "llm_seal3_kv")
+}
+
+// sanitizeRemoteMultiEngineOptions downgrades newer engine/KV enum values (strata, seal3)
+// when targeting an older remote service that lacks llm_strata_engine / llm_seal3_kv.
+func (c *ColabOneController) sanitizeRemoteMultiEngineOptions(opts map[string]any, endpoint string, emitLog bool) {
+	if opts == nil {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(asString(opts["engine"])), "strata") && !c.runtimeSupportsStrata(endpoint) {
+		opts["engine"] = "auto"
+		if emitLog {
+			c.log("当前远端服务尚未升级，已将 Strata 自动降级为自动推荐引擎（升级远端服务后生效）", "模型", "warning")
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(asString(opts["kv_cache_mode"])), "seal3") && !c.runtimeSupportsSeal3(endpoint) {
+		opts["kv_cache_mode"] = "seal4"
+		if emitLog {
+			c.log("当前远端服务尚未升级，已将 SealKV 3-bit 自动降级为 SealKV 4-bit（升级远端服务后生效）", "模型", "warning")
+		}
+	}
 }
 
 func (c *ColabOneController) hasRemoteCapability(capability string) bool {
@@ -2776,7 +2814,7 @@ func extractRestoreModelOptions(raw any) map[string]any {
 		out["temperature"] = temp
 	}
 	switch engine := strings.ToLower(strings.TrimSpace(asString(m["engine"]))); engine {
-	case "auto", "seppia", "sglang", "llama_cpp":
+	case "auto", "seppia", "strata", "sglang", "llama_cpp":
 		out["engine"] = engine
 	}
 	switch specMode := strings.ToLower(strings.TrimSpace(asString(m["speculative_mode"]))); specMode {
@@ -2784,7 +2822,7 @@ func extractRestoreModelOptions(raw any) map[string]any {
 		out["speculative_mode"] = specMode
 	}
 	switch kvMode := strings.ToLower(strings.TrimSpace(asString(m["kv_cache_mode"]))); kvMode {
-	case "auto", "bf16", "q8_0", "seal4", "seal2", "q4_0":
+	case "auto", "bf16", "q8_0", "seal4", "seal3", "seal2", "q4_0":
 		out["kv_cache_mode"] = kvMode
 	}
 	return out
@@ -3087,6 +3125,11 @@ func (c *ColabOneController) restoreRemoteAfterUpgrade(ctx context.Context, plan
 		if err := c.ensureRemoteModel(ctx, loadedModel, endpoint); err != nil {
 			c.log(fmt.Sprintf("自动重新装载模型 %s 失败，请手动装载：%v", label, err), "模型", "warning")
 		} else {
+			if !c.runtimeSupportsMultiEngine(endpoint) {
+				modelOptions = stripMapKeys(modelOptions, "engine", "speculative_mode", "kv_cache_mode")
+			} else {
+				c.sanitizeRemoteMultiEngineOptions(modelOptions, endpoint, false)
+			}
 			c.log(fmt.Sprintf("正在按更新前规格自动重新装载模型 %s%s", label, suffix), "模型", "info")
 			if loadRes, err := c.remote(ctx, "POST", "models/"+loadedModel+"/load", modelOptions, endpoint, 0); err != nil {
 				c.log(fmt.Sprintf("自动重新装载模型 %s 失败，请手动装载：%v", label, err), "模型", "warning")
@@ -5559,6 +5602,8 @@ func (c *ColabOneController) postRemoteModel(ctx context.Context, spec map[strin
 		for _, k := range colabOneMultiEngineSpecFields {
 			delete(payload, k)
 		}
+	} else {
+		c.sanitizeRemoteMultiEngineOptions(payload, endpoint, false)
 	}
 	if !c.runtimeSupportsAPIAliases(endpoint) {
 		delete(payload, "api_id")

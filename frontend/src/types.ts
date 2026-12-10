@@ -1,9 +1,9 @@
 import { t } from "./i18n";
 
-export type ColabOneEngineChoice = "auto" | "seppia" | "sglang" | "llama_cpp";
-export type ColabOneConcreteEngine = "seppia" | "sglang" | "llama_cpp";
+export type ColabOneEngineChoice = "auto" | "seppia" | "strata" | "sglang" | "llama_cpp";
+export type ColabOneConcreteEngine = "seppia" | "strata" | "sglang" | "llama_cpp";
 export type ColabOneSpeculativeChoice = "auto" | "dflash2" | "mtp" | "off";
-export type ColabOneKvCacheChoice = "auto" | "bf16" | "q8_0" | "seal4" | "seal2" | "q4_0";
+export type ColabOneKvCacheChoice = "auto" | "bf16" | "q8_0" | "seal4" | "seal3" | "seal2" | "q4_0";
 export type ColabOneModelFormat = "gguf" | "safetensors";
 
 export interface ColabOneLlmEngineStatus {
@@ -1662,7 +1662,7 @@ export const COLABONE_AUTO_API_MODEL_ID = "colabone/auto";
 const COLABONE_QUANT_TAG_PATTERNS = [
   /(?<![A-Za-z0-9])(UD-(?:IQ|TQ|Q)[1-8](?:_[01K](?:_[A-Za-z0-9]+)?|_[A-Za-z]{1,4})?)(?![A-Za-z0-9])/i,
   /(?<![A-Za-z0-9])((?:IQ|TQ|Q)[1-8](?:_[01K](?:_[A-Za-z0-9]+)?|_[A-Za-z]{1,4}))(?![A-Za-z0-9])/i,
-  /(?<![A-Za-z0-9])(MXFP4(?:_MOE)?|NVFP4|FP8(?:_E4M3(?:FN)?|_E5M2)?|BF16|FP16|F16|F32)(?![A-Za-z0-9])/i,
+  /(?<![A-Za-z0-9])(EXL3|MXFP4(?:_MOE)?|NVFP4|MXFP8|FP8(?:_E4M3(?:FN)?|_E5M2)?|BF16|FP16|F16|F32)(?![A-Za-z0-9])/i,
   /(?<![A-Za-z0-9])(Q[2-8])(?![A-Za-z0-9])/i,
 ];
 

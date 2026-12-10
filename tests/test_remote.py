@@ -123,6 +123,8 @@ def test_status_and_snapshot_report_protocol_7_and_comfyui_capabilities(
             "comfyui_audio_extract",
             "comfyui_audio_extract_task_id",
             "llm_multi_engine",
+            "llm_strata_engine",
+            "llm_seal3_kv",
         ]
         assert "comfyui" in st
         assert "live_studio" in st

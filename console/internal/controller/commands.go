@@ -2437,6 +2437,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 							dlBody[k] = val
 						}
 					}
+					if c.runtimeSupportsMultiEngine("") {
+						c.sanitizeRemoteMultiEngineOptions(dlBody, "", true)
+					}
 				}
 				autoLoadSuffix := ""
 				if wantLoad {
@@ -2990,6 +2993,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 					dlBody[k] = val
 				}
 			}
+			if c.runtimeSupportsMultiEngine("") {
+				c.sanitizeRemoteMultiEngineOptions(dlBody, "", true)
+			}
 		}
 		res, err := c.remote(ctx, "POST", "models/"+mid+"/download", dlBody, "", 0)
 		if err != nil {
@@ -3020,6 +3026,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			if val, exists := payload[k]; exists {
 				options[k] = val
 			}
+		}
+		if c.runtimeSupportsMultiEngine("") {
+			c.sanitizeRemoteMultiEngineOptions(options, "", true)
 		}
 		res, err := c.remote(ctx, "POST", "models/"+mid+"/load", options, "", 0)
 		if err != nil {

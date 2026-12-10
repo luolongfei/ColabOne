@@ -174,6 +174,40 @@ const plan = computed(() => {
         },
       ).memory.estimated_vram_mib;
     },
+    (file, ctx) => {
+      if (!file.supported || file.size <= 0) return 0;
+      const rec = recommendColabOneInferencePlan(
+        buildAdvisorInputForFile(file, ctx),
+        gpu,
+        rt,
+        {
+          context_length: ctx,
+          engine: props.engine ?? "auto",
+          speculative_mode: props.speculativeMode ?? "auto",
+          kv_cache_mode: props.kvCacheMode ?? "auto",
+        },
+      );
+      const effCand = rec.candidates.find((c) => c.id === rec.effective_engine);
+      if (effCand && !effCand.available) return -100;
+      if (rec.warnings.length > 0) return -15;
+      if (rec.full_vram && rec.memory.seppia_fast_kernel && rec.memory.ple_fits_in_ram) {
+        return 30;
+      }
+      if (
+        rec.memory.ple_fits_in_ram &&
+        rec.memory.moe_residency_pct >= 80 &&
+        rec.memory.seppia_fast_kernel
+      ) {
+        return 18;
+      }
+      if (rec.memory.ple_fits_in_ram && rec.memory.moe_residency_pct >= 65) {
+        return 8;
+      }
+      if (!rec.memory.ple_fits_in_ram && rec.effective_engine === "seppia") {
+        return -15;
+      }
+      return 0;
+    },
   );
 });
 
@@ -847,13 +881,15 @@ async function openRepoHome() {
             </ATag>
 
             <ATag
-              v-if="optionEngineByFile.get(opt.file.filename)"
+              v-if="optionEngineByFile.get(opt.file.filename)?.estimated_tps"
               :color="
                 optionEngineByFile.get(opt.file.filename)!.effective_engine === 'seppia'
                   ? 'magenta'
-                  : optionEngineByFile.get(opt.file.filename)!.effective_engine === 'sglang'
-                    ? 'purple'
-                    : 'default'
+                  : optionEngineByFile.get(opt.file.filename)!.effective_engine === 'strata'
+                    ? 'green'
+                    : optionEngineByFile.get(opt.file.filename)!.effective_engine === 'sglang'
+                      ? 'purple'
+                      : 'default'
               "
               :bordered="false"
               class="co-vc-fit-tag"

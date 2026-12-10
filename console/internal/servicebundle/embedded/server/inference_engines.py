@@ -1,4 +1,4 @@
-"""Multi-engine remote LLM inference adapters (Seppia, SGLang, enhanced llama.cpp)."""
+"""Multi-engine remote LLM inference adapters (Seppia, Strata, SGLang, enhanced llama.cpp)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from urllib.parse import quote
 
 import requests
 
-from common.files import atomic_json
+from common.files import atomic_json, colabone_sanitized_subprocess_env
 from common.inference_engine import (
     compute_cap_tuple,
     infer_colabone_model_profile,
@@ -42,6 +42,7 @@ def _run_cancellable_subprocess(
     task: Any,
     timeout: float,
     timeout_error: str,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[int, str]:
     """Run a subprocess with live task cancellation support and bounded wait."""
     proc = subprocess.Popen(
@@ -51,6 +52,7 @@ def _run_cancellable_subprocess(
         stdin=subprocess.DEVNULL,
         text=True,
         errors="replace",
+        env=dict(env) if env is not None else None,
     )
     chunks: list[str] = []
 
@@ -500,6 +502,7 @@ class ColabOneSeppiaAdapter:
             "bf16": "bf16",
             "q8_0": "int8",
             "seal4": "seal4",
+            "seal3": "seal3",
             "seal2": "seal2",
             "q4_0": "seal4",
         }.get(kv_mode, "int8")
@@ -529,6 +532,8 @@ class ColabOneSeppiaAdapter:
         rec_kv = str(recommendation.get("kv_cache_mode") or "q8_0")
         drafter_id = str(recommendation.get("drafter_id") or "")
         full_vram = bool(recommendation.get("full_vram", False))
+        tuning = recommendation.get("tuning") or {}
+        embed_host_flag = "on" if bool(tuning.get("seppia_embed_host", True)) else "off"
 
         def _make_cmd(
             *,
@@ -536,6 +541,7 @@ class ColabOneSeppiaAdapter:
             kv_mode: str,
             ctx_size: int,
             use_drafter_path: bool = False,
+            embed_host: str = embed_host_flag,
         ) -> list[str]:
             cmd = [
                 str(binary),
@@ -552,7 +558,7 @@ class ColabOneSeppiaAdapter:
                 "--quant",
                 f"kv={cls._map_kv_quant(kv_mode)}",
                 "--embed-host",
-                "on",
+                embed_host,
                 "--kv-grow",
                 "on",
                 "--vram-budget",
@@ -613,7 +619,31 @@ class ColabOneSeppiaAdapter:
             )
         )
 
-        # Plan 2: Tighter SealKV compression (seal2) while preserving high weight precision + speculative decoding.
+        # Plan 2: Smooth SealKV 3-bit intermediate step (large-context-first precision ladder;
+        # force `--embed-host on` to reclaim ~970 MiB VRAM if Plan 1 hit memory pressure).
+        if rec_kv not in ("seal3", "seal2"):
+            plans.append(
+                ColabOneEngineLaunchPlan(
+                    engine_id=cls.engine_id,
+                    engine_version=engine_version,
+                    label=f"Seppia SealKV 均衡装载（{spec_label} · KV seal3 · 0-VRAM PLE）",
+                    args=_make_cmd(
+                        drafter=primary_drafter,
+                        kv_mode="seal3",
+                        ctx_size=ctx,
+                        use_drafter_path=use_dflash_path,
+                        embed_host="on",
+                    ),
+                    env=env,
+                    effective_ctx=ctx,
+                    speculative_mode="off" if primary_drafter == "none" else primary_drafter,
+                    drafter_id=drafter_id if primary_drafter == "dflash2" else "",
+                    kv_cache_mode="seal3",
+                    needs_hybrid=not full_vram,
+                )
+            )
+
+        # Plan 3: Tighter SealKV compression (seal2) while preserving high weight precision + speculative decoding.
         if rec_kv != "seal2":
             plans.append(
                 ColabOneEngineLaunchPlan(
@@ -625,6 +655,7 @@ class ColabOneSeppiaAdapter:
                         kv_mode="seal2",
                         ctx_size=ctx,
                         use_drafter_path=use_dflash_path,
+                        embed_host="on",
                     ),
                     env=env,
                     effective_ctx=ctx,
@@ -635,7 +666,7 @@ class ColabOneSeppiaAdapter:
                 )
             )
 
-        # Plan 3: Native MTP fallback if external DFlash2 drafter fails or disagrees with fine-tuned weights.
+        # Plan 4: Native MTP fallback if external DFlash2 drafter fails or disagrees with fine-tuned weights.
         if primary_drafter == "dflash2" and profile["has_native_mtp"]:
             plans.append(
                 ColabOneEngineLaunchPlan(
@@ -647,6 +678,7 @@ class ColabOneSeppiaAdapter:
                         kv_mode="seal2",
                         ctx_size=ctx,
                         use_drafter_path=False,
+                        embed_host="on",
                     ),
                     env=env,
                     effective_ctx=ctx,
@@ -657,8 +689,8 @@ class ColabOneSeppiaAdapter:
                 )
             )
 
-        # Plan 4: Plain decode safety net.
-        if primary_drafter != "none":
+        # Plan 5: Plain decode safety net (always emitted if speculative, >32K ctx, or --embed-host off).
+        if primary_drafter != "none" or ctx > 32768 or embed_host_flag == "off":
             safe_ctx = min(ctx, 32768)
             plans.append(
                 ColabOneEngineLaunchPlan(
@@ -670,6 +702,7 @@ class ColabOneSeppiaAdapter:
                         kv_mode="seal2",
                         ctx_size=safe_ctx,
                         use_drafter_path=False,
+                        embed_host="on",
                     ),
                     env=env,
                     effective_ctx=safe_ctx,
@@ -679,6 +712,525 @@ class ColabOneSeppiaAdapter:
                     needs_hybrid=not full_vram,
                 )
             )
+        return plans
+
+    @classmethod
+    def is_fatal_error(cls, log_text: str) -> bool:
+        low = (log_text or "").lower()
+        return any(tok in low for tok in cls.FATAL_MARKERS)
+
+
+class ColabOneStrataAdapter:
+    """Adapter for Niko1221/Strata (MIT) CUDA engine with --ple-io direct zero-RAM PLE."""
+
+    engine_id = "strata"
+
+    FATAL_MARKERS = (
+        "unsupported model",
+        "unsupported architecture",
+        "unsupported gguf",
+        "no kernel image is available",
+        "cuda driver version is insufficient",
+        "unknown tensor",
+        "invalid gguf",
+        "cannot open model",
+        "no module named 'serve'",
+    )
+
+    _ARCH_BY_SHAPE = {
+        "q4_lite": "qwen4exp_q4_lite",
+        "qwen38": "qwen3.8",
+        "inkling2": "inkling2",
+    }
+
+    @classmethod
+    def shape_for_family(cls, arch_family: str) -> str:
+        fam = str(arch_family or "").strip().lower()
+        if fam in ("qwen4-35b-a3b", "qwen4"):
+            return "q4_lite"
+        if fam == "inkling-2-mini":
+            return "inkling2"
+        return "qwen38"
+
+    @classmethod
+    def _find_control_root(cls, root: Path) -> Path | None:
+        if not root.is_dir():
+            return None
+        for server_py in sorted(root.rglob("serve/server.py")):
+            if server_py.is_file() and not server_py.is_symlink():
+                return server_py.parent.parent
+        for entry_py in sorted(root.rglob("strata.py")):
+            if entry_py.is_file() and not entry_py.is_symlink():
+                return entry_py.parent
+        return None
+
+    @classmethod
+    def _find_engine_binary(cls, root: Path) -> Path | None:
+        if not root.is_dir():
+            return None
+        # Only match the GGUF-capable `strata` binary; `strata-q4-lite` is the standalone
+        # `.strata` binary that exits with code 2 on `--pack` / `--native` GGUF arguments.
+        for candidate_name in ("strata", "strata-engine"):
+            matches = sorted(
+                p
+                for p in root.rglob(candidate_name)
+                if p.is_file() and not p.is_symlink()
+            )
+            if matches:
+                return matches[0]
+        return None
+
+    @classmethod
+    def _python_executable(cls, control_root: Path) -> str:
+        """Prefer the self-contained Python bundled inside strata-control when present."""
+        for base in (control_root, control_root.parent):
+            for rel in ("python/bin/python3", "python/bin/python"):
+                cand = base / rel
+                if cand.is_file() and not cand.is_symlink():
+                    try:
+                        cand.chmod(cand.stat().st_mode | 0o111)
+                    except OSError:
+                        pass
+                    return str(cand)
+        return sys.executable
+
+    @classmethod
+    def prepare(
+        cls,
+        runtime: Any,
+        task: Any,
+        arch_family: str = "qwen4-35b-a3b",
+    ) -> tuple[Path, Path, str, str]:
+        catalog = load_colabone_engine_catalog(runtime.catalog)
+        spec = catalog["engines"].get("strata")
+        if not isinstance(spec, dict) or not spec.get("assets"):
+            raise RuntimeError("catalog/engine.json 缺少 Strata 引擎配置")
+        tag = str(spec.get("tag") or "v0.2.29")
+        shape = cls.shape_for_family(arch_family)
+        shape_assets_map = spec.get("shape_assets") or {}
+        shape_assets = list(shape_assets_map.get(shape) or [])
+        if not shape_assets:
+            raise RuntimeError(f"catalog/engine.json 缺少 Strata {shape} 架构包配置")
+
+        control_dir = runtime.root / "engine" / f"strata-control-{tag}"
+        control_root = (
+            cls._find_control_root(control_dir)
+            if (control_dir / ".complete").exists()
+            else None
+        )
+        if control_root is None:
+            _download_verified_tarballs(
+                runtime,
+                task,
+                root=control_dir,
+                assets=list(spec["assets"]),
+                engine_label="Strata Control",
+                tag=tag,
+            )
+            control_root = cls._find_control_root(control_dir)
+            if control_root is None:
+                raise RuntimeError("Strata Control 安装包中未找到服务入口")
+            (control_dir / ".complete").write_text(tag, encoding="utf-8")
+            task.note(f"Strata Control {tag} 安装完成")
+        else:
+            task.note(f"复用远端已安装的 Strata Control {tag}")
+
+        shape_dir = runtime.root / "engine" / f"strata-{shape}-{tag}"
+        engine_bin = (
+            cls._find_engine_binary(shape_dir)
+            if (shape_dir / ".complete").exists()
+            else None
+        )
+        if engine_bin is None:
+            _download_verified_tarballs(
+                runtime,
+                task,
+                root=shape_dir,
+                assets=shape_assets,
+                engine_label=f"Strata ({shape})",
+                tag=tag,
+            )
+            engine_bin = cls._find_engine_binary(shape_dir)
+            if engine_bin is None:
+                raise RuntimeError(f"Strata ({shape}) 安装包中未找到可执行文件")
+            engine_bin.chmod(engine_bin.stat().st_mode | 0o111)
+            (shape_dir / ".complete").write_text(tag, encoding="utf-8")
+            task.note(f"Strata ({shape}) {tag} 引擎安装完成")
+        else:
+            engine_bin.chmod(engine_bin.stat().st_mode | 0o111)
+            task.note(f"复用远端已安装的 Strata ({shape}) {tag} 引擎")
+        return control_root, engine_bin, tag, shape
+
+    @classmethod
+    def _find_ple_shard(cls, model_path: Path) -> Path | None:
+        m = re.fullmatch(r"(.+)([-_])00001-of-(\d{5})\.gguf", model_path.name, re.I)
+        if not m or m.group(3) != "00002":
+            return None
+        candidate = model_path.with_name(f"{m.group(1)}{m.group(2)}00002-of-00002.gguf")
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+        return None
+
+    @classmethod
+    def _find_tool(cls, control_root: Path, rel_name: str) -> Path | None:
+        direct = control_root / "tools" / rel_name
+        if direct.is_file() and not direct.is_symlink():
+            return direct
+        for hit in sorted(control_root.rglob(rel_name)):
+            if hit.is_file() and not hit.is_symlink():
+                return hit
+        return None
+
+    @classmethod
+    def prepare_gguf_workspace(
+        cls,
+        runtime: Any,
+        task: Any,
+        control_root: Path,
+        model: Any,
+        model_path: Path,
+        shape: str,
+    ) -> dict[str, Path | None]:
+        """Prepare cached Strata trunk/pack view for GGUF models without mutating source shards."""
+        prep_root = runtime.root / "engine" / "strata-prep" / model.id
+        prep_root.mkdir(parents=True, exist_ok=True)
+        ple_shard = cls._find_ple_shard(model_path) if shape == "q4_lite" else None
+        src_size = 0
+        try:
+            src_stat = model_path.stat()
+            src_size = int(src_stat.st_size)
+            source_sig = f"{model_path.name}:{src_size}:{int(src_stat.st_mtime)}"
+        except OSError:
+            source_sig = model_path.name
+
+        py_exe = cls._python_executable(control_root)
+        using_bundled_py = py_exe != sys.executable
+        prep_env = colabone_sanitized_subprocess_env(
+            strip_keys=(
+                ("PYTHONHOME", "VIRTUAL_ENV", "PYTHONUSERBASE", "PYTHONPATH")
+                if using_bundled_py
+                else ("PYTHONHOME",)
+            )
+        )
+        if using_bundled_py:
+            prep_env["PYTHONPATH"] = str(control_root)
+        else:
+            py_parts = [str(control_root)]
+            if prep_env.get("PYTHONPATH"):
+                py_parts.append(prep_env["PYTHONPATH"])
+            prep_env["PYTHONPATH"] = ":".join(py_parts)
+
+        trunk_path = model_path
+        if shape == "q4_lite":
+            split_tool = cls._find_tool(control_root, "qwen4_split_gguf.py")
+            if split_tool is not None:
+                candidate_trunk = prep_root / "trunk40.gguf"
+                trunk_stamp = prep_root / "trunk40.stamp.json"
+                reuse_trunk = False
+                if candidate_trunk.is_file() and trunk_stamp.is_file():
+                    try:
+                        reuse_trunk = (
+                            json.loads(trunk_stamp.read_text(encoding="utf-8")).get("source")
+                            == source_sig
+                        )
+                    except (OSError, ValueError):
+                        reuse_trunk = False
+                if not reuse_trunk:
+                    if src_size > 0:
+                        try:
+                            free_bytes = shutil.disk_usage(prep_root).free
+                        except OSError:
+                            free_bytes = 0
+                        required_bytes = src_size + 2 * 1024**3
+                        if free_bytes > 0 and free_bytes < required_bytes:
+                            raise RuntimeError(
+                                "远端磁盘剩余空间不足以构建 Strata 主干视图，将自动回退至 llama.cpp"
+                            )
+                    tmp_trunk = prep_root / "trunk40.tmp.gguf"
+                    tmp_trunk.unlink(missing_ok=True)
+                    task.note("首次使用 Strata，正在切分 Qwen4 主干视图（一次性缓存）…")
+                    try:
+                        rc, out = _run_cancellable_subprocess(
+                            [
+                                py_exe,
+                                str(split_tool),
+                                "--gguf",
+                                str(model_path),
+                                "--out",
+                                str(tmp_trunk),
+                            ],
+                            task=task,
+                            timeout=900,
+                            timeout_error="Strata 主干视图切分超时",
+                            env=prep_env,
+                        )
+                        if rc != 0:
+                            tail = (out or "").strip()[-300:]
+                            raise RuntimeError(f"Strata 主干切分失败（退出码 {rc}）：{tail}")
+                        os.replace(tmp_trunk, candidate_trunk)
+                    except BaseException:
+                        tmp_trunk.unlink(missing_ok=True)
+                        raise
+                    atomic_json(trunk_stamp, {"source": source_sig})
+                trunk_path = candidate_trunk
+
+        pack_dir: Path | None = None
+        tokenizer_dir: Path | None = None
+        pack_tool = cls._find_tool(control_root, "iq_pack.py")
+        if pack_tool is not None:
+            candidate_pack = prep_root / "pack"
+            pack_stamp = prep_root / "pack.stamp.json"
+            reuse_pack = False
+            if (candidate_pack / "native_experts.txt").is_file() and pack_stamp.is_file():
+                try:
+                    reuse_pack = (
+                        json.loads(pack_stamp.read_text(encoding="utf-8")).get("source")
+                        == source_sig
+                    )
+                except (OSError, ValueError):
+                    reuse_pack = False
+            if not reuse_pack:
+                shutil.rmtree(candidate_pack, ignore_errors=True)
+                pack_stamp.unlink(missing_ok=True)
+                task.note("正在构建 Strata 专家索引与分词器缓存（一次性）…")
+                try:
+                    rc, out = _run_cancellable_subprocess(
+                        [
+                            py_exe,
+                            str(pack_tool),
+                            "--gguf",
+                            str(trunk_path),
+                            "--out",
+                            str(candidate_pack),
+                            "--compat-bf16",
+                        ],
+                        task=task,
+                        timeout=600,
+                        timeout_error="Strata 专家索引构建超时",
+                        env=prep_env,
+                    )
+                    if rc != 0:
+                        tail = (out or "").strip()[-300:]
+                        raise RuntimeError(f"Strata 专家索引构建失败（退出码 {rc}）：{tail}")
+                except BaseException:
+                    shutil.rmtree(candidate_pack, ignore_errors=True)
+                    raise
+                atomic_json(pack_stamp, {"source": source_sig})
+            pack_dir = candidate_pack
+            tok_cand = candidate_pack / "tokenizer"
+            if tok_cand.is_dir():
+                tokenizer_dir = tok_cand
+
+        return {
+            "trunk": trunk_path,
+            "ple_shard": ple_shard,
+            "pack": pack_dir,
+            "tokenizer": tokenizer_dir,
+        }
+
+    @classmethod
+    def _map_kv_quant(cls, kv_mode: str) -> str:
+        # Real `strata` GGUF `--kv` choices: int8, fp16, k8v4, fp8, q4_0.
+        return {
+            "bf16": "fp16",
+            "q8_0": "int8",
+            "seal4": "k8v4",
+            "seal3": "q4_0",
+            "seal2": "q4_0",
+            "q4_0": "q4_0",
+        }.get(kv_mode, "int8")
+
+    @classmethod
+    def build_launch_plans(
+        cls,
+        runtime: Any,
+        control_root: Path,
+        engine_bin: Path,
+        engine_version: str,
+        shape: str,
+        model: Any,
+        workspace: Mapping[str, Path | None],
+        gpu: Mapping[str, Any],
+        recommendation: Mapping[str, Any],
+        *,
+        base_env: dict[str, str],
+        engine_base: Path,
+    ) -> list[ColabOneEngineLaunchPlan]:
+        py_exe = cls._python_executable(control_root)
+        using_bundled_py = py_exe != sys.executable
+        env = _build_env_with_lib_dirs(base_env, engine_bin, engine_base)
+        if using_bundled_py:
+            for k in ("PYTHONHOME", "VIRTUAL_ENV", "PYTHONUSERBASE"):
+                env.pop(k, None)
+            env["PYTHONPATH"] = str(control_root)
+        else:
+            py_parts = [str(control_root)]
+            if env.get("PYTHONPATH"):
+                py_parts.append(env["PYTHONPATH"])
+            env["PYTHONPATH"] = ":".join(py_parts)
+
+        ctx = int(model.context_length)
+        rec_kv = str(recommendation.get("kv_cache_mode") or "q8_0")
+        full_vram = bool(recommendation.get("full_vram", False))
+        tuning = recommendation.get("tuning") or {}
+        ple_io = str(tuning.get("strata_ple_io") or "auto").strip().lower()
+        if ple_io not in ("direct", "auto", "ram", "mmap"):
+            ple_io = "auto"
+
+        trunk = workspace.get("trunk")
+        if trunk is None:
+            raise RuntimeError("Strata 缺少主干模型路径")
+        ple_shard = workspace.get("ple_shard")
+        pack_dir = workspace.get("pack")
+        tokenizer_dir = workspace.get("tokenizer")
+        arch_tag = cls._ARCH_BY_SHAPE.get(shape, "qwen4exp_q4_lite")
+        cfg_dir = runtime.root / "engine" / "strata-configs"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+
+        def _make_plan_cmd(
+            *,
+            plan_idx: int,
+            kv_strata: str,
+            ctx_size: int,
+            vram_reserve_mib: int,
+            ple_io_mode: str,
+        ) -> list[str]:
+            engine_args: list[str] = []
+            if pack_dir is not None:
+                engine_args.extend(["--pack", str(pack_dir)])
+            engine_args.extend(
+                [
+                    "--native",
+                    str(trunk),
+                    "--native-dense-gguf",
+                    str(trunk),
+                ]
+            )
+            if ple_shard is not None:
+                engine_args.extend(["--ple-gguf", str(ple_shard)])
+                if ple_io_mode in ("direct", "mmap", "ram"):
+                    engine_args.extend(["--ple-io", ple_io_mode])
+            engine_args.extend(
+                [
+                    "--expert-cache",
+                    "auto",
+                    "--prefill",
+                    "4096",
+                    "--vram-reserve-mib",
+                    str(vram_reserve_mib),
+                    "--kv",
+                    kv_strata,
+                    "--max-context",
+                    str(ctx_size),
+                    # Native pack requires `--spec >= 2` even for plain decode without an MTP sidecar.
+                    "--spec",
+                    "2",
+                ]
+            )
+            cfg_obj: dict[str, Any] = {
+                "exe": str(engine_bin),
+                "backend": "cuda",
+                "lib_dirs": [str(engine_bin.parent)],
+                "arch": arch_tag,
+                "model_name": model.id,
+                "host": "127.0.0.1",
+                "sampling": {
+                    "temperature": round(float(getattr(model, "temperature", 0.7)), 3),
+                },
+                "args": engine_args,
+            }
+            if tokenizer_dir is not None:
+                cfg_obj["tokenizer"] = str(tokenizer_dir)
+            cfg_path = cfg_dir / f"strata-{model.id}-plan{plan_idx}.json"
+            atomic_json(cfg_path, cfg_obj)
+            cmd = [
+                py_exe,
+                "-m",
+                "serve.server",
+                "--engine",
+                "strata",
+                "--config",
+                str(cfg_path),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8081",
+                "--no-api-key",
+                "--offline",
+            ]
+            if tokenizer_dir is not None:
+                cmd.extend(["--tokenizer", str(tokenizer_dir)])
+            return cmd
+
+        primary_kv = cls._map_kv_quant(rec_kv)
+        ple_tag = "零内存 PLE 直读" if (ple_shard is not None and ple_io == "direct") else "自适应 PLE"
+        plans: list[ColabOneEngineLaunchPlan] = []
+        plans.append(
+            ColabOneEngineLaunchPlan(
+                engine_id=cls.engine_id,
+                engine_version=engine_version,
+                label=f"Strata 装载（{ple_tag} · KV {primary_kv} · 热专家缓存）",
+                args=_make_plan_cmd(
+                    plan_idx=1,
+                    kv_strata=primary_kv,
+                    ctx_size=ctx,
+                    vram_reserve_mib=512,
+                    ple_io_mode=ple_io,
+                ),
+                env=env,
+                effective_ctx=ctx,
+                speculative_mode="off",
+                kv_cache_mode=rec_kv,
+                needs_hybrid=not full_vram,
+                extra={"attention_backend": "strata_cuda", "ple_io": ple_io},
+            )
+        )
+
+        # Plan 2: Tighter KV (q4_0 / k8v4) with wider VRAM reserve margin.
+        tight_kv = "q4_0" if primary_kv != "q4_0" else "k8v4"
+        plans.append(
+            ColabOneEngineLaunchPlan(
+                engine_id=cls.engine_id,
+                engine_version=engine_version,
+                label=f"Strata 紧凑装载（{ple_tag} · KV {tight_kv}）",
+                args=_make_plan_cmd(
+                    plan_idx=2,
+                    kv_strata=tight_kv,
+                    ctx_size=ctx,
+                    vram_reserve_mib=1024,
+                    ple_io_mode=ple_io,
+                ),
+                env=env,
+                effective_ctx=ctx,
+                speculative_mode="off",
+                kv_cache_mode="q4_0" if tight_kv == "q4_0" else "q8_0",
+                needs_hybrid=not full_vram,
+                extra={"attention_backend": "strata_cuda", "ple_io": ple_io},
+            )
+        )
+
+        # Plan 3: Compatibility fallback with standard int8 KV and bounded context (preserving ple_io!).
+        safe_ctx = min(ctx, 32768)
+        plans.append(
+            ColabOneEngineLaunchPlan(
+                engine_id=cls.engine_id,
+                engine_version=engine_version,
+                label=f"Strata 稳定兼容装载（{safe_ctx // 1024}K · KV int8）",
+                args=_make_plan_cmd(
+                    plan_idx=3,
+                    kv_strata="int8",
+                    ctx_size=safe_ctx,
+                    vram_reserve_mib=1024,
+                    ple_io_mode=ple_io,
+                ),
+                env=env,
+                effective_ctx=safe_ctx,
+                speculative_mode="off",
+                kv_cache_mode="q8_0",
+                needs_hybrid=not full_vram,
+                extra={"attention_backend": "strata_cuda", "ple_io": ple_io},
+            )
+        )
         return plans
 
     @classmethod

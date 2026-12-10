@@ -125,7 +125,7 @@ _QUANT_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.I,
     ),
     re.compile(
-        r"(?<![A-Za-z0-9])(MXFP4(?:_MOE)?|FP8(?:_E4M3(?:FN)?|_E5M2)?|BF16|F16|F32)(?![A-Za-z0-9])",
+        r"(?<![A-Za-z0-9])(EXL3|NVFP4|MXFP4(?:_MOE)?|MXFP8|FP8(?:_E4M3(?:FN)?|_E5M2)?|BF16|F16|F32)(?![A-Za-z0-9])",
         re.I,
     ),
     re.compile(r"(?<![A-Za-z0-9])(Q[2-8])(?![A-Za-z0-9])", re.I),
@@ -352,6 +352,7 @@ _SAFETENSORS_CONFIG_IGNORE_PREFIXES = (
     ".git",
 )
 _SAFETENSORS_QUANT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("EXL3", re.compile(r"(?<![A-Za-z0-9])exl3(?![A-Za-z0-9])", re.I)),
     ("NVFP4", re.compile(r"(?<![A-Za-z0-9])nvfp4(?![A-Za-z0-9])", re.I)),
     ("MXFP4", re.compile(r"(?<![A-Za-z0-9])mxfp4(?![A-Za-z0-9])", re.I)),
     ("MXFP8", re.compile(r"(?<![A-Za-z0-9])mxfp8(?![A-Za-z0-9])", re.I)),

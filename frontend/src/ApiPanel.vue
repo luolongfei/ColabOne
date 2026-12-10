@@ -338,12 +338,14 @@ const activeLlmEngineName = computed(() => {
   if (!eng?.id) return "";
   if (eng.label) return eng.label;
   if (eng.id === "seppia") return "Seppia";
+  if (eng.id === "strata") return "Strata";
   if (eng.id === "sglang") return "SGLang";
   return "llama.cpp";
 });
 const activeLlmEngineColor = computed(() => {
   const id = activeLlmEngine.value?.id;
   if (id === "seppia") return "magenta";
+  if (id === "strata") return "green";
   if (id === "sglang") return "cyan";
   return "blue";
 });
@@ -367,6 +369,7 @@ const activeLlmKvLabel = computed(() => {
     bf16: "BF16",
     q8_0: "Q8_0",
     seal4: "SealKV 4-bit",
+    seal3: "SealKV 3-bit",
     seal2: "SealKV 2-bit",
     q4_0: "Q4_0",
   };

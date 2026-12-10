@@ -105,14 +105,98 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     const h100 = resolveColabOneGpuTarget("H100");
     const t4 = resolveColabOneGpuTarget("T4");
 
-    // L4 + Qwen4 Q8_0 -> auto-routes to llama.cpp + native MTP + MoE LRU cache to avoid Seppia Q8 offload/PLE cliff
+    // L4 + Qwen4 Q8_0 -> auto-routes to Strata (--ple-io direct) to avoid Seppia Q8 offload/PLE cliff
     const l4Q8 = recommendColabOneInferencePlan(q8, l4);
-    expect(l4Q8.effective_engine).toBe("llama_cpp");
-    expect(l4Q8.speculative_mode).toBe("mtp");
-    expect(l4Q8.moe_cache_mib).toBe(4096);
+    expect(l4Q8.effective_engine).toBe("strata");
+    expect(l4Q8.speculative_mode).toBe("off");
+    expect(l4Q8.tuning.strata_ple_io).toBe("direct");
+    expect(l4Q8.fallback_engines).toEqual(["llama_cpp"]);
     expect(l4Q8.full_vram).toBe(false);
     expect(l4Q8.memory.seppia_fast_kernel).toBe(false);
     expect(l4Q8.warnings).toEqual([]);
+
+    // Manual llama_cpp on L4 Q8_0 disables MTP under heavy offload and sets moe_cache_mib=2048
+    const l4Q8Llama = recommendColabOneInferencePlan(q8, l4, null, {
+      engine: "llama_cpp",
+    });
+    expect(l4Q8Llama.effective_engine).toBe("llama_cpp");
+    expect(l4Q8Llama.speculative_mode).toBe("off");
+    expect(l4Q8Llama.moe_cache_mib).toBe(2048);
+    expect(l4Q8Llama.estimated_tps).toContain("18-35");
+    expect(l4Q8Llama.warnings).toEqual([]);
+
+    // Forcing MTP on heavy-offload llama.cpp emits llama_mtp_offload_thrash with off + Strata actions
+    const l4Q8LlamaMtp = recommendColabOneInferencePlan(q8, l4, null, {
+      engine: "llama_cpp",
+      speculative_mode: "mtp",
+    });
+    expect(l4Q8LlamaMtp.warnings.map((w) => w.code)).toEqual([
+      "llama_mtp_offload_thrash",
+    ]);
+    expect(l4Q8LlamaMtp.warnings[0].action?.speculative_mode).toBe("off");
+    expect(l4Q8LlamaMtp.warnings[0].secondary_action?.engine).toBe("strata");
+
+    // Real Unsloth UD-Q6_K (27.18 + 20.27 GiB) exceeds L4 Seppia PLE RAM budget -> routes to Strata --ple-io direct
+    const realUdQ6 = makeQwen4Gguf("UD-Q6_K", 27.18, 20.27);
+    const l4RealQ6 = recommendColabOneInferencePlan(realUdQ6, l4);
+    expect(l4RealQ6.effective_engine).toBe("strata");
+    expect(l4RealQ6.tuning.strata_ple_io).toBe("direct");
+    expect(l4RealQ6.memory.ple_fits_in_ram).toBe(true);
+    const l4RealQ6ForcedSeppia = recommendColabOneInferencePlan(realUdQ6, l4, null, {
+      engine: "seppia",
+    });
+    expect(l4RealQ6ForcedSeppia.memory.ple_fits_in_ram).toBe(false);
+    expect(l4RealQ6ForcedSeppia.warnings.map((w) => w.code)).toContain("seppia_ple_ram_pressure");
+
+    // Official UD-Q4_K_XL (23.02 + 10.73 GiB) on L4 -> Seppia fast pool + MTP + RAM-resident PLE
+    const q4xl = makeQwen4Gguf("UD-Q4_K_XL", 23.02, 10.73);
+    const l4Q4xl = recommendColabOneInferencePlan(q4xl, l4);
+    expect(l4Q4xl.effective_engine).toBe("seppia");
+    expect(l4Q4xl.speculative_mode).toBe("mtp");
+    expect(l4Q4xl.memory.ple_fits_in_ram).toBe(true);
+    expect(l4Q4xl.memory.moe_residency_pct).toBeGreaterThanOrEqual(80);
+    expect(l4Q4xl.warnings).toEqual([]);
+
+    // Official Mia-AiLab EXL3-24GB (18.51 GiB GPU + 38.15 GiB BF16 Host PLE) on L4 -> Seppia full-VRAM + DFlash2
+    const exl3Spec: ColabOneAdvisorModelInput = {
+      id: "qwen4-35b-a3b-exl3",
+      name: "Qwen4-35B-A3B (EXL3-24GB)",
+      description: "EXL3 4.0bpw / 18.5G VRAM + 38.2G BF16 PLE",
+      format: "safetensors",
+      context_length: 131072,
+      files: [
+        {
+          repo: "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+          path: "model-00001-of-00014.safetensors",
+          size: Math.round(56.66 * 1024 ** 3),
+          role: "model",
+        },
+      ],
+    };
+    const l4Exl3 = recommendColabOneInferencePlan(exl3Spec, l4);
+    expect(l4Exl3.model_profile.quantization).toBe("EXL3");
+    expect(l4Exl3.model_profile.has_native_mtp).toBe(false);
+    expect(l4Exl3.effective_engine).toBe("seppia");
+    expect(l4Exl3.full_vram).toBe(true);
+    expect(l4Exl3.speculative_mode).toBe("dflash2");
+    expect(l4Exl3.speed_tier).toBe("ultra");
+    expect(l4Exl3.estimated_tps).toContain("180-280");
+    expect(l4Exl3.memory.host_ple_mib).toBeGreaterThan(38000);
+    expect(l4Exl3.memory.active_weight_mib).toBeLessThan(20000);
+    expect(l4Exl3.warnings).toEqual([]);
+    // SGLang rejects EXL3
+    const sglangExl3 = recommendColabOneInferencePlan(exl3Spec, g4, null, {
+      engine: "sglang",
+    });
+    expect(sglangExl3.effective_engine).toBe("seppia");
+    expect(sglangExl3.override_rejected_reason).toContain("EXL3");
+    // Dynamic --embed-host: off on spacious G4, on on tight L4 (UD-Q4_K_XL or long-context Q4)
+    expect(recommendColabOneInferencePlan(q4, g4).tuning.seppia_embed_host).toBe(false);
+    expect(recommendColabOneInferencePlan(q4xl, l4).tuning.seppia_embed_host).toBe(true);
+    expect(
+      recommendColabOneInferencePlan(q4, l4, null, { context_length: 262144 }).tuning
+        .seppia_embed_host,
+    ).toBe(true);
 
     // L4 + Qwen4 Q6_K / Q5_K_M -> near-lossless fast k-quant -> Seppia fast pool + RAM-resident PLE + native MTP
     const l4Q6 = recommendColabOneInferencePlan(q6, l4);
@@ -159,7 +243,7 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     expect(recUnderscoreQ6.memory.seppia_fast_kernel).toBe(true);
     expect(recUnderscoreQ6.effective_engine).toBe("seppia");
 
-    // Manual seal4 at 1M on L4 Q4_K_M warns even when boot fits, while G4 96G does not
+    // Manual seal4 at 1M on L4 Q4_K_M warns even when boot fits (with secondary zero-eviction action), while G4 96G does not
     const l4Q4_1mSeal4 = recommendColabOneInferencePlan(q4, l4, null, {
       context_length: 1048576,
       kv_cache_mode: "seal4",
@@ -167,6 +251,11 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     expect(l4Q4_1mSeal4.warnings.map((w) => w.code)).toEqual([
       "seppia_kv_starves_moe_cache",
     ]);
+    expect(l4Q4_1mSeal4.warnings[0].action?.kv_cache_mode).toBe("seal2");
+    expect(l4Q4_1mSeal4.warnings[0].secondary_action?.context_length).toBe(
+      l4Q4_1mSeal4.memory.max_zero_eviction_ctx,
+    );
+    expect(l4Q4_1mSeal4.memory.max_zero_eviction_ctx).toBeGreaterThanOrEqual(16384);
     const g4Q4_1mSeal4 = recommendColabOneInferencePlan(q4, g4, null, {
       context_length: 1048576,
       kv_cache_mode: "seal4",
@@ -204,15 +293,21 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     const g4Q4 = recommendColabOneInferencePlan(q4, g4);
     expect(g4Q4.estimated_tps).toContain("450-850");
 
-    // H100 / T4 + Qwen4 Q8_0 -> llama.cpp + native MTP (+ MoE LRU cache on T4)
+    // H100 + Qwen4 Q8_0 -> llama.cpp + native MTP; T4 (16G VRAM / 13G RAM) -> Strata --ple-io direct
     const h100Q8 = recommendColabOneInferencePlan(q8, h100);
     expect(h100Q8.effective_engine).toBe("llama_cpp");
     expect(h100Q8.speculative_mode).toBe("mtp");
 
     const t4Q8 = recommendColabOneInferencePlan(q8, t4);
-    expect(t4Q8.effective_engine).toBe("llama_cpp");
-    expect(t4Q8.speculative_mode).toBe("mtp");
-    expect(t4Q8.moe_cache_mib).toBe(1536);
+    expect(t4Q8.effective_engine).toBe("strata");
+    expect(t4Q8.tuning.strata_ple_io).toBe("direct");
+    expect(t4Q8.speculative_mode).toBe("off");
+    const t4Q8Llama = recommendColabOneInferencePlan(q8, t4, null, {
+      engine: "llama_cpp",
+    });
+    expect(t4Q8Llama.effective_engine).toBe("llama_cpp");
+    expect(t4Q8Llama.speculative_mode).toBe("off");
+    expect(t4Q8Llama.moe_cache_mib).toBe(1536);
 
     // H100 & G4 + Qwen4 FP8 Safetensors -> SGLang + DFlash2
     const h100Fp8 = recommendColabOneInferencePlan(fp8, h100);
@@ -299,7 +394,7 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     expect(fromComfyToQ6.effective_engine).toBe("seppia");
     expect(fromComfyToQ6.memory.ple_fits_in_ram).toBe(true);
 
-    // Fast-kernel heavy offload (< 65% residency) auto-routes to llama.cpp and warns when manually overridden
+    // Fast-kernel heavy offload (< 65% residency) auto-routes to Strata and warns when Seppia is manually forced
     const sm86_16gRuntime = {
       loaded_model: "",
       gpu: {
@@ -315,7 +410,7 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
         },
       },
     } as never;
-    expect(recommendColabOneInferencePlan(q6, null, sm86_16gRuntime).effective_engine).toBe("llama_cpp");
+    expect(recommendColabOneInferencePlan(q6, null, sm86_16gRuntime).effective_engine).toBe("strata");
     const forcedHeavy = recommendColabOneInferencePlan(q6, null, sm86_16gRuntime, {
       engine: "seppia",
     });
@@ -347,6 +442,7 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
   it("describes Safetensors quantization tags and translates multi-engine backend messages across all 6 locales", () => {
     expect(describeColabOneQuantization("FP8").code).toBe("FP8");
     expect(describeColabOneQuantization("NVFP4").code).toBe("NVFP4");
+    expect(describeColabOneQuantization("EXL3").code).toBe("EXL3");
     expect(
       describeColabOneQuantization("", "model-00001-of-00002.safetensors").code,
     ).toBe("SAFETENSORS");
@@ -356,8 +452,17 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     expect(normalizeColabOneComputeCap("250.00")).toBe("");
     const samples = [
       "35B-A3B MoE + 20B PLE / Q8_0 / Seppia DFlash2 热专家缓存",
-      "35B-A3B MoE + 20B PLE / Q8_0 / 40G+ 全显存极速 · 24G llama.cpp 精度优先",
+      "35B-A3B MoE + 20B PLE / Q8_0 / 40G+ 全显存极速 · 24G Strata 零内存 PLE / llama.cpp",
       "35B-A3B MoE + 20B PLE / UD-IQ4_XS / 24G 全显存 + SealKV 1M 上下文",
+      "35B-A3B MoE + 20B BF16 PLE / EXL3 4.0bpw / 18.5G 显存近 BF16 无损 (+0.07% PPL) + Seppia DFlash2",
+      "35B-A3B MoE + 20B PLE / UD-Q4_K_XL / 24G 高常驻 Seppia 快核 · 10.7G 轻量 PLE",
+      "性能风险提示：Seppia 对 Q8_0 量化缺少快速 CUDA 核且显存溢出（仅约 54% 专家在显存），首字与生成速度会显著下降；保留无损精度建议切用 Strata / llama.cpp，或改用 EXL3-24GB / UD-Q4_K_XL / UD-IQ4_XS。",
+      "性能风险提示：当前 llama.cpp 仅约 54% MoE 专家在显存，开启 MTP 并行验证会放大跨总线/CPU 专家读取约 3-4 倍，建议关闭投机或改用 Strata。",
+      "硬件自适应推荐引擎：Strata（MIT 开源 + --ple-io direct 零内存 PLE 直读（把宿主机内存 100% 留给 MoE 专家）+ 全架构 CUDA 热专家缓存；预计速度 40-75 tok/s）",
+      "Strata CUDA 12 预编译核需 sm_70 及以上显卡，当前为 sm_61",
+      "首次使用 Strata，正在切分 Qwen4 主干视图（一次性缓存）…",
+      "Strata Control v0.2.29 安装完成",
+      "Strata (q4_lite) v0.2.29 引擎安装完成",
       "性能风险提示：Seppia 对 Q8_0 量化缺少快速 CUDA 核且显存溢出（仅约 54% 专家在显存），首字与生成速度会显著下降；保留无损精度建议切用 llama.cpp，或改用 Q6_K / Q5_K_M / Q4_K_M。",
       "性能风险提示：Seppia 当前显存仅能常驻约 48% MoE 专家，跨 PCIe 换入开销高，首字与生成速度会显著下降；建议切换为 llama.cpp 混合装配或改选更小量化。",
       "性能风险提示：Seppia 锁定约 32.0 GB 宿主机内存存放 MoE 专家后，剩余内存不足以预热 20.3 GB PLE 词表，长提示词首字可能触发频繁磁盘随机读取。",
@@ -385,6 +490,18 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
       "模型已装载，正在按系统设置自动开启对外 API 服务与公网隧道",
       "模型已装载完成，已自动开启对外 API 服务与公网隧道",
       "模型已装载，自动开启对外 API 失败，请手动开启：tunnel token invalid",
+      "远端磁盘剩余空间不足以构建 Strata 主干视图，将自动回退至 llama.cpp",
+      "当前远端 GPU 不支持该模型格式或量化版本",
+      "当前远端服务尚未升级，已将 Strata 自动降级为自动推荐引擎（升级远端服务后生效）",
+      "当前远端服务尚未升级，已将 SealKV 3-bit 自动降级为 SealKV 4-bit（升级远端服务后生效）",
+      "catalog/engine.json 缺少 Strata q4_lite 架构包配置",
+      "Strata (q4_lite) 安装包中未找到可执行文件",
+      "Strata 主干切分失败（退出码 1）：out of memory",
+      "Strata 专家索引构建失败（退出码 2）：bad gguf",
+      "启动 Strata：Strata 装载（零内存 PLE 直读 · KV int8 · 热专家缓存）",
+      "启动 Strata：Strata 稳定兼容装载（32K · KV int8）",
+      "启动 Seppia：Seppia SealKV 均衡装载（DFlash2 · KV seal3 · 0-VRAM PLE）",
+      "Strata 准备失败（远端磁盘剩余空间不足以构建 Strata 主干视图，将自动回退至 llama.cpp），正在自动回退至 llama.cpp…",
     ];
     for (const locale of ALL_LOCALES) {
       setColabOneLocale(locale, { persist: false, syncNative: false });
@@ -436,9 +553,9 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     expect(rec256.memory.kv_delta_from_8k_mib).toBeLessThan(1700);
 
     const rec512 = recommendColabOneInferencePlan(q6, l4, null, { context_length: 524288 });
-    expect(rec512.kv_cache_mode).toBe("seal2");
-    expect(rec512.memory.kv_delta_from_8k_mib).toBeGreaterThan(1400);
-    expect(rec512.memory.kv_delta_from_8k_mib).toBeLessThan(1900);
+    expect(rec512.kv_cache_mode).toBe("seal3");
+    expect(rec512.memory.kv_delta_from_8k_mib).toBeGreaterThan(2000);
+    expect(rec512.memory.kv_delta_from_8k_mib).toBeLessThan(2600);
 
     const rec1m = recommendColabOneInferencePlan(q6, l4, null, { context_length: 1048576 });
     expect(rec1m.kv_cache_mode).toBe("seal2");
@@ -515,5 +632,128 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     expect(d1m.contextEffect).toContain("75 万");
     expect(d1m.combinedEffect).toContain("1M 上下文");
     expect(d1m.combinedEffect).not.toContain("1024K");
+  });
+
+  it("guards unbootable EXL3 on unsupported GPUs, tunes L4 EXL3 128K KV headroom, and keeps Strata speculative mode honest", () => {
+    const l4 = resolveColabOneGpuTarget("L4");
+    const h100 = resolveColabOneGpuTarget("H100");
+    const t4 = resolveColabOneGpuTarget("T4");
+    const exl3: ColabOneAdvisorModelInput = {
+      id: "qwen4-35b-a3b-exl3",
+      name: "Qwen4-35B-A3B (EXL3-24GB)",
+      format: "safetensors",
+      files: [
+        {
+          repo: "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+          path: "model-00001-of-00004.safetensors",
+          size: Math.round(57.6 * 1024 ** 3),
+          role: "model",
+        },
+      ],
+    };
+
+    const l4Exl3_128k = recommendColabOneInferencePlan(exl3, l4, null, {
+      context_length: 131072,
+    });
+    expect(l4Exl3_128k.effective_engine).toBe("seppia");
+    expect(l4Exl3_128k.kv_cache_mode).toBe("seal4");
+    expect(l4Exl3_128k.full_vram).toBe(true);
+
+    const l4Exl3_32k = recommendColabOneInferencePlan(exl3, l4, null, {
+      context_length: 32768,
+    });
+    expect(l4Exl3_32k.kv_cache_mode).toBe("bf16");
+
+    for (const gpu of [h100, t4]) {
+      const rec = recommendColabOneInferencePlan(exl3, gpu, null, {
+        context_length: 32768,
+      });
+      expect(rec.effective_engine).toBe("seppia");
+      expect(rec.candidates.every((c) => !c.available)).toBe(true);
+      expect(rec.estimated_tps).toBe("");
+      expect(rec.fallback_engines).toEqual([]);
+      expect(rec.speculative_mode).toBe("off");
+      expect(rec.precision_note).toBe("");
+      expect(rec.warnings.map((w) => w.code)).toEqual(["engine_unsupported_on_gpu"]);
+    }
+
+    const q8: ColabOneAdvisorModelInput = {
+      id: "qwen4-q8",
+      name: "Qwen4-35B-A3B (Q8_0)",
+      format: "gguf",
+      files: [
+        { path: "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", size: Math.round(35.6 * 1024 ** 3) },
+        { path: "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", size: Math.round(20.3 * 1024 ** 3) },
+      ],
+    };
+    const strataT4 = recommendColabOneInferencePlan(q8, t4, null, {
+      engine: "strata",
+      speculative_mode: "mtp",
+      kv_cache_mode: "seal3",
+    });
+    expect(strataT4.effective_engine).toBe("strata");
+    expect(strataT4.speculative_mode).toBe("off");
+    expect(strataT4.kv_cache_mode).toBe("q4_0");
+    expect(strataT4.memory.elastic_kv).toBe(false);
+
+    // Reversed 2-shard GGUF order resolves exact primary + PLE bytes.
+    const revQ8: ColabOneAdvisorModelInput = {
+      id: "qwen4-q8-rev",
+      name: "Qwen4-35B-A3B (Q8_0)",
+      format: "gguf",
+      files: [
+        { path: "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", size: Math.round(20.0 * 1024 ** 3), role: "shard" },
+        { path: "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", size: Math.round(35.0 * 1024 ** 3), role: "model" },
+      ],
+    };
+    const revRec = recommendColabOneInferencePlan(revQ8, h100, null, { context_length: 32768 });
+    expect(revRec.memory.active_weight_mib).toBe(35 * 1024);
+    expect(revRec.memory.host_ple_mib).toBe(20 * 1024);
+
+    // Unbootable option (scoreOption <= -100, e.g. EXL3 on H100) must never outrank a bootable option
+    // even if VRAM fit looks "comfortable", and an unbootable-only list must not badge "recommended".
+    const exl3Hub: ColabOneHubFile = {
+      filename: "model-00001-of-00014.safetensors",
+      format: "safetensors",
+      quantization: "EXL3",
+      size: Math.round(57.6 * 1024 ** 3),
+      shards: 14,
+      supported: true,
+      reason: "",
+    };
+    const ggufHub: ColabOneHubFile = {
+      filename: "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+      format: "gguf",
+      quantization: "Q8_0",
+      size: Math.round(55.9 * 1024 ** 3),
+      shards: 2,
+      supported: true,
+      reason: "",
+    };
+    const mixedPlan = planColabOneVersionOptions(
+      [exl3Hub, ggufHub],
+      h100,
+      32768,
+      "",
+      undefined,
+      false,
+      undefined,
+      (file) => (file.format === "safetensors" ? 20000 : 85000),
+      (file) => (file.format === "safetensors" ? -100 : 8),
+    );
+    expect(mixedPlan.recommendedFilename).toBe(ggufHub.filename);
+
+    const exl3OnlyOnH100 = planColabOneVersionOptions(
+      [exl3Hub],
+      h100,
+      32768,
+      "",
+      undefined,
+      false,
+      undefined,
+      () => 20000,
+      () => -100,
+    );
+    expect(exl3OnlyOnH100.all[0].recommended).toBe(false);
   });
 });

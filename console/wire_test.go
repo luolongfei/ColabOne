@@ -706,6 +706,8 @@ func TestSelfTestValidatesAllEmbeddedCatalogsAndRejectsInvalid(t *testing.T) {
 		`{"tag":"b1","assets":[{"url":"http://insecure.example/a.tar.gz","sha256":"` + strings.Repeat("a", 64) + `"}]}`,
 		`{"tag":"b1","assets":[{"url":"https://github.com/a/b.tar.gz","sha256":"short"}]}`,
 		`{"tag":"b1","assets":[{"url":"https://github.com/a/b.tar.gz","sha256":"` + strings.Repeat("a", 64) + `"}],"engines":{"seppia":{"tag":"v0.6.4","assets":[{"url":"http://insecure.example/seppia.tar.gz","sha256":"` + strings.Repeat("a", 64) + `"}]}}}`,
+		`{"tag":"b1","assets":[{"url":"https://github.com/a/b.tar.gz","sha256":"` + strings.Repeat("a", 64) + `"}],"engines":{"strata":{"tag":"v0.2.29","assets":[{"url":"https://github.com/a/ctrl.tar.gz","sha256":"` + strings.Repeat("a", 64) + `"}],"shape_assets":{"q4_lite":[{"url":"http://insecure.example/q4.tar.gz","sha256":"` + strings.Repeat("b", 64) + `"}]}}}}`,
+		`{"tag":"b1","assets":[{"url":"https://github.com/a/b.tar.gz","sha256":"` + strings.Repeat("a", 64) + `"}],"engines":{"strata":{"tag":"v0.2.29","assets":[{"url":"https://github.com/a/ctrl.tar.gz","sha256":"` + strings.Repeat("a", 64) + `"}],"shape_assets":{"q4_lite":[{"url":"https://github.com/a/q4.tar.gz","sha256":"short"}]}}}}`,
 		`{"tag":"b1","assets":[{"url":"https://github.com/a/b.tar.gz","sha256":"` + strings.Repeat("a", 64) + `"}],"drafters":{"d1":{"repo":"a/b","revision":"short","files":[{"path":"m.safetensors","size":10,"sha256":"` + strings.Repeat("a", 64) + `"}]}}}`,
 	} {
 		if err := validateColabOneEngineCatalog([]byte(bad)); err == nil {

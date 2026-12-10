@@ -35,6 +35,7 @@ _FORMAT_NOISE_TOKENS = frozenset(
         "ggml",
         "imatrix",
         "exl2",
+        "exl3",
         "awq",
         "gptq",
         "mlx",
@@ -416,9 +417,9 @@ class ModelSpec(BaseModel):
     temperature: float = Field(default=0.7, ge=0, le=2)
     cpu_moe_layers: int = Field(default=0, ge=0, le=256)
     format: Literal["gguf", "safetensors"] = "gguf"
-    engine: Literal["auto", "seppia", "sglang", "llama_cpp"] = "auto"
+    engine: Literal["auto", "seppia", "strata", "sglang", "llama_cpp"] = "auto"
     speculative_mode: Literal["auto", "dflash2", "mtp", "off"] = "auto"
-    kv_cache_mode: Literal["auto", "bf16", "q8_0", "seal4", "seal2", "q4_0"] = "auto"
+    kv_cache_mode: Literal["auto", "bf16", "q8_0", "seal4", "seal3", "seal2", "q4_0"] = "auto"
     drafter_id: str = Field(default="", max_length=80)
     source: str = "Hugging Face"
     kind: Literal["chat"] = "chat"

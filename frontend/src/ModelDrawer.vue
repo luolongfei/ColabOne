@@ -1486,17 +1486,28 @@ onUnmounted(() => {
                     {{ modelFitForTarget(model)!.label }}
                   </ATag>
                   <ATag
+                    v-if="modelRecommendedEngine(model).estimated_tps"
                     :color="
                       modelRecommendedEngine(model).effective_engine === 'seppia'
                         ? 'magenta'
-                        : modelRecommendedEngine(model).effective_engine === 'sglang'
-                          ? 'cyan'
-                          : 'default'
+                        : modelRecommendedEngine(model).effective_engine === 'strata'
+                          ? 'green'
+                          : modelRecommendedEngine(model).effective_engine === 'sglang'
+                            ? 'cyan'
+                            : 'default'
                     "
                     :bordered="false"
                     class="co-model-fit-pill"
                   >
                     {{ modelRecommendedEngine(model).engine_label }}
+                  </ATag>
+                  <ATag
+                    v-else
+                    color="error"
+                    :bordered="false"
+                    class="co-model-fit-pill"
+                  >
+                    {{ t("models.pickerUnavailable") }}
                   </ATag>
                   <ATag
                     v-if="modelDiskFitForTarget(model)?.label"

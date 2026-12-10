@@ -10714,6 +10714,69 @@ func TestPostRemoteModelMultiEngineBackwardCompatibilityAndRestoreOptions(t *tes
 	if lastLoadBody["engine"] != "seppia" || lastLoadBody["speculative_mode"] != "dflash2" || lastLoadBody["kv_cache_mode"] != "seal4" {
 		t.Fatalf("expected modern model.load to forward multi-engine options, got %#v", lastLoadBody)
 	}
+
+	// 5. v0.1.47 remote (llm_multi_engine without llm_strata_engine / llm_seal3_kv) downgrades
+	// strata -> auto and seal3 -> seal4, while a v0.1.48+ remote forwards both verbatim.
+	if _, err := h.ctrl.Command(context.Background(), "model.load", map[string]any{
+		"id":               "gemma4-31b",
+		"context_length":   32768,
+		"temperature":      0.7,
+		"engine":           "strata",
+		"speculative_mode": "auto",
+		"kv_cache_mode":    "seal3",
+	}); err != nil {
+		t.Fatalf("v0.1.47 downgraded model.load failed: %v", err)
+	}
+	if lastLoadBody["engine"] != "auto" || lastLoadBody["kv_cache_mode"] != "seal4" {
+		t.Fatalf("expected strata/seal3 downgraded on v0.1.47 remote, got %#v", lastLoadBody)
+	}
+	var lastPostedModel map[string]any
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		if method == "POST" && path == "models" {
+			lastPostedModel = deepCopyMap(asMap(body))
+		}
+		if method == "POST" && strings.HasSuffix(path, "/load") {
+			lastLoadBody = deepCopyMap(asMap(body))
+		}
+		return map[string]any{"id": "0123456789abcdef0123456789abcdef", "state": "running"}, nil
+	}
+	strataSpec := deepCopyMap(ggufSpec)
+	strataSpec["engine"] = "strata"
+	strataSpec["kv_cache_mode"] = "seal3"
+	if _, err := h.ctrl.postRemoteModel(context.Background(), strataSpec, ""); err != nil {
+		t.Fatalf("v0.1.47 postRemoteModel strata/seal3 failed: %v", err)
+	}
+	if lastPostedModel["engine"] != "auto" || lastPostedModel["kv_cache_mode"] != "seal4" {
+		t.Fatalf("expected postRemoteModel to downgrade strata/seal3 on v0.1.47 remote, got %#v", lastPostedModel)
+	}
+
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":        "ready",
+			"id":           "ep-v0148-load",
+			"protocol":     7,
+			"capabilities": []any{"public_api", "llm_multi_engine", "llm_strata_engine", "llm_seal3_kv"},
+		},
+	})
+	if _, err := h.ctrl.Command(context.Background(), "model.load", map[string]any{
+		"id":               "gemma4-31b",
+		"context_length":   32768,
+		"temperature":      0.7,
+		"engine":           "strata",
+		"speculative_mode": "auto",
+		"kv_cache_mode":    "seal3",
+	}); err != nil {
+		t.Fatalf("v0.1.48 model.load failed: %v", err)
+	}
+	if lastLoadBody["engine"] != "strata" || lastLoadBody["kv_cache_mode"] != "seal3" {
+		t.Fatalf("expected v0.1.48 remote to forward strata & seal3, got %#v", lastLoadBody)
+	}
+	if _, err := h.ctrl.postRemoteModel(context.Background(), strataSpec, ""); err != nil {
+		t.Fatalf("v0.1.48 postRemoteModel strata/seal3 failed: %v", err)
+	}
+	if lastPostedModel["engine"] != "strata" || lastPostedModel["kv_cache_mode"] != "seal3" {
+		t.Fatalf("expected v0.1.48 postRemoteModel to preserve strata & seal3, got %#v", lastPostedModel)
+	}
 }
 
 func TestAutoStartPublicAPIAfterModelLoad(t *testing.T) {

@@ -1695,7 +1695,7 @@ class ColabOnePublicGateway:
         active_engine_id = str(
             (getattr(self.runtime, "active_llm_engine", None) or {}).get("id") or ""
         ).lower()
-        if active_engine_id in ("seppia", "sglang"):
+        if active_engine_id in ("seppia", "strata", "sglang"):
             return None
         text, framing = _serialize_payload_for_tokenize(messages, tools)
         if not text:

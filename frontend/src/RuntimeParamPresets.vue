@@ -83,6 +83,7 @@ const visibleContextOptions = computed(() => {
   const allowUltraLong =
     Boolean(rec?.memory.supports_ultra_long_ctx) ||
     eff === "seppia" ||
+    eff === "strata" ||
     eff === "sglang" ||
     props.contextLength > 131072;
   if (allowUltraLong) return COLABONE_CONTEXT_OPTIONS;
@@ -113,6 +114,8 @@ function formatKvModeLabel(mode: string): string {
       return "Q8_0";
     case "seal4":
       return "SealKV 4-bit";
+    case "seal3":
+      return "SealKV 3-bit";
     case "seal2":
       return "SealKV 2-bit";
     case "q4_0":
@@ -140,6 +143,7 @@ function engineCandidateSubtitle(cand: {
     return cand.reason;
   }
   if (cand.id === "seppia") return t("models.engineOptSeppiaSub");
+  if (cand.id === "strata") return t("models.engineOptStrataSub");
   if (cand.id === "sglang") return t("models.engineOptSglangSub");
   return t("models.engineOptLlamaSub");
 }
@@ -152,6 +156,10 @@ const engineHelpItems = computed<ColabOneHelpBadgeItem[]>(() => [
   {
     label: "Seppia",
     desc: t("models.engineHelpSeppiaDesc"),
+  },
+  {
+    label: "Strata",
+    desc: t("models.engineHelpStrataDesc"),
   },
   {
     label: "SGLang",
@@ -167,7 +175,8 @@ const specOptions = computed(() => {
   const rec = engineRecommendation.value;
   const eff = rec?.effective_engine;
   const autoMode = rec?.speculative_mode || "off";
-  const dflashDisabled = eff === "llama_cpp";
+  const dflashDisabled = eff === "llama_cpp" || eff === "strata";
+  const mtpDisabled = eff === "strata";
   return [
     {
       value: "auto" as ColabOneSpeculativeChoice,
@@ -188,8 +197,10 @@ const specOptions = computed(() => {
     {
       value: "mtp" as ColabOneSpeculativeChoice,
       label: t("models.specOptionMtp"),
-      subtitle: t("models.specOptMtpSub"),
-      disabled: false,
+      subtitle: mtpDisabled
+        ? t("models.specOptMtpUnavailableSub")
+        : t("models.specOptMtpSub"),
+      disabled: mtpDisabled,
     },
     {
       value: "off" as ColabOneSpeculativeChoice,
@@ -243,11 +254,22 @@ const kvOptions = computed(() => {
         subtitle: t("models.kvOptSeal4Sub"),
       },
       {
+        value: "seal3",
+        label: "SealKV 3-bit",
+        subtitle: t("models.kvOptSeal3Sub"),
+      },
+      {
         value: "seal2",
         label: "SealKV 2-bit",
         subtitle: t("models.kvOptSeal2Sub"),
       },
     );
+  } else if (eff === "strata") {
+    base.push({
+      value: "q4_0",
+      label: "Q4_0",
+      subtitle: t("models.kvOptQ4Sub"),
+    });
   } else if (eff === "llama_cpp") {
     base.push({
       value: "q4_0",
@@ -281,11 +303,15 @@ const kvHelpItems = computed<ColabOneHelpBadgeItem[]>(() => {
         desc: t("models.kvHelpSeal4Desc"),
       },
       {
+        label: "SealKV 3-bit",
+        desc: t("models.kvHelpSeal3Desc"),
+      },
+      {
         label: "SealKV 2-bit",
         desc: t("models.kvHelpSeal2Desc"),
       },
     );
-  } else if (eff === "llama_cpp") {
+  } else if (eff === "llama_cpp" || eff === "strata") {
     items.push({
       label: "Q4_0",
       desc: t("models.kvHelpQ4Desc"),
@@ -304,7 +330,22 @@ function sanitizeOptionsForEngine(nextEngine: ColabOneEngineChoice) {
     if (props.speculativeMode === "dflash2") {
       emit("update:speculativeMode", "auto");
     }
-    if (props.kvCacheMode === "seal4" || props.kvCacheMode === "seal2") {
+    if (
+      props.kvCacheMode === "seal4" ||
+      props.kvCacheMode === "seal3" ||
+      props.kvCacheMode === "seal2"
+    ) {
+      emit("update:kvCacheMode", "auto");
+    }
+  } else if (nextEngine === "strata") {
+    if (props.speculativeMode === "dflash2" || props.speculativeMode === "mtp") {
+      emit("update:speculativeMode", "auto");
+    }
+    if (
+      props.kvCacheMode === "seal4" ||
+      props.kvCacheMode === "seal3" ||
+      props.kvCacheMode === "seal2"
+    ) {
       emit("update:kvCacheMode", "auto");
     }
   } else if (nextEngine === "seppia") {
@@ -314,6 +355,7 @@ function sanitizeOptionsForEngine(nextEngine: ColabOneEngineChoice) {
   } else if (nextEngine === "sglang") {
     if (
       props.kvCacheMode === "seal4" ||
+      props.kvCacheMode === "seal3" ||
       props.kvCacheMode === "seal2" ||
       props.kvCacheMode === "q4_0"
     ) {
@@ -506,14 +548,27 @@ function setTemp(raw: unknown) {
           :color="
             engineRecommendation.effective_engine === 'seppia'
               ? 'magenta'
-              : engineRecommendation.effective_engine === 'sglang'
-                ? 'cyan'
-                : 'blue'
+              : engineRecommendation.effective_engine === 'strata'
+                ? 'green'
+                : engineRecommendation.effective_engine === 'sglang'
+                  ? 'cyan'
+                  : 'blue'
           "
           :bordered="false"
           class="co-engine-pill"
         >
           {{ engineRecommendation.engine_label }}
+        </ATag>
+        <ATag
+          v-if="
+            engineRecommendation.effective_engine === 'strata' &&
+            engineRecommendation.tuning.strata_ple_io === 'direct'
+          "
+          color="lime"
+          :bordered="false"
+          class="co-engine-pill"
+        >
+          {{ t("models.engineTagPleDirect") }}
         </ATag>
         <ATag
           v-if="engineRecommendation.tuning.attention_backend === 'fa3'"
@@ -552,6 +607,7 @@ function setTemp(raw: unknown) {
           {{ t("api.engineMoeCacheTag", { mib: engineRecommendation.moe_cache_mib }) }}
         </ATag>
         <ATag
+          v-if="engineRecommendation.estimated_tps"
           :color="
             engineRecommendation.speed_tier === 'ultra'
               ? 'success'
@@ -582,7 +638,10 @@ function setTemp(raw: unknown) {
       <div class="co-engine-advisor-reason">
         {{ engineRecommendation.reason }}
       </div>
-      <div class="co-engine-advisor-precision">
+      <div
+        v-if="engineRecommendation.precision_note"
+        class="co-engine-advisor-precision"
+      >
         {{ engineRecommendation.precision_note }}
       </div>
       <div
@@ -619,15 +678,29 @@ function setTemp(raw: unknown) {
           <template #message>
             <div class="co-engine-warning-body">
               <span class="co-engine-warning-text">{{ warn.message }}</span>
-              <AButton
-                v-if="warn.action"
-                type="link"
-                size="small"
-                class="co-engine-warning-action"
-                @click="applyEngineWarningAction(warn.action)"
+              <div
+                v-if="warn.action || warn.secondary_action"
+                class="co-engine-warning-actions"
               >
-                {{ warn.action.label }}
-              </AButton>
+                <AButton
+                  v-if="warn.action"
+                  type="link"
+                  size="small"
+                  class="co-engine-warning-action"
+                  @click="applyEngineWarningAction(warn.action)"
+                >
+                  {{ warn.action.label }}
+                </AButton>
+                <AButton
+                  v-if="warn.secondary_action"
+                  type="link"
+                  size="small"
+                  class="co-engine-warning-action"
+                  @click="applyEngineWarningAction(warn.secondary_action)"
+                >
+                  {{ warn.secondary_action.label }}
+                </AButton>
+              </div>
             </div>
           </template>
         </AAlert>
@@ -1218,6 +1291,14 @@ function setTemp(raw: unknown) {
 .co-engine-warning-text {
   flex: 1 1 200px;
   min-width: 0;
+}
+
+.co-engine-warning-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .co-engine-warning-action {

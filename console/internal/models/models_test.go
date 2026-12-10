@@ -69,8 +69,8 @@ func TestValidatePresetsCatalog(t *testing.T) {
 	if err := json.Unmarshal(raw, &specs); err != nil {
 		t.Fatalf("unmarshal catalog/presets.json: %v", err)
 	}
-	if len(specs) != 6 {
-		t.Fatalf("expected 6 presets, got %d", len(specs))
+	if len(specs) != 8 {
+		t.Fatalf("expected 8 presets, got %d", len(specs))
 	}
 
 	expectedIDs := []string{
@@ -80,6 +80,8 @@ func TestValidatePresetsCatalog(t *testing.T) {
 		"glm53-flash",
 		"qwen4-35b-a3b-q8",
 		"qwen4-35b-a3b-iq4",
+		"qwen4-35b-a3b-exl3",
+		"qwen4-35b-a3b-q4xl",
 	}
 	expectedAPIIDs := []string{
 		"colabone/qwen3.8-flash-next",
@@ -88,6 +90,8 @@ func TestValidatePresetsCatalog(t *testing.T) {
 		"colabone/glm-5.3-flash",
 		"colabone/qwen4-35b-a3b-q8",
 		"colabone/qwen4-35b-a3b-iq4",
+		"colabone/qwen4-35b-a3b-exl3",
+		"colabone/qwen4-35b-a3b-q4xl",
 	}
 	expectedOwners := []string{
 		"huihui-ai",
@@ -95,6 +99,8 @@ func TestValidatePresetsCatalog(t *testing.T) {
 		"0bserverx",
 		"GCSA-AiLab",
 		"unsloth",
+		"unsloth",
+		"Mia-AiLab",
 		"unsloth",
 	}
 
@@ -1660,5 +1666,13 @@ func TestSafetensorsValidationAndResolveImport(t *testing.T) {
 	}
 	if len(resolved.Files) != 4 {
 		t.Fatalf("expected 4 files (2 shards + 2 configs), got %d", len(resolved.Files))
+	}
+
+	// Strata engine + seal3 KV cache mode validate cleanly.
+	strataSpec := makeTestSpec()
+	strataSpec.Engine = "strata"
+	strataSpec.KvCacheMode = "seal3"
+	if err := strataSpec.Validate(); err != nil {
+		t.Fatalf("expected strata + seal3 to validate, got %v", err)
 	}
 }

@@ -108,7 +108,7 @@
     "id": "qwen4-35b-a3b-q8",
     "api_id": "colabone/qwen4-35b-a3b-q8",
     "name": "Qwen4-35B-A3B (Q8_0 精度优先)",
-    "description": "35B-A3B MoE + 20B PLE / Q8_0 / 40G+ 全显存极速 · 24G llama.cpp 精度优先",
+    "description": "35B-A3B MoE + 20B PLE / Q8_0 / 40G+ 全显存极速 · 24G Strata 零内存 PLE / llama.cpp",
     "min_vram_mib": 0,
     "context_length": 32768,
     "files": [
@@ -152,6 +152,223 @@
         "repo": "unsloth/Qwen4-35B-A3B-GGUF",
         "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
         "path": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+        "size": 11520258240,
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+        "role": "shard"
+      }
+    ],
+    "source": "colab-gpu-llm-service",
+    "temperature": 0.7
+  },
+  {
+    "id": "qwen4-35b-a3b-exl3",
+    "api_id": "colabone/qwen4-35b-a3b-exl3",
+    "name": "Qwen4-35B-A3B (EXL3 4bpw · 24G 近无损全显存)",
+    "description": "35B-A3B MoE + 20B BF16 PLE / EXL3 4.0bpw / 18.5G 显存近 BF16 无损 (+0.07% PPL) + Seppia DFlash2",
+    "min_vram_mib": 20000,
+    "context_length": 131072,
+    "format": "safetensors",
+    "files": [
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "model-00001-of-00014.safetensors",
+        "size": 4480102608,
+        "sha256": "d3eeba1cbdecadf71c75331f89aff957f30529c26be0193c35833e8b8e0723f9",
+        "role": "model"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "model-00002-of-00014.safetensors",
+        "size": 4480102624,
+        "sha256": "62f9da2991deecb2816b5ef13f36d95da6f4ee8f68220beee0293e65161e6a68",
+        "role": "shard"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "model-00003-of-00014.safetensors",
+        "size": 4480102624,
+        "sha256": "732ae7f7a34d4f24ca3bde02e83b09991ddfa9cfcf25fc40bfce30b9e93f5168",
+        "role": "shard"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "model-00004-of-00014.safetensors",
+        "size": 4480102624,
+        "sha256": "4b5b1f86ac72873541415650ffb88d72745b5371bb825b7048fa0b9e0dad4abe",
+        "role": "shard"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "model-00005-of-00014.safetensors",
+        "size": 4480102624,
+        "sha256": "0e14fe5d47dc22822b90387cb30b8d6b52cb6998f1fdbaa1fe9fbfafad94ec60",
+        "role": "shard"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "model-00006-of-00014.safetensors",
+        "size": 4480102624,
+        "sha256": "bbcf5b6e2cc51d4c047a0c9eb3f4fa929378c8a25f0ead1cd7cf84a755370e62",
+        "role": "shard"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "model-00007-of-00014.safetensors",
+        "size": 4480102624,
+        "sha256": "0e4837092aa8cd0bc8cbf21a4ddc5f7d69817505652e593b0502e95d56bfb319",
+        "role": "shard"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "model-00008-of-00014.safetensors",
+        "size": 4480102632,
+        "sha256": "1b3acf8b8ccaa525e414d7b166ac74e03f657ad8486fd77068bccf2fb3792b12",
+        "role": "shard"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "model-00009-of-00014.safetensors",
+        "size": 4480119152,
+        "sha256": "e3b0e782e062bf12c1ba74395fd27449a529b75865dcfeda1ba1c1ff27f29779",
+        "role": "shard"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "model-00010-of-00014.safetensors",
+        "size": 4498115452,
+        "sha256": "b4a49f39197a32058915a847814ad691877e209de6a95b7c0ddfb885987e0712",
+        "role": "shard"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "model-00011-of-00014.safetensors",
+        "size": 4503660964,
+        "sha256": "f41aa51e79e900113849eab417e32834fee3868fe88003fb00ba6ebafda6966d",
+        "role": "shard"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "model-00012-of-00014.safetensors",
+        "size": 4490314324,
+        "sha256": "caa5c26c8b16e8e61d78ce35f163c0c694e82d0656b475499571a8334943bbe5",
+        "role": "shard"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "model-00013-of-00014.safetensors",
+        "size": 4503618872,
+        "sha256": "09c37b7c1ae975d027b6ea7b48e9815af955695abfad3b416a3c396a7e8e537d",
+        "role": "shard"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "model-00014-of-00014.safetensors",
+        "size": 3563044712,
+        "sha256": "bdddb5cf6715bd7aac0e14602838cadf2518ed49d21d5bb917f5d4cb75313893",
+        "role": "shard"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "model.safetensors.index.json",
+        "size": 13284601,
+        "sha256": "23dff60f4722c84275d54db205db6b7560ef9aa6a96167e792715b4fc19076a1",
+        "role": "config"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "tokenizer.json",
+        "size": 13305274,
+        "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+        "role": "config"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "config.json",
+        "size": 4611,
+        "sha256": "0f9f2dbef4907d74c0ae547a98e60ca5d82817bd8449b95ab0d18c34145c557b",
+        "role": "config"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "generation_config.json",
+        "size": 201,
+        "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+        "role": "config"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "tokenizer_config.json",
+        "size": 7334,
+        "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+        "role": "config"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "chat_template.jinja",
+        "size": 11897,
+        "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
+        "role": "config"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "preprocessor_config.json",
+        "size": 476,
+        "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b",
+        "role": "config"
+      },
+      {
+        "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+        "revision": "9db95bc0262e15e2eb0d1efe5330fbe5aebd86b1",
+        "path": "video_preprocessor_config.json",
+        "size": 471,
+        "sha256": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a",
+        "role": "config"
+      }
+    ],
+    "source": "colab-gpu-llm-service",
+    "temperature": 0.7
+  },
+  {
+    "id": "qwen4-35b-a3b-q4xl",
+    "api_id": "colabone/qwen4-35b-a3b-q4xl",
+    "name": "Qwen4-35B-A3B (UD-Q4_K_XL · 24G 高精度)",
+    "description": "35B-A3B MoE + 20B PLE / UD-Q4_K_XL / 24G 高常驻 Seppia 快核 · 10.7G 轻量 PLE",
+    "min_vram_mib": 0,
+    "context_length": 65536,
+    "files": [
+      {
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "size": 24719106144,
+        "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
+        "role": "model"
+      },
+      {
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
         "size": 11520258240,
         "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
         "role": "shard"
