@@ -5763,7 +5763,7 @@ test("fullscreen widescreen layout aligns navbar, status bar and cards across al
     innerWidth: 840,
     centeredDelta: 0,
     listCount: 8,
-    rowCounts: [4, 6, 5, 4, 1, 1, 3, 1],
+    rowCounts: [4, 7, 5, 4, 1, 1, 3, 1],
   });
 
   // Verify segmented control icons & labels stay vertically centered inside their pills (Theme + Motion controls)
@@ -14161,7 +14161,7 @@ test("multi-engine advisor recommends Seppia on L4, supports Safetensors Hub fil
       total_mib: 23034,
       used_mib: 400,
     };
-    state.runtime.loaded_model = "qwen4-35b-a3b-q8";
+    state.runtime.loaded_model = "qwen4-35b-a3b-iq4";
     state.runtime.llm_engine = {
       id: "seppia",
       label: "Seppia",
@@ -14172,18 +14172,18 @@ test("multi-engine advisor recommends Seppia on L4, supports Safetensors Hub fil
       fallback_reason: "",
     };
     state.models.unshift({
-      id: "qwen4-35b-a3b-q8",
-      api_id: "colabone/qwen4-35b-a3b-q8",
-      name: "Qwen4-35B-A3B (Q8_0 精度优先)",
-      description: "35B-A3B MoE + 20B PLE / Q8_0 / Seppia DFlash2 热专家缓存",
-      min_vram_mib: 16000,
+      id: "qwen4-35b-a3b-iq4",
+      api_id: "colabone/qwen4-35b-a3b-iq4",
+      name: "Qwen4-35B-A3B (UD-IQ4_XS 24G 极速全显存)",
+      description: "35B-A3B MoE + 20B PLE / UD-IQ4_XS / 24G 全显存 Seppia + DFlash2",
+      min_vram_mib: 0,
       context_length: 16384,
       temperature: 0.7,
       format: "gguf",
       engine: "auto",
       speculative_mode: "auto",
       kv_cache_mode: "auto",
-      size: 36_200_000_000,
+      size: 31_176_420_128,
       downloaded: true,
       loaded: true,
       common: true,
@@ -14191,16 +14191,16 @@ test("multi-engine advisor recommends Seppia on L4, supports Safetensors Hub fil
         {
           repo: "unsloth/Qwen4-35B-A3B-GGUF",
           revision: "a".repeat(40),
-          path: "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
-          size: 23_200_000_000,
+          path: "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+          size: 19_656_161_888,
           sha256: "b".repeat(64),
           role: "model",
         },
         {
           repo: "unsloth/Qwen4-35B-A3B-GGUF",
           revision: "a".repeat(40),
-          path: "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
-          size: 13_000_000_000,
+          path: "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+          size: 11_520_258_240,
           sha256: "c".repeat(64),
           role: "shard",
         },
@@ -14250,6 +14250,7 @@ test("multi-engine advisor recommends Seppia on L4, supports Safetensors Hub fil
     .filter({ hasText: "推理引擎怎么选？" });
   await expect(enginePopover).toBeVisible();
   await expect(enginePopover).toContainText("Seppia");
+  await expect(enginePopover).toContainText("Strata");
   await expect(enginePopover).toContainText("SGLang");
   await expect(enginePopover).toContainText("llama.cpp");
 
@@ -14290,20 +14291,20 @@ test("first-principles physical VRAM preview accurately sizes 256K/512K/1M KV, s
     };
     state.runtime.capabilities = ["basic_runtime"];
     state.runtime.upgrade_available = true;
-    state.runtime.loaded_model = "qwen4-35b-a3b-q8";
+    state.runtime.loaded_model = "qwen4-35b-a3b-iq4";
     state.models.unshift({
-      id: "qwen4-35b-a3b-q8",
-      api_id: "colabone/qwen4-35b-a3b-q8",
-      name: "Qwen4-35B-A3B (Q8_0 精度优先)",
-      description: "35B-A3B MoE + 20B PLE / Q8_0 / Seppia DFlash2 热专家缓存",
-      min_vram_mib: 16000,
+      id: "qwen4-35b-a3b-iq4",
+      api_id: "colabone/qwen4-35b-a3b-iq4",
+      name: "Qwen4-35B-A3B (UD-IQ4_XS 24G 极速全显存)",
+      description: "35B-A3B MoE + 20B PLE / UD-IQ4_XS / 24G 全显存 Seppia + DFlash2",
+      min_vram_mib: 0,
       context_length: 8192,
       temperature: 0.7,
       format: "gguf",
       engine: "auto",
       speculative_mode: "auto",
       kv_cache_mode: "auto",
-      size: 36_200_000_000,
+      size: 31_176_420_128,
       downloaded: true,
       loaded: true,
       common: true,
@@ -14311,16 +14312,16 @@ test("first-principles physical VRAM preview accurately sizes 256K/512K/1M KV, s
         {
           repo: "unsloth/Qwen4-35B-A3B-GGUF",
           revision: "a".repeat(40),
-          path: "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
-          size: 23_200_000_000,
+          path: "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+          size: 19_656_161_888,
           sha256: "b".repeat(64),
           role: "model",
         },
         {
           repo: "unsloth/Qwen4-35B-A3B-GGUF",
           revision: "a".repeat(40),
-          path: "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
-          size: 13_000_000_000,
+          path: "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+          size: 11_520_258_240,
           sha256: "c".repeat(64),
           role: "shard",
         },
@@ -14341,6 +14342,11 @@ test("first-principles physical VRAM preview accurately sizes 256K/512K/1M KV, s
   await expect(cfg.locator(".co-param-vram-delta")).not.toContainText("77.");
   await expect(cfg.locator(".co-param-effect-vram")).toContainText("Host PLE");
   await expect(cfg.locator(".co-param-legacy-ctx-alert")).toHaveCount(0);
+
+  // 1b. Clicking 512K smoothly steps down to SealKV 3-bit before 1M SealKV 2-bit.
+  await cfg.getByRole("button", { name: "512K", exact: true }).click();
+  await expect(cfg.locator(".co-param-live-note")).toContainText("38 万");
+  await expect(cfg.locator(".co-param-vram-delta")).toContainText("SealKV 3-bit");
 
   // 2. Clicking 1M switches to SealKV 2-bit (~3.3 GB delta), shows 1M (not 1024K), shows L4 prefill notice & legacy upgrade warning.
   await cfg.getByRole("button", { name: "1M", exact: true }).click();
