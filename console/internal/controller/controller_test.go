@@ -10949,3 +10949,31 @@ func TestAutoStartPublicAPIAfterModelLoad(t *testing.T) {
 		t.Fatalf("expected 0 start calls when public_api vault config is missing, got %d", atomic.LoadInt32(&uncfgStartCalls))
 	}
 }
+
+func TestEffectiveMonitorWaitAcceleratesDuringActiveDownloads(t *testing.T) {
+	h := newTestHarness(t, false)
+	h.ctrl.monitorInterval = 2 * time.Second
+	if got := h.ctrl.effectiveMonitorWait(); got != 2*time.Second {
+		t.Fatalf("expected idle monitor wait 2s, got %v", got)
+	}
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state": "ready",
+			"tasks": []any{
+				map[string]any{
+					"id":    "dl-1",
+					"kind":  "download",
+					"state": "running",
+					"download": map[string]any{
+						"phase":            "downloading",
+						"downloaded_bytes": 1024,
+						"total_bytes":      4096,
+					},
+				},
+			},
+		},
+	})
+	if got := h.ctrl.effectiveMonitorWait(); got != 800*time.Millisecond {
+		t.Fatalf("expected accelerated download monitor wait 800ms, got %v", got)
+	}
+}

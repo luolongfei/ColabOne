@@ -1925,6 +1925,51 @@ input.co-privacy-masked-input.is-peeking.ant-input {
   gap: 4px;
 }
 
+.co-verify-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px 2px 7px;
+  border-radius: var(--co-radius-pill);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--co-success-text);
+  background: var(--co-success-bg);
+  border: 1px solid var(--co-success-border);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.co-verify-badge.is-compact {
+  padding: 1px 7px 1px 6px;
+  font-size: 11px;
+  gap: 4px;
+}
+
+.co-verify-badge-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--co-success);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--co-success) 55%, transparent);
+  animation: co-verify-pulse 1.8s ease-out infinite;
+  flex-shrink: 0;
+}
+
+@keyframes co-verify-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--co-success) 55%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 5px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+:root[data-motion="reduce"] .co-verify-badge-dot,
 :root[data-motion="reduce"] .co-sk-reveal,
 :root[data-motion="reduce"] .co-select-overflow-tooltip.is-positioned.is-top,
 :root[data-motion="reduce"] .co-select-overflow-tooltip.is-positioned.is-bottom {

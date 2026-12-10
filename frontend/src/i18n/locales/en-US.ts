@@ -762,6 +762,7 @@ export const enUSMessages: ColabOneMessages = {
   "device.footerDriveOff":
     "Without Drive mounted, releasing an instance clears unexported files. Export first or enable auto-mount in Settings.",
   "device.downloadVerifying": "Verifying SHA-256",
+  "device.downloadVerifyingCount": "Verified {done}/{total}",
   "device.downloadEta": "ETA {eta}",
   "device.downloadEtaVerifying": "ETA {eta} · Verifying {count}",
   "device.downloadMeta": "{conns} conns · File {idx}/{total}",

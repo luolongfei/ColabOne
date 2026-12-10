@@ -2330,11 +2330,14 @@ const dockTaskMiniSecondary = computed(() => {
   }
   return dockTaskCompactElapsedLabel.value || "";
 });
+const dockTaskIsVerifying = computed(
+  () => dockTask.value?.download?.phase === "verifying",
+);
 const dockTaskDownloadEtaText = computed(() => {
   const dl = dockTask.value?.download;
   if (!dl) return "";
   if (dl.phase === "verifying") {
-    return t("device.downloadVerifying");
+    return "";
   }
   const eta = duration(dl.eta_seconds);
   const verifyingCount =
@@ -2349,6 +2352,19 @@ const dockTaskDownloadEtaText = computed(() => {
 const dockTaskDownloadMetaText = computed(() => {
   const dl = dockTask.value?.download;
   if (!dl) return "";
+  const completedFiles =
+    typeof dl.completed_files === "number" && Number.isFinite(dl.completed_files)
+      ? Math.max(0, Math.floor(dl.completed_files))
+      : 0;
+  if (dl.phase === "verifying") {
+    if (dl.file_count > 1) {
+      return t("device.downloadVerifyingCount", {
+        done: completedFiles,
+        total: dl.file_count,
+      });
+    }
+    return "";
+  }
   const conns = `${dl.connections}/${dl.threads}`;
   const backendTag =
     dl.backend === "xet"
@@ -2360,10 +2376,6 @@ const dockTaskDownloadMetaText = computed(() => {
   const activeFiles =
     typeof dl.active_files === "number" && Number.isFinite(dl.active_files)
       ? Math.max(0, Math.floor(dl.active_files))
-      : 0;
-  const completedFiles =
-    typeof dl.completed_files === "number" && Number.isFinite(dl.completed_files)
-      ? Math.max(0, Math.floor(dl.completed_files))
       : 0;
   if (activeFiles > 1 && dl.file_count > 1) {
     return (
@@ -10449,7 +10461,16 @@ onUnmounted(() => {
                 </span>
                 <span class="co-task-mini-meta">
                   <span
-                    v-if="dockTaskMiniSecondary"
+                    v-if="dockTaskIsVerifying"
+                    class="co-verify-badge is-compact"
+                    data-testid="dock-task-mini-stat"
+                  >
+                    <span class="co-verify-badge-dot" aria-hidden="true" />
+                    <PhShieldCheck :size="12" weight="fill" aria-hidden="true" />
+                    <span>{{ t("device.downloadVerifying") }}</span>
+                  </span>
+                  <span
+                    v-else-if="dockTaskMiniSecondary"
                     class="co-task-mini-stat co-tabular"
                     data-testid="dock-task-mini-stat"
                   >
@@ -10533,7 +10554,16 @@ onUnmounted(() => {
                   </span>
                 </div>
                 <div v-if="dockTask && dockTask.download" class="co-download-stats">
-                  <b class="co-tabular">
+                  <span
+                    v-if="dockTaskIsVerifying"
+                    class="co-verify-badge"
+                    data-testid="dock-download-verify-badge"
+                  >
+                    <span class="co-verify-badge-dot" aria-hidden="true" />
+                    <PhShieldCheck :size="13" weight="fill" aria-hidden="true" />
+                    <span>{{ t("device.downloadVerifying") }}</span>
+                  </span>
+                  <b v-else class="co-tabular">
                     {{
                       typeof dockTask.download.speed_bps === "number" &&
                       Number.isFinite(dockTask.download.speed_bps) &&
@@ -10546,10 +10576,10 @@ onUnmounted(() => {
                     {{ bytes(dockTask.download.downloaded_bytes) }} /
                     {{ bytes(dockTask.download.total_bytes) }}
                   </span>
-                  <span>
+                  <span v-if="dockTaskDownloadEtaText">
                     {{ dockTaskDownloadEtaText }}
                   </span>
-                  <span class="co-tabular">
+                  <span v-if="dockTaskDownloadMetaText" class="co-tabular">
                     {{ dockTaskDownloadMetaText }}
                   </span>
                 </div>

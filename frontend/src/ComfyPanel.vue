@@ -846,22 +846,29 @@ const comfyTaskDownloadSummary = computed(() => {
       ? Math.max(0, Math.floor(dl.completed_files))
       : 0;
   const backendTag =
-    dl.backend === "xet"
-      ? t("device.downloadBackendXet")
-      : dl.backend === "mixed"
-        ? t("device.downloadBackendMixed")
-        : "";
+    dl.phase === "verifying"
+      ? ""
+      : dl.backend === "xet"
+        ? t("device.downloadBackendXet")
+        : dl.backend === "mixed"
+          ? t("device.downloadBackendMixed")
+          : "";
   const baseCounter =
     dl.file_count && dl.file_count > 1
-      ? activeFiles > 1
-        ? t("device.downloadParallelBadge", {
-            active: activeFiles,
+      ? dl.phase === "verifying"
+        ? t("device.downloadVerifyingCount", {
             done: completedFiles,
             total: dl.file_count,
           })
-        : dl.file_index
-          ? `${dl.file_index}/${dl.file_count}`
-          : ""
+        : activeFiles > 1
+          ? t("device.downloadParallelBadge", {
+              active: activeFiles,
+              done: completedFiles,
+              total: dl.file_count,
+            })
+          : dl.file_index
+            ? `${dl.file_index}/${dl.file_count}`
+            : ""
       : "";
   const fileCounter =
     backendTag && baseCounter

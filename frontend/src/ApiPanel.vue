@@ -48,6 +48,7 @@ import {
   PhKey,
   PhPencilSimple,
   PhPlay,
+  PhShieldCheck,
   PhSlidersHorizontal,
   PhSpeedometer,
   PhStop,
@@ -1310,6 +1311,18 @@ onUnmounted(() => {
                       : t("api.loadingModelGeneric")
                 }}
               </strong>
+              <span
+                v-if="
+                  activeModelTask.kind === 'download' &&
+                  activeModelTask.download?.phase === 'verifying'
+                "
+                class="co-verify-badge is-compact"
+                data-testid="api-model-verify-badge"
+              >
+                <span class="co-verify-badge-dot" aria-hidden="true" />
+                <PhShieldCheck :size="12" weight="fill" aria-hidden="true" />
+                <span>{{ t("device.downloadVerifying") }}</span>
+              </span>
               <ATag color="processing" class="co-api-model-tag">
                 {{
                   activeModelTask.kind === "download"

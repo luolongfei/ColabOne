@@ -31,6 +31,7 @@ import {
   PhPlay,
   PhPushPin,
   PhPushPinSlash,
+  PhShieldCheck,
   PhSlidersHorizontal,
   PhStop,
   PhTrash,
@@ -1753,65 +1754,98 @@ onUnmounted(() => {
                 </span>
                 <span
                   v-if="modelRunningTask(model)!.download"
-                  class="co-tabular co-muted"
+                  class="co-tabular co-muted co-model-dl-stats"
                 >
                   <template
                     v-if="
-                      modelRunningTask(model)!.download!.backend === 'xet' ||
-                      modelRunningTask(model)!.download!.backend === 'mixed'
+                      modelRunningTask(model)!.download!.phase === 'verifying'
                     "
                   >
-                    {{
-                      modelRunningTask(model)!.download!.backend === "xet"
-                        ? t("device.downloadBackendXet")
-                        : t("device.downloadBackendMixed")
-                    }}
-                    ·
+                    <span class="co-verify-badge is-compact">
+                      <span class="co-verify-badge-dot" aria-hidden="true" />
+                      <PhShieldCheck :size="12" weight="fill" aria-hidden="true" />
+                      <span>{{ t("device.downloadVerifying") }}</span>
+                    </span>
+                    <span>
+                      {{
+                        bytes(modelRunningTask(model)!.download!.downloaded_bytes)
+                      }}
+                      /
+                      {{ bytes(modelRunningTask(model)!.download!.total_bytes) }}
+                    </span>
+                    <span
+                      v-if="modelRunningTask(model)!.download!.file_count > 1"
+                    >
+                      ·
+                      {{
+                        t("device.downloadVerifyingCount", {
+                          done:
+                            modelRunningTask(model)!.download!.completed_files ||
+                            0,
+                          total: modelRunningTask(model)!.download!.file_count,
+                        })
+                      }}
+                    </span>
                   </template>
-                  {{
-                    downloadSpeedMib(
-                      modelRunningTask(model)!.download!.speed_bps,
-                    )
-                  }}
-                  MiB/s ·
-                  {{
-                    bytes(modelRunningTask(model)!.download!.downloaded_bytes)
-                  }}
-                  /
-                  {{ bytes(modelRunningTask(model)!.download!.total_bytes) }}
-                  <template
-                    v-if="
-                      (modelRunningTask(model)!.download!.active_files || 0) >
-                        1 && modelRunningTask(model)!.download!.file_count > 1
-                    "
-                  >
-                    ·
+                  <template v-else>
+                    <template
+                      v-if="
+                        modelRunningTask(model)!.download!.backend === 'xet' ||
+                        modelRunningTask(model)!.download!.backend === 'mixed'
+                      "
+                    >
+                      {{
+                        modelRunningTask(model)!.download!.backend === "xet"
+                          ? t("device.downloadBackendXet")
+                          : t("device.downloadBackendMixed")
+                      }}
+                      ·
+                    </template>
                     {{
-                      t("device.downloadParallelBadge", {
-                        active:
-                          modelRunningTask(model)!.download!.active_files || 0,
-                        done:
-                          modelRunningTask(model)!.download!.completed_files ||
-                          0,
-                        total: modelRunningTask(model)!.download!.file_count,
-                      })
-                    }}
-                  </template>
-                  <template
-                    v-if="
-                      modelRunningTask(model)!.download!.eta_seconds !== null &&
-                      Number.isFinite(
-                        modelRunningTask(model)!.download!.eta_seconds,
+                      downloadSpeedMib(
+                        modelRunningTask(model)!.download!.speed_bps,
                       )
-                    "
-                  >
-                    {{
-                      t("models.etaRemaining", {
-                        eta: duration(
-                          modelRunningTask(model)!.download!.eta_seconds,
-                        ),
-                      })
                     }}
+                    MiB/s ·
+                    {{
+                      bytes(modelRunningTask(model)!.download!.downloaded_bytes)
+                    }}
+                    /
+                    {{ bytes(modelRunningTask(model)!.download!.total_bytes) }}
+                    <template
+                      v-if="
+                        (modelRunningTask(model)!.download!.active_files || 0) >
+                          1 && modelRunningTask(model)!.download!.file_count > 1
+                      "
+                    >
+                      ·
+                      {{
+                        t("device.downloadParallelBadge", {
+                          active:
+                            modelRunningTask(model)!.download!.active_files || 0,
+                          done:
+                            modelRunningTask(model)!.download!.completed_files ||
+                            0,
+                          total: modelRunningTask(model)!.download!.file_count,
+                        })
+                      }}
+                    </template>
+                    <template
+                      v-if="
+                        modelRunningTask(model)!.download!.eta_seconds !== null &&
+                        Number.isFinite(
+                          modelRunningTask(model)!.download!.eta_seconds,
+                        )
+                      "
+                    >
+                      {{
+                        t("models.etaRemaining", {
+                          eta: duration(
+                            modelRunningTask(model)!.download!.eta_seconds,
+                          ),
+                        })
+                      }}
+                    </template>
                   </template>
                 </span>
               </div>
@@ -2655,6 +2689,13 @@ onUnmounted(() => {
     flex-wrap: wrap;
     justify-content: flex-end;
   }
+}
+
+.co-model-dl-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 @media (max-width: 560px) {

@@ -758,6 +758,7 @@ export const koKRMessages: ColabOneMessages = {
   "device.footerDriveOff":
     "드라이브 미마운트 상태에서는 인스턴스 해제 시 내보내지 않은 파일이 삭제됩니다. 먼저 내보내거나 설정에서 자동 마운트를 켜세요.",
   "device.downloadVerifying": "SHA-256 무결성 검증 중",
+  "device.downloadVerifyingCount": "검증 완료 {done}/{total}",
   "device.downloadEta": "예상 남은 시간 {eta}",
   "device.downloadEtaVerifying": "예상 남은 시간 {eta} · 검증 중 {count}개",
   "device.downloadMeta": "연결 {conns}개 · 파일 {idx}/{total}",

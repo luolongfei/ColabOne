@@ -2013,3 +2013,232 @@ def test_mixed_xet_and_http_sibling_failure_aborts_xet_cleanly_without_hanging(
         srv.shutdown()
         th.join()
         srv.server_close()
+
+
+def test_xet_file_download_group_reports_early_wire_transfer_speed_and_progress_before_disk_flush(
+    tmp_path, monkeypatch
+):
+    """During initial XORB buffer warmup (total_bytes_completed == 0, total_transfer_bytes_completed > 0),
+    live speed and downloaded bytes must advance immediately without double-counting once disk writes land."""
+    import types
+    from pathlib import Path
+    from server import download as dl_mod
+    from server.download import (
+        ColabOneDownloadItem,
+        ColabOneXetConnectionInfo,
+        download_files_parallel,
+    )
+
+    p1 = bytes((i * 19 + 1) % 256 for i in range(512 * 1024))
+    p2 = bytes((i * 37 + 3) % 256 for i in range(512 * 1024))
+    hash_a = "d" * 64
+    hash_b = "e" * 64
+    payloads = {hash_a: p1, hash_b: p2}
+    total_sz = len(p1) + len(p2)
+
+    class FakeGroupReport:
+        def __init__(self, done: int, total: int, xfer_done: int, xfer_total: int):
+            self.total_bytes_completed = done
+            self.total_bytes = total
+            self.total_transfer_bytes_completed = xfer_done
+            self.total_transfer_bytes = xfer_total
+
+    class FakeItemReport:
+        def __init__(self, done: int, name: str, total: int):
+            self.bytes_completed = done
+            self.item_name = name
+            self.total_bytes = total
+
+    warmup_seen = threading.Event()
+    release_flush = threading.Event()
+    flush_seen = threading.Event()
+    release_finish = threading.Event()
+    obs_warmup: dict[str, float | int] = {}
+    obs_flush: dict[str, float | int] = {}
+
+    class FakeHandle:
+        def __init__(self, uid: str, done_evt: threading.Event):
+            self._uid = uid
+            self._done = done_evt
+
+        def task_id(self) -> str:
+            return self._uid
+
+        def result(self):
+            self._done.wait(timeout=5.0)
+            return None
+
+    class FakeGroup:
+        def __init__(self, progress_callback=None, **_kwargs):
+            self._cb = progress_callback
+            self._entries: list[tuple[str, str, str, int, threading.Event]] = []
+
+        def start_download_file(self, info, dest_path: str):
+            uid = f"UniqueId({len(self._entries) + 1})"
+            ev = threading.Event()
+            self._entries.append((uid, info.hash, dest_path, info.file_size, ev))
+            return FakeHandle(uid, ev)
+
+        def wait_to_finish(self):
+            assert self._cb is not None
+            e1, e2 = self._entries
+            # Phase 1: hf_xet has only fetched the first 256 KiB reconstruction batch
+            # (total_transfer_bytes == 256 KiB << total_bytes == 1024 KiB) and received
+            # 128 KiB over the wire into Rust's buffer while 0 bytes flushed to disk yet.
+            # Progress MUST report exact raw 128 KiB (12.5%), NOT inflate to 50%!
+            self._cb(
+                FakeGroupReport(0, total_sz, 128 * 1024, 256 * 1024),
+                {
+                    e1[0]: FakeItemReport(0, e1[2], e1[3]),
+                    e2[0]: FakeItemReport(0, e2[2], e2[3]),
+                },
+            )
+            warmup_seen.set()
+            assert release_flush.wait(timeout=5.0)
+
+            # Phase 2: 256 KiB flushed to disk on file 1 while 512 KiB total received over wire.
+            self._cb(
+                FakeGroupReport(256 * 1024, total_sz, 512 * 1024, total_sz),
+                {
+                    e1[0]: FakeItemReport(256 * 1024, e1[2], e1[3]),
+                    e2[0]: FakeItemReport(0, e2[2], e2[3]),
+                },
+            )
+            flush_seen.set()
+            assert release_finish.wait(timeout=5.0)
+
+            for uid, fh, dest, _sz, ev in self._entries:
+                Path(dest).write_bytes(payloads[fh])
+                ev.set()
+            self._cb(
+                FakeGroupReport(total_sz, total_sz, total_sz, total_sz),
+                {
+                    e1[0]: FakeItemReport(e1[3], e1[2], e1[3]),
+                    e2[0]: FakeItemReport(e2[3], e2[2], e2[3]),
+                },
+            )
+
+        def abort(self):
+            release_flush.set()
+            release_finish.set()
+            for *_, ev in self._entries:
+                ev.set()
+
+    class FakeCfg:
+        def with_config(self, *_a):
+            return self
+
+    class FakeSess:
+        def __init__(self, config=None):
+            pass
+
+        def new_file_download_group(self, **kw):
+            return FakeGroup(**kw)
+
+    class FakeInfo:
+        def __init__(self, h, sz):
+            self.hash = h
+            self.file_size = sz
+
+    fake_xet = types.SimpleNamespace(
+        XetConfig=FakeCfg, XetSession=FakeSess, XetFileInfo=FakeInfo
+    )
+
+    class HubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            self.send_response(302)
+            self.send_header("X-Xet-Hash", hash_a if self.path == "/a" else hash_b)
+            self.send_header("Link", '</api/xet-read-token>; rel="xet-auth"')
+            self.send_header("Location", self.path)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), HubHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        monkeypatch.setattr(dl_mod, "_import_hf_xet", lambda: fake_xet)
+        monkeypatch.setattr(dl_mod, "_has_xet_incompatible_env", lambda env=None: False)
+        monkeypatch.setattr(
+            dl_mod,
+            "_fetch_xet_connection_info",
+            lambda _s, _r, _h: ColabOneXetConnectionInfo(
+                endpoint="https://cas.example.test",
+                access_token="tok",
+                expiration_unix_epoch=int(time.time()) + 3600,
+            ),
+        )
+        out = tmp_path / "out"
+        out.mkdir()
+        items = [
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/a",
+                headers={},
+                partial=out / "a.part",
+                target=out / "a",
+                size=len(p1),
+                sha256=hashlib.sha256(p1).hexdigest(),
+                display_name="a.gguf",
+                index=1,
+                file_count=2,
+            ),
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/b",
+                headers={},
+                partial=out / "b.part",
+                target=out / "b",
+                size=len(p2),
+                sha256=hashlib.sha256(p2).hexdigest(),
+                display_name="b.gguf",
+                index=2,
+                file_count=2,
+            ),
+        ]
+        task = ColabOneTask("download")
+        task.transfer = ColabOneTransfer(total_sz, 32)
+        task.transfer.count = 2
+
+        def _observer():
+            if warmup_seen.wait(timeout=5.0):
+                s1 = task.transfer.snapshot()
+                obs_warmup["downloaded_bytes"] = s1["downloaded_bytes"]
+                obs_warmup["speed_bps"] = s1["speed_bps"]
+                obs_warmup["progress"] = task.progress
+            release_flush.set()
+            if flush_seen.wait(timeout=5.0):
+                s2 = task.transfer.snapshot()
+                obs_flush["downloaded_bytes"] = s2["downloaded_bytes"]
+                obs_flush["speed_bps"] = s2["speed_bps"]
+                obs_flush["progress"] = task.progress
+            release_finish.set()
+
+        obs = threading.Thread(target=_observer, daemon=True)
+        obs.start()
+        download_files_parallel(
+            items,
+            task,
+            threads=32,
+            max_concurrent_files=2,
+            chunk=256 * 1024,
+            enable_xet=True,
+        )
+        obs.join(timeout=5.0)
+
+        assert obs_warmup["downloaded_bytes"] == 128 * 1024
+        assert float(obs_warmup["speed_bps"]) > 0
+        assert abs(float(obs_warmup["progress"]) - 0.125) < 1e-6
+        # When disk flush lands, total must reflect 512 KiB cleanly without double counting!
+        assert obs_flush["downloaded_bytes"] == 512 * 1024
+        assert abs(float(obs_flush["progress"]) - 0.5) < 1e-6
+        # Final received wire bytes must equal exact total_sz (zero double-counting).
+        assert task.transfer.received == total_sz
+        assert (out / "a").read_bytes() == p1
+        assert (out / "b").read_bytes() == p2
+    finally:
+        release_flush.set()
+        release_finish.set()
+        srv.shutdown()
+        th.join()
+        srv.server_close()

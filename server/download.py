@@ -439,12 +439,13 @@ def _build_xet_config(hf_xet_mod, threads: int, max_concurrent_files: int):
         ac_max = max(64, clamped_threads * 2)
         ac_init = max(16, min(clamped_threads, 24))
     else:
-        # Colab L4 / A100 / H100 (>= 50 GiB RAM): match HF_XET_HIGH_PERFORMANCE throughput tiers.
+        # Colab L4 / A100 / H100 (>= 50 GiB RAM): match HF_XET_HIGH_PERFORMANCE throughput tiers
+        # while keeping initial prefetch/fetch windows snappy so early progress starts quickly.
         buf_size = 1536 * 1024**2
         per_file = 512 * 1024**2
         buf_limit = 3072 * 1024**2
-        prefetch = 1024 * 1024**2
-        min_fetch = 1024 * 1024**2
+        prefetch = 512 * 1024**2
+        min_fetch = 512 * 1024**2
         ac_max = max(64, min(124, clamped_threads * 3))
         ac_init = max(16, min(clamped_threads, 32))
 
@@ -646,6 +647,13 @@ class ColabOneTransfer:
         self.backend = ""
         self.samples = deque([(self.started, 0)], maxlen=16384)
         self.last_report = self.started
+
+    def start_transfer_window(self) -> None:
+        with self.lock:
+            if self.received == 0:
+                now = time.monotonic()
+                self.samples.clear()
+                self.samples.append((now, 0))
 
     def wire(self, size):
         with self.lock:
@@ -1801,6 +1809,7 @@ def download_files_parallel(
     global_abort = threading.Event()
     file_downloaded: dict[int, int] = {}
     file_last_ui_sync: dict[int, float] = {}
+    group_in_flight_bytes: dict[tuple[str, str], int] = {}
     active_downloading: dict[int, ColabOneDownloadItem] = {}
     active_verifying: dict[int, ColabOneDownloadItem] = {}
     completed_files = max(0, int(completed_initial_files))
@@ -1833,10 +1842,21 @@ def download_files_parallel(
         return f"并行下载 {len(names)} 个文件 · {names[0]}、{names[1]} 等"
 
     def _sync_transfer_locked(*, update_message: bool = True) -> tuple[int, int, bool]:
-        downloaded = done_initial + sum(file_downloaded.values())
+        base_downloaded = done_initial + sum(file_downloaded.values())
         should_report = False
         sorted_active = sorted(active_downloading.values(), key=lambda it: it.index)
+        raw_in_flight = sum(group_in_flight_bytes.values())
+        if sorted_active and raw_in_flight > 0:
+            active_remaining = sum(
+                max(0, it.size - file_downloaded.get(it.index, 0))
+                for it in sorted_active
+            )
+            in_flight_extra = min(raw_in_flight, max(0, active_remaining - 1))
+        else:
+            in_flight_extra = 0
+        downloaded = base_downloaded + in_flight_extra
         with stats.lock:
+            prev_phase = stats.phase
             stats.downloaded = downloaded
             stats.active_files = len(sorted_active)
             stats.active_filenames = [it.display_name for it in sorted_active]
@@ -1848,6 +1868,8 @@ def download_files_parallel(
                 stats.backend = next(iter(used_backends))
             if sorted_active:
                 stats.phase = "downloading"
+                if prev_phase != "downloading" and stats.received == 0:
+                    stats.start_transfer_window()
                 primary = sorted_active[0]
                 stats.file = primary.display_name
                 stats.index = primary.index
@@ -1924,13 +1946,23 @@ def download_files_parallel(
         *,
         only_active: bool = False,
         queued_pool: dict[int, ColabOneDownloadItem] | None = None,
+        group_in_flight: tuple[tuple[str, str], int] | None = None,
     ) -> None:
-        if not updates:
+        if not updates and group_in_flight is None:
             return
         now = time.monotonic()
         with coord_lock:
             applied = False
             promoted = False
+            if group_in_flight is not None:
+                g_key, g_bytes = group_in_flight
+                clamped_g = max(0, int(g_bytes))
+                if group_in_flight_bytes.get(g_key, 0) != clamped_g:
+                    if clamped_g > 0:
+                        group_in_flight_bytes[g_key] = clamped_g
+                    else:
+                        group_in_flight_bytes.pop(g_key, None)
+                    applied = True
             for idx, (item, amount) in updates.items():
                 clamped = max(0, min(item.size, int(amount)))
                 if only_active and idx not in active_downloading:
@@ -1943,8 +1975,9 @@ def download_files_parallel(
                     else:
                         continue
                 file_last_ui_sync[idx] = now
-                file_downloaded[idx] = clamped
-                applied = True
+                if file_downloaded.get(idx) != clamped:
+                    file_downloaded[idx] = clamped
+                    applied = True
             if not applied:
                 return
             downloaded, total_bytes, should_report = _sync_transfer_locked(
@@ -2264,12 +2297,18 @@ def download_files_parallel(
                         path_to_item: dict[str, ColabOneDownloadItem] = {}
                         prog_lock = threading.Lock()
                         last_total_completed = [0]
+                        last_in_flight = [0]
+
+                        group_total_bytes = sum(it.size for it, _ in key_entries)
 
                         def _make_progress_cb(
                             id_map: dict[str, ColabOneDownloadItem],
                             path_map: dict[str, ColabOneDownloadItem],
                             last_ref: list[int],
+                            last_lead_ref: list[int],
                             cb_lock: threading.Lock,
+                            g_key: tuple[str, str],
+                            g_total: int,
                         ):
                             def _on_xet_progress(grp_rep, item_reps) -> None:
                                 if global_abort.is_set() or _is_task_cancelled(task):
@@ -2284,10 +2323,43 @@ def download_files_parallel(
                                             or 0
                                         ),
                                     )
+                                    total_transfer_done = max(
+                                        0,
+                                        int(
+                                            getattr(
+                                                grp_rep,
+                                                "total_transfer_bytes_completed",
+                                                0,
+                                            )
+                                            or 0
+                                        ),
+                                    )
+                                    rep_total_bytes = max(
+                                        g_total,
+                                        int(
+                                            getattr(grp_rep, "total_bytes", 0) or 0
+                                        ),
+                                    )
+                                    # hf_xet populates total_transfer_bytes incrementally per
+                                    # reconstruction fetch batch (e.g. 512 MiB on a 55 GiB file),
+                                    # so NEVER scale by rep_total_bytes / total_transfer_bytes.
+                                    # Use raw wire bytes directly, clamped below rep_total_bytes
+                                    # so 100% is only reached when reconstructed bytes hit disk.
+                                    if total_transfer_done > 0 and rep_total_bytes > 0:
+                                        est_done = min(
+                                            max(0, rep_total_bytes - 1),
+                                            total_transfer_done,
+                                        )
+                                    else:
+                                        est_done = 0
+                                    effective_done = max(total_done, est_done)
+                                    in_flight_lead = max(0, effective_done - total_done)
                                     with cb_lock:
-                                        delta = max(0, total_done - last_ref[0])
-                                        if total_done > last_ref[0]:
-                                            last_ref[0] = total_done
+                                        delta = max(0, effective_done - last_ref[0])
+                                        if effective_done > last_ref[0]:
+                                            last_ref[0] = effective_done
+                                        prev_lead = last_lead_ref[0]
+                                        last_lead_ref[0] = in_flight_lead
                                         id_snapshot = dict(id_map)
                                         path_snapshot = dict(path_map)
                                     if delta > 0:
@@ -2317,11 +2389,16 @@ def download_files_parallel(
                                                 ),
                                             )
                                             batch_updates[it.index] = (it, b_done)
-                                    if batch_updates:
+                                    if (
+                                        batch_updates
+                                        or in_flight_lead > 0
+                                        or prev_lead > 0
+                                    ):
                                         _update_many_file_bytes(
                                             batch_updates,
                                             only_active=True,
                                             queued_pool=queued_direct_items,
+                                            group_in_flight=(g_key, in_flight_lead),
                                         )
                                 except Exception:
                                     pass
@@ -2340,9 +2417,12 @@ def download_files_parallel(
                                     task_id_to_item,
                                     path_to_item,
                                     last_total_completed,
+                                    last_in_flight,
                                     prog_lock,
+                                    key,
+                                    group_total_bytes,
                                 ),
-                                progress_interval_ms=200,
+                                progress_interval_ms=150,
                             )
                             with active_streams_lock:
                                 file_groups[key] = fgrp
@@ -2413,6 +2493,8 @@ def download_files_parallel(
                                 except BaseException as exc:
                                     group_wait_errors.append((g_key, exc))
                                 finally:
+                                    with coord_lock:
+                                        group_in_flight_bytes.pop(g_key, None)
                                     _sync_xet_connections(-1)
 
                             wt = threading.Thread(
@@ -2795,6 +2877,8 @@ def download_files_parallel(
                         verify_pool.shutdown(wait=True)
                     for wt in group_wait_threads:
                         wt.join(timeout=10.0)
+                    with coord_lock:
+                        group_in_flight_bytes.clear()
                     if (
                         direct_aborted
                         or _is_task_cancelled(task)

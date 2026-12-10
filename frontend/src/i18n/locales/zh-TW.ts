@@ -746,6 +746,7 @@ export const zhTWMessages: ColabOneMessages = {
   "device.footerDriveOff":
     "未掛載雲端硬碟時，釋放執行個體會清空未匯出的檔案；如需保留，請先匯出或至「設定」開啟自動掛載。",
   "device.downloadVerifying": "正在驗證 SHA-256",
+  "device.downloadVerifyingCount": "已驗證 {done}/{total}",
   "device.downloadEta": "預估剩餘 {eta}",
   "device.downloadEtaVerifying": "預估剩餘 {eta} · 背景驗證 {count} 個",
   "device.downloadMeta": "{conns} 個連線 · 檔案 {idx}/{total}",

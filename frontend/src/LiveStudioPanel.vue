@@ -296,9 +296,20 @@ const liveStartDownloadSummary = computed(() => {
   });
   const etaStr = dl.phase !== "verifying" ? formatLiveEta(dl.eta_seconds) : "";
   const etaText = etaStr ? t("device.downloadEta", { eta: etaStr }) : "";
+  const completedFiles =
+    typeof dl.completed_files === "number" && Number.isFinite(dl.completed_files)
+      ? Math.max(0, Math.floor(dl.completed_files))
+      : 0;
   const fileCounter =
-    dl.file_count && dl.file_count > 1 && dl.file_index
-      ? `${dl.file_index}/${dl.file_count}`
+    dl.file_count && dl.file_count > 1
+      ? dl.phase === "verifying"
+        ? t("device.downloadVerifyingCount", {
+            done: completedFiles,
+            total: dl.file_count,
+          })
+        : dl.file_index
+          ? `${dl.file_index}/${dl.file_count}`
+          : ""
       : "";
   return {
     primary,

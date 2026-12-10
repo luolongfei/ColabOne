@@ -759,6 +759,7 @@ export const jaJPMessages: ColabOneMessages = {
   "device.footerDriveOff":
     "ドライブ未マウント時はインスタンス解放で未エクスポートファイルが消去されます。先にエクスポートするか「設定」で自動マウントを有効にしてください。",
   "device.downloadVerifying": "SHA-256 検証中",
+  "device.downloadVerifyingCount": "検証済み {done}/{total}",
   "device.downloadEta": "残り目安 {eta}",
   "device.downloadEtaVerifying": "残り目安 {eta} · 検証中 {count} 件",
   "device.downloadMeta": "{conns} 接続 · ファイル {idx}/{total}",

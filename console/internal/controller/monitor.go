@@ -1728,6 +1728,10 @@ func (c *ColabOneController) effectiveMonitorWait() time.Duration {
 				if fast := 700 * time.Millisecond; fast < wait {
 					wait = fast
 				}
+			} else if kind == "download" || kind == "comfyui_install" || asMap(t["download"]) != nil {
+				if fast := 800 * time.Millisecond; fast < wait {
+					wait = fast
+				}
 			}
 		}
 		if comfy := asMap(rt["comfyui"]); comfy != nil {

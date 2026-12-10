@@ -745,6 +745,7 @@ export const zhCNMessages = {
   "device.footerDriveOff":
     "未挂载云盘时，释放实例将清空未导出的文件；如需保留，请先导出或在「设置」中开启云盘自动挂载。",
   "device.downloadVerifying": "正在校验 SHA-256",
+  "device.downloadVerifyingCount": "已校验 {done}/{total}",
   "device.downloadEta": "预计剩余 {eta}",
   "device.downloadEtaVerifying": "预计剩余 {eta} · 后台校验 {count} 个",
   "device.downloadMeta": "{conns} 个连接 · 文件 {idx}/{total}",
