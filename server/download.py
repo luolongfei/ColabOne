@@ -1873,14 +1873,24 @@ def download_files_parallel(
             )
         _report_progress_if_due(downloaded, total_bytes, should_report)
 
-    def _update_many_file_bytes(updates: dict[int, tuple[ColabOneDownloadItem, int]]) -> None:
+    def _update_many_file_bytes(
+        updates: dict[int, tuple[ColabOneDownloadItem, int]],
+        *,
+        only_active: bool = False,
+    ) -> None:
         if not updates:
             return
         now = time.monotonic()
         with coord_lock:
+            applied = False
             for idx, (item, amount) in updates.items():
+                if only_active and idx not in active_downloading:
+                    continue
                 file_last_ui_sync[idx] = now
                 file_downloaded[idx] = max(0, min(item.size, int(amount)))
+                applied = True
+            if not applied:
+                return
             downloaded, total_bytes, should_report = _sync_transfer_locked(
                 update_message=False
             )
@@ -2143,7 +2153,16 @@ def download_files_parallel(
                     direct_by_key.setdefault(key, []).append((item, src))
 
                 direct_handle_specs: list[
-                    tuple[Any, ColabOneDownloadItem, ColabOneResolvedSource]
+                    tuple[
+                        Any,
+                        ColabOneDownloadItem,
+                        ColabOneResolvedSource,
+                        str,
+                        str,
+                        dict[str, ColabOneDownloadItem],
+                        dict[str, ColabOneDownloadItem],
+                        threading.Lock,
+                    ]
                 ] = []
                 group_wait_threads: list[threading.Thread] = []
                 group_wait_errors: list[tuple[tuple[str, str], BaseException]] = []
@@ -2154,11 +2173,13 @@ def download_files_parallel(
                     refresh_route = key[0]
                     sample_headers = groups[key][0][1].original_headers
                     task_id_to_item: dict[str, ColabOneDownloadItem] = {}
+                    path_to_item: dict[str, ColabOneDownloadItem] = {}
                     prog_lock = threading.Lock()
                     last_total_completed = [0]
 
                     def _make_progress_cb(
                         id_map: dict[str, ColabOneDownloadItem],
+                        path_map: dict[str, ColabOneDownloadItem],
                         last_ref: list[int],
                         cb_lock: threading.Lock,
                     ):
@@ -2174,6 +2195,8 @@ def download_files_parallel(
                                     delta = max(0, total_done - last_ref[0])
                                     if total_done > last_ref[0]:
                                         last_ref[0] = total_done
+                                    id_snapshot = dict(id_map)
+                                    path_snapshot = dict(path_map)
                                 if delta > 0:
                                     stats.wire(delta)
                                 batch_updates: dict[
@@ -2181,7 +2204,11 @@ def download_files_parallel(
                                 ] = {}
                                 if isinstance(item_reps, dict):
                                     for tid, rep in item_reps.items():
-                                        it = id_map.get(str(tid))
+                                        it = id_snapshot.get(str(tid))
+                                        if it is None:
+                                            rep_name = getattr(rep, "item_name", None)
+                                            if isinstance(rep_name, str) and rep_name:
+                                                it = path_snapshot.get(rep_name)
                                         if it is None:
                                             continue
                                         b_done = max(
@@ -2190,7 +2217,9 @@ def download_files_parallel(
                                         )
                                         batch_updates[it.index] = (it, b_done)
                                 if batch_updates:
-                                    _update_many_file_bytes(batch_updates)
+                                    _update_many_file_bytes(
+                                        batch_updates, only_active=True
+                                    )
                             except Exception:
                                 pass
 
@@ -2205,7 +2234,10 @@ def download_files_parallel(
                             token_refresh_headers=dict(sample_headers),
                             custom_headers=_strip_sensitive_headers(sample_headers),
                             progress_callback=_make_progress_cb(
-                                task_id_to_item, last_total_completed, prog_lock
+                                task_id_to_item,
+                                path_to_item,
+                                last_total_completed,
+                                prog_lock,
                             ),
                             progress_interval_ms=200,
                         )
@@ -2215,7 +2247,16 @@ def download_files_parallel(
                             _abort_xet()
                             task.check()
                         key_handles: list[
-                            tuple[Any, ColabOneDownloadItem, ColabOneResolvedSource]
+                            tuple[
+                                Any,
+                                ColabOneDownloadItem,
+                                ColabOneResolvedSource,
+                                str,
+                                str,
+                                dict[str, ColabOneDownloadItem],
+                                dict[str, ColabOneDownloadItem],
+                                threading.Lock,
+                            ]
                         ] = []
                         for item, src in key_entries:
                             assert src.xet is not None
@@ -2225,12 +2266,31 @@ def download_files_parallel(
                             task.note(
                                 f"{file_label} {item.index}/{item.file_count} · {item.display_name} · {item.size / 1024**3:.2f} GiB（Xet）"
                             )
+                            resolved_partial = str(item.partial.resolve())
+                            with prog_lock:
+                                path_to_item[resolved_partial] = item
                             handle = fgrp.start_download_file(
                                 hf_xet_mod.XetFileInfo(src.xet.file_hash, item.size),
-                                str(item.partial.resolve()),
+                                resolved_partial,
                             )
-                            task_id_to_item[str(handle.task_id)] = item
-                            key_handles.append((handle, item, src))
+                            raw_tid = getattr(handle, "task_id", None)
+                            tid_val = raw_tid() if callable(raw_tid) else raw_tid
+                            tid_str = str(tid_val) if tid_val is not None else ""
+                            if tid_str:
+                                with prog_lock:
+                                    task_id_to_item[tid_str] = item
+                            key_handles.append(
+                                (
+                                    handle,
+                                    item,
+                                    src,
+                                    tid_str,
+                                    resolved_partial,
+                                    task_id_to_item,
+                                    path_to_item,
+                                    prog_lock,
+                                )
+                            )
                         direct_handle_specs.extend(key_handles)
                         _sync_xet_connections(1)
 
@@ -2278,11 +2338,24 @@ def download_files_parallel(
                         handle: Any,
                         item: ColabOneDownloadItem,
                         src: ColabOneResolvedSource,
+                        tid_str: str,
+                        resolved_partial: str,
+                        id_map: dict[str, ColabOneDownloadItem],
+                        path_map: dict[str, ColabOneDownloadItem],
+                        cb_lock: threading.Lock,
                     ) -> None:
                         computed_sha256 = ""
                         xet_file_verified = False
+
+                        def _detach_progress_tracking() -> None:
+                            with cb_lock:
+                                if tid_str:
+                                    id_map.pop(tid_str, None)
+                                path_map.pop(resolved_partial, None)
+
                         try:
                             handle.result()
+                            _detach_progress_tracking()
                             task.check()
                             if global_abort.is_set():
                                 return
@@ -2320,6 +2393,7 @@ def download_files_parallel(
                                 return
                             xet_file_verified = True
                         except BaseException as exc:
+                            _detach_progress_tracking()
                             if (
                                 _is_task_cancelled(task)
                                 or type(exc).__name__ == "ColabOneCancelledError"
@@ -2358,8 +2432,8 @@ def download_files_parallel(
                         max_workers=max(2, len(direct_handle_specs))
                     )
                     pending_watchers = {
-                        watcher_pool.submit(_watch_and_verify_direct, h, it, s)
-                        for h, it, s in direct_handle_specs
+                        watcher_pool.submit(_watch_and_verify_direct, *spec)
+                        for spec in direct_handle_specs
                     }
                     try:
                         while pending_watchers:

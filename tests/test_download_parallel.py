@@ -1177,6 +1177,219 @@ def test_real_hf_xet_file_download_group_multi_file_offline_cas(tmp_path, monkey
         srv.server_close()
 
 
+def test_xet_file_download_group_reports_mid_flight_progress_with_callable_task_id(
+    tmp_path, monkeypatch
+):
+    """Regression test: handle.task_id() is a method in hf_xet; mid-flight progress must advance before files finish."""
+    import types
+    from pathlib import Path
+    from server import download as dl_mod
+    from server.download import (
+        ColabOneDownloadItem,
+        ColabOneXetConnectionInfo,
+        download_files_parallel,
+    )
+
+    p1 = bytes((i * 11 + 5) % 256 for i in range(512 * 1024))
+    p2 = bytes((i * 23 + 9) % 256 for i in range(512 * 1024))
+    hash_a = "a" * 64
+    hash_b = "b" * 64
+    payloads = {hash_a: p1, hash_b: p2}
+
+    class FakeUniqueId:
+        def __init__(self, num: int):
+            self._num = num
+
+        def __str__(self) -> str:
+            return f"UniqueId({self._num})"
+
+        def __repr__(self) -> str:
+            return f"UniqueId({self._num})"
+
+    class FakeGroupReport:
+        def __init__(self, total_bytes_completed: int):
+            self.total_bytes_completed = total_bytes_completed
+
+    class FakeItemReport:
+        def __init__(self, bytes_completed: int, item_name: str, total_bytes: int):
+            self.bytes_completed = bytes_completed
+            self.item_name = item_name
+            self.total_bytes = total_bytes
+
+    mid_checked = threading.Event()
+    release_finish = threading.Event()
+    observed_mid: dict[str, float | int] = {}
+
+    class FakeFileHandle:
+        def __init__(self, uid: FakeUniqueId, done_evt: threading.Event):
+            self._uid = uid
+            self._done = done_evt
+
+        def task_id(self) -> FakeUniqueId:
+            # Mirrors real hf_xet.XetFileDownload.task_id() method signature.
+            return self._uid
+
+        def result(self):
+            self._done.wait(timeout=5.0)
+            return None
+
+    class FakeFileDownloadGroup:
+        def __init__(self, progress_callback=None, **_kwargs):
+            self._cb = progress_callback
+            self._next_id = 10
+            self._entries: list[tuple[FakeUniqueId, str, str, int, threading.Event]] = []
+
+        def start_download_file(self, file_info, dest_path: str):
+            uid = FakeUniqueId(self._next_id)
+            self._next_id += 1
+            done_evt = threading.Event()
+            self._entries.append((uid, file_info.hash, dest_path, file_info.file_size, done_evt))
+            return FakeFileHandle(uid, done_evt)
+
+        def wait_to_finish(self):
+            # Emit a mid-flight callback BEFORE any handle.result() finishes.
+            assert self._cb is not None
+            e1, e2 = self._entries
+            half1 = e1[3] // 2
+            quarter2 = e2[3] // 4
+            self._cb(
+                FakeGroupReport(half1 + quarter2),
+                {
+                    # File 1 must match via callable handle.task_id() (item_name intentionally differs).
+                    e1[0]: FakeItemReport(half1, "different_display_label", e1[3]),
+                    # File 2 verifies fallback matching via resolved item_name path.
+                    FakeUniqueId(9999): FakeItemReport(quarter2, e2[2], e2[3]),
+                },
+            )
+            mid_checked.set()
+            assert release_finish.wait(timeout=5.0)
+            for uid, fhash, dest_path, _sz, done_evt in self._entries:
+                Path(dest_path).write_bytes(payloads[fhash])
+                done_evt.set()
+            self._cb(
+                FakeGroupReport(e1[3] + e2[3]),
+                {
+                    e1[0]: FakeItemReport(e1[3], e1[2], e1[3]),
+                    e2[0]: FakeItemReport(e2[3], e2[2], e2[3]),
+                },
+            )
+
+        def abort(self):
+            release_finish.set()
+            for *_, done_evt in self._entries:
+                done_evt.set()
+
+    class FakeXetConfig:
+        def with_config(self, _updates, *_args):
+            return self
+
+    class FakeXetFileInfo:
+        def __init__(self, file_hash: str, file_size: int):
+            self.hash = file_hash
+            self.file_size = file_size
+
+    class FakeXetSession:
+        def __init__(self, config=None):
+            self.config = config
+
+        def new_file_download_group(self, **kwargs):
+            return FakeFileDownloadGroup(**kwargs)
+
+    fake_xet = types.SimpleNamespace(
+        XetConfig=FakeXetConfig,
+        XetSession=FakeXetSession,
+        XetFileInfo=FakeXetFileInfo,
+    )
+
+    class HubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            fhash = hash_a if self.path == "/a.gguf" else hash_b
+            self.send_response(302)
+            self.send_header("X-Xet-Hash", fhash)
+            self.send_header("Link", '</api/xet-read-token>; rel="xet-auth"')
+            self.send_header("Location", self.path)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), HubHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        monkeypatch.setattr(dl_mod, "_import_hf_xet", lambda: fake_xet)
+        monkeypatch.setattr(dl_mod, "_has_xet_incompatible_env", lambda env=None: False)
+        monkeypatch.setattr(
+            dl_mod,
+            "_fetch_xet_connection_info",
+            lambda _sess, _route, _hdrs: ColabOneXetConnectionInfo(
+                endpoint="https://cas.example.test",
+                access_token="tok",
+                expiration_unix_epoch=int(time.time()) + 3600,
+            ),
+        )
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        items = [
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/a.gguf",
+                headers={},
+                partial=out_dir / "a.gguf.part",
+                target=out_dir / "a.gguf",
+                size=len(p1),
+                sha256=hashlib.sha256(p1).hexdigest(),
+                display_name="a.gguf",
+                index=1,
+                file_count=2,
+            ),
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/b.gguf",
+                headers={},
+                partial=out_dir / "b.gguf.part",
+                target=out_dir / "b.gguf",
+                size=len(p2),
+                sha256=hashlib.sha256(p2).hexdigest(),
+                display_name="b.gguf",
+                index=2,
+                file_count=2,
+            ),
+        ]
+        task = ColabOneTask("download")
+        task.transfer = ColabOneTransfer(len(p1) + len(p2), 32)
+        task.transfer.count = 2
+
+        def _observer():
+            if mid_checked.wait(timeout=5.0):
+                snap = task.transfer.snapshot()
+                observed_mid["downloaded_bytes"] = snap["downloaded_bytes"]
+                observed_mid["completed_files"] = snap["completed_files"]
+                observed_mid["progress"] = task.progress
+            release_finish.set()
+
+        obs = threading.Thread(target=_observer, daemon=True)
+        obs.start()
+        download_files_parallel(
+            items,
+            task,
+            threads=32,
+            max_concurrent_files=2,
+            chunk=256 * 1024,
+            enable_xet=True,
+        )
+        obs.join(timeout=5.0)
+        expected_mid = len(p1) // 2 + len(p2) // 4
+        assert observed_mid["completed_files"] == 0
+        assert observed_mid["downloaded_bytes"] == expected_mid
+        assert abs(float(observed_mid["progress"]) - expected_mid / (len(p1) + len(p2))) < 1e-6
+        assert (out_dir / "a.gguf").read_bytes() == p1
+        assert (out_dir / "b.gguf").read_bytes() == p2
+    finally:
+        release_finish.set()
+        srv.shutdown()
+        th.join()
+        srv.server_close()
+
+
 def test_prefix_hasher_opens_files_with_o_binary_when_available(tmp_path, monkeypatch):
     import os
     from pathlib import Path
