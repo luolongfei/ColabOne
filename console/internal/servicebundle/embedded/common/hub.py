@@ -151,8 +151,41 @@ def extract_quantization(path: str) -> str:
     return "GGUF"
 
 
+_COLLECTION_URL_RE = re.compile(
+    r"^https?://(?:www\.)?(?:huggingface\.co|hf\.co)/collections/([\w.-]+)/([\w.-]+)/?(?:\?[^#]*)?(?:#.*)?$",
+    re.I,
+)
+_COLLECTION_SLUG_RE = re.compile(
+    r"^collections/([\w.-]+)/([\w.-]+)/?$",
+    re.I,
+)
+_COLLECTION_PART_RE = re.compile(r"^[\w.-]+$")
+
+
+def _is_valid_collection_part(part: object) -> bool:
+    return (
+        isinstance(part, str)
+        and bool(_COLLECTION_PART_RE.fullmatch(part))
+        and part not in (".", "..")
+    )
+
+
+def parse_collection_query(raw: str) -> tuple[str, str] | None:
+    """Parse a Hugging Face collection URL or collections/<owner>/<slug> shorthand."""
+    trimmed = (raw or "").strip()
+    if not trimmed:
+        return None
+    match = _COLLECTION_URL_RE.match(trimmed) or _COLLECTION_SLUG_RE.match(trimmed)
+    if not match:
+        return None
+    owner, slug = match.group(1), match.group(2)
+    if not _is_valid_collection_part(owner) or not _is_valid_collection_part(slug):
+        return None
+    return owner, slug
+
+
 def is_auxiliary_gguf(path: str) -> bool:
-    """Return True for non-runnable auxiliary GGUF artifacts (mmproj, imatrix, vocab, lora)."""
+    """Return True for non-runnable auxiliary GGUF artifacts (mmproj, imatrix, vocab, lora, mtp/dflash, ple)."""
     base = path.rsplit("/", 1)[-1].lower()
     if re.search(
         r"(?:^|[._-])(?:mmproj|projector|vision[-_]?proj)(?:[._-]|\.gguf$)", base
@@ -167,6 +200,10 @@ def is_auxiliary_gguf(path: str) -> bool:
     if re.match(r"^(?:vocab|tokenizer|adapter)(?:[._-]|\.gguf$)", base):
         return True
     if re.search(r"[._-]lora\.gguf$", base):
+        return True
+    if re.match(r"^(?:mtp|dflash\d*)(?:[._-]|\.gguf$)", base):
+        return True
+    if re.search(r"(?:^|[._-])ple(?:[._-]|\.gguf$)", base):
         return True
     return False
 
@@ -213,10 +250,17 @@ def infer_params(repo: str) -> str:
     return match.group(1).upper() if match else ""
 
 
-def request(path="", params=None, token="", session=None):
+def _collections_api_base() -> str:
+    base = API.rstrip("/")
+    if base.endswith("/api/models"):
+        return base[: -len("/api/models")] + "/api/collections"
+    return base + "/collections"
+
+
+def _request_url(url, params=None, token="", session=None, collection_not_found=False):
     try:
         response = (session or requests).get(
-            API + path,
+            url,
             params=params,
             headers={"Authorization": "Bearer " + token} if token else {},
             timeout=20,
@@ -227,10 +271,16 @@ def request(path="", params=None, token="", session=None):
             )
         if response.status_code == 429:
             raise _HubRateLimitedError("Hugging Face 请求较多，请稍后重试")
+        if collection_not_found and response.status_code == 404:
+            raise RuntimeError("未找到对应的 Hugging Face 合集，请检查链接是否正确")
         response.raise_for_status()
         return response
     except requests.RequestException:
         raise RuntimeError("无法连接 Hugging Face，请检查网络后重试") from None
+
+
+def request(path="", params=None, token="", session=None):
+    return _request_url(API + path, params=params, token=token, session=session)
 
 
 def _encode_compound_cursor(
@@ -475,6 +525,94 @@ def _sort_hub_models(models: list[dict], sort_key: str) -> None:
         )
 
 
+def _fetch_collection(
+    owner: str,
+    slug: str,
+    sort_key: str,
+    token: str,
+    session,
+) -> dict:
+    url = f"{_collections_api_base()}/{owner}/{slug}"
+    response = _request_url(url, token=token, session=session, collection_not_found=True)
+    try:
+        obj = response.json()
+    except ValueError:
+        raise RuntimeError("模型社区返回了无效结果") from None
+    if not isinstance(obj, dict):
+        raise RuntimeError("模型社区返回了无效结果")
+    raw_items = obj.get("items")
+    if raw_items is None:
+        raw_items = []
+    elif not isinstance(raw_items, list):
+        raise RuntimeError("模型社区返回了无效结果")
+
+    models: list[dict] = []
+    seen_idx: dict[str, int] = {}
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        item_type = str(item.get("type") or "").strip().lower()
+        repo_type = str(item.get("repoType") or "").strip().lower()
+        if not item_type and not repo_type:
+            continue
+        if (item_type and item_type != "model") or (repo_type and repo_type != "model"):
+            continue
+        repo = item.get("id")
+        if not _is_valid_hub_repo(repo):
+            continue
+        pipeline = str(item.get("pipeline_tag", "") or "")
+        tags = item.get("tags") if isinstance(item.get("tags"), list) else []
+        item_modality = classify_modality(pipeline, tags, repo)
+        entry = {
+            "repo": repo,
+            "downloads": item.get("downloads", 0),
+            "likes": item.get("likes", 0),
+            "updated": item.get("lastModified", ""),
+            "gated": bool(item.get("gated")),
+            "pipeline": pipeline,
+            "modality": item_modality,
+            "comfy_only": item_modality in ("image", "video"),
+            "family": infer_family(repo),
+            "params": infer_params(repo),
+        }
+        if repo in seen_idx:
+            idx = seen_idx[repo]
+            if (entry.get("downloads") or 0) > (models[idx].get("downloads") or 0):
+                models[idx] = entry
+        else:
+            seen_idx[repo] = len(models)
+            models.append(entry)
+
+    _sort_hub_models(models, sort_key)
+
+    canonical_slug = f"{owner}/{slug}"
+    raw_slug = str(obj.get("slug") or "").strip()
+    if "/" in raw_slug:
+        s_owner, s_slug = raw_slug.split("/", 1)
+        if _is_valid_collection_part(s_owner) and _is_valid_collection_part(s_slug):
+            canonical_slug = f"{s_owner}/{s_slug}"
+    title = str(obj.get("title") or "").strip() or slug
+    owner_obj = obj.get("owner")
+    owner_name = (
+        str(owner_obj.get("name") or "").strip()
+        if isinstance(owner_obj, dict)
+        else ""
+    ) or owner
+
+    return {
+        "models": models,
+        "next_cursor": "",
+        "collection": {
+            "slug": canonical_slug,
+            "title": title,
+            "description": str(obj.get("description") or "").strip(),
+            "owner": owner_name,
+            "url": f"https://huggingface.co/collections/{owner}/{slug}",
+            "total_items": len(models),
+        },
+    }
+
+
 def search_models(
     query="",
     sort="downloads",
@@ -498,6 +636,19 @@ def search_models(
     if not isinstance(family, str) or len(family) > 64:
         raise ValueError("模型系列筛选条件不合法")
     clean_query = query.strip()
+    parsed_collection = parse_collection_query(clean_query)
+    if parsed_collection is not None:
+        if cursor.startswith(_COMPOUND_CURSOR_PREFIX):
+            raise ValueError("搜索分页不合法")
+        if cursor:
+            return {"models": [], "next_cursor": ""}
+        return _fetch_collection(
+            parsed_collection[0],
+            parsed_collection[1],
+            sort,
+            token,
+            session,
+        )
     clean_family = family.strip()
     if clean_family and clean_family.lower() not in clean_query.lower():
         effective_query = f"{clean_family} {clean_query}".strip()

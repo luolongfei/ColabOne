@@ -33,8 +33,8 @@ import (
 )
 
 const (
-	// COLABONE_DEFAULT_COMMON_VERSION tracks one-time seeding of default common repositories.
-	COLABONE_DEFAULT_COMMON_VERSION = 1
+	// COLABONE_DEFAULT_COMMON_VERSION tracks incremental one-time seeding of default common repositories.
+	COLABONE_DEFAULT_COMMON_VERSION = 2
 
 	// COLABONE_DEFAULT_GPU is the default Colab GPU accelerator tier for new and migrated settings.
 	COLABONE_DEFAULT_GPU = "G4"
@@ -123,27 +123,37 @@ func formatColabOneReleasePolicyZh(mode string, idleMin int, cuLimit float64) st
 
 // ColabOneDefaultCommonRepo describes a default recommended Hugging Face model repository.
 type ColabOneDefaultCommonRepo struct {
-	Repo string
-	Name string
-	Note string
+	Repo    string
+	Name    string
+	Note    string
+	Version int
 }
 
-// COLABONE_DEFAULT_COMMON_REPOS lists the initial common repositories seeded once into library.json.
+// COLABONE_DEFAULT_COMMON_REPOS lists the default common repositories seeded incrementally by version into library.json.
 var COLABONE_DEFAULT_COMMON_REPOS = []ColabOneDefaultCommonRepo{
 	{
-		Repo: "huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF",
-		Name: "Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF",
-		Note: "默认模型",
+		Repo:    "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
+		Name:    "Qwen4-35B-A3B-Unbound-GGUF",
+		Note:    "默认模型",
+		Version: 2,
 	},
 	{
-		Repo: "huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF",
-		Name: "Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF",
-		Note: "默认模型",
+		Repo:    "huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF",
+		Name:    "Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF",
+		Note:    "默认模型",
+		Version: 1,
 	},
 	{
-		Repo: "JonathanColetti/Qwen3.8-27B-Uncensored",
-		Name: "Qwen3.8-27B-Uncensored",
-		Note: "默认模型",
+		Repo:    "huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF",
+		Name:    "Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF",
+		Note:    "默认模型",
+		Version: 1,
+	},
+	{
+		Repo:    "JonathanColetti/Qwen3.8-27B-Uncensored",
+		Name:    "Qwen3.8-27B-Uncensored",
+		Note:    "默认模型",
+		Version: 1,
 	},
 }
 

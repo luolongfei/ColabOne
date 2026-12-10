@@ -4025,6 +4025,14 @@ export const EXACT_MESSAGES: Record<string, ColabOneLocaleTable> = {
     "Hugging Face に接続できません。ネットワークを確認して再試行してください",
     "Hugging Face에 연결할 수 없습니다. 네트워크를 확인한 뒤 다시 시도해 주세요",
   ),
+  "未找到对应的 Hugging Face 合集，请检查链接是否正确": row(
+    "未找到对应的 Hugging Face 合集，请检查链接是否正确",
+    "Hugging Face collection not found; please check the URL",
+    "找不到對應的 Hugging Face 合集，請檢查連結是否正確",
+    "找不到對應的 Hugging Face 合集，請檢查連結是否正確",
+    "該当する Hugging Face コレクションが見つかりません。リンクを確認してください",
+    "해당 Hugging Face 컬렉션을 찾을 수 없습니다. 링크를 확인해 주세요",
+  ),
   模型搜索条件不合法: row(
     "模型搜索条件不合法",
     "Invalid model search query",

@@ -454,6 +454,22 @@ class ModelSpec(BaseModel):
         return self
 
 
+_HF_RESERVED_NAMESPACES = frozenset(
+    {
+        "collections",
+        "datasets",
+        "spaces",
+        "papers",
+        "models",
+        "docs",
+        "settings",
+        "organizations",
+        "posts",
+        "blog",
+    }
+)
+
+
 def parse_hf_input(
     repo_or_url: str, filename: str = "", revision: str = "main"
 ) -> tuple[str, str, str]:
@@ -461,18 +477,20 @@ def parse_hf_input(
     fn = (filename or "").strip()
     rev = (revision or "main").strip() or "main"
     match = re.match(
-        r"^https?://(?:www\.)?huggingface\.co/([\w.-]+/[\w.-]+)(?:/(?:blob|resolve|tree)/([^/?#]+)(?:/([^?#]+))?)?/?(?:\?[^#]*)?(?:#.*)?$",
+        r"^https?://(?:www\.)?(?:huggingface\.co|hf\.co)/([\w.-]+/[\w.-]+)(?:/(?:blob|resolve|tree)/([^/?#]+)(?:/([^?#]+))?)?/?(?:\?[^#]*)?(?:#.*)?$",
         raw,
         re.IGNORECASE,
     )
     if match:
-        raw = match.group(1)
-        if match.group(2) and rev == "main":
-            rev = match.group(2)
-        if match.group(3) and not fn:
-            candidate = unquote(match.group(3))
-            if candidate.lower().endswith((".gguf", ".safetensors")):
-                fn = candidate
+        owner = match.group(1).split("/", 1)[0].lower()
+        if owner not in _HF_RESERVED_NAMESPACES:
+            raw = match.group(1)
+            if match.group(2) and rev == "main":
+                rev = match.group(2)
+            if match.group(3) and not fn:
+                candidate = unquote(match.group(3))
+                if candidate.lower().endswith((".gguf", ".safetensors")):
+                    fn = candidate
     return raw.strip("/"), fn, rev
 
 

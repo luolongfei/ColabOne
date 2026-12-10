@@ -12,6 +12,9 @@ import {
   Tag as ATag,
 } from "ant-design-vue";
 import { PhCheck, PhCpu, PhInfo, PhLightning, PhSparkle } from "@phosphor-icons/vue";
+import ColabOneHelpBadge, {
+  type ColabOneHelpBadgeItem,
+} from "./ColabOneHelpBadge.vue";
 import {
   recommendColabOneInferencePlan,
   type ColabOneAdvisorModelInput,
@@ -114,26 +117,176 @@ function formatKvModeLabel(mode: string): string {
   }
 }
 
+const engineAutoLabel = computed(() => {
+  const rec = engineRecommendation.value;
+  if (!rec) return "";
+  const matched = rec.candidates.find((c) => c.id === rec.recommended_engine);
+  return t("models.engineOptionAuto", {
+    engine: matched?.name || rec.engine_label,
+  });
+});
+
+function engineCandidateSubtitle(cand: {
+  id: string;
+  available: boolean;
+  reason: string;
+}): string {
+  if (!cand.available && cand.reason) {
+    return cand.reason;
+  }
+  if (cand.id === "seppia") return t("models.engineOptSeppiaSub");
+  if (cand.id === "sglang") return t("models.engineOptSglangSub");
+  return t("models.engineOptLlamaSub");
+}
+
+const engineHelpItems = computed<ColabOneHelpBadgeItem[]>(() => [
+  {
+    label: t("models.engineHelpAutoLabel"),
+    desc: t("models.engineHelpAutoDesc"),
+  },
+  {
+    label: "Seppia",
+    desc: t("models.engineHelpSeppiaDesc"),
+  },
+  {
+    label: "SGLang",
+    desc: t("models.engineHelpSglangDesc"),
+  },
+  {
+    label: "llama.cpp",
+    desc: t("models.engineHelpLlamaDesc"),
+  },
+]);
+
+const specOptions = computed(() => {
+  const rec = engineRecommendation.value;
+  const eff = rec?.effective_engine;
+  const autoMode = rec?.speculative_mode || "off";
+  const dflashDisabled = eff === "llama_cpp";
+  return [
+    {
+      value: "auto" as ColabOneSpeculativeChoice,
+      label: t("models.specOptionAuto", {
+        mode: formatSpecModeLabel(autoMode),
+      }),
+      subtitle: t("models.specOptAutoSub"),
+      disabled: false,
+    },
+    {
+      value: "dflash2" as ColabOneSpeculativeChoice,
+      label: t("models.specOptionDflash2"),
+      subtitle: dflashDisabled
+        ? t("models.specOptDflash2UnavailableSub")
+        : t("models.specOptDflash2Sub"),
+      disabled: dflashDisabled,
+    },
+    {
+      value: "mtp" as ColabOneSpeculativeChoice,
+      label: t("models.specOptionMtp"),
+      subtitle: t("models.specOptMtpSub"),
+      disabled: false,
+    },
+    {
+      value: "off" as ColabOneSpeculativeChoice,
+      label: t("models.specOptionOff"),
+      subtitle: t("models.specOptOffSub"),
+      disabled: false,
+    },
+  ];
+});
+
+const specHelpItems = computed<ColabOneHelpBadgeItem[]>(() => [
+  {
+    label: t("models.specHelpAutoLabel"),
+    desc: t("models.specHelpAutoDesc"),
+  },
+  {
+    label: t("models.specOptionDflash2"),
+    desc: t("models.specHelpDflash2Desc"),
+  },
+  {
+    label: t("models.specOptionMtp"),
+    desc: t("models.specHelpMtpDesc"),
+  },
+  {
+    label: t("models.specOptionOff"),
+    desc: t("models.specHelpOffDesc"),
+  },
+]);
+
 const kvOptions = computed(() => {
   const eff = engineRecommendation.value?.effective_engine;
   const autoMode = engineRecommendation.value?.kv_cache_mode || "q8_0";
-  const base: { value: ColabOneKvCacheChoice; label: string }[] = [
+  const base: {
+    value: ColabOneKvCacheChoice;
+    label: string;
+    subtitle: string;
+  }[] = [
     {
       value: "auto",
       label: t("models.kvOptionAuto", { mode: formatKvModeLabel(autoMode) }),
+      subtitle: t("models.kvOptAutoSub"),
     },
-    { value: "bf16", label: "BF16" },
-    { value: "q8_0", label: "Q8_0" },
+    { value: "bf16", label: "BF16", subtitle: t("models.kvOptBf16Sub") },
+    { value: "q8_0", label: "Q8_0", subtitle: t("models.kvOptQ8Sub") },
   ];
   if (eff === "seppia") {
     base.push(
-      { value: "seal4", label: "SealKV 4-bit" },
-      { value: "seal2", label: "SealKV 2-bit" },
+      {
+        value: "seal4",
+        label: "SealKV 4-bit",
+        subtitle: t("models.kvOptSeal4Sub"),
+      },
+      {
+        value: "seal2",
+        label: "SealKV 2-bit",
+        subtitle: t("models.kvOptSeal2Sub"),
+      },
     );
   } else if (eff === "llama_cpp") {
-    base.push({ value: "q4_0", label: "Q4_0" });
+    base.push({
+      value: "q4_0",
+      label: "Q4_0",
+      subtitle: t("models.kvOptQ4Sub"),
+    });
   }
   return base;
+});
+
+const kvHelpItems = computed<ColabOneHelpBadgeItem[]>(() => {
+  const eff = engineRecommendation.value?.effective_engine;
+  const items: ColabOneHelpBadgeItem[] = [
+    {
+      label: t("models.kvHelpAutoLabel"),
+      desc: t("models.kvHelpAutoDesc"),
+    },
+    {
+      label: "BF16",
+      desc: t("models.kvHelpBf16Desc"),
+    },
+    {
+      label: "Q8_0",
+      desc: t("models.kvHelpQ8Desc"),
+    },
+  ];
+  if (eff === "seppia") {
+    items.push(
+      {
+        label: "SealKV 4-bit",
+        desc: t("models.kvHelpSeal4Desc"),
+      },
+      {
+        label: "SealKV 2-bit",
+        desc: t("models.kvHelpSeal2Desc"),
+      },
+    );
+  } else if (eff === "llama_cpp") {
+    items.push({
+      label: "Q4_0",
+      desc: t("models.kvHelpQ4Desc"),
+    });
+  }
+  return items;
 });
 
 function formatCtxKLabel(ctx: number): string {
@@ -348,73 +501,110 @@ function setTemp(raw: unknown) {
 
       <div v-if="engine !== undefined" class="co-engine-controls-grid">
         <div class="co-engine-control-item">
-          <label class="co-engine-control-label">{{ t("models.engineFieldLabel") }}</label>
+          <div class="co-engine-control-label-row">
+            <label class="co-engine-control-label">{{ t("models.engineFieldLabel") }}</label>
+            <ColabOneHelpBadge
+              :title="t('models.engineHelpTitle')"
+              :content="t('models.engineHelpContent')"
+              :items="engineHelpItems"
+              :tip="t('models.engineHelpTip')"
+              :aria-label="t('models.engineHelpAria')"
+              :size="11"
+            />
+          </div>
           <ASelect
             :value="engineSelectValue"
             size="small"
             class="co-engine-select"
+            option-label-prop="label"
+            popup-class-name="co-engine-select-dropdown"
             :dropdown-match-select-width="false"
             @change="onEngineChange"
           >
-            <ASelectOption value="auto">
-              {{
-                t("models.engineOptionAuto", {
-                  engine:
-                    engineRecommendation.candidates.find(
-                      (c) => c.id === engineRecommendation!.recommended_engine,
-                    )?.name || engineRecommendation.engine_label,
-                })
-              }}
+            <ASelectOption value="auto" :label="engineAutoLabel">
+              <div
+                class="co-engine-opt-row"
+                :data-co-full-title="`${engineAutoLabel} · ${t('models.engineOptAutoSub')}`"
+              >
+                <span class="co-engine-opt-label">{{ engineAutoLabel }}</span>
+                <span class="co-engine-opt-sub">{{ t("models.engineOptAutoSub") }}</span>
+              </div>
             </ASelectOption>
             <ASelectOption
               v-for="cand in engineRecommendation.candidates"
               :key="cand.id"
               :value="cand.id"
+              :label="cand.name"
               :disabled="!cand.available"
-              :title="cand.reason"
             >
-              {{ cand.name }}
+              <div
+                class="co-engine-opt-row"
+                :data-co-full-title="`${cand.name} · ${engineCandidateSubtitle(cand)}`"
+              >
+                <span class="co-engine-opt-label">{{ cand.name }}</span>
+                <span class="co-engine-opt-sub">{{ engineCandidateSubtitle(cand) }}</span>
+              </div>
             </ASelectOption>
           </ASelect>
         </div>
 
         <div class="co-engine-control-item">
-          <label class="co-engine-control-label">{{ t("models.specFieldLabel") }}</label>
+          <div class="co-engine-control-label-row">
+            <label class="co-engine-control-label">{{ t("models.specFieldLabel") }}</label>
+            <ColabOneHelpBadge
+              :title="t('models.specHelpTitle')"
+              :content="t('models.specHelpContent')"
+              :items="specHelpItems"
+              :tip="t('models.specHelpTip')"
+              :aria-label="t('models.specHelpAria')"
+              :size="11"
+            />
+          </div>
           <ASelect
             :value="specSelectValue"
             size="small"
             class="co-engine-select"
+            option-label-prop="label"
+            popup-class-name="co-engine-select-dropdown"
             :dropdown-match-select-width="false"
             @change="onSpecChange"
           >
-            <ASelectOption value="auto">
-              {{
-                t("models.specOptionAuto", {
-                  mode: formatSpecModeLabel(engineRecommendation.speculative_mode),
-                })
-              }}
-            </ASelectOption>
             <ASelectOption
-              value="dflash2"
-              :disabled="engineRecommendation.effective_engine === 'llama_cpp'"
+              v-for="opt in specOptions"
+              :key="opt.value"
+              :value="opt.value"
+              :label="opt.label"
+              :disabled="opt.disabled"
             >
-              {{ t("models.specOptionDflash2") }}
-            </ASelectOption>
-            <ASelectOption value="mtp">
-              {{ t("models.specOptionMtp") }}
-            </ASelectOption>
-            <ASelectOption value="off">
-              {{ t("models.specOptionOff") }}
+              <div
+                class="co-engine-opt-row"
+                :data-co-full-title="`${opt.label} · ${opt.subtitle}`"
+              >
+                <span class="co-engine-opt-label">{{ opt.label }}</span>
+                <span class="co-engine-opt-sub">{{ opt.subtitle }}</span>
+              </div>
             </ASelectOption>
           </ASelect>
         </div>
 
         <div class="co-engine-control-item">
-          <label class="co-engine-control-label">{{ t("models.kvFieldLabel") }}</label>
+          <div class="co-engine-control-label-row">
+            <label class="co-engine-control-label">{{ t("models.kvFieldLabel") }}</label>
+            <ColabOneHelpBadge
+              :title="t('models.kvHelpTitle')"
+              :content="t('models.kvHelpContent')"
+              :items="kvHelpItems"
+              :tip="t('models.kvHelpTip')"
+              :aria-label="t('models.kvHelpAria')"
+              :size="11"
+            />
+          </div>
           <ASelect
             :value="kvSelectValue"
             size="small"
             class="co-engine-select"
+            option-label-prop="label"
+            popup-class-name="co-engine-select-dropdown"
             :dropdown-match-select-width="false"
             @change="onKvChange"
           >
@@ -422,8 +612,15 @@ function setTemp(raw: unknown) {
               v-for="opt in kvOptions"
               :key="opt.value"
               :value="opt.value"
+              :label="opt.label"
             >
-              {{ opt.label }}
+              <div
+                class="co-engine-opt-row"
+                :data-co-full-title="`${opt.label} · ${opt.subtitle}`"
+              >
+                <span class="co-engine-opt-label">{{ opt.label }}</span>
+                <span class="co-engine-opt-sub">{{ opt.subtitle }}</span>
+              </div>
             </ASelectOption>
           </ASelect>
         </div>
@@ -859,6 +1056,19 @@ function setTemp(raw: unknown) {
   min-width: 0;
 }
 
+.co-engine-control-label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.co-engine-control-label-row :deep(.co-help-badge-btn) {
+  width: 15px;
+  height: 15px;
+  vertical-align: 0;
+}
+
 .co-engine-control-label {
   font-size: 10.5px;
   font-weight: 600;
@@ -906,5 +1116,45 @@ function setTemp(raw: unknown) {
   .co-preset-grid {
     grid-template-columns: 1fr;
   }
+}
+</style>
+
+<style>
+body .ant-select-dropdown.co-engine-select-dropdown {
+  min-width: min(296px, calc(100vw - 24px)) !important;
+  max-width: min(360px, calc(100vw - 24px));
+}
+
+body .ant-select-dropdown.co-engine-select-dropdown .ant-select-item-option-content {
+  white-space: normal;
+}
+
+body .ant-select-dropdown.co-engine-select-dropdown .co-engine-opt-row {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 2px 0;
+  min-width: 0;
+}
+
+body .ant-select-dropdown.co-engine-select-dropdown .co-engine-opt-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--co-text);
+}
+
+body .ant-select-dropdown.co-engine-select-dropdown .co-engine-opt-sub {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--co-muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+body .ant-select-dropdown.co-engine-select-dropdown .ant-select-item-option-disabled .co-engine-opt-label,
+body .ant-select-dropdown.co-engine-select-dropdown .ant-select-item-option-disabled .co-engine-opt-sub {
+  color: inherit;
+  opacity: 0.72;
 }
 </style>

@@ -741,13 +741,21 @@ func (c *ColabOneController) loadLibrary() {
 	}
 	if c.defaultCommonVersion < COLABONE_DEFAULT_COMMON_VERSION {
 		now := nowUnixFloat()
+		var newlySeeded []map[string]any
 		for _, def := range COLABONE_DEFAULT_COMMON_REPOS {
+			defVer := def.Version
+			if defVer <= 0 {
+				defVer = 1
+			}
+			if defVer <= c.defaultCommonVersion {
+				continue
+			}
 			key := strings.ToLower(def.Repo)
 			if seenRepos[key] {
 				continue
 			}
 			seenRepos[key] = true
-			commonRepos = append(commonRepos, map[string]any{
+			newlySeeded = append(newlySeeded, map[string]any{
 				"repo":      def.Repo,
 				"name":      def.Name,
 				"note":      def.Note,
@@ -756,6 +764,13 @@ func (c *ColabOneController) loadLibrary() {
 				"likes":     0,
 				"added_at":  now,
 			})
+		}
+		if len(newlySeeded) > 0 {
+			if c.defaultCommonVersion > 0 {
+				commonRepos = append(newlySeeded, commonRepos...)
+			} else {
+				commonRepos = append(commonRepos, newlySeeded...)
+			}
 		}
 		c.defaultCommonVersion = COLABONE_DEFAULT_COMMON_VERSION
 		seeded = true

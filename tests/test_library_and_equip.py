@@ -89,7 +89,14 @@ def install_weights(runtime, model: ModelSpec, payload: bytes = b"12345678"):
             ("owner/repo", "qwen-q4_k_m.gguf", "v1.0"),
         ),
         ("https://huggingface.co/owner/repo", "", "main", ("owner/repo", "", "main")),
+        ("https://hf.co/owner/repo", "", "main", ("owner/repo", "", "main")),
         ("https://www.huggingface.co/owner/repo/", "", "main", ("owner/repo", "", "main")),
+        (
+            "https://huggingface.co/collections/nokeepai",
+            "",
+            "main",
+            ("https://huggingface.co/collections/nokeepai", "", "main"),
+        ),
         ("https://huggingface.co/owner/repo/tree/dev", "", "main", ("owner/repo", "", "dev")),
         (
             "https://huggingface.co/owner/repo/tree/dev",

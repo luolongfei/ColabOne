@@ -14212,6 +14212,39 @@ test("multi-engine advisor recommends Seppia on L4, supports Safetensors Hub fil
   await expect(advisorCard).toContainText("sm_89");
   await expect(drawer.locator(".co-model-config-drawer").getByRole("button", { name: "1M", exact: true })).toBeVisible();
 
+  // 2b. Engine / Speculative / KV controls render hover help badges and per-option descriptions.
+  const engineHelpBtn = advisorCard.getByRole("button", { name: "了解推理引擎选项区别" });
+  const specHelpBtn = advisorCard.getByRole("button", { name: "了解投机解码选项区别" });
+  const kvHelpBtn = advisorCard.getByRole("button", { name: "了解 KV 缓存选项区别" });
+  await expect(engineHelpBtn).toBeVisible();
+  await expect(specHelpBtn).toBeVisible();
+  await expect(kvHelpBtn).toBeVisible();
+
+  await kvHelpBtn.hover();
+  const kvPopover = page
+    .locator(".co-help-badge-popover:visible")
+    .filter({ hasText: "KV 缓存精度（显存与记忆）" });
+  await expect(kvPopover).toBeVisible();
+  await expect(kvPopover).toContainText("SealKV 4-bit");
+  await expect(kvPopover).toContainText("BF16");
+  await expect(kvPopover).toContainText("新手建议");
+
+  await engineHelpBtn.hover();
+  const enginePopover = page
+    .locator(".co-help-badge-popover:visible")
+    .filter({ hasText: "推理引擎怎么选？" });
+  await expect(enginePopover).toBeVisible();
+  await expect(enginePopover).toContainText("Seppia");
+  await expect(enginePopover).toContainText("SGLang");
+  await expect(enginePopover).toContainText("llama.cpp");
+
+  const kvSelect = advisorCard.locator(".co-engine-select").nth(2);
+  await kvSelect.click();
+  const kvDropdown = page.locator(".co-engine-select-dropdown:visible");
+  await expect(kvDropdown).toContainText("Seppia 4-bit 压缩");
+  await expect(kvDropdown).toContainText("原始无损精度");
+  await page.keyboard.press("Escape");
+
   // 3. Switching to Hub tab reveals the GGUF / Safetensors format filter chips and forwards format=safetensors.
   await drawer.locator('.ant-tabs-tab:has-text("社区")').click();
   const stChip = drawer.getByRole("button", { name: /Safetensors/ });
@@ -14226,4 +14259,117 @@ test("multi-engine advisor recommends Seppia on L4, supports Safetensors Hub fil
       ),
     )
     .toContain("safetensors");
+});
+
+test("Community hub search automatically recognizes Hugging Face collection URLs and renders collection banner", async ({
+  page,
+}) => {
+  await mock(page, true);
+  await page.evaluate(() => {
+    const state = (window as any).__state;
+    state.runtime.gpu = {
+      name: "NVIDIA L4",
+      compute_cap: "8.9",
+      total_mib: 23034,
+      used_mib: 300,
+    };
+    const original = (window as any).mygo.call;
+    (window as any).mygo.call = async (method: string, request: any) => {
+      if (
+        request?.action === "hub.search" &&
+        String(request.payload?.query || "").includes(
+          "collections/nokeepai/qwen4-35b-a3b-unbound",
+        )
+      ) {
+        (window as any).__calls.push(request);
+        return JSON.stringify({
+          collection: {
+            slug: "nokeepai/qwen4-35b-a3b-unbound-6b148161b7a2319cda1ecd64",
+            title: "Qwen4-35B-A3B-Unbound",
+            description: "Uncensored Qwen4-35B-A3B collection",
+            owner: "nokeepai",
+            url: "https://huggingface.co/collections/nokeepai/qwen4-35b-a3b-unbound",
+            total_items: 2,
+          },
+          models: [
+            {
+              repo: "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
+              downloads: 174043,
+              likes: 300,
+              gated: false,
+              pipeline: "image-text-to-text",
+              modality: "text",
+              comfy_only: false,
+              family: "Qwen",
+              params: "35B-A3B",
+            },
+            {
+              repo: "nokeepai/Qwen4-35B-A3B-Unbound-FP8",
+              downloads: 238,
+              likes: 2,
+              gated: false,
+              pipeline: "image-text-to-text",
+              modality: "text",
+              comfy_only: false,
+              family: "Qwen",
+              params: "35B-A3B",
+            },
+          ],
+          next_cursor: "",
+        });
+      }
+      if (
+        request?.action === "hub.files" &&
+        request.payload?.repo === "nokeepai/Qwen4-35B-A3B-Unbound-GGUF"
+      ) {
+        (window as any).__calls.push(request);
+        return JSON.stringify({
+          repo: "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
+          revision: "b".repeat(40),
+          modality: "text",
+          comfy_only: false,
+          files: [
+            {
+              filename: "IQ4_XS/Qwen4-35B-A3B-Unbound-IQ4_XS-00001-of-00002.gguf",
+              format: "gguf",
+              size: 32227348832,
+              shards: 2,
+              quantization: "IQ4_XS",
+              supported: true,
+              reason: "",
+            },
+          ],
+        });
+      }
+      return original(method, request);
+    };
+  });
+
+  await navItem(page, "对外 API").click();
+  const drawer = await openApiModelDrawer(page);
+  await drawer.locator('.ant-tabs-tab:has-text("社区")').click();
+
+  const searchInput = drawer.getByLabel("搜索 Hugging Face 模型");
+  await searchInput.fill(
+    "https://huggingface.co/collections/nokeepai/qwen4-35b-a3b-unbound",
+  );
+
+  await expect(searchInput).toHaveValue(
+    "collections/nokeepai/qwen4-35b-a3b-unbound",
+  );
+  const banner = drawer.locator(".co-hub-collection-banner");
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText("合集");
+  await expect(banner).toContainText("Qwen4-35B-A3B-Unbound");
+  await expect(banner).toContainText("共 2 个模型");
+  await expect(drawer.locator(".co-hub-filter-panel")).toHaveCount(0);
+  await expect(drawer.locator(".co-hub-repo")).toHaveCount(2);
+  await expect(drawer.locator(".co-hub-repo").first()).toContainText(
+    "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
+  );
+
+  await banner.getByRole("button", { name: "退出合集" }).click();
+  await expect(searchInput).toHaveValue("");
+  await expect(banner).toHaveCount(0);
+  await expect(drawer.locator(".co-hub-filter-panel")).toBeVisible();
 });

@@ -43,6 +43,10 @@ import type {
 } from "./types";
 import { repoRemoteSummary } from "./modelLibrary";
 import {
+  buildColabOneCollectionURL,
+  parseColabOneHubQuery,
+} from "./colabOneHubQuery";
+import {
   COLABONE_HUB_FAMILIES_BY_MODALITY,
   COLABONE_HUB_MODALITIES,
   formatColabOneFileSize,
@@ -96,6 +100,15 @@ type Repo = {
   sizeState?: "loading" | "ready" | "unavailable";
 };
 
+type HubCollection = {
+  slug: string;
+  title: string;
+  description?: string;
+  owner?: string;
+  url: string;
+  total_items: number;
+};
+
 type Detail = {
   revision: string;
   pipeline?: string;
@@ -105,10 +118,6 @@ type Detail = {
   params?: string;
   files: ColabOneHubFile[];
 };
-
-const REPO_PATTERN = /^[\w.-]+\/[\w.-]+$/;
-const HF_URL_PATTERN =
-  /^https?:\/\/(?:www\.)?huggingface\.co\/([\w.-]+\/[\w.-]+)(?:\/(?:blob|resolve|tree)\/([^/?#]+)(?:\/([^?#]+))?)?\/?(?:\?[^#]*)?(?:#.*)?$/i;
 
 const HUB_SKELETON_ROWS = [
   { titleW: "56%", paramW: 34, sizeW: 92, fitW: 66, statW: 54 },
@@ -125,6 +134,7 @@ const modality = ref<ColabOneHubModality>("text");
 const format = ref<ColabOneModelFormat>("gguf");
 const family = ref("");
 const repos = ref<Repo[]>([]);
+const activeCollection = ref<HubCollection | null>(null);
 const cursor = ref("");
 const loading = ref(false);
 const error = ref("");
@@ -314,12 +324,17 @@ function repoFitFor(repoName: string): ColabOneRepoFitSummary | null {
   return fitByRepo.value.get(repoName) || null;
 }
 
+const isCollectionQuery = computed(
+  () => parseColabOneHubQuery(query.value).kind === "collection",
+);
+
 const visibleRepos = computed(() => {
   if (!props.onlyRunnable || props.targetGpu.vramMib <= 0) {
     return repos.value;
   }
   return repos.value.filter((r) => {
-    if (r.sizeState !== "ready") return true;
+    if (r.sizeState === "loading") return true;
+    if (r.sizeState === "unavailable") return false;
     const fit = fitByRepo.value.get(r.repo);
     return !fit || fit.runnable;
   });
@@ -347,6 +362,18 @@ function repoHomeURL(repo: string): string {
   return encodedPath
     ? `https://huggingface.co/${encodedPath}`
     : "https://huggingface.co/";
+}
+
+function collectionHomeURL(col: HubCollection): string {
+  const parsed = parseColabOneHubQuery(col.url || `collections/${col.slug}`);
+  if (parsed.kind === "collection") {
+    return buildColabOneCollectionURL(parsed.owner, parsed.slug);
+  }
+  return "https://huggingface.co/";
+}
+
+function clearCollection() {
+  query.value = "";
 }
 
 async function openExternalURL(url: string) {
@@ -431,6 +458,7 @@ async function search(more = false): Promise<boolean> {
   error.value = "";
   if (!more) {
     repos.value = [];
+    activeCollection.value = null;
     cursor.value = "";
   }
   try {
@@ -446,6 +474,9 @@ async function search(more = false): Promise<boolean> {
           : "gguf",
     });
     if (id !== searchGeneration) return false;
+    if (!more) {
+      activeCollection.value = result.collection || null;
+    }
     const incoming: Repo[] = (result.models || []).map((r: Repo) => ({
       ...r,
       modality: r.modality || "text",
@@ -470,6 +501,9 @@ async function search(more = false): Promise<boolean> {
         : repos.value.filter((repo) => repo.sizeState === "loading"),
       pGen,
     );
+    if (!more && activeCollection.value && repos.value.length === 1) {
+      void choose(repos.value[0]!.repo, true);
+    }
     return true;
   } catch (e) {
     if (id === searchGeneration) error.value = String(e);
@@ -479,28 +513,36 @@ async function search(more = false): Promise<boolean> {
   }
 }
 
+function resetChosenState() {
+  ++fileGeneration;
+  chosen.value = "";
+  files.value = [];
+  filename.value = "";
+  preferredFilename.value = "";
+  filesLoading.value = false;
+  fileError.value = "";
+}
+
 function submitSearch() {
   clearTimeout(timer);
   const trimmed = query.value.trim();
-  const urlMatch = trimmed.match(HF_URL_PATTERN);
-  if (urlMatch && urlMatch[1]) {
-    const targetRepo = urlMatch[1];
-    const targetFile =
-      urlMatch[3] &&
-      (urlMatch[3].toLowerCase().endsWith(".gguf") ||
-        urlMatch[3].toLowerCase().endsWith(".safetensors"))
-        ? urlMatch[3]
-        : "";
-    suppressQueryWatch = true;
-    query.value = targetRepo;
-    void search(false).then((ok) => {
-      if (ok) void choose(targetRepo, true, targetFile);
-    });
+  const parsed = parseColabOneHubQuery(trimmed);
+  if (parsed.kind === "collection") {
+    resetChosenState();
+    if (trimmed !== parsed.canonicalQuery) {
+      suppressQueryWatch = true;
+      query.value = parsed.canonicalQuery;
+    }
+    void search(false);
     return;
   }
-  if (REPO_PATTERN.test(trimmed)) {
+  if (parsed.kind === "repo") {
+    if (parsed.fromUrl && trimmed !== parsed.repo) {
+      suppressQueryWatch = true;
+      query.value = parsed.repo;
+    }
     void search(false).then((ok) => {
-      if (ok) void choose(trimmed, true);
+      if (ok) void choose(parsed.repo, true, parsed.preferredFile);
     });
     return;
   }
@@ -547,22 +589,24 @@ watch(
       }
     }
     const trimmed = String(nextQuery || "").trim();
-    const urlMatch = trimmed.match(HF_URL_PATTERN);
-    if (urlMatch && urlMatch[1]) {
+    const parsed = parseColabOneHubQuery(trimmed);
+    if (parsed.kind === "repo" && parsed.fromUrl) {
       clearTimeout(timer);
       initialSearchDone = true;
-      const targetRepo = urlMatch[1];
-      const targetFile =
-        urlMatch[3] &&
-        (urlMatch[3].toLowerCase().endsWith(".gguf") ||
-          urlMatch[3].toLowerCase().endsWith(".safetensors"))
-          ? urlMatch[3]
-          : "";
       suppressQueryWatch = true;
-      query.value = targetRepo;
+      query.value = parsed.repo;
       void search(false).then((ok) => {
-        if (ok) void choose(targetRepo, true, targetFile);
+        if (ok) void choose(parsed.repo, true, parsed.preferredFile);
       });
+      return;
+    }
+    if (parsed.kind === "collection" && trimmed !== parsed.canonicalQuery) {
+      clearTimeout(timer);
+      initialSearchDone = true;
+      resetChosenState();
+      suppressQueryWatch = true;
+      query.value = parsed.canonicalQuery;
+      void search(false);
       return;
     }
     ++searchGeneration;
@@ -571,12 +615,10 @@ watch(
     error.value = "";
     cursor.value = "";
     repos.value = [];
-    ++fileGeneration;
-    chosen.value = "";
-    files.value = [];
-    filename.value = "";
-    preferredFilename.value = "";
-    filesLoading.value = false;
+    if (parsed.kind !== "collection") {
+      activeCollection.value = null;
+    }
+    resetChosenState();
     clearTimeout(timer);
     if (!initialSearchDone) {
       initialSearchDone = true;
@@ -591,7 +633,7 @@ watch(
       return;
     }
     const queryChanged = !prev || nextQuery !== prev[0];
-    if (!queryChanged) {
+    if (!queryChanged || parsed.kind === "collection") {
       void search();
       return;
     }
@@ -616,6 +658,26 @@ watch(
     }
     if (q) {
       clearTimeout(timer);
+      const parsed = parseColabOneHubQuery(q);
+      if (parsed.kind === "collection") {
+        resetChosenState();
+        if (query.value !== parsed.canonicalQuery) {
+          suppressQueryWatch = true;
+          query.value = parsed.canonicalQuery;
+        }
+        void search(false);
+        return;
+      }
+      if (parsed.kind === "repo" && parsed.fromUrl) {
+        if (query.value !== parsed.repo) {
+          suppressQueryWatch = true;
+          query.value = parsed.repo;
+        }
+        void search(false).then((ok) => {
+          if (ok) void choose(parsed.repo, true, parsed.preferredFile);
+        });
+        return;
+      }
       if (query.value !== q) {
         suppressQueryWatch = true;
         query.value = q;
@@ -826,7 +888,7 @@ onUnmounted(() => {
       </ASelect>
     </div>
 
-    <div class="co-hub-filter-panel">
+    <div v-if="!isCollectionQuery && !activeCollection" class="co-hub-filter-panel">
       <div class="co-filter-row" role="group" :aria-label="t('models.hubModalityAria')">
         <span class="co-filter-label">{{ t("models.hubModalityLabel") }}</span>
         <div class="co-chip-list">
@@ -902,7 +964,55 @@ onUnmounted(() => {
     </div>
 
     <div
-      v-if="modality === 'image' || modality === 'video'"
+      v-if="activeCollection"
+      class="co-hub-collection-banner"
+      role="region"
+      :aria-label="activeCollection.title"
+    >
+      <div class="co-hub-collection-main">
+        <div class="co-hub-collection-head">
+          <ColabOneBrandIcon name="huggingface" :size="15" />
+          <ATag color="blue" :bordered="false" class="co-hub-collection-tag">
+            {{ t("models.hubCollectionBadge") }}
+          </ATag>
+          <strong class="co-hub-collection-title">{{ activeCollection.title }}</strong>
+          <span class="co-hub-collection-count co-tabular">
+            {{
+              activeCollection.total_items === 1
+                ? t("models.hubCollectionCountSingle", {
+                    count: activeCollection.total_items,
+                  })
+                : t("models.hubCollectionCount", {
+                    count: activeCollection.total_items,
+                  })
+            }}
+          </span>
+        </div>
+        <p
+          v-if="activeCollection.description"
+          class="co-hub-collection-desc"
+        >
+          {{ activeCollection.description }}
+        </p>
+      </div>
+      <ASpace :size="6" class="co-hub-collection-actions">
+        <AButton
+          type="link"
+          size="small"
+          class="co-inline-link"
+          @click="openExternalURL(collectionHomeURL(activeCollection))"
+        >
+          {{ t("models.hubViewCollection") }}
+          <PhArrowSquareOut :size="12" />
+        </AButton>
+        <AButton size="small" @click="clearCollection">
+          {{ t("models.hubClearCollection") }}
+        </AButton>
+      </ASpace>
+    </div>
+
+    <div
+      v-if="!isCollectionQuery && !activeCollection && (modality === 'image' || modality === 'video')"
       class="co-comfy-modality-banner"
       role="note"
     >
@@ -1110,7 +1220,13 @@ onUnmounted(() => {
       v-else-if="!loading && !error && !repos.length && !chosen"
       class="co-hub-empty-state"
     >
-      <AEmpty :description="t('models.hubEmpty')" />
+      <AEmpty
+        :description="
+          activeCollection
+            ? t('models.hubCollectionEmpty')
+            : t('models.hubEmpty')
+        "
+      />
     </div>
 
     <div
@@ -1606,6 +1722,66 @@ onUnmounted(() => {
 
 .co-comfy-banner-link {
   font-weight: 600;
+  flex-shrink: 0;
+}
+
+.co-hub-collection-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--co-common-border);
+  background: var(--co-common-bg);
+  color: var(--co-text);
+}
+
+.co-hub-collection-main {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.co-hub-collection-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.co-hub-collection-tag {
+  margin-inline-end: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 1px 7px;
+  flex-shrink: 0;
+}
+
+.co-hub-collection-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--co-text);
+  overflow-wrap: anywhere;
+}
+
+.co-hub-collection-count {
+  font-size: 12px;
+  color: var(--co-muted);
+}
+
+.co-hub-collection-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--co-secondary-text);
+  overflow-wrap: anywhere;
+}
+
+.co-hub-collection-actions {
   flex-shrink: 0;
 }
 

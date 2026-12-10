@@ -111,11 +111,18 @@ func TestIsAuxiliaryGGUF(t *testing.T) {
 		{"foo.lora.gguf", true},
 		{"MMPROJ-F16.GGUF", true},
 		{"ADAPTER-LORA.GGUF", true},
+		{"MTP/mtp-Qwen4-35B-A3B-Unbound-Q8_0.gguf", true},
+		{"MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", true},
+		{"dflash2-draft.gguf", true},
+		{"Qwen4-35B-A3B-PLE-Q4.gguf", true},
+		{"Qwen4-35B-A3B-PLE-Q8_0.gguf", true},
 
 		// Runnable model files must return false.
 		{"Llama-3-8B-imatrix-Q4_K_M.gguf", false},
 		{"Llama-3-8B-Q4_K_M-imatrix.gguf", false},
 		{"Qwen3-32B-Q8_0.gguf", false},
+		{"Qwen4-35B-A3B-Unbound-Q4_K_M-00001-of-00002.gguf", false},
+		{"SimpleModel-Q4_K_M.gguf", false},
 		{"model-Q4_K_M-00001-of-00002.gguf", false},
 		{"myadapter.gguf", false},
 		{"flora.gguf", false},
@@ -1708,5 +1715,166 @@ func TestHubSafetensorsSearchAndModelFiles(t *testing.T) {
 	}
 	if mf.Files[0].Format != "safetensors" || mf.Files[0].Quantization != "FP8" || !mf.Files[0].Supported {
 		t.Fatalf("unexpected safetensors file summary: %+v", mf.Files[0])
+	}
+}
+
+func TestParseCollectionQuery(t *testing.T) {
+	tests := []struct {
+		raw       string
+		wantOwner string
+		wantSlug  string
+		wantOK    bool
+	}{
+		{
+			"https://huggingface.co/collections/nokeepai/qwen4-35b-a3b-unbound",
+			"nokeepai", "qwen4-35b-a3b-unbound", true,
+		},
+		{
+			"https://www.huggingface.co/collections/nokeepai/qwen4-35b-a3b-unbound-6b148161b7a2319cda1ecd64/?foo=bar#top",
+			"nokeepai", "qwen4-35b-a3b-unbound-6b148161b7a2319cda1ecd64", true,
+		},
+		{
+			"https://hf.co/collections/nokeepai/qwen4-35b-a3b-unbound",
+			"nokeepai", "qwen4-35b-a3b-unbound", true,
+		},
+		{
+			"collections/nokeepai/qwen4-35b-a3b-unbound",
+			"nokeepai", "qwen4-35b-a3b-unbound", true,
+		},
+		{"https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-GGUF", "", "", false},
+		{"https://huggingface.co/collections/nokeepai", "", "", false},
+		{"https://huggingface.co/collections/../secret", "", "", false},
+		{"https://evil.example/collections/nokeepai/qwen4", "", "", false},
+		{"collections/nokeepai/..", "", "", false},
+		{"nokeepai/Qwen4-35B-A3B-Unbound-GGUF", "", "", false},
+		{"", "", "", false},
+	}
+	for _, tc := range tests {
+		owner, slug, ok := ParseCollectionQuery(tc.raw)
+		if ok != tc.wantOK || owner != tc.wantOwner || slug != tc.wantSlug {
+			t.Errorf("ParseCollectionQuery(%q) = (%q, %q, %v), want (%q, %q, %v)",
+				tc.raw, owner, slug, ok, tc.wantOwner, tc.wantSlug, tc.wantOK)
+		}
+	}
+}
+
+func TestSearchModelsHuggingFaceCollection(t *testing.T) {
+	var gotPath string
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		if r.URL.Path == "/api/collections/nokeepai/missing" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Path != "/api/collections/nokeepai/qwen4-35b-a3b-unbound" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"slug":        "nokeepai/qwen4-35b-a3b-unbound-6b148161b7a2319cda1ecd64",
+			"title":       "Qwen4-35B-A3B-Unbound",
+			"description": "Uncensored Qwen4-35B-A3B collection",
+			"owner":       map[string]any{"name": "nokeepai"},
+			"items": []map[string]any{
+				{
+					"type":         "model",
+					"repoType":     "model",
+					"id":           "nokeepai/Qwen4-35B-A3B-Unbound",
+					"downloads":    977,
+					"likes":        62,
+					"lastModified": "2026-12-09T21:18:50.000Z",
+					"pipeline_tag": "text-generation",
+				},
+				{
+					"type":         "model",
+					"repoType":     "model",
+					"id":           "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
+					"downloads":    174043,
+					"likes":        300,
+					"lastModified": "2026-12-09T21:18:52.000Z",
+					"pipeline_tag": "image-text-to-text",
+				},
+				{
+					"type":         "dataset",
+					"repoType":     "dataset",
+					"id":           "nokeepai/some-dataset",
+					"downloads":    999999,
+					"likes":        500,
+				},
+				{
+					"type":     "space",
+					"repoType": "space",
+					"id":       "nokeepai/demo-space",
+				},
+				{
+					"type": "paper",
+					"id":   "2612.00001",
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	client := &ColabOneHubClient{
+		BaseURL:    srv.URL + "/api/models",
+		HTTPClient: srv.Client(),
+	}
+
+	// Even when modality=image and family=DeepSeek are set, an explicit collection URL resolves directly.
+	res, err := client.SearchModels(context.Background(), ColabOneHubSearchOptions{
+		Query:    "https://huggingface.co/collections/nokeepai/qwen4-35b-a3b-unbound",
+		Sort:     "downloads",
+		Modality: "image",
+		Family:   "DeepSeek",
+		Token:    "hf_test_tok",
+	})
+	if err != nil {
+		t.Fatalf("SearchModels collection failed: %v", err)
+	}
+	if gotPath != "/api/collections/nokeepai/qwen4-35b-a3b-unbound" {
+		t.Fatalf("unexpected request path: %q", gotPath)
+	}
+	if gotAuth != "Bearer hf_test_tok" {
+		t.Fatalf("expected bearer auth header, got %q", gotAuth)
+	}
+	if res.Collection == nil {
+		t.Fatal("expected collection metadata")
+	}
+	if res.Collection.Title != "Qwen4-35B-A3B-Unbound" ||
+		res.Collection.TotalItems != 2 ||
+		res.Collection.URL != "https://huggingface.co/collections/nokeepai/qwen4-35b-a3b-unbound" {
+		t.Fatalf("unexpected collection metadata: %+v", res.Collection)
+	}
+	if res.NextCursor != "" {
+		t.Fatalf("expected empty next_cursor for collection, got %q", res.NextCursor)
+	}
+	if len(res.Models) != 2 {
+		t.Fatalf("expected 2 model items (datasets/spaces/papers skipped), got %#v", res.Models)
+	}
+	if res.Models[0].Repo != "nokeepai/Qwen4-35B-A3B-Unbound-GGUF" || res.Models[0].Family != "Qwen" || res.Models[0].Params != "35B-A3B" {
+		t.Fatalf("unexpected first collection model: %+v", res.Models[0])
+	}
+	if res.Models[1].Repo != "nokeepai/Qwen4-35B-A3B-Unbound" {
+		t.Fatalf("unexpected second collection model: %+v", res.Models[1])
+	}
+
+	// Shorthand collections/owner/slug works identically.
+	resShort, err := client.SearchModels(context.Background(), ColabOneHubSearchOptions{
+		Query: "collections/nokeepai/qwen4-35b-a3b-unbound",
+		Sort:  "likes",
+	})
+	if err != nil || len(resShort.Models) != 2 || resShort.Models[0].Repo != "nokeepai/Qwen4-35B-A3B-Unbound-GGUF" {
+		t.Fatalf("shorthand collection search failed: err=%v res=%+v", err, resShort)
+	}
+
+	// 404 returns ErrHubCollectionNotFound without leaking token.
+	_, err = client.SearchModels(context.Background(), ColabOneHubSearchOptions{
+		Query: "https://hf.co/collections/nokeepai/missing",
+		Token: "hf_secret_123",
+	})
+	if !errors.Is(err, ErrHubCollectionNotFound) || strings.Contains(err.Error(), "hf_secret_123") {
+		t.Fatalf("expected ErrHubCollectionNotFound without secret, got %v", err)
 	}
 }

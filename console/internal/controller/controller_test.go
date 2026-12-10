@@ -1423,8 +1423,10 @@ func TestAssignProxySettingsVaultIsolationTestAndStart(t *testing.T) {
 func TestLibrarySeedingLegacyMigrationCommonModelsAndRepos(t *testing.T) {
 	h := newTestHarness(t, false)
 	repos := asMapSlice(h.ctrl.Snapshot()["common_repos"])
-	if len(repos) != 3 || repos[0]["repo"] != COLABONE_DEFAULT_COMMON_REPOS[0].Repo {
-		t.Fatalf("expected 3 default common repos, got %#v", repos)
+	if len(repos) != len(COLABONE_DEFAULT_COMMON_REPOS) ||
+		repos[0]["repo"] != "nokeepai/Qwen4-35B-A3B-Unbound-GGUF" ||
+		repos[0]["repo"] != COLABONE_DEFAULT_COMMON_REPOS[0].Repo {
+		t.Fatalf("expected %d default common repos starting with Qwen4-35B-A3B-Unbound-GGUF, got %#v", len(COLABONE_DEFAULT_COMMON_REPOS), repos)
 	}
 
 	// Removing one persists across reload.
@@ -1440,8 +1442,48 @@ func TestLibrarySeedingLegacyMigrationCommonModelsAndRepos(t *testing.T) {
 	})
 	defer reloaded.Close()
 	reRepos := asMapSlice(reloaded.Snapshot()["common_repos"])
-	if len(reRepos) != 2 || reRepos[1]["repo"] != COLABONE_DEFAULT_COMMON_REPOS[2].Repo {
+	if len(reRepos) != len(COLABONE_DEFAULT_COMMON_REPOS)-1 || reRepos[1]["repo"] != COLABONE_DEFAULT_COMMON_REPOS[2].Repo {
 		t.Fatalf("expected removed default repo to stay removed, got %#v", reRepos)
+	}
+
+	// Incremental v1 -> v2 upgrade seeds newly added v2 default repo without re-adding deleted v1 defaults.
+	v1Dir := t.TempDir()
+	v1LibBytes, _ := json.Marshal(map[string]any{
+		"default_common_version": 1,
+		"common_ids":             []string{},
+		"common_repos": []map[string]any{
+			{"repo": "huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF", "name": "Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF", "note": "默认模型"},
+		},
+	})
+	_ = os.WriteFile(filepath.Join(v1Dir, "library.json"), v1LibBytes, 0o600)
+	cUpgraded := NewColabOneController(ColabOneControllerConfig{
+		Root:           v1Dir,
+		ConfigDir:      v1Dir,
+		Models:         &mockModels{},
+		ServiceBundler: defaultMockBundler(),
+	})
+	defer cUpgraded.Close()
+	upgradedRepos := asMapSlice(cUpgraded.Snapshot()["common_repos"])
+	if len(upgradedRepos) != 2 ||
+		upgradedRepos[0]["repo"] != "nokeepai/Qwen4-35B-A3B-Unbound-GGUF" ||
+		upgradedRepos[1]["repo"] != "huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF" {
+		t.Fatalf("expected v1->v2 upgrade to prepend Qwen4 Unbound without restoring deleted v1 repos, got %#v", upgradedRepos)
+	}
+	if cUpgraded.defaultCommonVersion != COLABONE_DEFAULT_COMMON_VERSION {
+		t.Fatalf("expected defaultCommonVersion=%d after upgrade, got %d", COLABONE_DEFAULT_COMMON_VERSION, cUpgraded.defaultCommonVersion)
+	}
+	if _, err := cUpgraded.Command(context.Background(), "common_repo.remove", map[string]any{"repo": "nokeepai/Qwen4-35B-A3B-Unbound-GGUF"}); err != nil {
+		t.Fatal(err)
+	}
+	cUpgradedReload := NewColabOneController(ColabOneControllerConfig{
+		Root:           v1Dir,
+		ConfigDir:      v1Dir,
+		Models:         &mockModels{},
+		ServiceBundler: defaultMockBundler(),
+	})
+	defer cUpgradedReload.Close()
+	if got := asMapSlice(cUpgradedReload.Snapshot()["common_repos"]); len(got) != 1 || got[0]["repo"] != "huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF" {
+		t.Fatalf("expected removed v2 default repo to stay removed across reload, got %#v", got)
 	}
 
 	// Legacy starred_ids + bookmarks + qwen25-05b migration.
@@ -1472,8 +1514,8 @@ func TestLibrarySeedingLegacyMigrationCommonModelsAndRepos(t *testing.T) {
 		t.Fatalf("expected gemma4-31b common=true custom=false in %#v", snap["models"])
 	}
 	legacyRepos := asMapSlice(snap["common_repos"])
-	if len(legacyRepos) != 4 || legacyRepos[0]["repo"] != "org/legacy-repo" {
-		t.Fatalf("expected migrated bookmark + 3 defaults, got %#v", legacyRepos)
+	if len(legacyRepos) != 1+len(COLABONE_DEFAULT_COMMON_REPOS) || legacyRepos[0]["repo"] != "org/legacy-repo" {
+		t.Fatalf("expected migrated bookmark + %d defaults, got %#v", len(COLABONE_DEFAULT_COMMON_REPOS), legacyRepos)
 	}
 
 	// Save + toggle common repo via HF URL.

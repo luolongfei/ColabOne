@@ -75,5 +75,13 @@ describe("ColabOneHelpBadge & Anime Studio self-review regressions", () => {
     expect(sbSrc).toContain(`baseProj.keyframe_engine === "colab_flux2"`);
     // HelpBadge buttons must not be nested inside <label> toggle wrappers.
     expect(sbSrc).not.toMatch(/<label>(?:(?!<\/label>)[\s\S])*<ColabOneHelpBadge/);
+
+    const runtimePresetsSrc = await readLocalSource("./RuntimeParamPresets.vue");
+    expect(runtimePresetsSrc).toContain("models.engineHelpTitle");
+    expect(runtimePresetsSrc).toContain("models.specHelpTitle");
+    expect(runtimePresetsSrc).toContain("models.kvHelpTitle");
+    expect(runtimePresetsSrc).not.toMatch(
+      /<label[^>]*>(?:(?!<\/label>)[\s\S])*<ColabOneHelpBadge/,
+    );
   });
 });

@@ -51,7 +51,7 @@ var (
 	hfRevisionRe         = regexp.MustCompile(`^[\w.-]+$`)
 	commitSHARe          = regexp.MustCompile(`^[a-fA-F0-9]{40}$`)
 	sha256HexRe          = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
-	hfURLRe              = regexp.MustCompile(`(?i)^https?://(?:www\.)?huggingface\.co/([\w.-]+/[\w.-]+)(?:/(?:blob|resolve|tree)/([^/?#]+)(?:/([^?#]+))?)?/?(?:\?[^#]*)?(?:#.*)?$`)
+	hfURLRe              = regexp.MustCompile(`(?i)^https?://(?:www\.)?(?:huggingface\.co|hf\.co)/([\w.-]+/[\w.-]+)(?:/(?:blob|resolve|tree)/([^/?#]+)(?:/([^?#]+))?)?/?(?:\?[^#]*)?(?:#.*)?$`)
 	ggufSuffixRe         = regexp.MustCompile(`(?i)(?:-\d{5}-of-\d{5})?\.gguf$`)
 	shardFilenameRe      = regexp.MustCompile(`(?i)^(.+)-\d{5}-of-(\d{5})\.gguf$`)
 
@@ -80,6 +80,21 @@ var (
 	auxIMatrixTail = regexp.MustCompile(`[._-]imatrix(?:[._-]?(?:micro\d*|v\d+))?\.gguf$`)
 	auxVocabHead   = regexp.MustCompile(`^(?:vocab|tokenizer|adapter)(?:[._-]|\.gguf$)`)
 	auxLoraTail    = regexp.MustCompile(`[._-]lora\.gguf$`)
+	auxDrafterHead = regexp.MustCompile(`^(?:mtp|dflash\d*)(?:[._-]|\.gguf$)`)
+	auxPLEToken    = regexp.MustCompile(`(?:^|[._-])ple(?:[._-]|\.gguf$)`)
+
+	hfReservedNamespaces = map[string]struct{}{
+		"collections":   {},
+		"datasets":      {},
+		"spaces":        {},
+		"papers":        {},
+		"models":        {},
+		"docs":          {},
+		"settings":      {},
+		"organizations": {},
+		"posts":         {},
+		"blog":          {},
+	}
 )
 
 var (
@@ -869,15 +884,18 @@ func ParseHFInput(repoOrURL, filename, revision string) (string, string, string)
 		rev = "main"
 	}
 	if match := hfURLRe.FindStringSubmatch(raw); len(match) == 4 {
-		raw = match[1]
-		if match[2] != "" && rev == "main" {
-			rev = match[2]
-		}
-		if match[3] != "" && fn == "" {
-			candidate := percentUnescape(match[3])
-			lowCand := strings.ToLower(candidate)
-			if strings.HasSuffix(lowCand, ".gguf") || strings.HasSuffix(lowCand, ".safetensors") {
-				fn = candidate
+		owner, _, _ := strings.Cut(match[1], "/")
+		if _, reserved := hfReservedNamespaces[strings.ToLower(owner)]; !reserved {
+			raw = match[1]
+			if match[2] != "" && rev == "main" {
+				rev = match[2]
+			}
+			if match[3] != "" && fn == "" {
+				candidate := percentUnescape(match[3])
+				lowCand := strings.ToLower(candidate)
+				if strings.HasSuffix(lowCand, ".gguf") || strings.HasSuffix(lowCand, ".safetensors") {
+					fn = candidate
+				}
 			}
 		}
 	}
@@ -1326,6 +1344,12 @@ func isAuxiliaryGGUF(p string) bool {
 		return true
 	}
 	if auxLoraTail.MatchString(base) {
+		return true
+	}
+	if auxDrafterHead.MatchString(base) {
+		return true
+	}
+	if auxPLEToken.MatchString(base) {
 		return true
 	}
 	return false

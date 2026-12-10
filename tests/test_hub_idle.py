@@ -2,7 +2,7 @@ from unittest.mock import Mock
 import pytest
 import requests
 from fastapi.testclient import TestClient
-from common.hub import search_models, model_files
+from common.hub import search_models, model_files, parse_collection_query, is_auxiliary_gguf
 from server.app import create_colabone_app
 from server.runtime import ColabOneTask, ColabOneConflictError
 
@@ -286,6 +286,87 @@ def test_hub_gated_error_is_actionable_without_leaking_token():
     with pytest.raises(RuntimeError, match="Token") as error:
         search_models(token="secret-token", session=http)
     assert "secret-token" not in str(error.value)
+
+
+def test_hub_collection_search_and_auxiliary_gguf_parity():
+    assert parse_collection_query(
+        "https://huggingface.co/collections/nokeepai/qwen4-35b-a3b-unbound"
+    ) == ("nokeepai", "qwen4-35b-a3b-unbound")
+    assert parse_collection_query(
+        "https://hf.co/collections/nokeepai/qwen4-35b-a3b-unbound-6b148161b7a2319cda1ecd64/"
+    ) == ("nokeepai", "qwen4-35b-a3b-unbound-6b148161b7a2319cda1ecd64")
+    assert parse_collection_query("collections/nokeepai/qwen4-35b-a3b-unbound") == (
+        "nokeepai",
+        "qwen4-35b-a3b-unbound",
+    )
+    assert parse_collection_query("https://huggingface.co/collections/nokeepai") is None
+    assert parse_collection_query("https://evil.example/collections/a/b") is None
+    assert parse_collection_query("collections/nokeepai/..") is None
+
+    assert is_auxiliary_gguf("MTP/mtp-Qwen4-35B-A3B-Unbound-Q8_0.gguf")
+    assert is_auxiliary_gguf("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf")
+    assert is_auxiliary_gguf("Qwen4-35B-A3B-PLE-Q4.gguf")
+    assert not is_auxiliary_gguf("Q4_K_M/Qwen4-35B-A3B-Unbound-Q4_K_M-00001-of-00002.gguf")
+    assert not is_auxiliary_gguf("SimpleModel-Q4_K_M.gguf")
+
+    http = Mock()
+    http.get.return_value = reply(
+        {
+            "slug": "nokeepai/qwen4-35b-a3b-unbound-6b148161b7a2319cda1ecd64",
+            "title": "Qwen4-35B-A3B-Unbound",
+            "description": "Uncensored Qwen4-35B-A3B collection",
+            "owner": {"name": "nokeepai"},
+            "items": [
+                {
+                    "type": "model",
+                    "repoType": "model",
+                    "id": "nokeepai/Qwen4-35B-A3B-Unbound",
+                    "downloads": 977,
+                    "likes": 62,
+                    "pipeline_tag": "text-generation",
+                },
+                {
+                    "type": "model",
+                    "repoType": "model",
+                    "id": "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
+                    "downloads": 174043,
+                    "likes": 300,
+                    "pipeline_tag": "image-text-to-text",
+                },
+                {
+                    "type": "dataset",
+                    "repoType": "dataset",
+                    "id": "nokeepai/some-dataset",
+                    "downloads": 999999,
+                },
+            ],
+        }
+    )
+    res = search_models(
+        query="https://huggingface.co/collections/nokeepai/qwen4-35b-a3b-unbound",
+        modality="image",
+        family="DeepSeek",
+        token="hf_secret",
+        session=http,
+    )
+    assert http.get.call_args.args[0] == (
+        "https://huggingface.co/api/collections/nokeepai/qwen4-35b-a3b-unbound"
+    )
+    assert res["next_cursor"] == ""
+    assert res["collection"]["title"] == "Qwen4-35B-A3B-Unbound"
+    assert res["collection"]["total_items"] == 2
+    assert [m["repo"] for m in res["models"]] == [
+        "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
+        "nokeepai/Qwen4-35B-A3B-Unbound",
+    ]
+
+    http_404 = Mock()
+    http_404.get.return_value = reply({}, code=404)
+    with pytest.raises(RuntimeError, match="合集"):
+        search_models(
+            query="https://hf.co/collections/nokeepai/missing",
+            session=http_404,
+        )
 
 
 def test_idle_grace_countdown_activity_and_polling(runtime, monkeypatch):

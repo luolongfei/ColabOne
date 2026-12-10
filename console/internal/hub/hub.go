@@ -48,6 +48,7 @@ var (
 	ErrHubAccessDenied       = errors.New("这个仓库需要访问权限，请在设置中保存有权限的 Hugging Face Token")
 	ErrHubRateLimited        = errors.New("Hugging Face 请求较多，请稍后重试")
 	ErrHubNetwork            = errors.New("无法连接 Hugging Face，请检查网络后重试")
+	ErrHubCollectionNotFound = errors.New("未找到对应的 Hugging Face 合集，请检查链接是否正确")
 	ErrHubInvalidResponse    = errors.New("模型社区返回了无效结果")
 	ErrHubMissingRevision    = errors.New("模型社区未返回固定版本，请重试")
 )
@@ -177,11 +178,16 @@ var (
 	auxImatrixSufRe = regexp.MustCompile(`[._-]imatrix(?:[._-]?(?:micro\d*|v\d+))?\.gguf$`)
 	auxVocabRe      = regexp.MustCompile(`^(?:vocab|tokenizer|adapter)(?:[._-]|\.gguf$)`)
 	auxLoraRe       = regexp.MustCompile(`[._-]lora\.gguf$`)
+	auxDrafterPreRe = regexp.MustCompile(`^(?:mtp|dflash\d*)(?:[._-]|\.gguf$)`)
+	auxPLETokenRe   = regexp.MustCompile(`(?:^|[._-])ple(?:[._-]|\.gguf$)`)
 
-	repoRe      = regexp.MustCompile(`^[\w.-]+/[\w.-]+$`)
-	commitSHARe = regexp.MustCompile(`^[a-fA-F0-9]{40}$`)
-	sha256Re    = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
-	splitGGUFRe = regexp.MustCompile(`(?i)^(.+)-(\d{5})-of-(\d{5})\.gguf$`)
+	repoRe           = regexp.MustCompile(`^[\w.-]+/[\w.-]+$`)
+	collectionPartRe = regexp.MustCompile(`^[\w.-]+$`)
+	collectionURLRe  = regexp.MustCompile(`(?i)^https?://(?:www\.)?(?:huggingface\.co|hf\.co)/collections/([\w.-]+)/([\w.-]+)/?(?:\?[^#]*)?(?:#.*)?$`)
+	collectionSlugRe = regexp.MustCompile(`(?i)^collections/([\w.-]+)/([\w.-]+)/?$`)
+	commitSHARe      = regexp.MustCompile(`^[a-fA-F0-9]{40}$`)
+	sha256Re         = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
+	splitGGUFRe      = regexp.MustCompile(`(?i)^(.+)-(\d{5})-of-(\d{5})\.gguf$`)
 
 	safetensorsConfigSuffixes = []string{
 		".json", ".txt", ".model", ".jinja", ".tiktoken", ".vocab", ".bpe", ".py",
@@ -252,10 +258,21 @@ type ColabOneHubModel struct {
 	Params    string `json:"params"`
 }
 
+// ColabOneHubCollection describes Hugging Face collection metadata returned for collection queries.
+type ColabOneHubCollection struct {
+	Slug        string `json:"slug"`
+	Title       string `json:"title"`
+	Description string `json:"description,omitempty"`
+	Owner       string `json:"owner,omitempty"`
+	URL         string `json:"url"`
+	TotalItems  int    `json:"total_items"`
+}
+
 // ColabOneHubSearchResult holds paginated Hugging Face model search results.
 type ColabOneHubSearchResult struct {
-	Models     []ColabOneHubModel `json:"models"`
-	NextCursor string             `json:"next_cursor"`
+	Models     []ColabOneHubModel     `json:"models"`
+	NextCursor string                 `json:"next_cursor"`
+	Collection *ColabOneHubCollection `json:"collection,omitempty"`
 }
 
 // ColabOneHubFile describes a runnable GGUF or Safetensors artifact (single file or grouped shards).
@@ -372,7 +389,8 @@ func ExtractQuantization(path string) string {
 }
 
 // IsAuxiliaryGGUF returns true for non-runnable auxiliary GGUF artifacts
-// (mmproj, projector, vision_proj, imatrix calibration files, vocab, tokenizer, adapter, lora).
+// (mmproj, projector, vision_proj, imatrix calibration files, vocab, tokenizer, adapter, lora,
+// standalone MTP/DFlash speculative drafters, and standalone PLE sidecar tables).
 func IsAuxiliaryGGUF(path string) bool {
 	base := strings.ToLower(lastSlashSegment(path))
 	if auxProjectorRe.MatchString(base) {
@@ -393,7 +411,34 @@ func IsAuxiliaryGGUF(path string) bool {
 	if auxLoraRe.MatchString(base) {
 		return true
 	}
+	if auxDrafterPreRe.MatchString(base) {
+		return true
+	}
+	if auxPLETokenRe.MatchString(base) {
+		return true
+	}
 	return false
+}
+
+// ParseCollectionQuery parses a Hugging Face collection URL or collections/<owner>/<slug> shorthand.
+func ParseCollectionQuery(raw string) (owner, slug string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", false
+	}
+	var match []string
+	if m := collectionURLRe.FindStringSubmatch(trimmed); len(m) == 3 {
+		match = m
+	} else if m := collectionSlugRe.FindStringSubmatch(trimmed); len(m) == 3 {
+		match = m
+	} else {
+		return "", "", false
+	}
+	owner, slug = match[1], match[2]
+	if !isValidCollectionPart(owner) || !isValidCollectionPart(slug) {
+		return "", "", false
+	}
+	return owner, slug, true
 }
 
 // ClassifyModality classifies a Hugging Face repository as "text", "image", or "video".
@@ -490,6 +535,19 @@ func (c *ColabOneHubClient) SearchModels(
 	}
 
 	cleanQuery := strings.TrimSpace(opts.Query)
+	if colOwner, colSlug, isCol := ParseCollectionQuery(cleanQuery); isCol {
+		if strings.HasPrefix(opts.Cursor, compoundCursorPrefix) {
+			return nil, ErrInvalidSearchCursor
+		}
+		if opts.Cursor != "" {
+			return &ColabOneHubSearchResult{
+				Models:     []ColabOneHubModel{},
+				NextCursor: "",
+			}, nil
+		}
+		return c.fetchHubCollection(ctx, colOwner, colSlug, sortKey, opts.Token)
+	}
+
 	cleanFamily := strings.TrimSpace(opts.Family)
 	effectiveQuery := cleanQuery
 	if cleanFamily != "" && !strings.Contains(strings.ToLower(cleanQuery), strings.ToLower(cleanFamily)) {
@@ -934,6 +992,118 @@ func (c *ColabOneHubClient) fetchHubModelsPage(
 	return models, nextCursor, nil
 }
 
+func (c *ColabOneHubClient) collectionsBaseURL() string {
+	base := c.baseURL()
+	if strings.HasSuffix(base, "/api/models") {
+		return strings.TrimSuffix(base, "/api/models") + "/api/collections"
+	}
+	return base + "/collections"
+}
+
+func (c *ColabOneHubClient) fetchHubCollection(
+	ctx context.Context,
+	owner string,
+	slug string,
+	sortKey string,
+	token string,
+) (*ColabOneHubSearchResult, error) {
+	targetURL := c.collectionsBaseURL() + "/" + owner + "/" + slug
+	body, _, err := c.doGetURL(ctx, targetURL, nil, token, true)
+	if err != nil {
+		return nil, err
+	}
+
+	obj, err := decodeJSONObject(body)
+	if err != nil {
+		return nil, ErrHubInvalidResponse
+	}
+
+	var rawItems []any
+	if val, exists := obj["items"]; exists && val != nil {
+		arr, ok := val.([]any)
+		if !ok {
+			return nil, ErrHubInvalidResponse
+		}
+		rawItems = arr
+	}
+
+	models := make([]ColabOneHubModel, 0, len(rawItems))
+	seenIdx := make(map[string]int, len(rawItems))
+	for _, elem := range rawItems {
+		item, ok := elem.(map[string]any)
+		if !ok {
+			continue
+		}
+		itemType := strings.ToLower(strings.TrimSpace(stringField(item["type"])))
+		repoType := strings.ToLower(strings.TrimSpace(stringField(item["repoType"])))
+		if itemType == "" && repoType == "" {
+			continue
+		}
+		if (itemType != "" && itemType != "model") || (repoType != "" && repoType != "model") {
+			continue
+		}
+		repo := stringField(item["id"])
+		if !isValidRepo(repo) {
+			continue
+		}
+		pipeline := stringField(item["pipeline_tag"])
+		tags := stringSliceField(item["tags"])
+		itemModality := ClassifyModality(pipeline, tags, repo)
+		m := ColabOneHubModel{
+			Repo:      repo,
+			Downloads: int64Field(item["downloads"]),
+			Likes:     int64Field(item["likes"]),
+			Updated:   stringField(item["lastModified"]),
+			Gated:     truthyField(item["gated"]),
+			Pipeline:  pipeline,
+			Modality:  itemModality,
+			ComfyOnly: itemModality == "image" || itemModality == "video",
+			Family:    InferFamily(repo),
+			Params:    InferParams(repo),
+		}
+		if idx, exists := seenIdx[repo]; exists {
+			if m.Downloads > models[idx].Downloads {
+				models[idx] = m
+			}
+			continue
+		}
+		seenIdx[repo] = len(models)
+		models = append(models, m)
+	}
+
+	sortHubModels(models, sortKey)
+
+	canonicalSlug := owner + "/" + slug
+	if rawSlug := strings.TrimSpace(stringField(obj["slug"])); rawSlug != "" {
+		if sOwner, sSlug, ok := strings.Cut(rawSlug, "/"); ok && isValidCollectionPart(sOwner) && isValidCollectionPart(sSlug) {
+			canonicalSlug = sOwner + "/" + sSlug
+		}
+	}
+	title := strings.TrimSpace(stringField(obj["title"]))
+	if title == "" {
+		title = slug
+	}
+	ownerName := owner
+	if ownerObj, ok := obj["owner"].(map[string]any); ok {
+		if name := strings.TrimSpace(stringField(ownerObj["name"])); name != "" {
+			ownerName = name
+		}
+	}
+
+	return &ColabOneHubSearchResult{
+		Models:     models,
+		NextCursor: "",
+		Collection: &ColabOneHubCollection{
+			Slug:        canonicalSlug,
+			Title:       title,
+			Description: strings.TrimSpace(stringField(obj["description"])),
+			Owner:       ownerName,
+			URL:         "https://huggingface.co/collections/" + owner + "/" + slug,
+			TotalItems:  len(models),
+		},
+	}, nil
+}
+
 // ModelFiles fetches the pinned main revision metadata and runnable GGUF file list for a repo.
 func (c *ColabOneHubClient) ModelFiles(
 	ctx context.Context,
@@ -1162,10 +1332,20 @@ func (c *ColabOneHubClient) doGet(
 	params url.Values,
 	token string,
 ) ([]byte, http.Header, error) {
+	return c.doGetURL(ctx, c.baseURL()+path, params, token, false)
+}
+
+func (c *ColabOneHubClient) doGetURL(
+	ctx context.Context,
+	rawURL string,
+	params url.Values,
+	token string,
+	collectionNotFound bool,
+) ([]byte, http.Header, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	target, err := url.Parse(c.baseURL() + path)
+	target, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, nil, ErrHubNetwork
 	}
@@ -1199,6 +1379,9 @@ func (c *ColabOneHubClient) doGet(
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, nil, ErrHubRateLimited
+	}
+	if collectionNotFound && resp.StatusCode == http.StatusNotFound {
+		return nil, nil, ErrHubCollectionNotFound
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return nil, nil, ErrHubNetwork
@@ -1245,6 +1428,10 @@ func lastSlashSegment(s string) string {
 		return s[idx+1:]
 	}
 	return s
+}
+
+func isValidCollectionPart(part string) bool {
+	return collectionPartRe.MatchString(part) && part != "." && part != ".."
 }
 
 func isValidRepo(repo string) bool {
