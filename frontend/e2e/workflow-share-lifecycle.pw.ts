@@ -2,6 +2,43 @@ import { test, expect, type Page, type Route } from "@playwright/test";
 
 type ColabOneShareFixture = ReturnType<typeof makeShare>;
 
+async function waitForWorkflowShareModalReady(page: Page) {
+  await expect(page.getByTestId("workflow-share-modal")).toBeVisible();
+  await expect
+    .poll(async () =>
+      page.evaluate(async () => {
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        );
+        const modal = document
+          .querySelector<HTMLElement>('[data-testid="workflow-share-modal"]')
+          ?.closest<HTMLElement>(".ant-modal");
+        const content = modal?.querySelector<HTMLElement>(".ant-modal-content");
+        if (!modal || !content || content.clientHeight < 200) return false;
+        const cls = modal.className || "";
+        if (/\bant-zoom-(?:enter|appear)(?:-active)?\b/.test(cls)) {
+          return false;
+        }
+        const tf = window.getComputedStyle(modal).transform;
+        if (tf && tf !== "none" && tf !== "matrix(1, 0, 0, 1, 0, 0)") {
+          return false;
+        }
+        if (
+          typeof modal.getAnimations === "function" &&
+          modal.getAnimations().some((a) => a.playState === "running")
+        ) {
+          return false;
+        }
+        const rect = content.getBoundingClientRect();
+        return (
+          Math.abs(rect.width - content.clientWidth) <= 1 &&
+          Math.abs(rect.height - content.clientHeight) <= 1
+        );
+      }),
+    )
+    .toBe(true);
+}
+
 function makeShare(id: string, cuLimit: number, status = "active") {
   return {
     id,
@@ -632,7 +669,7 @@ test("create workflow share starts unselected, stays clickable, and smoothly scr
   await expect(page.getByTestId("nav-web-mode-badge")).toBeVisible();
   await page.getByRole("button", { name: "ComfyUI", exact: true }).click();
   await page.getByTestId("comfy-share-workflows-btn").click();
-  await expect(page.getByTestId("workflow-share-modal")).toBeVisible();
+  await waitForWorkflowShareModalReady(page);
 
   // No workflow is pre-selected by default.
   for (const wfId of ["wf-A", "wf-B", "wf-used"]) {
@@ -1612,7 +1649,7 @@ test("workflow card quick-share button sits left of Configure and skips workflow
   await expect(
     page.locator(".co-comfy-param-drawer-root .ant-drawer-content"),
   ).toBeHidden();
-  await expect(page.getByTestId("workflow-share-modal")).toBeVisible();
+  await waitForWorkflowShareModalReady(page);
   await expect(
     page.getByTestId("workflow-share-workflow-section"),
   ).toHaveCount(0);
@@ -1646,7 +1683,7 @@ test("workflow card quick-share button sits left of Configure and skips workflow
   );
   await expect(dhQuickShareBtn).toBeVisible();
   await dhQuickShareBtn.click();
-  await expect(page.getByTestId("workflow-share-modal")).toBeVisible();
+  await waitForWorkflowShareModalReady(page);
   await expect(
     page.getByTestId("workflow-share-scoped-colabone-digital-human-group"),
   ).toBeVisible();
@@ -1677,7 +1714,7 @@ test("workflow card quick-share button sits left of Configure and skips workflow
   await expect(page.locator(".ant-popconfirm:visible")).toHaveCount(1);
   await customCard.getByTestId("comfy-wf-quick-share-wf-custom-portrait").click();
   await expect(page.locator(".ant-popconfirm:visible")).toHaveCount(0);
-  await expect(page.getByTestId("workflow-share-modal")).toBeVisible();
+  await waitForWorkflowShareModalReady(page);
   await expect(
     page.getByTestId("workflow-share-scoped-wf-custom-portrait"),
   ).toBeVisible();
@@ -1699,7 +1736,7 @@ test("workflow card quick-share button sits left of Configure and skips workflow
 
   // 6. Re-opening via the top toolbar button restores the full multi-select workflow checklist.
   await page.getByTestId("comfy-share-workflows-btn").click();
-  await expect(page.getByTestId("workflow-share-modal")).toBeVisible();
+  await waitForWorkflowShareModalReady(page);
   await expect(page.getByTestId("workflow-share-scoped-workflow")).toHaveCount(
     0,
   );

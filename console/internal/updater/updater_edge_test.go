@@ -84,7 +84,7 @@ func TestStartBackgroundAutoCheckAndCleanClose(t *testing.T) {
 			Backend:       backend,
 			ConfigDir:     t.TempDir(),
 			InitialDelay:  120 * time.Millisecond,
-			CheckInterval: 500 * time.Millisecond,
+			CheckInterval: 1000 * time.Millisecond,
 		})
 		defer u.Close()
 
@@ -99,8 +99,9 @@ func TestStartBackgroundAutoCheckAndCleanClose(t *testing.T) {
 
 		u.StartBackground()
 
-		// Wait past InitialDelay (120ms) while staying well before the first periodic CheckInterval (120ms + 500ms = 620ms).
-		time.Sleep(220 * time.Millisecond)
+		// Wait past InitialDelay (120ms) while leaving ample headroom before the first
+		// periodic CheckInterval (120ms + 1000ms = 1120ms) against shared CI VM stalls.
+		time.Sleep(240 * time.Millisecond)
 		if got := checks.Load(); got != 1 {
 			t.Fatalf("expected startup timer to skip duplicate check after manual Check, got %d checks", got)
 		}

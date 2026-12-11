@@ -202,9 +202,12 @@ class SkillPackageTests(unittest.TestCase):
             "## Bug Fixes",
             "--added-zh",
             "--added-en",
-            "--check --with-e2e",
-            "tools/install.py",
-            "本地全量预检",
+            "tools/release_version.py",
+            "tools/sync_service_bundle.py --check",
+            "verify (ubuntu-latest)",
+            "e2e (ubuntu-latest, 1/2)",
+            "check (windows-latest)",
+            "check (macos-latest)",
             "dispatch --workflow ci.yml",
             "preflight-status",
             "--require-green",
@@ -213,29 +216,29 @@ class SkillPackageTests(unittest.TestCase):
         ):
             self.assertIn(token, skill_md)
         for obsolete in (
-            "不在本地执行",
-            "without redundant local",
-            "不做本地测试",
-            "无需本地重复跑全量测试",
+            "本地全量预检",
+            "必须先在本地完整跑通",
+            "--check --with-e2e",
+            "严禁删除或强制移动已推送标签",
+            "## 中文",
+            "## English",
         ):
             self.assertNotIn(obsolete, skill_md)
         actions_doc = (SKILL_DIR / "references/github-actions.md").read_text(encoding="utf-8")
         self.assertIn("同一个目标版本", actions_doc)
         self.assertIn("git push origin :refs/tags/vX.Y.Z", actions_doc)
-        self.assertIn("--check --with-e2e", actions_doc)
-        self.assertNotIn("无需先在本地跑测试", actions_doc)
-        self.assertNotIn("无需本地重复跑全量测试", actions_doc)
+        self.assertIn("sync_service_bundle.py --check", actions_doc)
+        self.assertIn("verify (ubuntu-latest)", actions_doc)
+        self.assertNotIn("--check --with-e2e", actions_doc)
         self.assertNotIn("严禁删除或强制移动已推送的发布标签", actions_doc)
         checklist_doc = (SKILL_DIR / "references/release-checklist.md").read_text(encoding="utf-8")
-        self.assertIn("--check --with-e2e", checklist_doc)
-        self.assertNotIn("不在本地执行", checklist_doc)
-        self.assertNotIn("不在本地重复跑全量测试", checklist_doc)
+        self.assertIn("tools/sync_service_bundle.py --check", checklist_doc)
+        self.assertIn("--scope host", checklist_doc)
+        self.assertIn("verify (ubuntu-latest)", checklist_doc)
+        self.assertNotIn("必须先在本地完整跑通", checklist_doc)
         openai_yaml = (SKILL_DIR / "agents/openai.yaml").read_text(encoding="utf-8")
-        self.assertIn("--with-e2e", openai_yaml)
-        self.assertNotIn("skip local", openai_yaml)
-        self.assertNotIn("严禁删除或强制移动已推送标签", skill_md)
-        self.assertNotIn("## 中文", skill_md)
-        self.assertNotIn("## English", skill_md)
+        self.assertIn("sync_service_bundle.py --check", openai_yaml)
+        self.assertNotIn("--with-e2e", openai_yaml)
         self.assertLess(skill_md.index("## 新增功能"), skill_md.index("## New Features"))
         self.assertTrue((SKILL_DIR / "agents/openai.yaml").is_file())
         self.assertTrue((SKILL_DIR / "references/release-checklist.md").is_file())
@@ -1338,14 +1341,35 @@ class GitHubActionsHTTPContractTests(unittest.TestCase):
         green_jobs = {
             "jobs": [
                 {
+                    "id": 100,
+                    "name": "verify (ubuntu-latest)",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [],
+                },
+                {
                     "id": 101,
-                    "name": "check (windows-latest)",
+                    "name": "e2e (ubuntu-latest, 1/2)",
                     "status": "completed",
                     "conclusion": "success",
                     "steps": [],
                 },
                 {
                     "id": 102,
+                    "name": "e2e (ubuntu-latest, 2/2)",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [],
+                },
+                {
+                    "id": 103,
+                    "name": "check (windows-latest)",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [],
+                },
+                {
+                    "id": 104,
                     "name": "check (macos-latest)",
                     "status": "completed",
                     "conclusion": "success",
@@ -1393,7 +1417,13 @@ class GitHubActionsHTTPContractTests(unittest.TestCase):
         self.assertTrue(res["already_passed"])
         self.assertEqual(
             res["platforms"],
-            {"windows-latest": "success", "macos-latest": "success"},
+            {
+                "ubuntu-latest": "success",
+                "e2e-ubuntu-1/2": "success",
+                "e2e-ubuntu-2/2": "success",
+                "windows-latest": "success",
+                "macos-latest": "success",
+            },
         )
         self.assertEqual([m for m, _, _, _ in requests], ["GET", "GET", "GET"])
 
@@ -1458,6 +1488,9 @@ class GitHubActionsHTTPContractTests(unittest.TestCase):
         self.assertEqual(status["state"], "failed")
         self.assertEqual(status["platforms"]["windows-latest"], "success")
         self.assertEqual(status["platforms"]["macos-latest"], "missing")
+        self.assertEqual(status["platforms"]["ubuntu-latest"], "missing")
+        self.assertEqual(status["platforms"]["e2e-ubuntu-1/2"], "missing")
+        self.assertEqual(status["platforms"]["e2e-ubuntu-2/2"], "missing")
 
         # 6. CLI preflight-status --require-green returns 0 when ready and 1 when not ready
         with patch.object(

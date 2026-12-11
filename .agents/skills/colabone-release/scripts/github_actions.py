@@ -28,7 +28,14 @@ COLABONE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 COLABONE_ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 COLABONE_WORKFLOW_CHOICES = ("release.yml", "ci.yml")
 COLABONE_EVENT_CHOICES = ("push", "workflow_dispatch")
-COLABONE_PREFLIGHT_PLATFORMS = ("windows-latest", "macos-latest")
+COLABONE_PREFLIGHT_JOBS = (
+    ("ubuntu-latest", "verify (ubuntu-latest)"),
+    ("e2e-ubuntu-1/2", "e2e (ubuntu-latest, 1/2)"),
+    ("e2e-ubuntu-2/2", "e2e (ubuntu-latest, 2/2)"),
+    ("windows-latest", "check (windows-latest)"),
+    ("macos-latest", "check (macos-latest)"),
+)
+COLABONE_PREFLIGHT_PLATFORMS = tuple(key for key, _ in COLABONE_PREFLIGHT_JOBS)
 COLABONE_ACTIVE_RUN_STATUSES = frozenset(
     {"queued", "in_progress", "waiting", "requested", "pending"}
 )
@@ -360,8 +367,7 @@ def colabone_list_runs(
 
 def _colabone_extract_preflight_platforms(jobs: list[dict]) -> dict[str, str]:
     platforms: dict[str, str] = {}
-    for platform in COLABONE_PREFLIGHT_PLATFORMS:
-        expected_suffix = f"check ({platform})"
+    for platform, expected_suffix in COLABONE_PREFLIGHT_JOBS:
         matched_job = next(
             (
                 job

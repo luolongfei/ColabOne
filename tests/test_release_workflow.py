@@ -76,6 +76,13 @@ def test_release_workflow_triggers_only_on_version_tags_and_manual_dispatch():
     assert "%(contents:subject)" in workflow
 
     ci_workflow = _read(".github/workflows/ci.yml")
+    assert "verify-linux:" in ci_workflow
+    assert "runs-on: ubuntu-latest" in ci_workflow
+    assert "--check --scope full" in ci_workflow
+    assert "e2e-linux:" in ci_workflow
+    assert "npx playwright test --shard=${{ matrix.shard }}/2" in ci_workflow
+    assert "os: [windows-latest, macos-latest]" in ci_workflow
+    assert "--check --scope host" in ci_workflow
     assert "MYGO_UPDATER_PRIVATE_KEY" in ci_workflow
     assert "dist/ColabOne-*-setup.exe" in ci_workflow
     assert "dist/ColabOne-*.dmg" in ci_workflow

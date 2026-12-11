@@ -24,6 +24,56 @@ concurrency:
   group: ci-${{ inputs.ref || github.ref }}
   cancel-in-progress: false
 jobs:
+  verify-linux:
+    name: verify (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: console/go.mod
+          cache-dependency-path: console/go.sum
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: python -m pip install -r requirements-dev.txt
+      - run: npm --prefix frontend ci
+      - name: Full offline checks
+        run: python tools/install.py --root "${{ runner.temp }}/colabone-check" --check --scope full
+
+  e2e-linux:
+    name: e2e (ubuntu-latest, ${{ matrix.shard }}/2)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm --prefix frontend ci
+      - name: Build frontend for UI regression tests
+        run: npm --prefix frontend run build
+      - name: Install test browser
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      - name: Offline UI regression tests
+        working-directory: frontend
+        run: npx playwright test --shard=${{ matrix.shard }}/2
+
   check:
     name: check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -47,16 +97,11 @@ jobs:
           node-version: '26'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - run: python -m pip install -r requirements-dev.txt
+      - name: Install host test runner
+        run: python -c "import re, subprocess, sys; req = next(l.strip() for l in open('requirements-dev.txt', encoding='utf-8') if re.match(r'^pytest([=<>!~]|$)', l.strip())); subprocess.check_call([sys.executable, '-m', 'pip', 'install', req])"
       - run: npm --prefix frontend ci
-      - name: Offline checks
-        run: python tools/install.py --root "${{ runner.temp }}/colabone-check" --check
-      - name: Install test browser
-        working-directory: frontend
-        run: npx playwright install chromium
-      - name: Offline UI regression tests
-        working-directory: frontend
-        run: npx playwright test
+      - name: Native host checks
+        run: python tools/install.py --root "${{ runner.temp }}/colabone-check" --check --scope host
       - name: Build native installer package and self-test
         env:
           GH_TOKEN: ${{ github.token }}

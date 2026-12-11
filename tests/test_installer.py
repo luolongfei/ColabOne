@@ -660,3 +660,35 @@ def test_live_acceptance_module_has_no_bridge_dependency_and_validates_budget(mo
     monkeypatch.setattr(sys, "argv", ["live_acceptance.py", "--max-cu", "5"])
     with pytest.raises(SystemExit, match="pure Go"):
         live_acceptance.main()
+
+
+def test_check_host_scope_runs_native_go_and_host_packaging_contracts_only(monkeypatch):
+    calls: list[tuple[list[str], Path]] = []
+    bundle_checks: list[Path] = []
+
+    monkeypatch.setattr(
+        install_mod, "check_service_bundle", lambda root: bundle_checks.append(root)
+    )
+    monkeypatch.setattr(
+        install_mod,
+        "run",
+        lambda args, cwd=install_mod.ROOT, **kw: calls.append((list(args), Path(cwd))),
+    )
+
+    install_mod.check(with_e2e=False, scope="host")
+
+    assert bundle_checks == [install_mod.ROOT]
+    assert calls == [
+        (["go", "vet", "./..."], install_mod.ROOT / "console"),
+        (["go", "test", "./..."], install_mod.ROOT / "console"),
+        (
+            [sys.executable, "-m", "pytest", "-q", *install_mod.COLABONE_HOST_PYTEST_TARGETS],
+            install_mod.ROOT,
+        ),
+    ]
+    # Host scope must never run remote Linux server/ pytest or frontend E2E unless requested.
+    assert not any("tests" in args and args[-1] == "tests" for args, _ in calls)
+    assert not any("playwright" in args for args, _ in calls)
+
+    with pytest.raises(ValueError, match="Unsupported check scope"):
+        install_mod.check(scope="unknown")

@@ -88,10 +88,19 @@ export function colabOneScrollBannerIntoView(
     if (isColabOneScrollableY(ancestor)) {
       sawScrollableAncestor = true;
       const containerRect = ancestor.getBoundingClientRect();
+      // Account for CSS transform scaling (e.g. AntD modal zoom-in transitions)
+      // because getBoundingClientRect() returns transformed visual pixels while
+      // scrollTop and clientHeight operate in unscaled CSS layout pixels.
+      const rawScaleY =
+        ancestor.offsetHeight > 0 && containerRect.height > 0
+          ? containerRect.height / ancestor.offsetHeight
+          : 1;
+      const scaleY =
+        Number.isFinite(rawScaleY) && rawScaleY > 0.01 ? rawScaleY : 1;
       const targetTop = initialTargetRect.top + cumulativeShiftY;
       const targetBottom = initialTargetRect.bottom + cumulativeShiftY;
-      const minVisibleTop = containerRect.top + topGapPx;
-      const maxVisibleBottom = containerRect.bottom - bottomGapPx;
+      const minVisibleTop = containerRect.top + topGapPx * scaleY;
+      const maxVisibleBottom = containerRect.bottom - bottomGapPx * scaleY;
       const maxScrollTop = Math.max(
         0,
         ancestor.scrollHeight - ancestor.clientHeight,
@@ -100,13 +109,13 @@ export function colabOneScrollBannerIntoView(
       let desiredScrollTop: number | null = null;
       if (targetTop < minVisibleTop) {
         const targetTopInContent =
-          targetTop - containerRect.top + ancestor.scrollTop;
+          (targetTop - containerRect.top) / scaleY + ancestor.scrollTop;
         desiredScrollTop = Math.max(0, targetTopInContent - topGapPx);
       } else if (targetBottom > maxVisibleBottom) {
         const targetTopInContent =
-          targetTop - containerRect.top + ancestor.scrollTop;
+          (targetTop - containerRect.top) / scaleY + ancestor.scrollTop;
         const targetBottomInContent =
-          targetBottom - containerRect.top + ancestor.scrollTop;
+          (targetBottom - containerRect.top) / scaleY + ancestor.scrollTop;
         const minScrollForBottom =
           targetBottomInContent - ancestor.clientHeight + bottomGapPx;
         const maxScrollWithTopGap = Math.max(0, targetTopInContent - topGapPx);
@@ -124,7 +133,7 @@ export function colabOneScrollBannerIntoView(
         if (Math.abs(clamped - ancestor.scrollTop) >= 1) {
           const prevScrollTop = ancestor.scrollTop;
           scrollElementToTop(ancestor, clamped, behavior);
-          cumulativeShiftY += prevScrollTop - clamped;
+          cumulativeShiftY += (prevScrollTop - clamped) * scaleY;
           scrolledAny = true;
         }
       }

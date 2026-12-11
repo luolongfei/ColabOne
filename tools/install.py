@@ -30,6 +30,14 @@ _RELEASE_SECRET_ENV_KEYS = (
     "GITHUB_TOKEN",
 )
 
+COLABONE_CHECK_SCOPES = ("full", "host")
+COLABONE_HOST_PYTEST_TARGETS = (
+    "tests/test_installer.py",
+    "tests/test_release_workflow.py",
+    "tests/test_release_update_manifest.py",
+    "tests/test_colabone_release_skill.py",
+)
+
 
 def _clean_env(*, keep_release_secrets: bool = False):
     env = bundle.go_env()
@@ -350,7 +358,25 @@ def _remove_legacy_stage_dirs(target: Path) -> None:
             stale.unlink()
 
 
-def check(with_e2e: bool = False):
+def check(with_e2e: bool = False, scope: str = "full"):
+    if scope not in COLABONE_CHECK_SCOPES:
+        raise ValueError(f"Unsupported check scope: {scope!r}")
+    if scope == "host":
+        # Host-only checks target code that actually executes or packages on this
+        # desktop OS (Windows/macOS): embedded bundle integrity, native Go checks
+        # and unit tests, and host packaging/release contracts. Remote Linux Colab
+        # Python server tests and mock-backend Chromium E2E run once on Linux.
+        check_service_bundle(ROOT)
+        run(["go", "vet", "./..."], ROOT / "console")
+        run(["go", "test", "./..."], ROOT / "console")
+        run([sys.executable, "-m", "pytest", "-q", *COLABONE_HOST_PYTEST_TARGETS])
+        if with_e2e:
+            run(
+                ["npx.cmd" if os.name == "nt" else "npx", "playwright", "test"],
+                ROOT / "frontend",
+                timeout=1200,
+            )
+        return
     run(
         [
             sys.executable,
@@ -398,10 +424,16 @@ def check(with_e2e: bool = False):
         )
 
 
-def install(root, check_only=False, build_installer=False, with_e2e=False):
+def install(
+    root,
+    check_only=False,
+    build_installer=False,
+    with_e2e=False,
+    check_scope: str = "full",
+):
     paths = bundle.ColabOneInstallPaths(root)
     if check_only:
-        check(with_e2e=with_e2e)
+        check(with_e2e=with_e2e, scope=check_scope)
         return paths.target_install
     sync_service_bundle(ROOT)
     goos = _host_goos()
@@ -474,6 +506,12 @@ def main():
         help="Also run frontend Playwright UI regression tests during --check",
     )
     parser.add_argument(
+        "--scope",
+        choices=COLABONE_CHECK_SCOPES,
+        default="full",
+        help="Check scope for --check: 'full' (all offline checks) or 'host' (native Go and packaging contracts only)",
+    )
+    parser.add_argument(
         "--installer",
         action="store_true",
         help="Build the native platform installer (.exe on Windows, .dmg on macOS)",
@@ -484,6 +522,7 @@ def main():
         args.check,
         build_installer=args.installer,
         with_e2e=args.with_e2e,
+        check_scope=args.scope,
     )
 
 

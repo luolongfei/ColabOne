@@ -2614,12 +2614,26 @@ test("mobile photo viewer supports fullscreen immersive mode, cyclic swipe, pinc
     await expect(gallery.getByTestId("output-gallery-zoom-controls")).toBeHidden();
 
     await expect
-      .poll(async () => {
-        const box = await gallery.boundingBox();
-        return box
-          ? { w: Math.round(box.width), h: Math.round(box.height) }
-          : null;
-      })
+      .poll(async () =>
+        gallery.evaluate(async (el) => {
+          await new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          );
+          const modal = el.closest<HTMLElement>(".ant-modal") || el;
+          const cls = modal.className || "";
+          if (/\bant-zoom-(?:enter|appear)(?:-active)?\b/.test(cls)) {
+            return null;
+          }
+          if (
+            typeof modal.getAnimations === "function" &&
+            modal.getAnimations().some((a) => a.playState === "running")
+          ) {
+            return null;
+          }
+          const box = el.getBoundingClientRect();
+          return { w: Math.round(box.width), h: Math.round(box.height) };
+        }),
+      )
       .toEqual({ w: 390, h: 844 });
 
     // Cyclic horizontal swipe: 1/3 -> 2/3 -> 3/3 -> wraps to 1/3 -> swipe right to 3/3

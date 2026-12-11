@@ -6,7 +6,7 @@
 
 - `.github/workflows/release.yml` 负责整条发布链路：
   1. `Validate release metadata`：核验 SemVer 标签、提交 SHA 和三处源码版本清单
-  2. `Build and check packages`（复用 `.github/workflows/ci.yml`）：在 `windows-latest` 与 `macos-latest` 上执行离线检查、Playwright UI 回归测试和原生安装包打包审计
+  2. `Build and check packages`（复用 `.github/workflows/ci.yml`）：并行运行 `verify (ubuntu-latest)`（全量离线检查与 Linux 远端服务 `pytest`）、`e2e (ubuntu-latest, 1/2)` 与 `e2e (ubuntu-latest, 2/2)`（双分片 Playwright UI 回归）、以及 `check (windows-latest)` 与 `check (macos-latest)`（原生 Go 检查/单测、主机打包契约测试与原生安装包打包自检）
   3. `Publish GitHub Release`：确认标签未漂移、下载双平台安装包与自动更新产物、生成 `SHA256SUMS.txt` 并发布 GitHub Release
 - 发布完成必须同时满足：
   1. 匹配当前 `release.yml` + `push` + `vX.Y.Z` + 精确 `git_sha` 的运行状态为 `completed` 且结论为 `success`
@@ -32,15 +32,15 @@ SSH 密钥不是 GitHub REST API Token；使用 SSH remote 时需提供前三种
 | --- | --- |
 | 查询工作流运行、任务、下载日志、预检状态 | Actions: Read |
 | 查询 GitHub Release 及附件 | Contents: Read |
-| 触发 `ci.yml` 双平台预检、重跑失败任务 | Actions: Read and write |
+| 触发 `ci.yml` 远端全矩阵诊断、重跑失败任务 | Actions: Read and write |
 
 发布前应先执行一次只读查询核实读权限；只读查询成功不代表具备写权限，不要用重跑来试探写权限。遇到 HTTP 401/403/404 时保留完整状态码、响应头和响应体并一次向用户说明需检查的权限与网页操作链接（用户也可直接在 GitHub 页面触发 `ci.yml` 或点击 **Re-run failed jobs**）。
 
 > `gh run watch` 不兼容部分细粒度 PAT；轮询时优先采用周期性 REST 查询，不要求用户放宽 Token 权限。
 
-## 可选：单独触发远端双平台诊断（`ci.yml`）
+## 可选：单独触发远端全矩阵诊断（`ci.yml`）
 
-常规发版**必须先在本地完整跑通 `tools/install.py --root <tmp> --check --with-e2e`**（含离线全量测试与 Playwright UI 回归）后再推送 `vX.Y.Z` 附注标签，由 `.github/workflows/release.yml` 自动调用 `ci.yml` 完成 Windows + macOS 双平台校验、打包自检与发布，通常无需在打标签前额外手动触发一轮 `ci.yml`。仅当需要不打标签单独诊断 `main` 某提交在双平台的构建/测试表现时，按需执行：
+常规发版本地只做版本清单与 `sync_service_bundle.py --check` 等秒级必要核对，不重复跑本地全量测试，直接推送 `vX.Y.Z` 附注标签由 `.github/workflows/release.yml` 自动调用 `ci.yml` 完成全量校验、原生打包与发布。仅当需要不打标签单独诊断 `main` 某提交在远端全矩阵的构建/测试表现时，按需执行：
 
 ```bash
 PREFLIGHT_SHA=$(git rev-parse HEAD)
@@ -49,11 +49,11 @@ SCRIPT=.agents/skills/colabone-release/scripts/github_actions.py
 # 1. 触发 ci.yml 预检（若同 SHA 已有全绿或运行中记录则幂等跳过，加 --force 可强制重跑）
 python3 "$SCRIPT" dispatch --workflow ci.yml --ref main --sha "$PREFLIGHT_SHA" < /dev/null
 
-# 2. 轮询预检运行列表与双平台任务状态
+# 2. 轮询预检运行列表与全矩阵任务状态
 python3 "$SCRIPT" list --workflow ci.yml --branch main --event workflow_dispatch --sha "$PREFLIGHT_SHA" < /dev/null
 python3 "$SCRIPT" preflight-status --branch main --sha "$PREFLIGHT_SHA" < /dev/null
 
-# 3. 确认 windows-latest 与 macos-latest 均已完成且成功（未就绪时退出码为 1）
+# 3. 确认 Linux 校验、双分片 E2E 与 Windows/macOS 原生检查均已完成且成功（未就绪时退出码为 1）
 python3 "$SCRIPT" preflight-status --branch main --sha "$PREFLIGHT_SHA" --require-green < /dev/null
 
 # 如预检遇到外部网络抖动失败，可在核实日志后对预检运行执行一次失败任务重跑：
@@ -108,9 +108,9 @@ gh release view "$RELEASE_TAG" --json tagName,name,body,isDraft,isPrerelease,url
 
 ## 失败恢复与停止条件
 
-1. 先通过 `show` 和 `logs` 读取失败任务日志，确认具体失败阶段（元数据校验、Windows/macOS 测试或打包、还是 Release 发布）。
+1. 先通过 `show` 和 `logs` 读取失败任务日志，确认具体失败阶段（元数据校验、Linux 校验/E2E、Windows/macOS 原生测试或打包、还是 Release 发布）。
 2. 区分问题类型：
-   - **源码/测试/工作流脚本缺陷**：不能靠重跑旧提交获取新代码，也**绝不因为线上检测或构建失败就把版本号 `+1` 另发新版本**；必须直接在 `main` 上修复问题（保持三处版本清单仍为目标版本 `X.Y.Z`），**先在本地重新跑通 `tools/install.py --root <tmp> --check --with-e2e` 确认修复有效且无回归后再推送**。若目标标签 `vX.Y.Z` 已推送或已生成失败/草稿/不完整 GitHub Release，先删除该旧 Release（如有）以及远端和本地的旧标签 `vX.Y.Z`（`git push origin :refs/tags/vX.Y.Z`、`git tag -d vX.Y.Z`），再对修复后的提交重新创建附注标签 `vX.Y.Z` 并推送触发远端重新验证发布，持续迭代直到同一个版本 `vX.Y.Z` 成功发布且全部产物完整可用（保证不存在空版本或不可用版本）
+   - **源码/测试/工作流脚本缺陷**：不能靠重跑旧提交获取新代码，也**绝不因为线上检测或构建失败就把版本号 `+1` 另发新版本**；必须直接在 `main` 上修复问题（保持三处版本清单仍为目标版本 `X.Y.Z`，本地仅按需做定向复现验证，无需重跑本地全量测试），推送 `main` 后再由远端全矩阵验收。若目标标签 `vX.Y.Z` 已推送或已生成失败/草稿/不完整 GitHub Release，先删除该旧 Release（如有）以及远端和本地的旧标签 `vX.Y.Z`（`git push origin :refs/tags/vX.Y.Z`、`git tag -d vX.Y.Z`），再对修复后的提交重新创建附注标签 `vX.Y.Z` 并推送触发远端重新验证发布，持续迭代直到同一个版本 `vX.Y.Z` 成功发布且全部产物完整可用（保证不存在空版本或不可用版本）
    - **外部临时故障**（如 runner 瞬断、下载依赖超时、临时网络抖动等）：确认原因后，允许对本次已授权的标签与 SHA 自动执行一次 `rerun-failed`
 3. 同因再次失败时立即停止自动重跑，保留运行链接与日志证据并向用户报告阻塞。运行中、排队中、已取消或已成功的运行均不自动重跑。
 4. 仅调用失败任务重跑端点，不自动重跑全部任务，不自动取消任务：

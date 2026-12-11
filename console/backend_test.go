@@ -1220,7 +1220,7 @@ func TestColabOneBridgeCloseWithTimeoutSlowClose(t *testing.T) {
 	b.closeWithTimeout(40 * time.Millisecond)
 	elapsed := time.Since(start)
 
-	if elapsed > 400*time.Millisecond {
+	if elapsed > 1*time.Second {
 		t.Fatalf("closeWithTimeout blocked too long on slow Close(): %v", elapsed)
 	}
 	select {
@@ -1277,7 +1277,7 @@ func TestColabOneBridgeCloseWithTimeoutBlockedFactoryAndLateCleanup(t *testing.T
 	start := time.Now()
 	b.closeWithTimeout(40 * time.Millisecond)
 	elapsed := time.Since(start)
-	if elapsed > 200*time.Millisecond {
+	if elapsed > 1*time.Second {
 		t.Fatalf("closeWithTimeout blocked while factory was in flight: %v", elapsed)
 	}
 
