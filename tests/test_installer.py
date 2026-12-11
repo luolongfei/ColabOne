@@ -692,3 +692,21 @@ def test_check_host_scope_runs_native_go_and_host_packaging_contracts_only(monke
 
     with pytest.raises(ValueError, match="Unsupported check scope"):
         install_mod.check(scope="unknown")
+
+
+def test_conftest_defers_server_and_pydantic_imports_for_minimal_host_runners():
+    import ast
+
+    conftest_path = install_mod.ROOT / "tests" / "conftest.py"
+    tree = ast.parse(conftest_path.read_text(encoding="utf-8"))
+    top_level_imports: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            top_level_imports.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top_level_imports.append(node.module)
+    for forbidden in ("common.models", "server", "pydantic", "fastapi", "httpx"):
+        assert not any(
+            mod == forbidden or mod.startswith(f"{forbidden}.")
+            for mod in top_level_imports
+        ), f"tests/conftest.py must import {forbidden!r} lazily inside fixtures"

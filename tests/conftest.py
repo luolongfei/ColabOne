@@ -2,8 +2,6 @@ import hashlib
 import json
 import time
 import pytest
-from common.models import ModelSpec
-from server.runtime import ColabOneRuntime
 
 
 class MemoryVault:
@@ -22,6 +20,8 @@ class MemoryVault:
 
 @pytest.fixture
 def spec():
+    from common.models import ModelSpec
+
     return ModelSpec(
         id="test-model",
         name="Test model",
@@ -74,6 +74,8 @@ def runtime(tmp_path, spec, monkeypatch):
             }
         )
     )
+    from server.runtime import ColabOneRuntime
+
     monkeypatch.setattr("server.comfyui.ColabOneComfyWsMonitor", _NoopComfyWsMonitor)
     rt = ColabOneRuntime(tmp_path / "remote", catalog)
     rt.comfy._history_poll_interval = 0.0
