@@ -25,6 +25,8 @@ def source():
         "fail_once": False,
         "ignore": False,
         "bad_range": False,
+        "hold_after": None,
+        "release_gate": None,
     }
     lock = threading.Lock()
 
@@ -38,9 +40,18 @@ def source():
                 state["active"] += 1
                 state["peak"] = max(state["peak"], state["active"])
                 state["ranges"].append((start, end))
+                req_index = len(state["ranges"])
                 fail = state["fail_once"]
                 state["fail_once"] = False
+                hold_after = state["hold_after"]
+                release_gate = state["release_gate"]
             try:
+                if (
+                    hold_after is not None
+                    and release_gate is not None
+                    and req_index > hold_after
+                ):
+                    release_gate.wait(timeout=5)
                 time.sleep(0.02)
                 if fail:
                     self.send_error(503)
@@ -132,23 +143,32 @@ def test_retry_and_sparse_resume_only_fetch_missing_ranges(source, tmp_path):
 
 def test_cancel_retains_completed_ranges_and_can_resume(source, tmp_path):
     part = tmp_path / "model.part"
-    url, payload, _ = source
+    url, payload, state = source
     digest = hashlib.sha256(payload).hexdigest()
     task = ColabOneTask("download")
     task.transfer = ColabOneTransfer(len(payload), 16)
-    with ThreadPoolExecutor(1) as pool:
-        future = pool.submit(
-            parallel_file, url, {}, part, len(payload), digest, task, 0, 16, 1024
-        )
-        deadline = time.monotonic() + 3
-        while (
-            cached_bytes(part, len(payload), digest, 1024) == 0
-            and time.monotonic() < deadline
-        ):
-            time.sleep(0.005)
-        task.request_cancel()
-        with pytest.raises(ColabOneCancelledError):
-            future.result(timeout=3)
+    release_gate = threading.Event()
+    state["hold_after"] = 4
+    state["release_gate"] = release_gate
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(
+                parallel_file, url, {}, part, len(payload), digest, task, 0, 16, 1024
+            )
+            deadline = time.monotonic() + 3
+            while (
+                cached_bytes(part, len(payload), digest, 1024) == 0
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.005)
+            task.request_cancel()
+            release_gate.set()
+            with pytest.raises(ColabOneCancelledError):
+                future.result(timeout=3)
+    finally:
+        state["hold_after"] = None
+        state["release_gate"] = None
+        release_gate.set()
     completed = cached_bytes(part, len(payload), digest, 1024)
     assert 0 < completed < len(payload)
     task = run(source, part)
