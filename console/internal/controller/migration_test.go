@@ -930,8 +930,8 @@ func TestControllerMigrationPreservesComfyUIVisibilitySettings(t *testing.T) {
 	defer src.Close()
 
 	if _, err := src.Command(context.Background(), "settings.save", map[string]any{
-		"comfy_show_studio_tab":        true,
-		"comfy_show_live_tab":          false,
+		"comfy_show_studio_tab":        false,
+		"comfy_show_live_tab":          true,
 		"comfy_show_builtin_workflows": true,
 	}); err != nil {
 		t.Fatalf("src settings.save failed: %v", err)
@@ -955,11 +955,11 @@ func TestControllerMigrationPreservesComfyUIVisibilitySettings(t *testing.T) {
 	}
 
 	dstSettings := asMap(dst.Snapshot()["settings"])
-	if dstSettings["comfy_show_studio_tab"] != true {
-		t.Fatalf("expected comfy_show_studio_tab=true after migration, got %#v", dstSettings["comfy_show_studio_tab"])
+	if dstSettings["comfy_show_studio_tab"] != false {
+		t.Fatalf("expected comfy_show_studio_tab=false after migration, got %#v", dstSettings["comfy_show_studio_tab"])
 	}
-	if dstSettings["comfy_show_live_tab"] != false {
-		t.Fatalf("expected comfy_show_live_tab=false after migration, got %#v", dstSettings["comfy_show_live_tab"])
+	if dstSettings["comfy_show_live_tab"] != true {
+		t.Fatalf("expected comfy_show_live_tab=true after migration, got %#v", dstSettings["comfy_show_live_tab"])
 	}
 	if dstSettings["comfy_show_builtin_workflows"] != true {
 		t.Fatalf("expected comfy_show_builtin_workflows=true after migration, got %#v", dstSettings["comfy_show_builtin_workflows"])

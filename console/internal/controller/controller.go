@@ -1377,7 +1377,7 @@ func (c *ColabOneController) Snapshot() map[string]any {
 	publicSettings["assign_proxy_enabled"] = assignProxyEnabled
 	publicSettings["allow_share_host_ai_keys"] = asBool(c.settings["allow_share_host_ai_keys"])
 	publicSettings["auto_start_public_api"] = asBoolDefault(c.settings, "auto_start_public_api", true)
-	publicSettings["comfy_show_studio_tab"] = asBoolDefault(c.settings, "comfy_show_studio_tab", false)
+	publicSettings["comfy_show_studio_tab"] = asBoolDefault(c.settings, "comfy_show_studio_tab", true)
 	publicSettings["comfy_show_live_tab"] = asBoolDefault(c.settings, "comfy_show_live_tab", false)
 	publicSettings["comfy_show_builtin_workflows"] = asBoolDefault(c.settings, "comfy_show_builtin_workflows", false)
 	apiCompactionPolicy := c.currentAPICompactionPolicyLocked()
@@ -6430,7 +6430,7 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 		prevProxyEnabled = asBool(c.settings["assign_proxy_enabled"])
 		prevAllowShareHostKey = asBool(c.settings["allow_share_host_ai_keys"])
 		prevAutoStartAPI = asBoolDefault(c.settings, "auto_start_public_api", true)
-		prevComfyShowStudioTab = asBoolDefault(c.settings, "comfy_show_studio_tab", false)
+		prevComfyShowStudioTab = asBoolDefault(c.settings, "comfy_show_studio_tab", true)
 		prevComfyShowLiveTab = asBoolDefault(c.settings, "comfy_show_live_tab", false)
 		prevComfyShowBuiltins = asBoolDefault(c.settings, "comfy_show_builtin_workflows", false)
 		for k, v := range public {
@@ -6520,8 +6520,8 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 			summaryParts = append(summaryParts, "已关闭装载模型后自动启动对外 API")
 		}
 	}
-	if _, exists := public["comfy_show_studio_tab"]; exists && asBoolDefault(snapshotSettings, "comfy_show_studio_tab", false) != prevComfyShowStudioTab {
-		if asBoolDefault(snapshotSettings, "comfy_show_studio_tab", false) {
+	if _, exists := public["comfy_show_studio_tab"]; exists && asBoolDefault(snapshotSettings, "comfy_show_studio_tab", true) != prevComfyShowStudioTab {
+		if asBoolDefault(snapshotSettings, "comfy_show_studio_tab", true) {
 			summaryParts = append(summaryParts, "已显示工作流工坊标签页")
 		} else {
 			summaryParts = append(summaryParts, "已隐藏工作流工坊标签页")

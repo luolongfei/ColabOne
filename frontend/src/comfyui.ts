@@ -3179,7 +3179,7 @@ export function resolveColabOneVisibleComfyTabs(
   options?: ColabOneComfyVisibilityOptions | null,
 ): ColabOneComfyTabKey[] {
   const tabs: ColabOneComfyTabKey[] = [];
-  if (options?.showStudioTab === true) {
+  if (options?.showStudioTab !== false) {
     tabs.push("studio");
   }
   if (options?.showLiveTab === true) {

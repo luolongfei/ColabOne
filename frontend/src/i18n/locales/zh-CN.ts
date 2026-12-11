@@ -2556,7 +2556,7 @@ export const zhCNMessages = {
   "settings.sectionComfyUI": "ComfyUI 工作台",
   "settings.comfyShowStudioTabLabel": "显示「工作流工坊」标签页",
   "settings.comfyShowStudioTabDesc":
-    "在 ComfyUI 页面显示「工作流工坊」标签页，支持导入 API JSON 为表单一键运行、查看输出与分享工作流；关闭时默认仅显示「原生画布」。",
+    "在 ComfyUI 页面显示「工作流工坊」标签页，支持导入 API JSON 为表单一键运行、查看输出与分享工作流；关闭后将隐藏该标签页，仅展示「原生画布」。",
   "settings.comfyShowBuiltinWorkflowsLabel": "显示内置工作流",
   "settings.comfyShowBuiltinWorkflowsDesc":
     "在「工作流工坊」中显示内置工作流（口播数字人、AI 模特换装棚拍、2D 动漫 / 漫剧工坊、万能声音提取）；关闭时仅显示自行导入的工作流。",

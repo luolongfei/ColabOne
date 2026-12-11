@@ -94,7 +94,7 @@ describe("ColabOneSnapshot & ModelSpec defaults and library gating", () => {
       idle_countdown_seconds: 60,
       auto_drive: true,
       auto_start_public_api: true,
-      comfy_show_studio_tab: false,
+      comfy_show_studio_tab: true,
       comfy_show_live_tab: false,
       comfy_show_builtin_workflows: false,
       download_threads: 16,

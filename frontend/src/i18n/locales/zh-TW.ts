@@ -2555,7 +2555,7 @@ export const zhTWMessages: ColabOneMessages = {
   "settings.sectionComfyUI": "ComfyUI 工作台",
   "settings.comfyShowStudioTabLabel": "顯示「工作流程工坊」分頁",
   "settings.comfyShowStudioTabDesc":
-    "在 ComfyUI 頁面顯示「工作流程工坊」分頁，支援匯入 API JSON 表單一鍵執行、檢視輸出與分享工作流程；關閉時預設僅顯示「原生畫布」。",
+    "在 ComfyUI 頁面顯示「工作流程工坊」分頁，支援匯入 API JSON 表單一鍵執行、檢視輸出與分享工作流程；關閉後將隱藏該分頁，僅顯示「原生畫布」。",
   "settings.comfyShowBuiltinWorkflowsLabel": "顯示內建工作流程",
   "settings.comfyShowBuiltinWorkflowsDesc":
     "在「工作流程工坊」中顯示內建工作流程（口播數位人、AI 模特換裝棚拍、2D 動漫 / 漫劇工坊、萬能聲音擷取）；關閉時僅顯示自行匯入的工作流程。",

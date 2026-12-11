@@ -6925,17 +6925,35 @@ describe("unified digital human workflow helpers", () => {
   });
 
   describe("ComfyUI tab and built-in workflow visibility helpers", () => {
-    it("defaults to showing only the Native Canvas tab when optional tabs are disabled", () => {
-      expect(resolveColabOneVisibleComfyTabs()).toEqual(["canvas"]);
+    it("defaults to showing Workflow Studio and Native Canvas while hiding Live Studio, and falls back to Native Canvas when Studio is disabled", () => {
+      expect(resolveColabOneVisibleComfyTabs()).toEqual(["studio", "canvas"]);
+      expect(resolveColabOneDefaultComfyTab()).toBe("studio");
+      expect(resolveColabOneActiveComfyTab("live", {})).toBe("studio");
+
       expect(
         resolveColabOneVisibleComfyTabs({
           showStudioTab: false,
           showLiveTab: false,
         }),
       ).toEqual(["canvas"]);
-      expect(resolveColabOneDefaultComfyTab()).toBe("canvas");
-      expect(resolveColabOneActiveComfyTab("studio", {})).toBe("canvas");
-      expect(resolveColabOneActiveComfyTab("live", {})).toBe("canvas");
+      expect(
+        resolveColabOneDefaultComfyTab({
+          showStudioTab: false,
+          showLiveTab: false,
+        }),
+      ).toBe("canvas");
+      expect(
+        resolveColabOneActiveComfyTab("studio", {
+          showStudioTab: false,
+          showLiveTab: false,
+        }),
+      ).toBe("canvas");
+      expect(
+        resolveColabOneActiveComfyTab("live", {
+          showStudioTab: false,
+          showLiveTab: false,
+        }),
+      ).toBe("canvas");
     });
 
     it("includes optional tabs in studio/live/canvas order and falls back when active tab is hidden", () => {

@@ -14528,7 +14528,7 @@ test("Community hub search automatically recognizes Hugging Face collection URLs
   await expect(drawer.locator(".co-hub-filter-panel")).toBeVisible();
 });
 
-test("ComfyUI defaults to Native Canvas tab only with built-in workflows hidden, and Settings controls tabs and built-in workflows", async ({
+test("ComfyUI defaults to Workflow Studio and Native Canvas with built-in workflows hidden, and Settings controls tabs and built-in workflows", async ({
   page,
 }) => {
   const comfyCatalog = JSON.parse(
@@ -14542,43 +14542,19 @@ test("ComfyUI defaults to Native Canvas tab only with built-in workflows hidden,
     const state = (window as any).__state;
     state.workflows = cat.templates;
     state.tts_engines = cat.tts_engines;
-    // Simulate real production defaults (and legacy upgrades missing these keys).
-    state.settings.comfy_show_studio_tab = false;
+    // Simulate real production defaults: Studio ON, Live OFF, Built-ins OFF.
+    state.settings.comfy_show_studio_tab = true;
     state.settings.comfy_show_live_tab = false;
     state.settings.comfy_show_builtin_workflows = false;
   }, comfyCatalog);
 
-  // 1. Default ComfyUI view shows ONLY the Native Canvas tab (no Workflow Studio, no Live Studio, no built-in cards).
+  // 1. Default ComfyUI view shows Workflow Studio + Native Canvas (Live Studio hidden),
+  //    with built-in workflows hidden and empty state offering a Settings shortcut.
   await navItem(page, "ComfyUI").click();
   await expect(
     page.getByRole("heading", { name: "ComfyUI 工作流引擎", exact: true }),
   ).toBeVisible();
   const comfyTabs = page.locator(".co-comfy-tabs .ant-tabs-tab");
-  await expect(comfyTabs).toHaveCount(1);
-  await expect(comfyTabs.first()).toContainText("原生画布");
-  await expect(page.locator(".co-comfy-canvas-section")).toBeVisible();
-  await expect(page.locator(".co-comfy-canvas-dev-tip")).toHaveCount(0);
-  await expect(page.locator(".co-comfy-workflow-list")).toHaveCount(0);
-
-  // 2. Settings exposes ComfyUI Workspace section with all 3 toggles off by default.
-  await navItem(page, "设置").click();
-  const comfySection = page.getByTestId("settings-comfyui-section");
-  await expect(comfySection).toBeVisible();
-  const studioSwitch = page.getByTestId("settings-comfy-studio-tab-switch");
-  const builtinSwitch = page.getByTestId(
-    "settings-comfy-builtin-workflows-switch",
-  );
-  const liveSwitch = page.getByTestId("settings-comfy-live-tab-switch");
-  await expect(studioSwitch).toHaveAttribute("aria-checked", "false");
-  await expect(builtinSwitch).toHaveAttribute("aria-checked", "false");
-  await expect(liveSwitch).toHaveAttribute("aria-checked", "false");
-
-  // 3. Enabling Workflow Studio tab alone keeps built-in workflows hidden and renders empty state with Settings shortcut.
-  await studioSwitch.click();
-  await expect(studioSwitch).toHaveAttribute("aria-checked", "true");
-  await expect(builtinSwitch).toHaveAttribute("aria-checked", "false");
-
-  await navItem(page, "ComfyUI").click();
   await expect(comfyTabs).toHaveCount(2);
   await expect(comfyTabs.nth(0)).toContainText("工作流工坊");
   await expect(comfyTabs.nth(1)).toContainText("原生画布");
@@ -14588,11 +14564,35 @@ test("ComfyUI defaults to Native Canvas tab only with built-in workflows hidden,
 
   // Clicking the Settings link inside empty state jumps straight to Settings.
   await page.getByTestId("comfy-empty-open-settings-btn").click();
+  const comfySection = page.getByTestId("settings-comfyui-section");
   await expect(comfySection).toBeVisible();
 
-  // 4. Enabling built-in workflows reveals all 4 built-in entries in Workflow Studio.
+  // 2. Settings reflects defaults: Studio ON, Built-in Workflows OFF, Live Studio OFF.
+  const studioSwitch = page.getByTestId("settings-comfy-studio-tab-switch");
+  const builtinSwitch = page.getByTestId(
+    "settings-comfy-builtin-workflows-switch",
+  );
+  const liveSwitch = page.getByTestId("settings-comfy-live-tab-switch");
+  await expect(studioSwitch).toHaveAttribute("aria-checked", "true");
+  await expect(builtinSwitch).toHaveAttribute("aria-checked", "false");
+  await expect(liveSwitch).toHaveAttribute("aria-checked", "false");
+
+  // 3. Disabling Workflow Studio tab hides it and shows ONLY Native Canvas without the Studio export tip.
+  await studioSwitch.click();
+  await expect(studioSwitch).toHaveAttribute("aria-checked", "false");
+
+  await navItem(page, "ComfyUI").click();
+  await expect(comfyTabs).toHaveCount(1);
+  await expect(comfyTabs.first()).toContainText("原生画布");
+  await expect(page.locator(".co-comfy-canvas-section")).toBeVisible();
+  await expect(page.locator(".co-comfy-canvas-dev-tip")).toHaveCount(0);
+  await expect(page.locator(".co-comfy-workflow-list")).toHaveCount(0);
+
+  // 4. Enabling built-in workflows while Studio tab is off auto-enables Studio tab too and reveals all 4 built-in entries.
+  await navItem(page, "设置").click();
   await builtinSwitch.click();
   await expect(builtinSwitch).toHaveAttribute("aria-checked", "true");
+  await expect(studioSwitch).toHaveAttribute("aria-checked", "true");
 
   await navItem(page, "ComfyUI").click();
   const cards = page.locator(".co-comfy-workflow-list .co-comfy-workflow-item");
@@ -14622,21 +14622,10 @@ test("ComfyUI defaults to Native Canvas tab only with built-in workflows hidden,
   await expect(cards).toHaveCount(1);
   await expect(cards.first()).toContainText("自定义文生图");
 
-  // 6. Hiding Workflow Studio tab falls back to Native Canvas; turning on built-in workflows while Studio tab is off auto-enables Studio tab too.
-  await navItem(page, "设置").click();
-  await studioSwitch.click();
-  await expect(studioSwitch).toHaveAttribute("aria-checked", "false");
-
-  await navItem(page, "ComfyUI").click();
-  await expect(comfyTabs).toHaveCount(1);
-  await expect(comfyTabs.first()).toContainText("原生画布");
-
+  // 6. Hiding Studio tab while built-ins are enabled falls back to Native Canvas and shows the helper tag in Settings.
   await navItem(page, "设置").click();
   await builtinSwitch.click();
   await expect(builtinSwitch).toHaveAttribute("aria-checked", "true");
-  await expect(studioSwitch).toHaveAttribute("aria-checked", "true");
-
-  // Hiding Studio tab while built-ins remain enabled shows the helper tag in Settings.
   await studioSwitch.click();
   await expect(studioSwitch).toHaveAttribute("aria-checked", "false");
   await expect(builtinSwitch).toHaveAttribute("aria-checked", "true");
@@ -14644,7 +14633,12 @@ test("ComfyUI defaults to Native Canvas tab only with built-in workflows hidden,
     page.getByTestId("settings-comfy-builtin-need-studio-tag"),
   ).toBeVisible();
 
+  await navItem(page, "ComfyUI").click();
+  await expect(comfyTabs).toHaveCount(1);
+  await expect(comfyTabs.first()).toContainText("原生画布");
+
   // 7. Live Studio tab toggle adds and removes the Live Studio tab cleanly.
+  await navItem(page, "设置").click();
   await liveSwitch.click();
   await expect(liveSwitch).toHaveAttribute("aria-checked", "true");
 

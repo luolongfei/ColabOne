@@ -2603,7 +2603,7 @@ export const koKRMessages: ColabOneMessages = {
   "settings.sectionComfyUI": "ComfyUI 워크스페이스",
   "settings.comfyShowStudioTabLabel": "'워크플로 스튜디오' 탭 표시",
   "settings.comfyShowStudioTabDesc":
-    "ComfyUI 페이지에 '워크플로 스튜디오' 탭을 표시하여 API JSON 폼 실행, 결과물 보기, 워크플로 공유 기능을 사용합니다. 끄면 기본적으로 '네이티브 캔버스'만 표시됩니다.",
+    "ComfyUI 페이지에 '워크플로 스튜디오' 탭을 표시하여 API JSON 폼 실행, 결과물 보기, 워크플로 공유 기능을 사용합니다. 끄면 해당 탭을 숨기고 '네이티브 캔버스'만 표시합니다.",
   "settings.comfyShowBuiltinWorkflowsLabel": "내장 워크플로 표시",
   "settings.comfyShowBuiltinWorkflowsDesc":
     "'워크플로 스튜디오'에 기본 내장 워크플로(토킹 디지털 휴먼, AI 모델 의상 피팅, 2D 애니메이션 스튜디오, 만능 음성 추출)를 표시합니다. 끄면 직접 가져온 워크플로만 표시됩니다.",

@@ -1356,13 +1356,18 @@ func TestComfyUIVisibilitySettingsDefaultsValidationAndPersistence(t *testing.T)
 		ServiceBundler: defaultMockBundler(),
 	})
 
-	// All three ComfyUI visibility toggles default to false so only Native Canvas is shown initially.
+	// Workflow Studio tab defaults to true while Live Studio tab and built-in workflows default to false.
 	initial := asMap(ctrl.Snapshot()["settings"])
-	for _, key := range []string{"comfy_show_studio_tab", "comfy_show_live_tab", "comfy_show_builtin_workflows"} {
+	expectedDefaults := map[string]bool{
+		"comfy_show_studio_tab":        true,
+		"comfy_show_live_tab":          false,
+		"comfy_show_builtin_workflows": false,
+	}
+	for key, want := range expectedDefaults {
 		val, ok := initial[key].(bool)
-		if !ok || val {
+		if !ok || val != want {
 			ctrl.Close()
-			t.Fatalf("expected default %s=false, got %#v", key, initial[key])
+			t.Fatalf("expected default %s=%v, got %#v", key, want, initial[key])
 		}
 	}
 
@@ -1382,20 +1387,25 @@ func TestComfyUIVisibilitySettingsDefaultsValidationAndPersistence(t *testing.T)
 		}
 	}
 
-	// Saving valid booleans persists to settings.json and survives cold reload.
+	// Saving valid non-default booleans persists to settings.json and survives cold reload.
 	if _, err := ctrl.Command(context.Background(), "settings.save", map[string]any{
-		"comfy_show_studio_tab":        true,
+		"comfy_show_studio_tab":        false,
 		"comfy_show_live_tab":          true,
 		"comfy_show_builtin_workflows": true,
 	}); err != nil {
 		ctrl.Close()
 		t.Fatalf("settings.save comfy visibility failed: %v", err)
 	}
+	wantSaved := map[string]bool{
+		"comfy_show_studio_tab":        false,
+		"comfy_show_live_tab":          true,
+		"comfy_show_builtin_workflows": true,
+	}
 	afterSave := asMap(ctrl.Snapshot()["settings"])
-	for _, key := range []string{"comfy_show_studio_tab", "comfy_show_live_tab", "comfy_show_builtin_workflows"} {
-		if afterSave[key] != true {
+	for key, want := range wantSaved {
+		if afterSave[key] != want {
 			ctrl.Close()
-			t.Fatalf("expected %s=true after save, got %#v", key, afterSave[key])
+			t.Fatalf("expected %s=%v after save, got %#v", key, want, afterSave[key])
 		}
 	}
 	ctrl.Close()
@@ -1408,9 +1418,9 @@ func TestComfyUIVisibilitySettingsDefaultsValidationAndPersistence(t *testing.T)
 	})
 	defer reloaded.Close()
 	rSettings := asMap(reloaded.Snapshot()["settings"])
-	for _, key := range []string{"comfy_show_studio_tab", "comfy_show_live_tab", "comfy_show_builtin_workflows"} {
-		if rSettings[key] != true {
-			t.Fatalf("expected persisted %s=true after reload, got %#v", key, rSettings[key])
+	for key, want := range wantSaved {
+		if rSettings[key] != want {
+			t.Fatalf("expected persisted %s=%v after reload, got %#v", key, want, rSettings[key])
 		}
 	}
 }

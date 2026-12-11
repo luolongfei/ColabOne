@@ -424,8 +424,8 @@ const shareCanAutoRelease = computed(() =>
   Boolean(isShareMode.value && shareMeta.value?.can_auto_release),
 );
 
-const showStudioTab = computed(() =>
-  Boolean(props.state.settings?.comfy_show_studio_tab),
+const showStudioTab = computed(
+  () => props.state.settings?.comfy_show_studio_tab !== false,
 );
 const showLiveTab = computed(() =>
   Boolean(props.state.settings?.comfy_show_live_tab),

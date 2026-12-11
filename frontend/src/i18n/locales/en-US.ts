@@ -2620,7 +2620,7 @@ export const enUSMessages: ColabOneMessages = {
   "settings.sectionComfyUI": "ComfyUI Workspace",
   "settings.comfyShowStudioTabLabel": "Show Workflow Studio tab",
   "settings.comfyShowStudioTabDesc":
-    "Display the Workflow Studio tab on the ComfyUI page to run imported API JSON forms, browse outputs, and share workflows. When off, only Native Canvas is shown by default.",
+    "Display the Workflow Studio tab on the ComfyUI page to run imported API JSON forms, browse outputs, and share workflows. Turn off to hide it and keep only Native Canvas.",
   "settings.comfyShowBuiltinWorkflowsLabel": "Show built-in workflows",
   "settings.comfyShowBuiltinWorkflowsDesc":
     "Show bundled workflows in Workflow Studio (Talking Digital Human, AI Fashion Try-On, 2D Anime Studio, Universal Audio Extraction). When off, only your imported workflows are listed.",

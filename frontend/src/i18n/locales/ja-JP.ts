@@ -2606,7 +2606,7 @@ export const jaJPMessages: ColabOneMessages = {
   "settings.sectionComfyUI": "ComfyUI ワークスペース",
   "settings.comfyShowStudioTabLabel": "「ワークフロー工房」タブを表示",
   "settings.comfyShowStudioTabDesc":
-    "ComfyUI ページに「ワークフロー工房」タブを表示し、API JSON の取り込み実行・出力管理・ワークフロー共有を利用できます。オフのときは初期状態で「ネイティブキャンバス」のみ表示されます。",
+    "ComfyUI ページに「ワークフロー工房」タブを表示し、API JSON の取り込み実行・出力管理・ワークフロー共有を利用できます。オフにするとタブを非表示にし、「ネイティブキャンバス」のみ表示します。",
   "settings.comfyShowBuiltinWorkflowsLabel": "内蔵ワークフローを表示",
   "settings.comfyShowBuiltinWorkflowsDesc":
     "「ワークフロー工房」に内蔵ワークフロー（トーキング・デジタルヒューマン、AI モデル着せ替え、2D アニメ工房、万能音声抽出）を表示します。オフのときは取り込んだワークフローのみ表示します。",

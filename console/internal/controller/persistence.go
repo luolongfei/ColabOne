@@ -414,7 +414,7 @@ func (c *ColabOneController) loadSettings() {
 		"release_cu_limit":       COLABONE_DEFAULT_RELEASE_CU_LIMIT,
 		"auto_drive":                   true,
 		"auto_start_public_api":        true,
-		"comfy_show_studio_tab":        false,
+		"comfy_show_studio_tab":        true,
 		"comfy_show_live_tab":          false,
 		"comfy_show_builtin_workflows": false,
 		"download_threads":             16,
@@ -486,7 +486,7 @@ func (c *ColabOneController) loadSettings() {
 		c.settings["auto_start_public_api"] = true
 	}
 	if _, ok := isStrictBool(c.settings["comfy_show_studio_tab"]); !ok {
-		c.settings["comfy_show_studio_tab"] = false
+		c.settings["comfy_show_studio_tab"] = true
 	}
 	if _, ok := isStrictBool(c.settings["comfy_show_live_tab"]); !ok {
 		c.settings["comfy_show_live_tab"] = false
