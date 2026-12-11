@@ -2462,9 +2462,6 @@ export const zhTWMessages: ColabOneMessages = {
   // Settings Page
   "settings.title": "設定",
   "settings.subtitle": "管理 Google 帳戶、介面語言與外觀主題、預設算力與閒置釋放原則。",
-  "settings.saveSettings": "儲存設定",
-  "settings.floatingSaveHint": "可隨時點擊右側按鈕儲存目前頁面設定。",
-  "settings.floatingSaveAria": "浮動儲存設定列",
   "settings.sectionAccount": "帳戶與憑證",
   "settings.sectionCompute": "算力與網路",
   "settings.sectionAppearance": "外觀與語言",

@@ -1084,14 +1084,6 @@ function scrollToCuUsage() {
 }
 const contentRef = ref<ComponentPublicInstance | HTMLElement | null>(null);
 const scrollController = createColabOneScrollController();
-const settingsTopSaveSlotRef = ref<HTMLElement | null>(null);
-const settingsTopSaveWidthPx = ref<number | null>(null);
-const settingsSaveFloating = ref(false);
-const showFloatingSettingsSave = computed(
-  () => page.value === "settings" && settingsSaveFloating.value,
-);
-let settingsTopSaveObserver: IntersectionObserver | null = null;
-let observedScrollContentEl: HTMLElement | null = null;
 
 function resolveContentElement(): HTMLElement | null {
   const target = contentRef.value;
@@ -1099,57 +1091,6 @@ function resolveContentElement(): HTMLElement | null {
   if (target instanceof HTMLElement) return target;
   if ("$el" in target && target.$el instanceof HTMLElement) return target.$el;
   return null;
-}
-
-function updateSettingsFloatingSave() {
-  if (page.value !== "settings") {
-    settingsSaveFloating.value = false;
-    return;
-  }
-  const container = resolveContentElement();
-  const slot = settingsTopSaveSlotRef.value;
-  if (!container || !slot) {
-    settingsSaveFloating.value = false;
-    return;
-  }
-  const containerRect = container.getBoundingClientRect();
-  const slotRect = slot.getBoundingClientRect();
-  if (containerRect.height <= 0 || slotRect.height <= 0) {
-    settingsSaveFloating.value = false;
-    return;
-  }
-  if (!settingsSaveFloating.value && slotRect.width > 1) {
-    settingsTopSaveWidthPx.value = Math.ceil(slotRect.width);
-  }
-  settingsSaveFloating.value = slotRect.bottom <= containerRect.top + 1;
-}
-
-function bindSettingsTopSaveObserver() {
-  settingsTopSaveObserver?.disconnect();
-  settingsTopSaveObserver = null;
-  if (page.value !== "settings") {
-    settingsSaveFloating.value = false;
-    return;
-  }
-  const container = resolveContentElement();
-  const slot = settingsTopSaveSlotRef.value;
-  if (!container || !slot) {
-    settingsSaveFloating.value = false;
-    return;
-  }
-  if (typeof IntersectionObserver !== "undefined") {
-    settingsTopSaveObserver = new IntersectionObserver(
-      () => {
-        updateSettingsFloatingSave();
-      },
-      {
-        root: container,
-        threshold: [0],
-      },
-    );
-    settingsTopSaveObserver.observe(slot);
-  }
-  updateSettingsFloatingSave();
 }
 
 function scrollWorkspaceToTop() {
@@ -1176,7 +1117,6 @@ watch(page, (next) => {
     pendingOpenComfyOutputs.value = false;
     pendingOpenComfyOutputTarget.value = null;
   }
-  if (next !== "settings") settingsSaveFloating.value = false;
 });
 watch(
   page,
@@ -1186,13 +1126,6 @@ watch(
       return;
     }
     scrollWorkspaceToTop();
-  },
-  { flush: "post" },
-);
-watch(
-  [page, settingsTopSaveSlotRef],
-  () => {
-    bindSettingsTopSaveObserver();
   },
   { flush: "post" },
 );
@@ -3789,7 +3722,6 @@ function onAssignMaxAttemptsBlur() {
 }
 
 let savingAssignMaxAttempts = false;
-const savingAssignMaxAttemptsRef = ref(false);
 let queuedAssignMaxAttempts: number | null = null;
 
 async function changeAssignMaxAttempts(rawAttempts: unknown) {
@@ -3810,7 +3742,6 @@ async function changeAssignMaxAttempts(rawAttempts: unknown) {
   if (attempts > 0) assignMaxAttemptsDraft.value = attempts;
   lastSyncedSettings.assign_max_attempts = attempts;
   savingAssignMaxAttempts = true;
-  savingAssignMaxAttemptsRef.value = true;
   queuedAssignMaxAttempts = attempts;
   beginPendingSetting(["assign_max_attempts"]);
   let synced = false;
@@ -3863,7 +3794,6 @@ async function changeAssignMaxAttempts(rawAttempts: unknown) {
   } finally {
     queuedAssignMaxAttempts = null;
     savingAssignMaxAttempts = false;
-    savingAssignMaxAttemptsRef.value = false;
     endPendingSetting(["assign_max_attempts"], synced);
   }
 }
@@ -4428,116 +4358,28 @@ function onHfTokenExtracted() {
   notify(t("settings.hfTokenExtractedToast"), "success");
 }
 
-async function save() {
-  if (savingAssignMaxAttemptsRef.value) return;
-  const prevAttempts = form.value.assign_max_attempts;
-  const prevLastFiniteAttempts = lastFiniteAssignMaxAttempts.value;
-  if (assignRetryMode.value === "unlimited") {
-    form.value.assign_max_attempts = COLABONE_ASSIGN_MAX_ATTEMPTS_UNLIMITED;
-  } else {
-    const normalizedAttempts = normalizeAssignMaxAttempts(
-      assignMaxAttemptsDraft.value,
-    );
-    if (normalizedAttempts !== null) {
-      form.value.assign_max_attempts = normalizedAttempts;
-      lastFiniteAssignMaxAttempts.value = normalizedAttempts;
-      assignMaxAttemptsDraft.value = normalizedAttempts;
-    } else {
-      const fallback =
-        normalizeColabOneFiniteAssignAttempts(form.value.assign_max_attempts) ??
-        lastFiniteAssignMaxAttempts.value;
-      form.value.assign_max_attempts = fallback;
-      assignMaxAttemptsDraft.value = fallback;
-    }
+const savingHfToken = ref(false);
+
+async function saveHfToken() {
+  if (
+    busy.value ||
+    savingHfToken.value ||
+    !capabilities.value.can_reveal_host_secrets
+  ) {
+    return;
   }
-  const prevReleaseMode = form.value.release_mode;
-  const prevReleaseCuLimit = form.value.release_cu_limit;
-  const prevCuLimitDraft = cuLimitDraft.value;
-  const prevCuLimitPending = cuLimitPendingActivation.value;
-  let effectiveReleaseMode = form.value.release_mode;
-  let effectiveCuLimit = form.value.release_cu_limit;
-  if (showCuLimitEditor.value) {
-    const parsedCu = normalizedCuLimitDraft.value;
-    if (parsedCu === null) {
-      form.value.assign_max_attempts = prevAttempts;
-      lastFiniteAssignMaxAttempts.value = prevLastFiniteAttempts;
-      if (prevAttempts > 0) {
-        assignMaxAttemptsDraft.value = prevAttempts;
-      }
-      showError(t("device.errInvalidCuLimit"));
-      return;
-    }
-    effectiveReleaseMode = "cu_limit";
-    effectiveCuLimit = parsedCu;
-    form.value.release_mode = "cu_limit";
-    form.value.release_cu_limit = parsedCu;
-    cuLimitDraft.value = parsedCu;
-    cuLimitPendingActivation.value = false;
-  }
-  const payload: Record<string, unknown> = {
-    gpu: form.value.gpu,
-    idle_minutes: form.value.idle_minutes,
-    release_mode: effectiveReleaseMode,
-    release_cu_limit: effectiveCuLimit,
-    auto_drive: form.value.auto_drive,
-    auto_start_public_api: form.value.auto_start_public_api,
-    comfy_show_studio_tab: form.value.comfy_show_studio_tab,
-    comfy_show_live_tab: form.value.comfy_show_live_tab,
-    comfy_show_builtin_workflows: form.value.comfy_show_builtin_workflows,
-    download_threads: form.value.download_threads,
-    assign_max_attempts: form.value.assign_max_attempts,
-  };
-  if (capabilities.value.can_reveal_host_secrets && form.value.hf_token.trim()) {
-    payload.hf_token = form.value.hf_token.trim();
-  }
-  const pendingFields: SyncedSettingKey[] = [
-    "gpu",
-    "idle_minutes",
-    "release_mode",
-    "release_cu_limit",
-    "auto_drive",
-    "auto_start_public_api",
-    "comfy_show_studio_tab",
-    "comfy_show_live_tab",
-    "comfy_show_builtin_workflows",
-    "download_threads",
-    "assign_max_attempts",
-  ];
-  beginPendingSetting(pendingFields);
-  let ok = false;
+  const token = form.value.hf_token.trim();
+  if (!token) return;
+  savingHfToken.value = true;
   try {
-    ok = Boolean(await act("settings.save", payload));
-    if (ok) {
-      lastSyncedSettings = {
-        ...lastSyncedSettings,
-        gpu: form.value.gpu,
-        idle_minutes: form.value.idle_minutes,
-        release_mode: effectiveReleaseMode,
-        release_cu_limit: effectiveCuLimit,
-        auto_drive: form.value.auto_drive,
-        auto_start_public_api: form.value.auto_start_public_api,
-        comfy_show_studio_tab: form.value.comfy_show_studio_tab,
-        comfy_show_live_tab: form.value.comfy_show_live_tab,
-        comfy_show_builtin_workflows: form.value.comfy_show_builtin_workflows,
-        download_threads: form.value.download_threads,
-        assign_max_attempts: form.value.assign_max_attempts,
-      };
+    const ok = Boolean(await act("settings.save", { hf_token: token }));
+    if (ok && !stopped) {
       form.value.hf_token = "";
       hfTokenInputRef.value?.hide();
-      notify(t("device.toastSettingsSaved"));
-    } else {
-      form.value.assign_max_attempts = prevAttempts;
-      lastFiniteAssignMaxAttempts.value = prevLastFiniteAttempts;
-      if (prevAttempts > 0) {
-        assignMaxAttemptsDraft.value = prevAttempts;
-      }
-      form.value.release_mode = prevReleaseMode;
-      form.value.release_cu_limit = prevReleaseCuLimit;
-      cuLimitDraft.value = prevCuLimitDraft;
-      cuLimitPendingActivation.value = prevCuLimitPending;
+      notify(t("device.toastSettingsSaved"), "success", "setting-hf-token");
     }
   } finally {
-    endPendingSetting(pendingFields, ok);
+    savingHfToken.value = false;
   }
 }
 
@@ -6757,24 +6599,13 @@ onMounted(() => {
   }
   updateToastLayout();
   const contentEl = resolveContentElement();
-  if (contentEl) {
-    observedScrollContentEl = contentEl;
-    contentEl.addEventListener("scroll", updateSettingsFloatingSave, {
-      passive: true,
+  if (contentEl && typeof ResizeObserver !== "undefined") {
+    toastLayoutObserver = new ResizeObserver(() => {
+      updateToastLayout();
     });
-    if (typeof ResizeObserver !== "undefined") {
-      toastLayoutObserver = new ResizeObserver(() => {
-        updateToastLayout();
-        updateSettingsFloatingSave();
-      });
-      toastLayoutObserver.observe(contentEl);
-    }
+    toastLayoutObserver.observe(contentEl);
   }
-  bindSettingsTopSaveObserver();
   window.addEventListener("resize", updateToastLayout, { passive: true });
-  window.addEventListener("resize", updateSettingsFloatingSave, {
-    passive: true,
-  });
   clockTimer = setInterval(() => {
     if (!ipcDisconnected.value && !document.hidden) {
       clockNow.value = Date.now();
@@ -6866,13 +6697,6 @@ onUnmounted(() => {
     cuUsageHighlightTimer = null;
   }
   scrollController.cancel();
-  settingsTopSaveObserver?.disconnect();
-  settingsTopSaveObserver = null;
-  observedScrollContentEl?.removeEventListener(
-    "scroll",
-    updateSettingsFloatingSave,
-  );
-  observedScrollContentEl = null;
   toastLayoutObserver?.disconnect();
   toastLayoutObserver = null;
   dockTaskHeadResizeObserver?.disconnect();
@@ -6893,7 +6717,6 @@ onUnmounted(() => {
     compactTaskDockMql = null;
   }
   window.removeEventListener("resize", updateToastLayout);
-  window.removeEventListener("resize", updateSettingsFloatingSave);
   clearInterval(clockTimer);
   for (const name of ["pointerdown", "keydown", "wheel"])
     window.removeEventListener(name, interaction);
@@ -7519,7 +7342,6 @@ onUnmounted(() => {
         <ALayoutContent
           ref="contentRef"
           class="co-content"
-          :class="{ 'is-settings-page': page === 'settings' }"
         >
           <!-- STAGE 1: Remote Device -->
           <main
@@ -8727,24 +8549,6 @@ onUnmounted(() => {
                     {{ t("settings.subtitle") }}
                   </p>
                 </div>
-                <div
-                  ref="settingsTopSaveSlotRef"
-                  class="co-settings-top-save-slot"
-                  :style="
-                    showFloatingSettingsSave && settingsTopSaveWidthPx
-                      ? { minWidth: `${settingsTopSaveWidthPx}px` }
-                      : undefined
-                  "
-                >
-                  <AButton
-                    v-if="!showFloatingSettingsSave"
-                    type="primary"
-                    :disabled="busy || savingAssignMaxAttemptsRef"
-                    @click="save"
-                  >
-                    {{ t("settings.saveSettings") }}
-                  </AButton>
-                </div>
               </div>
 
               <!-- Settings Native Single-Column Compact Grouped Rows -->
@@ -9250,7 +9054,11 @@ onUnmounted(() => {
                               id="settings-hf-token"
                               v-model:value="form.hf_token"
                               :has-saved="!!state.setup.hf"
-                              :disabled="busy || !capabilities.can_reveal_host_secrets"
+                              :disabled="
+                                busy ||
+                                savingHfToken ||
+                                !capabilities.can_reveal_host_secrets
+                              "
                               autocomplete="new-password"
                               :aria-label="t('settings.hfCardTitle')"
                               :placeholder="t('settings.hfEmptyPlaceholder')"
@@ -9262,17 +9070,19 @@ onUnmounted(() => {
                               "
                               :extract-secret="colabOneExtractHfToken"
                               @extracted="onHfTokenExtracted"
+                              @press-enter="saveHfToken"
                               @error="showError($event)"
                             />
                             <AButton
                               type="primary"
+                              :loading="savingHfToken"
                               :disabled="
                                 !capabilities.can_reveal_host_secrets ||
                                 !form.hf_token.trim() ||
                                 busy ||
-                                savingAssignMaxAttemptsRef
+                                savingHfToken
                               "
-                              @click="save"
+                              @click="saveHfToken"
                             >
                               {{ t("settings.hfSaveBtn") }}
                             </AButton>
@@ -10600,38 +10410,6 @@ onUnmounted(() => {
             </div>
           </main>
         </ALayoutContent>
-
-          <!-- Floating Bottom Save Bar (shown only once top Settings save button scrolls out of view) -->
-          <div
-            v-if="showFloatingSettingsSave"
-            class="co-settings-floating-wrap"
-            role="region"
-            :aria-label="t('settings.floatingSaveAria')"
-          >
-            <div class="co-settings-floating-bar">
-              <div class="co-settings-floating-info">
-                <span class="co-sr-icon is-blue" aria-hidden="true">
-                  <PhSlidersHorizontal :size="14" weight="duotone" />
-                </span>
-                <div class="co-settings-floating-copy">
-                  <span class="co-settings-floating-title">{{
-                    t("settings.title")
-                  }}</span>
-                  <span class="co-settings-floating-desc">{{
-                    t("settings.floatingSaveHint")
-                  }}</span>
-                </div>
-              </div>
-              <AButton
-                type="primary"
-                class="co-settings-floating-btn"
-                :disabled="busy || savingAssignMaxAttemptsRef"
-                @click="save"
-              >
-                {{ t("settings.saveSettings") }}
-              </AButton>
-            </div>
-          </div>
         </div>
 
         <!-- Pinned Active Remote Task Progress Bar (excludes API inference, handled inline per request) -->
@@ -12346,10 +12124,6 @@ onUnmounted(() => {
   flex-direction: column;
 }
 
-.co-content.is-settings-page {
-  scroll-padding-bottom: 96px;
-}
-
 .co-page-shell {
   width: 100%;
   max-width: var(--co-container-max);
@@ -12357,10 +12131,6 @@ onUnmounted(() => {
   flex: 1 0 auto;
   padding: 16px var(--co-container-pad) 32px;
   box-sizing: border-box;
-}
-
-.co-settings-page {
-  padding-bottom: 92px;
 }
 
 .co-page-inner {
@@ -12377,111 +12147,6 @@ onUnmounted(() => {
   max-width: 840px;
   margin-inline: auto;
   gap: 20px;
-}
-
-.co-settings-top-save-slot {
-  min-height: 32px;
-  min-width: 1px;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-}
-
-.co-settings-floating-wrap {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  z-index: 15;
-  pointer-events: none;
-  padding: 20px var(--co-container-pad) 16px;
-  background: linear-gradient(
-    to bottom,
-    transparent 0%,
-    color-mix(in srgb, var(--co-canvas) 78%, transparent) 52%,
-    var(--co-canvas) 100%
-  );
-}
-
-.co-settings-floating-bar {
-  pointer-events: auto;
-  width: 100%;
-  max-width: 840px;
-  margin: 0 auto;
-  box-sizing: border-box;
-  padding: 11px 16px 11px 18px;
-  border-radius: 14px;
-  border: 1px solid var(--co-border);
-  background: var(--co-toast-bg);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  box-shadow: var(--co-toast-shadow);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  animation: co-settings-floating-in 0.18s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-:root[data-theme="dark"] .co-settings-floating-bar {
-  border-color: rgba(255, 255, 255, 0.11);
-}
-
-.co-settings-floating-info {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  min-width: 0;
-  flex: 1;
-}
-
-.co-settings-floating-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-
-.co-settings-floating-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  line-height: 1.3;
-  color: var(--co-text);
-}
-
-.co-settings-floating-desc {
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--co-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.co-settings-floating-btn {
-  flex-shrink: 0;
-}
-
-@keyframes co-settings-floating-in {
-  from {
-    opacity: 0;
-    transform: translateY(10px) scale(0.992);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-@media (max-width: 520px) {
-  .co-settings-floating-desc {
-    display: none;
-  }
-}
-
-:root[data-motion="reduce"] .co-settings-floating-bar {
-  animation: none;
 }
 
 .co-panel-wrap {
@@ -14943,10 +14608,6 @@ onUnmounted(() => {
     gap: 12px;
   }
 
-  .co-settings-page {
-    padding-bottom: 84px;
-  }
-
   .co-settings-inner {
     gap: 14px;
   }
@@ -14957,16 +14618,6 @@ onUnmounted(() => {
 
   .co-settings-row {
     padding: 14px;
-  }
-
-  .co-settings-floating-wrap {
-    padding: 12px var(--co-container-pad) 10px;
-  }
-
-  .co-settings-floating-bar {
-    padding: 9px 12px;
-    gap: 10px;
-    border-radius: 12px;
   }
 
   /* Device card controls: full-width selects and balanced stacking */

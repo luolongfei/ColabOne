@@ -2514,9 +2514,6 @@ export const enUSMessages: ColabOneMessages = {
   // Settings Page
   "settings.title": "Settings",
   "settings.subtitle": "Manage Google account, language & appearance, default GPU, and idle policy.",
-  "settings.saveSettings": "Save Settings",
-  "settings.floatingSaveHint": "Save your current compute, sync, and credential settings anytime.",
-  "settings.floatingSaveAria": "Floating save settings bar",
   "settings.sectionAccount": "Accounts & Credentials",
   "settings.sectionCompute": "Compute & Network",
   "settings.sectionAppearance": "Appearance & Language",

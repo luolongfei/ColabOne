@@ -2463,9 +2463,6 @@ export const zhCNMessages = {
   // Settings Page
   "settings.title": "设置",
   "settings.subtitle": "管理 Google 账户、界面语言与外观主题、默认算力与空闲释放策略。",
-  "settings.saveSettings": "保存设置",
-  "settings.floatingSaveHint": "可随时点击右侧按钮保存当前页面配置。",
-  "settings.floatingSaveAria": "浮动保存设置栏",
   "settings.sectionAccount": "账户与凭据",
   "settings.sectionCompute": "算力与网络",
   "settings.sectionAppearance": "外观与语言",

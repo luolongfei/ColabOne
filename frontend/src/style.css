@@ -1997,7 +1997,9 @@ input.co-privacy-masked-input.is-peeking.ant-input {
 :root[data-motion="reduce"] .co-privacy-mask::after,
 :root[data-motion="reduce"] .co-privacy-mask-glyphs,
 :root[data-motion="reduce"] .co-privacy-mask.is-peeking .co-privacy-mask-glyphs,
-:root[data-motion="reduce"] .co-privacy-input-veil {
+:root[data-motion="reduce"] .co-privacy-input-veil,
+:root[data-motion="reduce"] .co-privacy-masked-input:not(.is-peeking).ant-input-affix-wrapper input.ant-input,
+:root[data-motion="reduce"] input.co-privacy-masked-input:not(.is-peeking).ant-input {
   transition: none;
 }
 

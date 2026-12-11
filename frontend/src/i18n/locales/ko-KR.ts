@@ -2500,9 +2500,6 @@ export const koKRMessages: ColabOneMessages = {
   // Settings Page
   "settings.title": "설정",
   "settings.subtitle": "Google 계정, 언어 및 테마, 기본 컴퓨팅 사양과 유휴 해제 정책을 관리합니다.",
-  "settings.saveSettings": "설정 저장",
-  "settings.floatingSaveHint": "오른쪽 버튼으로 언제든 현재 설정을 저장할 수 있습니다.",
-  "settings.floatingSaveAria": "플로팅 설정 저장 바",
   "settings.sectionAccount": "계정 및 자격 증명",
   "settings.sectionCompute": "컴퓨팅 및 네트워크",
   "settings.sectionAppearance": "화면 및 언어",

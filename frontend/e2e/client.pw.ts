@@ -1740,7 +1740,7 @@ test("setup offers Google login and whole-page paste without API credentials", a
   ).toHaveValue("");
   await expect(
     page.getByRole("button", { name: "保存设置", exact: true }),
-  ).toBeVisible();
+  ).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "保存偏好", exact: true }),
   ).toHaveCount(0);
@@ -8117,6 +8117,16 @@ test("secret inputs auto-extract tokens on paste and reveal saved secrets on eye
   await hfSaveBtn.click();
   await expect(hfInput).toHaveValue("");
   await expect(hfSaveBtn).toBeDisabled();
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const calls = ((window as any).__calls || []).filter(
+          (c: any) => c.action === "settings.save",
+        );
+        return calls.length ? calls[calls.length - 1].payload : null;
+      }),
+    )
+    .toEqual({ hf_token: hfToken });
 
   const hfEyeBtn = page.locator(".co-hf-row .co-secret-toggle");
   await hfEyeBtn.click();
@@ -8127,6 +8137,24 @@ test("secret inputs auto-extract tokens on paste and reveal saved secrets on eye
   await hfEyeBtn.click();
   await expect(hfInput).toHaveAttribute("type", "password");
   await expect(hfInput).toHaveValue("");
+
+  // Pressing Enter in HF token input submits only { hf_token } cleanly
+  const hfTokenNext = "hf_NextTokenPressEnter9876543210abcd";
+  await hfInput.fill(hfTokenNext);
+  await expect(hfSaveBtn).toBeEnabled();
+  await hfInput.press("Enter");
+  await expect(hfInput).toHaveValue("");
+  await expect(hfSaveBtn).toBeDisabled();
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const calls = ((window as any).__calls || []).filter(
+          (c: any) => c.action === "settings.save",
+        );
+        return calls.length ? calls[calls.length - 1].payload : null;
+      }),
+    )
+    .toEqual({ hf_token: hfTokenNext });
 });
 
 test("tunnel token inputs provide copy icon buttons with checkmark feedback, auto-revert, and toast across Public API and ComfyUI Canvas", async ({
@@ -8403,7 +8431,7 @@ test("allocation banner and device card show backoff countdown and cancel contro
   expect(actions).toContain("runtime.start.cancel");
 });
 
-test("settings shows bottom floating save bar only when top save button scrolls out of view", async ({
+test("settings page omits redundant global save bar and renders dedicated About section cleanly across scroll", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1280, height: 760 });
@@ -8414,106 +8442,25 @@ test("settings shows bottom floating save bar only when top save button scrolls 
   ).toBeVisible();
 
   const saveButtons = page.getByRole("button", { name: "保存设置", exact: true });
-  const topSlot = page.locator(".co-settings-top-save-slot");
   const floatingBar = page.locator(".co-settings-floating-bar");
 
-  // 1) At top: top save button visible, floating bar hidden, strictly 1 save button
-  await expect(saveButtons).toHaveCount(1);
-  await expect(topSlot.getByRole("button", { name: "保存设置", exact: true })).toBeVisible();
+  // 1) At top and while scrolled mid-page: no global save button or floating bottom bar
+  await expect(saveButtons).toHaveCount(0);
   await expect(floatingBar).toHaveCount(0);
-  const initialHeaderHeight = await page.evaluate(
-    () =>
-      Math.round(
-        document
-          .querySelector(".co-settings-page .co-page-header")!
-          .getBoundingClientRect().height,
-      ),
-  );
-
-  // 2) Scroll slightly so the top save button is still partially visible -> floating bar stays hidden
-  await page.evaluate(() => {
-    const content = document.querySelector(".co-content") as HTMLElement;
-    const slot = document.querySelector(".co-settings-top-save-slot") as HTMLElement;
-    const cRect = content.getBoundingClientRect();
-    const sRect = slot.getBoundingClientRect();
-    // Leave ~10px of the top save button visible
-    content.scrollTop = Math.max(1, Math.round(sRect.bottom - cRect.top - 10));
-  });
-  await expect(floatingBar).toHaveCount(0);
-  await expect(saveButtons).toHaveCount(1);
-
-  // 3) Scroll past the top save button -> floating bar appears at bottom, top button unmounts (still strictly 1 button, 0px header height shift)
   await page.evaluate(() => {
     const content = document.querySelector(".co-content") as HTMLElement;
     content.scrollTop = 320;
   });
-  await expect(floatingBar).toBeVisible();
-  await expect(saveButtons).toHaveCount(1);
-  await expect(topSlot.getByRole("button", { name: "保存设置", exact: true })).toHaveCount(0);
-  await expect(
-    floatingBar.getByRole("button", { name: "保存设置", exact: true }),
-  ).toBeVisible();
+  await expect(saveButtons).toHaveCount(0);
+  await expect(floatingBar).toHaveCount(0);
 
-  await expect
-    .poll(async () =>
-      page.evaluate(() => {
-        const header = document
-          .querySelector(".co-settings-page .co-page-header")!
-          .getBoundingClientRect();
-        const inner = document
-          .querySelector(".co-settings-inner")!
-          .getBoundingClientRect();
-        const bar = document
-          .querySelector(".co-settings-floating-bar")!
-          .getBoundingClientRect();
-        const content = document
-          .querySelector(".co-content")!
-          .getBoundingClientRect();
-        return {
-          headerHeight: Math.round(header.height),
-          widthDelta: Math.abs(Math.round(bar.width - inner.width)),
-          bottomGap: Math.round(content.bottom - bar.bottom),
-          overflowX: document.documentElement.scrollWidth - window.innerWidth,
-        };
-      }),
-    )
-    .toEqual({
-      headerHeight: initialHeaderHeight,
-      widthDelta: expect.any(Number),
-      bottomGap: 16,
-      overflowX: 0,
-    });
-  const floatingWidthDelta = await page.evaluate(() => {
-    const inner = document
-      .querySelector(".co-settings-inner")!
-      .getBoundingClientRect();
-    const bar = document
-      .querySelector(".co-settings-floating-bar")!
-      .getBoundingClientRect();
-    return Math.abs(Math.round(bar.width - inner.width));
-  });
-  expect(floatingWidthDelta).toBeLessThanOrEqual(4);
-
-  // 4) Clicking the floating save button triggers settings.save
-  await floatingBar
-    .getByRole("button", { name: "保存设置", exact: true })
-    .click();
-  await expect
-    .poll(async () =>
-      page.evaluate(() =>
-        ((window as any).__calls || []).map((c: any) => c.action),
-      ),
-    )
-    .toContain("settings.save");
-
-  // 5) Scroll to the very bottom -> dedicated About section renders non-commercial license notice
-  //    (without a Help section) and clears the floating bar without overlap
+  // 2) Scroll to the very bottom: dedicated About section renders non-commercial license notice
+  //    (without a Help section) cleanly with zero horizontal overflow
   await page.evaluate(() => {
     const content = document.querySelector(".co-content") as HTMLElement;
     content.scrollTop = content.scrollHeight;
   });
-  await expect(floatingBar).toBeVisible();
-  await expect(saveButtons).toHaveCount(1);
+  await expect(floatingBar).toHaveCount(0);
   const aboutSection = page.getByTestId("settings-about-section");
   await expect(aboutSection).toBeVisible();
   await expect(aboutSection.locator("#settings-sec-about")).toHaveText("关于");
@@ -8521,34 +8468,10 @@ test("settings shows bottom floating save bar only when top save button scrolls 
   await expect(aboutNotice).toBeVisible();
   await expect(aboutNotice).toContainText("非商业");
   await expect(page.locator(".co-settings-section-label", { hasText: "帮助" })).toHaveCount(0);
-  const bottomClearance = await page.evaluate(() => {
-    const about = document
-      .querySelector(".co-about-card")!
-      .getBoundingClientRect();
-    const bar = document
-      .querySelector(".co-settings-floating-bar")!
-      .getBoundingClientRect();
-    return Math.round(bar.top - about.bottom);
-  });
-  expect(bottomClearance).toBeGreaterThanOrEqual(8);
-
-  // 6) Scroll back to top -> floating bar disappears, top save button returns (still strictly 1 button)
-  await page.evaluate(() => {
-    const content = document.querySelector(".co-content") as HTMLElement;
-    content.scrollTop = 0;
-  });
-  await expect(floatingBar).toHaveCount(0);
-  await expect(topSlot.getByRole("button", { name: "保存设置", exact: true })).toBeVisible();
-  await expect(saveButtons).toHaveCount(1);
-
-  // 7) Switching away from Settings while scrolled down immediately hides the floating bar
-  await page.evaluate(() => {
-    const content = document.querySelector(".co-content") as HTMLElement;
-    content.scrollTop = 360;
-  });
-  await expect(floatingBar).toBeVisible();
-  await navItem(page, "远端设备").click();
-  await expect(floatingBar).toHaveCount(0);
+  const layoutMetrics = await page.evaluate(() => ({
+    overflowX: document.documentElement.scrollWidth - window.innerWidth,
+  }));
+  expect(layoutMetrics.overflowX).toBe(0);
 });
 
 test("status badge dots stay vertically centered without phantom empty-text gap across themes and locales", async ({
@@ -9849,9 +9772,28 @@ test("privacy mask allows unrestricted pasting and editing across all domain and
   await expect(canvasDomainInput).toBeFocused();
   await expect(canvasDomainInput).toHaveValue("comfy.pasted.acme.dev");
 
-  // Blurring while pointer is away immediately re-masks with zero real characters in DOM.
+  // Blurring while pointer is away immediately re-masks with zero real characters in DOM
+  // and immediately hides the synthetic input value with no running color transition.
   await canvasDomainInput.blur();
   expect(await canvasDomainInput.inputValue()).not.toContain("comfy.pasted.acme.dev");
+  const blurredInputState = await canvasDomainInput.evaluate((el) => {
+    const style = window.getComputedStyle(el);
+    const running = el
+      .getAnimations()
+      .filter((anim) => anim.playState === "running")
+      .map((anim) => (anim as CSSTransition).transitionProperty ?? anim.animationName ?? "unknown")
+      .filter((prop) => prop === "color" || prop === "-webkit-text-fill-color" || prop === "caret-color");
+    return {
+      color: style.color,
+      textFillColor: style.getPropertyValue("-webkit-text-fill-color"),
+      running,
+    };
+  });
+  expect(blurredInputState).toEqual({
+    color: "rgba(0, 0, 0, 0)",
+    textFillColor: "rgba(0, 0, 0, 0)",
+    running: [],
+  });
 
   // Defensive paste directly on a masked, unhovered input must replace real value without mixing synthetic glyphs.
   await pasteViaShortcut(canvasDomainInput, "comfy2.pasted.acme.dev", {
@@ -9994,7 +9936,7 @@ test("settings page customizes GPU allocation max attempts with 30 default and 1
   await expect(attemptsInput).toBeVisible();
   await expect(attemptsInput).toHaveValue("30");
 
-  // Nearest-edge scroll (e.g. keyboard focus / Tab) must keep lower Settings inputs clear of the floating save bar
+  // Nearest-edge scroll (e.g. keyboard focus / Tab) keeps lower Settings inputs unobstructed with no floating bar
   await attemptsInput.evaluate((el) =>
     el.scrollIntoView({ block: "nearest" }),
   );
@@ -10004,11 +9946,14 @@ test("settings page customizes GPU allocation max attempts with 30 default and 1
         const inputRect = document
           .querySelector("#settings-assign-max-attempts")
           ?.getBoundingClientRect();
-        const barRect = document
-          .querySelector(".co-settings-floating-bar")
+        const contentRect = document
+          .querySelector(".co-content")
           ?.getBoundingClientRect();
-        if (!inputRect) return false;
-        return !barRect || inputRect.bottom <= barRect.top;
+        const hasFloatingBar = Boolean(
+          document.querySelector(".co-settings-floating-bar"),
+        );
+        if (!inputRect || !contentRect) return false;
+        return !hasFloatingBar && inputRect.bottom <= contentRect.bottom;
       }),
     )
     .toBe(true);

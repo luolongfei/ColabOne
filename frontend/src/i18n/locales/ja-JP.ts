@@ -2503,9 +2503,6 @@ export const jaJPMessages: ColabOneMessages = {
   // Settings Page
   "settings.title": "設定",
   "settings.subtitle": "Google アカウント・表示言語・外観テーマ・デフォルト GPU・自動解放ポリシーを管理します。",
-  "settings.saveSettings": "設定を保存",
-  "settings.floatingSaveHint": "右側のボタンからいつでも現在の設定を保存できます。",
-  "settings.floatingSaveAria": "フローティング設定保存バー",
   "settings.sectionAccount": "アカウントと認証情報",
   "settings.sectionCompute": "計算リソースとネットワーク",
   "settings.sectionAppearance": "外観と言語",
