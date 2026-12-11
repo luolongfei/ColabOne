@@ -2803,7 +2803,7 @@ test("topbar Google-style account switcher dropdown switches accounts, guards ac
     (window as any).__state.runtime.state = "stopped";
   });
 
-  // Privacy mode masks names and emails inside the dropdown card.
+  // Privacy mode masks names and emails inside the dropdown card, and unhovering hides synthetic glyphs immediately.
   await trigger.click(); // close dropdown first
   await page.getByTestId("nav-privacy-toggle").click();
   await trigger.click();
@@ -2811,6 +2811,38 @@ test("topbar Google-style account switcher dropdown switches accounts, guards ac
   await expect(menu).not.toContainText("bob@corp.org");
   await expect(menu).not.toContainText("Alice Chen");
   await expect(menu).not.toContainText("alice@example.org");
+  const heroEmailMask = menu
+    .locator(".co-acct-sw-hero-email [data-privacy-masked='true']")
+    .first();
+  await heroEmailMask.hover();
+  await expect(heroEmailMask).toHaveAttribute("data-privacy-peeking", "true");
+  await expect(menu).toContainText("bob@corp.org");
+  await expect
+    .poll(async () =>
+      heroEmailMask.locator(".co-privacy-mask-glyphs").evaluate((el) => {
+        const style = window.getComputedStyle(el);
+        return style.color !== "rgba(0, 0, 0, 0)" && Number(style.opacity) > 0.9;
+      }),
+    )
+    .toBe(true);
+  await page.mouse.move(10, 10);
+  await expect(heroEmailMask).not.toHaveAttribute("data-privacy-peeking", "true");
+  await expect(menu).not.toContainText("bob@corp.org");
+  const heroGlyphsAfterLeave = await heroEmailMask
+    .locator(".co-privacy-mask-glyphs")
+    .evaluate((el) => {
+      const style = window.getComputedStyle(el);
+      return {
+        color: style.color,
+        opacity: Number(style.opacity),
+        running: el.getAnimations().filter((a) => a.playState === "running").length,
+      };
+    });
+  expect(heroGlyphsAfterLeave).toEqual({
+    color: "rgba(0, 0, 0, 0)",
+    opacity: 0,
+    running: 0,
+  });
   await trigger.click(); // close dropdown
   await page.getByTestId("nav-privacy-toggle").click();
 
@@ -9524,22 +9556,54 @@ test("privacy mask blurs personal info across Devices, API, ComfyUI, Settings, a
   await expect(page.locator(".co-billing-card")).toContainText("1975.28");
 
   // Hovering the mosaic automatically reveals the original email, preserves min-width (no shrink flicker),
-  // collapses on window blur, and re-masks when the pointer moves away.
+  // collapses on window blur, and re-masks when the pointer moves away without ever flashing synthetic glyphs.
+  const waitForGlyphsVisible = async (mask: ReturnType<typeof page.locator>) => {
+    await expect
+      .poll(async () =>
+        mask.locator(".co-privacy-mask-glyphs").evaluate((el) => {
+          const style = window.getComputedStyle(el);
+          return style.color !== "rgba(0, 0, 0, 0)" && Number(style.opacity) > 0.9;
+        }),
+      )
+      .toBe(true);
+  };
+  const assertGlyphsImmediatelyHidden = async (mask: ReturnType<typeof page.locator>) => {
+    const state = await mask.locator(".co-privacy-mask-glyphs").evaluate((el) => {
+      const style = window.getComputedStyle(el);
+      const running = el
+        .getAnimations()
+        .filter((anim) => anim.playState === "running")
+        .map((anim) => (anim as CSSTransition).transitionProperty ?? anim.animationName ?? "unknown");
+      return {
+        color: style.color,
+        opacity: style.opacity,
+        running,
+      };
+    });
+    expect(state.color).toBe("rgba(0, 0, 0, 0)");
+    expect(Number(state.opacity)).toBe(0);
+    expect(state.running).toEqual([]);
+  };
+
   const preHoverBox = (await billingMask.boundingBox())!;
   await billingMask.hover();
   await expect(billingMask).toHaveAttribute("data-privacy-peeking", "true");
   await expect(billingSub).toContainText("alex.chen@gmail.com");
+  await waitForGlyphsVisible(billingMask);
   const peekingBox = (await billingMask.boundingBox())!;
   expect(peekingBox.width).toBeGreaterThanOrEqual(Math.floor(preHoverBox.width));
   await page.evaluate(() => window.dispatchEvent(new Event("blur")));
   await expect(billingMask).not.toHaveAttribute("data-privacy-peeking", "true");
   await expect(billingSub).not.toContainText("alex.chen");
+  await assertGlyphsImmediatelyHidden(billingMask);
   await page.mouse.move(10, 10);
   await billingMask.hover();
   await expect(billingSub).toContainText("alex.chen@gmail.com");
+  await waitForGlyphsVisible(billingMask);
   await page.mouse.move(10, 10);
   await expect(billingMask).not.toHaveAttribute("data-privacy-peeking", "true");
   await expect(billingSub).not.toContainText("alex.chen");
+  await assertGlyphsImmediatelyHidden(billingMask);
 
   // 2. Public API page: domain input is masked (never readonly), Base URL & code block blur ONLY the personal domain,
   //    hovering each mosaic peeks the original value, and Copy Base URL / Copy Code always copy real values.
@@ -9550,11 +9614,33 @@ test("privacy mask blurs personal info across Devices, API, ComfyUI, Settings, a
   expect(maskedDomainVal.startsWith("https://")).toBe(true);
   expect(maskedDomainVal).not.toContain("colabone.acme.dev");
 
-  // Hovering the API domain input host reveals the real domain even while the input is disabled.
+  // Hovering the API domain input host reveals the real domain even while the input is disabled,
+  // and moving the pointer away hides the synthetic input value immediately without a color fade flash.
   await domainInput.locator("..").hover();
   await expect(domainInput).toHaveValue("https://colabone.acme.dev");
+  await expect
+    .poll(async () =>
+      domainInput.evaluate((el) => window.getComputedStyle(el).color !== "rgba(0, 0, 0, 0)"),
+    )
+    .toBe(true);
   await page.mouse.move(10, 10);
   expect(await domainInput.inputValue()).not.toContain("colabone.acme.dev");
+  const maskedInputState = await domainInput.evaluate((el) => {
+    const style = window.getComputedStyle(el);
+    const running = el
+      .getAnimations()
+      .filter((anim) => anim.playState === "running")
+      .map((anim) => (anim as CSSTransition).transitionProperty ?? anim.animationName ?? "unknown")
+      .filter((prop) => prop === "color" || prop === "-webkit-text-fill-color" || prop === "caret-color");
+    return {
+      color: style.color,
+      textFillColor: style.getPropertyValue("-webkit-text-fill-color"),
+      running,
+    };
+  });
+  expect(maskedInputState.color).toBe("rgba(0, 0, 0, 0)");
+  expect(maskedInputState.textFillColor).toBe("rgba(0, 0, 0, 0)");
+  expect(maskedInputState.running).toEqual([]);
 
   const baseUrlEl = page.getByTestId("api-base-url");
   const baseUrlMask = baseUrlEl.locator('[data-privacy-masked="true"]');
@@ -9564,8 +9650,10 @@ test("privacy mask blurs personal info across Devices, API, ComfyUI, Settings, a
   await expect(baseUrlEl).not.toContainText("colabone.acme.dev");
   await baseUrlMask.hover();
   await expect(baseUrlEl).toContainText("https://colabone.acme.dev/v1");
+  await waitForGlyphsVisible(baseUrlMask);
   await page.mouse.move(10, 10);
   await expect(baseUrlEl).not.toContainText("colabone.acme.dev");
+  await assertGlyphsImmediatelyHidden(baseUrlMask);
 
   const codeBlock = page.locator(".co-api-code-block");
   const codeMask = codeBlock.locator('[data-privacy-masked="true"]');
@@ -9576,6 +9664,7 @@ test("privacy mask blurs personal info across Devices, API, ComfyUI, Settings, a
   await codeMask.hover();
   await expect(codeMask).toHaveAttribute("data-privacy-peeking", "true");
   await expect(codeBlock).toContainText("https://colabone.acme.dev/v1/chat/completions");
+  await waitForGlyphsVisible(codeMask);
   // Telemetry poll updates with unchanged domains must NOT drop an active hover peek.
   await page.evaluate(() => {
     (window as any).__state.runtime.gpu.used_mib += 64;
@@ -9585,6 +9674,7 @@ test("privacy mask blurs personal info across Devices, API, ComfyUI, Settings, a
   await expect(codeBlock).toContainText("https://colabone.acme.dev/v1/chat/completions");
   await page.mouse.move(10, 10);
   await expect(codeBlock).not.toContainText("colabone.acme.dev");
+  await assertGlyphsImmediatelyHidden(codeMask);
 
   // Auto-repeated Ctrl+Shift+M keydown events must be ignored (no rapid flicker).
   await page.evaluate(() => {

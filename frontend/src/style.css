@@ -1726,13 +1726,12 @@ body .ant-modal .ant-modal-footer .ant-btn {
   z-index: 2;
   display: inline-block;
   color: transparent;
+  opacity: 0;
   letter-spacing: 0.01em;
   pointer-events: none;
   user-select: none;
   -webkit-user-select: none;
-  transition:
-    color 0.18s ease,
-    opacity 0.18s ease;
+  transition: none;
 }
 
 .co-privacy-mask.is-peeking {
@@ -1752,12 +1751,18 @@ body .ant-modal .ant-modal-footer .ant-btn {
   opacity: 0;
 }
 
+.co-privacy-mask:not(.is-peeking) .co-privacy-mask-glyphs::selection {
+  color: transparent;
+  background: transparent;
+}
+
 .co-privacy-mask.is-peeking .co-privacy-mask-glyphs {
   color: inherit;
   opacity: 1;
   pointer-events: auto;
   user-select: text;
   -webkit-user-select: text;
+  transition: opacity 0.18s ease;
 }
 
 .co-privacy-mask.co-privacy-mask-code {
@@ -1802,6 +1807,17 @@ input.co-privacy-masked-input:not(.is-peeking).ant-input {
   color: transparent !important;
   -webkit-text-fill-color: transparent !important;
   caret-color: transparent !important;
+  transition:
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.co-privacy-masked-input:not(.is-peeking).ant-input-affix-wrapper input.ant-input::selection,
+input.co-privacy-masked-input:not(.is-peeking).ant-input::selection {
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  background: transparent;
 }
 
 .co-privacy-masked-input:not(.is-peeking):not(.ant-input-affix-wrapper-disabled).ant-input-affix-wrapper input.ant-input,
@@ -1980,6 +1996,7 @@ input.co-privacy-masked-input.is-peeking.ant-input {
 :root[data-motion="reduce"] .co-privacy-mask::before,
 :root[data-motion="reduce"] .co-privacy-mask::after,
 :root[data-motion="reduce"] .co-privacy-mask-glyphs,
+:root[data-motion="reduce"] .co-privacy-mask.is-peeking .co-privacy-mask-glyphs,
 :root[data-motion="reduce"] .co-privacy-input-veil {
   transition: none;
 }
