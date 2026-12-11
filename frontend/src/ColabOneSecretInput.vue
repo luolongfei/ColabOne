@@ -64,6 +64,7 @@ const emit = defineEmits<{
   copied: [];
   error: [string];
   blur: [FocusEvent];
+  paste: [ClipboardEvent];
   "press-enter": [KeyboardEvent];
 }>();
 
@@ -300,6 +301,8 @@ function onPaste(event: ClipboardEvent) {
     event.preventDefault();
     return;
   }
+  emit("paste", event);
+  if (event.defaultPrevented) return;
   const pasted = event.clipboardData?.getData("text");
   if (!pasted) return;
 

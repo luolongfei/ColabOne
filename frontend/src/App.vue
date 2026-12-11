@@ -43,6 +43,7 @@ import {
   TypographyText as ATypographyText,
   TypographyTitle as ATypographyTitle,
 } from "ant-design-vue";
+import ColabOneAssignProxyEditor from "./ColabOneAssignProxyEditor.vue";
 import ColabOneCloseModal from "./ColabOneCloseModal.vue";
 import ColabOneGoogleAccountSwitcher from "./ColabOneGoogleAccountSwitcher.vue";
 import ColabOneGoogleAccountsPanel from "./ColabOneGoogleAccountsPanel.vue";
@@ -74,6 +75,11 @@ import {
   resolveColabOneGpuBrand,
   type ColabOneBrandIconName,
 } from "./colabOneBrandIcons";
+import {
+  colabOneHasAssignProxyDraft,
+  createEmptyColabOneAssignProxyFields,
+  type ColabOneAssignProxyFields,
+} from "./colabOneAssignProxy";
 import { colabOneExtractHfToken } from "./colabOneSecretToken";
 import { isColabOneElementHorizontallyOverflowing } from "./colabOneSelectOverflow";
 import {
@@ -4154,9 +4160,12 @@ watch(
 const hfTokenInputRef = ref<InstanceType<typeof ColabOneSecretInput> | null>(
   null,
 );
-const assignProxyInputRef = ref<InstanceType<
-  typeof ColabOneSecretInput
+const assignProxyEditorRef = ref<InstanceType<
+  typeof ColabOneAssignProxyEditor
 > | null>(null);
+const assignProxyFields = ref<ColabOneAssignProxyFields>(
+  createEmptyColabOneAssignProxyFields(),
+);
 const savingAssignProxy = ref(false);
 const clearingAssignProxy = ref(false);
 const togglingAssignProxy = ref(false);
@@ -4173,9 +4182,13 @@ const assignProxySettings = computed(() => state.value.assign_proxy_settings);
 const hasSavedAssignProxy = computed(() =>
   Boolean(assignProxySettings.value?.has_proxy),
 );
-const showAssignProxyEditor = computed(
-  () => assignProxyExpanded.value || Boolean(form.value.assign_proxy.trim()),
+const hasAssignProxyDraft = computed(() =>
+  colabOneHasAssignProxyDraft(
+    assignProxyFields.value,
+    form.value.assign_proxy,
+  ),
 );
+const showAssignProxyEditor = computed(() => assignProxyExpanded.value);
 const assignProxySavedPlaceholder = computed(() =>
   assignProxySettings.value?.masked_url && !colabOnePrivacyActive.value
     ? t("settings.assignProxySavedPlaceholderWithUrl", {
@@ -4183,6 +4196,16 @@ const assignProxySavedPlaceholder = computed(() =>
       })
     : t("settings.assignProxySavedPlaceholder"),
 );
+
+function resetAssignProxyDraft() {
+  form.value.assign_proxy = "";
+  assignProxyFields.value = createEmptyColabOneAssignProxyFields();
+  assignProxyEditorRef.value?.hide();
+}
+
+function onAssignProxyParsedNotice(message: string) {
+  notify(message, "success", "setting-assign-proxy-parse");
+}
 
 async function loadSavedHfToken(): Promise<string> {
   const res = await colabOneCommand("settings.hf_token");
@@ -4197,8 +4220,7 @@ async function loadSavedAssignProxy(): Promise<string> {
 async function onAssignProxyEnabledChange(raw: unknown) {
   if (assignProxyMutating.value || testingAssignProxy.value) return;
   const next = Boolean(raw);
-  const draft = form.value.assign_proxy.trim();
-  if (next && !hasSavedAssignProxy.value && !draft) {
+  if (next && !hasSavedAssignProxy.value) {
     notify(
       t("settings.assignProxyNeedUrlFirst"),
       "warning",
@@ -4213,15 +4235,8 @@ async function onAssignProxyEnabledChange(raw: unknown) {
   togglingAssignProxy.value = true;
   try {
     const payload: Record<string, unknown> = { assign_proxy_enabled: next };
-    if (next && !hasSavedAssignProxy.value && draft) {
-      payload.assign_proxy = draft;
-    }
     const res = await act("settings.save", payload, { skipSync: true });
     if (res) {
-      if (payload.assign_proxy) {
-        form.value.assign_proxy = "";
-        assignProxyInputRef.value?.hide();
-      }
       notify(
         next
           ? t("settings.assignProxyEnabledToast")
@@ -4244,9 +4259,9 @@ async function onAssignProxyEnabledChange(raw: unknown) {
   }
 }
 
-async function saveAssignProxy() {
+async function saveAssignProxy(resolvedUrl?: string) {
   if (assignProxyMutating.value || testingAssignProxy.value) return;
-  const raw = form.value.assign_proxy.trim();
+  const raw = String(resolvedUrl ?? form.value.assign_proxy).trim();
   if (!raw) return;
   savingAssignProxy.value = true;
   beginPendingSetting(["assign_proxy_enabled"]);
@@ -4260,12 +4275,15 @@ async function saveAssignProxy() {
       { skipSync: true },
     );
     if (res) {
-      form.value.assign_proxy = "";
+      resetAssignProxyDraft();
       form.value.assign_proxy_enabled = true;
       lastSyncedSettings.assign_proxy_enabled = true;
       assignProxyExpanded.value = false;
-      assignProxyInputRef.value?.hide();
-      notify(t("settings.assignProxySavedToast"), "success", "setting-assign-proxy-save");
+      notify(
+        t("settings.assignProxySavedToast"),
+        "success",
+        "setting-assign-proxy-save",
+      );
     }
   } finally {
     const synced = await syncSnapshotQuietly();
@@ -4285,12 +4303,15 @@ async function clearAssignProxy() {
       { skipSync: true },
     );
     if (res) {
-      form.value.assign_proxy = "";
+      resetAssignProxyDraft();
       form.value.assign_proxy_enabled = false;
       lastSyncedSettings.assign_proxy_enabled = false;
       assignProxyExpanded.value = false;
-      assignProxyInputRef.value?.hide();
-      notify(t("settings.assignProxyClearedToast"), "success", "setting-assign-proxy-clear");
+      notify(
+        t("settings.assignProxyClearedToast"),
+        "success",
+        "setting-assign-proxy-clear",
+      );
     }
   } finally {
     const synced = await syncSnapshotQuietly();
@@ -4308,7 +4329,7 @@ const canTestAssignProxy = computed(
 const assignProxyTestNeedsSaveFirst = computed(
   () =>
     !capabilities.value.can_reveal_host_secrets &&
-    Boolean(form.value.assign_proxy.trim()),
+    hasAssignProxyDraft.value,
 );
 
 const assignProxyTestDisabled = computed(
@@ -4316,16 +4337,16 @@ const assignProxyTestDisabled = computed(
     busy.value ||
     assignProxyMutating.value ||
     (capabilities.value.can_reveal_host_secrets
-      ? !form.value.assign_proxy.trim() && !hasSavedAssignProxy.value
-      : !hasSavedAssignProxy.value || Boolean(form.value.assign_proxy.trim())),
+      ? !hasAssignProxyDraft.value && !hasSavedAssignProxy.value
+      : !hasSavedAssignProxy.value || hasAssignProxyDraft.value),
 );
 
-async function testAssignProxy() {
+async function testAssignProxy(resolvedUrl?: string) {
   if (!canTestAssignProxy.value) return;
   if (assignProxyMutating.value || testingAssignProxy.value) return;
-  const raw = form.value.assign_proxy.trim();
+  const raw = String(resolvedUrl ?? "").trim();
   if (!capabilities.value.can_reveal_host_secrets) {
-    if (raw || !hasSavedAssignProxy.value) return;
+    if (raw || hasAssignProxyDraft.value || !hasSavedAssignProxy.value) return;
   } else if (!raw && !hasSavedAssignProxy.value) {
     return;
   }
@@ -5646,10 +5667,9 @@ async function handleMigrationApply(payload: {
 
     if (appliedSet.has("credentials")) {
       form.value.hf_token = "";
-      form.value.assign_proxy = "";
+      resetAssignProxyDraft();
       assignProxyExpanded.value = false;
       hfTokenInputRef.value?.hide();
-      assignProxyInputRef.value?.hide();
     }
 
     if (appliedSet.has("workflow_drafts")) {
@@ -9525,90 +9545,37 @@ onUnmounted(() => {
                         v-if="snapshotLoaded && showAssignProxyEditor"
                         class="co-sr-subpanel co-sk-reveal"
                       >
-                        <div class="co-assign-proxy-input-row">
-                          <ColabOneSecretInput
-                            ref="assignProxyInputRef"
-                            id="settings-assign-proxy"
-                            v-model:value="form.assign_proxy"
-                            :has-saved="hasSavedAssignProxy"
-                            :disabled="
-                              busy ||
-                              assignProxyMutating ||
-                              testingAssignProxy ||
-                              !!state.operation ||
-                              !capabilities.can_reveal_host_secrets
-                            "
-                            autocomplete="new-password"
-                            :aria-label="t('settings.assignProxyTitle')"
-                            :placeholder="t('settings.assignProxyPlaceholder')"
-                            :saved-placeholder="assignProxySavedPlaceholder"
-                            :load-saved="
-                              capabilities.can_reveal_host_secrets
-                                ? loadSavedAssignProxy
-                                : undefined
-                            "
-                            @error="showError($event)"
-                          />
-                          <AButton
-                            type="primary"
-                            :loading="savingAssignProxy"
-                            :disabled="
-                              !capabilities.can_reveal_host_secrets ||
-                              !form.assign_proxy.trim() ||
-                              busy ||
-                              assignProxyMutating ||
-                              testingAssignProxy ||
-                              !!state.operation
-                            "
-                            @click="saveAssignProxy"
-                          >
-                            {{ t("settings.assignProxySaveBtn") }}
-                          </AButton>
-                        </div>
-
-                        <ASpace :size="8" wrap class="co-assign-proxy-actions">
-                          <ColabOneTooltip
-                            v-if="canTestAssignProxy"
-                            :title="
-                              assignProxyTestNeedsSaveFirst
-                                ? t('settings.assignProxyTestSaveFirstHint')
-                                : ''
-                            "
-                            :disabled="!assignProxyTestNeedsSaveFirst"
-                            placement="top"
-                          >
-                            <span
-                              class="co-assign-proxy-test-wrap"
-                              data-testid="settings-assign-proxy-test-wrap"
-                            >
-                              <AButton
-                                size="small"
-                                :loading="testingAssignProxy"
-                                :disabled="assignProxyTestDisabled"
-                                data-testid="settings-assign-proxy-test-btn"
-                                @click="testAssignProxy"
-                              >
-                                {{ t("settings.assignProxyTestBtn") }}
-                              </AButton>
-                            </span>
-                          </ColabOneTooltip>
-                          <AButton
-                            v-if="hasSavedAssignProxy && capabilities.can_reveal_host_secrets"
-                            size="small"
-                            type="link"
-                            danger
-                            :loading="clearingAssignProxy"
-                            :disabled="
-                              busy ||
-                              assignProxyMutating ||
-                              testingAssignProxy ||
-                              !!state.operation
-                            "
-                            @click="clearAssignProxy"
-                          >
-                            {{ t("settings.assignProxyClearBtn") }}
-                          </AButton>
-                        </ASpace>
+                        <ColabOneAssignProxyEditor
+                          ref="assignProxyEditorRef"
+                          v-model:quick-input="form.assign_proxy"
+                          v-model:fields="assignProxyFields"
+                          :has-saved="hasSavedAssignProxy"
+                          :saved-placeholder="assignProxySavedPlaceholder"
+                          :can-edit="capabilities.can_reveal_host_secrets"
+                          :can-test="canTestAssignProxy"
+                          :test-needs-save-first="assignProxyTestNeedsSaveFirst"
+                          :test-disabled="assignProxyTestDisabled"
+                          :disabled="
+                            busy ||
+                            assignProxyMutating ||
+                            testingAssignProxy ||
+                            !!state.operation
+                          "
+                          :saving="savingAssignProxy"
+                          :clearing="clearingAssignProxy"
+                          :testing="testingAssignProxy"
+                          :mutating="assignProxyMutating"
+                          :load-saved="
+                            capabilities.can_reveal_host_secrets
+                              ? loadSavedAssignProxy
+                              : undefined
+                          "
+                          @save="saveAssignProxy"
+                          @test="testAssignProxy"
+                          @clear="clearAssignProxy"
+                          @parsed-notice="onAssignProxyParsedNotice"
+                          @error="showError($event)"
+                        />
                       </div>
                     </div>
                   </div>
@@ -13519,28 +13486,6 @@ onUnmounted(() => {
   width: 100%;
 }
 
-.co-assign-proxy-controls,
-.co-assign-proxy-sk {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.co-assign-proxy-input-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-}
-
-.co-assign-proxy-actions {
-  margin-top: -2px;
-}
-
-.co-assign-proxy-test-wrap {
-  display: inline-flex;
-}
-
 .co-about-row {
   display: flex;
   align-items: center;
@@ -14729,13 +14674,11 @@ onUnmounted(() => {
     justify-content: flex-end;
   }
 
-  .co-hf-row,
-  .co-assign-proxy-input-row {
+  .co-hf-row {
     flex-wrap: wrap;
   }
 
-  .co-hf-row > :first-child,
-  .co-assign-proxy-input-row > :first-child {
+  .co-hf-row > :first-child {
     flex: 1 1 180px;
     min-width: 0;
   }
@@ -14884,30 +14827,6 @@ onUnmounted(() => {
 @media (max-width: 500px) {
   .co-web-mode-badge {
     display: none;
-  }
-}
-
-@media (max-width: 480px) {
-  .co-assign-proxy-input-row {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .co-assign-proxy-input-row > :first-child {
-    flex: none;
-    width: 100%;
-  }
-}
-
-@container co-settings (max-width: 440px) {
-  .co-assign-proxy-input-row {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .co-assign-proxy-input-row > :first-child {
-    flex: none;
-    width: 100%;
   }
 }
 

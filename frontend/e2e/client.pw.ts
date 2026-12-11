@@ -244,10 +244,16 @@ async function mock(page: any, ready = false, path = "/") {
           listeners?.delete(listener);
         };
       };
-      const savedSecrets: { apiTunnelToken: string; canvasTunnelToken: string; hfToken: string } = {
+      const savedSecrets: {
+        apiTunnelToken: string;
+        canvasTunnelToken: string;
+        hfToken: string;
+        assignProxy: string;
+      } = {
         apiTunnelToken: "",
         canvasTunnelToken: "",
         hfToken: "",
+        assignProxy: "",
       };
       (window as any).__state = state;
       (window as any).__calls = calls;
@@ -877,9 +883,61 @@ async function mock(page: any, ready = false, path = "/") {
                 savedSecrets.hfToken = String(payload.hf_token).trim();
                 state.setup.hf = true;
               }
+              if (payload?.clear_assign_proxy) {
+                savedSecrets.assignProxy = "";
+                state.settings.assign_proxy_enabled = false;
+                state.assign_proxy_settings = {
+                  enabled: false,
+                  has_proxy: false,
+                  masked_url: "",
+                  has_auth: false,
+                };
+              } else {
+                if (payload?.assign_proxy && String(payload.assign_proxy).trim()) {
+                  const rawUrl = String(payload.assign_proxy).trim();
+                  savedSecrets.assignProxy = rawUrl;
+                  let masked = rawUrl;
+                  let hasAuth = false;
+                  try {
+                    const u = new URL(rawUrl);
+                    hasAuth = Boolean(u.username || u.password);
+                    masked = `${u.protocol}//${u.host}`;
+                  } catch {
+                    // keep raw
+                  }
+                  const enabled =
+                    "assign_proxy_enabled" in payload
+                      ? Boolean(payload.assign_proxy_enabled)
+                      : true;
+                  state.settings.assign_proxy_enabled = enabled;
+                  state.assign_proxy_settings = {
+                    enabled,
+                    has_proxy: true,
+                    masked_url: masked,
+                    has_auth: hasAuth,
+                  };
+                } else if (payload && "assign_proxy_enabled" in payload) {
+                  const enabled = Boolean(payload.assign_proxy_enabled);
+                  state.settings.assign_proxy_enabled = enabled;
+                  state.assign_proxy_settings = {
+                    ...(state.assign_proxy_settings || {
+                      has_proxy: Boolean(savedSecrets.assignProxy),
+                      masked_url: "",
+                      has_auth: false,
+                    }),
+                    enabled,
+                  };
+                }
+              }
             }
             if (action === "settings.hf_token") {
               return JSON.stringify({ token: savedSecrets.hfToken });
+            }
+            if (action === "settings.assign_proxy") {
+              return JSON.stringify({ url: savedSecrets.assignProxy || "" });
+            }
+            if (action === "settings.assign_proxy.test") {
+              return JSON.stringify({ ok: true, latency_ms: 42, proxy: "MOCK" });
             }
             if (action === "api.save") {
               const rawDomain = (payload?.domain || "").trim();
@@ -14790,4 +14848,94 @@ test("ComfyUI with hidden built-ins preserves imported workflow drawer and histo
   await expect(
     paramDrawer.getByTestId("comfy-digital-human-engine-switcher"),
   ).toBeVisible();
+});
+
+test("GPU allocation proxy supports structured fields, multi-format smart parsing, and load-saved editing", async ({
+  page,
+}) => {
+  await mock(page, false);
+  await page.goto("/");
+  await navItem(page, "设置").click();
+
+  // Open the GPU allocation proxy editor
+  await page.getByRole("button", { name: "配置代理", exact: true }).click();
+  await expect(page.getByTestId("settings-assign-proxy-editor")).toBeVisible();
+
+  // 1. Parse host:port:user:pass with special chars ($&) via quick-parse box + Parse button
+  const quickInput = page.locator("#settings-assign-proxy");
+  const hostInput = page.locator("#settings-assign-proxy-host");
+  const portInput = page.locator("#settings-assign-proxy-port");
+  const userInput = page.locator("#settings-assign-proxy-username");
+  const passInput = page.locator("#settings-assign-proxy-password");
+
+  await quickInput.fill("proxyus.rola.vip:2000:SYS427032ekh_1:$&iaau");
+  await page.getByTestId("settings-assign-proxy-parse-btn").click();
+
+  await expect(quickInput).toHaveValue("");
+  await expect(hostInput).toHaveValue("proxyus.rola.vip");
+  await expect(portInput).toHaveValue("2000");
+  await expect(userInput).toHaveValue("SYS427032ekh_1");
+  await expect(passInput).toHaveValue("$&iaau");
+
+  // Switch protocol to SOCKS5 and save -> canonical RFC 3986 URL sent to settings.save
+  await page.getByTestId("settings-assign-proxy-scheme").click();
+  await page.locator(".ant-select-item-option").filter({ hasText: /^SOCKS5$/ }).click();
+  await page.getByTestId("settings-assign-proxy-save-btn").click();
+
+  await expect
+    .poll(async () => {
+      const calls: any[] = await page.evaluate(() => (window as any).__calls);
+      return calls.filter((c) => c.action === "settings.save").length;
+    })
+    .toBe(1);
+  const saveCall = await page.evaluate(() => {
+    const calls: any[] = (window as any).__calls;
+    return calls.find((c) => c.action === "settings.save");
+  });
+  expect(saveCall.payload).toEqual({
+    assign_proxy: "socks5://SYS427032ekh_1:%24%26iaau@proxyus.rola.vip:2000",
+    assign_proxy_enabled: true,
+  });
+
+  // 2. Re-open editor and load saved proxy back into structured fields
+  await page.getByRole("button", { name: /^编\s*辑$/ }).click();
+  await page.getByTestId("settings-assign-proxy-load-saved-btn").click();
+  await expect(hostInput).toHaveValue("proxyus.rola.vip");
+  await expect(portInput).toHaveValue("2000");
+  await expect(userInput).toHaveValue("SYS427032ekh_1");
+  await expect(passInput).toHaveValue("$&iaau");
+
+  // 3. Edit individual fields directly and test connectivity
+  await portInput.fill("2001");
+  await page.getByTestId("settings-assign-proxy-test-btn").click();
+  await expect
+    .poll(async () => {
+      const calls: any[] = await page.evaluate(() => (window as any).__calls);
+      return calls.filter((c) => c.action === "settings.assign_proxy.test").length;
+    })
+    .toBe(1);
+  const testCall = await page.evaluate(() => {
+    const calls: any[] = (window as any).__calls;
+    return calls.find((c) => c.action === "settings.assign_proxy.test");
+  });
+  expect(testCall.payload).toEqual({
+    assign_proxy: "socks5://SYS427032ekh_1:%24%26iaau@proxyus.rola.vip:2001",
+  });
+
+  // 4. Smart paste directly into Host input distributes all fields
+  await hostInput.evaluate((el) => {
+    const dt = new DataTransfer();
+    dt.setData("text/plain", "http://alice:p@ss@10.0.0.9:7890");
+    el.dispatchEvent(
+      new ClipboardEvent("paste", {
+        clipboardData: dt,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  await expect(hostInput).toHaveValue("10.0.0.9");
+  await expect(portInput).toHaveValue("7890");
+  await expect(userInput).toHaveValue("alice");
+  await expect(passInput).toHaveValue("p@ss");
 });
