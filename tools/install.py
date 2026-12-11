@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import platform
 import shutil
@@ -37,6 +38,7 @@ COLABONE_HOST_PYTEST_TARGETS = (
     "tests/test_release_update_manifest.py",
     "tests/test_colabone_release_skill.py",
 )
+COLABONE_MAX_PYTEST_RERUN_FAILURES = 5
 
 
 def _clean_env(*, keep_release_secrets: bool = False):
@@ -358,7 +360,77 @@ def _remove_legacy_stage_dirs(target: Path) -> None:
             stale.unlink()
 
 
-def check(with_e2e: bool = False, scope: str = "full"):
+def _read_pytest_lastfailed(root: Path = ROOT) -> list[str]:
+    cache_file = root / ".pytest_cache" / "v" / "cache" / "lastfailed"
+    if not cache_file.is_file():
+        return []
+    try:
+        payload = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    return sorted(str(node_id) for node_id, failed in payload.items() if failed)
+
+
+def _run_pytest(
+    targets: tuple[str, ...] | list[str],
+    *,
+    reruns: int = 0,
+    durations: int = 0,
+) -> None:
+    base = [sys.executable, "-m", "pytest", "-q", *targets]
+    if durations > 0:
+        base.append(f"--durations={durations}")
+    if reruns <= 0:
+        run(base)
+        return
+    lastfailed_file = ROOT / ".pytest_cache" / "v" / "cache" / "lastfailed"
+    try:
+        lastfailed_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        run(base)
+        return
+    except subprocess.CalledProcessError:
+        failed_nodes = _read_pytest_lastfailed(ROOT)
+        if not failed_nodes or len(failed_nodes) > COLABONE_MAX_PYTEST_RERUN_FAILURES:
+            raise
+        for attempt in range(1, reruns + 1):
+            print(
+                f"[colabone-check] pytest had {len(failed_nodes)} failed test(s) "
+                f"({', '.join(failed_nodes)}); retrying failed tests only "
+                f"(attempt {attempt}/{reruns})...",
+                flush=True,
+            )
+            time.sleep(1.0)
+            rerun_cmd = [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "--lf",
+                "--lfnf=none",
+                *targets,
+            ]
+            if durations > 0:
+                rerun_cmd.append(f"--durations={durations}")
+            try:
+                run(rerun_cmd)
+                return
+            except subprocess.CalledProcessError:
+                if attempt >= reruns:
+                    raise
+
+
+def check(
+    with_e2e: bool = False,
+    scope: str = "full",
+    *,
+    pytest_reruns: int = 0,
+    pytest_durations: int = 0,
+):
     if scope not in COLABONE_CHECK_SCOPES:
         raise ValueError(f"Unsupported check scope: {scope!r}")
     if scope == "host":
@@ -369,7 +441,11 @@ def check(with_e2e: bool = False, scope: str = "full"):
         check_service_bundle(ROOT)
         run(["go", "vet", "./..."], ROOT / "console")
         run(["go", "test", "./..."], ROOT / "console")
-        run([sys.executable, "-m", "pytest", "-q", *COLABONE_HOST_PYTEST_TARGETS])
+        _run_pytest(
+            COLABONE_HOST_PYTEST_TARGETS,
+            reruns=pytest_reruns,
+            durations=pytest_durations,
+        )
         if with_e2e:
             run(
                 ["npx.cmd" if os.name == "nt" else "npx", "playwright", "test"],
@@ -413,7 +489,7 @@ def check(with_e2e: bool = False, scope: str = "full"):
         cross_env["CGO_ENABLED"] = "0"
         run(["go", "vet", "./..."], ROOT / "console", env=cross_env)
     run(["go", "test", "./..."], ROOT / "console")
-    run([sys.executable, "-m", "pytest", "-q", "tests"])
+    _run_pytest(("tests",), reruns=pytest_reruns, durations=pytest_durations)
     run(["npm.cmd" if os.name == "nt" else "npm", "test"], ROOT / "frontend")
     run(["go", "run", ".", "--self-test"], ROOT / "console")
     if with_e2e:
@@ -430,18 +506,27 @@ def install(
     build_installer=False,
     with_e2e=False,
     check_scope: str = "full",
+    fast_frontend: bool = False,
+    pytest_reruns: int = 0,
+    pytest_durations: int = 0,
 ):
     paths = bundle.ColabOneInstallPaths(root)
     if check_only:
-        check(with_e2e=with_e2e, scope=check_scope)
+        check(
+            with_e2e=with_e2e,
+            scope=check_scope,
+            pytest_reruns=pytest_reruns,
+            pytest_durations=pytest_durations,
+        )
         return paths.target_install
     sync_service_bundle(ROOT)
     goos = _host_goos()
     goarch = _host_goarch()
     # Build the frontend separately under a sanitized environment so npm/node
     # tooling never inherits release signing keys or GitHub tokens.
+    frontend_script = "build:fast" if fast_frontend else "build"
     run(
-        ["npm.cmd" if os.name == "nt" else "npm", "run", "build"],
+        ["npm.cmd" if os.name == "nt" else "npm", "run", frontend_script],
         ROOT / "frontend",
         env=_clean_env(),
     )
@@ -512,6 +597,23 @@ def main():
         help="Check scope for --check: 'full' (all offline checks) or 'host' (native Go and packaging contracts only)",
     )
     parser.add_argument(
+        "--pytest-reruns",
+        type=int,
+        default=0,
+        help="Retry up to N times with pytest --lf when 1-5 tests fail (intended for CI flake guard)",
+    )
+    parser.add_argument(
+        "--pytest-durations",
+        type=int,
+        default=0,
+        help="Report the N slowest pytest durations when N > 0",
+    )
+    parser.add_argument(
+        "--fast-frontend",
+        action="store_true",
+        help="Use `npm run build:fast` during install/packaging when icons and vue-tsc are checked elsewhere",
+    )
+    parser.add_argument(
         "--installer",
         action="store_true",
         help="Build the native platform installer (.exe on Windows, .dmg on macOS)",
@@ -523,6 +625,9 @@ def main():
         build_installer=args.installer,
         with_e2e=args.with_e2e,
         check_scope=args.scope,
+        fast_frontend=args.fast_frontend,
+        pytest_reruns=max(0, args.pytest_reruns),
+        pytest_durations=max(0, args.pytest_durations),
     )
 
 

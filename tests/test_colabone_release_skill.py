@@ -205,7 +205,7 @@ class SkillPackageTests(unittest.TestCase):
             "tools/release_version.py",
             "tools/sync_service_bundle.py --check",
             "verify (ubuntu-latest)",
-            "e2e (ubuntu-latest, 1/2)",
+            "e2e (ubuntu-latest, 1/3)",
             "check (windows-latest)",
             "check (macos-latest)",
             "dispatch --workflow ci.yml",
@@ -1349,27 +1349,34 @@ class GitHubActionsHTTPContractTests(unittest.TestCase):
                 },
                 {
                     "id": 101,
-                    "name": "e2e (ubuntu-latest, 1/2)",
+                    "name": "e2e (ubuntu-latest, 1/3)",
                     "status": "completed",
                     "conclusion": "success",
                     "steps": [],
                 },
                 {
                     "id": 102,
-                    "name": "e2e (ubuntu-latest, 2/2)",
+                    "name": "e2e (ubuntu-latest, 2/3)",
                     "status": "completed",
                     "conclusion": "success",
                     "steps": [],
                 },
                 {
                     "id": 103,
-                    "name": "check (windows-latest)",
+                    "name": "e2e (ubuntu-latest, 3/3)",
                     "status": "completed",
                     "conclusion": "success",
                     "steps": [],
                 },
                 {
                     "id": 104,
+                    "name": "check (windows-latest)",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [],
+                },
+                {
+                    "id": 105,
                     "name": "check (macos-latest)",
                     "status": "completed",
                     "conclusion": "success",
@@ -1419,8 +1426,9 @@ class GitHubActionsHTTPContractTests(unittest.TestCase):
             res["platforms"],
             {
                 "ubuntu-latest": "success",
-                "e2e-ubuntu-1/2": "success",
-                "e2e-ubuntu-2/2": "success",
+                "e2e-ubuntu-1/3": "success",
+                "e2e-ubuntu-2/3": "success",
+                "e2e-ubuntu-3/3": "success",
                 "windows-latest": "success",
                 "macos-latest": "success",
             },
@@ -1489,8 +1497,9 @@ class GitHubActionsHTTPContractTests(unittest.TestCase):
         self.assertEqual(status["platforms"]["windows-latest"], "success")
         self.assertEqual(status["platforms"]["macos-latest"], "missing")
         self.assertEqual(status["platforms"]["ubuntu-latest"], "missing")
-        self.assertEqual(status["platforms"]["e2e-ubuntu-1/2"], "missing")
-        self.assertEqual(status["platforms"]["e2e-ubuntu-2/2"], "missing")
+        self.assertEqual(status["platforms"]["e2e-ubuntu-1/3"], "missing")
+        self.assertEqual(status["platforms"]["e2e-ubuntu-2/3"], "missing")
+        self.assertEqual(status["platforms"]["e2e-ubuntu-3/3"], "missing")
 
         # 6. CLI preflight-status --require-green returns 0 when ready and 1 when not ready
         with patch.object(

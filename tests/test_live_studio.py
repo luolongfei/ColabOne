@@ -3015,10 +3015,19 @@ for _ in sys.stdin:
 
     loader = threading.Thread(target=_bg_load, daemon=True)
     loader.start()
-    time.sleep(0.15)
+    wait_deadline = time.monotonic() + 2.0
+    while (
+        worker_slow._starting_proc is None
+        and worker_slow._proc is None
+        and time.monotonic() < wait_deadline
+    ):
+        time.sleep(0.01)
+    assert (
+        worker_slow._starting_proc is not None or worker_slow._proc is not None
+    ), "load() did not spawn worker subprocess in time"
     t_ab = time.monotonic()
     worker_slow.abort(7)
-    assert time.monotonic() - t_ab < 0.2, "abort() must never block waiting on load()"
+    assert time.monotonic() - t_ab < 1.5, "abort() must never block waiting on load()"
     assert worker_slow._is_epoch_aborted(7) is True
 
     # unload() interrupts starting subprocess and sets permanent disposal

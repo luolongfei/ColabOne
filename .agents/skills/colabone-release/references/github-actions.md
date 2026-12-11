@@ -6,7 +6,7 @@
 
 - `.github/workflows/release.yml` 负责整条发布链路：
   1. `Validate release metadata`：核验 SemVer 标签、提交 SHA 和三处源码版本清单
-  2. `Build and check packages`（复用 `.github/workflows/ci.yml`）：并行运行 `verify (ubuntu-latest)`（全量离线检查与 Linux 远端服务 `pytest`）、`e2e (ubuntu-latest, 1/2)` 与 `e2e (ubuntu-latest, 2/2)`（双分片 Playwright UI 回归）、以及 `check (windows-latest)` 与 `check (macos-latest)`（原生 Go 检查/单测、主机打包契约测试与原生安装包打包自检）
+  2. `Build and check packages`（复用 `.github/workflows/ci.yml`）：并行运行 `verify (ubuntu-latest)`（全量离线检查与 Linux 远端服务 `pytest`）、`e2e (ubuntu-latest, 1/3)` / `2/3` / `3/3`（三分片 Playwright UI 回归）、以及 `check (windows-latest)` 与 `check (macos-latest)`（原生 Go 检查/单测、主机打包契约测试与原生安装包打包自检）
   3. `Publish GitHub Release`：确认标签未漂移、下载双平台安装包与自动更新产物、生成 `SHA256SUMS.txt` 并发布 GitHub Release
 - 发布完成必须同时满足：
   1. 匹配当前 `release.yml` + `push` + `vX.Y.Z` + 精确 `git_sha` 的运行状态为 `completed` 且结论为 `success`
@@ -53,7 +53,7 @@ python3 "$SCRIPT" dispatch --workflow ci.yml --ref main --sha "$PREFLIGHT_SHA" <
 python3 "$SCRIPT" list --workflow ci.yml --branch main --event workflow_dispatch --sha "$PREFLIGHT_SHA" < /dev/null
 python3 "$SCRIPT" preflight-status --branch main --sha "$PREFLIGHT_SHA" < /dev/null
 
-# 3. 确认 Linux 校验、双分片 E2E 与 Windows/macOS 原生检查均已完成且成功（未就绪时退出码为 1）
+# 3. 确认 Linux 校验、三分片 E2E 与 Windows/macOS 原生检查均已完成且成功（未就绪时退出码为 1）
 python3 "$SCRIPT" preflight-status --branch main --sha "$PREFLIGHT_SHA" --require-green < /dev/null
 
 # 如预检遇到外部网络抖动失败，可在核实日志后对预检运行执行一次失败任务重跑：

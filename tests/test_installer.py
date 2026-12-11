@@ -710,3 +710,57 @@ def test_conftest_defers_server_and_pydantic_imports_for_minimal_host_runners():
             mod == forbidden or mod.startswith(f"{forbidden}.")
             for mod in top_level_imports
         ), f"tests/conftest.py must import {forbidden!r} lazily inside fixtures"
+
+
+def test_run_pytest_retries_only_small_lastfailed_sets_and_never_masks_collection_errors(
+    tmp_path, monkeypatch
+):
+    import subprocess
+
+    monkeypatch.setattr(install_mod, "ROOT", tmp_path)
+    monkeypatch.setattr(install_mod.time, "sleep", lambda _s: None)
+    cache_file = tmp_path / ".pytest_cache" / "v" / "cache" / "lastfailed"
+    cache_file.parent.mkdir(parents=True)
+
+    # Case 1: 1 transient failure succeeds on --lf retry.
+    calls: list[list[str]] = []
+
+    def fake_run_flake(args, **kw):
+        calls.append(list(args))
+        if len(calls) == 1:
+            cache_file.write_text('{"tests/test_a.py::test_flake": true}', encoding="utf-8")
+            raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(install_mod, "run", fake_run_flake)
+    install_mod._run_pytest(("tests",), reruns=1, durations=10)
+    assert len(calls) == 2
+    assert "--durations=10" in calls[0]
+    assert "--lf" in calls[1] and "--lfnf=none" in calls[1]
+
+    # Case 2: stale lastfailed from an earlier run is cleared before running, so a
+    # collection/syntax error that writes no new lastfailed must NOT retry.
+    calls.clear()
+    cache_file.write_text('{"tests/test_old.py::test_stale": true}', encoding="utf-8")
+
+    def fake_run_collection_error(args, **kw):
+        calls.append(list(args))
+        raise subprocess.CalledProcessError(2, args)
+
+    monkeypatch.setattr(install_mod, "run", fake_run_collection_error)
+    with pytest.raises(subprocess.CalledProcessError):
+        install_mod._run_pytest(("tests",), reruns=1)
+    assert len(calls) == 1
+
+    # Case 3: systemic failure (> COLABONE_MAX_PYTEST_RERUN_FAILURES) must NOT retry.
+    calls.clear()
+    many = {f"tests/test_a.py::test_{i}": True for i in range(install_mod.COLABONE_MAX_PYTEST_RERUN_FAILURES + 1)}
+
+    def fake_run_systemic(args, **kw):
+        calls.append(list(args))
+        cache_file.write_text(json.dumps(many), encoding="utf-8")
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(install_mod, "run", fake_run_systemic)
+    with pytest.raises(subprocess.CalledProcessError):
+        install_mod._run_pytest(("tests",), reruns=1)
+    assert len(calls) == 1

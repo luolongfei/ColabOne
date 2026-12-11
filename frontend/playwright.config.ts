@@ -27,6 +27,8 @@ export default defineConfig({
     channel: hasSystemChrome ? "chrome" : undefined,
     locale: "zh-CN",
     viewport: { width: 1280, height: 850 },
+    trace: process.env.CI ? "on-first-retry" : "off",
+    screenshot: process.env.CI ? "only-on-failure" : "off",
   },
   webServer: {
     command: usePrebuiltDist

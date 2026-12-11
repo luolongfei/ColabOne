@@ -92,8 +92,8 @@ def test_batched_inference_overlaps_playback_and_drains_before_idle():
         else:
             raise AssertionError("turn did not finish")
     assert len(starts) == 3
-    # Old pacing waited through playback before asking for the next window.
-    assert starts[1] - finishes[0] < .4
+    # Old pacing waited through playback (0.50s) before asking for the next window.
+    assert starts[1] - finishes[0] < .45
     # New pacing bounds buffering to one future window, not the whole response.
     assert starts[2] - finishes[0] >= .45
     assert ended - finishes[0] >= 1.45

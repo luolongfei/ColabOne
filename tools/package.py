@@ -168,6 +168,11 @@ def main(argv: list[str] | None = None):
         action="store_true",
         help="Also emit a portable .zip archive alongside native installers on Windows/macOS",
     )
+    p.add_argument(
+        "--fast-frontend",
+        action="store_true",
+        help="Use `npm run build:fast` when icon sync and vue-tsc have already been verified in another job",
+    )
     a = p.parse_args(argv)
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -177,7 +182,10 @@ def main(argv: list[str] | None = None):
     goos = install._host_goos()
     goarch = install._host_goarch()
     build_installer = goos in ("windows", "darwin")
-    target = install.install(str(stage_root), build_installer=build_installer)
+    install_kwargs = {"build_installer": build_installer}
+    if a.fast_frontend:
+        install_kwargs["fast_frontend"] = True
+    target = install.install(str(stage_root), **install_kwargs)
     audit(target)
     manifest = json.loads(
         (install.ROOT / "console/mygo.json").read_text(encoding="utf-8")

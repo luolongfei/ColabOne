@@ -30,8 +30,9 @@ COLABONE_WORKFLOW_CHOICES = ("release.yml", "ci.yml")
 COLABONE_EVENT_CHOICES = ("push", "workflow_dispatch")
 COLABONE_PREFLIGHT_JOBS = (
     ("ubuntu-latest", "verify (ubuntu-latest)"),
-    ("e2e-ubuntu-1/2", "e2e (ubuntu-latest, 1/2)"),
-    ("e2e-ubuntu-2/2", "e2e (ubuntu-latest, 2/2)"),
+    ("e2e-ubuntu-1/3", "e2e (ubuntu-latest, 1/3)"),
+    ("e2e-ubuntu-2/3", "e2e (ubuntu-latest, 2/3)"),
+    ("e2e-ubuntu-3/3", "e2e (ubuntu-latest, 3/3)"),
     ("windows-latest", "check (windows-latest)"),
     ("macos-latest", "check (macos-latest)"),
 )

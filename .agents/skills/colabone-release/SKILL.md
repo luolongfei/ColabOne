@@ -33,7 +33,7 @@ description: >-
     4. 嵌入式远端服务包只读一致性校验：`python3 tools/sync_service_bundle.py --check`（耗时 < 1 秒，避免漏同步 `console/internal/servicebundle/embedded/`）
   - 远端 `ci.yml` 采用按真实运行环境拆分的并行矩阵（整体约 4–5 分钟）：
     1. `verify (ubuntu-latest)`：运行 `tools/install.py --check --scope full`（Python 字节码、嵌入式服务包、MyGo 绑定、图标、前端构建、本机与跨平台 `go vet`、Linux `go test`、全量 `pytest tests`、Vitest、纯 Go `--self-test`）
-    2. `e2e (ubuntu-latest, 1/2)` 与 `e2e (ubuntu-latest, 2/2)`：在 Linux 上双分片并行跑全量 Playwright UI 回归（不再在 Windows/macOS 重复跑 Mock Chromium）
+    2. `e2e (ubuntu-latest, 1/3)`、`e2e (ubuntu-latest, 2/3)` 与 `e2e (ubuntu-latest, 3/3)`：在 Linux 上三分片并行跑全量 Playwright UI 回归（缓存浏览器并仅在失败时上传 trace/截图，不再在 Windows/macOS 重复跑 Mock Chromium）
     3. `check (windows-latest)` 与 `check (macos-latest)`：仅运行 `tools/install.py --check --scope host`（嵌入式服务包、本机 `go vet`、本机 `go test`、主机打包/发版契约 `pytest`）及 `tools/package.py`（原生 `.exe`/`.dmg` 安装包、签名更新包与真机二进制 `--self-test`）
   - 常规发版直接推送 `main` 与附注标签触发 `release.yml` 即可，不在打标签前额外触发一轮 `ci.yml`；仅当需要不打标签单独诊断某提交在远端全矩阵的表现时，才按需使用 `scripts/github_actions.py` 的 `dispatch --workflow ci.yml` 与 `preflight-status --require-green`。
 - **同版本号直至发布成功原则（零空版本 / 零不可用版本）**：
@@ -88,10 +88,10 @@ description: >-
    - 核对标签指向提交及标签内容，再先推分支、后推标签：
      `git push origin main`
      `git push origin "vX.Y.Z"`
-   - 注意：推送 `main` 不会自动触发 `ci.yml` 或 `release.yml`；推送 `v*` 标签后会自动触发 `.github/workflows/release.yml`（需配置仓库 Secret `MYGO_UPDATER_PRIVATE_KEY` 用于签名 MyGo 自动更新包与增量补丁；工作流会先校验标签与源码版本，再在远端调用 `ci.yml` 并行完成 `verify (ubuntu-latest)`、`e2e (ubuntu-latest, 1/2)`、`e2e (ubuntu-latest, 2/2)`、`check (windows-latest)` 与 `check (macos-latest)`，将附注标签的中英双语发布说明自动注入 `update-*.json` 并在 GitHub Release 正文附加直链下载指引，生成 `SHA256SUMS.txt`，最后先以草稿模式上传产物并原子发布 GitHub Release）
+   - 注意：推送 `main` 不会自动触发 `ci.yml` 或 `release.yml`；推送 `v*` 标签后会自动触发 `.github/workflows/release.yml`（需配置仓库 Secret `MYGO_UPDATER_PRIVATE_KEY` 用于签名 MyGo 自动更新包与增量补丁；工作流会先校验标签与源码版本，再在远端调用 `ci.yml` 并行完成 `verify (ubuntu-latest)`、`e2e (ubuntu-latest, 1/3)`、`e2e (ubuntu-latest, 2/3)`、`e2e (ubuntu-latest, 3/3)`、`check (windows-latest)` 与 `check (macos-latest)`，将附注标签的中英双语发布说明自动注入 `update-*.json` 并在 GitHub Release 正文附加直链下载指引，生成 `SHA256SUMS.txt`，最后先以草稿模式上传产物并原子发布 GitHub Release）
 5. **跟进远端 GitHub Actions 并验收 GitHub Release**
    - 按 workflow（`release.yml`）、`push` 事件、标签和提交 SHA 精确匹配本次运行，不拿仓库最新运行代替本次运行
-   - 持续跟踪运行与各任务状态（`Validate release metadata`、`verify (ubuntu-latest)`、`e2e (ubuntu-latest, 1/2)`、`e2e (ubuntu-latest, 2/2)`、`check (windows-latest)`、`check (macos-latest)`、`Publish GitHub Release`）
+   - 持续跟踪运行与各任务状态（`Validate release metadata`、`verify (ubuntu-latest)`、`e2e (ubuntu-latest, 1/3)`、`e2e (ubuntu-latest, 2/3)`、`e2e (ubuntu-latest, 3/3)`、`check (windows-latest)`、`check (macos-latest)`、`Publish GitHub Release`）
    - 若任务失败，读取对应尝试的失败日志并先定位根因：
      - 若属外部环境/网络抖动等非源码原因且已确认恢复，允许对已授权的同标签同 SHA 自动执行一次 `rerun-failed`；同因再次失败则停止重跑并报告阻塞
      - 若属源码、测试或构建缺陷，不能靠直接重跑旧提交解决，也**绝不因为线上检测失败就将版本号 `+1` 另发新版本**：直接在 `main` 上修复问题（保持版本清单仍锁定为当前目标版本 `X.Y.Z`，本地仅按需做定向复现验证，无需重跑全套本地预检），推送 `main`、删除该版本残留的失败/草稿/不完整 GitHub Release（如有）以及远端和本地的旧 `vX.Y.Z` 标签（`git push origin :refs/tags/vX.Y.Z`、`git tag -d vX.Y.Z`），重新对修复后的提交创建附注标签 `vX.Y.Z` 并推送触发远端重新发布，直至同一个版本全部检查通过且产物完整可用

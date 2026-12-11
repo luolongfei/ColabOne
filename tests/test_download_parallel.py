@@ -27,6 +27,7 @@ def source():
         "bad_range": False,
         "hold_after": None,
         "release_gate": None,
+        "overlap_barrier": None,
     }
     lock = threading.Lock()
 
@@ -45,7 +46,13 @@ def source():
                 state["fail_once"] = False
                 hold_after = state["hold_after"]
                 release_gate = state["release_gate"]
+                overlap_barrier = state["overlap_barrier"]
             try:
+                if overlap_barrier is not None and req_index <= 2:
+                    try:
+                        overlap_barrier.wait(timeout=2.0)
+                    except threading.BrokenBarrierError:
+                        pass
                 if (
                     hold_after is not None
                     and release_gate is not None
@@ -111,7 +118,11 @@ def run(source, partial, threads=16, **kwargs):
 @pytest.mark.parametrize("threads", [16, 32])
 def test_real_http_ranges_are_parallel_verified_and_bounded(source, tmp_path, threads):
     part = tmp_path / "model.part"
-    task = run(source, part, threads)
+    source[2]["overlap_barrier"] = threading.Barrier(2)
+    try:
+        task = run(source, part, threads)
+    finally:
+        source[2]["overlap_barrier"] = None
     assert part.read_bytes() == source[1]
     assert 1 < source[2]["peak"] <= threads
     assert task.transfer.snapshot()["downloaded_bytes"] == len(source[1])
@@ -236,6 +247,8 @@ def test_multi_file_balanced_concurrency_and_async_verification(tmp_path):
         "/shard3.gguf": bytes((i * 19 + 3) % 256 for i in range(8192)),
     }
     lock = threading.Lock()
+    file_overlap = threading.Event()
+    seen_first_paths: set[str] = set()
     state = {
         "active_conns": 0,
         "peak_conns": 0,
@@ -262,15 +275,25 @@ def test_multi_file_balanced_concurrency_and_async_verification(tmp_path):
                 self.send_error(404)
                 return
             start, end = map(int, self.headers["Range"][6:].split("-"))
+            wait_for_sibling_file = False
             with lock:
                 state["active_conns"] += 1
                 state["peak_conns"] = max(state["peak_conns"], state["active_conns"])
                 state["active_paths"][self.path] = state["active_paths"].get(self.path, 0) + 1
+                concurrent_files = sum(1 for cnt in state["active_paths"].values() if cnt > 0)
                 state["peak_concurrent_files"] = max(
                     state["peak_concurrent_files"],
-                    sum(1 for cnt in state["active_paths"].values() if cnt > 0),
+                    concurrent_files,
                 )
+                if not file_overlap.is_set():
+                    seen_first_paths.add(self.path)
+                    if concurrent_files >= 2 or len(seen_first_paths) >= 2:
+                        file_overlap.set()
+                    else:
+                        wait_for_sibling_file = True
             try:
+                if wait_for_sibling_file:
+                    file_overlap.wait(timeout=2.0)
                 time.sleep(0.025)
                 self.send_response(206)
                 self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
@@ -484,6 +507,8 @@ def test_xet_multi_file_streaming_and_partial_fallback_to_http(tmp_path, monkeyp
             self.hash = file_hash
             self.file_size = file_size
 
+    xet_overlap = threading.Event()
+
     class FakeStream:
         def __init__(self, file_hash: str):
             self.file_hash = file_hash
@@ -493,10 +518,18 @@ def test_xet_multi_file_streaming_and_partial_fallback_to_http(tmp_path, monkeyp
             self.cancelled = True
 
         def __iter__(self):
+            wait_for_peer = False
             with xet_lock:
                 xet_active["now"] += 1
                 xet_active["peak"] = max(xet_active["peak"], xet_active["now"])
+                if not xet_overlap.is_set():
+                    if xet_active["now"] >= 2:
+                        xet_overlap.set()
+                    else:
+                        wait_for_peer = True
             try:
+                if wait_for_peer:
+                    xet_overlap.wait(timeout=2.0)
                 if self.file_hash == hash_ok:
                     for pos in range(0, len(payload_ok), 1024):
                         time.sleep(0.02)
@@ -740,6 +773,7 @@ def test_comfy_pack_manager_concurrent_model_downloads(tmp_path, monkeypatch):
 
     lock = threading.Lock()
     active = {"now": 0, "peak": 0}
+    both_active = threading.Event()
 
     class FakeResp:
         def __init__(self, body: bytes):
@@ -751,10 +785,18 @@ def test_comfy_pack_manager_concurrent_model_downloads(tmp_path, monkeypatch):
             pass
 
         def iter_content(self, _chunk_size):
+            wait_for_peer = False
             with lock:
                 active["now"] += 1
                 active["peak"] = max(active["peak"], active["now"])
+                if not both_active.is_set():
+                    if active["now"] >= 2:
+                        both_active.set()
+                    else:
+                        wait_for_peer = True
             try:
+                if wait_for_peer:
+                    both_active.wait(timeout=2.0)
                 time.sleep(0.03)
                 yield self._body
             finally:

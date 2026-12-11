@@ -11,7 +11,7 @@
 - `tools/sync_service_bundle.py`：嵌入式远端服务包同步与只读一致性校验工具（发版本地只跑 `--check`）
 - `tools/install.py`：离线检查入口，支持 `--scope full`（默认，用于开发自测和远端 `ubuntu-latest`：涵盖 Python 字节码编译、嵌入式服务包校验、`mygo generate` 绑定校验、图标校验、前端构建、本机与跨平台 `go vet`、`go test`、全量 `pytest tests`、`vitest` 与纯 Go `--self-test`，加 `--with-e2e` 时追加 Playwright）以及 `--scope host`（用于远端 `windows-latest` 与 `macos-latest`：仅运行嵌入式服务包校验、本机 `go vet`、`go test` 与主机打包/发版契约 `pytest`）
 - `tools/package.py`：原生安装包构建与敏感信息审计脚本，在 CI 中分别产出 `ColabOne-<version>-windows-x64-setup.exe` 与 `ColabOne-<version>-macos-arm64.dmg`（以及 MyGo 签名自动更新产物），并对构建出的原生二进制执行 `--self-test`
-- `.github/workflows/ci.yml`：仅响应 `workflow_dispatch`（支持可选 `inputs.ref` 锁定精确提交 SHA）与 `workflow_call`，按运行环境并行执行 `verify (ubuntu-latest)`、双分片 `e2e (ubuntu-latest, 1/2)` 与 `e2e (ubuntu-latest, 2/2)`，以及 `check (windows-latest)` 和 `check (macos-latest)` 并上传双平台安装包与更新包 artifact
+- `.github/workflows/ci.yml`：仅响应 `workflow_dispatch`（支持可选 `inputs.ref` 锁定精确提交 SHA）与 `workflow_call`，按运行环境并行执行 `verify (ubuntu-latest)`、三分片 `e2e (ubuntu-latest, 1/3)` / `2/3` / `3/3`，以及 `check (windows-latest)` 和 `check (macos-latest)` 并上传双平台安装包与更新包 artifact
 - `.github/workflows/release.yml`：响应 `v*` 标签推送与手动 `workflow_dispatch`；依次校验标签与提交、校验三处源码版本、调用 `ci.yml` 完成全量远端验证与双平台原生安装包构建、生成带下载指引的 Release 说明与 `SHA256SUMS.txt` 并创建/更新 GitHub Release
 - `.agents/skills/colabone-release/scripts/prepare_release.py`：发布准备脚本，默认将最后一位（patch）`+1`，原子更新三处版本清单并输出中英双语（上方中文区块、下方英文区块）附注标签发布说明
 - `.agents/skills/colabone-release/scripts/github_actions.py`：GitHub Actions 远端全矩阵预检触发（`dispatch`）、预检状态门禁（`preflight-status`）、查询、日志下载、安全重跑失败任务与 GitHub Release 产物验收脚本
@@ -70,7 +70,7 @@ git push origin "v$VERSION"
 ## 推送后的验收
 
 - 按 [references/github-actions.md](github-actions.md) 持续跟踪 `.github/workflows/release.yml` 对应标签和提交 SHA 的运行结果
-- 全部阶段均需成功：`Validate release metadata`、`verify (ubuntu-latest)`、`e2e (ubuntu-latest, 1/2)`、`e2e (ubuntu-latest, 2/2)`、`check (windows-latest)`、`check (macos-latest)`、`Publish GitHub Release`
+- 全部阶段均需成功：`Validate release metadata`、`verify (ubuntu-latest)`、`e2e (ubuntu-latest, 1/3)`、`e2e (ubuntu-latest, 2/3)`、`e2e (ubuntu-latest, 3/3)`、`check (windows-latest)`、`check (macos-latest)`、`Publish GitHub Release`
 - 最终核实 GitHub Release 非草稿、预发布标记与标签一致、中英双语发布说明（上方中文区块、下方英文区块）完整写入，且包含完整且非空的 7 个必选附件：
   - `ColabOne-<version>-windows-x64-setup.exe`
   - `ColabOne-<version>-macos-arm64.dmg`

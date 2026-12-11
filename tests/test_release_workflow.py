@@ -79,10 +79,16 @@ def test_release_workflow_triggers_only_on_version_tags_and_manual_dispatch():
     assert "verify-linux:" in ci_workflow
     assert "runs-on: ubuntu-latest" in ci_workflow
     assert "--check --scope full" in ci_workflow
+    assert "--pytest-reruns 1" in ci_workflow
     assert "e2e-linux:" in ci_workflow
-    assert "npx playwright test --shard=${{ matrix.shard }}/2" in ci_workflow
+    assert "npx playwright test --shard=${{ matrix.shard }}/3" in ci_workflow
+    assert "npm --prefix frontend run build:fast" in ci_workflow
+    assert "actions/cache@v5" in ci_workflow
+    assert "playwright-failure-shard-" in ci_workflow
     assert "os: [windows-latest, macos-latest]" in ci_workflow
     assert "--check --scope host" in ci_workflow
+    assert "tools/package.py --out dist --fast-frontend" in ci_workflow
+    assert "cache: pip" in ci_workflow
     assert "MYGO_UPDATER_PRIVATE_KEY" in ci_workflow
     assert "dist/ColabOne-*-setup.exe" in ci_workflow
     assert "dist/ColabOne-*.dmg" in ci_workflow

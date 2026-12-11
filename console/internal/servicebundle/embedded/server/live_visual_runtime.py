@@ -142,12 +142,18 @@ class ColabOneResidentModelWorker:
                     self._enqueue(exc)
 
             def read_errors() -> None:
-                for line in iter(lambda: proc.stderr.readline(4096), b""):
-                    self._stderr.append(line.decode("utf-8", errors="replace").strip()[:1000])
+                try:
+                    for line in iter(lambda: proc.stderr.readline(4096), b""):
+                        self._stderr.append(line.decode("utf-8", errors="replace").strip()[:1000])
+                except (OSError, ValueError):
+                    pass
 
-            self._threads = [threading.Thread(target=fn, daemon=True) for fn in (read_output, read_errors)]
-            for thread in self._threads:
+            started_threads: list[threading.Thread] = []
+            for fn in (read_output, read_errors):
+                thread = threading.Thread(target=fn, daemon=True)
                 thread.start()
+                started_threads.append(thread)
+            self._threads = started_threads
             try:
                 header, _ = self._receive(self.startup_timeout)
                 if header.get("type") != "ready" or not header.get("model_loaded"):
@@ -236,8 +242,8 @@ class ColabOneResidentModelWorker:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
-        for thread in self._threads:
-            if thread is not threading.current_thread():
+        for thread in list(self._threads):
+            if thread is not threading.current_thread() and thread.ident is not None:
                 thread.join(timeout=1)
         if proc is not None:
             for stream in (proc.stdin, proc.stdout, proc.stderr):

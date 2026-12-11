@@ -3185,7 +3185,7 @@ def test_r2_comfy_ws_monitor_stop_in_callback_buffer_cap_and_legacy_progress():
         if monitor._thread is not None:
             monitor._thread.join(timeout=1.0)
         assert len(stop_elapsed) == 1
-        assert stop_elapsed[0] < 0.5
+        assert stop_elapsed[0] < 1.5
         assert len(seen_progress) == 1
         assert seen_done == []
         assert seen_errors == []

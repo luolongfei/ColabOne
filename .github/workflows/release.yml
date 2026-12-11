@@ -216,16 +216,34 @@ jobs:
             release_body_file="${RUNNER_TEMP}/release-notes.md"
           fi
 
+          retry_gh() {
+            local max_attempts=3
+            local attempt=1
+            local delay=3
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if (( attempt >= max_attempts )); then
+                return 1
+              fi
+              echo "::warning::Transient gh command failure (attempt ${attempt}/${max_attempts}); retrying in ${delay}s: $*"
+              sleep "${delay}"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
+
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             # Upload binaries/deltas before manifests so clients never observe a manifest referencing missing files.
             is_draft="$(gh release view "${RELEASE_TAG}" --json isDraft --jq .isDraft)"
-            gh release upload "${RELEASE_TAG}" --clobber "${primary_assets[@]}"
-            gh release upload "${RELEASE_TAG}" --clobber "${manifest_assets[@]}"
+            retry_gh gh release upload "${RELEASE_TAG}" --clobber "${primary_assets[@]}"
+            retry_gh gh release upload "${RELEASE_TAG}" --clobber "${manifest_assets[@]}"
             existing_assets="$(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name')"
             while IFS= read -r asset_name; do
               [[ -z "${asset_name}" ]] && continue
               if [[ "${asset_name}" == colabone-*-to-"${RELEASE_VERSION}"-*.delta && ! -f "dist/${asset_name}" ]]; then
-                gh release delete-asset "${RELEASE_TAG}" "${asset_name}" --yes
+                retry_gh gh release delete-asset "${RELEASE_TAG}" "${asset_name}" --yes
               fi
             done <<< "${existing_assets}"
             edit_args=()
@@ -241,7 +259,7 @@ jobs:
               fi
             fi
             if (( ${#edit_args[@]} > 0 )); then
-              gh release edit "${RELEASE_TAG}" "${edit_args[@]}"
+              retry_gh gh release edit "${RELEASE_TAG}" "${edit_args[@]}"
             fi
             exit 0
           fi
@@ -257,10 +275,17 @@ jobs:
             create_args+=(--generate-notes)
           fi
 
-          gh release create "${RELEASE_TAG}" "${primary_assets[@]}" "${create_args[@]}"
-          gh release upload "${RELEASE_TAG}" --clobber "${manifest_assets[@]}"
+          if ! retry_gh gh release create "${RELEASE_TAG}" "${primary_assets[@]}" "${create_args[@]}"; then
+            # If create succeeded server-side right before a transient network error, finish uploading into the draft.
+            if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+              retry_gh gh release upload "${RELEASE_TAG}" --clobber "${primary_assets[@]}"
+            else
+              exit 1
+            fi
+          fi
+          retry_gh gh release upload "${RELEASE_TAG}" --clobber "${manifest_assets[@]}"
           publish_args=(--draft=false)
           if [[ "${IS_PRERELEASE}" != "true" ]]; then
             publish_args+=(--latest)
           fi
-          gh release edit "${RELEASE_TAG}" "${publish_args[@]}"
+          retry_gh gh release edit "${RELEASE_TAG}" "${publish_args[@]}"
