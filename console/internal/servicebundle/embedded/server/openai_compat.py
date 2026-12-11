@@ -601,7 +601,10 @@ def normalize_chat_request(raw: Any) -> tuple[str, bool, dict[str, Any]]:
                 "include_usage": raw["stream_options"]["include_usage"]
             }
 
-    upstream_effort, _ = normalize_reasoning_effort(raw.get("reasoning_effort"))
+    raw_effort_val = raw.get("reasoning_effort")
+    if raw_effort_val is None and isinstance(raw.get("reasoning"), dict):
+        raw_effort_val = raw["reasoning"].get("effort")
+    upstream_effort, _ = normalize_reasoning_effort(raw_effort_val)
     if upstream_effort is not None:
         payload["reasoning_effort"] = upstream_effort
         if upstream_effort == "none":

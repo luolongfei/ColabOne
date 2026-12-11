@@ -14,6 +14,10 @@ COLABONE_MIN_COMPACTION_TRIGGER_PCT = 55
 COLABONE_MAX_COMPACTION_TRIGGER_PCT = 90
 COLABONE_DEFAULT_COMPACTION_TRIGGER_PCT = 75
 
+COLABONE_REASONING_EFFORT_MODES = ("auto", "none", "low", "medium", "high")
+COLABONE_DEFAULT_REASONING_EFFORT_MODE = "auto"
+COLABONE_DEFAULT_REASONING_EFFORT_OVERRIDE = False
+
 
 def tunnel_token(text):
     matches = list(dict.fromkeys(re.findall(r"eyJ[A-Za-z0-9_+/=-]{20,}", text.strip())))
@@ -136,3 +140,44 @@ def normalize_colabone_compaction_policy(raw: Any = None) -> dict[str, Any]:
                 min(COLABONE_MAX_COMPACTION_TRIGGER_PCT, parsed_pct),
             )
     return {"mode": mode, "trigger_pct": trigger_pct}
+
+
+class ColabOneReasoningPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    default_effort: Literal["auto", "none", "low", "medium", "high"] = (
+        COLABONE_DEFAULT_REASONING_EFFORT_MODE
+    )
+    override_client: bool = COLABONE_DEFAULT_REASONING_EFFORT_OVERRIDE
+
+    @field_validator("default_effort", mode="before")
+    @classmethod
+    def _clean_default_effort(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("override_client", mode="before")
+    @classmethod
+    def _validate_override_client(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("override_client 必须为布尔值")
+        return value
+
+
+def normalize_colabone_reasoning_policy(raw: Any = None) -> dict[str, Any]:
+    """Normalize a reasoning effort policy dict safely with bounded defaults."""
+    default_effort = COLABONE_DEFAULT_REASONING_EFFORT_MODE
+    override_client = COLABONE_DEFAULT_REASONING_EFFORT_OVERRIDE
+    if isinstance(raw, dict):
+        raw_effort = raw.get("default_effort")
+        if isinstance(raw_effort, str):
+            cleaned = raw_effort.strip().lower()
+            if cleaned in COLABONE_REASONING_EFFORT_MODES:
+                default_effort = cleaned
+        raw_override = raw.get("override_client")
+        if isinstance(raw_override, bool):
+            override_client = raw_override
+    return {
+        "default_effort": default_effort,
+        "override_client": override_client,
+    }

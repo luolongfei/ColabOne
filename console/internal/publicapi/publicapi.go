@@ -34,6 +34,15 @@ const (
 	MinCompactionTriggerPct  = 55
 	MaxCompactionTriggerPct  = 90
 	DefaultCompactionTrigger = 75
+
+	// Reasoning effort policy defaults mirrored with common/public_api.py.
+	ReasoningEffortAuto      = "auto"
+	ReasoningEffortNone      = "none"
+	ReasoningEffortLow       = "low"
+	ReasoningEffortMedium    = "medium"
+	ReasoningEffortHigh      = "high"
+	DefaultReasoningEffort   = ReasoningEffortAuto
+	DefaultReasoningOverride = false
 )
 
 // Exact user-facing Chinese error messages preserved for frontend i18n parity.
@@ -45,6 +54,8 @@ var (
 	ErrAPIKeyInvalid            = errors.New("API Key 格式无效")
 	ErrCompactionModeInvalid    = errors.New("压缩策略无效，仅支持 auto、prune_only 或 off")
 	ErrCompactionTriggerInvalid = errors.New("触发水位无效，必须在 55% 至 90% 之间")
+	ErrReasoningEffortInvalid   = errors.New("默认思考程度无效，仅支持 auto、none、low、medium 或 high")
+	ErrReasoningOverrideInvalid = errors.New("强制覆盖开关必须为布尔值")
 )
 
 var (
@@ -413,6 +424,64 @@ func ValidateCompactionPolicy(raw map[string]any) (ColabOneCompactionPolicy, err
 			return out, ErrCompactionTriggerInvalid
 		}
 		out.TriggerPct = pct
+	}
+	return out, nil
+}
+
+// ColabOneReasoningPolicy defines hot-updatable external API default reasoning effort settings.
+type ColabOneReasoningPolicy struct {
+	DefaultEffort  string `json:"default_effort"`
+	OverrideClient bool   `json:"override_client"`
+}
+
+// NormalizeReasoningPolicy coerces arbitrary persisted settings into a valid reasoning policy.
+func NormalizeReasoningPolicy(rawEffort any, rawOverride any) ColabOneReasoningPolicy {
+	effort := DefaultReasoningEffort
+	if s, ok := rawEffort.(string); ok {
+		cleaned := strings.ToLower(strings.TrimSpace(s))
+		switch cleaned {
+		case ReasoningEffortAuto, ReasoningEffortNone, ReasoningEffortLow, ReasoningEffortMedium, ReasoningEffortHigh:
+			effort = cleaned
+		}
+	}
+	overrideClient := DefaultReasoningOverride
+	if b, ok := rawOverride.(bool); ok {
+		overrideClient = b
+	}
+	return ColabOneReasoningPolicy{
+		DefaultEffort:  effort,
+		OverrideClient: overrideClient,
+	}
+}
+
+// ValidateReasoningPolicy strictly validates user-supplied reasoning effort settings.
+func ValidateReasoningPolicy(raw map[string]any) (ColabOneReasoningPolicy, error) {
+	out := ColabOneReasoningPolicy{
+		DefaultEffort:  DefaultReasoningEffort,
+		OverrideClient: DefaultReasoningOverride,
+	}
+	if raw == nil {
+		return out, nil
+	}
+	if rawEffort, exists := raw["default_effort"]; exists && rawEffort != nil {
+		s, ok := rawEffort.(string)
+		if !ok {
+			return out, ErrReasoningEffortInvalid
+		}
+		cleaned := strings.ToLower(strings.TrimSpace(s))
+		switch cleaned {
+		case ReasoningEffortAuto, ReasoningEffortNone, ReasoningEffortLow, ReasoningEffortMedium, ReasoningEffortHigh:
+			out.DefaultEffort = cleaned
+		default:
+			return out, ErrReasoningEffortInvalid
+		}
+	}
+	if rawOverride, exists := raw["override_client"]; exists && rawOverride != nil {
+		b, ok := rawOverride.(bool)
+		if !ok {
+			return out, ErrReasoningOverrideInvalid
+		}
+		out.OverrideClient = b
 	}
 	return out, nil
 }

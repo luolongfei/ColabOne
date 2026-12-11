@@ -1045,6 +1045,29 @@ export const koKRMessages: ColabOneMessages = {
   "api.compactionDetailDispositionTruncated": "절단됨",
   "api.compactionDetailDispositionKept": "원본 유지",
   "api.compactionDetailHeaderOverride": "헤더 재정의",
+  "api.reasoningTitle": "기본 추론 강도",
+  "api.reasoningModeAria": "외부 API 기본 추론 강도",
+  "api.reasoningModeAuto": "자동",
+  "api.reasoningModeNone": "끄기",
+  "api.reasoningModeLow": "낮음",
+  "api.reasoningModeMedium": "중간",
+  "api.reasoningModeHigh": "높음",
+  "api.reasoningModeAutoDesc":
+    "클라이언트 우선: 요청의 reasoning / reasoning_effort 값을 그대로 따르며, 미지정 시 모델 템플릿 기본 동작을 사용합니다.",
+  "api.reasoningModeFallbackDesc":
+    "클라이언트가 추론 강도를 생략한 경우(예: Codex에서 colabone/auto 선택 시 추론 선택기가 없는 경우) 자동으로 이 강도를 적용합니다. 클라이언트가 명시적으로 전달하면 해당 값을 우선합니다.",
+  "api.reasoningModeOverrideDesc":
+    "강제 덮어쓰기가 활성화되어 있습니다. 클라이언트 전달 여부와 관계없이 모든 요청에 이 추론 강도를 일괄 적용합니다.",
+  "api.reasoningBadgeFallback": "미지정 시 기본값",
+  "api.reasoningBadgeOverride": "강제 덮어쓰기",
+  "api.reasoningOverrideLabel": "클라이언트 추론 파라미터 강제 덮어쓰기",
+  "api.reasoningOverrideHint":
+    "활성화하면 요청의 reasoning / reasoning_effort를 무시하고 위에서 선택한 추론 강도를 항상 적용합니다.",
+  "api.reasoningOverrideAria": "클라이언트 추론 파라미터 강제 덮어쓰기",
+  "api.reasoningLegacyHint":
+    "로컬에 저장되었습니다. 원격 서비스를 핫 업데이트하면 기본 추론 강도 실시간 동기화를 사용할 수 있습니다.",
+  "api.reasoningSavedToast": "기본 추론 강도를 업데이트하고 원격에 즉시 적용했습니다",
+  "api.reasoningSavedLocalToast": "기본 추론 강도를 로컬에 저장했습니다",
 
   // Models, Drawer, Hub, Version Picker & Compatibility
   "models.drawerTitle": "모델 선택",

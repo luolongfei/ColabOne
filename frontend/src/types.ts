@@ -597,6 +597,13 @@ export interface ColabOneCompactionPolicy {
   trigger_pct: number;
 }
 
+export type ColabOneReasoningEffortMode = "auto" | "none" | "low" | "medium" | "high";
+
+export interface ColabOneReasoningPolicy {
+  default_effort: ColabOneReasoningEffortMode;
+  override_client: boolean;
+}
+
 export interface ColabOneCompactionStats {
   total: number;
   cache_hits: number;
@@ -699,6 +706,7 @@ export interface PublicAPIStatus {
   last_tokens_per_second?: number | null;
   avg_tokens_per_second?: number | null;
   compaction_policy?: ColabOneCompactionPolicy;
+  reasoning_policy?: ColabOneReasoningPolicy;
   compaction_stats?: ColabOneCompactionStats;
   recent_requests?: PublicAPIRequestMetric[];
 }
@@ -1416,6 +1424,9 @@ export interface ColabOneSnapshot {
     compaction_mode?: ColabOneCompactionMode;
     compaction_trigger_pct?: number;
     supports_compaction_v2?: boolean;
+    reasoning_default_effort?: ColabOneReasoningEffortMode;
+    reasoning_override_client?: boolean;
+    supports_reasoning_policy?: boolean;
   };
   comfy_canvas_settings?: {
     mode: "named";

@@ -1381,6 +1381,7 @@ func (c *ColabOneController) Snapshot() map[string]any {
 	publicSettings["comfy_show_live_tab"] = asBoolDefault(c.settings, "comfy_show_live_tab", false)
 	publicSettings["comfy_show_builtin_workflows"] = asBoolDefault(c.settings, "comfy_show_builtin_workflows", false)
 	apiCompactionPolicy := c.currentAPICompactionPolicyLocked()
+	apiReasoningPolicy := c.currentAPIReasoningPolicyLocked()
 	oneShotSnap := c.oneShotSnapshotLocked()
 	c.mu.Unlock()
 
@@ -1408,13 +1409,16 @@ func (c *ColabOneController) Snapshot() map[string]any {
 		}
 	}
 	value["api_settings"] = map[string]any{
-		"mode":                   "named",
-		"domain":                 asString(apiMap["domain"]),
-		"has_token":              asBool(apiMap["tunnel_token"]),
-		"has_key":                asBool(apiMap["api_key"]),
-		"compaction_mode":        apiCompactionPolicy.Mode,
-		"compaction_trigger_pct": apiCompactionPolicy.TriggerPct,
-		"supports_compaction_v2": runtimeSupportsCapability(rt, "public_api_compaction_v2"),
+		"mode":                      "named",
+		"domain":                    asString(apiMap["domain"]),
+		"has_token":                 asBool(apiMap["tunnel_token"]),
+		"has_key":                   asBool(apiMap["api_key"]),
+		"compaction_mode":           apiCompactionPolicy.Mode,
+		"compaction_trigger_pct":    apiCompactionPolicy.TriggerPct,
+		"supports_compaction_v2":    runtimeSupportsCapability(rt, "public_api_compaction_v2"),
+		"reasoning_default_effort":  apiReasoningPolicy.DefaultEffort,
+		"reasoning_override_client": apiReasoningPolicy.OverrideClient,
+		"supports_reasoning_policy": runtimeSupportsCapability(rt, "public_api_reasoning_policy"),
 	}
 
 	canvasMap := map[string]any{}
@@ -2460,6 +2464,7 @@ func (c *ColabOneController) configureRemote(ctx context.Context, endpoint strin
 	}
 	c.syncRemoteAPIIDOverrides(ctx, endpoint, background)
 	c.syncRemoteAPICompactionPolicy(ctx, endpoint, background, true)
+	c.syncRemoteAPIReasoningPolicy(ctx, endpoint, background, true)
 	return needsConfigure, nil
 }
 
@@ -2591,6 +2596,138 @@ func (c *ColabOneController) SaveAPICompactionPolicy(ctx context.Context, raw ma
 		"mode":        policy.Mode,
 		"trigger_pct": policy.TriggerPct,
 		"synced":      synced,
+	}, nil
+}
+
+func (c *ColabOneController) currentAPIReasoningPolicyLocked() publicapi.ColabOneReasoningPolicy {
+	return publicapi.NormalizeReasoningPolicy(
+		c.settings["api_reasoning_default_effort"],
+		c.settings["api_reasoning_override_client"],
+	)
+}
+
+func (c *ColabOneController) syncRemoteAPIReasoningPolicy(ctx context.Context, endpoint string, background bool, refresh bool) {
+	startOpGen := c.opGen.Load()
+	if background && c.opBusy.Load() {
+		return
+	}
+	activeEP := c.activeEndpoint()
+	c.mu.Lock()
+	var rt map[string]any
+	if endpoint == "" || endpoint == activeEP {
+		rt = asMap(c.data["runtime"])
+	} else if st := c.instanceStates[endpoint]; st != nil {
+		rt = st.Runtime
+	} else if curRT := asMap(c.data["runtime"]); asString(curRT["id"]) == endpoint {
+		rt = curRT
+	}
+	supportsPolicy := runtimeSupportsCapability(rt, "public_api_reasoning_policy")
+	policy := c.currentAPIReasoningPolicyLocked()
+	remotePolicy := asMap(asMap(rt["public_api"])["reasoning_policy"])
+	remoteMatches := remotePolicy != nil &&
+		asString(remotePolicy["default_effort"]) == policy.DefaultEffort &&
+		asBool(remotePolicy["override_client"]) == policy.OverrideClient
+	c.mu.Unlock()
+	if !supportsPolicy || remoteMatches {
+		return
+	}
+	if background && (c.opBusy.Load() || c.opGen.Load() != startOpGen) {
+		return
+	}
+	payload := map[string]any{
+		"default_effort":  policy.DefaultEffort,
+		"override_client": policy.OverrideClient,
+	}
+	if _, err := c.remote(ctx, "POST", "public-api/reasoning", payload, endpoint, 15*time.Second); err == nil && refresh {
+		if background && (c.opBusy.Load() || c.opGen.Load() != startOpGen) {
+			return
+		}
+		_, _ = c.refreshRemote(ctx, endpoint, background)
+	}
+}
+
+// SaveAPIReasoningPolicy persists external API default reasoning effort preferences and hot-syncs them to the active remote.
+func (c *ColabOneController) SaveAPIReasoningPolicy(ctx context.Context, raw map[string]any) (map[string]any, error) {
+	var policy publicapi.ColabOneReasoningPolicy
+	var remoteReady bool
+	var supportsPolicy bool
+	if err := func() error {
+		c.persistMu.Lock()
+		defer c.persistMu.Unlock()
+
+		c.mu.Lock()
+		cur := c.currentAPIReasoningPolicyLocked()
+		merged := map[string]any{
+			"default_effort":  cur.DefaultEffort,
+			"override_client": cur.OverrideClient,
+		}
+		if raw != nil {
+			if v, exists := raw["default_effort"]; exists {
+				merged["default_effort"] = v
+			}
+			if v, exists := raw["override_client"]; exists {
+				merged["override_client"] = v
+			}
+		}
+		validated, err := publicapi.ValidateReasoningPolicy(merged)
+		if err != nil {
+			c.mu.Unlock()
+			return err
+		}
+		policy = validated
+		prevSettingsCopy := deepCopyMap(c.settings)
+		c.settings["api_reasoning_default_effort"] = policy.DefaultEffort
+		c.settings["api_reasoning_override_client"] = policy.OverrideClient
+		snapshotSettings := deepCopyMap(c.settings)
+		rt := asMap(c.data["runtime"])
+		remoteReady = rt != nil && asString(rt["state"]) == "ready"
+		supportsPolicy = runtimeSupportsCapability(rt, "public_api_reasoning_policy")
+		c.mu.Unlock()
+
+		if saveErr := AtomicJSON(filepath.Join(c.directory, "settings.json"), snapshotSettings); saveErr != nil {
+			c.mu.Lock()
+			c.settings = prevSettingsCopy
+			c.mu.Unlock()
+			return saveErr
+		}
+		return nil
+	}(); err != nil {
+		return nil, err
+	}
+
+	synced := false
+	if remoteReady && supportsPolicy {
+		payload := map[string]any{
+			"default_effort":  policy.DefaultEffort,
+			"override_client": policy.OverrideClient,
+		}
+		if _, err := c.remote(ctx, "POST", "public-api/reasoning", payload, "", 15*time.Second); err != nil {
+			return nil, fmt.Errorf("已保存本地默认思考程度，但热同步至远端失败：%w", err)
+		}
+		synced = true
+		_ = c.RefreshRemote(ctx, "")
+	}
+
+	effortLabels := map[string]string{
+		publicapi.ReasoningEffortAuto:   "跟随客户端",
+		publicapi.ReasoningEffortNone:   "关闭思考",
+		publicapi.ReasoningEffortLow:    "低",
+		publicapi.ReasoningEffortMedium: "中",
+		publicapi.ReasoningEffortHigh:   "高",
+	}
+	label := effortLabels[policy.DefaultEffort]
+	if policy.DefaultEffort == publicapi.ReasoningEffortAuto {
+		c.log(fmt.Sprintf("已更新对外 API 默认思考程度：%s", label), "API", "info")
+	} else if policy.OverrideClient {
+		c.log(fmt.Sprintf("已更新对外 API 默认思考程度：%s（强制覆盖客户端参数）", label), "API", "info")
+	} else {
+		c.log(fmt.Sprintf("已更新对外 API 默认思考程度：%s（客户端未传时兜底）", label), "API", "info")
+	}
+	return map[string]any{
+		"ok":              true,
+		"default_effort":  policy.DefaultEffort,
+		"override_client": policy.OverrideClient,
+		"synced":          synced,
 	}, nil
 }
 
@@ -3172,6 +3309,7 @@ func (c *ColabOneController) restoreRemoteAfterUpgrade(ctx context.Context, plan
 				c.log(fmt.Sprintf("自动恢复对外 API 失败，请手动开启：%v", err), "API", "warning")
 			} else {
 				c.syncRemoteAPICompactionPolicy(ctx, endpoint, false, false)
+				c.syncRemoteAPIReasoningPolicy(ctx, endpoint, false, false)
 				changed = true
 			}
 		}
@@ -3490,6 +3628,7 @@ func (c *ColabOneController) autoStartPublicAPIAfterModelLoad(target colabOneAut
 		return
 	}
 	c.syncRemoteAPICompactionPolicy(c.rootCtx, target.endpoint, false, false)
+	c.syncRemoteAPIReasoningPolicy(c.rootCtx, target.endpoint, false, false)
 	c.log("模型已装载完成，已自动开启对外 API 服务与公网隧道", "API", "info")
 	_, _ = c.refreshRemote(c.rootCtx, target.endpoint, true)
 }

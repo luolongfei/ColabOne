@@ -1053,6 +1053,29 @@ export const enUSMessages: ColabOneMessages = {
   "api.compactionDetailDispositionTruncated": "Clamped",
   "api.compactionDetailDispositionKept": "Kept Verbatim",
   "api.compactionDetailHeaderOverride": "Header Override",
+  "api.reasoningTitle": "Default Reasoning Effort",
+  "api.reasoningModeAria": "Public API default reasoning effort",
+  "api.reasoningModeAuto": "Auto",
+  "api.reasoningModeNone": "Off",
+  "api.reasoningModeLow": "Low",
+  "api.reasoningModeMedium": "Medium",
+  "api.reasoningModeHigh": "High",
+  "api.reasoningModeAutoDesc":
+    "Follows client requests: preserves each request's reasoning / reasoning_effort parameter and uses the model's template default when omitted.",
+  "api.reasoningModeFallbackDesc":
+    "Applied automatically when a client omits reasoning effort (e.g. Codex using colabone/auto without a reasoning picker); explicit client parameters still take precedence.",
+  "api.reasoningModeOverrideDesc":
+    "Force override enabled: all requests are normalized to this reasoning effort regardless of what the client sends.",
+  "api.reasoningBadgeFallback": "Fallback",
+  "api.reasoningBadgeOverride": "Force Override",
+  "api.reasoningOverrideLabel": "Force override client reasoning parameter",
+  "api.reasoningOverrideHint":
+    "When enabled, ignores client-supplied reasoning / reasoning_effort values and always applies the tier selected above.",
+  "api.reasoningOverrideAria": "Force override client reasoning parameter",
+  "api.reasoningLegacyHint":
+    "Saved locally; hot-update the remote service to enable live default reasoning effort sync.",
+  "api.reasoningSavedToast": "Default reasoning effort applied live to remote gateway",
+  "api.reasoningSavedLocalToast": "Default reasoning effort saved locally",
 
   // Models, Drawer, Hub, Version Picker & Compatibility
   "models.drawerTitle": "Select Model",

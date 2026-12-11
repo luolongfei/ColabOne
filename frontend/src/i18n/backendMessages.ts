@@ -8449,6 +8449,112 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
+    re: /^已保存本地默认思考程度，但热同步至远端失败：(.+)$/,
+    format: (m, loc) => {
+      const detail = translateInner(m[1], loc);
+      switch (loc) {
+        case "en-US":
+          return `Saved default reasoning effort locally, but live sync to remote failed: ${detail}`;
+        case "zh-TW":
+          return `已儲存本機預設思考程度，但熱同步至遠端失敗：${detail}`;
+        case "zh-HK":
+          return `已儲存本地預設思考程度，但熱同步至遠端失敗：${detail}`;
+        case "ja-JP":
+          return `デフォルト推論強度をローカルに保存しましたが、リモートへの即時反映に失敗しました: ${detail}`;
+        case "ko-KR":
+          return `기본 추론 강도를 로컬에 저장했으나 원격 실시간 동기화에 실패했습니다: ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^已更新对外 API 默认思考程度：(跟随客户端|关闭思考|低|中|高)(?:（(强制覆盖客户端参数|客户端未传时兜底)）)?$/,
+    format: (m, loc) => {
+      const effortZh = m[1];
+      const scopeZh = m[2];
+      const effortMap: Record<string, Record<string, string>> = {
+        跟随客户端: {
+          "en-US": "Follow Client",
+          "zh-TW": "跟隨用戶端",
+          "zh-HK": "跟隨用戶端",
+          "ja-JP": "クライアント優先",
+          "ko-KR": "클라이언트 따름",
+        },
+        关闭思考: {
+          "en-US": "Off",
+          "zh-TW": "關閉思考",
+          "zh-HK": "關閉思考",
+          "ja-JP": "オフ",
+          "ko-KR": "끄기",
+        },
+        低: {
+          "en-US": "Low",
+          "zh-TW": "低",
+          "zh-HK": "低",
+          "ja-JP": "低",
+          "ko-KR": "낮음",
+        },
+        中: {
+          "en-US": "Medium",
+          "zh-TW": "中",
+          "zh-HK": "中",
+          "ja-JP": "中",
+          "ko-KR": "중간",
+        },
+        高: {
+          "en-US": "High",
+          "zh-TW": "高",
+          "zh-HK": "高",
+          "ja-JP": "高",
+          "ko-KR": "높음",
+        },
+      };
+      const scopeMap: Record<string, Record<string, string>> = {
+        强制覆盖客户端参数: {
+          "en-US": "force override client",
+          "zh-TW": "強制覆寫用戶端參數",
+          "zh-HK": "強制覆蓋用戶端參數",
+          "ja-JP": "クライアント指定を強制上書き",
+          "ko-KR": "클라이언트 설정 강제 덮어쓰기",
+        },
+        客户端未传时兜底: {
+          "en-US": "fallback when omitted",
+          "zh-TW": "用戶端未傳時兜底",
+          "zh-HK": "用戶端未傳時兜底",
+          "ja-JP": "未指定時フォールバック",
+          "ko-KR": "미지정 시 기본값 적용",
+        },
+      };
+      const localizedEffort = effortMap[effortZh]?.[loc] || effortZh;
+      const localizedScope = scopeZh ? scopeMap[scopeZh]?.[loc] || scopeZh : "";
+      switch (loc) {
+        case "en-US":
+          return localizedScope
+            ? `Updated Public API default reasoning effort: ${localizedEffort} (${localizedScope})`
+            : `Updated Public API default reasoning effort: ${localizedEffort}`;
+        case "zh-TW":
+          return localizedScope
+            ? `已更新對外 API 預設思考程度：${localizedEffort}（${localizedScope}）`
+            : `已更新對外 API 預設思考程度：${localizedEffort}`;
+        case "zh-HK":
+          return localizedScope
+            ? `已更新對外 API 預設思考程度：${localizedEffort}（${localizedScope}）`
+            : `已更新對外 API 預設思考程度：${localizedEffort}`;
+        case "ja-JP":
+          return localizedScope
+            ? `外部 API デフォルト推論強度を更新しました: ${localizedEffort}（${localizedScope}）`
+            : `外部 API デフォルト推論強度を更新しました: ${localizedEffort}`;
+        case "ko-KR":
+          return localizedScope
+            ? `외부 API 기본 추론 강도를 업데이트했습니다: ${localizedEffort} (${localizedScope})`
+            : `외부 API 기본 추론 강도를 업데이트했습니다: ${localizedEffort}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
     re: /^API 请求(?: #(\d+) )?上下文超限（约 (\d+) \/ (\d+) tokens），已自动压缩为约 (\d+) tokens$/,
     format: (m, loc) => {
       const [, seq, origTok, ctxTok, afterTok] = m;
@@ -20649,6 +20755,100 @@ const PATTERN_RULES: PatternRule[] = [
           return `${engine} でリモート VRAM に読み込み中`;
         case "ko-KR":
           return `${engine} 엔진으로 원격 VRAM에 로드 중`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("通过 ") && s.includes(" 加载到远端显存（已耗时 "),
+    re: /^通过 (.+) 加载到远端显存（已耗时 (\d+) 秒）$/,
+    format: (m, locale) => {
+      const [, engine, sec] = m;
+      switch (locale) {
+        case "en-US":
+          return `Loading into remote VRAM via ${engine} (${sec}s elapsed)`;
+        case "zh-TW":
+          return `透過 ${engine} 載入至遠端 VRAM（已耗時 ${sec} 秒）`;
+        case "zh-HK":
+          return `透過 ${engine} 載入至遠端 VRAM（已耗時 ${sec} 秒）`;
+        case "ja-JP":
+          return `${engine} でリモート VRAM に読み込み中（${sec} 秒経過）`;
+        case "ko-KR":
+          return `${engine} 엔진으로 원격 VRAM에 로드 중 (${sec}초 경과)`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("通过 ") && s.endsWith(" 混合装载到显存与内存"),
+    re: /^通过 (.+) 混合装载到显存与内存$/,
+    format: (m, locale) => {
+      const engine = m[1];
+      switch (locale) {
+        case "en-US":
+          return `Hybrid loading into VRAM & RAM via ${engine}`;
+        case "zh-TW":
+          return `透過 ${engine} 混合載入至 VRAM 與記憶體`;
+        case "zh-HK":
+          return `透過 ${engine} 混合載入至 VRAM 與記憶體`;
+        case "ja-JP":
+          return `${engine} で VRAM と RAM にハイブリッド読み込み中`;
+        case "ko-KR":
+          return `${engine} 엔진으로 VRAM 및 RAM 하이브리드 로드 중`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("通过 ") && s.includes(" 混合装载到显存与内存（已耗时 "),
+    re: /^通过 (.+) 混合装载到显存与内存（已耗时 (\d+) 秒）$/,
+    format: (m, locale) => {
+      const [, engine, sec] = m;
+      switch (locale) {
+        case "en-US":
+          return `Hybrid loading into VRAM & RAM via ${engine} (${sec}s elapsed)`;
+        case "zh-TW":
+          return `透過 ${engine} 混合載入至 VRAM 與記憶體（已耗時 ${sec} 秒）`;
+        case "zh-HK":
+          return `透過 ${engine} 混合載入至 VRAM 與記憶體（已耗時 ${sec} 秒）`;
+        case "ja-JP":
+          return `${engine} で VRAM と RAM にハイブリッド読み込み中（${sec} 秒経過）`;
+        case "ko-KR":
+          return `${engine} 엔진으로 VRAM 및 RAM 하이브리드 로드 중 (${sec}초 경과)`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("通过 ") && s.includes(" 降级装载（方案 "),
+    re: /^通过 (.+) 降级装载（方案 (\d+)\/(\d+)(?: · 已耗时 (\d+) 秒)?）$/,
+    format: (m, locale) => {
+      const [, engine, idx, total, sec] = m;
+      switch (locale) {
+        case "en-US":
+          return sec
+            ? `Fallback loading via ${engine} (plan ${idx}/${total} · ${sec}s elapsed)`
+            : `Fallback loading via ${engine} (plan ${idx}/${total})`;
+        case "zh-TW":
+          return sec
+            ? `透過 ${engine} 降級載入（方案 ${idx}/${total} · 已耗時 ${sec} 秒）`
+            : `透過 ${engine} 降級載入（方案 ${idx}/${total}）`;
+        case "zh-HK":
+          return sec
+            ? `透過 ${engine} 降級載入（方案 ${idx}/${total} · 已耗時 ${sec} 秒）`
+            : `透過 ${engine} 降級載入（方案 ${idx}/${total}）`;
+        case "ja-JP":
+          return sec
+            ? `${engine} でフォールバック読み込み中（プラン ${idx}/${total}・${sec} 秒経過）`
+            : `${engine} でフォールバック読み込み中（プラン ${idx}/${total}）`;
+        case "ko-KR":
+          return sec
+            ? `${engine} 폴백 로드 중 (플랜 ${idx}/${total} · ${sec}초 경과)`
+            : `${engine} 폴백 로드 중 (플랜 ${idx}/${total})`;
         default:
           return m[0];
       }

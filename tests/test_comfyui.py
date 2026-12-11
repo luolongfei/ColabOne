@@ -875,6 +875,7 @@ def test_comfy_run_route_uploads_inputs_saves_output_and_snapshot_hides_canvas_t
         assert snap["runtime"]["capabilities"] == [
             "public_api",
             "public_api_compaction_v2",
+            "public_api_reasoning_policy",
             "comfyui",
             "comfyui_hf_token",
             "comfyui_drive_export",

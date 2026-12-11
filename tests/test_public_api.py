@@ -1143,7 +1143,7 @@ def test_public_api_readable_model_id_auto_alias_legacy_compat_and_live_rename(
         # HF owner, reasoning metadata, and Codex-compatible `models` catalog.
         listed_resp = public_client.get("/v1/models", headers=AUTH)
         assert listed_resp.status_code == 200
-        assert len(listed_resp.content) < 4096
+        assert len(listed_resp.content) < 8192
         listed = listed_resp.json()
         assert len(listed["data"]) == 2
         assert listed["data"][0]["id"] == "colabone/qwen3.8-flash-next"
@@ -3985,7 +3985,7 @@ def test_models_endpoint_unloaded_long_id_and_tunnel_probe_compat(gateway, spec,
 
         resp = client.get("/v1/models", headers=AUTH)
         assert resp.status_code == 200
-        assert len(resp.content) < 4096
+        assert len(resp.content) < 8192
         body = resp.json()
         assert body["data"][0]["id"] == long_api_id
         assert body["data"][1]["id"] == "colabone/auto"
@@ -4040,6 +4040,282 @@ def test_models_endpoint_unloaded_long_id_and_tunnel_probe_compat(gateway, spec,
         monkeypatch.setattr(tunnel_mod, "public_addresses", lambda _origin: None)
         monkeypatch.setattr(tunnel_mod.requests, "Session", _FakeSession)
         assert gateway.tunnel.probe("https://api.example.com") is True
+
+
+def test_public_api_reasoning_policy_fallback_override_and_codex_metadata(gateway):
+    from common.public_api import (
+        ColabOneReasoningPolicy,
+        normalize_colabone_reasoning_policy,
+    )
+
+    # 1. Shared schema validation & normalization.
+    assert normalize_colabone_reasoning_policy(None) == {
+        "default_effort": "auto",
+        "override_client": False,
+    }
+    assert normalize_colabone_reasoning_policy(
+        {"default_effort": " HIGH ", "override_client": True}
+    ) == {"default_effort": "high", "override_client": True}
+    assert normalize_colabone_reasoning_policy(
+        {"default_effort": "invalid", "override_client": "yes"}
+    ) == {"default_effort": "auto", "override_client": False}
+
+    ok_pol = ColabOneReasoningPolicy.model_validate(
+        {"default_effort": " LOW ", "override_client": True}
+    )
+    assert ok_pol.model_dump() == {"default_effort": "low", "override_client": True}
+    for bad in (
+        {"default_effort": "xhigh", "override_client": False},
+        {"default_effort": "medium", "override_client": "true"},
+        {"default_effort": "medium", "override_client": 1},
+        {"default_effort": "medium", "extra": 1},
+    ):
+        with pytest.raises(Exception):
+            ColabOneReasoningPolicy.model_validate(bad)
+
+    seen_bodies: list[dict] = []
+    reject_template_kwargs = {"enabled": False}
+
+    def upstream(request):
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        if reject_template_kwargs["enabled"] and "chat_template_kwargs" in body:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "unsupported field: chat_template_kwargs"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl-rp",
+                "object": "chat.completion",
+                "model": body.get("model", "test-model"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "OK"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24},
+            },
+        )
+
+    gateway.runtime.chat_transport = httpx.MockTransport(upstream)
+    ctrl_auth = {"Authorization": "Bearer private-control-key-at-least-32-long"}
+    with (
+        TestClient(create_colabone_public_app(gateway)) as public_client,
+        TestClient(
+            create_colabone_app(gateway.runtime, "private-control-key-at-least-32-long")
+        ) as control_client,
+    ):
+        # 2. Default policy is auto / non-override; /v1/models advertises Codex Desktop & cross-gateway fields.
+        assert gateway.snapshot()["reasoning_policy"] == {
+            "default_effort": "auto",
+            "override_client": False,
+        }
+        m_auto = public_client.get("/v1/models", headers=AUTH).json()
+        auto_card = m_auto["data"][1]
+        assert auto_card["id"] == "colabone/auto"
+        assert auto_card["root"] == auto_card["alias_of"]
+        assert auto_card["reasoning"] is True
+        assert auto_card["thinking"] is True
+        assert auto_card["default_reasoning_level"] == "medium"
+        assert auto_card["reasoning_effort"] == "medium"
+        assert auto_card["supported_reasoning_efforts"] == [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+        ]
+        assert auto_card["supports_reasoning_effort_updates"] is True
+        assert auto_card["supports_reasoning_summary_parameter"] is True
+        assert auto_card["effective_context_window_percent"] == 95
+        assert auto_card["capabilities"]["thinking"] is True
+        assert "include_reasoning" in auto_card["supported_parameters"]
+        codex_auto = m_auto["models"][1]
+        assert codex_auto["slug"] == "colabone/auto"
+        assert codex_auto["default_reasoning_level"] == "medium"
+        assert codex_auto["supports_reasoning_effort_updates"] is True
+        assert codex_auto["supports_reasoning_summary_parameter"] is True
+        assert codex_auto["effective_context_window_percent"] == 95
+
+        # Auto policy leaves omitted reasoning_effort untouched.
+        r0 = public_client.post(
+            "/v1/responses",
+            json={"model": "colabone/auto", "input": "hi", "stream": False},
+            headers=AUTH,
+        )
+        assert r0.status_code == 200
+        assert "reasoning_effort" not in seen_bodies[-1]
+        assert r0.json()["reasoning"]["effort"] is None
+
+        # 3. Control API updates policy live to high (fallback mode): applies when omitted, respects explicit client.
+        r_set = control_client.post(
+            "/api/v1/public-api/reasoning",
+            json={"default_effort": "high", "override_client": False},
+            headers=ctrl_auth,
+        )
+        assert r_set.status_code == 200
+        assert r_set.json()["reasoning_policy"] == {
+            "default_effort": "high",
+            "override_client": False,
+        }
+        # /v1/models reflects live default_reasoning_level="high".
+        m_high = public_client.get("/v1/models", headers=AUTH).json()
+        assert m_high["data"][1]["default_reasoning_level"] == "high"
+        assert m_high["models"][1]["default_reasoning_level"] == "high"
+
+        # Omitted reasoning on /v1/responses -> injects high and echoes effort="high".
+        r1 = public_client.post(
+            "/v1/responses",
+            json={"model": "colabone/auto", "input": "solve hard problem", "stream": False},
+            headers=AUTH,
+        )
+        assert r1.status_code == 200
+        assert seen_bodies[-1]["reasoning_effort"] == "high"
+        assert r1.json()["reasoning"]["effort"] == "high"
+
+        # Omitted reasoning on /v1/chat/completions -> injects high.
+        r2 = public_client.post(
+            "/v1/chat/completions",
+            json=chat(model="colabone/auto"),
+            headers=AUTH,
+        )
+        assert r2.status_code == 200
+        assert seen_bodies[-1]["reasoning_effort"] == "high"
+
+        # Explicit client reasoning="low" is preserved when override_client=False.
+        r3 = public_client.post(
+            "/v1/responses",
+            json={
+                "model": "colabone/auto",
+                "input": "quick answer",
+                "reasoning": {"effort": "low"},
+                "stream": False,
+            },
+            headers=AUTH,
+        )
+        assert r3.status_code == 200
+        assert seen_bodies[-1]["reasoning_effort"] == "low"
+        assert r3.json()["reasoning"]["effort"] == "low"
+
+        # 4. Force override=True with default_effort="high" overrides explicit client "none" and clears enable_thinking=False.
+        r_set2 = control_client.post(
+            "/api/v1/public-api/reasoning",
+            json={"default_effort": "high", "override_client": True},
+            headers=ctrl_auth,
+        )
+        assert r_set2.status_code == 200
+        r4 = public_client.post(
+            "/v1/responses",
+            json={
+                "model": "colabone/auto",
+                "input": "forced high",
+                "reasoning": {"effort": "none"},
+                "stream": False,
+            },
+            headers=AUTH,
+        )
+        assert r4.status_code == 200
+        assert seen_bodies[-1]["reasoning_effort"] == "high"
+        assert "chat_template_kwargs" not in seen_bodies[-1]
+        assert r4.json()["reasoning"]["effort"] == "high"
+
+        r5 = public_client.post(
+            "/v1/chat/completions",
+            json=chat(model="colabone/auto", reasoning_effort="none"),
+            headers=AUTH,
+        )
+        assert r5.status_code == 200
+        assert seen_bodies[-1]["reasoning_effort"] == "high"
+        assert "chat_template_kwargs" not in seen_bodies[-1]
+
+        # 5. Force override=True with default_effort="none" injects enable_thinking=False and retries cleanly if rejected.
+        r_set3 = control_client.post(
+            "/api/v1/public-api/reasoning",
+            json={"default_effort": "none", "override_client": True},
+            headers=ctrl_auth,
+        )
+        assert r_set3.status_code == 200
+        reject_template_kwargs["enabled"] = True
+        before_count = len(seen_bodies)
+        r6 = public_client.post(
+            "/v1/responses",
+            json={
+                "model": "colabone/auto",
+                "input": "forced none",
+                "reasoning": {"effort": "high"},
+                "stream": False,
+            },
+            headers=AUTH,
+        )
+        assert r6.status_code == 200
+        assert len(seen_bodies) == before_count + 2
+        assert seen_bodies[-2]["reasoning_effort"] == "none"
+        assert seen_bodies[-2]["chat_template_kwargs"] == {"enable_thinking": False}
+        assert seen_bodies[-1]["reasoning_effort"] == "none"
+        assert "chat_template_kwargs" not in seen_bodies[-1]
+        assert r6.json()["reasoning"]["effort"] == "none"
+
+        # 6. Nested `reasoning: {"effort": ...}` on /v1/chat/completions is respected in fallback mode
+        #    and overridden in force-override mode.
+        reject_template_kwargs["enabled"] = False
+        control_client.post(
+            "/api/v1/public-api/reasoning",
+            json={"default_effort": "high", "override_client": False},
+            headers=ctrl_auth,
+        )
+        r7 = public_client.post(
+            "/v1/chat/completions",
+            json={**chat(model="colabone/auto"), "reasoning": {"effort": "low"}},
+            headers=AUTH,
+        )
+        assert r7.status_code == 200
+        assert seen_bodies[-1]["reasoning_effort"] == "low"
+
+        control_client.post(
+            "/api/v1/public-api/reasoning",
+            json={"default_effort": "medium", "override_client": True},
+            headers=ctrl_auth,
+        )
+        r8 = public_client.post(
+            "/v1/chat/completions",
+            json={**chat(model="colabone/auto"), "reasoning": {"effort": "none"}},
+            headers=AUTH,
+        )
+        assert r8.status_code == 200
+        assert seen_bodies[-1]["reasoning_effort"] == "medium"
+        assert "chat_template_kwargs" not in seen_bodies[-1]
+
+        # 7. Streaming /v1/responses echoes the gateway-injected effort in SSE lifecycle events.
+        def stream_upstream(request):
+            body = json.loads(request.content)
+            seen_bodies.append(body)
+            return httpx.Response(
+                200,
+                text=(
+                    'data: {"id":"cmpl-s","model":"test-model","choices":[{"delta":{"content":"Hi"}}]}\n\n'
+                    'data: {"id":"cmpl-s","model":"test-model","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}\n\n'
+                    "data: [DONE]\n\n"
+                ),
+            )
+
+        gateway.runtime.chat_transport = httpx.MockTransport(stream_upstream)
+        r9 = public_client.post(
+            "/v1/responses",
+            json={"model": "colabone/auto", "input": "stream test", "stream": True},
+            headers=AUTH,
+        )
+        assert r9.status_code == 200
+        assert seen_bodies[-1]["reasoning_effort"] == "medium"
+        sse = parse_sse_events(r9.text)
+        created = next(payload for ev, payload in sse if ev == "response.created")
+        completed = next(payload for ev, payload in sse if ev == "response.completed")
+        assert created["response"]["reasoning"]["effort"] == "medium"
+        assert completed["response"]["reasoning"]["effort"] == "medium"
+
 
 
 

@@ -1028,6 +1028,29 @@ export const zhCNMessages = {
   "api.compactionDetailDispositionTruncated": "已截断",
   "api.compactionDetailDispositionKept": "原样保留",
   "api.compactionDetailHeaderOverride": "请求头覆写",
+  "api.reasoningTitle": "默认思考程度",
+  "api.reasoningModeAria": "对外 API 默认思考程度",
+  "api.reasoningModeAuto": "自动",
+  "api.reasoningModeNone": "关闭",
+  "api.reasoningModeLow": "低",
+  "api.reasoningModeMedium": "中",
+  "api.reasoningModeHigh": "高",
+  "api.reasoningModeAutoDesc":
+    "跟随客户端：完全尊重客户端每次请求传入的 reasoning / reasoning_effort 参数；未传时按模型模板默认行为运行。",
+  "api.reasoningModeFallbackDesc":
+    "当客户端（例如 Codex 选用 colabone/auto 且未提供思考档位选择器）未传思考参数时，网关自动按此档位兜底；客户端显式传参时优先听客户端。",
+  "api.reasoningModeOverrideDesc":
+    "已开启强制覆盖：无论客户端请求是否传入思考参数，网关均统一改写为此思考档位，便于统一控制输出深度与耗时。",
+  "api.reasoningBadgeFallback": "未传时兜底",
+  "api.reasoningBadgeOverride": "强制覆盖",
+  "api.reasoningOverrideLabel": "强制覆盖客户端思考参数",
+  "api.reasoningOverrideHint":
+    "开启后将忽略客户端请求中的 reasoning / reasoning_effort，统一使用上方选定的思考程度。",
+  "api.reasoningOverrideAria": "强制覆盖客户端思考参数",
+  "api.reasoningLegacyHint":
+    "当前远端服务版本较旧，已保存至本地；热更新远端服务后即支持热同步默认思考程度。",
+  "api.reasoningSavedToast": "默认思考程度已更新并热生效",
+  "api.reasoningSavedLocalToast": "默认思考程度已保存到本地",
 
   // Models, Drawer, Hub, Version Picker & Compatibility
   "models.drawerTitle": "选择模型",

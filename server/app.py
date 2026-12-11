@@ -36,7 +36,11 @@ from common.live_studio import (
     ColabOneLiveStartRequest,
 )
 from common.models import ModelSpec
-from common.public_api import ColabOneCompactionPolicy, ColabOnePublicConfig
+from common.public_api import (
+    ColabOneCompactionPolicy,
+    ColabOnePublicConfig,
+    ColabOneReasoningPolicy,
+)
 from server.runtime import ColabOneRuntime, ColabOneConflictError, _scrub_secret_text
 
 
@@ -332,6 +336,10 @@ def create_colabone_app(runtime, token, background=False):
     @app.post("/api/v1/public-api/compaction", dependencies=auth)
     def public_compaction_policy(body: ColabOneCompactionPolicy):
         return runtime.public_api.update_compaction_policy(body.model_dump())
+
+    @app.post("/api/v1/public-api/reasoning", dependencies=auth)
+    def public_reasoning_policy(body: ColabOneReasoningPolicy):
+        return runtime.public_api.update_reasoning_policy(body.model_dump())
 
     @app.get("/api/v1/public-api/compaction-detail/{request_id}", dependencies=auth)
     def public_compaction_detail(request_id: str):

@@ -1029,6 +1029,29 @@ export const zhHKMessages: ColabOneMessages = {
   "api.compactionDetailDispositionTruncated": "已截斷",
   "api.compactionDetailDispositionKept": "原樣保留",
   "api.compactionDetailHeaderOverride": "請求頭覆寫",
+  "api.reasoningTitle": "預設思考程度",
+  "api.reasoningModeAria": "對外 API 預設思考程度",
+  "api.reasoningModeAuto": "自動",
+  "api.reasoningModeNone": "關閉",
+  "api.reasoningModeLow": "低",
+  "api.reasoningModeMedium": "中",
+  "api.reasoningModeHigh": "高",
+  "api.reasoningModeAutoDesc":
+    "跟隨用戶端：完全跟隨用戶端每次請求傳入的 reasoning / reasoning_effort 參數；未傳時按模型範本預設行為運行。",
+  "api.reasoningModeFallbackDesc":
+    "當用戶端（例如 Codex 選用 colabone/auto 而未提供思考檔位選擇器）未傳思考參數時，閘道自動按此檔位兜底；用戶端明確傳參時仍優先跟隨用戶端。",
+  "api.reasoningModeOverrideDesc":
+    "已開啟強制覆蓋：無論用戶端請求有否傳入思考參數，閘道均統一改寫為此思考檔位，方便統一控制輸出深度與耗時。",
+  "api.reasoningBadgeFallback": "未傳時兜底",
+  "api.reasoningBadgeOverride": "強制覆蓋",
+  "api.reasoningOverrideLabel": "強制覆蓋用戶端思考參數",
+  "api.reasoningOverrideHint":
+    "開啟後會忽略用戶端請求中的 reasoning / reasoning_effort，統一使用上方選定的思考程度。",
+  "api.reasoningOverrideAria": "強制覆蓋用戶端思考參數",
+  "api.reasoningLegacyHint":
+    "現時遠端服務版本較舊，已儲存至本地；熱更新遠端服務後即支援熱同步預設思考程度。",
+  "api.reasoningSavedToast": "預設思考程度已更新並即時生效",
+  "api.reasoningSavedLocalToast": "預設思考程度已儲存至本地",
 
   // Models, Drawer, Hub, Version Picker & Compatibility
   "models.drawerTitle": "選擇模型",

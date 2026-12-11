@@ -1146,6 +1146,7 @@ class ColabOneRuntime:
             "capabilities": [
                 "public_api",
                 "public_api_compaction_v2",
+                "public_api_reasoning_policy",
                 "comfyui",
                 "comfyui_hf_token",
                 "comfyui_drive_export",
@@ -2150,6 +2151,17 @@ class ColabOneRuntime:
             "assertion",
             "segmentation fault",
             "aborted",
+            "strata serve:",
+            "strata generate:",
+            "verify:",
+            "directfile:",
+            "no vram is left",
+            "not enough ram",
+            "has no gpu kernels",
+            "no gpu kernels",
+            "unknown option",
+            "unrecognized option",
+            "cannot open ",
         )
         important: list[str] = []
         for ln in lines:
@@ -2173,6 +2185,13 @@ class ColabOneRuntime:
                 "load_model: failed to load model",
                 "exiting due to model loading error",
                 "common_fit_params: encountered an error while trying to fit params to free device memory: failed to load model",
+                'file "',
+                "raise enginedied",
+                "enginedied:",
+                "the engine exited before it was ready",
+                "the engine process ended:",
+                "the engine log's last lines:",
+                "traceback (most recent call last):",
             )
             causes = [ln for ln in important if not any(w in ln.lower() for w in wrappers)]
         selected = causes[-4:] or important[-4:] or lines[-4:]
@@ -2725,14 +2744,14 @@ class ColabOneRuntime:
         last_error = "模型加载失败"
         fallback_reason = ""
 
-        def _read_engine_log() -> str:
+        def _read_log_file(path: Path) -> str:
             max_bytes = 32768
             log_fd = -1
             try:
-                if log.is_symlink():
+                if path.is_symlink():
                     return ""
                 log_fd = os.open(
-                    str(log),
+                    str(path),
                     os.O_RDONLY
                     | getattr(os, "O_NOFOLLOW", 0)
                     | getattr(os, "O_BINARY", 0),
@@ -2763,6 +2782,39 @@ class ColabOneRuntime:
                         os.close(log_fd)
                     except OSError:
                         pass
+
+        def _read_engine_log(aux_log: str | Path | None = None) -> str:
+            parts: list[str] = []
+            primary_text = _read_log_file(log)
+            if primary_text.strip():
+                parts.append(primary_text.strip())
+            if aux_log:
+                aux_path = Path(aux_log)
+                if aux_path != log:
+                    aux_text = _read_log_file(aux_path)
+                    if aux_text.strip():
+                        parts.append(aux_text.strip())
+            return "\n".join(parts)
+
+        def _format_load_stage_message(
+            engine_name: str,
+            hybrid: bool,
+            engine_index: int,
+            plan_index: int,
+            plan_total: int,
+            elapsed_seconds: int = 0,
+        ) -> str:
+            if engine_index > 0 or plan_index > 0:
+                if elapsed_seconds >= 10:
+                    return f"通过 {engine_name} 降级装载（方案 {plan_index + 1}/{plan_total} · 已耗时 {elapsed_seconds} 秒）"
+                return f"通过 {engine_name} 降级装载（方案 {plan_index + 1}/{plan_total}）"
+            if hybrid:
+                if elapsed_seconds >= 10:
+                    return f"通过 {engine_name} 混合装载到显存与内存（已耗时 {elapsed_seconds} 秒）"
+                return f"通过 {engine_name} 混合装载到显存与内存"
+            if elapsed_seconds >= 10:
+                return f"通过 {engine_name} 加载到远端显存（已耗时 {elapsed_seconds} 秒）"
+            return f"通过 {engine_name} 加载到远端显存"
 
         engine_names = {
             "seppia": "Seppia",
@@ -2843,6 +2895,7 @@ class ColabOneRuntime:
                         eng_rec,
                         base_env=base_env,
                         engine_base=engine_base,
+                        task=task,
                     )
                     needs_hybrid = any(p.needs_hybrid for p in plans)
                 elif engine_id == "sglang":
@@ -2899,12 +2952,35 @@ class ColabOneRuntime:
                 raise
 
             engine_fatal = False
+            skip_direct_ple_plans = False
             for attempt_idx, plan in enumerate(plans):
                 task.check()
+                if (
+                    skip_direct_ple_plans
+                    and engine_id == "strata"
+                    and plan.extra.get("ple_io") == "direct"
+                ):
+                    if any(
+                        p.extra.get("ple_io") != "direct"
+                        for p in plans[attempt_idx + 1 :]
+                    ):
+                        continue
+                    break
                 plan_label = plan.label
                 args = plan.args
                 effective_ctx = plan.effective_ctx
+                aux_log = str(plan.extra.get("engine_stderr_log") or "").strip()
                 task.note(f"启动 {eng_label}：{plan_label}")
+                task.update(
+                    message=_format_load_stage_message(
+                        eng_label,
+                        plan.needs_hybrid,
+                        eng_idx,
+                        attempt_idx,
+                        len(plans),
+                        0,
+                    )
+                )
                 if log.is_symlink():
                     raise ValueError("推理引擎日志文件不能是符号链接")
                 log_flags = (
@@ -2913,6 +2989,29 @@ class ColabOneRuntime:
                     | os.O_TRUNC
                     | getattr(os, "O_NOFOLLOW", 0)
                 )
+                if aux_log:
+                    aux_path = Path(aux_log)
+                    aux_path.parent.mkdir(parents=True, exist_ok=True)
+                    if aux_path.is_symlink():
+                        raise ValueError("推理引擎日志文件不能是符号链接")
+                    aux_fd = -1
+                    try:
+                        aux_fd = os.open(aux_path, log_flags, 0o600)
+                        aux_st = os.fstat(aux_fd)
+                        if not stat.S_ISREG(aux_st.st_mode):
+                            raise ValueError("推理引擎日志路径必须是普通文件")
+                        if hasattr(os, "fchmod"):
+                            os.fchmod(aux_fd, 0o600)
+                    except OSError as exc:
+                        if exc.errno == errno.ELOOP:
+                            raise ValueError("推理引擎日志文件不能是符号链接") from None
+                        raise
+                    finally:
+                        if aux_fd >= 0:
+                            try:
+                                os.close(aux_fd)
+                            except OSError:
+                                pass
                 try:
                     log_fd = os.open(log, log_flags, 0o600)
                 except OSError as exc:
@@ -2949,7 +3048,7 @@ class ColabOneRuntime:
                         task.check()
                         if proc.poll() is not None:
                             exited_early = True
-                            raw_log = _read_engine_log()
+                            raw_log = _read_engine_log(aux_log)
                             attempt_detail = self._summarize_engine_error(
                                 raw_log, proc.returncode
                             )
@@ -2980,7 +3079,7 @@ class ColabOneRuntime:
                                 warmup_fatal = self._warmup_llama(task, proc, m.id)
                                 if proc.poll() is not None:
                                     exited_early = True
-                                    raw_log = _read_engine_log()
+                                    raw_log = _read_engine_log(aux_log)
                                     attempt_detail = self._summarize_engine_error(
                                         raw_log, proc.returncode
                                     )
@@ -2991,7 +3090,7 @@ class ColabOneRuntime:
                                     break
                                 if warmup_fatal:
                                     exited_early = True
-                                    raw_log = _read_engine_log()
+                                    raw_log = _read_engine_log(aux_log)
                                     attempt_detail = (
                                         self._summarize_engine_error(raw_log)
                                         or warmup_fatal
@@ -3047,26 +3146,39 @@ class ColabOneRuntime:
                         now = time.monotonic()
                         if now - load_last_note >= 10:
                             load_last_note = now
+                            elapsed_s = int(now - load_started)
                             task.note(
-                                f"正在载入模型权重（已耗时 {int(now - load_started)} 秒）"
+                                f"正在载入模型权重（已耗时 {elapsed_s} 秒）"
                             )
-                        task.update(
-                            message=(
-                                "混合装载到显存与内存"
-                                if plan.needs_hybrid
-                                else f"通过 {eng_label} 加载到远端显存"
+                            task.update(
+                                message=_format_load_stage_message(
+                                    eng_label,
+                                    plan.needs_hybrid,
+                                    eng_idx,
+                                    attempt_idx,
+                                    len(plans),
+                                    elapsed_s,
+                                )
                             )
-                        )
                         if task.cancel.wait(1):
                             task.check()
                     if not exited_early:
-                        raw_log = _read_engine_log()
+                        raw_log = _read_engine_log(aux_log)
                         attempt_detail = "启动超时"
                         last_error = "模型加载超过超时上限"
                 except BaseException:
                     self._stop_engine()
                     raise
                 self._stop_engine()
+                if (
+                    engine_id == "strata"
+                    and plan.extra.get("ple_io") == "direct"
+                    and (
+                        "directfile: cannot open" in raw_log.lower()
+                        or "with o_direct" in raw_log.lower()
+                    )
+                ):
+                    skip_direct_ple_plans = True
                 is_fatal_this_engine = (
                     ColabOneSeppiaAdapter.is_fatal_error(raw_log)
                     if engine_id == "seppia"
@@ -3194,7 +3306,18 @@ class ColabOneRuntime:
             low = body.lower()
             if any(
                 tok in low
-                for tok in ("out of memory", "cudamalloc", "cuda error", "failed to alloc")
+                for tok in (
+                    "out of memory",
+                    "cudamalloc",
+                    "cuda error",
+                    "failed to alloc",
+                    "engine stopped unexpectedly",
+                    "engine is not running",
+                    "enginedied",
+                    "directfile",
+                    "no vram",
+                    "not enough ram",
+                )
             ):
                 return body.strip()[:300] or f"HTTP {status}"
         if proc.poll() is None:
@@ -6704,6 +6827,11 @@ class ColabOneRuntime:
                 for cfg_p in strata_cfg_root.glob(f"strata-{m.id}-plan*.json"):
                     if not cfg_p.is_symlink() and cfg_p.is_file():
                         strata_cfg_files.append(cfg_p)
+            strata_log_root = self.root / "engine" / "strata-logs"
+            if strata_log_root.is_dir() and not strata_log_root.is_symlink():
+                for log_p in strata_log_root.glob(f"strata-{m.id}-plan*.log"):
+                    if not log_p.is_symlink() and log_p.is_file():
+                        strata_cfg_files.append(log_p)
         if trash_dir is not None:
             shutil.rmtree(trash_dir, ignore_errors=True)
         if strata_trash_dir is not None:

@@ -14,6 +14,7 @@ import {
   Space as ASpace,
   Spin as ASpin,
   Statistic as AStatistic,
+  Switch as ASwitch,
   TabPane as ATabPane,
   Tabs as ATabs,
   Tag as ATag,
@@ -38,6 +39,7 @@ import {
   PhArrowCounterClockwise,
   PhArrowsClockwise,
   PhArrowSquareOut,
+  PhBrain,
   PhCheck,
   PhCopy,
   PhCube,
@@ -80,6 +82,7 @@ import {
   type ColabOneCompactionMode,
   type ColabOneCompactionStage,
   type ColabOneCompactionTrigger,
+  type ColabOneReasoningEffortMode,
   type PublicAPIRequestMetric,
   type ColabOneSnapshot,
 } from "./types";
@@ -155,6 +158,17 @@ let pendingCompactionPolicy: {
   mode: ColabOneCompactionMode;
   triggerPct: number;
 } | null = null;
+const reasoningDefaultEffort = ref<ColabOneReasoningEffortMode>(
+  props.state.api_settings?.reasoning_default_effort || "auto",
+);
+const reasoningOverrideClient = ref<boolean>(
+  Boolean(props.state.api_settings?.reasoning_override_client),
+);
+const savingReasoningPolicy = ref(false);
+let pendingReasoningPolicy: {
+  defaultEffort: ColabOneReasoningEffortMode;
+  overrideClient: boolean;
+} | null = null;
 const compactionDetailOpen = ref(false);
 const compactionDetailLoading = ref(false);
 const compactionDetailError = ref("");
@@ -204,6 +218,14 @@ watch(
         typeof next.compaction_trigger_pct === "number"
       ) {
         compactionTriggerPct.value = next.compaction_trigger_pct;
+      }
+    }
+    if (!savingReasoningPolicy.value) {
+      if (next.reasoning_default_effort) {
+        reasoningDefaultEffort.value = next.reasoning_default_effort;
+      }
+      if (typeof next.reasoning_override_client === "boolean") {
+        reasoningOverrideClient.value = next.reasoning_override_client;
       }
     }
   },
@@ -421,6 +443,27 @@ const supportsCompactionV2 = computed(() => {
   if (props.state.api_settings?.supports_compaction_v2) return true;
   return (props.state.runtime.capabilities || []).includes("public_api_compaction_v2");
 });
+const supportsReasoningPolicy = computed(() => {
+  if (props.state.api_settings?.supports_reasoning_policy) return true;
+  return (props.state.runtime.capabilities || []).includes("public_api_reasoning_policy");
+});
+const reasoningEffortOptions = computed<
+  { value: ColabOneReasoningEffortMode; label: string }[]
+>(() => [
+  { value: "auto", label: t("api.reasoningModeAuto") },
+  { value: "none", label: t("api.reasoningModeNone") },
+  { value: "low", label: t("api.reasoningModeLow") },
+  { value: "medium", label: t("api.reasoningModeMedium") },
+  { value: "high", label: t("api.reasoningModeHigh") },
+]);
+const reasoningModeDescription = computed(() => {
+  if (reasoningDefaultEffort.value === "auto") return t("api.reasoningModeAutoDesc");
+  if (reasoningOverrideClient.value) return t("api.reasoningModeOverrideDesc");
+  return t("api.reasoningModeFallbackDesc");
+});
+const effectiveCodexReasoningEffort = computed(() =>
+  reasoningDefaultEffort.value === "auto" ? "medium" : reasoningDefaultEffort.value,
+);
 const compactionStats = computed(() => api.value?.compaction_stats || null);
 const compactionTriggerEstimatedTokens = computed(() => {
   const ctx = activeContextTokens.value;
@@ -639,6 +682,109 @@ function onCompactionTriggerAfterChange() {
   void persistCompactionPolicy(compactionMode.value, target);
 }
 
+async function persistReasoningPolicy(
+  nextEffort: ColabOneReasoningEffortMode,
+  nextOverride: boolean,
+) {
+  reasoningDefaultEffort.value = nextEffort;
+  reasoningOverrideClient.value = nextOverride;
+  if (savingReasoningPolicy.value) {
+    pendingReasoningPolicy = {
+      defaultEffort: nextEffort,
+      overrideClient: nextOverride,
+    };
+    return;
+  }
+  savingReasoningPolicy.value = true;
+  let target: {
+    defaultEffort: ColabOneReasoningEffortMode;
+    overrideClient: boolean;
+  } | null = {
+    defaultEffort: nextEffort,
+    overrideClient: nextOverride,
+  };
+  let lastCommittedEffort: ColabOneReasoningEffortMode =
+    props.state.api_settings?.reasoning_default_effort || "auto";
+  let lastCommittedOverride = Boolean(
+    props.state.api_settings?.reasoning_override_client,
+  );
+  let toastMessage = "";
+  let errorMessage = "";
+  let didRun = false;
+  try {
+    while (target && !unmounted) {
+      const current = target;
+      target = null;
+      if (
+        current.defaultEffort === lastCommittedEffort &&
+        current.overrideClient === lastCommittedOverride
+      ) {
+        if (pendingReasoningPolicy) {
+          target = pendingReasoningPolicy;
+          pendingReasoningPolicy = null;
+        }
+        continue;
+      }
+      didRun = true;
+      errorMessage = "";
+      try {
+        const res = await colabOneCommand<{ synced?: boolean }>(
+          "api.reasoning.save",
+          {
+            default_effort: current.defaultEffort,
+            override_client: current.overrideClient,
+          },
+        );
+        if (unmounted) return;
+        lastCommittedEffort = current.defaultEffort;
+        lastCommittedOverride = current.overrideClient;
+        toastMessage = res?.synced
+          ? t("api.reasoningSavedToast")
+          : t("api.reasoningSavedLocalToast");
+      } catch (e) {
+        if (!unmounted) {
+          errorMessage = String(e);
+          pendingReasoningPolicy = null;
+          reasoningDefaultEffort.value = lastCommittedEffort;
+          reasoningOverrideClient.value = lastCommittedOverride;
+        }
+        break;
+      }
+      if (pendingReasoningPolicy) {
+        target = pendingReasoningPolicy;
+        pendingReasoningPolicy = null;
+      }
+    }
+  } finally {
+    if (!unmounted) {
+      savingReasoningPolicy.value = false;
+      pendingReasoningPolicy = null;
+    }
+  }
+  if (unmounted || !didRun) return;
+  emit("sync");
+  if (errorMessage) {
+    emit("error", errorMessage);
+  } else if (toastMessage) {
+    emit("notify", toastMessage, "success");
+  }
+}
+
+function onReasoningEffortChange(val: string | number) {
+  const nextEffort: ColabOneReasoningEffortMode =
+    val === "none" || val === "low" || val === "medium" || val === "high"
+      ? val
+      : "auto";
+  if (nextEffort === reasoningDefaultEffort.value) return;
+  void persistReasoningPolicy(nextEffort, reasoningOverrideClient.value);
+}
+
+function onReasoningOverrideChange(checked: boolean | string | number) {
+  const nextOverride = Boolean(checked);
+  if (nextOverride === reasoningOverrideClient.value) return;
+  void persistReasoningPolicy(reasoningDefaultEffort.value, nextOverride);
+}
+
 function requestCompactedAfterTokens(req: PublicAPIRequestMetric): number | null {
   if (req.kind === "compact") {
     return typeof req.compacted_prompt_tokens === "number" &&
@@ -698,7 +844,8 @@ const code = computed(() => {
   if (language.value === "codex") {
     const ctx = activeContextTokens.value;
     const compactLimit = codexCompactTokenLimit.value;
-    return `# ~/.codex/config.toml\nmodel = "${id}"\nmodel_provider = "colabone"\nmodel_reasoning_effort = "medium"\nmodel_context_window = ${ctx}\nmodel_auto_compact_token_limit = ${compactLimit}\n# Optional: unlock multi-level reasoning for colabone/auto (must be an absolute path)\n# model_catalog_json = "/path/to/.codex/colabone-models.json"\n\n[model_providers.colabone]\nname = "ColabOne"\nbase_url = "${base.value}"\nenv_key = "COLABONE_API_KEY"\nwire_api = "responses"\nsupports_websockets = false`;
+    const effort = effectiveCodexReasoningEffort.value;
+    return `# ~/.codex/config.toml\nmodel = "${id}"\nmodel_provider = "colabone"\nmodel_reasoning_effort = "${effort}"\nmodel_context_window = ${ctx}\nmodel_auto_compact_token_limit = ${compactLimit}\n# Optional: unlock multi-level reasoning for colabone/auto (must be an absolute path)\n# model_catalog_json = "/path/to/.codex/colabone-models.json"\n\n[model_providers.colabone]\nname = "ColabOne"\nbase_url = "${base.value}"\nenv_key = "COLABONE_API_KEY"\nwire_api = "responses"\nsupports_websockets = false`;
   }
   if (language.value === "python") {
     return `import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url="${base.value}",\n    api_key=os.environ["COLABONE_API_KEY"],\n)\nreply = client.chat.completions.create(\n    model="${id}",\n    messages=[{"role": "user", "content": ${JSON.stringify(prompt)}}],\n    max_tokens=512,\n    stream=True,\n)\nfor chunk in reply:\n    if chunk.choices:\n        print(chunk.choices[0].delta.content or "", end="", flush=True)`;
@@ -726,7 +873,7 @@ const codexCatalogJson = computed(() => {
     slug,
     display_name: displayName.slice(0, 80),
     description,
-    default_reasoning_level: "medium",
+    default_reasoning_level: effectiveCodexReasoningEffort.value,
     supported_reasoning_levels: reasoningLevels,
     shell_type: "shell_command",
     visibility: "list",
@@ -735,10 +882,13 @@ const codexCatalogJson = computed(() => {
     base_instructions: "You are a helpful coding assistant.",
     supports_reasoning_summaries: true,
     default_reasoning_summary: "auto",
+    supports_reasoning_effort_updates: true,
+    supports_reasoning_summary_parameter: true,
     support_verbosity: false,
     apply_patch_tool_type: "freeform",
     prefer_websockets: false,
     context_window: ctx,
+    effective_context_window_percent: 95,
     auto_compact_token_limit: compactLimit,
     truncation_policy: { mode: "tokens", limit: truncationLimit },
     supports_parallel_tool_calls: true,
@@ -1872,6 +2022,67 @@ onUnmounted(() => {
               class="co-field-help co-compaction-legacy-hint"
             >
               {{ t("api.compactionLegacyHint") }}
+            </p>
+          </section>
+
+          <ADivider class="co-section-divider" />
+
+          <section class="co-reasoning-section" :aria-label="t('api.reasoningTitle')">
+            <div class="co-reasoning-head">
+              <span class="co-reasoning-title">
+                <PhBrain :size="14" weight="duotone" />
+                <span>{{ t("api.reasoningTitle") }}</span>
+              </span>
+              <span
+                v-if="reasoningDefaultEffort !== 'auto'"
+                class="co-compaction-stats-pill"
+              >
+                {{
+                  reasoningOverrideClient
+                    ? t("api.reasoningBadgeOverride")
+                    : t("api.reasoningBadgeFallback")
+                }}
+              </span>
+            </div>
+
+            <ASegmented
+              size="small"
+              block
+              :value="reasoningDefaultEffort"
+              :options="reasoningEffortOptions"
+              :disabled="props.loading || savingReasoningPolicy"
+              :aria-label="t('api.reasoningModeAria')"
+              @change="onReasoningEffortChange"
+            />
+
+            <p class="co-field-help co-reasoning-desc">
+              {{ reasoningModeDescription }}
+            </p>
+
+            <div
+              v-if="reasoningDefaultEffort !== 'auto'"
+              class="co-reasoning-override-row"
+            >
+              <div class="co-reasoning-override-copy">
+                <span class="co-field-label">{{ t("api.reasoningOverrideLabel") }}</span>
+                <span class="co-reasoning-override-hint">{{
+                  t("api.reasoningOverrideHint")
+                }}</span>
+              </div>
+              <ASwitch
+                size="small"
+                :checked="reasoningOverrideClient"
+                :disabled="props.loading || savingReasoningPolicy"
+                :aria-label="t('api.reasoningOverrideAria')"
+                @change="onReasoningOverrideChange"
+              />
+            </div>
+
+            <p
+              v-if="ready && !supportsReasoningPolicy"
+              class="co-field-help co-compaction-legacy-hint"
+            >
+              {{ t("api.reasoningLegacyHint") }}
             </p>
           </section>
         </div>
@@ -3496,13 +3707,15 @@ onUnmounted(() => {
   gap: 6px;
 }
 
-.co-compaction-section {
+.co-compaction-section,
+.co-reasoning-section {
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
-.co-compaction-head {
+.co-compaction-head,
+.co-reasoning-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3510,7 +3723,8 @@ onUnmounted(() => {
   flex-wrap: wrap;
 }
 
-.co-compaction-title {
+.co-compaction-title,
+.co-reasoning-title {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -3528,9 +3742,34 @@ onUnmounted(() => {
   padding: 2px 9px;
 }
 
-.co-compaction-desc {
+.co-compaction-desc,
+.co-reasoning-desc {
   margin: 0;
   line-height: 1.5;
+}
+
+.co-reasoning-override-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: var(--co-radius-md);
+  background: var(--co-surface-2);
+  border: 1px solid var(--co-border);
+}
+
+.co-reasoning-override-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.co-reasoning-override-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--co-muted);
 }
 
 .co-compaction-slider-row {

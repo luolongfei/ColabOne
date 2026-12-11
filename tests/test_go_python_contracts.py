@@ -279,6 +279,7 @@ def test_server_app_boots_offline_with_protocol_7_and_auth_contract(tmp_path, mo
         assert status["capabilities"] == [
             "public_api",
             "public_api_compaction_v2",
+            "public_api_reasoning_policy",
             "comfyui",
             "comfyui_hf_token",
             "comfyui_drive_export",

@@ -1914,3 +1914,561 @@ def test_forensic_review_strata_kv_disk_guard_exl3_unsupported_and_health_loaded
     assert not cfg_file.exists()
 
 
+def _write_minimal_gguf(
+    path: Path,
+    *,
+    kvs: dict[str, int | str] | None = None,
+    tensor_names: list[str] | None = None,
+) -> Path:
+    """Write a minimal spec-compliant GGUF v3 header for offline parser & PLE discovery tests."""
+    import struct
+
+    kv_items = list((kvs or {}).items())
+    tensors = list(tensor_names or [])
+    buf = bytearray()
+    buf.extend(b"GGUF")
+    buf.extend(struct.pack("<IQQ", 3, len(tensors), len(kv_items)))
+    for key, val in kv_items:
+        kb = key.encode("utf-8")
+        buf.extend(struct.pack("<Q", len(kb)))
+        buf.extend(kb)
+        if isinstance(val, str):
+            vb = val.encode("utf-8")
+            buf.extend(struct.pack("<IQ", 8, len(vb)))
+            buf.extend(vb)
+        else:
+            buf.extend(struct.pack("<II", 4, int(val)))
+    for tname in tensors:
+        tb = tname.encode("utf-8")
+        buf.extend(struct.pack("<Q", len(tb)))
+        buf.extend(tb)
+        # n_dims=1, dim0=4, type=0 (F32), offset=0
+        buf.extend(struct.pack("<IQII", 1, 4, 0, 0))
+        buf.extend(struct.pack("<I", 0))  # pad offset u64 upper 4 bytes
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(buf)
+    return path
+
+
+def test_strata_expert_profile_gguf_ple_discovery_and_memory_flags(tmp_path, monkeypatch):
+    import struct
+
+    # 1. Pure-Python GGUF v3 header parser & PLE shard discovery (1-shard, 2-shard, 3-shard).
+    # Also verify vision/clip auxiliary keys (clip.vision.block_count) NEVER overwrite the LLM architecture's block_count.
+    single = _write_minimal_gguf(
+        tmp_path / "single" / "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
+        kvs={
+            "general.architecture": "qwen4exp",
+            "qwen4exp.block_count": 41,
+            "qwen4exp.expert_count": 256,
+            "qwen4exp.nextn_predict_layers": 1,
+            "clip.vision.block_count": 27,
+        },
+        tensor_names=["token_embd.weight", "per_layer_token_embd.weight"],
+    )
+    info = ColabOneStrataAdapter._inspect_gguf_header(single)
+    assert info is not None
+    assert info["arch"] == "qwen4exp"
+    assert info["block_count"] == 41
+    assert info["expert_count"] == 256
+    assert info["nextn_predict_layers"] == 1
+    assert info["has_ple"] is True
+    assert ColabOneStrataAdapter._find_ple_shard(single) == single
+
+    # Symlink destination is refused by _write_uniform_strp_profile.
+    sym_target = tmp_path / "sym_target.bin"
+    sym_target.write_bytes(b"original")
+    sym_dest = tmp_path / "sym_profile.bin"
+    sym_dest.symlink_to(sym_target)
+    with pytest.raises(ValueError, match="符号链接"):
+        ColabOneStrataAdapter._write_uniform_strp_profile(sym_dest, 40, 256)
+    assert sym_target.read_bytes() == b"original"
+
+    # 3-shard GGUF where PLE lives in shard 3 (00003-of-00003).
+    s3_dir = tmp_path / "three_shards"
+    s3_1 = _write_minimal_gguf(
+        s3_dir / "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+        kvs={"qwen35moe.block_count": 40, "qwen35moe.expert_count": 256},
+        tensor_names=["blk.0.ffn_gate_exps.weight"],
+    )
+    _write_minimal_gguf(
+        s3_dir / "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf",
+        tensor_names=["blk.20.ffn_gate_exps.weight"],
+    )
+    s3_3 = _write_minimal_gguf(
+        s3_dir / "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf",
+        tensor_names=["per_layer_token_embd.weight"],
+    )
+    assert ColabOneStrataAdapter._find_ple_shard(s3_1) == s3_3
+
+    # 2. STRP v1 expert profile resolution: reuses geometry-matched bundled profile, rejects mismatched one.
+    ctrl_dir = tmp_path / "ctrl"
+    prep_dir = tmp_path / "prep"
+    (ctrl_dir / "data").mkdir(parents=True, exist_ok=True)
+    # Write a mismatched 48x512 profile under qwen4_strp_ranks.bin -> must be rejected for 40x256 trunk.
+    bad_bundled = ctrl_dir / "data" / "qwen4_strp_ranks.bin"
+    ColabOneStrataAdapter._write_uniform_strp_profile(bad_bundled, 48, 512)
+    gen_prof = ColabOneStrataAdapter._ensure_expert_profile(ctrl_dir, prep_dir, single, "q4_lite")
+    assert gen_prof is not None
+    assert gen_prof == prep_dir / "expert-profile-40x256.bin"
+    assert gen_prof.stat().st_size == 24 + 40 * 256 * 8
+    magic, ver, nl, ne, slots, n_ranked = struct.unpack("<4s5I", gen_prof.read_bytes()[:24])
+    assert (magic, ver, nl, ne, slots, n_ranked) == (b"STRP", 1, 40, 256, 10240, 10240)
+
+    # Now place a geometry-matched 40x256 bundled profile -> reused directly.
+    good_bundled = ctrl_dir / "data" / "qwen4_strp_ranks.bin"
+    ColabOneStrataAdapter._write_uniform_strp_profile(good_bundled, 40, 256)
+    reused_prof = ColabOneStrataAdapter._ensure_expert_profile(ctrl_dir, prep_dir, single, "q4_lite")
+    assert reused_prof == good_bundled
+    assert ColabOneStrataAdapter._ensure_expert_profile(ctrl_dir, prep_dir, single, "inkling2") is None
+
+    # 3. Launch plans on L4 24G + 48G RAM + 512K ctx: --expert-profile, --kv-resident 32768, --ram-keep-gib 4,
+    #    dedicated C++ stderr log path, Plan 2 drops --kv-resident + caps ctx at 128K, Plan 3 uses mmap PLE.
+    rt = ColabOneRuntime(tmp_path / "remote", ROOT / "catalog")
+    bundled_py = ctrl_dir / "python" / "bin" / "python3"
+    bundled_py.parent.mkdir(parents=True, exist_ok=True)
+    bundled_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    bundled_py.chmod(0o755)
+    strata_bin = tmp_path / "strata-bin" / "strata"
+    strata_bin.parent.mkdir(parents=True, exist_ok=True)
+    strata_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    strata_bin.chmod(0o755)
+
+    l4_gpu = {"name": "NVIDIA L4", "compute_cap": "8.9", "total_mib": 23034, "free_mib": 22500}
+    q8_512k = _qwen4_gguf_spec(
+        spec_id="qwen4-l4-512k-test",
+        quant="Q8_0",
+        shard1_gb=35.6,
+        shard2_gb=20.3,
+        ctx=524288,
+    )
+    rec_l4 = recommend_colabone_inference_plan(
+        q8_512k,
+        gpu=l4_gpu,
+        host_ram_avail_mib=48000,
+        context_length=524288,
+    )
+    assert rec_l4["effective_engine"] == "strata"
+    assert rec_l4["tuning"]["strata_ple_io"] == "direct"
+    monkeypatch.setattr(ColabOneStrataAdapter, "_supports_direct_io", classmethod(lambda cls, p: True))
+    ws_l4 = {
+        "trunk": single,
+        "ple_shard": s3_3,
+        "pack": tmp_path / "pack",
+        "tokenizer": tmp_path / "pack" / "tokenizer",
+        "expert_profile": None,  # Verify build_launch_plans auto-ensures profile even when omitted
+    }
+    plans_l4 = ColabOneStrataAdapter.build_launch_plans(
+        rt,
+        ctrl_dir,
+        strata_bin,
+        "v0.2.29",
+        "q4_lite",
+        q8_512k,
+        ws_l4,
+        l4_gpu,
+        rec_l4,
+        base_env={},
+        engine_base=rt.root / "engine",
+    )
+    assert len(plans_l4) == 3
+    p1_cfg = json.loads(Path(plans_l4[0].args[plans_l4[0].args.index("--config") + 1]).read_text(encoding="utf-8"))
+    p2_cfg = json.loads(Path(plans_l4[1].args[plans_l4[1].args.index("--config") + 1]).read_text(encoding="utf-8"))
+    p3_cfg = json.loads(Path(plans_l4[2].args[plans_l4[2].args.index("--config") + 1]).read_text(encoding="utf-8"))
+    assert plans_l4[0].env.get("STRATA_ARENA_RAM_WAIT_S") == "10"
+    assert p1_cfg["log"] == plans_l4[0].extra["engine_stderr_log"]
+    assert "--expert-profile" in p1_cfg["args"] and str(good_bundled) in p1_cfg["args"]
+    assert "--kv-resident" in p1_cfg["args"] and p1_cfg["args"][p1_cfg["args"].index("--kv-resident") + 1] == "32768"
+    assert "--ram-keep-gib" in p1_cfg["args"] and p1_cfg["args"][p1_cfg["args"].index("--ram-keep-gib") + 1] == "4"
+    assert "--ple-io" in p1_cfg["args"] and p1_cfg["args"][p1_cfg["args"].index("--ple-io") + 1] == "direct"
+    # Plan 2: drops --kv-resident (avoids RLIMIT_MEMLOCK), keeps q4_0 (never slow k8v4), caps ctx at 128K.
+    assert "--kv-resident" not in p2_cfg["args"]
+    assert p2_cfg["args"][p2_cfg["args"].index("--kv") + 1] == "q4_0"
+    assert plans_l4[1].effective_ctx == 131072
+    # Plan 3: 32K compatibility fallback switches PLE to mmap on 48 GiB host RAM.
+    assert plans_l4[2].effective_ctx == 32768
+    assert p3_cfg["args"][p3_cfg["args"].index("--kv") + 1] == "int8"
+    assert p3_cfg["args"][p3_cfg["args"].index("--ple-io") + 1] == "mmap"
+    assert plans_l4[2].extra["ple_io"] == "mmap"
+
+    # 4. Medium RAM (28 GiB host RAM < 35.6 GiB trunk) pairs --mmap-experts with --resident-budget-gib.
+    rec_mid = recommend_colabone_inference_plan(
+        q8_512k, gpu=l4_gpu, host_ram_avail_mib=28000, context_length=65536
+    )
+    plans_mid = ColabOneStrataAdapter.build_launch_plans(
+        rt, ctrl_dir, strata_bin, "v0.2.29", "q4_lite",
+        q8_512k.model_copy(update={"context_length": 65536}),
+        ws_l4, l4_gpu, rec_mid, base_env={}, engine_base=rt.root / "engine",
+    )
+    mid_cfg = json.loads(Path(plans_mid[0].args[plans_mid[0].args.index("--config") + 1]).read_text(encoding="utf-8"))
+    assert "--mmap-experts" in mid_cfg["args"]
+    assert "--resident-budget-gib" in mid_cfg["args"]
+    assert int(mid_cfg["args"][mid_cfg["args"].index("--resident-budget-gib") + 1]) >= 8
+
+    # 5. Low RAM (T4 12 GiB < 35.6 GiB trunk) emits --mmap-experts (no --resident-budget-gib) and keeps direct on Plan 3.
+    t4_gpu = {"name": "Tesla T4", "compute_cap": "7.5", "total_mib": 15360, "free_mib": 14800}
+    rec_low = recommend_colabone_inference_plan(
+        q8_512k, gpu=t4_gpu, host_ram_avail_mib=12000, context_length=32768
+    )
+    plans_low = ColabOneStrataAdapter.build_launch_plans(
+        rt, ctrl_dir, strata_bin, "v0.2.29", "q4_lite",
+        q8_512k.model_copy(update={"context_length": 32768}),
+        ws_l4, t4_gpu, rec_low, base_env={}, engine_base=rt.root / "engine",
+    )
+    low_p1 = json.loads(Path(plans_low[0].args[plans_low[0].args.index("--config") + 1]).read_text(encoding="utf-8"))
+    low_p3 = json.loads(Path(plans_low[2].args[plans_low[2].args.index("--config") + 1]).read_text(encoding="utf-8"))
+    assert "--mmap-experts" in low_p1["args"]
+    assert "--resident-budget-gib" not in low_p1["args"]
+    assert low_p3["args"][low_p3["args"].index("--ple-io") + 1] == "direct"
+
+    # 6. Pre-flight O_DIRECT failure downgrades ple_io from direct to mmap and logs warning note.
+    monkeypatch.setattr(ColabOneStrataAdapter, "_supports_direct_io", classmethod(lambda cls, p: False))
+    warn_task = ColabOneTask("load", q8_512k.id)
+    plans_nodirect = ColabOneStrataAdapter.build_launch_plans(
+        rt, ctrl_dir, strata_bin, "v0.2.29", "q4_lite",
+        q8_512k, ws_l4, l4_gpu, rec_l4, base_env={}, engine_base=rt.root / "engine", task=warn_task,
+    )
+    nd_cfg = json.loads(Path(plans_nodirect[0].args[plans_nodirect[0].args.index("--config") + 1]).read_text(encoding="utf-8"))
+    assert nd_cfg["args"][nd_cfg["args"].index("--ple-io") + 1] == "mmap"
+    assert plans_nodirect[0].extra["ple_io"] == "mmap"
+    assert any("O_DIRECT" in str(n.get("message", "")) for n in warn_task.logs)
+
+
+def test_strata_qwen38_multishard_and_inkling2_shapes(tmp_path, monkeypatch):
+    rt = ColabOneRuntime(tmp_path / "remote", ROOT / "catalog")
+    ctrl_dir = tmp_path / "ctrl"
+    (ctrl_dir / "data").mkdir(parents=True, exist_ok=True)
+    (ctrl_dir / "tools").mkdir(parents=True, exist_ok=True)
+    (ctrl_dir / "tools" / "qwen4_split_gguf.py").write_text("# mock\n", encoding="utf-8")
+    (ctrl_dir / "tools" / "iq_pack.py").write_text("# mock\n", encoding="utf-8")
+
+    # 1. Binary discovery distinguishes `strata-inkling` (inkling2) from `strata` (q4_lite/qwen38) and rejects `strata-q4-lite`.
+    bin_root = tmp_path / "bins"
+    bin_root.mkdir()
+    wrong_bin = bin_root / "strata-q4-lite"
+    wrong_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    wrong_bin.chmod(0o755)
+    assert ColabOneStrataAdapter._find_engine_binary(bin_root, shape="q4_lite") is None
+    ink_bin = bin_root / "strata-inkling"
+    ink_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    ink_bin.chmod(0o755)
+    assert ColabOneStrataAdapter._find_engine_binary(bin_root, shape="inkling2") == ink_bin
+    assert ColabOneStrataAdapter._find_engine_binary(bin_root, shape="q4_lite") is None
+    main_bin = bin_root / "strata"
+    main_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    main_bin.chmod(0o755)
+    assert ColabOneStrataAdapter._find_engine_binary(bin_root, shape="q4_lite") == main_bin
+    assert ColabOneStrataAdapter._find_engine_binary(bin_root, shape="inkling2") == ink_bin
+
+    # 2. Inkling-2-Mini workspace skips split/iq_pack and launch plans use `inkling2_loop` + valid Inkling CUDA KV.
+    ink_gguf = _write_minimal_gguf(tmp_path / "ink" / "Inkling-2-Mini-Q8_0.gguf")
+    ink_spec = ModelSpec(
+        id="inkling-2-mini-test",
+        name="Inkling-2-Mini (Q8_0)",
+        format="gguf",
+        context_length=65536,
+        files=[
+            ModelFile(
+                repo="example/Inkling-2-Mini-GGUF",
+                revision="a" * 40,
+                path="Inkling-2-Mini-Q8_0.gguf",
+                size=int(6.0 * 1024**3),
+                sha256="b" * 64,
+                role="model",
+            )
+        ],
+    )
+    subproc_called = {"n": 0}
+    monkeypatch.setattr(
+        "server.inference_engines._run_cancellable_subprocess",
+        lambda *a, **kw: (subproc_called.__setitem__("n", subproc_called["n"] + 1) or (0, "")),
+    )
+    ws_ink = ColabOneStrataAdapter.prepare_gguf_workspace(
+        rt, ColabOneTask("load", ink_spec.id), ctrl_dir, ink_spec, ink_gguf, "inkling2"
+    )
+    assert subproc_called["n"] == 0
+    assert ws_ink["trunk"] == ink_gguf
+    assert ws_ink["pack"] is None and ws_ink["ple_shard"] is None and ws_ink["expert_profile"] is None
+
+    l4_gpu = {"name": "NVIDIA L4", "compute_cap": "8.9", "total_mib": 23034, "free_mib": 22500}
+    valid_ink_kv = {"fp16", "fp8", "k8v8", "k8v4"}
+    for mode in ("bf16", "q8_0", "seal4", "seal3", "seal2", "q4_0", "unknown"):
+        assert ColabOneStrataAdapter._map_kv_quant(mode, shape="inkling2") in valid_ink_kv
+    ink_plans = ColabOneStrataAdapter.build_launch_plans(
+        rt,
+        ctrl_dir,
+        ink_bin,
+        "v0.2.29",
+        "inkling2",
+        ink_spec,
+        ws_ink,
+        l4_gpu,
+        {"kv_cache_mode": "q4_0", "full_vram": True, "tuning": {}, "gpu": {"host_ram_avail_mib": 48000}},
+        base_env={},
+        engine_base=rt.root / "engine",
+    )
+    assert len(ink_plans) == 3
+    for p in ink_plans:
+        cfg = json.loads(Path(p.args[p.args.index("--config") + 1]).read_text(encoding="utf-8"))
+        assert cfg["arch"] == "inkling2_loop"
+        assert cfg["drafting"] == "off"
+        assert "--draft" in cfg["args"] and cfg["args"][cfg["args"].index("--draft") + 1] == "off"
+        assert cfg["args"][cfg["args"].index("--kv") + 1] in valid_ink_kv
+        for forbidden in ("--pack", "--native-dense-gguf", "--expert-profile", "--spec", "--ple-gguf"):
+            assert forbidden not in cfg["args"]
+
+    # 3. Multi-shard qwen38 omits --native-dense-gguf and includes geometry-matched 48x512 expert profile
+    # even when qwen35moe.nextn_predict_layers == 1 (MTP lives outside block_count on Qwen3.8).
+    q38_dir = tmp_path / "q38"
+    q38_s1 = _write_minimal_gguf(
+        q38_dir / "Qwen3.8-Flash-Next-Q4_K_M-00001-of-00003.gguf",
+        kvs={
+            "general.architecture": "qwen35moe",
+            "qwen35moe.block_count": 48,
+            "qwen35moe.expert_count": 512,
+            "qwen35moe.nextn_predict_layers": 1,
+        },
+    )
+    _write_minimal_gguf(q38_dir / "Qwen3.8-Flash-Next-Q4_K_M-00002-of-00003.gguf")
+    q38_s3 = _write_minimal_gguf(
+        q38_dir / "Qwen3.8-Flash-Next-Q4_K_M-00003-of-00003.gguf",
+        tensor_names=["per_layer_token_embd.weight"],
+    )
+    q38_spec = ModelSpec(
+        id="qwen38-multishard-test",
+        name="Qwen3.8-Flash-Next (Q4_K_M)",
+        format="gguf",
+        context_length=65536,
+        files=[
+            ModelFile(
+                repo="example/Qwen3.8-Flash-Next-GGUF",
+                revision="c" * 40,
+                path=q38_s1.name,
+                size=int(18.0 * 1024**3),
+                sha256="d" * 64,
+                role="model",
+            )
+        ],
+    )
+    q38_plans = ColabOneStrataAdapter.build_launch_plans(
+        rt,
+        ctrl_dir,
+        main_bin,
+        "v0.2.29",
+        "qwen38",
+        q38_spec,
+        {"trunk": q38_s1, "ple_shard": q38_s3, "pack": tmp_path / "p38", "tokenizer": None, "expert_profile": None},
+        l4_gpu,
+        {"kv_cache_mode": "q8_0", "full_vram": False, "tuning": {"strata_ple_io": "auto"}, "gpu": {"host_ram_avail_mib": 48000}},
+        base_env={},
+        engine_base=rt.root / "engine",
+    )
+    q38_cfg = json.loads(Path(q38_plans[0].args[q38_plans[0].args.index("--config") + 1]).read_text(encoding="utf-8"))
+    assert q38_cfg["arch"] == "qwen3.8"
+    assert "--native-dense-gguf" not in q38_cfg["args"]
+    assert "--expert-profile" in q38_cfg["args"]
+    prof_path = Path(q38_cfg["args"][q38_cfg["args"].index("--expert-profile") + 1])
+    assert prof_path.name == "expert-profile-48x512.bin"
+    assert prof_path.stat().st_size == 24 + 48 * 512 * 8
+
+    # 4. Small context (512 tokens) never formats Plan 3 label as "0K".
+    tiny_plans = ColabOneStrataAdapter.build_launch_plans(
+        rt,
+        ctrl_dir,
+        main_bin,
+        "v0.2.29",
+        "qwen38",
+        q38_spec.model_copy(update={"context_length": 512}),
+        {"trunk": q38_s1, "ple_shard": q38_s3, "pack": tmp_path / "p38", "tokenizer": None, "expert_profile": prof_path},
+        l4_gpu,
+        {"kv_cache_mode": "q8_0", "full_vram": False, "tuning": {"strata_ple_io": "auto"}, "gpu": {"host_ram_avail_mib": 48000}},
+        base_env={},
+        engine_base=rt.root / "engine",
+    )
+    assert "1K" in tiny_plans[-1].label and "0K" not in tiny_plans[-1].label
+
+
+def test_strata_stderr_merging_fail_fast_direct_skip_progress_and_cleanup(tmp_path, monkeypatch):
+    from server.inference_engines import ColabOneEngineLaunchPlan
+
+    # 1. _summarize_engine_error surfaces real C++ Strata error over Python serve.server EngineDied traceback.
+    combined_log = "\n".join(
+        [
+            "Traceback (most recent call last):",
+            '  File "/opt/strata-control/serve/server.py", line 935, in start',
+            '    raise EngineDied("the engine exited before it was ready")',
+            "serve.server.EngineDied: the engine exited before it was ready",
+            "strata serve: verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache)",
+        ]
+    )
+    summary = ColabOneRuntime._summarize_engine_error(combined_log, returncode=1)
+    assert "needs the profile-filled VRAM expert tier" in summary
+    assert "Traceback" not in summary
+    assert "EngineDied" not in summary
+    assert ColabOneStrataAdapter.is_fatal_error(combined_log) is True
+    # DirectFile O_DIRECT error is NOT fatal (allows mmap fallback recovery).
+    assert ColabOneStrataAdapter.is_fatal_error("DirectFile: cannot open ple.gguf with O_DIRECT") is False
+
+    # 2. Fatal Strata error fails fast on Attempt 1 (skips Plan 2 & Plan 3) and falls back to llama.cpp immediately.
+    l4_gpu = {"name": "NVIDIA L4", "compute_cap": "8.9", "total_mib": 23034, "free_mib": 22500}
+    q8 = _qwen4_gguf_spec(
+        spec_id="qwen4-failfast-test", quant="Q8_0", shard1_gb=35.6, shard2_gb=20.3, ctx=524288
+    ).model_copy(update={"min_vram_mib": 0})
+    rt = ColabOneRuntime(tmp_path / "remote_ff", ROOT / "catalog")
+    rt.add_model(q8.model_dump())
+    for f in q8.files:
+        p = rt.models_dir / q8.id / f.path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"GGUF")
+    monkeypatch.setattr(rt, "gpu_info", lambda: dict(l4_gpu))
+    monkeypatch.setattr(rt, "host_memory_mib", lambda: 48000)
+    monkeypatch.setattr(rt, "_warmup_llama", lambda *a, **kw: "")
+
+    strata_log_1 = rt.root / "engine" / "strata-logs" / f"strata-{q8.id}-plan1.log"
+    strata_log_2 = rt.root / "engine" / "strata-logs" / f"strata-{q8.id}-plan2.log"
+    strata_log_3 = rt.root / "engine" / "strata-logs" / f"strata-{q8.id}-plan3.log"
+
+    monkeypatch.setattr(
+        "server.runtime.ColabOneStrataAdapter.prepare",
+        classmethod(lambda cls, *a, **kw: (tmp_path / "ctrl", tmp_path / "strata", "v0.2.29", "q4_lite")),
+    )
+    monkeypatch.setattr(
+        "server.runtime.ColabOneStrataAdapter.prepare_gguf_workspace",
+        classmethod(lambda cls, *a, **kw: {"trunk": tmp_path / "t.gguf", "ple_shard": None, "pack": None, "tokenizer": None, "expert_profile": None}),
+    )
+    monkeypatch.setattr(
+        "server.runtime.ColabOneStrataAdapter.build_launch_plans",
+        classmethod(
+            lambda cls, *a, **kw: [
+                ColabOneEngineLaunchPlan(
+                    engine_id="strata", engine_version="v0.2.29", label="Strata Plan 1",
+                    args=["strata-p1"], env={}, effective_ctx=524288, speculative_mode="off",
+                    kv_cache_mode="q4_0", needs_hybrid=True, startup_timeout_seconds=10,
+                    extra={"ple_io": "direct", "engine_stderr_log": str(strata_log_1)},
+                ),
+                ColabOneEngineLaunchPlan(
+                    engine_id="strata", engine_version="v0.2.29", label="Strata Plan 2",
+                    args=["strata-p2"], env={}, effective_ctx=131072, speculative_mode="off",
+                    kv_cache_mode="q4_0", needs_hybrid=True, startup_timeout_seconds=10,
+                    extra={"ple_io": "direct", "engine_stderr_log": str(strata_log_2)},
+                ),
+                ColabOneEngineLaunchPlan(
+                    engine_id="strata", engine_version="v0.2.29", label="Strata Plan 3",
+                    args=["strata-p3"], env={}, effective_ctx=32768, speculative_mode="off",
+                    kv_cache_mode="q8_0", needs_hybrid=True, startup_timeout_seconds=10,
+                    extra={"ple_io": "mmap", "engine_stderr_log": str(strata_log_3)},
+                ),
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        "server.runtime.ColabOneLlamaCppAdapter.prepare",
+        classmethod(lambda cls, *a, **kw: (tmp_path / "llama-server", "b12977")),
+    )
+    monkeypatch.setattr(
+        "server.runtime.ColabOneLlamaCppAdapter.build_launch_plans",
+        classmethod(
+            lambda cls, *a, **kw: (
+                True,
+                [
+                    ColabOneEngineLaunchPlan(
+                        engine_id="llama_cpp", engine_version="b12977", label="llama.cpp Fallback",
+                        args=["llama-p1"], env={}, effective_ctx=524288, speculative_mode="off",
+                        kv_cache_mode="q4_0", needs_hybrid=True, startup_timeout_seconds=10,
+                    )
+                ],
+            )
+        ),
+    )
+
+    started_cmds: list[str] = []
+    seen_messages: list[str] = []
+
+    class _FakeProc:
+        def __init__(self, rc: int | None):
+            self.returncode = rc
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _start_failfast(task, args, **kw):
+        cmd0 = args[0]
+        started_cmds.append(cmd0)
+        seen_messages.append(task.message)
+        if cmd0 == "strata-p1":
+            (rt.root / "engine.log").write_text(
+                "EngineDied: the engine exited before it was ready\n", encoding="utf-8"
+            )
+            strata_log_1.write_text(
+                "strata serve: verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache)\n",
+                encoding="utf-8",
+            )
+            p = _FakeProc(1)
+        else:
+            p = _FakeProc(None)
+        rt.proc = p
+        return p
+
+    class _OkHttp:
+        def get(self, url, timeout=2):
+            class _R:
+                status_code = 200
+
+                def json(self):
+                    return {"status": "ok", "loaded": True}
+
+            return _R()
+
+    monkeypatch.setattr(rt, "_start_engine", _start_failfast)
+    monkeypatch.setattr(rt, "_http_session", lambda: _OkHttp())
+    task_ff = ColabOneTask("load", q8.id)
+    monkeypatch.setattr(task_ff.cancel, "wait", lambda _t: False)
+    rt._load(task_ff, q8)
+
+    # Plan 2 & Plan 3 of Strata were NEVER attempted; fell straight back to llama.cpp!
+    assert started_cmds == ["strata-p1", "llama-p1"]
+    assert rt.active_llm_engine is not None and rt.active_llm_engine["id"] == "llama_cpp"
+    assert "needs the profile-filled VRAM expert tier" in rt.active_llm_engine["fallback_reason"]
+    assert seen_messages[0] == "通过 Strata 混合装载到显存与内存"
+    assert seen_messages[1] == "通过 llama.cpp 降级装载（方案 1/1）"
+
+    # 3. DirectFile O_DIRECT error on Plan 1 skips redundant direct Plan 2 and jumps straight to mmap Plan 3.
+    rt.unload()
+    started_cmds.clear()
+
+    def _start_direct_skip(task, args, **kw):
+        cmd0 = args[0]
+        started_cmds.append(cmd0)
+        if cmd0 == "strata-p1":
+            strata_log_1.write_text(
+                "DirectFile: cannot open ple.gguf with O_DIRECT: Invalid argument\n",
+                encoding="utf-8",
+            )
+            p = _FakeProc(1)
+        else:
+            p = _FakeProc(None)
+        rt.proc = p
+        return p
+
+    monkeypatch.setattr(rt, "_start_engine", _start_direct_skip)
+    task_ds = ColabOneTask("load", q8.id)
+    monkeypatch.setattr(task_ds.cancel, "wait", lambda _t: False)
+    rt._load(task_ds, q8)
+    assert started_cmds == ["strata-p1", "strata-p3"]
+    assert rt.active_llm_engine is not None and rt.active_llm_engine["id"] == "strata"
+
+    # 4. Deleting the model also removes `engine/strata-logs/strata-{id}-plan*.log`.
+    rt.unload()
+    assert strata_log_1.exists()
+    rt.delete(q8.id)
+    assert not strata_log_1.exists()
+    assert not strata_log_3.exists()
+
+
+

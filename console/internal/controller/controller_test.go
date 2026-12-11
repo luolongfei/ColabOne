@@ -10630,6 +10630,115 @@ func TestAPICompactionPolicyHotSyncAndDetailCommand(t *testing.T) {
 	}
 }
 
+func TestAPIReasoningPolicyPersistenceAndHotSync(t *testing.T) {
+	h := newTestHarness(t, false)
+	defer h.ctrl.Close()
+
+	// 1. Default snapshot exposes auto / non-override / offline supports_reasoning_policy=false.
+	snap0 := asMap(h.ctrl.Snapshot()["api_settings"])
+	if asString(snap0["reasoning_default_effort"]) != "auto" {
+		t.Fatalf("expected default reasoning_default_effort=auto, got %#v", snap0)
+	}
+	if asBool(snap0["reasoning_override_client"]) {
+		t.Fatalf("expected default reasoning_override_client=false, got %#v", snap0)
+	}
+	if asBool(snap0["supports_reasoning_policy"]) {
+		t.Fatalf("expected supports_reasoning_policy=false when offline")
+	}
+
+	// 2. Saving on a legacy remote (missing public_api_reasoning_policy capability) persists locally without RPC error.
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":        "ready",
+			"id":           "ep-rp",
+			"capabilities": []any{"public_api"},
+		},
+	})
+	var rpcCalls []string
+	var lastReasoningBody map[string]any
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		rpcCalls = append(rpcCalls, method+" "+path)
+		if method == "POST" && path == "public-api/reasoning" {
+			lastReasoningBody = asMap(body)
+			return map[string]any{"ok": true, "reasoning_policy": body}, nil
+		}
+		if method == "GET" && path == "snapshot" {
+			return map[string]any{
+				"runtime": map[string]any{
+					"state":        "ready",
+					"id":           "ep-rp",
+					"capabilities": []any{"public_api", "public_api_reasoning_policy"},
+					"public_api": map[string]any{
+						"reasoning_policy": lastReasoningBody,
+					},
+				},
+				"models": []any{},
+			}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+
+	resLegacy, err := h.ctrl.Command(context.Background(), "api.reasoning.save", map[string]any{
+		"default_effort":  "high",
+		"override_client": false,
+	})
+	if err != nil {
+		t.Fatalf("legacy api.reasoning.save failed: %v", err)
+	}
+	if asBool(asMap(resLegacy)["synced"]) {
+		t.Fatalf("expected synced=false on legacy remote, got %#v", resLegacy)
+	}
+	if len(rpcCalls) != 0 {
+		t.Fatalf("expected no RPC on legacy remote, got %#v", rpcCalls)
+	}
+	snap1 := asMap(h.ctrl.Snapshot()["api_settings"])
+	if asString(snap1["reasoning_default_effort"]) != "high" || asBool(snap1["reasoning_override_client"]) {
+		t.Fatalf("unexpected snapshot after local save: %#v", snap1)
+	}
+
+	// 3. On upgraded remote with public_api_reasoning_policy capability, saving hot-syncs immediately.
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":        "ready",
+			"id":           "ep-rp",
+			"capabilities": []any{"public_api", "public_api_reasoning_policy"},
+		},
+	})
+	resLive, err := h.ctrl.Command(context.Background(), "api.reasoning.save", map[string]any{
+		"default_effort":  "none",
+		"override_client": true,
+	})
+	if err != nil {
+		t.Fatalf("live api.reasoning.save failed: %v", err)
+	}
+	if !asBool(asMap(resLive)["synced"]) {
+		t.Fatalf("expected synced=true on capable remote, got %#v", resLive)
+	}
+	if asString(lastReasoningBody["default_effort"]) != "none" || !asBool(lastReasoningBody["override_client"]) {
+		t.Fatalf("unexpected synced body: %#v", lastReasoningBody)
+	}
+
+	// 4. syncRemoteAPIReasoningPolicy skips redundant POST when remote already matches local policy.
+	rpcCalls = nil
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":        "ready",
+			"id":           "ep-rp",
+			"capabilities": []any{"public_api", "public_api_reasoning_policy"},
+			"public_api": map[string]any{
+				"reasoning_policy": map[string]any{
+					"default_effort":  "none",
+					"override_client": true,
+				},
+			},
+		},
+	})
+	h.ctrl.syncRemoteAPIReasoningPolicy(context.Background(), "", false, false)
+	if len(rpcCalls) != 0 {
+		t.Fatalf("expected redundant reasoning policy sync skipped, got %#v", rpcCalls)
+	}
+}
+
 func TestPostRemoteModelMultiEngineBackwardCompatibilityAndRestoreOptions(t *testing.T) {
 	// 1. extractRestoreModelOptions supports up to 1M context and valid multi-engine options while dropping unknown/invalid keys.
 	restored := extractRestoreModelOptions(map[string]any{

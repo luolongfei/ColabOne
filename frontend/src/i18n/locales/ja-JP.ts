@@ -1047,6 +1047,29 @@ export const jaJPMessages: ColabOneMessages = {
   "api.compactionDetailDispositionTruncated": "切り詰め",
   "api.compactionDetailDispositionKept": "原文保持",
   "api.compactionDetailHeaderOverride": "ヘッダー上書き",
+  "api.reasoningTitle": "デフォルト推論強度",
+  "api.reasoningModeAria": "外部 API デフォルト推論強度",
+  "api.reasoningModeAuto": "自動",
+  "api.reasoningModeNone": "オフ",
+  "api.reasoningModeLow": "低",
+  "api.reasoningModeMedium": "中",
+  "api.reasoningModeHigh": "高",
+  "api.reasoningModeAutoDesc":
+    "クライアント優先：各リクエストの reasoning / reasoning_effort パラメータをそのまま使用します。未指定時はモデルテンプレートの既定動作に従います。",
+  "api.reasoningModeFallbackDesc":
+    "クライアントが推論強度を省略した場合（例: Codex で colabone/auto を選び強度ピッカーが表示されない場合）に自動でこの強度を適用します。明示指定時はクライアント側を優先します。",
+  "api.reasoningModeOverrideDesc":
+    "強制上書きが有効です。クライアント側の指定有無にかかわらず、すべてのリクエストをこの推論強度に統一します。",
+  "api.reasoningBadgeFallback": "未指定時フォールバック",
+  "api.reasoningBadgeOverride": "強制上書き",
+  "api.reasoningOverrideLabel": "クライアントの推論パラメータを強制上書き",
+  "api.reasoningOverrideHint":
+    "有効にするとリクエスト内の reasoning / reasoning_effort を無視し、上で選択した推論強度を常に適用します。",
+  "api.reasoningOverrideAria": "クライアントの推論パラメータを強制上書き",
+  "api.reasoningLegacyHint":
+    "ローカルに保存しました。リモートサービスをホットアップデートするとデフォルト推論強度の即時同期が有効になります。",
+  "api.reasoningSavedToast": "デフォルト推論強度を更新しリモートへ即時反映しました",
+  "api.reasoningSavedLocalToast": "デフォルト推論強度をローカルに保存しました",
 
   // Models, Drawer, Hub, Version Picker & Compatibility
   "models.drawerTitle": "モデル選択",

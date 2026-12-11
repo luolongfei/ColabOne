@@ -563,12 +563,16 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 				return err
 			}
 			c.syncRemoteAPICompactionPolicy(c.rootCtx, "", false, false)
+			c.syncRemoteAPIReasoningPolicy(c.rootCtx, "", false, false)
 			c.log("远端已受理对外 API 启动请求，正在刷新状态", "API", "info")
 			return c.RefreshRemote(c.rootCtx, "")
 		}, nil, nil)
 
 	case "api.compaction.save":
 		return c.SaveAPICompactionPolicy(ctx, payload)
+
+	case "api.reasoning.save":
+		return c.SaveAPIReasoningPolicy(ctx, payload)
 
 	case "api.compaction.detail":
 		reqID := asTrimmedString(payload["request_id"])

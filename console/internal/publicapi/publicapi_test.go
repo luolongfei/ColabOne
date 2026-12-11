@@ -754,3 +754,36 @@ func TestColabOneCompactionPolicyNormalizeAndValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestColabOneReasoningPolicyNormalizeAndValidate(t *testing.T) {
+	pDefault := NormalizeReasoningPolicy(nil, nil)
+	if pDefault.DefaultEffort != ReasoningEffortAuto || pDefault.OverrideClient {
+		t.Fatalf("unexpected default reasoning policy: %+v", pDefault)
+	}
+	pNorm := NormalizeReasoningPolicy(" HIGH ", true)
+	if pNorm.DefaultEffort != ReasoningEffortHigh || !pNorm.OverrideClient {
+		t.Fatalf("unexpected normalized reasoning policy: %+v", pNorm)
+	}
+	pFallback := NormalizeReasoningPolicy("xhigh", "true")
+	if pFallback.DefaultEffort != ReasoningEffortAuto || pFallback.OverrideClient {
+		t.Fatalf("expected fallback defaults for invalid persisted values, got %+v", pFallback)
+	}
+
+	okPol, err := ValidateReasoningPolicy(map[string]any{
+		"default_effort":  " None ",
+		"override_client": true,
+	})
+	if err != nil || okPol.DefaultEffort != ReasoningEffortNone || !okPol.OverrideClient {
+		t.Fatalf("ValidateReasoningPolicy valid failed: %+v, %v", okPol, err)
+	}
+	for _, bad := range []map[string]any{
+		{"default_effort": "xhigh"},
+		{"default_effort": 123},
+		{"override_client": "true"},
+		{"override_client": 1},
+	} {
+		if _, err := ValidateReasoningPolicy(bad); err == nil {
+			t.Fatalf("expected ValidateReasoningPolicy error for %#v", bad)
+		}
+	}
+}
