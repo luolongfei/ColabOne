@@ -3266,11 +3266,45 @@ test("mobile 2D Anime studio modals render compact horizontal steppers with prog
         await expect(wrap.locator(".ant-modal-content")).toBeVisible();
         await expect
           .poll(async () =>
-            wrap.evaluate((el) => {
-              const c = el.querySelector<HTMLElement>(".ant-modal-content");
-              if (!c || c.clientWidth < 200) return false;
-              return Math.abs(c.getBoundingClientRect().width - c.clientWidth) <= 1;
-            }),
+            wrap.evaluate(
+              async (el, { mainSel }) => {
+                // Wait two animation frames so Vue's <Transition> has applied any
+                // ant-zoom-enter-active scale(0.2) class before checking settle state.
+                await new Promise<void>((resolve) =>
+                  requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+                );
+                const modal = el.querySelector<HTMLElement>(".ant-modal");
+                const c = el.querySelector<HTMLElement>(".ant-modal-content");
+                const main = el.querySelector<HTMLElement>(mainSel);
+                if (
+                  !modal ||
+                  !c ||
+                  !main ||
+                  c.clientWidth < 200 ||
+                  main.clientHeight < 200
+                ) {
+                  return false;
+                }
+                const cls = modal.className || "";
+                if (
+                  /\bant-zoom-(?:enter|appear)(?:-active)?\b/.test(cls)
+                ) {
+                  return false;
+                }
+                const runningAnims = modal
+                  .getAnimations()
+                  .filter((a) => a.playState === "running").length;
+                if (runningAnims > 0) return false;
+                const cr = c.getBoundingClientRect();
+                const mr = main.getBoundingClientRect();
+                return (
+                  Math.abs(cr.width - c.clientWidth) <= 1 &&
+                  Math.abs(cr.height - c.clientHeight) <= 1 &&
+                  Math.abs(mr.height - main.clientHeight) <= 1
+                );
+              },
+              { mainSel: mainSelector },
+            ),
           )
           .toBe(true);
         await expect(
