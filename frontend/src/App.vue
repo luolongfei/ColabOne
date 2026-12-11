@@ -12119,6 +12119,7 @@ onUnmounted(() => {
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  scroll-padding-bottom: 16px;
   background: var(--co-canvas);
   display: flex;
   flex-direction: column;

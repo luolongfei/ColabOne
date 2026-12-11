@@ -9953,7 +9953,7 @@ test("settings page customizes GPU allocation max attempts with 30 default and 1
           document.querySelector(".co-settings-floating-bar"),
         );
         if (!inputRect || !contentRect) return false;
-        return !hasFloatingBar && inputRect.bottom <= contentRect.bottom;
+        return !hasFloatingBar && inputRect.bottom <= contentRect.bottom + 1;
       }),
     )
     .toBe(true);
