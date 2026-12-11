@@ -23,6 +23,7 @@ import {
   clampColabOneNumericFieldValue,
   defaultFieldValues,
   extractPublicHost,
+  filterColabOneVisibleWorkflows,
   formatOutputCU,
   formatOutputCUExact,
   formatOutputCreatedAt,
@@ -49,7 +50,9 @@ import {
   readColabOnePreferredDigitalHumanEngine,
   reconcileColabOneFashionPhotoList,
   remapColabOnePresetPromptFieldsForLocale,
+  resolveColabOneActiveComfyTab,
   resolveColabOneAudioSource,
+  resolveColabOneDefaultComfyTab,
   resolveColabOneDigitalHumanGpuContext,
   resolveColabOneDraftAudienceFromModelLibrary,
   resolveColabOneFallbackVoicePreset,
@@ -58,6 +61,7 @@ import {
   resolveColabOneLongCatNativeSamplingMode,
   resolveColabOneRecommendedDigitalHumanWorkflowId,
   resolveColabOneSelectedVoicePreset,
+  resolveColabOneVisibleComfyTabs,
   resolveColabOneWorkflowFieldDefault,
   resolveColabOneWorkflowFieldPlaceholder,
   resolveSelectedTtsEngine,
@@ -6917,6 +6921,90 @@ describe("unified digital human workflow helpers", () => {
         label: "磁盘",
         value: "约 78 GB",
       });
+    });
+  });
+
+  describe("ComfyUI tab and built-in workflow visibility helpers", () => {
+    it("defaults to showing only the Native Canvas tab when optional tabs are disabled", () => {
+      expect(resolveColabOneVisibleComfyTabs()).toEqual(["canvas"]);
+      expect(
+        resolveColabOneVisibleComfyTabs({
+          showStudioTab: false,
+          showLiveTab: false,
+        }),
+      ).toEqual(["canvas"]);
+      expect(resolveColabOneDefaultComfyTab()).toBe("canvas");
+      expect(resolveColabOneActiveComfyTab("studio", {})).toBe("canvas");
+      expect(resolveColabOneActiveComfyTab("live", {})).toBe("canvas");
+    });
+
+    it("includes optional tabs in studio/live/canvas order and falls back when active tab is hidden", () => {
+      expect(
+        resolveColabOneVisibleComfyTabs({
+          showStudioTab: true,
+          showLiveTab: false,
+        }),
+      ).toEqual(["studio", "canvas"]);
+      expect(
+        resolveColabOneVisibleComfyTabs({
+          showStudioTab: false,
+          showLiveTab: true,
+        }),
+      ).toEqual(["live", "canvas"]);
+      expect(
+        resolveColabOneVisibleComfyTabs({
+          showStudioTab: true,
+          showLiveTab: true,
+        }),
+      ).toEqual(["studio", "live", "canvas"]);
+
+      expect(
+        resolveColabOneDefaultComfyTab({
+          showStudioTab: true,
+          showLiveTab: false,
+        }),
+      ).toBe("studio");
+      expect(
+        resolveColabOneDefaultComfyTab({
+          showStudioTab: false,
+          showLiveTab: true,
+        }),
+      ).toBe("live");
+
+      expect(
+        resolveColabOneActiveComfyTab("canvas", {
+          showStudioTab: true,
+          showLiveTab: true,
+        }),
+      ).toBe("canvas");
+      expect(
+        resolveColabOneActiveComfyTab("live", {
+          showStudioTab: true,
+          showLiveTab: false,
+        }),
+      ).toBe("studio");
+    });
+
+    it("filters built-in workflows in host mode while preserving custom workflows and share mode", () => {
+      const builtinWf = makeWorkflow({
+        id: "builtin-1",
+        source: "builtin",
+      });
+      const customWf = makeWorkflow({
+        id: "custom-1",
+        source: "custom",
+      });
+      const mixed = [builtinWf, customWf];
+
+      expect(filterColabOneVisibleWorkflows(mixed, false, false)).toEqual([
+        customWf,
+      ]);
+      expect(filterColabOneVisibleWorkflows(mixed, true, false)).toEqual(mixed);
+      // Guest share mode always shows explicitly shared workflows even if host hides built-ins.
+      expect(filterColabOneVisibleWorkflows(mixed, false, true)).toEqual(mixed);
+      expect(filterColabOneVisibleWorkflows(undefined, false, false)).toEqual(
+        [],
+      );
     });
   });
 });

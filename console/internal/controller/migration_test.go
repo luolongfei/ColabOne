@@ -919,3 +919,49 @@ func TestControllerMigrationCredentialsOnlyReconcilesOrphanNotificationChannels(
 		t.Fatalf("reloaded notification_settings mismatch: %#v", rns)
 	}
 }
+
+func TestControllerMigrationPreservesComfyUIVisibilitySettings(t *testing.T) {
+	srcDir := t.TempDir()
+	srcVault := NewColabOneMemoryVault()
+	src := NewColabOneController(ColabOneControllerConfig{
+		ConfigDir: srcDir,
+		Vault:     srcVault,
+	})
+	defer src.Close()
+
+	if _, err := src.Command(context.Background(), "settings.save", map[string]any{
+		"comfy_show_studio_tab":        true,
+		"comfy_show_live_tab":          false,
+		"comfy_show_builtin_workflows": true,
+	}); err != nil {
+		t.Fatalf("src settings.save failed: %v", err)
+	}
+
+	payload, err := src.ExportMigrationPayload([]string{migration.ModuleSettings}, "0.1.48", "linux", nil)
+	if err != nil {
+		t.Fatalf("ExportMigrationPayload failed: %v", err)
+	}
+
+	dstDir := t.TempDir()
+	dstVault := NewColabOneMemoryVault()
+	dst := NewColabOneController(ColabOneControllerConfig{
+		ConfigDir: dstDir,
+		Vault:     dstVault,
+	})
+	defer dst.Close()
+
+	if _, err := dst.ApplyMigrationPayload(context.Background(), payload, []string{migration.ModuleSettings}); err != nil {
+		t.Fatalf("ApplyMigrationPayload failed: %v", err)
+	}
+
+	dstSettings := asMap(dst.Snapshot()["settings"])
+	if dstSettings["comfy_show_studio_tab"] != true {
+		t.Fatalf("expected comfy_show_studio_tab=true after migration, got %#v", dstSettings["comfy_show_studio_tab"])
+	}
+	if dstSettings["comfy_show_live_tab"] != false {
+		t.Fatalf("expected comfy_show_live_tab=false after migration, got %#v", dstSettings["comfy_show_live_tab"])
+	}
+	if dstSettings["comfy_show_builtin_workflows"] != true {
+		t.Fatalf("expected comfy_show_builtin_workflows=true after migration, got %#v", dstSettings["comfy_show_builtin_workflows"])
+	}
+}

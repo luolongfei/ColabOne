@@ -136,7 +136,13 @@ function makeMobileWebSnapshot() {
     ],
     tts_engines: [],
     comfy_outputs: [],
-    settings: { gpu: "T4", idle_minutes: 30, locale: "zh-CN" },
+    settings: {
+      gpu: "T4",
+      idle_minutes: 30,
+      locale: "zh-CN",
+      comfy_show_studio_tab: true,
+      comfy_show_builtin_workflows: true,
+    },
     account: {
       logged_in: true,
       email: "alex.developer@example.invalid",

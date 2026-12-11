@@ -1487,6 +1487,9 @@ export interface ColabOneSnapshot {
     release_cu_limit?: number;
     auto_drive: boolean;
     auto_start_public_api?: boolean;
+    comfy_show_studio_tab?: boolean;
+    comfy_show_live_tab?: boolean;
+    comfy_show_builtin_workflows?: boolean;
     download_threads: number;
     assign_max_attempts?: number;
     assign_proxy_enabled?: boolean;
@@ -1625,6 +1628,9 @@ export const createColabOneSnapshot = (): ColabOneSnapshot => ({
     release_cu_limit: COLABONE_DEFAULT_RELEASE_CU_LIMIT,
     auto_drive: true,
     auto_start_public_api: true,
+    comfy_show_studio_tab: false,
+    comfy_show_live_tab: false,
+    comfy_show_builtin_workflows: false,
     download_threads: 16,
     assign_max_attempts: COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS,
     assign_proxy_enabled: false,

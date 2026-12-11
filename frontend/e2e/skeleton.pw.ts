@@ -80,6 +80,8 @@ function baseSnapshot(overrides: Record<string, any> = {}) {
       idle_minutes: 30,
       idle_countdown_seconds: 60,
       auto_drive: true,
+      comfy_show_studio_tab: true,
+      comfy_show_builtin_workflows: true,
       download_threads: 16,
       assign_max_attempts: 30,
     },

@@ -167,6 +167,10 @@ async function mock(page: any, ready = false, path = "/") {
           idle_minutes: 30,
           idle_countdown_seconds: 60,
           auto_drive: true,
+          auto_start_public_api: true,
+          comfy_show_studio_tab: true,
+          comfy_show_live_tab: true,
+          comfy_show_builtin_workflows: true,
           download_threads: 16,
           assign_max_attempts: 30,
         },
@@ -860,6 +864,10 @@ async function mock(page: any, ready = false, path = "/") {
                 "gpu",
                 "idle_minutes",
                 "auto_drive",
+                "auto_start_public_api",
+                "comfy_show_studio_tab",
+                "comfy_show_live_tab",
+                "comfy_show_builtin_workflows",
                 "download_threads",
                 "assign_max_attempts",
               ]) {
@@ -5762,8 +5770,8 @@ test("fullscreen widescreen layout aligns navbar, status bar and cards across al
     overflowX: 0,
     innerWidth: 840,
     centeredDelta: 0,
-    listCount: 8,
-    rowCounts: [4, 7, 5, 4, 1, 1, 3, 1],
+    listCount: 9,
+    rowCounts: [4, 7, 2, 5, 4, 1, 1, 3, 1],
   });
 
   // Verify segmented control icons & labels stay vertically centered inside their pills (Theme + Motion controls)
@@ -14518,4 +14526,239 @@ test("Community hub search automatically recognizes Hugging Face collection URLs
   await expect(searchInput).toHaveValue("");
   await expect(banner).toHaveCount(0);
   await expect(drawer.locator(".co-hub-filter-panel")).toBeVisible();
+});
+
+test("ComfyUI defaults to Native Canvas tab only with built-in workflows hidden, and Settings controls tabs and built-in workflows", async ({
+  page,
+}) => {
+  const comfyCatalog = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
+      "utf8",
+    ),
+  );
+  await mock(page, true);
+  await page.evaluate((cat) => {
+    const state = (window as any).__state;
+    state.workflows = cat.templates;
+    state.tts_engines = cat.tts_engines;
+    // Simulate real production defaults (and legacy upgrades missing these keys).
+    state.settings.comfy_show_studio_tab = false;
+    state.settings.comfy_show_live_tab = false;
+    state.settings.comfy_show_builtin_workflows = false;
+  }, comfyCatalog);
+
+  // 1. Default ComfyUI view shows ONLY the Native Canvas tab (no Workflow Studio, no Live Studio, no built-in cards).
+  await navItem(page, "ComfyUI").click();
+  await expect(
+    page.getByRole("heading", { name: "ComfyUI 工作流引擎", exact: true }),
+  ).toBeVisible();
+  const comfyTabs = page.locator(".co-comfy-tabs .ant-tabs-tab");
+  await expect(comfyTabs).toHaveCount(1);
+  await expect(comfyTabs.first()).toContainText("原生画布");
+  await expect(page.locator(".co-comfy-canvas-section")).toBeVisible();
+  await expect(page.locator(".co-comfy-canvas-dev-tip")).toHaveCount(0);
+  await expect(page.locator(".co-comfy-workflow-list")).toHaveCount(0);
+
+  // 2. Settings exposes ComfyUI Workspace section with all 3 toggles off by default.
+  await navItem(page, "设置").click();
+  const comfySection = page.getByTestId("settings-comfyui-section");
+  await expect(comfySection).toBeVisible();
+  const studioSwitch = page.getByTestId("settings-comfy-studio-tab-switch");
+  const builtinSwitch = page.getByTestId(
+    "settings-comfy-builtin-workflows-switch",
+  );
+  const liveSwitch = page.getByTestId("settings-comfy-live-tab-switch");
+  await expect(studioSwitch).toHaveAttribute("aria-checked", "false");
+  await expect(builtinSwitch).toHaveAttribute("aria-checked", "false");
+  await expect(liveSwitch).toHaveAttribute("aria-checked", "false");
+
+  // 3. Enabling Workflow Studio tab alone keeps built-in workflows hidden and renders empty state with Settings shortcut.
+  await studioSwitch.click();
+  await expect(studioSwitch).toHaveAttribute("aria-checked", "true");
+  await expect(builtinSwitch).toHaveAttribute("aria-checked", "false");
+
+  await navItem(page, "ComfyUI").click();
+  await expect(comfyTabs).toHaveCount(2);
+  await expect(comfyTabs.nth(0)).toContainText("工作流工坊");
+  await expect(comfyTabs.nth(1)).toContainText("原生画布");
+  await expect(page.getByTestId("comfy-studio-empty-card")).toBeVisible();
+  await expect(page.locator(".co-comfy-count-tag")).toContainText("0 个工作流");
+  await expect(page.locator(".co-comfy-workflow-list")).toHaveCount(0);
+
+  // Clicking the Settings link inside empty state jumps straight to Settings.
+  await page.getByTestId("comfy-empty-open-settings-btn").click();
+  await expect(comfySection).toBeVisible();
+
+  // 4. Enabling built-in workflows reveals all 4 built-in entries in Workflow Studio.
+  await builtinSwitch.click();
+  await expect(builtinSwitch).toHaveAttribute("aria-checked", "true");
+
+  await navItem(page, "ComfyUI").click();
+  const cards = page.locator(".co-comfy-workflow-list .co-comfy-workflow-item");
+  await expect(cards).toHaveCount(4);
+  await expect(page.locator(".co-comfy-count-tag")).toContainText("4 个工作流");
+
+  // 5. Importing a custom workflow and hiding built-ins preserves ONLY the custom workflow.
+  await page.evaluate(() => {
+    const state = (window as any).__state;
+    state.workflows = [
+      ...state.workflows,
+      {
+        id: "custom-user-wf",
+        name: "自定义文生图",
+        description: "用户导入的测试工作流",
+        source: "custom",
+        node_count: 3,
+        fields: [],
+      },
+    ];
+  });
+  await navItem(page, "设置").click();
+  await builtinSwitch.click();
+  await expect(builtinSwitch).toHaveAttribute("aria-checked", "false");
+
+  await navItem(page, "ComfyUI").click();
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toContainText("自定义文生图");
+
+  // 6. Hiding Workflow Studio tab falls back to Native Canvas; turning on built-in workflows while Studio tab is off auto-enables Studio tab too.
+  await navItem(page, "设置").click();
+  await studioSwitch.click();
+  await expect(studioSwitch).toHaveAttribute("aria-checked", "false");
+
+  await navItem(page, "ComfyUI").click();
+  await expect(comfyTabs).toHaveCount(1);
+  await expect(comfyTabs.first()).toContainText("原生画布");
+
+  await navItem(page, "设置").click();
+  await builtinSwitch.click();
+  await expect(builtinSwitch).toHaveAttribute("aria-checked", "true");
+  await expect(studioSwitch).toHaveAttribute("aria-checked", "true");
+
+  // Hiding Studio tab while built-ins remain enabled shows the helper tag in Settings.
+  await studioSwitch.click();
+  await expect(studioSwitch).toHaveAttribute("aria-checked", "false");
+  await expect(builtinSwitch).toHaveAttribute("aria-checked", "true");
+  await expect(
+    page.getByTestId("settings-comfy-builtin-need-studio-tag"),
+  ).toBeVisible();
+
+  // 7. Live Studio tab toggle adds and removes the Live Studio tab cleanly.
+  await liveSwitch.click();
+  await expect(liveSwitch).toHaveAttribute("aria-checked", "true");
+
+  await navItem(page, "ComfyUI").click();
+  await expect(comfyTabs).toHaveCount(2);
+  await expect(comfyTabs.nth(0)).toContainText("实时演播");
+  await expect(comfyTabs.nth(1)).toContainText("原生画布");
+
+  await navItem(page, "设置").click();
+  await liveSwitch.click();
+  await expect(liveSwitch).toHaveAttribute("aria-checked", "false");
+
+  await navItem(page, "ComfyUI").click();
+  await expect(comfyTabs).toHaveCount(1);
+  await expect(comfyTabs.first()).toContainText("原生画布");
+});
+
+test("ComfyUI with hidden built-ins preserves imported workflow drawer and historical output config reuse across snapshot polls", async ({
+  page,
+}) => {
+  const comfyCatalog = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
+      "utf8",
+    ),
+  );
+  await mock(page, true);
+  await page.evaluate((cat) => {
+    const state = (window as any).__state;
+    state.workflows = cat.templates;
+    state.tts_engines = cat.tts_engines;
+    state.settings.comfy_show_studio_tab = true;
+    state.settings.comfy_show_live_tab = false;
+    state.settings.comfy_show_builtin_workflows = false;
+    state.comfy_outputs = [
+      {
+        id: "out-hist-dh-1",
+        task_id: "task-hist-dh-1",
+        workflow_id: "digital-human-infinitetalk",
+        workflow_name: "口播数字人 · 长视频推荐版",
+        filename: "hist_dh.mp4",
+        kind: "video",
+        mime: "video/mp4",
+        size: 1024,
+        created_at: 1730000000,
+        engine: "infinitetalk",
+        gpu_name: "NVIDIA T4",
+        elapsed_seconds: 12,
+        run_config: {
+          workflow_id: "digital-human-infinitetalk",
+          workflow_name: "口播数字人 · 长视频推荐版",
+          engine: "infinitetalk",
+          gpu_name: "NVIDIA T4",
+          params: {
+            "pipeline.script_text": "历史口播复现文案",
+          },
+        },
+      },
+    ];
+  }, comfyCatalog);
+
+  await navItem(page, "ComfyUI").click();
+  await expect(page.getByTestId("comfy-studio-empty-card")).toBeVisible();
+
+  // 1. Import first custom workflow while built-ins are hidden -> drawer opens and survives polls.
+  await page.getByRole("button", { name: "导入工作流 JSON", exact: true }).click();
+  const modal = page.locator(".ant-modal-content:visible");
+  await modal.getByLabel("工作流名称").fill("仅自定义导入");
+  await modal.getByLabel("API 工作流 JSON").fill(
+    JSON.stringify({
+      "6": {
+        class_type: "CLIPTextEncode",
+        inputs: { text: "sunrise over mountains" },
+      },
+    }),
+  );
+  await modal.getByRole("button", { name: "导入工作流", exact: true }).click();
+  const paramDrawer = page.locator(
+    ".co-comfy-param-drawer-root .ant-drawer-content",
+  );
+  await expect(paramDrawer).toBeVisible();
+  await expect(paramDrawer).toContainText("仅自定义导入");
+  // Wait past a snapshot poll cycle and ensure the drawer stays open.
+  await page.waitForTimeout(1800);
+  await expect(paramDrawer).toBeVisible();
+  await expect(paramDrawer).toContainText("仅自定义导入");
+  await page.keyboard.press("Escape");
+  await expect(paramDrawer).toBeHidden();
+
+  // 2. Reuse run config from a historical built-in digital human output while built-ins remain hidden.
+  await page.locator(".co-comfy-outputs-trigger").click();
+  const outputsDrawer = page.locator(
+    ".co-comfy-outputs-drawer-root .ant-drawer-content",
+  );
+  await expect(outputsDrawer).toBeVisible();
+  await outputsDrawer
+    .getByRole("button", { name: /来源与配置/ })
+    .first()
+    .click();
+  await outputsDrawer
+    .getByTestId("comfy-output-view-config-btn")
+    .first()
+    .click();
+  const configModal = page.locator(".ant-modal-content:visible");
+  await expect(configModal).toBeVisible();
+  await configModal.getByTestId("comfy-output-config-modal-reuse").click();
+
+  await expect(paramDrawer).toBeVisible();
+  await expect(
+    paramDrawer.getByTestId("comfy-digital-human-engine-switcher"),
+  ).toBeVisible();
+  await page.waitForTimeout(1800);
+  await expect(paramDrawer).toBeVisible();
+  await expect(
+    paramDrawer.getByTestId("comfy-digital-human-engine-switcher"),
+  ).toBeVisible();
 });

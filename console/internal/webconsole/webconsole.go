@@ -3221,7 +3221,11 @@ func sanitizeWebSettingsSavePayload(payload map[string]any) (map[string]any, boo
 			"assign_max_attempts",
 			"assign_proxy_enabled":
 			clean[k] = v
-		case "allow_share_host_ai_keys":
+		case "allow_share_host_ai_keys",
+			"auto_start_public_api",
+			"comfy_show_studio_tab",
+			"comfy_show_live_tab",
+			"comfy_show_builtin_workflows":
 			b, isBool := v.(bool)
 			if !isBool {
 				return nil, false

@@ -3166,3 +3166,51 @@ export function resolveColabOneDraftAudienceFromModelLibrary(
   }
   return null;
 }
+
+export type ColabOneComfyTabKey = "studio" | "live" | "canvas";
+
+export interface ColabOneComfyVisibilityOptions {
+  showStudioTab?: boolean;
+  showLiveTab?: boolean;
+  showBuiltinWorkflows?: boolean;
+}
+
+export function resolveColabOneVisibleComfyTabs(
+  options?: ColabOneComfyVisibilityOptions | null,
+): ColabOneComfyTabKey[] {
+  const tabs: ColabOneComfyTabKey[] = [];
+  if (options?.showStudioTab === true) {
+    tabs.push("studio");
+  }
+  if (options?.showLiveTab === true) {
+    tabs.push("live");
+  }
+  tabs.push("canvas");
+  return tabs;
+}
+
+export function resolveColabOneDefaultComfyTab(
+  options?: ColabOneComfyVisibilityOptions | null,
+): ColabOneComfyTabKey {
+  return resolveColabOneVisibleComfyTabs(options)[0] ?? "canvas";
+}
+
+export function resolveColabOneActiveComfyTab(
+  currentTab: ColabOneComfyTabKey,
+  options?: ColabOneComfyVisibilityOptions | null,
+): ColabOneComfyTabKey {
+  const visible = resolveColabOneVisibleComfyTabs(options);
+  return visible.includes(currentTab) ? currentTab : (visible[0] ?? "canvas");
+}
+
+export function filterColabOneVisibleWorkflows(
+  workflows: readonly WorkflowTemplate[] | null | undefined,
+  showBuiltinWorkflows: boolean,
+  isShareMode = false,
+): WorkflowTemplate[] {
+  const list = Array.isArray(workflows) ? workflows : [];
+  if (isShareMode || showBuiltinWorkflows) {
+    return list.slice();
+  }
+  return list.filter((wf) => wf.source !== "builtin");
+}

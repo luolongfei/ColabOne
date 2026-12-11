@@ -1377,6 +1377,8 @@ export const koKRMessages: ColabOneMessages = {
   // ComfyUI Page
   "comfy.subtitle":
     "원격 GPU에서 워크플로를 간편한 폼으로 바로 실행하거나, 보안 터널을 통해 전체 네이티브 노드 캔버스를 열 수 있습니다.",
+  "comfy.subtitleCanvasOnly":
+    "원격 GPU에서 ComfyUI 엔진을 시작하고 보안 터널을 통해 전체 네이티브 노드 캔버스를 열 수 있습니다.",
   "comfy.engineStatusAria": "ComfyUI 엔진 상태",
   "comfy.engineTitle": "ComfyUI 워크플로 엔진",
   "comfy.tagStopped": "중지됨",
@@ -1423,6 +1425,9 @@ export const koKRMessages: ColabOneMessages = {
   "comfy.emptyWorkflows": "텅 비었어요",
   "comfy.emptyWorkflowsDesc":
     "ComfyUI의 'Save (API Format)' JSON을 가져오면 원클릭 폼이 자동 생성됩니다. GPU 시작 전에도 오프라인으로 관리할 수 있습니다.",
+  "comfy.emptyWorkflowsHiddenBuiltinsDesc":
+    "ComfyUI의 'Save (API Format)' JSON을 가져오면 원클릭 폼이 자동 생성됩니다. 기본 내장 워크플로는 기본적으로 숨겨져 있으며 '설정'에서 켤 수 있습니다.",
+  "comfy.enableBuiltinInSettings": "'설정'에서 내장 워크플로 켜기",
   "comfy.goCanvasBuild": "네이티브 캔버스에서 만들기",
   "comfy.importedListTitle": "가져온 워크플로",
   "comfy.workflowListAria": "워크플로 목록",
@@ -2595,6 +2600,17 @@ export const koKRMessages: ColabOneMessages = {
   "settings.autoStartPublicApiLabel": "모델 로드 후 외부 API 자동 시작",
   "settings.autoStartPublicApiDesc":
     "모델 로드가 완료되면 외부 API 게이트웨이와 고정 도메인 Cloudflare 터널을 자동으로 시작합니다(도메인 및 터널 토큰 사전 설정 필요). 수동으로 중지한 경우에는 자동 재시작하지 않습니다",
+  "settings.sectionComfyUI": "ComfyUI 워크스페이스",
+  "settings.comfyShowStudioTabLabel": "'워크플로 스튜디오' 탭 표시",
+  "settings.comfyShowStudioTabDesc":
+    "ComfyUI 페이지에 '워크플로 스튜디오' 탭을 표시하여 API JSON 폼 실행, 결과물 보기, 워크플로 공유 기능을 사용합니다. 끄면 기본적으로 '네이티브 캔버스'만 표시됩니다.",
+  "settings.comfyShowBuiltinWorkflowsLabel": "내장 워크플로 표시",
+  "settings.comfyShowBuiltinWorkflowsDesc":
+    "'워크플로 스튜디오'에 기본 내장 워크플로(토킹 디지털 휴먼, AI 모델 의상 피팅, 2D 애니메이션 스튜디오, 만능 음성 추출)를 표시합니다. 끄면 직접 가져온 워크플로만 표시됩니다.",
+  "settings.comfyBuiltinNeedStudioTag": "워크플로 스튜디오 켜기 필요",
+  "settings.comfyShowLiveTabLabel": "'라이브 스튜디오' 탭 표시",
+  "settings.comfyShowLiveTabDesc":
+    "ComfyUI 페이지에 '라이브 스튜디오' 탭을 표시하여 디지털 휴먼 실시간 오디오/비디오 스트리밍을 사용합니다.",
   "settings.assignMaxAttemptsLabel": "GPU 할당 재시도 정책",
   "settings.assignMaxAttemptsAria": "GPU 할당 최대 시도 횟수",
   "settings.assignRetryModeAria": "GPU 할당 재시도 모드",

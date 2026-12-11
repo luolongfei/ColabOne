@@ -279,6 +279,7 @@ import {
   buildColabOneWorkflowOverrides,
   defaultFieldValues,
   extractPublicHost,
+  filterColabOneVisibleWorkflows,
   formatColabOneComfyByteSize,
   formatOutputCU,
   formatOutputCUExact,
@@ -308,6 +309,8 @@ import {
   reconcileColabOneFashionPhotoList,
   remapColabOnePresetPromptFieldsForLocale,
   resolveColabOneAudioSource,
+  resolveColabOneActiveComfyTab,
+  resolveColabOneDefaultComfyTab,
   resolveColabOneDigitalHumanGpuContext,
   resolveColabOneDraftAudienceFromModelLibrary,
   resolveColabOneFallbackVoicePreset,
@@ -319,6 +322,7 @@ import {
   resolveColabOneSiblingVoicePresetsForPrefetch,
   resolveColabOneVoicePresetPrefetchGroupIds,
   resolveColabOneVoicePreviewDefaultText,
+  resolveColabOneVisibleComfyTabs,
   resolveSelectedTtsEngine,
   serializeColabOneFashionPhotoMeta,
   serializeColabOneFashionPoseShots,
@@ -326,6 +330,7 @@ import {
   verifyAndDecodeColabOneBase64AudioUrl,
   workflowModelsTotalBytes,
   writeColabOnePreferredDigitalHumanEngine,
+  type ColabOneComfyTabKey,
   type ColabOneFashionPhotoGroupKind,
   type ColabOneStudioWorkflowEntry,
   type ColabOneWorkflowSpecBadge,
@@ -419,7 +424,26 @@ const shareCanAutoRelease = computed(() =>
   Boolean(isShareMode.value && shareMeta.value?.can_auto_release),
 );
 
-const activeTab = ref<"studio" | "live" | "canvas">("studio");
+const showStudioTab = computed(() =>
+  Boolean(props.state.settings?.comfy_show_studio_tab),
+);
+const showLiveTab = computed(() =>
+  Boolean(props.state.settings?.comfy_show_live_tab),
+);
+const showBuiltinWorkflows = computed(() =>
+  Boolean(props.state.settings?.comfy_show_builtin_workflows),
+);
+const comfyTabVisibility = computed(() => ({
+  showStudioTab: showStudioTab.value,
+  showLiveTab: showLiveTab.value,
+}));
+const visibleComfyTabs = computed(() =>
+  resolveColabOneVisibleComfyTabs(comfyTabVisibility.value),
+);
+const userSelectedComfyTab = ref(false);
+const activeTab = ref<ColabOneComfyTabKey>(
+  resolveColabOneDefaultComfyTab(comfyTabVisibility.value),
+);
 const deleteConfirmWorkflowId = ref("");
 const tabsWrapRef = ref<HTMLElement | null>(null);
 const busy = ref(false);
@@ -884,6 +908,19 @@ const comfyTaskDownloadSummary = computed(() => {
 
 // Workflow Studio & Drawer state
 const workflows = computed(() => props.state.workflows || []);
+const visibleStudioWorkflows = computed(() =>
+  filterColabOneVisibleWorkflows(
+    workflows.value,
+    showBuiltinWorkflows.value,
+    isShareMode.value,
+  ),
+);
+const hasHiddenBuiltinWorkflows = computed(
+  () =>
+    !isShareMode.value &&
+    !showBuiltinWorkflows.value &&
+    workflows.value.some((w) => w.source === "builtin"),
+);
 const ttsEngines = computed<ComfyTtsEngineSpec[]>(
   () => props.state.tts_engines || [],
 );
@@ -895,11 +932,14 @@ const selectedWorkflow = computed(() =>
 const workflowNeedsComfyServer = computed(
   () => selectedWorkflow.value?.pipeline?.video_backend !== "longcat_avatar_native",
 );
-const studioEntries = computed(() =>
+const allStudioEntries = computed(() =>
   buildColabOneStudioWorkflowEntries(workflows.value),
 );
+const studioEntries = computed(() =>
+  buildColabOneStudioWorkflowEntries(visibleStudioWorkflows.value),
+);
 const builtinDigitalHumanGroup = computed(
-  () => studioEntries.value.find((entry) => entry.isGroup) ?? null,
+  () => allStudioEntries.value.find((entry) => entry.isGroup) ?? null,
 );
 const activeDigitalHumanGroup = computed(() =>
   builtinDigitalHumanGroup.value &&
@@ -7943,32 +7983,56 @@ function revokeAllLocalPreviews() {
   localPreviews.value = {};
 }
 
+function pickFallbackStudioWorkflowId(list: readonly WorkflowTemplate[]): string {
+  if (!list.length) return "";
+  if (
+    builtinDigitalHumanGroup.value &&
+    isColabOneBuiltinDigitalHumanWorkflow(list[0])
+  ) {
+    return digitalHumanSelection.value.workflowId || list[0].id;
+  }
+  return list[0].id;
+}
+
 watch(
-  workflows,
+  visibleStudioWorkflows,
   (list) => {
-    if (!list.length) {
-      selectedWorkflowId.value = "";
-      paramDrawerOpen.value = false;
-      return;
-    }
-    if (
-      pendingWorkflowId.value &&
-      list.some((w) => w.id === pendingWorkflowId.value)
-    ) {
-      selectedWorkflowId.value = pendingWorkflowId.value;
-      pendingWorkflowId.value = "";
-      return;
-    }
-    if (!list.some((w) => w.id === selectedWorkflowId.value)) {
-      if (
-        builtinDigitalHumanGroup.value &&
-        isColabOneBuiltinDigitalHumanWorkflow(list[0])
-      ) {
-        selectedWorkflowId.value =
-          digitalHumanSelection.value.workflowId || list[0].id;
-      } else {
-        selectedWorkflowId.value = list[0].id;
+    if (pendingWorkflowId.value) {
+      if (list.some((w) => w.id === pendingWorkflowId.value)) {
+        selectedWorkflowId.value = pendingWorkflowId.value;
+        pendingWorkflowId.value = "";
+        return;
       }
+      if (selectedWorkflowId.value === pendingWorkflowId.value) {
+        // Wait for the post-import snapshot sync instead of clobbering the newly imported workflow.
+        return;
+      }
+    }
+
+    // When the parameter drawer is already open (e.g. reusing run config from a historical output
+    // of a hidden built-in workflow), keep it open across periodic polls as long as the workflow
+    // still exists in the full catalog. Explicit visibility toggles are handled separately.
+    if (
+      paramDrawerOpen.value &&
+      selectedWorkflowId.value &&
+      workflows.value.some((w) => w.id === selectedWorkflowId.value)
+    ) {
+      return;
+    }
+
+    if (!list.length) {
+      if (paramDrawerOpen.value) {
+        closeStudioOverlays(false);
+      }
+      selectedWorkflowId.value = "";
+      return;
+    }
+
+    if (!list.some((w) => w.id === selectedWorkflowId.value)) {
+      if (paramDrawerOpen.value) {
+        closeStudioOverlays(false);
+      }
+      selectedWorkflowId.value = pickFallbackStudioWorkflowId(list);
     }
   },
   { immediate: true },
@@ -13604,14 +13668,77 @@ watch(
   { deep: true },
 );
 
-function onTabChange(key: string | number) {
-  if (key === "canvas") {
-    activeTab.value = "canvas";
-  } else if (key === "live") {
-    activeTab.value = "live";
-  } else {
-    activeTab.value = "studio";
+function closeStudioOverlays(includeStudioOnly: boolean) {
+  if (paramDrawerOpen.value) {
+    closeParamDrawer();
   }
+  modelStudioOpen.value = false;
+  animeCastStudioOpen.value = false;
+  animeStoryboardOpen.value = false;
+  pediatricPose3dGuardModalOpen.value = false;
+  aiProviderModalOpen.value = false;
+  presetsPopoverOpen.value = false;
+  savePresetModalOpen.value = false;
+  drawerQueuePopoverOpen.value = false;
+  if (includeStudioOnly) {
+    importOpen.value = false;
+    importDragging.value = false;
+    audioLibraryModalOpen.value = false;
+    deleteConfirmWorkflowId.value = "";
+  }
+}
+
+watch(
+  () => props.loading,
+  (nowLoading, wasLoading) => {
+    if (wasLoading && !nowLoading && !userSelectedComfyTab.value) {
+      activeTab.value = resolveColabOneDefaultComfyTab(
+        comfyTabVisibility.value,
+      );
+    }
+  },
+);
+
+watch(showBuiltinWorkflows, (visible, prevVisible) => {
+  if (prevVisible === true && !visible && !isShareMode.value) {
+    if (selectedWorkflow.value?.source === "builtin") {
+      closeStudioOverlays(false);
+      selectedWorkflowId.value = pickFallbackStudioWorkflowId(
+        visibleStudioWorkflows.value,
+      );
+    }
+  }
+});
+
+watch(
+  [showStudioTab, showLiveTab],
+  ([studioVisible], prev) => {
+    const resolved = resolveColabOneActiveComfyTab(
+      activeTab.value,
+      comfyTabVisibility.value,
+    );
+    if (activeTab.value !== resolved) {
+      activeTab.value = resolved;
+    }
+    if (prev?.[0] === true && !studioVisible && !isShareMode.value) {
+      closeStudioOverlays(true);
+    }
+  },
+  { immediate: true },
+);
+
+function onTabChange(key: string | number) {
+  const candidate: ColabOneComfyTabKey =
+    key === "canvas" ? "canvas" : key === "live" ? "live" : "studio";
+  if (visibleComfyTabs.value.includes(candidate)) {
+    userSelectedComfyTab.value = true;
+    activeTab.value = candidate;
+    return;
+  }
+  activeTab.value = resolveColabOneActiveComfyTab(
+    activeTab.value,
+    comfyTabVisibility.value,
+  );
 }
 
 const liveStudioRunning = computed(
@@ -14114,7 +14241,9 @@ defineExpose({
       <div>
         <h1 class="co-page-title">ComfyUI</h1>
         <p class="co-page-subtitle">
-          {{ t("comfy.subtitle") }}
+          {{
+            showStudioTab ? t("comfy.subtitle") : t("comfy.subtitleCanvasOnly")
+          }}
         </p>
       </div>
     </div>
@@ -15169,7 +15298,7 @@ defineExpose({
         @update:active-key="onTabChange"
       >
         <!-- TAB 1: Workflow Studio -->
-        <ATabPane key="studio">
+        <ATabPane v-if="showStudioTab" key="studio">
           <template #tab>
             <span class="co-comfy-tab-label">
               <PhSlidersHorizontal :size="16" />
@@ -15348,7 +15477,7 @@ defineExpose({
 
             <!-- Initial Cold-Start Skeleton -->
             <div
-              v-if="props.loading && !workflows.length"
+              v-if="props.loading && !studioEntries.length"
               class="co-comfy-workflow-list"
               role="status"
               aria-busy="true"
@@ -15425,8 +15554,9 @@ defineExpose({
 
             <!-- Empty state when no workflows exist -->
             <ACard
-              v-else-if="!workflows.length"
+              v-else-if="!studioEntries.length"
               class="co-comfy-card co-comfy-empty-card"
+              data-testid="comfy-studio-empty-card"
             >
               <AEmpty :description="t('comfy.emptyWorkflows')">
                 <template #image>
@@ -15435,7 +15565,11 @@ defineExpose({
                   </div>
                 </template>
                 <p class="co-comfy-empty-copy">
-                  {{ t("comfy.emptyWorkflowsDesc") }}
+                  {{
+                    hasHiddenBuiltinWorkflows
+                      ? t("comfy.emptyWorkflowsHiddenBuiltinsDesc")
+                      : t("comfy.emptyWorkflowsDesc")
+                  }}
                 </p>
                 <ASpace wrap :size="10" class="co-comfy-empty-actions">
                   <AButton
@@ -15446,10 +15580,18 @@ defineExpose({
                     {{ t("comfy.importBtnShort") }}
                   </AButton>
                   <AButton
-                    @click="activeTab = 'canvas'"
+                    @click="onTabChange('canvas')"
                   >
                     <template #icon><PhGraph :size="15" /></template>
                     {{ t("comfy.goCanvasBuild") }}
+                  </AButton>
+                  <AButton
+                    v-if="hasHiddenBuiltinWorkflows"
+                    type="link"
+                    data-testid="comfy-empty-open-settings-btn"
+                    @click="emit('settings')"
+                  >
+                    {{ t("comfy.enableBuiltinInSettings") }}
                   </AButton>
                 </ASpace>
               </AEmpty>
@@ -15786,7 +15928,7 @@ defineExpose({
         </ATabPane>
 
         <!-- TAB 2: Live Studio -->
-        <ATabPane key="live">
+        <ATabPane v-if="showLiveTab" key="live">
           <template #tab>
             <span class="co-comfy-tab-label">
               <PhBroadcast :size="16" />
@@ -15808,7 +15950,7 @@ defineExpose({
             @clearError="emit('clearError')"
             @sync="emit('sync')"
             @upgrade="emit('upgrade')"
-            @open-canvas-tab="activeTab = 'canvas'"
+            @open-canvas-tab="onTabChange('canvas')"
           />
         </ATabPane>
 
@@ -16202,6 +16344,7 @@ defineExpose({
 
                 <!-- Dev Mode Save (API Format) Guidance -->
                 <AAlert
+                  v-if="showStudioTab"
                   type="info"
                   show-icon
                   class="co-comfy-canvas-dev-tip"
@@ -16219,7 +16362,7 @@ defineExpose({
                       size="small"
                       class="co-inline-link co-comfy-tip-link"
                       @click="
-                        activeTab = 'studio';
+                        onTabChange('studio');
                         openImportModal();
                       "
                     >

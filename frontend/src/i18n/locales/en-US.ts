@@ -1388,6 +1388,8 @@ export const enUSMessages: ColabOneMessages = {
   // ComfyUI Page
   "comfy.subtitle":
     "Run ComfyUI workflows as simple forms on your remote GPU, or open the full native node canvas over a secure tunnel.",
+  "comfy.subtitleCanvasOnly":
+    "Start the ComfyUI engine on your remote GPU and open the full native node canvas over a secure tunnel.",
   "comfy.engineStatusAria": "ComfyUI engine status",
   "comfy.engineTitle": "ComfyUI Workflow Engine",
   "comfy.tagStopped": "Stopped",
@@ -1438,6 +1440,9 @@ export const enUSMessages: ColabOneMessages = {
   "comfy.emptyWorkflows": "All empty here",
   "comfy.emptyWorkflowsDesc":
     "Import any ComfyUI \"Save (API Format)\" JSON to generate a one-click form — works offline even before starting a GPU.",
+  "comfy.emptyWorkflowsHiddenBuiltinsDesc":
+    "Import any ComfyUI \"Save (API Format)\" JSON to generate a one-click form. Built-in workflows are hidden by default and can be enabled in Settings.",
+  "comfy.enableBuiltinInSettings": "Enable built-in workflows in Settings",
   "comfy.goCanvasBuild": "Build in Native Canvas",
   "comfy.importedListTitle": "Workflows",
   "comfy.workflowListAria": "Workflow list",
@@ -2612,6 +2617,17 @@ export const enUSMessages: ColabOneMessages = {
   "settings.autoStartPublicApiLabel": "Auto-Start Public API After Model Load",
   "settings.autoStartPublicApiDesc":
     "Automatically start the Public API gateway and Cloudflare Tunnel once a model finishes loading (requires saved domain & tunnel token); manually stopping the service will not auto-restart it",
+  "settings.sectionComfyUI": "ComfyUI Workspace",
+  "settings.comfyShowStudioTabLabel": "Show Workflow Studio tab",
+  "settings.comfyShowStudioTabDesc":
+    "Display the Workflow Studio tab on the ComfyUI page to run imported API JSON forms, browse outputs, and share workflows. When off, only Native Canvas is shown by default.",
+  "settings.comfyShowBuiltinWorkflowsLabel": "Show built-in workflows",
+  "settings.comfyShowBuiltinWorkflowsDesc":
+    "Show bundled workflows in Workflow Studio (Talking Digital Human, AI Fashion Try-On, 2D Anime Studio, Universal Audio Extraction). When off, only your imported workflows are listed.",
+  "settings.comfyBuiltinNeedStudioTag": "Requires Workflow Studio",
+  "settings.comfyShowLiveTabLabel": "Show Live Studio tab",
+  "settings.comfyShowLiveTabDesc":
+    "Display the Live Studio tab on the ComfyUI page for real-time digital human audio/video streaming.",
   "settings.assignMaxAttemptsLabel": "GPU Allocation Retry Policy",
   "settings.assignMaxAttemptsAria": "Maximum GPU allocation attempts",
   "settings.assignRetryModeAria": "GPU allocation retry mode",

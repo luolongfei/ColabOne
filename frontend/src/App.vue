@@ -80,6 +80,7 @@ import {
   PhAppWindow,
   PhArrowSquareOut,
   PhArrowsClockwise,
+  PhBroadcast,
   PhCaretDown,
   PhCaretRight,
   PhCaretUp,
@@ -1800,6 +1801,9 @@ const form = ref({
   release_cu_limit: COLABONE_DEFAULT_RELEASE_CU_LIMIT as number,
   auto_drive: true,
   auto_start_public_api: true,
+  comfy_show_studio_tab: false,
+  comfy_show_live_tab: false,
+  comfy_show_builtin_workflows: false,
   download_threads: 16,
   assign_max_attempts: COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS as number,
   assign_proxy_enabled: false,
@@ -2878,6 +2882,9 @@ const SYNCED_SETTING_KEYS = [
   "release_cu_limit",
   "auto_drive",
   "auto_start_public_api",
+  "comfy_show_studio_tab",
+  "comfy_show_live_tab",
+  "comfy_show_builtin_workflows",
   "download_threads",
   "assign_max_attempts",
   "assign_proxy_enabled",
@@ -3987,6 +3994,80 @@ async function onAutoStartPublicApiChange(raw: unknown) {
   }
 }
 
+async function saveComfyVisibilityToggle(
+  updates: Partial<{
+    comfy_show_studio_tab: boolean;
+    comfy_show_live_tab: boolean;
+    comfy_show_builtin_workflows: boolean;
+  }>,
+  dedupeKey: string,
+) {
+  const keys = Object.keys(updates) as Array<keyof typeof updates>;
+  if (!keys.length) return;
+  const previous: Partial<typeof updates> = {};
+  for (const key of keys) {
+    previous[key] = form.value[key];
+    const nextVal = Boolean(updates[key]);
+    form.value[key] = nextVal;
+    lastSyncedSettings[key] = nextVal;
+  }
+  beginPendingSetting(keys);
+  try {
+    const res = await act("settings.save", updates, { skipSync: true });
+    if (res) {
+      if (state.value.settings) {
+        for (const key of keys) {
+          state.value.settings[key] = Boolean(updates[key]);
+        }
+        lastSnapshotRaw = null;
+      }
+      notify(t("device.toastSettingsSaved"), "success", dedupeKey);
+    } else {
+      for (const key of keys) {
+        const nextVal = Boolean(updates[key]);
+        if (form.value[key] === nextVal) {
+          form.value[key] = Boolean(previous[key]);
+        }
+        if (lastSyncedSettings[key] === nextVal) {
+          lastSyncedSettings[key] = Boolean(previous[key]);
+        }
+      }
+    }
+  } finally {
+    const synced = await syncSnapshotQuietly();
+    endPendingSetting(keys, synced);
+  }
+}
+
+function onComfyShowStudioTabChange(raw: unknown) {
+  return saveComfyVisibilityToggle(
+    { comfy_show_studio_tab: Boolean(raw) },
+    "setting-comfy-show-studio-tab",
+  );
+}
+
+function onComfyShowBuiltinWorkflowsChange(raw: unknown) {
+  const next = Boolean(raw);
+  const updates: {
+    comfy_show_builtin_workflows: boolean;
+    comfy_show_studio_tab?: boolean;
+  } = { comfy_show_builtin_workflows: next };
+  if (next && !form.value.comfy_show_studio_tab) {
+    updates.comfy_show_studio_tab = true;
+  }
+  return saveComfyVisibilityToggle(
+    updates,
+    "setting-comfy-show-builtin-workflows",
+  );
+}
+
+function onComfyShowLiveTabChange(raw: unknown) {
+  return saveComfyVisibilityToggle(
+    { comfy_show_live_tab: Boolean(raw) },
+    "setting-comfy-show-live-tab",
+  );
+}
+
 let lastAppearancePointer: { x: number; y: number; at: number } | null = null;
 
 function rememberAppearancePointer(event: PointerEvent | MouseEvent) {
@@ -4400,6 +4481,9 @@ async function save() {
     release_cu_limit: effectiveCuLimit,
     auto_drive: form.value.auto_drive,
     auto_start_public_api: form.value.auto_start_public_api,
+    comfy_show_studio_tab: form.value.comfy_show_studio_tab,
+    comfy_show_live_tab: form.value.comfy_show_live_tab,
+    comfy_show_builtin_workflows: form.value.comfy_show_builtin_workflows,
     download_threads: form.value.download_threads,
     assign_max_attempts: form.value.assign_max_attempts,
   };
@@ -4413,6 +4497,9 @@ async function save() {
     "release_cu_limit",
     "auto_drive",
     "auto_start_public_api",
+    "comfy_show_studio_tab",
+    "comfy_show_live_tab",
+    "comfy_show_builtin_workflows",
     "download_threads",
     "assign_max_attempts",
   ];
@@ -4428,6 +4515,10 @@ async function save() {
         release_mode: effectiveReleaseMode,
         release_cu_limit: effectiveCuLimit,
         auto_drive: form.value.auto_drive,
+        auto_start_public_api: form.value.auto_start_public_api,
+        comfy_show_studio_tab: form.value.comfy_show_studio_tab,
+        comfy_show_live_tab: form.value.comfy_show_live_tab,
+        comfy_show_builtin_workflows: form.value.comfy_show_builtin_workflows,
         download_threads: form.value.download_threads,
         assign_max_attempts: form.value.assign_max_attempts,
       };
@@ -9713,6 +9804,144 @@ onUnmounted(() => {
                   </div>
                 </section>
 
+                <!-- Section 2.2: ComfyUI Workspace Visibility -->
+                <section
+                  class="co-settings-group-block"
+                  aria-labelledby="settings-sec-comfyui"
+                  data-testid="settings-comfyui-section"
+                >
+                  <h2 id="settings-sec-comfyui" class="co-settings-section-label">
+                    {{ t("settings.sectionComfyUI") }}
+                  </h2>
+                  <div class="co-settings-list">
+                    <!-- Row: Show Workflow Studio Tab + Built-in Workflows Sub-Toggle -->
+                    <div
+                      class="co-settings-row"
+                      data-testid="settings-comfy-studio-tab-row"
+                    >
+                      <div class="co-sr-main">
+                        <div class="co-sr-info">
+                          <div class="co-sr-title-line">
+                            <span class="co-sr-title-group">
+                              <span class="co-sr-icon is-blue" aria-hidden="true">
+                                <PhSlidersHorizontal :size="14" weight="duotone" />
+                              </span>
+                              <h3 class="co-sr-title">
+                                {{ t("settings.comfyShowStudioTabLabel") }}
+                              </h3>
+                            </span>
+                          </div>
+                          <p class="co-sr-desc">
+                            {{ t("settings.comfyShowStudioTabDesc") }}
+                          </p>
+                        </div>
+                        <div class="co-sr-control">
+                          <ColabOneSkeleton
+                            v-if="!snapshotLoaded"
+                            :width="44"
+                            :height="22"
+                            variant="pill"
+                            :delay="114"
+                          />
+                          <ASwitch
+                            v-else
+                            :checked="form.comfy_show_studio_tab"
+                            :aria-label="t('settings.comfyShowStudioTabLabel')"
+                            :disabled="busy"
+                            data-testid="settings-comfy-studio-tab-switch"
+                            @update:checked="onComfyShowStudioTabChange"
+                          />
+                        </div>
+                      </div>
+
+                      <div
+                        class="co-sr-subpanel co-update-prefs"
+                        data-testid="settings-comfy-builtin-workflows-row"
+                      >
+                        <div class="co-sr-toggle-row">
+                          <div class="co-sr-toggle-copy">
+                            <div class="co-sr-title-line">
+                              <span class="co-sr-toggle-title">
+                                {{ t("settings.comfyShowBuiltinWorkflowsLabel") }}
+                              </span>
+                              <ATag
+                                v-if="
+                                  snapshotLoaded &&
+                                  form.comfy_show_builtin_workflows &&
+                                  !form.comfy_show_studio_tab
+                                "
+                                data-testid="settings-comfy-builtin-need-studio-tag"
+                              >
+                                {{ t("settings.comfyBuiltinNeedStudioTag") }}
+                              </ATag>
+                            </div>
+                            <span class="co-sr-toggle-desc">
+                              {{ t("settings.comfyShowBuiltinWorkflowsDesc") }}
+                            </span>
+                          </div>
+                          <ColabOneSkeleton
+                            v-if="!snapshotLoaded"
+                            :width="32"
+                            :height="18"
+                            variant="pill"
+                            :delay="118"
+                          />
+                          <ASwitch
+                            v-else
+                            size="small"
+                            :checked="form.comfy_show_builtin_workflows"
+                            :aria-label="t('settings.comfyShowBuiltinWorkflowsLabel')"
+                            :disabled="busy"
+                            data-testid="settings-comfy-builtin-workflows-switch"
+                            @update:checked="onComfyShowBuiltinWorkflowsChange"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <!-- Row: Show Live Studio Tab -->
+                    <div
+                      class="co-settings-row"
+                      data-testid="settings-comfy-live-tab-row"
+                    >
+                      <div class="co-sr-main">
+                        <div class="co-sr-info">
+                          <div class="co-sr-title-line">
+                            <span class="co-sr-title-group">
+                              <span class="co-sr-icon is-violet" aria-hidden="true">
+                                <PhBroadcast :size="14" weight="duotone" />
+                              </span>
+                              <h3 class="co-sr-title">
+                                {{ t("settings.comfyShowLiveTabLabel") }}
+                              </h3>
+                            </span>
+                          </div>
+                          <p class="co-sr-desc">
+                            {{ t("settings.comfyShowLiveTabDesc") }}
+                          </p>
+                        </div>
+                        <div class="co-sr-control">
+                          <ColabOneSkeleton
+                            v-if="!snapshotLoaded"
+                            :width="44"
+                            :height="22"
+                            variant="pill"
+                            :delay="122"
+                          />
+                          <ASwitch
+                            v-else
+                            :checked="form.comfy_show_live_tab"
+                            :aria-label="t('settings.comfyShowLiveTabLabel')"
+                            :disabled="busy"
+                            data-testid="settings-comfy-live-tab-switch"
+                            @update:checked="onComfyShowLiveTabChange"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
                 <!-- Section 2.5: Notifications -->
                 <section
                   class="co-settings-group-block"
@@ -11388,6 +11617,9 @@ onUnmounted(() => {
         :open="workflowShareModalOpen"
         :scoped-workflow-id="workflowShareScopedWorkflowId"
         :workflows="state.workflows || []"
+        :show-builtin-workflows="
+          Boolean(state.settings?.comfy_show_builtin_workflows)
+        "
         :web-console-state="effectiveWebConsoleState"
         :shares-state="workflowSharesState"
         :output-shares-state="outputSharesState"

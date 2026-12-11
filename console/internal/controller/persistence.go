@@ -412,9 +412,12 @@ func (c *ColabOneController) loadSettings() {
 		"idle_countdown_seconds": 60,
 		"release_mode":           COLABONE_DEFAULT_RELEASE_MODE,
 		"release_cu_limit":       COLABONE_DEFAULT_RELEASE_CU_LIMIT,
-		"auto_drive":             true,
-		"auto_start_public_api":  true,
-		"download_threads":       16,
+		"auto_drive":                   true,
+		"auto_start_public_api":        true,
+		"comfy_show_studio_tab":        false,
+		"comfy_show_live_tab":          false,
+		"comfy_show_builtin_workflows": false,
+		"download_threads":             16,
 		"assign_max_attempts":    COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS,
 		"assign_proxy_enabled":   false,
 		"locale":                 "",
@@ -432,6 +435,9 @@ func (c *ColabOneController) loadSettings() {
 				"release_cu_limit",
 				"auto_drive",
 				"auto_start_public_api",
+				"comfy_show_studio_tab",
+				"comfy_show_live_tab",
+				"comfy_show_builtin_workflows",
 				"download_threads",
 				"assign_max_attempts",
 				"assign_proxy_enabled",
@@ -478,6 +484,15 @@ func (c *ColabOneController) loadSettings() {
 	}
 	if _, ok := isStrictBool(c.settings["auto_start_public_api"]); !ok {
 		c.settings["auto_start_public_api"] = true
+	}
+	if _, ok := isStrictBool(c.settings["comfy_show_studio_tab"]); !ok {
+		c.settings["comfy_show_studio_tab"] = false
+	}
+	if _, ok := isStrictBool(c.settings["comfy_show_live_tab"]); !ok {
+		c.settings["comfy_show_live_tab"] = false
+	}
+	if _, ok := isStrictBool(c.settings["comfy_show_builtin_workflows"]); !ok {
+		c.settings["comfy_show_builtin_workflows"] = false
 	}
 	if _, ok := isStrictBool(c.settings["assign_proxy_enabled"]); !ok {
 		c.settings["assign_proxy_enabled"] = false

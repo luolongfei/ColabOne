@@ -86,6 +86,7 @@ import {
 import {
   buildColabOneStudioWorkflowEntries,
   COLABONE_DIGITAL_HUMAN_GROUP_KEY,
+  filterColabOneVisibleWorkflows,
   formatOutputSize,
   type ColabOneStudioWorkflowEntry,
 } from "./comfyui";
@@ -163,6 +164,7 @@ const props = withDefaults(
     open: boolean;
     scopedWorkflowId?: string;
     workflows: WorkflowTemplate[];
+    showBuiltinWorkflows?: boolean;
     webConsoleState: ColabOneWebConsoleState;
     sharesState: ColabOneWorkflowShareListState;
     outputSharesState?: ColabOneOutputShareListState;
@@ -187,6 +189,7 @@ const props = withDefaults(
   }>(),
   {
     scopedWorkflowId: "",
+    showBuiltinWorkflows: true,
     outputSharesState: undefined,
     outputShareCreating: false,
     outputShareRevokingId: "",
@@ -337,9 +340,32 @@ let escapeBound = false;
 // ---------------------------------------------------------------------------
 // Computed Helpers
 // ---------------------------------------------------------------------------
-const studioEntries = computed<ColabOneStudioWorkflowEntry[]>(() =>
+const allStudioEntries = computed<ColabOneStudioWorkflowEntry[]>(() =>
   buildColabOneStudioWorkflowEntries(props.workflows),
 );
+
+const studioEntries = computed<ColabOneStudioWorkflowEntry[]>(() =>
+  buildColabOneStudioWorkflowEntries(
+    filterColabOneVisibleWorkflows(
+      props.workflows,
+      Boolean(props.showBuiltinWorkflows),
+      false,
+    ),
+  ),
+);
+
+const editableStudioEntries = computed<ColabOneStudioWorkflowEntry[]>(() => {
+  const seen = new Set(studioEntries.value.map(entryShareId));
+  const preservedIds = new Set<string>([
+    ...(selectedShareSummary.value?.workflow_ids || []),
+    ...editWorkflowIds.value,
+  ]);
+  const extras = allStudioEntries.value.filter(
+    (entry) =>
+      !seen.has(entryShareId(entry)) && preservedIds.has(entryShareId(entry)),
+  );
+  return extras.length ? [...studioEntries.value, ...extras] : studioEntries.value;
+});
 
 const normalizedScopedWorkflowId = computed<string>(() =>
   (props.scopedWorkflowId || "").trim(),
@@ -2082,7 +2108,7 @@ function toggleEditWorkflow(id: string, checked: boolean) {
   } else {
     set.delete(id);
   }
-  const ordered = studioEntries.value
+  const ordered = editableStudioEntries.value
     .map(entryShareId)
     .filter((entryId) => set.has(entryId));
   // Preserve any custom/legacy IDs not in current studioEntries unless unchecked
@@ -2264,7 +2290,7 @@ function canDeleteShare(share: ColabOneWorkflowShareSummary): boolean {
 function resolveShareWorkflowNames(workflowIds: readonly string[]): string[] {
   const list = Array.isArray(workflowIds) ? workflowIds : [];
   const entryById = new Map<string, ColabOneStudioWorkflowEntry>();
-  for (const entry of studioEntries.value) {
+  for (const entry of allStudioEntries.value) {
     entryById.set(entryShareId(entry), entry);
     entryById.set(entry.key, entry);
   }
@@ -4153,7 +4179,7 @@ watch(
                   </div>
                   <div class="co-ws-mini-wf-list">
                     <label
-                      v-for="entry in studioEntries"
+                      v-for="entry in editableStudioEntries"
                       :key="entry.key"
                       class="co-ws-mini-wf-item"
                     >

@@ -1357,6 +1357,7 @@ export const zhCNMessages = {
 
   // ComfyUI Page
   "comfy.subtitle": "在远端 GPU 一键运行工作流表单，或通过安全隧道访问完整原生节点画布。",
+  "comfy.subtitleCanvasOnly": "在远端 GPU 启动 ComfyUI 引擎，并通过安全隧道访问完整原生节点画布。",
   "comfy.engineStatusAria": "ComfyUI 引擎状态",
   "comfy.engineTitle": "ComfyUI 工作流引擎",
   "comfy.tagStopped": "未启动",
@@ -1400,6 +1401,9 @@ export const zhCNMessages = {
   "comfy.emptyWorkflows": "空空如也",
   "comfy.emptyWorkflowsDesc":
     "支持导入任意 ComfyUI「Save (API Format)」JSON 工作流并自动生成一键参数表单，未启动 GPU 时也可提前导入管理。",
+  "comfy.emptyWorkflowsHiddenBuiltinsDesc":
+    "支持导入任意 ComfyUI「Save (API Format)」JSON 工作流并自动生成一键参数表单；内置工作流当前默认隐藏，如需使用可在「设置」中开启。",
+  "comfy.enableBuiltinInSettings": "前往「设置」开启内置工作流",
   "comfy.goCanvasBuild": "前往「原生画布」搭建流程",
   "comfy.importedListTitle": "已导入工作流",
   "comfy.workflowListAria": "工作流列表",
@@ -2549,6 +2553,17 @@ export const zhCNMessages = {
   "settings.autoStartPublicApiLabel": "装载模型后自动开启对外 API",
   "settings.autoStartPublicApiDesc":
     "模型装载完成后自动开启对外 API 服务与固定域名隧道（需先配置固定域名与 Cloudflare Tunnel Token）；手动关闭服务不会自动重开",
+  "settings.sectionComfyUI": "ComfyUI 工作台",
+  "settings.comfyShowStudioTabLabel": "显示「工作流工坊」标签页",
+  "settings.comfyShowStudioTabDesc":
+    "在 ComfyUI 页面显示「工作流工坊」标签页，支持导入 API JSON 为表单一键运行、查看输出与分享工作流；关闭时默认仅显示「原生画布」。",
+  "settings.comfyShowBuiltinWorkflowsLabel": "显示内置工作流",
+  "settings.comfyShowBuiltinWorkflowsDesc":
+    "在「工作流工坊」中显示内置工作流（口播数字人、AI 模特换装棚拍、2D 动漫 / 漫剧工坊、万能声音提取）；关闭时仅显示自行导入的工作流。",
+  "settings.comfyBuiltinNeedStudioTag": "需开启工作流工坊",
+  "settings.comfyShowLiveTabLabel": "显示「实时演播」标签页",
+  "settings.comfyShowLiveTabDesc":
+    "在 ComfyUI 页面显示「实时演播」标签页，用于数字人实时音视频演播与推流。",
   "settings.assignMaxAttemptsLabel": "GPU 分配重试策略",
   "settings.assignMaxAttemptsAria": "GPU 分配最大尝试次数",
   "settings.assignRetryModeAria": "GPU 分配重试模式",

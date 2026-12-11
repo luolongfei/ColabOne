@@ -1379,6 +1379,8 @@ export const jaJPMessages: ColabOneMessages = {
   // ComfyUI Page
   "comfy.subtitle":
     "リモート GPU でワークフローをフォームからワンクリック実行するか、安全なトンネル経由でフル機能のネイティブキャンバスを開けます。",
+  "comfy.subtitleCanvasOnly":
+    "リモート GPU で ComfyUI エンジンを起動し、安全なトンネル経由でフル機能のネイティブキャンバスを開けます。",
   "comfy.engineStatusAria": "ComfyUI エンジンステータス",
   "comfy.engineTitle": "ComfyUI ワークフローエンジン",
   "comfy.tagStopped": "停止中",
@@ -1425,6 +1427,9 @@ export const jaJPMessages: ColabOneMessages = {
   "comfy.emptyWorkflows": "空っぽです",
   "comfy.emptyWorkflowsDesc":
     "ComfyUI の「Save (API Format)」JSON を取り込むだけで実行フォームを自動生成します。GPU 未起動時でもオフライン管理できます。",
+  "comfy.emptyWorkflowsHiddenBuiltinsDesc":
+    "ComfyUI の「Save (API Format)」JSON を取り込むだけで実行フォームを自動生成します。内蔵ワークフローは初期状態で非表示になっており、「設定」から表示できます。",
+  "comfy.enableBuiltinInSettings": "「設定」で内蔵ワークフローを有効化",
   "comfy.goCanvasBuild": "ネイティブキャンバスで作成",
   "comfy.importedListTitle": "登録済みワークフロー",
   "comfy.workflowListAria": "ワークフロー一覧",
@@ -2598,6 +2603,17 @@ export const jaJPMessages: ColabOneMessages = {
   "settings.autoStartPublicApiLabel": "モデル読み込み後に外部 API を自動開始",
   "settings.autoStartPublicApiDesc":
     "モデルの読み込み完了後、外部 API ゲートウェイと固定ドメイン用 Cloudflare トンネルを自動で開始します（事前設定が必要）。手動停止時は自動で再開しません",
+  "settings.sectionComfyUI": "ComfyUI ワークスペース",
+  "settings.comfyShowStudioTabLabel": "「ワークフロー工房」タブを表示",
+  "settings.comfyShowStudioTabDesc":
+    "ComfyUI ページに「ワークフロー工房」タブを表示し、API JSON の取り込み実行・出力管理・ワークフロー共有を利用できます。オフのときは初期状態で「ネイティブキャンバス」のみ表示されます。",
+  "settings.comfyShowBuiltinWorkflowsLabel": "内蔵ワークフローを表示",
+  "settings.comfyShowBuiltinWorkflowsDesc":
+    "「ワークフロー工房」に内蔵ワークフロー（トーキング・デジタルヒューマン、AI モデル着せ替え、2D アニメ工房、万能音声抽出）を表示します。オフのときは取り込んだワークフローのみ表示します。",
+  "settings.comfyBuiltinNeedStudioTag": "ワークフロー工房を有効化してください",
+  "settings.comfyShowLiveTabLabel": "「ライブスタジオ」タブを表示",
+  "settings.comfyShowLiveTabDesc":
+    "ComfyUI ページに「ライブスタジオ」タブを表示し、デジタルヒューマンのリアルタイム配信機能を利用できます。",
   "settings.assignMaxAttemptsLabel": "GPU 割り当てリトライポリシー",
   "settings.assignMaxAttemptsAria": "GPU 割り当ての最大試行回数",
   "settings.assignRetryModeAria": "GPU 割り当てリトライモード",

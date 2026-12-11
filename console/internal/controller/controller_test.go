@@ -1346,6 +1346,75 @@ func TestSettingsDefaultsMigrationsAndSecretIsolation(t *testing.T) {
 	}
 }
 
+func TestComfyUIVisibilitySettingsDefaultsValidationAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	vault := NewColabOneMemoryVault()
+	ctrl := NewColabOneController(ColabOneControllerConfig{
+		Root:           dir,
+		ConfigDir:      dir,
+		Vault:          vault,
+		ServiceBundler: defaultMockBundler(),
+	})
+
+	// All three ComfyUI visibility toggles default to false so only Native Canvas is shown initially.
+	initial := asMap(ctrl.Snapshot()["settings"])
+	for _, key := range []string{"comfy_show_studio_tab", "comfy_show_live_tab", "comfy_show_builtin_workflows"} {
+		val, ok := initial[key].(bool)
+		if !ok || val {
+			ctrl.Close()
+			t.Fatalf("expected default %s=false, got %#v", key, initial[key])
+		}
+	}
+
+	// Non-boolean values must be rejected with localized errors.
+	badCases := []struct {
+		key string
+		val any
+	}{
+		{"comfy_show_studio_tab", "true"},
+		{"comfy_show_live_tab", 1},
+		{"comfy_show_builtin_workflows", "yes"},
+	}
+	for _, tc := range badCases {
+		if _, err := ctrl.Command(context.Background(), "settings.save", map[string]any{tc.key: tc.val}); err == nil {
+			ctrl.Close()
+			t.Fatalf("expected %s=%#v to fail strict bool validation", tc.key, tc.val)
+		}
+	}
+
+	// Saving valid booleans persists to settings.json and survives cold reload.
+	if _, err := ctrl.Command(context.Background(), "settings.save", map[string]any{
+		"comfy_show_studio_tab":        true,
+		"comfy_show_live_tab":          true,
+		"comfy_show_builtin_workflows": true,
+	}); err != nil {
+		ctrl.Close()
+		t.Fatalf("settings.save comfy visibility failed: %v", err)
+	}
+	afterSave := asMap(ctrl.Snapshot()["settings"])
+	for _, key := range []string{"comfy_show_studio_tab", "comfy_show_live_tab", "comfy_show_builtin_workflows"} {
+		if afterSave[key] != true {
+			ctrl.Close()
+			t.Fatalf("expected %s=true after save, got %#v", key, afterSave[key])
+		}
+	}
+	ctrl.Close()
+
+	reloaded := NewColabOneController(ColabOneControllerConfig{
+		Root:           dir,
+		ConfigDir:      dir,
+		Vault:          vault,
+		ServiceBundler: defaultMockBundler(),
+	})
+	defer reloaded.Close()
+	rSettings := asMap(reloaded.Snapshot()["settings"])
+	for _, key := range []string{"comfy_show_studio_tab", "comfy_show_live_tab", "comfy_show_builtin_workflows"} {
+		if rSettings[key] != true {
+			t.Fatalf("expected persisted %s=true after reload, got %#v", key, rSettings[key])
+		}
+	}
+}
+
 func TestAssignProxySettingsVaultIsolationTestAndStart(t *testing.T) {
 	h := newTestHarness(t, false)
 	h.ctrl.mu.Lock()

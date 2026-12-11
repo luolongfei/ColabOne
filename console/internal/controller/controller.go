@@ -1377,6 +1377,9 @@ func (c *ColabOneController) Snapshot() map[string]any {
 	publicSettings["assign_proxy_enabled"] = assignProxyEnabled
 	publicSettings["allow_share_host_ai_keys"] = asBool(c.settings["allow_share_host_ai_keys"])
 	publicSettings["auto_start_public_api"] = asBoolDefault(c.settings, "auto_start_public_api", true)
+	publicSettings["comfy_show_studio_tab"] = asBoolDefault(c.settings, "comfy_show_studio_tab", false)
+	publicSettings["comfy_show_live_tab"] = asBoolDefault(c.settings, "comfy_show_live_tab", false)
+	publicSettings["comfy_show_builtin_workflows"] = asBoolDefault(c.settings, "comfy_show_builtin_workflows", false)
 	apiCompactionPolicy := c.currentAPICompactionPolicyLocked()
 	oneShotSnap := c.oneShotSnapshotLocked()
 	c.mu.Unlock()
@@ -6196,7 +6199,7 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 	c.mu.Unlock()
 
 	public := make(map[string]any)
-	for _, k := range []string{"gpu", "idle_minutes", "release_mode", "release_cu_limit", "auto_drive", "auto_start_public_api", "download_threads", "assign_max_attempts", "assign_proxy_enabled", "allow_share_host_ai_keys"} {
+	for _, k := range []string{"gpu", "idle_minutes", "release_mode", "release_cu_limit", "auto_drive", "auto_start_public_api", "comfy_show_studio_tab", "comfy_show_live_tab", "comfy_show_builtin_workflows", "download_threads", "assign_max_attempts", "assign_proxy_enabled", "allow_share_host_ai_keys"} {
 		if v, exists := payload[k]; exists {
 			public[k] = v
 		}
@@ -6285,6 +6288,21 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 			return nil, errors.New("装载模型后自动开启对外 API 设置不合法")
 		}
 	}
+	if v, exists := public["comfy_show_studio_tab"]; exists {
+		if _, ok := isStrictBool(v); !ok {
+			return nil, errors.New("显示工作流工坊标签页设置不合法")
+		}
+	}
+	if v, exists := public["comfy_show_live_tab"]; exists {
+		if _, ok := isStrictBool(v); !ok {
+			return nil, errors.New("显示实时演播标签页设置不合法")
+		}
+	}
+	if v, exists := public["comfy_show_builtin_workflows"]; exists {
+		if _, ok := isStrictBool(v); !ok {
+			return nil, errors.New("显示内置工作流设置不合法")
+		}
+	}
 	if v, exists := public["assign_proxy_enabled"]; exists {
 		if _, ok := isStrictBool(v); !ok {
 			return nil, errors.New("分配代理开关设置不合法")
@@ -6332,12 +6350,15 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 	}
 
 	var (
-		prevProxyEnabled      bool
-		prevAllowShareHostKey bool
-		prevAutoStartAPI      bool
-		idleChanged           bool
-		snapshotSettings      map[string]any
-		existingProxy         string
+		prevProxyEnabled         bool
+		prevAllowShareHostKey    bool
+		prevAutoStartAPI         bool
+		prevComfyShowStudioTab   bool
+		prevComfyShowLiveTab     bool
+		prevComfyShowBuiltins    bool
+		idleChanged              bool
+		snapshotSettings         map[string]any
+		existingProxy            string
 	)
 	if err := func() error {
 		c.vaultConfigMu.Lock()
@@ -6409,6 +6430,9 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 		prevProxyEnabled = asBool(c.settings["assign_proxy_enabled"])
 		prevAllowShareHostKey = asBool(c.settings["allow_share_host_ai_keys"])
 		prevAutoStartAPI = asBoolDefault(c.settings, "auto_start_public_api", true)
+		prevComfyShowStudioTab = asBoolDefault(c.settings, "comfy_show_studio_tab", false)
+		prevComfyShowLiveTab = asBoolDefault(c.settings, "comfy_show_live_tab", false)
+		prevComfyShowBuiltins = asBoolDefault(c.settings, "comfy_show_builtin_workflows", false)
 		for k, v := range public {
 			c.settings[k] = v
 		}
@@ -6494,6 +6518,27 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 			summaryParts = append(summaryParts, "已开启装载模型后自动启动对外 API")
 		} else {
 			summaryParts = append(summaryParts, "已关闭装载模型后自动启动对外 API")
+		}
+	}
+	if _, exists := public["comfy_show_studio_tab"]; exists && asBoolDefault(snapshotSettings, "comfy_show_studio_tab", false) != prevComfyShowStudioTab {
+		if asBoolDefault(snapshotSettings, "comfy_show_studio_tab", false) {
+			summaryParts = append(summaryParts, "已显示工作流工坊标签页")
+		} else {
+			summaryParts = append(summaryParts, "已隐藏工作流工坊标签页")
+		}
+	}
+	if _, exists := public["comfy_show_live_tab"]; exists && asBoolDefault(snapshotSettings, "comfy_show_live_tab", false) != prevComfyShowLiveTab {
+		if asBoolDefault(snapshotSettings, "comfy_show_live_tab", false) {
+			summaryParts = append(summaryParts, "已显示实时演播标签页")
+		} else {
+			summaryParts = append(summaryParts, "已隐藏实时演播标签页")
+		}
+	}
+	if _, exists := public["comfy_show_builtin_workflows"]; exists && asBoolDefault(snapshotSettings, "comfy_show_builtin_workflows", false) != prevComfyShowBuiltins {
+		if asBoolDefault(snapshotSettings, "comfy_show_builtin_workflows", false) {
+			summaryParts = append(summaryParts, "已显示内置工作流")
+		} else {
+			summaryParts = append(summaryParts, "已隐藏内置工作流")
 		}
 	}
 	c.log("已保存设置（"+strings.Join(summaryParts, " · ")+"）", "设置", "info")

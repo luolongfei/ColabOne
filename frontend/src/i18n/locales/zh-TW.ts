@@ -1356,6 +1356,7 @@ export const zhTWMessages: ColabOneMessages = {
 
   // ComfyUI Page
   "comfy.subtitle": "在遠端 GPU 一鍵執行工作流程表單，或透過安全通道開啟完整原生節點畫布。",
+  "comfy.subtitleCanvasOnly": "在遠端 GPU 啟動 ComfyUI 引擎，並透過安全通道開啟完整原生節點畫布。",
   "comfy.engineStatusAria": "ComfyUI 引擎狀態",
   "comfy.engineTitle": "ComfyUI 工作流程引擎",
   "comfy.tagStopped": "未啟動",
@@ -1399,6 +1400,9 @@ export const zhTWMessages: ColabOneMessages = {
   "comfy.emptyWorkflows": "空空如也",
   "comfy.emptyWorkflowsDesc":
     "支援匯入任何 ComfyUI「Save (API Format)」JSON 工作流程並自動產生一鍵參數表單，未啟動 GPU 時也可先離線匯入管理。",
+  "comfy.emptyWorkflowsHiddenBuiltinsDesc":
+    "支援匯入任何 ComfyUI「Save (API Format)」JSON 工作流程並自動產生一鍵參數表單；內建工作流程目前預設隱藏，如需使用可在「設定」中開啟。",
+  "comfy.enableBuiltinInSettings": "前往「設定」開啟內建工作流程",
   "comfy.goCanvasBuild": "前往「原生畫布」建置流程",
   "comfy.importedListTitle": "已匯入工作流程",
   "comfy.workflowListAria": "工作流程清單",
@@ -2548,6 +2552,17 @@ export const zhTWMessages: ColabOneMessages = {
   "settings.autoStartPublicApiLabel": "載入模型後自動開啟對外 API",
   "settings.autoStartPublicApiDesc":
     "模型載入完成後自動開啟對外 API 服務與固定網域隧道（需先設定固定網域與 Cloudflare Tunnel Token）；手動關閉服務不會自動重開",
+  "settings.sectionComfyUI": "ComfyUI 工作台",
+  "settings.comfyShowStudioTabLabel": "顯示「工作流程工坊」分頁",
+  "settings.comfyShowStudioTabDesc":
+    "在 ComfyUI 頁面顯示「工作流程工坊」分頁，支援匯入 API JSON 表單一鍵執行、檢視輸出與分享工作流程；關閉時預設僅顯示「原生畫布」。",
+  "settings.comfyShowBuiltinWorkflowsLabel": "顯示內建工作流程",
+  "settings.comfyShowBuiltinWorkflowsDesc":
+    "在「工作流程工坊」中顯示內建工作流程（口播數位人、AI 模特換裝棚拍、2D 動漫 / 漫劇工坊、萬能聲音擷取）；關閉時僅顯示自行匯入的工作流程。",
+  "settings.comfyBuiltinNeedStudioTag": "需開啟工作流程工坊",
+  "settings.comfyShowLiveTabLabel": "顯示「即時演播」分頁",
+  "settings.comfyShowLiveTabDesc":
+    "在 ComfyUI 頁面顯示「即時演播」分頁，用於數位人即時影音演播與串流。",
   "settings.assignMaxAttemptsLabel": "GPU 分配重試策略",
   "settings.assignMaxAttemptsAria": "GPU 分配最大嘗試次數",
   "settings.assignRetryModeAria": "GPU 分配重試模式",
