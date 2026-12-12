@@ -171,6 +171,7 @@ export const enUSMessages: ColabOneMessages = {
   "task.publicChat": "Handling Public API chat request",
   "task.publicChatShort": "Handling Public API request",
   "task.publicResponses": "Handling Public API Responses request",
+  "task.publicMessages": "Handling Public API Messages request",
   "task.publicCompact": "Compacting Public API context",
   "task.comfyStart": "Preparing and starting remote ComfyUI",
   "task.comfyRun": "Running remote ComfyUI workflow",
@@ -182,6 +183,7 @@ export const enUSMessages: ColabOneMessages = {
   "task.kindLoad": "Loading Model",
   "task.kindPublicChat": "Public API Inference",
   "task.kindPublicResponses": "Public API Responses",
+  "task.kindPublicMessages": "Public API Messages",
   "task.kindPublicCompact": "Context Compaction",
   "task.kindComfyStart": "Preparing ComfyUI",
   "task.kindComfyRun": "Running ComfyUI Workflow",
@@ -976,7 +978,7 @@ export const enUSMessages: ColabOneMessages = {
   "api.sdkHintSuffix":
     " to connect with cURL, the OpenAI Python SDK, Codex, or any OpenAI-compatible client.",
   "api.compatSummary":
-    "Supports OpenAI Responses API, Chat Completions, function/custom tools, and Codex compaction (/v1/responses/compact). Text only for now; single-instance serial queue returns 409 when busy.",
+    "Supports OpenAI Responses API (including namespace, tool_search, custom tools, and /v1/responses/compact), Chat Completions, and Anthropic Messages API (/v1/messages with x-api-key), with automatic /v1 prefix and protocol dialect detection. Text only for now; single-instance serial queue returns 409 when busy.",
   "api.endpointsSummary": "Endpoints & Limits",
   "api.endpointModelsDesc": ": returns the active loaded model and the colabone/auto routing alias with context window and reasoning effort metadata.",
   "api.endpointResponsesDesc":
@@ -985,6 +987,8 @@ export const enUSMessages: ColabOneMessages = {
     ": Codex / OpenAI context compaction endpoint summarizing long threads into standard response.compaction items.",
   "api.endpointChatDesc":
     ": OpenAI Chat Completions supporting stream=true/false, tools, and the developer role.",
+  "api.endpointMessagesDesc":
+    ": Anthropic Messages API and token counting with x-api-key auth, SSE streaming, thinking blocks, and tool use (compatible with Claude Code and Anthropic SDKs).",
   "api.endpointFootNote":
     "Stopping the Public API keeps your GPU running; stopping the instance or launching ComfyUI automatically unloads the GGUF model to free VRAM.",
   "api.stateRunning": "Generating",

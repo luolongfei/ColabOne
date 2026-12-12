@@ -53,6 +53,8 @@ export function requestKindLabel(kind: PublicAPIRequestMetric["kind"]): string {
   switch (kind) {
     case "responses":
       return "Responses";
+    case "messages":
+      return "Messages";
     case "compact":
       return "Compact";
     default:

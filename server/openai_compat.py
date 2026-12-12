@@ -16,7 +16,11 @@ MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_INPUT_ITEMS = 2048
 MAX_COMPACTION_DECOMPRESSED_BYTES = 256 * 1024
 MAX_TOTAL_COMPACTION_DECOMPRESSED_BYTES = 1 * 1024 * 1024
+MAX_REASONING_DECODE_BYTES = 256 * 1024
 COLABONE_COMPACTION_PREFIX = "co_cmp_v1."
+COLABONE_REASONING_PREFIX = "colabone.r1:"
+_STRATA_REASONING_PREFIX = "strata.r1:"
+CLIENT_TOOL_SEARCH_NAME = "tool_search"
 
 _UNSUPPORTED_MEDIA_TYPES = frozenset(
     {"image_url", "input_image", "input_audio", "input_file", "file"}
@@ -237,6 +241,9 @@ def estimate_messages_tokens(
         content = msg.get("content")
         if isinstance(content, str) and content:
             total += estimate_tokens(content)
+        reasoning = msg.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            total += estimate_tokens(reasoning)
         name = msg.get("name")
         if isinstance(name, str) and name:
             total += estimate_tokens(name) + 2
@@ -324,6 +331,69 @@ def _decode_compaction_content_with_size(blob: Any) -> tuple[str | None, int]:
 def decode_compaction_content(blob: Any) -> str | None:
     summary, _ = _decode_compaction_content_with_size(blob)
     return summary
+
+
+def encode_reasoning_content(text: str) -> str:
+    """Encode reasoning text as an opaque replay token compatible with Responses API `encrypted_content`."""
+    raw = json.dumps({"text": text}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw) > MAX_REASONING_DECODE_BYTES:
+        clipped = text[: max(1024, MAX_REASONING_DECODE_BYTES // 4)]
+        raw = json.dumps({"text": clipped}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return COLABONE_REASONING_PREFIX + base64.b64encode(raw).decode("ascii")
+
+
+def decode_reasoning_content(blob: Any) -> str | None:
+    """Decode ColabOne or Strata reasoning replay tokens (`colabone.r1:` / `strata.r1:`)."""
+    if not isinstance(blob, str):
+        return None
+    if blob.startswith(COLABONE_REASONING_PREFIX):
+        encoded = blob[len(COLABONE_REASONING_PREFIX) :]
+    elif blob.startswith(_STRATA_REASONING_PREFIX):
+        encoded = blob[len(_STRATA_REASONING_PREFIX) :]
+    else:
+        return None
+    if not encoded or len(encoded) > MAX_REASONING_DECODE_BYTES * 2:
+        return None
+    try:
+        raw = base64.b64decode(encoded.encode("ascii"), validate=True)
+        if len(raw) > MAX_REASONING_DECODE_BYTES:
+            return None
+        payload = json.loads(raw.decode("utf-8"))
+        if isinstance(payload, dict) and isinstance(payload.get("text"), str):
+            return payload["text"]
+    except Exception:
+        return None
+    return None
+
+
+def _extract_reasoning_item_text(item: dict[str, Any]) -> str:
+    """Extract replayable thinking text from a Responses API `reasoning` item."""
+    content = item.get("content")
+    if isinstance(content, list):
+        parts = [
+            p.get("text") or ""
+            for p in content
+            if isinstance(p, dict)
+            and p.get("type") in ("reasoning_text", "text")
+            and isinstance(p.get("text"), str)
+        ]
+        if parts:
+            return "".join(parts)
+    decoded = decode_reasoning_content(item.get("encrypted_content"))
+    if decoded:
+        return decoded
+    summary = item.get("summary")
+    if isinstance(summary, list):
+        parts = [
+            p.get("text") or ""
+            for p in summary
+            if isinstance(p, dict)
+            and p.get("type") in ("summary_text", "text")
+            and isinstance(p.get("text"), str)
+        ]
+        if parts:
+            return "".join(parts)
+    return ""
 
 
 def flatten_content(content: Any, *, allow_none: bool = False) -> str | None:
@@ -662,93 +732,392 @@ def _normalize_role_sequence(messages: list[dict[str, Any]]) -> list[dict[str, A
     return out
 
 
-def _normalize_response_tools(raw_tools: Any) -> tuple[list[dict[str, Any]], set[str]]:
-    """Convert Responses API tools (function + Codex custom/apply_patch) into Chat tools."""
-    if raw_tools is None:
-        return [], set()
-    if not isinstance(raw_tools, list):
+def _build_tool_aliases(tool_map: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """Build unambiguous alias map for namespaced tools (e.g. `ns__member`, `ns=member`, `ns_member`, bare `member`)."""
+    candidates: dict[str, list[str]] = {}
+    exact_names = set(tool_map.keys())
+    for flat_name, meta in tool_map.items():
+        ns = meta.get("namespace")
+        member = meta.get("name")
+        if not isinstance(ns, str) or not ns or not isinstance(member, str) or not member:
+            continue
+        for alias in (f"{ns}__{member}", f"{ns}={member}", f"{ns}_{member}", member):
+            if alias and alias not in exact_names:
+                candidates.setdefault(alias, []).append(flat_name)
+    aliases: dict[str, str] = {}
+    for alias, targets in candidates.items():
+        uniq = list(dict.fromkeys(targets))
+        if len(uniq) == 1:
+            aliases[alias] = uniq[0]
+    return aliases
+
+
+def _resolve_output_tool_meta(
+    raw_name: str,
+    tool_map: dict[str, dict[str, Any]],
+    tool_aliases: dict[str, str],
+    custom_names: set[str],
+) -> tuple[str | None, str, str]:
+    """Resolve an emitted model tool name into `(namespace, wire_name, kind)`."""
+    cleaned = (raw_name or "").strip()
+    meta = tool_map.get(cleaned)
+    if meta is None and cleaned in tool_aliases:
+        meta = tool_map.get(tool_aliases[cleaned])
+    if isinstance(meta, dict):
+        ns = meta.get("namespace")
+        wire_name = str(meta.get("name") or cleaned)
+        kind = str(meta.get("kind") or "function")
+        return (ns if isinstance(ns, str) and ns else None), wire_name, kind
+    kind = "custom" if cleaned in custom_names else "function"
+    return None, cleaned, kind
+
+
+def _declare_response_tool_entry(
+    tool: Any,
+    *,
+    chat_tools: list[dict[str, Any]],
+    seen_names: set[str],
+    custom_names: set[str],
+    tool_map: dict[str, dict[str, Any]],
+    namespace: str | None = None,
+    ns_description: str = "",
+) -> list[dict[str, Any]]:
+    """Normalize one Responses API tool declaration (including `namespace` & `tool_search`) into Chat tools.
+
+    Returns the list of newly appended function definitions (each `{"name", "description", "parameters"}`).
+    """
+    if not isinstance(tool, dict):
+        raise ValueError("工具定义必须为对象")
+    t_type = tool.get("type")
+    if t_type is None and namespace and isinstance(tool.get("name"), str):
+        t_type = "function"
+    added: list[dict[str, Any]] = []
+
+    def _register(
+        *,
+        member_name: str,
+        kind: str,
+        fn_def: dict[str, Any],
+        ns: str | None,
+    ) -> None:
+        flat_name = f"{ns}.{member_name}" if ns else member_name
+        if not flat_name or len(flat_name) > 256:
+            raise ValueError("工具名称无效")
+        fn_copy = dict(fn_def)
+        fn_copy["name"] = flat_name
+        if kind == "custom":
+            custom_names.add(flat_name)
+            if not ns:
+                custom_names.add(member_name)
+        tool_map[flat_name] = {"namespace": ns or None, "name": member_name, "kind": kind}
+        if flat_name not in seen_names:
+            seen_names.add(flat_name)
+            chat_tools.append({"type": "function", "function": fn_copy})
+            added.append(fn_copy)
+
+    if t_type == "function":
+        if isinstance(tool.get("function"), dict):
+            normalized_chat = _normalize_chat_tool(tool)
+            fn_obj = dict(normalized_chat["function"])
+            member_name = str(fn_obj["name"]).strip()
+            if ns_description:
+                desc = str(fn_obj.get("description") or "").strip()
+                fn_obj["description"] = (
+                    f"{ns_description}\n\n{desc}" if desc else ns_description
+                )
+            _register(member_name=member_name, kind="function", fn_def=fn_obj, ns=namespace)
+        else:
+            name = tool.get("name")
+            if not isinstance(name, str) or not name.strip() or len(name) > 200:
+                raise ValueError("function 工具缺少有效的 name")
+            member_name = name.strip()
+            fn: dict[str, Any] = {"name": member_name}
+            raw_desc = tool.get("description") if isinstance(tool.get("description"), str) else ""
+            if ns_description:
+                fn["description"] = (
+                    f"{ns_description}\n\n{raw_desc}" if raw_desc else ns_description
+                )
+            elif isinstance(tool.get("description"), str):
+                fn["description"] = raw_desc
+            if isinstance(tool.get("parameters"), dict):
+                fn["parameters"] = tool["parameters"]
+            if isinstance(tool.get("strict"), bool):
+                fn["strict"] = tool["strict"]
+            _register(member_name=member_name, kind="function", fn_def=fn, ns=namespace)
+    elif t_type == "custom":
+        name = tool.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name) > 200:
+            raise ValueError("custom 工具缺少有效的 name")
+        member_name = name.strip()
+        desc = str(tool.get("description") or f"Custom tool {member_name}").strip()
+        if ns_description:
+            desc = f"{ns_description}\n\n{desc}"
+        fmt = tool.get("format")
+        if isinstance(fmt, dict) and fmt.get("type") == "grammar":
+            syntax = fmt.get("syntax") or "grammar"
+            desc += f"\nFormat ({syntax}): pass the raw formatted text in the `input` field."
+            definition = fmt.get("definition")
+            if isinstance(definition, str) and definition.strip():
+                desc += f"\nGrammar:\n{definition[:16384]}"
+        fn = {
+            "name": member_name,
+            "description": desc,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "input": {
+                        "type": "string",
+                        "description": f"Raw input payload for custom tool `{member_name}`.",
+                    }
+                },
+                "required": ["input"],
+                "additionalProperties": False,
+            },
+        }
+        _register(member_name=member_name, kind="custom", fn_def=fn, ns=namespace)
+    elif t_type == "apply_patch":
+        fn = {
+            "name": "apply_patch",
+            "description": "Apply a unified/V4A patch to workspace files. Pass the complete patch text in `input`.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "input": {
+                        "type": "string",
+                        "description": "Complete patch text.",
+                    }
+                },
+                "required": ["input"],
+                "additionalProperties": False,
+            },
+        }
+        _register(member_name="apply_patch", kind="custom", fn_def=fn, ns=namespace)
+    elif t_type == "namespace":
+        ns_name = str(tool.get("name") or "").strip()
+        if not ns_name:
+            return added
+        sub_ns_desc = str(tool.get("description") or "").strip()
+        members = tool.get("tools")
+        if isinstance(members, list):
+            for member in members:
+                if not isinstance(member, dict):
+                    continue
+                added.extend(
+                    _declare_response_tool_entry(
+                        member,
+                        chat_tools=chat_tools,
+                        seen_names=seen_names,
+                        custom_names=custom_names,
+                        tool_map=tool_map,
+                        namespace=ns_name,
+                        ns_description=sub_ns_desc,
+                    )
+                )
+    elif t_type == "tool_search":
+        execution = str(tool.get("execution") or "client").strip().lower()
+        if execution != "client":
+            return added
+        desc = str(
+            tool.get("description")
+            or "Search over deferred tool metadata and expose matching tools for the next model turn."
+        ).strip()
+        params = (
+            tool["parameters"]
+            if isinstance(tool.get("parameters"), dict)
+            else {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query for deferred tools."},
+                    "limit": {"type": "number", "description": "Maximum number of tools to return."},
+                },
+                "required": ["query"],
+            }
+        )
+        fn = {
+            "name": CLIENT_TOOL_SEARCH_NAME,
+            "description": desc,
+            "parameters": params,
+        }
+        _register(member_name=CLIENT_TOOL_SEARCH_NAME, kind="tool_search", fn_def=fn, ns=None)
+    elif t_type in _CLOUD_ONLY_TOOL_TYPES:
+        # Skip OpenAI-hosted cloud tools gracefully so Codex default configs work out of the box.
+        return added
+    else:
+        # Tolerate future/vendor tool wrappers cleanly rather than failing the whole Codex turn.
+        return added
+    return added
+
+
+def _collect_input_extra_tools(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collect dynamically declared tools from `additional_tools` and `tool_search_output` input items."""
+    extra: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        if item_type in ("additional_tools", "tool_search_output"):
+            found = item.get("tools")
+            if isinstance(found, list):
+                for entry in found:
+                    if isinstance(entry, dict):
+                        extra.append(entry)
+    return extra
+
+
+def _normalize_response_tools_full(
+    raw_tools: Any,
+    extra_tools: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], set[str], dict[str, dict[str, Any]], dict[str, str]]:
+    """Convert Responses API tools (`function`, `custom`, `apply_patch`, `namespace`, `tool_search`) into Chat tools."""
+    if raw_tools is not None and not isinstance(raw_tools, list):
         raise ValueError("tools 必须为数组")
     chat_tools: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
     custom_names: set[str] = set()
-    for tool in raw_tools:
-        if not isinstance(tool, dict):
-            raise ValueError("工具定义必须为对象")
-        t_type = tool.get("type")
-        if t_type == "function":
-            if isinstance(tool.get("function"), dict):
-                chat_tools.append(_normalize_chat_tool(tool))
-            else:
-                name = tool.get("name")
-                if not isinstance(name, str) or not name.strip() or len(name) > 128:
-                    raise ValueError("function 工具缺少有效的 name")
-                fn: dict[str, Any] = {"name": name.strip()}
-                if isinstance(tool.get("description"), str):
-                    fn["description"] = tool["description"]
-                if isinstance(tool.get("parameters"), dict):
-                    fn["parameters"] = tool["parameters"]
-                if isinstance(tool.get("strict"), bool):
-                    fn["strict"] = tool["strict"]
-                chat_tools.append({"type": "function", "function": fn})
-        elif t_type == "custom":
-            name = tool.get("name")
-            if not isinstance(name, str) or not name.strip() or len(name) > 128:
-                raise ValueError("custom 工具缺少有效的 name")
-            name = name.strip()
-            custom_names.add(name)
-            desc = str(tool.get("description") or f"Custom tool {name}").strip()
-            fmt = tool.get("format")
-            if isinstance(fmt, dict) and fmt.get("type") == "grammar":
-                syntax = fmt.get("syntax") or "grammar"
-                desc += f"\nFormat ({syntax}): pass the raw formatted text in the `input` field."
-            chat_tools.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": name,
-                        "description": desc,
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "input": {
-                                    "type": "string",
-                                    "description": f"Raw input payload for custom tool `{name}`.",
-                                }
-                            },
-                            "required": ["input"],
-                            "additionalProperties": False,
-                        },
-                    },
-                }
+    tool_map: dict[str, dict[str, Any]] = {}
+    for tool in raw_tools or []:
+        _declare_response_tool_entry(
+            tool,
+            chat_tools=chat_tools,
+            seen_names=seen_names,
+            custom_names=custom_names,
+            tool_map=tool_map,
+        )
+    for tool in extra_tools or []:
+        try:
+            _declare_response_tool_entry(
+                tool,
+                chat_tools=chat_tools,
+                seen_names=seen_names,
+                custom_names=custom_names,
+                tool_map=tool_map,
             )
-        elif t_type == "apply_patch":
-            custom_names.add("apply_patch")
-            chat_tools.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "apply_patch",
-                        "description": "Apply a unified/V4A patch to workspace files. Pass the complete patch text in `input`.",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "input": {
-                                    "type": "string",
-                                    "description": "Complete patch text.",
-                                }
-                            },
-                            "required": ["input"],
-                            "additionalProperties": False,
-                        },
-                    },
-                }
-            )
-        elif t_type in _CLOUD_ONLY_TOOL_TYPES:
-            # Skip OpenAI-hosted cloud tools gracefully so Codex default configs work out of the box.
+        except ValueError:
             continue
-        else:
-            # Tolerate future/vendor tool wrappers cleanly rather than failing the whole Codex turn.
-            continue
+    tool_aliases = _build_tool_aliases(tool_map)
+    return chat_tools, custom_names, tool_map, tool_aliases
+
+
+def _normalize_response_tools(raw_tools: Any) -> tuple[list[dict[str, Any]], set[str]]:
+    """Convert Responses API tools (function + Codex custom/apply_patch/namespace/tool_search) into Chat tools."""
+    chat_tools, custom_names, _, _ = _normalize_response_tools_full(raw_tools)
     return chat_tools, custom_names
+
+
+def _render_tool_search_output(
+    raw_found: Any,
+    seen_tools: set[str],
+    seen_namespaces: set[str],
+) -> str:
+    """Render a `tool_search_output` item's discovered tools cleanly as a model-readable `<tools>` block."""
+    if not isinstance(raw_found, list) or not raw_found:
+        return "No tools matched this search."
+    tmp_chat: list[dict[str, Any]] = []
+    tmp_seen: set[str] = set()
+    tmp_custom: set[str] = set()
+    tmp_map: dict[str, dict[str, Any]] = {}
+    ns_notes: dict[str, str] = {}
+    for entry in raw_found:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("type") == "namespace":
+            ns_name = str(entry.get("name") or "").strip()
+            ns_desc = str(entry.get("description") or "").strip()
+            if ns_name and ns_desc and ns_name not in ns_notes:
+                ns_notes[ns_name] = ns_desc
+            members = entry.get("tools")
+            if isinstance(members, list):
+                for member in members:
+                    if not isinstance(member, dict):
+                        continue
+                    try:
+                        _declare_response_tool_entry(
+                            member,
+                            chat_tools=tmp_chat,
+                            seen_names=tmp_seen,
+                            custom_names=tmp_custom,
+                            tool_map=tmp_map,
+                            namespace=ns_name or None,
+                            ns_description="",
+                        )
+                    except ValueError:
+                        continue
+        else:
+            try:
+                _declare_response_tool_entry(
+                    entry,
+                    chat_tools=tmp_chat,
+                    seen_names=tmp_seen,
+                    custom_names=tmp_custom,
+                    tool_map=tmp_map,
+                )
+            except ValueError:
+                continue
+    if not tmp_chat:
+        return "No tools matched this search."
+    new_defs: list[dict[str, Any]] = []
+    already: list[str] = []
+    for item in tmp_chat:
+        fn = item.get("function") or {}
+        fname = str(fn.get("name") or "")
+        if not fname:
+            continue
+        if fname in seen_tools:
+            already.append(fname)
+        else:
+            seen_tools.add(fname)
+            new_defs.append(fn)
+    parts: list[str] = []
+    if new_defs:
+        headers = ["These functions can be called from now on:"]
+        for ns_name, ns_desc in ns_notes.items():
+            if ns_name not in seen_namespaces and any(
+                str(d.get("name") or "").startswith(f"{ns_name}.") for d in new_defs
+            ):
+                seen_namespaces.add(ns_name)
+                headers.append(f"{ns_name}: {ns_desc}")
+        lines = "\n".join(json.dumps(d, ensure_ascii=False) for d in new_defs)
+        parts.append("\n\n".join(headers) + f"\n<tools>\n{lines}\n</tools>")
+    if already:
+        parts.append("Already available: " + ", ".join(already))
+    return "\n".join(parts) if parts else "No tools matched this search."
+
+
+def _flatten_agent_message_item(item: dict[str, Any]) -> str:
+    """Flatten a Codex multi-agent `agent_message` input item into plain user-visible text."""
+    raw = item.get("content")
+    parts: list[Any]
+    if isinstance(raw, str):
+        parts = [{"type": "input_text", "text": raw}]
+    elif isinstance(raw, list):
+        parts = raw
+    else:
+        parts = []
+    texts: list[str] = []
+    for part in parts:
+        if isinstance(part, str):
+            texts.append(part)
+        elif isinstance(part, dict):
+            kind = part.get("type")
+            if kind in ("input_text", "output_text", "text") and isinstance(part.get("text"), str):
+                texts.append(part["text"])
+            elif kind == "encrypted_content":
+                enc = part.get("encrypted_content")
+                decoded = decode_reasoning_content(enc)
+                if decoded is not None:
+                    texts.append(decoded)
+                elif isinstance(enc, str) and enc.strip() and not enc.strip().startswith("gAAAAA"):
+                    texts.append(enc)
+                else:
+                    texts.append("[encrypted agent payload]")
+    body = "".join(texts).strip()
+    if not body:
+        return ""
+    if body.startswith("Message Type:"):
+        return body
+    author = str(item.get("author") or "").strip() or "another agent"
+    recipient = str(item.get("recipient") or "").strip() or "this agent"
+    return f"Message from {author} to {recipient}:\n{body}"
 
 
 def _normalize_response_tool_choice(raw_choice: Any, chat_tools: list[dict[str, Any]]) -> Any:
@@ -758,8 +1127,20 @@ def _normalize_response_tool_choice(raw_choice: Any, chat_tools: list[dict[str, 
         return raw_choice
     if isinstance(raw_choice, dict):
         t_type = raw_choice.get("type")
+        if t_type == "tool_search":
+            if any(
+                (t.get("function") or {}).get("name") == CLIENT_TOOL_SEARCH_NAME
+                for t in chat_tools
+                if isinstance(t, dict)
+            ):
+                return {"type": "function", "function": {"name": CLIENT_TOOL_SEARCH_NAME}}
+            return "auto"
         if t_type in ("function", "custom") and isinstance(raw_choice.get("name"), str):
-            return {"type": "function", "function": {"name": raw_choice["name"]}}
+            name = raw_choice["name"].strip()
+            ns = raw_choice.get("namespace")
+            if isinstance(ns, str) and ns.strip():
+                name = f"{ns.strip()}.{name}"
+            return {"type": "function", "function": {"name": name}}
         if (
             t_type == "function"
             and isinstance(raw_choice.get("function"), dict)
@@ -903,12 +1284,15 @@ def response_items_to_chat_messages(
         messages.append({"role": "system", "content": instructions.strip()})
 
     seen_call_ids: set[str] = set()
+    seen_search_tools: set[str] = set()
+    seen_search_namespaces: set[str] = set()
     trigger_compaction = False
     has_user = False
     user_count = 0
     total_compaction_bytes = 0
     pending_assistant_parts: list[str] | None = None
     pending_user_parts: list[str] | None = None
+    pending_reasoning_parts: list[str] = []
 
     def flush_pending_assistant() -> None:
         nonlocal pending_assistant_parts
@@ -931,6 +1315,7 @@ def response_items_to_chat_messages(
     def append_user_message(text: str, *, count_turn: bool = True) -> None:
         nonlocal has_user, user_count, pending_user_parts
         flush_pending_assistant()
+        pending_reasoning_parts.clear()
         has_user = True
         if count_turn:
             user_count += 1
@@ -966,9 +1351,24 @@ def response_items_to_chat_messages(
             prev["tool_calls"] = calls
             if prev.get("content") == "":
                 prev["content"] = None
+            if pending_reasoning_parts:
+                extra_r = "".join(pending_reasoning_parts)
+                pending_reasoning_parts.clear()
+                existing_r = prev.get("reasoning_content")
+                prev["reasoning_content"] = (
+                    f"{existing_r}\n{extra_r}" if isinstance(existing_r, str) and existing_r else extra_r
+                )
             messages[-1] = prev
         else:
-            messages.append({"role": "assistant", "content": None, "tool_calls": [tc]})
+            new_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [tc],
+            }
+            if pending_reasoning_parts:
+                new_msg["reasoning_content"] = "".join(pending_reasoning_parts)
+                pending_reasoning_parts.clear()
+            messages.append(new_msg)
 
     for item in items:
         item_type = item.get("type")
@@ -983,18 +1383,31 @@ def response_items_to_chat_messages(
             else:
                 flush_pending_user()
                 flush_pending_assistant()
-                messages.append({"role": mapped_role, "content": text})
+                msg_entry: dict[str, Any] = {"role": mapped_role, "content": text}
+                if mapped_role == "assistant" and pending_reasoning_parts:
+                    msg_entry["reasoning_content"] = "".join(pending_reasoning_parts)
+                    pending_reasoning_parts.clear()
+                elif mapped_role != "assistant":
+                    pending_reasoning_parts.clear()
+                messages.append(msg_entry)
         elif item_type == "function_call":
             name = item.get("name")
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("function_call 缺少有效的 name")
+            flat_name = name.strip()
+            ns = item.get("namespace")
+            if isinstance(ns, str) and ns.strip():
+                flat_name = f"{ns.strip()}.{flat_name}"
             call_id = str(item.get("call_id") or item.get("id") or f"call_{secrets.token_hex(8)}")
             args = item.get("arguments", "{}")
             if not isinstance(args, str):
                 args = json.dumps(args, ensure_ascii=False)
-            append_tool_call(call_id, name.strip(), args)
+            append_tool_call(call_id, flat_name, args)
         elif item_type == "custom_tool_call":
             name = str(item.get("name") or "apply_patch").strip()
+            ns = item.get("namespace")
+            if isinstance(ns, str) and ns.strip():
+                name = f"{ns.strip()}.{name}"
             call_id = str(item.get("call_id") or item.get("id") or f"call_{secrets.token_hex(8)}")
             raw_in = item.get("input", "")
             raw_in_str = (
@@ -1002,9 +1415,36 @@ def response_items_to_chat_messages(
             )
             args = json.dumps({"input": raw_in_str}, ensure_ascii=False)
             append_tool_call(call_id, name, args)
-        elif item_type in ("function_call_output", "custom_tool_call_output"):
+        elif item_type == "tool_search_call":
+            call_id = str(item.get("call_id") or item.get("id") or f"call_{secrets.token_hex(8)}")
+            raw_args = item.get("arguments", {})
+            args = (
+                raw_args
+                if isinstance(raw_args, str)
+                else json.dumps(raw_args if raw_args is not None else {}, ensure_ascii=False)
+            )
+            append_tool_call(call_id, CLIENT_TOOL_SEARCH_NAME, args)
+        elif item_type == "multi_agent_call":
+            raw_name = item.get("name") if isinstance(item.get("name"), str) else item.get("action")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                continue
+            flat_name = raw_name.strip()
+            ns = item.get("namespace")
+            if isinstance(ns, str) and ns.strip():
+                flat_name = f"{ns.strip()}.{flat_name}"
+            call_id = str(item.get("call_id") or item.get("id") or f"call_{secrets.token_hex(8)}")
+            args = item.get("arguments", "{}")
+            if not isinstance(args, str):
+                args = json.dumps(args, ensure_ascii=False)
+            append_tool_call(call_id, flat_name, args)
+        elif item_type in (
+            "function_call_output",
+            "custom_tool_call_output",
+            "multi_agent_call_output",
+        ):
             call_id = str(item.get("call_id") or "").strip()
             output_text = _flatten_tool_output(item.get("output", ""))
+            pending_reasoning_parts.clear()
             if call_id and call_id in seen_call_ids:
                 flush_pending_user()
                 flush_pending_assistant()
@@ -1018,8 +1458,36 @@ def response_items_to_chat_messages(
             else:
                 # Standalone / cross-thread tool output without a paired call_id (Codex app-server edge case).
                 append_user_message(f"[Tool output]\n{output_text}", count_turn=False)
+        elif item_type == "tool_search_output":
+            call_id = str(item.get("call_id") or "").strip()
+            rendered_found = _render_tool_search_output(
+                item.get("tools"),
+                seen_search_tools,
+                seen_search_namespaces,
+            )
+            pending_reasoning_parts.clear()
+            if call_id and call_id in seen_call_ids:
+                flush_pending_user()
+                flush_pending_assistant()
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": rendered_found,
+                    }
+                )
+            else:
+                append_user_message(f"[Tool search results]\n{rendered_found}", count_turn=False)
+        elif item_type == "agent_message":
+            agent_text = _flatten_agent_message_item(item)
+            if agent_text:
+                append_user_message(agent_text, count_turn=False)
+        elif item_type == "additional_tools":
+            # Tools carried in `additional_tools` are hoisted into chat_tools by normalize_responses_request.
+            continue
         elif item_type in ("compaction", "compaction_summary"):
             flush_pending_user()
+            pending_reasoning_parts.clear()
             summary, decomp_bytes = _decode_compaction_content_with_size(
                 item.get("encrypted_content")
             )
@@ -1061,7 +1529,9 @@ def response_items_to_chat_messages(
         elif item_type == "compaction_trigger":
             trigger_compaction = True
         elif item_type == "reasoning":
-            continue
+            r_text = _extract_reasoning_item_text(item)
+            if r_text:
+                pending_reasoning_parts.append(r_text)
         elif item_type in ("input_text", "output_text", "text") and isinstance(
             item.get("text"), str
         ):
@@ -1071,6 +1541,29 @@ def response_items_to_chat_messages(
 
     flush_pending_user()
     flush_pending_assistant()
+    # Align contiguous tool result runs to the exact call_id order of the preceding assistant turn.
+    idx = 0
+    while idx < len(messages):
+        if messages[idx].get("role") != "tool":
+            idx += 1
+            continue
+        end = idx
+        while end < len(messages) and messages[end].get("role") == "tool":
+            end += 1
+        if idx > 0 and end - idx > 1:
+            prev_calls = messages[idx - 1].get("tool_calls") or []
+            order = [
+                str(c.get("id") or "")
+                for c in prev_calls
+                if isinstance(c, dict) and c.get("id")
+            ]
+            if order:
+                rank = {cid: pos for pos, cid in enumerate(order)}
+                messages[idx:end] = sorted(
+                    messages[idx:end],
+                    key=lambda m: rank.get(str(m.get("tool_call_id") or ""), len(order)),
+                )
+        idx = end
     normalized = _normalize_role_sequence(messages)
     # Collapse any remaining consecutive plain user turns created after folding mid-stream
     # developer/system items so strict alternating GGUF Jinja templates always succeed.
@@ -1140,7 +1633,16 @@ def normalize_responses_request(
     )
     if estimate_serialized_bytes(chat_messages, MAX_BODY_BYTES) > MAX_BODY_BYTES:
         raise ValueError("展开后的消息大小超出上限")
-    chat_tools, custom_names = _normalize_response_tools(raw.get("tools"))
+    extra_input_tools = _collect_input_extra_tools(all_items)
+    top_additional = raw.get("additional_tools")
+    if isinstance(top_additional, list):
+        extra_input_tools = [
+            *(entry for entry in top_additional if isinstance(entry, dict)),
+            *extra_input_tools,
+        ]
+    chat_tools, custom_names, tool_map, tool_aliases = _normalize_response_tools_full(
+        raw.get("tools"), extra_input_tools
+    )
     tool_choice = _normalize_response_tool_choice(raw.get("tool_choice"), chat_tools)
 
     chat_payload: dict[str, Any] = {
@@ -1211,6 +1713,13 @@ def normalize_responses_request(
     if not isinstance(store, bool):
         raise ValueError("store 必须为布尔值")
 
+    raw_include = raw.get("include")
+    include_list = (
+        [str(x) for x in raw_include if isinstance(x, str)]
+        if isinstance(raw_include, list)
+        else []
+    )
+
     return {
         "model": model,
         "stream": stream,
@@ -1219,6 +1728,10 @@ def normalize_responses_request(
         "input_items": all_items,
         "chat_payload": chat_payload,
         "custom_tool_names": custom_names,
+        "tool_map": tool_map,
+        "tool_aliases": tool_aliases,
+        "include": include_list,
+        "raw_request": raw,
         "tools_echo": raw.get("tools") if isinstance(raw.get("tools"), list) else [],
         "tool_choice_echo": raw.get("tool_choice") if raw.get("tool_choice") is not None else "auto",
         "parallel_tool_calls": raw.get("parallel_tool_calls", True)
@@ -1238,6 +1751,140 @@ def normalize_responses_request(
         "trigger_compaction": trigger_compaction,
         "compact_threshold": compact_threshold,
     }
+
+
+def prepare_native_responses_payload(
+    spec: dict[str, Any],
+    *,
+    internal_model: str,
+    effective_effort: str | None = None,
+    policy_applied: bool = False,
+    effective_ctx: int | None = None,
+) -> dict[str, Any]:
+    """Build a stateless, Strata-native `/v1/responses` payload while preserving full Codex semantics.
+
+    Resolves ColabOne-only stateful features (`previous_response_id`, `item_reference`,
+    `compaction` / `compaction_summary` items, `context_management`, `store`) while keeping
+    `namespace`, `tool_search`, `tool_search_call`, `tool_search_output`, `additional_tools`,
+    `custom_tool_call`, `multi_agent_call`, `agent_message`, and `reasoning` intact so Strata
+    preserves in-place tool-search KV caching and native tool-call validation.
+    """
+    raw = spec.get("raw_request")
+    payload: dict[str, Any] = dict(raw) if isinstance(raw, dict) else {}
+    payload["model"] = internal_model
+    payload["stream"] = bool(spec.get("stream", False))
+    payload["store"] = False
+    payload.pop("previous_response_id", None)
+    payload.pop("context_management", None)
+
+    expanded_input: list[dict[str, Any]] = []
+    has_user = False
+    user_count = 0
+    total_compaction_bytes = 0
+    for item in spec.get("input_items") or []:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        if item_type == "compaction_trigger":
+            continue
+        if item_type in ("compaction", "compaction_summary"):
+            summary, decomp_bytes = _decode_compaction_content_with_size(
+                item.get("encrypted_content")
+            )
+            total_compaction_bytes += decomp_bytes
+            if total_compaction_bytes > MAX_TOTAL_COMPACTION_DECOMPRESSED_BYTES:
+                raise ValueError("压缩历史内容总大小超出上限")
+            if not summary and isinstance(item.get("summary"), str):
+                raw_fallback = item["summary"]
+                total_compaction_bytes += len(raw_fallback.encode("utf-8"))
+                if total_compaction_bytes > MAX_TOTAL_COMPACTION_DECOMPRESSED_BYTES:
+                    raise ValueError("压缩历史内容总大小超出上限")
+                summary = raw_fallback.strip()
+            if summary:
+                block = (
+                    f"[Compacted conversation summary]\n"
+                    f"{COMPACTION_REPLAY_GUARD_NOTE}\n\n"
+                    f"{summary}"
+                    if user_count >= 2
+                    else f"[Compacted conversation summary]\n{summary}"
+                )
+                role = "assistant" if has_user else "system"
+                part_type = "output_text" if role == "assistant" else "input_text"
+                expanded_input.append(
+                    {
+                        "type": "message",
+                        "role": role,
+                        "content": [{"type": part_type, "text": block}],
+                    }
+                )
+            continue
+        if item_type == "reasoning":
+            # Keep Strata's own `strata.r1:` tokens untouched; convert ColabOne tokens or
+            # summary-only / foreign-encrypted reasoning items into `reasoning_text` so Strata replays them.
+            enc_val = item.get("encrypted_content")
+            is_strata_token = isinstance(enc_val, str) and enc_val.startswith(_STRATA_REASONING_PREFIX)
+            if not item.get("content") and not is_strata_token:
+                if isinstance(enc_val, str) and enc_val.startswith(COLABONE_REASONING_PREFIX):
+                    decoded = decode_reasoning_content(enc_val)
+                    if decoded:
+                        patched = dict(item)
+                        patched["content"] = [{"type": "reasoning_text", "text": decoded}]
+                        patched.pop("encrypted_content", None)
+                        expanded_input.append(patched)
+                        continue
+                if item.get("summary"):
+                    summary_text = _extract_reasoning_item_text(item)
+                    if summary_text:
+                        patched = dict(item)
+                        patched["content"] = [{"type": "reasoning_text", "text": summary_text}]
+                        patched.pop("encrypted_content", None)
+                        expanded_input.append(patched)
+                        continue
+        if (item_type == "message" or (item_type is None and "role" in item)) and item.get("role") == "user":
+            has_user = True
+            user_count += 1
+        elif item_type in ("input_text", "output_text", "text") and isinstance(item.get("text"), str):
+            has_user = True
+            user_count += 1
+            expanded_input.append(
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": item["text"]}],
+                }
+            )
+            continue
+        expanded_input.append(item)
+    if not expanded_input:
+        expanded_input.append(
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Continue."}],
+            }
+        )
+    payload["input"] = expanded_input
+
+    existing_reasoning = (
+        dict(payload["reasoning"]) if isinstance(payload.get("reasoning"), dict) else {}
+    )
+    if policy_applied and effective_effort is not None:
+        existing_reasoning["effort"] = effective_effort
+        payload["reasoning"] = existing_reasoning
+    elif existing_reasoning:
+        raw_eff = existing_reasoning.get("effort")
+        if isinstance(raw_eff, str) and raw_eff.strip():
+            cleaned = raw_eff.strip().lower()
+            if cleaned in ("none", "off", "minimal", "low", "medium", "high", "xhigh"):
+                existing_reasoning["effort"] = "none" if cleaned == "off" else cleaned
+            elif cleaned in _HIGH_REASONING_EFFORTS:
+                existing_reasoning["effort"] = "high"
+            payload["reasoning"] = existing_reasoning
+
+    max_out = payload.get("max_output_tokens")
+    if isinstance(max_out, int) and not isinstance(max_out, bool) and isinstance(effective_ctx, int) and effective_ctx > 0:
+        payload["max_output_tokens"] = min(max_out, effective_ctx)
+    return payload
 
 
 def normalize_compact_request(
@@ -1304,18 +1951,42 @@ def render_items_for_compaction(items: list[dict[str, Any]], max_item_chars: int
             if text.strip():
                 blocks.append(f"[{role}]\n{clip(text)}")
         elif item_type == "function_call":
-            name = item.get("name", "tool")
+            name = str(item.get("name") or "tool").strip()
+            ns = item.get("namespace")
+            if isinstance(ns, str) and ns.strip():
+                name = f"{ns.strip()}.{name}"
             args = item.get("arguments", "")
             if not isinstance(args, str):
                 args = json.dumps(args, ensure_ascii=False)
             blocks.append(f"[TOOL_CALL: {name}]\n{clip(args, 3000)}")
         elif item_type == "custom_tool_call":
-            name = item.get("name", "apply_patch")
+            name = str(item.get("name") or "apply_patch").strip()
+            ns = item.get("namespace")
+            if isinstance(ns, str) and ns.strip():
+                name = f"{ns.strip()}.{name}"
             raw_in = item.get("input", "")
             if not isinstance(raw_in, str):
                 raw_in = json.dumps(raw_in, ensure_ascii=False)
             blocks.append(f"[CUSTOM_TOOL_CALL: {name}]\n{clip(raw_in, 4000)}")
-        elif item_type in ("function_call_output", "custom_tool_call_output"):
+        elif item_type == "tool_search_call":
+            args = item.get("arguments", {})
+            if not isinstance(args, str):
+                args = json.dumps(args, ensure_ascii=False)
+            blocks.append(f"[TOOL_CALL: {CLIENT_TOOL_SEARCH_NAME}]\n{clip(args, 1000)}")
+        elif item_type == "multi_agent_call":
+            name = str(item.get("name") or item.get("action") or "agent_tool").strip()
+            ns = item.get("namespace")
+            if isinstance(ns, str) and ns.strip():
+                name = f"{ns.strip()}.{name}"
+            args = item.get("arguments", "")
+            if not isinstance(args, str):
+                args = json.dumps(args, ensure_ascii=False)
+            blocks.append(f"[TOOL_CALL: {name}]\n{clip(args, 3000)}")
+        elif item_type in (
+            "function_call_output",
+            "custom_tool_call_output",
+            "multi_agent_call_output",
+        ):
             out_text = _flatten_tool_output(item.get("output", ""))
             if len(out_text) > 4000:
                 rendered_out = extract_semantic_tool_output(
@@ -1326,6 +1997,20 @@ def render_items_for_compaction(items: list[dict[str, Any]], max_item_chars: int
             else:
                 rendered_out = clip(out_text, 4000)
             blocks.append(f"[TOOL_OUTPUT]\n{rendered_out}")
+        elif item_type in ("tool_search_output", "additional_tools"):
+            found_tools, _, _, _ = _normalize_response_tools_full(item.get("tools") or [])
+            names = [
+                str((t.get("function") or {}).get("name") or "")
+                for t in found_tools
+                if isinstance(t, dict)
+            ]
+            names = [n for n in names if n]
+            if names:
+                blocks.append(f"[LOADED_TOOLS]\n{', '.join(names[:40])}")
+        elif item_type == "agent_message":
+            agent_text = _flatten_agent_message_item(item)
+            if agent_text:
+                blocks.append(f"[AGENT_MESSAGE]\n{clip(agent_text)}")
         elif item_type in ("compaction", "compaction_summary"):
             prev, decomp_bytes = _decode_compaction_content_with_size(
                 item.get("encrypted_content")
@@ -2784,6 +3469,38 @@ def make_response_envelope(
     }
 
 
+def _parse_tool_search_arguments(raw_args: str) -> dict[str, Any]:
+    """Parse tool_search JSON arguments string into an object for Responses `tool_search_call`."""
+    text = (raw_args or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+        return {"query": str(parsed)}
+    except Exception:
+        return {"query": text}
+
+
+def _make_reasoning_output_item(
+    item_id: str,
+    text: str,
+    *,
+    include_encrypted: bool = False,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "id": item_id,
+        "type": "reasoning",
+        "status": "completed",
+        "summary": [{"type": "summary_text", "text": text}],
+        "content": [{"type": "reasoning_text", "text": text}],
+    }
+    if include_encrypted and text:
+        item["encrypted_content"] = encode_reasoning_content(text)
+    return item
+
+
 def chat_completion_to_response(
     chat_json: dict[str, Any],
     spec: dict[str, Any],
@@ -2805,16 +3522,18 @@ def chat_completion_to_response(
 
     output: list[dict[str, Any]] = list(prefix_output or [])
     custom_names: set[str] = spec.get("custom_tool_names") or set()
+    tool_map: dict[str, dict[str, Any]] = spec.get("tool_map") or {}
+    tool_aliases: dict[str, str] = spec.get("tool_aliases") or {}
+    include_encrypted = "reasoning.encrypted_content" in (spec.get("include") or ())
 
     reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
     if isinstance(reasoning, str) and reasoning:
         output.append(
-            {
-                "id": f"rs_{secrets.token_hex(12)}",
-                "type": "reasoning",
-                "status": "completed",
-                "summary": [{"type": "summary_text", "text": reasoning}],
-            }
+            _make_reasoning_output_item(
+                f"rs_{secrets.token_hex(12)}",
+                reasoning,
+                include_encrypted=include_encrypted,
+            )
         )
 
     content = message.get("content")
@@ -2840,33 +3559,49 @@ def chat_completion_to_response(
         if not isinstance(tc, dict):
             continue
         fn = tc.get("function") or {}
-        name = str(fn.get("name") or "")
+        raw_name = str(fn.get("name") or "")
         args = fn.get("arguments", "{}")
         if not isinstance(args, str):
             args = json.dumps(args, ensure_ascii=False)
         call_id = str(tc.get("id") or f"call_{secrets.token_hex(8)}")
-        if name in custom_names:
+        ns, wire_name, kind = _resolve_output_tool_meta(
+            raw_name, tool_map, tool_aliases, custom_names
+        )
+        if kind == "tool_search":
             output.append(
                 {
-                    "id": f"ctc_{secrets.token_hex(12)}",
-                    "type": "custom_tool_call",
+                    "id": f"tsc_{secrets.token_hex(12)}",
+                    "type": "tool_search_call",
                     "status": "completed",
+                    "execution": "client",
                     "call_id": call_id,
-                    "name": name,
-                    "input": _unwrap_custom_tool_input(args),
+                    "arguments": _parse_tool_search_arguments(args),
                 }
             )
+        elif kind == "custom":
+            item_out: dict[str, Any] = {
+                "id": f"ctc_{secrets.token_hex(12)}",
+                "type": "custom_tool_call",
+                "status": "completed",
+                "call_id": call_id,
+                "name": wire_name,
+                "input": _unwrap_custom_tool_input(args),
+            }
+            if ns:
+                item_out["namespace"] = ns
+            output.append(item_out)
         else:
-            output.append(
-                {
-                    "id": f"fc_{secrets.token_hex(12)}",
-                    "type": "function_call",
-                    "status": "completed",
-                    "call_id": call_id,
-                    "name": name,
-                    "arguments": args,
-                }
-            )
+            item_out = {
+                "id": f"fc_{secrets.token_hex(12)}",
+                "type": "function_call",
+                "status": "completed",
+                "call_id": call_id,
+                "name": wire_name,
+                "arguments": args,
+            }
+            if ns:
+                item_out["namespace"] = ns
+            output.append(item_out)
 
     if not output:
         output.append(
@@ -2939,6 +3674,14 @@ class ColabOneResponsesStreamTranslator:
         self.seq = 0
         self.output: list[dict[str, Any]] = []
         self.custom_names: set[str] = spec.get("custom_tool_names") or set()
+        self.tool_map: dict[str, dict[str, Any]] = spec.get("tool_map") or {}
+        self.tool_aliases: dict[str, str] = spec.get("tool_aliases") or {}
+        self.include_encrypted: bool = "reasoning.encrypted_content" in (
+            spec.get("include") or ()
+        )
+        self._known_tool_names: tuple[str, ...] = tuple(
+            set(self.custom_names) | set(self.tool_map.keys()) | set(self.tool_aliases.keys())
+        )
         self.fallback_input_tokens = fallback_input_tokens
         self.extra_usage = extra_usage
         self.min_input_tokens = min_input_tokens
@@ -2993,12 +3736,11 @@ class ColabOneResponsesStreamTranslator:
         self.reasoning_closed = True
         idx = self.reasoning_index
         part = {"type": "summary_text", "text": self.reasoning_text}
-        item = {
-            "id": self.reasoning_id,
-            "type": "reasoning",
-            "status": "completed",
-            "summary": [part],
-        }
+        item = _make_reasoning_output_item(
+            self.reasoning_id,
+            self.reasoning_text,
+            include_encrypted=self.include_encrypted,
+        )
         self.output[idx] = item
         return [
             self._emit(
@@ -3171,84 +3913,108 @@ class ColabOneResponsesStreamTranslator:
                 tc_idx = int(raw_idx) if isinstance(raw_idx, int) else 0
                 fn = tc.get("function") or {}
                 entry = self.tool_calls.get(tc_idx)
-                if entry is None:
-                    name = str(fn.get("name") or "")
-                    call_id = str(tc.get("id") or f"call_{secrets.token_hex(8)}")
-                    is_custom = name in self.custom_names
-                    item_id = (
-                        f"ctc_{secrets.token_hex(12)}"
-                        if is_custom
-                        else f"fc_{secrets.token_hex(12)}"
+
+                def _sync_entry_item(ent: dict[str, Any]) -> None:
+                    ns, wire_name, kind = _resolve_output_tool_meta(
+                        ent["raw_name"],
+                        self.tool_map,
+                        self.tool_aliases,
+                        self.custom_names,
                     )
+                    ent["namespace"] = ns
+                    ent["name"] = wire_name
+                    ent["kind"] = kind
+                    ent["is_custom"] = kind == "custom"
+                    ent["is_tool_search"] = kind == "tool_search"
+                    if not ent["added_emitted"]:
+                        if kind == "tool_search":
+                            ent["item_id"] = f"tsc_{secrets.token_hex(12)}"
+                            self.output[ent["output_index"]] = {
+                                "id": ent["item_id"],
+                                "type": "tool_search_call",
+                                "status": "in_progress",
+                                "execution": "client",
+                                "call_id": ent["call_id"],
+                                "arguments": {},
+                            }
+                        elif kind == "custom":
+                            ent["item_id"] = f"ctc_{secrets.token_hex(12)}"
+                            item_obj: dict[str, Any] = {
+                                "id": ent["item_id"],
+                                "type": "custom_tool_call",
+                                "status": "in_progress",
+                                "call_id": ent["call_id"],
+                                "name": wire_name,
+                                "input": "",
+                            }
+                            if ns:
+                                item_obj["namespace"] = ns
+                            self.output[ent["output_index"]] = item_obj
+                        else:
+                            if not ent["item_id"].startswith("fc_"):
+                                ent["item_id"] = f"fc_{secrets.token_hex(12)}"
+                            item_obj = {
+                                "id": ent["item_id"],
+                                "type": "function_call",
+                                "status": "in_progress",
+                                "call_id": ent["call_id"],
+                                "name": wire_name,
+                                "arguments": "",
+                            }
+                            if ns:
+                                item_obj["namespace"] = ns
+                            self.output[ent["output_index"]] = item_obj
+
+                if entry is None:
+                    raw_name = str(fn.get("name") or "")
+                    call_id = str(tc.get("id") or f"call_{secrets.token_hex(8)}")
                     out_idx = len(self.output)
                     entry = {
-                        "item_id": item_id,
+                        "item_id": f"fc_{secrets.token_hex(12)}",
                         "output_index": out_idx,
                         "call_id": call_id,
-                        "name": name,
-                        "is_custom": is_custom,
+                        "raw_name": raw_name,
+                        "name": raw_name,
+                        "namespace": None,
+                        "kind": "function",
+                        "is_custom": False,
+                        "is_tool_search": False,
                         "arguments": "",
                         "buffered_args": [],
                         "added_emitted": False,
                     }
+                    self.output.append({})
                     self.tool_calls[tc_idx] = entry
-                    if is_custom:
-                        item = {
-                            "id": item_id,
-                            "type": "custom_tool_call",
-                            "status": "in_progress",
-                            "call_id": call_id,
-                            "name": name,
-                            "input": "",
-                        }
-                        self.output.append(item)
-                    else:
-                        item = {
-                            "id": item_id,
-                            "type": "function_call",
-                            "status": "in_progress",
-                            "call_id": call_id,
-                            "name": name,
-                            "arguments": "",
-                        }
-                        self.output.append(item)
+                    _sync_entry_item(entry)
                 else:
                     if isinstance(tc.get("id"), str) and tc["id"]:
                         entry["call_id"] = tc["id"]
                         self.output[entry["output_index"]]["call_id"] = tc["id"]
                     if isinstance(fn.get("name"), str) and fn["name"]:
-                        entry["name"] += fn["name"]
-                        if entry["name"] in self.custom_names and not entry["added_emitted"]:
-                            entry["is_custom"] = True
-                            entry["item_id"] = f"ctc_{secrets.token_hex(12)}"
-                            entry["buffered_args"].clear()
-                            self.output[entry["output_index"]] = {
-                                "id": entry["item_id"],
-                                "type": "custom_tool_call",
-                                "status": "in_progress",
-                                "call_id": entry["call_id"],
-                                "name": entry["name"],
-                                "input": "",
-                            }
-                        else:
+                        entry["raw_name"] += fn["name"]
+                        _sync_entry_item(entry)
+                        if entry["added_emitted"] and entry["kind"] == "function":
                             self.output[entry["output_index"]]["name"] = entry["name"]
+                            if entry["namespace"]:
+                                self.output[entry["output_index"]]["namespace"] = entry["namespace"]
 
                 arg_delta = fn.get("arguments")
                 has_arg_delta = isinstance(arg_delta, str) and bool(arg_delta)
-                could_be_custom_prefix = (
-                    not entry["is_custom"]
-                    and bool(entry["name"])
+                deferred_kind = entry["is_custom"] or entry["is_tool_search"]
+                could_be_prefix = (
+                    not deferred_kind
+                    and bool(entry["raw_name"])
                     and not has_arg_delta
                     and any(
-                        cn.startswith(entry["name"]) and cn != entry["name"]
-                        for cn in self.custom_names
+                        kn.startswith(entry["raw_name"]) and kn != entry["raw_name"]
+                        for kn in self._known_tool_names
                     )
                 )
                 if (
-                    not entry["is_custom"]
+                    not deferred_kind
                     and not entry["added_emitted"]
                     and entry["name"]
-                    and not could_be_custom_prefix
+                    and not could_be_prefix
                 ):
                     entry["added_emitted"] = True
                     events.append(
@@ -3275,7 +4041,7 @@ class ColabOneResponsesStreamTranslator:
 
                 if has_arg_delta:
                     entry["arguments"] += arg_delta
-                    if not entry["is_custom"]:
+                    if not deferred_kind:
                         if entry["added_emitted"]:
                             events.append(
                                 self._emit(
@@ -3299,7 +4065,39 @@ class ColabOneResponsesStreamTranslator:
         for tc_idx in sorted(self.tool_calls):
             entry = self.tool_calls[tc_idx]
             out_idx = entry["output_index"]
-            if entry["is_custom"]:
+            ns = entry.get("namespace")
+            if entry.get("is_tool_search"):
+                parsed_args = _parse_tool_search_arguments(entry["arguments"])
+                in_progress_item = {
+                    "id": entry["item_id"],
+                    "type": "tool_search_call",
+                    "status": "in_progress",
+                    "execution": "client",
+                    "call_id": entry["call_id"],
+                    "arguments": parsed_args,
+                }
+                events.append(
+                    self._emit(
+                        "response.output_item.added",
+                        {"output_index": out_idx, "item": in_progress_item},
+                    )
+                )
+                done_item = {
+                    "id": entry["item_id"],
+                    "type": "tool_search_call",
+                    "status": "completed",
+                    "execution": "client",
+                    "call_id": entry["call_id"],
+                    "arguments": parsed_args,
+                }
+                self.output[out_idx] = done_item
+                events.append(
+                    self._emit(
+                        "response.output_item.done",
+                        {"output_index": out_idx, "item": done_item},
+                    )
+                )
+            elif entry["is_custom"]:
                 unwrapped = _unwrap_custom_tool_input(entry["arguments"])
                 in_progress_item = {
                     "id": entry["item_id"],
@@ -3309,6 +4107,8 @@ class ColabOneResponsesStreamTranslator:
                     "name": entry["name"],
                     "input": "",
                 }
+                if ns:
+                    in_progress_item["namespace"] = ns
                 events.append(
                     self._emit(
                         "response.output_item.added",
@@ -3344,6 +4144,8 @@ class ColabOneResponsesStreamTranslator:
                     "name": entry["name"],
                     "input": unwrapped,
                 }
+                if ns:
+                    done_item["namespace"] = ns
                 self.output[out_idx] = done_item
                 events.append(
                     self._emit(
@@ -3391,6 +4193,8 @@ class ColabOneResponsesStreamTranslator:
                     "name": entry["name"],
                     "arguments": entry["arguments"],
                 }
+                if ns:
+                    done_item["namespace"] = ns
                 self.output[out_idx] = done_item
                 events.append(
                     self._emit(

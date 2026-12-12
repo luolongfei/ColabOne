@@ -24,6 +24,7 @@ describe("apiSpeed formatting and summary helpers", () => {
     expect(formatTokenCount(1280)).toBe("1,280");
     expect(requestKindLabel("chat")).toBe("Chat");
     expect(requestKindLabel("responses")).toBe("Responses");
+    expect(requestKindLabel("messages")).toBe("Messages");
     expect(requestKindLabel("compact")).toBe("Compact");
     expect(requestStateLabel("running")).toBe("生成中");
     expect(requestStateLabel("completed")).toBe("完成");

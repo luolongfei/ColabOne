@@ -639,7 +639,7 @@ export interface ColabOneCompactionBeforeOutline {
 export interface ColabOneCompactionDetail {
   request_id: string;
   seq: number;
-  kind: "chat" | "responses" | "compact" | string;
+  kind: "chat" | "responses" | "messages" | "compact" | string;
   endpoint: string;
   model: string;
   created_at: number;
@@ -666,7 +666,7 @@ export interface ColabOneCompactionDetail {
 export interface PublicAPIRequestMetric {
   seq: number;
   id: string;
-  kind: "chat" | "responses" | "compact";
+  kind: "chat" | "responses" | "messages" | "compact";
   endpoint: string;
   model: string;
   stream: boolean;
@@ -1708,7 +1708,7 @@ export function colabOneModelBlockingTask(state: ColabOneSnapshot) {
   return state.runtime.tasks?.find(
     (task) =>
       (task.state === "running" || task.state === "queued") &&
-      !["public_chat", "public_responses", "public_compact"].includes(task.kind),
+      !["public_chat", "public_responses", "public_messages", "public_compact"].includes(task.kind),
   );
 }
 

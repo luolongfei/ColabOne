@@ -4317,6 +4317,1029 @@ def test_public_api_reasoning_policy_fallback_override_and_codex_metadata(gatewa
         assert completed["response"]["reasoning"]["effort"] == "medium"
 
 
+def test_responses_tier2_codex_namespace_tool_search_additional_tools_and_reasoning_replay(
+    gateway,
+):
+    from server.openai_compat import encode_reasoning_content
+
+    seen_bodies: list[dict] = []
+
+    def upstream(request):
+        assert request.url.path == "/v1/chat/completions"
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        if body.get("stream"):
+            return httpx.Response(
+                200,
+                text=(
+                    'data: {"id":"cmpl-ns","model":"test-model","choices":[{"delta":{"reasoning_content":"Inspect binary first."}}]}\n\n'
+                    'data: {"id":"cmpl-ns","model":"test-model","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_open","type":"function","function":{"name":"mcp__rea__open_binary","arguments":"{\\"path\\":\\"/bin/ls\\"}"}}]}}]}\n\n'
+                    'data: {"id":"cmpl-ns","model":"test-model","choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_search","type":"function","function":{"name":"tool_search","arguments":"{\\"query\\":\\"decompile\\"}"}}]}}]}\n\n'
+                    'data: {"id":"cmpl-ns","model":"test-model","choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":80,"completion_tokens":20,"total_tokens":100}}\n\n'
+                    "data: [DONE]\n\n"
+                ),
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl-ns-sync",
+                "model": "test-model",
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "reasoning_content": "Need open_binary and tool_search.",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_bare_alias",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "open_binary",
+                                        "arguments": '{"path":"/tmp/a"}',
+                                    },
+                                },
+                                {
+                                    "id": "call_ts_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "tool_search",
+                                        "arguments": '{"query":"xrefs"}',
+                                    },
+                                },
+                                {
+                                    "id": "call_patch_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "apply_patch",
+                                        "arguments": '{"input":"*** Begin Patch\\n*** End Patch"}',
+                                    },
+                                },
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 90,
+                    "completion_tokens": 25,
+                    "total_tokens": 115,
+                },
+            },
+        )
+
+    gateway.runtime.active_llm_engine = {"id": "seppia", "name": "Seppia"}
+    gateway.runtime.chat_transport = httpx.MockTransport(upstream)
+
+    payload = {
+        "model": "test-model",
+        "include": ["reasoning.encrypted_content"],
+        "tools": [
+            {
+                "type": "tool_search",
+                "execution": "client",
+                "description": "Search deferred tools",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"],
+                },
+            },
+            {
+                "type": "namespace",
+                "name": "mcp__rea",
+                "description": "Reverse engineering tools",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "open_binary",
+                        "description": "Open a binary file",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string"}},
+                            "required": ["path"],
+                        },
+                    }
+                ],
+            },
+            {
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Apply a freeform patch",
+                "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"},
+            },
+        ],
+        "additional_tools": [
+            {
+                "type": "function",
+                "name": "exec_command",
+                "description": "Run shell command",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"cmd": {"type": "string"}},
+                    "required": ["cmd"],
+                },
+            }
+        ],
+        "input": [
+            {"role": "user", "content": "Analyze /bin/ls"},
+            {
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "Look up deferred tools."}],
+                "encrypted_content": encode_reasoning_content(
+                    "First search for list_procedures in mcp__rea."
+                ),
+            },
+            {
+                "type": "tool_search_call",
+                "call_id": "ts_0",
+                "execution": "client",
+                "arguments": {"query": "list_procedures"},
+            },
+            {
+                "type": "tool_search_output",
+                "call_id": "ts_0",
+                "execution": "client",
+                "status": "completed",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "mcp__rea",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "list_procedures",
+                                "description": "List procedures in binary",
+                                "parameters": {"type": "object", "properties": {}},
+                            }
+                        ],
+                    }
+                ],
+            },
+            {
+                "type": "additional_tools",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "read_memory",
+                        "description": "Read memory region",
+                        "parameters": {"type": "object", "properties": {}},
+                    }
+                ],
+            },
+            {
+                "type": "agent_message",
+                "content": "Proceeding with inspection.",
+            },
+        ],
+    }
+
+    with TestClient(create_colabone_public_app(gateway)) as client:
+        r_sync = client.post("/v1/responses", json=payload, headers=AUTH)
+        assert r_sync.status_code == 200
+        body_sent = seen_bodies[-1]
+        tool_names = [t["function"]["name"] for t in body_sent["tools"]]
+        assert "tool_search" in tool_names
+        assert "mcp__rea.open_binary" in tool_names
+        assert "mcp__rea.list_procedures" in tool_names
+        assert "apply_patch" in tool_names
+        assert "exec_command" in tool_names
+        assert "read_memory" in tool_names
+
+        # Reasoning replay must attach reasoning_content to the paired assistant turn.
+        assistant_turns = [m for m in body_sent["messages"] if m.get("role") == "assistant"]
+        assert any(
+            "First search for list_procedures" in str(m.get("reasoning_content") or "")
+            for m in assistant_turns
+        )
+        # tool_search_output must be rendered into a tool message with discovered tools.
+        tool_turns = [m for m in body_sent["messages"] if m.get("role") == "tool"]
+        assert len(tool_turns) == 1
+        assert tool_turns[0]["tool_call_id"] == "ts_0"
+        assert "list_procedures" in tool_turns[0]["content"]
+
+        # Response items preserve namespace, tool_search_call, custom_tool_call, and encrypted_content.
+        out = r_sync.json()["output"]
+        reasoning_item = next(it for it in out if it["type"] == "reasoning")
+        assert reasoning_item["encrypted_content"].startswith("colabone.r1:")
+        assert reasoning_item["content"][0]["text"] == "Need open_binary and tool_search."
+        fn_item = next(it for it in out if it["type"] == "function_call")
+        assert fn_item["namespace"] == "mcp__rea"
+        assert fn_item["name"] == "open_binary"
+        ts_item = next(it for it in out if it["type"] == "tool_search_call")
+        assert ts_item["execution"] == "client"
+        assert ts_item["arguments"] == {"query": "xrefs"}
+        custom_item = next(it for it in out if it["type"] == "custom_tool_call")
+        assert custom_item["name"] == "apply_patch"
+        assert "*** Begin Patch" in custom_item["input"]
+
+        # Streaming mode emits tool_search_call and namespaced function_call cleanly.
+        r_stream = client.post(
+            "/v1/responses", json={**payload, "stream": True}, headers=AUTH
+        )
+        assert r_stream.status_code == 200
+        sse = parse_sse_events(r_stream.text)
+        completed = next(p for ev, p in sse if ev == "response.completed")
+        s_out = completed["response"]["output"]
+        s_fn = next(it for it in s_out if it["type"] == "function_call")
+        assert s_fn["namespace"] == "mcp__rea"
+        assert s_fn["name"] == "open_binary"
+        s_ts = next(it for it in s_out if it["type"] == "tool_search_call")
+        assert s_ts["execution"] == "client"
+        assert s_ts["arguments"] == {"query": "decompile"}
+
+
+def test_responses_tier1_strata_native_fast_path_and_transparent_fallback(gateway):
+    seen_paths: list[str] = []
+    seen_payloads: list[dict] = []
+    mode = {"behavior": "native"}
+
+    def upstream(request):
+        seen_paths.append(request.url.path)
+        body = json.loads(request.content)
+        seen_payloads.append(body)
+
+        if request.url.path == "/v1/responses":
+            if mode["behavior"] == "404":
+                return httpx.Response(404, json={"error": {"message": "Not Found"}})
+            if mode["behavior"] == "overflow":
+                mode["behavior"] = "native"
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "type": "exceed_context_size_error",
+                            "message": "request (4000 tokens) exceeds the available context size (1024 tokens)",
+                            "n_prompt_tokens": 4000,
+                            "n_ctx": 1024,
+                        }
+                    },
+                )
+            if body.get("stream"):
+                return httpx.Response(
+                    200,
+                    text=(
+                        'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_strata_s1","object":"response","status":"in_progress","model":"test-model","output":[]}}\n\n'
+                        'event: response.output_item.done\ndata: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_1","namespace":"mcp__rea","name":"open_binary","arguments":"{\\"path\\":\\"/a\\"}"}}\n\n'
+                        'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_strata_s1","object":"response","status":"completed","model":"test-model","output":[{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_1","namespace":"mcp__rea","name":"open_binary","arguments":"{\\"path\\":\\"/a\\"}"}],"usage":{"input_tokens":50,"output_tokens":12,"total_tokens":62}}}\n\n'
+                    ),
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "resp_strata_1",
+                    "object": "response",
+                    "status": "completed",
+                    "model": "test-model",
+                    "output": [
+                        {
+                            "id": "msg_1",
+                            "type": "message",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "Strata native OK"}],
+                        }
+                    ],
+                    "usage": {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25},
+                },
+            )
+
+        # Tier 2 fallback or compaction summarization hits /v1/chat/completions
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl-fallback",
+                "model": "test-model",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "Tier2 fallback OK"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 18, "completion_tokens": 6, "total_tokens": 24},
+            },
+        )
+
+    gateway.runtime.active_llm_engine = {"id": "strata", "name": "Strata"}
+    gateway.runtime.chat_transport = httpx.MockTransport(upstream)
+
+    with TestClient(create_colabone_public_app(gateway)) as client:
+        # 1. Native non-streaming forwards namespace/tool_search untouched and stores response.
+        r1 = client.post(
+            "/v1/responses",
+            json={
+                "model": "colabone/auto",
+                "input": "hello native",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "mcp__rea",
+                        "tools": [{"type": "function", "name": "open_binary", "parameters": {"type": "object"}}],
+                    }
+                ],
+            },
+            headers=AUTH,
+        )
+        assert r1.status_code == 200
+        assert seen_paths[-1] == "/v1/responses"
+        assert seen_payloads[-1]["model"] == "test-model"
+        assert seen_payloads[-1]["tools"][0]["type"] == "namespace"
+        data1 = r1.json()
+        assert data1["id"] == "resp_strata_1"
+        assert data1["model"] == "test-model"
+        assert client.get("/v1/responses/resp_strata_1", headers=AUTH).status_code == 200
+
+        # 2. Chaining previous_response_id expands history into native input automatically.
+        r2 = client.post(
+            "/v1/responses",
+            json={
+                "model": "colabone/auto",
+                "previous_response_id": "resp_strata_1",
+                "input": "follow up",
+                "stream": True,
+            },
+            headers=AUTH,
+        )
+        assert r2.status_code == 200
+        assert seen_paths[-1] == "/v1/responses"
+        assert "previous_response_id" not in seen_payloads[-1]
+        assert len(seen_payloads[-1]["input"]) >= 3
+        sse = parse_sse_events(r2.text)
+        completed = next(p for ev, p in sse if ev == "response.completed")
+        assert completed["response"]["output"][0]["namespace"] == "mcp__rea"
+
+        # 3. Context overflow on native /v1/responses compacts and transparently falls back to Tier 2.
+        mode["behavior"] = "overflow"
+        long_input = [
+            {"role": "user", "content": f"turn {i}: " + ("x" * 200)}
+            for i in range(8)
+        ]
+        r3 = client.post(
+            "/v1/responses",
+            json={"model": "test-model", "input": long_input},
+            headers=AUTH,
+        )
+        assert r3.status_code == 200
+        assert seen_paths[-1] == "/v1/chat/completions"
+        assert "Tier2 fallback OK" in json.dumps(r3.json())
+
+        # 4. 404 on native /v1/responses marks dialect unsupported and falls back cleanly.
+        mode["behavior"] = "404"
+        r4 = client.post(
+            "/v1/responses",
+            json={"model": "test-model", "input": "after 404"},
+            headers=AUTH,
+        )
+        assert r4.status_code == 200
+        assert seen_paths[-2:] == ["/v1/responses", "/v1/chat/completions"]
+        # Subsequent request skips /v1/responses directly until engine changes.
+        r5 = client.post(
+            "/v1/responses",
+            json={"model": "test-model", "input": "cached fallback"},
+            headers=AUTH,
+        )
+        assert r5.status_code == 200
+        assert seen_paths[-1] == "/v1/chat/completions"
+
+
+def test_anthropic_messages_api_tier2_tier1_streaming_tools_and_count_tokens(gateway):
+    seen_requests: list[tuple[str, dict]] = []
+
+    def upstream(request):
+        body = json.loads(request.content)
+        seen_requests.append((request.url.path, body))
+        if request.url.path == "/v1/messages/count_tokens":
+            return httpx.Response(200, json={"input_tokens": 123})
+        if request.url.path == "/v1/messages":
+            if body.get("stream"):
+                return httpx.Response(
+                    200,
+                    text=(
+                        'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_strata_s","type":"message","role":"assistant","model":"test-model","content":[],"stop_reason":null,"usage":{"input_tokens":30,"output_tokens":0}}}\n\n'
+                        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+                        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Strata Claude OK"}}\n\n'
+                        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+                        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":4}}\n\n'
+                        'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+                    ),
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "msg_strata_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "test-model",
+                    "content": [{"type": "text", "text": "Strata native anthropic"}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 22, "output_tokens": 5},
+                },
+            )
+        # Tier 2 /v1/chat/completions
+        if body.get("stream"):
+            return httpx.Response(
+                200,
+                text=(
+                    'data: {"id":"cmpl-a","model":"test-model","choices":[{"delta":{"reasoning_content":"Check file"}}]}\n\n'
+                    'data: {"id":"cmpl-a","model":"test-model","choices":[{"delta":{"content":"Reading now."}}]}\n\n'
+                    'data: {"id":"cmpl-a","model":"test-model","choices":[{"delta":{"tool_calls":[{"index":0,"id":"toolu_1","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":\\"a.py\\"}"}}]}}]}\n\n'
+                    'data: {"id":"cmpl-a","model":"test-model","choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":44,"completion_tokens":16,"total_tokens":60}}\n\n'
+                    "data: [DONE]\n\n"
+                ),
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl-a-sync",
+                "model": "test-model",
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "reasoning_content": "Let us call read_file.",
+                            "content": "Calling tool.",
+                            "tool_calls": [
+                                {
+                                    "id": "toolu_sync_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": '{"path":"README.md"}',
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 14, "total_tokens": 54},
+            },
+        )
+
+    gateway.runtime.active_llm_engine = {"id": "seppia", "name": "Seppia"}
+    gateway.runtime.chat_transport = httpx.MockTransport(upstream)
+
+    anthropic_headers = {
+        "x-api-key": KEY,
+        "anthropic-version": "2023-06-01",
+    }
+    anthropic_body = {
+        "model": "colabone/auto",
+        "max_tokens": 512,
+        "system": [{"type": "text", "text": "You are Claude Code."}],
+        "thinking": {"type": "enabled", "budget_tokens": 1024},
+        "stop_sequences": ["</end>"],
+        "tools": [
+            {
+                "name": "read_file",
+                "description": "Read a file from disk",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+                "defer_loading": True,
+            }
+        ],
+        "tool_choice": {"type": "auto", "disable_parallel_tool_use": True},
+        "messages": [
+            {"role": "user", "content": "Inspect README.md"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "Need to search tool"},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_prev",
+                        "name": "tool_search",
+                        "input": {"query": "read_file"},
+                    },
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_prev",
+                        "content": [{"type": "tool_reference", "tool_name": "read_file"}],
+                    }
+                ],
+            },
+        ],
+    }
+
+    with TestClient(create_colabone_public_app(gateway)) as client:
+        # 1. Auth checks with Anthropic error envelope.
+        bad_auth = client.post(
+            "/v1/messages",
+            json=anthropic_body,
+            headers={"x-api-key": "wrong-key", "anthropic-version": "2023-06-01"},
+        )
+        assert bad_auth.status_code == 401
+        assert bad_auth.json()["type"] == "error"
+        assert bad_auth.json()["error"]["type"] == "authentication_error"
+
+        # Conflicting Authorization + x-api-key must be rejected.
+        conflict_auth = client.post(
+            "/v1/messages",
+            json=anthropic_body,
+            headers={"Authorization": "Bearer wrong", "x-api-key": KEY},
+        )
+        assert conflict_auth.status_code == 401
+
+        # 2. Tier 2 non-streaming Anthropic Messages.
+        r1 = client.post("/v1/messages", json=anthropic_body, headers=anthropic_headers)
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["type"] == "message"
+        assert d1["model"] == "test-model"
+        assert d1["stop_reason"] == "tool_use"
+        assert [b["type"] for b in d1["content"]] == ["thinking", "text", "tool_use"]
+        assert d1["content"][2]["name"] == "read_file"
+        assert d1["content"][2]["input"] == {"path": "README.md"}
+        last_path, last_body = seen_requests[-1]
+        assert last_path == "/v1/chat/completions"
+        assert last_body["parallel_tool_calls"] is False
+        assert last_body["stop"] == ["</end>"]
+        assert any(
+            m.get("role") == "tool" and "read_file" in str(m.get("content") or "")
+            for m in last_body["messages"]
+        )
+
+        # 3. Tier 2 streaming Anthropic Messages SSE sequence.
+        r2 = client.post(
+            "/v1/messages",
+            json={**anthropic_body, "stream": True},
+            headers=anthropic_headers,
+        )
+        assert r2.status_code == 200
+        sse = parse_sse_events(r2.text)
+        ev_names = [name for name, _ in sse]
+        assert ev_names[0] == "message_start"
+        assert ev_names[-2:] == ["message_delta", "message_stop"]
+        delta_types = [
+            p["delta"]["type"]
+            for name, p in sse
+            if name == "content_block_delta"
+        ]
+        assert delta_types == ["thinking_delta", "text_delta", "input_json_delta"]
+        msg_delta = next(p for name, p in sse if name == "message_delta")
+        assert msg_delta["delta"]["stop_reason"] == "tool_use"
+
+        # 4. Tier 2 count_tokens returns calibrated estimate.
+        c_tier2 = client.post(
+            "/v1/messages/count_tokens",
+            json={"model": "test-model", "messages": [{"role": "user", "content": "hello"}]},
+            headers=anthropic_headers,
+        )
+        assert c_tier2.status_code == 200
+        assert c_tier2.json()["input_tokens"] >= 1
+
+        # 5. Tier 1 Strata native /v1/messages & /v1/messages/count_tokens.
+        gateway.runtime.active_llm_engine = {"id": "strata", "name": "Strata"}
+        r3 = client.post("/v1/messages", json=anthropic_body, headers=anthropic_headers)
+        assert r3.status_code == 200
+        assert seen_requests[-1][0] == "/v1/messages"
+        assert r3.json()["content"][0]["text"] == "Strata native anthropic"
+
+        r4 = client.post(
+            "/v1/messages",
+            json={**anthropic_body, "stream": True},
+            headers=anthropic_headers,
+        )
+        assert r4.status_code == 200
+        assert seen_requests[-1][0] == "/v1/messages"
+        assert "Strata Claude OK" in r4.text
+
+        c_tier1 = client.post(
+            "/v1/messages/count_tokens",
+            json={"model": "colabone/auto", "messages": [{"role": "user", "content": "hello"}]},
+            headers=anthropic_headers,
+        )
+        assert c_tier1.status_code == 200
+        assert c_tier1.json() == {"input_tokens": 123}
+
+        # Telemetry tracks messages requests cleanly.
+        snap = gateway.snapshot()
+        assert any(
+            req["kind"] == "messages" and req["endpoint"] == "/v1/messages"
+            for req in snap["recent_requests"]
+        )
+
+
+def test_public_api_url_normalization_and_auto_dialect_detection(gateway):
+    def upstream(request):
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl-auto",
+                "object": "chat.completion",
+                "model": "test-model",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "Auto OK"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13},
+            },
+        )
+
+    gateway.runtime.active_llm_engine = {"id": "seppia", "name": "Seppia"}
+    gateway.runtime.chat_transport = httpx.MockTransport(upstream)
+
+    with TestClient(create_colabone_public_app(gateway)) as client:
+        # 1. Models aliases: prefix-free, duplicate /v1, Codex backend prefix.
+        for path in (
+            "/models",
+            "/v1/models/",
+            "/v1/v1/models",
+            "/backend-api/codex/models",
+        ):
+            r = client.get(path, headers=AUTH)
+            assert r.status_code == 200, path
+            assert r.json()["data"][0]["id"] == "test-model"
+
+        # 2. Prefix-free, duplicate /v1, trailing slash, Codex prefix, and doubled POST rescue.
+        for path in (
+            "/responses",
+            "/v1/responses/",
+            "/v1/v1/responses",
+            "/backend-api/codex/responses",
+            "/v1/responses/responses",
+        ):
+            r = client.post(
+                path,
+                json={"model": "test-model", "input": "hi"},
+                headers=AUTH,
+            )
+            assert r.status_code == 200, path
+            assert r.json()["object"] == "response"
+
+        for path in (
+            "/chat/completions",
+            "/v1/chat/completions/",
+            "/v1/v1/chat/completions",
+            "/v1/chat/completions/chat/completions",
+        ):
+            r = client.post(
+                path,
+                json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}]},
+                headers=AUTH,
+            )
+            assert r.status_code == 200, path
+            assert r.json()["object"] == "chat.completion"
+
+        for path in (
+            "/messages",
+            "/v1/messages/",
+            "/v1/v1/messages",
+            "/v1/messages/messages",
+        ):
+            r = client.post(
+                path,
+                json={
+                    "model": "test-model",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+                headers={"x-api-key": KEY},
+            )
+            assert r.status_code == 200, path
+            assert r.json()["type"] == "message"
+
+        # 3. Cross-dialect auto-detection on explicit endpoints.
+        # Responses payload sent to /v1/chat/completions returns Responses object.
+        r_cross_1 = client.post(
+            "/v1/chat/completions",
+            json={"model": "test-model", "input": "cross responses"},
+            headers=AUTH,
+        )
+        assert r_cross_1.status_code == 200
+        assert r_cross_1.json()["object"] == "response"
+
+        # Chat payload sent to /v1/responses returns Chat Completion object.
+        r_cross_2 = client.post(
+            "/v1/responses",
+            json={"model": "test-model", "messages": [{"role": "user", "content": "cross chat"}]},
+            headers=AUTH,
+        )
+        assert r_cross_2.status_code == 200
+        assert r_cross_2.json()["object"] == "chat.completion"
+
+        # Anthropic payload sent to /v1/chat/completions returns Anthropic Message object.
+        r_cross_3 = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "max_tokens": 128,
+                "system": "Be brief.",
+                "messages": [{"role": "user", "content": "cross anthropic"}],
+            },
+            headers={"x-api-key": KEY, "anthropic-version": "2023-06-01"},
+        )
+        assert r_cross_3.status_code == 200
+        assert r_cross_3.json()["type"] == "message"
+
+        # Chat payload with x-api-key on /v1/chat/completions stays OpenAI Chat (no false positive).
+        r_no_fp = client.post(
+            "/v1/chat/completions",
+            json={"model": "test-model", "messages": [{"role": "user", "content": "stay chat"}]},
+            headers={"x-api-key": KEY},
+        )
+        assert r_no_fp.status_code == 200
+        assert r_no_fp.json()["object"] == "chat.completion"
+
+        # 4. Universal auto-detect roots POST /v1 and POST /.
+        for root_path in ("/v1", "/"):
+            rr = client.post(
+                root_path,
+                json={"model": "test-model", "input": "auto resp"},
+                headers=AUTH,
+            )
+            assert rr.status_code == 200 and rr.json()["object"] == "response"
+
+            rc = client.post(
+                root_path,
+                json={"model": "test-model", "messages": [{"role": "user", "content": "auto chat"}]},
+                headers=AUTH,
+            )
+            assert rc.status_code == 200 and rc.json()["object"] == "chat.completion"
+
+            rm = client.post(
+                root_path,
+                json={
+                    "model": "test-model",
+                    "max_tokens": 64,
+                    "messages": [{"role": "user", "content": "auto claude"}],
+                },
+                headers={"x-api-key": KEY},
+            )
+            assert rm.status_code == 200 and rm.json()["type"] == "message"
+
+        # 5. Unknown/control paths still strictly 404.
+        for bad_path in ("/api/v1/status", "/v1/images/generations", "/v1/jobs"):
+            assert client.post(bad_path, json={}, headers=AUTH).status_code == 404
+
+
+def test_review_regression_guards_anthropic_strata_and_auto_compat(gateway):
+    from server.anthropic_compat import ColabOneAnthropicStreamTranslator
+    from server.openai_compat import (
+        normalize_responses_request,
+        prepare_native_responses_payload,
+        response_items_to_chat_messages,
+    )
+
+    # 1. Assistant text + reasoning + function_call must not emit consecutive assistant turns.
+    chat_msgs, _ = response_items_to_chat_messages(
+        [
+            {"role": "user", "content": "run"},
+            {"type": "message", "role": "assistant", "content": "Checking..."},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Need tool"}]},
+            {"type": "function_call", "call_id": "c1", "name": "exec", "arguments": "{}"},
+        ]
+    )
+    roles = [m["role"] for m in chat_msgs]
+    assert roles == ["user", "assistant"]
+    assert chat_msgs[1]["reasoning_content"] == "Need tool"
+    assert len(chat_msgs[1]["tool_calls"]) == 1
+
+    # 2. Foreign encrypted_content + summary converts to reasoning_text for Strata; xhigh stays xhigh.
+    spec = normalize_responses_request(
+        {
+            "model": "test-model",
+            "input": [
+                {"role": "user", "content": "hi"},
+                {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "Plan A"}],
+                    "encrypted_content": "gAAAAABforeign_cloud_token",
+                },
+            ],
+        }
+    )
+    native_p = prepare_native_responses_payload(
+        spec,
+        internal_model="test-model",
+        effective_effort="xhigh",
+        policy_applied=True,
+        effective_ctx=8192,
+    )
+    assert native_p["reasoning"]["effort"] == "xhigh"
+    r_item = next(it for it in native_p["input"] if it.get("type") == "reasoning")
+    assert r_item["content"] == [{"type": "reasoning_text", "text": "Plan A"}]
+    assert "encrypted_content" not in r_item
+
+    # 3. Anthropic stream translator enforces strict single-open-block nesting even if thinking interleaves.
+    tr = ColabOneAnthropicStreamTranslator({"model": "test-model"})
+    raw_evs = []
+    raw_evs.extend(tr.start())
+    raw_evs.extend(tr.feed_chunk({"choices": [{"delta": {"content": "A"}}]}))
+    raw_evs.extend(tr.feed_chunk({"choices": [{"delta": {"reasoning_content": "T"}}]}))
+    raw_evs.extend(tr.feed_chunk({"choices": [{"delta": {"content": "B"}}]}))
+    raw_evs.extend(tr.finish())
+    parsed = parse_sse_events(b"".join(raw_evs).decode("utf-8"))
+    open_indices: set[int] = set()
+    for ev_name, payload in parsed:
+        if ev_name == "content_block_start":
+            assert not open_indices, f"Nested block opened while {open_indices} still open"
+            open_indices.add(payload["index"])
+        elif ev_name == "content_block_stop":
+            open_indices.remove(payload["index"])
+    assert not open_indices
+
+    seen_bodies: list[tuple[str, dict]] = []
+    fail_mode = {"fail_stream": False, "native_404": False}
+
+    def upstream(request):
+        body = json.loads(request.content)
+        seen_bodies.append((request.url.path, body))
+        if request.url.path == "/v1/responses" and fail_mode["native_404"]:
+            return httpx.Response(404, json={"error": {"message": "old strata"}})
+        if request.url.path == "/v1/responses":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "resp_ok_v2",
+                    "object": "response",
+                    "status": "completed",
+                    "model": "test-model",
+                    "output": [
+                        {
+                            "id": "m1",
+                            "type": "message",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "Upgraded Strata OK"}],
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/v1/messages":
+            if fail_mode["fail_stream"]:
+                return httpx.Response(500, json={"error": {"message": "upstream boom"}})
+            return httpx.Response(
+                200,
+                text=(
+                    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_s1","type":"message","role":"assistant","model":"test-model","content":[],"stop_reason":null,"usage":{"input_tokens":42,"output_tokens":0}}}\n\n'
+                    'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+                    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello live speed"}}\n\n'
+                    'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+                    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":7}}\n\n'
+                    'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+                ),
+            )
+        if fail_mode["fail_stream"]:
+            return httpx.Response(500, json={"error": {"message": "upstream boom"}})
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl-r",
+                "object": "chat.completion",
+                "model": "test-model",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "OK"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
+            },
+        )
+
+    gateway.runtime.active_llm_engine = {"id": "seppia", "name": "Seppia", "version": "0.6.4"}
+    gateway.runtime.chat_transport = httpx.MockTransport(upstream)
+
+    with TestClient(create_colabone_public_app(gateway)) as client:
+        # 4. Non-Latin-1 Unicode URL path with trailing slash returns 404 cleanly (no 500 UnicodeEncodeError).
+        r_uni = client.get("/v1/models/%E4%B8%AD%E6%96%87%E6%A8%A1%E5%9E%8B/", headers=AUTH)
+        assert r_uni.status_code == 404
+
+        # 5. OpenAI-compat wrapper sending `thinking` to /v1/chat/completions stays Chat Completions.
+        r_chat_think = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "disabled"},
+            },
+            headers=AUTH,
+        )
+        assert r_chat_think.status_code == 200
+        assert r_chat_think.json()["object"] == "chat.completion"
+
+        # 6. Anthropic tool_choice=none preserves tools[] in chat_payload, aligns parallel tool_results,
+        #    merges consecutive user turns, and handles repeated tool_reference without empty content.
+        r_anth = client.post(
+            "/v1/messages",
+            json={
+                "model": "test-model",
+                "max_tokens": 256,
+                "tools": [
+                    {
+                        "name": "tool_a",
+                        "input_schema": {"type": "object", "properties": {}},
+                    }
+                ],
+                "tool_choice": {"type": "none"},
+                "messages": [
+                    {"role": "user", "content": "first"},
+                    {"role": "user", "content": "second"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "id": "tu_1", "name": "tool_a", "input": {}},
+                            {"type": "tool_use", "id": "tu_2", "name": "tool_a", "input": {}},
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "tu_2",
+                                "content": [{"type": "tool_reference", "tool_name": "tool_a"}],
+                            },
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "tu_1",
+                                "content": [{"type": "tool_reference", "tool_name": "tool_a"}],
+                            },
+                        ],
+                    },
+                ],
+            },
+            headers={"x-api-key": KEY, "anthropic-version": "2023-06-01"},
+        )
+        assert r_anth.status_code == 200
+        _, anth_body = seen_bodies[-1]
+        assert anth_body["tool_choice"] == "none"
+        assert len(anth_body["tools"]) == 1
+        assert anth_body["messages"][0]["role"] == "user"
+        assert "first" in anth_body["messages"][0]["content"]
+        assert "second" in anth_body["messages"][0]["content"]
+        tool_msgs = [m for m in anth_body["messages"] if m["role"] == "tool"]
+        assert [m["tool_call_id"] for m in tool_msgs] == ["tu_1", "tu_2"]
+        assert any("Already available: tool_a" in m["content"] for m in tool_msgs)
+
+        # 7. Streaming /v1/messages failure emits valid Anthropic SSE error without NameError.
+        fail_mode["fail_stream"] = True
+        r_fail = client.post(
+            "/v1/messages",
+            json={
+                "model": "test-model",
+                "max_tokens": 64,
+                "stream": True,
+                "messages": [{"role": "user", "content": "boom"}],
+            },
+            headers={"x-api-key": KEY, "anthropic-version": "2023-06-01"},
+        )
+        assert r_fail.status_code == 200
+        fail_sse = parse_sse_events(r_fail.text)
+        assert any(ev == "error" and p.get("type") == "error" for ev, p in fail_sse)
+        fail_mode["fail_stream"] = False
+
+        # 8. Engine version change invalidates unsupported native dialect cache.
+        gateway.runtime.active_llm_engine = {"id": "strata", "name": "Strata", "version": "0.2.28"}
+        fail_mode["native_404"] = True
+        r_old = client.post(
+            "/v1/responses", json={"model": "test-model", "input": "old"}, headers=AUTH
+        )
+        assert r_old.status_code == 200
+        assert seen_bodies[-1][0] == "/v1/chat/completions"
+
+        fail_mode["native_404"] = False
+        gateway.runtime.active_llm_engine = {"id": "strata", "name": "Strata", "version": "0.2.29"}
+        r_new = client.post(
+            "/v1/responses", json={"model": "test-model", "input": "new"}, headers=AUTH
+        )
+        assert r_new.status_code == 200
+        assert seen_bodies[-1][0] == "/v1/responses"
+        assert "Upgraded Strata OK" in json.dumps(r_new.json())
+
+        # 9. Live streaming on Strata /v1/messages records exact completion_tokens without getting stuck at 0.
+        r_live = client.post(
+            "/v1/messages",
+            json={
+                "model": "test-model",
+                "max_tokens": 64,
+                "stream": True,
+                "messages": [{"role": "user", "content": "stream"}],
+            },
+            headers={"x-api-key": KEY, "anthropic-version": "2023-06-01"},
+        )
+        assert r_live.status_code == 200
+        latest_msg_metric = next(
+            req for req in gateway.snapshot()["recent_requests"] if req["kind"] == "messages"
+        )
+        assert latest_msg_metric["prompt_tokens"] == 42
+        assert latest_msg_metric["completion_tokens"] == 7
+
+
+
+
 
 
 

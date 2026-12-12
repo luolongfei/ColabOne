@@ -2562,6 +2562,9 @@ onUnmounted(() => {
             <li>
               <code>POST /v1/chat/completions</code>{{ t("api.endpointChatDesc") }}
             </li>
+            <li>
+              <code>POST /v1/messages</code> / <code>POST /v1/messages/count_tokens</code>{{ t("api.endpointMessagesDesc") }}
+            </li>
           </ul>
           <p class="co-field-help">
             {{ t("api.endpointFootNote") }}

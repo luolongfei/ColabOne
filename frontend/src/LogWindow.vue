@@ -100,6 +100,7 @@ const currentActivity = computed(() => {
       load: t("task.load"),
       public_chat: t("task.publicChat"),
       public_responses: t("task.publicResponses"),
+      public_messages: t("task.publicMessages"),
       public_compact: t("task.publicCompact"),
       comfyui_start: t("task.comfyStart"),
       comfyui_run: t("task.comfyRun"),

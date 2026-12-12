@@ -171,6 +171,7 @@ export const jaJPMessages: ColabOneMessages = {
   "task.publicChat": "外部 API チャットリクエストを処理中",
   "task.publicChatShort": "外部 API リクエストを処理中",
   "task.publicResponses": "外部 API Responses リクエストを処理中",
+  "task.publicMessages": "外部 API Messages リクエストを処理中",
   "task.publicCompact": "外部 API コンテキストを圧縮中",
   "task.comfyStart": "リモート ComfyUI を準備・起動中",
   "task.comfyRun": "リモートで ComfyUI ワークフローを実行中",
@@ -182,6 +183,7 @@ export const jaJPMessages: ColabOneMessages = {
   "task.kindLoad": "モデル読み込み中",
   "task.kindPublicChat": "外部 API 推論中",
   "task.kindPublicResponses": "外部 API Responses 推論中",
+  "task.kindPublicMessages": "外部 API Messages 推論中",
   "task.kindPublicCompact": "コンテキスト圧縮中",
   "task.kindComfyStart": "ComfyUI 準備中",
   "task.kindComfyRun": "ComfyUI ワークフロー実行中",
@@ -970,7 +972,7 @@ export const jaJPMessages: ColabOneMessages = {
   "api.sdkHintSuffix":
     " に設定するだけで、cURL・OpenAI Python SDK・Codex・その他互換クライアントから接続できます。",
   "api.compatSummary":
-    "OpenAI Responses API・Chat Completions・ツール呼び出し（function / custom）・Codex コンテキスト圧縮（/v1/responses/compact）に対応。画像・音声入力は未対応。単一インスタンス直列処理のため混雑時は 409 を返します。",
+    "OpenAI Responses API（namespace・tool_search・custom ツール・/v1/responses/compact 対応）・Chat Completions・Anthropic Messages API（/v1/messages・x-api-key 対応）をサポートし、/v1 プレフィックス有無やプロトコルを自動判定します。画像・音声入力は未対応。単一インスタンス直列処理のため混雑時は 409 を返します。",
   "api.endpointsSummary": "エンドポイント一覧と制限",
   "api.endpointModelsDesc": ": 現在ロード済みのモデルと colabone/auto ルーティングエイリアス（コンテキスト長・推論レベル情報付き）を返します。",
   "api.endpointResponsesDesc":
@@ -979,6 +981,8 @@ export const jaJPMessages: ColabOneMessages = {
     ": Codex / OpenAI 互換のコンテキスト圧縮エンドポイント。長文会話を要約し標準 response.compaction 形式で返します。",
   "api.endpointChatDesc":
     ": stream=true/false・tools・developer ロール対応の OpenAI Chat Completions API。",
+  "api.endpointMessagesDesc":
+    ": x-api-key 認証・SSE ストリーミング・thinking・ツール呼び出しに対応した Anthropic Messages API およびトークン計測エンドポイント（Claude Code 等と互換）。",
   "api.endpointFootNote":
     "外部 API を停止しても GPU インスタンス自体は維持されます。インスタンス停止や ComfyUI 起動時は自動でモデルをアンロードします。",
   "api.stateRunning": "生成中",

@@ -46,6 +46,14 @@ const TASK_KIND_LABELS: Record<string, ColabOneLocaleTable> = {
     "ja-JP": "外部 API Responses",
     "ko-KR": "외부 API Responses",
   },
+  "外部 API Messages": {
+    "zh-CN": "外部 API Messages",
+    "en-US": "Public API Messages",
+    "zh-TW": "外部 API Messages",
+    "zh-HK": "外部 API Messages",
+    "ja-JP": "外部 API Messages",
+    "ko-KR": "외부 API Messages",
+  },
   "外部 API 上下文压缩": {
     "zh-CN": "外部 API 上下文压缩",
     "en-US": "Public API context compaction",
@@ -2966,7 +2974,7 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^(模型下载|模型加载|外部 API 对话|外部 API Responses|外部 API 上下文压缩|ComfyUI 启动|ComfyUI 工作流|ComfyUI 任务|音色试听|远端任务)：(进行中|排队中|已完成|失败|已取消)(.*)$/s,
+    re: /^(模型下载|模型加载|外部 API 对话|外部 API Responses|外部 API Messages|外部 API 上下文压缩|ComfyUI 启动|ComfyUI 工作流|ComfyUI 任务|音色试听|远端任务)：(进行中|排队中|已完成|失败|已取消)(.*)$/s,
     format: (m, loc) => {
       const kind = TASK_KIND_LABELS[m[1]!]?.[loc] ?? m[1]!;
       const rawStatus = m[2]!;

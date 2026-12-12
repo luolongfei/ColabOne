@@ -1289,6 +1289,7 @@ const dockTask = computed(() =>
       t.state === "running" &&
       t.kind !== "public_chat" &&
       t.kind !== "public_responses" &&
+      t.kind !== "public_messages" &&
       t.kind !== "public_compact",
   ),
 );
@@ -1477,6 +1478,7 @@ const currentActivity = computed(() =>
           load: t("task.load"),
           public_chat: t("task.publicChat"),
           public_responses: t("task.publicResponses"),
+          public_messages: t("task.publicMessages"),
           public_compact: t("task.publicCompact"),
           comfyui_start: t("task.comfyStart"),
           comfyui_run: t("task.comfyRun"),
@@ -1697,6 +1699,7 @@ const taskKindLabel = (kind?: string) =>
       load: t("task.kindLoad"),
       public_chat: t("task.kindPublicChat"),
       public_responses: t("task.kindPublicResponses"),
+      public_messages: t("task.kindPublicMessages"),
       public_compact: t("task.kindPublicCompact"),
       comfyui_start: t("task.kindComfyStart"),
       comfyui_run: t("task.kindComfyRun"),
@@ -1712,6 +1715,7 @@ const taskBarTitle = (kind: string) =>
     load: t("task.loadRemote"),
     public_chat: t("task.publicChatShort"),
     public_responses: t("task.publicResponses"),
+    public_messages: t("task.publicMessages"),
     public_compact: t("task.publicCompact"),
     comfyui_start: t("task.comfyStart"),
     comfyui_run: t("task.comfyRun"),

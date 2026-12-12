@@ -166,6 +166,7 @@ export const zhCNMessages = {
   "task.publicChat": "正在处理对外 API 对话请求",
   "task.publicChatShort": "正在处理对外 API 请求",
   "task.publicResponses": "正在处理对外 API Responses 请求",
+  "task.publicMessages": "正在处理对外 API Messages 请求",
   "task.publicCompact": "正在压缩对外 API 上下文",
   "task.comfyStart": "正在准备并启动远端 ComfyUI",
   "task.comfyRun": "正在远端运行 ComfyUI 工作流",
@@ -177,6 +178,7 @@ export const zhCNMessages = {
   "task.kindLoad": "模型装载中",
   "task.kindPublicChat": "对外 API 推理中",
   "task.kindPublicResponses": "对外 API Responses 推理中",
+  "task.kindPublicMessages": "对外 API Messages 推理中",
   "task.kindPublicCompact": "对外 API 上下文压缩中",
   "task.kindComfyStart": "准备 ComfyUI 中",
   "task.kindComfyRun": "运行 ComfyUI 工作流中",
@@ -951,7 +953,7 @@ export const zhCNMessages = {
   "api.sdkHintPrefix": "先将密钥设置为环境变量",
   "api.sdkHintSuffix": "，即可用 cURL、OpenAI Python SDK、Codex 或任意兼容客户端接入。",
   "api.compatSummary":
-    "兼容 OpenAI Responses API、Chat Completions、工具调用（function / custom）与 Codex 上下文压缩（/v1/responses/compact）；暂不支持图像或音频输入。单实例串行处理请求，并发繁忙时返回 409。",
+    "兼容 OpenAI Responses API（含 namespace / tool_search / custom 工具与 /v1/responses/compact）、Chat Completions 与 Anthropic Messages API（/v1/messages，支持 x-api-key），并自动识别有无 /v1 前缀及客户端协议；暂不支持图像或音频输入。单实例串行处理请求，并发繁忙时返回 409。",
   "api.endpointsSummary": "接口列表与限制",
   "api.endpointModelsDesc": "：返回当前已装载模型及 colabone/auto 路由别名（含上下文窗口与推理档位元数据）。",
   "api.endpointResponsesDesc":
@@ -960,6 +962,8 @@ export const zhCNMessages = {
     "：Codex / OpenAI 上下文压缩接口，按当前模型上下文长度自动汇总长对话并返回标准 response.compaction 结构。",
   "api.endpointChatDesc":
     "：OpenAI Chat Completions 对话补全接口，支持 stream=true/false、tools 与 developer 角色。",
+  "api.endpointMessagesDesc":
+    "：Anthropic Messages API 与 token 计数接口，支持 x-api-key 鉴权、SSE 流式、thinking 与工具调用（适配 Claude Code 等客户端）。",
   "api.endpointFootNote":
     "关闭对外 API 不会释放远端 GPU；停止实例或启动 ComfyUI 引擎时会自动卸载当前 GGUF 模型并回收显存。",
   "api.stateRunning": "生成中",

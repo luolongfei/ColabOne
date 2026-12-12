@@ -271,7 +271,7 @@ describe("ColabOneSnapshot & ModelSpec defaults and library gating", () => {
       }),
     ];
     expect(canColabOneLoadModel(model, activeTask)).toBe(false);
-    for (const kind of ["public_chat", "public_responses", "public_compact"]) {
+    for (const kind of ["public_chat", "public_responses", "public_messages", "public_compact"]) {
       activeTask.runtime.tasks = [makeTask({ kind, state: "running" })];
       expect(canColabOneLoadModel(model, activeTask)).toBe(true);
     }

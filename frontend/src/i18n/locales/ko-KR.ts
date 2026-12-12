@@ -171,6 +171,7 @@ export const koKRMessages: ColabOneMessages = {
   "task.publicChat": "외부 API 채팅 요청 처리 중",
   "task.publicChatShort": "외부 API 요청 처리 중",
   "task.publicResponses": "외부 API Responses 요청 처리 중",
+  "task.publicMessages": "외부 API Messages 요청 처리 중",
   "task.publicCompact": "외부 API 컨텍스트 압축 중",
   "task.comfyStart": "원격 ComfyUI 준비 및 시작 중",
   "task.comfyRun": "원격 ComfyUI 워크플로 실행 중",
@@ -182,6 +183,7 @@ export const koKRMessages: ColabOneMessages = {
   "task.kindLoad": "모델 로드 중",
   "task.kindPublicChat": "외부 API 추론 중",
   "task.kindPublicResponses": "외부 API Responses 추론 중",
+  "task.kindPublicMessages": "외부 API Messages 추론 중",
   "task.kindPublicCompact": "컨텍스트 압축 중",
   "task.kindComfyStart": "ComfyUI 준비 중",
   "task.kindComfyRun": "ComfyUI 워크플로 실행 중",
@@ -968,7 +970,7 @@ export const koKRMessages: ColabOneMessages = {
   "api.sdkHintSuffix":
     "로 설정하면 cURL, OpenAI Python SDK, Codex 또는 모든 OpenAI 호환 클라이언트에서 연결할 수 있습니다.",
   "api.compatSummary":
-    "OpenAI Responses API, Chat Completions, 도구 호출(function / custom), Codex 컨텍스트 압축(/v1/responses/compact)을 지원합니다. 이미지·오디오 입력은 미지원이며 단일 인스턴스 순차 큐로 동작해 혼잡 시 409를 반환합니다.",
+    "OpenAI Responses API(namespace, tool_search, custom 도구, /v1/responses/compact 포함), Chat Completions 및 Anthropic Messages API(/v1/messages, x-api-key 인증)를 지원하며 /v1 접두사 유무와 클라이언트 프로토콜을 자동 판별합니다. 이미지·오디오 입력은 미지원이며 단일 인스턴스 순차 큐로 동작해 혼잡 시 409를 반환합니다.",
   "api.endpointsSummary": "엔드포인트 목록 및 제한",
   "api.endpointModelsDesc": ": 현재 로드된 모델과 colabone/auto 라우팅 별칭(컨텍스트 길이 및 추론 강도 메타데이터 포함)을 반환합니다.",
   "api.endpointResponsesDesc":
@@ -977,6 +979,8 @@ export const koKRMessages: ColabOneMessages = {
     ": Codex / OpenAI 컨텍스트 압축 엔드포인트. 긴 대화를 자동 요약해 표준 response.compaction 형식으로 반환합니다.",
   "api.endpointChatDesc":
     ": stream=true/false, tools, developer 역할을 지원하는 OpenAI Chat Completions API.",
+  "api.endpointMessagesDesc":
+    ": x-api-key 인증, SSE 스트리밍, thinking 블록, 도구 호출을 지원하는 Anthropic Messages API 및 토큰 카운트 엔드포인트(Claude Code 등 호환).",
   "api.endpointFootNote":
     "외부 API를 꺼도 원격 GPU는 유지됩니다. 인스턴스를 중지하거나 ComfyUI를 시작하면 현재 GGUF 모델이 자동 언로드됩니다.",
   "api.stateRunning": "생성 중",

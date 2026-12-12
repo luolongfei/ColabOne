@@ -1886,6 +1886,7 @@ func (c *ColabOneController) updateWithSessionsLocked(values map[string]any, ses
 			"load":                    "模型加载",
 			"public_chat":             "外部 API 对话",
 			"public_responses":        "外部 API Responses",
+			"public_messages":         "外部 API Messages",
 			"public_compact":          "外部 API 上下文压缩",
 			"comfy_start":             "ComfyUI 启动",
 			"comfy_run":               "ComfyUI 工作流",

@@ -3016,6 +3016,14 @@ export const EXACT_MESSAGES: Record<string, ColabOneLocaleTable> = {
     "外部 API Responses 生成が完了しました",
     "외부 API Responses 생성이 완료되었습니다",
   ),
+  "外部 API Messages 生成完成": row(
+    "外部 API Messages 生成完成",
+    "Public API Messages generation finished",
+    "外部 API Messages 生成完成",
+    "外部 API Messages 生成完成",
+    "外部 API Messages 生成が完了しました",
+    "외부 API Messages 생성이 완료되었습니다",
+  ),
   "推理超时；请减少 max_output_tokens，或开启流式调用（stream=true）": row(
     "推理超时；请减少 max_output_tokens，或开启流式调用（stream=true）",
     "Inference timed out; reduce max_output_tokens or enable streaming (stream=true)",

@@ -168,6 +168,7 @@ export const zhTWMessages: ColabOneMessages = {
   "task.publicChat": "正在處理對外 API 對話請求",
   "task.publicChatShort": "正在處理對外 API 請求",
   "task.publicResponses": "正在處理對外 API Responses 請求",
+  "task.publicMessages": "正在處理對外 API Messages 請求",
   "task.publicCompact": "正在壓縮對外 API 上下文",
   "task.comfyStart": "正在準備並啟動遠端 ComfyUI",
   "task.comfyRun": "正在遠端執行 ComfyUI 工作流程",
@@ -179,6 +180,7 @@ export const zhTWMessages: ColabOneMessages = {
   "task.kindLoad": "模型載入中",
   "task.kindPublicChat": "對外 API 推論中",
   "task.kindPublicResponses": "對外 API Responses 推論中",
+  "task.kindPublicMessages": "對外 API Messages 推論中",
   "task.kindPublicCompact": "對外 API 上下文壓縮中",
   "task.kindComfyStart": "準備 ComfyUI 中",
   "task.kindComfyRun": "執行 ComfyUI 工作流程中",
@@ -952,7 +954,7 @@ export const zhTWMessages: ColabOneMessages = {
   "api.sdkHintPrefix": "先將金鑰設為環境變數",
   "api.sdkHintSuffix": "，即可透過 cURL、OpenAI Python SDK、Codex 或任何相容用戶端存取。",
   "api.compatSummary":
-    "相容 OpenAI Responses API、Chat Completions、工具呼叫（function / custom）與 Codex 上下文壓縮（/v1/responses/compact）；暫不支援圖片或音訊輸入。單一執行個體採序列佇列處理，並行忙碌時回傳 409。",
+    "相容 OpenAI Responses API（含 namespace / tool_search / custom 工具與 /v1/responses/compact）、Chat Completions 與 Anthropic Messages API（/v1/messages，支援 x-api-key），並自動辨識有無 /v1 前綴與用戶端協定；暫不支援圖片或音訊輸入。單一執行個體採序列佇列處理，並行忙碌時回傳 409。",
   "api.endpointsSummary": "端點清單與限制",
   "api.endpointModelsDesc": "：回傳目前已載入模型與 colabone/auto 路由別名（含上下文視窗與推理檔位中繼資料）。",
   "api.endpointResponsesDesc":
@@ -961,6 +963,8 @@ export const zhTWMessages: ColabOneMessages = {
     "：Codex / OpenAI 上下文壓縮端點，依目前模型上下文長度自動彙整長對話並回傳標準 response.compaction 結構。",
   "api.endpointChatDesc":
     "：OpenAI Chat Completions 對話補全端點，支援 stream=true/false、tools 與 developer 角色。",
+  "api.endpointMessagesDesc":
+    "：Anthropic Messages API 與 token 計數端點，支援 x-api-key 驗證、SSE 串流、thinking 與工具呼叫（相容 Claude Code 等用戶端）。",
   "api.endpointFootNote":
     "關閉對外 API 不會釋放遠端 GPU；停止執行個體或啟動 ComfyUI 引擎時會自動卸載目前 GGUF 模型並釋放 VRAM。",
   "api.stateRunning": "生成中",

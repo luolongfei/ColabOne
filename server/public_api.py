@@ -12,6 +12,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from typing import Any, Callable
+from urllib.parse import quote as _url_quote
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -37,6 +38,14 @@ from common.public_api import (
     normalize_colabone_compaction_policy,
     normalize_colabone_reasoning_policy,
 )
+from server.anthropic_compat import (
+    ColabOneAnthropicStreamTranslator,
+    chat_completion_to_anthropic_message,
+    estimate_anthropic_input_tokens,
+    format_anthropic_sse,
+    normalize_anthropic_request,
+    prepare_native_anthropic_payload,
+)
 from server.openai_compat import (
     COMPACTION_SYSTEM_PROMPT,
     MAX_BODY_BYTES,
@@ -56,11 +65,13 @@ from server.openai_compat import (
     extract_anchor_user_item,
     extract_anchor_user_item_with_index,
     extract_retained_user_items_with_indices,
+    format_sse_event,
     group_chat_messages,
     hash_message_group,
     normalize_chat_request,
     normalize_compact_request,
     normalize_responses_request,
+    prepare_native_responses_payload,
     prune_older_tool_outputs,
     prune_older_tool_outputs_with_stats,
     render_chat_messages_for_compaction,
@@ -207,7 +218,335 @@ _ENDPOINT_BY_KIND = {
     "chat": "/v1/chat/completions",
     "responses": "/v1/responses",
     "compact": "/v1/responses/compact",
+    "messages": "/v1/messages",
 }
+_STRATA_NATIVE_DIALECTS = frozenset({"responses", "messages"})
+
+
+def _matches_colabone_api_key(
+    api_key: str,
+    *,
+    authorization: str = "",
+    x_api_key: str = "",
+) -> bool:
+    if not api_key:
+        return False
+    has_auth = bool(authorization)
+    has_xkey = bool(x_api_key)
+    if not has_auth and not has_xkey:
+        return False
+    auth_ok = hmac.compare_digest(
+        authorization.encode("utf-8"), ("Bearer " + api_key).encode("utf-8")
+    )
+    xkey_ok = hmac.compare_digest(
+        x_api_key.encode("utf-8"), api_key.encode("utf-8")
+    )
+    if has_auth and has_xkey:
+        return auth_ok and xkey_ok
+    return auth_ok if has_auth else xkey_ok
+
+
+_DOUBLED_POST_PREFIXES = (
+    "/v1/chat/completions",
+    "/chat/completions",
+    "/v1/responses",
+    "/responses",
+    "/v1/messages",
+    "/messages",
+    "/backend-api/codex/responses",
+)
+_DOUBLED_POST_SUFFIXES = frozenset(
+    {
+        "/v1/chat/completions",
+        "/chat/completions",
+        "/v1/responses",
+        "/responses",
+        "/v1/responses/compact",
+        "/responses/compact",
+        "/v1/messages",
+        "/messages",
+        "/v1/messages/count_tokens",
+        "/messages/count_tokens",
+    }
+)
+
+
+def _normalize_public_api_path(method: str, path: str) -> str:
+    """Normalize common client base_url mistakes (trailing slash, `/v1/v1/...`, doubled POST endpoint)."""
+    if not path:
+        return "/"
+    norm = path
+    while len(norm) > 1 and norm.endswith("/"):
+        norm = norm[:-1]
+    while norm == "/v1/v1" or norm.startswith("/v1/v1/"):
+        norm = norm[3:]
+    if norm.startswith("/backend-api/codex/v1/"):
+        norm = "/backend-api/codex" + norm[len("/backend-api/codex/v1") :]
+    if method == "POST":
+        for prefix in _DOUBLED_POST_PREFIXES:
+            if norm.startswith(prefix + "/"):
+                suffix = norm[len(prefix) :]
+                while suffix == "/v1/v1" or suffix.startswith("/v1/v1/"):
+                    suffix = suffix[3:]
+                if suffix in _DOUBLED_POST_SUFFIXES:
+                    norm = suffix
+                    break
+    return norm or "/"
+
+
+def _is_anthropic_path(path: str) -> bool:
+    return path in (
+        "/v1/messages",
+        "/messages",
+        "/v1/messages/count_tokens",
+        "/messages/count_tokens",
+    ) or path.startswith("/v1/messages/") or path.startswith("/messages/")
+
+
+def _anthropic_error_type(status_code: int, fallback: str = "api_error") -> str:
+    if status_code == 401:
+        return "authentication_error"
+    if status_code in (400, 408, 413, 422):
+        return "invalid_request_error"
+    if status_code == 404:
+        return "not_found_error"
+    if status_code in (409, 429, 503):
+        return "overloaded_error"
+    if fallback in (
+        "invalid_request_error",
+        "authentication_error",
+        "permission_error",
+        "not_found_error",
+        "rate_limit_error",
+        "api_error",
+        "overloaded_error",
+    ):
+        return fallback
+    return "api_error"
+
+
+def _payload_has_strong_anthropic_signals(raw: dict[str, Any], headers: Any) -> bool:
+    if headers is not None:
+        if headers.get("anthropic-version") or headers.get("anthropic-beta"):
+            return True
+    if any(k in raw for k in ("system", "output_config", "stop_sequences")):
+        return True
+    tools = raw.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            if isinstance(tool, dict) and "input_schema" in tool:
+                return True
+    tool_choice = raw.get("tool_choice")
+    if isinstance(tool_choice, dict):
+        tc_type = str(tool_choice.get("type") or "").strip().lower()
+        if tc_type in ("auto", "any", "tool"):
+            return True
+    messages = raw.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") in (
+                        "tool_use",
+                        "tool_result",
+                        "thinking",
+                        "redacted_thinking",
+                        "tool_reference",
+                    ):
+                        return True
+    return False
+
+
+def _payload_has_anthropic_thinking_dict(raw: dict[str, Any]) -> bool:
+    thinking = raw.get("thinking")
+    return isinstance(thinking, dict) and str(thinking.get("type") or "").strip().lower() in (
+        "enabled",
+        "adaptive",
+        "disabled",
+    )
+
+
+def _payload_has_openai_chat_only_signals(raw: dict[str, Any]) -> bool:
+    if any(
+        k in raw
+        for k in (
+            "max_completion_tokens",
+            "n",
+            "stream_options",
+            "response_format",
+            "reasoning_effort",
+            "parallel_tool_calls",
+            "frequency_penalty",
+            "presence_penalty",
+            "logprobs",
+        )
+    ):
+        return True
+    tools = raw.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            if (
+                isinstance(tool, dict)
+                and tool.get("type") == "function"
+                and isinstance(tool.get("function"), dict)
+            ):
+                return True
+    messages = raw.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("role") in ("system", "developer", "tool"):
+                return True
+            if "tool_calls" in msg or "tool_call_id" in msg:
+                return True
+    return False
+
+
+def _resolve_request_dialect(
+    default_dialect: str,
+    request: Request,
+    raw: Any,
+) -> str:
+    """Auto-detect whether the client sent OpenAI Chat, OpenAI Responses, or Anthropic Messages."""
+    if not isinstance(raw, dict):
+        return default_dialect if default_dialect != "auto" else "chat"
+    has_input = "input" in raw or "previous_response_id" in raw
+    has_messages = "messages" in raw
+    has_strong_anthropic = _payload_has_strong_anthropic_signals(raw, request.headers)
+    has_openai_chat_only = _payload_has_openai_chat_only_signals(raw)
+
+    if default_dialect == "chat":
+        if not has_messages and has_input:
+            return "responses"
+        if has_messages and has_strong_anthropic and not has_openai_chat_only:
+            return "messages"
+        return "chat"
+
+    if default_dialect == "responses":
+        if not has_input and has_messages:
+            if has_strong_anthropic and not has_openai_chat_only:
+                return "messages"
+            return "chat"
+        return "responses"
+
+    if default_dialect == "messages":
+        if not has_messages and has_input:
+            return "responses"
+        if has_messages and has_openai_chat_only and not has_strong_anthropic:
+            return "chat"
+        return "messages"
+
+    # default_dialect == "auto" (POST / or POST /v1)
+    if has_input:
+        return "responses"
+    if has_messages:
+        if (has_strong_anthropic or _payload_has_anthropic_thinking_dict(raw)) and not has_openai_chat_only:
+            return "messages"
+        if (
+            not has_openai_chat_only
+            and bool(request.headers.get("x-api-key"))
+            and not bool(request.headers.get("authorization"))
+        ):
+            return "messages"
+        return "chat"
+    if has_strong_anthropic:
+        return "messages"
+    if "instructions" in raw or "max_output_tokens" in raw:
+        return "responses"
+    return "chat"
+
+
+def _rewrite_responses_event_model(
+    ev_obj: dict[str, Any], public_model: str
+) -> dict[str, Any]:
+    resp = ev_obj.get("response")
+    if isinstance(resp, dict) and resp.get("model") != public_model:
+        patched = dict(ev_obj)
+        patched_resp = dict(resp)
+        patched_resp["model"] = public_model
+        patched["response"] = patched_resp
+        return patched
+    return ev_obj
+
+
+def _extract_responses_event_delta(ev_obj: dict[str, Any]) -> str:
+    ev_type = str(ev_obj.get("type") or "")
+    if ev_type in (
+        "response.output_text.delta",
+        "response.reasoning_text.delta",
+        "response.reasoning_summary_text.delta",
+        "response.function_call_arguments.delta",
+        "response.custom_tool_call_input.delta",
+    ):
+        delta = ev_obj.get("delta")
+        if isinstance(delta, str):
+            return delta
+    return ""
+
+
+def _extract_anthropic_event_delta_and_usage(
+    ev_obj: dict[str, Any],
+) -> tuple[str, int | None, int | None, str | None]:
+    ev_type = str(ev_obj.get("type") or "")
+    delta_text = ""
+    p_tok: int | None = None
+    c_tok: int | None = None
+    finish: str | None = None
+    if ev_type == "message_start":
+        msg = ev_obj.get("message")
+        if isinstance(msg, dict):
+            p_tok, raw_c = _extract_usage(msg)
+            c_tok = raw_c if isinstance(raw_c, int) and raw_c > 0 else None
+    elif ev_type == "content_block_delta":
+        delta = ev_obj.get("delta")
+        if isinstance(delta, dict):
+            for key in ("text", "thinking", "partial_json"):
+                val = delta.get(key)
+                if isinstance(val, str) and val:
+                    delta_text = val
+                    break
+    elif ev_type == "message_delta":
+        p_tok, c_tok = _extract_usage(ev_obj)
+        delta = ev_obj.get("delta")
+        if isinstance(delta, dict) and isinstance(delta.get("stop_reason"), str):
+            finish = delta["stop_reason"]
+    return delta_text, p_tok, c_tok, finish
+
+
+def _extract_native_completion_text(resp_obj: Any) -> str:
+    """Extract emitted text/arguments from a Responses or Anthropic JSON object for fallback token estimation."""
+    if not isinstance(resp_obj, dict):
+        return ""
+    parts: list[str] = []
+    # OpenAI Responses `output` list
+    for item in resp_obj.get("output") or ():
+        if not isinstance(item, dict):
+            continue
+        for key in ("arguments", "input"):
+            val = item.get(key)
+            if isinstance(val, str) and val:
+                parts.append(val)
+            elif isinstance(val, dict):
+                parts.append(json.dumps(val, ensure_ascii=False))
+        for list_key in ("content", "summary"):
+            for part in item.get(list_key) or ():
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+    # Anthropic Messages `content` list
+    for block in resp_obj.get("content") or ():
+        if not isinstance(block, dict):
+            continue
+        for key in ("text", "thinking"):
+            val = block.get(key)
+            if isinstance(val, str) and val:
+                parts.append(val)
+        if block.get("type") == "tool_use" and isinstance(block.get("input"), dict):
+            parts.append(json.dumps(block["input"], ensure_ascii=False))
+    return "".join(parts)
 _CTX_EXCEEDED_RE = re.compile(
     r"(\d+)\s*tokens?[^\d]{0,80}?(?:context\s*(?:size|length|window)|limit|n_ctx)[^\d]{0,40}?(\d+)",
     re.IGNORECASE,
@@ -843,6 +1182,7 @@ class ColabOnePublicGateway:
         }
         self._token_scale_by_model: dict[str, float] = {}
         self._output_reserve_boost_by_model: dict[str, int] = {}
+        self._unsupported_native_dialects: set[tuple[str, int | None, str, str]] = set()
         self.completed, self.failed, self.total = 0, 0, 0
         self.last_request = 0
         self.lock = threading.RLock()
@@ -1230,6 +1570,116 @@ class ColabOnePublicGateway:
             "timings": {},
         }
         return metric, acc
+
+    def _active_engine_session_key(self) -> tuple[str, int | None, str]:
+        with self.runtime.lock:
+            eng = getattr(self.runtime, "active_llm_engine", None) or {}
+            engine_id = str(eng.get("id") or "").strip().lower()
+            version = str(eng.get("version") or "").strip()
+            proc = getattr(self.runtime, "proc", None)
+            pid = getattr(proc, "pid", None) if proc is not None else None
+            return engine_id, pid if isinstance(pid, int) else None, version
+
+    def _supports_native_dialect(self, dialect: str) -> bool:
+        engine_id, pid, version = self._active_engine_session_key()
+        if engine_id != "strata" or dialect not in _STRATA_NATIVE_DIALECTS:
+            return False
+        with self.lock:
+            return (engine_id, pid, version, dialect) not in self._unsupported_native_dialects
+
+    def _mark_native_dialect_unsupported(self, dialect: str) -> None:
+        engine_id, pid, version = self._active_engine_session_key()
+        if not engine_id:
+            return
+        with self.lock:
+            self._unsupported_native_dialects = {
+                entry
+                for entry in self._unsupported_native_dialects
+                if entry[:3] == (engine_id, pid, version)
+            }
+            self._unsupported_native_dialects.add((engine_id, pid, version, dialect))
+
+    def _record_raw_stream_progress(
+        self,
+        slot: dict[str, Any],
+        now_mono: float,
+        *,
+        delta_text: str = "",
+        prompt_tokens: int | None = None,
+        completion_tokens: int | None = None,
+        finish_reason: str | None = None,
+        timings: dict[str, Any] | None = None,
+    ) -> None:
+        acc = slot.get("acc")
+        metric = slot.get("metric")
+        if not isinstance(acc, dict) or not isinstance(metric, dict):
+            return
+        started_mono = acc["started_mono"]
+        if delta_text:
+            if acc["first_token_mono"] is None:
+                acc["first_token_mono"] = now_mono
+            acc["delta_chunks"] += 1
+            acc["delta_chars"] += len(delta_text)
+        if finish_reason:
+            acc["finish_reason"] = finish_reason
+        if prompt_tokens is not None:
+            acc["prompt_tokens"] = prompt_tokens
+        if completion_tokens is not None and (
+            completion_tokens > 0 or finish_reason is not None
+        ):
+            acc["completion_tokens"] = completion_tokens
+        if timings:
+            acc["timings"].update(timings)
+
+        elapsed_sec = max(0.0, now_mono - started_mono)
+        first_elapsed = (
+            max(0.0, acc["first_token_mono"] - started_mono)
+            if acc["first_token_mono"] is not None
+            else None
+        )
+        exact_comp = acc["completion_tokens"]
+        if exact_comp is None and "predicted_n" in acc["timings"]:
+            exact_comp = acc["timings"]["predicted_n"]
+        if exact_comp is not None:
+            comp_tokens = exact_comp
+            estimated = False
+        elif acc["delta_chunks"] > 0:
+            est_chars = (acc["delta_chars"] + 3) // 4
+            comp_tokens = (
+                max(acc["delta_chunks"], est_chars)
+                if acc["delta_chunks"] == 1 and acc["delta_chars"] > 12
+                else acc["delta_chunks"]
+            )
+            estimated = True
+        else:
+            comp_tokens = 0
+            estimated = False
+
+        tps = _compute_token_speed(
+            comp_tokens if comp_tokens > 0 else None,
+            elapsed_sec,
+            first_elapsed,
+            acc["timings"] or None,
+        )
+        prompt_tok = acc["prompt_tokens"]
+        if prompt_tok is None and "prompt_n" in acc["timings"]:
+            prompt_tok = acc["timings"]["prompt_n"]
+        prompt_tps = _positive_float(acc["timings"].get("prompt_per_second"))
+        if prompt_tps is not None:
+            prompt_tps = round(prompt_tps, 1)
+
+        with self.lock:
+            metric["duration_ms"] = max(0, int(round(elapsed_sec * 1000)))
+            if first_elapsed is not None:
+                metric["ttft_ms"] = max(0, int(round(first_elapsed * 1000)))
+            if prompt_tok is not None:
+                metric["prompt_tokens"] = prompt_tok
+            metric["completion_tokens"] = comp_tokens
+            if tps is not None:
+                metric["tokens_per_second"] = round(tps, 1)
+            if prompt_tps is not None:
+                metric["prompt_tokens_per_second"] = prompt_tps
+            metric["estimated"] = estimated
 
     def _record_stream_delta(
         self, slot: dict[str, Any], chunk: dict[str, Any], now_mono: float
@@ -3983,7 +4433,49 @@ class ColabOnePublicGateway:
                                         before_outline=comp_res.get("before_outline"),
                                     )
 
-                            if stream:
+                            native_handled = False
+                            if (
+                                self._supports_native_dialect("responses")
+                                and not should_compact
+                                and not gateway_auto_compacted
+                            ):
+                                (
+                                    native_handled,
+                                    effective_ctx,
+                                    cal_key,
+                                    est_in,
+                                    gateway_auto_compacted,
+                                    min_wire_input_tokens,
+                                ) = await self._execute_native_responses(
+                                    http=http,
+                                    task=task,
+                                    slot=slot,
+                                    acc=acc,
+                                    spec=spec,
+                                    chat_payload=chat_payload,
+                                    stored_input_items=stored_input_items,
+                                    internal_model=internal_model,
+                                    effective_ctx=effective_ctx,
+                                    cal_key=cal_key,
+                                    est_in=est_in,
+                                    raw_est_in=raw_est_in,
+                                    explicit_max_tokens=explicit_max_tokens,
+                                    raw_reasoning_effort=raw_reasoning_effort,
+                                    eff_resp_upstream_effort=(
+                                        eff_resp_raw_effort or eff_resp_upstream_effort
+                                    ),
+                                    resp_policy_applied=resp_policy_applied,
+                                    compaction_enabled=compaction_enabled,
+                                    effective_mode=effective_mode,
+                                    header_override=header_override,
+                                    send_keepalive=send_keepalive,
+                                    min_wire_input_tokens=min_wire_input_tokens,
+                                    stream=stream,
+                                )
+
+                            if native_handled:
+                                pass
+                            elif stream:
                                 translator = ColabOneResponsesStreamTranslator(
                                     spec,
                                     fallback_input_tokens=int(
@@ -4533,7 +5025,7 @@ class ColabOnePublicGateway:
                     raise RuntimeError(msg) from None
                 except ColabOneEngineError as exc:
                     slot["error_info"] = exc.to_info()
-                    if stream:
+                    if stream and not slot.get("fail_event"):
                         if translator is None:
                             translator = ColabOneResponsesStreamTranslator(spec)
                         self._store_slot_payload(
@@ -4772,6 +5264,1549 @@ class ColabOnePublicGateway:
                 raise
             return (identity, slot) if _return_slot else identity
 
+    async def _execute_native_responses(
+        self,
+        *,
+        http: httpx.AsyncClient,
+        task,
+        slot: dict[str, Any],
+        acc: dict[str, Any],
+        spec: dict[str, Any],
+        chat_payload: dict[str, Any],
+        stored_input_items: list[dict[str, Any]],
+        internal_model: str,
+        effective_ctx: int,
+        cal_key: str,
+        est_in: int,
+        raw_est_in: int,
+        explicit_max_tokens: int | None,
+        raw_reasoning_effort: str | None,
+        eff_resp_upstream_effort: str | None,
+        resp_policy_applied: bool,
+        compaction_enabled: bool,
+        effective_mode: str,
+        header_override: str | None,
+        send_keepalive: Callable[[], Any],
+        min_wire_input_tokens: int | None,
+        stream: bool,
+    ) -> tuple[bool, int, str, int, bool, int | None]:
+        """Forward a Responses request natively to Strata's `/v1/responses` endpoint.
+
+        Returns `(handled, effective_ctx, cal_key, est_in, gateway_auto_compacted, min_wire_input_tokens)`.
+        When the engine returns 404/405/501 or triggers reactive context compaction before streaming,
+        returns `handled=False` so the caller transparently falls back to Tier 2 chat translation.
+        """
+        native_payload = prepare_native_responses_payload(
+            spec,
+            internal_model=internal_model,
+            effective_effort=eff_resp_upstream_effort,
+            policy_applied=resp_policy_applied,
+            effective_ctx=effective_ctx,
+        )
+
+        async def _handle_native_overflow(
+            err: ColabOneEngineError,
+        ) -> tuple[bool, int, str, int, bool, int | None]:
+            nonlocal effective_ctx, cal_key, est_in, min_wire_input_tokens
+            real_ctx = err.context_length or effective_ctx
+            if real_ctx != effective_ctx:
+                effective_ctx = real_ctx
+                cal_key = self._calibration_key(internal_model, effective_ctx)
+            self._observe_real_prompt_tokens(cal_key, est_in, err.prompt_tokens)
+            if not compaction_enabled:
+                raise err
+            new_scale = self._get_token_scale(cal_key)
+            real_in = max(
+                int(math.ceil(raw_est_in * new_scale)),
+                err.prompt_tokens or int(math.ceil(est_in * new_scale)),
+            )
+            tight_budget = _compute_reactive_tight_budget(
+                effective_ctx,
+                est_in,
+                err.prompt_tokens,
+                explicit_max_tokens,
+                reasoning_effort=raw_reasoning_effort,
+            )
+            reactive_fit_budget = _compute_prune_fit_budget(
+                effective_ctx,
+                new_scale,
+                tight_budget,
+                est_prompt=est_in,
+                real_prompt=err.prompt_tokens,
+            )
+            comp_res = await self._auto_compact_chat_payload(
+                http,
+                task,
+                internal_model,
+                chat_payload,
+                ctx_tokens=effective_ctx,
+                target_input_budget=tight_budget,
+                instructions=spec["instructions"],
+                force=True,
+                keepalive_cb=send_keepalive if stream else None,
+                allow_cache=True,
+                mode=effective_mode,
+                max_fit_budget=reactive_fit_budget,
+            )
+            if not comp_res["compacted"]:
+                raise err
+            chat_payload["messages"] = comp_res["messages"]
+            est_in = comp_res["compacted_tokens"]
+            min_wire_input_tokens = max(min_wire_input_tokens or 0, real_in)
+            self._record_compaction_metric(
+                slot,
+                original_tokens=real_in,
+                compacted_tokens=int(math.ceil(est_in * new_scale)),
+                stage=comp_res["stage"],
+                ctx_tokens=effective_ctx,
+                trigger="reactive_overflow",
+                policy_mode=effective_mode,
+                header_override=header_override,
+                trigger_budget_tokens=int(math.ceil(tight_budget * new_scale)),
+                duration_ms=comp_res.get("duration_ms"),
+                cache_hit=bool(comp_res.get("cache_hit")),
+                pruned_tool_outputs_count=int(
+                    comp_res.get("pruned_tool_outputs_count") or 0
+                ),
+                summarized_groups_count=int(
+                    comp_res.get("summarized_groups_count") or 0
+                ),
+                retained_groups_count=int(
+                    comp_res.get("retained_groups_count") or 0
+                ),
+                chunks_count=int(comp_res.get("chunks_count") or 0),
+                summary_text=str(comp_res.get("summary_text") or ""),
+                before_outline=comp_res.get("before_outline"),
+            )
+            return False, effective_ctx, cal_key, est_in, True, min_wire_input_tokens
+
+        if stream:
+            async with http.stream(
+                "POST",
+                "http://127.0.0.1:8081/v1/responses",
+                json=native_payload,
+            ) as response:
+                if response.status_code in (404, 405, 501):
+                    self._mark_native_dialect_unsupported("responses")
+                    return (
+                        False,
+                        effective_ctx,
+                        cal_key,
+                        est_in,
+                        False,
+                        min_wire_input_tokens,
+                    )
+                if response.status_code != 200:
+                    err_body = await self._read_error_body(response)
+                    err = _parse_llama_error(
+                        response.status_code,
+                        err_body,
+                        default_ctx=effective_ctx,
+                        param="input",
+                    )
+                    if err.error_code == "context_length_exceeded":
+                        return await _handle_native_overflow(err)
+                    raise err
+
+                current_event_name = ""
+                saw_terminal = False
+                async for line in self._iter_sse_lines_bounded(response, task):
+                    task.check()
+                    if not line:
+                        current_event_name = ""
+                        continue
+                    if line.startswith(":"):
+                        await self._enqueue(slot, task, (line + "\n\n").encode("utf-8"))
+                        continue
+                    if line.startswith("event:"):
+                        current_event_name = line[6:].strip()
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    raw_data = line[5:].strip()
+                    if not raw_data or raw_data == "[DONE]":
+                        continue
+                    try:
+                        ev_obj = json.loads(raw_data)
+                    except ValueError:
+                        continue
+                    if not isinstance(ev_obj, dict):
+                        continue
+                    ev_obj = _rewrite_responses_event_model(ev_obj, spec["model"])
+                    ev_type = str(ev_obj.get("type") or current_event_name or "")
+                    delta_txt = _extract_responses_event_delta(ev_obj)
+                    if (
+                        not delta_txt
+                        and ev_type == "response.output_item.done"
+                        and acc.get("first_token_mono") is None
+                    ):
+                        item_ev = ev_obj.get("item")
+                        if isinstance(item_ev, dict) and item_ev.get("type") in (
+                            "message",
+                            "function_call",
+                            "custom_tool_call",
+                            "tool_search_call",
+                            "reasoning",
+                        ):
+                            acc["first_token_mono"] = time.perf_counter()
+                    resp_obj_ev = (
+                        ev_obj.get("response")
+                        if isinstance(ev_obj.get("response"), dict)
+                        else None
+                    )
+                    ev_p, ev_c = (
+                        _extract_usage(resp_obj_ev)
+                        if resp_obj_ev is not None
+                        else (None, None)
+                    )
+                    ev_timings = (
+                        _extract_timings(resp_obj_ev)
+                        if resp_obj_ev is not None
+                        else None
+                    )
+                    ev_finish = (
+                        "length"
+                        if ev_type == "response.incomplete"
+                        else ("stop" if ev_type == "response.completed" else None)
+                    )
+                    if delta_txt or ev_p is not None or ev_c is not None or ev_finish:
+                        self._record_raw_stream_progress(
+                            slot,
+                            time.perf_counter(),
+                            delta_text=delta_txt,
+                            prompt_tokens=ev_p,
+                            completion_tokens=ev_c,
+                            finish_reason=ev_finish,
+                            timings=ev_timings or None,
+                        )
+                    if ev_type == "response.failed":
+                        self._store_slot_payload(
+                            slot, "fail_event", format_sse_event("response.failed", ev_obj)
+                        )
+                        err_dict = (
+                            (resp_obj_ev or {}).get("error")
+                            if isinstance(resp_obj_ev, dict)
+                            else {}
+                        )
+                        raise ColabOneEngineError(
+                            str((err_dict or {}).get("message") or "推理失败"),
+                            status_code=502,
+                            error_code=str((err_dict or {}).get("code") or "server_error"),
+                        )
+                    if ev_type in ("response.completed", "response.incomplete"):
+                        saw_terminal = True
+                        final_resp = resp_obj_ev or {}
+                        raw_in, allow_downward = _authoritative_prompt_tokens(
+                            ev_p, acc.get("timings")
+                        )
+                        self._observe_real_prompt_tokens(
+                            cal_key, est_in, raw_in, allow_downward=allow_downward
+                        )
+                        if _is_context_exhausted_length_stop(
+                            "length" if ev_type == "response.incomplete" else "stop",
+                            raw_in,
+                            ev_c,
+                            effective_ctx,
+                            explicit_max_tokens,
+                        ):
+                            self._record_context_exhaustion_pressure(
+                                cal_key, effective_ctx
+                            )
+                        if spec["store"] and final_resp:
+                            self._store_response(final_resp, stored_input_items)
+                        final_usage = (
+                            final_resp.get("usage")
+                            if isinstance(final_resp.get("usage"), dict)
+                            else None
+                        )
+                        self._finalize_request(
+                            slot,
+                            state="completed",
+                            usage_override=final_usage,
+                            fallback_text=_extract_native_completion_text(final_resp),
+                            fallback_prompt_tokens=int(
+                                math.ceil(est_in * self._get_token_scale(cal_key))
+                            ),
+                        )
+                        with self.lock:
+                            slot["terminal_emitted"] = True
+                        await self._enqueue(
+                            slot, task, format_sse_event(ev_type, ev_obj)
+                        )
+                        break
+                    elif ev_type:
+                        await self._enqueue(
+                            slot, task, format_sse_event(ev_type, ev_obj)
+                        )
+                if not saw_terminal:
+                    raise _ColabOnePublicClientError("推理连接提前中断")
+                return True, effective_ctx, cal_key, est_in, False, min_wire_input_tokens
+
+        resp = await http.post(
+            "http://127.0.0.1:8081/v1/responses",
+            json=native_payload,
+        )
+        task.check()
+        if resp.status_code in (404, 405, 501):
+            self._mark_native_dialect_unsupported("responses")
+            return False, effective_ctx, cal_key, est_in, False, min_wire_input_tokens
+        if resp.status_code != 200:
+            err = _parse_llama_error(
+                resp.status_code,
+                resp.content[:65536],
+                default_ctx=effective_ctx,
+                param="input",
+            )
+            if err.error_code == "context_length_exceeded":
+                return await _handle_native_overflow(err)
+            raise err
+        if len(resp.content) > MAX_RESPONSE_BYTES:
+            raise _ColabOnePublicClientError("推理响应超过大小限制")
+        resp_obj = resp.json()
+        if not isinstance(resp_obj, dict):
+            raise _ColabOnePublicClientError("推理返回了无效 JSON")
+        resp_obj["model"] = spec["model"]
+        usage_in, real_out = _extract_usage(resp_obj)
+        chat_timings = _extract_timings(resp_obj)
+        real_in, allow_downward = _authoritative_prompt_tokens(usage_in, chat_timings)
+        self._observe_real_prompt_tokens(
+            cal_key, est_in, real_in, allow_downward=allow_downward
+        )
+        if _is_context_exhausted_length_stop(
+            "length" if resp_obj.get("status") == "incomplete" else "stop",
+            real_in,
+            real_out,
+            effective_ctx,
+            explicit_max_tokens,
+        ):
+            new_boost = self._record_context_exhaustion_pressure(cal_key, effective_ctx)
+            if compaction_enabled:
+                new_scale = self._get_token_scale(cal_key)
+                retry_target = _compute_target_input_budget(
+                    effective_ctx,
+                    explicit_max_tokens,
+                    reasoning_effort=raw_reasoning_effort,
+                    extra_reserve=new_boost,
+                )
+                est_retry_target = max(
+                    256,
+                    min(int(retry_target / new_scale), int(est_in * 0.72)),
+                )
+                comp_res = await self._auto_compact_chat_payload(
+                    http,
+                    task,
+                    internal_model,
+                    chat_payload,
+                    ctx_tokens=effective_ctx,
+                    target_input_budget=est_retry_target,
+                    instructions=spec["instructions"],
+                    force=True,
+                    allow_cache=True,
+                    mode=effective_mode,
+                    max_fit_budget=est_retry_target,
+                )
+                if comp_res["compacted"]:
+                    chat_payload["messages"] = comp_res["messages"]
+                    est_in = comp_res["compacted_tokens"]
+                    orig_toks = max(
+                        real_in or 0, int(math.ceil(raw_est_in * new_scale))
+                    )
+                    min_wire_input_tokens = max(min_wire_input_tokens or 0, orig_toks)
+                    self._record_compaction_metric(
+                        slot,
+                        original_tokens=orig_toks,
+                        compacted_tokens=int(math.ceil(est_in * new_scale)),
+                        stage=comp_res["stage"],
+                        ctx_tokens=effective_ctx,
+                        trigger="reactive_kv_exhausted",
+                        policy_mode=effective_mode,
+                        header_override=header_override,
+                        trigger_budget_tokens=retry_target,
+                        duration_ms=comp_res.get("duration_ms"),
+                        cache_hit=bool(comp_res.get("cache_hit")),
+                        pruned_tool_outputs_count=int(
+                            comp_res.get("pruned_tool_outputs_count") or 0
+                        ),
+                        summarized_groups_count=int(
+                            comp_res.get("summarized_groups_count") or 0
+                        ),
+                        retained_groups_count=int(
+                            comp_res.get("retained_groups_count") or 0
+                        ),
+                        chunks_count=int(comp_res.get("chunks_count") or 0),
+                        summary_text=str(comp_res.get("summary_text") or ""),
+                        before_outline=comp_res.get("before_outline"),
+                    )
+                    return False, effective_ctx, cal_key, est_in, True, min_wire_input_tokens
+        if spec["store"]:
+            self._store_response(resp_obj, stored_input_items)
+        fallback_in_disp = int(math.ceil(est_in * self._get_token_scale(cal_key)))
+        self._store_slot_payload(slot, "result", resp_obj)
+        self._finalize_request(
+            slot,
+            state="completed",
+            response_obj=resp_obj,
+            usage_override=(
+                resp_obj.get("usage")
+                if isinstance(resp_obj.get("usage"), dict)
+                else None
+            ),
+            fallback_text=_extract_native_completion_text(resp_obj),
+            fallback_prompt_tokens=fallback_in_disp,
+        )
+        return True, effective_ctx, cal_key, est_in, False, min_wire_input_tokens
+
+    async def _execute_native_anthropic(
+        self,
+        *,
+        http: httpx.AsyncClient,
+        task,
+        slot: dict[str, Any],
+        acc: dict[str, Any],
+        spec: dict[str, Any],
+        chat_payload: dict[str, Any],
+        internal_model: str,
+        effective_ctx: int,
+        cal_key: str,
+        est_in: int,
+        raw_est_in: int,
+        explicit_max_tokens: int | None,
+        raw_reasoning_effort: str | None,
+        eff_upstream_effort: str | None,
+        policy_applied: bool,
+        forced_override: bool,
+        compaction_enabled: bool,
+        effective_mode: str,
+        header_override: str | None,
+        send_keepalive: Callable[[], Any],
+        stream: bool,
+    ) -> tuple[bool, int, str, int, bool]:
+        """Forward an Anthropic `/v1/messages` request natively to Strata's `/v1/messages` endpoint."""
+        native_payload = prepare_native_anthropic_payload(
+            spec,
+            internal_model=internal_model,
+            effective_effort=eff_upstream_effort,
+            policy_applied=policy_applied,
+            forced_override=forced_override,
+            effective_ctx=effective_ctx,
+        )
+
+        async def _handle_native_overflow(
+            err: ColabOneEngineError,
+        ) -> tuple[bool, int, str, int, bool]:
+            nonlocal effective_ctx, cal_key, est_in
+            real_ctx = err.context_length or effective_ctx
+            if real_ctx != effective_ctx:
+                effective_ctx = real_ctx
+                cal_key = self._calibration_key(internal_model, effective_ctx)
+            self._observe_real_prompt_tokens(cal_key, est_in, err.prompt_tokens)
+            if not compaction_enabled:
+                raise err
+            new_scale = self._get_token_scale(cal_key)
+            real_in = max(
+                int(math.ceil(raw_est_in * new_scale)),
+                err.prompt_tokens or int(math.ceil(est_in * new_scale)),
+            )
+            tight_budget = _compute_reactive_tight_budget(
+                effective_ctx,
+                est_in,
+                err.prompt_tokens,
+                explicit_max_tokens,
+                reasoning_effort=raw_reasoning_effort,
+            )
+            reactive_fit_budget = _compute_prune_fit_budget(
+                effective_ctx,
+                new_scale,
+                tight_budget,
+                est_prompt=est_in,
+                real_prompt=err.prompt_tokens,
+            )
+            comp_res = await self._auto_compact_chat_payload(
+                http,
+                task,
+                internal_model,
+                chat_payload,
+                ctx_tokens=effective_ctx,
+                target_input_budget=tight_budget,
+                instructions=None,
+                force=True,
+                keepalive_cb=send_keepalive if stream else None,
+                allow_cache=True,
+                mode=effective_mode,
+                max_fit_budget=reactive_fit_budget,
+            )
+            if not comp_res["compacted"]:
+                raise err
+            chat_payload["messages"] = comp_res["messages"]
+            est_in = comp_res["compacted_tokens"]
+            self._record_compaction_metric(
+                slot,
+                original_tokens=real_in,
+                compacted_tokens=int(math.ceil(est_in * new_scale)),
+                stage=comp_res["stage"],
+                ctx_tokens=effective_ctx,
+                trigger="reactive_overflow",
+                policy_mode=effective_mode,
+                header_override=header_override,
+                trigger_budget_tokens=int(math.ceil(tight_budget * new_scale)),
+                duration_ms=comp_res.get("duration_ms"),
+                cache_hit=bool(comp_res.get("cache_hit")),
+                pruned_tool_outputs_count=int(
+                    comp_res.get("pruned_tool_outputs_count") or 0
+                ),
+                summarized_groups_count=int(
+                    comp_res.get("summarized_groups_count") or 0
+                ),
+                retained_groups_count=int(
+                    comp_res.get("retained_groups_count") or 0
+                ),
+                chunks_count=int(comp_res.get("chunks_count") or 0),
+                summary_text=str(comp_res.get("summary_text") or ""),
+                before_outline=comp_res.get("before_outline"),
+            )
+            return False, effective_ctx, cal_key, est_in, True
+
+        if stream:
+            async with http.stream(
+                "POST",
+                "http://127.0.0.1:8081/v1/messages",
+                json=native_payload,
+            ) as response:
+                if response.status_code in (404, 405, 501):
+                    self._mark_native_dialect_unsupported("messages")
+                    return False, effective_ctx, cal_key, est_in, False
+                if response.status_code != 200:
+                    err_body = await self._read_error_body(response)
+                    err = _parse_llama_error(
+                        response.status_code,
+                        err_body,
+                        default_ctx=effective_ctx,
+                        param="messages",
+                    )
+                    if err.error_code == "context_length_exceeded":
+                        return await _handle_native_overflow(err)
+                    raise err
+
+                current_event_name = ""
+                saw_terminal = False
+                last_usage: dict[str, Any] = {}
+                async for line in self._iter_sse_lines_bounded(response, task):
+                    task.check()
+                    if not line:
+                        current_event_name = ""
+                        continue
+                    if line.startswith(":"):
+                        await self._enqueue(slot, task, (line + "\n\n").encode("utf-8"))
+                        continue
+                    if line.startswith("event:"):
+                        current_event_name = line[6:].strip()
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    raw_data = line[5:].strip()
+                    if not raw_data:
+                        continue
+                    try:
+                        ev_obj = json.loads(raw_data)
+                    except ValueError:
+                        continue
+                    if not isinstance(ev_obj, dict):
+                        continue
+                    ev_type = str(ev_obj.get("type") or current_event_name or "")
+                    if ev_type == "message_start" and isinstance(ev_obj.get("message"), dict):
+                        patched_msg = dict(ev_obj["message"])
+                        patched_msg["model"] = spec["model"]
+                        ev_obj = {**ev_obj, "message": patched_msg}
+                    delta_txt, ev_p, ev_c, ev_finish = (
+                        _extract_anthropic_event_delta_and_usage(ev_obj)
+                    )
+                    if ev_p is not None:
+                        last_usage["input_tokens"] = ev_p
+                    if ev_c is not None:
+                        last_usage["output_tokens"] = ev_c
+                    if delta_txt or ev_p is not None or ev_c is not None or ev_finish:
+                        self._record_raw_stream_progress(
+                            slot,
+                            time.perf_counter(),
+                            delta_text=delta_txt,
+                            prompt_tokens=ev_p,
+                            completion_tokens=ev_c,
+                            finish_reason=ev_finish,
+                        )
+                    if ev_type == "error":
+                        self._store_slot_payload(
+                            slot, "fail_event", format_anthropic_sse("error", ev_obj)
+                        )
+                        err_dict = (
+                            ev_obj.get("error")
+                            if isinstance(ev_obj.get("error"), dict)
+                            else {}
+                        )
+                        raise ColabOneEngineError(
+                            str(err_dict.get("message") or "推理失败"),
+                            status_code=502,
+                            error_code=str(err_dict.get("type") or "api_error"),
+                        )
+                    if ev_type == "message_stop":
+                        saw_terminal = True
+                        raw_in, allow_downward = _authoritative_prompt_tokens(
+                            acc.get("prompt_tokens"), acc.get("timings")
+                        )
+                        self._observe_real_prompt_tokens(
+                            cal_key, est_in, raw_in, allow_downward=allow_downward
+                        )
+                        if _is_context_exhausted_length_stop(
+                            "length" if acc.get("finish_reason") == "max_tokens" else "stop",
+                            raw_in,
+                            acc.get("completion_tokens"),
+                            effective_ctx,
+                            explicit_max_tokens,
+                        ):
+                            self._record_context_exhaustion_pressure(
+                                cal_key, effective_ctx
+                            )
+                        self._finalize_request(
+                            slot,
+                            state="completed",
+                            usage_override=last_usage or None,
+                            fallback_prompt_tokens=int(
+                                math.ceil(est_in * self._get_token_scale(cal_key))
+                            ),
+                        )
+                        with self.lock:
+                            slot["terminal_emitted"] = True
+                        await self._enqueue(
+                            slot, task, format_anthropic_sse(ev_type, ev_obj)
+                        )
+                        break
+                    elif ev_type:
+                        await self._enqueue(
+                            slot, task, format_anthropic_sse(ev_type, ev_obj)
+                        )
+                if not saw_terminal:
+                    raise _ColabOnePublicClientError("推理连接提前中断")
+                return True, effective_ctx, cal_key, est_in, False
+
+        resp = await http.post(
+            "http://127.0.0.1:8081/v1/messages",
+            json=native_payload,
+        )
+        task.check()
+        if resp.status_code in (404, 405, 501):
+            self._mark_native_dialect_unsupported("messages")
+            return False, effective_ctx, cal_key, est_in, False
+        if resp.status_code != 200:
+            err = _parse_llama_error(
+                resp.status_code,
+                resp.content[:65536],
+                default_ctx=effective_ctx,
+                param="messages",
+            )
+            if err.error_code == "context_length_exceeded":
+                return await _handle_native_overflow(err)
+            raise err
+        if len(resp.content) > MAX_RESPONSE_BYTES:
+            raise _ColabOnePublicClientError("推理响应超过大小限制")
+        resp_obj = resp.json()
+        if not isinstance(resp_obj, dict):
+            raise _ColabOnePublicClientError("推理返回了无效 JSON")
+        resp_obj["model"] = spec["model"]
+        usage_in, real_out = _extract_usage(resp_obj)
+        real_in, allow_downward = _authoritative_prompt_tokens(
+            usage_in, _extract_timings(resp_obj)
+        )
+        self._observe_real_prompt_tokens(
+            cal_key, est_in, real_in, allow_downward=allow_downward
+        )
+        if _is_context_exhausted_length_stop(
+            "length" if resp_obj.get("stop_reason") == "max_tokens" else "stop",
+            real_in,
+            real_out,
+            effective_ctx,
+            explicit_max_tokens,
+        ):
+            new_boost = self._record_context_exhaustion_pressure(cal_key, effective_ctx)
+            if compaction_enabled:
+                new_scale = self._get_token_scale(cal_key)
+                retry_target = _compute_target_input_budget(
+                    effective_ctx,
+                    explicit_max_tokens,
+                    reasoning_effort=raw_reasoning_effort,
+                    extra_reserve=new_boost,
+                )
+                est_retry_target = max(
+                    256,
+                    min(int(retry_target / new_scale), int(est_in * 0.72)),
+                )
+                comp_res = await self._auto_compact_chat_payload(
+                    http,
+                    task,
+                    internal_model,
+                    chat_payload,
+                    ctx_tokens=effective_ctx,
+                    target_input_budget=est_retry_target,
+                    instructions=None,
+                    force=True,
+                    allow_cache=True,
+                    mode=effective_mode,
+                    max_fit_budget=est_retry_target,
+                )
+                if comp_res["compacted"]:
+                    chat_payload["messages"] = comp_res["messages"]
+                    est_in = comp_res["compacted_tokens"]
+                    orig_toks = max(
+                        real_in or 0, int(math.ceil(raw_est_in * new_scale))
+                    )
+                    self._record_compaction_metric(
+                        slot,
+                        original_tokens=orig_toks,
+                        compacted_tokens=int(math.ceil(est_in * new_scale)),
+                        stage=comp_res["stage"],
+                        ctx_tokens=effective_ctx,
+                        trigger="reactive_kv_exhausted",
+                        policy_mode=effective_mode,
+                        header_override=header_override,
+                        trigger_budget_tokens=retry_target,
+                        duration_ms=comp_res.get("duration_ms"),
+                        cache_hit=bool(comp_res.get("cache_hit")),
+                        pruned_tool_outputs_count=int(
+                            comp_res.get("pruned_tool_outputs_count") or 0
+                        ),
+                        summarized_groups_count=int(
+                            comp_res.get("summarized_groups_count") or 0
+                        ),
+                        retained_groups_count=int(
+                            comp_res.get("retained_groups_count") or 0
+                        ),
+                        chunks_count=int(comp_res.get("chunks_count") or 0),
+                        summary_text=str(comp_res.get("summary_text") or ""),
+                        before_outline=comp_res.get("before_outline"),
+                    )
+                    return False, effective_ctx, cal_key, est_in, True
+        fallback_in_disp = int(math.ceil(est_in * self._get_token_scale(cal_key)))
+        self._store_slot_payload(slot, "result", resp_obj)
+        self._finalize_request(
+            slot,
+            state="completed",
+            response_obj=resp_obj,
+            usage_override=(
+                resp_obj.get("usage")
+                if isinstance(resp_obj.get("usage"), dict)
+                else None
+            ),
+            fallback_text=_extract_native_completion_text(resp_obj),
+            fallback_prompt_tokens=fallback_in_disp,
+        )
+        return True, effective_ctx, cal_key, est_in, False
+
+    def messages(
+        self,
+        raw_body: Any,
+        *,
+        auto_compact: bool = True,
+        compact_mode_override: str | None = None,
+        _return_slot: bool = False,
+    ):
+        spec = normalize_anthropic_request(raw_body)
+        stream = spec["stream"]
+        metric, acc = self._init_slot_metric("messages", spec["model"], stream)
+        slot: dict[str, Any] = {
+            "kind": "messages",
+            "stream": stream,
+            "result": None,
+            "error_info": None,
+            "queue": queue.Queue(maxsize=512),
+            "fail_event": None,
+            "metric": metric,
+            "acc": acc,
+        }
+
+        def run(task):
+            async def consume():
+                from server.runtime import ColabOneCancelledError
+
+                loop, current = asyncio.get_running_loop(), asyncio.current_task()
+                _set_task_cancel_hook(
+                    task, lambda: loop.call_soon_threadsafe(current.cancel)
+                )
+                translator: ColabOneAnthropicStreamTranslator | None = None
+                est_in: int | None = None
+                cal_key = ""
+                try:
+                    task.check()
+                    async with asyncio.timeout(600 if stream else 300):
+                        async with httpx.AsyncClient(
+                            trust_env=False,
+                            transport=self.runtime.chat_transport,
+                            timeout=httpx.Timeout(300, connect=10),
+                        ) as http:
+                            chat_payload = dict(spec["chat_payload"])
+                            client_upstream_effort = (
+                                chat_payload.get("reasoning_effort")
+                                if isinstance(chat_payload.get("reasoning_effort"), str)
+                                else None
+                            )
+                            (
+                                eff_upstream_effort,
+                                eff_raw_effort,
+                                policy_applied,
+                                forced_override,
+                            ) = self._resolve_effective_reasoning_effort(
+                                client_upstream_effort,
+                                spec.get("raw_reasoning_effort"),
+                            )
+                            if policy_applied:
+                                _apply_reasoning_effort_to_payload(
+                                    chat_payload,
+                                    eff_upstream_effort,
+                                    forced_override=forced_override,
+                                )
+                                spec["raw_reasoning_effort"] = eff_raw_effort
+                            internal_model = slot.get("internal_model") or spec["model"]
+                            ctx_tokens = self._active_context_length(internal_model)
+                            raw_est_in = estimate_messages_tokens(
+                                chat_payload["messages"], chat_payload.get("tools")
+                            )
+                            est_in = raw_est_in
+                            gateway_auto_compacted = False
+
+                            async def send_keepalive():
+                                if stream:
+                                    await self._enqueue(slot, task, b": compacting\n\n")
+
+                            effective_ctx = ctx_tokens
+                            cal_key = self._calibration_key(internal_model, effective_ctx)
+                            raw_reasoning_effort = spec.get("raw_reasoning_effort")
+                            explicit_max_tokens = _clamp_upstream_max_tokens(
+                                chat_payload, effective_ctx
+                            )
+                            effective_mode, effective_trigger_pct, header_override = (
+                                self._resolve_effective_compaction_policy(
+                                    auto_compact=auto_compact,
+                                    compact_mode_override=compact_mode_override,
+                                )
+                            )
+                            compaction_enabled = effective_mode != "off"
+                            target_budget = _compute_target_input_budget(
+                                effective_ctx,
+                                explicit_max_tokens,
+                                reasoning_effort=raw_reasoning_effort,
+                                extra_reserve=self._get_output_reserve_boost(cal_key),
+                                trigger_pct=effective_trigger_pct,
+                            )
+                            if (
+                                compaction_enabled
+                                and self.runtime.chat_transport is None
+                                and not self._has_token_scale(cal_key)
+                                and est_in >= int(target_budget * 0.45)
+                            ):
+                                probed = await self._probe_exact_prompt_tokens(
+                                    http,
+                                    chat_payload.get("messages") or [],
+                                    chat_payload.get("tools"),
+                                )
+                                task.check()
+                                if probed is not None:
+                                    self._observe_real_prompt_tokens(
+                                        cal_key,
+                                        est_in,
+                                        probed,
+                                        allow_downward=False,
+                                    )
+                            scale = self._get_token_scale(cal_key)
+                            calibrated_est_in = int(math.ceil(est_in * scale))
+                            calibrated_raw_in = int(math.ceil(raw_est_in * scale))
+                            if compaction_enabled and calibrated_est_in > target_budget:
+                                est_target_budget = max(256, int(target_budget / scale))
+                                est_fit_budget = _compute_prune_fit_budget(
+                                    effective_ctx, scale, est_target_budget
+                                )
+                                comp_res = await self._auto_compact_chat_payload(
+                                    http,
+                                    task,
+                                    internal_model,
+                                    chat_payload,
+                                    ctx_tokens=effective_ctx,
+                                    target_input_budget=est_target_budget,
+                                    instructions=None,
+                                    keepalive_cb=send_keepalive,
+                                    mode=effective_mode,
+                                    max_fit_budget=est_fit_budget,
+                                )
+                                if comp_res["compacted"]:
+                                    chat_payload["messages"] = comp_res["messages"]
+                                    est_in = comp_res["compacted_tokens"]
+                                    gateway_auto_compacted = True
+                                    orig_toks = max(
+                                        calibrated_raw_in,
+                                        int(math.ceil(comp_res["original_tokens"] * scale)),
+                                    )
+                                    self._record_compaction_metric(
+                                        slot,
+                                        original_tokens=orig_toks,
+                                        compacted_tokens=int(math.ceil(est_in * scale)),
+                                        stage=comp_res["stage"],
+                                        ctx_tokens=ctx_tokens,
+                                        trigger="proactive",
+                                        policy_mode=effective_mode,
+                                        header_override=header_override,
+                                        trigger_budget_tokens=target_budget,
+                                        duration_ms=comp_res.get("duration_ms"),
+                                        cache_hit=bool(comp_res.get("cache_hit")),
+                                        pruned_tool_outputs_count=int(
+                                            comp_res.get("pruned_tool_outputs_count") or 0
+                                        ),
+                                        summarized_groups_count=int(
+                                            comp_res.get("summarized_groups_count") or 0
+                                        ),
+                                        retained_groups_count=int(
+                                            comp_res.get("retained_groups_count") or 0
+                                        ),
+                                        chunks_count=int(comp_res.get("chunks_count") or 0),
+                                        summary_text=str(comp_res.get("summary_text") or ""),
+                                        before_outline=comp_res.get("before_outline"),
+                                    )
+
+                            native_handled = False
+                            if (
+                                self._supports_native_dialect("messages")
+                                and not gateway_auto_compacted
+                            ):
+                                (
+                                    native_handled,
+                                    effective_ctx,
+                                    cal_key,
+                                    est_in,
+                                    gateway_auto_compacted,
+                                ) = await self._execute_native_anthropic(
+                                    http=http,
+                                    task=task,
+                                    slot=slot,
+                                    acc=acc,
+                                    spec=spec,
+                                    chat_payload=chat_payload,
+                                    internal_model=internal_model,
+                                    effective_ctx=effective_ctx,
+                                    cal_key=cal_key,
+                                    est_in=est_in,
+                                    raw_est_in=raw_est_in,
+                                    explicit_max_tokens=explicit_max_tokens,
+                                    raw_reasoning_effort=raw_reasoning_effort,
+                                    eff_upstream_effort=eff_upstream_effort,
+                                    policy_applied=policy_applied,
+                                    forced_override=forced_override,
+                                    compaction_enabled=compaction_enabled,
+                                    effective_mode=effective_mode,
+                                    header_override=header_override,
+                                    send_keepalive=send_keepalive,
+                                    stream=stream,
+                                )
+
+                            if native_handled:
+                                pass
+                            elif stream:
+                                translator = ColabOneAnthropicStreamTranslator(
+                                    spec,
+                                    fallback_input_tokens=int(
+                                        math.ceil(est_in * self._get_token_scale(cal_key))
+                                    ),
+                                )
+                                for ev in translator.start():
+                                    await self._enqueue(slot, task, ev)
+                                reactive_retried = False
+                                stripped_template_kwargs = False
+                                while True:
+                                    async with http.stream(
+                                        "POST",
+                                        "http://127.0.0.1:8081/v1/chat/completions",
+                                        json=chat_payload,
+                                    ) as response:
+                                        if response.status_code != 200:
+                                            err_body = await self._read_error_body(response)
+                                            err = _parse_llama_error(
+                                                response.status_code,
+                                                err_body,
+                                                default_ctx=effective_ctx,
+                                                param="messages",
+                                            )
+                                            if (
+                                                not stripped_template_kwargs
+                                                and "chat_template_kwargs" in chat_payload
+                                                and err.error_code != "context_length_exceeded"
+                                                and response.status_code in (400, 422)
+                                            ):
+                                                stripped_template_kwargs = True
+                                                chat_payload.pop("chat_template_kwargs", None)
+                                                continue
+                                            if err.error_code == "context_length_exceeded":
+                                                real_ctx = err.context_length or effective_ctx
+                                                if real_ctx != effective_ctx:
+                                                    effective_ctx = real_ctx
+                                                    cal_key = self._calibration_key(
+                                                        internal_model, effective_ctx
+                                                    )
+                                                self._observe_real_prompt_tokens(
+                                                    cal_key, est_in, err.prompt_tokens
+                                                )
+                                            if (
+                                                compaction_enabled
+                                                and not reactive_retried
+                                                and err.error_code == "context_length_exceeded"
+                                            ):
+                                                reactive_retried = True
+                                                new_scale = self._get_token_scale(cal_key)
+                                                real_in = max(
+                                                    int(math.ceil(raw_est_in * new_scale)),
+                                                    err.prompt_tokens
+                                                    or int(math.ceil(est_in * new_scale)),
+                                                )
+                                                tight_budget = _compute_reactive_tight_budget(
+                                                    effective_ctx,
+                                                    est_in,
+                                                    err.prompt_tokens,
+                                                    explicit_max_tokens,
+                                                    reasoning_effort=raw_reasoning_effort,
+                                                )
+                                                reactive_fit_budget = _compute_prune_fit_budget(
+                                                    effective_ctx,
+                                                    new_scale,
+                                                    tight_budget,
+                                                    est_prompt=est_in,
+                                                    real_prompt=err.prompt_tokens,
+                                                )
+                                                comp_res = await self._auto_compact_chat_payload(
+                                                    http,
+                                                    task,
+                                                    internal_model,
+                                                    chat_payload,
+                                                    ctx_tokens=effective_ctx,
+                                                    target_input_budget=tight_budget,
+                                                    instructions=None,
+                                                    force=True,
+                                                    keepalive_cb=send_keepalive,
+                                                    allow_cache=not gateway_auto_compacted,
+                                                    mode=effective_mode,
+                                                    max_fit_budget=reactive_fit_budget,
+                                                )
+                                                if comp_res["compacted"]:
+                                                    chat_payload["messages"] = comp_res["messages"]
+                                                    est_in = comp_res["compacted_tokens"]
+                                                    gateway_auto_compacted = True
+                                                    translator.fallback_input_tokens = int(
+                                                        math.ceil(est_in * new_scale)
+                                                    )
+                                                    self._record_compaction_metric(
+                                                        slot,
+                                                        original_tokens=real_in,
+                                                        compacted_tokens=int(
+                                                            math.ceil(est_in * new_scale)
+                                                        ),
+                                                        stage=comp_res["stage"],
+                                                        ctx_tokens=effective_ctx,
+                                                        trigger="reactive_overflow",
+                                                        policy_mode=effective_mode,
+                                                        header_override=header_override,
+                                                        trigger_budget_tokens=int(
+                                                            math.ceil(tight_budget * new_scale)
+                                                        ),
+                                                        duration_ms=comp_res.get("duration_ms"),
+                                                        cache_hit=bool(comp_res.get("cache_hit")),
+                                                        pruned_tool_outputs_count=int(
+                                                            comp_res.get("pruned_tool_outputs_count")
+                                                            or 0
+                                                        ),
+                                                        summarized_groups_count=int(
+                                                            comp_res.get("summarized_groups_count")
+                                                            or 0
+                                                        ),
+                                                        retained_groups_count=int(
+                                                            comp_res.get("retained_groups_count")
+                                                            or 0
+                                                        ),
+                                                        chunks_count=int(
+                                                            comp_res.get("chunks_count") or 0
+                                                        ),
+                                                        summary_text=str(
+                                                            comp_res.get("summary_text") or ""
+                                                        ),
+                                                        before_outline=comp_res.get(
+                                                            "before_outline"
+                                                        ),
+                                                    )
+                                                    continue
+                                            raise err
+
+                                        finished = False
+                                        async for line in self._iter_sse_lines_bounded(
+                                            response, task
+                                        ):
+                                            task.check()
+                                            if not line.startswith("data:"):
+                                                continue
+                                            raw_data = line[5:].strip()
+                                            if not raw_data:
+                                                continue
+                                            if raw_data == "[DONE]":
+                                                finished = True
+                                                break
+                                            try:
+                                                chunk = json.loads(raw_data)
+                                            except ValueError:
+                                                continue
+                                            if isinstance(chunk, dict):
+                                                self._record_stream_delta(
+                                                    slot, chunk, time.perf_counter()
+                                                )
+                                                for ev in translator.feed_chunk(chunk):
+                                                    await self._enqueue(slot, task, ev)
+                                        if not finished:
+                                            raise _ColabOnePublicClientError("推理连接提前中断")
+                                    break
+                                usage_in, raw_out = _extract_usage(
+                                    {"usage": translator.raw_usage}
+                                    if isinstance(translator.raw_usage, dict)
+                                    else {}
+                                )
+                                raw_in, allow_downward = _authoritative_prompt_tokens(
+                                    usage_in, acc.get("timings")
+                                )
+                                self._observe_real_prompt_tokens(
+                                    cal_key, est_in, raw_in, allow_downward=allow_downward
+                                )
+                                terminal_events = list(translator.finish())
+                                seppia_timings = (
+                                    await self._fetch_seppia_last_request_timings(
+                                        http,
+                                        existing_timings=acc.get("timings"),
+                                        expected_prompt_tokens=acc.get("prompt_tokens"),
+                                        expected_completion_tokens=acc.get(
+                                            "completion_tokens"
+                                        ),
+                                    )
+                                )
+                                self._finalize_request(
+                                    slot,
+                                    state="completed",
+                                    usage_override=(
+                                        translator.raw_usage
+                                        if isinstance(translator.raw_usage, dict)
+                                        else None
+                                    ),
+                                    timings_override=seppia_timings,
+                                    fallback_prompt_tokens=int(
+                                        math.ceil(est_in * self._get_token_scale(cal_key))
+                                    ),
+                                )
+                                with self.lock:
+                                    slot["terminal_emitted"] = True
+                                for ev in terminal_events:
+                                    await self._enqueue(slot, task, ev)
+                            else:
+                                try:
+                                    chat_json = await self._post_chat_json(
+                                        http,
+                                        task,
+                                        chat_payload,
+                                        default_ctx=effective_ctx,
+                                        error_param="messages",
+                                        retry_strip_template_kwargs=True,
+                                    )
+                                except ColabOneEngineError as err:
+                                    if err.error_code == "context_length_exceeded":
+                                        real_ctx = err.context_length or effective_ctx
+                                        if real_ctx != effective_ctx:
+                                            effective_ctx = real_ctx
+                                            cal_key = self._calibration_key(
+                                                internal_model, effective_ctx
+                                            )
+                                        self._observe_real_prompt_tokens(
+                                            cal_key, est_in, err.prompt_tokens
+                                        )
+                                    if compaction_enabled and err.error_code == "context_length_exceeded":
+                                        new_scale = self._get_token_scale(cal_key)
+                                        real_in = max(
+                                            int(math.ceil(raw_est_in * new_scale)),
+                                            err.prompt_tokens
+                                            or int(math.ceil(est_in * new_scale)),
+                                        )
+                                        tight_budget = _compute_reactive_tight_budget(
+                                            effective_ctx,
+                                            est_in,
+                                            err.prompt_tokens,
+                                            explicit_max_tokens,
+                                            reasoning_effort=raw_reasoning_effort,
+                                        )
+                                        reactive_fit_budget = _compute_prune_fit_budget(
+                                            effective_ctx,
+                                            new_scale,
+                                            tight_budget,
+                                            est_prompt=est_in,
+                                            real_prompt=err.prompt_tokens,
+                                        )
+                                        comp_res = await self._auto_compact_chat_payload(
+                                            http,
+                                            task,
+                                            internal_model,
+                                            chat_payload,
+                                            ctx_tokens=effective_ctx,
+                                            target_input_budget=tight_budget,
+                                            instructions=None,
+                                            force=True,
+                                            allow_cache=not gateway_auto_compacted,
+                                            mode=effective_mode,
+                                            max_fit_budget=reactive_fit_budget,
+                                        )
+                                        if not comp_res["compacted"]:
+                                            raise
+                                        chat_payload["messages"] = comp_res["messages"]
+                                        est_in = comp_res["compacted_tokens"]
+                                        gateway_auto_compacted = True
+                                        self._record_compaction_metric(
+                                            slot,
+                                            original_tokens=real_in,
+                                            compacted_tokens=int(
+                                                math.ceil(est_in * new_scale)
+                                            ),
+                                            stage=comp_res["stage"],
+                                            ctx_tokens=effective_ctx,
+                                            trigger="reactive_overflow",
+                                            policy_mode=effective_mode,
+                                            header_override=header_override,
+                                            trigger_budget_tokens=int(
+                                                math.ceil(tight_budget * new_scale)
+                                            ),
+                                            duration_ms=comp_res.get("duration_ms"),
+                                            cache_hit=bool(comp_res.get("cache_hit")),
+                                            pruned_tool_outputs_count=int(
+                                                comp_res.get("pruned_tool_outputs_count") or 0
+                                            ),
+                                            summarized_groups_count=int(
+                                                comp_res.get("summarized_groups_count") or 0
+                                            ),
+                                            retained_groups_count=int(
+                                                comp_res.get("retained_groups_count") or 0
+                                            ),
+                                            chunks_count=int(comp_res.get("chunks_count") or 0),
+                                            summary_text=str(
+                                                comp_res.get("summary_text") or ""
+                                            ),
+                                            before_outline=comp_res.get("before_outline"),
+                                        )
+                                        chat_json = await self._post_chat_json(
+                                            http,
+                                            task,
+                                            chat_payload,
+                                            default_ctx=effective_ctx,
+                                            error_param="messages",
+                                            retry_strip_template_kwargs=True,
+                                        )
+                                    else:
+                                        raise
+                                usage_in, real_out = _extract_usage(chat_json)
+                                chat_timings = _extract_timings(chat_json)
+                                real_in, allow_downward = _authoritative_prompt_tokens(
+                                    usage_in, chat_timings
+                                )
+                                if real_out is None:
+                                    real_out = chat_timings.get("predicted_n")
+                                self._observe_real_prompt_tokens(
+                                    cal_key, est_in, real_in, allow_downward=allow_downward
+                                )
+                                if _is_context_exhausted_length_stop(
+                                    _extract_choice_finish_reason(chat_json),
+                                    real_in,
+                                    real_out,
+                                    effective_ctx,
+                                    explicit_max_tokens,
+                                ):
+                                    new_boost = self._record_context_exhaustion_pressure(
+                                        cal_key, effective_ctx
+                                    )
+                                    if compaction_enabled:
+                                        new_scale = self._get_token_scale(cal_key)
+                                        retry_target = _compute_target_input_budget(
+                                            effective_ctx,
+                                            explicit_max_tokens,
+                                            reasoning_effort=raw_reasoning_effort,
+                                            extra_reserve=new_boost,
+                                            trigger_pct=effective_trigger_pct,
+                                        )
+                                        est_retry_target = max(
+                                            256,
+                                            min(
+                                                int(retry_target / new_scale),
+                                                int(est_in * 0.72),
+                                            ),
+                                        )
+                                        comp_res = await self._auto_compact_chat_payload(
+                                            http,
+                                            task,
+                                            internal_model,
+                                            chat_payload,
+                                            ctx_tokens=effective_ctx,
+                                            target_input_budget=est_retry_target,
+                                            instructions=None,
+                                            force=True,
+                                            allow_cache=not gateway_auto_compacted,
+                                            mode=effective_mode,
+                                            max_fit_budget=est_retry_target,
+                                        )
+                                        if comp_res["compacted"]:
+                                            chat_payload["messages"] = comp_res["messages"]
+                                            est_in = comp_res["compacted_tokens"]
+                                            gateway_auto_compacted = True
+                                            orig_toks = max(
+                                                real_in or 0,
+                                                int(math.ceil(raw_est_in * new_scale)),
+                                            )
+                                            self._record_compaction_metric(
+                                                slot,
+                                                original_tokens=orig_toks,
+                                                compacted_tokens=int(
+                                                    math.ceil(est_in * new_scale)
+                                                ),
+                                                stage=comp_res["stage"],
+                                                ctx_tokens=effective_ctx,
+                                                trigger="reactive_kv_exhausted",
+                                                policy_mode=effective_mode,
+                                                header_override=header_override,
+                                                trigger_budget_tokens=retry_target,
+                                                duration_ms=comp_res.get("duration_ms"),
+                                                cache_hit=bool(comp_res.get("cache_hit")),
+                                                pruned_tool_outputs_count=int(
+                                                    comp_res.get("pruned_tool_outputs_count") or 0
+                                                ),
+                                                summarized_groups_count=int(
+                                                    comp_res.get("summarized_groups_count") or 0
+                                                ),
+                                                retained_groups_count=int(
+                                                    comp_res.get("retained_groups_count") or 0
+                                                ),
+                                                chunks_count=int(comp_res.get("chunks_count") or 0),
+                                                summary_text=str(
+                                                    comp_res.get("summary_text") or ""
+                                                ),
+                                                before_outline=comp_res.get("before_outline"),
+                                            )
+                                            chat_json = await self._post_chat_json(
+                                                http,
+                                                task,
+                                                chat_payload,
+                                                default_ctx=effective_ctx,
+                                                error_param="messages",
+                                                retry_strip_template_kwargs=True,
+                                            )
+                                            usage_in, real_out = _extract_usage(chat_json)
+                                            chat_timings = _extract_timings(chat_json)
+                                            retry_in, retry_allow_down = (
+                                                _authoritative_prompt_tokens(
+                                                    usage_in, chat_timings
+                                                )
+                                            )
+                                            self._observe_real_prompt_tokens(
+                                                cal_key,
+                                                est_in,
+                                                retry_in,
+                                                allow_downward=retry_allow_down,
+                                            )
+                                fallback_in_disp = int(
+                                    math.ceil(est_in * self._get_token_scale(cal_key))
+                                )
+                                msg_obj = chat_completion_to_anthropic_message(
+                                    chat_json,
+                                    spec,
+                                    fallback_input_tokens=fallback_in_disp,
+                                )
+                                seppia_timings = (
+                                    await self._fetch_seppia_last_request_timings(
+                                        http,
+                                        existing_timings=chat_timings,
+                                        expected_prompt_tokens=usage_in,
+                                        expected_completion_tokens=real_out,
+                                    )
+                                )
+                                self._store_slot_payload(slot, "result", msg_obj)
+                                self._finalize_request(
+                                    slot,
+                                    state="completed",
+                                    response_obj=chat_json,
+                                    usage_override=(
+                                        msg_obj.get("usage")
+                                        if isinstance(msg_obj.get("usage"), dict)
+                                        else None
+                                    ),
+                                    timings_override=seppia_timings,
+                                    fallback_text=_extract_completion_text(chat_json),
+                                    fallback_prompt_tokens=fallback_in_disp,
+                                )
+                    task.note("外部 API Messages 生成完成")
+                except (asyncio.CancelledError, ColabOneCancelledError):
+                    if stream:
+                        if translator is None:
+                            translator = ColabOneAnthropicStreamTranslator(spec)
+                        self._store_slot_payload(
+                            slot, "fail_event", translator.fail("API 请求已取消")
+                        )
+                    cal_fallback = (
+                        int(math.ceil(est_in * self._get_token_scale(cal_key)))
+                        if isinstance(est_in, int)
+                        else None
+                    )
+                    self._finalize_request(
+                        slot,
+                        state="cancelled",
+                        error="API 请求已取消",
+                        fallback_prompt_tokens=cal_fallback,
+                    )
+                    raise ColabOneCancelledError("API 请求已取消") from None
+                except (TimeoutError, httpx.TimeoutException):
+                    msg = "推理超时；请减少 max_tokens，或开启流式调用（stream=true）"
+                    if stream:
+                        if translator is None:
+                            translator = ColabOneAnthropicStreamTranslator(spec)
+                        self._store_slot_payload(slot, "fail_event", translator.fail(msg))
+                    cal_fallback = (
+                        int(math.ceil(est_in * self._get_token_scale(cal_key)))
+                        if isinstance(est_in, int)
+                        else None
+                    )
+                    self._finalize_request(
+                        slot,
+                        state="failed",
+                        error=msg,
+                        fallback_prompt_tokens=cal_fallback,
+                    )
+                    raise RuntimeError(msg) from None
+                except httpx.HTTPError:
+                    msg = "无法连接远端推理引擎"
+                    if stream:
+                        if translator is None:
+                            translator = ColabOneAnthropicStreamTranslator(spec)
+                        self._store_slot_payload(slot, "fail_event", translator.fail(msg))
+                    cal_fallback = (
+                        int(math.ceil(est_in * self._get_token_scale(cal_key)))
+                        if isinstance(est_in, int)
+                        else None
+                    )
+                    self._finalize_request(
+                        slot,
+                        state="failed",
+                        error=msg,
+                        fallback_prompt_tokens=cal_fallback,
+                    )
+                    raise RuntimeError(msg) from None
+                except ColabOneEngineError as exc:
+                    slot["error_info"] = exc.to_info()
+                    if stream and not slot.get("fail_event"):
+                        if translator is None:
+                            translator = ColabOneAnthropicStreamTranslator(spec)
+                        self._store_slot_payload(
+                            slot,
+                            "fail_event",
+                            translator.fail(exc.message, error_type=exc.error_type),
+                        )
+                    cal_fallback = (
+                        int(math.ceil(est_in * self._get_token_scale(cal_key)))
+                        if isinstance(est_in, int)
+                        else None
+                    )
+                    self._finalize_request(
+                        slot,
+                        state="failed",
+                        error=exc.message,
+                        fallback_prompt_tokens=exc.prompt_tokens or cal_fallback,
+                    )
+                    raise
+                except _ColabOnePublicClientError as exc:
+                    msg = str(exc) or "推理失败"
+                    if stream:
+                        if translator is None:
+                            translator = ColabOneAnthropicStreamTranslator(spec)
+                        self._store_slot_payload(slot, "fail_event", translator.fail(msg))
+                    cal_fallback = (
+                        int(math.ceil(est_in * self._get_token_scale(cal_key)))
+                        if isinstance(est_in, int)
+                        else None
+                    )
+                    self._finalize_request(
+                        slot,
+                        state="failed",
+                        error=msg,
+                        fallback_prompt_tokens=cal_fallback,
+                    )
+                    raise RuntimeError(msg) from None
+                except Exception as exc:
+                    safe_err = self._scrub_error_text(str(exc), "推理失败")
+                    if stream:
+                        if translator is None:
+                            translator = ColabOneAnthropicStreamTranslator(spec)
+                        self._store_slot_payload(
+                            slot, "fail_event", translator.fail("推理失败")
+                        )
+                    cal_fallback = (
+                        int(math.ceil(est_in * self._get_token_scale(cal_key)))
+                        if isinstance(est_in, int)
+                        else None
+                    )
+                    self._finalize_request(
+                        slot,
+                        state="failed",
+                        error=safe_err,
+                        fallback_prompt_tokens=cal_fallback,
+                    )
+                    raise RuntimeError("推理失败") from None
+                finally:
+                    _set_task_cancel_hook(task, None)
+
+            asyncio.run(consume())
+
+        with self.runtime.lock, self.lock:
+            internal_id, public_id = self.require_model(spec["model"])
+            self._ensure_job_capacity_locked()
+            spec["model"] = public_id
+            spec["chat_payload"]["model"] = internal_id
+            slot["internal_model"] = internal_id
+            slot["public_model"] = public_id
+            metric["model"] = public_id
+            result = self.runtime.submit("public_messages", internal_id, run)
+            try:
+                identity = self.register(result, slot, acquire_handler=_return_slot)
+            except BaseException:
+                orphan = self.runtime.tasks.get(result["id"])
+                if orphan is not None and callable(getattr(orphan, "request_cancel", None)):
+                    orphan.request_cancel()
+                raise
+            return (identity, stream, slot) if _return_slot else (identity, stream)
+
+    async def count_tokens(self, raw_body: Any) -> dict[str, int]:
+        """Handle `POST /v1/messages/count_tokens` using Strata natively when available, else calibrated estimate."""
+        model_req, est = estimate_anthropic_input_tokens(raw_body)
+        with self.runtime.lock:
+            internal_id, _ = self.require_model(model_req)
+            ctx_tokens = self._active_context_length(internal_id)
+        if self._supports_native_dialect("messages") and isinstance(raw_body, dict):
+            native_body = {**raw_body, "model": internal_id}
+            try:
+                async with httpx.AsyncClient(
+                    trust_env=False,
+                    transport=self.runtime.chat_transport,
+                    timeout=httpx.Timeout(10, connect=3),
+                ) as http:
+                    resp = await http.post(
+                        "http://127.0.0.1:8081/v1/messages/count_tokens",
+                        json=native_body,
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if isinstance(data, dict):
+                            exact = _nonneg_int(data.get("input_tokens"))
+                            if exact is not None:
+                                return {"input_tokens": exact}
+            except Exception:
+                pass
+        cal_key = self._calibration_key(internal_id, ctx_tokens)
+        return {"input_tokens": max(1, int(math.ceil(est * self._get_token_scale(cal_key))))}
+
     def _acquire_slot_for_http(self, identity: str) -> dict[str, Any]:
         with self.lock:
             slot = self.jobs[identity]
@@ -4794,47 +6829,84 @@ class ColabOneBodyLimit:
             return await self.app(scope, receive, send)
 
         method = str(scope.get("method") or "GET").upper()
-        path = str(scope.get("path") or "")
+        raw_path = str(scope.get("path") or "")
+        path = _normalize_public_api_path(method, raw_path)
+        if path != raw_path:
+            scope = {**scope, "path": path}
+            if "raw_path" in scope:
+                scope["raw_path"] = _url_quote(
+                    path, safe="/:@!$&'()*+,;=-._~"
+                ).encode("ascii")
         is_health_probe = path == "/health" and method in ("GET", "HEAD")
         forbid_body = method in self._ZERO_BODY_METHODS or path == "/health"
         auth_values: list[str] = []
+        x_api_key_values: list[str] = []
         cl_values: list[str] = []
+        has_anthropic_header = False
         for raw_name, raw_val in scope.get("headers") or ():
             name = raw_name.lower()
             if name == b"authorization":
                 auth_values.append(raw_val.decode("latin-1"))
+            elif name == b"x-api-key":
+                x_api_key_values.append(raw_val.decode("latin-1"))
+            elif name in (b"anthropic-version", b"anthropic-beta"):
+                has_anthropic_header = True
             elif name == b"content-length":
                 cl_values.append(raw_val.decode("latin-1").strip())
+        anthropic_errors = _is_anthropic_path(path) or (
+            has_anthropic_header
+            and path
+            not in (
+                "/v1/chat/completions",
+                "/chat/completions",
+                "/v1/responses",
+                "/responses",
+                "/v1/responses/compact",
+                "/responses/compact",
+                "/backend-api/codex/responses",
+                "/backend-api/codex/responses/compact",
+            )
+        )
+
+        def _err_resp(status: int, message: str, err_type: str = "api_error", code: int | None = None):
+            if anthropic_errors:
+                body: dict[str, Any] = {
+                    "type": "error",
+                    "error": {
+                        "type": _anthropic_error_type(status, err_type),
+                        "message": message,
+                    },
+                }
+                return JSONResponse(body, status_code=status)
+            err_inner: dict[str, Any] = {"message": message}
+            if err_type:
+                err_inner["type"] = err_type
+            if code is not None:
+                err_inner["code"] = code
+            return JSONResponse({"error": err_inner}, status_code=status)
 
         if self.gateway is not None and not is_health_probe and method != "OPTIONS":
             with self.gateway.lock:
                 enabled = bool(self.gateway.enabled)
                 api_key = str(self.gateway.key or "")
             if not enabled or not api_key:
-                return await JSONResponse(
-                    {
-                        "error": {
-                            "message": "API 服务未开启",
-                            "type": "api_error",
-                            "code": 503,
-                        }
-                    },
-                    status_code=503,
-                )(scope, receive, send)
-            auth_header = auth_values[0] if len(auth_values) == 1 else ""
-            if not hmac.compare_digest(
-                auth_header.encode("utf-8"), ("Bearer " + api_key).encode("utf-8")
+                return await _err_resp(503, "API 服务未开启", "api_error", 503)(
+                    scope, receive, send
+                )
+            if len(auth_values) > 1 or len(x_api_key_values) > 1:
+                return await _err_resp(401, "无效的 API Key", "api_error", 401)(
+                    scope, receive, send
+                )
+            auth_header = auth_values[0] if auth_values else ""
+            x_api_key_header = x_api_key_values[0] if x_api_key_values else ""
+            if not _matches_colabone_api_key(
+                api_key,
+                authorization=auth_header,
+                x_api_key=x_api_key_header,
             ):
-                return await JSONResponse(
-                    {
-                        "error": {
-                            "message": "无效的 API Key",
-                            "type": "api_error",
-                            "code": 401,
-                        }
-                    },
-                    status_code=401,
-                )(scope, receive, send)
+                return await _err_resp(401, "无效的 API Key", "api_error", 401)(
+                    scope, receive, send
+                )
 
         if cl_values:
             parsed_lengths: set[int] = set()
@@ -4844,51 +6916,29 @@ class ColabOneBodyLimit:
                 except ValueError:
                     val = -1
                 if val < 0:
-                    return await JSONResponse(
-                        {
-                            "error": {
-                                "message": "无效的 Content-Length 请求头",
-                                "type": "invalid_request_error",
-                            }
-                        },
-                        status_code=400,
+                    return await _err_resp(
+                        400, "无效的 Content-Length 请求头", "invalid_request_error"
                     )(scope, receive, send)
                 parsed_lengths.add(val)
             if len(parsed_lengths) != 1:
-                return await JSONResponse(
-                    {
-                        "error": {
-                            "message": "冲突的 Content-Length 请求头",
-                            "type": "invalid_request_error",
-                        }
-                    },
-                    status_code=400,
+                return await _err_resp(
+                    400, "冲突的 Content-Length 请求头", "invalid_request_error"
                 )(scope, receive, send)
             declared_len = next(iter(parsed_lengths))
             if forbid_body and declared_len > 0:
-                return await JSONResponse(
-                    {
-                        "error": {
-                            "message": "该请求方法不允许携带请求体",
-                            "type": "invalid_request_error",
-                        }
-                    },
-                    status_code=400,
+                return await _err_resp(
+                    400, "该请求方法不允许携带请求体", "invalid_request_error"
                 )(scope, receive, send)
             if declared_len > self.max_bytes:
-                return await JSONResponse(
-                    {
-                        "error": {
-                            "message": f"请求体最大 {self.max_bytes // (1024 * 1024)} MB"
-                        }
-                    },
-                    status_code=413,
+                return await _err_resp(
+                    413,
+                    f"请求体最大 {self.max_bytes // (1024 * 1024)} MB",
+                    "",
                 )(scope, receive, send)
 
         chunks: list[bytes] = []
         total = 0
-        err_status: int | None = None
-        err_payload: dict[str, Any] | None = None
+        err_resp_obj: JSONResponse | None = None
         try:
             async with asyncio.timeout(self._BODY_READ_TIMEOUT_SECONDS):
                 while True:
@@ -4898,39 +6948,28 @@ class ColabOneBodyLimit:
                     chunk = message.get("body", b"")
                     if chunk:
                         if forbid_body:
-                            err_status = 400
-                            err_payload = {
-                                "error": {
-                                    "message": "该请求方法不允许携带请求体",
-                                    "type": "invalid_request_error",
-                                }
-                            }
+                            err_resp_obj = _err_resp(
+                                400,
+                                "该请求方法不允许携带请求体",
+                                "invalid_request_error",
+                            )
                             break
                         total += len(chunk)
                         if total > self.max_bytes:
-                            err_status = 413
-                            err_payload = {
-                                "error": {
-                                    "message": f"请求体最大 {self.max_bytes // (1024 * 1024)} MB"
-                                }
-                            }
+                            err_resp_obj = _err_resp(
+                                413,
+                                f"请求体最大 {self.max_bytes // (1024 * 1024)} MB",
+                                "",
+                            )
                             break
                         chunks.append(chunk)
                     if not message.get("more_body"):
                         break
         except TimeoutError:
-            err_status = 408
-            err_payload = {
-                "error": {
-                    "message": "读取请求体超时",
-                    "type": "invalid_request_error",
-                }
-            }
+            err_resp_obj = _err_resp(408, "读取请求体超时", "invalid_request_error")
 
-        if err_status is not None and err_payload is not None:
-            return await JSONResponse(err_payload, status_code=err_status)(
-                scope, receive, send
-            )
+        if err_resp_obj is not None:
+            return await err_resp_obj(scope, receive, send)
 
         if not chunks:
             payload = b""
@@ -4991,26 +7030,64 @@ def create_colabone_public_app(g):
         allow_credentials=False,
     )
 
-    async def authorize(authorization: str = Header(default="")):
+    async def authorize(
+        authorization: str = Header(default=""),
+        x_api_key: str = Header(default="", alias="x-api-key"),
+    ):
         with g.lock:
             enabled = g.enabled
             api_key = g.key
         if not enabled or not api_key:
             raise HTTPException(503, "API 服务未开启")
-        if not hmac.compare_digest(
-            authorization.encode("utf-8"), ("Bearer " + api_key).encode("utf-8")
+        if not _matches_colabone_api_key(
+            api_key,
+            authorization=authorization,
+            x_api_key=x_api_key,
         ):
             raise HTTPException(401, "无效的 API Key")
 
     auth = [Depends(authorize)]
+
+    def _is_anthropic_request(request: Request) -> bool:
+        resolved = getattr(request.state, "colabone_dialect", None)
+        if resolved is not None:
+            return resolved == "messages"
+        if _is_anthropic_path(request.url.path):
+            return True
+        if request.headers.get("anthropic-version") or request.headers.get("anthropic-beta"):
+            return request.url.path not in (
+                "/v1/chat/completions",
+                "/chat/completions",
+                "/v1/responses",
+                "/responses",
+                "/v1/responses/compact",
+                "/responses/compact",
+                "/backend-api/codex/responses",
+                "/backend-api/codex/responses/compact",
+            )
+        return False
 
     class ColabOneAPIError(Exception):
         def __init__(self, info: dict[str, Any]):
             self.info = info
 
     @app.exception_handler(ColabOneAPIError)
-    async def api_error(_, exc: ColabOneAPIError):
+    async def api_error(request: Request, exc: ColabOneAPIError):
         info = exc.info
+        status = int(info.get("status_code") or 502)
+        if _is_anthropic_request(request):
+            return JSONResponse(
+                {
+                    "type": "error",
+                    "error": {
+                        "type": _anthropic_error_type(
+                            status, str(info.get("type") or "api_error")
+                        ),
+                        "message": str(info.get("message") or "请求失败"),
+                    },
+                },
+                status_code=status,
+            )
         err_body: dict[str, Any] = {
             "message": str(info.get("message") or "请求失败"),
             "type": str(info.get("type") or "api_error"),
@@ -5018,11 +7095,21 @@ def create_colabone_public_app(g):
         }
         if info.get("param"):
             err_body["param"] = str(info["param"])
-        status = int(info.get("status_code") or 502)
         return JSONResponse({"error": err_body}, status_code=status)
 
     @app.exception_handler(HTTPException)
-    async def http_error(_, exc):
+    async def http_error(request: Request, exc):
+        if _is_anthropic_request(request):
+            return JSONResponse(
+                {
+                    "type": "error",
+                    "error": {
+                        "type": _anthropic_error_type(exc.status_code),
+                        "message": str(exc.detail),
+                    },
+                },
+                status_code=exc.status_code,
+            )
         return JSONResponse(
             {
                 "error": {
@@ -5035,27 +7122,47 @@ def create_colabone_public_app(g):
         )
 
     @app.exception_handler(ColabOneConflictError)
-    async def conflict(_, exc):
+    async def conflict(request: Request, exc):
+        if _is_anthropic_request(request):
+            return JSONResponse(
+                {
+                    "type": "error",
+                    "error": {"type": "overloaded_error", "message": str(exc)},
+                },
+                status_code=409,
+            )
         return JSONResponse(
             {"error": {"message": str(exc), "type": "model_busy"}}, status_code=409
         )
 
     @app.exception_handler(ValueError)
     @app.exception_handler(RequestValidationError)
-    async def invalid(_, exc):
+    async def invalid(request: Request, exc):
         # Do not echo request bodies, prompts or secrets in validation errors.
+        msg = "请求参数不受支持，请查看 ColabOne「对外 API」中的接口列表与限制"
+        if _is_anthropic_request(request):
+            return JSONResponse(
+                {
+                    "type": "error",
+                    "error": {"type": "invalid_request_error", "message": msg},
+                },
+                status_code=400,
+            )
         return JSONResponse(
-            {
-                "error": {
-                    "message": "请求参数不受支持，请查看 ColabOne「对外 API」中的接口列表与限制",
-                    "type": "invalid_request_error",
-                }
-            },
+            {"error": {"message": msg, "type": "invalid_request_error"}},
             status_code=400,
         )
 
     @app.exception_handler(KeyError)
-    async def missing(_, exc):
+    async def missing(request: Request, exc):
+        if _is_anthropic_request(request):
+            return JSONResponse(
+                {
+                    "type": "error",
+                    "error": {"type": "not_found_error", "message": "结果不存在或已删除"},
+                },
+                status_code=404,
+            )
         return JSONResponse(
             {"error": {"message": "结果不存在或已删除"}}, status_code=404
         )
@@ -5160,6 +7267,8 @@ def create_colabone_public_app(g):
             return primary_card, auto_card, codex_models, identity
 
     @app.get("/v1/models", dependencies=auth)
+    @app.get("/models", dependencies=auth)
+    @app.get("/backend-api/codex/models", dependencies=auth)
     def models():
         primary_card, auto_card, codex_models, _ = _loaded_model_cards_and_id()
         if not primary_card or not auto_card:
@@ -5171,6 +7280,8 @@ def create_colabone_public_app(g):
         }
 
     @app.get("/v1/models/{model_id:path}", dependencies=auth)
+    @app.get("/models/{model_id:path}", dependencies=auth)
+    @app.get("/backend-api/codex/models/{model_id:path}", dependencies=auth)
     def model_detail(model_id: str):
         primary_card, auto_card, _, loaded_id = _loaded_model_cards_and_id()
         if not primary_card or not auto_card:
@@ -5217,9 +7328,7 @@ def create_colabone_public_app(g):
                 raise ColabOneAPIError(err_info)
             raise HTTPException(502, err_text or "任务已取消")
 
-    @app.post("/v1/chat/completions", dependencies=auth)
-    async def chat(request: Request):
-        raw = await read_json(request)
+    async def _handle_chat(request: Request, raw: Any):
         compact_mode_override = _parse_compaction_mode_header(
             request.headers.get("x-colabone-auto-compact")
         )
@@ -5305,19 +7414,7 @@ def create_colabone_public_app(g):
             release_once()
             raise
 
-    @app.post("/v1/responses/compact", dependencies=auth)
-    async def compact_responses(request: Request):
-        raw = await read_json(request)
-        _, slot = g.compact(raw, _return_slot=True)
-        try:
-            await wait(slot, request)
-            return slot["result"]
-        finally:
-            _release_slot_payloads(slot)
-
-    @app.post("/v1/responses", dependencies=auth)
-    async def responses(request: Request):
-        raw = await read_json(request)
+    async def _handle_responses(request: Request, raw: Any):
         compact_mode_override = _parse_compaction_mode_header(
             request.headers.get("x-colabone-auto-compact")
         )
@@ -5412,12 +7509,157 @@ def create_colabone_public_app(g):
             release_once()
             raise
 
+    async def _handle_messages(request: Request, raw: Any):
+        compact_mode_override = _parse_compaction_mode_header(
+            request.headers.get("x-colabone-auto-compact")
+        )
+        _, is_stream, slot = g.messages(
+            raw,
+            auto_compact=(compact_mode_override != "off"),
+            compact_mode_override=compact_mode_override,
+            _return_slot=True,
+        )
+        if not is_stream:
+            try:
+                await wait(slot, request)
+                return slot["result"]
+            finally:
+                _release_slot_payloads(slot)
+
+        release_lock = threading.Lock()
+        released = False
+
+        def release_once() -> None:
+            nonlocal released
+            with release_lock:
+                if released:
+                    return
+                released = True
+            t = slot.get("task")
+            with g.lock:
+                terminal_emitted = bool(slot.get("terminal_emitted"))
+            if t is not None and _task_state(t) == "running" and not terminal_emitted:
+                t.request_cancel()
+            _release_slot_payloads(slot)
+
+        async def stream():
+            task = slot["task"]
+            q = slot["queue"]
+            last_emit = time.monotonic()
+            try:
+                while _task_state(task) == "running" or (q is not None and not q.empty()):
+                    try:
+                        chunk = q.get_nowait()
+                        last_emit = time.monotonic()
+                        yield chunk
+                    except queue.Empty:
+                        now_mono = time.monotonic()
+                        if (
+                            _task_state(task) == "running"
+                            and (now_mono - last_emit) >= SSE_KEEPALIVE_INTERVAL_SECONDS
+                        ):
+                            last_emit = now_mono
+                            yield b": keepalive\n\n"
+                        else:
+                            await asyncio.sleep(0.05)
+                state, err_text = _task_state_and_error(task)
+                if state != "completed":
+                    if slot.get("fail_event"):
+                        yield slot["fail_event"]
+                    else:
+                        err_info = slot.get("error_info") or {}
+                        err_type = _anthropic_error_type(
+                            int(err_info.get("status_code") or 502),
+                            str(err_info.get("type") or "api_error"),
+                        )
+                        err_msg = str(
+                            err_info.get("message") or err_text or "API 请求已取消"
+                        )
+                        yield format_anthropic_sse(
+                            "error",
+                            {
+                                "type": "error",
+                                "error": {
+                                    "type": err_type,
+                                    "message": err_msg,
+                                },
+                            },
+                        )
+            finally:
+                release_once()
+
+        try:
+            return _ColabOneGuardedStreamingResponse(
+                stream(),
+                on_close=release_once,
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+        except BaseException:
+            release_once()
+            raise
+
+    async def _dispatch_generation(default_dialect: str, request: Request):
+        raw = await read_json(request)
+        dialect = _resolve_request_dialect(default_dialect, request, raw)
+        request.state.colabone_dialect = dialect
+        if dialect == "responses":
+            return await _handle_responses(request, raw)
+        if dialect == "messages":
+            return await _handle_messages(request, raw)
+        return await _handle_chat(request, raw)
+
+    @app.post("/v1/chat/completions", dependencies=auth)
+    @app.post("/chat/completions", dependencies=auth)
+    async def chat(request: Request):
+        return await _dispatch_generation("chat", request)
+
+    @app.post("/v1/responses/compact", dependencies=auth)
+    @app.post("/responses/compact", dependencies=auth)
+    @app.post("/backend-api/codex/responses/compact", dependencies=auth)
+    async def compact_responses(request: Request):
+        request.state.colabone_dialect = "responses"
+        raw = await read_json(request)
+        _, slot = g.compact(raw, _return_slot=True)
+        try:
+            await wait(slot, request)
+            return slot["result"]
+        finally:
+            _release_slot_payloads(slot)
+
+    @app.post("/v1/responses", dependencies=auth)
+    @app.post("/responses", dependencies=auth)
+    @app.post("/backend-api/codex/responses", dependencies=auth)
+    async def responses(request: Request):
+        return await _dispatch_generation("responses", request)
+
     @app.get("/v1/responses/{response_id}", dependencies=auth)
+    @app.get("/responses/{response_id}", dependencies=auth)
+    @app.get("/backend-api/codex/responses/{response_id}", dependencies=auth)
     def get_response(response_id: str):
         return g.get_response(response_id)
 
     @app.delete("/v1/responses/{response_id}", dependencies=auth)
+    @app.delete("/responses/{response_id}", dependencies=auth)
+    @app.delete("/backend-api/codex/responses/{response_id}", dependencies=auth)
     def delete_response(response_id: str):
         return g.delete_response(response_id)
+
+    @app.post("/v1/messages/count_tokens", dependencies=auth)
+    @app.post("/messages/count_tokens", dependencies=auth)
+    async def count_message_tokens(request: Request):
+        request.state.colabone_dialect = "messages"
+        raw = await read_json(request)
+        return await g.count_tokens(raw)
+
+    @app.post("/v1/messages", dependencies=auth)
+    @app.post("/messages", dependencies=auth)
+    async def anthropic_messages(request: Request):
+        return await _dispatch_generation("messages", request)
+
+    @app.post("/v1", dependencies=auth)
+    @app.post("/", dependencies=auth)
+    async def universal_entrypoint(request: Request):
+        return await _dispatch_generation("auto", request)
 
     return app

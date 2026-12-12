@@ -1323,7 +1323,12 @@ class ColabOneRuntime:
                 raise ColabOneConflictError("实例正在准备释放")
             public_tasks = [
                 task for task in self.tasks.values()
-                if task.kind in ("public_chat", "public_responses", "public_compact")
+                if task.kind in (
+                    "public_chat",
+                    "public_responses",
+                    "public_messages",
+                    "public_compact",
+                )
                 and task.state == "running"
             ] if wait_for_public_api else []
             # Reserve the next GPU operation atomically. New API requests see
