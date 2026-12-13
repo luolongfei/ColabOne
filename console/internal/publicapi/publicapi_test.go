@@ -757,15 +757,15 @@ func TestColabOneCompactionPolicyNormalizeAndValidate(t *testing.T) {
 
 func TestColabOneReasoningPolicyNormalizeAndValidate(t *testing.T) {
 	pDefault := NormalizeReasoningPolicy(nil, nil)
-	if pDefault.DefaultEffort != ReasoningEffortAuto || pDefault.OverrideClient {
+	if pDefault.DefaultEffort != ReasoningEffortHigh || !pDefault.OverrideClient {
 		t.Fatalf("unexpected default reasoning policy: %+v", pDefault)
 	}
-	pNorm := NormalizeReasoningPolicy(" HIGH ", true)
-	if pNorm.DefaultEffort != ReasoningEffortHigh || !pNorm.OverrideClient {
+	pNorm := NormalizeReasoningPolicy(" LOW ", false)
+	if pNorm.DefaultEffort != ReasoningEffortLow || pNorm.OverrideClient {
 		t.Fatalf("unexpected normalized reasoning policy: %+v", pNorm)
 	}
-	pFallback := NormalizeReasoningPolicy("xhigh", "true")
-	if pFallback.DefaultEffort != ReasoningEffortAuto || pFallback.OverrideClient {
+	pFallback := NormalizeReasoningPolicy("xhigh", "false")
+	if pFallback.DefaultEffort != ReasoningEffortHigh || !pFallback.OverrideClient {
 		t.Fatalf("expected fallback defaults for invalid persisted values, got %+v", pFallback)
 	}
 

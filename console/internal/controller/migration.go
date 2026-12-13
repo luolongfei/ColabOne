@@ -18,6 +18,7 @@ import (
 	"github.com/luolongfei/ColabOne/console/internal/live"
 	"github.com/luolongfei/ColabOne/console/internal/migration"
 	"github.com/luolongfei/ColabOne/console/internal/notifier"
+	"github.com/luolongfei/ColabOne/console/internal/publicapi"
 )
 
 const (
@@ -1411,6 +1412,22 @@ func (c *ColabOneController) validateMigrationSettings(src *migration.ColabOneMi
 				cfg.Email.Enabled = false
 			}
 			next["notifications"] = cfg.PublicSettingsMap()
+		}
+		if _, hasMode := raw["api_compaction_mode"]; hasMode || raw["api_compaction_trigger_pct"] != nil {
+			cp := publicapi.NormalizeCompactionPolicy(
+				raw["api_compaction_mode"],
+				raw["api_compaction_trigger_pct"],
+			)
+			next["api_compaction_mode"] = cp.Mode
+			next["api_compaction_trigger_pct"] = cp.TriggerPct
+		}
+		if _, hasEffort := raw["api_reasoning_default_effort"]; hasEffort || raw["api_reasoning_override_client"] != nil {
+			rp := publicapi.NormalizeReasoningPolicy(
+				raw["api_reasoning_default_effort"],
+				raw["api_reasoning_override_client"],
+			)
+			next["api_reasoning_default_effort"] = rp.DefaultEffort
+			next["api_reasoning_override_client"] = rp.OverrideClient
 		}
 	}
 	// If controller settings carried auto-detected locale ("") while UI prefs recorded

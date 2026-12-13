@@ -41,8 +41,8 @@ const (
 	ReasoningEffortLow       = "low"
 	ReasoningEffortMedium    = "medium"
 	ReasoningEffortHigh      = "high"
-	DefaultReasoningEffort   = ReasoningEffortAuto
-	DefaultReasoningOverride = false
+	DefaultReasoningEffort   = ReasoningEffortHigh
+	DefaultReasoningOverride = true
 )
 
 // Exact user-facing Chinese error messages preserved for frontend i18n parity.

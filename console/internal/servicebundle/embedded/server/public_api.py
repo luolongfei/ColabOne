@@ -2321,7 +2321,9 @@ class ColabOnePublicGateway:
         ).strip().lower()
         if default_effort not in COLABONE_REASONING_EFFORT_MODES:
             default_effort = COLABONE_DEFAULT_REASONING_EFFORT_MODE
-        override_client = bool(policy.get("override_client", False))
+        override_client = bool(
+            policy.get("override_client", COLABONE_DEFAULT_REASONING_EFFORT_OVERRIDE)
+        )
         if default_effort == "auto":
             return client_upstream_effort, client_raw_effort, False, False
         if override_client:

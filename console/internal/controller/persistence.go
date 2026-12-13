@@ -18,6 +18,7 @@ import (
 
 	"github.com/luolongfei/ColabOne/console/internal/fsutil"
 	"github.com/luolongfei/ColabOne/console/internal/notifier"
+	"github.com/luolongfei/ColabOne/console/internal/publicapi"
 )
 
 // colabOneRenameReplace renames src onto dst with Windows-resilient bounded jittered retry.
@@ -447,6 +448,10 @@ func (c *ColabOneController) loadSettings() {
 				"default_assign_max_attempts_policy",
 				"locale",
 				"notifications",
+				"api_compaction_mode",
+				"api_compaction_trigger_pct",
+				"api_reasoning_default_effort",
+				"api_reasoning_override_client",
 			}
 			for _, k := range allowed {
 				if val, ok := saved[k]; ok {
@@ -563,6 +568,22 @@ func (c *ColabOneController) loadSettings() {
 	}
 
 	c.settings["notifications"] = notifier.LoadConfigFromMaps(asMap(c.settings["notifications"]), nil).PublicSettingsMap()
+	if _, hasMode := c.settings["api_compaction_mode"]; hasMode || c.settings["api_compaction_trigger_pct"] != nil {
+		cp := publicapi.NormalizeCompactionPolicy(
+			c.settings["api_compaction_mode"],
+			c.settings["api_compaction_trigger_pct"],
+		)
+		c.settings["api_compaction_mode"] = cp.Mode
+		c.settings["api_compaction_trigger_pct"] = cp.TriggerPct
+	}
+	if _, hasEffort := c.settings["api_reasoning_default_effort"]; hasEffort || c.settings["api_reasoning_override_client"] != nil {
+		rp := publicapi.NormalizeReasoningPolicy(
+			c.settings["api_reasoning_default_effort"],
+			c.settings["api_reasoning_override_client"],
+		)
+		c.settings["api_reasoning_default_effort"] = rp.DefaultEffort
+		c.settings["api_reasoning_override_client"] = rp.OverrideClient
+	}
 }
 
 // ---------------------------------------------------------------------------

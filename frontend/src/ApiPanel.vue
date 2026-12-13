@@ -159,10 +159,10 @@ let pendingCompactionPolicy: {
   triggerPct: number;
 } | null = null;
 const reasoningDefaultEffort = ref<ColabOneReasoningEffortMode>(
-  props.state.api_settings?.reasoning_default_effort || "auto",
+  props.state.api_settings?.reasoning_default_effort || "high",
 );
 const reasoningOverrideClient = ref<boolean>(
-  Boolean(props.state.api_settings?.reasoning_override_client),
+  props.state.api_settings?.reasoning_override_client ?? true,
 );
 const savingReasoningPolicy = ref(false);
 let pendingReasoningPolicy: {
@@ -704,10 +704,9 @@ async function persistReasoningPolicy(
     overrideClient: nextOverride,
   };
   let lastCommittedEffort: ColabOneReasoningEffortMode =
-    props.state.api_settings?.reasoning_default_effort || "auto";
-  let lastCommittedOverride = Boolean(
-    props.state.api_settings?.reasoning_override_client,
-  );
+    props.state.api_settings?.reasoning_default_effort || "high";
+  let lastCommittedOverride =
+    props.state.api_settings?.reasoning_override_client ?? true;
   let toastMessage = "";
   let errorMessage = "";
   let didRun = false;

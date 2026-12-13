@@ -1153,7 +1153,7 @@ def test_public_api_readable_model_id_auto_alias_legacy_compat_and_live_rename(
         assert listed["data"][1]["owned_by"] == "huihui-ai"
         expected_efforts = ["none", "low", "medium", "high", "xhigh"]
         for entry in listed["data"]:
-            assert entry["default_reasoning_level"] == "medium"
+            assert entry["default_reasoning_level"] == "high"
             assert [
                 lvl["effort"] for lvl in entry["supported_reasoning_levels"]
             ] == expected_efforts
@@ -1166,7 +1166,7 @@ def test_public_api_readable_model_id_auto_alias_legacy_compat_and_live_rename(
         for codex_entry in listed["models"]:
             assert codex_entry["visibility"] == "list"
             assert codex_entry["supported_in_api"] is True
-            assert codex_entry["default_reasoning_level"] == "medium"
+            assert codex_entry["default_reasoning_level"] == "high"
             assert [
                 lvl["effort"] for lvl in codex_entry["supported_reasoning_levels"]
             ] == expected_efforts
@@ -1889,6 +1889,7 @@ def test_gateway_auto_adapts_reasoning_tiers_large_max_tokens_and_model_metadata
             },
         )
 
+    gateway.update_reasoning_policy({"default_effort": "auto", "override_client": False})
     gateway.runtime.chat_transport = httpx.MockTransport(upstream)
     with TestClient(create_colabone_public_app(gateway)) as client:
         models_payload = client.get("/v1/models", headers=AUTH).json()
@@ -3883,6 +3884,7 @@ def test_reasoning_none_strips_chat_template_kwargs_on_upstream_rejection(gatewa
             },
         )
 
+    gateway.update_reasoning_policy({"default_effort": "auto", "override_client": False})
     gateway.runtime.chat_transport = httpx.MockTransport(upstream)
     with TestClient(create_colabone_public_app(gateway)) as client:
         # 1. Non-streaming chat with colabone/auto + reasoning_effort=none retries without chat_template_kwargs.
@@ -4050,15 +4052,15 @@ def test_public_api_reasoning_policy_fallback_override_and_codex_metadata(gatewa
 
     # 1. Shared schema validation & normalization.
     assert normalize_colabone_reasoning_policy(None) == {
-        "default_effort": "auto",
-        "override_client": False,
+        "default_effort": "high",
+        "override_client": True,
     }
     assert normalize_colabone_reasoning_policy(
-        {"default_effort": " HIGH ", "override_client": True}
-    ) == {"default_effort": "high", "override_client": True}
+        {"default_effort": " LOW ", "override_client": False}
+    ) == {"default_effort": "low", "override_client": False}
     assert normalize_colabone_reasoning_policy(
         {"default_effort": "invalid", "override_client": "yes"}
-    ) == {"default_effort": "auto", "override_client": False}
+    ) == {"default_effort": "high", "override_client": True}
 
     ok_pol = ColabOneReasoningPolicy.model_validate(
         {"default_effort": " LOW ", "override_client": True}
@@ -4109,19 +4111,19 @@ def test_public_api_reasoning_policy_fallback_override_and_codex_metadata(gatewa
             create_colabone_app(gateway.runtime, "private-control-key-at-least-32-long")
         ) as control_client,
     ):
-        # 2. Default policy is auto / non-override; /v1/models advertises Codex Desktop & cross-gateway fields.
+        # 2. Default policy is high / force-override; /v1/models advertises Codex Desktop & cross-gateway fields.
         assert gateway.snapshot()["reasoning_policy"] == {
-            "default_effort": "auto",
-            "override_client": False,
+            "default_effort": "high",
+            "override_client": True,
         }
-        m_auto = public_client.get("/v1/models", headers=AUTH).json()
-        auto_card = m_auto["data"][1]
+        m_default = public_client.get("/v1/models", headers=AUTH).json()
+        auto_card = m_default["data"][1]
         assert auto_card["id"] == "colabone/auto"
         assert auto_card["root"] == auto_card["alias_of"]
         assert auto_card["reasoning"] is True
         assert auto_card["thinking"] is True
-        assert auto_card["default_reasoning_level"] == "medium"
-        assert auto_card["reasoning_effort"] == "medium"
+        assert auto_card["default_reasoning_level"] == "high"
+        assert auto_card["reasoning_effort"] == "high"
         assert auto_card["supported_reasoning_efforts"] == [
             "none",
             "low",
@@ -4134,14 +4136,39 @@ def test_public_api_reasoning_policy_fallback_override_and_codex_metadata(gatewa
         assert auto_card["effective_context_window_percent"] == 95
         assert auto_card["capabilities"]["thinking"] is True
         assert "include_reasoning" in auto_card["supported_parameters"]
-        codex_auto = m_auto["models"][1]
+        codex_auto = m_default["models"][1]
         assert codex_auto["slug"] == "colabone/auto"
-        assert codex_auto["default_reasoning_level"] == "medium"
+        assert codex_auto["default_reasoning_level"] == "high"
         assert codex_auto["supports_reasoning_effort_updates"] is True
         assert codex_auto["supports_reasoning_summary_parameter"] is True
         assert codex_auto["effective_context_window_percent"] == 95
 
-        # Auto policy leaves omitted reasoning_effort untouched.
+        # Default high/override policy forces high even when client omits or passes none.
+        r_default = public_client.post(
+            "/v1/responses",
+            json={
+                "model": "colabone/auto",
+                "input": "default forced high",
+                "reasoning": {"effort": "none"},
+                "stream": False,
+            },
+            headers=AUTH,
+        )
+        assert r_default.status_code == 200
+        assert seen_bodies[-1]["reasoning_effort"] == "high"
+        assert "chat_template_kwargs" not in seen_bodies[-1]
+        assert r_default.json()["reasoning"]["effort"] == "high"
+
+        # Switching to auto leaves omitted reasoning_effort untouched and advertises medium fallback.
+        r_auto = control_client.post(
+            "/api/v1/public-api/reasoning",
+            json={"default_effort": "auto", "override_client": False},
+            headers=ctrl_auth,
+        )
+        assert r_auto.status_code == 200
+        m_auto = public_client.get("/v1/models", headers=AUTH).json()
+        assert m_auto["data"][1]["default_reasoning_level"] == "medium"
+        assert m_auto["models"][1]["default_reasoning_level"] == "medium"
         r0 = public_client.post(
             "/v1/responses",
             json={"model": "colabone/auto", "input": "hi", "stream": False},

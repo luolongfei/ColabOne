@@ -10634,13 +10634,13 @@ func TestAPIReasoningPolicyPersistenceAndHotSync(t *testing.T) {
 	h := newTestHarness(t, false)
 	defer h.ctrl.Close()
 
-	// 1. Default snapshot exposes auto / non-override / offline supports_reasoning_policy=false.
+	// 1. Default snapshot exposes high / force-override / offline supports_reasoning_policy=false.
 	snap0 := asMap(h.ctrl.Snapshot()["api_settings"])
-	if asString(snap0["reasoning_default_effort"]) != "auto" {
-		t.Fatalf("expected default reasoning_default_effort=auto, got %#v", snap0)
+	if asString(snap0["reasoning_default_effort"]) != "high" {
+		t.Fatalf("expected default reasoning_default_effort=high, got %#v", snap0)
 	}
-	if asBool(snap0["reasoning_override_client"]) {
-		t.Fatalf("expected default reasoning_override_client=false, got %#v", snap0)
+	if !asBool(snap0["reasoning_override_client"]) {
+		t.Fatalf("expected default reasoning_override_client=true, got %#v", snap0)
 	}
 	if asBool(snap0["supports_reasoning_policy"]) {
 		t.Fatalf("expected supports_reasoning_policy=false when offline")
@@ -10736,6 +10736,13 @@ func TestAPIReasoningPolicyPersistenceAndHotSync(t *testing.T) {
 	h.ctrl.syncRemoteAPIReasoningPolicy(context.Background(), "", false, false)
 	if len(rpcCalls) != 0 {
 		t.Fatalf("expected redundant reasoning policy sync skipped, got %#v", rpcCalls)
+	}
+
+	// 5. Saved reasoning policy persists across cold settings reload.
+	h.ctrl.loadSettings()
+	snapReloaded := asMap(h.ctrl.Snapshot()["api_settings"])
+	if asString(snapReloaded["reasoning_default_effort"]) != "none" || !asBool(snapReloaded["reasoning_override_client"]) {
+		t.Fatalf("expected reloaded reasoning policy none/true, got %#v", snapReloaded)
 	}
 }
 

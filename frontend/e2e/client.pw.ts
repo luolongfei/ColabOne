@@ -988,8 +988,11 @@ async function mock(page: any, ready = false, path = "/") {
               });
             }
             if (action === "api.reasoning.save") {
-              const default_effort = payload?.default_effort || "auto";
-              const override_client = Boolean(payload?.override_client);
+              const default_effort = payload?.default_effort || "high";
+              const override_client =
+                typeof payload?.override_client === "boolean"
+                  ? payload.override_client
+                  : true;
               state.api_settings = {
                 ...(state.api_settings || {
                   mode: "named",
@@ -3508,7 +3511,7 @@ test("API setup uses fixed domain only, remains local until enabled, and include
     'wire_api = "responses"',
   );
   await expect(page.locator(".co-api-examples pre").first()).toContainText(
-    'model_reasoning_effort = "medium"',
+    'model_reasoning_effort = "high"',
   );
   await expect(page.locator(".co-api-examples pre").first()).toContainText(
     "model_auto_compact_token_limit",
@@ -14276,30 +14279,18 @@ test("Public API compaction policy hot-sync, Codex stagger, detail modal, and pr
   await expect(modal).toContainText("已开启隐私保护模式");
   await expect(modal).not.toContainText("server/public_api.py");
 
-  // 5. Default Reasoning Effort policy hot-syncs, toggles force-override, and updates Codex snippet live.
+  // 5. Default Reasoning Effort policy defaults to high + force-override, hot-syncs updates, and updates Codex snippet live.
   await modal.locator(".ant-modal-close").click();
   await expect(modal).toBeHidden();
   await page.getByTestId("nav-privacy-toggle").click();
   const reasoningSection = page.locator(".co-reasoning-section");
   await expect(reasoningSection).toBeVisible();
-  await expect(reasoningSection.locator(".co-reasoning-override-row")).toHaveCount(0);
-  await segmentedItem(
-    page.locator('.ant-segmented[aria-label="对外 API 默认思考程度"]'),
-    "高",
-  ).click();
-  await expect
-    .poll(async () =>
-      page.evaluate(() =>
-        (window as any).__calls
-          .filter((c: any) => c.action === "api.reasoning.save")
-          .map((c: any) => ({
-            default_effort: c.payload?.default_effort,
-            override_client: c.payload?.override_client,
-          })),
-      ),
-    )
-    .toContainEqual({ default_effort: "high", override_client: false });
+  await expect(reasoningSection).toContainText("强制覆盖");
   await expect(reasoningSection.locator(".co-reasoning-override-row")).toHaveCount(1);
+  await expect(reasoningSection.locator('button[role="switch"]')).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
   await expect(page.locator(".co-api-examples pre").first()).toContainText(
     'model_reasoning_effort = "high"',
   );
@@ -14315,7 +14306,43 @@ test("Public API compaction policy hot-sync, Codex stagger, detail modal, and pr
           })),
       ),
     )
-    .toContainEqual({ default_effort: "high", override_client: true });
+    .toContainEqual({ default_effort: "high", override_client: false });
+  await segmentedItem(
+    page.locator('.ant-segmented[aria-label="对外 API 默认思考程度"]'),
+    "中",
+  ).click();
+  await expect
+    .poll(async () =>
+      page.evaluate(() =>
+        (window as any).__calls
+          .filter((c: any) => c.action === "api.reasoning.save")
+          .map((c: any) => ({
+            default_effort: c.payload?.default_effort,
+            override_client: c.payload?.override_client,
+          })),
+      ),
+    )
+    .toContainEqual({ default_effort: "medium", override_client: false });
+  await expect(page.locator(".co-api-examples pre").first()).toContainText(
+    'model_reasoning_effort = "medium"',
+  );
+  await segmentedItem(
+    page.locator('.ant-segmented[aria-label="对外 API 默认思考程度"]'),
+    "自动",
+  ).click();
+  await expect
+    .poll(async () =>
+      page.evaluate(() =>
+        (window as any).__calls
+          .filter((c: any) => c.action === "api.reasoning.save")
+          .map((c: any) => ({
+            default_effort: c.payload?.default_effort,
+            override_client: c.payload?.override_client,
+          })),
+      ),
+    )
+    .toContainEqual({ default_effort: "auto", override_client: false });
+  await expect(reasoningSection.locator(".co-reasoning-override-row")).toHaveCount(0);
 });
 
 test("multi-engine advisor recommends Seppia on L4, supports Safetensors Hub filter, and renders active engine telemetry", async ({
