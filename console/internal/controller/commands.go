@@ -2400,64 +2400,68 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		wantDownload := asBoolDefault(payload, "download", true)
 		wantLoad := asBool(payload["load"])
 		payloadCopy := deepCopyMap(payload)
-		opTitle := "加入我的模型"
-		if wantDownload && wantLoad {
+		if !wantDownload {
+			spec, err := c.importModel(ctx, payloadCopy, false)
+			if err != nil {
+				return nil, err
+			}
+			c.log("加入我的模型：完成", "客户端", "info")
+			return map[string]any{"ok": true, "id": asString(spec["id"])}, nil
+		}
+		opTitle := "添加社区模型并下载到远端"
+		if wantLoad {
 			opTitle = "添加模型并下载装载到远端显存"
-		} else if wantDownload {
-			opTitle = "添加社区模型并下载到远端"
 		}
 		return c.asyncOperation(opTitle, func() error {
 			spec, err := c.ImportModel(c.rootCtx, payloadCopy)
 			if err != nil {
 				return err
 			}
-			if wantDownload {
-				specID := asString(spec["id"])
-				specName := asString(spec["name"])
-				if err := c.ensureRemoteModel(c.rootCtx, specID, ""); err != nil {
-					return err
-				}
-				c.mu.Lock()
-				threads, _ := asInt(c.settings["download_threads"])
-				c.mu.Unlock()
-				hfTok := ""
-				if v, ok := c.vault.Get("hf"); ok {
-					if s, ok := v.(string); ok {
-						hfTok = s
-					}
-				}
-				dlBody := map[string]any{
-					"hf_token": hfTok,
-					"threads":  threads,
-				}
-				if wantLoad {
-					dlBody["load"] = true
-					loadKeys := []string{"context_length", "temperature"}
-					if c.runtimeSupportsMultiEngine("") {
-						loadKeys = append(loadKeys, "engine", "speculative_mode", "kv_cache_mode")
-					}
-					for _, k := range loadKeys {
-						if val, exists := payloadCopy[k]; exists {
-							dlBody[k] = val
-						}
-					}
-					if c.runtimeSupportsMultiEngine("") {
-						c.sanitizeRemoteMultiEngineOptions(dlBody, "", true)
-					}
-				}
-				autoLoadSuffix := ""
-				if wantLoad {
-					autoLoadSuffix = "，完成后自动装载"
-				}
-				c.log(fmt.Sprintf("正在提交远端下载任务：%s（%d 线程%s）", specName, threads, autoLoadSuffix), "模型", "info")
-				if _, err := c.remote(c.rootCtx, "POST", "models/"+specID+"/download", dlBody, "", 0); err != nil {
-					return err
-				}
-				if err := c.RefreshRemote(c.rootCtx, ""); err != nil {
-					return err
-				}
-				c.log("远端已启动模型下载："+specName, "模型", "info")
+			specID := asString(spec["id"])
+			specName := asString(spec["name"])
+			if err := c.ensureRemoteModel(c.rootCtx, specID, ""); err != nil {
+				return err
 			}
+			c.mu.Lock()
+			threads, _ := asInt(c.settings["download_threads"])
+			c.mu.Unlock()
+			hfTok := ""
+			if v, ok := c.vault.Get("hf"); ok {
+				if s, ok := v.(string); ok {
+					hfTok = s
+				}
+			}
+			dlBody := map[string]any{
+				"hf_token": hfTok,
+				"threads":  threads,
+			}
+			if wantLoad {
+				dlBody["load"] = true
+				loadKeys := []string{"context_length", "temperature"}
+				if c.runtimeSupportsMultiEngine("") {
+					loadKeys = append(loadKeys, "engine", "speculative_mode", "kv_cache_mode")
+				}
+				for _, k := range loadKeys {
+					if val, exists := payloadCopy[k]; exists {
+						dlBody[k] = val
+					}
+				}
+				if c.runtimeSupportsMultiEngine("") {
+					c.sanitizeRemoteMultiEngineOptions(dlBody, "", true)
+				}
+			}
+			autoLoadSuffix := ""
+			if wantLoad {
+				autoLoadSuffix = "，完成后自动装载"
+			}
+			c.log(fmt.Sprintf("正在提交远端下载任务：%s（%d 线程%s）", specName, threads, autoLoadSuffix), "模型", "info")
+			if _, err := c.remote(c.rootCtx, "POST", "models/"+specID+"/download", dlBody, "", 0); err != nil {
+				return err
+			}
+			if err := c.RefreshRemote(c.rootCtx, ""); err != nil {
+				return err
+			}
+			c.log("远端已启动模型下载："+specName, "模型", "info")
 			return nil
 		}, nil, nil)
 
@@ -2950,10 +2954,12 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 
 	case "model.import":
 		payloadCopy := deepCopyMap(payload)
-		return c.asyncOperation("读取 Hugging Face 模型清单", func() error {
-			_, err := c.ImportModel(c.rootCtx, payloadCopy)
-			return err
-		}, nil, nil)
+		spec, err := c.importModel(ctx, payloadCopy, false)
+		if err != nil {
+			return nil, err
+		}
+		c.log("读取 Hugging Face 模型清单：完成", "客户端", "info")
+		return map[string]any{"ok": true, "id": asString(spec["id"])}, nil
 
 	case "model.set_api_id":
 		return c.SetModelAPIID(ctx, asString(payload["id"]), asString(payload["api_id"]))

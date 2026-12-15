@@ -149,8 +149,10 @@ const filename = ref("");
 const preferredFilename = ref("");
 const filesLoading = ref(false);
 const fileError = ref("");
+const installError = ref("");
 const installing = ref(false);
 const installingRepo = ref("");
+const installingMode = ref<"save" | "download" | "load" | "">("");
 const togglingRepo = ref("");
 const contextLength = ref<number>(8192);
 const temperature = ref<number>(0.7);
@@ -543,6 +545,7 @@ function resetChosenState() {
   preferredFilename.value = "";
   filesLoading.value = false;
   fileError.value = "";
+  installError.value = "";
 }
 
 function submitSearch() {
@@ -721,6 +724,7 @@ async function choose(repo: string, forceOpen = false, preferredFile = "") {
     kvCacheMode.value = "auto";
     filesLoading.value = false;
     fileError.value = "";
+    installError.value = "";
     return;
   }
   const id = ++fileGeneration;
@@ -737,6 +741,7 @@ async function choose(repo: string, forceOpen = false, preferredFile = "") {
   kvCacheMode.value = "auto";
   revision.value = "";
   fileError.value = "";
+  installError.value = "";
   filesLoading.value = true;
   try {
     const result = await detail(repo);
@@ -828,7 +833,8 @@ async function install(mode: "save" | "download" | "load" = "load") {
   const gen = fileGeneration;
   installing.value = true;
   installingRepo.value = targetRepo;
-  fileError.value = "";
+  installingMode.value = mode;
+  installError.value = "";
   try {
     const payload: Record<string, unknown> = {
       repo: targetRepo,
@@ -851,12 +857,13 @@ async function install(mode: "save" | "download" | "load" = "load") {
     }
   } catch (e) {
     if (!isUnmounted && gen === fileGeneration && chosen.value === targetRepo) {
-      fileError.value = String(e);
+      installError.value = String(e);
     }
   } finally {
     if (!isUnmounted) {
       installing.value = false;
       installingRepo.value = "";
+      installingMode.value = "";
     }
   }
 }
@@ -1122,6 +1129,7 @@ onUnmounted(() => {
         :files="files"
         :loading="filesLoading"
         :error="fileError"
+        :action-error="installError"
         :modality="chosenModality"
         :comfy-only="chosenComfyOnly"
         :target-gpu="targetGpu"
@@ -1129,6 +1137,7 @@ onUnmounted(() => {
         :ready="ready"
         :disabled="disabled || (installing && installingRepo !== chosen)"
         :installing="installing && installingRepo === chosen"
+        :installing-mode="installingRepo === chosen ? installingMode : ''"
         :selected-filename="filename"
         :preferred-filename="preferredFilename"
         :context-length="contextLength"
@@ -1144,7 +1153,7 @@ onUnmounted(() => {
         :saved-tag-for-file="fileSavedTag"
         :file-disk-state="fileDiskState"
         :download-disabled-reason="downloadDisabledReason"
-        @update:selected-filename="(v) => (filename = v)"
+        @update:selected-filename="(v) => { filename = v; installError = ''; }"
         @update:context-length="(v) => (contextLength = v)"
         @update:temperature="(v) => (temperature = v)"
         @update:engine="(v) => (engine = v)"
@@ -1461,6 +1470,7 @@ onUnmounted(() => {
             :files="files"
             :loading="filesLoading"
             :error="fileError"
+            :action-error="installError"
             :modality="chosenModality"
             :comfy-only="chosenComfyOnly"
             :target-gpu="targetGpu"
@@ -1468,6 +1478,7 @@ onUnmounted(() => {
             :ready="ready"
             :disabled="disabled || (installing && installingRepo !== repo.repo)"
             :installing="installing && installingRepo === repo.repo"
+            :installing-mode="installingRepo === repo.repo ? installingMode : ''"
             :selected-filename="filename"
             :preferred-filename="preferredFilename"
             :context-length="contextLength"
@@ -1483,7 +1494,7 @@ onUnmounted(() => {
             :saved-tag-for-file="fileSavedTag"
             :file-disk-state="fileDiskState"
             :download-disabled-reason="downloadDisabledReason"
-            @update:selected-filename="(v) => (filename = v)"
+            @update:selected-filename="(v) => { filename = v; installError = ''; }"
             @update:context-length="(v) => (contextLength = v)"
             @update:temperature="(v) => (temperature = v)"
             @update:engine="(v) => (engine = v)"

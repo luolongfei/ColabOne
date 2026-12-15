@@ -56,6 +56,7 @@ const props = defineProps<{
   files: ColabOneHubFile[];
   loading: boolean;
   error: string;
+  actionError?: string;
   modality?: string;
   comfyOnly?: boolean;
   targetGpu: ColabOneGpuTarget;
@@ -63,6 +64,7 @@ const props = defineProps<{
   ready: boolean;
   disabled: boolean;
   installing: boolean;
+  installingMode?: "load" | "download" | "save" | "";
   selectedFilename: string;
   preferredFilename?: string;
   contextLength: number;
@@ -397,6 +399,24 @@ const canSave = computed(
     !props.installing &&
     !!selectedOption.value &&
     !selectedOption.value.disabled,
+);
+
+const isLoadSubmitting = computed(
+  () =>
+    props.installing &&
+    (!props.installingMode || props.installingMode === "load"),
+);
+
+const isDownloadSubmitting = computed(
+  () => props.installing && props.installingMode === "download",
+);
+
+const isSaveSubmitting = computed(
+  () =>
+    props.installing &&
+    (props.installingMode
+      ? props.installingMode === "save"
+      : !props.ready),
 );
 
 const canUseLoaded = computed(
@@ -1203,6 +1223,16 @@ async function openRepoHome() {
         class="co-vp-disk-warn"
       />
 
+      <!-- Action error (keeps loaded version cards visible so user can retry or switch versions) -->
+      <AAlert
+        v-if="actionError"
+        type="error"
+        show-icon
+        :message="tb(actionError)"
+        role="alert"
+        class="co-vp-action-error"
+      />
+
       <!-- Action Buttons -->
       <ASpace wrap :size="8" class="co-hub-install-actions">
         <template v-if="ready">
@@ -1210,13 +1240,13 @@ async function openRepoHome() {
             <AButton
               type="primary"
               size="small"
-              :loading="installing"
+              :loading="isLoadSubmitting"
               :disabled="!canDownloadOrLoad"
               @click="emit('install', 'load')"
             >
               <template #icon><PhPlay :size="13" weight="fill" /></template>
               {{
-                installing
+                isLoadSubmitting
                   ? t("common.submitting")
                   : t("models.downloadAndLoad")
               }}
@@ -1225,6 +1255,7 @@ async function openRepoHome() {
           <ColabOneTooltip :title="effectiveLoadDisabledReason">
             <AButton
               size="small"
+              :loading="isDownloadSubmitting"
               :disabled="!canDownloadOrLoad"
               @click="emit('install', 'download')"
             >
@@ -1235,6 +1266,7 @@ async function openRepoHome() {
           <AButton
             v-if="showSaveButton"
             size="small"
+            :loading="isSaveSubmitting"
             :disabled="!canSave"
             @click="emit('install', 'save')"
           >
@@ -1257,7 +1289,7 @@ async function openRepoHome() {
             <AButton
               type="primary"
               size="small"
-              :loading="installing"
+              :loading="isSaveSubmitting"
               :disabled="!canSave"
               @click="emit('install', 'save')"
             >
@@ -1274,7 +1306,7 @@ async function openRepoHome() {
               <AButton
                 type="primary"
                 size="small"
-                :loading="installing"
+                :loading="isLoadSubmitting"
                 :disabled="true"
                 @click="emit('install', 'load')"
               >
@@ -1726,6 +1758,8 @@ async function openRepoHome() {
 }
 
 .co-vp-live-warn,
+.co-vp-disk-warn,
+.co-vp-action-error,
 .co-vp-comfy-alert {
   border-radius: 8px;
 }

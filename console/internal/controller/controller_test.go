@@ -1846,6 +1846,170 @@ func TestHubSearchFilesInstallAndEnsureRemoteModel(t *testing.T) {
 	}
 }
 
+func TestHubInstallSaveToMineAllowedWhileOperationBusy(t *testing.T) {
+	h := newTestHarness(t, false)
+
+	// Simulate an active long-running GPU startup / capacity-retry operation holding opBusy.
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{"state": "starting", "gpu": "L4"},
+	})
+	opStarted := make(chan struct{})
+	releaseOp := make(chan struct{})
+	if _, err := h.ctrl.asyncOperation("启动远端 GPU", func() error {
+		close(opStarted)
+		<-releaseOp
+		return nil
+	}, map[string]any{"kind": "runtime_start", "waiting_retry": true, "gpu": "L4"}, nil); err != nil {
+		t.Fatalf("failed to start blocking asyncOperation: %v", err)
+	}
+	<-opStarted
+	defer func() {
+		select {
+		case <-releaseOp:
+		default:
+			close(releaseOp)
+		}
+		waitIdle(t, h.ctrl)
+	}()
+
+	// 1. hub.install with download: false ("加入我的") must succeed immediately even while opBusy is held.
+	res, err := h.ctrl.Command(context.Background(), "hub.install", map[string]any{
+		"repo":     "AtomicChat/DeepSeek-V4.1-Flash-GGUF",
+		"filename": "DeepSeek-Q4_K_M.gguf",
+		"name":     "DeepSeek Saved While Starting",
+		"download": false,
+	})
+	if err != nil {
+		t.Fatalf("expected offline hub.install save to succeed while GPU is starting, got: %v", err)
+	}
+	savedID := asString(asMap(res)["id"])
+	if savedID == "" {
+		t.Fatalf("expected saved model id in response, got %#v", res)
+	}
+	if len(h.provider.rpcCalls) != 0 {
+		t.Fatalf("expected zero remote RPCs during save while starting, got %#v", h.provider.rpcCalls)
+	}
+	foundSaved := false
+	for _, m := range asMapSlice(h.ctrl.Snapshot()["models"]) {
+		if asString(m["id"]) == savedID {
+			foundSaved = true
+			if !asBool(m["common"]) || !asBool(m["custom"]) {
+				t.Fatalf("expected saved model to be marked common & custom, got %#v", m)
+			}
+		}
+	}
+	if !foundSaved {
+		t.Fatalf("expected saved model %s to appear immediately in Snapshot while opBusy is held", savedID)
+	}
+
+	// 2. model.import must also succeed while opBusy is held.
+	importRes, err := h.ctrl.Command(context.Background(), "model.import", map[string]any{
+		"repo":     "owner/repo-import",
+		"filename": "model-q4.gguf",
+		"name":     "Imported While Busy",
+	})
+	if err != nil {
+		t.Fatalf("expected model.import to succeed while opBusy is held, got: %v", err)
+	}
+	if asString(asMap(importRes)["id"]) == "" {
+		t.Fatalf("expected model.import to return saved model id, got %#v", importRes)
+	}
+
+	// 3. Remote download/load via hub.install (download: true) must still respect opBusy.
+	if _, err := h.ctrl.Command(context.Background(), "hub.install", map[string]any{
+		"repo":     "owner/repo-dl",
+		"filename": "model-q4.gguf",
+		"download": true,
+	}); err == nil || !strings.Contains(err.Error(), "请等待当前操作完成") {
+		t.Fatalf("expected hub.install download:true to reject while opBusy is held, got %v", err)
+	}
+
+	// 4. Even when a ready session exists, saving while opBusy is held (e.g. during release/start)
+	// must NOT fire remote RPCs or race with the active operation.
+	_ = h.vault.Set("sessions", map[string]any{
+		"ep-ready": map[string]any{"endpoint": "ep-ready", "url": "https://ep-ready.example"},
+	})
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{"state": "ready", "id": "ep-ready"},
+	})
+	if _, err := h.ctrl.Command(context.Background(), "hub.install", map[string]any{
+		"repo":     "owner/repo-during-busy-ready",
+		"filename": "model-q8.gguf",
+		"download": false,
+	}); err != nil {
+		t.Fatalf("expected save while ready+opBusy to succeed, got %v", err)
+	}
+	if len(h.provider.rpcCalls) != 0 {
+		t.Fatalf("expected no remote RPCs while opBusy is held even when ready, got %#v", h.provider.rpcCalls)
+	}
+
+	// Release the exclusive operation so subsequent tests run with opBusy == false.
+	close(releaseOp)
+	waitIdle(t, h.ctrl)
+
+	// 5. When ready and idle, a remote sync rejection (e.g. legacy runtime) must NOT fail a local-only save.
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		return nil, errors.New("remote temporarily rejected")
+	}
+	resBestEffort, err := h.ctrl.Command(context.Background(), "hub.install", map[string]any{
+		"repo":     "owner/repo-best-effort",
+		"filename": "model-fp8.gguf",
+		"name":     "Best Effort Local Save",
+		"download": false,
+	})
+	if err != nil {
+		t.Fatalf("expected local save to succeed even when best-effort remote sync fails, got %v", err)
+	}
+	bestEffortID := asString(asMap(resBestEffort)["id"])
+	foundBestEffort := false
+	for _, m := range asMapSlice(h.ctrl.Snapshot()["models"]) {
+		if asString(m["id"]) == bestEffortID {
+			foundBestEffort = true
+		}
+	}
+	if !foundBestEffort {
+		t.Fatalf("expected %s to remain persisted locally after failed remote sync", bestEffortID)
+	}
+
+	// 6. Concurrent local saves of two quantizations from the same repo must produce distinct api_ids.
+	h.provider.rpcFn = nil
+	_ = h.vault.Set("sessions", map[string]any{})
+	h.ctrl.Update(map[string]any{"runtime": map[string]any{"state": "stopped"}})
+	var wg sync.WaitGroup
+	ids := make([]string, 2)
+	errs := make([]error, 2)
+	files := []string{"Qwen3.8-Flash-Next-Q4_K_M.gguf", "Qwen3.8-Flash-Next-Q8_0.gguf"}
+	for i, fn := range files {
+		wg.Add(1)
+		go func(idx int, filename string) {
+			defer wg.Done()
+			out, callErr := h.ctrl.Command(context.Background(), "hub.install", map[string]any{
+				"repo":     "owner/Concurrent-Qwen-GGUF",
+				"filename": filename,
+				"download": false,
+			})
+			errs[idx] = callErr
+			ids[idx] = asString(asMap(out)["id"])
+		}(i, fn)
+	}
+	wg.Wait()
+	for i, callErr := range errs {
+		if callErr != nil {
+			t.Fatalf("concurrent hub.install[%d] failed: %v", i, callErr)
+		}
+	}
+	apiIDs := map[string]bool{}
+	for _, m := range asMapSlice(h.ctrl.Snapshot()["models"]) {
+		mid := asString(m["id"])
+		if mid == ids[0] || mid == ids[1] {
+			apiIDs[asString(m["api_id"])] = true
+		}
+	}
+	if len(apiIDs) != 2 {
+		t.Fatalf("expected 2 distinct api_ids from concurrent saves, got %#v (ids=%#v)", apiIDs, ids)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 4. Snapshot exact JSON shape & activity deduplication
 // ---------------------------------------------------------------------------

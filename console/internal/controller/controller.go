@@ -103,7 +103,8 @@ type ColabOneController struct {
 	startRetryDelay        time.Duration
 	gracefulReleaseTimeout time.Duration
 
-	// Lock ordering: vaultConfigMu -> persistMu -> mu -> monitorMu (never invert).
+	// Lock ordering: modelImportMu / vaultConfigMu -> persistMu -> mu -> monitorMu (never invert).
+	modelImportMu            sync.Mutex
 	vaultConfigMu            sync.Mutex
 	persistMu                sync.Mutex
 	mu                       sync.Mutex
@@ -5913,9 +5914,20 @@ func (c *ColabOneController) ensureRemoteWorkflow(ctx context.Context, workflowI
 	return nil
 }
 
-// ImportModel resolves a Hugging Face GGUF model manifest, deduplicates its API ID,
+// ImportModel resolves a Hugging Face model manifest, deduplicates its API ID,
 // persists it locally in library.json, and syncs it to the remote runtime when ready.
 func (c *ColabOneController) ImportModel(ctx context.Context, payload map[string]any) (map[string]any, error) {
+	return c.importModel(ctx, payload, true)
+}
+
+// importModel resolves a Hugging Face model manifest and persists it locally.
+// When strictRemoteSync is true (used by ImportModel and download/load flows),
+// any ready remote sync error is returned to the caller. When strictRemoteSync
+// is false (used by local-only "Add to My Models" saves), remote sync is skipped
+// while another exclusive operation holds opBusy and treated as best-effort
+// otherwise, because ensureRemoteModel syncs the spec on demand before remote
+// download or load.
+func (c *ColabOneController) importModel(ctx context.Context, payload map[string]any, strictRemoteSync bool) (map[string]any, error) {
 	if c.models == nil {
 		return nil, errors.New("ModelResolver 未配置")
 	}
@@ -5940,6 +5952,7 @@ func (c *ColabOneController) ImportModel(ctx context.Context, payload map[string
 	spec = deepCopyMap(spec)
 	specID := asString(spec["id"])
 
+	c.modelImportMu.Lock()
 	c.mu.Lock()
 	existingOverride := c.apiIDOverrides[specID]
 	existingCustom := c.customModels[specID]
@@ -5965,6 +5978,7 @@ func (c *ColabOneController) ImportModel(ctx context.Context, payload map[string
 		}
 		uniqueID, err := c.uniqueAPIModelID(baseAPIID, existingIDs, firstRepo, firstPath)
 		if err != nil {
+			c.modelImportMu.Unlock()
 			return nil, err
 		}
 		spec["api_id"] = uniqueID
@@ -5973,7 +5987,6 @@ func (c *ColabOneController) ImportModel(ctx context.Context, payload map[string
 	files := asMapSlice(spec["files"])
 	totalGiB := float64(sumFileSizes(files)) / float64(1024*1024*1024)
 	specName := asString(spec["name"])
-	c.log(fmt.Sprintf("已解析模型清单：%s（%d 个文件，%.2f GiB）", specName, len(files), totalGiB), "模型", "info")
 
 	c.mu.Lock()
 	c.customModels[specID] = deepCopyMap(spec)
@@ -5983,21 +5996,36 @@ func (c *ColabOneController) ImportModel(ctx context.Context, payload map[string
 	rtState := asString(asMap(c.data["runtime"])["state"])
 	c.mu.Unlock()
 
-	if err := c.saveLibrary(); err != nil {
-		return nil, err
+	saveErr := c.saveLibrary()
+	c.modelImportMu.Unlock()
+	if saveErr != nil {
+		return nil, saveErr
 	}
+	c.log(fmt.Sprintf("已解析模型清单：%s（%d 个文件，%.2f GiB）", specName, len(files), totalGiB), "模型", "info")
 	c.log("已保存到本地模型库："+specName, "模型", "info")
 
-	if len(c.vaultSessions()) > 0 && rtState == "ready" {
-		if _, err := c.postRemoteModel(ctx, spec, ""); err != nil {
-			return nil, err
+	if strictRemoteSync {
+		if len(c.vaultSessions()) > 0 && rtState == "ready" {
+			if _, err := c.postRemoteModel(ctx, spec, ""); err != nil {
+				return nil, err
+			}
+			if err := c.RefreshRemote(ctx, ""); err != nil {
+				return nil, err
+			}
+			c.log("已同步模型配置到远端实例："+specName, "模型", "info")
+		} else if len(c.vaultSessions()) == 0 {
+			c.Update(map[string]any{"models": c.Presets()})
 		}
-		if err := c.RefreshRemote(ctx, ""); err != nil {
-			return nil, err
+		return spec, nil
+	}
+
+	if !c.opBusy.Load() && len(c.vaultSessions()) > 0 && rtState == "ready" {
+		startOpGen := c.opGen.Load()
+		if _, err := c.postRemoteModel(ctx, spec, ""); err == nil && !c.opBusy.Load() && c.opGen.Load() == startOpGen {
+			if _, refreshErr := c.refreshRemote(ctx, "", true); refreshErr == nil {
+				c.log("已同步模型配置到远端实例："+specName, "模型", "info")
+			}
 		}
-		c.log("已同步模型配置到远端实例："+specName, "模型", "info")
-	} else if len(c.vaultSessions()) == 0 {
-		c.Update(map[string]any{"models": c.Presets()})
 	}
 	return spec, nil
 }

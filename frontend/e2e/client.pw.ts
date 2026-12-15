@@ -15034,3 +15034,69 @@ test("GPU allocation proxy supports structured fields, multi-format smart parsin
   await expect(userInput).toHaveValue("alice");
   await expect(passInput).toHaveValue("p@ss");
 });
+
+test("community version picker add-to-mine works while GPU is starting and shows install errors inline", async ({
+  page,
+}) => {
+  await mock(page, false);
+  await page.evaluate(() => {
+    const s = (window as any).__state;
+    s.runtime.state = "starting";
+    s.runtime.gpu = { name: "NVIDIA L4", total_mib: 24576, used_mib: 0 };
+    s.operation = {
+      title: "启动远端 GPU",
+      running: true,
+      kind: "runtime_start",
+      waiting_retry: true,
+      gpu: "L4",
+    };
+    const origCall = (window as any).mygo.call;
+    (window as any).__failNextHubInstall = true;
+    (window as any).mygo.call = async (method: string, ...args: any[]) => {
+      if (
+        method === "ColabOneDesktop.Command" &&
+        args[0]?.action === "hub.install" &&
+        (window as any).__failNextHubInstall
+      ) {
+        (window as any).__failNextHubInstall = false;
+        throw new Error("服务返回 HTTP 401，请检查授权和配置");
+      }
+      return origCall(method, ...args);
+    };
+  });
+
+  const drawer = await openApiModelDrawer(page);
+  await drawer.getByRole("tab", { name: /^社\s*区$/ }).click();
+  const hubCard = drawer.locator(".co-hub-repo", { hasText: "org/Qwen-GGUF" });
+  await expect(hubCard).toBeVisible();
+  await hubCard.getByRole("button", { name: "选择版本" }).click();
+
+  const picker = hubCard.locator(".co-hub-selection");
+  const quantList = picker.getByRole("radiogroup", { name: "选择量化版本" });
+  await expect(quantList).toBeVisible();
+
+  const saveBtn = picker.getByRole("button", { name: "加入我的" });
+  await expect(saveBtn).toBeEnabled();
+
+  // First click simulates a backend error: error renders inline while keeping versions & save button visible.
+  await saveBtn.click();
+  await expect(picker.locator(".co-vp-action-error")).toContainText(
+    "服务返回 HTTP 401，请检查授权和配置",
+  );
+  await expect(quantList).toBeVisible();
+  await expect(saveBtn).toBeEnabled();
+
+  // Second click succeeds while runtime_start operation is still active.
+  await saveBtn.click();
+  await expect(drawer.getByRole("tab", { name: /^我\s*的/ })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  const installCall = await page.evaluate(() =>
+    (window as any).__calls.find((c: any) => c.action === "hub.install"),
+  );
+  expect(installCall?.payload).toMatchObject({
+    repo: "org/Qwen-GGUF",
+    download: false,
+  });
+});

@@ -108,6 +108,7 @@ const emit = defineEmits<{
 
 const localBusy = ref(false);
 const repoInstalling = ref(false);
+const repoInstallingMode = ref<"load" | "download" | "save" | "">("");
 let modelRequestId = 0;
 const pendingModel = ref<{
   id: string;
@@ -262,6 +263,7 @@ const repoComfyOnly = ref(false);
 const repoSelectedFile = ref("");
 const repoFilesLoading = ref(false);
 const repoFilesError = ref("");
+const repoInstallError = ref("");
 const repoContextLength = ref(8192);
 const repoTemperature = ref(0.7);
 const repoEngine = ref<ColabOneEngineChoice>("auto");
@@ -330,6 +332,7 @@ function resetRepoPicker() {
   repoSelectedFile.value = "";
   repoFilesLoading.value = false;
   repoFilesError.value = "";
+  repoInstallError.value = "";
   repoContextLength.value = 8192;
   repoTemperature.value = 0.7;
   repoEngine.value = "auto";
@@ -746,6 +749,7 @@ async function toggleRepoVersions(repo: string, forceOpen = false) {
   repoComfyOnly.value = false;
   repoSelectedFile.value = "";
   repoFilesError.value = "";
+  repoInstallError.value = "";
   repoEngine.value = "auto";
   repoSpeculativeMode.value = "auto";
   repoKvCacheMode.value = "auto";
@@ -781,7 +785,8 @@ async function installFromMyRepo(mode: "load" | "download" | "save") {
   }
   const gen = repoFileGen;
   repoInstalling.value = true;
-  repoFilesError.value = "";
+  repoInstallingMode.value = mode;
+  repoInstallError.value = "";
   if (mode !== "save") setModelFeedback("");
   try {
     const payload: Record<string, unknown> = {
@@ -812,9 +817,10 @@ async function installFromMyRepo(mode: "load" | "download" | "save") {
           : t("models.toastSavedVersionMine"),
     );
   } catch (e) {
-    if (gen === repoFileGen) repoFilesError.value = String(e);
+    if (gen === repoFileGen) repoInstallError.value = String(e);
   } finally {
     repoInstalling.value = false;
+    repoInstallingMode.value = "";
   }
 }
 
@@ -2006,6 +2012,7 @@ onUnmounted(() => {
                 :files="repoFiles"
                 :loading="repoFilesLoading"
                 :error="repoFilesError"
+                :action-error="repoInstallError"
                 :modality="repoModality"
                 :comfy-only="repoComfyOnly"
                 :target-gpu="targetGpu"
@@ -2015,6 +2022,7 @@ onUnmounted(() => {
                   !!blockingTask || isBusy || !!state.operation || !state.runtime.protocol
                 "
                 :installing="repoInstalling"
+                :installing-mode="repoInstallingMode"
                 :selected-filename="repoSelectedFile"
                 :context-length="repoContextLength"
                 :temperature="repoTemperature"
@@ -2027,7 +2035,7 @@ onUnmounted(() => {
                 :saved-tag-for-file="(fn) => repoFileSavedTag(bm.repo, fn)"
                 :file-disk-state="(fn) => repoFileDiskState(bm.repo, fn)"
                 :download-disabled-reason="downloadDisabledReason"
-                @update:selected-filename="(v) => (repoSelectedFile = v)"
+                @update:selected-filename="(v) => { repoSelectedFile = v; repoInstallError = ''; }"
                 @update:context-length="(v) => (repoContextLength = v)"
                 @update:temperature="(v) => (repoTemperature = v)"
                 @update:engine="(v) => (repoEngine = v)"
