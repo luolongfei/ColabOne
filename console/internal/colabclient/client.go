@@ -437,9 +437,18 @@ func (c *ColabOneColabClient) doJSON(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
+	var body io.Reader
+	if strings.EqualFold(method, http.MethodPost) {
+		// Some Google frontend edges reject body-less POSTs with HTTP 411 Length
+		// Required even with Content-Length: 0 (matching google-colab-cli #316).
+		body = bytes.NewReader([]byte("{}"))
+	}
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
 	if err != nil {
 		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)

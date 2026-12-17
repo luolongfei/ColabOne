@@ -83,7 +83,7 @@ def test_release_workflow_triggers_only_on_version_tags_and_manual_dispatch():
     assert "e2e-linux:" in ci_workflow
     assert "npx playwright test --shard=${{ matrix.shard }}/3" in ci_workflow
     assert "npm --prefix frontend run build:fast" in ci_workflow
-    assert "actions/cache@v5" in ci_workflow
+    assert "actions/cache@v6" in ci_workflow
     assert "playwright-failure-shard-" in ci_workflow
     assert "os: [windows-latest, macos-latest]" in ci_workflow
     assert "--check --scope host" in ci_workflow

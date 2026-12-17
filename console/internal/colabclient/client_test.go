@@ -93,9 +93,10 @@ func TestResolveAssignShape(t *testing.T) {
 		{"T4", true, "hm"},
 		{"t4", true, "hm"},
 		{"A100", true, "hm"},
-		{"G4", true, "hm"},
-		{"H100", true, "hm"},
+		{"G4", true, ""},
+		{"H100", true, ""},
 		{"NONE", true, "hm"},
+		{"", true, "hm"},
 		{"L4", true, ""},
 		{"l4", true, ""},
 		{"V5E1", true, ""},
@@ -671,6 +672,54 @@ func TestUnassignTwoStepXSRF(t *testing.T) {
 	}
 	if err := client.Unassign(context.Background(), "   "); err == nil {
 		t.Fatal("expected error for blank endpoint")
+	}
+}
+
+func TestPostAssignmentSendsMinimalJSONBodyAndReplaysOn401(t *testing.T) {
+	var seenBodies []string
+	var seenLengths []int64
+	var seenAuths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+		}
+		seenBodies = append(seenBodies, string(bodyBytes))
+		seenLengths = append(seenLengths, r.ContentLength)
+		seenAuths = append(seenAuths, r.Header.Get("Authorization"))
+		if r.Header.Get("Authorization") == "Bearer stale-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if ct := r.Header.Get("Content-Type"); ct != "application/json" {
+			t.Errorf("Content-Type = %q, want application/json", ct)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(")]}'\n{\"endpoint\":\"m-s-postbody\",\"accelerator\":\"L4\",\"variant\":1,\"runtimeProxyInfo\":{\"token\":\"ptok\",\"tokenExpiresInSeconds\":3600,\"url\":\"https://rt.example.invalid\"}}"))
+	}))
+	defer srv.Close()
+
+	client := NewColabOneColabClient(
+		func(context.Context) (string, error) { return "stale-tok", nil },
+		WithColabDomain(srv.URL),
+		WithHTTPClient(srv.Client()),
+		WithTokenRefresher(func(context.Context, string) (string, error) { return "fresh-tok", nil }),
+	)
+	got, err := client.PostAssignment(context.Background(), "12345678-1234-5678-1234-567812345678", "xsrf-ok", "GPU", "L4", "")
+	if err != nil {
+		t.Fatalf("PostAssignment failed: %v", err)
+	}
+	if got.Endpoint != "m-s-postbody" {
+		t.Fatalf("unexpected endpoint: %q", got.Endpoint)
+	}
+	if len(seenBodies) != 2 || seenBodies[0] != "{}" || seenBodies[1] != "{}" {
+		t.Fatalf("expected minimal '{}' JSON body on both initial and replayed POST, got %v", seenBodies)
+	}
+	if seenLengths[0] != 2 || seenLengths[1] != 2 {
+		t.Fatalf("expected Content-Length 2 on both POSTs, got %v", seenLengths)
+	}
+	if seenAuths[0] != "Bearer stale-tok" || seenAuths[1] != "Bearer fresh-tok" {
+		t.Fatalf("unexpected auth sequence: %v", seenAuths)
 	}
 }
 

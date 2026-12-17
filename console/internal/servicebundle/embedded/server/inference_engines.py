@@ -471,7 +471,7 @@ class ColabOneSeppiaAdapter:
         spec = catalog["engines"].get("seppia")
         if not isinstance(spec, dict) or not spec.get("assets"):
             raise RuntimeError("catalog/engine.json 缺少 Seppia 引擎配置")
-        tag = str(spec.get("tag") or "v0.6.4")
+        tag = str(spec.get("tag") or "v0.7.0")
         root = runtime.root / "engine" / f"seppia-{tag}"
         binaries = (
             [p for p in root.rglob("seppia") if p.is_file() and not p.is_symlink()]
@@ -839,7 +839,7 @@ class ColabOneStrataAdapter:
         spec = catalog["engines"].get("strata")
         if not isinstance(spec, dict) or not spec.get("assets"):
             raise RuntimeError("catalog/engine.json 缺少 Strata 引擎配置")
-        tag = str(spec.get("tag") or "v0.2.29")
+        tag = str(spec.get("tag") or "v0.2.33")
         shape = cls.shape_for_family(arch_family)
         shape_assets_map = spec.get("shape_assets") or {}
         shape_assets = list(shape_assets_map.get(shape) or [])

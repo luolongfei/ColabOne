@@ -1347,7 +1347,9 @@ func (p *ColabOneProvider) assignRuntime(
 	}
 	xsrfToken := ""
 	consecutivePoolBusy := 0
+	consecutiveFast503 := 0
 	poolBusyHintEmitted := false
+	fast503HintEmitted := false
 	lastRetryKind := ""
 	postUncertain := false
 	succeeded := false
@@ -1519,12 +1521,19 @@ func (p *ColabOneProvider) assignRuntime(
 		switch status {
 		case 503:
 			consecutivePoolBusy++
+			if elapsed < 2.0 {
+				consecutiveFast503++
+			} else {
+				consecutiveFast503 = 0
+			}
 			lastRetryKind = "capacity"
 		case 502, 504:
 			consecutivePoolBusy++
+			consecutiveFast503 = 0
 			lastRetryKind = "server_busy"
 		default:
 			consecutivePoolBusy = 0
+			consecutiveFast503 = 0
 			lastRetryKind = "network"
 			if isTimeoutError(err) {
 				lastRetryKind = "timeout"
@@ -1578,6 +1587,15 @@ func (p *ColabOneProvider) assignRuntime(
 			emitLog(
 				opts.OnLog,
 				fmt.Sprintf("Google Colab 侧 %s 算力持续紧张，暂未放出空闲 GPU，客户端会继续自动排队；也可稍后改选 %s", accel, altGPUs),
+				"GPU",
+				"warning",
+			)
+		}
+		if consecutiveFast503 == 3 && !fast503HintEmitted {
+			fast503HintEmitted = true
+			emitLog(
+				opts.OnLog,
+				fmt.Sprintf("检测到 %s 连续快速返回 HTTP 503，可能是当前区域算力受限、账号需先在浏览器打开 colab.research.google.com 确认服务条款，或频繁重试触发临时限流；建议先取消重试，在浏览器检查账号状态、配置分配代理或改选其他 GPU", accel),
 				"GPU",
 				"warning",
 			)

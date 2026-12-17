@@ -1,3 +1,41 @@
+# Dependency refresh, 2026-12-16
+
+Versions were checked against the official npm/PyPI registries, Go module proxy, and upstream GitHub releases. Stable releases are used where available (llama.cpp uses official `b13409`, newer than `v1.2.0`; MyGo remains on stable `v0.11.1` rather than `v1.0.0-beta.13`; TypeScript remains `~6.0.3` because `vue-tsc` 3.4.2 depends on `@volar/typescript` 2.4.33 whose peer range is `<7`).
+
+## Updated components (2026-12-16)
+
+| Component | Previous | Selected |
+| --- | --- | --- |
+| Go | 1.27.4 | 1.27.5 |
+| coder/websocket | v1.8.15 | v1.8.16 |
+| golang.org/x/crypto | v0.59.0 | v0.62.0 |
+| golang.org/x/image | v0.48.0 | v0.49.0 |
+| golang.org/x/sys | v0.50.0 | v0.51.0 |
+| golang.org/x/net / x/text / klauspost/compress | v0.63.0 / v0.44.0 / v1.20.5 | v0.65.0 / v0.45.0 / v1.21.0 |
+| Vite | 8.4.1 | 8.4.4 |
+| vue-tsc | 3.3.14 | 3.4.2 |
+| Playwright | 1.65.2 | 1.66.0 |
+| Shiki (`@shikijs/*`) | 4.6.0 | 4.6.1 |
+| flag-icons | 7.6.0 | 7.9.0 |
+| Prettier | 3.10.2 | 3.10.3 |
+| FastAPI | 0.165.1 | 0.168.1 |
+| Uvicorn | 0.55.0 | 0.58.0 |
+| pip (dev) | 26.3 | 26.3.1 |
+| llama.cpp, Ubuntu CUDA 12.8 | b13132 | b13409 |
+| Seppia, Linux CUDA 12.8 | v0.6.4 | v0.7.0 |
+| Strata (control + q4_lite + qwen38 + inkling2) | v0.2.29 / v0.2.25 | v0.2.33 (0.1.83) |
+| cloudflared | 2026.12.0 | 2026.12.1 |
+| rclone | v1.76.0 | v1.76.1 |
+| ComfyUI | v0.47.0 | v0.49.0 |
+| Google Colab CLI (local `.venv` + Go protocol parity) | 0.7.5 | 0.8.1 (main `8ba63ff`) |
+| actions/cache | v5 | v6 |
+
+Remote source commits were reviewed and advanced for `ComfyUI-KJNodes`, `ComfyUI-VideoHelperSuite`, `SoulX-FlashHead`, `MuseTalk`, `python-audio-separator`, and `sam3`. `niehen6174/sglang` stays pinned to `niehen/vidu-s3-day0` (`5a39075c97b65fb645a51940eac631ed64fe328c`), and all other pinned repositories already match their upstream default branch heads. Official SHA-256 digests were verified for all remote engine and tool binaries, and `server/requirements.txt` was regenerated with `uv pip compile --generate-hashes --upgrade`.
+
+Colab tunnel client compatibility was also synchronized with upstream `google-colab-cli` (`#316` minimal `{}` JSON body on body-less POST requests to avoid HTTP 411, and `#345` single-shape allowlist in `ResolveAssignShape` so `G4` and `H100` omit `shape=hm`), along with actionable fast-503 diagnostics in the GPU allocator.
+
+---
+
 # Dependency refresh, 2026-12-04
 
 Versions were checked against the official npm/PyPI registries, Go module proxy, and upstream GitHub releases. Stable releases are used where available. llama.cpp uses the official `b12977` development build because the stable `v1.1.0` predates Qwen4 tokenizer support.

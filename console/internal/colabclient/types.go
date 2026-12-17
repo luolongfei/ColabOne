@@ -118,17 +118,18 @@ func UUIDToWebSafeBase64(u string) string {
 }
 
 // ResolveAssignShape maps accelerator and highMem intent to the /tun/m/assign
-// "shape" query parameter. L4, V5E1, and V6E1 only exist in a single high-memory
-// shape and omit the parameter, returning "".
+// "shape" query parameter. Only NONE (CPU), T4, and A100 offer a distinct
+// high-RAM shape (shape=hm); single-shape accelerators (G4, L4, H100, V5E1,
+// V6E1, etc.) omit the parameter, returning "".
 func ResolveAssignShape(accelerator string, highMem bool) string {
 	if !highMem {
 		return ""
 	}
 	switch strings.ToUpper(strings.TrimSpace(accelerator)) {
-	case AcceleratorL4, AcceleratorV5E1, AcceleratorV6E1:
-		return ""
-	default:
+	case "", AcceleratorNone, AcceleratorT4, AcceleratorA100:
 		return AssignShapeHighMem
+	default:
+		return ""
 	}
 }
 

@@ -98,12 +98,12 @@ def test_storyboard_requires_episode_and_missing_refs_never_fall_back(tmp_path):
             runner._resolve_media_ref(reference, {}, tmp_path, "frame.png")
 
 
-def test_comfy_v0470_catalog_and_anime_template_valid():
+def test_comfy_catalog_and_anime_template_valid():
     cat_path = Path(__file__).resolve().parents[1] / "catalog" / "comfyui.json"
     data = json.loads(cat_path.read_text(encoding="utf-8"))
     catalog = ComfyCatalog.model_validate(data)
-    assert catalog.tag == "v0.47.0"
-    assert catalog.commit == "4ff9e8438fef74e5953a852e9ce22b738f0c837a"
+    assert catalog.tag == "v0.49.0"
+    assert catalog.commit == "81ede5430d11d1b4020e8bf0d84fbf990896696e"
 
     tmpl = next((t for t in catalog.templates if t.id == "anime-drama-2d"), None)
     assert tmpl is not None

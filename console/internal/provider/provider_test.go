@@ -1003,6 +1003,78 @@ func TestAllocateRetries503WithReconciliationAndCongestionHintOnce(t *testing.T)
 	}
 }
 
+func TestAllocateEmitsFast503DiagnosticHintOnce(t *testing.T) {
+	vault := newMemoryVault()
+	postCalls := 0
+	var mu sync.Mutex
+	clock := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+
+	client := &fakeColabClient{
+		getAssignFn: func(ctx context.Context, nbh, variant, accel, shape string) (*Assignment, string, error) {
+			return nil, fmt.Sprintf("xsrf-%d", postCalls+1), nil
+		},
+		postAssign: func(ctx context.Context, nbh, token, variant, accel, shape string) (*Assignment, error) {
+			postCalls++
+			mu.Lock()
+			clock = clock.Add(200 * time.Millisecond)
+			mu.Unlock()
+			if postCalls <= 4 {
+				return nil, &ColabRequestError{StatusCode: 503, Reason: "Service Unavailable"}
+			}
+			return &Assignment{
+				Endpoint:         "gpu-l4-s-fast503-ok",
+				Accelerator:      "L4",
+				Variant:          "GPU",
+				RuntimeProxyInfo: makeProxyInfo("gpu-l4-s-fast503-ok"),
+			}, nil
+		},
+	}
+
+	p := NewColabOneProvider(ColabOneProviderConfig{
+		Vault:         vault,
+		ClientFactory: func(string) (ColabClient, error) { return client, nil },
+		AssignRetryDelays: []time.Duration{
+			2 * time.Second,
+			4 * time.Second,
+			8 * time.Second,
+			16 * time.Second,
+		},
+		NowFn: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return clock
+		},
+		SleepFn: func(ctx context.Context, d time.Duration) error {
+			mu.Lock()
+			clock = clock.Add(d)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	var logs []string
+	sess, err := p.Allocate(context.Background(), "L4", AllocateOptions{
+		OnLog: func(msg, src, lvl string) {
+			logs = append(logs, msg)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Allocate failed: %v", err)
+	}
+	if sess.Endpoint != "gpu-l4-s-fast503-ok" {
+		t.Fatalf("unexpected endpoint: %s", sess.Endpoint)
+	}
+	fastHints := 0
+	for _, msg := range logs {
+		if strings.Contains(msg, "连续快速返回 HTTP 503") && strings.Contains(msg, "colab.research.google.com") {
+			fastHints++
+		}
+	}
+	if fastHints != 1 {
+		t.Fatalf("expected fast-503 diagnostic hint exactly once, got %d (logs=%v)", fastHints, logs)
+	}
+}
+
 func TestAllocateReconcilesExistingAssignmentAfter503WithoutDoubleAllocating(t *testing.T) {
 	vault := newMemoryVault()
 	getCalls := 0
