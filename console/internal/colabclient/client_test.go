@@ -1499,6 +1499,17 @@ func TestSanitizeContentsURLErrorEdgeCases(t *testing.T) {
 	if !errors.As(gotUErrTypedNilInner, &extractedTypedNilOuter) || strings.Contains(extractedTypedNilOuter.URL, tok) || extractedTypedNilOuter.Err != nil {
 		t.Fatalf("unexpected sanitized *url.Error with typed-nil inner: %+v", extractedTypedNilOuter)
 	}
+	cleanUErrTypedNilInner := &url.Error{
+		Op:  "Get",
+		URL: "https://rt.example.invalid/api/contents/clean",
+		Err: typedNil,
+	}
+	gotCleanUErrTypedNilInner := sanitizeContentsURLError(cleanUErrTypedNilInner)
+	var extractedCleanTypedNilOuter *url.Error
+	if !errors.As(gotCleanUErrTypedNilInner, &extractedCleanTypedNilOuter) || extractedCleanTypedNilOuter.Err != nil {
+		t.Fatalf("unexpected clean sanitized *url.Error with typed-nil inner: %+v", extractedCleanTypedNilOuter)
+	}
+	_ = gotCleanUErrTypedNilInner.Error()
 
 	// 3. Multi-error with token in outer message (and clean children) redacts outer text
 	//    while preserving errors.Is(err, context.DeadlineExceeded) and other wrapped causes.

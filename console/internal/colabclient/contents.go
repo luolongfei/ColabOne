@@ -398,7 +398,7 @@ func sanitizeContentsURLErrorWithChanged(err error, depth int) (error, bool) {
 		return nil, false
 	}
 	if uerr, ok := err.(*url.Error); ok && uerr == nil {
-		return nil, false
+		return nil, true
 	}
 	if depth >= maxContentsSanitizeDepth {
 		rawMsg := err.Error()

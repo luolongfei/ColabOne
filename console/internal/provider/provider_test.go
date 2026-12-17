@@ -4466,6 +4466,14 @@ type uncomparableProviderErr struct {
 func (e uncomparableProviderErr) Error() string { return e.msg }
 func (e uncomparableProviderErr) Unwrap() error { return e.inner }
 
+type wrappedProviderErr struct {
+	msg   string
+	inner error
+}
+
+func (e wrappedProviderErr) Error() string { return e.msg }
+func (e wrappedProviderErr) Unwrap() error { return e.inner }
+
 type emptyMsgWrapperErr struct {
 	inner error
 }
@@ -5155,8 +5163,12 @@ func TestRedactProviderURLErrorSanitizerHardening(t *testing.T) {
 			t.Fatalf("expected nil for typed-nil *url.Error, got %v", got)
 		}
 
-		wrappedNil := fmt.Errorf("outer wrap: %w", typedNil)
-		if got := redactProviderURLError(wrappedNil); got == nil || !strings.Contains(got.Error(), "outer wrap") {
+		// Wrap typedNil without calling fmt.Errorf("%w", typedNil): formatting a
+		// typed-nil *url.Error invokes (*url.Error)(nil).Error() and relies on
+		// fmt's recover() after a hardware nil-pointer dereference, which aborts
+		// on Windows hosts with large XSAVE frames under Go 1.27.5+ (golang/go#81238).
+		wrappedNil := wrappedProviderErr{msg: "outer wrap", inner: typedNil}
+		if got := redactProviderURLError(wrappedNil); got == nil || !strings.Contains(got.Error(), "outer wrap") || errors.Unwrap(got) != nil {
 			t.Fatalf("wrapped typed-nil *url.Error failed: %v", got)
 		}
 
@@ -5168,6 +5180,20 @@ func TestRedactProviderURLErrorSanitizerHardening(t *testing.T) {
 		gotOuter := redactProviderURLError(outerWithNilInner)
 		if strings.Contains(gotOuter.Error(), tok) {
 			t.Fatalf("outer *url.Error with typed-nil inner leaked token: %v", gotOuter)
+		}
+
+		cleanOuterWithNilInner := &url.Error{
+			Op:  "Get",
+			URL: "https://rt.example.invalid/api/contents/clean",
+			Err: typedNil,
+		}
+		gotCleanOuter := redactProviderURLError(cleanOuterWithNilInner)
+		var extractedCleanOuter *url.Error
+		if !errors.As(gotCleanOuter, &extractedCleanOuter) || extractedCleanOuter.Err != nil {
+			t.Fatalf("clean outer *url.Error with typed-nil inner must normalize Err to untyped nil: %#v", extractedCleanOuter)
+		}
+		if !strings.Contains(gotCleanOuter.Error(), "https://rt.example.invalid/api/contents/clean") {
+			t.Fatalf("unexpected clean outer error text: %v", gotCleanOuter)
 		}
 
 		multiWithTypedNil := customMultiProviderErr{

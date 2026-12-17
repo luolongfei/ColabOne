@@ -2438,7 +2438,7 @@ func redactProviderURLErrorWithChanged(err error, depth int) (error, bool) {
 	}
 	if uerr, ok := err.(*url.Error); ok {
 		if uerr == nil {
-			return nil, false
+			return nil, true
 		}
 		if depth < providerMaxSanitizeDepth {
 			return sanitizeDirectProviderURLError(uerr, depth+1)
