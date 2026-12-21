@@ -57,6 +57,21 @@ const (
 	// COLABONE_MAX_ASSIGN_MAX_ATTEMPTS is the maximum allowed finite GPU allocation attempt count.
 	COLABONE_MAX_ASSIGN_MAX_ATTEMPTS = 100
 
+	// COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL selects the default capped exponential-backoff retry interval.
+	COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL = 0
+
+	// COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS is the default GPU allocation retry interval (exponential backoff).
+	COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS = COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL
+
+	// COLABONE_DEFAULT_CUSTOM_ASSIGN_RETRY_INTERVAL_SECONDS is the default custom fixed retry interval in seconds.
+	COLABONE_DEFAULT_CUSTOM_ASSIGN_RETRY_INTERVAL_SECONDS = 10
+
+	// COLABONE_MIN_ASSIGN_RETRY_INTERVAL_SECONDS is the minimum allowed custom fixed retry interval in seconds.
+	COLABONE_MIN_ASSIGN_RETRY_INTERVAL_SECONDS = 1
+
+	// COLABONE_MAX_ASSIGN_RETRY_INTERVAL_SECONDS is the maximum allowed custom fixed retry interval in seconds.
+	COLABONE_MAX_ASSIGN_RETRY_INTERVAL_SECONDS = 300
+
 	// COLABONE_RELEASE_MODE_IDLE releases the GPU after idle_minutes of inactivity.
 	COLABONE_RELEASE_MODE_IDLE = "idle"
 	// COLABONE_RELEASE_MODE_NEVER disables automatic release until manually stopped or CU runs out.
@@ -75,6 +90,11 @@ const (
 func isValidColabOneAssignMaxAttempts(v int) bool {
 	return v == COLABONE_ASSIGN_MAX_ATTEMPTS_UNLIMITED ||
 		(v >= COLABONE_MIN_ASSIGN_MAX_ATTEMPTS && v <= COLABONE_MAX_ASSIGN_MAX_ATTEMPTS)
+}
+
+func isValidColabOneAssignRetryIntervalSeconds(v int) bool {
+	return v == COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL ||
+		(v >= COLABONE_MIN_ASSIGN_RETRY_INTERVAL_SECONDS && v <= COLABONE_MAX_ASSIGN_RETRY_INTERVAL_SECONDS)
 }
 
 var validColabOneReleaseModes = map[string]bool{
@@ -630,17 +650,18 @@ type ColabOneRPCOptions struct {
 
 // ColabOneStartOptions configures GPU runtime allocation and startup.
 type ColabOneStartOptions struct {
-	CreateNew         bool
-	KeepActive        bool
-	RcloneConf        string
-	AssignProxy       string
-	MaxAttempts       int
-	UnlimitedAttempts bool
-	OnLog             LogFunc
-	OnTelemetry       func(endpoint string, location map[string]any, sample map[string]any)
-	OnRetryState      func(info map[string]any)
-	OnShareAllocation func(endpoint string, aggregateRate float64) (float64, error)
-	CancelEvent       *ColabOneEvent
+	CreateNew            bool
+	KeepActive           bool
+	RcloneConf           string
+	AssignProxy          string
+	MaxAttempts          int
+	UnlimitedAttempts    bool
+	RetryIntervalSeconds int
+	OnLog                LogFunc
+	OnTelemetry          func(endpoint string, location map[string]any, sample map[string]any)
+	OnRetryState         func(info map[string]any)
+	OnShareAllocation    func(endpoint string, aggregateRate float64) (float64, error)
+	CancelEvent          *ColabOneEvent
 }
 
 // ColabOneDriveMountOptions configures Colab native DriveFS mounting.

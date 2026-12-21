@@ -814,6 +814,10 @@ export const enUSMessages: ColabOneMessages = {
   "device.toastAssignMaxAttemptsSet": "Max GPU allocation attempts set to {count}",
   "device.toastAssignMaxAttemptsUnlimited":
     "GPU allocation retry policy set to Unlimited (until succeeded)",
+  "device.toastAssignRetryIntervalExponential":
+    "GPU allocation retry interval set to Exponential backoff (default)",
+  "device.toastAssignRetryIntervalFixed":
+    "GPU allocation retry interval set to every {seconds}s",
   "device.toastDefaultGpuSet": "Default GPU set to {gpu}",
   "device.toastSettingsSaved": "Settings saved",
 
@@ -2659,9 +2663,19 @@ export const enUSMessages: ColabOneMessages = {
   "settings.assignRetryModeLimited": "Limit max attempts",
   "settings.assignMaxAttemptsUnit": "attempts",
   "settings.assignMaxAttemptsUnlimitedDesc":
-    "Continuously queues and retries when Colab GPUs are busy until an instance is allocated. Uses exponential backoff (2 / 4 / 8 / 16 / 32 / 60s, capped at 60s) and stops on non-retryable errors or manual cancel.",
+    "Continuously queues and retries when Colab GPUs are busy until an instance is allocated. Stops automatically on non-retryable errors or manual cancel.",
   "settings.assignMaxAttemptsDesc":
-    "Maximum total allocation attempts when Colab GPUs are busy (1-100). Uses exponential backoff (2 / 4 / 8 / 16 / 32 / 60s, capped at 60s) and stops immediately on non-retryable errors or manual cancel; set to 1 to disable automatic retries.",
+    "Maximum total allocation attempts when Colab GPUs are busy (1-100). Stops immediately on non-retryable errors or manual cancel; set to 1 to disable automatic retries.",
+  "settings.assignRetryIntervalLabel": "Retry Interval",
+  "settings.assignRetryIntervalModeAria": "GPU allocation retry interval mode",
+  "settings.assignRetryIntervalAria": "Custom GPU allocation retry interval (seconds)",
+  "settings.assignRetryIntervalModeExponential": "Exponential backoff (default)",
+  "settings.assignRetryIntervalModeFixed": "Custom fixed interval",
+  "settings.assignRetryIntervalUnit": "sec",
+  "settings.assignRetryIntervalExponentialDesc":
+    "Uses exponential backoff by default (2 / 4 / 8 / 16 / 32 / 60s, capped at 60s) to balance queue speed and rate-limit safety.",
+  "settings.assignRetryIntervalFixedDesc":
+    "Waits a fixed {seconds}s before each retry (1-300s). Very short intervals may trigger temporary Google rate limits.",
   "settings.idleProtectionTitle": "Idle Auto-Release Protection",
   "settings.idleProtectionDesc":
     "Automatically releases remote resources after {policy} of inactivity. Any interaction resets the timer; downloads, loading, API inference, and ComfyUI tasks pause it automatically.",

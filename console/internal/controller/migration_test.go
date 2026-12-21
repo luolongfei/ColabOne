@@ -84,12 +84,13 @@ func TestControllerMigrationFullRoundTripAndPersistence(t *testing.T) {
 
 	// Populate controller settings.
 	if _, err := src.SaveSettings(context.Background(), map[string]any{
-		"gpu":                  "A100",
-		"idle_minutes":         60,
-		"download_threads":     32,
-		"auto_drive":           false,
-		"assign_max_attempts":  42,
-		"assign_proxy_enabled": true,
+		"gpu":                           "A100",
+		"idle_minutes":                  60,
+		"download_threads":              32,
+		"auto_drive":                    false,
+		"assign_max_attempts":           42,
+		"assign_retry_interval_seconds": 15,
+		"assign_proxy_enabled":          true,
 	}); err != nil {
 		t.Fatalf("SaveSettings failed: %v", err)
 	}
@@ -817,6 +818,7 @@ func TestControllerMigrationAssignMaxAttemptsPolicyUpgradeAndPreservation(t *tes
 			Settings: &migration.ColabOneMigrationSettingsData{
 				Controller: map[string]any{
 					"assign_max_attempts":                20,
+					"assign_retry_interval_seconds":      18,
 					"default_assign_max_attempts_policy": COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS_POLICY_VERSION,
 				},
 			},
@@ -829,6 +831,9 @@ func TestControllerMigrationAssignMaxAttemptsPolicyUpgradeAndPreservation(t *tes
 		snapSettings := asMap(dst.Snapshot()["settings"])
 		if got, ok := asExactInt(snapSettings["assign_max_attempts"]); !ok || got != 20 {
 			t.Fatalf("expected explicit post-migration assign_max_attempts=20 preserved immediately, got %v (ok=%v)", snapSettings["assign_max_attempts"], ok)
+		}
+		if got, ok := asExactInt(snapSettings["assign_retry_interval_seconds"]); !ok || got != 18 {
+			t.Fatalf("expected explicit assign_retry_interval_seconds=18 preserved immediately, got %v (ok=%v)", snapSettings["assign_retry_interval_seconds"], ok)
 		}
 		if _, leaked := snapSettings["default_assign_max_attempts_policy"]; leaked {
 			t.Fatalf("default_assign_max_attempts_policy must not be exposed in Snapshot settings: %+v", snapSettings)
@@ -843,6 +848,9 @@ func TestControllerMigrationAssignMaxAttemptsPolicyUpgradeAndPreservation(t *tes
 		reloadedSettings := asMap(reloaded.Snapshot()["settings"])
 		if got, ok := asExactInt(reloadedSettings["assign_max_attempts"]); !ok || got != 20 {
 			t.Fatalf("expected explicit post-migration assign_max_attempts=20 preserved after reload, got %v (ok=%v)", reloadedSettings["assign_max_attempts"], ok)
+		}
+		if got, ok := asExactInt(reloadedSettings["assign_retry_interval_seconds"]); !ok || got != 18 {
+			t.Fatalf("expected explicit assign_retry_interval_seconds=18 preserved after reload, got %v (ok=%v)", reloadedSettings["assign_retry_interval_seconds"], ok)
 		}
 		if _, leaked := reloadedSettings["default_assign_max_attempts_policy"]; leaked {
 			t.Fatalf("default_assign_max_attempts_policy must not be exposed after reload: %+v", reloadedSettings)

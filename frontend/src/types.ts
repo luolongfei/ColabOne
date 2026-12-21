@@ -1503,6 +1503,7 @@ export interface ColabOneSnapshot {
     comfy_show_builtin_workflows?: boolean;
     download_threads: number;
     assign_max_attempts?: number;
+    assign_retry_interval_seconds?: number;
     assign_proxy_enabled?: boolean;
     allow_share_host_ai_keys?: boolean;
     locale?: string;
@@ -1516,7 +1517,15 @@ export const COLABONE_DEFAULT_FINITE_ASSIGN_MAX_ATTEMPTS = 30 as const;
 export const COLABONE_MIN_ASSIGN_MAX_ATTEMPTS = 1 as const;
 export const COLABONE_MAX_ASSIGN_MAX_ATTEMPTS = 100 as const;
 
+export const COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL = 0 as const;
+export const COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS =
+  COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL;
+export const COLABONE_DEFAULT_CUSTOM_ASSIGN_RETRY_INTERVAL_SECONDS = 10 as const;
+export const COLABONE_MIN_ASSIGN_RETRY_INTERVAL_SECONDS = 1 as const;
+export const COLABONE_MAX_ASSIGN_RETRY_INTERVAL_SECONDS = 300 as const;
+
 export type ColabOneAssignRetryMode = "unlimited" | "limited";
+export type ColabOneAssignRetryIntervalMode = "exponential" | "fixed";
 
 export function isColabOneAssignAttemptsUnlimited(
   attempts: number | null | undefined,
@@ -1525,6 +1534,16 @@ export function isColabOneAssignAttemptsUnlimited(
     attempts === undefined ||
     attempts === null ||
     attempts === COLABONE_ASSIGN_MAX_ATTEMPTS_UNLIMITED
+  );
+}
+
+export function isColabOneAssignRetryIntervalExponential(
+  seconds: number | null | undefined,
+): boolean {
+  return (
+    seconds === undefined ||
+    seconds === null ||
+    seconds === COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL
   );
 }
 
@@ -1552,6 +1571,35 @@ export function normalizeColabOneAssignAttempts(raw: unknown): number | null {
   return Math.min(
     COLABONE_MAX_ASSIGN_MAX_ATTEMPTS,
     Math.max(COLABONE_MIN_ASSIGN_MAX_ATTEMPTS, rounded),
+  );
+}
+
+export function normalizeColabOneCustomAssignRetryInterval(
+  raw: unknown,
+): number | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return null;
+  const rounded = Math.round(num);
+  return Math.min(
+    COLABONE_MAX_ASSIGN_RETRY_INTERVAL_SECONDS,
+    Math.max(COLABONE_MIN_ASSIGN_RETRY_INTERVAL_SECONDS, rounded),
+  );
+}
+
+export function normalizeColabOneAssignRetryInterval(
+  raw: unknown,
+): number | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return null;
+  const rounded = Math.round(num);
+  if (rounded === COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL) {
+    return COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL;
+  }
+  return Math.min(
+    COLABONE_MAX_ASSIGN_RETRY_INTERVAL_SECONDS,
+    Math.max(COLABONE_MIN_ASSIGN_RETRY_INTERVAL_SECONDS, rounded),
   );
 }
 
@@ -1644,6 +1692,8 @@ export const createColabOneSnapshot = (): ColabOneSnapshot => ({
     comfy_show_builtin_workflows: false,
     download_threads: 16,
     assign_max_attempts: COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS,
+    assign_retry_interval_seconds:
+      COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS,
     assign_proxy_enabled: false,
     allow_share_host_ai_keys: false,
   },

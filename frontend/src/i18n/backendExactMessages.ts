@@ -966,6 +966,14 @@ export const EXACT_MESSAGES: Record<string, ColabOneLocaleTable> = {
     "GPU 割り当て最大試行回数は 0（無制限）または 1〜100 回の範囲で指定してください",
     "GPU 할당 최대 시도 횟수는 0 (무제한) 또는 1회에서 100회 사이여야 합니다",
   ),
+  "GPU 分配重试间隔必须为 0（指数退避）或 1 至 300 秒之间": row(
+    "GPU 分配重试间隔必须为 0（指数退避）或 1 至 300 秒之间",
+    "GPU allocation retry interval must be 0 (exponential backoff) or between 1 and 300 seconds",
+    "GPU 分配重試間隔必須為 0（指數退避）或介於 1 至 300 秒之間",
+    "GPU 分配重試間隔必須為 0（指數退避）或 1 至 300 秒之間",
+    "GPU 割り当てリトライ間隔は 0（指数バックオフ）または 1〜300 秒の範囲で指定してください",
+    "GPU 할당 재시도 간격은 0 (지수 백오프) 또는 1초에서 300초 사이여야 합니다",
+  ),
   自动挂载云盘设置不合法: row(
     "自动挂载云盘设置不合法",
     "Invalid Google Drive auto-mount setting",

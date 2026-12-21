@@ -4776,7 +4776,10 @@ describe("Guest output share locale isolation and cold-load bootstrap", () => {
       "Google Colab 分配 G4 GPU 暂时繁忙或超时（耗时 12.5 秒 · 请求超时），16 秒后自动重试（第 4 次）",
       "Google Colab 分配 G4 GPU 暂时繁忙或超时（网络异常），8 秒后自动重试（第 3 次）",
       "已保存设置（默认 GPU: G4 · 空闲释放: 30 分钟 · 下载并发: 16 线程 · 分配重试上限: 不限次数（直到成功））",
+      "已保存设置（默认 GPU: G4 · 空闲释放: 30 分钟 · 下载并发: 16 线程 · 分配重试上限: 不限次数（直到成功） · 重试间隔: 指数退避）",
+      "已保存设置（默认 GPU: G4 · 空闲释放: 30 分钟 · 下载并发: 16 线程 · 分配重试上限: 30 次 · 重试间隔: 固定 15 秒）",
       "GPU 分配最大尝试次数必须为 0（不限次数）或 1 至 100 次之间",
+      "GPU 分配重试间隔必须为 0（指数退避）或 1 至 300 秒之间",
     ];
     for (const loc of ALL_LOCALES) {
       setColabOneLocale(loc, { persist: false, syncNative: false });
@@ -4805,6 +4808,16 @@ describe("Guest output share locale isolation and cold-load bootstrap", () => {
 
     setColabOneLocale("en-US", { persist: false, syncNative: false });
     expect(tb("正在分配 G4（第 5 次）")).toBe("Allocating G4 (attempt #5)");
+    expect(
+      tb(
+        "已保存设置（默认 GPU: G4 · 空闲释放: 30 分钟 · 下载并发: 16 线程 · 分配重试上限: 不限次数（直到成功） · 重试间隔: 固定 15 秒）",
+      ),
+    ).toContain("Retry interval: Fixed 15s");
+    expect(
+      tb(
+        "已保存设置（默认 GPU: G4 · 空闲释放: 30 分钟 · 下载并发: 16 线程 · 分配重试上限: 不限次数（直到成功） · 重试间隔: 指数退避）",
+      ),
+    ).toContain("Retry interval: Exponential backoff");
     expect(
       tb(
         "已保存设置（默认 GPU: G4 · 空闲释放: 30 分钟 · 下载并发: 16 线程 · 分配重试上限: 不限次数（直到成功））",

@@ -1338,17 +1338,18 @@ func (w *wireControllerProviderAdapter) Start(ctx context.Context, gpu string, n
 		onLog = func(msg, source, level string) { opts.OnLog(msg, source, level) }
 	}
 	return w.p.Start(ctx, gpu, notify, provider.StartOptions{
-		CreateNew:         opts.CreateNew,
-		KeepActive:        opts.KeepActive,
-		RcloneConf:        opts.RcloneConf,
-		OnTelemetry:       opts.OnTelemetry,
-		OnLog:             onLog,
-		CancelCh:          bridgeCancelEvent(opts.CancelEvent, done, &bridgeWG),
-		OnRetryState:      opts.OnRetryState,
-		OnShareAllocation: opts.OnShareAllocation,
-		AssignProxy:       opts.AssignProxy,
-		MaxAttempts:       opts.MaxAttempts,
-		UnlimitedAttempts: opts.UnlimitedAttempts,
+		CreateNew:            opts.CreateNew,
+		KeepActive:           opts.KeepActive,
+		RcloneConf:           opts.RcloneConf,
+		OnTelemetry:          opts.OnTelemetry,
+		OnLog:                onLog,
+		CancelCh:             bridgeCancelEvent(opts.CancelEvent, done, &bridgeWG),
+		OnRetryState:         opts.OnRetryState,
+		OnShareAllocation:    opts.OnShareAllocation,
+		AssignProxy:          opts.AssignProxy,
+		MaxAttempts:          opts.MaxAttempts,
+		UnlimitedAttempts:    opts.UnlimitedAttempts,
+		RetryIntervalSeconds: opts.RetryIntervalSeconds,
 	})
 }
 

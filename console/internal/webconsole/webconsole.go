@@ -3219,6 +3219,7 @@ func sanitizeWebSettingsSavePayload(payload map[string]any) (map[string]any, boo
 			"auto_drive",
 			"download_threads",
 			"assign_max_attempts",
+			"assign_retry_interval_seconds",
 			"assign_proxy_enabled":
 			clean[k] = v
 		case "allow_share_host_ai_keys",

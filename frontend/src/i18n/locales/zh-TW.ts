@@ -797,6 +797,10 @@ export const zhTWMessages: ColabOneMessages = {
   "device.toastAssignMaxAttemptsSet": "已將 GPU 分配最大嘗試次數設為 {count} 次",
   "device.toastAssignMaxAttemptsUnlimited":
     "已將 GPU 分配重試策略設為不限次數（直到成功）",
+  "device.toastAssignRetryIntervalExponential":
+    "已將 GPU 分配重試間隔設為指數退避（預設）",
+  "device.toastAssignRetryIntervalFixed":
+    "已將 GPU 分配重試間隔設為每 {seconds} 秒一次",
   "device.toastDefaultGpuSet": "已將預設 GPU 設為 {gpu}",
   "device.toastSettingsSaved": "設定已儲存",
 
@@ -2594,9 +2598,19 @@ export const zhTWMessages: ColabOneMessages = {
   "settings.assignRetryModeLimited": "限制最大次數",
   "settings.assignMaxAttemptsUnit": "次",
   "settings.assignMaxAttemptsUnlimitedDesc":
-    "算力緊張或請求忙碌時持續自動排隊重試，直到成功分配出 GPU；採指數退避（2 / 4 / 8 / 16 / 32 / 60 秒，上限 60 秒），遇不可重試錯誤或手動取消時自動停止。",
+    "算力緊張或請求忙碌時持續自動排隊重試，直到成功分配出 GPU；遇不可重試錯誤或手動取消時自動停止。",
   "settings.assignMaxAttemptsDesc":
-    "算力緊張或請求忙碌時自動排隊重試的總嘗試次數上限（1–100 次）。採指數退避（2 / 4 / 8 / 16 / 32 / 60 秒，上限 60 秒），遇不可重試錯誤或手動取消時立即停止；設為 1 次則不自動重試。",
+    "算力緊張或請求忙碌時自動排隊重試的總嘗試次數上限（1–100 次），遇不可重試錯誤或手動取消時立即停止；設為 1 次則不自動重試。",
+  "settings.assignRetryIntervalLabel": "重試間隔",
+  "settings.assignRetryIntervalModeAria": "GPU 分配重試間隔模式",
+  "settings.assignRetryIntervalAria": "GPU 分配自訂重試間隔（秒）",
+  "settings.assignRetryIntervalModeExponential": "指數退避（預設）",
+  "settings.assignRetryIntervalModeFixed": "自訂固定間隔",
+  "settings.assignRetryIntervalUnit": "秒",
+  "settings.assignRetryIntervalExponentialDesc":
+    "預設採指數退避（2 / 4 / 8 / 16 / 32 / 60 秒，上限 60 秒），兼顧排隊效率與避免觸發臨時限流。",
+  "settings.assignRetryIntervalFixedDesc":
+    "每次分配失敗後固定等待 {seconds} 秒再自動重試（1–300 秒）；間隔過短可能觸發 Google 臨時限流。",
   "settings.idleProtectionTitle": "閒置自動釋放保護",
   "settings.idleProtectionDesc":
     "超過 {policy} 無操作或工作時自動釋放遠端資源；繼續操作會重設倒數，模型下載與載入、對外 API 推論及 ComfyUI 執行期間自動暫停倒數。",

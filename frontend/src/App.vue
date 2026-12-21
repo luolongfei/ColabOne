@@ -302,22 +302,31 @@ import {
 } from "./colabOneNotifications";
 import {
   COLABONE_ASSIGN_MAX_ATTEMPTS_UNLIMITED,
+  COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL,
   COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS,
+  COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS,
+  COLABONE_DEFAULT_CUSTOM_ASSIGN_RETRY_INTERVAL_SECONDS,
   COLABONE_DEFAULT_FINITE_ASSIGN_MAX_ATTEMPTS,
   COLABONE_DEFAULT_GPU,
   COLABONE_DEFAULT_RELEASE_CU_LIMIT,
   COLABONE_DEFAULT_RELEASE_MODE,
   COLABONE_MAX_ASSIGN_MAX_ATTEMPTS,
+  COLABONE_MAX_ASSIGN_RETRY_INTERVAL_SECONDS,
   COLABONE_MAX_RELEASE_CU_LIMIT,
   COLABONE_MIN_ASSIGN_MAX_ATTEMPTS,
+  COLABONE_MIN_ASSIGN_RETRY_INTERVAL_SECONDS,
   COLABONE_MIN_RELEASE_CU_LIMIT,
   createColabOneSnapshot,
   COLABONE_STATUS_LABELS,
   evaluateColabOneRuntimeUpgrade,
   isColabOneAssignAttemptsUnlimited,
+  isColabOneAssignRetryIntervalExponential,
   normalizeColabOneAssignAttempts,
+  normalizeColabOneAssignRetryInterval,
+  normalizeColabOneCustomAssignRetryInterval,
   normalizeColabOneFiniteAssignAttempts,
   type AccountInstance,
+  type ColabOneAssignRetryIntervalMode,
   type ColabOneAssignRetryMode,
   type ColabOneNotificationSettings,
   type ColabOneReleaseForcePrompt,
@@ -1749,6 +1758,8 @@ const form = ref({
   comfy_show_builtin_workflows: false,
   download_threads: 16,
   assign_max_attempts: COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS as number,
+  assign_retry_interval_seconds:
+    COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS as number,
   assign_proxy_enabled: false,
   assign_proxy: "",
   hf_token: "",
@@ -1801,6 +1812,51 @@ watch(
         lastFiniteAssignMaxAttempts.value = normalized;
         if (!editingAssignMaxAttempts.value) {
           assignMaxAttemptsDraft.value = normalized;
+        }
+      }
+    }
+  },
+);
+const lastCustomAssignRetryInterval = ref<number>(
+  COLABONE_DEFAULT_CUSTOM_ASSIGN_RETRY_INTERVAL_SECONDS,
+);
+const assignRetryIntervalDraft = ref<number | undefined>(
+  COLABONE_DEFAULT_CUSTOM_ASSIGN_RETRY_INTERVAL_SECONDS,
+);
+const editingAssignRetryInterval = ref(false);
+const assignRetryIntervalMode = computed<ColabOneAssignRetryIntervalMode>(() =>
+  isColabOneAssignRetryIntervalExponential(
+    form.value.assign_retry_interval_seconds,
+  )
+    ? "exponential"
+    : "fixed",
+);
+const activeCustomAssignRetryIntervalSeconds = computed<number>(() => {
+  if (
+    !isColabOneAssignRetryIntervalExponential(
+      form.value.assign_retry_interval_seconds,
+    )
+  ) {
+    const normalized = normalizeColabOneCustomAssignRetryInterval(
+      form.value.assign_retry_interval_seconds,
+    );
+    if (normalized !== null) return normalized;
+  }
+  return (
+    normalizeColabOneCustomAssignRetryInterval(
+      lastCustomAssignRetryInterval.value,
+    ) ?? COLABONE_DEFAULT_CUSTOM_ASSIGN_RETRY_INTERVAL_SECONDS
+  );
+});
+watch(
+  () => form.value.assign_retry_interval_seconds,
+  (val) => {
+    if (!isColabOneAssignRetryIntervalExponential(val)) {
+      const normalized = normalizeColabOneCustomAssignRetryInterval(val);
+      if (normalized !== null) {
+        lastCustomAssignRetryInterval.value = normalized;
+        if (!editingAssignRetryInterval.value) {
+          assignRetryIntervalDraft.value = normalized;
         }
       }
     }
@@ -2830,6 +2886,7 @@ const SYNCED_SETTING_KEYS = [
   "comfy_show_builtin_workflows",
   "download_threads",
   "assign_max_attempts",
+  "assign_retry_interval_seconds",
   "assign_proxy_enabled",
 ] as const;
 type SyncedSettingKey = (typeof SYNCED_SETTING_KEYS)[number];
@@ -3805,6 +3862,158 @@ async function changeAssignMaxAttempts(rawAttempts: unknown) {
     queuedAssignMaxAttempts = null;
     savingAssignMaxAttempts = false;
     endPendingSetting(["assign_max_attempts"], synced);
+  }
+}
+
+function normalizeAssignRetryInterval(raw: unknown): number | null {
+  return normalizeColabOneCustomAssignRetryInterval(raw);
+}
+
+function onAssignRetryIntervalModeChange(rawMode: unknown) {
+  const mode: ColabOneAssignRetryIntervalMode =
+    String(rawMode) === "fixed" ? "fixed" : "exponential";
+  if (mode === "exponential") {
+    if (
+      form.value.assign_retry_interval_seconds !==
+      COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL
+    ) {
+      void changeAssignRetryInterval(
+        COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL,
+      );
+    }
+    return;
+  }
+  const nextFixed =
+    normalizeColabOneCustomAssignRetryInterval(
+      lastCustomAssignRetryInterval.value,
+    ) ?? COLABONE_DEFAULT_CUSTOM_ASSIGN_RETRY_INTERVAL_SECONDS;
+  assignRetryIntervalDraft.value = nextFixed;
+  if (form.value.assign_retry_interval_seconds !== nextFixed) {
+    void changeAssignRetryInterval(nextFixed);
+  }
+}
+
+function onAssignRetryIntervalInput(raw: unknown) {
+  if (raw === null || raw === undefined || raw === "") {
+    assignRetryIntervalDraft.value = undefined;
+    return;
+  }
+  const num = Number(raw);
+  if (Number.isFinite(num)) {
+    assignRetryIntervalDraft.value = num;
+  }
+}
+
+function onAssignRetryIntervalStep(raw: unknown) {
+  const next = normalizeAssignRetryInterval(raw);
+  if (next === null) return;
+  lastCustomAssignRetryInterval.value = next;
+  assignRetryIntervalDraft.value = next;
+  if (next !== form.value.assign_retry_interval_seconds) {
+    void changeAssignRetryInterval(next);
+  }
+}
+
+function commitAssignRetryInterval() {
+  if (assignRetryIntervalMode.value === "exponential") return;
+  const next = normalizeAssignRetryInterval(assignRetryIntervalDraft.value);
+  if (next === null) {
+    assignRetryIntervalDraft.value =
+      normalizeColabOneCustomAssignRetryInterval(
+        form.value.assign_retry_interval_seconds,
+      ) ?? lastCustomAssignRetryInterval.value;
+    return;
+  }
+  lastCustomAssignRetryInterval.value = next;
+  assignRetryIntervalDraft.value = next;
+  if (next !== form.value.assign_retry_interval_seconds) {
+    void changeAssignRetryInterval(next);
+  }
+}
+
+function onAssignRetryIntervalBlur() {
+  editingAssignRetryInterval.value = false;
+  commitAssignRetryInterval();
+}
+
+let savingAssignRetryInterval = false;
+let queuedAssignRetryInterval: number | null = null;
+
+async function changeAssignRetryInterval(rawSeconds: unknown) {
+  const seconds = normalizeColabOneAssignRetryInterval(rawSeconds);
+  if (seconds === null) return;
+  if (seconds > 0) {
+    lastCustomAssignRetryInterval.value = seconds;
+  }
+  if (savingAssignRetryInterval) {
+    queuedAssignRetryInterval = seconds;
+    form.value.assign_retry_interval_seconds = seconds;
+    if (seconds > 0) assignRetryIntervalDraft.value = seconds;
+    lastSyncedSettings.assign_retry_interval_seconds = seconds;
+    return;
+  }
+  let settled = form.value.assign_retry_interval_seconds;
+  form.value.assign_retry_interval_seconds = seconds;
+  if (seconds > 0) assignRetryIntervalDraft.value = seconds;
+  lastSyncedSettings.assign_retry_interval_seconds = seconds;
+  savingAssignRetryInterval = true;
+  queuedAssignRetryInterval = seconds;
+  beginPendingSetting(["assign_retry_interval_seconds"]);
+  let synced = false;
+  let lastSucceeded: number | null = null;
+  try {
+    while (!stopped && queuedAssignRetryInterval !== null) {
+      let batchSucceeded: number | null = null;
+      while (!stopped && queuedAssignRetryInterval !== null) {
+        const next = queuedAssignRetryInterval;
+        queuedAssignRetryInterval = null;
+        if (next === settled && lastSucceeded === next) continue;
+        try {
+          await colabOneCommand("settings.save", {
+            assign_retry_interval_seconds: next,
+          });
+          settled = next;
+          lastSucceeded = next;
+          batchSucceeded = next;
+          clearActionErrors();
+        } catch (e) {
+          lastSucceeded = null;
+          batchSucceeded = null;
+          if (queuedAssignRetryInterval === null) {
+            if (form.value.assign_retry_interval_seconds === next) {
+              form.value.assign_retry_interval_seconds = settled;
+            }
+            if (
+              settled > 0 &&
+              (!editingAssignRetryInterval.value ||
+                assignRetryIntervalDraft.value === next)
+            ) {
+              assignRetryIntervalDraft.value = settled;
+            }
+            if (lastSyncedSettings.assign_retry_interval_seconds === next) {
+              lastSyncedSettings.assign_retry_interval_seconds = settled;
+            }
+            showError(e);
+          }
+        }
+      }
+      if (!stopped && batchSucceeded !== null) {
+        notify(
+          batchSucceeded === COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL
+            ? t("device.toastAssignRetryIntervalExponential")
+            : t("device.toastAssignRetryIntervalFixed", {
+                seconds: batchSucceeded,
+              }),
+          "success",
+          "setting-assign-retry-interval",
+        );
+      }
+      synced = await syncSnapshotQuietly();
+    }
+  } finally {
+    queuedAssignRetryInterval = null;
+    savingAssignRetryInterval = false;
+    endPendingSetting(["assign_retry_interval_seconds"], synced);
   }
 }
 
@@ -5655,6 +5864,7 @@ async function handleMigrationApply(payload: {
     const appliedSet = new Set(res.applied_modules || []);
     if (appliedSet.has("settings")) {
       editingAssignMaxAttempts.value = false;
+      editingAssignRetryInterval.value = false;
       try {
         applyCloseBehaviorState(await colabOneGetCloseBehavior());
       } catch {
@@ -9467,6 +9677,80 @@ onUnmounted(() => {
                           </div>
                         </div>
                       </div>
+
+                      <div
+                        class="co-sr-subpanel co-retry-interval-panel"
+                        data-testid="settings-assign-retry-interval-row"
+                      >
+                        <div class="co-sr-subrow">
+                          <div class="co-sr-toggle-copy">
+                            <span class="co-sr-toggle-title">
+                              {{ t("settings.assignRetryIntervalLabel") }}
+                            </span>
+                            <span class="co-sr-toggle-desc">
+                              {{
+                                assignRetryIntervalMode === "exponential"
+                                  ? t("settings.assignRetryIntervalExponentialDesc")
+                                  : t("settings.assignRetryIntervalFixedDesc", {
+                                      seconds: activeCustomAssignRetryIntervalSeconds,
+                                    })
+                              }}
+                            </span>
+                          </div>
+                          <div class="co-sr-control">
+                            <ColabOneSkeleton
+                              v-if="!snapshotLoaded"
+                              :width="184"
+                              :height="32"
+                              :radius="8"
+                              variant="rect"
+                              tone="subtle"
+                              :delay="118"
+                            />
+                            <div v-else class="co-retry-control-row co-sk-reveal">
+                              <ASelect
+                                :value="assignRetryIntervalMode"
+                                :aria-label="t('settings.assignRetryIntervalModeAria')"
+                                class="co-sr-select co-sr-select-retry"
+                                :dropdown-match-select-width="false"
+                                :disabled="busy"
+                                data-testid="settings-assign-retry-interval-mode-select"
+                                @change="onAssignRetryIntervalModeChange"
+                              >
+                                <ASelectOption value="exponential">
+                                  {{ t("settings.assignRetryIntervalModeExponential") }}
+                                </ASelectOption>
+                                <ASelectOption value="fixed">
+                                  {{ t("settings.assignRetryIntervalModeFixed") }}
+                                </ASelectOption>
+                              </ASelect>
+
+                              <div
+                                v-if="assignRetryIntervalMode === 'fixed'"
+                                class="co-sr-attempts-wrap"
+                              >
+                                <AInputNumber
+                                  id="settings-assign-retry-interval"
+                                  :value="assignRetryIntervalDraft"
+                                  :min="COLABONE_MIN_ASSIGN_RETRY_INTERVAL_SECONDS"
+                                  :max="COLABONE_MAX_ASSIGN_RETRY_INTERVAL_SECONDS"
+                                  :step="1"
+                                  :precision="0"
+                                  :aria-label="t('settings.assignRetryIntervalAria')"
+                                  class="co-sr-retry-interval-input"
+                                  :disabled="busy"
+                                  @update:value="onAssignRetryIntervalInput"
+                                  @step="onAssignRetryIntervalStep"
+                                  @focus="editingAssignRetryInterval = true"
+                                  @blur="onAssignRetryIntervalBlur"
+                                  @press-enter="commitAssignRetryInterval"
+                                />
+                                <span class="co-sr-unit">{{ t("settings.assignRetryIntervalUnit") }}</span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
                     </div>
 
                     <!-- Row 2.6: GPU Allocation Proxy (Assign Only, Progressive Disclosure) -->
@@ -13079,12 +13363,30 @@ onUnmounted(() => {
   gap: 8px;
 }
 
-.co-sr-attempts-input {
+.co-sr-attempts-input,
+.co-sr-retry-interval-input {
   width: 108px;
 }
 
-.co-sr-attempts-input :deep(.ant-input-number-input) {
+.co-sr-attempts-input :deep(.ant-input-number-input),
+.co-sr-retry-interval-input :deep(.ant-input-number-input) {
   font-variant-numeric: tabular-nums;
+}
+
+.co-sr-subpanel.co-retry-interval-panel {
+  padding: 10px 14px;
+}
+
+.co-sr-subrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+.co-sr-subrow > .co-sr-toggle-copy {
+  flex: 1 1 220px;
 }
 
 .co-sr-unit {
@@ -13210,14 +13512,16 @@ onUnmounted(() => {
 }
 
 @media (max-width: 720px) {
-  .co-sr-main {
+  .co-sr-main,
+  .co-sr-subrow {
     flex-direction: column;
     align-items: stretch;
     gap: 10px;
   }
 
   .co-sr-main > .co-sr-info,
-  .co-sr-info {
+  .co-sr-info,
+  .co-sr-subrow > .co-sr-toggle-copy {
     flex: none;
   }
 
@@ -13241,14 +13545,16 @@ onUnmounted(() => {
 }
 
 @container co-settings (max-width: 680px) {
-  .co-sr-main {
+  .co-sr-main,
+  .co-sr-subrow {
     flex-direction: column;
     align-items: stretch;
     gap: 10px;
   }
 
   .co-sr-main > .co-sr-info,
-  .co-sr-info {
+  .co-sr-info,
+  .co-sr-subrow > .co-sr-toggle-copy {
     flex: none;
   }
 

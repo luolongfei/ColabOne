@@ -2888,7 +2888,7 @@ func TestWebSettingsSaveBlocksHostSecretsAndAllowsSafeFields(t *testing.T) {
 		t.Fatalf("blocked settings.save payloads must never reach CallBridge, got %+v", calls)
 	}
 
-	safe := `{"action":"settings.save","payload":{"gpu":"L4","idle_minutes":45,"assign_proxy_enabled":false,"download_threads":8,"auto_drive":true,"auto_start_public_api":false,"comfy_show_studio_tab":true,"comfy_show_live_tab":false,"comfy_show_builtin_workflows":true}}`
+	safe := `{"action":"settings.save","payload":{"gpu":"L4","idle_minutes":45,"assign_proxy_enabled":false,"download_threads":8,"assign_retry_interval_seconds":15,"auto_drive":true,"auto_start_public_api":false,"comfy_show_studio_tab":true,"comfy_show_live_tab":false,"comfy_show_builtin_workflows":true}}`
 	w := postCmd(safe)
 	if w.Code != http.StatusOK {
 		t.Fatalf("safe settings.save expected 200, got %d body=%q", w.Code, w.Body.String())
@@ -2896,6 +2896,7 @@ func TestWebSettingsSaveBlocksHostSecretsAndAllowsSafeFields(t *testing.T) {
 	if len(calls) != 1 ||
 		calls[0]["gpu"] != "L4" ||
 		calls[0]["assign_proxy_enabled"] != false ||
+		calls[0]["assign_retry_interval_seconds"] != float64(15) ||
 		calls[0]["auto_start_public_api"] != false ||
 		calls[0]["comfy_show_studio_tab"] != true ||
 		calls[0]["comfy_show_live_tab"] != false ||

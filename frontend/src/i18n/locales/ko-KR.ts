@@ -809,6 +809,10 @@ export const koKRMessages: ColabOneMessages = {
   "device.toastAssignMaxAttemptsSet": "GPU 할당 최대 시도 횟수를 {count}회로 설정했습니다",
   "device.toastAssignMaxAttemptsUnlimited":
     "GPU 할당 재시도 정책을 무제한 (성공할 때까지)으로 설정했습니다",
+  "device.toastAssignRetryIntervalExponential":
+    "GPU 할당 재시도 간격을 지수 백오프 (기본값)로 설정했습니다",
+  "device.toastAssignRetryIntervalFixed":
+    "GPU 할당 재시도 간격을 {seconds}초마다로 설정했습니다",
   "device.toastDefaultGpuSet": "기본 GPU를 {gpu}(으)로 설정했습니다",
   "device.toastSettingsSaved": "설정이 저장되었습니다",
 
@@ -2642,9 +2646,19 @@ export const koKRMessages: ColabOneMessages = {
   "settings.assignRetryModeLimited": "최대 횟수 제한",
   "settings.assignMaxAttemptsUnit": "회",
   "settings.assignMaxAttemptsUnlimitedDesc":
-    "GPU가 혼잡할 때 할당될 때까지 자동으로 대기하며 계속 재시도합니다. 지수 백오프 (2 / 4 / 8 / 16 / 32 / 60초, 최대 60초)가 적용되며 재시도 불가능한 오류나 수동 취소 시 중지됩니다.",
+    "GPU가 혼잡할 때 할당될 때까지 자동으로 대기하며 계속 재시도합니다. 재시도 불가능한 오류나 수동 취소 시 자동으로 중지됩니다.",
   "settings.assignMaxAttemptsDesc":
-    "GPU 혼잡 시 자동 재시도를 포함한 총 할당 시도 횟수 상한입니다 (1-100회). 지수 백오프 (2 / 4 / 8 / 16 / 32 / 60초, 최대 60초)가 적용되며 재시도 불가능한 오류나 수동 취소 시 즉시 중지됩니다. 1로 설정하면 자동 재시도를 사용하지 않습니다.",
+    "GPU 혼잡 시 자동 재시도를 포함한 총 할당 시도 횟수 상한입니다 (1-100회). 재시도 불가능한 오류나 수동 취소 시 즉시 중지됩니다. 1로 설정하면 자동 재시도를 사용하지 않습니다.",
+  "settings.assignRetryIntervalLabel": "재시도 간격",
+  "settings.assignRetryIntervalModeAria": "GPU 할당 재시도 간격 모드",
+  "settings.assignRetryIntervalAria": "GPU 할당 사용자 지정 재시도 간격 (초)",
+  "settings.assignRetryIntervalModeExponential": "지수 백오프 (기본값)",
+  "settings.assignRetryIntervalModeFixed": "사용자 지정 고정 간격",
+  "settings.assignRetryIntervalUnit": "초",
+  "settings.assignRetryIntervalExponentialDesc":
+    "기본적으로 지수 백오프 (2 / 4 / 8 / 16 / 32 / 60초, 최대 60초)를 사용하여 대기 효율과 일시적 속도 제한 방지의 균형을 맞춥니다.",
+  "settings.assignRetryIntervalFixedDesc":
+    "할당 실패마다 고정 {seconds}초 대기 후 자동 재시도합니다 (1-300초). 간격이 너무 짧으면 Google의 일시적 속도 제한이 발생할 수 있습니다.",
   "settings.idleProtectionTitle": "유휴 자동 해제 보호",
   "settings.idleProtectionDesc":
     "{policy} 동안 활동이나 작업이 없으면 원격 리소스를 자동 해제합니다. 조작 시 타이머가 초기화되며 모델 다운로드·로드·API 추론·ComfyUI 실행 중에는 자동으로 일시 정지됩니다.",

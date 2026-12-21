@@ -50,6 +50,21 @@ const (
 	// (1 initial attempt + 29 retries = 30 total attempts) when finite mode is selected.
 	COLABONE_DEFAULT_FINITE_ASSIGN_MAX_ATTEMPTS = 30
 
+	// COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL selects the default capped exponential-backoff schedule.
+	COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL = 0
+
+	// COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS is the default GPU allocation retry interval mode (exponential backoff).
+	COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS = COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL
+
+	// COLABONE_DEFAULT_CUSTOM_ASSIGN_RETRY_INTERVAL_SECONDS is the default custom fixed retry interval in seconds.
+	COLABONE_DEFAULT_CUSTOM_ASSIGN_RETRY_INTERVAL_SECONDS = 10
+
+	// COLABONE_MIN_ASSIGN_RETRY_INTERVAL_SECONDS is the minimum allowed custom fixed retry interval in seconds.
+	COLABONE_MIN_ASSIGN_RETRY_INTERVAL_SECONDS = 1
+
+	// COLABONE_MAX_ASSIGN_RETRY_INTERVAL_SECONDS is the maximum allowed custom fixed retry interval in seconds.
+	COLABONE_MAX_ASSIGN_RETRY_INTERVAL_SECONDS = 300
+
 	// COLABONE_ASSIGN_BACKOFF_INITIAL is the initial exponential backoff delay after the first failed attempt.
 	COLABONE_ASSIGN_BACKOFF_INITIAL = 2 * time.Second
 
@@ -76,17 +91,34 @@ func AssignRetryDelayForAttempt(retryIndex int) time.Duration {
 	return delay
 }
 
+// AssignRetryDelayForAttemptWithInterval computes the retry delay for zero-based retryIndex.
+// When retryIntervalSeconds > 0, returns that fixed interval in seconds; otherwise falls back
+// to the default capped exponential-backoff schedule (2s, 4s, 8s, 16s, 32s, 60s).
+func AssignRetryDelayForAttemptWithInterval(retryIndex int, retryIntervalSeconds int) time.Duration {
+	if retryIntervalSeconds > 0 {
+		return time.Duration(retryIntervalSeconds) * time.Second
+	}
+	return AssignRetryDelayForAttempt(retryIndex)
+}
+
 // AssignRetryDelays builds the capped exponential-backoff retry schedule for maxAttempts total attempts:
 // 2s, 4s, 8s, 16s, 32s, 60s, staying at 60s for all subsequent retries.
 // Returns an empty slice when maxAttempts <= 1 (single attempt, no retries).
 func AssignRetryDelays(maxAttempts int) []time.Duration {
+	return AssignRetryDelaysWithInterval(maxAttempts, COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL)
+}
+
+// AssignRetryDelaysWithInterval builds the retry schedule for maxAttempts total attempts.
+// When retryIntervalSeconds > 0, every retry waits that fixed interval in seconds; otherwise uses
+// the capped exponential-backoff schedule. Returns an empty slice when maxAttempts <= 1.
+func AssignRetryDelaysWithInterval(maxAttempts int, retryIntervalSeconds int) []time.Duration {
 	if maxAttempts <= 1 {
 		return []time.Duration{}
 	}
 	retryCount := maxAttempts - 1
 	delays := make([]time.Duration, retryCount)
 	for i := 0; i < retryCount; i++ {
-		delays[i] = AssignRetryDelayForAttempt(i)
+		delays[i] = AssignRetryDelayForAttemptWithInterval(i, retryIntervalSeconds)
 	}
 	return delays
 }
@@ -1329,9 +1361,17 @@ func (p *ColabOneProvider) assignRuntime(
 ) (*Assignment, error) {
 	nbh := newUUIDv4()
 	unlimited := opts.UnlimitedAttempts || opts.MaxAttempts < 0
+	fixedRetryInterval := time.Duration(0)
+	if opts.RetryIntervalSeconds > 0 {
+		fixedRetryInterval = time.Duration(opts.RetryIntervalSeconds) * time.Second
+	}
 	delays := p.assignRetryDelays
-	if !unlimited && opts.MaxAttempts > 0 {
-		delays = AssignRetryDelays(opts.MaxAttempts)
+	if !unlimited {
+		if opts.MaxAttempts > 0 {
+			delays = AssignRetryDelaysWithInterval(opts.MaxAttempts, opts.RetryIntervalSeconds)
+		} else if fixedRetryInterval > 0 {
+			delays = AssignRetryDelaysWithInterval(1+len(p.assignRetryDelays), opts.RetryIntervalSeconds)
+		}
 	}
 	phaseAttempts := 0
 	totalAttempts := 0
@@ -1542,7 +1582,9 @@ func (p *ColabOneProvider) assignRuntime(
 
 		var delay time.Duration
 		if unlimited {
-			if p.customRetryDelays && len(delays) > 0 {
+			if fixedRetryInterval > 0 {
+				delay = fixedRetryInterval
+			} else if p.customRetryDelays && len(delays) > 0 {
 				idx := attempt
 				if idx >= len(delays) {
 					idx = len(delays) - 1
@@ -3090,14 +3132,15 @@ func (p *ColabOneProvider) Start(
 	emitStage(notify, "正在分配 "+gpu)
 	started := unixFloat(p.now())
 	session, err := p.Allocate(ctx, gpu, AllocateOptions{
-		OnLog:             opts.OnLog,
-		OnStage:           notify,
-		CancelCh:          opts.CancelCh,
-		OnRetryState:      opts.OnRetryState,
-		AssignProxy:       strings.TrimSpace(opts.AssignProxy),
-		MaxAttempts:       opts.MaxAttempts,
-		UnlimitedAttempts: opts.UnlimitedAttempts,
-		KeepActive:        opts.KeepActive,
+		OnLog:                opts.OnLog,
+		OnStage:              notify,
+		CancelCh:             opts.CancelCh,
+		OnRetryState:         opts.OnRetryState,
+		AssignProxy:          strings.TrimSpace(opts.AssignProxy),
+		MaxAttempts:          opts.MaxAttempts,
+		UnlimitedAttempts:    opts.UnlimitedAttempts,
+		RetryIntervalSeconds: opts.RetryIntervalSeconds,
+		KeepActive:           opts.KeepActive,
 	})
 	if err != nil {
 		return rollback(err)

@@ -2339,6 +2339,28 @@ function translateSettingsSummaryPart(part: string, loc: ColabOneLocale): string
       "ko-KR": `할당 시도 상한: ${count}회`,
     }[loc];
   }
+  if (s === "重试间隔: 指数退避") {
+    return {
+      "zh-CN": s,
+      "en-US": "Retry interval: Exponential backoff",
+      "zh-TW": "重試間隔: 指數退避",
+      "zh-HK": "重試間隔: 指數退避",
+      "ja-JP": "リトライ間隔: 指数バックオフ",
+      "ko-KR": "재시도 간격: 지수 백오프",
+    }[loc];
+  }
+  const retryIntervalMatch = s.match(/^重试间隔:\s*固定 (\d+) 秒$/);
+  if (retryIntervalMatch) {
+    const seconds = retryIntervalMatch[1];
+    return {
+      "zh-CN": s,
+      "en-US": `Retry interval: Fixed ${seconds}s`,
+      "zh-TW": `重試間隔: 固定 ${seconds} 秒`,
+      "zh-HK": `重試間隔: 固定 ${seconds} 秒`,
+      "ja-JP": `リトライ間隔: 固定 ${seconds} 秒`,
+      "ko-KR": `재시도 간격: 고정 ${seconds}초`,
+    }[loc];
+  }
   if (s === "已更新 Hugging Face Token") {
     return {
       "zh-CN": s,

@@ -1,8 +1,11 @@
 import { describe, it, expect } from "vitest";
 import {
   COLABONE_ASSIGN_MAX_ATTEMPTS_UNLIMITED,
+  COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL,
   COLABONE_AUTO_API_MODEL_ID,
   COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS,
+  COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS,
+  COLABONE_DEFAULT_CUSTOM_ASSIGN_RETRY_INTERVAL_SECONDS,
   COLABONE_DEFAULT_FINITE_ASSIGN_MAX_ATTEMPTS,
   canColabOneLoadModel,
   colabOneModelApiId,
@@ -10,7 +13,10 @@ import {
   createColabOneSnapshot,
   evaluateColabOneRuntimeUpgrade,
   isColabOneAssignAttemptsUnlimited,
+  isColabOneAssignRetryIntervalExponential,
   normalizeColabOneAssignAttempts,
+  normalizeColabOneAssignRetryInterval,
+  normalizeColabOneCustomAssignRetryInterval,
   normalizeColabOneFiniteAssignAttempts,
   type ComfyStatus,
   type ModelSpec,
@@ -39,8 +45,13 @@ describe("createColabOneSnapshot shape", () => {
     expect(snap.settings.assign_max_attempts).toBe(
       COLABONE_ASSIGN_MAX_ATTEMPTS_UNLIMITED,
     );
+    expect(snap.settings.assign_retry_interval_seconds).toBe(
+      COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL,
+    );
     expect(COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS).toBe(0);
     expect(COLABONE_DEFAULT_FINITE_ASSIGN_MAX_ATTEMPTS).toBe(30);
+    expect(COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS).toBe(0);
+    expect(COLABONE_DEFAULT_CUSTOM_ASSIGN_RETRY_INTERVAL_SECONDS).toBe(10);
     expect(snap.notification_settings?.notify_gpu).toBe(true);
     expect(snap.notification_settings?.system.enabled).toBe(true);
     expect("conversations" in snap).toBe(false);
@@ -62,6 +73,22 @@ describe("createColabOneSnapshot shape", () => {
     expect(normalizeColabOneFiniteAssignAttempts(0)).toBe(1);
     expect(normalizeColabOneFiniteAssignAttempts(30.4)).toBe(30);
     expect(normalizeColabOneFiniteAssignAttempts(150)).toBe(100);
+  });
+
+  it("normalizes exponential (0) and custom fixed (1-300s) GPU allocation retry intervals", () => {
+    expect(isColabOneAssignRetryIntervalExponential(0)).toBe(true);
+    expect(isColabOneAssignRetryIntervalExponential(undefined)).toBe(true);
+    expect(isColabOneAssignRetryIntervalExponential(10)).toBe(false);
+
+    expect(normalizeColabOneAssignRetryInterval(0)).toBe(0);
+    expect(normalizeColabOneAssignRetryInterval(15)).toBe(15);
+    expect(normalizeColabOneAssignRetryInterval(999)).toBe(300);
+    expect(normalizeColabOneAssignRetryInterval(-5)).toBe(1);
+    expect(normalizeColabOneAssignRetryInterval("")).toBeNull();
+
+    expect(normalizeColabOneCustomAssignRetryInterval(0)).toBe(1);
+    expect(normalizeColabOneCustomAssignRetryInterval(12.6)).toBe(13);
+    expect(normalizeColabOneCustomAssignRetryInterval(600)).toBe(300);
   });
 
   it("supports ComfyUI runtime status, workflows, and outputs", () => {

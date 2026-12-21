@@ -99,6 +99,7 @@ describe("ColabOneSnapshot & ModelSpec defaults and library gating", () => {
       comfy_show_builtin_workflows: false,
       download_threads: 16,
       assign_max_attempts: 0,
+      assign_retry_interval_seconds: 0,
       assign_proxy_enabled: false,
       allow_share_host_ai_keys: false,
     });

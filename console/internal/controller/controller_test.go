@@ -1157,6 +1157,9 @@ func TestSettingsDefaultsMigrationsAndSecretIsolation(t *testing.T) {
 	if v, _ := asInt(freshSettings["assign_max_attempts"]); v != COLABONE_ASSIGN_MAX_ATTEMPTS_UNLIMITED {
 		t.Fatalf("expected fresh default assign_max_attempts=0 (unlimited), got %v", freshSettings["assign_max_attempts"])
 	}
+	if v, _ := asInt(freshSettings["assign_retry_interval_seconds"]); v != COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL {
+		t.Fatalf("expected fresh default assign_retry_interval_seconds=0 (exponential), got %v", freshSettings["assign_retry_interval_seconds"])
+	}
 	if _, hasPolicy := freshSettings["default_gpu_policy"]; hasPolicy {
 		t.Fatalf("internal default_gpu_policy must not be exposed in snapshot settings")
 	}
@@ -1227,8 +1230,9 @@ func TestSettingsDefaultsMigrationsAndSecretIsolation(t *testing.T) {
 		"idle_minutes":        3,
 		"idle_policy":         2,
 		"download_threads":    8,
-		"assign_max_attempts": 999,
-		"auto_drive":          false,
+		"assign_max_attempts":           999,
+		"assign_retry_interval_seconds": 999,
+		"auto_drive":                    false,
 		"max_cu":              5,
 	}
 	b, _ := json.Marshal(legacySettings)
@@ -1258,6 +1262,9 @@ func TestSettingsDefaultsMigrationsAndSecretIsolation(t *testing.T) {
 	}
 	if v, _ := asInt(settings["assign_max_attempts"]); v != COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS {
 		t.Fatalf("expected out-of-range assign_max_attempts reset to %d, got %v", COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS, settings["assign_max_attempts"])
+	}
+	if v, _ := asInt(settings["assign_retry_interval_seconds"]); v != COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS {
+		t.Fatalf("expected out-of-range assign_retry_interval_seconds reset to %d, got %v", COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS, settings["assign_retry_interval_seconds"])
 	}
 	if settings["auto_drive"] != true {
 		t.Fatalf("expected rclone_drive_policy migration auto_drive=true, got %v", settings["auto_drive"])
@@ -1297,14 +1304,24 @@ func TestSettingsDefaultsMigrationsAndSecretIsolation(t *testing.T) {
 	if _, err := ctrl.Command(context.Background(), "settings.save", map[string]any{"assign_max_attempts": 0}); err != nil {
 		t.Fatalf("expected assign_max_attempts=0 (unlimited) to succeed, got %v", err)
 	}
+	for _, badInterval := range []any{-1, -10, 301, 5.5, true, "15"} {
+		if _, err := ctrl.Command(context.Background(), "settings.save", map[string]any{"assign_retry_interval_seconds": badInterval}); err == nil || !strings.Contains(err.Error(), "1 至 300 秒") {
+			t.Fatalf("expected assign_retry_interval_seconds=%#v to fail with range error, got %v", badInterval, err)
+		}
+	}
+	// Saving 0 (exponential backoff) succeeds explicitly.
+	if _, err := ctrl.Command(context.Background(), "settings.save", map[string]any{"assign_retry_interval_seconds": 0}); err != nil {
+		t.Fatalf("expected assign_retry_interval_seconds=0 (exponential) to succeed, got %v", err)
+	}
 
 	// Save valid settings (including explicit T4 after migration) + HF token isolated from settings.json & snapshot.
 	res, err := ctrl.Command(context.Background(), "settings.save", map[string]any{
-		"gpu":                 "T4",
-		"idle_minutes":        45,
-		"download_threads":    32,
-		"assign_max_attempts": 32,
-		"hf_token":            "  hf_super_secret_token  ",
+		"gpu":                           "T4",
+		"idle_minutes":                  45,
+		"download_threads":              32,
+		"assign_max_attempts":           32,
+		"assign_retry_interval_seconds": 15,
+		"hf_token":                      "  hf_super_secret_token  ",
 	})
 	if err != nil || asMap(res)["ok"] != true {
 		t.Fatalf("settings.save failed: %v %#v", err, res)
@@ -1343,6 +1360,9 @@ func TestSettingsDefaultsMigrationsAndSecretIsolation(t *testing.T) {
 	}
 	if v, _ := asInt(rSettings["assign_max_attempts"]); v != 32 {
 		t.Fatalf("expected persisted assign_max_attempts=32, got %v", rSettings["assign_max_attempts"])
+	}
+	if v, _ := asInt(rSettings["assign_retry_interval_seconds"]); v != 15 {
+		t.Fatalf("expected persisted assign_retry_interval_seconds=15, got %v", rSettings["assign_retry_interval_seconds"])
 	}
 }
 
@@ -2646,6 +2666,9 @@ func TestStartBootTelemetryRetryCancelAndRollback(t *testing.T) {
 		if opts.MaxAttempts != 35 {
 			t.Errorf("expected custom assign_max_attempts=35 forwarded to provider.Start, got %d", opts.MaxAttempts)
 		}
+		if opts.RetryIntervalSeconds != 12 {
+			t.Errorf("expected custom assign_retry_interval_seconds=12 forwarded to provider.Start, got %d", opts.RetryIntervalSeconds)
+		}
 		notify("等待重试分配 " + gpu)
 		opts.OnRetryState(map[string]any{
 			"waiting_retry":  true,
@@ -2677,7 +2700,10 @@ func TestStartBootTelemetryRetryCancelAndRollback(t *testing.T) {
 		return map[string]any{"endpoint": "gpu-t4-ass1-boot"}, nil
 	}
 
-	if _, err := h.ctrl.Command(context.Background(), "settings.save", map[string]any{"assign_max_attempts": 35}); err != nil {
+	if _, err := h.ctrl.Command(context.Background(), "settings.save", map[string]any{
+		"assign_max_attempts":           35,
+		"assign_retry_interval_seconds": 12,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.ctrl.Command(context.Background(), "runtime.start", map[string]any{"gpu": "G4"}); err != nil {

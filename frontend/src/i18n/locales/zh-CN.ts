@@ -796,6 +796,10 @@ export const zhCNMessages = {
   "device.toastAssignMaxAttemptsSet": "已将 GPU 分配最大尝试次数设为 {count} 次",
   "device.toastAssignMaxAttemptsUnlimited":
     "已将 GPU 分配重试策略设为不限次数（直到成功）",
+  "device.toastAssignRetryIntervalExponential":
+    "已将 GPU 分配重试间隔设为指数退避（默认）",
+  "device.toastAssignRetryIntervalFixed":
+    "已将 GPU 分配重试间隔设为每 {seconds} 秒一次",
   "device.toastDefaultGpuSet": "已将默认 GPU 设为 {gpu}",
   "device.toastSettingsSaved": "设置已保存",
 
@@ -2595,9 +2599,19 @@ export const zhCNMessages = {
   "settings.assignRetryModeLimited": "限制最大次数",
   "settings.assignMaxAttemptsUnit": "次",
   "settings.assignMaxAttemptsUnlimitedDesc":
-    "算力紧张或请求繁忙时持续自动排队重试，直到成功分配出 GPU；采用指数退避（2 / 4 / 8 / 16 / 32 / 60 秒，封顶 60 秒），遇不可重试错误或手动取消时自动停止。",
+    "算力紧张或请求繁忙时持续自动排队重试，直到成功分配出 GPU；遇不可重试错误或手动取消时自动停止。",
   "settings.assignMaxAttemptsDesc":
-    "算力紧张或请求繁忙时自动排队重试的总尝试次数上限（1–100 次）。采用指数退避（2 / 4 / 8 / 16 / 32 / 60 秒，封顶 60 秒），遇不可重试错误或手动取消时立即停止；设为 1 次则不自动重试。",
+    "算力紧张或请求繁忙时自动排队重试的总尝试次数上限（1–100 次），遇不可重试错误或手动取消时立即停止；设为 1 次则不自动重试。",
+  "settings.assignRetryIntervalLabel": "重试间隔",
+  "settings.assignRetryIntervalModeAria": "GPU 分配重试间隔模式",
+  "settings.assignRetryIntervalAria": "GPU 分配自定义重试间隔（秒）",
+  "settings.assignRetryIntervalModeExponential": "指数退避（默认）",
+  "settings.assignRetryIntervalModeFixed": "自定义固定间隔",
+  "settings.assignRetryIntervalUnit": "秒",
+  "settings.assignRetryIntervalExponentialDesc":
+    "默认采用指数退避（2 / 4 / 8 / 16 / 32 / 60 秒，封顶 60 秒），兼顾排队效率与避免触发临时限流。",
+  "settings.assignRetryIntervalFixedDesc":
+    "每次分配失败后固定等待 {seconds} 秒再自动重试（1–300 秒）；间隔过短可能触发 Google 临时限流。",
   "settings.idleProtectionTitle": "空闲自动释放保护",
   "settings.idleProtectionDesc":
     "超过 {policy} 无操作或任务时自动释放远端资源；继续操作会重置倒计时，模型下载与装载、对外 API 推理及 ComfyUI 运行期间自动暂停倒计时。",

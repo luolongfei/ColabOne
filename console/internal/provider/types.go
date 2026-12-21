@@ -498,13 +498,14 @@ func parseFlexibleTime(raw json.RawMessage) *time.Time {
 
 // AllocateOptions configures a single GPU allocation attempt sequence.
 type AllocateOptions struct {
-	OnLog             LogFn
-	OnStage           StageFn
-	CancelCh          <-chan struct{}
-	OnRetryState      RetryStateFn
-	AssignProxy       string
-	MaxAttempts       int
-	UnlimitedAttempts bool
+	OnLog                LogFn
+	OnStage              StageFn
+	CancelCh             <-chan struct{}
+	OnRetryState         RetryStateFn
+	AssignProxy          string
+	MaxAttempts          int
+	UnlimitedAttempts    bool
+	RetryIntervalSeconds int
 	// KeepActive preserves the current active endpoint instead of switching to the newly allocated runtime.
 	KeepActive bool
 }
@@ -519,10 +520,11 @@ type StartOptions struct {
 	CancelCh     <-chan struct{}
 	OnRetryState RetryStateFn
 	// OnShareAllocation durably arms a share quota deadline before remote deployment.
-	OnShareAllocation func(endpoint string, aggregateRate float64) (float64, error)
-	AssignProxy       string
-	MaxAttempts       int
-	UnlimitedAttempts bool
+	OnShareAllocation    func(endpoint string, aggregateRate float64) (float64, error)
+	AssignProxy          string
+	MaxAttempts          int
+	UnlimitedAttempts    bool
+	RetryIntervalSeconds int
 }
 
 // ColabOneAssignProxySpec holds a validated and normalized allocation-only proxy specification.

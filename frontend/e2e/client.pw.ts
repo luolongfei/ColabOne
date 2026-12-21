@@ -173,6 +173,7 @@ async function mock(page: any, ready = false, path = "/") {
           comfy_show_builtin_workflows: true,
           download_threads: 16,
           assign_max_attempts: 30,
+          assign_retry_interval_seconds: 0,
         },
       };
       const calls: any[] = [];
@@ -876,6 +877,7 @@ async function mock(page: any, ready = false, path = "/") {
                 "comfy_show_builtin_workflows",
                 "download_threads",
                 "assign_max_attempts",
+                "assign_retry_interval_seconds",
               ]) {
                 if (payload && k in payload) state.settings[k] = payload[k];
               }
@@ -10088,6 +10090,84 @@ test("settings page customizes GPU allocation max attempts with 30 default and 1
     })
     .toContain(100);
   await expect(attemptsInput).toHaveValue("100");
+
+  // Retry interval defaults to exponential backoff (input hidden until custom fixed interval is selected)
+  const intervalRow = page.getByTestId("settings-assign-retry-interval-row");
+  await expect(intervalRow).toBeVisible();
+  const intervalModeSelect = page.getByTestId("settings-assign-retry-interval-mode-select");
+  await expect(intervalModeSelect).toContainText("指数退避（默认）");
+  const intervalInput = page.locator("#settings-assign-retry-interval");
+  await expect(intervalInput).toHaveCount(0);
+
+  // Switch to custom fixed interval -> saves default 10s and reveals seconds input
+  await intervalModeSelect.click();
+  await page.locator(".ant-select-item-option").filter({ hasText: "自定义固定间隔" }).click();
+  await expect(intervalInput).toBeVisible();
+  await expect(intervalInput).toHaveValue("10");
+  await expect
+    .poll(async () => {
+      const calls = await page.evaluate(() => (window as any).__calls);
+      return calls
+        .filter((c: any) => c.action === "settings.save")
+        .map((c: any) => c.payload?.assign_retry_interval_seconds);
+    })
+    .toContain(10);
+
+  // Enter custom seconds (15) and commit with Enter -> saves 15
+  await intervalInput.click();
+  await intervalInput.fill("15");
+  await intervalInput.press("Enter");
+  await expect
+    .poll(async () => {
+      const calls = await page.evaluate(() => (window as any).__calls);
+      return calls
+        .filter((c: any) => c.action === "settings.save")
+        .map((c: any) => c.payload?.assign_retry_interval_seconds);
+    })
+    .toContain(15);
+  await expect(intervalInput).toHaveValue("15");
+
+  // Step-up increments to 16
+  await intervalInput.hover();
+  const intervalStepUp = page.locator(".co-sr-retry-interval-input .ant-input-number-handler-up");
+  await expect(intervalStepUp).toBeVisible();
+  await intervalStepUp.click();
+  await expect
+    .poll(async () => {
+      const calls = await page.evaluate(() => (window as any).__calls);
+      return calls
+        .filter((c: any) => c.action === "settings.save")
+        .map((c: any) => c.payload?.assign_retry_interval_seconds);
+    })
+    .toContain(16);
+  await expect(intervalInput).toHaveValue("16");
+
+  // Out-of-range value clamps to 300 on blur
+  await intervalInput.click();
+  await intervalInput.fill("999");
+  await intervalInput.blur();
+  await expect
+    .poll(async () => {
+      const calls = await page.evaluate(() => (window as any).__calls);
+      return calls
+        .filter((c: any) => c.action === "settings.save")
+        .map((c: any) => c.payload?.assign_retry_interval_seconds);
+    })
+    .toContain(300);
+  await expect(intervalInput).toHaveValue("300");
+
+  // Switch back to exponential backoff -> saves 0 and hides seconds input
+  await intervalModeSelect.click();
+  await page.locator(".ant-select-item-option").filter({ hasText: "指数退避（默认）" }).click();
+  await expect(intervalInput).toHaveCount(0);
+  await expect
+    .poll(async () => {
+      const calls = await page.evaluate(() => (window as any).__calls);
+      return calls
+        .filter((c: any) => c.action === "settings.save")
+        .map((c: any) => c.payload?.assign_retry_interval_seconds);
+    })
+    .toContain(0);
 });
 
 test("displays human-friendly live and total task elapsed duration across ComfyUI banner, dock, outputs drawer, log drawer, and completion toast", async ({

@@ -4438,6 +4438,10 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 		assignMaxAttempts = COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS
 	}
 	unlimitedAssignAttempts := assignMaxAttempts == COLABONE_ASSIGN_MAX_ATTEMPTS_UNLIMITED
+	assignRetryIntervalSeconds, ok := asExactInt(c.settings["assign_retry_interval_seconds"])
+	if !ok || !isValidColabOneAssignRetryIntervalSeconds(assignRetryIntervalSeconds) {
+		assignRetryIntervalSeconds = COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS
+	}
 	c.mu.Unlock()
 
 	if !validColabOneGPUs[targetGPU] {
@@ -4866,17 +4870,18 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 	}
 	c.mu.Unlock()
 	remoteInfo, err := c.provider.Start(ctx, targetGPU, notify, ColabOneStartOptions{
-		CreateNew:         providerCreateNew,
-		KeepActive:        isShareStart,
-		RcloneConf:        rcloneConf,
-		AssignProxy:       activeAssignProxy,
-		MaxAttempts:       assignMaxAttempts,
-		UnlimitedAttempts: unlimitedAssignAttempts,
-		OnLog:             c.logFunc(),
-		OnTelemetry:       onBootTelemetry,
-		OnRetryState:      onRetryState,
-		OnShareAllocation: onShareAllocation,
-		CancelEvent:       c.startCancel,
+		CreateNew:            providerCreateNew,
+		KeepActive:           isShareStart,
+		RcloneConf:           rcloneConf,
+		AssignProxy:          activeAssignProxy,
+		MaxAttempts:          assignMaxAttempts,
+		UnlimitedAttempts:    unlimitedAssignAttempts,
+		RetryIntervalSeconds: assignRetryIntervalSeconds,
+		OnLog:                c.logFunc(),
+		OnTelemetry:          onBootTelemetry,
+		OnRetryState:         onRetryState,
+		OnShareAllocation:    onShareAllocation,
+		CancelEvent:          c.startCancel,
 	})
 	if err != nil {
 		return rollback(err)
@@ -6364,10 +6369,14 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 	if !ok || !isValidColabOneAssignMaxAttempts(curAssignMaxAttempts) {
 		curAssignMaxAttempts = COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS
 	}
+	curAssignRetryInterval, ok := asExactInt(c.settings["assign_retry_interval_seconds"])
+	if !ok || !isValidColabOneAssignRetryIntervalSeconds(curAssignRetryInterval) {
+		curAssignRetryInterval = COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS
+	}
 	c.mu.Unlock()
 
 	public := make(map[string]any)
-	for _, k := range []string{"gpu", "idle_minutes", "release_mode", "release_cu_limit", "auto_drive", "auto_start_public_api", "comfy_show_studio_tab", "comfy_show_live_tab", "comfy_show_builtin_workflows", "download_threads", "assign_max_attempts", "assign_proxy_enabled", "allow_share_host_ai_keys"} {
+	for _, k := range []string{"gpu", "idle_minutes", "release_mode", "release_cu_limit", "auto_drive", "auto_start_public_api", "comfy_show_studio_tab", "comfy_show_live_tab", "comfy_show_builtin_workflows", "download_threads", "assign_max_attempts", "assign_retry_interval_seconds", "assign_proxy_enabled", "allow_share_host_ai_keys"} {
 		if v, exists := payload[k]; exists {
 			public[k] = v
 		}
@@ -6444,6 +6453,18 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 	}
 	if _, exists := public["assign_max_attempts"]; exists {
 		public["assign_max_attempts"] = assignMaxAttemptsVal
+	}
+
+	rawAssignRetryInterval := any(curAssignRetryInterval)
+	if v, exists := public["assign_retry_interval_seconds"]; exists {
+		rawAssignRetryInterval = v
+	}
+	assignRetryIntervalVal, ok := asExactInt(rawAssignRetryInterval)
+	if !ok || !isValidColabOneAssignRetryIntervalSeconds(assignRetryIntervalVal) {
+		return nil, fmt.Errorf("GPU 分配重试间隔必须为 0（指数退避）或 %d 至 %d 秒之间", COLABONE_MIN_ASSIGN_RETRY_INTERVAL_SECONDS, COLABONE_MAX_ASSIGN_RETRY_INTERVAL_SECONDS)
+	}
+	if _, exists := public["assign_retry_interval_seconds"]; exists {
+		public["assign_retry_interval_seconds"] = assignRetryIntervalVal
 	}
 
 	if v, exists := public["auto_drive"]; exists {
@@ -6632,6 +6653,10 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 	if !ok || !isValidColabOneAssignMaxAttempts(snapAssignMaxAttempts) {
 		snapAssignMaxAttempts = COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS
 	}
+	snapAssignRetryInterval, ok := asExactInt(snapshotSettings["assign_retry_interval_seconds"])
+	if !ok || !isValidColabOneAssignRetryIntervalSeconds(snapAssignRetryInterval) {
+		snapAssignRetryInterval = COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS
+	}
 	releaseSummary := fmt.Sprintf("空闲释放: %d 分钟", snapIdle)
 	if snapMode == COLABONE_RELEASE_MODE_NEVER {
 		releaseSummary = "自动释放: 长期不释放"
@@ -6642,11 +6667,16 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 	if snapAssignMaxAttempts == COLABONE_ASSIGN_MAX_ATTEMPTS_UNLIMITED {
 		assignAttemptsSummary = "分配重试上限: 不限次数（直到成功）"
 	}
+	assignIntervalSummary := fmt.Sprintf("重试间隔: 固定 %d 秒", snapAssignRetryInterval)
+	if snapAssignRetryInterval == COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL {
+		assignIntervalSummary = "重试间隔: 指数退避"
+	}
 	summaryParts := []string{
 		fmt.Sprintf("默认 GPU: %s", asString(snapshotSettings["gpu"])),
 		releaseSummary,
 		fmt.Sprintf("下载并发: %d 线程", snapThreads),
 		assignAttemptsSummary,
+		assignIntervalSummary,
 	}
 	if hfToken != "" {
 		summaryParts = append(summaryParts, "已更新 Hugging Face Token")

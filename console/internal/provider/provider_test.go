@@ -1469,6 +1469,102 @@ func TestAllocateUnlimitedRetriesUntilSuccessAndCancel(t *testing.T) {
 	}
 }
 
+func TestAllocateCustomFixedRetryIntervalFiniteAndUnlimited(t *testing.T) {
+	// Helper schedule parity.
+	if got := AssignRetryDelayForAttemptWithInterval(3, 0); got != 16*time.Second {
+		t.Fatalf("AssignRetryDelayForAttemptWithInterval(3, 0) = %v, want 16s", got)
+	}
+	if got := AssignRetryDelayForAttemptWithInterval(3, 7); got != 7*time.Second {
+		t.Fatalf("AssignRetryDelayForAttemptWithInterval(3, 7) = %v, want 7s", got)
+	}
+	wantFixed := []time.Duration{7 * time.Second, 7 * time.Second, 7 * time.Second, 7 * time.Second}
+	if got := AssignRetryDelaysWithInterval(5, 7); !reflect.DeepEqual(got, wantFixed) {
+		t.Fatalf("AssignRetryDelaysWithInterval(5, 7) = %v, want %v", got, wantFixed)
+	}
+	if got := AssignRetryDelaysWithInterval(1, 7); len(got) != 0 {
+		t.Fatalf("AssignRetryDelaysWithInterval(1, 7) = %v, want empty", got)
+	}
+
+	// Finite attempts with custom fixed interval (5 attempts, 9s each).
+	finitePosts := 0
+	var finiteWaited []int
+	var finiteLogs []string
+	finiteClient := &fakeColabClient{
+		postAssign: func(ctx context.Context, nbh, token, variant, accel, shape string) (*Assignment, error) {
+			finitePosts++
+			return nil, &ColabRequestError{StatusCode: 503}
+		},
+	}
+	pFinite := NewColabOneProvider(ColabOneProviderConfig{
+		Vault:         newMemoryVault(),
+		ClientFactory: func(string) (ColabClient, error) { return finiteClient, nil },
+		SleepFn: func(ctx context.Context, d time.Duration) error {
+			finiteWaited = append(finiteWaited, int(d.Seconds()))
+			return nil
+		},
+	})
+	_, err := pFinite.Allocate(context.Background(), "G4", AllocateOptions{
+		MaxAttempts:          5,
+		RetryIntervalSeconds: 9,
+		OnLog:                func(msg, src, lvl string) { finiteLogs = append(finiteLogs, msg) },
+	})
+	if err == nil || finitePosts != 5 {
+		t.Fatalf("expected 5 failed attempts, posts=%d err=%v", finitePosts, err)
+	}
+	// 4 fixed 9s waits + 1 final 2s reconciliation pause before final GetAssignment.
+	wantFiniteWaited := []int{9, 9, 9, 9, 2}
+	if !reflect.DeepEqual(finiteWaited, wantFiniteWaited) {
+		t.Fatalf("finite fixed interval waits = %v, want %v", finiteWaited, wantFiniteWaited)
+	}
+	sawFixedLog := false
+	for _, msg := range finiteLogs {
+		if strings.Contains(msg, "9 秒后自动重试（第 5/5 次）") {
+			sawFixedLog = true
+		}
+	}
+	if !sawFixedLog {
+		t.Fatalf("expected 9s retry log in finite mode, got %v", finiteLogs)
+	}
+
+	// Unlimited attempts with custom fixed interval (succeeds on 6th attempt, 5 waits of 5s each).
+	unlimPosts := 0
+	var unlimWaited []int
+	unlimClient := &fakeColabClient{
+		postAssign: func(ctx context.Context, nbh, token, variant, accel, shape string) (*Assignment, error) {
+			unlimPosts++
+			if unlimPosts < 6 {
+				return nil, &ColabRequestError{StatusCode: 503}
+			}
+			return &Assignment{
+				Endpoint:         "gpu-g4-fixed-ok",
+				RuntimeProxyInfo: makeProxyInfo("gpu-g4-fixed-ok"),
+			}, nil
+		},
+	}
+	pUnlim := NewColabOneProvider(ColabOneProviderConfig{
+		Vault:         newMemoryVault(),
+		ClientFactory: func(string) (ColabClient, error) { return unlimClient, nil },
+		SleepFn: func(ctx context.Context, d time.Duration) error {
+			unlimWaited = append(unlimWaited, int(d.Seconds()))
+			return nil
+		},
+	})
+	sess, err := pUnlim.Allocate(context.Background(), "G4", AllocateOptions{
+		UnlimitedAttempts:    true,
+		RetryIntervalSeconds: 5,
+	})
+	if err != nil {
+		t.Fatalf("unlimited fixed-interval Allocate failed: %v", err)
+	}
+	if sess.Endpoint != "gpu-g4-fixed-ok" || unlimPosts != 6 {
+		t.Fatalf("unexpected unlimited fixed-interval result: ep=%s posts=%d", sess.Endpoint, unlimPosts)
+	}
+	wantUnlimWaited := []int{5, 5, 5, 5, 5}
+	if !reflect.DeepEqual(unlimWaited, wantUnlimWaited) {
+		t.Fatalf("unlimited fixed interval waits = %v, want %v", unlimWaited, wantUnlimWaited)
+	}
+}
+
 func TestAllocateEmitsBackoffWaitingRetryStateAndRecovers(t *testing.T) {
 	cancelCh := make(chan struct{})
 	postCalls := 0

@@ -1341,6 +1341,7 @@ func (c *ColabOneController) validateMigrationSettings(src *migration.ColabOneMi
 		"comfy_show_builtin_workflows":       false,
 		"download_threads":                   16,
 		"assign_max_attempts":                COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS,
+		"assign_retry_interval_seconds":      COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS,
 		"assign_proxy_enabled":               false,
 		"locale":                             "",
 		"idle_policy":                        3,
@@ -1393,6 +1394,9 @@ func (c *ColabOneController) validateMigrationSettings(src *migration.ColabOneMi
 				v = COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS
 			}
 			next["assign_max_attempts"] = v
+		}
+		if v, ok := asExactInt(raw["assign_retry_interval_seconds"]); ok && isValidColabOneAssignRetryIntervalSeconds(v) {
+			next["assign_retry_interval_seconds"] = v
 		}
 		if v, ok := isStrictBool(raw["assign_proxy_enabled"]); ok {
 			next["assign_proxy_enabled"] = v && hasProxyAfter

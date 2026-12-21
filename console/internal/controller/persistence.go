@@ -419,8 +419,9 @@ func (c *ColabOneController) loadSettings() {
 		"comfy_show_live_tab":          false,
 		"comfy_show_builtin_workflows": false,
 		"download_threads":             16,
-		"assign_max_attempts":    COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS,
-		"assign_proxy_enabled":   false,
+		"assign_max_attempts":           COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS,
+		"assign_retry_interval_seconds": COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS,
+		"assign_proxy_enabled":          false,
 		"locale":                 "",
 		"notifications":          notifier.DefaultConfig().PublicSettingsMap(),
 	}
@@ -441,6 +442,7 @@ func (c *ColabOneController) loadSettings() {
 				"comfy_show_builtin_workflows",
 				"download_threads",
 				"assign_max_attempts",
+				"assign_retry_interval_seconds",
 				"assign_proxy_enabled",
 				"idle_policy",
 				"rclone_drive_policy",
@@ -525,6 +527,13 @@ func (c *ColabOneController) loadSettings() {
 		c.settings["assign_max_attempts"] = COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS
 	} else {
 		c.settings["assign_max_attempts"] = maxAttempts
+	}
+
+	retryInterval, ok := asExactInt(c.settings["assign_retry_interval_seconds"])
+	if !ok || !isValidColabOneAssignRetryIntervalSeconds(retryInterval) {
+		c.settings["assign_retry_interval_seconds"] = COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS
+	} else {
+		c.settings["assign_retry_interval_seconds"] = retryInterval
 	}
 
 	// Migrate legacy 3-minute policy to the 30-minute idle auto-release default.
