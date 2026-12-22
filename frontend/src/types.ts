@@ -597,7 +597,56 @@ export interface ColabOneCompactionPolicy {
   trigger_pct: number;
 }
 
-export type ColabOneReasoningEffortMode = "auto" | "none" | "low" | "medium" | "high";
+export type ColabOneReasoningEffortPreset =
+  | "auto"
+  | "none"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
+export type ColabOneReasoningEffortMode = ColabOneReasoningEffortPreset | (string & {});
+
+export type ColabOneReasoningProfileMode =
+  | "numeric"
+  | "multi_tier"
+  | "binary"
+  | "fixed_on"
+  | "none_native"
+  | "generic";
+
+export interface ColabOneReasoningProfilePreset {
+  value: string;
+  numeric?: number;
+  label_kind?: "on" | string;
+}
+
+export interface ColabOneReasoningLevelDescriptor {
+  effort: string;
+  description: string;
+}
+
+export interface ColabOneReasoningProfile {
+  model_id?: string;
+  family: string;
+  mode: ColabOneReasoningProfileMode;
+  source: "chat_template" | "model_family" | "generic" | string;
+  supports_disable: boolean;
+  supports_numeric: boolean;
+  numeric_min: number;
+  numeric_max: number;
+  numeric_default: number;
+  default_effort: string;
+  presets: ColabOneReasoningProfilePreset[];
+  supported_efforts: string[];
+  supported_reasoning_levels?: ColabOneReasoningLevelDescriptor[];
+  template_effort_key: string;
+  template_toggle_key: string;
+  rejects_medium: boolean;
+  model_label?: string;
+  llm_engine?: string | null;
+}
 
 export interface ColabOneReasoningPolicy {
   default_effort: ColabOneReasoningEffortMode;
@@ -707,6 +756,7 @@ export interface PublicAPIStatus {
   avg_tokens_per_second?: number | null;
   compaction_policy?: ColabOneCompactionPolicy;
   reasoning_policy?: ColabOneReasoningPolicy;
+  reasoning_profile?: ColabOneReasoningProfile;
   compaction_stats?: ColabOneCompactionStats;
   recent_requests?: PublicAPIRequestMetric[];
 }
@@ -1490,6 +1540,7 @@ export interface ColabOneSnapshot {
     reasoning_default_effort?: ColabOneReasoningEffortMode;
     reasoning_override_client?: boolean;
     supports_reasoning_policy?: boolean;
+    supports_reasoning_policy_v2?: boolean;
   };
   comfy_canvas_settings?: {
     mode: "named";

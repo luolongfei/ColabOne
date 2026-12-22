@@ -764,26 +764,71 @@ func TestColabOneReasoningPolicyNormalizeAndValidate(t *testing.T) {
 	if pNorm.DefaultEffort != ReasoningEffortLow || pNorm.OverrideClient {
 		t.Fatalf("unexpected normalized reasoning policy: %+v", pNorm)
 	}
-	pFallback := NormalizeReasoningPolicy("xhigh", "false")
+	pNum := NormalizeReasoningPolicy("085", false)
+	if pNum.DefaultEffort != "85" || pNum.OverrideClient {
+		t.Fatalf("expected canonical numeric effort '85', got %+v", pNum)
+	}
+	pFallback := NormalizeReasoningPolicy("bad value!", "false")
 	if pFallback.DefaultEffort != ReasoningEffortHigh || !pFallback.OverrideClient {
 		t.Fatalf("expected fallback defaults for invalid persisted values, got %+v", pFallback)
 	}
 
-	okPol, err := ValidateReasoningPolicy(map[string]any{
-		"default_effort":  " None ",
-		"override_client": true,
-	})
-	if err != nil || okPol.DefaultEffort != ReasoningEffortNone || !okPol.OverrideClient {
-		t.Fatalf("ValidateReasoningPolicy valid failed: %+v, %v", okPol, err)
+	validCases := []struct {
+		raw      map[string]any
+		wantEff  string
+		wantOver bool
+	}{
+		{map[string]any{"default_effort": " None ", "override_client": true}, ReasoningEffortNone, true},
+		{map[string]any{"default_effort": "0", "override_client": false}, ReasoningEffortNone, false},
+		{map[string]any{"default_effort": "xhigh", "override_client": false}, ReasoningEffortXHigh, false},
+		{map[string]any{"default_effort": "MAX", "override_client": true}, ReasoningEffortMax, true},
+		{map[string]any{"default_effort": "minimal", "override_client": false}, ReasoningEffortMinimal, false},
+		{map[string]any{"default_effort": "62", "override_client": true}, "62", true},
+		{map[string]any{"default_effort": 85, "override_client": true}, "85", true},
+		{map[string]any{"default_effort": float64(100), "override_client": false}, "100", false},
+		{map[string]any{"default_effort": "think_hard", "override_client": true}, "think_hard", true},
 	}
+	for _, tc := range validCases {
+		okPol, err := ValidateReasoningPolicy(tc.raw)
+		if err != nil || okPol.DefaultEffort != tc.wantEff || okPol.OverrideClient != tc.wantOver {
+			t.Fatalf("ValidateReasoningPolicy(%#v) = (%+v, %v), want (%q, %v)", tc.raw, okPol, err, tc.wantEff, tc.wantOver)
+		}
+	}
+
 	for _, bad := range []map[string]any{
-		{"default_effort": "xhigh"},
+		{"default_effort": ""},
+		{"default_effort": "101"},
+		{"default_effort": "-5"},
 		{"default_effort": 123},
+		{"default_effort": 1.5},
+		{"default_effort": true},
+		{"default_effort": "bad value!"},
+		{"default_effort": "99abc"},
 		{"override_client": "true"},
 		{"override_client": 1},
 	} {
 		if _, err := ValidateReasoningPolicy(bad); err == nil {
 			t.Fatalf("expected ValidateReasoningPolicy error for %#v", bad)
+		}
+	}
+
+	legacyCases := map[string]string{
+		"auto":       "auto",
+		"none":       "none",
+		"minimal":    "low",
+		"low":        "low",
+		"medium":     "medium",
+		"high":       "high",
+		"xhigh":      "high",
+		"max":        "high",
+		"25":         "low",
+		"55":         "medium",
+		"85":         "high",
+		"think_hard": "high",
+	}
+	for input, want := range legacyCases {
+		if got := LegacyWireReasoningEffort(input); got != want {
+			t.Fatalf("LegacyWireReasoningEffort(%q) = %q, want %q", input, got, want)
 		}
 	}
 }

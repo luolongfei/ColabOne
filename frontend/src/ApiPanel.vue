@@ -73,6 +73,17 @@ import {
   resolveSpeedSummary,
 } from "./apiSpeed";
 import { formatColabOneCULimitValue, formatIdlePolicyLabel } from "./billing";
+import {
+  COLABONE_REASONING_NUMERIC_MAX,
+  COLABONE_REASONING_NUMERIC_MIN,
+  colabOneEffortToCodexLevel,
+  colabOneLegacyWireEffort,
+  colabOneReasoningEffortToInt,
+  describeColabOneAdaptedWire,
+  isColabOneLegacyWireEffort,
+  parseColabOneReasoningEffort,
+  resolveColabOneReasoningProfile,
+} from "./reasoningProfile";
 import { t, tb } from "./i18n";
 import {
   COLABONE_AUTO_API_MODEL_ID,
@@ -164,6 +175,14 @@ const reasoningDefaultEffort = ref<ColabOneReasoningEffortMode>(
 const reasoningOverrideClient = ref<boolean>(
   props.state.api_settings?.reasoning_override_client ?? true,
 );
+const reasoningCustomOpen = ref(false);
+const reasoningCustomDirty = ref(false);
+const reasoningCustomDraft = ref(
+  props.state.api_settings?.reasoning_default_effort || "high",
+);
+const reasoningCustomError = ref("");
+const reasoningSliderDragging = ref(false);
+const reasoningSliderDraft = ref<number>(75);
 const savingReasoningPolicy = ref(false);
 let pendingReasoningPolicy: {
   defaultEffort: ColabOneReasoningEffortMode;
@@ -223,6 +242,13 @@ watch(
     if (!savingReasoningPolicy.value) {
       if (next.reasoning_default_effort) {
         reasoningDefaultEffort.value = next.reasoning_default_effort;
+        if (
+          !reasoningSliderDragging.value &&
+          !reasoningCustomOpen.value &&
+          !reasoningCustomDirty.value
+        ) {
+          reasoningCustomDraft.value = next.reasoning_default_effort;
+        }
       }
       if (typeof next.reasoning_override_client === "boolean") {
         reasoningOverrideClient.value = next.reasoning_override_client;
@@ -431,6 +457,12 @@ watch(
     if (blocked) compactionSliderDragging.value = false;
   },
 );
+watch(
+  () => props.loading || savingReasoningPolicy.value,
+  (blocked) => {
+    if (blocked) reasoningSliderDragging.value = false;
+  },
+);
 
 const compactionModeOptions = computed<
   { value: ColabOneCompactionMode; label: string }[]
@@ -447,23 +479,154 @@ const supportsReasoningPolicy = computed(() => {
   if (props.state.api_settings?.supports_reasoning_policy) return true;
   return (props.state.runtime.capabilities || []).includes("public_api_reasoning_policy");
 });
-const reasoningEffortOptions = computed<
-  { value: ColabOneReasoningEffortMode; label: string }[]
->(() => [
-  { value: "auto", label: t("api.reasoningModeAuto") },
-  { value: "none", label: t("api.reasoningModeNone") },
-  { value: "low", label: t("api.reasoningModeLow") },
-  { value: "medium", label: t("api.reasoningModeMedium") },
-  { value: "high", label: t("api.reasoningModeHigh") },
+const supportsReasoningPolicyV2 = computed(() => {
+  if (props.state.api_settings?.supports_reasoning_policy_v2) return true;
+  return (props.state.runtime.capabilities || []).includes(
+    "public_api_reasoning_policy_v2",
+  );
+});
+const activeReasoningProfile = computed(() =>
+  resolveColabOneReasoningProfile(model.value, api.value?.reasoning_profile),
+);
+const reasoningProfileBadge = computed(() => {
+  switch (activeReasoningProfile.value.mode) {
+    case "numeric":
+      return t("api.reasoningProfileNumeric");
+    case "multi_tier":
+      return t("api.reasoningProfileMultiTier");
+    case "binary":
+      return t("api.reasoningProfileBinary");
+    case "fixed_on":
+      return t("api.reasoningProfileFixedOn");
+    case "none_native":
+      return t("api.reasoningProfileNoneNative");
+    default:
+      return t("api.reasoningProfileGeneric");
+  }
+});
+const reasoningPresetLabel = (
+  value: string,
+  labelKind?: string,
+): string => {
+  if (labelKind === "on") return t("api.reasoningModeOn");
+  switch (value) {
+    case "auto":
+      return t("api.reasoningModeAuto");
+    case "none":
+      return t("api.reasoningModeNone");
+    case "minimal":
+      return t("api.reasoningModeMinimal");
+    case "low":
+      return t("api.reasoningModeLow");
+    case "medium":
+      return t("api.reasoningModeMedium");
+    case "high":
+      return t("api.reasoningModeHigh");
+    case "xhigh":
+      return t("api.reasoningModeXHigh");
+    case "max":
+      return t("api.reasoningModeMax");
+    default:
+      return value;
+  }
+};
+const reasoningPresetValues = computed(
+  () => new Set(activeReasoningProfile.value.presets.map((p) => p.value)),
+);
+const reasoningEffortOptions = computed<{ value: string; label: string }[]>(() => [
+  ...activeReasoningProfile.value.presets.map((preset) => ({
+    value: preset.value,
+    label: reasoningPresetLabel(preset.value, preset.label_kind),
+  })),
+  { value: "__custom__", label: t("api.reasoningModeCustom") },
 ]);
+const BINARY_ACTIVE_PRESETS = new Set([
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+const reasoningSegmentedValue = computed<string>(() => {
+  if (reasoningCustomOpen.value) return "__custom__";
+  const cur = reasoningDefaultEffort.value;
+  if (reasoningPresetValues.value.has(cur)) return cur;
+  if (activeReasoningProfile.value.mode === "binary" && BINARY_ACTIVE_PRESETS.has(cur)) {
+    return "high";
+  }
+  return "__custom__";
+});
+const showReasoningCustomPanel = computed(
+  () => reasoningSegmentedValue.value === "__custom__",
+);
+const reasoningQuickChips = computed<string[]>(() =>
+  activeReasoningProfile.value.supports_numeric
+    ? ["25", "50", "62", "75", "90", "100"]
+    : ["minimal", "low", "medium", "high", "xhigh", "max"],
+);
+const reasoningNumericFromEffort = (effort: string): number => {
+  const exact = colabOneReasoningEffortToInt(effort);
+  if (exact !== null) return exact;
+  switch (effort) {
+    case "minimal":
+      return 25;
+    case "low":
+      return 50;
+    case "medium":
+      return 62;
+    case "high":
+      return 75;
+    case "xhigh":
+      return 90;
+    case "max":
+      return 100;
+    default:
+      return activeReasoningProfile.value.numeric_default || 75;
+  }
+};
+watch(
+  [reasoningDefaultEffort, () => activeReasoningProfile.value.numeric_default],
+  ([effort]) => {
+    if (!reasoningSliderDragging.value) {
+      reasoningSliderDraft.value = reasoningNumericFromEffort(effort);
+    }
+  },
+  { immediate: true },
+);
+const reasoningWirePreview = computed(() =>
+  describeColabOneAdaptedWire(
+    reasoningDefaultEffort.value,
+    activeReasoningProfile.value,
+  ),
+);
+const showReasoningLegacyV2Hint = computed(
+  () =>
+    ready.value &&
+    supportsReasoningPolicy.value &&
+    !supportsReasoningPolicyV2.value &&
+    !isColabOneLegacyWireEffort(reasoningDefaultEffort.value),
+);
+const reasoningLegacyV2Mapped = computed(() =>
+  colabOneLegacyWireEffort(reasoningDefaultEffort.value),
+);
 const reasoningModeDescription = computed(() => {
   if (reasoningDefaultEffort.value === "auto") return t("api.reasoningModeAutoDesc");
   if (reasoningOverrideClient.value) return t("api.reasoningModeOverrideDesc");
   return t("api.reasoningModeFallbackDesc");
 });
-const effectiveCodexReasoningEffort = computed(() =>
-  reasoningDefaultEffort.value === "auto" ? "medium" : reasoningDefaultEffort.value,
-);
+const effectiveCodexReasoningEffort = computed(() => {
+  const fallback = activeReasoningProfile.value.default_effort || "medium";
+  const target =
+    reasoningDefaultEffort.value === "auto"
+      ? fallback
+      : reasoningDefaultEffort.value;
+  return colabOneEffortToCodexLevel(
+    target,
+    "medium",
+    activeReasoningProfile.value,
+  );
+});
 const compactionStats = computed(() => api.value?.compaction_stats || null);
 const compactionTriggerEstimatedTokens = computed(() => {
   const ctx = activeContextTokens.value;
@@ -770,10 +933,90 @@ async function persistReasoningPolicy(
 }
 
 function onReasoningEffortChange(val: string | number) {
-  const nextEffort: ColabOneReasoningEffortMode =
-    val === "none" || val === "low" || val === "medium" || val === "high"
-      ? val
-      : "auto";
+  const chosen = String(val || "").trim();
+  if (chosen === "__custom__") {
+    reasoningCustomOpen.value = true;
+    reasoningCustomDirty.value = false;
+    reasoningCustomError.value = "";
+    const cur = reasoningDefaultEffort.value;
+    if (cur && cur !== "auto" && cur !== "none") {
+      reasoningCustomDraft.value = cur;
+    } else if (activeReasoningProfile.value.supports_numeric) {
+      reasoningCustomDraft.value = String(
+        activeReasoningProfile.value.numeric_default || 75,
+      );
+    } else {
+      reasoningCustomDraft.value =
+        activeReasoningProfile.value.default_effort || "high";
+    }
+    reasoningSliderDraft.value = reasoningNumericFromEffort(
+      reasoningCustomDraft.value,
+    );
+    return;
+  }
+  const parsed = parseColabOneReasoningEffort(chosen, true) || "auto";
+  reasoningCustomOpen.value = false;
+  reasoningCustomDirty.value = false;
+  reasoningCustomError.value = "";
+  reasoningCustomDraft.value = parsed;
+  if (parsed === reasoningDefaultEffort.value) return;
+  void persistReasoningPolicy(parsed, reasoningOverrideClient.value);
+}
+
+function applyCustomReasoningEffort() {
+  const parsed = parseColabOneReasoningEffort(reasoningCustomDraft.value, true);
+  if (!parsed) {
+    reasoningCustomError.value = t("api.reasoningCustomInvalid");
+    return;
+  }
+  reasoningCustomDirty.value = false;
+  reasoningCustomError.value = "";
+  reasoningCustomDraft.value = parsed;
+  if (reasoningPresetValues.value.has(parsed)) {
+    reasoningCustomOpen.value = false;
+  }
+  if (parsed === reasoningDefaultEffort.value) return;
+  void persistReasoningPolicy(parsed, reasoningOverrideClient.value);
+}
+
+function onReasoningQuickChipClick(chip: string) {
+  const parsed = parseColabOneReasoningEffort(chip, true);
+  if (!parsed) return;
+  reasoningCustomDirty.value = false;
+  reasoningCustomError.value = "";
+  reasoningCustomDraft.value = parsed;
+  reasoningSliderDraft.value = reasoningNumericFromEffort(parsed);
+  if (parsed === reasoningDefaultEffort.value) return;
+  void persistReasoningPolicy(parsed, reasoningOverrideClient.value);
+}
+
+function onReasoningSliderChange(val: number | [number, number]) {
+  const numeric = Array.isArray(val) ? val[0] : val;
+  if (typeof numeric !== "number" || !Number.isFinite(numeric)) return;
+  const clamped = Math.max(
+    COLABONE_REASONING_NUMERIC_MIN,
+    Math.min(COLABONE_REASONING_NUMERIC_MAX, Math.round(numeric)),
+  );
+  reasoningSliderDragging.value = true;
+  reasoningCustomDirty.value = false;
+  reasoningSliderDraft.value = clamped;
+  reasoningCustomDraft.value = String(clamped);
+  reasoningCustomError.value = "";
+}
+
+function onReasoningSliderAfterChange() {
+  // Ignore spurious VcSlider.onEnd() emissions when no @change occurred since the last commit.
+  if (!reasoningSliderDragging.value) return;
+  const clamped = Math.max(
+    COLABONE_REASONING_NUMERIC_MIN,
+    Math.min(COLABONE_REASONING_NUMERIC_MAX, Math.round(reasoningSliderDraft.value)),
+  );
+  reasoningSliderDragging.value = false;
+  reasoningCustomDirty.value = false;
+  const nextEffort = String(clamped);
+  reasoningSliderDraft.value = clamped;
+  reasoningCustomDraft.value = nextEffort;
+  reasoningCustomError.value = "";
   if (nextEffort === reasoningDefaultEffort.value) return;
   void persistReasoningPolicy(nextEffort, reasoningOverrideClient.value);
 }
@@ -856,13 +1099,27 @@ const codexCatalogJson = computed(() => {
   const ctx = activeContextTokens.value;
   const compactLimit = codexCompactTokenLimit.value;
   const truncationLimit = Math.min(10000, Math.max(1024, Math.floor(ctx / 4)));
-  const reasoningLevels = [
-    { effort: "none", description: "No reasoning" },
-    { effort: "low", description: "Light reasoning" },
-    { effort: "medium", description: "Balanced reasoning" },
-    { effort: "high", description: "Deep reasoning" },
-    { effort: "xhigh", description: "Maximum reasoning" },
-  ];
+  const codexAllowedEfforts = new Set([
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+  ]);
+  const profileLevels = (
+    activeReasoningProfile.value.supported_reasoning_levels || []
+  ).filter((item) => codexAllowedEfforts.has(item.effort));
+  const reasoningLevels =
+    profileLevels.length > 0
+      ? profileLevels
+      : [
+          { effort: "none", description: "No reasoning" },
+          { effort: "low", description: "Light reasoning" },
+          { effort: "medium", description: "Balanced reasoning" },
+          { effort: "high", description: "Deep reasoning" },
+          { effort: "xhigh", description: "Maximum reasoning" },
+        ];
   const buildEntry = (
     slug: string,
     displayName: string,
@@ -2032,27 +2289,139 @@ onUnmounted(() => {
                 <PhBrain :size="14" weight="duotone" />
                 <span>{{ t("api.reasoningTitle") }}</span>
               </span>
-              <span
-                v-if="reasoningDefaultEffort !== 'auto'"
-                class="co-compaction-stats-pill"
-              >
-                {{
-                  reasoningOverrideClient
-                    ? t("api.reasoningBadgeOverride")
-                    : t("api.reasoningBadgeFallback")
-                }}
-              </span>
+              <div class="co-reasoning-badges">
+                <span class="co-reasoning-profile-pill">
+                  {{ reasoningProfileBadge }}
+                </span>
+                <span
+                  v-if="reasoningDefaultEffort !== 'auto'"
+                  class="co-compaction-stats-pill"
+                >
+                  {{
+                    reasoningOverrideClient
+                      ? t("api.reasoningBadgeOverride")
+                      : t("api.reasoningBadgeFallback")
+                  }}
+                </span>
+              </div>
             </div>
 
             <ASegmented
+              class="co-reasoning-segmented"
               size="small"
               block
-              :value="reasoningDefaultEffort"
+              :value="reasoningSegmentedValue"
               :options="reasoningEffortOptions"
               :disabled="props.loading || savingReasoningPolicy"
               :aria-label="t('api.reasoningModeAria')"
               @change="onReasoningEffortChange"
             />
+
+            <div
+              v-if="showReasoningCustomPanel"
+              class="co-reasoning-custom-panel"
+            >
+              <div
+                v-if="activeReasoningProfile.supports_numeric"
+                class="co-reasoning-slider-block"
+              >
+                <div class="co-compaction-slider-head">
+                  <span class="co-field-label">{{
+                    t("api.reasoningCustomSliderLabel")
+                  }}</span>
+                  <span class="co-compaction-slider-val co-mono">
+                    {{ reasoningSliderDraft }}
+                  </span>
+                </div>
+                <ASlider
+                  :value="reasoningSliderDraft"
+                  :min="COLABONE_REASONING_NUMERIC_MIN"
+                  :max="COLABONE_REASONING_NUMERIC_MAX"
+                  :step="1"
+                  :disabled="props.loading || savingReasoningPolicy"
+                  :tooltip-open="false"
+                  :aria-label="t('api.reasoningCustomSliderAria')"
+                  @change="onReasoningSliderChange"
+                  @after-change="onReasoningSliderAfterChange"
+                />
+              </div>
+
+              <div class="co-reasoning-input-row">
+                <AInput
+                  v-model:value="reasoningCustomDraft"
+                  size="small"
+                  class="co-mono"
+                  :maxlength="32"
+                  :disabled="props.loading || savingReasoningPolicy"
+                  :placeholder="t('api.reasoningCustomPlaceholder')"
+                  :aria-label="t('api.reasoningCustomInputAria')"
+                  @input="
+                    reasoningCustomDirty = true;
+                    reasoningCustomError = '';
+                  "
+                  @press-enter="applyCustomReasoningEffort"
+                />
+                <AButton
+                  size="small"
+                  type="primary"
+                  :loading="savingReasoningPolicy"
+                  :disabled="props.loading || !reasoningCustomDraft.trim()"
+                  @click="applyCustomReasoningEffort"
+                >
+                  {{ t("api.reasoningCustomApply") }}
+                </AButton>
+              </div>
+
+              <div class="co-reasoning-chips">
+                <button
+                  v-for="chip in reasoningQuickChips"
+                  :key="chip"
+                  type="button"
+                  class="co-reasoning-chip co-mono"
+                  :class="{ 'is-active': reasoningDefaultEffort === chip }"
+                  :disabled="props.loading || savingReasoningPolicy"
+                  @click="onReasoningQuickChipClick(chip)"
+                >
+                  {{ chip }}
+                </button>
+              </div>
+
+              <p
+                v-if="reasoningCustomError"
+                class="co-field-help co-reasoning-custom-error"
+              >
+                {{ reasoningCustomError }}
+              </p>
+            </div>
+
+            <p
+              v-if="reasoningWirePreview.kind === 'fixed_on_notice'"
+              class="co-field-help co-reasoning-wire-hint"
+            >
+              {{ t("api.reasoningWireFixedOn") }}
+            </p>
+            <p
+              v-else-if="reasoningWirePreview.kind === 'none_native_notice'"
+              class="co-field-help co-reasoning-wire-hint"
+            >
+              {{ t("api.reasoningWireNoneNative") }}
+            </p>
+            <p
+              v-else-if="reasoningWirePreview.wireExpr"
+              class="co-field-help co-reasoning-wire-hint"
+            >
+              <span>{{
+                reasoningWirePreview.kind === "off"
+                  ? t("api.reasoningWireOff")
+                  : reasoningWirePreview.kind === "binary_on"
+                    ? t("api.reasoningWireBinaryOn")
+                    : reasoningWirePreview.kind === "tier_mapped" ||
+                        reasoningWirePreview.kind === "numeric_mapped"
+                      ? t("api.reasoningWireRemapped")
+                      : t("api.reasoningWireApplied")
+              }}</span>
+              <code>{{ reasoningWirePreview.wireExpr }}</code>
+            </p>
 
             <p class="co-field-help co-reasoning-desc">
               {{ reasoningModeDescription }}
@@ -2082,6 +2451,12 @@ onUnmounted(() => {
               class="co-field-help co-compaction-legacy-hint"
             >
               {{ t("api.reasoningLegacyHint") }}
+            </p>
+            <p
+              v-else-if="showReasoningLegacyV2Hint"
+              class="co-field-help co-compaction-legacy-hint"
+            >
+              {{ t("api.reasoningLegacyV2Hint", { mapped: reasoningLegacyV2Mapped }) }}
             </p>
           </section>
         </div>
@@ -3748,6 +4123,114 @@ onUnmounted(() => {
 .co-reasoning-desc {
   margin: 0;
   line-height: 1.5;
+}
+
+.co-reasoning-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.co-reasoning-profile-pill {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--co-accent);
+  background: color-mix(in srgb, var(--co-accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--co-accent) 28%, transparent);
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.co-reasoning-segmented :deep(.ant-segmented-item-label) {
+  padding-inline: 6px;
+  font-size: 12px;
+}
+
+.co-reasoning-custom-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: var(--co-radius-md);
+  background: var(--co-surface-2);
+  border: 1px solid var(--co-border);
+}
+
+.co-reasoning-slider-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.co-reasoning-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.co-reasoning-chips {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.co-reasoning-chip {
+  border: 1px solid var(--co-border);
+  background: var(--co-surface-1, transparent);
+  color: var(--co-muted);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    color 0.15s ease,
+    background-color 0.15s ease;
+}
+
+.co-reasoning-chip:hover:not(:disabled) {
+  border-color: var(--co-accent);
+  color: var(--co-ink);
+}
+
+.co-reasoning-chip.is-active {
+  border-color: var(--co-accent);
+  color: var(--co-accent);
+  background: color-mix(in srgb, var(--co-accent) 14%, transparent);
+  font-weight: 600;
+}
+
+.co-reasoning-chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.co-reasoning-custom-error {
+  margin: 0;
+  color: var(--co-danger-text);
+  font-size: 11.5px;
+}
+
+.co-reasoning-wire-hint {
+  margin: 0;
+  line-height: 1.45;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.co-reasoning-wire-hint code {
+  font-size: 11.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--co-surface-2);
+  border: 1px solid var(--co-border);
+  color: var(--co-ink);
 }
 
 .co-reasoning-override-row {

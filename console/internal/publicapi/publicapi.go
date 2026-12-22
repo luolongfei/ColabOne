@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -36,13 +37,18 @@ const (
 	DefaultCompactionTrigger = 75
 
 	// Reasoning effort policy defaults mirrored with common/public_api.py.
-	ReasoningEffortAuto      = "auto"
-	ReasoningEffortNone      = "none"
-	ReasoningEffortLow       = "low"
-	ReasoningEffortMedium    = "medium"
-	ReasoningEffortHigh      = "high"
-	DefaultReasoningEffort   = ReasoningEffortHigh
-	DefaultReasoningOverride = true
+	ReasoningEffortAuto       = "auto"
+	ReasoningEffortNone       = "none"
+	ReasoningEffortMinimal    = "minimal"
+	ReasoningEffortLow        = "low"
+	ReasoningEffortMedium     = "medium"
+	ReasoningEffortHigh       = "high"
+	ReasoningEffortXHigh      = "xhigh"
+	ReasoningEffortMax        = "max"
+	ReasoningEffortNumericMin = 1
+	ReasoningEffortNumericMax = 100
+	DefaultReasoningEffort    = ReasoningEffortHigh
+	DefaultReasoningOverride  = true
 )
 
 // Exact user-facing Chinese error messages preserved for frontend i18n parity.
@@ -54,15 +60,17 @@ var (
 	ErrAPIKeyInvalid            = errors.New("API Key 格式无效")
 	ErrCompactionModeInvalid    = errors.New("压缩策略无效，仅支持 auto、prune_only 或 off")
 	ErrCompactionTriggerInvalid = errors.New("触发水位无效，必须在 55% 至 90% 之间")
-	ErrReasoningEffortInvalid   = errors.New("默认思考程度无效，仅支持 auto、none、low、medium 或 high")
+	ErrReasoningEffortInvalid   = errors.New("默认思考程度无效，请填写预设档位（auto、none、minimal、low、medium、high、xhigh、max）、1 至 100 的整数或自定义英文标识")
 	ErrReasoningOverrideInvalid = errors.New("强制覆盖开关必须为布尔值")
 )
 
 var (
-	colabOneTunnelTokenRe   = regexp.MustCompile(`eyJ[A-Za-z0-9_+/=-]{20,}`)
-	colabOnePublicHostRe    = regexp.MustCompile(`^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$`)
-	colabOneAPIKeyRe        = regexp.MustCompile(`^co_[a-zA-Z0-9_-]{40,100}$`)
-	colabOneBase64Replacer  = strings.NewReplacer("-", "+", "_", "/")
+	colabOneTunnelTokenRe      = regexp.MustCompile(`eyJ[A-Za-z0-9_+/=-]{20,}`)
+	colabOnePublicHostRe       = regexp.MustCompile(`^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$`)
+	colabOneAPIKeyRe           = regexp.MustCompile(`^co_[a-zA-Z0-9_-]{40,100}$`)
+	colabOneCustomReasoningRe  = regexp.MustCompile(`^[a-z][a-z0-9._-]{0,31}$`)
+	colabOneDigitsOnlyRe       = regexp.MustCompile(`^[0-9]+$`)
+	colabOneBase64Replacer     = strings.NewReplacer("-", "+", "_", "/")
 	colabOneBlockedSuffixes = []string{
 		".localhost",
 		".local",
@@ -434,15 +442,127 @@ type ColabOneReasoningPolicy struct {
 	OverrideClient bool   `json:"override_client"`
 }
 
+// ParseReasoningEffort validates and canonicalizes a preset tier, 0..100 integer, or custom effort identifier.
+func ParseReasoningEffort(raw any) (string, bool) {
+	if raw == nil {
+		return "", false
+	}
+	switch v := raw.(type) {
+	case bool:
+		return "", false
+	case int:
+		if v == 0 {
+			return ReasoningEffortNone, true
+		}
+		if v >= ReasoningEffortNumericMin && v <= ReasoningEffortNumericMax {
+			return strconv.Itoa(v), true
+		}
+		return "", false
+	case int64:
+		if v == 0 {
+			return ReasoningEffortNone, true
+		}
+		if v >= ReasoningEffortNumericMin && v <= ReasoningEffortNumericMax {
+			return strconv.FormatInt(v, 10), true
+		}
+		return "", false
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
+			return "", false
+		}
+		iv := int(v)
+		if iv == 0 {
+			return ReasoningEffortNone, true
+		}
+		if iv >= ReasoningEffortNumericMin && iv <= ReasoningEffortNumericMax {
+			return strconv.Itoa(iv), true
+		}
+		return "", false
+	case json.Number:
+		iv, err := v.Int64()
+		if err != nil {
+			return "", false
+		}
+		if iv == 0 {
+			return ReasoningEffortNone, true
+		}
+		if iv >= ReasoningEffortNumericMin && iv <= ReasoningEffortNumericMax {
+			return strconv.FormatInt(iv, 10), true
+		}
+		return "", false
+	case string:
+		cleaned := strings.ToLower(strings.TrimSpace(v))
+		if cleaned == "" {
+			return "", false
+		}
+		switch cleaned {
+		case ReasoningEffortAuto,
+			ReasoningEffortMinimal,
+			ReasoningEffortLow,
+			ReasoningEffortMedium,
+			ReasoningEffortHigh,
+			ReasoningEffortXHigh,
+			ReasoningEffortMax:
+			return cleaned, true
+		case ReasoningEffortNone, "off", "disabled", "0":
+			return ReasoningEffortNone, true
+		}
+		if colabOneDigitsOnlyRe.MatchString(cleaned) {
+			iv, err := strconv.Atoi(cleaned)
+			if err != nil {
+				return "", false
+			}
+			if iv == 0 {
+				return ReasoningEffortNone, true
+			}
+			if iv >= ReasoningEffortNumericMin && iv <= ReasoningEffortNumericMax {
+				return strconv.Itoa(iv), true
+			}
+			return "", false
+		}
+		if colabOneCustomReasoningRe.MatchString(cleaned) {
+			return cleaned, true
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
+// LegacyWireReasoningEffort maps extended/numeric/custom efforts down to the legacy 5-value enum
+// when syncing with an older remote service lacking public_api_reasoning_policy_v2.
+func LegacyWireReasoningEffort(raw string) string {
+	parsed, ok := ParseReasoningEffort(raw)
+	if !ok {
+		return DefaultReasoningEffort
+	}
+	switch parsed {
+	case ReasoningEffortAuto, ReasoningEffortNone, ReasoningEffortLow, ReasoningEffortMedium, ReasoningEffortHigh:
+		return parsed
+	case ReasoningEffortMinimal:
+		return ReasoningEffortLow
+	case ReasoningEffortXHigh, ReasoningEffortMax:
+		return ReasoningEffortHigh
+	}
+	if colabOneDigitsOnlyRe.MatchString(parsed) {
+		if iv, err := strconv.Atoi(parsed); err == nil {
+			if iv <= 35 {
+				return ReasoningEffortLow
+			}
+			if iv <= 65 {
+				return ReasoningEffortMedium
+			}
+			return ReasoningEffortHigh
+		}
+	}
+	return ReasoningEffortHigh
+}
+
 // NormalizeReasoningPolicy coerces arbitrary persisted settings into a valid reasoning policy.
 func NormalizeReasoningPolicy(rawEffort any, rawOverride any) ColabOneReasoningPolicy {
 	effort := DefaultReasoningEffort
-	if s, ok := rawEffort.(string); ok {
-		cleaned := strings.ToLower(strings.TrimSpace(s))
-		switch cleaned {
-		case ReasoningEffortAuto, ReasoningEffortNone, ReasoningEffortLow, ReasoningEffortMedium, ReasoningEffortHigh:
-			effort = cleaned
-		}
+	if parsed, ok := ParseReasoningEffort(rawEffort); ok {
+		effort = parsed
 	}
 	overrideClient := DefaultReasoningOverride
 	if b, ok := rawOverride.(bool); ok {
@@ -464,17 +584,11 @@ func ValidateReasoningPolicy(raw map[string]any) (ColabOneReasoningPolicy, error
 		return out, nil
 	}
 	if rawEffort, exists := raw["default_effort"]; exists && rawEffort != nil {
-		s, ok := rawEffort.(string)
+		parsed, ok := ParseReasoningEffort(rawEffort)
 		if !ok {
 			return out, ErrReasoningEffortInvalid
 		}
-		cleaned := strings.ToLower(strings.TrimSpace(s))
-		switch cleaned {
-		case ReasoningEffortAuto, ReasoningEffortNone, ReasoningEffortLow, ReasoningEffortMedium, ReasoningEffortHigh:
-			out.DefaultEffort = cleaned
-		default:
-			return out, ErrReasoningEffortInvalid
-		}
+		out.DefaultEffort = parsed
 	}
 	if rawOverride, exists := raw["override_client"]; exists && rawOverride != nil {
 		b, ok := rawOverride.(bool)

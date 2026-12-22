@@ -8581,7 +8581,7 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^已更新对外 API 默认思考程度：(跟随客户端|关闭思考|低|中|高)(?:（(强制覆盖客户端参数|客户端未传时兜底)）)?$/,
+    re: /^已更新对外 API 默认思考程度：([^（]+)(?:（(强制覆盖客户端参数|客户端未传时兜底)）)?$/,
     format: (m, loc) => {
       const effortZh = m[1];
       const scopeZh = m[2];
@@ -8599,6 +8599,13 @@ const PATTERN_RULES: PatternRule[] = [
           "zh-HK": "關閉思考",
           "ja-JP": "オフ",
           "ko-KR": "끄기",
+        },
+        极低: {
+          "en-US": "Minimal",
+          "zh-TW": "極低",
+          "zh-HK": "極低",
+          "ja-JP": "極低",
+          "ko-KR": "최소",
         },
         低: {
           "en-US": "Low",
@@ -8620,6 +8627,20 @@ const PATTERN_RULES: PatternRule[] = [
           "zh-HK": "高",
           "ja-JP": "高",
           "ko-KR": "높음",
+        },
+        极高: {
+          "en-US": "Extra High",
+          "zh-TW": "極高",
+          "zh-HK": "極高",
+          "ja-JP": "極高",
+          "ko-KR": "매우 높음",
+        },
+        极限: {
+          "en-US": "Max",
+          "zh-TW": "極限",
+          "zh-HK": "極限",
+          "ja-JP": "最大",
+          "ko-KR": "최대",
         },
       };
       const scopeMap: Record<string, Record<string, string>> = {

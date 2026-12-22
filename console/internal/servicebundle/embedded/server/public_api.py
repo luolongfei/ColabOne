@@ -11,6 +11,7 @@ import secrets
 import threading
 import time
 from collections import OrderedDict, deque
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote as _url_quote
 
@@ -35,8 +36,14 @@ from common.public_api import (
     ColabOneCompactionPolicy,
     ColabOnePublicConfig,
     ColabOneReasoningPolicy,
+    adapt_colabone_reasoning_effort,
+    colabone_codex_default_reasoning_level,
+    colabone_is_high_reasoning_effort,
+    colabone_legacy_wire_reasoning_effort,
     normalize_colabone_compaction_policy,
     normalize_colabone_reasoning_policy,
+    parse_colabone_reasoning_effort,
+    resolve_colabone_reasoning_profile,
 )
 from server.anthropic_compat import (
     ColabOneAnthropicStreamTranslator,
@@ -111,7 +118,13 @@ COLABONE_SUPPORTED_PARAMETERS: tuple[str, ...] = (
 )
 
 
-def _colabone_reasoning_levels_copy() -> list[dict[str, str]]:
+def _colabone_reasoning_levels_copy(
+    profile: dict[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    if isinstance(profile, dict):
+        levels = profile.get("supported_reasoning_levels")
+        if isinstance(levels, list) and levels:
+            return [dict(item) for item in levels if isinstance(item, dict)]
     return [dict(item) for item in COLABONE_SUPPORTED_REASONING_LEVELS]
 
 
@@ -120,22 +133,74 @@ def _apply_reasoning_effort_to_payload(
     effective_effort: str | None,
     *,
     forced_override: bool = False,
-) -> None:
-    if effective_effort is None:
-        return
-    payload["reasoning_effort"] = effective_effort
+    profile: dict[str, Any] | None = None,
+    from_policy: bool = False,
+) -> dict[str, Any]:
+    adapted = adapt_colabone_reasoning_effort(
+        effective_effort, profile, from_policy=from_policy
+    )
+    upstream_effort = adapted.get("upstream_effort")
+    if upstream_effort is None:
+        return adapted
+    payload["reasoning_effort"] = upstream_effort
     existing_kwargs = payload.get("chat_template_kwargs")
-    if effective_effort == "none":
+    tpl_updates = adapted.get("template_kwargs")
+    prof_mode = str(profile.get("mode") or "generic") if isinstance(profile, dict) else "generic"
+    clear_stale_effort = (
+        forced_override
+        or upstream_effort == "none"
+        or prof_mode == "binary"
+    )
+    if isinstance(tpl_updates, dict) and tpl_updates:
         merged = dict(existing_kwargs) if isinstance(existing_kwargs, dict) else {}
-        merged["enable_thinking"] = False
+        if clear_stale_effort:
+            merged.pop("reasoning_effort", None)
+        if forced_override or adapted.get("clear_disable_thinking"):
+            if merged.get("enable_thinking") is False:
+                merged.pop("enable_thinking", None)
+        merged.update(tpl_updates)
         payload["chat_template_kwargs"] = merged
-    elif forced_override and isinstance(existing_kwargs, dict):
-        if existing_kwargs.get("enable_thinking") is False:
-            cleaned = {k: v for k, v in existing_kwargs.items() if k != "enable_thinking"}
-            if cleaned:
-                payload["chat_template_kwargs"] = cleaned
-            else:
-                payload.pop("chat_template_kwargs", None)
+    elif (forced_override or adapted.get("clear_disable_thinking")) and isinstance(
+        existing_kwargs, dict
+    ):
+        cleaned = {
+            k: v
+            for k, v in existing_kwargs.items()
+            if not (k == "enable_thinking" and v is False)
+            and not (clear_stale_effort and k == "reasoning_effort")
+        }
+        if cleaned:
+            payload["chat_template_kwargs"] = cleaned
+        else:
+            payload.pop("chat_template_kwargs", None)
+    return adapted
+
+
+_STANDARD_RETRY_SAFE_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high"})
+
+
+def _degrade_reasoning_payload_on_4xx(
+    payload: dict[str, Any],
+    *,
+    stripped_template_kwargs: bool,
+    degraded_effort: bool,
+) -> tuple[bool, bool, bool]:
+    """Attempt one bounded reasoning compatibility downgrade on upstream 400/422.
+
+    Returns ``(retried, next_stripped_template_kwargs, next_degraded_effort)``.
+    """
+    if not stripped_template_kwargs and "chat_template_kwargs" in payload:
+        payload.pop("chat_template_kwargs", None)
+        return True, True, degraded_effort
+    if not degraded_effort and "reasoning_effort" in payload:
+        cur = payload.get("reasoning_effort")
+        if not (isinstance(cur, str) and cur in _STANDARD_RETRY_SAFE_EFFORTS):
+            fallback = colabone_legacy_wire_reasoning_effort(str(cur or ""))
+            if fallback == "auto":
+                fallback = "high"
+            payload["reasoning_effort"] = fallback
+            return True, stripped_template_kwargs, True
+    return False, stripped_template_kwargs, degraded_effort
 
 
 def _colabone_codex_auto_compact_limit(
@@ -154,13 +219,18 @@ def _colabone_codex_model_info(
     auto_compact_token_limit: int,
     priority: int,
     default_reasoning_level: str = COLABONE_DEFAULT_REASONING_LEVEL,
+    supported_reasoning_levels: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     return {
         "slug": slug,
         "display_name": display_name[:80],
         "description": description,
         "default_reasoning_level": default_reasoning_level,
-        "supported_reasoning_levels": _colabone_reasoning_levels_copy(),
+        "supported_reasoning_levels": (
+            [dict(item) for item in supported_reasoning_levels]
+            if supported_reasoning_levels
+            else _colabone_reasoning_levels_copy()
+        ),
         "shell_type": "shell_command",
         "visibility": "list",
         "supported_in_api": True,
@@ -706,10 +776,10 @@ def _compute_target_input_budget(
     trigger_pct: int | None = None,
 ) -> int:
     """Compute safe prompt token ceiling leaving ample headroom for reasoning/tool output and Jinja framing."""
-    effort_low = reasoning_effort.strip().lower() if isinstance(reasoning_effort, str) else ""
+    is_high_reasoning = colabone_is_high_reasoning_effort(reasoning_effort)
     output_reserve = (
         min(max(512, ctx_tokens // 4), 28672)
-        if effort_low in _HIGH_REASONING_EFFORTS
+        if is_high_reasoning
         else min(max(512, ctx_tokens // 5), 24576)
     )
     if (
@@ -738,7 +808,7 @@ def _compute_target_input_budget(
         # distinct, active settings rather than clamped flat at the 76% default ceiling.
         if (
             clamped_pct > 75
-            and effort_low not in _HIGH_REASONING_EFFORTS
+            and not is_high_reasoning
             and not (isinstance(extra_reserve, int) and extra_reserve > 0)
         ):
             min_gen_reserve = max(256, min(4096, ctx_tokens // 16))
@@ -1183,6 +1253,8 @@ class ColabOnePublicGateway:
         self._token_scale_by_model: dict[str, float] = {}
         self._output_reserve_boost_by_model: dict[str, int] = {}
         self._unsupported_native_dialects: set[tuple[str, int | None, str, str]] = set()
+        self._reasoning_profile_cache: dict[tuple[str, str, int | None, str], dict[str, Any]] = {}
+        self._reasoning_props_retry_at: dict[tuple[str, str, int | None, str], float] = {}
         self.completed, self.failed, self.total = 0, 0, 0
         self.last_request = 0
         self.lock = threading.RLock()
@@ -1238,7 +1310,117 @@ class ColabOnePublicGateway:
         )
         return recent, last_tps, avg_tps
 
+    def _read_model_chat_template(
+        self,
+        model_id: str,
+        engine_id: str,
+        *,
+        pid: int | None = None,
+    ) -> tuple[str | None, bool]:
+        """Best-effort lookup of loaded model's Jinja chat template.
+
+        Returns ``(template_text, cacheable)``. When ``llama-server`` is still booting
+        and ``/props`` fails transiently, returns ``(None, False)`` so callers retry
+        after a short cooldown instead of permanently caching an incomplete probe.
+        """
+        models_dir = getattr(self.runtime, "models_dir", None)
+        if models_dir is not None and model_id:
+            try:
+                mdir = Path(models_dir) / model_id
+                jinja_path = mdir / "chat_template.jinja"
+                if jinja_path.is_file() and jinja_path.stat().st_size <= 262144:
+                    return jinja_path.read_text(encoding="utf-8", errors="ignore"), True
+                tok_cfg = mdir / "tokenizer_config.json"
+                if tok_cfg.is_file() and tok_cfg.stat().st_size <= 1048576:
+                    parsed = json.loads(tok_cfg.read_text(encoding="utf-8", errors="ignore"))
+                    tpl = parsed.get("chat_template") if isinstance(parsed, dict) else None
+                    if isinstance(tpl, str) and tpl.strip():
+                        return tpl, True
+                    if isinstance(tpl, list):
+                        joined = "\n".join(
+                            str(item.get("template") or "")
+                            for item in tpl
+                            if isinstance(item, dict)
+                        )
+                        if joined.strip():
+                            return joined, True
+            except Exception:
+                pass
+        # Query llama-server /props only when a live llama-server process is running.
+        if (
+            pid is not None
+            and getattr(self.runtime, "chat_transport", None) is None
+            and engine_id in ("", "llama_cpp")
+        ):
+            try:
+                with httpx.Client(
+                    trust_env=False, timeout=httpx.Timeout(0.25, connect=0.15)
+                ) as client:
+                    resp = client.get("http://127.0.0.1:8081/props")
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if isinstance(data, dict) and isinstance(data.get("chat_template"), str):
+                            return data["chat_template"], True
+                        return None, True
+                    if resp.status_code == 503:
+                        return None, False
+                    return None, True
+            except Exception:
+                return None, False
+        return None, True
+
+    def active_reasoning_profile(self, model_id: str | None = None) -> dict[str, Any]:
+        """Resolve and cache the adaptive reasoning profile for the active chat model."""
+        with self.runtime.lock:
+            target_id = model_id or self.runtime.loaded or ""
+            model = self.runtime.models.get(target_id) if target_id else None
+        if not model or getattr(model, "kind", "chat") != "chat":
+            return resolve_colabone_reasoning_profile()
+        engine_id, pid, version = self._active_engine_session_key()
+        cache_key = (target_id, engine_id, pid, version)
+        now_mono = time.monotonic()
+        with self.lock:
+            cached = self._reasoning_profile_cache.get(cache_key)
+            retry_at = self._reasoning_props_retry_at.get(cache_key, 0.0)
+            if cached is not None and (retry_at == 0.0 or now_mono < retry_at):
+                return json.loads(json.dumps(cached, ensure_ascii=False))
+        files = [
+            str(getattr(f, "path", "") or "")
+            for f in (getattr(model, "files", None) or [])
+        ]
+        file_repos = [
+            str(getattr(f, "repo", "") or "")
+            for f in (getattr(model, "files", None) or [])
+            if getattr(f, "repo", None)
+        ]
+        repo_hint = str(getattr(model, "repo", "") or "") or (
+            file_repos[0] if file_repos else ""
+        )
+        chat_template, cacheable = self._read_model_chat_template(
+            target_id, engine_id, pid=pid
+        )
+        profile = resolve_colabone_reasoning_profile(
+            model_id=str(getattr(model, "id", "") or target_id),
+            name=str(getattr(model, "name", "") or ""),
+            repo=repo_hint,
+            arch_family=str(getattr(model, "arch_family", "") or ""),
+            files=files,
+            chat_template=chat_template,
+            llm_engine=engine_id or None,
+        )
+        with self.lock:
+            if len(self._reasoning_profile_cache) >= 16:
+                self._reasoning_profile_cache.clear()
+                self._reasoning_props_retry_at.clear()
+            self._reasoning_profile_cache[cache_key] = profile
+            if cacheable:
+                self._reasoning_props_retry_at.pop(cache_key, None)
+            else:
+                self._reasoning_props_retry_at[cache_key] = now_mono + 5.0
+            return json.loads(json.dumps(profile, ensure_ascii=False))
+
     def snapshot(self):
+        reasoning_profile = self.active_reasoning_profile()
         with self.lock:
             jobs = list(self.jobs.values())
             recent_requests, last_tps, avg_tps = self._serialize_request_history()
@@ -1261,6 +1443,7 @@ class ColabOnePublicGateway:
                 "avg_tokens_per_second": avg_tps,
                 "compaction_policy": dict(self.compaction_policy),
                 "reasoning_policy": dict(self.reasoning_policy),
+                "reasoning_profile": reasoning_profile,
                 "compaction_stats": dict(self.compaction_stats),
                 "recent_requests": recent_requests,
                 "logs": list(self.logs),
@@ -2290,9 +2473,12 @@ class ColabOnePublicGateway:
             effort_labels = {
                 "auto": "跟随客户端",
                 "none": "关闭思考",
+                "minimal": "极低",
                 "low": "低",
                 "medium": "中",
                 "high": "高",
+                "xhigh": "极高",
+                "max": "极限",
             }
             effort_zh = effort_labels.get(
                 updated["default_effort"], updated["default_effort"]
@@ -2316,11 +2502,12 @@ class ColabOnePublicGateway:
     ) -> tuple[str | None, str | None, bool, bool]:
         with self.lock:
             policy = dict(self.reasoning_policy)
-        default_effort = str(
-            policy.get("default_effort", COLABONE_DEFAULT_REASONING_EFFORT_MODE)
-        ).strip().lower()
-        if default_effort not in COLABONE_REASONING_EFFORT_MODES:
-            default_effort = COLABONE_DEFAULT_REASONING_EFFORT_MODE
+        default_effort = (
+            parse_colabone_reasoning_effort(
+                policy.get("default_effort"), allow_auto=True
+            )
+            or COLABONE_DEFAULT_REASONING_EFFORT_MODE
+        )
         override_client = bool(
             policy.get("override_client", COLABONE_DEFAULT_REASONING_EFFORT_OVERRIDE)
         )
@@ -2328,19 +2515,37 @@ class ColabOnePublicGateway:
             return client_upstream_effort, client_raw_effort, False, False
         if override_client:
             return default_effort, default_effort, True, True
-        if client_upstream_effort is not None:
+        if client_upstream_effort is not None or client_raw_effort is not None:
             return client_upstream_effort, client_raw_effort, False, False
         return default_effort, default_effort, True, False
 
-    def _effective_default_reasoning_level(self) -> str:
+    def _effective_default_reasoning_level(
+        self, profile: dict[str, Any] | None = None
+    ) -> str:
         with self.lock:
             policy = dict(self.reasoning_policy)
-        default_effort = str(
-            policy.get("default_effort", COLABONE_DEFAULT_REASONING_EFFORT_MODE)
-        ).strip().lower()
-        if default_effort in ("none", "low", "medium", "high"):
-            return default_effort
-        return COLABONE_DEFAULT_REASONING_LEVEL
+        default_effort = (
+            parse_colabone_reasoning_effort(
+                policy.get("default_effort"), allow_auto=True
+            )
+            or COLABONE_DEFAULT_REASONING_EFFORT_MODE
+        )
+        if default_effort != "auto":
+            return colabone_codex_default_reasoning_level(
+                default_effort,
+                profile=profile,
+                fallback=COLABONE_DEFAULT_REASONING_LEVEL,
+            )
+        prof_default = (
+            str(profile.get("default_effort") or "").strip().lower()
+            if isinstance(profile, dict)
+            else ""
+        )
+        return colabone_codex_default_reasoning_level(
+            prof_default or COLABONE_DEFAULT_REASONING_LEVEL,
+            profile=profile,
+            fallback=COLABONE_DEFAULT_REASONING_LEVEL,
+        )
 
     def get_compaction_detail(self, request_id: str) -> dict[str, Any]:
         rid = str(request_id or "").strip()
@@ -2559,6 +2764,7 @@ class ColabOnePublicGateway:
         retry_strip_template_kwargs: bool = False,
     ) -> dict[str, Any]:
         stripped_template_kwargs = False
+        degraded_reasoning_effort = False
         while True:
             async with http.stream(
                 "POST",
@@ -2575,14 +2781,18 @@ class ColabOnePublicGateway:
                     )
                     if (
                         retry_strip_template_kwargs
-                        and not stripped_template_kwargs
-                        and "chat_template_kwargs" in payload
                         and err.error_code != "context_length_exceeded"
                         and response.status_code in (400, 422)
                     ):
-                        stripped_template_kwargs = True
-                        payload.pop("chat_template_kwargs", None)
-                        continue
+                        retried, stripped_template_kwargs, degraded_reasoning_effort = (
+                            _degrade_reasoning_payload_on_4xx(
+                                payload,
+                                stripped_template_kwargs=stripped_template_kwargs,
+                                degraded_effort=degraded_reasoning_effort,
+                            )
+                        )
+                        if retried:
+                            continue
                     raise err
                 data = bytearray()
                 async for chunk in response.aiter_bytes():
@@ -3420,17 +3630,17 @@ class ColabOnePublicGateway:
             if isinstance(payload.get("reasoning_effort"), str)
             else None
         )
-        raw_effort_in = (
-            raw.get("reasoning_effort")
-            if isinstance(raw, dict) and isinstance(raw.get("reasoning_effort"), str)
-            else (
-                raw["reasoning"].get("effort")
-                if isinstance(raw, dict)
-                and isinstance(raw.get("reasoning"), dict)
-                and isinstance(raw["reasoning"].get("effort"), str)
-                else None
-            )
+        raw_effort_val = None
+        if isinstance(raw, dict):
+            if raw.get("reasoning_effort") is not None:
+                raw_effort_val = raw.get("reasoning_effort")
+            elif isinstance(raw.get("reasoning"), dict):
+                raw_effort_val = raw["reasoning"].get("effort")
+        raw_effort_in = parse_colabone_reasoning_effort(
+            raw_effort_val, allow_auto=False
         )
+        if raw_effort_in is None and isinstance(raw_effort_val, str) and raw_effort_val.strip():
+            raw_effort_in = raw_effort_val.strip().lower()
         client_raw_effort = (
             raw_effort_in if raw_effort_in is not None else client_upstream_effort
         )
@@ -3476,6 +3686,7 @@ class ColabOnePublicGateway:
                             timeout=httpx.Timeout(300, connect=10),
                         ) as http:
                             internal_model = slot.get("internal_model") or model
+                            active_profile = self.active_reasoning_profile(internal_model)
                             ctx_tokens = self._active_context_length(internal_model)
                             effective_ctx = ctx_tokens
                             cal_key = self._calibration_key(internal_model, effective_ctx)
@@ -3487,11 +3698,18 @@ class ColabOnePublicGateway:
                             ) = self._resolve_effective_reasoning_effort(
                                 client_upstream_effort, client_raw_effort
                             )
-                            if reasoning_policy_applied:
+                            adapt_target_effort = (
+                                eff_upstream_effort
+                                if reasoning_policy_applied
+                                else (raw_reasoning_effort or eff_upstream_effort)
+                            )
+                            if reasoning_policy_applied or adapt_target_effort is not None:
                                 _apply_reasoning_effort_to_payload(
                                     upstream_payload,
-                                    eff_upstream_effort,
+                                    adapt_target_effort,
                                     forced_override=reasoning_forced_override,
+                                    profile=active_profile,
+                                    from_policy=reasoning_policy_applied,
                                 )
                             explicit_max_tokens = _clamp_upstream_max_tokens(
                                 upstream_payload, effective_ctx
@@ -3591,6 +3809,7 @@ class ColabOnePublicGateway:
                             if stream:
                                 reactive_retried = False
                                 stripped_template_kwargs = False
+                                degraded_reasoning_effort = False
                                 while True:
                                     async with http.stream(
                                         "POST",
@@ -3606,16 +3825,20 @@ class ColabOnePublicGateway:
                                                 param="messages",
                                             )
                                             if (
-                                                not stripped_template_kwargs
-                                                and "chat_template_kwargs" in upstream_payload
-                                                and err.error_code != "context_length_exceeded"
+                                                err.error_code != "context_length_exceeded"
                                                 and response.status_code in (400, 422)
                                             ):
-                                                stripped_template_kwargs = True
-                                                upstream_payload.pop(
-                                                    "chat_template_kwargs", None
+                                                (
+                                                    retried,
+                                                    stripped_template_kwargs,
+                                                    degraded_reasoning_effort,
+                                                ) = _degrade_reasoning_payload_on_4xx(
+                                                    upstream_payload,
+                                                    stripped_template_kwargs=stripped_template_kwargs,
+                                                    degraded_effort=degraded_reasoning_effort,
                                                 )
-                                                continue
+                                                if retried:
+                                                    continue
                                             if err.error_code == "context_length_exceeded":
                                                 real_ctx = err.context_length or effective_ctx
                                                 if real_ctx != effective_ctx:
@@ -4192,6 +4415,8 @@ class ColabOnePublicGateway:
                             transport=self.runtime.chat_transport,
                             timeout=httpx.Timeout(300, connect=10),
                         ) as http:
+                            internal_model = slot.get("internal_model") or spec["model"]
+                            active_profile = self.active_reasoning_profile(internal_model)
                             chat_payload = dict(spec["chat_payload"])
                             client_resp_upstream_effort = (
                                 chat_payload.get("reasoning_effort")
@@ -4207,12 +4432,20 @@ class ColabOnePublicGateway:
                                 client_resp_upstream_effort,
                                 spec.get("raw_reasoning_effort"),
                             )
-                            if resp_policy_applied:
+                            resp_adapt_target = (
+                                eff_resp_upstream_effort
+                                if resp_policy_applied
+                                else (eff_resp_raw_effort or eff_resp_upstream_effort)
+                            )
+                            if resp_policy_applied or resp_adapt_target is not None:
                                 _apply_reasoning_effort_to_payload(
                                     chat_payload,
-                                    eff_resp_upstream_effort,
+                                    resp_adapt_target,
                                     forced_override=resp_forced_override,
+                                    profile=active_profile,
+                                    from_policy=resp_policy_applied,
                                 )
+                            if resp_policy_applied:
                                 spec["raw_reasoning_effort"] = eff_resp_raw_effort
                                 prev_echo = (
                                     spec.get("reasoning_echo")
@@ -4224,7 +4457,6 @@ class ColabOnePublicGateway:
                                     **prev_echo,
                                     "effort": eff_resp_raw_effort,
                                 }
-                            internal_model = slot.get("internal_model") or spec["model"]
                             ctx_tokens = self._active_context_length(internal_model)
                             raw_est_in = estimate_messages_tokens(
                                 chat_payload["messages"], chat_payload.get("tools")
@@ -4491,6 +4723,7 @@ class ColabOnePublicGateway:
                                     await self._enqueue(slot, task, ev)
                                 reactive_retried = False
                                 stripped_template_kwargs = False
+                                degraded_reasoning_effort = False
                                 while True:
                                     async with http.stream(
                                         "POST",
@@ -4506,16 +4739,20 @@ class ColabOnePublicGateway:
                                                 param="input",
                                             )
                                             if (
-                                                not stripped_template_kwargs
-                                                and "chat_template_kwargs" in chat_payload
-                                                and err.error_code != "context_length_exceeded"
+                                                err.error_code != "context_length_exceeded"
                                                 and response.status_code in (400, 422)
                                             ):
-                                                stripped_template_kwargs = True
-                                                chat_payload.pop(
-                                                    "chat_template_kwargs", None
+                                                (
+                                                    retried,
+                                                    stripped_template_kwargs,
+                                                    degraded_reasoning_effort,
+                                                ) = _degrade_reasoning_payload_on_4xx(
+                                                    chat_payload,
+                                                    stripped_template_kwargs=stripped_template_kwargs,
+                                                    degraded_effort=degraded_reasoning_effort,
                                                 )
-                                                continue
+                                                if retried:
+                                                    continue
                                             if err.error_code == "context_length_exceeded":
                                                 real_ctx = err.context_length or effective_ctx
                                                 if real_ctx != effective_ctx:
@@ -6042,6 +6279,8 @@ class ColabOnePublicGateway:
                             transport=self.runtime.chat_transport,
                             timeout=httpx.Timeout(300, connect=10),
                         ) as http:
+                            internal_model = slot.get("internal_model") or spec["model"]
+                            active_profile = self.active_reasoning_profile(internal_model)
                             chat_payload = dict(spec["chat_payload"])
                             client_upstream_effort = (
                                 chat_payload.get("reasoning_effort")
@@ -6057,14 +6296,21 @@ class ColabOnePublicGateway:
                                 client_upstream_effort,
                                 spec.get("raw_reasoning_effort"),
                             )
-                            if policy_applied:
+                            msg_adapt_target = (
+                                eff_upstream_effort
+                                if policy_applied
+                                else (eff_raw_effort or eff_upstream_effort)
+                            )
+                            if policy_applied or msg_adapt_target is not None:
                                 _apply_reasoning_effort_to_payload(
                                     chat_payload,
-                                    eff_upstream_effort,
+                                    msg_adapt_target,
                                     forced_override=forced_override,
+                                    profile=active_profile,
+                                    from_policy=policy_applied,
                                 )
+                            if policy_applied:
                                 spec["raw_reasoning_effort"] = eff_raw_effort
-                            internal_model = slot.get("internal_model") or spec["model"]
                             ctx_tokens = self._active_context_length(internal_model)
                             raw_est_in = estimate_messages_tokens(
                                 chat_payload["messages"], chat_payload.get("tools")
@@ -6217,6 +6463,7 @@ class ColabOnePublicGateway:
                                     await self._enqueue(slot, task, ev)
                                 reactive_retried = False
                                 stripped_template_kwargs = False
+                                degraded_reasoning_effort = False
                                 while True:
                                     async with http.stream(
                                         "POST",
@@ -6232,14 +6479,20 @@ class ColabOnePublicGateway:
                                                 param="messages",
                                             )
                                             if (
-                                                not stripped_template_kwargs
-                                                and "chat_template_kwargs" in chat_payload
-                                                and err.error_code != "context_length_exceeded"
+                                                err.error_code != "context_length_exceeded"
                                                 and response.status_code in (400, 422)
                                             ):
-                                                stripped_template_kwargs = True
-                                                chat_payload.pop("chat_template_kwargs", None)
-                                                continue
+                                                (
+                                                    retried,
+                                                    stripped_template_kwargs,
+                                                    degraded_reasoning_effort,
+                                                ) = _degrade_reasoning_payload_on_4xx(
+                                                    chat_payload,
+                                                    stripped_template_kwargs=stripped_template_kwargs,
+                                                    degraded_effort=degraded_reasoning_effort,
+                                                )
+                                                if retried:
+                                                    continue
                                             if err.error_code == "context_length_exceeded":
                                                 real_ctx = err.context_length or effective_ctx
                                                 if real_ctx != effective_ctx:
@@ -7192,7 +7445,20 @@ def create_colabone_public_app(g):
         str | None,
     ]:
         comp_mode, comp_trigger_pct, _ = g._resolve_effective_compaction_policy()
-        effective_default_reasoning = g._effective_default_reasoning_level()
+        active_profile = g.active_reasoning_profile()
+        effective_default_reasoning = g._effective_default_reasoning_level(
+            profile=active_profile
+        )
+        supported_levels = _colabone_reasoning_levels_copy(active_profile)
+        codex_supported_levels = [
+            item
+            for item in supported_levels
+            if item.get("effort") in ("none", "minimal", "low", "medium", "high", "xhigh")
+        ] or _colabone_reasoning_levels_copy()
+        codex_supported_efforts = [
+            str(item["effort"]) for item in codex_supported_levels if item.get("effort")
+        ] or list(COLABONE_SUPPORTED_REASONING_EFFORTS)
+        is_reasoning_model = active_profile.get("mode") != "none_native"
         with g.runtime.lock:
             identity = g.runtime.loaded
             model = g.runtime.models.get(identity)
@@ -7217,20 +7483,21 @@ def create_colabone_public_app(g):
                 "context_window": ctx_len,
                 "max_model_len": ctx_len,
                 "effective_context_window_percent": 95,
-                "reasoning": True,
-                "thinking": True,
+                "reasoning": is_reasoning_model,
+                "thinking": is_reasoning_model,
                 "reasoning_effort": effective_default_reasoning,
                 "default_reasoning_level": effective_default_reasoning,
-                "supported_reasoning_levels": _colabone_reasoning_levels_copy(),
-                "supported_reasoning_efforts": list(COLABONE_SUPPORTED_REASONING_EFFORTS),
+                "supported_reasoning_levels": codex_supported_levels,
+                "supported_reasoning_efforts": codex_supported_efforts,
+                "reasoning_profile": active_profile,
                 "supports_reasoning_summaries": True,
                 "default_reasoning_summary": "auto",
                 "supports_reasoning_effort_updates": True,
                 "supports_reasoning_summary_parameter": True,
                 "supported_parameters": list(COLABONE_SUPPORTED_PARAMETERS),
                 "capabilities": {
-                    "reasoning": True,
-                    "thinking": True,
+                    "reasoning": is_reasoning_model,
+                    "thinking": is_reasoning_model,
                     "tools": True,
                     "structured_outputs": True,
                 },
@@ -7241,8 +7508,9 @@ def create_colabone_public_app(g):
                 "name": COLABONE_AUTO_API_MODEL_ID,
                 "alias_of": public_id,
                 "root": public_id,
-                "supported_reasoning_levels": _colabone_reasoning_levels_copy(),
-                "supported_reasoning_efforts": list(COLABONE_SUPPORTED_REASONING_EFFORTS),
+                "supported_reasoning_levels": [dict(x) for x in codex_supported_levels],
+                "supported_reasoning_efforts": list(codex_supported_efforts),
+                "reasoning_profile": json.loads(json.dumps(active_profile, ensure_ascii=False)),
                 "supported_parameters": list(COLABONE_SUPPORTED_PARAMETERS),
                 "capabilities": dict(primary_card["capabilities"]),
             }
@@ -7255,6 +7523,7 @@ def create_colabone_public_app(g):
                     auto_compact_token_limit=codex_compact_limit,
                     priority=0,
                     default_reasoning_level=effective_default_reasoning,
+                    supported_reasoning_levels=codex_supported_levels,
                 ),
                 _colabone_codex_model_info(
                     slug=COLABONE_AUTO_API_MODEL_ID,
@@ -7264,6 +7533,7 @@ def create_colabone_public_app(g):
                     auto_compact_token_limit=codex_compact_limit,
                     priority=1,
                     default_reasoning_level=effective_default_reasoning,
+                    supported_reasoning_levels=codex_supported_levels,
                 ),
             ]
             return primary_card, auto_card, codex_models, identity

@@ -125,25 +125,39 @@ _PRESERVED_TOOL_ARG_KEYS = (
 _MAX_COMPACTION_OUTLINE_BYTES = 8 * 1024
 
 
+from common.public_api import (
+    _effort_to_codex_level,
+    colabone_reasoning_effort_to_int,
+    parse_colabone_reasoning_effort,
+)
+
 _HIGH_REASONING_EFFORTS = frozenset({"high", "xhigh", "ultra", "max", "persistent"})
 _DIRECT_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high"})
 
 
 def normalize_reasoning_effort(raw_effort: Any) -> tuple[str | None, str | None]:
-    """Normalize client reasoning effort tiers (including Codex xhigh/ultra/max) for llama-server.
+    """Normalize client reasoning effort tiers (including 1..100, xhigh/max, and custom tokens).
 
-    Returns ``(upstream_effort, raw_effort_lower)``.
+    Returns ``(upstream_effort, raw_effort_canonical)``.
     """
-    if not isinstance(raw_effort, str):
+    parsed = parse_colabone_reasoning_effort(raw_effort, allow_auto=False)
+    if parsed is None:
+        if isinstance(raw_effort, str) and raw_effort.strip():
+            return None, raw_effort.strip().lower()
         return None, None
-    cleaned = raw_effort.strip().lower()
-    if not cleaned:
-        return None, None
-    if cleaned in _DIRECT_REASONING_EFFORTS:
-        return cleaned, cleaned
-    if cleaned in _HIGH_REASONING_EFFORTS:
-        return "high", cleaned
-    return None, cleaned
+    if parsed in _DIRECT_REASONING_EFFORTS:
+        return parsed, parsed
+    if parsed in _HIGH_REASONING_EFFORTS:
+        return "high", parsed
+    num = colabone_reasoning_effort_to_int(parsed)
+    if num is not None:
+        if num <= 35:
+            return "low", parsed
+        if num <= 65:
+            return "medium", parsed
+        return "high", parsed
+    # Custom identifier token: preserve verbatim so adaptive model adapters can forward it.
+    return parsed, parsed
 
 
 def estimate_tokens(text: str) -> int:
@@ -674,11 +688,15 @@ def normalize_chat_request(raw: Any) -> tuple[str, bool, dict[str, Any]]:
     raw_effort_val = raw.get("reasoning_effort")
     if raw_effort_val is None and isinstance(raw.get("reasoning"), dict):
         raw_effort_val = raw["reasoning"].get("effort")
-    upstream_effort, _ = normalize_reasoning_effort(raw_effort_val)
+    upstream_effort, raw_canonical = normalize_reasoning_effort(raw_effort_val)
     if upstream_effort is not None:
         payload["reasoning_effort"] = upstream_effort
         if upstream_effort == "none":
             payload["chat_template_kwargs"] = {"enable_thinking": False}
+        elif colabone_reasoning_effort_to_int(raw_canonical) is not None:
+            payload["chat_template_kwargs"] = {
+                "reasoning_effort": int(raw_canonical)
+            }
 
     return model, stream, payload
 
@@ -1699,6 +1717,10 @@ def normalize_responses_request(
             chat_payload["reasoning_effort"] = upstream_effort
             if upstream_effort == "none":
                 chat_payload["chat_template_kwargs"] = {"enable_thinking": False}
+            elif colabone_reasoning_effort_to_int(raw_reasoning_effort) is not None:
+                chat_payload["chat_template_kwargs"] = {
+                    "reasoning_effort": int(raw_reasoning_effort)
+                }
 
     compact_threshold: int | None = None
     cm = raw.get("context_management")
@@ -1869,16 +1891,17 @@ def prepare_native_responses_payload(
         dict(payload["reasoning"]) if isinstance(payload.get("reasoning"), dict) else {}
     )
     if policy_applied and effective_effort is not None:
-        existing_reasoning["effort"] = effective_effort
+        existing_reasoning["effort"] = _effort_to_codex_level(
+            effective_effort, fallback="high"
+        )
         payload["reasoning"] = existing_reasoning
     elif existing_reasoning:
         raw_eff = existing_reasoning.get("effort")
-        if isinstance(raw_eff, str) and raw_eff.strip():
-            cleaned = raw_eff.strip().lower()
-            if cleaned in ("none", "off", "minimal", "low", "medium", "high", "xhigh"):
-                existing_reasoning["effort"] = "none" if cleaned == "off" else cleaned
-            elif cleaned in _HIGH_REASONING_EFFORTS:
-                existing_reasoning["effort"] = "high"
+        parsed_native = parse_colabone_reasoning_effort(raw_eff, allow_auto=False)
+        if parsed_native is not None:
+            existing_reasoning["effort"] = _effort_to_codex_level(
+                parsed_native, fallback="high"
+            )
             payload["reasoning"] = existing_reasoning
 
     max_out = payload.get("max_output_tokens")

@@ -876,6 +876,7 @@ def test_comfy_run_route_uploads_inputs_saves_output_and_snapshot_hides_canvas_t
             "public_api",
             "public_api_compaction_v2",
             "public_api_reasoning_policy",
+            "public_api_reasoning_policy_v2",
             "comfyui",
             "comfyui_hf_token",
             "comfyui_drive_export",

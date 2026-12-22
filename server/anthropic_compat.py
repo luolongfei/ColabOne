@@ -6,6 +6,7 @@ import json
 import secrets
 from typing import Any
 
+from common.public_api import _effort_to_anthropic_level
 from server.openai_compat import (
     MAX_BODY_BYTES,
     _normalize_role_sequence,
@@ -173,9 +174,11 @@ def _flatten_anthropic_tool_result_content(
 def _anthropic_reasoning_effort(raw: dict[str, Any]) -> tuple[str | None, str | None]:
     """Extract normalized `(upstream_effort, raw_effort)` from Anthropic `thinking` / `output_config`."""
     output_cfg = raw.get("output_config")
+    raw_cfg_effort = output_cfg.get("effort") if isinstance(output_cfg, dict) else None
     cfg_effort = (
-        output_cfg.get("effort")
-        if isinstance(output_cfg, dict) and isinstance(output_cfg.get("effort"), str)
+        raw_cfg_effort
+        if isinstance(raw_cfg_effort, str)
+        or (isinstance(raw_cfg_effort, int) and not isinstance(raw_cfg_effort, bool))
         else None
     )
     thinking = raw.get("thinking")
@@ -184,7 +187,7 @@ def _anthropic_reasoning_effort(raw: dict[str, Any]) -> tuple[str | None, str | 
         if t_type == "disabled":
             return "none", "none"
         if t_type in ("enabled", "adaptive"):
-            if cfg_effort:
+            if cfg_effort is not None:
                 return normalize_reasoning_effort(cfg_effort)
             budget = thinking.get("budget_tokens")
             if isinstance(budget, int) and not isinstance(budget, bool):
@@ -196,7 +199,7 @@ def _anthropic_reasoning_effort(raw: dict[str, Any]) -> tuple[str | None, str | 
                     return "medium", "medium"
                 return "high", "high"
             return "high", "high"
-    if cfg_effort:
+    if cfg_effort is not None:
         return normalize_reasoning_effort(cfg_effort)
     return None, None
 
@@ -465,7 +468,9 @@ def prepare_native_anthropic_payload(
                 if isinstance(payload.get("output_config"), dict)
                 else {}
             )
-            existing_cfg["effort"] = effective_effort
+            existing_cfg["effort"] = (
+                _effort_to_anthropic_level(effective_effort) or "high"
+            )
             payload["output_config"] = existing_cfg
             existing_thinking = payload.get("thinking")
             if forced_override or (

@@ -10934,6 +10934,54 @@ func TestAPIReasoningPolicyPersistenceAndHotSync(t *testing.T) {
 	if asString(snapReloaded["reasoning_default_effort"]) != "none" || !asBool(snapReloaded["reasoning_override_client"]) {
 		t.Fatalf("expected reloaded reasoning policy none/true, got %#v", snapReloaded)
 	}
+
+	// 6. Legacy v1 remote (missing public_api_reasoning_policy_v2) receives mapped standard effort without error,
+	//    while v2 remote receives exact numeric/custom effort verbatim.
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":        "ready",
+			"id":           "ep-rp",
+			"capabilities": []any{"public_api", "public_api_reasoning_policy"},
+		},
+	})
+	resLegacyV1, err := h.ctrl.Command(context.Background(), "api.reasoning.save", map[string]any{
+		"default_effort":  "85",
+		"override_client": true,
+	})
+	if err != nil {
+		t.Fatalf("v1 legacy fallback api.reasoning.save failed: %v", err)
+	}
+	if !asBool(asMap(resLegacyV1)["synced"]) || !asBool(asMap(resLegacyV1)["synced_legacy_fallback"]) {
+		t.Fatalf("expected synced + synced_legacy_fallback on v1 remote, got %#v", resLegacyV1)
+	}
+	if asString(lastReasoningBody["default_effort"]) != "high" {
+		t.Fatalf("expected v1 remote wire default_effort=high for '85', got %#v", lastReasoningBody)
+	}
+	if asString(asMap(h.ctrl.Snapshot()["api_settings"])["reasoning_default_effort"]) != "85" {
+		t.Fatalf("expected local saved reasoning_default_effort='85' preserved")
+	}
+
+	// Upgrade runtime capability to v2 -> exact '85' is forwarded verbatim.
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":        "ready",
+			"id":           "ep-rp",
+			"capabilities": []any{"public_api", "public_api_reasoning_policy", "public_api_reasoning_policy_v2"},
+		},
+	})
+	resV2, err := h.ctrl.Command(context.Background(), "api.reasoning.save", map[string]any{
+		"default_effort":  "85",
+		"override_client": false,
+	})
+	if err != nil {
+		t.Fatalf("v2 api.reasoning.save failed: %v", err)
+	}
+	if !asBool(asMap(resV2)["synced"]) || asBool(asMap(resV2)["synced_legacy_fallback"]) {
+		t.Fatalf("expected native v2 sync without fallback, got %#v", resV2)
+	}
+	if asString(lastReasoningBody["default_effort"]) != "85" || asBool(lastReasoningBody["override_client"]) {
+		t.Fatalf("expected v2 remote wire default_effort='85' override=false, got %#v", lastReasoningBody)
+	}
 }
 
 func TestPostRemoteModelMultiEngineBackwardCompatibilityAndRestoreOptions(t *testing.T) {

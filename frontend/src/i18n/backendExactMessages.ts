@@ -18877,6 +18877,14 @@ export const EXACT_MESSAGES: Record<string, ColabOneLocaleTable> = {
     "デフォルト推論強度が無効です。auto、none、low、medium、high のみ対応しています",
     "기본 추론 강도가 잘못되었습니다. auto, none, low, medium 또는 high만 지원합니다",
   ),
+  "默认思考程度无效，请填写预设档位（auto、none、minimal、low、medium、high、xhigh、max）、1 至 100 的整数或自定义英文标识": row(
+    "默认思考程度无效，请填写预设档位（auto、none、minimal、low、medium、high、xhigh、max）、1 至 100 的整数或自定义英文标识",
+    "Invalid default reasoning effort: enter a preset (auto, none, minimal, low, medium, high, xhigh, max), an integer 1–100, or a custom identifier",
+    "預設思考程度無效，請填寫預設檔位（auto、none、minimal、low、medium、high、xhigh、max）、1 至 100 的整數或自訂英文識別碼",
+    "預設思考程度無效，請填寫預設檔位（auto、none、minimal、low、medium、high、xhigh、max）、1 至 100 的整數或自訂英文標識",
+    "デフォルト推論強度が無効です。プリセット（auto、none、minimal、low、medium、high、xhigh、max）、1〜100 の整数、またはカスタム識別子を指定してください",
+    "기본 추론 강도가 잘못되었습니다. 프리셋(auto, none, minimal, low, medium, high, xhigh, max), 1~100 정수 또는 사용자 지정 식별자를 입력하세요",
+  ),
   "强制覆盖开关必须为布尔值": row(
     "强制覆盖开关必须为布尔值",
     "Force override switch must be a boolean",

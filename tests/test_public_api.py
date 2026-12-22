@@ -4059,7 +4059,7 @@ def test_public_api_reasoning_policy_fallback_override_and_codex_metadata(gatewa
         {"default_effort": " LOW ", "override_client": False}
     ) == {"default_effort": "low", "override_client": False}
     assert normalize_colabone_reasoning_policy(
-        {"default_effort": "invalid", "override_client": "yes"}
+        {"default_effort": "invalid effort!", "override_client": "yes"}
     ) == {"default_effort": "high", "override_client": True}
 
     ok_pol = ColabOneReasoningPolicy.model_validate(
@@ -4067,7 +4067,10 @@ def test_public_api_reasoning_policy_fallback_override_and_codex_metadata(gatewa
     )
     assert ok_pol.model_dump() == {"default_effort": "low", "override_client": True}
     for bad in (
-        {"default_effort": "xhigh", "override_client": False},
+        {"default_effort": "", "override_client": False},
+        {"default_effort": "101", "override_client": False},
+        {"default_effort": 123, "override_client": False},
+        {"default_effort": "bad value!", "override_client": False},
         {"default_effort": "medium", "override_client": "true"},
         {"default_effort": "medium", "override_client": 1},
         {"default_effort": "medium", "extra": 1},
@@ -4342,6 +4345,309 @@ def test_public_api_reasoning_policy_fallback_override_and_codex_metadata(gatewa
         completed = next(payload for ev, payload in sse if ev == "response.completed")
         assert created["response"]["reasoning"]["effort"] == "medium"
         assert completed["response"]["reasoning"]["effort"] == "medium"
+
+
+def test_public_api_adaptive_reasoning_profiles_and_manual_effort(gateway, tmp_path):
+    from common.models import ModelFile, ModelSpec
+    from common.public_api import (
+        ColabOneReasoningPolicy,
+        adapt_colabone_reasoning_effort,
+        colabone_is_high_reasoning_effort,
+        resolve_colabone_reasoning_profile,
+    )
+    from server.public_api import _compute_target_input_budget
+
+    # 1. Extended presets, 1..100 numeric, 0->none, and custom token validation.
+    assert ColabOneReasoningPolicy.model_validate(
+        {"default_effort": 85, "override_client": True}
+    ).model_dump() == {"default_effort": "85", "override_client": True}
+    assert ColabOneReasoningPolicy.model_validate(
+        {"default_effort": "0", "override_client": False}
+    ).model_dump() == {"default_effort": "none", "override_client": False}
+    assert ColabOneReasoningPolicy.model_validate(
+        {"default_effort": "MAX", "override_client": True}
+    ).model_dump() == {"default_effort": "max", "override_client": True}
+    assert ColabOneReasoningPolicy.model_validate(
+        {"default_effort": "think_hard", "override_client": True}
+    ).model_dump() == {"default_effort": "think_hard", "override_client": True}
+    assert colabone_is_high_reasoning_effort("85") is True
+    assert colabone_is_high_reasoning_effort("50") is False
+    assert _compute_target_input_budget(131072, reasoning_effort="85") < _compute_target_input_budget(131072, reasoning_effort="50")
+
+    # 2. Adaptive profile & chat template introspection.
+    v41_profile = resolve_colabone_reasoning_profile(
+        model_id="deepseek-v4.1-flash-1214",
+        name="DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+        repo="AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+    )
+    assert v41_profile["mode"] == "numeric"
+    assert v41_profile["supports_numeric"] is True
+    assert v41_profile["rejects_medium"] is True
+    # Medium is safely mapped to integer 62 and never passed as "medium" to DeepSeek-V4.1.
+    adapted_med = adapt_colabone_reasoning_effort("medium", v41_profile)
+    assert adapted_med["upstream_effort"] == "high"
+    assert adapted_med["template_kwargs"] == {
+        "enable_thinking": True,
+        "reasoning_effort": 62,
+    }
+    adapted_85 = adapt_colabone_reasoning_effort("85", v41_profile)
+    assert adapted_85["upstream_effort"] == "high"
+    assert adapted_85["template_kwargs"] == {
+        "enable_thinking": True,
+        "reasoning_effort": 85,
+    }
+    adapted_max = adapt_colabone_reasoning_effort("max", v41_profile)
+    assert adapted_max["upstream_effort"] == "max"
+    assert adapted_max["template_kwargs"] == {
+        "enable_thinking": True,
+        "reasoning_effort": 100,
+    }
+
+    # Live chat_template.jinja detection for unknown future model.
+    custom_tpl_profile = resolve_colabone_reasoning_profile(
+        model_id="future-model-9b",
+        name="Future-Model-9B",
+        chat_template="{% if reasoning_effort is integer and reasoning_effort <= 100 %}<think>{% endif %}{% if enable_thinking == false %}{% endif %}",
+    )
+    assert custom_tpl_profile["mode"] == "numeric"
+    assert custom_tpl_profile["source"] == "chat_template"
+
+    # GPT-OSS does not support "none"; maps cleanly to "low".
+    gpt_oss_profile = resolve_colabone_reasoning_profile(
+        model_id="gpt-oss-120b",
+        name="GPT-OSS 120B",
+        repo="openai/gpt-oss-120b",
+    )
+    assert gpt_oss_profile["mode"] == "multi_tier"
+    assert gpt_oss_profile["supports_disable"] is False
+    assert adapt_colabone_reasoning_effort("none", gpt_oss_profile)["upstream_effort"] == "low"
+
+    # 3. End-to-end gateway test with DeepSeek-V4.1-Flash loaded.
+    ds_model = ModelSpec(
+        id="deepseek-v4-1-flash-uncensored",
+        name="DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+        files=[
+            ModelFile(
+                repo="AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+                revision="a" * 40,
+                path="DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+                size=1024,
+                sha256="b" * 64,
+            )
+        ],
+        context_length=65536,
+    )
+    with gateway.runtime.lock:
+        gateway.runtime.models[ds_model.id] = ds_model
+        gateway.runtime.loaded = ds_model.id
+
+    seen_bodies: list[dict] = []
+    reject_custom_effort = {"enabled": False}
+
+    def upstream(request):
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        if reject_custom_effort["enabled"] and body.get("reasoning_effort") not in (
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+        ):
+            return httpx.Response(
+                400,
+                json={"error": {"message": "unsupported reasoning_effort"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl-adapt",
+                "object": "chat.completion",
+                "model": body.get("model", ds_model.id),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "OK"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24},
+            },
+        )
+
+    gateway.runtime.chat_transport = httpx.MockTransport(upstream)
+    ctrl_auth = {"Authorization": "Bearer private-control-key-at-least-32-long"}
+    with (
+        TestClient(create_colabone_public_app(gateway)) as public_client,
+        TestClient(
+            create_colabone_app(gateway.runtime, "private-control-key-at-least-32-long")
+        ) as control_client,
+    ):
+        snap = gateway.snapshot()
+        assert snap["reasoning_profile"]["family"] == "deepseek-v4.1"
+        assert snap["reasoning_profile"]["mode"] == "numeric"
+
+        # /v1/models advertises DeepSeek-V4.1 adaptive supported efforts (Codex-safe without medium) & full profile.
+        models_resp = public_client.get("/v1/models", headers=AUTH).json()
+        assert models_resp["data"][0]["reasoning_profile"]["family"] == "deepseek-v4.1"
+        assert models_resp["data"][0]["supported_reasoning_efforts"] == [
+            "none",
+            "low",
+            "high",
+            "xhigh",
+        ]
+        assert "max" in models_resp["data"][0]["reasoning_profile"]["supported_efforts"]
+        assert models_resp["data"][0]["reasoning_profile"]["supports_numeric"] is True
+
+        # Manual numeric effort "85" via control API -> injects chat_template_kwargs.reasoning_effort = 85.
+        r_set = control_client.post(
+            "/api/v1/public-api/reasoning",
+            json={"default_effort": "85", "override_client": True},
+            headers=ctrl_auth,
+        )
+        assert r_set.status_code == 200
+        assert r_set.json()["reasoning_policy"] == {
+            "default_effort": "85",
+            "override_client": True,
+        }
+        r_num = public_client.post(
+            "/v1/chat/completions",
+            json=chat(model="colabone/auto"),
+            headers=AUTH,
+        )
+        assert r_num.status_code == 200
+        assert seen_bodies[-1]["reasoning_effort"] == "high"
+        assert seen_bodies[-1]["chat_template_kwargs"] == {
+            "enable_thinking": True,
+            "reasoning_effort": 85,
+        }
+
+        # Auto mode with client sending integer reasoning_effort: 62 directly -> preserved as integer 62!
+        control_client.post(
+            "/api/v1/public-api/reasoning",
+            json={"default_effort": "auto", "override_client": False},
+            headers=ctrl_auth,
+        )
+        r_client_int = public_client.post(
+            "/v1/chat/completions",
+            json={**chat(model="colabone/auto"), "reasoning_effort": 62},
+            headers=AUTH,
+        )
+        assert r_client_int.status_code == 200
+        assert seen_bodies[-1]["chat_template_kwargs"] == {
+            "enable_thinking": True,
+            "reasoning_effort": 62,
+        }
+
+        # Auto mode with Codex client sending "medium" -> adapted to 62 so DeepSeek-V4.1 never 400s!
+        r_client_med = public_client.post(
+            "/v1/responses",
+            json={
+                "model": "colabone/auto",
+                "input": "hello",
+                "reasoning": {"effort": "medium"},
+                "stream": False,
+            },
+            headers=AUTH,
+        )
+        assert r_client_med.status_code == 200
+        assert seen_bodies[-1]["reasoning_effort"] == "high"
+        assert seen_bodies[-1]["chat_template_kwargs"] == {
+            "enable_thinking": True,
+            "reasoning_effort": 62,
+        }
+
+        # Custom effort token + upstream 400 rejection degrades cleanly on retry!
+        control_client.post(
+            "/api/v1/public-api/reasoning",
+            json={"default_effort": "think_hard", "override_client": True},
+            headers=ctrl_auth,
+        )
+        reject_custom_effort["enabled"] = True
+        before_len = len(seen_bodies)
+        r_custom_retry = public_client.post(
+            "/v1/chat/completions",
+            json=chat(model="colabone/auto"),
+            headers=AUTH,
+        )
+        assert r_custom_retry.status_code == 200
+        assert len(seen_bodies) > before_len + 1
+        assert seen_bodies[-1]["reasoning_effort"] == "high"
+        reject_custom_effort["enabled"] = False
+
+        # 4. Self-review regression guards:
+        # 4a. Forced override to "none" clears stale client numeric chat_template_kwargs.reasoning_effort.
+        control_client.post(
+            "/api/v1/public-api/reasoning",
+            json={"default_effort": "none", "override_client": True},
+            headers=ctrl_auth,
+        )
+        r_override_none = public_client.post(
+            "/v1/chat/completions",
+            json={**chat(model="colabone/auto"), "reasoning_effort": 85},
+            headers=AUTH,
+        )
+        assert r_override_none.status_code == 200
+        assert seen_bodies[-1]["reasoning_effort"] == "none"
+        assert seen_bodies[-1]["chat_template_kwargs"] == {"enable_thinking": False}
+
+        # 4b. /v1/models default_reasoning_level is ALWAYS a member of supported_reasoning_efforts
+        #     (e.g. DeepSeek-V4.1 omits "medium", so "62" or "medium" snaps to "high").
+        control_client.post(
+            "/api/v1/public-api/reasoning",
+            json={"default_effort": "62", "override_client": True},
+            headers=ctrl_auth,
+        )
+        m_v41_62 = public_client.get("/v1/models", headers=AUTH).json()
+        assert m_v41_62["data"][0]["default_reasoning_level"] in m_v41_62["data"][0]["supported_reasoning_efforts"]
+        assert m_v41_62["data"][0]["default_reasoning_level"] == "high"
+
+        # 4c. Underscore/hyphenated model IDs & non-numeric Jinja template with unrelated `| int`.
+        assert resolve_colabone_reasoning_profile(model_id="deepseek-v4-1-flash")["family"] == "deepseek-v4.1"
+        assert resolve_colabone_reasoning_profile(model_id="qwen3_30b_a3b")["mode"] == "binary"
+        assert resolve_colabone_reasoning_profile(model_id="gpt_oss_120b")["family"] == "gpt-oss"
+        assert resolve_colabone_reasoning_profile(model_id="llama3_70b_instruct")["mode"] == "none_native"
+        multi_tpl = resolve_colabone_reasoning_profile(
+            model_id="custom-multi",
+            chat_template="{% set n = loop.index | int %}{% if reasoning_effort == 'low' %}L{% elif reasoning_effort == 'high' %}H{% endif %}{% if n < 100 %}{% endif %}",
+        )
+        assert multi_tpl["mode"] == "multi_tier"
+        assert multi_tpl["supports_numeric"] is False
+
+        # 4d. Binary model clears stale client numeric reasoning_effort from chat_template_kwargs
+        #     and keeps /v1/models default_reasoning_level inside ["none", "high"].
+        v32_model = ModelSpec(
+            id="deepseek-v3-2-exp",
+            name="DeepSeek-V3.2-Exp",
+            files=[
+                ModelFile(
+                    repo="deepseek-ai/DeepSeek-V3.2-Exp",
+                    revision="c" * 40,
+                    path="DeepSeek-V3.2.gguf",
+                    size=1024,
+                    sha256="d" * 64,
+                )
+            ],
+            context_length=65536,
+        )
+        with gateway.runtime.lock:
+            gateway.runtime.models[v32_model.id] = v32_model
+            gateway.runtime.loaded = v32_model.id
+        control_client.post(
+            "/api/v1/public-api/reasoning",
+            json={"default_effort": "medium", "override_client": False},
+            headers=ctrl_auth,
+        )
+        m_v32 = public_client.get("/v1/models", headers=AUTH).json()
+        assert m_v32["data"][0]["supported_reasoning_efforts"] == ["none", "high"]
+        assert m_v32["data"][0]["default_reasoning_level"] == "high"
+        r_v32_int = public_client.post(
+            "/v1/chat/completions",
+            json={**chat(model="colabone/auto"), "reasoning_effort": 85},
+            headers=AUTH,
+        )
+        assert r_v32_int.status_code == 200
+        assert seen_bodies[-1]["chat_template_kwargs"] == {"enable_thinking": True}
 
 
 def test_responses_tier2_codex_namespace_tool_search_additional_tools_and_reasoning_replay(
