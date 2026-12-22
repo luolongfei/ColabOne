@@ -390,6 +390,7 @@ func TestWorkflowShareHostGovernanceAndGuestParityEndToEnd(t *testing.T) {
 	if _, err := wc.Update(ColabOneWebConsoleUpdateRequest{
 		Enabled:  boolPtr(true),
 		BindMode: strPtr("loopback"),
+		Port:     intPtr(reserveFreePort(t)),
 	}); err != nil {
 		t.Fatalf("enable webconsole: %v", err)
 	}
@@ -848,6 +849,7 @@ func TestWorkflowShareAllowHostAPIKeysPolicyAndAntiForgery(t *testing.T) {
 	if _, err := wc.Update(ColabOneWebConsoleUpdateRequest{
 		Enabled:  boolPtr(true),
 		BindMode: strPtr("loopback"),
+		Port:     intPtr(reserveFreePort(t)),
 	}); err != nil {
 		t.Fatalf("enable webconsole: %v", err)
 	}

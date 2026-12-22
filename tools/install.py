@@ -37,6 +37,7 @@ COLABONE_HOST_PYTEST_TARGETS = (
     "tests/test_release_workflow.py",
     "tests/test_release_update_manifest.py",
     "tests/test_colabone_release_skill.py",
+    "tests/test_release_preflight.py",
 )
 COLABONE_MAX_PYTEST_RERUN_FAILURES = 5
 

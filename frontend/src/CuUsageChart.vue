@@ -1138,7 +1138,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Logged-out prompt -->
-    <div v-if="showLoggedOutState" class="co-cu-logged-out">
+    <div v-if="showLoggedOutState" key="cu-usage-logged-out" class="co-cu-logged-out">
       <div class="co-cu-logged-out-icon" aria-hidden="true">
         <PhChartLineUp :size="24" weight="duotone" />
       </div>
@@ -1152,7 +1152,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Main KPIs + Interactive SVG Chart -->
-    <template v-else>
+    <div v-else key="cu-usage-main" class="co-cu-main-body">
       <div class="co-cu-kpi-strip">
         <div class="co-cu-kpi-cell">
           <span class="co-cu-kpi-label">
@@ -1777,7 +1777,7 @@ onBeforeUnmount(() => {
           </div>
         </template>
       </div>
-    </template>
+    </div>
   </ACard>
 </template>
 

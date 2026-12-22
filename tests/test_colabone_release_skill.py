@@ -203,6 +203,7 @@ class SkillPackageTests(unittest.TestCase):
             "--added-zh",
             "--added-en",
             "tools/release_version.py",
+            "tools/release_preflight.py",
             "tools/sync_service_bundle.py --check",
             "verify (ubuntu-latest)",
             "e2e (ubuntu-latest, 1/3)",
@@ -216,9 +217,6 @@ class SkillPackageTests(unittest.TestCase):
         ):
             self.assertIn(token, skill_md)
         for obsolete in (
-            "本地全量预检",
-            "必须先在本地完整跑通",
-            "--check --with-e2e",
             "严禁删除或强制移动已推送标签",
             "## 中文",
             "## English",
@@ -227,16 +225,18 @@ class SkillPackageTests(unittest.TestCase):
         actions_doc = (SKILL_DIR / "references/github-actions.md").read_text(encoding="utf-8")
         self.assertIn("同一个目标版本", actions_doc)
         self.assertIn("git push origin :refs/tags/vX.Y.Z", actions_doc)
+        self.assertIn("tools/release_preflight.py", actions_doc)
         self.assertIn("sync_service_bundle.py --check", actions_doc)
         self.assertIn("verify (ubuntu-latest)", actions_doc)
         self.assertNotIn("--check --with-e2e", actions_doc)
         self.assertNotIn("严禁删除或强制移动已推送的发布标签", actions_doc)
         checklist_doc = (SKILL_DIR / "references/release-checklist.md").read_text(encoding="utf-8")
+        self.assertIn("tools/release_preflight.py", checklist_doc)
         self.assertIn("tools/sync_service_bundle.py --check", checklist_doc)
         self.assertIn("--scope host", checklist_doc)
         self.assertIn("verify (ubuntu-latest)", checklist_doc)
-        self.assertNotIn("必须先在本地完整跑通", checklist_doc)
         openai_yaml = (SKILL_DIR / "agents/openai.yaml").read_text(encoding="utf-8")
+        self.assertIn("tools/release_preflight.py", openai_yaml)
         self.assertIn("sync_service_bundle.py --check", openai_yaml)
         self.assertNotIn("--with-e2e", openai_yaml)
         self.assertLess(skill_md.index("## 新增功能"), skill_md.index("## New Features"))

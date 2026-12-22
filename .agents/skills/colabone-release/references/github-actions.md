@@ -40,7 +40,7 @@ SSH 密钥不是 GitHub REST API Token；使用 SSH remote 时需提供前三种
 
 ## 可选：单独触发远端全矩阵诊断（`ci.yml`）
 
-常规发版本地只做版本清单与 `sync_service_bundle.py --check` 等秒级必要核对，不重复跑本地全量测试，直接推送 `vX.Y.Z` 附注标签由 `.github/workflows/release.yml` 自动调用 `ci.yml` 完成全量校验、原生打包与发布。仅当需要不打标签单独诊断 `main` 某提交在远端全矩阵的构建/测试表现时，按需执行：
+常规发版先在本地通过 `tools/release_preflight.py`（纯净临时 worktree 预检硬门禁）并完成版本清单与 `sync_service_bundle.py --check` 核对，随后直接推送 `vX.Y.Z` 附注标签由 `.github/workflows/release.yml` 自动调用 `ci.yml` 完成最终跨平台认证、原生打包与发布。仅当需要不打标签单独诊断 `main` 某提交在远端全矩阵（如 macOS 专属问题）的表现时，按需执行：
 
 ```bash
 PREFLIGHT_SHA=$(git rev-parse HEAD)

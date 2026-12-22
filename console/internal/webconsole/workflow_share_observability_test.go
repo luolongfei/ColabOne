@@ -764,6 +764,7 @@ func TestWorkflowShareRealTimePresenceStatesMultiTabActivityAndLeave(t *testing.
 	if _, err := wc.Update(ColabOneWebConsoleUpdateRequest{
 		Enabled:  boolPtr(true),
 		BindMode: strPtr("loopback"),
+		Port:     intPtr(reserveFreePort(t)),
 	}); err != nil {
 		t.Fatalf("enable webconsole: %v", err)
 	}
@@ -961,7 +962,7 @@ func TestWorkflowShareReuseOnlyExposesRuntimeStartOperation(t *testing.T) {
 		},
 	})
 	defer wc.Close()
-	if _, err := wc.Update(ColabOneWebConsoleUpdateRequest{Enabled: boolPtr(true), BindMode: strPtr("loopback")}); err != nil {
+	if _, err := wc.Update(ColabOneWebConsoleUpdateRequest{Enabled: boolPtr(true), BindMode: strPtr("loopback"), Port: intPtr(reserveFreePort(t))}); err != nil {
 		t.Fatalf("enable console: %v", err)
 	}
 	host := strings.TrimPrefix(wc.State().LocalURL, "http://")

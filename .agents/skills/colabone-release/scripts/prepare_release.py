@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from functools import total_ordering
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -187,6 +188,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--dry-run",
         action="store_true",
         help="Validate and preview the next version and release notes without modifying files.",
+    )
+    parser.add_argument(
+        "--require-preflight",
+        action="store_true",
+        help=(
+            "Force verification of a passing local preflight receipt for HEAD "
+            "(enabled automatically whenever tools/release_preflight.py exists in the repo)."
+        ),
+    )
+    parser.add_argument(
+        "--skip-preflight",
+        action="store_true",
+        help=(
+            "Emergency override to bypass the local release preflight receipt gate. "
+            "Do not use for routine releases."
+        ),
     )
     parser.add_argument(
         "--json",
@@ -374,6 +391,23 @@ class ColabOneReleaseCopy:
     fixed_en: list[str]
 
 
+_FORBIDDEN_RIGHT_ARROW_RE = re.compile(
+    "["
+    "\u2192\u219d\u21a0\u21a3\u21a6\u21aa\u21ac\u21b3"
+    "\u21c0\u21c1\u21c9\u21d2\u21db\u21dd\u21e2\u21e5\u21e8"
+    "\u21f6\u21f8\u21fb\u21fe"
+    "\u2794\u2799-\u279e\u27a0-\u27a4\u27f6\u27f9\u27fc\u27fe\u27ff\u2b95"
+    "]"
+    "|&ra" "rr;|&#85" "94;|&#x21" "92;",
+    re.IGNORECASE,
+)
+_FORBIDDEN_DOUBLE_DASH_RE = re.compile(
+    "\u2014\u2014|\u2015\u2015|[\u2e3a\u2e3b]|\u2500\u2500"
+    "|&md" "ash;&md" "ash;|&#82" "12;&#82" "12;|&#x20" "14;&#x20" "14;",
+    re.IGNORECASE,
+)
+
+
 def _validate_release_note_item(value: str) -> str:
     normalized = _normalize_cli_text(value).strip()
     if not normalized:
@@ -384,6 +418,14 @@ def _validate_release_note_item(value: str) -> str:
     ):
         raise SystemExit(
             "release note item must be a single line without control characters"
+        )
+    if _FORBIDDEN_RIGHT_ARROW_RE.search(normalized):
+        raise SystemExit(
+            "release note item must not contain right-pointing arrow glyphs or HTML arrow entities"
+        )
+    if _FORBIDDEN_DOUBLE_DASH_RE.search(normalized):
+        raise SystemExit(
+            "release note item must not contain Chinese double horizontal dashes; use standard punctuation"
         )
     return normalized
 
@@ -557,6 +599,65 @@ def colabone_write_prepared_files(files: dict[Path, str]) -> None:
                 path.unlink(missing_ok=True)
 
 
+def _load_preflight_module(repo_root: Path):
+    candidates = [
+        repo_root / "tools/release_preflight.py",
+        COLABONE_REPO_ROOT / "tools/release_preflight.py",
+    ]
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location(
+                "colabone_release_preflight_gate", path
+            )
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = module
+                spec.loader.exec_module(module)
+                return module
+    return None
+
+
+def colabone_enforce_preflight_gate(
+    repo_root: Path,
+    *,
+    dry_run: bool,
+    require_preflight: bool,
+    skip_preflight: bool,
+) -> dict[str, Any] | None:
+    if require_preflight and skip_preflight:
+        raise SystemExit("--require-preflight and --skip-preflight cannot be combined")
+    if dry_run:
+        return None
+    if skip_preflight:
+        sys.stderr.write(
+            "WARNING: --skip-preflight used; bypassing local release preflight gate.\n"
+        )
+        return {"skipped": True}
+
+    repo_has_preflight = (repo_root / "tools/release_preflight.py").is_file()
+    if not require_preflight and not repo_has_preflight:
+        return None
+
+    preflight_mod = _load_preflight_module(repo_root)
+    if preflight_mod is None:
+        raise SystemExit(
+            "release preflight gate enabled, but tools/release_preflight.py was not found"
+        )
+    try:
+        receipt = preflight_mod.colabone_verify_preflight_receipt(repo_root, ref="HEAD")
+    except preflight_mod.ColabOnePreflightError as error:
+        raise SystemExit(
+            f"release preflight gate blocked release preparation: {error}"
+        ) from error
+    return {
+        "verified": True,
+        "head_sha": receipt.get("head_sha"),
+        "tree_sha": receipt.get("tree_sha"),
+        "required_checks": receipt.get("required_checks", []),
+        "completed_at": receipt.get("completed_at"),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     repo_root = Path(args.repo_root).resolve()
@@ -592,6 +693,13 @@ def main(argv: list[str] | None = None) -> int:
             "release notes output must not overwrite a release-managed file"
         )
 
+    preflight_status = colabone_enforce_preflight_gate(
+        repo_root,
+        dry_run=args.dry_run,
+        require_preflight=args.require_preflight,
+        skip_preflight=args.skip_preflight,
+    )
+
     manifest_updates = colabone_render_manifest_updates(repo_root, target_version)
     release_notes = colabone_render_release_notes(target_version, release_copy)
     updated_rel_paths = [
@@ -601,7 +709,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dry_run:
         colabone_write_prepared_files({**manifest_updates, notes_path: release_notes})
 
-    payload = {
+    payload: dict[str, Any] = {
         "version": str(target_version),
         "tag": tag,
         "previous_version": str(source_version),
@@ -610,6 +718,8 @@ def main(argv: list[str] | None = None) -> int:
         "notes_path": str(notes_path),
         "dry_run": bool(args.dry_run),
     }
+    if preflight_status is not None:
+        payload["preflight"] = preflight_status
     if args.json_output:
         if args.dry_run:
             payload["release_notes"] = release_notes
@@ -618,6 +728,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if inferred_from:
         print(f"Resolved target version {tag} from {inferred_from}")
+    if preflight_status and preflight_status.get("verified"):
+        checks_label = ", ".join(preflight_status.get("required_checks") or [])
+        print(
+            f"Verified local preflight receipt for "
+            f"{str(preflight_status.get('head_sha') or '')[:12]} ({checks_label})"
+        )
     if args.dry_run:
         print(f"[dry-run] Would prepare ColabOne {tag}")
     else:
