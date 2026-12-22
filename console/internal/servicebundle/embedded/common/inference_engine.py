@@ -775,6 +775,7 @@ def recommend_colabone_inference_plan(
     requested_engine: str | None = None,
     requested_speculative: str | None = None,
     requested_kv_cache: str | None = None,
+    requested_parallel_slots: int | None = None,
 ) -> dict[str, Any]:
     """Compute precision-first, 4-engine hardware-aware inference recommendation."""
     gpu_map = dict(gpu or {})
@@ -820,6 +821,17 @@ def recommend_colabone_inference_plan(
     ).strip().lower()
     if req_kv not in COLABONE_KV_CACHE_CHOICES:
         req_kv = "auto"
+
+    raw_req_parallel = (
+        requested_parallel_slots
+        if requested_parallel_slots is not None
+        else _attr_or_key(model, "parallel_slots", 0)
+    )
+    try:
+        req_parallel = int(raw_req_parallel or 0)
+    except (TypeError, ValueError):
+        req_parallel = 0
+    req_parallel = max(0, min(64, req_parallel))
 
     # First-principles 3-tier storage + operator fast-path evaluation.
     quant_label = str(profile.get("quantization") or "")
@@ -1495,6 +1507,104 @@ def recommend_colabone_inference_plan(
         sg_mem_frac = 0.81 if effective_spec == "dflash2" else 0.85
         sg_chunked = 4096
 
+    # Adaptive concurrency slots per engine, VRAM headroom, and residency tier.
+    engine_max_parallel_map: dict[ColabOneConcreteEngine, int] = {
+        "sglang": 64,
+        "seppia": 64,
+        "llama_cpp": 32,
+        "strata": 1,
+    }
+    engine_max_parallel_slots = engine_max_parallel_map[effective_engine]
+    spare_for_concurrency_mib = (
+        max(0.0, usable_vram_mib - estimated_vram_mib) if usable_vram_mib > 0 else 0.0
+    )
+    if effective_engine == "sglang":
+        if vram_total_mib >= 75000:
+            recommended_parallel_slots = (
+                32
+                if spare_for_concurrency_mib >= 30000
+                else (16 if spare_for_concurrency_mib >= 14000 else 8)
+            )
+        elif vram_total_mib >= 36000:
+            recommended_parallel_slots = 16 if spare_for_concurrency_mib >= 12000 else 8
+        elif vram_total_mib >= 20000:
+            recommended_parallel_slots = 8 if spare_for_concurrency_mib >= 4000 else 4
+        else:
+            recommended_parallel_slots = 4
+    elif effective_engine == "seppia":
+        if full_vram:
+            if vram_total_mib >= 75000:
+                recommended_parallel_slots = 16 if spare_for_concurrency_mib >= 24000 else 8
+            elif vram_total_mib >= 36000:
+                recommended_parallel_slots = 8 if spare_for_concurrency_mib >= 10000 else 4
+            else:
+                recommended_parallel_slots = 4
+        else:
+            if vram_total_mib >= 75000:
+                recommended_parallel_slots = 4
+            elif vram_total_mib >= 20000:
+                recommended_parallel_slots = 2
+            else:
+                recommended_parallel_slots = 1
+    elif effective_engine == "strata":
+        recommended_parallel_slots = 1
+    else:  # llama_cpp (--kv-unified + continuous batching)
+        if full_vram:
+            if vram_total_mib >= 75000:
+                recommended_parallel_slots = (
+                    16
+                    if spare_for_concurrency_mib >= 28000
+                    else (8 if spare_for_concurrency_mib >= 12000 else 4)
+                )
+            elif vram_total_mib >= 36000:
+                recommended_parallel_slots = 8 if spare_for_concurrency_mib >= 12000 else 4
+            elif vram_total_mib >= 20000:
+                recommended_parallel_slots = 4 if spare_for_concurrency_mib >= 4000 else 2
+            else:
+                recommended_parallel_slots = 2
+        else:
+            if vram_total_mib >= 75000:
+                recommended_parallel_slots = 4
+            elif vram_total_mib >= 36000:
+                recommended_parallel_slots = 3
+            elif vram_total_mib >= 20000:
+                recommended_parallel_slots = 2
+            else:
+                recommended_parallel_slots = 1
+
+    if req_parallel > 0:
+        effective_parallel_slots = max(1, min(engine_max_parallel_slots, req_parallel))
+    else:
+        effective_parallel_slots = recommended_parallel_slots
+
+    # For full-VRAM llama.cpp with generous spare VRAM, expand the unified KV pool
+    # (up to 4x per-request ctx, capped by safe VRAM margin & 1M tokens) so multiple
+    # concurrent full-context requests share the pool without premature KV exhaustion.
+    # For hybrid offload, keep kv_pool_tokens == ctx so zero GPU layers get evicted to RAM.
+    kv_pool_tokens = ctx
+    if (
+        effective_engine == "llama_cpp"
+        and full_vram
+        and effective_parallel_slots > 1
+        and usable_vram_mib > 0
+        and active_weight_mib > 0
+    ):
+        kv_budget_mib = (
+            usable_vram_mib - active_weight_mib - drafter_vram_mib - runtime_overhead_mib - 4096.0
+        )
+        max_pool_cap = min(1048576, ctx * min(effective_parallel_slots, 4))
+        if kv_budget_mib > kv_mib and max_pool_cap > ctx:
+            best_pool = ctx
+            for mult in (2, 3, 4):
+                cand = min(1048576, ctx * mult)
+                if cand > max_pool_cap:
+                    break
+                if _estimate_kv_mib(profile, cand, effective_kv) <= kv_budget_mib:
+                    best_pool = cand
+                else:
+                    break
+            kv_pool_tokens = best_pool
+
     if full_vram and vram_total_mib >= 75000 and headroom_mib >= 8192:
         llama_batch_size, llama_ubatch_size = 4096, 2048
     elif full_vram and vram_total_mib >= 20000 and headroom_mib >= 4096:
@@ -1503,6 +1613,11 @@ def recommend_colabone_inference_plan(
         llama_batch_size, llama_ubatch_size = 2048, 1024
     else:
         llama_batch_size, llama_ubatch_size = 0, 0
+
+    # Reduce prefill burst stalls across active decode streams when running >= 4 parallel slots.
+    # When llama_ubatch_size == 0, llama-server already defaults to ubatch 512 natively.
+    if effective_engine == "llama_cpp" and effective_parallel_slots >= 4 and llama_ubatch_size > 512:
+        llama_ubatch_size = 512
 
     if full_vram and vram_total_mib >= 75000:
         llama_mtp_draft_n = 4
@@ -1596,6 +1711,11 @@ def recommend_colabone_inference_plan(
         "kv_cache_mode": effective_kv,
         "moe_cache_mib": moe_cache_mib,
         "full_vram": full_vram,
+        "parallel_slots": effective_parallel_slots,
+        "recommended_parallel_slots": recommended_parallel_slots,
+        "requested_parallel_slots": req_parallel,
+        "engine_max_parallel_slots": engine_max_parallel_slots,
+        "kv_pool_tokens": kv_pool_tokens,
         "recommended_context_length": recommended_ctx,
         "speed_tier": speed_tier,
         "estimated_tps": estimated_tps,
@@ -1606,10 +1726,14 @@ def recommend_colabone_inference_plan(
             "attention_backend": attention_backend,
             "sglang_mem_fraction": sg_mem_frac,
             "sglang_chunked_prefill": sg_chunked,
+            "sglang_max_running_requests": effective_parallel_slots if effective_engine == "sglang" else 0,
             "llama_batch_size": llama_batch_size,
             "llama_ubatch_size": llama_ubatch_size,
+            "llama_parallel_slots": effective_parallel_slots if effective_engine == "llama_cpp" else 0,
+            "llama_kv_pool_tokens": kv_pool_tokens if effective_engine == "llama_cpp" else 0,
             "llama_mtp_draft_n": llama_mtp_draft_n,
             "seppia_embed_host": seppia_embed_host,
+            "seppia_max_batch": effective_parallel_slots if effective_engine == "seppia" else 0,
             "strata_ple_io": strata_ple_io,
         },
         "memory": {

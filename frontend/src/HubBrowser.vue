@@ -165,6 +165,7 @@ const temperature = ref<number>(0.7);
 const engine = ref<ColabOneEngineChoice>("auto");
 const speculativeMode = ref<ColabOneSpeculativeChoice>("auto");
 const kvCacheMode = ref<ColabOneKvCacheChoice>("auto");
+const parallelSlots = ref(0);
 
 const effectiveRuntime = computed<RuntimeStatus>(
   () => props.runtime || { state: props.ready ? "ready" : "stopped" },
@@ -577,6 +578,7 @@ function resetChosenState() {
   engine.value = "auto";
   speculativeMode.value = "auto";
   kvCacheMode.value = "auto";
+  parallelSlots.value = 0;
   filesLoading.value = false;
   fileError.value = "";
   installError.value = "";
@@ -766,6 +768,7 @@ async function choose(repo: string, forceOpen = false, preferredFile = "") {
   engine.value = "auto";
   speculativeMode.value = "auto";
   kvCacheMode.value = "auto";
+  parallelSlots.value = 0;
   revision.value = "";
   fileError.value = "";
   installError.value = "";
@@ -877,6 +880,7 @@ async function install(mode: "save" | "download" | "load" = "load") {
       payload.engine = engine.value;
       payload.speculative_mode = speculativeMode.value;
       payload.kv_cache_mode = kvCacheMode.value;
+      payload.parallel_slots = parallelSlots.value;
     }
     if (customName.value.trim()) payload.name = customName.value.trim();
     await colabOneCommand("hub.install", payload);
@@ -1174,6 +1178,7 @@ onUnmounted(() => {
         :engine="engine"
         :speculative-mode="speculativeMode"
         :kv-cache-mode="kvCacheMode"
+        :parallel-slots="parallelSlots"
         :custom-name="customName"
         :allow-custom-name="true"
         :show-save-button="true"
@@ -1188,6 +1193,7 @@ onUnmounted(() => {
         @update:engine="(v) => (engine = v)"
         @update:speculative-mode="(v) => (speculativeMode = v)"
         @update:kv-cache-mode="(v) => (kvCacheMode = v)"
+        @update:parallel-slots="(v) => (parallelSlots = v)"
         @update:custom-name="(v) => (customName = v)"
         @retry="choose(chosen, true)"
         @install="install"
@@ -1516,6 +1522,7 @@ onUnmounted(() => {
             :engine="engine"
             :speculative-mode="speculativeMode"
             :kv-cache-mode="kvCacheMode"
+            :parallel-slots="parallelSlots"
             :custom-name="customName"
             :allow-custom-name="true"
             :show-save-button="true"
@@ -1530,6 +1537,7 @@ onUnmounted(() => {
             @update:engine="(v) => (engine = v)"
             @update:speculative-mode="(v) => (speculativeMode = v)"
             @update:kv-cache-mode="(v) => (kvCacheMode = v)"
+            @update:parallel-slots="(v) => (parallelSlots = v)"
             @update:custom-name="(v) => (customName = v)"
             @retry="choose(repo.repo, true)"
             @install="install"

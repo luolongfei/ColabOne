@@ -75,6 +75,7 @@ const props = defineProps<{
   engine?: ColabOneEngineChoice;
   speculativeMode?: ColabOneSpeculativeChoice;
   kvCacheMode?: ColabOneKvCacheChoice;
+  parallelSlots?: number;
   customName?: string;
   allowCustomName?: boolean;
   showSaveButton?: boolean;
@@ -92,6 +93,7 @@ const emit = defineEmits<{
   "update:engine": [ColabOneEngineChoice];
   "update:speculativeMode": [ColabOneSpeculativeChoice];
   "update:kvCacheMode": [ColabOneKvCacheChoice];
+  "update:parallelSlots": [number];
   "update:customName": [string];
   retry: [];
   install: [mode: "load" | "download" | "save"];
@@ -227,6 +229,7 @@ const advisorByFile = computed(() => {
           engine: props.engine ?? "auto",
           speculative_mode: props.speculativeMode ?? "auto",
           kv_cache_mode: props.kvCacheMode ?? "auto",
+          parallel_slots: props.parallelSlots ?? 0,
         },
       ),
     );
@@ -350,6 +353,7 @@ const activeSelectedAdvisor = computed(() => {
       engine: props.engine ?? "auto",
       speculative_mode: props.speculativeMode ?? "auto",
       kv_cache_mode: props.kvCacheMode ?? "auto",
+      parallel_slots: props.parallelSlots ?? 0,
     },
   );
 });
@@ -491,7 +495,10 @@ const canUseLoaded = computed(
         (props.runtime?.active_options?.speculative_mode || "auto")) &&
     (!props.kvCacheMode ||
       props.kvCacheMode ===
-        (props.runtime?.active_options?.kv_cache_mode || "auto")),
+        (props.runtime?.active_options?.kv_cache_mode || "auto")) &&
+    (props.parallelSlots === undefined ||
+      props.parallelSlots ===
+        (props.runtime?.active_options?.parallel_slots ?? 0)),
 );
 
 function selectOption(opt: ColabOneVersionOption) {
@@ -1295,6 +1302,7 @@ async function openRepoHome() {
           :engine="engine ?? 'auto'"
           :speculative-mode="speculativeMode ?? 'auto'"
           :kv-cache-mode="kvCacheMode ?? 'auto'"
+          :parallel-slots="parallelSlots ?? 0"
           :custom-name="customName"
           :custom-name-placeholder="repo.split('/').pop()"
           :allow-custom-name="allowCustomName"
@@ -1303,6 +1311,7 @@ async function openRepoHome() {
           @update:engine="(v) => emit('update:engine', v)"
           @update:speculative-mode="(v) => emit('update:speculativeMode', v)"
           @update:kv-cache-mode="(v) => emit('update:kvCacheMode', v)"
+          @update:parallel-slots="(v) => emit('update:parallelSlots', v)"
           @update:custom-name="(v) => emit('update:customName', v)"
         />
       </div>

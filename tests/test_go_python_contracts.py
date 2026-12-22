@@ -302,6 +302,7 @@ def test_server_app_boots_offline_with_protocol_7_and_auth_contract(tmp_path, mo
             "comfyui_audio_extract",
             "comfyui_audio_extract_task_id",
             "llm_multi_engine",
+            "llm_multi_concurrency",
             "llm_strata_engine",
             "llm_seal3_kv",
             "runtime_reset",

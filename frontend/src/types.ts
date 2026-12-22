@@ -15,6 +15,10 @@ export interface ColabOneLlmEngineStatus {
   drafter_id?: string;
   kv_cache_mode?: string;
   moe_cache_mib?: number;
+  parallel_slots?: number;
+  recommended_parallel_slots?: number;
+  kv_pool_tokens?: number;
+  ubatch_size?: number;
   attention_backend?: string;
   recommended_engine?: ColabOneConcreteEngine;
   fallback_reason?: string;
@@ -34,6 +38,7 @@ export interface ModelSpec {
   engine?: ColabOneEngineChoice;
   speculative_mode?: ColabOneSpeculativeChoice;
   kv_cache_mode?: ColabOneKvCacheChoice;
+  parallel_slots?: number;
   drafter_id?: string;
   context_length?: number;
   temperature?: number;
@@ -719,7 +724,9 @@ export interface PublicAPIRequestMetric {
   endpoint: string;
   model: string;
   stream: boolean;
-  state: "running" | "completed" | "failed" | "cancelled";
+  state: "queued" | "running" | "completed" | "failed" | "cancelled";
+  queue_position?: number;
+  queue_wait_ms?: number;
   started_at: number;
   finished_at?: number | null;
   duration_ms: number;
@@ -749,11 +756,17 @@ export interface PublicAPIStatus {
   checked_at: number;
   requests: number;
   active: number;
+  queued?: number;
+  max_parallel?: number;
+  max_queue?: number;
+  kv_pool_tokens?: number;
+  active_kv_tokens_est?: number;
   completed: number;
   failed: number;
   last_request: number;
   last_tokens_per_second?: number | null;
   avg_tokens_per_second?: number | null;
+  aggregate_tokens_per_second?: number | null;
   compaction_policy?: ColabOneCompactionPolicy;
   reasoning_policy?: ColabOneReasoningPolicy;
   reasoning_profile?: ColabOneReasoningProfile;
@@ -1099,6 +1112,7 @@ export interface RuntimeStatus {
     engine?: ColabOneEngineChoice;
     speculative_mode?: ColabOneSpeculativeChoice;
     kv_cache_mode?: ColabOneKvCacheChoice;
+    parallel_slots?: number;
   };
   capabilities?: string[];
   idle?: {
@@ -2037,7 +2051,7 @@ export function evaluateColabOneRuntimeUpgrade(
   }
 
   const hasRunningTask = Boolean(
-    runtime.tasks?.some((item) => item.state === "running"),
+    runtime.tasks?.some((item) => item.state === "running" || item.state === "queued"),
   );
   const hasLoadedModel = Boolean(
     runtime.loaded_model ||

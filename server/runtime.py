@@ -449,6 +449,14 @@ class ColabOneCancelledError(RuntimeError):
 
 
 COLABONE_WORKFLOW_QUEUE_MAX_PENDING = 10
+COLABONE_PUBLIC_API_TASK_KINDS = frozenset(
+    {
+        "public_chat",
+        "public_responses",
+        "public_messages",
+        "public_compact",
+    }
+)
 _WORKFLOW_TASK_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
@@ -1166,27 +1174,31 @@ class ColabOneRuntime:
         _use_cached_queue: bool = False,
         _ignore_live_starting: bool = False,
         _ignore_task_id: str | None = None,
+        _ignore_task_ids: set[str] | frozenset[str] | None = None,
     ):
         held_fn = getattr(self.lock, "held_by_current_thread", None)
         already_locked = bool(held_fn()) if callable(held_fn) else False
+        ignored_ids = set(_ignore_task_ids) if _ignore_task_ids else set()
+        if _ignore_task_id is not None:
+            ignored_ids.add(_ignore_task_id)
         with self.lock:
             if self.resetting:
                 return True
             if self._live_starting and not _ignore_live_starting:
                 return True
             if any(
-                _ignore_task_id is None
+                not ignored_ids
                 or (
                     isinstance(item, dict)
                     and item.get("task") is not None
-                    and item["task"].id != _ignore_task_id
+                    and item["task"].id not in ignored_ids
                 )
                 for item in self._workflow_queue
             ):
                 return True
             tasks = list(self.tasks.values())
         for t in tasks:
-            if _ignore_task_id is not None and t.id == _ignore_task_id:
+            if t.id in ignored_ids:
                 continue
             with t.lock:
                 st = t.state
@@ -1208,6 +1220,25 @@ class ColabOneRuntime:
             except Exception:
                 pass
         return False
+
+    def has_exclusive_busy(
+        self,
+        *,
+        _use_cached_queue: bool = False,
+        _ignore_live_starting: bool = False,
+    ) -> bool:
+        """Return True when any non-Public-API exclusive GPU/lifecycle work is active."""
+        with self.lock:
+            public_ids = {
+                t.id
+                for t in self.tasks.values()
+                if t.kind in COLABONE_PUBLIC_API_TASK_KINDS
+            }
+        return self.busy(
+            _use_cached_queue=_use_cached_queue,
+            _ignore_live_starting=_ignore_live_starting,
+            _ignore_task_ids=public_ids,
+        )
 
     def _live_has_active_clients(self) -> bool:
         live = getattr(self, "live", None)
@@ -1446,6 +1477,7 @@ class ColabOneRuntime:
                 "comfyui_audio_extract",
                 "comfyui_audio_extract_task_id",
                 "llm_multi_engine",
+                "llm_multi_concurrency",
                 "llm_strata_engine",
                 "llm_seal3_kv",
                 "runtime_reset",
@@ -1598,31 +1630,49 @@ class ColabOneRuntime:
             self._mark_dirty("models")
         return updated.model_dump() | {"api_id": resolve_colabone_api_model_id(updated)}
 
-    def submit(self, kind, model_id, fn, *, wait_for_public_api=False):
+    def submit(
+        self,
+        kind,
+        model_id,
+        fn,
+        *,
+        wait_for_public_api=False,
+        initial_state="running",
+    ):
         self._refresh_comfy_queue_if_needed()
+        is_public_api_task = kind in COLABONE_PUBLIC_API_TASK_KINDS
+        notify_public_scheduler = False
         with self.lock:
             if self.quiescing or self.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
             if self.resetting:
                 raise ColabOneConflictError("实例正在重置，请稍候")
-            public_tasks = [
-                task for task in self.tasks.values()
-                if task.kind in (
-                    "public_chat",
-                    "public_responses",
-                    "public_messages",
-                    "public_compact",
+            public_tasks = []
+            if is_public_api_task:
+                if self.has_exclusive_busy():
+                    raise ColabOneConflictError("请等待当前任务完成，或先停止它")
+            else:
+                all_public_tasks = (
+                    [
+                        task
+                        for task in self.tasks.values()
+                        if task.kind in COLABONE_PUBLIC_API_TASK_KINDS
+                        and task.state in ("running", "queued")
+                    ]
+                    if wait_for_public_api
+                    else []
                 )
-                and task.state == "running"
-            ] if wait_for_public_api else []
-            # Reserve the next GPU operation atomically. New API requests see
-            # this task as busy while the current response finishes normally.
-            can_wait = (
-                len(public_tasks) == 1
-                and not self.busy(_ignore_task_id=public_tasks[0].id)
-            )
-            if self.busy() and not can_wait:
-                raise ColabOneConflictError("请等待当前任务完成，或先停止它")
+                public_tasks = list(all_public_tasks)
+                # Reserve the next exclusive GPU operation atomically. Already-running
+                # API requests drain cleanly while queued-only waiters abort immediately
+                # and new API requests see this exclusive task as busy.
+                can_wait = bool(all_public_tasks) and not self.busy(
+                    _ignore_task_ids={task.id for task in all_public_tasks}
+                )
+                if self.busy() and not can_wait:
+                    raise ColabOneConflictError("请等待当前任务完成，或先停止它")
+                if all_public_tasks:
+                    notify_public_scheduler = True
             # Evict oldest finished tasks once history exceeds 50 entries.
             finished_ids = [
                 tid
@@ -1631,11 +1681,16 @@ class ColabOneRuntime:
             ]
             while len(finished_ids) >= 50:
                 self.tasks.pop(finished_ids.pop(0), None)
-            t = ColabOneTask(kind, model_id)
+            t = ColabOneTask(kind, model_id, initial_state=initial_state)
             if public_tasks:
                 t.update(message="正在等待当前 API 请求完成，随后应用所选模型配置")
             self.tasks[t.id] = t
             self.last_active = time.time()
+
+        if notify_public_scheduler:
+            notify_fn = getattr(getattr(self, "public_api", None), "notify_scheduler", None)
+            if callable(notify_fn):
+                notify_fn()
 
         def run():
             final_state = "failed"
@@ -1743,12 +1798,14 @@ class ColabOneRuntime:
         return t.snapshot()
 
     def cancel_task(self, task_id: str) -> dict:
+        notify_public = False
         with self.lock:
             task = self.tasks.get(task_id)
             if task is None:
                 raise KeyError(task_id)
+            is_public_api = task.kind in COLABONE_PUBLIC_API_TASK_KINDS
             with task.lock:
-                if task.state == "queued":
+                if task.state == "queued" and not is_public_api:
                     self._workflow_queue = [
                         item
                         for item in self._workflow_queue
@@ -1762,7 +1819,12 @@ class ColabOneRuntime:
                     done_payload = task._done_payload_locked()
                     task.emit("done", done_payload)
                     return task.snapshot()
+            notify_public = is_public_api
         task.request_cancel()
+        if notify_public:
+            notify_fn = getattr(getattr(self, "public_api", None), "notify_scheduler", None)
+            if callable(notify_fn):
+                notify_fn()
         return task.snapshot()
 
     def _cancel_workflow_queue_locked(
@@ -2659,10 +2721,19 @@ class ColabOneRuntime:
             requested_engine="llama_cpp",
             requested_speculative=getattr(m, "speculative_mode", "auto"),
             requested_kv_cache=getattr(m, "kv_cache_mode", "auto"),
+            requested_parallel_slots=getattr(m, "parallel_slots", 0),
         )
         use_native_mtp = llama_rec.get("speculative_mode") == "mtp"
         llama_tuning = llama_rec.get("tuning") or {}
         mtp_draft_n = int(llama_tuning.get("llama_mtp_draft_n") or 3)
+        effective_parallel = max(
+            1, min(32, int(llama_rec.get("parallel_slots") or 1))
+        )
+        primary_kv_pool_ctx = (
+            max(m.context_length, int(llama_rec.get("kv_pool_tokens") or m.context_length))
+            if not needs_hybrid
+            else m.context_length
+        )
         moe_cache_mib = (
             int(llama_rec.get("moe_cache_mib") or 0)
             if (needs_hybrid and is_moe_arch)
@@ -2726,10 +2797,12 @@ class ColabOneRuntime:
             and m.context_length >= 8192
         ):
             primary_batch_size = 2048
-            primary_ubatch_size = 1024
+            primary_ubatch_size = 512 if effective_parallel >= 4 else 1024
         else:
             primary_batch_size = None
             primary_ubatch_size = None
+        if effective_parallel >= 4 and primary_ubatch_size is not None and primary_ubatch_size > 512:
+            primary_ubatch_size = 512
 
         def make_fit_cmd(
             *,
@@ -2746,6 +2819,7 @@ class ColabOneRuntime:
             enable_mtp: bool = False,
             enable_moe_cache: bool = False,
             enable_lazy_ple: bool = False,
+            parallel_slots: int = effective_parallel,
         ) -> list[str]:
             cmd = [
                 str(engine),
@@ -2794,7 +2868,7 @@ class ColabOneRuntime:
             cms = compute_checkpoint_step(ctx_size) if use_checkpoint_tuning else None
             if cms:
                 cmd.extend(["--checkpoint-min-step", str(cms)])
-            cmd.extend(["--parallel", "1", "--jinja"])
+            cmd.extend(["--parallel", str(max(1, int(parallel_slots))), "--jinja"])
             return cmd
 
         plans: list[tuple[str, list[str]]] = []
@@ -2802,6 +2876,8 @@ class ColabOneRuntime:
         # Scenario 1: Primary optimal auto-fit (100% GPU residency when fitting in
         # VRAM; native MoE/dense VRAM+RAM fit + PR #29887 MoE LRU cache + native MTP + lazy-mmap PLE).
         primary_tags: list[str] = ["--fit on", f"KV {primary_kv_type}"]
+        if effective_parallel > 1:
+            primary_tags.append(f"{effective_parallel} 并发")
         if use_native_mtp:
             primary_tags.append(f"MTP×{mtp_draft_n}")
         if moe_cache_mib > 0:
@@ -2817,6 +2893,7 @@ class ColabOneRuntime:
             (
                 primary_label,
                 make_fit_cmd(
+                    ctx_size=primary_kv_pool_ctx,
                     kv_k=primary_kv_type,
                     kv_v=primary_kv_type,
                     batch_size=primary_batch_size,
@@ -2824,9 +2901,13 @@ class ColabOneRuntime:
                     enable_mtp=use_native_mtp,
                     enable_moe_cache=moe_cache_mib > 0,
                     enable_lazy_ple=is_ple_hybrid,
+                    parallel_slots=effective_parallel,
                 ),
             )
         )
+
+        fallback_parallel = min(effective_parallel, 4)
+        conservative_parallel = min(effective_parallel, 2)
 
         # Scenario 2: Tight-VRAM KV compression + wider CUDA workspace margin.
         # Skip asymmetric KV on MLA models where llama.cpp requires type_k == type_v.
@@ -2840,6 +2921,7 @@ class ColabOneRuntime:
                         fit_target_mib=wide_margin_mib,
                         enable_moe_cache=moe_cache_mib > 0,
                         enable_lazy_ple=is_ple_hybrid,
+                        parallel_slots=fallback_parallel,
                     ),
                 )
             )
@@ -2851,6 +2933,7 @@ class ColabOneRuntime:
                     kv_v="q4_0",
                     fit_target_mib=wide_margin_mib,
                     enable_lazy_ple=is_ple_hybrid,
+                    parallel_slots=fallback_parallel,
                 ),
             )
         )
@@ -2867,6 +2950,7 @@ class ColabOneRuntime:
                     fit_target_mib=wide_margin_mib,
                     cache_ram_mib=None,
                     use_checkpoint_tuning=False,
+                    parallel_slots=fallback_parallel,
                 ),
             )
         )
@@ -2884,6 +2968,7 @@ class ColabOneRuntime:
                         fit_target_mib=wide_margin_mib,
                         cache_ram_mib=None,
                         use_checkpoint_tuning=False,
+                        parallel_slots=conservative_parallel,
                     ),
                 )
             )
@@ -2926,7 +3011,9 @@ class ColabOneRuntime:
             manual_cms = compute_checkpoint_step(m.context_length)
             if manual_cms:
                 manual_moe_cmd.extend(["--checkpoint-min-step", str(manual_cms)])
-            manual_moe_cmd.extend(["--parallel", "1", "--jinja"])
+            if conservative_parallel > 1:
+                manual_moe_cmd.append("--kv-unified")
+            manual_moe_cmd.extend(["--parallel", str(conservative_parallel), "--jinja"])
             plans.append(
                 (
                     f"GPU + 内存 MoE 手动卸载回退（--fit off · {m.cpu_moe_layers} 层专家内存卸载）",
@@ -2950,6 +3037,7 @@ class ColabOneRuntime:
                     fit_target_mib=None,
                     cache_ram_mib=None,
                     use_checkpoint_tuning=False,
+                    parallel_slots=1,
                 ),
             )
         )
@@ -3040,6 +3128,7 @@ class ColabOneRuntime:
             requested_engine=getattr(m, "engine", "auto"),
             requested_speculative=getattr(m, "speculative_mode", "auto"),
             requested_kv_cache=getattr(m, "kv_cache_mode", "auto"),
+            requested_parallel_slots=getattr(m, "parallel_slots", 0),
         )
         if not any(
             bool(c.get("available"))
@@ -3169,6 +3258,7 @@ class ColabOneRuntime:
                     requested_engine=engine_id,
                     requested_speculative=getattr(m, "speculative_mode", "auto"),
                     requested_kv_cache=getattr(m, "kv_cache_mode", "auto"),
+                    requested_parallel_slots=getattr(m, "parallel_slots", 0),
                 )
             )
             try:
@@ -3482,6 +3572,19 @@ class ColabOneRuntime:
                                     "drafter_id": plan.drafter_id,
                                     "kv_cache_mode": plan.kv_cache_mode,
                                     "moe_cache_mib": plan.moe_cache_mib,
+                                    "parallel_slots": max(1, int(getattr(plan, "parallel_slots", 1) or 1)),
+                                    "recommended_parallel_slots": max(
+                                        1,
+                                        int(
+                                            eng_rec.get("recommended_parallel_slots")
+                                            or getattr(plan, "parallel_slots", 1)
+                                            or 1
+                                        ),
+                                    ),
+                                    "kv_pool_tokens": int(
+                                        getattr(plan, "kv_pool_tokens", 0) or effective_ctx
+                                    ),
+                                    "ubatch_size": int(getattr(plan, "ubatch_size", 0) or 0),
                                     "attention_backend": str(
                                         plan.extra.get("attention_backend") or ""
                                     ),
@@ -3506,6 +3609,9 @@ class ColabOneRuntime:
                                         ),
                                         "kv_cache_mode": getattr(
                                             m, "kv_cache_mode", "auto"
+                                        ),
+                                        "parallel_slots": int(
+                                            getattr(m, "parallel_slots", 0) or 0
                                         ),
                                     },
                                     llm_engine=llm_engine_meta,
@@ -9644,6 +9750,18 @@ class ColabOneRuntime:
                             {"total": 0, "cache_hits": 0, "saved_tokens_total": 0}
                         )
                     pub.completed = 0
+                sched_cond = getattr(pub, "_sched_cond", None)
+                if sched_cond is not None:
+                    with sched_cond:
+                        active_slots = getattr(pub, "_active_slots", None)
+                        if isinstance(active_slots, dict):
+                            active_slots.clear()
+                        wait_queue = getattr(pub, "_wait_queue", None)
+                        if hasattr(wait_queue, "clear"):
+                            wait_queue.clear()
+                        if hasattr(pub, "_sched_gen"):
+                            pub._sched_gen = int(getattr(pub, "_sched_gen", 0) or 0) + 1
+                        sched_cond.notify_all()
                     pub.failed = 0
                     pub.total = 0
                     pub.last_request = 0

@@ -1838,6 +1838,33 @@ function translateLoadPlanLabel(raw: string, loc: ColabOneLocale): string {
       "ko-KR": `Strata 안정 호환 로드 (${ctxK} · KV ${kv})`,
     }[loc];
   }
+  const translatePlanExtraToken = (tok: string): string => {
+    const parallelMatch = tok.match(/^(\d+) 并发$/);
+    if (parallelMatch) {
+      const n = parallelMatch[1]!;
+      return {
+        "zh-CN": tok,
+        "en-US": `${n} parallel`,
+        "zh-TW": `${n} 並行`,
+        "zh-HK": `${n} 並發`,
+        "ja-JP": `${n} 並列`,
+        "ko-KR": `${n} 병렬`,
+      }[loc];
+    }
+    const moeCacheMatch = tok.match(/^MoE 缓存 (\d+) MiB$/);
+    if (moeCacheMatch) {
+      const mib = moeCacheMatch[1]!;
+      return {
+        "zh-CN": tok,
+        "en-US": `MoE cache ${mib} MiB`,
+        "zh-TW": `MoE 快取 ${mib} MiB`,
+        "zh-HK": `MoE 快取 ${mib} MiB`,
+        "ja-JP": `MoE キャッシュ ${mib} MiB`,
+        "ko-KR": `MoE 캐시 ${mib} MiB`,
+      }[loc];
+    }
+    return tok;
+  };
   const seppiaPlanMatch = s.match(
     /^Seppia (极速装载|SealKV 均衡装载|SealKV 紧凑装载|原生 MTP 兜底装载|标准解码兜底)（(.+)）$/,
   );
@@ -1887,7 +1914,7 @@ function translateLoadPlanLabel(raw: string, loc: ColabOneLocale): string {
           "ko-KR": "추측 없음",
         },
       };
-      return tokMap[tok]?.[loc] ?? tok;
+      return tokMap[tok]?.[loc] ?? translatePlanExtraToken(tok);
     };
     const inner = innerRaw
       .split(" · ")
@@ -1997,7 +2024,7 @@ function translateLoadPlanLabel(raw: string, loc: ColabOneLocale): string {
           "ko-KR": "추측 없음",
         },
       };
-      return tokMap[tok]?.[loc] ?? tok;
+      return tokMap[tok]?.[loc] ?? translatePlanExtraToken(tok);
     };
     const inner = innerRaw
       .split(" · ")
@@ -2034,7 +2061,49 @@ function translateLoadPlanLabel(raw: string, loc: ColabOneLocale): string {
       ? `SGLang ${kLabel} (${inner})`
       : `SGLang ${kLabel}（${inner}）`;
   }
-  return exactPlan[s]?.[loc] ?? s;
+  if (exactPlan[s]) return exactPlan[s][loc];
+  const llamaPrimaryMatch = s.match(
+    /^(GPU 显存 \+ 内存 PLE 协同装配|GPU 显存 \+ 系统内存智能混合装配|全量 GPU 驻留)（(.+)）$/,
+  );
+  if (llamaPrimaryMatch) {
+    const headRaw = llamaPrimaryMatch[1]!;
+    const innerRaw = llamaPrimaryMatch[2]!;
+    const headMap: Record<string, ColabOneLocaleTable> = {
+      "GPU 显存 + 内存 PLE 协同装配": {
+        "zh-CN": headRaw,
+        "en-US": "GPU VRAM + RAM PLE hybrid",
+        "zh-TW": "GPU VRAM + 記憶體 PLE 協同裝配",
+        "zh-HK": "GPU 顯存 + 記憶體 PLE 協同裝配",
+        "ja-JP": "GPU VRAM + RAM PLE ハイブリッド",
+        "ko-KR": "GPU VRAM + RAM PLE 하이브리드",
+      },
+      "GPU 显存 + 系统内存智能混合装配": {
+        "zh-CN": headRaw,
+        "en-US": "GPU VRAM + system RAM hybrid",
+        "zh-TW": "GPU VRAM + 系統記憶體智慧混合裝配",
+        "zh-HK": "GPU 顯存 + 系統記憶體智能混合裝配",
+        "ja-JP": "GPU VRAM + システム RAM スマートハイブリッド",
+        "ko-KR": "GPU VRAM + 시스템 RAM 스마트 하이브리드",
+      },
+      "全量 GPU 驻留": {
+        "zh-CN": headRaw,
+        "en-US": "Full GPU residency",
+        "zh-TW": "全量 GPU 駐留",
+        "zh-HK": "全量 GPU 駐留",
+        "ja-JP": "フル GPU ロード",
+        "ko-KR": "전체 GPU 로드",
+      },
+    };
+    const head = headMap[headRaw]?.[loc] ?? headRaw;
+    const inner = innerRaw
+      .split(" · ")
+      .map((part) => translatePlanExtraToken(part.trim()))
+      .join(" · ");
+    return loc === "en-US" || loc === "ko-KR"
+      ? `${head} (${inner})`
+      : `${head}（${inner}）`;
+  }
+  return s;
 }
 
 function translateFallbackFileWord(raw: string, loc: ColabOneLocale): string {
@@ -3036,6 +3105,26 @@ function translateTaskTail(
 }
 
 const PATTERN_RULES: PatternRule[] = [
+  {
+    re: /^请求排队已满（当前并发已满且等待队列达到上限 (\d+)），请稍后重试$/,
+    format: (m, loc) => {
+      const limit = m[1]!;
+      switch (loc) {
+        case "en-US":
+          return `Request queue is full (all concurrency slots busy and wait queue reached limit ${limit}); please retry later`;
+        case "zh-TW":
+          return `請求排隊已滿（目前並行已滿且等待佇列達到上限 ${limit}），請稍後重試`;
+        case "zh-HK":
+          return `請求排隊已滿（現時並發已滿且等待隊列達到上限 ${limit}），請稍後重試`;
+        case "ja-JP":
+          return `リクエストキューが満杯です（並列スロットが埋まっており待機上限 ${limit} に到達）。しばらくしてから再試行してください`;
+        case "ko-KR":
+          return `요청 대기열이 가득 찼습니다 (모든 병렬 슬롯 사용 중, 대기 한도 ${limit} 도달). 잠시 후 다시 시도해 주세요`;
+        default:
+          return m[0];
+      }
+    },
+  },
   // === Compound operation & remote task logs (recursive) ===
   {
     re: /^(.+)：完成$/,
@@ -10292,7 +10381,7 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
-    re: /^正在按更新前规格自动重新装载模型 (.+?)(?:（((?:\d+K|\d+\s+tokens|上下文\s+\d+|温度\s+[^\s）·]+)(?:\s*·\s*(?:\d+K|\d+\s+tokens|上下文\s+\d+|温度\s+[^\s）·]+))*)）)?$/,
+    re: /^正在按更新前规格自动重新装载模型 (.+?)(?:（((?:\d+K|\d+\s+tokens|上下文\s+\d+|温度\s+[^\s）·]+|\d+\s*并发)(?:\s*·\s*(?:\d+K|\d+\s+tokens|上下文\s+\d+|温度\s+[^\s）·]+|\d+\s*并发))*)）)?$/,
     format: (m, loc) => {
       const name = m[1];
       const rawSpec = m[2] || "";
@@ -10329,6 +10418,24 @@ const PATTERN_RULES: PatternRule[] = [
                 return `温度 ${t}`;
               case "ko-KR":
                 return `온도 ${t}`;
+              default:
+                return part;
+            }
+          }
+          const parallelMatch = part.match(/^(\d+)\s*并发$/);
+          if (parallelMatch) {
+            const n = parallelMatch[1]!;
+            switch (loc) {
+              case "en-US":
+                return `${n} parallel`;
+              case "zh-TW":
+                return `${n} 並行`;
+              case "zh-HK":
+                return `${n} 並發`;
+              case "ja-JP":
+                return `${n} 並列`;
+              case "ko-KR":
+                return `${n} 병렬`;
               default:
                 return part;
             }

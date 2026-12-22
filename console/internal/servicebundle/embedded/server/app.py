@@ -54,6 +54,7 @@ class ColabOneDownloadRequest(BaseModel):
     engine: Literal["auto", "seppia", "strata", "sglang", "llama_cpp"] | None = None
     speculative_mode: Literal["auto", "dflash2", "mtp", "off"] | None = None
     kv_cache_mode: Literal["auto", "bf16", "q8_0", "seal4", "seal3", "seal2", "q4_0"] | None = None
+    parallel_slots: int | None = Field(default=None, ge=0, le=64)
 
     @field_validator("hf_token")
     @classmethod
@@ -80,6 +81,7 @@ class ColabOneLoadOptions(BaseModel):
     engine: Literal["auto", "seppia", "strata", "sglang", "llama_cpp"] | None = None
     speculative_mode: Literal["auto", "dflash2", "mtp", "off"] | None = None
     kv_cache_mode: Literal["auto", "bf16", "q8_0", "seal4", "seal3", "seal2", "q4_0"] | None = None
+    parallel_slots: int | None = Field(default=None, ge=0, le=64)
 
 
 class ColabOneModelApiIdRequest(BaseModel):
@@ -455,6 +457,7 @@ def create_colabone_app(runtime, token, background=False):
                 "engine",
                 "speculative_mode",
                 "kv_cache_mode",
+                "parallel_slots",
             },
             exclude_none=True,
         )

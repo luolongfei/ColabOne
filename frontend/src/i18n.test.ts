@@ -5251,6 +5251,16 @@ describe("Guest output share locale isolation and cold-load bootstrap", () => {
       "Google Public API 请求受限，正在退避后继续排队分配 G4（第 5 次）",
       "Google Colab Public API 分配请求触发限流（HTTP 429），15 秒后自动重试（第 5 次）",
       "免费配额项目的 Colab Public API 权限正在 Google 侧生效，5 秒后自动重试",
+      "并发槽位需在 0 到 64 之间",
+      "当前远端服务尚未升级，已忽略自定义并发槽位配置（升级远端服务后生效）",
+      "模型正在切换或实例繁忙，请稍后重试",
+      "请求排队等待超时，请稍后重试",
+      "请求排队已满（当前并发已满且等待队列达到上限 32），请稍后重试",
+      "正在按更新前规格自动重新装载模型 DeepSeek-V4.1-Flash（512K · 温度 0.7 · 4 并发）",
+      "启动 llama.cpp：GPU 显存 + 系统内存智能混合装配（--fit on · KV q8_0 · 4 并发 · MoE 缓存 24576 MiB）",
+      "启动 llama.cpp：全量 GPU 驻留（FlashAttn · --fit on · KV q8_0 · 16 并发 · MTP×3）",
+      "启动 Seppia：Seppia 极速装载（全显存常驻 · Hybrid 投机 · KV bf16 · 16 并发 · 0-VRAM PLE）",
+      "启动 SGLang：SGLang RadixAttention 装载（FP8 · DFlash2 块验证 · BF16 高精度 KV · 32 并发 · 连续批处理）",
     ];
     for (const loc of ALL_LOCALES) {
       setColabOneLocale(loc, { persist: false, syncNative: false });

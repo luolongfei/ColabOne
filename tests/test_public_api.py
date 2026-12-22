@@ -5671,6 +5671,297 @@ def test_review_regression_guards_anthropic_strata_and_auto_compat(gateway):
         assert latest_msg_metric["completion_tokens"] == 7
 
 
+def test_public_api_parallel_execution_fifo_queue_and_aggregate_telemetry(gateway):
+    runtime = gateway.runtime
+    runtime.active_options = {"context_length": 32768, "parallel_slots": 2}
+    runtime.active_llm_engine = {
+        "id": "llama_cpp",
+        "parallel_slots": 2,
+        "kv_pool_tokens": 32768,
+    }
+    both_entered = threading.Event()
+    release_first_two = threading.Event()
+    state_lock = threading.Lock()
+    in_flight = 0
+    max_observed = 0
+    order: list[str] = []
+
+    def upstream(request):
+        nonlocal in_flight, max_observed
+        body = json.loads(request.content)
+        tag = body["messages"][-1]["content"]
+        with state_lock:
+            order.append(tag)
+            in_flight += 1
+            max_observed = max(max_observed, in_flight)
+            if in_flight >= 2:
+                both_entered.set()
+        if tag in ("req-1", "req-2"):
+            assert release_first_two.wait(timeout=5.0)
+        with state_lock:
+            in_flight -= 1
+        return httpx.Response(
+            200,
+            json={
+                "id": f"chatcmpl-{tag}",
+                "object": "chat.completion",
+                "choices": [
+                    {"message": {"role": "assistant", "content": f"ok:{tag}"}, "finish_reason": "stop", "index": 0}
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+                "timings": {"predicted_n": 10, "predicted_ms": 200.0},
+            },
+        )
+
+    runtime.chat_transport = httpx.MockTransport(upstream)
+    results: dict[str, tuple[int, dict]] = {}
+
+    def _call(client, tag):
+        r = client.post(
+            "/v1/chat/completions",
+            json=chat(model="test-model", messages=[{"role": "user", "content": tag}]),
+            headers=AUTH,
+        )
+        results[tag] = (r.status_code, r.json())
+
+    with TestClient(create_colabone_public_app(gateway)) as client:
+        t1 = threading.Thread(target=_call, args=(client, "req-1"))
+        t2 = threading.Thread(target=_call, args=(client, "req-2"))
+        t1.start()
+        t2.start()
+        assert both_entered.wait(timeout=5.0), "Two requests must execute genuinely in parallel"
+        t3 = threading.Thread(target=_call, args=(client, "req-3"))
+        t3.start()
+        deadline = time.monotonic() + 5.0
+        snap_mid = gateway.snapshot()
+        while time.monotonic() < deadline:
+            snap_mid = gateway.snapshot()
+            if snap_mid["active"] == 2 and snap_mid["queued"] == 1:
+                break
+            time.sleep(0.02)
+        assert snap_mid["active"] == 2
+        assert snap_mid["queued"] == 1
+        assert snap_mid["max_parallel"] == 2
+        assert snap_mid["max_queue"] == 32
+        release_first_two.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        t3.join(timeout=5.0)
+
+    assert max_observed == 2
+    assert results["req-1"][0] == 200 and results["req-2"][0] == 200 and results["req-3"][0] == 200
+    assert order[-1] == "req-3"
+    snap_end = gateway.snapshot()
+    assert snap_end["active"] == 0 and snap_end["queued"] == 0
+    assert snap_end["completed"] == 3
+
+
+def test_public_api_queue_full_429_kv_admission_and_exclusive_drain(gateway):
+    runtime = gateway.runtime
+    runtime.active_options = {"context_length": 8192, "parallel_slots": 4}
+    runtime.active_llm_engine = {
+        "id": "llama_cpp",
+        "parallel_slots": 4,
+        "kv_pool_tokens": 8192,
+    }
+    gateway.max_queue_size = 1
+
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    in_flight_big = 0
+    max_big = 0
+    big_lock = threading.Lock()
+
+    def upstream(request):
+        nonlocal in_flight_big, max_big
+        body = json.loads(request.content)
+        txt = body["messages"][-1]["content"]
+        is_big = len(txt) > 1000
+        if is_big:
+            with big_lock:
+                in_flight_big += 1
+                max_big = max(max_big, in_flight_big)
+                first_entered.set()
+            assert release_first.wait(timeout=5.0)
+            with big_lock:
+                in_flight_big -= 1
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-kv",
+                "object": "chat.completion",
+                "choices": [{"message": {"role": "assistant", "content": "done"}, "finish_reason": "stop", "index": 0}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 8, "total_tokens": 108},
+            },
+        )
+
+    runtime.chat_transport = httpx.MockTransport(upstream)
+    big_prompt = "token " * 3800  # ~4500+ est tokens -> 2 concurrent would exceed 92% of 8192 KV pool
+    statuses: dict[str, tuple[int, dict, str | None]] = {}
+
+    def _post(client, key, text):
+        r = client.post(
+            "/v1/chat/completions",
+            json=chat(model="test-model", messages=[{"role": "user", "content": text}]),
+            headers=AUTH,
+        )
+        statuses[key] = (r.status_code, r.json(), r.headers.get("retry-after"))
+
+    with TestClient(create_colabone_public_app(gateway)) as client:
+        t1 = threading.Thread(target=_post, args=(client, "big1", big_prompt))
+        t1.start()
+        assert first_entered.wait(timeout=5.0)
+        # Second large prompt must queue due to KV pool admission even though max_parallel == 4!
+        t2 = threading.Thread(target=_post, args=(client, "big2", big_prompt))
+        t2.start()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and gateway.snapshot()["queued"] < 1:
+            time.sleep(0.02)
+        assert gateway.snapshot()["queued"] == 1
+        # Third request hits max_queue_size == 1 -> HTTP 429 with Retry-After!
+        _post(client, "overflow", big_prompt)
+        assert statuses["overflow"][0] == 429
+        assert statuses["overflow"][1]["error"]["code"] == "queue_full"
+        assert statuses["overflow"][2] == "5"
+
+        # Exclusive load with wait_for_public_api=True drains running big1 and immediately aborts queued big2.
+        load_started = threading.Event()
+        load_done = threading.Event()
+
+        def _fake_load(_t):
+            load_started.set()
+            load_done.set()
+
+        runtime.submit("load", "test-model", _fake_load, wait_for_public_api=True)
+        t2.join(timeout=5.0)
+        assert statuses["big2"][0] == 409
+        assert not load_started.is_set()
+        release_first.set()
+        t1.join(timeout=5.0)
+        assert load_done.wait(timeout=5.0)
+
+    assert max_big == 1
+    assert statuses["big1"][0] == 200
+
+
+def test_public_api_cancel_queued_task_releases_slot_and_records_wait_ms(gateway):
+    """Cancelling a queued Public API task via runtime.cancel_task must wake the worker,
+    record queue_wait_ms, emit a single clean cancellation, and promote the next waiter."""
+    runtime = gateway.runtime
+    runtime.active_options = {"context_length": 8192, "parallel_slots": 1}
+    runtime.active_llm_engine = {
+        "id": "llama_cpp",
+        "parallel_slots": 1,
+        "kv_pool_tokens": 8192,
+    }
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    executed: list[str] = []
+
+    def upstream(request):
+        body = json.loads(request.content)
+        tag = body["messages"][-1]["content"]
+        executed.append(tag)
+        if tag == "first":
+            first_entered.set()
+            assert release_first.wait(timeout=5.0)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"chatcmpl-{tag}",
+                "object": "chat.completion",
+                "choices": [{"message": {"role": "assistant", "content": tag}, "finish_reason": "stop", "index": 0}],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12},
+            },
+        )
+
+    runtime.chat_transport = httpx.MockTransport(upstream)
+    results: dict[str, int] = {}
+
+    def _post(client, tag):
+        r = client.post(
+            "/v1/chat/completions",
+            json=chat(model="test-model", messages=[{"role": "user", "content": tag}]),
+            headers=AUTH,
+        )
+        results[tag] = r.status_code
+
+    with TestClient(create_colabone_public_app(gateway)) as client:
+        t1 = threading.Thread(target=_post, args=(client, "first"))
+        t1.start()
+        assert first_entered.wait(timeout=5.0)
+
+        t2 = threading.Thread(target=_post, args=(client, "second-cancel"))
+        t3 = threading.Thread(target=_post, args=(client, "third-promote"))
+        t2.start()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and gateway.snapshot()["queued"] < 1:
+            time.sleep(0.02)
+        t3.start()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and gateway.snapshot()["queued"] < 2:
+            time.sleep(0.02)
+
+        snap_q = gateway.snapshot()
+        queued_items = [r for r in snap_q["recent_requests"] if r["state"] == "queued"]
+        pos1_item = next(r for r in queued_items if r["queue_position"] == 1)
+        pos1_id = pos1_item["id"]
+        time.sleep(0.06)
+
+        # Cancel queued task via runtime.cancel_task (same path as DELETE /api/v1/tasks/{id}).
+        runtime.cancel_task(pos1_id)
+        t2.join(timeout=5.0)
+        assert not t2.is_alive()
+        assert results["second-cancel"] == 502
+
+        snap_after_cancel = gateway.snapshot()
+        cancelled_rec = next(r for r in snap_after_cancel["recent_requests"] if r["id"] == pos1_id)
+        assert cancelled_rec["state"] == "cancelled"
+        assert cancelled_rec["queue_wait_ms"] >= 30
+        assert snap_after_cancel["queued"] == 1
+
+        # Releasing first must promote third cleanly (second must never hit upstream).
+        release_first.set()
+        t1.join(timeout=5.0)
+        t3.join(timeout=5.0)
+
+    assert results["first"] == 200
+    assert results["third-promote"] == 200
+    assert executed == ["first", "third-promote"]
+    snap_final = gateway.snapshot()
+    assert snap_final["active"] == 0 and snap_final["queued"] == 0
+
+
+def test_public_api_history_retains_all_live_jobs_beyond_50_for_aggregate_tps(gateway):
+    """When >50 concurrent live jobs exist, snapshot recent_requests and aggregate_tokens_per_second
+    must retain every live running/queued job without losing older running streams."""
+    from server.runtime import ColabOneTask
+
+    with gateway.lock:
+        for idx in range(55):
+            task = ColabOneTask("public_chat", "test-model", initial_state="running")
+            metric, acc = gateway._init_slot_metric("chat", "test-model", True)
+            metric["seq"] = idx + 1
+            metric["id"] = task.id
+            metric["state"] = "running"
+            metric["tokens_per_second"] = 10.0
+            metric["_registered"] = True
+            gateway.jobs[task.id] = {
+                "kind": "chat",
+                "task": task,
+                "metric": metric,
+                "acc": acc,
+            }
+            gateway.request_history.append(metric)
+
+    snap = gateway.snapshot()
+    assert snap["active"] == 55
+    assert len(snap["recent_requests"]) == 55
+    assert snap["aggregate_tokens_per_second"] == pytest.approx(550.0, abs=0.1)
+
+
+
+
 
 
 

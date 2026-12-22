@@ -2882,8 +2882,12 @@ func (c *ColabOneController) runtimeSupportsSeal3(endpoint string) bool {
 	return c.runtimeSupportsCapabilityWithFallback(endpoint, "llm_seal3_kv")
 }
 
-// sanitizeRemoteMultiEngineOptions downgrades newer engine/KV enum values (strata, seal3)
-// when targeting an older remote service that lacks llm_strata_engine / llm_seal3_kv.
+func (c *ColabOneController) runtimeSupportsMultiConcurrency(endpoint string) bool {
+	return c.runtimeSupportsCapabilityWithFallback(endpoint, "llm_multi_concurrency")
+}
+
+// sanitizeRemoteMultiEngineOptions downgrades newer engine/KV/concurrency fields (strata, seal3,
+// parallel_slots) when targeting an older remote service lacking the corresponding capability.
 func (c *ColabOneController) sanitizeRemoteMultiEngineOptions(opts map[string]any, endpoint string, emitLog bool) {
 	if opts == nil {
 		return
@@ -2899,6 +2903,12 @@ func (c *ColabOneController) sanitizeRemoteMultiEngineOptions(opts map[string]an
 		if emitLog {
 			c.log("当前远端服务尚未升级，已将 SealKV 3-bit 自动降级为 SealKV 4-bit（升级远端服务后生效）", "模型", "warning")
 		}
+	}
+	if !c.runtimeSupportsMultiConcurrency(endpoint) {
+		if ps, ok := asExactInt(opts["parallel_slots"]); ok && ps > 0 && emitLog {
+			c.log("当前远端服务尚未升级，已忽略自定义并发槽位配置（升级远端服务后生效）", "模型", "warning")
+		}
+		delete(opts, "parallel_slots")
 	}
 }
 
@@ -3053,11 +3063,14 @@ func extractRestoreModelOptions(raw any) map[string]any {
 	case "auto", "bf16", "q8_0", "seal4", "seal3", "seal2", "q4_0":
 		out["kv_cache_mode"] = kvMode
 	}
+	if ps, ok := asExactInt(m["parallel_slots"]); ok && ps >= 0 && ps <= 64 {
+		out["parallel_slots"] = ps
+	}
 	return out
 }
 
 func formatModelOptionsLabel(options map[string]any) string {
-	parts := make([]string, 0, 2)
+	parts := make([]string, 0, 3)
 	if ctxLen, ok := asExactInt(options["context_length"]); ok && ctxLen > 0 {
 		if ctxLen%1024 == 0 {
 			parts = append(parts, fmt.Sprintf("%dK", ctxLen/1024))
@@ -3067,6 +3080,9 @@ func formatModelOptionsLabel(options map[string]any) string {
 	}
 	if temp, ok := asFloat(options["temperature"]); ok {
 		parts = append(parts, fmt.Sprintf("温度 %g", temp))
+	}
+	if ps, ok := asExactInt(options["parallel_slots"]); ok && ps > 0 {
+		parts = append(parts, fmt.Sprintf("%d 并发", ps))
 	}
 	return strings.Join(parts, " · ")
 }
@@ -3354,7 +3370,7 @@ func (c *ColabOneController) restoreRemoteAfterUpgrade(ctx context.Context, plan
 			c.log(fmt.Sprintf("自动重新装载模型 %s 失败，请手动装载：%v", label, err), "模型", "warning")
 		} else {
 			if !c.runtimeSupportsMultiEngine(endpoint) {
-				modelOptions = stripMapKeys(modelOptions, "engine", "speculative_mode", "kv_cache_mode")
+				modelOptions = stripMapKeys(modelOptions, "engine", "speculative_mode", "kv_cache_mode", "parallel_slots")
 			} else {
 				c.sanitizeRemoteMultiEngineOptions(modelOptions, endpoint, false)
 			}
@@ -6121,6 +6137,7 @@ var colabOneMultiEngineSpecFields = []string{
 	"engine",
 	"speculative_mode",
 	"kv_cache_mode",
+	"parallel_slots",
 	"drafter_id",
 }
 

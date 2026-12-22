@@ -2489,7 +2489,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 				dlBody["load"] = true
 				loadKeys := []string{"context_length", "temperature"}
 				if c.runtimeSupportsMultiEngine("") {
-					loadKeys = append(loadKeys, "engine", "speculative_mode", "kv_cache_mode")
+					loadKeys = append(loadKeys, "engine", "speculative_mode", "kv_cache_mode", "parallel_slots")
 				}
 				for _, k := range loadKeys {
 					if val, exists := payloadCopy[k]; exists {
@@ -3151,7 +3151,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			dlBody["load"] = true
 			loadKeys := []string{"context_length", "temperature"}
 			if c.runtimeSupportsMultiEngine("") {
-				loadKeys = append(loadKeys, "engine", "speculative_mode", "kv_cache_mode")
+				loadKeys = append(loadKeys, "engine", "speculative_mode", "kv_cache_mode", "parallel_slots")
 			}
 			for _, k := range loadKeys {
 				if val, exists := payload[k]; exists {
@@ -3185,7 +3185,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		options := make(map[string]any)
 		loadKeys := []string{"context_length", "temperature"}
 		if c.runtimeSupportsMultiEngine("") {
-			loadKeys = append(loadKeys, "engine", "speculative_mode", "kv_cache_mode")
+			loadKeys = append(loadKeys, "engine", "speculative_mode", "kv_cache_mode", "parallel_slots")
 		}
 		for _, k := range loadKeys {
 			if val, exists := payload[k]; exists {

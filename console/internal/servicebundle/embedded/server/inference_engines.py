@@ -139,6 +139,9 @@ class ColabOneEngineLaunchPlan:
     drafter_id: str = ""
     kv_cache_mode: str = "q8_0"
     moe_cache_mib: int = 0
+    parallel_slots: int = 1
+    kv_pool_tokens: int = 0
+    ubatch_size: int = 0
     needs_hybrid: bool = False
     health_url: str = "http://127.0.0.1:8081/health"
     startup_timeout_seconds: int = 600
@@ -544,6 +547,7 @@ class ColabOneSeppiaAdapter:
             ctx_size: int,
             use_drafter_path: bool = False,
             embed_host: str = embed_host_flag,
+            max_batch: int | None = None,
         ) -> list[str]:
             cmd = [
                 str(binary),
@@ -575,10 +579,14 @@ class ColabOneSeppiaAdapter:
                 "--drafter",
                 drafter,
             ]
+            if max_batch is not None and max_batch > 0:
+                cmd.extend(["--max-batch", str(max_batch)])
             if use_drafter_path and drafter_dir is not None:
                 cmd.extend(["--drafter-path", str(drafter_dir)])
             return cmd
 
+        effective_parallel = max(1, min(64, int(recommendation.get("parallel_slots") or 1)))
+        parallel_suffix = f" · {effective_parallel} 并发" if effective_parallel > 1 else ""
         plans: list[ColabOneEngineLaunchPlan] = []
         primary_drafter = "none"
         use_dflash_path = False
@@ -605,18 +613,21 @@ class ColabOneSeppiaAdapter:
             ColabOneEngineLaunchPlan(
                 engine_id=cls.engine_id,
                 engine_version=engine_version,
-                label=f"Seppia 极速装载（{cache_tag} · {spec_label} · KV {kv_label} · 0-VRAM PLE）",
+                label=f"Seppia 极速装载（{cache_tag} · {spec_label} · KV {kv_label}{parallel_suffix} · 0-VRAM PLE）",
                 args=_make_cmd(
                     drafter=primary_drafter,
                     kv_mode=rec_kv,
                     ctx_size=ctx,
                     use_drafter_path=use_dflash_path,
+                    max_batch=effective_parallel,
                 ),
                 env=env,
                 effective_ctx=ctx,
                 speculative_mode="off" if primary_drafter == "none" else primary_drafter,
                 drafter_id=drafter_id if primary_drafter == "dflash2" else "",
                 kv_cache_mode=rec_kv,
+                parallel_slots=effective_parallel,
+                kv_pool_tokens=ctx,
                 needs_hybrid=not full_vram,
             )
         )
@@ -628,19 +639,22 @@ class ColabOneSeppiaAdapter:
                 ColabOneEngineLaunchPlan(
                     engine_id=cls.engine_id,
                     engine_version=engine_version,
-                    label=f"Seppia SealKV 均衡装载（{spec_label} · KV seal3 · 0-VRAM PLE）",
+                    label=f"Seppia SealKV 均衡装载（{spec_label} · KV seal3{parallel_suffix} · 0-VRAM PLE）",
                     args=_make_cmd(
                         drafter=primary_drafter,
                         kv_mode="seal3",
                         ctx_size=ctx,
                         use_drafter_path=use_dflash_path,
                         embed_host="on",
+                        max_batch=effective_parallel,
                     ),
                     env=env,
                     effective_ctx=ctx,
                     speculative_mode="off" if primary_drafter == "none" else primary_drafter,
                     drafter_id=drafter_id if primary_drafter == "dflash2" else "",
                     kv_cache_mode="seal3",
+                    parallel_slots=effective_parallel,
+                    kv_pool_tokens=ctx,
                     needs_hybrid=not full_vram,
                 )
             )
@@ -651,25 +665,29 @@ class ColabOneSeppiaAdapter:
                 ColabOneEngineLaunchPlan(
                     engine_id=cls.engine_id,
                     engine_version=engine_version,
-                    label=f"Seppia SealKV 紧凑装载（{spec_label} · KV seal2 · 0-VRAM PLE）",
+                    label=f"Seppia SealKV 紧凑装载（{spec_label} · KV seal2{parallel_suffix} · 0-VRAM PLE）",
                     args=_make_cmd(
                         drafter=primary_drafter,
                         kv_mode="seal2",
                         ctx_size=ctx,
                         use_drafter_path=use_dflash_path,
                         embed_host="on",
+                        max_batch=effective_parallel,
                     ),
                     env=env,
                     effective_ctx=ctx,
                     speculative_mode="off" if primary_drafter == "none" else primary_drafter,
                     drafter_id=drafter_id if primary_drafter == "dflash2" else "",
                     kv_cache_mode="seal2",
+                    parallel_slots=effective_parallel,
+                    kv_pool_tokens=ctx,
                     needs_hybrid=not full_vram,
                 )
             )
 
         # Plan 4: Native MTP fallback if external DFlash2 drafter fails or disagrees with fine-tuned weights.
         if primary_drafter == "dflash2" and profile["has_native_mtp"]:
+            fallback_batch = min(effective_parallel, 4)
             plans.append(
                 ColabOneEngineLaunchPlan(
                     engine_id=cls.engine_id,
@@ -681,18 +699,21 @@ class ColabOneSeppiaAdapter:
                         ctx_size=ctx,
                         use_drafter_path=False,
                         embed_host="on",
+                        max_batch=fallback_batch,
                     ),
                     env=env,
                     effective_ctx=ctx,
                     speculative_mode="mtp",
                     drafter_id="",
                     kv_cache_mode="seal2",
+                    parallel_slots=fallback_batch,
+                    kv_pool_tokens=ctx,
                     needs_hybrid=not full_vram,
                 )
             )
 
-        # Plan 5: Plain decode safety net (always emitted if speculative, >32K ctx, or --embed-host off).
-        if primary_drafter != "none" or ctx > 32768 or embed_host_flag == "off":
+        # Plan 5: Plain decode safety net (also covers binaries without --max-batch).
+        if primary_drafter != "none" or ctx > 32768 or embed_host_flag == "off" or effective_parallel > 1:
             safe_ctx = min(ctx, 32768)
             plans.append(
                 ColabOneEngineLaunchPlan(
@@ -705,12 +726,15 @@ class ColabOneSeppiaAdapter:
                         ctx_size=safe_ctx,
                         use_drafter_path=False,
                         embed_host="on",
+                        max_batch=None,
                     ),
                     env=env,
                     effective_ctx=safe_ctx,
                     speculative_mode="off",
                     drafter_id="",
                     kv_cache_mode="seal2",
+                    parallel_slots=1,
+                    kv_pool_tokens=safe_ctx,
                     needs_hybrid=not full_vram,
                 )
             )
@@ -2015,6 +2039,7 @@ class ColabOneSGLangAdapter:
             attention_backend: str = attn_backend,
             sampling_backend: str = "",
             include_parsers: bool = True,
+            max_running_requests: int | None = None,
         ) -> list[str]:
             cmd = [
                 str(python_bin),
@@ -2035,6 +2060,8 @@ class ColabOneSGLangAdapter:
                 "--chunked-prefill-size",
                 str(chunked_prefill),
             ]
+            if max_running_requests is not None and max_running_requests > 0:
+                cmd.extend(["--max-running-requests", str(max_running_requests)])
             if attention_backend:
                 cmd.extend(["--attention-backend", attention_backend])
             if sampling_backend:
@@ -2083,6 +2110,8 @@ class ColabOneSGLangAdapter:
         elif rec_spec in ("dflash2", "mtp") and profile["has_native_mtp"]:
             primary_spec = "mtp"
 
+        effective_parallel = max(1, min(64, int(recommendation.get("parallel_slots") or 8)))
+        parallel_suffix = f" · {effective_parallel} 并发" if effective_parallel > 1 else ""
         plans: list[ColabOneEngineLaunchPlan] = []
         spec_tag = (
             "DFlash2 块验证"
@@ -2096,19 +2125,22 @@ class ColabOneSGLangAdapter:
             ColabOneEngineLaunchPlan(
                 engine_id=cls.engine_id,
                 engine_version=engine_version,
-                label=f"SGLang RadixAttention 装载（{backend_tag} · {spec_tag} · {kv_tag} · 连续批处理）",
+                label=f"SGLang RadixAttention 装载（{backend_tag} · {spec_tag} · {kv_tag}{parallel_suffix} · 连续批处理）",
                 args=_make_cmd(
                     mem_fraction=primary_mem_frac,
                     spec_mode=primary_spec,
                     kv_mode=rec_kv,
                     ctx_size=ctx,
                     use_block_verify=True,
+                    max_running_requests=effective_parallel,
                 ),
                 env=env,
                 effective_ctx=ctx,
                 speculative_mode=primary_spec,
                 drafter_id=drafter_id if primary_spec == "dflash2" else "",
                 kv_cache_mode=rec_kv,
+                parallel_slots=effective_parallel,
+                kv_pool_tokens=ctx,
                 needs_hybrid=False,
                 startup_timeout_seconds=900,
                 extra={"attention_backend": attn_backend},
@@ -2118,6 +2150,7 @@ class ColabOneSGLangAdapter:
         # Plan 2: Tighter static memory fraction (and drop block-verify / optional FA3 fallback for resilience).
         tight_kv = "q8_0" if supports_fp8_kv else "bf16"
         tight_mem = max(0.75, round(primary_mem_frac - 0.08, 2))
+        tight_parallel = min(effective_parallel, 16)
         plans.append(
             ColabOneEngineLaunchPlan(
                 engine_id=cls.engine_id,
@@ -2130,12 +2163,15 @@ class ColabOneSGLangAdapter:
                     ctx_size=ctx,
                     use_block_verify=False,
                     attention_backend="",
+                    max_running_requests=tight_parallel,
                 ),
                 env=env,
                 effective_ctx=ctx,
                 speculative_mode=primary_spec,
                 drafter_id=drafter_id if primary_spec == "dflash2" else "",
                 kv_cache_mode=tight_kv,
+                parallel_slots=tight_parallel,
+                kv_pool_tokens=ctx,
                 needs_hybrid=False,
                 startup_timeout_seconds=900,
             )
@@ -2143,6 +2179,7 @@ class ColabOneSGLangAdapter:
 
         # Plan 3: Universal Triton + PyTorch sampling safety fallback without speculative decoding or custom parsers.
         safe_ctx = min(ctx, 32768)
+        safe_parallel = min(effective_parallel, 4)
         plans.append(
             ColabOneEngineLaunchPlan(
                 engine_id=cls.engine_id,
@@ -2157,12 +2194,15 @@ class ColabOneSGLangAdapter:
                     attention_backend="triton",
                     sampling_backend="pytorch",
                     include_parsers=False,
+                    max_running_requests=None,
                 ),
                 env=env,
                 effective_ctx=safe_ctx,
                 speculative_mode="off",
                 drafter_id="",
                 kv_cache_mode=tight_kv,
+                parallel_slots=safe_parallel,
+                kv_pool_tokens=safe_ctx,
                 needs_hybrid=False,
                 startup_timeout_seconds=900,
                 extra={"attention_backend": "triton"},
@@ -2208,7 +2248,8 @@ class ColabOneLlamaCppAdapter:
         )
         plans: list[ColabOneEngineLaunchPlan] = []
         for label, args in raw_plans:
-            eff_ctx = runtime._plan_context_length(args, model.context_length)
+            plan_ctx = runtime._plan_context_length(args, model.context_length)
+            eff_ctx = min(int(model.context_length), int(plan_ctx)) if plan_ctx > 0 else int(model.context_length)
             spec_mode = "mtp" if "--spec-type" in args and "draft-mtp" in args else "off"
             moe_cache = 0
             if "--moe-cache-mib" in args:
@@ -2216,6 +2257,18 @@ class ColabOneLlamaCppAdapter:
                     moe_cache = int(args[args.index("--moe-cache-mib") + 1])
                 except (ValueError, IndexError):
                     moe_cache = 0
+            parallel_slots = 1
+            if "--parallel" in args:
+                try:
+                    parallel_slots = max(1, int(args[args.index("--parallel") + 1]))
+                except (ValueError, IndexError):
+                    parallel_slots = 1
+            ubatch_size = 0
+            if "--ubatch-size" in args:
+                try:
+                    ubatch_size = max(0, int(args[args.index("--ubatch-size") + 1]))
+                except (ValueError, IndexError):
+                    ubatch_size = 0
             kv_mode = "bf16"
             if "--cache-type-k" in args:
                 try:
@@ -2235,6 +2288,9 @@ class ColabOneLlamaCppAdapter:
                     drafter_id="",
                     kv_cache_mode=kv_mode,
                     moe_cache_mib=moe_cache,
+                    parallel_slots=parallel_slots,
+                    kv_pool_tokens=plan_ctx,
+                    ubatch_size=ubatch_size,
                     needs_hybrid=needs_hybrid,
                 )
             )

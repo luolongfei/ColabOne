@@ -125,6 +125,7 @@ def test_status_and_snapshot_report_protocol_7_and_comfyui_capabilities(
             "comfyui_audio_extract",
             "comfyui_audio_extract_task_id",
             "llm_multi_engine",
+            "llm_multi_concurrency",
             "llm_strata_engine",
             "llm_seal3_kv",
             "runtime_reset",
@@ -356,6 +357,8 @@ def test_mla_and_moe_preset_scenarios_avoid_fit_conflicts_and_asymmetric_kv(
             # Explicit manual MoE fallback uses --fit off + --n-gpu-layers all + --n-cpu-moe
             assert ngl_val == "all"
             assert cmd[cmd.index("--n-cpu-moe") + 1] == "19"
+            if int(cmd[cmd.index("--parallel") + 1]) > 1:
+                assert "--kv-unified" in cmd
         # MLA architecture must NEVER receive asymmetric K/V cache types.
         if "--cache-type-k" in cmd and "--cache-type-v" in cmd:
             assert cmd[cmd.index("--cache-type-k") + 1] == cmd[cmd.index("--cache-type-v") + 1]
@@ -928,8 +931,10 @@ def test_llama_load_plans_tune_ubatch_cache_ram_and_checkpoints_safely(
 
     # High-RAM (180 GiB) + High-VRAM (96 GiB) hybrid MoE run:
     # - est_cpu_model ~= 89 GiB -> headroom ~= 91 GiB >= 48 GiB -> --cache-ram 16384.
-    # - Plan 1 raises ubatch to 1024 (halving CPU MoE scans) and sets --checkpoint-min-step 2048.
-    # - Plan 2 fallback drops --ubatch-size back to default 512 while retaining checkpoints.
+    # - Auto parallel_slots=0 resolves to 4 slots on 96 GiB hybrid -> Plan 1 caps ubatch to 512
+    #   to keep concurrent decode streams smooth while setting --checkpoint-min-step 2048.
+    # - Explicit single-slot (parallel_slots=1) raises ubatch to 1024 (halving CPU MoE scans).
+    # - Plan 2 fallback drops --ubatch-size while retaining checkpoints.
     # - Plan 3 (full-context KV f16 compat) & Plan 6 omit optional cache/checkpoint/ubatch tuning.
     monkeypatch.setattr(runtime, "host_memory_mib", lambda: 180 * 1024)
     needs_hybrid, plans_hi = runtime._build_llama_load_plans(
@@ -940,10 +945,20 @@ def test_llama_load_plans_tune_ubatch_cache_ram_and_checkpoints_safely(
     )
     assert needs_hybrid is True
     plan1_cmd = plans_hi[0][1]
+    assert plan1_cmd[plan1_cmd.index("--parallel") + 1] == "4"
     assert plan1_cmd[plan1_cmd.index("--batch-size") + 1] == "2048"
-    assert plan1_cmd[plan1_cmd.index("--ubatch-size") + 1] == "1024"
+    assert plan1_cmd[plan1_cmd.index("--ubatch-size") + 1] == "512"
     assert plan1_cmd[plan1_cmd.index("--cache-ram") + 1] == "16384"
     assert plan1_cmd[plan1_cmd.index("--checkpoint-min-step") + 1] == "2048"
+
+    _, plans_single = runtime._build_llama_load_plans(
+        runtime.root / "llama-server",
+        qwen_big.model_copy(update={"parallel_slots": 1}),
+        runtime.models_dir / qwen_big.id / qwen_big.files[0].path,
+        gpu_96g,
+    )
+    assert plans_single[0][1][plans_single[0][1].index("--parallel") + 1] == "1"
+    assert plans_single[0][1][plans_single[0][1].index("--ubatch-size") + 1] == "1024"
 
     plan2_cmd = plans_hi[1][1]
     assert "--ubatch-size" not in plan2_cmd
@@ -1002,7 +1017,8 @@ def test_llama_load_plans_tune_ubatch_cache_ram_and_checkpoints_safely(
         )
         assert "--ubatch-size" not in plans_dense[0][1], f"{dense_name} should not get MoE ubatch"
 
-    # Explicit active-parameter MoE naming (e.g. A4B / A10B / A17B) DOES enable --ubatch-size 1024.
+    # Explicit active-parameter MoE naming (e.g. A4B / A10B / A17B) enables MoE batch/ubatch tuning:
+    # auto 4 slots caps ubatch to 512, while explicit single-slot uses 1024.
     gemma_moe = ModelSpec(
         id="hf-deadbeef00112233",
         name="Qwen3.5-122B-A10B-Q8",
@@ -1026,7 +1042,14 @@ def test_llama_load_plans_tune_ubatch_cache_ram_and_checkpoints_safely(
         runtime.models_dir / gemma_moe.id / gemma_moe.files[0].path,
         gpu_96g,
     )
-    assert plans_a10b[0][1][plans_a10b[0][1].index("--ubatch-size") + 1] == "1024"
+    assert plans_a10b[0][1][plans_a10b[0][1].index("--ubatch-size") + 1] == "512"
+    _, plans_a10b_single = runtime._build_llama_load_plans(
+        runtime.root / "llama-server",
+        gemma_moe.model_copy(update={"parallel_slots": 1}),
+        runtime.models_dir / gemma_moe.id / gemma_moe.files[0].path,
+        gpu_96g,
+    )
+    assert plans_a10b_single[0][1][plans_a10b_single[0][1].index("--ubatch-size") + 1] == "1024"
 
     # Tight RAM headroom after subtracting CPU-offloaded weights (128 GiB RAM, 40 GiB A100, 175 GiB model ->
     # est_cpu ~= 139 GiB -> negative headroom): must cap --cache-ram 4096 and omit --checkpoint-min-step.

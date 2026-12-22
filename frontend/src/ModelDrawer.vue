@@ -120,6 +120,7 @@ const pendingModel = ref<{
   engine: ColabOneEngineChoice;
   speculative_mode: ColabOneSpeculativeChoice;
   kv_cache_mode: ColabOneKvCacheChoice;
+  parallel_slots: number;
   taskId: string;
   accepted: boolean;
 } | null>(null);
@@ -168,7 +169,9 @@ function updateModelFeedback() {
     props.state.runtime.active_options?.temperature === pending.temperature &&
     (props.state.runtime.active_options?.engine || "auto") === pending.engine &&
     (props.state.runtime.active_options?.speculative_mode || "auto") === pending.speculative_mode &&
-    (props.state.runtime.active_options?.kv_cache_mode || "auto") === pending.kv_cache_mode
+    (props.state.runtime.active_options?.kv_cache_mode || "auto") === pending.kv_cache_mode &&
+    (!props.state.runtime.capabilities?.includes("llm_multi_concurrency") ||
+      (props.state.runtime.active_options?.parallel_slots ?? 0) === pending.parallel_slots)
   )) {
     const actual = props.state.runtime.active_options;
     const adjusted = actual?.context_length && actual.context_length !== pending.context_length;
@@ -201,6 +204,7 @@ const modelOptions = ref<
       engine: ColabOneEngineChoice;
       speculative_mode: ColabOneSpeculativeChoice;
       kv_cache_mode: ColabOneKvCacheChoice;
+      parallel_slots: number;
     }
   >
 >({});
@@ -272,6 +276,7 @@ const repoTemperature = ref(0.7);
 const repoEngine = ref<ColabOneEngineChoice>("auto");
 const repoSpeculativeMode = ref<ColabOneSpeculativeChoice>("auto");
 const repoKvCacheMode = ref<ColabOneKvCacheChoice>("auto");
+const repoParallelSlots = ref(0);
 let repoFileGen = 0;
 
 watch(
@@ -313,6 +318,7 @@ watch(
     props.state.runtime.active_options?.engine,
     props.state.runtime.active_options?.speculative_mode,
     props.state.runtime.active_options?.kv_cache_mode,
+    props.state.runtime.active_options?.parallel_slots,
   ],
   ([loadedId]) => {
     if (
@@ -342,6 +348,7 @@ function resetRepoPicker() {
   repoEngine.value = "auto";
   repoSpeculativeMode.value = "auto";
   repoKvCacheMode.value = "auto";
+  repoParallelSlots.value = 0;
 }
 
 const isModelLoaded = (model: ModelSpec) =>
@@ -494,6 +501,8 @@ function effectiveModelOpts(model: ModelSpec) {
       "auto",
     kv_cache_mode:
       opts?.kv_cache_mode || active?.kv_cache_mode || model.kv_cache_mode || "auto",
+    parallel_slots:
+      opts?.parallel_slots ?? active?.parallel_slots ?? model.parallel_slots ?? 0,
   };
 }
 
@@ -518,6 +527,7 @@ const modelRecById = computed(() => {
         engine: opts.engine,
         speculative_mode: opts.speculative_mode,
         kv_cache_mode: opts.kv_cache_mode,
+        parallel_slots: opts.parallel_slots,
       }),
     );
   }
@@ -557,6 +567,7 @@ function estimatePhysicalModelMemory(
     engine: opts.engine,
     speculative_mode: opts.speculative_mode,
     kv_cache_mode: opts.kv_cache_mode,
+    parallel_slots: opts.parallel_slots,
   });
   const hostTableGb = rec.memory.host_ple_mib > 0 ? rec.memory.host_ple_mib / 1024 : 0;
   if (rec.memory.estimated_vram_mib > 0) {
@@ -907,6 +918,7 @@ async function toggleRepoVersions(repo: string, forceOpen = false) {
   repoEngine.value = "auto";
   repoSpeculativeMode.value = "auto";
   repoKvCacheMode.value = "auto";
+  repoParallelSlots.value = 0;
   repoFilesLoading.value = true;
   try {
     const result = await colabOneCommand("hub.files", { repo });
@@ -957,6 +969,7 @@ async function installFromMyRepo(mode: "load" | "download" | "save") {
       payload.engine = repoEngine.value;
       payload.speculative_mode = repoSpeculativeMode.value;
       payload.kv_cache_mode = repoKvCacheMode.value;
+      payload.parallel_slots = repoParallelSlots.value;
     }
     await colabOneCommand("hub.install", payload);
     if (gen === repoFileGen) {
@@ -994,6 +1007,7 @@ function optsFor(model: ModelSpec) {
       speculative_mode:
         active?.speculative_mode || model.speculative_mode || "auto",
       kv_cache_mode: active?.kv_cache_mode || model.kv_cache_mode || "auto",
+      parallel_slots: active?.parallel_slots ?? model.parallel_slots ?? 0,
     };
     modelOptions.value[model.id] = entry;
   }
@@ -1030,6 +1044,13 @@ function setModelKvCacheMode(model: ModelSpec, next: ColabOneKvCacheChoice) {
   optsFor(model).kv_cache_mode = next || "auto";
 }
 
+function setModelParallelSlots(model: ModelSpec, next: number) {
+  const n = Number(next);
+  optsFor(model).parallel_slots = Number.isFinite(n)
+    ? Math.max(0, Math.min(64, Math.round(n)))
+    : 0;
+}
+
 function modelRecommendedEngine(model: ModelSpec) {
   const cached = modelRecById.value.get(model.id);
   if (cached) return cached;
@@ -1041,6 +1062,7 @@ function modelRecommendedEngine(model: ModelSpec) {
     engine: opts.engine,
     speculative_mode: opts.speculative_mode,
     kv_cache_mode: opts.kv_cache_mode,
+    parallel_slots: opts.parallel_slots,
   });
 }
 
@@ -1052,7 +1074,8 @@ function modelOptionsChanged(model: ModelSpec) {
     opts.temperature !== (active?.temperature ?? model.temperature ?? 0.7) ||
     opts.engine !== (active?.engine || model.engine || "auto") ||
     opts.speculative_mode !== (active?.speculative_mode || model.speculative_mode || "auto") ||
-    opts.kv_cache_mode !== (active?.kv_cache_mode || model.kv_cache_mode || "auto")
+    opts.kv_cache_mode !== (active?.kv_cache_mode || model.kv_cache_mode || "auto") ||
+    opts.parallel_slots !== (active?.parallel_slots ?? model.parallel_slots ?? 0)
   );
 }
 
@@ -1119,6 +1142,7 @@ async function loadModel(model: ModelSpec, download = false) {
     engine: opts.engine,
     speculative_mode: opts.speculative_mode,
     kv_cache_mode: opts.kv_cache_mode,
+    parallel_slots: opts.parallel_slots,
   };
   if (download) payload.load = true;
   const requestId = ++modelRequestId;
@@ -2132,11 +2156,13 @@ onUnmounted(() => {
                 :engine="optsFor(model).engine"
                 :speculative-mode="optsFor(model).speculative_mode"
                 :kv-cache-mode="optsFor(model).kv_cache_mode"
+                :parallel-slots="optsFor(model).parallel_slots"
                 @update:context-length="(v) => setModelContextLength(model, v)"
                 @update:temperature="(v) => setModelTemperature(model, v)"
                 @update:engine="(v) => setModelEngine(model, v)"
                 @update:speculative-mode="(v) => setModelSpeculativeMode(model, v)"
                 @update:kv-cache-mode="(v) => setModelKvCacheMode(model, v)"
+                @update:parallel-slots="(v) => setModelParallelSlots(model, v)"
               />
 
               <div class="co-config-actions">
@@ -2274,6 +2300,7 @@ onUnmounted(() => {
                 :engine="repoEngine"
                 :speculative-mode="repoSpeculativeMode"
                 :kv-cache-mode="repoKvCacheMode"
+                :parallel-slots="repoParallelSlots"
                 :show-save-button="false"
                 :show-use-loaded="!!loadedModelForRepo(bm.repo)"
                 :loaded-filename="loadedModelForRepo(bm.repo)?.files?.find((file) => file.path.endsWith('.gguf') || file.path.endsWith('.safetensors'))?.path"
@@ -2286,6 +2313,7 @@ onUnmounted(() => {
                 @update:engine="(v) => (repoEngine = v)"
                 @update:speculative-mode="(v) => (repoSpeculativeMode = v)"
                 @update:kv-cache-mode="(v) => (repoKvCacheMode = v)"
+                @update:parallel-slots="(v) => (repoParallelSlots = v)"
                 @retry="toggleRepoVersions(bm.repo, true)"
                 @install="installFromMyRepo"
                 @use-loaded="closeDrawer"

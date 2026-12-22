@@ -1707,6 +1707,14 @@ onUnmounted(() => {
               >
                 {{ t("api.engineMoeCacheTag", { mib: activeLlmEngine.moe_cache_mib }) }}
               </ATag>
+              <ATag
+                v-if="activeLlmEngine?.parallel_slots && activeLlmEngine.parallel_slots > 0"
+                color="cyan"
+                :bordered="false"
+                class="co-api-model-spec-tag co-tabular"
+              >
+                {{ t("api.engineParallelTag", { slots: activeLlmEngine.parallel_slots }) }}
+              </ATag>
             </template>
             <template v-else-if="activeModelTask">
               <strong class="co-api-model-name">
@@ -2468,7 +2476,7 @@ onUnmounted(() => {
         </template>
 
         <div v-if="props.loading" class="co-api-stats-grid" aria-hidden="true">
-          <div v-for="idx in 4" :key="idx" class="co-stat-tile co-stat-tile-sk">
+          <div v-for="idx in 5" :key="idx" class="co-stat-tile co-stat-tile-sk">
             <ColabOneSkeleton
               :width="48"
               :height="12"
@@ -2492,8 +2500,20 @@ onUnmounted(() => {
             <AStatistic
               :title="t('api.statActive')"
               :value="api?.active || 0"
+              :suffix="speedSummary.maxParallel > 1 ? `/${speedSummary.maxParallel}` : undefined"
               :value-style="
                 (api?.active || 0) > 0 ? { color: 'var(--co-accent)' } : undefined
+              "
+            />
+          </div>
+          <div class="co-stat-tile">
+            <AStatistic
+              :title="t('api.statQueued')"
+              :value="speedSummary.queuedCount"
+              :value-style="
+                speedSummary.queuedCount > 0
+                  ? { color: 'var(--co-warning-text, #d48806)' }
+                  : undefined
               "
             />
           </div>
@@ -2541,25 +2561,44 @@ onUnmounted(() => {
                   class="co-api-speed-icon"
                 />
                 <span class="co-api-speed-label">
-                  {{ speedSummary.live ? t("api.speedLive") : t("api.speedRecent") }}
+                  {{
+                    speedSummary.live && speedSummary.activeCount > 1 && speedSummary.aggregateTps
+                      ? t("api.speedAggregate")
+                      : speedSummary.live
+                        ? t("api.speedLive")
+                        : t("api.speedRecent")
+                  }}
                 </span>
                 <strong
                   class="co-api-speed-value co-mono"
                   :class="{ 'is-live': speedSummary.live }"
                 >
                   {{
-                    speedSummary.latestTps
-                      ? formatTokenSpeed(
-                          speedSummary.latestTps,
-                          speedSummary.latestEstimated,
-                        )
-                      : "-- tokens/s"
+                    speedSummary.live && speedSummary.activeCount > 1 && speedSummary.aggregateTps
+                      ? formatTokenSpeed(speedSummary.aggregateTps, speedSummary.aggregateEstimated)
+                      : speedSummary.latestTps
+                        ? formatTokenSpeed(
+                            speedSummary.latestTps,
+                            speedSummary.latestEstimated,
+                          )
+                        : "-- tokens/s"
                   }}
                 </strong>
               </div>
               <div class="co-api-speed-summary-right">
                 <span
-                  v-if="
+                  v-if="speedSummary.live && speedSummary.activeCount > 1"
+                  class="co-api-speed-avg co-mono"
+                >
+                  {{
+                    t("api.speedConcurrentStreams", {
+                      active: speedSummary.activeCount,
+                      max: speedSummary.maxParallel,
+                    })
+                  }}
+                </span>
+                <span
+                  v-else-if="
                     speedSummary.avgTps &&
                     speedSummary.completedWithSpeedCount >= 2
                   "
@@ -2597,13 +2636,15 @@ onUnmounted(() => {
                   <span class="co-api-request-seq co-mono">#{{ req.seq }}</span>
                   <ATag
                     :color="
-                      req.state === 'running'
-                        ? 'processing'
-                        : req.state === 'completed'
-                          ? 'success'
-                          : req.state === 'failed'
-                            ? 'error'
-                            : 'default'
+                      req.state === 'queued'
+                        ? 'orange'
+                        : req.state === 'running'
+                          ? 'processing'
+                          : req.state === 'completed'
+                            ? 'success'
+                            : req.state === 'failed'
+                              ? 'error'
+                              : 'default'
                     "
                     :bordered="false"
                     class="co-api-request-tag"
@@ -2613,7 +2654,13 @@ onUnmounted(() => {
                       status="processing"
                       class="co-api-request-dot"
                     />
-                    <span>{{ requestStateLabel(req.state) }}</span>
+                    <span>
+                      {{
+                        req.state === "queued" && req.queue_position && req.queue_position > 0
+                          ? t("api.stateQueuedPos", { pos: req.queue_position })
+                          : requestStateLabel(req.state)
+                      }}
+                    </span>
                   </ATag>
                   <ATag :bordered="false" class="co-api-request-tag">
                     {{ requestKindLabel(req.kind) }}
@@ -2702,6 +2749,14 @@ onUnmounted(() => {
                         }}</span>
                       </template>
                       <span
+                        v-else-if="req.state === 'queued'"
+                        class="co-api-tps-pending"
+                      >
+                        <span class="co-api-tps-shimmer">{{
+                          t("api.reqWaitingQueue")
+                        }}</span>
+                      </span>
+                      <span
                         v-else-if="req.state === 'running'"
                         class="co-api-tps-pending"
                       >
@@ -2713,7 +2768,7 @@ onUnmounted(() => {
                     </span>
                   </ColabOneTooltip>
                   <AButton
-                    v-if="req.state === 'running' && req.id"
+                    v-if="(req.state === 'running' || req.state === 'queued') && req.id"
                     danger
                     size="small"
                     class="co-api-request-cancel"
@@ -2733,7 +2788,7 @@ onUnmounted(() => {
               </div>
 
               <div class="co-api-request-meta co-tabular">
-                <span v-if="req.completion_tokens != null">
+                <span v-if="req.state !== 'queued' && req.completion_tokens != null">
                   {{
                     t("api.reqOutputTokens", {
                       count: formatTokenCount(req.completion_tokens),
@@ -2776,6 +2831,13 @@ onUnmounted(() => {
                     })
                   }}
                 </span>
+                <span v-if="req.queue_wait_ms && req.queue_wait_ms > 0">
+                  {{
+                    t("api.reqQueueWait", {
+                      duration: formatDurationMs(req.queue_wait_ms),
+                    })
+                  }}
+                </span>
                 <span v-if="req.ttft_ms != null">
                   {{
                     t("api.reqTtft", {
@@ -2783,7 +2845,7 @@ onUnmounted(() => {
                     })
                   }}
                 </span>
-                <span>{{
+                <span v-if="req.state !== 'queued'">{{
                   t("api.reqDuration", {
                     duration: formatDurationMs(req.duration_ms),
                   })
@@ -3646,7 +3708,7 @@ onUnmounted(() => {
 
 .co-api-stats-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 0;
 }
 
@@ -3673,6 +3735,13 @@ onUnmounted(() => {
   font-size: 22px;
   font-weight: 700;
   line-height: 1.25;
+}
+
+.co-stat-tile :deep(.ant-statistic-content-suffix) {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--co-muted);
+  margin-left: 1px;
 }
 
 .co-api-speed-section {

@@ -91,6 +91,17 @@ from server.tunnel import ColabOneTunnel
 
 MAX_STORED_RESPONSES = 64
 MAX_SINGLE_STORED_RESPONSE_BYTES = 8 * 1024 * 1024
+COLABONE_PUBLIC_API_MAX_QUEUE = 32
+COLABONE_PUBLIC_API_QUEUE_TIMEOUT_SECONDS = 600.0
+MAX_PUBLIC_API_JOBS = 100
+
+
+class ColabOnePublicAPIError(Exception):
+    """Structured API error carrying HTTP status, error code/type, and optional retry headers."""
+
+    def __init__(self, info: dict[str, Any]):
+        self.info = dict(info)
+        super().__init__(str(info.get("message") or "请求失败"))
 
 COLABONE_DEFAULT_REASONING_LEVEL = "medium"
 COLABONE_SUPPORTED_REASONING_LEVELS: tuple[dict[str, str], ...] = (
@@ -1257,11 +1268,337 @@ class ColabOnePublicGateway:
         self._reasoning_props_retry_at: dict[tuple[str, str, int | None, str], float] = {}
         self.completed, self.failed, self.total = 0, 0, 0
         self.last_request = 0
+        self.max_queue_size: int = COLABONE_PUBLIC_API_MAX_QUEUE
+        self.queue_timeout_seconds: float = COLABONE_PUBLIC_API_QUEUE_TIMEOUT_SECONDS
         self.lock = threading.RLock()
         self.control_lock = threading.Lock()
+        self._sched_lock = threading.Lock()
+        self._sched_cond = threading.Condition(self._sched_lock)
+        self._sched_gen: int = 0
+        self._active_slots: dict[str, dict[str, Any]] = {}
+        self._wait_queue: deque[dict[str, Any]] = deque()
         self.tunnel = ColabOneTunnel(self)
         self.server = None
         self.server_thread = None
+
+    def notify_scheduler(self) -> None:
+        with self._sched_cond:
+            self._sched_gen += 1
+            self._sched_cond.notify_all()
+
+    def _queue_position_map(self) -> dict[str, int]:
+        with self._sched_lock:
+            out: dict[str, int] = {}
+            for idx, entry in enumerate(self._wait_queue, 1):
+                tid = entry.get("task_id")
+                if tid:
+                    out[str(tid)] = idx
+            return out
+
+    def _active_kv_tokens_est(self) -> int:
+        with self._sched_lock:
+            return sum(int(entry.get("est_tokens") or 0) for entry in self._active_slots.values())
+
+    def _scheduler_limits_locked(self, internal_model: str = "") -> tuple[int, int, bool]:
+        """Compute `(max_parallel_slots, kv_pool_tokens, enforce_kv_budget)` under `runtime.lock`."""
+        eng = getattr(self.runtime, "active_llm_engine", None) or {}
+        opts = getattr(self.runtime, "active_options", None) or {}
+        raw_slots = eng.get("parallel_slots")
+        if isinstance(raw_slots, int) and raw_slots >= 1:
+            max_slots = min(64, raw_slots)
+        else:
+            opt_slots = opts.get("parallel_slots")
+            max_slots = max(1, min(64, int(opt_slots))) if isinstance(opt_slots, int) and opt_slots >= 1 else 1
+        target_model = internal_model or getattr(self.runtime, "loaded", None) or ""
+        ctx_tokens = self._active_context_length(target_model)
+        raw_pool = eng.get("kv_pool_tokens")
+        kv_pool_tokens = (
+            max(ctx_tokens, int(raw_pool))
+            if isinstance(raw_pool, int) and raw_pool >= 512
+            else ctx_tokens
+        )
+        engine_id = str(eng.get("id") or "").strip().lower()
+        enforce_kv_budget = engine_id == "llama_cpp" and max_slots > 1
+        return max_slots, kv_pool_tokens, enforce_kv_budget
+
+    def _scheduler_limits_snapshot(self, internal_model: str = "") -> tuple[int, int, bool]:
+        with self.runtime.lock:
+            return self._scheduler_limits_locked(internal_model)
+
+    @staticmethod
+    def _estimate_slot_kv_tokens(est_prompt_tokens: int, kv_pool_tokens: int) -> int:
+        prompt = max(64, int(est_prompt_tokens or 0))
+        gen_cushion = min(2048, max(512, int(kv_pool_tokens) // 16))
+        return min(max(512, int(kv_pool_tokens)), prompt + gen_cushion)
+
+    def _can_admit_locked(
+        self,
+        est_tokens: int,
+        max_slots: int,
+        kv_pool_tokens: int,
+        enforce_kv_budget: bool,
+    ) -> bool:
+        active_count = len(self._active_slots)
+        if active_count == 0:
+            return True
+        if active_count >= max_slots:
+            return False
+        if not enforce_kv_budget or kv_pool_tokens <= 0:
+            return True
+        active_kv = sum(int(e.get("est_tokens") or 0) for e in self._active_slots.values())
+        budget_limit = max(512, int(kv_pool_tokens * 0.92))
+        return (active_kv + max(64, int(est_tokens))) <= budget_limit
+
+    def _reserve_slot_ticket(
+        self,
+        est_tokens: int,
+        *,
+        max_slots: int,
+        kv_pool_tokens: int,
+        enforce_kv_budget: bool,
+    ) -> tuple[dict[str, Any], int]:
+        now_mono = time.perf_counter()
+        ticket: dict[str, Any] = {
+            "id": secrets.token_hex(12),
+            "task_id": "",
+            "est_tokens": max(64, int(est_tokens)),
+            "enqueued_mono": now_mono,
+            "granted": False,
+        }
+        with self._sched_cond:
+            if not self._wait_queue and self._can_admit_locked(
+                ticket["est_tokens"], max_slots, kv_pool_tokens, enforce_kv_budget
+            ):
+                ticket["granted"] = True
+                self._active_slots[ticket["id"]] = ticket
+                return ticket, 0
+            if len(self._wait_queue) >= self.max_queue_size:
+                raise ColabOnePublicAPIError(
+                    {
+                        "status_code": 429,
+                        "type": "rate_limit_error",
+                        "code": "queue_full",
+                        "message": f"请求排队已满（当前并发已满且等待队列达到上限 {self.max_queue_size}），请稍后重试",
+                        "retry_after": 5,
+                    }
+                )
+            self._wait_queue.append(ticket)
+            return ticket, len(self._wait_queue)
+
+    def _release_slot_ticket(self, ticket: dict[str, Any]) -> None:
+        with self._sched_cond:
+            self._active_slots.pop(ticket["id"], None)
+            try:
+                self._wait_queue.remove(ticket)
+            except ValueError:
+                pass
+            self._sched_gen += 1
+            self._sched_cond.notify_all()
+
+    def _wait_for_slot_ticket(
+        self,
+        ticket: dict[str, Any],
+        task,
+        slot: dict[str, Any],
+        internal_model: str,
+    ) -> None:
+        from server.runtime import ColabOneCancelledError
+
+        def _record_wait_ms() -> int:
+            wait_ms = max(
+                0, int(round((time.perf_counter() - float(ticket["enqueued_mono"])) * 1000))
+            )
+            with self.lock:
+                metric = slot.get("metric")
+                if isinstance(metric, dict):
+                    metric["queue_wait_ms"] = wait_ms
+            return wait_ms
+
+        _set_task_cancel_hook(task, self.notify_scheduler)
+        try:
+            while True:
+                abort_kind = ""
+                remaining = 0.25
+                wait_gen = 0
+                with self.runtime.lock, self.lock:
+                    if task.cancel.is_set():
+                        abort_kind = "cancelled"
+                    elif (
+                        not self.enabled
+                        or self.runtime.quiescing
+                        or self.runtime.resetting
+                        or self.runtime.stopping.is_set()
+                        or self.runtime.loaded != internal_model
+                        or self.runtime.has_exclusive_busy()
+                    ):
+                        abort_kind = "model_busy"
+                    else:
+                        waited = time.perf_counter() - float(ticket["enqueued_mono"])
+                        remaining = float(self.queue_timeout_seconds) - waited
+                        if remaining <= 0:
+                            abort_kind = "queue_timeout"
+                        else:
+                            max_slots, kv_pool_tokens, enforce_kv_budget = (
+                                self._scheduler_limits_locked(internal_model)
+                            )
+                            promoted = False
+                            with self._sched_cond:
+                                if ticket.get("granted"):
+                                    promoted = True
+                                elif (
+                                    self._wait_queue
+                                    and self._wait_queue[0] is ticket
+                                    and self._can_admit_locked(
+                                        ticket["est_tokens"],
+                                        max_slots,
+                                        kv_pool_tokens,
+                                        enforce_kv_budget,
+                                    )
+                                ):
+                                    self._wait_queue.popleft()
+                                    ticket["granted"] = True
+                                    self._active_slots[ticket["id"]] = ticket
+                                    self._sched_gen += 1
+                                    self._sched_cond.notify_all()
+                                    promoted = True
+                                else:
+                                    wait_gen = self._sched_gen
+                            if promoted:
+                                now_mono = time.perf_counter()
+                                queue_wait_ms = max(
+                                    0,
+                                    int(round((now_mono - float(ticket["enqueued_mono"])) * 1000)),
+                                )
+                                if callable(getattr(task, "mark_running", None)):
+                                    task.mark_running()
+                                acc = slot.get("acc")
+                                metric = slot.get("metric")
+                                if isinstance(acc, dict):
+                                    acc["started_mono"] = now_mono
+                                if isinstance(metric, dict):
+                                    metric["_started_mono"] = now_mono
+                                    metric["state"] = "running"
+                                    metric["queue_position"] = 0
+                                    metric["queue_wait_ms"] = queue_wait_ms
+                                return
+                if abort_kind == "cancelled":
+                    self._release_slot_ticket(ticket)
+                    _record_wait_ms()
+                    self._finalize_request(slot, state="cancelled", error="已取消")
+                    raise ColabOneCancelledError("API 请求已取消")
+                if abort_kind == "model_busy":
+                    msg = "模型正在切换或实例繁忙，请稍后重试"
+                    self._release_slot_ticket(ticket)
+                    _record_wait_ms()
+                    self._store_slot_payload(
+                        slot,
+                        "error_info",
+                        {
+                            "status_code": 409,
+                            "type": "model_busy",
+                            "code": "model_busy",
+                            "message": msg,
+                        },
+                    )
+                    self._finalize_request(slot, state="failed", error=msg)
+                    raise RuntimeError(msg)
+                if abort_kind == "queue_timeout":
+                    msg = "请求排队等待超时，请稍后重试"
+                    self._release_slot_ticket(ticket)
+                    _record_wait_ms()
+                    self._store_slot_payload(
+                        slot,
+                        "error_info",
+                        {
+                            "status_code": 429,
+                            "type": "rate_limit_error",
+                            "code": "queue_timeout",
+                            "message": msg,
+                            "retry_after": 5,
+                        },
+                    )
+                    self._finalize_request(slot, state="failed", error=msg)
+                    raise RuntimeError(msg)
+                with self._sched_cond:
+                    if self._sched_gen == wait_gen and not task.cancel.is_set():
+                        self._sched_cond.wait(timeout=min(0.25, max(0.02, remaining)))
+        finally:
+            _set_task_cancel_hook(task, None)
+
+    def _submit_scheduled_request(
+        self,
+        *,
+        task_kind: str,
+        model_req: str,
+        slot: dict[str, Any],
+        metric: dict[str, Any],
+        est_prompt_tokens: int,
+        inner_run,
+        prepare_locked=None,
+        acquire_handler: bool = False,
+    ) -> tuple[str, str, str]:
+        from server.runtime import ColabOneConflictError
+
+        with self.runtime.lock, self.lock:
+            internal_id, public_id = self.require_model(model_req)
+            if not self.enabled or self.runtime.quiescing or self.runtime.stopping.is_set():
+                raise ColabOneConflictError("API 服务已关闭或实例正在释放")
+            if self.runtime.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
+            if self.runtime.has_exclusive_busy():
+                raise ColabOneConflictError("请等待当前任务完成，或先停止它")
+            self._ensure_job_capacity_locked()
+            max_slots, kv_pool_tokens, enforce_kv_budget = self._scheduler_limits_locked(
+                internal_id
+            )
+            ctx_tokens = self._active_context_length(internal_id)
+            cal_scale = self._get_token_scale(self._calibration_key(internal_id, ctx_tokens))
+            scaled_prompt_tokens = int(math.ceil(max(0, int(est_prompt_tokens or 0)) * cal_scale))
+            req_kv_est = self._estimate_slot_kv_tokens(scaled_prompt_tokens, kv_pool_tokens)
+            ticket, queue_pos = self._reserve_slot_ticket(
+                req_kv_est,
+                max_slots=max_slots,
+                kv_pool_tokens=kv_pool_tokens,
+                enforce_kv_budget=enforce_kv_budget,
+            )
+            try:
+                slot["internal_model"] = internal_id
+                slot["public_model"] = public_id
+                slot["_ticket"] = ticket
+                metric["model"] = public_id
+                if queue_pos > 0:
+                    metric["state"] = "queued"
+                    metric["queue_position"] = queue_pos
+                if callable(prepare_locked):
+                    prepare_locked(internal_id, public_id)
+
+                def scheduled_run(task):
+                    try:
+                        if not ticket.get("granted"):
+                            self._wait_for_slot_ticket(ticket, task, slot, internal_id)
+                        inner_run(task)
+                    finally:
+                        self._release_slot_ticket(ticket)
+
+                result = self.runtime.submit(
+                    task_kind,
+                    internal_id,
+                    scheduled_run,
+                    initial_state="queued" if queue_pos > 0 else "running",
+                )
+                with self._sched_lock:
+                    ticket["task_id"] = result["id"]
+                try:
+                    identity = self.register(result, slot, acquire_handler=acquire_handler)
+                except BaseException:
+                    orphan = self.runtime.tasks.get(result["id"])
+                    if orphan is not None and callable(getattr(orphan, "request_cancel", None)):
+                        orphan.request_cancel()
+                    raise
+            except BaseException:
+                self._release_slot_ticket(ticket)
+                raise
+            return identity, internal_id, public_id
 
     def note(self, message, level="info"):
         with self.lock:
@@ -1275,25 +1612,46 @@ class ColabOnePublicGateway:
                 }
             )
 
-    def _serialize_request_history(self) -> tuple[list[dict[str, Any]], float | None, float | None]:
+    def _serialize_request_history(
+        self,
+    ) -> tuple[list[dict[str, Any]], float | None, float | None, float | None]:
         now_mono = time.perf_counter()
+        qpos_map = self._queue_position_map()
         recent: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
         active_tps: float | None = None
+        running_speeds: list[float] = []
         latest_completed_tps: float | None = None
         completed_speeds: list[float] = []
-        for rec in reversed(self.request_history):
+
+        def _append_record(rec: dict[str, Any]) -> None:
+            nonlocal active_tps, latest_completed_tps
             item = {k: v for k, v in rec.items() if not k.startswith("_")}
-            req_id = item.get("id")
+            req_id = str(item.get("id") or "")
+            if req_id:
+                if req_id in seen_ids:
+                    return
+                seen_ids.add(req_id)
             item["has_compaction_detail"] = bool(
                 req_id and req_id in self.compaction_records
             )
-            if item["state"] == "running":
+            if item["state"] == "queued":
+                enqueued_mono = rec.get("_enqueued_mono")
+                if isinstance(enqueued_mono, (int, float)):
+                    item["queue_wait_ms"] = max(
+                        0, int(round((now_mono - enqueued_mono) * 1000))
+                    )
+                item["queue_position"] = qpos_map.get(req_id, int(item.get("queue_position") or 0))
+            elif item["state"] == "running":
                 started_mono = rec.get("_started_mono")
                 if isinstance(started_mono, (int, float)):
                     item["duration_ms"] = max(0, int(round((now_mono - started_mono) * 1000)))
                 tps = item.get("tokens_per_second")
-                if active_tps is None and isinstance(tps, (int, float)) and tps > 0:
-                    active_tps = round(float(tps), 1)
+                if isinstance(tps, (int, float)) and tps > 0:
+                    val = round(float(tps), 1)
+                    if active_tps is None:
+                        active_tps = val
+                    running_speeds.append(float(tps))
             elif item["state"] == "completed":
                 tps = item.get("tokens_per_second")
                 if isinstance(tps, (int, float)) and tps > 0:
@@ -1302,13 +1660,31 @@ class ColabOnePublicGateway:
                         latest_completed_tps = val
                     completed_speeds.append(float(tps))
             recent.append(item)
+
+        for rec in reversed(self.request_history):
+            _append_record(rec)
+        # Under >50 concurrent live requests, keep any still-running/queued jobs visible
+        # and included in aggregate throughput even if older history slots rolled over.
+        for slot in reversed(list(self.jobs.values())):
+            task = slot.get("task")
+            metric = slot.get("metric")
+            if (
+                task is not None
+                and _task_state(task) in ("running", "queued")
+                and isinstance(metric, dict)
+                and metric.get("state") in ("running", "queued")
+            ):
+                _append_record(metric)
         last_tps = active_tps if active_tps is not None else latest_completed_tps
         avg_tps = (
             round(sum(completed_speeds) / len(completed_speeds), 1)
             if completed_speeds
             else None
         )
-        return recent, last_tps, avg_tps
+        aggregate_tps = (
+            round(sum(running_speeds), 1) if running_speeds else None
+        )
+        return recent, last_tps, avg_tps, aggregate_tps
 
     def _read_model_chat_template(
         self,
@@ -1421,9 +1797,11 @@ class ColabOnePublicGateway:
 
     def snapshot(self):
         reasoning_profile = self.active_reasoning_profile()
+        max_parallel, kv_pool_tokens, _ = self._scheduler_limits_snapshot()
+        active_kv_tokens_est = self._active_kv_tokens_est()
         with self.lock:
             jobs = list(self.jobs.values())
-            recent_requests, last_tps, avg_tps = self._serialize_request_history()
+            recent_requests, last_tps, avg_tps, aggregate_tps = self._serialize_request_history()
             return {
                 "state": self.phase,
                 "enabled": self.enabled,
@@ -1434,6 +1812,11 @@ class ColabOnePublicGateway:
                 "checked_at": self.checked_at,
                 "requests": self.total,
                 "active": sum(_task_state(j["task"]) == "running" for j in jobs),
+                "queued": sum(_task_state(j["task"]) == "queued" for j in jobs),
+                "max_parallel": max_parallel,
+                "max_queue": self.max_queue_size,
+                "kv_pool_tokens": kv_pool_tokens,
+                "active_kv_tokens_est": active_kv_tokens_est,
                 "completed": self.completed
                 + sum(_task_state(j["task"]) == "completed" for j in jobs),
                 "failed": self.failed
@@ -1441,6 +1824,7 @@ class ColabOnePublicGateway:
                 "last_request": self.last_request,
                 "last_tokens_per_second": last_tps,
                 "avg_tokens_per_second": avg_tps,
+                "aggregate_tokens_per_second": aggregate_tps,
                 "compaction_policy": dict(self.compaction_policy),
                 "reasoning_policy": dict(self.reasoning_policy),
                 "reasoning_profile": reasoning_profile,
@@ -1467,7 +1851,7 @@ class ColabOnePublicGateway:
             port=7861,
             access_log=False,
             log_level="warning",
-            limit_concurrency=32,
+            limit_concurrency=128,
             timeout_graceful_shutdown=5,
         )
         self.server = uvicorn.Server(config)
@@ -1523,13 +1907,14 @@ class ColabOnePublicGateway:
 
     def cancel_jobs(self):
         with self.lock:
-            running = [
+            live = [
                 job["task"]
                 for job in self.jobs.values()
-                if _task_state(job["task"]) == "running"
+                if _task_state(job["task"]) in ("running", "queued")
             ]
-        for task in running:
+        for task in live:
             task.request_cancel()
+        self.notify_scheduler()
 
     def stop(self):
         with self.control_lock:
@@ -1543,7 +1928,7 @@ class ColabOnePublicGateway:
                     finished_ids = [
                         jid
                         for jid, slot in list(self.jobs.items())
-                        if _task_state(slot["task"]) != "running"
+                        if _task_state(slot["task"]) not in ("running", "queued")
                     ]
                     has_active_waiter = False
                     for jid in finished_ids:
@@ -1632,10 +2017,10 @@ class ColabOnePublicGateway:
             return
         if any(
             s is not exclude_slot
-            and _task_state(s["task"]) == "running"
+            and _task_state(s["task"]) in ("running", "queued")
             and (
                 not isinstance(s.get("metric"), dict)
-                or s["metric"].get("state") == "running"
+                or s["metric"].get("state") in ("running", "queued")
             )
             for s in self.jobs.values()
         ):
@@ -1720,6 +2105,8 @@ class ColabOnePublicGateway:
             "model": model,
             "stream": bool(stream),
             "state": "running",
+            "queue_position": 0,
+            "queue_wait_ms": 0,
             "started_at": now,
             "finished_at": None,
             "duration_ms": 0,
@@ -1739,6 +2126,7 @@ class ColabOnePublicGateway:
             "estimated": False,
             "error": "",
             "_started_mono": started_mono,
+            "_enqueued_mono": started_mono,
             "_registered": False,
             "_finish_logged": False,
         }
@@ -2027,6 +2415,7 @@ class ColabOnePublicGateway:
 
         with self.lock:
             metric["state"] = state
+            metric["queue_position"] = 0
             metric["finished_at"] = time.time()
             metric["duration_ms"] = max(0, int(round(elapsed_sec * 1000)))
             if first_elapsed is not None:
@@ -2086,14 +2475,14 @@ class ColabOnePublicGateway:
             self._prune_retired_keys_locked(exclude_slot=slot)
 
     def _ensure_job_capacity_locked(self) -> None:
-        """Evict finished idle jobs so len(self.jobs) < 100 before spawning a runtime task."""
+        """Evict finished idle jobs so len(self.jobs) < MAX_PUBLIC_API_JOBS before spawning a runtime task."""
         with self.lock:
-            while len(self.jobs) >= 100:
+            while len(self.jobs) >= MAX_PUBLIC_API_JOBS:
                 old = next(
                     (
                         k
                         for k, v in self.jobs.items()
-                        if _task_state(v["task"]) != "running"
+                        if _task_state(v["task"]) not in ("running", "queued")
                         and int(v.get("active_handlers", 0) or 0) <= 0
                     ),
                     None,
@@ -2153,7 +2542,7 @@ class ColabOnePublicGateway:
                 pending_detail["model"] = display_model
                 self._store_compaction_detail_locked(result["id"], pending_detail)
                 metric["has_compaction_detail"] = True
-            if metric["state"] != "running" and not metric.get("_finish_logged"):
+            if metric["state"] not in ("running", "queued") and not metric.get("_finish_logged"):
                 metric["_finish_logged"] = True
                 self.note(
                     _format_request_finish_log(metric),
@@ -2731,6 +3120,15 @@ class ColabOnePublicGateway:
                 else:
                     metric["_pending_compaction_detail"] = detail_payload
                     metric["has_compaction_detail"] = True
+            ticket = slot.get("_ticket")
+            if isinstance(ticket, dict) and effective_compacted > 0:
+                new_est = self._estimate_slot_kv_tokens(effective_compacted, int(ctx_tokens))
+                with self._sched_cond:
+                    if new_est < int(ticket.get("est_tokens") or 0):
+                        ticket["est_tokens"] = new_est
+                        self._sched_gen += 1
+                        self._sched_cond.notify_all()
+            if isinstance(metric, dict):
                 if log_note:
                     if metric.get("_registered"):
                         seq = int(metric.get("seq") or 0)
@@ -4357,22 +4755,20 @@ class ColabOnePublicGateway:
 
             asyncio.run(consume())
 
-        with self.runtime.lock, self.lock:
-            internal_id, public_id = self.require_model(model)
-            self._ensure_job_capacity_locked()
+        def _prepare_chat(internal_id: str, _public_id: str) -> None:
             upstream_payload["model"] = internal_id
-            slot["internal_model"] = internal_id
-            slot["public_model"] = public_id
-            metric["model"] = public_id
-            result = self.runtime.submit("public_chat", internal_id, run)
-            try:
-                identity = self.register(result, slot, acquire_handler=_return_slot)
-            except BaseException:
-                orphan = self.runtime.tasks.get(result["id"])
-                if orphan is not None and callable(getattr(orphan, "request_cancel", None)):
-                    orphan.request_cancel()
-                raise
-            return (identity, slot) if _return_slot else identity
+
+        identity, _, _ = self._submit_scheduled_request(
+            task_kind="public_chat",
+            model_req=model,
+            slot=slot,
+            metric=metric,
+            est_prompt_tokens=est_prompt_tokens,
+            inner_run=run,
+            prepare_locked=_prepare_chat,
+            acquire_handler=_return_slot,
+        )
+        return (identity, slot) if _return_slot else identity
 
     def respond(
         self,
@@ -5325,23 +5721,26 @@ class ColabOnePublicGateway:
 
             asyncio.run(consume())
 
-        with self.runtime.lock, self.lock:
-            internal_id, public_id = self.require_model(spec["model"])
-            self._ensure_job_capacity_locked()
+        est_resp_prompt = estimate_messages_tokens(
+            spec["chat_payload"].get("messages") or [],
+            spec["chat_payload"].get("tools"),
+        )
+
+        def _prepare_resp(internal_id: str, public_id: str) -> None:
             spec["model"] = public_id
             spec["chat_payload"]["model"] = internal_id
-            slot["internal_model"] = internal_id
-            slot["public_model"] = public_id
-            metric["model"] = public_id
-            result = self.runtime.submit("public_responses", internal_id, run)
-            try:
-                identity = self.register(result, slot, acquire_handler=_return_slot)
-            except BaseException:
-                orphan = self.runtime.tasks.get(result["id"])
-                if orphan is not None and callable(getattr(orphan, "request_cancel", None)):
-                    orphan.request_cancel()
-                raise
-            return (identity, stream, slot) if _return_slot else (identity, stream)
+
+        identity, _, _ = self._submit_scheduled_request(
+            task_kind="public_responses",
+            model_req=spec["model"],
+            slot=slot,
+            metric=metric,
+            est_prompt_tokens=est_resp_prompt,
+            inner_run=run,
+            prepare_locked=_prepare_resp,
+            acquire_handler=_return_slot,
+        )
+        return (identity, stream, slot) if _return_slot else (identity, stream)
 
     def compact(self, raw_body: Any, *, _return_slot: bool = False):
         spec = normalize_compact_request(raw_body, self._responses_snapshot())
@@ -5487,21 +5886,20 @@ class ColabOnePublicGateway:
 
             asyncio.run(consume())
 
-        with self.runtime.lock, self.lock:
-            internal_id, public_id = self.require_model(spec["model"])
-            self._ensure_job_capacity_locked()
-            slot["internal_model"] = internal_id
-            slot["public_model"] = public_id
-            metric["model"] = public_id
-            result = self.runtime.submit("public_compact", internal_id, run)
-            try:
-                identity = self.register(result, slot, acquire_handler=_return_slot)
-            except BaseException:
-                orphan = self.runtime.tasks.get(result["id"])
-                if orphan is not None and callable(getattr(orphan, "request_cancel", None)):
-                    orphan.request_cancel()
-                raise
-            return (identity, slot) if _return_slot else identity
+        pre_compact_msgs, _ = response_items_to_chat_messages(
+            spec["items"], spec["instructions"]
+        )
+        est_compact_prompt = estimate_messages_tokens(pre_compact_msgs, None)
+        identity, _, _ = self._submit_scheduled_request(
+            task_kind="public_compact",
+            model_req=spec["model"],
+            slot=slot,
+            metric=metric,
+            est_prompt_tokens=est_compact_prompt,
+            inner_run=run,
+            acquire_handler=_return_slot,
+        )
+        return (identity, slot) if _return_slot else identity
 
     async def _execute_native_responses(
         self,
@@ -7015,23 +7413,26 @@ class ColabOnePublicGateway:
 
             asyncio.run(consume())
 
-        with self.runtime.lock, self.lock:
-            internal_id, public_id = self.require_model(spec["model"])
-            self._ensure_job_capacity_locked()
+        est_msg_prompt = estimate_messages_tokens(
+            spec["chat_payload"].get("messages") or [],
+            spec["chat_payload"].get("tools"),
+        )
+
+        def _prepare_messages(internal_id: str, public_id: str) -> None:
             spec["model"] = public_id
             spec["chat_payload"]["model"] = internal_id
-            slot["internal_model"] = internal_id
-            slot["public_model"] = public_id
-            metric["model"] = public_id
-            result = self.runtime.submit("public_messages", internal_id, run)
-            try:
-                identity = self.register(result, slot, acquire_handler=_return_slot)
-            except BaseException:
-                orphan = self.runtime.tasks.get(result["id"])
-                if orphan is not None and callable(getattr(orphan, "request_cancel", None)):
-                    orphan.request_cancel()
-                raise
-            return (identity, stream, slot) if _return_slot else (identity, stream)
+
+        identity, _, _ = self._submit_scheduled_request(
+            task_kind="public_messages",
+            model_req=spec["model"],
+            slot=slot,
+            metric=metric,
+            est_prompt_tokens=est_msg_prompt,
+            inner_run=run,
+            prepare_locked=_prepare_messages,
+            acquire_handler=_return_slot,
+        )
+        return (identity, stream, slot) if _return_slot else (identity, stream)
 
     async def count_tokens(self, raw_body: Any) -> dict[str, int]:
         """Handle `POST /v1/messages/count_tokens` using Strata natively when available, else calibrated estimate."""
@@ -7322,14 +7723,16 @@ def create_colabone_public_app(g):
             )
         return False
 
-    class ColabOneAPIError(Exception):
-        def __init__(self, info: dict[str, Any]):
-            self.info = info
+    ColabOneAPIError = ColabOnePublicAPIError
 
-    @app.exception_handler(ColabOneAPIError)
-    async def api_error(request: Request, exc: ColabOneAPIError):
+    @app.exception_handler(ColabOnePublicAPIError)
+    async def api_error(request: Request, exc: ColabOnePublicAPIError):
         info = exc.info
         status = int(info.get("status_code") or 502)
+        headers: dict[str, str] = {}
+        retry_after = info.get("retry_after")
+        if isinstance(retry_after, (int, float)) and retry_after > 0:
+            headers["Retry-After"] = str(int(math.ceil(retry_after)))
         if _is_anthropic_request(request):
             return JSONResponse(
                 {
@@ -7342,6 +7745,7 @@ def create_colabone_public_app(g):
                     },
                 },
                 status_code=status,
+                headers=headers or None,
             )
         err_body: dict[str, Any] = {
             "message": str(info.get("message") or "请求失败"),
@@ -7350,7 +7754,7 @@ def create_colabone_public_app(g):
         }
         if info.get("param"):
             err_body["param"] = str(info["param"])
-        return JSONResponse({"error": err_body}, status_code=status)
+        return JSONResponse({"error": err_body}, status_code=status, headers=headers or None)
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc):
@@ -7582,13 +7986,21 @@ def create_colabone_public_app(g):
     async def wait(slot: dict[str, Any], request, timeout_seconds: int = 305):
         task = slot["task"]
         try:
+            queue_wait_cap = max(30.0, float(getattr(g, "queue_timeout_seconds", 600.0)) + 15.0)
+            if _task_state(task) == "queued":
+                async with asyncio.timeout(queue_wait_cap):
+                    while _task_state(task) == "queued":
+                        if await request.is_disconnected():
+                            raise asyncio.CancelledError()
+                        await asyncio.sleep(0.05)
             async with asyncio.timeout(timeout_seconds):
-                while _task_state(task) == "running":
+                while _task_state(task) in ("running", "queued"):
                     if await request.is_disconnected():
                         raise asyncio.CancelledError()
                     await asyncio.sleep(0.05)
         except (TimeoutError, asyncio.CancelledError):
             task.request_cancel()
+            g.notify_scheduler()
             raise HTTPException(
                 504,
                 "等待超时或调用已断开；若为生成接口，可减小输出长度上限或开启流式调用（stream=true）",
@@ -7630,8 +8042,9 @@ def create_colabone_public_app(g):
             t = slot.get("task")
             with g.lock:
                 terminal_emitted = bool(slot.get("terminal_emitted"))
-            if t is not None and _task_state(t) == "running" and not terminal_emitted:
+            if t is not None and _task_state(t) in ("running", "queued") and not terminal_emitted:
                 t.request_cancel()
+                g.notify_scheduler()
             _release_slot_payloads(slot)
 
         async def stream():
@@ -7639,7 +8052,7 @@ def create_colabone_public_app(g):
             q = slot["queue"]
             last_emit = time.monotonic()
             try:
-                while _task_state(task) == "running" or (q is not None and not q.empty()):
+                while _task_state(task) in ("running", "queued") or (q is not None and not q.empty()):
                     try:
                         chunk = q.get_nowait()
                         last_emit = time.monotonic()
@@ -7647,7 +8060,7 @@ def create_colabone_public_app(g):
                     except queue.Empty:
                         now_mono = time.monotonic()
                         if (
-                            _task_state(task) == "running"
+                            _task_state(task) in ("running", "queued")
                             and (now_mono - last_emit) >= SSE_KEEPALIVE_INTERVAL_SECONDS
                         ):
                             last_emit = now_mono
@@ -7715,8 +8128,9 @@ def create_colabone_public_app(g):
             t = slot.get("task")
             with g.lock:
                 terminal_emitted = bool(slot.get("terminal_emitted"))
-            if t is not None and _task_state(t) == "running" and not terminal_emitted:
+            if t is not None and _task_state(t) in ("running", "queued") and not terminal_emitted:
                 t.request_cancel()
+                g.notify_scheduler()
             _release_slot_payloads(slot)
 
         async def stream():
@@ -7724,7 +8138,7 @@ def create_colabone_public_app(g):
             q = slot["queue"]
             last_emit = time.monotonic()
             try:
-                while _task_state(task) == "running" or (q is not None and not q.empty()):
+                while _task_state(task) in ("running", "queued") or (q is not None and not q.empty()):
                     try:
                         chunk = q.get_nowait()
                         last_emit = time.monotonic()
@@ -7732,7 +8146,7 @@ def create_colabone_public_app(g):
                     except queue.Empty:
                         now_mono = time.monotonic()
                         if (
-                            _task_state(task) == "running"
+                            _task_state(task) in ("running", "queued")
                             and (now_mono - last_emit) >= SSE_KEEPALIVE_INTERVAL_SECONDS
                         ):
                             last_emit = now_mono
@@ -7810,8 +8224,9 @@ def create_colabone_public_app(g):
             t = slot.get("task")
             with g.lock:
                 terminal_emitted = bool(slot.get("terminal_emitted"))
-            if t is not None and _task_state(t) == "running" and not terminal_emitted:
+            if t is not None and _task_state(t) in ("running", "queued") and not terminal_emitted:
                 t.request_cancel()
+                g.notify_scheduler()
             _release_slot_payloads(slot)
 
         async def stream():
@@ -7819,7 +8234,7 @@ def create_colabone_public_app(g):
             q = slot["queue"]
             last_emit = time.monotonic()
             try:
-                while _task_state(task) == "running" or (q is not None and not q.empty()):
+                while _task_state(task) in ("running", "queued") or (q is not None and not q.empty()):
                     try:
                         chunk = q.get_nowait()
                         last_emit = time.monotonic()
@@ -7827,7 +8242,7 @@ def create_colabone_public_app(g):
                     except queue.Empty:
                         now_mono = time.monotonic()
                         if (
-                            _task_state(task) == "running"
+                            _task_state(task) in ("running", "queued")
                             and (now_mono - last_emit) >= SSE_KEEPALIVE_INTERVAL_SECONDS
                         ):
                             last_emit = now_mono

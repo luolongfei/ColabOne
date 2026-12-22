@@ -431,7 +431,12 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     expect(h100Fp8.tuning.sglang_chunked_prefill).toBe(16384);
     expect(g4Fp8.tuning.attention_backend).toBe("flashinfer");
     expect(h100Q8.tuning.llama_batch_size).toBe(4096);
-    expect(h100Q8.tuning.llama_ubatch_size).toBe(2048);
+    expect(h100Q8.tuning.llama_ubatch_size).toBe(512);
+    expect(h100Q8.parallel_slots).toBe(16);
+    expect(
+      recommendColabOneInferencePlan(q8, h100, null, { parallel_slots: 1 }).tuning
+        .llama_ubatch_size,
+    ).toBe(2048);
     expect(h100Q8.tuning.llama_mtp_draft_n).toBe(4);
     expect(h100Q8.peak_tip.length).toBeGreaterThan(0);
     expect(l4Q8.peak_tip.length).toBeGreaterThan(0);
@@ -953,5 +958,105 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
         }
       }
     }
+  });
+
+  it("computes adaptive parallel slots, unified KV pool, and llama ubatch tuning in parity with Python", () => {
+    const gib = 1024 ** 3;
+    const g4 = resolveColabOneGpuTarget("G4");
+    const l4 = resolveColabOneGpuTarget("L4");
+    const h100 = resolveColabOneGpuTarget("H100");
+
+    // 207.57 GiB hybrid-offload DeepSeek-V4.1-Flash on G4 96G -> 4 parallel slots, unified 512K KV pool, ubatch 512
+    const deepseekHybrid: ColabOneAdvisorModelInput = {
+      id: "deepseek-v4-1-flash-iq2",
+      name: "DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+      format: "gguf",
+      context_length: 524288,
+      files: [
+        {
+          repo: "community/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+          path: "DeepSeek-V4.1-Flash-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf",
+          size: Math.round(207.57 * gib),
+          role: "model",
+        },
+      ],
+    };
+    const hybridPlan = recommendColabOneInferencePlan(deepseekHybrid, g4, null, {
+      context_length: 524288,
+    });
+    expect(hybridPlan.effective_engine).toBe("llama_cpp");
+    expect(hybridPlan.full_vram).toBe(false);
+    expect(hybridPlan.parallel_slots).toBe(4);
+    expect(hybridPlan.recommended_parallel_slots).toBe(4);
+    expect(hybridPlan.kv_pool_tokens).toBe(524288);
+    expect(hybridPlan.tuning.llama_ubatch_size).toBe(512);
+    expect(hybridPlan.tuning.llama_parallel_slots).toBe(4);
+
+    // Manual override = 1 restores hybrid ubatch=1024; excessive manual override clamps to llama_cpp max 32
+    const hybridSingle = recommendColabOneInferencePlan(deepseekHybrid, g4, null, {
+      context_length: 524288,
+      parallel_slots: 1,
+    });
+    expect(hybridSingle.parallel_slots).toBe(1);
+    expect(hybridSingle.tuning.llama_ubatch_size).toBe(1024);
+
+    // Full-VRAM single-slot keeps full ubatch=2048
+    const q4ForSingle = makeQwen4Gguf("Q4_K_M", 19.6, 12.1);
+    const fullVramSingle = recommendColabOneInferencePlan(q4ForSingle, g4, null, {
+      engine: "llama_cpp",
+      context_length: 32768,
+      parallel_slots: 1,
+    });
+    expect(fullVramSingle.parallel_slots).toBe(1);
+    expect(fullVramSingle.tuning.llama_ubatch_size).toBe(2048);
+
+    const hybridClamped = recommendColabOneInferencePlan(deepseekHybrid, g4, null, {
+      context_length: 524288,
+      parallel_slots: 64,
+    });
+    expect(hybridClamped.parallel_slots).toBe(32);
+    expect(hybridClamped.engine_max_parallel_slots).toBe(32);
+
+    // Full-VRAM Qwen4 Q4_K_M on G4 96G -> Seppia 16 slots, llama.cpp 16 slots with expanded unified KV pool, SGLang FP8 32 slots
+    const q4 = makeQwen4Gguf("Q4_K_M", 19.6, 12.1);
+    const g4Seppia = recommendColabOneInferencePlan(q4, g4, null, {
+      context_length: 32768,
+    });
+    expect(g4Seppia.effective_engine).toBe("seppia");
+    expect(g4Seppia.parallel_slots).toBe(16);
+    expect(g4Seppia.tuning.seppia_max_batch).toBe(16);
+
+    const g4Llama = recommendColabOneInferencePlan(q4, g4, null, {
+      engine: "llama_cpp",
+      context_length: 32768,
+    });
+    expect(g4Llama.effective_engine).toBe("llama_cpp");
+    expect(g4Llama.full_vram).toBe(true);
+    expect(g4Llama.parallel_slots).toBe(16);
+    expect(g4Llama.kv_pool_tokens).toBeGreaterThan(32768);
+    expect(g4Llama.tuning.llama_ubatch_size).toBe(512);
+
+    const fp8 = makeQwen4Fp8(35.5);
+    const g4Sglang = recommendColabOneInferencePlan(fp8, g4, null, {
+      context_length: 32768,
+    });
+    expect(g4Sglang.effective_engine).toBe("sglang");
+    expect(g4Sglang.parallel_slots).toBe(32);
+    expect(g4Sglang.tuning.sglang_max_running_requests).toBe(32);
+
+    // Strata caps engine concurrency at 1 (gateway queue handles burst)
+    const q8 = makeQwen4Gguf("Q8_0", 35.6, 20.3);
+    const l4Strata = recommendColabOneInferencePlan(q8, l4, null, {
+      parallel_slots: 8,
+    });
+    expect(l4Strata.effective_engine).toBe("strata");
+    expect(l4Strata.parallel_slots).toBe(1);
+    expect(l4Strata.engine_max_parallel_slots).toBe(1);
+
+    // H100 full-VRAM llama.cpp scales to 16 parallel slots with ubatch 512
+    const h100Llama = recommendColabOneInferencePlan(q8, h100);
+    expect(h100Llama.effective_engine).toBe("llama_cpp");
+    expect(h100Llama.parallel_slots).toBe(16);
+    expect(h100Llama.tuning.llama_ubatch_size).toBe(512);
   });
 });

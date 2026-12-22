@@ -476,7 +476,14 @@ def test_advisor_precision_first_matrix_across_gpu_tiers_and_formats():
     assert recommend_colabone_inference_plan(glm_big, gpu=h100_gpu)["moe_cache_mib"] == 20480
     assert recommend_colabone_inference_plan(glm_big, gpu=g4_gpu)["moe_cache_mib"] == 24576
     assert recommend_colabone_inference_plan(q8, gpu=h100_gpu)["tuning"]["llama_batch_size"] == 4096
-    assert recommend_colabone_inference_plan(q8, gpu=h100_gpu)["tuning"]["llama_ubatch_size"] == 2048
+    assert recommend_colabone_inference_plan(q8, gpu=h100_gpu)["tuning"]["llama_ubatch_size"] == 512
+    assert recommend_colabone_inference_plan(q8, gpu=h100_gpu)["parallel_slots"] == 16
+    assert (
+        recommend_colabone_inference_plan(q8, gpu=h100_gpu, requested_parallel_slots=1)["tuning"][
+            "llama_ubatch_size"
+        ]
+        == 2048
+    )
     assert recommend_colabone_inference_plan(q8, gpu=h100_gpu)["tuning"]["llama_mtp_draft_n"] == 4
     assert recommend_colabone_inference_plan(fp8, gpu=h100_gpu)["tuning"]["attention_backend"] == "fa3"
     assert recommend_colabone_inference_plan(fp8, gpu=g4_gpu)["tuning"]["attention_backend"] == "flashinfer"
@@ -3202,6 +3209,132 @@ def test_deployment_warmup_prefill_retries_fallback_sglang_pass2_and_jit_env(tmp
     assert env0["CUDA_CACHE_PATH"].endswith("engine/jit-cache/cuda")
     assert env0["FLASHINFER_CACHE_DIR"].endswith("engine/jit-cache/flashinfer")
     assert env0["TRITON_CACHE_DIR"].endswith("engine/jit-cache/triton")
+
+
+def test_adaptive_parallel_slots_and_llama_ubatch_tuning_across_engines(tmp_path):
+    g4_gpu = {
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "compute_cap": "12.0",
+        "total_mib": 97887,
+        "used_mib": 300,
+    }
+    # 1. 207.6 GiB hybrid offload DeepSeek-V4.1-Flash @ 512K ctx on 96G Blackwell:
+    #    Auto chooses 4 parallel slots, keeps unified KV pool at 512K (zero VRAM eviction),
+    #    and lowers --ubatch-size to 512 for smooth multi-slot decode interleaving.
+    ds_hybrid = ModelSpec(
+        id="ds-v41-flash",
+        name="DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+        description="IQ2_XXS Engram hybrid 207.6 GiB",
+        context_length=524288,
+        files=[
+            ModelFile(
+                repo="AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+                revision="a" * 40,
+                path="DeepSeek-V4.1-Flash-IQ2_XXS-Engram-Q3_K-00001-of-00002.gguf",
+                size=129 * 1024**3,
+                sha256="b" * 64,
+                role="model",
+            ),
+            ModelFile(
+                repo="AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+                revision="a" * 40,
+                path="DeepSeek-V4.1-Flash-IQ2_XXS-Engram-Q3_K-00002-of-00002.gguf",
+                size=78 * 1024**3,
+                sha256="c" * 64,
+                role="shard",
+            ),
+        ],
+    )
+    rec_ds = recommend_colabone_inference_plan(
+        ds_hybrid, gpu=g4_gpu, host_ram_avail_mib=170000, context_length=524288
+    )
+    assert rec_ds["effective_engine"] == "llama_cpp"
+    assert rec_ds["full_vram"] is False
+    assert rec_ds["parallel_slots"] == 4
+    assert rec_ds["recommended_parallel_slots"] == 4
+    assert rec_ds["kv_pool_tokens"] == 524288
+    assert rec_ds["tuning"]["llama_batch_size"] == 2048
+    assert rec_ds["tuning"]["llama_ubatch_size"] == 512
+
+    rt = ColabOneRuntime(tmp_path / "rt", Path("catalog"))
+    needs_hybrid, plans = rt._build_llama_load_plans(
+        tmp_path / "llama-server", ds_hybrid, tmp_path / "ds.gguf", g4_gpu
+    )
+    assert needs_hybrid is True
+    primary_label, primary_args = plans[0]
+    assert "4 并发" in primary_label
+    assert primary_args[primary_args.index("--parallel") + 1] == "4"
+    assert primary_args[primary_args.index("--ctx-size") + 1] == "524288"
+    assert primary_args[primary_args.index("--ubatch-size") + 1] == "512"
+    assert "--kv-unified" in primary_args
+    # Minimal compat fallback still keeps --parallel 1 (without --kv-unified).
+    assert plans[-1][1][plans[-1][1].index("--parallel") + 1] == "1"
+
+    # Manual override to parallel_slots=2 restores --ubatch-size 1024.
+    ds_low = ModelSpec.model_validate(ds_hybrid.model_dump() | {"parallel_slots": 2})
+    _, plans_low = rt._build_llama_load_plans(
+        tmp_path / "llama-server", ds_low, tmp_path / "ds.gguf", g4_gpu
+    )
+    assert plans_low[0][1][plans_low[0][1].index("--parallel") + 1] == "2"
+    assert plans_low[0][1][plans_low[0][1].index("--ubatch-size") + 1] == "1024"
+
+    # 2. Full-VRAM Qwen4-35B-A3B on 96G Blackwell expands unified KV pool and scales slots per engine.
+    q8 = _qwen4_gguf_spec(quant="Q8_0", shard1_gb=35.6, shard2_gb=20.3)
+    rec_q8_llama = recommend_colabone_inference_plan(
+        q8,
+        gpu=g4_gpu,
+        host_ram_avail_mib=170000,
+        context_length=32768,
+        requested_engine="llama_cpp",
+    )
+    assert rec_q8_llama["full_vram"] is True
+    assert rec_q8_llama["parallel_slots"] == 16
+    assert rec_q8_llama["kv_pool_tokens"] == 131072  # 4x 32K unified pool with generous VRAM headroom
+    assert rec_q8_llama["tuning"]["llama_ubatch_size"] == 512
+
+    rec_q8_seppia = recommend_colabone_inference_plan(
+        q8,
+        gpu=g4_gpu,
+        host_ram_avail_mib=170000,
+        context_length=32768,
+        requested_engine="seppia",
+    )
+    assert rec_q8_seppia["parallel_slots"] == 16
+    sep_plans = ColabOneSeppiaAdapter.build_launch_plans(
+        tmp_path / "seppia",
+        "v0.7.0",
+        q8,
+        tmp_path / "q8.gguf",
+        g4_gpu,
+        rec_q8_seppia,
+        drafter_dir=None,
+        base_env={},
+        engine_base=tmp_path,
+    )
+    assert sep_plans[0].parallel_slots == 16
+    assert sep_plans[0].args[sep_plans[0].args.index("--max-batch") + 1] == "16"
+    assert "--max-batch" not in sep_plans[-1].args
+
+    fp8 = _qwen4_fp8_safetensors_spec(total_gb=35.5)
+    rec_fp8_sglang = recommend_colabone_inference_plan(
+        fp8, gpu=g4_gpu, host_ram_avail_mib=170000, context_length=32768
+    )
+    assert rec_fp8_sglang["effective_engine"] == "sglang"
+    assert rec_fp8_sglang["parallel_slots"] == 32
+    sg_plans = ColabOneSGLangAdapter.build_launch_plans(
+        tmp_path / "python",
+        "1.0.0",
+        fp8,
+        tmp_path / "model.safetensors",
+        g4_gpu,
+        rec_fp8_sglang,
+        drafter_dir=None,
+        base_env={},
+    )
+    assert sg_plans[0].parallel_slots == 32
+    assert sg_plans[0].args[sg_plans[0].args.index("--max-running-requests") + 1] == "32"
+    assert "--max-running-requests" not in sg_plans[-1].args
+
 
 
 

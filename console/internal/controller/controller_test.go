@@ -10992,12 +10992,16 @@ func TestPostRemoteModelMultiEngineBackwardCompatibilityAndRestoreOptions(t *tes
 		"engine":           "seppia",
 		"speculative_mode": "dflash2",
 		"kv_cache_mode":    "seal4",
+		"parallel_slots":   8,
 		"ignored_opt":      "drop",
 	})
 	if restored["context_length"] != 1048576 || restored["temperature"] != 0.6 ||
 		restored["engine"] != "seppia" || restored["speculative_mode"] != "dflash2" ||
-		restored["kv_cache_mode"] != "seal4" {
+		restored["kv_cache_mode"] != "seal4" || restored["parallel_slots"] != 8 {
 		t.Fatalf("unexpected restored options: %#v", restored)
+	}
+	if label := formatModelOptionsLabel(restored); label != "1024K · 温度 0.6 · 8 并发" {
+		t.Fatalf("unexpected formatted model options label: %q", label)
 	}
 	if _, hasIgnored := restored["ignored_opt"]; hasIgnored {
 		t.Fatalf("expected ignored_opt dropped: %#v", restored)
@@ -11007,6 +11011,7 @@ func TestPostRemoteModelMultiEngineBackwardCompatibilityAndRestoreOptions(t *tes
 		"engine":           "unknown_engine",
 		"speculative_mode": "invalid",
 		"kv_cache_mode":    "f16",
+		"parallel_slots":   99,
 	})
 	if len(badRestored) != 0 {
 		t.Fatalf("expected invalid restore options dropped, got %#v", badRestored)
@@ -11209,6 +11214,56 @@ func TestPostRemoteModelMultiEngineBackwardCompatibilityAndRestoreOptions(t *tes
 	}
 	if lastPostedModel["engine"] != "strata" || lastPostedModel["kv_cache_mode"] != "seal3" {
 		t.Fatalf("expected v0.1.48 postRemoteModel to preserve strata & seal3, got %#v", lastPostedModel)
+	}
+
+	// 6. Pre-concurrency remote (lacking llm_multi_concurrency) strips parallel_slots and logs a warning,
+	// while a remote advertising llm_multi_concurrency forwards parallel_slots intact.
+	if _, err := h.ctrl.Command(context.Background(), "model.load", map[string]any{
+		"id":               "gemma4-31b",
+		"context_length":   32768,
+		"temperature":      0.7,
+		"engine":           "llama_cpp",
+		"speculative_mode": "auto",
+		"kv_cache_mode":    "q8_0",
+		"parallel_slots":   8,
+	}); err != nil {
+		t.Fatalf("pre-concurrency model.load failed: %v", err)
+	}
+	if _, hasParallel := lastLoadBody["parallel_slots"]; hasParallel {
+		t.Fatalf("expected pre-concurrency remote to strip parallel_slots, got %#v", lastLoadBody)
+	}
+	foundWarn := false
+	for _, entry := range h.ctrl.activity.Snapshot() {
+		if strings.Contains(entry.Message, "已忽略自定义并发槽位配置") {
+			foundWarn = true
+			break
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected pre-concurrency model.load to log downgrade warning for custom parallel_slots")
+	}
+
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":        "ready",
+			"id":           "ep-v0161-load",
+			"protocol":     7,
+			"capabilities": []any{"public_api", "llm_multi_engine", "llm_multi_concurrency", "llm_strata_engine", "llm_seal3_kv"},
+		},
+	})
+	if _, err := h.ctrl.Command(context.Background(), "model.load", map[string]any{
+		"id":               "gemma4-31b",
+		"context_length":   32768,
+		"temperature":      0.7,
+		"engine":           "llama_cpp",
+		"speculative_mode": "auto",
+		"kv_cache_mode":    "q8_0",
+		"parallel_slots":   8,
+	}); err != nil {
+		t.Fatalf("concurrency-capable model.load failed: %v", err)
+	}
+	if lastLoadBody["parallel_slots"] != 8 {
+		t.Fatalf("expected concurrency-capable remote to forward parallel_slots=8, got %#v", lastLoadBody)
 	}
 }
 

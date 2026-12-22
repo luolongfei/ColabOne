@@ -157,6 +157,7 @@ var (
 		"engine":           {},
 		"speculative_mode": {},
 		"kv_cache_mode":    {},
+		"parallel_slots":   {},
 		"drafter_id":       {},
 		"source":           {},
 		"kind":             {},
@@ -333,6 +334,7 @@ type ColabOneModelSpec struct {
 	Engine          string              `json:"engine,omitempty"`
 	SpeculativeMode string              `json:"speculative_mode,omitempty"`
 	KvCacheMode     string              `json:"kv_cache_mode,omitempty"`
+	ParallelSlots   int                 `json:"parallel_slots,omitempty"`
 	DrafterID       string              `json:"drafter_id,omitempty"`
 	Source          string              `json:"source"`
 	Kind            string              `json:"kind"`
@@ -450,6 +452,9 @@ func (s *ColabOneModelSpec) Validate() error {
 	}
 	if _, ok := validKvCacheChoices[s.KvCacheMode]; !ok {
 		return errors.New("KV 缓存精度模式不受支持")
+	}
+	if s.ParallelSlots < 0 || s.ParallelSlots > 64 {
+		return errors.New("并发槽位需在 0 到 64 之间")
 	}
 	if utf8.RuneCountInString(s.DrafterID) > 80 {
 		return errors.New("草稿模型 ID 长度不能超过 80")
@@ -569,6 +574,8 @@ func (s *ColabOneModelSpec) UnmarshalJSON(data []byte) error {
 			err = json.Unmarshal(raw, &tmp.SpeculativeMode)
 		case "kv_cache_mode":
 			err = json.Unmarshal(raw, &tmp.KvCacheMode)
+		case "parallel_slots":
+			err = json.Unmarshal(raw, &tmp.ParallelSlots)
 		case "drafter_id":
 			err = json.Unmarshal(raw, &tmp.DrafterID)
 		case "source":

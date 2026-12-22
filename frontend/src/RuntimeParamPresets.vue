@@ -48,6 +48,7 @@ const props = defineProps<{
   engine?: ColabOneEngineChoice;
   speculativeMode?: ColabOneSpeculativeChoice;
   kvCacheMode?: ColabOneKvCacheChoice;
+  parallelSlots?: number;
   customName?: string;
   customNamePlaceholder?: string;
   allowCustomName?: boolean;
@@ -60,6 +61,7 @@ const emit = defineEmits<{
   "update:engine": [ColabOneEngineChoice];
   "update:speculativeMode": [ColabOneSpeculativeChoice];
   "update:kvCacheMode": [ColabOneKvCacheChoice];
+  "update:parallelSlots": [number];
 }>();
 
 const engineRecommendation = computed(() => {
@@ -73,6 +75,7 @@ const engineRecommendation = computed(() => {
       engine: props.engine ?? "auto",
       speculative_mode: props.speculativeMode ?? "auto",
       kv_cache_mode: props.kvCacheMode ?? "auto",
+      parallel_slots: props.parallelSlots ?? 0,
     },
   );
 });
@@ -99,6 +102,59 @@ const specSelectValue = computed<ColabOneSpeculativeChoice>(
 const kvSelectValue = computed<ColabOneKvCacheChoice>(
   () => props.kvCacheMode ?? "auto",
 );
+const parallelSelectValue = computed<number>(() => {
+  const n = Number(props.parallelSlots ?? 0);
+  return Number.isFinite(n) && n >= 0 ? Math.min(64, Math.round(n)) : 0;
+});
+
+const PARALLEL_SLOT_PRESETS = [1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64] as const;
+
+const parallelOptions = computed(() => {
+  const rec = engineRecommendation.value;
+  const recSlots = rec?.recommended_parallel_slots ?? 1;
+  const maxSlots = rec?.engine_max_parallel_slots ?? 32;
+  const list: { value: number; label: string; subtitle: string; disabled?: boolean }[] = [
+    {
+      value: 0,
+      label: t("models.parallelOptionAuto", { slots: recSlots }),
+      subtitle: t("models.parallelOptAutoSub"),
+    },
+  ];
+  const presetValues = new Set<number>(PARALLEL_SLOT_PRESETS);
+  if (parallelSelectValue.value > 0) {
+    presetValues.add(parallelSelectValue.value);
+  }
+  const sortedPresets = Array.from(presetValues).sort((a, b) => a - b);
+  for (const n of sortedPresets) {
+    if (n > maxSlots && parallelSelectValue.value !== n) continue;
+    let subtitle = t("models.parallelOptBalancedSub");
+    if (n === 1) subtitle = t("models.parallelOptSingleSub");
+    else if (n >= 16) subtitle = t("models.parallelOptHighSub");
+    else if (n <= 2) subtitle = t("models.parallelOptLowSub");
+    list.push({
+      value: n,
+      label: t("models.parallelOptionManual", { slots: n }),
+      subtitle,
+      disabled: n > maxSlots,
+    });
+  }
+  return list;
+});
+
+const parallelHelpItems = computed<ColabOneHelpBadgeItem[]>(() => [
+  {
+    label: t("models.parallelHelpAutoLabel"),
+    desc: t("models.parallelHelpAutoDesc"),
+  },
+  {
+    label: t("models.parallelHelpQueueLabel"),
+    desc: t("models.parallelHelpQueueDesc"),
+  },
+  {
+    label: t("models.parallelHelpKvLabel"),
+    desc: t("models.parallelHelpKvDesc"),
+  },
+]);
 
 function formatSpecModeLabel(mode: "dflash2" | "mtp" | "off"): string {
   if (mode === "dflash2") return t("models.specOptionDflash2");
@@ -362,6 +418,18 @@ function sanitizeOptionsForEngine(nextEngine: ColabOneEngineChoice) {
       emit("update:kvCacheMode", "auto");
     }
   }
+  const curParallel = Number(props.parallelSlots ?? 0);
+  if (curParallel > 0) {
+    const nextMax =
+      nextEngine === "strata"
+        ? 1
+        : nextEngine === "llama_cpp"
+          ? 32
+          : 64;
+    if (curParallel > nextMax) {
+      emit("update:parallelSlots", 0);
+    }
+  }
 }
 
 function onEngineChange(raw: unknown) {
@@ -378,6 +446,14 @@ function onSpecChange(raw: unknown) {
 function onKvChange(raw: unknown) {
   const val = String(raw || "auto") as ColabOneKvCacheChoice;
   emit("update:kvCacheMode", val);
+}
+
+function onParallelChange(raw: unknown) {
+  const parsed = Number(raw);
+  const clamped = Number.isFinite(parsed)
+    ? Math.max(0, Math.min(64, Math.round(parsed)))
+    : 0;
+  emit("update:parallelSlots", clamped);
 }
 
 function applyEngineWarningAction(action?: ColabOneEngineWarningAction) {
@@ -597,6 +673,14 @@ function setTemp(raw: unknown) {
         </ATag>
         <ATag :bordered="false" class="co-engine-pill co-mono">
           {{ t("api.engineKvTag", { mode: formatKvModeLabel(engineRecommendation.kv_cache_mode) }) }}
+        </ATag>
+        <ATag
+          v-if="engineRecommendation.parallel_slots > 0"
+          color="cyan"
+          :bordered="false"
+          class="co-engine-pill co-tabular"
+        >
+          {{ t("api.engineParallelTag", { slots: engineRecommendation.parallel_slots }) }}
         </ATag>
         <ATag
           v-if="engineRecommendation.moe_cache_mib > 0"
@@ -820,6 +904,45 @@ function setTemp(raw: unknown) {
               :key="opt.value"
               :value="opt.value"
               :label="opt.label"
+            >
+              <div
+                class="co-engine-opt-row"
+                :data-co-full-title="`${opt.label} · ${opt.subtitle}`"
+              >
+                <span class="co-engine-opt-label">{{ opt.label }}</span>
+                <span class="co-engine-opt-sub">{{ opt.subtitle }}</span>
+              </div>
+            </ASelectOption>
+          </ASelect>
+        </div>
+
+        <div class="co-engine-control-item">
+          <div class="co-engine-control-label-row">
+            <label class="co-engine-control-label">{{ t("models.parallelFieldLabel") }}</label>
+            <ColabOneHelpBadge
+              :title="t('models.parallelHelpTitle')"
+              :content="t('models.parallelHelpContent')"
+              :items="parallelHelpItems"
+              :tip="t('models.parallelHelpTip')"
+              :aria-label="t('models.parallelHelpAria')"
+              :size="11"
+            />
+          </div>
+          <ASelect
+            :value="parallelSelectValue"
+            size="small"
+            class="co-engine-select"
+            option-label-prop="label"
+            popup-class-name="co-engine-select-dropdown"
+            :dropdown-match-select-width="false"
+            @change="onParallelChange"
+          >
+            <ASelectOption
+              v-for="opt in parallelOptions"
+              :key="opt.value"
+              :value="opt.value"
+              :label="opt.label"
+              :disabled="opt.disabled"
             >
               <div
                 class="co-engine-opt-row"
@@ -1318,7 +1441,7 @@ function setTemp(raw: unknown) {
 
 .co-engine-controls-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   padding-top: 4px;
   border-top: 1px dashed var(--co-border-secondary);

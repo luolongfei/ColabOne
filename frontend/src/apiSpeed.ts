@@ -66,6 +66,8 @@ export function requestStateLabel(
   state: PublicAPIRequestMetric["state"],
 ): string {
   switch (state) {
+    case "queued":
+      return t("api.stateQueued");
     case "running":
       return t("api.stateRunning");
     case "completed":
@@ -83,12 +85,49 @@ export function resolveSpeedSummary(api?: PublicAPIStatus | null): {
   live: boolean;
   latestTps: number | null;
   latestEstimated: boolean;
+  aggregateTps: number | null;
+  aggregateEstimated: boolean;
+  activeCount: number;
+  queuedCount: number;
+  maxParallel: number;
+  maxQueue: number;
   avgTps: number | null;
   completedWithSpeedCount: number;
   activeRequest: PublicAPIRequestMetric | null;
 } {
   const recent = api?.recent_requests || [];
-  const activeRequest = recent.find((r) => r.state === "running") || null;
+  const runningRequests = recent.filter((r) => r.state === "running");
+  const runningWithSpeed = runningRequests.filter(
+    (r) =>
+      typeof r.tokens_per_second === "number" &&
+      Number.isFinite(r.tokens_per_second) &&
+      r.tokens_per_second > 0,
+  );
+  const activeRequest = runningWithSpeed[0] || runningRequests[0] || null;
+  const activeCount = Math.max(api?.active || 0, runningRequests.length);
+  const queuedCount = Math.max(
+    api?.queued || 0,
+    recent.filter((r) => r.state === "queued").length,
+  );
+  const maxParallel =
+    typeof api?.max_parallel === "number" && api.max_parallel >= 1
+      ? Math.round(api.max_parallel)
+      : 1;
+  const maxQueue =
+    typeof api?.max_queue === "number" && api.max_queue >= 1
+      ? Math.round(api.max_queue)
+      : 32;
+  const runningSpeeds = runningWithSpeed.map((r) => r.tokens_per_second as number);
+  const computedAggregate =
+    runningSpeeds.length > 0
+      ? Number(runningSpeeds.reduce((acc, v) => acc + v, 0).toFixed(1))
+      : null;
+  const aggregateTps =
+    typeof api?.aggregate_tokens_per_second === "number" &&
+    api.aggregate_tokens_per_second > 0
+      ? api.aggregate_tokens_per_second
+      : computedAggregate;
+  const aggregateEstimated = runningWithSpeed.some((r) => !!r.estimated);
   const completedWithSpeed = recent.filter(
     (r) =>
       r.state === "completed" &&
@@ -120,6 +159,12 @@ export function resolveSpeedSummary(api?: PublicAPIStatus | null): {
       live: true,
       latestTps: activeRequest.tokens_per_second,
       latestEstimated: !!activeRequest.estimated,
+      aggregateTps,
+      aggregateEstimated,
+      activeCount,
+      queuedCount,
+      maxParallel,
+      maxQueue,
       avgTps,
       completedWithSpeedCount: completedWithSpeed.length,
       activeRequest,
@@ -133,9 +178,15 @@ export function resolveSpeedSummary(api?: PublicAPIStatus | null): {
       ? api.last_tokens_per_second
       : null);
   return {
-    live: !!activeRequest,
+    live: activeCount > 0,
     latestTps,
     latestEstimated: !!latestCompleted?.estimated,
+    aggregateTps,
+    aggregateEstimated,
+    activeCount,
+    queuedCount,
+    maxParallel,
+    maxQueue,
     avgTps,
     completedWithSpeedCount: completedWithSpeed.length,
     activeRequest,
