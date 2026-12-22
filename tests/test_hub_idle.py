@@ -2,7 +2,15 @@ from unittest.mock import Mock
 import pytest
 import requests
 from fastapi.testclient import TestClient
-from common.hub import search_models, model_files, parse_collection_query, is_auxiliary_gguf
+from common.hub import (
+    classify_auxiliary_gguf,
+    collect_safetensors_checkpoint_files,
+    extract_quantization,
+    is_auxiliary_gguf,
+    model_files,
+    parse_collection_query,
+    search_models,
+)
 from server.app import create_colabone_app
 from server.runtime import ColabOneTask, ColabOneConflictError
 
@@ -571,3 +579,72 @@ def test_auto_release_retries_and_posts_to_owned_runtime_without_client(
         for c in runtime.http.post.call_args_list
     )
     assert runtime.quiescing
+
+
+def test_hub_model_files_filters_companions_dedups_mirrors_and_compound_quants():
+    rev = "a" * 40
+    gib = 1024**3
+    http = Mock()
+    http.get.return_value = reply(
+        {
+            "sha": rev,
+            "pipeline_tag": "text-generation",
+            "siblings": [
+                {"rfilename": "DeepSeek-V4.1-Flash-1214-DSpark.gguf", "lfs": {"size": 8 * gib, "sha256": "1" * 64}},
+                {"rfilename": "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf", "lfs": {"size": gib, "sha256": "2" * 64}},
+                {"rfilename": "Q2_K-Fast/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf", "lfs": {"size": gib, "sha256": "2" * 64}},
+                {"rfilename": "lora/DeepSeek-V4.1-Uncensored-LoRA.gguf", "lfs": {"size": gib // 2, "sha256": "3" * 64}},
+                {"rfilename": "DeepSeek-V4.1-lora-r2.gguf", "lfs": {"size": gib // 4, "sha256": "4" * 64}},
+                {"rfilename": "patch-hotfix.gguf", "lfs": {"size": gib // 8, "sha256": "5" * 64}},
+                {"rfilename": "engram/DeepSeek-V4.1-engram-IQ4_NL.gguf", "lfs": {"size": 103 * gib, "sha256": "6" * 64}},
+                {"rfilename": "Qwen4-35B-A3B-PLE-Q4.gguf", "lfs": {"size": 11 * gib, "sha256": "7" * 64}},
+                {"rfilename": "DeepSeek-V4.1-IQ2_XXS-Engram-Q3_K-00001-of-00003.gguf", "lfs": {"size": 1 * gib, "sha256": "a" * 64}},
+                {"rfilename": "DeepSeek-V4.1-IQ2_XXS-Engram-Q3_K-00002-of-00003.gguf", "lfs": {"size": 79 * gib, "sha256": "b" * 64}},
+                {"rfilename": "DeepSeek-V4.1-IQ2_XXS-Engram-Q3_K-00003-of-00003.gguf", "lfs": {"size": 128 * gib, "sha256": "c" * 64}},
+                {"rfilename": "Qwen4-35B-A3B-Q6_K-BF16PLE.gguf", "lfs": {"size": 42 * gib, "sha256": "d" * 64}},
+                {"rfilename": "Qwen4-35B-A3B-Q4_K_M-PLE-BF16.gguf", "lfs": {"size": 36 * gib, "sha256": "ab" * 32}},
+                {"rfilename": "Model-MTP-Q4_K_M.gguf", "lfs": {"size": 20 * gib, "sha256": "e" * 64}},
+                {"rfilename": "DeepSeek-V4.1-Q2_K-Fast-00001-of-00002.gguf", "lfs": {"size": 100 * gib, "sha256": "8" * 64}},
+                {"rfilename": "DeepSeek-V4.1-Q2_K-Fast-00002-of-00002.gguf", "lfs": {"size": 182 * gib, "sha256": "9" * 64}},
+                {"rfilename": "Q2_K-Fast/DeepSeek-V4.1-Q2_K-Fast-00001-of-00002.gguf", "lfs": {"size": 100 * gib, "sha256": "8" * 64}},
+                {"rfilename": "Q2_K-Fast/DeepSeek-V4.1-Q2_K-Fast-00002-of-00002.gguf", "lfs": {"size": 182 * gib, "sha256": "9" * 64}},
+            ],
+        }
+    )
+
+    res = model_files("AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF", session=http)
+    by_name = {f["filename"]: f for f in res["files"]}
+    assert len(res["files"]) == 5
+    assert by_name["DeepSeek-V4.1-IQ2_XXS-Engram-Q3_K-00001-of-00003.gguf"]["quantization"] == "IQ2_XXS"
+    assert by_name["DeepSeek-V4.1-IQ2_XXS-Engram-Q3_K-00001-of-00003.gguf"]["shard_sizes"] == [1 * gib, 79 * gib, 128 * gib]
+    assert by_name["Qwen4-35B-A3B-Q6_K-BF16PLE.gguf"]["quantization"] == "Q6_K"
+    assert by_name["Qwen4-35B-A3B-Q4_K_M-PLE-BF16.gguf"]["quantization"] == "Q4_K_M"
+    assert by_name["Model-MTP-Q4_K_M.gguf"]["quantization"] == "Q4_K_M"
+    assert "DeepSeek-V4.1-Q2_K-Fast-00001-of-00002.gguf" in by_name
+    assert "Q2_K-Fast/DeepSeek-V4.1-Q2_K-Fast-00001-of-00002.gguf" not in by_name
+
+    comp_map = {c["kind"]: c["count"] for c in res.get("companions", [])}
+    comp_sample = {c["kind"]: c["filename"] for c in res.get("companions", [])}
+    assert comp_map == {"drafter": 1, "vision": 1, "lora": 2, "patch": 1, "table": 2}
+    assert comp_sample["vision"] == "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"
+
+    assert classify_auxiliary_gguf("DeepSeek-V4.1-Flash-1214-DSpark.gguf") == "drafter"
+    assert classify_auxiliary_gguf("Qwen4-35B-A3B-PLE-Q4.gguf") == "table"
+    assert classify_auxiliary_gguf("Qwen4-35B-A3B-Q4_K_M-PLE-BF16.gguf") == ""
+    assert classify_auxiliary_gguf("Model-MTP-Q4_K_M.gguf") == ""
+    assert classify_auxiliary_gguf(r"lora\DeepSeek-LoRA.gguf") == "lora"
+    assert extract_quantization(r"UD-Q8_0\Model-Q4_K_M.gguf") == "Q4_K_M"
+    assert extract_quantization("Model-Q4_K_M-Engram-Q3_K-PLE-BF16.gguf") == "Q4_K_M"
+    assert extract_quantization("Model-Q6_K-NVFP4Engram.gguf") == "Q6_K"
+    assert extract_quantization("DeepSeek-V4.1-IQ2_XS-Engram-Q2_K-00001-of-00007.gguf") == "IQ2_XS"
+
+    st_weights, _ = collect_safetensors_checkpoint_files(
+        {
+            "config.json": {"rfilename": "config.json", "size": 256},
+            "model-00001-of-00002.safetensors": {"rfilename": "model-00001-of-00002.safetensors", "size": 1000},
+            "model-00002-of-00002.safetensors": {"rfilename": "model-00002-of-00002.safetensors", "size": 1000},
+            "model-mtp.safetensors": {"rfilename": "model-mtp.safetensors", "size": 500},
+            "dspark-draft.safetensors": {"rfilename": "dspark-draft.safetensors", "size": 500},
+        }
+    )
+    assert st_weights == ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]

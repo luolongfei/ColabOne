@@ -22432,7 +22432,147 @@ const PATTERN_RULES: PatternRule[] = [
       }
     },
   },
+  {
+    when: (s) => s.startsWith("该文件（") && s.includes("属于辅助权重（"),
+    re: /^该文件（([^）]+)）属于辅助权重（([^）]+)），不能作为主模型单独装载，请在模型列表中移除并改选完整主模型权重$/,
+    format: (m, locale) => {
+      const file = m[1]!;
+      const kind = translateAuxiliaryWeightKind(m[2]!, locale);
+      switch (locale) {
+        case "en-US":
+          return `This file (${file}) is an auxiliary weight (${kind}) and cannot be loaded standalone; remove it from My Models and choose a full main model weight.`;
+        case "zh-TW":
+          return `此檔案（${file}）屬於輔助權重（${kind}），無法作為主模型單獨載入，請在模型清單中移除並改選完整主模型權重`;
+        case "zh-HK":
+          return `此檔案（${file}）屬於輔助權重（${kind}），不能作為主模型單獨載入，請在模型列表中移除並改選完整主模型權重`;
+        case "ja-JP":
+          return `このファイル（${file}）は補助重み（${kind}）のため単体でロードできません。モデル一覧から削除し、完全なメインモデルを選択してください`;
+        case "ko-KR":
+          return `이 파일(${file})은 보조 가중치(${kind})이므로 단독 로드할 수 없습니다. 모델 목록에서 제거하고 전체 메인 모델 가중치를 선택하세요`;
+        default:
+          return m[0];
+      }
+    },
+  },
 ];
+
+function translateAuxiliaryWeightKind(raw: string, loc: ColabOneLocale): string {
+  const trimmed = raw.trim();
+  const key = trimmed.toLowerCase();
+  if (key === "vision" || trimmed === "视觉组件 mmproj") {
+    switch (loc) {
+      case "en-US":
+        return "vision projector mmproj";
+      case "zh-TW":
+        return "視覺元件 mmproj";
+      case "zh-HK":
+        return "視覺組件 mmproj";
+      case "ja-JP":
+        return "ビジョン投影 mmproj";
+      case "ko-KR":
+        return "비전 프로젝터 mmproj";
+      default:
+        return "视觉组件 mmproj";
+    }
+  }
+  if (key === "drafter" || trimmed === "投机草稿模型") {
+    switch (loc) {
+      case "en-US":
+        return "speculative drafter";
+      case "zh-TW":
+        return "投機草稿模型";
+      case "zh-HK":
+        return "投機草稿模型";
+      case "ja-JP":
+        return "投機ドラフトモデル";
+      case "ko-KR":
+        return "투기적 초안 모델";
+      default:
+        return "投机草稿模型";
+    }
+  }
+  if (key === "lora" || trimmed === "LoRA 适配器") {
+    switch (loc) {
+      case "en-US":
+        return "LoRA adapter";
+      case "zh-TW":
+        return "LoRA 適配器";
+      case "zh-HK":
+        return "LoRA 適配器";
+      case "ja-JP":
+        return "LoRA アダプター";
+      case "ko-KR":
+        return "LoRA 어댑터";
+      default:
+        return "LoRA 适配器";
+    }
+  }
+  if (key === "table" || trimmed === "独立词表") {
+    switch (loc) {
+      case "en-US":
+        return "sidecar lookup table";
+      case "zh-TW":
+        return "獨立詞表";
+      case "zh-HK":
+        return "獨立詞表";
+      case "ja-JP":
+        return "独立テーブル";
+      case "ko-KR":
+        return "독립 테이블";
+      default:
+        return "独立词表";
+    }
+  }
+  if (key === "patch" || trimmed === "权重补丁") {
+    switch (loc) {
+      case "en-US":
+        return "weight patch";
+      case "zh-TW":
+        return "權重修補";
+      case "zh-HK":
+        return "權重補丁";
+      case "ja-JP":
+        return "重みパッチ";
+      case "ko-KR":
+        return "가중치 패치";
+      default:
+        return "权重补丁";
+    }
+  }
+  if (key === "imatrix" || trimmed === "量化校准矩阵") {
+    switch (loc) {
+      case "en-US":
+        return "importance matrix";
+      case "zh-TW":
+        return "量化校準矩陣";
+      case "zh-HK":
+        return "量化校準矩陣";
+      case "ja-JP":
+        return "量子化キャリブレーション行列";
+      case "ko-KR":
+        return "양자화 보정 행렬";
+      default:
+        return "量化校准矩阵";
+    }
+  }
+  if (key === "tokenizer" || trimmed === "分词词表") {
+    switch (loc) {
+      case "en-US":
+        return "tokenizer vocabulary";
+      case "zh-TW":
+        return "分詞詞表";
+      case "zh-HK":
+        return "分詞詞表";
+      case "ja-JP":
+        return "トークナイザー語彙";
+      case "ko-KR":
+        return "토크나이저 어휘";
+      default:
+        return "分词词表";
+    }
+  }
+  return trimmed;
+}
 
 function translateNotificationChannelName(
   raw: string,

@@ -42,7 +42,10 @@ import type {
   RuntimeStatus,
 } from "./types";
 import { repoRemoteSummary } from "./modelLibrary";
-import { recommendColabOneInferencePlan } from "./colabOneEngineAdvisor";
+import {
+  recommendColabOneInferencePlan,
+  scoreColabOneInferencePlanForVersionPicker,
+} from "./colabOneEngineAdvisor";
 import {
   buildColabOneCollectionURL,
   parseColabOneHubQuery,
@@ -56,6 +59,7 @@ import {
   type ColabOneFileDiskState,
   type ColabOneGpuTarget,
   type ColabOneGpuTargetId,
+  type ColabOneHubCompanion,
   type ColabOneHubFile,
   type ColabOneHubModality,
   type ColabOneRepoFitSummary,
@@ -118,6 +122,7 @@ type Detail = {
   family?: string;
   params?: string;
   files: ColabOneHubFile[];
+  companions?: ColabOneHubCompanion[];
 };
 
 const HUB_SKELETON_ROWS = [
@@ -145,6 +150,7 @@ const chosenComfyOnly = ref(false);
 const customName = ref("");
 const revision = ref("");
 const files = ref<ColabOneHubFile[]>([]);
+const companions = ref<ColabOneHubCompanion[]>([]);
 const filename = ref("");
 const preferredFilename = ref("");
 const filesLoading = ref(false);
@@ -310,6 +316,35 @@ const fitByRepo = computed(() => {
       const comfyOnly = Boolean(
         r.comfy_only || r.modality === "image" || r.modality === "video",
       );
+      const planCache = new Map<
+        string,
+        ReturnType<typeof recommendColabOneInferencePlan>
+      >();
+      const getRepoPlan = (file: ColabOneHubFile, ctx: number) => {
+        const key = `${file.filename}|${ctx}`;
+        let cached = planCache.get(key);
+        if (!cached) {
+          const isSafetensors =
+            file.format === "safetensors" ||
+            file.filename.toLowerCase().endsWith(".safetensors");
+          cached = recommendColabOneInferencePlan(
+            {
+              name: r.repo.split("/").pop() || r.repo,
+              repo: r.repo,
+              filename: file.filename,
+              format: isSafetensors ? "safetensors" : "gguf",
+              size: file.size,
+              shard_sizes: file.shard_sizes,
+              context_length: ctx,
+            },
+            gpu,
+            rt,
+            { context_length: ctx },
+          );
+          planCache.set(key, cached);
+        }
+        return cached;
+      };
       map.set(
         r.repo,
         summarizeColabOneRepoFit(
@@ -320,22 +355,15 @@ const fitByRepo = computed(() => {
           repoDiskStatesMap(r.repo),
           (file, ctx) => {
             if (!file.supported || file.size <= 0) return 0;
-            const isSafetensors =
-              file.format === "safetensors" ||
-              file.filename.toLowerCase().endsWith(".safetensors");
-            return recommendColabOneInferencePlan(
-              {
-                name: r.repo.split("/").pop() || r.repo,
-                repo: r.repo,
-                filename: file.filename,
-                format: isSafetensors ? "safetensors" : "gguf",
-                size: file.size,
-                context_length: ctx,
-              },
-              gpu,
-              rt,
-              { context_length: ctx },
-            ).memory.estimated_vram_mib;
+            return getRepoPlan(file, ctx).memory.estimated_vram_mib;
+          },
+          (file, ctx) => {
+            if (!file.supported || file.size <= 0) return 0;
+            return scoreColabOneInferencePlanForVersionPicker(getRepoPlan(file, ctx));
+          },
+          (file, ctx) => {
+            if (!file.supported || file.size <= 0) return 0;
+            return getRepoPlan(file, ctx).memory.host_ple_mib;
           },
         ),
       );
@@ -541,8 +569,14 @@ function resetChosenState() {
   ++fileGeneration;
   chosen.value = "";
   files.value = [];
+  companions.value = [];
   filename.value = "";
   preferredFilename.value = "";
+  contextLength.value = 8192;
+  temperature.value = 0.7;
+  engine.value = "auto";
+  speculativeMode.value = "auto";
+  kvCacheMode.value = "auto";
   filesLoading.value = false;
   fileError.value = "";
   installError.value = "";
@@ -714,17 +748,7 @@ watch(
 
 async function choose(repo: string, forceOpen = false, preferredFile = "") {
   if (!forceOpen && chosen.value === repo) {
-    ++fileGeneration;
-    chosen.value = "";
-    files.value = [];
-    filename.value = "";
-    preferredFilename.value = "";
-    engine.value = "auto";
-    speculativeMode.value = "auto";
-    kvCacheMode.value = "auto";
-    filesLoading.value = false;
-    fileError.value = "";
-    installError.value = "";
+    resetChosenState();
     return;
   }
   const id = ++fileGeneration;
@@ -734,8 +758,11 @@ async function choose(repo: string, forceOpen = false, preferredFile = "") {
   chosenComfyOnly.value = !!row?.comfy_only;
   customName.value = "";
   files.value = [];
+  companions.value = [];
   filename.value = preferredFile || "";
   preferredFilename.value = preferredFile || "";
+  contextLength.value = 8192;
+  temperature.value = 0.7;
   engine.value = "auto";
   speculativeMode.value = "auto";
   kvCacheMode.value = "auto";
@@ -748,6 +775,7 @@ async function choose(repo: string, forceOpen = false, preferredFile = "") {
     if (isUnmounted || id !== fileGeneration) return;
     revision.value = result.revision;
     files.value = result.files || [];
+    companions.value = result.companions || [];
     chosenModality.value = result.modality || row?.modality || "text";
     chosenComfyOnly.value =
       typeof result.comfy_only === "boolean"
@@ -1127,6 +1155,7 @@ onUnmounted(() => {
       <ModelVersionPicker
         :repo="chosen"
         :files="files"
+        :companions="companions"
         :loading="filesLoading"
         :error="fileError"
         :action-error="installError"
@@ -1468,6 +1497,7 @@ onUnmounted(() => {
           <ModelVersionPicker
             :repo="repo.repo"
             :files="files"
+            :companions="companions"
             :loading="filesLoading"
             :error="fileError"
             :action-error="installError"

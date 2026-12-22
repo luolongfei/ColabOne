@@ -1878,3 +1878,101 @@ func TestSearchModelsHuggingFaceCollection(t *testing.T) {
 		t.Fatalf("expected ErrHubCollectionNotFound without secret, got %v", err)
 	}
 }
+
+func TestModelFilesFiltersCompanionsDeduplicatesMirrorsAndParsesCompoundQuants(t *testing.T) {
+	rev := strings.Repeat("a", 40)
+	mkSHA := func(ch string) string { return strings.Repeat(ch, 64) }
+	gib := int64(1024 * 1024 * 1024)
+
+	siblings := []map[string]any{
+		// Non-standalone companions that MUST be filtered out and summarized in Companions
+		{"rfilename": "DeepSeek-V4.1-Flash-1214-DSpark.gguf", "lfs": map[string]any{"size": 8 * gib, "sha256": mkSHA("1")}},
+		{"rfilename": "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf", "lfs": map[string]any{"size": gib, "sha256": mkSHA("2")}},
+		// Mirrored companion in a subfolder with identical SHA-256 -> counted once, canonical sample kept at root
+		{"rfilename": "Q2_K-Fast/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf", "lfs": map[string]any{"size": gib, "sha256": mkSHA("2")}},
+		{"rfilename": "lora/DeepSeek-V4.1-Flash-1214-Uncensored-LoRA.gguf", "lfs": map[string]any{"size": gib / 2, "sha256": mkSHA("3")}},
+		{"rfilename": "DeepSeek-V4.1-lora-r2.gguf", "lfs": map[string]any{"size": gib / 4, "sha256": mkSHA("4")}},
+		{"rfilename": "patch-hotfix.gguf", "lfs": map[string]any{"size": gib / 8, "sha256": mkSHA("5")}},
+		{"rfilename": "engram/DeepSeek-V4.1-engram-IQ4_NL.gguf", "lfs": map[string]any{"size": 103 * gib, "sha256": mkSHA("6")}},
+		{"rfilename": "DeepSeek-V4.1-engram-IQ4_NL.gguf", "lfs": map[string]any{"size": 103 * gib, "sha256": mkSHA("7")}},
+		{"rfilename": "Qwen4-35B-A3B-PLE-Q4.gguf", "lfs": map[string]any{"size": 11 * gib, "sha256": mkSHA("f")}},
+		// Compound primary + sub-table quantizations (7-shard Engram + single-file BF16PLE + merged -Q4_K_M-PLE-BF16)
+		{"rfilename": "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00003.gguf", "lfs": map[string]any{"size": 1 * gib, "sha256": mkSHA("a")}},
+		{"rfilename": "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00002-of-00003.gguf", "lfs": map[string]any{"size": 79 * gib, "sha256": mkSHA("b")}},
+		{"rfilename": "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00003-of-00003.gguf", "lfs": map[string]any{"size": 128 * gib, "sha256": mkSHA("c")}},
+		{"rfilename": "Qwen4-35B-A3B-Q6_K-BF16PLE.gguf", "lfs": map[string]any{"size": 42 * gib, "sha256": mkSHA("d")}},
+		{"rfilename": "Qwen4-35B-A3B-Q4_K_M-PLE-BF16.gguf", "lfs": map[string]any{"size": 36 * gib, "sha256": strings.Repeat("ab", 32)}},
+		// Main model with mid-token MTP must NOT be misclassified as drafter
+		{"rfilename": "Model-MTP-Q4_K_M.gguf", "lfs": map[string]any{"size": 20 * gib, "sha256": mkSHA("e")}},
+		// Identical root + subdirectory mirror (same basename + identical ordered SHA-256s) -> deduplicate to root
+		{"rfilename": "DeepSeek-V4.1-Q2_K-Fast-00001-of-00002.gguf", "lfs": map[string]any{"size": 100 * gib, "sha256": mkSHA("8")}},
+		{"rfilename": "DeepSeek-V4.1-Q2_K-Fast-00002-of-00002.gguf", "lfs": map[string]any{"size": 182 * gib, "sha256": mkSHA("9")}},
+		{"rfilename": "Q2_K-Fast/DeepSeek-V4.1-Q2_K-Fast-00001-of-00002.gguf", "lfs": map[string]any{"size": 100 * gib, "sha256": mkSHA("8")}},
+		{"rfilename": "Q2_K-Fast/DeepSeek-V4.1-Q2_K-Fast-00002-of-00002.gguf", "lfs": map[string]any{"size": 182 * gib, "sha256": mkSHA("9")}},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"sha":          rev,
+			"pipeline_tag": "text-generation",
+			"siblings":     siblings,
+		})
+	}))
+	defer srv.Close()
+
+	client := &ColabOneHubClient{BaseURL: srv.URL, HTTPClient: srv.Client()}
+	res, err := client.ModelFiles(context.Background(), "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF", "")
+	if err != nil {
+		t.Fatalf("ModelFiles failed: %v", err)
+	}
+	if len(res.Files) != 5 {
+		t.Fatalf("expected 5 deduplicated runnable files, got %d: %+v", len(res.Files), res.Files)
+	}
+
+	byName := make(map[string]ColabOneHubFile, len(res.Files))
+	for _, f := range res.Files {
+		byName[f.Filename] = f
+	}
+	engramBuild, ok := byName["DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00003.gguf"]
+	if !ok {
+		t.Fatalf("missing Engram compound quant build: %+v", res.Files)
+	}
+	if engramBuild.Quantization != "IQ2_XXS" {
+		t.Fatalf("expected primary quant IQ2_XXS (not Q3_K), got %q", engramBuild.Quantization)
+	}
+	if len(engramBuild.ShardSizes) != 3 || engramBuild.ShardSizes[1] != 79*gib {
+		t.Fatalf("unexpected ShardSizes: %+v", engramBuild.ShardSizes)
+	}
+	if f := byName["Qwen4-35B-A3B-Q6_K-BF16PLE.gguf"]; f.Quantization != "Q6_K" {
+		t.Fatalf("expected Q6_K for BF16PLE build, got %q", f.Quantization)
+	}
+	if f, ok := byName["Qwen4-35B-A3B-Q4_K_M-PLE-BF16.gguf"]; !ok || f.Quantization != "Q4_K_M" {
+		t.Fatalf("expected merged -PLE-BF16 build preserved as Q4_K_M, got ok=%v f=%+v", ok, f)
+	}
+	if f := byName["Model-MTP-Q4_K_M.gguf"]; f.Quantization != "Q4_K_M" {
+		t.Fatalf("expected Model-MTP-Q4_K_M.gguf preserved with Q4_K_M, got %+v", f)
+	}
+	if _, hasMirror := byName["Q2_K-Fast/DeepSeek-V4.1-Q2_K-Fast-00001-of-00002.gguf"]; hasMirror {
+		t.Fatalf("expected subdirectory mirror collapsed into root build")
+	}
+	if _, hasRoot := byName["DeepSeek-V4.1-Q2_K-Fast-00001-of-00002.gguf"]; !hasRoot {
+		t.Fatalf("expected root canonical Q2_K-Fast build preserved")
+	}
+
+	compByKind := make(map[string]ColabOneHubCompanion, len(res.Companions))
+	for _, c := range res.Companions {
+		compByKind[c.Kind] = c
+	}
+	if compByKind["drafter"].Count != 1 || compByKind["vision"].Count != 1 || compByKind["vision"].Filename != "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf" || compByKind["lora"].Count != 2 || compByKind["table"].Count != 3 || compByKind["patch"].Count != 1 {
+		t.Fatalf("unexpected companions summary: %+v", res.Companions)
+	}
+	if ClassifyAuxiliaryGGUF(`lora\DeepSeek-LoRA.gguf`) != "lora" || ExtractQuantization(`UD-Q8_0\Model-Q4_K_M.gguf`) != "Q4_K_M" {
+		t.Fatalf("expected backslash path parity in ClassifyAuxiliaryGGUF / ExtractQuantization")
+	}
+	if got := ExtractQuantization("Model-Q4_K_M-Engram-Q3_K-PLE-BF16.gguf"); got != "Q4_K_M" {
+		t.Fatalf("expected adjacent subtable clauses stripped to Q4_K_M, got %q", got)
+	}
+	if got := ExtractQuantization("Model-Q6_K-NVFP4Engram.gguf"); got != "Q6_K" {
+		t.Fatalf("expected compact NVFP4Engram stripped to Q6_K, got %q", got)
+	}
+}

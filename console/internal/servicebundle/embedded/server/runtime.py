@@ -54,6 +54,7 @@ from common.live_studio import (
     validate_colabone_live_relative_path,
 )
 from common.location import infer_location_from_endpoint, probe_vm_location
+from common.hub import classify_auxiliary_gguf, is_auxiliary_gguf
 from common.inference_engine import recommend_colabone_inference_plan
 from common.models import (
     ModelSpec,
@@ -2085,6 +2086,33 @@ class ColabOneRuntime:
             model = self.models.get(loaded_id) if loaded_id else None
         return self._model_vram_mib(model)
 
+    _AUX_KIND_ZH_LABELS = {
+        "vision": "视觉组件 mmproj",
+        "drafter": "投机草稿模型",
+        "lora": "LoRA 适配器",
+        "table": "独立词表",
+        "patch": "权重补丁",
+        "imatrix": "量化校准矩阵",
+        "tokenizer": "分词词表",
+    }
+
+    @classmethod
+    def _assert_not_auxiliary_gguf_model(cls, m) -> None:
+        if getattr(m, "format", "gguf") != "gguf":
+            return
+        files = list(getattr(m, "files", None) or [])
+        primary_file = next(
+            (f for f in files if getattr(f, "role", "model") in ("", "model")),
+            files[0] if files else None,
+        )
+        if primary_file is None or not is_auxiliary_gguf(primary_file.path):
+            return
+        aux_kind = classify_auxiliary_gguf(primary_file.path)
+        kind_label = cls._AUX_KIND_ZH_LABELS.get(aux_kind, aux_kind or "辅助权重")
+        raise ColabOneConflictError(
+            f"该文件（{Path(primary_file.path).name}）属于辅助权重（{kind_label}），不能作为主模型单独装载，请在模型列表中移除并改选完整主模型权重"
+        )
+
     def load(self, model_id, options=None):
         self._refresh_comfy_queue_if_needed()
         with self.lock:
@@ -2093,6 +2121,7 @@ class ColabOneRuntime:
                 if m.kind != "chat":
                     raise ValueError("上下文参数仅用于聊天模型")
                 m = ModelSpec.model_validate(m.model_dump() | options)
+            self._assert_not_auxiliary_gguf_model(m)
             if not self.installed(m):
                 raise ColabOneConflictError("请先下载模型到当前远端实例")
             model_vram_mib = self._model_vram_mib(m)
@@ -2292,19 +2321,24 @@ class ColabOneRuntime:
             tok in identity_text
             for tok in ("deepseek", "glm-5", "glm5", "kimi", "mla")
         )
-        is_ple_hybrid = needs_hybrid and any(
-            tok in identity_text
-            for tok in (
-                "qwen4",
-                "qwen-4",
-                "qwen_4",
-                "flash-next",
-                "flash_next",
-                "deepseek-v4",
-                "deepseek_v4",
-                "deepseek4",
-                "gemma-4",
-                "gemma4",
+        is_ple_hybrid = needs_hybrid and (
+            any(
+                tok in identity_text
+                for tok in (
+                    "qwen4",
+                    "qwen-4",
+                    "qwen_4",
+                    "flash-next",
+                    "flash_next",
+                    "deepseek-v4",
+                    "deepseek_v4",
+                    "deepseek4",
+                    "gemma-4",
+                    "gemma4",
+                )
+            )
+            or bool(
+                re.search(r"(?:^|[^a-z0-9])(?:engram|ple)(?:$|[^a-z0-9])", identity_text)
             )
         )
         # Exclude random hf-<16-hex> custom import IDs from architecture token matching so
@@ -2651,6 +2685,7 @@ class ColabOneRuntime:
         return needs_hybrid, plans
 
     def _load(self, task, m, hf_token: str = ""):
+        self._assert_not_auxiliary_gguf_model(m)
         if callable(
             getattr(self.comfy.tts, "cancel_prefetch_and_release_warm_worker", None)
         ):

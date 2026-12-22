@@ -132,22 +132,74 @@ _QUANT_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+_SUBTABLE_QUANT_PREFIX_RE = re.compile(
+    r"(?:^|[._-])(?:engram|ple|ngram)[._-]"
+    r"(?:(?:ud[-_])?(?:iq|q|tq)\d(?:_[01k](?:_[a-z0-9]+)?|_[a-z]{1,4})?|"
+    r"mxfp[48]|nvfp4|fp8(?:_e4m3(?:fn)?|_e5m2)?|bf16|f16|f32|q[2-8])(?=$|[^a-z0-9])",
+    re.I,
+)
+_SUBTABLE_QUANT_COMPACT_RE = re.compile(
+    r"(?:^|[._-])(?:(?:iq|q|tq)\d(?:_[01k](?:_[a-z0-9]+)?|_[a-z]{1,4})?|"
+    r"bf16|f16|f32|fp8|mxfp[48]|nvfp4|q[2-8])(?:ple|engram|ngram)(?=$|[^a-z0-9])",
+    re.I,
+)
+_AUX_DRAFTER_DIR_RE = re.compile(r"^(?:dspark|dflash\d*|eagle\d*|draft|drafter|mtp)(?:[._-]|$)")
+_AUX_DRAFTER_PRE_RE = re.compile(r"^(?:mtp|dflash\d*|dspark|eagle\d*|draft|drafter)(?:[._-]|\.gguf$)")
+_AUX_DRAFTER_TOK_RE = re.compile(r"(?:^|[._-])(?:dspark|dflash\d*|eagle\d*|drafter)(?:[._-]|\.gguf$)")
+_AUX_DRAFTER_SUF_RE = re.compile(r"[._-](?:draft|mtp)\.gguf$")
+_AUX_PATCH_DIR_RE = re.compile(r"^patch(?:es)?(?:[._-]|$)")
+_AUX_PATCH_PRE_RE = re.compile(r"^patch[._-]")
+_AUX_PATCH_SUF_RE = re.compile(r"[._-]patch(?:[._-][a-z0-9_]+)*\.gguf$")
+_AUX_PLE_PRE_RE = re.compile(r"^ple(?:[._-]|\.gguf$)")
+_AUX_PLE_TOK_RE = re.compile(r"(?:^|[._-])ple(?:[._-]|\.gguf$)")
+_AUX_ENGRAM_PRE_RE = re.compile(r"^engram(?:[._-]|\.gguf$)")
+_AUX_ENGRAM_SUF_RE = re.compile(r"[._-]engram(?:[._-][a-z0-9_]+)*\.gguf$")
+
+
+def _strip_subtable_quant_clauses(stem: str) -> str:
+    cleaned = _SUBTABLE_QUANT_PREFIX_RE.sub("", stem)
+    cleaned = _SUBTABLE_QUANT_COMPACT_RE.sub("", cleaned)
+    return cleaned
+
+
+def _match_quant_patterns(text: str) -> str:
+    for pattern in _QUANT_PATTERNS:
+        matches = pattern.findall(text)
+        if matches:
+            return matches[-1].upper()
+    return ""
+
+
 def extract_quantization(path: str) -> str:
-    """Extract a normalized GGUF quantization label from a filename or parent directory."""
+    """Extract a normalized GGUF quantization label from a filename or parent directory.
+
+    Sub-table quantization suffixes (e.g. -Engram-Q3_K, -BF16PLE) are ignored when a
+    primary backbone quantization is present.
+    """
     if not path:
         return "GGUF"
-    parts = [p for p in path.split("/") if p]
+    parts = [p for p in path.replace("\\", "/").split("/") if p]
     if not parts:
         return "GGUF"
     base = re.sub(r"(?:[-_]\d{5}-of-\d{5})?\.gguf$", "", parts[-1], flags=re.I)
-    candidates = [base]
+    stripped = _strip_subtable_quant_clauses(base)
+    if stripped != base:
+        found = _match_quant_patterns(stripped)
+        if found:
+            return found
+    found = _match_quant_patterns(base)
+    if found:
+        return found
     if len(parts) > 1:
-        candidates.append("/".join(parts[:-1]))
-    for text in candidates:
-        for pattern in _QUANT_PATTERNS:
-            matches = pattern.findall(text)
-            if matches:
-                return matches[-1].upper()
+        parent = "/".join(parts[:-1])
+        stripped_parent = _strip_subtable_quant_clauses(parent)
+        if stripped_parent != parent:
+            found = _match_quant_patterns(stripped_parent)
+            if found:
+                return found
+        found = _match_quant_patterns(parent)
+        if found:
+            return found
     return "GGUF"
 
 
@@ -184,28 +236,69 @@ def parse_collection_query(raw: str) -> tuple[str, str] | None:
     return owner, slug
 
 
-def is_auxiliary_gguf(path: str) -> bool:
-    """Return True for non-runnable auxiliary GGUF artifacts (mmproj, imatrix, vocab, lora, mtp/dflash, ple)."""
-    base = path.rsplit("/", 1)[-1].lower()
+def classify_auxiliary_gguf(path: str) -> str:
+    """Return a non-empty companion kind for non-runnable auxiliary GGUF artifacts, or ''."""
+    parts = [p for p in (path or "").replace("\\", "/").lower().split("/") if p]
+    if not parts:
+        return ""
+    dirs = parts[:-1]
+    base = parts[-1]
+
     if re.search(
         r"(?:^|[._-])(?:mmproj|projector|vision[-_]?proj)(?:[._-]|\.gguf$)", base
+    ) or any(d in ("vision", "mmproj") for d in dirs):
+        return "vision"
+
+    if (
+        any(_AUX_DRAFTER_DIR_RE.search(d) for d in dirs)
+        or _AUX_DRAFTER_PRE_RE.search(base)
+        or _AUX_DRAFTER_TOK_RE.search(base)
+        or _AUX_DRAFTER_SUF_RE.search(base)
     ):
-        return True
+        return "drafter"
+
+    if (
+        any(d in ("lora", "loras", "adapter", "adapters") for d in dirs)
+        or re.match(r"^adapter(?:[._-]|\.gguf$)", base)
+        or re.search(r"[._-]lora(?:[._-][a-z0-9_]+)*\.gguf$", base)
+    ):
+        return "lora"
+
+    if (
+        any(_AUX_PATCH_DIR_RE.search(d) for d in dirs)
+        or _AUX_PATCH_PRE_RE.search(base)
+        or _AUX_PATCH_SUF_RE.search(base)
+    ):
+        return "patch"
+
     if re.match(r"^imatrix(?:[._\d-]|\.gguf$)", base):
-        return True
+        return "imatrix"
     if re.search(r"[._-]imatrix(?:[._-]?(?:micro\d*|v\d+))?\.gguf$", base):
         stem = re.sub(r"\.gguf$", "", base)
         if extract_quantization(stem) == "GGUF":
-            return True
-    if re.match(r"^(?:vocab|tokenizer|adapter)(?:[._-]|\.gguf$)", base):
-        return True
-    if re.search(r"[._-]lora\.gguf$", base):
-        return True
-    if re.match(r"^(?:mtp|dflash\d*)(?:[._-]|\.gguf$)", base):
-        return True
-    if re.search(r"(?:^|[._-])ple(?:[._-]|\.gguf$)", base):
-        return True
-    return False
+            return "imatrix"
+
+    if re.match(r"^(?:vocab|tokenizer)(?:[._-]|\.gguf$)", base):
+        return "tokenizer"
+
+    if (
+        any(d in ("engram", "engrams", "ple") for d in dirs)
+        or _AUX_PLE_PRE_RE.search(base)
+        or _AUX_ENGRAM_PRE_RE.search(base)
+    ):
+        return "table"
+    if _AUX_PLE_TOK_RE.search(base) or _AUX_ENGRAM_SUF_RE.search(base):
+        stem = re.sub(r"(?:[-_]\d{5}-of-\d{5})?\.gguf$", "", base, flags=re.I)
+        stripped = _strip_subtable_quant_clauses(stem)
+        if not _match_quant_patterns(stripped):
+            return "table"
+
+    return ""
+
+
+def is_auxiliary_gguf(path: str) -> bool:
+    """Return True for non-runnable auxiliary GGUF artifacts (mmproj, imatrix, vocab, lora, patch, drafters, sidecar tables)."""
+    return bool(classify_auxiliary_gguf(path))
 
 
 def classify_modality(
@@ -395,7 +488,10 @@ def collect_safetensors_checkpoint_files(
         if any(base.startswith(pref) for pref in _SAFETENSORS_CONFIG_IGNORE_PREFIXES):
             continue
         if "/" not in name and low.endswith(".safetensors"):
-            if re.search(r"(?:^|[._-])(?:mmproj|projector|vision[-_]?proj|adapter)", base):
+            if re.search(
+                r"(?:^|[._-])(?:mmproj|projector|vision[-_]?proj|adapter|lora|dspark|dflash\d*|eagle\d*|drafter|draft|mtp)(?:[._-]|\.safetensors$)",
+                base,
+            ):
                 continue
             weights.append(name)
         elif low.endswith(_SAFETENSORS_CONFIG_SUFFIXES):
@@ -757,12 +853,36 @@ def model_files(repo, token="", session=None):
         for item in (info.get("siblings") or [])
         if isinstance(item, dict) and isinstance(item.get("rfilename"), str) and item.get("rfilename")
     }
-    files = []
-    for name, item in siblings.items():
-        if not name.lower().endswith(".gguf") or is_auxiliary_gguf(name):
+    gguf_candidates: list[tuple[dict, str, str]] = []
+    companion_counts: dict[str, int] = {}
+    companion_sample: dict[str, str] = {}
+    seen_companion_mirrors: set[str] = set()
+
+    def _record_companion(kind: str, filename: str) -> None:
+        if kind not in ("vision", "drafter", "lora", "table", "patch"):
+            return
+        prev = companion_sample.get(kind)
+        if prev is None or len(filename) < len(prev) or (len(filename) == len(prev) and filename < prev):
+            companion_sample[kind] = filename
+        lfs = (siblings.get(filename) or {}).get("lfs")
+        if isinstance(lfs, dict):
+            sha = lfs.get("sha256")
+            if isinstance(sha, str) and re.fullmatch(r"[a-fA-F0-9]{64}", sha):
+                mirror_key = f"{kind}|{filename.rsplit('/', 1)[-1].lower()}|{sha.lower()}"
+                if mirror_key in seen_companion_mirrors:
+                    return
+                seen_companion_mirrors.add(mirror_key)
+        companion_counts[kind] = companion_counts.get(kind, 0) + 1
+
+    for name in siblings:
+        if not name.lower().endswith(".gguf"):
             continue
         match = re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})\.gguf", name, re.IGNORECASE)
         if match and match[2] != "00001":
+            continue
+        aux_kind = classify_auxiliary_gguf(name)
+        if aux_kind:
+            _record_companion(aux_kind, name)
             continue
         count = int(match[3]) if match else 1
         suffix = name[-5:]
@@ -786,29 +906,54 @@ def model_files(repo, token="", session=None):
             for m in metadata
         )
         quant = extract_quantization(name)
-        files.append(
-            {
-                "filename": name,
-                "format": "gguf",
-                "size": sum(
-                    m["size"]
-                    for m in metadata
-                    if isinstance(m.get("size"), int)
-                    and not isinstance(m.get("size"), bool)
-                    and m["size"] > 0
-                ),
-                "shards": count,
-                "quantization": quant,
-                "supported": bool(supported),
-                "reason": "" if supported else "缺少完整分片或 SHA-256 元数据",
-            }
+        valid_sizes = [
+            m["size"]
+            for m in metadata
+            if isinstance(m.get("size"), int)
+            and not isinstance(m.get("size"), bool)
+            and m["size"] > 0
+        ]
+        entry: dict = {
+            "filename": name,
+            "format": "gguf",
+            "size": sum(valid_sizes),
+            "shards": count,
+            "quantization": quant,
+            "supported": bool(supported),
+            "reason": "" if supported else "缺少完整分片或 SHA-256 元数据",
+        }
+        if supported and len(group) > 1 and len(valid_sizes) == len(group):
+            entry["shard_sizes"] = valid_sizes
+        fp = (
+            ",".join(str(m["sha256"]).lower() for m in metadata)
+            if supported and metadata
+            else ""
         )
+        gguf_candidates.append((entry, fp, name.rsplit("/", 1)[-1].lower()))
+
+    gguf_candidates.sort(
+        key=lambda item: (
+            item[0]["filename"].count("/"),
+            len(item[0]["filename"]),
+            item[0]["filename"],
+        )
+    )
+    files = []
+    seen_mirrors: set[str] = set()
+    for entry, fp, base_low in gguf_candidates:
+        if fp:
+            mirror_key = f"{base_low}|{fp}"
+            if mirror_key in seen_mirrors:
+                continue
+            seen_mirrors.add(mirror_key)
+        files.append(entry)
     if item_modality not in ("image", "video"):
         st_weights, st_configs = collect_safetensors_checkpoint_files(siblings)
         if st_weights:
             total_file_count = len(st_weights) + len(st_configs)
             st_supported = 0 < total_file_count <= 128
             st_total_size = 0
+            st_shard_sizes: list[int] = []
             for path in st_weights:
                 lfs = (siblings.get(path) or {}).get("lfs")
                 if not isinstance(lfs, dict):
@@ -824,6 +969,8 @@ def model_files(repo, token="", session=None):
                     and re.fullmatch(r"[a-fA-F0-9]{64}", sha)
                 ):
                     st_total_size += sz
+                    if len(st_weights) > 1:
+                        st_shard_sizes.append(sz)
                 else:
                     st_supported = False
             for path in st_configs:
@@ -836,23 +983,34 @@ def model_files(repo, token="", session=None):
                     st_supported = False
             st_reason = ""
             if not st_supported:
+                st_shard_sizes = []
                 st_reason = (
                     "模型文件数量超过 128 个上限"
                     if total_file_count > 128
                     else "缺少完整分片或 SHA-256 元数据"
                 )
-            files.append(
-                {
-                    "filename": st_weights[0],
-                    "format": "safetensors",
-                    "size": st_total_size,
-                    "shards": len(st_weights),
-                    "quantization": infer_safetensors_quantization(repo, st_weights[0]),
-                    "supported": bool(st_supported),
-                    "reason": st_reason,
-                }
-            )
-    return {
+            st_entry: dict = {
+                "filename": st_weights[0],
+                "format": "safetensors",
+                "size": st_total_size,
+                "shards": len(st_weights),
+                "quantization": infer_safetensors_quantization(repo, st_weights[0]),
+                "supported": bool(st_supported),
+                "reason": st_reason,
+            }
+            if st_supported and len(st_shard_sizes) > 1:
+                st_entry["shard_sizes"] = st_shard_sizes
+            files.append(st_entry)
+    companions = [
+        {
+            "kind": kind,
+            "count": companion_counts[kind],
+            "filename": companion_sample[kind],
+        }
+        for kind in ("vision", "drafter", "lora", "table", "patch")
+        if companion_counts.get(kind, 0) > 0
+    ]
+    result = {
         "repo": repo,
         "revision": revision,
         "pipeline": pipeline,
@@ -862,3 +1020,6 @@ def model_files(repo, token="", session=None):
         "params": infer_params(repo),
         "files": sorted(files, key=lambda f: (f["size"], f["filename"])),
     }
+    if companions:
+        result["companions"] = companions
+    return result

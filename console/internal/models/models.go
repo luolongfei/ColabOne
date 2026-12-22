@@ -68,21 +68,6 @@ var (
 	repackVersionRe   = regexp.MustCompile(`(?i)^v\d+(?:\.\d+)?$`)
 	compactQuantRe    = regexp.MustCompile(`(?i)(mxfp4|nvfp4|bf16|fp16|f16|f32|fp8|(?:i|t)?q[1-8])`)
 
-	// Private helper regexes matching common/hub.py semantics (RE2-safe equivalents of lookarounds).
-	hubQuantAnchoredPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)^(UD-(?:IQ|Q|TQ)\d[A-Za-z0-9_]*)(?:$|[^A-Za-z0-9])`),
-		regexp.MustCompile(`(?i)^((?:IQ|Q|TQ)\d(?:_[01K](?:_[A-Za-z0-9]+)?|_[A-Za-z]{1,4}))(?:$|[^A-Za-z0-9])`),
-		regexp.MustCompile(`(?i)^(EXL3|NVFP4|MXFP4(?:_MOE)?|MXFP8|FP8(?:_E4M3(?:FN)?|_E5M2)?|BF16|F16|F32)(?:$|[^A-Za-z0-9])`),
-		regexp.MustCompile(`(?i)^(Q[2-8])(?:$|[^A-Za-z0-9])`),
-	}
-	auxMMProjRe    = regexp.MustCompile(`(?:^|[._-])(?:mmproj|projector|vision[-_]?proj)(?:[._-]|\.gguf$)`)
-	auxIMatrixHead = regexp.MustCompile(`^imatrix(?:[._\d-]|\.gguf$)`)
-	auxIMatrixTail = regexp.MustCompile(`[._-]imatrix(?:[._-]?(?:micro\d*|v\d+))?\.gguf$`)
-	auxVocabHead   = regexp.MustCompile(`^(?:vocab|tokenizer|adapter)(?:[._-]|\.gguf$)`)
-	auxLoraTail    = regexp.MustCompile(`[._-]lora\.gguf$`)
-	auxDrafterHead = regexp.MustCompile(`^(?:mtp|dflash\d*)(?:[._-]|\.gguf$)`)
-	auxPLEToken    = regexp.MustCompile(`(?:^|[._-])ple(?:[._-]|\.gguf$)`)
-
 	hfReservedNamespaces = map[string]struct{}{
 		"collections":   {},
 		"datasets":      {},
@@ -1292,70 +1277,15 @@ func ResolveImport(ctx context.Context, opts ColabOneResolveImportOptions) (*Col
 }
 
 // ---------------------------------------------------------------------------
-// Private pure helper copies matching common/hub.py
+// Delegated hub helpers (single source of truth in console/internal/hub)
 // ---------------------------------------------------------------------------
 
 func extractQuantization(p string) string {
-	if p == "" {
-		return "GGUF"
-	}
-	rawParts := strings.Split(p, "/")
-	parts := make([]string, 0, len(rawParts))
-	for _, seg := range rawParts {
-		if seg != "" {
-			parts = append(parts, seg)
-		}
-	}
-	if len(parts) == 0 {
-		return "GGUF"
-	}
-	base := ggufSuffixRe.ReplaceAllString(parts[len(parts)-1], "")
-	candidates := []string{base}
-	if len(parts) > 1 {
-		candidates = append(candidates, strings.Join(parts[:len(parts)-1], "/"))
-	}
-	for _, text := range candidates {
-		for _, pattern := range hubQuantAnchoredPatterns {
-			matches := findAllAlnumBoundedMatches(pattern, text)
-			if len(matches) > 0 {
-				return strings.ToUpper(matches[len(matches)-1])
-			}
-		}
-	}
-	return "GGUF"
+	return hub.ExtractQuantization(p)
 }
 
 func isAuxiliaryGGUF(p string) bool {
-	base := p
-	if idx := strings.LastIndexByte(p, '/'); idx >= 0 {
-		base = p[idx+1:]
-	}
-	base = strings.ToLower(base)
-	if auxMMProjRe.MatchString(base) {
-		return true
-	}
-	if auxIMatrixHead.MatchString(base) {
-		return true
-	}
-	if auxIMatrixTail.MatchString(base) {
-		stem := strings.TrimSuffix(base, ".gguf")
-		if extractQuantization(stem) == "GGUF" {
-			return true
-		}
-	}
-	if auxVocabHead.MatchString(base) {
-		return true
-	}
-	if auxLoraTail.MatchString(base) {
-		return true
-	}
-	if auxDrafterHead.MatchString(base) {
-		return true
-	}
-	if auxPLEToken.MatchString(base) {
-		return true
-	}
-	return false
+	return hub.IsAuxiliaryGGUF(p)
 }
 
 func classifyModality(pipelineTag string, tags []string, repo string) string {
@@ -1365,35 +1295,6 @@ func classifyModality(pipelineTag string, tags []string, repo string) string {
 // ---------------------------------------------------------------------------
 // Internal utilities
 // ---------------------------------------------------------------------------
-
-func isASCIIAlnum(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-}
-
-// findAllAlnumBoundedMatches replicates Python's (?<![A-Za-z0-9])(BODY)(?![A-Za-z0-9])
-// without consuming the trailing boundary character so adjacent matches both trigger.
-func findAllAlnumBoundedMatches(anchoredRe *regexp.Regexp, text string) []string {
-	var matches []string
-	for i := 0; i < len(text); {
-		if i > 0 && isASCIIAlnum(text[i-1]) {
-			i++
-			continue
-		}
-		loc := anchoredRe.FindStringSubmatchIndex(text[i:])
-		if loc == nil {
-			i++
-			continue
-		}
-		mStart, mEnd := i+loc[2], i+loc[3]
-		matches = append(matches, text[mStart:mEnd])
-		if mEnd > i {
-			i = mEnd
-		} else {
-			i++
-		}
-	}
-	return matches
-}
 
 // subEmbeddedQuant replicates Python's:
 // _EMBEDDED_QUANT_RE = re.compile(r"(?:^|[-_\s])(?:ud[-_])?(?:i|t)?q[1-8](?:_[0-9a-z]+)*(?=$|[-_\s])", re.IGNORECASE)

@@ -103,6 +103,7 @@ export interface ColabOneEngineRecommendation {
     is_exl3: boolean;
     has_native_mtp: boolean;
     quantization: string;
+    table_kind: "engram" | "ple" | "";
     primary_mib: number;
     ple_mib: number;
     total_mib: number;
@@ -118,6 +119,7 @@ export interface ColabOneAdvisorModelInput {
   filename?: string;
   format?: ColabOneModelFormat;
   size?: number;
+  shard_sizes?: number[];
   context_length?: number;
   cpu_moe_layers?: number;
   engine?: ColabOneEngineChoice;
@@ -166,12 +168,127 @@ const SEPPIA_MIN_OFFLOAD_RESIDENCY = 0.65;
 const LLAMA_MTP_MIN_OFFLOAD_RESIDENCY = 0.7;
 const STRATA_DIRECT_PLE_RAM_CEILING_MIB = 36864;
 const EXL3_BF16_PLE_BYTES = Math.round(40.96 * 1000 ** 3);
+const ENGRAM_MODEL_RE = /deepseek[-_.\s]?v?4\.1|\bv4\.1\b|\bengram\b/i;
+const PLE_OR_ENGRAM_TOKEN_RE = /(?:^|[^a-z0-9])(?:engram|ple)(?:$|[^a-z0-9])/i;
+const TABLE_SHARD_TOKEN_RE = /(?:^|[^a-z0-9])(?:engram|ngram|ple)(?:$|[^a-z0-9])/i;
+const ENGRAM_QUANT_RE =
+  /(?:^|[^a-z0-9])engram[-_.]+((?:ud[-_])?(?:iq|q|tq)\d(?:_[01k](?:_[a-z0-9]+)?|_[a-z]{1,4})?|bf16|f16|fp8|mxfp[48]|nvfp4|q[2-8])(?:$|[^a-z0-9])/i;
+const ENGRAM_COMPACT_QUANT_RE =
+  /(?:^|[^a-z0-9])((?:iq|q|tq)\d(?:_[01k](?:_[a-z0-9]+)?|_[a-z]{1,4})?|bf16|f16|fp8|mxfp[48]|nvfp4|q[2-8])engram(?:$|[^a-z0-9])/i;
+const SUBTABLE_QUANT_PREFIX_RE =
+  /(^|[._-])(?:engram|ple|ngram)[._-](?:(?:ud[-_])?(?:iq|q|tq)\d(?:_[01k](?:_[a-z0-9]+)?|_[a-z]{1,4})?|mxfp[48]|nvfp4|fp8(?:_e4m3(?:fn)?|_e5m2)?|bf16|f16|f32|q[2-8])(?=$|[^a-z0-9])/gi;
+const SUBTABLE_QUANT_COMPACT_RE =
+  /(^|[._-])(?:(?:iq|q|tq)\d(?:_[01k](?:_[a-z0-9]+)?|_[a-z]{1,4})?|bf16|f16|f32|fp8|mxfp[48]|nvfp4|q[2-8])(?:ple|engram|ngram)(?=$|[^a-z0-9])/gi;
 const QUANT_EXTRACT_PATTERNS: RegExp[] = [
-  /(?<![A-Za-z0-9])(UD-(?:IQ|Q|TQ)\d(?:_[01K](?:_(?:XXS|XS|XL|S|M|L))?|_[A-Za-z]{1,4})?)(?![A-Za-z0-9])/i,
-  /(?<![A-Za-z0-9])((?:IQ|Q|TQ)\d(?:_[01K](?:_(?:XXS|XS|XL|S|M|L))?|_[A-Za-z]{1,4}))(?![A-Za-z0-9])/i,
-  /(?<![A-Za-z0-9])(EXL3|NVFP4|MXFP4(?:_MOE)?|MXFP8|FP8(?:_E4M3(?:FN)?|_E5M2)?|AWQ|GPTQ|BF16|F16|F32)(?![A-Za-z0-9])/i,
-  /(?<![A-Za-z0-9])(Q[2-8])(?![A-Za-z0-9])/i,
+  /(?<![A-Za-z0-9])(UD-(?:IQ|Q|TQ)\d[A-Za-z0-9_]*)(?![A-Za-z0-9])/gi,
+  /(?<![A-Za-z0-9])((?:IQ|Q|TQ)\d(?:_[01K](?:_[A-Za-z0-9]+)?|_[A-Za-z]{1,4}))(?![A-Za-z0-9])/gi,
+  /(?<![A-Za-z0-9])(EXL3|NVFP4|MXFP4(?:_MOE)?|MXFP8|FP8(?:_E4M3(?:FN)?|_E5M2)?|AWQ|GPTQ|BF16|F16|F32)(?![A-Za-z0-9])/gi,
+  /(?<![A-Za-z0-9])(Q[2-8])(?![A-Za-z0-9])/gi,
 ];
+
+function stripSubTableQuantClauses(text: string): string {
+  return text
+    .replace(SUBTABLE_QUANT_PREFIX_RE, "$1")
+    .replace(SUBTABLE_QUANT_COMPACT_RE, "$1");
+}
+
+function estimateDeepseekEngramBytes(
+  weightBytes: number,
+  weightSizes: [string, number][],
+  rawShardSizes: number[],
+  fmt: ColabOneModelFormat,
+  archLow: string,
+): number {
+  if (weightBytes <= 0) return 0;
+  const gib = 1024 ** 3;
+  const shardList =
+    weightSizes.length >= 2
+      ? weightSizes.map(([, sz]) => sz).filter((sz) => sz > 0)
+      : rawShardSizes;
+  if (fmt === "safetensors") {
+    const namedBytes = weightSizes.reduce((acc, [fp, sz]) => {
+      return TABLE_SHARD_TOKEN_RE.test(fp) ? acc + sz : acc;
+    }, 0);
+    if (namedBytes > 0 && namedBytes < weightBytes * 0.65) {
+      return namedBytes;
+    }
+    if (shardList.length >= 3) {
+      const ordered = [...shardList].sort((a, b) => a - b);
+      const med = ordered[Math.floor(ordered.length / 2)]!;
+      if (med < 15 * gib) {
+        const outliers = ordered.filter((sz) => sz >= 80 * gib).reduce((a, b) => a + b, 0);
+        if (outliers > 0 && outliers < weightBytes * 0.65) return outliers;
+      }
+    }
+  } else {
+    const largeShards = shardList.filter((sz) => sz >= gib).sort((a, b) => a - b);
+    if (largeShards.length >= 3) {
+      const maxShard = largeShards[largeShards.length - 1]!;
+      const medShard = largeShards[Math.floor(largeShards.length / 2)]!;
+      if (
+        maxShard >= 50 * gib &&
+        maxShard >= medShard * 1.25 &&
+        maxShard < weightBytes * 0.6
+      ) {
+        return maxShard;
+      }
+    }
+  }
+
+  let est: number;
+  const mEq = ENGRAM_QUANT_RE.exec(archLow) || ENGRAM_COMPACT_QUANT_RE.exec(archLow);
+  if (mEq && mEq[1]) {
+    const eq = mEq[1].toUpperCase();
+    if (eq.includes("IQ1_M")) est = Math.round(42.0 * gib);
+    else if (/IQ1|TQ1/.test(eq)) est = Math.round(36.5 * gib);
+    else if (eq.includes("IQ2_XXS")) est = Math.round(48.0 * gib);
+    else if (eq.includes("IQ2_XS")) est = Math.round(52.0 * gib);
+    else if (/Q2|IQ2|TQ2/.test(eq)) est = Math.round(60.1 * gib);
+    else if (/Q3|IQ3/.test(eq)) est = Math.round(78.7 * gib);
+    else if (/Q4|IQ4|NVFP4|MXFP4/.test(eq)) est = Math.round(103.0 * gib);
+    else if (eq.includes("Q5")) est = Math.round(125.9 * gib);
+    else if (eq.includes("Q6")) est = Math.round(150.2 * gib);
+    else if (/Q8|FP8|MXFP8/.test(eq)) est = Math.round(189.0 * gib);
+    else if (/BF16|F16/.test(eq)) est = Math.round(366.0 * gib);
+    else est = Math.round(103.0 * gib);
+  } else if (weightBytes <= 265 * gib) {
+    est = Math.round(103.0 * gib);
+  } else if (weightBytes <= 360 * gib) {
+    est = Math.round(125.9 * gib);
+  } else if (weightBytes <= 470 * gib) {
+    est = Math.round(150.2 * gib);
+  } else if (weightBytes <= 680 * gib) {
+    est = Math.round(189.0 * gib);
+  } else {
+    est = Math.round(weightBytes * 0.257);
+  }
+  return Math.min(est, Math.round(weightBytes * 0.52));
+}
+
+export function scoreColabOneInferencePlanForVersionPicker(
+  rec: ColabOneEngineRecommendation,
+): number {
+  const effCand = rec.candidates.find((c) => c.id === rec.effective_engine);
+  if (effCand && !effCand.available) return -100;
+  if (rec.warnings.length > 0) return -15;
+  if (rec.full_vram && rec.memory.seppia_fast_kernel && rec.memory.ple_fits_in_ram) {
+    return 30;
+  }
+  if (
+    rec.memory.ple_fits_in_ram &&
+    rec.memory.moe_residency_pct >= 80 &&
+    rec.memory.seppia_fast_kernel
+  ) {
+    return 18;
+  }
+  if (rec.memory.ple_fits_in_ram && rec.memory.moe_residency_pct >= 65) {
+    return 8;
+  }
+  if (!rec.memory.ple_fits_in_ram && rec.effective_engine === "seppia") {
+    return -15;
+  }
+  return 0;
+}
 
 export function isColabOneSeppiaFastQuant(
   fmt: ColabOneModelFormat | string,
@@ -248,10 +365,23 @@ function extractQuantHint(candidates: string[], fmt: ColabOneModelFormat): strin
     if (EXL3_TOKEN_RE.test(raw || "")) return "EXL3";
   }
   for (const raw of candidates) {
-    const clean = (raw || "").replace(/(?:-\d{5}-of-\d{5})?\.(?:gguf|safetensors)$/i, "");
-    for (const re of QUANT_EXTRACT_PATTERNS) {
-      const m = re.exec(clean);
-      if (m && m[1]) return m[1].toUpperCase();
+    const normalized = (raw || "").replace(/\\/g, "/");
+    const parts = normalized.split("/").filter(Boolean);
+    if (!parts.length) continue;
+    const baseClean = parts[parts.length - 1]!.replace(
+      /(?:[-_]\d{5}-of-\d{5})?\.(?:gguf|safetensors)$/i,
+      "",
+    );
+    const parent = parts.length > 1 ? parts.slice(0, -1).join("/") : "";
+    for (const seg of parent ? [baseClean, parent] : [baseClean]) {
+      const stripped = stripSubTableQuantClauses(seg);
+      for (const target of stripped !== seg ? [stripped, seg] : [seg]) {
+        for (const re of QUANT_EXTRACT_PATTERNS) {
+          const matches = [...target.matchAll(re)];
+          const last = matches.length ? matches[matches.length - 1]?.[1] : "";
+          if (last) return last.toUpperCase();
+        }
+      }
     }
   }
   const joined = candidates.join(" ").toLowerCase();
@@ -267,6 +397,9 @@ function extractQuantHint(candidates: string[], fmt: ColabOneModelFormat): strin
 
 function inferModelProfile(model: ColabOneAdvisorModelInput) {
   const files = Array.isArray(model.files) ? model.files : [];
+  const rawShardSizes = Array.isArray(model.shard_sizes)
+    ? model.shard_sizes.map((x) => Number(x || 0)).filter((x) => Number.isFinite(x) && x > 0)
+    : [];
   const filePaths: string[] = [];
   const repos: string[] = [];
   const weightSizes: [string, number][] = [];
@@ -351,11 +484,16 @@ function inferModelProfile(model: ColabOneAdvisorModelInput) {
     MOE_TOKEN_RE.test(low) ||
     /mixtral|qwen3[-_]next|kimi[-_]k2/.test(low);
   const isMla = /deepseek|glm[-_]?5|kimi|\bmla\b/.test(low);
+  const hasEngramTable =
+    archFamily === "deepseek-v4" && ENGRAM_MODEL_RE.test(low);
   const isPleHybrid =
-    ["qwen4-35b-a3b", "qwen4", "qwen3.8", "deepseek-v4", "gemma-4"].includes(archFamily) ||
-    /flash[-_]next|\bengram\b|\bple\b/.test(low);
+    ["qwen4-35b-a3b", "qwen4", "qwen3.8", "gemma-4"].includes(archFamily) ||
+    hasEngramTable ||
+    /flash[-_]next/.test(low) ||
+    PLE_OR_ENGRAM_TOKEN_RE.test(low);
   const hasNativeMtp =
-    ["qwen4-35b-a3b", "qwen4", "deepseek-v3", "deepseek-v4", "glm-5"].includes(archFamily) &&
+    (["qwen4-35b-a3b", "qwen4", "deepseek-v3", "glm-5"].includes(archFamily) ||
+      (archFamily === "deepseek-v4" && fmt !== "gguf")) &&
     !isExl3;
   const dflash2DrafterId = archFamily === "qwen4-35b-a3b" ? "qwen4-35b-a3b-dflash2" : "";
 
@@ -381,16 +519,23 @@ function inferModelProfile(model: ColabOneAdvisorModelInput) {
       primaryBytes = Math.max(1, weightBytes - pleBytes);
     }
   } else if (
+    fmt === "gguf" &&
+    (archFamily === "qwen4-35b-a3b" || archFamily === "qwen4") &&
+    weightSizes.length === 0 &&
+    rawShardSizes.length === 2 &&
+    rawShardSizes[0]! > 0 &&
+    rawShardSizes[1]! > 0
+  ) {
+    primaryBytes = rawShardSizes[0]!;
+    pleBytes = rawShardSizes[1]!;
+  } else if (
     fmt === "safetensors" &&
     isExl3 &&
     (archFamily === "qwen4-35b-a3b" || archFamily === "qwen4") &&
     weightBytes > 0
   ) {
     const ngramBytes = weightSizes.reduce((acc, [fp, sz]) => {
-      const fLow = fp.toLowerCase();
-      return fLow.includes("ngram") || fLow.includes("engram") || fLow.includes("ple")
-        ? acc + sz
-        : acc;
+      return TABLE_SHARD_TOKEN_RE.test(fp) ? acc + sz : acc;
     }, 0);
     if (ngramBytes > 0 && ngramBytes < weightBytes) {
       pleBytes = ngramBytes;
@@ -409,7 +554,23 @@ function inferModelProfile(model: ColabOneAdvisorModelInput) {
   ) {
     pleBytes = Math.round(weightBytes * 0.35);
     primaryBytes = Math.max(1, weightBytes - pleBytes);
+  } else if (hasEngramTable && weightBytes > 0) {
+    pleBytes = estimateDeepseekEngramBytes(
+      weightBytes,
+      weightSizes,
+      rawShardSizes,
+      fmt,
+      low,
+    );
+    primaryBytes = Math.max(1, weightBytes - pleBytes);
   }
+
+  const tableKind: "engram" | "ple" | "" =
+    pleBytes > 0 && (hasEngramTable || low.includes("engram"))
+      ? "engram"
+      : pleBytes > 0
+        ? "ple"
+        : "";
 
   return {
     format: fmt,
@@ -425,6 +586,7 @@ function inferModelProfile(model: ColabOneAdvisorModelInput) {
     total_bytes: totalBytes,
     primary_bytes: primaryBytes,
     ple_bytes: pleBytes,
+    table_kind: tableKind,
     quantization,
   };
 }
@@ -535,6 +697,9 @@ function estimateSpeedBand(
   seppiaMoeResidency = 1.0,
   seppiaPleFitsInRam = true,
   strataPleDirect = false,
+  primaryMib = 0,
+  weightResidency = 1.0,
+  hostRamFits = true,
 ): ["ultra" | "fast" | "balanced" | "hybrid", string] {
   const up = (gpuName || "").toUpperCase();
   const isL4 = up.includes("L4") && !up.includes("L40");
@@ -650,22 +815,50 @@ function estimateSpeedBand(
   }
   if (fullVram) {
     if (isBlackwell || isHopper) {
+      if (!isMoe && primaryMib > 50000) return ["balanced", "25-45 tok/s"];
+      if (!isMoe && primaryMib > 24000) return ["fast", "50-90 tok/s"];
       return [specMode === "mtp" ? "ultra" : "fast", specMode === "mtp" ? "180-320 tok/s" : "110-190 tok/s"];
     }
-    if (isA100) return ["fast", specMode === "mtp" ? "110-190 tok/s" : "75-130 tok/s"];
-    if (isL4) return [specMode === "mtp" ? "fast" : "balanced", specMode === "mtp" ? "105-165 tok/s" : "75-115 tok/s"];
-    if (isT4) return ["balanced", "40-75 tok/s"];
+    if (isA100) {
+      if (!isMoe && primaryMib > 50000) return ["balanced", "20-38 tok/s"];
+      if (!isMoe && primaryMib > 24000) return ["balanced", "40-70 tok/s"];
+      return ["fast", specMode === "mtp" ? "110-190 tok/s" : "75-130 tok/s"];
+    }
+    if (isL4) {
+      if (!isMoe && primaryMib > 14000) return ["balanced", "15-28 tok/s"];
+      return [specMode === "mtp" ? "fast" : "balanced", specMode === "mtp" ? "105-165 tok/s" : "75-115 tok/s"];
+    }
+    if (isT4) {
+      if (!isMoe && primaryMib > 8000) return ["balanced", "18-35 tok/s"];
+      return ["balanced", "40-75 tok/s"];
+    }
     return ["fast", "80-150 tok/s"];
+  }
+  if (!hostRamFits) {
+    return ["hybrid", isMoe ? "2-6 tok/s" : "1-4 tok/s"];
   }
   if (isMoe) {
     if (isBlackwell || isHopper || isA100) {
-      return ["balanced", specMode === "mtp" ? "45-85 tok/s" : "35-65 tok/s"];
+      if (weightResidency >= 0.8) {
+        return ["balanced", specMode === "mtp" ? "40-70 tok/s" : "30-55 tok/s"];
+      }
+      if (weightResidency >= 0.62) {
+        return ["balanced", specMode === "mtp" ? "25-45 tok/s" : "18-35 tok/s"];
+      }
+      if (weightResidency >= 0.45) {
+        return ["hybrid", specMode === "mtp" ? "15-28 tok/s" : "10-22 tok/s"];
+      }
+      return ["hybrid", "6-14 tok/s"];
     }
     if (isL4) {
-      return ["hybrid", specMode === "mtp" ? "22-42 tok/s" : "18-35 tok/s"];
+      if (weightResidency >= 0.4) {
+        return ["hybrid", specMode === "mtp" ? "22-42 tok/s" : "18-35 tok/s"];
+      }
+      return ["hybrid", "6-14 tok/s"];
     }
+    return ["hybrid", weightResidency >= 0.4 ? "10-24 tok/s" : "4-10 tok/s"];
   }
-  return ["hybrid", "12-30 tok/s"];
+  return ["hybrid", weightResidency >= 0.65 ? "10-22 tok/s" : "3-10 tok/s"];
 }
 
 const STATIC_TIER_USABLE_VRAM_MIB: Record<string, number> = {
@@ -1114,12 +1307,27 @@ export function recommendColabOneInferencePlan(
   const moeResidencyPct = Math.round(Math.max(0, Math.min(1, effectiveMoeResidency)) * 100);
   const pinnedMoeMib =
     effectiveEngine !== "seppia" || fullVram ? 0 : Math.round(moeTotalMib);
+  const llamaSpillMib =
+    vramFreeMib > 0 && estimatedVramMib > 0
+      ? Math.max(0, estimatedVramMib - vramFreeMib)
+      : 0;
+  const llamaHostRamFits =
+    effHostRamMib <= 0
+      ? true
+      : llamaSpillMib + pleMib + 2048 <= effHostRamMib;
   const pleFitsInRam =
     effectiveEngine === "strata" && strataNeedsDirectPle
       ? true
-      : effectiveEngine !== "seppia" || pleMib <= 0 || effHostRamMib <= 0
+      : pleMib <= 0 || effHostRamMib <= 0
         ? true
-        : effHostRamMib - pinnedMoeMib - seppiaEmbedPinnedMib >= pleMib + 4096;
+        : effectiveEngine === "seppia"
+          ? effHostRamMib - pinnedMoeMib - seppiaEmbedPinnedMib >= pleMib + 4096
+          : llamaHostRamFits;
+  const weightResidency = profile.is_moe
+    ? effectiveMoeResidency
+    : fullVram || vramFreeMib <= 0 || primaryMib <= 0
+      ? 1.0
+      : Math.min(1.0, Math.max(0, vramFreeMib - kvMib - runtimeOverheadMib) / primaryMib);
   const maxZeroEvictionCtx = computeMaxZeroEvictionCtx(
     profile,
     usableVramMib,
@@ -1161,6 +1369,9 @@ export function recommendColabOneInferencePlan(
           effectiveMoeResidency,
           pleFitsInRam,
           strataNeedsDirectPle,
+          primaryMib,
+          weightResidency,
+          llamaHostRamFits,
         )
       : ["hybrid", ""];
 
@@ -1510,6 +1721,7 @@ export function recommendColabOneInferencePlan(
       is_exl3: isExl3,
       has_native_mtp: profile.has_native_mtp,
       quantization: profile.quantization,
+      table_kind: profile.table_kind,
       primary_mib: Math.round(primaryMib * 10) / 10,
       ple_mib: Math.round(pleMib * 10) / 10,
       total_mib: Math.round(totalMib * 10) / 10,

@@ -2471,4 +2471,186 @@ def test_strata_stderr_merging_fail_fast_direct_skip_progress_and_cleanup(tmp_pa
     assert not strata_log_3.exists()
 
 
+def test_deepseek_v41_engram_memory_split_residency_speed_and_auxiliary_load_guard(tmp_path):
+    from server.runtime import ColabOneConflictError
+
+    gib = 1024**3
+    g4_gpu = {
+        "name": "NVIDIA RTX PRO 6000 Blackwell",
+        "compute_cap": "12.0",
+        "total_mib": 97887,
+        "used_mib": 300,
+    }
+
+    # 1. DeepSeek-V4.1 IQ2_XXS-Engram-Q3_K (7 shards, shard 3 = 78.68 GiB Engram table).
+    ds_xxs_q3 = {
+        "name": "DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+        "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+        "filename": "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf",
+        "format": "gguf",
+        "size": int(207.57 * gib),
+        "shard_sizes": [
+            int(0.01 * gib),
+            int(0.42 * gib),
+            int(78.68 * gib),
+            int(35.26 * gib),
+            int(34.72 * gib),
+            int(34.23 * gib),
+            int(24.25 * gib),
+        ],
+    }
+    rec_xxs_q3 = recommend_colabone_inference_plan(
+        ds_xxs_q3, gpu=g4_gpu, host_ram_avail_mib=154000, context_length=8192
+    )
+    assert rec_xxs_q3["model_profile"]["quantization"] == "IQ2_XXS"
+    assert rec_xxs_q3["model_profile"]["table_kind"] == "engram"
+    assert rec_xxs_q3["model_profile"]["has_native_mtp"] is False
+    assert rec_xxs_q3["speculative_mode"] == "off"
+    assert 79500 <= rec_xxs_q3["memory"]["host_ple_mib"] <= 81500
+    assert 130000 <= rec_xxs_q3["memory"]["active_weight_mib"] <= 133500
+    assert rec_xxs_q3["memory"]["ple_fits_in_ram"] is True
+    assert rec_xxs_q3["estimated_tps"] == "18-35 tok/s"
+
+    # 2. DeepSeek-V4.1 IQ2_XS-Engram-Q2_K (169.1 GiB backbone + 60.08 GiB Engram) -> ~49% VRAM residency -> 10-22 tok/s.
+    ds_xs_q2 = {
+        "name": "DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+        "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+        "filename": "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-Engram-Q2_K-00001-of-00007.gguf",
+        "format": "gguf",
+        "size": int(229.18 * gib),
+        "shard_sizes": [
+            int(0.01 * gib),
+            int(0.42 * gib),
+            int(60.08 * gib),
+            int(44.90 * gib),
+            int(44.99 * gib),
+            int(44.42 * gib),
+            int(34.36 * gib),
+        ],
+    }
+    rec_xs_q2 = recommend_colabone_inference_plan(
+        ds_xs_q2, gpu=g4_gpu, host_ram_avail_mib=154000, context_length=8192
+    )
+    assert rec_xs_q2["model_profile"]["quantization"] == "IQ2_XS"
+    assert 60500 <= rec_xs_q2["memory"]["host_ple_mib"] <= 62500
+    assert rec_xs_q2["memory"]["ple_fits_in_ram"] is True
+    assert rec_xs_q2["estimated_tps"] == "10-22 tok/s"
+
+    # 3. DeepSeek-V4.1 IQ2_XS (169.1 GiB backbone + 103.0 GiB Engram) overflows G4 host RAM -> 2-6 tok/s.
+    ds_xs_full = {
+        "name": "DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+        "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+        "filename": "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00001-of-00007.gguf",
+        "format": "gguf",
+        "size": int(272.10 * gib),
+        "shard_sizes": [
+            int(0.01 * gib),
+            int(0.42 * gib),
+            int(103.00 * gib),
+            int(44.90 * gib),
+            int(44.99 * gib),
+            int(44.42 * gib),
+            int(34.36 * gib),
+        ],
+    }
+    rec_xs_full = recommend_colabone_inference_plan(
+        ds_xs_full, gpu=g4_gpu, host_ram_avail_mib=154000, context_length=8192
+    )
+    assert rec_xs_full["memory"]["ple_fits_in_ram"] is False
+    assert rec_xs_full["estimated_tps"] == "2-6 tok/s"
+
+    # 4. Fallback without shard_sizes estimates Engram from filename token; DeepSeek-V4-Flash-0731 has NO Engram.
+    ds_no_shards = {k: v for k, v in ds_xxs_q3.items() if k != "shard_sizes"}
+    rec_no_shards = recommend_colabone_inference_plan(
+        ds_no_shards, gpu=g4_gpu, host_ram_avail_mib=154000, context_length=8192
+    )
+    assert 79500 <= rec_no_shards["memory"]["host_ple_mib"] <= 81500
+
+    # Compact Q3_KEngram and 1-bit Engram-IQ1_M estimates must match calibrated Engram table sizes
+    rec_compact_engram = recommend_colabone_inference_plan(
+        {
+            "name": "DeepSeek-V4.1-Flash",
+            "repo": "community/DeepSeek-V4.1-GGUF",
+            "filename": "DeepSeek-V4.1-IQ2_XXS-Q3_KEngram.gguf",
+            "format": "gguf",
+            "size": int(207.57 * gib),
+        },
+        gpu=g4_gpu,
+        host_ram_avail_mib=154000,
+        context_length=8192,
+    )
+    assert 79500 <= rec_compact_engram["memory"]["host_ple_mib"] <= 81500
+
+    rec_iq1_engram = recommend_colabone_inference_plan(
+        {
+            "name": "DeepSeek-V4.1-Flash",
+            "repo": "community/DeepSeek-V4.1-GGUF",
+            "filename": "DeepSeek-V4.1-IQ2_XXS-Engram-IQ1_M.gguf",
+            "format": "gguf",
+            "size": int(170.0 * gib),
+        },
+        gpu=g4_gpu,
+        host_ram_avail_mib=154000,
+        context_length=8192,
+    )
+    assert 42000 <= rec_iq1_engram["memory"]["host_ple_mib"] <= 44000
+
+    for quant_name, size_gib in (("Q4_K_M", 145.0), ("Q8_0", 302.0), ("BF16", 568.0)):
+        ds_v4_0731 = {
+            "name": f"DeepSeek-V4-Flash-0731-{quant_name}",
+            "repo": "unsloth/DeepSeek-V4-Flash-0731-GGUF",
+            "filename": f"DeepSeek-V4-Flash-0731-{quant_name}-00001-of-00008.gguf",
+            "format": "gguf",
+            "size": int(size_gib * gib),
+        }
+        rec_v4_0731 = recommend_colabone_inference_plan(
+            ds_v4_0731, gpu=g4_gpu, host_ram_avail_mib=154000, context_length=8192
+        )
+        assert rec_v4_0731["memory"]["host_ple_mib"] == 0
+        assert rec_v4_0731["model_profile"]["table_kind"] == ""
+
+    # Ordinary English words containing "ple" (e.g. Simple / Apple) must NOT trigger is_ple_hybrid
+    rec_simple = recommend_colabone_inference_plan(
+        {
+            "name": "Simple-Apple-Llama-70B-Q4_K_M",
+            "repo": "community/Simple-Apple-Llama-70B-GGUF",
+            "filename": "Simple-Apple-Llama-70B-Q4_K_M.gguf",
+            "format": "gguf",
+            "size": int(42.0 * gib),
+        },
+        gpu=g4_gpu,
+        host_ram_avail_mib=154000,
+        context_length=8192,
+    )
+    assert rec_simple["model_profile"]["is_ple_hybrid"] is False
+
+    # 5. Runtime refuses to load a previously saved auxiliary GGUF (e.g. DSpark drafter).
+    rt = ColabOneRuntime(tmp_path / "remote_aux", ROOT / "catalog")
+    dspark_spec = ModelSpec(
+        id="saved-dspark-legacy",
+        name="DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+        description="GGUF",
+        format="gguf",
+        files=[
+            ModelFile(
+                repo="AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+                revision="a" * 40,
+                path="DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+                size=int(7.92 * gib),
+                sha256="b" * 64,
+                role="model",
+            )
+        ],
+    )
+    rt.models[dspark_spec.id] = dspark_spec
+    aux_path = rt.models_dir / dspark_spec.id / dspark_spec.files[0].path
+    aux_path.parent.mkdir(parents=True, exist_ok=True)
+    aux_path.write_bytes(b"GGUF")
+    with pytest.raises(ColabOneConflictError, match="辅助权重（投机草稿模型）"):
+        rt.load(dspark_spec.id)
+    with pytest.raises(ColabOneConflictError, match="辅助权重（投机草稿模型）"):
+        rt._load(ColabOneTask("load", dspark_spec.id), dspark_spec)
+
+
+
 

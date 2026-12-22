@@ -1676,3 +1676,53 @@ func TestSafetensorsValidationAndResolveImport(t *testing.T) {
 		t.Fatalf("expected strata + seal3 to validate, got %v", err)
 	}
 }
+
+func TestResolveImportRejectsAuxiliaryGGUFsAndExtractsCompoundQuants(t *testing.T) {
+	rev := strings.Repeat("c", 40)
+	sha := strings.Repeat("d", 64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"sha":          rev,
+			"pipeline_tag": "text-generation",
+			"siblings": []map[string]any{
+				{"rfilename": "DeepSeek-V4.1-Flash-1214-DSpark.gguf", "lfs": map[string]any{"size": 8000, "sha256": sha}},
+				{"rfilename": "DeepSeek-V4.1-lora-r2.gguf", "lfs": map[string]any{"size": 2000, "sha256": sha}},
+				{"rfilename": "patch-hotfix.gguf", "lfs": map[string]any{"size": 1000, "sha256": sha}},
+				{"rfilename": "DeepSeek-V4.1-engram-IQ4_NL.gguf", "lfs": map[string]any{"size": 9000, "sha256": sha}},
+				{"rfilename": "DeepSeek-V4.1-IQ2_XXS-Engram-Q3_K.gguf", "lfs": map[string]any{"size": 50000, "sha256": sha}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	for _, aux := range []string{
+		"DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+		"DeepSeek-V4.1-lora-r2.gguf",
+		"patch-hotfix.gguf",
+		"DeepSeek-V4.1-engram-IQ4_NL.gguf",
+	} {
+		if _, err := ResolveImport(context.Background(), ColabOneResolveImportOptions{
+			Repo:       "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+			Filename:   aux,
+			Revision:   rev,
+			HTTPClient: srv.Client(),
+			BaseURL:    srv.URL,
+		}); err == nil {
+			t.Fatalf("expected ResolveImport to reject auxiliary GGUF %q", aux)
+		}
+	}
+
+	resolved, err := ResolveImport(context.Background(), ColabOneResolveImportOptions{
+		Repo:       "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+		Filename:   "DeepSeek-V4.1-IQ2_XXS-Engram-Q3_K.gguf",
+		Revision:   rev,
+		HTTPClient: srv.Client(),
+		BaseURL:    srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("expected main compound-quant GGUF to resolve, got error: %v", err)
+	}
+	if !strings.HasPrefix(resolved.Description, "IQ2_XXS · ") {
+		t.Fatalf("expected primary quant IQ2_XXS prefix in description, got %q", resolved.Description)
+	}
+}

@@ -52,9 +52,16 @@ export interface ColabOneHubFile {
   format?: "gguf" | "safetensors";
   size: number;
   shards: number;
+  shard_sizes?: number[];
   quantization: string;
   supported: boolean;
   reason: string;
+}
+
+export interface ColabOneHubCompanion {
+  kind: string;
+  count: number;
+  filename?: string;
 }
 
 export type ColabOneVramFitStatus =
@@ -73,6 +80,9 @@ export interface ColabOneQuantInfo {
   qualityTier: number;
   /** Preference score for picking the single best default when it fits comfortably. */
   defaultScore: number;
+  /** Optional secondary sub-table quantization label (e.g. "Engram Q3_K", "PLE BF16"). */
+  tableLabel?: string;
+  tableKind?: "engram" | "ple" | "ngram";
 }
 
 export interface ColabOneMinGpuHint {
@@ -549,9 +559,9 @@ export function formatColabOneGb(gb: number): string {
 export function formatColabOneFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return t("common.unknown");
   if (bytes < 1024 ** 3) {
-    return `${(bytes / 1024 ** 2).toFixed(0)} MiB`;
+    return `${(bytes / 1024 ** 2).toFixed(0)} MB`;
   }
-  return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
 }
 
 function liveGpuDisplayName(rawName: string, vramGb: number): string {
@@ -797,6 +807,7 @@ export function evaluateColabOneVramFit(
   estimatedVramMib: number,
   targetGpu: ColabOneGpuTarget,
   comfyOnly = false,
+  hostTableGb = 0,
 ): ColabOneVramFit {
   const estimatedVramGb = estimatedVramMib / 1024;
   const minGpu = recommendColabOneMinGpu(estimatedVramMib, comfyOnly);
@@ -890,8 +901,14 @@ export function evaluateColabOneVramFit(
     };
   }
 
-  const hybridCapGb = targetGpu.vramGb + Math.max(8, targetGpu.hostRamGb * 0.85);
-  if (estimatedVramGb <= hybridCapGb) {
+  const safeHostTableGb =
+    Number.isFinite(hostTableGb) && hostTableGb > 0 ? hostTableGb : 0;
+  const usableRamGb = Math.max(8, targetGpu.hostRamGb * 0.85);
+  const fitsHybridRam =
+    estimatedVramGb <= targetGpu.vramGb + usableRamGb &&
+    overflowGb + safeHostTableGb <= usableRamGb;
+  if (fitsHybridRam) {
+    const heavyRatioOverflow = overflowGb > targetGpu.vramGb * 0.5;
     return {
       status: "hybrid",
       ratio,
@@ -901,10 +918,15 @@ export function evaluateColabOneVramFit(
       label: t("models.compatHybridLabel"),
       detail:
         overflowGb > 0
-          ? t("models.compatHybridDetail", {
-              gpu: targetGpu.shortLabel,
-              overflow: formatColabOneGb(overflowGb),
-            })
+          ? t(
+              heavyRatioOverflow
+                ? "models.compatHybridModerateDetail"
+                : "models.compatHybridDetail",
+              {
+                gpu: targetGpu.shortLabel,
+                overflow: formatColabOneGb(overflowGb),
+              },
+            )
           : t("models.compatHybridNearLimitDetail", {
               gb: formatColabOneGb(estimatedVramGb),
               gpu: targetGpu.shortLabel,
@@ -923,7 +945,7 @@ export function evaluateColabOneVramFit(
     overflowGb,
     label: t("models.compatHeavyHybridLabel"),
     detail: t("models.compatHeavyHybridDetail", {
-      gb: formatColabOneGb(estimatedVramGb),
+      gb: formatColabOneGb(estimatedVramGb + safeHostTableGb),
       gpu: targetGpu.shortLabel,
       minGpu: overflowMinGpuLabel,
     }),
@@ -933,12 +955,162 @@ export function evaluateColabOneVramFit(
   };
 }
 
+const SUBTABLE_QUANT_PREFIX_RE =
+  /(^|[._-])(engram|ple|ngram)[._-]((?:ud[-_])?(?:iq|q|tq)\d(?:_[01k](?:_[a-z0-9]+)?|_[a-z]{1,4})?|mxfp[48]|nvfp4|fp8(?:_e4m3(?:fn)?|_e5m2)?|bf16|f16|f32|q[2-8])(?=$|[^a-z0-9])/gi;
+const SUBTABLE_QUANT_COMPACT_RE =
+  /(^|[._-])((?:iq|q|tq)\d(?:_[01k](?:_[a-z0-9]+)?|_[a-z]{1,4})?|bf16|f16|f32|fp8|mxfp[48]|nvfp4|q[2-8])(ple|engram|ngram)(?=$|[^a-z0-9])/gi;
+
+const AUX_PROJECTOR_RE = /(?:^|[._-])(?:mmproj|projector|vision[-_]?proj)(?:[._-]|\.gguf$)/;
+const AUX_IMATRIX_PRE_RE = /^imatrix(?:[._\d-]|\.gguf$)/;
+const AUX_IMATRIX_SUF_RE = /[._-]imatrix(?:[._-]?(?:micro\d*|v\d+))?\.gguf$/;
+const AUX_VOCAB_RE = /^(?:vocab|tokenizer)(?:[._-]|\.gguf$)/;
+const AUX_ADAPTER_HEAD_RE = /^adapter(?:[._-]|\.gguf$)/;
+const AUX_LORA_RE = /[._-]lora(?:[._-][a-z0-9_]+)*\.gguf$/;
+const AUX_DRAFTER_DIR_RE = /^(?:dspark|dflash\d*|eagle\d*|draft|drafter|mtp)(?:[._-]|$)/;
+const AUX_DRAFTER_PRE_RE = /^(?:mtp|dflash\d*|dspark|eagle\d*|draft|drafter)(?:[._-]|\.gguf$)/;
+const AUX_DRAFTER_TOK_RE = /(?:^|[._-])(?:dspark|dflash\d*|eagle\d*|drafter)(?:[._-]|\.gguf$)/;
+const AUX_DRAFTER_SUF_RE = /[._-](?:draft|mtp)\.gguf$/;
+const AUX_PATCH_DIR_RE = /^patch(?:es)?(?:[._-]|$)/;
+const AUX_PATCH_PRE_RE = /^patch[._-]/;
+const AUX_PATCH_SUF_RE = /[._-]patch(?:[._-][a-z0-9_]+)*\.gguf$/;
+const AUX_PLE_PRE_RE = /^ple(?:[._-]|\.gguf$)/;
+const AUX_PLE_TOKEN_RE = /(?:^|[._-])ple(?:[._-]|\.gguf$)/;
+const AUX_ENGRAM_PRE_RE = /^engram(?:[._-]|\.gguf$)/;
+const AUX_ENGRAM_SUF_RE = /[._-]engram(?:[._-][a-z0-9_]+)*\.gguf$/;
+
+function stripSubTableQuantClauses(text: string): string {
+  return text
+    .replace(SUBTABLE_QUANT_PREFIX_RE, "$1")
+    .replace(SUBTABLE_QUANT_COMPACT_RE, "$1");
+}
+
+function extractSubTableInfo(filename: string): {
+  tableKind: "engram" | "ple" | "ngram";
+  tableQuant: string;
+  tableLabel: string;
+} | null {
+  const normalized = (filename || "").replace(/\\/g, "/").trim();
+  const parts = normalized.split("/").filter(Boolean);
+  if (!parts.length) return null;
+  const base = parts[parts.length - 1]!
+    .replace(/(?:[-_]\d{5}-of-\d{5})?\.(?:gguf|safetensors)$/i, "")
+    .trim();
+  const parent = parts.length > 1 ? parts.slice(0, -1).join("/") : "";
+  for (const seg of parent ? [base, parent] : [base]) {
+    if (!seg) continue;
+    const prefixMatch = new RegExp(SUBTABLE_QUANT_PREFIX_RE.source, "i").exec(seg);
+    if (prefixMatch && prefixMatch[2] && prefixMatch[3]) {
+      const kindRaw = prefixMatch[2].toLowerCase() as "engram" | "ple" | "ngram";
+      const quant = prefixMatch[3].toUpperCase().replace(/^UD_/, "UD-");
+      const kindName =
+        kindRaw === "engram" ? "Engram" : kindRaw === "ple" ? "PLE" : "N-Gram";
+      return { tableKind: kindRaw, tableQuant: quant, tableLabel: `${kindName} ${quant}` };
+    }
+    const compactMatch = new RegExp(SUBTABLE_QUANT_COMPACT_RE.source, "i").exec(seg);
+    if (compactMatch && compactMatch[2] && compactMatch[3]) {
+      const kindRaw = compactMatch[3].toLowerCase() as "engram" | "ple" | "ngram";
+      const quant = compactMatch[2].toUpperCase().replace(/^UD_/, "UD-");
+      const kindName =
+        kindRaw === "engram" ? "Engram" : kindRaw === "ple" ? "PLE" : "N-Gram";
+      return { tableKind: kindRaw, tableQuant: quant, tableLabel: `${kindName} ${quant}` };
+    }
+  }
+  return null;
+}
+
+export function classifyColabOneAuxiliaryGGUF(path: string): string {
+  const normalized = (path || "").replace(/\\/g, "/").trim().toLowerCase();
+  const parts = normalized.split("/").filter(Boolean);
+  if (!parts.length) return "";
+  const dirs = parts.slice(0, -1);
+  const base = parts[parts.length - 1]!;
+  if (!base.endsWith(".gguf")) return "";
+
+  if (AUX_PROJECTOR_RE.test(base) || dirs.some((d) => d === "vision" || d === "mmproj")) {
+    return "vision";
+  }
+  if (
+    dirs.some((d) => AUX_DRAFTER_DIR_RE.test(d)) ||
+    AUX_DRAFTER_PRE_RE.test(base) ||
+    AUX_DRAFTER_TOK_RE.test(base) ||
+    AUX_DRAFTER_SUF_RE.test(base)
+  ) {
+    return "drafter";
+  }
+  if (
+    dirs.some((d) => d === "lora" || d === "loras" || d === "adapter" || d === "adapters") ||
+    AUX_ADAPTER_HEAD_RE.test(base) ||
+    AUX_LORA_RE.test(base)
+  ) {
+    return "lora";
+  }
+  if (
+    dirs.some((d) => AUX_PATCH_DIR_RE.test(d)) ||
+    AUX_PATCH_PRE_RE.test(base) ||
+    AUX_PATCH_SUF_RE.test(base)
+  ) {
+    return "patch";
+  }
+  if (AUX_IMATRIX_PRE_RE.test(base)) return "imatrix";
+  if (AUX_IMATRIX_SUF_RE.test(base)) {
+    const stem = base.replace(/\.gguf$/i, "");
+    if (inferQuantFromFilename(stem) === "GGUF") return "imatrix";
+  }
+  if (AUX_VOCAB_RE.test(base)) return "tokenizer";
+  if (
+    dirs.some((d) => d === "engram" || d === "engrams" || d === "ple") ||
+    AUX_PLE_PRE_RE.test(base) ||
+    AUX_ENGRAM_PRE_RE.test(base)
+  ) {
+    return "table";
+  }
+  if (AUX_PLE_TOKEN_RE.test(base) || AUX_ENGRAM_SUF_RE.test(base)) {
+    const stem = base.replace(/(?:[-_]\d{5}-of-\d{5})?\.gguf$/i, "");
+    const stripped = stripSubTableQuantClauses(stem);
+    if (matchQuantTokens(stripped) === "") return "table";
+  }
+  return "";
+}
+
+export function isColabOneAuxiliaryModel(
+  model: Pick<ModelSpec, "files" | "format">,
+): { isAuxiliary: boolean; kind: string; filename: string } {
+  if ((model.format || "gguf") !== "gguf") {
+    return { isAuxiliary: false, kind: "", filename: "" };
+  }
+  const files = Array.isArray(model.files) ? model.files : [];
+  const primary =
+    files.find((f) => !f.role || f.role === "model") || files[0];
+  const path = primary?.path || "";
+  if (!path) return { isAuxiliary: false, kind: "", filename: "" };
+  const kind = classifyColabOneAuxiliaryGGUF(path);
+  return { isAuxiliary: kind !== "", kind, filename: path };
+}
+
 export function describeColabOneQuantization(
   quantization: string,
   filename = "",
 ): ColabOneQuantInfo {
   const raw = (quantization || "").trim().toUpperCase();
-  const code = raw && raw !== "GGUF" ? raw : inferQuantFromFilename(filename);
+  const subTable = extractSubTableInfo(filename);
+  const inferred = filename ? inferQuantFromFilename(filename) : "";
+  let code: string;
+  if (!raw || raw === "GGUF") {
+    code = inferred || "GGUF";
+  } else if (
+    subTable &&
+    subTable.tableQuant === raw &&
+    inferred &&
+    inferred !== "GGUF" &&
+    inferred !== raw
+  ) {
+    code = inferred;
+  } else {
+    code = raw;
+  }
+  const extra = subTable
+    ? { tableLabel: subTable.tableLabel, tableKind: subTable.tableKind }
+    : {};
 
   if (/^(?:BF16|F16|F32)$/.test(code)) {
     return {
@@ -948,6 +1120,7 @@ export function describeColabOneQuantization(
       bucket: "lossless",
       qualityTier: 60,
       defaultScore: 74,
+      ...extra,
     };
   }
   if (/^(?:FP8|MXFP8)/.test(code)) {
@@ -958,6 +1131,7 @@ export function describeColabOneQuantization(
       bucket: "high",
       qualityTier: 54,
       defaultScore: 93,
+      ...extra,
     };
   }
   if (/^EXL3/.test(code)) {
@@ -968,6 +1142,7 @@ export function describeColabOneQuantization(
       bucket: "high",
       qualityTier: 50,
       defaultScore: 99,
+      ...extra,
     };
   }
   if (/^NVFP4/.test(code)) {
@@ -978,6 +1153,7 @@ export function describeColabOneQuantization(
       bucket: "balanced",
       qualityTier: 43,
       defaultScore: 96,
+      ...extra,
     };
   }
   if (/^(?:UD-)?Q8(?:_|$)/.test(code)) {
@@ -988,6 +1164,7 @@ export function describeColabOneQuantization(
       bucket: "high",
       qualityTier: 52,
       defaultScore: 90,
+      ...extra,
     };
   }
   if (/^(?:UD-)?Q6(?:_|$)/.test(code)) {
@@ -998,6 +1175,7 @@ export function describeColabOneQuantization(
       bucket: "high",
       qualityTier: 48,
       defaultScore: 94,
+      ...extra,
     };
   }
   if (/^(?:UD-)?Q5(?:_|$)/.test(code)) {
@@ -1009,6 +1187,7 @@ export function describeColabOneQuantization(
       bucket: "balanced",
       qualityTier: isMediumOrLarge ? 44 : 42,
       defaultScore: isMediumOrLarge ? 95 : 91,
+      ...extra,
     };
   }
   if (/^(?:UD-)?(?:Q4|IQ4)(?:_|$)|^MXFP4/.test(code)) {
@@ -1025,6 +1204,7 @@ export function describeColabOneQuantization(
       bucket: isCompact4 ? "compact" : "balanced",
       qualityTier: isSweetSpot ? 38 : isCompact4 ? 34 : 36,
       defaultScore: isSweetSpot ? 100 : isCompact4 ? 86 : 92,
+      ...extra,
     };
   }
   if (/^(?:UD-)?(?:Q3|IQ3)(?:_|$)/.test(code)) {
@@ -1035,16 +1215,62 @@ export function describeColabOneQuantization(
       bucket: "compact",
       qualityTier: 25,
       defaultScore: 62,
+      ...extra,
     };
   }
-  if (/^(?:UD-)?(?:Q2|IQ2|IQ1|TQ)(?:_|$)/.test(code)) {
+  if (/^(?:UD-)?Q2(?:_|$)/.test(code)) {
+    return {
+      code,
+      title: t("models.compatQuantQ2StandardTitle"),
+      desc: t("models.compatQuantQ2StandardDesc"),
+      bucket: "extreme",
+      qualityTier: 18,
+      defaultScore: 44,
+      ...extra,
+    };
+  }
+  if (/^(?:UD-)?IQ2_(?:M|S|XS)(?:_|$)/.test(code)) {
+    return {
+      code,
+      title: t("models.compatQuantIq2Title"),
+      desc: t("models.compatQuantIq2Desc"),
+      bucket: "extreme",
+      qualityTier: 16,
+      defaultScore: 40,
+      ...extra,
+    };
+  }
+  if (/^(?:UD-)?(?:IQ2_XXS|IQ2|TQ2)(?:_|$)/.test(code)) {
     return {
       code,
       title: t("models.compatQuantQ2Title"),
       desc: t("models.compatQuantQ2Desc"),
       bucket: "extreme",
-      qualityTier: 12,
-      defaultScore: 32,
+      qualityTier: 14,
+      defaultScore: 34,
+      ...extra,
+    };
+  }
+  if (/^(?:UD-)?IQ1_M(?:_|$)/.test(code)) {
+    return {
+      code,
+      title: t("models.compatQuantIq1MTitle"),
+      desc: t("models.compatQuantIq1Desc"),
+      bucket: "extreme",
+      qualityTier: 8,
+      defaultScore: 18,
+      ...extra,
+    };
+  }
+  if (/^(?:UD-)?(?:IQ1|TQ1|TQ)(?:_|$)/.test(code)) {
+    return {
+      code,
+      title: t("models.compatQuantIq1Title"),
+      desc: t("models.compatQuantIq1Desc"),
+      bucket: "extreme",
+      qualityTier: 6,
+      defaultScore: 12,
+      ...extra,
     };
   }
   if (/^(?:AWQ|GPTQ)$/.test(code)) {
@@ -1055,6 +1281,7 @@ export function describeColabOneQuantization(
       bucket: "balanced",
       qualityTier: 38,
       defaultScore: 92,
+      ...extra,
     };
   }
   if (code === "SAFETENSORS" || filename.toLowerCase().endsWith(".safetensors")) {
@@ -1065,6 +1292,7 @@ export function describeColabOneQuantization(
       bucket: "lossless",
       qualityTier: 58,
       defaultScore: 80,
+      ...extra,
     };
   }
   return {
@@ -1074,28 +1302,49 @@ export function describeColabOneQuantization(
     bucket: "balanced",
     qualityTier: 35,
     defaultScore: 70,
+    ...extra,
   };
 }
 
+const QUANT_FILENAME_PATTERNS: RegExp[] = [
+  /(?<![A-Za-z0-9])(UD-(?:IQ|Q|TQ)\d[A-Za-z0-9_]*)(?![A-Za-z0-9])/gi,
+  /(?<![A-Za-z0-9])((?:IQ|Q|TQ)\d(?:_[01K](?:_[A-Za-z0-9]+)?|_[A-Za-z]{1,4}))(?![A-Za-z0-9])/gi,
+  /(?<![A-Za-z0-9])(EXL3|NVFP4|MXFP4(?:_MOE)?|MXFP8|FP8(?:_E4M3(?:FN)?|_E5M2)?|AWQ|GPTQ|BF16|F16|F32)(?![A-Za-z0-9])/gi,
+  /(?<![A-Za-z0-9])(Q[2-8])(?![A-Za-z0-9])/gi,
+];
+
+function matchQuantTokens(text: string): string {
+  for (const re of QUANT_FILENAME_PATTERNS) {
+    const matches = [...text.matchAll(re)];
+    const last = matches.length ? matches[matches.length - 1]?.[1] : "";
+    if (last) return last.toUpperCase();
+  }
+  return "";
+}
+
 function inferQuantFromFilename(filename: string): string {
-  const isSafetensors = (filename || "").toLowerCase().endsWith(".safetensors");
-  const clean = (filename || "")
-    .replace(/(?:-\d{5}-of-\d{5})?\.(?:gguf|safetensors)$/i, "")
+  const normalized = (filename || "").replace(/\\/g, "/").trim();
+  const isSafetensors = normalized.toLowerCase().endsWith(".safetensors");
+  const parts = normalized.split("/").filter(Boolean);
+  if (!parts.length) return isSafetensors ? "SAFETENSORS" : "GGUF";
+  const base = parts[parts.length - 1]!
+    .replace(/(?:[-_]\d{5}-of-\d{5})?\.(?:gguf|safetensors)$/i, "")
     .trim();
-  const patterns = [
-    /(?<![A-Za-z0-9])(UD-(?:IQ|Q|TQ)\d[A-Za-z0-9_]*)(?![A-Za-z0-9])/i,
-    /(?<![A-Za-z0-9])((?:IQ|Q|TQ)\d(?:_[01K](?:_[A-Za-z0-9]+)?|_[A-Za-z]{1,4}))(?![A-Za-z0-9])/i,
-    /(?<![A-Za-z0-9])(EXL3|NVFP4|MXFP4(?:_MOE)?|MXFP8|FP8(?:_E4M3(?:FN)?|_E5M2)?|AWQ|GPTQ|BF16|F16|F32)(?![A-Za-z0-9])/i,
-    /(?<![A-Za-z0-9])(Q[2-8])(?![A-Za-z0-9])/i,
-  ];
-  for (const re of patterns) {
-    const m = clean.match(re);
-    if (m && m[1]) return m[1].toUpperCase();
+  const parent = parts.length > 1 ? parts.slice(0, -1).join("/") : "";
+  for (const seg of parent ? [base, parent] : [base]) {
+    const stripped = stripSubTableQuantClauses(seg);
+    if (stripped !== seg) {
+      const matched = matchQuantTokens(stripped);
+      if (matched) return matched;
+    }
+    const matched = matchQuantTokens(seg);
+    if (matched) return matched;
   }
   return isSafetensors ? "SAFETENSORS" : "GGUF";
 }
 
-const COLABONE_DISK_SAFETY_MARGIN_GB = 0.5;
+const COLABONE_DISK_SAFETY_MARGIN_GB = 2;
+const COLABONE_DISK_TIGHT_HEADROOM_GB = 15;
 
 export function evaluateColabOneTargetDiskFit(
   weightBytes: number,
@@ -1212,7 +1461,7 @@ export function evaluateColabOneTargetDiskFit(
     };
   }
 
-  if (ratio > 0.85) {
+  if (ratio > 0.85 || availableGb - remainingGb < COLABONE_DISK_TIGHT_HEADROOM_GB) {
     return {
       status: "tight",
       requiredGb,
@@ -1275,6 +1524,7 @@ export function planColabOneVersionOptions(
   fileDiskStates?: ReadonlyMap<string, ColabOneFileDiskState>,
   estimateVramMib?: (file: ColabOneHubFile, contextLength: number) => number,
   scoreOption?: (file: ColabOneHubFile, contextLength: number) => number,
+  estimateHostTableMib?: (file: ColabOneHubFile, contextLength: number) => number,
 ): ColabOneVersionPlan {
   const effectiveContext = comfyOnly ? 0 : contextLength;
   const evaluated: ColabOneVersionOption[] = files.map((file) => {
@@ -1290,7 +1540,12 @@ export function planColabOneVersionOptions(
       rawEstMib > 0
         ? rawEstMib
         : estimateColabOneVramMib(file.size, effectiveContext);
-    const fit = evaluateColabOneVramFit(estMib, targetGpu, comfyOnly);
+    const rawHostTableMib =
+      !comfyOnly && estimateHostTableMib
+        ? estimateHostTableMib(file, effectiveContext)
+        : 0;
+    const hostTableGb = rawHostTableMib > 0 ? rawHostTableMib / 1024 : 0;
+    const fit = evaluateColabOneVramFit(estMib, targetGpu, comfyOnly, hostTableGb);
     const disk = evaluateColabOneTargetDiskFit(
       file.size,
       targetGpu,
@@ -1324,6 +1579,11 @@ export function planColabOneVersionOptions(
       }
     }
   }
+  const diskHeadroomPenalty = (disk: ColabOneTargetDiskFit): number => {
+    if (disk.status !== "tight" || disk.availableGb <= 0) return 0;
+    const freeAfter = disk.availableGb - disk.remainingGb;
+    return freeAfter < 10 ? -5 : 0;
+  };
   let recommended: ColabOneVersionOption | undefined;
   if (eligible.length) {
     const sortedForRec = [...eligible].sort((a, b) => {
@@ -1336,8 +1596,8 @@ export function planColabOneVersionOptions(
       if (diskDiff !== 0) return diskDiff;
       const tierDiff = fitTierRank(a.fit.status) - fitTierRank(b.fit.status);
       if (tierDiff !== 0) return tierDiff;
-      const aScore = a.quant.defaultScore + aBoost;
-      const bScore = b.quant.defaultScore + bBoost;
+      const aScore = a.quant.defaultScore + aBoost + diskHeadroomPenalty(a.disk);
+      const bScore = b.quant.defaultScore + bBoost + diskHeadroomPenalty(b.disk);
       if (bScore !== aScore) {
         return bScore - aScore;
       }
@@ -1349,7 +1609,7 @@ export function planColabOneVersionOptions(
     recommended = sortedForRec[0];
     if (
       recommended &&
-      !recommended.disk.exceedsVm &&
+      !recommended.disk.insufficient &&
       recommended.fit.selectable &&
       (scoreBoostByFilename.get(recommended.file.filename) || 0) > -100
     ) {
@@ -1378,6 +1638,9 @@ export function planColabOneVersionOptions(
     const gDiff = fitTierRank(a.fit.status) - fitTierRank(b.fit.status);
     if (gDiff !== 0) return gDiff;
     if (fitTierRank(a.fit.status) >= 2) {
+      const aUsable = a.quant.qualityTier >= 12 ? 0 : 1;
+      const bUsable = b.quant.qualityTier >= 12 ? 0 : 1;
+      if (aUsable !== bUsable) return aUsable - bUsable;
       return a.file.size - b.file.size;
     }
     if (b.quant.qualityTier !== a.quant.qualityTier) {
@@ -1408,9 +1671,12 @@ export function planColabOneVersionOptions(
         }
       }
     }
-    const diskOkOrdered = ordered.filter(
-      (o) => !o.disabled && !o.disk.exceedsVm,
+    const diskSufficientOrdered = ordered.filter(
+      (o) => !o.disabled && !o.disk.insufficient,
     );
+    const diskOkOrdered = diskSufficientOrdered.length
+      ? diskSufficientOrdered
+      : ordered.filter((o) => !o.disabled && !o.disk.exceedsVm);
     const activeOrdered = diskOkOrdered.length ? diskOkOrdered : ordered;
     const fullVramPool = activeOrdered.filter(isFullVram);
     const hybridPool = activeOrdered.filter(
@@ -1554,6 +1820,8 @@ export function summarizeColabOneRepoFit(
   comfyOnly = false,
   fileDiskStates?: ReadonlyMap<string, ColabOneFileDiskState>,
   estimateVramMib?: (file: ColabOneHubFile, contextLength: number) => number,
+  scoreOption?: (file: ColabOneHubFile, contextLength: number) => number,
+  estimateHostTableMib?: (file: ColabOneHubFile, contextLength: number) => number,
 ): ColabOneRepoFitSummary {
   const supported = files.filter((f) => f.supported && f.size > 0);
   if (!supported.length) {
@@ -1581,6 +1849,8 @@ export function summarizeColabOneRepoFit(
     comfyOnly,
     fileDiskStates,
     estimateVramMib,
+    scoreOption,
+    estimateHostTableMib,
   );
   const estGbs = plan.all.map((o) => o.fit.estimatedVramGb);
   const minEstimatedGb = Math.min(...estGbs);

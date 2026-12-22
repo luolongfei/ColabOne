@@ -949,7 +949,14 @@ function setTemp(raw: unknown) {
         <span v-if="estimatedTotalGb > 0" class="co-param-effect-vram co-tabular">
           {{ t("models.paramEstTotalVram", { gb: formatColabOneGb(estimatedTotalGb) }) }}<template v-if="targetGpu && targetGpu.vramGb > 0">
             / {{ targetGpu.vramGb }} GB ({{ targetGpu.shortLabel }})</template
-          ><template v-if="hostPleGb > 0">{{ " " }}{{ t("models.paramHostPleInline", { gb: formatColabOneGb(hostPleGb) }) }}</template>
+          ><template v-if="hostPleGb > 0">{{ " " }}{{
+            t(
+              engineRecommendation?.model_profile.table_kind === "engram"
+                ? "models.paramHostEngramInline"
+                : "models.paramHostPleInline",
+              { gb: formatColabOneGb(hostPleGb) },
+            )
+          }}</template>
           <template v-if="modelBytes && modelBytes > 0">
             {{ " " }}{{ t("models.paramEstDisk", { gb: formatColabOneFileSize(modelBytes) }) }}<template
               v-if="targetGpu && (targetGpu.diskFreeGb > 0 || targetGpu.isLiveDisk)"

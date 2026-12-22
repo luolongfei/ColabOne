@@ -3,12 +3,15 @@ import {
   COLABONE_HUB_FAMILIES_BY_MODALITY,
   COLABONE_PARAM_PRESETS,
   buildColabOneGpuTargetOptions,
+  classifyColabOneAuxiliaryGGUF,
   describeColabOneQuantization,
   describeColabOneRuntimeParams,
   estimateColabOneVramMib,
   evaluateColabOneModelDiskFit,
   evaluateColabOneTargetDiskFit,
   evaluateColabOneVramFit,
+  formatColabOneFileSize,
+  isColabOneAuxiliaryModel,
   matchColabOneParamPreset,
   planColabOneVersionOptions,
   resolveColabOneDefaultGpuTarget,
@@ -910,5 +913,166 @@ describe("Copy & VRAM edge-case consistency", () => {
       (file) => (file.quantization === "UD-IQ4_XS" ? 130 : file.quantization === "UD-Q4_K_XL" ? 105 : 62),
     );
     expect(plan.recommendedFilename).toBe("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+  });
+
+  it("parses compound Engram/PLE quants, ranks 2-bit above 1.5-bit IQ1_M, enforces 2 GB disk floor + 15 GB tight warning, detects saved auxiliary models, and uses consistent GB units", () => {
+    // 1. Compound quant parsing + stale Q3_K self-healing
+    const engramQ3 = describeColabOneQuantization(
+      "Q3_K",
+      "Engram-Q2_K/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf",
+    );
+    expect(engramQ3.code).toBe("IQ2_XXS");
+    expect(engramQ3.tableKind).toBe("engram");
+    expect(engramQ3.tableLabel).toBe("Engram Q3_K");
+
+    const pleBf16 = describeColabOneQuantization(
+      "GGUF",
+      "UD-Q8_0/Qwen4-35B-A3B-Q6_K-BF16PLE.gguf",
+    );
+    expect(pleBf16.code).toBe("Q6_K");
+    expect(pleBf16.tableKind).toBe("ple");
+    expect(pleBf16.tableLabel).toBe("PLE BF16");
+
+    // 2. Granular 1-bit vs 2-bit quality tiers
+    const q2 = describeColabOneQuantization("Q2_K");
+    const iq2xs = describeColabOneQuantization("IQ2_XS");
+    const iq2xxs = describeColabOneQuantization("IQ2_XXS");
+    const iq1m = describeColabOneQuantization("IQ1_M");
+    const iq1s = describeColabOneQuantization("IQ1_S");
+    expect(q2.qualityTier).toBeGreaterThan(iq2xs.qualityTier);
+    expect(iq2xs.qualityTier).toBeGreaterThan(iq2xxs.qualityTier);
+    expect(iq2xxs.qualityTier).toBeGreaterThan(iq1m.qualityTier);
+    expect(iq1m.qualityTier).toBeGreaterThan(iq1s.qualityTier);
+    expect(iq1m.title).toContain("1.5-bit");
+
+    // 3. 2 GB hard floor & 15 GB tight warning on live G4 (235.5 GB free)
+    const liveG4 = resolveColabOneGpuTarget("CURRENT", {
+      state: "ready",
+      gpu: { name: "NVIDIA RTX PRO 6000 Blackwell", total_mib: 97887, used_mib: 300 },
+      resources: {
+        memory: {
+          total_bytes: 170 * 1024 ** 3,
+          used_bytes: 12 * 1024 ** 3,
+          available_bytes: 158 * 1024 ** 3,
+          percent: 7.1,
+        },
+        disk: {
+          total_bytes: Math.round(235.7 * 1024 ** 3),
+          used_bytes: Math.round(0.2 * 1024 ** 3),
+          free_bytes: Math.round(235.5 * 1024 ** 3),
+          percent: 0.1,
+        },
+      },
+    });
+    expect(evaluateColabOneTargetDiskFit(234.0 * 1024 ** 3, liveG4).insufficient).toBe(true);
+    expect(evaluateColabOneTargetDiskFit(225.0 * 1024 ** 3, liveG4).status).toBe("tight");
+    expect(evaluateColabOneTargetDiskFit(207.57 * 1024 ** 3, liveG4).status).toBe("tight");
+
+    // 4. Hybrid ranking on DeepSeek-V4.1: 2-bit beats IQ1_M in both recommendation and display order,
+    //    and hostTableGb classifies 272 GiB IQ2_XS as heavy_hybrid while 207.57 GiB stays hybrid
+    const dsFiles: ColabOneHubFile[] = [
+      makeFile("DeepSeek-V4.1-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf", 207.57, "IQ2_XXS", { shards: 7 }),
+      makeFile("DeepSeek-V4.1-IQ1_M-00001-of-00007.gguf", 215.58, "IQ1_M", { shards: 7 }),
+      makeFile("DeepSeek-V4.1-IQ2_XS-Engram-Q2_K-00001-of-00007.gguf", 229.18, "IQ2_XS", { shards: 7 }),
+      makeFile("DeepSeek-V4.1-IQ2_XXS-00001-of-00007.gguf", 231.89, "IQ2_XXS", { shards: 7 }),
+      makeFile("DeepSeek-V4.1-IQ2_XS-00001-of-00007.gguf", 272.1, "IQ2_XS", { shards: 7 }),
+    ];
+    const vramByFile: Record<string, number> = {
+      "DeepSeek-V4.1-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf": 130.6 * 1024,
+      "DeepSeek-V4.1-IQ1_M-00001-of-00007.gguf": 114.3 * 1024,
+      "DeepSeek-V4.1-IQ2_XS-Engram-Q2_K-00001-of-00007.gguf": 170.8 * 1024,
+      "DeepSeek-V4.1-IQ2_XXS-00001-of-00007.gguf": 130.6 * 1024,
+      "DeepSeek-V4.1-IQ2_XS-00001-of-00007.gguf": 170.8 * 1024,
+    };
+    const hostByFile: Record<string, number> = {
+      "DeepSeek-V4.1-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf": 78.7 * 1024,
+      "DeepSeek-V4.1-IQ1_M-00001-of-00007.gguf": 103.0 * 1024,
+      "DeepSeek-V4.1-IQ2_XS-Engram-Q2_K-00001-of-00007.gguf": 60.1 * 1024,
+      "DeepSeek-V4.1-IQ2_XXS-00001-of-00007.gguf": 103.0 * 1024,
+      "DeepSeek-V4.1-IQ2_XS-00001-of-00007.gguf": 103.0 * 1024,
+    };
+    const dsPlan = planColabOneVersionOptions(
+      dsFiles,
+      liveG4,
+      8192,
+      "",
+      undefined,
+      false,
+      undefined,
+      (f) => vramByFile[f.filename] || 0,
+      (f) => (f.filename.includes("IQ2_XXS") || f.filename.includes("IQ1_M") ? 8 : 0),
+      (f) => hostByFile[f.filename] || 0,
+    );
+    expect(dsPlan.recommendedFilename).toBe(
+      "DeepSeek-V4.1-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf",
+    );
+    const iq1Idx = dsPlan.all.findIndex((o) => o.file.filename.includes("IQ1_M"));
+    const iq2XsQ2Idx = dsPlan.all.findIndex((o) =>
+      o.file.filename.includes("IQ2_XS-Engram-Q2_K"),
+    );
+    expect(iq2XsQ2Idx).toBeLessThan(iq1Idx);
+    const oversizedOpt = dsPlan.all.find(
+      (o) => o.file.filename === "DeepSeek-V4.1-IQ2_XS-00001-of-00007.gguf",
+    );
+    expect(oversizedOpt?.fit.status).toBe("heavy_hybrid");
+    expect(oversizedOpt?.disk.status).toBe("exceeds_vm");
+
+    // 5. Saved auxiliary model detection, merged -PLE-BF16 guard, insufficient_live recommendation guard & uniform GB/MB file size formatting
+    expect(classifyColabOneAuxiliaryGGUF("DeepSeek-V4.1-Flash-1214-DSpark.gguf")).toBe("drafter");
+    expect(classifyColabOneAuxiliaryGGUF("lora/DeepSeek-LoRA.gguf")).toBe("lora");
+    expect(classifyColabOneAuxiliaryGGUF("mmproj-BF16.gguf")).toBe("vision");
+    expect(classifyColabOneAuxiliaryGGUF("Qwen4-35B-A3B-PLE-Q4.gguf")).toBe("table");
+    expect(classifyColabOneAuxiliaryGGUF("Qwen4-35B-A3B-Q4_K_M-PLE-BF16.gguf")).toBe("");
+    expect(classifyColabOneAuxiliaryGGUF("Model-MTP-Q4_K_M.gguf")).toBe("");
+    const savedAux = isColabOneAuxiliaryModel({
+      format: "gguf",
+      files: [{ repo: "AtomicChat/DS", path: "DeepSeek-V4.1-Flash-1214-DSpark.gguf" }],
+    });
+    expect(savedAux.isAuxiliary).toBe(true);
+    expect(savedAux.kind).toBe("drafter");
+    expect(formatColabOneFileSize(207.57 * 1024 ** 3)).toBe("207.57 GB");
+    expect(formatColabOneFileSize(512 * 1024 ** 2)).toBe("512 MB");
+
+    // When every option violates the 2 GB live free-disk safety floor (insufficient_live), NONE may get recommended=true
+    const tightLiveG4 = resolveColabOneGpuTarget("CURRENT", {
+      state: "ready",
+      gpu: { name: "NVIDIA RTX PRO 6000 Blackwell", total_mib: 97887, used_mib: 300 },
+      resources: {
+        memory: {
+          total_bytes: 170 * 1024 ** 3,
+          used_bytes: 12 * 1024 ** 3,
+          available_bytes: 158 * 1024 ** 3,
+          percent: 7.1,
+        },
+        disk: {
+          total_bytes: Math.round(235.7 * 1024 ** 3),
+          used_bytes: Math.round(205.7 * 1024 ** 3),
+          free_bytes: Math.round(30.0 * 1024 ** 3),
+          percent: 87.3,
+        },
+      },
+    });
+    const lowDiskPlan = planColabOneVersionOptions(
+      [makeFile("Qwen4-35B-A3B-Q4_K_M.gguf", 29.0, "Q4_K_M")],
+      tightLiveG4,
+      8192,
+    );
+    expect(lowDiskPlan.all[0]?.disk.status).toBe("insufficient_live");
+    expect(lowDiskPlan.all[0]?.disk.insufficient).toBe(true);
+    expect(lowDiskPlan.all.every((o) => !o.recommended)).toBe(true);
+
+    // Curated view prioritizes disk-fitting builds over insufficient_live high-quant builds
+    const mixedLivePlan = planColabOneVersionOptions(
+      [
+        makeFile("Model-Q8_0.gguf", 40.0, "Q8_0"),
+        makeFile("Model-Q6_K.gguf", 34.0, "Q6_K"),
+        makeFile("Model-Q5_K_M.gguf", 24.0, "Q5_K_M"),
+        makeFile("Model-Q4_K_M.gguf", 20.0, "Q4_K_M"),
+        makeFile("Model-Q3_K_M.gguf", 16.0, "Q3_K_M"),
+      ],
+      tightLiveG4,
+      8192,
+    );
+    expect(mixedLivePlan.curated.slice(0, 3).every((o) => !o.disk.insufficient)).toBe(true);
   });
 });

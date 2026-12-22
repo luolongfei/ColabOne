@@ -47,6 +47,23 @@ _EXL3_TOKEN_RE = re.compile(r"(?:^|[^a-z0-9])exl3(?:[^a-z0-9]|$)", re.I)
 _COMPUTE_CAP_NUM_RE = re.compile(r"(\d+)\.(\d+)")
 _SM_RE = re.compile(r"sm_(\d{1,2})(\d)(?!\d)", re.I)
 _SPLIT_GGUF_RE = re.compile(r"^(.+)[-_](\d{5})-of-(\d{5})\.gguf$", re.I)
+_ENGRAM_MODEL_RE = re.compile(r"deepseek[-_.\s]?v?4\.1|\bv4\.1\b|\bengram\b", re.I)
+_PLE_OR_ENGRAM_TOKEN_RE = re.compile(r"(?:^|[^a-z0-9])(?:engram|ple)(?:$|[^a-z0-9])", re.I)
+_TABLE_SHARD_TOKEN_RE = re.compile(r"(?:^|[^a-z0-9])(?:engram|ngram|ple)(?:$|[^a-z0-9])", re.I)
+_ENGRAM_QUANT_RE = re.compile(
+    r"(?:^|[^a-z0-9])engram[-_.]+("
+    r"(?:ud[-_])?(?:iq|q|tq)\d(?:_[01k](?:_[a-z0-9]+)?|_[a-z]{1,4})?"
+    r"|bf16|f16|fp8|mxfp[48]|nvfp4|q[2-8]"
+    r")(?:$|[^a-z0-9])",
+    re.I,
+)
+_ENGRAM_COMPACT_QUANT_RE = re.compile(
+    r"(?:^|[^a-z0-9])("
+    r"(?:iq|q|tq)\d(?:_[01k](?:_[a-z0-9]+)?|_[a-z]{1,4})?"
+    r"|bf16|f16|fp8|mxfp[48]|nvfp4|q[2-8]"
+    r")engram(?:$|[^a-z0-9])",
+    re.I,
+)
 _SEPPIA_FAST_GGUF_RE = re.compile(
     r"(?:^|[^A-Z0-9])(?:UD-)?(?:IQ4_XS|Q[456]_K(?:_[A-Z0-9]+)?|NVFP4|MXFP8)(?:$|[^A-Z0-9])",
     re.I,
@@ -147,6 +164,79 @@ def _attr_or_key(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
+def _estimate_deepseek_engram_bytes(
+    weight_bytes: int,
+    weight_sizes: list[tuple[str, int]],
+    raw_shard_sizes: list[int],
+    fmt: str,
+    arch_low: str,
+) -> int:
+    """Estimate host-RAM Engram conditional memory table size for DeepSeek-V4.1+ models."""
+    if weight_bytes <= 0:
+        return 0
+    gib = 1024**3
+    shard_list = [sz for _, sz in weight_sizes if sz > 0] if len(weight_sizes) >= 2 else list(raw_shard_sizes)
+    if fmt == "safetensors":
+        named_bytes = sum(
+            sz for fp, sz in weight_sizes if _TABLE_SHARD_TOKEN_RE.search(fp)
+        )
+        if 0 < named_bytes < int(weight_bytes * 0.65):
+            return named_bytes
+        if len(shard_list) >= 3:
+            ordered = sorted(shard_list)
+            med = ordered[len(ordered) // 2]
+            if med < 15 * gib:
+                outliers = sum(sz for sz in ordered if sz >= 80 * gib)
+                if 0 < outliers < int(weight_bytes * 0.65):
+                    return outliers
+    else:
+        large_shards = sorted(sz for sz in shard_list if sz >= gib)
+        if len(large_shards) >= 3:
+            max_shard = large_shards[-1]
+            med_shard = large_shards[len(large_shards) // 2]
+            if max_shard >= 50 * gib and max_shard >= med_shard * 1.25 and max_shard < int(weight_bytes * 0.60):
+                return max_shard
+
+    m_eq = _ENGRAM_QUANT_RE.search(arch_low) or _ENGRAM_COMPACT_QUANT_RE.search(arch_low)
+    if m_eq:
+        eq = m_eq.group(1).upper()
+        if "IQ1_M" in eq:
+            est = int(round(42.0 * gib))
+        elif any(tok in eq for tok in ("IQ1", "TQ1")):
+            est = int(round(36.5 * gib))
+        elif "IQ2_XXS" in eq:
+            est = int(round(48.0 * gib))
+        elif "IQ2_XS" in eq:
+            est = int(round(52.0 * gib))
+        elif any(tok in eq for tok in ("Q2", "IQ2", "TQ2")):
+            est = int(round(60.1 * gib))
+        elif any(tok in eq for tok in ("Q3", "IQ3")):
+            est = int(round(78.7 * gib))
+        elif any(tok in eq for tok in ("Q4", "IQ4", "NVFP4", "MXFP4")):
+            est = int(round(103.0 * gib))
+        elif "Q5" in eq:
+            est = int(round(125.9 * gib))
+        elif "Q6" in eq:
+            est = int(round(150.2 * gib))
+        elif any(tok in eq for tok in ("Q8", "FP8", "MXFP8")):
+            est = int(round(189.0 * gib))
+        elif any(tok in eq for tok in ("BF16", "F16")):
+            est = int(round(366.0 * gib))
+        else:
+            est = int(round(103.0 * gib))
+    elif weight_bytes <= 265 * gib:
+        est = int(round(103.0 * gib))
+    elif weight_bytes <= 360 * gib:
+        est = int(round(125.9 * gib))
+    elif weight_bytes <= 470 * gib:
+        est = int(round(150.2 * gib))
+    elif weight_bytes <= 680 * gib:
+        est = int(round(189.0 * gib))
+    else:
+        est = int(round(weight_bytes * 0.257))
+    return min(est, int(round(weight_bytes * 0.52)))
+
+
 def infer_colabone_model_profile(model: Any) -> dict[str, Any]:
     """Extract normalized architecture, format, precision, and shard layout from a ModelSpec or dict."""
     mid = str(_attr_or_key(model, "id", "") or "")
@@ -155,6 +245,9 @@ def infer_colabone_model_profile(model: Any) -> dict[str, Any]:
     explicit_fmt = str(_attr_or_key(model, "format", "") or "").strip().lower()
     cpu_moe_layers = int(_attr_or_key(model, "cpu_moe_layers", 0) or 0)
     raw_files = list(_attr_or_key(model, "files", None) or [])
+    raw_shard_sizes = [
+        int(x) for x in (_attr_or_key(model, "shard_sizes", None) or []) if int(x or 0) > 0
+    ]
 
     file_paths: list[str] = []
     repos: list[str] = []
@@ -163,6 +256,18 @@ def infer_colabone_model_profile(model: Any) -> dict[str, Any]:
     weight_sizes: list[tuple[str, int]] = []
     has_safetensors = False
     has_gguf = False
+
+    explicit_repo = str(_attr_or_key(model, "repo", "") or "")
+    explicit_filename = str(_attr_or_key(model, "filename", "") or "")
+    if explicit_repo:
+        repos.append(explicit_repo)
+    if explicit_filename:
+        file_paths.append(explicit_filename)
+        low_ef = explicit_filename.lower()
+        if low_ef.endswith(".safetensors"):
+            has_safetensors = True
+        elif low_ef.endswith(".gguf"):
+            has_gguf = True
 
     for f in raw_files:
         fp = str(_attr_or_key(f, "path", "") or "")
@@ -261,21 +366,31 @@ def infer_colabone_model_profile(model: Any) -> dict[str, Any]:
         or any(tok in arch_low for tok in ("mixtral", "qwen3-next", "qwen3_next", "kimi-k2", "kimi_k2"))
     )
     is_mla = any(tok in arch_low for tok in ("deepseek", "glm-5", "glm5", "kimi", "mla"))
-    is_ple_hybrid = arch_family in ("qwen4-35b-a3b", "qwen4", "qwen3.8", "deepseek-v4", "gemma-4") or any(
-        tok in arch_low for tok in ("flash-next", "flash_next", "engram", "ple")
+    has_engram_table = (
+        arch_family == "deepseek-v4"
+        and bool(_ENGRAM_MODEL_RE.search(arch_low))
+    )
+    is_ple_hybrid = (
+        arch_family in ("qwen4-35b-a3b", "qwen4", "qwen3.8", "gemma-4")
+        or has_engram_table
+        or any(tok in arch_low for tok in ("flash-next", "flash_next"))
+        or bool(_PLE_OR_ENGRAM_TOKEN_RE.search(arch_low))
     )
     # Seppia v0.6.4 disables native MTP on EXL3 checkpoints (`exl3_mtp_disabled = true`); use DFlash2 instead.
+    # DeepSeek-V4/V4.1 GGUFs rely on external DSpark drafters rather than llama.cpp embedded MTP.
     has_native_mtp = (
-        arch_family in ("qwen4-35b-a3b", "qwen4", "deepseek-v3", "deepseek-v4", "glm-5")
+        (
+            arch_family in ("qwen4-35b-a3b", "qwen4", "deepseek-v3", "glm-5")
+            or (arch_family == "deepseek-v4" and fmt != "gguf")
+        )
         and not is_exl3
     )
     dflash2_drafter_id = COLABONE_DFLASH2_DRAFTER_BY_FAMILY.get(arch_family, "")
 
-    # Qwen4 weight/PLE split accounting:
-    # - 2-shard GGUF: shard 1 = backbone + MTP, shard 2 = 20.5B PLE n-gram table.
-    # - EXL3 Safetensors (e.g. Mia-AiLab EXL3-24GB): 18.51 GiB GPU weights + ~38.15 GiB BF16 Engram PLE
-    #   (or explicit ngram_embedding.safetensors when quantized to K=4).
-    # - Generic Qwen4 summary / FP8 Safetensors: ~35% host-offloadable PLE table.
+    # Multi-tier host-RAM lookup table accounting (Qwen4 PLE / DeepSeek-V4.1 Engram):
+    # - Qwen4 2-shard GGUF: shard 1 = backbone + MTP, shard 2 = 20.5B PLE n-gram table.
+    # - Qwen4 EXL3 Safetensors: GPU weights + BF16/quantized Engram PLE on host RAM.
+    # - DeepSeek-V4.1+: 552B MoE backbone + 196B Engram conditional memory table in host RAM (0 VRAM).
     primary_bytes = weight_bytes
     ple_bytes = 0
     if (
@@ -296,9 +411,19 @@ def infer_colabone_model_profile(model: Any) -> dict[str, Any]:
         elif weight_bytes > 0:
             ple_bytes = int(round(weight_bytes * 0.35))
             primary_bytes = max(1, weight_bytes - ple_bytes)
+    elif (
+        fmt == "gguf"
+        and arch_family in ("qwen4-35b-a3b", "qwen4")
+        and len(weight_sizes) == 0
+        and len(raw_shard_sizes) == 2
+        and raw_shard_sizes[0] > 0
+        and raw_shard_sizes[1] > 0
+    ):
+        primary_bytes = raw_shard_sizes[0]
+        ple_bytes = raw_shard_sizes[1]
     elif fmt == "safetensors" and is_exl3 and arch_family in ("qwen4-35b-a3b", "qwen4") and weight_bytes > 0:
         ngram_bytes = sum(
-            sz for fp, sz in weight_sizes if "ngram" in fp.lower() or "engram" in fp.lower() or "ple" in fp.lower()
+            sz for fp, sz in weight_sizes if _TABLE_SHARD_TOKEN_RE.search(fp)
         )
         if 0 < ngram_bytes < weight_bytes:
             ple_bytes = ngram_bytes
@@ -314,6 +439,13 @@ def infer_colabone_model_profile(model: Any) -> dict[str, Any]:
     elif arch_family in ("qwen4-35b-a3b", "qwen4") and weight_bytes > 0:
         ple_bytes = int(round(weight_bytes * 0.35))
         primary_bytes = max(1, weight_bytes - ple_bytes)
+    elif has_engram_table and weight_bytes > 0:
+        ple_bytes = _estimate_deepseek_engram_bytes(
+            weight_bytes, weight_sizes, raw_shard_sizes, fmt, arch_low
+        )
+        primary_bytes = max(1, weight_bytes - ple_bytes)
+
+    table_kind = "engram" if (ple_bytes > 0 and (has_engram_table or "engram" in arch_low)) else ("ple" if ple_bytes > 0 else "")
 
     return {
         "format": fmt,
@@ -329,6 +461,7 @@ def infer_colabone_model_profile(model: Any) -> dict[str, Any]:
         "total_bytes": total_bytes,
         "primary_bytes": primary_bytes,
         "ple_bytes": ple_bytes,
+        "table_kind": table_kind,
         "quantization": quant_hint,
         "cpu_moe_layers": cpu_moe_layers,
     }
@@ -461,6 +594,9 @@ def _estimate_speed_band(
     seppia_moe_residency: float = 1.0,
     seppia_ple_fits_in_ram: bool = True,
     strata_ple_direct: bool = False,
+    primary_mib: float = 0.0,
+    weight_residency: float = 1.0,
+    host_ram_fits: bool = True,
 ) -> tuple[str, str]:
     """Return (speed_tier, estimated_tps_range) calibrated to hardware bandwidth, kernels, & 3-tier residency."""
     name_up = str(gpu_name or "").upper()
@@ -582,22 +718,45 @@ def _estimate_speed_band(
     # llama_cpp
     if full_vram:
         if is_blackwell or is_hopper:
+            if not is_moe and primary_mib > 50000:
+                return ("balanced", "25-45 tok/s")
+            if not is_moe and primary_mib > 24000:
+                return ("fast", "50-90 tok/s")
             return ("ultra" if spec_mode == "mtp" else "fast", "180-320 tok/s" if spec_mode == "mtp" else "110-190 tok/s")
         if is_a100:
+            if not is_moe and primary_mib > 50000:
+                return ("balanced", "20-38 tok/s")
+            if not is_moe and primary_mib > 24000:
+                return ("balanced", "40-70 tok/s")
             return ("fast", "110-190 tok/s" if spec_mode == "mtp" else "75-130 tok/s")
         if is_l4:
+            if not is_moe and primary_mib > 14000:
+                return ("balanced", "15-28 tok/s")
             return ("fast" if spec_mode == "mtp" else "balanced", "105-165 tok/s" if spec_mode == "mtp" else "75-115 tok/s")
         if is_t4:
+            if not is_moe and primary_mib > 8000:
+                return ("balanced", "18-35 tok/s")
             return ("balanced", "40-75 tok/s")
         return ("fast", "80-150 tok/s")
 
-    # Hybrid / CPU-offloaded llama_cpp (calibrated realistically for Colab virtualized PCIe / 6-core Xeon)
+    # Hybrid / CPU-offloaded llama_cpp (calibrated to VRAM residency % + host RAM fit)
+    if not host_ram_fits:
+        return ("hybrid", "2-6 tok/s" if is_moe else "1-4 tok/s")
     if is_moe:
         if is_blackwell or is_hopper or is_a100:
-            return ("balanced", "45-85 tok/s" if spec_mode == "mtp" else "35-65 tok/s")
+            if weight_residency >= 0.80:
+                return ("balanced", "40-70 tok/s" if spec_mode == "mtp" else "30-55 tok/s")
+            if weight_residency >= 0.62:
+                return ("balanced", "25-45 tok/s" if spec_mode == "mtp" else "18-35 tok/s")
+            if weight_residency >= 0.45:
+                return ("hybrid", "15-28 tok/s" if spec_mode == "mtp" else "10-22 tok/s")
+            return ("hybrid", "6-14 tok/s")
         if is_l4:
-            return ("hybrid", "22-42 tok/s" if spec_mode == "mtp" else "18-35 tok/s")
-    return ("hybrid", "12-30 tok/s")
+            if weight_residency >= 0.40:
+                return ("hybrid", "22-42 tok/s" if spec_mode == "mtp" else "18-35 tok/s")
+            return ("hybrid", "6-14 tok/s")
+        return ("hybrid", "10-24 tok/s" if weight_residency >= 0.40 else "4-10 tok/s")
+    return ("hybrid", "10-22 tok/s" if weight_residency >= 0.65 else "3-10 tok/s")
 
 
 def _format_ctx_label(ctx: int) -> str:
@@ -1048,15 +1207,31 @@ def recommend_colabone_inference_plan(
         if (effective_engine != "seppia" or full_vram)
         else int(round(moe_total_mib))
     )
-    ple_fits_in_ram = (
-        True
-        if (effective_engine == "strata" and strata_needs_direct_ple)
-        else (
-            True
-            if (effective_engine != "seppia" or ple_mib <= 0 or eff_host_ram_mib <= 0)
-            else (eff_host_ram_mib - pinned_moe_mib - seppia_embed_pinned_mib >= ple_mib + 4096.0)
-        )
+    llama_spill_mib = (
+        max(0.0, float(estimated_vram_mib) - float(vram_free_mib))
+        if (vram_free_mib > 0 and estimated_vram_mib > 0)
+        else 0.0
     )
+    llama_host_ram_fits = (
+        True
+        if eff_host_ram_mib <= 0
+        else (llama_spill_mib + ple_mib + 2048.0 <= eff_host_ram_mib)
+    )
+    if effective_engine == "strata" and strata_needs_direct_ple:
+        ple_fits_in_ram = True
+    elif ple_mib <= 0 or eff_host_ram_mib <= 0:
+        ple_fits_in_ram = True
+    elif effective_engine == "seppia":
+        ple_fits_in_ram = eff_host_ram_mib - pinned_moe_mib - seppia_embed_pinned_mib >= ple_mib + 4096.0
+    else:
+        ple_fits_in_ram = llama_host_ram_fits
+
+    if profile["is_moe"]:
+        weight_residency = effective_moe_residency
+    elif full_vram or vram_free_mib <= 0 or primary_mib <= 0:
+        weight_residency = 1.0
+    else:
+        weight_residency = min(1.0, max(0.0, vram_free_mib - kv_mib - runtime_overhead_mib) / primary_mib)
     max_zero_eviction_ctx = _compute_max_zero_eviction_ctx(
         profile,
         usable_vram_mib,
@@ -1109,6 +1284,9 @@ def recommend_colabone_inference_plan(
             seppia_moe_residency=effective_moe_residency,
             seppia_ple_fits_in_ram=ple_fits_in_ram,
             strata_ple_direct=strata_needs_direct_ple,
+            primary_mib=primary_mib,
+            weight_residency=weight_residency,
+            host_ram_fits=llama_host_ram_fits,
         )
 
     if not effective_engine_available:
@@ -1469,6 +1647,7 @@ def recommend_colabone_inference_plan(
             "is_exl3": is_exl3,
             "has_native_mtp": profile["has_native_mtp"],
             "quantization": profile["quantization"],
+            "table_kind": profile["table_kind"],
             "primary_mib": round(primary_mib, 1),
             "ple_mib": round(ple_mib, 1),
             "total_mib": round(total_mib, 1),

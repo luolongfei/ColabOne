@@ -774,4 +774,184 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     );
     expect(exl3OnlyOnH100.all[0].recommended).toBe(false);
   });
+
+  it("splits DeepSeek-V4.1 Engram host-RAM tables, calibrates llama.cpp hybrid speeds by residency, and translates auxiliary load guard errors", () => {
+    const g4 = resolveColabOneGpuTarget("G4");
+    const gib = 1024 ** 3;
+
+    const dsXxsQ3: ColabOneAdvisorModelInput = {
+      name: "DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+      repo: "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+      filename: "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf",
+      format: "gguf",
+      size: Math.round(207.57 * gib),
+      shard_sizes: [
+        Math.round(0.01 * gib),
+        Math.round(0.42 * gib),
+        Math.round(78.68 * gib),
+        Math.round(35.26 * gib),
+        Math.round(34.72 * gib),
+        Math.round(34.23 * gib),
+        Math.round(24.25 * gib),
+      ],
+    };
+    const recXxsQ3 = recommendColabOneInferencePlan(dsXxsQ3, g4, null, {
+      context_length: 8192,
+    });
+    expect(recXxsQ3.model_profile.quantization).toBe("IQ2_XXS");
+    expect(recXxsQ3.model_profile.table_kind).toBe("engram");
+    expect(recXxsQ3.model_profile.has_native_mtp).toBe(false);
+    expect(recXxsQ3.speculative_mode).toBe("off");
+    expect(recXxsQ3.memory.host_ple_mib).toBeGreaterThan(79500);
+    expect(recXxsQ3.memory.host_ple_mib).toBeLessThan(81500);
+    expect(recXxsQ3.memory.active_weight_mib).toBeGreaterThan(130000);
+    expect(recXxsQ3.memory.active_weight_mib).toBeLessThan(133500);
+    expect(recXxsQ3.memory.ple_fits_in_ram).toBe(true);
+    expect(recXxsQ3.estimated_tps).toBe("18-35 tok/s");
+
+    const dsXsQ2: ColabOneAdvisorModelInput = {
+      name: "DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+      repo: "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+      filename: "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-Engram-Q2_K-00001-of-00007.gguf",
+      format: "gguf",
+      size: Math.round(229.18 * gib),
+      shard_sizes: [
+        Math.round(0.01 * gib),
+        Math.round(0.42 * gib),
+        Math.round(60.08 * gib),
+        Math.round(44.9 * gib),
+        Math.round(44.99 * gib),
+        Math.round(44.42 * gib),
+        Math.round(34.36 * gib),
+      ],
+    };
+    const recXsQ2 = recommendColabOneInferencePlan(dsXsQ2, g4, null, {
+      context_length: 8192,
+    });
+    expect(recXsQ2.model_profile.quantization).toBe("IQ2_XS");
+    expect(recXsQ2.memory.ple_fits_in_ram).toBe(true);
+    expect(recXsQ2.estimated_tps).toBe("10-22 tok/s");
+
+    const dsXsFull: ColabOneAdvisorModelInput = {
+      name: "DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+      repo: "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+      filename: "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00001-of-00007.gguf",
+      format: "gguf",
+      size: Math.round(272.1 * gib),
+      shard_sizes: [
+        Math.round(0.01 * gib),
+        Math.round(0.42 * gib),
+        Math.round(103.0 * gib),
+        Math.round(44.9 * gib),
+        Math.round(44.99 * gib),
+        Math.round(44.42 * gib),
+        Math.round(34.36 * gib),
+      ],
+    };
+    const recXsFull = recommendColabOneInferencePlan(dsXsFull, g4, null, {
+      context_length: 8192,
+    });
+    expect(recXsFull.memory.ple_fits_in_ram).toBe(false);
+    expect(recXsFull.estimated_tps).toBe("2-6 tok/s");
+
+    // DeepSeek-V4-Flash-0731 (284B, no Engram) must keep host_ple_mib == 0 even at Q8_0 (302 GiB) and BF16 (568 GiB)
+    for (const [quantName, sizeGib] of [
+      ["Q4_K_M", 145],
+      ["Q8_0", 302],
+      ["BF16", 568],
+    ] as const) {
+      const recV4_0731 = recommendColabOneInferencePlan(
+        {
+          name: `DeepSeek-V4-Flash-0731-${quantName}`,
+          repo: "unsloth/DeepSeek-V4-Flash-0731-GGUF",
+          filename: `DeepSeek-V4-Flash-0731-${quantName}-00001-of-00008.gguf`,
+          format: "gguf",
+          size: Math.round(sizeGib * gib),
+        },
+        g4,
+        null,
+        { context_length: 8192 },
+      );
+      expect(recV4_0731.memory.host_ple_mib).toBe(0);
+      expect(recV4_0731.model_profile.table_kind).toBe("");
+    }
+
+    // Ordinary English words containing "ple" (Simple/Apple) must NOT trigger is_ple_hybrid,
+    // and compact IQ sub-table suffixes (IQ4_NLPLE / IQ2_XXSEngram) strip cleanly.
+    const recSimple = recommendColabOneInferencePlan(
+      {
+        name: "Simple-Apple-Llama-70B-Q4_K_M",
+        repo: "community/Simple-Apple-Llama-70B-GGUF",
+        filename: "Simple-Apple-Llama-70B-Q4_K_M.gguf",
+        format: "gguf",
+        size: Math.round(42 * gib),
+      },
+      g4,
+      null,
+      { context_length: 8192 },
+    );
+    expect(recSimple.model_profile.is_ple_hybrid).toBe(false);
+
+    const recCompactPle = recommendColabOneInferencePlan(
+      {
+        name: "Qwen4-35B-A3B",
+        repo: "community/Qwen4-35B-A3B-GGUF",
+        filename: "UD-Q8_0/Qwen4-35B-A3B-Q6_K-IQ4_NLPLE.gguf",
+        format: "gguf",
+        size: Math.round(32 * gib),
+      },
+      g4,
+      null,
+      { context_length: 8192 },
+    );
+    expect(recCompactPle.model_profile.quantization).toBe("Q6_K");
+
+    const recCompactEngram = recommendColabOneInferencePlan(
+      {
+        name: "DeepSeek-V4.1-Flash",
+        repo: "community/DeepSeek-V4.1-GGUF",
+        filename: "DeepSeek-V4.1-IQ2_XXS-Q3_KEngram.gguf",
+        format: "gguf",
+        size: Math.round(207.57 * gib),
+      },
+      g4,
+      null,
+      { context_length: 8192 },
+    );
+    expect(recCompactEngram.memory.host_ple_mib).toBeGreaterThan(79500);
+    expect(recCompactEngram.memory.host_ple_mib).toBeLessThan(81500);
+
+    const recIq1Engram = recommendColabOneInferencePlan(
+      {
+        name: "DeepSeek-V4.1-Flash",
+        repo: "community/DeepSeek-V4.1-GGUF",
+        filename: "DeepSeek-V4.1-IQ2_XXS-Engram-IQ1_M.gguf",
+        format: "gguf",
+        size: Math.round(170 * gib),
+      },
+      g4,
+      null,
+      { context_length: 8192 },
+    );
+    expect(recIq1Engram.memory.host_ple_mib).toBeGreaterThan(42000);
+    expect(recIq1Engram.memory.host_ple_mib).toBeLessThan(44000);
+
+    // Auxiliary load guard message translates cleanly across all 6 locales (both Chinese label and legacy code)
+    const cjkRe = /[\u3400-\u9fff\uf900-\ufaff]/;
+    for (const auxErr of [
+      "该文件（DeepSeek-V4.1-Flash-1214-DSpark.gguf）属于辅助权重（投机草稿模型），不能作为主模型单独装载，请在模型列表中移除并改选完整主模型权重",
+      "该文件（DeepSeek-V4.1-Flash-1214-DSpark.gguf）属于辅助权重（drafter），不能作为主模型单独装载，请在模型列表中移除并改选完整主模型权重",
+    ]) {
+      for (const locale of ALL_LOCALES) {
+        const translated = translateColabOneBackendText(auxErr, locale);
+        expect(translated).toContain("DeepSeek-V4.1-Flash-1214-DSpark.gguf");
+        if (locale === "en-US" || locale === "ko-KR") {
+          expect(cjkRe.test(translated), `${locale}: ${translated}`).toBe(false);
+        }
+        if (locale === "en-US") {
+          expect(translated).toContain("speculative drafter");
+        }
+      }
+    }
+  });
 });

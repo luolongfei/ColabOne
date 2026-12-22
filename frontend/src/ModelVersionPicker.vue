@@ -27,6 +27,7 @@ import RuntimeParamPresets from "./RuntimeParamPresets.vue";
 import { colabOneOpenURL } from "./api";
 import {
   recommendColabOneInferencePlan,
+  scoreColabOneInferencePlanForVersionPicker,
   type ColabOneAdvisorModelInput,
 } from "./colabOneEngineAdvisor";
 import {
@@ -41,6 +42,7 @@ import {
   type ColabOneFileDiskState,
   type ColabOneGpuTarget,
   type ColabOneGpuTargetId,
+  type ColabOneHubCompanion,
   type ColabOneHubFile,
   type ColabOneVersionOption,
 } from "./modelCompatibility";
@@ -54,6 +56,7 @@ import type {
 const props = defineProps<{
   repo: string;
   files: ColabOneHubFile[];
+  companions?: ColabOneHubCompanion[];
   loading: boolean;
   error: string;
   actionError?: string;
@@ -146,14 +149,95 @@ function buildAdvisorInputForFile(
     filename: file.filename,
     format: isSafetensors ? "safetensors" : "gguf",
     size: file.size,
+    shard_sizes: file.shard_sizes,
     context_length: ctxLength,
   };
 }
 
-const plan = computed(() => {
-  const effectiveCtx = props.ready ? props.contextLength : 8192;
+const effectiveContextLength = computed(() =>
+  props.ready ? props.contextLength : 8192,
+);
+
+const effectiveContextLabel = computed(() => {
+  const ctx = effectiveContextLength.value;
+  return ctx >= 1048576 ? "1M" : `${Math.round(ctx / 1024)}K`;
+});
+
+function formatCompanionItem(c: ColabOneHubCompanion): string {
+  const fn = (c.filename || "").toLowerCase();
+  let label = "";
+  if (c.kind === "vision") {
+    label = t("models.pickerCompanionKindVision");
+  } else if (c.kind === "drafter") {
+    const tag = fn.includes("dspark")
+      ? "DSpark"
+      : fn.includes("dflash")
+        ? "DFlash"
+        : fn.includes("eagle")
+          ? "EAGLE"
+          : fn.includes("mtp")
+            ? "MTP"
+            : "";
+    label = tag
+      ? `${t("models.pickerCompanionKindDrafter")} (${tag})`
+      : t("models.pickerCompanionKindDrafter");
+  } else if (c.kind === "lora") {
+    label = t("models.pickerCompanionKindLora");
+  } else if (c.kind === "table") {
+    label = t("models.pickerCompanionKindTable");
+  } else if (c.kind === "patch") {
+    label = t("models.pickerCompanionKindPatch");
+  } else if (c.kind === "imatrix") {
+    label = t("models.pickerCompanionKindImatrix");
+  } else if (c.kind === "tokenizer") {
+    label = t("models.pickerCompanionKindTokenizer");
+  } else {
+    label = c.kind;
+  }
+  return c.count > 1 ? `${label} ×${c.count}` : label;
+}
+
+const companionSummaryText = computed(() => {
+  const list = props.companions || [];
+  if (!list.length) return "";
+  const totalCount = list.reduce((sum, item) => sum + Math.max(1, item.count || 1), 0);
+  const items = list.map(formatCompanionItem).join(" / ");
+  return t("models.pickerCompanionsSummary", { count: totalCount, items });
+});
+
+const advisorByFile = computed(() => {
+  const map = new Map<
+    string,
+    ReturnType<typeof recommendColabOneInferencePlan>
+  >();
+  if (isComfyOnly.value) return map;
+  const effectiveCtx = effectiveContextLength.value;
   const gpu = props.targetGpu;
   const rt = gpu.id === "CURRENT" ? props.runtime : null;
+  for (const file of props.files) {
+    if (!file.supported) continue;
+    map.set(
+      file.filename,
+      recommendColabOneInferencePlan(
+        buildAdvisorInputForFile(file, effectiveCtx),
+        gpu,
+        rt,
+        {
+          context_length: effectiveCtx,
+          engine: props.engine ?? "auto",
+          speculative_mode: props.speculativeMode ?? "auto",
+          kv_cache_mode: props.kvCacheMode ?? "auto",
+        },
+      ),
+    );
+  }
+  return map;
+});
+
+const plan = computed(() => {
+  const effectiveCtx = effectiveContextLength.value;
+  const gpu = props.targetGpu;
+  const map = advisorByFile.value;
   return planColabOneVersionOptions(
     props.files,
     gpu,
@@ -162,53 +246,18 @@ const plan = computed(() => {
     savedFilenames.value,
     isComfyOnly.value,
     fileDiskStates.value,
-    (file, ctx) => {
+    (file) => {
       if (!file.supported || file.size <= 0) return 0;
-      return recommendColabOneInferencePlan(
-        buildAdvisorInputForFile(file, ctx),
-        gpu,
-        rt,
-        {
-          context_length: ctx,
-          engine: props.engine ?? "auto",
-          speculative_mode: props.speculativeMode ?? "auto",
-          kv_cache_mode: props.kvCacheMode ?? "auto",
-        },
-      ).memory.estimated_vram_mib;
+      return map.get(file.filename)?.memory.estimated_vram_mib ?? 0;
     },
-    (file, ctx) => {
+    (file) => {
       if (!file.supported || file.size <= 0) return 0;
-      const rec = recommendColabOneInferencePlan(
-        buildAdvisorInputForFile(file, ctx),
-        gpu,
-        rt,
-        {
-          context_length: ctx,
-          engine: props.engine ?? "auto",
-          speculative_mode: props.speculativeMode ?? "auto",
-          kv_cache_mode: props.kvCacheMode ?? "auto",
-        },
-      );
-      const effCand = rec.candidates.find((c) => c.id === rec.effective_engine);
-      if (effCand && !effCand.available) return -100;
-      if (rec.warnings.length > 0) return -15;
-      if (rec.full_vram && rec.memory.seppia_fast_kernel && rec.memory.ple_fits_in_ram) {
-        return 30;
-      }
-      if (
-        rec.memory.ple_fits_in_ram &&
-        rec.memory.moe_residency_pct >= 80 &&
-        rec.memory.seppia_fast_kernel
-      ) {
-        return 18;
-      }
-      if (rec.memory.ple_fits_in_ram && rec.memory.moe_residency_pct >= 65) {
-        return 8;
-      }
-      if (!rec.memory.ple_fits_in_ram && rec.effective_engine === "seppia") {
-        return -15;
-      }
-      return 0;
+      const rec = map.get(file.filename);
+      return rec ? scoreColabOneInferencePlanForVersionPicker(rec) : 0;
+    },
+    (file) => {
+      if (!file.supported || file.size <= 0) return 0;
+      return map.get(file.filename)?.memory.host_ple_mib ?? 0;
     },
   );
 });
@@ -226,32 +275,11 @@ function buildAdvisorInputForOption(
 ): ColabOneAdvisorModelInput {
   return buildAdvisorInputForFile(
     opt.file,
-    props.ready ? props.contextLength : 8192,
+    effectiveContextLength.value,
   );
 }
 
-const optionEngineByFile = computed(() => {
-  const map = new Map<
-    string,
-    ReturnType<typeof recommendColabOneInferencePlan>
-  >();
-  if (isComfyOnly.value) return map;
-  const gpu = props.targetGpu;
-  const rt = gpu.id === "CURRENT" ? props.runtime : null;
-  for (const opt of visibleOptions.value) {
-    if (!opt.file.supported) continue;
-    map.set(
-      opt.file.filename,
-      recommendColabOneInferencePlan(buildAdvisorInputForOption(opt), gpu, rt, {
-        context_length: props.ready ? props.contextLength : 8192,
-        engine: props.engine ?? "auto",
-        speculative_mode: props.speculativeMode ?? "auto",
-        kv_cache_mode: props.kvCacheMode ?? "auto",
-      }),
-    );
-  }
-  return map;
-});
+const optionEngineByFile = advisorByFile;
 
 const selectedAdvisorInput = computed<ColabOneAdvisorModelInput | null>(() => {
   if (!selectedOption.value || isComfyOnly.value) return null;
@@ -306,13 +334,41 @@ const activeEvaluationGpu = computed(() =>
   props.ready && liveGpuTarget.value ? liveGpuTarget.value : props.targetGpu,
 );
 
+const activeSelectedAdvisor = computed(() => {
+  const sel = selectedOption.value;
+  if (!sel || !sel.file.supported || isComfyOnly.value) return null;
+  const evalGpu = activeEvaluationGpu.value;
+  if (evalGpu.id === props.targetGpu.id) {
+    return advisorByFile.value.get(sel.file.filename) ?? null;
+  }
+  return recommendColabOneInferencePlan(
+    buildAdvisorInputForOption(sel),
+    evalGpu,
+    evalGpu.id === "CURRENT" ? props.runtime : null,
+    {
+      context_length: effectiveContextLength.value,
+      engine: props.engine ?? "auto",
+      speculative_mode: props.speculativeMode ?? "auto",
+      kv_cache_mode: props.kvCacheMode ?? "auto",
+    },
+  );
+});
+
 const activeSelectedFit = computed(() => {
   if (!selectedOption.value) return null;
   if (props.ready && liveGpuTarget.value) {
+    const rec = activeSelectedAdvisor.value;
+    const estVramMib =
+      rec && rec.memory.estimated_vram_mib > 0
+        ? rec.memory.estimated_vram_mib
+        : selectedOption.value.fit.estimatedVramMib;
+    const hostTableGb =
+      rec && rec.memory.host_ple_mib > 0 ? rec.memory.host_ple_mib / 1024 : 0;
     return evaluateColabOneVramFit(
-      selectedOption.value.fit.estimatedVramMib,
+      estVramMib,
       liveGpuTarget.value,
       isComfyOnly.value,
+      hostTableGb,
     );
   }
   return selectedOption.value.fit;
@@ -339,10 +395,13 @@ const hybridNotice = computed<{
             }),
     };
   }
+  const selRec = activeSelectedAdvisor.value;
+  const selHostTableGb =
+    selRec && selRec.memory.host_ple_mib > 0 ? selRec.memory.host_ple_mib / 1024 : 0;
   return {
     type: "warning",
     message: t("models.pickerHeavyHybridAlert", {
-      gb: formatColabOneGb(fit.estimatedVramGb),
+      gb: formatColabOneGb(fit.estimatedVramGb + selHostTableGb),
       gpu: gpu.shortLabel,
       minGpu: fit.minGpu.label,
     }),
@@ -367,10 +426,10 @@ const diskNotice = computed<{
 } | null>(() => {
   const disk = activeSelectedDiskFit.value;
   if (!disk || !disk.detail) return null;
-  if (disk.status === "exceeds_vm") {
+  if (disk.insufficient) {
     return { type: "error", message: disk.detail };
   }
-  if (disk.status === "insufficient_live" || disk.status === "tight") {
+  if (disk.status === "tight") {
     return { type: "warning", message: disk.detail };
   }
   return null;
@@ -452,8 +511,8 @@ function fitTagColor(opt: ColabOneVersionOption): string {
 }
 
 function diskTagColor(opt: ColabOneVersionOption): string {
-  if (opt.disk.status === "exceeds_vm") return "error";
-  if (opt.disk.status === "insufficient_live" || opt.disk.status === "tight") {
+  if (opt.disk.insufficient) return "error";
+  if (opt.disk.status === "tight") {
     return "warning";
   }
   return "default";
@@ -629,10 +688,8 @@ async function openRepoHome() {
               <span
                 class="co-vc-disk"
                 :class="{
-                  'is-disk-danger': opt.disk.status === 'exceeds_vm',
-                  'is-disk-warn':
-                    opt.disk.status === 'insufficient_live' ||
-                    opt.disk.status === 'tight',
+                  'is-disk-danger': opt.disk.insufficient,
+                  'is-disk-warn': opt.disk.status === 'tight',
                 }"
               >
                 {{ t("models.pickerDiskLabel") }}
@@ -767,6 +824,15 @@ async function openRepoHome() {
         </AButton>
       </div>
 
+      <div
+        v-if="companionSummaryText"
+        class="co-vp-companions-hint"
+        role="note"
+      >
+        <PhInfo :size="13" class="co-vp-info-icon" />
+        <span>{{ companionSummaryText }}</span>
+      </div>
+
       <!-- Warning banner when all versions exceed target GPU disk capacity -->
       <div
         v-if="
@@ -889,6 +955,15 @@ async function openRepoHome() {
             </ATag>
 
             <ATag
+              v-if="opt.quant.tableLabel"
+              color="geekblue"
+              :bordered="false"
+              class="co-vc-quant"
+            >
+              {{ opt.quant.tableLabel }}
+            </ATag>
+
+            <ATag
               v-if="
                 opt.file.format === 'safetensors' ||
                 opt.file.filename.toLowerCase().endsWith('.safetensors')
@@ -967,10 +1042,8 @@ async function openRepoHome() {
             <span
               class="co-vc-size co-vc-disk"
               :class="{
-                'is-disk-danger': opt.disk.status === 'exceeds_vm',
-                'is-disk-warn':
-                  opt.disk.status === 'insufficient_live' ||
-                  opt.disk.status === 'tight',
+                'is-disk-danger': opt.disk.insufficient,
+                'is-disk-warn': opt.disk.status === 'tight',
               }"
             >
               {{ t("models.pickerDiskLabel") }}
@@ -1009,16 +1082,24 @@ async function openRepoHome() {
                   }}
                 </template>
               </template>
+              <template v-if="effectiveContextLength > 8192">
+                {{ " " }}{{ t("models.pickerCtxInline", { ctx: effectiveContextLabel }) }}
+              </template>
               <template
                 v-if="
                   (optionEngineByFile.get(opt.file.filename)?.memory.host_ple_mib || 0) > 0
                 "
               >{{ " " }}{{
-                  t("models.pickerHostPleInline", {
-                    gb: formatColabOneGb(
-                      optionEngineByFile.get(opt.file.filename)!.memory.host_ple_mib / 1024,
-                    ),
-                  })
+                  t(
+                    optionEngineByFile.get(opt.file.filename)?.model_profile.table_kind === "engram"
+                      ? "models.pickerHostEngramInline"
+                      : "models.pickerHostPleInline",
+                    {
+                      gb: formatColabOneGb(
+                        optionEngineByFile.get(opt.file.filename)!.memory.host_ple_mib / 1024,
+                      ),
+                    },
+                  )
                 }}</template>
             </span>
             <span class="co-sep-dot">·</span>
@@ -1035,13 +1116,12 @@ async function openRepoHome() {
             <span
               class="co-vc-desc"
               :class="{
-                'is-danger': opt.disk.status === 'exceeds_vm' && !opt.disabled,
+                'is-danger': opt.disk.insufficient && !opt.disabled,
                 'is-warn':
-                  (opt.disk.status === 'insufficient_live' ||
-                    opt.fit.status === 'tight' ||
+                  (opt.fit.status === 'tight' ||
                     opt.fit.status === 'heavy_hybrid') &&
                   !opt.disabled &&
-                  opt.disk.status !== 'exceeds_vm',
+                  !opt.disk.insufficient,
                 'is-hybrid-note':
                   opt.fit.status === 'hybrid' &&
                   !opt.disk.insufficient &&
@@ -1103,13 +1183,18 @@ async function openRepoHome() {
           <ATag color="blue" :bordered="false">
             {{ selectedOption.quant.code }}
           </ATag>
+          <ATag
+            v-if="selectedOption.quant.tableLabel"
+            color="geekblue"
+            :bordered="false"
+          >
+            {{ selectedOption.quant.tableLabel }}
+          </ATag>
           <span
             class="co-tabular"
             :class="{
-              'is-disk-danger': activeSelectedDiskFit?.status === 'exceeds_vm',
-              'is-disk-warn':
-                activeSelectedDiskFit?.status === 'insufficient_live' ||
-                activeSelectedDiskFit?.status === 'tight',
+              'is-disk-danger': !!activeSelectedDiskFit?.insufficient,
+              'is-disk-warn': activeSelectedDiskFit?.status === 'tight',
             }"
           >
             {{ t("models.pickerDiskLabel") }}
@@ -1145,9 +1230,26 @@ async function openRepoHome() {
           <span class="co-tabular">
             {{
               t("models.estimatedVram", {
-                gb: formatColabOneGb(selectedOption.fit.estimatedVramGb),
+                gb: formatColabOneGb(
+                  (activeSelectedFit ?? selectedOption.fit).estimatedVramGb,
+                ),
               })
-            }}
+            }}<template v-if="effectiveContextLength > 8192">{{ " " }}{{
+                t("models.pickerCtxInline", { ctx: effectiveContextLabel })
+              }}</template><template
+              v-if="(activeSelectedAdvisor?.memory.host_ple_mib || 0) > 0"
+            >{{ " " }}{{
+                t(
+                  activeSelectedAdvisor?.model_profile.table_kind === "engram"
+                    ? "models.pickerHostEngramInline"
+                    : "models.pickerHostPleInline",
+                  {
+                    gb: formatColabOneGb(
+                      activeSelectedAdvisor!.memory.host_ple_mib / 1024,
+                    ),
+                  },
+                )
+              }}</template>
           </span>
           <ATag
             v-if="savedTag(selectedOption.file.filename)"
@@ -1319,11 +1421,20 @@ async function openRepoHome() {
       </ASpace>
     </template>
 
-    <AEmpty
-      v-else
-      :description="t('models.pickerNoGguf')"
-      class="co-picker-empty"
-    />
+    <template v-else>
+      <div
+        v-if="companionSummaryText"
+        class="co-vp-companions-hint"
+        role="note"
+      >
+        <PhInfo :size="13" class="co-vp-info-icon" />
+        <span>{{ companionSummaryText }}</span>
+      </div>
+      <AEmpty
+        :description="t('models.pickerNoGguf')"
+        class="co-picker-empty"
+      />
+    </template>
   </div>
 </template>
 
@@ -1418,7 +1529,20 @@ async function openRepoHome() {
 .co-summary-meta .is-disk-danger,
 .co-summary-meta .is-disk-danger strong,
 .co-vc-desc.is-danger {
-  color: var(--co-danger, #cf1322);
+  color: var(--co-danger-text, var(--co-danger, #cf1322));
+}
+
+.co-vp-companions-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--co-subtle);
+  border: 1px solid var(--co-border-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--co-secondary-text);
 }
 
 .co-vp-hybrid-banner {

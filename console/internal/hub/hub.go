@@ -168,18 +168,34 @@ var (
 	quantPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)^(UD-(?:IQ|Q|TQ)\d[A-Za-z0-9_]*)(?:$|[^A-Za-z0-9])`),
 		regexp.MustCompile(`(?i)^((?:IQ|Q|TQ)\d(?:_[01K](?:_[A-Za-z0-9]+)?|_[A-Za-z]{1,4}))(?:$|[^A-Za-z0-9])`),
-		regexp.MustCompile(`(?i)^(MXFP4(?:_MOE)?|FP8(?:_E4M3(?:FN)?|_E5M2)?|BF16|F16|F32)(?:$|[^A-Za-z0-9])`),
+		regexp.MustCompile(`(?i)^(EXL3|NVFP4|MXFP4(?:_MOE)?|MXFP8|FP8(?:_E4M3(?:FN)?|_E5M2)?|BF16|F16|F32)(?:$|[^A-Za-z0-9])`),
 		regexp.MustCompile(`(?i)^(Q[2-8])(?:$|[^A-Za-z0-9])`),
 	}
+	subTableQuantPrefixRe = regexp.MustCompile(
+		`(?i)(?:^|[._-])(?:engram|ple|ngram)[._-](?:(?:ud[-_])?(?:iq|q|tq)\d(?:_[01k](?:_[a-z0-9]+)?|_[a-z]{1,4})?|mxfp[48]|nvfp4|fp8(?:_e4m3(?:fn)?|_e5m2)?|bf16|f16|f32|q[2-8])($|[^a-z0-9])`,
+	)
+	subTableQuantCompactRe = regexp.MustCompile(
+		`(?i)(?:^|[._-])(?:(?:iq|q|tq)\d(?:_[01k](?:_[a-z0-9]+)?|_[a-z]{1,4})?|bf16|f16|f32|fp8|mxfp[48]|nvfp4|q[2-8])(?:ple|engram|ngram)($|[^a-z0-9])`,
+	)
 
-	ggufSuffixRe    = regexp.MustCompile(`(?i)(?:-\d{5}-of-\d{5})?\.gguf$`)
-	auxProjectorRe  = regexp.MustCompile(`(?:^|[._-])(?:mmproj|projector|vision[-_]?proj)(?:[._-]|\.gguf$)`)
-	auxImatrixPreRe = regexp.MustCompile(`^imatrix(?:[._\d-]|\.gguf$)`)
-	auxImatrixSufRe = regexp.MustCompile(`[._-]imatrix(?:[._-]?(?:micro\d*|v\d+))?\.gguf$`)
-	auxVocabRe      = regexp.MustCompile(`^(?:vocab|tokenizer|adapter)(?:[._-]|\.gguf$)`)
-	auxLoraRe       = regexp.MustCompile(`[._-]lora\.gguf$`)
-	auxDrafterPreRe = regexp.MustCompile(`^(?:mtp|dflash\d*)(?:[._-]|\.gguf$)`)
-	auxPLETokenRe   = regexp.MustCompile(`(?:^|[._-])ple(?:[._-]|\.gguf$)`)
+	ggufSuffixRe     = regexp.MustCompile(`(?i)(?:[-_]\d{5}-of-\d{5})?\.gguf$`)
+	auxProjectorRe   = regexp.MustCompile(`(?:^|[._-])(?:mmproj|projector|vision[-_]?proj)(?:[._-]|\.gguf$)`)
+	auxImatrixPreRe  = regexp.MustCompile(`^imatrix(?:[._\d-]|\.gguf$)`)
+	auxImatrixSufRe  = regexp.MustCompile(`[._-]imatrix(?:[._-]?(?:micro\d*|v\d+))?\.gguf$`)
+	auxVocabRe       = regexp.MustCompile(`^(?:vocab|tokenizer)(?:[._-]|\.gguf$)`)
+	auxAdapterHeadRe = regexp.MustCompile(`^adapter(?:[._-]|\.gguf$)`)
+	auxLoraRe        = regexp.MustCompile(`[._-]lora(?:[._-][a-z0-9_]+)*\.gguf$`)
+	auxDrafterDirRe  = regexp.MustCompile(`^(?:dspark|dflash\d*|eagle\d*|draft|drafter|mtp)(?:[._-]|$)`)
+	auxDrafterPreRe  = regexp.MustCompile(`^(?:mtp|dflash\d*|dspark|eagle\d*|draft|drafter)(?:[._-]|\.gguf$)`)
+	auxDrafterTokRe  = regexp.MustCompile(`(?:^|[._-])(?:dspark|dflash\d*|eagle\d*|drafter)(?:[._-]|\.gguf$)`)
+	auxDrafterSufRe  = regexp.MustCompile(`[._-](?:draft|mtp)\.gguf$`)
+	auxPatchDirRe    = regexp.MustCompile(`^patch(?:es)?(?:[._-]|$)`)
+	auxPatchPreRe    = regexp.MustCompile(`^patch[._-]`)
+	auxPatchSufRe    = regexp.MustCompile(`[._-]patch(?:[._-][a-z0-9_]+)*\.gguf$`)
+	auxPLEPreRe      = regexp.MustCompile(`^ple(?:[._-]|\.gguf$)`)
+	auxPLETokenRe    = regexp.MustCompile(`(?:^|[._-])ple(?:[._-]|\.gguf$)`)
+	auxEngramPreRe   = regexp.MustCompile(`^engram(?:[._-]|\.gguf$)`)
+	auxEngramSufRe   = regexp.MustCompile(`[._-]engram(?:[._-][a-z0-9_]+)*\.gguf$`)
 
 	repoRe           = regexp.MustCompile(`^[\w.-]+/[\w.-]+$`)
 	collectionPartRe = regexp.MustCompile(`^[\w.-]+$`)
@@ -193,7 +209,7 @@ var (
 		".json", ".txt", ".model", ".jinja", ".tiktoken", ".vocab", ".bpe", ".py",
 	}
 	safetensorsIgnorePrefixes = []string{"readme", "license", "notice", ".git"}
-	safetensorsAuxWeightRe    = regexp.MustCompile(`(?i)(?:^|[._-])(?:mmproj|projector|vision[-_]?proj|adapter)`)
+	safetensorsAuxWeightRe = regexp.MustCompile(`(?i)(?:^|[._-])(?:mmproj|projector|vision[-_]?proj|adapter|lora|dspark|dflash\d*|eagle\d*|drafter|draft|mtp)(?:[._-]|\.safetensors$)`)
 	safetensorsQuantMatchers  = []struct {
 		label   string
 		pattern *regexp.Regexp
@@ -278,25 +294,34 @@ type ColabOneHubSearchResult struct {
 
 // ColabOneHubFile describes a runnable GGUF or Safetensors artifact (single file or grouped shards).
 type ColabOneHubFile struct {
-	Filename     string `json:"filename"`
-	Format       string `json:"format,omitempty"`
-	Size         int64  `json:"size"`
-	Shards       int    `json:"shards"`
-	Quantization string `json:"quantization"`
-	Supported    bool   `json:"supported"`
-	Reason       string `json:"reason"`
+	Filename     string  `json:"filename"`
+	Format       string  `json:"format,omitempty"`
+	Size         int64   `json:"size"`
+	Shards       int     `json:"shards"`
+	ShardSizes   []int64 `json:"shard_sizes,omitempty"`
+	Quantization string  `json:"quantization"`
+	Supported    bool    `json:"supported"`
+	Reason       string  `json:"reason"`
+}
+
+// ColabOneHubCompanion summarizes non-standalone companion artifacts filtered out of the main model list.
+type ColabOneHubCompanion struct {
+	Kind     string `json:"kind"`
+	Count    int    `json:"count"`
+	Filename string `json:"filename,omitempty"`
 }
 
 // ColabOneHubModelFiles describes pinned commit metadata and runnable GGUF files of a repo.
 type ColabOneHubModelFiles struct {
-	Repo      string            `json:"repo"`
-	Revision  string            `json:"revision"`
-	Pipeline  string            `json:"pipeline"`
-	Modality  string            `json:"modality"`
-	ComfyOnly bool              `json:"comfy_only"`
-	Family    string            `json:"family"`
-	Params    string            `json:"params"`
-	Files     []ColabOneHubFile `json:"files"`
+	Repo       string                 `json:"repo"`
+	Revision   string                 `json:"revision"`
+	Pipeline   string                 `json:"pipeline"`
+	Modality   string                 `json:"modality"`
+	ComfyOnly  bool                   `json:"comfy_only"`
+	Family     string                 `json:"family"`
+	Params     string                 `json:"params"`
+	Files      []ColabOneHubFile      `json:"files"`
+	Companions []ColabOneHubCompanion `json:"companions,omitempty"`
 }
 
 // ColabOneHubClient queries Hugging Face Hub metadata APIs.
@@ -357,13 +382,36 @@ func colabOneHubCheckRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
+func stripSubTableQuantClauses(stem string) string {
+	cleaned := stem
+	for i := 0; i < 4; i++ {
+		next := subTableQuantPrefixRe.ReplaceAllString(cleaned, "$1")
+		next = subTableQuantCompactRe.ReplaceAllString(next, "$1")
+		if next == cleaned {
+			break
+		}
+		cleaned = next
+	}
+	return cleaned
+}
+
+func matchQuantPatterns(text string) string {
+	for _, pattern := range quantPatterns {
+		if last := findLastQuantMatch(pattern, text); last != "" {
+			return strings.ToUpper(last)
+		}
+	}
+	return ""
+}
+
 // ExtractQuantization extracts a normalized GGUF quantization label from a filename
-// or its parent directory path.
+// or its parent directory path. Sub-table quantization suffixes (e.g. -Engram-Q3_K,
+// -BF16PLE) are ignored when a primary backbone quantization is present.
 func ExtractQuantization(path string) string {
 	if path == "" {
 		return "GGUF"
 	}
-	rawParts := strings.Split(path, "/")
+	rawParts := strings.Split(strings.ReplaceAll(path, "\\", "/"), "/")
 	parts := make([]string, 0, len(rawParts))
 	for _, p := range rawParts {
 		if p != "" {
@@ -374,51 +422,121 @@ func ExtractQuantization(path string) string {
 		return "GGUF"
 	}
 	base := ggufSuffixRe.ReplaceAllString(parts[len(parts)-1], "")
-	candidates := make([]string, 0, 2)
-	candidates = append(candidates, base)
-	if len(parts) > 1 {
-		candidates = append(candidates, strings.Join(parts[:len(parts)-1], "/"))
+	stripped := stripSubTableQuantClauses(base)
+	if stripped != base {
+		if q := matchQuantPatterns(stripped); q != "" {
+			return q
+		}
 	}
-	for _, text := range candidates {
-		for _, pattern := range quantPatterns {
-			if last := findLastQuantMatch(pattern, text); last != "" {
-				return strings.ToUpper(last)
+	if q := matchQuantPatterns(base); q != "" {
+		return q
+	}
+	if len(parts) > 1 {
+		parent := strings.Join(parts[:len(parts)-1], "/")
+		strippedParent := stripSubTableQuantClauses(parent)
+		if strippedParent != parent {
+			if q := matchQuantPatterns(strippedParent); q != "" {
+				return q
 			}
+		}
+		if q := matchQuantPatterns(parent); q != "" {
+			return q
 		}
 	}
 	return "GGUF"
 }
 
-// IsAuxiliaryGGUF returns true for non-runnable auxiliary GGUF artifacts
-// (mmproj, projector, vision_proj, imatrix calibration files, vocab, tokenizer, adapter, lora,
-// standalone MTP/DFlash speculative drafters, and standalone PLE sidecar tables).
-func IsAuxiliaryGGUF(path string) bool {
-	base := strings.ToLower(lastSlashSegment(path))
-	if auxProjectorRe.MatchString(base) {
-		return true
+// ClassifyAuxiliaryGGUF returns a non-empty companion kind ("vision", "drafter", "lora",
+// "patch", "imatrix", "tokenizer", "table") for non-runnable auxiliary GGUF artifacts,
+// or "" for runnable main model weights.
+func ClassifyAuxiliaryGGUF(path string) string {
+	rawParts := strings.Split(strings.ToLower(strings.ReplaceAll(path, "\\", "/")), "/")
+	parts := make([]string, 0, len(rawParts))
+	for _, seg := range rawParts {
+		if seg != "" {
+			parts = append(parts, seg)
+		}
 	}
+	if len(parts) == 0 {
+		return ""
+	}
+	dirs := parts[:len(parts)-1]
+	base := parts[len(parts)-1]
+
+	if auxProjectorRe.MatchString(base) {
+		return "vision"
+	}
+	for _, d := range dirs {
+		if d == "vision" || d == "mmproj" {
+			return "vision"
+		}
+	}
+
+	for _, d := range dirs {
+		if auxDrafterDirRe.MatchString(d) {
+			return "drafter"
+		}
+	}
+	if auxDrafterPreRe.MatchString(base) || auxDrafterTokRe.MatchString(base) || auxDrafterSufRe.MatchString(base) {
+		return "drafter"
+	}
+
+	for _, d := range dirs {
+		if d == "lora" || d == "loras" || d == "adapter" || d == "adapters" {
+			return "lora"
+		}
+	}
+	if auxAdapterHeadRe.MatchString(base) || auxLoraRe.MatchString(base) {
+		return "lora"
+	}
+
+	for _, d := range dirs {
+		if auxPatchDirRe.MatchString(d) {
+			return "patch"
+		}
+	}
+	if auxPatchPreRe.MatchString(base) || auxPatchSufRe.MatchString(base) {
+		return "patch"
+	}
+
 	if auxImatrixPreRe.MatchString(base) {
-		return true
+		return "imatrix"
 	}
 	if auxImatrixSufRe.MatchString(base) {
 		stem := strings.TrimSuffix(base, ".gguf")
 		if ExtractQuantization(stem) == "GGUF" {
-			return true
+			return "imatrix"
 		}
 	}
+
 	if auxVocabRe.MatchString(base) {
-		return true
+		return "tokenizer"
 	}
-	if auxLoraRe.MatchString(base) {
-		return true
+
+	for _, d := range dirs {
+		if d == "engram" || d == "engrams" || d == "ple" {
+			return "table"
+		}
 	}
-	if auxDrafterPreRe.MatchString(base) {
-		return true
+	if auxPLEPreRe.MatchString(base) || auxEngramPreRe.MatchString(base) {
+		return "table"
 	}
-	if auxPLETokenRe.MatchString(base) {
-		return true
+	if auxPLETokenRe.MatchString(base) || auxEngramSufRe.MatchString(base) {
+		stem := ggufSuffixRe.ReplaceAllString(base, "")
+		stripped := stripSubTableQuantClauses(stem)
+		if matchQuantPatterns(stripped) == "" {
+			return "table"
+		}
 	}
-	return false
+	return ""
+}
+
+// IsAuxiliaryGGUF returns true for non-runnable auxiliary GGUF artifacts
+// (mmproj, projector, vision_proj, imatrix calibration files, vocab, tokenizer, adapter, lora,
+// binary patches, standalone MTP/DFlash/DSpark/EAGLE/draft speculative drafters, and standalone
+// PLE/Engram sidecar tables).
+func IsAuxiliaryGGUF(path string) bool {
+	return ClassifyAuxiliaryGGUF(path) != ""
 }
 
 // ParseCollectionQuery parses a Hugging Face collection URL or collections/<owner>/<slug> shorthand.
@@ -1149,13 +1267,49 @@ func (c *ColabOneHubClient) ModelFiles(
 		}
 	}
 
-	files := make([]ColabOneHubFile, 0, len(siblings))
+	type ggufCandidate struct {
+		file        ColabOneHubFile
+		fingerprint string
+		baseLower   string
+	}
+	var ggufCandidates []ggufCandidate
+	companionCounts := make(map[string]int)
+	companionSample := make(map[string]string)
+	seenCompanionMirror := make(map[string]struct{})
+	recordCompanion := func(kind, filename string) {
+		switch kind {
+		case "vision", "drafter", "lora", "table", "patch":
+		default:
+			return
+		}
+		prev, exists := companionSample[kind]
+		if !exists || len(filename) < len(prev) || (len(filename) == len(prev) && filename < prev) {
+			companionSample[kind] = filename
+		}
+		if sib := siblings[filename]; sib != nil {
+			if rawLFS, ok := sib["lfs"].(map[string]any); ok {
+				if sha, ok := rawLFS["sha256"].(string); ok && sha256Re.MatchString(sha) {
+					mirrorKey := kind + "|" + strings.ToLower(lastSlashSegment(filename)) + "|" + strings.ToLower(sha)
+					if _, dup := seenCompanionMirror[mirrorKey]; dup {
+						return
+					}
+					seenCompanionMirror[mirrorKey] = struct{}{}
+				}
+			}
+		}
+		companionCounts[kind]++
+	}
+
 	for name := range siblings {
-		if !strings.HasSuffix(strings.ToLower(name), ".gguf") || IsAuxiliaryGGUF(name) {
+		if !strings.HasSuffix(strings.ToLower(name), ".gguf") {
 			continue
 		}
 		match := splitGGUFRe.FindStringSubmatch(name)
 		if match != nil && match[2] != "00001" {
+			continue
+		}
+		if auxKind := ClassifyAuxiliaryGGUF(name); auxKind != "" {
+			recordCompanion(auxKind, name)
 			continue
 		}
 		count := 1
@@ -1181,6 +1335,12 @@ func (c *ColabOneHubClient) ModelFiles(
 
 		supported := count > 0 && count <= maxGGUFShards
 		var totalSize int64
+		var shardSizes []int64
+		var shardSHAs []string
+		if len(group) > 1 {
+			shardSizes = make([]int64, 0, len(group))
+		}
+		shardSHAs = make([]string, 0, len(group))
 		for _, path := range group {
 			var lfs map[string]any
 			if sib := siblings[path]; sib != nil {
@@ -1196,26 +1356,68 @@ func (c *ColabOneHubClient) ModelFiles(
 				} else {
 					totalSize += size
 				}
+				if len(group) > 1 {
+					shardSizes = append(shardSizes, size)
+				}
 			}
 			sha, shaOK := lfs["sha256"].(string)
 			if !sizeOK || !shaOK || !sha256Re.MatchString(sha) {
 				supported = false
+			} else {
+				shardSHAs = append(shardSHAs, strings.ToLower(sha))
 			}
 		}
 
 		reason := ""
 		if !supported {
 			reason = missingMetaReason
+			shardSizes = nil
 		}
-		files = append(files, ColabOneHubFile{
-			Filename:     name,
-			Format:       "gguf",
-			Size:         totalSize,
-			Shards:       count,
-			Quantization: ExtractQuantization(name),
-			Supported:    supported,
-			Reason:       reason,
+		fp := ""
+		if supported && len(shardSHAs) == len(group) && len(shardSHAs) > 0 {
+			fp = strings.Join(shardSHAs, ",")
+		}
+		ggufCandidates = append(ggufCandidates, ggufCandidate{
+			file: ColabOneHubFile{
+				Filename:     name,
+				Format:       "gguf",
+				Size:         totalSize,
+				Shards:       count,
+				ShardSizes:   shardSizes,
+				Quantization: ExtractQuantization(name),
+				Supported:    supported,
+				Reason:       reason,
+			},
+			fingerprint: fp,
+			baseLower:   strings.ToLower(lastSlashSegment(name)),
 		})
+	}
+
+	// Deduplicate mirrored GGUF builds that share the exact same basename and ordered shard SHA-256s
+	// (e.g. root Q2_K-Fast shards mirrored inside a Q2_K-Fast/ subfolder), preferring the canonical
+	// shallower / shorter path.
+	sort.Slice(ggufCandidates, func(i, j int) bool {
+		di := strings.Count(ggufCandidates[i].file.Filename, "/")
+		dj := strings.Count(ggufCandidates[j].file.Filename, "/")
+		if di != dj {
+			return di < dj
+		}
+		if len(ggufCandidates[i].file.Filename) != len(ggufCandidates[j].file.Filename) {
+			return len(ggufCandidates[i].file.Filename) < len(ggufCandidates[j].file.Filename)
+		}
+		return ggufCandidates[i].file.Filename < ggufCandidates[j].file.Filename
+	})
+	files := make([]ColabOneHubFile, 0, len(ggufCandidates))
+	seenMirror := make(map[string]struct{}, len(ggufCandidates))
+	for _, cand := range ggufCandidates {
+		if cand.fingerprint != "" {
+			mirrorKey := cand.baseLower + "|" + cand.fingerprint
+			if _, dup := seenMirror[mirrorKey]; dup {
+				continue
+			}
+			seenMirror[mirrorKey] = struct{}{}
+		}
+		files = append(files, cand.file)
 	}
 
 	if itemModality != "image" && itemModality != "video" {
@@ -1224,6 +1426,10 @@ func (c *ColabOneHubClient) ModelFiles(
 			totalFileCount := len(stWeights) + len(stConfigs)
 			stSupported := totalFileCount > 0 && totalFileCount <= maxGGUFShards
 			var stTotalSize int64
+			var stShardSizes []int64
+			if len(stWeights) > 1 {
+				stShardSizes = make([]int64, 0, len(stWeights))
+			}
 			for _, wpath := range stWeights {
 				var lfs map[string]any
 				if sib := siblings[wpath]; sib != nil {
@@ -1239,6 +1445,9 @@ func (c *ColabOneHubClient) ModelFiles(
 						stTotalSize = math.MaxInt64
 					} else {
 						stTotalSize += size
+					}
+					if len(stWeights) > 1 {
+						stShardSizes = append(stShardSizes, size)
 					}
 				} else {
 					stSupported = false
@@ -1269,6 +1478,7 @@ func (c *ColabOneHubClient) ModelFiles(
 			}
 			stReason := ""
 			if !stSupported {
+				stShardSizes = nil
 				if totalFileCount > maxGGUFShards {
 					stReason = "模型文件数量超过 128 个上限"
 				} else {
@@ -1280,6 +1490,7 @@ func (c *ColabOneHubClient) ModelFiles(
 				Format:       "safetensors",
 				Size:         stTotalSize,
 				Shards:       len(stWeights),
+				ShardSizes:   stShardSizes,
 				Quantization: InferSafetensorsQuantization(repo, stWeights[0]),
 				Supported:    stSupported,
 				Reason:       stReason,
@@ -1294,15 +1505,27 @@ func (c *ColabOneHubClient) ModelFiles(
 		return files[i].Filename < files[j].Filename
 	})
 
+	var companions []ColabOneHubCompanion
+	for _, kind := range []string{"vision", "drafter", "lora", "table", "patch"} {
+		if cnt := companionCounts[kind]; cnt > 0 {
+			companions = append(companions, ColabOneHubCompanion{
+				Kind:     kind,
+				Count:    cnt,
+				Filename: companionSample[kind],
+			})
+		}
+	}
+
 	return &ColabOneHubModelFiles{
-		Repo:      repo,
-		Revision:  revision,
-		Pipeline:  pipeline,
-		Modality:  itemModality,
-		ComfyOnly: itemModality == "image" || itemModality == "video",
-		Family:    InferFamily(repo),
-		Params:    InferParams(repo),
-		Files:     files,
+		Repo:       repo,
+		Revision:   revision,
+		Pipeline:   pipeline,
+		Modality:   itemModality,
+		ComfyOnly:  itemModality == "image" || itemModality == "video",
+		Family:     InferFamily(repo),
+		Params:     InferParams(repo),
+		Files:      files,
+		Companions: companions,
 	}, nil
 }
 
