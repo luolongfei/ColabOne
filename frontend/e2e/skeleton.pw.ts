@@ -300,6 +300,13 @@ for (const theme of ["light", "dark"] as const) {
 
     await expect(page.locator(".co-topbar-sk")).toHaveCount(0);
     await expect(page.locator(".co-device-sk-title")).toHaveCount(0);
+    await expect(page.locator(".co-device-controls")).not.toHaveAttribute(
+      "aria-hidden",
+      "true",
+    );
+    await expect(
+      page.getByRole("button", { name: "启动 GPU", exact: true }),
+    ).toBeVisible();
     await expect(page.locator(".co-setup-callout")).toHaveCount(0);
     // Billing bar & card remain in hydrating skeleton state until account profile returns
     await expect(page.locator(".co-billing-strip.is-loading")).toBeVisible();

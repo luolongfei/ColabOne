@@ -8135,7 +8135,11 @@ onUnmounted(() => {
               <div class="co-device-hero-grid">
                 <!-- Primary GPU Control Card -->
                 <ACard class="co-device-card co-device-panel">
-                <template v-if="!snapshotLoaded">
+                <div
+                  v-if="!snapshotLoaded"
+                  key="device-card-skeleton"
+                  class="co-device-card-content"
+                >
                   <div
                     class="co-device-head co-device-title"
                     role="status"
@@ -8220,9 +8224,13 @@ onUnmounted(() => {
                       />
                     </div>
                   </div>
-                </template>
+                </div>
 
-                <template v-else>
+                <div
+                  v-else
+                  key="device-card-content"
+                  class="co-device-card-content"
+                >
                 <div class="co-device-head co-device-title co-sk-reveal">
                   <div
                     class="co-device-icon"
@@ -9102,7 +9110,7 @@ onUnmounted(() => {
                     </ASpace>
                   </div>
                 </div>
-                </template>
+                </div>
               </ACard>
 
               <!-- Billing Card -->
@@ -13797,6 +13805,13 @@ onUnmounted(() => {
     flex: 1;
     display: flex;
     flex-direction: column;
+  }
+
+  .co-device-hero-grid > .co-device-card .co-device-card-content {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
   }
 
   .co-device-hero-grid > .co-billing-card-wrap :deep(.co-billing-card .ant-card-body) {
