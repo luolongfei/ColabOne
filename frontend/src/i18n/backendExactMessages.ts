@@ -3482,6 +3482,22 @@ export const EXACT_MESSAGES: Record<string, ColabOneLocaleTable> = {
     "GPU 推論カーネルをウォームアップ中",
     "GPU 추론 커널을 예열하는 중",
   ),
+  "正在预热模型权重至内存缓存": row(
+    "正在预热模型权重至内存缓存",
+    "Pre-warming model weights into host memory cache",
+    "正在預熱模型權重至記憶體快取",
+    "正在預熱模型權重至記憶體快取",
+    "モデルウェイトをホストメモリキャッシュへプリウォーム中",
+    "모델 가중치를 호스트 메모리 캐시로 예열하는 중",
+  ),
+  "正在预热前缀缓存合并内核（RadixAttention / FlashInfer）": row(
+    "正在预热前缀缓存合并内核（RadixAttention / FlashInfer）",
+    "Warming up prefix-cache merge kernels (RadixAttention / FlashInfer)",
+    "正在預熱前綴快取合併核心（RadixAttention / FlashInfer）",
+    "正在預熱前綴快取合併內核（RadixAttention / FlashInfer）",
+    "プレフィックスキャッシュ統合カーネルをウォームアップ中（RadixAttention / FlashInfer）",
+    "프리픽스 캐시 병합 커널을 예열하는 중 (RadixAttention / FlashInfer)",
+  ),
   "正在预热远端 CUDA 推理内核，避免首次 API 调用超时": row(
     "正在预热远端 CUDA 推理内核，避免首次 API 调用超时",
     "Warming up remote CUDA kernels to prevent first-request API timeout",

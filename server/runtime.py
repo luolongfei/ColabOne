@@ -4,11 +4,13 @@ CUDA deployment adapted from colab-gpu-llm-service (MIT; see third_party).
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import gc
 import hashlib
 import inspect
 import json
+import mmap
 import os
 import re
 import shutil
@@ -85,6 +87,221 @@ from server.download import (
 
 
 _UNSET = object()
+
+_COLABONE_PAGE_CACHE_MIN_FILE_BYTES = 16 * 1024 * 1024
+_COLABONE_PAGE_CACHE_WINDOW_BYTES = 64 * 1024 * 1024
+_COLABONE_PAGE_CACHE_READ_CHUNK_BYTES = 8 * 1024 * 1024
+_COLABONE_PAGE_CACHE_WILLNEED_BYTES = 32 * 1024 * 1024
+_COLABONE_PAGE_CACHE_MERGE_GAP_BYTES = 256 * 1024
+_COLABONE_PAGE_CACHE_MAX_SECONDS = 240.0
+_MINCORE_LSB_TABLE = bytes(b & 1 for b in range(256))
+_LINUX_MINCORE_LOCK = threading.Lock()
+_LINUX_MINCORE_BINDING: object = _UNSET
+
+_WARMUP_SEED_BLOCKS: tuple[str, ...] = (
+    (
+        "Section {idx} [Systems Architecture]: "
+        "Distributed inference gateways balance prompt prefill latency, KV-cache residency, "
+        "and speculative verification throughput across heterogeneous CUDA compute capabilities "
+        "(sm_75, sm_80, sm_86, sm_89, sm_90, sm_120). Memory-mapped weight shards avoid duplicate "
+        "heap allocations while sequential OS page-cache warming prevents random disk page faults."
+    ),
+    (
+        "第 {idx} 节【推理调度说明】：大模型对外 API 在完成远端权重装载后，需要预先激活大批量预填充"
+        "计算核、多专家路由路径与多步解码状态机，确保首条真实长上下文请求直接以热缓存状态运行，"
+        "避免出现首字耗时异常飙升与吞吐抖动。"
+    ),
+    (
+        "Section {idx} [Code & Schema]: "
+        "```python\n"
+        "def compute_budget_{idx}(ctx_tokens: int, reserved: int = 2048) -> dict[str, int]:\n"
+        "    usable = max(256, ctx_tokens - reserved)\n"
+        "    return {{\"usable\": usable, \"chunks\": (usable + 511) // 512, \"tag\": {idx}}}\n"
+        "```\n"
+        "JSON sample: {{\"id\": \"req_{idx}\", \"stream\": true, \"metrics\": [{idx}, 0.985, \"ok\"]}}"
+    ),
+    (
+        "Section {idx} [Diagnostics & Math]: "
+        "Throughput T = N_tokens / (t_total - t_ttft); when N_prompt = 12483 and bandwidth B = 1.8 TB/s, "
+        "active MoE expert routing selects top-k=8 of 256 experts per transformer block. "
+        "CLI flags: --ctx-size 65536 --batch-size 2048 --ubatch-size 1024 --flash-attn on."
+    ),
+)
+
+
+def _colabone_get_linux_mincore() -> tuple[object, int, int] | None:
+    """Lazily bind 64-bit Linux libc mmap/munmap/mincore for exact page-cache residency checks."""
+    global _LINUX_MINCORE_BINDING
+    if _LINUX_MINCORE_BINDING is not _UNSET:
+        return _LINUX_MINCORE_BINDING  # type: ignore[return-value]
+    with _LINUX_MINCORE_LOCK:
+        if _LINUX_MINCORE_BINDING is not _UNSET:
+            return _LINUX_MINCORE_BINDING  # type: ignore[return-value]
+        if not sys.platform.startswith("linux") or ctypes.sizeof(ctypes.c_void_p) != 8:
+            _LINUX_MINCORE_BINDING = None
+            return None
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.mmap.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_longlong,
+            ]
+            libc.mmap.restype = ctypes.c_void_p
+            libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            libc.munmap.restype = ctypes.c_int
+            libc.mincore.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_ubyte),
+            ]
+            libc.mincore.restype = ctypes.c_int
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            if page_size <= 0:
+                _LINUX_MINCORE_BINDING = None
+                return None
+            map_failed = int(ctypes.c_void_p(-1).value or 0)
+            _LINUX_MINCORE_BINDING = (libc, page_size, map_failed)
+            return _LINUX_MINCORE_BINDING  # type: ignore[return-value]
+        except Exception:
+            _LINUX_MINCORE_BINDING = None
+            return None
+
+
+def _colabone_fadvise(fd: int, offset: int, length: int, advice_name: str) -> None:
+    if length <= 0:
+        return
+    fadvise = getattr(os, "posix_fadvise", None)
+    advice = getattr(os, advice_name, None)
+    if fadvise is None or advice is None:
+        return
+    try:
+        fadvise(fd, offset, length, advice)
+    except OSError:
+        pass
+
+
+def _colabone_probe_cold_file_spans(
+    fd: int,
+    file_size: int,
+    *,
+    task=None,
+    proc=None,
+) -> tuple[int, list[tuple[int, int]]] | None:
+    """Return `(cold_bytes, coalesced_spans)` for pages not resident in Linux OS page cache.
+
+    Uses 64 MiB aligned sliding windows so even 100+ GiB model files take <20 ms and ~16 KiB RAM.
+    Returns `None` when `mincore` is unavailable so callers can safely fall back.
+    """
+    if file_size <= 0:
+        return 0, []
+    binding = _colabone_get_linux_mincore()
+    if binding is None:
+        return None
+    libc, page_size, map_failed = binding
+    window_bytes = max(
+        page_size,
+        (_COLABONE_PAGE_CACHE_WINDOW_BYTES // page_size) * page_size,
+    )
+    merge_gap = _COLABONE_PAGE_CACHE_MERGE_GAP_BYTES
+    spans: list[tuple[int, int]] = []
+    cold_bytes = 0
+    offset = 0
+    try:
+        while offset < file_size:
+            if task is not None:
+                task.check()
+            if proc is not None and proc.poll() is not None:
+                return 0, []
+            win_len = min(window_bytes, file_size - offset)
+            ptr = libc.mmap(None, win_len, mmap.PROT_READ, mmap.MAP_SHARED, fd, offset)
+            if not ptr or int(ptr) == map_failed:
+                return None
+            try:
+                n_pages = (win_len + page_size - 1) // page_size
+                vec = (ctypes.c_ubyte * n_pages)()
+                rc = libc.mincore(ctypes.c_void_p(ptr), win_len, vec)
+                if rc != 0:
+                    return None
+                norm = bytes(vec).translate(_MINCORE_LSB_TABLE)
+            finally:
+                libc.munmap(ctypes.c_void_p(ptr), win_len)
+
+            cold_pages = norm.count(0)
+            if cold_pages == 0:
+                offset += win_len
+                continue
+            if cold_pages == n_pages:
+                span_start = offset
+                span_end = offset + win_len
+                cold_bytes += win_len
+                if spans and span_start - (spans[-1][0] + spans[-1][1]) <= merge_gap:
+                    prev_start, _prev_len = spans[-1]
+                    spans[-1] = (prev_start, span_end - prev_start)
+                else:
+                    spans.append((span_start, win_len))
+                offset += win_len
+                continue
+
+            pos = 0
+            while pos < n_pages:
+                zero_idx = norm.find(0, pos)
+                if zero_idx < 0:
+                    break
+                one_idx = norm.find(1, zero_idx + 1)
+                run_end = n_pages if one_idx < 0 else one_idx
+                rel_start = zero_idx * page_size
+                rel_end = min(win_len, run_end * page_size)
+                if rel_end > rel_start:
+                    span_start = offset + rel_start
+                    span_len = rel_end - rel_start
+                    cold_bytes += span_len
+                    if spans and span_start - (spans[-1][0] + spans[-1][1]) <= merge_gap:
+                        prev_start, _prev_len = spans[-1]
+                        spans[-1] = (prev_start, (span_start + span_len) - prev_start)
+                    else:
+                        spans.append((span_start, span_len))
+                pos = run_end
+            offset += win_len
+    except ColabOneCancelledError:
+        raise
+    except Exception:
+        return None
+    return cold_bytes, spans
+
+
+def _colabone_estimate_warmup_tokens(text: str) -> int:
+    if not text:
+        return 0
+    if text.isascii():
+        return max(1, (len(text) * 29 + 99) // 100)
+    n_chars = len(text)
+    extra_bytes = len(text.encode("utf-8")) - n_chars
+    return max(1, int(n_chars * 0.29 + extra_bytes * 0.46 + 0.99))
+
+
+def _colabone_build_warmup_messages(target_tokens: int) -> tuple[list[dict[str, str]], int]:
+    """Build a diverse multi-domain user-only prefill prompt to warm batched prefill, MoE routing, and PLE.
+
+    Uses a single `user` role message (no `system` role) so strict Jinja chat templates
+    that reject system roles (e.g. Gemma/Mistral variants) still execute the full prefill warmup.
+    """
+    goal = max(32, int(target_tokens))
+    header = "Warmup context for technical summarization (answer briefly in plain text):"
+    tail = "\n\nSummarize the key topics above in one short sentence."
+    parts: list[str] = [header]
+    est = _colabone_estimate_warmup_tokens(header) + _colabone_estimate_warmup_tokens(tail) + 12
+    idx = 1
+    while est < goal and idx <= 64:
+        block = _WARMUP_SEED_BLOCKS[(idx - 1) % len(_WARMUP_SEED_BLOCKS)].format(idx=idx)
+        parts.append(block)
+        est += _colabone_estimate_warmup_tokens(block) + 2
+        idx += 1
+    user_content = "\n\n".join(parts) + tail
+    return ([{"role": "user", "content": user_content}], est)
 
 _SENSITIVE_SUBPROCESS_ENV_KEYS = COLABONE_SENSITIVE_SUBPROCESS_ENV_KEYS
 
@@ -745,6 +962,7 @@ class ColabOneRuntime:
         if isinstance(self.http, requests.Session):
             self.http.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
         self._http_local = threading.local()
+        self._warmup_local = threading.local()
         self._http_sessions_lock = threading.Lock()
         self._http_sessions: weakref.WeakSet[requests.Session] = weakref.WeakSet()
         self._http_finalizers: weakref.WeakKeyDictionary[
@@ -2800,6 +3018,15 @@ class ColabOneRuntime:
         model_path = self.models_dir / m.id / file.path
         base_env = _sanitized_subprocess_env()
         engine_base = self.root / "engine"
+        jit_cache_root = engine_base / "jit-cache"
+        cuda_cache_dir = jit_cache_root / "cuda"
+        try:
+            cuda_cache_dir.mkdir(parents=True, exist_ok=True)
+            base_env.setdefault("CUDA_CACHE_DISABLE", "0")
+            base_env.setdefault("CUDA_CACHE_MAXSIZE", str(2 * 1024**3))
+            base_env.setdefault("CUDA_CACHE_PATH", str(cuda_cache_dir))
+        except OSError:
+            pass
         try:
             disk_free_mib = shutil.disk_usage(self.root).free // (1024 * 1024)
         except OSError:
@@ -3006,6 +3233,16 @@ class ColabOneRuntime:
                 elif engine_id == "sglang":
                     py_bin, eng_ver = ColabOneSGLangAdapter.prepare(self, task)
                     task.check()
+                    sglang_env = dict(base_env)
+                    try:
+                        fi_cache = jit_cache_root / "flashinfer"
+                        tr_cache = jit_cache_root / "triton"
+                        fi_cache.mkdir(parents=True, exist_ok=True)
+                        tr_cache.mkdir(parents=True, exist_ok=True)
+                        sglang_env.setdefault("FLASHINFER_CACHE_DIR", str(fi_cache))
+                        sglang_env.setdefault("TRITON_CACHE_DIR", str(tr_cache))
+                    except OSError:
+                        pass
                     plans = ColabOneSGLangAdapter.build_launch_plans(
                         py_bin,
                         eng_ver,
@@ -3014,7 +3251,7 @@ class ColabOneRuntime:
                         gpu,
                         eng_rec,
                         drafter_dir=drafter_dir,
-                        base_env=base_env,
+                        base_env=sglang_env,
                     )
                     needs_hybrid = False
                 else:
@@ -3181,7 +3418,36 @@ class ColabOneRuntime:
                                 task.note(
                                     f"模型权重已就绪（{plan_label}，耗时 {time.monotonic() - load_started:.1f} 秒）"
                                 )
-                                warmup_fatal = self._warmup_llama(task, proc, m.id)
+                                self._prewarm_model_page_cache(
+                                    task, proc, m, model_path, plan, eng_rec
+                                )
+                                if proc.poll() is not None:
+                                    exited_early = True
+                                    raw_log = _read_engine_log(aux_log)
+                                    attempt_detail = self._summarize_engine_error(
+                                        raw_log, proc.returncode
+                                    )
+                                    last_error = (
+                                        f"模型预热失败（推理进程已退出，退出码 {proc.returncode}）"
+                                        + (f"：{attempt_detail}" if attempt_detail else "")
+                                    )
+                                    break
+                                warmup_local = getattr(self, "_warmup_local", None)
+                                if warmup_local is None:
+                                    warmup_local = threading.local()
+                                    self._warmup_local = warmup_local
+                                warmup_local.context = {
+                                    "engine_id": plan.engine_id,
+                                    "engine_label": eng_label,
+                                    "effective_ctx": effective_ctx,
+                                    "gpu_total_mib": int(gpu.get("total_mib") or 0),
+                                    "needs_hybrid": bool(plan.needs_hybrid),
+                                    "speculative_mode": str(plan.speculative_mode or "off"),
+                                }
+                                try:
+                                    warmup_fatal = self._warmup_llama(task, proc, m.id)
+                                finally:
+                                    warmup_local.context = None
                                 if proc.poll() is not None:
                                     exited_early = True
                                     raw_log = _read_engine_log(aux_log)
@@ -3330,8 +3596,455 @@ class ColabOneRuntime:
                 break
         raise RuntimeError(last_error)
 
+    def _collect_page_cache_prewarm_targets(
+        self,
+        model: ModelSpec,
+        model_path: Path,
+        plan: Any,
+        eng_rec: dict,
+    ) -> tuple[list[Path], list[Path]]:
+        """Return prioritized `(backbone_paths, ple_paths)` whose mmap pages may sit cold on disk."""
+        engine_id = str(getattr(plan, "engine_id", "") or "").lower()
+        if engine_id == "sglang":
+            return [], []
+
+        profile = eng_rec.get("model_profile") if isinstance(eng_rec, dict) else None
+        if not isinstance(profile, dict):
+            profile = {}
+        ple_bytes = int(profile.get("ple_bytes") or 0)
+        is_exl3 = bool(profile.get("is_exl3", False))
+        needs_hybrid = bool(getattr(plan, "needs_hybrid", False))
+        plan_extra = getattr(plan, "extra", None) or {}
+
+        if engine_id == "strata":
+            ple_io = str(plan_extra.get("ple_io") or "auto").strip().lower()
+            mmap_experts = bool(plan_extra.get("mmap_experts", False))
+            if not mmap_experts and needs_hybrid:
+                raw_aux_log = str(plan_extra.get("engine_stderr_log") or "").strip()
+                if raw_aux_log:
+                    aux_fd = -1
+                    try:
+                        aux_p = Path(raw_aux_log)
+                        if not aux_p.is_symlink():
+                            aux_res = aux_p.resolve()
+                            if aux_res.is_relative_to(self.root.resolve()):
+                                aux_fd = os.open(
+                                    str(aux_p),
+                                    os.O_RDONLY
+                                    | getattr(os, "O_NOFOLLOW", 0)
+                                    | getattr(os, "O_BINARY", 0),
+                                )
+                                aux_st = os.fstat(aux_fd)
+                                if stat.S_ISREG(aux_st.st_mode):
+                                    if aux_st.st_size > 32768:
+                                        os.lseek(aux_fd, -32768, os.SEEK_END)
+                                    with os.fdopen(aux_fd, "rb") as lf:
+                                        aux_fd = -1
+                                        aux_tail = lf.read(32768).decode(
+                                            "utf-8", errors="ignore"
+                                        ).lower()
+                                    if any(
+                                        tok in aux_tail
+                                        for tok in (
+                                            "mmap-experts",
+                                            "fileexpertsource",
+                                            "mmap fallback",
+                                            "switching to mmap",
+                                        )
+                                    ):
+                                        mmap_experts = True
+                    except OSError:
+                        pass
+                    finally:
+                        if aux_fd >= 0:
+                            try:
+                                os.close(aux_fd)
+                            except OSError:
+                                pass
+            backbone_paths: list[Path] = []
+            ple_paths: list[Path] = []
+            # Only pre-warm Strata trunk shards when Strata is actually reading experts via mmap
+            # (RAM-arena mode already copies trunk experts into anonymous RAM during startup).
+            if mmap_experts:
+                for raw_p in plan_extra.get("trunk_paths") or ():
+                    if isinstance(raw_p, str) and raw_p:
+                        backbone_paths.append(Path(raw_p))
+            raw_ple = str(plan_extra.get("ple_shard_path") or "").strip()
+            if raw_ple and ple_io != "direct":
+                ple_paths.append(Path(raw_ple))
+            return backbone_paths, ple_paths
+
+        if not needs_hybrid and ple_bytes <= 0:
+            return [], []
+
+        model_dir = self.models_dir / model.id
+        weight_paths: list[Path] = []
+        seen_resolved: set[Path] = set()
+        for f in getattr(model, "files", None) or ():
+            role = str(getattr(f, "role", "model") or "model")
+            if role not in ("model", "shard"):
+                continue
+            cand = model_dir / f.path
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            try:
+                resolved = cand.resolve()
+            except OSError:
+                continue
+            if resolved in seen_resolved:
+                continue
+            seen_resolved.add(resolved)
+            weight_paths.append(cand)
+        if not weight_paths and model_path.is_file() and not model_path.is_symlink():
+            weight_paths.append(model_path)
+        if not weight_paths:
+            return [], []
+
+        ple_set: set[Path] = set()
+        fmt = str(profile.get("format") or getattr(model, "format", "gguf") or "gguf").lower()
+        if fmt == "gguf":
+            ple_shard = ColabOneStrataAdapter._find_ple_shard(model_path)
+            if ple_shard is not None:
+                try:
+                    ple_set.add(ple_shard.resolve())
+                except OSError:
+                    pass
+        if not ple_set and ple_bytes > 0:
+            named_hits: list[Path] = []
+            for cand in weight_paths:
+                low_name = cand.name.lower()
+                if re.search(r"(?:^|[^a-z0-9])(?:engram|ngram|ple)(?:$|[^a-z0-9])", low_name):
+                    try:
+                        named_hits.append(cand.resolve())
+                    except OSError:
+                        pass
+            # Only classify by filename token when a strict subset of shards carry the table marker
+            # (avoids misclassifying all shards of models like DeepSeek-V4.1-...-Engram-00001..00007).
+            if 0 < len(named_hits) < len(weight_paths):
+                ple_set.update(named_hits)
+        if not ple_set and ple_bytes > 0 and fmt == "gguf" and len(weight_paths) >= 3:
+            # Multi-shard Engram/PLE outlier detection matching common/inference_engine.py:
+            # the dedicated lookup table shard is significantly larger than median MoE shards.
+            sized: list[tuple[int, Path]] = []
+            for cand in weight_paths:
+                try:
+                    sz = int(cand.stat().st_size)
+                    if sz >= 1024**3:
+                        sized.append((sz, cand.resolve()))
+                except OSError:
+                    continue
+            if len(sized) >= 3:
+                sized.sort(key=lambda it: it[0])
+                max_sz, max_p = sized[-1]
+                med_sz = sized[len(sized) // 2][0]
+                total_sz = sum(s for s, _ in sized)
+                if max_sz >= 50 * 1024**3 and max_sz >= med_sz * 1.25 and max_sz < int(total_sz * 0.60):
+                    ple_set.add(max_p)
+        if not ple_set and ple_bytes > 0 and fmt == "gguf" and len(weight_paths) == 2:
+            # 2-shard PLE fallback (e.g. Qwen4 shard 2) when header probe did not tag it.
+            try:
+                ple_set.add(weight_paths[-1].resolve())
+            except OSError:
+                pass
+
+        backbone_paths = []
+        ple_paths = []
+        for cand in weight_paths:
+            try:
+                res = cand.resolve()
+            except OSError:
+                continue
+            if res in ple_set:
+                ple_paths.append(cand)
+            else:
+                backbone_paths.append(cand)
+
+        if not needs_hybrid:
+            # Full-VRAM backbone: only host-mapped PLE/Engram shards need page-cache pre-warming.
+            if ple_paths:
+                return [], ple_paths
+            # EXL3 Safetensors and single-file Engram/PLE GGUFs embed host-RAM tables inside the
+            # weight file(s); when mincore is available, GPU tensors already read at startup are
+            # skipped automatically and only cold host-table spans are pre-warmed.
+            if (
+                ple_bytes > 0
+                and (is_exl3 or len(weight_paths) == 1)
+                and _colabone_get_linux_mincore() is not None
+            ):
+                return [], weight_paths
+            return [], []
+        return backbone_paths, ple_paths
+
+    def _prewarm_model_page_cache(
+        self,
+        task,
+        proc,
+        model: ModelSpec,
+        model_path: Path,
+        plan: Any,
+        eng_rec: dict,
+    ) -> int:
+        """Sequentially pre-fault cold mmap weight pages into Linux page cache during load.
+
+        `server/download.py` evicts downloaded shards with `POSIX_FADV_DONTNEED`, so CPU-offloaded
+        MoE weights and host-mapped PLE/Engram shards otherwise sit 100% cold on cloud disk and
+        cause 100-220s random page-fault stalls on the very first real API prompt.
+        """
+        if proc.poll() is not None:
+            return 0
+        backbone_paths, ple_paths = self._collect_page_cache_prewarm_targets(
+            model, model_path, plan, eng_rec
+        )
+        if not backbone_paths and not ple_paths:
+            return 0
+
+        host_avail_mib = int(self.host_memory_mib() or 0)
+        if host_avail_mib <= 0:
+            return 0
+        reserve_mib = max(4096, min(16384, int(host_avail_mib * 0.12)))
+        cache_budget_mib = host_avail_mib - reserve_mib
+        if cache_budget_mib < 1024:
+            return 0
+        cache_budget_bytes = cache_budget_mib * 1024 * 1024
+
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        try:
+            root_resolved = self.root.resolve()
+        except OSError:
+            return 0
+        engine_id = str(getattr(plan, "engine_id", "") or "").lower()
+        strata_mmap_experts = bool((getattr(plan, "extra", None) or {}).get("mmap_experts", False))
+
+        def _probe_group(
+            paths: list[Path], *, is_backbone: bool
+        ) -> list[tuple[Path, int, int, list[tuple[int, int]]]]:
+            entries: list[tuple[Path, int, int, list[tuple[int, int]]]] = []
+            seen: set[Path] = set()
+            for p in paths:
+                task.check()
+                if proc.poll() is not None:
+                    return []
+                try:
+                    if p.is_symlink():
+                        continue
+                    resolved = p.resolve()
+                except OSError:
+                    continue
+                if not resolved.is_relative_to(root_resolved):
+                    continue
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                fd = -1
+                try:
+                    fd = os.open(str(p), open_flags)
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    fsize = int(st.st_size)
+                    if fsize < _COLABONE_PAGE_CACHE_MIN_FILE_BYTES:
+                        continue
+                    probed = _colabone_probe_cold_file_spans(
+                        fd, fsize, task=task, proc=proc
+                    )
+                    if probed is None:
+                        if engine_id == "strata" and is_backbone and not strata_mmap_experts:
+                            continue
+                        entries.append((p, fsize, fsize, [(0, fsize)]))
+                    else:
+                        cold_bytes, spans = probed
+                        read_bytes = sum(slen for _, slen in spans)
+                        if (
+                            cold_bytes >= _COLABONE_PAGE_CACHE_MIN_FILE_BYTES
+                            and read_bytes > 0
+                            and spans
+                        ):
+                            entries.append((p, fsize, read_bytes, spans))
+                except ColabOneCancelledError:
+                    raise
+                except OSError:
+                    continue
+                finally:
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+            return entries
+
+        backbone_entries = _probe_group(backbone_paths, is_backbone=True)
+        if proc.poll() is not None:
+            return 0
+        ple_entries = _probe_group(ple_paths, is_backbone=False)
+        if proc.poll() is not None:
+            return 0
+        if not backbone_entries and not ple_entries:
+            return 0
+
+        total_cold_backbone = sum(e[2] for e in backbone_entries)
+        total_cold_ple = sum(e[2] for e in ple_entries)
+        total_cold_all = total_cold_backbone + total_cold_ple
+        if total_cold_all < _COLABONE_PAGE_CACHE_MIN_FILE_BYTES:
+            return 0
+
+        selected: list[tuple[Path, int, int, list[tuple[int, int]]]] = []
+        if total_cold_all <= cache_budget_bytes:
+            selected = backbone_entries + ple_entries
+        elif 0 < total_cold_backbone <= cache_budget_bytes:
+            selected = list(backbone_entries)
+            rem = cache_budget_bytes - total_cold_backbone
+            for item in ple_entries:
+                if item[2] <= rem:
+                    selected.append(item)
+                    rem -= item[2]
+        elif not backbone_entries:
+            rem = cache_budget_bytes
+            for item in ple_entries:
+                if item[2] <= rem:
+                    selected.append(item)
+                    rem -= item[2]
+        else:
+            # When even cold backbone shards exceed available host RAM page-cache budget
+            # (e.g. a 35+ GiB model on a 12 GiB T4), only warm shards that fit cleanly without
+            # evicting earlier pages; skip completely if nothing fits.
+            rem = cache_budget_bytes
+            for item in backbone_entries:
+                if item[2] <= rem:
+                    selected.append(item)
+                    rem -= item[2]
+
+        target_cold_bytes = sum(e[2] for e in selected)
+        if not selected or target_cold_bytes < _COLABONE_PAGE_CACHE_MIN_FILE_BYTES:
+            return 0
+
+        total_gib = target_cold_bytes / (1024**3)
+        task.note(
+            f"检测到 {total_gib:.1f} GiB 权重分片尚未进入系统内存缓存，正在顺序预读以避免首条消息卡顿"
+        )
+        task.update(message="正在预热模型权重至内存缓存")
+
+        buf = bytearray(_COLABONE_PAGE_CACHE_READ_CHUNK_BYTES)
+        mv = memoryview(buf)
+        warmed_bytes = 0
+        started = time.monotonic()
+        last_ui = started
+        last_mem_check_bytes = 0
+        stopped_reason = ""
+
+        for path, fsize, _cold_bytes, spans in selected:
+            if stopped_reason or proc.poll() is not None:
+                break
+            fd = -1
+            try:
+                fd = os.open(str(path), open_flags)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                _colabone_fadvise(fd, 0, min(fsize, int(st.st_size)), "POSIX_FADV_SEQUENTIAL")
+                with os.fdopen(fd, "rb", buffering=0) as fh:
+                    fd = -1
+                    raw_fd = fh.fileno()
+                    for span_start, span_len in spans:
+                        if stopped_reason or proc.poll() is not None:
+                            break
+                        span_end = min(int(st.st_size), span_start + span_len)
+                        pos = span_start
+                        willneed_cursor = span_start
+                        if pos >= span_end:
+                            continue
+                        fh.seek(pos)
+                        while pos < span_end:
+                            task.check()
+                            if proc.poll() is not None:
+                                return warmed_bytes
+                            if time.monotonic() - started >= _COLABONE_PAGE_CACHE_MAX_SECONDS:
+                                stopped_reason = "timeout"
+                                break
+                            if warmed_bytes >= cache_budget_bytes:
+                                stopped_reason = "budget"
+                                break
+                            if willneed_cursor < pos + _COLABONE_PAGE_CACHE_WILLNEED_BYTES:
+                                ahead_start = max(pos, willneed_cursor)
+                                ahead_len = min(
+                                    _COLABONE_PAGE_CACHE_WILLNEED_BYTES,
+                                    span_end - ahead_start,
+                                )
+                                if ahead_len > 0:
+                                    _colabone_fadvise(
+                                        raw_fd,
+                                        ahead_start,
+                                        ahead_len,
+                                        "POSIX_FADV_WILLNEED",
+                                    )
+                                    willneed_cursor = ahead_start + ahead_len
+                            step = min(
+                                _COLABONE_PAGE_CACHE_READ_CHUNK_BYTES,
+                                span_end - pos,
+                                cache_budget_bytes - warmed_bytes,
+                            )
+                            if step <= 0:
+                                stopped_reason = "budget"
+                                break
+                            got = fh.readinto(mv[:step])
+                            if not got:
+                                break
+                            pos += got
+                            warmed_bytes += got
+                            if warmed_bytes - last_mem_check_bytes >= 512 * 1024 * 1024:
+                                last_mem_check_bytes = warmed_bytes
+                                cur_avail = int(self.host_memory_mib() or 0)
+                                if cur_avail > 0 and cur_avail < reserve_mib:
+                                    stopped_reason = "ram_low"
+                                    break
+                            now = time.monotonic()
+                            if now - last_ui >= 2.0:
+                                last_ui = now
+                                disp_gib = min(warmed_bytes, target_cold_bytes) / (1024**3)
+                                task.update(
+                                    message=(
+                                        f"正在预热模型权重至内存缓存（"
+                                        f"{disp_gib:.1f} / {total_gib:.1f} GiB）"
+                                    )
+                                )
+            except ColabOneCancelledError:
+                raise
+            except OSError:
+                continue
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        if proc.poll() is not None:
+            return warmed_bytes
+        done_gib = warmed_bytes / (1024**3)
+        elapsed = time.monotonic() - started
+        if stopped_reason == "ram_low":
+            task.note(
+                f"系统可用内存余量趋紧，已安全停止权重缓存预读（已预读 {done_gib:.1f} GiB）",
+                "warning",
+            )
+        elif stopped_reason == "timeout":
+            task.note(
+                f"权重内存缓存预读达到时间上限，已预读 {done_gib:.1f} GiB，继续执行内核预热",
+                "warning",
+            )
+        elif warmed_bytes > 0:
+            task.note(
+                f"模型权重内存缓存预热完成（已预读 {done_gib:.1f} GiB，耗时 {elapsed:.1f} 秒）"
+            )
+        return warmed_bytes
+
     def _warmup_llama(self, task, proc, model_id: str) -> str:
-        """Run a 1-token warmup so first-call CUDA PTX JIT finishes during load instead of timing out the first API request.
+        """Run realistic prefill + multi-step decode warmup during deployment so CUDA PTX JIT,
+        batched prefill kernels, MoE expert caches, elastic KV VMM, and FlashInfer cascade JIT
+        all complete before the API becomes ready.
 
         Returns a non-empty fatal reason if warmup hit a GPU/memory runtime error
         while the process stayed alive so `_load()` can retry a safer fallback plan.
@@ -3340,91 +4053,345 @@ class ColabOneRuntime:
         post = None if use_dedicated_session else getattr(self.http, "post", None)
         if not use_dedicated_session and not callable(post):
             return ""
+
+        ctx = getattr(getattr(self, "_warmup_local", None), "context", None)
+        if not isinstance(ctx, dict):
+            ctx = {}
+        engine_id = str(ctx.get("engine_id") or "").strip().lower()
+        effective_ctx = int(ctx.get("effective_ctx") or 8192)
+        gpu_total_mib = int(ctx.get("gpu_total_mib") or 0)
+
+        if effective_ctx <= 2048:
+            target_tokens, max_tokens = 128, 4
+        elif engine_id == "sglang" or (gpu_total_mib >= 36000 and effective_ctx >= 8192):
+            target_tokens, max_tokens = 1024, 8
+        elif gpu_total_mib >= 20000 and effective_ctx >= 4096:
+            target_tokens, max_tokens = 512, 8
+        else:
+            target_tokens, max_tokens = 256, 4
+        target_tokens = max(32, min(target_tokens, max(32, effective_ctx // 4)))
+
+        warmup_messages, _est_tokens = _colabone_build_warmup_messages(target_tokens)
+        primary_payload: dict[str, object] = {
+            "model": model_id,
+            "messages": warmup_messages,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        if engine_id in ("", "llama_cpp"):
+            primary_payload["cache_prompt"] = False
+        minimal_payload: dict[str, object] = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": "."}],
+            "max_tokens": 1,
+            "stream": False,
+        }
+
         warmup_started = time.monotonic()
+        warmup_deadline = warmup_started + 305.0
+        last_heartbeat = warmup_started
         task.update(message="正在预热 GPU 推理内核")
         task.note("正在预热远端 CUDA 推理内核，避免首次 API 调用超时")
-        done = threading.Event()
-        outcome: dict[str, object] = {"status": None, "body": "", "exc": None}
 
-        def _fire():
-            session = None
-            try:
-                if use_dedicated_session:
-                    session = _create_http_session()
-                    resp = session.post(
-                        "http://127.0.0.1:8081/v1/chat/completions",
-                        json={
-                            "model": model_id,
-                            "messages": [{"role": "user", "content": "."}],
-                            "max_tokens": 1,
-                            "stream": False,
-                        },
-                        timeout=(5, 180),
-                    )
-                else:
-                    resp = post(
-                        "http://127.0.0.1:8081/v1/chat/completions",
-                        json={
-                            "model": model_id,
-                            "messages": [{"role": "user", "content": "."}],
-                            "max_tokens": 1,
-                            "stream": False,
-                        },
-                        timeout=(5, 180),
-                    )
-                status = getattr(resp, "status_code", None)
-                if isinstance(status, int):
-                    outcome["status"] = status
-                text = getattr(resp, "text", "")
-                if isinstance(text, str):
-                    outcome["body"] = text[:500]
-            except Exception as exc:
-                outcome["exc"] = exc
-            finally:
-                if session is not None:
+        fatal_tokens = (
+            "out of memory",
+            "cudamalloc",
+            "cuda error",
+            "failed to alloc",
+            "engine stopped unexpectedly",
+            "engine is not running",
+            "enginedied",
+            "directfile",
+            "no vram",
+            "not enough ram",
+        )
+
+        def _is_fatal_body(body_text: str) -> bool:
+            low = body_text.lower()
+            return any(tok in low for tok in fatal_tokens)
+
+        def _fire_once(
+            payload: dict[str, object],
+        ) -> tuple[str, int | None, str, Exception | None]:
+            nonlocal last_heartbeat
+            remaining = warmup_deadline - time.monotonic()
+            if remaining <= 7.0:
+                return ("timeout", None, "", None)
+            # Keep urllib3 read timeout strictly shorter than wait_end so the socket closes
+            # cleanly on read timeout before the outer wait loop exits.
+            req_timeout = max(2.0, min(295.0, remaining - 5.0))
+            done = threading.Event()
+            outcome: dict[str, object] = {"status": None, "body": "", "exc": None}
+            session_box: list[requests.Session | None] = [None]
+            resp_box: list[object] = [None]
+            aborted_flag: list[bool] = [False]
+            session_lock = threading.Lock()
+
+            def _abort_session() -> None:
+                with session_lock:
+                    aborted_flag[0] = True
+                    resp_obj = resp_box[0]
+                    resp_box[0] = None
+                    sess = session_box[0]
+                    session_box[0] = None
+                if resp_obj is not None:
                     try:
-                        session.close()
+                        _abort_response(resp_obj)
                     except Exception:
                         pass
-                done.set()
+                    try:
+                        close_resp = getattr(resp_obj, "close", None)
+                        if callable(close_resp):
+                            close_resp()
+                    except Exception:
+                        pass
+                if sess is not None:
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
 
-        threading.Thread(target=_fire, daemon=True).start()
-        end = time.monotonic() + 185
-        while not done.is_set() and time.monotonic() < end:
+            def _run() -> None:
+                session = None
+                try:
+                    with session_lock:
+                        if aborted_flag[0]:
+                            return
+                    if use_dedicated_session:
+                        session = _create_http_session()
+                        with session_lock:
+                            if aborted_flag[0]:
+                                try:
+                                    session.close()
+                                except Exception:
+                                    pass
+                                return
+                            session_box[0] = session
+                        resp = session.post(
+                            "http://127.0.0.1:8081/v1/chat/completions",
+                            json=payload,
+                            timeout=(5, req_timeout),
+                            stream=True,
+                        )
+                        with session_lock:
+                            if aborted_flag[0]:
+                                try:
+                                    _abort_response(resp)
+                                    resp.close()
+                                except Exception:
+                                    pass
+                                return
+                            resp_box[0] = resp
+                        status = getattr(resp, "status_code", None)
+                        if isinstance(status, int):
+                            outcome["status"] = status
+                        raw_chunks: list[bytes] = []
+                        read_bytes = 0
+                        for chunk in resp.iter_content(chunk_size=2048):
+                            if not chunk:
+                                continue
+                            raw_chunks.append(chunk)
+                            read_bytes += len(chunk)
+                            if read_bytes >= 8192:
+                                break
+                        outcome["body"] = b"".join(raw_chunks).decode(
+                            "utf-8", errors="replace"
+                        )[:500]
+                    else:
+                        assert callable(post)
+                        resp = post(
+                            "http://127.0.0.1:8081/v1/chat/completions",
+                            json=payload,
+                            timeout=(5, req_timeout),
+                        )
+                        status = getattr(resp, "status_code", None)
+                        if isinstance(status, int):
+                            outcome["status"] = status
+                        text = getattr(resp, "text", "")
+                        if isinstance(text, str):
+                            outcome["body"] = text[:500]
+                except Exception as exc:
+                    outcome["exc"] = exc
+                finally:
+                    _abort_session()
+                    done.set()
+
+            threading.Thread(target=_run, daemon=True).start()
+            wait_end = min(warmup_deadline, time.monotonic() + req_timeout + 5.0)
+            try:
+                while not done.is_set() and time.monotonic() < wait_end:
+                    task.check()
+                    if proc.poll() is not None:
+                        _abort_session()
+                        return ("exited", None, "", None)
+                    now = time.monotonic()
+                    if now - last_heartbeat >= 10.0:
+                        last_heartbeat = now
+                        task.update(
+                            message=f"正在预热 GPU 推理内核（已耗时 {int(now - warmup_started)} 秒）"
+                        )
+                    done.wait(0.25)
+            except BaseException:
+                _abort_session()
+                raise
+
+            if not done.is_set():
+                _abort_session()
+                return ("timeout", None, "", None)
+            if outcome["exc"] is not None:
+                exc_obj = outcome["exc"]
+                assert isinstance(exc_obj, Exception)
+                return ("exc", None, "", exc_obj)
+            status_val = outcome["status"]
+            return (
+                "ok",
+                status_val if isinstance(status_val, int) else None,
+                str(outcome["body"] or ""),
+                None,
+            )
+
+        current_payload = primary_payload
+        stripped_cache_prompt = False
+        used_minimal_fallback = False
+        max_transient_retries = 15
+        max_conn_retries = 6
+        retry_delay_s = float(getattr(self, "_warmup_retry_delay_seconds", 1.0))
+        transient_retries = 0
+        conn_retries = 0
+        pass1_ok = False
+        last_status: int | None = None
+
+        while True:
             task.check()
             if proc.poll() is not None:
                 return ""
-            done.wait(0.25)
-        if not done.is_set():
-            if proc.poll() is None:
+            kind, status, body, exc = _fire_once(current_payload)
+            if kind == "exited" or proc.poll() is not None:
+                return ""
+            if kind == "timeout":
                 task.note("CUDA 推理内核预热超时，推理服务将继续就绪", "warning")
-            return ""
-        if outcome["exc"] is not None:
-            # Give a crashing engine a brief moment to terminate so proc.poll() catches it.
-            deadline = time.monotonic() + 0.25
-            while proc.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.05)
-            return ""
-        status = outcome["status"]
-        body = str(outcome["body"] or "")
-        if isinstance(status, int) and status >= 500:
-            low = body.lower()
-            if any(
-                tok in low
-                for tok in (
-                    "out of memory",
-                    "cudamalloc",
-                    "cuda error",
-                    "failed to alloc",
-                    "engine stopped unexpectedly",
-                    "engine is not running",
-                    "enginedied",
-                    "directfile",
-                    "no vram",
-                    "not enough ram",
+                return ""
+            if kind == "exc":
+                # Give a crashing engine a brief moment to terminate so proc.poll() catches it.
+                grace_end = time.monotonic() + 0.25
+                while proc.poll() is None and time.monotonic() < grace_end:
+                    time.sleep(0.05)
+                if proc.poll() is not None:
+                    return ""
+                if (
+                    isinstance(exc, requests.ConnectionError)
+                    and conn_retries < max_conn_retries
+                    and time.monotonic() + max(7.5, retry_delay_s + 7.5) < warmup_deadline
+                ):
+                    conn_retries += 1
+                    if retry_delay_s > 0 and task.cancel.wait(retry_delay_s):
+                        task.check()
+                    continue
+                if isinstance(exc, requests.Timeout):
+                    task.note("CUDA 推理内核预热超时，推理服务将继续就绪", "warning")
+                    return ""
+                task.note(
+                    f"推理内核预热未正常完成（{type(exc).__name__}），推理服务将继续就绪",
+                    "warning",
                 )
-            ):
+                return ""
+
+            last_status = status
+            if isinstance(status, int) and status >= 500 and _is_fatal_body(body):
                 return body.strip()[:300] or f"HTTP {status}"
+            if (
+                isinstance(status, int)
+                and status in (429, 503)
+                and transient_retries < max_transient_retries
+                and time.monotonic() + max(7.5, retry_delay_s + 7.5) < warmup_deadline
+            ):
+                transient_retries += 1
+                if retry_delay_s > 0 and task.cancel.wait(retry_delay_s):
+                    task.check()
+                continue
+            if (
+                isinstance(status, int)
+                and status in (400, 422)
+                and "cache_prompt" in current_payload
+                and not stripped_cache_prompt
+                and time.monotonic() + 10.0 < warmup_deadline
+            ):
+                stripped_cache_prompt = True
+                current_payload = {
+                    k: v for k, v in current_payload.items() if k != "cache_prompt"
+                }
+                continue
+            if (
+                isinstance(status, int)
+                and status in (400, 422)
+                and not used_minimal_fallback
+                and time.monotonic() + 10.0 < warmup_deadline
+            ):
+                used_minimal_fallback = True
+                current_payload = minimal_payload
+                continue
+            if status is None or status == 200:
+                pass1_ok = True
+                break
+            task.note(
+                f"推理内核预热返回 HTTP {status}，推理服务将继续就绪",
+                "warning",
+            )
+            return ""
+
+        # SGLang + FlashInfer compiles RadixAttention prefix-hit cascade/merge_state JIT
+        # kernels lazily on the first shared-prefix request; warm that path before ready.
+        if (
+            pass1_ok
+            and engine_id == "sglang"
+            and not used_minimal_fallback
+            and last_status == 200
+            and proc.poll() is None
+            and warmup_deadline - time.monotonic() >= 15.0
+        ):
+            task.note("正在预热前缀缓存合并内核（RadixAttention / FlashInfer）")
+            pass2_payload: dict[str, object] = {
+                "model": model_id,
+                "messages": [
+                    *warmup_messages,
+                    {"role": "assistant", "content": "Acknowledged."},
+                    {
+                        "role": "user",
+                        "content": "List three concise technical keywords from section 1.",
+                    },
+                ],
+                "max_tokens": 4,
+                "stream": False,
+            }
+            kind2, status2, body2, exc2 = _fire_once(pass2_payload)
+            if kind2 == "exited" or proc.poll() is not None:
+                return ""
+            if kind2 == "exc":
+                grace_end = time.monotonic() + 0.25
+                while proc.poll() is None and time.monotonic() < grace_end:
+                    time.sleep(0.05)
+                if proc.poll() is not None:
+                    return ""
+                if isinstance(exc2, requests.Timeout):
+                    task.note("CUDA 推理内核预热超时，推理服务将继续就绪", "warning")
+                    return ""
+                task.note(
+                    f"推理内核预热未正常完成（{type(exc2).__name__}），推理服务将继续就绪",
+                    "warning",
+                )
+                return ""
+            if kind2 == "timeout":
+                task.note("CUDA 推理内核预热超时，推理服务将继续就绪", "warning")
+                return ""
+            if kind2 == "ok" and isinstance(status2, int) and status2 >= 500 and _is_fatal_body(body2):
+                return body2.strip()[:300] or f"HTTP {status2}"
+            if kind2 == "ok" and isinstance(status2, int) and status2 != 200:
+                task.note(
+                    f"推理内核预热返回 HTTP {status2}，推理服务将继续就绪",
+                    "warning",
+                )
+                return ""
+
         if proc.poll() is None:
             task.note(
                 f"CUDA 推理内核预热完成（耗时 {time.monotonic() - warmup_started:.1f} 秒）"

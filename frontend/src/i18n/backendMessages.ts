@@ -9366,6 +9366,166 @@ const PATTERN_RULES: PatternRule[] = [
       }
     },
   },
+  {
+    re: /^正在预热 GPU 推理内核（已耗时 (\d+) 秒）$/,
+    format: (m, loc) => {
+      const sec = m[1];
+      switch (loc) {
+        case "en-US":
+          return `Warming up GPU inference kernels (${sec}s elapsed)`;
+        case "zh-TW":
+          return `正在預熱 GPU 推論核心（已耗時 ${sec} 秒）`;
+        case "zh-HK":
+          return `正在預熱 GPU 推理核心（已耗時 ${sec} 秒）`;
+        case "ja-JP":
+          return `GPU 推論カーネルをウォームアップ中（${sec} 秒経過）`;
+        case "ko-KR":
+          return `GPU 추론 커널 예열 중 (${sec}초 경과)`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^正在预热模型权重至内存缓存（([\d.]+) \/ ([\d.]+) GiB）$/,
+    format: (m, loc) => {
+      const [, done, total] = m;
+      switch (loc) {
+        case "en-US":
+          return `Pre-warming model weights into memory cache (${done} / ${total} GiB)`;
+        case "zh-TW":
+          return `正在預熱模型權重至記憶體快取（${done} / ${total} GiB）`;
+        case "zh-HK":
+          return `正在預熱模型權重至記憶體快取（${done} / ${total} GiB）`;
+        case "ja-JP":
+          return `モデルウェイトをメモリキャッシュへプリウォーム中（${done} / ${total} GiB）`;
+        case "ko-KR":
+          return `모델 가중치를 메모리 캐시로 예열 중 (${done} / ${total} GiB)`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^检测到 ([\d.]+) GiB 权重分片尚未进入系统内存缓存，正在顺序预读以避免首条消息卡顿$/,
+    format: (m, loc) => {
+      const gib = m[1];
+      switch (loc) {
+        case "en-US":
+          return `Detected ${gib} GiB of cold weight shards outside host page cache; sequentially pre-reading to avoid first-message stall`;
+        case "zh-TW":
+          return `偵測到 ${gib} GiB 權重分片尚未進入系統記憶體快取，正在循序預讀以避免首則訊息卡頓`;
+        case "zh-HK":
+          return `檢測到 ${gib} GiB 權重分片尚未進入系統記憶體快取，正在順序預讀以避免首條訊息卡頓`;
+        case "ja-JP":
+          return `ページキャッシュ未読み込みのウェイト ${gib} GiB を検出しました。初回メッセージの遅延を防ぐためシーケンシャル先読みを行います`;
+        case "ko-KR":
+          return `호스트 페이지 캐시에 없는 가중치 ${gib} GiB를 감지하여 첫 메시지 지연을 방지하기 위해 순차 미리 읽기를 진행합니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^模型权重内存缓存预热完成（已预读 ([\d.]+) GiB，耗时 ([\d.]+) 秒）$/,
+    format: (m, loc) => {
+      const [, gib, sec] = m;
+      switch (loc) {
+        case "en-US":
+          return `Model weight page-cache pre-warm finished (${gib} GiB pre-read in ${sec}s)`;
+        case "zh-TW":
+          return `模型權重記憶體快取預熱完成（已預讀 ${gib} GiB，耗時 ${sec} 秒）`;
+        case "zh-HK":
+          return `模型權重記憶體快取預熱完成（已預讀 ${gib} GiB，耗時 ${sec} 秒）`;
+        case "ja-JP":
+          return `モデルウェイトのメモリキャッシュプリウォーム完了（${gib} GiB 先読み、${sec} 秒）`;
+        case "ko-KR":
+          return `모델 가중치 메모리 캐시 예열 완료 (${gib} GiB 미리 읽기, ${sec}초)`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^系统可用内存余量趋紧，已安全停止权重缓存预读（已预读 ([\d.]+) GiB）$/,
+    format: (m, loc) => {
+      const gib = m[1];
+      switch (loc) {
+        case "en-US":
+          return `Host memory headroom grew tight; safely stopped weight cache pre-read (${gib} GiB pre-read)`;
+        case "zh-TW":
+          return `系統可用記憶體餘量趨緊，已安全停止權重快取預讀（已預讀 ${gib} GiB）`;
+        case "zh-HK":
+          return `系統可用記憶體餘量趨緊，已安全停止權重快取預讀（已預讀 ${gib} GiB）`;
+        case "ja-JP":
+          return `ホストメモリの余力が少なくなったためウェイトキャッシュ先読みを安全に停止しました（${gib} GiB 先読み済み）`;
+        case "ko-KR":
+          return `시스템 가용 메모리가 부족해져 가중치 캐시 미리 읽기를 안전하게 중지했습니다 (${gib} GiB 미리 읽기 완료)`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^权重内存缓存预读达到时间上限，已预读 ([\d.]+) GiB，继续执行内核预热$/,
+    format: (m, loc) => {
+      const gib = m[1];
+      switch (loc) {
+        case "en-US":
+          return `Weight page-cache pre-read reached time limit (${gib} GiB pre-read); continuing to kernel warmup`;
+        case "zh-TW":
+          return `權重記憶體快取預讀達到時間上限，已預讀 ${gib} GiB，繼續執行核心預熱`;
+        case "zh-HK":
+          return `權重記憶體快取預讀達到時間上限，已預讀 ${gib} GiB，繼續執行內核預熱`;
+        case "ja-JP":
+          return `ウェイトキャッシュ先読みが制限時間に達しました（${gib} GiB 先読み済み）。カーネルウォームアップへ進みます`;
+        case "ko-KR":
+          return `가중치 캐시 미리 읽기가 제한 시간에 도달했습니다 (${gib} GiB 완료). 커널 예열을 계속합니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^推理内核预热返回 HTTP (\d+)，推理服务将继续就绪$/,
+    format: (m, loc) => {
+      const code = m[1];
+      switch (loc) {
+        case "en-US":
+          return `Inference kernel warmup returned HTTP ${code}; service will still become ready`;
+        case "zh-TW":
+          return `推論核心預熱回傳 HTTP ${code}，推論服務將繼續就緒`;
+        case "zh-HK":
+          return `推理內核預熱返回 HTTP ${code}，推理服務將繼續就緒`;
+        case "ja-JP":
+          return `推論カーネルのウォームアップが HTTP ${code} を返しましたが、サービスはそのまま起動を続行します`;
+        case "ko-KR":
+          return `추론 커널 워밍업이 HTTP ${code}를 반환했지만 추론 서비스는 계속 준비됩니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^推理内核预热未正常完成（([^）]+)），推理服务将继续就绪$/,
+    format: (m, loc) => {
+      const err = m[1];
+      switch (loc) {
+        case "en-US":
+          return `Inference kernel warmup did not complete cleanly (${err}); service will still become ready`;
+        case "zh-TW":
+          return `推論核心預熱未正常完成（${err}），推論服務將繼續就緒`;
+        case "zh-HK":
+          return `推理內核預熱未正常完成（${err}），推理服務將繼續就緒`;
+        case "ja-JP":
+          return `推論カーネルのウォームアップが正常に完了しませんでした（${err}）。サービスはそのまま起動を続行します`;
+        case "ko-KR":
+          return `추론 커널 워밍업이 정상 완료되지 않았습니다 (${err}). 추론 서비스는 계속 준비됩니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
 
   // === server/tunnel.py ===
   {

@@ -2652,5 +2652,558 @@ def test_deepseek_v41_engram_memory_split_residency_speed_and_auxiliary_load_gua
         rt._load(ColabOneTask("load", dspark_spec.id), dspark_spec)
 
 
+def test_deployment_page_cache_prewarm_mincore_and_guards(tmp_path, monkeypatch):
+    import os
+    import sys
+    import server.runtime as rt_mod
+    from server.inference_engines import ColabOneEngineLaunchPlan
+    from server.runtime import (
+        ColabOneCancelledError,
+        ColabOneRuntime,
+        ColabOneTask,
+        _colabone_probe_cold_file_spans,
+    )
+
+    monkeypatch.setattr(rt_mod, "_COLABONE_PAGE_CACHE_MIN_FILE_BYTES", 256 * 1024)
+    rt = ColabOneRuntime(tmp_path / "remote_prewarm", ROOT / "catalog")
+    monkeypatch.setattr(rt, "host_memory_mib", lambda: 64000)
+
+    class _AliveProc:
+        returncode = None
+
+        def poll(self):
+            return None
+
+    proc = _AliveProc()
+    model_dir = rt.models_dir / "hybrid-moe"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    shard1 = model_dir / "model-00001-of-00002.gguf"
+    shard2 = model_dir / "model-00002-of-00002.gguf"
+    # Build minimal valid GGUF headers with >= 2 MiB payload so mincore spans multiple pages.
+    _write_minimal_gguf(shard1, kvs={"general.architecture": "qwen4exp"}, tensor_names=["blk.0.ffn_gate_exps.weight"])
+    with shard1.open("ab") as fh:
+        fh.write(b"\x11" * (2 * 1024 * 1024))
+        fh.flush()
+        os.fsync(fh.fileno())
+    _write_minimal_gguf(shard2, tensor_names=["per_layer_token_embd.weight"])
+    with shard2.open("ab") as fh:
+        fh.write(b"\x22" * (2 * 1024 * 1024))
+        fh.flush()
+        os.fsync(fh.fileno())
+
+    model = ModelSpec(
+        id="hybrid-moe",
+        name="Qwen4-35B-A3B",
+        description="hybrid test",
+        format="gguf",
+        files=[
+            ModelFile(
+                repo="org/repo",
+                revision="a" * 40,
+                path=shard1.name,
+                size=shard1.stat().st_size,
+                sha256="b" * 64,
+                role="model",
+            ),
+            ModelFile(
+                repo="org/repo",
+                revision="a" * 40,
+                path=shard2.name,
+                size=shard2.stat().st_size,
+                sha256="c" * 64,
+                role="shard",
+            ),
+        ],
+    )
+    eng_rec = {"model_profile": {"format": "gguf", "ple_bytes": shard2.stat().st_size, "is_exl3": False}}
+
+    def _evict_file(path: Path, offset: int = 0, length: int | None = None) -> None:
+        fadvise = getattr(os, "posix_fadvise", None)
+        dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+        if fadvise is None or dontneed is None:
+            return
+        with path.open("rb") as fh:
+            evict_len = (path.stat().st_size - offset) if length is None else length
+            fadvise(fh.fileno(), offset, max(0, evict_len), dontneed)
+
+    # 1. Full-VRAM + PLE model: only warms PLE shard2, never touches backbone shard1.
+    _evict_file(shard1)
+    _evict_file(shard2)
+    plan_full_ple = ColabOneEngineLaunchPlan(
+        engine_id="llama_cpp",
+        engine_version="b13409",
+        label="full+ple",
+        args=["llama-server"],
+        env={},
+        effective_ctx=32768,
+        needs_hybrid=False,
+    )
+    task1 = ColabOneTask("load", model.id)
+    warmed1 = rt._prewarm_model_page_cache(task1, proc, model, shard1, plan_full_ple, eng_rec)
+    # `_find_ple_shard` reads the GGUF header (typically 4-32 KiB readahead), so mincore skips
+    # those already-hot head pages and warms the entire cold body of shard2 only.
+    assert shard2.stat().st_size - 256 * 1024 <= warmed1 <= shard2.stat().st_size
+    assert any("权重内存缓存预热完成" in lg["message"] for lg in task1.logs)
+
+    # 2. On Linux with mincore, immediately re-running prewarm sees 0 cold bytes and skips in <50ms,
+    #    and partially cold files read ONLY the evicted cold tail while skipping hot head pages.
+    if sys.platform.startswith("linux"):
+        with shard2.open("rb") as fh:
+            probed = _colabone_probe_cold_file_spans(fh.fileno(), shard2.stat().st_size)
+        assert probed is not None and probed[0] == 0
+        task_hot = ColabOneTask("load", model.id)
+        warmed_hot = rt._prewarm_model_page_cache(task_hot, proc, model, shard1, plan_full_ple, eng_rec)
+        assert warmed_hot == 0
+
+        # Evict only the second half (~1 MiB) of shard2; first 1 MiB stays hot in page cache.
+        _evict_file(shard2, offset=1024 * 1024)
+        warmed_partial = rt._prewarm_model_page_cache(
+            ColabOneTask("load", model.id), proc, model, shard1, plan_full_ple, eng_rec
+        )
+        assert 512 * 1024 <= warmed_partial <= (shard2.stat().st_size - 512 * 1024)
+
+    # 3. Full-VRAM with zero PLE skips completely (0 I/O).
+    _evict_file(shard1)
+    _evict_file(shard2)
+    warmed_no_ple = rt._prewarm_model_page_cache(
+        ColabOneTask("load", model.id),
+        proc,
+        model,
+        shard1,
+        plan_full_ple,
+        {"model_profile": {"format": "gguf", "ple_bytes": 0}},
+    )
+    assert warmed_no_ple == 0
+
+    # 4. Hybrid mode warms BOTH cold backbone and cold PLE shard.
+    _evict_file(shard1)
+    _evict_file(shard2)
+    plan_hybrid = ColabOneEngineLaunchPlan(
+        engine_id="llama_cpp",
+        engine_version="b13409",
+        label="hybrid",
+        args=["llama-server"],
+        env={},
+        effective_ctx=32768,
+        needs_hybrid=True,
+    )
+    warmed_hybrid = rt._prewarm_model_page_cache(
+        ColabOneTask("load", model.id), proc, model, shard1, plan_hybrid, eng_rec
+    )
+    assert warmed_hybrid >= (shard1.stat().st_size + shard2.stat().st_size - 512 * 1024)
+
+    # 5. Strata with `--ple-io direct` NEVER warms the O_DIRECT PLE shard; with `--mmap-experts` warms trunk.
+    #    Strata in RAM-arena mode (`mmap_experts=False` and no mmap fallback in stderr log) skips trunk.
+    _evict_file(shard1)
+    _evict_file(shard2)
+    strata_aux_log = rt.root / "engine" / "strata-logs" / "strata-arena.log"
+    strata_aux_log.parent.mkdir(parents=True, exist_ok=True)
+    strata_aux_log.write_text("strata: loaded RAM arena successfully\n", encoding="utf-8")
+    plan_strata_arena = ColabOneEngineLaunchPlan(
+        engine_id="strata",
+        engine_version="v0.2.33",
+        label="strata-arena",
+        args=["strata"],
+        env={},
+        effective_ctx=32768,
+        needs_hybrid=True,
+        extra={
+            "ple_io": "direct",
+            "mmap_experts": False,
+            "engine_stderr_log": str(strata_aux_log),
+            "ple_shard_path": str(shard2),
+            "trunk_paths": [str(shard1)],
+        },
+    )
+    assert rt._prewarm_model_page_cache(
+        ColabOneTask("load", model.id), proc, model, shard1, plan_strata_arena, eng_rec
+    ) == 0
+
+    # If Strata logs runtime fallback to FileExpertSource, trunk IS pre-warmed (PLE still excluded for direct).
+    strata_aux_log.write_text("strata: RAM headroom low, switching to FileExpertSource\n", encoding="utf-8")
+    warmed_strata_fb = rt._prewarm_model_page_cache(
+        ColabOneTask("load", model.id), proc, model, shard1, plan_strata_arena, eng_rec
+    )
+    assert (shard1.stat().st_size - 256 * 1024) <= warmed_strata_fb <= shard1.stat().st_size
+
+    _evict_file(shard1)
+    _evict_file(shard2)
+    plan_strata_direct = ColabOneEngineLaunchPlan(
+        engine_id="strata",
+        engine_version="v0.2.33",
+        label="strata-direct",
+        args=["strata"],
+        env={},
+        effective_ctx=32768,
+        needs_hybrid=True,
+        extra={
+            "ple_io": "direct",
+            "mmap_experts": True,
+            "ple_shard_path": str(shard2),
+            "trunk_paths": [str(shard1)],
+        },
+    )
+    warmed_strata = rt._prewarm_model_page_cache(
+        ColabOneTask("load", model.id), proc, model, shard1, plan_strata_direct, eng_rec
+    )
+    assert (shard1.stat().st_size - 256 * 1024) <= warmed_strata <= shard1.stat().st_size
+
+    # 5b. Path containment guard: external files outside rt.root are never opened or pre-warmed.
+    outside_file = tmp_path / "outside.gguf"
+    outside_file.write_bytes(b"\x33" * (2 * 1024 * 1024))
+    _evict_file(outside_file)
+    plan_escape = ColabOneEngineLaunchPlan(
+        engine_id="strata",
+        engine_version="v0.2.33",
+        label="strata-escape",
+        args=["strata"],
+        env={},
+        effective_ctx=32768,
+        needs_hybrid=True,
+        extra={
+            "ple_io": "mmap",
+            "mmap_experts": True,
+            "ple_shard_path": str(outside_file),
+            "trunk_paths": [str(outside_file)],
+        },
+    )
+    assert rt._prewarm_model_page_cache(
+        ColabOneTask("load", model.id), proc, model, shard1, plan_escape, eng_rec
+    ) == 0
+
+    # 5c. DeepSeek-V4.1 multi-shard Engram naming: all 7 shard names contain "Engram", so filename
+    #     matching must NOT classify every shard as PLE; backbone shards stay prioritized in backbone_paths.
+    ds_dir = rt.models_dir / "ds-v41-engram"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    ds_files: list[ModelFile] = []
+    ds_paths: list[Path] = []
+    for idx in range(1, 5):
+        p = ds_dir / f"DeepSeek-V4.1-Flash-Engram-Q3_K-0000{idx}-of-00004.gguf"
+        p.write_bytes(b"GGUF" + b"\x00" * 1024)
+        ds_paths.append(p)
+        ds_files.append(
+            ModelFile(
+                repo="org/ds",
+                revision="a" * 40,
+                path=p.name,
+                size=p.stat().st_size,
+                sha256="b" * 64,
+                role="model" if idx == 1 else "shard",
+            )
+        )
+    ds_model = ModelSpec(
+        id="ds-v41-engram",
+        name="DeepSeek-V4.1-Flash-Engram",
+        description="engram",
+        format="gguf",
+        files=ds_files,
+    )
+    bb_ds, ple_ds = rt._collect_page_cache_prewarm_targets(
+        ds_model,
+        ds_paths[0],
+        plan_hybrid,
+        {"model_profile": {"format": "gguf", "ple_bytes": 78 * 1024**3, "is_exl3": False}},
+    )
+    assert len(bb_ds) == 4 and len(ple_ds) == 0
+
+    # 5d. Single-file full-VRAM model with embedded host Engram/PLE table (no per_layer_token_embd header):
+    #     still returns that file in ple_paths on Linux (where mincore skips GPU tensors already read).
+    if sys.platform.startswith("linux"):
+        single_engram_dir = rt.models_dir / "single-engram"
+        single_engram_dir.mkdir(parents=True, exist_ok=True)
+        single_engram = single_engram_dir / "DeepSeek-V4.1-Engram.gguf"
+        single_engram.write_bytes(b"GGUF" + b"\x00" * 1024)
+        single_model = ModelSpec(
+            id="single-engram",
+            name="DeepSeek-V4.1-Engram",
+            description="single engram",
+            format="gguf",
+            files=[
+                ModelFile(
+                    repo="org/ds",
+                    revision="a" * 40,
+                    path=single_engram.name,
+                    size=single_engram.stat().st_size,
+                    sha256="b" * 64,
+                    role="model",
+                )
+            ],
+        )
+        bb_single, ple_single = rt._collect_page_cache_prewarm_targets(
+            single_model,
+            single_engram,
+            plan_full_ple,
+            {"model_profile": {"format": "gguf", "ple_bytes": 40 * 1024**3, "is_exl3": False}},
+        )
+        assert bb_single == [] and ple_single == [single_engram]
+
+    # 6. SGLang skips page-cache prewarm (weights are 100% VRAM resident).
+    _evict_file(shard1)
+    plan_sglang = ColabOneEngineLaunchPlan(
+        engine_id="sglang",
+        engine_version="1.0.0",
+        label="sglang",
+        args=["python", "-m", "sglang.launch_server"],
+        env={},
+        effective_ctx=32768,
+        needs_hybrid=False,
+    )
+    assert rt._prewarm_model_page_cache(
+        ColabOneTask("load", model.id), proc, model, shard1, plan_sglang, eng_rec
+    ) == 0
+
+    # 7. Tight RAM (< reserve) skips safely without error, and task cancellation aborts cleanly.
+    _evict_file(shard1)
+    monkeypatch.setattr(rt, "host_memory_mib", lambda: 4096)
+    assert rt._prewarm_model_page_cache(
+        ColabOneTask("load", model.id), proc, model, shard1, plan_hybrid, eng_rec
+    ) == 0
+    monkeypatch.setattr(rt, "host_memory_mib", lambda: 64000)
+    cancelled_task = ColabOneTask("load", model.id)
+    cancelled_task.request_cancel()
+    with pytest.raises(ColabOneCancelledError):
+        rt._prewarm_model_page_cache(cancelled_task, proc, model, shard1, plan_hybrid, eng_rec)
+
+
+def test_deployment_warmup_prefill_retries_fallback_sglang_pass2_and_jit_env(tmp_path, monkeypatch):
+    import requests as req_lib
+    from server.runtime import ColabOneRuntime, ColabOneTask
+
+    rt = ColabOneRuntime(tmp_path / "remote_warmup", ROOT / "catalog")
+    rt._warmup_retry_delay_seconds = 0.0
+
+    class _AliveProc:
+        returncode = None
+
+        def poll(self):
+            return None
+
+    class _Resp:
+        def __init__(self, status_code: int, text: str = "{}"):
+            self.status_code = status_code
+            self.text = text
+
+    proc = _AliveProc()
+
+    # 1. llama.cpp on 96G Blackwell: sends ~1024-token diverse prefill, max_tokens=8, cache_prompt=False,
+    #    retries transient 503 + ConnectionError cleanly, and logs completion only after HTTP 200.
+    calls: list[dict] = []
+    responses = [
+        req_lib.ConnectionError("starting"),
+        _Resp(503, '{"error":{"message":"Loading model"}}'),
+        _Resp(200, '{"choices":[{"message":{"content":"summary"}}]}'),
+    ]
+
+    class _MockHttp:
+        def post(self, url, json=None, timeout=None):
+            calls.append({"url": url, "json": json, "timeout": timeout})
+            nxt = responses.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+    rt.http = _MockHttp()
+    rt._warmup_local.context = {
+        "engine_id": "llama_cpp",
+        "engine_label": "llama.cpp",
+        "effective_ctx": 32768,
+        "gpu_total_mib": 97887,
+        "needs_hybrid": True,
+        "speculative_mode": "off",
+    }
+    task1 = ColabOneTask("load", "glm53-flash")
+    fatal = rt._warmup_llama(task1, proc, "glm53-flash")
+    rt._warmup_local.context = None
+    assert fatal == ""
+    assert len(calls) == 3
+    p1 = calls[0]["json"]
+    assert p1["model"] == "glm53-flash"
+    assert p1["max_tokens"] == 8
+    assert p1["cache_prompt"] is False
+    assert p1["stream"] is False
+    # Single user-only message (no system role) for universal strict Jinja template compatibility.
+    assert len(p1["messages"]) == 1
+    assert p1["messages"][0]["role"] == "user"
+    assert len(p1["messages"][0]["content"]) > 1500
+    assert any("CUDA 推理内核预热完成" in lg["message"] for lg in task1.logs)
+
+    # 2. SGLang: pure OpenAI payload (no llama-only cache_prompt) + Pass 2 RadixAttention prefix reuse.
+    sg_calls: list[dict] = []
+
+    class _MockSGLangHttp:
+        def post(self, url, json=None, timeout=None):
+            sg_calls.append(json)
+            return _Resp(200, '{"choices":[{"message":{"content":"ok"}}]}')
+
+    rt.http = _MockSGLangHttp()
+    rt._warmup_local.context = {
+        "engine_id": "sglang",
+        "engine_label": "SGLang",
+        "effective_ctx": 65536,
+        "gpu_total_mib": 97887,
+        "needs_hybrid": False,
+        "speculative_mode": "dflash2",
+    }
+    task_sg = ColabOneTask("load", "qwen-fp8")
+    assert rt._warmup_llama(task_sg, proc, "qwen-fp8") == ""
+    rt._warmup_local.context = None
+    assert len(sg_calls) == 2
+    assert "cache_prompt" not in sg_calls[0]
+    assert sg_calls[0]["max_tokens"] == 8
+    # Pass 2 shares Pass 1's exact user prefix and alternates user/assistant/user cleanly.
+    assert sg_calls[1]["messages"][:1] == sg_calls[0]["messages"]
+    assert [m["role"] for m in sg_calls[1]["messages"]] == ["user", "assistant", "user"]
+    assert sg_calls[1]["max_tokens"] == 4
+    assert any("RadixAttention / FlashInfer" in lg["message"] for lg in task_sg.logs)
+
+    # 2b. SGLang Pass 2 ReadTimeout logs timeout warning instead of falsely claiming completion.
+    sg_to_resps = [_Resp(200, '{"choices":[{"message":{"content":"ok"}}]}'), req_lib.ReadTimeout("p2")]
+
+    class _MockSGLangPass2TimeoutHttp:
+        def post(self, url, json=None, timeout=None):
+            nxt = sg_to_resps.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+    rt.http = _MockSGLangPass2TimeoutHttp()
+    rt._warmup_local.context = {
+        "engine_id": "sglang",
+        "engine_label": "SGLang",
+        "effective_ctx": 65536,
+        "gpu_total_mib": 97887,
+    }
+    task_sg_to = ColabOneTask("load", "qwen-fp8")
+    assert rt._warmup_llama(task_sg_to, proc, "qwen-fp8") == ""
+    rt._warmup_local.context = None
+    assert any("预热超时" in lg["message"] and lg["level"] == "warning" for lg in task_sg_to.logs)
+    assert not any("CUDA 推理内核预热完成" in lg["message"] for lg in task_sg_to.logs)
+
+    # 2c. SGLang Pass 2 non-200 HTTP 500 (non-fatal) logs HTTP warning instead of claiming completion.
+    sg_500_resps = [_Resp(200, '{"choices":[{"message":{"content":"ok"}}]}'), _Resp(500, "cascade hiccup")]
+
+    class _MockSGLangPass2Http500:
+        def post(self, url, json=None, timeout=None):
+            return sg_500_resps.pop(0)
+
+    rt.http = _MockSGLangPass2Http500()
+    rt._warmup_local.context = {
+        "engine_id": "sglang",
+        "engine_label": "SGLang",
+        "effective_ctx": 65536,
+        "gpu_total_mib": 97887,
+    }
+    task_sg_500 = ColabOneTask("load", "qwen-fp8")
+    assert rt._warmup_llama(task_sg_500, proc, "qwen-fp8") == ""
+    rt._warmup_local.context = None
+    assert any("HTTP 500" in lg["message"] and lg["level"] == "warning" for lg in task_sg_500.logs)
+    assert not any("CUDA 推理内核预热完成" in lg["message"] for lg in task_sg_500.logs)
+
+    # 3. HTTP 400/422 first strips optional `cache_prompt` while preserving the full prefill prompt,
+    #    then falls back to minimal 1-token prompt if still rejected.
+    fb_calls: list[dict] = []
+    fb_resps = [_Resp(422, '{"error":"unknown field cache_prompt"}'), _Resp(422, '{"error":"too long"}'), _Resp(200, "{}")]
+
+    class _MockFallbackHttp:
+        def post(self, url, json=None, timeout=None):
+            fb_calls.append(json)
+            return fb_resps.pop(0)
+
+    rt.http = _MockFallbackHttp()
+    rt._warmup_local.context = {
+        "engine_id": "llama_cpp",
+        "engine_label": "llama.cpp",
+        "effective_ctx": 16384,
+        "gpu_total_mib": 24576,
+    }
+    task_fb = ColabOneTask("load", "qwen4")
+    assert rt._warmup_llama(task_fb, proc, "qwen4") == ""
+    rt._warmup_local.context = None
+    assert len(fb_calls) == 3
+    assert fb_calls[0].get("cache_prompt") is False
+    assert "cache_prompt" not in fb_calls[1] and len(fb_calls[1]["messages"][0]["content"]) > 800
+    assert fb_calls[2]["messages"] == [{"role": "user", "content": "."}]
+    assert fb_calls[2]["max_tokens"] == 1
+
+    # 4. Fatal CUDA OOM during prefill warmup returns fatal error so `_load()` retries safer plan.
+    class _MockOomHttp:
+        def post(self, url, json=None, timeout=None):
+            return _Resp(500, "cudaMalloc failed: out of memory")
+
+    rt.http = _MockOomHttp()
+    oom_reason = rt._warmup_llama(ColabOneTask("load", "m"), proc, "m")
+    assert "out of memory" in oom_reason.lower()
+
+    # 5. Non-fatal non-200 logs an honest warning instead of falsely claiming warmup completed.
+    class _Mock500Http:
+        def post(self, url, json=None, timeout=None):
+            return _Resp(500, "internal template hiccup")
+
+    rt.http = _Mock500Http()
+    task_warn = ColabOneTask("load", "m")
+    assert rt._warmup_llama(task_warn, proc, "m") == ""
+    assert any("HTTP 500" in lg["message"] and lg["level"] == "warning" for lg in task_warn.logs)
+    assert not any("CUDA 推理内核预热完成" in lg["message"] for lg in task_warn.logs)
+
+    # 6. `_load()` propagates persistent CUDA/FlashInfer/Triton JIT cache env vars.
+    captured_envs: list[dict[str, str]] = []
+    rt2 = ColabOneRuntime(tmp_path / "remote_jit_env", ROOT / "catalog")
+    sf_model = ModelSpec(
+        id="fp8-sglang-test",
+        name="Qwen4-35B-A3B-FP8",
+        description="Safetensors FP8",
+        format="safetensors",
+        context_length=32768,
+        files=[
+            ModelFile(
+                repo="org/qwen4-fp8",
+                revision="a" * 40,
+                path="model.safetensors",
+                size=16 * 1024**3,
+                sha256="b" * 64,
+                role="model",
+            )
+        ],
+    )
+    rt2.models[sf_model.id] = sf_model
+    sf_file = rt2.models_dir / sf_model.id / "model.safetensors"
+    sf_file.parent.mkdir(parents=True, exist_ok=True)
+    sf_file.write_bytes(b"SF")
+    monkeypatch.setattr(
+        rt2,
+        "gpu_info",
+        lambda: {"name": "NVIDIA RTX PRO 6000 Blackwell", "compute_cap": "12.0", "total_mib": 97887, "used_mib": 200},
+    )
+    monkeypatch.setattr(rt2, "host_memory_mib", lambda: 150000)
+    monkeypatch.setattr(
+        "server.runtime.ColabOneSGLangAdapter.prepare",
+        classmethod(lambda cls, *a, **kw: (tmp_path / "sglang-py", "1.0.0")),
+    )
+
+    def _cap_start(task, args, **kw):
+        captured_envs.append(dict(kw.get("env") or {}))
+        p = _AliveProc()
+        rt2.proc = p
+        return p
+
+    class _Health200:
+        def get(self, url, timeout=2):
+            return _Resp(200, "ok")
+
+    monkeypatch.setattr(rt2, "_start_engine", _cap_start)
+    monkeypatch.setattr(rt2, "_http_session", lambda: _Health200())
+    # Also verify 3-arg monkeypatch of `_warmup_llama` stays 100% compatible!
+    monkeypatch.setattr(rt2, "_warmup_llama", lambda task, proc, mid: "")
+    rt2._load(ColabOneTask("load", sf_model.id), sf_model)
+    assert len(captured_envs) == 1
+    env0 = captured_envs[0]
+    assert env0["CUDA_CACHE_DISABLE"] == "0"
+    assert env0["CUDA_CACHE_MAXSIZE"] == str(2 * 1024**3)
+    assert env0["CUDA_CACHE_PATH"].endswith("engine/jit-cache/cuda")
+    assert env0["FLASHINFER_CACHE_DIR"].endswith("engine/jit-cache/flashinfer")
+    assert env0["TRITON_CACHE_DIR"].endswith("engine/jit-cache/triton")
+
+
+
 
 

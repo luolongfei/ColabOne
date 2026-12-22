@@ -1577,6 +1577,7 @@ class ColabOneStrataAdapter:
         trunk_siblings = cls._sibling_gguf_shards(trunk)
         is_multi_shard_trunk = len(trunk_siblings) > 1
         trunk_bytes = 0
+        trunk_shard_paths: list[str] = []
         try:
             ple_resolved = ple_shard.resolve() if ple_shard is not None else None
         except OSError:
@@ -1592,6 +1593,7 @@ class ColabOneStrataAdapter:
                             continue
                 if shard_p.is_file() and not shard_p.is_symlink():
                     trunk_bytes += int(shard_p.stat().st_size)
+                    trunk_shard_paths.append(str(shard_p))
             except OSError:
                 continue
         if trunk_bytes < 1024 * 1024:
@@ -1617,7 +1619,7 @@ class ColabOneStrataAdapter:
             vram_reserve_mib: int,
             ple_io_mode: str,
             enable_kv_resident: bool = True,
-        ) -> tuple[list[str], Path]:
+        ) -> tuple[list[str], Path, bool]:
             engine_log_path = log_dir / f"strata-{model.id}-plan{plan_idx}.log"
             engine_args: list[str] = []
             if shape == "inkling2":
@@ -1725,12 +1727,13 @@ class ColabOneStrataAdapter:
             ]
             if tokenizer_dir is not None:
                 cmd.extend(["--tokenizer", str(tokenizer_dir)])
-            return cmd, engine_log_path
+            return cmd, engine_log_path, ("--mmap-experts" in engine_args)
 
         primary_kv = cls._map_kv_quant(rec_kv, shape=shape)
         ple_tag = "零内存 PLE 直读" if (ple_shard is not None and ple_io == "direct") else "自适应 PLE"
+        ple_shard_str = str(ple_shard) if ple_shard is not None else ""
         plans: list[ColabOneEngineLaunchPlan] = []
-        cmd1, log1 = _make_plan_cmd(
+        cmd1, log1, mmap1 = _make_plan_cmd(
             plan_idx=1,
             kv_strata=primary_kv,
             ctx_size=ctx,
@@ -1753,6 +1756,9 @@ class ColabOneStrataAdapter:
                     "attention_backend": "strata_cuda",
                     "ple_io": ple_io,
                     "engine_stderr_log": str(log1),
+                    "mmap_experts": mmap1,
+                    "ple_shard_path": ple_shard_str,
+                    "trunk_paths": list(trunk_shard_paths),
                 },
             )
         )
@@ -1766,7 +1772,7 @@ class ColabOneStrataAdapter:
             tight_kv = "q4_0"
             tight_kv_mode = "q4_0"
             ctx_p2 = min(ctx, 131072) if primary_kv == "q4_0" else ctx
-        cmd2, log2 = _make_plan_cmd(
+        cmd2, log2, mmap2 = _make_plan_cmd(
             plan_idx=2,
             kv_strata=tight_kv,
             ctx_size=ctx_p2,
@@ -1789,6 +1795,9 @@ class ColabOneStrataAdapter:
                     "attention_backend": "strata_cuda",
                     "ple_io": ple_io,
                     "engine_stderr_log": str(log2),
+                    "mmap_experts": mmap2,
+                    "ple_shard_path": ple_shard_str,
+                    "trunk_paths": list(trunk_shard_paths),
                 },
             )
         )
@@ -1802,7 +1811,7 @@ class ColabOneStrataAdapter:
             if (ple_io == "direct" and host_ram_avail_mib >= 24576)
             else ple_io
         )
-        cmd3, log3 = _make_plan_cmd(
+        cmd3, log3, mmap3 = _make_plan_cmd(
             plan_idx=3,
             kv_strata=compat_kv,
             ctx_size=safe_ctx,
@@ -1825,6 +1834,9 @@ class ColabOneStrataAdapter:
                     "attention_backend": "strata_cuda",
                     "ple_io": compat_ple_io,
                     "engine_stderr_log": str(log3),
+                    "mmap_experts": mmap3,
+                    "ple_shard_path": ple_shard_str,
+                    "trunk_paths": list(trunk_shard_paths),
                 },
             )
         )
