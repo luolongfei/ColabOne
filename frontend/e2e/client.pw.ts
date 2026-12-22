@@ -3100,11 +3100,11 @@ test("model search spans the row and results expose size range downloads and lik
   expect(barBox.width).toBeGreaterThan(bodyBox.width - 20);
   expect(inputBox.width).toBeGreaterThan(barBox.width * 0.55);
   const facts = drawer.locator(".co-hub-facts");
-  await expect(facts).toContainText(/3\.81 GiB – 8\.00 GiB/);
+  await expect(facts).toContainText(/3\.81 GB – 8\.00 GB/);
   await expect(facts).toContainText(/2,000/);
   await expect(facts).toContainText(/120/);
   await drawer.getByRole("button", { name: "选择版本" }).click();
-  await expect(drawer.locator(".co-hub-download-summary")).toContainText("3.81 GiB");
+  await expect(drawer.locator(".co-hub-download-summary")).toContainText("3.81 GB");
   await expect(drawer.locator(".co-hub-download-summary")).toContainText(
     "共 2 个文件",
   );
@@ -3112,7 +3112,7 @@ test("model search spans the row and results expose size range downloads and lik
     .getByRole("radiogroup", { name: "选择量化版本" })
     .getByRole("radio", { name: /Qwen-Q8_0\.gguf/ })
     .click();
-  await expect(drawer.locator(".co-hub-download-summary")).toContainText("8.00 GiB");
+  await expect(drawer.locator(".co-hub-download-summary")).toContainText("8.00 GB");
   await expect(drawer.locator(".co-hub-download-summary")).toContainText(
     "共 1 个文件",
   );
@@ -3160,8 +3160,8 @@ test("loading more preserves pending size lookups and changed search clears sele
   await expect(drawer.locator(".co-hub-repo")).toHaveCount(2);
   await page.evaluate(() => (window as any).__finishDetails());
   await expect(drawer.locator(".co-hub-size strong")).toHaveText([
-    "3.81 GiB",
-    "3.81 GiB",
+    "3.81 GB",
+    "3.81 GB",
   ]);
   await drawer.getByRole("button", { name: "选择版本" }).first().click();
   await expect(
