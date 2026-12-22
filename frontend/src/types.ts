@@ -951,6 +951,59 @@ export interface ColabOneLiveSessionTokenResult {
   codec?: "h264" | "jpeg" | "fmp4" | string;
 }
 
+export interface ColabOneResetPreview {
+  endpoint: string;
+  active?: boolean;
+  accelerator?: string;
+  share_id?: string;
+  share_label?: string;
+  runtime_id?: string;
+  gpu?: {
+    name: string;
+    total_mib: number;
+    used_mib: number;
+    util_percent?: number | null;
+  };
+  loaded_model?: string | null;
+  loaded_model_name?: string;
+  active_engine?: string | null;
+  public_api_enabled?: boolean;
+  comfyui_running?: boolean;
+  comfyui_installed?: boolean;
+  comfyui_canvas_enabled?: boolean;
+  live_studio_running?: boolean;
+  live_has_active_clients?: boolean;
+  running_tasks_count?: number;
+  queued_tasks_count?: number;
+  downloaded_models_count?: number;
+  downloaded_models_bytes?: number;
+  reclaimable_disk_bytes?: number;
+  disk_free_bytes?: number;
+  disk_total_bytes?: number;
+  outputs_count?: number;
+  outputs_bytes?: number;
+  unsaved_outputs_count?: number;
+  unsaved_outputs_bytes?: number;
+  drive_connected?: boolean;
+  drive_pending?: number;
+  drive_mode?: string;
+  auto_export_pending?: boolean;
+}
+
+export interface ColabOneResetResult {
+  id: string;
+  endpoint: string;
+  completed_at: number;
+  keep_outputs: boolean;
+  vram_before_mib: number;
+  vram_after_mib: number;
+  vram_freed_mib: number;
+  disk_freed_bytes: number;
+  cleared_outputs_count: number;
+  cleaned_categories?: string[];
+  warnings?: string[];
+}
+
 export type ColabOneReleaseMode = "idle" | "never" | "cu_limit";
 export const COLABONE_DEFAULT_RELEASE_MODE: ColabOneReleaseMode = "idle";
 export const COLABONE_DEFAULT_RELEASE_CU_LIMIT = 10 as const;
@@ -968,6 +1021,7 @@ export interface RuntimeStatus {
   location?: InstanceLocation | null;
   id?: string;
   state: string;
+  resetting?: boolean;
   loaded_model?: string;
   gpu?: {
     name: string;
@@ -1486,6 +1540,7 @@ export interface ColabOneSnapshot {
   auth_url: string;
   drive_auth_hint?: string;
   release_force_prompt?: ColabOneReleaseForcePrompt | null;
+  last_reset?: ColabOneResetResult | null;
   setup: {
     colab: boolean;
     drive: boolean;
@@ -1769,6 +1824,7 @@ export const createColabOneSnapshot = (): ColabOneSnapshot => ({
   auth_url: "",
   drive_auth_hint: "",
   release_force_prompt: null,
+  last_reset: null,
   setup: { colab: false, drive: false, drive_authorized: false, hf: false },
   assign_proxy_settings: {
     enabled: false,

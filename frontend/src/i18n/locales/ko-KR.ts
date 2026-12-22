@@ -841,6 +841,43 @@ export const koKRMessages: ColabOneMessages = {
   "device.releaseForceConfirmBtn": "강제 해제",
   "device.releaseConfirmAll": "모두 중지 ({count})",
   "device.releaseConfirmSelected": "선택 항목 중지 ({count})",
+  "device.resetInstance": "인스턴스 초기화",
+  "device.resetSingle": "초기화",
+  "device.resetModalTitle": "원격 GPU 인스턴스 초기화",
+  "device.resetModalDesc":
+    "할당받은 GPU를 해제하지 않고 그대로 유지한 채, VRAM 및 메모리의 모델을 완전히 언로드하고 실행 중인 서비스와 작업을 중지하며 원격에 다운로드된 모델, 추론 엔진, ComfyUI 및 모든 격리 환경 캐시를 삭제합니다.",
+  "device.resetLoading": "원격 인스턴스 상태와 확보 가능 용량을 확인하는 중…",
+  "device.resetLoadFailed": "인스턴스 상태를 불러오지 못했습니다. 다시 시도해 주세요.",
+  "device.resetUpgradeNow": "원격 서비스 지금 핫 업데이트",
+  "device.resetMetricVram": "현재 VRAM 사용량",
+  "device.resetMetricReclaim": "확보 예정 디스크",
+  "device.resetMetricOutputs": "원격 결과물 파일",
+  "device.resetOutputsCount": "{count}개",
+  "device.resetOutputsCountWithUnsaved": "{count}개 (미내보내기 {unsaved}개)",
+  "device.resetActiveModelTag": "로드됨: {model}",
+  "device.resetActiveEngineTag": "실행 중: {engine}",
+  "device.resetSaveArtifactsTitle": "초기화 전에 중요한 결과물을 먼저 저장하세요",
+  "device.resetSaveArtifactsDescOutputs":
+    "현재 원격 인스턴스에 결과물 파일이 {total}개 있습니다(그중 {unsaved}개는 Google 드라이브로 아직 내보내지 않음). 기본값은 원격 VM의 결과물 사본도 함께 삭제합니다(Google 드라이브에 동기화되거나 로컬에 저장된 파일은 절대 삭제되지 않음). 다운로드 또는 동기화 후 초기화를 진행하세요.",
+  "device.resetSaveArtifactsDescKeep":
+    "원격 인스턴스의 로컬 결과물 사본을 유지하도록 선택했습니다. 세션을 넘어 안전하게 보관하려면 로컬 다운로드 또는 Google 드라이브 동기화를 권장합니다.",
+  "device.resetSaveArtifactsDescEmpty":
+    "이번 세션에서 보존할 대화나 임시 결과물이 있다면 먼저 저장해 주세요. 초기화 후에도 GPU 인스턴스는 온라인 상태를 유지하므로 바로 새 모델을 배포할 수 있습니다.",
+  "device.resetOpenGalleryBtn": "결과물 갤러리 열기",
+  "device.resetSyncDriveBtn": "먼저 Google 드라이브에 동기화",
+  "device.resetSyncDriveDone": "Google 드라이브 동기화 완료 및 인스턴스 상태 갱신됨",
+  "device.resetShareWarning":
+    "이 인스턴스는 공유 링크 \"{label}\"의 전용 GPU로 실행 중입니다. 초기화하면 게스트의 실행 중인 작업이 즉시 중단되고 모델 캐시가 삭제됩니다.",
+  "device.resetBusyTasksWarning":
+    "실행 중인 작업, 대기 중인 워크플로 또는 라이브 스튜디오 연결이 감지되었습니다. 초기화를 확인하면 즉시 중지하고 모든 VRAM을 해제합니다.",
+  "device.resetKeepOutputsLabel":
+    "원격 인스턴스의 로컬 결과물 사본 유지 (모델, VRAM, 엔진 및 격리 환경만 정리)",
+  "device.resetKeepOutputsHint":
+    "선택 여부와 관계없이 Google 드라이브에 동기화·내보내기되었거나 로컬에 저장된 결과물은 삭제되지 않습니다. 드라이브 연결과 자동 해제 보호 설정도 그대로 유지됩니다.",
+  "device.resetConfirmBtn": "초기화 확인 (GPU 유지)",
+  "device.resetInProgress": "원격 인스턴스를 초기화하는 중 (VRAM 해제 및 모델·환경 정리)…",
+  "device.toastResetDone":
+    "인스턴스 초기화 완료: VRAM {vramBefore}에서 {vramAfter}로 감소, 디스크 {diskFreed} 확보, GPU 온라인 유지",
   "device.toastRefreshed": "계정 과금 및 인스턴스 상태를 새로고침했습니다",
   "device.toastIdleSet": "유휴 자동 해제를 {policy}(으)로 설정했습니다",
   "device.toastReleaseModeSet": "자동 해제 정책을 {policy}(으)로 설정했습니다",

@@ -3029,6 +3029,12 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		result["started"] = true
 		return result, nil
 
+	case "runtime.reset.preview":
+		return c.PreviewResetInstance(ctx, asString(payload["endpoint"]))
+
+	case "runtime.reset":
+		return c.ResetInstance(ctx, asString(payload["endpoint"]), asBool(payload["keep_outputs"]))
+
 	case "runtime.release":
 		targetEP := asString(payload["endpoint"])
 		force := asBool(payload["force"])

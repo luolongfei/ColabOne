@@ -303,6 +303,15 @@ import {
   normalizeColabOneNotificationSettings,
 } from "./colabOneNotifications";
 import {
+  colabOneEstimateResetReclaimBytes,
+  colabOneFormatResetDiskBytes,
+  colabOneFormatResetEngineLabel,
+  colabOneFormatResetVram,
+  colabOneFormatResetVramUsage,
+  colabOneHasActiveResetWorkload,
+  colabOneResetRequiresUpgrade,
+} from "./colabOneRuntimeReset";
+import {
   COLABONE_ASSIGN_MAX_ATTEMPTS_UNLIMITED,
   COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL,
   COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS,
@@ -340,6 +349,7 @@ import {
   type ColabOneNotificationSettings,
   type ColabOneReleaseForcePrompt,
   type ColabOneReleaseMode,
+  type ColabOneResetPreview,
   type ColabOneSnapshot,
 } from "./types";
 
@@ -1511,6 +1521,18 @@ const currentActivity = computed(() =>
 );
 
 const showRelease = ref(false);
+const showReset = ref(false);
+const resetTargetEndpoint = ref<string>("");
+const resetPreview = ref<ColabOneResetPreview | null>(null);
+const resetPreviewLoading = ref(false);
+const resetPreviewError = ref("");
+const resetPreviewNeedsUpgrade = ref(false);
+const resetKeepOutputs = ref(false);
+const resetSyncingDrive = ref(false);
+const resetSubmitting = ref(false);
+let resetPreviewSeq = 0;
+let lastHandledResetId = "";
+let resetWatcherInitialized = false;
 const dismissedReleaseForcePromptId = ref("");
 const releaseForceAction = ref<"force" | "retry" | null>(null);
 const activeReleaseForcePrompt = computed<ColabOneReleaseForcePrompt | null>(
@@ -3497,6 +3519,9 @@ const operationBannerTitle = computed(() => {
   if (op.kind === "runtime_release" && op.stage === "preparing") {
     return t("device.releaseGracefulPreparing");
   }
+  if (op.kind === "runtime_reset") {
+    return t("device.resetInProgress");
+  }
   return tb(op.title);
 });
 
@@ -5239,6 +5264,190 @@ watch(showRelease, (open) => {
     releaseTargetEndpoint.value = undefined;
   }
 });
+
+watch(showReset, (open) => {
+  if (!open) {
+    resetPreviewSeq += 1;
+    resetPreview.value = null;
+    resetPreviewLoading.value = false;
+    resetPreviewError.value = "";
+    resetPreviewNeedsUpgrade.value = false;
+    resetKeepOutputs.value = false;
+    resetSyncingDrive.value = false;
+    resetTargetEndpoint.value = "";
+  }
+});
+
+watch(
+  [() => snapshotLoaded.value, () => state.value.last_reset?.id || ""],
+  ([loaded, nextId]) => {
+    if (!loaded) return;
+    if (!resetWatcherInitialized) {
+      resetWatcherInitialized = true;
+      if (nextId) {
+        lastHandledResetId = nextId;
+      }
+      return;
+    }
+    if (!nextId || nextId === lastHandledResetId) return;
+    lastHandledResetId = nextId;
+    const rec = state.value.last_reset;
+    if (!rec) return;
+    notify(
+      t("device.toastResetDone", {
+        vramBefore: colabOneFormatResetVram(rec.vram_before_mib),
+        vramAfter: colabOneFormatResetVram(rec.vram_after_mib),
+        diskFreed: colabOneFormatResetDiskBytes(rec.disk_freed_bytes),
+      }),
+      "success",
+      "runtime-reset-done",
+    );
+  },
+  { immediate: true },
+);
+
+async function loadResetPreview(endpoint: string) {
+  const seq = ++resetPreviewSeq;
+  resetPreviewLoading.value = true;
+  resetPreviewError.value = "";
+  resetPreviewNeedsUpgrade.value = false;
+  try {
+    const res = (await colabOneCommand("runtime.reset.preview", {
+      endpoint,
+    })) as ColabOneResetPreview | null;
+    if (seq !== resetPreviewSeq || !showReset.value) return;
+    resetPreview.value = res || null;
+  } catch (e) {
+    if (seq !== resetPreviewSeq || !showReset.value) return;
+    const rawErr = e instanceof Error ? e.message : String(e);
+    resetPreview.value = null;
+    resetPreviewNeedsUpgrade.value = colabOneResetRequiresUpgrade(rawErr);
+    resetPreviewError.value = friendlyErrorMessage(rawErr);
+  } finally {
+    if (seq === resetPreviewSeq) {
+      resetPreviewLoading.value = false;
+    }
+  }
+}
+
+async function openReset(endpoint?: string) {
+  const target = String(endpoint || state.value.runtime.id || "").trim();
+  if (!target) return;
+  resetTargetEndpoint.value = target;
+  resetKeepOutputs.value = false;
+  resetPreview.value = null;
+  resetPreviewError.value = "";
+  resetPreviewNeedsUpgrade.value = false;
+  showReset.value = true;
+  await loadResetPreview(target);
+}
+
+const resetEstimatedDiskBytes = computed(() =>
+  colabOneEstimateResetReclaimBytes(resetPreview.value, resetKeepOutputs.value),
+);
+
+const resetHasActiveWorkload = computed(() =>
+  colabOneHasActiveResetWorkload(resetPreview.value),
+);
+
+const resetErrorNeedsUpgrade = computed(
+  () =>
+    resetPreviewNeedsUpgrade.value ||
+    colabOneResetRequiresUpgrade(resetPreviewError.value),
+);
+
+const resetCanUpgradeFromModal = computed(
+  () =>
+    resetErrorNeedsUpgrade.value &&
+    upgradeBanner.value.canUpgrade &&
+    (!resetTargetEndpoint.value ||
+      resetTargetEndpoint.value === state.value.runtime.id),
+);
+
+const resetActiveEngineLabel = computed(() =>
+  colabOneFormatResetEngineLabel(resetPreview.value),
+);
+
+async function openGalleryFromReset() {
+  const target = resetTargetEndpoint.value;
+  const isCurrentActive =
+    !target || target === state.value.runtime.id || Boolean(resetPreview.value?.active);
+  const isShareDedicated = Boolean(resetPreview.value?.share_id);
+  showReset.value = false;
+  if (!isCurrentActive && !isShareDedicated && target) {
+    await switchInstance(target);
+    if (state.value.runtime.id !== target) return;
+  }
+  openOutputsFromDock();
+}
+
+async function syncDriveFromReset() {
+  if (resetSyncingDrive.value || busy.value || state.value.operation) return;
+  const sessionSeq = resetPreviewSeq;
+  const target = resetTargetEndpoint.value;
+  resetSyncingDrive.value = true;
+  try {
+    const res = await act("drive.sync");
+    if (!res) return;
+    // Wait for async drive.sync operation to finish before refreshing preview.
+    const deadline = Date.now() + 60_000;
+    while (
+      state.value.operation &&
+      Date.now() < deadline &&
+      showReset.value &&
+      sessionSeq === resetPreviewSeq
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      await syncSnapshotQuietly();
+    }
+    if (
+      showReset.value &&
+      sessionSeq === resetPreviewSeq &&
+      target &&
+      resetTargetEndpoint.value === target &&
+      !state.value.operation &&
+      !state.value.error
+    ) {
+      notify(t("device.resetSyncDriveDone"), "success");
+      await loadResetPreview(target);
+    }
+  } finally {
+    if (sessionSeq === resetPreviewSeq || !showReset.value) {
+      resetSyncingDrive.value = false;
+    }
+  }
+}
+
+async function upgradeFromResetModal() {
+  showReset.value = false;
+  await requestRuntimeUpgrade();
+}
+
+async function confirmResetInstance() {
+  if (
+    resetSubmitting.value ||
+    resetPreviewLoading.value ||
+    resetSyncingDrive.value ||
+    !resetPreview.value ||
+    busy.value ||
+    state.value.operation
+  ) {
+    return;
+  }
+  resetSubmitting.value = true;
+  resetWatcherInitialized = true;
+  try {
+    const result = await act("runtime.reset", {
+      endpoint: resetPreview.value.endpoint || resetTargetEndpoint.value,
+      keep_outputs: resetKeepOutputs.value,
+    });
+    if (result) {
+      showReset.value = false;
+    }
+  } finally {
+    resetSubmitting.value = false;
+  }
+}
 
 watch(
   () => state.value.release_force_prompt?.id || "",
@@ -8575,6 +8784,23 @@ onUnmounted(() => {
 
                     <AButton
                       v-if="
+                        state.runtime.state === 'ready' &&
+                        state.runtime.id
+                      "
+                      :disabled="
+                        busy || !!state.operation || !!state.runtime.resetting
+                      "
+                      data-testid="reset-instance-btn"
+                      @click="openReset(state.runtime.id)"
+                    >
+                      <template #icon>
+                        <PhArrowsClockwise :size="14" weight="bold" />
+                      </template>
+                      {{ t("device.resetInstance") }}
+                    </AButton>
+
+                    <AButton
+                      v-if="
                         state.runtime.state !== 'stopped' &&
                         state.runtime.id &&
                         instanceCount > 1
@@ -9491,6 +9717,22 @@ onUnmounted(() => {
                           @click="switchInstance(inst.id)"
                         >
                           {{ t("device.switchUse") }}
+                        </AButton>
+                        <AButton
+                          v-if="
+                            inst.managed &&
+                            (!inst.active || state.runtime.state === 'ready')
+                          "
+                          size="small"
+                          :disabled="
+                            busy ||
+                            !!state.operation ||
+                            (inst.active && !!state.runtime.resetting)
+                          "
+                          :data-testid="`reset-instance-btn-${inst.id}`"
+                          @click="openReset(inst.id)"
+                        >
+                          {{ t("device.resetSingle") }}
                         </AButton>
                         <AButton
                           danger
@@ -12357,6 +12599,263 @@ onUnmounted(() => {
                       count: selectedReleaseIds.length,
                     })
               }}
+            </AButton>
+          </div>
+        </div>
+      </AModal>
+
+      <!-- Modal: In-Place Reset Remote GPU Instance -->
+      <AModal
+        v-model:open="showReset"
+        :title="t('device.resetModalTitle')"
+        :width="580"
+        :mask-closable="!resetSubmitting && !resetSyncingDrive"
+        :closable="!resetSubmitting && !resetSyncingDrive"
+        :keyboard="!resetSubmitting && !resetSyncingDrive"
+        :footer="null"
+        centered
+      >
+        <div class="co-modal-stack" data-testid="reset-instance-modal">
+          <p class="co-muted co-modal-lead">
+            {{ t("device.resetModalDesc") }}
+          </p>
+
+          <div
+            v-if="resetPreviewLoading && !resetPreview"
+            class="co-release-skeleton"
+            role="status"
+            aria-busy="true"
+          >
+            <div class="co-reset-summary-card">
+              <div class="co-release-item-top">
+                <ColabOneSkeleton :width="156" :height="14" variant="text" />
+                <ColabOneSkeleton :width="54" :height="20" variant="tag" tone="subtle" :delay="40" />
+              </div>
+              <div class="co-reset-metrics">
+                <ColabOneSkeleton :width="'100%'" :height="48" :radius="10" variant="rect" tone="subtle" :delay="80" />
+                <ColabOneSkeleton :width="'100%'" :height="48" :radius="10" variant="rect" tone="subtle" :delay="120" />
+                <ColabOneSkeleton :width="'100%'" :height="48" :radius="10" variant="rect" tone="subtle" :delay="160" />
+              </div>
+            </div>
+            <span class="co-release-sk-caption">{{ t("device.resetLoading") }}</span>
+          </div>
+
+          <div v-else-if="resetPreviewError && !resetPreview" class="co-reset-error-box">
+            <AAlert
+              type="warning"
+              show-icon
+              :message="resetPreviewError || t('device.resetLoadFailed')"
+            />
+            <div class="co-reset-error-actions">
+              <AButton
+                v-if="resetCanUpgradeFromModal"
+                type="primary"
+                size="small"
+                :disabled="busy || !!state.operation"
+                data-testid="reset-upgrade-btn"
+                @click="upgradeFromResetModal"
+              >
+                {{ t("device.resetUpgradeNow") }}
+              </AButton>
+              <AButton
+                size="small"
+                :disabled="resetPreviewLoading"
+                @click="loadResetPreview(resetTargetEndpoint)"
+              >
+                {{ t("common.retry") }}
+              </AButton>
+            </div>
+          </div>
+
+          <template v-else-if="resetPreview">
+            <div class="co-reset-summary-card">
+              <div class="co-release-item-top">
+                <code class="co-mono">{{ resetPreview.endpoint || resetTargetEndpoint }}</code>
+                <ATag v-if="resetPreview.accelerator || resetPreview.gpu?.name">
+                  {{ resetPreview.accelerator || resetPreview.gpu?.name }}
+                </ATag>
+                <ATag v-if="resetPreview.share_id" color="purple">
+                  {{
+                    resetPreview.share_label
+                      ? t("device.tagShareDedicatedWithLabel", {
+                          label: resetPreview.share_label,
+                        })
+                      : t("device.tagShareDedicated")
+                  }}
+                </ATag>
+                <ATag v-if="resetPreview.loaded_model_name" color="blue">
+                  {{
+                    t("device.resetActiveModelTag", {
+                      model: resetPreview.loaded_model_name,
+                    })
+                  }}
+                </ATag>
+                <ATag v-else-if="resetActiveEngineLabel" color="blue">
+                  {{
+                    t("device.resetActiveEngineTag", {
+                      engine: resetActiveEngineLabel,
+                    })
+                  }}
+                </ATag>
+                <ATag v-if="resetHasActiveWorkload" color="processing">
+                  {{ t("device.releaseInstTaskRunning") }}
+                </ATag>
+              </div>
+
+              <div class="co-reset-metrics">
+                <div class="co-reset-metric">
+                  <span class="co-reset-metric-label">{{ t("device.resetMetricVram") }}</span>
+                  <strong class="co-reset-metric-value">
+                    {{
+                      colabOneFormatResetVramUsage(
+                        resetPreview.gpu?.used_mib,
+                        resetPreview.gpu?.total_mib,
+                      )
+                    }}
+                  </strong>
+                </div>
+                <div class="co-reset-metric">
+                  <span class="co-reset-metric-label">{{ t("device.resetMetricReclaim") }}</span>
+                  <strong class="co-reset-metric-value">
+                    {{ colabOneFormatResetDiskBytes(resetEstimatedDiskBytes) }}
+                  </strong>
+                </div>
+                <div class="co-reset-metric">
+                  <span class="co-reset-metric-label">{{ t("device.resetMetricOutputs") }}</span>
+                  <strong class="co-reset-metric-value">
+                    {{
+                      (resetPreview.unsaved_outputs_count || 0) > 0
+                        ? t("device.resetOutputsCountWithUnsaved", {
+                            count: resetPreview.outputs_count || 0,
+                            unsaved: resetPreview.unsaved_outputs_count || 0,
+                          })
+                        : t("device.resetOutputsCount", {
+                            count: resetPreview.outputs_count || 0,
+                          })
+                    }}
+                  </strong>
+                </div>
+              </div>
+            </div>
+
+            <AAlert
+              type="warning"
+              show-icon
+              class="co-reset-artifacts-alert"
+              :message="t('device.resetSaveArtifactsTitle')"
+            >
+              <template #description>
+                <div class="co-reset-artifacts-body">
+                  <p>
+                    {{
+                      (resetPreview.outputs_count || 0) > 0
+                        ? resetKeepOutputs
+                          ? t("device.resetSaveArtifactsDescKeep")
+                          : t("device.resetSaveArtifactsDescOutputs", {
+                              total: resetPreview.outputs_count || 0,
+                              unsaved: resetPreview.unsaved_outputs_count || 0,
+                            })
+                        : t("device.resetSaveArtifactsDescEmpty")
+                    }}
+                  </p>
+                  <div
+                    v-if="!resetPreview.share_id"
+                    class="co-reset-safeguard-actions"
+                  >
+                    <AButton
+                      size="small"
+                      :disabled="resetSubmitting || resetSyncingDrive"
+                      data-testid="reset-open-gallery-btn"
+                      @click="openGalleryFromReset"
+                    >
+                      <template #icon>
+                        <PhImage :size="14" />
+                      </template>
+                      {{ t("device.resetOpenGalleryBtn") }}
+                    </AButton>
+                    <AButton
+                      v-if="
+                        resetPreview.active &&
+                        (resetPreview.drive_connected || state.setup.drive)
+                      "
+                      size="small"
+                      :loading="resetSyncingDrive"
+                      :disabled="resetSubmitting || busy || !!state.operation"
+                      data-testid="reset-sync-drive-btn"
+                      @click="syncDriveFromReset"
+                    >
+                      <template #icon>
+                        <PhUploadSimple :size="14" />
+                      </template>
+                      {{ t("device.resetSyncDriveBtn") }}
+                    </AButton>
+                  </div>
+                </div>
+              </template>
+            </AAlert>
+
+            <AAlert
+              v-if="resetPreview.share_id"
+              type="error"
+              show-icon
+              :message="
+                t('device.resetShareWarning', {
+                  label: resetPreview.share_label || resetPreview.share_id,
+                })
+              "
+            />
+
+            <AAlert
+              v-if="resetHasActiveWorkload"
+              type="warning"
+              show-icon
+              :message="t('device.resetBusyTasksWarning')"
+            />
+
+            <div class="co-reset-option-box">
+              <ACheckbox
+                v-model:checked="resetKeepOutputs"
+                :disabled="resetSubmitting || resetSyncingDrive"
+                data-testid="reset-keep-outputs-checkbox"
+              >
+                {{ t("device.resetKeepOutputsLabel") }}
+              </ACheckbox>
+              <p class="co-reset-option-hint">
+                {{ t("device.resetKeepOutputsHint") }}
+              </p>
+            </div>
+          </template>
+
+          <AAlert
+            v-if="state.operation"
+            type="info"
+            show-icon
+            :message="t('device.releaseBusyNotice')"
+          />
+
+          <div class="co-modal-footer">
+            <AButton
+              :disabled="resetSubmitting || resetSyncingDrive"
+              @click="showReset = false"
+            >
+              {{ t("common.cancel") }}
+            </AButton>
+            <AButton
+              type="primary"
+              danger
+              :loading="resetSubmitting"
+              :disabled="
+                resetSubmitting ||
+                resetPreviewLoading ||
+                resetSyncingDrive ||
+                busy ||
+                !!state.operation ||
+                !resetPreview
+              "
+              data-testid="reset-confirm-btn"
+              @click="confirmResetInstance"
+            >
+              {{ t("device.resetConfirmBtn") }}
             </AButton>
           </div>
         </div>
@@ -15628,6 +16127,94 @@ onUnmounted(() => {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.co-reset-summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--co-border-secondary);
+  background: var(--co-subtle);
+}
+
+.co-reset-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.co-reset-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border-secondary);
+  background: var(--co-surface);
+  min-width: 0;
+}
+
+.co-reset-metric-label {
+  font-size: 11px;
+  color: var(--co-muted);
+}
+
+.co-reset-metric-value {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--co-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-reset-artifacts-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.co-reset-artifacts-body p {
+  margin: 0;
+}
+
+.co-reset-safeguard-actions,
+.co-reset-error-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-reset-error-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.co-reset-option-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border-secondary);
+  background: var(--co-subtle);
+}
+
+.co-reset-option-hint {
+  margin: 0 0 0 24px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--co-muted);
+}
+
+@media (max-width: 560px) {
+  .co-reset-metrics {
+    grid-template-columns: 1fr;
+  }
 }
 
 .co-release-item-desc {

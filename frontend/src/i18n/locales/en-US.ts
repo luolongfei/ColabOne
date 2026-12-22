@@ -846,6 +846,43 @@ export const enUSMessages: ColabOneMessages = {
   "device.releaseForceConfirmBtn": "Force Release",
   "device.releaseConfirmAll": "Stop All ({count})",
   "device.releaseConfirmSelected": "Stop Selected ({count})",
+  "device.resetInstance": "Reset Instance",
+  "device.resetSingle": "Reset",
+  "device.resetModalTitle": "Reset Remote GPU Instance",
+  "device.resetModalDesc":
+    "Keep your allocated GPU online without releasing it, unload all models from VRAM and RAM, stop running services and tasks, and deep-clean downloaded models, inference engines, ComfyUI, and isolated environment caches on the VM.",
+  "device.resetLoading": "Inspecting remote instance state and reclaimable disk space…",
+  "device.resetLoadFailed": "Failed to inspect the remote instance. Please retry.",
+  "device.resetUpgradeNow": "Hot-Update Remote Service",
+  "device.resetMetricVram": "Current VRAM",
+  "device.resetMetricReclaim": "Est. Disk Freed",
+  "device.resetMetricOutputs": "Remote Outputs",
+  "device.resetOutputsCount": "{count} item(s)",
+  "device.resetOutputsCountWithUnsaved": "{count} ({unsaved} unexported)",
+  "device.resetActiveModelTag": "Loaded: {model}",
+  "device.resetActiveEngineTag": "Active: {engine}",
+  "device.resetSaveArtifactsTitle": "Save important outputs before resetting",
+  "device.resetSaveArtifactsDescOutputs":
+    "This remote instance currently holds {total} output file(s) ({unsaved} not yet exported to Google Drive). By default, VM-local output copies will be cleared (files already synced to Google Drive or saved locally are never deleted). Download or sync them before confirming.",
+  "device.resetSaveArtifactsDescKeep":
+    "VM-local output copies will be kept on this instance. For long-term persistence across sessions, downloading locally or syncing to Google Drive is still recommended.",
+  "device.resetSaveArtifactsDescEmpty":
+    "Make sure any external chats or temporary artifacts you need are saved. Your GPU instance stays online after reset so you can immediately deploy a new model.",
+  "device.resetOpenGalleryBtn": "Open Output Gallery",
+  "device.resetSyncDriveBtn": "Sync to Google Drive First",
+  "device.resetSyncDriveDone": "Google Drive synced and instance status refreshed",
+  "device.resetShareWarning":
+    "This instance is serving workflow share \"{label}\". Resetting it will immediately interrupt active guest tasks and clear cached models.",
+  "device.resetBusyTasksWarning":
+    "Active tasks, queued workflows, or a Live Studio session are running. Confirming reset will stop them immediately and free all VRAM.",
+  "device.resetKeepOutputsLabel":
+    "Keep VM-local output copies on this instance (clean models, VRAM, engines, and isolated environments only)",
+  "device.resetKeepOutputsHint":
+    "Regardless of this option, files already synced or exported to Google Drive or saved locally are never deleted. Drive mount and release guard settings stay intact.",
+  "device.resetConfirmBtn": "Confirm Reset (Keep GPU)",
+  "device.resetInProgress": "Resetting remote instance (unloading VRAM and clearing models & environments)…",
+  "device.toastResetDone":
+    "Instance reset complete: VRAM {vramBefore} to {vramAfter}, freed {diskFreed} disk space, GPU stays online",
   "device.toastRefreshed": "Billing and instance status refreshed",
   "device.toastIdleSet": "Idle auto-release set to {policy}",
   "device.toastReleaseModeSet": "Auto-release policy set to {policy}",

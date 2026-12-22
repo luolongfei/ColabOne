@@ -101,6 +101,11 @@ class ColabOneClearWorkflowQueueRequest(BaseModel):
     task_ids: list[str] | None = None
 
 
+class ColabOneResetInstanceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    keep_outputs: bool = False
+
+
 class ColabOneFashionModelGenRequest(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True, allow_inf_nan=False)
     task_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
@@ -295,7 +300,12 @@ def create_colabone_app(runtime, token, background=False):
     def health():
         return {"ok": True, "version": "0.1.0"}
 
+    async def reject_if_resetting():
+        if getattr(runtime, "resetting", False):
+            raise ColabOneConflictError("实例正在重置，请稍候")
+
     auth = [Depends(authorize)]
+    auth_mut = [Depends(authorize), Depends(reject_if_resetting)]
 
     @app.get("/api/v1/service-health", dependencies=auth)
     async def service_health():
@@ -325,19 +335,19 @@ def create_colabone_app(runtime, token, background=False):
             "live_catalog": runtime.live.catalog_summary(),
         }
 
-    @app.post("/api/v1/public-api/start", dependencies=auth)
+    @app.post("/api/v1/public-api/start", dependencies=auth_mut)
     def public_start(body: ColabOnePublicConfig):
         return runtime.public_api.start(body.model_dump())
 
-    @app.post("/api/v1/public-api/stop", dependencies=auth)
+    @app.post("/api/v1/public-api/stop", dependencies=auth_mut)
     def public_stop():
         return runtime.public_api.stop()
 
-    @app.post("/api/v1/public-api/compaction", dependencies=auth)
+    @app.post("/api/v1/public-api/compaction", dependencies=auth_mut)
     def public_compaction_policy(body: ColabOneCompactionPolicy):
         return runtime.public_api.update_compaction_policy(body.model_dump())
 
-    @app.post("/api/v1/public-api/reasoning", dependencies=auth)
+    @app.post("/api/v1/public-api/reasoning", dependencies=auth_mut)
     def public_reasoning_policy(body: ColabOneReasoningPolicy):
         return runtime.public_api.update_reasoning_policy(body.model_dump())
 
@@ -395,11 +405,11 @@ def create_colabone_app(runtime, token, background=False):
     def activity(body: ColabOneActivityRequest):
         return runtime.touch(body.hold_seconds)
 
-    @app.post("/api/v1/drive/connect", dependencies=auth)
+    @app.post("/api/v1/drive/connect", dependencies=auth_mut)
     def drive_connect():
         return runtime.connect_drive()
 
-    @app.post("/api/v1/drive/sync", dependencies=auth)
+    @app.post("/api/v1/drive/sync", dependencies=auth_mut)
     def drive_sync():
         return runtime.sync_drive()
 
@@ -407,11 +417,11 @@ def create_colabone_app(runtime, token, background=False):
     def models():
         return runtime.list_models()
 
-    @app.post("/api/v1/models", dependencies=auth)
+    @app.post("/api/v1/models", dependencies=auth_mut)
     def add(body: ModelSpec):
         return runtime.add_model(body.model_dump())
 
-    @app.post("/api/v1/models/{model_id}/download", dependencies=auth)
+    @app.post("/api/v1/models/{model_id}/download", dependencies=auth_mut)
     def download(model_id: str, body: ColabOneDownloadRequest):
         options = body.model_dump(
             include={
@@ -431,45 +441,45 @@ def create_colabone_app(runtime, token, background=False):
             options=options or None,
         )
 
-    @app.post("/api/v1/models/{model_id}/load", dependencies=auth)
+    @app.post("/api/v1/models/{model_id}/load", dependencies=auth_mut)
     def load(model_id: str, body: ColabOneLoadOptions = ColabOneLoadOptions()):
         return runtime.load(model_id, body.model_dump(exclude_none=True))
 
-    @app.post("/api/v1/models/{model_id}/api-id", dependencies=auth)
+    @app.post("/api/v1/models/{model_id}/api-id", dependencies=auth_mut)
     def update_model_api_id(model_id: str, body: ColabOneModelApiIdRequest):
         return runtime.update_model_api_id(model_id, body.api_id)
 
-    @app.post("/api/v1/unload", dependencies=auth)
+    @app.post("/api/v1/unload", dependencies=auth_mut)
     def unload():
         runtime.unload()
         return {"ok": True}
 
-    @app.delete("/api/v1/models/{model_id}", dependencies=auth)
+    @app.delete("/api/v1/models/{model_id}", dependencies=auth_mut)
     def delete(model_id: str):
         runtime.delete(model_id)
         return {"ok": True}
 
-    @app.post("/api/v1/comfyui/start", dependencies=auth)
+    @app.post("/api/v1/comfyui/start", dependencies=auth_mut)
     def comfyui_start():
         return runtime.start_comfyui()
 
-    @app.post("/api/v1/comfyui/stop", dependencies=auth)
+    @app.post("/api/v1/comfyui/stop", dependencies=auth_mut)
     def comfyui_stop():
         runtime.stop_comfyui()
         return {"ok": True}
 
-    @app.post("/api/v1/comfyui/free", dependencies=auth)
+    @app.post("/api/v1/comfyui/free", dependencies=auth_mut)
     def comfyui_free():
         return runtime.free_comfyui()
 
-    @app.post("/api/v1/comfyui/canvas/start", dependencies=auth)
+    @app.post("/api/v1/comfyui/canvas/start", dependencies=auth_mut)
     def comfyui_canvas_start(body: ComfyCanvasConfig):
         runtime.touch()
         if runtime.comfy.is_running():
             return runtime.comfy.start_canvas(body.model_dump())
         return runtime.comfy.canvas.start(body.model_dump())
 
-    @app.post("/api/v1/comfyui/canvas/stop", dependencies=auth)
+    @app.post("/api/v1/comfyui/canvas/stop", dependencies=auth_mut)
     def comfyui_canvas_stop():
         return runtime.comfy.stop_canvas()
 
@@ -482,15 +492,15 @@ def create_colabone_app(runtime, token, background=False):
     def comfyui_tts_engines():
         return runtime.comfy.list_tts_engines()
 
-    @app.post("/api/v1/comfyui/tts-preview", dependencies=auth)
+    @app.post("/api/v1/comfyui/tts-preview", dependencies=auth_mut)
     def comfyui_tts_preview(body: ComfyTtsPreviewRequest):
         return runtime.preview_comfyui_tts(body.model_dump())
 
-    @app.post("/api/v1/comfyui/tts-preview/prefetch", dependencies=auth)
+    @app.post("/api/v1/comfyui/tts-preview/prefetch", dependencies=auth_mut)
     def comfyui_tts_preview_prefetch(body: ComfyTtsPreviewPrefetchRequest):
         return runtime.prefetch_comfyui_tts_previews(body.model_dump())
 
-    @app.post("/api/v1/comfyui/tts-preview/prefetch/cancel", dependencies=auth)
+    @app.post("/api/v1/comfyui/tts-preview/prefetch/cancel", dependencies=auth_mut)
     def comfyui_tts_preview_prefetch_cancel():
         return runtime.cancel_comfyui_tts_preview_prefetch()
 
@@ -503,6 +513,8 @@ def create_colabone_app(runtime, token, background=False):
         with runtime.lock:
             if runtime.quiescing or runtime.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
+            if getattr(runtime, "resetting", False):
+                raise ColabOneConflictError("实例正在重置，请稍候")
             runtime.touch()
         return runtime.comfy.get_tts_preview(preview_id, offset=offset, length=length)
 
@@ -510,28 +522,28 @@ def create_colabone_app(runtime, token, background=False):
     def comfyui_workflows():
         return runtime.comfy.store.list_workflows()
 
-    @app.post("/api/v1/comfyui/workflows", dependencies=auth)
+    @app.post("/api/v1/comfyui/workflows", dependencies=auth_mut)
     def comfyui_save_workflow(body: WorkflowImportRequest):
         runtime.touch()
         return runtime.comfy.store.save_workflow(body)
 
-    @app.delete("/api/v1/comfyui/workflows/{workflow_id}", dependencies=auth)
+    @app.delete("/api/v1/comfyui/workflows/{workflow_id}", dependencies=auth_mut)
     def comfyui_delete_workflow(workflow_id: str):
         runtime.touch()
         runtime.comfy.store.delete_workflow(workflow_id)
         runtime._mark_dirty("workflow:" + workflow_id)
         return {"ok": True}
 
-    @app.post("/api/v1/comfyui/inputs", dependencies=auth)
+    @app.post("/api/v1/comfyui/inputs", dependencies=auth_mut)
     def comfyui_upload_input(body: ColabOneComfyInputUpload):
         runtime.touch()
         return runtime.comfy.store.save_input(body.filename, body.data)
 
-    @app.post("/api/v1/comfyui/run", dependencies=auth)
+    @app.post("/api/v1/comfyui/run", dependencies=auth_mut)
     def comfyui_run(body: WorkflowRunRequest):
         return runtime.run_comfyui_workflow(body.model_dump())
 
-    @app.post("/api/v1/comfyui/fashion/model-generate", dependencies=auth)
+    @app.post("/api/v1/comfyui/fashion/model-generate", dependencies=auth_mut)
     async def comfyui_fashion_model_generate(body: ColabOneFashionModelGenRequest, request: Request):
         cancelled = threading.Event()
         worker = asyncio.create_task(asyncio.to_thread(
@@ -550,7 +562,7 @@ def create_colabone_app(runtime, token, background=False):
             if not worker.done():
                 cancelled.set()
 
-    @app.post("/api/v1/comfyui/fashion/inspect-hands", dependencies=auth)
+    @app.post("/api/v1/comfyui/fashion/inspect-hands", dependencies=auth_mut)
     def comfyui_fashion_inspect_hands(body: ColabOneFashionInspectHandsRequest):
         import tempfile
         from server.comfyui import _decode_input_b64, _normalize_image_bytes
@@ -588,15 +600,15 @@ def create_colabone_app(runtime, token, background=False):
             if not worker.done():
                 cancelled.set()
 
-    @app.post("/api/v1/comfyui/anime/cast-generate", dependencies=auth)
+    @app.post("/api/v1/comfyui/anime/cast-generate", dependencies=auth_mut)
     async def comfyui_anime_cast_generate(request: Request, body: dict = Body(default={})):
         return await _run_cancellable_anime_action("cast_generate", dict(body or {}), request)
 
-    @app.post("/api/v1/comfyui/anime/keyframe-generate", dependencies=auth)
+    @app.post("/api/v1/comfyui/anime/keyframe-generate", dependencies=auth_mut)
     async def comfyui_anime_keyframe_generate(request: Request, body: dict = Body(default={})):
         return await _run_cancellable_anime_action("keyframe_generate", dict(body or {}), request)
 
-    @app.post("/api/v1/comfyui/anime/keyframe-edit", dependencies=auth)
+    @app.post("/api/v1/comfyui/anime/keyframe-edit", dependencies=auth_mut)
     async def comfyui_anime_keyframe_edit(request: Request, body: dict = Body(default={})):
         return await _run_cancellable_anime_action("keyframe_edit", dict(body or {}), request)
 
@@ -604,7 +616,7 @@ def create_colabone_app(runtime, token, background=False):
     def comfyui_anime_cache_status():
         return runtime.get_anime_cache_status()
 
-    @app.post("/api/v1/comfyui/anime/cache/clear", dependencies=auth)
+    @app.post("/api/v1/comfyui/anime/cache/clear", dependencies=auth_mut)
     def comfyui_anime_cache_clear(body: dict = Body(default={})):
         return runtime.clear_anime_cache(dict(body or {}))
 
@@ -630,23 +642,23 @@ def create_colabone_app(runtime, token, background=False):
             if not worker.done():
                 cancelled.set()
 
-    @app.post("/api/v1/comfyui/audio_extract/upload/init", dependencies=auth)
+    @app.post("/api/v1/comfyui/audio_extract/upload/init", dependencies=auth_mut)
     def comfyui_audio_extract_upload_init(body: dict = Body(default={})):
         return runtime.audio_extract_upload_init(dict(body or {}))
 
-    @app.post("/api/v1/comfyui/audio_extract/upload/chunk", dependencies=auth)
+    @app.post("/api/v1/comfyui/audio_extract/upload/chunk", dependencies=auth_mut)
     def comfyui_audio_extract_upload_chunk(body: dict = Body(default={})):
         return runtime.audio_extract_upload_chunk(dict(body or {}))
 
-    @app.post("/api/v1/comfyui/audio_extract/upload/finish", dependencies=auth)
+    @app.post("/api/v1/comfyui/audio_extract/upload/finish", dependencies=auth_mut)
     def comfyui_audio_extract_upload_finish(body: dict = Body(default={})):
         return runtime.audio_extract_upload_finish(dict(body or {}))
 
-    @app.post("/api/v1/comfyui/audio_extract/probe", dependencies=auth)
+    @app.post("/api/v1/comfyui/audio_extract/probe", dependencies=auth_mut)
     async def comfyui_audio_extract_probe(request: Request, body: dict = Body(default={})):
         return await _run_cancellable_audio_extract_action("probe", dict(body or {}), request)
 
-    @app.post("/api/v1/comfyui/audio_extract/sam3_preview", dependencies=auth)
+    @app.post("/api/v1/comfyui/audio_extract/sam3_preview", dependencies=auth_mut)
     async def comfyui_audio_extract_sam3_preview(request: Request, body: dict = Body(default={})):
         return await _run_cancellable_audio_extract_action("sam3_preview", dict(body or {}), request)
 
@@ -654,18 +666,18 @@ def create_colabone_app(runtime, token, background=False):
     def comfyui_audio_extract_cache_status():
         return runtime.get_audio_extract_cache_status()
 
-    @app.post("/api/v1/comfyui/audio_extract/cache/clear", dependencies=auth)
+    @app.post("/api/v1/comfyui/audio_extract/cache/clear", dependencies=auth_mut)
     def comfyui_audio_extract_cache_clear(body: dict = Body(default={})):
         return runtime.clear_audio_extract_cache(dict(body or {}))
 
-    @app.post("/api/v1/comfyui/queue/clear", dependencies=auth)
+    @app.post("/api/v1/comfyui/queue/clear", dependencies=auth_mut)
     def comfyui_clear_queue(
         body: ColabOneClearWorkflowQueueRequest | None = Body(default=None),
     ):
         task_ids = body.task_ids if body is not None else None
         return runtime.clear_comfyui_workflow_queue(task_ids=task_ids)
 
-    @app.post("/api/v1/comfyui/auto-release", dependencies=auth)
+    @app.post("/api/v1/comfyui/auto-release", dependencies=auth_mut)
     def comfyui_auto_release(body: ColabOneWorkflowAutoReleaseRequest):
         return runtime.set_comfyui_auto_release(body.enabled)
 
@@ -678,11 +690,11 @@ def create_colabone_app(runtime, token, background=False):
         runtime.touch()
         return runtime.comfy.store.asset(output_id, offset, length)
 
-    @app.post("/api/v1/comfyui/outputs/{output_id}/export-drive", dependencies=auth)
+    @app.post("/api/v1/comfyui/outputs/{output_id}/export-drive", dependencies=auth_mut)
     def comfyui_export_output_drive(output_id: str):
         return runtime.export_comfy_output_to_drive(output_id)
 
-    @app.delete("/api/v1/comfyui/outputs/{output_id}", dependencies=auth)
+    @app.delete("/api/v1/comfyui/outputs/{output_id}", dependencies=auth_mut)
     def comfyui_delete_output(
         output_id: str,
         runtime_only: bool = Query(default=False),
@@ -705,23 +717,23 @@ def create_colabone_app(runtime, token, background=False):
     def live_vram_check(body: ColabOneLiveSessionConfig):
         return runtime.live_check_vram(body.model_dump())
 
-    @app.post("/api/v1/live/start", dependencies=auth)
+    @app.post("/api/v1/live/start", dependencies=auth_mut)
     def live_start(body: ColabOneLiveStartRequest):
         return runtime.start_live_studio(body.model_dump())
 
-    @app.post("/api/v1/live/stop", dependencies=auth)
+    @app.post("/api/v1/live/stop", dependencies=auth_mut)
     def live_stop():
         return runtime.stop_live_studio()
 
-    @app.post("/api/v1/live/session-token", dependencies=auth)
+    @app.post("/api/v1/live/session-token", dependencies=auth_mut)
     def live_session_token():
         return runtime.live_session_token()
 
-    @app.post("/api/v1/live/companion-ticket", dependencies=auth)
+    @app.post("/api/v1/live/companion-ticket", dependencies=auth_mut)
     def live_companion_ticket():
         return runtime.live_companion_ticket()
 
-    @app.post("/api/v1/live/companion-disconnect", dependencies=auth)
+    @app.post("/api/v1/live/companion-disconnect", dependencies=auth_mut)
     def live_companion_disconnect():
         return runtime.live_companion_disconnect()
 
@@ -733,20 +745,20 @@ def create_colabone_app(runtime, token, background=False):
     def live_avatars():
         return runtime.live.list_avatars()
 
-    @app.post("/api/v1/live/avatars", dependencies=auth)
+    @app.post("/api/v1/live/avatars", dependencies=auth_mut)
     def live_save_avatar(body: ColabOneLiveAvatarSaveRequest):
         return runtime.save_live_avatar(body.model_dump())
 
-    @app.post("/api/v1/live/avatars/build-pack", dependencies=auth)
+    @app.post("/api/v1/live/avatars/build-pack", dependencies=auth_mut)
     def live_build_avatar_pack(body: ColabOneLiveBuildPackRequest):
         return runtime.build_live_avatar_pack(body.model_dump())
 
-    @app.delete("/api/v1/live/avatars/{avatar_id}", dependencies=auth)
+    @app.delete("/api/v1/live/avatars/{avatar_id}", dependencies=auth_mut)
     def live_delete_avatar(avatar_id: str):
         runtime.delete_live_avatar(avatar_id)
         return {"ok": True}
 
-    @app.post("/api/v1/live/avatars/{avatar_id}/clips", dependencies=auth)
+    @app.post("/api/v1/live/avatars/{avatar_id}/clips", dependencies=auth_mut)
     def live_upload_avatar_clip(avatar_id: str, body: ColabOneLiveClipUploadRequest):
         return runtime.upload_live_avatar_clip(avatar_id, body.model_dump())
 
@@ -754,11 +766,11 @@ def create_colabone_app(runtime, token, background=False):
     def live_driving_motions():
         return runtime.live.list_driving_motions()
 
-    @app.post("/api/v1/live/driving-motions", dependencies=auth)
+    @app.post("/api/v1/live/driving-motions", dependencies=auth_mut)
     def live_upload_driving_motion(body: ColabOneLiveDrivingUploadRequest):
         return runtime.upload_live_driving_motion(body.model_dump())
 
-    @app.delete("/api/v1/live/driving-motions/{motion_id}", dependencies=auth)
+    @app.delete("/api/v1/live/driving-motions/{motion_id}", dependencies=auth_mut)
     def live_delete_driving_motion(motion_id: str):
         runtime.delete_live_driving_motion(motion_id)
         return {"ok": True}
@@ -808,6 +820,15 @@ def create_colabone_app(runtime, token, background=False):
     def cancel(task_id: str):
         snap = runtime.cancel_task(task_id)
         return {"ok": True, "task": snap}
+
+    @app.get("/api/v1/reset/preview", dependencies=auth)
+    def reset_preview():
+        return runtime.preview_reset()
+
+    @app.post("/api/v1/reset", dependencies=auth)
+    def reset_instance(body: ColabOneResetInstanceRequest | None = Body(default=None)):
+        keep_outputs = bool(body.keep_outputs) if body is not None else False
+        return runtime.reset_instance(keep_outputs=keep_outputs)
 
     @app.post("/api/v1/prepare-release", dependencies=auth)
     def prepare_release(auto: bool = False):

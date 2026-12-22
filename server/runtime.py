@@ -5,14 +5,17 @@ CUDA deployment adapted from colab-gpu-llm-service (MIT; see third_party).
 from __future__ import annotations
 
 import errno
+import gc
 import hashlib
 import inspect
 import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -704,7 +707,9 @@ class ColabOneRuntime:
         self._live_lifecycle_lock = threading.RLock()
         self.sync_lock = threading.Lock()
         self.release_lock = threading.Lock()
+        self._reset_lock = threading.Lock()
         self.quiescing = False
+        self.resetting = False
         self.auto_releasing = False
         self.release_prepared = False
         self._workflow_auto_release: dict[str, object] = {
@@ -938,6 +943,8 @@ class ColabOneRuntime:
         held_fn = getattr(self.lock, "held_by_current_thread", None)
         already_locked = bool(held_fn()) if callable(held_fn) else False
         with self.lock:
+            if self.resetting:
+                return True
             if self._live_starting and not _ignore_live_starting:
                 return True
             if any(
@@ -1046,7 +1053,7 @@ class ColabOneRuntime:
             now = time.time() if now is None else now
             if self.auto_releasing:
                 return True
-            if self.quiescing:
+            if self.quiescing or self.resetting:
                 return False
             budget_due = bool(self.deadline > 0 and now >= self.deadline)
             idle = self.idle_status(now)
@@ -1121,6 +1128,7 @@ class ColabOneRuntime:
             resources = self.telemetry.sample(self.root, gpu_override=gpu)
         with self.lock:
             quiescing = self.quiescing
+            resetting = self.resetting
             dirty_count = len(self._dirty_seq)
             auto_release_snap = copy.deepcopy(self._workflow_auto_release)
             queue_positions = {
@@ -1170,6 +1178,7 @@ class ColabOneRuntime:
                 "llm_multi_engine",
                 "llm_strata_engine",
                 "llm_seal3_kv",
+                "runtime_reset",
             ],
             "comfyui": comfy_status,
             "live_studio": live_status,
@@ -1178,6 +1187,7 @@ class ColabOneRuntime:
             "idle": idle,
             "id": self.runtime_id,
             "state": "releasing" if quiescing else "ready",
+            "resetting": bool(resetting),
             "gpu": gpu,
             "resources": resources,
             "location": location,
@@ -1321,6 +1331,8 @@ class ColabOneRuntime:
         with self.lock:
             if self.quiescing or self.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
             public_tasks = [
                 task for task in self.tasks.values()
                 if task.kind in (
@@ -1361,7 +1373,7 @@ class ColabOneRuntime:
                 for previous in public_tasks:
                     while True:
                         t.check()
-                        if self.quiescing or self.stopping.is_set():
+                        if self.quiescing or self.resetting or self.stopping.is_set():
                             raise ColabOneCancelledError("操作已取消")
                         with previous.lock:
                             if previous.state not in ("running", "queued"):
@@ -3335,20 +3347,23 @@ class ColabOneRuntime:
         with self._engine_lifecycle_lock:
             with self.lock:
                 task.check()
-                if self.quiescing or self.stopping.is_set():
+                if self.quiescing or self.resetting or self.stopping.is_set():
                     raise ColabOneCancelledError("实例正在停止，已取消模型加载")
             self._stop_engine()
             with self.lock:
                 task.check()
-                if self.quiescing or self.stopping.is_set():
+                if self.quiescing or self.resetting or self.stopping.is_set():
                     raise ColabOneCancelledError("实例正在停止，已取消模型加载")
-                self.proc = subprocess.Popen(args, **kwargs)
+                popen_kwargs = dict(kwargs)
+                if os.name != "nt" and "start_new_session" not in popen_kwargs:
+                    popen_kwargs["start_new_session"] = True
+                self.proc = subprocess.Popen(args, **popen_kwargs)
                 return self.proc
 
     @synchronized
     def _engine_ready(self, task, proc, model_id, options=None, llm_engine=None):
         task.check()
-        if self.quiescing or self.stopping.is_set():
+        if self.quiescing or self.resetting or self.stopping.is_set():
             raise ColabOneCancelledError("实例正在停止，已取消模型加载")
         if self.proc is not proc or proc.poll() is not None:
             raise RuntimeError("推理进程已退出，模型未加载成功，请查看运行日志")
@@ -3357,16 +3372,70 @@ class ColabOneRuntime:
 
     @staticmethod
     def _terminate_engine_proc(proc) -> None:
-        if proc:
-            if proc.poll() is None:
+        if not proc:
+            return
+        pid = getattr(proc, "pid", None)
+        own_pgrp = os.getpgrp() if hasattr(os, "getpgrp") else None
+        can_killpg = False
+        if (
+            isinstance(pid, int)
+            and not isinstance(pid, bool)
+            and pid > 0
+            and hasattr(os, "killpg")
+            and hasattr(os, "getpgid")
+            and pid != own_pgrp
+        ):
+            try:
+                can_killpg = os.getpgid(pid) == pid
+            except OSError:
+                can_killpg = False
+        leader_alive = proc.poll() is None
+        if can_killpg:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except OSError:
+                if leader_alive:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+        elif leader_alive:
+            try:
                 proc.terminate()
+            except OSError:
+                pass
+        if leader_alive:
             try:
                 proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                if can_killpg:
+                    try:
+                        os.killpg(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
+                    pass
+        if can_killpg:
+            # Ensure any child CUDA workers in the engine's process group also exit.
+            pg_deadline = time.monotonic() + 3.0
+            while time.monotonic() < pg_deadline:
+                try:
+                    os.killpg(pid, 0)
+                except ProcessLookupError:
+                    break
+                except OSError:
+                    break
+                time.sleep(0.1)
+            else:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except OSError:
                     pass
 
     def _stop_engine(self):
@@ -3382,6 +3451,8 @@ class ColabOneRuntime:
         self._refresh_comfy_queue_if_needed()
         with self._engine_lifecycle_lock:
             with self.lock:
+                if self.resetting:
+                    raise ColabOneConflictError("实例正在重置，请稍候")
                 if self.busy():
                     raise ColabOneConflictError("请先停止当前任务")
                 proc = self.proc
@@ -3416,6 +3487,8 @@ class ColabOneRuntime:
         with self.lock:
             if self.quiescing or self.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
             if self.busy():
                 raise ColabOneConflictError("请等待当前任务完成，或先停止它")
         self._stop_live_for_exclusive_gpu("comfyui_start")
@@ -3431,6 +3504,10 @@ class ColabOneRuntime:
                 return self.comfy.start_server(task)
 
             with self.lock:
+                if self.quiescing or self.stopping.is_set():
+                    raise ColabOneConflictError("实例正在准备释放")
+                if self.resetting:
+                    raise ColabOneConflictError("实例正在重置，请稍候")
                 return self.submit("comfyui_start", "", _start_comfy)
 
     def stop_comfyui(self):
@@ -3502,6 +3579,8 @@ class ColabOneRuntime:
             with self.lock:
                 if self.quiescing or self.stopping.is_set():
                     raise ColabOneConflictError("实例正在准备释放")
+                if self.resetting:
+                    raise ColabOneConflictError("实例正在重置，请稍候")
                 if self.busy():
                     raise ColabOneConflictError("请先等待当前任务完成，或先停止它")
             result = self.comfy.free_memory(unload_models=True)
@@ -3520,6 +3599,8 @@ class ColabOneRuntime:
             if enabled:
                 if self.quiescing or self.stopping.is_set():
                     raise ColabOneConflictError("实例正在准备释放")
+                if self.resetting:
+                    raise ColabOneConflictError("实例正在重置，请稍候")
                 if not self.drive.available():
                     raise ValueError(
                         "当前实例尚未连接 Google 云盘，请先完成云盘授权与挂载"
@@ -3550,6 +3631,8 @@ class ColabOneRuntime:
                 cur_state = str(self._workflow_auto_release.get("state") or "idle")
                 if self.quiescing or self.auto_releasing or cur_state == "released":
                     raise ColabOneConflictError("实例正在释放，无法取消自动收尾")
+                if self.resetting:
+                    raise ColabOneConflictError("实例正在重置，请稍候")
                 self._workflow_auto_release["enabled"] = False
                 self._pending_workflow_auto_release = False
                 if cur_state == "releasing":
@@ -3594,7 +3677,7 @@ class ColabOneRuntime:
         if self.stopping.is_set():
             return True
         with self.lock:
-            return bool(self.quiescing or self._comfy_stopping)
+            return bool(self.quiescing or self.resetting or self._comfy_stopping)
 
     def _abort_workflow_auto_release(
         self,
@@ -4155,7 +4238,12 @@ class ColabOneRuntime:
         while not self._auto_export_idle.wait(timeout=0.1):
             task.check()
             with self.lock:
-                if self.quiescing or self.stopping.is_set() or self._comfy_stopping:
+                if (
+                    self.quiescing
+                    or self.resetting
+                    or self.stopping.is_set()
+                    or self._comfy_stopping
+                ):
                     raise ColabOneCancelledError("实例正在停止，已取消工作流执行")
         task.update(message="")
 
@@ -4216,6 +4304,7 @@ class ColabOneRuntime:
                 (task is not None and task.cancel.is_set())
                 or self.stopping.is_set()
                 or self.quiescing
+                or self.resetting
             ):
                 break
             oid = str(item.get("id") or "")
@@ -4234,6 +4323,7 @@ class ColabOneRuntime:
                     (task is not None and task.cancel.is_set())
                     or self.stopping.is_set()
                     or self.quiescing
+                    or self.resetting
                 ):
                     break
                 try:
@@ -4263,6 +4353,7 @@ class ColabOneRuntime:
                                     (task is not None and task.cancel.is_set())
                                     or self.stopping.is_set()
                                     or self.quiescing
+                                    or self.resetting
                                 ):
                                     break
                                 time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
@@ -4342,6 +4433,7 @@ class ColabOneRuntime:
                     with self.lock:
                         stopping_now = bool(
                             self.quiescing
+                            or self.resetting
                             or self.stopping.is_set()
                             or self._comfy_stopping
                         )
@@ -4447,7 +4539,12 @@ class ColabOneRuntime:
                 )
 
                 with self.lock:
-                    if self._comfy_stopping or self.quiescing or self.stopping.is_set():
+                    if (
+                        self._comfy_stopping
+                        or self.quiescing
+                        or self.resetting
+                        or self.stopping.is_set()
+                    ):
                         self._cancel_workflow_queue_locked()
                         self._clear_disarmed_syncing_locked()
                         if self._is_host_auto_release_active_locked():
@@ -4617,7 +4714,12 @@ class ColabOneRuntime:
                         final_progress = None
 
                     with self.lock:
-                        if self._comfy_stopping or self.quiescing or self.stopping.is_set():
+                        if (
+                            self._comfy_stopping
+                            or self.quiescing
+                            or self.resetting
+                            or self.stopping.is_set()
+                        ):
                             self._cancel_workflow_queue_locked()
                             self._clear_disarmed_syncing_locked()
                             if self._is_host_auto_release_active_locked():
@@ -4792,6 +4894,7 @@ class ColabOneRuntime:
                         if (
                             self._comfy_stopping
                             or self.quiescing
+                            or self.resetting
                             or self.stopping.is_set()
                         ):
                             self._cancel_workflow_queue_locked()
@@ -5007,6 +5110,8 @@ class ColabOneRuntime:
                 raise ColabOneConflictError("模特生成任务编号已存在")
             if self.quiescing or self.stopping.is_set() or self._comfy_stopping:
                 raise ColabOneConflictError("实例或 ComfyUI 引擎正在停止")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
             if self.busy():
                 raise ColabOneConflictError("请等待当前任务完成，或先停止它")
         self._stop_live_for_exclusive_gpu("comfyui_fashion_model_gen")
@@ -5017,6 +5122,8 @@ class ColabOneRuntime:
                     raise ColabOneConflictError("模特生成任务编号已存在")
                 if self.quiescing or self.stopping.is_set() or self._comfy_stopping:
                     raise ColabOneConflictError("实例或 ComfyUI 引擎正在停止")
+                if self.resetting:
+                    raise ColabOneConflictError("实例正在重置，请稍候")
                 if self.busy():
                     raise ColabOneConflictError("请等待当前任务完成，或先停止它")
                 task = ColabOneTask(
@@ -5079,6 +5186,8 @@ class ColabOneRuntime:
                 raise ColabOneConflictError("动漫生成任务编号已存在")
             if self.quiescing or self.stopping.is_set() or self._comfy_stopping:
                 raise ColabOneConflictError("实例或 ComfyUI 引擎正在停止")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
             if self.busy():
                 raise ColabOneConflictError("请等待当前任务完成，或先停止它")
         self._stop_live_for_exclusive_gpu("comfyui_anime_gen")
@@ -5089,6 +5198,8 @@ class ColabOneRuntime:
                     raise ColabOneConflictError("动漫生成任务编号已存在")
                 if self.quiescing or self.stopping.is_set() or self._comfy_stopping:
                     raise ColabOneConflictError("实例或 ComfyUI 引擎正在停止")
+                if self.resetting:
+                    raise ColabOneConflictError("实例正在重置，请稍候")
                 if self.busy():
                     raise ColabOneConflictError("请等待当前任务完成，或先停止它")
                 task = ColabOneTask(
@@ -5200,6 +5311,8 @@ class ColabOneRuntime:
                 raise ColabOneConflictError("声音提取任务编号已存在")
             if self.quiescing or self.stopping.is_set() or self._comfy_stopping:
                 raise ColabOneConflictError("实例或 ComfyUI 引擎正在停止")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
             if action_key == "sam3_preview" and self.busy():
                 raise ColabOneConflictError("请等待当前任务完成，或先停止它")
         if action_key == "sam3_preview":
@@ -5211,6 +5324,8 @@ class ColabOneRuntime:
                     raise ColabOneConflictError("声音提取任务编号已存在")
                 if self.quiescing or self.stopping.is_set() or self._comfy_stopping:
                     raise ColabOneConflictError("实例或 ComfyUI 引擎正在停止")
+                if self.resetting:
+                    raise ColabOneConflictError("实例正在重置，请稍候")
                 if action_key == "sam3_preview" and self.busy():
                     raise ColabOneConflictError("请等待当前任务完成，或先停止它")
                 task = ColabOneTask(
@@ -5317,6 +5432,8 @@ class ColabOneRuntime:
         with self.lock:
             if self.quiescing or self.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
             if self._comfy_stopping:
                 raise ColabOneConflictError("ComfyUI 引擎正在停止，请稍后再试")
             if skip_auto_release and self._is_host_auto_release_active_locked():
@@ -5350,6 +5467,8 @@ class ColabOneRuntime:
             with self.lock:
                 if self.quiescing or self.stopping.is_set():
                     raise ColabOneConflictError("实例正在准备释放")
+                if self.resetting:
+                    raise ColabOneConflictError("实例正在重置，请稍候")
                 if self._comfy_stopping:
                     raise ColabOneConflictError("ComfyUI 引擎正在停止，请稍后再试")
                 if skip_auto_release and self._is_host_auto_release_active_locked():
@@ -5373,6 +5492,8 @@ class ColabOneRuntime:
         with self.lock:
             if self.quiescing or self.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
             if self._comfy_stopping:
                 raise ColabOneConflictError("ComfyUI 引擎正在停止，请稍后再试")
             if skip_auto_release and self._is_host_auto_release_active_locked():
@@ -5400,6 +5521,8 @@ class ColabOneRuntime:
                 with self.lock:
                     if self.quiescing or self.stopping.is_set():
                         raise ColabOneConflictError("实例正在准备释放")
+                    if self.resetting:
+                        raise ColabOneConflictError("实例正在重置，请稍候")
                     if self._comfy_stopping:
                         raise ColabOneConflictError("ComfyUI 引擎正在停止，请稍后再试")
                     if skip_auto_release and self._is_host_auto_release_active_locked():
@@ -5523,6 +5646,8 @@ class ColabOneRuntime:
         with self.lock:
             if self.quiescing or self.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
 
         raw_token_secret = (
             request_data.get("hf_token", "")
@@ -5550,6 +5675,8 @@ class ColabOneRuntime:
             with self.lock:
                 if self.quiescing or self.stopping.is_set():
                     raise ColabOneConflictError("实例正在准备释放")
+                if self.resetting:
+                    raise ColabOneConflictError("实例正在重置，请稍候")
                 self.touch()
             if int(cached_item.get("size") or 0) > 512 * 1024:
                 trimmed = dict(cached_item)
@@ -5588,6 +5715,8 @@ class ColabOneRuntime:
         with self.lock:
             if self.quiescing or self.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
             if self.busy():
                 raise ColabOneConflictError("请等待当前任务完成，或先停止它")
         self._stop_live_for_exclusive_gpu("comfyui_tts_preview")
@@ -5600,6 +5729,8 @@ class ColabOneRuntime:
             with self.lock:
                 if self.quiescing or self.stopping.is_set():
                     raise ColabOneConflictError("实例正在准备释放")
+                if self.resetting:
+                    raise ColabOneConflictError("实例正在重置，请稍候")
                 if self.busy():
                     raise ColabOneConflictError("请等待当前任务完成，或先停止它")
 
@@ -5642,6 +5773,8 @@ class ColabOneRuntime:
         with self.lock:
             if self.quiescing or self.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
             non_preview_busy = any(
                 t.state in ("running", "queued") and t.kind != "comfyui_tts_preview"
                 for t in self.tasks.values()
@@ -5816,6 +5949,8 @@ class ColabOneRuntime:
         with self.lock:
             if self.quiescing or self.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
             if self.busy():
                 raise ColabOneConflictError("请先等待当前任务完成或停止后再启动实时演播")
 
@@ -5888,7 +6023,7 @@ class ColabOneRuntime:
             try:
                 task.check()
                 with self.lock:
-                    if self.quiescing or self.stopping.is_set():
+                    if self.quiescing or self.resetting or self.stopping.is_set():
                         raise ColabOneCancelledError("实例正在准备释放")
 
                 # 2. Stop offline ComfyUI (process + tasks + warm TTS) BEFORE acquiring
@@ -5929,7 +6064,7 @@ class ColabOneRuntime:
 
                 task.check()
                 with self.lock:
-                    if self.quiescing or self.stopping.is_set():
+                    if self.quiescing or self.resetting or self.stopping.is_set():
                         raise ColabOneCancelledError("实例正在准备释放")
 
                 # 3. Auto-provision missing streaming TTS venv/weights and best-effort ASR
@@ -5944,7 +6079,7 @@ class ColabOneRuntime:
                 with self._live_lifecycle_lock:
                     task.check()
                     with self.lock:
-                        if self.quiescing or self.stopping.is_set():
+                        if self.quiescing or self.resetting or self.stopping.is_set():
                             raise ColabOneCancelledError("实例正在准备释放")
                         if self.busy(_ignore_live_starting=True, _ignore_task_id=task.id):
                             raise ColabOneConflictError(
@@ -6026,7 +6161,7 @@ class ColabOneRuntime:
                         live_started_here = True
                         task.check()
                         with self.lock:
-                            if self.quiescing or self.stopping.is_set():
+                            if self.quiescing or self.resetting or self.stopping.is_set():
                                 raise ColabOneCancelledError("实例正在准备释放")
                     except BaseException:
                         if live_started_here:
@@ -6097,6 +6232,8 @@ class ColabOneRuntime:
         with self.lock:
             if self.quiescing or self.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
         self.touch()
         canvas_base_url = self.comfy.canvas.public_origin()
         return self.live.issue_session_token(canvas_base_url=canvas_base_url)
@@ -6105,6 +6242,8 @@ class ColabOneRuntime:
         with self.lock:
             if self.quiescing or self.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
         self.touch()
         canvas_base_url = self.comfy.canvas.public_origin()
         return self.live.issue_companion_ticket(canvas_base_url=canvas_base_url)
@@ -6336,6 +6475,8 @@ class ColabOneRuntime:
         with self.lock:
             if self.quiescing or self.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
             if self.busy():
                 raise ColabOneConflictError("请等待当前任务完成，或先停止它")
         self._stop_live_for_exclusive_gpu("live_build_pack")
@@ -6788,6 +6929,8 @@ class ColabOneRuntime:
             with self.lock:
                 if self.quiescing or self.stopping.is_set():
                     raise ColabOneConflictError("实例正在准备释放")
+                if self.resetting:
+                    raise ColabOneConflictError("实例正在重置，请稍候")
                 if self.busy():
                     raise ColabOneConflictError("请等待当前任务完成，或先停止它")
                 return self.submit("live_build_pack", avatar_id, _execute)
@@ -6798,6 +6941,8 @@ class ColabOneRuntime:
         strata_trash_dir: Path | None = None
         strata_cfg_files: list[Path] = []
         with self.lock:
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
             if self.busy() or self.loaded == model_id:
                 raise ColabOneConflictError("请先停止任务并卸载此模型")
             # model_id comes from the validated catalog; callers cannot choose a path.
@@ -7031,6 +7176,7 @@ class ColabOneRuntime:
         with self.lock:
             if (
                 self.quiescing
+                or self.resetting
                 or self.stopping.is_set()
                 or self._workflow_auto_release.get("enabled")
             ):
@@ -7977,11 +8123,804 @@ class ColabOneRuntime:
                     self._dirty_seq.pop(k, None)
         return True
 
+    def _is_colab_vm_environment(self) -> bool:
+        """Return True only when operating on a real Colab VM root (/content/...)."""
+        if os.name == "nt":
+            return False
+        try:
+            root_abs = os.path.abspath(str(self.root))
+        except OSError:
+            return False
+        return root_abs.startswith("/content/")
+
+    def _collect_reset_disk_targets(self) -> list[tuple[str, Path, bool]]:
+        """Return ``(category, path, recreate_empty_dir)`` tuples for full instance reset.
+
+        Never includes control-plane files, Drive credentials/mounts, models.json,
+        workflows, live-avatars manifests, or live-driving-motions.
+        """
+        targets: list[tuple[str, Path, bool]] = [
+            ("llm_models", self.models_dir, True),
+            ("llm_drafters", self.root / "drafters", False),
+            ("llm_engines", self.root / "engine", False),
+            ("llm_engines", self.root / "engine.log", False),
+            ("comfyui_models", self.root / "comfyui-models", True),
+            ("comfyui_engine", self.root / "comfyui", False),
+            ("comfyui_engine", self.root / "comfyui-packs", False),
+            ("comfyui_engine", self.root / "comfyui.log", False),
+            ("comfyui_engine", self.root / "comfyui-install.log", False),
+            ("comfyui_engine", self.root / "comfyui-sageattention-build.log", False),
+            ("comfyui_engine", self.root / "extra_model_paths.yaml", False),
+            ("comfyui_scratch", self.root / "comfyui-inputs", True),
+            ("comfyui_scratch", self.root / "comfyui-io-in", True),
+            ("comfyui_scratch", self.root / "comfyui-io-out", True),
+            ("comfyui_scratch", self.root / "comfyui-work", False),
+            ("wheel_cache", self.root / "wheel-cache", False),
+            ("wheel_cache", self.root / "wheel-build", False),
+            ("tts_engines", self.root / "tts-engines", False),
+            ("tts_engines", self.root / "tts-envs", False),
+            ("avatar_engines", self.root / "avatar_native", False),
+            ("avatar_engines", self.root / "avatar-engines", False),
+            ("anime_sfx", self.root / "anime-sfx", False),
+            ("media_cache", self.root / "cache", False),
+            ("live_studio", self.root / "live-cache", False),
+            ("live_studio", self.root / "live-envs", False),
+            ("live_studio", self.root / "engines", False),
+        ]
+
+        # Ephemeral GPU caches nested inside preserved live-avatars directories.
+        avatars_root = self.root / "live-avatars"
+        if avatars_root.is_dir() and not avatars_root.is_symlink():
+            try:
+                for av_dir in avatars_root.iterdir():
+                    if av_dir.is_symlink() or not av_dir.is_dir() or av_dir.name == ".trash":
+                        continue
+                    for cache_name in (".musetalk_cache", ".trt_cache"):
+                        cand = av_dir / cache_name
+                        if cand.exists() and not cand.is_symlink():
+                            targets.append(("live_studio", cand, False))
+            except OSError:
+                pass
+
+        # Leftover root-level staging/deleting scratch directories and per-pack logs.
+        try:
+            for entry in self.root.iterdir():
+                if entry.is_symlink():
+                    continue
+                if entry.name.startswith((".deleting-", ".drive-pull-")):
+                    targets.append(("scratch", entry, False))
+                elif entry.name.startswith("comfyui-pack-") and entry.name.endswith(".log"):
+                    targets.append(("comfyui_engine", entry, False))
+        except OSError:
+            pass
+
+        # Real Colab VM host temp/cache directories created during model/engine setup.
+        if self._is_colab_vm_environment():
+            tmp_dir = Path("/tmp")
+            if tmp_dir.is_dir():
+                try:
+                    for entry in tmp_dir.iterdir():
+                        if entry.is_symlink():
+                            continue
+                        if entry.name.startswith(("colabone-", "co_ae_", "torchinductor_")):
+                            targets.append(("temp_cache", entry, False))
+                except OSError:
+                    pass
+            try:
+                home_cache = Path.home() / ".cache"
+            except (OSError, RuntimeError):
+                home_cache = None
+            if home_cache is not None and home_cache.is_dir() and not home_cache.is_symlink():
+                for sub_name in ("huggingface", "pip", "torch", "uv"):
+                    cand = home_cache / sub_name
+                    if cand.exists() and not cand.is_symlink():
+                        targets.append(("temp_cache", cand, False))
+
+        return targets
+
+    @staticmethod
+    def _safe_reset_path_bytes(path: Path) -> int:
+        from server.disk_reclaim import _safe_dir_stats
+
+        size_bytes, _ = _safe_dir_stats(path)
+        return max(0, int(size_bytes))
+
+    @staticmethod
+    def _rmtree_safe(target: Path) -> None:
+        """Remove a directory tree, retrying chmod on read-only entries without following symlinks."""
+        def _fix_readonly(func, failed_path, _exc) -> None:
+            p = Path(failed_path)
+            if p.is_symlink():
+                return
+            try:
+                parent = p.parent
+                if not parent.is_symlink() and parent.is_dir():
+                    os.chmod(parent, os.stat(parent).st_mode | 0o700)
+                os.chmod(p, os.stat(p).st_mode | 0o700)
+                func(failed_path)
+            except OSError:
+                pass
+
+        try:
+            shutil.rmtree(target, onexc=_fix_readonly)
+        except TypeError:
+            shutil.rmtree(target, onerror=_fix_readonly)
+        except OSError:
+            shutil.rmtree(target, ignore_errors=True)
+
+    @classmethod
+    def _safe_remove_reset_path(cls, path: Path, *, recreate_dir: bool = False) -> bool:
+        """Remove a file or directory safely without following symlinks."""
+        if path.is_symlink():
+            try:
+                path.unlink(missing_ok=True)
+                if recreate_dir:
+                    path.mkdir(parents=True, exist_ok=True)
+                return True
+            except OSError:
+                return False
+        if not path.exists():
+            if recreate_dir:
+                try:
+                    path.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
+            return False
+        if path.is_file():
+            try:
+                if not os.access(path, os.W_OK):
+                    os.chmod(path, os.stat(path).st_mode | 0o600)
+                path.unlink(missing_ok=True)
+                return not path.exists()
+            except OSError:
+                return False
+        if not path.is_dir():
+            return False
+
+        removed_any = False
+        if recreate_dir:
+            try:
+                entries = list(path.iterdir())
+            except OSError:
+                entries = []
+            for child in entries:
+                if child.is_symlink() or child.is_file():
+                    try:
+                        if not child.is_symlink() and not os.access(child, os.W_OK):
+                            os.chmod(child, os.stat(child).st_mode | 0o600)
+                        child.unlink(missing_ok=True)
+                        if not child.exists() and not child.is_symlink():
+                            removed_any = True
+                    except OSError:
+                        pass
+                elif child.is_dir():
+                    trash = path / f".deleting-reset-{uuid.uuid4().hex[:8]}"
+                    try:
+                        os.replace(child, trash)
+                        cls._rmtree_safe(trash)
+                        removed_any = True
+                    except OSError:
+                        cls._rmtree_safe(child)
+                        if not child.exists():
+                            removed_any = True
+            path.mkdir(parents=True, exist_ok=True)
+            return removed_any
+
+        trash = path.parent / f".deleting-reset-{path.name}-{uuid.uuid4().hex[:8]}"
+        try:
+            os.replace(path, trash)
+            cls._rmtree_safe(trash)
+            return True
+        except OSError:
+            cls._rmtree_safe(path)
+            return not path.exists()
+
+    def _clear_runtime_outputs_without_tombstone(self) -> int:
+        """Delete VM-local ComfyUI outputs without creating Drive .trash tombstones."""
+        self._auto_export_cancel.set()
+        with self.lock:
+            self._auto_export_queue.clear()
+            self._auto_export_queued_ids.clear()
+        idle_now = self._auto_export_idle.wait(timeout=5.0)
+        if idle_now:
+            self._auto_export_cancel.clear()
+
+        cleared = 0
+        out_dir = self.comfy.store.outputs_dir
+        with self.comfy.store.lock:
+            before_count = len(self.comfy.store.outputs)
+            if out_dir.is_dir() and not out_dir.is_symlink():
+                try:
+                    entries = list(out_dir.iterdir())
+                except OSError:
+                    entries = []
+                for entry in entries:
+                    if entry.name == ".trash":
+                        continue
+                    if entry.is_symlink() or entry.is_file():
+                        try:
+                            if not entry.is_symlink() and not os.access(entry, os.W_OK):
+                                os.chmod(entry, os.stat(entry).st_mode | 0o600)
+                            entry.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    elif entry.is_dir():
+                        self._rmtree_safe(entry)
+            self.comfy.store.reload_from_disk()
+            cleared = max(0, before_count - len(self.comfy.store.outputs))
+
+        with self.lock:
+            for key in [k for k in self._dirty_seq if k.startswith("comfy_output:")]:
+                self._dirty_seq.pop(key, None)
+            self._auto_export_backend_by_id.clear()
+        return cleared
+
+    def _release_in_process_ml_handles(self) -> None:
+        """Best-effort release of any optional in-process ML handles held by server.app."""
+        try:
+            guard = getattr(getattr(self.comfy, "fashion_tryon", None), "hand_guard", None)
+            if guard is not None:
+                for attr in (
+                    "_detector_fn",
+                    "_face_detector_fn",
+                    "_pose_detector_fn",
+                    "_landmarker",
+                    "_face_landmarker",
+                    "_pose_landmarker",
+                ):
+                    handle = getattr(guard, attr, None)
+                    if handle is not None:
+                        close_fn = getattr(handle, "close", None)
+                        if callable(close_fn):
+                            try:
+                                close_fn()
+                            except Exception:
+                                pass
+                        try:
+                            setattr(guard, attr, None)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        try:
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None:
+                cuda_mod = getattr(torch_mod, "cuda", None)
+                is_init = getattr(cuda_mod, "is_initialized", None)
+                empty_cache = getattr(cuda_mod, "empty_cache", None)
+                if callable(is_init) and callable(empty_cache) and is_init():
+                    empty_cache()
+        except Exception:
+            pass
+        gc.collect()
+
+    @staticmethod
+    def _read_proc_state_and_starttime(pid_val: int) -> tuple[str, str]:
+        stat_text = Path(f"/proc/{pid_val}/stat").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        rparen = stat_text.rfind(")")
+        if rparen < 0:
+            raise OSError("unexpected /proc stat format")
+        fields = stat_text[rparen + 2 :].split()
+        if len(fields) <= 19:
+            raise OSError("unexpected /proc stat fields")
+        return fields[0], fields[19]
+
+    @classmethod
+    def _pid_matches_alive(cls, pid_val: int, orig_starttime: str) -> bool:
+        try:
+            state, start_ticks = cls._read_proc_state_and_starttime(pid_val)
+            return state != "Z" and start_ticks == orig_starttime
+        except OSError:
+            return False
+
+    def _sweep_orphan_gpu_processes(self) -> int:
+        """Terminate any lingering ColabOne-owned GPU compute processes on a Colab VM."""
+        if not self._is_colab_vm_environment():
+            return 0
+        try:
+            res = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-compute-apps=pid",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return 0
+        if res.returncode != 0:
+            return 0
+
+        my_pid = os.getpid()
+        parent_pid = os.getppid()
+        root_str = os.path.abspath(str(self.root))
+        root_bytes = root_str.encode("utf-8", errors="ignore")
+        root_pattern = (
+            re.compile(re.escape(root_bytes) + rb"(?:[/\x00=:]|$)")
+            if root_bytes
+            else None
+        )
+        targets: list[tuple[int, str]] = []
+        seen_pids: set[int] = set()
+        for raw_line in (res.stdout or "").splitlines():
+            clean = raw_line.strip()
+            if not clean.isdigit():
+                continue
+            pid = int(clean)
+            if pid <= 1 or pid == my_pid or pid == parent_pid or pid in seen_pids:
+                continue
+            seen_pids.add(pid)
+            try:
+                state, start_ticks = self._read_proc_state_and_starttime(pid)
+                if state == "Z":
+                    continue
+            except OSError:
+                continue
+            try:
+                cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+            except OSError:
+                cmdline = b""
+            try:
+                cwd_str = os.readlink(f"/proc/{pid}/cwd")
+            except OSError:
+                cwd_str = ""
+            try:
+                environ = Path(f"/proc/{pid}/environ").read_bytes()
+            except OSError:
+                environ = b""
+            owned = (
+                (root_pattern is not None and bool(root_pattern.search(cmdline)))
+                or (root_pattern is not None and bool(root_pattern.search(environ)))
+                or (
+                    cwd_str
+                    and (cwd_str == root_str or cwd_str.startswith(root_str + "/"))
+                )
+            )
+            if owned:
+                targets.append((pid, start_ticks))
+
+        if not targets:
+            return 0
+
+        for pid, start_ticks in targets:
+            if self._pid_matches_alive(pid, start_ticks):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if not any(
+                self._pid_matches_alive(pid, start_ticks)
+                for pid, start_ticks in targets
+            ):
+                break
+            time.sleep(0.1)
+        for pid, start_ticks in targets:
+            if self._pid_matches_alive(pid, start_ticks):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        return len(targets)
+
+    def _reset_subsystems_in_memory(self) -> None:
+        """Reset cached in-memory subsystem flags after deep disk cleanup."""
+        try:
+            with self.comfy.lock:
+                self.comfy.state = "stopped"
+                self.comfy.error = ""
+                self.comfy._loaded_pack_signature = ""
+                self.comfy._native_active_pack_id = ""
+                self.comfy._queue_cache = (0, 0)
+                self.comfy._queue_checked_at = -10.0
+                self.comfy.avatar_engines = None
+        except Exception:
+            pass
+        try:
+            packs = getattr(self.comfy, "packs", None)
+            if packs is not None:
+                packs_lock = getattr(packs, "lock", None)
+                ctx = packs_lock if packs_lock is not None else nullcontext()
+                with ctx:
+                    packs.active_pack_id = ""
+                    if hasattr(packs, "active_pack_signature"):
+                        packs.active_pack_signature = ""
+                    if hasattr(packs, "_pending_pip_restart"):
+                        packs._pending_pip_restart = False
+                clear_restart = getattr(packs, "clear_pending_pip_restart", None)
+                if callable(clear_restart):
+                    clear_restart()
+        except Exception:
+            pass
+        try:
+            tts = getattr(self.comfy, "tts", None)
+            if tts is not None:
+                tts_lock = getattr(tts, "_lock", None)
+                ctx = tts_lock if tts_lock is not None else nullcontext()
+                with ctx:
+                    checked_envs = getattr(tts, "_checked_envs", None)
+                    if isinstance(checked_envs, dict):
+                        checked_envs.clear()
+        except Exception:
+            pass
+        try:
+            dh = getattr(self.comfy, "digital_human", None)
+            if dh is not None and hasattr(dh, "_avatar_engines"):
+                dh._avatar_engines = None
+        except Exception:
+            pass
+        try:
+            ae = getattr(self.comfy, "audio_extract", None)
+            if ae is not None:
+                ae_lock = getattr(ae, "_lock", None)
+                ctx = ae_lock if ae_lock is not None else nullcontext()
+                with ctx:
+                    if isinstance(getattr(ae, "_active_uploads", None), dict):
+                        ae._active_uploads.clear()
+                    if isinstance(getattr(ae, "_completed_uploads", None), dict):
+                        ae._completed_uploads.clear()
+        except Exception:
+            pass
+        try:
+            pub = getattr(self, "public_api", None)
+            if pub is not None:
+                pub_lock = getattr(pub, "lock", None)
+                ctx = pub_lock if pub_lock is not None else nullcontext()
+                with ctx:
+                    for attr in (
+                        "request_history",
+                        "logs",
+                        "responses",
+                        "compaction_cache",
+                        "compaction_records",
+                        "_unsupported_native_dialects",
+                    ):
+                        coll = getattr(pub, attr, None)
+                        if hasattr(coll, "clear"):
+                            coll.clear()
+                    if isinstance(getattr(pub, "compaction_stats", None), dict):
+                        pub.compaction_stats.update(
+                            {"total": 0, "cache_hits": 0, "saved_tokens_total": 0}
+                        )
+                    pub.completed = 0
+                    pub.failed = 0
+                    pub.total = 0
+                    pub.last_request = 0
+                    pub.error = ""
+        except Exception:
+            pass
+        try:
+            live = getattr(self, "live", None)
+            if live is not None:
+                live_lock = getattr(live, "lock", None)
+                ctx = live_lock if live_lock is not None else nullcontext()
+                with ctx:
+                    if hasattr(live, "_error"):
+                        live._error = ""
+                    if isinstance(getattr(live, "_tokens", None), dict):
+                        live._tokens.clear()
+                    if isinstance(getattr(live, "_companion_tickets", None), dict):
+                        live._companion_tickets.clear()
+                    if hasattr(live, "_last_auto_provision"):
+                        live._last_auto_provision = False
+                    if hasattr(live, "_vram_budget"):
+                        live._vram_budget = None
+        except Exception:
+            pass
+        try:
+            self.comfy._invalidate_reclaimable_disk_cache()
+        except Exception:
+            pass
+        try:
+            self.comfy.store.reload_from_disk()
+        except Exception:
+            pass
+
+    def preview_reset(self) -> dict:
+        """Inspect current GPU/memory/disk/outputs state before resetting this runtime."""
+        self._refresh_comfy_queue_if_needed()
+        with self.lock:
+            if self.quiescing or self.stopping.is_set():
+                raise ColabOneConflictError("实例正在准备释放")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
+            loaded_model = self.loaded
+            loaded_model_name = (
+                self.models[loaded_model].name
+                if loaded_model and loaded_model in self.models
+                else (loaded_model or "")
+            )
+            dirty_count = len(self._dirty_seq)
+            tasks = list(self.tasks.values())
+            queued_tasks_count = len(self._workflow_queue)
+            auto_export_pending = bool(self._auto_export_active or self._auto_export_queue)
+
+        running_tasks_count = 0
+        for t in tasks:
+            with t.lock:
+                st = t.state
+            if st == "running":
+                running_tasks_count += 1
+            elif st == "queued":
+                queued_tasks_count = max(queued_tasks_count, 1)
+
+        pub_snap = self.public_api.snapshot()
+        comfy_snap = dict(self.comfy.status())
+        live_snap = dict(self.live.status())
+        comfy_running = bool(comfy_snap.get("running"))
+        live_running = bool(live_snap.get("running"))
+        if loaded_model and live_running:
+            active_engine = "llama+live_studio"
+        elif live_running:
+            active_engine = "live_studio"
+        elif loaded_model:
+            active_engine = "llama"
+        elif comfy_running:
+            active_engine = "comfyui"
+        else:
+            active_engine = None
+
+        gpu = self.gpu_info()
+        try:
+            disk_usage = shutil.disk_usage(self.root)
+            disk_free_bytes = int(disk_usage.free)
+            disk_total_bytes = int(disk_usage.total)
+        except OSError:
+            disk_free_bytes = 0
+            disk_total_bytes = 0
+
+        models_list = self.list_models()
+        downloaded_models_count = sum(
+            1
+            for item in models_list
+            if bool(item.get("downloaded")) or int(item.get("cached_bytes") or 0) > 0
+        )
+        downloaded_models_bytes = self._safe_reset_path_bytes(self.models_dir)
+
+        seen_paths: set[Path] = set()
+        reclaimable_disk_bytes = 0
+        for _cat, target_path, _recreate in self._collect_reset_disk_targets():
+            try:
+                key_p = target_path.resolve(strict=False)
+            except OSError:
+                key_p = target_path
+            if key_p in seen_paths:
+                continue
+            seen_paths.add(key_p)
+            reclaimable_disk_bytes += self._safe_reset_path_bytes(target_path)
+
+        outputs = self.comfy.store.list_outputs()
+        outputs_count = len(outputs)
+        outputs_bytes = sum(max(0, int(item.get("size") or 0)) for item in outputs)
+        unsaved_outputs = [
+            item
+            for item in outputs
+            if not bool(item.get("drive_exported"))
+            and not str(item.get("drive_file_id") or "").strip()
+        ]
+        unsaved_outputs_count = len(unsaved_outputs)
+        unsaved_outputs_bytes = sum(
+            max(0, int(item.get("size") or 0)) for item in unsaved_outputs
+        )
+
+        drive_snap = self.drive.status(dirty_count)
+        return {
+            "runtime_id": self.runtime_id,
+            "gpu": gpu,
+            "loaded_model": loaded_model,
+            "loaded_model_name": loaded_model_name,
+            "active_engine": active_engine,
+            "public_api_enabled": bool(pub_snap.get("enabled")),
+            "comfyui_running": comfy_running,
+            "comfyui_installed": bool(comfy_snap.get("installed")),
+            "comfyui_canvas_enabled": bool((comfy_snap.get("canvas") or {}).get("enabled")),
+            "live_studio_running": live_running,
+            "live_has_active_clients": self._live_has_active_clients(),
+            "running_tasks_count": running_tasks_count,
+            "queued_tasks_count": queued_tasks_count,
+            "downloaded_models_count": downloaded_models_count,
+            "downloaded_models_bytes": downloaded_models_bytes,
+            "reclaimable_disk_bytes": reclaimable_disk_bytes,
+            "disk_free_bytes": disk_free_bytes,
+            "disk_total_bytes": disk_total_bytes,
+            "outputs_count": outputs_count,
+            "outputs_bytes": outputs_bytes,
+            "unsaved_outputs_count": unsaved_outputs_count,
+            "unsaved_outputs_bytes": unsaved_outputs_bytes,
+            "drive_connected": bool(drive_snap.get("connected")),
+            "drive_pending": int(drive_snap.get("pending") or 0),
+            "drive_mode": str(drive_snap.get("mode") or "disabled"),
+            "auto_export_pending": auto_export_pending,
+        }
+
+    def reset_instance(self, *, keep_outputs: bool = False) -> dict:
+        """Reset this GPU instance in place without releasing the Colab VM lease.
+
+        Stops all inference/workflow/live/API services, frees VRAM & RAM, and wipes
+        downloaded models, engines, isolated virtualenvs, and temporary caches.
+        Never creates Google Drive `.trash` tombstones or modifies cloud files.
+        """
+        if not self._reset_lock.acquire(blocking=False):
+            raise ColabOneConflictError("实例正在重置，请稍候")
+
+        warnings: list[str] = []
+        cleaned_categories: list[str] = []
+        cleaned_set: set[str] = set()
+        cleared_outputs_count = 0
+        swept_gpu_pids = 0
+
+        try:
+            with self.lock:
+                if self.quiescing or self.stopping.is_set():
+                    raise ColabOneConflictError("实例正在准备释放")
+                self.resetting = True
+                self._pending_workflow_auto_release = False
+                self._workflow_auto_release["enabled"] = False
+                self._workflow_auto_release["state"] = "idle"
+                self._workflow_auto_release["task_id"] = ""
+                self._workflow_auto_release["error"] = ""
+                self._workflow_auto_release["message"] = ""
+                self._workflow_auto_release["updated_at"] = time.time()
+                tasks = list(self.tasks.values())
+
+            gpu_before = self.gpu_info()
+            vram_before_mib = max(0, int(gpu_before.get("used_mib") or 0))
+            try:
+                disk_free_before_bytes = int(shutil.disk_usage(self.root).free)
+            except OSError:
+                disk_free_before_bytes = 0
+
+            # 1. Stop public API gateway & tunnel.
+            try:
+                self.public_api.stop()
+            except Exception as exc:
+                warnings.append(f"停止对外 API 时出现异常：{type(exc).__name__}")
+
+            # 2. Drain queued workflows & cancel all running/queued tasks.
+            try:
+                self.clear_comfyui_workflow_queue()
+            except Exception as exc:
+                warnings.append(f"清空工作流队列时出现异常：{type(exc).__name__}")
+
+            for task in tasks:
+                with task.lock:
+                    st = task.state
+                if st in ("running", "queued"):
+                    try:
+                        task.request_cancel()
+                    except Exception:
+                        pass
+
+            # 3. Stop Live Studio & ComfyUI (includes canvas tunnel, TTS warm worker, audio extract workers).
+            def _stop_live_serialized() -> None:
+                with self._live_lifecycle_lock:
+                    self.live.stop()
+
+            def _stop_comfy_serialized() -> None:
+                with self._comfy_lifecycle_lock:
+                    self.comfy.stop_server()
+
+            for label, fn in (
+                ("停止实时演播", _stop_live_serialized),
+                ("停止 ComfyUI", _stop_comfy_serialized),
+            ):
+                try:
+                    fn()
+                except Exception as exc:
+                    warnings.append(f"{label}时出现异常：{type(exc).__name__}")
+
+            # Wait for cancelled tasks to terminate cleanly before wiping disk paths.
+            def _is_task_active(t) -> bool:
+                with t.lock:
+                    return t.state in ("running", "queued")
+
+            deadline = time.monotonic() + 15.0
+            while any(_is_task_active(t) for t in tasks):
+                if time.monotonic() >= deadline:
+                    warnings.append("部分远端任务停止超时，已强制继续清理")
+                    break
+                time.sleep(0.1)
+
+            # Second pass to guarantee no late-spawning service survived task teardown.
+            for label, fn in (
+                ("停止实时演播", _stop_live_serialized),
+                ("停止 ComfyUI", _stop_comfy_serialized),
+                ("停止推理引擎", self._stop_engine),
+            ):
+                try:
+                    fn()
+                except Exception as exc:
+                    warnings.append(f"{label}时出现异常：{type(exc).__name__}")
+
+            # 4. Release any in-process ML handles & sweep orphan ColabOne GPU processes.
+            self._release_in_process_ml_handles()
+            swept_gpu_pids = self._sweep_orphan_gpu_processes()
+
+            # 5 & 6. Serialize disk cleanup against Drive sync_lock so no concurrent
+            # background push/pull can read files while they are being removed.
+            cleaned_bytes = 0
+            with self.sync_lock:
+                for category, target_path, recreate_dir in self._collect_reset_disk_targets():
+                    target_bytes = self._safe_reset_path_bytes(target_path)
+                    if self._safe_remove_reset_path(target_path, recreate_dir=recreate_dir):
+                        cleaned_bytes += target_bytes
+                        if category not in cleaned_set:
+                            cleaned_set.add(category)
+                            cleaned_categories.append(category)
+
+                # Optionally clear VM-local ComfyUI outputs without creating Drive tombstones.
+                if not keep_outputs:
+                    outputs_bytes_before = sum(
+                        max(0, int(item.get("size") or 0))
+                        for item in self.comfy.store.list_outputs()
+                    )
+                    cleared_outputs_count = self._clear_runtime_outputs_without_tombstone()
+                    if cleared_outputs_count > 0:
+                        cleaned_bytes += outputs_bytes_before
+                        if "comfyui_outputs" not in cleaned_set:
+                            cleaned_set.add("comfyui_outputs")
+                            cleaned_categories.append("comfyui_outputs")
+
+                # 7. Reset in-memory runtime & subsystem state.
+                self._reset_subsystems_in_memory()
+            with self.lock:
+                self.loaded = None
+                self.active_options = {}
+                self.active_llm_engine = {}
+                self.tasks.clear()
+                self._active_workflow_task_id = ""
+                self._active_workflow_input_ids.clear()
+                self.last_active = time.time()
+
+            # 8. Sample fresh GPU & disk telemetry immediately.
+            gpu_after = self.gpu_info()
+            vram_after_mib = max(0, int(gpu_after.get("used_mib") or 0))
+            try:
+                self.telemetry.sample(self.root, gpu_override=gpu_after)
+            except Exception:
+                pass
+            try:
+                disk_free_after_bytes = int(shutil.disk_usage(self.root).free)
+            except OSError:
+                disk_free_after_bytes = disk_free_before_bytes
+
+            actual_disk_delta = max(0, disk_free_after_bytes - disk_free_before_bytes)
+            effective_disk_freed = max(actual_disk_delta, cleaned_bytes)
+
+            return {
+                "ok": True,
+                "runtime_id": self.runtime_id,
+                "keep_outputs": bool(keep_outputs),
+                "cleared_outputs_count": int(cleared_outputs_count),
+                "swept_gpu_processes": int(swept_gpu_pids),
+                "vram_before_mib": vram_before_mib,
+                "vram_after_mib": vram_after_mib,
+                "vram_freed_mib": max(0, vram_before_mib - vram_after_mib),
+                "disk_free_before_bytes": disk_free_before_bytes,
+                "disk_free_after_bytes": disk_free_after_bytes,
+                "disk_freed_bytes": effective_disk_freed,
+                "cleaned_bytes": cleaned_bytes,
+                "cleaned_categories": cleaned_categories,
+                "warnings": warnings,
+            }
+        finally:
+            with self.lock:
+                self.resetting = False
+            self._reset_lock.release()
+
     def prepare_release(self, *, auto: bool = False):
         with self.release_lock:
             with self.lock:
                 if self.release_prepared:
                     return {"ok": True}
+                if not auto and self.resetting:
+                    raise RuntimeError("实例正在重置，请等待重置完成后再释放")
                 if not self.auto_releasing:
                     self.release_reason = "client_auto" if auto else "client_manual"
                     self.release_triggered_at = time.time()
@@ -8161,6 +9100,7 @@ class ColabOneRuntime:
                 try:
                     if (
                         not self.quiescing
+                        and not self.resetting
                         and self.drive.available()
                         and (self._dirty_seq or self._has_pending_drive_tombstones())
                     ):

@@ -828,6 +828,43 @@ export const zhCNMessages = {
   "device.releaseForceConfirmBtn": "强制释放",
   "device.releaseConfirmAll": "确认停止全部（{count}）",
   "device.releaseConfirmSelected": "确认停止所选（{count}）",
+  "device.resetInstance": "重置实例",
+  "device.resetSingle": "重置",
+  "device.resetModalTitle": "重置远端 GPU 实例",
+  "device.resetModalDesc":
+    "保留当前已分配的 GPU 不释放（无需重新排队申请），彻底卸载显存与内存中的模型，停止运行中的服务与任务，并清空远端已下载模型、推理引擎、ComfyUI 与全部隔离环境缓存。",
+  "device.resetLoading": "正在检查远端实例状态与可回收空间…",
+  "device.resetLoadFailed": "实例状态读取失败，请点击重试。",
+  "device.resetUpgradeNow": "立即热更新远端服务",
+  "device.resetMetricVram": "当前显存占用",
+  "device.resetMetricReclaim": "预计释放磁盘",
+  "device.resetMetricOutputs": "远端作品文件",
+  "device.resetOutputsCount": "{count} 个",
+  "device.resetOutputsCountWithUnsaved": "{count} 个（{unsaved} 个未导出）",
+  "device.resetActiveModelTag": "已装载 {model}",
+  "device.resetActiveEngineTag": "运行中：{engine}",
+  "device.resetSaveArtifactsTitle": "重置前请先保存必要的成果物",
+  "device.resetSaveArtifactsDescOutputs":
+    "当前远端实例共有 {total} 个作品文件（其中 {unsaved} 个尚未导出至 Google 云盘）。默认将一并清空远端实例中的本地作品副本（绝不删除已同步至 Google 云盘或本机保存的作品），请先下载或同步后再确认重置。",
+  "device.resetSaveArtifactsDescKeep":
+    "已勾选保留远端实例中的本地作品副本；如需跨会话持久保存，仍建议先下载到本地或同步至 Google 云盘。",
+  "device.resetSaveArtifactsDescEmpty":
+    "若你在本次会话中还有需要保留的外部对话或临时文件，请确认已妥善保存。重置完成后 GPU 实例将保持在线，可直接下载并部署新模型。",
+  "device.resetOpenGalleryBtn": "打开作品画廊",
+  "device.resetSyncDriveBtn": "先同步至 Google 云盘",
+  "device.resetSyncDriveDone": "Google 云盘同步完成，已刷新实例状态",
+  "device.resetShareWarning":
+    "该实例正作为分享链接「{label}」的专属 GPU 运行，重置将立即中断访客正在执行的任务并清空模型缓存。",
+  "device.resetBusyTasksWarning":
+    "检测到当前存在运行中任务、排队工作流或实时演播连接，确认重置后将立即中止并释放全部显存。",
+  "device.resetKeepOutputsLabel":
+    "保留远端实例中的本地作品副本（仅清理模型、显存、引擎与隔离环境）",
+  "device.resetKeepOutputsHint":
+    "无论是否勾选，已同步或导出至 Google 云盘及本机保存的作品均不会被删除；Google 云盘连接与释放保护配置也将保持不变。",
+  "device.resetConfirmBtn": "确认重置实例（保留 GPU）",
+  "device.resetInProgress": "正在重置远端实例（卸载显存并清理模型与环境缓存）…",
+  "device.toastResetDone":
+    "实例重置完成：显存由 {vramBefore} 降至 {vramAfter}，释放磁盘 {diskFreed}，GPU 实例保持在线",
   "device.toastRefreshed": "账户计费与实例状态已刷新",
   "device.toastIdleSet": "已将空闲自动释放设为 {policy}",
   "device.toastReleaseModeSet": "已将自动释放策略设为 {policy}",

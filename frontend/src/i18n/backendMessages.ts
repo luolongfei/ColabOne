@@ -22260,6 +22260,178 @@ const PATTERN_RULES: PatternRule[] = [
       }
     },
   },
+  {
+    when: (s) => s.startsWith("重置远端实例 "),
+    re: /^重置远端实例 (.+)$/,
+    format: (m, locale) => {
+      const ep = m[1]!;
+      switch (locale) {
+        case "en-US":
+          return `Resetting remote instance ${ep}`;
+        case "zh-TW":
+          return `重設遠端執行個體 ${ep}`;
+        case "zh-HK":
+          return `重設遠端實例 ${ep}`;
+        case "ja-JP":
+          return `リモートインスタンス ${ep} をリセット中`;
+        case "ko-KR":
+          return `원격 인스턴스 ${ep} 초기화 중`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("正在重置远端实例 "),
+    re: /^正在重置远端实例 (.+)（保留 GPU 租约，卸载显存并清理模型与环境缓存）$/,
+    format: (m, locale) => {
+      const ep = m[1]!;
+      switch (locale) {
+        case "en-US":
+          return `Resetting remote instance ${ep} (keeping GPU lease, releasing VRAM, and clearing models and environment caches)`;
+        case "zh-TW":
+          return `正在重設遠端執行個體 ${ep}（保留 GPU 租約，卸載顯示卡記憶體並清理模型與環境快取）`;
+        case "zh-HK":
+          return `正在重設遠端實例 ${ep}（保留 GPU 租約，卸載顯存並清理模型與環境快取）`;
+        case "ja-JP":
+          return `リモートインスタンス ${ep} をリセット中（GPU リースを維持し、VRAM を解放してモデルと環境キャッシュを削除）`;
+        case "ko-KR":
+          return `원격 인스턴스 ${ep} 초기화 중 (GPU 임대 유지, VRAM 해제 및 모델/환경 캐시 정리)`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("远端实例重置完成：显存由 "),
+    re: /^远端实例重置完成：显存由 (.+) 降至 (.+)，释放磁盘 (.+)，GPU 实例保持在线$/,
+    format: (m, locale) => {
+      const before = m[1]!;
+      const after = m[2]!;
+      const disk = m[3]!;
+      switch (locale) {
+        case "en-US":
+          return `Remote instance reset complete: VRAM reduced from ${before} to ${after}, freed ${disk} disk, GPU instance remains online`;
+        case "zh-TW":
+          return `遠端執行個體重設完成：顯示卡記憶體由 ${before} 降至 ${after}，釋放磁碟 ${disk}，GPU 執行個體保持線上`;
+        case "zh-HK":
+          return `遠端實例重設完成：顯存由 ${before} 降至 ${after}，釋放磁碟 ${disk}，GPU 實例保持在線`;
+        case "ja-JP":
+          return `リモートインスタンスのリセット完了: VRAM が ${before} から ${after} に低下し、ディスク ${disk} を解放しました。GPU インスタンスはオンラインのままです`;
+        case "ko-KR":
+          return `원격 인스턴스 초기화 완료: VRAM이 ${before}에서 ${after}로 줄었고 디스크 ${disk}를 확보했으며 GPU 인스턴스는 온라인 상태를 유지합니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("重置提示："),
+    re: /^重置提示：([\s\S]+)$/,
+    format: (m, locale) => {
+      const detail = translateInner(m[1]!, locale);
+      switch (locale) {
+        case "en-US":
+          return `Reset notice: ${detail}`;
+        case "zh-TW":
+          return `重設提示：${detail}`;
+        case "zh-HK":
+          return `重設提示：${detail}`;
+        case "ja-JP":
+          return `リセット通知: ${detail}`;
+        case "ko-KR":
+          return `초기화 알림: ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("重置已完成，但刷新远端状态失败："),
+    re: /^重置已完成，但刷新远端状态失败：([\s\S]+)$/,
+    format: (m, locale) => {
+      const detail = translateInner(m[1]!, locale);
+      switch (locale) {
+        case "en-US":
+          return `Reset completed, but refreshing remote status failed: ${detail}`;
+        case "zh-TW":
+          return `重設已完成，但重新整理遠端狀態失敗：${detail}`;
+        case "zh-HK":
+          return `重設已完成，但刷新遠端狀態失敗：${detail}`;
+        case "ja-JP":
+          return `リセットは完了しましたが、リモート状態の更新に失敗しました: ${detail}`;
+        case "ko-KR":
+          return `초기화는 완료되었으나 원격 상태 새로고침에 실패했습니다: ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.includes("时出现异常："),
+    re: /^(停止对外 API|清空工作流队列|停止实时演播|停止 ComfyUI|停止推理引擎)时出现异常：([\s\S]+)$/,
+    format: (m, locale) => {
+      const step = m[1]!;
+      const errType = m[2]!;
+      const stepMap: Record<string, ColabOneLocaleTable> = {
+        "停止对外 API": {
+          "zh-CN": "停止对外 API",
+          "en-US": "stopping Public API",
+          "zh-TW": "停止對外 API",
+          "zh-HK": "停止對外 API",
+          "ja-JP": "外部 API 停止",
+          "ko-KR": "외부 API 중지",
+        },
+        清空工作流队列: {
+          "zh-CN": "清空工作流队列",
+          "en-US": "clearing workflow queue",
+          "zh-TW": "清空工作流程佇列",
+          "zh-HK": "清空工作流佇列",
+          "ja-JP": "ワークフローキュー消去",
+          "ko-KR": "워크플로 대기열 비우기",
+        },
+        停止实时演播: {
+          "zh-CN": "停止实时演播",
+          "en-US": "stopping Live Studio",
+          "zh-TW": "停止即時演播",
+          "zh-HK": "停止實時演播",
+          "ja-JP": "ライブスタジオ停止",
+          "ko-KR": "라이브 스튜디오 중지",
+        },
+        "停止 ComfyUI": {
+          "zh-CN": "停止 ComfyUI",
+          "en-US": "stopping ComfyUI",
+          "zh-TW": "停止 ComfyUI",
+          "zh-HK": "停止 ComfyUI",
+          "ja-JP": "ComfyUI 停止",
+          "ko-KR": "ComfyUI 중지",
+        },
+        停止推理引擎: {
+          "zh-CN": "停止推理引擎",
+          "en-US": "stopping inference engine",
+          "zh-TW": "停止推論引擎",
+          "zh-HK": "停止推理引擎",
+          "ja-JP": "推論エンジン停止",
+          "ko-KR": "추론 엔진 중지",
+        },
+      };
+      const localizedStep = stepMap[step]?.[locale] ?? step;
+      switch (locale) {
+        case "en-US":
+          return `Error while ${localizedStep}: ${errType}`;
+        case "zh-TW":
+          return `${localizedStep}時出現例外：${errType}`;
+        case "zh-HK":
+          return `${localizedStep}時出現異常：${errType}`;
+        case "ja-JP":
+          return `${localizedStep}中にエラーが発生しました: ${errType}`;
+        case "ko-KR":
+          return `${localizedStep} 중 오류 발생: ${errType}`;
+        default:
+          return m[0];
+      }
+    },
+  },
 ];
 
 function translateNotificationChannelName(

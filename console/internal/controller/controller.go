@@ -488,6 +488,7 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 		"auth_url":             "",
 		"drive_auth_hint":      "",
 		"release_force_prompt": nil,
+		"last_reset":           nil,
 	}
 
 	c.log("客户端已启动", "客户端", "info")
@@ -1751,6 +1752,7 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 		"error":                "",
 		"auth_url":             "",
 		"release_force_prompt": nil,
+		"last_reset":           nil,
 		"models":               c.Presets(),
 		"workflows":            c.mergeWorkflowsLocked(nil),
 		"tts_engines":          c.builtinTtsEngines(),

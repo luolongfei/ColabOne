@@ -842,6 +842,43 @@ export const jaJPMessages: ColabOneMessages = {
   "device.releaseForceConfirmBtn": "強制解放",
   "device.releaseConfirmAll": "すべて停止する（{count}）",
   "device.releaseConfirmSelected": "選択項目を停止（{count}）",
+  "device.resetInstance": "インスタンスをリセット",
+  "device.resetSingle": "リセット",
+  "device.resetModalTitle": "リモート GPU インスタンスをリセット",
+  "device.resetModalDesc":
+    "確保済みの GPU を解放せずにオンラインのまま維持し、VRAM とメモリのモデルを完全にアンロード、実行中のサービスとタスクを停止し、ダウンロード済みモデル・推論エンジン・ComfyUI・各種隔離環境キャッシュをすべて削除します。",
+  "device.resetLoading": "リモートインスタンスの状態と回収可能容量を確認中…",
+  "device.resetLoadFailed": "インスタンス状態の取得に失敗しました。再試行してください。",
+  "device.resetUpgradeNow": "リモートサービスを今すぐ更新",
+  "device.resetMetricVram": "現在の VRAM 使用量",
+  "device.resetMetricReclaim": "解放見込み容量",
+  "device.resetMetricOutputs": "リモート生成作品",
+  "device.resetOutputsCount": "{count} 件",
+  "device.resetOutputsCountWithUnsaved": "{count} 件（未エクスポート {unsaved} 件）",
+  "device.resetActiveModelTag": "ロード済み {model}",
+  "device.resetActiveEngineTag": "稼働中：{engine}",
+  "device.resetSaveArtifactsTitle": "リセット前に必要な成果物を保存してください",
+  "device.resetSaveArtifactsDescOutputs":
+    "このリモートインスタンスには {total} 件の作品ファイルがあります（うち {unsaved} 件は Google ドライブ未エクスポート）。既定では VM 上の作品コピーも削除されます（Google ドライブ同期済みやローカル保存済みのファイルは削除されません）。ダウンロードまたは同期してから実行してください。",
+  "device.resetSaveArtifactsDescKeep":
+    "VM 上の作品コピーを保持する設定になっています。セッションをまたいで安全に残すため、ローカル保存または Google ドライブ同期もおすすめします。",
+  "device.resetSaveArtifactsDescEmpty":
+    "今回のセッションで残しておきたい会話や一時成果物があれば事前に保存してください。リセット後も GPU インスタンスは稼働したままになり、すぐ別モデルを配備できます。",
+  "device.resetOpenGalleryBtn": "作品ギャラリーを開く",
+  "device.resetSyncDriveBtn": "先に Google ドライブへ同期",
+  "device.resetSyncDriveDone": "Google ドライブの同期が完了し、状態を更新しました",
+  "device.resetShareWarning":
+    "このインスタンスは共有リンク「{label}」の専用 GPU として稼働中です。リセットするとゲストの実行中タスクが直ちに中断され、モデルキャッシュが消去されます。",
+  "device.resetBusyTasksWarning":
+    "実行中のタスク、待機ワークフロー、またはライブスタジオ接続が検出されました。リセットを実行すると直ちに停止して全 VRAM を解放します。",
+  "device.resetKeepOutputsLabel":
+    "リモートインスタンス上の作品コピーを保持する（モデル・VRAM・エンジン・隔離環境のみ消去）",
+  "device.resetKeepOutputsHint":
+    "チェックの有無にかかわらず、Google ドライブへ同期・エクスポート済みまたはローカル保存済みの作品は削除されません。ドライブ接続と自動解放保護も維持されます。",
+  "device.resetConfirmBtn": "リセットを実行（GPU を維持）",
+  "device.resetInProgress": "リモートインスタンスをリセット中（VRAM 解放・モデルと環境を削除）…",
+  "device.toastResetDone":
+    "インスタンスをリセットしました：VRAM {vramBefore} から {vramAfter}、ディスク {diskFreed} 解放（GPU 稼働維持）",
   "device.toastRefreshed": "課金情報とインスタンス状態を更新しました",
   "device.toastIdleSet": "アイドル自動解放を {policy} に設定しました",
   "device.toastReleaseModeSet": "自動解放ポリシーを {policy} に設定しました",

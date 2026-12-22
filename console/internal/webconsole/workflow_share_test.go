@@ -791,7 +791,7 @@ func TestWorkflowShareCommandWhitelistOwnershipAndSanitization(t *testing.T) {
 
 	// Non-whitelisted host commands (and runtime.start/runtime.release/comfyui.auto_release in default shared mode) MUST be blocked with 403.
 	for _, blocked := range []string{
-		"runtime.start", "runtime.release", "settings.save", "settings.hf_token",
+		"runtime.start", "runtime.release", "runtime.reset", "runtime.reset.preview", "settings.save", "settings.hf_token",
 		"notifications.save", "notifications.test", "notifications.secret",
 		"comfyui.workflow.delete", "comfyui.auto_release", "api.key", "drive.connect",
 		"comfyui.one_shot.start", "comfyui.one_shot.cancel", "comfyui.one_shot.set_auto_release", "comfyui.one_shot.stage_media_chunk",

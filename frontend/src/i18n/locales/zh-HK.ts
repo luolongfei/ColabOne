@@ -829,6 +829,43 @@ export const zhHKMessages: ColabOneMessages = {
   "device.releaseForceConfirmBtn": "強制釋放",
   "device.releaseConfirmAll": "確認停止全部（{count}）",
   "device.releaseConfirmSelected": "確認停止所選（{count}）",
+  "device.resetInstance": "重設實例",
+  "device.resetSingle": "重設",
+  "device.resetModalTitle": "重設遠端 GPU 實例",
+  "device.resetModalDesc":
+    "保留目前已分配的 GPU 不釋放（無須重新排隊申請），徹底卸載顯存與記憶體中的模型，停止運行中的服務與任務，並清空遠端已下載模型、推理引擎、ComfyUI 與全部隔離環境快取。",
+  "device.resetLoading": "正在檢查遠端實例狀態與可回收空間…",
+  "device.resetLoadFailed": "實例狀態讀取失敗，請點擊重試。",
+  "device.resetUpgradeNow": "立即熱更新遠端服務",
+  "device.resetMetricVram": "目前顯存佔用",
+  "device.resetMetricReclaim": "預計釋放磁碟",
+  "device.resetMetricOutputs": "遠端作品檔案",
+  "device.resetOutputsCount": "{count} 個",
+  "device.resetOutputsCountWithUnsaved": "{count} 個（{unsaved} 個未匯出）",
+  "device.resetActiveModelTag": "已載入 {model}",
+  "device.resetActiveEngineTag": "運行中：{engine}",
+  "device.resetSaveArtifactsTitle": "重設前請先儲存必要的成果物",
+  "device.resetSaveArtifactsDescOutputs":
+    "目前遠端實例共有 {total} 個作品檔案（其中 {unsaved} 個尚未匯出至 Google 雲端硬碟）。預設將一併清空遠端實例中的本地作品副本（絕不刪除已同步至 Google 雲端硬碟或本機儲存的作品），請先下載或同步後再確認重設。",
+  "device.resetSaveArtifactsDescKeep":
+    "已勾選保留遠端實例中的本地作品副本；如需跨會話持久保存，仍建議先下載到本機或同步至 Google 雲端硬碟。",
+  "device.resetSaveArtifactsDescEmpty":
+    "若你在本次會話中還有需要保留的外部對話或臨時檔案，請確認已妥善儲存。重設完成後 GPU 實例將保持在線，可直接下載並部署新模型。",
+  "device.resetOpenGalleryBtn": "開啟作品畫廊",
+  "device.resetSyncDriveBtn": "先同步至 Google 雲端硬碟",
+  "device.resetSyncDriveDone": "Google 雲端硬碟同步完成，已重新整理實例狀態",
+  "device.resetShareWarning":
+    "該實例正作為分享連結「{label}」的專屬 GPU 運行，重設將立即中斷訪客正在執行的任務並清空模型快取。",
+  "device.resetBusyTasksWarning":
+    "偵測到目前存在運行中任務、排隊工作流或即時演播連線，確認重設後將立即中止並釋放全部顯存。",
+  "device.resetKeepOutputsLabel":
+    "保留遠端實例中的本地作品副本（僅清理模型、顯存、引擎與隔離環境）",
+  "device.resetKeepOutputsHint":
+    "無論是否勾選，已同步或匯出至 Google 雲端硬碟及本機儲存的作品均不會被刪除；Google 雲端硬碟連線與釋放保護設定亦將保持不變。",
+  "device.resetConfirmBtn": "確認重設實例（保留 GPU）",
+  "device.resetInProgress": "正在重設遠端實例（卸載顯存並清理模型與環境快取）…",
+  "device.toastResetDone":
+    "實例重設完成：顯存由 {vramBefore} 降至 {vramAfter}，釋放磁碟 {diskFreed}，GPU 實例保持在線",
   "device.toastRefreshed": "帳戶計費與實例狀態已重新整理",
   "device.toastIdleSet": "已將閒置自動釋放設為 {policy}",
   "device.toastReleaseModeSet": "已將自動釋放策略設為 {policy}",

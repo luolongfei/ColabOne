@@ -303,6 +303,7 @@ def test_server_app_boots_offline_with_protocol_7_and_auth_contract(tmp_path, mo
             "llm_multi_engine",
             "llm_strata_engine",
             "llm_seal3_kv",
+            "runtime_reset",
         ]
         assert status["state"] == "ready"
         assert status["idle_minutes"] == 30
