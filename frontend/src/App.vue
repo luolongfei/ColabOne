@@ -3218,7 +3218,12 @@ function finishPublicApiQuotaCheck() {
   autoStartAfterPublicApiCheck.value = false;
   if (state.value.setup.public_api_quota_ready && !state.value.error) {
     notify(t("device.publicApiQuotaReadyToast"), "success", "public-api-quota-ready");
-    if (shouldStart && state.value.runtime.state === "stopped" && !state.value.operation) {
+    if (
+      shouldStart &&
+      form.value.assign_mode === "public_api" &&
+      state.value.runtime.state === "stopped" &&
+      !state.value.operation
+    ) {
       void start();
     }
   }
@@ -3298,9 +3303,6 @@ const publicApiSetupReason = computed<
   }
   return "";
 });
-const googleCloudConsoleUrl = computed(() =>
-  buildColabOneGoogleCloudConsoleURL(form.value.web_takeover_authuser),
-);
 const ASSIGN_MODE_OPTIONS = computed(() => [
   { value: "tunnel" as ColabOneAssignMode, label: t("settings.assignModeTunnel") },
   {
@@ -3439,7 +3441,7 @@ const operationBannerTitle = computed(() => {
             next,
           });
         }
-        if (kind === "server_busy") {
+        if (kind === "server_busy" || kind === "rate_limit") {
           return t("device.waitingRetryServerBusyUnlimited", {
             seconds: remaining,
             gpu,
@@ -3455,7 +3457,7 @@ const operationBannerTitle = computed(() => {
       if (kind === "capacity") {
         return t("device.waitingRetryCapacityUnlimitedSoon", { gpu, next });
       }
-      if (kind === "server_busy") {
+      if (kind === "server_busy" || kind === "rate_limit") {
         return t("device.waitingRetryServerBusyUnlimitedSoon", { gpu, next });
       }
       return t("device.waitingRetryNetworkUnlimitedSoon", { gpu, next });
@@ -3469,7 +3471,7 @@ const operationBannerTitle = computed(() => {
           total,
         });
       }
-      if (kind === "server_busy") {
+      if (kind === "server_busy" || kind === "rate_limit") {
         return t("device.waitingRetryServerBusy", {
           seconds: remaining,
           gpu,
@@ -3487,7 +3489,7 @@ const operationBannerTitle = computed(() => {
     if (kind === "capacity") {
       return t("device.waitingRetryCapacitySoon", { gpu, next, total });
     }
-    if (kind === "server_busy") {
+    if (kind === "server_busy" || kind === "rate_limit") {
       return t("device.waitingRetryServerBusySoon", { gpu, next, total });
     }
     return t("device.waitingRetryNetworkSoon", { gpu, next, total });
@@ -4374,16 +4376,30 @@ async function commitWebTakeoverAuthUser(
   return await run;
 }
 
-async function openWebTakeoverColabPage() {
-  const ok = await commitWebTakeoverAuthUser({ silent: true });
-  if (!ok) return;
-  void openExternalURL(webTakeoverGuideUrl.value);
+function openWebTakeoverColabPage() {
+  const parsed = normalizeColabOneWebTakeoverAuthUser(
+    form.value.web_takeover_authuser,
+  );
+  if (!parsed.valid) {
+    showError(t("device.webTakeoverAuthUserInvalid"));
+    return;
+  }
+  const targetUrl = buildColabOneWebTakeoverURL(parsed.value);
+  void openExternalURL(targetUrl);
+  void commitWebTakeoverAuthUser({ silent: true });
 }
 
-async function openGoogleCloudConsole() {
-  const ok = await commitWebTakeoverAuthUser({ silent: true });
-  if (!ok) return;
-  void openExternalURL(googleCloudConsoleUrl.value);
+function openGoogleCloudConsole() {
+  const parsed = normalizeColabOneWebTakeoverAuthUser(
+    form.value.web_takeover_authuser,
+  );
+  if (!parsed.valid) {
+    showError(t("device.webTakeoverAuthUserInvalid"));
+    return;
+  }
+  const targetUrl = buildColabOneGoogleCloudConsoleURL(parsed.value);
+  void openExternalURL(targetUrl);
+  void commitWebTakeoverAuthUser({ silent: true });
 }
 
 function switchToWebTakeoverFromPublicApi() {
@@ -8647,7 +8663,9 @@ onUnmounted(() => {
                         data-testid="public-api-setup-check-btn"
                         @click="
                           setupPublicApiQuota({
-                            autoStart: state.runtime.state === 'stopped',
+                            autoStart:
+                              publicApiSetupReason === 'gcp_tos_required' &&
+                              state.runtime.state === 'stopped',
                           })
                         "
                       >

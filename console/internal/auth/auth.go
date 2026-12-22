@@ -1406,6 +1406,7 @@ func (a *ColabOneAuth) EnsureDriveQuotaProject(
 	if prof := a.getProfileMap(); prof != nil {
 		initialSub = prof["sub"]
 	}
+	existingPublicAPIProj := a.getVaultString(colabOneVaultColabPublicAPIProjectKey)
 	var saved ColabOneCredentials
 	savedOK, _ := a.vaultGetJSON("colab", &saved)
 	a.quotaMu.Unlock()
@@ -1465,6 +1466,41 @@ func (a *ColabOneAuth) EnsureDriveQuotaProject(
 	}
 	token := creds.Token
 
+	// 0) Fast path: reuse an existing Colab Public API quota project from vault
+	//    before listing CRM projects so Drive never creates a duplicate GCP project
+	//    during CRM eventual-consistency windows right after Public API setup.
+	//    Only mutate ColabOne-owned projects; user-owned projects are checked read-only.
+	failedColabOne := make(map[string]quotaEnableResult)
+	if isValidProjectID(existingPublicAPIProj) {
+		enabled, checkErr := a.driveAPIEnabled(ctx, token, existingPublicAPIProj)
+		if checkErr != nil {
+			return "", "network_error"
+		}
+		if enabled {
+			reasonTag := "reused_existing_project"
+			if strings.HasPrefix(existingPublicAPIProj, COLABONE_QUOTA_PROJECT_PREFIX) {
+				reasonTag = "reused_colabone_project"
+			}
+			return persistProject(existingPublicAPIProj, reasonTag)
+		}
+		if strings.HasPrefix(existingPublicAPIProj, COLABONE_QUOTA_PROJECT_PREFIX) {
+			if quotaStale() {
+				return "", "account_changed"
+			}
+			res, enableErr := a.enableDriveAPI(ctx, token, existingPublicAPIProj, quotaStale)
+			if errors.Is(enableErr, errQuotaStale) {
+				return "", "account_changed"
+			}
+			if enableErr != nil {
+				return "", "network_error"
+			}
+			if res.enabled {
+				return persistProject(existingPublicAPIProj, "reused_colabone_project")
+			}
+			failedColabOne[existingPublicAPIProj] = res
+		}
+	}
+
 	listURL := a.crmBaseURL + "/v1/projects?filter=" + url.QueryEscape("lifecycleState:ACTIVE") + "&pageSize=50"
 	status, body, err := a.doBearerJSON(ctx, http.MethodGet, listURL, token, "", nil, 12*time.Second)
 	if err != nil {
@@ -1504,9 +1540,11 @@ func (a *ColabOneAuth) EnsureDriveQuotaProject(
 	}
 
 	// 1) Reuse an existing ColabOne-owned free quota project first.
-	failedColabOne := make(map[string]quotaEnableResult)
 	for _, pid := range activeProjects {
 		if !strings.HasPrefix(pid, COLABONE_QUOTA_PROJECT_PREFIX) {
+			continue
+		}
+		if _, alreadyTried := failedColabOne[pid]; alreadyTried {
 			continue
 		}
 		enabled, err := a.driveAPIEnabled(ctx, token, pid)
@@ -1922,7 +1960,7 @@ func (a *ColabOneAuth) EnsureColabPublicAPIQuotaProject(
 			// Never trap an explicit user retry behind a 10-minute gcp_tos_required
 			// cache: once the user accepts GCP Terms of Service in the browser, the
 			// very next Start or Check click must re-probe immediately.
-			if entry.reason != "gcp_tos_required" && a.now().Sub(entry.timestamp) < a.quotaNegativeCacheTTL {
+			if entry.reason != "gcp_tos_required" && entry.reason != "gcp_project_unavailable" && a.now().Sub(entry.timestamp) < a.quotaNegativeCacheTTL {
 				a.quotaMu.Unlock()
 				return "", entry.reason
 			}
@@ -1952,7 +1990,7 @@ func (a *ColabOneAuth) EnsureColabPublicAPIQuotaProject(
 				a.quotaMu.Unlock()
 				return entry.projectID, entry.reason
 			}
-			if entry.reason != "gcp_tos_required" && a.now().Sub(entry.timestamp) < a.quotaNegativeCacheTTL {
+			if entry.reason != "gcp_tos_required" && entry.reason != "gcp_project_unavailable" && a.now().Sub(entry.timestamp) < a.quotaNegativeCacheTTL {
 				a.quotaMu.Unlock()
 				return "", entry.reason
 			}

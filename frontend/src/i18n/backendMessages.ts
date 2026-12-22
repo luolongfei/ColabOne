@@ -21812,6 +21812,71 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
+    when: (s) => s.startsWith("Google Public API 请求受限，正在退避后继续排队分配 "),
+    re: /^Google Public API 请求受限，正在退避后继续排队分配 (.+?)（(.+?)）$/,
+    format: (m, locale) => {
+      const gpu = m[1]!;
+      const progress = translateInner(m[2]!, locale);
+      switch (locale) {
+        case "en-US":
+          return `Google Public API rate-limited; backing off and continuing queue for ${gpu} (${progress})`;
+        case "zh-TW":
+          return `Google Public API 請求受限，正在退避後繼續排隊分配 ${gpu}（${progress}）`;
+        case "zh-HK":
+          return `Google Public API 請求受限，正在退避後繼續排隊分配 ${gpu}（${progress}）`;
+        case "ja-JP":
+          return `Google Public API のレート制限により待機後に ${gpu} の割り当てを継続します（${progress}）`;
+        case "ko-KR":
+          return `Google Public API 요청 제한으로 대기 후 ${gpu} 할당 대기열을 계속 진행합니다 (${progress})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Google Colab Public API 分配请求触发限流"),
+    re: /^Google Colab Public API 分配请求触发限流（HTTP 429），(\d+) 秒后自动重试（(.+?)）$/,
+    format: (m, locale) => {
+      const delay = m[1]!;
+      const next = translateInner(m[2]!, locale);
+      switch (locale) {
+        case "en-US":
+          return `Google Colab Public API allocation hit rate limit (HTTP 429); retrying automatically in ${delay}s (${next})`;
+        case "zh-TW":
+          return `Google Colab Public API 分配請求觸發限流（HTTP 429），${delay} 秒後自動重試（${next}）`;
+        case "zh-HK":
+          return `Google Colab Public API 分配請求觸發限流（HTTP 429），${delay} 秒後自動重試（${next}）`;
+        case "ja-JP":
+          return `Google Colab Public API の割り当てがレート制限（HTTP 429）に達しました。${delay} 秒後に自動再試行します（${next}）`;
+        case "ko-KR":
+          return `Google Colab Public API 할당 요청이 속도 제한 (HTTP 429)에 도달했습니다. ${delay}초 후 자동 재시도합니다 (${next})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("免费配额项目的 Colab Public API 权限正在 Google 侧生效"),
+    re: /^免费配额项目的 Colab Public API 权限正在 Google 侧生效，(\d+) 秒后自动重试$/,
+    format: (m, locale) => {
+      const delay = m[1]!;
+      switch (locale) {
+        case "en-US":
+          return `Free quota project Colab Public API permission is propagating on Google; retrying automatically in ${delay}s`;
+        case "zh-TW":
+          return `免費配額專案的 Colab Public API 權限正在 Google 端生效，${delay} 秒後自動重試`;
+        case "zh-HK":
+          return `免費配額項目的 Colab Public API 權限正在 Google 側生效，${delay} 秒後自動重試`;
+        case "ja-JP":
+          return `無料クォータプロジェクトの Colab Public API 権限が Google 側で反映中です。${delay} 秒後に自動再試行します`;
+        case "ko-KR":
+          return `무료 할당량 프로젝트의 Colab Public API 권한이 Google 측에 반영되는 중입니다. ${delay}초 후 자동 재시도합니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
     when: (s) => s.startsWith("Google Colab Public API 当前 "),
     re: /^Google Colab Public API 当前 (.+?) 算力紧张，暂未分配出 GPU（耗时 (.+?) 秒），(\d+) 秒后自动重试（(.+?)）$/,
     format: (m, locale) => {

@@ -851,3 +851,208 @@ func TestDriveFS_ResolvesCanonicalTunnelEndpointForFallbackPublicAPISession(t *t
 		t.Fatalf("expected DriveFS mounter to receive canonical m-s-drivefs-real endpoint, got %q", capturedEP)
 	}
 }
+
+func TestAllocatePublicAPI_RotatesRequestIDOnCompletedLROUnavailableAndRetries429AndQuotaPropagation(t *testing.T) {
+	t.Run("rotates requestId on completed LRO UNAVAILABLE and backs off on transient 429", func(t *testing.T) {
+		vault := newMemoryVault()
+		client := &fakePublicAPIClient{}
+		var seenReqIDs []string
+		var seenRTIDs []string
+		var slept []time.Duration
+		calls := 0
+		client.createPublicFn = func(ctx context.Context, runtimeID, requestID, variant, accel, shape, quotaProject string) (*Assignment, error) {
+			calls++
+			seenReqIDs = append(seenReqIDs, requestID)
+			seenRTIDs = append(seenRTIDs, runtimeID)
+			switch calls {
+			case 1:
+				// Completed LRO with gRPC UNAVAILABLE (code 14), Reason == "" (real Colab G4 behavior).
+				return nil, &colabclient.ColabOnePublicOperationError{
+					Code:          14,
+					Reason:        "",
+					Message:       "No G4 capacity available",
+					HTTPStatus:    http.StatusServiceUnavailable,
+					OperationDone: true,
+				}
+			case 2:
+				// Direct HTTP 429 rate limit with Retry-After=20s; must back off and keep queuing.
+				return nil, &colabclient.ColabOnePublicOperationError{
+					Code:              429,
+					Reason:            "",
+					Message:           "Too many requests",
+					HTTPStatus:        http.StatusTooManyRequests,
+					RetryAfterSeconds: 20,
+				}
+			default:
+				return &Assignment{
+					Endpoint:    "m-s-g4-ok",
+					RuntimeName: "runtimes/" + runtimeID,
+					Variant:     "GPU",
+					Accelerator: "G4",
+					RuntimeProxyInfo: &RuntimeProxyInfo{
+						URL:                   "https://8080-m-s-g4-ok.prod.colab.dev",
+						Token:                 "tok-g4",
+						TokenExpiresInSeconds: 3600,
+					},
+				}, nil
+			}
+		}
+		p := NewColabOneProvider(ColabOneProviderConfig{
+			Auth:          &fakePublicQuotaAuth{},
+			Vault:         vault,
+			ClientFactory: func(string) (ColabClient, error) { return client, nil },
+			SleepFn: func(ctx context.Context, d time.Duration) error {
+				slept = append(slept, d)
+				return nil
+			},
+		})
+		sess, err := p.Allocate(context.Background(), "G4", AllocateOptions{
+			AssignMode:        COLABONE_ASSIGN_MODE_PUBLIC_API,
+			UnlimitedAttempts: true,
+		})
+		if err != nil {
+			t.Fatalf("expected Public API allocation to recover after UNAVAILABLE + 429, got %v", err)
+		}
+		if sess.Endpoint != "m-s-g4-ok" || calls != 3 {
+			t.Fatalf("unexpected session/calls: ep=%q calls=%d", sess.Endpoint, calls)
+		}
+		if seenReqIDs[0] == seenReqIDs[1] || seenRTIDs[0] == seenRTIDs[1] {
+			t.Fatalf("must rotate requestId+runtimeId after completed LRO UNAVAILABLE: reqIDs=%v rtIDs=%v", seenReqIDs, seenRTIDs)
+		}
+		if seenReqIDs[1] == seenReqIDs[2] || seenRTIDs[1] == seenRTIDs[2] {
+			t.Fatalf("must rotate requestId+runtimeId after front-door HTTP 429: reqIDs=%v rtIDs=%v", seenReqIDs, seenRTIDs)
+		}
+		if len(slept) < 2 || slept[1] < 20*time.Second {
+			t.Fatalf("expected Retry-After >= 20s backoff on 429, slept=%v", slept)
+		}
+	})
+
+	t.Run("waits through ServiceUsage propagation after enabling fresh quota project", func(t *testing.T) {
+		vault := newMemoryVault()
+		client := &fakePublicAPIClient{}
+		calls := 0
+		client.createPublicFn = func(ctx context.Context, runtimeID, requestID, variant, accel, shape, quotaProject string) (*Assignment, error) {
+			calls++
+			if calls <= 3 {
+				return nil, &colabclient.ColabOnePublicOperationError{
+					Code:       7,
+					Reason:     "USER_PROJECT_DENIED",
+					Message:    "Permission denied on resource project while propagating",
+					HTTPStatus: http.StatusForbidden,
+				}
+			}
+			return &Assignment{
+				Endpoint:    "m-s-prop-ok",
+				RuntimeName: "runtimes/" + runtimeID,
+				Variant:     "GPU",
+				Accelerator: "G4",
+				RuntimeProxyInfo: &RuntimeProxyInfo{
+					URL:                   "https://8080-m-s-prop-ok.prod.colab.dev",
+					Token:                 "tok-prop",
+					TokenExpiresInSeconds: 3600,
+				},
+			}, nil
+		}
+		auth := &fakePublicQuotaAuth{
+			ensureFn: func(ctx context.Context, onLog LogFn, forceRefresh bool) (string, string) {
+				if forceRefresh {
+					return "colabone-drive-fresh", "created_colabone_project"
+				}
+				return "colabone-drive-stale", "cached"
+			},
+		}
+		p := NewColabOneProvider(ColabOneProviderConfig{
+			Auth:          auth,
+			Vault:         vault,
+			ClientFactory: func(string) (ColabClient, error) { return client, nil },
+			SleepFn:       func(ctx context.Context, d time.Duration) error { return nil },
+		})
+		sess, err := p.Allocate(context.Background(), "G4", AllocateOptions{
+			AssignMode: COLABONE_ASSIGN_MODE_PUBLIC_API,
+		})
+		if err != nil {
+			t.Fatalf("expected recovery during ServiceUsage propagation, got %v", err)
+		}
+		if auth.invalidated != 1 || calls != 4 || sess.Endpoint != "m-s-prop-ok" {
+			t.Fatalf("unexpected state: invalidated=%d calls=%d ep=%q", auth.invalidated, calls, sess.Endpoint)
+		}
+	})
+
+	t.Run("permanent QUOTA_EXCEEDED_USAGE_TIME still fails fast without retrying", func(t *testing.T) {
+		vault := newMemoryVault()
+		client := &fakePublicAPIClient{}
+		calls := 0
+		client.createPublicFn = func(ctx context.Context, runtimeID, requestID, variant, accel, shape, quotaProject string) (*Assignment, error) {
+			calls++
+			return nil, &colabclient.ColabOnePublicOperationError{
+				Code:          9,
+				Reason:        "QUOTA_EXCEEDED_USAGE_TIME",
+				Message:       "Usage quota exceeded",
+				HTTPStatus:    http.StatusTooManyRequests,
+				OperationDone: true,
+			}
+		}
+		p := NewColabOneProvider(ColabOneProviderConfig{
+			Auth:          &fakePublicQuotaAuth{},
+			Vault:         vault,
+			ClientFactory: func(string) (ColabClient, error) { return client, nil },
+			SleepFn:       func(ctx context.Context, d time.Duration) error { return nil },
+		})
+		_, err := p.Allocate(context.Background(), "G4", AllocateOptions{
+			AssignMode:        COLABONE_ASSIGN_MODE_PUBLIC_API,
+			UnlimitedAttempts: true,
+		})
+		if err == nil || calls != 1 {
+			t.Fatalf("expected permanent QUOTA_EXCEEDED_USAGE_TIME to fail immediately, calls=%d err=%v", calls, err)
+		}
+	})
+
+	t.Run("treats gpu-g4-s-* as canonical tunnel endpoint without redundant list probes", func(t *testing.T) {
+		vault := newMemoryVault()
+		listCalls := 0
+		unassignEP := ""
+		client := &fakePublicAPIClient{
+			listFn: func(ctx context.Context) ([]ListedAssignment, error) {
+				listCalls++
+				return nil, nil
+			},
+			createPublicFn: func(ctx context.Context, runtimeID, requestID, variant, accel, shape, quotaProject string) (*Assignment, error) {
+				return &Assignment{
+					Endpoint:    "gpu-g4-s-use5a3-abc123",
+					RuntimeName: "runtimes/" + runtimeID,
+					Variant:     "GPU",
+					Accelerator: "G4",
+					RuntimeProxyInfo: &RuntimeProxyInfo{
+						URL:                   "https://8080-gpu-g4-s-use5a3-abc123-a.us-east5.prod.r.colab.dev",
+						Token:                 "tok-g4-canon",
+						TokenExpiresInSeconds: 3600,
+					},
+				}, nil
+			},
+			unassignFn: func(ctx context.Context, endpoint string) error {
+				unassignEP = endpoint
+				return nil
+			},
+		}
+		p := NewColabOneProvider(ColabOneProviderConfig{
+			Auth:          &fakePublicQuotaAuth{},
+			Vault:         vault,
+			ClientFactory: func(string) (ColabClient, error) { return client, nil },
+		})
+		sess, err := p.Allocate(context.Background(), "G4", AllocateOptions{
+			AssignMode: COLABONE_ASSIGN_MODE_PUBLIC_API,
+		})
+		if err != nil {
+			t.Fatalf("Allocate failed: %v", err)
+		}
+		if sess.Endpoint != "gpu-g4-s-use5a3-abc123" || listCalls != 0 {
+			t.Fatalf("expected canonical gpu-g4-s-* endpoint with 0 redundant ListAssignments calls, got ep=%q listCalls=%d", sess.Endpoint, listCalls)
+		}
+		if resolved := p.resolveTunnelEndpoint(context.Background(), client, sess); resolved != "gpu-g4-s-use5a3-abc123" || listCalls != 0 {
+			t.Fatalf("expected resolveTunnelEndpoint to recognize gpu-g4-s-* directly, got %q listCalls=%d", resolved, listCalls)
+		}
+		if err := p.unassignOrDeleteRuntime(context.Background(), client, sess.Endpoint, sess.RuntimeName, ""); err != nil || unassignEP != "gpu-g4-s-use5a3-abc123" {
+			t.Fatalf("expected direct Unassign on canonical gpu-g4-s-*, got err=%v unassignEP=%q", err, unassignEP)
+		}
+	})
+}

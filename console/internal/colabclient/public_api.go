@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -99,12 +100,14 @@ type ColabOnePublicOperation struct {
 // ColabOnePublicOperationError represents a structured error from the Colab
 // Public API (either direct HTTP error envelope or LRO operation.error).
 type ColabOnePublicOperationError struct {
-	Code       int
-	Reason     string
-	Message    string
-	HTTPStatus int
-	Method     string
-	URL        string
+	Code              int
+	Reason            string
+	Message           string
+	HTTPStatus        int
+	Method            string
+	URL               string
+	OperationDone     bool
+	RetryAfterSeconds int
 }
 
 func (e *ColabOnePublicOperationError) Error() string {
@@ -157,6 +160,33 @@ func PublicAPIErrorReason(err error) string {
 		return strings.ToUpper(strings.TrimSpace(opErr.Reason))
 	}
 	return ""
+}
+
+// IsTerminalPublicOperationFailure reports whether Google definitively completed
+// the LRO with an error (done=true) or explicitly rejected capacity, meaning the
+// caller MUST rotate requestId + runtimeId before retrying instead of replaying
+// the failed AIP-155 idempotency key.
+func IsTerminalPublicOperationFailure(err error) bool {
+	var opErr *ColabOnePublicOperationError
+	if errors.As(err, &opErr) && opErr != nil {
+		if opErr.OperationDone {
+			return true
+		}
+		if strings.EqualFold(strings.TrimSpace(opErr.Reason), "ACCELERATOR_UNAVAILABLE") {
+			return true
+		}
+	}
+	return false
+}
+
+// PublicAPIRetryAfter extracts a positive Retry-After duration reported by
+// Google Colab Public API HTTP 429/503 responses, or 0 if absent.
+func PublicAPIRetryAfter(err error) time.Duration {
+	var opErr *ColabOnePublicOperationError
+	if errors.As(err, &opErr) && opErr != nil && opErr.RetryAfterSeconds > 0 {
+		return time.Duration(opErr.RetryAfterSeconds) * time.Second
+	}
+	return 0
 }
 
 // IsStalePublicAPIQuotaProjectReason reports whether reason indicates that the
@@ -394,11 +424,12 @@ func extractPublicStatusReason(details []ColabOnePublicStatusDetail, msg string)
 func mapGRPCStatusToOperationError(st *ColabOnePublicStatus, method, reqURL string) *ColabOnePublicOperationError {
 	if st == nil {
 		return &ColabOnePublicOperationError{
-			Code:       grpcCodeUnavailable,
-			Message:    "unknown operation error",
-			HTTPStatus: http.StatusServiceUnavailable,
-			Method:     method,
-			URL:        reqURL,
+			Code:          grpcCodeUnavailable,
+			Message:       "unknown operation error",
+			HTTPStatus:    http.StatusServiceUnavailable,
+			Method:        method,
+			URL:           reqURL,
+			OperationDone: true,
 		}
 	}
 	reason := extractPublicStatusReason(st.Details, st.Message)
@@ -438,12 +469,13 @@ func mapGRPCStatusToOperationError(st *ColabOnePublicStatus, method, reqURL stri
 		httpStatus = http.StatusUnauthorized
 	}
 	return &ColabOnePublicOperationError{
-		Code:       st.Code,
-		Reason:     reason,
-		Message:    strings.TrimSpace(st.Message),
-		HTTPStatus: httpStatus,
-		Method:     method,
-		URL:        reqURL,
+		Code:          st.Code,
+		Reason:        reason,
+		Message:       strings.TrimSpace(st.Message),
+		HTTPStatus:    httpStatus,
+		Method:        method,
+		URL:           reqURL,
+		OperationDone: true,
 	}
 }
 
@@ -529,7 +561,19 @@ func (c *ColabOneColabClient) doPublicJSON(
 		if resp.Request != nil && resp.Request.URL != nil {
 			reqURL = resp.Request.URL.String()
 		}
-		return parsePublicAPIHTTPError(resp.StatusCode, method, reqURL, responseReason(resp), bodyBytes)
+		httpErr := parsePublicAPIHTTPError(resp.StatusCode, method, reqURL, responseReason(resp), bodyBytes)
+		if rawRA := strings.TrimSpace(resp.Header.Get("Retry-After")); rawRA != "" {
+			if secs, convErr := strconv.Atoi(rawRA); convErr == nil && secs > 0 {
+				if secs > 120 {
+					secs = 120
+				}
+				var opErr *ColabOnePublicOperationError
+				if errors.As(httpErr, &opErr) && opErr != nil {
+					opErr.RetryAfterSeconds = secs
+				}
+			}
+		}
+		return httpErr
 	}
 
 	if dest == nil {

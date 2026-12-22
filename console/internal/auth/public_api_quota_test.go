@@ -301,3 +301,107 @@ func TestColabPublicAPIQuotaStatusAndImmediateRetryAfterTosAcceptance(t *testing
 		t.Fatalf("expected ready status after project creation, got %#v", st2)
 	}
 }
+
+func TestEnsureDriveQuotaProject_ReusesColabPublicAPIProjectWithoutDuplicateCreation(t *testing.T) {
+	vault := newMemoryVault()
+	_ = vault.Set("colab", &ColabOneCredentials{
+		Token:        "access-tok-reuse",
+		RefreshToken: "refresh-tok-reuse",
+		ClientID:     COLABONE_OAUTH_CLIENT_ID,
+		Expiry:       time.Now().UTC().Add(1 * time.Hour).Format(time.RFC3339),
+		Scopes:       PUBLIC_SCOPES,
+	})
+	_ = vault.Set("google_profile", map[string]string{
+		"sub":   "sub-reuse",
+		"email": "reuse@example.com",
+	})
+	existingPID := COLABONE_QUOTA_PROJECT_PREFIX + "existing99"
+	_ = vault.Set(colabOneVaultColabPublicAPIProjectKey, existingPID)
+
+	createdProject := false
+	enabledDrive := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/projects/"+existingPID+"/services/drive.googleapis.com"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "DISABLED"})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/projects/"+existingPID+"/services/drive.googleapis.com:enable"):
+			enabledDrive = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"done": true})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/projects":
+			createdProject = true
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := NewColabOneAuth(
+		vault,
+		WithHTTPClient(srv.Client()),
+		WithCloudResourceManagerBaseURL(srv.URL),
+		WithServiceUsageBaseURL(srv.URL),
+		WithSleepFn(noSleep),
+	)
+
+	pid, reason := a.EnsureDriveQuotaProject(context.Background(), nil, false)
+	if pid != existingPID || reason != "reused_colabone_project" || !enabledDrive || createdProject {
+		t.Fatalf("expected Drive to reuse %q without creating a second project, got pid=%q reason=%q enabledDrive=%v created=%v", existingPID, pid, reason, enabledDrive, createdProject)
+	}
+}
+
+func TestEnsureDriveQuotaProject_DoesNotMutateUserOwnedPublicAPIProject(t *testing.T) {
+	vault := newMemoryVault()
+	_ = vault.Set("colab", &ColabOneCredentials{
+		Token:        "access-tok-userproj",
+		RefreshToken: "refresh-tok-userproj",
+		ClientID:     COLABONE_OAUTH_CLIENT_ID,
+		Expiry:       time.Now().UTC().Add(1 * time.Hour).Format(time.RFC3339),
+		Scopes:       PUBLIC_SCOPES,
+	})
+	_ = vault.Set("google_profile", map[string]string{
+		"sub":   "sub-userproj",
+		"email": "userproj@example.com",
+	})
+	userOwnedPID := "my-company-existing-proj"
+	_ = vault.Set(colabOneVaultColabPublicAPIProjectKey, userOwnedPID)
+	expectedColabOnePID := COLABONE_QUOTA_PROJECT_PREFIX + shortSHA256Hex("colabone-drive:sub-userproj", 10)
+
+	mutatedUserProject := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/projects/"+userOwnedPID+"/services/drive.googleapis.com"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "DISABLED"})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/projects/"+userOwnedPID+"/services/"):
+			mutatedUserProject = true
+			w.WriteHeader(http.StatusInternalServerError)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
+			_ = json.NewEncoder(w).Encode(map[string]any{"projects": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/projects":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "operations/create-own", "done": true})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/projects/"+expectedColabOnePID+"/services/drive.googleapis.com:enable"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"done": true})
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := NewColabOneAuth(
+		vault,
+		WithHTTPClient(srv.Client()),
+		WithCloudResourceManagerBaseURL(srv.URL),
+		WithServiceUsageBaseURL(srv.URL),
+		WithSleepFn(noSleep),
+	)
+
+	pid, reason := a.EnsureDriveQuotaProject(context.Background(), nil, false)
+	if mutatedUserProject {
+		t.Fatal("EnsureDriveQuotaProject must never mutate a non-ColabOne user-owned GCP project")
+	}
+	if pid != expectedColabOnePID || reason != "created_colabone_project" {
+		t.Fatalf("expected dedicated ColabOne project %q, got (%q, %q)", expectedColabOnePID, pid, reason)
+	}
+}

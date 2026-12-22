@@ -4425,7 +4425,7 @@ func (p *ColabOneProvider) Release(ctx context.Context, endpoint string, onLog L
 				stopEP = strings.TrimSpace(matched.Endpoint)
 			}
 		}
-		if !stillPresent && session.RuntimeName != "" && !strings.HasPrefix(session.Endpoint, "m-s-") {
+		if !stillPresent && session.RuntimeName != "" && !isCanonicalTunnelEndpoint(session.Endpoint) {
 			if _, exists := p.publicRuntimeExists(ctx, client, session.RuntimeName); exists {
 				stillPresent = true
 			}

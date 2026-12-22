@@ -202,7 +202,15 @@ func (p *ColabOneProvider) assignRuntimePublicAPI(
 
 	apiShape := colabclient.ResolvePublicAPIShape(accel, strings.EqualFold(shape, "HIGH_RAM"))
 	serviceDisabledRefreshed := false
+	quotaPropagationRetries := 0
+	quotaPropagationDelays := []time.Duration{
+		5 * time.Second,
+		10 * time.Second,
+		15 * time.Second,
+		20 * time.Second,
+	}
 	consecutivePoolBusy := 0
+	consecutiveRateLimits := 0
 	lastRetryKind := ""
 	postUncertain := false
 	succeeded := false
@@ -264,6 +272,8 @@ func (p *ColabOneProvider) assignRuntimePublicAPI(
 			switch lastRetryKind {
 			case "capacity":
 				emitStage(opts.OnStage, fmt.Sprintf("Google 算力紧张，正在通过 Public API 排队分配 %s（%s）", accel, progressLabel))
+			case "rate_limit":
+				emitStage(opts.OnStage, fmt.Sprintf("Google Public API 请求受限，正在退避后继续排队分配 %s（%s）", accel, progressLabel))
 			case "server_busy":
 				emitStage(opts.OnStage, fmt.Sprintf("Google Public API 分配服务繁忙，正在重试分配 %s（%s）", accel, progressLabel))
 			default:
@@ -302,8 +312,9 @@ func (p *ColabOneProvider) assignRuntimePublicAPI(
 
 		status := httpStatusCode(err)
 		reason := colabclient.PublicAPIErrorReason(err)
+		terminalOpFailure := colabclient.IsTerminalPublicOperationFailure(err)
 		netErr := status == 0 && isNetworkOrTransportError(err)
-		if !prevUncertain && !netErr && (status < 500 || reason == "ACCELERATOR_UNAVAILABLE") &&
+		if (terminalOpFailure || (!prevUncertain && !netErr && status < 500)) &&
 			!p.closed.Load() && !isCancelled(ctx, opts.CancelCh) && ctx.Err() == nil {
 			postUncertain = false
 		}
@@ -314,21 +325,61 @@ func (p *ColabOneProvider) assignRuntimePublicAPI(
 		if reason == "DENYLISTED" || reason == "QUOTA_EXCEEDED_USAGE_TIME" {
 			return nil, err
 		}
-		if colabclient.IsStalePublicAPIQuotaProjectReason(reason) && !serviceDisabledRefreshed {
-			if qa, ok := p.auth.(PublicAPIQuotaAuthProvider); ok && qa != nil {
-				serviceDisabledRefreshed = true
-				if reason == "SERVICE_DISABLED" {
-					emitLog(opts.OnLog, "检测到配额项目尚未启用 Colab Public API，正在自动刷新配额项目后重试", "GPU", "warning")
-				} else {
-					emitLog(opts.OnLog, "检测到已缓存的 Colab Public API 配额项目不可用，正在自动刷新配额项目后重试", "GPU", "warning")
+		if colabclient.IsStalePublicAPIQuotaProjectReason(reason) {
+			if !serviceDisabledRefreshed {
+				if qa, ok := p.auth.(PublicAPIQuotaAuthProvider); ok && qa != nil {
+					serviceDisabledRefreshed = true
+					if reason == "SERVICE_DISABLED" {
+						emitLog(opts.OnLog, "检测到配额项目尚未启用 Colab Public API，正在自动刷新配额项目后重试", "GPU", "warning")
+					} else {
+						emitLog(opts.OnLog, "检测到已缓存的 Colab Public API 配额项目不可用，正在自动刷新配额项目后重试", "GPU", "warning")
+					}
+					qa.InvalidateColabPublicAPIQuotaProject()
+					newQP, qErr := p.ensurePublicAPIQuotaProject(assignCtx, opts.OnLog, true)
+					if qErr != nil {
+						return nil, qErr
+					}
+					if quotaProject != nil {
+						*quotaProject = newQP
+					}
+					runtimeID = "r-" + newUUIDv4()
+					requestID = newUUIDv4()
+					postUncertain = false
+					if !p.customRetryDelays {
+						outcome := p.waitForRetry(assignCtx, 3*time.Second, opts.CancelCh)
+						if p.closed.Load() {
+							return nil, ErrProviderClosed
+						}
+						if outcome == "cancel" {
+							return nil, ErrAllocationCancelled
+						}
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+					}
+					attempt--
+					continue
 				}
-				qa.InvalidateColabPublicAPIQuotaProject()
-				newQP, qErr := p.ensurePublicAPIQuotaProject(assignCtx, opts.OnLog, true)
-				if qErr != nil {
-					return nil, qErr
+			} else if quotaPropagationRetries < len(quotaPropagationDelays) {
+				// Brand-new or freshly enabled GCP projects typically need 10-45s
+				// for colaboratory.googleapis.com ServiceUsage propagation globally.
+				propDelay := quotaPropagationDelays[quotaPropagationRetries]
+				quotaPropagationRetries++
+				propSec := int(math.Round(propDelay.Seconds()))
+				emitStage(opts.OnStage, fmt.Sprintf("免费配额项目的 Colab Public API 权限正在 Google 侧生效，%d 秒后自动重试", propSec))
+				emitLog(opts.OnLog, fmt.Sprintf("免费配额项目的 Colab Public API 权限正在 Google 侧生效，%d 秒后自动重试", propSec), "GPU", "warning")
+				runtimeID = "r-" + newUUIDv4()
+				requestID = newUUIDv4()
+				postUncertain = false
+				outcome := p.waitForRetry(assignCtx, propDelay, opts.CancelCh)
+				if p.closed.Load() {
+					return nil, ErrProviderClosed
 				}
-				if quotaProject != nil {
-					*quotaProject = newQP
+				if outcome == "cancel" {
+					return nil, ErrAllocationCancelled
+				}
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
 				}
 				attempt--
 				continue
@@ -338,7 +389,8 @@ func (p *ColabOneProvider) assignRuntimePublicAPI(
 			return nil, err
 		}
 
-		retryable := netErr || status == 502 || status == 503 || status == 504 ||
+		retryable := netErr || status == http.StatusTooManyRequests ||
+			status == 502 || status == 503 || status == 504 ||
 			(status == http.StatusConflict && prevUncertain) ||
 			reason == "ACCELERATOR_UNAVAILABLE" || reason == "OPERATION_TIMEOUT"
 		if !retryable {
@@ -356,13 +408,20 @@ func (p *ColabOneProvider) assignRuntimePublicAPI(
 		}
 
 		switch {
+		case status == http.StatusTooManyRequests:
+			consecutiveRateLimits++
+			consecutivePoolBusy = 0
+			lastRetryKind = "rate_limit"
 		case status == 503 || reason == "ACCELERATOR_UNAVAILABLE":
+			consecutiveRateLimits = 0
 			consecutivePoolBusy++
 			lastRetryKind = "capacity"
 		case status == 502 || status == 504 || status == http.StatusConflict || reason == "OPERATION_TIMEOUT":
+			consecutiveRateLimits = 0
 			consecutivePoolBusy++
 			lastRetryKind = "server_busy"
 		default:
+			consecutiveRateLimits = 0
 			consecutivePoolBusy = 0
 			lastRetryKind = "network"
 			if isTimeoutError(err) {
@@ -386,11 +445,26 @@ func (p *ColabOneProvider) assignRuntimePublicAPI(
 		} else {
 			delay = delays[attempt]
 		}
+		if status == http.StatusTooManyRequests && !p.customRetryDelays {
+			minSecs := 15 * consecutiveRateLimits
+			if minSecs > 60 {
+				minSecs = 60
+			}
+			minDelay := time.Duration(minSecs) * time.Second
+			if ra := colabclient.PublicAPIRetryAfter(err); ra > minDelay {
+				minDelay = ra
+			}
+			if delay < minDelay {
+				delay = minDelay
+			}
+		}
 		delaySec := int(math.Round(delay.Seconds()))
 		nextAttempt := curAttempt + 1
 		nextProgressLabel := formatAttemptProgress(nextAttempt)
 
-		if status == 503 || reason == "ACCELERATOR_UNAVAILABLE" {
+		if status == http.StatusTooManyRequests {
+			emitLog(opts.OnLog, fmt.Sprintf("Google Colab Public API 分配请求触发限流（HTTP 429），%d 秒后自动重试（%s）", delaySec, nextProgressLabel), "GPU", "warning")
+		} else if status == 503 || reason == "ACCELERATOR_UNAVAILABLE" {
 			emitLog(opts.OnLog, fmt.Sprintf("Google Colab Public API 当前 %s 算力紧张，暂未分配出 GPU（耗时 %.1f 秒），%d 秒后自动重试（%s）", accel, elapsed, delaySec, nextProgressLabel), "GPU", "warning")
 		} else {
 			emitLog(opts.OnLog, fmt.Sprintf("Google Colab Public API 分配 %s GPU 暂时繁忙或超时（耗时 %.1f 秒），%d 秒后自动重试（%s）", accel, elapsed, delaySec, nextProgressLabel), "GPU", "warning")
@@ -399,10 +473,14 @@ func (p *ColabOneProvider) assignRuntimePublicAPI(
 			emitLog(opts.OnLog, fmt.Sprintf("Google Colab 侧 %s 算力持续紧张，暂未放出空闲 GPU，客户端会继续自动排队；也可稍后改选 %s", accel, alternativeGPUHint(accel)), "GPU", "warning")
 		}
 
-		// Rotate runtimeID + requestID ONLY on explicit capacity rejections so a new LRO starts fresh;
-		// preserve both across 502/503/504/409/network/timeout errors so AIP-155 idempotency and
-		// ALREADY_EXISTS can rejoin or recover an already-provisioning VM instead of orphaning it.
-		if reason == "ACCELERATOR_UNAVAILABLE" {
+		// Rotate runtimeID + requestID whenever Google definitively completed the
+		// LRO with an error (done=true, e.g. gRPC UNAVAILABLE / FAILED_PRECONDITION)
+		// or rejected the request at the front door with HTTP 429; otherwise Google
+		// AIP-155 idempotency immediately replays the failed LRO in ~200ms and causes
+		// rapid 429 rate-limiting. Preserve both across ambiguous 502/503/504 HTTP
+		// gateway errors, 409, network, and OPERATION_TIMEOUT errors so retries can
+		// rejoin an already-provisioning VM instead of orphaning it.
+		if terminalOpFailure || (status == http.StatusTooManyRequests && !prevUncertain) {
 			runtimeID = "r-" + newUUIDv4()
 			requestID = newUUIDv4()
 			postUncertain = false
@@ -530,14 +608,15 @@ func (p *ColabOneProvider) allocateViaPublicAPI(ctx context.Context, gpu string,
 		return nil, errors.New("Google Colab Public API 返回了空的实例分配结果")
 	}
 
-	// Best-effort backfill of canonical m-s-* endpoint via GET /tun/m/assignments
-	// matched by proxy URL when Public API omits the COLAB_INTERNAL endpoint field.
+	// Best-effort backfill of canonical Colab tunnel endpoint (e.g. m-s-* or
+	// gpu-g4-s-*) via GET /tun/m/assignments matched by proxy URL when Public API
+	// omits the COLAB_INTERNAL endpoint field and falls back to client-generated r-*.
 	// Retry once briefly to absorb eventual-consistency registration delay.
 	resolvedEndpoint := strings.TrimSpace(result.Endpoint)
-	if !strings.HasPrefix(resolvedEndpoint, "m-s-") {
+	if !isCanonicalTunnelEndpoint(resolvedEndpoint) {
 		if regClient, rErr := p.regularClient(); rErr == nil && regClient != nil {
 			targetURL := normalizedProxyURL(result.RuntimeProxyInfo.URL)
-			for probe := 0; probe < 2 && !strings.HasPrefix(resolvedEndpoint, "m-s-"); probe++ {
+			for probe := 0; probe < 2 && !isCanonicalTunnelEndpoint(resolvedEndpoint); probe++ {
 				if probe > 0 {
 					if sleepErr := p.sleep(ctx, 300*time.Millisecond); sleepErr != nil {
 						break
@@ -803,7 +882,7 @@ func (p *ColabOneProvider) unassignOrDeleteRuntime(
 	ep := strings.TrimSpace(endpoint)
 	rtName := strings.TrimSpace(runtimeName)
 	var tunnelErr error
-	if strings.HasPrefix(ep, "m-s-") {
+	if isCanonicalTunnelEndpoint(ep) {
 		tunnelErr = client.Unassign(ctx, ep)
 		if tunnelErr == nil {
 			return nil
@@ -903,12 +982,17 @@ func (p *ColabOneProvider) ProbeExternalRemoteColabOne(ctx context.Context, endp
 	return exists, err
 }
 
+func isCanonicalTunnelEndpoint(endpoint string) bool {
+	ep := strings.TrimSpace(endpoint)
+	return ep != "" && !strings.HasPrefix(ep, "r-")
+}
+
 func (p *ColabOneProvider) resolveTunnelEndpoint(ctx context.Context, client ColabClient, session *ColabOneSessionState) string {
 	if session == nil {
 		return ""
 	}
 	ep := strings.TrimSpace(session.Endpoint)
-	if strings.HasPrefix(ep, "m-s-") || client == nil {
+	if isCanonicalTunnelEndpoint(ep) || client == nil {
 		return ep
 	}
 	if listed, err := client.ListAssignments(ctx); err == nil {

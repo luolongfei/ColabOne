@@ -5238,6 +5238,9 @@ describe("Guest output share locale isolation and cold-load bootstrap", () => {
       "正在检测并准备 Colab Public API 免费配额项目",
       "当前 Google 凭据已支持 Colab Public API 直连",
       "已就绪 Colab Public API 免费配额项目 (colabone-drive-abc1234567)",
+      "Google Public API 请求受限，正在退避后继续排队分配 G4（第 5 次）",
+      "Google Colab Public API 分配请求触发限流（HTTP 429），15 秒后自动重试（第 5 次）",
+      "免费配额项目的 Colab Public API 权限正在 Google 侧生效，5 秒后自动重试",
     ];
     for (const loc of ALL_LOCALES) {
       setColabOneLocale(loc, { persist: false, syncNative: false });

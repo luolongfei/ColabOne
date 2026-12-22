@@ -387,3 +387,67 @@ func TestCreatePublicRuntime_RetriesTransientWaitErrorOnSameOperation(t *testing
 		t.Fatalf("unexpected runtime: %+v", rt)
 	}
 }
+
+func TestCreatePublicRuntime_MarksCompletedLROFailureTerminalAndParsesRetryAfter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1beta/runtimes" && r.URL.Query().Get("runtimeId") == "r-unavail":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "operations/op-unavail",
+				"done": false,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/operations/op-unavail:wait":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "operations/op-unavail",
+				"done": true,
+				"error": map[string]any{
+					"code":    14, // UNAVAILABLE without explicit ACCELERATOR_UNAVAILABLE reason
+					"message": "No G4 capacity available in pool",
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1beta/runtimes" && r.URL.Query().Get("runtimeId") == "r-429":
+			w.Header().Set("Retry-After", "25")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    429,
+					"status":  "RESOURCE_EXHAUSTED",
+					"message": "Too many requests",
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1beta/runtimes" && r.URL.Query().Get("runtimeId") == "r-503-gw":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    503,
+					"status":  "UNAVAILABLE",
+					"message": "Backend gateway overloaded",
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewColabOneColabClient(
+		func(ctx context.Context) (string, error) { return "tok", nil },
+		WithColabPublicAPIDomain(srv.URL),
+		WithHTTPClient(srv.Client()),
+	)
+
+	_, err := client.CreatePublicRuntime(context.Background(), "r-unavail", "req-1", VariantGPU, AcceleratorG4, PublicAPIShapeStandard, "proj-1")
+	if err == nil || !IsTerminalPublicOperationFailure(err) {
+		t.Fatalf("expected completed LRO UNAVAILABLE error to be terminal, got %v", err)
+	}
+
+	_, err429 := client.CreatePublicRuntime(context.Background(), "r-429", "req-2", VariantGPU, AcceleratorG4, PublicAPIShapeStandard, "proj-1")
+	if err429 == nil || PublicAPIRetryAfter(err429) != 25*time.Second {
+		t.Fatalf("expected Retry-After=25s parsed from 429, got err=%v ra=%v", err429, PublicAPIRetryAfter(err429))
+	}
+
+	_, err503 := client.CreatePublicRuntime(context.Background(), "r-503-gw", "req-3", VariantGPU, AcceleratorG4, PublicAPIShapeStandard, "proj-1")
+	if err503 == nil || IsTerminalPublicOperationFailure(err503) {
+		t.Fatalf("expected direct HTTP 503 gateway error to remain non-terminal (preserve requestId), got %v", err503)
+	}
+}
