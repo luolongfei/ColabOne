@@ -3273,6 +3273,7 @@ test("API model switching accepts edited options during inference and reports pe
       engine: "auto",
       speculative_mode: "auto",
       kv_cache_mode: "auto",
+      parallel_slots: 0,
     },
     {
       id: "qwen",
@@ -3281,6 +3282,7 @@ test("API model switching accepts edited options during inference and reports pe
       engine: "auto",
       speculative_mode: "auto",
       kv_cache_mode: "auto",
+      parallel_slots: 0,
     },
   ]);
   await drawer.locator(".co-vram-console").getByRole("button", { name: "使用此模型" }).click();
@@ -3332,6 +3334,7 @@ test("model load options pass real context settings from API drawer and top caps
     engine: "auto",
     speculative_mode: "auto",
     kv_cache_mode: "auto",
+    parallel_slots: 0,
   });
   await modelDrawer
     .locator(".co-vram-console")
@@ -6869,6 +6872,7 @@ test("model drawer supports GPU VRAM filtering, curated version cards, modality/
     engine: "auto",
     speculative_mode: "auto",
     kv_cache_mode: "auto",
+    parallel_slots: 0,
   });
 });
 
