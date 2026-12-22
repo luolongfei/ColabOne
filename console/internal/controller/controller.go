@@ -29,6 +29,14 @@ type taskActivitySig struct {
 	Message string
 }
 
+const (
+	colabOneBackgroundRefreshTimeout    = 15 * time.Second
+	colabOneBackgroundFastStatusTimeout = 12 * time.Second
+	colabOneFastStatusFullSyncInterval  = 5.0
+	colabOneMonitorAccountTimeout       = 15 * time.Second
+	colabOneMonitorHeartbeatTimeout     = 20 * time.Second
+)
+
 type instanceCache struct {
 	Runtime                map[string]any
 	Models                 []map[string]any
@@ -45,6 +53,7 @@ type instanceCache struct {
 	LastHeartbeat          float64
 	LastConfig             float64
 	LastLegacyKeepalive    float64
+	LastFullSnapshot       float64
 }
 
 const colabOneDefaultGracefulReleaseTimeout = 25 * time.Second
@@ -145,11 +154,12 @@ type ColabOneController struct {
 	authLoginSeq             uint64
 	authLoginCancel          context.CancelFunc
 
-	opBusy           atomic.Bool
-	opGen            atomic.Uint64
-	accountGen       atomic.Uint64
-	touchBusy        atomic.Bool
-	observerPollBusy atomic.Bool
+	opBusy             atomic.Bool
+	opGen              atomic.Uint64
+	accountGen         atomic.Uint64
+	touchBusy          atomic.Bool
+	observerPollBusy   atomic.Bool
+	accountRefreshBusy atomic.Bool
 
 	stop         *ColabOneEvent
 	startCancel  *ColabOneEvent
@@ -3735,13 +3745,227 @@ func (c *ColabOneController) RefreshRemote(ctx context.Context, endpoint string)
 	return err
 }
 
+func isEligibleForFastDownloadStatus(rt map[string]any) bool {
+	if rt == nil || asString(rt["state"]) != "ready" {
+		return false
+	}
+	hasDownload := false
+	for _, rawTask := range asAnySlice(rt["tasks"]) {
+		t := asMap(rawTask)
+		if t == nil || asString(t["state"]) != "running" {
+			continue
+		}
+		kind := asString(t["kind"])
+		if kind == "comfyui_tts_preview" || kind == "live_start" {
+			return false
+		}
+		if kind == "download" || kind == "comfyui_install" || asMap(t["download"]) != nil {
+			hasDownload = true
+			continue
+		}
+		if kind == "comfyui_run" || kind == "comfyui_fashion_model_gen" || kind == "comfyui_anime_gen" || kind == "comfyui_audio_extract" {
+			return false
+		}
+	}
+	if !hasDownload {
+		return false
+	}
+	if comfy := asMap(rt["comfyui"]); comfy != nil {
+		if pf := asMap(comfy["tts_preview_prefetch"]); pf != nil && asBool(pf["active"]) {
+			return false
+		}
+	}
+	return true
+}
+
+func runtimeTaskStateSignature(rt map[string]any) map[string]string {
+	sig := make(map[string]string)
+	if rt == nil {
+		return sig
+	}
+	for _, rawTask := range asAnySlice(rt["tasks"]) {
+		t := asMap(rawTask)
+		if t == nil {
+			continue
+		}
+		id := asString(t["id"])
+		if id == "" {
+			continue
+		}
+		sig[id] = asString(t["kind"]) + ":" + asString(t["state"])
+	}
+	return sig
+}
+
+func sameStringMap(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *ColabOneController) hasActiveFastDownloadTask() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return isEligibleForFastDownloadStatus(asMap(c.data["runtime"]))
+}
+
+// refreshRemoteFastStatus polls lightweight GET /api/v1/status?fast=1 between
+// periodic full snapshots while a download task is actively running, avoiding
+// full model/workflow/output scans on every 800ms progress tick.
+// Returns (handled=false, err=nil) when a full GET snapshot should run instead.
+func (c *ColabOneController) refreshRemoteFastStatus(ctx context.Context, endpoint string) (bool, error) {
+	startOpGen := c.opGen.Load()
+	if c.opBusy.Load() {
+		return true, nil
+	}
+	sessions := c.vaultSessions()
+	activeEP := c.activeEndpointFrom(sessions)
+	if activeEP == "" || (endpoint != "" && endpoint != activeEP) {
+		return false, nil
+	}
+	if _, owned := sessions[activeEP]; !owned {
+		return false, nil
+	}
+
+	now := nowUnixFloat()
+	c.mu.Lock()
+	st := c.instanceStates[activeEP]
+	curRT := asMap(c.data["runtime"])
+	eligible := st != nil &&
+		st.LastFullSnapshot > 0 &&
+		now-st.LastFullSnapshot < colabOneFastStatusFullSyncInterval &&
+		isEligibleForFastDownloadStatus(curRT)
+	var prevLoaded string
+	var prevDriveConnected bool
+	var prevTaskSig map[string]string
+	var prevLocation map[string]any
+	if eligible {
+		prevLoaded = asString(curRT["loaded_model"])
+		prevDriveConnected = asBool(asMap(curRT["drive"])["connected"])
+		prevTaskSig = runtimeTaskStateSignature(curRT)
+		prevLocation = deepCopyMap(asMap(curRT["location"]))
+	}
+	c.mu.Unlock()
+	if !eligible {
+		return false, nil
+	}
+
+	fastCtx, fastCancel := context.WithTimeout(ctx, colabOneBackgroundFastStatusTimeout)
+	rawRT, err := c.remote(fastCtx, "GET", "status?fast=1", nil, endpoint, colabOneBackgroundFastStatusTimeout)
+	fastCancel()
+	if err != nil {
+		c.mu.Lock()
+		if !c.opBusy.Load() && c.opGen.Load() == startOpGen {
+			if entry := c.instanceStates[activeEP]; entry != nil {
+				entry.LastFullSnapshot = 0
+			}
+		}
+		c.mu.Unlock()
+		return true, err
+	}
+	rt := asMap(rawRT)
+	if rt == nil || asString(rt["state"]) == "" {
+		// Mock or legacy responder returned a non-runtime map; fall back cleanly to snapshot.
+		return false, nil
+	}
+	rt["upgrade_available"] = c.RuntimeNeedsUpgrade(rt)
+
+	effective := endpoint
+	if effective == "" {
+		effective = asString(rt["id"])
+	}
+	target := effective
+	if target == "" {
+		target = activeEP
+	}
+	if target != activeEP {
+		return false, nil
+	}
+
+	// Preserve location pill across fast status ticks without triggering extra disk saves.
+	if len(asMap(rt["location"])) == 0 {
+		loc := prevLocation
+		if len(loc) == 0 {
+			remotes := c.vaultRemotes()
+			loc = asMap(remotes[target]["location"])
+		}
+		if len(loc) == 0 {
+			loc = c.inferLocation(target, asString(sessions[target]["url"]))
+		}
+		if len(loc) > 0 {
+			rt["location"] = deepCopyMap(loc)
+		}
+	}
+
+	nextTaskSig := runtimeTaskStateSignature(rt)
+	structuralChange := asString(rt["state"]) != "ready" ||
+		asString(rt["loaded_model"]) != prevLoaded ||
+		asBool(asMap(rt["drive"])["connected"]) != prevDriveConnected ||
+		!sameStringMap(prevTaskSig, nextTaskSig) ||
+		!isEligibleForFastDownloadStatus(rt)
+
+	curSessions := c.vaultSessions()
+	curActiveEP := c.activeEndpointFrom(curSessions)
+	_, curOwned := curSessions[target]
+	if c.opBusy.Load() || c.opGen.Load() != startOpGen || !curOwned || target != curActiveEP {
+		// Active instance switched, released, or preempted by a user operation while
+		// GET status?fast=1 was in flight: bail out cleanly without triggering a stale snapshot.
+		return true, nil
+	}
+
+	if structuralChange {
+		// Do not apply a partial runtime-only patch on task completion or model/drive
+		// transitions; clear LastFullSnapshot and let the immediate follow-up GET snapshot
+		// commit runtime + models + comfy_outputs atomically so notifications and UI stay consistent.
+		c.mu.Lock()
+		if !c.opBusy.Load() && c.opGen.Load() == startOpGen {
+			if entry := c.instanceStates[target]; entry != nil {
+				entry.LastFullSnapshot = 0
+			}
+		}
+		c.mu.Unlock()
+		return false, nil
+	}
+
+	var pendingLogs []pendingActivityLog
+	c.mu.Lock()
+	if c.opBusy.Load() || c.opGen.Load() != startOpGen {
+		c.mu.Unlock()
+		return true, nil
+	}
+	entry := c.ensureInstanceStateLocked(target)
+	entry.Runtime = deepCopyMap(rt)
+	pendingLogs = c.updateWithSessionsLocked(map[string]any{
+		"runtime": rt,
+	}, curSessions, curActiveEP)
+	c.mu.Unlock()
+	c.flushActivityLogs(pendingLogs)
+	return true, nil
+}
+
 func (c *ColabOneController) refreshRemote(ctx context.Context, endpoint string, background bool) (map[string]any, error) {
 	startOpGen := c.opGen.Load()
 	if background && c.opBusy.Load() {
 		return nil, nil
 	}
 	hadSessions := len(c.vaultSessions()) > 0
-	rawState, err := c.remote(ctx, "GET", "snapshot", nil, endpoint, 0)
+	rpcCtx := ctx
+	var rpcCancel context.CancelFunc
+	rpcTimeout := time.Duration(0)
+	if background {
+		rpcCtx, rpcCancel = context.WithTimeout(ctx, colabOneBackgroundRefreshTimeout)
+		rpcTimeout = colabOneBackgroundRefreshTimeout
+	}
+	rawState, err := c.remote(rpcCtx, "GET", "snapshot", nil, endpoint, rpcTimeout)
+	if rpcCancel != nil {
+		rpcCancel()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -3854,6 +4078,7 @@ func (c *ColabOneController) refreshRemote(ctx context.Context, endpoint string,
 			verCopy[k] = v
 		}
 		entry.RemoteWorkflowVersions = verCopy
+		entry.LastFullSnapshot = nowUnixFloat()
 		if !isActiveUpdate {
 			c.processSecondaryRuntimeNotificationsLocked(target, prevRT, rt, prevOutputs, comfyOutputs)
 		}

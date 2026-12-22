@@ -1083,6 +1083,8 @@ class ColabOneLiveStudioManager:
         self._last_auto_provision: bool = False
         self._last_portrait_input_id: str = ""
         self._last_hf_token: str = ""
+        self._avatar_count_cache: int | None = None
+        self._driving_motion_count_cache: int | None = None
 
         # Optional test hooks for offline dependency auto-provisioning tests
         self._env_installer_fn: Callable[..., Path | None] | None = None
@@ -1189,6 +1191,7 @@ class ColabOneLiveStudioManager:
                 except (OSError, ValueError, KeyError):
                     continue
             result.sort(key=lambda item: float(item.get("updated_at") or 0.0), reverse=True)
+            self._avatar_count_cache = len(result)
             return result
 
     def get_avatar(self, avatar_id: str) -> dict[str, Any]:
@@ -1557,6 +1560,7 @@ class ColabOneLiveStudioManager:
                 except (OSError, ValueError):
                     continue
             items.sort(key=lambda item: float(item.get("updated_at") or 0.0), reverse=True)
+            self._driving_motion_count_cache = len(items)
             return items
 
     def upload_driving_motion(
@@ -4429,7 +4433,13 @@ class ColabOneLiveStudioManager:
             return max(0, int(clients_box.get("count", 0) or 0))
         return 0
 
-    def status(self) -> dict[str, Any]:
+    def status(
+        self,
+        *,
+        fast: bool = False,
+        avatar_count: int | None = None,
+        driving_motion_count: int | None = None,
+    ) -> dict[str, Any]:
         with self.lock:
             director_state = "IDLE"
             turn_epoch = 0
@@ -4449,6 +4459,20 @@ class ColabOneLiveStudioManager:
                 else None
             )
             cfg_dict = cfg_copy or {}
+            if avatar_count is not None:
+                resolved_avatar_count = int(avatar_count)
+                self._avatar_count_cache = resolved_avatar_count
+            elif fast:
+                resolved_avatar_count = int(self._avatar_count_cache or 0)
+            else:
+                resolved_avatar_count = len(self.list_avatars())
+            if driving_motion_count is not None:
+                resolved_motion_count = int(driving_motion_count)
+                self._driving_motion_count_cache = resolved_motion_count
+            elif fast:
+                resolved_motion_count = int(self._driving_motion_count_cache or 0)
+            else:
+                resolved_motion_count = len(self.list_driving_motions())
             return {
                 "running": self._running,
                 "state": self._state,
@@ -4471,8 +4495,8 @@ class ColabOneLiveStudioManager:
                     else None
                 ),
                 "started_at": self._started_at,
-                "avatar_count": len(self.list_avatars()),
-                "driving_motion_count": len(self.list_driving_motions()),
+                "avatar_count": resolved_avatar_count,
+                "driving_motion_count": resolved_motion_count,
                 "companion": self.companion_status(),
                 "error": self._error,
             }

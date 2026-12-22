@@ -11425,3 +11425,340 @@ func TestEffectiveMonitorWaitAcceleratesDuringActiveDownloads(t *testing.T) {
 		t.Fatalf("expected accelerated download monitor wait 800ms, got %v", got)
 	}
 }
+
+func TestMonitorFastStatusDuringActiveDownloadAndTransitions(t *testing.T) {
+	h := newTestHarness(t, false)
+	ep := "ep-fast-dl"
+	h.provider.addManagedSession(ep, "RTX_PRO_6000", "STANDARD", true)
+	now := nowUnixFloat()
+	h.ctrl.mu.Lock()
+	h.ctrl.lastAuth = now
+	h.ctrl.lastHeartbeat = now
+	h.ctrl.lastConfig = now
+	h.ctrl.upgradeAttempted[ep] = true
+	expectedRev := h.ctrl.expectedServiceRev
+	h.ctrl.mu.Unlock()
+
+	var mu sync.Mutex
+	var seenPaths []string
+	var snapshotDeadlines []time.Duration
+	var fastStatusDeadlines []time.Duration
+	fastStatusMode := "downloading" // "downloading" | "completed" | "legacy_ok"
+	var sawPreSnapshotCompleted bool
+	var downloadedBytes int64 = 6_000_000_000
+	var speedBps float64 = 1_422_700_000
+
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		mu.Lock()
+		seenPaths = append(seenPaths, method+" "+path)
+		mode := fastStatusMode
+		curBytes := downloadedBytes
+		curSpeed := speedBps
+		if dl, ok := ctx.Deadline(); ok {
+			rem := time.Until(dl)
+			if path == "snapshot" {
+				snapshotDeadlines = append(snapshotDeadlines, rem)
+			} else if path == "status?fast=1" {
+				fastStatusDeadlines = append(fastStatusDeadlines, rem)
+			}
+		}
+		mu.Unlock()
+
+		if method == "GET" && path == "status?fast=1" {
+			if mode == "legacy_ok" {
+				return map[string]any{"ok": true}, nil
+			}
+			taskState := "running"
+			if mode == "completed" {
+				taskState = "completed"
+			}
+			return map[string]any{
+				"id":               ep,
+				"state":            "ready",
+				"protocol":         7,
+				"service_revision": expectedRev,
+				"tasks": []any{
+					map[string]any{
+						"id":    "dl-fast-1",
+						"kind":  "download",
+						"state": taskState,
+						"download": map[string]any{
+							"phase":            "downloading",
+							"downloaded_bytes": curBytes,
+							"total_bytes":      207_600_000_000,
+							"speed_bps":        curSpeed,
+						},
+					},
+				},
+			}, nil
+		}
+		if method == "GET" && path == "snapshot" {
+			taskState := "running"
+			models := []map[string]any{}
+			if mode == "completed" {
+				// Before the follow-up GET snapshot returns, runtime must NOT have been
+				// partially committed with "completed" while models are still stale.
+				curTasks := asAnySlice(asMap(h.ctrl.Snapshot()["runtime"])["tasks"])
+				if len(curTasks) > 0 && asString(asMap(curTasks[0])["state"]) == "completed" {
+					mu.Lock()
+					sawPreSnapshotCompleted = true
+					mu.Unlock()
+				}
+				taskState = "completed"
+				models = []map[string]any{{"id": "deepseek-v4", "installed": true}}
+			}
+			return map[string]any{
+				"runtime": map[string]any{
+					"id":               ep,
+					"state":            "ready",
+					"protocol":         7,
+					"service_revision": expectedRev,
+					"location":         map[string]any{"country": "US", "label": "美国"},
+					"tasks": []any{
+						map[string]any{
+							"id":    "dl-fast-1",
+							"kind":  "download",
+							"state": taskState,
+							"download": map[string]any{
+								"phase":            "downloading",
+								"downloaded_bytes": curBytes,
+								"total_bytes":      207_600_000_000,
+								"speed_bps":        curSpeed,
+							},
+						},
+					},
+				},
+				"models": models,
+			}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+
+	// Tick 1: initial refresh must use full GET snapshot with bounded background deadline (<= 15s).
+	h.ctrl.MonitorOnce(context.Background())
+	mu.Lock()
+	paths1 := append([]string(nil), seenPaths...)
+	snapDLs := append([]time.Duration(nil), snapshotDeadlines...)
+	downloadedBytes = 8_500_000_000
+	speedBps = 1_150_000_000
+	mu.Unlock()
+	if len(paths1) != 1 || paths1[0] != "GET snapshot" {
+		t.Fatalf("expected tick 1 to call GET snapshot, got %v", paths1)
+	}
+	if len(snapDLs) != 1 || snapDLs[0] <= 0 || snapDLs[0] > colabOneBackgroundRefreshTimeout+time.Second {
+		t.Fatalf("expected bounded background snapshot deadline <= 15s, got %v", snapDLs)
+	}
+
+	// Tick 2 (within 5s): must use lightweight GET status?fast=1 without calling GET snapshot,
+	// update downloaded_bytes/speed_bps, and preserve location pill.
+	h.ctrl.MonitorOnce(context.Background())
+	mu.Lock()
+	paths2 := append([]string(nil), seenPaths...)
+	fastDLs := append([]time.Duration(nil), fastStatusDeadlines...)
+	mu.Unlock()
+	if len(paths2) != 2 || paths2[1] != "GET status?fast=1" {
+		t.Fatalf("expected tick 2 to use GET status?fast=1, got %v", paths2)
+	}
+	if len(fastDLs) != 1 || fastDLs[0] <= 0 || fastDLs[0] > colabOneBackgroundFastStatusTimeout+time.Second {
+		t.Fatalf("expected bounded fast status deadline <= 12s, got %v", fastDLs)
+	}
+
+	snap := h.ctrl.Snapshot()
+	rt := asMap(snap["runtime"])
+	if asString(asMap(rt["location"])["country"]) != "US" {
+		t.Fatalf("expected location preserved across fast status ticks, got %#v", rt["location"])
+	}
+	tasks := asAnySlice(rt["tasks"])
+	dl := asMap(asMap(tasks[0])["download"])
+	if gotBytes, _ := asFloat(dl["downloaded_bytes"]); int64(gotBytes) != 8_500_000_000 {
+		t.Fatalf("expected updated downloaded_bytes=8500000000, got %v", dl["downloaded_bytes"])
+	}
+	if gotSpeed, _ := asFloat(dl["speed_bps"]); gotSpeed != 1_150_000_000 {
+		t.Fatalf("expected updated speed_bps=1150000000, got %v", dl["speed_bps"])
+	}
+
+	// Tick 3: mock/legacy response without "state" must fall back cleanly to GET snapshot.
+	mu.Lock()
+	fastStatusMode = "legacy_ok"
+	seenPaths = nil
+	mu.Unlock()
+	h.ctrl.MonitorOnce(context.Background())
+	mu.Lock()
+	paths3 := append([]string(nil), seenPaths...)
+	// Tick 4: task finishes during fast status tick -> must immediately follow up with GET snapshot so models update.
+	fastStatusMode = "completed"
+	seenPaths = nil
+	mu.Unlock()
+	if len(paths3) != 2 || paths3[0] != "GET status?fast=1" || paths3[1] != "GET snapshot" {
+		t.Fatalf("expected legacy fallback to GET snapshot, got %v", paths3)
+	}
+	h.ctrl.MonitorOnce(context.Background())
+	mu.Lock()
+	paths4 := append([]string(nil), seenPaths...)
+	preCompleted := sawPreSnapshotCompleted
+	mu.Unlock()
+	if len(paths4) != 2 || paths4[0] != "GET status?fast=1" || paths4[1] != "GET snapshot" {
+		t.Fatalf("expected completion transition to trigger immediate GET snapshot, got %v", paths4)
+	}
+	if preCompleted {
+		t.Fatal("fast status must not commit partial completed runtime before follow-up GET snapshot")
+	}
+	models := asMapSlice(h.ctrl.Snapshot()["models"])
+	if len(models) != 1 || asString(models[0]["id"]) != "deepseek-v4" {
+		t.Fatalf("expected models synced immediately on completion, got %#v", models)
+	}
+
+	// Tick 5: if the active session is removed while GET status?fast=1 is in flight,
+	// refreshRemoteFastStatus must bail out with handled=true instead of issuing a stale GET snapshot.
+	mu.Lock()
+	fastStatusMode = "downloading"
+	seenPaths = nil
+	mu.Unlock()
+	h.ctrl.mu.Lock()
+	st := h.ctrl.ensureInstanceStateLocked(ep)
+	st.LastFullSnapshot = nowUnixFloat()
+	h.ctrl.data["runtime"] = map[string]any{
+		"id":               ep,
+		"state":            "ready",
+		"protocol":         7,
+		"service_revision": expectedRev,
+		"tasks": []any{
+			map[string]any{
+				"id":    "dl-fast-2",
+				"kind":  "download",
+				"state": "running",
+				"download": map[string]any{
+					"phase":            "downloading",
+					"downloaded_bytes": int64(1024),
+					"total_bytes":      int64(4096),
+				},
+			},
+		},
+	}
+	h.ctrl.mu.Unlock()
+	h.provider.mu.Lock()
+	origRPC := h.provider.rpcFn
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		if method == "GET" && path == "status?fast=1" {
+			// Simulate instance release occurring while fast status RPC is in flight.
+			h.provider.Clear(ep)
+		}
+		return origRPC(ctx, method, path, body, opts)
+	}
+	h.provider.mu.Unlock()
+	handled, err := h.ctrl.refreshRemoteFastStatus(context.Background(), "")
+	if !handled || err != nil {
+		t.Fatalf("expected clean bailout (handled=true, err=nil) after session dropped mid-flight, got handled=%v err=%v", handled, err)
+	}
+	mu.Lock()
+	paths5 := append([]string(nil), seenPaths...)
+	mu.Unlock()
+	if len(paths5) != 1 || paths5[0] != "GET status?fast=1" {
+		t.Fatalf("expected no follow-up GET snapshot after mid-flight release, got %v", paths5)
+	}
+}
+
+func TestMonitorAsyncAccountRefreshDoesNotBlockActiveDownload(t *testing.T) {
+	h := newTestHarness(t, false)
+	ep := "ep-async-acct"
+	h.provider.addManagedSession(ep, "RTX_PRO_6000", "STANDARD", true)
+	now := nowUnixFloat()
+
+	acctEntered := make(chan struct{}, 1)
+	acctRelease := make(chan struct{})
+	defer close(acctRelease)
+
+	h.provider.accountFn = func(ctx context.Context) (map[string]any, error) {
+		select {
+		case acctEntered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-acctRelease:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return map[string]any{"logged_in": true, "balance": 2500.0}, nil
+	}
+
+	var statusPolled atomic.Int32
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		if method == "GET" && path == "status?fast=1" {
+			statusPolled.Add(1)
+			return map[string]any{
+				"id":       ep,
+				"state":    "ready",
+				"protocol": 7,
+				"tasks": []any{
+					map[string]any{
+						"id":    "dl-async-1",
+						"kind":  "download",
+						"state": "running",
+						"download": map[string]any{
+							"phase":            "downloading",
+							"downloaded_bytes": 9_000_000_000,
+							"total_bytes":      20_000_000_000,
+							"speed_bps":        950_000_000,
+						},
+					},
+				},
+			}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+
+	// Seed an active running download task and recent full snapshot, with stale lastAuth (>30s)
+	// and background=true (matching production desktop monitor loop).
+	h.ctrl.mu.Lock()
+	h.ctrl.background = true
+	h.ctrl.lastAuth = now - 60
+	h.ctrl.lastHeartbeat = now
+	h.ctrl.lastConfig = now
+	h.ctrl.upgradeAttempted[ep] = true
+	st := h.ctrl.ensureInstanceStateLocked(ep)
+	st.LastFullSnapshot = now
+	h.ctrl.data["runtime"] = map[string]any{
+		"id":       ep,
+		"state":    "ready",
+		"protocol": 7,
+		"tasks": []any{
+			map[string]any{
+				"id":    "dl-async-1",
+				"kind":  "download",
+				"state": "running",
+				"download": map[string]any{
+					"phase":            "downloading",
+					"downloaded_bytes": 6_000_000_000,
+					"total_bytes":      20_000_000_000,
+					"speed_bps":        1_400_000_000,
+				},
+			},
+		},
+	}
+	h.ctrl.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		h.ctrl.MonitorOnce(context.Background())
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("MonitorOnce blocked on slow provider.Account during active download")
+	}
+	select {
+	case <-acctEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected async Account refresh goroutine to start")
+	}
+	if statusPolled.Load() != 1 {
+		t.Fatalf("expected fast status poll to run immediately without waiting for Account, got %d", statusPolled.Load())
+	}
+	tasks := asAnySlice(asMap(h.ctrl.Snapshot()["runtime"])["tasks"])
+	dl := asMap(asMap(tasks[0])["download"])
+	if gotBytes, _ := asFloat(dl["downloaded_bytes"]); int64(gotBytes) != 9_000_000_000 {
+		t.Fatalf("expected live downloaded_bytes updated to 9000000000, got %v", dl["downloaded_bytes"])
+	}
+}

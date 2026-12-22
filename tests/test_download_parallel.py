@@ -2304,3 +2304,414 @@ def test_xet_file_download_group_reports_early_wire_transfer_speed_and_progress_
         srv.shutdown()
         th.join()
         srv.server_close()
+
+
+def test_xet_out_of_order_scheduling_caps_active_files_to_max_concurrent_files(
+    tmp_path, monkeypatch
+):
+    """When Rust Xet schedules queued files (e.g. #5 and #6) before pre-filled 0-byte
+    files (#2 and #4), active_files must stay capped at max_concurrent_files instead of inflating to 6."""
+    import types
+    from pathlib import Path
+    from server import download as dl_mod
+    from server.download import (
+        ColabOneDownloadItem,
+        ColabOneXetConnectionInfo,
+        download_files_parallel,
+    )
+
+    payloads: dict[str, bytes] = {}
+    hashes: list[str] = []
+    for i in range(7):
+        h = f"{i + 1:x}" * 64
+        hashes.append(h)
+        payloads[h] = bytes(((j * (i + 7)) + i) % 256 for j in range(128 * 1024))
+    total_sz = sum(len(b) for b in payloads.values())
+
+    class FakeGroupReport:
+        def __init__(self, done: int, total: int, xfer_done: int, xfer_total: int):
+            self.total_bytes_completed = done
+            self.total_bytes = total
+            self.total_transfer_bytes_completed = xfer_done
+            self.total_transfer_bytes = xfer_total
+
+    class FakeItemReport:
+        def __init__(self, done: int, name: str, total: int):
+            self.bytes_completed = done
+            self.item_name = name
+            self.total_bytes = total
+
+    mid_seen = threading.Event()
+    release_finish = threading.Event()
+    observed: dict[str, object] = {}
+
+    class FakeHandle:
+        def __init__(self, uid: str, done_evt: threading.Event):
+            self._uid = uid
+            self._done = done_evt
+
+        def task_id(self) -> str:
+            return self._uid
+
+        def result(self):
+            self._done.wait(timeout=5.0)
+            return None
+
+    class FakeGroup:
+        def __init__(self, progress_callback=None, **_kwargs):
+            self._cb = progress_callback
+            self._entries: list[tuple[str, str, str, int, threading.Event]] = []
+
+        def start_download_file(self, info, dest_path: str):
+            uid = f"UniqueId({len(self._entries) + 1})"
+            ev = threading.Event()
+            self._entries.append((uid, info.hash, dest_path, info.file_size, ev))
+            return FakeHandle(uid, ev)
+
+        def wait_to_finish(self):
+            assert self._cb is not None
+            # Simulate Rust Tokio admitting shards 1, 3, 5, 6 (0-based indices 0, 2, 4, 5)
+            # while shards 2 and 4 (initially pre-filled in active_downloading) stay at 0 bytes.
+            active_idxs = (0, 2, 4, 5)
+            half = 64 * 1024
+            item_reps = {
+                self._entries[idx][0]: FakeItemReport(
+                    half, self._entries[idx][2], self._entries[idx][3]
+                )
+                for idx in active_idxs
+            }
+            self._cb(
+                FakeGroupReport(half * 4, total_sz, half * 4, total_sz),
+                item_reps,
+            )
+            mid_seen.set()
+            assert release_finish.wait(timeout=5.0)
+
+            for uid, fh, dest, _sz, ev in self._entries:
+                Path(dest).write_bytes(payloads[fh])
+                ev.set()
+            self._cb(
+                FakeGroupReport(total_sz, total_sz, total_sz, total_sz),
+                {
+                    e[0]: FakeItemReport(e[3], e[2], e[3])
+                    for e in self._entries
+                },
+            )
+
+        def abort(self):
+            release_finish.set()
+            for *_, ev in self._entries:
+                ev.set()
+
+    class FakeCfg:
+        def with_config(self, *_a):
+            return self
+
+    class FakeSess:
+        def __init__(self, config=None):
+            pass
+
+        def new_file_download_group(self, **kw):
+            return FakeGroup(**kw)
+
+    class FakeInfo:
+        def __init__(self, h, sz):
+            self.hash = h
+            self.file_size = sz
+
+    fake_xet = types.SimpleNamespace(
+        XetConfig=FakeCfg, XetSession=FakeSess, XetFileInfo=FakeInfo
+    )
+
+    class HubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            idx = int(self.path.strip("/"))
+            self.send_response(302)
+            self.send_header("X-Xet-Hash", hashes[idx])
+            self.send_header("Link", '</api/xet-read-token>; rel="xet-auth"')
+            self.send_header("Location", self.path)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), HubHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        monkeypatch.setattr(dl_mod, "_import_hf_xet", lambda: fake_xet)
+        monkeypatch.setattr(dl_mod, "_has_xet_incompatible_env", lambda env=None: False)
+        monkeypatch.setattr(
+            dl_mod,
+            "_fetch_xet_connection_info",
+            lambda _s, _r, _h: ColabOneXetConnectionInfo(
+                endpoint="https://cas.example.test",
+                access_token="tok",
+                expiration_unix_epoch=int(time.time()) + 3600,
+            ),
+        )
+        out = tmp_path / "out"
+        out.mkdir()
+        items = [
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/{i}",
+                headers={},
+                partial=out / f"shard-{i + 1}.gguf.part",
+                target=out / f"shard-{i + 1}.gguf",
+                size=len(payloads[hashes[i]]),
+                sha256=hashlib.sha256(payloads[hashes[i]]).hexdigest(),
+                display_name=f"shard-{i + 1}.gguf",
+                index=i + 1,
+                file_count=7,
+            )
+            for i in range(7)
+        ]
+        task = ColabOneTask("download")
+        task.transfer = ColabOneTransfer(total_sz, 32)
+        task.transfer.count = 7
+
+        def _observer():
+            if mid_seen.wait(timeout=5.0):
+                snap = task.transfer.snapshot()
+                observed["active_files"] = snap["active_files"]
+                observed["active_filenames"] = list(snap["active_filenames"])
+            release_finish.set()
+
+        obs = threading.Thread(target=_observer, daemon=True)
+        obs.start()
+        download_files_parallel(
+            items,
+            task,
+            threads=32,
+            max_concurrent_files=4,
+            chunk=64 * 1024,
+            enable_xet=True,
+        )
+        obs.join(timeout=5.0)
+
+        assert observed["active_files"] == 4
+        assert observed["active_filenames"] == [
+            "shard-1.gguf",
+            "shard-3.gguf",
+            "shard-5.gguf",
+            "shard-6.gguf",
+        ]
+        for i in range(7):
+            assert (out / f"shard-{i + 1}.gguf").read_bytes() == payloads[hashes[i]]
+    finally:
+        release_finish.set()
+        srv.shutdown()
+        th.join()
+        srv.server_close()
+
+
+def test_transfer_disk_flush_continuity_and_idle_zero(monkeypatch):
+    """During a network-ahead disk flush pause, speed_bps must smoothly reflect disk flush
+    throughput without inflating received, and still return 0 once both wire and disk stall."""
+    from server import download as dl_mod
+
+    clock = [100.0]
+    monkeypatch.setattr(dl_mod.time, "monotonic", lambda: clock[0])
+
+    tr = ColabOneTransfer(total=10 * 1024**3, threads=32)
+    tr.phase = "downloading"
+    tr.active = 32
+    tr.start_transfer_window()
+
+    # Burst 1 GiB over wire at t=101s.
+    clock[0] = 101.0
+    tr.wire(1024**3)
+    tr.downloaded = 1024**3
+    snap1 = tr.snapshot()
+    assert snap1["speed_bps"] > 500 * 1024**2
+
+    # Wire pauses for 6 seconds (>5s window) while disk continues flushing 200 MiB/s.
+    for sec in range(2, 8):
+        clock[0] = 100.0 + sec
+        tr.record_disk_flush(200 * 1024**2)
+
+    snap_flush = tr.snapshot()
+    assert tr.received == 1024**3
+    assert snap_flush["speed_bps"] > 100 * 1024**2
+    assert snap_flush["eta_seconds"] is not None
+
+    # Once both wire and disk stall for >= 5s, speed must drop back to 0 and ETA to None.
+    clock[0] = 113.0
+    snap_idle = tr.snapshot()
+    assert snap_idle["speed_bps"] == 0
+    assert snap_idle["eta_seconds"] is None
+
+
+def test_xet_poll_hook_refreshes_progress_when_callback_lags(tmp_path, monkeypatch):
+    """If hf_xet's callback thread stalls behind disk I/O, ColabOneTransfer.snapshot() must
+    poll fgrp.progress() lock-free so downloaded_bytes and speed_bps keep advancing."""
+    import types
+    from pathlib import Path
+    from server import download as dl_mod
+    from server.download import (
+        ColabOneDownloadItem,
+        ColabOneXetConnectionInfo,
+        download_files_parallel,
+    )
+
+    payload = bytes((i * 29 + 5) % 256 for i in range(512 * 1024))
+    file_hash = "f" * 64
+    total_sz = len(payload)
+
+    class FakeGroupReport:
+        def __init__(self, done: int, total: int, xfer_done: int, xfer_total: int):
+            self.total_bytes_completed = done
+            self.total_bytes = total
+            self.total_transfer_bytes_completed = xfer_done
+            self.total_transfer_bytes = xfer_total
+
+    ready_for_poll = threading.Event()
+    release_finish = threading.Event()
+    poll_count = [0]
+    polled_snap: dict[str, float | int] = {}
+
+    class FakeHandle:
+        def __init__(self, uid: str, done_evt: threading.Event):
+            self._uid = uid
+            self._done = done_evt
+
+        def task_id(self) -> str:
+            return self._uid
+
+        def result(self):
+            self._done.wait(timeout=5.0)
+            return None
+
+    class FakeGroup:
+        def __init__(self, progress_callback=None, **_kwargs):
+            self._cb = progress_callback
+            self._entries: list[tuple[str, str, str, int, threading.Event]] = []
+            self._live_xfer = 0
+            self._live_done = 0
+
+        def start_download_file(self, info, dest_path: str):
+            uid = f"UniqueId({len(self._entries) + 1})"
+            ev = threading.Event()
+            self._entries.append((uid, info.hash, dest_path, info.file_size, ev))
+            return FakeHandle(uid, ev)
+
+        def progress(self):
+            poll_count[0] += 1
+            return FakeGroupReport(
+                self._live_done, total_sz, self._live_xfer, total_sz
+            )
+
+        def wait_to_finish(self):
+            # Advance Rust-side counters WITHOUT firing progress_callback.
+            self._live_xfer = 256 * 1024
+            self._live_done = 128 * 1024
+            ready_for_poll.set()
+            assert release_finish.wait(timeout=5.0)
+            for _uid, _fh, dest, _sz, ev in self._entries:
+                Path(dest).write_bytes(payload)
+                ev.set()
+
+        def abort(self):
+            release_finish.set()
+            for *_, ev in self._entries:
+                ev.set()
+
+    class FakeCfg:
+        def with_config(self, *_a):
+            return self
+
+    class FakeSess:
+        def __init__(self, config=None):
+            pass
+
+        def new_file_download_group(self, **kw):
+            return FakeGroup(**kw)
+
+    class FakeInfo:
+        def __init__(self, h, sz):
+            self.hash = h
+            self.file_size = sz
+
+    fake_xet = types.SimpleNamespace(
+        XetConfig=FakeCfg, XetSession=FakeSess, XetFileInfo=FakeInfo
+    )
+
+    class HubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            self.send_response(302)
+            self.send_header("X-Xet-Hash", file_hash)
+            self.send_header("Link", '</api/xet-read-token>; rel="xet-auth"')
+            self.send_header("Location", self.path)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), HubHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        monkeypatch.setattr(dl_mod, "_import_hf_xet", lambda: fake_xet)
+        monkeypatch.setattr(dl_mod, "_has_xet_incompatible_env", lambda env=None: False)
+        monkeypatch.setattr(dl_mod, "_XET_POLL_STALE_SECONDS", 0.0)
+        monkeypatch.setattr(dl_mod, "_XET_POLL_MIN_INTERVAL_SECONDS", 0.0)
+        monkeypatch.setattr(
+            dl_mod,
+            "_fetch_xet_connection_info",
+            lambda _s, _r, _h: ColabOneXetConnectionInfo(
+                endpoint="https://cas.example.test",
+                access_token="tok",
+                expiration_unix_epoch=int(time.time()) + 3600,
+            ),
+        )
+        out = tmp_path / "out"
+        out.mkdir()
+        item = ColabOneDownloadItem(
+            url=f"http://127.0.0.1:{srv.server_port}/a",
+            headers={},
+            partial=out / "a.part",
+            target=out / "a",
+            size=total_sz,
+            sha256=hashlib.sha256(payload).hexdigest(),
+            display_name="a.gguf",
+            index=1,
+            file_count=1,
+        )
+        task = ColabOneTask("download")
+        task.transfer = ColabOneTransfer(total_sz, 16)
+        task.transfer.count = 1
+
+        def _observer():
+            if ready_for_poll.wait(timeout=5.0):
+                # Call task.snapshot() to verify transfer.poll() runs before task.lock
+                # so task.progress and download.downloaded_bytes are consistent together.
+                task_snap = task.snapshot()
+                dl_snap = task_snap["download"]
+                polled_snap["downloaded_bytes"] = dl_snap["downloaded_bytes"]
+                polled_snap["speed_bps"] = dl_snap["speed_bps"]
+                polled_snap["progress"] = task_snap["progress"]
+            release_finish.set()
+
+        obs = threading.Thread(target=_observer, daemon=True)
+        obs.start()
+        download_files_parallel(
+            [item],
+            task,
+            threads=16,
+            max_concurrent_files=1,
+            chunk=128 * 1024,
+            enable_xet=True,
+        )
+        obs.join(timeout=5.0)
+
+        assert poll_count[0] >= 1
+        assert polled_snap["downloaded_bytes"] == 256 * 1024
+        assert abs(float(polled_snap["progress"]) - 0.5) < 1e-6
+        assert float(polled_snap["speed_bps"]) > 0
+        assert task.transfer._poll_hook is None
+        assert (out / "a").read_bytes() == payload
+    finally:
+        release_finish.set()
+        srv.shutdown()
+        th.join()
+        srv.server_close()

@@ -1379,6 +1379,11 @@ class ColabOneComfyManager:
         self._history_poll_interval: float = 0.5
         self._reclaimable_disk_bytes: int = 0
         self._reclaimable_disk_checked_at: float = -60.0
+        self._reclaimable_disk_refreshing: bool = False
+        self._reclaimable_disk_gen: int = 0
+        self._reclaimable_disk_thread: threading.Thread | None = None
+        self._cached_tts_engines_snapshot: list[str] = []
+        self._installed_snapshot: bool | None = None
 
         def _on_wf_change(wid: str) -> None:
             handler = getattr(runtime, "_on_workflow_saved", None)
@@ -1509,7 +1514,7 @@ class ColabOneComfyManager:
         with self.lock:
             self._native_active_pack_id = clean_id
 
-    def status(self) -> dict:
+    def status(self, *, fast: bool = False) -> dict:
         dead_proc = None
         with self.lock:
             if self.proc is not None and self.proc.poll() is not None:
@@ -1529,10 +1534,12 @@ class ColabOneComfyManager:
             last_checked = self._queue_checked_at
             cached = self._queue_cache
             native_active_pack = self._native_active_pack_id
+            cached_tts_snap = list(self._cached_tts_engines_snapshot)
+            installed_snap = self._installed_snapshot
         if dead_proc is not None:
             _terminate_process_group(dead_proc, timeout=1.0)
 
-        if running:
+        if running and not fast:
             now = time.monotonic()
             if now - last_checked >= 2.0:
                 counts = self.queue_counts()
@@ -1542,20 +1549,27 @@ class ColabOneComfyManager:
                 q_run, q_pend = counts
             else:
                 q_run, q_pend = cached
+        elif running:
+            q_run, q_pend = cached
         else:
             q_run, q_pend = 0, 0
 
-        cached_tts_engines: list[str] = []
-        cached_fn = getattr(getattr(self, "tts", None), "cached_engine_ids", None)
-        if callable(cached_fn):
-            try:
-                raw_cached = cached_fn()
-                if isinstance(raw_cached, (list, tuple, set, frozenset)):
-                    cached_tts_engines = [
-                        str(eid).strip() for eid in raw_cached if str(eid).strip()
-                    ]
-            except Exception:
-                cached_tts_engines = []
+        if fast:
+            cached_tts_engines = cached_tts_snap
+        else:
+            cached_tts_engines = []
+            cached_fn = getattr(getattr(self, "tts", None), "cached_engine_ids", None)
+            if callable(cached_fn):
+                try:
+                    raw_cached = cached_fn()
+                    if isinstance(raw_cached, (list, tuple, set, frozenset)):
+                        cached_tts_engines = [
+                            str(eid).strip() for eid in raw_cached if str(eid).strip()
+                        ]
+                except Exception:
+                    cached_tts_engines = []
+            with self.lock:
+                self._cached_tts_engines_snapshot = list(cached_tts_engines)
 
         tts_preview_prefetch: dict | None = None
         prefetch_fn = getattr(getattr(self, "tts", None), "prefetch_status", None)
@@ -1567,10 +1581,16 @@ class ColabOneComfyManager:
             except Exception:
                 tts_preview_prefetch = None
 
-        reclaimable_disk_bytes = self._cached_reclaimable_disk_bytes()
+        reclaimable_disk_bytes = self._cached_reclaimable_disk_bytes(fast=fast)
+        if fast and installed_snap is not None:
+            installed_val = installed_snap
+        else:
+            installed_val = self.is_installed()
+            with self.lock:
+                self._installed_snapshot = installed_val
 
         return {
-            "installed": self.is_installed(),
+            "installed": installed_val,
             "running": running,
             "state": state,
             "port": self.port,
@@ -1587,23 +1607,54 @@ class ColabOneComfyManager:
 
     def _invalidate_reclaimable_disk_cache(self) -> None:
         with self.lock:
+            self._reclaimable_disk_gen += 1
             self._reclaimable_disk_checked_at = -60.0
 
-    def _cached_reclaimable_disk_bytes(self) -> int:
-        now = time.monotonic()
-        with self.lock:
-            if now - self._reclaimable_disk_checked_at < 5.0:
-                return self._reclaimable_disk_bytes
+    def _run_reclaimable_disk_refresh_bg(self, gen: int) -> None:
+        est = 0
+        ok = False
         try:
             from server.disk_reclaim import colabone_estimate_reclaimable_workflow_bytes
 
-            est = int(colabone_estimate_reclaimable_workflow_bytes(self.runtime))
+            est = max(0, int(colabone_estimate_reclaimable_workflow_bytes(self.runtime)))
+            ok = True
         except Exception:
             est = 0
+        finally:
+            done_ts = time.monotonic()
+            with self.lock:
+                if self._reclaimable_disk_gen == gen:
+                    if ok:
+                        self._reclaimable_disk_bytes = est
+                    self._reclaimable_disk_checked_at = done_ts
+                self._reclaimable_disk_refreshing = False
+
+    def _cached_reclaimable_disk_bytes(self, *, fast: bool = False) -> int:
+        now = time.monotonic()
         with self.lock:
-            self._reclaimable_disk_bytes = max(0, est)
-            self._reclaimable_disk_checked_at = now
-            return self._reclaimable_disk_bytes
+            cached = self._reclaimable_disk_bytes
+            if fast or (now - self._reclaimable_disk_checked_at) < 15.0:
+                return cached
+            if self._reclaimable_disk_refreshing:
+                return cached
+            self._reclaimable_disk_refreshing = True
+            gen = self._reclaimable_disk_gen
+        # Dispatch directory walks off the HTTP status/snapshot thread so heavy
+        # /content writeback during model downloads never stalls live telemetry.
+        try:
+            t = threading.Thread(
+                target=self._run_reclaimable_disk_refresh_bg,
+                args=(gen,),
+                name="colabone-reclaimable-disk",
+                daemon=True,
+            )
+            with self.lock:
+                self._reclaimable_disk_thread = t
+            t.start()
+        except Exception:
+            with self.lock:
+                self._reclaimable_disk_refreshing = False
+        return cached
 
     def reclaim_disk_for_workflow(
         self,

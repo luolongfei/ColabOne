@@ -2367,6 +2367,114 @@ def test_app_vue_template_components_are_imported():
     assert "AInput" in tags
 
 
+def test_provider_build_rpc_code_python_token_cache_and_401_refresh(tmp_path):
+    """Execute the actual Python trampoline embedded in provider.go buildRPCCode
+    to verify zero disk reads on cached kernel calls and transparent 401 token refresh."""
+    import contextlib
+    import io
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    provider_go = (ROOT / "console" / "internal" / "provider" / "provider.go").read_text(
+        encoding="utf-8"
+    )
+    m = re.search(
+        r"func buildRPCCode\(.*?return fmt\.Sprintf\(`(.*?)`,\s*pyStringLiteral",
+        provider_go,
+        re.DOTALL,
+    )
+    assert m, "Could not extract buildRPCCode template from console/internal/provider/provider.go"
+    template = m.group(1)
+
+    expected_token = ["tok-initial-12345678901234567890"]
+    boot_reads = [0]
+    boot_file = tmp_path / "colabone-boot.json"
+    boot_file.write_text(json.dumps({"token": expected_token[0]}), encoding="utf-8")
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            auth_hdr = self.headers.get("Authorization", "")
+            if auth_hdr != "Bearer " + expected_token[0]:
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"detail":"Unauthorized"}')
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"state": "ready", "path": self.path}).encode("utf-8"))
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # Render template with same Go printf arguments, redirecting loopback port and boot path.
+        fmt_args = (
+            ('""', '""', '"status?fast=1"', '"GET"', 5)
+            if template.count("%s") == 4
+            else ('""', '"status?fast=1"', '"GET"', 5)
+        )
+        rendered = template % fmt_args
+        rendered = rendered.replace("127.0.0.1:7860", f"127.0.0.1:{srv.server_port}")
+        rendered = rendered.replace("/content/colabone-boot.json", str(boot_file))
+
+        # Wrap Path.read_text to count actual boot-file disk reads across executions
+        # in the SAME persistent kernel namespace (matching Jupyter kernel globals).
+        orig_read_text = Path.read_text
+
+        def _counting_read_text(self, *args, **kwargs):
+            if str(self) == str(boot_file):
+                boot_reads[0] += 1
+            return orig_read_text(self, *args, **kwargs)
+
+        kernel_ns: dict[str, object] = {}
+
+        def _exec_rpc() -> dict:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                exec(rendered, kernel_ns, kernel_ns)
+            for line in buf.getvalue().splitlines():
+                if line.startswith("COLABONE_RPC="):
+                    return json.loads(line[len("COLABONE_RPC="):])
+            raise AssertionError(f"Missing COLABONE_RPC output: {buf.getvalue()!r}")
+
+        orig_method = Path.read_text
+        Path.read_text = _counting_read_text
+        try:
+            # 1. Cold kernel call reads boot file once and caches token.
+            r1 = _exec_rpc()
+            assert r1 == {"ok": True, "value": {"state": "ready", "path": "/api/v1/status?fast=1"}}
+            assert boot_reads[0] == 1
+
+            # 2. Warm kernel call reuses cached token with ZERO boot-file reads.
+            r2 = _exec_rpc()
+            assert r2 == {"ok": True, "value": {"state": "ready", "path": "/api/v1/status?fast=1"}}
+            assert boot_reads[0] == 1
+
+            # 3. Server rotates token (e.g. hot-upgrade) and updates boot file ->
+            #    first attempt gets 401, trampoline invalidates cache, re-reads boot file, retries once.
+            expected_token[0] = "tok-rotated-98765432109876543210"
+            boot_file.write_text(json.dumps({"token": expected_token[0]}), encoding="utf-8")
+            r3 = _exec_rpc()
+            assert r3 == {"ok": True, "value": {"state": "ready", "path": "/api/v1/status?fast=1"}}
+            assert boot_reads[0] == 2
+
+            # 4. Subsequent call reuses the rotated cached token with ZERO additional reads.
+            r4 = _exec_rpc()
+            assert r4 == {"ok": True, "value": {"state": "ready", "path": "/api/v1/status?fast=1"}}
+            assert boot_reads[0] == 2
+        finally:
+            Path.read_text = orig_method
+    finally:
+        srv.shutdown()
+        th.join()
+        srv.server_close()
+
+
 
 
 

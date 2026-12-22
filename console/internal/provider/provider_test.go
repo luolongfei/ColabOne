@@ -6932,3 +6932,23 @@ func TestProviderReadyWithNilContextDoesNotPanic(t *testing.T) {
 		t.Fatal("expected Ready with nil session to return an error without panicking")
 	}
 }
+
+func TestBuildRPCCodeCachesBootTokenAndRefreshesOn401(t *testing.T) {
+	code := buildRPCCode("", "status?fast=1", "GET", 12)
+	for _, want := range []string{
+		"_co_boot_token_cache",
+		"_co_rpc_opener",
+		"def _co_load_token(_force=False):",
+		"if _co_error.code == 401 and _attempt == 0:",
+		`'http://127.0.0.1:7860/api/v1/' + "status?fast=1"`,
+		"timeout=12",
+	} {
+		if !strings.Contains(code, want) {
+			t.Fatalf("expected generated RPC code to contain %q:\n%s", want, code)
+		}
+	}
+	// Boot token must be loaded inside _co_load_token (not unconditionally at top level before thread spawn).
+	if strings.Count(code, "colabone-boot.json") != 1 {
+		t.Fatalf("expected single cached boot token read site in RPC code, got:\n%s", code)
+	}
+}

@@ -4163,24 +4163,49 @@ import json as _co_json, threading as _co_thr, urllib.request as _co_http
 from pathlib import Path as _co_Path
 _co_file = %s
 _co_box = {}
+def _co_load_token(_force=False):
+    global _co_boot_token_cache
+    _cached = globals().get('_co_boot_token_cache')
+    if not _force and isinstance(_cached, str) and _cached:
+        return _cached
+    _cfg = _co_json.loads(_co_Path('/content/colabone-boot.json').read_text(encoding="utf-8"))
+    _tok = str(_cfg['token'])
+    _co_boot_token_cache = _tok
+    return _tok
 try:
-    _co_cfg = _co_json.loads(_co_Path('/content/colabone-boot.json').read_text(encoding="utf-8"))
     _co_body = _co_Path(_co_file).read_bytes() if _co_file else None
-    _co_req = _co_http.Request('http://127.0.0.1:7860/api/v1/' + %s, data=_co_body, method=%s,
-        headers={'Authorization': 'Bearer ' + _co_cfg['token'], 'Content-Type': 'application/json'})
+    _co_url = 'http://127.0.0.1:7860/api/v1/' + %s
+    _co_method = %s
+    if '_co_rpc_opener' not in globals():
+        _co_rpc_opener = _co_http.build_opener(_co_http.ProxyHandler({}))
     def _co_do():
-        try:
-            with _co_http.build_opener(_co_http.ProxyHandler({})).open(_co_req, timeout=%d) as _co_response:
-                _co_box['res'] = {'ok':True, 'value':_co_json.loads(_co_response.read())}
-        except _co_http.HTTPError as _co_error:
-            _co_raw = _co_error.read()
+        global _co_boot_token_cache
+        for _attempt in (0, 1):
             try:
-                _co_detail = _co_json.loads(_co_raw).get('detail', '远端请求失败')
-            except Exception:
-                _co_detail = f'远端服务返回 HTTP {_co_error.code}'
-            _co_box['res'] = {'ok':False, 'error':_co_detail}
-        except Exception as _co_exc:
-            _co_box['res'] = {'ok':False, 'error':str(_co_exc)[:300]}
+                _tok = _co_load_token(_force=(_attempt > 0))
+                _req = _co_http.Request(_co_url, data=_co_body, method=_co_method,
+                    headers={'Authorization': 'Bearer ' + _tok, 'Content-Type': 'application/json'})
+                with _co_rpc_opener.open(_req, timeout=%d) as _co_response:
+                    _co_box['res'] = {'ok':True, 'value':_co_json.loads(_co_response.read())}
+                return
+            except _co_http.HTTPError as _co_error:
+                if _co_error.code == 401 and _attempt == 0:
+                    try:
+                        _co_error.close()
+                    except Exception:
+                        pass
+                    _co_boot_token_cache = ''
+                    continue
+                _co_raw = _co_error.read()
+                try:
+                    _co_detail = _co_json.loads(_co_raw).get('detail', '远端请求失败')
+                except Exception:
+                    _co_detail = f'远端服务返回 HTTP {_co_error.code}'
+                _co_box['res'] = {'ok':False, 'error':_co_detail}
+                return
+            except Exception as _co_exc:
+                _co_box['res'] = {'ok':False, 'error':str(_co_exc)[:300]}
+                return
     _co_t = _co_thr.Thread(target=_co_do, daemon=True)
     _co_t.start()
     while _co_t.is_alive():

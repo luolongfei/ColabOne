@@ -648,6 +648,14 @@ class ColabOneTask:
         return payload
 
     def snapshot(self, queue_position: int = 0):
+        transfer_ref = self.transfer
+        if transfer_ref is not None:
+            poll_fn = getattr(transfer_ref, "poll", None)
+            if callable(poll_fn):
+                try:
+                    poll_fn()
+                except Exception:
+                    pass
         with self.lock:
             value = {
                 k: getattr(self, k)
@@ -1087,7 +1095,13 @@ class ColabOneRuntime:
         except (OSError, ValueError):
             pass  # Diagnostics must never interrupt release protection.
 
-    def status(self):
+    def status(
+        self,
+        *,
+        fast: bool = False,
+        _live_avatars: list[dict] | None = None,
+        _live_driving_motions: list[dict] | None = None,
+    ):
         with self.lock:
             if self.proc and self.proc.poll() is not None:
                 self.proc, self.loaded = None, None
@@ -1106,9 +1120,24 @@ class ColabOneRuntime:
             deadline = self.deadline
             release_reason = self.release_reason
             release_triggered_at = self.release_triggered_at
-        comfy_status = dict(self.comfy.status())
+        try:
+            comfy_status = dict(self.comfy.status(fast=fast) if fast else self.comfy.status())
+        except TypeError:
+            comfy_status = dict(self.comfy.status())
         comfy_running = bool(comfy_status.get("running"))
-        live_status = dict(self.live.status())
+        live_kwargs: dict[str, object] = {}
+        if fast:
+            live_kwargs["fast"] = True
+        if _live_avatars is not None:
+            live_kwargs["avatar_count"] = len(_live_avatars)
+        if _live_driving_motions is not None:
+            live_kwargs["driving_motion_count"] = len(_live_driving_motions)
+        try:
+            live_status = dict(
+                self.live.status(**live_kwargs) if live_kwargs else self.live.status()
+            )
+        except TypeError:
+            live_status = dict(self.live.status())
         live_running = bool(live_status.get("running"))
         if loaded and live_running:
             active_engine = "llama+live_studio"
@@ -1120,7 +1149,16 @@ class ColabOneRuntime:
             active_engine = "comfyui"
         else:
             active_engine = None
-        cached = self.telemetry.latest(max_age=2.5) if telemetry_alive else None
+        cached = None
+        if telemetry_alive:
+            cached = self.telemetry.latest(max_age=2.5)
+            if cached is None:
+                # Background telemetry thread is alive (may be waiting briefly on
+                # nvidia-smi or /content writeback); reuse its last sample instead
+                # of piling a redundant blocking nvidia-smi onto the HTTP thread.
+                cached = self.telemetry.latest(max_age=30.0)
+        elif fast:
+            cached = self.telemetry.latest(max_age=30.0)
         if cached is not None:
             resources = cached
             gpu = cached["gpu"]
@@ -1138,14 +1176,26 @@ class ColabOneRuntime:
                 if isinstance(item, dict) and item.get("task") is not None
             }
             workflow_queue_pending = len(self._workflow_queue)
-            task_snapshots = [
-                t.snapshot(queue_position=queue_positions.get(t.id, 0))
+            task_entries = [
+                (t, queue_positions.get(t.id, 0))
                 for t in self.tasks.values()
             ]
+        task_snapshots = [
+            t.snapshot(queue_position=qpos)
+            for t, qpos in task_entries
+        ]
         comfy_status["auto_release"] = auto_release_snap
         comfy_status["workflow_queue_limit"] = COLABONE_WORKFLOW_QUEUE_MAX_PENDING
         comfy_status["workflow_queue_pending"] = workflow_queue_pending
         idle = self.idle_status(_use_cached_queue=True)
+        try:
+            drive_status = (
+                self.drive.status(dirty_count, fast=True)
+                if fast
+                else self.drive.status(dirty_count)
+            )
+        except TypeError:
+            drive_status = self.drive.status(dirty_count)
         return {
             "protocol": 7,
             "service_revision": self.service_revision,
@@ -1199,7 +1249,7 @@ class ColabOneRuntime:
             "idle_minutes": idle_minutes,
             "release_mode": release_mode,
             "tasks": task_snapshots,
-            "drive": self.drive.status(dirty_count),
+            "drive": drive_status,
             "deadline": deadline,
             "release_reason": release_reason,
             "release_triggered_at": release_triggered_at,

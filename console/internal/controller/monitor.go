@@ -795,38 +795,58 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 	c.mu.Unlock()
 
 	if now-lastAuth > 30 {
-		acctGen, acctCreds := c.snapshotAccountGuard()
-		acct, err := c.provider.Account(ctx)
-		if err != nil {
-			if c.isShuttingDown(ctx) {
-				return
-			}
-			if c.accountGuardMatches(acctGen, acctCreds) {
-				errMsg, backoffSec := formatMonitorAccountError(err)
-				// Back off instead of hammering every 2s and starving heartbeats.
-				// The next Account() check runs when now - lastAuth > 30, so
-				// setting lastAuth = now + backoffSec - 30 waits backoffSec seconds.
-				c.mu.Lock()
-				if c.accountGen.Load() == acctGen {
-					c.lastAuth = now + backoffSec - 30
+		runAccountRefresh := func(refreshCtx context.Context) {
+			acctGen, acctCreds := c.snapshotAccountGuard()
+			acctCtx, acctCancel := context.WithTimeout(refreshCtx, colabOneMonitorAccountTimeout)
+			acct, err := c.provider.Account(acctCtx)
+			acctCancel()
+			if err != nil {
+				if c.isShuttingDown(refreshCtx) {
+					return
 				}
-				c.mu.Unlock()
-				if c.accountGen.Load() == acctGen {
-					c.Update(map[string]any{
-						"error": errMsg,
-					})
-					if isAuthLikeErrorMessage(errMsg) || isAuthLikeErrorMessage(err.Error()) {
-						c.notifyAuthInterventionRequired("google_account", errMsg)
+				if c.accountGuardMatches(acctGen, acctCreds) {
+					errMsg, backoffSec := formatMonitorAccountError(err)
+					// Back off instead of hammering every 2s and starving heartbeats.
+					// The next Account() check runs when now - lastAuth > 30, so
+					// setting lastAuth = now + backoffSec - 30 waits backoffSec seconds.
+					c.mu.Lock()
+					if c.accountGen.Load() == acctGen {
+						c.lastAuth = nowUnixFloat() + backoffSec - 30
 					}
+					c.mu.Unlock()
+					if c.accountGen.Load() == acctGen {
+						c.Update(map[string]any{
+							"error": errMsg,
+						})
+						if isAuthLikeErrorMessage(errMsg) || isAuthLikeErrorMessage(err.Error()) {
+							c.notifyAuthInterventionRequired("google_account", errMsg)
+						}
+					}
+				}
+			} else {
+				if c.isShuttingDown(refreshCtx) {
+					return
+				}
+				if c.applyAccountRefreshIfCurrent(acctGen, acctCreds, acct, nowUnixFloat()) {
+					c.observerWake.Set()
+				}
+			}
+		}
+		if c.background && c.hasActiveFastDownloadTask() {
+			if c.accountRefreshBusy.CompareAndSwap(false, true) {
+				bgCtx := c.rootCtx
+				if bgCtx == nil {
+					bgCtx = ctx
+				}
+				if !c.spawn(func() {
+					defer c.accountRefreshBusy.Store(false)
+					runAccountRefresh(bgCtx)
+				}) {
+					c.accountRefreshBusy.Store(false)
 				}
 			}
 		} else {
-			if c.isShuttingDown(ctx) {
-				return
-			}
-			if c.applyAccountRefreshIfCurrent(acctGen, acctCreds, acct, now) {
-				c.observerWake.Set()
-			}
+			runAccountRefresh(ctx)
 		}
 	}
 
@@ -1016,12 +1036,15 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 
 		reconcileActiveHeartbeat := func() {
 			didHeartbeat = true
-			if err := c.provider.Heartbeat(ctx, ""); err != nil {
+			hbCtx, hbCancel := context.WithTimeout(ctx, colabOneMonitorHeartbeatTimeout)
+			hbErr := c.provider.Heartbeat(hbCtx, "")
+			hbCancel()
+			if hbErr != nil {
 				if c.isShuttingDown(ctx) {
 					aborted = true
 					return
 				}
-				activeErr = err
+				activeErr = hbErr
 				return
 			}
 			if c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
@@ -1214,7 +1237,14 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 			}
 			// Refresh snapshot BEFORE configure_remote so `protocol` is populated
 			// and we never overwrite a live VM's idle_minutes down to legacy 4 min.
-			_, activeErr = c.refreshRemote(ctx, "", true)
+			// During active downloads, poll lightweight GET status?fast=1 between
+			// periodic full snapshots so speed/progress updates stay zero-disk-I/O.
+			fastHandled, fastErr := c.refreshRemoteFastStatus(ctx, "")
+			if fastHandled {
+				activeErr = fastErr
+			} else {
+				_, activeErr = c.refreshRemote(ctx, "", true)
+			}
 			if activeErr != nil && c.isShuttingDown(ctx) {
 				return
 			}
@@ -1362,7 +1392,10 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 			secDidHB := false
 			if now-entryLastHB > 30 {
 				secDidHB = true
-				if err := c.provider.Heartbeat(ctx, ep); err != nil {
+				secHBCtx, secHBCancel := context.WithTimeout(ctx, colabOneMonitorHeartbeatTimeout)
+				secHBErr := c.provider.Heartbeat(secHBCtx, ep)
+				secHBCancel()
+				if secHBErr != nil {
 					if c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
 						return
 					}
@@ -1398,7 +1431,9 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 					return
 				}
 				if !secDidHB {
-					_ = c.provider.Heartbeat(ctx, ep)
+					secHBCtx, secHBCancel := context.WithTimeout(ctx, colabOneMonitorHeartbeatTimeout)
+					_ = c.provider.Heartbeat(secHBCtx, ep)
+					secHBCancel()
 					if c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
 						return
 					}

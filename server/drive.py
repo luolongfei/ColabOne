@@ -2331,6 +2331,31 @@ class ColabOneDrive:
                     self._space_refreshing = False
                     self._space_inflight_gen = None
 
+    def _run_mount_space_refresh_bg(self, gen: int, mode: str) -> None:
+        updated = False
+        try:
+            target_dir = self._active_mydrive_dir()
+            usage = shutil.disk_usage(target_dir)
+            done_ts = time.monotonic()
+            with self.lock:
+                if self._space_gen == gen and self.mode == mode:
+                    self._space_cache = {
+                        "ts": done_ts,
+                        "total_bytes": usage.total,
+                        "free_bytes": usage.free,
+                    }
+                    updated = True
+        except Exception:
+            pass
+        finally:
+            done_ts = time.monotonic()
+            with self.lock:
+                if not updated and self._space_gen == gen and self.mode == mode:
+                    self._space_cache = {**self._space_cache, "ts": done_ts}
+                if self._space_inflight_gen == gen:
+                    self._space_refreshing = False
+                    self._space_inflight_gen = None
+
     def _refresh_space(self):
         now = time.monotonic()
         with self.lock:
@@ -2349,26 +2374,21 @@ class ColabOneDrive:
                 (mode == "colab_drivefs" and self.is_colab_drivefs_mounted())
                 or (mode == "mount" and self.is_fuse_mounted())
             ):
-                try:
-                    usage = shutil.disk_usage(self._active_mydrive_dir())
-                    done_ts = time.monotonic()
-                    with self.lock:
-                        if self._space_gen == gen and self.mode == mode:
-                            self._space_cache = {
-                                "ts": done_ts,
-                                "total_bytes": usage.total,
-                                "free_bytes": usage.free,
-                            }
-                    return
-                except OSError:
-                    done_ts = time.monotonic()
-                    with self.lock:
-                        if self._space_gen == gen and self.mode == mode:
-                            self._space_cache = {
-                                **self._space_cache,
-                                "ts": done_ts,
-                            }
-                    return
+                # Dispatch FUSE / DriveFS statvfs off the HTTP status handler thread so
+                # Google DriveFS stalls never block GET /api/v1/status or /snapshot.
+                t = threading.Thread(
+                    target=self._run_mount_space_refresh_bg,
+                    args=(gen, mode),
+                    name="colabone-drive-space",
+                    daemon=True,
+                )
+                with self.lock:
+                    if self._space_gen != gen or self.mode != mode:
+                        return
+                    self._space_thread = t
+                t.start()
+                handed_off_bg = True
+                return
             if self.available() and mode != "colab_drivefs":
                 # Dispatch rclone about off the HTTP status handler thread so
                 # GET /api/v1/status never blocks 4-8s or trips observer timeouts.
@@ -2396,15 +2416,30 @@ class ColabOneDrive:
                         self._space_refreshing = False
                         self._space_inflight_gen = None
 
-    def status(self, pending: int = 0) -> dict:
+    def status(self, pending: int = 0, *, fast: bool = False) -> dict:
+        if fast:
+            with self.lock:
+                cached = getattr(self, "_last_status_snapshot", None)
+                mode = self.mode
+                if isinstance(cached, dict) and cached.get("mode") == mode:
+                    connected = bool(cached.get("connected")) and mode != "disabled"
+                    return {
+                        **cached,
+                        "connected": connected,
+                        "mode": mode if connected else "disabled",
+                        "pending": pending,
+                        "error": self.error,
+                        "total_bytes": self._space_cache.get("total_bytes") if connected else None,
+                        "free_bytes": self._space_cache.get("free_bytes") if connected else None,
+                    }
         connected = self.available()
         if connected:
             self._refresh_space()
         with self.lock:
             mode = self.mode
             error = self.error
-            total_bytes = self._space_cache["total_bytes"]
-            free_bytes = self._space_cache["free_bytes"]
+            total_bytes = self._space_cache.get("total_bytes")
+            free_bytes = self._space_cache.get("free_bytes")
         if connected and mode == "disabled" and not self.available():
             connected = False
         mount_path = ""
@@ -2417,7 +2452,7 @@ class ColabOneDrive:
             if (connected and mode == "colab_drivefs")
             else COLABONE_DRIVE_FOLDER
         )
-        return {
+        result = {
             "connected": connected,
             "configured": self.configured(),
             "mode": mode if connected else "disabled",
@@ -2428,3 +2463,6 @@ class ColabOneDrive:
             "total_bytes": total_bytes if connected else None,
             "free_bytes": free_bytes if connected else None,
         }
+        with self.lock:
+            self._last_status_snapshot = dict(result)
+        return result

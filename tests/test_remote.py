@@ -2098,3 +2098,137 @@ def test_vm_boot_vm_update_and_hub_hardening():
     fake_session.get.return_value = fake_resp
     models, _ = _fetch_models_page("", "downloads", "all", "", 10, "", "", fake_session)
     assert [m["repo"] for m in models] == ["valid-org/valid-model"]
+
+
+def test_status_fast_skips_disk_scans_and_snapshot_avoids_double_live_scan(
+    runtime, monkeypatch
+):
+    """GET /api/v1/status?fast=1 must never block on disk walks, drivefs stats, or nvidia-smi,
+    and GET /api/v1/snapshot must only scan live avatars and driving motions once."""
+    from server import disk_reclaim as reclaim_mod
+    from server import drive as drive_mod
+
+    # Prime telemetry cache and simulate active background telemetry thread.
+    runtime.telemetry._last_snapshot = {
+        "cpu": {"percent": 12.0, "cores": 8},
+        "memory": {"total_bytes": 64 * 1024**3, "used_bytes": 8 * 1024**3, "percent": 12.5},
+        "gpu": {"name": "RTX PRO 6000", "total_mib": 97887, "used_mib": 1024},
+        "disk": {"total_bytes": 200 * 1024**3, "free_bytes": 150 * 1024**3, "percent": 25.0},
+        "history": [],
+    }
+    runtime.telemetry._last_snapshot_mono = time.monotonic() - 10.0  # stale for 2.5s, fresh for 30s
+    runtime._telemetry_thread = Mock(is_alive=lambda: True)
+
+    gpu_info_calls = [0]
+    avatar_calls = [0]
+    motion_calls = [0]
+    tts_scan_calls = [0]
+    reclaim_calls = [0]
+    drive_stat_calls = [0]
+
+    monkeypatch.setattr(
+        runtime,
+        "gpu_info",
+        lambda: (
+            gpu_info_calls.__setitem__(0, gpu_info_calls[0] + 1),
+            {"name": "fallback"},
+        )[1],
+    )
+    orig_list_avatars = runtime.live.list_avatars
+    orig_list_motions = runtime.live.list_driving_motions
+
+    def _counted_avatars():
+        avatar_calls[0] += 1
+        return orig_list_avatars()
+
+    def _counted_motions():
+        motion_calls[0] += 1
+        return orig_list_motions()
+
+    monkeypatch.setattr(runtime.live, "list_avatars", _counted_avatars)
+    monkeypatch.setattr(runtime.live, "list_driving_motions", _counted_motions)
+    monkeypatch.setattr(
+        runtime.comfy.tts,
+        "cached_engine_ids",
+        lambda: (
+            tts_scan_calls.__setitem__(0, tts_scan_calls[0] + 1),
+            ["qwen3_tts"],
+        )[1],
+    )
+    monkeypatch.setattr(
+        reclaim_mod,
+        "colabone_estimate_reclaimable_workflow_bytes",
+        lambda *_a, **_kw: (
+            reclaim_calls.__setitem__(0, reclaim_calls[0] + 1),
+            123456,
+        )[1],
+    )
+    # Mark drive as native colab_drivefs so _refresh_space would hit FUSE if synchronous.
+    runtime.drive.mode = "colab_drivefs"
+    monkeypatch.setattr(runtime.drive, "is_colab_drivefs_mounted", lambda: True)
+    monkeypatch.setattr(runtime.drive, "_active_mydrive_dir", lambda: runtime.root)
+    runtime.drive._space_cache = {
+        "total_bytes": 200 * 1024**3,
+        "free_bytes": 99 * 1024**3,
+        "ts": 0.0,
+    }
+    monkeypatch.setattr(
+        drive_mod.shutil,
+        "disk_usage",
+        lambda _p: (
+            drive_stat_calls.__setitem__(0, drive_stat_calls[0] + 1),
+            type("_DU", (), {"total": 200, "used": 50, "free": 150})(),
+        )[1],
+    )
+
+    with TestClient(create_colabone_app(runtime, TOKEN)) as client:
+        # 1. Full snapshot must reuse the live avatar/motion lists instead of scanning twice,
+        #    and must reuse the 30s telemetry cache when telemetry thread is alive.
+        snap_resp = client.get("/api/v1/snapshot", headers=AUTH)
+        assert snap_resp.status_code == 200, snap_resp.text
+        snap_body = snap_resp.json()
+        assert snap_body["runtime"]["state"] == "ready"
+        assert snap_body["runtime"]["gpu"]["name"] == "RTX PRO 6000"
+        assert gpu_info_calls[0] == 0
+        assert avatar_calls[0] == 1
+        assert motion_calls[0] == 1
+        assert tts_scan_calls[0] == 1
+        # Wait for async background disk/drive refresh threads started by snapshot to settle.
+        bg_reclaim = runtime.comfy._reclaimable_disk_thread
+        if bg_reclaim is not None:
+            bg_reclaim.join(timeout=2.0)
+        bg_drive = runtime.drive._space_thread
+        if bg_drive is not None:
+            bg_drive.join(timeout=2.0)
+
+        # 2. Fast status path after snapshot must perform zero disk/FUSE/nvidia-smi scans.
+        gpu_info_calls[0] = 0
+        avatar_calls[0] = 0
+        motion_calls[0] = 0
+        tts_scan_calls[0] = 0
+        reclaim_calls[0] = 0
+        drive_stat_calls[0] = 0
+        runtime.drive._space_cache["ts"] = 0.0
+        runtime.comfy._reclaimable_disk_ts = 0.0
+
+        fast_resp = client.get("/api/v1/status?fast=1", headers=AUTH)
+        assert fast_resp.status_code == 200, fast_resp.text
+        fast_body = fast_resp.json()
+        assert fast_body["state"] == "ready"
+        assert fast_body["gpu"]["name"] == "RTX PRO 6000"
+        assert fast_body["comfyui"]["cached_tts_engines"] == ["qwen3_tts"]
+        assert fast_body["drive"]["connected"] is True
+        assert gpu_info_calls[0] == 0
+        assert avatar_calls[0] == 0
+        assert motion_calls[0] == 0
+        assert tts_scan_calls[0] == 0
+        assert reclaim_calls[0] == 0
+        assert drive_stat_calls[0] == 0
+
+        # 3. Drive mode transitions must invalidate drive fast cache immediately.
+        runtime.drive.mode = "disabled"
+        fast_disc = client.get("/api/v1/status?fast=1", headers=AUTH)
+        assert fast_disc.status_code == 200, fast_disc.text
+        assert fast_disc.json()["drive"]["connected"] is False
+        assert fast_disc.json()["drive"]["mode"] == "disabled"
+        assert fast_disc.json()["drive"]["mount_path"] == ""

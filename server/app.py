@@ -319,19 +319,33 @@ def create_colabone_app(runtime, token, background=False):
         }
 
     @app.get("/api/v1/status", dependencies=auth)
-    def status():
+    def status(fast: bool = False):
+        if fast:
+            try:
+                return runtime.status(fast=True)
+            except TypeError:
+                return runtime.status()
         return runtime.status()
 
     @app.get("/api/v1/snapshot", dependencies=auth)
     def snapshot():
+        live_avatars = runtime.live.list_avatars()
+        live_driving_motions = runtime.live.list_driving_motions()
+        try:
+            rt_status = runtime.status(
+                _live_avatars=live_avatars,
+                _live_driving_motions=live_driving_motions,
+            )
+        except TypeError:
+            rt_status = runtime.status()
         return {
-            "runtime": runtime.status(),
+            "runtime": rt_status,
             "models": runtime.list_models(),
             "workflows": runtime.comfy.store.list_workflows(),
             "comfy_outputs": runtime.comfy.store.list_outputs(),
             "tts_engines": runtime.comfy.list_tts_engines(),
-            "live_avatars": runtime.live.list_avatars(),
-            "live_driving_motions": runtime.live.list_driving_motions(),
+            "live_avatars": live_avatars,
+            "live_driving_motions": live_driving_motions,
             "live_catalog": runtime.live.catalog_summary(),
         }
 
