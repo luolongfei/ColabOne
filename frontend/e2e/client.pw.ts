@@ -5893,7 +5893,7 @@ test("fullscreen widescreen layout aligns navbar, status bar and cards across al
     innerWidth: 840,
     centeredDelta: 0,
     listCount: 9,
-    rowCounts: [4, 7, 2, 5, 4, 1, 1, 3, 1],
+    rowCounts: [4, 8, 2, 5, 4, 1, 1, 3, 1],
   });
 
   // Verify segmented control icons & labels stay vertically centered inside their pills (Theme + Motion controls)
