@@ -210,11 +210,13 @@ func (c *ColabOneController) startHostRuntimeOp(
 ) (map[string]any, error) {
 	c.mu.Lock()
 	assignMode := normalizeColabOneAssignMode(c.settings["assign_mode"])
+	webTakeoverAuthUser, _ := normalizeColabOneWebTakeoverAuthUser(c.settings["web_takeover_authuser"])
 	accountEmail := ""
 	if acctMap := asMap(c.data["account"]); acctMap != nil {
 		accountEmail = asTrimmedString(acctMap["email"])
 	}
 	c.mu.Unlock()
+	takeoverURL := buildColabOneWebTakeoverURL(webTakeoverAuthUser)
 	if accountEmail == "" && c.vault != nil {
 		if profVal, ok := c.vault.Get("google_profile"); ok {
 			accountEmail = asTrimmedString(asMap(profVal)["email"])
@@ -235,7 +237,7 @@ func (c *ColabOneController) startHostRuntimeOp(
 	webTakeoverWaiting := assignMode == COLABONE_ASSIGN_MODE_WEB_TAKEOVER && (createNew || len(c.vaultSessions()) == 0)
 	if webTakeoverWaiting {
 		meta["web_takeover_waiting"] = true
-		meta["web_takeover_url"] = COLABONE_WEB_TAKEOVER_URL
+		meta["web_takeover_url"] = takeoverURL
 		meta["web_takeover_email"] = accountEmail
 	}
 	var tracker *colabOneHostStartTracker
@@ -269,6 +271,7 @@ func (c *ColabOneController) startHostRuntimeOp(
 	)
 	if err == nil && res != nil && webTakeoverWaiting {
 		res["web_takeover_waiting"] = true
+		res["web_takeover_url"] = takeoverURL
 	}
 	return res, err
 }

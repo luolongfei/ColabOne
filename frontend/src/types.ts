@@ -1492,6 +1492,8 @@ export interface ColabOneSnapshot {
     drive_authorized?: boolean;
     drive_headless?: boolean;
     drive_quota_reason?: string;
+    public_api_quota_ready?: boolean;
+    public_api_quota_reason?: string;
     drive_mode?: string;
     hf: boolean;
     persistent_login?: boolean;
@@ -1501,6 +1503,7 @@ export interface ColabOneSnapshot {
   settings: {
     gpu: string;
     assign_mode?: ColabOneAssignMode;
+    web_takeover_authuser?: string;
     idle_minutes: number;
     idle_countdown_seconds: number;
     release_mode?: ColabOneReleaseMode;
@@ -1523,6 +1526,74 @@ export type ColabOneAssignMode = "tunnel" | "public_api" | "web_takeover";
 export const COLABONE_DEFAULT_ASSIGN_MODE: ColabOneAssignMode = "tunnel";
 export const COLABONE_WEB_TAKEOVER_URL =
   "https://colab.research.google.com/#create=true" as const;
+export const COLABONE_GOOGLE_CLOUD_CONSOLE_URL =
+  "https://console.cloud.google.com/" as const;
+
+export function normalizeColabOneWebTakeoverAuthUser(raw: unknown): {
+  value: string;
+  valid: boolean;
+} {
+  if (raw === null || raw === undefined) {
+    return { value: "", valid: true };
+  }
+  let s: string;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || Math.trunc(raw) !== raw) {
+      return { value: "", valid: false };
+    }
+    s = String(raw);
+  } else if (typeof raw === "string") {
+    s = raw;
+  } else {
+    return { value: "", valid: false };
+  }
+  s = s.trim();
+  if (!s) {
+    return { value: "", valid: true };
+  }
+  s = s.replace(/^[?&]+/, "").trim();
+  if (/^authuser=/i.test(s)) {
+    s = s.slice("authuser=".length).trim();
+    if (!s) {
+      return { value: "", valid: false };
+    }
+  }
+  if (/^\d{1,3}$/.test(s)) {
+    const n = Number.parseInt(s, 10);
+    if (!Number.isFinite(n) || n < 0 || n > 99) {
+      return { value: "", valid: false };
+    }
+    return { value: String(n), valid: true };
+  }
+  if (
+    s.length <= 128 &&
+    /^[^\s\x00-\x1f\x7f@?#&/\\<>"']+@[^\s\x00-\x1f\x7f@?#&/\\<>"']+\.[^\s\x00-\x1f\x7f@?#&/\\<>"']+$/.test(
+      s,
+    )
+  ) {
+    const domain = s.split("@")[1] || "";
+    if (!domain.startsWith(".") && !domain.endsWith(".")) {
+      return { value: s, valid: true };
+    }
+  }
+  return { value: "", valid: false };
+}
+
+export function buildColabOneWebTakeoverURL(authUser: unknown): string {
+  const parsed = normalizeColabOneWebTakeoverAuthUser(authUser);
+  if (!parsed.valid || !parsed.value) {
+    return COLABONE_WEB_TAKEOVER_URL;
+  }
+  return `https://colab.research.google.com/?authuser=${encodeURIComponent(parsed.value)}#create=true`;
+}
+
+export function buildColabOneGoogleCloudConsoleURL(authUser: unknown): string {
+  const parsed = normalizeColabOneWebTakeoverAuthUser(authUser);
+  if (!parsed.valid || !parsed.value) {
+    return COLABONE_GOOGLE_CLOUD_CONSOLE_URL;
+  }
+  return `https://console.cloud.google.com/?authuser=${encodeURIComponent(parsed.value)}`;
+}
 
 export function normalizeColabOneAssignMode(raw: unknown): ColabOneAssignMode {
   if (typeof raw === "string") {
@@ -1709,6 +1780,7 @@ export const createColabOneSnapshot = (): ColabOneSnapshot => ({
   settings: {
     gpu: COLABONE_DEFAULT_GPU,
     assign_mode: COLABONE_DEFAULT_ASSIGN_MODE,
+    web_takeover_authuser: "",
     idle_minutes: 30,
     idle_countdown_seconds: 60,
     release_mode: COLABONE_DEFAULT_RELEASE_MODE,

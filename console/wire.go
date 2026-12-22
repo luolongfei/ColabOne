@@ -807,6 +807,10 @@ func (c *wireControllerAuthAdapter) DriveQuotaStatus() map[string]any {
 	return c.a.DriveQuotaStatus()
 }
 
+func (c *wireControllerAuthAdapter) ColabPublicAPIQuotaStatus() map[string]any {
+	return c.a.ColabPublicAPIQuotaStatus()
+}
+
 func (c *wireControllerAuthAdapter) Credentials(ctx context.Context, scope string) (any, error) {
 	return c.a.Credentials(ctx, scope)
 }
@@ -863,6 +867,17 @@ func (c *wireControllerAuthAdapter) EnsureDriveQuotaProject(ctx context.Context,
 		}
 	}
 	pid, reason := c.a.EnsureDriveQuotaProject(ctx, fn, forceRefresh)
+	return pid, reason, nil
+}
+
+func (c *wireControllerAuthAdapter) EnsureColabPublicAPIQuotaProject(ctx context.Context, forceRefresh bool, onLog controller.LogFunc) (string, string, error) {
+	var fn func(msg, source, level string)
+	if onLog != nil {
+		fn = func(msg, source, level string) {
+			onLog(msg, source, level)
+		}
+	}
+	pid, reason := c.a.EnsureColabPublicAPIQuotaProject(ctx, fn, forceRefresh)
 	return pid, reason, nil
 }
 
@@ -1466,6 +1481,7 @@ func (w *wireControllerProviderAdapter) Start(ctx context.Context, gpu string, n
 		AssignMode:           opts.AssignMode,
 		AdoptEndpoint:        opts.AdoptEndpoint,
 		AccountEmail:         opts.AccountEmail,
+		WebTakeoverAuthUser:  opts.WebTakeoverAuthUser,
 		CreateNew:            opts.CreateNew,
 		KeepActive:           opts.KeepActive,
 		RcloneConf:           opts.RcloneConf,

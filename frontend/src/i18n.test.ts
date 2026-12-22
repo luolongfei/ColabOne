@@ -5231,6 +5231,13 @@ describe("Guest output share locale isolation and cold-load bootstrap", () => {
       "当前 Colab Public API 配额项目不可用或已被删除，请稍后重试或重新登录刷新项目权限",
       "检测到已缓存的 Colab Public API 配额项目不可用，正在自动刷新配额项目后重试",
       "写入 Colab Public API 配额项目配置失败：permission denied",
+      "Google 浏览器账号参数不合法，请输入非负整数（如 0、3 或 authuser=3）或邮箱地址",
+      "已保存设置（默认 GPU: G4 · 分配方式: 网页版开机接管 · 浏览器账号参数: authuser=3）",
+      "已保存设置（默认 GPU: G4 · 浏览器账号参数: 默认）",
+      "检测并准备 Colab Public API 配额项目",
+      "正在检测并准备 Colab Public API 免费配额项目",
+      "当前 Google 凭据已支持 Colab Public API 直连",
+      "已就绪 Colab Public API 免费配额项目 (colabone-drive-abc1234567)",
     ];
     for (const loc of ALL_LOCALES) {
       setColabOneLocale(loc, { persist: false, syncNative: false });
@@ -5261,6 +5268,29 @@ describe("Guest output share locale isolation and cold-load bootstrap", () => {
           expect(forbiddenZhTwRe.test(out), `zh-TW terminology leak: "${out}"`).toBe(false);
         }
       }
+    }
+  });
+
+  it("includes exact English Colab UI menu labels alongside localized labels in Web Takeover steps across all 6 locales", () => {
+    for (const loc of ALL_LOCALES) {
+      const cat = COLABONE_MESSAGES[loc];
+      const step2 = cat["device.webTakeoverStep2"];
+      const step3 = cat["device.webTakeoverStep3"];
+      const downgradeNote = cat["device.webTakeoverDowngradeNote"];
+      expect(step2, `${loc} step2`).toContain("Runtime");
+      expect(step2, `${loc} step2`).toContain("Change runtime type");
+      expect(step2, `${loc} step2`).toContain("Python 3");
+      expect(step2, `${loc} step2`).toContain("Latest");
+      expect(step2, `${loc} step2`).toContain("Hardware accelerator");
+      expect(step2, `${loc} step2`).toContain("High-RAM");
+      expect(step2, `${loc} step2`).toContain("Save");
+      expect(step3, `${loc} step3`).toContain("Connect");
+      expect(downgradeNote, `${loc} downgradeNote`).toContain("Runtime");
+      expect(downgradeNote, `${loc} downgradeNote`).toContain("Disconnect and delete runtime");
+      expect(downgradeNote, `${loc} downgradeNote`).toContain("Public API");
+      const publicApiTosStep2 = cat["device.publicApiTosStep2"];
+      expect(publicApiTosStep2, `${loc} publicApiTosStep2`).toContain("Terms of Service");
+      expect(publicApiTosStep2, `${loc} publicApiTosStep2`).toContain("AGREE AND CONTINUE");
     }
   });
 });

@@ -8,6 +8,10 @@ import {
   COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS,
   COLABONE_DEFAULT_CUSTOM_ASSIGN_RETRY_INTERVAL_SECONDS,
   COLABONE_DEFAULT_FINITE_ASSIGN_MAX_ATTEMPTS,
+  COLABONE_GOOGLE_CLOUD_CONSOLE_URL,
+  COLABONE_WEB_TAKEOVER_URL,
+  buildColabOneGoogleCloudConsoleURL,
+  buildColabOneWebTakeoverURL,
   canColabOneLoadModel,
   colabOneModelApiId,
   colabOneModelQuantTag,
@@ -20,6 +24,7 @@ import {
   normalizeColabOneAssignRetryInterval,
   normalizeColabOneCustomAssignRetryInterval,
   normalizeColabOneFiniteAssignAttempts,
+  normalizeColabOneWebTakeoverAuthUser,
   type ComfyStatus,
   type ModelSpec,
   type WorkflowOutput,
@@ -45,10 +50,40 @@ describe("createColabOneSnapshot shape", () => {
     expect(snap.workflows).toEqual([]);
     expect(snap.comfy_outputs).toEqual([]);
     expect(snap.settings.assign_mode).toBe(COLABONE_DEFAULT_ASSIGN_MODE);
+    expect(snap.settings.web_takeover_authuser).toBe("");
     expect(normalizeColabOneAssignMode("tunnel")).toBe("tunnel");
     expect(normalizeColabOneAssignMode("public_api")).toBe("public_api");
     expect(normalizeColabOneAssignMode("web_takeover")).toBe("web_takeover");
     expect(normalizeColabOneAssignMode("invalid")).toBe("tunnel");
+    expect(normalizeColabOneWebTakeoverAuthUser("")).toEqual({ value: "", valid: true });
+    expect(normalizeColabOneWebTakeoverAuthUser("3")).toEqual({ value: "3", valid: true });
+    expect(normalizeColabOneWebTakeoverAuthUser("authuser=3")).toEqual({ value: "3", valid: true });
+    expect(normalizeColabOneWebTakeoverAuthUser("?AUTHUSER=03")).toEqual({ value: "3", valid: true });
+    expect(normalizeColabOneWebTakeoverAuthUser("alice@gmail.com")).toEqual({ value: "alice@gmail.com", valid: true });
+    expect(normalizeColabOneWebTakeoverAuthUser("authuser=alice@gmail.com")).toEqual({ value: "alice@gmail.com", valid: true });
+    expect(normalizeColabOneWebTakeoverAuthUser("authuser=").valid).toBe(false);
+    expect(normalizeColabOneWebTakeoverAuthUser("-1").valid).toBe(false);
+    expect(normalizeColabOneWebTakeoverAuthUser("100").valid).toBe(false);
+    expect(normalizeColabOneWebTakeoverAuthUser("3&evil=1").valid).toBe(false);
+    expect(buildColabOneWebTakeoverURL("")).toBe(COLABONE_WEB_TAKEOVER_URL);
+    expect(buildColabOneWebTakeoverURL("authuser=3")).toBe(
+      "https://colab.research.google.com/?authuser=3#create=true",
+    );
+    expect(buildColabOneWebTakeoverURL("alice@gmail.com")).toBe(
+      "https://colab.research.google.com/?authuser=alice%40gmail.com#create=true",
+    );
+    expect(buildColabOneGoogleCloudConsoleURL("")).toBe(
+      COLABONE_GOOGLE_CLOUD_CONSOLE_URL,
+    );
+    expect(buildColabOneGoogleCloudConsoleURL("authuser=3")).toBe(
+      "https://console.cloud.google.com/?authuser=3",
+    );
+    expect(buildColabOneGoogleCloudConsoleURL("alice@gmail.com")).toBe(
+      "https://console.cloud.google.com/?authuser=alice%40gmail.com",
+    );
+    expect(buildColabOneGoogleCloudConsoleURL("bad&x=1")).toBe(
+      COLABONE_GOOGLE_CLOUD_CONSOLE_URL,
+    );
     expect(snap.settings.assign_max_attempts).toBe(
       COLABONE_ASSIGN_MAX_ATTEMPTS_UNLIMITED,
     );

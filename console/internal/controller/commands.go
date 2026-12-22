@@ -2783,6 +2783,12 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			return err
 		}, nil, nil)
 
+	case "public_api.setup_quota":
+		return c.asyncOperation("检测并准备 Colab Public API 配额项目", func() error {
+			_, err := c.SetupPublicAPIQuota(c.rootCtx)
+			return err
+		}, map[string]any{"kind": "public_api_setup"}, nil)
+
 	case "drive.confirm":
 		c.driveConfirm.Set()
 		c.log("已收到完成确认，正在立即核验 Google 云盘授权状态", "云盘", "info")

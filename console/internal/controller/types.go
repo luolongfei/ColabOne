@@ -133,6 +133,80 @@ func formatColabOneAssignModeZh(mode string) string {
 	}
 }
 
+func normalizeColabOneWebTakeoverAuthUser(raw any) (string, bool) {
+	if raw == nil {
+		return "", true
+	}
+	var s string
+	switch v := raw.(type) {
+	case string:
+		s = v
+	case int:
+		s = strconv.Itoa(v)
+	case int64:
+		s = strconv.FormatInt(v, 10)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			s = strconv.FormatInt(n, 10)
+		} else {
+			return "", false
+		}
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
+			return "", false
+		}
+		s = strconv.FormatInt(int64(v), 10)
+	default:
+		return "", false
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", true
+	}
+	s = strings.TrimLeft(s, "?&")
+	s = strings.TrimSpace(s)
+	if len(s) >= len("authuser=") && strings.EqualFold(s[:len("authuser=")], "authuser=") {
+		s = strings.TrimSpace(s[len("authuser="):])
+		if s == "" {
+			return "", false
+		}
+	}
+	allDigits := len(s) > 0 && len(s) <= 3
+	for i := 0; i < len(s) && allDigits; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			allDigits = false
+		}
+	}
+	if allDigits {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 || n > 99 {
+			return "", false
+		}
+		return strconv.Itoa(n), true
+	}
+	if len(s) <= 128 && strings.Count(s, "@") == 1 {
+		for i := 0; i < len(s); i++ {
+			ch := s[i]
+			if ch <= 0x20 || ch >= 0x7f || strings.ContainsRune("?#&/\\<>\"'", rune(ch)) {
+				return "", false
+			}
+		}
+		parts := strings.SplitN(s, "@", 2)
+		if parts[0] != "" && parts[1] != "" && strings.Contains(parts[1], ".") && !strings.HasPrefix(parts[1], ".") && !strings.HasSuffix(parts[1], ".") {
+			return s, true
+		}
+	}
+	return "", false
+}
+
+func buildColabOneWebTakeoverURL(authUser any) string {
+	norm, ok := normalizeColabOneWebTakeoverAuthUser(authUser)
+	if !ok || norm == "" {
+		return COLABONE_WEB_TAKEOVER_URL
+	}
+	return "https://colab.research.google.com/?authuser=" + url.QueryEscape(norm) + "#create=true"
+}
+
 var validColabOneReleaseModes = map[string]bool{
 	COLABONE_RELEASE_MODE_IDLE:     true,
 	COLABONE_RELEASE_MODE_NEVER:    true,
@@ -689,6 +763,7 @@ type ColabOneStartOptions struct {
 	AssignMode           string
 	AdoptEndpoint        string
 	AccountEmail         string
+	WebTakeoverAuthUser  string
 	CreateNew            bool
 	KeepActive           bool
 	RcloneConf           string
@@ -749,6 +824,13 @@ type AuthClient interface {
 // that support clearing cached in-memory login/quota state after account import.
 type AuthStateResetter interface {
 	ResetAccountState()
+}
+
+// PublicAPIQuotaAuthClient is optionally implemented by AuthClient adapters
+// that report and initialize the free GCP quota project used by Colab Public API Direct.
+type PublicAPIQuotaAuthClient interface {
+	ColabPublicAPIQuotaStatus() map[string]any
+	EnsureColabPublicAPIQuotaProject(ctx context.Context, forceRefresh bool, onLog LogFunc) (projectID string, reason string, err error)
 }
 
 // ColabOneAccountManager is an optional interface implemented by AuthClient

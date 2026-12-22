@@ -89,6 +89,7 @@ describe("ColabOneSnapshot & ModelSpec defaults and library gating", () => {
     expect(first.settings).toEqual({
       gpu: "G4",
       assign_mode: "tunnel",
+      web_takeover_authuser: "",
       idle_minutes: 30,
       release_mode: "idle",
       release_cu_limit: 10,

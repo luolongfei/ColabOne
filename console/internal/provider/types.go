@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,6 +50,61 @@ func NormalizeAssignMode(raw string) string {
 		return trimmed
 	}
 	return COLABONE_DEFAULT_ASSIGN_MODE
+}
+
+// NormalizeWebTakeoverAuthUser normalizes optional Google multi-account selector
+// inputs (such as "3", "authuser=3", "?authuser=3", or "user@example.com") for
+// opening Colab Web under a specific browser profile slot. Empty input returns
+// ("", true) to use the browser's default account.
+func NormalizeWebTakeoverAuthUser(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", true
+	}
+	s = strings.TrimLeft(s, "?&")
+	s = strings.TrimSpace(s)
+	if len(s) >= len("authuser=") && strings.EqualFold(s[:len("authuser=")], "authuser=") {
+		s = strings.TrimSpace(s[len("authuser="):])
+		if s == "" {
+			return "", false
+		}
+	}
+	allDigits := len(s) > 0 && len(s) <= 3
+	for i := 0; i < len(s) && allDigits; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			allDigits = false
+		}
+	}
+	if allDigits {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 || n > 99 {
+			return "", false
+		}
+		return strconv.Itoa(n), true
+	}
+	if len(s) <= 128 && strings.Count(s, "@") == 1 {
+		for i := 0; i < len(s); i++ {
+			ch := s[i]
+			if ch <= 0x20 || ch >= 0x7f || strings.ContainsRune("?#&/\\<>\"'", rune(ch)) {
+				return "", false
+			}
+		}
+		parts := strings.SplitN(s, "@", 2)
+		if parts[0] != "" && parts[1] != "" && strings.Contains(parts[1], ".") && !strings.HasPrefix(parts[1], ".") && !strings.HasSuffix(parts[1], ".") {
+			return s, true
+		}
+	}
+	return "", false
+}
+
+// BuildWebTakeoverURL builds the Colab Web new-notebook URL with an optional
+// Google ?authuser=<slot|email> query parameter placed before #create=true.
+func BuildWebTakeoverURL(authUser string) string {
+	norm, ok := NormalizeWebTakeoverAuthUser(authUser)
+	if !ok || norm == "" {
+		return COLABONE_WEB_TAKEOVER_URL
+	}
+	return "https://colab.research.google.com/?authuser=" + url.QueryEscape(norm) + "#create=true"
 }
 
 // HTTPStatusCoder is optionally implemented by errors carrying an HTTP status code.
@@ -558,6 +615,7 @@ func parseFlexibleTime(raw json.RawMessage) *time.Time {
 type AllocateOptions struct {
 	AssignMode           string
 	AccountEmail         string
+	WebTakeoverAuthUser  string
 	OnLog                LogFn
 	OnStage              StageFn
 	CancelCh             <-chan struct{}
@@ -572,10 +630,11 @@ type AllocateOptions struct {
 
 // StartOptions configures end-to-end GPU allocation, readiness check, and remote service deployment.
 type StartOptions struct {
-	AssignMode    string
-	AdoptEndpoint string
-	AccountEmail  string
-	CreateNew     bool
+	AssignMode          string
+	AdoptEndpoint       string
+	AccountEmail        string
+	WebTakeoverAuthUser string
+	CreateNew           bool
 	KeepActive    bool
 	RcloneConf    string
 	OnTelemetry   TelemetryFn

@@ -1339,6 +1339,7 @@ func (c *ColabOneController) validateMigrationSettings(src *migration.ColabOneMi
 	next := map[string]any{
 		"gpu":                                COLABONE_DEFAULT_GPU,
 		"assign_mode":                        COLABONE_DEFAULT_ASSIGN_MODE,
+		"web_takeover_authuser":              "",
 		"idle_minutes":                       30,
 		"idle_countdown_seconds":             60,
 		"release_mode":                       COLABONE_DEFAULT_RELEASE_MODE,
@@ -1369,6 +1370,11 @@ func (c *ColabOneController) validateMigrationSettings(src *migration.ColabOneMi
 		}
 		if v, ok := raw["assign_mode"].(string); ok && validColabOneAssignModes[strings.TrimSpace(v)] {
 			next["assign_mode"] = strings.TrimSpace(v)
+		}
+		if rawAuthUser, exists := raw["web_takeover_authuser"]; exists {
+			if normAuthUser, ok := normalizeColabOneWebTakeoverAuthUser(rawAuthUser); ok {
+				next["web_takeover_authuser"] = normAuthUser
+			}
 		}
 		if v, ok := asInt(raw["idle_minutes"]); ok && v >= 1 && v <= 240 {
 			next["idle_minutes"] = v

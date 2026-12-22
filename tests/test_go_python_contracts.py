@@ -2345,5 +2345,27 @@ def test_frontend_popup_z_index_above_modals_and_no_label_wrapped_selects():
     )
 
 
+def test_app_vue_template_components_are_imported():
+    """Every PascalCase component tag in App.vue <template> must be imported/declared in <script setup>."""
+    app_vue = (ROOT / "frontend" / "src" / "App.vue").read_text(encoding="utf-8")
+    script_blocks = re.findall(r"<script\b[^>]*>(.*?)</script>", app_vue, re.DOTALL)
+    template_match = re.search(r"<template>(.*)</template>", app_vue, re.DOTALL)
+    assert script_blocks and template_match
+    script_src = "\n".join(script_blocks)
+    template_src = template_match.group(1)
+    builtins = {"Transition", "TransitionGroup", "KeepAlive", "Teleport", "Suspense"}
+    tags = sorted(
+        {
+            m.group(1)
+            for m in re.finditer(r"<([A-Z][A-Za-z0-9_]*)\b", template_src)
+            if m.group(1) not in builtins
+        }
+    )
+    missing = [tag for tag in tags if not re.search(rf"\b{re.escape(tag)}\b", script_src)]
+    assert missing == [], f"Unimported template components in frontend/src/App.vue: {missing}"
+    assert "AInput" in tags
+
+
+
 
 

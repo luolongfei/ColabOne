@@ -212,3 +212,92 @@ func TestEnsureColabPublicAPIQuotaProject_RecoversWhenCachedDriveProjectWasDelet
 		t.Fatalf("expected recovery to %q, got (%q, %q)", expectedV2, pid, reason)
 	}
 }
+
+func TestColabPublicAPIQuotaStatusAndImmediateRetryAfterTosAcceptance(t *testing.T) {
+	vault := newMemoryVault()
+	_ = vault.Set("colab", &ColabOneCredentials{
+		Token:        "access-tok-tos",
+		RefreshToken: "refresh-tok-tos",
+		ClientID:     COLABONE_OAUTH_CLIENT_ID,
+		Expiry:       time.Now().UTC().Add(1 * time.Hour).Format(time.RFC3339),
+		Scopes:       []string{"https://www.googleapis.com/auth/userinfo.email"},
+	})
+	_ = vault.Set("google_profile", map[string]string{
+		"sub":   "sub-tos",
+		"email": "tos@example.com",
+	})
+
+	a := NewColabOneAuth(vault, WithSleepFn(noSleep))
+	// Offline scope detection catches missing cloud-platform before any RPC.
+	st0 := a.ColabPublicAPIQuotaStatus()
+	if st0["ready"] != false || st0["reason"] != "no_cloud_scope" {
+		t.Fatalf("expected offline no_cloud_scope status, got %#v", st0)
+	}
+
+	// Upgrade scopes to full PUBLIC_SCOPES; simulate GCP ToS required on first attempt,
+	// then accepted on the immediate next call (must NOT be trapped by 10-minute negative cache).
+	_ = vault.Set("colab", &ColabOneCredentials{
+		Token:        "access-tok-tos",
+		RefreshToken: "refresh-tok-tos",
+		ClientID:     COLABONE_OAUTH_CLIENT_ID,
+		Expiry:       time.Now().UTC().Add(1 * time.Hour).Format(time.RFC3339),
+		Scopes:       PUBLIC_SCOPES,
+	})
+
+	var tosAccepted bool
+	var mu sync.Mutex
+	expectedPID := COLABONE_QUOTA_PROJECT_PREFIX + shortSHA256Hex("colabone-drive:sub-tos", 10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		accepted := tosAccepted
+		mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
+			_ = json.NewEncoder(w).Encode(map[string]any{"projects": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/projects":
+			if !accepted {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = w.Write([]byte(`{"error":{"code":412,"message":"Terms of Service not accepted"}}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "operations/create-tos", "done": true})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/projects/"+expectedPID+"/services/colaboratory.googleapis.com:enable"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"done": true})
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a = NewColabOneAuth(
+		vault,
+		WithHTTPClient(srv.Client()),
+		WithCloudResourceManagerBaseURL(srv.URL),
+		WithServiceUsageBaseURL(srv.URL),
+		WithSleepFn(noSleep),
+	)
+
+	pid1, reason1 := a.EnsureColabPublicAPIQuotaProject(context.Background(), nil, false)
+	if pid1 != "" || reason1 != "gcp_tos_required" {
+		t.Fatalf("expected gcp_tos_required, got (%q, %q)", pid1, reason1)
+	}
+	st1 := a.ColabPublicAPIQuotaStatus()
+	if st1["ready"] != false || st1["reason"] != "gcp_tos_required" {
+		t.Fatalf("expected gcp_tos_required status for UI guidance, got %#v", st1)
+	}
+
+	// User accepts GCP Terms of Service in browser and immediately retries with forceRefresh=false.
+	mu.Lock()
+	tosAccepted = true
+	mu.Unlock()
+
+	pid2, reason2 := a.EnsureColabPublicAPIQuotaProject(context.Background(), nil, false)
+	if pid2 != expectedPID || reason2 != "created_colabone_project" {
+		t.Fatalf("expected immediate re-probe success after ToS acceptance, got (%q, %q)", pid2, reason2)
+	}
+	st2 := a.ColabPublicAPIQuotaStatus()
+	if st2["ready"] != true || st2["reason"] != "ready" || st2["project_id"] != expectedPID {
+		t.Fatalf("expected ready status after project creation, got %#v", st2)
+	}
+}

@@ -410,6 +410,7 @@ func (c *ColabOneController) loadSettings() {
 	c.settings = map[string]any{
 		"gpu":                    COLABONE_DEFAULT_GPU,
 		"assign_mode":            COLABONE_DEFAULT_ASSIGN_MODE,
+		"web_takeover_authuser":  "",
 		"idle_minutes":           30,
 		"idle_countdown_seconds": 60,
 		"release_mode":           COLABONE_DEFAULT_RELEASE_MODE,
@@ -433,6 +434,7 @@ func (c *ColabOneController) loadSettings() {
 			allowed := []string{
 				"gpu",
 				"assign_mode",
+				"web_takeover_authuser",
 				"idle_minutes",
 				"idle_countdown_seconds",
 				"release_mode",
@@ -469,6 +471,11 @@ func (c *ColabOneController) loadSettings() {
 		c.settings["gpu"] = COLABONE_DEFAULT_GPU
 	}
 	c.settings["assign_mode"] = normalizeColabOneAssignMode(c.settings["assign_mode"])
+	if normAuthUser, ok := normalizeColabOneWebTakeoverAuthUser(c.settings["web_takeover_authuser"]); ok {
+		c.settings["web_takeover_authuser"] = normAuthUser
+	} else {
+		c.settings["web_takeover_authuser"] = ""
+	}
 
 	if idleVal, ok := asInt(c.settings["idle_minutes"]); !ok || idleVal < 1 || idleVal > 240 {
 		c.settings["idle_minutes"] = 30

@@ -633,7 +633,7 @@ func (p *ColabOneProvider) allocateViaWebTakeover(ctx context.Context, opts Allo
 			"waiting_retry":        false,
 			"retry_at":             0.0,
 			"web_takeover_waiting": true,
-			"web_takeover_url":     COLABONE_WEB_TAKEOVER_URL,
+			"web_takeover_url":     BuildWebTakeoverURL(opts.WebTakeoverAuthUser),
 			"web_takeover_email":   email,
 			"allocated":            false,
 		})

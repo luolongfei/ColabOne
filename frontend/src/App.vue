@@ -25,6 +25,7 @@ import {
   ConfigProvider as AConfigProvider,
   Divider as ADivider,
   Empty as AEmpty,
+  Input as AInput,
   InputNumber as AInputNumber,
   Layout as ALayout,
   LayoutContent as ALayoutContent,
@@ -120,6 +121,7 @@ import {
   PhTerminalWindow,
   PhTray,
   PhUploadSimple,
+  PhWarningCircle,
   PhX,
 } from "@phosphor-icons/vue";
 import rawAppIcon from "../../console/resources/icon.svg?raw";
@@ -318,6 +320,8 @@ import {
   COLABONE_MIN_ASSIGN_RETRY_INTERVAL_SECONDS,
   COLABONE_MIN_RELEASE_CU_LIMIT,
   COLABONE_WEB_TAKEOVER_URL,
+  buildColabOneGoogleCloudConsoleURL,
+  buildColabOneWebTakeoverURL,
   createColabOneSnapshot,
   COLABONE_STATUS_LABELS,
   evaluateColabOneRuntimeUpgrade,
@@ -328,6 +332,7 @@ import {
   normalizeColabOneAssignRetryInterval,
   normalizeColabOneCustomAssignRetryInterval,
   normalizeColabOneFiniteAssignAttempts,
+  normalizeColabOneWebTakeoverAuthUser,
   type AccountInstance,
   type ColabOneAssignMode,
   type ColabOneAssignRetryIntervalMode,
@@ -1752,6 +1757,7 @@ const GPU_SPECS = computed(
 const form = ref({
   gpu: COLABONE_DEFAULT_GPU as string,
   assign_mode: COLABONE_DEFAULT_ASSIGN_MODE as ColabOneAssignMode,
+  web_takeover_authuser: "" as string,
   idle_minutes: 30,
   idle_countdown_seconds: 60,
   release_mode: COLABONE_DEFAULT_RELEASE_MODE as ColabOneReleaseMode,
@@ -2881,6 +2887,7 @@ let lastSyncedSettings: Partial<typeof state.value.settings> = {};
 const SYNCED_SETTING_KEYS = [
   "gpu",
   "assign_mode",
+  "web_takeover_authuser",
   "idle_minutes",
   "idle_countdown_seconds",
   "release_mode",
@@ -3201,6 +3208,36 @@ async function setupHeadlessDrive() {
   }
 }
 
+const checkingPublicApiQuota = ref(false);
+const autoStartAfterPublicApiCheck = ref(false);
+
+function finishPublicApiQuotaCheck() {
+  if (!checkingPublicApiQuota.value) return;
+  const shouldStart = autoStartAfterPublicApiCheck.value;
+  checkingPublicApiQuota.value = false;
+  autoStartAfterPublicApiCheck.value = false;
+  if (state.value.setup.public_api_quota_ready && !state.value.error) {
+    notify(t("device.publicApiQuotaReadyToast"), "success", "public-api-quota-ready");
+    if (shouldStart && state.value.runtime.state === "stopped" && !state.value.operation) {
+      void start();
+    }
+  }
+}
+
+async function setupPublicApiQuota(options: { autoStart?: boolean } = {}) {
+  checkingPublicApiQuota.value = true;
+  autoStartAfterPublicApiCheck.value = Boolean(options.autoStart);
+  const res = await act("public_api.setup_quota");
+  if (!res) {
+    checkingPublicApiQuota.value = false;
+    autoStartAfterPublicApiCheck.value = false;
+    return;
+  }
+  if (!state.value.operation) {
+    finishPublicApiQuotaCheck();
+  }
+}
+
 const confirmingDriveAuth = ref(false);
 let lastDriveProbeAt = 0;
 
@@ -3219,11 +3256,24 @@ const isWebTakeoverWaiting = computed(
     !Boolean(state.value.operation?.allocated) &&
     !isStartCancelling.value,
 );
-const webTakeoverGuideUrl = computed(
-  () =>
-    String(state.value.operation?.web_takeover_url || "").trim() ||
-    COLABONE_WEB_TAKEOVER_URL,
+const webTakeoverAuthUserParsed = computed(() =>
+  normalizeColabOneWebTakeoverAuthUser(form.value.web_takeover_authuser),
 );
+const webTakeoverAuthUserQueryPreview = computed(() =>
+  webTakeoverAuthUserParsed.value.valid && webTakeoverAuthUserParsed.value.value
+    ? `?authuser=${webTakeoverAuthUserParsed.value.value}`
+    : "",
+);
+const webTakeoverGuideUrl = computed(() => {
+  const parsed = webTakeoverAuthUserParsed.value;
+  if (parsed.valid) {
+    return buildColabOneWebTakeoverURL(parsed.value);
+  }
+  return (
+    String(state.value.operation?.web_takeover_url || "").trim() ||
+    COLABONE_WEB_TAKEOVER_URL
+  );
+});
 const webTakeoverGuideEmail = computed(
   () =>
     String(
@@ -3231,6 +3281,25 @@ const webTakeoverGuideEmail = computed(
         state.value.account?.email ||
         "",
     ).trim(),
+);
+const publicApiSetupReason = computed<
+  "" | "gcp_tos_required" | "no_cloud_scope" | "gcp_project_unavailable"
+>(() => {
+  if (!snapshotLoaded.value || !state.value.setup.colab) return "";
+  if (form.value.assign_mode !== "public_api") return "";
+  if (state.value.setup.public_api_quota_ready) return "";
+  const reason = String(state.value.setup.public_api_quota_reason || "").trim();
+  if (
+    reason === "gcp_tos_required" ||
+    reason === "no_cloud_scope" ||
+    reason === "gcp_project_unavailable"
+  ) {
+    return reason;
+  }
+  return "";
+});
+const googleCloudConsoleUrl = computed(() =>
+  buildColabOneGoogleCloudConsoleURL(form.value.web_takeover_authuser),
 );
 const ASSIGN_MODE_OPTIONS = computed(() => [
   { value: "tunnel" as ColabOneAssignMode, label: t("settings.assignModeTunnel") },
@@ -3539,6 +3608,9 @@ watch(
   (op) => {
     if (!op && checkingDriveHeadless.value) {
       finishHeadlessDriveCheck();
+    }
+    if (!op && checkingPublicApiQuota.value) {
+      finishPublicApiQuotaCheck();
     }
     if (!op) {
       clearConfirmDriveTimer();
@@ -4205,6 +4277,119 @@ async function changeAssignMode(raw: unknown) {
   }
 }
 
+let editingWebTakeoverAuthUser = false;
+let savingWebTakeoverAuthUserPromise: Promise<boolean> | null = null;
+
+function onWebTakeoverAuthUserFocus() {
+  if (editingWebTakeoverAuthUser) return;
+  editingWebTakeoverAuthUser = true;
+  beginPendingSetting(["web_takeover_authuser"]);
+}
+
+function onWebTakeoverAuthUserBlur() {
+  const wasEditing = editingWebTakeoverAuthUser;
+  editingWebTakeoverAuthUser = false;
+  void commitWebTakeoverAuthUser();
+  if (wasEditing) {
+    endPendingSetting(["web_takeover_authuser"], false);
+  }
+}
+
+watch(page, () => {
+  if (editingWebTakeoverAuthUser) {
+    editingWebTakeoverAuthUser = false;
+    endPendingSetting(["web_takeover_authuser"], false);
+  }
+});
+
+function onWebTakeoverAuthUserInput(raw: string) {
+  form.value.web_takeover_authuser = raw;
+  if (raw === "" && !editingWebTakeoverAuthUser) {
+    void commitWebTakeoverAuthUser();
+  }
+}
+
+async function commitWebTakeoverAuthUser(
+  options: { silent?: boolean } = {},
+): Promise<boolean> {
+  while (savingWebTakeoverAuthUserPromise) {
+    const prevOk = await savingWebTakeoverAuthUserPromise;
+    const settledAfter = String(lastSyncedSettings.web_takeover_authuser ?? "");
+    const parsedAfter = normalizeColabOneWebTakeoverAuthUser(
+      form.value.web_takeover_authuser,
+    );
+    if (!prevOk && parsedAfter.valid && parsedAfter.value === settledAfter) {
+      return false;
+    }
+  }
+  const parsed = normalizeColabOneWebTakeoverAuthUser(
+    form.value.web_takeover_authuser,
+  );
+  if (!parsed.valid) {
+    showError(t("device.webTakeoverAuthUserInvalid"));
+    return false;
+  }
+  const nextVal = parsed.value;
+  form.value.web_takeover_authuser = nextVal;
+  const settled = String(lastSyncedSettings.web_takeover_authuser ?? "");
+  if (nextVal === settled) {
+    return true;
+  }
+  lastSyncedSettings.web_takeover_authuser = nextVal;
+  beginPendingSetting(["web_takeover_authuser"]);
+  let run: Promise<boolean> | null = null;
+  run = (async (): Promise<boolean> => {
+    let synced = false;
+    try {
+      await colabOneCommand("settings.save", { web_takeover_authuser: nextVal });
+      clearActionErrors();
+      if (!stopped && !options.silent) {
+        notify(
+          nextVal
+            ? t("device.toastWebTakeoverAuthUserSet", { value: nextVal })
+            : t("device.toastWebTakeoverAuthUserCleared"),
+          "success",
+          "setting-web-takeover-authuser",
+        );
+      }
+      synced = await syncSnapshotQuietly();
+      return true;
+    } catch (e) {
+      if (form.value.web_takeover_authuser === nextVal) {
+        form.value.web_takeover_authuser = settled;
+      }
+      if (lastSyncedSettings.web_takeover_authuser === nextVal) {
+        lastSyncedSettings.web_takeover_authuser = settled;
+      }
+      showError(e);
+      return false;
+    } finally {
+      if (savingWebTakeoverAuthUserPromise === run) {
+        savingWebTakeoverAuthUserPromise = null;
+      }
+      endPendingSetting(["web_takeover_authuser"], synced);
+    }
+  })();
+  savingWebTakeoverAuthUserPromise = run;
+  return await run;
+}
+
+async function openWebTakeoverColabPage() {
+  const ok = await commitWebTakeoverAuthUser({ silent: true });
+  if (!ok) return;
+  void openExternalURL(webTakeoverGuideUrl.value);
+}
+
+async function openGoogleCloudConsole() {
+  const ok = await commitWebTakeoverAuthUser({ silent: true });
+  if (!ok) return;
+  void openExternalURL(googleCloudConsoleUrl.value);
+}
+
+function switchToWebTakeoverFromPublicApi() {
+  void changeAssignMode("web_takeover");
+}
+
 async function onAutoDriveChange(raw: unknown) {
   const next = Boolean(raw);
   const previous = form.value.auto_drive;
@@ -4784,17 +4969,31 @@ async function start() {
     void webBrowserNotify.promptOnGpuStartIfNeeded();
   }
   const mode = normalizeColabOneAssignMode(form.value.assign_mode);
-  if (
-    await act("settings.save", {
-      gpu: form.value.gpu,
-      assign_mode: mode,
-      idle_minutes: form.value.idle_minutes,
-      release_mode: release.release_mode,
-      release_cu_limit: release.release_cu_limit,
-      auto_drive: form.value.auto_drive,
-    })
-  ) {
+  const parsedAuthUser = normalizeColabOneWebTakeoverAuthUser(
+    form.value.web_takeover_authuser,
+  );
+  if (mode === "web_takeover" && !parsedAuthUser.valid) {
+    release.rollback();
+    showError(t("device.webTakeoverAuthUserInvalid"));
+    return;
+  }
+  const savePayload: Record<string, unknown> = {
+    gpu: form.value.gpu,
+    assign_mode: mode,
+    idle_minutes: form.value.idle_minutes,
+    release_mode: release.release_mode,
+    release_cu_limit: release.release_cu_limit,
+    auto_drive: form.value.auto_drive,
+  };
+  if (mode === "web_takeover") {
+    savePayload.web_takeover_authuser = parsedAuthUser.value;
+    form.value.web_takeover_authuser = parsedAuthUser.value;
+  }
+  if (await act("settings.save", savePayload)) {
     lastSyncedSettings.assign_mode = mode;
+    if (mode === "web_takeover") {
+      lastSyncedSettings.web_takeover_authuser = parsedAuthUser.value;
+    }
     lastSyncedSettings.release_mode = release.release_mode;
     lastSyncedSettings.release_cu_limit = release.release_cu_limit;
     const started = await act("runtime.start");
@@ -4804,7 +5003,10 @@ async function start() {
       (isWebTakeoverWaiting.value ||
         Boolean((started as Record<string, unknown>).web_takeover_waiting))
     ) {
-      void openExternalURL(COLABONE_WEB_TAKEOVER_URL);
+      const targetUrl =
+        String((started as Record<string, unknown>).web_takeover_url || "").trim() ||
+        webTakeoverGuideUrl.value;
+      void openExternalURL(targetUrl);
     }
   } else {
     release.rollback();
@@ -4818,17 +5020,31 @@ async function startNew() {
     void webBrowserNotify.promptOnGpuStartIfNeeded();
   }
   const mode = normalizeColabOneAssignMode(form.value.assign_mode);
-  if (
-    await act("settings.save", {
-      gpu: form.value.gpu,
-      assign_mode: mode,
-      idle_minutes: form.value.idle_minutes,
-      release_mode: release.release_mode,
-      release_cu_limit: release.release_cu_limit,
-      auto_drive: form.value.auto_drive,
-    })
-  ) {
+  const parsedAuthUser = normalizeColabOneWebTakeoverAuthUser(
+    form.value.web_takeover_authuser,
+  );
+  if (mode === "web_takeover" && !parsedAuthUser.valid) {
+    release.rollback();
+    showError(t("device.webTakeoverAuthUserInvalid"));
+    return;
+  }
+  const savePayload: Record<string, unknown> = {
+    gpu: form.value.gpu,
+    assign_mode: mode,
+    idle_minutes: form.value.idle_minutes,
+    release_mode: release.release_mode,
+    release_cu_limit: release.release_cu_limit,
+    auto_drive: form.value.auto_drive,
+  };
+  if (mode === "web_takeover") {
+    savePayload.web_takeover_authuser = parsedAuthUser.value;
+    form.value.web_takeover_authuser = parsedAuthUser.value;
+  }
+  if (await act("settings.save", savePayload)) {
     lastSyncedSettings.assign_mode = mode;
+    if (mode === "web_takeover") {
+      lastSyncedSettings.web_takeover_authuser = parsedAuthUser.value;
+    }
     lastSyncedSettings.release_mode = release.release_mode;
     lastSyncedSettings.release_cu_limit = release.release_cu_limit;
     const started = await act("runtime.start", {
@@ -4841,7 +5057,10 @@ async function startNew() {
       (isWebTakeoverWaiting.value ||
         Boolean((started as Record<string, unknown>).web_takeover_waiting))
     ) {
-      void openExternalURL(COLABONE_WEB_TAKEOVER_URL);
+      const targetUrl =
+        String((started as Record<string, unknown>).web_takeover_url || "").trim() ||
+        webTakeoverGuideUrl.value;
+      void openExternalURL(targetUrl);
     }
   } else {
     release.rollback();
@@ -7767,7 +7986,7 @@ onUnmounted(() => {
                     type="primary"
                     size="small"
                     data-testid="op-web-takeover-open-btn"
-                    @click="openExternalURL(webTakeoverGuideUrl)"
+                    @click="openWebTakeoverColabPage"
                   >
                     <template #icon>
                       <PhArrowSquareOut :size="13" />
@@ -8109,9 +8328,15 @@ onUnmounted(() => {
 
                 <ADivider class="co-card-divider" />
 
-                <div class="co-device-controls co-device-controls">
+                <div
+                  class="co-device-controls"
+                  :class="{
+                    'has-cu-limit-editor': showCuLimitEditor,
+                    'has-multi-actions': instanceCount > 1,
+                  }"
+                >
                   <div class="co-device-fields">
-                    <div class="co-control-field">
+                    <div class="co-control-field co-control-field-assign-mode">
                       <span class="co-field-label">{{ t("device.assignModeLabel") }}</span>
                       <ASelect
                         :value="form.assign_mode"
@@ -8132,39 +8357,61 @@ onUnmounted(() => {
                       </ASelect>
                     </div>
 
-                    <div class="co-control-field">
+                    <div
+                      v-if="form.assign_mode !== 'web_takeover'"
+                      class="co-control-field co-control-field-gpu"
+                    >
                       <span class="co-field-label">{{ t("device.gpuModelLabel") }}</span>
-                      <ColabOneTooltip
-                        :title="
-                          form.assign_mode === 'web_takeover'
-                            ? t('device.gpuModelWebTakeoverHint')
-                            : ''
-                        "
+                      <ASelect
+                        :value="form.gpu"
+                        :aria-label="t('device.gpuModelAria')"
+                        class="co-select-gpu"
+                        :dropdown-match-select-width="false"
+                        :disabled="busy || !!state.operation"
+                        @change="onGpuSelect"
                       >
-                        <ASelect
-                          :value="form.gpu"
-                          :aria-label="t('device.gpuModelAria')"
-                          class="co-select-gpu"
-                          :dropdown-match-select-width="false"
-                          :disabled="
-                            busy ||
-                            !!state.operation ||
-                            form.assign_mode === 'web_takeover'
-                          "
-                          @change="onGpuSelect"
+                        <ASelectOption
+                          v-for="g in GPU_SPECS"
+                          :key="g.id"
+                          :value="g.id"
                         >
-                          <ASelectOption
-                            v-for="g in GPU_SPECS"
-                            :key="g.id"
-                            :value="g.id"
-                          >
-                            {{ g.label }}
-                          </ASelectOption>
-                        </ASelect>
-                      </ColabOneTooltip>
+                          {{ g.label }}
+                        </ASelectOption>
+                      </ASelect>
                     </div>
 
-                    <div class="co-control-field">
+                    <div
+                      v-if="form.assign_mode === 'web_takeover'"
+                      class="co-control-field co-control-field-authuser"
+                    >
+                      <span class="co-field-label">{{
+                        t("device.webTakeoverAuthUserLabel")
+                      }}</span>
+                      <div class="co-web-takeover-authuser-field">
+                        <AInput
+                          :value="form.web_takeover_authuser"
+                          :aria-label="t('device.webTakeoverAuthUserAria')"
+                          :placeholder="t('device.webTakeoverAuthUserPlaceholder')"
+                          class="co-input-web-takeover-authuser"
+                          autocomplete="off"
+                          spellcheck="false"
+                          allow-clear
+                          :disabled="busy"
+                          data-testid="device-web-takeover-authuser-input"
+                          @update:value="onWebTakeoverAuthUserInput"
+                          @focus="onWebTakeoverAuthUserFocus"
+                          @blur="onWebTakeoverAuthUserBlur"
+                          @press-enter="() => void commitWebTakeoverAuthUser()"
+                        />
+                        <code
+                          v-if="webTakeoverAuthUserQueryPreview"
+                          class="co-web-takeover-authuser-tag"
+                          >{{ webTakeoverAuthUserQueryPreview }}</code
+                        >
+                      </div>
+                    </div>
+
+                    <div class="co-control-field co-control-field-idle">
                       <span class="co-field-label">{{ t("device.idleReleaseLabel") }}</span>
                       <div class="co-release-control-row">
                         <ASelect
@@ -8345,6 +8592,143 @@ onUnmounted(() => {
                   </div>
                 </div>
 
+                <!-- Guided Public API Setup Banner (GCP ToS / Cloud Scope / Project Unavailable) -->
+                <div
+                  v-if="publicApiSetupReason && !isWebTakeoverWaiting"
+                  class="co-public-api-setup-panel"
+                  data-testid="public-api-setup-banner"
+                >
+                  <div class="co-web-takeover-head">
+                    <div class="co-public-api-setup-title">
+                      <PhWarningCircle
+                        :size="16"
+                        weight="fill"
+                        class="co-public-api-setup-icon"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {{
+                          publicApiSetupReason === "gcp_tos_required"
+                            ? t("device.publicApiTosTitle")
+                            : publicApiSetupReason === "no_cloud_scope"
+                              ? t("device.publicApiNoScopeTitle")
+                              : t("device.publicApiProjectUnavailableTitle")
+                        }}
+                      </span>
+                    </div>
+                    <div class="co-web-takeover-actions">
+                      <AButton
+                        v-if="publicApiSetupReason !== 'no_cloud_scope'"
+                        type="primary"
+                        size="small"
+                        data-testid="public-api-open-gcp-btn"
+                        @click="openGoogleCloudConsole"
+                      >
+                        <template #icon>
+                          <ColabOneBrandIcon name="google-cloud" :size="14" />
+                        </template>
+                        {{ t("device.publicApiOpenGcpConsoleBtn") }}
+                      </AButton>
+                      <AButton
+                        v-if="publicApiSetupReason === 'no_cloud_scope'"
+                        type="primary"
+                        size="small"
+                        :disabled="busy || !!state.operation"
+                        data-testid="public-api-reauth-btn"
+                        @click="beginLogin()"
+                      >
+                        {{ t("device.publicApiReauthBtn") }}
+                      </AButton>
+                      <AButton
+                        v-else
+                        size="small"
+                        :loading="checkingPublicApiQuota"
+                        :disabled="busy || !!state.operation"
+                        data-testid="public-api-setup-check-btn"
+                        @click="
+                          setupPublicApiQuota({
+                            autoStart: state.runtime.state === 'stopped',
+                          })
+                        "
+                      >
+                        {{
+                          publicApiSetupReason === "gcp_tos_required" &&
+                          state.runtime.state === "stopped"
+                            ? t("device.publicApiTosCheckAndStartBtn")
+                            : t("device.publicApiRecheckBtn")
+                        }}
+                      </AButton>
+                      <AButton
+                        size="small"
+                        type="text"
+                        :disabled="busy || !!state.operation"
+                        data-testid="public-api-switch-web-takeover-btn"
+                        @click="switchToWebTakeoverFromPublicApi"
+                      >
+                        {{ t("device.publicApiSwitchWebTakeoverBtn") }}
+                      </AButton>
+                    </div>
+                  </div>
+                  <p
+                    v-if="webTakeoverGuideEmail && publicApiSetupReason !== 'no_cloud_scope'"
+                    class="co-web-takeover-account"
+                  >
+                    <ColabOnePrivacyText
+                      :text="
+                        t('device.webTakeoverAccountHint', {
+                          email: webTakeoverGuideEmail,
+                        })
+                      "
+                      :context="privacyContext"
+                    />
+                  </p>
+                  <div
+                    v-if="publicApiSetupReason !== 'no_cloud_scope'"
+                    class="co-web-takeover-authuser-bar"
+                  >
+                    <span class="co-web-takeover-authuser-label">{{
+                      t("device.webTakeoverAuthUserLabel")
+                    }}</span>
+                    <AInput
+                      :value="form.web_takeover_authuser"
+                      size="small"
+                      :aria-label="t('device.webTakeoverAuthUserAria')"
+                      :placeholder="t('device.webTakeoverAuthUserPlaceholder')"
+                      class="co-input-web-takeover-authuser is-compact"
+                      autocomplete="off"
+                      spellcheck="false"
+                      allow-clear
+                      data-testid="public-api-banner-authuser-input"
+                      @update:value="onWebTakeoverAuthUserInput"
+                      @focus="onWebTakeoverAuthUserFocus"
+                      @blur="onWebTakeoverAuthUserBlur"
+                      @press-enter="openGoogleCloudConsole"
+                    />
+                    <code
+                      v-if="webTakeoverAuthUserQueryPreview"
+                      class="co-web-takeover-authuser-tag"
+                      >{{ webTakeoverAuthUserQueryPreview }}</code
+                    >
+                  </div>
+                  <ol
+                    v-if="publicApiSetupReason === 'gcp_tos_required'"
+                    class="co-web-takeover-steps"
+                  >
+                    <li>{{ t("device.publicApiTosStep1") }}</li>
+                    <li>{{ t("device.publicApiTosStep2") }}</li>
+                    <li>{{ t("device.publicApiTosStep3") }}</li>
+                  </ol>
+                  <p
+                    v-else-if="publicApiSetupReason === 'no_cloud_scope'"
+                    class="co-public-api-setup-desc"
+                  >
+                    {{ t("device.publicApiNoScopeDesc") }}
+                  </p>
+                  <p v-else class="co-public-api-setup-desc">
+                    {{ t("device.publicApiProjectUnavailableDesc") }}
+                  </p>
+                </div>
+
                 <!-- Guided Web Takeover Banner -->
                 <div
                   v-if="isWebTakeoverWaiting"
@@ -8361,7 +8745,7 @@ onUnmounted(() => {
                         type="primary"
                         size="small"
                         data-testid="web-takeover-open-btn"
-                        @click="openExternalURL(webTakeoverGuideUrl)"
+                        @click="openWebTakeoverColabPage"
                       >
                         <template #icon>
                           <PhArrowSquareOut :size="14" />
@@ -8388,11 +8772,48 @@ onUnmounted(() => {
                       :context="privacyContext"
                     />
                   </p>
+                  <div class="co-web-takeover-authuser-bar">
+                    <span class="co-web-takeover-authuser-label">{{
+                      t("device.webTakeoverAuthUserLabel")
+                    }}</span>
+                    <AInput
+                      :value="form.web_takeover_authuser"
+                      size="small"
+                      :aria-label="t('device.webTakeoverAuthUserAria')"
+                      :placeholder="t('device.webTakeoverAuthUserPlaceholder')"
+                      class="co-input-web-takeover-authuser is-compact"
+                      autocomplete="off"
+                      spellcheck="false"
+                      allow-clear
+                      data-testid="web-takeover-banner-authuser-input"
+                      @update:value="onWebTakeoverAuthUserInput"
+                      @focus="onWebTakeoverAuthUserFocus"
+                      @blur="onWebTakeoverAuthUserBlur"
+                      @press-enter="openWebTakeoverColabPage"
+                    />
+                    <code
+                      v-if="webTakeoverAuthUserQueryPreview"
+                      class="co-web-takeover-authuser-tag"
+                      >{{ webTakeoverAuthUserQueryPreview }}</code
+                    >
+                  </div>
                   <ol class="co-web-takeover-steps">
                     <li>{{ t("device.webTakeoverStep1") }}</li>
                     <li>{{ t("device.webTakeoverStep2") }}</li>
                     <li>{{ t("device.webTakeoverStep3") }}</li>
                   </ol>
+                  <p
+                    class="co-web-takeover-downgrade-note"
+                    data-testid="web-takeover-downgrade-note"
+                  >
+                    <PhWarningCircle
+                      :size="15"
+                      weight="fill"
+                      class="co-web-takeover-downgrade-icon"
+                      aria-hidden="true"
+                    />
+                    <span>{{ t("device.webTakeoverDowngradeNote") }}</span>
+                  </p>
                 </div>
 
                 <!-- Idle Policy & Drive Status Strips -->
@@ -9758,6 +10179,109 @@ onUnmounted(() => {
                               {{ opt.label }}
                             </ASelectOption>
                           </ASelect>
+                        </div>
+                      </div>
+                      <div
+                        v-if="
+                          snapshotLoaded &&
+                          form.assign_mode === 'public_api' &&
+                          publicApiSetupReason
+                        "
+                        class="co-sr-subpanel co-public-api-settings-panel"
+                        data-testid="settings-public-api-setup-row"
+                      >
+                        <div class="co-sr-callout">
+                          <div class="co-sr-callout-copy">
+                            <strong class="co-sr-callout-title">{{
+                              publicApiSetupReason === "gcp_tos_required"
+                                ? t("device.publicApiTosTitle")
+                                : publicApiSetupReason === "no_cloud_scope"
+                                  ? t("device.publicApiNoScopeTitle")
+                                  : t("device.publicApiProjectUnavailableTitle")
+                            }}</strong>
+                            <p class="co-sr-callout-desc">
+                              {{
+                                publicApiSetupReason === "gcp_tos_required"
+                                  ? t("settings.publicApiTosDesc")
+                                  : publicApiSetupReason === "no_cloud_scope"
+                                    ? t("device.publicApiNoScopeDesc")
+                                    : t("device.publicApiProjectUnavailableDesc")
+                              }}
+                            </p>
+                          </div>
+                          <ASpace :size="8" wrap class="co-sr-callout-actions">
+                            <AButton
+                              v-if="publicApiSetupReason !== 'no_cloud_scope'"
+                              size="small"
+                              @click="openGoogleCloudConsole"
+                            >
+                              <template #icon>
+                                <ColabOneBrandIcon name="google-cloud" :size="14" />
+                              </template>
+                              {{ t("device.publicApiOpenGcpConsoleBtn") }}
+                            </AButton>
+                            <AButton
+                              v-if="publicApiSetupReason === 'no_cloud_scope'"
+                              size="small"
+                              type="primary"
+                              ghost
+                              :disabled="busy || !!state.operation"
+                              @click="beginLogin()"
+                            >
+                              {{ t("device.publicApiReauthBtn") }}
+                            </AButton>
+                            <AButton
+                              v-else
+                              size="small"
+                              type="primary"
+                              ghost
+                              :loading="checkingPublicApiQuota"
+                              :disabled="busy || !!state.operation"
+                              @click="setupPublicApiQuota()"
+                            >
+                              {{ t("device.publicApiRecheckBtn") }}
+                            </AButton>
+                          </ASpace>
+                        </div>
+                      </div>
+                      <div
+                        v-if="snapshotLoaded && form.assign_mode === 'web_takeover'"
+                        class="co-sr-subpanel co-web-takeover-authuser-panel"
+                        data-testid="settings-web-takeover-authuser-row"
+                      >
+                        <div class="co-sr-subrow">
+                          <div class="co-sr-toggle-copy">
+                            <span class="co-sr-toggle-title">
+                              {{ t("settings.webTakeoverAuthUserLabel") }}
+                            </span>
+                            <span class="co-sr-toggle-desc">
+                              {{ t("settings.webTakeoverAuthUserDesc") }}
+                            </span>
+                          </div>
+                          <div class="co-sr-control">
+                            <div class="co-web-takeover-authuser-field">
+                              <AInput
+                                :value="form.web_takeover_authuser"
+                                :aria-label="t('device.webTakeoverAuthUserAria')"
+                                :placeholder="t('device.webTakeoverAuthUserPlaceholder')"
+                                class="co-input-web-takeover-authuser"
+                                autocomplete="off"
+                                spellcheck="false"
+                                allow-clear
+                                :disabled="busy"
+                                data-testid="settings-web-takeover-authuser-input"
+                                @update:value="onWebTakeoverAuthUserInput"
+                                @focus="onWebTakeoverAuthUserFocus"
+                                @blur="onWebTakeoverAuthUserBlur"
+                                @press-enter="() => void commitWebTakeoverAuthUser()"
+                              />
+                              <code
+                                v-if="webTakeoverAuthUserQueryPreview"
+                                class="co-web-takeover-authuser-tag"
+                                >{{ webTakeoverAuthUserQueryPreview }}</code
+                              >
+                            </div>
+                          </div>
                         </div>
                       </div>
                     </div>
@@ -13271,6 +13795,11 @@ onUnmounted(() => {
 }
 
 /* Primary Device Control Card */
+.co-device-card {
+  container-type: inline-size;
+  container-name: co-device-card;
+}
+
 .co-device-head {
   display: flex;
   align-items: center;
@@ -13349,21 +13878,25 @@ onUnmounted(() => {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
-  gap: 12px 16px;
-  flex-wrap: wrap;
+  gap: 10px 12px;
+  flex-wrap: nowrap;
 }
 
 .co-device-fields {
   display: flex;
   align-items: flex-end;
-  gap: 12px;
-  flex-wrap: wrap;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: nowrap;
 }
 
 .co-control-field {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
 .co-field-label {
@@ -13371,27 +13904,80 @@ onUnmounted(() => {
   font-weight: 500;
   color: var(--co-secondary-text);
   line-height: 1.3;
+  white-space: nowrap;
+}
+
+.co-control-field-assign-mode {
+  flex: 0 1 auto;
 }
 
 .co-select-assign-mode {
-  min-width: 168px;
+  min-width: 140px;
   width: auto;
+  max-width: 100%;
+}
+
+.co-control-field-gpu {
+  flex: 1 1 280px;
+  min-width: 156px;
+  max-width: 316px;
 }
 
 .co-select-gpu {
-  width: 316px;
-  max-width: 100%;
+  width: 100%;
+  min-width: 0;
+}
+
+.co-control-field-authuser {
+  flex: 1 1 220px;
+  min-width: 148px;
+  max-width: 320px;
+}
+
+.co-control-field-idle {
+  flex: 0 1 auto;
 }
 
 .co-web-takeover-panel {
   margin-top: 12px;
   padding: 12px 14px;
   border-radius: 10px;
-  border: 1px solid var(--co-border-subtle, rgba(128, 128, 128, 0.22));
-  background: var(--co-surface-subtle, rgba(22, 119, 255, 0.05));
+  border: 1px solid var(--co-border);
+  background: var(--co-subtle);
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.co-public-api-setup-panel {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--co-warning-border);
+  background: var(--co-warning-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.co-public-api-setup-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--co-warning-text);
+}
+
+.co-public-api-setup-icon {
+  flex-shrink: 0;
+}
+
+.co-public-api-setup-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--co-secondary-text);
 }
 
 .co-web-takeover-head {
@@ -13420,15 +14006,91 @@ onUnmounted(() => {
 .co-web-takeover-account {
   margin: 0;
   font-size: 12px;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-web-takeover-steps {
   margin: 0;
   padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   font-size: 12.5px;
-  line-height: 1.6;
-  color: var(--co-text-secondary);
+  line-height: 1.65;
+  color: var(--co-secondary-text);
+}
+
+.co-web-takeover-downgrade-note {
+  margin: 2px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--co-warning-border);
+  background: var(--co-warning-bg);
+  color: var(--co-warning-text);
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.co-web-takeover-downgrade-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.co-web-takeover-authuser-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.co-device-fields .co-web-takeover-authuser-field {
+  display: flex;
+  flex-wrap: nowrap;
+  min-width: 0;
+  width: 100%;
+}
+
+.co-input-web-takeover-authuser {
+  width: 236px;
+  max-width: 100%;
+}
+
+.co-device-fields .co-input-web-takeover-authuser {
+  flex: 1 1 180px;
+  min-width: 132px;
+  width: auto;
+  max-width: 236px;
+}
+
+.co-input-web-takeover-authuser.is-compact {
+  width: 220px;
+}
+
+.co-web-takeover-authuser-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-web-takeover-authuser-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--co-secondary-text);
+}
+
+.co-web-takeover-authuser-tag {
+  font-size: 11.5px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--co-subtle);
+  border: 1px solid var(--co-border-secondary);
+  color: var(--co-secondary-text);
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .co-sr-select-assign-mode {
@@ -13436,8 +14098,9 @@ onUnmounted(() => {
 }
 
 .co-select-idle {
-  min-width: 172px;
+  min-width: 124px;
   width: auto;
+  max-width: 100%;
 }
 
 .co-release-control-row {
@@ -13487,7 +14150,29 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+
+@container co-device-card (max-width: 960px) {
+  .co-device-controls.has-cu-limit-editor,
+  .co-device-controls.has-multi-actions {
+    flex-wrap: wrap;
+  }
+
+  .co-device-controls.has-cu-limit-editor .co-device-fields,
+  .co-device-controls.has-multi-actions .co-device-fields,
+  .co-device-controls.has-multi-actions .co-device-actions {
+    flex-wrap: wrap;
+  }
+}
+
+@container co-device-card (max-width: 720px) {
+  .co-device-controls,
+  .co-device-fields,
+  .co-device-actions {
+    flex-wrap: wrap;
+  }
 }
 
 .co-device-meta-strips {
@@ -15461,21 +16146,34 @@ onUnmounted(() => {
     gap: 10px;
   }
 
-  .co-control-field {
+  .co-control-field,
+  .co-control-field-assign-mode,
+  .co-control-field-gpu,
+  .co-control-field-authuser,
+  .co-control-field-idle {
+    flex: none;
     width: 100%;
     min-width: 0;
+    max-width: none;
+  }
+
+  .co-device-fields .co-web-takeover-authuser-field {
+    flex-wrap: wrap;
   }
 
   .co-select-assign-mode,
+  .co-input-web-takeover-authuser,
+  .co-device-fields .co-input-web-takeover-authuser,
   .co-select-gpu,
   .co-select-idle {
     width: 100% !important;
     min-width: 0 !important;
-    max-width: 100%;
+    max-width: 100% !important;
   }
 
   .co-device-actions {
     width: 100%;
+    flex-wrap: wrap;
   }
 
   .co-drive-strip {

@@ -2400,6 +2400,29 @@ function translateSettingsSummaryPart(part: string, loc: ColabOneLocale): string
       "ko-KR": `할당 방식: ${modeLabel}`,
     }[loc];
   }
+  const webTakeoverAuthUserMatch = s.match(/^浏览器账号参数:\s*(.+)$/);
+  if (webTakeoverAuthUserMatch) {
+    const rawVal = webTakeoverAuthUserMatch[1]!.trim();
+    const valLabel =
+      rawVal === "默认"
+        ? ({
+            "zh-CN": "默认",
+            "en-US": "Default",
+            "zh-TW": "預設",
+            "zh-HK": "預設",
+            "ja-JP": "既定",
+            "ko-KR": "기본값",
+          }[loc] ?? rawVal)
+        : rawVal;
+    return {
+      "zh-CN": s,
+      "en-US": `Browser account: ${valLabel}`,
+      "zh-TW": `瀏覽器帳號參數: ${valLabel}`,
+      "zh-HK": `瀏覽器帳戶參數: ${valLabel}`,
+      "ja-JP": `ブラウザアカウント指定: ${valLabel}`,
+      "ko-KR": `브라우저 계정: ${valLabel}`,
+    }[loc];
+  }
   if (s === "已更新 Hugging Face Token") {
     return {
       "zh-CN": s,
@@ -7928,6 +7951,26 @@ const PATTERN_RULES: PatternRule[] = [
           return `確認不要ドライブ用クォータプロジェクト (${pid}) を確認しました。以降のインスタンスは確認なしで自動マウントされます`;
         case "ko-KR":
           return `무팝업 드라이브 할당량 프로젝트(${pid})를 확인했습니다. 이후 모든 인스턴스에서 팝업 없이 자동 마운트됩니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^已就绪 Colab Public API 免费配额项目 \(([^)]+)\)$/,
+    format: (m, loc) => {
+      const pid = m[1];
+      switch (loc) {
+        case "en-US":
+          return `Free Colab Public API quota project ready (${pid})`;
+        case "zh-TW":
+          return `已就緒 Colab Public API 免費配額專案 (${pid})`;
+        case "zh-HK":
+          return `已就緒 Colab Public API 免費配額項目 (${pid})`;
+        case "ja-JP":
+          return `無料の Colab Public API クォータプロジェクトが準備完了しました (${pid})`;
+        case "ko-KR":
+          return `무료 Colab Public API 할당량 프로젝트 준비 완료 (${pid})`;
         default:
           return m[0];
       }

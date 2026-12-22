@@ -415,6 +415,7 @@ func TestStartWebTakeover_GuidedWaitAndCancelSemantics(t *testing.T) {
 		}
 
 		var sawWaiting bool
+		var sawTakeoverURL string
 		var sawAllocatedGPU string
 		p := NewColabOneProvider(ColabOneProviderConfig{
 			Auth:                    &fakeAuth{profile: map[string]string{"email": "user@example.com"}},
@@ -430,10 +431,12 @@ func TestStartWebTakeover_GuidedWaitAndCancelSemantics(t *testing.T) {
 		})
 
 		rem, err := p.Start(context.Background(), "G4", nil, StartOptions{
-			AssignMode: COLABONE_ASSIGN_MODE_WEB_TAKEOVER,
+			AssignMode:          COLABONE_ASSIGN_MODE_WEB_TAKEOVER,
+			WebTakeoverAuthUser: "authuser=3",
 			OnRetryState: func(state map[string]any) {
 				if v, _ := state["web_takeover_waiting"].(bool); v {
 					sawWaiting = true
+					sawTakeoverURL, _ = state["web_takeover_url"].(string)
 				}
 				if v, _ := state["allocated"].(bool); v {
 					sawAllocatedGPU, _ = state["gpu"].(string)
@@ -445,6 +448,9 @@ func TestStartWebTakeover_GuidedWaitAndCancelSemantics(t *testing.T) {
 		}
 		if !sawWaiting {
 			t.Fatal("expected web_takeover_waiting state emitted")
+		}
+		if sawTakeoverURL != "https://colab.research.google.com/?authuser=3#create=true" {
+			t.Fatalf("expected authuser=3 takeover URL, got %q", sawTakeoverURL)
 		}
 		if rem["endpoint"] != "m-s-newwebgpu" {
 			t.Fatalf("expected newly appeared web GPU adopted, got %#v", rem["endpoint"])

@@ -1467,15 +1467,27 @@ func (c *ColabOneController) Snapshot() map[string]any {
 	driveAuthorized := false
 	needsQuota := false
 	driveQuotaReason := ""
+	publicAPIQuotaReady := false
+	publicAPIQuotaReason := ""
 	if c.auth != nil {
 		driveAuthorized = c.auth.HasDriveScope()
 		needsQuota = c.auth.RequiresDriveQuotaProject()
 		if qs := c.auth.DriveQuotaStatus(); qs != nil {
 			driveQuotaReason = asString(qs["reason"])
 		}
+		if pq, ok := c.auth.(PublicAPIQuotaAuthClient); ok && pq != nil {
+			if pqs := pq.ColabPublicAPIQuotaStatus(); pqs != nil {
+				publicAPIQuotaReady = asBool(pqs["ready"])
+				publicAPIQuotaReason = asString(pqs["reason"])
+			}
+		}
 	}
 	cloudProject, _ := c.vault.Get("cloud_project")
 	driveHeadless := driveAuthorized && (!needsQuota || asBool(cloudProject))
+	if publicAPIQuotaReason == "" && !publicAPIQuotaReady && !needsQuota && asBool(colabCreds) {
+		publicAPIQuotaReady = true
+		publicAPIQuotaReason = "not_required"
+	}
 
 	mergedOutputs, driveOutputsStatus := c.mergeComfyOutputsForSnapshot(rt, asAnySlice(value["comfy_outputs"]), driveHeadless)
 	value["comfy_outputs"] = c.enrichOutputsWithProvenance(c.mergeLocalAPIOutputsForSnapshot(mergedOutputs))
@@ -1493,16 +1505,18 @@ func (c *ColabOneController) Snapshot() map[string]any {
 	}
 
 	value["setup"] = map[string]any{
-		"colab":               asBool(colabCreds),
-		"persistent_login":    asBool(colabCredsMap["refresh_token"]),
-		"drive_authorized":    driveAuthorized,
-		"drive_headless":      driveHeadless,
-		"drive_quota_reason":  driveQuotaReason,
-		"drive":               asBool(driveInfo["connected"]),
-		"drive_mode":          driveMode,
-		"hf":                  asBool(hfVal),
-		"start_menu_shortcut": shortcuts["start_menu"],
-		"desktop_shortcut":    shortcuts["desktop"],
+		"colab":                   asBool(colabCreds),
+		"persistent_login":        asBool(colabCredsMap["refresh_token"]),
+		"drive_authorized":        driveAuthorized,
+		"drive_headless":          driveHeadless,
+		"drive_quota_reason":      driveQuotaReason,
+		"public_api_quota_ready":  publicAPIQuotaReady,
+		"public_api_quota_reason": publicAPIQuotaReason,
+		"drive":                   asBool(driveInfo["connected"]),
+		"drive_mode":              driveMode,
+		"hf":                      asBool(hfVal),
+		"start_menu_shortcut":     shortcuts["start_menu"],
+		"desktop_shortcut":        shortcuts["desktop"],
 	}
 
 	return SanitizeJSONValue(value).(map[string]any)
@@ -4395,6 +4409,48 @@ func (c *ColabOneController) SetupHeadlessDrive(ctx context.Context) (map[string
 	}
 }
 
+// SetupPublicAPIQuota checks or provisions the free GCP quota project required
+// by Google Colab Public API Direct allocation.
+func (c *ColabOneController) SetupPublicAPIQuota(ctx context.Context) (map[string]any, error) {
+	if v, ok := c.vault.Get("colab"); !ok || !asBool(v) {
+		return nil, errors.New("请先登录 Google 账号")
+	}
+	pq, ok := c.auth.(PublicAPIQuotaAuthClient)
+	if !ok || pq == nil {
+		return nil, errors.New("无法自动初始化 Colab Public API 所需的免费 Google Cloud 配额项目，请检查账号权限或切换为其他分配方式")
+	}
+	c.log("正在检测并准备 Colab Public API 免费配额项目", "GPU", "info")
+	projectID, reason, err := pq.EnsureColabPublicAPIQuotaProject(ctx, true, c.logFunc())
+	if err != nil && reason == "" {
+		return nil, errors.New("自动准备 Colab Public API 配额项目时网络异常，请检查网络连接后重试")
+	}
+	if reason == "not_required" {
+		c.log("当前 Google 凭据已支持 Colab Public API 直连", "GPU", "info")
+		return map[string]any{"ok": true, "ready": true, "project_id": "", "reason": reason}, nil
+	}
+	if projectID != "" {
+		c.log(fmt.Sprintf("已就绪 Colab Public API 免费配额项目 (%s)", projectID), "GPU", "info")
+		return map[string]any{
+			"ok":         true,
+			"ready":      true,
+			"project_id": projectID,
+			"reason":     reason,
+		}, nil
+	}
+	switch reason {
+	case "gcp_tos_required":
+		return nil, errors.New("Colab Public API 直连需要先在 Google Cloud 控制台同意一次服务条款，完成一次确认后重试，或切换为其他分配方式")
+	case "no_cloud_scope":
+		return nil, errors.New("当前 Google 登录缺少 Cloud 权限，请在设置中重新登录后再使用 Public API 直连")
+	case "network_error":
+		return nil, errors.New("自动准备 Colab Public API 配额项目时网络异常，请检查网络连接后重试")
+	case "account_changed":
+		return nil, errors.New("账号状态已变更，请重新发起 GPU 启动")
+	default:
+		return nil, errors.New("无法自动初始化 Colab Public API 所需的免费 Google Cloud 配额项目，请检查账号权限或切换为其他分配方式")
+	}
+}
+
 // SyncDrive triggers a manual Google Drive workspace sync on the active runtime.
 func (c *ColabOneController) SyncDrive(ctx context.Context) (map[string]any, error) {
 	if len(c.vaultSessions()) == 0 {
@@ -4462,6 +4518,7 @@ func (c *ColabOneController) startWithOptions(ctx context.Context, createNew boo
 
 	c.mu.Lock()
 	assignMode := normalizeColabOneAssignMode(c.settings["assign_mode"])
+	webTakeoverAuthUser, _ := normalizeColabOneWebTakeoverAuthUser(c.settings["web_takeover_authuser"])
 	targetGPU := gpu
 	if targetGPU == "" && !isAdopt {
 		targetGPU = asString(c.settings["gpu"])
@@ -4952,6 +5009,7 @@ func (c *ColabOneController) startWithOptions(ctx context.Context, createNew boo
 		AssignMode:           assignMode,
 		AdoptEndpoint:        adoptEP,
 		AccountEmail:         accountEmail,
+		WebTakeoverAuthUser:  webTakeoverAuthUser,
 		CreateNew:            providerCreateNew,
 		KeepActive:           isShareStart,
 		RcloneConf:           rcloneConf,
@@ -6463,7 +6521,7 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 	c.mu.Unlock()
 
 	public := make(map[string]any)
-	for _, k := range []string{"gpu", "assign_mode", "idle_minutes", "release_mode", "release_cu_limit", "auto_drive", "auto_start_public_api", "comfy_show_studio_tab", "comfy_show_live_tab", "comfy_show_builtin_workflows", "download_threads", "assign_max_attempts", "assign_retry_interval_seconds", "assign_proxy_enabled", "allow_share_host_ai_keys"} {
+	for _, k := range []string{"gpu", "assign_mode", "web_takeover_authuser", "idle_minutes", "release_mode", "release_cu_limit", "auto_drive", "auto_start_public_api", "comfy_show_studio_tab", "comfy_show_live_tab", "comfy_show_builtin_workflows", "download_threads", "assign_max_attempts", "assign_retry_interval_seconds", "assign_proxy_enabled", "allow_share_host_ai_keys"} {
 		if v, exists := payload[k]; exists {
 			public[k] = v
 		}
@@ -6489,6 +6547,14 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 		}
 		assignModeVal = strings.TrimSpace(s)
 		public["assign_mode"] = assignModeVal
+	}
+
+	if v, exists := public["web_takeover_authuser"]; exists {
+		normAuthUser, ok := normalizeColabOneWebTakeoverAuthUser(v)
+		if !ok {
+			return nil, errors.New("Google 浏览器账号参数不合法，请输入非负整数（如 0、3 或 authuser=3）或邮箱地址")
+		}
+		public["web_takeover_authuser"] = normAuthUser
 	}
 
 	rawIdle := any(curIdle)
@@ -6637,6 +6703,7 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 
 	var (
 		prevAssignMode           string
+		prevWebTakeoverAuthUser  string
 		prevProxyEnabled         bool
 		prevAllowShareHostKey    bool
 		prevAutoStartAPI         bool
@@ -6715,6 +6782,7 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 		prevSettingsCopy := deepCopyMap(c.settings)
 		prevMode, prevIdle, prevCULimit, _ := c.currentReleasePolicyLocked()
 		prevAssignMode = normalizeColabOneAssignMode(c.settings["assign_mode"])
+		prevWebTakeoverAuthUser, _ = normalizeColabOneWebTakeoverAuthUser(c.settings["web_takeover_authuser"])
 		prevProxyEnabled = asBool(c.settings["assign_proxy_enabled"])
 		prevAllowShareHostKey = asBool(c.settings["allow_share_host_ai_keys"])
 		prevAutoStartAPI = asBoolDefault(c.settings, "auto_start_public_api", true)
@@ -6735,6 +6803,15 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 			c.mu.Unlock()
 			rollbackVault()
 			return saveErr
+		}
+		if _, updatedAuthUser := public["web_takeover_authuser"]; updatedAuthUser {
+			c.mu.Lock()
+			if op := asMap(c.data["operation"]); op != nil && asBool(op["web_takeover_waiting"]) {
+				nextOp := deepCopyMap(op)
+				nextOp["web_takeover_url"] = buildColabOneWebTakeoverURL(c.settings["web_takeover_authuser"])
+				c.data["operation"] = nextOp
+			}
+			c.mu.Unlock()
 		}
 		return nil
 	}(); err != nil {
@@ -6779,6 +6856,16 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 	}
 	if _, exists := public["assign_mode"]; exists && normalizeColabOneAssignMode(snapshotSettings["assign_mode"]) != prevAssignMode {
 		summaryParts = append(summaryParts, "分配方式: "+formatColabOneAssignModeZh(normalizeColabOneAssignMode(snapshotSettings["assign_mode"])))
+	}
+	if _, exists := public["web_takeover_authuser"]; exists {
+		nextAuthUser, _ := normalizeColabOneWebTakeoverAuthUser(snapshotSettings["web_takeover_authuser"])
+		if nextAuthUser != prevWebTakeoverAuthUser {
+			if nextAuthUser == "" {
+				summaryParts = append(summaryParts, "浏览器账号参数: 默认")
+			} else {
+				summaryParts = append(summaryParts, "浏览器账号参数: authuser="+nextAuthUser)
+			}
+		}
 	}
 	if hfToken != "" {
 		summaryParts = append(summaryParts, "已更新 Hugging Face Token")

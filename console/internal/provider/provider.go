@@ -3203,6 +3203,7 @@ func (p *ColabOneProvider) Start(
 		session, err = p.Allocate(ctx, gpu, AllocateOptions{
 			AssignMode:           assignMode,
 			AccountEmail:         opts.AccountEmail,
+			WebTakeoverAuthUser:  opts.WebTakeoverAuthUser,
 			OnLog:                opts.OnLog,
 			OnStage:              notify,
 			CancelCh:             opts.CancelCh,

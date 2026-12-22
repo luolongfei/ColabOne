@@ -1447,6 +1447,9 @@ func (a *ColabOneAuth) EnsureDriveQuotaProject(
 			projectID: projectID,
 			reason:    reasonTag,
 		}
+		if a.colabPublicAPIProbeCache != nil && a.colabPublicAPIProbeCache.projectID == "" && a.colabPublicAPIProbeCache.reason == "gcp_tos_required" {
+			a.colabPublicAPIProbeCache = nil
+		}
 		return projectID, reasonTag
 	}
 
@@ -1829,6 +1832,68 @@ func (a *ColabOneAuth) setColabPublicAPIQuotaNegativeCache(startEpoch uint64, in
 	return true
 }
 
+// ColabPublicAPIQuotaStatus returns the offline readiness snapshot for the
+// free GCP quota project used by Colab Public API Direct allocation.
+func (a *ColabOneAuth) ColabPublicAPIQuotaStatus() map[string]any {
+	needsQuota := a.RequiresDriveQuotaProject()
+
+	a.quotaMu.Lock()
+	projectID := a.getVaultString(colabOneVaultColabPublicAPIProjectKey)
+	hasProject := isValidProjectID(projectID)
+	reason := ""
+	if a.colabPublicAPIProbeCache != nil {
+		reason = a.colabPublicAPIProbeCache.reason
+	}
+	if reason == "" && a.quotaProbeCache != nil && a.quotaProbeCache.projectID == "" {
+		if a.quotaProbeCache.reason == "gcp_tos_required" || a.quotaProbeCache.reason == "gcp_project_unavailable" {
+			reason = a.quotaProbeCache.reason
+		}
+	}
+	var saved ColabOneCredentials
+	savedOK, _ := a.vaultGetJSON("colab", &saved)
+	a.quotaMu.Unlock()
+
+	if !needsQuota {
+		return map[string]any{
+			"needs_quota": false,
+			"ready":       savedOK,
+			"project_id":  "",
+			"reason":      "not_required",
+		}
+	}
+	if hasProject {
+		return map[string]any{
+			"needs_quota": true,
+			"ready":       true,
+			"project_id":  projectID,
+			"reason":      "ready",
+		}
+	}
+	if savedOK {
+		hasCloudScope := false
+		for _, s := range saved.Scopes {
+			if strings.Contains(strings.ToLower(s), "cloud-platform") {
+				hasCloudScope = true
+				break
+			}
+		}
+		if !hasCloudScope {
+			return map[string]any{
+				"needs_quota": true,
+				"ready":       false,
+				"project_id":  "",
+				"reason":      "no_cloud_scope",
+			}
+		}
+	}
+	return map[string]any{
+		"needs_quota": true,
+		"ready":       false,
+		"project_id":  "",
+		"reason":      reason,
+	}
+}
+
 // EnsureColabPublicAPIQuotaProject silently discovers or provisions a free GCP
 // quota project with colaboratory.googleapis.com enabled for Colab Public API
 // allocation. It reuses any existing ColabOne-owned project (including the Drive
@@ -1854,7 +1919,10 @@ func (a *ColabOneAuth) EnsureColabPublicAPIQuotaProject(
 				a.quotaMu.Unlock()
 				return entry.projectID, entry.reason
 			}
-			if a.now().Sub(entry.timestamp) < a.quotaNegativeCacheTTL {
+			// Never trap an explicit user retry behind a 10-minute gcp_tos_required
+			// cache: once the user accepts GCP Terms of Service in the browser, the
+			// very next Start or Check click must re-probe immediately.
+			if entry.reason != "gcp_tos_required" && a.now().Sub(entry.timestamp) < a.quotaNegativeCacheTTL {
 				a.quotaMu.Unlock()
 				return "", entry.reason
 			}
@@ -1884,7 +1952,7 @@ func (a *ColabOneAuth) EnsureColabPublicAPIQuotaProject(
 				a.quotaMu.Unlock()
 				return entry.projectID, entry.reason
 			}
-			if a.now().Sub(entry.timestamp) < a.quotaNegativeCacheTTL {
+			if entry.reason != "gcp_tos_required" && a.now().Sub(entry.timestamp) < a.quotaNegativeCacheTTL {
 				a.quotaMu.Unlock()
 				return "", entry.reason
 			}
@@ -1936,6 +2004,9 @@ func (a *ColabOneAuth) EnsureColabPublicAPIQuotaProject(
 			timestamp: a.now(),
 			projectID: projectID,
 			reason:    reasonTag,
+		}
+		if a.quotaProbeCache != nil && a.quotaProbeCache.projectID == "" && a.quotaProbeCache.reason == "gcp_tos_required" {
+			a.quotaProbeCache = nil
 		}
 		return projectID, reasonTag
 	}
