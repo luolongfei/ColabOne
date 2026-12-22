@@ -550,6 +550,14 @@ export const EXACT_MESSAGES: Record<string, ColabOneLocaleTable> = {
     "リモート制御接続が中断しました。インスタンスが課金継続中の可能性があります",
     "원격 제어 연결이 끊겼습니다. 인스턴스가 계속 과금 중일 수 있습니다",
   ),
+  "正在重新连接远端 GPU 控制通道": row(
+    "正在重新连接远端 GPU 控制通道",
+    "Reconnecting to remote GPU control channel",
+    "正在重新連線遠端 GPU 控制通道",
+    "正在重新連線遠端 GPU 控制通道",
+    "リモート GPU 制御チャネルへ再接続しています",
+    "원격 GPU 제어 채널에 다시 연결하는 중입니다",
+  ),
   "当前客户端管理的 GPU 已停止": row(
     "当前客户端管理的 GPU 已停止",
     "Managed remote GPU stopped",

@@ -923,6 +923,11 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 						delete(c.upgradeAttempted, ep)
 					}
 				}
+				for ep := range c.monitorHealth {
+					if _, exists := sessions[ep]; !exists {
+						delete(c.monitorHealth, ep)
+					}
+				}
 				if len(sessions) == 0 {
 					rtState := asString(asMap(c.data["runtime"])["state"])
 					if rtState == "ready" || rtState == "disconnected" || rtState == "releasing" {
@@ -1034,7 +1039,7 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 		aborted := false
 		didHeartbeat := false
 
-		reconcileActiveHeartbeat := func() {
+		reconcileActiveHeartbeat := func() error {
 			didHeartbeat = true
 			hbCtx, hbCancel := context.WithTimeout(ctx, colabOneMonitorHeartbeatTimeout)
 			hbErr := c.provider.Heartbeat(hbCtx, "")
@@ -1042,14 +1047,14 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 			if hbErr != nil {
 				if c.isShuttingDown(ctx) {
 					aborted = true
-					return
+					return hbErr
 				}
 				activeErr = hbErr
-				return
+				return hbErr
 			}
 			if c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
 				aborted = true
-				return
+				return nil
 			}
 			remainingSessions := c.vaultSessions()
 			if len(remainingSessions) == 0 {
@@ -1087,6 +1092,7 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 						c.lastCUAutoReleaseAttempt = 0
 						c.lastAuth = 0
 						clear(c.instanceStates)
+						clear(c.monitorHealth)
 						clear(c.upgradeAttempted)
 						clear(c.autoReleaseTasks)
 						clear(c.notifiedTasks)
@@ -1119,7 +1125,7 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 					c.triggerBackgroundDriveOutputsSync()
 				}
 				aborted = true
-				return
+				return nil
 			}
 			nextActive := c.activeEndpointFrom(remainingSessions)
 			if nextActive != activeEP {
@@ -1159,6 +1165,7 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 									}
 								}
 								delete(c.instanceStates, activeEP)
+								delete(c.monitorHealth, activeEP)
 								delete(c.upgradeAttempted, activeEP)
 								c.pruneNotifiedTasksForEndpointLocked(activeEP, nil)
 								if nextActive != "" {
@@ -1201,13 +1208,14 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 					}
 				}
 				aborted = true
-				return
+				return nil
 			}
 			stamped := false
+			hbDoneAt := nowUnixFloat()
 			if !c.opBusy.Load() && c.opGen.Load() == activeOpGen {
 				c.mu.Lock()
 				if !c.opBusy.Load() && c.opGen.Load() == activeOpGen {
-					c.lastHeartbeat = now
+					c.lastHeartbeat = hbDoneAt
 					stamped = true
 				}
 				c.mu.Unlock()
@@ -1215,13 +1223,14 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 			if !stamped {
 				aborted = true
 			}
+			return nil
 		}
 
 		c.mu.Lock()
 		lastHB := c.lastHeartbeat
 		c.mu.Unlock()
 		if now-lastHB > 30 {
-			reconcileActiveHeartbeat()
+			_ = reconcileActiveHeartbeat()
 		}
 
 		if aborted || c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
@@ -1229,16 +1238,10 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 		}
 
 		if activeErr == nil {
-			if !c.opBusy.Load() {
-				c.SendActivity(ctx)
-			}
-			if c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
-				return
-			}
-			// Refresh snapshot BEFORE configure_remote so `protocol` is populated
-			// and we never overwrite a live VM's idle_minutes down to legacy 4 min.
-			// During active downloads, poll lightweight GET status?fast=1 between
-			// periodic full snapshots so speed/progress updates stay zero-disk-I/O.
+			// Refresh snapshot BEFORE SendActivity and configureRemote so live
+			// telemetry/progress is never stalled behind best-effort writes and
+			// `protocol` is populated before policy sync. During active downloads,
+			// poll lightweight GET status?fast=1 between periodic full snapshots.
 			fastHandled, fastErr := c.refreshRemoteFastStatus(ctx, "")
 			if fastHandled {
 				activeErr = fastErr
@@ -1249,17 +1252,30 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 				return
 			}
 			// If refreshRemote failed between scheduled heartbeats (e.g. VM just
-			// auto-released due to idle timeout or workflow_auto_release), immediately
-			// reconcile via Heartbeat before transitioning to "disconnected" so we emit
-			// EventGPUAutoReleased instead of a false EventGPUDisconnected alert.
+			// auto-released or the channel just dropped), immediately reconcile via
+			// Heartbeat. If Heartbeat confirms the VM is alive and heals the channel,
+			// retry snapshot once before counting a liveness failure.
 			if activeErr != nil && !didHeartbeat && !c.opBusy.Load() && c.opGen.Load() == activeOpGen {
-				reconcileActiveHeartbeat()
+				hbErr := reconcileActiveHeartbeat()
 				if aborted || c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
 					return
 				}
+				if hbErr == nil {
+					_, activeErr = c.refreshRemote(ctx, "", true)
+					if activeErr != nil && c.isShuttingDown(ctx) {
+						return
+					}
+				}
 			}
 		}
+		configFailed := false
 		if activeErr == nil {
+			if c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
+				return
+			}
+			if !c.opBusy.Load() {
+				c.SendActivity(ctx)
+			}
 			if c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
 				return
 			}
@@ -1269,21 +1285,39 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 			curReleaseMode, _, _, _ := c.releasePolicyForEndpointLocked(activeEP)
 			activeRT := asMap(c.data["runtime"])
 			supportsReleaseModes := runtimeSupportsCapability(activeRT, "idle_release_modes")
-			c.mu.Unlock()
 			cfgRefreshInterval := 600.0
 			if curReleaseMode == COLABONE_RELEASE_MODE_CU_LIMIT {
 				cfgRefreshInterval = 60.0
 			}
-			if now-lastCfg > cfgRefreshInterval {
-				_, activeErr = c.configureRemote(ctx, "", true)
-				if activeErr != nil && c.isShuttingDown(ctx) {
-					return
+			cfgNow := nowUnixFloat()
+			shouldConfigure := c.shouldAttemptBackgroundConfigLocked(ep, cfgNow, lastCfg, cfgRefreshInterval)
+			c.mu.Unlock()
+			if shouldConfigure {
+				cfgCtx, cfgCancel := context.WithTimeout(ctx, colabOneBackgroundConfigureTimeout)
+				_, cfgErr := c.configureRemote(cfgCtx, "", true)
+				cfgCancel()
+				if cfgErr != nil {
+					if c.isShuttingDown(ctx) {
+						return
+					}
+					// Snapshot just proved control connectivity is healthy; back off
+					// background config sync instead of marking the GPU disconnected.
+					configFailed = true
+					c.mu.Lock()
+					if !c.opBusy.Load() && c.opGen.Load() == activeOpGen {
+						c.recordEndpointConfigFailureLocked(ep, nowUnixFloat())
+					}
+					c.mu.Unlock()
 				}
 			}
-			if activeErr == nil && curReleaseMode != COLABONE_RELEASE_MODE_IDLE && !supportsReleaseModes && now-lastKeepalive > 300 {
-				if _, err := c.remote(ctx, "POST", "activity", map[string]any{"hold_seconds": 330}, "", 0); err == nil {
+			if !configFailed && curReleaseMode != COLABONE_RELEASE_MODE_IDLE && !supportsReleaseModes && nowUnixFloat()-lastKeepalive > 300 {
+				kaCtx, kaCancel := context.WithTimeout(ctx, 15*time.Second)
+				_, kaErr := c.remote(kaCtx, "POST", "activity", map[string]any{"hold_seconds": 330}, "", 15*time.Second)
+				kaCancel()
+				if kaErr == nil {
+					kaDoneAt := nowUnixFloat()
 					c.mu.Lock()
-					c.lastLegacyKeepalive = now
+					c.lastLegacyKeepalive = kaDoneAt
 					c.mu.Unlock()
 				}
 			}
@@ -1292,36 +1326,38 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 			if c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
 				return
 			}
-			c.mu.Lock()
-			rt := deepCopyMap(asMap(c.data["runtime"]))
-			attempted := c.upgradeAttempted[ep]
-			c.mu.Unlock()
+			if !configFailed {
+				c.mu.Lock()
+				rt := deepCopyMap(asMap(c.data["runtime"]))
+				attempted := c.upgradeAttempted[ep]
+				c.mu.Unlock()
 
-			if !attempted && c.canAutoUpgradeRuntime(rt, ep) {
-				upgradeEP := ep
-				_, _ = c.asyncOperation("更新远端管理服务", func() error {
-					return c.UpgradeService(c.rootCtx, false, true)
-				}, nil, func() error {
-					if c.isShuttingDown(ctx) {
-						return errors.New("客户端正在关闭")
-					}
-					if c.activeEndpoint() != upgradeEP {
-						return errors.New("当前活跃实例已切换")
-					}
-					c.mu.Lock()
-					if c.upgradeAttempted[upgradeEP] {
+				if !attempted && c.canAutoUpgradeRuntime(rt, ep) {
+					upgradeEP := ep
+					_, _ = c.asyncOperation("更新远端管理服务", func() error {
+						return c.UpgradeService(c.rootCtx, false, true)
+					}, nil, func() error {
+						if c.isShuttingDown(ctx) {
+							return errors.New("客户端正在关闭")
+						}
+						if c.activeEndpoint() != upgradeEP {
+							return errors.New("当前活跃实例已切换")
+						}
+						c.mu.Lock()
+						if c.upgradeAttempted[upgradeEP] {
+							c.mu.Unlock()
+							return errors.New("已尝试更新远端服务")
+						}
+						liveRT := asMap(c.data["runtime"])
+						if !c.canAutoUpgradeRuntime(liveRT, upgradeEP) {
+							c.mu.Unlock()
+							return errors.New("远端实例状态已变化")
+						}
+						c.upgradeAttempted[upgradeEP] = true
 						c.mu.Unlock()
-						return errors.New("已尝试更新远端服务")
-					}
-					liveRT := asMap(c.data["runtime"])
-					if !c.canAutoUpgradeRuntime(liveRT, upgradeEP) {
-						c.mu.Unlock()
-						return errors.New("远端实例状态已变化")
-					}
-					c.upgradeAttempted[upgradeEP] = true
-					c.mu.Unlock()
-					return nil
-				})
+						return nil
+					})
+				}
 			}
 		} else {
 			if c.isShuttingDown(ctx) {
@@ -1334,10 +1370,17 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 						var pendingLogs []pendingActivityLog
 						c.mu.Lock()
 						if !c.opBusy.Load() && c.opGen.Load() == activeOpGen {
-							discRT := buildSyntheticDisconnectedRuntime(ep, asMap(c.data["runtime"]))
-							pendingLogs = c.updateWithSessionsLocked(map[string]any{
-								"runtime": discRT,
-							}, curSessions, ep)
+							curRT := asMap(c.data["runtime"])
+							prevState := asString(curRT["state"])
+							alreadyCleanDisconnected := prevState == "disconnected" &&
+								asString(curRT["id"]) == ep &&
+								asBool(curRT["reconnecting"])
+							if c.recordEndpointLivenessFailureLocked(ep, nowUnixFloat(), prevState == "disconnected") && !alreadyCleanDisconnected {
+								discRT := buildSyntheticDisconnectedRuntime(ep, curRT)
+								pendingLogs = c.updateWithSessionsLocked(map[string]any{
+									"runtime": discRT,
+								}, curSessions, ep)
+							}
 						}
 						c.mu.Unlock()
 						c.flushActivityLogs(pendingLogs)
@@ -1413,13 +1456,14 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 					c.handleSecondarySessionDropped(ep, activeOpGen, true)
 					continue
 				}
+				secHBDoneAt := nowUnixFloat()
 				c.mu.Lock()
 				if c.opBusy.Load() || c.opGen.Load() != activeOpGen {
 					c.mu.Unlock()
 					return
 				}
 				if st, ok := c.instanceStates[ep]; ok {
-					st.LastHeartbeat = now
+					st.LastHeartbeat = secHBDoneAt
 				}
 				c.mu.Unlock()
 			}
@@ -1430,33 +1474,33 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 				if c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
 					return
 				}
+				recovered := false
 				if !secDidHB {
 					secHBCtx, secHBCancel := context.WithTimeout(ctx, colabOneMonitorHeartbeatTimeout)
-					_ = c.provider.Heartbeat(secHBCtx, ep)
+					hbErr := c.provider.Heartbeat(secHBCtx, ep)
 					secHBCancel()
 					if c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
 						return
 					}
-				}
-				if _, owned := c.vaultSessions()[ep]; owned {
-					c.markSecondaryDisconnected(ep, activeOpGen)
-				} else {
-					c.handleSecondarySessionDropped(ep, activeOpGen, true)
-				}
-				continue
-			}
-			if c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
-				return
-			}
-			secCfgInterval := 600.0
-			if secReleaseMode == COLABONE_RELEASE_MODE_CU_LIMIT {
-				secCfgInterval = 60.0
-			}
-			if now-entryLastCfg > secCfgInterval {
-				if _, err := c.configureRemote(ctx, ep, true); err != nil {
-					if c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
-						return
+					if hbErr == nil {
+						if _, stillOwned := c.vaultSessions()[ep]; stillOwned {
+							secHBDoneAt := nowUnixFloat()
+							c.mu.Lock()
+							if !c.opBusy.Load() && c.opGen.Load() == activeOpGen {
+								if st, ok := c.instanceStates[ep]; ok && st != nil {
+									st.LastHeartbeat = secHBDoneAt
+								}
+							}
+							c.mu.Unlock()
+							if _, retryErr := c.refreshRemote(ctx, ep, true); retryErr == nil {
+								recovered = true
+							} else if c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
+								return
+							}
+						}
 					}
+				}
+				if !recovered {
 					if _, owned := c.vaultSessions()[ep]; owned {
 						c.markSecondaryDisconnected(ep, activeOpGen)
 					} else {
@@ -1465,7 +1509,38 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 					continue
 				}
 			}
-			if secReleaseMode != COLABONE_RELEASE_MODE_IDLE && now-entryLastKeepalive > 300 {
+			if c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
+				return
+			}
+			secCfgInterval := 600.0
+			if secReleaseMode == COLABONE_RELEASE_MODE_CU_LIMIT {
+				secCfgInterval = 60.0
+			}
+			secCfgNow := nowUnixFloat()
+			c.mu.Lock()
+			secShouldConfigure := c.shouldAttemptBackgroundConfigLocked(ep, secCfgNow, entryLastCfg, secCfgInterval)
+			c.mu.Unlock()
+			if secShouldConfigure {
+				cfgCtx, cfgCancel := context.WithTimeout(ctx, colabOneBackgroundConfigureTimeout)
+				_, cfgErr := c.configureRemote(cfgCtx, ep, true)
+				cfgCancel()
+				if cfgErr != nil {
+					if c.isShuttingDown(ctx) || c.opBusy.Load() || c.opGen.Load() != activeOpGen {
+						return
+					}
+					if _, owned := c.vaultSessions()[ep]; owned {
+						c.mu.Lock()
+						if !c.opBusy.Load() && c.opGen.Load() == activeOpGen {
+							c.recordEndpointConfigFailureLocked(ep, nowUnixFloat())
+						}
+						c.mu.Unlock()
+					} else {
+						c.handleSecondarySessionDropped(ep, activeOpGen, true)
+					}
+					continue
+				}
+			}
+			if secReleaseMode != COLABONE_RELEASE_MODE_IDLE && nowUnixFloat()-entryLastKeepalive > 300 {
 				c.mu.Lock()
 				secSupportsReleaseModes := false
 				if st, ok := c.instanceStates[ep]; ok && st != nil {
@@ -1473,10 +1548,14 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 				}
 				c.mu.Unlock()
 				if !secSupportsReleaseModes {
-					if _, err := c.remote(ctx, "POST", "activity", map[string]any{"hold_seconds": 330}, ep, 0); err == nil {
+					kaCtx, kaCancel := context.WithTimeout(ctx, 15*time.Second)
+					_, kaErr := c.remote(kaCtx, "POST", "activity", map[string]any{"hold_seconds": 330}, ep, 15*time.Second)
+					kaCancel()
+					if kaErr == nil {
+						kaDoneAt := nowUnixFloat()
 						c.mu.Lock()
 						if st, ok := c.instanceStates[ep]; ok && st != nil {
-							st.LastLegacyKeepalive = now
+							st.LastLegacyKeepalive = kaDoneAt
 						}
 						c.mu.Unlock()
 					}
@@ -1486,16 +1565,114 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 	}
 }
 
+func (c *ColabOneController) ensureEndpointHealthLocked(ep string) *colabOneEndpointHealth {
+	if c.monitorHealth == nil {
+		c.monitorHealth = make(map[string]*colabOneEndpointHealth)
+	}
+	h := c.monitorHealth[ep]
+	if h == nil {
+		h = &colabOneEndpointHealth{}
+		c.monitorHealth[ep] = h
+	}
+	return h
+}
+
+func (c *ColabOneController) clearEndpointLivenessFailuresLocked(ep string) {
+	if ep == "" || c.monitorHealth == nil {
+		return
+	}
+	if h := c.monitorHealth[ep]; h != nil {
+		h.ConsecutiveFailures = 0
+		h.FirstFailureAt = 0
+	}
+}
+
+func (c *ColabOneController) recordEndpointLivenessFailureLocked(ep string, now float64, alreadyDisconnected bool) bool {
+	if ep == "" {
+		return true
+	}
+	h := c.ensureEndpointHealthLocked(ep)
+	h.ConsecutiveFailures++
+	if h.FirstFailureAt <= 0 {
+		h.FirstFailureAt = now
+	}
+	if alreadyDisconnected {
+		return true
+	}
+	if h.ConsecutiveFailures >= colabOneMonitorDisconnectThreshold {
+		return true
+	}
+	if h.ConsecutiveFailures >= colabOneMonitorSlowDisconnectThreshold &&
+		now-h.FirstFailureAt >= colabOneMonitorSlowDisconnectSeconds {
+		return true
+	}
+	return false
+}
+
+func (c *ColabOneController) clearEndpointConfigBackoffLocked(ep string) {
+	if ep == "" || c.monitorHealth == nil {
+		return
+	}
+	if h := c.monitorHealth[ep]; h != nil {
+		h.ConfigFailCount = 0
+		h.ConfigRetryAfter = 0
+	}
+}
+
+func (c *ColabOneController) clearAllConfigBackoffsLocked() {
+	for _, h := range c.monitorHealth {
+		if h != nil {
+			h.ConfigFailCount = 0
+			h.ConfigRetryAfter = 0
+		}
+	}
+}
+
+func (c *ColabOneController) recordEndpointConfigFailureLocked(ep string, now float64) {
+	if ep == "" {
+		return
+	}
+	h := c.ensureEndpointHealthLocked(ep)
+	h.ConfigFailCount++
+	exp := h.ConfigFailCount - 1
+	if exp > 3 {
+		exp = 3
+	}
+	backoff := math.Min(60.0, 15.0*math.Pow(2, float64(exp)))
+	h.ConfigRetryAfter = now + backoff
+}
+
+func (c *ColabOneController) shouldAttemptBackgroundConfigLocked(ep string, now, lastCfg, interval float64) bool {
+	if now-lastCfg <= interval {
+		return false
+	}
+	if ep != "" && c.monitorHealth != nil {
+		if h := c.monitorHealth[ep]; h != nil && h.ConfigRetryAfter > 0 && now < h.ConfigRetryAfter {
+			return false
+		}
+	}
+	return true
+}
+
 func buildSyntheticDisconnectedRuntime(ep string, prevRT map[string]any) map[string]any {
 	rt := map[string]any{
-		"state": "disconnected",
-		"id":    ep,
+		"state":        "disconnected",
+		"id":           ep,
+		"reconnecting": true,
 	}
 	if prevRT == nil {
 		return rt
 	}
 	if gpu := asMap(prevRT["gpu"]); len(gpu) > 0 {
 		rt["gpu"] = deepCopyMap(gpu)
+	}
+	if loc := asMap(prevRT["location"]); len(loc) > 0 {
+		rt["location"] = deepCopyMap(loc)
+	}
+	for _, key := range []string{"loaded_model", "release_mode", "idle_minutes", "deadline", "protocol"} {
+		if val, exists := prevRT[key]; exists && val != nil {
+			rt[key] = val
+		}
 	}
 	if isRuntimeWorkflowAutoReleasing(prevRT) {
 		if comfy := asMap(prevRT["comfyui"]); comfy != nil {
@@ -1520,14 +1697,23 @@ func (c *ColabOneController) markSecondaryDisconnected(ep string, expectedOpGen 
 	if st, ok := c.instanceStates[ep]; ok && st != nil {
 		prevRT := st.Runtime
 		prevState := asString(prevRT["state"])
-		gpuName := firstNonEmpty(
-			asString(asMap(prevRT["gpu"])["name"]),
-			asString(c.settings["gpu"]),
-		)
-		st.Runtime = buildSyntheticDisconnectedRuntime(ep, prevRT)
-		if prevState == "ready" && !isRuntimeWorkflowAutoReleasing(prevRT) {
-			pn := c.buildGPUDisconnectedNotification(ep, gpuName, loc)
-			pending = &pn
+		alreadyCleanDisconnected := prevState == "disconnected" &&
+			asString(prevRT["id"]) == ep &&
+			asBool(prevRT["reconnecting"])
+		if !c.recordEndpointLivenessFailureLocked(ep, nowUnixFloat(), prevState == "disconnected") {
+			c.mu.Unlock()
+			return
+		}
+		if !alreadyCleanDisconnected {
+			gpuName := firstNonEmpty(
+				asString(asMap(prevRT["gpu"])["name"]),
+				asString(c.settings["gpu"]),
+			)
+			st.Runtime = buildSyntheticDisconnectedRuntime(ep, prevRT)
+			if prevState == "ready" && !isRuntimeWorkflowAutoReleasing(prevRT) {
+				pn := c.buildGPUDisconnectedNotification(ep, gpuName, loc)
+				pending = &pn
+			}
 		}
 	}
 	c.mu.Unlock()
@@ -1565,6 +1751,7 @@ func (c *ColabOneController) handleSecondarySessionDropped(ep string, expectedOp
 		}
 	}
 	delete(c.instanceStates, ep)
+	delete(c.monitorHealth, ep)
 	delete(c.upgradeAttempted, ep)
 	c.pruneNotifiedTasksForEndpointLocked(ep, nil)
 	c.mu.Unlock()
@@ -1739,10 +1926,11 @@ func (c *ColabOneController) triggerCUAutoRelease(consumed, cuLimit float64) boo
 }
 
 func (c *ColabOneController) effectiveMonitorWait() time.Duration {
-	wait := c.monitorInterval
-	if wait <= 0 {
-		wait = 2 * time.Second
+	baseWait := c.monitorInterval
+	if baseWait <= 0 {
+		baseWait = 2 * time.Second
 	}
+	wait := baseWait
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	inspectRT := func(rt map[string]any) {
@@ -1783,14 +1971,73 @@ func (c *ColabOneController) effectiveMonitorWait() time.Duration {
 			inspectRT(st.Runtime)
 		}
 	}
+	hasFastTask := wait < baseWait
+
+	// Fast recovery probe during transient grace window; gentle bounded backoff
+	// during sustained outages so prolonged disconnects do not hammer Colab APIs
+	// (without starving any healthy secondary instance running a fast task).
+	activeRT := asMap(c.data["runtime"])
+	activeState := asString(activeRT["state"])
+	activeEP := asString(activeRT["id"])
+	hasTransientRetry := false
+	for ep, h := range c.monitorHealth {
+		if h == nil || h.ConsecutiveFailures <= 0 {
+			continue
+		}
+		epState := ""
+		if ep == activeEP {
+			epState = activeState
+		} else if st := c.instanceStates[ep]; st != nil {
+			epState = asString(st.Runtime["state"])
+		}
+		if epState != "" && epState != "disconnected" && epState != "stopped" {
+			hasTransientRetry = true
+			break
+		}
+	}
+	if hasTransientRetry {
+		if fast := 1 * time.Second; fast < wait {
+			wait = fast
+		}
+	} else if !hasFastTask && activeState == "disconnected" && baseWait >= 500*time.Millisecond {
+		if h := c.monitorHealth[activeEP]; h != nil {
+			if h.ConsecutiveFailures > 10 {
+				if slow := 10 * time.Second; slow > wait {
+					wait = slow
+				}
+			} else if h.ConsecutiveFailures > 5 {
+				if slow := 5 * time.Second; slow > wait {
+					wait = slow
+				}
+			}
+		}
+	}
 	return wait
 }
 
 func (c *ColabOneController) runMonitorLoop() {
 	for !c.stop.IsSet() {
+		// Clear wake BEFORE running MonitorOnce so any wake signaled while
+		// MonitorOnce is in flight is preserved and runs immediately afterward.
+		if c.monitorWake != nil {
+			c.monitorWake.Clear()
+		}
 		c.MonitorOnce(c.rootCtx)
-		if c.stop.Wait(c.effectiveMonitorWait()) {
+		if c.stop.IsSet() {
 			return
+		}
+		timer := time.NewTimer(c.effectiveMonitorWait())
+		var wakeCh <-chan struct{}
+		if c.monitorWake != nil {
+			wakeCh = c.monitorWake.Chan()
+		}
+		select {
+		case <-c.stop.Chan():
+			timer.Stop()
+			return
+		case <-wakeCh:
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 }

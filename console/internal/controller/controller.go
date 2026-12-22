@@ -29,12 +29,25 @@ type taskActivitySig struct {
 	Message string
 }
 
+type colabOneEndpointHealth struct {
+	ConsecutiveFailures int
+	FirstFailureAt      float64
+	ConfigFailCount     int
+	ConfigRetryAfter    float64
+}
+
 const (
-	colabOneBackgroundRefreshTimeout    = 15 * time.Second
-	colabOneBackgroundFastStatusTimeout = 12 * time.Second
-	colabOneFastStatusFullSyncInterval  = 5.0
-	colabOneMonitorAccountTimeout       = 15 * time.Second
-	colabOneMonitorHeartbeatTimeout     = 20 * time.Second
+	colabOneMonitorDisconnectThreshold     = 3
+	colabOneMonitorSlowDisconnectThreshold = 2
+	colabOneMonitorSlowDisconnectSeconds   = 20.0
+	colabOneBackgroundRefreshTimeout       = 15 * time.Second
+	colabOneBackgroundFastStatusTimeout    = 12 * time.Second
+	colabOneFastStatusFullSyncInterval     = 5.0
+	colabOneBackgroundConfigureTimeout     = 25 * time.Second
+	colabOneMonitorAccountTimeout          = 15 * time.Second
+	colabOneMonitorHeartbeatTimeout        = 20 * time.Second
+	colabOneActivityTimeout                = 10 * time.Second
+	colabOneActivityErrorBackoffSeconds    = 15.0
 )
 
 type instanceCache struct {
@@ -139,6 +152,8 @@ type ColabOneController struct {
 	lastCUAutoReleaseAttempt float64
 	pendingTouch             bool
 	lastTouch                float64
+	lastTouchAttempt         float64
+	monitorHealth            map[string]*colabOneEndpointHealth
 	expectedServiceRev       string
 	presetsOnce              sync.Once
 	cachedRawPresets         []map[string]any
@@ -167,6 +182,7 @@ type ColabOneController struct {
 	driveConfirm *ColabOneEvent
 	driveProbe   *ColabOneEvent
 	observerWake *ColabOneEvent
+	monitorWake  *ColabOneEvent
 
 	monitorMu            sync.Mutex
 	monitorMode          string
@@ -413,6 +429,7 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 		taskActivity:                            make(map[string]taskActivitySig),
 		taskLogCursor:                           make(map[string]int64),
 		autoReleaseTasks:                        make(map[string]autoReleaseTaskSnapshot),
+		monitorHealth:                           make(map[string]*colabOneEndpointHealth),
 		expectedServiceRev:                      bundler.ServiceRevision(),
 		upgradeAttempted:                        make(map[string]bool),
 		stop:                                    NewColabOneEvent(),
@@ -421,6 +438,7 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 		driveConfirm:                            NewColabOneEvent(),
 		driveProbe:                              NewColabOneEvent(),
 		observerWake:                            NewColabOneEvent(),
+		monitorWake:                             NewColabOneEvent(),
 		monitorMode:                             "auto",
 		externalObservations:                    make(map[string]map[string]any),
 		background:                              cfg.Background,
@@ -1744,8 +1762,10 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 	c.lastCUAutoReleaseAttempt = 0
 	c.pendingTouch = false
 	c.lastTouch = 0
+	c.lastTouchAttempt = 0
 	c.releasePlan = nil
 	clear(c.instanceStates)
+	clear(c.monitorHealth)
 	clear(c.upgradeAttempted)
 	clear(c.taskActivity)
 	clear(c.taskLogCursor)
@@ -2501,6 +2521,7 @@ func (c *ColabOneController) configureRemote(ctx context.Context, endpoint strin
 			if st := c.instanceStates[targetEP]; st != nil {
 				st.LastConfig = now
 			}
+			c.clearEndpointConfigBackoffLocked(targetEP)
 		}
 	}
 	c.mu.Unlock()
@@ -3939,6 +3960,7 @@ func (c *ColabOneController) refreshRemoteFastStatus(ctx context.Context, endpoi
 		c.mu.Unlock()
 		return true, nil
 	}
+	c.clearEndpointLivenessFailuresLocked(target)
 	entry := c.ensureInstanceStateLocked(target)
 	entry.Runtime = deepCopyMap(rt)
 	pendingLogs = c.updateWithSessionsLocked(map[string]any{
@@ -4062,6 +4084,7 @@ func (c *ColabOneController) refreshRemote(ctx context.Context, endpoint string,
 		return state, nil
 	}
 	if target != "" && curStillOwned {
+		c.clearEndpointLivenessFailuresLocked(target)
 		entry := c.ensureInstanceStateLocked(target)
 		prevRT := deepCopyMap(entry.Runtime)
 		prevOutputs := deepCopySlice(entry.ComfyOutputs)
@@ -5450,12 +5473,17 @@ func (c *ColabOneController) startWithOptions(ctx context.Context, createNew boo
 		for _, st := range c.instanceStates {
 			st.LastConfig = 0
 		}
+		c.clearAllConfigBackoffsLocked()
 		c.mu.Unlock()
 	}
 	fallbackActiveEP := c.activeEndpoint()
 	c.mu.Lock()
 	readyRT := c.runtimeForEndpointLocked(targetEP)
 	allocatedEP := firstNonEmpty(asString(readyRT["id"]), allocatedInfoEP, fallbackActiveEP)
+	if allocatedEP != "" {
+		c.clearEndpointLivenessFailuresLocked(allocatedEP)
+		c.clearEndpointConfigBackoffLocked(allocatedEP)
+	}
 	allocatedLoc := deepCopyMap(asMap(readyRT["location"]))
 	if len(allocatedLoc) == 0 {
 		allocatedLoc = deepCopyMap(asMap(remoteInfo["location"]))
@@ -5692,6 +5720,7 @@ func (c *ColabOneController) releaseEndpointWithOptions(ctx context.Context, for
 		c.clearShareReleaseOverride(target)
 		c.mu.Lock()
 		delete(c.instanceStates, target)
+		delete(c.monitorHealth, target)
 		delete(c.upgradeAttempted, target)
 		c.pruneNotifiedTasksForEndpointLocked(target, nil)
 		c.mu.Unlock()
@@ -5717,6 +5746,7 @@ func (c *ColabOneController) releaseEndpointWithOptions(ctx context.Context, for
 		c.remoteWorkflowVersions = make(map[string]float64)
 		c.taskActivity = make(map[string]taskActivitySig)
 		c.taskLogCursor = make(map[string]int64)
+		clear(c.monitorHealth)
 		clear(c.autoReleaseTasks)
 		clear(c.notifiedTasks)
 		pendingLogs := c.updateLocked(map[string]any{
@@ -7165,6 +7195,7 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 	for _, st := range c.instanceStates {
 		st.LastConfig = 0
 	}
+	c.clearAllConfigBackoffsLocked()
 	c.mu.Unlock()
 
 	sessionsMap := c.vaultSessions()
@@ -7186,7 +7217,9 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 				if _, owned := c.vaultSessions()[ep]; !owned {
 					continue
 				}
-				pushed, err := c.configureRemote(c.rootCtx, ep, true)
+				cfgCtx, cfgCancel := context.WithTimeout(c.rootCtx, colabOneBackgroundConfigureTimeout)
+				pushed, err := c.configureRemote(cfgCtx, ep, true)
+				cfgCancel()
 				if err != nil || !pushed {
 					continue
 				}
@@ -7231,23 +7264,50 @@ func (c *ColabOneController) SendActivity(ctx context.Context) {
 
 	now := nowUnixFloat()
 	c.mu.Lock()
-	proto, _ := asInt(asMap(c.data["runtime"])["protocol"])
-	if c.opBusy.Load() || !c.pendingTouch || now-c.lastTouch < 5 || proto < 2 {
+	rt := asMap(c.data["runtime"])
+	proto, _ := asInt(rt["protocol"])
+	activeEP := asString(rt["id"])
+	releaseMode, _, _, _ := c.releasePolicyForEndpointLocked(activeEP)
+	remoteMode := asString(rt["release_mode"])
+	supportsReleaseModes := runtimeSupportsCapability(rt, "idle_release_modes")
+	if supportsReleaseModes &&
+		releaseMode != COLABONE_RELEASE_MODE_IDLE &&
+		remoteMode != "" &&
+		remoteMode != COLABONE_RELEASE_MODE_IDLE {
+		// Idle timer is confirmed disabled on remote ("never" or "cu_limit"): skip unnecessary activity RPC.
+		c.pendingTouch = false
+		c.mu.Unlock()
+		return
+	}
+	if c.opBusy.Load() ||
+		!c.pendingTouch ||
+		now-c.lastTouch < 5 ||
+		(c.lastTouchAttempt > 0 && now-c.lastTouchAttempt < colabOneActivityErrorBackoffSeconds) ||
+		proto < 2 {
 		c.mu.Unlock()
 		return
 	}
 	c.pendingTouch = false
+	c.lastTouchAttempt = now
 	c.mu.Unlock()
 
-	if _, err := c.remote(ctx, "POST", "activity", map[string]any{}, "", 0); err != nil {
+	if ctx == nil {
+		ctx = c.rootCtx
+	}
+	actCtx, actCancel := context.WithTimeout(ctx, colabOneActivityTimeout)
+	_, err := c.remote(actCtx, "POST", "activity", map[string]any{}, "", colabOneActivityTimeout)
+	actCancel()
+	if err != nil {
 		// A failed activity signal must not masquerade as a reset countdown.
 		c.mu.Lock()
 		c.pendingTouch = true
+		c.lastTouchAttempt = nowUnixFloat()
 		c.mu.Unlock()
 		return
 	}
 	c.mu.Lock()
 	c.lastTouch = nowUnixFloat()
+	c.lastTouchAttempt = 0
 	c.mu.Unlock()
 }
 

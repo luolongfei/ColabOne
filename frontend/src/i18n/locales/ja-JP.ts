@@ -644,6 +644,10 @@ export const jaJPMessages: ColabOneMessages = {
   "device.stopAllCount": "すべて停止（{count} 台）",
   "device.stopInstance": "インスタンスを停止",
   "device.stopRemoteInstance": "リモートインスタンスを停止",
+  "device.disconnectedBannerTitle": "制御接続が一時的に中断しました。バックグラウンドで自動再接続しています…",
+  "device.disconnectedBannerDesc": "リモート GPU インスタンスと実行中のタスクはクラウド上で継続しており、再接続後に状態が自動同期されます。",
+  "device.reconnectNow": "今すぐ再接続",
+  "device.toastReconnecting": "再接続チェックを実行しました",
   "device.cancelAllocation": "割り当てをキャンセル",
   "device.cancellingAllocation": "キャンセル中…",
   "device.cancelAllocationTooltip":

@@ -644,6 +644,10 @@ export const koKRMessages: ColabOneMessages = {
   "device.stopAllCount": "모두 중지 ({count}대)",
   "device.stopInstance": "인스턴스 중지",
   "device.stopRemoteInstance": "원격 인스턴스 중지",
+  "device.disconnectedBannerTitle": "제어 연결이 일시적으로 끊어져 백그라운드에서 자동 재연결 중입니다…",
+  "device.disconnectedBannerDesc": "원격 GPU 인스턴스와 진행 중인 작업은 클라우드에서 계속 실행되며, 연결이 복구되면 상태가 자동으로 동기화됩니다.",
+  "device.reconnectNow": "지금 재연결",
+  "device.toastReconnecting": "재연결 확인을 요청했습니다",
   "device.cancelAllocation": "할당 취소",
   "device.cancellingAllocation": "취소 중…",
   "device.cancelAllocationTooltip":

@@ -70,6 +70,13 @@ const (
 
 	// COLABONE_ASSIGN_BACKOFF_MAX is the maximum capped exponential backoff delay (60s).
 	COLABONE_ASSIGN_BACKOFF_MAX = 60 * time.Second
+
+	// colabOneInlineRPCBodyMaxBytes is the maximum raw JSON RPC body carried inline
+	// inside a Jupyter execute_request instead of uploading an ephemeral file via
+	// Jupyter Contents API (/api/contents/content/colabone-rpc-*.json).
+	// Keeping small control-plane payloads off /content prevents heavy data-plane
+	// disk writeback from blocking single-threaded Jupyter Tornado handlers.
+	colabOneInlineRPCBodyMaxBytes = 64 * 1024
 )
 
 // AssignRetryDelayForAttempt computes the capped exponential-backoff delay for zero-based retryIndex:
@@ -2043,6 +2050,15 @@ func (p *ColabOneProvider) executeLocked(
 	}
 
 	rt := slot.getRuntime()
+	if rt != nil {
+		if probe, ok := rt.(interface{ IsConnected() bool }); ok && !probe.IsConnected() {
+			// Background ping/reader already noticed a dropped idle WebSocket;
+			// recycle the dead client before sending any request so neither
+			// heartbeats nor non-idempotent mutations fail prior to transmission.
+			p.closeKernelSlotLocked(slot)
+			rt = nil
+		}
+	}
 	needStart := false
 	if rt == nil {
 		rt = p.kernelFactory(KernelOptions{
@@ -3814,6 +3830,7 @@ func (p *ColabOneProvider) RPC(
 
 	upperMethod := strings.ToUpper(strings.TrimSpace(method))
 	idempotent := upperMethod == http.MethodGet ||
+		path == "activity" ||
 		path == "drive/connect" ||
 		path == "drive/sync" ||
 		path == "configure"
@@ -3841,12 +3858,19 @@ func (p *ColabOneProvider) RPC(
 	uploadTimeout := time.Duration(uploadSec) * time.Second
 
 	var bodyBytes []byte
+	var inlineBodyB64 string
+	useFileUpload := false
 	if body != nil {
 		bodyBytes, err = marshalJSONNoEscapeHTML(body)
 		if err != nil {
 			return nil, err
 		}
 		reqBytes = int64(len(bodyBytes))
+		if len(bodyBytes) <= colabOneInlineRPCBodyMaxBytes {
+			inlineBodyB64 = base64.StdEncoding.EncodeToString(bodyBytes)
+		} else {
+			useFileUpload = true
+		}
 	}
 
 	targetEP := session.Endpoint
@@ -3871,9 +3895,10 @@ func (p *ColabOneProvider) RPC(
 			return nil, errors.New("请先启动远端 GPU")
 		}
 
-		// Phase 1 (unlocked): pre-refresh proxy token when expiring within
-		// max(60s, attemptUploadTimeout+30s) and upload ephemeral JSON body BEFORE
-		// acquiring slot.mu.
+		// Phase 1 (unlocked): pre-refresh proxy token before uploading/executing
+		// and upload large ephemeral JSON bodies (> colabOneInlineRPCBodyMaxBytes)
+		// BEFORE acquiring slot.mu. Small control-plane payloads stay inline in the
+		// execute_request to avoid Jupyter Contents API /content disk stalls.
 		attemptUploadTimeout := uploadTimeout
 		if dl, ok := ctx.Deadline(); ok {
 			rem := time.Until(dl)
@@ -3884,7 +3909,10 @@ func (p *ColabOneProvider) RPC(
 				attemptUploadTimeout = rem
 			}
 		}
-		attemptPreRefreshMargin := max(60*time.Second, attemptUploadTimeout+30*time.Second)
+		attemptPreRefreshMargin := 60 * time.Second
+		if useFileUpload {
+			attemptPreRefreshMargin = max(60*time.Second, attemptUploadTimeout+30*time.Second)
+		}
 
 		session, err = p.session(ctx, false, targetEP, false, nil)
 		if err != nil {
@@ -3910,7 +3938,7 @@ func (p *ColabOneProvider) RPC(
 
 		requestPath := ""
 		remoteRel := ""
-		if body != nil {
+		if useFileUpload {
 			if dl, ok := ctx.Deadline(); ok {
 				rem := time.Until(dl)
 				if rem <= 0 {
@@ -4050,7 +4078,7 @@ func (p *ColabOneProvider) RPC(
 			}
 		}
 
-		code := buildRPCCode(requestPath, path, method, attemptHTTPTimeoutSec)
+		code := buildRPCCode(requestPath, inlineBodyB64, path, method, attemptHTTPTimeoutSec)
 		outputs, execErr := p.executeLocked(ctx, slot, session, code, ExecuteOptions{
 			Timeout:    attemptExecTimeout,
 			AllowStdin: false,
@@ -4157,11 +4185,12 @@ func (p *ColabOneProvider) RPC(
 	return nil, errors.New("Colab 控制连接没有返回结果，请检查网络后重试")
 }
 
-func buildRPCCode(requestPath, apiPath, method string, httpTimeoutSec int) string {
+func buildRPCCode(requestPath, inlineBodyB64, apiPath, method string, httpTimeoutSec int) string {
 	return fmt.Sprintf(`
-import json as _co_json, threading as _co_thr, urllib.request as _co_http
+import base64 as _co_b64, json as _co_json, threading as _co_thr, urllib.request as _co_http
 from pathlib import Path as _co_Path
 _co_file = %s
+_co_inline = %s
 _co_box = {}
 def _co_load_token(_force=False):
     global _co_boot_token_cache
@@ -4173,7 +4202,7 @@ def _co_load_token(_force=False):
     _co_boot_token_cache = _tok
     return _tok
 try:
-    _co_body = _co_Path(_co_file).read_bytes() if _co_file else None
+    _co_body = _co_Path(_co_file).read_bytes() if _co_file else (_co_b64.b64decode(_co_inline) if _co_inline else None)
     _co_url = 'http://127.0.0.1:7860/api/v1/' + %s
     _co_method = %s
     if '_co_rpc_opener' not in globals():
@@ -4216,7 +4245,7 @@ try:
     print('COLABONE_RPC=' + _co_json.dumps(_co_result, ensure_ascii=False), flush=True)
 finally:
     if _co_file: _co_Path(_co_file).unlink(missing_ok=True)
-`, pyStringLiteral(requestPath), pyStringLiteral(apiPath), pyStringLiteral(method), httpTimeoutSec)
+`, pyStringLiteral(requestPath), pyStringLiteral(inlineBodyB64), pyStringLiteral(apiPath), pyStringLiteral(method), httpTimeoutSec)
 }
 
 // ---------------------------------------------------------------------------
@@ -4313,18 +4342,65 @@ func (p *ColabOneProvider) Heartbeat(ctx context.Context, endpoint string) error
 	alreadyProbed := p.locProbed[session.Endpoint]
 	p.stateMu.Unlock()
 
+	// Idempotent heartbeat probe helper: self-heals once on a dropped WebSocket or
+	// rotated proxy token (401/403) before surfacing a connectivity error.
+	execHeartbeatProbe := func(code string) ([]KernelOutput, bool, error) {
+		for attempt := 0; attempt < 2; attempt++ {
+			outputs, execErr := p.executeLocked(ctx, slot, session, code, ExecuteOptions{
+				Timeout:    30 * time.Second,
+				AllowStdin: false,
+			})
+			if execErr == nil {
+				return outputs, false, nil
+			}
+			if p.closed.Load() {
+				return nil, false, ErrProviderClosed
+			}
+			if slot.evicted || slot.clearing.Load() {
+				return nil, true, nil
+			}
+			status := httpStatusCode(execErr)
+			shouldRetry := attempt == 0 &&
+				ctx.Err() == nil &&
+				!errors.Is(execErr, context.DeadlineExceeded) &&
+				(isTransientWSError(execErr) || status == 401 || status == 403)
+			if !shouldRetry {
+				return nil, false, execErr
+			}
+			p.closeKernelSlotLocked(slot)
+			needsTokenRefresh := status == 401 || status == 403 ||
+				session.TokenExpiresAt == nil ||
+				!session.TokenExpiresAt.After(p.now().Add(60*time.Second))
+			if needsTokenRefresh {
+				refreshedSess, refreshErr := p.session(ctx, true, session.Endpoint, true, slot)
+				if refreshErr != nil {
+					if p.closed.Load() {
+						return nil, false, ErrProviderClosed
+					}
+					return nil, false, refreshErr
+				}
+				if refreshedSess == nil {
+					return nil, true, nil
+				}
+				session = refreshedSess
+			}
+		}
+		return nil, false, errors.New("Colab 控制连接没有返回结果，请检查网络后重试")
+	}
+
 	var discoveredLoc map[string]any
 	ranKernelCheck := false
 	if len(rem) > 0 && isEmptyLocation(rem["location"]) && !alreadyProbed {
 		loc := p.inferLocationFromEndpoint(session.Endpoint, session.URL)
 		if len(loc) == 0 {
-			outputs, execErr := p.executeLocked(ctx, slot, session, vmLocationProbeCode, ExecuteOptions{
-				Timeout:    30 * time.Second,
-				AllowStdin: false,
-			})
+			outputs, sessionGone, execErr := execHeartbeatProbe(vmLocationProbeCode)
 			if execErr != nil {
 				slot.mu.Unlock()
 				return execErr
+			}
+			if sessionGone {
+				slot.mu.Unlock()
+				return nil
 			}
 			ranKernelCheck = true
 			stdoutCombined := combineStdout(outputs)
@@ -4354,12 +4430,14 @@ func (p *ColabOneProvider) Heartbeat(ctx context.Context, endpoint string) error
 		}
 	}
 	if !ranKernelCheck {
-		if _, execErr := p.executeLocked(ctx, slot, session, "pass", ExecuteOptions{
-			Timeout:    30 * time.Second,
-			AllowStdin: false,
-		}); execErr != nil {
+		_, sessionGone, execErr := execHeartbeatProbe("pass")
+		if execErr != nil {
 			slot.mu.Unlock()
 			return execErr
+		}
+		if sessionGone {
+			slot.mu.Unlock()
+			return nil
 		}
 	}
 	slot.mu.Unlock()

@@ -1270,7 +1270,7 @@ class ColabOneRuntime:
                 detected["zone"] = existing_zone
             self.location = detected
             try:
-                atomic_json(self.root / "location.json", detected)
+                atomic_json(self.root / "location.json", detected, sync=False)
             except OSError:
                 pass
             return copy.deepcopy(self.location)
@@ -1352,6 +1352,7 @@ class ColabOneRuntime:
             atomic_json(
                 self.root / "models.json",
                 [x.model_dump() for x in self.models.values()],
+                sync=False,
             )
             self._mark_dirty("models")
         return m.model_dump() | {"api_id": resolve_colabone_api_model_id(m)}
@@ -1373,6 +1374,7 @@ class ColabOneRuntime:
             atomic_json(
                 self.root / "models.json",
                 [x.model_dump() for x in self.models.values()],
+                sync=False,
             )
             self._mark_dirty("models")
         return updated.model_dump() | {"api_id": resolve_colabone_api_model_id(updated)}

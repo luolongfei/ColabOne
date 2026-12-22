@@ -2336,6 +2336,16 @@ func TestProxyRefreshInFlightCannotResurrectReleasedSession(t *testing.T) {
 // 7. RPC Tunnel, Token Pre-Refresh, Idempotent Retry & Ephemeral Cleanup Tests
 // ---------------------------------------------------------------------------
 
+func largeRPCBody(extra map[string]any) map[string]any {
+	out := map[string]any{
+		"blob": strings.Repeat("x", colabOneInlineRPCBodyMaxBytes+1024),
+	}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
+}
+
 func TestRPCRefreshesExpiredProxyBeforeSendingMutation(t *testing.T) {
 	vault := newMemoryVault()
 	expired := time.Now().Add(-time.Second)
@@ -2377,7 +2387,7 @@ func TestRPCRefreshesExpiredProxyBeforeSendingMutation(t *testing.T) {
 		TokenExpiresAt: &expired,
 	}, true)
 
-	val, err := p.RPC(context.Background(), "POST", "unload", map[string]any{"force": true}, "", 75*time.Second)
+	val, err := p.RPC(context.Background(), "POST", "unload", largeRPCBody(map[string]any{"force": true}), "", 75*time.Second)
 	if err != nil {
 		t.Fatalf("RPC failed: %v", err)
 	}
@@ -2433,10 +2443,10 @@ func TestRPCRetriesIdempotentOnTransientDisconnectOnlyAndCleansEphemeralFile(t *
 		t.Fatalf("unexpected idempotent RPC result: res=%#v calls=%d timeout=%v", res, execCalls, seenTimeout)
 	}
 
-	// Non-idempotent mutation must NOT retry and must clean up ephemeral uploaded body file!
+	// Non-idempotent large-body mutation must NOT retry and must clean up ephemeral uploaded body file!
 	execCalls = 0
 	failAll = true
-	_, err = p.RPC(context.Background(), "POST", "models/m1/download", map[string]any{"id": "m1"}, "", 75*time.Second)
+	_, err = p.RPC(context.Background(), "POST", "models/m1/download", largeRPCBody(map[string]any{"id": "m1"}), "", 75*time.Second)
 	if err == nil || !strings.Contains(err.Error(), "Connection was lost") {
 		t.Fatalf("expected Connection was lost error, got %v", err)
 	}
@@ -5669,7 +5679,7 @@ func TestRPCDeleteRemoteFileSkippedOnCloseAndBoundedTimeout(t *testing.T) {
 
 		errCh := make(chan error, 1)
 		go func() {
-			_, err := p.RPC(context.Background(), "POST", "models/start", map[string]any{"id": "m1"}, "ep-rpc-close", 30*time.Second)
+			_, err := p.RPC(context.Background(), "POST", "models/start", largeRPCBody(map[string]any{"id": "m1"}), "ep-rpc-close", 30*time.Second)
 			errCh <- err
 		}()
 
@@ -5737,7 +5747,7 @@ func TestRPCDeleteRemoteFileSkippedOnCloseAndBoundedTimeout(t *testing.T) {
 
 		errCh := make(chan error, 1)
 		go func() {
-			_, err := p.RPC(context.Background(), "POST", "models/start", map[string]any{"id": "m1"}, "ep-rpc-del-timeout", 30*time.Second)
+			_, err := p.RPC(context.Background(), "POST", "models/start", largeRPCBody(map[string]any{"id": "m1"}), "ep-rpc-del-timeout", 30*time.Second)
 			errCh <- err
 		}()
 
@@ -6363,7 +6373,7 @@ func TestClearPerSlotClearingDekkerGuardAndAbortedWSNotTransient(t *testing.T) {
 
 		rpcErrCh := make(chan error, 1)
 		go func() {
-			_, err := p.RPC(context.Background(), "POST", "models/start", map[string]any{"id": "m1"}, "ep-pre-exec-upload", 30*time.Second)
+			_, err := p.RPC(context.Background(), "POST", "models/start", largeRPCBody(map[string]any{"id": "m1"}), "ep-pre-exec-upload", 30*time.Second)
 			rpcErrCh <- err
 		}()
 
@@ -6607,7 +6617,7 @@ func TestRPCPhase2FailurePathsCleanUpEphemeralFile(t *testing.T) {
 
 		errCh := make(chan error, 1)
 		go func() {
-			_, err := p.RPC(context.Background(), "POST", "comfyui/run", map[string]any{"workflow_id": "wf1"}, "ep-replaced", 30*time.Second)
+			_, err := p.RPC(context.Background(), "POST", "comfyui/run", largeRPCBody(map[string]any{"workflow_id": "wf1"}), "ep-replaced", 30*time.Second)
 			errCh <- err
 		}()
 
@@ -6691,7 +6701,7 @@ func TestRPCPhase2FailurePathsCleanUpEphemeralFile(t *testing.T) {
 			TokenExpiresAt: &exp,
 		}, true)
 
-		_, err := p.RPC(context.Background(), "POST", "comfyui/run", map[string]any{"workflow_id": "wf1"}, "ep-sess-nil", 30*time.Second)
+		_, err := p.RPC(context.Background(), "POST", "comfyui/run", largeRPCBody(map[string]any{"workflow_id": "wf1"}), "ep-sess-nil", 30*time.Second)
 		if err == nil || !strings.Contains(err.Error(), "请先启动远端 GPU") {
 			t.Fatalf("expected missing GPU error when session vanished, got %v", err)
 		}
@@ -6759,7 +6769,7 @@ func TestRPCPhase2FailurePathsCleanUpEphemeralFile(t *testing.T) {
 			TokenExpiresAt: &exp,
 		}, true)
 
-		_, err := p.RPC(context.Background(), "POST", "comfyui/run", map[string]any{"workflow_id": "wf1"}, "ep-refresh-fail", 30*time.Second)
+		_, err := p.RPC(context.Background(), "POST", "comfyui/run", largeRPCBody(map[string]any{"workflow_id": "wf1"}), "ep-refresh-fail", 30*time.Second)
 		if err == nil || !strings.Contains(err.Error(), "proxy refresh unavailable") {
 			t.Fatalf("expected proxy refresh error, got %v", err)
 		}
@@ -6805,8 +6815,8 @@ func TestRPCMissingMarkerCleansUpUploadedFileAndClampsContextDeadline(t *testing
 			TokenExpiresAt: &exp,
 		}, true)
 
-		// Idempotent POST configure retries once and must clean up BOTH uploaded request files.
-		_, err := p.RPC(context.Background(), "POST", "configure", map[string]any{"idle_minutes": 30}, "ep-missing-marker", 30*time.Second)
+		// Idempotent large-body POST configure retries once and must clean up BOTH uploaded request files.
+		_, err := p.RPC(context.Background(), "POST", "configure", largeRPCBody(map[string]any{"idle_minutes": 30}), "ep-missing-marker", 30*time.Second)
 		if err == nil || !strings.Contains(err.Error(), "Colab 控制连接没有返回结果") {
 			t.Fatalf("expected missing marker error, got %v", err)
 		}
@@ -6848,7 +6858,7 @@ func TestRPCMissingMarkerCleansUpUploadedFileAndClampsContextDeadline(t *testing
 			TokenExpiresAt: &exp,
 		}, true)
 
-		_, err := p.RPC(context.Background(), "POST", "models/m1/load", map[string]any{"id": "m1"}, "ep-missing-nonidemp", 30*time.Second)
+		_, err := p.RPC(context.Background(), "POST", "models/m1/load", largeRPCBody(map[string]any{"id": "m1"}), "ep-missing-nonidemp", 30*time.Second)
 		if err == nil || !strings.Contains(err.Error(), "Colab 控制连接没有返回结果") {
 			t.Fatalf("expected missing marker error, got %v", err)
 		}
@@ -6897,7 +6907,7 @@ func TestRPCMissingMarkerCleansUpUploadedFileAndClampsContextDeadline(t *testing
 
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		val, err := p.RPC(ctx, "POST", "models/m1/load", map[string]any{"id": "m1"}, "ep-clamp", 120*time.Second)
+		val, err := p.RPC(ctx, "POST", "models/m1/load", largeRPCBody(map[string]any{"id": "m1"}), "ep-clamp", 120*time.Second)
 		if err != nil {
 			t.Fatalf("RPC failed: %v", err)
 		}
@@ -6934,7 +6944,7 @@ func TestProviderReadyWithNilContextDoesNotPanic(t *testing.T) {
 }
 
 func TestBuildRPCCodeCachesBootTokenAndRefreshesOn401(t *testing.T) {
-	code := buildRPCCode("", "status?fast=1", "GET", 12)
+	code := buildRPCCode("", "", "status?fast=1", "GET", 12)
 	for _, want := range []string{
 		"_co_boot_token_cache",
 		"_co_rpc_opener",
@@ -6951,4 +6961,261 @@ func TestBuildRPCCodeCachesBootTokenAndRefreshesOn401(t *testing.T) {
 	if strings.Count(code, "colabone-boot.json") != 1 {
 		t.Fatalf("expected single cached boot token read site in RPC code, got:\n%s", code)
 	}
+}
+
+type probeableFakeKernel struct {
+	*fakeKernel
+	connected atomic.Bool
+}
+
+func (k *probeableFakeKernel) IsConnected() bool {
+	return k.connected.Load()
+}
+
+func TestRPCInlinesSmallPayloadsWithoutContentsUpload(t *testing.T) {
+	vault := newMemoryVault()
+	exp := time.Now().Add(time.Hour)
+	contents := &fakeContents{}
+	var seenCodes []string
+	var execCount atomic.Int32
+
+	p := NewColabOneProvider(ColabOneProviderConfig{
+		Vault:    vault,
+		Contents: contents,
+		KernelFactory: func(opts KernelOptions) KernelClient {
+			fk := newFakeKernel(opts)
+			fk.executeFn = func(ctx context.Context, code string, eo ExecuteOptions) ([]KernelOutput, error) {
+				n := execCount.Add(1)
+				seenCodes = append(seenCodes, code)
+				if n == 2 {
+					// Simulate transient WS drop on idempotent POST activity -> must retry once cleanly!
+					return nil, jupyterws.ErrKernelDisconnected
+				}
+				return []KernelOutput{{Text: `COLABONE_RPC={"ok":true,"value":{"inline":true}}` + "\n"}}, nil
+			}
+			return fk
+		},
+	})
+	_ = p.SaveSession(&ColabOneSessionState{
+		Endpoint:       "ep-inline",
+		Token:          "tok-valid",
+		URL:            "https://inline.invalid",
+		TokenExpiresAt: &exp,
+	}, true)
+
+	// 1) Small POST configure stays inline: zero Contents API UploadBytes/DeleteFile calls.
+	val, err := p.RPC(context.Background(), "POST", "configure", map[string]any{"release_mode": "never", "idle_minutes": 0}, "ep-inline", 30*time.Second)
+	if err != nil {
+		t.Fatalf("inline configure RPC failed: %v", err)
+	}
+	if val.(map[string]any)["inline"] != true {
+		t.Fatalf("unexpected inline configure result: %#v", val)
+	}
+	if len(contents.uploads) != 0 || len(contents.deletes) != 0 {
+		t.Fatalf("small RPC must NOT use Contents API: uploads=%d deletes=%d", len(contents.uploads), len(contents.deletes))
+	}
+	if len(seenCodes) != 1 || !strings.Contains(seenCodes[0], `_co_file = ""`) || !strings.Contains(seenCodes[0], `_co_b64.b64decode(_co_inline)`) {
+		t.Fatalf("expected inline base64 body in generated RPC code: %s", seenCodes[0])
+	}
+
+	// 2) POST activity is idempotent, inline, and retries once on transient WS drop.
+	val, err = p.RPC(context.Background(), "POST", "activity", map[string]any{}, "ep-inline", 10*time.Second)
+	if err != nil {
+		t.Fatalf("idempotent inline activity RPC failed: %v", err)
+	}
+	if val.(map[string]any)["inline"] != true {
+		t.Fatalf("unexpected activity result: %#v", val)
+	}
+	if execCount.Load() != 3 {
+		t.Fatalf("expected activity to retry once after transient WS drop (total exec=3), got %d", execCount.Load())
+	}
+	if len(contents.uploads) != 0 || len(contents.deletes) != 0 {
+		t.Fatalf("activity RPC must NOT use Contents API: uploads=%d deletes=%d", len(contents.uploads), len(contents.deletes))
+	}
+}
+
+func TestExecuteLockedRecyclesDisconnectedCachedKernelBeforeTransmit(t *testing.T) {
+	vault := newMemoryVault()
+	exp := time.Now().Add(time.Hour)
+	var kernels []*probeableFakeKernel
+
+	p := NewColabOneProvider(ColabOneProviderConfig{
+		Vault: vault,
+		KernelFactory: func(opts KernelOptions) KernelClient {
+			pk := &probeableFakeKernel{fakeKernel: newFakeKernel(opts)}
+			pk.startFn = func(ctx context.Context) error {
+				pk.connected.Store(true)
+				return nil
+			}
+			pk.executeFn = func(ctx context.Context, code string, eo ExecuteOptions) ([]KernelOutput, error) {
+				if !pk.connected.Load() {
+					return nil, jupyterws.ErrKernelDisconnected
+				}
+				return []KernelOutput{{Text: `COLABONE_RPC={"ok":true,"value":{"ok":true}}` + "\n"}}, nil
+			}
+			kernels = append(kernels, pk)
+			return pk
+		},
+	})
+	_ = p.SaveSession(&ColabOneSessionState{
+		Endpoint:       "ep-recycle",
+		Token:          "tok-valid",
+		URL:            "https://recycle.invalid",
+		TokenExpiresAt: &exp,
+	}, true)
+
+	// First RPC opens kernel #1.
+	if _, err := p.RPC(context.Background(), "GET", "snapshot", nil, "ep-recycle", 30*time.Second); err != nil {
+		t.Fatalf("initial snapshot failed: %v", err)
+	}
+	if len(kernels) != 1 {
+		t.Fatalf("expected 1 kernel client, got %d", len(kernels))
+	}
+
+	// Simulate background WS drop (e.g., proxy idle close / ping failure) before next non-idempotent POST.
+	kernels[0].connected.Store(false)
+
+	// Non-idempotent POST must recycle the dead client BEFORE calling ExecuteCode, succeeding on first try!
+	if _, err := p.RPC(context.Background(), "POST", "models/m1/load", map[string]any{"id": "m1"}, "ep-recycle", 30*time.Second); err != nil {
+		t.Fatalf("non-idempotent POST failed despite dead WS being detectable before transmit: %v", err)
+	}
+	if len(kernels) != 2 {
+		t.Fatalf("expected dead cached kernel recycled into client #2, got %d clients", len(kernels))
+	}
+	if !reflect.DeepEqual(kernels[0].stopCalls, []bool{false}) {
+		t.Fatalf("expected dead kernel closed without shutting down remote kernel, got stopCalls=%v", kernels[0].stopCalls)
+	}
+}
+
+func TestHeartbeatSelfHealsOnceOnTransientWSAnd401TokenRotation(t *testing.T) {
+	t.Run("TransientWSRetriesOnceAndSucceeds", func(t *testing.T) {
+		vault := newMemoryVault()
+		exp := time.Now().Add(time.Hour)
+		client := &fakeColabClient{
+			listFn: func(ctx context.Context) ([]ListedAssignment, error) {
+				return []ListedAssignment{{
+					Endpoint:         "ep-hb-ws",
+					RuntimeProxyInfo: &RuntimeProxyInfo{URL: "https://hb-ws.invalid", Token: "tok-1", ExpiresAt: exp},
+				}}, nil
+			},
+		}
+		var execCalls atomic.Int32
+		p := NewColabOneProvider(ColabOneProviderConfig{
+			Vault:         vault,
+			ClientFactory: func(string) (ColabClient, error) { return client, nil },
+			KernelFactory: func(opts KernelOptions) KernelClient {
+				fk := newFakeKernel(opts)
+				fk.executeFn = func(ctx context.Context, code string, eo ExecuteOptions) ([]KernelOutput, error) {
+					if execCalls.Add(1) == 1 {
+						return nil, jupyterws.ErrKernelDisconnected
+					}
+					return nil, nil
+				}
+				return fk
+			},
+		})
+		_ = p.SaveSession(&ColabOneSessionState{
+			Endpoint:       "ep-hb-ws",
+			Token:          "tok-1",
+			URL:            "https://hb-ws.invalid",
+			TokenExpiresAt: &exp,
+		}, true)
+		_ = p.SaveRemote(map[string]any{"endpoint": "ep-hb-ws", "location": map[string]any{"country": "US"}}, true)
+
+		if err := p.Heartbeat(context.Background(), "ep-hb-ws"); err != nil {
+			t.Fatalf("expected Heartbeat to self-heal after transient WS disconnect, got %v", err)
+		}
+		if execCalls.Load() != 2 {
+			t.Fatalf("expected 2 Heartbeat exec attempts, got %d", execCalls.Load())
+		}
+	})
+
+	t.Run("HTTP401RotatesProxyTokenAndSucceeds", func(t *testing.T) {
+		vault := newMemoryVault()
+		exp := time.Now().Add(time.Hour)
+		var listCalls atomic.Int32
+		client := &fakeColabClient{
+			listFn: func(ctx context.Context) ([]ListedAssignment, error) {
+				tok := "tok-old"
+				if listCalls.Add(1) >= 2 {
+					tok = "tok-rotated"
+				}
+				return []ListedAssignment{{
+					Endpoint:         "ep-hb-401",
+					RuntimeProxyInfo: &RuntimeProxyInfo{URL: "https://hb-401.invalid", Token: tok, ExpiresAt: exp},
+				}}, nil
+			},
+		}
+		var seenTokens []string
+		p := NewColabOneProvider(ColabOneProviderConfig{
+			Vault:         vault,
+			ClientFactory: func(string) (ColabClient, error) { return client, nil },
+			KernelFactory: func(opts KernelOptions) KernelClient {
+				fk := newFakeKernel(opts)
+				fk.executeFn = func(ctx context.Context, code string, eo ExecuteOptions) ([]KernelOutput, error) {
+					seenTokens = append(seenTokens, opts.ProxyToken)
+					if opts.ProxyToken != "tok-rotated" {
+						return nil, &ColabRequestError{StatusCode: 401, Method: "GET", Reason: "Unauthorized"}
+					}
+					return nil, nil
+				}
+				return fk
+			},
+		})
+		_ = p.SaveSession(&ColabOneSessionState{
+			Endpoint:       "ep-hb-401",
+			Token:          "tok-old",
+			URL:            "https://hb-401.invalid",
+			TokenExpiresAt: &exp,
+		}, true)
+		_ = p.SaveRemote(map[string]any{"endpoint": "ep-hb-401", "location": map[string]any{"country": "US"}}, true)
+
+		if err := p.Heartbeat(context.Background(), "ep-hb-401"); err != nil {
+			t.Fatalf("expected Heartbeat to rotate token on 401 and succeed, got %v", err)
+		}
+		if !reflect.DeepEqual(seenTokens, []string{"tok-old", "tok-rotated"}) {
+			t.Fatalf("unexpected token sequence in Heartbeat 401 recovery: %v", seenTokens)
+		}
+	})
+
+	t.Run("TimeoutDoesNotRetry", func(t *testing.T) {
+		vault := newMemoryVault()
+		exp := time.Now().Add(time.Hour)
+		client := &fakeColabClient{
+			listFn: func(ctx context.Context) ([]ListedAssignment, error) {
+				return []ListedAssignment{{
+					Endpoint:         "ep-hb-to",
+					RuntimeProxyInfo: &RuntimeProxyInfo{URL: "https://hb-to.invalid", Token: "tok-1", ExpiresAt: exp},
+				}}, nil
+			},
+		}
+		var execCalls atomic.Int32
+		p := NewColabOneProvider(ColabOneProviderConfig{
+			Vault:         vault,
+			ClientFactory: func(string) (ColabClient, error) { return client, nil },
+			KernelFactory: func(opts KernelOptions) KernelClient {
+				fk := newFakeKernel(opts)
+				fk.executeFn = func(ctx context.Context, code string, eo ExecuteOptions) ([]KernelOutput, error) {
+					execCalls.Add(1)
+					return nil, jupyterws.ErrKernelTimeout
+				}
+				return fk
+			},
+		})
+		_ = p.SaveSession(&ColabOneSessionState{
+			Endpoint:       "ep-hb-to",
+			Token:          "tok-1",
+			URL:            "https://hb-to.invalid",
+			TokenExpiresAt: &exp,
+		}, true)
+		_ = p.SaveRemote(map[string]any{"endpoint": "ep-hb-to", "location": map[string]any{"country": "US"}}, true)
+
+		err := p.Heartbeat(context.Background(), "ep-hb-to")
+		if !errors.Is(err, jupyterws.ErrKernelTimeout) {
+			t.Fatalf("expected ErrKernelTimeout, got %v", err)
+		}
+		if execCalls.Load() != 1 {
+			t.Fatalf("timeout must not retry Heartbeat immediately, got %d calls", execCalls.Load())
+		}
+	})
 }

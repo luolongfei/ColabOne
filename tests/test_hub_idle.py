@@ -648,3 +648,95 @@ def test_hub_model_files_filters_companions_dedups_mirrors_and_compound_quants()
         }
     )
     assert st_weights == ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]
+
+
+def test_configure_skips_unchanged_disk_write_and_avoids_fsync_stall(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    import common.files as files_mod
+    import server.app as app_mod
+    from server.runtime import ColabOneRuntime
+
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+    (catalog / "presets.json").write_text("[]", encoding="utf-8")
+    (catalog / "engine.json").write_text('{"tag":"test","assets":[]}', encoding="utf-8")
+    (catalog / "comfyui.json").write_text(
+        '{"repo":"https://github.com/Comfy-Org/ComfyUI.git","tag":"test","commit":"' + "a" * 40 + '","port":8188,"proxy_port":8189,"templates":[]}',
+        encoding="utf-8",
+    )
+
+    token = "test-control-token-at-least-32-chars"
+    cfg_path = tmp_path / "colabone-boot.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "root": str(tmp_path / "vm"),
+                "token": token,
+                "idle_minutes": 0,
+                "idle_countdown_seconds": 60,
+                "deadline": 0,
+                "release_mode": "never",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("COLABONE_REMOTE_CONFIG", str(cfg_path))
+
+    fsync_calls = []
+    real_fsync = files_mod.os.fsync
+    monkeypatch.setattr(files_mod.os, "fsync", lambda fd: (fsync_calls.append(fd), real_fsync(fd))[1])
+
+    write_calls = []
+    real_atomic_json = app_mod.atomic_json
+
+    def spy_atomic_json(path, data, *, sync=True):
+        write_calls.append((Path(path), sync))
+        return real_atomic_json(path, data, sync=sync)
+
+    monkeypatch.setattr(app_mod, "atomic_json", spy_atomic_json)
+
+    rt = ColabOneRuntime(tmp_path / "vm", catalog)
+    monkeypatch.setattr(rt, "gpu_info", lambda: {"name": "Tesla T4", "total_mib": 15360, "used_mib": 0})
+    headers = {"Authorization": "Bearer " + token}
+
+    with TestClient(create_colabone_app(rt, token)) as client:
+        # 1) Unchanged policy: zero disk writes and zero fsync calls, yet persisted=True.
+        r1 = client.post(
+            "/api/v1/configure",
+            json={"idle_minutes": 0, "idle_countdown_seconds": 60, "release_mode": "never", "deadline": 0},
+            headers=headers,
+        )
+        assert r1.status_code == 200
+        assert r1.json()["guard_config_persisted"] is True
+        assert write_calls == []
+        assert fsync_calls == []
+
+        # 2) Changed policy: atomic os.replace write with sync=False (no blocking fsync).
+        r2 = client.post(
+            "/api/v1/configure",
+            json={"idle_minutes": 30, "idle_countdown_seconds": 90, "release_mode": "idle", "deadline": 0},
+            headers=headers,
+        )
+        assert r2.status_code == 200
+        assert r2.json()["guard_config_persisted"] is True
+        assert write_calls == [(cfg_path, False)]
+        assert fsync_calls == []
+        persisted = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert persisted["idle_minutes"] == 30
+        assert persisted["idle_countdown_seconds"] == 90
+        assert persisted["release_mode"] == "idle"
+
+        # 3) Repeating the same policy again skips disk write completely.
+        r3 = client.post(
+            "/api/v1/configure",
+            json={"idle_minutes": 30, "idle_countdown_seconds": 90, "release_mode": "idle", "deadline": 0},
+            headers=headers,
+        )
+        assert r3.status_code == 200
+        assert r3.json()["guard_config_persisted"] is True
+        assert len(write_calls) == 1
+
+    # 4) Default atomic_json(..., sync=True) still fsyncs for durability-critical callers.
+    files_mod.atomic_json(tmp_path / "durable.json", {"ok": True})
+    assert len(fsync_calls) == 1

@@ -631,6 +631,10 @@ export const zhCNMessages = {
   "device.stopAllCount": "停止全部（{count} 个实例）",
   "device.stopInstance": "停止实例",
   "device.stopRemoteInstance": "停止远端实例",
+  "device.disconnectedBannerTitle": "控制连接暂时中断，正在后台自动重连…",
+  "device.disconnectedBannerDesc": "远端 GPU 实例及正在进行的任务会继续在云端运行，恢复连接后状态将自动同步。",
+  "device.reconnectNow": "立即重连",
+  "device.toastReconnecting": "已触发重连探测",
   "device.cancelAllocation": "取消分配",
   "device.cancellingAllocation": "正在取消…",
   "device.cancelAllocationTooltip":

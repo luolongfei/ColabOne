@@ -92,14 +92,15 @@ def colabone_service_revision(root: Path) -> str:
     return hasher.hexdigest()[:16] if count else ""
 
 
-def atomic_json(path: Path, data):
+def atomic_json(path: Path, data, *, sync: bool = True):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix=".save-", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(data, stream, ensure_ascii=False, indent=2)
             stream.flush()
-            os.fsync(stream.fileno())
+            if sync:
+                os.fsync(stream.fileno())
         os.replace(temp, path)
     finally:
         if os.path.exists(temp):

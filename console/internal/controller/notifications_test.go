@@ -548,19 +548,28 @@ func TestControllerNotificationMultiInstanceSwitchAndSecondaryEvents(t *testing.
 	}
 	waitForCondition(t, 2*time.Second, func() bool { return countByPrefix("output-ready-live-task-b2") == 1 }, "secondary instance task completion notification")
 
-	// Secondary instance ep-B fails heartbeat in MonitorOnce -> must emit EventGPUDisconnected!
+	// Secondary instance ep-B fails heartbeat in MonitorOnce:
+	// transient failures 1-2 stay within grace period (no false alert), 3rd consecutive failure emits EventGPUDisconnected.
 	rpcMu.Lock()
 	epBHeartbeatErr = errors.New("connection reset")
 	rpcMu.Unlock()
-	h.ctrl.mu.Lock()
-	h.ctrl.lastAuth = nowUnixFloat()
-	h.ctrl.lastHeartbeat = nowUnixFloat()
-	h.ctrl.lastConfig = nowUnixFloat()
-	if st := h.ctrl.instanceStates["ep-B"]; st != nil {
-		st.LastHeartbeat = 0
+	for attempt := 1; attempt <= colabOneMonitorDisconnectThreshold; attempt++ {
+		h.ctrl.mu.Lock()
+		h.ctrl.lastAuth = nowUnixFloat()
+		h.ctrl.lastHeartbeat = nowUnixFloat()
+		h.ctrl.lastConfig = nowUnixFloat()
+		if st := h.ctrl.instanceStates["ep-B"]; st != nil {
+			st.LastHeartbeat = 0
+		}
+		h.ctrl.mu.Unlock()
+		h.ctrl.MonitorOnce(context.Background())
+		if attempt < colabOneMonitorDisconnectThreshold {
+			time.Sleep(40 * time.Millisecond)
+			if countByPrefix("gpu-disconnected-ep-B") != 0 {
+				t.Fatalf("transient secondary heartbeat failure #%d must not emit premature disconnect notification", attempt)
+			}
+		}
 	}
-	h.ctrl.mu.Unlock()
-	h.ctrl.MonitorOnce(context.Background())
 	waitForCondition(t, 2*time.Second, func() bool { return countByPrefix("gpu-disconnected-ep-B") == 1 }, "secondary instance disconnect notification")
 
 	// Active instance ep-A drops during heartbeat while secondary ep-B remains -> must emit auto-release notification!

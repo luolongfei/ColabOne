@@ -416,6 +416,31 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			return map[string]any{"ok": true, "stale": true, "assignments": 0}, nil
 		}
 		c.observerWake.Set()
+		c.mu.Lock()
+		hasDisconnected := asString(asMap(c.data["runtime"])["state"]) == "disconnected"
+		if hasDisconnected {
+			c.lastHeartbeat = 0
+		}
+		for _, st := range c.instanceStates {
+			if st != nil && asString(st.Runtime["state"]) == "disconnected" {
+				st.LastHeartbeat = 0
+				hasDisconnected = true
+			}
+		}
+		if hasDisconnected {
+			for _, h := range c.monitorHealth {
+				if h != nil {
+					h.ConfigRetryAfter = 0
+					if h.ConsecutiveFailures > colabOneMonitorDisconnectThreshold {
+						h.ConsecutiveFailures = colabOneMonitorDisconnectThreshold
+					}
+				}
+			}
+		}
+		c.mu.Unlock()
+		if c.monitorWake != nil {
+			c.monitorWake.Set()
+		}
 		assignments, _ := asInt(account["assignments"])
 		if asBool(account["logged_in"]) {
 			balance, _ := asFloat(account["balance"])
@@ -2343,6 +2368,31 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		return c.asyncOperation("更新远端管理服务", func() error {
 			return c.UpgradeService(c.rootCtx, forceUpgrade, restoreAfter)
 		}, nil, nil)
+
+	case "runtime.reconnect":
+		c.mu.Lock()
+		c.lastHeartbeat = 0
+		c.lastTouchAttempt = 0
+		for _, st := range c.instanceStates {
+			if st != nil && asString(st.Runtime["state"]) == "disconnected" {
+				st.LastHeartbeat = 0
+			}
+		}
+		for _, h := range c.monitorHealth {
+			if h != nil {
+				h.ConfigRetryAfter = 0
+				if h.ConsecutiveFailures > colabOneMonitorDisconnectThreshold {
+					h.ConsecutiveFailures = colabOneMonitorDisconnectThreshold
+				}
+			}
+		}
+		c.mu.Unlock()
+		c.observerWake.Set()
+		if c.monitorWake != nil {
+			c.monitorWake.Set()
+		}
+		c.log("正在重新连接远端 GPU 控制通道", "GPU", "info")
+		return map[string]any{"ok": true}, nil
 
 	case "runtime.activity":
 		// Queue rather than blocking the UI behind a kernel RPC.

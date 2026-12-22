@@ -3199,6 +3199,47 @@ async function refreshAccount() {
   }
 }
 
+const reconnectingRuntime = ref(false);
+let reconnectRuntimeTimer: ReturnType<typeof setTimeout> | null = null;
+function clearReconnectRuntimeFeedback() {
+  if (reconnectRuntimeTimer !== null) {
+    clearTimeout(reconnectRuntimeTimer);
+    reconnectRuntimeTimer = null;
+  }
+  reconnectingRuntime.value = false;
+}
+watch(
+  () => state.value.runtime.state,
+  (nextState) => {
+    if (nextState !== "disconnected") {
+      clearReconnectRuntimeFeedback();
+    }
+  },
+);
+async function reconnectRuntime() {
+  if (reconnectingRuntime.value) return;
+  reconnectingRuntime.value = true;
+  let triggered = false;
+  try {
+    if (await act("runtime.reconnect", undefined, { skipSync: true })) {
+      triggered = true;
+      notify(t("device.toastReconnecting"));
+    }
+  } finally {
+    if (triggered && state.value.runtime.state === "disconnected") {
+      if (reconnectRuntimeTimer !== null) {
+        clearTimeout(reconnectRuntimeTimer);
+      }
+      reconnectRuntimeTimer = setTimeout(() => {
+        reconnectRuntimeTimer = null;
+        reconnectingRuntime.value = false;
+      }, 1500);
+    } else {
+      clearReconnectRuntimeFeedback();
+    }
+  }
+}
+
 async function colabOneSaveAccountType(accountType: unknown) {
   if (await act("account.type.save", {
     email: state.value.account.email,
@@ -7605,6 +7646,7 @@ onUnmounted(() => {
   }
   pendingAsyncPanelRetryTimers.clear();
   clearConfirmDriveTimer();
+  clearReconnectRuntimeFeedback();
   if (cuUsageHighlightTimer !== null) {
     clearTimeout(cuUsageHighlightTimer);
     cuUsageHighlightTimer = null;
@@ -8553,7 +8595,15 @@ onUnmounted(() => {
                       <ColabOneBrandIcon name="google-drive" :size="13" />
                       <span>{{ t("device.driveMounted") }}</span>
                     </ATag>
-                    <ATag :color="ready ? 'success' : 'default'">
+                    <ATag
+                      :color="
+                        ready
+                          ? 'success'
+                          : state.runtime.state === 'disconnected'
+                            ? 'warning'
+                            : 'default'
+                      "
+                    >
                       {{ COLABONE_STATUS_LABELS[state.runtime.state] || state.runtime.state }}
                     </ATag>
                   </div>
@@ -8840,6 +8890,42 @@ onUnmounted(() => {
                     </AButton>
                     </template>
                   </div>
+                </div>
+
+                <!-- Auto-reconnecting status strip when remote control link is temporarily interrupted -->
+                <div
+                  v-if="
+                    state.runtime.state === 'disconnected' &&
+                    !state.operation
+                  "
+                  class="co-runtime-reconnect-banner"
+                  data-testid="runtime-reconnect-banner"
+                >
+                  <div class="co-runtime-reconnect-main">
+                    <PhArrowsClockwise
+                      :size="15"
+                      weight="bold"
+                      class="co-runtime-reconnect-icon"
+                      aria-hidden="true"
+                    />
+                    <div class="co-runtime-reconnect-copy">
+                      <span class="co-runtime-reconnect-title">
+                        {{ t("device.disconnectedBannerTitle") }}
+                      </span>
+                      <span class="co-runtime-reconnect-desc">
+                        {{ t("device.disconnectedBannerDesc") }}
+                      </span>
+                    </div>
+                  </div>
+                  <AButton
+                    size="small"
+                    :loading="reconnectingRuntime"
+                    :disabled="busy || reconnectingRuntime"
+                    data-testid="runtime-reconnect-btn"
+                    @click="reconnectRuntime"
+                  >
+                    {{ t("device.reconnectNow") }}
+                  </AButton>
                 </div>
 
                 <!-- Guided Public API Setup Banner (GCP ToS / Cloud Scope / Project Unavailable) -->
@@ -14479,6 +14565,54 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.co-runtime-reconnect-banner {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--co-warning-border);
+  background: var(--co-warning-bg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.co-runtime-reconnect-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.co-runtime-reconnect-icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--co-warning);
+  animation: co-nav-spin 2.2s linear infinite;
+}
+
+.co-runtime-reconnect-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.co-runtime-reconnect-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--co-ink);
+  line-height: 1.35;
+}
+
+.co-runtime-reconnect-desc {
+  font-size: 12px;
+  color: var(--co-ink-muted);
+  line-height: 1.45;
 }
 
 .co-public-api-setup-panel {

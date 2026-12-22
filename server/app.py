@@ -398,11 +398,22 @@ def create_colabone_app(runtime, token, background=False):
                     if not cfg_path.is_symlink() and cfg_path.is_file():
                         data = json.loads(cfg_path.read_text(encoding="utf-8"))
                         if isinstance(data, dict):
-                            data["idle_minutes"] = idle_minutes
-                            data["idle_countdown_seconds"] = idle_countdown_seconds
-                            data["deadline"] = deadline
-                            data["release_mode"] = release_mode
-                            atomic_json(cfg_path, data)
+                            # Skip disk rewrite when guard fields already match, and omit
+                            # fsync when updating: the Colab VM is ephemeral and os.replace
+                            # provides atomic same-kernel visibility to the release guard
+                            # without stalling behind heavy /content writeback queues.
+                            changed = (
+                                data.get("idle_minutes") != idle_minutes
+                                or data.get("idle_countdown_seconds") != idle_countdown_seconds
+                                or data.get("deadline") != deadline
+                                or data.get("release_mode") != release_mode
+                            )
+                            if changed:
+                                data["idle_minutes"] = idle_minutes
+                                data["idle_countdown_seconds"] = idle_countdown_seconds
+                                data["deadline"] = deadline
+                                data["release_mode"] = release_mode
+                                atomic_json(cfg_path, data, sync=False)
                             guard_config_persisted = True
                             runtime.colabone_log_release("guard_config_persisted", deadline=deadline, mode=release_mode, idle_minutes=idle_minutes)
                         else:

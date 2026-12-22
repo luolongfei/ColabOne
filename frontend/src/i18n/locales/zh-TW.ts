@@ -633,6 +633,10 @@ export const zhTWMessages: ColabOneMessages = {
   "device.stopAllCount": "停止全部（{count} 個執行個體）",
   "device.stopInstance": "停止執行個體",
   "device.stopRemoteInstance": "停止遠端執行個體",
+  "device.disconnectedBannerTitle": "控制連線暫時中斷，正在背景自動重連…",
+  "device.disconnectedBannerDesc": "遠端 GPU 執行個體與進行中的工作會繼續在雲端執行，恢復連線後狀態將自動同步。",
+  "device.reconnectNow": "立即重連",
+  "device.toastReconnecting": "已觸發重連探測",
   "device.cancelAllocation": "取消分配",
   "device.cancellingAllocation": "正在取消…",
   "device.cancelAllocationTooltip":

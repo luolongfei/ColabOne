@@ -648,6 +648,10 @@ export const enUSMessages: ColabOneMessages = {
   "device.stopAllCount": "Stop All ({count})",
   "device.stopInstance": "Stop Instance",
   "device.stopRemoteInstance": "Stop Remote Instance",
+  "device.disconnectedBannerTitle": "Control connection interrupted; auto-reconnecting in the background…",
+  "device.disconnectedBannerDesc": "Your remote GPU instance and active tasks continue running in the cloud. Live status will resume automatically once reconnected.",
+  "device.reconnectNow": "Reconnect Now",
+  "device.toastReconnecting": "Reconnect probe triggered",
   "device.cancelAllocation": "Cancel",
   "device.cancellingAllocation": "Cancelling…",
   "device.cancelAllocationTooltip":

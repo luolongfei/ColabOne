@@ -1021,6 +1021,7 @@ export interface RuntimeStatus {
   location?: InstanceLocation | null;
   id?: string;
   state: string;
+  reconnecting?: boolean;
   resetting?: boolean;
   loaded_model?: string;
   gpu?: {
