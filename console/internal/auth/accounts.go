@@ -48,7 +48,8 @@ type ColabOneSavedAccountRecord struct {
 	Name         string `json:"name,omitempty"`
 	Picture      string `json:"picture,omitempty"`
 	Note         string `json:"note,omitempty"`
-	CloudProject string `json:"cloud_project,omitempty"`
+	CloudProject          string `json:"cloud_project,omitempty"`
+	ColabPublicAPIProject string `json:"colab_public_api_project,omitempty"`
 	AddedAt      int64  `json:"added_at,omitempty"`
 	LastUsedAt   int64  `json:"last_used_at,omitempty"`
 }
@@ -72,14 +73,15 @@ type ColabOneSavedAccount struct {
 // to merge a single imported account into the saved accounts registry while
 // preserving other locally saved accounts.
 type ColabOneAccountImportPlan struct {
-	AccountID             string
-	CredsKey              string
-	EffectiveProfile      map[string]string
-	EffectiveCloudProject string
-	NextIndex             []ColabOneSavedAccountRecord
-	PrevBackupID          string
-	PrevCreds             *ColabOneCredentials
-	PrevCredsKey          string
+	AccountID                      string
+	CredsKey                       string
+	EffectiveProfile               map[string]string
+	EffectiveCloudProject          string
+	EffectiveColabPublicAPIProject string
+	NextIndex                      []ColabOneSavedAccountRecord
+	PrevBackupID                   string
+	PrevCreds                      *ColabOneCredentials
+	PrevCredsKey                   string
 }
 
 func colabOneAccountCredsKey(id string) string {
@@ -188,12 +190,14 @@ func credsEqual(a, b *ColabOneCredentials) bool {
 }
 
 type activeAccountVaultSnapshot struct {
-	hasColab        bool
-	colab           *ColabOneCredentials
-	hasProfile      bool
-	profile         map[string]string
-	hasCloudProject bool
-	cloudProject    string
+	hasColab                 bool
+	colab                    *ColabOneCredentials
+	hasProfile               bool
+	profile                  map[string]string
+	hasCloudProject          bool
+	cloudProject             string
+	hasColabPublicAPIProject bool
+	colabPublicAPIProject    string
 }
 
 func (a *ColabOneAuth) captureActiveVaultSnapshotLocked() activeAccountVaultSnapshot {
@@ -215,10 +219,19 @@ func (a *ColabOneAuth) captureActiveVaultSnapshotLocked() activeAccountVaultSnap
 		snap.hasCloudProject = true
 		snap.cloudProject = proj
 	}
+	if apiProj := a.getVaultString(colabOneVaultColabPublicAPIProjectKey); apiProj != "" {
+		snap.hasColabPublicAPIProject = true
+		snap.colabPublicAPIProject = apiProj
+	}
 	return snap
 }
 
 func (a *ColabOneAuth) restoreActiveVaultSnapshotLocked(snap activeAccountVaultSnapshot) {
+	if snap.hasColabPublicAPIProject {
+		_ = a.vaultSet(colabOneVaultColabPublicAPIProjectKey, snap.colabPublicAPIProject)
+	} else if a.getVaultString(colabOneVaultColabPublicAPIProjectKey) != "" {
+		_ = a.vaultDelete(colabOneVaultColabPublicAPIProjectKey)
+	}
 	if snap.hasCloudProject {
 		_ = a.vaultSet("cloud_project", snap.cloudProject)
 	} else {
@@ -234,6 +247,16 @@ func (a *ColabOneAuth) restoreActiveVaultSnapshotLocked(snap activeAccountVaultS
 	} else {
 		_ = a.vaultDelete("colab")
 	}
+}
+
+func (a *ColabOneAuth) syncActiveColabPublicAPIProjectKeyLocked(targetProject string) error {
+	if targetProject != "" && isValidProjectID(targetProject) {
+		return a.vaultSet(colabOneVaultColabPublicAPIProjectKey, targetProject)
+	}
+	if a.getVaultString(colabOneVaultColabPublicAPIProjectKey) != "" {
+		return a.vaultDelete(colabOneVaultColabPublicAPIProjectKey)
+	}
+	return nil
 }
 
 func credsHasDriveScope(creds *ColabOneCredentials) bool {
@@ -320,6 +343,9 @@ func (a *ColabOneAuth) loadSavedAccountIndexLocked() []ColabOneSavedAccountRecor
 		if rec.CloudProject != "" && !isValidProjectID(rec.CloudProject) {
 			rec.CloudProject = ""
 		}
+		if rec.ColabPublicAPIProject != "" && !isValidProjectID(rec.ColabPublicAPIProject) {
+			rec.ColabPublicAPIProject = ""
+		}
 		if rec.ID == "" {
 			rec.ID = ColabOneAccountID(rec.Sub, rec.Email)
 		}
@@ -404,6 +430,10 @@ func (a *ColabOneAuth) syncActiveToRegistryLocked(touchLastUsed bool) (string, [
 			rec.CloudProject = cloudProj
 			changed = true
 		}
+		if apiProj := a.getVaultString(colabOneVaultColabPublicAPIProjectKey); isValidProjectID(apiProj) && rec.ColabPublicAPIProject != apiProj {
+			rec.ColabPublicAPIProject = apiProj
+			changed = true
+		}
 		if rec.AddedAt == 0 {
 			rec.AddedAt = nowTS
 			changed = true
@@ -442,15 +472,20 @@ func (a *ColabOneAuth) syncActiveToRegistryLocked(touchLastUsed bool) (string, [
 	if id == "" {
 		return "", records, nil
 	}
+	apiProj := a.getVaultString(colabOneVaultColabPublicAPIProjectKey)
+	if !isValidProjectID(apiProj) {
+		apiProj = ""
+	}
 	rec := ColabOneSavedAccountRecord{
-		ID:           id,
-		Sub:          sub,
-		Email:        email,
-		Name:         name,
-		Picture:      picture,
-		CloudProject: cloudProj,
-		AddedAt:      nowTS,
-		LastUsedAt:   nowTS,
+		ID:                    id,
+		Sub:                   sub,
+		Email:                 email,
+		Name:                  name,
+		Picture:               picture,
+		CloudProject:          cloudProj,
+		ColabPublicAPIProject: apiProj,
+		AddedAt:               nowTS,
+		LastUsedAt:            nowTS,
 	}
 	if err := a.vaultSet(colabOneAccountCredsKey(rec.ID), creds); err != nil {
 		return "", records, err
@@ -508,6 +543,29 @@ func (a *ColabOneAuth) mirrorActiveCloudProjectToRegistryLocked(projectID string
 		return
 	}
 	records[idx].CloudProject = projectID
+	_ = a.saveSavedAccountIndexLocked(records)
+}
+
+// mirrorActiveColabPublicAPIProjectToRegistryLocked keeps the active account's
+// saved Colab Public API quota project ID synchronized with "colab_public_api_project".
+// Caller holds a.quotaMu.
+func (a *ColabOneAuth) mirrorActiveColabPublicAPIProjectToRegistryLocked(projectID string) {
+	if projectID != "" && !isValidProjectID(projectID) {
+		return
+	}
+	_, prof, _, hasActive := a.activeCredsAndProfileLocked()
+	if !hasActive || !profileHasIdentity(prof) {
+		return
+	}
+	records := a.loadSavedAccountIndexLocked()
+	idx := findSavedAccountIndex(records, prof["sub"], prof["email"])
+	if idx < 0 {
+		return
+	}
+	if records[idx].ColabPublicAPIProject == projectID {
+		return
+	}
+	records[idx].ColabPublicAPIProject = projectID
 	_ = a.saveSavedAccountIndexLocked(records)
 }
 
@@ -619,6 +677,7 @@ func (a *ColabOneAuth) SwitchAccount(accountID string) (*ColabOneSavedAccount, e
 	prevQuotaEpoch := a.quotaEpoch
 	a.quotaEpoch++
 	a.quotaProbeCache = nil
+	a.colabPublicAPIProbeCache = nil
 
 	if target.CloudProject != "" && isValidProjectID(target.CloudProject) {
 		if err := a.vaultSet("cloud_project", target.CloudProject); err != nil {
@@ -630,6 +689,11 @@ func (a *ColabOneAuth) SwitchAccount(accountID string) (*ColabOneSavedAccount, e
 			a.quotaEpoch = prevQuotaEpoch
 			return nil, err
 		}
+	}
+	if err := a.syncActiveColabPublicAPIProjectKeyLocked(target.ColabPublicAPIProject); err != nil {
+		a.restoreActiveVaultSnapshotLocked(prevSnap)
+		a.quotaEpoch = prevQuotaEpoch
+		return nil, err
 	}
 
 	nextProf := map[string]string{
@@ -704,7 +768,13 @@ func (a *ColabOneAuth) Logout() (string, error) {
 	prevQuotaEpoch := a.quotaEpoch
 	a.quotaEpoch++
 	a.quotaProbeCache = nil
+	a.colabPublicAPIProbeCache = nil
 	if err := a.vaultDelete("cloud_project"); err != nil {
+		a.quotaEpoch = prevQuotaEpoch
+		return "", err
+	}
+	if err := a.syncActiveColabPublicAPIProjectKeyLocked(""); err != nil {
+		a.restoreActiveVaultSnapshotLocked(prevSnap)
 		a.quotaEpoch = prevQuotaEpoch
 		return "", err
 	}
@@ -790,7 +860,14 @@ func (a *ColabOneAuth) RemoveAccount(accountID string) (string, bool, error) {
 	if wasActive {
 		a.quotaEpoch++
 		a.quotaProbeCache = nil
+		a.colabPublicAPIProbeCache = nil
 		if err := a.vaultDelete("cloud_project"); err != nil {
+			a.quotaEpoch = prevQuotaEpoch
+			restoreTargetSlot()
+			return "", false, err
+		}
+		if err := a.syncActiveColabPublicAPIProjectKeyLocked(""); err != nil {
+			a.restoreActiveVaultSnapshotLocked(prevSnap)
 			a.quotaEpoch = prevQuotaEpoch
 			restoreTargetSlot()
 			return "", false, err
@@ -879,6 +956,10 @@ func (a *ColabOneAuth) PlanAccountImportMerge(profile map[string]string, cloudPr
 	if curCreds, curProf, curProj, hasCur := a.activeCredsAndProfileLocked(); hasCur && profileHasIdentity(curProf) {
 		curSub := strings.TrimSpace(curProf["sub"])
 		curEmail := strings.TrimSpace(curProf["email"])
+		curAPIProj := a.getVaultString(colabOneVaultColabPublicAPIProjectKey)
+		if !isValidProjectID(curAPIProj) {
+			curAPIProj = ""
+		}
 		curIdx := findSavedAccountIndex(records, curSub, curEmail)
 		if curIdx >= 0 {
 			rec := records[curIdx]
@@ -897,6 +978,9 @@ func (a *ColabOneAuth) PlanAccountImportMerge(profile map[string]string, cloudPr
 			if curProj != "" {
 				rec.CloudProject = curProj
 			}
+			if curAPIProj != "" {
+				rec.ColabPublicAPIProject = curAPIProj
+			}
 			records[curIdx] = rec
 			prevBackupID = rec.ID
 			prevCreds = curCreds.Clone()
@@ -906,14 +990,15 @@ func (a *ColabOneAuth) PlanAccountImportMerge(profile map[string]string, cloudPr
 				return nil, ErrMaxSavedAccountsReached
 			}
 			rec := ColabOneSavedAccountRecord{
-				ID:           id,
-				Sub:          curSub,
-				Email:        curEmail,
-				Name:         colabOneSanitizeProfileName(curProf["name"]),
-				Picture:      colabOneSanitizePictureURL(curProf["picture"]),
-				CloudProject: curProj,
-				AddedAt:      nowTS,
-				LastUsedAt:   nowTS,
+				ID:                    id,
+				Sub:                   curSub,
+				Email:                 curEmail,
+				Name:                  colabOneSanitizeProfileName(curProf["name"]),
+				Picture:               colabOneSanitizePictureURL(curProf["picture"]),
+				CloudProject:          curProj,
+				ColabPublicAPIProject: curAPIProj,
+				AddedAt:               nowTS,
+				LastUsedAt:            nowTS,
 			}
 			records = append(records, rec)
 			prevBackupID = rec.ID
@@ -945,6 +1030,7 @@ func (a *ColabOneAuth) PlanAccountImportMerge(profile map[string]string, cloudPr
 	idx := findSavedAccountIndex(records, impSub, impEmail)
 	var targetID string
 	effectiveCloudProj := impProj
+	effectiveColabAPIProj := ""
 	effectiveProfile := make(map[string]string, len(profile)+2)
 	for k, v := range profile {
 		if trimmed := strings.TrimSpace(v); trimmed != "" {
@@ -977,6 +1063,9 @@ func (a *ColabOneAuth) PlanAccountImportMerge(profile map[string]string, cloudPr
 			rec.CloudProject = impProj
 		} else if isValidProjectID(rec.CloudProject) {
 			effectiveCloudProj = rec.CloudProject
+		}
+		if isValidProjectID(rec.ColabPublicAPIProject) {
+			effectiveColabAPIProj = rec.ColabPublicAPIProject
 		}
 		if rec.AddedAt == 0 {
 			rec.AddedAt = nowTS
@@ -1016,14 +1105,15 @@ func (a *ColabOneAuth) PlanAccountImportMerge(profile map[string]string, cloudPr
 		credsKey = colabOneAccountCredsKey(targetID)
 	}
 	return &ColabOneAccountImportPlan{
-		AccountID:             targetID,
-		CredsKey:              credsKey,
-		EffectiveProfile:      effectiveProfile,
-		EffectiveCloudProject: effectiveCloudProj,
-		NextIndex:             records,
-		PrevBackupID:          prevBackupID,
-		PrevCreds:             prevCreds,
-		PrevCredsKey:          prevCredsKey,
+		AccountID:                      targetID,
+		CredsKey:                       credsKey,
+		EffectiveProfile:               effectiveProfile,
+		EffectiveCloudProject:          effectiveCloudProj,
+		EffectiveColabPublicAPIProject: effectiveColabAPIProj,
+		NextIndex:                      records,
+		PrevBackupID:                   prevBackupID,
+		PrevCreds:                      prevCreds,
+		PrevCredsKey:                   prevCredsKey,
 	}, nil
 }
 
@@ -1031,4 +1121,10 @@ func (a *ColabOneAuth) PlanAccountImportMerge(profile map[string]string, cloudPr
 // for atomic rollback snapshots in controller migration imports.
 func VaultAccountsIndexKey() string {
 	return colabOneVaultAccountsIndexKey
+}
+
+// VaultColabPublicAPIProjectKey exposes the vault key storing the active
+// account's Colab Public API quota project ID for atomic migration isolation.
+func VaultColabPublicAPIProjectKey() string {
+	return colabOneVaultColabPublicAPIProjectKey
 }

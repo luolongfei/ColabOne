@@ -517,6 +517,47 @@ func newColabOneWiredControllerWithOutboundLog(
 			)
 			return &wireColabClientAdapter{c: c, closer: tr}, nil
 		},
+		PublicAPIClientFactory: func(assignProxy string) (provider.ColabClient, error) {
+			tokenFn := func(ctx context.Context) (string, error) {
+				return provAuth.AccessToken(ctx, "colab")
+			}
+			refreshFn := func(ctx context.Context, failedToken string) (string, error) {
+				return provAuth.RefreshAccessToken(ctx, "colab", failedToken)
+			}
+			trimmed := strings.TrimSpace(assignProxy)
+			if trimmed == "" {
+				directHTTP := &http.Client{
+					Transport: outboundlog.WrapTransport(nil, outboundLog, "colab_public_api", ""),
+					Timeout:   60 * time.Second,
+				}
+				c := colabclient.NewColabOneColabClient(
+					tokenFn,
+					colabclient.WithHTTPClient(directHTTP),
+					colabclient.WithTokenRefresher(refreshFn),
+				)
+				return &wireColabClientAdapter{c: c}, nil
+			}
+			spec, err := assignproxy.ParseAssignProxy(trimmed)
+			if err != nil {
+				return nil, err
+			}
+			tr, err := assignproxy.NewPublicAPIAssignOnlyTransport(spec, "https", "colaboratory.googleapis.com")
+			if err != nil {
+				return nil, err
+			}
+			httpClient := outboundlog.WrapHTTPClient(
+				tr.NewClient(assignproxy.AssignProxyConnectTimeout+assignproxy.AssignProxyReadTimeout),
+				outboundLog,
+				"colab_public_api_assign_proxy",
+				spec.LogLabel,
+			)
+			c := colabclient.NewColabOneColabClient(
+				tokenFn,
+				colabclient.WithHTTPClient(httpClient),
+				colabclient.WithTokenRefresher(refreshFn),
+			)
+			return &wireColabClientAdapter{c: c, closer: tr}, nil
+		},
 		Contents: &wireContentsAdapter{c: contentsClient},
 		KernelFactory: func(opts provider.KernelOptions) provider.KernelClient {
 			kc := jupyterws.NewColabOneKernelClient(jupyterws.ColabOneKernelOptions{
@@ -711,6 +752,20 @@ func (p *wireProviderAuthAdapter) RefreshAccessToken(ctx context.Context, name, 
 		return "", errors.New("请先完成 Google 登录")
 	}
 	return creds.Token, nil
+}
+
+func (p *wireProviderAuthAdapter) EnsureColabPublicAPIQuotaProject(ctx context.Context, onLog provider.LogFn, forceRefresh bool) (string, string) {
+	var fn func(msg, source, level string)
+	if onLog != nil {
+		fn = func(msg, source, level string) {
+			onLog(msg, source, level)
+		}
+	}
+	return p.a.EnsureColabPublicAPIQuotaProject(ctx, fn, forceRefresh)
+}
+
+func (p *wireProviderAuthAdapter) InvalidateColabPublicAPIQuotaProject() {
+	p.a.InvalidateColabPublicAPIQuotaProject()
 }
 
 type wireControllerAuthAdapter struct {
@@ -988,6 +1043,68 @@ func (w *wireColabClientAdapter) DoAuthorized(ctx context.Context, req *http.Req
 	return resp, nil
 }
 
+func (w *wireColabClientAdapter) ListPublicRuntimes(ctx context.Context, quotaProject string) ([]provider.ListedAssignment, error) {
+	items, err := w.c.ListPublicRuntimes(ctx, quotaProject)
+	if err != nil {
+		return nil, w.mapErr(err)
+	}
+	out := make([]provider.ListedAssignment, len(items))
+	for i, rt := range items {
+		la := rt.ToListedAssignment()
+		out[i] = provider.ListedAssignment{
+			Endpoint:         la.Endpoint,
+			RuntimeName:      la.RuntimeName,
+			Variant:          la.Variant,
+			Accelerator:      la.Accelerator,
+			MachineShape:     la.MachineShape,
+			RuntimeProxyInfo: mapProxyInfo(la.RuntimeProxyInfo),
+		}
+	}
+	return out, nil
+}
+
+func (w *wireColabClientAdapter) GetPublicRuntime(ctx context.Context, runtimeName, quotaProject string) (*provider.Assignment, error) {
+	rt, err := w.c.GetPublicRuntime(ctx, runtimeName, quotaProject)
+	if err != nil {
+		return nil, w.mapErr(err)
+	}
+	if rt == nil {
+		return nil, nil
+	}
+	a := rt.ToAssignment()
+	return &provider.Assignment{
+		Endpoint:         a.Endpoint,
+		RuntimeName:      a.RuntimeName,
+		Variant:          a.Variant,
+		Accelerator:      a.Accelerator,
+		MachineShape:     a.MachineShape,
+		RuntimeProxyInfo: mapProxyInfo(a.RuntimeProxyInfo),
+	}, nil
+}
+
+func (w *wireColabClientAdapter) CreatePublicRuntime(ctx context.Context, runtimeID, requestID, variant, accel, shape, quotaProject string) (*provider.Assignment, error) {
+	rt, err := w.c.CreatePublicRuntime(ctx, runtimeID, requestID, variant, accel, shape, quotaProject)
+	if err != nil {
+		return nil, w.mapErr(err)
+	}
+	if rt == nil {
+		return nil, nil
+	}
+	a := rt.ToAssignment()
+	return &provider.Assignment{
+		Endpoint:         a.Endpoint,
+		RuntimeName:      a.RuntimeName,
+		Variant:          a.Variant,
+		Accelerator:      a.Accelerator,
+		MachineShape:     a.MachineShape,
+		RuntimeProxyInfo: mapProxyInfo(a.RuntimeProxyInfo),
+	}, nil
+}
+
+func (w *wireColabClientAdapter) DeletePublicRuntime(ctx context.Context, runtimeName, quotaProject string) error {
+	return w.mapErr(w.c.DeletePublicRuntime(ctx, runtimeName, quotaProject))
+}
+
 // ---------------------------------------------------------------------------
 // Contents Client Adapter
 // ---------------------------------------------------------------------------
@@ -1002,6 +1119,14 @@ func (w *wireContentsAdapter) UploadBytes(ctx context.Context, baseURL, proxyTok
 
 func (w *wireContentsAdapter) DeleteFile(ctx context.Context, baseURL, proxyToken, remotePath string) error {
 	return mapColabClientErr(w.c.DeleteFile(ctx, baseURL, proxyToken, remotePath), false)
+}
+
+func (w *wireContentsAdapter) FileExists(ctx context.Context, baseURL, proxyToken, remotePath string) (bool, error) {
+	exists, err := w.c.FileExists(ctx, baseURL, proxyToken, remotePath)
+	if err != nil {
+		return false, mapColabClientErr(err, false)
+	}
+	return exists, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1338,6 +1463,9 @@ func (w *wireControllerProviderAdapter) Start(ctx context.Context, gpu string, n
 		onLog = func(msg, source, level string) { opts.OnLog(msg, source, level) }
 	}
 	return w.p.Start(ctx, gpu, notify, provider.StartOptions{
+		AssignMode:           opts.AssignMode,
+		AdoptEndpoint:        opts.AdoptEndpoint,
+		AccountEmail:         opts.AccountEmail,
 		CreateNew:            opts.CreateNew,
 		KeepActive:           opts.KeepActive,
 		RcloneConf:           opts.RcloneConf,
@@ -1438,6 +1566,10 @@ func (w *wireControllerProviderAdapter) ObserveExternalTelemetry(ctx context.Con
 
 func (w *wireControllerProviderAdapter) CloseObserver(endpoint string, shutdownKernel bool) {
 	w.p.CloseObserver(endpoint, shutdownKernel)
+}
+
+func (w *wireControllerProviderAdapter) ProbeExternalRemoteColabOne(ctx context.Context, endpoint string) (bool, error) {
+	return w.p.ProbeExternalRemoteColabOne(ctx, endpoint)
 }
 
 func (w *wireControllerProviderAdapter) Close() {

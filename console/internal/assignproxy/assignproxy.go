@@ -49,8 +49,12 @@ const (
 	assignOnlyPath               = "/tun/m/assign"
 	defaultAllowedScheme         = "https"
 	defaultAllowedHost           = "colab.research.google.com"
+	defaultPublicAPIAllowedHost  = "colaboratory.googleapis.com"
 	maxProxyTestConnDelay        = 8 * time.Second
 	maxProxyConnectResponseBytes = 64 << 10
+
+	assignPathModeTunnel    = 0
+	assignPathModePublicAPI = 1
 )
 
 // Sentinel error categories returned or wrapped by assignproxy operations.
@@ -1628,6 +1632,7 @@ type ColabOneAssignOnlyTransport struct {
 	allowedScheme string
 	allowedHost   string
 	allowedPort   string
+	pathMode      int
 	transport     *http.Transport
 }
 
@@ -1643,6 +1648,28 @@ func NewAssignOnlyTransport(
 	allowedScheme, allowedHost string,
 ) (*ColabOneAssignOnlyTransport, error) {
 	return newAssignOnlyTransportWithRoots(spec, allowedScheme, allowedHost, nil)
+}
+
+// NewPublicAPIAssignOnlyTransport creates an isolated http.RoundTripper that
+// routes only Colab Public API runtime allocation and LRO wait requests
+// (/v1beta/runtimes, /v1beta/runtimes/<id>, /v1/operations/<id>[:wait]) on
+// (allowedScheme, allowedHost) through spec.
+//
+// Empty allowedScheme/allowedHost default to "https" and
+// "colaboratory.googleapis.com".
+func NewPublicAPIAssignOnlyTransport(
+	spec *ColabOneAssignProxySpec,
+	allowedScheme, allowedHost string,
+) (*ColabOneAssignOnlyTransport, error) {
+	if strings.TrimSpace(allowedHost) == "" {
+		allowedHost = defaultPublicAPIAllowedHost
+	}
+	tr, err := newAssignOnlyTransportWithRoots(spec, allowedScheme, allowedHost, nil)
+	if err != nil {
+		return nil, err
+	}
+	tr.pathMode = assignPathModePublicAPI
+	return tr, nil
 }
 
 func newAssignOnlyTransportWithRoots(
@@ -1741,8 +1768,39 @@ func effectiveURLPort(u *url.URL) string {
 	}
 }
 
-// ValidateURL verifies that u strictly targets (allowedScheme, allowedHost,
-// "/tun/m/assign").
+func isSafePublicAPIAssignSegment(seg string) bool {
+	if len(seg) == 0 || len(seg) > 192 || seg == "." || seg == ".." {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
+		ch := seg[i]
+		isAlpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+		isDigit := ch >= '0' && ch <= '9'
+		if !(isAlpha || isDigit || ch == '-' || ch == '_' || ch == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllowedPublicAPIAssignPath(p string) bool {
+	if p == "/v1beta/runtimes" {
+		return true
+	}
+	if strings.HasPrefix(p, "/v1beta/runtimes/") {
+		seg := strings.TrimPrefix(p, "/v1beta/runtimes/")
+		return isSafePublicAPIAssignSegment(seg)
+	}
+	if strings.HasPrefix(p, "/v1/operations/") {
+		seg := strings.TrimPrefix(p, "/v1/operations/")
+		seg = strings.TrimSuffix(seg, ":wait")
+		return isSafePublicAPIAssignSegment(seg)
+	}
+	return false
+}
+
+// ValidateURL verifies that u strictly targets the allowed origin and
+// allocation path(s) configured for this transport.
 func (t *ColabOneAssignOnlyTransport) ValidateURL(u *url.URL) error {
 	if t == nil || u == nil {
 		return &ProxyError{
@@ -1753,16 +1811,37 @@ func (t *ColabOneAssignOnlyTransport) ValidateURL(u *url.URL) error {
 	scheme := strings.ToLower(u.Scheme)
 	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
 	path := strings.TrimRight(u.Path, "/")
-	if scheme != t.allowedScheme || host != t.allowedHost || path != assignOnlyPath {
+	if scheme != t.allowedScheme || host != t.allowedHost {
 		return &ProxyError{
 			Kind:    ErrForbiddenTarget,
 			Message: ErrForbiddenTarget.Error(),
 		}
 	}
-	if u.RawPath != "" && strings.TrimRight(u.RawPath, "/") != assignOnlyPath {
-		return &ProxyError{
-			Kind:    ErrForbiddenTarget,
-			Message: ErrForbiddenTarget.Error(),
+	if t.pathMode == assignPathModePublicAPI {
+		if !isAllowedPublicAPIAssignPath(path) {
+			return &ProxyError{
+				Kind:    ErrForbiddenTarget,
+				Message: ErrForbiddenTarget.Error(),
+			}
+		}
+		if u.RawPath != "" && !isAllowedPublicAPIAssignPath(strings.TrimRight(u.RawPath, "/")) {
+			return &ProxyError{
+				Kind:    ErrForbiddenTarget,
+				Message: ErrForbiddenTarget.Error(),
+			}
+		}
+	} else {
+		if path != assignOnlyPath {
+			return &ProxyError{
+				Kind:    ErrForbiddenTarget,
+				Message: ErrForbiddenTarget.Error(),
+			}
+		}
+		if u.RawPath != "" && strings.TrimRight(u.RawPath, "/") != assignOnlyPath {
+			return &ProxyError{
+				Kind:    ErrForbiddenTarget,
+				Message: ErrForbiddenTarget.Error(),
+			}
 		}
 	}
 	if t.allowedPort != "" && effectiveURLPort(u) != t.allowedPort {

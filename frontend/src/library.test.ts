@@ -88,6 +88,7 @@ describe("ColabOneSnapshot & ModelSpec defaults and library gating", () => {
     expect(COLABONE_DEFAULT_GPU).toBe("G4");
     expect(first.settings).toEqual({
       gpu: "G4",
+      assign_mode: "tunnel",
       idle_minutes: 30,
       release_mode: "idle",
       release_cu_limit: 10,

@@ -39,6 +39,13 @@ const (
 	// COLABONE_DEFAULT_GPU is the default Colab GPU accelerator tier for new and migrated settings.
 	COLABONE_DEFAULT_GPU = "G4"
 
+	// GPU allocation modes (strict 3-way selection, no auto-fallback).
+	COLABONE_ASSIGN_MODE_TUNNEL       = "tunnel"
+	COLABONE_ASSIGN_MODE_PUBLIC_API   = "public_api"
+	COLABONE_ASSIGN_MODE_WEB_TAKEOVER = "web_takeover"
+	COLABONE_DEFAULT_ASSIGN_MODE      = COLABONE_ASSIGN_MODE_TUNNEL
+	COLABONE_WEB_TAKEOVER_URL         = "https://colab.research.google.com/#create=true"
+
 	// COLABONE_DEFAULT_GPU_POLICY_VERSION tracks one-time migration of the legacy T4 default to G4.
 	COLABONE_DEFAULT_GPU_POLICY_VERSION = 1
 
@@ -95,6 +102,35 @@ func isValidColabOneAssignMaxAttempts(v int) bool {
 func isValidColabOneAssignRetryIntervalSeconds(v int) bool {
 	return v == COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL ||
 		(v >= COLABONE_MIN_ASSIGN_RETRY_INTERVAL_SECONDS && v <= COLABONE_MAX_ASSIGN_RETRY_INTERVAL_SECONDS)
+}
+
+var validColabOneAssignModes = map[string]bool{
+	COLABONE_ASSIGN_MODE_TUNNEL:       true,
+	COLABONE_ASSIGN_MODE_PUBLIC_API:   true,
+	COLABONE_ASSIGN_MODE_WEB_TAKEOVER: true,
+}
+
+func normalizeColabOneAssignMode(raw any) string {
+	s, ok := raw.(string)
+	if !ok {
+		return COLABONE_DEFAULT_ASSIGN_MODE
+	}
+	s = strings.TrimSpace(s)
+	if validColabOneAssignModes[s] {
+		return s
+	}
+	return COLABONE_DEFAULT_ASSIGN_MODE
+}
+
+func formatColabOneAssignModeZh(mode string) string {
+	switch normalizeColabOneAssignMode(mode) {
+	case COLABONE_ASSIGN_MODE_PUBLIC_API:
+		return "Public API 直连"
+	case COLABONE_ASSIGN_MODE_WEB_TAKEOVER:
+		return "网页版开机接管"
+	default:
+		return "旧隧道直连"
+	}
 }
 
 var validColabOneReleaseModes = map[string]bool{
@@ -650,6 +686,9 @@ type ColabOneRPCOptions struct {
 
 // ColabOneStartOptions configures GPU runtime allocation and startup.
 type ColabOneStartOptions struct {
+	AssignMode           string
+	AdoptEndpoint        string
+	AccountEmail         string
 	CreateNew            bool
 	KeepActive           bool
 	RcloneConf           string
@@ -740,6 +779,13 @@ type ProviderClient interface {
 	MountColabDriveFS(ctx context.Context, opts ColabOneDriveMountOptions) (map[string]any, error)
 	ObserveExternalTelemetry(ctx context.Context, endpoint string) (map[string]any, error)
 	CloseObserver(endpoint string, shutdownKernel bool)
+}
+
+// ExternalRemoteColabOneProber is optionally implemented by ProviderClient
+// adapters that support a fast zero-kernel check for whether an external Colab
+// runtime already carries another ColabOne service (/content/colabone-boot.json).
+type ExternalRemoteColabOneProber interface {
+	ProbeExternalRemoteColabOne(ctx context.Context, endpoint string) (bool, error)
 }
 
 // ProviderSessionStore is an optional interface that ProviderClient implementations

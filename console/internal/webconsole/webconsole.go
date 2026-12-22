@@ -3213,6 +3213,7 @@ func sanitizeWebSettingsSavePayload(payload map[string]any) (map[string]any, boo
 	for k, v := range payload {
 		switch k {
 		case "gpu",
+			"assign_mode",
 			"idle_minutes",
 			"release_mode",
 			"release_cu_limit",

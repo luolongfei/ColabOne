@@ -30,12 +30,16 @@ type TokenRefresher func(ctx context.Context, failedToken string) (string, error
 type Option func(*colabClientConfig)
 
 type colabClientConfig struct {
-	colabDomain    string
-	colabAPIDomain string
-	httpClient     *http.Client
-	timeout        time.Duration
-	timeoutSet     bool
-	tokenRefresher TokenRefresher
+	colabDomain             string
+	colabAPIDomain          string
+	colabPublicAPIDomain    string
+	publicAPIWaitTimeout    time.Duration
+	publicAPIWaitRetryDelay time.Duration
+	publicAPIMaxPolls       int
+	httpClient              *http.Client
+	timeout                 time.Duration
+	timeoutSet              bool
+	tokenRefresher          TokenRefresher
 }
 
 // WithColabDomain overrides the Colab tunnel origin (default DefaultColabDomain).
@@ -52,6 +56,47 @@ func WithColabAPIDomain(apiDomain string) Option {
 	return func(cfg *colabClientConfig) {
 		if trimmed := strings.TrimRight(strings.TrimSpace(apiDomain), "/"); trimmed != "" {
 			cfg.colabAPIDomain = trimmed
+		}
+	}
+}
+
+// WithColabPublicAPIDomain overrides the Colab Public API origin
+// (default DefaultColabPublicAPIDomain).
+func WithColabPublicAPIDomain(domain string) Option {
+	return func(cfg *colabClientConfig) {
+		if trimmed := strings.TrimRight(strings.TrimSpace(domain), "/"); trimmed != "" {
+			cfg.colabPublicAPIDomain = trimmed
+		}
+	}
+}
+
+// WithPublicAPIWaitTimeout overrides the server-side wait timeout query
+// parameter used when polling Colab Public API long-running operations
+// (default 30s).
+func WithPublicAPIWaitTimeout(timeout time.Duration) Option {
+	return func(cfg *colabClientConfig) {
+		if timeout > 0 {
+			cfg.publicAPIWaitTimeout = timeout
+		}
+	}
+}
+
+// WithPublicAPIWaitRetryDelay overrides the delay between transient LRO :wait
+// error retries (default 1s).
+func WithPublicAPIWaitRetryDelay(delay time.Duration) Option {
+	return func(cfg *colabClientConfig) {
+		if delay > 0 {
+			cfg.publicAPIWaitRetryDelay = delay
+		}
+	}
+}
+
+// WithPublicAPIMaxWaitPolls overrides the maximum number of LRO wait calls per
+// CreatePublicRuntime attempt (default 10).
+func WithPublicAPIMaxWaitPolls(maxPolls int) Option {
+	return func(cfg *colabClientConfig) {
+		if maxPolls > 0 {
+			cfg.publicAPIMaxPolls = maxPolls
 		}
 	}
 }
@@ -80,24 +125,33 @@ func WithTokenRefresher(refresher TokenRefresher) Option {
 	}
 }
 
-// ColabOneColabClient communicates with Google Colab's /tun/m/* control plane.
+// ColabOneColabClient communicates with Google Colab's /tun/m/* control plane
+// and Colab Public API (colaboratory.googleapis.com).
 // It is immutable after construction and safe for concurrent use.
 type ColabOneColabClient struct {
-	colabDomain    string
-	colabDomainURL *url.URL
-	colabAPIDomain string
-	httpClient     *http.Client
-	tokenProvider  TokenProvider
-	tokenRefresher TokenRefresher
+	colabDomain             string
+	colabDomainURL          *url.URL
+	colabAPIDomain          string
+	colabPublicAPIDomain    string
+	publicAPIWaitTimeout    time.Duration
+	publicAPIWaitRetryDelay time.Duration
+	publicAPIMaxPolls       int
+	httpClient              *http.Client
+	tokenProvider           TokenProvider
+	tokenRefresher          TokenRefresher
 }
 
 // NewColabOneColabClient creates a Colab control-plane HTTP client using
 // tokenProvider to obtain OAuth Bearer tokens.
 func NewColabOneColabClient(tokenProvider func(ctx context.Context) (string, error), opts ...Option) *ColabOneColabClient {
 	cfg := colabClientConfig{
-		colabDomain:    DefaultColabDomain,
-		colabAPIDomain: DefaultColabAPIDomain,
-		timeout:        defaultColabRequestTimeout,
+		colabDomain:             DefaultColabDomain,
+		colabAPIDomain:          DefaultColabAPIDomain,
+		colabPublicAPIDomain:    DefaultColabPublicAPIDomain,
+		publicAPIWaitTimeout:    defaultPublicAPIWaitTimeout,
+		publicAPIWaitRetryDelay: defaultPublicAPIWaitRetryDelay,
+		publicAPIMaxPolls:       defaultPublicAPIMaxWaitPolls,
+		timeout:                 defaultColabRequestTimeout,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -128,12 +182,16 @@ func NewColabOneColabClient(tokenProvider func(ctx context.Context) (string, err
 
 	parsedDomain, _ := url.Parse(cfg.colabDomain)
 	return &ColabOneColabClient{
-		colabDomain:    cfg.colabDomain,
-		colabDomainURL: parsedDomain,
-		colabAPIDomain: cfg.colabAPIDomain,
-		httpClient:     httpClient,
-		tokenProvider:  tokenProvider,
-		tokenRefresher: cfg.tokenRefresher,
+		colabDomain:             cfg.colabDomain,
+		colabDomainURL:          parsedDomain,
+		colabAPIDomain:          cfg.colabAPIDomain,
+		colabPublicAPIDomain:    cfg.colabPublicAPIDomain,
+		publicAPIWaitTimeout:    cfg.publicAPIWaitTimeout,
+		publicAPIWaitRetryDelay: cfg.publicAPIWaitRetryDelay,
+		publicAPIMaxPolls:       cfg.publicAPIMaxPolls,
+		httpClient:              httpClient,
+		tokenProvider:           tokenProvider,
+		tokenRefresher:          cfg.tokenRefresher,
 	}
 }
 
@@ -145,6 +203,11 @@ func (c *ColabOneColabClient) ColabDomain() string {
 // ColabAPIDomain returns the configured Google Colab API origin without trailing slash.
 func (c *ColabOneColabClient) ColabAPIDomain() string {
 	return c.colabAPIDomain
+}
+
+// ColabPublicAPIDomain returns the configured Colab Public API origin without trailing slash.
+func (c *ColabOneColabClient) ColabPublicAPIDomain() string {
+	return c.colabPublicAPIDomain
 }
 
 // DoAuthorized clones req with ctx, injects Authorization, Accept, and

@@ -23,6 +23,8 @@ const (
 	DefaultColabDomain = "https://colab.research.google.com"
 	// DefaultColabAPIDomain is the production Google Colab API origin.
 	DefaultColabAPIDomain = "https://colab.pa.googleapis.com"
+	// DefaultColabPublicAPIDomain is the production Google Colab Public API origin.
+	DefaultColabPublicAPIDomain = "https://colaboratory.googleapis.com"
 	// TunEndpoint is the base path for Colab tunnel management endpoints.
 	TunEndpoint = "/tun/m"
 	// XSSIPrefix is Google's XSSI protection prefix on Colab JSON responses.
@@ -35,6 +37,14 @@ const (
 	HeaderColabXSRFToken         = "X-Goog-Colab-Token"
 	HeaderColabTunnel            = "X-Colab-Tunnel"
 	HeaderColabRuntimeProxyToken = "X-Colab-Runtime-Proxy-Token"
+	HeaderGoogUserProject        = "X-Goog-User-Project"
+
+	// Colab Public API runtimeSpec enum values.
+	PublicAPIVariantCPU    = "VARIANT_CPU"
+	PublicAPIVariantGPU    = "VARIANT_GPU"
+	PublicAPIVariantTPU    = "VARIANT_TPU"
+	PublicAPIShapeStandard = "SHAPE_STANDARD"
+	PublicAPIShapeHighMem  = "SHAPE_HIGHMEM"
 
 	// Known Colab accelerator identifiers.
 	AcceleratorNone = "NONE"
@@ -92,6 +102,14 @@ func (e *ColabOneRequestError) Error() string {
 		return fmt.Sprintf("Failed to issue request %s %s: %s (HTTP %d)", e.Method, e.URL, reason, e.StatusCode)
 	}
 	return fmt.Sprintf("Failed to issue request %s %s: HTTP %d", e.Method, e.URL, e.StatusCode)
+}
+
+// HTTPStatusCode returns the HTTP status code associated with this error.
+func (e *ColabOneRequestError) HTTPStatusCode() int {
+	if e == nil {
+		return 0
+	}
+	return e.StatusCode
 }
 
 // StripXSSIPrefix removes Google's XSSI protection prefix (")]}'\n" or
@@ -200,10 +218,11 @@ func (r *ColabOneRuntimeProxyInfo) UnmarshalJSON(data []byte) error {
 }
 
 // ColabOneListedAssignment represents one active assignment returned by
-// GET /tun/m/assignments.
+// GET /tun/m/assignments or Colab Public API GET /v1beta/runtimes.
 type ColabOneListedAssignment struct {
 	Accelerator      string                   `json:"accelerator"`
 	Endpoint         string                   `json:"endpoint"`
+	RuntimeName      string                   `json:"runtimeName,omitempty"`
 	Variant          string                   `json:"variant"`
 	MachineShape     string                   `json:"machineShape"`
 	RuntimeProxyInfo ColabOneRuntimeProxyInfo `json:"runtimeProxyInfo"`
@@ -338,11 +357,13 @@ func (r *ColabOneGetAssignmentResponse) UnmarshalJSON(data []byte) error {
 }
 
 // ColabOneAssignment represents an assigned Colab runtime returned either by
-// POST /tun/m/assign or as an already-assigned response from GET /tun/m/assign.
+// POST /tun/m/assign, GET /tun/m/assign, or Colab Public API POST /v1beta/runtimes.
 type ColabOneAssignment struct {
 	Endpoint         string                   `json:"endpoint"`
+	RuntimeName      string                   `json:"runtimeName,omitempty"`
 	Accelerator      string                   `json:"accelerator,omitempty"`
 	Variant          string                   `json:"variant,omitempty"`
+	MachineShape     string                   `json:"machineShape,omitempty"`
 	RuntimeProxyInfo ColabOneRuntimeProxyInfo `json:"runtimeProxyInfo"`
 }
 
@@ -527,6 +548,7 @@ type ColabOneSessionState struct {
 	Token          string     `json:"token"`
 	URL            string     `json:"url"`
 	Endpoint       string     `json:"endpoint"`
+	RuntimeName    string     `json:"runtime_name,omitempty"`
 	TokenExpiresAt *time.Time `json:"token_expires_at,omitempty"`
 	Variant        string     `json:"variant"`
 	Accelerator    string     `json:"accelerator"`
@@ -542,11 +564,12 @@ func (s ColabOneSessionState) String() string {
 		expiresAt = s.TokenExpiresAt.Format(time.RFC3339Nano)
 	}
 	return fmt.Sprintf(
-		"ColabOneSessionState{Name:%q, Token:%q, URL:%q, Endpoint:%q, TokenExpiresAt:%s, Variant:%q, Accelerator:%q, MachineShape:%q, KernelID:%q, SessionID:%q}",
+		"ColabOneSessionState{Name:%q, Token:%q, URL:%q, Endpoint:%q, RuntimeName:%q, TokenExpiresAt:%s, Variant:%q, Accelerator:%q, MachineShape:%q, KernelID:%q, SessionID:%q}",
 		s.Name,
 		redactedTokenValue(s.Token),
 		redactedProxyURL(s.URL),
 		s.Endpoint,
+		s.RuntimeName,
 		expiresAt,
 		s.Variant,
 		s.Accelerator,
@@ -584,6 +607,7 @@ func (s *ColabOneSessionState) UnmarshalJSON(data []byte) error {
 		Token          string          `json:"token"`
 		URL            string          `json:"url"`
 		Endpoint       string          `json:"endpoint"`
+		RuntimeName    string          `json:"runtime_name"`
 		TokenExpiresAt json.RawMessage `json:"token_expires_at"`
 		Variant        json.RawMessage `json:"variant"`
 		Accelerator    string          `json:"accelerator"`
@@ -620,6 +644,7 @@ func (s *ColabOneSessionState) UnmarshalJSON(data []byte) error {
 	s.Token = raw.Token
 	s.URL = raw.URL
 	s.Endpoint = raw.Endpoint
+	s.RuntimeName = strings.TrimSpace(raw.RuntimeName)
 	s.TokenExpiresAt = expiresAt
 	s.Variant = variant
 	s.Accelerator = accel

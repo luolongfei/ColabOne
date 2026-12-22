@@ -2361,6 +2361,45 @@ function translateSettingsSummaryPart(part: string, loc: ColabOneLocale): string
       "ko-KR": `재시도 간격: 고정 ${seconds}초`,
     }[loc];
   }
+  const assignModeMatch = s.match(/^分配方式:\s*(.+)$/);
+  if (assignModeMatch) {
+    const rawMode = assignModeMatch[1]!.trim();
+    const modeLabel =
+      rawMode === "Public API 直连"
+        ? ({
+            "zh-CN": rawMode,
+            "en-US": "Public API Direct",
+            "zh-TW": "Public API 直連",
+            "zh-HK": "Public API 直連",
+            "ja-JP": "Public API 直接割り当て",
+            "ko-KR": "Public API 직접 할당",
+          }[loc] ?? rawMode)
+        : rawMode === "网页版开机接管"
+          ? ({
+              "zh-CN": rawMode,
+              "en-US": "Web UI Takeover",
+              "zh-TW": "網頁版開機接管",
+              "zh-HK": "網頁版開機接管",
+              "ja-JP": "Web 起動引き継ぎ",
+              "ko-KR": "웹 실행 인계",
+            }[loc] ?? rawMode)
+          : ({
+              "zh-CN": rawMode,
+              "en-US": "Legacy Tunnel Direct",
+              "zh-TW": "舊通道直連",
+              "zh-HK": "舊通道直連",
+              "ja-JP": "従来トンネル直接割り当て",
+              "ko-KR": "기존 터널 직접 할당",
+            }[loc] ?? rawMode);
+    return {
+      "zh-CN": s,
+      "en-US": `Allocation mode: ${modeLabel}`,
+      "zh-TW": `分配方式: ${modeLabel}`,
+      "zh-HK": `分配方式: ${modeLabel}`,
+      "ja-JP": `割り当て方式: ${modeLabel}`,
+      "ko-KR": `할당 방식: ${modeLabel}`,
+    }[loc];
+  }
   if (s === "已更新 Hugging Face Token") {
     return {
       "zh-CN": s,
@@ -21569,6 +21608,545 @@ const PATTERN_RULES: PatternRule[] = [
           return `${eng} の準備に失敗しました（${detail}）。自動的に ${next} へフォールバックします…`;
         case "ko-KR":
           return `${eng} 준비 실패 (${detail}), 자동으로 ${next}로 전환 중…`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("第 ") && s.endsWith(" 次"),
+    re: /^第 (\d+)(?:\/(\d+))? 次$/,
+    format: (m, locale) => {
+      const cur = m[1]!;
+      const total = m[2];
+      switch (locale) {
+        case "en-US":
+          return total ? `attempt ${cur}/${total}` : `attempt ${cur}`;
+        case "ja-JP":
+          return total ? `${cur}/${total} 回目` : `${cur} 回目`;
+        case "ko-KR":
+          return total ? `${cur}/${total}회차` : `${cur}회차`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("正在通过 Public API 分配 "),
+    re: /^正在通过 Public API 分配 (.+?)(?:（(.+?)）)?$/,
+    format: (m, locale) => {
+      const gpu = m[1]!;
+      const progress = m[2] ? translateInner(m[2], locale) : "";
+      switch (locale) {
+        case "en-US":
+          return progress
+            ? `Allocating ${gpu} via Public API (${progress})`
+            : `Allocating ${gpu} via Public API`;
+        case "zh-TW":
+          return progress
+            ? `正在透過 Public API 分配 ${gpu}（${progress}）`
+            : `正在透過 Public API 分配 ${gpu}`;
+        case "zh-HK":
+          return progress
+            ? `正在透過 Public API 分配 ${gpu}（${progress}）`
+            : `正在透過 Public API 分配 ${gpu}`;
+        case "ja-JP":
+          return progress
+            ? `Public API で ${gpu} を割り当てています（${progress}）`
+            : `Public API で ${gpu} を割り当てています`;
+        case "ko-KR":
+          return progress
+            ? `Public API로 ${gpu} 할당 중 (${progress})`
+            : `Public API로 ${gpu} 할당 중`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Google 算力紧张，正在通过 Public API 排队分配 "),
+    re: /^Google 算力紧张，正在通过 Public API 排队分配 (.+?)（(.+?)）$/,
+    format: (m, locale) => {
+      const gpu = m[1]!;
+      const progress = translateInner(m[2]!, locale);
+      switch (locale) {
+        case "en-US":
+          return `Google capacity is busy; queueing ${gpu} via Public API (${progress})`;
+        case "zh-TW":
+          return `Google 算力吃緊，正在透過 Public API 排隊分配 ${gpu}（${progress}）`;
+        case "zh-HK":
+          return `Google 算力緊張，正在透過 Public API 排隊分配 ${gpu}（${progress}）`;
+        case "ja-JP":
+          return `Google の計算リソースが混雑しています。Public API で ${gpu} を再試行中（${progress}）`;
+        case "ko-KR":
+          return `Google 연산 자원이 혼잡합니다. Public API로 ${gpu} 대기 할당 중 (${progress})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Google Public API 分配服务繁忙，正在重试分配 "),
+    re: /^Google Public API 分配服务繁忙，正在重试分配 (.+?)（(.+?)）$/,
+    format: (m, locale) => {
+      const gpu = m[1]!;
+      const progress = translateInner(m[2]!, locale);
+      switch (locale) {
+        case "en-US":
+          return `Google Public API allocation service is busy; retrying ${gpu} (${progress})`;
+        case "zh-TW":
+          return `Google Public API 分配服務繁忙，正在重試分配 ${gpu}（${progress}）`;
+        case "zh-HK":
+          return `Google Public API 分配服務繁忙，正在重試分配 ${gpu}（${progress}）`;
+        case "ja-JP":
+          return `Google Public API の割り当てサービスが混雑しています。${gpu} を再試行中（${progress}）`;
+        case "ko-KR":
+          return `Google Public API 할당 서비스가 혼잡합니다. ${gpu} 재시도 중 (${progress})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("向 Google Colab Public API 请求分配 "),
+    re: /^向 Google Colab Public API 请求分配 (.+?) GPU（(.+?)）$/,
+    format: (m, locale) => {
+      const gpu = m[1]!;
+      const shape = m[2]!;
+      const shapeLabel =
+        shape === "高内存规格"
+          ? ({
+              "en-US": "High-RAM",
+              "zh-TW": "高記憶體規格",
+              "zh-HK": "高記憶體規格",
+              "ja-JP": "ハイメモリ仕様",
+              "ko-KR": "고용량 RAM",
+              "zh-CN": shape,
+            }[locale] ?? shape)
+          : ({
+              "en-US": "Standard",
+              "zh-TW": "預設規格",
+              "zh-HK": "預設規格",
+              "ja-JP": "標準仕様",
+              "ko-KR": "기본 사양",
+              "zh-CN": shape,
+            }[locale] ?? shape);
+      switch (locale) {
+        case "en-US":
+          return `Requesting ${gpu} GPU (${shapeLabel}) via Google Colab Public API`;
+        case "zh-TW":
+          return `向 Google Colab Public API 請求分配 ${gpu} GPU（${shapeLabel}）`;
+        case "zh-HK":
+          return `向 Google Colab Public API 請求分配 ${gpu} GPU（${shapeLabel}）`;
+        case "ja-JP":
+          return `Google Colab Public API へ ${gpu} GPU（${shapeLabel}）の割り当てを要求しています`;
+        case "ko-KR":
+          return `Google Colab Public API에 ${gpu} GPU (${shapeLabel}) 할당 요청 중`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("本次 Public API 分配请求将经由代理（"),
+    re: /^本次 Public API 分配请求将经由代理（(.+?)），后续连接与推理均不走代理$/,
+    format: (m, locale) => {
+      const label = m[1]!;
+      switch (locale) {
+        case "en-US":
+          return `This Public API allocation request will use proxy (${label}); subsequent connections and inference stay direct`;
+        case "zh-TW":
+          return `本次 Public API 分配請求將經由代理（${label}），後續連線與推論均不走代理`;
+        case "zh-HK":
+          return `本次 Public API 分配請求將經由代理（${label}），後續連線與推理均不經代理`;
+        case "ja-JP":
+          return `今回の Public API 割り当てリクエストはプロキシ（${label}）を経由します。以降の接続と推論は直接通信します`;
+        case "ko-KR":
+          return `이번 Public API 할당 요청은 프록시 (${label})를 경유하며 이후 연결과 추론은 직접 연결됩니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Google Colab Public API 当前 "),
+    re: /^Google Colab Public API 当前 (.+?) 算力紧张，暂未分配出 GPU（耗时 (.+?) 秒），(\d+) 秒后自动重试（(.+?)）$/,
+    format: (m, locale) => {
+      const gpu = m[1]!;
+      const elapsed = m[2]!;
+      const delay = m[3]!;
+      const next = translateInner(m[4]!, locale);
+      switch (locale) {
+        case "en-US":
+          return `Google Colab Public API capacity for ${gpu} is tight (took ${elapsed}s); retrying automatically in ${delay}s (${next})`;
+        case "zh-TW":
+          return `Google Colab Public API 目前 ${gpu} 算力吃緊，暫未分配出 GPU（耗時 ${elapsed} 秒），${delay} 秒後自動重試（${next}）`;
+        case "zh-HK":
+          return `Google Colab Public API 現時 ${gpu} 算力緊張，暫未分配出 GPU（耗時 ${elapsed} 秒），${delay} 秒後自動重試（${next}）`;
+        case "ja-JP":
+          return `Google Colab Public API の ${gpu} 在庫が混雑しており割り当てできませんでした（所要 ${elapsed} 秒）。${delay} 秒後に自動再試行します（${next}）`;
+        case "ko-KR":
+          return `Google Colab Public API의 ${gpu} 자원이 혼잡해 할당되지 않았습니다 (${elapsed}초 소요). ${delay}초 후 자동 재시도 (${next})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("Google Colab Public API 分配 "),
+    re: /^Google Colab Public API 分配 (.+?) GPU 暂时繁忙或超时（耗时 (.+?) 秒），(\d+) 秒后自动重试（(.+?)）$/,
+    format: (m, locale) => {
+      const gpu = m[1]!;
+      const elapsed = m[2]!;
+      const delay = m[3]!;
+      const next = translateInner(m[4]!, locale);
+      switch (locale) {
+        case "en-US":
+          return `Google Colab Public API allocation for ${gpu} GPU was busy or timed out (took ${elapsed}s); retrying automatically in ${delay}s (${next})`;
+        case "zh-TW":
+          return `Google Colab Public API 分配 ${gpu} GPU 暫時繁忙或逾時（耗時 ${elapsed} 秒），${delay} 秒後自動重試（${next}）`;
+        case "zh-HK":
+          return `Google Colab Public API 分配 ${gpu} GPU 暫時繁忙或逾時（耗時 ${elapsed} 秒），${delay} 秒後自動重試（${next}）`;
+        case "ja-JP":
+          return `Google Colab Public API の ${gpu} GPU 割り当てが混雑またはタイムアウトしました（所要 ${elapsed} 秒）。${delay} 秒後に自動再試行します（${next}）`;
+        case "ko-KR":
+          return `Google Colab Public API ${gpu} GPU 할당이 혼잡하거나 시간 초과되었습니다 (${elapsed}초 소요). ${delay}초 후 자동 재시도 (${next})`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("已通过 Public API 保存实例会话与控制令牌："),
+    re: /^已通过 Public API 保存实例会话与控制令牌：(.+)$/,
+    format: (m, locale) => {
+      const ep = m[1]!;
+      switch (locale) {
+        case "en-US":
+          return `Saved runtime session and control token via Public API: ${ep}`;
+        case "zh-TW":
+          return `已透過 Public API 儲存執行個體工作階段與控制權杖：${ep}`;
+        case "zh-HK":
+          return `已透過 Public API 儲存實例會話與控制權杖：${ep}`;
+        case "ja-JP":
+          return `Public API 経由でインスタンスセッションと制御トークンを保存しました: ${ep}`;
+        case "ko-KR":
+          return `Public API를 통해 인스턴스 세션과 제어 토큰을 저장했습니다: ${ep}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("正在为已有配额项目 (") && s.endsWith(") 启用 Colab Public API"),
+    re: /^正在为已有配额项目 \((.+?)\) 启用 Colab Public API$/,
+    format: (m, locale) => {
+      const pid = m[1]!;
+      switch (locale) {
+        case "en-US":
+          return `Enabling Colab Public API on existing quota project (${pid})`;
+        case "zh-TW":
+          return `正在為現有配額專案 (${pid}) 啟用 Colab Public API`;
+        case "zh-HK":
+          return `正在為現有配額項目 (${pid}) 啟用 Colab Public API`;
+        case "ja-JP":
+          return `既存のクォータプロジェクト (${pid}) で Colab Public API を有効化しています`;
+        case "ko-KR":
+          return `기존 할당량 프로젝트 (${pid})에서 Colab Public API를 활성화하는 중`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("已自动初始化免费 Colab Public API 配额项目 ("),
+    re: /^已自动初始化免费 Colab Public API 配额项目 \((.+?)\)$/,
+    format: (m, locale) => {
+      const pid = m[1]!;
+      switch (locale) {
+        case "en-US":
+          return `Automatically initialized free Colab Public API quota project (${pid})`;
+        case "zh-TW":
+          return `已自動初始化免費 Colab Public API 配額專案 (${pid})`;
+        case "zh-HK":
+          return `已自動初始化免費 Colab Public API 配額項目 (${pid})`;
+        case "ja-JP":
+          return `無料の Colab Public API クォータプロジェクト (${pid}) を自動初期化しました`;
+        case "ko-KR":
+          return `무료 Colab Public API 할당량 프로젝트 (${pid})를 자동 초기화했습니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("检测到网页版新启动了非 GPU 运行时（"),
+    re: /^检测到网页版新启动了非 GPU 运行时（(.+?)），请在 Colab 网页将运行时类型切换为 GPU 后连接$/,
+    format: (m, locale) => {
+      const ep = m[1]!;
+      switch (locale) {
+        case "en-US":
+          return `Detected a new non-GPU runtime started in Colab Web (${ep}); please switch Runtime type to GPU and connect`;
+        case "zh-TW":
+          return `偵測到網頁版新啟動了非 GPU 執行階段（${ep}），請在 Colab 網頁將執行階段類型切換為 GPU 後連線`;
+        case "zh-HK":
+          return `偵測到網頁版新啟動了非 GPU 運行環境（${ep}），請在 Colab 網頁將運行環境類型切換為 GPU 後連線`;
+        case "ja-JP":
+          return `Colab Web 版で新しい非 GPU ランタイム（${ep}）が検出されました。ランタイムタイプを GPU に変更して接続してください`;
+        case "ko-KR":
+          return `Colab 웹에서 새 비 GPU 런타임 (${ep})이 감지되었습니다. 런타임 유형을 GPU로 변경한 뒤 연결해 주세요`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("检测到网页版新启动的 ") && s.endsWith("，开始原生接管"),
+    re: /^检测到网页版新启动的 (.+?) GPU 实例（(.+?)），开始原生接管$/,
+    format: (m, locale) => {
+      const gpu = m[1]!;
+      const ep = m[2]!;
+      switch (locale) {
+        case "en-US":
+          return `Detected new ${gpu} GPU runtime started in Colab Web (${ep}); starting native takeover`;
+        case "zh-TW":
+          return `偵測到網頁版新啟動的 ${gpu} GPU 執行個體（${ep}），開始原生接管`;
+        case "zh-HK":
+          return `偵測到網頁版新啟動的 ${gpu} GPU 實例（${ep}），開始原生接管`;
+        case "ja-JP":
+          return `Colab Web 版で新しい ${gpu} GPU インスタンス（${ep}）を検出しました。ネイティブ引き継ぎを開始します`;
+        case "ko-KR":
+          return `Colab 웹에서 새로 시작된 ${gpu} GPU 인스턴스 (${ep})를 감지했습니다. 네이티브 인계를 시작합니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("正在接管已有远端 GPU 实例 "),
+    re: /^正在接管已有远端 GPU 实例 (.+?)（(.+?)）$/,
+    format: (m, locale) => {
+      const ep = m[1]!;
+      const gpu = m[2]!;
+      switch (locale) {
+        case "en-US":
+          return `Taking over existing remote GPU instance ${ep} (${gpu})`;
+        case "zh-TW":
+          return `正在接管現有遠端 GPU 執行個體 ${ep}（${gpu}）`;
+        case "zh-HK":
+          return `正在接管現有遠端 GPU 實例 ${ep}（${gpu}）`;
+        case "ja-JP":
+          return `既存のリモート GPU インスタンス ${ep}（${gpu}）を引き継いでいます`;
+        case "ko-KR":
+          return `기존 원격 GPU 인스턴스 ${ep} (${gpu})를 인계하는 중`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("正在接管远端实例 ") || s.startsWith("接管远端实例 "),
+    re: /^(?:正在)?接管远端实例 (.+)$/,
+    format: (m, locale) => {
+      const ep = m[1]!;
+      switch (locale) {
+        case "en-US":
+          return `Taking over remote instance ${ep}`;
+        case "zh-TW":
+          return `正在接管遠端執行個體 ${ep}`;
+        case "zh-HK":
+          return `正在接管遠端實例 ${ep}`;
+        case "ja-JP":
+          return `リモートインスタンス ${ep} を引き継いでいます`;
+        case "ko-KR":
+          return `원격 인스턴스 ${ep} 인계 중`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("准备原生接管远端 GPU 实例 "),
+    re: /^准备原生接管远端 GPU 实例 (.+)$/,
+    format: (m, locale) => {
+      const ep = m[1]!;
+      switch (locale) {
+        case "en-US":
+          return `Preparing native takeover of remote GPU instance ${ep}`;
+        case "zh-TW":
+          return `準備原生接管遠端 GPU 執行個體 ${ep}`;
+        case "zh-HK":
+          return `準備原生接管遠端 GPU 實例 ${ep}`;
+        case "ja-JP":
+          return `リモート GPU インスタンス ${ep} のネイティブ引き継ぎを準備しています`;
+        case "ko-KR":
+          return `원격 GPU 인스턴스 ${ep} 네이티브 인계를 준비하는 중`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("已接管并保存实例会话："),
+    re: /^已接管并保存实例会话：(.+)$/,
+    format: (m, locale) => {
+      const ep = m[1]!;
+      switch (locale) {
+        case "en-US":
+          return `Adopted and saved runtime session: ${ep}`;
+        case "zh-TW":
+          return `已接管並儲存執行個體工作階段：${ep}`;
+        case "zh-HK":
+          return `已接管並儲存實例會話：${ep}`;
+        case "ja-JP":
+          return `インスタンスを引き継ぎセッションを保存しました: ${ep}`;
+        case "ko-KR":
+          return `인스턴스를 인계하고 세션을 저장했습니다: ${ep}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("检测到已有") && s.endsWith("，正在平滑停止旧进程以完成接管"),
+    re: /^检测到已有(.+?)，正在平滑停止旧进程以完成接管$/,
+    format: (m, locale) => {
+      const label = m[1]!;
+      const labelText =
+        label === "远端释放保护守护进程"
+          ? ({
+              "en-US": "remote auto-release guard process",
+              "zh-TW": "遠端釋放保護背景程序",
+              "zh-HK": "遠端釋放保護守護進程",
+              "ja-JP": "リモート自動解放ガードプロセス",
+              "ko-KR": "원격 자동 해제 보호 프로세스",
+              "zh-CN": label,
+            }[locale] ?? label)
+          : ({
+              "en-US": "remote management service process",
+              "zh-TW": "遠端管理服務程序",
+              "zh-HK": "遠端管理服務進程",
+              "ja-JP": "リモート管理サービスプロセス",
+              "ko-KR": "원격 관리 서비스 프로세스",
+              "zh-CN": label,
+            }[locale] ?? label);
+      switch (locale) {
+        case "en-US":
+          return `Detected existing ${labelText}; stopping gracefully to complete takeover`;
+        case "zh-TW":
+          return `偵測到已有${labelText}，正在平滑停止舊程序以完成接管`;
+        case "zh-HK":
+          return `偵測到已有${labelText}，正在平滑停止舊進程以完成接管`;
+        case "ja-JP":
+          return `既存の${labelText}を検出しました。引き継ぎのため安全に停止しています`;
+        case "ko-KR":
+          return `기존 ${labelText}가 감지되어 인계를 위해 안전하게 종료하는 중입니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("中断分配期间检测到已创建的 GPU 实例 "),
+    re: /^中断分配期间检测到已创建的 GPU 实例 (.+?)，自动释放失败，请前往远端设备页手动停止$/,
+    format: (m, locale) => {
+      const ep = m[1]!;
+      switch (locale) {
+        case "en-US":
+          return `Detected GPU instance ${ep} created before cancellation, but automatic release failed; please stop it manually on the Device page`;
+        case "zh-TW":
+          return `中斷分配期間偵測到已建立的 GPU 執行個體 ${ep}，自動釋放失敗，請前往遠端裝置頁手動停止`;
+        case "zh-HK":
+          return `中斷分配期間偵測到已建立的 GPU 實例 ${ep}，自動釋放失敗，請前往遠端裝置頁手動停止`;
+        case "ja-JP":
+          return `割り当て中断中に作成された GPU インスタンス ${ep} を検出しましたが自動解放に失敗しました。リモートデバイスページから手動停止してください`;
+        case "ko-KR":
+          return `할당 중단 중 생성된 GPU 인스턴스 ${ep}를 감지했으나 자동 해제에 실패했습니다. 원격 기기 페이지에서 수동 중지하세요`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("已自动释放中断分配期间遗留的临时 "),
+    re: /^已自动释放中断分配期间遗留的临时 (.+?) GPU 实例：(.+)$/,
+    format: (m, locale) => {
+      const gpu = m[1]!;
+      const ep = m[2]!;
+      switch (locale) {
+        case "en-US":
+          return `Automatically released leftover ${gpu} GPU instance created during cancelled allocation: ${ep}`;
+        case "zh-TW":
+          return `已自動釋放中斷分配期間遺留的暫時 ${gpu} GPU 執行個體：${ep}`;
+        case "zh-HK":
+          return `已自動釋放中斷分配期間遺留的臨時 ${gpu} GPU 實例：${ep}`;
+        case "ja-JP":
+          return `割り当て中断時に残った一時 ${gpu} GPU インスタンスを自動解放しました: ${ep}`;
+        case "ko-KR":
+          return `할당 중단 중 남은 임시 ${gpu} GPU 인스턴스를 자동 해제했습니다: ${ep}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("查询当前 Colab 实例列表失败："),
+    re: /^查询当前 Colab 实例列表失败：([\s\S]+)$/,
+    format: (m, locale) => {
+      const detail = translateInner(m[1]!, locale);
+      switch (locale) {
+        case "en-US":
+          return `Failed to list current Colab runtimes: ${detail}`;
+        case "zh-TW":
+          return `查詢目前 Colab 執行個體清單失敗：${detail}`;
+        case "zh-HK":
+          return `查詢現時 Colab 實例清單失敗：${detail}`;
+        case "ja-JP":
+          return `現在の Colab インスタンス一覧の取得に失敗しました: ${detail}`;
+        case "ko-KR":
+          return `현재 Colab 인스턴스 목록 조회 실패: ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("保存接管实例会话失败："),
+    re: /^保存接管实例会话失败：([\s\S]+)$/,
+    format: (m, locale) => {
+      const detail = translateInner(m[1]!, locale);
+      switch (locale) {
+        case "en-US":
+          return `Failed to save adopted runtime session: ${detail}`;
+        case "zh-TW":
+          return `儲存接管執行個體工作階段失敗：${detail}`;
+        case "zh-HK":
+          return `儲存接管實例會話失敗：${detail}`;
+        case "ja-JP":
+          return `引き継いだインスタンスセッションの保存に失敗しました: ${detail}`;
+        case "ko-KR":
+          return `인계된 인스턴스 세션 저장 실패: ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    when: (s) => s.startsWith("写入 Colab Public API 配额项目配置失败："),
+    re: /^写入 Colab Public API 配额项目配置失败：([\s\S]+)$/,
+    format: (m, locale) => {
+      const detail = translateInner(m[1]!, locale);
+      switch (locale) {
+        case "en-US":
+          return `Failed to save Colab Public API quota project configuration: ${detail}`;
+        case "zh-TW":
+          return `寫入 Colab Public API 配額專案設定失敗：${detail}`;
+        case "zh-HK":
+          return `寫入 Colab Public API 配額項目設定失敗：${detail}`;
+        case "ja-JP":
+          return `Colab Public API クォータプロジェクト設定の書き込みに失敗しました: ${detail}`;
+        case "ko-KR":
+          return `Colab Public API 할당량 프로젝트 설정 저장 실패: ${detail}`;
         default:
           return m[0];
       }

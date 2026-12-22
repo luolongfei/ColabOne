@@ -2857,6 +2857,15 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if createNew {
 			title = "新增启动远端 GPU"
 		}
+		c.mu.Lock()
+		curAssignMode := normalizeColabOneAssignMode(c.settings["assign_mode"])
+		c.mu.Unlock()
+		if !hasSharePolicy && shareID == "" && curAssignMode == COLABONE_ASSIGN_MODE_WEB_TAKEOVER && (createNew || len(c.vaultSessions()) == 0) {
+			title = "等待在 Colab 网页版启动 GPU"
+		}
+		if shareID != "" && curAssignMode == COLABONE_ASSIGN_MODE_WEB_TAKEOVER {
+			return nil, errors.New("当前 GPU 分配方式为「网页版开机接管」，暂不支持工作流分享自动启动独立 GPU；请先在设置中切换为「Public API 直连」或「旧隧道直连」")
+		}
 		var result map[string]any
 		if !hasSharePolicy && shareID == "" {
 			result, err = c.startHostRuntimeOp(title, createNew, gpu, targetGPU, nil)
@@ -2910,11 +2919,14 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		cancelTitle := "正在取消 GPU 分配"
 		if asBool(op["allocated"]) {
 			cancelTitle = "正在取消启动并释放实例"
+		} else if asBool(op["web_takeover_waiting"]) {
+			cancelTitle = "正在取消网页版等待接管"
 		}
 		nextOp["title"] = cancelTitle
 		nextOp["cancellable"] = false
 		nextOp["cancelling"] = true
 		nextOp["waiting_retry"] = false
+		nextOp["web_takeover_waiting"] = false
 		nextOp["retry_at"] = 0.0
 		c.startCancel.Set()
 		var oneShotCancelled bool
@@ -2929,6 +2941,87 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			c.log("已同步取消待执行的即跑即释任务", "ComfyUI", "info")
 		}
 		return map[string]any{"ok": true, "cancelled": true}, nil
+
+	case "runtime.adopt":
+		targetEP := asTrimmedString(payload["endpoint"])
+		if targetEP == "" {
+			return nil, errors.New("缺少远端实例标识")
+		}
+		force := asBool(payload["force"])
+		if sessions := c.vaultSessions(); sessions != nil {
+			if _, owned := sessions[targetEP]; owned {
+				return nil, errors.New("该实例已由本机 ColabOne 接管")
+			}
+		}
+		c.monitorMu.Lock()
+		obs := c.externalObservations[targetEP]
+		obsSource := ""
+		if obs != nil {
+			obsSource = asString(obs["source"])
+		}
+		isRemoteColabOne := obsSource == "remote_colabone"
+		c.monitorMu.Unlock()
+		if !isRemoteColabOne && !force && obsSource == "" && c.provider != nil {
+			if prober, ok := c.provider.(ExternalRemoteColabOneProber); ok {
+				probeCtx, probeCancel := context.WithTimeout(ctx, 4*time.Second)
+				hasBoot, probeErr := prober.ProbeExternalRemoteColabOne(probeCtx, targetEP)
+				probeCancel()
+				if probeErr == nil && hasBoot {
+					isRemoteColabOne = true
+					c.monitorMu.Lock()
+					slot := c.externalObservations[targetEP]
+					if slot == nil {
+						slot = map[string]any{}
+						c.externalObservations[targetEP] = slot
+					}
+					slot["source"] = "remote_colabone"
+					c.monitorMu.Unlock()
+				}
+			}
+		}
+		if isRemoteColabOne && !force {
+			return nil, errors.New("该远端实例正在运行另一台 ColabOne 远端管理服务，确认接管将替换旧服务并断开原客户端控制")
+		}
+		extGPU := ""
+		c.mu.Lock()
+		if acct := asMap(c.data["account"]); acct != nil {
+			for _, inst := range asMapSlice(acct["instances"]) {
+				if asTrimmedString(inst["id"]) == targetEP {
+					extGPU = strings.ToUpper(asTrimmedString(inst["accelerator"]))
+					break
+				}
+			}
+		}
+		c.mu.Unlock()
+		result, err := c.asyncOperation(
+			"接管远端实例 "+targetEP,
+			func() error {
+				return c.Adopt(c.rootCtx, targetEP)
+			},
+			map[string]any{
+				"kind":              "runtime_start",
+				"adopting":          true,
+				"endpoint":          targetEP,
+				"cancellable":       true,
+				"cancelling":        false,
+				"waiting_retry":     false,
+				"retry_at":          0.0,
+				"allocated":         false,
+				"gpu":               extGPU,
+				"share_id":          "",
+				"share_start_token": "",
+			},
+			func() error {
+				c.clearPendingShareReleaseOverride()
+				c.startCancel.Clear()
+				return nil
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+		result["started"] = true
+		return result, nil
 
 	case "runtime.release":
 		targetEP := asString(payload["endpoint"])

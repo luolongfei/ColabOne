@@ -38,9 +38,12 @@ import (
 
 // ColabOne credential store and GCP quota-project constants.
 const (
-	COLABONE_KEYRING_SERVICE       = "ColabOne"
-	COLABONE_GCP_ADC_CLIENT_PREFIX = "764086051850-"
-	COLABONE_QUOTA_PROJECT_PREFIX  = "colabone-drive-"
+	COLABONE_KEYRING_SERVICE         = "ColabOne"
+	COLABONE_GCP_ADC_CLIENT_PREFIX   = "764086051850-"
+	COLABONE_QUOTA_PROJECT_PREFIX    = "colabone-drive-"
+	COLABONE_COLAB_PUBLIC_API_SERVICE = "colaboratory.googleapis.com"
+
+	colabOneVaultColabPublicAPIProjectKey = "colab_public_api_project"
 
 	// Google Colab CLI public OAuth 2.0 installed-app configuration (Apache-2.0).
 	COLABONE_OAUTH_CLIENT_ID     = "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com"
@@ -601,8 +604,9 @@ type ColabOneAuth struct {
 	loopbackActive atomic.Bool
 	locale         string
 
-	quotaProbeCache *quotaProbeCacheEntry
-	quotaEpoch      uint64
+	quotaProbeCache          *quotaProbeCacheEntry
+	colabPublicAPIProbeCache *quotaProbeCacheEntry
+	quotaEpoch               uint64
 
 	httpClient            *http.Client
 	renderOAuthPage       OAuthPageRenderer
@@ -1221,6 +1225,19 @@ func (a *ColabOneAuth) InvalidateDriveQuotaProject() {
 	a.quotaProbeCache = nil
 }
 
+// InvalidateColabPublicAPIQuotaProject clears the cached colab_public_api_project
+// and resets the in-memory Public API quota probe cache.
+func (a *ColabOneAuth) InvalidateColabPublicAPIQuotaProject() {
+	a.quotaMu.Lock()
+	defer a.quotaMu.Unlock()
+	a.quotaEpoch++
+	if a.getVaultString(colabOneVaultColabPublicAPIProjectKey) != "" {
+		_ = a.vaultDelete(colabOneVaultColabPublicAPIProjectKey)
+	}
+	a.mirrorActiveColabPublicAPIProjectToRegistryLocked("")
+	a.colabPublicAPIProbeCache = nil
+}
+
 func (a *ColabOneAuth) detachRefreshFlightsLocked() []context.CancelFunc {
 	if len(a.refreshFlights) == 0 {
 		return nil
@@ -1247,6 +1264,7 @@ func (a *ColabOneAuth) ResetAccountState() {
 	a.quotaMu.Lock()
 	a.quotaEpoch++
 	a.quotaProbeCache = nil
+	a.colabPublicAPIProbeCache = nil
 	a.quotaMu.Unlock()
 	a.mu.Unlock()
 	for _, cancel := range cancels {
@@ -1797,8 +1815,492 @@ func (a *ColabOneAuth) setQuotaNegativeCache(startEpoch uint64, initialSub, reas
 	return true
 }
 
+func (a *ColabOneAuth) setColabPublicAPIQuotaNegativeCache(startEpoch uint64, initialSub, reason string) bool {
+	a.quotaMu.Lock()
+	defer a.quotaMu.Unlock()
+	if a.isQuotaStaleLocked(startEpoch, initialSub) {
+		return false
+	}
+	a.colabPublicAPIProbeCache = &quotaProbeCacheEntry{
+		timestamp: a.now(),
+		projectID: "",
+		reason:    reason,
+	}
+	return true
+}
+
+// EnsureColabPublicAPIQuotaProject silently discovers or provisions a free GCP
+// quota project with colaboratory.googleapis.com enabled for Colab Public API
+// allocation. It reuses any existing ColabOne-owned project (including the Drive
+// quota project) so at most one free project is created per Google account.
+func (a *ColabOneAuth) EnsureColabPublicAPIQuotaProject(
+	ctx context.Context,
+	onLog func(msg, source, level string),
+	forceRefresh bool,
+) (string, string) {
+	if !a.RequiresDriveQuotaProject() {
+		return "", "not_required"
+	}
+
+	if !forceRefresh {
+		a.quotaMu.Lock()
+		if cached := a.getVaultString(colabOneVaultColabPublicAPIProjectKey); isValidProjectID(cached) {
+			a.quotaMu.Unlock()
+			return cached, "cached"
+		}
+		if a.colabPublicAPIProbeCache != nil {
+			entry := *a.colabPublicAPIProbeCache
+			if entry.projectID != "" && isValidProjectID(entry.projectID) {
+				a.quotaMu.Unlock()
+				return entry.projectID, entry.reason
+			}
+			if a.now().Sub(entry.timestamp) < a.quotaNegativeCacheTTL {
+				a.quotaMu.Unlock()
+				return "", entry.reason
+			}
+		}
+		a.quotaMu.Unlock()
+	}
+
+	releaseSem, semErr := a.acquireQuotaProbeSem(ctx)
+	if semErr != nil {
+		return "", "network_error"
+	}
+	defer releaseSem()
+
+	if !a.RequiresDriveQuotaProject() {
+		return "", "not_required"
+	}
+
+	a.quotaMu.Lock()
+	if !forceRefresh {
+		if cached := a.getVaultString(colabOneVaultColabPublicAPIProjectKey); isValidProjectID(cached) {
+			a.quotaMu.Unlock()
+			return cached, "cached"
+		}
+		if a.colabPublicAPIProbeCache != nil {
+			entry := *a.colabPublicAPIProbeCache
+			if entry.projectID != "" && isValidProjectID(entry.projectID) {
+				a.quotaMu.Unlock()
+				return entry.projectID, entry.reason
+			}
+			if a.now().Sub(entry.timestamp) < a.quotaNegativeCacheTTL {
+				a.quotaMu.Unlock()
+				return "", entry.reason
+			}
+		}
+	}
+	startEpoch := a.quotaEpoch
+	initialSub := ""
+	if prof := a.getProfileMap(); prof != nil {
+		initialSub = prof["sub"]
+	}
+	existingCloudProj := a.getVaultString("cloud_project")
+	var saved ColabOneCredentials
+	savedOK, _ := a.vaultGetJSON("colab", &saved)
+	a.quotaMu.Unlock()
+
+	if !savedOK || !strings.HasPrefix(saved.ClientID, COLABONE_GCP_ADC_CLIENT_PREFIX) {
+		return "", "not_required"
+	}
+
+	hasCloudScope := false
+	for _, s := range saved.Scopes {
+		if strings.Contains(strings.ToLower(s), "cloud-platform") {
+			hasCloudScope = true
+			break
+		}
+	}
+	if !hasCloudScope {
+		if !a.setColabPublicAPIQuotaNegativeCache(startEpoch, initialSub, "no_cloud_scope") {
+			return "", "account_changed"
+		}
+		return "", "no_cloud_scope"
+	}
+
+	quotaStale := func() bool {
+		a.quotaMu.Lock()
+		defer a.quotaMu.Unlock()
+		return a.isQuotaStaleLocked(startEpoch, initialSub)
+	}
+
+	persistProject := func(projectID, reasonTag string) (string, string) {
+		a.quotaMu.Lock()
+		defer a.quotaMu.Unlock()
+		if a.isQuotaStaleLocked(startEpoch, initialSub) {
+			return "", "account_changed"
+		}
+		_ = a.vaultSet(colabOneVaultColabPublicAPIProjectKey, projectID)
+		a.mirrorActiveColabPublicAPIProjectToRegistryLocked(projectID)
+		a.colabPublicAPIProbeCache = &quotaProbeCacheEntry{
+			timestamp: a.now(),
+			projectID: projectID,
+			reason:    reasonTag,
+		}
+		return projectID, reasonTag
+	}
+
+	creds, err := a.Credentials(ctx, "colab")
+	if err != nil {
+		if quotaStale() {
+			return "", "account_changed"
+		}
+		return "", "network_error"
+	}
+	if quotaStale() {
+		return "", "account_changed"
+	}
+	token := creds.Token
+
+	// 0) Fast path: check existing cached Drive quota project first so we reuse the
+	//    same ColabOne project without even listing all GCP projects.
+	failedColabOne := make(map[string]quotaEnableResult)
+	if isValidProjectID(existingCloudProj) {
+		enabled, checkErr := a.colabPublicAPIEnabled(ctx, token, existingCloudProj)
+		if checkErr != nil {
+			return "", "network_error"
+		}
+		if enabled {
+			return persistProject(existingCloudProj, "reused_cloud_project")
+		}
+		if strings.HasPrefix(existingCloudProj, COLABONE_QUOTA_PROJECT_PREFIX) {
+			if quotaStale() {
+				return "", "account_changed"
+			}
+			emitAuthLog(onLog, fmt.Sprintf("正在为已有配额项目 (%s) 启用 Colab Public API", existingCloudProj), "GPU", "info")
+			res, enableErr := a.enableColabPublicAPI(ctx, token, existingCloudProj, quotaStale)
+			if errors.Is(enableErr, errQuotaStale) {
+				return "", "account_changed"
+			}
+			if enableErr != nil {
+				return "", "network_error"
+			}
+			if res.enabled {
+				return persistProject(existingCloudProj, "reused_colabone_project")
+			}
+			failedColabOne[existingCloudProj] = res
+		}
+	}
+
+	listURL := a.crmBaseURL + "/v1/projects?filter=" + url.QueryEscape("lifecycleState:ACTIVE") + "&pageSize=50"
+	status, body, err := a.doBearerJSON(ctx, http.MethodGet, listURL, token, "", nil, 12*time.Second)
+	if err != nil {
+		return "", "network_error"
+	}
+	if status != http.StatusOK {
+		if isTransientQuotaHTTPStatus(status) {
+			return "", "network_error"
+		}
+		reason := classifyGCPErrorReason(string(body))
+		if !a.setColabPublicAPIQuotaNegativeCache(startEpoch, initialSub, reason) {
+			return "", "account_changed"
+		}
+		if reason != "gcp_tos_required" {
+			a.logQuotaFailure(onLog, "list_projects", "", status, body, 0, nil)
+		}
+		return "", reason
+	}
+
+	var listResp struct {
+		Projects []struct {
+			ProjectID      string `json:"projectId"`
+			LifecycleState string `json:"lifecycleState"`
+		} `json:"projects"`
+	}
+	if len(bytes.TrimSpace(body)) > 0 {
+		if err := json.Unmarshal(body, &listResp); err != nil {
+			return "", "network_error"
+		}
+	}
+
+	activeProjects := make([]string, 0, len(listResp.Projects))
+	activeSet := make(map[string]bool, len(listResp.Projects))
+	for _, p := range listResp.Projects {
+		if isValidProjectID(p.ProjectID) && strings.ToUpper(p.LifecycleState) == "ACTIVE" {
+			activeProjects = append(activeProjects, p.ProjectID)
+			activeSet[p.ProjectID] = true
+		}
+	}
+	// Drop any fast-path failure recorded for a cached cloud_project that is no
+	// longer ACTIVE (e.g. deleted by the user) so step 3 can create a fresh v2 project.
+	for pid := range failedColabOne {
+		if !activeSet[pid] {
+			delete(failedColabOne, pid)
+		}
+	}
+
+	// 1) Reuse an existing ColabOne-owned free quota project first.
+	for _, pid := range activeProjects {
+		if !strings.HasPrefix(pid, COLABONE_QUOTA_PROJECT_PREFIX) {
+			continue
+		}
+		if _, alreadyFailed := failedColabOne[pid]; alreadyFailed {
+			continue
+		}
+		enabled, err := a.colabPublicAPIEnabled(ctx, token, pid)
+		if err != nil {
+			return "", "network_error"
+		}
+		if !enabled {
+			if quotaStale() {
+				return "", "account_changed"
+			}
+			res, err := a.enableColabPublicAPI(ctx, token, pid, quotaStale)
+			if errors.Is(err, errQuotaStale) {
+				return "", "account_changed"
+			}
+			if err != nil {
+				return "", "network_error"
+			}
+			enabled = res.enabled
+			if !enabled {
+				failedColabOne[pid] = res
+			}
+		}
+		if enabled {
+			return persistProject(pid, "reused_colabone_project")
+		}
+	}
+
+	// 2) Read-only check: reuse an existing active project that already has
+	//    colaboratory.googleapis.com enabled (never mutate unrelated projects).
+	limit := len(activeProjects)
+	if limit > 10 {
+		limit = 10
+	}
+	for _, pid := range activeProjects[:limit] {
+		if strings.HasPrefix(pid, COLABONE_QUOTA_PROJECT_PREFIX) || pid == existingCloudProj {
+			continue
+		}
+		enabled, err := a.colabPublicAPIEnabled(ctx, token, pid)
+		if err != nil {
+			return "", "network_error"
+		}
+		if enabled {
+			return persistProject(pid, "reused_existing_project")
+		}
+	}
+
+	// 3) Attempt once to create a single free dedicated quota project (using the
+	//    same deterministic ID as Drive so one free project serves both services).
+	if quotaStale() {
+		return "", "account_changed"
+	}
+	profile, err := a.Profile(ctx)
+	if err != nil {
+		if quotaStale() {
+			return "", "account_changed"
+		}
+		return "", "network_error"
+	}
+	sub := profile["sub"]
+	if sub == "" {
+		return "", "gcp_project_unavailable"
+	}
+	if initialSub != "" && sub != initialSub {
+		return "", "account_changed"
+	}
+	if quotaStale() {
+		return "", "account_changed"
+	}
+	if initialSub == "" {
+		initialSub = sub
+	}
+
+	candidates := []string{
+		COLABONE_QUOTA_PROJECT_PREFIX + shortSHA256Hex("colabone-drive:"+sub, 10),
+		COLABONE_QUOTA_PROJECT_PREFIX + shortSHA256Hex("colabone-drive:v2:"+sub, 10),
+	}
+
+	for _, ownCand := range candidates {
+		failRes, exists := failedColabOne[ownCand]
+		if !exists {
+			continue
+		}
+		if failRes.transient {
+			if quotaStale() {
+				return "", "account_changed"
+			}
+			a.logQuotaFailure(onLog, "enable_colab_public_api", ownCand, failRes.status, failRes.body, failRes.fallbackStatus, failRes.fallbackBody)
+			return "", "network_error"
+		}
+		reason := classifyEnableFailureReason(failRes)
+		if !a.setColabPublicAPIQuotaNegativeCache(startEpoch, initialSub, reason) {
+			return "", "account_changed"
+		}
+		if reason != "gcp_tos_required" {
+			a.logQuotaFailure(onLog, "enable_colab_public_api", ownCand, failRes.status, failRes.body, failRes.fallbackStatus, failRes.fallbackBody)
+		}
+		return "", reason
+	}
+
+	emitAuthLog(onLog, "正在自动初始化免费 Colab Public API 配额项目（仅首次检测）", "GPU", "info")
+
+	pid := candidates[0]
+	var createStatus int
+	var createBody []byte
+	for idx, cand := range candidates {
+		pid = cand
+		createStatus, createBody, err = a.doBearerJSON(
+			ctx,
+			http.MethodPost,
+			a.crmBaseURL+"/v1/projects",
+			token,
+			"",
+			map[string]string{
+				"projectId": pid,
+				"name":      "ColabOne Drive",
+			},
+			15*time.Second,
+		)
+		if err != nil {
+			return "", "network_error"
+		}
+		if createStatus == http.StatusConflict && idx+1 < len(candidates) {
+			continue
+		}
+		break
+	}
+
+	if createStatus != http.StatusOK {
+		if isTransientQuotaHTTPStatus(createStatus) {
+			return "", "network_error"
+		}
+		reason := classifyGCPErrorReason(string(createBody))
+		if !a.setColabPublicAPIQuotaNegativeCache(startEpoch, initialSub, reason) {
+			return "", "account_changed"
+		}
+		if reason != "gcp_tos_required" {
+			a.logQuotaFailure(onLog, "create_project", pid, createStatus, createBody, 0, nil)
+		}
+		return "", reason
+	}
+
+	var op gcpOperation
+	if len(bytes.TrimSpace(createBody)) > 0 {
+		if err := json.Unmarshal(createBody, &op); err != nil {
+			return "", "network_error"
+		}
+	}
+	var lastPollStatus int
+	var lastPollBody []byte
+	const maxProjectCreatePolls = 20
+	deadline := a.now().Add(25 * time.Second)
+	for polls := 0; !op.Done && op.Name != "" && polls < maxProjectCreatePolls && a.now().Before(deadline); polls++ {
+		if quotaStale() {
+			return "", "account_changed"
+		}
+		if err := a.sleep(ctx, 1500*time.Millisecond); err != nil {
+			return "", "network_error"
+		}
+		pollStatus, pollBody, err := a.doBearerJSON(
+			ctx,
+			http.MethodGet,
+			a.crmBaseURL+"/v1/"+op.Name,
+			token,
+			"",
+			nil,
+			12*time.Second,
+		)
+		if err != nil {
+			return "", "network_error"
+		}
+		lastPollStatus = pollStatus
+		lastPollBody = pollBody
+		if pollStatus != http.StatusOK {
+			if isTransientQuotaHTTPStatus(pollStatus) {
+				continue
+			}
+			break
+		}
+		var nextOp gcpOperation
+		if len(bytes.TrimSpace(pollBody)) > 0 {
+			if err := json.Unmarshal(pollBody, &nextOp); err != nil {
+				return "", "network_error"
+			}
+		}
+		op = nextOp
+	}
+
+	if len(op.Error) > 0 || !op.Done {
+		if len(op.Error) == 0 && (lastPollStatus == 0 || lastPollStatus == http.StatusOK || isTransientQuotaHTTPStatus(lastPollStatus)) {
+			if quotaStale() {
+				return "", "account_changed"
+			}
+			failBody := lastPollBody
+			failStatus := lastPollStatus
+			if lastPollStatus == 0 || lastPollStatus == http.StatusOK {
+				failStatus = 0
+				failBody = []byte("operation timed out")
+			}
+			a.logQuotaFailure(onLog, "poll_project", pid, failStatus, failBody, 0, nil)
+			return "", "network_error"
+		}
+		var failStatus int
+		var failBody []byte
+		if len(op.Error) > 0 {
+			failStatus = 0
+			failBody, _ = json.Marshal(op.Error)
+		} else {
+			failStatus = lastPollStatus
+			failBody = lastPollBody
+		}
+		reason := classifyGCPErrorReason(string(failBody))
+		if !a.setColabPublicAPIQuotaNegativeCache(startEpoch, initialSub, reason) {
+			return "", "account_changed"
+		}
+		if reason != "gcp_tos_required" {
+			a.logQuotaFailure(onLog, "poll_project", pid, failStatus, failBody, 0, nil)
+		}
+		return "", reason
+	}
+
+	if quotaStale() {
+		return "", "account_changed"
+	}
+	enableRes, err := a.enableColabPublicAPI(ctx, token, pid, quotaStale)
+	if errors.Is(err, errQuotaStale) {
+		return "", "account_changed"
+	}
+	if err != nil {
+		return "", "network_error"
+	}
+	if enableRes.enabled {
+		resPID, resReason := persistProject(pid, "created_colabone_project")
+		if resPID != "" {
+			emitAuthLog(
+				onLog,
+				fmt.Sprintf("已自动初始化免费 Colab Public API 配额项目 (%s)", pid),
+				"GPU",
+				"info",
+			)
+		}
+		return resPID, resReason
+	}
+	if enableRes.transient {
+		if quotaStale() {
+			return "", "account_changed"
+		}
+		a.logQuotaFailure(onLog, "enable_colab_public_api", pid, enableRes.status, enableRes.body, enableRes.fallbackStatus, enableRes.fallbackBody)
+		return "", "network_error"
+	}
+
+	reason := classifyEnableFailureReason(enableRes)
+	if !a.setColabPublicAPIQuotaNegativeCache(startEpoch, initialSub, reason) {
+		return "", "account_changed"
+	}
+	if reason != "gcp_tos_required" {
+		a.logQuotaFailure(onLog, "enable_colab_public_api", pid, enableRes.status, enableRes.body, enableRes.fallbackStatus, enableRes.fallbackBody)
+	}
+	return "", reason
+}
+
 func (a *ColabOneAuth) driveAPIEnabled(ctx context.Context, accessToken, projectID string) (bool, error) {
 	return a.serviceEnabled(ctx, accessToken, projectID, "drive.googleapis.com")
+}
+
+func (a *ColabOneAuth) colabPublicAPIEnabled(ctx context.Context, accessToken, projectID string) (bool, error) {
+	return a.serviceEnabled(ctx, accessToken, projectID, COLABONE_COLAB_PUBLIC_API_SERVICE)
 }
 
 func (a *ColabOneAuth) serviceEnabled(ctx context.Context, accessToken, projectID, serviceName string) (bool, error) {
@@ -1973,8 +2475,27 @@ func (a *ColabOneAuth) enableDriveAPI(
 	projectID string,
 	quotaStale func() bool,
 ) (quotaEnableResult, error) {
+	return a.enableProjectServiceWithBootstrap(ctx, accessToken, projectID, "drive.googleapis.com", quotaStale)
+}
+
+func (a *ColabOneAuth) enableColabPublicAPI(
+	ctx context.Context,
+	accessToken string,
+	projectID string,
+	quotaStale func() bool,
+) (quotaEnableResult, error) {
+	return a.enableProjectServiceWithBootstrap(ctx, accessToken, projectID, COLABONE_COLAB_PUBLIC_API_SERVICE, quotaStale)
+}
+
+func (a *ColabOneAuth) enableProjectServiceWithBootstrap(
+	ctx context.Context,
+	accessToken string,
+	projectID string,
+	serviceName string,
+	quotaStale func() bool,
+) (quotaEnableResult, error) {
 	// 1) Primary attempt with X-Goog-User-Project: projectID (works when Service Usage is active).
-	res, err := a.enableProjectService(ctx, accessToken, projectID, "drive.googleapis.com", projectID, 3, true, quotaStale)
+	res, err := a.enableProjectService(ctx, accessToken, projectID, serviceName, projectID, 3, true, quotaStale)
 	if err != nil || res.enabled || res.transient {
 		return res, err
 	}
@@ -1984,7 +2505,7 @@ func (a *ColabOneAuth) enableDriveAPI(
 
 	// 2) Fallback without X-Goog-User-Project for bare REST-created projects where
 	//    serviceusage.googleapis.com is not yet enabled on projectID.
-	fbRes, fbErr := a.enableProjectService(ctx, accessToken, projectID, "drive.googleapis.com", "", 1, false, quotaStale)
+	fbRes, fbErr := a.enableProjectService(ctx, accessToken, projectID, serviceName, "", 1, false, quotaStale)
 	if fbErr != nil {
 		return quotaEnableResult{}, fbErr
 	}
@@ -1996,7 +2517,7 @@ func (a *ColabOneAuth) enableDriveAPI(
 	anyTransient := fbRes.transient
 
 	// 3) Bootstrap baseline APIs via cloudapis.googleapis.com (matching gcloud projects
-	//    create --enable-cloud-apis) or serviceusage.googleapis.com itself, then re-enable Drive API.
+	//    create --enable-cloud-apis) or serviceusage.googleapis.com itself, then re-enable the target API.
 	bootstrapped := false
 	for _, bootstrapSvc := range []string{"cloudapis.googleapis.com", "serviceusage.googleapis.com"} {
 		for _, qp := range []string{"", projectID} {
@@ -2019,14 +2540,14 @@ func (a *ColabOneAuth) enableDriveAPI(
 	if bootstrapped {
 		// Allow propagation retries even if initial responses still report Service Usage
 		// disabled while the freshly enabled baseline APIs propagate across GCP edges.
-		postRes, postErr := a.enableProjectService(ctx, accessToken, projectID, "drive.googleapis.com", projectID, 4, false, quotaStale)
+		postRes, postErr := a.enableProjectService(ctx, accessToken, projectID, serviceName, projectID, 4, false, quotaStale)
 		if postErr != nil || postRes.enabled {
 			return postRes, postErr
 		}
 		if postRes.transient {
 			return postRes, nil
 		}
-		postFBRes, postFBErr := a.enableProjectService(ctx, accessToken, projectID, "drive.googleapis.com", "", 1, false, quotaStale)
+		postFBRes, postFBErr := a.enableProjectService(ctx, accessToken, projectID, serviceName, "", 1, false, quotaStale)
 		if postFBErr != nil {
 			return quotaEnableResult{}, postFBErr
 		}
@@ -2294,14 +2815,21 @@ func (a *ColabOneAuth) colabFinishWithFlow(ctx context.Context, code string, exp
 	}
 
 	targetCloudProj := ""
+	targetColabAPIProj := ""
 	sameActiveAccount := prev != nil && profile["sub"] != "" && profile["sub"] == prev["sub"]
 	if sameActiveAccount {
 		if curProj := a.getVaultString("cloud_project"); isValidProjectID(curProj) {
 			targetCloudProj = curProj
 		}
+		if curAPIProj := a.getVaultString(colabOneVaultColabPublicAPIProjectKey); isValidProjectID(curAPIProj) {
+			targetColabAPIProj = curAPIProj
+		}
 	}
 	if existingIdx >= 0 && targetCloudProj == "" && isValidProjectID(records[existingIdx].CloudProject) {
 		targetCloudProj = records[existingIdx].CloudProject
+	}
+	if existingIdx >= 0 && targetColabAPIProj == "" && isValidProjectID(records[existingIdx].ColabPublicAPIProject) {
+		targetColabAPIProj = records[existingIdx].ColabPublicAPIProject
 	}
 
 	// Preserve cached display name/picture if re-authentication returned sparse fields.
@@ -2333,8 +2861,15 @@ func (a *ColabOneAuth) colabFinishWithFlow(ctx context.Context, code string, exp
 			a.quotaMu.Unlock()
 			return nil, projErr
 		}
+		if err := a.syncActiveColabPublicAPIProjectKeyLocked(targetColabAPIProj); err != nil {
+			a.restoreActiveVaultSnapshotLocked(prevSnap)
+			a.quotaEpoch = prevQuotaEpoch
+			a.quotaMu.Unlock()
+			return nil, err
+		}
 	}
 	a.quotaProbeCache = nil
+	a.colabPublicAPIProbeCache = nil
 	if err := a.vaultSet("google_profile", storedProfile); err != nil {
 		a.restoreActiveVaultSnapshotLocked(prevSnap)
 		a.quotaEpoch = prevQuotaEpoch
@@ -2366,6 +2901,7 @@ func (a *ColabOneAuth) colabFinishWithFlow(ctx context.Context, code string, exp
 			rec.Picture = colabOneSanitizePictureURL(storedProfile["picture"])
 		}
 		rec.CloudProject = targetCloudProj
+		rec.ColabPublicAPIProject = targetColabAPIProj
 		if rec.AddedAt == 0 {
 			rec.AddedAt = nowTS
 		}
@@ -2381,7 +2917,8 @@ func (a *ColabOneAuth) colabFinishWithFlow(ctx context.Context, code string, exp
 				Email:        inEmail,
 				Name:         colabOneSanitizeProfileName(storedProfile["name"]),
 				Picture:      colabOneSanitizePictureURL(storedProfile["picture"]),
-				CloudProject: targetCloudProj,
+				CloudProject:          targetCloudProj,
+				ColabPublicAPIProject: targetColabAPIProj,
 				AddedAt:      nowTS,
 				LastUsedAt:   nowTS,
 			})

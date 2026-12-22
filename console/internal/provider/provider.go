@@ -198,9 +198,10 @@ func (s *kernelSlot) setRuntime(rt KernelClient) {
 type ColabOneProvider struct {
 	auth                AuthProvider
 	vault               VaultStore
-	rootDir             string
-	clientFactory       ClientFactory
-	contents            ContentsClient
+	rootDir                string
+	clientFactory          ClientFactory
+	publicAPIClientFactory ClientFactory
+	contents               ContentsClient
 	kernelFactory       KernelFactory
 	driveMounterFactory DriveMounterFactory
 	bundler             ServiceBundler
@@ -218,9 +219,10 @@ type ColabOneProvider struct {
 	releasePollInterval time.Duration
 	readyTimeout        time.Duration
 	readyPollInterval   time.Duration
-	readyLogInterval    time.Duration
-	uploadRetryDelay    time.Duration
-	nowFn               func() time.Time
+	readyLogInterval        time.Duration
+	uploadRetryDelay        time.Duration
+	webTakeoverPollInterval time.Duration
+	nowFn                   func() time.Time
 	sleepFn             func(ctx context.Context, d time.Duration) error
 
 	stateMu   sync.Mutex
@@ -309,6 +311,10 @@ func NewColabOneProvider(cfg ColabOneProviderConfig) *ColabOneProvider {
 	if uploadRetry <= 0 {
 		uploadRetry = 1 * time.Second
 	}
+	webTakeoverPoll := cfg.WebTakeoverPollInterval
+	if webTakeoverPoll <= 0 {
+		webTakeoverPoll = defaultWebTakeoverPollInterval
+	}
 	nowFn := cfg.NowFn
 	if nowFn == nil {
 		nowFn = time.Now
@@ -325,9 +331,10 @@ func NewColabOneProvider(cfg ColabOneProviderConfig) *ColabOneProvider {
 	return &ColabOneProvider{
 		auth:                cfg.Auth,
 		vault:               cfg.Vault,
-		rootDir:             cfg.RootDir,
-		clientFactory:       cfg.ClientFactory,
-		contents:            contents,
+		rootDir:                 cfg.RootDir,
+		clientFactory:           cfg.ClientFactory,
+		publicAPIClientFactory:  cfg.PublicAPIClientFactory,
+		contents:                contents,
 		kernelFactory:       cfg.KernelFactory,
 		driveMounterFactory: cfg.DriveMounterFactory,
 		bundler:             cfg.Bundler,
@@ -344,9 +351,10 @@ func NewColabOneProvider(cfg ColabOneProviderConfig) *ColabOneProvider {
 		releasePollInterval: releasePoll,
 		readyTimeout:        readyTimeout,
 		readyPollInterval:   readyPoll,
-		readyLogInterval:    readyLog,
-		uploadRetryDelay:    uploadRetry,
-		nowFn:               nowFn,
+		readyLogInterval:        readyLog,
+		uploadRetryDelay:        uploadRetry,
+		webTakeoverPollInterval: webTakeoverPoll,
+		nowFn:                   nowFn,
 		sleepFn:             cfg.SleepFn,
 		locProbed:           make(map[string]bool),
 		closedCh:            make(chan struct{}),
@@ -1063,10 +1071,15 @@ func (p *ColabOneProvider) Account(ctx context.Context) (map[string]any, error) 
 	if err != nil {
 		return nil, err
 	}
+	sessionsMap := p.SessionsMap()
 	managedSlice := p.ManagedEndpoints()
 	managedSet := make(map[string]bool, len(managedSlice))
+	managedByURL := make(map[string]string, len(sessionsMap))
 	for _, ep := range managedSlice {
 		managedSet[ep] = true
+		if sess, ok := sessionsMap[ep]; ok && strings.TrimSpace(sess.URL) != "" {
+			managedByURL[normalizedProxyURL(sess.URL)] = ep
+		}
 	}
 	activeEP := p.ActiveEndpoint()
 	assignments, err := client.ListAssignments(ctx)
@@ -1075,9 +1088,39 @@ func (p *ColabOneProvider) Account(ctx context.Context) (map[string]any, error) 
 	}
 	p.cacheAssignmentProxies(assignments)
 
+	seenManaged := make(map[string]bool, len(managedSet))
 	instances := make([]map[string]any, 0, len(assignments))
 	for _, a := range assignments {
-		instances = append(instances, DescribeAssignment(a, managedSet, activeEP, p.location))
+		normalized := a
+		if !managedSet[normalized.Endpoint] && normalized.RuntimeProxyInfo != nil && normalized.RuntimeProxyInfo.URL != "" {
+			if ownedEP, ok := managedByURL[normalizedProxyURL(normalized.RuntimeProxyInfo.URL)]; ok {
+				normalized.Endpoint = ownedEP
+			}
+		}
+		if managedSet[normalized.Endpoint] {
+			seenManaged[normalized.Endpoint] = true
+		}
+		instances = append(instances, DescribeAssignment(normalized, managedSet, activeEP, p.location))
+	}
+	for _, ep := range managedSlice {
+		if seenManaged[ep] {
+			continue
+		}
+		sess, ok := sessionsMap[ep]
+		if !ok || strings.TrimSpace(sess.RuntimeName) == "" {
+			continue
+		}
+		if rt, exists := p.publicRuntimeExists(ctx, client, sess.RuntimeName); exists {
+			synthetic := ListedAssignment{
+				Endpoint:         ep,
+				RuntimeName:      sess.RuntimeName,
+				Variant:          firstNonEmptyString(rt.Variant, sess.Variant, "GPU"),
+				Accelerator:      firstNonEmptyString(rt.Accelerator, sess.Accelerator),
+				MachineShape:     firstNonEmptyString(rt.MachineShape, sess.MachineShape),
+				RuntimeProxyInfo: rt.RuntimeProxyInfo,
+			}
+			instances = append(instances, DescribeAssignment(synthetic, managedSet, activeEP, p.location))
+		}
 	}
 
 	email := ""
@@ -1151,11 +1194,17 @@ func (p *ColabOneProvider) session(ctx context.Context, refresh bool, endpoint s
 		if err != nil {
 			return nil, err
 		}
-		var matched *ListedAssignment
-		for i := range assignments {
-			if assignments[i].Endpoint == session.Endpoint {
-				matched = &assignments[i]
-				break
+		matched := matchListedAssignmentForSession(assignments, &session)
+		if matched == nil && session.RuntimeName != "" {
+			if rt, exists := p.publicRuntimeExists(ctx, client, session.RuntimeName); exists && rt.RuntimeProxyInfo != nil && rt.RuntimeProxyInfo.URL != "" {
+				matched = &ListedAssignment{
+					Endpoint:         session.Endpoint,
+					RuntimeName:      rt.RuntimeName,
+					Variant:          rt.Variant,
+					Accelerator:      rt.Accelerator,
+					MachineShape:     rt.MachineShape,
+					RuntimeProxyInfo: rt.RuntimeProxyInfo,
+				}
 			}
 		}
 		if session.ServiceSupervision {
@@ -1731,9 +1780,16 @@ func (p *ColabOneProvider) reconcileAndUnassignAborted(nbh, accel, shape string,
 	)
 }
 
-// Allocate requests a Google Colab GPU assignment with backoff retry, reconciliation,
-// optional isolated assign-only proxy, high-memory fallback, and immediate vault persistence.
+// Allocate requests a Google Colab GPU assignment strictly according to opts.AssignMode
+// ("tunnel", "public_api", or "web_takeover"), with zero silent fallback between modes.
 func (p *ColabOneProvider) Allocate(ctx context.Context, gpu string, opts AllocateOptions) (*ColabOneSessionState, error) {
+	switch NormalizeAssignMode(opts.AssignMode) {
+	case COLABONE_ASSIGN_MODE_PUBLIC_API:
+		return p.allocateViaPublicAPI(ctx, gpu, opts)
+	case COLABONE_ASSIGN_MODE_WEB_TAKEOVER:
+		return p.allocateViaWebTakeover(ctx, opts)
+	}
+
 	accel := strings.ToUpper(strings.TrimSpace(gpu))
 	if !supportedGPUs[accel] {
 		return nil, ErrUnsupportedGPU
@@ -3051,7 +3107,7 @@ func (p *ColabOneProvider) Start(
 	previousActive := p.ActiveEndpoint()
 	allocatedEndpoint := ""
 
-	if !opts.CreateNew {
+	if opts.AdoptEndpoint == "" && !opts.CreateNew {
 		session, err := p.Session(ctx, true, "", false)
 		if err != nil {
 			return nil, err
@@ -3129,31 +3185,54 @@ func (p *ColabOneProvider) Start(
 		return nil, origErr
 	}
 
-	emitStage(notify, "正在分配 "+gpu)
-	started := unixFloat(p.now())
-	session, err := p.Allocate(ctx, gpu, AllocateOptions{
-		OnLog:                opts.OnLog,
-		OnStage:              notify,
-		CancelCh:             opts.CancelCh,
-		OnRetryState:         opts.OnRetryState,
-		AssignProxy:          strings.TrimSpace(opts.AssignProxy),
-		MaxAttempts:          opts.MaxAttempts,
-		UnlimitedAttempts:    opts.UnlimitedAttempts,
-		RetryIntervalSeconds: opts.RetryIntervalSeconds,
-		KeepActive:           opts.KeepActive,
-	})
+	var session *ColabOneSessionState
+	var err error
+	if adoptEP := strings.TrimSpace(opts.AdoptEndpoint); adoptEP != "" {
+		emitStage(notify, "正在接管远端实例 "+adoptEP)
+		session, err = p.adoptExternalEndpoint(ctx, adoptEP, opts.KeepActive, opts.OnLog)
+	} else {
+		assignMode := NormalizeAssignMode(opts.AssignMode)
+		switch assignMode {
+		case COLABONE_ASSIGN_MODE_WEB_TAKEOVER:
+			emitStage(notify, "等待在 Colab 网页版启动 GPU")
+		case COLABONE_ASSIGN_MODE_PUBLIC_API:
+			emitStage(notify, "正在通过 Public API 分配 "+gpu)
+		default:
+			emitStage(notify, "正在分配 "+gpu)
+		}
+		session, err = p.Allocate(ctx, gpu, AllocateOptions{
+			AssignMode:           assignMode,
+			AccountEmail:         opts.AccountEmail,
+			OnLog:                opts.OnLog,
+			OnStage:              notify,
+			CancelCh:             opts.CancelCh,
+			OnRetryState:         opts.OnRetryState,
+			AssignProxy:          strings.TrimSpace(opts.AssignProxy),
+			MaxAttempts:          opts.MaxAttempts,
+			UnlimitedAttempts:    opts.UnlimitedAttempts,
+			RetryIntervalSeconds: opts.RetryIntervalSeconds,
+			KeepActive:           opts.KeepActive,
+		})
+	}
 	if err != nil {
 		return rollback(err)
 	}
+	started := unixFloat(p.now())
 	allocatedEndpoint = session.Endpoint
 	fresh = true
 
+	resolvedGPU := strings.ToUpper(strings.TrimSpace(session.Accelerator))
+	if resolvedGPU == "" || resolvedGPU == "NONE" {
+		resolvedGPU = strings.ToUpper(strings.TrimSpace(gpu))
+	}
+
 	if opts.OnRetryState != nil {
 		opts.OnRetryState(map[string]any{
-			"waiting_retry": false,
-			"retry_at":      0.0,
-			"allocated":     true,
-			"gpu":           strings.ToUpper(gpu),
+			"waiting_retry":        false,
+			"retry_at":             0.0,
+			"web_takeover_waiting": false,
+			"allocated":            true,
+			"gpu":                  resolvedGPU,
 		})
 	}
 
@@ -3187,7 +3266,7 @@ func (p *ColabOneProvider) Start(
 		"start_balance":     sanitizeFloat(floatVal(before["balance"])),
 		"has_start_balance": hasStartBalance,
 		"rate":              rate,
-		"gpu":               strings.ToUpper(gpu),
+		"gpu":               resolvedGPU,
 	}
 	initialLoc := p.inferLocationFromEndpoint(session.Endpoint, session.URL)
 	if len(initialLoc) > 0 {
@@ -4301,11 +4380,23 @@ func (p *ColabOneProvider) Release(ctx context.Context, endpoint string, onLog L
 	if err != nil {
 		return nil, err
 	}
-	endpoints := assignmentEndpointSet(listed)
 	unassignOK := true
-	if endpoints[session.Endpoint] {
+	stopEP := session.Endpoint
+	stillListed := false
+	if matched := matchListedAssignmentForSession(listed, session); matched != nil {
+		stillListed = true
+		if strings.TrimSpace(matched.Endpoint) != "" {
+			stopEP = strings.TrimSpace(matched.Endpoint)
+		}
+	}
+	if !stillListed && session.RuntimeName != "" {
+		if _, exists := p.publicRuntimeExists(ctx, client, session.RuntimeName); exists {
+			stillListed = true
+		}
+	}
+	if stillListed {
 		emitLog(onLog, fmt.Sprintf("向 Google Colab 发送释放请求：%s", session.Endpoint), "GPU", "info")
-		if err := client.Unassign(ctx, session.Endpoint); err != nil {
+		if err := p.unassignOrDeleteRuntime(ctx, client, stopEP, session.RuntimeName, ""); err != nil {
 			// The independent remote guard may already have released it.
 			// An HTTP error is not evidence either way: confirm disappearance.
 			unassignOK = false
@@ -4326,8 +4417,19 @@ func (p *ColabOneProvider) Release(ctx context.Context, endpoint string, onLog L
 			}
 			return nil, err
 		}
-		curSet := assignmentEndpointSet(curList)
-		if !curSet[session.Endpoint] {
+		stillPresent := false
+		if matched := matchListedAssignmentForSession(curList, session); matched != nil {
+			stillPresent = true
+			if strings.TrimSpace(matched.Endpoint) != "" {
+				stopEP = strings.TrimSpace(matched.Endpoint)
+			}
+		}
+		if !stillPresent && session.RuntimeName != "" && !strings.HasPrefix(session.Endpoint, "m-s-") {
+			if _, exists := p.publicRuntimeExists(ctx, client, session.RuntimeName); exists {
+				stillPresent = true
+			}
+		}
+		if !stillPresent {
 			_ = p.Clear(session.Endpoint)
 			p.CloseKernelChannel(session.Endpoint, true)
 			p.CloseObserver(session.Endpoint, false)
@@ -4335,7 +4437,7 @@ func (p *ColabOneProvider) Release(ctx context.Context, endpoint string, onLog L
 			return map[string]any{"ok": true}, nil
 		}
 		if !unassignOK && (attempt == 2 || attempt == 6) {
-			if err := client.Unassign(ctx, session.Endpoint); err == nil {
+			if err := p.unassignOrDeleteRuntime(ctx, client, stopEP, session.RuntimeName, ""); err == nil {
 				unassignOK = true
 			}
 		}
@@ -4368,12 +4470,44 @@ func (p *ColabOneProvider) ReleaseAll(ctx context.Context, targets []string, not
 	}
 	emitStage(notify, fmt.Sprintf("正在查询账号运行实例（待停止 %d 个）", len(targetSet)))
 
+	sessionsMap := p.SessionsMap()
+	resolvePresent := func(curList []ListedAssignment) (map[string]bool, map[string]string, int) {
+		listedSet := assignmentEndpointSet(curList)
+		present := make(map[string]bool, len(targetSet))
+		canonicalEP := make(map[string]string, len(targetSet))
+		extraPublicCount := 0
+		for ep := range targetSet {
+			if listedSet[ep] {
+				present[ep] = true
+				canonicalEP[ep] = ep
+				continue
+			}
+			sess, hasSess := sessionsMap[ep]
+			if !hasSess {
+				continue
+			}
+			if matched := matchListedAssignmentForSession(curList, &sess); matched != nil {
+				present[ep] = true
+				canonicalEP[ep] = matched.Endpoint
+				continue
+			}
+			if strings.TrimSpace(sess.RuntimeName) != "" {
+				if _, exists := p.publicRuntimeExists(ctx, client, sess.RuntimeName); exists {
+					present[ep] = true
+					canonicalEP[ep] = ep
+					extraPublicCount++
+				}
+			}
+		}
+		return present, canonicalEP, len(listedSet) + extraPublicCount
+	}
+
 	listed, err := client.ListAssignments(ctx)
 	if err != nil {
 		return nil, err
 	}
-	current := assignmentEndpointSet(listed)
-	toStop := sortedIntersection(targetSet, current)
+	presentNow, canonicalEPs, _ := resolvePresent(listed)
+	toStop := sortedIntersection(targetSet, presentNow)
 	if len(toStop) == 0 {
 		emitStage(notify, "目标实例均已不在运行列表中")
 	}
@@ -4382,7 +4516,15 @@ func (p *ColabOneProvider) ReleaseAll(ctx context.Context, targets []string, not
 	for _, ep := range toStop {
 		p.CloseObserver(ep, false)
 		emitStage(notify, "正在停止实例："+ep)
-		if err := client.Unassign(ctx, ep); err != nil {
+		rtName := ""
+		if sess, ok := sessionsMap[ep]; ok {
+			rtName = sess.RuntimeName
+		}
+		stopEP := ep
+		if mapped := canonicalEPs[ep]; mapped != "" {
+			stopEP = mapped
+		}
+		if err := p.unassignOrDeleteRuntime(ctx, client, stopEP, rtName, ""); err != nil {
 			unassignFailed[ep] = true
 			emitStage(notify, "停止请求未获确认，正在重新查询："+ep)
 		}
@@ -4405,11 +4547,11 @@ func (p *ColabOneProvider) ReleaseAll(ctx context.Context, targets []string, not
 			}
 			return nil, err
 		}
-		current = assignmentEndpointSet(curList)
+		presentNow, canonicalEPs, totalRemainingCount := resolvePresent(curList)
 
 		newlyStopped := make([]string, 0)
 		for ep := range targetSet {
-			if !current[ep] && !confirmed[ep] {
+			if !presentNow[ep] && !confirmed[ep] {
 				newlyStopped = append(newlyStopped, ep)
 			}
 		}
@@ -4421,7 +4563,7 @@ func (p *ColabOneProvider) ReleaseAll(ctx context.Context, targets []string, not
 		}
 
 		for _, owned := range p.ManagedEndpoints() {
-			if targetSet[owned] && !current[owned] {
+			if targetSet[owned] && !presentNow[owned] {
 				_ = p.Clear(owned)
 				p.CloseKernelChannel(owned, true)
 			}
@@ -4429,17 +4571,25 @@ func (p *ColabOneProvider) ReleaseAll(ctx context.Context, targets []string, not
 
 		remaining = make(map[string]bool)
 		for ep := range targetSet {
-			if current[ep] {
+			if presentNow[ep] {
 				remaining[ep] = true
 			}
 		}
 		if len(remaining) == 0 {
-			return map[string]any{"ok": true, "remaining": len(current)}, nil
+			return map[string]any{"ok": true, "remaining": totalRemainingCount}, nil
 		}
 
 		if len(unassignFailed) > 0 && (attempt == 2 || attempt == 6) {
 			for _, ep := range sortedIntersection(unassignFailed, remaining) {
-				if err := client.Unassign(ctx, ep); err == nil {
+				rtName := ""
+				if sess, ok := sessionsMap[ep]; ok {
+					rtName = sess.RuntimeName
+				}
+				stopEP := ep
+				if mapped := canonicalEPs[ep]; mapped != "" {
+					stopEP = mapped
+				}
+				if err := p.unassignOrDeleteRuntime(ctx, client, stopEP, rtName, ""); err == nil {
 					delete(unassignFailed, ep)
 				}
 			}
@@ -4501,7 +4651,8 @@ func (p *ColabOneProvider) CheckColabDriveFSAuth(ctx context.Context, endpoint s
 	if err != nil {
 		return false, "", err
 	}
-	mount := p.driveMounterFactory(client, session.Endpoint, DriveMountOptions{})
+	tunnelEP := p.resolveTunnelEndpoint(ctx, client, session)
+	mount := p.driveMounterFactory(client, tunnelEP, DriveMountOptions{})
 	if mount == nil {
 		return false, "", errors.New("未配置 Google 云盘挂载器")
 	}
@@ -4564,7 +4715,8 @@ func (p *ColabOneProvider) MountColabDriveFS(ctx context.Context, endpoint strin
 	}
 	mountOpts := opts
 	mountOpts.Timeout = authTimeout
-	mountHelper := p.driveMounterFactory(client, session.Endpoint, mountOpts)
+	tunnelEP := p.resolveTunnelEndpoint(ctx, client, session)
+	mountHelper := p.driveMounterFactory(client, tunnelEP, mountOpts)
 	if mountHelper == nil {
 		return nil, errors.New("未配置 Google 云盘挂载器")
 	}

@@ -260,6 +260,39 @@ func (c *ColabOneContentsClient) DownloadBytes(
 	}
 }
 
+// FileExists checks whether remotePath exists on the Colab runtime via
+// GET /api/contents/{quotedPath}?content=0 without downloading file content.
+func (c *ColabOneContentsClient) FileExists(
+	ctx context.Context,
+	baseURL, proxyToken, remotePath string,
+) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && !c.hasCustomClient {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
+	_, err := c.doRequest(
+		ctx,
+		http.MethodGet,
+		baseURL,
+		proxyToken,
+		remotePath,
+		map[string]string{"content": "0"},
+		nil,
+		false,
+	)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 func (c *ColabOneContentsClient) client() *http.Client {
 	if c != nil && c.httpClient != nil {
 		return c.httpClient

@@ -1051,6 +1051,17 @@ func (c *ColabOneController) enrichInstancesWith(
 	var activeModels []map[string]any
 	var cachedStates map[string]*instanceCache
 	var shareOwners map[string]string
+	var extSources map[string]string
+	c.monitorMu.Lock()
+	if len(c.externalObservations) > 0 {
+		extSources = make(map[string]string, len(c.externalObservations))
+		for ep, obs := range c.externalObservations {
+			if src := strings.TrimSpace(asString(obs["source"])); src != "" {
+				extSources[ep] = src
+			}
+		}
+	}
+	c.monitorMu.Unlock()
 	hasManaged := false
 	for _, item := range rawList {
 		ep := asString(item["id"])
@@ -1236,6 +1247,13 @@ func (c *ColabOneController) enrichInstancesWith(
 			}
 			if len(loc) > 0 {
 				enriched["location"] = deepCopyMap(loc)
+			}
+		} else if extSources != nil {
+			if src := extSources[ep]; src != "" {
+				enriched["source"] = src
+				if src == "remote_colabone" {
+					enriched["remote_colabone"] = true
+				}
 			}
 		}
 		result = append(result, enriched)
@@ -4424,10 +4442,33 @@ func (c *ColabOneController) SyncDrive(ctx context.Context) (map[string]any, err
 
 // Start allocates and boots a remote GPU runtime with rollback on error or user cancel.
 func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu string) error {
+	return c.startWithOptions(ctx, createNew, gpu, "")
+}
+
+// Adopt natively takes over an existing unmanaged external Colab GPU runtime
+// and deploys the ColabOne remote management service onto it, with identical
+// rollback-and-release semantics on failure or cancellation.
+func (c *ColabOneController) Adopt(ctx context.Context, endpoint string) error {
+	ep := strings.TrimSpace(endpoint)
+	if ep == "" {
+		return errors.New("缺少远端实例标识")
+	}
+	return c.startWithOptions(ctx, true, "", ep)
+}
+
+func (c *ColabOneController) startWithOptions(ctx context.Context, createNew bool, gpu string, adoptEndpoint string) error {
+	adoptEP := strings.TrimSpace(adoptEndpoint)
+	isAdopt := adoptEP != ""
+
 	c.mu.Lock()
+	assignMode := normalizeColabOneAssignMode(c.settings["assign_mode"])
 	targetGPU := gpu
-	if targetGPU == "" {
+	if targetGPU == "" && !isAdopt {
 		targetGPU = asString(c.settings["gpu"])
+	}
+	accountEmail := ""
+	if acctMap := asMap(c.data["account"]); acctMap != nil {
+		accountEmail = asTrimmedString(acctMap["email"])
 	}
 	oneShotForceDrive := c.consumeOneShotForceDriveLocked()
 	autoDrive := asBoolDefault(c.settings, "auto_drive", true) || oneShotForceDrive
@@ -4444,7 +4485,13 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 	}
 	c.mu.Unlock()
 
-	if !validColabOneGPUs[targetGPU] {
+	if accountEmail == "" && c.vault != nil {
+		if profVal, ok := c.vault.Get("google_profile"); ok {
+			accountEmail = asTrimmedString(asMap(profVal)["email"])
+		}
+	}
+
+	if !isAdopt && !validColabOneGPUs[targetGPU] {
 		return errors.New("GPU 型号不合法")
 	}
 
@@ -4459,12 +4506,16 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 	}
 	initialStartShareID := c.pendingShareIDForStart()
 	isShareStart := initialStartShareID != ""
-	providerCreateNew := createNew || isShareStart || (previousActive == "" && len(initialSessions) > 0)
+	providerCreateNew := createNew || isShareStart || isAdopt || (previousActive == "" && len(initialSessions) > 0)
 
 	defer func() {
 		c.startCancel.Clear()
 		c.clearPendingShareReleaseOverride()
 	}()
+
+	if isShareStart && !isAdopt && assignMode == COLABONE_ASSIGN_MODE_WEB_TAKEOVER {
+		return errors.New("当前 GPU 分配方式为「网页版开机接管」，暂不支持工作流分享自动启动独立 GPU；请先在设置中切换为「Public API 直连」或「旧隧道直连」")
+	}
 
 	baseStartOpLocked := func(title string, hasTitle bool) map[string]any {
 		prev := asMap(c.data["operation"])
@@ -4505,6 +4556,7 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 				op["cancellable"] = false
 				op["cancelling"] = true
 				op["waiting_retry"] = false
+				op["web_takeover_waiting"] = false
 				op["retry_at"] = 0.0
 			}
 			pendingLogs := c.updateLocked(map[string]any{
@@ -4519,6 +4571,7 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 			op["cancellable"] = false
 			op["cancelling"] = true
 			op["waiting_retry"] = false
+			op["web_takeover_waiting"] = false
 			op["retry_at"] = 0.0
 			if strings.Contains(message, "取消") {
 				op["title"] = message
@@ -4564,6 +4617,7 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 			op["cancellable"] = false
 			op["cancelling"] = true
 			op["waiting_retry"] = false
+			op["web_takeover_waiting"] = false
 			op["retry_at"] = 0.0
 			if asBool(info["allocated"]) {
 				op["allocated"] = true
@@ -4581,6 +4635,9 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 			"total_attempts",
 			"unlimited_attempts",
 			"retry_kind",
+			"web_takeover_waiting",
+			"web_takeover_url",
+			"web_takeover_email",
 			"allocated",
 			"gpu",
 		} {
@@ -4804,8 +4861,30 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 		return rollback(&ColabOneOperationCancelled{Message: "已取消 GPU 分配", Source: "GPU"})
 	}
 
-	if createNew && !isShareStart {
-		c.log(fmt.Sprintf("准备新增远端 %s 实例（保留现有运行实例）", targetGPU), "GPU", "info")
+	if isAdopt {
+		c.log(fmt.Sprintf("准备原生接管远端 GPU 实例 %s", adoptEP), "GPU", "info")
+		c.saveActiveToCache()
+		c.mu.Lock()
+		c.data["models"] = c.Presets()
+		c.data["workflows"] = c.mergeWorkflowsLocked(nil)
+		c.data["tts_engines"] = c.builtinTtsEngines()
+		c.data["comfy_outputs"] = []any{}
+		c.data["live_avatars"] = []map[string]any{}
+		c.data["live_driving_motions"] = []map[string]any{}
+		c.data["live_catalog"] = map[string]any{}
+		c.remoteWorkflowVersions = make(map[string]float64)
+		c.taskActivity = make(map[string]taskActivitySig)
+		c.taskLogCursor = make(map[string]int64)
+		c.mu.Unlock()
+		c.monitorMu.Lock()
+		delete(c.externalObservations, adoptEP)
+		c.monitorMu.Unlock()
+	} else if createNew && !isShareStart {
+		if assignMode == COLABONE_ASSIGN_MODE_WEB_TAKEOVER {
+			c.log("准备通过网页版开机接管新增远端 GPU 实例（保留现有运行实例）", "GPU", "info")
+		} else {
+			c.log(fmt.Sprintf("准备新增远端 %s 实例（保留现有运行实例）", targetGPU), "GPU", "info")
+		}
 		c.saveActiveToCache()
 		c.mu.Lock()
 		c.data["models"] = c.Presets()
@@ -4848,7 +4927,7 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 	}
 
 	activeAssignProxy := ""
-	if proxyEnabled && c.assignProxy != nil {
+	if !isAdopt && assignMode != COLABONE_ASSIGN_MODE_WEB_TAKEOVER && proxyEnabled && c.assignProxy != nil {
 		if rawVal, ok := c.vault.Get("assign_proxy"); ok {
 			if rawStr, ok := rawVal.(string); ok && strings.TrimSpace(rawStr) != "" {
 				norm, err := c.assignProxy.NormalizeAssignProxy(rawStr)
@@ -4870,6 +4949,9 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 	}
 	c.mu.Unlock()
 	remoteInfo, err := c.provider.Start(ctx, targetGPU, notify, ColabOneStartOptions{
+		AssignMode:           assignMode,
+		AdoptEndpoint:        adoptEP,
+		AccountEmail:         accountEmail,
 		CreateNew:            providerCreateNew,
 		KeepActive:           isShareStart,
 		RcloneConf:           rcloneConf,
@@ -4885,6 +4967,9 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 	})
 	if err != nil {
 		return rollback(err)
+	}
+	if actualGPU := asTrimmedString(remoteInfo["gpu"]); actualGPU != "" {
+		targetGPU = actualGPU
 	}
 	allocatedInfoEP := asTrimmedString(remoteInfo["endpoint"])
 	promoteEP := allocatedInfoEP
@@ -4946,6 +5031,7 @@ func (c *ColabOneController) Start(ctx context.Context, createNew bool, gpu stri
 		doneOp := deepCopyMap(prevOp)
 		doneOp["cancellable"] = false
 		doneOp["waiting_retry"] = false
+		doneOp["web_takeover_waiting"] = false
 		doneOp["retry_at"] = 0.0
 		startDoneLogs = c.updateLocked(map[string]any{"operation": doneOp})
 	}
@@ -6363,6 +6449,7 @@ func (c *ColabOneController) RemoveLocalModel(modelID string) (map[string]any, e
 func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[string]any) (map[string]any, error) {
 	c.mu.Lock()
 	curGPU := asString(c.settings["gpu"])
+	curAssignMode := normalizeColabOneAssignMode(c.settings["assign_mode"])
 	curReleaseMode, curIdle, curCULimit, _ := c.currentReleasePolicyLocked()
 	curThreads, _ := asInt(c.settings["download_threads"])
 	curAssignMaxAttempts, ok := asExactInt(c.settings["assign_max_attempts"])
@@ -6376,7 +6463,7 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 	c.mu.Unlock()
 
 	public := make(map[string]any)
-	for _, k := range []string{"gpu", "idle_minutes", "release_mode", "release_cu_limit", "auto_drive", "auto_start_public_api", "comfy_show_studio_tab", "comfy_show_live_tab", "comfy_show_builtin_workflows", "download_threads", "assign_max_attempts", "assign_retry_interval_seconds", "assign_proxy_enabled", "allow_share_host_ai_keys"} {
+	for _, k := range []string{"gpu", "assign_mode", "idle_minutes", "release_mode", "release_cu_limit", "auto_drive", "auto_start_public_api", "comfy_show_studio_tab", "comfy_show_live_tab", "comfy_show_builtin_workflows", "download_threads", "assign_max_attempts", "assign_retry_interval_seconds", "assign_proxy_enabled", "allow_share_host_ai_keys"} {
 		if v, exists := payload[k]; exists {
 			public[k] = v
 		}
@@ -6392,6 +6479,16 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 	}
 	if !validColabOneGPUs[gpuVal] {
 		return nil, errors.New("GPU 型号不合法")
+	}
+
+	assignModeVal := curAssignMode
+	if v, exists := public["assign_mode"]; exists {
+		s, ok := v.(string)
+		if !ok || !validColabOneAssignModes[strings.TrimSpace(s)] {
+			return nil, errors.New("GPU 分配方式不合法")
+		}
+		assignModeVal = strings.TrimSpace(s)
+		public["assign_mode"] = assignModeVal
 	}
 
 	rawIdle := any(curIdle)
@@ -6539,6 +6636,7 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 	}
 
 	var (
+		prevAssignMode           string
 		prevProxyEnabled         bool
 		prevAllowShareHostKey    bool
 		prevAutoStartAPI         bool
@@ -6616,6 +6714,7 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 		c.mu.Lock()
 		prevSettingsCopy := deepCopyMap(c.settings)
 		prevMode, prevIdle, prevCULimit, _ := c.currentReleasePolicyLocked()
+		prevAssignMode = normalizeColabOneAssignMode(c.settings["assign_mode"])
 		prevProxyEnabled = asBool(c.settings["assign_proxy_enabled"])
 		prevAllowShareHostKey = asBool(c.settings["allow_share_host_ai_keys"])
 		prevAutoStartAPI = asBoolDefault(c.settings, "auto_start_public_api", true)
@@ -6677,6 +6776,9 @@ func (c *ColabOneController) SaveSettings(ctx context.Context, payload map[strin
 		fmt.Sprintf("下载并发: %d 线程", snapThreads),
 		assignAttemptsSummary,
 		assignIntervalSummary,
+	}
+	if _, exists := public["assign_mode"]; exists && normalizeColabOneAssignMode(snapshotSettings["assign_mode"]) != prevAssignMode {
+		summaryParts = append(summaryParts, "分配方式: "+formatColabOneAssignModeZh(normalizeColabOneAssignMode(snapshotSettings["assign_mode"])))
 	}
 	if hfToken != "" {
 		summaryParts = append(summaryParts, "已更新 Hugging Face Token")

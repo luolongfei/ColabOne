@@ -490,7 +490,7 @@ func (c *ColabOneController) ApplyMigrationPayload(
 
 	vaultKeysToTouch := make([]string, 0, 12)
 	if prepAccount != nil {
-		vaultKeysToTouch = append(vaultKeysToTouch, "colab", "google_profile", "cloud_project")
+		vaultKeysToTouch = append(vaultKeysToTouch, "colab", "google_profile", "cloud_project", auth.VaultColabPublicAPIProjectKey())
 		if accountImportPlan != nil {
 			vaultKeysToTouch = append(vaultKeysToTouch, auth.VaultAccountsIndexKey())
 			if accountImportPlan.PrevCredsKey != "" {
@@ -556,6 +556,14 @@ func (c *ColabOneController) ApplyMigrationPayload(
 		if err := applyVaultKey("cloud_project", effectiveCloudProj, effectiveCloudProj != ""); err != nil {
 			rollbackVault()
 			return nil, fmt.Errorf("写入 Google 云盘项目配置失败：%w", err)
+		}
+		effectiveColabAPIProj := ""
+		if accountImportPlan != nil && len(prepAccount.colab) > 0 {
+			effectiveColabAPIProj = accountImportPlan.EffectiveColabPublicAPIProject
+		}
+		if err := applyVaultKey(auth.VaultColabPublicAPIProjectKey(), effectiveColabAPIProj, effectiveColabAPIProj != ""); err != nil {
+			rollbackVault()
+			return nil, fmt.Errorf("写入 Colab Public API 配额项目配置失败：%w", err)
 		}
 		if accountImportPlan != nil {
 			if accountImportPlan.PrevCredsKey != "" && accountImportPlan.PrevCreds != nil {
@@ -1330,6 +1338,7 @@ func (c *ColabOneController) validateMigrationCredentials(src *migration.ColabOn
 func (c *ColabOneController) validateMigrationSettings(src *migration.ColabOneMigrationSettingsData, hasProxyAfter bool, notifSecretsAfter map[string]any) (map[string]any, error) {
 	next := map[string]any{
 		"gpu":                                COLABONE_DEFAULT_GPU,
+		"assign_mode":                        COLABONE_DEFAULT_ASSIGN_MODE,
 		"idle_minutes":                       30,
 		"idle_countdown_seconds":             60,
 		"release_mode":                       COLABONE_DEFAULT_RELEASE_MODE,
@@ -1357,6 +1366,9 @@ func (c *ColabOneController) validateMigrationSettings(src *migration.ColabOneMi
 		raw := src.Controller
 		if v, ok := raw["gpu"].(string); ok && validColabOneGPUs[v] {
 			next["gpu"] = v
+		}
+		if v, ok := raw["assign_mode"].(string); ok && validColabOneAssignModes[strings.TrimSpace(v)] {
+			next["assign_mode"] = strings.TrimSpace(v)
 		}
 		if v, ok := asInt(raw["idle_minutes"]); ok && v >= 1 && v <= 240 {
 			next["idle_minutes"] = v

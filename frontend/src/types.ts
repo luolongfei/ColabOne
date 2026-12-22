@@ -1033,6 +1033,8 @@ export interface AccountInstance {
   drive_connected?: boolean;
   drive_pending?: number;
   resources?: SystemResources;
+  source?: string;
+  remote_colabone?: boolean;
   share_id?: string;
   share_label?: string;
 }
@@ -1197,10 +1199,16 @@ export interface ColabOneOperation {
   kind?: string;
   stage?: string;
   mode?: string;
+  assign_mode?: ColabOneAssignMode | string;
+  adopting?: boolean;
+  endpoint?: string;
   interactive?: boolean;
   cancellable?: boolean;
   cancelling?: boolean;
   waiting_retry?: boolean;
+  web_takeover_waiting?: boolean;
+  web_takeover_url?: string;
+  web_takeover_email?: string;
   retry_at?: number;
   attempt?: number;
   next_attempt?: number;
@@ -1492,6 +1500,7 @@ export interface ColabOneSnapshot {
   };
   settings: {
     gpu: string;
+    assign_mode?: ColabOneAssignMode;
     idle_minutes: number;
     idle_countdown_seconds: number;
     release_mode?: ColabOneReleaseMode;
@@ -1510,6 +1519,24 @@ export interface ColabOneSnapshot {
   };
 }
 export const COLABONE_DEFAULT_GPU = "G4" as const;
+export type ColabOneAssignMode = "tunnel" | "public_api" | "web_takeover";
+export const COLABONE_DEFAULT_ASSIGN_MODE: ColabOneAssignMode = "tunnel";
+export const COLABONE_WEB_TAKEOVER_URL =
+  "https://colab.research.google.com/#create=true" as const;
+
+export function normalizeColabOneAssignMode(raw: unknown): ColabOneAssignMode {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (
+      trimmed === "tunnel" ||
+      trimmed === "public_api" ||
+      trimmed === "web_takeover"
+    ) {
+      return trimmed;
+    }
+  }
+  return COLABONE_DEFAULT_ASSIGN_MODE;
+}
 export const COLABONE_ASSIGN_MAX_ATTEMPTS_UNLIMITED = 0 as const;
 export const COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS =
   COLABONE_ASSIGN_MAX_ATTEMPTS_UNLIMITED;
@@ -1681,6 +1708,7 @@ export const createColabOneSnapshot = (): ColabOneSnapshot => ({
   notification_settings: createColabOneDefaultNotificationSettings(),
   settings: {
     gpu: COLABONE_DEFAULT_GPU,
+    assign_mode: COLABONE_DEFAULT_ASSIGN_MODE,
     idle_minutes: 30,
     idle_countdown_seconds: 60,
     release_mode: COLABONE_DEFAULT_RELEASE_MODE,

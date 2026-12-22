@@ -22,6 +22,34 @@ var (
 	ErrExternalEndpointGone = errors.New("远端实例已不在运行列表中")
 )
 
+// GPU allocation mode constants (strict 3-way selection, no auto-fallback).
+const (
+	COLABONE_ASSIGN_MODE_TUNNEL       = "tunnel"
+	COLABONE_ASSIGN_MODE_PUBLIC_API   = "public_api"
+	COLABONE_ASSIGN_MODE_WEB_TAKEOVER = "web_takeover"
+	COLABONE_DEFAULT_ASSIGN_MODE      = COLABONE_ASSIGN_MODE_TUNNEL
+	COLABONE_WEB_TAKEOVER_URL         = "https://colab.research.google.com/#create=true"
+)
+
+// IsValidAssignMode reports whether raw is one of the 3 supported GPU allocation modes.
+func IsValidAssignMode(raw string) bool {
+	switch strings.TrimSpace(raw) {
+	case COLABONE_ASSIGN_MODE_TUNNEL, COLABONE_ASSIGN_MODE_PUBLIC_API, COLABONE_ASSIGN_MODE_WEB_TAKEOVER:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeAssignMode trims and normalizes an allocation mode, defaulting to tunnel.
+func NormalizeAssignMode(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if IsValidAssignMode(trimmed) {
+		return trimmed
+	}
+	return COLABONE_DEFAULT_ASSIGN_MODE
+}
+
 // HTTPStatusCoder is optionally implemented by errors carrying an HTTP status code.
 type HTTPStatusCoder interface {
 	HTTPStatusCode() int
@@ -151,6 +179,14 @@ type AuthProvider interface {
 	AccessToken(ctx context.Context, name string) (string, error)
 }
 
+// PublicAPIQuotaAuthProvider is optionally implemented by AuthProvider adapters
+// that can silently provision and invalidate a free GCP quota project with
+// colaboratory.googleapis.com enabled for Colab Public API allocation.
+type PublicAPIQuotaAuthProvider interface {
+	EnsureColabPublicAPIQuotaProject(ctx context.Context, onLog LogFn, forceRefresh bool) (projectID string, reason string)
+	InvalidateColabPublicAPIQuotaProject()
+}
+
 // ConsumptionInfo holds Colab compute unit balance and burn rate.
 type ConsumptionInfo struct {
 	PaidComputeUnitsBalance float64 `json:"paid_compute_units_balance"`
@@ -179,18 +215,22 @@ func (r *RuntimeProxyInfo) ResolveExpiresAt(now time.Time) time.Time {
 	return time.Time{}
 }
 
-// ListedAssignment describes an active Colab runtime returned by ListAssignments.
+// ListedAssignment describes an active Colab runtime returned by ListAssignments
+// or Colab Public API ListPublicRuntimes.
 type ListedAssignment struct {
 	Endpoint         string            `json:"endpoint"`
+	RuntimeName      string            `json:"runtime_name,omitempty"`
 	Variant          string            `json:"variant"`
 	Accelerator      string            `json:"accelerator"`
 	MachineShape     string            `json:"machine_shape"`
 	RuntimeProxyInfo *RuntimeProxyInfo `json:"runtime_proxy_info,omitempty"`
 }
 
-// Assignment describes a Colab runtime returned by GetAssignment/PostAssignment.
+// Assignment describes a Colab runtime returned by GetAssignment/PostAssignment
+// or Colab Public API CreatePublicRuntime/GetPublicRuntime.
 type Assignment struct {
 	Endpoint         string            `json:"endpoint"`
+	RuntimeName      string            `json:"runtime_name,omitempty"`
 	Variant          string            `json:"variant"`
 	Accelerator      string            `json:"accelerator"`
 	MachineShape     string            `json:"machine_shape"`
@@ -210,6 +250,15 @@ type ColabClient interface {
 	DoAuthorized(ctx context.Context, req *http.Request) (*http.Response, error)
 }
 
+// PublicAPIColabClient is optionally implemented by ColabClient adapters that
+// support the official Colab Public API (colaboratory.googleapis.com/v1beta/runtimes).
+type PublicAPIColabClient interface {
+	ListPublicRuntimes(ctx context.Context, quotaProject string) ([]ListedAssignment, error)
+	GetPublicRuntime(ctx context.Context, runtimeName, quotaProject string) (*Assignment, error)
+	CreatePublicRuntime(ctx context.Context, runtimeID, requestID, variant, accel, shape, quotaProject string) (*Assignment, error)
+	DeletePublicRuntime(ctx context.Context, runtimeName, quotaProject string) error
+}
+
 // ClientFactory constructs a ColabClient; assignProxy is empty for direct/regular calls
 // and holds the normalized proxy URL for isolated /tun/m/assign requests.
 type ClientFactory func(assignProxy string) (ColabClient, error)
@@ -218,6 +267,12 @@ type ClientFactory func(assignProxy string) (ColabClient, error)
 type ContentsClient interface {
 	UploadBytes(ctx context.Context, baseURL, proxyToken, remotePath string, data []byte, timeout time.Duration) error
 	DeleteFile(ctx context.Context, baseURL, proxyToken, remotePath string) error
+}
+
+// ContentsFileExister is optionally implemented by ContentsClient adapters that
+// support zero-kernel file existence probes via GET /api/contents/{path}?content=0.
+type ContentsFileExister interface {
+	FileExists(ctx context.Context, baseURL, proxyToken, remotePath string) (bool, error)
 }
 
 // KernelOutput represents a single Jupyter IOPub stream or error message.
@@ -348,6 +403,7 @@ type ColabOneSessionState struct {
 	Token              string     `json:"token"`
 	URL                string     `json:"url"`
 	Endpoint           string     `json:"endpoint"`
+	RuntimeName        string     `json:"runtime_name,omitempty"`
 	TokenExpiresAt     *time.Time `json:"token_expires_at,omitempty"`
 	Variant            string     `json:"variant"`
 	Accelerator        string     `json:"accelerator"`
@@ -367,6 +423,7 @@ func (s *ColabOneSessionState) UnmarshalJSON(data []byte) error {
 		Token              string          `json:"token"`
 		URL                string          `json:"url"`
 		Endpoint           string          `json:"endpoint"`
+		RuntimeName        string          `json:"runtime_name,omitempty"`
 		TokenExpiresAt     json.RawMessage `json:"token_expires_at,omitempty"`
 		Variant            string          `json:"variant"`
 		Accelerator        string          `json:"accelerator"`
@@ -385,6 +442,7 @@ func (s *ColabOneSessionState) UnmarshalJSON(data []byte) error {
 	s.Token = raw.Token
 	s.URL = raw.URL
 	s.Endpoint = raw.Endpoint
+	s.RuntimeName = strings.TrimSpace(raw.RuntimeName)
 	s.Variant = raw.Variant
 	s.Accelerator = raw.Accelerator
 	s.MachineShape = raw.MachineShape
@@ -498,6 +556,8 @@ func parseFlexibleTime(raw json.RawMessage) *time.Time {
 
 // AllocateOptions configures a single GPU allocation attempt sequence.
 type AllocateOptions struct {
+	AssignMode           string
+	AccountEmail         string
 	OnLog                LogFn
 	OnStage              StageFn
 	CancelCh             <-chan struct{}
@@ -512,13 +572,16 @@ type AllocateOptions struct {
 
 // StartOptions configures end-to-end GPU allocation, readiness check, and remote service deployment.
 type StartOptions struct {
-	CreateNew    bool
-	KeepActive   bool
-	RcloneConf   string
-	OnTelemetry  TelemetryFn
-	OnLog        LogFn
-	CancelCh     <-chan struct{}
-	OnRetryState RetryStateFn
+	AssignMode    string
+	AdoptEndpoint string
+	AccountEmail  string
+	CreateNew     bool
+	KeepActive    bool
+	RcloneConf    string
+	OnTelemetry   TelemetryFn
+	OnLog         LogFn
+	CancelCh      <-chan struct{}
+	OnRetryState  RetryStateFn
 	// OnShareAllocation durably arms a share quota deadline before remote deployment.
 	OnShareAllocation    func(endpoint string, aggregateRate float64) (float64, error)
 	AssignProxy          string
@@ -578,9 +641,10 @@ func (s ColabOneAssignProxySpec) GoString() string {
 type ColabOneProviderConfig struct {
 	Auth                AuthProvider
 	Vault               VaultStore
-	RootDir             string
-	ClientFactory       ClientFactory
-	Contents            ContentsClient
+	RootDir               string
+	ClientFactory         ClientFactory
+	PublicAPIClientFactory ClientFactory
+	Contents              ContentsClient
 	KernelFactory       KernelFactory
 	DriveMounterFactory DriveMounterFactory
 	Bundler             ServiceBundler
@@ -596,14 +660,15 @@ type ColabOneProviderConfig struct {
 	FormatProxyErrorFn func(err error) string
 
 	// Optional timing overrides (primarily for deterministic offline unit tests).
-	AssignRetryDelays   []time.Duration
-	ReleasePollInterval time.Duration
-	ReadyTimeout        time.Duration
-	ReadyPollInterval   time.Duration
-	ReadyLogInterval    time.Duration
-	UploadRetryDelay    time.Duration
-	NowFn               func() time.Time
-	SleepFn             func(ctx context.Context, d time.Duration) error
+	AssignRetryDelays       []time.Duration
+	ReleasePollInterval     time.Duration
+	ReadyTimeout            time.Duration
+	ReadyPollInterval       time.Duration
+	ReadyLogInterval        time.Duration
+	UploadRetryDelay        time.Duration
+	WebTakeoverPollInterval time.Duration
+	NowFn                   func() time.Time
+	SleepFn                 func(ctx context.Context, d time.Duration) error
 }
 
 // ParseAssignProxy validates and normalizes an allocation-only proxy URL by

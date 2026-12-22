@@ -409,6 +409,7 @@ func backupCorruptLocalFile(path string, raw []byte) {
 func (c *ColabOneController) loadSettings() {
 	c.settings = map[string]any{
 		"gpu":                    COLABONE_DEFAULT_GPU,
+		"assign_mode":            COLABONE_DEFAULT_ASSIGN_MODE,
 		"idle_minutes":           30,
 		"idle_countdown_seconds": 60,
 		"release_mode":           COLABONE_DEFAULT_RELEASE_MODE,
@@ -431,6 +432,7 @@ func (c *ColabOneController) loadSettings() {
 		if decodeJSONWithNumbers(rawBytes, &saved) == nil && saved != nil {
 			allowed := []string{
 				"gpu",
+				"assign_mode",
 				"idle_minutes",
 				"idle_countdown_seconds",
 				"release_mode",
@@ -466,6 +468,7 @@ func (c *ColabOneController) loadSettings() {
 	if gpu, ok := c.settings["gpu"].(string); !ok || !validColabOneGPUs[gpu] {
 		c.settings["gpu"] = COLABONE_DEFAULT_GPU
 	}
+	c.settings["assign_mode"] = normalizeColabOneAssignMode(c.settings["assign_mode"])
 
 	if idleVal, ok := asInt(c.settings["idle_minutes"]); !ok || idleVal < 1 || idleVal > 240 {
 		c.settings["idle_minutes"] = 30

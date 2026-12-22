@@ -4,6 +4,7 @@ import {
   COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL,
   COLABONE_AUTO_API_MODEL_ID,
   COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS,
+  COLABONE_DEFAULT_ASSIGN_MODE,
   COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS,
   COLABONE_DEFAULT_CUSTOM_ASSIGN_RETRY_INTERVAL_SECONDS,
   COLABONE_DEFAULT_FINITE_ASSIGN_MAX_ATTEMPTS,
@@ -15,6 +16,7 @@ import {
   isColabOneAssignAttemptsUnlimited,
   isColabOneAssignRetryIntervalExponential,
   normalizeColabOneAssignAttempts,
+  normalizeColabOneAssignMode,
   normalizeColabOneAssignRetryInterval,
   normalizeColabOneCustomAssignRetryInterval,
   normalizeColabOneFiniteAssignAttempts,
@@ -42,6 +44,11 @@ describe("createColabOneSnapshot shape", () => {
     const snap = createColabOneSnapshot();
     expect(snap.workflows).toEqual([]);
     expect(snap.comfy_outputs).toEqual([]);
+    expect(snap.settings.assign_mode).toBe(COLABONE_DEFAULT_ASSIGN_MODE);
+    expect(normalizeColabOneAssignMode("tunnel")).toBe("tunnel");
+    expect(normalizeColabOneAssignMode("public_api")).toBe("public_api");
+    expect(normalizeColabOneAssignMode("web_takeover")).toBe("web_takeover");
+    expect(normalizeColabOneAssignMode("invalid")).toBe("tunnel");
     expect(snap.settings.assign_max_attempts).toBe(
       COLABONE_ASSIGN_MAX_ATTEMPTS_UNLIMITED,
     );

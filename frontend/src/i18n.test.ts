@@ -5221,6 +5221,16 @@ describe("Guest output share locale isolation and cold-load bootstrap", () => {
       "已保存本地压缩策略，但热同步至远端失败：请先启动远端 GPU 实例",
       "API 请求 #3 完成 · 48.2 tokens/s · 输出 200 tokens · 压缩 8000 至 1200 tokens · 首字 320ms · 耗时 1.25s",
       "API 请求 #4 完成 · 52.0 tokens/s · 输出 180 tokens · 自动压缩 12000 至 3200 tokens · 耗时 2.10s",
+      "已保存设置（默认 GPU: G4 · 分配方式: Public API 直连）",
+      "已保存设置（默认 GPU: L4 · 分配方式: 网页版开机接管）",
+      "已保存设置（默认 GPU: T4 · 分配方式: 旧隧道直连）",
+      "正在通过 Public API 分配 L4（第 2/6 次）",
+      "Google Colab Public API 当前 G4 算力紧张，暂未分配出 GPU（耗时 3.2 秒），10 秒后自动重试（第 2 次）",
+      "检测到网页版新启动的 L4 GPU 实例（m-s-abc123），开始原生接管",
+      "检测到已有远端管理服务进程，正在平滑停止旧进程以完成接管",
+      "当前 Colab Public API 配额项目不可用或已被删除，请稍后重试或重新登录刷新项目权限",
+      "检测到已缓存的 Colab Public API 配额项目不可用，正在自动刷新配额项目后重试",
+      "写入 Colab Public API 配额项目配置失败：permission denied",
     ];
     for (const loc of ALL_LOCALES) {
       setColabOneLocale(loc, { persist: false, syncNative: false });

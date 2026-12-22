@@ -119,7 +119,7 @@ func colabOneMethodTimeout(method string) time.Duration {
 		// Includes first-use model downloads and sequential multi-view / keyframe inference;
 		// keep headroom beyond the controller's bounded 30-minute generation request.
 		return 31 * time.Minute
-	case "runtime.start":
+	case "runtime.start", "runtime.adopt":
 		// Capped exponential-backoff Colab allocation attempts + remote boot.
 		return 900 * time.Second
 	case "runtime.release", "runtime.release.all", "runtime.upgrade",

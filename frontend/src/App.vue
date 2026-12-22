@@ -304,6 +304,7 @@ import {
   COLABONE_ASSIGN_MAX_ATTEMPTS_UNLIMITED,
   COLABONE_ASSIGN_RETRY_INTERVAL_EXPONENTIAL,
   COLABONE_DEFAULT_ASSIGN_MAX_ATTEMPTS,
+  COLABONE_DEFAULT_ASSIGN_MODE,
   COLABONE_DEFAULT_ASSIGN_RETRY_INTERVAL_SECONDS,
   COLABONE_DEFAULT_CUSTOM_ASSIGN_RETRY_INTERVAL_SECONDS,
   COLABONE_DEFAULT_FINITE_ASSIGN_MAX_ATTEMPTS,
@@ -316,16 +317,19 @@ import {
   COLABONE_MIN_ASSIGN_MAX_ATTEMPTS,
   COLABONE_MIN_ASSIGN_RETRY_INTERVAL_SECONDS,
   COLABONE_MIN_RELEASE_CU_LIMIT,
+  COLABONE_WEB_TAKEOVER_URL,
   createColabOneSnapshot,
   COLABONE_STATUS_LABELS,
   evaluateColabOneRuntimeUpgrade,
   isColabOneAssignAttemptsUnlimited,
   isColabOneAssignRetryIntervalExponential,
   normalizeColabOneAssignAttempts,
+  normalizeColabOneAssignMode,
   normalizeColabOneAssignRetryInterval,
   normalizeColabOneCustomAssignRetryInterval,
   normalizeColabOneFiniteAssignAttempts,
   type AccountInstance,
+  type ColabOneAssignMode,
   type ColabOneAssignRetryIntervalMode,
   type ColabOneAssignRetryMode,
   type ColabOneNotificationSettings,
@@ -1747,6 +1751,7 @@ const GPU_SPECS = computed(
 
 const form = ref({
   gpu: COLABONE_DEFAULT_GPU as string,
+  assign_mode: COLABONE_DEFAULT_ASSIGN_MODE as ColabOneAssignMode,
   idle_minutes: 30,
   idle_countdown_seconds: 60,
   release_mode: COLABONE_DEFAULT_RELEASE_MODE as ColabOneReleaseMode,
@@ -2875,6 +2880,7 @@ let initialized = false,
 let lastSyncedSettings: Partial<typeof state.value.settings> = {};
 const SYNCED_SETTING_KEYS = [
   "gpu",
+  "assign_mode",
   "idle_minutes",
   "idle_countdown_seconds",
   "release_mode",
@@ -3206,6 +3212,50 @@ const googleLoginCancelPendingToast = ref(false);
 const isStartOperationActive = computed(
   () => state.value.operation?.kind === "runtime_start",
 );
+const isWebTakeoverWaiting = computed(
+  () =>
+    isStartOperationActive.value &&
+    Boolean(state.value.operation?.web_takeover_waiting) &&
+    !Boolean(state.value.operation?.allocated) &&
+    !isStartCancelling.value,
+);
+const webTakeoverGuideUrl = computed(
+  () =>
+    String(state.value.operation?.web_takeover_url || "").trim() ||
+    COLABONE_WEB_TAKEOVER_URL,
+);
+const webTakeoverGuideEmail = computed(
+  () =>
+    String(
+      state.value.operation?.web_takeover_email ||
+        state.value.account?.email ||
+        "",
+    ).trim(),
+);
+const ASSIGN_MODE_OPTIONS = computed(() => [
+  { value: "tunnel" as ColabOneAssignMode, label: t("settings.assignModeTunnel") },
+  {
+    value: "public_api" as ColabOneAssignMode,
+    label: t("settings.assignModePublicApi"),
+  },
+  {
+    value: "web_takeover" as ColabOneAssignMode,
+    label: t("settings.assignModeWebTakeover"),
+  },
+]);
+const assignModeLabel = (mode: ColabOneAssignMode) =>
+  ASSIGN_MODE_OPTIONS.value.find((item) => item.value === mode)?.label ||
+  t("settings.assignModeTunnel");
+const assignModeDescription = computed(() => {
+  switch (form.value.assign_mode) {
+    case "public_api":
+      return t("settings.assignModePublicApiDesc");
+    case "web_takeover":
+      return t("settings.assignModeWebTakeoverDesc");
+    default:
+      return t("settings.assignModeTunnelDesc");
+  }
+});
 const isStartCancelling = computed(
   () =>
     cancellingStart.value ||
@@ -3268,6 +3318,15 @@ const startRetryRemainingSeconds = computed<number | null>(() => {
 const operationBannerTitle = computed(() => {
   const op = state.value.operation;
   if (!op) return "";
+  if (
+    op.kind === "runtime_start" &&
+    op.web_takeover_waiting &&
+    !op.allocated &&
+    !op.cancelling &&
+    !cancellingStart.value
+  ) {
+    return t("device.webTakeoverBannerTitle");
+  }
   if (
     op.kind === "runtime_start" &&
     op.waiting_retry &&
@@ -4083,6 +4142,69 @@ async function changeDefaultGpu(raw: unknown) {
   }
 }
 
+let savingAssignMode = false;
+let queuedAssignMode: ColabOneAssignMode | null = null;
+
+async function changeAssignMode(raw: unknown) {
+  if (raw === undefined || raw === null) return;
+  const nextMode = normalizeColabOneAssignMode(raw);
+  if (savingAssignMode) {
+    queuedAssignMode = nextMode;
+    form.value.assign_mode = nextMode;
+    lastSyncedSettings.assign_mode = nextMode;
+    return;
+  }
+  let settled = form.value.assign_mode;
+  if (nextMode === settled) return;
+  form.value.assign_mode = nextMode;
+  lastSyncedSettings.assign_mode = nextMode;
+  savingAssignMode = true;
+  queuedAssignMode = nextMode;
+  beginPendingSetting(["assign_mode"]);
+  let synced = false;
+  try {
+    while (!stopped && queuedAssignMode !== null) {
+      let lastSucceeded: ColabOneAssignMode | null = null;
+      while (!stopped && queuedAssignMode !== null) {
+        const next = queuedAssignMode;
+        queuedAssignMode = null;
+        if (next === settled && lastSucceeded === next) continue;
+        try {
+          await colabOneCommand("settings.save", { assign_mode: next });
+          settled = next;
+          lastSucceeded = next;
+          clearActionErrors();
+        } catch (e) {
+          lastSucceeded = null;
+          if (queuedAssignMode === null) {
+            if (form.value.assign_mode === next) {
+              form.value.assign_mode = settled;
+            }
+            if (lastSyncedSettings.assign_mode === next) {
+              lastSyncedSettings.assign_mode = settled;
+            }
+            showError(e);
+          }
+        }
+      }
+      if (!stopped && lastSucceeded !== null) {
+        notify(
+          t("device.toastAssignModeSet", {
+            mode: assignModeLabel(lastSucceeded),
+          }),
+          "success",
+          "setting-assign-mode",
+        );
+      }
+      synced = await syncSnapshotQuietly();
+    }
+  } finally {
+    queuedAssignMode = null;
+    savingAssignMode = false;
+    endPendingSetting(["assign_mode"], synced);
+  }
+}
+
 async function onAutoDriveChange(raw: unknown) {
   const next = Boolean(raw);
   const previous = form.value.auto_drive;
@@ -4661,18 +4783,29 @@ async function start() {
   if (isWebBrowserConsole) {
     void webBrowserNotify.promptOnGpuStartIfNeeded();
   }
+  const mode = normalizeColabOneAssignMode(form.value.assign_mode);
   if (
     await act("settings.save", {
       gpu: form.value.gpu,
+      assign_mode: mode,
       idle_minutes: form.value.idle_minutes,
       release_mode: release.release_mode,
       release_cu_limit: release.release_cu_limit,
       auto_drive: form.value.auto_drive,
     })
   ) {
+    lastSyncedSettings.assign_mode = mode;
     lastSyncedSettings.release_mode = release.release_mode;
     lastSyncedSettings.release_cu_limit = release.release_cu_limit;
-    await act("runtime.start");
+    const started = await act("runtime.start");
+    if (
+      started &&
+      mode === "web_takeover" &&
+      (isWebTakeoverWaiting.value ||
+        Boolean((started as Record<string, unknown>).web_takeover_waiting))
+    ) {
+      void openExternalURL(COLABONE_WEB_TAKEOVER_URL);
+    }
   } else {
     release.rollback();
   }
@@ -4684,20 +4817,122 @@ async function startNew() {
   if (isWebBrowserConsole) {
     void webBrowserNotify.promptOnGpuStartIfNeeded();
   }
+  const mode = normalizeColabOneAssignMode(form.value.assign_mode);
   if (
     await act("settings.save", {
       gpu: form.value.gpu,
+      assign_mode: mode,
       idle_minutes: form.value.idle_minutes,
       release_mode: release.release_mode,
       release_cu_limit: release.release_cu_limit,
       auto_drive: form.value.auto_drive,
     })
   ) {
+    lastSyncedSettings.assign_mode = mode;
     lastSyncedSettings.release_mode = release.release_mode;
     lastSyncedSettings.release_cu_limit = release.release_cu_limit;
-    await act("runtime.start", { new: true, gpu: form.value.gpu });
+    const started = await act("runtime.start", {
+      new: true,
+      gpu: form.value.gpu,
+    });
+    if (
+      started &&
+      mode === "web_takeover" &&
+      (isWebTakeoverWaiting.value ||
+        Boolean((started as Record<string, unknown>).web_takeover_waiting))
+    ) {
+      void openExternalURL(COLABONE_WEB_TAKEOVER_URL);
+    }
   } else {
     release.rollback();
+  }
+}
+
+function isExternalGpuInstance(inst: AccountInstance): boolean {
+  if (inst.managed) return false;
+  const variant = String(inst.variant || "").toUpperCase();
+  const accel = String(inst.accelerator || "").toUpperCase();
+  if (variant.includes("TPU")) return false;
+  if (variant.includes("GPU")) return true;
+  return Boolean(
+    accel &&
+      accel !== "NONE" &&
+      accel !== "CPU" &&
+      !accel.startsWith("V5") &&
+      !accel.startsWith("V6") &&
+      !accel.includes("TPU"),
+  );
+}
+
+function isExternalRemoteColabOne(inst: AccountInstance): boolean {
+  if (inst.managed) return false;
+  if (inst.remote_colabone || inst.source === "remote_colabone") return true;
+  return (
+    effectiveMonitor.value.endpoint === inst.id &&
+    effectiveMonitor.value.source === "remote_colabone"
+  );
+}
+
+const adoptConfirmOpen = ref(false);
+const adoptConfirmTarget = ref<AccountInstance | null>(null);
+
+function requestAdoptInstance(inst: AccountInstance) {
+  if (!inst?.id || busy.value || state.value.operation) return;
+  if (isExternalRemoteColabOne(inst)) {
+    adoptConfirmTarget.value = inst;
+    adoptConfirmOpen.value = true;
+    return;
+  }
+  void adoptInstance(inst, false);
+}
+
+async function confirmAdoptRemoteColabOne() {
+  const target = adoptConfirmTarget.value;
+  adoptConfirmOpen.value = false;
+  adoptConfirmTarget.value = null;
+  if (!target?.id) return;
+  await adoptInstance(target, true);
+}
+
+async function adoptInstance(inst: AccountInstance, force: boolean) {
+  if (!inst?.id || busy.value || state.value.operation) return;
+  const release = resolveReleaseSettingsForSubmit();
+  if (!release) return;
+  if (isWebBrowserConsole) {
+    void webBrowserNotify.promptOnGpuStartIfNeeded();
+  }
+  if (
+    !(await act("settings.save", {
+      idle_minutes: form.value.idle_minutes,
+      release_mode: release.release_mode,
+      release_cu_limit: release.release_cu_limit,
+      auto_drive: form.value.auto_drive,
+    }))
+  ) {
+    release.rollback();
+    return;
+  }
+  lastSyncedSettings.release_mode = release.release_mode;
+  lastSyncedSettings.release_cu_limit = release.release_cu_limit;
+  busyCount.value += 1;
+  try {
+    await colabOneCommand("runtime.adopt", {
+      endpoint: inst.id,
+      force,
+    });
+    clearActionErrors();
+    await syncSnapshotQuietly();
+  } catch (e) {
+    const rawMsg = e instanceof Error ? e.message : String(e || "");
+    if (!force && rawMsg.includes("另一台 ColabOne")) {
+      adoptConfirmTarget.value = inst;
+      adoptConfirmOpen.value = true;
+      void syncSnapshotQuietly();
+    } else {
+      showError(e);
+    }
+  } finally {
+    busyCount.value = Math.max(0, busyCount.value - 1);
   }
 }
 
@@ -7303,7 +7538,9 @@ onUnmounted(() => {
                 <ColabOneTooltip
                   :title="
                     state.runtime.state === 'stopped'
-                      ? t('status.preselectedGpu', { gpu: form.gpu })
+                      ? form.assign_mode === 'web_takeover'
+                        ? assignModeLabel('web_takeover')
+                        : t('status.preselectedGpu', { gpu: form.gpu })
                       : tb(state.runtime.gpu?.name) || form.gpu
                   "
                   placement="bottom"
@@ -7311,7 +7548,9 @@ onUnmounted(() => {
                   <span class="co-gpu-name co-connection-gpu co-sk-reveal">
                     {{
                       state.runtime.state === "stopped"
-                        ? t("status.preselectedGpu", { gpu: form.gpu })
+                        ? form.assign_mode === "web_takeover"
+                          ? assignModeLabel("web_takeover")
+                          : t("status.preselectedGpu", { gpu: form.gpu })
                         : tb(state.runtime.gpu?.name) || form.gpu
                     }}
                   </span>
@@ -7515,10 +7754,26 @@ onUnmounted(() => {
                 </span>
               </template>
               <template
-                v-if="showStartCancelButton || showGoogleLoginCancelButton"
+                v-if="
+                  showStartCancelButton ||
+                  showGoogleLoginCancelButton ||
+                  isWebTakeoverWaiting
+                "
                 #action
               >
                 <ASpace :size="8" class="co-op-actions">
+                  <AButton
+                    v-if="isWebTakeoverWaiting"
+                    type="primary"
+                    size="small"
+                    data-testid="op-web-takeover-open-btn"
+                    @click="openExternalURL(webTakeoverGuideUrl)"
+                  >
+                    <template #icon>
+                      <PhArrowSquareOut :size="13" />
+                    </template>
+                    {{ t("device.webTakeoverOpenColabBtn") }}
+                  </AButton>
                   <ColabOneTooltip
                     v-if="showStartCancelButton"
                     :title="t('device.cancelAllocationTooltip')"
@@ -7800,7 +8055,19 @@ onUnmounted(() => {
                         </AButton>
                       </template>
                       <template v-else-if="state.runtime.state === 'starting'">
-                        <span>{{ t("device.startingEnv", { gpu: form.gpu }) }}</span>
+                        <span v-if="isWebTakeoverWaiting">{{
+                          t("device.startingWebTakeover")
+                        }}</span>
+                        <span v-else-if="state.operation?.adopting">{{
+                          t("device.startingAdopt", {
+                            endpoint: state.operation?.endpoint || "",
+                          })
+                        }}</span>
+                        <span v-else>{{
+                          t("device.startingEnv", {
+                            gpu: state.operation?.gpu || form.gpu,
+                          })
+                        }}</span>
                       </template>
                       <template v-else-if="state.runtime.id">
                         <code class="co-runtime-id">{{
@@ -7845,23 +8112,56 @@ onUnmounted(() => {
                 <div class="co-device-controls co-device-controls">
                   <div class="co-device-fields">
                     <div class="co-control-field">
-                      <span class="co-field-label">{{ t("device.gpuModelLabel") }}</span>
+                      <span class="co-field-label">{{ t("device.assignModeLabel") }}</span>
                       <ASelect
-                        :value="form.gpu"
-                        :aria-label="t('device.gpuModelAria')"
-                        class="co-select-gpu"
+                        :value="form.assign_mode"
+                        :aria-label="t('device.assignModeAria')"
+                        class="co-select-assign-mode"
                         :dropdown-match-select-width="false"
                         :disabled="busy || !!state.operation"
-                        @change="onGpuSelect"
+                        data-testid="device-assign-mode-select"
+                        @change="changeAssignMode"
                       >
                         <ASelectOption
-                          v-for="g in GPU_SPECS"
-                          :key="g.id"
-                          :value="g.id"
+                          v-for="opt in ASSIGN_MODE_OPTIONS"
+                          :key="opt.value"
+                          :value="opt.value"
                         >
-                          {{ g.label }}
+                          {{ opt.label }}
                         </ASelectOption>
                       </ASelect>
+                    </div>
+
+                    <div class="co-control-field">
+                      <span class="co-field-label">{{ t("device.gpuModelLabel") }}</span>
+                      <ColabOneTooltip
+                        :title="
+                          form.assign_mode === 'web_takeover'
+                            ? t('device.gpuModelWebTakeoverHint')
+                            : ''
+                        "
+                      >
+                        <ASelect
+                          :value="form.gpu"
+                          :aria-label="t('device.gpuModelAria')"
+                          class="co-select-gpu"
+                          :dropdown-match-select-width="false"
+                          :disabled="
+                            busy ||
+                            !!state.operation ||
+                            form.assign_mode === 'web_takeover'
+                          "
+                          @change="onGpuSelect"
+                        >
+                          <ASelectOption
+                            v-for="g in GPU_SPECS"
+                            :key="g.id"
+                            :value="g.id"
+                          >
+                            {{ g.label }}
+                          </ASelectOption>
+                        </ASelect>
+                      </ColabOneTooltip>
                     </div>
 
                     <div class="co-control-field">
@@ -7977,7 +8277,11 @@ onUnmounted(() => {
                         <template #icon>
                           <PhPlay :size="14" weight="fill" />
                         </template>
-                        {{ t("device.startGpu") }}
+                        {{
+                          form.assign_mode === "web_takeover"
+                            ? t("device.startGpuWebTakeover")
+                            : t("device.startGpu")
+                        }}
                       </AButton>
                     </ColabOneTooltip>
                     <AButton
@@ -7991,7 +8295,11 @@ onUnmounted(() => {
                       <template #icon>
                         <PhPlus :size="14" weight="bold" />
                       </template>
-                      {{ t("device.addInstance") }}
+                      {{
+                        form.assign_mode === "web_takeover"
+                          ? t("device.addInstanceWebTakeover")
+                          : t("device.addInstance")
+                      }}
                     </AButton>
 
                     <AButton
@@ -8035,6 +8343,56 @@ onUnmounted(() => {
                     </AButton>
                     </template>
                   </div>
+                </div>
+
+                <!-- Guided Web Takeover Banner -->
+                <div
+                  v-if="isWebTakeoverWaiting"
+                  class="co-web-takeover-panel"
+                  data-testid="web-takeover-guide-banner"
+                >
+                  <div class="co-web-takeover-head">
+                    <div class="co-web-takeover-title">
+                      <ABadge status="processing" />
+                      <span>{{ t("device.webTakeoverBannerTitle") }}</span>
+                    </div>
+                    <div class="co-web-takeover-actions">
+                      <AButton
+                        type="primary"
+                        size="small"
+                        data-testid="web-takeover-open-btn"
+                        @click="openExternalURL(webTakeoverGuideUrl)"
+                      >
+                        <template #icon>
+                          <PhArrowSquareOut :size="14" />
+                        </template>
+                        {{ t("device.webTakeoverOpenColabBtn") }}
+                      </AButton>
+                      <AButton
+                        size="small"
+                        danger
+                        :disabled="!canCancelStart"
+                        @click="cancelStart"
+                      >
+                        {{ t("device.webTakeoverCancelBtn") }}
+                      </AButton>
+                    </div>
+                  </div>
+                  <p v-if="webTakeoverGuideEmail" class="co-web-takeover-account">
+                    <ColabOnePrivacyText
+                      :text="
+                        t('device.webTakeoverAccountHint', {
+                          email: webTakeoverGuideEmail,
+                        })
+                      "
+                      :context="privacyContext"
+                    />
+                  </p>
+                  <ol class="co-web-takeover-steps">
+                    <li>{{ t("device.webTakeoverStep1") }}</li>
+                    <li>{{ t("device.webTakeoverStep2") }}</li>
+                    <li>{{ t("device.webTakeoverStep3") }}</li>
+                  </ol>
                 </div>
 
                 <!-- Idle Policy & Drive Status Strips -->
@@ -8552,6 +8910,12 @@ onUnmounted(() => {
                             {{ t("device.tagManaged") }}
                           </ATag>
                           <ATag v-else>{{ t("device.tagExternal") }}</ATag>
+                          <ATag
+                            v-if="isExternalRemoteColabOne(inst)"
+                            color="warning"
+                          >
+                            {{ t("device.tagRemoteColabOne") }}
+                          </ATag>
                           <ATag v-if="inst.accelerator">{{
                             inst.accelerator
                           }}</ATag>
@@ -8661,6 +9025,17 @@ onUnmounted(() => {
                           @click="selectMonitorInstance(inst.id)"
                         >
                           {{ t("device.viewMonitor") }}
+                        </AButton>
+                        <AButton
+                          v-if="isExternalGpuInstance(inst)"
+                          type="primary"
+                          ghost
+                          size="small"
+                          :disabled="busy || !!state.operation"
+                          :data-testid="`adopt-instance-btn-${inst.id}`"
+                          @click="requestAdoptInstance(inst)"
+                        >
+                          {{ t("device.adoptUse") }}
                         </AButton>
                         <AButton
                           v-if="inst.managed && !inst.active && !inst.share_id"
@@ -9336,6 +9711,57 @@ onUnmounted(() => {
                     {{ t("settings.sectionCompute") }}
                   </h2>
                   <div class="co-settings-list">
+                    <!-- Row 2.0: GPU Allocation Mode -->
+                    <div
+                      class="co-settings-row"
+                      data-testid="settings-assign-mode-row"
+                    >
+                      <div class="co-sr-main">
+                        <div class="co-sr-info">
+                          <div class="co-sr-title-line">
+                            <span class="co-sr-title-group">
+                              <span class="co-sr-icon is-blue" aria-hidden="true">
+                                <PhGlobe :size="14" weight="duotone" />
+                              </span>
+                              <h3 class="co-sr-title">
+                                {{ t("settings.assignModeLabel") }}
+                              </h3>
+                            </span>
+                          </div>
+                          <p class="co-sr-desc">
+                            {{ assignModeDescription }}
+                          </p>
+                        </div>
+                        <div class="co-sr-control">
+                          <ColabOneSkeleton
+                            v-if="!snapshotLoaded"
+                            :width="204"
+                            :height="32"
+                            :radius="8"
+                            variant="rect"
+                          />
+                          <ASelect
+                            v-else
+                            :value="form.assign_mode"
+                            :aria-label="t('settings.assignModeAria')"
+                            class="co-sr-select co-sr-select-assign-mode co-sk-reveal"
+                            :dropdown-match-select-width="false"
+                            :disabled="busy || !!state.operation"
+                            data-testid="settings-assign-mode-select"
+                            @change="changeAssignMode"
+                          >
+                            <ASelectOption
+                              v-for="opt in ASSIGN_MODE_OPTIONS"
+                              :key="opt.value"
+                              :value="opt.value"
+                            >
+                              {{ opt.label }}
+                            </ASelectOption>
+                          </ASelect>
+                        </div>
+                      </div>
+                    </div>
+
                     <!-- Row 2.1: Default GPU -->
                     <div class="co-settings-row">
                       <div class="co-sr-main">
@@ -9622,6 +10048,12 @@ onUnmounted(() => {
                                 ? t("settings.assignMaxAttemptsUnlimitedDesc")
                                 : t("settings.assignMaxAttemptsDesc")
                             }}
+                          </p>
+                          <p
+                            v-if="snapshotLoaded && form.assign_mode === 'web_takeover'"
+                            class="co-sr-desc"
+                          >
+                            {{ t("settings.assignModeWebTakeoverDirectOnlyNote") }}
                           </p>
                         </div>
                         <div class="co-sr-control">
@@ -11600,6 +12032,55 @@ onUnmounted(() => {
         </div>
       </AModal>
 
+      <!-- Modal: Confirm Taking Over an Instance Running Another ColabOne Service -->
+      <AModal
+        v-model:open="adoptConfirmOpen"
+        :title="t('device.adoptRemoteColabOneTitle')"
+        :width="460"
+        :mask-closable="!busy"
+        :closable="!busy"
+        :keyboard="!busy"
+        :footer="null"
+        :z-index="1050"
+        centered
+      >
+        <div class="co-modal-stack">
+          <p class="co-muted co-modal-lead">
+            {{
+              t("device.adoptRemoteColabOneDesc", {
+                endpoint: adoptConfirmTarget?.id || "",
+              })
+            }}
+          </p>
+          <AAlert
+            type="warning"
+            show-icon
+            :message="t('device.adoptRemoteColabOneWarning')"
+          />
+          <div class="co-modal-footer">
+            <AButton
+              :disabled="busy"
+              @click="
+                adoptConfirmOpen = false;
+                adoptConfirmTarget = null;
+              "
+            >
+              {{ t("common.cancel") }}
+            </AButton>
+            <AButton
+              type="primary"
+              danger
+              :loading="busy"
+              :disabled="busy || !!state.operation"
+              data-testid="confirm-adopt-remote-colabone-btn"
+              @click="confirmAdoptRemoteColabOne"
+            >
+              {{ t("device.adoptRemoteColabOneConfirmBtn") }}
+            </AButton>
+          </div>
+        </div>
+      </AModal>
+
       <!-- Modal: Main Window Close Behavior Prompt -->
       <ColabOneCloseModal
         :open="closeModalOpen"
@@ -12892,9 +13373,66 @@ onUnmounted(() => {
   line-height: 1.3;
 }
 
+.co-select-assign-mode {
+  min-width: 168px;
+  width: auto;
+}
+
 .co-select-gpu {
   width: 316px;
   max-width: 100%;
+}
+
+.co-web-takeover-panel {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border-subtle, rgba(128, 128, 128, 0.22));
+  background: var(--co-surface-subtle, rgba(22, 119, 255, 0.05));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.co-web-takeover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.co-web-takeover-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.co-web-takeover-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-web-takeover-account {
+  margin: 0;
+  font-size: 12px;
+  color: var(--co-text-secondary);
+}
+
+.co-web-takeover-steps {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--co-text-secondary);
+}
+
+.co-sr-select-assign-mode {
+  min-width: 188px;
 }
 
 .co-select-idle {
@@ -14928,6 +15466,7 @@ onUnmounted(() => {
     min-width: 0;
   }
 
+  .co-select-assign-mode,
   .co-select-gpu,
   .co-select-idle {
     width: 100% !important;

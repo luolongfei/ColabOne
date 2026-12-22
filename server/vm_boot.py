@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -23,6 +24,92 @@ def colabone_boot():
         line = "\nCOLABONE_LOG=" + json.dumps(payload, ensure_ascii=False)
         with print_lock:
             print(line, flush=True)
+
+    def _has_server_app_cmdline(args):
+        clean_args = [part for part in args if part]
+        if len(clean_args) < 3:
+            return False
+        for idx in range(len(clean_args) - 1):
+            if clean_args[idx] == b"-m" and clean_args[idx + 1] == b"server.app":
+                return True
+        return False
+
+    def _read_proc_state_and_starttime(pid_val):
+        stat_text = Path(f"/proc/{pid_val}/stat").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        rparen = stat_text.rfind(")")
+        if rparen < 0:
+            raise OSError("unexpected /proc stat format")
+        fields = stat_text[rparen + 2 :].split()
+        if len(fields) <= 19:
+            raise OSError("unexpected /proc stat fields")
+        return fields[0], fields[19]
+
+    def _pid_matches_alive(pid_val, orig_starttime):
+        try:
+            state, start_ticks = _read_proc_state_and_starttime(pid_val)
+            return state != "Z" and start_ticks == orig_starttime
+        except OSError:
+            return False
+
+    def _stop_existing_processes(args_predicate, env_predicate, label, grace_seconds=10.0):
+        my_pid = os.getpid()
+        targets = []
+        for item in Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                pid_val = int(item.parent.name)
+                if pid_val == my_pid:
+                    continue
+                args = item.read_bytes().split(b"\0")
+                if not args_predicate(args):
+                    continue
+                if env_predicate is not None:
+                    env = (item.parent / "environ").read_bytes().split(b"\0")
+                    if not env_predicate(env):
+                        continue
+                state, start_ticks = _read_proc_state_and_starttime(pid_val)
+                if state != "Z":
+                    targets.append((pid_val, start_ticks))
+            except (OSError, ProcessLookupError, ValueError):
+                pass
+        if not targets:
+            return
+        emit_log(f"检测到已有{label}，正在平滑停止旧进程以完成接管")
+        for pid_val, start_ticks in targets:
+            if _pid_matches_alive(pid_val, start_ticks):
+                try:
+                    os.kill(pid_val, signal.SIGTERM)
+                except OSError:
+                    pass
+        deadline = time.monotonic() + float(grace_seconds)
+        while time.monotonic() < deadline:
+            if not any(_pid_matches_alive(pid_val, start_ticks) for pid_val, start_ticks in targets):
+                return
+            time.sleep(0.25)
+        for pid_val, start_ticks in targets:
+            if _pid_matches_alive(pid_val, start_ticks):
+                try:
+                    if os.getpgid(pid_val) == pid_val and pid_val != os.getpgrp():
+                        os.killpg(pid_val, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    os.kill(pid_val, signal.SIGKILL)
+                except OSError:
+                    pass
+        kill_deadline = time.monotonic() + 3.0
+        while time.monotonic() < kill_deadline:
+            if not any(_pid_matches_alive(pid_val, start_ticks) for pid_val, start_ticks in targets):
+                break
+            time.sleep(0.2)
+
+    def _is_loopback_port_open(port_val):
+        try:
+            with socket.create_connection(("127.0.0.1", port_val), timeout=0.3):
+                return True
+        except OSError:
+            return False
 
     emit_log("远端引导脚本已启动，正在读取启动配置")
     config_path = Path("/content/colabone-boot.json")
@@ -79,6 +166,15 @@ def colabone_boot():
         float(config.get("deadline", 0) or 0),
         "http://" + addr + "/unassign",
     )
+    _stop_existing_processes(
+        lambda args: any(
+            b"COLABONE_RELEASE=" in part and b"/content/colabone-boot.json" in part
+            for part in args
+        ),
+        None,
+        "远端释放保护守护进程",
+        grace_seconds=6.0,
+    )
     guard_log = None
     try:
         guard_log_fd = os.open(
@@ -105,6 +201,15 @@ def colabone_boot():
         if guard_log is not None:
             guard_log.close()
     emit_log("已启动远端自动释放保护守护进程")
+    # Stop any pre-existing ColabOne management service BEFORE removing
+    # /content/colabone so FastAPI lifespan teardown can cleanly stop child
+    # inference/ComfyUI/tunnel processes and flush pending Drive state.
+    _stop_existing_processes(
+        _has_server_app_cmdline,
+        lambda env: b"COLABONE_REMOTE_CONFIG=/content/colabone-boot.json" in env,
+        "远端管理服务进程",
+        grace_seconds=20.0,
+    )
     emit_log("正在解压管理服务程序包")
     shutil.rmtree("/content/colabone", ignore_errors=True)
     with zipfile.ZipFile("/content/colabone.zip") as archive:
@@ -215,6 +320,16 @@ def colabone_boot():
             COLABONE_RUNTIME_ID=config["runtime_id"],
             PYTHONUNBUFFERED="1",
         )
+        if _is_loopback_port_open(7860):
+            _stop_existing_processes(
+                _has_server_app_cmdline,
+                lambda env: b"COLABONE_REMOTE_CONFIG=/content/colabone-boot.json" in env,
+                "远端管理服务进程",
+                grace_seconds=10.0,
+            )
+            port_deadline = time.monotonic() + 3.0
+            while _is_loopback_port_open(7860) and time.monotonic() < port_deadline:
+                time.sleep(0.2)
         emit_log("正在启动远端管理服务进程 (127.0.0.1:7860)", stage="启动远端管理服务")
         log_fd = os.open(
             "/content/colabone-server.log",

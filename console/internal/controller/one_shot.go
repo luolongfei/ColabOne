@@ -208,23 +208,43 @@ func (c *ColabOneController) startHostRuntimeOp(
 	targetGPU string,
 	beforeStart func(tracker *colabOneHostStartTracker) error,
 ) (map[string]any, error) {
+	c.mu.Lock()
+	assignMode := normalizeColabOneAssignMode(c.settings["assign_mode"])
+	accountEmail := ""
+	if acctMap := asMap(c.data["account"]); acctMap != nil {
+		accountEmail = asTrimmedString(acctMap["email"])
+	}
+	c.mu.Unlock()
+	if accountEmail == "" && c.vault != nil {
+		if profVal, ok := c.vault.Get("google_profile"); ok {
+			accountEmail = asTrimmedString(asMap(profVal)["email"])
+		}
+	}
+	meta := map[string]any{
+		"kind":              "runtime_start",
+		"assign_mode":       assignMode,
+		"cancellable":       true,
+		"cancelling":        false,
+		"waiting_retry":     false,
+		"retry_at":          0.0,
+		"allocated":         false,
+		"gpu":               targetGPU,
+		"share_id":          "",
+		"share_start_token": "",
+	}
+	webTakeoverWaiting := assignMode == COLABONE_ASSIGN_MODE_WEB_TAKEOVER && (createNew || len(c.vaultSessions()) == 0)
+	if webTakeoverWaiting {
+		meta["web_takeover_waiting"] = true
+		meta["web_takeover_url"] = COLABONE_WEB_TAKEOVER_URL
+		meta["web_takeover_email"] = accountEmail
+	}
 	var tracker *colabOneHostStartTracker
-	return c.asyncOperationWithDone(
+	res, err := c.asyncOperationWithDone(
 		title,
 		func() error {
 			return c.Start(c.rootCtx, createNew, gpu)
 		},
-		map[string]any{
-			"kind":              "runtime_start",
-			"cancellable":       true,
-			"cancelling":        false,
-			"waiting_retry":     false,
-			"retry_at":          0.0,
-			"allocated":         false,
-			"gpu":               targetGPU,
-			"share_id":          "",
-			"share_start_token": "",
-		},
+		meta,
 		func() error {
 			c.clearPendingShareReleaseOverride()
 			c.startCancel.Clear()
@@ -247,6 +267,10 @@ func (c *ColabOneController) startHostRuntimeOp(
 			c.finishHostStartTracking(tracker, err)
 		},
 	)
+	if err == nil && res != nil && webTakeoverWaiting {
+		res["web_takeover_waiting"] = true
+	}
+	return res, err
 }
 
 // cancelOneShotLocked cancels any active (or failed) one-shot run and clears c.oneShotRun.
@@ -612,7 +636,13 @@ func (c *ColabOneController) handleOneShotStart(ctx context.Context, payload map
 		cleanupOnErr()
 		return nil, errors.New("请等待当前操作完成后再使用即跑即释")
 	}
+	curAssignMode := normalizeColabOneAssignMode(c.settings["assign_mode"])
 	c.mu.Unlock()
+
+	if curAssignMode == COLABONE_ASSIGN_MODE_WEB_TAKEOVER {
+		cleanupOnErr()
+		return nil, errors.New("当前 GPU 分配方式为「网页版开机接管」，即跑即释无法自动启动新 GPU；请先在「远端设备」页完成网页开机接管，或在设置中切换为「Public API 直连」或「旧隧道直连」")
+	}
 
 	// Case 4: GPU is stopped -> start default GPU and attach the one-shot coordinator.
 	job.StartedNewGPU = true

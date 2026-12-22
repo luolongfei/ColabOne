@@ -53,10 +53,21 @@ func (p *ColabOneProvider) confirmColabOneMissingAssignment(ctx context.Context,
 		p.logColabOneAssignmentObservation(session.Endpoint, "confirmation_failed", 0, false)
 		return nil, false, err
 	}
-	for i := range assignments {
-		if assignments[i].Endpoint == session.Endpoint {
+	if matched := matchListedAssignmentForSession(assignments, session); matched != nil {
+		p.logColabOneAssignmentObservation(session.Endpoint, "reappeared", len(assignments), true)
+		return matched, false, nil
+	}
+	if session.RuntimeName != "" {
+		if rt, exists := p.publicRuntimeExists(confirmCtx, client, session.RuntimeName); exists && rt.RuntimeProxyInfo != nil && rt.RuntimeProxyInfo.URL != "" {
 			p.logColabOneAssignmentObservation(session.Endpoint, "reappeared", len(assignments), true)
-			return &assignments[i], false, nil
+			return &ListedAssignment{
+				Endpoint:         session.Endpoint,
+				RuntimeName:      rt.RuntimeName,
+				Variant:          rt.Variant,
+				Accelerator:      rt.Accelerator,
+				MachineShape:     rt.MachineShape,
+				RuntimeProxyInfo: rt.RuntimeProxyInfo,
+			}, false, nil
 		}
 	}
 	p.logColabOneAssignmentObservation(session.Endpoint, "absence_confirmed_control_"+probe, len(assignments), false)
