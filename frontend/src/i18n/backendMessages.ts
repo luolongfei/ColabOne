@@ -22442,6 +22442,28 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
+    when: (s) => s.startsWith("该文件（") && s.includes("属于辅助权重（"),
+    re: /^该文件（([^）]+)）属于辅助权重（([^）]+)），不能作为主模型单独装载，请在模型列表中移除并改选完整主模型权重$/,
+    format: (m, locale) => {
+      const file = m[1]!;
+      const kind = translateAuxiliaryWeightKind(m[2]!, locale);
+      switch (locale) {
+        case "en-US":
+          return `This file (${file}) is an auxiliary weight (${kind}) and cannot be loaded standalone; remove it from My Models and choose a full main model weight.`;
+        case "zh-TW":
+          return `此檔案（${file}）屬於輔助權重（${kind}），無法作為主模型單獨載入，請在模型清單中移除並改選完整主模型權重`;
+        case "zh-HK":
+          return `此檔案（${file}）屬於輔助權重（${kind}），不能作為主模型單獨載入，請在模型列表中移除並改選完整主模型權重`;
+        case "ja-JP":
+          return `このファイル（${file}）は補助重み（${kind}）のため単体でロードできません。モデル一覧から削除し、完全なメインモデルを選択してください`;
+        case "ko-KR":
+          return `이 파일(${file})은 보조 가중치(${kind})이므로 단독 로드할 수 없습니다. 모델 목록에서 제거하고 전체 메인 모델 가중치를 선택하세요`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
     when: (s) => s.startsWith("重置远端实例 "),
     re: /^重置远端实例 (.+)$/,
     format: (m, locale) => {
@@ -22608,28 +22630,6 @@ const PATTERN_RULES: PatternRule[] = [
           return `${localizedStep}中にエラーが発生しました: ${errType}`;
         case "ko-KR":
           return `${localizedStep} 중 오류 발생: ${errType}`;
-        default:
-          return m[0];
-      }
-    },
-  },
-  {
-    when: (s) => s.startsWith("该文件（") && s.includes("属于辅助权重（"),
-    re: /^该文件（([^）]+)）属于辅助权重（([^）]+)），不能作为主模型单独装载，请在模型列表中移除并改选完整主模型权重$/,
-    format: (m, locale) => {
-      const file = m[1]!;
-      const kind = translateAuxiliaryWeightKind(m[2]!, locale);
-      switch (locale) {
-        case "en-US":
-          return `This file (${file}) is an auxiliary weight (${kind}) and cannot be loaded standalone; remove it from My Models and choose a full main model weight.`;
-        case "zh-TW":
-          return `此檔案（${file}）屬於輔助權重（${kind}），無法作為主模型單獨載入，請在模型清單中移除並改選完整主模型權重`;
-        case "zh-HK":
-          return `此檔案（${file}）屬於輔助權重（${kind}），不能作為主模型單獨載入，請在模型列表中移除並改選完整主模型權重`;
-        case "ja-JP":
-          return `このファイル（${file}）は補助重み（${kind}）のため単体でロードできません。モデル一覧から削除し、完全なメインモデルを選択してください`;
-        case "ko-KR":
-          return `이 파일(${file})은 보조 가중치(${kind})이므로 단독 로드할 수 없습니다. 모델 목록에서 제거하고 전체 메인 모델 가중치를 선택하세요`;
         default:
           return m[0];
       }
