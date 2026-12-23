@@ -335,6 +335,7 @@ type ColabOneWebConsole struct {
 
 	// Test-injectable hooks/limits.
 	listInterfaceIPs               func() []netip.Addr
+	listenFn                       func(network, address string) (net.Listener, error)
 	maxCommandBodyBytes            int64
 	maxMediaUploadCommandBodyBytes int64
 	liveWSHTTPClient               *http.Client
@@ -746,7 +747,7 @@ func (w *ColabOneWebConsole) startIfEnabledLocked() (ColabOneWebConsoleState, bo
 		w.loadPersistedOutputShareSessions()
 	}
 
-	listeners, addr, err := listenTCP(cfg.BindMode, cfg.Port)
+	listeners, addr, err := w.listenTCP(cfg.BindMode, cfg.Port)
 	if err != nil {
 		w.mu.Lock()
 		w.lastError = err.Error()
@@ -886,7 +887,7 @@ func (w *ColabOneWebConsole) updateOpLocked(req ColabOneWebConsoleUpdateRequest)
 
 	// Case 2: Turning on from stopped state.
 	if !wasRunning {
-		listeners, addr, err := listenTCP(nextCfg.BindMode, nextCfg.Port)
+		listeners, addr, err := w.listenTCP(nextCfg.BindMode, nextCfg.Port)
 		if err != nil {
 			w.mu.Lock()
 			w.lastError = err.Error()
@@ -932,7 +933,7 @@ func (w *ColabOneWebConsole) updateOpLocked(req ColabOneWebConsoleUpdateRequest)
 	// Case 4: Already running and port changed — bind the new port first so the
 	// old listener stays alive if the new port is unavailable.
 	if nextCfg.Port != oldCfg.Port {
-		newListeners, newAddr, err := listenTCP(nextCfg.BindMode, nextCfg.Port)
+		newListeners, newAddr, err := w.listenTCP(nextCfg.BindMode, nextCfg.Port)
 		if err != nil {
 			// Keep the existing healthy listener running without poisoning LastError.
 			w.logActivity(fmt.Sprintf("切换网页控制台端口失败：%s", err.Error()), "error")
@@ -962,9 +963,9 @@ func (w *ColabOneWebConsole) updateOpLocked(req ColabOneWebConsoleUpdateRequest)
 	// Case 5: Already running and only BindMode changed on the same port — stop
 	// old listener first, bind new listener, and restore old listener on failure.
 	shutdownHTTPServer(oldSrv, oldListeners, oldDone)
-	newListeners, newAddr, err := listenTCP(nextCfg.BindMode, nextCfg.Port)
+	newListeners, newAddr, err := w.listenTCP(nextCfg.BindMode, nextCfg.Port)
 	if err != nil {
-		restoredListeners, restoredAddr, restoreErr := listenTCP(oldCfg.BindMode, oldCfg.Port)
+		restoredListeners, restoredAddr, restoreErr := w.listenTCP(oldCfg.BindMode, oldCfg.Port)
 		if restoreErr == nil {
 			restoredSrv := w.newHTTPServer()
 			restoredDone := make(chan struct{})
@@ -996,7 +997,7 @@ func (w *ColabOneWebConsole) updateOpLocked(req ColabOneWebConsoleUpdateRequest)
 
 	if err := w.saveConfig(nextCfg); err != nil {
 		closeListeners(newListeners)
-		restoredListeners, restoredAddr, restoreErr := listenTCP(oldCfg.BindMode, oldCfg.Port)
+		restoredListeners, restoredAddr, restoreErr := w.listenTCP(oldCfg.BindMode, oldCfg.Port)
 		if restoreErr == nil {
 			restoredSrv := w.newHTTPServer()
 			restoredDone := make(chan struct{})
@@ -1402,18 +1403,31 @@ func shutdownHTTPServer(srv *http.Server, listeners []net.Listener, done <-chan 
 	}
 }
 
-func listenTCP(bindMode string, port int) ([]net.Listener, string, error) {
+var defaultNetListen = net.Listen
+
+func (w *ColabOneWebConsole) listenTCP(bindMode string, port int) ([]net.Listener, string, error) {
+	fn := w.listenFn
+	if fn == nil {
+		fn = defaultNetListen
+	}
+	return listenTCPWith(fn, bindMode, port)
+}
+
+func listenTCPWith(listen func(network, address string) (net.Listener, error), bindMode string, port int) ([]net.Listener, string, error) {
+	if listen == nil {
+		listen = net.Listen
+	}
 	portStr := strconv.Itoa(port)
 	if bindMode == BindModeLAN {
 		displayAddr := net.JoinHostPort("0.0.0.0", portStr)
 		// Prefer dual-stack wildcard bind (serves both IPv4 and IPv6 on modern OSes).
-		ln, err := net.Listen("tcp", ":"+portStr)
+		ln, err := listen("tcp", ":"+portStr)
 		if err != nil {
 			if isAddrInUseErr(err) {
 				return nil, "", errors.New("端口已被占用，请更换其他端口")
 			}
 			// Fallback to IPv4-only on hosts without IPv6 support.
-			ln4, err4 := net.Listen("tcp4", displayAddr)
+			ln4, err4 := listen("tcp4", displayAddr)
 			if err4 != nil {
 				if isAddrInUseErr(err4) {
 					return nil, "", errors.New("端口已被占用，请更换其他端口")
@@ -1426,7 +1440,7 @@ func listenTCP(bindMode string, port int) ([]net.Listener, string, error) {
 	}
 
 	displayAddr := net.JoinHostPort("127.0.0.1", portStr)
-	ln4, err := net.Listen("tcp4", displayAddr)
+	ln4, err := listen("tcp4", displayAddr)
 	if err != nil {
 		if isAddrInUseErr(err) {
 			return nil, "", errors.New("端口已被占用，请更换其他端口")
@@ -1436,7 +1450,7 @@ func listenTCP(bindMode string, port int) ([]net.Listener, string, error) {
 	listeners := []net.Listener{ln4}
 	// Best-effort secondary IPv6 loopback listener so http://localhost:<port>
 	// and cloudflared targets resolving localhost to [::1] work seamlessly.
-	if ln6, err6 := net.Listen("tcp6", net.JoinHostPort("::1", portStr)); err6 == nil {
+	if ln6, err6 := listen("tcp6", net.JoinHostPort("::1", portStr)); err6 == nil {
 		listeners = append(listeners, ln6)
 	}
 	return listeners, displayAddr, nil

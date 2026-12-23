@@ -3019,6 +3019,8 @@ func TestHostWebWorkflowSharesAPIAndLANURLs(t *testing.T) {
 	defer wc.Close()
 
 	// Stub two LAN interface IPs so we can verify both fallback ordering and request-host matching.
+	listenFn, recorded := newLoopbackRedirectListenFn()
+	wc.listenFn = listenFn
 	wc.listInterfaceIPs = func() []netip.Addr {
 		return []netip.Addr{
 			netip.MustParseAddr("172.17.0.1"),
@@ -3038,6 +3040,7 @@ func TestHostWebWorkflowSharesAPIAndLANURLs(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("enable LAN web console: %v", err)
 	}
+	assertRecordedListenCall(t, recorded(), "tcp", fmt.Sprintf(":%d", port))
 
 	lanHost := fmt.Sprintf("192.168.1.50:%d", port)
 	webCookie := loginForCookie(t, wc.Handler(), lanHost, passcode, nil)

@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -91,6 +92,80 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
+func isLoopbackListenAddr(address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil || host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
+}
+
+// TestMain enforces that unit tests never accidentally bind non-loopback
+// network interfaces (such as ":<port>" or "0.0.0.0:<port>"), which would
+// expose ephemeral test listeners on the host network and trigger Windows/macOS
+// firewall prompts. Tests covering BindModeLAN must inject wc.listenFn.
+func TestMain(m *testing.M) {
+	origListen := defaultNetListen
+	defaultNetListen = func(network, address string) (net.Listener, error) {
+		if !isLoopbackListenAddr(address) {
+			return nil, fmt.Errorf("unit test attempted non-loopback bind %s %q; inject wc.listenFn instead", network, address)
+		}
+		return origListen(network, address)
+	}
+	code := m.Run()
+	defaultNetListen = origListen
+	os.Exit(code)
+}
+
+type recordedListenCall struct {
+	network string
+	address string
+}
+
+// newLoopbackRedirectListenFn records every requested (network, address) bind
+// while redirecting non-loopback binds onto a real IPv4 loopback socket on the
+// same port. This keeps real socket lifecycle and port-conflict semantics
+// intact without exposing host network interfaces or triggering OS firewalls.
+func newLoopbackRedirectListenFn() (func(network, address string) (net.Listener, error), func() []recordedListenCall) {
+	var mu sync.Mutex
+	var calls []recordedListenCall
+	fn := func(network, address string) (net.Listener, error) {
+		mu.Lock()
+		calls = append(calls, recordedListenCall{network: network, address: address})
+		mu.Unlock()
+		if isLoopbackListenAddr(address) {
+			return net.Listen(network, address)
+		}
+		_, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		return net.Listen("tcp4", net.JoinHostPort("127.0.0.1", port))
+	}
+	snapshot := func() []recordedListenCall {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]recordedListenCall, len(calls))
+		copy(out, calls)
+		return out
+	}
+	return fn, snapshot
+}
+
+func assertRecordedListenCall(t *testing.T, calls []recordedListenCall, wantNetwork, wantAddress string) {
+	t.Helper()
+	for _, call := range calls {
+		if call.network == wantNetwork && call.address == wantAddress {
+			return
+		}
+	}
+	t.Fatalf("expected listen call (%q, %q), got %+v", wantNetwork, wantAddress, calls)
+}
+
 func reserveFreePort(t *testing.T) int {
 	t.Helper()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -150,6 +225,8 @@ func TestConfigDefaultsPersistenceAndReload(t *testing.T) {
 		Vault:      vault,
 		AppVersion: "1.2.3",
 	})
+	listenFn, recorded := newLoopbackRedirectListenFn()
+	wc.listenFn = listenFn
 	defer wc.Close()
 
 	st := wc.State()
@@ -179,6 +256,7 @@ func TestConfigDefaultsPersistenceAndReload(t *testing.T) {
 	if !st.Enabled || !st.Running || st.BindMode != BindModeLAN || st.Port != port {
 		t.Fatalf("unexpected running state: %+v", st)
 	}
+	assertRecordedListenCall(t, recorded(), "tcp", fmt.Sprintf(":%d", port))
 	if st.PublicOrigin != "https://console.example.com" {
 		t.Fatalf("expected normalized PublicOrigin, got %q", st.PublicOrigin)
 	}
@@ -192,6 +270,8 @@ func TestConfigDefaultsPersistenceAndReload(t *testing.T) {
 		ConfigDir: dir,
 		Vault:     vault,
 	})
+	listenFn2, recorded2 := newLoopbackRedirectListenFn()
+	wc2.listenFn = listenFn2
 	defer wc2.Close()
 
 	st2 := wc2.State()
@@ -211,6 +291,7 @@ func TestConfigDefaultsPersistenceAndReload(t *testing.T) {
 	if !wc2.State().Running {
 		t.Fatalf("expected running after StartIfEnabled")
 	}
+	assertRecordedListenCall(t, recorded2(), "tcp", fmt.Sprintf(":%d", port))
 }
 
 func TestCorruptConfigFallsBackToDefaults(t *testing.T) {
@@ -389,6 +470,8 @@ func TestUpdateValidationAndHotApply(t *testing.T) {
 	}
 
 	// Swap to free port2 and LAN mode
+	listenFn, recorded := newLoopbackRedirectListenFn()
+	wc.listenFn = listenFn
 	wc.listInterfaceIPs = func() []netip.Addr {
 		return []netip.Addr{netip.MustParseAddr("192.168.1.42"), netip.MustParseAddr("10.0.0.5")}
 	}
@@ -403,6 +486,7 @@ func TestUpdateValidationAndHotApply(t *testing.T) {
 	if !st.Running || st.Port != port2 || st.ListenAddr != fmt.Sprintf("0.0.0.0:%d", port2) {
 		t.Fatalf("unexpected swapped state: %+v", st)
 	}
+	assertRecordedListenCall(t, recorded(), "tcp", fmt.Sprintf(":%d", port2))
 	if len(st.LanURLs) != 2 || st.LanURLs[0] != fmt.Sprintf("http://10.0.0.5:%d", port2) || st.LanURLs[1] != fmt.Sprintf("http://192.168.1.42:%d", port2) {
 		t.Fatalf("unexpected LanURLs: %v", st.LanURLs)
 	}
@@ -2106,15 +2190,19 @@ func TestSamePortBindModeSwapAndBoundsAndConcurrency(t *testing.T) {
 		t.Fatalf("expected local ticket URL, got %+v err=%v", tk, err)
 	}
 
-	// Swap bind_mode on the SAME port: loopback -> lan -> loopback
+	// Swap bind_mode on the SAME port: loopback to lan and back to loopback
+	listenFn, recorded := newLoopbackRedirectListenFn()
+	wc.listenFn = listenFn
 	st, err = wc.Update(ColabOneWebConsoleUpdateRequest{BindMode: strPtr(BindModeLAN)})
 	if err != nil || !st.Running || st.ListenAddr != fmt.Sprintf("0.0.0.0:%d", port) {
 		t.Fatalf("expected same-port swap to LAN, got %+v err=%v", st, err)
 	}
+	assertRecordedListenCall(t, recorded(), "tcp", fmt.Sprintf(":%d", port))
 	st, err = wc.Update(ColabOneWebConsoleUpdateRequest{BindMode: strPtr(BindModeLoopback)})
 	if err != nil || !st.Running || st.ListenAddr != fmt.Sprintf("127.0.0.1:%d", port) {
 		t.Fatalf("expected same-port swap back to loopback, got %+v err=%v", st, err)
 	}
+	assertRecordedListenCall(t, recorded(), "tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 
 	// Bounded session cap (max 64) evicts oldest
 	passcode, err := wc.Passcode()
@@ -2903,4 +2991,158 @@ func TestWebSettingsSaveBlocksHostSecretsAndAllowsSafeFields(t *testing.T) {
 		calls[0]["comfy_show_builtin_workflows"] != true {
 		t.Fatalf("expected sanitized safe settings.save forwarded, got %+v", calls)
 	}
+}
+
+type stubNetListener struct {
+	addr   net.Addr
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newStubNetListener(addr net.Addr) *stubNetListener {
+	return &stubNetListener{
+		addr:   addr,
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *stubNetListener) Accept() (net.Conn, error) {
+	<-l.closed
+	return nil, net.ErrClosed
+}
+
+func (l *stubNetListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *stubNetListener) Addr() net.Addr {
+	return l.addr
+}
+
+func TestListenTCPWithBindModesAndFallbacks(t *testing.T) {
+	t.Run("LAN dual-stack wildcard bind", func(t *testing.T) {
+		var calls []recordedListenCall
+		ln := newStubNetListener(&net.TCPAddr{IP: net.IPv6zero, Port: 3232})
+		listeners, addr, err := listenTCPWith(func(network, address string) (net.Listener, error) {
+			calls = append(calls, recordedListenCall{network: network, address: address})
+			return ln, nil
+		}, BindModeLAN, 3232)
+		if err != nil {
+			t.Fatalf("listenTCPWith LAN failed: %v", err)
+		}
+		defer closeListeners(listeners)
+		if addr != "0.0.0.0:3232" || len(listeners) != 1 || listeners[0] != ln {
+			t.Fatalf("unexpected LAN result: addr=%q listeners=%v", addr, listeners)
+		}
+		if len(calls) != 1 || calls[0] != (recordedListenCall{network: "tcp", address: ":3232"}) {
+			t.Fatalf("unexpected LAN listen calls: %+v", calls)
+		}
+	})
+
+	t.Run("LAN falls back to tcp4 when dual-stack unavailable", func(t *testing.T) {
+		var calls []recordedListenCall
+		ln4 := newStubNetListener(&net.TCPAddr{IP: net.IPv4zero, Port: 3232})
+		listeners, addr, err := listenTCPWith(func(network, address string) (net.Listener, error) {
+			calls = append(calls, recordedListenCall{network: network, address: address})
+			if network == "tcp" {
+				return nil, errors.New("address family not supported by protocol")
+			}
+			return ln4, nil
+		}, BindModeLAN, 3232)
+		if err != nil {
+			t.Fatalf("listenTCPWith LAN fallback failed: %v", err)
+		}
+		defer closeListeners(listeners)
+		if addr != "0.0.0.0:3232" || len(listeners) != 1 || listeners[0] != ln4 {
+			t.Fatalf("unexpected LAN fallback result: addr=%q listeners=%v", addr, listeners)
+		}
+		want := []recordedListenCall{
+			{network: "tcp", address: ":3232"},
+			{network: "tcp4", address: "0.0.0.0:3232"},
+		}
+		if len(calls) != len(want) || calls[0] != want[0] || calls[1] != want[1] {
+			t.Fatalf("unexpected LAN fallback calls: got %+v want %+v", calls, want)
+		}
+	})
+
+	t.Run("LAN addr-in-use does not fall back to tcp4", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "posix", err: syscall.EADDRINUSE},
+			{name: "windows", err: errors.New("listen tcp :3232: bind: Only one usage of each socket address (protocol/network address/port) is normally permitted.")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls []recordedListenCall
+				_, _, err := listenTCPWith(func(network, address string) (net.Listener, error) {
+					calls = append(calls, recordedListenCall{network: network, address: address})
+					return nil, tc.err
+				}, BindModeLAN, 3232)
+				if err == nil || !strings.Contains(err.Error(), "端口已被占用") {
+					t.Fatalf("expected occupied-port error, got %v", err)
+				}
+				if len(calls) != 1 || calls[0] != (recordedListenCall{network: "tcp", address: ":3232"}) {
+					t.Fatalf("expected single listen attempt on addr-in-use, got %+v", calls)
+				}
+			})
+		}
+	})
+
+	t.Run("loopback binds tcp4 and best-effort tcp6", func(t *testing.T) {
+		var calls []recordedListenCall
+		ln4 := newStubNetListener(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3232})
+		ln6 := newStubNetListener(&net.TCPAddr{IP: net.IPv6loopback, Port: 3232})
+		listeners, addr, err := listenTCPWith(func(network, address string) (net.Listener, error) {
+			calls = append(calls, recordedListenCall{network: network, address: address})
+			if network == "tcp4" {
+				return ln4, nil
+			}
+			return ln6, nil
+		}, BindModeLoopback, 3232)
+		if err != nil {
+			t.Fatalf("listenTCPWith loopback failed: %v", err)
+		}
+		defer closeListeners(listeners)
+		if addr != "127.0.0.1:3232" || len(listeners) != 2 || listeners[0] != ln4 || listeners[1] != ln6 {
+			t.Fatalf("unexpected loopback result: addr=%q listeners=%v", addr, listeners)
+		}
+		want := []recordedListenCall{
+			{network: "tcp4", address: "127.0.0.1:3232"},
+			{network: "tcp6", address: "[::1]:3232"},
+		}
+		if len(calls) != len(want) || calls[0] != want[0] || calls[1] != want[1] {
+			t.Fatalf("unexpected loopback calls: got %+v want %+v", calls, want)
+		}
+	})
+
+	t.Run("loopback succeeds when tcp6 unavailable", func(t *testing.T) {
+		ln4 := newStubNetListener(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3232})
+		listeners, addr, err := listenTCPWith(func(network, address string) (net.Listener, error) {
+			if network == "tcp6" {
+				return nil, errors.New("ipv6 disabled")
+			}
+			return ln4, nil
+		}, BindModeLoopback, 3232)
+		if err != nil {
+			t.Fatalf("listenTCPWith loopback without ipv6 failed: %v", err)
+		}
+		defer closeListeners(listeners)
+		if addr != "127.0.0.1:3232" || len(listeners) != 1 || listeners[0] != ln4 {
+			t.Fatalf("unexpected loopback ipv4-only result: addr=%q listeners=%v", addr, listeners)
+		}
+	})
+
+	t.Run("test guard blocks uninjected non-loopback binds", func(t *testing.T) {
+		for _, addr := range []string{":3232", "0.0.0.0:3232", "[::]:3232", "192.168.1.50:3232"} {
+			ln, err := defaultNetListen("tcp", addr)
+			if ln != nil {
+				_ = ln.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), "non-loopback bind") {
+				t.Fatalf("expected TestMain guard to block %q, got err=%v", addr, err)
+			}
+		}
+	})
 }
