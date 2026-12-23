@@ -183,6 +183,7 @@ async function mock(page: any, ready = false, path = "/") {
       const nativeLocales: string[] = [];
       const localeCommands: any[] = [];
       const billingUsageCalls: any[] = [];
+      const repoMetaCalls: any[] = [];
       const defaultUpdateState: any = {
         status: "up_to_date",
         current_version: "0.1.6",
@@ -265,6 +266,7 @@ async function mock(page: any, ready = false, path = "/") {
       (window as any).__nativeLocales = nativeLocales;
       (window as any).__localeCommands = localeCommands;
       (window as any).__billingUsageCalls = billingUsageCalls;
+      (window as any).__repoMetaCalls = repoMetaCalls;
       (window as any).__updateState = updateState;
       (window as any).__updateCalls = updateCalls;
       (window as any).__closeBehaviorState = closeBehaviorState;
@@ -800,6 +802,14 @@ async function mock(page: any, ready = false, path = "/") {
                 active_dates: activeDates,
                 buckets: filtered,
               });
+            }
+            if (request.action === "hub.repos_meta") {
+              repoMetaCalls.push(request.payload || {});
+              const customFn = (window as any).__onHubReposMeta;
+              if (typeof customFn === "function") {
+                return JSON.stringify(customFn(request.payload || {}, state));
+              }
+              return JSON.stringify({ items: {} });
             }
             calls.push(request);
             const { action, payload } = request;
@@ -3086,10 +3096,14 @@ test("model search spans the row and results expose size range downloads and lik
   const drawer = await openApiModelDrawer(page);
   const localToolbar = drawer.locator(".co-list-toolbar");
   const localSearch = localToolbar.locator(".co-model-search");
-  expect((await localSearch.boundingBox())!.width).toBeCloseTo(
-    (await localToolbar.boundingBox())!.width,
-    0,
+  const localSort = localToolbar.locator(".co-my-sort-select");
+  const toolbarBox = (await localToolbar.boundingBox())!;
+  const searchBox = (await localSearch.boundingBox())!;
+  const sortBox = (await localSort.boundingBox())!;
+  expect(searchBox.width + sortBox.width).toBeGreaterThan(
+    toolbarBox.width - 16,
   );
+  expect(searchBox.width).toBeGreaterThan(toolbarBox.width * 0.65);
   await drawer.getByRole("tab", { name: /^社\s*区$/ }).click();
   const hubSearchBar = drawer.locator(".co-hub-search-bar");
   const hubBrowser = drawer.locator(".co-hub-browser");
