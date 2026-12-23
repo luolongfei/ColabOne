@@ -829,6 +829,18 @@ func (c *ColabOneController) loadLibrary() {
 	}
 	if c.defaultCommonVersion < COLABONE_DEFAULT_COMMON_VERSION {
 		now := nowUnixFloat()
+		for _, defModel := range COLABONE_DEFAULT_COMMON_MODELS {
+			defVer := defModel.Version
+			if defVer <= 0 {
+				defVer = 1
+			}
+			if defVer <= c.defaultCommonVersion {
+				continue
+			}
+			if reModelID.MatchString(defModel.ID) {
+				c.commonIDs[defModel.ID] = true
+			}
+		}
 		var newlySeeded []map[string]any
 		for _, def := range COLABONE_DEFAULT_COMMON_REPOS {
 			defVer := def.Version
@@ -1351,7 +1363,7 @@ func (c *ColabOneController) decorateModels(baseModels []map[string]any, rt map[
 	}
 	c.mu.Unlock()
 
-	combined := make([]map[string]any, 0, len(baseModels)+len(customMap))
+	combined := make([]map[string]any, 0, len(baseModels)+len(customMap)+len(rawPresets))
 	present := make(map[string]bool, len(baseModels))
 	for _, m := range baseModels {
 		if m == nil {
@@ -1360,6 +1372,25 @@ func (c *ColabOneController) decorateModels(baseModels []map[string]any, rt map[
 		cp := deepCopyMap(m)
 		combined = append(combined, cp)
 		present[asString(cp["id"])] = true
+	}
+
+	// Include pinned built-in presets not yet present on an older running remote runtime
+	// so newly shipped presets stay visible and one-click deployable via ensureRemoteModel.
+	for _, p := range rawPresets {
+		if p == nil {
+			continue
+		}
+		pid := asString(p["id"])
+		if pid == "" || present[pid] || !commonIDs[pid] {
+			continue
+		}
+		cp := deepCopyMap(p)
+		cp["downloaded"] = false
+		cp["loaded"] = false
+		cp["size"] = sumFileSizes(asMapSlice(p["files"]))
+		cp["_local_only"] = true
+		combined = append(combined, cp)
+		present[pid] = true
 	}
 
 	// Sort custom model IDs for deterministic ordering when appending local-only custom models.

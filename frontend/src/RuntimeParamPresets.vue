@@ -107,6 +107,48 @@ const parallelSelectValue = computed<number>(() => {
   return Number.isFinite(n) && n >= 0 ? Math.min(64, Math.round(n)) : 0;
 });
 
+const hasManualEngineOverrides = computed(
+  () =>
+    (props.engine !== undefined && engineSelectValue.value !== "auto") ||
+    (props.speculativeMode !== undefined && specSelectValue.value !== "auto") ||
+    (props.kvCacheMode !== undefined && kvSelectValue.value !== "auto") ||
+    (props.parallelSlots !== undefined && parallelSelectValue.value !== 0),
+);
+
+const autoEngineRecommendation = computed(() => {
+  if (!props.modelInput) return null;
+  if (!hasManualEngineOverrides.value) {
+    return engineRecommendation.value;
+  }
+  return recommendColabOneInferencePlan(
+    props.modelInput,
+    props.targetGpu,
+    props.runtime,
+    {
+      context_length: props.contextLength,
+      engine: "auto",
+      speculative_mode: "auto",
+      kv_cache_mode: "auto",
+      parallel_slots: 0,
+    },
+  );
+});
+
+const recommendedTargetCtx = computed(
+  () =>
+    autoEngineRecommendation.value?.recommended_context_length ??
+    engineRecommendation.value?.recommended_context_length ??
+    props.contextLength,
+);
+
+const showApplyRecommendedButton = computed(() => {
+  if (!engineRecommendation.value) return false;
+  return (
+    hasManualEngineOverrides.value ||
+    recommendedTargetCtx.value !== props.contextLength
+  );
+});
+
 const PARALLEL_SLOT_PRESETS = [1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64] as const;
 
 const parallelOptions = computed(() => {
@@ -573,6 +615,25 @@ function setContext(value: number) {
   }
 }
 
+function applyRecommendedConfig() {
+  if (props.engine !== undefined && engineSelectValue.value !== "auto") {
+    emit("update:engine", "auto");
+  }
+  if (props.speculativeMode !== undefined && specSelectValue.value !== "auto") {
+    emit("update:speculativeMode", "auto");
+  }
+  if (props.kvCacheMode !== undefined && kvSelectValue.value !== "auto") {
+    emit("update:kvCacheMode", "auto");
+  }
+  if (props.parallelSlots !== undefined && parallelSelectValue.value !== 0) {
+    emit("update:parallelSlots", 0);
+  }
+  const targetCtx = recommendedTargetCtx.value;
+  if (Number.isFinite(targetCtx) && targetCtx > 0 && targetCtx !== props.contextLength) {
+    emit("update:contextLength", targetCtx);
+  }
+}
+
 function setTemp(raw: unknown) {
   const num = Array.isArray(raw) ? Number(raw[0]) : Number(raw);
   if (Number.isFinite(num)) {
@@ -708,16 +769,22 @@ function setTemp(raw: unknown) {
           {{ t("models.engineEstSpeed", { tps: engineRecommendation.estimated_tps }) }}
         </ATag>
         <AButton
-          v-if="engineRecommendation.recommended_context_length !== contextLength"
+          v-if="showApplyRecommendedButton"
           type="link"
           size="small"
           class="co-engine-apply-ctx"
-          @click="setContext(engineRecommendation.recommended_context_length)"
+          data-testid="engine-apply-recommended-btn"
+          @click="applyRecommendedConfig"
         >
           {{
-            t("models.engineAdvisorApplyCtx", {
-              ctx: formatCtxKLabel(engineRecommendation.recommended_context_length),
-            })
+            t(
+              hasManualEngineOverrides
+                ? "models.engineAdvisorApplyRecommended"
+                : "models.engineAdvisorApplyCtx",
+              {
+                ctx: formatCtxKLabel(recommendedTargetCtx),
+              },
+            )
           }}
         </AButton>
       </div>

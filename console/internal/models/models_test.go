@@ -69,8 +69,8 @@ func TestValidatePresetsCatalog(t *testing.T) {
 	if err := json.Unmarshal(raw, &specs); err != nil {
 		t.Fatalf("unmarshal catalog/presets.json: %v", err)
 	}
-	if len(specs) != 8 {
-		t.Fatalf("expected 8 presets, got %d", len(specs))
+	if len(specs) != 10 {
+		t.Fatalf("expected 10 presets, got %d", len(specs))
 	}
 
 	expectedIDs := []string{
@@ -82,6 +82,8 @@ func TestValidatePresetsCatalog(t *testing.T) {
 		"qwen4-35b-a3b-iq4",
 		"qwen4-35b-a3b-exl3",
 		"qwen4-35b-a3b-q4xl",
+		"qwen4-35b-a3b-uncensored-iq4",
+		"qwen4-35b-a3b-uncensored-q4km",
 	}
 	expectedAPIIDs := []string{
 		"colabone/qwen3.8-flash-next",
@@ -92,6 +94,8 @@ func TestValidatePresetsCatalog(t *testing.T) {
 		"colabone/qwen4-35b-a3b-iq4",
 		"colabone/qwen4-35b-a3b-exl3",
 		"colabone/qwen4-35b-a3b-q4xl",
+		"colabone/qwen4-35b-a3b-uncensored-iq4",
+		"colabone/qwen4-35b-a3b-uncensored-q4km",
 	}
 	expectedOwners := []string{
 		"huihui-ai",
@@ -102,6 +106,8 @@ func TestValidatePresetsCatalog(t *testing.T) {
 		"unsloth",
 		"Mia-AiLab",
 		"unsloth",
+		"OS-Software",
+		"AtomicChat",
 	}
 
 	for i, spec := range specs {

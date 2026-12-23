@@ -4626,6 +4626,7 @@ export const enUSMessages: ColabOneMessages = {
   "models.engineAdvisorPolicyBadge": "Precision-First",
   "models.engineAdvisorGpuMeta": "{gpu} · {sm}",
   "models.engineAdvisorApplyCtx": "Apply {ctx} context",
+  "models.engineAdvisorApplyRecommended": "Apply recommended ({ctx})",
   "models.engineFieldLabel": "Inference Engine",
   "models.engineOptionAuto": "Auto ({engine})",
   "models.engineOverrideNotice": "Selected engine is incompatible with this GPU or weight format; switched to {engine}: {reason}",

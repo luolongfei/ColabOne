@@ -4507,6 +4507,7 @@ export const zhCNMessages = {
   "models.engineAdvisorPolicyBadge": "精度优先",
   "models.engineAdvisorGpuMeta": "{gpu} · {sm}",
   "models.engineAdvisorApplyCtx": "应用推荐 {ctx} 上下文",
+  "models.engineAdvisorApplyRecommended": "一键应用推荐配置 ({ctx})",
   "models.engineFieldLabel": "推理引擎",
   "models.engineOptionAuto": "自动推荐 ({engine})",
   "models.engineOverrideNotice": "所选引擎不适用于当前显卡或权重格式，已自动切换为 {engine}：{reason}",

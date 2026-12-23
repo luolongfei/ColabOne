@@ -376,5 +376,61 @@
     ],
     "source": "colab-gpu-llm-service",
     "temperature": 0.7
+  },
+  {
+    "id": "qwen4-35b-a3b-uncensored-iq4",
+    "api_id": "colabone/qwen4-35b-a3b-uncensored-iq4",
+    "name": "Qwen4-35B-A3B 非审查 (Heretic v3 UD-IQ4_XS · L4 极速全显存)",
+    "description": "35B-A3B 非审查 MoE + 20B PLE / UD-IQ4_XS / L4 24G 全显存 Seppia DFlash2 (180-280 tok/s)",
+    "min_vram_mib": 0,
+    "context_length": 131072,
+    "files": [
+      {
+        "repo": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF",
+        "revision": "a31d2884817f3a887bf3df014d9ac4106a287b18",
+        "path": "Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-IQ4_XS-00001-of-00002.gguf",
+        "size": 20516282464,
+        "sha256": "40c7bdd2fd62becb73f69e1a2b921892047deff976376091ceba6419f8064e01",
+        "role": "model"
+      },
+      {
+        "repo": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF",
+        "revision": "a31d2884817f3a887bf3df014d9ac4106a287b18",
+        "path": "Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-IQ4_XS-00002-of-00002.gguf",
+        "size": 11520258240,
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+        "role": "shard"
+      }
+    ],
+    "source": "colab-gpu-llm-service",
+    "temperature": 0.8
+  },
+  {
+    "id": "qwen4-35b-a3b-uncensored-q4km",
+    "api_id": "colabone/qwen4-35b-a3b-uncensored-q4km",
+    "name": "Qwen4-35B-A3B 非审查 (AtomicChat AD-Q4_K_M · L4 高精度 MTP)",
+    "description": "35B-A3B 非审查 MoE + 20B PLE / AD-Q4_K_M / L4 24G Seppia 原生 MTP 稳态高精度",
+    "min_vram_mib": 0,
+    "context_length": 65536,
+    "files": [
+      {
+        "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        "revision": "e2b8f44da7572a0aab765d53989773b6e73eac43",
+        "path": "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf",
+        "size": 24496398624,
+        "sha256": "0348b2cef11d8364a3c24da4ff85bcedda56e1d2bf32a8c6920f3045b107eb82",
+        "role": "model"
+      },
+      {
+        "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        "revision": "e2b8f44da7572a0aab765d53989773b6e73eac43",
+        "path": "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf",
+        "size": 14080315584,
+        "sha256": "4efe6316660dd33f098820555c7f94b5c4d8c895421185b228314be08c8fd651",
+        "role": "shard"
+      }
+    ],
+    "source": "colab-gpu-llm-service",
+    "temperature": 0.8
   }
 ]

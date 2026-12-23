@@ -3042,6 +3042,13 @@ func (c *ColabOneController) modelLabel(modelID string) string {
 			return n
 		}
 	}
+	for _, p := range c.rawPresets() {
+		if p != nil && asString(p["id"]) == modelID {
+			if n := asString(p["name"]); n != "" {
+				return n
+			}
+		}
+	}
 	return modelID
 }
 
@@ -6306,6 +6313,15 @@ func (c *ColabOneController) ensureRemoteModel(ctx context.Context, modelID, end
 		}
 	}
 	c.mu.Unlock()
+
+	if spec == nil && !onRemote {
+		for _, p := range c.rawPresets() {
+			if p != nil && asString(p["id"]) == modelID {
+				spec = deepCopyMap(p)
+				break
+			}
+		}
+	}
 
 	if spec != nil && !onRemote {
 		if override != "" {

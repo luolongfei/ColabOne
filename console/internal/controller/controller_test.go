@@ -1546,9 +1546,17 @@ func TestLibrarySeedingLegacyMigrationCommonModelsAndRepos(t *testing.T) {
 		repos[0]["repo"] != COLABONE_DEFAULT_COMMON_REPOS[0].Repo {
 		t.Fatalf("expected %d default common repos starting with Qwen4-35B-A3B-Unbound-GGUF, got %#v", len(COLABONE_DEFAULT_COMMON_REPOS), repos)
 	}
+	for _, defModel := range COLABONE_DEFAULT_COMMON_MODELS {
+		if !h.ctrl.commonIDs[defModel.ID] {
+			t.Fatalf("expected default common model %q seeded in common_ids, got %#v", defModel.ID, h.ctrl.commonIDs)
+		}
+	}
 
 	// Removing one persists across reload.
 	if _, err := h.ctrl.Command(context.Background(), "common_repo.remove", map[string]any{"repo": COLABONE_DEFAULT_COMMON_REPOS[1].Repo}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ctrl.Command(context.Background(), "model.common", map[string]any{"id": "qwen4-35b-a3b-exl3", "common": false}); err != nil {
 		t.Fatal(err)
 	}
 	reloaded := NewColabOneController(ColabOneControllerConfig{
@@ -1563,8 +1571,11 @@ func TestLibrarySeedingLegacyMigrationCommonModelsAndRepos(t *testing.T) {
 	if len(reRepos) != len(COLABONE_DEFAULT_COMMON_REPOS)-1 || reRepos[1]["repo"] != COLABONE_DEFAULT_COMMON_REPOS[2].Repo {
 		t.Fatalf("expected removed default repo to stay removed, got %#v", reRepos)
 	}
+	if reloaded.commonIDs["qwen4-35b-a3b-exl3"] {
+		t.Fatal("expected unpinned default common model qwen4-35b-a3b-exl3 to stay removed across reload")
+	}
 
-	// Incremental v1 -> v2 upgrade seeds newly added v2 default repo without re-adding deleted v1 defaults.
+	// Incremental v1 -> latest upgrade seeds newly added v2 repo and v3 default preset without re-adding deleted v1 defaults.
 	v1Dir := t.TempDir()
 	v1LibBytes, _ := json.Marshal(map[string]any{
 		"default_common_version": 1,
@@ -1585,12 +1596,18 @@ func TestLibrarySeedingLegacyMigrationCommonModelsAndRepos(t *testing.T) {
 	if len(upgradedRepos) != 2 ||
 		upgradedRepos[0]["repo"] != "nokeepai/Qwen4-35B-A3B-Unbound-GGUF" ||
 		upgradedRepos[1]["repo"] != "huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF" {
-		t.Fatalf("expected v1->v2 upgrade to prepend Qwen4 Unbound without restoring deleted v1 repos, got %#v", upgradedRepos)
+		t.Fatalf("expected v1->latest upgrade to prepend Qwen4 Unbound without restoring deleted v1 repos, got %#v", upgradedRepos)
+	}
+	if !cUpgraded.commonIDs["qwen4-35b-a3b-exl3"] {
+		t.Fatal("expected v1->latest upgrade to seed qwen4-35b-a3b-exl3 into common_ids")
 	}
 	if cUpgraded.defaultCommonVersion != COLABONE_DEFAULT_COMMON_VERSION {
 		t.Fatalf("expected defaultCommonVersion=%d after upgrade, got %d", COLABONE_DEFAULT_COMMON_VERSION, cUpgraded.defaultCommonVersion)
 	}
 	if _, err := cUpgraded.Command(context.Background(), "common_repo.remove", map[string]any{"repo": "nokeepai/Qwen4-35B-A3B-Unbound-GGUF"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cUpgraded.Command(context.Background(), "model.common", map[string]any{"id": "qwen4-35b-a3b-exl3", "common": false}); err != nil {
 		t.Fatal(err)
 	}
 	cUpgradedReload := NewColabOneController(ColabOneControllerConfig{
@@ -1602,6 +1619,71 @@ func TestLibrarySeedingLegacyMigrationCommonModelsAndRepos(t *testing.T) {
 	defer cUpgradedReload.Close()
 	if got := asMapSlice(cUpgradedReload.Snapshot()["common_repos"]); len(got) != 1 || got[0]["repo"] != "huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF" {
 		t.Fatalf("expected removed v2 default repo to stay removed across reload, got %#v", got)
+	}
+	if cUpgradedReload.commonIDs["qwen4-35b-a3b-exl3"] {
+		t.Fatal("expected unpinned v3 default preset to stay removed across reload")
+	}
+
+	// Incremental v2 -> latest upgrade seeds v3+v4 default presets without re-adding deleted v1/v2 repos.
+	v2Dir := t.TempDir()
+	v2LibBytes, _ := json.Marshal(map[string]any{
+		"default_common_version": 2,
+		"common_ids":             []string{},
+		"common_repos":           []map[string]any{},
+	})
+	_ = os.WriteFile(filepath.Join(v2Dir, "library.json"), v2LibBytes, 0o600)
+	cV2Upgraded := NewColabOneController(ColabOneControllerConfig{
+		Root:           v2Dir,
+		ConfigDir:      v2Dir,
+		Models:         &mockModels{},
+		ServiceBundler: defaultMockBundler(),
+	})
+	defer cV2Upgraded.Close()
+	if got := asMapSlice(cV2Upgraded.Snapshot()["common_repos"]); len(got) != 0 {
+		t.Fatalf("expected v2->latest upgrade to preserve empty common_repos, got %#v", got)
+	}
+	if !cV2Upgraded.commonIDs["qwen4-35b-a3b-exl3"] ||
+		!cV2Upgraded.commonIDs["qwen4-35b-a3b-uncensored-iq4"] ||
+		!cV2Upgraded.commonIDs["qwen4-35b-a3b-uncensored-q4km"] {
+		t.Fatalf("expected v2->latest upgrade to seed v3/v4 default presets, got %#v", cV2Upgraded.commonIDs)
+	}
+
+	// Incremental v3 -> v4 upgrade seeds Plan A uncensored presets without restoring an unpinned v3 preset.
+	v3Dir := t.TempDir()
+	v3LibBytes, _ := json.Marshal(map[string]any{
+		"default_common_version": 3,
+		"common_ids":             []string{},
+		"common_repos":           []map[string]any{},
+	})
+	_ = os.WriteFile(filepath.Join(v3Dir, "library.json"), v3LibBytes, 0o600)
+	cV3Upgraded := NewColabOneController(ColabOneControllerConfig{
+		Root:           v3Dir,
+		ConfigDir:      v3Dir,
+		Models:         &mockModels{},
+		ServiceBundler: defaultMockBundler(),
+	})
+	defer cV3Upgraded.Close()
+	if cV3Upgraded.commonIDs["qwen4-35b-a3b-exl3"] {
+		t.Fatal("expected v3->v4 upgrade not to restore unpinned v3 preset")
+	}
+	if !cV3Upgraded.commonIDs["qwen4-35b-a3b-uncensored-iq4"] || !cV3Upgraded.commonIDs["qwen4-35b-a3b-uncensored-q4km"] {
+		t.Fatalf("expected v3->v4 upgrade to seed Plan A uncensored presets, got %#v", cV3Upgraded.commonIDs)
+	}
+
+	// Pinned local preset missing from an older running remote runtime stays visible in Snapshot()["models"].
+	cV3Upgraded.mu.Lock()
+	cV3Upgraded.commonIDs["gemma4-31b"] = true
+	cV3Upgraded.data["runtime"] = map[string]any{"state": "ready"}
+	cV3Upgraded.data["models"] = []map[string]any{}
+	cV3Upgraded.mu.Unlock()
+	foundLocalPreset := false
+	for _, m := range asMapSlice(cV3Upgraded.Snapshot()["models"]) {
+		if m["id"] == "gemma4-31b" && m["common"] == true && m["custom"] == false && m["downloaded"] == false {
+			foundLocalPreset = true
+		}
+	}
+	if !foundLocalPreset {
+		t.Fatalf("expected pinned local preset missing from remote to appear in snapshot models, got %#v", cV3Upgraded.Snapshot()["models"])
 	}
 
 	// Legacy starred_ids + bookmarks + qwen25-05b migration.

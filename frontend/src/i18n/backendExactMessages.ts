@@ -18717,6 +18717,22 @@ export const EXACT_MESSAGES: Record<string, ColabOneLocaleTable> = {
     "35B-A3B MoE + 20B PLE / UD-Q4_K_XL / 24GB 高常駐 Seppia 高速カーネル · 10.7GB 軽量 PLE",
     "35B-A3B MoE + 20B PLE / UD-Q4_K_XL / 24GB 고상주 Seppia 고속 커널 · 10.7GB 경량 PLE",
   ),
+  "35B-A3B 非审查 MoE + 20B PLE / UD-IQ4_XS / L4 24G 全显存 Seppia DFlash2 (180-280 tok/s)": row(
+    "35B-A3B 非审查 MoE + 20B PLE / UD-IQ4_XS / L4 24G 全显存 Seppia DFlash2 (180-280 tok/s)",
+    "35B-A3B Uncensored MoE + 20B PLE / UD-IQ4_XS / L4 24 GB full-VRAM Seppia DFlash2 (180-280 tok/s)",
+    "35B-A3B 非審查 MoE + 20B PLE / UD-IQ4_XS / L4 24G 全 VRAM Seppia DFlash2 (180-280 tok/s)",
+    "35B-A3B 非審查 MoE + 20B PLE / UD-IQ4_XS / L4 24G 全顯存 Seppia DFlash2 (180-280 tok/s)",
+    "35B-A3B 非検閲 MoE + 20B PLE / UD-IQ4_XS / L4 24GB 全 VRAM Seppia DFlash2 (180-280 tok/s)",
+    "35B-A3B 비검열 MoE + 20B PLE / UD-IQ4_XS / L4 24GB 전체 VRAM Seppia DFlash2 (180-280 tok/s)",
+  ),
+  "35B-A3B 非审查 MoE + 20B PLE / AD-Q4_K_M / L4 24G Seppia 原生 MTP 稳态高精度": row(
+    "35B-A3B 非审查 MoE + 20B PLE / AD-Q4_K_M / L4 24G Seppia 原生 MTP 稳态高精度",
+    "35B-A3B Uncensored MoE + 20B PLE / AD-Q4_K_M / L4 24 GB Seppia native MTP steady high precision",
+    "35B-A3B 非審查 MoE + 20B PLE / AD-Q4_K_M / L4 24G Seppia 原生 MTP 穩態高精度",
+    "35B-A3B 非審查 MoE + 20B PLE / AD-Q4_K_M / L4 24G Seppia 原生 MTP 穩態高精度",
+    "35B-A3B 非検閲 MoE + 20B PLE / AD-Q4_K_M / L4 24GB Seppia ネイティブ MTP 安定高精度",
+    "35B-A3B 비검열 MoE + 20B PLE / AD-Q4_K_M / L4 24GB Seppia 네이티브 MTP 안정 고정밀",
+  ),
   "Seppia 原生 EXL3 格点核要求主干全显存常驻（当前显存不足以完整装下 EXL3 专家权重）": row(
     "Seppia 原生 EXL3 格点核要求主干全显存常驻（当前显存不足以完整装下 EXL3 专家权重）",
     "Seppia native EXL3 trellis kernels require full-VRAM residency; current GPU VRAM cannot hold the full EXL3 trunk",

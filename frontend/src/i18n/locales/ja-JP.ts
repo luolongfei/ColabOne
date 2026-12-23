@@ -4611,6 +4611,7 @@ export const jaJPMessages: ColabOneMessages = {
   "models.engineAdvisorPolicyBadge": "精度優先",
   "models.engineAdvisorGpuMeta": "{gpu} · {sm}",
   "models.engineAdvisorApplyCtx": "推奨 {ctx} コンテキストを適用",
+  "models.engineAdvisorApplyRecommended": "推奨設定を一括適用 ({ctx})",
   "models.engineFieldLabel": "推論エンジン",
   "models.engineOptionAuto": "自動推奨 ({engine})",
   "models.engineOverrideNotice": "選択したエンジンはこの GPU または重み形式に非対応のため、{engine} に自動切替しました：{reason}",

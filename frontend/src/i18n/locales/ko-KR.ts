@@ -4607,6 +4607,7 @@ export const koKRMessages: ColabOneMessages = {
   "models.engineAdvisorPolicyBadge": "정밀도 우선",
   "models.engineAdvisorGpuMeta": "{gpu} · {sm}",
   "models.engineAdvisorApplyCtx": "권장 {ctx} 컨텍스트 적용",
+  "models.engineAdvisorApplyRecommended": "권장 설정 일괄 적용 ({ctx})",
   "models.engineFieldLabel": "추론 엔진",
   "models.engineOptionAuto": "자동 추천 ({engine})",
   "models.engineOverrideNotice": "선택한 엔진은 현재 GPU 또는 가중치 형식과 호환되지 않아 {engine} 엔진으로 전환되었습니다: {reason}",

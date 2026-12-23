@@ -33,8 +33,8 @@ import (
 )
 
 const (
-	// COLABONE_DEFAULT_COMMON_VERSION tracks incremental one-time seeding of default common repositories.
-	COLABONE_DEFAULT_COMMON_VERSION = 2
+	// COLABONE_DEFAULT_COMMON_VERSION tracks incremental one-time seeding of default common models and repositories.
+	COLABONE_DEFAULT_COMMON_VERSION = 4
 
 	// COLABONE_DEFAULT_GPU is the default Colab GPU accelerator tier for new and migrated settings.
 	COLABONE_DEFAULT_GPU = "G4"
@@ -249,6 +249,29 @@ func formatColabOneReleasePolicyZh(mode string, idleMin int, cuLimit float64) st
 		}
 		return fmt.Sprintf("%d 分钟", idleMin)
 	}
+}
+
+// ColabOneDefaultCommonModel describes a built-in preset model ID seeded incrementally into library.json common_ids.
+type ColabOneDefaultCommonModel struct {
+	ID      string
+	Version int
+}
+
+// COLABONE_DEFAULT_COMMON_MODELS lists built-in preset models seeded incrementally by version into "My Models"
+// for one-click deployment.
+var COLABONE_DEFAULT_COMMON_MODELS = []ColabOneDefaultCommonModel{
+	{
+		ID:      "qwen4-35b-a3b-exl3",
+		Version: 3,
+	},
+	{
+		ID:      "qwen4-35b-a3b-uncensored-iq4",
+		Version: 4,
+	},
+	{
+		ID:      "qwen4-35b-a3b-uncensored-q4km",
+		Version: 4,
+	},
 }
 
 // ColabOneDefaultCommonRepo describes a default recommended Hugging Face model repository.

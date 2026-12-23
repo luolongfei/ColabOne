@@ -4516,6 +4516,7 @@ export const zhTWMessages: ColabOneMessages = {
   "models.engineAdvisorPolicyBadge": "精度優先",
   "models.engineAdvisorGpuMeta": "{gpu} · {sm}",
   "models.engineAdvisorApplyCtx": "套用推薦 {ctx} 上下文",
+  "models.engineAdvisorApplyRecommended": "一鍵套用推薦設定 ({ctx})",
   "models.engineFieldLabel": "推論引擎",
   "models.engineOptionAuto": "自動推薦 ({engine})",
   "models.engineOverrideNotice": "所選引擎不適用於目前顯示卡或權重格式，已自動切換為 {engine}：{reason}",
