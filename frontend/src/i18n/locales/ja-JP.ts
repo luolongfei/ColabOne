@@ -403,8 +403,12 @@ export const jaJPMessages: ColabOneMessages = {
   "cuUsage.tooltipCurrentTag": "現在区間",
   "cuUsage.tooltipFutureTag": "予定",
   "cuUsage.tooltipEstimatedTag": "オフライン按分含む",
+  "cuUsage.tooltipEstimatedInferredTag": "オフライン推定",
+  "cuUsage.tooltipEstimatedInferredHint": "オフライン中の残高差とレートから推定した値です（リアルタイム計測ではありません）。",
+  "cuUsage.tooltipEstimatedProratedHint": "オフライン区間の残高差を按分した値であり、この時間帯のリアルタイム課金とは限りません。",
   "cuUsage.tooltipDrillHint": "クリックして当日の 24 時間内訳を表示",
   "cuUsage.legendBarConsumed": "区間消費 (CU)",
+  "cuUsage.legendBarEstimated": "オフライン推定",
   "cuUsage.legendTrendLine": "推移ライン",
   "cuUsage.legendRateAvg": "平均レート (CU/時)",
   "cuUsage.legendRatePeak": "最大レート",
@@ -3075,12 +3079,33 @@ export const jaJPMessages: ColabOneMessages = {
   "close.optionBackgroundDesc":
     "ウィンドウを非表示にしてシステムトレイに常駐し、トレイアイコンからいつでも再表示できます。",
   "close.defaultTag": "既定",
+  "close.recommendedTag": "推奨",
+  "close.runningGpuAlertWithRate":
+    "現在 {count} 台のクラウド GPU が稼働中です（{rate} CU/時）。クライアントを終了してもクラウド課金は停止せず、オフライン中はリアルタイムの CU 計測も行われません。",
+  "close.runningGpuAlertNoRate":
+    "現在 {count} 台のクラウド GPU が稼働中です。クライアントを終了してもクラウド課金は停止せず、オフライン中はリアルタイムの CU 計測も行われません。",
+  "close.runningGpuAlertStarting":
+    "クラウド GPU が起動中または稼働中です。クライアントを終了してもクラウド課金は停止しません。",
+  "close.runningGpuNeverReleaseNote":
+    "現在の自動解放設定が「自動解放しない」のため、終了後も Colab 側でタイムアウト回収されるまで課金が続きます。",
+  "close.optionBackgroundMonitorTitle": "トレイに最小化して監視を継続",
+  "close.optionBackgroundMonitorDesc":
+    "バックグラウンド常駐で GPU 状態・自動解放・リアルタイム CU 計測を維持し、トレイアイコンからいつでも再表示できます。",
+  "close.optionReleaseAndQuitTitle": "GPU を解放してから終了",
+  "close.optionReleaseAndQuitDesc":
+    "このクライアントが管理するクラウド GPU を安全に停止・解放してから終了し、不要な課金を防ぎます。",
+  "close.optionQuitOnlyTitle": "クライアントのみ終了（クラウド稼働を維持）",
+  "close.optionQuitOnlyDesc":
+    "ローカルアプリのみ終了します。クラウド GPU は稼働と課金を継続します。",
   "close.activeOpWarning":
     "現在実行中のローカル操作（GPU の起動・解放やクライアント更新など）があります。直接終了するとローカル処理が中断されますが、バックグラウンド実行を選ぶと継続できます。",
   "close.rememberLabel": "この選択を記憶し、次回から確認しない",
   "close.rememberHint": "「設定 / デスクトップ」からいつでも変更できます。",
   "close.confirmQuitBtn": "直接終了",
+  "close.confirmQuitOnlyBtn": "クライアントのみ終了",
   "close.confirmBackgroundBtn": "バックグラウンドで実行",
+  "close.confirmReleaseAndQuitBtn": "GPU を解放して終了",
+  "close.confirmReleaseAndQuitLoadingBtn": "GPU を解放中…",
 
   // One-Click Migration (Export / Import)
   "settings.sectionMigration": "データと移行",

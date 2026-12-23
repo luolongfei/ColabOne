@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/luolongfei/ColabOne/console/internal/controller"
 )
 
 func TestColabOneCloseBehaviorStoreRoundTripAndCorrupt(t *testing.T) {
@@ -292,5 +293,106 @@ func TestColabOneDesktopCloseBehaviorConcurrentDiskMemoryConsistency(t *testing.
 	diskVal := newColabOneCloseBehaviorStore(func() (string, error) { return storePath, nil }).Load()
 	if memVal != diskVal {
 		t.Fatalf("memory/disk divergence after concurrent updates: mem=%q disk=%q", memVal, diskVal)
+	}
+}
+
+func TestColabOneDesktopRunningGPUCloseSafeguard(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), colabOneCloseBehaviorFileName)
+	canBg := true
+	hideCount := 0
+	quitCount := 0
+	releaseCount := 0
+	var releaseErr error
+	var emitted []ColabOneCloseRequest
+	gpuInfo := controller.ColabOneCloseRunningGPUInfo{
+		HasActive:    true,
+		ManagedCount: 1,
+		Rate:         12.35,
+		ReleaseMode:  "never",
+	}
+
+	d := &ColabOneDesktop{
+		canBackgroundFn: func() bool { return canBg },
+		hideMainFn:      func() { hideCount++ },
+		quitAppFn:       func() { quitCount++ },
+		runningGPUInfoFn: func() controller.ColabOneCloseRunningGPUInfo {
+			return gpuInfo
+		},
+		releaseForCloseFn: func(context.Context) error {
+			releaseCount++
+			return releaseErr
+		},
+		emitCloseReqFn: func(_ *mygo.Window, req ColabOneCloseRequest) error {
+			emitted = append(emitted, req)
+			return nil
+		},
+	}
+	d.initCloseBehavior(func() (string, error) { return storePath, nil })
+	d.closePromptReady.Store(true)
+
+	// 1. Even when persisted behavior is "quit", an active managed GPU forces a safeguard prompt recommending background.
+	if _, err := d.SetCloseBehavior(colabOneCloseBehaviorQuit); err != nil {
+		t.Fatalf("SetCloseBehavior(quit) failed: %v", err)
+	}
+	ev := &mygo.CloseEvent{}
+	d.handleMainWindowClose(nil, ev)
+	if !ev.DefaultPrevented() || quitCount != 0 || len(emitted) != 1 {
+		t.Fatalf("expected safeguard prompt when quitting with active GPU, prevented=%v quit=%d emitted=%d",
+			ev.DefaultPrevented(), quitCount, len(emitted))
+	}
+	req := emitted[0]
+	if !req.RunningGPUActive || req.RunningGPUManagedCount != 1 || req.RunningGPURate != 12.35 || req.RunningGPUReleaseMode != "never" {
+		t.Fatalf("unexpected GPU metadata in close request: %+v", req)
+	}
+	if req.DefaultChoice != colabOneCloseBehaviorBackground {
+		t.Fatalf("expected DefaultChoice=background when tray is available and GPU active, got %q", req.DefaultChoice)
+	}
+
+	// 2. When tray is unavailable and GPU is active, safeguard still prompts and defaults to release_and_quit.
+	canBg = false
+	ev = &mygo.CloseEvent{}
+	d.handleMainWindowClose(nil, ev)
+	if !ev.DefaultPrevented() || quitCount != 0 || len(emitted) != 2 {
+		t.Fatalf("expected safeguard prompt without tray, prevented=%v quit=%d emitted=%d",
+			ev.DefaultPrevented(), quitCount, len(emitted))
+	}
+	if emitted[1].DefaultChoice != colabOneCloseActionReleaseAndQuit {
+		t.Fatalf("expected DefaultChoice=release_and_quit without tray, got %q", emitted[1].DefaultChoice)
+	}
+	canBg = true
+
+	// 3. When persisted behavior is "background" and tray is available, hiding keeps monitoring safely without prompting.
+	if _, err := d.SetCloseBehavior(colabOneCloseBehaviorBackground); err != nil {
+		t.Fatalf("SetCloseBehavior(background) failed: %v", err)
+	}
+	ev = &mygo.CloseEvent{}
+	d.handleMainWindowClose(nil, ev)
+	if !ev.DefaultPrevented() || hideCount != 1 || len(emitted) != 2 {
+		t.Fatalf("expected safe background hide with active GPU, prevented=%v hide=%d emitted=%d",
+			ev.DefaultPrevented(), hideCount, len(emitted))
+	}
+
+	// 4. ResolveCloseRequest("release_and_quit", true): if release fails, do NOT quit and do NOT overwrite close behavior.
+	if _, err := d.SetCloseBehavior(colabOneCloseBehaviorQuit); err != nil {
+		t.Fatalf("SetCloseBehavior(quit) failed: %v", err)
+	}
+	releaseErr = errors.New("drive sync timeout")
+	if err := d.ResolveCloseRequest(colabOneCloseActionReleaseAndQuit, true); err == nil {
+		t.Fatal("expected error when release_and_quit release fails")
+	}
+	if releaseCount != 1 || quitCount != 0 {
+		t.Fatalf("expected release=1 and quit=0 on release failure, got release=%d quit=%d", releaseCount, quitCount)
+	}
+
+	// 5. ResolveCloseRequest("release_and_quit", true) succeeds: releases, quits, and keeps persisted behavior intact.
+	releaseErr = nil
+	if err := d.ResolveCloseRequest(colabOneCloseActionReleaseAndQuit, true); err != nil {
+		t.Fatalf("ResolveCloseRequest(release_and_quit) failed: %v", err)
+	}
+	if releaseCount != 2 || quitCount != 1 {
+		t.Fatalf("expected release=2 and quit=1, got release=%d quit=%d", releaseCount, quitCount)
+	}
+	if got := d.GetCloseBehavior(context.Background()).Behavior; got != colabOneCloseBehaviorQuit {
+		t.Fatalf("release_and_quit must not alter persisted behavior, got %q", got)
 	}
 }

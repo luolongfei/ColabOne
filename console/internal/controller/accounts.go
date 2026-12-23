@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -67,6 +69,15 @@ func (c *ColabOneController) accountManager() ColabOneAccountManager {
 	return auth.NewColabOneAuth(&controllerAuthVaultAdapter{v: c.vault})
 }
 
+// ColabOneCloseRunningGPUInfo summarizes live managed GPU billing state in
+// memory without network I/O so window-close safeguards never block the UI.
+type ColabOneCloseRunningGPUInfo struct {
+	HasActive    bool    `json:"has_active"`
+	ManagedCount int     `json:"managed_count"`
+	Rate         float64 `json:"rate"`
+	ReleaseMode  string  `json:"release_mode"`
+}
+
 func (c *ColabOneController) hasRunningRuntimeOrSessions() bool {
 	if len(c.vaultSessions()) > 0 {
 		return true
@@ -75,6 +86,105 @@ func (c *ColabOneController) hasRunningRuntimeOrSessions() bool {
 	rtState := asString(asMap(c.data["runtime"])["state"])
 	c.mu.Unlock()
 	return rtState != "" && rtState != "stopped"
+}
+
+// RunningGPUInfoForClose inspects in-memory controller state and local vault
+// sessions without network I/O to warn before closing while a managed GPU is
+// active or starting.
+func (c *ColabOneController) RunningGPUInfoForClose() ColabOneCloseRunningGPUInfo {
+	if c == nil {
+		return ColabOneCloseRunningGPUInfo{}
+	}
+	sessions := c.vaultSessions()
+	managedCount := len(sessions)
+
+	c.mu.Lock()
+	rtState := asString(asMap(c.data["runtime"])["state"])
+	acct := asMap(c.data["account"])
+	rate, _ := asFloat(acct["rate"])
+	if math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 0 {
+		rate = 0
+	}
+	releaseMode := strings.ToLower(strings.TrimSpace(asString(asMap(c.data["settings"])["release_mode"])))
+	opKind := asString(asMap(c.data["operation"])["kind"])
+	c.mu.Unlock()
+
+	hasActive := managedCount > 0 ||
+		opKind == "runtime_start" ||
+		(rtState != "" && rtState != "stopped" && rtState != "releasing")
+
+	return ColabOneCloseRunningGPUInfo{
+		HasActive:    hasActive,
+		ManagedCount: managedCount,
+		Rate:         colabOneRoundCU(rate),
+		ReleaseMode:  releaseMode,
+	}
+}
+
+// ReleaseManagedForClose cancels any in-flight GPU start and gracefully
+// releases all managed remote GPU sessions owned by this client before exit.
+func (c *ColabOneController) ReleaseManagedForClose(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = c.rootCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+	}
+
+	// Cancel any in-flight allocation/boot operation and wait briefly for rollback.
+	c.mu.Lock()
+	opKind := asString(asMap(c.data["operation"])["kind"])
+	c.mu.Unlock()
+	if opKind == "runtime_start" {
+		_, _ = c.Command(ctx, "runtime.start.cancel", nil)
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			c.mu.Lock()
+			curKind := asString(asMap(c.data["operation"])["kind"])
+			c.mu.Unlock()
+			if curKind != "runtime_start" {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(150 * time.Millisecond):
+			}
+		}
+	}
+
+	sessions := c.vaultSessions()
+	if len(sessions) == 0 {
+		return nil
+	}
+	activeEP := c.activeEndpointFrom(sessions)
+	order := make([]string, 0, len(sessions))
+	for ep := range sessions {
+		if ep == activeEP {
+			continue
+		}
+		order = append(order, ep)
+	}
+	sort.Strings(order)
+	if activeEP != "" {
+		if _, ok := sessions[activeEP]; ok {
+			order = append(order, activeEP)
+		}
+	}
+
+	for _, ep := range order {
+		targetArg := ep
+		if ep == activeEP && len(c.vaultSessions()) <= 1 {
+			targetArg = ""
+		}
+		if err := c.Release(ctx, false, targetArg); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *ColabOneController) savedAccountToMap(item auth.ColabOneSavedAccount) map[string]any {

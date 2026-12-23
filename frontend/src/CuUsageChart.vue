@@ -1287,6 +1287,24 @@ onBeforeUnmount(() => {
               <stop offset="0%" stop-color="var(--co-cu-bar-active)" stop-opacity="0.98" />
               <stop offset="100%" stop-color="var(--co-cu-bar-active)" stop-opacity="0.58" />
             </linearGradient>
+            <pattern
+              :id="`${uid}-bar-est-pattern`"
+              width="6"
+              height="6"
+              patternUnits="userSpaceOnUse"
+              patternTransform="rotate(45)"
+            >
+              <rect width="6" height="6" fill="var(--co-cu-bar)" fill-opacity="0.22" />
+              <line
+                x1="0"
+                y1="0"
+                x2="0"
+                y2="6"
+                stroke="var(--co-cu-bar)"
+                stroke-width="2"
+                stroke-opacity="0.48"
+              />
+            </pattern>
             <linearGradient
               :id="`${uid}-area-rate`"
               x1="0"
@@ -1376,12 +1394,15 @@ onBeforeUnmount(() => {
               :fill="
                 bar.isCurrent
                   ? `url(#${uid}-bar-current-grad)`
-                  : `url(#${uid}-bar-grad)`
+                  : bar.estimated
+                    ? `url(#${uid}-bar-est-pattern)`
+                    : `url(#${uid}-bar-grad)`
               "
               class="co-cu-bar"
               :class="{
                 'is-hovered': hoveredIndex === bar.index,
                 'is-current': bar.isCurrent,
+                'is-estimated': bar.estimated && !bar.isCurrent,
               }"
             />
             <path
@@ -1513,7 +1534,11 @@ onBeforeUnmount(() => {
             <span
               v-else-if="hoveredPoint.estimated"
               class="co-cu-tip-badge is-est"
-              >{{ t("cuUsage.tooltipEstimatedTag") }}</span
+              >{{
+                hoveredPoint.rateAvg > 0
+                  ? t("cuUsage.tooltipEstimatedInferredTag")
+                  : t("cuUsage.tooltipEstimatedTag")
+              }}</span
             >
           </div>
 
@@ -1572,6 +1597,17 @@ onBeforeUnmount(() => {
           </div>
 
           <div
+            v-if="hoveredPoint.estimated && !hoveredPoint.isFuture"
+            class="co-cu-tip-est-note"
+          >
+            {{
+              hoveredPoint.rateAvg > 0
+                ? t("cuUsage.tooltipEstimatedInferredHint")
+                : t("cuUsage.tooltipEstimatedProratedHint")
+            }}
+          </div>
+
+          <div
             v-if="isDrillingSupported && !hoveredPoint.isFuture"
             class="co-cu-tip-drill"
           >
@@ -1587,6 +1623,10 @@ onBeforeUnmount(() => {
             <span class="co-cu-legend-item">
               <i class="co-cu-swatch is-bar"></i>
               <span>{{ t("cuUsage.legendBarConsumed") }}</span>
+            </span>
+            <span v-if="summary.hasEstimated" class="co-cu-legend-item">
+              <i class="co-cu-swatch is-bar-est"></i>
+              <span>{{ t("cuUsage.legendBarEstimated") }}</span>
             </span>
             <span class="co-cu-legend-item">
               <i class="co-cu-swatch is-trend"></i>
@@ -2388,6 +2428,13 @@ onBeforeUnmount(() => {
   transition: opacity 0.14s ease;
 }
 
+.co-cu-bar.is-estimated {
+  stroke: var(--co-cu-bar);
+  stroke-opacity: 0.72;
+  stroke-width: 1;
+  stroke-dasharray: 3 2;
+}
+
 .co-cu-bar.is-hovered {
   filter: brightness(1.08);
 }
@@ -2563,6 +2610,15 @@ onBeforeUnmount(() => {
   color: var(--co-success-text);
 }
 
+.co-cu-tip-est-note {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid var(--co-border-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--co-warning-text);
+}
+
 .co-cu-tip-drill {
   margin-top: 7px;
   padding-top: 6px;
@@ -2608,6 +2664,20 @@ onBeforeUnmount(() => {
   border-radius: 3px;
   background: var(--co-cu-bar);
   opacity: 0.85;
+}
+
+.co-cu-swatch.is-bar-est {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  border: 1px dashed var(--co-cu-bar);
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(59, 130, 246, 0.24),
+    rgba(59, 130, 246, 0.24) 2px,
+    rgba(59, 130, 246, 0.56) 2px,
+    rgba(59, 130, 246, 0.56) 4px
+  );
 }
 
 .co-cu-swatch.is-trend {

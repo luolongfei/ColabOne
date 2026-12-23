@@ -9,6 +9,7 @@ describe("ColabOne window close behavior normalization", () => {
     expect(normalizeColabOneCloseBehavior("ask")).toBe("ask");
     expect(normalizeColabOneCloseBehavior("quit")).toBe("quit");
     expect(normalizeColabOneCloseBehavior("background")).toBe("background");
+    expect(normalizeColabOneCloseBehavior("release_and_quit")).toBe("ask");
     expect(normalizeColabOneCloseBehavior("")).toBe("ask");
     expect(normalizeColabOneCloseBehavior("unknown")).toBe("ask");
     expect(normalizeColabOneCloseBehavior(undefined)).toBe("ask");
@@ -17,6 +18,9 @@ describe("ColabOne window close behavior normalization", () => {
   it("normalizes close actions with quit as the default", () => {
     expect(normalizeColabOneCloseAction("quit")).toBe("quit");
     expect(normalizeColabOneCloseAction("background")).toBe("background");
+    expect(normalizeColabOneCloseAction("release_and_quit")).toBe(
+      "release_and_quit",
+    );
     expect(normalizeColabOneCloseAction("ask")).toBe("quit");
     expect(normalizeColabOneCloseAction("")).toBe("quit");
     expect(normalizeColabOneCloseAction(null)).toBe("quit");

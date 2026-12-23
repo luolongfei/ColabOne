@@ -102,11 +102,14 @@ type ColabOneDesktop struct {
 	closeBehaviorStore   *colabOneCloseBehaviorStore
 	closeBehavior        string
 	closePromptReady     atomic.Bool
+	closeReleaseInFlight atomic.Bool
 	appQuitting          atomic.Bool
 	canBackgroundFn      func() bool
 	hideMainFn           func()
 	quitAppFn            func()
 	emitCloseReqFn       func(*mygo.Window, ColabOneCloseRequest) error
+	runningGPUInfoFn     func() controller.ColabOneCloseRunningGPUInfo
+	releaseForCloseFn    func(context.Context) error
 
 	migrationMu           sync.Mutex
 	migrationPendingFile  *colabOnePendingMigrationFile

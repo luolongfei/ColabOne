@@ -6,7 +6,7 @@ import {
   Checkbox as ACheckbox,
   Modal as AModal,
 } from "ant-design-vue";
-import { PhPower, PhSignOut, PhTray } from "@phosphor-icons/vue";
+import { PhPower, PhSignOut, PhStop, PhTray } from "@phosphor-icons/vue";
 import { t } from "./i18n";
 import type { ColabOneCloseAction } from "./api";
 
@@ -18,6 +18,10 @@ const props = withDefaults(
     submitting?: boolean;
     hasActiveOperation?: boolean;
     suppressLeaveTransition?: boolean;
+    runningGpuActive?: boolean;
+    runningGpuManagedCount?: number;
+    runningGpuRate?: number;
+    runningGpuReleaseMode?: string;
   }>(),
   {
     defaultChoice: "quit",
@@ -25,6 +29,10 @@ const props = withDefaults(
     submitting: false,
     hasActiveOperation: false,
     suppressLeaveTransition: false,
+    runningGpuActive: false,
+    runningGpuManagedCount: 0,
+    runningGpuRate: 0,
+    runningGpuReleaseMode: "",
   },
 );
 
@@ -39,9 +47,16 @@ const emit = defineEmits<{
 const selectedAction = ref<ColabOneCloseAction>("quit");
 const rememberChoice = ref(false);
 const modalBodyRef = ref<HTMLElement | null>(null);
-const quitOptionRef = ref<HTMLButtonElement | null>(null);
-const backgroundOptionRef = ref<HTMLButtonElement | null>(null);
+const optionRefs: Record<ColabOneCloseAction, HTMLButtonElement | null> = {
+  quit: null,
+  background: null,
+  release_and_quit: null,
+};
 const confirmBtnWrapRef = ref<HTMLElement | null>(null);
+
+function setOptionRef(action: ColabOneCloseAction, el: unknown) {
+  optionRefs[action] = el instanceof HTMLButtonElement ? el : null;
+}
 let focusRafA: number | null = null;
 let focusRafB: number | null = null;
 
@@ -95,24 +110,84 @@ const modalWrapProps = {
   "data-testid": "close-modal",
 };
 
+const availableActions = computed<ColabOneCloseAction[]>(() => {
+  if (props.runningGpuActive) {
+    const list: ColabOneCloseAction[] = [];
+    if (props.canBackground) list.push("background");
+    list.push("release_and_quit");
+    list.push("quit");
+    return list;
+  }
+  const list: ColabOneCloseAction[] = ["quit"];
+  if (props.canBackground) list.push("background");
+  return list;
+});
+
+const runningGpuAlertMessage = computed(() => {
+  if (!props.runningGpuActive) return "";
+  if (props.runningGpuManagedCount > 0 && props.runningGpuRate > 0) {
+    return t("close.runningGpuAlertWithRate", {
+      count: String(props.runningGpuManagedCount),
+      rate: props.runningGpuRate.toFixed(2),
+    });
+  }
+  if (props.runningGpuManagedCount > 0) {
+    return t("close.runningGpuAlertNoRate", {
+      count: String(props.runningGpuManagedCount),
+    });
+  }
+  return t("close.runningGpuAlertStarting");
+});
+
+const runningGpuAlertDesc = computed(() =>
+  props.runningGpuActive && props.runningGpuReleaseMode === "never"
+    ? t("close.runningGpuNeverReleaseNote")
+    : undefined,
+);
+
 const showActiveOpWarning = computed(
   () => props.hasActiveOperation && selectedAction.value === "quit",
 );
 
-const confirmLabel = computed(() =>
-  selectedAction.value === "background"
-    ? t("close.confirmBackgroundBtn")
-    : t("close.confirmQuitBtn"),
+const showRememberChoice = computed(
+  () => selectedAction.value !== "release_and_quit",
 );
+
+const confirmLabel = computed(() => {
+  if (selectedAction.value === "background") {
+    return t("close.confirmBackgroundBtn");
+  }
+  if (selectedAction.value === "release_and_quit") {
+    return props.submitting
+      ? t("close.confirmReleaseAndQuitLoadingBtn")
+      : t("close.confirmReleaseAndQuitBtn");
+  }
+  return props.runningGpuActive
+    ? t("close.confirmQuitOnlyBtn")
+    : t("close.confirmQuitBtn");
+});
+
+function resolveInitialAction(): ColabOneCloseAction {
+  if (
+    props.defaultChoice === "background" &&
+    props.canBackground
+  ) {
+    return "background";
+  }
+  if (
+    props.defaultChoice === "release_and_quit" &&
+    props.runningGpuActive
+  ) {
+    return "release_and_quit";
+  }
+  return "quit";
+}
 
 watch(
   () => props.open,
   (isOpen, wasOpen) => {
     if (isOpen && !wasOpen) {
-      selectedAction.value =
-        props.defaultChoice === "background" && props.canBackground
-          ? "background"
-          : "quit";
+      selectedAction.value = resolveInitialAction();
       rememberChoice.value = false;
       scheduleConfirmFocus();
     } else if (!isOpen) {
@@ -125,7 +200,9 @@ watch(
   () => props.canBackground,
   (canBg) => {
     if (!canBg && selectedAction.value === "background") {
-      selectedAction.value = "quit";
+      selectedAction.value = props.runningGpuActive
+        ? "release_and_quit"
+        : "quit";
     }
   },
 );
@@ -133,7 +210,15 @@ watch(
 function selectAction(action: ColabOneCloseAction) {
   if (props.submitting) return;
   if (action === "background" && !props.canBackground) return;
+  if (action === "release_and_quit" && !props.runningGpuActive) return;
   selectedAction.value = action;
+  if (action === "release_and_quit") {
+    rememberChoice.value = false;
+  }
+}
+
+function focusOptionRef(action: ColabOneCloseAction) {
+  optionRefs[action]?.focus();
 }
 
 function handleOptionKeydown(e: KeyboardEvent, current: ColabOneCloseAction) {
@@ -144,16 +229,14 @@ function handleOptionKeydown(e: KeyboardEvent, current: ColabOneCloseAction) {
     e.key === "ArrowLeft" ||
     e.key === "ArrowRight"
   ) {
-    if (!props.canBackground) return;
+    const actions = availableActions.value;
+    if (actions.length <= 1) return;
     e.preventDefault();
-    const next: ColabOneCloseAction =
-      current === "quit" ? "background" : "quit";
-    selectedAction.value = next;
-    void nextTick(() => {
-      const target =
-        next === "background" ? backgroundOptionRef.value : quitOptionRef.value;
-      target?.focus();
-    });
+    const idx = actions.indexOf(current);
+    const delta = e.key === "ArrowDown" || e.key === "ArrowRight" ? 1 : -1;
+    const next = actions[(idx + delta + actions.length) % actions.length];
+    selectAction(next);
+    void nextTick(() => focusOptionRef(next));
     return;
   }
   if (e.key === "Enter") {
@@ -175,13 +258,18 @@ function handleCancel() {
 
 function handleConfirm() {
   if (props.submitting) return;
-  const action: ColabOneCloseAction =
-    selectedAction.value === "background" && props.canBackground
-      ? "background"
-      : "quit";
+  let action: ColabOneCloseAction = "quit";
+  if (selectedAction.value === "background" && props.canBackground) {
+    action = "background";
+  } else if (
+    selectedAction.value === "release_and_quit" &&
+    props.runningGpuActive
+  ) {
+    action = "release_and_quit";
+  }
   emit("confirm", {
     action,
-    remember: rememberChoice.value,
+    remember: action === "release_and_quit" ? false : rememberChoice.value,
   });
 }
 </script>
@@ -217,6 +305,15 @@ function handleConfirm() {
       class="co-close-modal-body"
       @focusin="cancelScheduledFocus"
     >
+      <AAlert
+        v-if="props.runningGpuActive"
+        type="warning"
+        show-icon
+        :message="runningGpuAlertMessage"
+        :description="runningGpuAlertDesc"
+        data-testid="close-running-gpu-alert"
+      />
+
       <p class="co-close-lead">{{ t("close.modalLead") }}</p>
 
       <div
@@ -224,71 +321,121 @@ function handleConfirm() {
         role="radiogroup"
         :aria-label="t('close.modalLead')"
       >
-        <button
-          ref="quitOptionRef"
-          type="button"
-          role="radio"
-          class="co-close-option"
-          :class="{ 'is-selected': selectedAction === 'quit' }"
-          :aria-checked="selectedAction === 'quit'"
-          :tabindex="selectedAction === 'quit' ? 0 : -1"
-          :disabled="props.submitting"
-          data-testid="close-option-quit"
-          @click="selectAction('quit')"
-          @keydown="handleOptionKeydown($event, 'quit')"
-        >
-          <span class="co-close-radio" aria-hidden="true">
-            <span class="co-close-radio-dot" />
-          </span>
-          <span class="co-close-option-icon is-quit" aria-hidden="true">
-            <PhSignOut :size="17" weight="duotone" />
-          </span>
-          <span class="co-close-option-copy">
-            <span class="co-close-option-head">
-              <span class="co-close-option-title">{{
-                t("close.optionQuitTitle")
-              }}</span>
-              <span class="co-close-default-pill">{{
-                t("close.defaultTag")
+        <template v-for="action in availableActions" :key="action">
+          <button
+            v-if="action === 'background'"
+            :ref="(el) => setOptionRef('background', el)"
+            type="button"
+            role="radio"
+            class="co-close-option"
+            :class="{ 'is-selected': selectedAction === 'background' }"
+            :aria-checked="selectedAction === 'background'"
+            :tabindex="selectedAction === 'background' ? 0 : -1"
+            :disabled="props.submitting"
+            data-testid="close-option-background"
+            @click="selectAction('background')"
+            @keydown="handleOptionKeydown($event, 'background')"
+          >
+            <span class="co-close-radio" aria-hidden="true">
+              <span class="co-close-radio-dot" />
+            </span>
+            <span class="co-close-option-icon is-background" aria-hidden="true">
+              <PhTray :size="17" weight="duotone" />
+            </span>
+            <span class="co-close-option-copy">
+              <span class="co-close-option-head">
+                <span class="co-close-option-title">{{
+                  props.runningGpuActive
+                    ? t("close.optionBackgroundMonitorTitle")
+                    : t("close.optionBackgroundTitle")
+                }}</span>
+                <span
+                  v-if="props.runningGpuActive"
+                  class="co-close-default-pill is-recommended"
+                  >{{ t("close.recommendedTag") }}</span
+                >
+              </span>
+              <span class="co-close-option-desc">{{
+                props.runningGpuActive
+                  ? t("close.optionBackgroundMonitorDesc")
+                  : t("close.optionBackgroundDesc")
               }}</span>
             </span>
-            <span class="co-close-option-desc">{{
-              t("close.optionQuitDesc")
-            }}</span>
-          </span>
-        </button>
+          </button>
 
-        <button
-          v-if="props.canBackground"
-          ref="backgroundOptionRef"
-          type="button"
-          role="radio"
-          class="co-close-option"
-          :class="{ 'is-selected': selectedAction === 'background' }"
-          :aria-checked="selectedAction === 'background'"
-          :tabindex="selectedAction === 'background' ? 0 : -1"
-          :disabled="props.submitting"
-          data-testid="close-option-background"
-          @click="selectAction('background')"
-          @keydown="handleOptionKeydown($event, 'background')"
-        >
-          <span class="co-close-radio" aria-hidden="true">
-            <span class="co-close-radio-dot" />
-          </span>
-          <span class="co-close-option-icon is-background" aria-hidden="true">
-            <PhTray :size="17" weight="duotone" />
-          </span>
-          <span class="co-close-option-copy">
-            <span class="co-close-option-head">
-              <span class="co-close-option-title">{{
-                t("close.optionBackgroundTitle")
+          <button
+            v-else-if="action === 'release_and_quit'"
+            :ref="(el) => setOptionRef('release_and_quit', el)"
+            type="button"
+            role="radio"
+            class="co-close-option"
+            :class="{ 'is-selected': selectedAction === 'release_and_quit' }"
+            :aria-checked="selectedAction === 'release_and_quit'"
+            :tabindex="selectedAction === 'release_and_quit' ? 0 : -1"
+            :disabled="props.submitting"
+            data-testid="close-option-release-quit"
+            @click="selectAction('release_and_quit')"
+            @keydown="handleOptionKeydown($event, 'release_and_quit')"
+          >
+            <span class="co-close-radio" aria-hidden="true">
+              <span class="co-close-radio-dot" />
+            </span>
+            <span class="co-close-option-icon is-release" aria-hidden="true">
+              <PhStop :size="17" weight="duotone" />
+            </span>
+            <span class="co-close-option-copy">
+              <span class="co-close-option-head">
+                <span class="co-close-option-title">{{
+                  t("close.optionReleaseAndQuitTitle")
+                }}</span>
+              </span>
+              <span class="co-close-option-desc">{{
+                t("close.optionReleaseAndQuitDesc")
               }}</span>
             </span>
-            <span class="co-close-option-desc">{{
-              t("close.optionBackgroundDesc")
-            }}</span>
-          </span>
-        </button>
+          </button>
+
+          <button
+            v-else
+            :ref="(el) => setOptionRef('quit', el)"
+            type="button"
+            role="radio"
+            class="co-close-option"
+            :class="{ 'is-selected': selectedAction === 'quit' }"
+            :aria-checked="selectedAction === 'quit'"
+            :tabindex="selectedAction === 'quit' ? 0 : -1"
+            :disabled="props.submitting"
+            data-testid="close-option-quit"
+            @click="selectAction('quit')"
+            @keydown="handleOptionKeydown($event, 'quit')"
+          >
+            <span class="co-close-radio" aria-hidden="true">
+              <span class="co-close-radio-dot" />
+            </span>
+            <span class="co-close-option-icon is-quit" aria-hidden="true">
+              <PhSignOut :size="17" weight="duotone" />
+            </span>
+            <span class="co-close-option-copy">
+              <span class="co-close-option-head">
+                <span class="co-close-option-title">{{
+                  props.runningGpuActive
+                    ? t("close.optionQuitOnlyTitle")
+                    : t("close.optionQuitTitle")
+                }}</span>
+                <span
+                  v-if="!props.runningGpuActive"
+                  class="co-close-default-pill"
+                  >{{ t("close.defaultTag") }}</span
+                >
+              </span>
+              <span class="co-close-option-desc">{{
+                props.runningGpuActive
+                  ? t("close.optionQuitOnlyDesc")
+                  : t("close.optionQuitDesc")
+              }}</span>
+            </span>
+          </button>
+        </template>
       </div>
 
       <AAlert
@@ -298,7 +445,7 @@ function handleConfirm() {
         :message="t('close.activeOpWarning')"
       />
 
-      <div class="co-close-remember">
+      <div v-if="showRememberChoice" class="co-close-remember">
         <ACheckbox
           v-model:checked="rememberChoice"
           :disabled="props.submitting"
@@ -322,6 +469,7 @@ function handleConfirm() {
         <span ref="confirmBtnWrapRef" class="co-close-confirm-wrap">
           <AButton
             type="primary"
+            :danger="selectedAction === 'release_and_quit'"
             :loading="props.submitting"
             data-testid="close-confirm-btn"
             @click="handleConfirm"
@@ -329,6 +477,11 @@ function handleConfirm() {
             <template v-if="!props.submitting" #icon>
               <PhTray
                 v-if="selectedAction === 'background'"
+                :size="15"
+                weight="bold"
+              />
+              <PhStop
+                v-else-if="selectedAction === 'release_and_quit'"
                 :size="15"
                 weight="bold"
               />
@@ -496,6 +649,22 @@ function handleConfirm() {
 .co-close-option.is-selected .co-close-option-icon.is-background {
   background: var(--co-surface);
   color: var(--co-accent);
+}
+
+.co-close-option-icon.is-release {
+  background: var(--co-track);
+  color: var(--co-danger);
+}
+
+.co-close-option.is-selected .co-close-option-icon.is-release {
+  background: var(--co-surface);
+  color: var(--co-danger);
+}
+
+.co-close-default-pill.is-recommended {
+  background: var(--co-selected);
+  border-color: rgba(59, 130, 246, 0.34);
+  color: var(--co-accent-strong);
 }
 
 .co-close-option-copy {

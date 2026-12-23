@@ -396,8 +396,12 @@ export const zhCNMessages = {
   "cuUsage.tooltipCurrentTag": "当前时段",
   "cuUsage.tooltipFutureTag": "未到来",
   "cuUsage.tooltipEstimatedTag": "含离线均摊",
+  "cuUsage.tooltipEstimatedInferredTag": "离线推算",
+  "cuUsage.tooltipEstimatedInferredHint": "离线期间按速率与余额差值推算，非实时采样",
+  "cuUsage.tooltipEstimatedProratedHint": "离线期间按余额差值均摊，不代表该时段实时计费",
   "cuUsage.tooltipDrillHint": "点击查看当天 24 小时明细",
   "cuUsage.legendBarConsumed": "时段消耗 (CU)",
+  "cuUsage.legendBarEstimated": "离线推算",
   "cuUsage.legendTrendLine": "消耗走势",
   "cuUsage.legendRateAvg": "平均速率 (CU/小时)",
   "cuUsage.legendRatePeak": "峰值速率",
@@ -3014,12 +3018,33 @@ export const zhCNMessages = {
   "close.optionBackgroundDesc":
     "隐藏主窗口并最小化到系统托盘，随时点击托盘图标即可重新打开。",
   "close.defaultTag": "默认",
+  "close.recommendedTag": "推荐",
+  "close.runningGpuAlertWithRate":
+    "当前有 {count} 台云端 GPU 正在运行（{rate} CU/小时）。直接退出客户端不会停止云端计费，且离线期间无法实时统计消耗。",
+  "close.runningGpuAlertNoRate":
+    "当前有 {count} 台云端 GPU 正在运行。直接退出客户端不会停止云端计费，且离线期间无法实时统计消耗。",
+  "close.runningGpuAlertStarting":
+    "当前有云端 GPU 正在启动或运行中。直接退出客户端不会停止云端计费。",
+  "close.runningGpuNeverReleaseNote":
+    "当前自动释放策略为「从不自动释放」，退出后实例将在云端持续计费直至 Colab 超时回收。",
+  "close.optionBackgroundMonitorTitle": "最小化到托盘继续监控",
+  "close.optionBackgroundMonitorDesc":
+    "保持客户端在后台持续监控 GPU 状态、自动释放与实时 CU 统计，随时点击托盘图标恢复窗口。",
+  "close.optionReleaseAndQuitTitle": "释放 GPU 后再退出",
+  "close.optionReleaseAndQuitDesc":
+    "先安全停止并释放本客户端管理的云端 GPU，确认释放完成后再退出软件，避免继续扣费。",
+  "close.optionQuitOnlyTitle": "仅退出客户端（保持云端运行）",
+  "close.optionQuitOnlyDesc":
+    "仅关闭本机软件，云端 GPU 将继续运行并扣费。",
   "close.activeOpWarning":
     "当前有正在执行的本地操作（如启动/释放 GPU 或客户端更新）。直接退出会中断本地进度，选择「后台运行」可保持其继续执行。",
   "close.rememberLabel": "记住我的选择，下次不再提示",
   "close.rememberHint": "后续可随时在「设置 / 本机」中修改。",
   "close.confirmQuitBtn": "直接退出",
+  "close.confirmQuitOnlyBtn": "仅退出客户端",
   "close.confirmBackgroundBtn": "后台运行",
+  "close.confirmReleaseAndQuitBtn": "释放 GPU 并退出",
+  "close.confirmReleaseAndQuitLoadingBtn": "正在释放 GPU…",
 
   // One-Click Migration (Export / Import)
   "settings.sectionMigration": "数据与迁移",

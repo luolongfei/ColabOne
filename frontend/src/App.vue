@@ -6262,6 +6262,10 @@ const closeModalOpen = ref(false);
 const closeModalDefaultChoice = ref<ColabOneCloseAction>("quit");
 const closeModalSubmitting = ref(false);
 const closeModalSuppressLeave = ref(false);
+const closeModalRunningGpuActive = ref(false);
+const closeModalRunningGpuManagedCount = ref(0);
+const closeModalRunningGpuRate = ref(0);
+const closeModalRunningGpuReleaseMode = ref("");
 let unsubCloseRequest: (() => void) | null = null;
 let unsubCloseBehavior: (() => void) | null = null;
 
@@ -6355,7 +6359,10 @@ async function handleConfirmCloseModal(payload: {
   }
   try {
     await colabOneResolveCloseRequest(payload.action, payload.remember);
-    if (payload.remember) {
+    if (
+      payload.remember &&
+      (payload.action === "quit" || payload.action === "background")
+    ) {
       closeBehaviorState.value = {
         ...closeBehaviorState.value,
         behavior: payload.action,
@@ -6368,6 +6375,12 @@ async function handleConfirmCloseModal(payload: {
     if (isBackground) {
       closeModalSuppressLeave.value = false;
       closeModalOpen.value = true;
+    }
+    if (payload.action === "release_and_quit") {
+      await syncSnapshotQuietly();
+      if (state.value.release_force_prompt) {
+        closeModalOpen.value = false;
+      }
     }
     showError(e);
   } finally {
@@ -7473,6 +7486,17 @@ onMounted(() => {
         closeModalDefaultChoice.value = normalizeColabOneCloseAction(
           req.default_choice,
         );
+        closeModalRunningGpuActive.value = Boolean(req.running_gpu_active);
+        closeModalRunningGpuManagedCount.value =
+          typeof req.running_gpu_managed_count === "number"
+            ? req.running_gpu_managed_count
+            : 0;
+        closeModalRunningGpuRate.value =
+          typeof req.running_gpu_rate === "number" ? req.running_gpu_rate : 0;
+        closeModalRunningGpuReleaseMode.value =
+          typeof req.running_gpu_release_mode === "string"
+            ? req.running_gpu_release_mode
+            : "";
         closeModalOpen.value = true;
       }
     });
@@ -13224,6 +13248,10 @@ onUnmounted(() => {
         :submitting="closeModalSubmitting"
         :has-active-operation="hasActiveCloseBlockingOp"
         :suppress-leave-transition="closeModalSuppressLeave"
+        :running-gpu-active="closeModalRunningGpuActive"
+        :running-gpu-managed-count="closeModalRunningGpuManagedCount"
+        :running-gpu-rate="closeModalRunningGpuRate"
+        :running-gpu-release-mode="closeModalRunningGpuReleaseMode"
         @update:open="closeModalOpen = $event"
         @confirm="handleConfirmCloseModal"
       />

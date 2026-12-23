@@ -590,4 +590,91 @@ describe("ColabOne CU series aggregation and chart layout", () => {
     expect(layout.yMin).toBeLessThan(-8);
     expect(layout.yMax).toBeGreaterThan(-3);
   });
+
+  it("flags estimated bars, tracks summary.hasEstimated, and keeps rate peak spline above rateAvg", () => {
+    const now = new Date(2026, 10, 23, 16, 10, 0, 0).getTime();
+    const win = resolveColabOneCuUsageWindow({ mode: "24h", nowMs: now });
+    const resp: ColabOneCuUsageResponse = {
+      logged_in: true,
+      bucket_seconds: 1800,
+      retention_days: 365,
+      start: win.queryStartSec,
+      end: win.queryEndSec,
+      initial_balance: 100,
+      current_balance: 82,
+      available_dates: [formatColabOneDateKey(new Date(now))],
+      active_dates: [formatColabOneDateKey(new Date(now))],
+      buckets: [
+        {
+          ts: win.slots[20].startSec,
+          duration: 1800,
+          consumed: 6.0,
+          topup: 0,
+          balance_start: 100,
+          balance_end: 94,
+          has_balance: true,
+          rate_avg: 12.0,
+          rate_max: 12.5,
+          active_seconds: 1800,
+          max_instances: 1,
+          samples: 60,
+          estimated: false,
+        },
+        {
+          // Offline rate-anchored bucket: rate_avg=12.0, rate_max=0, estimated=true
+          ts: win.slots[21].startSec,
+          duration: 1800,
+          consumed: 6.0,
+          topup: 0,
+          balance_start: 94,
+          balance_end: 88,
+          has_balance: true,
+          rate_avg: 12.0,
+          rate_max: 0,
+          active_seconds: 1800,
+          max_instances: 0,
+          samples: 0,
+          estimated: true,
+        },
+        {
+          // Offline flat-prorated bucket: rate_avg=0, rate_max=0, estimated=true
+          ts: win.slots[22].startSec,
+          duration: 1800,
+          consumed: 6.0,
+          topup: 0,
+          balance_start: 88,
+          balance_end: 82,
+          has_balance: true,
+          rate_avg: 0,
+          rate_max: 0,
+          active_seconds: 0,
+          max_instances: 0,
+          samples: 0,
+          estimated: true,
+        },
+      ],
+    };
+    const { points, summary } = aggregateColabOneCuSeries(win, resp, now);
+    expect(summary.hasEstimated).toBe(true);
+
+    const consumedLayout = buildColabOneCuChartLayout({
+      points,
+      metric: "consumed",
+      width: 640,
+      height: 210,
+    });
+    expect(consumedLayout.bars[20].estimated).toBe(false);
+    expect(consumedLayout.bars[21].estimated).toBe(true);
+    expect(consumedLayout.bars[22].estimated).toBe(true);
+
+    const rateLayout = buildColabOneCuChartLayout({
+      points,
+      metric: "rate",
+      width: 640,
+      height: 210,
+    });
+    // Ensure peak spline does not crash to baseline on slot 21 where rate_avg=12 and rate_max=0.
+    expect(rateLayout.secondaryLinePath).toBeTruthy();
+    expect(rateLayout.points[21].value).toBeCloseTo(12.0, 4);
+  });
 });

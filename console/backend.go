@@ -599,6 +599,42 @@ func (b *colabOneBridge) streamOutputMedia(
 	return meta, &colabOneBridgeSanitizedError{msg: safe, err: streamErr}
 }
 
+func (b *colabOneBridge) runningGPUInfoIfStarted() controller.ColabOneCloseRunningGPUInfo {
+	if b == nil {
+		return controller.ColabOneCloseRunningGPUInfo{}
+	}
+	b.mu.Lock()
+	ctrl := b.ctrl
+	closed := b.closed
+	b.mu.Unlock()
+	if closed || ctrl == nil {
+		return controller.ColabOneCloseRunningGPUInfo{}
+	}
+	return ctrl.RunningGPUInfoForClose()
+}
+
+func (b *colabOneBridge) releaseManagedGPUsForClose(ctx context.Context) error {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	ctrl := b.ctrl
+	closed := b.closed
+	b.mu.Unlock()
+	if closed || ctrl == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, colabOneMethodTimeout("runtime.release"))
+		defer cancel()
+	}
+	return ctrl.ReleaseManagedForClose(ctx)
+}
+
 func (b *colabOneBridge) close() {
 	b.closeWithTimeout(colabOneBridgeCloseTimeout)
 }

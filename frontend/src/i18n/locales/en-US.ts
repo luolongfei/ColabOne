@@ -404,8 +404,12 @@ export const enUSMessages: ColabOneMessages = {
   "cuUsage.tooltipCurrentTag": "Current",
   "cuUsage.tooltipFutureTag": "Upcoming",
   "cuUsage.tooltipEstimatedTag": "Offline prorated",
+  "cuUsage.tooltipEstimatedInferredTag": "Offline estimated",
+  "cuUsage.tooltipEstimatedInferredHint": "Estimated from offline balance delta and burn rate, not live-sampled.",
+  "cuUsage.tooltipEstimatedProratedHint": "Prorated across an offline gap from balance delta; does not reflect live billing in this slot.",
   "cuUsage.tooltipDrillHint": "Click to inspect 24h breakdown",
   "cuUsage.legendBarConsumed": "Consumed (CU)",
+  "cuUsage.legendBarEstimated": "Offline Estimated",
   "cuUsage.legendTrendLine": "Trend",
   "cuUsage.legendRateAvg": "Avg Rate (CU/hr)",
   "cuUsage.legendRatePeak": "Peak Rate",
@@ -3094,12 +3098,33 @@ export const enUSMessages: ColabOneMessages = {
   "close.optionBackgroundDesc":
     "Hide the window and keep running in the system tray so you can reopen it anytime.",
   "close.defaultTag": "Default",
+  "close.recommendedTag": "Recommended",
+  "close.runningGpuAlertWithRate":
+    "{count} cloud GPU instance(s) are currently running ({rate} CU/hr). Quitting the client will not stop cloud billing, and live CU tracking pauses while offline.",
+  "close.runningGpuAlertNoRate":
+    "{count} cloud GPU instance(s) are currently running. Quitting the client will not stop cloud billing, and live CU tracking pauses while offline.",
+  "close.runningGpuAlertStarting":
+    "A cloud GPU instance is currently starting or running. Quitting the client will not stop cloud billing.",
+  "close.runningGpuNeverReleaseNote":
+    "Your auto-release policy is currently set to Never, so the cloud GPU will keep billing until Colab reclaims it on timeout.",
+  "close.optionBackgroundMonitorTitle": "Minimize to tray & keep monitoring",
+  "close.optionBackgroundMonitorDesc":
+    "Keep ColabOne in the system tray to maintain live CU tracking, GPU status monitoring, and auto-release protection.",
+  "close.optionReleaseAndQuitTitle": "Release GPU and quit",
+  "close.optionReleaseAndQuitDesc":
+    "Safely stop and release all cloud GPUs managed by this client first, then exit so billing stops.",
+  "close.optionQuitOnlyTitle": "Quit client only (keep cloud GPU running)",
+  "close.optionQuitOnlyDesc":
+    "Close only the local app; your cloud GPU will continue running and consuming CU.",
   "close.activeOpWarning":
     "A local operation (such as starting/releasing a GPU or downloading an update) is currently in progress. Quitting will interrupt it; running in the background keeps it going.",
   "close.rememberLabel": "Remember my choice and don't ask again",
   "close.rememberHint": "You can change this anytime in Settings / Desktop.",
   "close.confirmQuitBtn": "Quit",
+  "close.confirmQuitOnlyBtn": "Quit Client Only",
   "close.confirmBackgroundBtn": "Run in Background",
+  "close.confirmReleaseAndQuitBtn": "Release GPU & Quit",
+  "close.confirmReleaseAndQuitLoadingBtn": "Releasing GPU…",
 
   // One-Click Migration (Export / Import)
   "settings.sectionMigration": "Data & Migration",

@@ -403,8 +403,12 @@ export const koKRMessages: ColabOneMessages = {
   "cuUsage.tooltipCurrentTag": "현재 구간",
   "cuUsage.tooltipFutureTag": "예정",
   "cuUsage.tooltipEstimatedTag": "오프라인 안분 포함",
+  "cuUsage.tooltipEstimatedInferredTag": "오프라인 추정",
+  "cuUsage.tooltipEstimatedInferredHint": "오프라인 기간의 잔액 변화와 요율로 추정한 값이며 실시간 측정이 아닙니다.",
+  "cuUsage.tooltipEstimatedProratedHint": "오프라인 구간의 잔액 차이를 균등 안분한 값이며 해당 시간대의 실시간 과금을 의미하지 않습니다.",
   "cuUsage.tooltipDrillHint": "클릭하여 해당 날짜의 24시간 상세 보기",
   "cuUsage.legendBarConsumed": "구간 소모 (CU)",
+  "cuUsage.legendBarEstimated": "오프라인 추정",
   "cuUsage.legendTrendLine": "소모 추세",
   "cuUsage.legendRateAvg": "평균 요율 (CU/시간)",
   "cuUsage.legendRatePeak": "최대 요율",
@@ -3072,12 +3076,33 @@ export const koKRMessages: ColabOneMessages = {
   "close.optionBackgroundDesc":
     "메인 창을 숨기고 시스템 트레이에서 계속 실행하며, 트레이 아이콘을 클릭해 언제든 다시 열 수 있습니다.",
   "close.defaultTag": "기본",
+  "close.recommendedTag": "추천",
+  "close.runningGpuAlertWithRate":
+    "현재 클라우드 GPU {count}대가 실행 중입니다({rate} CU/시간). 클라이언트를 종료해도 클라우드 과금은 멈추지 않으며, 오프라인 동안 실시간 CU 통계가 중단됩니다.",
+  "close.runningGpuAlertNoRate":
+    "현재 클라우드 GPU {count}대가 실행 중입니다. 클라이언트를 종료해도 클라우드 과금은 멈추지 않으며, 오프라인 동안 실시간 CU 통계가 중단됩니다.",
+  "close.runningGpuAlertStarting":
+    "클라우드 GPU가 시작 중이거나 실행 중입니다. 클라이언트를 종료해도 클라우드 과금은 멈추지 않습니다.",
+  "close.runningGpuNeverReleaseNote":
+    "현재 자동 해제 정책이 '자동 해제 안 함'으로 설정되어 있어 종료 후에도 Colab 타임아웃 회수 전까지 계속 과금됩니다.",
+  "close.optionBackgroundMonitorTitle": "트레이로 최소화하여 계속 모니터링",
+  "close.optionBackgroundMonitorDesc":
+    "백그라운드에서 GPU 상태, 자동 해제 및 실시간 CU 통계를 계속 유지하며 트레이 아이콘으로 언제든 다시 열 수 있습니다.",
+  "close.optionReleaseAndQuitTitle": "GPU 해제 후 종료",
+  "close.optionReleaseAndQuitDesc":
+    "이 클라이언트가 관리하는 클라우드 GPU를 안전하게 중지 및 해제한 뒤 종료하여 추가 과금을 방지합니다.",
+  "close.optionQuitOnlyTitle": "클라이언트만 종료 (클라우드 실행 유지)",
+  "close.optionQuitOnlyDesc":
+    "로컬 앱만 닫으며 클라우드 GPU는 계속 실행되고 과금됩니다.",
   "close.activeOpWarning":
     "현재 진행 중인 로컬 작업(GPU 시작/해제 또는 클라이언트 업데이트 등)이 있습니다. 바로 종료하면 로컬 진행이 중단되며, 백그라운드 실행을 선택하면 계속 유지됩니다.",
   "close.rememberLabel": "선택 기억하기 (다음부터 묻지 않기)",
   "close.rememberHint": "'설정 / 데스크톱'에서 언제든지 변경할 수 있습니다.",
   "close.confirmQuitBtn": "바로 종료",
+  "close.confirmQuitOnlyBtn": "클라이언트만 종료",
   "close.confirmBackgroundBtn": "백그라운드 실행",
+  "close.confirmReleaseAndQuitBtn": "GPU 해제 후 종료",
+  "close.confirmReleaseAndQuitLoadingBtn": "GPU 해제 중…",
 
   // One-Click Migration (Export / Import)
   "settings.sectionMigration": "데이터 및 마이그레이션",

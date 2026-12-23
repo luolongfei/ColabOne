@@ -63,6 +63,7 @@ export interface ColabOneCuUsageSummary {
   hasAnySample: boolean;
   hasAnyConsumption: boolean;
   hasAnyBalance: boolean;
+  hasEstimated: boolean;
 }
 
 export interface ColabOneCuChartBar {
@@ -77,6 +78,7 @@ export interface ColabOneCuChartBar {
   isCurrent: boolean;
   isFuture: boolean;
   hasData: boolean;
+  estimated: boolean;
   topup: number;
 }
 
@@ -580,6 +582,7 @@ export function aggregateColabOneCuSeries(
   let hasAnySample = false;
   let hasAnyConsumption = false;
   let hasAnyBalance = runningBalance !== null;
+  let hasEstimated = false;
 
   for (let i = 0; i < window.slots.length; i++) {
     const slot = window.slots[i];
@@ -653,6 +656,9 @@ export function aggregateColabOneCuSeries(
     }
     if (consumed > EPSILON) {
       hasAnyConsumption = true;
+      if (acc.estimated && !slot.isFuture) {
+        hasEstimated = true;
+      }
     }
 
     totalConsumed += consumed;
@@ -724,6 +730,7 @@ export function aggregateColabOneCuSeries(
       hasAnySample,
       hasAnyConsumption,
       hasAnyBalance,
+      hasEstimated,
     },
   };
 }
@@ -964,6 +971,7 @@ export function buildColabOneCuChartLayout(options: {
         isCurrent: p.isCurrent,
         isFuture: p.isFuture,
         hasData: p.hasData,
+        estimated: p.estimated && !p.isFuture && val > EPSILON,
         topup: p.topup,
       });
       if (!p.isFuture) {
@@ -982,7 +990,7 @@ export function buildColabOneCuChartLayout(options: {
     } else if (metric === "rate") {
       if (!p.isFuture) {
         const avgVal = p.rateAvg;
-        const maxVal = p.rateMax;
+        const maxVal = Math.max(p.rateAvg, p.rateMax);
         const yAvg = valueToY(avgVal);
         const yMaxVal = valueToY(maxVal);
         primarySplinePts.push({ x: cx, y: yAvg });

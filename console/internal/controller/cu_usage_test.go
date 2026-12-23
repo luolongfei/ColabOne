@@ -164,6 +164,161 @@ func TestColabOneCUUsageStoreOfflineGaps(t *testing.T) {
 	}
 }
 
+func TestColabOneCUUsageStoreOfflineRateAnchoredAttribution(t *testing.T) {
+	t.Run("running_before_offline_stopped_on_return_anchors_forward", func(t *testing.T) {
+		dir := t.TempDir()
+		base := 1763856000.0 // exact 30m boundary
+		store := NewColabOneCUUsageStore(dir, func() float64 { return base + 30000 })
+
+		// Running at 12.0 CU/h before 6-hour offline gap, stopped on return after burning 12.0 CU (1 hour).
+		store.RecordSample("alice@example.com", base, 200.0, true, 12.0, 1)
+		store.RecordSample("alice@example.com", base+6*3600, 188.0, true, 0.0, 0)
+
+		res := store.Query(ColabOneCUUsageQuery{
+			AccountEmail: "alice@example.com",
+			LoggedIn:     true,
+			Start:        int64(base),
+			End:          int64(base) + 7*3600,
+		})
+		buckets := asMapSlice(res["buckets"])
+		// Expect only 2 estimated 30m buckets covering [base, base+3600) + 1 final return bucket at base+6*3600.
+		if len(buckets) != 3 {
+			t.Fatalf("expected 3 buckets (2 anchored active + 1 return), got %d: %v", len(buckets), buckets)
+		}
+		totalConsumed := 0.0
+		totalActive := 0.0
+		for i := 0; i < 2; i++ {
+			c, _ := asFloat(buckets[i]["consumed"])
+			act, _ := asFloat(buckets[i]["active_seconds"])
+			rAvg, _ := asFloat(buckets[i]["rate_avg"])
+			totalConsumed += c
+			totalActive += act
+			if !almostEqualCU(c, 6.0, 1e-3) {
+				t.Fatalf("bucket %d consumed = %.4f, want 6.0", i, c)
+			}
+			if !almostEqualCU(act, 1800.0, 0.5) {
+				t.Fatalf("bucket %d active_seconds = %.1f, want 1800", i, act)
+			}
+			if !almostEqualCU(rAvg, 12.0, 1e-3) {
+				t.Fatalf("bucket %d rate_avg = %.4f, want 12.0", i, rAvg)
+			}
+			if !asBool(buckets[i]["estimated"]) {
+				t.Fatalf("bucket %d expected estimated=true", i)
+			}
+		}
+		if !almostEqualCU(totalConsumed, 12.0, 1e-3) || !almostEqualCU(totalActive, 3600.0, 1.0) {
+			t.Fatalf("unexpected anchored totals: consumed=%.4f active=%.1f", totalConsumed, totalActive)
+		}
+		// Final return bucket at +6h should have 0 consumed and exact ending balance 188.0 (not estimated).
+		last := buckets[2]
+		if ts, _ := asInt(last["ts"]); int64(ts) != int64(base)+6*3600 {
+			t.Fatalf("unexpected final bucket ts=%d, want %d", ts, int64(base)+6*3600)
+		}
+		if c, _ := asFloat(last["consumed"]); c != 0 {
+			t.Fatalf("expected 0 consumed on idle return bucket, got %.4f", c)
+		}
+		if asBool(last["estimated"]) {
+			t.Fatalf("expected idle return bucket estimated=false")
+		}
+		if be, _ := asFloat(last["balance_end"]); !almostEqualCU(be, 188.0, 1e-4) {
+			t.Fatalf("expected final balance_end 188.0, got %.4f", be)
+		}
+	})
+
+	t.Run("idle_before_offline_running_on_return_anchors_backward", func(t *testing.T) {
+		dir := t.TempDir()
+		base := 1763856000.0
+		store := NewColabOneCUUsageStore(dir, func() float64 { return base + 30000 })
+
+		// Idle before 6-hour offline gap, running at 10.0 CU/h on return after burning 10.0 CU (1 hour).
+		store.RecordSample("alice@example.com", base, 200.0, true, 0.0, 0)
+		store.RecordSample("alice@example.com", base+6*3600, 190.0, true, 10.0, 1)
+
+		res := store.Query(ColabOneCUUsageQuery{
+			AccountEmail: "alice@example.com",
+			LoggedIn:     true,
+			Start:        int64(base),
+			End:          int64(base) + 7*3600,
+		})
+		buckets := asMapSlice(res["buckets"])
+		// Bucket at base (0 CU) + 2 estimated buckets [base+5h, base+6h) + final bucket at base+6h (0 CU).
+		if len(buckets) != 4 {
+			t.Fatalf("expected 4 buckets, got %d: %v", len(buckets), buckets)
+		}
+		for _, idx := range []int{1, 2} {
+			c, _ := asFloat(buckets[idx]["consumed"])
+			act, _ := asFloat(buckets[idx]["active_seconds"])
+			rAvg, _ := asFloat(buckets[idx]["rate_avg"])
+			if !almostEqualCU(c, 5.0, 1e-3) || !almostEqualCU(act, 1800.0, 0.5) || !almostEqualCU(rAvg, 10.0, 1e-3) || !asBool(buckets[idx]["estimated"]) {
+				t.Fatalf("unexpected backward-anchored bucket %d: %v", idx, buckets[idx])
+			}
+		}
+		if ts, _ := asInt(buckets[1]["ts"]); int64(ts) != int64(base)+5*3600 {
+			t.Fatalf("expected backward-anchored start bucket at +5h, got ts=%d", ts)
+		}
+	})
+
+	t.Run("unexplained_excess_consumption_falls_back_to_full_prorate", func(t *testing.T) {
+		dir := t.TempDir()
+		base := 1763856000.0
+		store := NewColabOneCUUsageStore(dir, func() float64 { return base + 30000 })
+
+		// prev.Rate=2.0 CU/h cannot explain 20.0 CU burned over a 2h offline gap (estSec=10h > 2h*1.05).
+		store.RecordSample("alice@example.com", base, 200.0, true, 2.0, 1)
+		store.RecordSample("alice@example.com", base+7200, 180.0, true, 0.0, 0)
+
+		res := store.Query(ColabOneCUUsageQuery{
+			AccountEmail: "alice@example.com",
+			LoggedIn:     true,
+			Start:        int64(base),
+			End:          int64(base) + 7200,
+		})
+		buckets := asMapSlice(res["buckets"])
+		if len(buckets) != 4 {
+			t.Fatalf("expected 4 full-gap prorated buckets, got %d", len(buckets))
+		}
+		for i, b := range buckets {
+			c, _ := asFloat(b["consumed"])
+			act, _ := asFloat(b["active_seconds"])
+			if !almostEqualCU(c, 5.0, 1e-3) || act != 0 || !asBool(b["estimated"]) {
+				t.Fatalf("bucket %d expected 5.0 CU, active=0, estimated=true, got %v", i, b)
+			}
+		}
+	})
+
+	t.Run("both_endpoints_active_caps_active_seconds_by_consumption", func(t *testing.T) {
+		dir := t.TempDir()
+		base := 1763856000.0
+		store := NewColabOneCUUsageStore(dir, func() float64 { return base + 30000 })
+
+		// Both endpoints at 10.0 CU/h across 6h gap, but only 20.0 CU consumed (implied 2h active).
+		store.RecordSample("alice@example.com", base, 200.0, true, 10.0, 1)
+		store.RecordSample("alice@example.com", base+6*3600, 180.0, true, 10.0, 1)
+
+		res := store.Query(ColabOneCUUsageQuery{
+			AccountEmail: "alice@example.com",
+			LoggedIn:     true,
+			Start:        int64(base),
+			End:          int64(base) + 6*3600,
+		})
+		buckets := asMapSlice(res["buckets"])
+		totalActive := 0.0
+		totalConsumed := 0.0
+		for _, b := range buckets {
+			act, _ := asFloat(b["active_seconds"])
+			c, _ := asFloat(b["consumed"])
+			totalActive += act
+			totalConsumed += c
+		}
+		if !almostEqualCU(totalConsumed, 20.0, 1e-3) {
+			t.Fatalf("expected 20.0 CU total, got %.4f", totalConsumed)
+		}
+		if !almostEqualCU(totalActive, 7200.0, 2.0) {
+			t.Fatalf("expected capped active_seconds ~7200s (2h), got %.1f", totalActive)
+		}
+	})
+}
+
 func TestColabOneCUUsageStoreAccountIsolationPrivacyAndPersistence(t *testing.T) {
 	dir := t.TempDir()
 	base := 1763856000.0

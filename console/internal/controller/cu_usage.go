@@ -24,6 +24,7 @@ const (
 	colabOneCUMaxBucketsPerAccount   = 20000
 	colabOneCUOnlineGapMaxSec        = 900.0   // 15 minutes
 	colabOneCUOfflineProrateMaxSec   = 86400.0 // 24 hours
+	colabOneCUOfflineRateFitTol      = 1.05    // 5% billing jitter tolerance when anchoring offline consumption by endpoint rate
 	colabOneCUFlushMinIntervalSec    = 60.0
 	colabOneCUEpsilon                = 1e-6
 	colabOneCUMaxQueryRangeSeconds   = 366 * 86400
@@ -926,20 +927,59 @@ func (s *ColabOneCUUsageStore) RecordSample(
 				diff := prev.Balance - balance
 				if diff > colabOneCUEpsilon {
 					consumedTotal = diff
+					distStart := prev.TS
+					distEnd := cleanTS
 					offlineActive := 0.0
 					offlineRate := 0.0
 					offlineMaxRate := 0.0
 					offlineMaxInst := 0
-					if prev.Rate > 0 && rate > 0 {
-						offlineActive = dt
-						offlineRate = (prev.Rate + rate) / 2.0
+
+					switch {
+					case prev.Rate > colabOneCUEpsilon && rate > colabOneCUEpsilon:
+						avgRate := (prev.Rate + rate) / 2.0
+						estSec := consumedTotal / avgRate * 3600.0
+						if estSec >= dt {
+							offlineActive = dt
+						} else if estSec > colabOneCUEpsilon {
+							// Cap active duration at consumption-implied duration when the
+							// balance drop is much smaller than avgRate*dt (the GPU was
+							// likely stopped for part of the offline gap and restarted later).
+							offlineActive = estSec
+						}
+						offlineRate = avgRate
 						offlineMaxRate = math.Max(prev.Rate, rate)
 						offlineMaxInst = maxInst
+
+					case prev.Rate > colabOneCUEpsilon && rate <= colabOneCUEpsilon:
+						// Running right before going offline, already stopped on return:
+						// anchor consumption forward from prev.TS at prev.Rate when it
+						// fits within the offline gap (plus billing jitter tolerance),
+						// instead of smearing across hours of idle offline time.
+						estSec := consumedTotal / prev.Rate * 3600.0
+						if estSec > colabOneCUEpsilon && estSec <= dt*colabOneCUOfflineRateFitTol {
+							clampedSec := math.Min(estSec, dt)
+							distEnd = prev.TS + clampedSec
+							offlineActive = clampedSec
+							offlineRate = prev.Rate
+						}
+
+					case prev.Rate <= colabOneCUEpsilon && rate > colabOneCUEpsilon:
+						// Idle before going offline, running on return:
+						// anchor consumption backward from cleanTS at current rate when
+						// it fits within the offline gap (plus billing jitter tolerance).
+						estSec := consumedTotal / rate * 3600.0
+						if estSec > colabOneCUEpsilon && estSec <= dt*colabOneCUOfflineRateFitTol {
+							clampedSec := math.Min(estSec, dt)
+							distStart = cleanTS - clampedSec
+							offlineActive = clampedSec
+							offlineRate = rate
+						}
 					}
+
 					s.distributeIntervalLocked(
 						acct,
-						prev.TS,
-						cleanTS,
+						distStart,
+						distEnd,
 						consumedTotal,
 						offlineActive,
 						offlineRate,

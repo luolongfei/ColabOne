@@ -16,11 +16,16 @@ export interface ColabOneCloseBehaviorState {
 
 /**
  * ColabOneCloseRequest asks the main window UI to prompt the user to choose
- * between quitting immediately and running in the background.
+ * between quitting immediately, running in the background, or releasing active
+ * managed GPUs before quitting.
  */
 export interface ColabOneCloseRequest {
   default_choice: string;
   can_background: boolean;
+  running_gpu_active?: boolean;
+  running_gpu_managed_count?: number;
+  running_gpu_rate?: number;
+  running_gpu_release_mode?: string;
 }
 
 export interface ColabOneCommandRequest {
@@ -712,7 +717,8 @@ export const ColabOneDesktop = {
   relaunchForUpdate: bind<[], void>("ColabOneDesktop.RelaunchForUpdate", () => []),
   /**
    * ResolveCloseRequest executes the user's decision from the close prompt
-   * ("quit" or "background") and optionally persists it as the future default.
+   * ("quit", "background", or "release_and_quit") and optionally persists
+   * "quit" or "background" as the future default.
    */
   resolveCloseRequest: bind<[string, boolean], void>("ColabOneDesktop.ResolveCloseRequest", (action: string, remember: boolean) => [action, remember]),
   /** RevokeOutputShare revokes an output gallery share link and immediately signs out its active guests and clears its password. */

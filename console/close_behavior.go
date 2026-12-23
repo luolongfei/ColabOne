@@ -12,12 +12,14 @@ import (
 	"sync"
 
 	"github.com/egoist/mygo"
+	"github.com/luolongfei/ColabOne/console/internal/controller"
 )
 
 const (
-	colabOneCloseBehaviorAsk        = "ask"
-	colabOneCloseBehaviorQuit       = "quit"
-	colabOneCloseBehaviorBackground = "background"
+	colabOneCloseBehaviorAsk          = "ask"
+	colabOneCloseBehaviorQuit         = "quit"
+	colabOneCloseBehaviorBackground   = "background"
+	colabOneCloseActionReleaseAndQuit = "release_and_quit"
 
 	colabOneCloseBehaviorFileName = "close-behavior.json"
 )
@@ -31,10 +33,15 @@ type ColabOneCloseBehaviorState struct {
 }
 
 // ColabOneCloseRequest asks the main window UI to prompt the user to choose
-// between quitting immediately and running in the background.
+// between quitting immediately, running in the background, or releasing active
+// managed GPUs before quitting.
 type ColabOneCloseRequest struct {
-	DefaultChoice string `json:"default_choice"`
-	CanBackground bool   `json:"can_background"`
+	DefaultChoice          string  `json:"default_choice"`
+	CanBackground          bool    `json:"can_background"`
+	RunningGPUActive       bool    `json:"running_gpu_active,omitempty"`
+	RunningGPUManagedCount int     `json:"running_gpu_managed_count,omitempty"`
+	RunningGPURate         float64 `json:"running_gpu_rate,omitempty"`
+	RunningGPUReleaseMode  string  `json:"running_gpu_release_mode,omitempty"`
 }
 
 // ColabOneCloseRequestEvent notifies the main window frontend to display the
@@ -72,26 +79,38 @@ func normalizeColabOneCloseAction(raw string) (string, bool) {
 		return colabOneCloseBehaviorQuit, true
 	case colabOneCloseBehaviorBackground:
 		return colabOneCloseBehaviorBackground, true
+	case colabOneCloseActionReleaseAndQuit:
+		return colabOneCloseActionReleaseAndQuit, true
 	default:
 		return "", false
 	}
 }
 
 func decideColabOneMainWindowClose(behavior string, canBackground, promptReady bool) colabOneCloseDecision {
+	return decideColabOneMainWindowCloseWithGPU(behavior, canBackground, promptReady, false)
+}
+
+func decideColabOneMainWindowCloseWithGPU(behavior string, canBackground, promptReady, runningGPUActive bool) colabOneCloseDecision {
 	norm, ok := normalizeColabOneCloseBehavior(behavior)
 	if !ok {
 		norm = colabOneCloseBehaviorAsk
 	}
 	switch norm {
 	case colabOneCloseBehaviorQuit:
+		if runningGPUActive && promptReady {
+			return colabOneCloseDecisionPrompt
+		}
 		return colabOneCloseDecisionQuit
 	case colabOneCloseBehaviorBackground:
 		if canBackground {
 			return colabOneCloseDecisionBackground
 		}
+		if runningGPUActive && promptReady {
+			return colabOneCloseDecisionPrompt
+		}
 		return colabOneCloseDecisionQuit
 	default:
-		if canBackground && promptReady {
+		if (canBackground || runningGPUActive) && promptReady {
 			return colabOneCloseDecisionPrompt
 		}
 		return colabOneCloseDecisionQuit
@@ -262,9 +281,31 @@ func (d *ColabOneDesktop) emitCloseRequest(win *mygo.Window, req ColabOneCloseRe
 	return ColabOneCloseRequestEvent.Emit(win, req)
 }
 
+func (d *ColabOneDesktop) runningGPUInfoForClose() controller.ColabOneCloseRunningGPUInfo {
+	if d.runningGPUInfoFn != nil {
+		return d.runningGPUInfoFn()
+	}
+	if d.bridge != nil {
+		return d.bridge.runningGPUInfoIfStarted()
+	}
+	return controller.ColabOneCloseRunningGPUInfo{}
+}
+
+func (d *ColabOneDesktop) releaseManagedGPUsForClose(ctx context.Context) error {
+	if d.releaseForCloseFn != nil {
+		return d.releaseForCloseFn(ctx)
+	}
+	if d.bridge != nil {
+		return d.bridge.releaseManagedGPUsForClose(ctx)
+	}
+	return nil
+}
+
 // handleMainWindowClose intercepts user-initiated main window close attempts
 // (titlebar close button, Alt+F4, Windows taskbar "Close window", macOS Cmd+W)
-// and enforces the configured close behavior. App-level quits (tray Quit,
+// and enforces the configured close behavior. When a managed GPU is actively
+// running and closing would exit the client, it prompts the user so cloud
+// billing is never abandoned unintentionally. App-level quits (tray Quit,
 // Cmd+Q, updater relaunch, OS shutdown) bypass this handler via appQuitting.
 func (d *ColabOneDesktop) handleMainWindowClose(win *mygo.Window, e *mygo.CloseEvent) {
 	if e == nil || d.appQuitting.Load() {
@@ -272,7 +313,8 @@ func (d *ColabOneDesktop) handleMainWindowClose(win *mygo.Window, e *mygo.CloseE
 	}
 	canBg := d.canRunInBackground()
 	promptReady := d.closePromptReady.Load() && !d.isStartupActive()
-	decision := decideColabOneMainWindowClose(d.currentCloseBehavior(), canBg, promptReady)
+	gpuInfo := d.runningGPUInfoForClose()
+	decision := decideColabOneMainWindowCloseWithGPU(d.currentCloseBehavior(), canBg, promptReady, gpuInfo.HasActive)
 	switch decision {
 	case colabOneCloseDecisionBackground:
 		e.PreventDefault()
@@ -286,9 +328,21 @@ func (d *ColabOneDesktop) handleMainWindowClose(win *mygo.Window, e *mygo.CloseE
 		if win != nil && !win.IsDestroyed() {
 			revealColabOneWindow(win)
 		}
+		defaultChoice := colabOneCloseBehaviorQuit
+		if gpuInfo.HasActive {
+			if canBg {
+				defaultChoice = colabOneCloseBehaviorBackground
+			} else if gpuInfo.ManagedCount > 0 {
+				defaultChoice = colabOneCloseActionReleaseAndQuit
+			}
+		}
 		err := d.emitCloseRequest(win, ColabOneCloseRequest{
-			DefaultChoice: colabOneCloseBehaviorQuit,
-			CanBackground: canBg,
+			DefaultChoice:          defaultChoice,
+			CanBackground:          canBg,
+			RunningGPUActive:       gpuInfo.HasActive,
+			RunningGPUManagedCount: gpuInfo.ManagedCount,
+			RunningGPURate:         gpuInfo.Rate,
+			RunningGPUReleaseMode:  gpuInfo.ReleaseMode,
 		})
 		if err != nil {
 			d.quitApplication()
@@ -344,7 +398,8 @@ func (d *ColabOneDesktop) SetCloseBehavior(value string) (ColabOneCloseBehaviorS
 }
 
 // ResolveCloseRequest executes the user's decision from the close prompt
-// ("quit" or "background") and optionally persists it as the future default.
+// ("quit", "background", or "release_and_quit") and optionally persists
+// "quit" or "background" as the future default.
 func (d *ColabOneDesktop) ResolveCloseRequest(action string, remember bool) error {
 	norm, ok := normalizeColabOneCloseAction(action)
 	if !ok {
@@ -352,6 +407,19 @@ func (d *ColabOneDesktop) ResolveCloseRequest(action string, remember bool) erro
 	}
 	if norm == colabOneCloseBehaviorBackground && !d.canRunInBackground() {
 		return errors.New(colabOneT("err.backgroundUnavailable"))
+	}
+	if norm == colabOneCloseActionReleaseAndQuit {
+		if !d.closeReleaseInFlight.CompareAndSwap(false, true) {
+			return nil
+		}
+		defer d.closeReleaseInFlight.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), colabOneMethodTimeout("runtime.release"))
+		defer cancel()
+		if err := d.releaseManagedGPUsForClose(ctx); err != nil {
+			return err
+		}
+		d.quitApplication()
+		return nil
 	}
 	if remember {
 		if _, err := d.SetCloseBehavior(norm); err != nil {

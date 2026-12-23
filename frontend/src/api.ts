@@ -243,7 +243,7 @@ export type {
 };
 
 export type ColabOneCloseBehavior = "ask" | "quit" | "background";
-export type ColabOneCloseAction = "quit" | "background";
+export type ColabOneCloseAction = "quit" | "background" | "release_and_quit";
 
 export async function colabOneSnapshotRaw(): Promise<string> {
   if (!isColabOneDesktopRuntime()) {
@@ -673,7 +673,10 @@ export function normalizeColabOneCloseBehavior(
 export function normalizeColabOneCloseAction(
   value: unknown,
 ): ColabOneCloseAction {
-  return value === "background" ? "background" : "quit";
+  if (value === "background" || value === "release_and_quit") {
+    return value;
+  }
+  return "quit";
 }
 
 function fallbackColabOneCloseBehaviorState(): ColabOneCloseBehaviorState {
@@ -748,6 +751,22 @@ export function colabOneOnCloseRequest(
         default_choice: normalizeColabOneCloseAction(req?.default_choice),
         can_background:
           typeof req?.can_background === "boolean" ? req.can_background : true,
+        running_gpu_active: Boolean(req?.running_gpu_active),
+        running_gpu_managed_count:
+          typeof req?.running_gpu_managed_count === "number" &&
+          Number.isFinite(req.running_gpu_managed_count)
+            ? Math.max(0, Math.floor(req.running_gpu_managed_count))
+            : 0,
+        running_gpu_rate:
+          typeof req?.running_gpu_rate === "number" &&
+          Number.isFinite(req.running_gpu_rate) &&
+          req.running_gpu_rate > 0
+            ? req.running_gpu_rate
+            : 0,
+        running_gpu_release_mode:
+          typeof req?.running_gpu_release_mode === "string"
+            ? req.running_gpu_release_mode.trim().toLowerCase()
+            : "",
       }),
     );
     return typeof unsubscribe === "function" ? unsubscribe : () => {};

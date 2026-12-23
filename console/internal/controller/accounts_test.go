@@ -506,3 +506,30 @@ func TestColabOneControllerCancelGoogleLogin(t *testing.T) {
 		t.Fatal("timed out waiting for subsequent auth.colab.auto")
 	}
 }
+
+func TestColabOneControllerRunningGPUInfoAndReleaseManagedForClose(t *testing.T) {
+	h := newTestHarness(t, true)
+	ctx := context.Background()
+
+	// Seed a running managed session + billing telemetry + never release mode.
+	h.provider.addManagedSession("ep-close-1", "G4", "STANDARD", true)
+	h.ctrl.mu.Lock()
+	h.ctrl.data["runtime"] = map[string]any{"state": "ready", "id": "ep-close-1"}
+	h.ctrl.data["account"] = map[string]any{"logged_in": true, "rate": 12.35}
+	h.ctrl.data["settings"] = map[string]any{"release_mode": "never"}
+	h.ctrl.mu.Unlock()
+
+	info := h.ctrl.RunningGPUInfoForClose()
+	if !info.HasActive || info.ManagedCount != 1 || info.Rate != 12.35 || info.ReleaseMode != "never" {
+		t.Fatalf("unexpected RunningGPUInfoForClose: %+v", info)
+	}
+
+	if err := h.ctrl.ReleaseManagedForClose(ctx); err != nil {
+		t.Fatalf("ReleaseManagedForClose failed: %v", err)
+	}
+
+	after := h.ctrl.RunningGPUInfoForClose()
+	if after.HasActive || after.ManagedCount != 0 {
+		t.Fatalf("expected no active GPU after ReleaseManagedForClose, got %+v", after)
+	}
+}

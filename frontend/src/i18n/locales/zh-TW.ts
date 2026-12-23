@@ -398,8 +398,12 @@ export const zhTWMessages: ColabOneMessages = {
   "cuUsage.tooltipCurrentTag": "目前時段",
   "cuUsage.tooltipFutureTag": "未到來",
   "cuUsage.tooltipEstimatedTag": "含離線均攤",
+  "cuUsage.tooltipEstimatedInferredTag": "離線推算",
+  "cuUsage.tooltipEstimatedInferredHint": "離線期間依速率與餘額差值推算，非即時取樣",
+  "cuUsage.tooltipEstimatedProratedHint": "離線期間依餘額差值均攤，不代表該時段即時計費",
   "cuUsage.tooltipDrillHint": "點擊檢視當天 24 小時明細",
   "cuUsage.legendBarConsumed": "時段消耗 (CU)",
+  "cuUsage.legendBarEstimated": "離線推算",
   "cuUsage.legendTrendLine": "消耗走勢",
   "cuUsage.legendRateAvg": "平均速率 (CU/小時)",
   "cuUsage.legendRatePeak": "峰值速率",
@@ -3014,12 +3018,33 @@ export const zhTWMessages: ColabOneMessages = {
   "close.optionBackgroundDesc":
     "隱藏主視窗並最小化至系統匣，隨時點擊系統匣圖示即可重新開啟。",
   "close.defaultTag": "預設",
+  "close.recommendedTag": "推薦",
+  "close.runningGpuAlertWithRate":
+    "目前有 {count} 台雲端 GPU 正在執行（{rate} CU/小時）。直接結束用戶端不會停止雲端計費，且離線期間無法即時統計消耗。",
+  "close.runningGpuAlertNoRate":
+    "目前有 {count} 台雲端 GPU 正在執行。直接結束用戶端不會停止雲端計費，且離線期間無法即時統計消耗。",
+  "close.runningGpuAlertStarting":
+    "目前有雲端 GPU 正在啟動或執行中。直接結束用戶端不會停止雲端計費。",
+  "close.runningGpuNeverReleaseNote":
+    "目前自動釋放策略為「從不自動釋放」，結束後執行個體將在雲端持續計費，直到 Colab 逾時回收。",
+  "close.optionBackgroundMonitorTitle": "最小化至系統匣繼續監控",
+  "close.optionBackgroundMonitorDesc":
+    "保持用戶端在背景持續監控 GPU 狀態、自動釋放與即時 CU 統計，隨時點擊系統匣圖示即可恢復視窗。",
+  "close.optionReleaseAndQuitTitle": "釋放 GPU 後再結束",
+  "close.optionReleaseAndQuitDesc":
+    "先安全停止並釋放本用戶端管理的雲端 GPU，確認釋放完成後再結束軟體，避免繼續扣費。",
+  "close.optionQuitOnlyTitle": "僅結束用戶端（保持雲端執行）",
+  "close.optionQuitOnlyDesc":
+    "僅關閉本機軟體，雲端 GPU 將繼續執行並計費。",
   "close.activeOpWarning":
     "目前有正在執行的本機操作（如啟動／釋放 GPU 或用戶端更新）。直接結束會中斷本機進度，選擇「背景執行」可保持其繼續進行。",
   "close.rememberLabel": "記住我的選擇，下次不再提示",
   "close.rememberHint": "後續可隨時於「設定 / 本機」中修改。",
   "close.confirmQuitBtn": "直接結束",
+  "close.confirmQuitOnlyBtn": "僅結束用戶端",
   "close.confirmBackgroundBtn": "背景執行",
+  "close.confirmReleaseAndQuitBtn": "釋放 GPU 並結束",
+  "close.confirmReleaseAndQuitLoadingBtn": "正在釋放 GPU…",
 
   // One-Click Migration (Export / Import)
   "settings.sectionMigration": "資料與遷移",
