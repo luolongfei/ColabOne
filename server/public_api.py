@@ -1312,13 +1312,24 @@ class ColabOnePublicGateway:
         target_model = internal_model or getattr(self.runtime, "loaded", None) or ""
         ctx_tokens = self._active_context_length(target_model)
         raw_pool = eng.get("kv_pool_tokens")
-        kv_pool_tokens = (
+        base_kv_pool = (
             max(ctx_tokens, int(raw_pool))
             if isinstance(raw_pool, int) and raw_pool >= 512
             else ctx_tokens
         )
         engine_id = str(eng.get("id") or "").strip().lower()
-        enforce_kv_budget = engine_id == "llama_cpp" and max_slots > 1
+        kv_per_slot_dedicated = bool(eng.get("kv_per_slot_dedicated", False))
+        # DeepSeek-V4 / V4.1 on llama.cpp allocates an independent `ctx_tokens` KV stream per
+        # parallel slot (not a shared unified pool), so concurrent long prompts must NOT be
+        # artificially queued against a single-slot KV token budget.
+        kv_pool_tokens = (
+            base_kv_pool * max_slots
+            if (kv_per_slot_dedicated and max_slots > 1)
+            else base_kv_pool
+        )
+        enforce_kv_budget = (
+            engine_id == "llama_cpp" and max_slots > 1 and not kv_per_slot_dedicated
+        )
         return max_slots, kv_pool_tokens, enforce_kv_budget
 
     def _scheduler_limits_snapshot(self, internal_model: str = "") -> tuple[int, int, bool]:

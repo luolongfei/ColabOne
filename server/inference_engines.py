@@ -2246,6 +2246,10 @@ class ColabOneLlamaCppAdapter:
         needs_hybrid, raw_plans = runtime._build_llama_load_plans(
             binary, model, model_path, dict(gpu)
         )
+        rec_tuning = recommendation.get("tuning") if isinstance(recommendation, Mapping) else {}
+        kv_per_slot_dedicated = bool(
+            (rec_tuning or {}).get("llama_kv_per_slot_dedicated", False)
+        )
         plans: list[ColabOneEngineLaunchPlan] = []
         for label, args in raw_plans:
             plan_ctx = runtime._plan_context_length(args, model.context_length)
@@ -2292,6 +2296,7 @@ class ColabOneLlamaCppAdapter:
                     kv_pool_tokens=plan_ctx,
                     ubatch_size=ubatch_size,
                     needs_hybrid=needs_hybrid,
+                    extra={"kv_per_slot_dedicated": kv_per_slot_dedicated},
                 )
             )
         return needs_hybrid, plans

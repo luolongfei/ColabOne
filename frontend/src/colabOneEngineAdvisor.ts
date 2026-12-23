@@ -23,6 +23,7 @@ export interface ColabOneEngineWarningAction {
   speculative_mode?: ColabOneSpeculativeChoice;
   kv_cache_mode?: ColabOneKvCacheChoice;
   context_length?: number;
+  parallel_slots?: number;
 }
 
 export interface ColabOneEngineWarning {
@@ -33,7 +34,8 @@ export interface ColabOneEngineWarning {
     | "seppia_ple_ram_pressure"
     | "seppia_dflash2_offload_thrash"
     | "seppia_kv_starves_moe_cache"
-    | "llama_mtp_offload_thrash";
+    | "llama_mtp_offload_thrash"
+    | "llama_parallel_kv_overflow";
   severity: "warning" | "error";
   message: string;
   action?: ColabOneEngineWarningAction;
@@ -72,6 +74,7 @@ export interface ColabOneEngineRecommendation {
     llama_ubatch_size: number;
     llama_parallel_slots: number;
     llama_kv_pool_tokens: number;
+    llama_kv_per_slot_dedicated: boolean;
     llama_mtp_draft_n: number;
     seppia_embed_host: boolean;
     seppia_max_batch: number;
@@ -614,7 +617,10 @@ function estimateKvMib(
   if (["qwen4-35b-a3b", "qwen4", "inkling-2-mini"].includes(arch)) {
     bf16Per8k = 165;
     constStateMib = 32;
-  } else if (["qwen3.8", "deepseek-v4", "deepseek-v3", "glm-5"].includes(arch)) {
+  } else if (arch === "deepseek-v4") {
+    bf16Per8k = 70;
+    constStateMib = 64;
+  } else if (["qwen3.8", "deepseek-v3", "glm-5"].includes(arch)) {
     bf16Per8k = 280;
     constStateMib = 32;
   } else if (arch === "gemma-4") {
@@ -677,19 +683,46 @@ function computeLlamaMoeCacheMib(
   primaryMib: number,
   kvMib: number,
   moeResidency = 1.0,
+  hostRamHeadroomMib: number | null = null,
 ): number {
   if (vramFreeMib <= 0 || primaryMib <= 0) return 0;
   if (primaryMib * 1.06 + kvMib + 1280 <= vramFreeMib) return 0;
   const roundGib = (mib: number) => Math.max(1024, Math.round(mib / 1024) * 1024);
-  if (vramTotalMib >= 90000) return Math.min(24576, Math.max(12288, roundGib(vramFreeMib * 0.28)));
-  if (vramTotalMib >= 75000) return Math.min(20480, Math.max(12288, roundGib(vramFreeMib * 0.25)));
-  if (vramTotalMib >= 36000) return Math.min(8192, Math.max(6144, roundGib(vramFreeMib * 0.22)));
-  if (vramTotalMib >= 20000) {
-    if (moeResidency < 0.65) return 2048;
-    return Math.min(4096, Math.max(3072, roundGib(vramFreeMib * 0.18)));
+  const vramAfterKvMib = Math.max(0, vramFreeMib - Math.max(0, kvMib - 2048));
+  let cacheMib = 0;
+  if (vramTotalMib >= 90000) {
+    cacheMib =
+      vramAfterKvMib < 24576
+        ? vramAfterKvMib >= 12288
+          ? roundGib(vramAfterKvMib * 0.25)
+          : 0
+        : Math.min(24576, Math.max(8192, roundGib(vramAfterKvMib * 0.28)));
+  } else if (vramTotalMib >= 75000) {
+    cacheMib =
+      vramAfterKvMib < 20480
+        ? vramAfterKvMib >= 12288
+          ? roundGib(vramAfterKvMib * 0.22)
+          : 0
+        : Math.min(20480, Math.max(8192, roundGib(vramAfterKvMib * 0.25)));
+  } else if (vramTotalMib >= 36000) {
+    cacheMib =
+      vramAfterKvMib < 12288
+        ? 0
+        : Math.min(8192, Math.max(4096, roundGib(vramAfterKvMib * 0.22)));
+  } else if (vramTotalMib >= 20000) {
+    cacheMib =
+      moeResidency < 0.65
+        ? 2048
+        : Math.min(4096, Math.max(2048, roundGib(vramAfterKvMib * 0.18)));
+  } else if (vramTotalMib >= 12000) {
+    cacheMib = 1536;
   }
-  if (vramTotalMib >= 12000) return 1536;
-  return 0;
+  if (cacheMib > 0 && hostRamHeadroomMib !== null) {
+    if (hostRamHeadroomMib < 2048) return 0;
+    const ramCapMib = Math.max(1024, Math.floor(hostRamHeadroomMib / 1024) * 1024);
+    cacheMib = Math.min(cacheMib, ramCapMib);
+  }
+  return cacheMib;
 }
 
 function formatCtxLabel(ctx: number): string {
@@ -1171,16 +1204,190 @@ export function recommendColabOneInferencePlan(
   const effectiveEngineAvailable = Boolean(okMap[effectiveEngine]);
 
   const runtimeOverheadMib = estimateRuntimeOverheadMib(primaryMib);
-  const estBaseKvMib = estimateKvMib(profile, Math.min(ctx, 32768), "q8_0");
+  const kvPerSlotDedicated =
+    effectiveEngine === "llama_cpp" && profile.arch_family === "deepseek-v4";
+  const engineMaxParallelMap: Record<ColabOneConcreteEngine, number> = {
+    sglang: 64,
+    seppia: 64,
+    llama_cpp: 32,
+    strata: 1,
+  };
+  const engineMaxParallelSlots = engineMaxParallelMap[effectiveEngine];
+  let recommendedParallelSlots = 1;
+  let effectiveParallelSlots = 1;
+  let prelimDsv4FullVram = false;
+  if (kvPerSlotDedicated) {
+    const prelimKvMode: Exclude<ColabOneKvCacheChoice, "auto"> =
+      reqKv === "bf16"
+        ? "bf16"
+        : reqKv === "q4_0" || reqKv === "seal3" || reqKv === "seal2"
+          ? "q4_0"
+          : "q8_0";
+    const prelimSingleKvMib = estimateKvMib(profile, ctx, prelimKvMode);
+    const prelimEstVramMib =
+      primaryMib > 0 ? Math.round(primaryMib) + prelimSingleKvMib + runtimeOverheadMib : 0;
+    prelimDsv4FullVram =
+      vramFreeMib > 0 && prelimEstVramMib > 0 && prelimEstVramMib <= vramFreeMib;
+    const prelimSpareVramMib =
+      usableVramMib > 0 ? Math.max(0, usableVramMib - prelimEstVramMib) : 0;
+    if (prelimDsv4FullVram) {
+      let baseLlamaRec = 2;
+      if (vramTotalMib >= 75000) {
+        baseLlamaRec =
+          prelimSpareVramMib >= 28000
+            ? 16
+            : prelimSpareVramMib >= 12000
+              ? 8
+              : 4;
+      } else if (vramTotalMib >= 36000) {
+        baseLlamaRec = prelimSpareVramMib >= 12000 ? 8 : 4;
+      } else if (vramTotalMib >= 20000) {
+        baseLlamaRec = prelimSpareVramMib >= 4000 ? 4 : 2;
+      }
+      if (vramFreeMib > 0) {
+        const dsv4PlanKvMode =
+          reqKv === "auto" || reqKv === "q8_0" || reqKv === "seal4"
+            ? "q8_0"
+            : reqKv === "bf16"
+              ? "bf16"
+              : "q4_0";
+        const dsv4UnitKv = Math.max(1, estimateKvMib(profile, ctx, dsv4PlanKvMode));
+        const dsv4VramCap = Math.max(
+          0,
+          usableVramMib - primaryMib - runtimeOverheadMib - 6144,
+        );
+        const maxSafeDsv4 = Math.max(1, Math.floor(dsv4VramCap / dsv4UnitKv));
+        recommendedParallelSlots = Math.max(1, Math.min(baseLlamaRec, maxSafeDsv4));
+      } else {
+        recommendedParallelSlots = baseLlamaRec;
+      }
+    } else if (vramFreeMib > 0) {
+      const dsv4PlanKvMode =
+        reqKv === "auto" || reqKv === "q4_0" || reqKv === "seal3" || reqKv === "seal2"
+          ? "q4_0"
+          : reqKv === "bf16"
+            ? "bf16"
+            : "q8_0";
+      const dsv4UnitKv = Math.max(1, estimateKvMib(profile, ctx, dsv4PlanKvMode));
+      const dsv4VramCap = usableVramMib * 0.28;
+      let dsv4SafeKvBudget = dsv4VramCap;
+      if (effHostRamMib > 0) {
+        const baseSpillZeroKv = Math.max(0, primaryMib + runtimeOverheadMib - vramFreeMib);
+        const dsv4RamCap = Math.max(
+          0,
+          effHostRamMib - pleMib - 10240 - baseSpillZeroKv,
+        );
+        dsv4SafeKvBudget = Math.min(dsv4VramCap, dsv4RamCap);
+      }
+      const maxSafeDsv4 = Math.max(1, Math.floor(dsv4SafeKvBudget / dsv4UnitKv));
+      const tierCap =
+        vramTotalMib >= 75000
+          ? 6
+          : vramTotalMib >= 36000
+            ? 3
+            : vramTotalMib >= 20000
+              ? 2
+              : 1;
+      recommendedParallelSlots = Math.max(1, Math.min(tierCap, maxSafeDsv4));
+    } else {
+      recommendedParallelSlots =
+        vramTotalMib >= 75000
+          ? 4
+          : vramTotalMib >= 36000
+            ? 3
+            : vramTotalMib >= 20000
+              ? 2
+              : 1;
+    }
+    effectiveParallelSlots =
+      reqParallel > 0
+        ? Math.max(1, Math.min(engineMaxParallelSlots, reqParallel))
+        : recommendedParallelSlots;
+  }
+  const kvStreamMultiplier = kvPerSlotDedicated ? effectiveParallelSlots : 1;
+
+  const prelimDrafterVramMib =
+    (effectiveEngine === "seppia" || effectiveEngine === "sglang") &&
+    (reqSpec === "auto" || reqSpec === "dflash2") &&
+    profile.dflash2_drafter_id &&
+    (effectiveEngine === "sglang" || vramFreeMib <= 0 || seppiaFullVramWithDflash2)
+      ? 760
+      : 0;
+  let headroomMib = Math.max(
+    0,
+    vramFreeMib - primaryMib - prelimDrafterVramMib - runtimeOverheadMib,
+  );
+
+  const resolveKvForCtx = (targetCtx: number): Exclude<ColabOneKvCacheChoice, "auto"> => {
+    if (reqKv !== "auto") {
+      if (
+        (effectiveEngine === "llama_cpp" || effectiveEngine === "strata") &&
+        (reqKv === "seal4" || reqKv === "seal3" || reqKv === "seal2")
+      ) {
+        return reqKv === "seal4" ? "q8_0" : "q4_0";
+      }
+      if (effectiveEngine === "sglang" && (reqKv === "seal4" || reqKv === "seal3" || reqKv === "seal2" || reqKv === "q4_0")) {
+        return "q8_0";
+      }
+      return reqKv;
+    }
+    if (effectiveEngine === "seppia") {
+      const bf16Need = estimateKvMib(profile, targetCtx, "bf16");
+      const q8Need = estimateKvMib(profile, targetCtx, "q8_0");
+      const seal4Need = estimateKvMib(profile, targetCtx, "seal4");
+      const seal3Need = estimateKvMib(profile, targetCtx, "seal3");
+      if (headroomMib >= bf16Need + 512 && targetCtx <= 65536) return "bf16";
+      if (headroomMib >= q8Need + 512 && targetCtx <= 262144) return "q8_0";
+      if (headroomMib >= seal4Need || targetCtx <= 262144) return "seal4";
+      if (headroomMib >= seal3Need || targetCtx <= 524288) return "seal3";
+      return "seal2";
+    }
+    if (effectiveEngine === "strata") {
+      const bf16Need = estimateKvMib(profile, targetCtx, "bf16");
+      const q8Need = estimateKvMib(profile, targetCtx, "q8_0");
+      if (headroomMib >= bf16Need && targetCtx <= 65536) return "bf16";
+      if (headroomMib >= q8Need || targetCtx <= 262144) return "q8_0";
+      return "q4_0";
+    }
+    if (effectiveEngine === "sglang") {
+      const bf16Need = estimateKvMib(profile, targetCtx, "bf16");
+      return headroomMib >= bf16Need || capMaj < 8 || (capMaj === 8 && capMin < 9) ? "bf16" : "q8_0";
+    }
+    const q8NeedSingle = estimateKvMib(profile, targetCtx, "q8_0");
+    if (kvPerSlotDedicated) {
+      const q8TotalNeed = q8NeedSingle * kvStreamMultiplier;
+      if (vramFreeMib > 0) {
+        const kvComfortMib = prelimDsv4FullVram
+          ? Math.max(4096, usableVramMib - primaryMib - runtimeOverheadMib - 6144)
+          : Math.max(4096, Math.min(14336, usableVramMib * 0.16));
+        if (q8TotalNeed > kvComfortMib) return "q4_0";
+      }
+      return "q8_0";
+    }
+    if (
+      !profile.is_mla &&
+      (targetCtx >= 262144 || (vramFreeMib > 0 && headroomMib < q8NeedSingle && targetCtx >= 131072))
+    ) {
+      return "q4_0";
+    }
+    return "q8_0";
+  };
+
+  const effectiveKv = resolveKvForCtx(ctx);
+  const perStreamKvMib = estimateKvMib(profile, ctx, effectiveKv);
+  const kvMib = perStreamKvMib * kvStreamMultiplier;
+  const baseKv8kMib = estimateKvMib(profile, 8192, resolveKvForCtx(8192)) * kvStreamMultiplier;
+  const kvDeltaFrom8kMib = ctx > 8192 ? Math.max(0, kvMib - baseKv8kMib) : 0;
+
   const genericMoeResidency =
     vramFreeMib > 0 && moeTotalMib > 0
-      ? primaryMib + estBaseKvMib + runtimeOverheadMib <= vramFreeMib
+      ? primaryMib + kvMib + runtimeOverheadMib <= vramFreeMib
         ? 1.0
         : Math.min(
             1.0,
             Math.max(
               0,
-              vramFreeMib - denseNonExpertMib - estBaseKvMib - runtimeOverheadMib,
+              vramFreeMib - denseNonExpertMib - kvMib - runtimeOverheadMib,
             ) / moeTotalMib,
           )
       : 1.0;
@@ -1238,57 +1445,7 @@ export function recommendColabOneInferencePlan(
   }
 
   const drafterVramMib = effectiveSpec === "dflash2" ? 760 : 0;
-  const headroomMib = Math.max(0, vramFreeMib - primaryMib - drafterVramMib - runtimeOverheadMib);
-
-  const resolveKvForCtx = (targetCtx: number): Exclude<ColabOneKvCacheChoice, "auto"> => {
-    if (reqKv !== "auto") {
-      if (
-        (effectiveEngine === "llama_cpp" || effectiveEngine === "strata") &&
-        (reqKv === "seal4" || reqKv === "seal3" || reqKv === "seal2")
-      ) {
-        return reqKv === "seal4" ? "q8_0" : "q4_0";
-      }
-      if (effectiveEngine === "sglang" && (reqKv === "seal4" || reqKv === "seal3" || reqKv === "seal2" || reqKv === "q4_0")) {
-        return "q8_0";
-      }
-      return reqKv;
-    }
-    if (effectiveEngine === "seppia") {
-      const bf16Need = estimateKvMib(profile, targetCtx, "bf16");
-      const q8Need = estimateKvMib(profile, targetCtx, "q8_0");
-      const seal4Need = estimateKvMib(profile, targetCtx, "seal4");
-      const seal3Need = estimateKvMib(profile, targetCtx, "seal3");
-      if (headroomMib >= bf16Need + 512 && targetCtx <= 65536) return "bf16";
-      if (headroomMib >= q8Need + 512 && targetCtx <= 262144) return "q8_0";
-      if (headroomMib >= seal4Need || targetCtx <= 262144) return "seal4";
-      if (headroomMib >= seal3Need || targetCtx <= 524288) return "seal3";
-      return "seal2";
-    }
-    if (effectiveEngine === "strata") {
-      const bf16Need = estimateKvMib(profile, targetCtx, "bf16");
-      const q8Need = estimateKvMib(profile, targetCtx, "q8_0");
-      if (headroomMib >= bf16Need && targetCtx <= 65536) return "bf16";
-      if (headroomMib >= q8Need || targetCtx <= 262144) return "q8_0";
-      return "q4_0";
-    }
-    if (effectiveEngine === "sglang") {
-      const bf16Need = estimateKvMib(profile, targetCtx, "bf16");
-      return headroomMib >= bf16Need || capMaj < 8 || (capMaj === 8 && capMin < 9) ? "bf16" : "q8_0";
-    }
-    const q8Need = estimateKvMib(profile, targetCtx, "q8_0");
-    if (
-      !profile.is_mla &&
-      (targetCtx >= 262144 || (vramFreeMib > 0 && headroomMib < q8Need && targetCtx >= 131072))
-    ) {
-      return "q4_0";
-    }
-    return "q8_0";
-  };
-
-  const effectiveKv = resolveKvForCtx(ctx);
-  const kvMib = estimateKvMib(profile, ctx, effectiveKv);
-  const baseKv8kMib = estimateKvMib(profile, 8192, resolveKvForCtx(8192));
-  const kvDeltaFrom8kMib = ctx > 8192 ? Math.max(0, kvMib - baseKv8kMib) : 0;
+  headroomMib = Math.max(0, vramFreeMib - primaryMib - drafterVramMib - runtimeOverheadMib);
   const activeWeightMib = Math.round(primaryMib);
   const hostPleMib = Math.round(pleMib);
   const estimatedVramMib =
@@ -1326,9 +1483,30 @@ export function recommendColabOneInferencePlan(
   const moeResidencyPct = Math.round(Math.max(0, Math.min(1, effectiveMoeResidency)) * 100);
   const pinnedMoeMib =
     effectiveEngine !== "seppia" || fullVram ? 0 : Math.round(moeTotalMib);
-  const llamaSpillMib =
+  const baseLlamaSpillMib =
     vramFreeMib > 0 && estimatedVramMib > 0
       ? Math.max(0, estimatedVramMib - vramFreeMib)
+      : 0;
+  const moeCacheRamCapMib =
+    effHostRamMib > 0 &&
+    pleMib > 0 &&
+    baseLlamaSpillMib + pleMib + 4096 < effHostRamMib
+      ? effHostRamMib - baseLlamaSpillMib - pleMib - 4096
+      : null;
+  const moeCacheMib =
+    effectiveEngine === "llama_cpp" && profile.is_moe && !fullVram
+      ? computeLlamaMoeCacheMib(
+          vramTotalMib,
+          vramFreeMib,
+          primaryMib,
+          kvMib,
+          effectiveMoeResidency,
+          moeCacheRamCapMib,
+        )
+      : 0;
+  const llamaSpillMib =
+    vramFreeMib > 0 && estimatedVramMib > 0
+      ? Math.max(0, estimatedVramMib + moeCacheMib - vramFreeMib)
       : 0;
   const llamaHostRamFits =
     effHostRamMib <= 0
@@ -1354,10 +1532,6 @@ export function recommendColabOneInferencePlan(
     drafterVramMib,
     effectiveKv,
   );
-  const moeCacheMib =
-    effectiveEngine === "llama_cpp" && profile.is_moe && !fullVram
-      ? computeLlamaMoeCacheMib(vramTotalMib, vramFreeMib, primaryMib, kvMib, effectiveMoeResidency)
-      : 0;
 
   let recommendedCtx = 8192;
   if (effectiveEngine === "seppia") {
@@ -1562,6 +1736,151 @@ export function recommendColabOneInferencePlan(
     warnings.push(llamaWarn);
   }
 
+  if (!kvPerSlotDedicated) {
+    const spareForConcurrencyMib =
+      usableVramMib > 0 ? Math.max(0, usableVramMib - estimatedVramMib) : 0;
+    if (effectiveEngine === "sglang") {
+      if (vramTotalMib >= 75000) {
+        recommendedParallelSlots =
+          spareForConcurrencyMib >= 30000
+            ? 32
+            : spareForConcurrencyMib >= 14000
+              ? 16
+              : 8;
+      } else if (vramTotalMib >= 36000) {
+        recommendedParallelSlots = spareForConcurrencyMib >= 12000 ? 16 : 8;
+      } else if (vramTotalMib >= 20000) {
+        recommendedParallelSlots = spareForConcurrencyMib >= 4000 ? 8 : 4;
+      } else {
+        recommendedParallelSlots = 4;
+      }
+    } else if (effectiveEngine === "seppia") {
+      if (fullVram) {
+        if (vramTotalMib >= 75000) {
+          recommendedParallelSlots = spareForConcurrencyMib >= 24000 ? 16 : 8;
+        } else if (vramTotalMib >= 36000) {
+          recommendedParallelSlots = spareForConcurrencyMib >= 10000 ? 8 : 4;
+        } else {
+          recommendedParallelSlots = 4;
+        }
+      } else {
+        recommendedParallelSlots =
+          vramTotalMib >= 75000 ? 4 : vramTotalMib >= 20000 ? 2 : 1;
+      }
+    } else if (effectiveEngine === "strata") {
+      recommendedParallelSlots = 1;
+    } else {
+      if (fullVram) {
+        if (vramTotalMib >= 75000) {
+          recommendedParallelSlots =
+            spareForConcurrencyMib >= 28000
+              ? 16
+              : spareForConcurrencyMib >= 12000
+                ? 8
+                : 4;
+        } else if (vramTotalMib >= 36000) {
+          recommendedParallelSlots = spareForConcurrencyMib >= 12000 ? 8 : 4;
+        } else if (vramTotalMib >= 20000) {
+          recommendedParallelSlots = spareForConcurrencyMib >= 4000 ? 4 : 2;
+        } else {
+          recommendedParallelSlots = 2;
+        }
+      } else {
+        recommendedParallelSlots =
+          vramTotalMib >= 75000
+            ? 4
+            : vramTotalMib >= 36000
+              ? 3
+              : vramTotalMib >= 20000
+                ? 2
+                : 1;
+      }
+    }
+    effectiveParallelSlots =
+      reqParallel > 0
+        ? Math.max(1, Math.min(engineMaxParallelSlots, reqParallel))
+        : recommendedParallelSlots;
+  }
+
+  if (
+    effectiveEngineAvailable &&
+    effectiveEngine === "llama_cpp" &&
+    kvPerSlotDedicated &&
+    effectiveParallelSlots > 1 &&
+    vramFreeMib > 0 &&
+    primaryMib > 0
+  ) {
+    const kvVramHeavy =
+      (!fullVram || estimatedVramMib > usableVramMib) && kvMib >= usableVramMib * 0.28;
+    const ramOverflowFromKv = !fullVram && !llamaHostRamFits && kvMib >= 4096;
+    if (kvVramHeavy || ramOverflowFromKv) {
+      const ctxLbl = formatCtxLabel(ctx);
+      const q4UnitKv = estimateKvMib(profile, ctx, "q4_0");
+      const q4CurSlotsKv = q4UnitKv * kvStreamMultiplier;
+      const q4FixesCurSlots =
+        effectiveKv !== "q4_0" &&
+        q4CurSlotsKv < usableVramMib * 0.28 &&
+        (effHostRamMib <= 0 ||
+          Math.max(0, primaryMib + q4CurSlotsKv + runtimeOverheadMib - vramFreeMib) +
+            pleMib +
+            6144 <=
+            effHostRamMib);
+      const unitForSafe = reqKv === "auto" || reqKv === "q4_0" ? q4UnitKv : perStreamKvMib;
+      let safeSlots = 1;
+      for (const candSlots of [8, 6, 4, 2, 1]) {
+        if (candSlots >= effectiveParallelSlots) continue;
+        const candKv = unitForSafe * candSlots;
+        const candSpill = Math.max(0, primaryMib + candKv + runtimeOverheadMib - vramFreeMib);
+        const candRamOk =
+          effHostRamMib <= 0 || candSpill + pleMib + 6144 <= effHostRamMib;
+        if (candKv < usableVramMib * 0.28 && candRamOk) {
+          safeSlots = candSlots;
+          break;
+        }
+      }
+      const parallelWarn: ColabOneEngineWarning = {
+        code: "llama_parallel_kv_overflow",
+        severity: "warning",
+        message: t("models.engineWarnLlamaDsv4ParallelKvOverflow", {
+          slots: effectiveParallelSlots,
+          ctx: ctxLbl,
+          kv: effectiveKv.toUpperCase(),
+          kvGb: (kvMib / 1024).toFixed(1),
+        }),
+      };
+      if (q4FixesCurSlots) {
+        parallelWarn.action = {
+          label: t("models.engineWarnActionUseQ4"),
+          kv_cache_mode: "q4_0",
+        };
+        if (safeSlots < effectiveParallelSlots) {
+          parallelWarn.secondary_action = {
+            label: t("models.engineWarnActionLowerParallel", { slots: safeSlots }),
+            parallel_slots: safeSlots,
+          };
+        }
+      } else {
+        parallelWarn.action = {
+          label: t("models.engineWarnActionSetSafeParallel", { slots: safeSlots }),
+          parallel_slots: safeSlots,
+        };
+        if (effectiveKv !== "q4_0" && q4UnitKv < perStreamKvMib) {
+          parallelWarn.secondary_action = {
+            label: t("models.engineWarnActionUseQ4"),
+            kv_cache_mode: "q4_0",
+          };
+        } else if (ctx > 262144) {
+          const nextCtx = ctx > 524288 ? 524288 : 262144;
+          parallelWarn.secondary_action = {
+            label: t("models.engineWarnActionShrinkCtx", { ctx: formatCtxLabel(nextCtx) }),
+            context_length: nextCtx,
+          };
+        }
+      }
+      warnings.push(parallelWarn);
+    }
+  }
+
   const nameUp = gpuName.toUpperCase();
   const isHopperGpu = (capMaj === 9 && capMin === 0) || /H100|H200/.test(nameUp);
   const isBlackwellGpu = capMaj >= 10 || /PRO\s*6000|\bG4\b/.test(nameUp);
@@ -1598,82 +1917,12 @@ export function recommendColabOneInferencePlan(
       : vramTotalMib >= 36000
         ? 8192
         : 4096;
-  const engineMaxParallelMap: Record<ColabOneConcreteEngine, number> = {
-    sglang: 64,
-    seppia: 64,
-    llama_cpp: 32,
-    strata: 1,
-  };
-  const engineMaxParallelSlots = engineMaxParallelMap[effectiveEngine];
-  const spareForConcurrencyMib =
-    usableVramMib > 0 ? Math.max(0, usableVramMib - estimatedVramMib) : 0;
-  let recommendedParallelSlots = 1;
-  if (effectiveEngine === "sglang") {
-    if (vramTotalMib >= 75000) {
-      recommendedParallelSlots =
-        spareForConcurrencyMib >= 30000
-          ? 32
-          : spareForConcurrencyMib >= 14000
-            ? 16
-            : 8;
-    } else if (vramTotalMib >= 36000) {
-      recommendedParallelSlots = spareForConcurrencyMib >= 12000 ? 16 : 8;
-    } else if (vramTotalMib >= 20000) {
-      recommendedParallelSlots = spareForConcurrencyMib >= 4000 ? 8 : 4;
-    } else {
-      recommendedParallelSlots = 4;
-    }
-  } else if (effectiveEngine === "seppia") {
-    if (fullVram) {
-      if (vramTotalMib >= 75000) {
-        recommendedParallelSlots = spareForConcurrencyMib >= 24000 ? 16 : 8;
-      } else if (vramTotalMib >= 36000) {
-        recommendedParallelSlots = spareForConcurrencyMib >= 10000 ? 8 : 4;
-      } else {
-        recommendedParallelSlots = 4;
-      }
-    } else {
-      recommendedParallelSlots =
-        vramTotalMib >= 75000 ? 4 : vramTotalMib >= 20000 ? 2 : 1;
-    }
-  } else if (effectiveEngine === "strata") {
-    recommendedParallelSlots = 1;
-  } else {
-    if (fullVram) {
-      if (vramTotalMib >= 75000) {
-        recommendedParallelSlots =
-          spareForConcurrencyMib >= 28000
-            ? 16
-            : spareForConcurrencyMib >= 12000
-              ? 8
-              : 4;
-      } else if (vramTotalMib >= 36000) {
-        recommendedParallelSlots = spareForConcurrencyMib >= 12000 ? 8 : 4;
-      } else if (vramTotalMib >= 20000) {
-        recommendedParallelSlots = spareForConcurrencyMib >= 4000 ? 4 : 2;
-      } else {
-        recommendedParallelSlots = 2;
-      }
-    } else {
-      recommendedParallelSlots =
-        vramTotalMib >= 75000
-          ? 4
-          : vramTotalMib >= 36000
-            ? 3
-            : vramTotalMib >= 20000
-              ? 2
-              : 1;
-    }
-  }
-  const effectiveParallelSlots =
-    reqParallel > 0
-      ? Math.max(1, Math.min(engineMaxParallelSlots, reqParallel))
-      : recommendedParallelSlots;
 
   let kvPoolTokens = ctx;
   if (
     effectiveEngine === "llama_cpp" &&
     fullVram &&
+    !kvPerSlotDedicated &&
     effectiveParallelSlots > 1 &&
     usableVramMib > 0 &&
     activeWeightMib > 0
@@ -1708,7 +1957,12 @@ export function recommendColabOneInferencePlan(
     llamaBatchSize = 2048;
     llamaUbatchSize = 1024;
   }
-  if (effectiveEngine === "llama_cpp" && effectiveParallelSlots >= 4 && llamaUbatchSize > 512) {
+  if (
+    effectiveEngine === "llama_cpp" &&
+    fullVram &&
+    effectiveParallelSlots >= 4 &&
+    llamaUbatchSize > 512
+  ) {
     llamaUbatchSize = 512;
   }
   const llamaMtpDraftN =
@@ -1810,6 +2064,7 @@ export function recommendColabOneInferencePlan(
       llama_ubatch_size: llamaUbatchSize,
       llama_parallel_slots: effectiveEngine === "llama_cpp" ? effectiveParallelSlots : 0,
       llama_kv_pool_tokens: effectiveEngine === "llama_cpp" ? kvPoolTokens : 0,
+      llama_kv_per_slot_dedicated: kvPerSlotDedicated,
       llama_mtp_draft_n: llamaMtpDraftN,
       seppia_embed_host: seppiaEmbedHost,
       seppia_max_batch: effectiveEngine === "seppia" ? effectiveParallelSlots : 0,

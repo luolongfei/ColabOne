@@ -246,6 +246,70 @@ class ColabOneResourceSampler:
             "percent": float(percent),
         }
 
+    @staticmethod
+    def memory_details(meminfo_path: Path = Path("/proc/meminfo")) -> dict:
+        """Return extended Linux /proc/meminfo counters including free and active/inactive file cache."""
+        empty = {
+            "total_bytes": 0,
+            "available_bytes": 0,
+            "free_bytes": 0,
+            "buffers_bytes": 0,
+            "cached_bytes": 0,
+            "active_file_bytes": 0,
+            "inactive_file_bytes": 0,
+            "sreclaimable_bytes": 0,
+        }
+        try:
+            raw = Path(meminfo_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return empty
+
+        fields: dict[str, int] = {}
+        wanted = {
+            "MemTotal",
+            "MemAvailable",
+            "MemFree",
+            "Buffers",
+            "Cached",
+            "Active(file)",
+            "Inactive(file)",
+            "SReclaimable",
+        }
+        for line in raw.splitlines():
+            if ":" not in line:
+                continue
+            key, rest = line.split(":", 1)
+            key = key.strip()
+            if key not in wanted:
+                continue
+            tokens = rest.strip().split()
+            if not tokens:
+                continue
+            try:
+                fields[key] = max(0, int(tokens[0]))
+            except ValueError:
+                continue
+
+        total_bytes = fields.get("MemTotal", 0) * 1024
+        if "MemAvailable" in fields:
+            available_bytes = fields["MemAvailable"] * 1024
+        else:
+            available_bytes = (
+                fields.get("MemFree", 0)
+                + fields.get("Buffers", 0)
+                + fields.get("Cached", 0)
+            ) * 1024
+        return {
+            "total_bytes": int(total_bytes),
+            "available_bytes": int(available_bytes),
+            "free_bytes": int(fields.get("MemFree", 0) * 1024),
+            "buffers_bytes": int(fields.get("Buffers", 0) * 1024),
+            "cached_bytes": int(fields.get("Cached", 0) * 1024),
+            "active_file_bytes": int(fields.get("Active(file)", 0) * 1024),
+            "inactive_file_bytes": int(fields.get("Inactive(file)", 0) * 1024),
+            "sreclaimable_bytes": int(fields.get("SReclaimable", 0) * 1024),
+        }
+
     def cpu_info(self, stat_path: Path = Path("/proc/stat")) -> dict:
         cores = int(os.cpu_count() or 1)
         with self._lock:

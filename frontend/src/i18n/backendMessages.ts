@@ -9536,6 +9536,126 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
+    re: /^已回收 ([\d.]+) GiB 已入显存的冗余主干文件缓存，为后续预热释放系统内存$/,
+    format: (m, loc) => {
+      const gib = m[1];
+      switch (loc) {
+        case "en-US":
+          return `Reclaimed ${gib} GiB of redundant GPU-uploaded backbone file cache to free host RAM for pre-warming`;
+        case "zh-TW":
+          return `已回收 ${gib} GiB 已載入 VRAM 的冗餘主幹檔案快取，為後續預熱釋放系統記憶體`;
+        case "zh-HK":
+          return `已回收 ${gib} GiB 已入顯存的冗餘主幹檔案快取，為後續預熱釋放系統記憶體`;
+        case "ja-JP":
+          return `VRAM 転送済みの冗長な主幹ファイルキャッシュ ${gib} GiB を解放し、プリウォーム用のホストメモリを確保しました`;
+        case "ko-KR":
+          return `VRAM에 적재된 중복 백본 파일 캐시 ${gib} GiB를 회수해 예열용 호스트 메모리를 확보했습니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^宿主机内存扣除常驻主干权重（约 ([\d.]+) GiB）后余量不足，已跳过 Engram\/PLE 预读以避免驱逐主干权重$/,
+    format: (m, loc) => {
+      const gib = m[1];
+      switch (loc) {
+        case "en-US":
+          return `Insufficient host RAM left after reserving ~${gib} GiB for resident backbone weights; skipped Engram/PLE pre-read to avoid evicting backbone`;
+        case "zh-TW":
+          return `主機記憶體扣除常駐主幹權重（約 ${gib} GiB）後餘量不足，已略過 Engram/PLE 預讀以避免驅逐主幹權重`;
+        case "zh-HK":
+          return `主機記憶體扣除常駐主幹權重（約 ${gib} GiB）後餘量不足，已跳過 Engram/PLE 預讀以避免驅逐主幹權重`;
+        case "ja-JP":
+          return `常駐主幹重み（約 ${gib} GiB）を確保後のホストメモリ余力が不足しているため、主幹追い出し防止のため Engram/PLE 先読みをスキップしました`;
+        case "ko-KR":
+          return `상주 백본 가중치(약 ${gib} GiB)를 제외한 호스트 메모리 여유가 부족해 백본 축출 방지를 위해 Engram/PLE 미리 읽기를 건너뛰었습니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^宿主机内存需保留约 ([\d.]+) GiB 给常驻主干权重，本次将安全预读 ([\d.]+) \/ ([\d.]+) GiB 词表分片$/,
+    format: (m, loc) => {
+      const [, keep, read, total] = m;
+      switch (loc) {
+        case "en-US":
+          return `Reserving ~${keep} GiB of host RAM for resident backbone weights; safely pre-reading ${read} / ${total} GiB of table shards`;
+        case "zh-TW":
+          return `主機記憶體需保留約 ${keep} GiB 給常駐主幹權重，本次將安全預讀 ${read} / ${total} GiB 詞表分片`;
+        case "zh-HK":
+          return `主機記憶體需保留約 ${keep} GiB 給常駐主幹權重，本次將安全預讀 ${read} / ${total} GiB 詞表分片`;
+        case "ja-JP":
+          return `常駐主幹重み用に約 ${keep} GiB のホストメモリを保護するため、テーブルシャードは ${read} / ${total} GiB を安全に先読みします`;
+        case "ko-KR":
+          return `상주 백본 가중치용 호스트 메모리 약 ${keep} GiB를 보호하기 위해 테이블 샤드 ${read} / ${total} GiB만 안전하게 미리 읽습니다`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^检测到主干权重缓存面临回收压力，已及时停止词表预读以保护推理速度（已预读 ([\d.]+) GiB）$/,
+    format: (m, loc) => {
+      const gib = m[1];
+      switch (loc) {
+        case "en-US":
+          return `Detected reclaim pressure on resident backbone cache; stopped table pre-read early to protect inference speed (${gib} GiB pre-read)`;
+        case "zh-TW":
+          return `偵測到主幹權重快取面臨回收壓力，已及時停止詞表預讀以保護推論速度（已預讀 ${gib} GiB）`;
+        case "zh-HK":
+          return `檢測到主幹權重快取面臨回收壓力，已及時停止詞表預讀以保護推理速度（已預讀 ${gib} GiB）`;
+        case "ja-JP":
+          return `主幹重みキャッシュの回収圧力を検知したため、推論速度保護のためテーブル先読みを早期停止しました（${gib} GiB 先読み済み）`;
+        case "ko-KR":
+          return `상주 백본 캐시 회수 압력이 감지되어 추론 속도 보호를 위해 테이블 미리 읽기를 조기 중지했습니다 (${gib} GiB 완료)`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^性能风险提示：DeepSeek-V4 \/ V4\.1 在 llama\.cpp 中每个并发槽位会分配独立 KV 缓存，当前 (\d+) 并发 × ([^（]+)（([^）]+)）约占 ([\d.]+) GB 显存，会挤出主干权重并触发宿主机磁盘频繁换页。$/,
+    format: (m, loc) => {
+      const [, slots, ctx, kv, kvGb] = m;
+      switch (loc) {
+        case "en-US":
+          return `Performance warning: DeepSeek-V4 / V4.1 allocates a dedicated KV cache per slot in llama.cpp. Running ${slots} slots × ${ctx} (${kv}) consumes ~${kvGb} GB VRAM, pushing backbone layers to RAM and causing severe disk paging.`;
+        case "zh-TW":
+          return `效能風險提示：DeepSeek-V4 / V4.1 在 llama.cpp 中每個並發槽位會分配獨立 KV 快取，目前 ${slots} 並發 × ${ctx}（${kv}）約佔 ${kvGb} GB VRAM，會擠出主幹權重並觸發主機磁碟頻繁換頁。`;
+        case "zh-HK":
+          return `效能風險提示：DeepSeek-V4 / V4.1 在 llama.cpp 中每個並發槽位會分配獨立 KV 快取，現時 ${slots} 並發 × ${ctx}（${kv}）約佔 ${kvGb} GB 顯存，會擠出主幹權重並觸發主機磁碟頻繁換頁。`;
+        case "ja-JP":
+          return `性能リスク警告：DeepSeek-V4 / V4.1 は llama.cpp でスロットごとに独立した KV キャッシュを割り当てます。${slots} 並列 × ${ctx}（${kv}）で約 ${kvGb} GB の VRAM を消費し、主幹重みが RAM へ押し出され頻繁なディスクページングが発生します。`;
+        case "ko-KR":
+          return `성능 위험 경고: DeepSeek-V4 / V4.1은 llama.cpp에서 동시 슬롯마다 독립 KV 캐시를 할당합니다. 현재 ${slots} 동시성 × ${ctx}(${kv})가 약 ${kvGb} GB VRAM을 사용해 백본 가중치를 RAM으로 밀어내고 잦은 디스크 페이징을 유발합니다.`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^性能风险提示：当前 (\d+) 并发 × ([^（]+)（([^）]+)）KV 缓存约占 ([\d.]+) GB 显存，会挤占主干显存并导致宿主机内存溢出换页。$/,
+    format: (m, loc) => {
+      const [, slots, ctx, kv, kvGb] = m;
+      switch (loc) {
+        case "en-US":
+          return `Performance warning: Running ${slots} slots × ${ctx} (${kv}) consumes ~${kvGb} GB of KV cache VRAM, displacing backbone weights and overflowing host RAM into disk paging.`;
+        case "zh-TW":
+          return `效能風險提示：目前 ${slots} 並發 × ${ctx}（${kv}）KV 快取約佔 ${kvGb} GB VRAM，會擠佔主幹 VRAM 並導致主機記憶體溢位換頁。`;
+        case "zh-HK":
+          return `效能風險提示：現時 ${slots} 並發 × ${ctx}（${kv}）KV 快取約佔 ${kvGb} GB 顯存，會擠佔主幹顯存並導致主機記憶體溢出換頁。`;
+        case "ja-JP":
+          return `性能リスク警告：${slots} 並列 × ${ctx}（${kv}）の KV キャッシュが約 ${kvGb} GB の VRAM を消費し、主幹重みの圧迫とホスト RAM 溢れによるディスクページングを引き起こします。`;
+        case "ko-KR":
+          return `성능 위험 경고: 현재 ${slots} 동시성 × ${ctx}(${kv}) KV 캐시가 약 ${kvGb} GB VRAM을 사용해 백본 VRAM을 잠식하고 호스트 RAM 초과 페이징을 유발합니다.`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
     re: /^正在预热模型权重至内存缓存（([\d.]+) \/ ([\d.]+) GiB）$/,
     format: (m, loc) => {
       const [, done, total] = m;

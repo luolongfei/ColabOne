@@ -471,6 +471,9 @@ function applyEngineWarningAction(action?: ColabOneEngineWarningAction) {
   if (action.context_length) {
     emit("update:contextLength", action.context_length);
   }
+  if (action.parallel_slots !== undefined) {
+    emit("update:parallelSlots", action.parallel_slots);
+  }
 }
 
 const paramInfo = computed(() =>

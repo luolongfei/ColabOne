@@ -930,10 +930,11 @@ def test_llama_load_plans_tune_ubatch_cache_ram_and_checkpoints_safely(
     gpu_96g = {"name": "NVIDIA RTX PRO 6000 Blackwell", "total_mib": 97894, "used_mib": 512}
 
     # High-RAM (180 GiB) + High-VRAM (96 GiB) hybrid MoE run:
-    # - est_cpu_model ~= 89 GiB -> headroom ~= 91 GiB >= 48 GiB -> --cache-ram 16384.
-    # - Auto parallel_slots=0 resolves to 4 slots on 96 GiB hybrid -> Plan 1 caps ubatch to 512
-    #   to keep concurrent decode streams smooth while setting --checkpoint-min-step 2048.
-    # - Explicit single-slot (parallel_slots=1) raises ubatch to 1024 (halving CPU MoE scans).
+    # - est_cpu_model ~= 113 GiB -> headroom ~= 67 GiB >= 48 GiB -> --cache-ram 16384.
+    # - Auto parallel_slots=0 resolves to 4 slots on 96 GiB hybrid -> Plan 1 keeps ubatch=1024
+    #   on hybrid CPU-offloaded MoE (halving to 512 would double full CPU-RAM expert scans)
+    #   while setting --checkpoint-min-step 2048.
+    # - Explicit single-slot (parallel_slots=1) also uses ubatch=1024.
     # - Plan 2 fallback drops --ubatch-size while retaining checkpoints.
     # - Plan 3 (full-context KV f16 compat) & Plan 6 omit optional cache/checkpoint/ubatch tuning.
     monkeypatch.setattr(runtime, "host_memory_mib", lambda: 180 * 1024)
@@ -947,7 +948,7 @@ def test_llama_load_plans_tune_ubatch_cache_ram_and_checkpoints_safely(
     plan1_cmd = plans_hi[0][1]
     assert plan1_cmd[plan1_cmd.index("--parallel") + 1] == "4"
     assert plan1_cmd[plan1_cmd.index("--batch-size") + 1] == "2048"
-    assert plan1_cmd[plan1_cmd.index("--ubatch-size") + 1] == "512"
+    assert plan1_cmd[plan1_cmd.index("--ubatch-size") + 1] == "1024"
     assert plan1_cmd[plan1_cmd.index("--cache-ram") + 1] == "16384"
     assert plan1_cmd[plan1_cmd.index("--checkpoint-min-step") + 1] == "2048"
 
@@ -1018,7 +1019,7 @@ def test_llama_load_plans_tune_ubatch_cache_ram_and_checkpoints_safely(
         assert "--ubatch-size" not in plans_dense[0][1], f"{dense_name} should not get MoE ubatch"
 
     # Explicit active-parameter MoE naming (e.g. A4B / A10B / A17B) enables MoE batch/ubatch tuning:
-    # auto 4 slots caps ubatch to 512, while explicit single-slot uses 1024.
+    # hybrid CPU-offloaded MoE retains ubatch=1024 across both 4-slot and single-slot runs.
     gemma_moe = ModelSpec(
         id="hf-deadbeef00112233",
         name="Qwen3.5-122B-A10B-Q8",
@@ -1042,7 +1043,7 @@ def test_llama_load_plans_tune_ubatch_cache_ram_and_checkpoints_safely(
         runtime.models_dir / gemma_moe.id / gemma_moe.files[0].path,
         gpu_96g,
     )
-    assert plans_a10b[0][1][plans_a10b[0][1].index("--ubatch-size") + 1] == "512"
+    assert plans_a10b[0][1][plans_a10b[0][1].index("--ubatch-size") + 1] == "1024"
     _, plans_a10b_single = runtime._build_llama_load_plans(
         runtime.root / "llama-server",
         gemma_moe.model_copy(update={"parallel_slots": 1}),
@@ -1052,7 +1053,7 @@ def test_llama_load_plans_tune_ubatch_cache_ram_and_checkpoints_safely(
     assert plans_a10b_single[0][1][plans_a10b_single[0][1].index("--ubatch-size") + 1] == "1024"
 
     # Tight RAM headroom after subtracting CPU-offloaded weights (128 GiB RAM, 40 GiB A100, 175 GiB model ->
-    # est_cpu ~= 139 GiB -> negative headroom): must cap --cache-ram 4096 and omit --checkpoint-min-step.
+    # negative headroom < 12 GiB): must tightly cap --cache-ram 2048 and omit --checkpoint-min-step.
     monkeypatch.setattr(runtime, "host_memory_mib", lambda: 128 * 1024)
     gpu_40g = {"name": "NVIDIA A100-SXM4-40GB", "total_mib": 40960, "used_mib": 256}
     _, plans_tight_ram = runtime._build_llama_load_plans(
@@ -1061,7 +1062,7 @@ def test_llama_load_plans_tune_ubatch_cache_ram_and_checkpoints_safely(
         runtime.models_dir / qwen_big.id / qwen_big.files[0].path,
         gpu_40g,
     )
-    assert plans_tight_ram[0][1][plans_tight_ram[0][1].index("--cache-ram") + 1] == "4096"
+    assert plans_tight_ram[0][1][plans_tight_ram[0][1].index("--cache-ram") + 1] == "2048"
     assert "--checkpoint-min-step" not in plans_tight_ram[0][1]
     assert "--ubatch-size" not in plans_tight_ram[0][1]
 

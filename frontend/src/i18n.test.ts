@@ -5316,4 +5316,28 @@ describe("Guest output share locale isolation and cold-load bootstrap", () => {
       expect(publicApiTosStep2, `${loc} publicApiTosStep2`).toContain("AGREE AND CONTINUE");
     }
   });
+
+  it("translates dead-cache reclaim, backbone protection, and parallel KV overflow warnings across all 6 locales", () => {
+    const samples = [
+      "宿主机内存余量较紧，先激活 CPU 常驻主干权重以防预热驱逐",
+      "已回收 58.2 GiB 已入显存的冗余主干文件缓存，为后续预热释放系统内存",
+      "宿主机内存扣除常驻主干权重（约 115.0 GiB）后余量不足，已跳过 Engram/PLE 预读以避免驱逐主干权重",
+      "宿主机内存需保留约 75.0 GiB 给常驻主干权重，本次将安全预读 60.0 / 78.7 GiB 词表分片",
+      "检测到主干权重缓存面临回收压力，已及时停止词表预读以保护推理速度（已预读 42.5 GiB）",
+      "性能风险提示：DeepSeek-V4 / V4.1 在 llama.cpp 中每个并发槽位会分配独立 KV 缓存，当前 16 并发 × 1M（Q4_0）约占 41.6 GB 显存，会挤出主干权重并触发宿主机磁盘频繁换页。",
+      "性能风险提示：当前 16 并发 × 1M（Q8_0）KV 缓存约占 30.0 GB 显存，会挤占主干显存并导致宿主机内存溢出换页。",
+    ];
+    for (const loc of ALL_LOCALES) {
+      setColabOneLocale(loc, { persist: false, syncNative: false });
+      for (const sample of samples) {
+        const out = translateColabOneBackendText(sample, loc);
+        expect(tb(sample), `tb parity for ${loc}: ${sample}`).toBe(out);
+        if (loc === "zh-CN") {
+          expect(out).toBe(sample);
+        } else {
+          expect(out, `${loc} must translate "${sample}"`).not.toBe(sample);
+        }
+      }
+    }
+  });
 });

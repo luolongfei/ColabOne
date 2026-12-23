@@ -5960,6 +5960,60 @@ def test_public_api_history_retains_all_live_jobs_beyond_50_for_aggregate_tps(ga
     assert snap["aggregate_tokens_per_second"] == pytest.approx(550.0, abs=0.1)
 
 
+def test_public_api_dedicated_per_slot_kv_disables_shared_pool_budget_queueing(gateway):
+    """DeepSeek-V4 / V4.1 on llama.cpp allocates an independent KV stream per parallel slot,
+    so two concurrent 500K-token requests on 1M x 6 slots must run in parallel without false queueing."""
+    runtime = gateway.runtime
+    runtime.active_options = {"context_length": 1048576, "parallel_slots": 6}
+    runtime.active_llm_engine = {
+        "id": "llama_cpp",
+        "parallel_slots": 6,
+        "kv_pool_tokens": 1048576,
+        "kv_per_slot_dedicated": True,
+    }
+    max_slots, kv_pool, enforce_kv = gateway._scheduler_limits_snapshot("test-model")
+    assert max_slots == 6
+    assert kv_pool == 1048576 * 6
+    assert enforce_kv is False
+
+    t1, q1 = gateway._reserve_slot_ticket(
+        600_000, max_slots=max_slots, kv_pool_tokens=kv_pool, enforce_kv_budget=enforce_kv
+    )
+    t2, q2 = gateway._reserve_slot_ticket(
+        600_000, max_slots=max_slots, kv_pool_tokens=kv_pool, enforce_kv_budget=enforce_kv
+    )
+    try:
+        assert q1 == 0 and t1["granted"] is True
+        assert q2 == 0 and t2["granted"] is True
+    finally:
+        gateway._release_slot_ticket(t2)
+        gateway._release_slot_ticket(t1)
+
+    # Control: unified KV architecture (kv_per_slot_dedicated=False) MUST still queue 2nd 600K request on 1M pool.
+    runtime.active_llm_engine = {
+        "id": "llama_cpp",
+        "parallel_slots": 6,
+        "kv_pool_tokens": 1048576,
+        "kv_per_slot_dedicated": False,
+    }
+    max_slots_u, kv_pool_u, enforce_kv_u = gateway._scheduler_limits_snapshot("test-model")
+    assert max_slots_u == 6
+    assert kv_pool_u == 1048576
+    assert enforce_kv_u is True
+    u1, uq1 = gateway._reserve_slot_ticket(
+        600_000, max_slots=max_slots_u, kv_pool_tokens=kv_pool_u, enforce_kv_budget=enforce_kv_u
+    )
+    u2, uq2 = gateway._reserve_slot_ticket(
+        600_000, max_slots=max_slots_u, kv_pool_tokens=kv_pool_u, enforce_kv_budget=enforce_kv_u
+    )
+    try:
+        assert uq1 == 0 and u1["granted"] is True
+        assert uq2 == 1 and u2["granted"] is False
+    finally:
+        gateway._release_slot_ticket(u2)
+        gateway._release_slot_ticket(u1)
+
+
 
 
 

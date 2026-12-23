@@ -966,7 +966,7 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     const l4 = resolveColabOneGpuTarget("L4");
     const h100 = resolveColabOneGpuTarget("H100");
 
-    // 207.57 GiB hybrid-offload DeepSeek-V4.1-Flash on G4 96G -> 4 parallel slots, unified 512K KV pool, ubatch 512
+    // 207.57 GiB hybrid-offload DeepSeek-V4.1-Flash on G4 96G -> 6 parallel slots with symmetric Q4_0 KV and hybrid ubatch 1024
     const deepseekHybrid: ColabOneAdvisorModelInput = {
       id: "deepseek-v4-1-flash-iq2",
       name: "DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
@@ -986,18 +986,74 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     });
     expect(hybridPlan.effective_engine).toBe("llama_cpp");
     expect(hybridPlan.full_vram).toBe(false);
-    expect(hybridPlan.parallel_slots).toBe(4);
-    expect(hybridPlan.recommended_parallel_slots).toBe(4);
+    expect(hybridPlan.parallel_slots).toBe(6);
+    expect(hybridPlan.recommended_parallel_slots).toBe(6);
+    expect(hybridPlan.kv_cache_mode).toBe("q4_0");
     expect(hybridPlan.kv_pool_tokens).toBe(524288);
-    expect(hybridPlan.tuning.llama_ubatch_size).toBe(512);
-    expect(hybridPlan.tuning.llama_parallel_slots).toBe(4);
+    expect(hybridPlan.tuning.llama_ubatch_size).toBe(1024);
+    expect(hybridPlan.tuning.llama_parallel_slots).toBe(6);
+    expect(hybridPlan.warnings).toEqual([]);
 
-    // Manual override = 1 restores hybrid ubatch=1024; excessive manual override clamps to llama_cpp max 32
+    // 1M context with auto 6 slots fits cleanly via symmetric Q4_0; 16 slots @ 1M emits overflow guardrail warning
+    const hybrid1m = recommendColabOneInferencePlan(deepseekHybrid, g4, null, {
+      context_length: 1048576,
+    });
+    expect(hybrid1m.parallel_slots).toBe(6);
+    expect(hybrid1m.kv_cache_mode).toBe("q4_0");
+    expect(hybrid1m.tuning.llama_ubatch_size).toBe(1024);
+    expect(hybrid1m.tuning.llama_kv_per_slot_dedicated).toBe(true);
+    expect(hybrid1m.warnings).toEqual([]);
+
+    const hybrid1m16 = recommendColabOneInferencePlan(deepseekHybrid, g4, null, {
+      context_length: 1048576,
+      parallel_slots: 16,
+    });
+    expect(hybrid1m16.warnings.map((w) => w.code)).toContain("llama_parallel_kv_overflow");
+    const ovWarn = hybrid1m16.warnings.find((w) => w.code === "llama_parallel_kv_overflow");
+    expect(ovWarn?.action?.parallel_slots).toBeGreaterThanOrEqual(1);
+    expect(ovWarn?.action?.parallel_slots).toBeLessThanOrEqual(8);
+    expect(ovWarn?.secondary_action?.context_length).toBe(524288);
+
+    // 16 slots + explicit Q8_0 keeps primary action transparent (no silent kv_cache_mode flip) and offers Q4_0 as secondary
+    const hybrid1m16Q8 = recommendColabOneInferencePlan(deepseekHybrid, g4, null, {
+      context_length: 1048576,
+      parallel_slots: 16,
+      kv_cache_mode: "q8_0",
+    });
+    const ovWarnQ8 = hybrid1m16Q8.warnings.find((w) => w.code === "llama_parallel_kv_overflow");
+    expect(ovWarnQ8?.action?.parallel_slots).toBe(4);
+    expect(ovWarnQ8?.action?.kv_cache_mode).toBeUndefined();
+    expect(ovWarnQ8?.secondary_action?.kv_cache_mode).toBe("q4_0");
+
+    // Full-VRAM DeepSeek-V4 (45G on 80G H100 @ 512K) auto slots must NOT emit false overflow warning
+    const ds45g: ColabOneAdvisorModelInput = {
+      id: "ds-v4-45g-full",
+      name: "DeepSeek-V4-45G-IQ4",
+      format: "gguf",
+      context_length: 524288,
+      files: [
+        {
+          repo: "org/ds4",
+          path: "DeepSeek-V4-IQ4_XS.gguf",
+          size: Math.round(45 * gib),
+          role: "model",
+        },
+      ],
+    };
+    const ds45Full = recommendColabOneInferencePlan(ds45g, h100, null, {
+      context_length: 524288,
+    });
+    expect(ds45Full.full_vram).toBe(true);
+    expect(ds45Full.tuning.llama_kv_per_slot_dedicated).toBe(true);
+    expect(ds45Full.warnings.map((w) => w.code)).not.toContain("llama_parallel_kv_overflow");
+
+    // Manual override = 1 keeps hybrid ubatch=1024 and Q8_0 KV; excessive manual override clamps to llama_cpp max 32
     const hybridSingle = recommendColabOneInferencePlan(deepseekHybrid, g4, null, {
       context_length: 524288,
       parallel_slots: 1,
     });
     expect(hybridSingle.parallel_slots).toBe(1);
+    expect(hybridSingle.kv_cache_mode).toBe("q8_0");
     expect(hybridSingle.tuning.llama_ubatch_size).toBe(1024);
 
     // Full-VRAM single-slot keeps full ubatch=2048

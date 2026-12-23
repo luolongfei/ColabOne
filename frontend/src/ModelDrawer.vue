@@ -110,7 +110,10 @@ import {
   type ColabOneMyModelsSort,
   type ColabOneResolvedRepoCommunityMeta,
 } from "./colabOneModelMemory";
-import { recommendColabOneInferencePlan } from "./colabOneEngineAdvisor";
+import {
+  recommendColabOneInferencePlan,
+  type ColabOneEngineWarningAction,
+} from "./colabOneEngineAdvisor";
 import { colabOneLocaleCode, t, tb } from "./i18n";
 
 const props = defineProps<{
@@ -929,9 +932,16 @@ function estimatePhysicalModelMemory(
   return { vramMib: estimateColabOneModelVramMib(model, ctx), hostTableGb };
 }
 
+interface ColabOneCardVramNotice {
+  type: "info" | "warning";
+  message: string;
+  action?: ColabOneEngineWarningAction;
+  secondaryAction?: ColabOneEngineWarningAction;
+}
+
 function computeVramNotice(
   model: ModelSpec,
-): { type: "info" | "warning"; message: string } | null {
+): ColabOneCardVramNotice | null {
   if (modelAuxInfo(model).isAuxiliary) return null;
   const gpu = props.state.runtime.gpu;
   if (
@@ -942,21 +952,40 @@ function computeVramNotice(
   ) {
     return null;
   }
-  const ctx = effectiveModelOpts(model).context_length;
-  let needMib = 0;
-  let hostTableGb = 0;
-  if (liveGpuTarget.value.id === targetGpu.value.id && modelRecById.value.has(model.id)) {
-    const rec = modelRecById.value.get(model.id)!;
-    needMib =
-      rec.memory.estimated_vram_mib > 0
-        ? rec.memory.estimated_vram_mib
-        : estimateColabOneModelVramMib(model, ctx);
-    hostTableGb = rec.memory.host_ple_mib > 0 ? rec.memory.host_ple_mib / 1024 : 0;
-  } else {
-    const mem = estimatePhysicalModelMemory(model, liveGpuTarget.value, ctx);
-    needMib = mem.vramMib;
-    hostTableGb = mem.hostTableGb;
+  const opts = effectiveModelOpts(model);
+  const ctx = opts.context_length;
+  const rec =
+    liveGpuTarget.value.id === targetGpu.value.id && modelRecById.value.has(model.id)
+      ? modelRecById.value.get(model.id)!
+      : recommendColabOneInferencePlan(
+          model,
+          liveGpuTarget.value,
+          props.state.runtime,
+          {
+            context_length: ctx,
+            engine: opts.engine,
+            speculative_mode: opts.speculative_mode,
+            kv_cache_mode: opts.kv_cache_mode,
+            parallel_slots: opts.parallel_slots,
+          },
+        );
+  const cardGuardrailWarn =
+    rec.warnings.find((w) => w.code === "llama_parallel_kv_overflow") ??
+    rec.warnings.find((w) => w.code === "llama_mtp_offload_thrash");
+  if (cardGuardrailWarn) {
+    return {
+      type: "warning",
+      message: cardGuardrailWarn.message,
+      action: cardGuardrailWarn.action,
+      secondaryAction: cardGuardrailWarn.secondary_action,
+    };
   }
+  const needMib =
+    rec.memory.estimated_vram_mib > 0
+      ? rec.memory.estimated_vram_mib
+      : estimateColabOneModelVramMib(model, ctx);
+  const hostTableGb =
+    rec.memory.host_ple_mib > 0 ? rec.memory.host_ple_mib / 1024 : 0;
   if (!needMib) return null;
   const fit = evaluateColabOneVramFit(needMib, liveGpuTarget.value, false, hostTableGb);
   if (!fit.requiresHybrid) return null;
@@ -983,7 +1012,7 @@ function computeVramNotice(
 }
 
 const vramNoticeById = computed(() => {
-  const map = new Map<string, { type: "info" | "warning"; message: string } | null>();
+  const map = new Map<string, ColabOneCardVramNotice | null>();
   for (const model of filtered.value) {
     map.set(model.id, computeVramNotice(model));
   }
@@ -992,11 +1021,61 @@ const vramNoticeById = computed(() => {
 
 function vramNotice(
   model: ModelSpec,
-): { type: "info" | "warning"; message: string } | null {
+): ColabOneCardVramNotice | null {
   if (vramNoticeById.value.has(model.id)) {
     return vramNoticeById.value.get(model.id) ?? null;
   }
   return computeVramNotice(model);
+}
+
+function applyCardWarningAction(
+  model: ModelSpec,
+  action?: ColabOneEngineWarningAction,
+) {
+  if (!action || isBusy.value || savingModelOptsId.value) return;
+  const opts = optsFor(model);
+  if (action.engine) {
+    opts.engine = action.engine;
+    if (action.engine === "strata") {
+      if (opts.speculative_mode === "dflash2" || opts.speculative_mode === "mtp") {
+        opts.speculative_mode = "auto";
+      }
+      if (
+        opts.kv_cache_mode === "seal4" ||
+        opts.kv_cache_mode === "seal3" ||
+        opts.kv_cache_mode === "seal2"
+      ) {
+        opts.kv_cache_mode = "auto";
+      }
+      if (opts.parallel_slots > 1) {
+        opts.parallel_slots = 0;
+      }
+    } else if (action.engine === "llama_cpp") {
+      if (opts.speculative_mode === "dflash2") {
+        opts.speculative_mode = "auto";
+      }
+      if (
+        opts.kv_cache_mode === "seal4" ||
+        opts.kv_cache_mode === "seal3" ||
+        opts.kv_cache_mode === "seal2"
+      ) {
+        opts.kv_cache_mode = "auto";
+      }
+      if (opts.parallel_slots > 32) {
+        opts.parallel_slots = 0;
+      }
+    }
+  }
+  if (action.speculative_mode) opts.speculative_mode = action.speculative_mode;
+  if (action.kv_cache_mode) opts.kv_cache_mode = action.kv_cache_mode;
+  if (action.context_length) opts.context_length = action.context_length;
+  if (action.parallel_slots !== undefined) {
+    const n = Number(action.parallel_slots);
+    opts.parallel_slots = Number.isFinite(n)
+      ? Math.max(0, Math.min(64, Math.round(n)))
+      : 0;
+  }
+  void saveModelOptions(model);
 }
 
 function modelDiskState(model: ModelSpec): ColabOneFileDiskState {
@@ -2802,9 +2881,50 @@ onUnmounted(() => {
               v-if="vramNotice(model)"
               :type="vramNotice(model)!.type"
               show-icon
-              :message="vramNotice(model)!.message"
               class="co-model-warning co-model-vram-warning"
-            />
+            >
+              <template #message>
+                <div class="co-model-vram-warning-body">
+                  <span class="co-model-vram-warning-text">{{
+                    vramNotice(model)!.message
+                  }}</span>
+                  <div
+                    v-if="
+                      vramNotice(model)!.action ||
+                      vramNotice(model)!.secondaryAction
+                    "
+                    class="co-model-vram-warning-actions"
+                  >
+                    <AButton
+                      v-if="vramNotice(model)!.action"
+                      type="primary"
+                      ghost
+                      size="small"
+                      :loading="savingModelOptsId === model.id"
+                      :disabled="isBusy || !!savingModelOptsId"
+                      @click="
+                        applyCardWarningAction(model, vramNotice(model)!.action)
+                      "
+                    >
+                      {{ vramNotice(model)!.action!.label }}
+                    </AButton>
+                    <AButton
+                      v-if="vramNotice(model)!.secondaryAction"
+                      size="small"
+                      :disabled="isBusy || !!savingModelOptsId"
+                      @click="
+                        applyCardWarningAction(
+                          model,
+                          vramNotice(model)!.secondaryAction,
+                        )
+                      "
+                    >
+                      {{ vramNotice(model)!.secondaryAction!.label }}
+                    </AButton>
+                  </div>
+                </div>
+              </template>
+            </AAlert>
             <AAlert
               v-if="diskNotice(model)"
               :type="diskNotice(model)!.type"
@@ -3914,6 +4034,27 @@ onUnmounted(() => {
 .co-model-warning {
   padding: 6px 10px;
   border-radius: 6px;
+}
+
+.co-model-vram-warning-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.co-model-vram-warning-text {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.co-model-vram-warning-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .co-inline-progress {

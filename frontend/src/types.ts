@@ -18,6 +18,7 @@ export interface ColabOneLlmEngineStatus {
   parallel_slots?: number;
   recommended_parallel_slots?: number;
   kv_pool_tokens?: number;
+  kv_per_slot_dedicated?: boolean;
   ubatch_size?: number;
   attention_backend?: string;
   recommended_engine?: ColabOneConcreteEngine;

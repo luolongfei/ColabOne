@@ -3538,6 +3538,14 @@ export const EXACT_MESSAGES: Record<string, ColabOneLocaleTable> = {
     "モデルウェイトをホストメモリキャッシュへプリウォーム中",
     "모델 가중치를 호스트 메모리 캐시로 예열하는 중",
   ),
+  "宿主机内存余量较紧，先激活 CPU 常驻主干权重以防预热驱逐": row(
+    "宿主机内存余量较紧，先激活 CPU 常驻主干权重以防预热驱逐",
+    "Host RAM headroom is tight; promoting active CPU backbone weights before table pre-warming to prevent eviction",
+    "主機記憶體餘量較緊，先啟用 CPU 常駐主幹權重以防預熱驅逐",
+    "主機記憶體餘量較緊，先激活 CPU 常駐主幹權重以防預熱驅逐",
+    "ホストメモリの余力が厳しいため、追い出し防止に CPU 常駐の主幹重みを先にアクティブ化しています",
+    "호스트 메모리 여유가 부족해 축출 방지를 위해 CPU 상주 백본 가중치를 먼저 활성화합니다",
+  ),
   "正在预热前缀缓存合并内核（RadixAttention / FlashInfer）": row(
     "正在预热前缀缓存合并内核（RadixAttention / FlashInfer）",
     "Warming up prefix-cache merge kernels (RadixAttention / FlashInfer)",

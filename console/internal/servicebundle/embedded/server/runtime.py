@@ -57,7 +57,10 @@ from common.live_studio import (
 )
 from common.location import infer_location_from_endpoint, probe_vm_location
 from common.hub import classify_auxiliary_gguf, is_auxiliary_gguf
-from common.inference_engine import recommend_colabone_inference_plan
+from common.inference_engine import (
+    estimate_colabone_kv_mib,
+    recommend_colabone_inference_plan,
+)
 from common.models import (
     ModelSpec,
     resolve_colabone_api_model_id,
@@ -182,6 +185,260 @@ def _colabone_fadvise(fd: int, offset: int, length: int, advice_name: str) -> No
         fadvise(fd, offset, length, advice)
     except OSError:
         pass
+
+
+def _colabone_merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not intervals:
+        return []
+    ordered = sorted((s, e) for s, e in intervals if e > s)
+    if not ordered:
+        return []
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _colabone_read_proc_mapped_ranges(
+    pid: int,
+    paths: list[Path],
+    *,
+    root_resolved: Path,
+    proc_maps_path: Path | None = None,
+) -> dict[Path, list[tuple[int, int]]] | None:
+    """Parse Linux `/proc/<pid>/maps` to find exact file byte intervals still mapped by `pid`."""
+    if not paths:
+        return {}
+    if proc_maps_path is None:
+        if not sys.platform.startswith("linux"):
+            return None
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return None
+        proc_maps_path = Path(f"/proc/{pid}/maps")
+    try:
+        raw_maps = proc_maps_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+    by_dev_ino: dict[tuple[int, int, int], list[tuple[Path, int]]] = {}
+    by_resolved_str: dict[str, list[tuple[Path, int]]] = {}
+    result: dict[Path, list[tuple[int, int]]] = {}
+    has_dev_macros = hasattr(os, "major") and hasattr(os, "minor")
+    for p in paths:
+        try:
+            if p.is_symlink():
+                continue
+            resolved = p.resolve()
+            if not resolved.is_relative_to(root_resolved):
+                continue
+            st = os.stat(resolved)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            fsize = int(st.st_size)
+        except OSError:
+            continue
+        result[p] = []
+        if has_dev_macros and st.st_ino > 0:
+            key = (int(os.major(st.st_dev)), int(os.minor(st.st_dev)), int(st.st_ino))
+            by_dev_ino.setdefault(key, []).append((p, fsize))
+        by_resolved_str.setdefault(str(resolved), []).append((p, fsize))
+
+    if not result:
+        return {}
+
+    for line in raw_maps.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 5:
+            continue
+        addr_part, _perms, off_part, dev_part, ino_part = parts[:5]
+        pathname = parts[5].strip() if len(parts) >= 6 else ""
+        if "-" not in addr_part or ":" not in dev_part:
+            continue
+        try:
+            start_s, end_s = addr_part.split("-", 1)
+            vma_len = int(end_s, 16) - int(start_s, 16)
+            if vma_len <= 0:
+                continue
+            file_off = int(off_part, 16)
+            maj_s, min_s = dev_part.split(":", 1)
+            dev_maj = int(maj_s, 16)
+            dev_min = int(min_s, 16)
+            inode = int(ino_part, 10)
+        except ValueError:
+            continue
+        matched = by_dev_ino.get((dev_maj, dev_min, inode)) if inode > 0 else None
+        if not matched and pathname and not pathname.endswith(" (deleted)"):
+            matched = by_resolved_str.get(pathname)
+        if not matched:
+            continue
+        for target_p, fsize in matched:
+            rng_start = max(0, min(fsize, file_off))
+            rng_end = max(rng_start, min(fsize, file_off + vma_len))
+            if rng_end > rng_start:
+                result[target_p].append((rng_start, rng_end))
+
+    for p in list(result.keys()):
+        result[p] = _colabone_merge_intervals(result[p])
+    return result
+
+
+def _colabone_evict_unmapped_file_pages(
+    pid: int,
+    paths: list[Path],
+    *,
+    root_resolved: Path,
+    proc_maps_path: Path | None = None,
+) -> tuple[int, int, dict[Path, list[tuple[int, int]]] | None]:
+    """Reclaim OS page cache for file ranges already `munmap()`-ed by the inference engine.
+
+    During GPU upload, llama.cpp reads all backbone shards through `mmap(MAP_POPULATE)` and
+    then calls `munmap()` on GPU-only ranges without advising the OS page cache. Evicting
+    strictly unmapped ranges with `POSIX_FADV_DONTNEED` frees tens of GiB of dead host page
+    cache without touching a single mapped CPU-offloaded weight page.
+    """
+    mapped_map = _colabone_read_proc_mapped_ranges(
+        pid, paths, root_resolved=root_resolved, proc_maps_path=proc_maps_path
+    )
+    if mapped_map is None:
+        return 0, -1, None
+    # Safety gate: if `pid` holds ZERO mappings across all target backbone files (e.g., a
+    # Python wrapper process like Strata's `serve.server`, `--no-mmap`, or an engine using
+    # `pread`/pinned host RAM), NEVER issue POSIX_FADV_DONTNEED or mark shards as unmapped.
+    total_mapped_bytes = sum(
+        e - s for intervals in mapped_map.values() for s, e in intervals if e > s
+    )
+    if total_mapped_bytes <= 0:
+        return 0, -1, None
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        if page_size <= 0:
+            page_size = 4096
+    except (AttributeError, ValueError, OSError):
+        page_size = 4096
+
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    evicted_bytes = 0
+    for p, mapped in mapped_map.items():
+        fd = -1
+        try:
+            if p.is_symlink():
+                continue
+            if not p.resolve().is_relative_to(root_resolved):
+                continue
+            fd = os.open(str(p), open_flags)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            fsize = int(st.st_size)
+            if fsize <= 0:
+                continue
+            gaps: list[tuple[int, int]] = []
+            cursor = 0
+            for m_start, m_end in mapped:
+                if m_start > cursor:
+                    gaps.append((cursor, m_start))
+                cursor = max(cursor, m_end)
+            if cursor < fsize:
+                gaps.append((cursor, fsize))
+            for g_start, g_end in gaps:
+                # Align strictly inward to page boundaries so mapped neighbor pages are never touched.
+                a_start = (
+                    ((g_start + page_size - 1) // page_size) * page_size
+                    if g_start > 0
+                    else 0
+                )
+                a_end = fsize if g_end >= fsize else (g_end // page_size) * page_size
+                if a_end > a_start:
+                    _colabone_fadvise(fd, a_start, a_end - a_start, "POSIX_FADV_DONTNEED")
+                    evicted_bytes += a_end - a_start
+        except OSError:
+            continue
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return evicted_bytes, total_mapped_bytes, mapped_map
+
+
+def _colabone_probe_mapped_cold_bytes(
+    mapped_map: dict[Path, list[tuple[int, int]]],
+    *,
+    root_resolved: Path,
+    task=None,
+    proc=None,
+) -> int | None:
+    """Measure how many bytes across still-mapped backbone intervals are currently cold (evicted)."""
+    binding = _colabone_get_linux_mincore()
+    if binding is None:
+        return None
+    libc, page_size, map_failed = binding
+    window_bytes = max(
+        page_size,
+        (_COLABONE_PAGE_CACHE_WINDOW_BYTES // page_size) * page_size,
+    )
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    total_cold = 0
+    for p, intervals in mapped_map.items():
+        if not intervals:
+            continue
+        fd = -1
+        try:
+            if p.is_symlink() or not p.resolve().is_relative_to(root_resolved):
+                continue
+            fd = os.open(str(p), open_flags)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            fsize = int(st.st_size)
+            for raw_start, raw_end in intervals:
+                off = (raw_start // page_size) * page_size
+                limit = min(fsize, raw_end)
+                while off < limit:
+                    if task is not None:
+                        task.check()
+                    if proc is not None and proc.poll() is not None:
+                        return None
+                    win_len = min(window_bytes, limit - off)
+                    if win_len <= 0:
+                        break
+                    ptr = libc.mmap(None, win_len, mmap.PROT_READ, mmap.MAP_SHARED, fd, off)
+                    if not ptr or int(ptr) == map_failed:
+                        return None
+                    try:
+                        n_pages = (win_len + page_size - 1) // page_size
+                        vec = (ctypes.c_ubyte * n_pages)()
+                        if libc.mincore(ctypes.c_void_p(ptr), win_len, vec) != 0:
+                            return None
+                        cold_pages = bytes(vec).translate(_MINCORE_LSB_TABLE).count(0)
+                        total_cold += min(win_len, cold_pages * page_size)
+                    finally:
+                        libc.munmap(ctypes.c_void_p(ptr), win_len)
+                    off += win_len
+        except ColabOneCancelledError:
+            raise
+        except OSError:
+            continue
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return total_cold
 
 
 def _colabone_probe_cold_file_spans(
@@ -2747,7 +3004,9 @@ class ColabOneRuntime:
         elif (
             req_kv_mode in ("q4_0", "seal3", "seal2")
             or (req_kv_mode == "auto" and rec_llama_kv == "q4_0")
-        ) and not is_mla_arch:
+        ):
+            # llama.cpp supports symmetric q4_0/q4_0 across both GQA and MLA/DeepSeek-V4.1
+            # (only asymmetric type_k != type_v is disallowed on MLA/dsv4, guarded in Scenario 2).
             primary_kv_type = "q4_0"
         # Reserve headroom for CUDA 12.8 / cuBLAS / Blackwell runtime workspace.
         if gpu_total_mib >= 75000:
@@ -2758,14 +3017,21 @@ class ColabOneRuntime:
             primary_margin_mib, wide_margin_mib = 1024, 1536
 
         # Size host RAM prompt cache strictly from headroom remaining AFTER estimated
-        # CPU-offloaded model weights so lazy cache growth never triggers mid-session OOM.
-        est_cpu_model_mib = max(0, int(model_mib - gpu_free_mib * 0.90))
+        # CPU-offloaded model weights + Engram/PLE tables (accounting for KV & MoE cache
+        # carved out of VRAM) so lazy cache growth never evicts hot weights or triggers OOM.
+        eff_kv_mib = int((llama_rec.get("memory") or {}).get("kv_cache_mib") or 0)
+        est_gpu_static_mib = max(
+            0, gpu_free_mib - eff_kv_mib - moe_cache_mib - primary_margin_mib - 1024
+        )
+        est_cpu_model_mib = max(0, int(model_mib - est_gpu_static_mib))
         ram_headroom_mib = (
             host_avail_mib - est_cpu_model_mib if host_avail_mib > 0 else 0
         )
         if ram_headroom_mib >= 48 * 1024:
             tuned_cache_ram_mib: int | None = 16384
-        elif needs_hybrid and host_avail_mib > 0 and ram_headroom_mib < 16 * 1024:
+        elif needs_hybrid and host_avail_mib > 0 and ram_headroom_mib < 12 * 1024:
+            tuned_cache_ram_mib = 2048
+        elif needs_hybrid and host_avail_mib > 0 and ram_headroom_mib < 24 * 1024:
             tuned_cache_ram_mib = 4096
         else:
             tuned_cache_ram_mib = None
@@ -2781,9 +3047,10 @@ class ColabOneRuntime:
             return max(2048, ctx // 32)
 
         # Tune prefill batch/ubatch per GPU tier:
-        # - 80-96 GiB full-VRAM runs with >=8 GiB headroom use -b 4096 -ub 2048 to saturate HBM3/GDDR7 prefill FLOPS.
-        # - 24-40 GiB full-VRAM runs with >=4 GiB headroom use -b 2048 -ub 1024.
-        # - 80-96 GiB hybrid MoE runs use -b 2048 -ub 1024 to halve CPU-resident expert scans.
+        # - 80-96 GiB full-VRAM runs with >=8 GiB headroom use -b 4096 -ub 2048 (capped to 512 at >=4 slots).
+        # - 24-40 GiB full-VRAM runs with >=4 GiB headroom use -b 2048 -ub 1024 (capped to 512 at >=4 slots).
+        # - 80-96 GiB hybrid MoE runs ALWAYS keep -b 2048 -ub 1024 even at >=4 slots because halving ubatch
+        #   doubles full CPU-RAM expert scans and cuts prefill throughput in half.
         # - T4 16 GiB & tight-VRAM runs keep lean defaults to preserve VRAM headroom.
         tuned_batch_size = int(llama_tuning.get("llama_batch_size") or 0)
         tuned_ubatch_size = int(llama_tuning.get("llama_ubatch_size") or 0)
@@ -2797,11 +3064,17 @@ class ColabOneRuntime:
             and m.context_length >= 8192
         ):
             primary_batch_size = 2048
-            primary_ubatch_size = 512 if effective_parallel >= 4 else 1024
+            primary_ubatch_size = 1024
         else:
             primary_batch_size = None
             primary_ubatch_size = None
-        if effective_parallel >= 4 and primary_ubatch_size is not None and primary_ubatch_size > 512:
+        is_full_vram_llama = bool(llama_rec.get("full_vram", not needs_hybrid))
+        if (
+            is_full_vram_llama
+            and effective_parallel >= 4
+            and primary_ubatch_size is not None
+            and primary_ubatch_size > 512
+        ):
             primary_ubatch_size = 512
 
         def make_fit_cmd(
@@ -3584,6 +3857,11 @@ class ColabOneRuntime:
                                     "kv_pool_tokens": int(
                                         getattr(plan, "kv_pool_tokens", 0) or effective_ctx
                                     ),
+                                    "kv_per_slot_dedicated": bool(
+                                        (getattr(plan, "extra", None) or {}).get(
+                                            "kv_per_slot_dedicated", False
+                                        )
+                                    ),
                                     "ubatch_size": int(getattr(plan, "ubatch_size", 0) or 0),
                                     "attention_backend": str(
                                         plan.extra.get("attention_backend") or ""
@@ -3881,6 +4159,105 @@ class ColabOneRuntime:
             return [], []
         return backbone_paths, ple_paths
 
+    def _promote_active_backbone_pages(
+        self,
+        task,
+        proc,
+        model_id: str,
+        plan: Any,
+    ) -> bool:
+        """Run a compact 192-token pass so Linux promotes live CPU-offloaded MoE weights
+        from `Inactive(file)` into `Active(file)` before streaming large Engram/PLE tables.
+
+        Any interleaved GPU-copied tensor pages still mapped in the same shard remain untouched
+        in `Inactive(file)` and become the first target of kernel reclaim instead of live CPU MoE.
+        """
+        if not isinstance(self.http, requests.Session):
+            return False
+        if proc.poll() is not None or not model_id:
+            return False
+        engine_id = str(getattr(plan, "engine_id", "") or "").strip().lower()
+        effective_ctx = int(getattr(plan, "effective_ctx", 8192) or 8192)
+        target_tokens = max(32, min(192, max(32, effective_ctx // 4)))
+        messages, _ = _colabone_build_warmup_messages(target_tokens)
+        payload: dict[str, object] = {
+            "model": model_id,
+            "messages": messages,
+            "max_tokens": 2,
+            "stream": False,
+        }
+        if engine_id in ("", "llama_cpp"):
+            payload["cache_prompt"] = False
+
+        task.note("宿主机内存余量较紧，先激活 CPU 常驻主干权重以防预热驱逐")
+        session = _create_http_session()
+        done = threading.Event()
+        ok_box = [False]
+        resp_box: list[object] = [None]
+        lock = threading.Lock()
+        aborted = [False]
+
+        def _abort() -> None:
+            with lock:
+                aborted[0] = True
+                r = resp_box[0]
+                resp_box[0] = None
+            if r is not None:
+                try:
+                    _abort_response(r)
+                    r.close()
+                except Exception:
+                    pass
+            try:
+                session.close()
+            except Exception:
+                pass
+
+        def _run() -> None:
+            try:
+                resp = session.post(
+                    "http://127.0.0.1:8081/v1/chat/completions",
+                    json=payload,
+                    timeout=(5, 45),
+                    stream=True,
+                )
+                with lock:
+                    if aborted[0]:
+                        _abort_response(resp)
+                        resp.close()
+                        return
+                    resp_box[0] = resp
+                if getattr(resp, "status_code", None) == 200:
+                    seen = 0
+                    for chunk in resp.iter_content(chunk_size=4096):
+                        if not chunk:
+                            continue
+                        seen += len(chunk)
+                        if seen >= 65536:
+                            break
+                    ok_box[0] = True
+            except Exception:
+                pass
+            finally:
+                _abort()
+                done.set()
+
+        threading.Thread(target=_run, daemon=True).start()
+        deadline = time.monotonic() + 50.0
+        try:
+            while not done.is_set() and time.monotonic() < deadline:
+                task.check()
+                if proc.poll() is not None:
+                    _abort()
+                    return False
+                done.wait(0.25)
+        except BaseException:
+            _abort()
+            raise
+        if not done.is_set():
+            _abort()
+        return ok_box[0]
+
     def _prewarm_model_page_cache(
         self,
         task,
@@ -3892,9 +4269,10 @@ class ColabOneRuntime:
     ) -> int:
         """Sequentially pre-fault cold mmap weight pages into Linux page cache during load.
 
-        `server/download.py` evicts downloaded shards with `POSIX_FADV_DONTNEED`, so CPU-offloaded
-        MoE weights and host-mapped PLE/Engram shards otherwise sit 100% cold on cloud disk and
-        cause 100-220s random page-fault stalls on the very first real API prompt.
+        Reclaims dead GPU-uploaded backbone ranges already `munmap()`-ed by the engine,
+        protects live CPU-offloaded MoE weights from page-cache eviction (never trusting
+        Linux `MemAvailable` alone, which double-counts clean page cache), promotes active
+        CPU weights when RAM is tight, and scales timeout for large Engram/PLE tables.
         """
         if proc.poll() is not None:
             return 0
@@ -3907,11 +4285,12 @@ class ColabOneRuntime:
         host_avail_mib = int(self.host_memory_mib() or 0)
         if host_avail_mib <= 0:
             return 0
-        reserve_mib = max(4096, min(16384, int(host_avail_mib * 0.12)))
+        reserve_mib = max(4096, min(12288, int(host_avail_mib * 0.08)))
         cache_budget_mib = host_avail_mib - reserve_mib
         if cache_budget_mib < 1024:
             return 0
         cache_budget_bytes = cache_budget_mib * 1024 * 1024
+        reserve_bytes = reserve_mib * 1024 * 1024
 
         open_flags = (
             os.O_RDONLY
@@ -3923,10 +4302,48 @@ class ColabOneRuntime:
         except OSError:
             return 0
         engine_id = str(getattr(plan, "engine_id", "") or "").lower()
+        needs_hybrid = bool(getattr(plan, "needs_hybrid", False))
         strata_mmap_experts = bool((getattr(plan, "extra", None) or {}).get("mmap_experts", False))
 
+        # Step 1: For llama.cpp (where `proc.pid` directly owns the mmap'd shards and
+        # unmaps GPU-uploaded ranges via `unmap_fragment`), reclaim dead GPU-copied
+        # backbone file pages before sizing and streaming PLE/Engram tables.
+        proc_pid = getattr(proc, "pid", None)
+        evicted_dead_bytes = 0
+        mapped_backbone_bytes = -1
+        mapped_backbone_map: dict[Path, list[tuple[int, int]]] | None = None
+        if (
+            engine_id == "llama_cpp"
+            and backbone_paths
+            and isinstance(proc_pid, int)
+            and not isinstance(proc_pid, bool)
+            and proc_pid > 0
+        ):
+            evicted_dead_bytes, mapped_backbone_bytes, mapped_backbone_map = (
+                _colabone_evict_unmapped_file_pages(
+                    proc_pid, backbone_paths, root_resolved=root_resolved
+                )
+            )
+            if evicted_dead_bytes >= 1024**3:
+                task.note(
+                    f"已回收 {evicted_dead_bytes / (1024**3):.1f} GiB 已入显存的冗余主干文件缓存，为后续预热释放系统内存"
+                )
+            if evicted_dead_bytes > 0:
+                refreshed_avail = int(self.host_memory_mib() or 0)
+                if refreshed_avail > 0:
+                    host_avail_mib = refreshed_avail
+                    reserve_mib = max(4096, min(12288, int(host_avail_mib * 0.08)))
+                    cache_budget_mib = host_avail_mib - reserve_mib
+                    if cache_budget_mib < 1024:
+                        return 0
+                    cache_budget_bytes = cache_budget_mib * 1024 * 1024
+                    reserve_bytes = reserve_mib * 1024 * 1024
+
         def _probe_group(
-            paths: list[Path], *, is_backbone: bool
+            paths: list[Path],
+            *,
+            is_backbone: bool,
+            mapped_filter: dict[Path, list[tuple[int, int]]] | None = None,
         ) -> list[tuple[Path, int, int, list[tuple[int, int]]]]:
             entries: list[tuple[Path, int, int, list[tuple[int, int]]]] = []
             seen: set[Path] = set()
@@ -3945,6 +4362,10 @@ class ColabOneRuntime:
                 if resolved in seen:
                     continue
                 seen.add(resolved)
+                # If /proc/<pid>/maps proved this backbone shard is 100% unmapped (uploaded to GPU),
+                # never waste RAM re-reading it back into host page cache.
+                if is_backbone and mapped_filter is not None and p in mapped_filter and not mapped_filter[p]:
+                    continue
                 fd = -1
                 try:
                     fd = os.open(str(p), open_flags)
@@ -3960,9 +4381,32 @@ class ColabOneRuntime:
                     if probed is None:
                         if engine_id == "strata" and is_backbone and not strata_mmap_experts:
                             continue
-                        entries.append((p, fsize, fsize, [(0, fsize)]))
+                        if is_backbone and mapped_filter is not None and p in mapped_filter:
+                            m_spans = [
+                                (m_s, m_e - m_s)
+                                for m_s, m_e in mapped_filter[p]
+                                if m_e > m_s
+                            ]
+                            m_bytes = sum(sl for _, sl in m_spans)
+                            if m_bytes >= _COLABONE_PAGE_CACHE_MIN_FILE_BYTES and m_spans:
+                                entries.append((p, fsize, m_bytes, m_spans))
+                        else:
+                            entries.append((p, fsize, fsize, [(0, fsize)]))
                     else:
                         cold_bytes, spans = probed
+                        if is_backbone and mapped_filter is not None and p in mapped_filter:
+                            # Intersect cold spans strictly with ranges still mapped by the engine.
+                            mapped_ranges = mapped_filter[p]
+                            clipped: list[tuple[int, int]] = []
+                            for sp_start, sp_len in spans:
+                                sp_end = sp_start + sp_len
+                                for m_start, m_end in mapped_ranges:
+                                    ov_s = max(sp_start, m_start)
+                                    ov_e = min(sp_end, m_end)
+                                    if ov_e > ov_s:
+                                        clipped.append((ov_s, ov_e - ov_s))
+                            spans = clipped
+                            cold_bytes = sum(slen for _, slen in spans)
                         read_bytes = sum(slen for _, slen in spans)
                         if (
                             cold_bytes >= _COLABONE_PAGE_CACHE_MIN_FILE_BYTES
@@ -3982,7 +4426,9 @@ class ColabOneRuntime:
                             pass
             return entries
 
-        backbone_entries = _probe_group(backbone_paths, is_backbone=True)
+        backbone_entries = _probe_group(
+            backbone_paths, is_backbone=True, mapped_filter=mapped_backbone_map
+        )
         if proc.poll() is not None:
             return 0
         ple_entries = _probe_group(ple_paths, is_backbone=False)
@@ -3997,22 +4443,108 @@ class ColabOneRuntime:
         if total_cold_all < _COLABONE_PAGE_CACHE_MIN_FILE_BYTES:
             return 0
 
+        # Step 2: Estimate live CPU-offloaded backbone already resident in Linux page cache.
+        # Linux `MemAvailable` includes clean file-backed page cache, so blindly streaming PLE
+        # up to `MemAvailable - reserve` evicts active CPU MoE weights and causes severe thrashing.
+        protected_backbone_bytes = 0
+        if needs_hybrid and backbone_paths and ple_entries:
+            profile = eng_rec.get("model_profile") if isinstance(eng_rec, dict) else {}
+            mem_est = eng_rec.get("memory") if isinstance(eng_rec, dict) else {}
+            primary_bytes = int((profile or {}).get("primary_bytes") or 0)
+            if primary_bytes > 0:
+                plan_ctx = int(getattr(plan, "effective_ctx", 0) or 0)
+                plan_kv = str(getattr(plan, "kv_cache_mode", "") or "").strip().lower()
+                plan_parallel = max(1, int(getattr(plan, "parallel_slots", 1) or 1))
+                plan_dedicated = bool(
+                    (getattr(plan, "extra", None) or {}).get(
+                        "kv_per_slot_dedicated",
+                        engine_id == "llama_cpp"
+                        and str((profile or {}).get("arch_family") or "") == "deepseek-v4",
+                    )
+                )
+                if plan_ctx > 0 and plan_kv and isinstance(profile, dict) and profile.get("arch_family"):
+                    kv_est_mib = estimate_colabone_kv_mib(profile, plan_ctx, plan_kv) * (
+                        plan_parallel if plan_dedicated else 1
+                    )
+                else:
+                    kv_est_mib = int((mem_est or {}).get("kv_cache_mib") or 0)
+                moe_cache_est_mib = int(getattr(plan, "moe_cache_mib", 0) or 0)
+                overhead_est_mib = int((mem_est or {}).get("runtime_overhead_mib") or 1536)
+                gpu_snap = {}
+                try:
+                    gpu_snap = self.gpu_info() or {}
+                except Exception:
+                    gpu_snap = {}
+                gpu_total_mib = int(gpu_snap.get("total_mib") or 0)
+                gpu_used_mib = int(gpu_snap.get("used_mib") or 0)
+                if gpu_total_mib > 0 and gpu_used_mib > 0:
+                    est_gpu_static_mib = max(
+                        0, gpu_used_mib - kv_est_mib - moe_cache_est_mib - overhead_est_mib
+                    )
+                else:
+                    gpu_est_free = int(((eng_rec.get("gpu") or {}).get("vram_free_mib") or 0)) if isinstance(eng_rec, dict) else 0
+                    est_gpu_static_mib = (
+                        max(0, gpu_est_free - kv_est_mib - moe_cache_est_mib - overhead_est_mib - 2048)
+                        if gpu_est_free > 0
+                        else 0
+                    )
+                est_cpu_bytes = max(0, primary_bytes - est_gpu_static_mib * 1024 * 1024)
+                if mapped_backbone_bytes > 0:
+                    est_cpu_bytes = min(est_cpu_bytes, mapped_backbone_bytes)
+                # Exclude cold backbone bytes already accounted for in `total_cold_backbone`.
+                protected_backbone_bytes = max(0, est_cpu_bytes - total_cold_backbone)
+            elif mapped_backbone_bytes > 0:
+                protected_backbone_bytes = max(0, mapped_backbone_bytes - total_cold_backbone)
+
+        # Reserve space for both cold backbone (if any) and already-hot CPU backbone before PLE.
+        ple_budget_bytes = max(
+            0, cache_budget_bytes - total_cold_backbone - protected_backbone_bytes
+        )
+
+        # Clip an entry's span list to at most `byte_limit` bytes (prefix warm when RAM is tight).
+        def _clip_entry(
+            item: tuple[Path, int, int, list[tuple[int, int]]], byte_limit: int
+        ) -> tuple[Path, int, int, list[tuple[int, int]]] | None:
+            if byte_limit < _COLABONE_PAGE_CACHE_MIN_FILE_BYTES:
+                return None
+            p, fsize, cold_b, spans = item
+            if cold_b <= byte_limit:
+                return item
+            clipped_spans: list[tuple[int, int]] = []
+            rem_b = byte_limit
+            for s_off, s_len in spans:
+                if rem_b <= 0:
+                    break
+                take = min(s_len, rem_b)
+                if take > 0:
+                    clipped_spans.append((s_off, take))
+                    rem_b -= take
+            taken = sum(sl for _, sl in clipped_spans)
+            if taken < _COLABONE_PAGE_CACHE_MIN_FILE_BYTES:
+                return None
+            return (p, fsize, taken, clipped_spans)
+
         selected: list[tuple[Path, int, int, list[tuple[int, int]]]] = []
-        if total_cold_all <= cache_budget_bytes:
-            selected = backbone_entries + ple_entries
-        elif 0 < total_cold_backbone <= cache_budget_bytes:
-            selected = list(backbone_entries)
-            rem = cache_budget_bytes - total_cold_backbone
+        selected_is_ple: list[bool] = []
+        if total_cold_backbone <= cache_budget_bytes:
+            for item in backbone_entries:
+                selected.append(item)
+                selected_is_ple.append(False)
+            rem_ple = ple_budget_bytes
             for item in ple_entries:
-                if item[2] <= rem:
+                if rem_ple < _COLABONE_PAGE_CACHE_MIN_FILE_BYTES:
+                    break
+                if item[2] <= rem_ple:
                     selected.append(item)
-                    rem -= item[2]
-        elif not backbone_entries:
-            rem = cache_budget_bytes
-            for item in ple_entries:
-                if item[2] <= rem:
-                    selected.append(item)
-                    rem -= item[2]
+                    selected_is_ple.append(True)
+                    rem_ple -= item[2]
+                elif rem_ple >= 1024**3:
+                    clipped = _clip_entry(item, rem_ple)
+                    if clipped is not None:
+                        selected.append(clipped)
+                        selected_is_ple.append(True)
+                        rem_ple -= clipped[2]
+                        break
         else:
             # When even cold backbone shards exceed available host RAM page-cache budget
             # (e.g. a 35+ GiB model on a 12 GiB T4), only warm shards that fit cleanly without
@@ -4021,11 +4553,30 @@ class ColabOneRuntime:
             for item in backbone_entries:
                 if item[2] <= rem:
                     selected.append(item)
+                    selected_is_ple.append(False)
                     rem -= item[2]
 
         target_cold_bytes = sum(e[2] for e in selected)
         if not selected or target_cold_bytes < _COLABONE_PAGE_CACHE_MIN_FILE_BYTES:
+            if total_cold_ple >= _COLABONE_PAGE_CACHE_MIN_FILE_BYTES and protected_backbone_bytes > 0:
+                task.note(
+                    f"宿主机内存扣除常驻主干权重（约 {protected_backbone_bytes / (1024**3):.1f} GiB）后余量不足，已跳过 Engram/PLE 预读以避免驱逐主干权重",
+                    "warning",
+                )
             return 0
+
+        selected_ple_bytes = sum(
+            e[2] for e, is_ple in zip(selected, selected_is_ple) if is_ple
+        )
+        if (
+            selected_ple_bytes > 0
+            and selected_ple_bytes < total_cold_ple
+            and protected_backbone_bytes > 0
+        ):
+            task.note(
+                f"宿主机内存需保留约 {protected_backbone_bytes / (1024**3):.1f} GiB 给常驻主干权重，本次将安全预读 {selected_ple_bytes / (1024**3):.1f} / {total_cold_ple / (1024**3):.1f} GiB 词表分片",
+                "warning",
+            )
 
         total_gib = target_cold_bytes / (1024**3)
         task.note(
@@ -4033,17 +4584,87 @@ class ColabOneRuntime:
         )
         task.update(message="正在预热模型权重至内存缓存")
 
+        base_max_s = float(_COLABONE_PAGE_CACHE_MAX_SECONDS)
+        if base_max_s >= 240.0:
+            effective_max_s = max(
+                base_max_s,
+                min(600.0, target_cold_bytes / (180.0 * 1024 * 1024) + 60.0),
+            )
+        else:
+            effective_max_s = base_max_s
+
         buf = bytearray(_COLABONE_PAGE_CACHE_READ_CHUNK_BYTES)
         mv = memoryview(buf)
         warmed_bytes = 0
+        backbone_warmed_bytes = 0
         started = time.monotonic()
         last_ui = started
         last_mem_check_bytes = 0
+        last_backbone_check_bytes = 0
+        ple_phase_prepared = False
+        target_mapped_hot_floor: int | None = None
         stopped_reason = ""
+        effective_budget_bytes = min(cache_budget_bytes, target_cold_bytes)
 
-        for path, fsize, _cold_bytes, spans in selected:
+        for (path, fsize, _cold_bytes, spans), is_ple in zip(selected, selected_is_ple):
             if stopped_reason or proc.poll() is not None:
                 break
+            if is_ple and not ple_phase_prepared:
+                ple_phase_prepared = True
+                last_backbone_check_bytes = warmed_bytes
+                # Step 3 (right before PLE, after any cold backbone shards are already warm):
+                # If streaming PLE exceeds truly free RAM (`MemFree`), run a tiny promotion pass
+                # so Linux marks live CPU MoE pages active before reclaiming interleaved GPU pages.
+                mem_details = ColabOneResourceSampler.memory_details()
+                mem_details_trusted = (
+                    mem_details["total_bytes"] > 0
+                    and abs(
+                        (mem_details["available_bytes"] // (1024 * 1024)) - host_avail_mib
+                    )
+                    <= max(8192, int(host_avail_mib * 0.25))
+                )
+                if (
+                    needs_hybrid
+                    and backbone_paths
+                    and selected_ple_bytes >= 1024**3
+                    and mem_details_trusted
+                    and selected_ple_bytes > max(0, mem_details["free_bytes"] - reserve_bytes)
+                ):
+                    promo_t0 = time.monotonic()
+                    self._promote_active_backbone_pages(
+                        task, proc, str(getattr(model, "id", "") or ""), plan
+                    )
+                    effective_max_s += max(0.0, time.monotonic() - promo_t0)
+                    if proc.poll() is not None:
+                        return warmed_bytes
+                if (
+                    needs_hybrid
+                    and mapped_backbone_map
+                    and mapped_backbone_bytes > 0
+                    and mem_details_trusted
+                ):
+                    init_bb_cold = _colabone_probe_mapped_cold_bytes(
+                        mapped_backbone_map,
+                        root_resolved=root_resolved,
+                        task=task,
+                        proc=proc,
+                    )
+                    if init_bb_cold is not None:
+                        init_mapped_hot = max(0, mapped_backbone_bytes - init_bb_cold)
+                        # Allow Linux to reclaim dead interleaved GPU pages (init_mapped_hot
+                        # above `protected_backbone_bytes + backbone_warmed_bytes`) freely,
+                        # and stop only if hot mapped backbone dips below live CPU weights.
+                        live_target_hot = (
+                            min(init_mapped_hot, protected_backbone_bytes + backbone_warmed_bytes)
+                            if (protected_backbone_bytes + backbone_warmed_bytes) > 0
+                            else init_mapped_hot
+                        )
+                        evict_tolerance = min(
+                            512 * 1024 * 1024,
+                            max(64 * 1024, live_target_hot // 20),
+                        )
+                        if live_target_hot > evict_tolerance:
+                            target_mapped_hot_floor = live_target_hot - evict_tolerance
             fd = -1
             try:
                 fd = os.open(str(path), open_flags)
@@ -4067,10 +4688,10 @@ class ColabOneRuntime:
                             task.check()
                             if proc.poll() is not None:
                                 return warmed_bytes
-                            if time.monotonic() - started >= _COLABONE_PAGE_CACHE_MAX_SECONDS:
+                            if time.monotonic() - started >= effective_max_s:
                                 stopped_reason = "timeout"
                                 break
-                            if warmed_bytes >= cache_budget_bytes:
+                            if warmed_bytes >= effective_budget_bytes:
                                 stopped_reason = "budget"
                                 break
                             if willneed_cursor < pos + _COLABONE_PAGE_CACHE_WILLNEED_BYTES:
@@ -4090,7 +4711,7 @@ class ColabOneRuntime:
                             step = min(
                                 _COLABONE_PAGE_CACHE_READ_CHUNK_BYTES,
                                 span_end - pos,
-                                cache_budget_bytes - warmed_bytes,
+                                effective_budget_bytes - warmed_bytes,
                             )
                             if step <= 0:
                                 stopped_reason = "budget"
@@ -4100,12 +4721,37 @@ class ColabOneRuntime:
                                 break
                             pos += got
                             warmed_bytes += got
+                            if not is_ple:
+                                backbone_warmed_bytes += got
                             if warmed_bytes - last_mem_check_bytes >= 512 * 1024 * 1024:
                                 last_mem_check_bytes = warmed_bytes
                                 cur_avail = int(self.host_memory_mib() or 0)
                                 if cur_avail > 0 and cur_avail < reserve_mib:
                                     stopped_reason = "ram_low"
                                     break
+                            if (
+                                is_ple
+                                and target_mapped_hot_floor is not None
+                                and mapped_backbone_map
+                                and mapped_backbone_bytes > 0
+                                and warmed_bytes - last_backbone_check_bytes >= 4 * 1024**3
+                            ):
+                                last_backbone_check_bytes = warmed_bytes
+                                cur_mem = ColabOneResourceSampler.memory_details()
+                                if cur_mem["total_bytes"] > 0 and cur_mem["free_bytes"] < 2 * 1024**3:
+                                    cur_bb_cold = _colabone_probe_mapped_cold_bytes(
+                                        mapped_backbone_map,
+                                        root_resolved=root_resolved,
+                                        task=task,
+                                        proc=proc,
+                                    )
+                                    if (
+                                        cur_bb_cold is not None
+                                        and max(0, mapped_backbone_bytes - cur_bb_cold)
+                                        < target_mapped_hot_floor
+                                    ):
+                                        stopped_reason = "backbone_pressure"
+                                        break
                             now = time.monotonic()
                             if now - last_ui >= 2.0:
                                 last_ui = now
@@ -4131,7 +4777,12 @@ class ColabOneRuntime:
             return warmed_bytes
         done_gib = warmed_bytes / (1024**3)
         elapsed = time.monotonic() - started
-        if stopped_reason == "ram_low":
+        if stopped_reason == "backbone_pressure":
+            task.note(
+                f"检测到主干权重缓存面临回收压力，已及时停止词表预读以保护推理速度（已预读 {done_gib:.1f} GiB）",
+                "warning",
+            )
+        elif stopped_reason == "ram_low":
             task.note(
                 f"系统可用内存余量趋紧，已安全停止权重缓存预读（已预读 {done_gib:.1f} GiB）",
                 "warning",

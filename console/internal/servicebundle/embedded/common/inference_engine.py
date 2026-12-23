@@ -486,7 +486,11 @@ def _estimate_kv_mib(profile: dict[str, Any], ctx_tokens: int, kv_mode: str) -> 
     if arch in ("qwen4-35b-a3b", "qwen4", "inkling-2-mini"):
         bf16_per_8k = 165.0
         const_state_mib = 32.0
-    elif arch in ("qwen3.8", "deepseek-v4", "deepseek-v3", "glm-5"):
+    elif arch == "deepseek-v4":
+        # DeepSeek-V4 / V4.1 CSA2 + HCA cross-layer compressed KV (~4.7 GiB/1M Q8_0, ~2.6 GiB/1M Q4_0 per stream).
+        bf16_per_8k = 70.0
+        const_state_mib = 64.0
+    elif arch in ("qwen3.8", "deepseek-v3", "glm-5"):
         bf16_per_8k = 280.0
         const_state_mib = 32.0
     elif arch == "gemma-4":
@@ -514,6 +518,9 @@ def _estimate_kv_mib(profile: dict[str, Any], ctx_tokens: int, kv_mode: str) -> 
         "seal2": 0.16,
     }.get(kv_mode, 0.53)
     return max(32, int(round(const_state_mib + (ctx / 8192.0) * bf16_per_8k * scale)))
+
+
+estimate_colabone_kv_mib = _estimate_kv_mib
 
 
 def _compute_max_zero_eviction_ctx(
@@ -553,8 +560,9 @@ def _compute_llama_moe_cache_mib(
     kv_mib: int,
     *,
     moe_residency: float = 1.0,
+    host_ram_headroom_mib: float | None = None,
 ) -> int:
-    """Compute a dynamic GPU LRU MoE expert cache budget (MiB) without starving static Prefill layers."""
+    """Compute a dynamic GPU LRU MoE expert cache budget (MiB) without starving static layers or host RAM."""
     if vram_free_mib <= 0 or primary_mib <= 0:
         return 0
     # Full residency does not need a host-to-GPU MoE LRU cache.
@@ -564,21 +572,42 @@ def _compute_llama_moe_cache_mib(
     def _round_gib(mib: float) -> int:
         return max(1024, int(round(mib / 1024.0)) * 1024)
 
+    # Deduct KV footprint beyond the ~2 GiB baseline margin so multi-stream / ultra-long KV
+    # never combines with a fixed 24 GiB MoE cache to evict static backbone layers onto CPU RAM.
+    vram_after_kv_mib = max(0.0, float(vram_free_mib) - max(0.0, float(kv_mib) - 2048.0))
     if vram_total_mib >= 90000:
-        return min(24576, max(12288, _round_gib(vram_free_mib * 0.28)))
-    if vram_total_mib >= 75000:
-        return min(20480, max(12288, _round_gib(vram_free_mib * 0.25)))
-    if vram_total_mib >= 36000:
-        return min(8192, max(6144, _round_gib(vram_free_mib * 0.22)))
-    if vram_total_mib >= 20000:
+        if vram_after_kv_mib < 24576.0:
+            cache_mib = _round_gib(vram_after_kv_mib * 0.25) if vram_after_kv_mib >= 12288.0 else 0
+        else:
+            cache_mib = min(24576, max(8192, _round_gib(vram_after_kv_mib * 0.28)))
+    elif vram_total_mib >= 75000:
+        if vram_after_kv_mib < 20480.0:
+            cache_mib = _round_gib(vram_after_kv_mib * 0.22) if vram_after_kv_mib >= 12288.0 else 0
+        else:
+            cache_mib = min(20480, max(8192, _round_gib(vram_after_kv_mib * 0.25)))
+    elif vram_total_mib >= 36000:
+        if vram_after_kv_mib < 12288.0:
+            cache_mib = 0
+        else:
+            cache_mib = min(8192, max(4096, _round_gib(vram_after_kv_mib * 0.22)))
+    elif vram_total_mib >= 20000:
         # Under heavy spill (<65% residency) on L4 24G, keep LRU cache lean (2 GiB) so static layers
         # stay on GPU during long Prefill instead of spilling onto 6-core host CPU.
         if moe_residency < 0.65:
-            return 2048
-        return min(4096, max(3072, _round_gib(vram_free_mib * 0.18)))
-    if vram_total_mib >= 12000:
-        return 1536
-    return 0
+            cache_mib = 2048
+        else:
+            cache_mib = min(4096, max(2048, _round_gib(vram_after_kv_mib * 0.18)))
+    elif vram_total_mib >= 12000:
+        cache_mib = 1536
+    else:
+        cache_mib = 0
+
+    if cache_mib > 0 and host_ram_headroom_mib is not None:
+        if host_ram_headroom_mib < 2048.0:
+            return 0
+        ram_cap_mib = max(1024, int(host_ram_headroom_mib // 1024.0) * 1024)
+        cache_mib = min(cache_mib, ram_cap_mib)
+    return cache_mib
 
 
 def _estimate_speed_band(
@@ -1061,14 +1090,194 @@ def recommend_colabone_inference_plan(
 
     # Estimate non-Seppia MoE residency for llama.cpp / Strata speculative & cache gating.
     runtime_overhead_mib = _estimate_runtime_overhead_mib(primary_mib)
-    est_base_kv_mib = _estimate_kv_mib(profile, min(ctx, 32768), "q8_0")
+    # llama.cpp's llama_kv_cache_dsv4 (DeepSeek-V4 / V4.1) ignores --kv-unified and allocates
+    # one independent KV stream per parallel slot (n_stream = n_seq_max). For dsv4 on llama.cpp,
+    # size parallel slots up front so KV quant, MoE cache, residency, and spill reflect the true
+    # multi-stream footprint; for all other engines/models (kv_stream_multiplier == 1), size
+    # concurrency after final full_vram / estimated_vram_mib so there is zero estimation drift.
+    kv_per_slot_dedicated = effective_engine == "llama_cpp" and profile["arch_family"] == "deepseek-v4"
+    engine_max_parallel_map: dict[ColabOneConcreteEngine, int] = {
+        "sglang": 64,
+        "seppia": 64,
+        "llama_cpp": 32,
+        "strata": 1,
+    }
+    engine_max_parallel_slots = engine_max_parallel_map[effective_engine]
+    recommended_parallel_slots = 1
+    effective_parallel_slots = 1
+    prelim_dsv4_full_vram = False
+    if kv_per_slot_dedicated:
+        prelim_kv_mode = (
+            "bf16"
+            if req_kv == "bf16"
+            else ("q4_0" if req_kv in ("q4_0", "seal3", "seal2") else "q8_0")
+        )
+        prelim_single_kv_mib = _estimate_kv_mib(profile, ctx, prelim_kv_mode)
+        prelim_est_vram_mib = (
+            int(round(primary_mib)) + prelim_single_kv_mib + runtime_overhead_mib
+            if primary_mib > 0
+            else 0
+        )
+        prelim_dsv4_full_vram = (
+            vram_free_mib > 0 and prelim_est_vram_mib > 0 and prelim_est_vram_mib <= vram_free_mib
+        )
+        prelim_spare_vram_mib = (
+            max(0.0, usable_vram_mib - prelim_est_vram_mib) if usable_vram_mib > 0 else 0.0
+        )
+        if prelim_dsv4_full_vram:
+            if vram_total_mib >= 75000:
+                base_llama_rec = (
+                    16
+                    if prelim_spare_vram_mib >= 28000
+                    else (8 if prelim_spare_vram_mib >= 12000 else 4)
+                )
+            elif vram_total_mib >= 36000:
+                base_llama_rec = 8 if prelim_spare_vram_mib >= 12000 else 4
+            elif vram_total_mib >= 20000:
+                base_llama_rec = 4 if prelim_spare_vram_mib >= 4000 else 2
+            else:
+                base_llama_rec = 2
+            if vram_free_mib > 0:
+                dsv4_plan_kv_mode = (
+                    "q8_0"
+                    if req_kv in ("auto", "q8_0", "seal4")
+                    else ("bf16" if req_kv == "bf16" else "q4_0")
+                )
+                dsv4_unit_kv = max(1, _estimate_kv_mib(profile, ctx, dsv4_plan_kv_mode))
+                dsv4_vram_cap = max(
+                    0.0, usable_vram_mib - primary_mib - runtime_overhead_mib - 6144.0
+                )
+                max_safe_dsv4 = max(1, int(dsv4_vram_cap // dsv4_unit_kv))
+                recommended_parallel_slots = max(1, min(base_llama_rec, max_safe_dsv4))
+            else:
+                recommended_parallel_slots = base_llama_rec
+        elif vram_free_mib > 0:
+            # DeepSeek-V4/V4.1 hybrid offload: compute largest safe slot count whose
+            # dedicated per-slot KV stays within <=28% VRAM and keeps CPU spill + Engram
+            # comfortably inside host RAM (supports 6+ slots @ 1M via symmetric Q4_0 on G4 96G).
+            dsv4_plan_kv_mode = (
+                "q4_0"
+                if req_kv in ("auto", "q4_0", "seal3", "seal2")
+                else ("bf16" if req_kv == "bf16" else "q8_0")
+            )
+            dsv4_unit_kv = max(1, _estimate_kv_mib(profile, ctx, dsv4_plan_kv_mode))
+            dsv4_vram_cap = usable_vram_mib * 0.28
+            if eff_host_ram_mib > 0:
+                base_spill_zero_kv = max(
+                    0.0, primary_mib + runtime_overhead_mib - vram_free_mib
+                )
+                dsv4_ram_cap = max(
+                    0.0, eff_host_ram_mib - ple_mib - 10240.0 - base_spill_zero_kv
+                )
+                dsv4_safe_kv_budget = min(dsv4_vram_cap, dsv4_ram_cap)
+            else:
+                dsv4_safe_kv_budget = dsv4_vram_cap
+            max_safe_dsv4 = max(1, int(dsv4_safe_kv_budget // dsv4_unit_kv))
+            tier_cap = (
+                6
+                if vram_total_mib >= 75000
+                else (3 if vram_total_mib >= 36000 else (2 if vram_total_mib >= 20000 else 1))
+            )
+            recommended_parallel_slots = max(1, min(tier_cap, max_safe_dsv4))
+        elif vram_total_mib >= 75000:
+            recommended_parallel_slots = 4
+        elif vram_total_mib >= 36000:
+            recommended_parallel_slots = 3
+        elif vram_total_mib >= 20000:
+            recommended_parallel_slots = 2
+        else:
+            recommended_parallel_slots = 1
+        effective_parallel_slots = (
+            max(1, min(engine_max_parallel_slots, req_parallel))
+            if req_parallel > 0
+            else recommended_parallel_slots
+        )
+
+    kv_stream_multiplier = effective_parallel_slots if kv_per_slot_dedicated else 1
+
+    # Large-context-first smooth KV cache resolution (bf16 -> q8_0 -> seal4 -> seal3 -> seal2 / q4_0).
+    prelim_drafter_vram_mib = (
+        760
+        if (
+            effective_engine in ("seppia", "sglang")
+            and req_spec in ("auto", "dflash2")
+            and profile["dflash2_drafter_id"]
+            and (effective_engine == "sglang" or vram_free_mib <= 0 or seppia_full_vram_with_dflash2)
+        )
+        else 0
+    )
+    headroom_mib = max(0.0, vram_free_mib - primary_mib - prelim_drafter_vram_mib - runtime_overhead_mib)
+
+    def _resolve_kv_for_ctx(target_ctx: int) -> str:
+        if req_kv != "auto":
+            chosen = req_kv
+            if effective_engine in ("llama_cpp", "strata") and chosen in ("seal4", "seal3", "seal2"):
+                chosen = "q8_0" if chosen == "seal4" else "q4_0"
+            elif effective_engine == "sglang" and chosen in ("seal4", "seal3", "seal2", "q4_0"):
+                chosen = "q8_0"
+            return chosen
+        if effective_engine == "seppia":
+            bf16_need = _estimate_kv_mib(profile, target_ctx, "bf16")
+            q8_need = _estimate_kv_mib(profile, target_ctx, "q8_0")
+            seal4_need = _estimate_kv_mib(profile, target_ctx, "seal4")
+            seal3_need = _estimate_kv_mib(profile, target_ctx, "seal3")
+            if headroom_mib >= bf16_need + 512.0 and target_ctx <= 65536:
+                return "bf16"
+            if headroom_mib >= q8_need + 512.0 and target_ctx <= 262144:
+                return "q8_0"
+            if headroom_mib >= seal4_need or target_ctx <= 262144:
+                return "seal4"
+            if headroom_mib >= seal3_need or target_ctx <= 524288:
+                return "seal3"
+            return "seal2"
+        if effective_engine == "strata":
+            bf16_need = _estimate_kv_mib(profile, target_ctx, "bf16")
+            q8_need = _estimate_kv_mib(profile, target_ctx, "q8_0")
+            if headroom_mib >= bf16_need and target_ctx <= 65536:
+                return "bf16"
+            if headroom_mib >= q8_need or target_ctx <= 262144:
+                return "q8_0"
+            return "q4_0"
+        if effective_engine == "sglang":
+            bf16_need = _estimate_kv_mib(profile, target_ctx, "bf16")
+            return "bf16" if (headroom_mib >= bf16_need or cap_tuple < (8, 9)) else "q8_0"
+        # llama_cpp: keep Q8_0 by default; auto-compact to symmetric Q4_0 when:
+        # 1) non-MLA ultra-long context (>=256K) or VRAM headroom is tight (>=128K), OR
+        # 2) DeepSeek-V4/V4.1 per-slot KV streams exceed the comfort VRAM budget (symmetric Q4_0/Q4_0
+        #    is natively supported by llama.cpp MLA/dsv4 FlashAttention and cuts KV VRAM by ~47%).
+        q8_need_single = _estimate_kv_mib(profile, target_ctx, "q8_0")
+        if kv_per_slot_dedicated:
+            q8_total_need = q8_need_single * kv_stream_multiplier
+            if vram_free_mib > 0:
+                if prelim_dsv4_full_vram:
+                    kv_comfort_mib = max(
+                        4096.0, usable_vram_mib - primary_mib - runtime_overhead_mib - 6144.0
+                    )
+                else:
+                    kv_comfort_mib = max(4096.0, min(14336.0, usable_vram_mib * 0.16))
+                if q8_total_need > kv_comfort_mib:
+                    return "q4_0"
+            return "q8_0"
+        if (not profile.get("is_mla")) and (
+            target_ctx >= 262144
+            or (vram_free_mib > 0 and headroom_mib < q8_need_single and target_ctx >= 131072)
+        ):
+            return "q4_0"
+        return "q8_0"
+
+    effective_kv = _resolve_kv_for_ctx(ctx)
+    per_stream_kv_mib = _estimate_kv_mib(profile, ctx, effective_kv)
+    kv_mib = per_stream_kv_mib * kv_stream_multiplier
+    base_kv_8k_mib = _estimate_kv_mib(profile, 8192, _resolve_kv_for_ctx(8192)) * kv_stream_multiplier
+    kv_delta_from_8k_mib = max(0, kv_mib - base_kv_8k_mib) if ctx > 8192 else 0
+
     if vram_free_mib > 0 and moe_total_mib > 0:
-        if primary_mib + est_base_kv_mib + runtime_overhead_mib <= vram_free_mib:
+        if primary_mib + kv_mib + runtime_overhead_mib <= vram_free_mib:
             generic_moe_residency = 1.0
         else:
             vram_for_generic_moe = max(
                 0.0,
-                vram_free_mib - dense_non_expert_mib - est_base_kv_mib - runtime_overhead_mib,
+                vram_free_mib - dense_non_expert_mib - kv_mib - runtime_overhead_mib,
             )
             generic_moe_residency = min(1.0, vram_for_generic_moe / moe_total_mib)
     else:
@@ -1127,56 +1336,8 @@ def recommend_colabone_inference_plan(
         else:
             effective_spec = "mtp"
 
-    # Large-context-first smooth KV cache resolution (bf16 -> q8_0 -> seal4 -> seal3 -> seal2).
     drafter_vram_mib = 760 if effective_spec == "dflash2" else 0
     headroom_mib = max(0.0, vram_free_mib - primary_mib - drafter_vram_mib - runtime_overhead_mib)
-
-    def _resolve_kv_for_ctx(target_ctx: int) -> str:
-        if req_kv != "auto":
-            chosen = req_kv
-            if effective_engine in ("llama_cpp", "strata") and chosen in ("seal4", "seal3", "seal2"):
-                chosen = "q8_0" if chosen == "seal4" else "q4_0"
-            elif effective_engine == "sglang" and chosen in ("seal4", "seal3", "seal2", "q4_0"):
-                chosen = "q8_0"
-            return chosen
-        if effective_engine == "seppia":
-            bf16_need = _estimate_kv_mib(profile, target_ctx, "bf16")
-            q8_need = _estimate_kv_mib(profile, target_ctx, "q8_0")
-            seal4_need = _estimate_kv_mib(profile, target_ctx, "seal4")
-            seal3_need = _estimate_kv_mib(profile, target_ctx, "seal3")
-            if headroom_mib >= bf16_need + 512.0 and target_ctx <= 65536:
-                return "bf16"
-            if headroom_mib >= q8_need + 512.0 and target_ctx <= 262144:
-                return "q8_0"
-            if headroom_mib >= seal4_need or target_ctx <= 262144:
-                return "seal4"
-            if headroom_mib >= seal3_need or target_ctx <= 524288:
-                return "seal3"
-            return "seal2"
-        if effective_engine == "strata":
-            bf16_need = _estimate_kv_mib(profile, target_ctx, "bf16")
-            q8_need = _estimate_kv_mib(profile, target_ctx, "q8_0")
-            if headroom_mib >= bf16_need and target_ctx <= 65536:
-                return "bf16"
-            if headroom_mib >= q8_need or target_ctx <= 262144:
-                return "q8_0"
-            return "q4_0"
-        if effective_engine == "sglang":
-            bf16_need = _estimate_kv_mib(profile, target_ctx, "bf16")
-            return "bf16" if (headroom_mib >= bf16_need or cap_tuple < (8, 9)) else "q8_0"
-        # llama_cpp: keep Q8_0 by default; auto-compact to Q4_0 on ultra-long non-MLA contexts when VRAM is tight.
-        q8_need = _estimate_kv_mib(profile, target_ctx, "q8_0")
-        if (not profile.get("is_mla")) and (
-            target_ctx >= 262144
-            or (vram_free_mib > 0 and headroom_mib < q8_need and target_ctx >= 131072)
-        ):
-            return "q4_0"
-        return "q8_0"
-
-    effective_kv = _resolve_kv_for_ctx(ctx)
-    kv_mib = _estimate_kv_mib(profile, ctx, effective_kv)
-    base_kv_8k_mib = _estimate_kv_mib(profile, 8192, _resolve_kv_for_ctx(8192))
-    kv_delta_from_8k_mib = max(0, kv_mib - base_kv_8k_mib) if ctx > 8192 else 0
     active_weight_mib = int(round(primary_mib))
     host_ple_mib = int(round(ple_mib))
     estimated_vram_mib = (
@@ -1219,8 +1380,35 @@ def recommend_colabone_inference_plan(
         if (effective_engine != "seppia" or full_vram)
         else int(round(moe_total_mib))
     )
-    llama_spill_mib = (
+    base_llama_spill_mib = (
         max(0.0, float(estimated_vram_mib) - float(vram_free_mib))
+        if (vram_free_mib > 0 and estimated_vram_mib > 0)
+        else 0.0
+    )
+    # Only cap MoE LRU cache by host RAM when base spill + PLE actually fits in host RAM
+    # (so shrinking MoE cache genuinely prevents host RAM overflow rather than disabling
+    # small GPU caches on RAM-constrained GPUs like T4 12G running 56G models).
+    moe_cache_ram_cap_mib = (
+        eff_host_ram_mib - base_llama_spill_mib - ple_mib - 4096.0
+        if (
+            eff_host_ram_mib > 0
+            and ple_mib > 0
+            and (base_llama_spill_mib + ple_mib + 4096.0) < eff_host_ram_mib
+        )
+        else None
+    )
+    moe_cache_mib = 0
+    if effective_engine == "llama_cpp" and profile["is_moe"] and not full_vram:
+        moe_cache_mib = _compute_llama_moe_cache_mib(
+            vram_total_mib,
+            vram_free_mib,
+            primary_mib,
+            kv_mib,
+            moe_residency=effective_moe_residency,
+            host_ram_headroom_mib=moe_cache_ram_cap_mib,
+        )
+    llama_spill_mib = (
+        max(0.0, float(estimated_vram_mib + moe_cache_mib) - float(vram_free_mib))
         if (vram_free_mib > 0 and estimated_vram_mib > 0)
         else 0.0
     )
@@ -1251,15 +1439,6 @@ def recommend_colabone_inference_plan(
         drafter_vram_mib,
         effective_kv,
     )
-    moe_cache_mib = 0
-    if effective_engine == "llama_cpp" and profile["is_moe"] and not full_vram:
-        moe_cache_mib = _compute_llama_moe_cache_mib(
-            vram_total_mib,
-            vram_free_mib,
-            primary_mib,
-            kv_mib,
-            moe_residency=effective_moe_residency,
-        )
 
     # Recommended context length (large-context-first while respecting VRAM headroom).
     if effective_engine == "seppia":
@@ -1482,6 +1661,148 @@ def recommend_colabone_inference_plan(
             }
         warnings.append(warn_llama_mtp)
 
+    if not kv_per_slot_dedicated:
+        spare_for_concurrency_mib = (
+            max(0.0, usable_vram_mib - estimated_vram_mib) if usable_vram_mib > 0 else 0.0
+        )
+        if effective_engine == "sglang":
+            if vram_total_mib >= 75000:
+                recommended_parallel_slots = (
+                    32
+                    if spare_for_concurrency_mib >= 30000
+                    else (16 if spare_for_concurrency_mib >= 14000 else 8)
+                )
+            elif vram_total_mib >= 36000:
+                recommended_parallel_slots = 16 if spare_for_concurrency_mib >= 12000 else 8
+            elif vram_total_mib >= 20000:
+                recommended_parallel_slots = 8 if spare_for_concurrency_mib >= 4000 else 4
+            else:
+                recommended_parallel_slots = 4
+        elif effective_engine == "seppia":
+            if full_vram:
+                if vram_total_mib >= 75000:
+                    recommended_parallel_slots = 16 if spare_for_concurrency_mib >= 24000 else 8
+                elif vram_total_mib >= 36000:
+                    recommended_parallel_slots = 8 if spare_for_concurrency_mib >= 10000 else 4
+                else:
+                    recommended_parallel_slots = 4
+            else:
+                if vram_total_mib >= 75000:
+                    recommended_parallel_slots = 4
+                elif vram_total_mib >= 20000:
+                    recommended_parallel_slots = 2
+                else:
+                    recommended_parallel_slots = 1
+        elif effective_engine == "strata":
+            recommended_parallel_slots = 1
+        else:  # llama_cpp (--kv-unified + continuous batching)
+            if full_vram:
+                if vram_total_mib >= 75000:
+                    recommended_parallel_slots = (
+                        16
+                        if spare_for_concurrency_mib >= 28000
+                        else (8 if spare_for_concurrency_mib >= 12000 else 4)
+                    )
+                elif vram_total_mib >= 36000:
+                    recommended_parallel_slots = 8 if spare_for_concurrency_mib >= 12000 else 4
+                elif vram_total_mib >= 20000:
+                    recommended_parallel_slots = 4 if spare_for_concurrency_mib >= 4000 else 2
+                else:
+                    recommended_parallel_slots = 2
+            else:
+                if vram_total_mib >= 75000:
+                    recommended_parallel_slots = 4
+                elif vram_total_mib >= 36000:
+                    recommended_parallel_slots = 3
+                elif vram_total_mib >= 20000:
+                    recommended_parallel_slots = 2
+                else:
+                    recommended_parallel_slots = 1
+        effective_parallel_slots = (
+            max(1, min(engine_max_parallel_slots, req_parallel))
+            if req_parallel > 0
+            else recommended_parallel_slots
+        )
+
+    if (
+        effective_engine_available
+        and effective_engine == "llama_cpp"
+        and kv_per_slot_dedicated
+        and effective_parallel_slots > 1
+        and vram_free_mib > 0
+        and primary_mib > 0
+    ):
+        kv_vram_heavy = (
+            ((not full_vram) or estimated_vram_mib > usable_vram_mib)
+            and kv_mib >= usable_vram_mib * 0.28
+        )
+        ram_overflow_from_kv = (not full_vram) and (not llama_host_ram_fits) and kv_mib >= 4096
+        if kv_vram_heavy or ram_overflow_from_kv:
+            ctx_lbl = _format_ctx_label(ctx)
+            q4_unit_kv = _estimate_kv_mib(profile, ctx, "q4_0")
+            q4_cur_slots_kv = q4_unit_kv * kv_stream_multiplier
+            q4_fixes_cur_slots = (
+                effective_kv != "q4_0"
+                and q4_cur_slots_kv < usable_vram_mib * 0.28
+                and (
+                    eff_host_ram_mib <= 0
+                    or max(0.0, primary_mib + q4_cur_slots_kv + runtime_overhead_mib - vram_free_mib)
+                    + ple_mib
+                    + 6144.0
+                    <= eff_host_ram_mib
+                )
+            )
+            unit_for_safe = q4_unit_kv if req_kv in ("auto", "q4_0") else per_stream_kv_mib
+            safe_slots = 1
+            for cand_slots in (8, 6, 4, 2, 1):
+                if cand_slots >= effective_parallel_slots:
+                    continue
+                cand_kv = unit_for_safe * cand_slots
+                cand_spill = max(
+                    0.0, primary_mib + cand_kv + runtime_overhead_mib - vram_free_mib
+                )
+                cand_ram_ok = (
+                    eff_host_ram_mib <= 0
+                    or cand_spill + ple_mib + 6144.0 <= eff_host_ram_mib
+                )
+                if cand_kv < usable_vram_mib * 0.28 and cand_ram_ok:
+                    safe_slots = cand_slots
+                    break
+            warn_parallel: dict[str, Any] = {
+                "code": "llama_parallel_kv_overflow",
+                "severity": "warning",
+                "message": (
+                    f"DeepSeek-V4 / V4.1 在 llama.cpp 中每个并发槽位会分配独立 KV 缓存，当前 {effective_parallel_slots} 并发 × {ctx_lbl}（{effective_kv.upper()}）约占 {kv_mib / 1024:.1f} GB 显存，会挤出主干权重并触发宿主机磁盘频繁换页。"
+                ),
+            }
+            if q4_fixes_cur_slots:
+                warn_parallel["action"] = {
+                    "label": "切换为 Q4_0 KV",
+                    "kv_cache_mode": "q4_0",
+                }
+                if safe_slots < effective_parallel_slots:
+                    warn_parallel["secondary_action"] = {
+                        "label": f"降至 {safe_slots} 并发",
+                        "parallel_slots": safe_slots,
+                    }
+            else:
+                warn_parallel["action"] = {
+                    "label": f"调整为 {safe_slots} 并发（推荐）",
+                    "parallel_slots": safe_slots,
+                }
+                if effective_kv != "q4_0" and q4_unit_kv < per_stream_kv_mib:
+                    warn_parallel["secondary_action"] = {
+                        "label": "切换为 Q4_0 KV",
+                        "kv_cache_mode": "q4_0",
+                    }
+                elif ctx > 262144:
+                    next_ctx = 524288 if ctx > 524288 else 262144
+                    warn_parallel["secondary_action"] = {
+                        "label": f"缩至 {_format_ctx_label(next_ctx)} 上下文",
+                        "context_length": next_ctx,
+                    }
+            warnings.append(warn_parallel)
+
     # Per-device peak-performance tuning parameters.
     is_hopper_gpu = cap_tuple == (9, 0) or "H100" in gpu_name.upper() or "H200" in gpu_name.upper()
     is_blackwell_gpu = cap_tuple >= (10, 0) or "PRO 6000" in gpu_name.upper() or bool(re.search(r"\bG4\b", gpu_name.upper()))
@@ -1507,84 +1828,15 @@ def recommend_colabone_inference_plan(
         sg_mem_frac = 0.81 if effective_spec == "dflash2" else 0.85
         sg_chunked = 4096
 
-    # Adaptive concurrency slots per engine, VRAM headroom, and residency tier.
-    engine_max_parallel_map: dict[ColabOneConcreteEngine, int] = {
-        "sglang": 64,
-        "seppia": 64,
-        "llama_cpp": 32,
-        "strata": 1,
-    }
-    engine_max_parallel_slots = engine_max_parallel_map[effective_engine]
-    spare_for_concurrency_mib = (
-        max(0.0, usable_vram_mib - estimated_vram_mib) if usable_vram_mib > 0 else 0.0
-    )
-    if effective_engine == "sglang":
-        if vram_total_mib >= 75000:
-            recommended_parallel_slots = (
-                32
-                if spare_for_concurrency_mib >= 30000
-                else (16 if spare_for_concurrency_mib >= 14000 else 8)
-            )
-        elif vram_total_mib >= 36000:
-            recommended_parallel_slots = 16 if spare_for_concurrency_mib >= 12000 else 8
-        elif vram_total_mib >= 20000:
-            recommended_parallel_slots = 8 if spare_for_concurrency_mib >= 4000 else 4
-        else:
-            recommended_parallel_slots = 4
-    elif effective_engine == "seppia":
-        if full_vram:
-            if vram_total_mib >= 75000:
-                recommended_parallel_slots = 16 if spare_for_concurrency_mib >= 24000 else 8
-            elif vram_total_mib >= 36000:
-                recommended_parallel_slots = 8 if spare_for_concurrency_mib >= 10000 else 4
-            else:
-                recommended_parallel_slots = 4
-        else:
-            if vram_total_mib >= 75000:
-                recommended_parallel_slots = 4
-            elif vram_total_mib >= 20000:
-                recommended_parallel_slots = 2
-            else:
-                recommended_parallel_slots = 1
-    elif effective_engine == "strata":
-        recommended_parallel_slots = 1
-    else:  # llama_cpp (--kv-unified + continuous batching)
-        if full_vram:
-            if vram_total_mib >= 75000:
-                recommended_parallel_slots = (
-                    16
-                    if spare_for_concurrency_mib >= 28000
-                    else (8 if spare_for_concurrency_mib >= 12000 else 4)
-                )
-            elif vram_total_mib >= 36000:
-                recommended_parallel_slots = 8 if spare_for_concurrency_mib >= 12000 else 4
-            elif vram_total_mib >= 20000:
-                recommended_parallel_slots = 4 if spare_for_concurrency_mib >= 4000 else 2
-            else:
-                recommended_parallel_slots = 2
-        else:
-            if vram_total_mib >= 75000:
-                recommended_parallel_slots = 4
-            elif vram_total_mib >= 36000:
-                recommended_parallel_slots = 3
-            elif vram_total_mib >= 20000:
-                recommended_parallel_slots = 2
-            else:
-                recommended_parallel_slots = 1
-
-    if req_parallel > 0:
-        effective_parallel_slots = max(1, min(engine_max_parallel_slots, req_parallel))
-    else:
-        effective_parallel_slots = recommended_parallel_slots
-
     # For full-VRAM llama.cpp with generous spare VRAM, expand the unified KV pool
     # (up to 4x per-request ctx, capped by safe VRAM margin & 1M tokens) so multiple
     # concurrent full-context requests share the pool without premature KV exhaustion.
-    # For hybrid offload, keep kv_pool_tokens == ctx so zero GPU layers get evicted to RAM.
+    # For hybrid offload or non-unified dsv4 streams, keep kv_pool_tokens == ctx.
     kv_pool_tokens = ctx
     if (
         effective_engine == "llama_cpp"
         and full_vram
+        and (not kv_per_slot_dedicated)
         and effective_parallel_slots > 1
         and usable_vram_mib > 0
         and active_weight_mib > 0
@@ -1614,9 +1866,15 @@ def recommend_colabone_inference_plan(
     else:
         llama_batch_size, llama_ubatch_size = 0, 0
 
-    # Reduce prefill burst stalls across active decode streams when running >= 4 parallel slots.
-    # When llama_ubatch_size == 0, llama-server already defaults to ubatch 512 natively.
-    if effective_engine == "llama_cpp" and effective_parallel_slots >= 4 and llama_ubatch_size > 512:
+    # Reduce prefill burst stalls across active decode streams when running >= 4 parallel slots
+    # on full-VRAM models (where weights live in HBM/GDDR). Keep ubatch=1024 on hybrid CPU-offloaded
+    # MoE models so prefill does not double full CPU-RAM expert scans and cut prefill speed in half.
+    if (
+        effective_engine == "llama_cpp"
+        and full_vram
+        and effective_parallel_slots >= 4
+        and llama_ubatch_size > 512
+    ):
         llama_ubatch_size = 512
 
     if full_vram and vram_total_mib >= 75000:
@@ -1731,6 +1989,7 @@ def recommend_colabone_inference_plan(
             "llama_ubatch_size": llama_ubatch_size,
             "llama_parallel_slots": effective_parallel_slots if effective_engine == "llama_cpp" else 0,
             "llama_kv_pool_tokens": kv_pool_tokens if effective_engine == "llama_cpp" else 0,
+            "llama_kv_per_slot_dedicated": kv_per_slot_dedicated,
             "llama_mtp_draft_n": llama_mtp_draft_n,
             "seppia_embed_host": seppia_embed_host,
             "seppia_max_batch": effective_parallel_slots if effective_engine == "seppia" else 0,

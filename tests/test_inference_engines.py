@@ -3218,9 +3218,10 @@ def test_adaptive_parallel_slots_and_llama_ubatch_tuning_across_engines(tmp_path
         "total_mib": 97887,
         "used_mib": 300,
     }
-    # 1. 207.6 GiB hybrid offload DeepSeek-V4.1-Flash @ 512K ctx on 96G Blackwell:
-    #    Auto chooses 4 parallel slots, keeps unified KV pool at 512K (zero VRAM eviction),
-    #    and lowers --ubatch-size to 512 for smooth multi-slot decode interleaving.
+    # 1. 207.6 GiB hybrid offload DeepSeek-V4.1-Flash @ 512K & 1M ctx on 96G Blackwell:
+    #    llama_kv_cache_dsv4 allocates dedicated KV per slot, so auto picks 6 slots with symmetric
+    #    Q4_0 KV to fit 1M x 6 cleanly inside VRAM + 170G host RAM, while keeping --ubatch-size 1024
+    #    so hybrid CPU-offloaded MoE prefill never gets halved.
     ds_hybrid = ModelSpec(
         id="ds-v41-flash",
         name="DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
@@ -3250,33 +3251,89 @@ def test_adaptive_parallel_slots_and_llama_ubatch_tuning_across_engines(tmp_path
     )
     assert rec_ds["effective_engine"] == "llama_cpp"
     assert rec_ds["full_vram"] is False
-    assert rec_ds["parallel_slots"] == 4
-    assert rec_ds["recommended_parallel_slots"] == 4
+    assert rec_ds["parallel_slots"] == 6
+    assert rec_ds["recommended_parallel_slots"] == 6
+    assert rec_ds["kv_cache_mode"] == "q4_0"
     assert rec_ds["kv_pool_tokens"] == 524288
     assert rec_ds["tuning"]["llama_batch_size"] == 2048
-    assert rec_ds["tuning"]["llama_ubatch_size"] == 512
+    assert rec_ds["tuning"]["llama_ubatch_size"] == 1024
+    assert rec_ds["warnings"] == []
+
+    # 1M context with auto concurrency (6 slots) and manual 8 slots fit cleanly with symmetric Q4_0;
+    # manual 16 slots @ 1M emits llama_parallel_kv_overflow with actionable one-click downgrade.
+    rec_ds_1m = recommend_colabone_inference_plan(
+        ds_hybrid, gpu=g4_gpu, host_ram_avail_mib=170000, context_length=1048576
+    )
+    assert rec_ds_1m["parallel_slots"] == 6
+    assert rec_ds_1m["kv_cache_mode"] == "q4_0"
+    assert rec_ds_1m["tuning"]["llama_ubatch_size"] == 1024
+    assert rec_ds_1m["memory"]["ple_fits_in_ram"] is True
+    assert rec_ds_1m["warnings"] == []
+
+    rec_ds_1m_8 = recommend_colabone_inference_plan(
+        ds_hybrid,
+        gpu=g4_gpu,
+        host_ram_avail_mib=170000,
+        context_length=1048576,
+        requested_parallel_slots=8,
+    )
+    assert rec_ds_1m_8["parallel_slots"] == 8
+    assert rec_ds_1m_8["kv_cache_mode"] == "q4_0"
+    assert rec_ds_1m_8["memory"]["ple_fits_in_ram"] is True
+    assert rec_ds_1m_8["warnings"] == []
+
+    rec_ds_1m_16 = recommend_colabone_inference_plan(
+        ds_hybrid,
+        gpu=g4_gpu,
+        host_ram_avail_mib=170000,
+        context_length=1048576,
+        requested_parallel_slots=16,
+    )
+    assert rec_ds_1m_16["parallel_slots"] == 16
+    assert "llama_parallel_kv_overflow" in {w["code"] for w in rec_ds_1m_16["warnings"]}
+    w_ov = next(w for w in rec_ds_1m_16["warnings"] if w["code"] == "llama_parallel_kv_overflow")
+    assert 1 <= w_ov["action"]["parallel_slots"] <= 8
+    assert w_ov["secondary_action"]["context_length"] == 524288
+
+    # Forcing Q8_0 KV with 6 slots @ 1M triggers overflow warning suggesting Q4_0 KV as primary fix.
+    rec_ds_1m_6_q8 = recommend_colabone_inference_plan(
+        ds_hybrid,
+        gpu=g4_gpu,
+        host_ram_avail_mib=170000,
+        context_length=1048576,
+        requested_parallel_slots=6,
+        requested_kv_cache="q8_0",
+    )
+    assert "llama_parallel_kv_overflow" in {w["code"] for w in rec_ds_1m_6_q8["warnings"]}
+    w_q8 = next(w for w in rec_ds_1m_6_q8["warnings"] if w["code"] == "llama_parallel_kv_overflow")
+    assert w_q8["action"]["kv_cache_mode"] == "q4_0"
 
     rt = ColabOneRuntime(tmp_path / "rt", Path("catalog"))
+    rt.host_memory_mib = lambda: 170000
+    ds_1m = ModelSpec.model_validate(ds_hybrid.model_dump() | {"context_length": 1048576})
     needs_hybrid, plans = rt._build_llama_load_plans(
-        tmp_path / "llama-server", ds_hybrid, tmp_path / "ds.gguf", g4_gpu
+        tmp_path / "llama-server", ds_1m, tmp_path / "ds.gguf", g4_gpu
     )
     assert needs_hybrid is True
     primary_label, primary_args = plans[0]
-    assert "4 并发" in primary_label
-    assert primary_args[primary_args.index("--parallel") + 1] == "4"
-    assert primary_args[primary_args.index("--ctx-size") + 1] == "524288"
-    assert primary_args[primary_args.index("--ubatch-size") + 1] == "512"
+    assert "6 并发" in primary_label
+    assert primary_args[primary_args.index("--parallel") + 1] == "6"
+    assert primary_args[primary_args.index("--ctx-size") + 1] == "1048576"
+    assert primary_args[primary_args.index("--ubatch-size") + 1] == "1024"
+    assert primary_args[primary_args.index("--cache-type-k") + 1] == "q4_0"
+    assert primary_args[primary_args.index("--cache-type-v") + 1] == "q4_0"
     assert "--kv-unified" in primary_args
     # Minimal compat fallback still keeps --parallel 1 (without --kv-unified).
     assert plans[-1][1][plans[-1][1].index("--parallel") + 1] == "1"
 
-    # Manual override to parallel_slots=2 restores --ubatch-size 1024.
-    ds_low = ModelSpec.model_validate(ds_hybrid.model_dump() | {"parallel_slots": 2})
+    # Manual override to parallel_slots=2 keeps --ubatch-size 1024 and preserves Q8_0 KV at 1M.
+    ds_low = ModelSpec.model_validate(ds_1m.model_dump() | {"parallel_slots": 2})
     _, plans_low = rt._build_llama_load_plans(
         tmp_path / "llama-server", ds_low, tmp_path / "ds.gguf", g4_gpu
     )
     assert plans_low[0][1][plans_low[0][1].index("--parallel") + 1] == "2"
     assert plans_low[0][1][plans_low[0][1].index("--ubatch-size") + 1] == "1024"
+    assert plans_low[0][1][plans_low[0][1].index("--cache-type-k") + 1] == "q8_0"
 
     # 2. Full-VRAM Qwen4-35B-A3B on 96G Blackwell expands unified KV pool and scales slots per engine.
     q8 = _qwen4_gguf_spec(quant="Q8_0", shard1_gb=35.6, shard2_gb=20.3)
@@ -3334,6 +3391,338 @@ def test_adaptive_parallel_slots_and_llama_ubatch_tuning_across_engines(tmp_path
     assert sg_plans[0].parallel_slots == 32
     assert sg_plans[0].args[sg_plans[0].args.index("--max-running-requests") + 1] == "32"
     assert "--max-running-requests" not in sg_plans[-1].args
+
+
+def test_proc_maps_unmapped_eviction_memory_details_and_protected_backbone_prewarm(
+    tmp_path, monkeypatch
+):
+    import os
+    from server.inference_engines import ColabOneEngineLaunchPlan, ColabOneLlamaCppAdapter
+    from server.runtime import (
+        ColabOneRuntime,
+        ColabOneTask,
+        _colabone_evict_unmapped_file_pages,
+        _colabone_read_proc_mapped_ranges,
+    )
+    from server.telemetry import ColabOneResourceSampler
+
+    # 1. memory_details parses extended /proc/meminfo counters accurately.
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(
+        "\n".join(
+            [
+                "MemTotal:       185000000 kB",
+                "MemFree:         20000000 kB",
+                "MemAvailable:   170000000 kB",
+                "Buffers:          1000000 kB",
+                "Cached:         140000000 kB",
+                "Active(file):    70000000 kB",
+                "Inactive(file):  68000000 kB",
+                "SReclaimable:     4000000 kB",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    det = ColabOneResourceSampler.memory_details(meminfo)
+    assert det["total_bytes"] == 185000000 * 1024
+    assert det["free_bytes"] == 20000000 * 1024
+    assert det["available_bytes"] == 170000000 * 1024
+    assert det["active_file_bytes"] == 70000000 * 1024
+    assert det["inactive_file_bytes"] == 68000000 * 1024
+    assert det["cached_bytes"] == 140000000 * 1024
+
+    # 2. _colabone_read_proc_mapped_ranges + _colabone_evict_unmapped_file_pages evicts ONLY
+    #    inward-aligned unmapped gaps and never touches mapped CPU backbone bytes.
+    rt = ColabOneRuntime(tmp_path / "rt", ROOT / "catalog")
+    model_dir = rt.models_dir / "ds-evict"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    shard_gpu_only = model_dir / "model-00001-of-00002.gguf"
+    shard_mixed = model_dir / "model-00002-of-00002.gguf"
+    shard_gpu_only.write_bytes(b"\x11" * (64 * 1024))
+    shard_mixed.write_bytes(b"\x22" * (128 * 1024))
+
+    st_mixed = os.stat(shard_mixed)
+    dev_maj = os.major(st_mixed.st_dev) if hasattr(os, "major") else 0
+    dev_min = os.minor(st_mixed.st_dev) if hasattr(os, "minor") else 0
+    # shard_gpu_only has 0 VMAs (100% uploaded to GPU & unmapped);
+    # shard_mixed has [16 KiB, 64 KiB) mapped (leaving [0, 16 KiB) and [64 KiB, 128 KiB) unmapped).
+    fake_maps = tmp_path / "proc_maps"
+    fake_maps.write_text(
+        f"7f0000004000-7f0000010000 r--p 00004000 {dev_maj:02x}:{dev_min:02x} {st_mixed.st_ino} {shard_mixed.resolve()}\n",
+        encoding="utf-8",
+    )
+    mapped = _colabone_read_proc_mapped_ranges(
+        12345,
+        [shard_gpu_only, shard_mixed],
+        root_resolved=rt.root.resolve(),
+        proc_maps_path=fake_maps,
+    )
+    assert mapped is not None
+    assert mapped[shard_gpu_only] == []
+    assert mapped[shard_mixed] == [(16 * 1024, 64 * 1024)]
+
+    advise_calls: list[tuple[int, int, str]] = []
+    monkeypatch.setattr(
+        "server.runtime._colabone_fadvise",
+        lambda fd, off, length, name: advise_calls.append((off, length, name)),
+    )
+    evicted, total_mapped, mapped_out = _colabone_evict_unmapped_file_pages(
+        12345,
+        [shard_gpu_only, shard_mixed],
+        root_resolved=rt.root.resolve(),
+        proc_maps_path=fake_maps,
+    )
+    assert total_mapped == 48 * 1024
+    assert evicted == 64 * 1024 + 16 * 1024 + 64 * 1024
+    assert mapped_out == mapped
+    assert (0, 64 * 1024, "POSIX_FADV_DONTNEED") in advise_calls
+    assert (0, 16 * 1024, "POSIX_FADV_DONTNEED") in advise_calls
+    assert (64 * 1024, 64 * 1024, "POSIX_FADV_DONTNEED") in advise_calls
+    # Mapped interval [16 KiB, 64 KiB) must NEVER be advised DONTNEED.
+    for off, length, _ in advise_calls:
+        if length != 64 * 1024 or off != 0:
+            assert off + length <= 16 * 1024 or off >= 64 * 1024
+
+    # 2b. Safety gate: when /proc/<pid>/maps has ZERO mappings across all target files (e.g.,
+    #     Strata Python wrapper PID, --no-mmap, or non-mmap engine), NEVER call fadvise DONTNEED.
+    empty_maps = tmp_path / "proc_maps_empty"
+    empty_maps.write_text("7f0000000000-7f0000001000 r-xp 00000000 00:00 0 [vdso]\n", encoding="utf-8")
+    advise_empty: list[tuple[int, int, str]] = []
+    monkeypatch.setattr(
+        "server.runtime._colabone_fadvise",
+        lambda fd, off, length, name: advise_empty.append((off, length, name)),
+    )
+    evicted_e, total_mapped_e, mapped_out_e = _colabone_evict_unmapped_file_pages(
+        12345,
+        [shard_gpu_only, shard_mixed],
+        root_resolved=rt.root.resolve(),
+        proc_maps_path=empty_maps,
+    )
+    assert evicted_e == 0
+    assert total_mapped_e == -1
+    assert mapped_out_e is None
+    assert advise_empty == []
+
+    # 2c. Full-VRAM DeepSeek-V4 (45G on 80G H100 @ 512K) auto-slots must NOT emit false
+    #     llama_parallel_kv_overflow warning, and 16 slots + explicit Q8_0 must keep
+    #     primary_action transparent (parallel_slots=4, no silent kv_cache_mode mutation)
+    #     while offering Q4_0 as secondary_action.
+    h100_gpu = {"name": "NVIDIA H100 80GB HBM3", "total_mib": 81559, "used_mib": 1000, "compute_cap": "9.0"}
+    ds_45g = ModelSpec(
+        id="ds-v4-45g-full",
+        name="DeepSeek-V4-45G-IQ4",
+        description="full vram dsv4",
+        format="gguf",
+        files=[
+            ModelFile(
+                repo="org/ds4",
+                revision="a" * 40,
+                path="DeepSeek-V4-IQ4_XS.gguf",
+                size=45 * 1024**3,
+                sha256="d" * 64,
+                role="model",
+            )
+        ],
+    )
+    rec_dsv4_full = recommend_colabone_inference_plan(
+        ds_45g, gpu=h100_gpu, host_ram_avail_mib=170000, context_length=524288
+    )
+    assert rec_dsv4_full["full_vram"] is True
+    assert rec_dsv4_full["tuning"]["llama_kv_per_slot_dedicated"] is True
+    assert all(w["code"] != "llama_parallel_kv_overflow" for w in rec_dsv4_full["warnings"])
+
+    ds_207g = ModelSpec(
+        id="ds-v41-207g-q8-16",
+        name="DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+        description="engram",
+        format="gguf",
+        files=[
+            ModelFile(
+                repo="org/ds41",
+                revision="a" * 40,
+                path="DeepSeek-V4.1-Flash-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf",
+                size=int(207.57 * 1024**3),
+                sha256="e" * 64,
+                role="model",
+            )
+        ],
+    )
+    g4_gpu = {"name": "NVIDIA RTX PRO 6000 Blackwell", "total_mib": 97887, "used_mib": 800, "compute_cap": "12.0"}
+    rec_16_q8 = recommend_colabone_inference_plan(
+        ds_207g,
+        gpu=g4_gpu,
+        host_ram_avail_mib=170000,
+        context_length=1048576,
+        requested_kv_cache="q8_0",
+        requested_parallel_slots=16,
+    )
+    ov_q8 = next(w for w in rec_16_q8["warnings"] if w["code"] == "llama_parallel_kv_overflow")
+    assert ov_q8["action"]["parallel_slots"] == 4
+    assert "kv_cache_mode" not in ov_q8["action"]
+    assert ov_q8["secondary_action"]["kv_cache_mode"] == "q4_0"
+
+    # 2d. ColabOneLlamaCppAdapter propagates kv_per_slot_dedicated into plan.extra.
+    rt_adapter = ColabOneRuntime(tmp_path / "rt_ad", ROOT / "catalog")
+    monkeypatch.setattr(rt_adapter, "host_memory_mib", lambda: 170000)
+    _, dsv4_plans = ColabOneLlamaCppAdapter.build_launch_plans(
+        rt_adapter,
+        tmp_path / "llama-server",
+        "b13409",
+        ds_207g.model_copy(update={"context_length": 1048576}),
+        tmp_path / "ds.gguf",
+        g4_gpu,
+        rec_16_q8,
+        base_env={},
+        engine_base=tmp_path,
+    )
+    assert dsv4_plans[0].extra["kv_per_slot_dedicated"] is True
+
+    # 3. _prewarm_model_page_cache reserves live CPU-offloaded backbone before warming PLE so
+    #    MemAvailable double-counting never evicts active CPU MoE weights.
+    monkeypatch.undo()
+    monkeypatch.setattr("server.runtime._COLABONE_PAGE_CACHE_MIN_FILE_BYTES", 256 * 1024)
+    rt2 = ColabOneRuntime(tmp_path / "rt2", ROOT / "catalog")
+    d2 = rt2.models_dir / "ds-protect"
+    d2.mkdir(parents=True, exist_ok=True)
+    bb_file = d2 / "DeepSeek-V4.1-Flash-00001-of-00002.gguf"
+    ple_file = d2 / "DeepSeek-V4.1-Flash-00002-of-00002.gguf"
+    bb_file.write_bytes(b"GGUF" + b"\x01" * (2 * 1024 * 1024))
+    ple_file.write_bytes(b"GGUF" + b"\x02" * (2 * 1024 * 1024))
+    spec = ModelSpec(
+        id="ds-protect",
+        name="DeepSeek-V4.1-Flash-Engram",
+        description="engram",
+        format="gguf",
+        files=[
+            ModelFile(
+                repo="org/ds",
+                revision="a" * 40,
+                path=bb_file.name,
+                size=bb_file.stat().st_size,
+                sha256="b" * 64,
+                role="model",
+            ),
+            ModelFile(
+                repo="org/ds",
+                revision="a" * 40,
+                path=ple_file.name,
+                size=ple_file.stat().st_size,
+                sha256="c" * 64,
+                role="shard",
+            ),
+        ],
+    )
+    plan_hybrid = ColabOneEngineLaunchPlan(
+        engine_id="llama_cpp",
+        engine_version="b13409",
+        label="hybrid",
+        args=["llama-server"],
+        env={},
+        effective_ctx=1048576,
+        moe_cache_mib=24576,
+        needs_hybrid=True,
+    )
+
+    class _AliveProc:
+        returncode = None
+
+        def poll(self):
+            return None
+
+    # Simulate 100 GiB host RAM available where 120 GiB CPU backbone is already resident
+    # -> 0 headroom left after protecting CPU backbone -> skips PLE prewarm with warning!
+    monkeypatch.setattr(rt2, "host_memory_mib", lambda: 102400)
+    monkeypatch.setattr(
+        rt2,
+        "gpu_info",
+        lambda: {"name": "RTX PRO 6000", "total_mib": 97887, "used_mib": 95000},
+    )
+    # Mark backbone hot (0 cold) and PLE cold (2 MiB cold).
+    monkeypatch.setattr(
+        "server.runtime._colabone_probe_cold_file_spans",
+        lambda fd, fsize, **kw: (
+            (0, []) if os.fstat(fd).st_ino == os.stat(bb_file).st_ino else (fsize, [(0, fsize)])
+        ),
+    )
+    eng_rec_overloaded = {
+        "model_profile": {
+            "format": "gguf",
+            "primary_bytes": 129 * 1024**3,
+            "ple_bytes": 78 * 1024**3,
+            "is_exl3": False,
+        },
+        "memory": {
+            "kv_cache_mib": 60000,
+            "runtime_overhead_mib": 1536,
+        },
+        "gpu": {"vram_free_mib": 96687},
+    }
+    task_skip = ColabOneTask("load", spec.id)
+    warmed_skip = rt2._prewarm_model_page_cache(
+        task_skip, _AliveProc(), spec, bb_file, plan_hybrid, eng_rec_overloaded
+    )
+    assert warmed_skip == 0
+    assert any("已跳过 Engram/PLE 预读以避免驱逐主干权重" in lg["message"] for lg in task_skip.logs)
+
+    # With 170 GiB host RAM and healthy 15.6 GiB Q4_0 KV (~54 GiB static GPU, ~75 GiB CPU backbone),
+    # remaining budget (~81 GiB) cleanly allows warming the cold PLE shard!
+    monkeypatch.setattr(rt2, "host_memory_mib", lambda: 174080)
+    eng_rec_healthy = {
+        "model_profile": {
+            "format": "gguf",
+            "primary_bytes": 129 * 1024**3,
+            "ple_bytes": 78 * 1024**3,
+            "is_exl3": False,
+        },
+        "memory": {
+            "kv_cache_mib": 15972,
+            "runtime_overhead_mib": 1536,
+        },
+        "gpu": {"vram_free_mib": 96687},
+    }
+    task_ok = ColabOneTask("load", spec.id)
+    warmed_ok = rt2._prewarm_model_page_cache(
+        task_ok, _AliveProc(), spec, bb_file, plan_hybrid, eng_rec_healthy
+    )
+    assert warmed_ok == ple_file.stat().st_size
+    assert any("权重内存缓存预热完成" in lg["message"] for lg in task_ok.logs)
+
+    # 4. Non-llama engines (e.g. strata wrapper PID) must NEVER invoke /proc/<pid>/maps eviction.
+    evict_called = []
+    monkeypatch.setattr(
+        "server.runtime._colabone_evict_unmapped_file_pages",
+        lambda *a, **kw: (evict_called.append(a), (0, -1, None))[1],
+    )
+    plan_strata = ColabOneEngineLaunchPlan(
+        engine_id="strata",
+        engine_version="v1",
+        label="strata",
+        args=["python", "-m", "serve.server"],
+        env={},
+        effective_ctx=131072,
+        needs_hybrid=True,
+        extra={
+            "mmap_experts": True,
+            "trunk_paths": [str(bb_file)],
+            "ple_shard_path": str(ple_file),
+            "ple_io": "auto",
+        },
+    )
+
+    class _AlivePidProc:
+        pid = 99999
+        returncode = None
+
+        def poll(self):
+            return None
+
+    task_strata = ColabOneTask("load", spec.id)
+    rt2._prewarm_model_page_cache(
+        task_strata, _AlivePidProc(), spec, bb_file, plan_strata, eng_rec_healthy
+    )
+    assert evict_called == []
+
 
 
 
