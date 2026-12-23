@@ -81,6 +81,54 @@ export const REDACTION_TOKENS: Record<string, ColabOneLocaleTable> = {
 };
 
 export const EXACT_MESSAGES: Record<string, ColabOneLocaleTable> = {
+  "上下文长度必须在 512 到 1048576 之间": row(
+    "上下文长度必须在 512 到 1048576 之间",
+    "Context length must be between 512 and 1048576",
+    "上下文長度必須介於 512 到 1048576 之間",
+    "上下文長度必須介乎 512 至 1048576 之間",
+    "コンテキスト長は 512 から 1048576 の間で指定してください",
+    "컨텍스트 길이는 512에서 1048576 사이여야 합니다",
+  ),
+  "温度必须在 0 到 2 之间": row(
+    "温度必须在 0 到 2 之间",
+    "Temperature must be between 0 and 2",
+    "溫度必須介於 0 到 2 之間",
+    "溫度必須介乎 0 至 2 之間",
+    "温度は 0 から 2 の間で指定してください",
+    "온도는 0에서 2 사이여야 합니다",
+  ),
+  "推理引擎参数无效": row(
+    "推理引擎参数无效",
+    "Invalid inference engine option",
+    "推論引擎參數無效",
+    "推理引擎參數無效",
+    "推論エンジン設定が無効です",
+    "추론 엔진 설정이 올바르지 않습니다",
+  ),
+  "投机解码参数无效": row(
+    "投机解码参数无效",
+    "Invalid speculative decoding option",
+    "推測解碼參數無效",
+    "投機解碼參數無效",
+    "投機デコード設定が無効です",
+    "투기적 디코딩 설정이 올바르지 않습니다",
+  ),
+  "KV 缓存参数无效": row(
+    "KV 缓存参数无效",
+    "Invalid KV cache option",
+    "KV 快取參數無效",
+    "KV 緩存參數無效",
+    "KV キャッシュ設定が無効です",
+    "KV 캐시 설정이 올바르지 않습니다",
+  ),
+  "并发槽位必须在 0 到 64 之间": row(
+    "并发槽位必须在 0 到 64 之间",
+    "Parallel slots must be between 0 and 64",
+    "並行槽位必須介於 0 到 64 之間",
+    "並發槽位必須介乎 0 至 64 之間",
+    "並列スロット数は 0 から 64 の間で指定してください",
+    "병렬 슬롯은 0에서 64 사이여야 합니다",
+  ),
   "Avatar-Mini 实验模式仅支持 24 FPS 和 512x896 / 480x864": row(
     "Avatar-Mini 实验模式仅支持 24 FPS 和 512x896 / 480x864",
     "Avatar-Mini experimental mode only supports 24 FPS at 512x896 or 480x864",

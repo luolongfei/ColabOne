@@ -896,6 +896,12 @@ type HubClient interface {
 	ModelFiles(ctx context.Context, repo, token string) (map[string]any, error)
 }
 
+// HubRepoMetaFetcher is an optional extension on HubClient that batch-fetches
+// lightweight community metadata (downloads, likes, updated, gated, license) per repo.
+type HubRepoMetaFetcher interface {
+	ReposMeta(ctx context.Context, repos []string, token string) (map[string]map[string]any, error)
+}
+
 // ModelResolver validates model manifests, resolves API model IDs, and imports HF models.
 type ModelResolver interface {
 	ValidateModelSpec(raw map[string]any) (map[string]any, error)

@@ -249,6 +249,20 @@ func (c *ColabOneController) exportMigrationLibraryWorkflows() *migration.ColabO
 		overrides[k] = v
 	}
 
+	deployOpts := make(map[string]any, len(c.modelDeployOptions))
+	for k, v := range c.modelDeployOptions {
+		if v != nil {
+			deployOpts[k] = deepCopyMap(v)
+		}
+	}
+	lastDeploy := deepCopyMap(c.lastModelDeploy)
+	hubMeta := make(map[string]any, len(c.hubRepoMeta))
+	for k, v := range c.hubRepoMeta {
+		if v != nil {
+			hubMeta[k] = deepCopyMap(v)
+		}
+	}
+
 	repos := deepCopyMapSlice(c.commonRepos)
 	defaultVer := c.defaultCommonVersion
 
@@ -263,14 +277,25 @@ func (c *ColabOneController) exportMigrationLibraryWorkflows() *migration.ColabO
 	}
 	c.mu.Unlock()
 
+	libMap := map[string]any{
+		"default_common_version": defaultVer,
+		"common_ids":             commonIDs,
+		"custom_models":          customModels,
+		"api_id_overrides":       overrides,
+		"common_repos":           repos,
+	}
+	if len(deployOpts) > 0 {
+		libMap["model_deploy_options"] = deployOpts
+	}
+	if lastDeploy != nil {
+		libMap["last_model_deploy"] = lastDeploy
+	}
+	if len(hubMeta) > 0 {
+		libMap["hub_repo_meta"] = hubMeta
+	}
+
 	return &migration.ColabOneMigrationLibraryWorkflowsData{
-		Library: map[string]any{
-			"default_common_version": defaultVer,
-			"common_ids":             commonIDs,
-			"custom_models":          customModels,
-			"api_id_overrides":       overrides,
-			"common_repos":           repos,
-		},
+		Library:   libMap,
 		Workflows: workflows,
 	}
 }
@@ -336,6 +361,9 @@ type preparedMigrationLibraryWorkflows struct {
 	customModels           map[string]map[string]any
 	apiIDOverrides         map[string]string
 	commonRepos            []map[string]any
+	modelDeployOptions     map[string]map[string]any
+	lastModelDeploy        map[string]any
+	hubRepoMeta            map[string]map[string]any
 	customWorkflows        map[string]map[string]any
 	remoteWorkflowVersions map[string]float64
 }
@@ -660,6 +688,9 @@ func (c *ColabOneController) ApplyMigrationPayload(
 			c.customModels = prevLib.customModels
 			c.apiIDOverrides = prevLib.apiIDOverrides
 			c.commonRepos = prevLib.commonRepos
+			c.modelDeployOptions = prevLib.modelDeployOptions
+			c.lastModelDeploy = prevLib.lastModelDeploy
+			c.hubRepoMeta = prevLib.hubRepoMeta
 			libPayload := c.buildLibraryPayloadLocked()
 			c.mu.Unlock()
 			_ = AtomicJSON(filepath.Join(c.directory, "library.json"), libPayload)
@@ -733,6 +764,10 @@ func (c *ColabOneController) ApplyMigrationPayload(
 		c.customModels = prepLibWF.customModels
 		c.apiIDOverrides = prepLibWF.apiIDOverrides
 		c.commonRepos = prepLibWF.commonRepos
+		c.modelDeployOptions = prepLibWF.modelDeployOptions
+		c.lastModelDeploy = prepLibWF.lastModelDeploy
+		c.hubRepoMeta = prepLibWF.hubRepoMeta
+		c.hubRepoMetaFailedAt = make(map[string]float64)
 		libPayload := c.buildLibraryPayloadLocked()
 		c.mu.Unlock()
 
@@ -923,13 +958,35 @@ func (c *ColabOneController) buildLibraryPayloadLocked() map[string]any {
 	for k, v := range c.apiIDOverrides {
 		overrides[k] = v
 	}
-	return map[string]any{
+	deployOpts := make(map[string]any, len(c.modelDeployOptions))
+	for k, v := range c.modelDeployOptions {
+		if v != nil {
+			deployOpts[k] = deepCopyMap(v)
+		}
+	}
+	payload := map[string]any{
 		"default_common_version": c.defaultCommonVersion,
 		"common_ids":             commonIDs,
 		"custom_models":          customModels,
 		"api_id_overrides":       overrides,
 		"common_repos":           deepCopyMapSlice(c.commonRepos),
 	}
+	if len(deployOpts) > 0 {
+		payload["model_deploy_options"] = deployOpts
+	}
+	if c.lastModelDeploy != nil {
+		payload["last_model_deploy"] = deepCopyMap(c.lastModelDeploy)
+	}
+	if len(c.hubRepoMeta) > 0 {
+		hm := make(map[string]any, len(c.hubRepoMeta))
+		for k, v := range c.hubRepoMeta {
+			if v != nil {
+				hm[k] = deepCopyMap(v)
+			}
+		}
+		payload["hub_repo_meta"] = hm
+	}
+	return payload
 }
 
 func (c *ColabOneController) snapshotLibraryWorkflowsLocked() *preparedMigrationLibraryWorkflows {
@@ -945,6 +1002,18 @@ func (c *ColabOneController) snapshotLibraryWorkflowsLocked() *preparedMigration
 	for k, v := range c.apiIDOverrides {
 		overrides[k] = v
 	}
+	deployOpts := make(map[string]map[string]any, len(c.modelDeployOptions))
+	for k, v := range c.modelDeployOptions {
+		if v != nil {
+			deployOpts[k] = deepCopyMap(v)
+		}
+	}
+	hubMeta := make(map[string]map[string]any, len(c.hubRepoMeta))
+	for k, v := range c.hubRepoMeta {
+		if v != nil {
+			hubMeta[k] = deepCopyMap(v)
+		}
+	}
 	workflows := make(map[string]map[string]any, len(c.customWorkflows))
 	for k, v := range c.customWorkflows {
 		workflows[k] = deepCopyMap(v)
@@ -959,6 +1028,9 @@ func (c *ColabOneController) snapshotLibraryWorkflowsLocked() *preparedMigration
 		customModels:           customModels,
 		apiIDOverrides:         overrides,
 		commonRepos:            deepCopyMapSlice(c.commonRepos),
+		modelDeployOptions:     deployOpts,
+		lastModelDeploy:        deepCopyMap(c.lastModelDeploy),
+		hubRepoMeta:            hubMeta,
 		customWorkflows:        workflows,
 		remoteWorkflowVersions: remoteVersions,
 	}
@@ -973,6 +1045,17 @@ func (c *ColabOneController) restoreLibraryWorkflowsLocked(snap *preparedMigrati
 	c.customModels = snap.customModels
 	c.apiIDOverrides = snap.apiIDOverrides
 	c.commonRepos = snap.commonRepos
+	if snap.modelDeployOptions != nil {
+		c.modelDeployOptions = snap.modelDeployOptions
+	} else {
+		c.modelDeployOptions = make(map[string]map[string]any)
+	}
+	c.lastModelDeploy = snap.lastModelDeploy
+	if snap.hubRepoMeta != nil {
+		c.hubRepoMeta = snap.hubRepoMeta
+	} else {
+		c.hubRepoMeta = make(map[string]map[string]any)
+	}
 	c.customWorkflows = snap.customWorkflows
 	if snap.remoteWorkflowVersions != nil {
 		c.remoteWorkflowVersions = snap.remoteWorkflowVersions
@@ -1470,6 +1553,8 @@ func (c *ColabOneController) validateMigrationLibraryWorkflows(src *migration.Co
 		customModels:         make(map[string]map[string]any),
 		apiIDOverrides:       make(map[string]string),
 		commonRepos:          make([]map[string]any, 0),
+		modelDeployOptions:   make(map[string]map[string]any),
+		hubRepoMeta:          make(map[string]map[string]any),
 		customWorkflows:      make(map[string]map[string]any),
 	}
 	if src == nil {
@@ -1541,6 +1626,31 @@ func (c *ColabOneController) validateMigrationLibraryWorkflows(src *migration.Co
 				"likes":     likes,
 				"added_at":  addedAt,
 			})
+		}
+		if rawDeployOpts := asMap(raw["model_deploy_options"]); rawDeployOpts != nil {
+			for rawMid, rawOpt := range rawDeployOpts {
+				midStr := strings.TrimSpace(rawMid)
+				if !reModelID.MatchString(midStr) {
+					continue
+				}
+				if optMap := asMap(rawOpt); optMap != nil {
+					prep.modelDeployOptions[midStr] = colabOneNormalizeModelDeployOptions(optMap, nil)
+				}
+			}
+		}
+		if rawLastDeploy := asMap(raw["last_model_deploy"]); rawLastDeploy != nil {
+			if normLast := colabOneNormalizeLastModelDeploy(rawLastDeploy); normLast != nil {
+				prep.lastModelDeploy = normLast
+			}
+		}
+		if rawRepoMeta := asMap(raw["hub_repo_meta"]); rawRepoMeta != nil {
+			for rawKey, rawItem := range rawRepoMeta {
+				if itemMap := asMap(rawItem); itemMap != nil {
+					if norm := colabOneNormalizeHubRepoMeta(itemMap, rawKey); norm != nil {
+						prep.hubRepoMeta[strings.ToLower(asString(norm["repo"]))] = norm
+					}
+				}
+			}
 		}
 	}
 

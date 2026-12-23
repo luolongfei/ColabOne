@@ -67,8 +67,10 @@ export function filterCommonModels(
   models: ModelSpec[],
   query: string,
   runtime: RuntimeStatus,
+  lastDeployedModelId?: string,
 ): ModelSpec[] {
   const q = (query || "").trim().toLowerCase();
+  const lastId = (lastDeployedModelId || "").trim();
   const included = models.filter(
     (m) =>
       (!!m.common ||
@@ -87,6 +89,11 @@ export function filterCommonModels(
       Number(isModelTaskActive(b, runtime)) -
       Number(isModelTaskActive(a, runtime));
     if (taskDiff !== 0) return taskDiff;
+
+    if (lastId) {
+      const lastDiff = Number(b.id === lastId) - Number(a.id === lastId);
+      if (lastDiff !== 0) return lastDiff;
+    }
 
     const downloadedDiff = Number(!!b.downloaded) - Number(!!a.downloaded);
     if (downloadedDiff !== 0) return downloadedDiff;

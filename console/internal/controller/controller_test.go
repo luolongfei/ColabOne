@@ -837,8 +837,27 @@ func (m *mockAssignProxy) TestAssignProxy(ctx context.Context, raw string) (map[
 }
 
 type mockHub struct {
-	searchFn func(ctx context.Context, query, sort, cursor, token, modality, family string) (map[string]any, error)
-	filesFn  func(ctx context.Context, repo, token string) (map[string]any, error)
+	searchFn    func(ctx context.Context, query, sort, cursor, token, modality, family string) (map[string]any, error)
+	filesFn     func(ctx context.Context, repo, token string) (map[string]any, error)
+	reposMetaFn func(ctx context.Context, repos []string, token string) (map[string]map[string]any, error)
+}
+
+func (h *mockHub) ReposMeta(ctx context.Context, repos []string, token string) (map[string]map[string]any, error) {
+	if h.reposMetaFn != nil {
+		return h.reposMetaFn(ctx, repos, token)
+	}
+	out := make(map[string]map[string]any, len(repos))
+	for _, r := range repos {
+		out[strings.ToLower(r)] = map[string]any{
+			"repo":      r,
+			"downloads": 1234,
+			"likes":     56,
+			"updated":   "2026-12-10T00:00:00Z",
+			"params":    "35B-A3B",
+			"license":   "apache-2.0",
+		}
+	}
+	return out, nil
 }
 
 func (h *mockHub) SearchModels(ctx context.Context, query, sortBy, cursor, token, modality, family, _ string) (map[string]any, error) {

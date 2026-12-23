@@ -2431,7 +2431,14 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 				hfTok = s
 			}
 		}
-		return c.hub.SearchModels(ctx, query, sortBy, cursor, hfTok, modality, family, format)
+		res, err := c.hub.SearchModels(ctx, query, sortBy, cursor, hfTok, modality, family, format)
+		if err == nil && res != nil {
+			c.cacheHubSearchResults(res)
+		}
+		return res, err
+
+	case "hub.repos_meta":
+		return c.FetchHubReposMeta(ctx, payload)
 
 	case "hub.files":
 		if c.hub == nil {
@@ -2508,6 +2515,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			if _, err := c.remote(c.rootCtx, "POST", "models/"+specID+"/download", dlBody, "", 0); err != nil {
 				return err
 			}
+			if wantLoad {
+				c.recordModelDeploy(specID, payloadCopy)
+			}
 			if err := c.RefreshRemote(c.rootCtx, ""); err != nil {
 				return err
 			}
@@ -2525,6 +2535,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 
 	case "model.remove_local":
 		return c.RemoveLocalModel(asString(payload["id"]))
+
+	case "model.options.save":
+		return c.SaveModelDeployOptions(payload)
 
 	case "common_repo.save":
 		return c.SaveCommonRepo(payload)
@@ -3167,6 +3180,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			return nil, err
 		}
 		if wantLoad {
+			c.recordModelDeploy(mid, payload)
 			c.clearAutoStartPublicAPIHandledModel(mid)
 		}
 		c.log("远端下载任务已启动："+label, "模型", "info")
@@ -3199,6 +3213,7 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if err != nil {
 			return nil, err
 		}
+		c.recordModelDeploy(mid, payload)
 		c.clearAutoStartPublicAPIHandledModel(mid)
 		c.log("远端模型装载任务已启动："+label, "模型", "info")
 		return res, nil

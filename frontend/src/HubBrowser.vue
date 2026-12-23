@@ -92,12 +92,14 @@ type Repo = {
   repo: string;
   downloads: number;
   likes: number;
+  updated?: string;
   gated: boolean;
   pipeline?: string;
   modality?: "text" | "image" | "video";
   comfy_only?: boolean;
   family?: string;
   params?: string;
+  license?: string;
   minSize?: number;
   maxSize?: number;
   versions?: number;
@@ -830,6 +832,11 @@ async function toggleCommonRepo(repo: Repo) {
       name: repo.repo.split("/").pop() || repo.repo,
       downloads: repo.downloads,
       likes: repo.likes,
+      updated: repo.updated || "",
+      gated: !!repo.gated,
+      params: repo.params || "",
+      family: repo.family || "",
+      license: repo.license || "",
       toggle: true,
     });
     if (isUnmounted) return;

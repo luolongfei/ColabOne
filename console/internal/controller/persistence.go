@@ -784,6 +784,34 @@ func (c *ColabOneController) loadLibrary() {
 			})
 		}
 
+		if rawDeployOpts := asMap(raw["model_deploy_options"]); rawDeployOpts != nil {
+			for rawMid, rawOpt := range rawDeployOpts {
+				midStr := strings.TrimSpace(rawMid)
+				if !reModelID.MatchString(midStr) {
+					continue
+				}
+				if optMap := asMap(rawOpt); optMap != nil {
+					c.modelDeployOptions[midStr] = colabOneNormalizeModelDeployOptions(optMap, nil)
+				}
+			}
+		}
+
+		if rawLastDeploy := asMap(raw["last_model_deploy"]); rawLastDeploy != nil {
+			if normLast := colabOneNormalizeLastModelDeploy(rawLastDeploy); normLast != nil {
+				c.lastModelDeploy = normLast
+			}
+		}
+
+		if rawRepoMeta := asMap(raw["hub_repo_meta"]); rawRepoMeta != nil {
+			for rawKey, rawItem := range rawRepoMeta {
+				if itemMap := asMap(rawItem); itemMap != nil {
+					if norm := colabOneNormalizeHubRepoMeta(itemMap, rawKey); norm != nil {
+						c.hubRepoMeta[strings.ToLower(asString(norm["repo"]))] = norm
+					}
+				}
+			}
+		}
+
 		if ver, ok := asInt(raw["default_common_version"]); ok {
 			c.defaultCommonVersion = ver
 		} else {
@@ -838,6 +866,7 @@ func (c *ColabOneController) loadLibrary() {
 
 	c.commonRepos = commonRepos
 	if existed && raw == nil {
+		c.libraryCorrupt = true
 		if c.activity != nil {
 			c.log("读取本地模型库配置失败，已保留原文件未覆盖", "模型", "warning")
 		}
@@ -865,6 +894,19 @@ func (c *ColabOneController) saveLibrary() error {
 	for k, v := range c.apiIDOverrides {
 		overrides[k] = v
 	}
+	deployOpts := make(map[string]any, len(c.modelDeployOptions))
+	for k, v := range c.modelDeployOptions {
+		if v != nil {
+			deployOpts[k] = deepCopyMap(v)
+		}
+	}
+	lastDeploy := deepCopyMap(c.lastModelDeploy)
+	hubMeta := make(map[string]any, len(c.hubRepoMeta))
+	for k, v := range c.hubRepoMeta {
+		if v != nil {
+			hubMeta[k] = deepCopyMap(v)
+		}
+	}
 	repos := deepCopyMapSlice(c.commonRepos)
 	payload := map[string]any{
 		"default_common_version": c.defaultCommonVersion,
@@ -873,8 +915,23 @@ func (c *ColabOneController) saveLibrary() error {
 		"api_id_overrides":       overrides,
 		"common_repos":           repos,
 	}
+	if len(deployOpts) > 0 {
+		payload["model_deploy_options"] = deployOpts
+	}
+	if lastDeploy != nil {
+		payload["last_model_deploy"] = lastDeploy
+	}
+	if len(hubMeta) > 0 {
+		payload["hub_repo_meta"] = hubMeta
+	}
 	c.mu.Unlock()
-	return AtomicJSON(filepath.Join(c.directory, "library.json"), payload)
+	if err := AtomicJSON(filepath.Join(c.directory, "library.json"), payload); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.libraryCorrupt = false
+	c.mu.Unlock()
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1286,6 +1343,12 @@ func (c *ColabOneController) decorateModels(baseModels []map[string]any, rt map[
 	for k, v := range c.apiIDOverrides {
 		apiOverrides[k] = v
 	}
+	deployOpts := make(map[string]map[string]any, len(c.modelDeployOptions))
+	for k, v := range c.modelDeployOptions {
+		if v != nil {
+			deployOpts[k] = deepCopyMap(v)
+		}
+	}
 	c.mu.Unlock()
 
 	combined := make([]map[string]any, 0, len(baseModels)+len(customMap))
@@ -1375,6 +1438,11 @@ func (c *ColabOneController) decorateModels(baseModels []map[string]any, rt map[
 			m["pending_api_id"] = pendingAPIID
 		} else {
 			delete(m, "pending_api_id")
+		}
+		if savedOpts := deployOpts[mid]; len(savedOpts) > 0 {
+			m["saved_options"] = deepCopyMap(savedOpts)
+		} else {
+			delete(m, "saved_options")
 		}
 		out = append(out, m)
 	}

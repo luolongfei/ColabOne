@@ -85,6 +85,7 @@ func colabOneMethodTimeout(method string) time.Duration {
 		"api.key", "api.tunnel_token", "api.compaction.save", "api.compaction.detail",
 		"comfyui.canvas.tunnel_token", "settings.hf_token",
 		"settings.assign_proxy", "settings.assign_proxy.test",
+		"model.options.save", "hub.repos_meta",
 		"notifications.save", "notifications.secret",
 		"share.notifications.get", "share.notifications.save",
 		"desktop.shortcuts",

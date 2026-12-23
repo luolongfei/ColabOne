@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   Alert as AAlert,
   Badge as ABadge,
@@ -22,11 +22,18 @@ import ColabOneSkeleton from "./ColabOneSkeleton.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
 import { resolveColabOneModelFamilyBrand } from "./colabOneBrandIcons";
 import {
+  PhArrowSquareOut,
   PhCaretDown,
   PhCaretRight,
   PhCheck,
+  PhClock,
+  PhClockCounterClockwise,
   PhCpu,
   PhCube,
+  PhDownloadSimple,
+  PhFloppyDisk,
+  PhHeart,
+  PhLock,
   PhMagnifyingGlass,
   PhPlay,
   PhPushPin,
@@ -39,7 +46,7 @@ import {
 import HubBrowser from "./HubBrowser.vue";
 import ModelVersionPicker from "./ModelVersionPicker.vue";
 import RuntimeParamPresets from "./RuntimeParamPresets.vue";
-import { colabOneCommand } from "./api";
+import { colabOneCommand, colabOneOpenURL } from "./api";
 import { formatCountdownClock } from "./billing";
 import { attachColabOneRightDrawerSwipe } from "./colabOneDrawerSwipe";
 import { registerColabOneOverlayBack } from "./colabOneMobileHistory";
@@ -75,15 +82,36 @@ import {
 import {
   canColabOneLoadModel,
   colabOneModelBlockingTask,
+  colabOneModelQuantTag,
   type ColabOneEngineChoice,
+  type ColabOneHubRepoMeta,
   type ColabOneKvCacheChoice,
+  type ColabOneModelDeployOptions,
   type ColabOneSpeculativeChoice,
   type CommonRepo,
   type ModelSpec,
   type ColabOneSnapshot,
 } from "./types";
+import {
+  areColabOneDeployOptionsEqual,
+  buildColabOneDeploySpecChips,
+  collectColabOneMyModelRepos,
+  extractColabOneModelRepo,
+  findColabOneRememberedRepoConfig,
+  formatColabOneDeploySummaryLine,
+  formatColabOneLastDeployGpuLabel,
+  inferColabOneParamsBadge,
+  isValidColabOneRepoSlug,
+  resolveColabOneLastDeployedModel,
+  resolveColabOneModelDeployOptions,
+  resolveColabOneRepoCommunityMeta,
+  sortColabOneMyModels,
+  sortColabOneMyRepos,
+  type ColabOneMyModelsSort,
+  type ColabOneResolvedRepoCommunityMeta,
+} from "./colabOneModelMemory";
 import { recommendColabOneInferencePlan } from "./colabOneEngineAdvisor";
-import { t, tb } from "./i18n";
+import { colabOneLocaleCode, t, tb } from "./i18n";
 
 const props = defineProps<{
   open: boolean;
@@ -193,22 +221,17 @@ function updateModelFeedback() {
 watch(() => props.state.runtime, updateModelFeedback, { deep: true });
 
 const search = ref("");
+const mySort = ref<ColabOneMyModelsSort>("default");
 const modelTab = ref<ModelLibraryTab>("common");
+const liveRepoMeta = ref<Record<string, ColabOneHubRepoMeta>>({});
+const loadingRepoKeys = ref<Record<string, boolean>>({});
+const attemptedRepoMetaAt = ref<Record<string, number>>({});
+let repoMetaReqGen = 0;
 const deleteTarget = ref<ModelSpec | null>(null);
-const modelOptions = ref<
-  Record<
-    string,
-    {
-      context_length: number;
-      temperature: number;
-      engine: ColabOneEngineChoice;
-      speculative_mode: ColabOneSpeculativeChoice;
-      kv_cache_mode: ColabOneKvCacheChoice;
-      parallel_slots: number;
-    }
-  >
->({});
+const modelOptions = ref<Record<string, ColabOneModelDeployOptions>>({});
 const configModelId = ref("");
+const savingModelOptsId = ref("");
+const lastDeployConfigOpen = ref(false);
 const hubTargetQuery = ref("");
 
 // Shared GPU VRAM compatibility filter (syncs across "我的" and "社区")
@@ -268,6 +291,7 @@ const repoRevision = ref("");
 const repoModality = ref<"text" | "image" | "video">("text");
 const repoComfyOnly = ref(false);
 const repoSelectedFile = ref("");
+const repoPreferredFile = ref("");
 const repoFilesLoading = ref(false);
 const repoFilesError = ref("");
 const repoInstallError = ref("");
@@ -289,7 +313,11 @@ watch(
         configModelId.value = active.id;
       }
     } else {
+      ++repoMetaReqGen;
+      loadingRepoKeys.value = {};
+      modelOptions.value = {};
       configModelId.value = "";
+      lastDeployConfigOpen.value = false;
       hubTargetQuery.value = "";
       deleteTarget.value = null;
       manualGpuTarget.value = null;
@@ -301,12 +329,15 @@ watch(
 
 watch(
   () => props.state.runtime.id,
-  () => {
+  (nextId, prevId) => {
     ++modelRequestId;
-    modelOptions.value = {};
-    configModelId.value = "";
     pendingModel.value = null;
     setModelFeedback("");
+    if (!props.open || (prevId && nextId && prevId !== nextId)) {
+      modelOptions.value = {};
+      configModelId.value = "";
+      lastDeployConfigOpen.value = false;
+    }
   },
 );
 
@@ -340,6 +371,7 @@ function resetRepoPicker() {
   repoModality.value = "text";
   repoComfyOnly.value = false;
   repoSelectedFile.value = "";
+  repoPreferredFile.value = "";
   repoFilesLoading.value = false;
   repoFilesError.value = "";
   repoInstallError.value = "";
@@ -386,23 +418,334 @@ const modelRunningTask = (model: ModelSpec) =>
         (t) => t.state === "running" && t.model_id === model.id,
       );
 
+const lastDeployed = computed(() =>
+  resolveColabOneLastDeployedModel(props.state),
+);
+const lastDeployedId = computed(() => lastDeployed.value?.model.id || "");
+const showLastDeployCard = computed(
+  () => !props.loading && !activeVramModel.value && !!lastDeployed.value,
+);
+const lastDeploySpecChips = computed(() =>
+  lastDeployed.value
+    ? buildColabOneDeploySpecChips(lastDeployed.value.options)
+    : [],
+);
+const lastDeployGpuLabel = computed(() =>
+  formatColabOneLastDeployGpuLabel(lastDeployed.value?.deploy),
+);
+const lastDeployQuantTag = computed(() =>
+  lastDeployed.value ? colabOneModelQuantTag(lastDeployed.value.model) : "",
+);
+const lastDeployDisabledReason = computed(() => {
+  const item = lastDeployed.value;
+  if (!item) return "";
+  if (!ready.value) {
+    return gpuStarting.value
+      ? t("api.gpuStartingTooltip")
+      : t("models.disabledStartGpu");
+  }
+  return item.model.downloaded
+    ? loadDisabledReason.value
+    : downloadDisabledReason.value;
+});
+const lastDeployIsRunning = computed(() => {
+  const item = lastDeployed.value;
+  if (!item) return false;
+  if (pendingModel.value?.id === item.model.id) return true;
+  if (props.state.runtime.state === "stopped") return false;
+  return !!props.state.runtime.tasks?.some(
+    (t) =>
+      (t.state === "running" || t.state === "queued") &&
+      (t.kind === "download" || t.kind === "load") &&
+      t.model_id === item.model.id,
+  );
+});
+
+const lastDeployFit = computed<ColabOneVramFit | null>(() => {
+  const item = lastDeployed.value;
+  if (!item || modelAuxInfo(item.model).isAuxiliary) return null;
+  const gpu = targetGpu.value;
+  const rt = gpu.id === "CURRENT" ? props.state.runtime : null;
+  const rec = recommendColabOneInferencePlan(item.model, gpu, rt, {
+    context_length: item.options.context_length,
+    engine: item.options.engine,
+    speculative_mode: item.options.speculative_mode,
+    kv_cache_mode: item.options.kv_cache_mode,
+    parallel_slots: item.options.parallel_slots,
+  });
+  const estMib =
+    rec.memory.estimated_vram_mib > 0
+      ? rec.memory.estimated_vram_mib
+      : estimateColabOneModelVramMib(item.model, item.options.context_length);
+  const hostTableGb =
+    rec.memory.host_ple_mib > 0 ? rec.memory.host_ple_mib / 1024 : 0;
+  return estMib > 0
+    ? evaluateColabOneVramFit(estMib, gpu, false, hostTableGb)
+    : null;
+});
+
+const lastDeployDiskFit = computed<ColabOneTargetDiskFit | null>(() => {
+  const item = lastDeployed.value;
+  if (!item || modelAuxInfo(item.model).isAuxiliary) return null;
+  return modelDiskFitForTarget(item.model);
+});
+
 const myModels = computed(() =>
-  filterCommonModels(props.state.models, "", props.state.runtime),
+  filterCommonModels(
+    props.state.models,
+    "",
+    props.state.runtime,
+    lastDeployedId.value,
+  ),
 );
 const myTotal = computed(
   () => myModels.value.length + (props.state.common_repos?.length || 0),
 );
 
 const filtered = computed(() =>
-  filterCommonModels(props.state.models, search.value, props.state.runtime),
+  sortColabOneMyModels(
+    filterCommonModels(
+      props.state.models,
+      search.value,
+      props.state.runtime,
+      lastDeployedId.value,
+    ),
+    props.state.runtime,
+    mySort.value,
+    (repo) => communityMetaForRepo(repo),
+  ),
 );
 
 const filteredMyRepos = computed<CommonRepo[]>(() => {
   const q = search.value.trim().toLowerCase();
-  return (props.state.common_repos || []).filter((bm) =>
+  const matched = (props.state.common_repos || []).filter((bm) =>
     (bm.name + " " + bm.repo + " " + (bm.note || "")).toLowerCase().includes(q),
   );
+  return sortColabOneMyRepos(matched, mySort.value, (repo, bm) =>
+    communityMetaForRepo(repo, bm),
+  );
 });
+
+const myTrackedRepos = computed(() =>
+  collectColabOneMyModelRepos(
+    myModels.value,
+    props.state.common_repos,
+    lastDeployed.value?.deploy,
+    lastDeployed.value?.model,
+  ),
+);
+
+const myTrackedReposKey = computed(() =>
+  myTrackedRepos.value
+    .map((r) => r.toLowerCase())
+    .sort()
+    .join("|"),
+);
+
+const commonRepoFallbackByKey = computed(() => {
+  const map = new Map<string, CommonRepo>();
+  for (const bm of props.state.common_repos || []) {
+    const key = bm.repo.trim().toLowerCase();
+    if (key && !map.has(key)) {
+      map.set(key, bm);
+    }
+  }
+  return map;
+});
+
+function communityMetaForRepo(
+  repo: string,
+  fallbackRepo?: Pick<CommonRepo, "repo" | "downloads" | "likes"> | null,
+): ColabOneResolvedRepoCommunityMeta | null {
+  const cleanKey = (repo || "").trim().replace(/^\/+|\/+$/g, "").toLowerCase();
+  const fb = fallbackRepo ?? (cleanKey ? commonRepoFallbackByKey.value.get(cleanKey) : undefined);
+  return resolveColabOneRepoCommunityMeta(
+    repo,
+    props.state.hub_repo_meta,
+    liveRepoMeta.value,
+    fb,
+  );
+}
+
+function modelRepoSlug(model: ModelSpec): string {
+  return extractColabOneModelRepo(model);
+}
+
+const communityMetaByModelId = computed(() => {
+  const map = new Map<string, ColabOneResolvedRepoCommunityMeta | null>();
+  for (const model of filtered.value) {
+    const repo = modelRepoSlug(model);
+    map.set(model.id, repo ? communityMetaForRepo(repo) : null);
+  }
+  if (lastDeployed.value && !map.has(lastDeployed.value.model.id)) {
+    const repo = modelRepoSlug(lastDeployed.value.model);
+    map.set(lastDeployed.value.model.id, repo ? communityMetaForRepo(repo) : null);
+  }
+  return map;
+});
+
+const communityMetaByRepoKey = computed(() => {
+  const map = new Map<string, ColabOneResolvedRepoCommunityMeta | null>();
+  for (const bm of filteredMyRepos.value) {
+    const key = bm.repo.trim().toLowerCase();
+    map.set(key, communityMetaForRepo(bm.repo, bm));
+  }
+  return map;
+});
+
+const repoSummaryByKey = computed(() => {
+  const map = new Map<string, ReturnType<typeof repoRemoteSummary>>();
+  for (const bm of filteredMyRepos.value) {
+    const key = bm.repo.trim().toLowerCase();
+    map.set(key, repoRemoteSummary(bm.repo, props.state.models, props.state.runtime));
+  }
+  return map;
+});
+
+function communityMetaForModel(
+  model: ModelSpec,
+): ColabOneResolvedRepoCommunityMeta | null {
+  if (communityMetaByModelId.value.has(model.id)) {
+    return communityMetaByModelId.value.get(model.id) ?? null;
+  }
+  const repo = modelRepoSlug(model);
+  return repo ? communityMetaForRepo(repo) : null;
+}
+
+function cachedCommonRepoMeta(bm: CommonRepo): ColabOneResolvedRepoCommunityMeta | null {
+  const key = bm.repo.trim().toLowerCase();
+  if (communityMetaByRepoKey.value.has(key)) {
+    return communityMetaByRepoKey.value.get(key) ?? null;
+  }
+  return communityMetaForRepo(bm.repo, bm);
+}
+
+function cachedCommonRepoSummary(bm: CommonRepo) {
+  const key = bm.repo.trim().toLowerCase();
+  return (
+    repoSummaryByKey.value.get(key) ||
+    repoRemoteSummary(bm.repo, props.state.models, props.state.runtime)
+  );
+}
+
+function isRepoMetaLoading(repo: string): boolean {
+  const key = (repo || "").trim().replace(/^\/+|\/+$/g, "").toLowerCase();
+  return !!loadingRepoKeys.value[key];
+}
+
+function modelParamsTag(model: ModelSpec): string {
+  return (
+    communityMetaForModel(model)?.params ||
+    inferColabOneParamsBadge(model.name) ||
+    inferColabOneParamsBadge(modelRepoSlug(model))
+  );
+}
+
+const lastDeployCommunityMeta = computed(() =>
+  lastDeployed.value
+    ? communityMetaForModel(lastDeployed.value.model)
+    : null,
+);
+
+function onMySortChange(raw: unknown) {
+  const val = String(raw || "default");
+  if (
+    val === "default" ||
+    val === "downloads" ||
+    val === "likes" ||
+    val === "updated"
+  ) {
+    mySort.value = val;
+  }
+}
+
+async function openRepoHome(repo: string) {
+  const clean = (repo || "").trim().replace(/^\/+|\/+$/g, "");
+  if (!isValidColabOneRepoSlug(clean)) return;
+  try {
+    await colabOneOpenURL(`https://huggingface.co/${clean}`);
+  } catch (e) {
+    emit("error", String(e));
+  }
+}
+
+const HUB_REPO_META_STALE_SECONDS = 15 * 60;
+const HUB_REPO_META_RETRY_COOLDOWN_SECONDS = 5 * 60;
+
+async function refreshMyRepoMeta() {
+  if (!props.open || modelTab.value !== "common") return;
+  const repos = myTrackedRepos.value;
+  if (!repos.length) return;
+  const nowSec = Date.now() / 1000;
+  const pendingRepos = repos.filter((repo) => {
+    const key = repo.toLowerCase();
+    const meta = communityMetaForRepo(repo);
+    const isFresh =
+      !!meta &&
+      meta.hasStats &&
+      meta.fetchedAt > 0 &&
+      nowSec - meta.fetchedAt < HUB_REPO_META_STALE_SECONDS;
+    if (isFresh) return false;
+    const lastAttempt = attemptedRepoMetaAt.value[key] || 0;
+    if (lastAttempt > 0 && nowSec - lastAttempt < HUB_REPO_META_RETRY_COOLDOWN_SECONDS) {
+      return false;
+    }
+    return true;
+  });
+  if (!pendingRepos.length) return;
+
+  const gen = ++repoMetaReqGen;
+  const nextLoading: Record<string, boolean> = {};
+  for (const r of pendingRepos) {
+    nextLoading[r.toLowerCase()] = true;
+  }
+  loadingRepoKeys.value = nextLoading;
+  try {
+    const res = await colabOneCommand<{
+      items?: Record<string, ColabOneHubRepoMeta>;
+      fetched?: number;
+    }>("hub.repos_meta", { repos: pendingRepos });
+    if (gen !== repoMetaReqGen) return;
+    const stamp = Date.now() / 1000;
+    const nextAttempted = { ...attemptedRepoMetaAt.value };
+    for (const r of pendingRepos) {
+      nextAttempted[r.toLowerCase()] = stamp;
+    }
+    attemptedRepoMetaAt.value = nextAttempted;
+    if (res?.items && typeof res.items === "object") {
+      liveRepoMeta.value = {
+        ...liveRepoMeta.value,
+        ...res.items,
+      };
+    }
+    if ((res?.fetched || 0) > 0) {
+      emit("sync");
+    }
+  } catch {
+    if (gen === repoMetaReqGen) {
+      const stamp = Date.now() / 1000;
+      const nextAttempted = { ...attemptedRepoMetaAt.value };
+      for (const r of pendingRepos) {
+        nextAttempted[r.toLowerCase()] = stamp;
+      }
+      attemptedRepoMetaAt.value = nextAttempted;
+    }
+  } finally {
+    if (gen === repoMetaReqGen) {
+      loadingRepoKeys.value = {};
+    }
+  }
+}
+
+watch(
+  [() => props.open, modelTab, myTrackedReposKey],
+  ([isOpen, tab]) => {
+    if (isOpen && tab === "common") {
+      void refreshMyRepoMeta();
+    }
+  },
+  { immediate: true },
+);
 
 const bytes = (n = 0) => {
   if (!Number.isFinite(n) || n < 0) return "0 MB";
@@ -485,25 +828,35 @@ function modelAuxInfo(model: ModelSpec) {
   return modelAuxById.value.get(model.id) ?? isColabOneAuxiliaryModel(model);
 }
 
-function effectiveModelOpts(model: ModelSpec) {
-  const opts = modelOptions.value[model.id];
+function baselineModelOpts(model: ModelSpec): ColabOneModelDeployOptions {
   const active = isModelLoaded(model)
     ? props.state.runtime.active_options
     : undefined;
-  return {
-    context_length:
-      opts?.context_length || active?.context_length || model.context_length || 8192,
-    engine: opts?.engine || active?.engine || model.engine || "auto",
-    speculative_mode:
-      opts?.speculative_mode ||
-      active?.speculative_mode ||
-      model.speculative_mode ||
-      "auto",
-    kv_cache_mode:
-      opts?.kv_cache_mode || active?.kv_cache_mode || model.kv_cache_mode || "auto",
-    parallel_slots:
-      opts?.parallel_slots ?? active?.parallel_slots ?? model.parallel_slots ?? 0,
-  };
+  return resolveColabOneModelDeployOptions(model, active);
+}
+
+function effectiveModelOpts(model: ModelSpec): ColabOneModelDeployOptions {
+  const active = isModelLoaded(model)
+    ? props.state.runtime.active_options
+    : undefined;
+  return resolveColabOneModelDeployOptions(
+    model,
+    active,
+    modelOptions.value[model.id],
+  );
+}
+
+function modelSavedSummary(model: ModelSpec): string {
+  if (!model.saved_options) return "";
+  return formatColabOneDeploySummaryLine(
+    resolveColabOneModelDeployOptions(model),
+  );
+}
+
+function modelDraftDirty(model: ModelSpec): boolean {
+  const draft = modelOptions.value[model.id];
+  if (!draft) return false;
+  return !areColabOneDeployOptionsEqual(draft, baselineModelOpts(model));
 }
 
 function formatCtxLabel(ctx: number): string {
@@ -911,14 +1264,17 @@ async function toggleRepoVersions(repo: string, forceOpen = false) {
   repoModality.value = "text";
   repoComfyOnly.value = false;
   repoSelectedFile.value = "";
+  repoPreferredFile.value = "";
   repoFilesError.value = "";
   repoInstallError.value = "";
-  repoContextLength.value = 8192;
-  repoTemperature.value = 0.7;
-  repoEngine.value = "auto";
-  repoSpeculativeMode.value = "auto";
-  repoKvCacheMode.value = "auto";
-  repoParallelSlots.value = 0;
+  const rememberedRepo = findColabOneRememberedRepoConfig(props.state, repo);
+  repoPreferredFile.value = rememberedRepo?.filename || "";
+  repoContextLength.value = rememberedRepo?.options.context_length ?? 8192;
+  repoTemperature.value = rememberedRepo?.options.temperature ?? 0.7;
+  repoEngine.value = rememberedRepo?.options.engine ?? "auto";
+  repoSpeculativeMode.value = rememberedRepo?.options.speculative_mode ?? "auto";
+  repoKvCacheMode.value = rememberedRepo?.options.kv_cache_mode ?? "auto";
+  repoParallelSlots.value = rememberedRepo?.options.parallel_slots ?? 0;
   repoFilesLoading.value = true;
   try {
     const result = await colabOneCommand("hub.files", { repo });
@@ -992,23 +1348,10 @@ async function installFromMyRepo(mode: "load" | "download" | "save") {
   }
 }
 
-function optsFor(model: ModelSpec) {
+function optsFor(model: ModelSpec): ColabOneModelDeployOptions {
   let entry = modelOptions.value[model.id];
   if (!entry) {
-    const active = isModelLoaded(model)
-      ? props.state.runtime.active_options
-      : undefined;
-    entry = {
-      context_length:
-        active?.context_length || model.context_length || 8192,
-      temperature:
-        active?.temperature ?? model.temperature ?? 0.7,
-      engine: active?.engine || model.engine || "auto",
-      speculative_mode:
-        active?.speculative_mode || model.speculative_mode || "auto",
-      kv_cache_mode: active?.kv_cache_mode || model.kv_cache_mode || "auto",
-      parallel_slots: active?.parallel_slots ?? model.parallel_slots ?? 0,
-    };
+    entry = baselineModelOpts(model);
     modelOptions.value[model.id] = entry;
   }
   return entry;
@@ -1067,16 +1410,8 @@ function modelRecommendedEngine(model: ModelSpec) {
 }
 
 function modelOptionsChanged(model: ModelSpec) {
-  const opts = optsFor(model);
-  const active = props.state.runtime.active_options;
-  return isModelLoaded(model) && (
-    opts.context_length !== (active?.context_length || model.context_length || 8192) ||
-    opts.temperature !== (active?.temperature ?? model.temperature ?? 0.7) ||
-    opts.engine !== (active?.engine || model.engine || "auto") ||
-    opts.speculative_mode !== (active?.speculative_mode || model.speculative_mode || "auto") ||
-    opts.kv_cache_mode !== (active?.kv_cache_mode || model.kv_cache_mode || "auto") ||
-    opts.parallel_slots !== (active?.parallel_slots ?? model.parallel_slots ?? 0)
-  );
+  if (!isModelLoaded(model)) return false;
+  return !areColabOneDeployOptionsEqual(optsFor(model), baselineModelOpts(model));
 }
 
 function useModel(model: ModelSpec) {
@@ -1129,12 +1464,17 @@ async function downloadModel(model: ModelSpec, loadAfter: boolean) {
   }
 }
 
-async function loadModel(model: ModelSpec, download = false) {
+async function loadModel(
+  model: ModelSpec,
+  download = false,
+  explicitOpts?: ColabOneModelDeployOptions,
+) {
   if (modelAuxInfo(model).isAuxiliary) return;
   if (isBusy.value || loadDisabledReason.value ||
     (!download && !canColabOneLoadModel(model, props.state)) ||
     (download && !props.state.runtime.protocol)) return;
-  const opts = optsFor(model);
+  const opts = explicitOpts ? { ...explicitOpts } : optsFor(model);
+  modelOptions.value[model.id] = { ...opts };
   const payload: Record<string, unknown> = {
     id: model.id,
     context_length: opts.context_length,
@@ -1161,6 +1501,79 @@ async function loadModel(model: ModelSpec, download = false) {
     pendingModel.value = null;
     setModelFeedback(tb(String(error)), "error");
     emit("error", String(error));
+  }
+}
+
+async function saveModelOptions(model: ModelSpec) {
+  if (
+    savingModelOptsId.value ||
+    localBusy.value ||
+    modelAuxInfo(model).isAuxiliary
+  ) {
+    return;
+  }
+  const opts = optsFor(model);
+  savingModelOptsId.value = model.id;
+  try {
+    await colabOneCommand("model.options.save", {
+      id: model.id,
+      context_length: opts.context_length,
+      temperature: opts.temperature,
+      engine: opts.engine,
+      speculative_mode: opts.speculative_mode,
+      kv_cache_mode: opts.kv_cache_mode,
+      parallel_slots: opts.parallel_slots,
+    });
+    emit("sync");
+    emit("notify", t("models.toastSavedParams"));
+  } catch (e) {
+    emit("error", String(e));
+  } finally {
+    savingModelOptsId.value = "";
+  }
+}
+
+async function redeployLastModel() {
+  const item = lastDeployed.value;
+  if (!item) return;
+  lastDeployConfigOpen.value = false;
+  const opts = { ...item.options };
+  await loadModel(item.model, !item.model.downloaded, opts);
+}
+
+async function editLastDeployParams() {
+  const item = lastDeployed.value;
+  if (!item) return;
+  const inMine = myModels.value.some((m) => m.id === item.model.id);
+  if (!inMine) {
+    if (lastDeployConfigOpen.value) {
+      lastDeployConfigOpen.value = false;
+      return;
+    }
+    modelOptions.value[item.model.id] = { ...item.options };
+    lastDeployConfigOpen.value = true;
+    return;
+  }
+  modelOptions.value[item.model.id] = { ...item.options };
+  lastDeployConfigOpen.value = false;
+  modelTab.value = "common";
+  if (
+    search.value.trim() &&
+    !filtered.value.some((m) => m.id === item.model.id)
+  ) {
+    search.value = "";
+  }
+  configModelId.value = item.model.id;
+  await nextTick();
+  if (typeof document !== "undefined") {
+    const safeId =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(item.model.id)
+        : item.model.id.replace(/["\\]/g, "\\$&");
+    const el = document.querySelector<HTMLElement>(
+      `[data-co-model-id="${safeId}"]`,
+    );
+    el?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 }
 
@@ -1251,6 +1664,8 @@ function handleDrawerKeydown(e: KeyboardEvent) {
     e.stopImmediatePropagation();
     if (deleteTarget.value) {
       deleteTarget.value = null;
+    } else if (lastDeployConfigOpen.value) {
+      lastDeployConfigOpen.value = false;
     } else if (modelTab.value === "common" && configModelId.value) {
       configModelId.value = "";
     } else if (modelTab.value === "common" && expandedRepo.value) {
@@ -1317,6 +1732,7 @@ watch(
 );
 
 onUnmounted(() => {
+  ++repoMetaReqGen;
   releaseDrawerBack?.();
   releaseDrawerBack = null;
   detachDrawerSwipe?.();
@@ -1424,6 +1840,241 @@ onUnmounted(() => {
         class="co-subtle-hint"
       >
         {{ t("models.comfyMutexNotice") }}
+      </div>
+
+      <!-- Last Deployed Model & Configuration Quick-Redeploy Card -->
+      <div
+        v-if="showLastDeployCard && lastDeployed"
+        class="co-last-deploy-card"
+        data-testid="model-drawer-last-deploy"
+      >
+        <div class="co-last-deploy-main">
+          <div class="co-last-deploy-info">
+            <div class="co-last-deploy-eyebrow-row">
+              <span class="co-last-deploy-eyebrow">
+                <PhClockCounterClockwise
+                  :size="13"
+                  weight="bold"
+                  aria-hidden="true"
+                />
+                <span>{{ t("models.lastDeployEyebrow") }}</span>
+              </span>
+              <ATag
+                v-if="lastDeployGpuLabel"
+                :bordered="false"
+                class="co-last-deploy-meta-pill co-tabular"
+              >
+                {{ t("models.lastDeployGpuTag", { gpu: lastDeployGpuLabel }) }}
+              </ATag>
+              <ATag
+                v-if="
+                  lastDeployed.model.downloaded &&
+                  state.runtime.state !== 'stopped'
+                "
+                color="blue"
+                :bordered="false"
+                class="co-last-deploy-meta-pill"
+              >
+                {{ t("models.badgeDownloaded") }}
+              </ATag>
+              <template v-if="lastDeployCommunityMeta?.hasStats">
+                <ColabOneTooltip :title="t('models.statDownloadsTooltip')">
+                  <span class="co-community-stat co-tabular">
+                    <PhDownloadSimple :size="11" />
+                    {{
+                      lastDeployCommunityMeta.downloads.toLocaleString(
+                        colabOneLocaleCode,
+                      )
+                    }}
+                  </span>
+                </ColabOneTooltip>
+                <ColabOneTooltip :title="t('models.statLikesTooltip')">
+                  <span class="co-community-stat co-tabular">
+                    <PhHeart :size="11" />
+                    {{
+                      lastDeployCommunityMeta.likes.toLocaleString(
+                        colabOneLocaleCode,
+                      )
+                    }}
+                  </span>
+                </ColabOneTooltip>
+              </template>
+            </div>
+
+            <div class="co-last-deploy-title-row">
+              <strong class="co-last-deploy-name">
+                <ColabOneBrandIcon
+                  v-if="
+                    resolveColabOneModelFamilyBrand(
+                      lastDeployed.model.repo ||
+                        lastDeployed.model.files?.[0]?.repo ||
+                        lastDeployed.model.name,
+                    )
+                  "
+                  :name="
+                    resolveColabOneModelFamilyBrand(
+                      lastDeployed.model.repo ||
+                        lastDeployed.model.files?.[0]?.repo ||
+                        lastDeployed.model.name,
+                    )!
+                  "
+                  :size="14"
+                />
+                <span>{{ lastDeployed.model.name }}</span>
+              </strong>
+              <ATag
+                v-if="lastDeployQuantTag"
+                :bordered="false"
+                class="co-last-deploy-spec-pill co-mono"
+              >
+                {{ lastDeployQuantTag }}
+              </ATag>
+              <ATag
+                v-if="lastDeployFit"
+                :color="modelFitTagColor(lastDeployFit)"
+                :bordered="false"
+                class="co-last-deploy-spec-pill"
+              >
+                {{ lastDeployFit.label }}
+              </ATag>
+              <ATag
+                v-if="lastDeployDiskFit?.label"
+                :color="modelDiskTagColor(lastDeployDiskFit)"
+                :bordered="false"
+                class="co-last-deploy-spec-pill"
+              >
+                {{ lastDeployDiskFit.label }}
+              </ATag>
+            </div>
+
+            <div class="co-last-deploy-specs co-tabular">
+              <ATag
+                v-for="chip in lastDeploySpecChips"
+                :key="chip.key"
+                :color="chip.color"
+                :bordered="false"
+                class="co-last-deploy-spec-pill"
+                :class="{ 'co-mono': chip.mono }"
+              >
+                {{ chip.label }}
+              </ATag>
+            </div>
+          </div>
+
+          <div class="co-last-deploy-actions">
+            <ColabOneTooltip :title="lastDeployDisabledReason">
+              <AButton
+                type="primary"
+                size="small"
+                data-testid="model-drawer-redeploy-last-btn"
+                :loading="lastDeployIsRunning"
+                :disabled="
+                  !!lastDeployDisabledReason ||
+                  isBusy ||
+                  (lastDeployed.model.downloaded
+                    ? !canColabOneLoadModel(lastDeployed.model, state)
+                    : !ready ||
+                      !!blockingTask ||
+                      !!state.operation ||
+                      !state.runtime.protocol)
+                "
+                @click="redeployLastModel"
+              >
+                <template #icon><PhPlay :size="13" weight="fill" /></template>
+                {{
+                  ready && lastDeployed.model.downloaded
+                    ? t("models.redeployLastLoadBtn")
+                    : t("models.redeployLastBtn")
+                }}
+              </AButton>
+            </ColabOneTooltip>
+            <ColabOneTooltip :title="t('models.editLastParamsTooltip')">
+              <AButton
+                size="small"
+                class="co-icon-btn"
+                :class="{ active: lastDeployConfigOpen }"
+                :aria-label="t('models.editLastParamsTooltip')"
+                :disabled="isBusy"
+                @click="editLastDeployParams"
+              >
+                <template #icon><PhSlidersHorizontal :size="15" /></template>
+              </AButton>
+            </ColabOneTooltip>
+          </div>
+        </div>
+
+        <div
+          v-if="lastDeployConfigOpen"
+          class="co-config-drawer co-model-config-drawer"
+        >
+          <RuntimeParamPresets
+            :context-length="optsFor(lastDeployed.model).context_length"
+            :temperature="optsFor(lastDeployed.model).temperature"
+            :model-bytes="lastDeployed.model.size"
+            :target-gpu="liveGpuTarget || targetGpu"
+            :runtime="state.runtime"
+            :model-input="lastDeployed.model"
+            :engine="optsFor(lastDeployed.model).engine"
+            :speculative-mode="optsFor(lastDeployed.model).speculative_mode"
+            :kv-cache-mode="optsFor(lastDeployed.model).kv_cache_mode"
+            :parallel-slots="optsFor(lastDeployed.model).parallel_slots"
+            @update:context-length="
+              (v) => setModelContextLength(lastDeployed!.model, v)
+            "
+            @update:temperature="
+              (v) => setModelTemperature(lastDeployed!.model, v)
+            "
+            @update:engine="(v) => setModelEngine(lastDeployed!.model, v)"
+            @update:speculative-mode="
+              (v) => setModelSpeculativeMode(lastDeployed!.model, v)
+            "
+            @update:kv-cache-mode="
+              (v) => setModelKvCacheMode(lastDeployed!.model, v)
+            "
+            @update:parallel-slots="
+              (v) => setModelParallelSlots(lastDeployed!.model, v)
+            "
+          />
+          <div class="co-config-actions">
+            <AButton
+              v-if="modelDraftDirty(lastDeployed.model)"
+              size="small"
+              :loading="savingModelOptsId === lastDeployed.model.id"
+              :disabled="isBusy || !!savingModelOptsId"
+              @click="saveModelOptions(lastDeployed.model)"
+            >
+              <template #icon><PhFloppyDisk :size="13" /></template>
+              {{ t("models.saveParamsBtn") }}
+            </AButton>
+            <AButton
+              v-if="lastDeployed.model.downloaded"
+              type="primary"
+              size="small"
+              :disabled="!canColabOneLoadModel(lastDeployed.model, state) || isBusy"
+              :loading="pendingModel?.id === lastDeployed.model.id"
+              @click="loadModel(lastDeployed.model)"
+            >
+              <template #icon><PhPlay :size="13" weight="fill" /></template>
+              {{ t("models.loadVram") }}
+            </AButton>
+            <AButton
+              v-else
+              type="primary"
+              size="small"
+              :loading="pendingModel?.id === lastDeployed.model.id"
+              :disabled="
+                !ready ||
+                !!blockingTask ||
+                isBusy ||
+                !!state.operation ||
+                !state.runtime.protocol
+              "
+              @click="downloadModel(lastDeployed.model, true)"
+            >
+              {{ t("models.downloadAndLoadWithParams") }}
+            </AButton>
+          </div>
+        </div>
       </div>
 
       <!-- Two Primary Entries (Mine & Community) + Shared GPU VRAM Target Selector -->
@@ -1550,6 +2201,26 @@ onUnmounted(() => {
               <PhMagnifyingGlass :size="15" class="co-input-prefix" />
             </template>
           </AInput>
+          <ASelect
+            :value="mySort"
+            :aria-label="t('models.mySortAria')"
+            class="co-my-sort-select"
+            :dropdown-match-select-width="false"
+            @change="onMySortChange"
+          >
+            <ASelectOption value="default">{{
+              t("models.mySortDefault")
+            }}</ASelectOption>
+            <ASelectOption value="downloads">{{
+              t("models.hubSortDownloads")
+            }}</ASelectOption>
+            <ASelectOption value="likes">{{
+              t("models.mySortLikes")
+            }}</ASelectOption>
+            <ASelectOption value="updated">{{
+              t("models.hubSortUpdated")
+            }}</ASelectOption>
+          </ASelect>
         </div>
 
         <!-- Initial Snapshot Skeleton for My Models -->
@@ -1627,11 +2298,14 @@ onUnmounted(() => {
           <div
             v-for="model in filtered"
             :key="model.id"
+            :data-co-model-id="model.id"
             class="co-model-row co-model-card"
             :class="{
               loaded: isModelLoaded(model),
               downloading: modelRunningTask(model)?.kind === 'download',
               loading: modelRunningTask(model)?.kind === 'load',
+              'is-last-deployed':
+                !isModelLoaded(model) && model.id === lastDeployedId,
               'is-aux-invalid': modelAuxInfo(model).isAuxiliary,
               'is-overflow':
                 !isModelLoaded(model) &&
@@ -1660,6 +2334,22 @@ onUnmounted(() => {
                     <span>{{ model.name }}</span>
                   </h3>
                   <ATag
+                    v-if="modelParamsTag(model)"
+                    :bordered="false"
+                    class="co-model-param-pill"
+                  >
+                    {{ modelParamsTag(model) }}
+                  </ATag>
+                  <ATag
+                    v-if="communityMetaForModel(model)?.gated"
+                    color="orange"
+                    :bordered="false"
+                    class="co-model-fit-pill"
+                  >
+                    <PhLock :size="11" />
+                    <span>{{ t("models.hubGatedTag") }}</span>
+                  </ATag>
+                  <ATag
                     v-if="conciseStatusBadge(model)"
                     :color="conciseStatusBadge(model)!.color"
                     :bordered="false"
@@ -1671,6 +2361,14 @@ onUnmounted(() => {
                       color="#52c41a"
                     />
                     <span>{{ conciseStatusBadge(model)!.label }}</span>
+                  </ATag>
+                  <ATag
+                    v-if="!isModelLoaded(model) && model.id === lastDeployedId"
+                    color="purple"
+                    :bordered="false"
+                    class="co-model-fit-pill"
+                  >
+                    {{ t("models.badgeLastDeployed") }}
                   </ATag>
                   <ATag
                     v-if="modelAuxInfo(model).isAuxiliary"
@@ -1791,6 +2489,100 @@ onUnmounted(() => {
                     <span class="co-sep-dot">·</span>
                     <span class="co-model-desc">{{ tb(model.description) }}</span>
                   </template>
+                </div>
+
+                <div
+                  v-if="modelRepoSlug(model)"
+                  class="co-model-community-row co-tabular"
+                  data-testid="model-community-meta"
+                >
+                  <ColabOneTooltip :title="t('models.openRepoTooltip')">
+                    <button
+                      type="button"
+                      class="co-repo-source-link"
+                      @click="openRepoHome(modelRepoSlug(model))"
+                    >
+                      <span>{{ modelRepoSlug(model) }}</span>
+                      <PhArrowSquareOut :size="11" aria-hidden="true" />
+                    </button>
+                  </ColabOneTooltip>
+                  <template v-if="communityMetaForModel(model)?.hasStats">
+                    <span class="co-sep-dot">·</span>
+                    <ColabOneTooltip :title="t('models.statDownloadsTooltip')">
+                      <span class="co-community-stat">
+                        <PhDownloadSimple :size="12" aria-hidden="true" />
+                        {{
+                          communityMetaForModel(model)!.downloads.toLocaleString(
+                            colabOneLocaleCode,
+                          )
+                        }}
+                      </span>
+                    </ColabOneTooltip>
+                    <span class="co-sep-dot">·</span>
+                    <ColabOneTooltip :title="t('models.statLikesTooltip')">
+                      <span class="co-community-stat">
+                        <PhHeart :size="12" aria-hidden="true" />
+                        {{
+                          communityMetaForModel(model)!.likes.toLocaleString(
+                            colabOneLocaleCode,
+                          )
+                        }}
+                      </span>
+                    </ColabOneTooltip>
+                    <template v-if="communityMetaForModel(model)?.updatedDate">
+                      <span class="co-sep-dot">·</span>
+                      <ColabOneTooltip :title="t('models.statUpdatedTooltip')">
+                        <span class="co-community-stat">
+                          <PhClock :size="12" aria-hidden="true" />
+                          {{ communityMetaForModel(model)!.updatedDate }}
+                        </span>
+                      </ColabOneTooltip>
+                    </template>
+                    <template v-if="communityMetaForModel(model)?.license">
+                      <span class="co-sep-dot">·</span>
+                      <ColabOneTooltip :title="t('models.statLicenseTooltip')">
+                        <span class="co-community-license co-mono">
+                          {{ communityMetaForModel(model)!.license }}
+                        </span>
+                      </ColabOneTooltip>
+                    </template>
+                  </template>
+                  <template v-else-if="isRepoMetaLoading(modelRepoSlug(model))">
+                    <span class="co-sep-dot">·</span>
+                    <ColabOneSkeleton
+                      :width="48"
+                      :height="12"
+                      variant="text"
+                      tone="subtle"
+                      inline
+                    />
+                    <span class="co-sep-dot">·</span>
+                    <ColabOneSkeleton
+                      :width="32"
+                      :height="12"
+                      variant="text"
+                      tone="subtle"
+                      :delay="80"
+                      inline
+                    />
+                  </template>
+                </div>
+
+                <div
+                  v-if="!isModelLoaded(model) && modelSavedSummary(model)"
+                  class="co-model-remembered-line co-tabular"
+                  data-testid="model-saved-params-line"
+                >
+                  <PhClockCounterClockwise
+                    :size="12"
+                    class="co-model-remembered-icon"
+                    aria-hidden="true"
+                  />
+                  <span>{{
+                    t("models.rememberedParamsInline", {
+                      params: modelSavedSummary(model),
+                    })
+                  }}</span>
                 </div>
               </div>
 
@@ -2167,6 +2959,17 @@ onUnmounted(() => {
 
               <div class="co-config-actions">
                 <AButton
+                  v-if="modelDraftDirty(model)"
+                  size="small"
+                  data-testid="model-save-params-btn"
+                  :loading="savingModelOptsId === model.id"
+                  :disabled="isBusy || !!savingModelOptsId"
+                  @click="saveModelOptions(model)"
+                >
+                  <template #icon><PhFloppyDisk :size="13" /></template>
+                  {{ t("models.saveParamsBtn") }}
+                </AButton>
+                <AButton
                   v-if="isModelLoaded(model)"
                   type="primary"
                   size="small"
@@ -2227,9 +3030,113 @@ onUnmounted(() => {
                       bm.name || bm.repo.split("/").pop() || bm.repo
                     }}</span>
                   </h3>
+                  <ATag
+                    v-if="cachedCommonRepoMeta(bm)?.params"
+                    :bordered="false"
+                    class="co-model-param-pill"
+                  >
+                    {{ cachedCommonRepoMeta(bm)!.params }}
+                  </ATag>
+                  <ATag
+                    v-if="cachedCommonRepoMeta(bm)?.gated"
+                    color="orange"
+                    :bordered="false"
+                    class="co-model-fit-pill"
+                  >
+                    <PhLock :size="11" />
+                    <span>{{ t("models.hubGatedTag") }}</span>
+                  </ATag>
+                  <ATag
+                    v-if="cachedCommonRepoSummary(bm).loadedName"
+                    color="success"
+                    :bordered="false"
+                    class="co-model-fit-pill"
+                  >
+                    {{ t("models.badgeInUse") }}
+                  </ATag>
+                  <ATag
+                    v-else-if="cachedCommonRepoSummary(bm).downloadedCount > 0"
+                    color="blue"
+                    :bordered="false"
+                    class="co-model-fit-pill"
+                  >
+                    {{ t("models.badgeDownloaded") }}
+                  </ATag>
                 </div>
-                <div class="co-model-sub">
-                  <span>{{ bm.repo }}</span>
+                <div
+                  class="co-model-community-row co-tabular"
+                  data-testid="common-repo-community-meta"
+                >
+                  <ColabOneTooltip :title="t('models.openRepoTooltip')">
+                    <button
+                      type="button"
+                      class="co-repo-source-link"
+                      @click="openRepoHome(bm.repo)"
+                    >
+                      <span>{{ bm.repo }}</span>
+                      <PhArrowSquareOut :size="11" aria-hidden="true" />
+                    </button>
+                  </ColabOneTooltip>
+                  <template v-if="cachedCommonRepoMeta(bm)?.hasStats">
+                    <span class="co-sep-dot">·</span>
+                    <ColabOneTooltip :title="t('models.statDownloadsTooltip')">
+                      <span class="co-community-stat">
+                        <PhDownloadSimple :size="12" aria-hidden="true" />
+                        {{
+                          cachedCommonRepoMeta(bm)!.downloads.toLocaleString(
+                            colabOneLocaleCode,
+                          )
+                        }}
+                      </span>
+                    </ColabOneTooltip>
+                    <span class="co-sep-dot">·</span>
+                    <ColabOneTooltip :title="t('models.statLikesTooltip')">
+                      <span class="co-community-stat">
+                        <PhHeart :size="12" aria-hidden="true" />
+                        {{
+                          cachedCommonRepoMeta(bm)!.likes.toLocaleString(
+                            colabOneLocaleCode,
+                          )
+                        }}
+                      </span>
+                    </ColabOneTooltip>
+                    <template v-if="cachedCommonRepoMeta(bm)?.updatedDate">
+                      <span class="co-sep-dot">·</span>
+                      <ColabOneTooltip :title="t('models.statUpdatedTooltip')">
+                        <span class="co-community-stat">
+                          <PhClock :size="12" aria-hidden="true" />
+                          {{ cachedCommonRepoMeta(bm)!.updatedDate }}
+                        </span>
+                      </ColabOneTooltip>
+                    </template>
+                    <template v-if="cachedCommonRepoMeta(bm)?.license">
+                      <span class="co-sep-dot">·</span>
+                      <ColabOneTooltip :title="t('models.statLicenseTooltip')">
+                        <span class="co-community-license co-mono">
+                          {{ cachedCommonRepoMeta(bm)!.license }}
+                        </span>
+                      </ColabOneTooltip>
+                    </template>
+                  </template>
+                  <template v-else-if="isRepoMetaLoading(bm.repo)">
+                    <span class="co-sep-dot">·</span>
+                    <ColabOneSkeleton
+                      :width="48"
+                      :height="12"
+                      variant="text"
+                      tone="subtle"
+                      inline
+                    />
+                    <span class="co-sep-dot">·</span>
+                    <ColabOneSkeleton
+                      :width="32"
+                      :height="12"
+                      variant="text"
+                      tone="subtle"
+                      :delay="80"
+                      inline
+                    />
+                  </template>
                   <template v-if="customRepoNote(bm.note)">
                     <span class="co-sep-dot">·</span>
                     <span>{{ customRepoNote(bm.note) }}</span>
@@ -2295,6 +3202,7 @@ onUnmounted(() => {
                 :installing="repoInstalling"
                 :installing-mode="repoInstallingMode"
                 :selected-filename="repoSelectedFile"
+                :preferred-filename="repoPreferredFile"
                 :context-length="repoContextLength"
                 :temperature="repoTemperature"
                 :engine="repoEngine"
@@ -2526,6 +3434,121 @@ onUnmounted(() => {
   flex-shrink: 0;
 }
 
+/* Last Deployed Model Quick-Redeploy Card */
+.co-last-deploy-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--co-accent);
+  background: var(--co-selected);
+  color: var(--co-text);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+:root[data-theme="dark"] .co-last-deploy-card {
+  border-color: rgba(59, 130, 246, 0.42);
+  background: rgba(59, 130, 246, 0.11);
+}
+
+.co-last-deploy-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.co-last-deploy-info {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.co-last-deploy-eyebrow-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.co-last-deploy-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--co-accent-strong);
+}
+
+.co-last-deploy-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.co-last-deploy-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--co-text);
+  overflow-wrap: anywhere;
+}
+
+.co-last-deploy-specs {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.co-last-deploy-meta-pill,
+.co-last-deploy-spec-pill {
+  margin-inline-end: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 1px 7px;
+  min-height: 20px;
+  white-space: nowrap;
+}
+
+.co-last-deploy-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.co-model-row.is-last-deployed {
+  border-color: rgba(59, 130, 246, 0.35);
+}
+
+.co-model-remembered-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--co-accent-strong);
+  overflow-wrap: anywhere;
+}
+
+.co-model-remembered-icon {
+  flex-shrink: 0;
+  opacity: 0.88;
+}
+
 /* 2-Entry Tabs + GPU Target Bar */
 .co-model-tabs-bar {
   display: flex;
@@ -2638,10 +3661,90 @@ onUnmounted(() => {
 
 .co-list-toolbar {
   width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .co-model-search {
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.co-my-sort-select {
+  width: 120px;
+  flex-shrink: 0;
+}
+
+.co-model-title-row .co-model-param-pill {
+  margin-inline-end: 0;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  padding: 1px 7px;
+  min-height: 20px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--co-track);
+  color: var(--co-secondary-text);
+}
+
+.co-model-community-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--co-muted);
+}
+
+.co-repo-source-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: var(--co-secondary-text);
+  cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: left;
+  transition: color 0.14s ease;
+}
+
+.co-repo-source-link:hover {
+  color: var(--co-accent-strong);
+}
+
+.co-repo-source-link :deep(svg) {
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+
+.co-community-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--co-muted);
+  white-space: nowrap;
+}
+
+.co-community-license {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 1.5;
+  background: var(--co-track);
+  color: var(--co-secondary-text);
+  white-space: nowrap;
 }
 
 .co-input-prefix {
@@ -2851,6 +3954,8 @@ onUnmounted(() => {
 .co-config-actions {
   display: flex;
   justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 /* Empty State */
@@ -2960,6 +4065,33 @@ onUnmounted(() => {
 
   .co-active-bar-info {
     flex: none;
+    width: 100%;
+  }
+
+  .co-last-deploy-card {
+    padding: 12px;
+  }
+
+  .co-last-deploy-main {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .co-last-deploy-info {
+    flex: none;
+    width: 100%;
+  }
+
+  .co-last-deploy-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .co-list-toolbar {
+    flex-wrap: wrap;
+  }
+
+  .co-my-sort-select {
     width: 100%;
   }
 

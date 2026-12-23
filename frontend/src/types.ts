@@ -29,6 +29,26 @@ export interface ColabOneLlmEngineStatus {
   full_vram?: boolean;
 }
 
+export interface ColabOneModelDeployOptions {
+  context_length: number;
+  temperature: number;
+  engine: ColabOneEngineChoice;
+  speculative_mode: ColabOneSpeculativeChoice;
+  kv_cache_mode: ColabOneKvCacheChoice;
+  parallel_slots: number;
+}
+
+export interface ColabOneLastModelDeploy extends ColabOneModelDeployOptions {
+  model_id: string;
+  model_name?: string;
+  repo?: string;
+  filename?: string;
+  gpu?: string;
+  gpu_name?: string;
+  gpu_vram_mib?: number;
+  deployed_at?: number;
+}
+
 export interface ModelSpec {
   id: string;
   api_id?: string;
@@ -39,6 +59,7 @@ export interface ModelSpec {
   speculative_mode?: ColabOneSpeculativeChoice;
   kv_cache_mode?: ColabOneKvCacheChoice;
   parallel_slots?: number;
+  saved_options?: ColabOneModelDeployOptions;
   drafter_id?: string;
   context_length?: number;
   temperature?: number;
@@ -63,6 +84,18 @@ export interface CommonRepo {
   downloads?: number;
   likes?: number;
   added_at?: number;
+}
+
+export interface ColabOneHubRepoMeta {
+  repo: string;
+  downloads: number;
+  likes: number;
+  updated?: string;
+  gated?: boolean;
+  params?: string;
+  family?: string;
+  license?: string;
+  fetched_at?: number;
 }
 export const COLABONE_WORKFLOW_QUEUE_DEFAULT_LIMIT = 10 as const;
 
@@ -1573,6 +1606,8 @@ export interface ColabOneSnapshot {
   runtime: RuntimeStatus;
   models: ModelSpec[];
   common_repos?: CommonRepo[];
+  last_model_deploy?: ColabOneLastModelDeploy | null;
+  hub_repo_meta?: Record<string, ColabOneHubRepoMeta>;
   workflows: WorkflowTemplate[];
   tts_engines?: ComfyTtsEngineSpec[];
   comfy_outputs: WorkflowOutput[];
@@ -1878,6 +1913,8 @@ export const createColabOneSnapshot = (): ColabOneSnapshot => ({
   runtime: { state: "stopped" },
   models: [],
   common_repos: [],
+  last_model_deploy: null,
+  hub_repo_meta: {},
   workflows: [],
   tts_engines: [],
   comfy_outputs: [],

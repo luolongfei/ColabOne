@@ -137,6 +137,11 @@ type ColabOneController struct {
 	customModels             map[string]map[string]any
 	apiIDOverrides           map[string]string
 	commonRepos              []map[string]any
+	modelDeployOptions       map[string]map[string]any
+	lastModelDeploy          map[string]any
+	hubRepoMeta              map[string]map[string]any
+	hubRepoMetaFailedAt      map[string]float64
+	libraryCorrupt           bool
 	defaultCommonVersion     int
 	customWorkflows          map[string]map[string]any
 	workflowDrafts           map[string]*ColabOneWorkflowDraft
@@ -423,6 +428,9 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 		customModels:                            make(map[string]map[string]any),
 		apiIDOverrides:                          make(map[string]string),
 		commonRepos:                             make([]map[string]any, 0),
+		modelDeployOptions:                      make(map[string]map[string]any),
+		hubRepoMeta:                             make(map[string]map[string]any),
+		hubRepoMetaFailedAt:                     make(map[string]float64),
 		customWorkflows:                         make(map[string]map[string]any),
 		workflowDrafts:                          make(map[string]*ColabOneWorkflowDraft),
 		remoteWorkflowVersions:                  make(map[string]float64),
@@ -1303,6 +1311,13 @@ func (c *ColabOneController) Snapshot() map[string]any {
 	c.mu.Lock()
 	value := deepCopyMap(c.data)
 	commonRepos := deepCopyMapSlice(c.commonRepos)
+	lastModelDeploy := deepCopyMap(c.lastModelDeploy)
+	hubRepoMeta := make(map[string]any, len(c.hubRepoMeta))
+	for k, v := range c.hubRepoMeta {
+		if v != nil {
+			hubRepoMeta[k] = deepCopyMap(v)
+		}
+	}
 	c.mu.Unlock()
 
 	rt := asMap(value["runtime"])
@@ -1339,6 +1354,12 @@ func (c *ColabOneController) Snapshot() map[string]any {
 		value["live_catalog"] = map[string]any{}
 	}
 	value["common_repos"] = commonRepos
+	if lastModelDeploy != nil {
+		value["last_model_deploy"] = lastModelDeploy
+	} else {
+		value["last_model_deploy"] = nil
+	}
+	value["hub_repo_meta"] = hubRepoMeta
 
 	c.vaultConfigMu.Lock()
 	savedAccounts, activeSaved := c.savedAccountsSnapshot()
@@ -4158,6 +4179,11 @@ func (c *ColabOneController) refreshRemote(ctx context.Context, endpoint string,
 	}
 	c.mu.Unlock()
 	rtState := asString(rt["state"])
+	if isActiveUpdate && rtState == "ready" {
+		if loadedID := asTrimmedString(rt["loaded_model"]); loadedID != "" {
+			c.maybeSeedLastModelDeployFromRuntime(loadedID, rt, models, curSessions, activeEP)
+		}
+	}
 	if curStillOwned && (rtState == "ready" || rtState == "releasing") {
 		c.recordSyncedRemoteOutputs(rt, comfyOutputs)
 	}
@@ -6707,6 +6733,33 @@ func (c *ColabOneController) SaveCommonRepo(payload map[string]any) (map[string]
 		c.commonRepos = append([]map[string]any{entry}, c.commonRepos...)
 		saved = true
 	}
+	if saved {
+		_, hasDownloads := payload["downloads"]
+		_, hasLikes := payload["likes"]
+		hasExtraMeta := asTrimmedString(payload["updated"]) != "" ||
+			asTrimmedString(payload["params"]) != "" ||
+			asTrimmedString(payload["license"]) != "" ||
+			asBool(payload["gated"])
+		if downloads > 0 || likes > 0 || hasExtraMeta {
+			metaInput := map[string]any{
+				"repo":    repo,
+				"updated": asTrimmedString(payload["updated"]),
+				"params":  asTrimmedString(payload["params"]),
+				"family":  asTrimmedString(payload["family"]),
+				"license": asTrimmedString(payload["license"]),
+			}
+			if hasDownloads && (downloads > 0 || hasExtraMeta) {
+				metaInput["downloads"] = downloads
+			}
+			if hasLikes && (likes > 0 || hasExtraMeta) {
+				metaInput["likes"] = likes
+			}
+			if _, hasGated := payload["gated"]; hasGated {
+				metaInput["gated"] = asBool(payload["gated"])
+			}
+			c.cacheHubRepoMetaLocked(metaInput, repo, true, false)
+		}
+	}
 	c.mu.Unlock()
 
 	if err := c.saveLibrary(); err != nil {
@@ -6765,6 +6818,10 @@ func (c *ColabOneController) RemoveLocalModel(modelID string) (map[string]any, e
 	delete(c.customModels, mid)
 	delete(c.apiIDOverrides, mid)
 	delete(c.commonIDs, mid)
+	delete(c.modelDeployOptions, mid)
+	if c.lastModelDeploy != nil && asString(c.lastModelDeploy["model_id"]) == mid {
+		c.lastModelDeploy = nil
+	}
 	filtered := make([]map[string]any, 0, len(models))
 	for _, m := range models {
 		if asString(m["id"]) != mid {

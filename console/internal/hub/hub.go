@@ -273,6 +273,7 @@ type ColabOneHubModel struct {
 	ComfyOnly bool   `json:"comfy_only"`
 	Family    string `json:"family"`
 	Params    string `json:"params"`
+	License   string `json:"license,omitempty"`
 }
 
 // ColabOneHubCollection describes Hugging Face collection metadata returned for collection queries.
@@ -617,6 +618,50 @@ func InferParams(repo string) string {
 		return ""
 	}
 	return strings.ToUpper(match[1])
+}
+
+// ExtractLicense extracts a concise license identifier from HF tags or cardData.
+func ExtractLicense(tags []string, cardData map[string]any) string {
+	var cardLicense string
+	if cardData != nil {
+		if raw := strings.TrimSpace(stringField(cardData["license"])); raw != "" && len(raw) <= 48 {
+			cardLicense = raw
+		} else {
+			for _, item := range stringSliceField(cardData["license"]) {
+				cand := strings.TrimSpace(item)
+				if cand == "" || len(cand) > 48 {
+					continue
+				}
+				if cardLicense == "" || strings.EqualFold(cardLicense, "other") {
+					cardLicense = cand
+				}
+				if !strings.EqualFold(cand, "other") {
+					break
+				}
+			}
+		}
+	}
+	var tagLicense string
+	for _, rawTag := range tags {
+		t := strings.TrimSpace(rawTag)
+		if len(t) <= len("license:") || !strings.EqualFold(t[:len("license:")], "license:") {
+			continue
+		}
+		cand := strings.TrimSpace(t[len("license:"):])
+		if cand == "" || len(cand) > 48 {
+			continue
+		}
+		if tagLicense == "" || strings.EqualFold(tagLicense, "other") {
+			tagLicense = cand
+		}
+		if !strings.EqualFold(cand, "other") {
+			break
+		}
+	}
+	if cardLicense != "" && (!strings.EqualFold(cardLicense, "other") || tagLicense == "") {
+		return cardLicense
+	}
+	return tagLicense
 }
 
 // SearchModels queries the Hugging Face models API for GGUF repositories.
@@ -1093,6 +1138,10 @@ func (c *ColabOneHubClient) fetchHubModelsPage(
 				continue
 			}
 		}
+		var cardData map[string]any
+		if cd, ok := item["cardData"].(map[string]any); ok {
+			cardData = cd
+		}
 		models = append(models, ColabOneHubModel{
 			Repo:      repo,
 			Downloads: int64Field(item["downloads"]),
@@ -1104,6 +1153,7 @@ func (c *ColabOneHubClient) fetchHubModelsPage(
 			ComfyOnly: itemModality == "image" || itemModality == "video",
 			Family:    InferFamily(repo),
 			Params:    InferParams(repo),
+			License:   ExtractLicense(tags, cardData),
 		})
 	}
 
@@ -1168,6 +1218,10 @@ func (c *ColabOneHubClient) fetchHubCollection(
 		pipeline := stringField(item["pipeline_tag"])
 		tags := stringSliceField(item["tags"])
 		itemModality := ClassifyModality(pipeline, tags, repo)
+		var cardData map[string]any
+		if cd, ok := item["cardData"].(map[string]any); ok {
+			cardData = cd
+		}
 		m := ColabOneHubModel{
 			Repo:      repo,
 			Downloads: int64Field(item["downloads"]),
@@ -1179,6 +1233,7 @@ func (c *ColabOneHubClient) fetchHubCollection(
 			ComfyOnly: itemModality == "image" || itemModality == "video",
 			Family:    InferFamily(repo),
 			Params:    InferParams(repo),
+			License:   ExtractLicense(tags, cardData),
 		}
 		if idx, exists := seenIdx[repo]; exists {
 			if m.Downloads > models[idx].Downloads {
@@ -1527,6 +1582,112 @@ func (c *ColabOneHubClient) ModelFiles(
 		Files:      files,
 		Companions: companions,
 	}, nil
+}
+
+// RepoMeta fetches lightweight Hugging Face community metadata (downloads, likes,
+// lastModified, gated, license, params) for a single model repository.
+func (c *ColabOneHubClient) RepoMeta(
+	ctx context.Context,
+	repo string,
+	token string,
+) (*ColabOneHubModel, error) {
+	if !isValidRepo(repo) {
+		return nil, ErrInvalidRepo
+	}
+	body, _, err := c.doGet(ctx, "/"+repo, nil, token)
+	if err != nil {
+		return nil, err
+	}
+	info, err := decodeJSONObject(body)
+	if err != nil {
+		return nil, ErrHubInvalidResponse
+	}
+	resolvedRepo := stringField(info["id"])
+	if !isValidRepo(resolvedRepo) {
+		resolvedRepo = repo
+	}
+	pipeline := stringField(info["pipeline_tag"])
+	tags := stringSliceField(info["tags"])
+	itemModality := ClassifyModality(pipeline, tags, resolvedRepo)
+	var cardData map[string]any
+	if cd, ok := info["cardData"].(map[string]any); ok {
+		cardData = cd
+	}
+	return &ColabOneHubModel{
+		Repo:      resolvedRepo,
+		Downloads: int64Field(info["downloads"]),
+		Likes:     int64Field(info["likes"]),
+		Updated:   stringField(info["lastModified"]),
+		Gated:     truthyField(info["gated"]),
+		Pipeline:  pipeline,
+		Modality:  itemModality,
+		ComfyOnly: itemModality == "image" || itemModality == "video",
+		Family:    InferFamily(resolvedRepo),
+		Params:    InferParams(resolvedRepo),
+		License:   ExtractLicense(tags, cardData),
+	}, nil
+}
+
+// ReposMeta fetches lightweight community metadata for up to 40 repositories concurrently.
+// Repositories that fail to resolve are skipped so partial results still succeed cleanly.
+func (c *ColabOneHubClient) ReposMeta(
+	ctx context.Context,
+	repos []string,
+	token string,
+) map[string]ColabOneHubModel {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	unique := make([]string, 0, len(repos))
+	seen := make(map[string]struct{}, len(repos))
+	for _, raw := range repos {
+		r := strings.Trim(strings.TrimSpace(raw), "/")
+		if !isValidRepo(r) {
+			continue
+		}
+		key := strings.ToLower(r)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, r)
+		if len(unique) >= 40 {
+			break
+		}
+	}
+	out := make(map[string]ColabOneHubModel, len(unique))
+	if len(unique) == 0 {
+		return out
+	}
+
+	const maxWorkers = 6
+	sem := make(chan struct{}, maxWorkers)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, repo := range unique {
+		target := repo
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			meta, err := c.RepoMeta(reqCtx, target, token)
+			if err != nil || meta == nil {
+				return
+			}
+			mu.Lock()
+			out[strings.ToLower(target)] = *meta
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	return out
 }
 
 func (c *ColabOneHubClient) baseURL() string {

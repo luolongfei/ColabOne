@@ -41,6 +41,7 @@ import {
   PhArrowSquareOut,
   PhBrain,
   PhCheck,
+  PhClockCounterClockwise,
   PhCopy,
   PhCube,
   PhEye,
@@ -87,7 +88,9 @@ import {
 import { t, tb } from "./i18n";
 import {
   COLABONE_AUTO_API_MODEL_ID,
+  canColabOneLoadModel,
   colabOneModelApiId,
+  colabOneModelBlockingTask,
   colabOneModelQuantTag,
   type ColabOneCompactionDetail,
   type ColabOneCompactionMode,
@@ -97,6 +100,11 @@ import {
   type PublicAPIRequestMetric,
   type ColabOneSnapshot,
 } from "./types";
+import {
+  buildColabOneDeploySpecChips,
+  formatColabOneLastDeployGpuLabel,
+  resolveColabOneLastDeployedModel,
+} from "./colabOneModelMemory";
 
 const props = defineProps<{
   state: ColabOneSnapshot;
@@ -200,6 +208,7 @@ const modelIdDraft = ref("");
 const savingModelId = ref(false);
 const cancellingRequestIds = ref<Record<string, boolean>>({});
 const busy = ref(false);
+const redeployBusy = ref(false);
 const modelSwitchStatus = ref("");
 const awaitingApiReady = ref(false);
 const language = ref<"curl" | "python" | "codex">("curl");
@@ -280,6 +289,38 @@ const activeTask = computed(() =>
     ? undefined
     : props.state.runtime.tasks?.find((t) => t.state === "running"),
 );
+const blockingModelTask = computed(() =>
+  colabOneModelBlockingTask(props.state),
+);
+const lastDeployed = computed(() =>
+  resolveColabOneLastDeployedModel(props.state),
+);
+const lastDeploySpecChips = computed(() =>
+  lastDeployed.value
+    ? buildColabOneDeploySpecChips(lastDeployed.value.options)
+    : [],
+);
+const lastDeployQuantTag = computed(() =>
+  lastDeployed.value ? colabOneModelQuantTag(lastDeployed.value.model) : "",
+);
+const lastDeployGpuLabel = computed(() =>
+  formatColabOneLastDeployGpuLabel(lastDeployed.value?.deploy),
+);
+const redeployDisabledReason = computed(() => {
+  const item = lastDeployed.value;
+  if (!item) return "";
+  if (!ready.value) {
+    return gpuStarting.value
+      ? t("api.gpuStartingTooltip")
+      : t("models.disabledStartGpu");
+  }
+  if (props.state.operation) return tb(props.state.operation.title);
+  if (blockingModelTask.value) return t("models.disabledWaitTask");
+  if (!item.model.downloaded && !props.state.runtime.protocol) {
+    return t("models.disabledSyncingRemote");
+  }
+  return "";
+});
 const activeModelTask = computed(() =>
   props.state.runtime.tasks?.find((task) =>
     (task.state === "running" || task.state === "queued") &&
@@ -1211,6 +1252,55 @@ async function unloadModel() {
   }
 }
 
+async function redeployLastModel() {
+  const item = lastDeployed.value;
+  if (
+    !item ||
+    redeployBusy.value ||
+    busy.value ||
+    !!props.busy ||
+    redeployDisabledReason.value
+  ) {
+    return;
+  }
+  const needDownload = !item.model.downloaded;
+  if (!needDownload && !canColabOneLoadModel(item.model, props.state)) {
+    return;
+  }
+  redeployBusy.value = true;
+  modelSwitchStatus.value = "";
+  try {
+    const payload: Record<string, unknown> = {
+      id: item.model.id,
+      context_length: item.options.context_length,
+      temperature: item.options.temperature,
+      engine: item.options.engine,
+      speculative_mode: item.options.speculative_mode,
+      kv_cache_mode: item.options.kv_cache_mode,
+      parallel_slots: item.options.parallel_slots,
+    };
+    if (needDownload) payload.load = true;
+    await colabOneCommand(
+      needDownload ? "model.download" : "model.load",
+      payload,
+    );
+    if (unmounted) return;
+    emit("sync");
+    emit(
+      "notify",
+      t(
+        needDownload
+          ? "models.toastDownloadAndLoad"
+          : "models.toastLoadingVram",
+      ),
+    );
+  } catch (e) {
+    if (!unmounted) emit("error", String(e));
+  } finally {
+    if (!unmounted) redeployBusy.value = false;
+  }
+}
+
 async function cancelRequest(taskId: string) {
   if (!taskId || cancellingRequestIds.value[taskId]) return;
   cancellingRequestIds.value = {
@@ -1796,6 +1886,48 @@ onUnmounted(() => {
                 />
               </span>
             </template>
+            <template v-else-if="lastDeployed">
+              <div
+                class="co-api-last-deploy-line"
+                data-testid="api-last-deploy-summary"
+              >
+                <span class="co-api-last-deploy-prefix">
+                  <PhClockCounterClockwise
+                    :size="13"
+                    weight="bold"
+                    aria-hidden="true"
+                  />
+                  <span>{{ t("models.lastDeployInlineLabel") }}</span>
+                </span>
+                <strong class="co-api-last-deploy-name">{{
+                  lastDeployed.model.name
+                }}</strong>
+                <ATag
+                  v-if="lastDeployQuantTag"
+                  :bordered="false"
+                  class="co-api-model-spec-tag co-mono"
+                >
+                  {{ lastDeployQuantTag }}
+                </ATag>
+                <ATag
+                  v-for="chip in lastDeploySpecChips"
+                  :key="chip.key"
+                  :color="chip.color"
+                  :bordered="false"
+                  class="co-api-model-spec-tag"
+                  :class="{ 'co-mono': chip.mono }"
+                >
+                  {{ chip.label }}
+                </ATag>
+                <ATag
+                  v-if="lastDeployGpuLabel"
+                  :bordered="false"
+                  class="co-api-model-spec-tag co-tabular"
+                >
+                  {{ t("models.lastDeployGpuTag", { gpu: lastDeployGpuLabel }) }}
+                </ATag>
+              </div>
+            </template>
             <template v-else-if="ready">
               <span>{{ t("api.pickModelHintReady") }}</span>
             </template>
@@ -1814,9 +1946,35 @@ onUnmounted(() => {
           >
             {{ t("api.unload") }}
           </AButton>
+          <ColabOneTooltip
+            v-if="!model && !activeModelTask && lastDeployed"
+            :title="redeployDisabledReason"
+          >
+            <AButton
+              type="primary"
+              size="small"
+              data-testid="api-redeploy-last-btn"
+              :loading="redeployBusy"
+              :disabled="
+                !!redeployDisabledReason || busy || !!props.busy || redeployBusy
+              "
+              @click="redeployLastModel"
+            >
+              <template #icon><PhPlay :size="13" weight="fill" /></template>
+              {{
+                ready && lastDeployed.model.downloaded
+                  ? t("models.redeployLastLoadBtn")
+                  : t("models.redeployLastBtn")
+              }}
+            </AButton>
+          </ColabOneTooltip>
           <AButton
-            :type="ready && !model && !activeModelTask ? 'primary' : 'default'"
-            :ghost="ready && !model && !activeModelTask"
+            :type="
+              ready && !model && !activeModelTask && !lastDeployed
+                ? 'primary'
+                : 'default'
+            "
+            :ghost="ready && !model && !activeModelTask && !lastDeployed"
             size="small"
             @click="openModelDrawer"
           >
@@ -3422,6 +3580,31 @@ onUnmounted(() => {
 
 .co-api-model-actions {
   flex-shrink: 0;
+}
+
+.co-api-last-deploy-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.co-api-last-deploy-prefix {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--co-accent-strong);
+  white-space: nowrap;
+}
+
+.co-api-last-deploy-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--co-text);
+  overflow-wrap: anywhere;
 }
 
 .co-api-grid {

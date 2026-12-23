@@ -8475,6 +8475,66 @@ const PATTERN_RULES: PatternRule[] = [
     },
   },
   {
+    re: /^已保存模型运行配置：(.+)$/,
+    format: (m, loc) => {
+      const name = m[1];
+      switch (loc) {
+        case "en-US":
+          return `Saved model runtime settings: ${name}`;
+        case "zh-TW":
+          return `已儲存模型執行設定：${name}`;
+        case "zh-HK":
+          return `已儲存模型運行配置：${name}`;
+        case "ja-JP":
+          return `モデル実行設定を保存しました: ${name}`;
+        case "ko-KR":
+          return `모델 실행 설정을 저장했습니다: ${name}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^保存上次部署模型配置失败：(.+)$/,
+    format: (m, loc) => {
+      const detail = m[1];
+      switch (loc) {
+        case "en-US":
+          return `Failed to save last deployed model settings: ${detail}`;
+        case "zh-TW":
+          return `儲存上次部署模型設定失敗：${detail}`;
+        case "zh-HK":
+          return `儲存上次部署模型配置失敗：${detail}`;
+        case "ja-JP":
+          return `前回配備モデル設定の保存に失敗しました: ${detail}`;
+        case "ko-KR":
+          return `이전 배포 모델 설정 저장 실패: ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
+    re: /^保存模型运行配置失败：(.+)$/,
+    format: (m, loc) => {
+      const detail = m[1];
+      switch (loc) {
+        case "en-US":
+          return `Failed to save model runtime settings: ${detail}`;
+        case "zh-TW":
+          return `儲存模型執行設定失敗：${detail}`;
+        case "zh-HK":
+          return `儲存模型運行配置失敗：${detail}`;
+        case "ja-JP":
+          return `モデル実行設定の保存に失敗しました: ${detail}`;
+        case "ko-KR":
+          return `모델 실행 설정 저장 실패: ${detail}`;
+        default:
+          return m[0];
+      }
+    },
+  },
+  {
     re: /^已更新模型 API ID：(.+)$/,
     format: (m, loc) => {
       const apiId = m[1];

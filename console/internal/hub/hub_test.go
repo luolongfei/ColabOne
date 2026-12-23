@@ -1976,3 +1976,68 @@ func TestModelFilesFiltersCompanionsDeduplicatesMirrorsAndParsesCompoundQuants(t
 		t.Fatalf("expected compact NVFP4Engram stripped to Q6_K, got %q", got)
 	}
 }
+
+func TestRepoMetaAndReposMetaFetchCommunityAttributes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/nokeepai/Qwen4-35B-A3B-Unbound-GGUF":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":           "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
+				"downloads":    42150,
+				"likes":        812,
+				"lastModified": "2026-12-18T08:30:00.000Z",
+				"gated":        false,
+				"pipeline_tag": "text-generation",
+				"tags":         []string{"gguf", "license:apache-2.0"},
+			})
+		case "/org/Gated-Model-27B":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":           "org/Gated-Model-27B",
+				"downloads":    980,
+				"likes":        45,
+				"lastModified": "2026-12-10T12:00:00.000Z",
+				"gated":        "auto",
+				"pipeline_tag": "text-generation",
+				"tags":         []string{"gguf", "license:other"},
+				"cardData":     map[string]any{"license": "gemma"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := &ColabOneHubClient{BaseURL: srv.URL, HTTPClient: srv.Client()}
+
+	single, err := client.RepoMeta(context.Background(), "nokeepai/Qwen4-35B-A3B-Unbound-GGUF", "")
+	if err != nil {
+		t.Fatalf("RepoMeta failed: %v", err)
+	}
+	if single.Downloads != 42150 || single.Likes != 812 || single.Params != "35B-A3B" || single.License != "apache-2.0" || single.Gated {
+		t.Fatalf("unexpected RepoMeta: %+v", single)
+	}
+
+	batch := client.ReposMeta(context.Background(), []string{
+		"nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
+		"NOKEEPAI/qwen4-35b-a3b-unbound-gguf", // duplicate case-insensitive
+		"org/Gated-Model-27B",
+		"org/missing-404",
+		"invalid-repo-no-slash",
+	}, "")
+	if len(batch) != 2 {
+		t.Fatalf("expected 2 resolved repos in batch, got %d: %+v", len(batch), batch)
+	}
+	gated := batch["org/gated-model-27b"]
+	if !gated.Gated || gated.License != "gemma" || gated.Params != "27B" || gated.Downloads != 980 || gated.Likes != 45 {
+		t.Fatalf("unexpected gated batch entry: %+v", gated)
+	}
+
+	// Verify slice-typed cardData.license extraction and nil-context safety.
+	if got := ExtractLicense(nil, map[string]any{"license": []any{"other", "apache-2.0"}}); got != "apache-2.0" {
+		t.Fatalf("expected apache-2.0 from slice cardData.license, got %q", got)
+	}
+	nilCtxBatch := client.ReposMeta(nil, []string{"nokeepai/Qwen4-35B-A3B-Unbound-GGUF"}, "")
+	if len(nilCtxBatch) != 1 {
+		t.Fatalf("expected nil-ctx ReposMeta to succeed, got %+v", nilCtxBatch)
+	}
+}

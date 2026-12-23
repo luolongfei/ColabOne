@@ -1669,6 +1669,19 @@ func (w *wireHubAdapter) ModelFiles(ctx context.Context, repo, token string) (ma
 	return structToMap(res)
 }
 
+func (w *wireHubAdapter) ReposMeta(ctx context.Context, repos []string, token string) (map[string]map[string]any, error) {
+	res := w.h.ReposMeta(ctx, repos, token)
+	out := make(map[string]map[string]any, len(res))
+	for k, v := range res {
+		m, err := structToMap(v)
+		if err != nil || m == nil {
+			continue
+		}
+		out[k] = m
+	}
+	return out, nil
+}
+
 type wireModelsAdapter struct {
 	httpClient *http.Client
 }
