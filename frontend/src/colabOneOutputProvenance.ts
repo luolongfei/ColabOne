@@ -670,9 +670,12 @@ export function triggerColabOneJsonDownload(
   const finalName = safeName.toLowerCase().endsWith(".json")
     ? safeName
     : `${safeName}.json`;
-  const blob = new Blob([JSON.stringify(data, null, 2)], {
-    type: "application/json;charset=utf-8",
-  });
+  const blob =
+    data instanceof Blob
+      ? data
+      : new Blob([JSON.stringify(data, null, 2)], {
+          type: "application/json;charset=utf-8",
+        });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

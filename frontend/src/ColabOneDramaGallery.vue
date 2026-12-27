@@ -1,0 +1,340 @@
+<script setup lang="ts">
+import { computed, ref, watch } from "vue";
+import {
+  PhCaretLeft,
+  PhCaretRight,
+  PhCheck,
+  PhMagnifyingGlassPlus,
+  PhX,
+} from "@phosphor-icons/vue";
+import {
+  colabOneDramaChosenViews,
+  colabOneDramaMinimumRefs,
+  colabOneDramaRefs,
+  type ColabOneDramaRole,
+  type ColabOneDramaShot,
+} from "./colabOneShortDrama";
+const props = defineProps<{
+  roles: ColabOneDramaRole[];
+  photos: Record<string, string>;
+  initial?: string;
+  initialPhoto?: string;
+  shot?: ColabOneDramaShot;
+}>();
+const emit = defineEmits<{ checkpoint: []; error: [message: string] }>();
+const selected = ref(props.initial),
+  group = ref(""),
+  query = ref(""),
+  active = ref(props.initialPhoto || "");
+const dialog = ref<HTMLDialogElement>();
+const wall = ref<HTMLElement>();
+const role = computed(
+  () => props.roles.find((r) => r.id === selected.value) || props.roles[0],
+);
+const available = computed(
+  () =>
+    role.value?.photos.map((key, i) => {
+      const title = role.value.photoLabels?.[key] || "定妆照 " + (i + 1);
+      const [category, ...rest] = title.split(" / ");
+      return {
+        key,
+        index: i,
+        caption: rest.join(" / ") || title,
+        group: rest.length ? category : "未分组",
+        title,
+      };
+    }) || [],
+);
+const groups = computed(() => {
+  const map = new Map<string, number>();
+  for (const item of available.value)
+    map.set(item.group, (map.get(item.group) || 0) + 1);
+  return [...map];
+});
+const shown = computed(() =>
+  available.value.filter(
+    (v) =>
+      (!group.value || group.value === v.group) &&
+      v.title.toLowerCase().includes(query.value.trim().toLowerCase()),
+  ),
+);
+const index = computed(() =>
+  Math.max(
+    0,
+    shown.value.findIndex((item) => item.key === active.value),
+  ),
+);
+const image = computed(() => shown.value[index.value]);
+const chosen = computed(() =>
+  props.shot && role.value
+    ? colabOneDramaChosenViews(props.shot, role.value)
+    : [],
+);
+const used = computed(
+  () =>
+    new Set(
+      props.shot
+        ? colabOneDramaRefs(props.shot, props.roles).map((r) => r.photo)
+        : [],
+    ),
+);
+watch(
+  () => role.value?.id,
+  () => {
+    group.value = query.value = "";
+  },
+);
+watch([() => role.value?.id, group, query], () => {
+  active.value = "";
+  if (wall.value) wall.value.scrollTop = 0;
+});
+function step(delta: number) {
+  const i = (index.value + shown.value.length + delta) % shown.value.length;
+  active.value = shown.value[i].key;
+  wall.value?.children[i]?.scrollIntoView({ block: "nearest" });
+}
+function assign(key?: string, primary = false) {
+  const sh = props.shot,
+    who = role.value;
+  if (!sh || sh.locked || !who) return;
+  if (key && [sh.firstFrame, sh.lastFrame, sh.image].includes(key))
+    return emit("error", "这张图片已用于场景，请选择其他定妆照。");
+  const keys =
+    !key || primary
+      ? []
+      : chosen.value.includes(key)
+        ? chosen.value.filter((k) => k !== key)
+        : [...chosen.value, key];
+  const views = { ...sh.views };
+  if (keys.length) views[who.id] = keys;
+  else delete views[who.id];
+  if (
+    keys.length > chosen.value.length &&
+    colabOneDramaMinimumRefs({ ...sh, views }, props.roles) > 9
+  )
+    return emit(
+      "error",
+      "本镜最多 9 张，已为其他出场人物和场景预留图片。请先取消一张指定照片。",
+    );
+  emit("error", "");
+  emit("checkpoint");
+  if (Object.keys(views).length) sh.views = views;
+  else delete sh.views;
+  if (primary && key) sh.priority[who.id] = key;
+  else delete sh.priority[who.id];
+}
+</script>
+<template>
+  <div v-if="role" class="co-gallery co-stack" aria-label="定妆图库">
+    <div class="co-row co-between">
+      <div class="co-row co-gap">
+        <button
+          v-for="r of roles"
+          :key="r.id"
+          class="co-btn co-gallery-person"
+          :aria-pressed="role.id === r.id"
+          :class="{ 'is-chosen': role.id === r.id }"
+          @click="selected = r.id"
+        >
+          <img v-if="photos[r.photos[0]]" :src="photos[r.photos[0]]" alt="" />{{
+            r.name
+          }}
+          <span>{{ r.photos.length }}</span>
+        </button>
+      </div>
+      <span class="co-meta"
+        >{{ roles.length }} 人 · 共
+        {{ roles.reduce((n, r) => n + r.photos.length, 0) }} 张</span
+      >
+    </div>
+    <div class="co-gallery-body">
+      <div class="co-stack co-loupe">
+        <template v-if="image">
+          <button
+            class="co-gallery-hero"
+            @click="dialog?.showModal()"
+            :aria-label="'放大查看' + role.name + image.title"
+          >
+            <img
+              :src="photos[image.key]"
+              :alt="image.title"
+            /><PhMagnifyingGlassPlus />
+          </button>
+          <div class="co-row co-between">
+            <button
+              class="co-btn co-tool"
+              aria-label="上一张"
+              @click="step(-1)"
+            >
+              <PhCaretLeft />
+            </button>
+            <b>{{ index + 1 }} / {{ shown.length }}</b>
+            <button class="co-btn co-tool" aria-label="下一张" @click="step(1)">
+              <PhCaretRight />
+            </button>
+          </div>
+          <strong>{{ image.title }}</strong>
+          <button
+            v-if="shot"
+            class="co-btn co-primary"
+            :disabled="shot.locked || shot.priority[role.id] === image.key"
+            @click="assign(image.key, true)"
+          >
+            {{
+              shot.priority[role.id] === image.key
+                ? "已优先，自动补齐"
+                : "优先这张，自动补齐"
+            }}
+          </button>
+          <button
+            v-if="shot"
+            class="co-btn"
+            :disabled="shot.locked"
+            @click="assign(image.key)"
+          >
+            {{
+              chosen.includes(image.key)
+                ? "取消本镜指定"
+                : chosen.length
+                  ? "追加指定这张"
+                  : "只用手选照片"
+            }}
+          </button>
+        </template>
+        <h3 v-else>{{ role.name }}</h3>
+        <slot :role="role" :photo="image?.key" :index="image?.index || 0" />
+      </div>
+      <div class="co-stack co-gallery-right">
+        <div class="co-row co-between">
+          <div v-if="shot" class="co-row co-gap">
+            <b>{{
+              chosen.length
+                ? "已指定 " + chosen.length + " 张"
+                : shot.priority[role.id]
+                  ? "优先图与自动补图"
+                  : "自动选图"
+            }}</b>
+            <button
+              v-if="chosen.length || shot.priority[role.id]"
+              class="co-btn co-small"
+              :disabled="shot.locked"
+              @click="assign()"
+            >
+              恢复自动
+            </button>
+          </div>
+          <b v-else>{{ role.name }} · {{ role.photos.length }} 张定妆照</b>
+          <label class="co-gallery-search"
+            ><input
+              v-model="query"
+              aria-label="筛选定妆照"
+              type="search"
+              placeholder="搜索角度、表情或服装"
+          /></label>
+        </div>
+        <div v-if="groups.length > 1" class="co-row co-gap">
+          <button
+            class="co-btn co-small co-quiet"
+            :class="{ 'is-chosen': !group }"
+            @click="group = ''"
+          >
+            全部 {{ available.length }}
+          </button>
+          <button
+            class="co-btn co-small co-quiet"
+            v-for="[name, n] of groups"
+            :key="name"
+            :class="{ 'is-chosen': group === name }"
+            @click="group = name"
+          >
+            {{ name }} {{ n }}
+          </button>
+        </div>
+        <div v-if="shot" class="co-hint">
+          {{
+            chosen.length
+              ? "只用指定照片，取消最后一张即恢复自动。"
+              : "按景别和动作自动搭配。点击缩略图右上角可指定多张。"
+          }}
+        </div>
+        <div v-if="shown.length" ref="wall" class="co-gallery-wall">
+          <div
+            v-for="item of shown"
+            :key="item.key"
+            class="co-gallery-tile"
+            :class="{ 'is-active': image?.key === item.key }"
+          >
+            <button
+              :title="item.title"
+              class="co-gallery-thumb"
+              :aria-label="role.name + ' ' + item.title"
+              @click="active = item.key"
+              @dblclick="dialog?.showModal()"
+            >
+              <img
+                :src="photos[item.key]"
+                loading="lazy"
+                decoding="async"
+                alt=""
+              />
+              <span>{{ item.caption }}</span>
+            </button>
+            <small
+              v-if="shot && used.has(item.key) && !chosen.includes(item.key)"
+              >{{
+                shot.priority[role.id] === item.key ? "优先" : "自动"
+              }}</small
+            >
+            <button
+              v-if="shot"
+              class="co-pin"
+              :aria-label="'指定' + role.name + ' ' + item.title"
+              :aria-pressed="chosen.includes(item.key)"
+              :disabled="shot.locked"
+              @click="
+                active = item.key;
+                assign(item.key);
+              "
+            >
+              <PhCheck v-if="chosen.includes(item.key)" weight="bold" />
+            </button>
+          </div>
+        </div>
+        <p v-else>
+          {{
+            role.photos.length
+              ? "没有符合条件的照片。"
+              : "这位角色还没有定妆照，可在编辑角色时上传。"
+          }}
+        </p>
+      </div>
+    </div>
+    <dialog
+      ref="dialog"
+      class="co-gallery-dialog"
+      aria-label="大图查看"
+      @keydown.left.prevent="step(-1)"
+      @keydown.right.prevent="step(1)"
+      @cancel.stop
+      @click.self="dialog?.close()"
+    >
+      <template v-if="image && dialog">
+        <img :src="photos[image.key]" :alt="image.title" />
+        <div class="co-row co-between">
+          <button class="co-btn" @click="step(-1)">上一张</button
+          ><span
+            >{{ role.name }} · {{ image.title }} · {{ index + 1 }} /
+            {{ shown.length }}</span
+          ><button class="co-btn" @click="step(1)">下一张</button>
+        </div>
+      </template>
+      <button
+        aria-label="关闭大图"
+        class="co-btn co-dialog-close"
+        @click="dialog?.close()"
+      >
+        <PhX />
+      </button>
+    </dialog>
+  </div>
+</template>

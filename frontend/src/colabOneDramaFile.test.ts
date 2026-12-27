@@ -1,0 +1,222 @@
+import { it, expect } from "vitest";
+import {
+  colabOneDramaProject,
+  colabOneDramaDirection,
+  colabOneDramaShot,
+  colabOneDramaSnapshot,
+  colabOneDramaPayload,
+} from "./colabOneShortDrama";
+import {
+  colabOneDramaFile,
+  colabOneOpenDramaFile,
+  colabOneRestoreDramaLinks,
+} from "./colabOneDramaFile";
+import { colabOneUploadAnimeEpisodeMedia } from "./colabOneAnimeMedia";
+function example() {
+  const p = colabOneDramaProject();
+  p.roles = [
+    {
+      id: "a",
+      name: "夏",
+      intro: "",
+      personality: "",
+      photos: ["a1", "a2", "a3"],
+    },
+  ];
+  const sh = colabOneDramaShot();
+  sh.desc = "她停了下来。";
+  sh.firstFrame = "a1";
+  sh.lastFrame = "a2";
+  sh.lines = [
+    { id: "line", who: "a", mood: "轻快", text: "到了吗？", keep: true },
+  ];
+  sh.priority = { a: "a3" };
+  p.shots = [sh];
+  p.versions.push({
+    task: "old",
+    output: "clip",
+    pass: "draft",
+    plan: colabOneDramaSnapshot(p),
+  });
+  const photos = {
+    a1: "data:image/jpeg;base64,AA==",
+    a2: "data:image/png;base64,AQ==",
+    a3: "data:image/webp;base64,Ag==",
+    extra: "unrelated",
+  };
+  return { p, photos, blob: colabOneDramaFile(p, photos) };
+}
+it("opens an independent editable cut with all references and only authorized matching output links", async () => {
+  const { p, photos, blob } = example();
+  const src = await blob.text();
+  expect(src).not.toContain("unrelated");
+  const restored = await colabOneOpenDramaFile(blob, new Set(), [
+    { id: "clip", task_id: "current" },
+  ]);
+  const next = restored.project;
+  expect(next.versions[0].task).toBe("current");
+  expect(next.roles[0].id).not.toBe("a");
+  expect(next.roles[0].photos[1]).toBe(next.shots[0].lastFrame);
+  expect(next.shots[0].lines[0].who).toBe(next.roles[0].id);
+  expect(
+    colabOneDramaPayload(
+      next,
+      "draft",
+      (k) => restored.photos[k],
+      () => "",
+    ),
+  ).toEqual(
+    colabOneDramaPayload(
+      p,
+      "draft",
+      (k) => photos[k as keyof typeof photos],
+      () => "",
+    ),
+  );
+  const copy = await colabOneOpenDramaFile(blob, new Set([p.id]), []);
+  expect(copy.project.versions).toHaveLength(0);
+  expect(copy.project.id).not.toBe(p.id);
+  const reimport = await colabOneOpenDramaFile(
+    colabOneDramaFile(copy.project, copy.photos),
+    new Set([copy.project.id, p.id]),
+    [],
+  );
+  expect(reimport.project.id).not.toBe(copy.project.id);
+  expect(
+    colabOneDramaPayload(
+      reimport.project,
+      "final",
+      (k) => reimport.photos[k],
+      () => "",
+    ),
+  ).toEqual(
+    colabOneDramaPayload(
+      p,
+      "final",
+      (k) => photos[k as keyof typeof photos],
+      () => "",
+    ),
+  );
+});
+it("restores late library links once and keeps them tied to the imported cut", async () => {
+  const { project, photos } = await colabOneOpenDramaFile(
+    example().blob,
+    new Set(),
+    [],
+  );
+  const saved = async () =>
+    JSON.parse(await colabOneDramaFile(project, photos).text()).links;
+  expect(await saved()).toEqual({ draft: "clip" });
+  project.shots[0].desc = "她向前一步。";
+  expect(await saved()).toEqual({});
+  colabOneRestoreDramaLinks(project, [{ id: "other" }]);
+  expect(project.versions).toHaveLength(0);
+  for (let i = 0; i < 2; i++)
+    colabOneRestoreDramaLinks(project, [{ id: "clip", task_id: "late" }]);
+  expect(project.pendingLinks).toBeUndefined();
+  expect(project.versions).toHaveLength(1);
+  expect(project.versions[0].task).toBe("late");
+  expect(project.versions[0].plan.shots[0].desc).toBe("她停了下来。");
+  expect(await saved()).toEqual({});
+});
+it("preserves current direction across photo and role remapping, drops stale notes on export", async () => {
+  const { p, photos } = example();
+  const s = p.shots[0];
+  s.direction = colabOneDramaDirection(s, p, {
+    action: "Camera glides away.",
+    ambience: "Rain.",
+    voices: ["Light."],
+  });
+  const file = colabOneDramaFile(p, photos);
+  const { project } = await colabOneOpenDramaFile(file, new Set(), []);
+  expect(project.shots[0].direction?.action).toBe("Camera glides away.");
+  p.roles[0].personality = "急性子";
+  const json = JSON.parse(await colabOneDramaFile(p, photos).text());
+  expect(json.plan.shots[0].direction).toBeUndefined();
+});
+it("rejects device paths, missing assets, invalid role bindings and unsafe image content", async () => {
+  const raw = await example().blob.text();
+  for (const [key, value] of [
+    ["data:image/jpeg;base64,AA==", "file:///plain.jpg"],
+    ["data:image/png;base64,AQ==", "data:image/svg+xml;base64,AA=="],
+    ['"who":"a"', '"who":"unknown"'],
+    ['"lastFrame":"a2"', '"lastFrame":"missing"'],
+    ['"a3":', '"__proto__":'],
+    ['"draft":"clip"', '"draft":"file:///output"'],
+  ]) {
+    const modified = raw.replace(key, value);
+    expect(modified).not.toBe(raw);
+    await expect(
+      colabOneOpenDramaFile(new Blob([modified]), new Set(), []),
+    ).rejects.toThrow();
+  }
+});
+it("limits simultaneous uploads, deduplicates endpoints, and retains the original shot order past 32 references", async () => {
+  const urls = Array.from(
+    { length: 36 },
+    (_, i) => "data:image/jpeg;base64," + i,
+  );
+  const shots = Array.from({ length: 4 }, (_, i) => ({
+    start_keyframe: urls[i * 9],
+    end_keyframe: urls[i * 9 + 1],
+    cast_images: urls.slice(i * 9 + 2, i * 9 + 9),
+  }));
+  let concurrent = 0,
+    peak = 0,
+    calls = 0;
+  const progress: number[] = [];
+  const { extraInputs, cleanPayload } = await colabOneUploadAnimeEpisodeMedia(
+    { shots: [...shots, shots[0]] },
+    async ({ data }) => {
+      concurrent++;
+      calls++;
+      peak = Math.max(peak, concurrent);
+      await new Promise((ok) => setTimeout(ok, Number(data) % 3 === 0 ? 8 : 1));
+      concurrent--;
+      return { id: Number(data).toString(16).padStart(32, "0") };
+    },
+    () => true,
+    "drama",
+    (n) => progress.push(n),
+  );
+  expect(calls).toBe(36);
+  expect(peak).toBe(3);
+  expect(extraInputs["pipeline.drama_media_1"]).toBe("1".padStart(32, "0"));
+  expect((cleanPayload.shots as any[])[3].cast_images.at(-1)).toBe(
+    "input_id:" + (35).toString(16).padStart(32, "0"),
+  );
+  expect((cleanPayload.shots as any[])[4].start_keyframe).toBe(
+    "input:pipeline.drama_media_0",
+  );
+  expect(progress).toEqual(Array.from({ length: 37 }, (_, i) => i));
+  expect(JSON.stringify(cleanPayload)).not.toContain("base64");
+});
+it("stops starting uploads on failure and drains the others before retry", async () => {
+  let started = 0,
+    active = 0;
+  await expect(
+    colabOneUploadAnimeEpisodeMedia(
+      {
+        shots: [
+          {
+            cast_images: ["1", "2", "3", "4"].map(
+              (x) => "data:image/png;base64," + x,
+            ),
+          },
+        ],
+      },
+      async ({ data }) => {
+        started++;
+        if (data === "1") throw new Error("failed");
+        active++;
+        await new Promise((r) => setTimeout(r, 5));
+        active--;
+        return { id: "a".repeat(32) };
+      },
+      () => true,
+      "drama",
+    ),
+  ).rejects.toThrow("failed");
+  expect(active).toBe(0);
+  expect(started).toBe(3);
+});

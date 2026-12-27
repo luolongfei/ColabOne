@@ -25,7 +25,7 @@ import uuid
 from contextlib import nullcontext
 from functools import wraps
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -2504,6 +2504,7 @@ class ColabOneComfyManager:
         segment_label: str = "",
         save_to_store: bool = True,
         output_dir: Path | None = None,
+        progress_mapper: Callable[[dict], dict] | None = None,
     ) -> list[dict]:
         from server.runtime import ColabOneCancelledError
 
@@ -2563,6 +2564,8 @@ class ColabOneComfyManager:
         def _on_ws_progress(event: dict) -> None:
             if not isinstance(event, dict):
                 return
+            if progress_mapper is not None:
+                event = progress_mapper(event)
             node_title = str(
                 event.get("node_title") or event.get("node_id") or ""
             ).strip()

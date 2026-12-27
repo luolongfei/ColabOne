@@ -1,10 +1,34 @@
+import {
+  colabOneDramaAutoViews,
+  colabOneDramaViewHint,
+} from "./colabOneDramaViews";
 export type ColabOneDramaRole = {
   id: string;
   name: string;
   intro: string;
   personality: string;
   photos: string[];
+  photoLabels?: Record<string, string>;
 };
+export const colabOneDramaSetupFields = {
+  angle: "机位角度",
+  composition: "构图",
+  lens: "焦距",
+  focus: "焦点控制",
+  lighting: "光线",
+  blocking: "人物调度",
+  props: "服化道",
+} as const;
+export type ColabOneDramaSetup = Partial<
+  Record<keyof typeof colabOneDramaSetupFields, string>
+>;
+export function colabOneDramaSetupText(setup?: ColabOneDramaSetup) {
+  if (!setup) return "";
+  return (Object.keys(colabOneDramaSetupFields) as (keyof ColabOneDramaSetup)[])
+    .filter((k) => setup[k]?.trim())
+    .map((k) => colabOneDramaSetupFields[k] + "：" + setup[k]!.trim())
+    .join("，");
+}
 export type ColabOneDramaLine = {
   id: string;
   who: string;
@@ -31,29 +55,46 @@ export interface ColabOneDramaShot {
   lastFrame?: string;
   excludeCast?: boolean;
   priority: Record<string, string>;
+  views?: Record<string, string[]>;
+  setup?: ColabOneDramaSetup;
+  memo?: string;
+  review?: "retain" | "retake";
   locked: boolean;
   take: number;
   seed: number;
+  direction?: {
+    source: string;
+    action: string;
+    ambience: string;
+    voices: string[];
+  };
   split?: { left: string; right: string; duration: number };
 }
 export interface ColabOneDramaPlan {
   id: string;
+  sourceProjectId?: string;
   title: string;
   story: string;
   format: "16:9" | "9:16";
   style: string;
+  autoCamera?: boolean;
   roles: ColabOneDramaRole[];
   shots: ColabOneDramaShot[];
 }
 export type ColabOneDramaPass = "draft" | "final" | "trial" | "audition";
 export type ColabOneDramaVersion = {
   task: string;
+  runtimeId?: string;
   pass: ColabOneDramaPass;
   plan: ColabOneDramaPlan;
   output?: string;
 };
 export interface ColabOneDramaProject extends ColabOneDramaPlan {
   selectedTask?: string;
+  pendingLinks?: {
+    plan: ColabOneDramaPlan;
+    ids: Partial<Record<"draft" | "final", string>>;
+  };
   step: number;
   index: number;
   versions: ColabOneDramaVersion[];
@@ -119,9 +160,19 @@ export function colabOneDramaShot(
   };
 }
 export function colabOneDramaSnapshot(p: ColabOneDramaPlan): ColabOneDramaPlan {
-  const { id, title, story, style, format, roles, shots } = p;
+  const { id, title, story, style, format, roles, shots, autoCamera } = p;
   return JSON.parse(
-    JSON.stringify({ id, title, story, style, format, roles, shots }),
+    JSON.stringify({
+      id,
+      sourceProjectId: p.sourceProjectId,
+      title,
+      story,
+      style,
+      format,
+      roles,
+      shots,
+      autoCamera,
+    }),
   );
 }
 export function colabOneDramaMatches(
@@ -129,8 +180,18 @@ export function colabOneDramaMatches(
   b: ColabOneDramaPlan,
 ) {
   const edit = (p: ColabOneDramaPlan) =>
-    JSON.stringify([p.style, p.format, p.roles, p.shots], (k, v) =>
-      ["locked", "split"].includes(k) ? undefined : v,
+    JSON.stringify(
+      [
+        p.style,
+        p.format,
+        p.roles,
+        p.shots,
+        p.shots.map((s) => colabOneDramaRefs(s, p.roles)),
+      ],
+      (k, v) =>
+        ["locked", "split", "memo", "review", "photoLabels"].includes(k)
+          ? undefined
+          : v,
     );
   return edit(a) === edit(b);
 }
@@ -138,6 +199,81 @@ export function colabOneDramaCast(s: ColabOneDramaShot) {
   return [...new Set([...s.cast, ...s.lines.map((l) => l.who)])].filter(
     Boolean,
   );
+}
+// H3 can speak non-English stage directions aloud. Bind the director's
+// English notes to the exact editable content, never to a mutable shot ID.
+function directionSource(s: ColabOneDramaShot, plan: ColabOneDramaPlan) {
+  const role = (id: string) => plan.roles.find((r) => r.id === id);
+  return JSON.stringify([
+    plan.format,
+    plan.style,
+    s.kind,
+    s.seconds,
+    s.scene,
+    s.frame,
+    s.camera,
+    s.continuity,
+    s.desc,
+    s.sound,
+    !!s.excludeCast,
+    !!s.firstFrame,
+    !!s.lastFrame,
+    !!s.image,
+    colabOneDramaCast(s).map((id) => {
+      const r = role(id);
+      return [r?.name, r?.intro, r?.personality];
+    }),
+    s.lines.map((l) => [role(l.who)?.name, l.mood, l.text]),
+    ...(colabOneDramaSetupText(s.setup)
+      ? [colabOneDramaSetupText(s.setup)]
+      : []),
+  ]);
+}
+export function colabOneDramaDirection(
+  s: ColabOneDramaShot,
+  plan: ColabOneDramaPlan,
+  value: unknown = s.direction,
+): ColabOneDramaShot["direction"] {
+  if (s.kind === "card" || !value || typeof value !== "object") return;
+  const v = value as Record<string, unknown>;
+  const valid = (x: unknown, max: number): x is string =>
+    typeof x === "string" &&
+    x.length <= max &&
+    /[a-z]/i.test(x) &&
+    !/[^\x20-\x7e]|[<>]/.test(x);
+  if (
+    !valid(v.action, 3000) ||
+    !valid(v.ambience, 500) ||
+    !Array.isArray(v.voices) ||
+    v.voices.length !== s.lines.length ||
+    !v.voices.every((x) => valid(x, 100))
+  )
+    return;
+  // A global performer number is meaningful only when that actor is part of the shot.
+  const participants = colabOneDramaCast(s);
+  for (const match of v.action.matchAll(/\bperformer\s+(\d+)\b/gi)) {
+    const id = plan.roles[Number(match[1]) - 1]?.id;
+    if (!id || !participants.includes(id)) return;
+  }
+  const source = directionSource(s, plan);
+  if (v.source !== undefined && v.source !== source) return;
+  return { source, action: v.action, ambience: v.ambience, voices: v.voices };
+}
+// A readability hint only. Never change a cut or its timing without an edit.
+export function colabOneDramaSpeechSeconds(
+  lines: Pick<ColabOneDramaLine, "text">[],
+) {
+  const spoken = lines.map((line) => line.text.trim()).filter(Boolean);
+  if (!spoken.length) return 0;
+  let seconds = 0.5;
+  for (const line of spoken) {
+    const words =
+      line.match(/\p{Script=Latin}+(?:['’]\p{Script=Latin}+)*/gu) || [];
+    const rest = line.replace(/\p{Script=Latin}+/gu, "");
+    seconds +=
+      words.length / 2.6 + (rest.match(/[\p{L}\p{N}]/gu)?.length || 0) / 4.2;
+  }
+  return Math.ceil(seconds + 0.35 * (spoken.length - 1));
 }
 export function colabOneDramaFrameCount(s: ColabOneDramaShot) {
   return [s.firstFrame, s.lastFrame, s.image].filter(Boolean).length;
@@ -158,25 +294,64 @@ export function colabOneDramaRefs(
   const actors = (s.excludeCast ? [] : colabOneDramaCast(s))
     .map((id) => roles.find((r) => r.id === id))
     .filter((r): r is ColabOneDramaRole => !!r);
-  const groups = actors.map((r) => {
-    const first = s.priority[r.id];
-    return first && r.photos.includes(first)
-      ? [first, ...r.photos.filter((p) => p !== first)]
-      : r.photos;
+  const used = new Set([s.firstFrame, s.lastFrame, s.image].filter(Boolean));
+  const manual = actors.map((role) => colabOneDramaChosenViews(s, role));
+  const groups = actors.map((r, index) => {
+    if (manual[index].length) return manual[index];
+    const ordered = colabOneDramaAutoViews(s, r);
+    return ordered.filter((key) => !used.has(key));
   });
   const refs: { name: string; photo: string }[] = [];
   const limit = 9 - colabOneDramaFrameCount(s);
-  for (
-    let i = 0;
-    refs.length < limit && groups.some((g) => i < g.length);
-    i++
-  ) {
-    for (const [j, g] of groups.entries()) {
-      if (g[i] && refs.length < limit)
-        refs.push({ name: actors[j].name, photo: g[i] });
-    }
+  // Guarantee one identity view per actor before filling the remaining slots.
+  function take(j: number, i: number) {
+    const key = groups[j][i];
+    if (!key || refs.length >= limit || used.has(key)) return;
+    refs.push({ name: actors[j].name, photo: key });
+    used.add(key);
+  }
+  actors.forEach((_, j) => take(j, 0));
+  for (const pinned of [true, false]) {
+    const indices = groups
+      .map((_, j) => j)
+      .filter((j) => !!manual[j].length === pinned);
+    for (
+      let i = 1;
+      refs.length < limit && indices.some((j) => groups[j].length > i);
+      i++
+    )
+      for (const j of indices) take(j, i);
   }
   return refs;
+}
+export function colabOneDramaChosenViews(
+  s: ColabOneDramaShot,
+  role: ColabOneDramaRole,
+) {
+  return [...new Set(s.views?.[role.id] || [])].filter(
+    (key) =>
+      role.photos.includes(key) &&
+      ![s.firstFrame, s.lastFrame, s.image].includes(key),
+  );
+}
+export function colabOneDramaMinimumRefs(
+  s: ColabOneDramaShot,
+  roles: ColabOneDramaRole[],
+) {
+  const cast = s.excludeCast ? [] : colabOneDramaCast(s);
+  return (
+    colabOneDramaFrameCount(s) +
+    roles.reduce((sum, role) => {
+      if (
+        !cast.includes(role.id) ||
+        !role.photos.some(
+          (key) => ![s.firstFrame, s.lastFrame, s.image].includes(key),
+        )
+      )
+        return sum;
+      return sum + Math.max(1, colabOneDramaChosenViews(s, role).length);
+    }, 0)
+  );
 }
 export function colabOneDramaAddLine(
   s: ColabOneDramaShot,
@@ -207,6 +382,10 @@ export function colabOneDramaInsert(
     throw new Error("一集最多 64 镜，请新建一集。");
   if (split && left.locked) throw new Error("先解锁这一镜。");
   middle.scene = left?.scene || "";
+  if (left?.setup && kind !== "card") {
+    const { lighting, props } = left.setup;
+    if (lighting || props) middle.setup = { lighting, props };
+  }
   if (kind === "reaction") {
     const who =
       left?.lines[offset]?.who ||
@@ -220,6 +399,10 @@ export function colabOneDramaInsert(
         ? []
         : colabOneDramaCast(left)
       : p.roles.map((r) => r.id);
+  if (kind === "shot" && left && !left.excludeCast) {
+    middle.priority = { ...left.priority };
+    if (left.views) middle.views = JSON.parse(JSON.stringify(left.views));
+  }
   if (split) {
     const len = left.lines.length;
     const right: ColabOneDramaShot = {
@@ -227,6 +410,8 @@ export function colabOneDramaInsert(
       id: colabOneDramaId(),
       seed: colabOneDramaSeed(),
       lines: left.lines.splice(offset),
+      review: undefined,
+      memo: undefined,
       split: undefined,
     };
     // An insert splits the timeline, not the meaning of its outer endpoints.
@@ -257,6 +442,8 @@ export function colabOneDramaRemove(p: ColabOneDramaProject, idx: number) {
         "split",
         "firstFrame",
         "lastFrame",
+        "review",
+        "memo",
       ].includes(k)
         ? undefined
         : t,
@@ -329,6 +516,7 @@ export function colabOneDramaArrange(v: unknown, roles: ColabOneDramaRole[]) {
     if (!s.desc)
       throw new Error("第 " + (i + 1) + " 镜缺少画面描述，请重新编排。");
     s.camera = clean(entry.camera, 160) || s.camera;
+    s.scene = clean(entry.scene, 300);
     s.frame = clean(entry.frame, 120) || s.frame;
     s.continuity = clean(entry.continuity, 500);
     s.sound = clean(entry.sound, 500);
@@ -350,17 +538,28 @@ export function colabOneDramaArrange(v: unknown, roles: ColabOneDramaRole[]) {
 export function colabOneDramaParse(text: string, roles: ColabOneDramaRole[]) {
   const shots: ColabOneDramaShot[] = [];
   let current: ColabOneDramaShot | undefined;
+  let scene = "";
   for (const row of text.replace(/\r/g, "").split("\n")) {
     const value = row.trim();
     if (!value) {
       current = undefined;
       continue;
     }
+    if (
+      /^(?:(?:第\s*[一二三四五六七八九十百\d]+\s*场|场景\s*\d+)|(?:\d+[-.、\s]+)?(?:内景|外景|内外景|内\/外|INT\.?\/EXT\.|INT\.|EXT\.)(?:\s|[.、·：:-]|$))/i.test(
+        value,
+      )
+    ) {
+      scene = value.slice(0, 300);
+      current = undefined;
+      continue;
+    }
     const heading = value.match(
-      /^(?:第\s*[一二三四五六七八九十\d]+\s*镜|(?:分镜|镜头|场景)\s*\d+)\s*[：:、.\s]*(.*)/,
+      /^(?:第\s*[一二三四五六七八九十\d]+\s*镜|(?:分镜|镜头)\s*\d+)\s*[：:、.\s]*(.*)/,
     );
     if (!current || heading || current.lines.length >= 8) {
       current = colabOneDramaShot();
+      current.scene = scene;
       shots.push(current);
       current.title = heading?.[1]?.slice(0, 60) || "镜头 " + shots.length;
       if (heading) continue;
@@ -381,7 +580,11 @@ export function colabOneDramaParse(text: string, roles: ColabOneDramaRole[]) {
   }
   for (const s of shots) {
     s.cast = roles.filter((r) => s.desc.includes(r.name)).map((r) => r.id);
-    if (!colabOneDramaCast(s).length) s.cast = roles.map((r) => r.id);
+    if (
+      !colabOneDramaCast(s).length &&
+      !/(?:空镜|无人|空荡|无人物|空无一人)/.test(s.desc)
+    )
+      s.cast = roles.map((r) => r.id);
     if (!s.desc) s.desc = "人物自然交谈，注意说话者和听者的视线。";
     s.seconds = Math.min(
       15,
@@ -404,6 +607,8 @@ export function colabOneDramaPayload(
 ) {
   if (!plan.shots.length) throw new Error("请先编排分镜。");
   const roles = plan.roles;
+  const directions = plan.shots.map((s) => colabOneDramaDirection(s, plan));
+  const localized = directions.some(Boolean);
   const shots = plan.shots.map((s, i) => {
     const prefix = "第 " + (i + 1) + " 镜";
     const direction = s.desc.trim() || colabOneDramaFramePrompt(s);
@@ -412,44 +617,63 @@ export function colabOneDramaPayload(
     if (s.kind === "card" && [...s.desc].length > 80)
       throw new Error(prefix + "的时间字幕请控制在 80 字内。");
     const refs = colabOneDramaRefs(s, roles);
+    const views = refs.map(({ name, photo }) =>
+      colabOneDramaViewHint(
+        roles.find((r) => r.name === name)?.photoLabels?.[photo],
+      ),
+    );
     const assigned = colabOneDramaCast(s).map((id) =>
       roles.find((r) => r.id === id),
     );
     if (assigned.some((r) => !r))
       throw new Error(prefix + "需要重新选择出场角色。");
     const cast = s.excludeCast ? [] : assigned;
-    if (
-      cast.filter((r) => r?.photos.length).length >
-      9 - colabOneDramaFrameCount(s)
-    )
-      throw new Error(prefix + "出场角色过多，请拆镜以保留每个人的参考图。");
+    if (colabOneDramaMinimumRefs(s, roles) > 9)
+      throw new Error(
+        prefix + "出场角色过多或指定图片超出 9 张，请减少选图或拆镜。",
+      );
+    // A silent actor's written biography can turn into unintended narration.
+    // Reference views already carry their likeness. Keep the role brief for
+    // actors without a photo and reserve speaking style for actual dialogue.
+    const speaking = s.lines.some((line) => line.text.trim());
     const castText = cast
+      .filter((r) => speaking || !r!.photos.length)
       .map(
         (r) =>
           r!.name +
           "（" +
-          [r!.intro, r!.personality].filter(Boolean).join("，").slice(0, 200) +
+          [r!.intro, speaking ? r!.personality : ""]
+            .filter(Boolean)
+            .join("，")
+            .slice(0, 200) +
           "）",
       )
       .join("；");
+    const technical = directions[i];
+    const alias = (name: string) =>
+      technical
+        ? "performer " + (roles.findIndex((r) => r.name === name) + 1)
+        : name;
     const visual_prompt =
-      (castText ? "出场人物：" + castText + "。\n" : "") +
-      (s.excludeCast ? "剧中角色不出镜，对白只作画外音。\n" : "") +
-      direction;
+      technical?.action ??
+      (localized && plan.style ? plan.style + "\n" : "") +
+        (castText ? "出场人物：" + castText + "。\n" : "") +
+        (s.excludeCast ? "剧中角色不出镜，对白只作画外音。\n" : "") +
+        [direction, colabOneDramaSetupText(s.setup)].filter(Boolean).join("\n");
     if (visual_prompt.length > 4000)
       throw new Error(prefix + "画面说明太长，请拆镜。");
     return {
       shot_id: s.id,
       kind: s.kind,
-      scene: s.scene,
+      scene: technical ? "" : s.scene,
       take: s.take,
       seed: s.seed,
       duration_seconds: s.seconds,
       visual_prompt,
-      framing: s.frame,
-      camera_motion: s.camera,
-      continuity: s.continuity,
-      sfx_prompt: s.sound,
+      framing: technical ? "" : s.frame,
+      camera_motion: technical ? "" : s.camera,
+      continuity: technical ? "" : s.continuity,
+      sfx_prompt: technical?.ambience ?? s.sound,
       start_keyframe:
         s.kind === "card"
           ? card(s.desc)
@@ -460,26 +684,31 @@ export function colabOneDramaPayload(
       scene_image: s.image ? photo(s.image) : undefined,
       offscreen: s.excludeCast || undefined,
       cast_images: refs.map((r) => photo(r.photo)),
-      cast_image_names: refs.map((r) => r.name),
-      dialogues: s.lines
-        .filter((l) => l.text.trim())
-        .map((l) => ({
-          speaker_name: roles.find((r) => r.id === l.who)!.name,
-          text_primary: l.text,
-          emotion_prompt: l.mood,
-          language: /[ぁ-ヿ]/.test(l.text)
-            ? "ja"
-            : /[a-z]/i.test(l.text) && !/[\u3400-\u9fff]/.test(l.text)
-              ? "en"
-              : "zh",
-        })),
+      cast_image_names: refs.map((r) => alias(r.name)),
+      ...(views.some(Boolean) && { cast_image_views: views }),
+      dialogues: s.lines.flatMap((l, j) =>
+        !l.text.trim()
+          ? []
+          : [
+              {
+                speaker_name: alias(roles.find((r) => r.id === l.who)!.name),
+                text_primary: l.text,
+                emotion_prompt: technical?.voices[j] ?? l.mood,
+                language: /[ぁ-ヿ]/.test(l.text)
+                  ? "ja"
+                  : /[a-z]/i.test(l.text) && !/[\u3400-\u9fff]/.test(l.text)
+                    ? "en"
+                    : "zh",
+              },
+            ],
+      ),
     };
   });
   return {
-    project_id: plan.id,
+    project_id: plan.sourceProjectId ?? plan.id,
     title: plan.title.trim() || "短剧",
     quality,
-    style: plan.style,
+    style: localized ? "" : plan.style,
     aspect_ratio: plan.format,
     shots,
   };

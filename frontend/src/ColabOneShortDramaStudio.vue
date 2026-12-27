@@ -11,6 +11,7 @@ import {
 import { Drawer as ADrawer, Select as ASelect } from "ant-design-vue";
 import {
   PhFilmSlate,
+  PhVideoCamera,
   PhPencilSimple,
   PhUsers,
   PhSlidersHorizontal,
@@ -51,8 +52,30 @@ import {
   ColabOneDramaStorage,
 } from "./colabOneDramaStorage";
 import ColabOneDramaFrames from "./ColabOneDramaFrames.vue";
+import ColabOneDramaCastPreview from "./ColabOneDramaCastPreview.vue";
+import ColabOneDramaCameras from "./ColabOneDramaCameras.vue";
+import {
+  colabOneDramaCameraPlan,
+  colabOneDramaCameras,
+  colabOneDramaCameraFor,
+  colabOneDramaDirectCamera,
+  colabOneDramaUseCamera,
+  type ColabOneDramaCamera,
+} from "./colabOneDramaCameras";
+import {
+  colabOneDramaFile,
+  colabOneOpenDramaFile,
+  colabOneRestoreDramaLinks,
+} from "./colabOneDramaFile";
+import { triggerColabOneJsonDownload } from "./colabOneOutputProvenance";
 import ColabOneDramaLines from "./ColabOneDramaLines.vue";
 import ColabOneDramaInsert from "./ColabOneDramaInsert.vue";
+import {
+  colabOneDramaCostume,
+  colabOneDramaFolders,
+  colabOneDramaPhotoLabel,
+  colabOneDramaReplaceCostume,
+} from "./colabOneDramaFolders";
 import {
   colabOneDramaProject,
   colabOneDramaSnapshot,
@@ -64,6 +87,7 @@ import {
   colabOneDramaFrameCount,
   colabOneDramaFramePrompt,
   colabOneDramaArrange,
+  colabOneDramaDirection,
   colabOneDramaParse,
   colabOneDramaLines,
   colabOneDramaInsert,
@@ -84,7 +108,16 @@ import type {
   ColabOneAIProvidersState,
   ColabOneAnimeCastRecord,
 } from "./types";
+import ColabOneDramaGallery from "./ColabOneDramaGallery.vue";
+import ColabOneDramaSetup from "./ColabOneDramaSetup.vue";
+import ColabOneDramaSheet from "./ColabOneDramaSheet.vue";
+import ColabOneDramaReview from "./ColabOneDramaReview.vue";
+import {
+  colabOneDramaDirectionInput,
+  colabOneDramaCastInfo as castInfo,
+} from "./colabOneDramaDirection";
 import "./colabOneShortDrama.css";
+import "./colabOneDramaDirector.css";
 
 const props = defineProps<{
   state: ColabOneSnapshot;
@@ -122,6 +155,51 @@ const p = computed(() =>
 );
 const s = computed(() => p.value.shots[p.value.index]);
 const count = computed(() => p.value.shots.length);
+// Existing saved workspaces store casting, shot editing and playback as 0, 1 and 2.
+const phases = [
+  { id: 0, name: "选角定妆" },
+  { id: 3, name: "剧本对白" },
+  { id: 1, name: "分镜调度" },
+  { id: 4, name: "场记单" },
+  { id: 2, name: "审片交付" },
+];
+const dialogueRole = ref("");
+const galleryId = ref("");
+const galleryPhoto = ref("");
+const castVisible = computed(() =>
+  s.value && !s.value.excludeCast
+    ? p.value.roles.filter((r) => colabOneDramaCast(s.value).includes(r.id))
+    : [],
+);
+const editingStory = ref(false);
+const camerasOpen = ref(false);
+watch(
+  () => s.value?.id,
+  () => {
+    camerasOpen.value = false;
+  },
+);
+function applyCameras(
+  items: { shot: ColabOneDramaShot; camera: ColabOneDramaCamera }[],
+  sequence = false,
+) {
+  if (!items.length) return;
+  checkpoint();
+  for (const item of items)
+    (sequence ? colabOneDramaUseCamera : colabOneDramaDirectCamera)(
+      item.shot,
+      item.camera,
+    );
+  camerasOpen.value = false;
+  toast(
+    (items.length === 1
+      ? "已应用「" + items[0].camera.name + "」"
+      : "已为 " + items.length + " 镜安排摄影技法") + "，可撤销",
+  );
+}
+const compactStory = computed(
+  () => !!count.value && !!p.value.story.trim() && !editingStory.value,
+);
 const total = computed(() => p.value.shots.reduce((n, v) => n + v.seconds, 0));
 const lineCount = computed(() =>
   p.value.shots.reduce((n, v) => n + v.lines.length, 0),
@@ -131,13 +209,18 @@ const ready = ref(false),
   error = ref(""),
   busy = ref(""),
   notice = ref("");
-const history = ref<ColabOneDramaPlan[]>([]);
+const history = ref<
+  { plan: ColabOneDramaPlan; library?: ColabOneDramaRole[] }[]
+>([]);
+const batch = ref<"import" | "infer" | "prepare" | "">("");
+const stopBatch = ref(false);
 const panelTitles = {
   projects: "剧集设置",
+  costumes: "更新定妆",
   library: "角色库",
   actor: "角色与妆造",
   settings: "创作设置",
-  dialogue: "全剧对白",
+
   refs: "本镜参考图",
   trial: "试演这一镜",
   around: "连看前后",
@@ -199,6 +282,12 @@ onMounted(async () => {
     }
     if (data.desk?.projects.some((v) => v.id === data.desk?.current))
       desk.value = data.desk;
+    for (const project of desk.value.projects) {
+      if ("suspenseCamera" in project) {
+        project.autoCamera ??= project.suspenseCamera === true;
+        delete project.suspenseCamera;
+      }
+    }
     Object.assign(photos, data.photos);
     canSave = true;
     saveState.value = "本机自动保存";
@@ -216,13 +305,18 @@ onBeforeUnmount(() => {
   void save().finally(() => db.close());
 });
 function checkpoint() {
-  history.value.push(colabOneDramaSnapshot(p.value));
+  history.value.push({ plan: colabOneDramaSnapshot(p.value) });
   if (history.value.length > 25) history.value.shift();
+}
+function checkpointCast() {
+  checkpoint();
+  history.value[history.value.length - 1].library = clone(desk.value.library);
 }
 function restore(plan: ColabOneDramaPlan) {
   Object.assign(p.value, clone(plan));
+  p.value.autoCamera = plan.autoCamera;
   p.value.index = Math.max(0, Math.min(p.value.index, count.value - 1));
-  if (!count.value && p.value.step === 2) p.value.step = 1;
+  if (!count.value && [2, 4].includes(p.value.step)) p.value.step = 3;
   advanced.value = false;
   currentTask.value = "";
   open("");
@@ -230,11 +324,15 @@ function restore(plan: ColabOneDramaPlan) {
 function undo() {
   const last = history.value.pop();
   if (last) {
-    restore(last);
+    if (last.library) desk.value.library = last.library;
+    restore(last.plan);
     toast("已撤销");
   }
 }
 function open(next: Panel) {
+  if (next !== "costumes") pendingCostumes.value = undefined;
+  compareAt = undefined;
+  camerasOpen.value = false;
   stopPreview();
   error.value = "";
   panel.value = next;
@@ -245,7 +343,10 @@ function open(next: Panel) {
   );
 }
 function go(i: number) {
+  if (i !== 2 && reviewing.value) timeUpdate();
+  dialogueRole.value = "";
   open("");
+  editingStory.value = false;
   p.value.step = i;
   advanced.value = false;
   currentTask.value = "";
@@ -258,6 +359,7 @@ function go(i: number) {
   }
 }
 function switchProject(id?: string) {
+  editingStory.value = false;
   if (!id) {
     const item = colabOneDramaProject();
     desk.value.projects.unshift(item);
@@ -267,6 +369,54 @@ function switchProject(id?: string) {
   history.value = [];
   advanced.value = false;
   open("");
+}
+const projectInput = ref<HTMLInputElement>();
+async function importProject(file?: File) {
+  if (!file || busy.value) return;
+  if (projectInput.value) projectInput.value.value = "";
+  error.value = "";
+  busy.value = "正在打开剧集和参考图";
+  try {
+    const next = await colabOneOpenDramaFile(
+      file,
+      new Set(desk.value.projects.map((item) => item.id)),
+      outputs.value,
+    );
+    for (const url of Object.values(next.photos)) {
+      if (disposed) return;
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+      if (!image.naturalWidth || !image.naturalHeight)
+        throw new Error("工程中的图片已损坏。");
+    }
+    if (disposed) return;
+    Object.assign(photos, next.photos);
+    desk.value.projects.unshift(next.project);
+    switchProject(next.project.id);
+    if (next.project.pendingLinks) emit("sync");
+    toast("已打开「" + next.project.title + "」，其他剧集已保留");
+  } catch (e) {
+    fail(
+      e instanceof SyntaxError || e instanceof DOMException
+        ? "无法读取工程，请检查文件和图片是否完整。"
+        : e,
+    );
+  } finally {
+    busy.value = "";
+  }
+}
+function exportProject() {
+  if (props.share && !props.canDownload) return;
+  try {
+    const file = colabOneDramaFile(p.value, photos);
+    triggerColabOneJsonDownload(
+      file,
+      (p.value.title.trim() || "未命名短剧") + ".colabone.json",
+    );
+  } catch (e) {
+    fail(e);
+  }
 }
 function photo(id: string) {
   if (!photos[id]) throw new Error("找不到参考图，请重新上传。");
@@ -288,6 +438,7 @@ const actor = ref<ColabOneDramaRole>({
 const selectedPic = ref(0),
   libraryItems = ref<ColabOneAnimeCastRecord[]>([]);
 const roleInput = ref<HTMLInputElement>(),
+  folderInput = ref<HTMLInputElement>(),
   shotInput = ref<HTMLInputElement>(),
   scriptInput = ref<HTMLInputElement>();
 const auditionText = ref("好久不见，你还记得我吗？"),
@@ -306,6 +457,124 @@ function editRole(r?: ColabOneDramaRole) {
   selectedPic.value = 0;
   open("actor");
 }
+type ColabOneCostumeImport = {
+  fromLibrary?: boolean;
+  additions: ColabOneDramaRole[];
+  changes: {
+    previous: ColabOneDramaRole;
+    next: ColabOneDramaRole;
+    selected: boolean;
+    updateIntro: boolean;
+  }[];
+  images: Record<string, string>;
+};
+const pendingCostumes = ref<ColabOneCostumeImport>();
+
+function applyCostumes(batch: ColabOneCostumeImport) {
+  const changes = batch.changes.filter((item) => item.selected);
+  if (!changes.length && !batch.additions.length) return open("");
+  checkpointCast();
+  for (const { previous, next, updateIntro } of changes) {
+    const role = { ...next, intro: updateIntro ? next.intro : previous.intro };
+    colabOneDramaReplaceCostume(p.value, role);
+    if (batch.fromLibrary) continue;
+    const i = desk.value.library.findIndex((item) => item.id === role.id);
+    if (i < 0) desk.value.library.push(clone(role));
+    else desk.value.library[i] = clone(role);
+  }
+  p.value.roles.push(...batch.additions);
+  desk.value.library.push(...clone(batch.additions));
+  const roles = [...batch.additions, ...changes.map(({ next }) => next)];
+  for (const role of roles)
+    for (const key of role.photos)
+      if (batch.images[key]) photos[key] = batch.images[key];
+  open("");
+  const summary = [
+    batch.additions.length && "已加入 " + batch.additions.length + " 人",
+    changes.length && "已更新 " + changes.length + " 人的定妆",
+    roles.reduce((sum, role) => sum + role.photos.length, 0) + " 张照片",
+  ];
+  toast(summary.filter(Boolean).join(" · ") + "，可撤销");
+}
+async function importFolders(files: FileList | null | undefined) {
+  if (!files?.length || busy.value) return;
+  const source = Array.from(files);
+  if (folderInput.value) folderInput.value.value = "";
+  const project = p.value;
+  error.value = "";
+  busy.value = "正在读取定妆资料";
+  batch.value = "import";
+  stopBatch.value = false;
+  try {
+    const folders = await colabOneDramaFolders(source);
+    const names = new Set<string>();
+    const additions: ColabOneDramaRole[] = [];
+    const changes: ColabOneCostumeImport["changes"] = [];
+    const incoming: Record<string, string> = {};
+    for (const group of folders) {
+      if (names.has(group.name))
+        throw new Error("有多个文件夹叫「" + group.name + "」，请分别导入。");
+      names.add(group.name);
+      const role: ColabOneDramaRole = {
+        id: colabOneDramaId(),
+        name: group.name,
+        intro: group.intro,
+        personality: group.personality,
+        photos: [],
+      };
+      for (const file of group.files) {
+        if (disposed || project !== p.value) return;
+        if (stopBatch.value) return toast("已取消导入，本剧未改变");
+        busy.value =
+          "整理" +
+          role.name +
+          "的定妆照 · " +
+          (role.photos.length + 1) +
+          "/" +
+          group.files.length;
+        let pic;
+        try {
+          pic = await colabOneDramaPhoto(file);
+        } catch {
+          throw new Error(
+            "「" +
+              role.name +
+              "」的 " +
+              file.name +
+              " 无法读取。请选择 24 MB 以内的有效照片，本次未导入。",
+          );
+        }
+        role.photos.push(pic.id);
+        (role.photoLabels ??= {})[pic.id] = colabOneDramaPhotoLabel(
+          file,
+          role.name,
+        );
+        incoming[pic.id] = pic.url;
+      }
+      const previous = project.roles.find((r) => r.name === role.name);
+      if (!previous) additions.push(role);
+      else {
+        const next = colabOneDramaCostume(previous, role, photos, incoming);
+        if (next)
+          changes.push({ previous, next, selected: true, updateIntro: true });
+      }
+    }
+    if (disposed || project !== p.value) return;
+    if (stopBatch.value) return toast("已取消导入，本剧未改变");
+    const staged = { additions, changes, images: incoming };
+    if (changes.length) {
+      pendingCostumes.value = staged;
+      return open("costumes");
+    }
+    if (!additions.length) return toast("本剧已在使用这些定妆照");
+    applyCostumes(staged);
+  } catch (e) {
+    fail(e);
+  } finally {
+    batch.value = "";
+    busy.value = "";
+  }
+}
 async function readPhotos(files: FileList | null, frame = false) {
   if (!files?.length || busy.value) return;
   busy.value = "正在整理参考图";
@@ -316,10 +585,15 @@ async function readPhotos(files: FileList | null, frame = false) {
       if (disposed) return;
       const id = register(data.url, data.id);
       if (frame) {
+        delete s.value.direction;
         s.value.image = id;
         break;
       }
       actor.value.photos.push(id);
+      (actor.value.photoLabels ??= {})[id] = colabOneDramaPhotoLabel(
+        file,
+        actor.value.name,
+      );
     }
   } catch (e) {
     fail(e);
@@ -335,7 +609,13 @@ function saveActor() {
   if (!a.name) return fail("请给角色起个名字。");
   if (p.value.roles.some((r) => r.name === a.name && r.id !== a.id))
     return fail("剧中已有同名角色，请换一个名字。");
-  checkpoint();
+  checkpointCast();
+  if (a.photoLabels)
+    a.photoLabels = Object.fromEntries(
+      Object.entries(a.photoLabels).filter(([key]) => a.photos.includes(key)),
+    );
+  if (p.value.roles.some((r) => r.id === a.id))
+    colabOneDramaReplaceCostume(p.value, a);
   for (const list of [p.value.roles, desk.value.library]) {
     const i = list.findIndex((r) => r.id === a.id);
     if (i === -1) list.push(clone(a));
@@ -348,10 +628,26 @@ function removeRole(id: string) {
   if (p.value.shots.some((sh) => colabOneDramaCast(sh).includes(id)))
     return fail("这个角色仍在分镜中，请先调整出场角色和台词。");
   checkpoint();
+  const oldIndex = p.value.roles.findIndex((r) => r.id === id);
+  for (const shot of p.value.shots) {
+    if (
+      colabOneDramaCast(shot).some(
+        (who) => p.value.roles.findIndex((r) => r.id === who) > oldIndex,
+      )
+    )
+      delete shot.direction;
+    delete shot.priority[id];
+    if (shot.views) delete shot.views[id];
+  }
   p.value.roles = p.value.roles.filter((r) => r.id !== id);
   open("");
 }
+function viewRole(r: ColabOneDramaRole) {
+  galleryId.value = r.id;
+  open("library");
+}
 async function library() {
+  galleryId.value = "";
   open("library");
   if (props.share) return;
   try {
@@ -378,6 +674,12 @@ async function importRole(r: ColabOneAnimeCastRecord) {
       intro: r.appearance_prompt_zh || r.appearance_prompt_en || "",
       personality: r.voice_prompt || "",
       photos: keys,
+      photoLabels: Object.fromEntries(
+        keys.map((id, i) => [
+          id,
+          colabOneDramaPhotoLabel(new File([], r.images[i].filename), r.name),
+        ]),
+      ),
     });
   } catch (e) {
     fail(e);
@@ -385,9 +687,67 @@ async function importRole(r: ColabOneAnimeCastRecord) {
     busy.value = "";
   }
 }
+const currentActor = (a: ColabOneDramaRole) =>
+  p.value.roles.find((r) => r.id === a.id) ??
+  p.value.roles.find((r) => r.name === a.name);
+const libraryCostumes = computed(() => {
+  const changes = new Map<string, ColabOneDramaRole>();
+  for (const item of desk.value.library) {
+    const previous = currentActor(item);
+    if (!previous || !item.photos.length) continue;
+    const next = colabOneDramaCostume(previous, item, photos, photos);
+    if (next) changes.set(item.id, next);
+  }
+  return changes;
+});
+function contactViews(r: ColabOneDramaRole) {
+  const head = r.photos.filter((k) => r.photoLabels?.[k]?.includes("头部"));
+  const views = [/正面/, /左侧90|右侧90/, /正背/]
+    .map((re) => head.find((k) => re.test(r.photoLabels?.[k] || "")))
+    .filter((k): k is string => !!k);
+  return [...new Set([...views, ...r.photos])].slice(0, 3);
+}
+const galleryRoles = computed(() => [
+  ...p.value.roles,
+  ...desk.value.library.filter((a) => !currentActor(a)),
+]);
+const savedCostume = (r: ColabOneDramaRole) =>
+  desk.value.library.find((a) => a.id === r.id) ||
+  desk.value.library.find((a) => a.name === r.name);
+function storeRole(r: ColabOneDramaRole) {
+  if (savedCostume(r)) return;
+  checkpointCast();
+  desk.value.library.push(clone(r));
+  toast("已存入角色库，其他剧集可直接选用");
+}
+function openViews(id = "", index = p.value.index, photo = "") {
+  if (index !== p.value.index) pick(index);
+  galleryPhoto.value = photo;
+  galleryId.value = id;
+  open("refs");
+}
+function addToShot(r: ColabOneDramaRole, photo?: string) {
+  const shot = s.value;
+  if (!shot || shot.locked || shot.kind !== "shot" || shot.excludeCast) return;
+  if (!colabOneDramaCast(shot).includes(r.id)) {
+    checkpoint();
+    shot.cast.push(r.id);
+  }
+  openViews(r.id, p.value.index, photo);
+}
 function addRole(a: ColabOneDramaRole) {
-  if (p.value.roles.some((r) => r.name === a.name))
-    return fail("本剧已有同名角色。");
+  const previous = currentActor(a);
+  if (previous) {
+    const next = libraryCostumes.value.get(a.id);
+    if (!next) return toast("本剧已在使用这些定妆照");
+    pendingCostumes.value = {
+      fromLibrary: true,
+      changes: [{ previous, next, selected: true, updateIntro: false }],
+      additions: [],
+      images: {},
+    };
+    return open("costumes");
+  }
   checkpoint();
   p.value.roles.push(clone(a));
   toast("已加入 " + a.name);
@@ -417,15 +777,9 @@ const roleOptions = computed(() =>
   p.value.roles.map((r) => ({ value: r.id, label: r.name })),
 );
 
-const castInfo = (roles: ColabOneDramaRole[]) =>
-  roles.map(({ id, name, intro, personality }) => ({
-    id,
-    name,
-    intro,
-    personality,
-  }));
 async function create(
-  mode: "director" | "dialogue" | "profile" | "portrait" | "frames",
+  mode:
+    "director" | "direction" | "dialogue" | "profile" | "portrait" | "frames",
   input: unknown,
   images?: string[],
   frames?: { first?: string; last?: string },
@@ -485,6 +839,13 @@ async function arrange(useAI = true) {
           cast: castInfo(project.roles),
           format: project.format,
           style: project.style,
+          camera_choices: project.autoCamera
+            ? colabOneDramaCameras.map(({ name, intent, movement }) => ({
+                name,
+                intent,
+                movement,
+              }))
+            : undefined,
         })
       : null;
     if (disposed || p.value !== project || story !== project.story) return;
@@ -504,8 +865,31 @@ async function arrange(useAI = true) {
       shots[i].lastFrame = old.lastFrame;
       shots[i].excludeCast = old.excludeCast;
     }
+    if (project.autoCamera) {
+      for (const { shot, camera } of colabOneDramaCameraPlan(shots, res?.shots))
+        colabOneDramaUseCamera(shot, camera, !res);
+    }
+    if (Array.isArray(res?.shots)) {
+      const entries = res.shots.filter((row) => row && typeof row === "object");
+      for (const [i, shot] of shots.entries()) {
+        const entry = entries[i];
+        if (
+          project.autoCamera &&
+          colabOneDramaCameraFor(shot)?.name !== entry?.camera_name
+        )
+          continue;
+        const prepared = colabOneDramaDirection(
+          shot,
+          project,
+          entry?.direction,
+        );
+        if (prepared) shot.direction = prepared;
+      }
+    }
     checkpoint();
     project.shots = shots;
+    project.step = 1;
+    editingStory.value = false;
     project.index = 0;
     advanced.value = false;
     if (
@@ -612,8 +996,11 @@ function setFrames(first?: string, last?: string) {
     const shot = colabOneDramaShot();
     shot.title = "镜头 1";
     p.value.shots = [shot];
+    p.value.step = 1;
     p.value.index = 0;
   }
+  if (first !== s.value.firstFrame || last !== s.value.lastFrame)
+    delete s.value.direction;
   if (first) s.value.firstFrame = first;
   else delete s.value.firstFrame;
   if (last) s.value.lastFrame = last;
@@ -645,77 +1032,164 @@ async function loadFrames(side: "firstFrame" | "lastFrame", files: File[]) {
     busy.value = "";
   }
 }
-async function inferFrames() {
-  const shot = s.value;
-  if (
-    !shot ||
-    shot.locked ||
-    busy.value ||
-    (!shot.firstFrame && !shot.lastFrame)
-  )
-    return;
+const framed = computed(() =>
+  p.value.shots.filter(
+    (sh) => !sh.locked && sh.kind !== "card" && (sh.firstFrame || sh.lastFrame),
+  ),
+);
+async function inferFrames(all = false) {
+  if (busy.value || !textProvider.value) return;
+  const project = p.value;
+  const targets = all ? framed.value : [s.value];
+  let completed = 0;
+  batch.value = all && targets.length > 1 ? "infer" : "";
+  stopBatch.value = false;
   error.value = "";
-  busy.value = "正在根据画面推演这一镜";
+  let idx = project.index;
   try {
-    const idx = p.value.index;
-    const result = await create(
-      "frames",
-      {
-        kind: shot.kind,
-        format: p.value.format,
-        style: p.value.style,
-        seconds: shot.seconds,
-        scene: shot.scene,
-        description: shot.desc,
-        story: p.value.story.slice(0, 4000),
-        continuity: shot.continuity,
-        camera: shot.camera,
-        framing: shot.frame,
-        previous: p.value.shots[idx - 1]?.desc,
-        next: p.value.shots[idx + 1]?.desc,
-        cast: shot.excludeCast
-          ? []
-          : castInfo(
-              p.value.roles.filter((r) =>
-                colabOneDramaCast(shot).includes(r.id),
-              ),
-            ),
-        dialogue: shot.lines.map((l) => ({
-          speaker: roleName(l.who),
-          text: l.text,
-        })),
-        offscreen: !!shot.excludeCast,
-      },
-      undefined,
-      {
-        first: shot.firstFrame ? photo(shot.firstFrame) : undefined,
-        last: shot.lastFrame ? photo(shot.lastFrame) : undefined,
-      },
-    );
-    if (disposed || s.value !== shot || shot.locked) return;
-    const desc = typeof result.desc === "string" ? result.desc.trim() : "";
-    if (!desc || desc.length > 3000)
-      throw new Error("没有收到可用的画面描述。");
-    checkpoint();
-    shot.desc = desc;
-    toast("已填入本镜画面，可编辑或撤销");
+    for (const shot of targets) {
+      if (stopBatch.value)
+        return toast("已停止推演，保留已完成的 " + completed + " 镜，可撤销");
+      if (!shot || shot.locked || (!shot.firstFrame && !shot.lastFrame))
+        continue;
+      if (disposed || project !== p.value) return;
+      idx = project.shots.indexOf(shot);
+      busy.value = all
+        ? "正在推演第 " +
+          (idx + 1) +
+          " 镜 · " +
+          (completed + 1) +
+          "/" +
+          targets.length
+        : "正在根据画面推演这一镜";
+      const result = await create(
+        "frames",
+        {
+          ...colabOneDramaDirectionInput(project, shot),
+          story: project.story.slice(0, 4000),
+        },
+        undefined,
+        {
+          first: shot.firstFrame ? photo(shot.firstFrame) : undefined,
+          last: shot.lastFrame ? photo(shot.lastFrame) : undefined,
+        },
+      );
+      if (
+        disposed ||
+        project !== p.value ||
+        project.shots[idx] !== shot ||
+        shot.locked
+      )
+        return;
+      const desc = typeof result.desc === "string" ? result.desc.trim() : "";
+      if (!desc || desc.length > 3000)
+        throw new Error("没有收到可用的画面描述。");
+      if (!completed) checkpoint();
+      shot.desc = desc;
+      const prepared = colabOneDramaDirection(shot, project, result.direction);
+      if (prepared) shot.direction = prepared;
+      else delete shot.direction;
+      completed++;
+    }
+    if (completed)
+      toast(
+        all
+          ? "已推演 " + completed + " 镜，原台词不变，可撤销"
+          : "已填入本镜画面，可编辑或撤销",
+      );
   } catch (e) {
     fail(
-      "推演未完成，原分镜已保留。请检查所选文本模型是否支持看图。" +
+      (completed ? "已完成 " + completed + " 镜。" : "") +
+        "第 " +
+        (idx + 1) +
+        " 镜推演未完成，已保留原画面。请检查所选文本模型是否支持看图。" +
         (e instanceof Error ? e.message : String(e)),
     );
   } finally {
+    batch.value = "";
     busy.value = "";
   }
 }
+const ensemble = (v: ColabOneDramaShot) =>
+  v.kind !== "card" &&
+  !v.excludeCast &&
+  !colabOneDramaFrameCount(v) &&
+  colabOneDramaCast(v).length > 1;
 const previewPhoto = (v: ColabOneDramaShot, progress = 0) => {
   const endpoint = progress >= 0.5 ? v.lastFrame : v.firstFrame;
-  const still = v.image || colabOneDramaRefs(v, p.value.roles)[0]?.photo;
-  return photos[endpoint || still || v.firstFrame || v.lastFrame || ""];
+  const still = endpoint || v.image || v.firstFrame || v.lastFrame;
+  return photos[still || colabOneDramaRefs(v, p.value.roles)[0]?.photo || ""];
 };
 const selectedImageCount = computed(() =>
   s.value ? refs.value.length + colabOneDramaFrameCount(s.value) : 0,
 );
+async function prepareDirections(only?: ColabOneDramaShot) {
+  if (busy.value) return;
+  if (!textProvider.value) return open("settings");
+  const plan = p.value;
+  const targets = only
+    ? [only]
+    : plan.shots.filter(
+        (sh) =>
+          sh.kind !== "card" &&
+          !sh.locked &&
+          (sh.desc.trim() || sh.firstFrame || sh.lastFrame) &&
+          !colabOneDramaDirection(sh, plan),
+      );
+  if (!targets.length) return toast("没有需要补全的未锁定镜头");
+  batch.value = "prepare";
+  stopBatch.value = false;
+  error.value = "";
+  let completed = 0,
+    idx = 0;
+  try {
+    for (const shot of targets) {
+      if (disposed || p.value !== plan || stopBatch.value) break;
+      if (shot.locked || shot.kind === "card") continue;
+      idx = plan.shots.indexOf(shot);
+      if (!shot.desc.trim() && !shot.firstFrame && !shot.lastFrame)
+        throw new Error("请先补充画面描述。");
+      busy.value =
+        "正在编写第 " +
+        (idx + 1) +
+        " 镜的 H3 指令 · " +
+        (completed + 1) +
+        "/" +
+        targets.length;
+      const input = colabOneDramaDirectionInput(plan, shot);
+      const result = await create("direction", input);
+      if (
+        disposed ||
+        p.value !== plan ||
+        plan.shots[idx] !== shot ||
+        shot.locked
+      )
+        return;
+      const prepared = colabOneDramaDirection(shot, plan, result.direction);
+      if (!prepared)
+        throw new Error("未返回有效的英文动作、环境声和逐句声音说明，请重试。");
+      if (!completed) checkpoint();
+      shot.direction = prepared;
+      completed++;
+    }
+    toast(
+      (stopBatch.value ? "已停止，保留 " : "已完成 ") +
+        completed +
+        " 镜的拍摄指令，原剧本和台词不变，可撤销",
+    );
+  } catch (e) {
+    fail(
+      "第 " +
+        (idx + 1) +
+        " 镜，" +
+        (e instanceof Error ? e.message : String(e)) +
+        (completed ? " 已保留前 " + completed + " 镜的结果。" : ""),
+    );
+  } finally {
+    batch.value = "";
+    busy.value = "";
+  }
+}
 const refs = computed(() =>
   s.value ? colabOneDramaRefs(s.value, p.value.roles) : [],
 );
@@ -757,6 +1231,8 @@ function duplicate() {
   copy.id = colabOneDramaId();
   copy.locked = false;
   copy.split = undefined;
+  delete copy.review;
+  delete copy.memo;
   copy.seed = colabOneDramaSeed();
   for (const l of copy.lines) l.id = colabOneDramaId();
   p.value.shots.splice(p.value.index + 1, 0, copy);
@@ -871,7 +1347,9 @@ function rehearse(view: "around" | "trial") {
   play();
 }
 const video = ref<HTMLVideoElement>();
+let compareAt: { task: string; seconds: number; playing: boolean } | undefined;
 function seek(i: number) {
+  compareAt = undefined;
   pick(i);
   const start = lengthOf(p.value.shots.slice(0, i));
   previewTime.value = start;
@@ -900,12 +1378,12 @@ const matched = (v: ColabOneDramaVersion) =>
   colabOneDramaMatches(p.value, v.plan);
 const draft = computed(() =>
   activeVersions.value.find(
-    (v) => v.pass === "draft" && matched(v) && (v.output || outputOf(v)),
+    (v) => v.pass === "draft" && matched(v) && outputOf(v),
   ),
 );
 const finalCut = computed(() =>
   activeVersions.value.find(
-    (v) => v.pass === "final" && matched(v) && (v.output || outputOf(v)),
+    (v) => v.pass === "final" && matched(v) && outputOf(v),
   ),
 );
 // The run command can resolve before the next task snapshot arrives.
@@ -926,6 +1404,7 @@ const version = computed(
     p.value.versions.find(
       (v) =>
         v.task === currentTask.value &&
+        (!v.output || outputOf(v)) &&
         (v.pass === "audition" || v.pass === "trial" || matched(v)),
     ) ||
     pendingCut.value ||
@@ -947,11 +1426,18 @@ const watchable = computed(
     ["trial", "audition", "around"].includes(panel.value) || reviewing.value,
 );
 const versionsReady = computed(() =>
-  activeVersions.value.filter((v) => v.output || outputOf(v)),
+  activeVersions.value.filter((v) => outputOf(v)),
 );
+const alternate = computed(() => {
+  if (!result.value || singleReview.value) return;
+  const candidate =
+    version.value?.pass === "final" ? draft.value : finalCut.value;
+  return candidate && outputOf(candidate) ? candidate : undefined;
+});
 watch(
   [outputs, () => p.value.versions, ready],
   () => {
+    colabOneRestoreDramaLinks(p.value, outputs.value);
     for (const v of p.value.versions) {
       const out = outputOf(v);
       if (out && v.output !== out.id) v.output = out.id;
@@ -993,6 +1479,12 @@ watch(
   },
 );
 function showVersion(v: ColabOneDramaVersion) {
+  if (v.task === currentTask.value && reviewing.value) return;
+  const player = video.value;
+  compareAt =
+    player && !singleReview.value && matched(v) && outputOf(v)
+      ? { task: v.task, seconds: player.currentTime, playing: !player.paused }
+      : undefined;
   if (!matched(v) && (v.pass === "draft" || v.pass === "final")) {
     checkpoint();
     restore(v.plan);
@@ -1001,9 +1493,31 @@ function showVersion(v: ColabOneDramaVersion) {
   currentTask.value = v.task;
   p.value.step = 2;
 }
-function timeUpdate() {
-  if (video.value && version.value && matched(version.value))
-    p.value.index = frameAt(video.value.currentTime, p.value.shots).i;
+function resumeVideo(event: Event) {
+  const player = video.value;
+  if (!player || event.currentTarget !== player || singleReview.value) return;
+  const at = compareAt;
+  compareAt = undefined;
+  if (!at || at.task !== currentTask.value) return seek(p.value.index);
+  player.currentTime = Math.min(at.seconds, player.duration);
+  timeUpdate();
+  if (at.playing) void player.play().catch(() => {});
+}
+function timeUpdate(event?: Event) {
+  // A detached player can still send a final timeupdate during a version swap.
+  const player = video.value;
+  if (
+    !player ||
+    (event && event.currentTarget !== player) ||
+    !player.readyState ||
+    compareAt ||
+    !reviewing.value ||
+    singleReview.value ||
+    !version.value ||
+    !matched(version.value)
+  )
+    return;
+  p.value.index = frameAt(player.currentTime, p.value.shots).i;
 }
 async function download() {
   if (result.value)
@@ -1026,6 +1540,24 @@ const needsUpgrade = computed(
         ))),
 );
 const canShoot = computed(() => props.canRun && !needsUpgrade.value);
+const supportsViewHints = computed(() =>
+  props.state.runtime.capabilities?.includes("comfyui_short_drama_views"),
+);
+const audioGuideAvailable = computed(
+  () =>
+    props.state.runtime.capabilities?.includes(
+      "comfyui_short_drama_audio_guide",
+    ) &&
+    (!draft.value?.runtimeId ||
+      draft.value.runtimeId === props.state.runtime.id),
+);
+const reuseAudio = ref(true);
+watch(
+  () => draft.value?.task,
+  () => {
+    reuseAudio.value = true;
+  },
+);
 const blocked = computed(() =>
   needsUpgrade.value
     ? "请先热更新远端服务，再拍摄短剧。"
@@ -1038,6 +1570,7 @@ watch(
 );
 async function shoot(pass: ColabOneDramaPass, retake = false) {
   if (busy.value) return;
+  if (retake) timeUpdate();
   if ((pass === "draft" || pass === "final") && pendingCut.value) {
     showVersion(pendingCut.value);
     return;
@@ -1056,6 +1589,7 @@ async function shoot(pass: ColabOneDramaPass, retake = false) {
       const shot = plan.shots[target.index];
       shot.seed = colabOneDramaSeed();
       shot.take++;
+      delete shot.review;
     }
     const payload = colabOneDramaPayload(
       plan,
@@ -1063,11 +1597,12 @@ async function shoot(pass: ColabOneDramaPass, retake = false) {
       photo,
       (text) => colabOneDramaCard(text, plan.format),
     );
-    let completed = 0;
+    // Pre-update runtimes forbid unknown shot fields. Keep the same image order on both.
+    if (!supportsViewHints.value)
+      for (const sh of payload.shots) delete sh.cast_image_views;
     const { cleanPayload, extraInputs } = await colabOneUploadAnimeEpisodeMedia(
       payload,
       async (media) => {
-        busy.value = "正在同步参考图 · " + ++completed;
         const key = media.data;
         const id = uploads.get(key);
         if (id) return { id };
@@ -1080,8 +1615,13 @@ async function shoot(pass: ColabOneDramaPass, retake = false) {
       },
       isCurrent,
       "drama",
+      (done, total) => {
+        busy.value = "正在同步参考图 · " + done + "/" + total;
+      },
     );
     if (!isCurrent()) throw new Error("实例已切换，请重新提交。");
+    if (pass === "final" && audioGuideAvailable.value && reuseAudio.value)
+      cleanPayload.reuse_draft_audio = true;
     const json = JSON.stringify(cleanPayload);
     if (json.length > 195000) throw new Error("分镜过长，请拆分为多集。");
     busy.value = "正在提交拍摄任务";
@@ -1106,7 +1646,7 @@ async function shoot(pass: ColabOneDramaPass, retake = false) {
     syncTimer = window.setTimeout(() => {
       awaitingSync.value = "";
     }, 15000);
-    target.versions.unshift({ task: id, pass, plan });
+    target.versions.unshift({ task: id, pass, plan, runtimeId: runtime });
     if (target.versions.length > 40) target.versions.length = 40;
     currentTask.value = id;
     open("");
@@ -1207,8 +1747,30 @@ const clock = (time: number) =>
           </div>
         </header>
         <div v-if="ready" class="co-body">
+          <input
+            ref="projectInput"
+            hidden
+            type="file"
+            accept=".json"
+            aria-label="选择短剧工程"
+            @change="importProject(projectInput?.files?.[0])"
+          />
           <div v-if="busy" class="co-drama-message" role="status">
             <PhArrowsClockwise />{{ busy }}…
+            <button
+              v-if="batch"
+              class="co-btn co-small"
+              :disabled="stopBatch"
+              @click="stopBatch = true"
+            >
+              {{
+                stopBatch
+                  ? "正在停止"
+                  : batch !== "import"
+                    ? "本镜后停止"
+                    : "取消导入"
+              }}
+            </button>
           </div>
           <div v-if="error" class="co-drama-message is-error" role="alert">
             {{ error }}
@@ -1238,17 +1800,22 @@ const clock = (time: number) =>
             </div>
             <nav v-else class="co-steps" aria-label="制作流程">
               <button
-                v-for="(name, i) in ['选角色', '写剧情', '看初剪']"
+                v-for="({ id, name }, i) in phases"
                 :key="i"
-                :aria-current="p.step === i ? 'step' : undefined"
-                :class="{ 'is-now': p.step === i }"
-                :disabled="i === 2 && !count"
-                @click="go(i)"
+                :aria-label="name"
+                :aria-current="p.step === id ? 'step' : undefined"
+                :class="{ 'is-now': p.step === id }"
+                :disabled="[4, 2].includes(id) && !count"
+                @click="go(id)"
               >
                 <b
-                  ><PhCheck v-if="i < p.step" /><template v-else>{{
-                    i + 1
-                  }}</template></b
+                  ><PhCheck
+                    v-if="
+                      i < phases.findIndex((phase) => phase.id === p.step) &&
+                      (id !== 0 || p.roles.length) &&
+                      (id !== 3 || count)
+                    "
+                  /><template v-else>{{ i + 1 }}</template></b
                 >{{ name }}
               </button>
             </nav>
@@ -1257,6 +1824,21 @@ const clock = (time: number) =>
                 v-if="panel === 'projects'"
                 class="co-stack co-centerform"
               >
+                <div class="co-row co-gap">
+                  <button class="co-btn" @click="projectInput?.click()">
+                    <PhFolderOpen />打开工程
+                  </button>
+                  <button
+                    v-if="!share || canDownload"
+                    class="co-btn"
+                    @click="exportProject"
+                  >
+                    <PhDownloadSimple />导出工程
+                  </button>
+                </div>
+                <p class="co-hint">
+                  工程包含当前分镜、台词和参考照片。成片单独下载，在原作品库中可重新关联。
+                </p>
                 <label class="co-field"
                   ><span>片名</span
                   ><input
@@ -1354,7 +1936,9 @@ const clock = (time: number) =>
                     />
                   </div>
                   <p>
-                    首次粘贴或导入时，自动编排会将剧情和角色文字设定发给选中的文本服务。生成定妆照时会向图像服务发送人设和前
+                    首次粘贴或导入时，自动编排会将剧情和角色文字设定发给选中的文本服务。补全
+                    H3
+                    拍摄指令时只发送文字和参考图用途。生成定妆照时会向图像服务发送人设和前
                     3 张参考图。点击「AI
                     推演剧情」才会把所选首尾帧和剧情上下文发给支持看图的文本模型。服务商可能按用量收费。
                   </p>
@@ -1384,7 +1968,12 @@ const clock = (time: number) =>
                   <strong>MiniMax H3-Base · Ref2VA / FL2VA</strong>
                   <p>
                     480P 初剪与 768P
-                    正式版沿用分镜、台词、时长和参考图。正式版会重新采样，动作和声音可能变化。首尾帧和多参考镜头按需下载对应权重，混用两种模式需要更多磁盘空间。
+                    正式版沿用分镜、台词、时长和参考图，重新生成动作。在支持原声引导的设备上，可以沿用同一台设备的初剪声音。首尾帧和多参考镜头按需下载对应权重，混用两种模式需要更多磁盘空间。
+                  </p>
+                  <p v-if="supportsViewHints">
+                    每镜最多 9 张图。初剪按对白和演员人数使用 8、12 或 16
+                    步。正式版多参考镜头使用 25 步，纯文本与关键帧镜头使用 20
+                    步。参考图精度按显存和图片总面积自动调整。
                   </p>
                   <p v-if="autoRelease">
                     已启用任务完成后自动释放，释放后需重新下载权重和拍摄素材。
@@ -1396,12 +1985,102 @@ const clock = (time: number) =>
                   </button>
                 </div>
               </section>
+              <section
+                v-else-if="panel === 'costumes' && pendingCostumes"
+                class="co-stack co-centerform"
+              >
+                <p v-if="pendingCostumes.fromLibrary">
+                  选用角色库里的照片，只更新本剧的定妆。性格、分镜和台词保持原样。
+                </p>
+                <p v-else>
+                  本剧已有同名角色。选用新照片会同步更新角色库，保留性格、分镜和台词。其他剧集和已拍版本保持原样。
+                </p>
+                <article
+                  v-for="item in pendingCostumes.changes"
+                  :key="item.previous.id"
+                  class="co-callout"
+                >
+                  <div class="co-row co-between">
+                    <h3>{{ item.next.name }}</h3>
+                    <label
+                      v-if="
+                        pendingCostumes.changes.length > 1 ||
+                        pendingCostumes.additions.length
+                      "
+                      class="co-row co-gap"
+                      ><input
+                        type="checkbox"
+                        :aria-label="'更新' + item.next.name + '的定妆'"
+                        v-model="item.selected"
+                      />更新定妆</label
+                    >
+                  </div>
+                  <div class="co-costume-pair">
+                    <div
+                      v-for="(role, j) in [item.previous, item.next]"
+                      :key="j"
+                    >
+                      <div class="co-img">
+                        <img
+                          v-if="role.photos.length"
+                          :src="
+                            pendingCostumes.images[role.photos[0]] ||
+                            photos[role.photos[0]]
+                          "
+                          :alt="role.name + (j ? '新定妆' : '当前定妆')"
+                        />
+                        <span v-else class="co-blank">暂无照片</span>
+                      </div>
+                      <strong>{{ j ? "新定妆" : "当前定妆" }}</strong>
+                      · {{ role.photos.length }} 张
+                    </div>
+                  </div>
+                  <template
+                    v-if="
+                      item.selected && item.previous.intro !== item.next.intro
+                    "
+                  >
+                    <label class="co-row co-gap">
+                      <input type="checkbox" v-model="item.updateIntro" />
+                      同时使用新的人物小传与妆造说明
+                    </label>
+                    <p>
+                      {{
+                        item.updateIntro
+                          ? item.next.intro
+                          : item.previous.intro || "暂无说明"
+                      }}
+                    </p>
+                  </template>
+                </article>
+                <p v-if="pendingCostumes.additions.length">
+                  同时加入
+                  {{ pendingCostumes.additions.map((r) => r.name).join("、") }}
+                </p>
+                <div class="co-row co-end">
+                  <button class="co-btn" @click="open('')">取消导入</button>
+                  <button
+                    class="co-btn co-primary"
+                    :disabled="
+                      !pendingCostumes.additions.length &&
+                      !pendingCostumes.changes.some((c) => c.selected)
+                    "
+                    @click="applyCostumes(pendingCostumes)"
+                  >
+                    {{
+                      pendingCostumes.changes.some((c) => c.selected)
+                        ? "使用新定妆"
+                        : "只加入新角色"
+                    }}
+                  </button>
+                </div>
+              </section>
               <section v-else-if="panel === 'library'" class="co-stack">
                 <p>
                   同一个角色可以加入不同剧集。修改当前剧集的人设，不会改动其他剧集。
                 </p>
                 <div
-                  v-if="!desk.library.length && !libraryItems.length"
+                  v-if="!galleryRoles.length && !libraryItems.length"
                   class="co-empty"
                 >
                   <PhUsers :size="36" />
@@ -1410,38 +2089,79 @@ const clock = (time: number) =>
                     <PhPlus />创建第一个角色
                   </button>
                 </div>
-                <div class="co-library">
-                  <article
-                    v-for="r in desk.library"
-                    :key="r.id"
-                    class="co-libraryitem"
-                  >
-                    <span v-if="photos[r.photos[0]]" class="co-img"
-                      ><img :src="photos[r.photos[0]]" alt="" /></span
-                    ><span class="co-blank" v-else><PhUser /></span>
-                    <div class="co-stack">
-                      <h3>{{ r.name }}</h3>
-                      <p>{{ r.personality }}</p>
-                      <span class="co-meta"
-                        >{{ r.photos.length }} 张参考图</span
+                <ColabOneDramaGallery
+                  :roles="galleryRoles"
+                  :photos="photos"
+                  :initial="galleryId"
+                  v-slot="{ role: r, index, photo: picture }"
+                >
+                  <p v-if="r.personality">{{ r.personality }}</p>
+                  <div class="co-row co-gap">
+                    <template v-if="currentActor(r)">
+                      <button
+                        v-if="
+                          s &&
+                          [1, 2, 4].includes(p.step) &&
+                          s.kind === 'shot' &&
+                          !s.excludeCast &&
+                          !s.locked
+                        "
+                        class="co-btn co-small co-primary"
+                        @click="addToShot(r, picture)"
                       >
+                        {{ castVisible.includes(r) ? "本镜选图" : "加入本镜" }}
+                      </button>
                       <button
                         class="co-btn co-small"
-                        v-if="p.roles.some((a) => a.id === r.id)"
+                        @click="
+                          editRole(r);
+                          selectedPic = index;
+                        "
+                      >
+                        编辑角色
+                      </button>
+                      <button
+                        v-if="!savedCostume(r)"
+                        class="co-btn co-small"
+                        @click="storeRole(r)"
+                      >
+                        存入角色库
+                      </button>
+                      <button
+                        v-if="
+                          savedCostume(r) &&
+                          libraryCostumes.has(savedCostume(r)!.id)
+                        "
+                        class="co-btn co-small"
+                        @click="addRole(savedCostume(r)!)"
+                      >
+                        更新本剧定妆
+                      </button>
+                      <button
+                        class="co-btn co-small co-quiet"
                         @click="removeRole(r.id)"
                       >
                         移出本剧
                       </button>
-                      <button
-                        v-else
-                        class="co-btn co-small"
-                        @click="addRole(r)"
-                      >
-                        <PhPlus />加入本剧
-                      </button>
-                    </div>
-                  </article>
-                </div>
+                    </template>
+                    <button
+                      v-else
+                      class="co-btn co-small co-primary"
+                      @click="addRole(r)"
+                    >
+                      <PhPlus />加入本剧
+                    </button>
+                    <button
+                      class="co-btn co-small"
+                      @click="
+                        audition(r);
+                        selectedPic = index;
+                      "
+                    >
+                      <PhPlay />用这张试镜
+                    </button>
+                  </div>
+                </ColabOneDramaGallery>
                 <template v-if="libraryItems.length"
                   ><h3>从漫剧工坊导入</h3>
                   <div class="co-library">
@@ -1645,16 +2365,40 @@ const clock = (time: number) =>
                 </div>
               </section>
               <section v-else-if="!panel && p.step === 0">
+                <input
+                  ref="folderInput"
+                  hidden
+                  type="file"
+                  webkitdirectory
+                  multiple
+                  aria-label="选择定妆文件夹"
+                  @change="importFolders(folderInput?.files)"
+                />
                 <div class="co-row co-between co-hero">
                   <div>
-                    <h2>谁来出演？</h2>
-                    <p>上传多角度照片，试镜后再定妆。</p>
+                    <h2>选角与定妆</h2>
+                    <p>
+                      {{
+                        p.roles.length
+                          ? p.roles.length +
+                            " 位角色 · " +
+                            p.roles.reduce((n, r) => n + r.photos.length, 0) +
+                            " 张定妆照。点击照片组查看全部。"
+                          : "从角色库选人，或批量导入定妆文件夹。"
+                      }}
+                    </p>
                   </div>
                   <div class="co-row co-gap" v-if="p.roles.length">
                     <button class="co-btn" @click="editRole()">
                       <PhPlus />添加角色</button
                     ><button class="co-btn co-quiet" @click="library">
                       <PhUsers />从角色库选
+                    </button>
+                    <button
+                      class="co-btn co-quiet"
+                      @click="folderInput?.click()"
+                    >
+                      <PhFolderOpen />导入定妆文件夹
                     </button>
                   </div>
                 </div>
@@ -1674,9 +2418,13 @@ const clock = (time: number) =>
                       >
                     </button>
                     <div class="co-actorfoot">
-                      <button class="co-faces" @click="editRole(r)">
+                      <button
+                        class="co-faces"
+                        :aria-label="'查看' + r.name + '的全部定妆照'"
+                        @click="viewRole(r)"
+                      >
                         <span
-                          v-for="key in r.photos.slice(0, 3)"
+                          v-for="key in contactViews(r)"
                           :key="key"
                           class="co-img"
                           ><img :src="photos[key]" alt="" /></span
@@ -1698,23 +2446,66 @@ const clock = (time: number) =>
                     <button class="co-btn" @click="library">
                       <PhUsers />从角色库选
                     </button>
+                    <button class="co-btn" @click="folderInput?.click()">
+                      <PhFolderOpen />导入定妆文件夹
+                    </button>
                   </div>
+                  <button
+                    class="co-btn co-quiet co-small"
+                    @click="projectInput?.click()"
+                  >
+                    <PhFolderOpen />打开工程
+                  </button>
                 </div>
                 <div class="co-foot">
                   <span class="co-hint"
-                    >每镜最多参考 9
-                    张图，先为每位出场角色选主图，再轮流补齐不同角度。</span
-                  ><button class="co-btn co-primary" @click="go(1)">
+                    >定妆照用于人物参考。首尾帧由你在需要转场时单独指定。</span
+                  ><button class="co-btn co-primary" @click="go(count ? 1 : 3)">
                     {{
-                      p.roles.length ? "下一步，写剧情" : "先写剧情或传首尾帧"
+                      count
+                        ? "返回分镜"
+                        : p.roles.length
+                          ? "下一步，写剧本"
+                          : "先写剧情或传首尾帧"
                     }}
                   </button>
                 </div>
               </section>
               <section
-                v-else-if="panel === 'dialogue'"
+                v-else-if="!panel && p.step === 3 && count"
                 class="co-stack co-written"
               >
+                <div class="co-row co-between">
+                  <div>
+                    <h2>分场剧本</h2>
+                    <p>
+                      {{ count }} 镜 · {{ lineCount }} 句对白 ·
+                      {{ total }} 秒。每处修改都同步到对应分镜。
+                    </p>
+                  </div>
+                  <div class="co-row co-gap">
+                    <ASelect
+                      aria-label="按角色筛选剧本"
+                      v-model:value="dialogueRole"
+                      :options="[
+                        { label: '全部角色', value: '' },
+                        ...p.roles.map((r) => ({ label: r.name, value: r.id })),
+                      ]"
+                    />
+                    <button
+                      class="co-btn"
+                      @click="
+                        go(1);
+                        editingStory = true;
+                      "
+                    >
+                      编辑原始剧情
+                    </button>
+                    <button class="co-btn co-primary" @click="go(1)">
+                      查看分镜
+                    </button>
+                  </div>
+                </div>
                 <ColabOneDramaInsert
                   label="在开头插入"
                   :photos="photos"
@@ -1723,6 +2514,10 @@ const clock = (time: number) =>
                 <article
                   class="co-stack co-talkscene"
                   v-for="(sh, i) in p.shots"
+                  v-show="
+                    !dialogueRole ||
+                    colabOneDramaCast(sh).includes(dialogueRole)
+                  "
                   :key="sh.id"
                 >
                   <div class="co-row co-between">
@@ -1731,14 +2526,34 @@ const clock = (time: number) =>
                     ><button
                       class="co-btn co-quiet co-small"
                       @click="
+                        go(1);
                         pick(i);
-                        open('');
                       "
                     >
                       查看本镜
                     </button>
                   </div>
-                  <p>{{ sh.desc }}</p>
+                  <label class="co-field co-script-scene"
+                    ><span>场景</span
+                    ><input
+                      :aria-label="'第 ' + (i + 1) + ' 镜场景'"
+                      :disabled="sh.locked"
+                      v-model="sh.scene"
+                      maxlength="300"
+                      placeholder="内景 · 地点 · 日夜"
+                  /></label>
+                  <textarea
+                    v-model="sh.desc"
+                    :rows="sh.kind === 'card' ? 1 : 2"
+                    :aria-label="'第 ' + (i + 1) + ' 镜动作'"
+                    :maxlength="sh.kind === 'card' ? 80 : 3000"
+                    :disabled="sh.locked"
+                    placeholder="动作与画面"
+                  />
+                  <span class="co-meta" v-if="colabOneDramaCast(sh).length"
+                    >{{ sh.excludeCast ? "画外音" : "出场" }} ·
+                    {{ colabOneDramaCast(sh).map(roleName).join("、") }}</span
+                  >
                   <ColabOneDramaLines
                     :roles="p.roles"
                     :shot="sh"
@@ -1752,15 +2567,19 @@ const clock = (time: number) =>
                   />
                 </article>
                 <div class="co-foot co-end">
-                  <button class="co-btn co-primary" @click="open('')">
-                    完成
+                  <button class="co-btn co-primary" @click="go(1)">
+                    完成对白，查看分镜
                   </button>
                 </div>
               </section>
               <section v-else-if="panel === 'refs' && s" class="co-stack">
-                <h3>已选 {{ selectedImageCount }} / 9 张</h3>
+                <h3>
+                  第 {{ p.index + 1 }} 镜 · 实际使用 {{ selectedImageCount }} /
+                  9 张
+                </h3>
                 <p>
-                  首帧、尾帧和构图各占一张。点击角色照片可以指定本镜优先使用的角度。
+                  按送入 H3
+                  的顺序排列。每位出场角色先留一张，再按景别、角度和动作补充。
                 </p>
                 <div class="co-refs">
                   <div v-if="s.firstFrame">
@@ -1778,42 +2597,37 @@ const clock = (time: number) =>
                       ><img :src="photos[s.image]" alt="" /></span
                     ><b>构图</b>
                   </div>
-                  <div v-for="r in refs" :key="r.photo">
+                  <div
+                    v-for="r in refs"
+                    :key="r.photo"
+                    :title="
+                      p.roles.find((a) => a.name === r.name)?.photoLabels?.[
+                        r.photo
+                      ]
+                    "
+                  >
                     <span class="co-img"
                       ><img :src="photos[r.photo]" :alt="r.name" /></span
                     ><b>{{ r.name }}</b>
                   </div>
                 </div>
-                <div
-                  class="co-stack co-priority"
-                  v-for="r in p.roles.filter(
-                    (r) =>
-                      !s.excludeCast && colabOneDramaCast(s).includes(r.id),
-                  )"
-                  :key="r.id"
-                >
-                  <strong>{{ r.name }}</strong>
-                  <div class="co-photogrid">
-                    <button
-                      v-for="(key, i) in r.photos"
-                      :key="key"
-                      :disabled="s.locked"
-                      :class="{
-                        'is-current': (s.priority[r.id] || r.photos[0]) === key,
-                      }"
-                      class="co-imagepick"
-                      :aria-label="r.name + '参考图 ' + (i + 1)"
-                      @click="
-                        checkpoint();
-                        s.priority[r.id] = key;
-                      "
-                    >
-                      <span class="co-img"
-                        ><img :src="photos[key]" alt=""
-                      /></span>
-                    </button>
-                  </div>
-                </div>
+                <ColabOneDramaGallery
+                  v-if="castVisible.length"
+                  :roles="castVisible"
+                  :photos="photos"
+                  :shot="s"
+                  :initial="galleryId"
+                  :initial-photo="galleryPhoto"
+                  @checkpoint="checkpoint"
+                  @error="fail"
+                />
+                <p v-else>
+                  {{
+                    s.excludeCast
+                      ? "本镜已设置角色不出镜。"
+                      : "本镜未选出场角色。可从角色库中选择，也可以只拍场景。"
+                  }}
+                </p>
                 <div class="co-foot">
                   <button class="co-btn" @click="library">角色与妆造</button
                   ><button class="co-btn co-primary" @click="open('')">
@@ -1821,12 +2635,24 @@ const clock = (time: number) =>
                   </button>
                 </div>
               </section>
-              <section v-else-if="!panel && p.step === 1">
-                <div class="co-row co-between co-hero">
+              <section v-else-if="!panel && (p.step === 1 || p.step === 3)">
+                <button
+                  v-if="compactStory"
+                  class="co-storybox co-story-summary"
+                  aria-label="编辑整段剧情"
+                  @click="editingStory = true"
+                >
+                  <PhFileText /><span>{{ p.story }}</span
+                  ><strong><PhPencilSimple />编辑剧情</strong>
+                </button>
+                <div
+                  v-if="!compactStory"
+                  class="co-row co-between co-hero co-script-intro"
+                >
                   <div>
-                    <h2>这一幕发生了什么？</h2>
+                    <h2>{{ count ? "原始剧情" : "剧本与场次" }}</h2>
                     <p v-if="!p.roles.length">
-                      直接粘贴剧情，或上传首帧和尾帧。没有固定角色也能拍。
+                      可以直接粘贴剧情，没有固定角色也能拍。
                     </p>
                     <p v-else-if="textProvider">
                       粘贴整段剧情，AI 会按角色性格自动编排分镜和台词。
@@ -1850,6 +2676,17 @@ const clock = (time: number) =>
                       <PhUploadSimple />导入 TXT
                     </button>
                     <button
+                      class="co-btn co-small"
+                      :class="{ 'is-chosen': p.autoCamera }"
+                      :aria-pressed="!!p.autoCamera"
+                      title="拆分剧本时，按镜头内容安排景别、摄影机运动和构图"
+                      @click="p.autoCamera = !p.autoCamera"
+                    >
+                      <PhCheck v-if="p.autoCamera" /><PhVideoCamera
+                        v-else
+                      />自动设计镜头
+                    </button>
+                    <button
                       class="co-btn co-small co-quiet"
                       @click="open('projects')"
                     >
@@ -1857,13 +2694,16 @@ const clock = (time: number) =>
                     </button>
                   </div>
                 </div>
-                <section class="co-storybox">
+                <section v-if="!compactStory" class="co-storybox">
+                  <p v-if="count" class="co-hint">
+                    重新编排会重建分镜。只改一句台词或一场动作时，可直接编辑分场剧本。
+                  </p>
                   <textarea
                     v-model="p.story"
-                    rows="3"
+                    :rows="count ? 4 : 7"
                     maxlength="40000"
                     aria-label="整段剧情"
-                    placeholder="粘贴整段剧情，不用写台词，也不用分镜。"
+                    placeholder="粘贴完整剧情或现成剧本。可用「内景 · 会客室 · 夜」分场，空行换镜。角色名后加冒号即可写入指定台词。"
                     @paste="pasteStory"
                   />
                   <div class="co-row co-between co-storytools">
@@ -1902,6 +2742,13 @@ const clock = (time: number) =>
                         清空
                       </button>
                       <button
+                        v-if="count && p.story.trim()"
+                        class="co-btn co-small co-quiet"
+                        @click="editingStory = false"
+                      >
+                        收起剧情
+                      </button>
+                      <button
                         v-if="p.story.trim()"
                         class="co-btn co-small"
                         @click="arrange(false)"
@@ -1925,6 +2772,9 @@ const clock = (time: number) =>
                       </button>
                     </div>
                   </div>
+                  <p v-if="p.autoCamera" class="co-hint">
+                    自动拆镜会结合人物调度，给出景别和拍摄手法。可在分镜阶段逐镜修改。
+                  </p>
                   <span v-if="textProvider && !count" class="co-hint"
                     >首次粘贴或导入会把剧情与文字人设发送至{{
                       names[textProvider]
@@ -1935,7 +2785,7 @@ const clock = (time: number) =>
                   <div class="co-row co-between">
                     <div>
                       <h3>从画面开始</h3>
-                      <p>一张就能开拍，也可以一次选两张。</p>
+                      <p>需要衔接场景时，可单独指定首帧或尾帧。</p>
                     </div>
                     <button class="co-btn co-small" @click="insert('shot', -1)">
                       <PhPencilSimple />手动写分镜
@@ -1945,6 +2795,7 @@ const clock = (time: number) =>
                     :photos="photos"
                     :allow-external="allowExternal"
                     @upload="loadFrames"
+                    @update="setFrames"
                   />
                 </div>
                 <template v-else-if="s">
@@ -1958,15 +2809,23 @@ const clock = (time: number) =>
                     </div>
                     <div class="co-row co-gap">
                       <button
-                        class="co-btn co-quiet co-small"
-                        @click="open('dialogue')"
+                        class="co-btn co-small"
+                        :class="{ 'is-chosen': camerasOpen }"
+                        :aria-expanded="camerasOpen"
+                        @click="camerasOpen = !camerasOpen"
                       >
+                        <PhVideoCamera />摄影设计
+                      </button>
+                      <button class="co-btn co-quiet co-small" @click="go(3)">
                         <PhFileText />全剧对白
+                      </button>
+                      <button class="co-btn co-quiet co-small" @click="go(4)">
+                        拍摄检查
                       </button>
                       <button
                         class="co-btn co-primary"
                         @click="
-                          draft || pendingCut || !canShoot
+                          draft || finalCut || pendingCut || !canShoot
                             ? go(2)
                             : shoot('draft')
                         "
@@ -1974,14 +2833,40 @@ const clock = (time: number) =>
                         <PhFilmSlate />{{
                           pendingCut
                             ? "查看拍摄进度"
-                            : draft
-                              ? "查看初剪"
-                              : canShoot
-                                ? "生成初剪"
-                                : "预演全片"
+                            : finalCut
+                              ? "查看正式版"
+                              : draft
+                                ? "查看初剪"
+                                : canShoot
+                                  ? "生成初剪"
+                                  : "预演全片"
                         }}
                       </button>
                     </div>
+                  </div>
+                  <ColabOneDramaCameras
+                    v-if="camerasOpen"
+                    :key="s.id"
+                    :shots="p.shots"
+                    :index="p.index"
+                    @apply="applyCameras"
+                    @close="camerasOpen = false"
+                  />
+                  <div
+                    v-else-if="textProvider && framed.length > 1"
+                    class="co-row co-between co-drama-batch"
+                  >
+                    <span class="co-hint"
+                      >只改有首尾帧且未锁定的画面描述。每镜向{{
+                        names[textProvider]
+                      }}发送一次图片和剧情。</span
+                    >
+                    <button
+                      class="co-btn co-small co-ai"
+                      @click="inferFrames(true)"
+                    >
+                      <PhSparkle />一起推演 {{ framed.length }} 镜
+                    </button>
                   </div>
                   <div class="co-editpair co-written" :key="s.id">
                     <div class="co-stack">
@@ -1989,6 +2874,22 @@ const clock = (time: number) =>
                         <strong class="co-beat"
                           ><b>第 {{ p.index + 1 }} 镜</b>{{ s.title }}</strong
                         >
+                        <div v-if="count > 1" class="co-row co-gap co-shot-nav">
+                          <button
+                            class="co-btn co-small"
+                            :disabled="!p.index"
+                            @click="seek(p.index - 1)"
+                          >
+                            上一镜
+                          </button>
+                          <button
+                            class="co-btn co-small"
+                            :disabled="p.index === count - 1"
+                            @click="seek(p.index + 1)"
+                          >
+                            下一镜
+                          </button>
+                        </div>
                         <button
                           v-if="s.locked"
                           class="co-btn co-small co-quiet"
@@ -2027,20 +2928,47 @@ const clock = (time: number) =>
                             :options="durations"
                           />
                         </div>
-                        <ColabOneDramaFrames
+                        <details
                           v-if="s.kind !== 'card'"
-                          :shot="s"
-                          :photos="photos"
-                          :previous="p.shots[p.index - 1]?.lastFrame"
-                          :allow-external="allowExternal"
-                          :provider="
-                            textProvider ? names[textProvider] : undefined
-                          "
-                          @upload="loadFrames"
-                          @update="setFrames"
-                          @infer="inferFrames"
-                          @settings="open('settings')"
-                        />
+                          class="co-transition-frames"
+                          :open="!!(s.firstFrame || s.lastFrame)"
+                        >
+                          <summary>
+                            场景衔接 · 首尾帧<span>{{
+                              s.firstFrame || s.lastFrame
+                                ? [
+                                    s.firstFrame && "首帧",
+                                    s.lastFrame && "尾帧",
+                                  ]
+                                    .filter(Boolean)
+                                    .join("和") + "已指定"
+                                : "可选"
+                            }}</span>
+                          </summary>
+                          <p class="co-hint">
+                            切换场景或接续上一镜时，手动指定起点或落点。普通镜头留空即可。
+                          </p>
+                          <ColabOneDramaFrames
+                            :shot="s"
+                            :photos="photos"
+                            :previous="p.shots[p.index - 1]?.lastFrame"
+                            :allow-external="allowExternal"
+                            :provider="
+                              textProvider ? names[textProvider] : undefined
+                            "
+                            @upload="loadFrames"
+                            @update="setFrames"
+                            @infer="inferFrames()"
+                            @settings="open('settings')"
+                          />
+                          <button
+                            v-if="s.firstFrame && s.lastFrame"
+                            class="co-btn co-small co-quiet"
+                            @click="setFrames()"
+                          >
+                            清除本镜首尾帧
+                          </button>
+                        </details>
                         <div
                           v-if="s.kind === 'shot' && p.roles.length"
                           class="co-row co-gap co-frame-cast"
@@ -2074,6 +3002,17 @@ const clock = (time: number) =>
                             选出场角色
                           </button>
                         </div>
+                        <label
+                          v-if="s.kind !== 'card'"
+                          class="co-field co-script-scene"
+                          ><span>场景</span>
+                          <input
+                            v-model="s.scene"
+                            maxlength="300"
+                            aria-label="场次与地点"
+                            placeholder="场次 · 内外景 · 地点 · 日夜"
+                          />
+                        </label>
                         <textarea
                           id="co-drama-desc"
                           class="co-written-desc"
@@ -2135,62 +3074,16 @@ const clock = (time: number) =>
                                   :options="durations"
                                 />
                               </div>
-                              <label class="co-field"
-                                ><span>景别</span
-                                ><input
-                                  v-model="s.frame"
-                                  list="co-drama-frames"
-                                  maxlength="120"
-                              /></label>
-                              <datalist id="co-drama-frames">
-                                <option
-                                  v-for="name in [
-                                    '大远景',
-                                    '远景',
-                                    '全景',
-                                    '中景',
-                                    '近景',
-                                    '特写',
-                                    '大特写',
-                                    '过肩镜头',
-                                  ]"
-                                  :key="name"
-                                  :value="name"
-                                />
-                              </datalist>
-                              <label class="co-field"
-                                ><span>运镜</span
-                                ><input
-                                  v-model="s.camera"
-                                  list="co-drama-camera"
-                                  maxlength="160"
-                              /></label>
-                              <datalist id="co-drama-camera">
-                                <option
-                                  v-for="name in [
-                                    '固定',
-                                    '缓推',
-                                    '拉远',
-                                    '跟拍',
-                                    '横移',
-                                    '摇镜',
-                                    '环绕',
-                                    '手持',
-                                    '升降',
-                                    '移焦',
-                                  ]"
-                                  :key="name"
-                                  :value="name"
-                                />
-                              </datalist>
                             </div>
+                            <ColabOneDramaSetup
+                              :key="s.id"
+                              :shot="s"
+                              :previous="p.shots[p.index - 1]"
+                              @checkpoint="checkpoint"
+                            />
                             <details class="co-notes">
                               <summary>场记与接戏 · 第 {{ s.take }} 条</summary>
                               <div class="co-stack">
-                                <label class="co-field"
-                                  ><span>场次与地点</span
-                                  ><input v-model="s.scene" maxlength="300"
-                                /></label>
                                 <p
                                   v-if="
                                     p.index && p.shots[p.index - 1].continuity
@@ -2218,6 +3111,48 @@ const clock = (time: number) =>
                                 /></label>
                               </div>
                             </details>
+                            <div class="co-stack co-instruction">
+                              <div class="co-row co-between">
+                                <strong>H3 拍摄指令</strong>
+                                <button
+                                  class="co-btn co-ai co-small"
+                                  v-if="textProvider || allowExternal"
+                                  @click="prepareDirections(s)"
+                                >
+                                  <PhSparkle />{{
+                                    !textProvider
+                                      ? "设置文字服务"
+                                      : colabOneDramaDirection(s, p)
+                                        ? "细化本镜指令"
+                                        : "编写本镜指令"
+                                  }}
+                                </button>
+                              </div>
+                              <details
+                                v-if="
+                                  colabOneDramaDirection(s, p) && s.direction
+                                "
+                              >
+                                <summary>查看英文画面与声音说明</summary>
+                                <p>{{ s.direction.action }}</p>
+                                <p>{{ s.direction.ambience }}</p>
+                                <p
+                                  v-for="(v, i) in s.direction.voices"
+                                  :key="i"
+                                >
+                                  第 {{ i + 1 }} 句 · {{ v }}
+                                </p>
+                              </details>
+                              <p v-else>
+                                当前使用本镜原文。{{
+                                  textProvider
+                                    ? "可用 " +
+                                      names[textProvider] +
+                                      " 编写英文摄影和声音说明，只发送文字。"
+                                    : "可在场记单中批量编写英文摄影和声音说明。"
+                                }}对白保留原文。
+                              </p>
+                            </div>
                           </template>
                           <div class="co-row co-between">
                             <button
@@ -2262,6 +3197,12 @@ const clock = (time: number) =>
                         <span class="co-title-frame" v-if="s.kind === 'card'"
                           ><span>{{ s.desc }}</span></span
                         >
+                        <ColabOneDramaCastPreview
+                          v-else-if="ensemble(s)"
+                          :shot="s"
+                          :roles="p.roles"
+                          :photos="photos"
+                        />
                         <span class="co-img" v-else-if="previewPhoto(s)"
                           ><img :src="previewPhoto(s)" alt=""
                         /></span>
@@ -2275,7 +3216,11 @@ const clock = (time: number) =>
                               ? " · 首帧"
                               : s.lastFrame
                                 ? " · 尾帧"
-                                : ""
+                                : ensemble(s)
+                                  ? " · " +
+                                    colabOneDramaCast(s).length +
+                                    " 人出场"
+                                  : ""
                           }}</span
                         >
                         <span class="co-bigplay"
@@ -2289,19 +3234,41 @@ const clock = (time: number) =>
                         <button
                           v-if="s.kind !== 'card'"
                           class="co-btn co-small co-quiet"
-                          @click="open('refs')"
+                          @click="openViews()"
                         >
                           <PhImage />{{ selectedImageCount }}
                           张参考图
                         </button>
-                        <span class="co-meta"
+                        <span class="co-meta" :title="s.camera"
                           >{{
                             s.kind === "card"
                               ? "淡入淡出"
-                              : s.frame + " · " + s.camera
+                              : s.frame +
+                                " · " +
+                                (colabOneDramaCameraFor(s)?.name || s.camera)
                           }}
                           · {{ s.seconds }} 秒</span
                         >
+                      </div>
+                      <div
+                        v-if="
+                          s.setup?.angle ||
+                          s.setup?.composition ||
+                          s.setup?.focus ||
+                          s.setup?.lens
+                        "
+                        class="co-meta"
+                      >
+                        {{
+                          [
+                            s.setup.angle,
+                            s.setup.composition,
+                            s.setup.lens,
+                            s.setup.focus,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")
+                        }}
                       </div>
                       <div class="co-row co-gap">
                         <input
@@ -2329,6 +3296,7 @@ const clock = (time: number) =>
                           @click="
                             checkpoint();
                             s.image = '';
+                            delete s.direction;
                           "
                         >
                           <PhX />
@@ -2346,6 +3314,46 @@ const clock = (time: number) =>
                           试演本镜
                         </button>
                       </div>
+                      <div class="co-h3-check" v-if="s.kind !== 'card'">
+                        <div class="co-row co-between">
+                          <b>{{
+                            refs.length || s.image
+                              ? "H3 · 多参考"
+                              : s.firstFrame || s.lastFrame
+                                ? "H3 · 关键帧"
+                                : "H3 · 文生视频"
+                          }}</b>
+                          <button
+                            class="co-btn co-quiet co-small"
+                            @click="go(4)"
+                          >
+                            {{
+                              colabOneDramaDirection(s, p)
+                                ? "拍摄指令就绪"
+                                : "检查拍摄指令"
+                            }}
+                          </button>
+                        </div>
+                        <p v-if="s.review === 'retake'">
+                          场记已标为待重拍。{{ s.memo }}
+                        </p>
+                        <p
+                          v-if="
+                            state.runtime.state === 'ready' &&
+                            !supportsViewHints &&
+                            !needsUpgrade
+                          "
+                        >
+                          当前设备使用旧版拍摄服务。更新后可识别定妆角度并优化采样。
+                          <button
+                            v-if="!share"
+                            @click="emit('upgrade')"
+                            class="co-btn co-small"
+                          >
+                            热更新
+                          </button>
+                        </p>
+                      </div>
                       <p
                         class="co-hint"
                         v-if="s.kind !== 'card' && !selectedImageCount"
@@ -2356,6 +3364,23 @@ const clock = (time: number) =>
                   </div>
                 </template>
               </section>
+              <ColabOneDramaSheet
+                v-else-if="!panel && p.step === 4 && s"
+                :plan="p"
+                :has-ai="!!textProvider"
+                :can-export="!share || canDownload"
+                @edit="
+                  go(1);
+                  pick($event);
+                "
+                @review="
+                  pick($event);
+                  go(2);
+                "
+                @refs="openViews('', $event)"
+                @prepare="prepareDirections()"
+                @checkpoint="checkpoint"
+              />
               <section v-else-if="watchable && frame.sh">
                 <div class="co-row co-between co-hero" v-if="reviewing">
                   <div>
@@ -2382,7 +3407,8 @@ const clock = (time: number) =>
                         controls
                         preload="metadata"
                         @timeupdate="timeUpdate"
-                        @loadedmetadata="!singleReview && seek(p.index)"
+                        @seeking="timeUpdate"
+                        @loadedmetadata="resumeVideo"
                         @error="
                           movieError = '无法播放该版本，请在作品库中打开。'
                         "
@@ -2402,6 +3428,12 @@ const clock = (time: number) =>
                             class="co-title-frame"
                             >{{ frame.sh.desc }}</span
                           >
+                          <ColabOneDramaCastPreview
+                            v-else-if="ensemble(frame.sh)"
+                            :shot="frame.sh"
+                            :roles="p.roles"
+                            :photos="photos"
+                          />
                           <img
                             v-else-if="previewPhoto(frame.sh, frame.progress)"
                             :src="previewPhoto(frame.sh, frame.progress)"
@@ -2448,7 +3480,18 @@ const clock = (time: number) =>
                     </div>
                     <p class="co-meta" v-if="movieError">{{ movieError }}</p>
                     <div class="co-row co-between" v-if="reviewing && result">
-                      <span class="co-meta">{{ result.filename }}</span><button
+                      <span class="co-meta">{{ result.filename }}</span>
+                      <button
+                        v-if="alternate"
+                        class="co-btn co-small"
+                        title="在同一时间点切换画质"
+                        @click="showVersion(alternate)"
+                      >
+                        <PhArrowsClockwise />{{
+                          alternate.pass === "draft" ? "对比初剪" : "对比正式版"
+                        }}
+                      </button>
+                      <button
                         class="co-btn co-small"
                         v-if="canDownload"
                         @click="download"
@@ -2575,10 +3618,17 @@ const clock = (time: number) =>
                           {{ roleName(l.who) }}　{{ l.text }}
                         </p>
                         <span class="co-meta"
-                          >{{ s.frame }} · {{ s.camera }} ·
+                          >{{ s.frame }} ·
+                          {{ colabOneDramaCameraFor(s)?.name || s.camera }} ·
                           {{ selectedImageCount }} 张参考图</span
                         >
                       </div>
+                      <ColabOneDramaReview
+                        v-if="reviewing"
+                        :key="s.id"
+                        :shot="s"
+                        @checkpoint="checkpoint"
+                      />
                       <div class="co-row co-gap">
                         <button
                           class="co-btn co-small"
@@ -2644,12 +3694,34 @@ const clock = (time: number) =>
                   </button>
                 </div>
                 <div class="co-foot">
-                  <span class="co-hint"
+                  <label
+                    v-if="
+                      reviewing &&
+                      !singleReview &&
+                      draft &&
+                      !finalCut &&
+                      !pendingCut &&
+                      audioGuideAvailable
+                    "
+                    class="co-row co-gap co-keep-audio"
+                  >
+                    <input type="checkbox" v-model="reuseAudio" />
+                    <span
+                      >沿用初剪原声<small class="co-hint">{{
+                        reuseAudio
+                          ? "在原设备上按已确认的声音拍摄，保留对白与环境声。"
+                          : "重新生成声音，台词表现可能不同。"
+                      }}</small></span
+                    >
+                  </label>
+                  <span v-else class="co-hint"
                     >{{ autoRelease ? "已启用完成后自动释放算力。 " : ""
                     }}{{
-                      reviewing && draft
-                        ? "正式版保留分镜、台词和参考图，重新生成画面与声音。"
-                        : "视频由 Colab GPU 拍摄，首次使用需下载模型。"
+                      finalCut && reviewing
+                        ? "正式版已完成，可以在作品库查看。"
+                        : reviewing && draft
+                          ? "正式版保留分镜、台词和参考图，重新生成画面与声音。"
+                          : "视频由 Colab GPU 拍摄，首次使用需下载模型。"
                     }}</span
                   >
                   <button
@@ -2693,6 +3765,13 @@ const clock = (time: number) =>
                     {{ working ? "拍摄中" : "查看拍摄进度" }}
                   </button>
                   <button
+                    v-else-if="finalCut && result && version?.pass === 'final'"
+                    class="co-btn co-primary"
+                    @click="canDownload ? download() : go(1)"
+                  >
+                    {{ canDownload ? "保存正式版" : "返回分镜" }}
+                  </button>
+                  <button
                     v-else-if="finalCut"
                     class="co-btn co-primary"
                     @click="showVersion(finalCut)"
@@ -2718,7 +3797,7 @@ const clock = (time: number) =>
                 </div>
               </section>
               <div
-                v-if="!panel && p.step > 0 && s && !singleReview"
+                v-if="!panel && [1, 2].includes(p.step) && s && !singleReview"
                 class="co-stack co-drama-timeline"
               >
                 <div class="co-row co-between">
@@ -2774,7 +3853,13 @@ const clock = (time: number) =>
                     :aria-pressed="p.index === i"
                     @click="seek(i)"
                   >
-                    <span class="co-img" v-if="previewPhoto(sh)"
+                    <ColabOneDramaCastPreview
+                      v-if="ensemble(sh)"
+                      :shot="sh"
+                      :roles="p.roles"
+                      :photos="photos"
+                    />
+                    <span class="co-img" v-else-if="previewPhoto(sh)"
                       ><img :src="previewPhoto(sh)" alt=""
                     /></span>
                     <span class="co-title-frame" v-else

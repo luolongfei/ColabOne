@@ -15,7 +15,7 @@ from common.comfyui import (
 from server.comfyui import ColabOneComfyWorkflowStore
 from server.runtime import ColabOneTask
 from server.short_drama import (
-    ColabOneShortDramaRunner, colabone_h3_graph, colabone_h3_models,
+    ColabOneShortDramaRunner, colabone_h3_graph, colabone_h3_models, colabone_h3_progress,
 )
 
 
@@ -50,7 +50,7 @@ def test_model_manifest_and_joint_av_graph(memory):
         cast_image_names=["小夏", "小安"] * 4, camera_motion="缓推", continuity="右手持伞",
         dialogues=[{"speaker_name": "小夏", "text_primary": "好久不见。", "emotion_prompt": "轻声"}],
     )
-    for quality, steps, height in (("draft", 8, 480), ("final", 20, 768)):
+    for quality, steps, height in (("draft", 16, 480), ("final", 25, 768)):
         spec, media = colabone_short_drama_request(request([shot], quality, {"pipeline.ref": ids[0]}))
         assert media == set(ids)
         graph = colabone_h3_graph(spec, spec.shots[0], models, ids)
@@ -66,6 +66,90 @@ def test_model_manifest_and_joint_av_graph(memory):
         assert graph["11"]["inputs"]["samples"] == graph["12"]["inputs"]["samples"]
         assert graph["13"]["inputs"]["audio"] == ["12", 0]
         assert graph["14"]["class_type"] == "SaveVideo"
+
+
+def test_h3_same_actor_views_are_numbered_after_the_keyframes_and_scene():
+    media = ["input_id:" + str(i) * 32 for i in range(1, 10)]
+    raw = scene(
+        start_keyframe=media[0], end_keyframe=media[1], scene_image=media[2], cast_images=media[3:],
+        cast_image_names=["performer 10", "performer 2", "performer 1"] * 2,
+        cast_image_views=["portrait", "", "frontal portrait", "right profile portrait", "full body", "rear"],
+        visual_prompt="Performer 1 passes a key to performer 10. Performer 2 catches sight of the key.",
+        sfx_prompt="A metallic click.",
+        dialogues=[
+            {"speaker_name": "performer 1", "text_primary": "钥匙给你。"},
+            {"speaker_name": "performer 10", "text_primary": "Why?", "language": "en"},
+            {"speaker_name": "performer 1", "text_primary": "快！"},
+        ],
+    )
+    spec, _ = colabone_short_drama_request(request([raw], "final"))
+    shot = spec.shots[0]
+    graph = colabone_h3_graph(spec, shot, colabone_h3_models(81920), shot.media(), ref_image_size="max")
+    inputs = graph["5"]["inputs"]
+    assert inputs["ref_image_size"] == "max"
+    for i, key in enumerate(media):
+        src = inputs[f"ref_images.ref_image_{i}"]
+        assert graph[src[0]]["inputs"]["image"] == key
+        if i < 2:
+            assert graph[str(20 + i)]["inputs"]["image"] == src
+    prompt = inputs["prompt"]
+    assert [section.split(":")[0] for section in prompt.split("\n\n")] == [
+        "subject_definitions", "summary", "retention_analysis", "detailed_description",
+        "overall_soundscape", "non_diegetic_music",
+    ]
+    assert "[keyframe completion + reference generation]" in prompt
+    assert "<Picture 1> establishes the first frame" in prompt
+    assert "<Picture 2> establishes the last frame" in prompt
+    assert "<Picture 3> establishes the composition" in prompt
+    assert "<Picture 4> (portrait), <Picture 7> (right profile portrait)" in prompt
+    assert "<Picture 5>, <Picture 8> (full body)" in prompt
+    assert "<Picture 6> (frontal portrait), <Picture 9> (rear)" in prompt
+    assert "<Picture 10>" not in prompt
+    assert "<Subject 3> passes a key to <Subject 1>. <Subject 2> catches sight of the key." in prompt
+    assert prompt.count("<Subject 3> (S1)") == 2 and "(S3)" not in prompt
+    assert "<Subject 1> (S2) speaks, <d>[English] Why?</d>" in prompt
+    assert prompt.count("<d>[Chinese] 钥匙给你。</d>") == 1
+    assert "overall_soundscape: A metallic click." in prompt
+
+
+@pytest.mark.parametrize("views", [["frontal", "left"], ["x" * 81], ["<Subject 2>"], ["folder/actor.png"]])
+def test_cast_view_hints_cannot_drift_from_the_corresponding_photos(views):
+    raw = scene(cast_images=["input_id:" + "a" * 32], cast_image_names=["夏"], cast_image_views=views)
+    with pytest.raises(ValueError, match="定妆角度"):
+        colabone_short_drama_request(request([raw]))
+
+
+def test_text_only_uses_base_checkpoint_and_readable_sound_schedule():
+    from server.short_drama import _variant
+
+    for quality, lines, steps in [
+        ("draft", [], 8), ("draft", [{"speaker_name": "A", "text_primary": "早。"}], 12),
+        ("final", [], 20),
+    ]:
+        spec, _ = colabone_short_drama_request(request([scene(dialogues=lines)], quality))
+        shot = spec.shots[0]
+        assert _variant(shot) == "fl2va"
+        graph = colabone_h3_graph(spec, shot, colabone_h3_models(81920, _variant(shot)), [])
+        assert graph["5"]["class_type"] == "MiniMaxH3ImageToVideo"
+        prompt = graph["5"]["inputs"]["prompt"]
+        assert prompt.startswith("integrated_multimodal_description: [Shot 1]")
+        assert "<Picture" not in prompt and "<Subject" not in prompt and "retention_analysis" not in prompt
+        assert graph["8"]["inputs"]["steps"] == steps
+
+
+def test_ref_size_uses_available_headroom_without_changing_image_count():
+    from server.short_drama import _reference_size, _steps
+
+    raw = scene(cast_images=["input_id:" + str(i) * 32 for i in range(9)], cast_image_names=["夏"] * 9)
+    spec, _ = colabone_short_drama_request(request([raw]))
+    shot = spec.shots[0]
+    assert _steps("draft", shot) == 12
+    pixels = [1024 * 1536] * 9
+    assert _reference_size("final", shot, 81920, pixels) == "max"
+    assert _reference_size("final", shot, 22528, pixels) == "match"
+    assert _reference_size("draft", shot, 81920, pixels) == "match"
+    assert _reference_size("final", shot, 81920, [2048 * 2048] * 9) == "match"
+    assert _reference_size("final", shot.model_copy(update={"duration_seconds": 15}), 81920, pixels) == "match"
 
 
 def test_episode_rejects_invalid_or_unuploaded_media():
@@ -85,6 +169,21 @@ def test_episode_rejects_invalid_or_unuploaded_media():
     ]:
         with pytest.raises(ValueError):
             colabone_short_drama_request(request(shots))
+
+
+def test_drama_progress_weights_sampler_separately_from_many_image_loaders():
+    event = {"node_title": "MiniMaxH3ReferenceToVideo", "phase": "executing", "fraction": .96,
+             "step": 1, "max_steps": 1}
+    ref = colabone_h3_progress(event)
+    assert ref["step"] is None and ref["node_title"] == "处理参考画面"
+    sampler = {**event, "node_title": "SamplerCustomAdvanced"}
+    loading = colabone_h3_progress(sampler)
+    steps = [colabone_h3_progress({**sampler, "phase": "sampling", "step": i, "max_steps": 8})
+             for i in range(1, 9)]
+    assert ref["fraction"] < loading["fraction"] < steps[0]["fraction"] < .3
+    assert all(a["fraction"] < b["fraction"] for a, b in zip(steps, steps[1:]))
+    assert steps[-1]["fraction"] < colabone_h3_progress({"node_title": "VAEDecode"})["fraction"] < 1
+    assert colabone_h3_progress({"phase": "done"})["fraction"] == 1
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="offline ffmpeg binary required")
@@ -126,12 +225,21 @@ def test_real_assembly_cache_and_retake(tmp_path):
         req = request(shots, refs={"pipeline.image": uid})
         out = runner.run(task, {"id": req.workflow_id, "name": "短剧片场"}, req)
         assert task.outputs == out and out[0]["task_id"] == task.id
+        assert task.message == "480P 短剧制作完成 · 共 3 镜"
         rendered = store.outputs_dir / (out[0]["id"]+".mp4")
         check = subprocess.run([
             "ffmpeg", "-i", str(rendered), "-map", "0:v:0", "-map", "0:a:0",
+            "-vf", "select='eq(n,0)+eq(n,24)+eq(n,48)',showinfo",
             "-f", "null", "-",
         ], check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL)
-        assert "480x832" in check.stderr and "Duration: 00:00:04." in check.stderr
+        assert "480x832" in check.stderr and "Duration: 00:00:04.00" in check.stderr
+        assert [float(line.split("pts_time:")[1].split()[0])
+                for line in check.stderr.splitlines() if "pts_time:" in line] == [0, 1, 2]
+        pcm = subprocess.check_output([
+            "ffmpeg", "-loglevel", "error", "-i", str(rendered), "-map", "0:a:0",
+            "-ar", "48000", "-ac", "1", "-f", "s16le", "-",
+        ], stdin=subprocess.DEVNULL)
+        assert abs(len(pcm) // 2 - 4 * 48000) <= 1024
         shots[-1].update(seed=55, take=2)
     assert calls == [1, 3, 55]
     assert len(prepared[0]) == 5  # Both diffusion models, one text encoder and two VAEs.
@@ -176,6 +284,34 @@ def test_clip_cache_only_reclaims_generated_takes(tmp_path):
     assert not take.exists()
 
 
+@pytest.mark.parametrize("fit", [True, False])
+def test_legacy_text_only_take_is_eligible_for_audio_only(tmp_path, fit):
+    from server.short_drama import (
+        COLABONE_H3_REVISION, _approved_draft, _cached_clip, _legacy_prompt, _take_key, _variant,
+    )
+
+    spec, _ = colabone_short_drama_request(request([scene()], "final"))
+    shot = spec.shots[0]
+    memory = 81920
+    models = colabone_h3_models(memory, _variant(shot))
+    old = [
+        COLABONE_H3_REVISION, spec.project_id, "draft", spec.aspect_ratio,
+        [m["sha256"] for m in colabone_h3_models(memory, "ref2va")],
+        _legacy_prompt(spec, shot), "shot", 1, 1, 5, False, False, False, [],
+    ]
+    if fit:
+        old.append({"fit_frames": 124})
+    saved = _cached_clip(tmp_path, old)
+    saved.write_bytes(b"approved")
+    assert _approved_draft(tmp_path, spec, shot, models, [], memory) == saved
+    current = _cached_clip(tmp_path, _take_key(spec, shot, models, [], "draft"))
+    assert not current.exists()
+    current.write_bytes(b"latest")
+    assert _approved_draft(tmp_path, spec, shot, models, [], memory) == current
+    shot.seed = 2
+    assert _approved_draft(tmp_path, spec, shot, models, [], memory) is None
+
+
 @pytest.mark.parametrize("slots", [("start_keyframe",), ("end_keyframe",), ("start_keyframe", "end_keyframe")])
 @pytest.mark.parametrize("quality", ["draft", "final"])
 def test_native_keyframes_and_mixed_guides(slots, quality):
@@ -194,6 +330,13 @@ def test_native_keyframes_and_mixed_guides(slots, quality):
     assert "fl2va_pruned_bf16" in graph["1"]["inputs"]["unet_name"]
     assert graph["5"]["class_type"] == "MiniMaxH3ImageToVideo"
     params = graph["5"]["inputs"]
+    instruction, body = params["prompt"].split("\n\n", 1)
+    assert body.startswith("integrated_multimodal_description: [Shot 1]")
+    assert "retention_analysis" not in body
+    if "start_keyframe" in slots:
+        assert "0.00" in instruction and "Begin precisely at <Picture 1>" in body
+    if "end_keyframe" in slots:
+        assert "3.04" in instruction and f"Converge continuously on <Picture {len(slots)}>" in body
     for slot, field in [("start_keyframe", "first_frame"), ("end_keyframe", "last_frame")]:
         if slot in slots:
             assert graph[params[field][0]]["inputs"]["image"] == slot + ".png"
@@ -207,29 +350,36 @@ def test_native_keyframes_and_mixed_guides(slots, quality):
     assert _variant(shot) == "ref2va"
     graph = colabone_h3_graph(spec, shot, colabone_h3_models(22528), [*names, "actor.png"])
     assert graph["5"]["class_type"] == "MiniMaxH3ReferenceToVideo"
-    assert graph[graph["5"]["inputs"]["ref_images.ref_image_0"][0]]["inputs"]["image"] == "actor.png"
+    refs = graph["5"]["inputs"]
+    assert graph[refs[f"ref_images.ref_image_{len(slots)}"][0]]["inputs"]["image"] == "actor.png"
+    assert f"<Subject 1> is 林安, the same individual in <Picture {len(slots) + 1}>" in refs["prompt"]
     previous = ["5", 0]
     for i, slot in enumerate(slots):
         guide = graph[str(20 + i)]
         assert guide["class_type"] == "MiniMaxH3AddGuide"
         assert guide["inputs"]["positive"] == previous
-        assert guide["inputs"]["frame_idx"] == (0 if slot == "start_keyframe" else 71)
+        assert guide["inputs"]["frame_idx"] == (0 if slot == "start_keyframe" else 72)
         assert graph[guide["inputs"]["image"][0]]["inputs"]["image"] == names[i]
+        assert refs[f"ref_images.ref_image_{i}"] == guide["inputs"]["image"]
         previous = [str(20 + i), 0]
     assert graph["9"]["inputs"]["conditioning"] == previous
 
 
+@pytest.mark.parametrize("seconds,reference", [(1, False), (3, True), (4, True)])
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="offline ffmpeg binary required")
-def test_native_end_frame_survives_edit(tmp_path):
+def test_native_end_frame_survives_edit(tmp_path, seconds, reference):
     from server.short_drama import _edit_clip, _frames
-    spec, _ = colabone_short_drama_request(request([scene(duration_seconds=1, end_keyframe="input_id:" + "e"*32)]))
+    ref = "input_id:" + "e"*32
+    media = dict(cast_images=[ref], cast_image_names=["夏"]) if reference else dict(end_keyframe=ref)
+    spec, _ = colabone_short_drama_request(request([scene(duration_seconds=seconds, **media)]))
     shot = spec.shots[0]
     n = _frames(shot)
+    assert seconds * 24 <= n < seconds * 24 + 17
     src, dst = tmp_path / "raw.mp4", tmp_path / "edit.mp4"
     subprocess.run([
         "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
         f"color=black:s=48x80:r=24,drawbox=color=white:t=fill:enable='eq(n,{n-1})'",
-        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", str(n/24),
+        "-f", "lavfi", "-i", f"sine=frequency=570:r=48000,volume='if(gte(t,{n/24-0.25}),1,0)':eval=frame", "-t", str(n/24),
         "-c:v", "libx264", "-c:a", "aac", str(src),
     ], check=True, stdin=subprocess.DEVNULL)
     _edit_clip(ColabOneTask("comfyui_run"), "ffmpeg", src, dst, spec, shot)
@@ -237,7 +387,12 @@ def test_native_end_frame_survives_edit(tmp_path):
         "ffmpeg", "-loglevel", "error", "-i", str(dst), "-vf", "scale=1:1",
         "-pix_fmt", "gray", "-f", "rawvideo", "-",
     ], stdin=subprocess.DEVNULL)
-    assert len(frames) == 24 and frames[-1] > 245 and max(frames[:-1]) < 10
+    assert len(frames) == seconds * 24 and frames[-1] > 245 and max(frames[:-1]) < 10
+    tail = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-ss", str(seconds - 0.2), "-i", str(dst),
+        "-map", "0:a:0", "-ac", "1", "-f", "u8", "-",
+    ], stdin=subprocess.DEVNULL)
+    assert max(tail) > 132
 
 
 
@@ -248,6 +403,69 @@ def test_offscreen_speech_has_no_visible_role_references():
     )
     spec, _ = colabone_short_drama_request(request([raw]))
     graph = colabone_h3_graph(spec, spec.shots[0], colabone_h3_models(22528, "fl2va"), ["last.png"])
-    assert "speaks off screen" in graph["5"]["inputs"]["prompt"]
-    assert "等一下。" in graph["5"]["inputs"]["prompt"]
+    prompt = graph["5"]["inputs"]["prompt"]
+    assert "says in an off-screen voiceover: <d>[Chinese] 等一下。</d> while all visible lips remain closed." in prompt
     assert "first_frame" not in graph["5"]["inputs"]
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="offline ffmpeg binary required")
+def test_final_conditions_on_matching_draft_and_keeps_approved_sound(tmp_path):
+    """Use different sounds for the two passes to catch accidental final re-voicing."""
+    store = ColabOneComfyWorkflowStore(tmp_path)
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 32), color="green").save(buf, "PNG")
+    uid = store.save_input("frame.png", base64.b64encode(buf.getvalue()).decode())["id"]
+    inputs = tmp_path / "staged"
+    inputs.mkdir()
+    calls = []
+
+    def stage(filename, data):
+        (inputs / filename).write_bytes(data)
+        return filename
+
+    def execute(task, wf, graph, *, output_dir, **kwargs):
+        final = graph["5"]["inputs"]["width"] == 768
+        calls.append(final)
+        assert graph["5"]["inputs"]["ref_image_size"] == ("max" if final else "match")
+        assert graph["8"]["inputs"]["steps"] == (25 if final else 12)
+        if final:
+            assert graph["9"]["inputs"]["conditioning"] == ["16", 0]
+            assert graph["16"]["inputs"]["positive"] == ["21", 0]
+            assert graph["16"]["inputs"]["audio"] == ["15", 0]
+            assert graph["16"]["inputs"]["audio_vae"] == ["4", 0]
+            path = inputs / graph["15"]["inputs"]["audio"]
+            assert path.read_bytes().startswith(b"RIFF")
+        src = output_dir / "video.mp4"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=green:s=48x80:r=24",
+            "-f", "lavfi", "-i", "sine=frequency=" + ("990" if final else "230"),
+            "-t", "1.5", "-c:v", "libx264", "-c:a", "aac", str(src),
+        ], check=True, stdin=subprocess.DEVNULL)
+        return [{"path": str(src)}]
+
+    runner = ColabOneShortDramaRunner(SimpleNamespace(
+        store=store, runtime=SimpleNamespace(root=tmp_path, gpu_info=lambda: {"total_mib": 81920}),
+        ensure_template_ready=lambda *a, **kw: None, _stage_input_file=stage, io_in_dir=inputs,
+        _upload_input_file=lambda name, path: name, _execute_single_prompt=execute,
+    ))
+    ref = "input_id:" + uid
+    shot = scene(duration_seconds=1, start_keyframe=ref, end_keyframe=ref, cast_images=[ref], cast_image_names=["夏"])
+
+    def render(quality):
+        req = request([shot], quality)
+        if quality == "final":
+            spec = json.loads(req.overrides["pipeline.episode_json"])
+            req.overrides["pipeline.episode_json"] = json.dumps(dict(spec, reuse_draft_audio=True))
+        record, = runner.run(ColabOneTask("comfyui_run"), {"id": req.workflow_id, "name": "短剧片场"}, req)
+        return subprocess.check_output([
+            "ffmpeg", "-nostdin", "-v", "error", "-i", str(store.outputs_dir / (record["id"] + ".mp4")),
+            "-map", "0:a:0", "-f", "s16le", "-",
+        ], stdin=subprocess.DEVNULL)
+
+    initial = render("draft")
+    assert render("final") == initial
+    assert render("final") == initial and not list(inputs.iterdir())
+    shot["seed"] += 1
+    with pytest.raises(ValueError, match="初剪原声"):
+        render("final")
+    assert calls == [False, True]

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   colabOneDramaAddLine,
   colabOneDramaArrange,
+  colabOneDramaDirection,
   colabOneDramaInsert,
   colabOneDramaMatches,
   colabOneDramaParse,
@@ -11,6 +12,7 @@ import {
   colabOneDramaRemove,
   colabOneDramaShot,
   colabOneDramaSnapshot,
+  colabOneDramaSpeechSeconds,
 } from "./colabOneShortDrama";
 
 const roles = ["林安", "何夏", "周明"].map((name, i) => ({
@@ -21,6 +23,95 @@ const roles = ["林安", "何夏", "周明"].map((name, i) => ({
   photos: Array.from({ length: 12 }, (_, j) => i + "-" + j),
 }));
 describe("Short drama production", () => {
+  it("isolates dialogue from localized notes and always honors later edits", () => {
+    const p = colabOneDramaProject();
+    p.roles = roles;
+    const s = colabOneDramaShot();
+    s.cast = [roles[0].id];
+    s.desc = "深夜，她看向被风吹开的窗。";
+    s.lines = [
+      {
+        id: "line",
+        who: roles[0].id,
+        text: "你听见了吗？",
+        mood: "焦急",
+        keep: true,
+      },
+    ];
+    p.shots = [s];
+    const notes = {
+      action: "At night the camera tracks the woman turning to the window.",
+      ambience: "Wind outside.",
+      voices: ["Anxious and hushed."],
+    };
+    for (const invalid of [
+      { ...notes, voices: [] },
+      { ...notes, action: "深夜，她看向窗户。" },
+      { ...notes, action: "Speech <d>not a line</d>" },
+      { ...notes, ambience: "Rain.\nMore." },
+    ])
+      expect(colabOneDramaDirection(s, p, invalid)).toBeUndefined();
+    s.direction = colabOneDramaDirection(s, p, notes);
+    const render = () =>
+      colabOneDramaPayload(
+        p,
+        "draft",
+        (key) => key,
+        () => "",
+      );
+    const request = render();
+    expect(request.style).toBe("");
+    const shot = request.shots[0];
+    expect(shot.visual_prompt).toBe(notes.action);
+    expect(shot.sfx_prompt).toBe(notes.ambience);
+    expect(shot.dialogues[0].speaker_name).toBe(shot.cast_image_names[0]);
+    expect(shot.dialogues[0].emotion_prompt).toBe(notes.voices[0]);
+    expect(shot.dialogues[0].text_primary).toBe("你听见了吗？");
+    expect(JSON.stringify(request)).not.toContain("深夜");
+    s.camera = "高位俯视";
+    expect(render().shots[0].visual_prompt).toContain(s.desc);
+    expect(render().shots[0].camera_motion).toBe(s.camera);
+    s.camera = "固定";
+    s.lines[0].text = "谁在那里？";
+    expect(render().shots[0].dialogues[0].text_primary).toBe("谁在那里？");
+    expect(render().style).toBe(p.style);
+  });
+  it("does not narrate a pictured actor's profile or use it as a scene endpoint", () => {
+    const p = colabOneDramaProject();
+    p.roles = roles;
+    const sh = colabOneDramaShot("reaction");
+    sh.cast = [roles[0].id];
+    p.shots = [sh];
+    const [shot] = colabOneDramaPayload(
+      p,
+      "draft",
+      (id) => id,
+      () => "",
+    ).shots;
+    expect(shot.visual_prompt).toBe(sh.desc);
+    expect(shot.cast_images).toHaveLength(9);
+    expect(shot.start_keyframe).toBe("");
+    expect(shot.end_keyframe).toBeUndefined();
+    expect(shot.dialogues).toEqual([]);
+  });
+  it("estimates dialogue time and leaves room between turns", () => {
+    expect(colabOneDramaSpeechSeconds([{ text: "   " }])).toBe(0);
+    expect(colabOneDramaSpeechSeconds([{ text: "你那儿能看见海吗？" }])).toBe(
+      3,
+    );
+    expect(
+      colabOneDramaSpeechSeconds([
+        { text: "你那儿能看见海吗？" },
+        { text: "我在老地方，你在哪里？" },
+      ]),
+    ).toBeGreaterThan(4);
+    expect(
+      colabOneDramaSpeechSeconds([{ text: "Have you seen the sea?" }]),
+    ).toBe(3);
+    expect(
+      colabOneDramaSpeechSeconds([{ text: "等一下。".repeat(24) }]),
+    ).toBeGreaterThan(15);
+  });
   it("reserves the composition and rotates across every actor before repeating", () => {
     const sh = colabOneDramaShot();
     sh.cast = roles.map((r) => r.id);

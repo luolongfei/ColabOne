@@ -50,6 +50,7 @@ export async function colabOneUploadAnimeEpisodeMedia(
   }) => Promise<{ id?: string }>,
   isCurrent: () => boolean,
   prefix: "anime" | "drama" = "anime",
+  onProgress?: (done: number, total: number) => void,
 ): Promise<{
   cleanPayload: Record<string, unknown>;
   extraInputs: Record<string, string>;
@@ -90,7 +91,8 @@ export async function colabOneUploadAnimeEpisodeMedia(
     if (!match)
       throw new Error("分镜素材不是有效的 Base64 数据，请重新选择素材");
     const ext = animeMimeToExt(match[1], defaultExt);
-    const filename = `${filePrefix}_${uploadIndex + 1}.${ext}`;
+    const idx = uploadIndex++;
+    const filename = `${filePrefix}_${idx + 1}.${ext}`;
     const res = await upload({
       filename,
       data: match[2],
@@ -102,8 +104,6 @@ export async function colabOneUploadAnimeEpisodeMedia(
     if (!/^[a-f0-9]{32}$/.test(assetId)) {
       throw new Error(`远端上传分镜素材失败：${filename}`);
     }
-    const idx = uploadIndex;
-    uploadIndex += 1;
     let marker: string;
     if (idx < 32) {
       const slotKey = `pipeline.${prefix}_media_${idx}`;
@@ -114,6 +114,46 @@ export async function colabOneUploadAnimeEpisodeMedia(
     }
     dedup.set(trimmed, marker);
     return marker;
+  }
+
+  // Preload the unique images in small parallel batches. Slot IDs are reserved
+  // in shot order above, even when network responses arrive out of order.
+  if (prefix === "drama" && Array.isArray(cloned.shots)) {
+    const unique = new Set<string>();
+    for (const shot of cloned.shots) {
+      if (!shot || typeof shot !== "object") continue;
+      for (const url of [
+        shot.start_keyframe,
+        shot.end_keyframe,
+        shot.scene_image,
+        ...(Array.isArray(shot.cast_images) ? shot.cast_images : []),
+      ]) {
+        if (typeof url === "string" && url.trim().startsWith("data:"))
+          unique.add(url.trim());
+      }
+    }
+    const queue = unique.values();
+    let failed = false;
+    let done = 0;
+    async function worker() {
+      try {
+        while (!failed) {
+          const item = queue.next();
+          if (item.done) return;
+          await offloadIfDataUrl(item.value, "drama_reference", "png");
+          if (!failed) onProgress?.(++done, unique.size);
+        }
+      } catch (e) {
+        failed = true;
+        throw e;
+      }
+    }
+    if (unique.size) onProgress?.(0, unique.size);
+    const results = await Promise.allSettled(
+      Array.from({ length: Math.min(3, unique.size) }, worker),
+    );
+    for (const result of results)
+      if (result.status === "rejected") throw result.reason;
   }
 
   if (Array.isArray(cloned.scenes)) {

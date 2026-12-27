@@ -15238,6 +15238,17 @@ async function openShortDramaStudio(page: import("@playwright/test").Page) {
         req.action === "short_drama.create"
       ) {
         w.__calls.push(req);
+        if (req.payload.mode === "direction") {
+          const input = JSON.parse(req.payload.input);
+          return JSON.stringify({
+            direction: {
+              action:
+                "In the lobby, performer 1 turns toward the desk as the camera moves closer.",
+              ambience: "A single ticking clock.",
+              voices: input.dialogue.map(() => "Hushed and even."),
+            },
+          });
+        }
         if (req.payload.mode === "frames")
           return JSON.stringify({ desc: "风吹起落叶，镜头移向渐亮的路灯。" });
         const { cast } = JSON.parse(req.payload.input);
@@ -15303,7 +15314,9 @@ async function openShortDramaStudio(page: import("@playwright/test").Page) {
     .first();
   await card.click();
   const studio = page.getByTestId("short-drama-studio");
-  await expect(studio.getByText("谁来出演？")).toBeVisible();
+  await expect(
+    studio.getByRole("heading", { name: "选角与定妆" }),
+  ).toBeVisible();
   return { studio, card };
 }
 
@@ -15342,15 +15355,26 @@ test("Short Drama Studio opens on casting, arranges a pasted story, adds a line 
   await studio.getByText("拍一条试镜").click();
   await expect(studio.getByText("林安试镜").first()).toBeVisible();
   await studio.getByText("返回创作").click();
-  await studio.getByText("下一步，写剧情").click();
+  await studio.getByText("下一步，写剧本").click();
   const text = studio.getByLabel("整段剧情");
   await text.fill("林安和何夏在车站重逢，周明走过来。");
   await text.dispatchEvent("paste");
   await expect(studio.getByLabel("输入台词")).toHaveCount(2);
+  const lineup = studio.locator(".co-still .co-ensemble-member");
+  await expect(lineup).toHaveCount(3);
+  await expect(lineup.first().getByAltText("林安")).toBeVisible();
+  await expect(lineup.last()).toHaveText("周明");
+  await expect(studio.locator(".co-thumb .co-ensemble-member")).toHaveCount(3);
+  await studio.getByLabel("试演这一镜", { exact: true }).click();
+  await expect(
+    studio.locator(".co-drama-monitor .co-ensemble-member"),
+  ).toHaveCount(3);
+  await studio.getByRole("button", { name: "返回", exact: true }).click();
   await studio.getByRole("button", { name: "给周明加一句台词" }).click();
   await expect(studio.getByText("已添加")).toBeVisible();
   await expect(studio.getByLabel("输入台词").last()).toBeFocused();
   await page.keyboard.insertText("好久不见。");
+  await studio.getByText(/场景衔接 · 首尾帧/).click();
   const chooseEnd = page.waitForEvent("filechooser");
   await studio.getByRole("button", { name: "上传尾帧" }).click();
   await (
@@ -15364,6 +15388,7 @@ test("Short Drama Studio opens on casting, arranges a pasted story, adds a line 
     ),
   });
   await studio.getByRole("button", { name: "角色不出镜" }).click();
+  await expect(lineup).toHaveCount(0);
   await expect(studio.getByText("保留画外音，不带入角色照片。")).toBeVisible();
   await expect(studio.getByLabel("输入台词").last()).toHaveValue("好久不见。");
   await studio.getByLabel("在第 1 镜第 1 句后插入").click();
@@ -15491,6 +15516,7 @@ test("Short Drama Studio starts from frames alone and keeps both endpoints throu
     .toBeLessThanOrEqual(1);
   await page.setViewportSize({ width: 1280, height: 850 });
   await studio.getByRole("button", { name: "加一镜", exact: true }).click();
+  await studio.getByText(/场景衔接 · 首尾帧/).click();
   await studio.getByText("用上镜尾帧接拍").click();
   await expect(first).toHaveAttribute("src", end!);
   await studio.getByRole("button", { name: "生成初剪" }).click();
@@ -15509,4 +15535,401 @@ test("Short Drama Studio starts from frames alone and keeps both endpoints throu
   );
   expect(episode.shots[1].end_keyframe).toBeUndefined();
   expect(JSON.stringify(episode)).not.toContain("base64");
+});
+
+test("Short Drama Studio uses costumes for identity only and keeps the approved voices", async ({
+  page,
+}, testInfo) => {
+  const { studio, card } = await openShortDramaStudio(page);
+  await page.evaluate(() =>
+    (window as any).__state.runtime.capabilities.push(
+      "comfyui_short_drama_audio_guide",
+    ),
+  );
+  const root = testInfo.outputPath("library");
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  for (const name of ["小米", "小安"]) {
+    fs.mkdirSync(root + "/" + name + "/造型", { recursive: true });
+    fs.writeFileSync(
+      root + "/" + name + "/profile.json",
+      JSON.stringify({ name, notes: "侦探", cover: "造型/选定肖像.png" }),
+    );
+    for (const n of ["选定肖像", "全身造型", "侧面"])
+      fs.writeFileSync(root + "/" + name + "/造型/" + n + ".png", png);
+  }
+  const choose = page.waitForEvent("filechooser");
+  await studio.getByRole("button", { name: "导入定妆文件夹" }).click();
+  await (await choose).setFiles(root);
+  await expect(studio.getByText("3 张参考图")).toHaveCount(2);
+  await studio.getByText("下一步，写剧本").click();
+  await studio.getByLabel("整段剧情").fill("小米：你迟到了！\n\n小安：是吗？");
+  await studio.getByText("按原文分镜").click();
+  await expect(studio.getByLabel("首尾帧", { exact: true })).toBeHidden();
+  await expect(studio.getByLabel("输入台词").first()).toHaveValue("你迟到了！");
+  await studio.getByLabel("关闭短剧片场").click();
+  await card.click();
+  await studio.getByRole("button", { name: "生成初剪" }).click();
+  await expect(
+    studio.getByRole("checkbox", { name: /沿用初剪原声/ }),
+  ).toBeChecked();
+  await studio.getByText(/确认初剪，制作正式版/).click();
+  await expect(studio.getByText("已加入拍摄队列")).toBeVisible();
+  const calls = await page.evaluate(() =>
+    (window as any).__calls
+      .filter((x: any) => x.action === "comfyui.run")
+      .map((x: any) =>
+        JSON.parse(x.payload.overrides["pipeline.episode_json"]),
+      ),
+  );
+  for (const shot of calls[0].shots) {
+    expect(shot.cast_images).toHaveLength(3);
+    expect(shot.start_keyframe).toBeFalsy();
+    expect(shot.end_keyframe).toBeUndefined();
+    expect(shot.scene_image).toBeUndefined();
+  }
+  expect(calls[0].reuse_draft_audio).toBeUndefined();
+  expect(calls[1].reuse_draft_audio).toBe(true);
+  expect(calls[1].shots).toEqual(calls[0].shots);
+});
+
+test("Short Drama Studio previews a new costume for an existing actor and can undo the update", async ({
+  page,
+}, testInfo) => {
+  const { studio, card } = await openShortDramaStudio(page);
+  const root = testInfo.outputPath("wardrobe");
+  fs.mkdirSync(root, { recursive: true });
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  function wardrobe(intro: string) {
+    fs.writeFileSync(
+      root + "/profile.json",
+      JSON.stringify({ name: "小米", notes: intro }),
+    );
+  }
+  const enter = async () => {
+    const choose = page.waitForEvent("filechooser");
+    await studio.getByRole("button", { name: "导入定妆文件夹" }).click();
+    await (await choose).setFiles(root);
+  };
+  wardrobe("穿白衣");
+  fs.writeFileSync(root + "/肖像.png", png);
+  await enter();
+  await expect(studio.getByText("1 张参考图")).toBeVisible();
+  await studio.getByText("下一步，写剧本").click();
+  await studio.getByLabel("整段剧情").fill("小米：我在等你。");
+  await studio.getByText("按原文分镜").click();
+  await studio.getByRole("button", { name: "选角定妆", exact: true }).click();
+  wardrobe("穿蓝衣");
+  fs.writeFileSync(root + "/侧脸.png", png);
+  await enter();
+  await expect(studio.getByAltText("小米新定妆")).toBeVisible();
+  await studio.getByRole("button", { name: "取消导入" }).click();
+  await expect(studio.getByText("1 张参考图")).toBeVisible();
+  await enter();
+  await studio.getByRole("checkbox", { name: /小传与妆造/ }).uncheck();
+  await expect(studio.getByText("穿白衣")).toBeVisible();
+  await studio.getByText("使用新定妆").click();
+  await expect(studio.getByText("2 张参考图")).toBeVisible();
+  await studio.getByLabel("撤销上次修改").click();
+  await expect(studio.getByText("1 张参考图")).toBeVisible();
+  await studio.getByRole("button", { name: "角色库", exact: true }).click();
+  await expect(studio.locator(".co-gallery-thumb")).toHaveCount(1);
+  await studio.getByText("返回", { exact: true }).click();
+  await enter();
+  await studio.getByText("使用新定妆").click();
+  await expect(studio.getByText("穿蓝衣")).toBeVisible();
+  await enter();
+  await expect(studio.getByText("本剧已在使用这些定妆照")).toBeVisible();
+  // Reuse the actor in another production, then opt into its new photos here.
+  await studio.locator(".co-project").click();
+  await studio.getByText("新建空白短剧").click();
+  await studio.getByRole("button", { name: "角色库", exact: true }).click();
+  await studio.getByText("加入本剧", { exact: true }).click();
+  await studio.getByText("返回", { exact: true }).click();
+  wardrobe("穿灰衣");
+  fs.writeFileSync(root + "/背面.png", png);
+  await enter();
+  await studio.getByText("使用新定妆").click();
+  await studio.locator(".co-project").click();
+  await studio.locator(".co-version").click();
+  await expect(studio.getByText("2 张参考图")).toBeVisible();
+  await studio.getByRole("button", { name: "角色库", exact: true }).click();
+  await studio.getByText("更新本剧定妆").click();
+  await expect(
+    studio.getByRole("checkbox", { name: /小传与妆造/ }),
+  ).not.toBeChecked();
+  await studio.getByText("使用新定妆").click();
+  await expect(studio.getByText("穿蓝衣")).toBeVisible();
+  await studio.getByLabel("关闭短剧片场").click();
+  await card.click();
+  await expect(studio.locator(".co-actor")).toHaveCount(1);
+  await expect(studio.getByText("3 张参考图")).toBeVisible();
+  await studio.getByText("返回分镜").click();
+  await expect(studio.getByLabel("输入台词")).toHaveValue("我在等你。");
+  await studio.getByRole("button", { name: "生成初剪" }).click();
+  await expect(studio.getByText(/确认初剪，制作正式版/)).toBeVisible();
+  const shot = await page.evaluate(
+    () =>
+      JSON.parse(
+        (window as any).__calls.find((r: any) => r.action === "comfyui.run")
+          .payload.overrides["pipeline.episode_json"],
+      ).shots[0],
+  );
+  expect(shot.cast_image_names).toEqual(["小米", "小米", "小米"]);
+  expect(shot.visual_prompt).toContain("穿蓝衣");
+  expect(shot.visual_prompt).not.toContain("穿白衣");
+  expect(shot.start_keyframe).toBeFalsy();
+  expect(shot.end_keyframe).toBeUndefined();
+});
+
+test("Short Drama Studio links the casting gallery, scene script, H3 instructions, shot log and approved take", async ({
+  page,
+}, testInfo) => {
+  const { studio } = await openShortDramaStudio(page);
+  await page.evaluate(() =>
+    (window as any).__state.runtime.capabilities.push(
+      "comfyui_short_drama_views",
+    ),
+  );
+  const root = testInfo.outputPath("costumes");
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  for (const name of ["安宁", "林冬"]) {
+    const base = root + "/" + name;
+    for (const folder of ["01-头部环绕", "02-全身环绕"]) {
+      fs.mkdirSync(base + "/" + folder, { recursive: true });
+      for (const view of ["01-正面", "02-左侧90度", "03-正背"])
+        fs.writeFileSync(base + "/" + folder + "/" + view + ".png", png);
+    }
+    fs.writeFileSync(
+      base + "/profile.json",
+      JSON.stringify({ name, cover: "01-头部环绕/01-正面.png" }),
+    );
+  }
+  const click = (name: string) =>
+    studio.getByRole("button", { name, exact: true }).click();
+  const chooser = page.waitForEvent("filechooser");
+  await click("导入定妆文件夹");
+  await (await chooser).setFiles(root);
+  await click("查看安宁的全部定妆照");
+  await expect(studio.locator(".co-gallery-thumb")).toHaveCount(6);
+  await click("头部环绕 3");
+  await expect(studio.locator(".co-gallery-thumb")).toHaveCount(3);
+  await studio.getByLabel("筛选定妆照").fill("正面");
+  await expect(studio.locator(".co-gallery-thumb")).toHaveCount(1);
+  await click("完成选择");
+  await click("剧本对白");
+  await studio
+    .getByLabel("整段剧情")
+    .fill("内景 · 大堂 · 夜\n安宁走向柜台。林冬在等她。\n安宁：来了。");
+  await click("按原文分镜");
+  await expect(studio.getByLabel("场次与地点")).toHaveValue("内景 · 大堂 · 夜");
+  await click("调整本镜");
+  await studio.getByLabel("构图", { exact: true }).fill("过肩镜头");
+  await studio.getByLabel("焦点控制", { exact: true }).fill("前景移至后景");
+  await studio.getByLabel("人物调度", { exact: true }).fill("林冬立于门前");
+  await click("完成调整");
+  await click("摄影设计");
+  await studio.getByLabel("搜索摄影技法").fill("dolly in");
+  await studio
+    .getByLabel("摄影技法库")
+    .getByRole("button", { name: /^推轨/ })
+    .click();
+  await studio
+    .locator(".co-shot-right")
+    .getByRole("button", { name: /张参考图/ })
+    .click();
+  await studio
+    .locator(".co-gallery-person")
+    .filter({ hasText: "安宁" })
+    .click();
+  await click("安宁 头部环绕 / 左侧90度");
+  await click("优先这张，自动补齐");
+  await expect(studio.locator(".co-refs img[alt='安宁']")).toHaveCount(4);
+  await click("指定安宁 头部环绕 / 左侧90度");
+  await expect(studio.locator(".co-refs img[alt='安宁']")).toHaveCount(1);
+  await click("指定安宁 头部环绕 / 正面");
+  await expect(studio.locator(".co-refs img[alt='安宁']")).toHaveCount(2);
+  await click("完成");
+  await click("剧本对白");
+  await studio.getByLabel("输入台词").fill("你来了。");
+  await click("场记单");
+  await studio.getByText(/补全 H3 指令/).click();
+  await expect(studio.getByText("H3 拍摄指令已就绪")).toBeVisible();
+  const data = await page.evaluate(() =>
+    JSON.parse(
+      (window as any).__calls.find((c: any) => c.payload?.mode === "direction")
+        .payload.input,
+    ),
+  );
+  expect(data.setup).toMatchObject({
+    composition: "过肩镜头",
+    focus: "前景移至后景",
+    blocking: "林冬立于门前",
+  });
+  expect(data.camera).toContain("沿光轴");
+  const speaker = data.cast.find((r: any) => r.name === "安宁").alias;
+  expect(data.references.slice(0, 3).map((r: any) => r.alias)).toEqual([
+    "performer 1",
+    "performer 2",
+    speaker,
+  ]);
+  expect(JSON.stringify(data)).not.toContain("base64");
+  await click("添加备注");
+  await studio.getByLabel("场记备注").fill("注意眼神接戏");
+  await studio
+    .locator(".co-take-review")
+    .getByText("待重拍", { exact: true })
+    .click();
+  const event = page.waitForEvent("download");
+  await click("导出场记单");
+  const csv = fs.readFileSync((await (await event).path())!, "utf8");
+  for (const text of [
+    "内景 · 大堂 · 夜",
+    "注意眼神接戏",
+    "待重拍",
+    "左侧90度",
+    "你来了。",
+  ])
+    expect(csv).toContain(text);
+  await click("编辑分镜");
+  await click("生成初剪");
+  await expect(studio.getByText(/确认初剪，制作正式版/)).toBeVisible();
+  await studio
+    .locator(".co-take-review")
+    .getByText("选用", { exact: true })
+    .click();
+  await studio.getByText(/确认初剪，制作正式版/).click();
+  await expect(studio.getByText("已加入拍摄队列")).toBeVisible();
+  const submitted = await page.evaluate(() =>
+    (window as any).__calls
+      .filter((c: any) => c.action === "comfyui.run")
+      .map(
+        (c: any) =>
+          JSON.parse(c.payload.overrides["pipeline.episode_json"]).shots[0],
+      ),
+  );
+  expect(submitted).toHaveLength(2);
+  expect(submitted[0]).toEqual(submitted[1]);
+  expect(
+    submitted[0].cast_image_views[
+      submitted[0].cast_image_names.indexOf(speaker)
+    ],
+  ).toBe("left profile portrait");
+  expect(submitted[0].dialogues[0].text_primary).toBe("你来了。");
+  expect(submitted[0].visual_prompt).toContain("performer 1");
+  expect(submitted[0].start_keyframe).toBeFalsy();
+  expect(JSON.stringify(submitted)).not.toContain("注意眼神接戏");
+});
+
+test("Short Drama Studio restores portable projects independently and suggests extra dialogue time", async ({
+  page,
+}, testInfo) => {
+  const { studio } = await openShortDramaStudio(page);
+  await studio.getByRole("button", { name: "添加角色", exact: true }).click();
+  await studio.getByLabel("角色名", { exact: true }).fill("小叶");
+  await studio.getByText("保存并加入本剧").click();
+  await studio.getByText("下一步，写剧本").click();
+  const first = "楼下的猫说它没有吃过我的鱼，嘴里却叼着一根鱼刺。";
+  const story = "小叶：鱼呢？\n\n小叶：你说我能信它吗？";
+  await studio.getByLabel("整段剧情").fill(story);
+  await studio.getByText("按原文分镜").click();
+  await studio.getByLabel("输入台词").fill(first);
+  await studio.getByRole("button", { name: /延长到/ }).click();
+  await expect(studio.getByText(/这段对白约需/)).toHaveCount(0);
+  await studio.getByLabel("编辑整段剧情").click();
+  await expect(studio.getByLabel("整段剧情", { exact: true })).toHaveValue(
+    story,
+  );
+  await studio.getByText("收起剧情").click();
+  await studio.getByText("下一镜", { exact: true }).click();
+  await expect(studio.getByLabel("输入台词")).toHaveValue("你说我能信它吗？");
+  await studio.getByText("上一镜", { exact: true }).click();
+  await studio.locator(".co-project").click();
+  const saved = page.waitForEvent("download");
+  await studio.getByText("导出工程").click();
+  const file = testInfo.outputPath("story.colabone.json");
+  await (await saved).saveAs(file);
+  const data = JSON.parse(fs.readFileSync(file, "utf8"));
+  expect(data.plan.shots[0].seconds).toBeGreaterThan(5);
+  expect(data.plan.shots[1].seconds).toBe(5);
+  expect(data.plan.shots[0].lines[0].text).toBe(first);
+  const output = "a".repeat(32);
+  data.links = { draft: output };
+  fs.writeFileSync(file, JSON.stringify(data));
+  await page.evaluate((id) => {
+    (window as any).__state.comfy_outputs.unshift({
+      id,
+      task_id: "restored-draft",
+      workflow_id: "short-drama-h3",
+      kind: "video",
+      extension: "mp4",
+      filename: "rough.mp4",
+      size: 256,
+      created_at: Date.now() / 1000,
+      storage: "runtime",
+    });
+  }, output);
+  const choose = page.waitForEvent("filechooser");
+  await studio.getByText("打开工程").click();
+  await (await choose).setFiles(file);
+  await expect(studio.getByLabel("输入台词")).toHaveValue(first);
+  await expect(studio.getByText("查看初剪", { exact: true })).toBeVisible();
+  await studio.getByLabel("输入台词").fill("副本修改");
+  await expect(studio.getByText("生成初剪", { exact: true })).toBeVisible();
+  await studio.locator(".co-project").click();
+  await studio.locator(".co-version").last().click();
+  await expect(studio.getByLabel("输入台词")).toHaveValue(first);
+});
+
+test("Short Drama Studio applies camera choices to the render, suggests a whole sequence and undoes without changing the script", async ({
+  page,
+}) => {
+  const { studio, card } = await openShortDramaStudio(page);
+  await studio.getByText("先写剧情或传首尾帧").click();
+  await studio.getByText("自动设计镜头").click();
+  const story = "窗外，云影缓缓移动，天亮了。\n\n门口的纸条上落了一滴雨。";
+  await studio.getByLabel("整段剧情").fill(story);
+  await studio.getByText("按原文分镜").click();
+  await expect(studio.getByText(/远景 · 延时摄影/)).toBeVisible();
+  await studio.getByText("摄影设计", { exact: true }).click();
+  const bank = studio.getByLabel("摄影技法库");
+  await bank.getByText("视点与构图").click();
+  await bank.getByRole("button", { name: /物件主观镜头/ }).click();
+  await expect(studio.getByText(/远景 · 物件主观镜头/)).toBeVisible();
+  await studio.getByText("摄影设计", { exact: true }).click();
+  await bank.getByText("全片设计").click();
+  await bank.getByText("应用到 2 镜").click();
+  await expect(studio.getByText(/远景 · 延时摄影/)).toBeVisible();
+  await studio.getByLabel("撤销上次修改").click();
+  await expect(studio.getByText(/远景 · 物件主观镜头/)).toBeVisible();
+  await studio.getByLabel("关闭短剧片场").click();
+  await card.click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await studio.getByText("摄影设计", { exact: true }).click();
+  await expect(
+    bank.getByRole("button", { name: /物件主观镜头/ }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect
+    .poll(() => studio.evaluate((el) => el.scrollWidth - el.clientWidth))
+    .toBeLessThanOrEqual(1);
+  await bank.getByLabel("收起摄影设计").click();
+  await studio.getByRole("button", { name: "生成初剪" }).click();
+  await expect(studio.getByText(/确认初剪，制作正式版/)).toBeVisible();
+  const episode = await page.evaluate(() =>
+    JSON.parse(
+      (window as any).__calls.find((r: any) => r.action === "comfyui.run")
+        .payload.overrides["pipeline.episode_json"],
+    ),
+  );
+  expect(episode.shots[0].camera_motion).toContain("关键物件边缘");
+  expect(episode.shots[0].visual_prompt).toContain(story.split("\n")[0]);
+  expect(episode.shots[1].camera_motion).toContain("焦点");
 });

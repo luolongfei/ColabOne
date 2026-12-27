@@ -22,7 +22,11 @@ func TestColabOneShortDramaDirector(t *testing.T) {
 			return
 		}
 		if r.URL.Path != "/v1/chat/completions" || req.Model != "local-model" || len(req.Messages) != 2 ||
-			!strings.Contains(req.Messages[0].Content, "场记") || req.Messages[1].Content != input {
+			!strings.Contains(req.Messages[0].Content, "场记") || !strings.Contains(req.Messages[0].Content, "每句只说一次") ||
+			!strings.Contains(req.Messages[0].Content, `"direction"`) || !strings.Contains(req.Messages[0].Content, "对白原文或翻译") ||
+			!strings.Contains(req.Messages[0].Content, "5 至 15 秒") || !strings.Contains(req.Messages[0].Content, "画面里没有台词的角色") ||
+			!strings.Contains(req.Messages[0].Content, "全剧编号固定") || !strings.Contains(req.Messages[0].Content, "人物走位") ||
+			req.Messages[1].Content != input {
 			t.Errorf("unexpected director request: %+v", req)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -58,6 +62,58 @@ func TestColabOneShortDramaDirector(t *testing.T) {
 	}
 }
 
+func TestColabOneShortDramaSingleDirection(t *testing.T) {
+	input := `{"description":"前台亮起灯。","camera":"推轨","seconds":7,"cast":[],"dialogue":[]}`
+	for _, missing := range []bool{false, true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Messages []struct{ Role, Content string }
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 2 ||
+				req.Messages[1].Role != "user" || req.Messages[1].Content != input {
+				t.Errorf("expected text-only single shot: %+v", req)
+				return
+			}
+			for _, want := range []string{"禁止改写剧情", "350 至 500", "定妆只约束人物", "起幅", "对白原文或翻译", "offscreen"} {
+				if !strings.Contains(req.Messages[0].Content, want) {
+					t.Errorf("missing single shot direction constraint %q", want)
+				}
+			}
+			content := `{"desc":"误改原文","lines":[{"text":"误加台词"}],"direction":{"source":"stale","action":"The desk lamp glows.","ambience":"An electric hum.","voices":[]}}`
+			if missing {
+				content = `{"desc":"无拍摄指令"}`
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{
+				"message": map[string]string{"content": content},
+			}}})
+		}))
+		vault := NewColabOneMemoryVault()
+		if err := vault.Set(aiProvidersVaultKeyForScope(""), map[string]any{
+			"openai": map[string]any{"base_url": srv.URL + "/v1", "text_model": "local-model"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ctrl := &ColabOneController{directory: t.TempDir(), vault: vault}
+		res, err := ctrl.handleShortDramaCreate(context.Background(), map[string]any{
+			"provider": "openai", "mode": "direction", "input": input,
+			"frames": map[string]any{"first": "ignore-this"}, "images": []any{"ignore-this"},
+		})
+		srv.Close()
+		if missing {
+			if err == nil {
+				t.Fatal("ignored missing shot direction")
+			}
+			continue
+		}
+		result := asMap(res)
+		notes := asMap(result["direction"])
+		if err != nil || len(result) != 1 || len(notes) != 3 || notes["action"] != "The desk lamp glows." ||
+			notes["ambience"] != "An electric hum." || notes["voices"] == nil {
+			t.Fatalf("unexpected direction: %v, %v", res, err)
+		}
+	}
+}
+
 func TestColabOneShortDramaFrameInference(t *testing.T) {
 	pic := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 	for _, sample := range []struct {
@@ -74,6 +130,11 @@ func TestColabOneShortDramaFrameInference(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 2 {
 				t.Errorf("invalid request: %v", err)
 				return
+			}
+			var system string
+			if json.Unmarshal(req.Messages[0].Content, &system) != nil || !strings.Contains(system, "每句只说一次") ||
+				!strings.Contains(system, "连续可见的中间变化") || !strings.Contains(system, "保留中文 desc") {
+				t.Error("missing timing, keyframe or direction instructions for frame inference")
 			}
 			var parts []struct {
 				Type, Text string

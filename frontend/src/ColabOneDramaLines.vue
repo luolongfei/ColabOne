@@ -11,6 +11,7 @@ import {
 import ColabOneDramaInsert from "./ColabOneDramaInsert.vue";
 import {
   colabOneDramaAddLine,
+  colabOneDramaSpeechSeconds,
   type ColabOneDramaRole,
   type ColabOneDramaShot,
   type ColabOneDramaKind,
@@ -32,6 +33,9 @@ const options = computed(() =>
   props.roles.map((r) => ({ value: r.id, label: r.name })),
 );
 const added = ref("");
+const speechSeconds = computed(() =>
+  colabOneDramaSpeechSeconds(props.shot.lines),
+);
 const avatar = (id: string) =>
   props.photos[props.roles.find((r) => r.id === id)?.photos[0] || ""];
 async function speak(who: string, position?: number) {
@@ -151,6 +155,26 @@ async function speak(who: string, position?: number) {
       <p v-if="!shot.lines.length" class="co-quiet-beat">
         这一镜没有台词，保留环境声。
       </p>
+      <div
+        v-else-if="speechSeconds > shot.seconds"
+        class="co-row co-between co-speech-time"
+      >
+        <span
+          >这段对白约需 {{ speechSeconds }} 秒，当前只有
+          {{ shot.seconds }} 秒。</span
+        >
+        <button
+          v-if="!shot.locked && speechSeconds <= 15"
+          class="co-btn co-small"
+          @click="
+            emit('checkpoint');
+            shot.seconds = speechSeconds;
+          "
+        >
+          延长到 {{ speechSeconds }} 秒
+        </button>
+        <span v-else-if="speechSeconds > 15">建议拆成两镜或缩短台词。</span>
+      </div>
     </template>
   </fieldset>
   <ColabOneDramaInsert

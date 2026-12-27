@@ -1462,6 +1462,7 @@ class ColabOneShortDramaShot(BaseModel):
     offscreen: bool = False
     cast_images: list[str] = Field(default_factory=list, max_length=9)
     cast_image_names: list[str] = Field(default_factory=list, max_length=9)
+    cast_image_views: list[str] = Field(default_factory=list, max_length=9)
     dialogues: list[ColabOneShortDramaLine] = Field(default_factory=list, max_length=8)
 
     def media(self) -> list[str]:
@@ -1481,6 +1482,11 @@ class ColabOneShortDramaShot(BaseModel):
             not name.strip() or len(name) > 120 for name in self.cast_image_names
         ):
             raise ValueError("角色名与参考图必须逐张对应")
+        if self.cast_image_views and (
+            len(self.cast_image_views) != len(self.cast_images)
+            or any(not re.fullmatch(r"[A-Za-z0-9 .,()-]{0,80}", view) for view in self.cast_image_views)
+        ):
+            raise ValueError("定妆角度须与角色照片逐张对应，每张最多 80 个英文字符")
         return self
 
 
@@ -1489,12 +1495,15 @@ class ColabOneShortDramaSpec(BaseModel):
     project_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     title: str = Field(min_length=1, max_length=120)
     quality: Literal["draft", "final"]
+    reuse_draft_audio: bool = False
     aspect_ratio: Literal["16:9", "9:16"] = "9:16"
     style: str = Field(default="", max_length=400)
     shots: list[ColabOneShortDramaShot] = Field(min_length=1, max_length=64)
 
     @model_validator(mode="after")
     def check_shots(self) -> ColabOneShortDramaSpec:
+        if self.reuse_draft_audio and self.quality != "final":
+            raise ValueError("仅正式版可以沿用初剪原声")
         if len({shot.shot_id for shot in self.shots}) != len(self.shots):
             raise ValueError("短剧镜头编号重复")
         return self
