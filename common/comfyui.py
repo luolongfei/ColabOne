@@ -1503,6 +1503,36 @@ class ColabOneShortDramaShot(BaseModel):
         return self
 
 
+class ColabOneDramaMusicCue(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True)
+    # One-based cuts let short retakes reuse the music design without absolute timestamps.
+    start: int = Field(strict=True, ge=1, le=64)
+    mood: Literal["tender", "suspense", "action", "relief", "playful", "somber", "wonder", "neutral", "silence"]
+    intensity: int = Field(strict=True, ge=1, le=5)
+    brief: str = Field(default="", max_length=200)
+
+
+class ColabOneDramaScore(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    mode: Literal["auto", "off"]
+    cues: list[ColabOneDramaMusicCue] = Field(default_factory=list, max_length=64)
+    remix_only: StrictBool = False
+
+    @model_validator(mode="after")
+    def check_cues(self) -> ColabOneDramaScore:
+        if self.mode == "off":
+            if self.cues:
+                raise ValueError("仅原声模式不应携带配乐段落")
+            return self
+        if not self.cues or self.cues[0].start != 1 or any(
+            a.start >= b.start for a, b in zip(self.cues, self.cues[1:])
+        ):
+            raise ValueError("自动配乐需从第 1 镜开始，后续段落须按镜头顺序排列")
+        if all(c.mood == "silence" for c in self.cues):
+            raise ValueError("请为至少一个段落选择配乐，或改用仅原声")
+        return self
+
+
 class ColabOneShortDramaSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True)
     project_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
@@ -1511,12 +1541,19 @@ class ColabOneShortDramaSpec(BaseModel):
     delivery: Literal["", "sr1080", "h3_1080"] = ""
     h3_confirmed: StrictBool = False
     reuse_draft_audio: bool = False
+    # Absent on legacy clients and dry auditions. Whole-film clients send the director's plan.
+    score: ColabOneDramaScore | None = None
     aspect_ratio: Literal["16:9", "9:16"] = "9:16"
     style: str = Field(default="", max_length=400)
     shots: list[ColabOneShortDramaShot] = Field(min_length=1, max_length=64)
 
     @model_validator(mode="after")
     def check_shots(self) -> ColabOneShortDramaSpec:
+        if self.score:
+            if self.score.cues and self.score.cues[-1].start > len(self.shots):
+                raise ValueError("配乐段落超出了分镜范围")
+            if self.score.remix_only and self.delivery == "h3_1080":
+                raise ValueError("仅混音不会提交官方付费再生成，请使用初剪或 Colab 正式版")
         if self.delivery and self.quality != "final":
             raise ValueError("仅正式版可输出 1080P")
         if self.h3_confirmed != (self.delivery == "h3_1080"):

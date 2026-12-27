@@ -353,6 +353,8 @@ export type ColabOneWorkflowOutputExtension =
   | "mp3"
   | "flac";
 export interface ColabOneOutputRunConfig {
+  score_mode?: "off" | "auto";
+  reuse_draft_audio?: boolean;
   schema_version: number;
   workflow_id: string;
   workflow_name?: string;

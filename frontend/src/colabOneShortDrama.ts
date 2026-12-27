@@ -1,4 +1,9 @@
 import {
+  colabOneDramaMusic,
+  type ColabOneDramaMusic,
+  type ColabOneDramaMusicCue,
+} from "./colabOneDramaMusic";
+import {
   colabOneDramaAutoViews,
   colabOneDramaViewHint,
 } from "./colabOneDramaViews";
@@ -75,6 +80,7 @@ export interface ColabOneDramaShot {
   scene: string;
   continuity: string;
   sound: string;
+  music?: ColabOneDramaMusic;
   image: string;
   firstFrame?: string;
   lastFrame?: string;
@@ -103,6 +109,7 @@ export interface ColabOneDramaPlan {
   format: "16:9" | "9:16";
   style: string;
   autoCamera?: boolean;
+  scoreMode?: "auto" | "off";
   roles: ColabOneDramaRole[];
   shots: ColabOneDramaShot[];
 }
@@ -110,7 +117,19 @@ export type ColabOneDramaPass = "draft" | "final" | "trial" | "audition";
 // The original 768P pass keeps the portable "final" key. Delivery belongs
 // to a take, never to the shot plan used for draft matching or retakes.
 export type ColabOneDramaDelivery = "final" | "sr1080" | "h3_1080";
-export type ColabOneDramaVersion = {
+// A take records the mix actually delivered. The plan stores the director's
+// preference for future renders, which can differ on older runtimes.
+export type ColabOneDramaMix = {
+  scoreMode?: "auto" | "off";
+  scoreCues?: ColabOneDramaMusicCue[];
+  reuseDraftAudio?: boolean;
+};
+export type ColabOneDramaLink = ColabOneDramaMix & {
+  key: "draft" | ColabOneDramaDelivery;
+  output: string;
+};
+export type ColabOneDramaVersion = ColabOneDramaMix & {
+  remixedFrom?: string;
   task: string;
   runtimeId?: string;
   pass: ColabOneDramaPass;
@@ -128,6 +147,7 @@ export interface ColabOneDramaProject extends ColabOneDramaPlan {
   pendingLinks?: {
     plan: ColabOneDramaPlan;
     ids: Partial<Record<"draft" | ColabOneDramaDelivery, string>>;
+    mixes?: ColabOneDramaLink[];
   };
   step: number;
   index: number;
@@ -214,6 +234,7 @@ export function colabOneDramaSnapshot(p: ColabOneDramaPlan): ColabOneDramaPlan {
       roles,
       shots,
       autoCamera,
+      scoreMode: p.scoreMode,
     }),
   );
 }
@@ -231,7 +252,9 @@ export function colabOneDramaMatches(
         p.shots.map((s) => colabOneDramaRefs(s, p.roles)),
       ],
       (k, v) =>
-        ["locked", "split", "memo", "review", "photoLabels"].includes(k)
+        ["locked", "split", "memo", "review", "photoLabels", "music"].includes(
+          k,
+        )
           ? undefined
           : v,
     );
@@ -562,6 +585,8 @@ export function colabOneDramaArrange(v: unknown, roles: ColabOneDramaRole[]) {
     s.frame = clean(entry.frame, 120) || s.frame;
     s.continuity = clean(entry.continuity, 500);
     s.sound = clean(entry.sound, 500);
+    const music = colabOneDramaMusic(entry.music);
+    if (music) s.music = music;
     s.seconds = Math.max(
       1,
       Math.min(15, Math.round(Number(entry.seconds) || s.seconds)),

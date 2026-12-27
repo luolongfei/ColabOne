@@ -118,6 +118,29 @@ For `workflow_id=short-drama-h3`, send the episode as JSON text in `overrides["p
 
 Both 1080P paths require the runtime capability `comfyui_short_drama_1080p` and deliver 24 fps video at 1920 × 1080 or 1080 × 1920 with stereo AAC. Title cards are rendered directly. Only the paid path sends source video, direction and reference media to MiniMax. It requires the desktop owner's explicit approval for each submission. The single-use grant is tied to the episode, inputs and runtime. Keep keys and grants out of project files. If a submission times out before MiniMax returns a task ID, check the provider's task history before retrying. For a known task ID, retrying the same take on the same runtime resumes polling.
 
+#### Automatic score and dialogue mix
+
+When the runtime advertises `comfyui_short_drama_score`, the studio includes a `score` object in the episode for whole-film drafts and finals. The director chooses cues from the story, performance and dialogue. Older projects can use the studio's local cue planner. Auditions, individual takes and legacy requests without a score keep the original track.
+
+```json
+{
+  "score": {
+    "mode": "auto",
+    "cues": [
+      {"start": 1, "mood": "tender", "intensity": 2, "brief": "light felt piano"},
+      {"start": 3, "mood": "suspense", "intensity": 4},
+      {"start": 6, "mood": "silence", "intensity": 1}
+    ]
+  }
+}
+```
+
+Each cue starts on a one-based shot number and lasts until the next cue or the end of the edit. Start at shot 1 and use strictly increasing shot numbers. Intensity ranges from 1 to 5. Moods are `tender`, `suspense`, `action`, `relief`, `playful`, `somber`, `wonder`, `neutral` and `silence`. At least one cue must contain music. The optional `brief` holds up to 200 characters of instrumental direction. Use `{"mode":"off"}` without cues for a dry export.
+
+The first uncached score loads the existing ACE-Step 1.5 Turbo checkpoint on Colab (about 10 GB). The runtime reuses themes by project and musical direction across picture passes. It mixes after assembly, using speech-band activity in scripted dialogue and voice-over shots to lower music by up to 10 dB. Music never enters the dry shot cache or H3 guide audio.
+
+Set `score.remix_only` to `true` with either mode to create another mix of a cached draft or Colab final. Keep the original visual inputs, delivery and `reuse_draft_audio` setting. Missing takes stop the request before rendering. This option cannot invoke H3, upscaling or paid regeneration. If scoring fails, cached shots remain available for a retry or a dry export.
+
 ### Remote TTS voice audition endpoints & Go controller commands
 
 All TTS audition routes require the per-runtime control Bearer token on `127.0.0.1:7860` and execute exclusively on the remote Colab GPU.

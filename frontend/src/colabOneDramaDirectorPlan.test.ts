@@ -283,3 +283,21 @@ describe("Executing director cut", () => {
     expect(p).toEqual(before);
   });
 });
+
+it("allows the director to rescore an unchanged picture without changing locked scenes or H3 input", () => {
+  const p = production();
+  p.shots[1].music = { mood: "action", intensity: 3 };
+  expect(
+    colabOneDramaDirectorInput(p, "换成轻喜剧", []).current[1].music,
+  ).toEqual(p.shots[1].music);
+  const music = { mood: "playful", intensity: 2, brief: "Light strings" };
+  const { plan } = colabOneDramaDirectorPlan(p, {
+    shots: previous.map((row) => ({ ...row, music })),
+  });
+  expect(plan.shots[0].music).toBeUndefined();
+  expect(plan.shots[1].music).toEqual(music);
+  expect(p.shots[1].music?.mood).toBe("action");
+  expect(colabOneDramaPayload(plan, "draft", String, String)).toEqual(
+    colabOneDramaPayload(p, "draft", String, String),
+  );
+});

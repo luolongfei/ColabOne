@@ -9,6 +9,18 @@ import (
 	"testing"
 )
 
+func checkColabOneDramaScorePrompt(t *testing.T, system string) {
+	t.Helper()
+	for _, cue := range []string{`"music"`, `"intensity"`, `"brief"`, "沉郁", "silence", "同一乐段跨镜", "自动压低音乐", "不写入 direction"} {
+		if !strings.Contains(system, cue) {
+			t.Errorf("missing score instruction %q", cue)
+		}
+	}
+	if strings.Contains(system, "不要添加配乐") || strings.Contains(system, "不要配乐") {
+		t.Error("score direction contradicted by blanket music prohibition")
+	}
+}
+
 func TestColabOneShortDramaDirector(t *testing.T) {
 	input := `{"story":"雨后重逢","cast":[{"name":"林安","id":"a","personality":"冷静克制"}]}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -31,11 +43,15 @@ func TestColabOneShortDramaDirector(t *testing.T) {
 			!strings.Contains(req.Messages[0].Content, "setup.blockingBeat") || !strings.Contains(req.Messages[0].Content, "只有台词命令不代表已经执行动作") ||
 			!strings.Contains(req.Messages[0].Content, "180 度轴线") || !strings.Contains(req.Messages[0].Content, "lens 写焦距") ||
 			!strings.Contains(req.Messages[0].Content, "wish、history、current、locked") || !strings.Contains(req.Messages[0].Content, `"unchanged":true`) ||
+			!strings.Contains(req.Messages[0].Content, `"unchanged":true,"music"`) || !strings.Contains(req.Messages[0].Content, "不触发重拍") ||
 			!strings.Contains(req.Messages[0].Content, "不含 source_id") || !strings.Contains(req.Messages[0].Content, "criteria") ||
 			!strings.Contains(req.Messages[0].Content, "受力前的抓握") || !strings.Contains(req.Messages[0].Content, "遮挡物相对高度") ||
 			!strings.Contains(req.Messages[0].Content, "核心可见结果") ||
 			req.Messages[1].Content != input {
 			t.Errorf("unexpected director request: %+v", req)
+		}
+		if len(req.Messages) > 0 {
+			checkColabOneDramaScorePrompt(t, req.Messages[0].Content)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{
@@ -72,7 +88,7 @@ func TestColabOneShortDramaDirector(t *testing.T) {
 
 func TestColabOneShortDramaSingleDirection(t *testing.T) {
 	input := `{"description":"前台亮起灯。","camera":"推轨","seconds":7,"cast":[],"dialogue":[]}`
-	for _, missing := range []bool{false, true} {
+	for _, variant := range []string{"legacy", "scored", "missing"} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var req struct {
 				Messages []struct{ Role, Content string }
@@ -82,6 +98,7 @@ func TestColabOneShortDramaSingleDirection(t *testing.T) {
 				t.Errorf("expected text-only single shot: %+v", req)
 				return
 			}
+			checkColabOneDramaScorePrompt(t, req.Messages[0].Content)
 			for _, want := range []string{"禁止改写剧情", "350 至 500", "定妆只约束人物", "起幅", "对白原文或翻译", "offscreen",
 				"setup.pace", "0.6 秒内", "action_hint", "previous_props", "setup.propContinuity", "setup.retakeIssues",
 				"接触顺序", "画外施动者留在画外", "定妆照里无关物品不入戏"} {
@@ -90,8 +107,11 @@ func TestColabOneShortDramaSingleDirection(t *testing.T) {
 				}
 			}
 			content := `{"desc":"误改原文","lines":[{"text":"误加台词"}],"direction":{"source":"stale","action":"The desk lamp glows.","ambience":"An electric hum.","voices":[]}}`
-			if missing {
-				content = `{"desc":"无拍摄指令"}`
+			switch variant {
+			case "missing":
+				content = `{"desc":"无拍摄指令","music":{"mood":"tender","intensity":2}}`
+			case "scored":
+				content = strings.TrimSuffix(content, "}") + `,"music":{"mood":"suspense","intensity":3,"brief":"narrow string tremolo","desc":"误改原文"}}`
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{
 				"message": map[string]string{"content": content},
@@ -109,7 +129,7 @@ func TestColabOneShortDramaSingleDirection(t *testing.T) {
 			"frames": map[string]any{"first": "ignore-this"}, "images": []any{"ignore-this"},
 		})
 		srv.Close()
-		if missing {
+		if variant == "missing" {
 			if err == nil {
 				t.Fatal("ignored missing shot direction")
 			}
@@ -117,6 +137,13 @@ func TestColabOneShortDramaSingleDirection(t *testing.T) {
 		}
 		result := asMap(res)
 		notes := asMap(result["direction"])
+		if variant == "scored" {
+			music := asMap(result["music"])
+			if len(music) != 3 || music["mood"] != "suspense" || music["intensity"] != float64(3) || music["brief"] != "narrow string tremolo" {
+				t.Fatalf("unexpected music fields: %v", music)
+			}
+			delete(result, "music")
+		}
 		if err != nil || len(result) != 1 || len(notes) != 3 || notes["action"] != "The desk lamp glows." ||
 			notes["ambience"] != "An electric hum." || notes["voices"] == nil {
 			t.Fatalf("unexpected direction: %v, %v", res, err)
@@ -147,6 +174,7 @@ func TestColabOneShortDramaFrameInference(t *testing.T) {
 				!strings.Contains(system, "setup.pace") || !strings.Contains(system, "setup.propContinuity") || !strings.Contains(system, "施动者、受动者") {
 				t.Error("missing timing, keyframe or direction instructions for frame inference")
 			}
+			checkColabOneDramaScorePrompt(t, system)
 			var parts []struct {
 				Type, Text string
 				Image      map[string]string `json:"image_url"`
@@ -183,5 +211,37 @@ func TestColabOneShortDramaFrameInference(t *testing.T) {
 				t.Fatal("invalid frame accepted")
 			}
 		}
+	}
+}
+
+func TestColabOneShortDramaDialogueMusic(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct{ Role, Content string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 2 {
+			t.Errorf("unexpected request: %v", err)
+			return
+		}
+		checkColabOneDramaScorePrompt(t, req.Messages[0].Content)
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{
+			"message": map[string]string{"content": `{"lines":[{"who":"a","text":"回来了。","mood":"克制"}],"music":{"mood":"tender","intensity":2}}`},
+		}}})
+	}))
+	defer srv.Close()
+	vault := NewColabOneMemoryVault()
+	if err := vault.Set(aiProvidersVaultKeyForScope(""), map[string]any{
+		"openai": map[string]any{"base_url": srv.URL + "/v1", "text_model": "local-model"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctrl := &ColabOneController{directory: t.TempDir(), vault: vault}
+	reply, err := ctrl.handleShortDramaCreate(context.Background(), map[string]any{
+		"provider": "openai", "mode": "dialogue", "input": `{"description":"雨后重逢"}`,
+	})
+	data := asMap(reply)
+	lines := asAnySlice(data["lines"])
+	if err != nil || len(lines) != 1 || asMap(lines[0])["mood"] != "克制" || asMap(data["music"])["mood"] != "tender" {
+		t.Fatalf("dialogue delivery and scoring must remain independent: %v, %v", reply, err)
 	}
 }

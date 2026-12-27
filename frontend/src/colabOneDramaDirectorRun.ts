@@ -1,3 +1,4 @@
+import { colabOneDramaMusic } from "./colabOneDramaMusic";
 import {
   colabOneDramaSnapshot,
   colabOneDramaCast,
@@ -52,7 +53,7 @@ export type ColabOneDirectorRun = {
     plan: ColabOneDramaPlan;
     indices: number[];
   }) => Promise<string>;
-  existing: () => string | undefined;
+  existing: () => Promise<{ task: string; remixed?: boolean } | undefined>;
   media: (task: string) => Promise<{ url: string; release: () => void }>;
 };
 
@@ -174,7 +175,8 @@ export async function colabOneRunDramaDirector(
       if (
         !arranged.criteria[sh.id] &&
         session.criteria[sh.id] &&
-        JSON.stringify(previous.get(sh.id)) === JSON.stringify(sh)
+        JSON.stringify({ ...previous.get(sh.id), music: undefined }) ===
+          JSON.stringify({ ...sh, music: undefined })
       )
         arranged.criteria[sh.id] = session.criteria[sh.id];
     host.commit(arranged.plan);
@@ -210,6 +212,7 @@ export async function colabOneRunDramaDirector(
         );
       (shot.setup ??= {}).pace ||= "自动";
       shot.direction = notes;
+      shot.music ??= colabOneDramaMusic(result.music);
     }
   };
   if (mode === "plan") {
@@ -225,7 +228,9 @@ export async function colabOneRunDramaDirector(
     }
     return;
   }
-  let task = host.existing();
+  const existing = await host.existing();
+  let task = existing?.task;
+  check();
   if (!task) {
     if (mode === "review") throw new Error("请先拍摄当前分镜的初剪。");
     const plan = colabOneDramaSnapshot(project);
@@ -298,7 +303,7 @@ export async function colabOneRunDramaDirector(
   };
   await review(task);
   check();
-  if (autoRetake && mode === "draft") {
+  if (autoRetake && mode === "draft" && !existing?.remixed) {
     const repairs = session.reports.filter((r) => {
       const sh = project.shots[r.index];
       return (

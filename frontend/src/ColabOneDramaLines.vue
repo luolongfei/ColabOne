@@ -138,7 +138,10 @@ async function speak(who: string, position?: number) {
                 v-model:value="l.who"
                 aria-label="说话人"
                 :options="options"
-                @change="l.keep = true"
+                @change="
+                  l.keep = true;
+                  delete shot.music;
+                "
               />
               <input
                 v-model="l.mood"
@@ -146,7 +149,10 @@ async function speak(who: string, position?: number) {
                 class="co-mood"
                 maxlength="100"
                 placeholder="语气"
-                @input="l.keep = true"
+                @input="
+                  l.keep = true;
+                  delete shot.music;
+                "
               />
               <span class="co-line-added" v-if="added === l.id" role="status"
                 ><PhCheck />已添加</span
@@ -158,6 +164,7 @@ async function speak(who: string, position?: number) {
               @click="
                 emit('checkpoint');
                 shot.lines.splice(j, 1);
+                delete shot.music;
               "
             >
               <PhX />
@@ -173,6 +180,7 @@ async function speak(who: string, position?: number) {
             v-model="l.text"
             @input="
               added = '';
+              delete shot.music;
               l.keep = true;
             "
             @blur="added = ''"

@@ -31,6 +31,8 @@ const props = defineProps<{
   }[];
   busy: string;
   canShoot: boolean;
+  scoreChoice?: "off" | "auto";
+  scoreOutdated: boolean;
   canReview: boolean;
   hasShots: boolean;
   hasCast: boolean;
@@ -40,6 +42,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   toggle: [];
   settings: [];
+  score: [mode: "off" | "auto"];
   run: [wish: string, mode: Mode, autoRetake: boolean];
   stop: [];
   seek: [index: number, seconds: number];
@@ -268,6 +271,26 @@ function shortcut(event: KeyboardEvent) {
             <PhEye />只审当前初剪
           </button>
         </div>
+        <label
+          v-if="canShoot && !active && scoreChoice"
+          class="co-director-permission"
+        >
+          <input
+            type="checkbox"
+            :checked="scoreChoice === 'auto'"
+            :disabled="!ready"
+            @change="emit('score', scoreChoice === 'off' ? 'auto' : 'off')"
+          />
+          <span
+            >AI 自动配乐<span class="co-hint">{{
+              scoreChoice === "off"
+                ? "下一版只保留原声。"
+                : scoreOutdated
+                  ? "热更新后可配乐，当前只出原声。"
+                  : "按情绪配乐，对白时自动压低音乐。"
+            }}</span></span
+          >
+        </label>
         <label v-if="canShoot && !active" class="co-director-permission">
           <input v-model="autoRetake" type="checkbox" :disabled="!ready" />
           <span

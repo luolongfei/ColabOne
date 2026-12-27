@@ -50,6 +50,13 @@ import {
   colabOneDramaCard,
   ColabOneDramaStorage,
 } from "./colabOneDramaStorage";
+import { colabOneDramaMusic } from "./colabOneDramaMusic";
+import ColabOneDramaScore from "./ColabOneDramaScore.vue";
+import {
+  colabOneDramaMixLabel,
+  colabOneDramaMixMatches,
+  colabOneDramaScore,
+} from "./colabOneDramaScore";
 import ColabOneDramaDeliveryPanel from "./ColabOneDramaDelivery.vue";
 import ColabOneDramaProjects from "./ColabOneDramaProjects.vue";
 import ColabOneDramaFrames from "./ColabOneDramaFrames.vue";
@@ -351,7 +358,8 @@ onMounted(async () => {
       if (imported.failed)
         error.value = imported.storageFull
           ? "本机存储空间不足，请腾出空间后重新打开短剧片场。"
-          : imported.failed + " 个本机工程未能导入，请检查工程文件后重新打开短剧片场。";
+          : imported.failed +
+            " 个本机工程未能导入，请检查工程文件后重新打开短剧片场。";
       if (desk.value.projects.some((project) => project.pendingLinks))
         emit("sync");
     } catch {
@@ -384,6 +392,7 @@ function checkpointCast() {
 function restore(plan: ColabOneDramaPlan) {
   Object.assign(p.value, clone(plan));
   p.value.autoCamera = plan.autoCamera;
+  p.value.scoreMode = plan.scoreMode;
   p.value.index = Math.max(0, Math.min(p.value.index, count.value - 1));
   if (!count.value && [2, 4].includes(p.value.step)) p.value.step = 3;
   advanced.value = false;
@@ -1156,6 +1165,7 @@ async function rewrite(idx: number) {
       (l) => keep.find((k) => k.who === l.who && k.text === l.text) || l,
     );
     sh.kind = "shot";
+    sh.music = colabOneDramaMusic(result.music);
   } catch (e) {
     fail(e);
   } finally {
@@ -1259,6 +1269,7 @@ async function inferFrames(all = false) {
         throw new Error("没有收到可用的画面描述。");
       if (!completed) checkpoint();
       shot.desc = desc;
+      shot.music = colabOneDramaMusic(result.music);
       (shot.setup ??= {}).pace ||= "自动";
       const prepared = colabOneDramaDirection(shot, project, result.direction);
       if (prepared) shot.direction = prepared;
@@ -1345,6 +1356,7 @@ async function prepareDirections(only?: ColabOneDramaShot) {
       if (!completed) checkpoint();
       (shot.setup ??= {}).pace ||= "自动";
       shot.direction = prepared;
+      shot.music ??= colabOneDramaMusic(result.music);
       completed++;
     }
     toast(
@@ -1634,11 +1646,17 @@ const activeVersions = computed(() =>
 );
 const matched = (v: ColabOneDramaVersion) =>
   colabOneDramaMatches(p.value, v.plan);
-const draft = computed(() =>
-  activeVersions.value.find(
-    (v) => v.pass === "draft" && matched(v) && outputOf(v),
-  ),
-);
+function matchingCut(key: "draft" | ColabOneDramaDelivery) {
+  let latest: ColabOneDramaVersion | undefined;
+  for (const v of activeVersions.value) {
+    if (colabOneDramaVersionKey(v) !== key || !matched(v) || !outputOf(v))
+      continue;
+    if (colabOneDramaMixMatches(p.value, v)) return v;
+    latest ??= v;
+  }
+  return latest;
+}
+const draft = computed(() => matchingCut("draft"));
 // The run command can resolve before the next task snapshot arrives.
 const awaitingSync = ref("");
 let syncTimer = 0;
@@ -1682,14 +1700,7 @@ const delivery = computed<ColabOneDramaDelivery>(() => {
   const choice = selectedDelivery.value ?? version.value?.delivery ?? "final";
   return choice === "h3_1080" && !officialAllowed.value ? "final" : choice;
 });
-const finalCut = computed(() =>
-  activeVersions.value.find(
-    (v) =>
-      colabOneDramaVersionKey(v) === delivery.value &&
-      matched(v) &&
-      outputOf(v),
-  ),
-);
+const finalCut = computed(() => matchingCut(delivery.value));
 function selectDelivery(value: ColabOneDramaDelivery) {
   if (busy.value || (value === "h3_1080" && !officialAllowed.value)) return;
   selectedDelivery.value = value;
@@ -1700,6 +1711,27 @@ function selectDelivery(value: ColabOneDramaDelivery) {
 const result = computed(() => version.value && outputOf(version.value));
 const task = computed(() => version.value && taskOf(version.value));
 const working = computed(() => !!version.value && inProgress(version.value));
+const remixSource = computed(() =>
+  version.value?.remixedFrom
+    ? activeVersions.value.find(
+        (v) => v.task === version.value?.remixedFrom && outputOf(v),
+      )
+    : undefined,
+);
+const cutStatus = computed(() => {
+  const state = task.value?.state;
+  if (version.value?.remixedFrom) {
+    if (working.value) return "正在混音";
+    if (state === "failed") return "混音失败，保留原版";
+    if (state === "cancelled") return "混音已取消";
+    return "正在同步混音版";
+  }
+  if (state === "queued") return "已加入拍摄队列";
+  if (working.value) return "正在拍摄";
+  if (state === "failed") return "拍摄失败";
+  if (state === "cancelled") return "拍摄已取消";
+  return "正在同步作品";
+});
 const movieUrl = ref(""),
   movieError = ref("");
 const reviewing = computed(
@@ -1815,6 +1847,13 @@ watch(
     for (const v of p.value.versions) {
       const out = outputOf(v);
       if (out && v.output !== out.id) v.output = out.id;
+      const info = out?.run_config;
+      const mode = info?.score_mode ?? info?.params?.score_mode;
+      if (!v.scoreMode && (mode === "auto" || mode === "off"))
+        v.scoreMode = mode;
+      const guided = info?.reuse_draft_audio ?? info?.params?.reuse_draft_audio;
+      if (v.reuseDraftAudio === undefined && typeof guided === "boolean")
+        v.reuseDraftAudio = guided;
     }
   },
   { deep: true },
@@ -1942,6 +1981,61 @@ const supportsViewHints = computed(() =>
 const supportsLineCue = computed(() =>
   props.state.runtime.capabilities?.includes("comfyui_short_drama_line_cue"),
 );
+const supportsScore = computed(
+  () =>
+    !!props.state.runtime.capabilities?.includes("comfyui_short_drama_score"),
+);
+const scoreOutdated = computed(
+  () => props.state.runtime.state === "ready" && !supportsScore.value,
+);
+function setScore(mode: "auto" | "off") {
+  checkpoint();
+  p.value.scoreMode = mode;
+}
+const otherMix = computed(() => {
+  const v = version.value;
+  if (!v || !result.value || singleReview.value || !matched(v)) return;
+  const switchMode = colabOneDramaMixMatches(p.value, v);
+  return versionsReady.value.find(
+    (candidate) =>
+      candidate.task !== v.task &&
+      colabOneDramaVersionKey(candidate) === colabOneDramaVersionKey(v) &&
+      (v.pass !== "final" ||
+        v.reuseDraftAudio === undefined ||
+        candidate.reuseDraftAudio === undefined ||
+        v.reuseDraftAudio === candidate.reuseDraftAudio) &&
+      (switchMode
+        ? (v.scoreMode === "auto") !== (candidate.scoreMode === "auto")
+        : colabOneDramaMixMatches(p.value, candidate)) &&
+      matched(candidate),
+  );
+});
+const remixAction = computed(() => {
+  const v = version.value;
+  if (
+    !supportsScore.value ||
+    !v ||
+    !result.value ||
+    !matched(v) ||
+    v.delivery === "h3_1080" ||
+    otherMix.value ||
+    colabOneDramaMixMatches(p.value, v)
+  )
+    return;
+  if (p.value.scoreMode === "off") return "制作原声版";
+  return v.scoreMode === "auto" ? "更新配乐" : "给这版配乐";
+});
+function remixVersion() {
+  const v = version.value;
+  if (!v || !remixAction.value || pendingCut.value) return;
+  return shoot(
+    v.pass,
+    false,
+    undefined,
+    v.pass === "final" ? (v.delivery ?? "final") : undefined,
+    v,
+  );
+}
 const audioGuideAvailable = computed(
   () =>
     props.state.runtime.capabilities?.includes(
@@ -1951,12 +2045,17 @@ const audioGuideAvailable = computed(
       draft.value.runtimeId === props.state.runtime.id),
 );
 const reuseAudio = ref(true);
-watch(
-  () => draft.value?.task,
-  () => {
-    reuseAudio.value = true;
-  },
+const unknownGuide = computed(
+  () =>
+    !!remixAction.value &&
+    version.value?.pass === "final" &&
+    version.value.reuseDraftAudio === undefined &&
+    audioGuideAvailable.value,
 );
+watch(draft, (next, previous) => {
+  if (!next || !previous || !colabOneDramaMatches(next.plan, previous.plan))
+    reuseAudio.value = true;
+});
 const blocked = computed(() =>
   needsUpgrade.value
     ? "请先热更新远端服务，再拍摄短剧。"
@@ -1975,9 +2074,24 @@ async function shoot(
     replacements?: { plan: ColabOneDramaPlan; indices: number[] };
   },
   requested?: ColabOneDramaDelivery,
+  remix?: ColabOneDramaVersion,
 ) {
   if (busy.value && !execution) return;
-  if (!execution && pass === "draft" && !retake && revisedDraft.value)
+  if (
+    remix &&
+    (!supportsScore.value ||
+      (pass !== "draft" && pass !== "final") ||
+      remix.pass !== pass ||
+      remix.delivery === "h3_1080" ||
+      requested !==
+        (pass === "final" ? (remix.delivery ?? "final") : undefined) ||
+      !outputOf(remix) ||
+      !matched(remix) ||
+      retake ||
+      execution?.replacements)
+  )
+    return fail("只能对当前分镜的原画或超分版本单独混音。");
+  if (!remix && !execution && pass === "draft" && !retake && revisedDraft.value)
     retake = "marked";
   if (retake) {
     pauseReview();
@@ -1990,7 +2104,8 @@ async function shoot(
       : undefined;
   }
   if (!canShoot.value) return fail(blocked.value);
-  if (pass === "final" && !draft.value) return fail("请先生成当前分镜的初剪。");
+  if (pass === "final" && !remix && !draft.value)
+    return fail("请先生成当前分镜的初剪。");
   const hd =
     requested === "sr1080" || requested === "h3_1080" ? requested : undefined;
   const paid = hd === "h3_1080";
@@ -1998,7 +2113,7 @@ async function shoot(
     if (
       !requested ||
       requested !== delivery.value ||
-      !deliveryPanel.value?.ready
+      (!remix && !deliveryPanel.value?.ready)
     )
       return fail("请重新确认成品规格。");
     if (hd && !supportsHD.value)
@@ -2008,16 +2123,19 @@ async function shoot(
   } else if (requested) return;
   const target = p.value;
   const runtime = props.state.runtime.id;
+  const musicSupported = supportsScore.value;
   const isCurrent = () =>
     !disposed &&
     p.value === target &&
     props.state.runtime.id === runtime &&
+    supportsScore.value === musicSupported &&
     (!hd || (supportsHD.value && hd === delivery.value)) &&
     (!paid || officialAllowed.value);
   error.value = "";
   busy.value = "正在准备参考图";
   try {
     const plan = execution?.replacements?.plan ?? trialPlan(pass);
+    const score = colabOneDramaScore(plan, pass, musicSupported, !!remix);
     const retakes =
       execution?.replacements?.indices ??
       (retake
@@ -2058,8 +2176,12 @@ async function shoot(
     );
     execution?.signal.throwIfAborted();
     if (!isCurrent()) throw new Error("实例已切换，请重新提交。");
-    if (pass === "final" && audioGuideAvailable.value && reuseAudio.value)
-      cleanPayload.reuse_draft_audio = true;
+    const guided =
+      pass === "final" &&
+      (remix?.reuseDraftAudio ??
+        (!!audioGuideAvailable.value && reuseAudio.value));
+    if (guided) cleanPayload.reuse_draft_audio = true;
+    if (score) cleanPayload.score = score;
     if (hd) cleanPayload.delivery = hd;
     if (paid) cleanPayload.h3_confirmed = true;
     const json = JSON.stringify(cleanPayload);
@@ -2075,7 +2197,7 @@ async function shoot(
         throw new Error("本次付费授权无效，请重新确认。");
       authorization = receipt.authorization;
     }
-    busy.value = "正在提交拍摄任务";
+    busy.value = remix ? "正在提交混音任务" : "正在提交拍摄任务";
     const res = await colabOneCommand<{ id?: string; task?: { id: string } }>(
       "comfyui.run",
       {
@@ -2104,6 +2226,10 @@ async function shoot(
       pass,
       plan,
       runtimeId: runtime,
+      scoreMode: score?.mode ?? "off",
+      ...(score?.mode === "auto" && { scoreCues: score.cues }),
+      ...(pass === "final" && { reuseDraftAudio: guided }),
+      ...(remix && { remixedFrom: remix.task }),
       ...(hd ? { delivery: hd } : {}),
     });
     if (target.versions.length > 40) target.versions.length = 40;
@@ -2327,7 +2453,25 @@ async function runDirector(
       current();
       return create(mode, input, images);
     },
-    existing: () => draft.value?.task,
+    existing: async () => {
+      const take = draft.value;
+      if (!take) return;
+      if (
+        mode !== "draft" ||
+        !supportsScore.value ||
+        colabOneDramaMixMatches(target, take)
+      )
+        return { task: take.task };
+      // An approved picture can be scored without invoking shot direction
+      // or retakes. A cache miss must stop this run, never fall back to H3.
+      current();
+      const task = await shoot("draft", false, { signal }, undefined, take);
+      current();
+      if (!task) throw new Error(error.value || "初剪混音未提交。");
+      await waitForDraft(task, signal);
+      current();
+      return { task, remixed: true };
+    },
     media: (task) => directorMedia(task, signal),
     render: async (replacements) => {
       current();
@@ -2486,10 +2630,17 @@ const clock = (time: number) =>
             :reports="directorReports"
             :busy="busy"
             :can-shoot="canShoot"
+            :score-choice="
+              !count || (p.step !== 1 && p.step !== 2)
+                ? (p.scoreMode ?? 'auto')
+                : undefined
+            "
+            :score-outdated="scoreOutdated"
             :can-review="!!draft"
             :has-shots="!!count || !!p.story.trim()"
             :has-cast="!!p.roles.length"
             @toggle="directorOpen = !directorOpen"
+            @score="setScore"
             @settings="open('settings')"
             @run="runDirector"
             @stop="directorRun?.abort()"
@@ -3346,6 +3497,7 @@ const clock = (time: number) =>
                   /></label>
                   <textarea
                     v-model="sh.desc"
+                    @input="delete sh.music"
                     :rows="sh.kind === 'card' ? 1 : 2"
                     :aria-label="'第 ' + (i + 1) + ' 镜动作'"
                     :maxlength="sh.kind === 'card' ? 80 : 3000"
@@ -3635,7 +3787,9 @@ const clock = (time: number) =>
                       >
                         <PhFilmSlate />{{
                           pendingCut
-                            ? "查看拍摄进度"
+                            ? pendingCut.remixedFrom
+                              ? "查看混音进度"
+                              : "查看拍摄进度"
                             : finalCut
                               ? "查看正式版"
                               : draft
@@ -3649,6 +3803,14 @@ const clock = (time: number) =>
                       </button>
                     </div>
                   </div>
+                  <ColabOneDramaScore
+                    :plan="p"
+                    :disabled="!!busy || !!pendingCut"
+                    :outdated="scoreOutdated"
+                    :upgrade="!share && !needsUpgrade"
+                    @upgrade="emit('upgrade')"
+                    @change="setScore"
+                  />
                   <ColabOneDramaCameras
                     v-if="camerasOpen"
                     :key="s.id"
@@ -3813,6 +3975,7 @@ const clock = (time: number) =>
                           ><span>场景</span>
                           <input
                             v-model="s.scene"
+                            @input="delete s.music"
                             maxlength="300"
                             aria-label="场次与地点"
                             placeholder="场次 · 内外景 · 地点 · 日夜"
@@ -3835,11 +3998,15 @@ const clock = (time: number) =>
                             s.kind === 'card' ? '时间字幕' : '本镜画面'
                           "
                           v-model="s.desc"
+                          @input="delete s.music"
                         />
                         <div class="co-stack co-callout" v-if="advanced">
                           <label class="co-field"
                             ><span>镜头名</span
-                            ><input v-model="s.title" maxlength="60"
+                            ><input
+                              v-model="s.title"
+                              @input="delete s.music"
+                              maxlength="60"
                           /></label>
                           <template v-if="s.kind !== 'card'">
                             <div class="co-row co-gap" v-if="s.kind === 'shot'">
@@ -3918,6 +4085,7 @@ const clock = (time: number) =>
                                   ><span>环境声</span
                                   ><input
                                     v-model="s.sound"
+                                    @input="delete s.music"
                                     maxlength="500"
                                     placeholder="雨声、列车驶过的声音"
                                 /></label>
@@ -4265,12 +4433,58 @@ const clock = (time: number) =>
                       {{ singleReview ? version?.plan.title : p.title }} ·
                       {{ p.format }} · {{ scenes.length }} 镜 ·
                       {{ clock(previewDuration) }}
+                      <strong
+                        v-if="version && result && !showingOldTake"
+                        class="co-spark"
+                      >
+                        · {{ colabOneDramaMixLabel(version) }}</strong
+                      >
                     </p>
                   </div>
                   <button class="co-btn co-small" @click="emit('outputs')">
                     <PhFolderOpen />作品库
                   </button>
                 </div>
+                <ColabOneDramaScore
+                  v-if="
+                    reviewing && !singleReview && !showingOldTake && !pendingCut
+                  "
+                  :plan="p"
+                  :disabled="!!busy || working"
+                  :outdated="scoreOutdated"
+                  :upgrade="!share && !needsUpgrade"
+                  :remix="remixAction"
+                  :can-remix="canShoot"
+                  :paid="!!result && version?.delivery === 'h3_1080'"
+                  :compare="
+                    otherMix
+                      ? otherMix.scoreMode === 'auto'
+                        ? '对比配乐版'
+                        : '对比原声版'
+                      : undefined
+                  "
+                  @upgrade="emit('upgrade')"
+                  @change="setScore"
+                  @remix="remixVersion"
+                  @compare="otherMix && showVersion(otherMix)"
+                />
+                <label
+                  v-if="
+                    reviewing &&
+                    !singleReview &&
+                    !showingOldTake &&
+                    !pendingCut &&
+                    unknownGuide
+                  "
+                  class="co-row co-gap co-keep-audio"
+                >
+                  <input type="checkbox" v-model="reuseAudio" />
+                  <span
+                    >这版沿用初剪原声<small class="co-hint"
+                      >旧工程未记录此项。请按拍摄时的设置匹配分镜缓存。</small
+                    ></span
+                  >
+                </label>
                 <div class="co-review">
                   <div>
                     <div class="co-screen">
@@ -4502,17 +4716,7 @@ const clock = (time: number) =>
                       class="co-stack co-callout"
                       role="status"
                     >
-                      <strong>{{
-                        task?.state === "queued"
-                          ? "已加入拍摄队列"
-                          : working
-                            ? "正在拍摄"
-                            : task?.state === "failed"
-                              ? "拍摄失败"
-                              : task?.state === "cancelled"
-                                ? "拍摄已取消"
-                                : "正在同步作品"
-                      }}</strong>
+                      <strong>{{ cutStatus }}</strong>
                       <progress
                         v-if="working"
                         max="1"
@@ -4539,6 +4743,13 @@ const clock = (time: number) =>
                           @click="emit('sync')"
                         >
                           刷新
+                        </button>
+                        <button
+                          v-if="!working && remixSource"
+                          class="co-btn co-small"
+                          @click="showVersion(remixSource)"
+                        >
+                          返回原版
                         </button>
                         <button
                           class="co-btn co-quiet co-small"
@@ -4655,7 +4866,10 @@ const clock = (time: number) =>
                         <PhFilmSlate /><b>{{
                           labels[colabOneDramaVersionKey(v)]
                         }}</b
-                        ><span>{{ matched(v) ? "当前分镜" : "恢复这版" }}</span>
+                        ><span
+                          >{{ colabOneDramaMixLabel(v) }} ·
+                          {{ matched(v) ? "当前分镜" : "恢复这版" }}</span
+                        >
                       </button>
                     </div>
                   </div>
@@ -4783,7 +4997,15 @@ const clock = (time: number) =>
                     :disabled="working"
                     @click="showVersion(pendingCut)"
                   >
-                    {{ working ? "拍摄中" : "查看拍摄进度" }}
+                    {{
+                      pendingCut.remixedFrom
+                        ? working
+                          ? "混音中"
+                          : "查看混音进度"
+                        : working
+                          ? "拍摄中"
+                          : "查看拍摄进度"
+                    }}
                   </button>
                   <button
                     v-else-if="showingOldTake"
@@ -4805,9 +5027,7 @@ const clock = (time: number) =>
                     }}
                   </button>
                   <button
-                    v-else-if="
-                      finalCut && result && version?.task === finalCut.task
-                    "
+                    v-else-if="result && version?.pass === 'final'"
                     class="co-btn co-primary"
                     @click="canDownload ? download() : go(1)"
                   >

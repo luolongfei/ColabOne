@@ -1,3 +1,4 @@
+import { colabOneDramaMusic } from "./colabOneDramaMusic";
 import {
   colabOneDramaArrange,
   colabOneDramaDirection,
@@ -48,6 +49,7 @@ function currentShot(s: ColabOneDramaShot) {
     setup,
     continuity: s.continuity,
     sound: s.sound,
+    music: colabOneDramaMusic(s.music),
     lines: s.lines.map(({ who, text, mood, keep }) => ({
       who,
       text,
@@ -117,6 +119,8 @@ function bindShot(
 ) {
   const label = "第 " + (i + 1) + " 镜";
   const proposal = { ...(old && currentShot(old)), ...row };
+  if (!row.music && old && (row.desc !== undefined || row.lines !== undefined))
+    delete proposal.music;
   if (!text(proposal.desc, 3000)) throw new Error(label + "缺少画面描述。");
   if (
     proposal.kind !== undefined &&
@@ -216,6 +220,8 @@ export function colabOneDramaDirectorPlan(
       throw new Error("第 " + cursor + " 镜已锁定，未应用本次改动。");
     const shot =
       row.unchanged === true && old ? old : bindShot(row, old, i, next);
+    const music = colabOneDramaMusic(row.music);
+    if (row.unchanged && !shot.locked && music) shot.music = music;
     const check = text(row.criteria, 320);
     if (check) criteria[shot.id] = check;
     return shot;

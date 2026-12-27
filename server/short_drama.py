@@ -20,6 +20,8 @@ from common.comfyui import (
     colabone_short_drama_request,
 )
 from server.digital_human import _run_ffmpeg_command
+from server.short_drama_mix import colabone_drama_mix
+from server.short_drama_music import colabone_drama_score
 from server.short_drama_regen import colabone_drama_regenerate
 from server.short_drama_sr import COLABONE_DRAMA_SR_REVISION, colabone_drama_super_resolve
 
@@ -273,6 +275,8 @@ def _prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
     if last := anchors.get("last frame"):
         body.append(f"Converge continuously on {last}. Finish in its exact composition without cutting.")
     body.append("Complete the action before the cut. Keep the image free of subtitles, overlays and watermarks.")
+    # H3 provides a dry dialogue/Foley track. The score spans cuts and is
+    # added only after editorial approval, never to audio guides or sample keys.
     sound = shot.sfx_prompt or "Natural location ambience and synchronized Foley."
     sections.extend([" ".join(filter(None, body)), "overall_soundscape: " + sound, "non_diegetic_music: None."])
     return "\n\n".join(sections)
@@ -486,11 +490,11 @@ def _render_order(count: int, pending: dict[int, str]) -> list[int]:
     return [next(grouped) if index in pending else index for index in range(count)]
 
 
-def _trim_cache(cache: Path, limit: int = 2 * 1024**3) -> None:
+def _trim_cache(cache: Path, limit: int = 2 * 1024**3, *, suffix: str = ".mp4") -> None:
     # Keep recently used takes on the VM. The output store owns the assembled films.
     try:
         entries = []
-        for clip in cache.glob("*.mp4"):
+        for clip in cache.glob("*" + suffix):
             if len(clip.stem) == 64 and all(c in "0123456789abcdef" for c in clip.stem) and not clip.is_symlink():
                 meta = clip.stat()
                 entries.append((meta.st_mtime_ns, meta.st_size, clip))
@@ -606,6 +610,8 @@ class ColabOneShortDramaRunner:
 
         start = time.monotonic()
         spec, ids = colabone_short_drama_request(req)
+        scoring = bool(spec.score and spec.score.mode == "auto")
+        remix = bool(spec.score and spec.score.remix_only)
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             raise RuntimeError("远端缺少 ffmpeg，无法剪辑短剧")
@@ -625,6 +631,8 @@ class ColabOneShortDramaRunner:
 
         memory = self._memory()
         cache = Path(self.comfy.runtime.root) / "short-drama-clips"
+        if cache.is_symlink():
+            raise RuntimeError("分镜缓存目录不合法")
         cache.mkdir(exist_ok=True)
         count = len(spec.shots)
         uploaded: dict[str, str] = {}
@@ -659,6 +667,10 @@ class ColabOneShortDramaRunner:
                 # the original and receipt across retries, including cancellation.
                 base = _cached_clip(cache, ["h3-native-v1", base.name])
                 output = _cached_clip(cache, ["h3-2k-1080-v1", req.minimax_region, base.name])
+            # Preflight the *whole* edit before doing any work. A missing
+            # 1080P take cannot fall back to re-upscaling the 768P source.
+            if remix and not _has_clip(output):
+                raise ValueError(f"第 {index} 镜的原始素材不在当前实例，无法单独混音。已保留原版，未重拍。")
             if models and not _has_clip(output) and not _has_clip(base):
                 pending[index - 1] = _variant(shot)
                 needed.update((m["path"], m) for m in models)
@@ -672,7 +684,9 @@ class ColabOneShortDramaRunner:
         with tempfile.TemporaryDirectory(dir=cache) as temp:
             work = Path(temp)
             # Each H3 checkpoint can exceed 40 GB. Only the sampling order changes.
-            order = _render_order(count, pending)
+            # A remix only links preflighted takes. If a cache entry vanishes
+            # between preflight and linking, never enter the generation path.
+            order = [] if remix else _render_order(count, pending)
             grouped = order != list(range(count))
             for position, idx in enumerate(order):
                 task.check()
@@ -736,9 +750,11 @@ class ColabOneShortDramaRunner:
                 task.update(progress=end, monotonic_progress=True)
 
             task.check()
-            if spec.delivery:
+            if spec.delivery and not remix:
                 self._deliver(task, req, spec, ffmpeg, work, files, takes)
-            for take in takes:
+            for index, take in enumerate(takes, 1):
+                if remix and not _has_clip(take.output):
+                    raise ValueError(f"第 {index} 镜缓存已失效，已停止混音，未重拍。")
                 if not (work / take.output.name).exists():
                     (work / take.output.name).hardlink_to(take.output)
             task.check()
@@ -762,19 +778,46 @@ class ColabOneShortDramaRunner:
                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(result),
             ], task, work / "edit.log")
             task.check()
+            if scoring:
+                task.update(progress=0.96, message="AI 导演正在为全片配乐", monotonic_progress=True)
+                music_cache = cache.parent / "short-drama-music"
+                try:
+                    score = colabone_drama_score(task, self.comfy, ffmpeg, spec, music_cache, work,
+                                                 hf_token=req.hf_token)
+                    task.check()
+                    task.update(progress=0.99, message="正在混音 · 对白自动压低配乐", monotonic_progress=True)
+                    master = work / "scored.mp4"
+                    colabone_drama_mix(task, ffmpeg, result, score, master, spec, work)
+                    task.check()
+                    result = master
+                except Exception:
+                    task.check()
+                    task.note("自动配乐未完成。当前实例已保留分镜缓存，可重试配乐或选择仅原声。", "warning")
+                    raise
+                finally:
+                    if not music_cache.is_symlink():
+                        _trim_cache(music_cache, 512 * 1024**2, suffix=".wav")
+            task.check()
             quality = "1080P" if spec.delivery else ("480P" if spec.quality == "draft" else "768P")
             title = "".join(ch for ch in spec.title if ch.isalnum() or ch in " _-")[:48] or "短剧"
+            audio_tag = "_配乐版" if scoring else ("_原声版" if remix else "")
             record = self.comfy.store.save_output_file(
                 src_path=result, workflow_id=wf["id"], workflow_name=wf["name"],
-                filename=f"{title}_{quality}.mp4", elapsed=time.monotonic() - start, task_id=task.id,
+                filename=f"{title}_{quality}{audio_tag}.mp4", elapsed=time.monotonic() - start, task_id=task.id,
                 run_config={"pipeline": "short_drama", "project_id": spec.project_id,
                             "quality": spec.quality, "aspect_ratio": spec.aspect_ratio, "shots": count,
+                            **({"score_mode": spec.score.mode, "reuse_draft_audio": spec.reuse_draft_audio,
+                                "remix_only": remix,
+                                "params": {"score_mode": spec.score.mode, "reuse_draft_audio": spec.reuse_draft_audio}
+                                } if spec.score else {}),
                             **({"delivery": spec.delivery, "resolution": quality} if spec.delivery else {})},
             )
             with task.lock:
                 task.outputs.append(record)
             _trim_cache(cache)
             message = f"{quality} 短剧制作完成 · 共 {count} 镜"
+            if scoring:
+                message += " · 已配乐与混音"
             task.update(message=message)
             task.note(message)
             return [record]

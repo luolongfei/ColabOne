@@ -1,3 +1,4 @@
+import { colabOneDramaMixMatches } from "./colabOneDramaScore";
 import { it, expect } from "vitest";
 import {
   colabOneDramaProject,
@@ -266,4 +267,68 @@ it("stops starting uploads on failure and drains the others before retry", async
   ).rejects.toThrow("failed");
   expect(active).toBe(0);
   expect(started).toBe(3);
+});
+it("exports both soundtracks for the same picture and restores late dry links", async () => {
+  const { p, photos } = example();
+  p.scoreMode = "off";
+  p.shots[0].music = { mood: "suspense", intensity: 3, brief: "Soft pulse" };
+  const plan = colabOneDramaSnapshot(p);
+  p.versions.unshift(
+    {
+      task: "scored",
+      output: "music",
+      pass: "draft",
+      scoreMode: "auto",
+      plan,
+    },
+    {
+      task: "guided",
+      output: "hd",
+      pass: "final",
+      delivery: "sr1080",
+      scoreMode: "auto",
+      reuseDraftAudio: true,
+      plan,
+    },
+  );
+  p.shots[0].music = { mood: "playful", intensity: 2 };
+  const file = colabOneDramaFile(p, photos);
+  const raw = JSON.parse(await file.text());
+  expect(raw.links).toEqual({ draft: "music", sr1080: "hd" });
+  const { project, photos: images } = await colabOneOpenDramaFile(
+    file,
+    new Set(),
+    [{ id: "music" }, { id: "hd" }],
+  );
+  expect(project.scoreMode).toBe("off");
+  expect(project.shots[0].music).toEqual(p.shots[0].music);
+  expect(
+    colabOneDramaMixMatches(
+      { ...project, scoreMode: "auto" },
+      project.versions[1],
+    ),
+  ).toBe(false);
+  expect(
+    colabOneDramaMixMatches(
+      { ...plan, scoreMode: "auto" },
+      project.versions[1],
+    ),
+  ).toBe(true);
+  expect(project.versions).toMatchObject([
+    { output: "hd", scoreMode: "auto", reuseDraftAudio: true },
+    { output: "music", scoreMode: "auto" },
+  ]);
+  expect(project.pendingLinks?.ids).toEqual({ draft: "clip" });
+  const saved = colabOneDramaFile(project, images);
+  expect(JSON.parse(await saved.text()).mixes).toHaveLength(3);
+  colabOneRestoreDramaLinks(project, [{ id: "clip" }]);
+  expect(project.versions.at(-1)).toMatchObject({
+    output: "clip",
+    scoreMode: "off",
+  });
+  expect(project.pendingLinks).toBeUndefined();
+  raw.mixes.push({ key: "draft", output: "../other", scoreMode: "auto" });
+  await expect(
+    colabOneOpenDramaFile(new Blob([JSON.stringify(raw)]), new Set(), []),
+  ).rejects.toThrow();
 });

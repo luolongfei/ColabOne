@@ -15350,6 +15350,7 @@ async function openShortDramaStudio(
   page: import("@playwright/test").Page,
   create = true,
   finishCuts = false,
+  score = false,
 ) {
   const template = JSON.parse(
     fs.readFileSync(
@@ -15358,11 +15359,12 @@ async function openShortDramaStudio(
     ),
   ).templates.find((t: any) => t.id === "short-drama-h3");
   await mock(page, true);
-  const settings = { t: template, finishCuts };
-  await page.evaluate(({ t, finishCuts }) => {
+  const settings = { t: template, finishCuts, score };
+  await page.evaluate(({ t, finishCuts, score }) => {
     const w = window as any;
     const state = w.__state;
     state.workflows = [t];
+    if (score) state.runtime.capabilities.push("comfyui_short_drama_score");
     state.runtime.capabilities.push(
       "comfyui_short_drama_h3",
       "comfyui_short_drama_frames",
@@ -15495,6 +15497,10 @@ test("Short Drama Studio requires a capable runtime for 1080P and keeps legacy f
 }) => {
   const { studio } = await openShortDramaStudio(page);
   const { choice, submit } = await shootShortDramaSample(studio);
+  await expect(studio.getByText(/当前实例只出原声/)).toBeVisible();
+  await expect(studio.getByRole("button", { name: "给这版配乐" })).toHaveCount(
+    0,
+  );
   await chooseAntOption(page, choice, "Colab 超分");
   await expect(studio.getByText(/当前远端服务需热更新/)).toBeVisible();
   await expect(submit).toBeDisabled();
@@ -15516,13 +15522,141 @@ test("Short Drama Studio requires a capable runtime for 1080P and keeps legacy f
   for (const cut of cuts) {
     expect(cut).not.toHaveProperty("delivery");
     expect(cut).not.toHaveProperty("h3_confirmed");
+    expect(cut).not.toHaveProperty("score");
   }
+});
+
+test("Short Drama Studio scores cuts by default and compares cached mixes without retaking or changing HD settings", async ({
+  page,
+}) => {
+  const { studio, card } = await openShortDramaStudio(page, true, true, true);
+  await page.evaluate(() => {
+    (window as any).__state.runtime.capabilities.push(
+      "comfyui_short_drama_1080p",
+      "comfyui_short_drama_audio_guide",
+    );
+  });
+  const { choice, click, submit } = await shootShortDramaSample(studio);
+  const score = studio.getByRole("checkbox", { name: /AI 自动配乐/ });
+  const versions = studio.locator(".co-versionbox .co-version");
+  const calls = () =>
+    page.evaluate(() =>
+      (window as any).__calls
+        .filter((r: any) => r.action === "comfyui.run")
+        .map((r: any) =>
+          JSON.parse(r.payload.overrides["pipeline.episode_json"]),
+        ),
+    );
+  await expect(score).toBeChecked();
+  await expect(studio.getByText(/对白时自动压低音乐/)).toBeVisible();
+  await click("查看配乐设计");
+  await expect(studio.getByLabel("配乐分段")).toContainText("00:00 · 第 1 镜");
+  await expect(versions.first()).toContainText("已配乐");
+  await score.uncheck();
+  await click("制作原声版");
+  await expect(versions).toHaveCount(2);
+  await expect(versions.first()).toContainText("仅原声");
+  await click("对比配乐版");
+  await expect(studio.locator(".co-version.is-current")).toContainText(
+    "已配乐",
+  );
+  await click("对比原声版");
+  await chooseAntOption(page, choice, "Colab 超分");
+  await submit.click();
+  await expect(versions).toHaveCount(3);
+  await expect(versions.first()).toContainText("仅原声");
+  await click("关闭短剧片场");
+  await card.click();
+  await studio.locator(".co-project-card.is-recent").click();
+  await expect(score).not.toBeChecked();
+  await score.check();
+  await click("给这版配乐");
+  await expect(versions).toHaveCount(4);
+  await expect(versions.first()).toContainText("已配乐");
+  await click("对比原声版");
+  await expect(choice).toContainText("Colab 超分");
+  await click("对比配乐版");
+  const runs = await calls();
+  expect(runs).toHaveLength(4);
+  const [draft, dry, final, mixed] = runs;
+  expect(draft.score).toMatchObject({ mode: "auto", cues: [{ start: 1 }] });
+  expect(draft.score).not.toHaveProperty("remix_only");
+  expect(dry).toEqual({ ...draft, score: { mode: "off", remix_only: true } });
+  expect(final).toMatchObject({
+    delivery: "sr1080",
+    quality: "final",
+    reuse_draft_audio: true,
+    score: { mode: "off" },
+  });
+  expect(mixed).toEqual({
+    ...final,
+    score: { ...draft.score, remix_only: true },
+  });
+});
+
+test("Short Drama Studio safely stops on a missing cache after upgrading a legacy dry project", async ({
+  page,
+}) => {
+  const { studio, card } = await openShortDramaStudio(page);
+  const { click } = await shootShortDramaSample(studio);
+  await click("关闭短剧片场");
+  await page.evaluate(() => {
+    const w = window as any;
+    w.__state.runtime.capabilities.push("comfyui_short_drama_score");
+    const previous = w.mygo.call;
+    w.mygo.call = async (method: string, ...args: any[]) => {
+      const req = args[0];
+      if (
+        method === "ColabOneDesktop.Command" &&
+        req.action === "comfyui.run"
+      ) {
+        w.__calls.push(req);
+        const id = "missing-dry";
+        w.__state.runtime.tasks.unshift({
+          id,
+          kind: "comfyui_run",
+          state: "failed",
+          workflow_id: req.payload.workflow_id,
+          progress: 0,
+          error: "缺少原声分镜缓存，未重拍。",
+          created_at: Date.now() / 1000,
+        });
+        return JSON.stringify({ id, state: "failed" });
+      }
+      return previous(method, ...args);
+    };
+  });
+  await card.click();
+  await studio.locator(".co-project-card.is-recent").click();
+  await expect(studio.locator(".co-version.is-current")).toContainText(
+    "仅原声",
+  );
+  await click("给这版配乐");
+  await expect(studio.getByText("混音失败，保留原版")).toBeVisible();
+  await expect(studio.getByText("缺少原声分镜缓存，未重拍。")).toBeVisible();
+  await click("返回原版");
+  await expect(studio.locator(".co-version.is-current")).toContainText(
+    "仅原声",
+  );
+  const calls = await page.evaluate(() =>
+    (window as any).__calls
+      .filter((call: any) => call.action === "comfyui.run")
+      .map((call: any) =>
+        JSON.parse(call.payload.overrides["pipeline.episode_json"]),
+      ),
+  );
+  expect(calls).toHaveLength(2);
+  expect(calls[0]).not.toHaveProperty("score");
+  expect(calls[1]).toMatchObject({
+    ...calls[0],
+    score: { mode: "auto", remix_only: true },
+  });
 });
 
 test("Short Drama Studio distinguishes 1080P deliveries and gates each paid run without storing the key", async ({
   page,
 }) => {
-  const { studio } = await openShortDramaStudio(page, true, true);
+  const { studio } = await openShortDramaStudio(page, true, true, true);
   await page.evaluate(() => {
     const w = window as any;
     w.__state.runtime.capabilities.push(
@@ -15598,6 +15732,13 @@ test("Short Drama Studio distinguishes 1080P deliveries and gates each paid run 
   await submit.click();
   await click("确认本次付费生成");
   await expect(heading("正式版 · 1080P 再生成")).toBeVisible();
+  const score = studio.getByRole("checkbox", { name: /AI 自动配乐/ });
+  await score.uncheck();
+  await expect(studio.getByText(/更改设置不会重新提交/)).toBeVisible();
+  await expect(studio.getByRole("button", { name: "制作原声版" })).toHaveCount(
+    0,
+  );
+  await score.check();
   await click("移除本机密钥");
   await expect(studio.getByLabel("MiniMax API Key")).toHaveValue("");
   expect(await calls("short_drama.h3_configure")).toEqual([
@@ -15616,6 +15757,10 @@ test("Short Drama Studio distinguishes 1080P deliveries and gates each paid run 
     JSON.parse(r.overrides["pipeline.episode_json"]),
   );
   expect(runs).toHaveLength(4);
+  for (const cut of [draft, upscaled, native, paid]) {
+    expect(cut.score).toMatchObject({ mode: "auto", cues: [{ start: 1 }] });
+    expect(cut.score).not.toHaveProperty("remix_only");
+  }
   expect(draft.quality).toBe("draft");
   expect(upscaled).toMatchObject({
     quality: "final",
@@ -15661,7 +15806,7 @@ test("Short Drama Studio executing director edits an existing shot, retakes once
   page,
 }) => {
   test.setTimeout(60_000);
-  const { studio } = await openShortDramaStudio(page);
+  const { studio } = await openShortDramaStudio(page, true, false, true);
   const director = studio.getByRole("region", { name: "AI 执行导演" });
   const button = (name: string) =>
     director.getByRole("button", { name, exact: true });
@@ -15671,6 +15816,7 @@ test("Short Drama Studio executing director edits an existing shot, retakes once
   const wish = director.getByLabel("给执行导演的要求");
   await expect(button("编排分镜")).toBeDisabled();
   await expect(button("只审当前初剪")).toBeDisabled();
+  await expect(director.getByRole("checkbox", {name:/AI 自动配乐/})).toBeChecked();
 
   await page.evaluate(async () => {
     // Two distinct, seekable silent takes. The real decoder must sample the
@@ -15721,7 +15867,8 @@ test("Short Drama Studio executing director edits an existing shot, retakes once
     let reviews = 0;
     w.mygo.call = async (method: string, ...args: any[]) => {
       if (method === "ColabOneDesktop.OutputPreviewURL") {
-        if (!previews.has(args[0])) previews.set(args[0], urls[previews.size]);
+        if (!previews.has(args[0]))
+          previews.set(args[0], urls[Math.min(previews.size, 1)]);
         return previews.get(args[0]);
       }
       const req = args[0];
@@ -15736,12 +15883,24 @@ test("Short Drama Studio executing director edits an existing shot, retakes once
       if (mode === "director") {
         const input = JSON.parse(req.payload.input);
         const prior = input.current[0];
+        if (input.wish.includes("只改配乐"))
+          return JSON.stringify({
+            reply: "仅调整配乐。",
+            shots: [
+              {
+                source_id: prior.source_id,
+                unchanged: true,
+                music: { mood: "playful", intensity: 2 },
+              },
+            ],
+          });
         return JSON.stringify({
           reply: prior ? "已把停车位置改到黄线左侧。" : "已编排小车入场。",
           shots: [
             {
               source_id: prior?.source_id,
               title: "小车入场",
+              music: { mood: "suspense", intensity: 3, brief: "Muted strings" },
               kind: "shot",
               desc: prior
                 ? "红色小车向右行驶，停在黄线左侧。"
@@ -15824,7 +15983,7 @@ test("Short Drama Studio executing director edits an existing shot, retakes once
   expect(planned.plans[0].current).toEqual([]);
   expect(planned.plans[1].current[0].desc).toBe("红色小车向右行驶。");
   await expect(wish).toHaveValue("");
-  const permission = director.getByRole("checkbox");
+  const permission = director.getByRole("checkbox", {name:/自动重拍一轮/});
   await expect(permission).not.toBeChecked();
   await permission.check();
   await button("拍初剪并审片").click();
@@ -15835,6 +15994,12 @@ test("Short Drama Studio executing director edits an existing shot, retakes once
   const { films, checks, fixes } = await calls();
   expect(films.map((film: any) => film.quality)).toEqual(["draft", "draft"]);
   for (const [i, film] of films.entries()) {
+    expect(film.score).toEqual({
+      mode: "auto",
+      cues: [
+        { start: 1, mood: "suspense", intensity: 3, brief: "Muted strings" },
+      ],
+    });
     expect(film.shots).toHaveLength(1);
     expect(film.shots[0]).toMatchObject({
       shot_id: planned.plans[1].current[0].source_id,
@@ -15883,6 +16048,27 @@ test("Short Drama Studio executing director edits an existing shot, retakes once
         .evaluate((video: HTMLVideoElement) => video.currentTime),
     )
     .toBeCloseTo(inspected.checks[2].times[2], 1);
+
+  // An unchanged shot with new music may only hit the dry cache, even
+  // when the next review suggests a retake and a previous opt-in remains.
+  await toggle.click();
+  await permission.check();
+  await wish.fill("只改配乐，轻松俏皮。");
+  await button("拍初剪并审片").click();
+  await expect(director).toContainText("仅调整配乐。");
+  await expect(button("只审当前初剪")).toBeEnabled({ timeout: 20_000 });
+  const remixed = await calls();
+  expect(remixed.films).toHaveLength(3);
+  expect(remixed.films[2]).toEqual({
+    ...films[1],
+    score: {
+      mode: "auto",
+      remix_only: true,
+      cues: [{ start: 1, mood: "playful", intensity: 2 }],
+    },
+  });
+  expect(remixed.checks).toHaveLength(4);
+  expect(remixed.checks[3].criteria).toEqual(remixed.checks[2].criteria);
 });
 
 test("Short Drama Studio executing director stops before shooting when a plan is in flight", async ({
@@ -16245,7 +16431,7 @@ test("Short Drama Studio keeps the project on disk when a confirmed delete fails
 test("Short Drama Studio starts with a project, arranges a pasted story, adds a line in one click and submits only approved shots", async ({
   page,
 }) => {
-  const { studio, card } = await openShortDramaStudio(page);
+  const { studio, card } = await openShortDramaStudio(page, true, false, true);
   for (const name of ["林安", "何夏", "周明"]) {
     await studio.getByRole("button", { name: "添加角色", exact: true }).click();
     await studio.getByLabel("角色名", { exact: true }).fill(name);
@@ -16367,6 +16553,8 @@ test("Short Drama Studio starts with a project, arranges a pasted story, adds a 
         JSON.parse(r.payload.overrides["pipeline.episode_json"]),
       ),
   );
+  expect(audition.score).toEqual({mode:"off"});
+  for (const cut of runs) expect(cut.score.mode).toBe("auto");
   expect(audition.shots).toHaveLength(1);
   expect(audition.shots[0].cast_image_names).toEqual(["林安", "林安"]);
   expect(runs.map((r: any) => r.quality)).toEqual(["draft", "draft", "final"]);

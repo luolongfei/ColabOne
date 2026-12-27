@@ -884,6 +884,10 @@ def _build_workflow_task_summary(
             episode.delivery, "480P 初剪" if episode.quality == "draft" else "768P 正式版",
         )
         summary = f"{quality} · {len(episode.shots)} 镜 · {sum(s.duration_seconds for s in episode.shots)} 秒"
+        if episode.score:
+            summary += " · 自动配乐" if episode.score.mode == "auto" else " · 仅原声"
+            if episode.score.remix_only:
+                summary += " · 仅混音"
     elif pipeline_kind == "digital_human":
         audio_source = str(overrides.get("pipeline.audio_source") or "").strip().lower()
         if audio_source == "audio":
@@ -1742,6 +1746,7 @@ class ColabOneRuntime:
                 "comfyui_short_drama_views",
                 "comfyui_short_drama_line_cue",
                 "comfyui_short_drama_1080p",
+                "comfyui_short_drama_score",
                 "comfyui_anime_gen",
                 "comfyui_anime_gen_task_id",
                 "comfyui_audio_extract",

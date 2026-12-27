@@ -1,4 +1,8 @@
 import {
+  colabOneDramaMusic,
+  colabOneDramaMusicPlan,
+} from "./colabOneDramaMusic";
+import {
   colabOneDramaId,
   colabOneDramaSetupFields,
   colabOneDramaDirection,
@@ -7,6 +11,7 @@ import {
   colabOneDramaSnapshot,
   colabOneDramaVersionKey,
   type ColabOneDramaProject,
+  type ColabOneDramaLink,
   type ColabOneDramaShot,
   type ColabOneDramaVersion,
 } from "./colabOneShortDrama";
@@ -56,23 +61,42 @@ export function colabOneDramaFile(
     for (const key of [s.firstFrame, s.lastFrame, s.image])
       if (key) keys.add(key);
   const links: Record<string, string> = {};
+  const mixes: ColabOneDramaLink[] = [];
+  // Keep one local-library link per soundtrack and delivery. links remains
+  // readable in older clients, which can only show the latest take.
+  function add(link: ColabOneDramaLink) {
+    const { key, output, scoreMode = "off", scoreCues, reuseDraftAudio } = link;
+    if (mixes.some((m) => m.key === key && m.scoreMode === scoreMode)) return;
+    links[key] ??= output;
+    mixes.push({ key, output, scoreMode, scoreCues, reuseDraftAudio });
+  }
   for (const v of project.versions) {
     const key = colabOneDramaVersionKey(v);
     if (
-      (v.pass === "draft" || v.pass === "final") &&
-      !links[key] &&
+      key !== "trial" &&
+      key !== "audition" &&
       v.output &&
       colabOneDramaMatches(v.plan, plan)
     )
-      links[key] = v.output;
+      add({
+        key,
+        output: v.output,
+        scoreMode: v.scoreMode,
+        reuseDraftAudio: v.reuseDraftAudio,
+        // The editor may already contain a different, unrendered score.
+        scoreCues:
+          v.scoreMode === "auto"
+            ? (v.scoreCues ?? colabOneDramaMusicPlan(v.plan).cues)
+            : undefined,
+      });
   }
-  if (
-    project.pendingLinks &&
-    colabOneDramaMatches(project.pendingLinks.plan, plan)
-  ) {
-    for (const pass of cutKeys) {
-      const link = project.pendingLinks.ids[pass];
-      if (link && !links[pass]) links[pass] = link;
+  const pending = project.pendingLinks;
+  if (pending && colabOneDramaMatches(pending.plan, plan)) {
+    for (const link of pending.mixes ?? []) add(link);
+    for (const key of cutKeys) {
+      const output = pending.ids[key];
+      if (output && !pending.mixes?.some((m) => m.output === output))
+        add({ key, output });
     }
   }
   for (const shot of plan.shots)
@@ -88,9 +112,12 @@ export function colabOneDramaFile(
       throw new Error("工程较大，请减少未使用的参考照后再导出。");
     media[key] = url;
   }
-  const file = new Blob([JSON.stringify({ format, plan, media, links })], {
-    type: "application/json",
-  });
+  const file = new Blob(
+    [JSON.stringify({ format, plan, media, links, mixes })],
+    {
+      type: "application/json",
+    },
+  );
   if (file.size > COLABONE_DRAMA_FILE_BYTES)
     throw new Error("工程较大，请减少未使用的参考照后再导出。");
   return file;
@@ -139,6 +166,8 @@ export async function colabOneOpenDramaFile(
   project.style = text(raw.style, 400);
   if ((raw.autoCamera ?? raw.suspenseCamera) === true)
     project.autoCamera = true;
+  if (raw.scoreMode === "off" || raw.scoreMode === "auto")
+    project.scoreMode = raw.scoreMode;
   check(raw.format === "16:9" || raw.format === "9:16");
   project.format = raw.format;
   const actors = new Map<string, string>();
@@ -230,6 +259,8 @@ export async function colabOneOpenDramaFile(
       seed: whole(s.seed, 0, 2147483647),
       take: whole(s.take, 1, 999),
     };
+    const music = colabOneDramaMusic(s.music);
+    if (music) shot.music = music;
     if (s.views) {
       for (const [key, pics] of Object.entries(record(s.views))) {
         if (!actors.has(key)) continue;
@@ -276,7 +307,47 @@ export async function colabOneOpenDramaFile(
     ids[pass] = link;
   }
   if (project.shots.length && Object.keys(ids).length) {
-    project.pendingLinks = { plan: colabOneDramaSnapshot(project), ids };
+    const mixes: ColabOneDramaLink[] = [];
+    for (const item of rows(data.mixes ?? [], cutKeys.length * 2)) {
+      const m = record(item);
+      const key = cutKeys.find((k) => k === m.key);
+      const output = id(m.output);
+      check(
+        key && ids[key] && (m.scoreMode === "auto" || m.scoreMode === "off"),
+      );
+      check(
+        !mixes.some(
+          (v) =>
+            v.output === output ||
+            (v.key === key && v.scoreMode === m.scoreMode),
+        ),
+      );
+      check(
+        output === ids[key] ||
+          (mixes.some((v) => v.key === key) &&
+            !Object.values(ids).includes(output)),
+      );
+      const mix: ColabOneDramaLink = { key, output, scoreMode: m.scoreMode };
+      if (typeof m.reuseDraftAudio === "boolean")
+        mix.reuseDraftAudio = m.reuseDraftAudio;
+      if (mix.scoreMode === "auto" && m.scoreCues) {
+        let last = 0;
+        mix.scoreCues = rows(m.scoreCues, project.shots.length).map((row) => {
+          const cue = colabOneDramaMusic(row);
+          const start = whole(
+            record(row).start,
+            last + 1,
+            project.shots.length,
+          );
+          check(cue && (last > 0 || start === 1));
+          last = start;
+          return { start, ...cue };
+        });
+        check(mix.scoreCues.length);
+      }
+      mixes.push(mix);
+    }
+    project.pendingLinks = { plan: colabOneDramaSnapshot(project), ids, mixes };
     colabOneRestoreDramaLinks(project, outputs);
   }
   project.step = project.shots.length || project.story ? 1 : 0;
@@ -294,17 +365,28 @@ export function colabOneRestoreDramaLinks(
   for (const pass of cutKeys) {
     const link = pending.ids[pass];
     if (!link) continue;
-    const output = outputs.find((o) => o.id === link);
-    if (!output) continue;
-    const version: ColabOneDramaVersion = {
-      task: output.task_id || output.id,
-      output: output.id,
-      pass: pass === "draft" ? "draft" : "final",
-      ...(pass === "sr1080" || pass === "h3_1080" ? { delivery: pass } : {}),
-      plan: pending.plan,
-    };
-    project.versions.push(version);
+    const mixes = (pending.mixes ?? []).filter((m) => m.key === pass);
+    if (!mixes.length) mixes.push({ key: pass, output: link });
     delete pending.ids[pass];
+    for (const mix of mixes) {
+      const output = outputs.find((o) => o.id === mix.output);
+      if (!output) {
+        pending.ids[pass] ??= mix.output;
+        continue;
+      }
+      const version: ColabOneDramaVersion = {
+        task: output.task_id || output.id,
+        output: output.id,
+        pass: pass === "draft" ? "draft" : "final",
+        ...(pass === "sr1080" || pass === "h3_1080" ? { delivery: pass } : {}),
+        scoreMode: mix.scoreMode,
+        scoreCues: mix.scoreCues,
+        reuseDraftAudio: mix.reuseDraftAudio,
+        plan: pending.plan,
+      };
+      project.versions.push(version);
+      pending.mixes = pending.mixes?.filter((m) => m.output !== mix.output);
+    }
   }
   if (!Object.keys(pending.ids).length) delete project.pendingLinks;
 }
