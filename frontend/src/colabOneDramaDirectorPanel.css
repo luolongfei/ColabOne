@@ -1,0 +1,294 @@
+#co-short-drama .co-app .co-director-panel {
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto 20px;
+  background: var(--co-bg);
+  border: 1px solid var(--co-line);
+  border-radius: var(--co-round);
+  font-size: 13px;
+  line-height: 1.55;
+  container-type: inline-size;
+
+  & .co-director-head,
+  & .co-director-toggle,
+  & .co-director-slate,
+  & .co-director-guide,
+  & .co-director-actions,
+  & .co-director-filters {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  & .co-director-head {
+    padding: 4px 10px 4px 14px;
+  }
+  & .co-director-toggle {
+    flex: 1;
+    min-height: 44px;
+    text-align: left;
+    gap: 10px;
+    border-radius: 8px;
+  }
+  & .co-director-icon {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    color: var(--co-action);
+    background: var(--co-soft);
+    border-radius: 9px;
+    font-size: 17px;
+  }
+  & .co-director-toggle strong {
+    font-size: 14px;
+    white-space: nowrap;
+  }
+  & .co-director-state,
+  & .co-director-settings span {
+    color: var(--co-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  & .co-director-state {
+    flex: 1;
+    font-size: 12px;
+  }
+  & .co-director-caret {
+    color: var(--co-dim);
+  }
+  & .co-director-toggle:hover,
+  & .co-director-stop {
+    color: var(--co-action);
+  }
+  & .co-director-toggle[aria-expanded="true"] .co-director-caret {
+    transform: rotate(180deg);
+  }
+  & .co-director-settings {
+    max-width: 28%;
+    &.is-empty {
+      max-width: none;
+      flex: none;
+      & span {
+        color: var(--co-action);
+      }
+    }
+  }
+  & .co-director-stop {
+    flex: none;
+  }
+  & .co-director-running {
+    padding: 0 16px 10px;
+  }
+  & .co-director-body {
+    border-top: 1px solid var(--co-line);
+    padding: 14px 16px;
+    display: grid;
+    gap: 16px;
+  }
+  & .co-director-chat {
+    display: grid;
+    align-content: start;
+    gap: 10px;
+  }
+  & .co-director-log,
+  & .co-director-list {
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding-right: 5px;
+    scrollbar-width: thin;
+  }
+  & .co-director-log {
+    max-height: 118px;
+  }
+  & .co-director-message {
+    display: grid;
+    grid-template-columns: 2.3em minmax(0, 1fr) auto;
+    gap: 8px;
+    white-space: pre-wrap;
+    align-items: start;
+    & + .co-director-message {
+      margin-top: 8px;
+    }
+    & b {
+      color: var(--co-action);
+    }
+    &.is-user > :is(b, span) {
+      color: var(--co-dim);
+    }
+  }
+  & .co-director-reuse {
+    color: var(--co-action);
+    font-size: 12px;
+    padding: 0 4px;
+  }
+  & .co-director-compose {
+    background: var(--co-paper);
+    border: 1px solid var(--co-rule);
+    border-radius: 10px;
+    padding: 9px 11px 6px;
+    &:focus-within {
+      border-color: var(--co-action);
+      box-shadow: 0 0 0 3px var(--co-soft);
+    }
+    & textarea {
+      border: 0;
+      background: transparent;
+      min-height: 44px;
+      padding: 0;
+      outline: none;
+    }
+  }
+  & .co-director-slate,
+  & .co-director-guide {
+    justify-content: space-between;
+  }
+  & .co-director-actions,
+  & .co-director-filters {
+    flex-wrap: wrap;
+    gap: 6px;
+    & .co-btn {
+      min-height: 34px;
+      padding-inline: 10px;
+    }
+  }
+  & .co-director-permission {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    cursor: pointer;
+    & input {
+      flex: none;
+      width: 15px;
+      height: 15px;
+      margin-top: 3px;
+      accent-color: var(--co-action);
+    }
+    & .co-hint {
+      display: inline-block;
+      margin-left: 8px;
+    }
+  }
+  & .co-director-note {
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  & .co-director-reports {
+    border-top: 1px solid var(--co-line);
+    padding-top: 12px;
+  }
+  & .co-director-filters {
+    gap: 3px;
+    & .co-btn {
+      padding-inline: 7px;
+    }
+  }
+  & .co-director-list {
+    max-height: 242px;
+    & article {
+      padding: 10px 0;
+    }
+    & article + article {
+      border-top: 1px solid var(--co-line);
+    }
+    & article > b,
+    & .co-director-fix b {
+      color: var(--co-action);
+      font-size: 12px;
+      margin-right: 7px;
+    }
+    & p {
+      font-size: 13px;
+      line-height: 1.6;
+    }
+    & .co-director-fix {
+      margin-top: 5px;
+      color: var(--co-ink);
+    }
+  }
+  & .co-director-slate {
+    margin-bottom: 4px;
+    & .co-btn {
+      flex: none;
+      color: var(--co-action);
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+      padding-inline: 8px;
+    }
+  }
+  @container (min-width: 804px) {
+    & .co-director-body.is-split {
+      grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+    }
+    & .co-director-reports {
+      border-block-start: 0;
+      padding-block-start: 0;
+      border-left: 1px solid var(--co-line);
+      padding-left: 16px;
+    }
+  }
+  @container (max-width: 535px) {
+    & .co-director-head {
+      padding-inline: 10px;
+    }
+    & .co-director-toggle {
+      display: grid;
+      grid-template-columns: 28px 1fr auto;
+      gap: 0 7px;
+      padding-block: 4px;
+    }
+    & .co-director-icon,
+    & .co-director-caret {
+      grid-row: 1 / 3;
+    }
+    & .co-director-caret {
+      grid-column: 3;
+    }
+    & .co-director-state {
+      grid-row: 2;
+    }
+    & .co-director-settings {
+      padding-inline: 6px;
+      font-size: 15px;
+    }
+    & .co-director-settings:not(.is-empty) span,
+    & .co-director-settings.is-empty svg,
+    & .co-director-shortcut {
+      display: none;
+    }
+    & .co-director-settings.is-empty {
+      font-size: 12px;
+    }
+    & .co-director-body {
+      padding: 10px;
+    }
+    & .co-director-permission .co-hint {
+      display: block;
+      margin-left: 0;
+    }
+    & .co-director-actions .co-btn,
+    & .co-director-filters .co-btn {
+      flex: 1 1 auto;
+      min-height: 38px;
+      padding-inline: 5px;
+    }
+    & .co-director-filters .co-btn {
+      font-size: 12px;
+      gap: 3px;
+      padding-inline: 3px;
+    }
+    & .co-director-filters svg {
+      display: none;
+    }
+  }
+  @container (max-width: 335px) {
+    & .co-director-actions .co-btn {
+      font-size: 12px;
+      padding-inline: 3px;
+    }
+    & .co-director-actions svg {
+      display: none;
+    }
+  }
+}

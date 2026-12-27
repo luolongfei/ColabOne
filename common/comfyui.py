@@ -1463,6 +1463,7 @@ class ColabOneShortDramaShot(BaseModel):
     cast_images: list[str] = Field(default_factory=list, max_length=9)
     cast_image_names: list[str] = Field(default_factory=list, max_length=9)
     cast_image_views: list[str] = Field(default_factory=list, max_length=9)
+    line_cue: Literal["", "start", "after"] = ""
     dialogues: list[ColabOneShortDramaLine] = Field(default_factory=list, max_length=8)
 
     def media(self) -> list[str]:
@@ -1476,6 +1477,8 @@ class ColabOneShortDramaShot(BaseModel):
             raise ValueError("每个镜头最多使用 9 张有效参考图")
         if self.offscreen and self.cast_images:
             raise ValueError("角色不出镜时请移除角色参考图")
+        if self.line_cue and not self.dialogues:
+            raise ValueError("有台词的镜头才能指定起声时机")
         if self.kind == "card" and (not self.start_keyframe or count != 1 or self.dialogues):
             raise ValueError("字幕卡需要单张画面且不能包含人物对白")
         if len(self.cast_image_names) != len(self.cast_images) or any(

@@ -11,7 +11,12 @@ import {
   colabOneDramaParse,
   type ColabOneDramaRole,
 } from "./colabOneShortDrama";
-import { colabOneDramaViewHint } from "./colabOneDramaViews";
+import {
+  colabOneDramaAutoViews,
+  colabOneDramaNeutralViews,
+  colabOneDramaPhotoRisk,
+  colabOneDramaViewHint,
+} from "./colabOneDramaViews";
 import {
   colabOneDramaPhotoLabel,
   colabOneDramaReplaceCostume,
@@ -66,6 +71,101 @@ function example() {
   return { p, shot, render };
 }
 describe("Director photo selection and continuity", () => {
+  it("uses neutral portraits and full-body angles for a prop shot without changing the role library", () => {
+    const { p, shot, render } = example();
+    const r = p.roles[0];
+    const extra = [
+      "原始定妆 / 全身造型",
+      "全身环绕 / 正面手持道具",
+      "头部环绕 / 右前45度",
+      "头部环绕 / 左前45度",
+      "头部环绕 / 右侧90度",
+      "全身环绕 / 左侧90度",
+      "全身环绕 / 右前45度",
+      "全身环绕 / 右侧90度",
+    ];
+    extra.forEach((label, i) => {
+      r.photos.push("extra" + i);
+      r.photoLabels!["extra" + i] = label;
+    });
+    shot.cast = [r.id];
+    const before = colabOneDramaSnapshot(p);
+    const req = render();
+    expect(req.cast_images.slice(0, 2)).toEqual(["pic02", "pic08"]);
+    expect(req.cast_images).toHaveLength(9);
+    expect(req.cast_image_views?.slice(0, 2)).toEqual([
+      "frontal portrait",
+      "frontal full body and wardrobe",
+    ]);
+    expect(req.cast_images).toEqual(
+      colabOneDramaNeutralViews(shot, r).slice(0, 9),
+    );
+    for (const key of req.cast_images) {
+      expect(r.photoLabels![key]).toMatch(/环绕/);
+      expect(colabOneDramaPhotoRisk(r.photoLabels![key])).toBe(false);
+    }
+    expect(p.roles).toEqual(before.roles);
+    expect(shot.views).toBeUndefined();
+    expect(shot.priority).toEqual({});
+  });
+  it("keeps the original order for ordinary shots and existing directed takes until an action or retake is requested", () => {
+    const { p, shot } = example();
+    const first = () => colabOneDramaRefs(shot, p.roles)[0]?.photo;
+    shot.desc = "林安在门前等人。";
+    expect(first()).toBe("pic00");
+    shot.lines[0].text = "快趴下！";
+    expect(first()).toBe("pic02");
+    delete shot.setup;
+    shot.direction = colabOneDramaDirection(shot, p, {
+      action: "They dive for cover.",
+      ambience: "Street noise.",
+      voices: ["Urgent."],
+    });
+    expect(shot.direction?.source).toBeTruthy();
+    expect(first()).toBe("pic00");
+    shot.setup = { pace: "自动" };
+    expect(first()).toBe("pic02");
+    delete shot.direction;
+    shot.lines[0].text = "有人吗？";
+    shot.setup = { pace: "迅速" };
+    expect(first()).toBe("pic02");
+    shot.setup = { propContinuity: "钥匙始终留在左手" };
+    expect(first()).toBe("pic02");
+    shot.setup = { retakeIssues: "道具穿帮" };
+    expect(first()).toBe("pic02");
+    shot.setup = { pace: "舒缓" };
+    expect(first()).toBe("pic00");
+  });
+  it("honors even an original pinned pose, while automatic additions avoid props and reserved frames", () => {
+    const { p, shot, render } = example();
+    shot.cast = ["r0"];
+    shot.priority.r0 = "pic00";
+    shot.image = "pic08";
+    shot.firstFrame = "pic03";
+    shot.lastFrame = "pic01";
+    expect(colabOneDramaNeutralViews(shot, p.roles[0])).toEqual(["pic02"]);
+    expect(render().cast_images).toEqual(["pic00", "pic02"]);
+    shot.views = { r0: ["pic06", "pic00"] };
+    expect(render().cast_images).toEqual(["pic06", "pic00"]);
+  });
+  it("falls back to available identities when standard angles are missing", () => {
+    const { p, shot } = example();
+    const r = p.roles[0];
+    r.photos = ["a", "b"];
+    r.photoLabels = { a: "原始定妆 / 选定肖像", b: "外景剧照" };
+    expect(colabOneDramaNeutralViews(shot, r)).toEqual([]);
+    expect(colabOneDramaAutoViews(shot, r)).toEqual(["a"]);
+    shot.image = "a";
+    expect(colabOneDramaAutoViews(shot, r)).toEqual(["b"]);
+    shot.image = "";
+    r.photoLabels.b = "个人照片";
+    expect(colabOneDramaAutoViews(shot, r)).toEqual(["b"]);
+    delete r.photoLabels;
+    expect(colabOneDramaAutoViews(shot, r)).toEqual(["a", "b"]);
+    expect(colabOneDramaPhotoRisk("全身环绕 / 正面 无道具 无遮挡")).toBe(false);
+    expect(colabOneDramaPhotoRisk("profile holding a book")).toBe(true);
+    expect(colabOneDramaPhotoRisk("full body without props")).toBe(false);
+  });
   it("reserves one priority and another clear portrait per person, and ignores a bystander's back in a prop", () => {
     const { p, shot, render } = example();
     shot.frame = "侧面全景";
@@ -91,9 +191,9 @@ describe("Director photo selection and continuity", () => {
     const req = render();
     expect(req.cast_images).toEqual([
       "pic05",
-      "pic10",
-      "pic20",
-      "pic30",
+      "pic12",
+      "pic22",
+      "pic32",
       "pic06",
       "pic04",
     ]);

@@ -50,6 +50,21 @@ const filter = ref<ColabOneDramaSheetFilter>("all");
 const filtered = computed(() =>
   colabOneDramaFilterSheet(sheet.value.scenes, actor.value, filter.value),
 );
+const firstShot = computed(() => filtered.value.visible[0]?.rows[0]?.index);
+const warnings = computed(() =>
+  sheet.value.scenes.reduce(
+    (total, scene) =>
+      total + scene.rows.filter((row) => row.issues.length).length,
+    0,
+  ),
+);
+function reviewFiltered() {
+  if (firstShot.value !== undefined) emit("review", firstShot.value);
+}
+function showWarnings() {
+  actor.value = "";
+  filter.value = "attention";
+}
 function exportSheet() {
   if (props.canExport === false) return;
   const data = new Blob([colabOneDramaProductionCsv(props.plan)], {
@@ -88,9 +103,15 @@ function exportSheet() {
         </button>
         <button
           class="co-btn co-primary"
-          @click="emit('review', filtered.visible[0]?.rows[0]?.index ?? 0)"
+          :disabled="firstShot === undefined"
+          :title="
+            firstShot === undefined
+              ? '没有符合条件的镜头'
+              : '从第 ' + (firstShot + 1) + ' 镜开始审片'
+          "
+          @click="reviewFiltered"
         >
-          <PhPlay />进入审片
+          <PhPlay />{{ filter === "retake" ? "查看待重拍" : "进入审片" }}
         </button>
       </div>
     </div>
@@ -120,11 +141,20 @@ function exportSheet() {
       </button>
     </div>
     <div
-      v-else-if="sheet.lines || plan.shots.some((s) => s.kind !== 'card')"
+      v-else-if="
+        !warnings && (sheet.lines || plan.shots.some((s) => s.kind !== 'card'))
+      "
       class="co-row co-gap co-sheet-ready"
     >
       <PhCheckCircle /> H3 拍摄指令已就绪
     </div>
+    <button
+      v-if="warnings"
+      class="co-btn co-quiet co-small co-sheet-warnings"
+      @click="showWarnings"
+    >
+      <PhWarningCircle />全片有 {{ warnings }} 镜需检查画面、定妆或对白
+    </button>
     <div class="co-row co-between co-sheet-filters">
       <div class="co-row co-gap" role="group" aria-label="按状态筛选场记">
         <button
@@ -147,7 +177,13 @@ function exportSheet() {
       </div>
     </div>
     <div v-if="!filtered.visible.length" class="co-empty">
-      <p>没有符合条件的镜头</p>
+      <p>
+        {{
+          filter === "unmarked" && filtered.counts.all
+            ? "当前镜头都已标记"
+            : "没有符合条件的镜头"
+        }}
+      </p>
       <button
         class="co-btn co-small"
         @click="
@@ -174,6 +210,10 @@ function exportSheet() {
         v-for="row in scene.rows"
         :key="row.shot.id"
         class="co-sheet-shot"
+        :class="{
+          'is-retake': row.shot.review === 'retake',
+          'is-retain': row.shot.review === 'retain',
+        }"
         :aria-label="'第 ' + (row.index + 1) + ' 镜'"
       >
         <div class="co-sheet-slate">
@@ -256,15 +296,21 @@ function exportSheet() {
                 ><dt>定妆参考</dt>
                 <dd>{{ row.photos.join("\n") }}</dd></template
               >
-              <template v-if="row.direction">
+              <template v-if="row.cue && !row.shot.setup?.lineCue"
+                ><dt>首句起声</dt>
+                <dd>{{ row.cue }}</dd></template
+              >
+              <template v-if="row.action">
                 <dt>H3 指令</dt>
                 <dd lang="en">
                   {{
                     [
-                      row.direction.action,
-                      row.direction.ambience,
-                      ...row.direction.voices,
-                    ].join("\n")
+                      row.action,
+                      row.direction?.ambience,
+                      ...(row.direction?.voices || []),
+                    ]
+                      .filter(Boolean)
+                      .join("\n")
                   }}
                 </dd>
               </template>

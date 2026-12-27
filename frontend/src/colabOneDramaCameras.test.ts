@@ -54,8 +54,15 @@ describe("Classic camera techniques", () => {
       ...before,
       framing: before.framing,
       camera_motion: expect.stringContaining(camera.movement),
+      visual_prompt: expect.stringContaining(camera.english),
     });
     expect(payload().camera_motion).toContain("首尾构图");
+    expect(
+      payload().visual_prompt.startsWith(
+        before.visual_prompt.split(" Locked Off")[0],
+      ),
+    ).toBe(true);
+    expect(payload().visual_prompt).not.toContain("Locked Off");
     expect(payload().camera_motion.length).toBeLessThanOrEqual(160);
     shot.camera = "我自己写的移动轨迹";
     expect(colabOneDramaCameraFor(shot)).toBeUndefined();
@@ -107,6 +114,7 @@ describe("Classic camera techniques", () => {
     expect(colabOneDramaCameraFor(sh)?.name).toBe("推轨");
     expect(sh.camera).not.toContain("首尾");
     expect(sh.setup).toEqual({
+      pace: "自动",
       composition: "过肩镜头",
       angle: "低机位仰拍",
       focus: "移焦",

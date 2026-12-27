@@ -2,6 +2,18 @@ import {
   colabOneDramaAutoViews,
   colabOneDramaViewHint,
 } from "./colabOneDramaViews";
+import {
+  colabOneDramaActionNotes,
+  colabOneDramaLineCue,
+  colabOneDramaLineCues,
+  colabOneDramaPaces,
+} from "./colabOneDramaAction";
+import {
+  colabOneDramaBeatCast,
+  colabOneDramaBeatExtras,
+  colabOneDramaBeatFor,
+  colabOneDramaBeatSources,
+} from "./colabOneDramaBeats";
 export type ColabOneDramaRole = {
   id: string;
   name: string;
@@ -10,7 +22,7 @@ export type ColabOneDramaRole = {
   photos: string[];
   photoLabels?: Record<string, string>;
 };
-export const colabOneDramaSetupFields = {
+const setupDescription = {
   angle: "机位角度",
   composition: "构图",
   lens: "焦距",
@@ -19,14 +31,27 @@ export const colabOneDramaSetupFields = {
   blocking: "人物调度",
   props: "服化道",
 } as const;
+export const colabOneDramaSetupFields = {
+  ...setupDescription,
+  pace: "动作节奏",
+  lineCue: "起声时机",
+  cameraGuide: "摄影补充",
+  propContinuity: "道具接戏",
+  retakeIssues: "补拍要求",
+  blockingBeat: "动作分拍",
+  initiator: "动作发起者",
+  recipient: "动作承受者",
+} as const;
 export type ColabOneDramaSetup = Partial<
   Record<keyof typeof colabOneDramaSetupFields, string>
 >;
 export function colabOneDramaSetupText(setup?: ColabOneDramaSetup) {
   if (!setup) return "";
-  return (Object.keys(colabOneDramaSetupFields) as (keyof ColabOneDramaSetup)[])
+  // Timing and continuity overrides are compiled separately at submission.
+  // Changing a take note must not invalidate an existing English translation.
+  return (Object.keys(setupDescription) as (keyof typeof setupDescription)[])
     .filter((k) => setup[k]?.trim())
-    .map((k) => colabOneDramaSetupFields[k] + "：" + setup[k]!.trim())
+    .map((k) => setupDescription[k] + "：" + setup[k]!.trim())
     .join("，");
 }
 export type ColabOneDramaLine = {
@@ -90,6 +115,8 @@ export type ColabOneDramaVersion = {
   output?: string;
 };
 export interface ColabOneDramaProject extends ColabOneDramaPlan {
+  // Private to this local project, excluded from portable plans and renders.
+  director?: import("./colabOneDramaDirectorRun").ColabOneDirectorSession;
   selectedTask?: string;
   pendingLinks?: {
     plan: ColabOneDramaPlan;
@@ -161,6 +188,7 @@ export function colabOneDramaShot(
     sound: "",
     image: "",
     priority: {},
+    ...(kind !== "card" && { setup: { pace: "自动" } }),
     locked: false,
     take: 1,
     seed: colabOneDramaSeed(),
@@ -391,7 +419,7 @@ export function colabOneDramaInsert(
   middle.scene = left?.scene || "";
   if (left?.setup && kind !== "card") {
     const { lighting, props } = left.setup;
-    if (lighting || props) middle.setup = { lighting, props };
+    if (lighting || props) middle.setup = { ...middle.setup, lighting, props };
   }
   if (kind === "reaction") {
     const who =
@@ -537,6 +565,40 @@ export function colabOneDramaArrange(v: unknown, roles: ColabOneDramaRole[]) {
         : [];
       s.lines = colabOneDramaLines(entry.lines, roles);
     }
+    if (s.setup && entry.setup && typeof entry.setup === "object") {
+      const setup = entry.setup as Entry;
+      // Keep the director's editable shot settings when the writing service
+      // returns them alongside the prose, even without a usable translation.
+      for (const key of Object.keys(
+        setupDescription,
+      ) as (keyof typeof setupDescription)[]) {
+        const value = clean(
+          setup[key],
+          key === "blocking" || key === "props" ? 300 : 100,
+        );
+        if (value && !/[<>]|\bperformer\s*\d/i.test(value))
+          s.setup[key] = value;
+      }
+      const pace = clean(setup.pace, 12);
+      const cue = clean(setup.lineCue, 12);
+      const prop = clean(setup.propContinuity, 180);
+      if (colabOneDramaPaces.some((option) => option === pace))
+        s.setup.pace = pace;
+      if (
+        s.lines.length &&
+        colabOneDramaLineCues.some((option) => option === cue)
+      )
+        s.setup.lineCue = cue;
+      if (prop) s.setup.propContinuity = prop;
+      Object.assign(
+        s.setup,
+        colabOneDramaBeatSetup(s, roles, {
+          blockingBeat: clean(setup.blockingBeat, 40),
+          initiator: clean(setup.initiator, 100),
+          recipient: clean(setup.recipient, 100),
+        }),
+      );
+    }
     return s;
   });
 }
@@ -606,6 +668,103 @@ export function colabOneDramaParse(text: string, roles: ColabOneDramaRole[]) {
   return shots;
 }
 
+// User choices can outlive cast edits and imported projects. Validate the beat
+// and both ends of the interaction against this shot before every request.
+export function colabOneDramaBeatSetup(
+  s: ColabOneDramaShot,
+  roles: ColabOneDramaRole[],
+  setup = s.setup,
+): ColabOneDramaSetup {
+  if (!setup?.blockingBeat) return {};
+  const beat = colabOneDramaBeatFor({ ...s, setup });
+  if (!beat) return {};
+  const cast = colabOneDramaBeatCast(s, roles);
+  const valid = (name: string, at: "initiator" | "recipient") =>
+    !/[<>\r\n]/.test(name) &&
+    (Object.hasOwn(colabOneDramaBeatSources, name)
+      ? colabOneDramaBeatExtras(beat.name, at).includes(name)
+      : cast.filter((r) => r.name === name).length === 1);
+  const { initiator, recipient } = setup;
+  const result: ColabOneDramaSetup = { blockingBeat: beat.name };
+  if (initiator && valid(initiator, "initiator")) result.initiator = initiator;
+  if (
+    beat.b &&
+    recipient &&
+    recipient !== initiator &&
+    valid(recipient, "recipient")
+  )
+    result.recipient = recipient;
+  return result;
+}
+
+// Handwritten directions use names. Special offscreen sources are already
+// covered by the English action notes and never require an actor reference.
+function beatCastText(s: ColabOneDramaShot, roles: ColabOneDramaRole[]) {
+  const { blockingBeat, initiator, recipient } = colabOneDramaBeatSetup(
+    s,
+    roles,
+  );
+  if (!blockingBeat) return "";
+  const beat = colabOneDramaBeatFor(s)!;
+  const label = (part: string, name?: string) =>
+    name && !Object.hasOwn(colabOneDramaBeatSources, name) ? part + name : "";
+  return [label(beat.a, initiator), label(beat.b, recipient)]
+    .filter(Boolean)
+    .join("，");
+}
+
+// Shared by the editor, review preview, shot log, CSV and both render passes.
+export function colabOneDramaVisual(
+  s: ColabOneDramaShot,
+  plan: ColabOneDramaPlan,
+  localized = plan.shots.some((sh) => !!colabOneDramaDirection(sh, plan)),
+  technical = colabOneDramaDirection(s, plan),
+) {
+  const roles = plan.roles;
+  const cast = s.excludeCast ? [] : rolesForShot(s, roles);
+  const direction = s.desc.trim() || colabOneDramaFramePrompt(s);
+  // A silent actor's written biography can turn into unintended narration.
+  // Reference views already carry their likeness. Keep the role brief for
+  // actors without a photo and reserve speaking style for actual dialogue.
+  const speaking = s.lines.some((line) => line.text.trim());
+  const castText = cast
+    .filter((r) => speaking || !r.photos.length)
+    .map(
+      (r) =>
+        r.name +
+        "（" +
+        [r.intro, speaking ? r.personality : ""]
+          .filter(Boolean)
+          .join("，")
+          .slice(0, 200) +
+        "）",
+    )
+    .join("；");
+  const visual =
+    technical?.action ??
+    (localized && plan.style ? plan.style + "\n" : "") +
+      (castText ? "出场人物：" + castText + "。\n" : "") +
+      (s.excludeCast ? "剧中角色不出镜，对白只作画外音。\n" : "") +
+      [direction, colabOneDramaSetupText(s.setup), beatCastText(s, roles)]
+        .filter(Boolean)
+        .join("\n");
+  const notes = colabOneDramaActionNotes(
+    s,
+    roles,
+    technical ?? null,
+    visual.length,
+  );
+  const visual_prompt = [visual, notes].filter(Boolean).join(" ");
+
+  return { visual, notes, visual_prompt };
+}
+
+function rolesForShot(s: ColabOneDramaShot, roles: ColabOneDramaRole[]) {
+  return colabOneDramaCast(s)
+    .map((id) => roles.find((r) => r.id === id))
+    .filter((role): role is ColabOneDramaRole => !!role);
+}
+
 export function colabOneDramaPayload(
   plan: ColabOneDramaPlan,
   quality: "draft" | "final",
@@ -634,39 +793,22 @@ export function colabOneDramaPayload(
     );
     if (assigned.some((r) => !r))
       throw new Error(prefix + "需要重新选择出场角色。");
-    const cast = s.excludeCast ? [] : assigned;
     if (colabOneDramaMinimumRefs(s, roles) > 9)
       throw new Error(
         prefix + "出场角色过多或指定图片超出 9 张，请减少选图或拆镜。",
       );
-    // A silent actor's written biography can turn into unintended narration.
-    // Reference views already carry their likeness. Keep the role brief for
-    // actors without a photo and reserve speaking style for actual dialogue.
-    const speaking = s.lines.some((line) => line.text.trim());
-    const castText = cast
-      .filter((r) => speaking || !r!.photos.length)
-      .map(
-        (r) =>
-          r!.name +
-          "（" +
-          [r!.intro, speaking ? r!.personality : ""]
-            .filter(Boolean)
-            .join("，")
-            .slice(0, 200) +
-          "）",
-      )
-      .join("；");
     const technical = directions[i];
+    const lineCue = colabOneDramaLineCue(s, technical ?? null);
     const alias = (name: string) =>
       technical
         ? "performer " + (roles.findIndex((r) => r.name === name) + 1)
         : name;
-    const visual_prompt =
-      technical?.action ??
-      (localized && plan.style ? plan.style + "\n" : "") +
-        (castText ? "出场人物：" + castText + "。\n" : "") +
-        (s.excludeCast ? "剧中角色不出镜，对白只作画外音。\n" : "") +
-        [direction, colabOneDramaSetupText(s.setup)].filter(Boolean).join("\n");
+    const { visual_prompt } = colabOneDramaVisual(
+      s,
+      plan,
+      localized,
+      technical,
+    );
     if (visual_prompt.length > 4000)
       throw new Error(prefix + "画面说明太长，请拆镜。");
     return {
@@ -676,6 +818,7 @@ export function colabOneDramaPayload(
       take: s.take,
       seed: s.seed,
       duration_seconds: s.seconds,
+      ...(lineCue && { line_cue: lineCue }),
       visual_prompt,
       framing: technical ? "" : s.frame,
       camera_motion: technical ? "" : s.camera,

@@ -2,6 +2,11 @@
 import { Select as ASelect } from "ant-design-vue";
 import { computed, ref, watch } from "vue";
 import {
+  colabOneDramaAction,
+  colabOneDramaActionIssues,
+  colabOneDramaPaces,
+} from "./colabOneDramaAction";
+import {
   colabOneDramaCameraGroups,
   colabOneDramaCameraFor,
   colabOneDramaCameras,
@@ -9,13 +14,16 @@ import {
   colabOneDramaDirectCamera,
 } from "./colabOneDramaCameras";
 import {
+  colabOneDramaDirection,
   colabOneDramaSetupFields,
+  type ColabOneDramaPlan,
   type ColabOneDramaShot,
   type ColabOneDramaSetup,
 } from "./colabOneShortDrama";
 
 const props = defineProps<{
   shot: ColabOneDramaShot;
+  plan?: ColabOneDramaPlan;
   previous?: ColabOneDramaShot;
 }>();
 const emit = defineEmits<{ checkpoint: [] }>();
@@ -85,14 +93,78 @@ const presets = {
   props: [],
 };
 type Key = keyof ColabOneDramaSetup;
-const fields = Object.keys(presets) as Key[];
+const fields = Object.keys(presets) as (keyof typeof presets)[];
 const value = (e: Event) => (e.target as HTMLInputElement).value;
 function set(field: Key, v: string) {
+  if (props.shot.locked) return;
   const next = { ...props.shot.setup };
   if (v.trim()) next[field] = v;
   else delete next[field];
   if (Object.keys(next).length) props.shot.setup = next;
   else delete props.shot.setup;
+}
+const direction = computed(() =>
+  props.plan
+    ? colabOneDramaDirection(props.shot, props.plan)
+    : props.shot.direction,
+);
+const action = computed(() =>
+  colabOneDramaAction(props.shot, direction.value ?? null),
+);
+const activeIssues = computed(() => colabOneDramaActionIssues(props.shot));
+const oldTake = computed(
+  () =>
+    !!direction.value &&
+    !props.shot.setup?.pace &&
+    !props.shot.setup?.propContinuity &&
+    !props.shot.setup?.blockingBeat &&
+    !activeIssues.value.length,
+);
+const paceHint = computed(() => {
+  if (oldTake.value) return "沿用原指令。选一种节奏即可调整本镜。";
+  if (action.value.pace === "迅速")
+    return action.value.drop
+      ? "警示一响就压低身体，约 0.6 秒内完成躲避。"
+      : "立即起动，约 0.7 秒内完成第一个动作。";
+  return action.value.pace === "舒缓"
+    ? "动作舒展，保留对白原速。"
+    : "按正常速度表演。";
+});
+const previousProp = computed(() => {
+  const prev = props.previous;
+  if (
+    !prev ||
+    prev.kind === "card" ||
+    (prev.scene.trim() &&
+      props.shot.scene.trim() &&
+      prev.scene.trim() !== props.shot.scene.trim())
+  )
+    return "";
+  return (prev.setup?.propContinuity || prev.setup?.props || "")
+    .trim()
+    .slice(0, 180);
+});
+function changePace(pace: string) {
+  if (props.shot.locked || props.shot.setup?.pace === pace) return;
+  emit("checkpoint");
+  set("pace", pace);
+  if (pace !== "迅速" && activeIssues.value.includes("动作太慢"))
+    set(
+      "retakeIssues",
+      activeIssues.value.filter((v) => v !== "动作太慢").join("、"),
+    );
+}
+function clearIssue(issue: string) {
+  if (props.shot.locked) return;
+  emit("checkpoint");
+  set("retakeIssues", activeIssues.value.filter((v) => v !== issue).join("、"));
+  if (issue === "动作太慢" && props.shot.setup?.pace === "迅速")
+    set("pace", "自动");
+}
+function copyProp() {
+  if (props.shot.locked || !previousProp.value) return;
+  emit("checkpoint");
+  set("propContinuity", previousProp.value);
 }
 const options = computed(() => [
   { label: "自定义", value: "" },
@@ -176,6 +248,29 @@ function inherit() {
         @change="choose"
       />
     </div>
+    <div
+      v-if="shot.kind !== 'cutaway' && !shot.excludeCast"
+      class="co-field co-span"
+    >
+      <span>动作节奏</span>
+      <div class="co-row co-gap" role="group" aria-label="动作节奏">
+        <button
+          v-for="pace in colabOneDramaPaces"
+          :key="pace"
+          type="button"
+          class="co-btn co-small"
+          :class="{
+            'is-chosen': !oldTake && (shot.setup?.pace || '自动') === pace,
+          }"
+          :aria-pressed="!oldTake && (shot.setup?.pace || '自动') === pace"
+          :disabled="shot.locked"
+          @click="changePace(pace)"
+        >
+          {{ pace }}
+        </button>
+      </div>
+      <small class="co-hint" aria-live="polite">{{ paceHint }}</small>
+    </div>
     <label
       v-if="custom || (!camera && shot.camera !== '固定')"
       class="co-field co-span"
@@ -202,7 +297,7 @@ function inherit() {
           field === 'blocking'
             ? '人物方位、走位、视线和动作接点'
             : field === 'props'
-              ? '服装、妆发、道具位置和状态'
+              ? '服装、妆发、布景和道具外观'
               : '自动，可输入或选择'
         "
         @input="set(field, value($event))"
@@ -211,5 +306,52 @@ function inherit() {
         <option v-for="v of presets[field]" :key="v" :value="v" />
       </datalist>
     </label>
+    <div class="co-field co-span">
+      <div class="co-row co-between co-gap">
+        <label for="co-prop-continuity">道具接戏</label>
+        <button
+          v-if="previousProp && previousProp !== shot.setup?.propContinuity"
+          type="button"
+          class="co-btn co-small"
+          :disabled="shot.locked"
+          :title="previousProp"
+          @click="copyProp"
+        >
+          沿用上镜道具
+        </button>
+      </div>
+      <input
+        id="co-prop-continuity"
+        :disabled="shot.locked"
+        maxlength="180"
+        placeholder="右手握着红伞，进门后交给同伴"
+        :value="shot.setup?.propContinuity"
+        @input="set('propContinuity', value($event))"
+      />
+      <small
+        v-if="!oldTake && (action.handheld || shot.setup?.propContinuity)"
+        class="co-hint"
+      >
+        保持道具和手位，忽略定妆照中的杂物。复杂交接请用「{{
+          direction ? "细化本镜指令" : "编写本镜指令"
+        }}」。
+      </small>
+    </div>
+    <div v-if="activeIssues.length" class="co-field co-span">
+      <span>补拍要求</span>
+      <div class="co-row co-gap">
+        <button
+          v-for="item in activeIssues"
+          :key="item"
+          type="button"
+          class="co-btn co-small is-chosen"
+          :aria-label="'移除补拍要求' + item"
+          :disabled="shot.locked"
+          @click="clearIssue(item)"
+        >
+          {{ item }} ×
+        </button>
+      </div>
+    </div>
   </div>
 </template>

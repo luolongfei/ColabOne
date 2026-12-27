@@ -1,5 +1,6 @@
 import {
   colabOneDramaCast,
+  colabOneDramaBeatSetup,
   colabOneDramaRefs,
   colabOneDramaSetupFields,
   type ColabOneDramaPlan,
@@ -7,6 +8,10 @@ import {
   type ColabOneDramaShot,
 } from "./colabOneShortDrama";
 import { colabOneDramaViewHint } from "./colabOneDramaViews";
+import {
+  colabOneDramaAction,
+  colabOneDramaActionIssues,
+} from "./colabOneDramaAction";
 
 // Keep aliases aligned with the H3 payload across a whole episode. Filter for
 // a particular shot only after the aliases have been assigned.
@@ -31,6 +36,32 @@ export function colabOneDramaDirectionInput(
   const next = index >= 0 ? plan.shots[index + 1] : undefined;
   const roles = colabOneDramaCastInfo(plan.roles);
   const visible = new Set(shot.excludeCast ? [] : colabOneDramaCast(shot));
+  const adjacentProps = (other?: ColabOneDramaShot) => {
+    if (
+      !other ||
+      other.kind === "card" ||
+      other.excludeCast ||
+      !shot.scene.trim() ||
+      other.scene.trim() !== shot.scene.trim() ||
+      !colabOneDramaCast(other).some((id) => visible.has(id))
+    )
+      return;
+    return (
+      other.setup?.propContinuity?.trim() ||
+      other.setup?.props?.trim() ||
+      undefined
+    );
+  };
+  // Only infer from current edits. The previous translation can be stale.
+  const setup = shot.setup && {
+    ...shot.setup,
+    blockingBeat: undefined,
+    initiator: undefined,
+    recipient: undefined,
+    retakeIssues: colabOneDramaActionIssues(shot).join("、"),
+    ...colabOneDramaBeatSetup(shot, plan.roles),
+  };
+  const action = colabOneDramaAction({ ...shot, setup }, null);
   const references: { purpose: string; alias?: string; view?: string }[] = [];
   if (shot.firstFrame) references.push({ purpose: "first frame" });
   if (shot.lastFrame) references.push({ purpose: "last frame" });
@@ -55,10 +86,16 @@ export function colabOneDramaDirectionInput(
     sound: shot.sound,
     camera: shot.camera,
     framing: shot.frame,
+    action_hint:
+      action.urgent ||
+      action.handheld ||
+      (shot.setup?.pace && shot.setup.pace !== "自动")
+        ? action
+        : undefined,
     setup:
-      shot.setup &&
+      setup &&
       Object.fromEntries(
-        Object.entries(shot.setup).filter(
+        Object.entries(setup).filter(
           ([key, value]) =>
             Object.hasOwn(colabOneDramaSetupFields, key) && value?.trim(),
         ),
@@ -66,9 +103,11 @@ export function colabOneDramaDirectionInput(
     previous: previous?.desc,
     previous_scene: previous?.scene,
     previous_continuity: previous?.continuity,
+    previous_props: adjacentProps(previous),
     next: next?.desc,
     next_scene: next?.scene,
     next_continuity: next?.continuity,
+    next_props: adjacentProps(next),
     references: references.map((ref, i) => ({ number: i + 1, ...ref })),
     cast: roles.filter((r) => visible.has(r.id)),
     dialogue: shot.lines.map((line) => {

@@ -58,6 +58,11 @@ func (s *colabOneWindowStateStore) sanitize(key string, st mygo.WindowState) myg
 	if st.Width <= 0 || st.Height <= 0 {
 		return st
 	}
+	// The main window reopens at its last normal bounds. Presentation modes
+	// are session-only, including when reading state saved by older builds.
+	if key == "main" {
+		st.Maximized, st.FullScreen = false, false
+	}
 	if minSz, ok := s.minSizes[key]; ok {
 		if minSz.Width > 0 && st.Width < minSz.Width {
 			st.Width = minSz.Width
@@ -145,23 +150,12 @@ func (s *colabOneWindowStateStore) RecordLive(key string, st mygo.WindowState) e
 		_, _ = s.loadLocked()
 	}
 	prev, hadPrev := s.states[key]
-	var merged mygo.WindowState
-	if st.Maximized || st.FullScreen {
-		if hadPrev && prev.Width > 0 && prev.Height > 0 {
-			merged = prev
-		} else {
-			merged = s.sanitize(key, st)
-		}
-		merged.Maximized = st.Maximized
-		merged.FullScreen = st.FullScreen
-	} else {
-		if st.Width <= 0 || st.Height <= 0 {
-			return nil
-		}
-		merged = s.sanitize(key, st)
-		merged.Maximized = false
-		merged.FullScreen = false
+	merged := st
+	if (st.Maximized || st.FullScreen) && hadPrev {
+		merged = prev
+		merged.Maximized, merged.FullScreen = st.Maximized, st.FullScreen
 	}
+	merged = s.sanitize(key, merged)
 	if merged.Width <= 0 || merged.Height <= 0 {
 		return nil
 	}

@@ -15469,6 +15469,295 @@ async function openShortDramaStudio(
   return { studio, card };
 }
 
+test("Short Drama Studio executing director edits an existing shot, retakes once and reviews the new cut", async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  const { studio } = await openShortDramaStudio(page);
+  const director = studio.getByRole("region", { name: "AI 执行导演" });
+  const button = (name: string) =>
+    director.getByRole("button", { name, exact: true });
+  const toggle = button("AI 执行导演");
+  if ((await toggle.getAttribute("aria-expanded")) === "false")
+    await toggle.click();
+  const wish = director.getByLabel("给执行导演的要求");
+  await expect(button("编排分镜")).toBeDisabled();
+  await expect(button("只审当前初剪")).toBeDisabled();
+
+  await page.evaluate(async () => {
+    // Two distinct, seekable silent takes. The real decoder must sample the
+    // replacement output on the second pass, not reuse the original frames.
+    const urls = await Promise.all(
+      [true, false].map(async (overshoot) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 160;
+        canvas.height = 96;
+        const ctx = canvas.getContext("2d")!;
+        const stream = canvas.captureStream(12);
+        const chunks: Blob[] = [];
+        const recorder = new MediaRecorder(stream, {
+          mimeType: "video/webm;codecs=vp8",
+        });
+        recorder.ondataavailable = (event) => chunks.push(event.data);
+        const done = new Promise<void>((resolve, reject) => {
+          recorder.onstop = () => resolve();
+          recorder.onerror = reject;
+        });
+        recorder.start();
+        const start = performance.now();
+        do {
+          const progress = Math.min(1, (performance.now() - start) / 2000);
+          ctx.fillStyle = "#253445";
+          ctx.fillRect(0, 0, 160, 96);
+          ctx.fillStyle = "#f8ce52";
+          ctx.fillRect(100, 0, 3, 96);
+          ctx.fillStyle = "#eb443c";
+          ctx.fillRect(progress * (overshoot ? 128 : 72), 42, 20, 12);
+          await new Promise((resolve) => setTimeout(resolve, 80));
+        } while (performance.now() - start < 5300);
+        recorder.stop();
+        await done;
+        stream.getTracks().forEach((track) => track.stop());
+        return URL.createObjectURL(new Blob(chunks, { type: "video/webm" }));
+      }),
+    );
+
+    const w = window as any;
+    const previous = w.mygo.call;
+    const previews = new Map<string, string>();
+    const direction = {
+      action: "A red cart rolls right and stops just left of the yellow line.",
+      ambience: "Quiet room tone.",
+      voices: [],
+    };
+    let reviews = 0;
+    w.mygo.call = async (method: string, ...args: any[]) => {
+      if (method === "ColabOneDesktop.OutputPreviewURL") {
+        if (!previews.has(args[0])) previews.set(args[0], urls[previews.size]);
+        return previews.get(args[0]);
+      }
+      const req = args[0];
+      if (
+        method !== "ColabOneDesktop.Command" ||
+        req.action !== "short_drama.create"
+      )
+        return previous(method, ...args);
+      w.__calls.push(req);
+      const { mode } = req.payload;
+      if (mode === "direction") return JSON.stringify({ direction });
+      if (mode === "director") {
+        const input = JSON.parse(req.payload.input);
+        const prior = input.current[0];
+        return JSON.stringify({
+          reply: prior ? "已把停车位置改到黄线左侧。" : "已编排小车入场。",
+          shots: [
+            {
+              source_id: prior?.source_id,
+              title: "小车入场",
+              kind: "shot",
+              desc: prior
+                ? "红色小车向右行驶，停在黄线左侧。"
+                : "红色小车向右行驶。",
+              seconds: 5,
+              cast: [],
+              lines: [],
+              direction,
+              criteria: "小车在黄线左侧停下。",
+            },
+          ],
+        });
+      }
+      if (mode !== "review") throw new Error("Unexpected director request");
+      reviews++;
+      return JSON.stringify(
+        reviews === 2
+          ? {
+              verdict: "pass",
+              reason: "复审确认车辆停在线内。",
+              frame: 3,
+              issues: [],
+              fix: "",
+            }
+          : {
+              verdict: "retake",
+              reason: "车身越过黄线。",
+              frame: 3,
+              issues: ["走位不对"],
+              fix: "提前停车。",
+            },
+      );
+    };
+  });
+
+  await wish.fill("编排一个五秒镜头，红色小车向右行驶。");
+  await button("编排分镜").click();
+  await expect(director).toContainText("已编排小车入场。");
+  await wish.fill("保持五秒，改为停在黄线左侧。");
+  await button("编排分镜").click();
+  await expect(director).toContainText("已把停车位置改到黄线左侧。");
+  const calls = () =>
+    page.evaluate(() => {
+      const history = (window as any).__calls;
+      const byMode = (mode: string) =>
+        history.filter(
+          (r: any) =>
+            r.action === "short_drama.create" && r.payload.mode === mode,
+        );
+      return {
+        plans: byMode("director").map((r: any) => JSON.parse(r.payload.input)),
+        fixes: byMode("direction")
+          .map((r: any) => JSON.parse(r.payload.input))
+          .filter((input: any) => input.review_fix),
+        films: history
+          .filter((r: any) => r.action === "comfyui.run")
+          .map((r: any) =>
+            JSON.parse(r.payload.overrides["pipeline.episode_json"]),
+          ),
+        checks: byMode("review").map((r: any) => {
+          const input = JSON.parse(r.payload.input);
+          const images: string[] = r.payload.images;
+          return {
+            times: input.times,
+            wish: input.wish,
+            criteria: input.criteria,
+            count: images.length,
+            jpeg: images.every((image) =>
+              image.startsWith("data:image/jpeg;base64,"),
+            ),
+            unique: new Set(images).size,
+            last: images.at(-1),
+          };
+        }),
+      };
+    });
+  const planned = await calls();
+  expect(planned.films).toHaveLength(0);
+  expect(planned.plans).toHaveLength(2);
+  expect(planned.plans[0].current).toEqual([]);
+  expect(planned.plans[1].current[0].desc).toBe("红色小车向右行驶。");
+  await expect(wish).toHaveValue("");
+  const permission = director.getByRole("checkbox");
+  await expect(permission).not.toBeChecked();
+  await permission.check();
+  await button("拍初剪并审片").click();
+  await expect(director).toContainText("复审确认车辆停在线内。", {
+    timeout: 20_000,
+  });
+  await expect(button("只审当前初剪")).toBeEnabled();
+  const { films, checks, fixes } = await calls();
+  expect(films.map((film: any) => film.quality)).toEqual(["draft", "draft"]);
+  for (const [i, film] of films.entries()) {
+    expect(film.shots).toHaveLength(1);
+    expect(film.shots[0]).toMatchObject({
+      shot_id: planned.plans[1].current[0].source_id,
+      duration_seconds: 5,
+      take: i + 1,
+    });
+  }
+  expect(films[1].shots[0].seed).not.toBe(films[0].shots[0].seed);
+  expect(checks).toHaveLength(2);
+  expect(fixes).toHaveLength(1);
+  expect(fixes[0]).toMatchObject({
+    review_fix: "提前停车。",
+    review_time: checks[0].times[2],
+  });
+  for (const check of checks) {
+    expect(check.criteria).toBe("小车在黄线左侧停下。");
+    expect(check.jpeg).toBe(true);
+    expect(check.unique).toBeGreaterThan(1);
+    expect(check.count).toBeGreaterThanOrEqual(3);
+    expect(check.count).toBeLessThanOrEqual(9);
+    expect(check.times).toHaveLength(check.count);
+    expect(
+      check.times.every(
+        (t: number, i: number) =>
+          t >= 0 && t < 5 && (!i || t > check.times[i - 1]),
+      ),
+    ).toBe(true);
+  }
+  expect(checks[0].last).not.toBe(checks[1].last);
+
+  // A pending checkbox cannot give the review-only action permission to shoot.
+  await permission.check();
+  await wish.fill("只检查停车位置。");
+  await button("只审当前初剪").click();
+  await expect(director.locator("article")).toContainText("车身越过黄线。");
+  await expect(button("只审当前初剪")).toBeEnabled();
+  const inspected = await calls();
+  expect(inspected.films).toHaveLength(2);
+  expect(inspected.checks).toHaveLength(3);
+  expect(inspected.checks[2].wish).toContain("只检查停车位置。");
+  await director.getByRole("button", { name: /查看第 1 镜第/ }).click();
+  await expect
+    .poll(() =>
+      studio
+        .locator("video")
+        .evaluate((video: HTMLVideoElement) => video.currentTime),
+    )
+    .toBeCloseTo(inspected.checks[2].times[2], 1);
+});
+
+test("Short Drama Studio executing director stops before shooting when a plan is in flight", async ({
+  page,
+}) => {
+  const { studio } = await openShortDramaStudio(page);
+  await page.evaluate(() => {
+    const w = window as any;
+    const previous = w.mygo.call;
+    w.mygo.call = async (method: string, ...args: any[]) => {
+      const req = args[0];
+      if (
+        method !== "ColabOneDesktop.Command" ||
+        req.action !== "short_drama.create" ||
+        req.payload.mode !== "director"
+      )
+        return previous(method, ...args);
+      w.__calls.push(req);
+      await new Promise<void>((resolve) => {
+        w.__finishDirector = resolve;
+      });
+      return JSON.stringify({
+        shots: [
+          {
+            desc: "雨落在空荡的站台上。",
+            seconds: 5,
+            kind: "shot",
+            lines: [],
+            cast: [],
+            direction: {
+              action: "Rain falls on an empty platform.",
+              ambience: "Soft rain.",
+              voices: [],
+            },
+          },
+        ],
+      });
+    };
+  });
+  const director = studio.getByRole("region", { name: "AI 执行导演" });
+  const toggle = director.getByRole("button", { name: "AI 执行导演" });
+  if ((await toggle.getAttribute("aria-expanded")) === "false")
+    await toggle.click();
+  const input = director.getByLabel("给执行导演的要求");
+  await input.fill("拍一段五秒的雨夜空镜。");
+  await director.getByRole("button", { name: "拍初剪并审片" }).click();
+  await expect
+    .poll(() => page.evaluate(() => typeof (window as any).__finishDirector))
+    .toBe("function");
+  await toggle.click();
+  await expect(input).toBeHidden();
+  await director.getByRole("button", { name: "停止后续" }).click();
+  await page.evaluate(() => (window as any).__finishDirector());
+  await expect(
+    director.getByRole("button", { name: "设置 AI 服务" }),
+  ).toBeEnabled();
+  expect(
+    await page.evaluate(() =>
+      (window as any).__calls.filter((r: any) => r.action === "comfyui.run"),
+    ),
+  ).toHaveLength(0);
+});
+
 test("Short Drama Studio shows all actors before opening a project and isolates each production", async ({
   page,
 }) => {
@@ -15819,6 +16108,114 @@ test("Short Drama Studio starts with a project, arranges a pasted story, adds a 
   expect(runs[1].shots[0].take).toBe(2);
   expect(runs[2].shots).toEqual(runs[1].shots);
   expect(JSON.stringify(runs)).not.toContain("base64");
+});
+
+test("Short Drama Studio preserves action blocking through the shot log, retake and previous-take comparison", async ({
+  page,
+}) => {
+  const { studio } = await openShortDramaStudio(page);
+  const click = (name: string) =>
+    studio.getByRole("button", { name, exact: true }).click();
+  for (const n of ["何鸣", "周佳"]) {
+    await click("添加角色");
+    await studio.getByLabel("角色名", { exact: true }).fill(n);
+    await click("保存并加入本剧");
+  }
+  await click("剧本对白");
+  await studio
+    .getByLabel("整段剧情")
+    .fill("内景 · 车站 · 夜\n何鸣向周佳示警。\n何鸣：趴下！");
+  await click("按原文分镜");
+  await click("调整本镜");
+  await studio.locator(".co-beats summary").click();
+  await click("紧急避险");
+  await expect(studio.getByText("喊话和闪避重叠")).toBeVisible();
+  await chooseAntOption(page, antSelect(studio, "示警者"), "何鸣");
+  await chooseAntOption(page, antSelect(studio, "避险者"), "周佳");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect
+    .poll(() => studio.evaluate((el) => el.scrollWidth - el.clientWidth))
+    .toBeLessThanOrEqual(1);
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await click("完成调整");
+  await click("场记单");
+  await studio.getByText(/补全 H3 指令/).click();
+  await expect(studio.getByText("指令就绪", { exact: true })).toBeVisible();
+  await click("编辑分镜");
+  await click("生成初剪");
+  await click("动作太慢");
+  await click("走位不对");
+  await click("重拍标记的 1 镜");
+  await click("对比上一条");
+  await expect(studio.getByText("正在看第 1 条")).toBeVisible();
+  await expect(studio.getByRole("group", { name: "审片标记" })).toHaveCount(0);
+  await click("回到当前条");
+  await expect(
+    studio.getByRole("button", { name: "动作太慢", exact: true }),
+  ).toHaveAttribute("aria-pressed", "false");
+  const shots = await page.evaluate(() =>
+    (window as any).__calls
+      .filter((c: any) => c.action === "comfyui.run")
+      .map(
+        (c: any) =>
+          JSON.parse(c.payload.overrides["pipeline.episode_json"]).shots[0],
+      ),
+  );
+  expect(shots).toHaveLength(2);
+  expect(shots[1].take).toBe(2);
+  expect(shots[1].seed).not.toBe(shots[0].seed);
+  expect(shots[1].dialogues).toEqual(shots[0].dialogues);
+  expect(shots[1].visual_prompt).toMatch(
+    /performer 1.*performer 2.*taking cover/i,
+  );
+  expect(shots[1].visual_prompt).toContain("0.6 seconds");
+});
+
+test("Short Drama Studio loops the last shot when a seek clears the ended flag", async ({
+  page,
+}) => {
+  const { studio } = await openShortDramaStudio(page);
+  const click = (name: string) =>
+    studio.getByRole("button", { name, exact: true }).click();
+  await page.route("**/media/drama/outputs/*", (route) =>
+    route.fulfill({ status: 204 }),
+  );
+  await page.evaluate(() => {
+    const w = window as any;
+    const previous = w.mygo.call;
+    w.mygo.call = async (method: string, ...args: any[]) =>
+      method === "ColabOneDesktop.OutputPreviewURL"
+        ? location.origin + "/media/drama/outputs/" + args[0]
+        : previous(method, ...args);
+  });
+  await click("剧本对白");
+  await studio.getByLabel("整段剧情").fill("候车室里空无一人。");
+  await click("按原文分镜");
+  await click("生成初剪");
+  const video = studio.locator("video");
+  await video.evaluate((v) => {
+    let time = 0;
+    Object.defineProperties(v, {
+      readyState: { value: 4 },
+      ended: { get: () => time >= 4.999 },
+      currentTime: {
+        get: () => time,
+        set: (t: number) => { time = t; },
+      },
+      play: { value: async () => { v.dataset.plays = String(Number(v.dataset.plays || 0) + 1); } },
+    });
+  });
+  await click("单镜循环");
+  await expect(video).toHaveAttribute("data-plays", "1");
+  for (const [i, time] of [5, 4.999].entries()) {
+    const start = await video.evaluate((v: HTMLVideoElement, t) => {
+      v.currentTime = t;
+      v.dispatchEvent(new Event("timeupdate"));
+      return v.currentTime;
+    }, time);
+    expect(start).toBe(0);
+    await expect(video).toHaveAttribute("data-plays", String(i + 2));
+  }
 });
 
 test("Short Drama Studio starts from frames alone and keeps both endpoints through inference, restore and shooting", async ({

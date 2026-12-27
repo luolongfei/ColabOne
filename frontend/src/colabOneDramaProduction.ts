@@ -1,5 +1,6 @@
 import {
   colabOneDramaCast,
+  colabOneDramaVisual,
   colabOneDramaChosenViews,
   colabOneDramaDirection,
   colabOneDramaFrameCount,
@@ -13,11 +14,88 @@ import {
   type ColabOneDramaShot,
 } from "./colabOneShortDrama";
 import { colabOneDramaCameraFor } from "./colabOneDramaCameras";
+import {
+  colabOneDramaLineCue,
+  colabOneDramaFixOptions as colabOneDramaReviewIssues,
+} from "./colabOneDramaAction";
 
 export const colabOneDramaReviewStates = { retain: "选用", retake: "待重拍" };
+export { colabOneDramaReviewIssues };
+type ColabOneDramaIssue = (typeof colabOneDramaReviewIssues)[number];
+type ColabOneDramaReviewMark = keyof typeof colabOneDramaReviewStates;
+
+// Store a single human-readable line in the existing review-only field.
+// It travels with old project files and CSV exports, never with H3 prompts.
+function reviewHeader(take: number, issues: readonly string[]) {
+  return issues.length
+    ? "第 " + take + " 条" + issues.map((issue) => "【" + issue + "】").join("")
+    : "";
+}
+
+export function colabOneDramaMarkedIssues(shot: ColabOneDramaShot): string[] {
+  if (shot.review !== "retake" || !shot.memo || shot.kind === "card") return [];
+  const line = shot.memo.split("\n", 1)[0];
+  const issues = colabOneDramaReviewIssues.filter((issue) =>
+    line.includes("【" + issue + "】"),
+  );
+  // Ignore past takes and handwritten notes that merely mention an issue.
+  return reviewHeader(shot.take, issues) === line ? issues : [];
+}
+
+export function colabOneDramaReviewNote(shot: ColabOneDramaShot) {
+  const issues = colabOneDramaMarkedIssues(shot);
+  const header = reviewHeader(shot.take, issues);
+  const note = (shot.memo || "").slice(header ? header.length + 1 : 0);
+  const limit = 1000 - (header ? header.length + 1 : 0);
+  return { issues, note, limit, header };
+}
+
+export function colabOneDramaReviewChange(
+  shot: ColabOneDramaShot,
+  action: ColabOneDramaReviewMark | ColabOneDramaIssue,
+): Pick<ColabOneDramaShot, "memo" | "review"> | undefined {
+  const { issues, note } = colabOneDramaReviewNote(shot);
+  if (shot.kind === "card" && action === "retake" && shot.review !== "retake")
+    return;
+  if (action === "retain" || action === "retake")
+    return {
+      review: shot.review === action ? undefined : action,
+      memo: note || undefined,
+    };
+  if (shot.kind === "card") return;
+  const selected = colabOneDramaReviewIssues.filter((issue) =>
+    issue === action ? !issues.includes(issue) : issues.includes(issue),
+  );
+  const header = reviewHeader(shot.take, selected);
+  const memo = [header, note].filter(Boolean).join("\n");
+  if (memo.length > 1000) return;
+  return { review: "retake", memo: memo || undefined };
+}
+
+// Return original timeline indices, even when the current take is unmarked.
+export function colabOneDramaRetakeNav(
+  shots: ColabOneDramaShot[],
+  current: string,
+) {
+  const index = shots.findIndex((shot) => shot.id === current);
+  const marked = shots.flatMap((shot, i) =>
+    shot.review === "retake" ? [i] : [],
+  );
+  const rest = marked.filter((i) => i !== index);
+  const previous = rest.filter((i) => i < index).at(-1) ?? rest.at(-1);
+  const next = rest.find((i) => i > index) ?? rest.at(0);
+  return {
+    count: marked.length,
+    position: marked.indexOf(index) + 1,
+    previous,
+    next,
+  };
+}
+
 export const colabOneDramaSheetFilters = {
   all: "全部",
   attention: "需关注",
+  unmarked: "未标记",
   ...colabOneDramaReviewStates,
 };
 export type ColabOneDramaSheetFilter = keyof typeof colabOneDramaSheetFilters;
@@ -41,6 +119,7 @@ function recordShot(
   shot: ColabOneDramaShot,
   index: number,
   start: number,
+  localized: boolean,
 ) {
   const role = (id: string) => plan.roles.find((r) => r.id === id);
   const name = (id: string) => role(id)?.name || "角色缺失";
@@ -78,11 +157,16 @@ function recordShot(
   const images = isCard ? 0 : colabOneDramaFrameCount(shot) + refs.length;
   const camera = colabOneDramaCameraFor(shot)?.name || shot.camera;
   const direction = colabOneDramaDirection(shot, plan);
+  const action = isCard
+    ? ""
+    : colabOneDramaVisual(shot, plan, localized, direction).visual_prompt;
+  const cue = colabOneDramaLineCue(shot, direction ?? null);
   const missing = !isCard && !direction;
   const description =
     shot.desc.trim() || (isCard ? "" : colabOneDramaFramePrompt(shot));
   const issues: string[] = [];
   if (!description) issues.push(isCard ? "缺少字幕" : "缺少画面描述");
+  if (action.length > 4000) issues.push("画面说明太长，请拆镜");
   if (participants.some((id) => !role(id))) issues.push("请重新选择角色");
   if (shot.lines.length !== spoken.length) issues.push("有空白台词");
   if (speech > shot.seconds)
@@ -116,6 +200,8 @@ function recordShot(
     anchors,
     photos,
     direction,
+    action,
+    cue: cue === "start" ? "起幅即说" : cue === "after" ? "动作后说" : "",
     missing,
     issues,
     directionStatus: isCard
@@ -139,6 +225,7 @@ type ColabOneDramaProductionScene = {
 // Filtering must not renumber shots, change timecodes or merge nonadjacent scenes.
 export function colabOneDramaProduction(plan: ColabOneDramaPlan) {
   const scenes: ColabOneDramaProductionScene[] = [];
+  const localized = plan.shots.some((sh) => !!colabOneDramaDirection(sh, plan));
   let seconds = 0;
   let lines = 0;
   let missing = 0;
@@ -151,7 +238,7 @@ export function colabOneDramaProduction(plan: ColabOneDramaPlan) {
       scene = { number: scenes.length + 1, name, seconds: 0, rows: [] };
       scenes.push(scene);
     }
-    const row = recordShot(plan, shot, index, seconds);
+    const row = recordShot(plan, shot, index, seconds, localized);
     scene.rows.push(row);
     scene.seconds += shot.seconds;
     seconds += shot.seconds;
@@ -177,18 +264,18 @@ export function colabOneDramaFilterSheet(
   actor: string,
   filter: ColabOneDramaSheetFilter,
 ) {
-  const counts = { all: 0, attention: 0, retain: 0, retake: 0 };
+  const counts = { all: 0, attention: 0, unmarked: 0, retain: 0, retake: 0 };
   const visible = scenes.flatMap((scene) => {
     const rows = scene.rows.filter((row) => {
       if (actor && !row.participants.includes(actor)) return false;
       const mark = row.shot.review;
       const attention = !!row.issues.length || mark === "retake" || row.missing;
       counts.all++;
-      if (mark) counts[mark]++;
+      counts[mark ?? "unmarked"]++;
       if (attention) counts.attention++;
       return (
         filter === "all" ||
-        (filter === "attention" ? attention : filter === mark)
+        (filter === "attention" ? attention : filter === (mark ?? "unmarked"))
       );
     });
     return rows.length ? [{ ...scene, rows }] : [];
@@ -269,7 +356,9 @@ export function colabOneDramaProductionCsv(plan: ColabOneDramaPlan) {
         card ? "" : s.frame,
         card ? "" : row.camera,
         card ? "" : s.camera,
-        ...fields.map((k) => s.setup?.[k]),
+        ...fields.map((k) =>
+          k === "lineCue" && row.cue ? row.cue : s.setup?.[k],
+        ),
         s.continuity,
         row.dialogue.join("\n"),
         row.speech,
@@ -278,7 +367,7 @@ export function colabOneDramaProductionCsv(plan: ColabOneDramaPlan) {
         row.anchors.join("、"),
         row.photos.join("\n"),
         row.directionStatus,
-        row.direction?.action,
+        row.action,
         row.direction?.ambience,
         row.direction?.voices.join("\n"),
         row.issues.join("，"),

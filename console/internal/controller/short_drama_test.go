@@ -26,6 +26,14 @@ func TestColabOneShortDramaDirector(t *testing.T) {
 			!strings.Contains(req.Messages[0].Content, `"direction"`) || !strings.Contains(req.Messages[0].Content, "对白原文或翻译") ||
 			!strings.Contains(req.Messages[0].Content, "5 至 15 秒") || !strings.Contains(req.Messages[0].Content, "画面里没有台词的角色") ||
 			!strings.Contains(req.Messages[0].Content, "全剧编号固定") || !strings.Contains(req.Messages[0].Content, "人物走位") ||
+			!strings.Contains(req.Messages[0].Content, `"pace":"自动"`) || !strings.Contains(req.Messages[0].Content, "setup.propContinuity") ||
+			!strings.Contains(req.Messages[0].Content, "施动者、受动者") || !strings.Contains(req.Messages[0].Content, "不等台词说完") ||
+			!strings.Contains(req.Messages[0].Content, "setup.blockingBeat") || !strings.Contains(req.Messages[0].Content, "只有台词命令不代表已经执行动作") ||
+			!strings.Contains(req.Messages[0].Content, "180 度轴线") || !strings.Contains(req.Messages[0].Content, "lens 写焦距") ||
+			!strings.Contains(req.Messages[0].Content, "wish、history、current、locked") || !strings.Contains(req.Messages[0].Content, `"unchanged":true`) ||
+			!strings.Contains(req.Messages[0].Content, "不含 source_id") || !strings.Contains(req.Messages[0].Content, "criteria") ||
+			!strings.Contains(req.Messages[0].Content, "受力前的抓握") || !strings.Contains(req.Messages[0].Content, "遮挡物相对高度") ||
+			!strings.Contains(req.Messages[0].Content, "核心可见结果") ||
 			req.Messages[1].Content != input {
 			t.Errorf("unexpected director request: %+v", req)
 		}
@@ -74,7 +82,9 @@ func TestColabOneShortDramaSingleDirection(t *testing.T) {
 				t.Errorf("expected text-only single shot: %+v", req)
 				return
 			}
-			for _, want := range []string{"禁止改写剧情", "350 至 500", "定妆只约束人物", "起幅", "对白原文或翻译", "offscreen"} {
+			for _, want := range []string{"禁止改写剧情", "350 至 500", "定妆只约束人物", "起幅", "对白原文或翻译", "offscreen",
+				"setup.pace", "0.6 秒内", "action_hint", "previous_props", "setup.propContinuity", "setup.retakeIssues",
+				"接触顺序", "画外施动者留在画外", "定妆照里无关物品不入戏"} {
 				if !strings.Contains(req.Messages[0].Content, want) {
 					t.Errorf("missing single shot direction constraint %q", want)
 				}
@@ -133,7 +143,8 @@ func TestColabOneShortDramaFrameInference(t *testing.T) {
 			}
 			var system string
 			if json.Unmarshal(req.Messages[0].Content, &system) != nil || !strings.Contains(system, "每句只说一次") ||
-				!strings.Contains(system, "连续可见的中间变化") || !strings.Contains(system, "保留中文 desc") {
+				!strings.Contains(system, "连续可见的中间变化") || !strings.Contains(system, "保留中文 desc") ||
+				!strings.Contains(system, "setup.pace") || !strings.Contains(system, "setup.propContinuity") || !strings.Contains(system, "施动者、受动者") {
 				t.Error("missing timing, keyframe or direction instructions for frame inference")
 			}
 			var parts []struct {

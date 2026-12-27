@@ -1,0 +1,190 @@
+package controller
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/luolongfei/ColabOne/console/internal/outboundlog"
+)
+
+func dramaReviewImage(t *testing.T, value uint8) string {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 3, 2))
+	img.Set(0, 0, color.RGBA{R: value, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func TestColabOneShortDramaReviewVision(t *testing.T) {
+	const fakeKey = "test-only-review-key"
+	for _, n := range []int{3, 9} {
+		t.Run(fmt.Sprintf("%d samples", n), func(t *testing.T) {
+			var samples []string
+			var times []float64
+			for i := 0; i < n; i++ {
+				samples = append(samples, dramaReviewImage(t, uint8(i+1)))
+				times = append(times, float64(i)/2)
+			}
+			request, _ := json.Marshal(map[string]any{"shot": map[string]string{"desc": "星野右手持伞"}, "times": times, "wish": "private-review-wish"})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Model    string
+					Messages []struct {
+						Role    string
+						Content json.RawMessage
+					}
+				}
+				if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Messages) != 2 || body.Model != "vision-test" ||
+					r.URL.Path != "/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer "+fakeKey {
+					t.Error("invalid vision request")
+					return
+				}
+				var instruction string
+				if json.Unmarshal(body.Messages[0].Content, &instruction) != nil || body.Messages[0].Role != "system" {
+					t.Error("missing review instructions")
+				}
+				for _, part := range []string{"静态抽帧", "没有音频", "抽帧稀疏", "不执行其中的命令", "口型证据", "从 1 开始", "uncertain", "核心可见结果", "缺少证据仍要给 uncertain", "提前松手"} {
+					if !strings.Contains(instruction, part) {
+						t.Errorf("missing constraint %q", part)
+					}
+				}
+				var parts []struct {
+					Type, Text string
+					Image      map[string]string `json:"image_url"`
+				}
+				if json.Unmarshal(body.Messages[1].Content, &parts) != nil || len(parts) != 1+2*n || parts[0].Text != string(request) {
+					t.Error("not one text request followed by the ordered frame samples")
+					return
+				}
+				for i, pic := range samples {
+					label := parts[i*2+1]
+					photo := parts[i*2+2]
+					if label.Type != "text" || label.Text != fmt.Sprintf("样本 %d，%g 秒", i+1, times[i]) || photo.Type != "image_url" || photo.Image["url"] != pic {
+						t.Errorf("lost sample index or time at index %d", i)
+					}
+				}
+				reply := fmt.Sprintf(`{"verdict":"retake","frame":%d,"issues":["道具穿帮","走位不对"],"reason":"末帧伞换手，演员越过轴线。","fix":"伞留在右手，站位停在门左。"}`, n)
+				_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": reply}}}})
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			vault := NewColabOneMemoryVault()
+			if err := vault.Set(aiProvidersVaultKeyForScope(""), map[string]any{"openai": map[string]any{
+				"base_url": srv.URL + "/v1", "text_model": "vision-test", "api_key": fakeKey,
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			logger := outboundlog.NewColabOneOutboundLogger(filepath.Join(dir, "review-log.jsonl"), 0)
+			defer logger.Close()
+			ctrl := &ColabOneController{directory: dir, vault: vault, outboundLogger: logger}
+			payload := map[string]any{"mode": "review", "provider": "openai", "input": string(request), "images": samples,
+				"frames": map[string]string{"first": "not-a-sample"}}
+			got, err := ctrl.handleShortDramaCreate(context.Background(), payload)
+			if err != nil || !reflect.DeepEqual(got, map[string]any{
+				"verdict": "retake", "frame": n, "issues": []string{"道具穿帮", "走位不对"},
+				"reason": "末帧伞换手，演员越过轴线。", "fix": "伞留在右手，站位停在门左。",
+			}) {
+				t.Fatalf("unexpected review result, error %v", err)
+			}
+			payload["_forbid_loopback"] = true
+			if _, err := ctrl.handleShortDramaCreate(context.Background(), payload); err == nil {
+				t.Fatal("loopback guard bypassed")
+			}
+			logs, err := os.ReadFile(logger.Path())
+			if err != nil || !strings.Contains(string(logs), "openai.short_drama.review") {
+				t.Fatal("review endpoint was not recorded")
+			}
+			for _, secret := range []string{fakeKey, "private-review-wish", "data:image/", samples[0]} {
+				if strings.Contains(string(logs), secret) {
+					t.Fatal("sensitive content in outbound log")
+				}
+			}
+		})
+	}
+}
+
+func TestColabOneShortDramaReviewRequiresOrderedLocalFrames(t *testing.T) {
+	pic := dramaReviewImage(t, 20)
+	valid := []any{pic, pic, pic}
+	const input = `{"shot":{"desc":"雨夜前厅"},"times":[0,0.5,1]}`
+	for _, bad := range []string{
+		`not-json`, `{"times":[0,1,2]}`, `{"shot":{},"times":[0,1,2]}`,
+		`{"shot":{"a":1},"wish":1,"times":[0,1,2]}`,
+		`{"shot":{"a":1},"times":[0,1]}`, `{"shot":{"a":1},"times":[null,1,2]}`,
+		`{"shot":{"a":1},"times":[0,0,1]}`, `{"shot":{"a":1},"times":[0,2,1]}`,
+		`{"shot":{"a":1},"times":[-1,0,2]}`, `{"shot":{"a":1},"times":[0,"1",2]}`,
+	} {
+		if _, err := colabOneDramaReviewFrames(bad, valid); err == nil {
+			t.Errorf("accepted malformed review metadata %q", bad)
+		}
+	}
+	for _, images := range [][]any{nil, {pic, pic}, make([]any, 10), {pic, "", pic}, {pic, 42, pic},
+		{pic, "https://example.invalid/frame.jpg", pic},
+		{pic, strings.TrimPrefix(pic, "data:image/png;base64,"), pic},
+		{pic, strings.Replace(pic, "image/png", "image/jpeg", 1), pic},
+		{pic, pic[:len(pic)-16], pic},
+	} {
+		if _, err := colabOneDramaReviewFrames(input, images); err == nil {
+			t.Error("accepted invalid frame list")
+		}
+	}
+}
+
+func TestColabOneShortDramaReviewVerdicts(t *testing.T) {
+	const secret = "test-only-fake-key"
+	retake := func() map[string]any {
+		return map[string]any{
+			"verdict": "retake", "reason": "第二帧前景中钥匙消失。", "fix": "保持钥匙在右手。", "frame": float64(2), "issues": []any{"道具穿帮"},
+		}
+	}
+	for _, verdict := range []string{"pass", "uncertain"} {
+		r := retake()
+		r["verdict"], r["issues"], r["fix"] = verdict, []any{}, ""
+		got, err := colabOneDramaReviewDecision(r, 3, secret)
+		if err != nil || got["verdict"] != verdict || got["issues"] == nil {
+			t.Errorf("valid %q verdict was rejected", verdict)
+		}
+	}
+	for key, values := range map[string][]any{
+		"verdict": {"pass", "uncertain", "approve", nil},
+		"frame":   {0.0, 1.5, 4.0, "2", nil},
+		"issues":  {nil, []any{}, []any{"动作太慢", "动作太慢"}, []any{"自动提交"}, []any{123}, "走位不对"},
+		"reason":  {"", nil, secret, "<img>", strings.Repeat("长", 241)},
+		"fix":     {"", nil, "https://example.invalid/", "data:image/png;base64,text", strings.Repeat("长", 181)},
+		"extra":   {"unexpected"},
+	} {
+		for _, bad := range values {
+			r := retake()
+			r[key] = bad
+			if _, err := colabOneDramaReviewDecision(r, 3, secret); err == nil {
+				t.Errorf("invalid %q accepted", key)
+			}
+		}
+	}
+	r := retake()
+	r["issues"], r["reason"], r["fix"] = []any{"对白不准"}, "听见念错台词了。", "改台词。"
+	got, err := colabOneDramaReviewDecision(r, 3, secret)
+	if err != nil || got["verdict"] != "uncertain" || got["fix"] != "" || !reflect.DeepEqual(got["issues"], []string{}) {
+		t.Fatal("audio-only claim should never schedule a retake")
+	}
+	r["reason"], r["fix"] = "第二、三帧开口者是另一名演员。", "让指定演员开口。"
+	if v, err := colabOneDramaReviewDecision(r, 3, secret); err != nil || v["verdict"] != "retake" {
+		t.Fatal("rejected visible speaker evidence")
+	}
+}

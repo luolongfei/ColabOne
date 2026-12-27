@@ -14,6 +14,11 @@ import {
   type ColabOneDramaRole,
   type ColabOneDramaShot,
 } from "./colabOneShortDrama";
+import {
+  colabOneDramaNeutralViews,
+  colabOneDramaPhotoRisk,
+  colabOneDramaPreferNeutral,
+} from "./colabOneDramaViews";
 const props = defineProps<{
   roles: ColabOneDramaRole[];
   photos: Record<string, string>;
@@ -23,7 +28,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ checkpoint: []; error: [message: string] }>();
 const selected = ref(props.initial),
-  group = ref(""),
+  group = ref<string | null>(""),
   query = ref(""),
   active = ref(props.initialPhoto || "");
 const dialog = ref<HTMLDialogElement>();
@@ -41,6 +46,7 @@ const available = computed(
         index: i,
         caption: rest.join(" / ") || title,
         group: rest.length ? category : "未分组",
+        risk: colabOneDramaPhotoRisk(title),
         title,
       };
     }) || [],
@@ -51,13 +57,29 @@ const groups = computed(() => {
     map.set(item.group, (map.get(item.group) || 0) + 1);
   return [...map];
 });
-const shown = computed(() =>
-  available.value.filter(
-    (v) =>
-      (!group.value || group.value === v.group) &&
-      v.title.toLowerCase().includes(query.value.trim().toLowerCase()),
-  ),
+const used = computed(
+  () =>
+    new Set(
+      props.shot
+        ? colabOneDramaRefs(props.shot, props.roles)
+            .filter((r) => r.name === role.value?.name)
+            .map((r) => r.photo)
+        : [],
+    ),
 );
+const shown = computed(() => {
+  const items = available.value.filter(
+    (v) =>
+      (group.value === null
+        ? used.value.has(v.key)
+        : !group.value || group.value === v.group) &&
+      v.title.toLowerCase().includes(query.value.trim().toLowerCase()),
+  );
+  if (group.value !== null) return items;
+  // Match the actor's reference order in the actual render request.
+  const keys = [...used.value];
+  return items.sort((a, b) => keys.indexOf(a.key) - keys.indexOf(b.key));
+});
 const index = computed(() =>
   Math.max(
     0,
@@ -70,14 +92,32 @@ const chosen = computed(() =>
     ? colabOneDramaChosenViews(props.shot, role.value)
     : [],
 );
-const used = computed(
-  () =>
-    new Set(
-      props.shot
-        ? colabOneDramaRefs(props.shot, props.roles).map((r) => r.photo)
-        : [],
-    ),
+const riskyCount = computed(
+  () => available.value.filter((v) => v.risk && used.value.has(v.key)).length,
 );
+const alternatives = computed(() => {
+  const sh = props.shot,
+    who = role.value;
+  if (!sh || !who || !riskyCount.value) return [];
+  // Reuse the normal allocation so switching one role can never crowd out
+  // scene anchors, other cast members, or their director-selected photos.
+  const views = { ...sh.views },
+    priority = { ...sh.priority };
+  delete views[who.id];
+  delete priority[who.id];
+  const auto = { ...sh, views, priority };
+  const slots = colabOneDramaRefs(auto, props.roles).filter(
+    (ref) => ref.name === who.name,
+  ).length;
+  const neutral = colabOneDramaNeutralViews(auto, who);
+  const keep = [...chosen.value, sh.priority[who.id]].filter((key) =>
+    neutral.includes(key),
+  );
+  return [...new Set([...keep, ...neutral])].slice(
+    0,
+    Math.max(slots, chosen.value.length),
+  );
+});
 watch(
   () => role.value?.id,
   () => {
@@ -105,6 +145,12 @@ function assign(key?: string, primary = false) {
       : chosen.value.includes(key)
         ? chosen.value.filter((k) => k !== key)
         : [...chosen.value, key];
+  apply(keys, primary ? key : undefined);
+}
+function apply(keys: string[], priority?: string) {
+  const sh = props.shot,
+    who = role.value;
+  if (!sh || sh.locked || !who) return;
   const views = { ...sh.views };
   if (keys.length) views[who.id] = keys;
   else delete views[who.id];
@@ -120,8 +166,17 @@ function assign(key?: string, primary = false) {
   emit("checkpoint");
   if (Object.keys(views).length) sh.views = views;
   else delete sh.views;
-  if (primary && key) sh.priority[who.id] = key;
+  if (priority) sh.priority[who.id] = priority;
   else delete sh.priority[who.id];
+}
+function showUsed() {
+  group.value = null;
+  query.value = "";
+}
+function switchViews() {
+  if (!alternatives.value.length || props.shot?.locked) return;
+  apply(alternatives.value);
+  showUsed();
 }
 </script>
 <template>
@@ -173,7 +228,12 @@ function assign(key?: string, primary = false) {
               <PhCaretRight />
             </button>
           </div>
-          <strong>{{ image.title }}</strong>
+          <strong
+            >{{ image.title }}
+            <span v-if="shot && image.risk" class="co-meta"
+              >留意手中道具和背景</span
+            >
+          </strong>
           <button
             v-if="shot"
             class="co-btn co-primary"
@@ -232,15 +292,25 @@ function assign(key?: string, primary = false) {
               placeholder="搜索角度、表情或服装"
           /></label>
         </div>
-        <div v-if="groups.length > 1" class="co-row co-gap">
+        <div v-if="groups.length > 1 || shot" class="co-row co-gap">
           <button
             class="co-btn co-small co-quiet"
-            :class="{ 'is-chosen': !group }"
+            :class="{ 'is-chosen': group === '' }"
             @click="group = ''"
           >
             全部 {{ available.length }}
           </button>
           <button
+            v-if="shot && used.size"
+            class="co-btn co-small co-quiet"
+            :class="{ 'is-chosen': group === null }"
+            :aria-pressed="group === null"
+            @click="showUsed"
+          >
+            本镜 {{ used.size }}
+          </button>
+          <button
+            v-if="groups.length > 1"
             class="co-btn co-small co-quiet"
             v-for="[name, n] of groups"
             :key="name"
@@ -250,11 +320,32 @@ function assign(key?: string, primary = false) {
             {{ name }} {{ n }}
           </button>
         </div>
-        <div v-if="shot" class="co-hint">
+        <div v-if="shot && riskyCount" class="co-row co-between co-hint">
+          <span
+            >本镜有 {{ riskyCount }} 张可能带入原有道具或背景。{{
+              alternatives.length ? "" : "可补充空手的正面或侧面照。"
+            }}</span
+          >
+          <button
+            v-if="alternatives.length"
+            class="co-btn co-small"
+            :disabled="shot.locked"
+            @click="switchViews"
+          >
+            {{
+              alternatives.length === 1
+                ? "改用 1 张标准照"
+                : "改用 " + alternatives.length + " 张多角度照"
+            }}
+          </button>
+        </div>
+        <div v-else-if="shot" class="co-hint">
           {{
             chosen.length
               ? "只用指定照片，取消最后一张即恢复自动。"
-              : "按景别和动作自动搭配。点击缩略图右上角可指定多张。"
+              : colabOneDramaPreferNeutral(shot)
+                ? "动作镜头优先选多角度照。点缩略图右上角可手选。"
+                : "按景别和动作自动搭配。点击缩略图右上角可指定多张。"
           }}
         </div>
         <div v-if="shown.length" ref="wall" class="co-gallery-wall">
@@ -279,11 +370,14 @@ function assign(key?: string, primary = false) {
               />
               <span>{{ item.caption }}</span>
             </button>
-            <small
-              v-if="shot && used.has(item.key) && !chosen.includes(item.key)"
+            <small v-if="shot && used.has(item.key)"
               >{{
-                shot.priority[role.id] === item.key ? "优先" : "自动"
-              }}</small
+                shot.priority[role.id] === item.key
+                  ? "优先"
+                  : chosen.includes(item.key)
+                    ? "指定"
+                    : "自动"
+              }}{{ item.risk ? " · 核对道具" : "" }}</small
             >
             <button
               v-if="shot"

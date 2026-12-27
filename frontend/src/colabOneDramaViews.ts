@@ -2,6 +2,10 @@ import type {
   ColabOneDramaShot,
   ColabOneDramaRole,
 } from "./colabOneShortDrama";
+import {
+  colabOneDramaAction,
+  colabOneDramaActionIssues,
+} from "./colabOneDramaAction";
 
 // Only describe recognized views. Never send local file paths or arbitrary filenames to H3.
 export function colabOneDramaViewHint(label = "") {
@@ -40,15 +44,51 @@ export function colabOneDramaViewHint(label = "") {
   return [angle, subject].filter(Boolean).join(" ");
 }
 
+// These are label hints, not image recognition. An original pose may carry
+// its own props, even if the label only says it is the selected portrait.
+export function colabOneDramaPhotoRisk(label = "") {
+  const text = label.replace(
+    /(?:无|没有|未)(?:手持)?(?:道具|持物|遮挡)|(?:no|without)[-_ ]+props?|empty[-_ ]handed/gi,
+    "",
+  );
+  return /原始定妆|选定肖像|全身造型|剧照|外景|场景照|生活照|手持|手拿|手捧|手握|持物|道具|遮挡|拿着|握着|holding|with[-_ ]+props?|on[-_ ]+location/i.test(
+    text,
+  );
+}
+
+function standardView(label = "") {
+  return (
+    !colabOneDramaPhotoRisk(label) &&
+    !/五官|身体细节|配件|表情|局部/.test(label) &&
+    /头部|全身|半身|正面|侧面|侧脸|前45|侧90|转台|环绕|headshot|full[-_ ]body|frontal|profile|turntable/i.test(
+      label,
+    )
+  );
+}
+
+export function colabOneDramaPreferNeutral(shot: ColabOneDramaShot) {
+  if (
+    shot.setup?.propContinuity?.trim() ||
+    colabOneDramaActionIssues(shot).some(
+      (issue) => issue === "道具穿帮" || issue === "人物走样",
+    )
+  )
+    return true;
+  const { pace, urgent, handheld } = colabOneDramaAction(shot);
+  return pace === "迅速" || urgent || handheld;
+}
+
 // Prefer evidence for this shot. Stable ties preserve the wardrobe's curated order.
-// Keep unlabelled projects and the director's own priority image intact.
-export function colabOneDramaAutoViews(
+function rankedViews(
   s: ColabOneDramaShot,
   r: ColabOneDramaRole,
+  neutral: boolean,
 ) {
   const first = r.photos.includes(s.priority[r.id])
     ? s.priority[r.id]
-    : r.photos[0];
+    : neutral
+      ? ""
+      : r.photos[0];
   if (!r.photoLabels)
     return [first, ...r.photos.filter((k) => k !== first)].filter(Boolean);
   const main = r.photoLabels[first] || "";
@@ -78,6 +118,7 @@ export function colabOneDramaAutoViews(
     const label = r.photoLabels?.[k] || "";
     if (!label) return 0;
     if (/头部.*正面/.test(label)) return 200;
+    if (neutral && /全身.*正面/.test(label) && !/全身/.test(main)) return 110;
     if (/选定肖像/.test(label)) return /头部.*正面/.test(main) ? 89 : 94;
     if (/全身造型/.test(label) && !/全身/.test(main))
       return wide ? 130 : close ? 67 : 96;
@@ -128,4 +169,54 @@ export function colabOneDramaAutoViews(
     .map((key) => ({ key, rank: rank(key) }))
     .sort((a, b) => b.rank - a.rank);
   return ranked.filter((v) => v.rank >= 0).map((v) => v.key);
+}
+
+function reserved(s: ColabOneDramaShot, key: string) {
+  return key === s.firstFrame || key === s.lastFrame || key === s.image;
+}
+
+// The gallery uses this same ordering for explicit, single-click selection.
+export function colabOneDramaNeutralViews(
+  s: ColabOneDramaShot,
+  r: ColabOneDramaRole,
+) {
+  return rankedViews(s, r, true).filter(
+    (key) => !reserved(s, key) && standardView(r.photoLabels?.[key]),
+  );
+}
+
+export function colabOneDramaAutoViews(
+  s: ColabOneDramaShot,
+  r: ColabOneDramaRole,
+) {
+  // Opening an already directed episode must not change a cached take.
+  const legacy =
+    s.direction?.source &&
+    !s.setup?.pace &&
+    !s.setup?.propContinuity &&
+    !s.setup?.retakeIssues;
+  if (!r.photoLabels || legacy || !colabOneDramaPreferNeutral(s))
+    return rankedViews(s, r, false);
+  const priority = s.priority[r.id];
+  const neutral = colabOneDramaNeutralViews(s, r);
+  if (neutral.length) {
+    if (
+      r.photos.includes(priority) &&
+      !reserved(s, priority) &&
+      !neutral.includes(priority)
+    )
+      neutral.unshift(priority);
+    return neutral;
+  }
+
+  // Sparse or custom galleries should never lose the only available likeness.
+  const fallback = rankedViews(s, r, false).filter((k) => !reserved(s, k));
+  const ordinary = fallback.filter(
+    (k) => k === priority || !colabOneDramaPhotoRisk(r.photoLabels?.[k]),
+  );
+  if (ordinary.length) return ordinary;
+  const only =
+    fallback[0] ??
+    r.photos.find((k) => !reserved(s, k) && standardView(r.photoLabels?.[k]));
+  return only ? [only] : [];
 }

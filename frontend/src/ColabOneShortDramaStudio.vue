@@ -94,6 +94,7 @@ import {
   colabOneDramaRemove,
   colabOneDramaMatches,
   colabOneDramaPayload,
+  colabOneDramaVisual,
   colabOneDramaKinds,
   type ColabOneDramaDesk,
   type ColabOneDramaProject,
@@ -112,8 +113,30 @@ import {
 import ColabOneDramaLibrary from "./ColabOneDramaLibrary.vue";
 import ColabOneDramaGallery from "./ColabOneDramaGallery.vue";
 import ColabOneDramaSetup from "./ColabOneDramaSetup.vue";
+import ColabOneDramaBeats from "./ColabOneDramaBeats.vue";
 import ColabOneDramaSheet from "./ColabOneDramaSheet.vue";
 import ColabOneDramaReview from "./ColabOneDramaReview.vue";
+import ColabOneDramaDirector from "./ColabOneDramaDirector.vue";
+import {
+  colabOneRunDramaDirector,
+  colabOneDirectorMessage,
+  type ColabOneDirectorMode,
+  type ColabOneDirectorRun,
+} from "./colabOneDramaDirectorRun";
+import {
+  colabOneDramaPendingTakes,
+  colabOneDramaPreviousTake,
+  colabOneDramaRetakePlan,
+  colabOneDramaRetakePreview,
+  colabOneDramaReviewFrame,
+} from "./colabOneDramaRetakes";
+import {
+  colabOneDramaAction,
+  colabOneDramaAutoCraft,
+  colabOneDramaLineCue,
+} from "./colabOneDramaAction";
+import { colabOneDramaPhotoRisk } from "./colabOneDramaViews";
+import "./colabOneDramaRetakes.css";
 import {
   colabOneDramaDirectionInput,
   colabOneDramaCastInfo as castInfo,
@@ -308,6 +331,7 @@ onMounted(async () => {
 });
 onBeforeUnmount(() => {
   disposed = true;
+  directorRun.value?.abort();
   catalog.close();
   clearTimeout(toastTimer);
   clearTimeout(syncTimer);
@@ -890,7 +914,13 @@ const roleOptions = computed(() =>
 
 async function create(
   mode:
-    "director" | "direction" | "dialogue" | "profile" | "portrait" | "frames",
+    | "director"
+    | "direction"
+    | "dialogue"
+    | "profile"
+    | "portrait"
+    | "frames"
+    | "review",
   input: unknown,
   images?: string[],
   frames?: { first?: string; last?: string },
@@ -1200,6 +1230,7 @@ async function inferFrames(all = false) {
         throw new Error("没有收到可用的画面描述。");
       if (!completed) checkpoint();
       shot.desc = desc;
+      (shot.setup ??= {}).pace ||= "自动";
       const prepared = colabOneDramaDirection(shot, project, result.direction);
       if (prepared) shot.direction = prepared;
       else delete shot.direction;
@@ -1283,6 +1314,7 @@ async function prepareDirections(only?: ColabOneDramaShot) {
       if (!prepared)
         throw new Error("未返回有效的英文动作、环境声和逐句声音说明，请重试。");
       if (!completed) checkpoint();
+      (shot.setup ??= {}).pace ||= "自动";
       shot.direction = prepared;
       completed++;
     }
@@ -1307,6 +1339,40 @@ async function prepareDirections(only?: ColabOneDramaShot) {
 const refs = computed(() =>
   s.value ? colabOneDramaRefs(s.value, p.value.roles) : [],
 );
+const action = computed(
+  () =>
+    s.value &&
+    colabOneDramaAction(
+      s.value,
+      colabOneDramaDirection(s.value, p.value) ?? null,
+    ),
+);
+const actionNotes = computed(
+  () => s.value && colabOneDramaVisual(s.value, p.value).notes,
+);
+const autoCraft = computed(
+  () =>
+    s.value &&
+    colabOneDramaAutoCraft(
+      s.value,
+      colabOneDramaDirection(s.value, p.value) ?? null,
+    ),
+);
+function toggleCraft() {
+  const shot = s.value;
+  if (!shot || shot.locked || shot.kind === "card") return;
+  checkpoint();
+  const enabled = !autoCraft.value;
+  (shot.setup ??= {}).cameraGuide = enabled ? "自动" : "按原文";
+}
+const riskPhoto = computed(() => {
+  if (!action.value?.handheld && action.value?.pace !== "迅速") return;
+  for (const ref of refs.value) {
+    const role = p.value.roles.find((r) => r.name === ref.name);
+    if (role && colabOneDramaPhotoRisk(role.photoLabels?.[ref.photo]))
+      return { role, photo: ref.photo };
+  }
+});
 const roleName = (id: string) => p.value.roles.find((r) => r.id === id)?.name;
 const pick = (idx: number) => {
   p.value.index = idx;
@@ -1462,8 +1528,55 @@ function rehearse(view: "around" | "trial") {
 }
 const video = ref<HTMLVideoElement>();
 let compareAt: { task: string; seconds: number; playing: boolean } | undefined;
+const comparingTake = ref(false);
+const loopIndex = ref<number>();
+const inspectFrames = ref(false);
+const playhead = ref(0);
+const frameCheck = computed(() =>
+  colabOneDramaReviewFrame(
+    playhead.value,
+    lengthOf(p.value.shots.slice(0, p.value.index)),
+    s.value.seconds,
+  ),
+);
+function toggleFrames() {
+  if (!video.value) return;
+  inspectFrames.value = !inspectFrames.value;
+  if (inspectFrames.value) {
+    pauseReview();
+    playhead.value = video.value.currentTime;
+  }
+}
+function stepFrame(by: number) {
+  const player = video.value;
+  if (!player || !player.readyState || compareAt) return;
+  pauseReview();
+  const start = lengthOf(p.value.shots.slice(0, p.value.index));
+  const at = colabOneDramaReviewFrame(
+    player.currentTime,
+    start,
+    s.value.seconds,
+    by,
+  );
+  playhead.value = player.currentTime = at.time;
+}
+function pauseReview() {
+  video.value?.pause();
+  clearInterval(timer);
+  playing.value = false;
+}
+function leaveTakeReview() {
+  comparingTake.value = false;
+  loopIndex.value = undefined;
+  inspectFrames.value = false;
+}
 function seek(i: number) {
+  if (i < 0 || i >= count.value) return;
   compareAt = undefined;
+  if (reviewing.value && p.value.index !== i) {
+    pauseReview();
+    leaveTakeReview();
+  }
   pick(i);
   const start = lengthOf(p.value.shots.slice(0, i));
   previewTime.value = start;
@@ -1544,6 +1657,90 @@ const watchable = computed(
 const versionsReady = computed(() =>
   activeVersions.value.filter((v) => outputOf(v)),
 );
+const markedTakes = computed(() => colabOneDramaPendingTakes(p.value.shots));
+const retakeNotes = computed(() => {
+  const shot = s.value && colabOneDramaRetakePreview(s.value);
+  return shot && colabOneDramaVisual(shot, p.value).notes;
+});
+// If the editor changes a shot after marking it, the previous cut stops
+// matching. Carry the requested fixes across that edit on the next draft.
+const revisedDraft = computed(
+  () =>
+    !draft.value &&
+    markedTakes.value.length > 0 &&
+    versionsReady.value.some(
+      (v) =>
+        v.pass === "draft" &&
+        markedTakes.value.some((i) =>
+          v.plan.shots.some((sh) => sh.id === p.value.shots[i].id),
+        ),
+    ),
+);
+const previousTake = computed(() =>
+  reviewing.value && version.value?.pass === "draft" && result.value
+    ? colabOneDramaPreviousTake(versionsReady.value, p.value, p.value.index)
+    : undefined,
+);
+const showingOldTake = computed(
+  () => comparingTake.value && !!previousTake.value,
+);
+const displayedOutput = computed(() =>
+  showingOldTake.value ? outputOf(previousTake.value!) : result.value,
+);
+watch([reviewing, currentTask, () => p.value.id], leaveTakeReview);
+function compareTake() {
+  if (!previousTake.value) return;
+  const player = video.value;
+  const start = lengthOf(p.value.shots.slice(0, p.value.index));
+  compareAt = {
+    task: currentTask.value,
+    seconds:
+      player &&
+      player.currentTime >= start &&
+      player.currentTime < start + s.value.seconds
+        ? player.currentTime
+        : start,
+    playing: !!player && !player.paused,
+  };
+  pauseReview();
+  comparingTake.value = !comparingTake.value;
+}
+function replayShot() {
+  if (!video.value) return;
+  seek(p.value.index);
+  void video.value.play().catch(() => {});
+}
+function toggleLoop() {
+  if (loopIndex.value === p.value.index) {
+    loopIndex.value = undefined;
+    return;
+  }
+  loopIndex.value = p.value.index;
+  replayShot();
+}
+// Browser timeupdate can be a quarter second late, which is visible on action cuts.
+watch(
+  [video, loopIndex, showingOldTake],
+  ([player, index, old], _, cleanup) => {
+    if (!player || (index === undefined && !old)) return;
+    let frameId = 0;
+    function tick() {
+      if (!player || player.paused) return;
+      timeUpdate();
+      frameId = requestAnimationFrame(tick);
+    }
+    const start = () => {
+      cancelAnimationFrame(frameId);
+      tick();
+    };
+    player.addEventListener("play", start);
+    start();
+    cleanup(() => {
+      cancelAnimationFrame(frameId);
+      player.removeEventListener("play", start);
+    });
+  },
+);
 const alternate = computed(() => {
   if (!result.value || singleReview.value) return;
   const candidate =
@@ -1563,7 +1760,7 @@ watch(
   { deep: true },
 );
 watch(
-  () => (reviewing.value ? result.value?.id : undefined),
+  () => (reviewing.value ? displayedOutput.value?.id : undefined),
   async (id, _, cleanup) => {
     movieUrl.value = "";
     movieError.value = "";
@@ -1620,6 +1817,9 @@ function resumeVideo(event: Event) {
   timeUpdate();
   if (at.playing) void player.play().catch(() => {});
 }
+const playingCurrentCut = computed(
+  () => !!version.value && matched(version.value),
+);
 function timeUpdate(event?: Event) {
   // A detached player can still send a final timeupdate during a version swap.
   const player = video.value;
@@ -1631,15 +1831,33 @@ function timeUpdate(event?: Event) {
     !reviewing.value ||
     singleReview.value ||
     !version.value ||
-    !matched(version.value)
+    !playingCurrentCut.value
   )
     return;
+  const i = p.value.index;
+  if (inspectFrames.value) playhead.value = player.currentTime;
+  if (loopIndex.value === i || showingOldTake.value) {
+    const start = lengthOf(p.value.shots.slice(0, i));
+    // End-of-stream timeupdate precedes ended. Seeking clears player.ended
+    // immediately, and the actual container can end just shy of the edit.
+    const ended = event?.type === "ended" || player.ended;
+    if (
+      ended ||
+      player.currentTime >= start + s.value.seconds ||
+      player.currentTime < start
+    ) {
+      if (loopIndex.value !== i) player.pause();
+      player.currentTime = start;
+      if (loopIndex.value === i && ended) void player.play().catch(() => {});
+      return;
+    }
+  }
   p.value.index = frameAt(player.currentTime, p.value.shots).i;
 }
 async function download() {
-  if (result.value)
+  if (displayedOutput.value)
     try {
-      await colabOneExportWorkflowOutput(result.value.id);
+      await colabOneExportWorkflowOutput(displayedOutput.value.id);
     } catch (e) {
       fail(e);
     }
@@ -1659,6 +1877,9 @@ const needsUpgrade = computed(
 const canShoot = computed(() => props.canRun && !needsUpgrade.value);
 const supportsViewHints = computed(() =>
   props.state.runtime.capabilities?.includes("comfyui_short_drama_views"),
+);
+const supportsLineCue = computed(() =>
+  props.state.runtime.capabilities?.includes("comfyui_short_drama_line_cue"),
 );
 const audioGuideAvailable = computed(
   () =>
@@ -1685,12 +1906,26 @@ watch(
   () => props.state.runtime.id,
   () => uploads.clear(),
 );
-async function shoot(pass: ColabOneDramaPass, retake = false) {
-  if (busy.value) return;
-  if (retake) timeUpdate();
+async function shoot(
+  pass: ColabOneDramaPass,
+  retake: boolean | "marked" = false,
+  execution?: {
+    signal: AbortSignal;
+    replacements?: { plan: ColabOneDramaPlan; indices: number[] };
+  },
+) {
+  if (busy.value && !execution) return;
+  if (!execution && pass === "draft" && !retake && revisedDraft.value)
+    retake = "marked";
+  if (retake) {
+    pauseReview();
+    if (showingOldTake.value) return;
+  }
   if ((pass === "draft" || pass === "final") && pendingCut.value) {
     showVersion(pendingCut.value);
-    return;
+    return pendingCut.value.pass === pass && !execution?.replacements
+      ? pendingCut.value.task
+      : undefined;
   }
   if (!canShoot.value) return fail(blocked.value);
   if (pass === "final" && !draft.value) return fail("请先生成当前分镜的初剪。");
@@ -1701,13 +1936,15 @@ async function shoot(pass: ColabOneDramaPass, retake = false) {
   error.value = "";
   busy.value = "正在准备参考图";
   try {
-    const plan = trialPlan(pass);
-    if (retake) {
-      const shot = plan.shots[target.index];
-      shot.seed = colabOneDramaSeed();
-      shot.take++;
-      delete shot.review;
-    }
+    const plan = execution?.replacements?.plan ?? trialPlan(pass);
+    const retakes =
+      execution?.replacements?.indices ??
+      (retake
+        ? colabOneDramaRetakePlan(
+            plan,
+            retake === "marked" ? "marked" : target.index,
+          )
+        : []);
     const payload = colabOneDramaPayload(
       plan,
       pass === "final" ? "final" : "draft",
@@ -1717,6 +1954,8 @@ async function shoot(pass: ColabOneDramaPass, retake = false) {
     // Pre-update runtimes forbid unknown shot fields. Keep the same image order on both.
     if (!supportsViewHints.value)
       for (const sh of payload.shots) delete sh.cast_image_views;
+    if (!supportsLineCue.value)
+      for (const sh of payload.shots) delete sh.line_cue;
     const { cleanPayload, extraInputs } = await colabOneUploadAnimeEpisodeMedia(
       payload,
       async (media) => {
@@ -1730,12 +1969,13 @@ async function shoot(pass: ColabOneDramaPass, retake = false) {
         if (response.id && isCurrent()) uploads.set(key, response.id);
         return response;
       },
-      isCurrent,
+      () => isCurrent() && !execution?.signal.aborted,
       "drama",
       (done, total) => {
         busy.value = "正在同步参考图 · " + done + "/" + total;
       },
     );
+    execution?.signal.throwIfAborted();
     if (!isCurrent()) throw new Error("实例已切换，请重新提交。");
     if (pass === "final" && audioGuideAvailable.value && reuseAudio.value)
       cleanPayload.reuse_draft_audio = true;
@@ -1754,9 +1994,10 @@ async function shoot(pass: ColabOneDramaPass, retake = false) {
     );
     const id = res.id || res.task?.id;
     if (!id) throw new Error("未收到任务编号，请查看工作流队列。");
-    if (retake) {
+    if (retakes.length && isCurrent()) {
       checkpoint();
-      target.shots[target.index] = clone(plan.shots[target.index]);
+      for (const i of retakes) target.shots[i] = clone(plan.shots[i]);
+      if (!retakes.includes(target.index)) target.index = retakes[0];
     }
     awaitingSync.value = id;
     clearTimeout(syncTimer);
@@ -1765,14 +2006,255 @@ async function shoot(pass: ColabOneDramaPass, retake = false) {
     }, 15000);
     target.versions.unshift({ task: id, pass, plan, runtimeId: runtime });
     if (target.versions.length > 40) target.versions.length = 40;
+    if (!isCurrent()) return;
     currentTask.value = id;
     open("");
     target.step = 2;
     emit("sync");
+    return id;
   } catch (e) {
     uploads.clear();
+    if (execution) throw e;
     fail(e);
   } finally {
+    if (!execution) busy.value = "";
+  }
+}
+const directorOpen = ref(false);
+const directorRun = ref<AbortController>();
+const directorReports = computed(() => {
+  const run = p.value.director;
+  return run?.task && draft.value?.task === run.task ? run.reports : [];
+});
+watch(
+  () => p.value.id,
+  () => {
+    directorOpen.value = false;
+    directorRun.value?.abort();
+  },
+);
+watch(
+  () => props.state.runtime.id,
+  () => directorRun.value?.abort(),
+);
+
+// Use only definite names from the linked and local cast. Do not give the
+// writing service photos, unmentioned people, or unrelated library entries.
+async function directorCast(
+  plan: ColabOneDramaPlan,
+  wish: string,
+  signal: AbortSignal,
+) {
+  if (catalog.desktop) await catalog.scan();
+  signal.throwIfAborted();
+  const mentions = (r: ColabOneDramaRole) =>
+    r.name.trim().length >= 2 && wish.includes(r.name);
+  const choices = libraryEntries.value.map((e) => e.role).filter(mentions);
+  const seen = new Set(plan.roles.map((r) => r.name));
+  for (const r of choices) {
+    if (seen.has(r.name) || plan.roles.some((o) => o.id === r.id)) continue;
+    if (choices.filter((o) => o.name === r.name).length > 1)
+      throw new Error(
+        "有多个同名角色「" + r.name + "」，请从角色库选定本剧妆造。",
+      );
+    const missing = r.photos.filter((k) => !photos[k]);
+    if (missing.length) {
+      const ok = await catalog.load(
+        missing,
+        () => signal.aborted,
+        (n) => {
+          busy.value =
+            "正在读取" + r.name + "的定妆照 · " + n + "/" + missing.length;
+        },
+      );
+      signal.throwIfAborted();
+      if (!ok) throw new Error("没有读完" + r.name + "的定妆照，已暂停。");
+    }
+    plan.roles.push(clone(r));
+    seen.add(r.name);
+  }
+}
+
+function waitForDraft(task: string, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    let timer = 0;
+    let stop: () => void = () => {};
+    const done = (e?: Error) => {
+      window.clearInterval(timer);
+      stop();
+      signal.removeEventListener("abort", cancel);
+      if (e) reject(e);
+      else resolve();
+    };
+    const cancel = () => done(new DOMException("已停止后续步骤", "AbortError"));
+    if (signal.aborted) return cancel();
+    signal.addEventListener("abort", cancel, { once: true });
+    let inactiveSince = Date.now();
+    const inspect = () => {
+      const v = activeVersions.value.find((v) => v.task === task);
+      if (!v || v.pass !== "draft" || !matched(v))
+        return done(new Error("分镜或版本已更换，已停止审片。"));
+      if (outputOf(v)) return done();
+      const t = taskOf(v);
+      if (
+        t &&
+        [
+          "failed",
+          "error",
+          "cancelled",
+          "canceled",
+          "aborted",
+          "stopped",
+        ].includes(t.state)
+      )
+        return done(
+          new Error(t.error || t.message || "初剪没有完成，已保留分镜。"),
+        );
+      if (t && ["running", "queued", "pending"].includes(t.state))
+        inactiveSince = Date.now();
+      else if (Date.now() - inactiveSince > 120000)
+        return done(
+          new Error("仍未同步到初剪。可在作品出现后选择只审当前初剪。"),
+        );
+      busy.value = t?.message || "等待初剪完成，完成后将自动审片";
+    };
+    stop = watch([outputs, () => props.state.runtime.tasks], inspect, {
+      deep: true,
+    });
+    timer = window.setInterval(() => {
+      inspect();
+      if (!signal.aborted) emit("sync");
+    }, 8000);
+    inspect();
+  });
+}
+
+async function directorMedia(task: string, signal: AbortSignal) {
+  const v = draft.value;
+  if (!v || v.task !== task)
+    throw new Error("没有找到本次初剪，请刷新作品库后再试。");
+  const id = outputOf(v)?.id;
+  if (!id) throw new Error("没有找到初剪视频。");
+  if (!reviewing.value || currentTask.value !== v.task) showVersion(v);
+  pauseReview();
+  leaveTakeReview();
+  let url = "";
+  try {
+    url = await colabOneOutputPreviewURL(id, signal);
+  } catch {
+    /* The desktop also supports chunked reads. */
+  }
+  signal.throwIfAborted();
+  // A desktop stream is cross-origin. Decode the local bytes, never route
+  // media tokens or full movie URLs into a third-party request.
+  if (url && new URL(url, location.href).origin === location.origin)
+    return { url, release: () => {} };
+  const local = await outputBlobURL(id, signal);
+  return { url: local, release: () => URL.revokeObjectURL(local) };
+}
+async function directorSeek(index: number, seconds: number) {
+  const v = draft.value,
+    sh = p.value.shots[index];
+  if (
+    !v ||
+    !sh ||
+    directorRun.value ||
+    busy.value ||
+    p.value.director?.task !== v.task
+  )
+    return;
+  if (!reviewing.value || currentTask.value !== v.task) showVersion(v);
+  pauseReview();
+  leaveTakeReview();
+  seek(index);
+  const at =
+    lengthOf(p.value.shots.slice(0, index)) +
+    Math.max(0, Math.min(sh.seconds - 1 / 24, seconds));
+  compareAt = { task: v.task, seconds: at, playing: false };
+  await nextTick();
+  if (
+    video.value?.readyState &&
+    displayedOutput.value?.id === outputOf(v)?.id &&
+    video.value.getAttribute("src") === movieUrl.value
+  ) {
+    video.value.currentTime = at;
+    compareAt = undefined;
+  }
+  directorOpen.value = false;
+  await nextTick();
+  video.value?.scrollIntoView({ block: "center" });
+}
+
+async function runDirector(
+  wish: string,
+  mode: ColabOneDirectorMode,
+  autoRetake: boolean,
+) {
+  if (busy.value || directorRun.value) return;
+  if (!textProvider.value) return open("settings");
+  const provider = textProvider.value;
+  const target = p.value,
+    run = new AbortController();
+  const { signal } = run;
+  directorRun.value = run;
+  directorOpen.value = true;
+  pauseReview();
+  leaveTakeReview();
+  error.value = "";
+  busy.value = "执行导演正在准备";
+  const current = () => {
+    if (disposed || p.value !== target || provider !== textProvider.value)
+      run.abort();
+    signal.throwIfAborted();
+  };
+  const host: ColabOneDirectorRun = {
+    project: target,
+    signal,
+    status: (text) => {
+      current();
+      busy.value = text;
+    },
+    cast: (plan, w) => directorCast(plan, w, signal),
+    commit: (plan) => {
+      current();
+      checkpoint();
+      restore(plan);
+      colabOneKeepDramaCast(desk.value, plan.roles);
+      go(1);
+    },
+    request: (mode, input, images) => {
+      current();
+      return create(mode, input, images);
+    },
+    existing: () => draft.value?.task,
+    media: (task) => directorMedia(task, signal),
+    render: async (replacements) => {
+      current();
+      const task = await shoot("draft", false, { signal, replacements });
+      current();
+      if (!task)
+        throw new Error(
+          error.value || "初剪未提交，请检查当前版本和拍摄队列。",
+        );
+      await waitForDraft(task, signal);
+      current();
+      return task;
+    },
+  };
+  try {
+    await colabOneRunDramaDirector(host, wish, mode, autoRetake);
+  } catch (e) {
+    if (disposed || target !== p.value) return;
+    if (signal.aborted) {
+      if (target.director)
+        colabOneDirectorMessage(
+          target.director,
+          "已停止后续步骤，保留已完成的内容和已提交的任务。",
+        );
+    } else fail(e);
+  } finally {
+    run.abort();
+    directorRun.value = undefined;
     busy.value = "";
   }
 }
@@ -1892,7 +2374,31 @@ const clock = (time: number) =>
             aria-label="选择短剧工程"
             @change="importProject(projectInput?.files?.[0])"
           />
-          <div v-if="busy" class="co-drama-message" role="status">
+          <ColabOneDramaDirector
+            v-if="!home && allowExternal"
+            v-show="!panel"
+            :key="p.id"
+            :open="directorOpen"
+            :active="!!directorRun"
+            :provider="textProvider ? names[textProvider] : ''"
+            :messages="p.director?.messages || []"
+            :reports="directorReports"
+            :busy="busy"
+            :can-shoot="canShoot"
+            :can-review="!!draft"
+            :has-shots="!!count || !!p.story.trim()"
+            :has-cast="!!p.roles.length"
+            @toggle="directorOpen = !directorOpen"
+            @settings="open('settings')"
+            @run="runDirector"
+            @stop="directorRun?.abort()"
+            @seek="directorSeek"
+          />
+          <div
+            v-if="busy && !directorRun"
+            class="co-drama-message"
+            role="status"
+          >
             <PhArrowsClockwise />{{ busy }}…
             <button
               v-if="batch"
@@ -2742,6 +3248,7 @@ const clock = (time: number) =>
                     {{ colabOneDramaCast(sh).map(roleName).join("、") }}</span
                   >
                   <ColabOneDramaLines
+                    :plan="p"
                     :roles="p.roles"
                     :shot="sh"
                     :index="i"
@@ -3025,7 +3532,9 @@ const clock = (time: number) =>
                               : draft
                                 ? "查看初剪"
                                 : canShoot
-                                  ? "生成初剪"
+                                  ? revisedDraft
+                                    ? "重拍标记并更新初剪"
+                                    : "生成初剪"
                                   : "预演全片"
                         }}
                       </button>
@@ -3262,7 +3771,14 @@ const clock = (time: number) =>
                                 />
                               </div>
                             </div>
+                            <ColabOneDramaBeats
+                              :key="s.id + '-beats'"
+                              :shot="s"
+                              :roles="p.roles"
+                              @checkpoint="checkpoint"
+                            />
                             <ColabOneDramaSetup
+                              :plan="p"
                               :key="s.id"
                               :shot="s"
                               :previous="p.shots[p.index - 1]"
@@ -3315,6 +3831,23 @@ const clock = (time: number) =>
                                   }}
                                 </button>
                               </div>
+                              <div class="co-row co-gap">
+                                <button
+                                  type="button"
+                                  class="co-btn co-small"
+                                  :class="{ 'is-chosen': autoCraft }"
+                                  :aria-pressed="autoCraft"
+                                  :disabled="s.locked"
+                                  @click="toggleCraft"
+                                >
+                                  自动补充摄影指导
+                                </button>
+                                <small class="co-hint">{{
+                                  autoCraft
+                                    ? "按本镜景别、机位与调度编写，直接随片提交。"
+                                    : "保留原摄影说明。"
+                                }}</small>
+                              </div>
                               <details
                                 v-if="
                                   colabOneDramaDirection(s, p) && s.direction
@@ -3322,6 +3855,7 @@ const clock = (time: number) =>
                               >
                                 <summary>查看英文画面与声音说明</summary>
                                 <p>{{ s.direction.action }}</p>
+                                <p v-if="actionNotes">{{ actionNotes }}</p>
                                 <p>{{ s.direction.ambience }}</p>
                                 <p
                                   v-for="(v, i) in s.direction.voices"
@@ -3339,6 +3873,14 @@ const clock = (time: number) =>
                                     : "可在场记单中批量编写英文摄影和声音说明。"
                                 }}对白保留原文。
                               </p>
+                              <details
+                                v-if="
+                                  actionNotes && !colabOneDramaDirection(s, p)
+                                "
+                              >
+                                <summary>查看摄影与动作指令</summary>
+                                <p>{{ actionNotes }}</p>
+                              </details>
                             </div>
                           </template>
                           <div class="co-row co-between">
@@ -3361,6 +3903,7 @@ const clock = (time: number) =>
                         </div>
                       </fieldset>
                       <ColabOneDramaLines
+                        :plan="p"
                         :roles="p.roles"
                         :shot="s"
                         :index="p.index"
@@ -3524,14 +4067,45 @@ const clock = (time: number) =>
                         <p v-if="s.review === 'retake'">
                           场记已标为待重拍。{{ s.memo }}
                         </p>
+                        <p v-if="actionNotes && action?.pace === '迅速'">
+                          {{
+                            action.drop
+                              ? "随警示立即下蹲，不等台词说完。"
+                              : "动作跟随信号立即开始，按实速完成。"
+                          }}
+                        </p>
+                        <button
+                          v-if="riskPhoto && !s.locked"
+                          class="co-btn co-small co-review-ref-alert"
+                          @click="
+                            openViews(
+                              riskPhoto.role.id,
+                              p.index,
+                              riskPhoto.photo,
+                            )
+                          "
+                        >
+                          <PhImage />检查{{
+                            riskPhoto.role.name
+                          }}的参考照，避免带入原图道具
+                        </button>
                         <p
                           v-if="
                             state.runtime.state === 'ready' &&
-                            !supportsViewHints &&
+                            (!supportsViewHints ||
+                              (!supportsLineCue &&
+                                colabOneDramaLineCue(
+                                  s,
+                                  colabOneDramaDirection(s, p) ?? null,
+                                ))) &&
                             !needsUpgrade
                           "
                         >
-                          当前设备使用旧版拍摄服务。更新后可识别定妆角度并优化采样。
+                          当前设备使用旧版拍摄服务。{{
+                            !supportsViewHints
+                              ? "更新后可识别定妆角度并优化采样。"
+                              : "更新后可按指定时机安排首句台词。"
+                          }}
                           <button
                             v-if="!share"
                             @click="emit('upgrade')"
@@ -3594,6 +4168,7 @@ const clock = (time: number) =>
                         controls
                         preload="metadata"
                         @timeupdate="timeUpdate"
+                        @ended="timeUpdate"
                         @seeking="timeUpdate"
                         @loadedmetadata="resumeVideo"
                         @error="
@@ -3666,10 +4241,86 @@ const clock = (time: number) =>
                       </template>
                     </div>
                     <p class="co-meta" v-if="movieError">{{ movieError }}</p>
-                    <div class="co-row co-between" v-if="reviewing && result">
-                      <span class="co-meta">{{ result.filename }}</span>
+                    <div
+                      v-if="reviewing && result && !singleReview && s"
+                      class="co-row co-gap co-shot-playback"
+                    >
                       <button
-                        v-if="alternate"
+                        class="co-btn co-small"
+                        :disabled="!movieUrl"
+                        @click="replayShot"
+                      >
+                        <PhPlay />重看本镜
+                      </button>
+                      <button
+                        class="co-btn co-small"
+                        :aria-pressed="loopIndex === p.index"
+                        :class="{ 'is-chosen': loopIndex === p.index }"
+                        :disabled="!movieUrl"
+                        @click="toggleLoop"
+                      >
+                        <PhArrowsClockwise />单镜循环
+                      </button>
+                      <button
+                        class="co-btn co-small"
+                        :disabled="!movieUrl"
+                        :aria-expanded="inspectFrames"
+                        :class="{ 'is-chosen': inspectFrames }"
+                        @click="toggleFrames"
+                      >
+                        逐帧检查
+                      </button>
+                      <button
+                        v-if="previousTake"
+                        class="co-btn co-small"
+                        :class="{ 'is-chosen': showingOldTake }"
+                        :aria-pressed="showingOldTake"
+                        @click="compareTake"
+                      >
+                        {{ showingOldTake ? "回到当前条" : "对比上一条" }}
+                      </button>
+                    </div>
+                    <div
+                      v-if="
+                        inspectFrames &&
+                        reviewing &&
+                        movieUrl &&
+                        s &&
+                        !singleReview
+                      "
+                      class="co-row co-gap co-frame-step"
+                      role="group"
+                      aria-label="本镜逐帧检查"
+                    >
+                      <button
+                        class="co-btn co-small"
+                        :disabled="frameCheck.index === 0"
+                        @click="stepFrame(-1)"
+                      >
+                        前一帧
+                      </button>
+                      <span class="co-meta"
+                        >本镜 {{ (frameCheck.index / 24).toFixed(2) }} 秒 ·
+                        {{ frameCheck.index + 1 }} /
+                        {{ frameCheck.total }} 帧</span
+                      >
+                      <button
+                        class="co-btn co-small"
+                        :disabled="frameCheck.index === frameCheck.total - 1"
+                        @click="stepFrame(1)"
+                      >
+                        后一帧
+                      </button>
+                    </div>
+                    <div
+                      class="co-row co-between"
+                      v-if="reviewing && displayedOutput"
+                    >
+                      <span class="co-meta">{{
+                        displayedOutput.filename
+                      }}</span>
+                      <button
+                        v-if="alternate && !showingOldTake"
                         class="co-btn co-small"
                         title="在同一时间点切换画质"
                         @click="showVersion(alternate)"
@@ -3789,6 +4440,21 @@ const clock = (time: number) =>
                         {{ roleName(line.who) }}　{{ line.text }}
                       </p>
                     </div>
+                    <div
+                      v-else-if="showingOldTake && previousTake"
+                      class="co-callout co-stack"
+                    >
+                      <h3>对比中 · 第 {{ p.index + 1 }} 镜</h3>
+                      <b
+                        >正在看第
+                        {{ previousTake.plan.shots[p.index].take }} 条</b
+                      >
+                      <p>{{ previousTake.plan.shots[p.index].desc }}</p>
+                      <p>
+                        仅查看这条素材，当前第
+                        {{ s.take }} 条的分镜和场记保持不变。
+                      </p>
+                    </div>
                     <template v-else-if="s">
                       <div class="co-row co-between">
                         <h3>
@@ -3814,8 +4480,22 @@ const clock = (time: number) =>
                         v-if="reviewing"
                         :key="s.id"
                         :shot="s"
+                        :shots="p.shots"
                         @checkpoint="checkpoint"
+                        @seek="seek"
+                        @pause="pauseReview"
                       />
+                      <details
+                        v-if="reviewing && retakeNotes"
+                        :key="'fix-' + s.id"
+                        class="co-notes co-take-fix"
+                      >
+                        <summary>查看下条的动作与接戏指令</summary>
+                        <p lang="en">{{ retakeNotes }}</p>
+                        <small class="co-hint"
+                          >按勾选的问题调整。场记备注只留给剧组，不会送给模型。</small
+                        >
+                      </details>
                       <div class="co-row co-gap">
                         <button
                           class="co-btn co-small"
@@ -3881,8 +4561,24 @@ const clock = (time: number) =>
                   </button>
                 </div>
                 <div class="co-foot">
+                  <span v-if="showingOldTake" class="co-hint"
+                    >当前正在对比上一条。</span
+                  >
+                  <span
+                    v-else-if="
+                      reviewing &&
+                      !singleReview &&
+                      markedTakes.length &&
+                      !pendingCut
+                    "
+                    class="co-hint co-retake-help"
+                  >
+                    重拍第
+                    {{ markedTakes.map((i) => i + 1).join("、") }}
+                    镜。已锁定的镜头不换条，同一设备有缓存时会复用未修改的镜头。
+                  </span>
                   <label
-                    v-if="
+                    v-else-if="
                       reviewing &&
                       !singleReview &&
                       draft &&
@@ -3952,6 +4648,25 @@ const clock = (time: number) =>
                     {{ working ? "拍摄中" : "查看拍摄进度" }}
                   </button>
                   <button
+                    v-else-if="showingOldTake"
+                    class="co-btn co-primary"
+                    @click="compareTake"
+                  >
+                    退出对比
+                  </button>
+                  <button
+                    v-else-if="markedTakes.length && (draft || revisedDraft)"
+                    class="co-btn co-primary"
+                    :disabled="!canShoot || working"
+                    @click="shoot('draft', 'marked')"
+                  >
+                    <PhArrowsClockwise />{{
+                      revisedDraft
+                        ? "重拍标记并更新初剪"
+                        : "重拍标记的 " + markedTakes.length + " 镜"
+                    }}
+                  </button>
+                  <button
                     v-else-if="finalCut && result && version?.pass === 'final'"
                     class="co-btn co-primary"
                     @click="canDownload ? download() : go(1)"
@@ -3980,6 +4695,23 @@ const clock = (time: number) =>
                     @click="shoot('draft')"
                   >
                     <PhFilmSlate />生成初剪 · 480P
+                  </button>
+                  <button
+                    v-if="
+                      reviewing &&
+                      draft &&
+                      !singleReview &&
+                      !showingOldTake &&
+                      !pendingCut &&
+                      !finalCut &&
+                      markedTakes.length
+                    "
+                    class="co-btn co-quiet co-small"
+                    :disabled="!canShoot || working"
+                    title="沿用当前初剪，保留重拍标记"
+                    @click="shoot('final')"
+                  >
+                    确认初剪，制作正式版 · 768P
                   </button>
                 </div>
               </section>
@@ -4062,7 +4794,15 @@ const clock = (time: number) =>
                     >
                     <span class="co-idx">{{
                       String(i + 1).padStart(2, "0")
-                    }}</span><span class="co-sec"
+                    }}</span>
+                    <span
+                      v-if="sh.review"
+                      class="co-review-flag"
+                      :class="{ 'is-good': sh.review === 'retain' }"
+                    >
+                      {{ sh.review === "retain" ? "选用" : "待重拍" }}
+                    </span>
+                    <span class="co-sec"
                       ><PhLock v-if="sh.locked" />{{ sh.seconds }}s</span
                     >
                   </button>

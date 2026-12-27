@@ -10,8 +10,14 @@ import {
 } from "@phosphor-icons/vue";
 import ColabOneDramaInsert from "./ColabOneDramaInsert.vue";
 import {
+  colabOneDramaLineCue,
+  colabOneDramaLineCues,
+} from "./colabOneDramaAction";
+import {
   colabOneDramaAddLine,
+  colabOneDramaDirection,
   colabOneDramaSpeechSeconds,
+  type ColabOneDramaPlan,
   type ColabOneDramaRole,
   type ColabOneDramaShot,
   type ColabOneDramaKind,
@@ -20,6 +26,7 @@ const props = defineProps<{
   roles: ColabOneDramaRole[];
   photos: Record<string, string>;
   shot: ColabOneDramaShot;
+  plan?: ColabOneDramaPlan;
   index: number;
 }>();
 const emit = defineEmits<{
@@ -36,6 +43,26 @@ const added = ref("");
 const speechSeconds = computed(() =>
   colabOneDramaSpeechSeconds(props.shot.lines),
 );
+const cue = computed(() => props.shot.setup?.lineCue || "自动");
+const automatic = computed(() => {
+  const s = props.shot;
+  const direction = props.plan
+    ? colabOneDramaDirection(s, props.plan)
+    : s.direction;
+  return colabOneDramaLineCue(s, direction ?? null);
+});
+const cueHint = computed(() => {
+  if (cue.value === "起幅即说") return "第一帧就开口，动作和首句可同时开始。";
+  if (cue.value === "动作后说") return "先完成主要动作，再说第一句。";
+  return automatic.value === "start"
+    ? "首句是紧急口令，第一帧就开口。"
+    : "按剧情安排首句，后续对白保持原顺序。";
+});
+function chooseCue(value: (typeof colabOneDramaLineCues)[number]) {
+  if (props.shot.locked || cue.value === value) return;
+  emit("checkpoint");
+  (props.shot.setup ??= {}).lineCue = value;
+}
 const avatar = (id: string) =>
   props.photos[props.roles.find((r) => r.id === id)?.photos[0] || ""];
 async function speak(who: string, position?: number) {
@@ -175,6 +202,31 @@ async function speak(who: string, position?: number) {
         </button>
         <span v-else-if="speechSeconds > 15">建议拆成两镜或缩短台词。</span>
       </div>
+      <details v-if="speechSeconds" class="co-notes">
+        <summary>
+          起声时机 · {{ cue
+          }}<span v-if="cue === '自动'" class="co-hint"
+            >（{{ automatic === "start" ? "起幅即说" : "按剧情" }}）</span
+          >
+        </summary>
+        <div class="co-stack">
+          <div class="co-row co-gap" role="group" aria-label="首句起声时机">
+            <button
+              v-for="item in colabOneDramaLineCues"
+              :key="item"
+              type="button"
+              class="co-btn co-small"
+              :class="{ 'is-chosen': cue === item }"
+              :aria-pressed="cue === item"
+              :disabled="shot.locked"
+              @click="chooseCue(item)"
+            >
+              {{ item }}
+            </button>
+          </div>
+          <small class="co-hint" aria-live="polite">{{ cueHint }}</small>
+        </div>
+      </details>
     </template>
   </fieldset>
   <ColabOneDramaInsert

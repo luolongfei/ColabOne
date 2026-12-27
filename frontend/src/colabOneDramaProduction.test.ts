@@ -11,8 +11,12 @@ import {
 import {
   colabOneDramaClock,
   colabOneDramaFilterSheet,
+  colabOneDramaMarkedIssues,
   colabOneDramaProduction,
   colabOneDramaProductionCsv,
+  colabOneDramaRetakeNav,
+  colabOneDramaReviewChange,
+  colabOneDramaReviewNote,
 } from "./colabOneDramaProduction";
 
 function fixture() {
@@ -107,6 +111,7 @@ describe("Production sheet", () => {
     expect(spoken.counts).toEqual({
       all: 2,
       attention: 1,
+      unmarked: 0,
       retain: 1,
       retake: 1,
     });
@@ -121,6 +126,11 @@ describe("Production sheet", () => {
       issues: [],
     });
     expect(colabOneDramaClock(65)).toBe("01:05");
+    expect(
+      colabOneDramaFilterSheet(sheet.scenes, "", "unmarked").visible.flatMap(
+        (scene) => scene.rows.map((row) => row.index),
+      ),
+    ).toEqual([1, 3]);
   });
   it("detects stale H3 notes and missing references without changing approved shots", () => {
     const { plan, two, back } = fixture();
@@ -192,5 +202,113 @@ describe("Production sheet", () => {
       "头部 / 正面",
     ])
       expect(csv).toContain(value);
+  });
+  it("shows and exports the same action timing that goes to the renderer", () => {
+    const { plan, two } = fixture();
+    two.setup = { ...two.setup, pace: "迅速" };
+    const sent = colabOneDramaPayload(
+      plan,
+      "draft",
+      (key) => key,
+      () => "title",
+    ).shots[0].visual_prompt;
+    expect(sent.startsWith(two.direction!.action + " ")).toBe(true);
+    expect(colabOneDramaProduction(plan).scenes[0].rows[0].action).toBe(sent);
+    expect(colabOneDramaProductionCsv(plan)).toContain(sent);
+  });
+});
+
+describe("Reviewing individual takes", () => {
+  it("records multiple issues in one tap each, leaving the written note, cache key and H3 payload intact", () => {
+    const { plan, two } = fixture();
+    const before = colabOneDramaSnapshot(plan);
+    const payload = () =>
+      colabOneDramaPayload(
+        plan,
+        "draft",
+        (k) => k,
+        () => "title",
+      );
+    const first = payload();
+    const note = "  接上一镜\n拿住道具，保留对白。  ";
+    two.memo = note;
+    const mark = (action: Parameters<typeof colabOneDramaReviewChange>[1]) =>
+      Object.assign(two, colabOneDramaReviewChange(two, action));
+    mark("道具穿帮");
+    expect(two.review).toBe("retake");
+    mark("动作太慢");
+    expect(colabOneDramaMarkedIssues(two)).toEqual(["动作太慢", "道具穿帮"]);
+    expect(colabOneDramaReviewNote(two).note).toBe(note);
+    expect(colabOneDramaProductionCsv(plan)).toContain(
+      "第 3 条【动作太慢】【道具穿帮】\n" + note,
+    );
+    expect(colabOneDramaMatches(plan, before)).toBe(true);
+    expect(payload()).toEqual(first);
+    mark("道具穿帮");
+    expect(colabOneDramaMarkedIssues(two)).toEqual(["动作太慢"]);
+    mark("retain");
+    expect(two).toMatchObject({ memo: note, review: "retain" });
+    mark("retake");
+    expect(colabOneDramaMarkedIssues(two)).toEqual([]);
+    mark("走位不对");
+    mark("retake");
+    expect(two.review).toBeUndefined();
+    expect(two.memo).toBe(note);
+  });
+  it("only applies flags from this take and never interprets arbitrary notes as directions", () => {
+    const { two } = fixture();
+    two.memo = "镜子里有倒影【道具穿帮】";
+    two.review = "retake";
+    expect(colabOneDramaMarkedIssues(two)).toEqual([]);
+    Object.assign(two, colabOneDramaReviewChange(two, "人物走样"));
+    const previous = two.memo;
+    two.take++;
+    expect(colabOneDramaMarkedIssues(two)).toEqual([]);
+    Object.assign(two, colabOneDramaReviewChange(two, "对白不准"));
+    expect(colabOneDramaMarkedIssues(two)).toEqual(["对白不准"]);
+    expect(colabOneDramaReviewNote(two).note).toEqual(previous);
+    two.review = undefined;
+    expect(colabOneDramaMarkedIssues(two)).toEqual([]);
+  });
+  it("protects notes at the project limit and skips title-card issues", () => {
+    const { two } = fixture();
+    two.memo = "字".repeat(1000);
+    expect(colabOneDramaReviewChange(two, "道具穿帮")).toBeUndefined();
+    expect(two.memo).toHaveLength(1000);
+    two.memo = undefined;
+    Object.assign(two, colabOneDramaReviewChange(two, "动作太慢"));
+    const { header, limit } = colabOneDramaReviewNote(two);
+    two.memo = header + "\n" + "甲".repeat(limit);
+    expect(two.memo).toHaveLength(1000);
+    const update = colabOneDramaReviewChange(two, "动作太慢");
+    expect(update).toEqual({ memo: "甲".repeat(limit), review: "retake" });
+    const card = colabOneDramaShot("card");
+    expect(colabOneDramaReviewChange(card, "人物走样")).toBeUndefined();
+    expect(colabOneDramaReviewChange(card, "retake")).toBeUndefined();
+    card.review = "retake";
+    card.memo = "保留旧片名";
+    expect(colabOneDramaReviewChange(card, "retake")).toEqual({
+      review: undefined,
+      memo: "保留旧片名",
+    });
+  });
+  it("jumps directly between outstanding shots and wraps without selecting the current one", () => {
+    const { plan, two, back, outside } = fixture();
+    const nav = (shot: ColabOneDramaShot) =>
+      colabOneDramaRetakeNav(plan.shots, shot.id);
+    expect(nav(two).next).toBeUndefined();
+    back.review = "retake";
+    expect(nav(back).next).toBeUndefined();
+    expect(nav(two)).toEqual({ previous: 2, next: 2, count: 1, position: 0 });
+    two.review = "retake";
+    expect(nav(outside)).toEqual({
+      previous: 0,
+      next: 2,
+      count: 2,
+      position: 0,
+    });
+    outside.review = "retake";
+    expect(nav(back)).toEqual({ previous: 1, next: 0, count: 3, position: 3 });
+    expect(nav(two)).toEqual({ previous: 2, next: 1, count: 3, position: 1 });
   });
 });

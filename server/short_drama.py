@@ -230,6 +230,7 @@ def _prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
         body.append("The frame contains no people.")
     if shot.offscreen:
         body.append("Keep all speakers off screen throughout.")
+    action_start = len(body)
     action = " ".join(filter(None, (shot.scene, shot.framing, shot.camera_motion, shot.continuity, shot.visual_prompt)))
     # English direction uses project-wide performer numbers. Subject numbers
     # are local to this shot and follow first appearance in its actual inputs.
@@ -240,17 +241,23 @@ def _prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
     else:
         body.append("Deliver the lines once, in order. Only the current speaker articulates the words.")
     speakers: dict[str, int] = {}
-    for line in shot.dialogues:
+    for index, line in enumerate(shot.dialogues):
         name = line.speaker_name
         speaker_id = speakers.setdefault(name, len(speakers) + 1)
         language = {"zh": "Chinese", "en": "English", "ja": "Japanese"}[line.language]
         voice = f" ({line.emotion_prompt})" if line.emotion_prompt else ""
         who = f"{subjects.get(name, name)} (S{speaker_id})"
         spoken = f"<d>[{language}] {line.text_primary}</d>"
-        if shot.offscreen:
-            body.append(f"{who}{voice} says in an off-screen voiceover: {spoken} while all visible lips remain closed.")
+        speech = (f"{who}{voice} says in an off-screen voiceover: {spoken} while all visible lips remain closed."
+                  if shot.offscreen else f"{who} speaks{voice}, {spoken}")
+        # Ref2VA and base both read in playback order. A warning delivered
+        # after the description of the reaction can land after everyone ducks.
+        if index == 0 and shot.line_cue == "start":
+            body.insert(action_start, f"At the very first frame, {speech} The action begins on the first syllable.")
+        elif index == 0 and shot.line_cue == "after":
+            body.append(f"As the main movement settles, {speech}")
         else:
-            body.append(f"{who} speaks{voice}, {spoken}")
+            body.append(speech)
     if last := anchors.get("last frame"):
         body.append(f"Converge continuously on {last}. Finish in its exact composition without cutting.")
     body.append("Complete the action before the cut. Keep the image free of subtitles, overlays and watermarks.")
@@ -421,6 +428,9 @@ def _approved_draft(cache: Path, spec: ColabOneShortDramaSpec, shot: ColabOneSho
     draft = _cached_clip(cache, _take_key(spec, shot, models, digests, "draft"))
     if draft.is_file() and not draft.is_symlink() and draft.stat().st_size:
         return draft
+    if shot.line_cue:
+        # Earlier formats did not bind the first line to an action beat.
+        return None
     # Older clients also sampled text-only shots with the reference checkpoint.
     # Legacy clips may supply approved sound, never replace a new render.
     previous = models if shot.media() else colabone_h3_models(memory, "ref2va")

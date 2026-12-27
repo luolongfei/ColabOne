@@ -530,3 +530,37 @@ def test_final_conditions_on_matching_draft_and_keeps_approved_sound(tmp_path):
     with pytest.raises(ValueError, match="初剪原声"):
         render("final")
     assert calls == [False, True]
+
+
+@pytest.mark.parametrize("use_ref", [True, False])
+@pytest.mark.parametrize("cue", ["start", "after", ""])
+def test_dialogue_onset_precedes_reaction_only_for_opening_cue(use_ref, cue):
+    pictures = ["input_id:" + "f" * 32] if use_ref else []
+    shot = scene(
+        line_cue=cue,
+        visual_prompt="Both duck for cover.",
+        cast_images=pictures,
+        cast_image_names=["performer 1"] if use_ref else [],
+        dialogues=[
+            {"speaker_name": "performer 1", "text_primary": "阿夏，趴下！"},
+            {"speaker_name": "performer 2", "text_primary": "知道了！"},
+        ],
+    )
+    spec, _ = colabone_short_drama_request(request([shot]))
+    variant = "ref2va" if use_ref else "fl2va"
+    graph = colabone_h3_graph(spec, spec.shots[0], colabone_h3_models(81920, variant), pictures)
+    prompt = graph["5"]["inputs"]["prompt"]
+    assert (prompt.index("阿夏，趴下！") < prompt.index("Both duck")) == (cue == "start")
+    assert ("As the main movement settles" in prompt) == (cue == "after")
+    assert prompt.count("阿夏，趴下！") == 1
+    assert prompt.count("知道了！") == 1
+    assert prompt.index("阿夏，趴下！") < prompt.index("知道了！")
+    assert prompt.index("Both duck") < prompt.index("知道了！")
+    if use_ref:
+        assert "<Subject 1> (S1) speaks" in prompt
+
+
+def test_line_cue_requires_spoken_dialogue_and_known_cue():
+    for cue in ("start", "after", "other"):
+        with pytest.raises(ValueError):
+            colabone_short_drama_request(request([scene(line_cue=cue)]))

@@ -62,7 +62,8 @@ describe("Short drama production", () => {
     const request = render();
     expect(request.style).toBe("");
     const shot = request.shots[0];
-    expect(shot.visual_prompt).toBe(notes.action);
+    expect(shot.visual_prompt.startsWith(notes.action)).toBe(true);
+    expect(shot.visual_prompt).toContain("Locked Off");
     expect(shot.sfx_prompt).toBe(notes.ambience);
     expect(shot.dialogues[0].speaker_name).toBe(shot.cast_image_names[0]);
     expect(shot.dialogues[0].emotion_prompt).toBe(notes.voices[0]);
@@ -88,7 +89,8 @@ describe("Short drama production", () => {
       (id) => id,
       () => "",
     ).shots;
-    expect(shot.visual_prompt).toBe(sh.desc);
+    expect(shot.visual_prompt.startsWith(sh.desc)).toBe(true);
+    expect(shot.visual_prompt).not.toContain(roles[0].name);
     expect(shot.cast_images).toHaveLength(9);
     expect(shot.start_keyframe).toBe("");
     expect(shot.end_keyframe).toBeUndefined();

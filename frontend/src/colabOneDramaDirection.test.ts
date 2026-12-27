@@ -130,6 +130,56 @@ describe("Short drama shooting notes", () => {
     expect(JSON.stringify(request)).not.toContain("深蓝大衣");
   });
 
+  it("directs from current action cues and checks props only across shared scene and cast", () => {
+    const { plan, shot } = episode();
+    const [prev, , next] = plan.shots;
+    prev.scene = shot.scene;
+    prev.cast = next.cast = ["r2"];
+    prev.setup = { props: "桌边的钥匙", propContinuity: "丙左手握钥匙" };
+    next.setup = { props: "丙拿伞" };
+    shot.setup = {
+      pace: "自动",
+      propContinuity: "丙左手把钥匙交给乙",
+      blockingBeat: "道具交接",
+      initiator: "丙",
+      recipient: "乙",
+      retakeIssues: "道具穿帮、走位不对",
+    };
+    shot.lines[0].text = "快趴下！";
+    expect(colabOneDramaDirectionInput(plan, shot)).toMatchObject({
+      action_hint: { pace: "迅速", drop: true, handheld: true },
+      setup: shot.setup,
+      previous_props: "丙左手握钥匙",
+      next_props: undefined,
+    });
+    prev.cast = ["r0"];
+    next.scene = shot.scene;
+    shot.setup.pace = "自然";
+    expect(colabOneDramaDirectionInput(plan, shot)).toMatchObject({
+      action_hint: { pace: "自然" },
+      previous_props: undefined,
+      next_props: "丙拿伞",
+    });
+    shot.excludeCast = true;
+    const hidden = colabOneDramaDirectionInput(plan, shot);
+    expect(hidden.next_props).toBeUndefined();
+    expect(hidden.setup).not.toHaveProperty("blockingBeat");
+    expect(hidden.setup).not.toHaveProperty("recipient");
+    expect(hidden.setup).not.toHaveProperty("initiator");
+  });
+
+  it("drops stale actor labels after a cast edit and ignores a disabled beat", () => {
+    const { plan, shot } = episode();
+    shot.setup = { blockingBeat: "道具交接", initiator: "丙", recipient: "乙" };
+    shot.cast = [];
+    expect(colabOneDramaDirectionInput(plan, shot).setup).toEqual({
+      blockingBeat: "道具交接",
+      recipient: "乙",
+    });
+    shot.setup.blockingBeat = "不套用";
+    expect(colabOneDramaDirectionInput(plan, shot).setup).toEqual({});
+  });
+
   it("keeps an empty cutaway free of absent actors and unrelated context", () => {
     const { plan } = episode();
     const shot = colabOneDramaShot("cutaway");

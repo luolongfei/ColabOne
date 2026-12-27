@@ -1,0 +1,48 @@
+#co-short-drama .co-app {
+  & .co-take-issues {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+  }
+  & .co-take-issues .co-take-label {
+    min-width: 8em;
+    padding-right: 3px;
+  }
+  & .co-take-memo {
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+  & .co-take-issues .co-btn {
+    background: var(--co-fill);
+    color: var(--co-dim);
+    font-size: 12px;
+    border-color: transparent;
+    padding: 4px 8px;
+    min-height: 28px;
+    border-radius: 7px;
+  }
+  & .co-take-issues .co-btn:hover:enabled,
+  & .co-take-review .co-btn.is-chosen:not(.is-retain) {
+    background: var(--co-soft);
+    color: var(--co-action);
+    border-color: color-mix(in srgb, var(--co-action) 26%, var(--co-bg));
+  }
+  & .co-take-issues .co-btn.is-chosen:enabled {
+    background: var(--co-action);
+    color: var(--co-bg);
+  }
+  & .co-take-nav {
+    font-variant-numeric: tabular-nums;
+    border-top: 1px solid var(--co-line);
+    padding-top: 5px;
+  }
+  & .co-take-nav .co-btn,
+  & .co-sheet-warnings,
+  & .co-sheet-shot.is-retake .co-sheet-slate b {
+    color: var(--co-action);
+  }
+  & .co-sheet-shot.is-retain .co-sheet-slate b {
+    color: var(--co-sheet-green);
+  }
+}
