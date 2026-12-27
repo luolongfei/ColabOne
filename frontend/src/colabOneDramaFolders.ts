@@ -13,11 +13,15 @@ type ColabOneDramaFolder = {
 };
 
 const isImage = (f: File) => /\.(png|jpe?g|webp)$/i.test(f.name);
-const pathOf = (f: File) =>
+type ColabOnePhotoPath = Pick<File, "webkitRelativePath" | "name">;
+const pathOf = (f: ColabOnePhotoPath) =>
   (f.webkitRelativePath || f.name).replaceAll("\\", "/");
 const dirOf = (f: File) => pathOf(f).slice(0, -f.name.length);
 const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
-export function colabOneDramaPhotoLabel(file: File, actor: string) {
+export function colabOneDramaPhotoLabel(
+  file: ColabOnePhotoPath,
+  actor: string,
+) {
   const parts = pathOf(file).split("/");
   const base = parts.pop()!.replace(/\.(png|jpe?g|webp)$/i, "");
   const group = parts.length > 1 ? parts.at(-1) : "";

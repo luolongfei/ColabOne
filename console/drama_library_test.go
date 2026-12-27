@@ -1,0 +1,222 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/jpeg"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func colabOneDramaTestPNG(t *testing.T, width int) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	if err := png.Encode(&b, image.NewRGBA(image.Rect(0, 0, width, 4))); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func colabOneDramaTestWrite(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func colabOneDramaTestSource(t *testing.T) (*ColabOneDesktop, string) {
+	t.Helper()
+	t.Setenv("COLABONE_CONFIG_DIR", t.TempDir())
+	root := t.TempDir()
+	d := &ColabOneDesktop{}
+	d.dramaLibrary.pick = func(context.Context) (string, error) { return root, nil }
+	return d, root
+}
+
+func TestColabOneDramaLibraryRefreshAndUnlink(t *testing.T) {
+	d, root := colabOneDramaTestSource(t)
+	ctx := t.Context()
+	if c, err := d.DramaLibrary(ctx, "list"); err != nil || c.Linked || len(c.Roles) != 0 {
+		t.Fatalf("new library = %+v, %v", c, err)
+	}
+
+	person := filepath.Join(root, "林墨")
+	cover := colabOneDramaTestPNG(t, 4096)
+	portrait := filepath.Join(person, "原始定妆", "肖像.png")
+	colabOneDramaTestWrite(t, portrait, cover)
+	colabOneDramaTestWrite(t, filepath.Join(person, "侧面.png"), colabOneDramaTestPNG(t, 7))
+	colabOneDramaTestWrite(t, filepath.Join(person, "profile.json"), fmt.Appendf(nil, `{
+		"name":"林墨","age":28,"heightCm":170,"notes":"蓝衣","personality":"安静",
+		"cover":"原始定妆/肖像.png","photos":[{"path":"侧面.png"},{"path":"原始定妆/肖像.png","sha256":"%x"}]
+	}`, sha256.Sum256(cover)))
+	c, err := d.DramaLibrary(ctx, "pick")
+	if err != nil || !c.Linked || len(c.Roles) != 1 {
+		t.Fatalf("selected library = %+v, %v", c, err)
+	}
+	r := c.Roles[0]
+	if r.Name != "林墨" || r.Age != 28 || r.Height != 170 || r.Notes != "蓝衣" || r.Personality != "安静" ||
+		len(r.Photos) != 2 || r.Photos[0].Label != "原始定妆/肖像.png" || r.Photos[1].Label != "侧面.png" {
+		t.Fatalf("metadata or cover order lost: %+v", r)
+	}
+	id := r.Photos[0].ID
+	data, err := d.DramaLibraryPhoto(id)
+	encoded, ok := strings.CutPrefix(data, "data:image/jpeg;base64,")
+	if err != nil || !ok {
+		t.Fatalf("expected JPEG preview, err = %v", err)
+	}
+	cfg, err := jpeg.DecodeConfig(base64.NewDecoder(base64.StdEncoding, strings.NewReader(encoded)))
+	if err != nil || cfg.Width != 2048 || cfg.Height != 2 {
+		t.Fatalf("resized preview = %+v, %v", cfg, err)
+	}
+
+	// Separate desktop instance can discover a new actor without a picker or project.
+	d = &ColabOneDesktop{}
+	newDir := filepath.Join(root, "阿阳")
+	colabOneDramaTestWrite(t, filepath.Join(newDir, "正面.png"), colabOneDramaTestPNG(t, 8))
+	colabOneDramaTestWrite(t, filepath.Join(newDir, "profile.json"), []byte(`{"name":"阿阳","photos":[{"path":"正面.png"}]}`))
+	c, err = d.DramaLibrary(ctx, "list")
+
+	if err != nil || len(c.Roles) != 2 {
+		t.Fatalf("reopened library = %+v, %v", c, err)
+	}
+	roles := make(map[string]ColabOneDramaCatalogRole)
+	for _, entry := range c.Roles {
+		roles[entry.Name] = entry
+	}
+	if kept := roles[r.Name]; kept.ID != r.ID || len(kept.Photos) != 2 || kept.Photos[0].ID != id || len(roles["阿阳"].Photos) != 1 {
+		t.Fatalf("expected the same photo IDs and an additional actor: %+v", c)
+	}
+	if _, err := d.DramaLibraryPhoto(id); err != nil {
+		t.Fatal(err)
+	}
+	updated := colabOneDramaTestPNG(t, 32)
+	colabOneDramaTestWrite(t, portrait, updated)
+	if _, err := d.DramaLibraryPhoto(id); err == nil {
+		t.Fatal("changed image was returned for an older photo ID")
+	}
+	c, err = d.DramaLibrary(ctx, "unlink")
+	if err != nil || c.Linked || len(c.Roles) != 0 {
+		t.Fatalf("unlinked library = %+v, %v", c, err)
+	}
+	if _, err := d.DramaLibraryPhoto(r.Photos[1].ID); err == nil {
+		t.Fatal("photo from disconnected library still available")
+	}
+	if c, err := (&ColabOneDesktop{}).DramaLibrary(ctx, "list"); err != nil || c.Linked || len(c.Roles) != 0 {
+		t.Fatalf("library was reconnected after restart: %+v, %v", c, err)
+	}
+	if b, err := os.ReadFile(portrait); err != nil || !bytes.Equal(b, updated) {
+		t.Fatal("unlink changed the source image")
+	}
+}
+
+func TestColabOneDramaLibraryFailedPickKeepsSelection(t *testing.T) {
+	d, root := colabOneDramaTestSource(t)
+	colabOneDramaTestWrite(t, filepath.Join(root, "actor.png"), colabOneDramaTestPNG(t, 8))
+	colabOneDramaTestWrite(t, filepath.Join(root, "profile.json"), []byte(`{"name":"Alex","photos":[{"path":"actor.png"}]}`))
+	c, err := d.DramaLibrary(t.Context(), "pick")
+	if err != nil || len(c.Roles) != 1 || len(c.Roles[0].Photos) != 1 {
+		t.Fatalf("single-actor folder = %+v, %v", c, err)
+	}
+	id := c.Roles[0].Photos[0].ID
+	for _, tt := range []struct {
+		name string
+		path string
+		err  error
+	}{
+		{"cancel", "", nil},
+		{"picker error", "", errors.New("dialog failed")},
+		{"relative", "actor", nil},
+		{"empty", t.TempDir(), nil},
+		{"missing", filepath.Join(t.TempDir(), "gone"), nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d.dramaLibrary.pick = func(context.Context) (string, error) { return tt.path, tt.err }
+			c, err := d.DramaLibrary(t.Context(), "pick")
+			cancelled := tt.name == "cancel"
+			if c.Cancelled != cancelled || (err == nil) != cancelled {
+				t.Fatalf("selection = %+v, %v", c, err)
+			}
+			if _, err := d.DramaLibraryPhoto(id); err != nil {
+				t.Fatalf("lost previous selection: %v", err)
+			}
+			c, err = (&ColabOneDesktop{}).DramaLibrary(t.Context(), "list")
+			if err != nil || len(c.Roles) != 1 || c.Roles[0].Name != "Alex" {
+				t.Fatalf("lost saved selection: %+v, %v", c, err)
+			}
+		})
+	}
+}
+
+func TestColabOneDramaLibraryFailedSaveDoesNotPublishNewSource(t *testing.T) {
+	d, root := colabOneDramaTestSource(t)
+	colabOneDramaTestWrite(t, filepath.Join(root, "actor.png"), colabOneDramaTestPNG(t, 8))
+	colabOneDramaTestWrite(t, filepath.Join(root, "profile.json"), []byte(`{"name":"Alex","photos":[{"path":"actor.png"}]}`))
+	// Use a file as the parent path so this fails even under an elevated test account.
+	blocked := filepath.Join(t.TempDir(), "file")
+	colabOneDramaTestWrite(t, blocked, []byte("no directory"))
+	t.Setenv("COLABONE_CONFIG_DIR", blocked)
+	if _, err := d.DramaLibrary(t.Context(), "pick"); err == nil {
+		t.Fatal("expected config write error")
+	}
+	if d.dramaLibrary.directory != "" || len(d.dramaLibrary.files) != 0 {
+		t.Fatal("uncommitted directory was published")
+	}
+}
+
+func TestColabOneDramaLibraryRejectsInvalidManifests(t *testing.T) {
+	d, root := colabOneDramaTestSource(t)
+	colabOneDramaTestWrite(t, filepath.Join(root, "valid", "actor.png"), colabOneDramaTestPNG(t, 8))
+	colabOneDramaTestWrite(t, filepath.Join(root, "valid", "profile.json"), []byte(`{"name":"Alex","photos":[{"path":"actor.png"}]}`))
+	bad := []string{"../valid/actor.png", `..\valid\actor.png`, "/tmp/picture.png", "C:/picture.png", "photo.txt"}
+	for i, path := range bad {
+		body, err := json.Marshal(map[string]any{"name": "invalid", "photos": []map[string]string{{"path": path, "sha256": strings.Repeat("1", 64)}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		colabOneDramaTestWrite(t, filepath.Join(root, fmt.Sprint(i), "profile.json"), body)
+	}
+	colabOneDramaTestWrite(t, filepath.Join(root, "bad-hash", "profile.json"), []byte(`{"name":"broken","photos":[{"path":"actor.png","sha256":"oops"}]}`))
+	c, err := d.DramaLibrary(t.Context(), "pick")
+	if err != nil || len(c.Roles) != 1 || c.Roles[0].Name != "Alex" || c.Skipped != len(bad)+1 {
+		t.Fatalf("invalid profiles should be isolated: %+v, %v", c, err)
+	}
+	for _, key := range []string{"valid/actor.png", filepath.Join(root, "valid", "actor.png"), "unknown"} {
+		if _, err := d.DramaLibraryPhoto(key); err == nil {
+			t.Fatalf("accepted non-catalog ID %q", key)
+		}
+	}
+}
+
+func TestColabOneDramaLibraryPhotoCannotFollowEscapingSymlink(t *testing.T) {
+	d, root := colabOneDramaTestSource(t)
+	original := filepath.Join(root, "actor.png")
+	colabOneDramaTestWrite(t, original, colabOneDramaTestPNG(t, 8))
+	colabOneDramaTestWrite(t, filepath.Join(root, "profile.json"), []byte(`{"name":"Alex","photos":[{"path":"actor.png"}]}`))
+	c, err := d.DramaLibrary(t.Context(), "pick")
+	if err != nil || len(c.Roles) != 1 {
+		t.Fatalf("selected library = %+v, %v", c, err)
+	}
+	// Keep the bytes identical so the hash check alone would pass.
+	outside := filepath.Join(t.TempDir(), "outside.png")
+	if err := os.Rename(original, outside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, original); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := d.DramaLibraryPhoto(c.Roles[0].Photos[0].ID); err == nil {
+		t.Fatal("photo link escaped the library")
+	}
+}

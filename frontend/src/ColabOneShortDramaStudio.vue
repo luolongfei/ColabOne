@@ -41,8 +41,6 @@ import {
   colabOneCommand,
   colabOneExportWorkflowOutput,
   colabOneOutputPreviewURL,
-  colabOneListAnimeCast,
-  colabOneGetAnimeCastAsset,
 } from "./api";
 import { outputBlobURL } from "./comfyui";
 import { colabOneUploadAnimeEpisodeMedia } from "./colabOneAnimeMedia";
@@ -51,6 +49,7 @@ import {
   colabOneDramaCard,
   ColabOneDramaStorage,
 } from "./colabOneDramaStorage";
+import ColabOneDramaProjects from "./ColabOneDramaProjects.vue";
 import ColabOneDramaFrames from "./ColabOneDramaFrames.vue";
 import ColabOneDramaCastPreview from "./ColabOneDramaCastPreview.vue";
 import ColabOneDramaCameras from "./ColabOneDramaCameras.vue";
@@ -78,6 +77,7 @@ import {
 } from "./colabOneDramaFolders";
 import {
   colabOneDramaProject,
+  colabOneDramaPhases as phases,
   colabOneDramaSnapshot,
   colabOneDramaShot,
   colabOneDramaId,
@@ -96,6 +96,7 @@ import {
   colabOneDramaPayload,
   colabOneDramaKinds,
   type ColabOneDramaDesk,
+  type ColabOneDramaProject,
   type ColabOneDramaPlan,
   type ColabOneDramaShot,
   type ColabOneDramaRole,
@@ -103,11 +104,12 @@ import {
   type ColabOneDramaKind,
   type ColabOneDramaVersion,
 } from "./colabOneShortDrama";
-import type {
-  ColabOneSnapshot,
-  ColabOneAIProvidersState,
-  ColabOneAnimeCastRecord,
-} from "./types";
+import type { ColabOneSnapshot, ColabOneAIProvidersState } from "./types";
+import {
+  colabOneKeepDramaCast,
+  colabOneDramaLibrary,
+} from "./colabOneDramaLibrary";
+import ColabOneDramaLibrary from "./ColabOneDramaLibrary.vue";
 import ColabOneDramaGallery from "./ColabOneDramaGallery.vue";
 import ColabOneDramaSetup from "./ColabOneDramaSetup.vue";
 import ColabOneDramaSheet from "./ColabOneDramaSheet.vue";
@@ -141,28 +143,27 @@ const emit = defineEmits<{
   upgrade: [];
 }>();
 const db = new ColabOneDramaStorage();
+const home = ref(true);
 const fresh = colabOneDramaProject();
 const desk = ref<ColabOneDramaDesk>({
-  current: fresh.id,
-  projects: [fresh],
+  current: "",
+  projects: [],
   library: [],
   text: "auto",
   image: "auto",
 });
 const photos = shallowReactive<Record<string, string>>({});
-const p = computed(() =>
-  desk.value.projects.find((e) => e.id === desk.value.current)!,
+const catalog = colabOneDramaLibrary(
+  () => desk.value.library,
+  photos,
+  props.share,
+);
+const p = computed(
+  () => desk.value.projects.find((e) => e.id === desk.value.current) ?? fresh,
 );
 const s = computed(() => p.value.shots[p.value.index]);
 const count = computed(() => p.value.shots.length);
 // Existing saved workspaces store casting, shot editing and playback as 0, 1 and 2.
-const phases = [
-  { id: 0, name: "选角定妆" },
-  { id: 3, name: "剧本对白" },
-  { id: 1, name: "分镜调度" },
-  { id: 4, name: "场记单" },
-  { id: 2, name: "审片交付" },
-];
 const dialogueRole = ref("");
 const galleryId = ref("");
 const galleryPhoto = ref("");
@@ -215,7 +216,7 @@ const history = ref<
 const batch = ref<"import" | "infer" | "prepare" | "">("");
 const stopBatch = ref(false);
 const panelTitles = {
-  projects: "剧集设置",
+  projects: "工程设置",
   costumes: "更新定妆",
   library: "角色库",
   actor: "角色与妆造",
@@ -229,6 +230,10 @@ const panelTitles = {
 type Panel = keyof typeof panelTitles | "";
 const panel = ref<Panel>(""),
   advanced = ref(false);
+const deleteDialog = ref<HTMLDialogElement>();
+const deleteTarget = ref<ColabOneDramaProject>();
+const deleting = ref(false);
+const deleteError = ref("");
 const currentTask = computed({
   get: () => p.value.selectedTask || "",
   set: (id: string) => {
@@ -251,7 +256,7 @@ function fail(e: unknown) {
 }
 async function save() {
   clearTimeout(saveTimer);
-  if (!canSave || !dirty) return;
+  if (!canSave || !dirty || deleting.value) return;
   dirty = false;
   try {
     await db.save(desk.value, photos);
@@ -264,7 +269,7 @@ async function save() {
 watch(
   desk,
   () => {
-    if (!ready.value || !canSave) return;
+    if (!ready.value || !canSave || deleting.value) return;
     dirty = true;
     saveState.value = "保存中";
     clearTimeout(saveTimer);
@@ -280,8 +285,11 @@ onMounted(async () => {
       db.close();
       return;
     }
-    if (data.desk?.projects.some((v) => v.id === data.desk?.current))
+    if (data.desk) {
       desk.value = data.desk;
+      if (!data.desk.projects.some((v) => v.id === data.desk?.current))
+        desk.value.current = "";
+    }
     for (const project of desk.value.projects) {
       if ("suspenseCamera" in project) {
         project.autoCamera ??= project.suspenseCamera === true;
@@ -295,9 +303,12 @@ onMounted(async () => {
     saveState.value = "无法访问本机存储，当前仅临时编辑";
   }
   ready.value = true;
+  for (const project of desk.value.projects)
+    colabOneKeepDramaCast(desk.value, project.roles);
 });
 onBeforeUnmount(() => {
   disposed = true;
+  catalog.close();
   clearTimeout(toastTimer);
   clearTimeout(syncTimer);
   stopPreview();
@@ -358,6 +369,12 @@ function go(i: number) {
     seek(p.value.index);
   }
 }
+function projectHome() {
+  if (reviewing.value) timeUpdate();
+  home.value = true;
+  open("");
+  void save();
+}
 function switchProject(id?: string) {
   editingStory.value = false;
   if (!id) {
@@ -365,10 +382,60 @@ function switchProject(id?: string) {
     desk.value.projects.unshift(item);
     id = item.id;
   }
+  if (!desk.value.projects.some((item) => item.id === id)) return;
+  if (id !== desk.value.current) history.value = [];
   desk.value.current = id;
-  history.value = [];
+  home.value = false;
+  dialogueRole.value = "";
   advanced.value = false;
   open("");
+}
+async function askDeleteProject(id: string) {
+  if (busy.value || deleteDialog.value?.open) return;
+  deleteTarget.value = desk.value.projects.find((item) => item.id === id);
+  if (!deleteTarget.value) return;
+  deleteError.value = "";
+  await nextTick();
+  deleteDialog.value?.showModal();
+}
+function cancelDeleteProject() {
+  if (deleting.value) return;
+  deleteDialog.value?.close();
+  deleteTarget.value = undefined;
+}
+async function deleteProject() {
+  const target = deleteTarget.value;
+  const previous = desk.value;
+  if (!target || busy.value || !previous.projects.includes(target)) return;
+  const current = previous.current === target.id;
+  const next = {
+    ...previous,
+    current: current ? "" : previous.current,
+    projects: previous.projects.filter((item) => item !== target),
+  };
+  // Commit the new list and its referenced photos together. A pending autosave
+  // must not write the old list back while this transaction is in flight.
+  deleting.value = true;
+  busy.value = "正在删除工程";
+  deleteError.value = "";
+  try {
+    if (canSave) await db.save(next, photos);
+    desk.value = next;
+    dirty = false;
+    if (canSave) saveState.value = "已保存到本机";
+  } catch {
+    deleteError.value = "本机存储写入失败，工程已保留。请重试。";
+    return;
+  } finally {
+    deleting.value = false;
+    busy.value = "";
+    if (dirty) void save();
+  }
+  if (disposed) return;
+  cancelDeleteProject();
+  if (current) history.value = [];
+  if (!home.value) projectHome();
+  toast("已删除工程《" + (target.title.trim() || "未命名短剧") + "》");
 }
 const projectInput = ref<HTMLInputElement>();
 async function importProject(file?: File) {
@@ -392,6 +459,7 @@ async function importProject(file?: File) {
     }
     if (disposed) return;
     Object.assign(photos, next.photos);
+    colabOneKeepDramaCast(desk.value, next.project.roles);
     desk.value.projects.unshift(next.project);
     switchProject(next.project.id);
     if (next.project.pendingLinks) emit("sync");
@@ -435,8 +503,8 @@ const actor = ref<ColabOneDramaRole>({
   personality: "",
   photos: [],
 });
-const selectedPic = ref(0),
-  libraryItems = ref<ColabOneAnimeCastRecord[]>([]);
+const selectedPic = ref(0);
+const actorInLibrary = ref(false);
 const roleInput = ref<HTMLInputElement>(),
   folderInput = ref<HTMLInputElement>(),
   shotInput = ref<HTMLInputElement>(),
@@ -444,7 +512,8 @@ const roleInput = ref<HTMLInputElement>(),
 const auditionText = ref("好久不见，你还记得我吗？"),
   acting = ref("自然");
 const auditionImage = computed(() => actor.value.photos[selectedPic.value]);
-function editRole(r?: ColabOneDramaRole) {
+function editRole(r?: ColabOneDramaRole, libraryOnly = false) {
+  actorInLibrary.value = libraryOnly || home.value;
   actor.value = r
     ? clone(r)
     : {
@@ -459,6 +528,8 @@ function editRole(r?: ColabOneDramaRole) {
 }
 type ColabOneCostumeImport = {
   fromLibrary?: boolean;
+  libraryOnly?: boolean;
+  updateLibrary?: boolean;
   additions: ColabOneDramaRole[];
   changes: {
     previous: ColabOneDramaRole;
@@ -473,31 +544,48 @@ const pendingCostumes = ref<ColabOneCostumeImport>();
 function applyCostumes(batch: ColabOneCostumeImport) {
   const changes = batch.changes.filter((item) => item.selected);
   if (!changes.length && !batch.additions.length) return open("");
-  checkpointCast();
+  if (batch.libraryOnly) protectLibraryEdits();
+  else if (batch.updateLibrary) checkpointCast();
+  else checkpoint();
   for (const { previous, next, updateIntro } of changes) {
     const role = { ...next, intro: updateIntro ? next.intro : previous.intro };
-    colabOneDramaReplaceCostume(p.value, role);
-    if (batch.fromLibrary) continue;
-    const i = desk.value.library.findIndex((item) => item.id === role.id);
+    if (!batch.libraryOnly) colabOneDramaReplaceCostume(p.value, role);
+    if (!batch.libraryOnly && !batch.updateLibrary) continue;
+    const i = desk.value.library.findIndex(
+      (item) => item.id === role.id || item.name === role.name,
+    );
     if (i < 0) desk.value.library.push(clone(role));
-    else desk.value.library[i] = clone(role);
+    else {
+      const original = desk.value.library[i];
+      desk.value.library[i] = clone({
+        ...original,
+        photos: role.photos,
+        photoLabels: role.photoLabels,
+        intro: updateIntro ? role.intro : original.intro,
+      });
+    }
   }
-  p.value.roles.push(...batch.additions);
-  desk.value.library.push(...clone(batch.additions));
+  if (!batch.libraryOnly) p.value.roles.push(...batch.additions);
+  colabOneKeepDramaCast(desk.value, batch.additions);
   const roles = [...batch.additions, ...changes.map(({ next }) => next)];
   for (const role of roles)
     for (const key of role.photos)
       if (batch.images[key]) photos[key] = batch.images[key];
-  open("");
+  if (batch.libraryOnly) library();
+  else open("");
   const summary = [
     batch.additions.length && "已加入 " + batch.additions.length + " 人",
     changes.length && "已更新 " + changes.length + " 人的定妆",
     roles.reduce((sum, role) => sum + role.photos.length, 0) + " 张照片",
   ];
-  toast(summary.filter(Boolean).join(" · ") + "，可撤销");
+  toast(
+    summary.filter(Boolean).join(" · ") +
+      (batch.libraryOnly ? "，已存入角色库" : "，可撤销"),
+  );
 }
 async function importFolders(files: FileList | null | undefined) {
   if (!files?.length || busy.value) return;
+  const libraryOnly = panel.value === "library" || home.value;
   const source = Array.from(files);
   if (folderInput.value) folderInput.value.value = "";
   const project = p.value;
@@ -551,7 +639,9 @@ async function importFolders(files: FileList | null | undefined) {
         );
         incoming[pic.id] = pic.url;
       }
-      const previous = project.roles.find((r) => r.name === role.name);
+      const previous = (libraryOnly ? desk.value.library : project.roles).find(
+        (r) => r.name === role.name,
+      );
       if (!previous) additions.push(role);
       else {
         const next = colabOneDramaCostume(previous, role, photos, incoming);
@@ -561,12 +651,15 @@ async function importFolders(files: FileList | null | undefined) {
     }
     if (disposed || project !== p.value) return;
     if (stopBatch.value) return toast("已取消导入，本剧未改变");
-    const staged = { additions, changes, images: incoming };
+    const staged = { additions, changes, images: incoming, libraryOnly };
     if (changes.length) {
       pendingCostumes.value = staged;
       return open("costumes");
     }
-    if (!additions.length) return toast("本剧已在使用这些定妆照");
+    if (!additions.length)
+      return toast(
+        libraryOnly ? "角色库已收录这些定妆照" : "本剧已在使用这些定妆照",
+      );
     applyCostumes(staged);
   } catch (e) {
     fail(e);
@@ -603,28 +696,41 @@ async function readPhotos(files: FileList | null, frame = false) {
     if (shotInput.value) shotInput.value.value = "";
   }
 }
+function protectLibraryEdits() {
+  // Undo history belongs to the production, not to the independent catalog.
+  for (const h of history.value) delete h.library;
+}
 function saveActor() {
   const a = clone(actor.value);
   a.name = a.name.trim();
   if (!a.name) return fail("请给角色起个名字。");
-  if (p.value.roles.some((r) => r.name === a.name && r.id !== a.id))
-    return fail("剧中已有同名角色，请换一个名字。");
-  checkpointCast();
+  const target = actorInLibrary.value ? desk.value.library : p.value.roles;
+  if (target.some((r) => r.name === a.name && r.id !== a.id))
+    return fail("已有同名角色，请换一个名字。");
   if (a.photoLabels)
     a.photoLabels = Object.fromEntries(
       Object.entries(a.photoLabels).filter(([key]) => a.photos.includes(key)),
     );
-  if (p.value.roles.some((r) => r.id === a.id))
-    colabOneDramaReplaceCostume(p.value, a);
-  for (const list of [p.value.roles, desk.value.library]) {
-    const i = list.findIndex((r) => r.id === a.id);
-    if (i === -1) list.push(clone(a));
-    else list[i] = clone(a);
+  if (actorInLibrary.value) {
+    const i = target.findIndex((r) => r.id === a.id);
+    if (i < 0) target.push(a);
+    else target[i] = a;
+    protectLibraryEdits();
+    library();
+    return toast("已保存到角色库");
   }
+  checkpoint();
+  if (target.some((r) => r.id === a.id)) {
+    colabOneDramaReplaceCostume(p.value, a);
+    open("");
+    return toast("已更新本剧角色，角色库保留原设定");
+  }
+  target.push(a);
+  colabOneKeepDramaCast(desk.value, [a]);
   open("");
-  toast("已保存到角色库");
+  toast("已加入本剧");
 }
-function removeRole(id: string) {
+function removeRole(id: string, stay = false) {
   if (p.value.shots.some((sh) => colabOneDramaCast(sh).includes(id)))
     return fail("这个角色仍在分镜中，请先调整出场角色和台词。");
   checkpoint();
@@ -640,66 +746,78 @@ function removeRole(id: string) {
     if (shot.views) delete shot.views[id];
   }
   p.value.roles = p.value.roles.filter((r) => r.id !== id);
-  open("");
+  if (stay) {
+    error.value = "";
+    toast("已移出本剧，角色库仍保留");
+  } else open("");
 }
 function viewRole(r: ColabOneDramaRole) {
+  libraryDetails.value = false;
   galleryId.value = r.id;
   open("library");
 }
-async function library() {
+function library() {
+  libraryDetails.value = false;
+  selectedLibraryRole.value = undefined;
   galleryId.value = "";
   open("library");
-  if (props.share) return;
-  try {
-    libraryItems.value = (await colabOneListAnimeCast()).filter(
-      (r) => r.category === "character",
-    );
-  } catch (e) {
-    fail(e);
-  }
+  catalog.refresh();
 }
-async function importRole(r: ColabOneAnimeCastRecord) {
-  busy.value = "正在读取角色照片";
-  try {
-    const keys: string[] = [];
-    for (const pic of r.images) {
-      const url =
-        pic.data_url ||
-        (await colabOneGetAnimeCastAsset(r.id, pic.filename)).data_url;
-      keys.push(register(url));
-    }
-    editRole({
-      id: colabOneDramaId(),
-      name: r.name,
-      intro: r.appearance_prompt_zh || r.appearance_prompt_en || "",
-      personality: r.voice_prompt || "",
-      photos: keys,
-      photoLabels: Object.fromEntries(
-        keys.map((id, i) => [
-          id,
-          colabOneDramaPhotoLabel(new File([], r.images[i].filename), r.name),
-        ]),
-      ),
-    });
-  } catch (e) {
-    fail(e);
-  } finally {
-    busy.value = "";
-  }
+const backToLibrary = computed(
+  () =>
+    (panel.value === "actor" && actorInLibrary.value) ||
+    (panel.value === "costumes" && pendingCostumes.value?.libraryOnly),
+);
+function leavePanel() {
+  if (backToLibrary.value) return library();
+  open("");
 }
 const currentActor = (a: ColabOneDramaRole) =>
-  p.value.roles.find((r) => r.id === a.id) ??
-  p.value.roles.find((r) => r.name === a.name);
-const libraryCostumes = computed(() => {
-  const changes = new Map<string, ColabOneDramaRole>();
-  for (const item of desk.value.library) {
-    const previous = currentActor(item);
-    if (!previous || !item.photos.length) continue;
-    const next = colabOneDramaCostume(previous, item, photos, photos);
-    if (next) changes.set(item.id, next);
+  home.value
+    ? undefined
+    : (p.value.roles.find((r) => r.id === a.id) ??
+      p.value.roles.find((r) => r.name === a.name));
+
+const libraryEntries = catalog.entries;
+const selectedLibraryRole = ref<ColabOneDramaRole>();
+const libraryDetails = ref(false);
+async function useLibraryRole(
+  r: ColabOneDramaRole,
+  action: "view" | "join" | "create" | "edit",
+) {
+  if (busy.value) return;
+  const missing = r.photos.filter((k) => !photos[k]);
+  if (missing.length) {
+    batch.value = "import";
+    stopBatch.value = false;
+    error.value = "";
+    const progress = (n: number) => {
+      busy.value = "读取" + r.name + "的定妆照 · " + n + "/" + missing.length;
+    };
+    progress(0);
+    try {
+      if (!(await catalog.load(missing, () => stopBatch.value, progress))) {
+        if (!disposed) toast("已取消读取，选角未改变");
+        return;
+      }
+    } catch (e) {
+      fail(e);
+      return;
+    } finally {
+      batch.value = "";
+      busy.value = "";
+    }
   }
-  return changes;
-});
+  if (disposed) return;
+  if (action === "view") {
+    selectedLibraryRole.value = r;
+    libraryDetails.value = true;
+    return;
+  }
+  if (action === "edit") return editRole(r, true);
+  if (action === "create") switchProject();
+  if (!home.value) addRole(r);
+}
 function contactViews(r: ColabOneDramaRole) {
   const head = r.photos.filter((k) => r.photoLabels?.[k]?.includes("头部"));
   const views = [/正面/, /左侧90|右侧90/, /正背/]
@@ -707,19 +825,11 @@ function contactViews(r: ColabOneDramaRole) {
     .filter((k): k is string => !!k);
   return [...new Set([...views, ...r.photos])].slice(0, 3);
 }
-const galleryRoles = computed(() => [
-  ...p.value.roles,
-  ...desk.value.library.filter((a) => !currentActor(a)),
-]);
-const savedCostume = (r: ColabOneDramaRole) =>
-  desk.value.library.find((a) => a.id === r.id) ||
-  desk.value.library.find((a) => a.name === r.name);
-function storeRole(r: ColabOneDramaRole) {
-  if (savedCostume(r)) return;
-  checkpointCast();
-  desk.value.library.push(clone(r));
-  toast("已存入角色库，其他剧集可直接选用");
-}
+const galleryRoles = computed(() =>
+  libraryDetails.value && selectedLibraryRole.value
+    ? [selectedLibraryRole.value]
+    : p.value.roles,
+);
 function openViews(id = "", index = p.value.index, photo = "") {
   if (index !== p.value.index) pick(index);
   galleryPhoto.value = photo;
@@ -738,7 +848,7 @@ function addToShot(r: ColabOneDramaRole, photo?: string) {
 function addRole(a: ColabOneDramaRole) {
   const previous = currentActor(a);
   if (previous) {
-    const next = libraryCostumes.value.get(a.id);
+    const next = colabOneDramaCostume(previous, a, photos, photos);
     if (!next) return toast("本剧已在使用这些定妆照");
     pendingCostumes.value = {
       fromLibrary: true,
@@ -750,6 +860,7 @@ function addRole(a: ColabOneDramaRole) {
   }
   checkpoint();
   p.value.roles.push(clone(a));
+  colabOneKeepDramaCast(desk.value, [a]);
   toast("已加入 " + a.name);
 }
 function providerFor(kind: "text" | "image") {
@@ -804,7 +915,10 @@ async function design(mode: "portrait" | "profile") {
   try {
     const result = await create(
       mode,
-      { role: castInfo([a])[0], style: p.value.style },
+      {
+        role: castInfo([a])[0],
+        style: actorInLibrary.value ? "跟随参考图" : p.value.style,
+      },
       mode === "portrait" ? a.photos.slice(0, 3).map(photo) : undefined,
     );
     if (mode === "portrait") {
@@ -1415,7 +1529,9 @@ const task = computed(() => version.value && taskOf(version.value));
 const working = computed(() => !!version.value && inProgress(version.value));
 const movieUrl = ref(""),
   movieError = ref("");
-const reviewing = computed(() => !panel.value && p.value.step === 2);
+const reviewing = computed(
+  () => !home.value && !panel.value && p.value.step === 2,
+);
 const singleReview = computed(
   () =>
     reviewing.value &&
@@ -1435,8 +1551,9 @@ const alternate = computed(() => {
   return candidate && outputOf(candidate) ? candidate : undefined;
 });
 watch(
-  [outputs, () => p.value.versions, ready],
+  [outputs, () => p.value.versions, ready, home],
   () => {
+    if (home.value) return;
     colabOneRestoreDramaLinks(p.value, outputs.value);
     for (const v of p.value.versions) {
       const out = outputOf(v);
@@ -1661,6 +1778,8 @@ async function shoot(pass: ColabOneDramaPass, retake = false) {
 }
 function onFocus(e: FocusEvent) {
   if (
+    home.value ||
+    panel.value === "library" ||
     panel.value === "actor" ||
     panel.value === "audition" ||
     panel.value === "settings"
@@ -1699,24 +1818,32 @@ const clock = (time: number) =>
       <div class="co-app co-guide">
         <header class="co-top">
           <div class="co-row co-logo">
-            <span class="co-brandicon"><PhFilmSlate weight="fill" /></span
-            ><strong>短剧片场</strong><span class="co-slash">/</span>
-            <button
-              class="co-project"
-              @click="open('projects')"
-              :disabled="!!busy"
-            >
-              {{ p.title || "未命名短剧" }}<PhPencilSimple />
-            </button>
+            <template v-if="home">
+              <span class="co-brandicon"><PhFilmSlate weight="fill" /></span>
+              <strong>短剧片场</strong>
+            </template>
+            <template v-else>
+              <button
+                class="co-btn co-quiet"
+                :disabled="!!busy"
+                @click="projectHome"
+              >
+                <PhCaretLeft />返回工程列表
+              </button>
+              <span class="co-slash">/</span>
+              <button
+                class="co-project"
+                title="工程设置"
+                @click="open('projects')"
+                :disabled="!!busy"
+              >
+                <span>{{
+                  p.title.trim() || "未命名短剧"
+                }}</span><PhPencilSimple />
+              </button>
+            </template>
           </div>
           <div class="co-row co-toptools">
-            <button
-              class="co-btn co-quiet"
-              :disabled="!!busy"
-              @click="open('projects')"
-            >
-              <PhPlus />{{ desk.projects.length > 1 ? "剧集" : "新建" }}
-            </button>
             <button class="co-btn co-quiet" :disabled="!!busy" @click="library">
               <PhUsers />角色库
             </button>
@@ -1729,6 +1856,7 @@ const clock = (time: number) =>
             </button>
             <button
               class="co-btn co-tool"
+              v-if="!home"
               :disabled="!history.length || !!busy"
               title="撤销上次修改"
               aria-label="撤销上次修改"
@@ -1747,6 +1875,15 @@ const clock = (time: number) =>
           </div>
         </header>
         <div v-if="ready" class="co-body">
+          <input
+            ref="folderInput"
+            hidden
+            type="file"
+            webkitdirectory
+            multiple
+            aria-label="选择定妆文件夹"
+            @change="importFolders(folderInput?.files)"
+          />
           <input
             ref="projectInput"
             hidden
@@ -1785,20 +1922,41 @@ const clock = (time: number) =>
           <div :inert="!!busy || undefined">
             <div v-if="panel" class="co-row co-between co-border">
               <div class="co-row">
-                <button class="co-btn co-quiet" @click="open('')">
-                  <PhCaretLeft />返回
+                <button
+                  class="co-btn co-quiet"
+                  @click="
+                    panel === 'library' && libraryDetails
+                      ? library()
+                      : leavePanel()
+                  "
+                >
+                  <PhCaretLeft />
+                  <template v-if="panel === 'library' && libraryDetails"
+                    >全部角色</template
+                  >
+                  <template v-else-if="backToLibrary">返回角色库</template>
+                  <template v-else>{{
+                    home ? "返回工程列表" : "返回创作"
+                  }}</template>
                 </button>
                 <h2>{{ panelTitles[panel] }}</h2>
               </div>
               <button
-                v-if="panel === 'library'"
+                v-if="panel === 'library' && !galleryId && !libraryDetails"
                 class="co-btn co-small"
-                @click="editRole()"
+                @click="editRole(undefined, true)"
               >
                 <PhPlus />添加角色
               </button>
+              <button
+                v-else-if="panel === 'library' && galleryId"
+                class="co-btn co-small"
+                @click="library"
+              >
+                <PhUsers />全部角色
+              </button>
             </div>
-            <nav v-else class="co-steps" aria-label="制作流程">
+            <nav v-else-if="!home" class="co-steps" aria-label="制作流程">
               <button
                 v-for="({ id, name }, i) in phases"
                 :key="i"
@@ -1820,8 +1978,18 @@ const clock = (time: number) =>
               </button>
             </nav>
             <div class="co-space">
+              <ColabOneDramaProjects
+                v-if="home && !panel"
+                :projects="desk.projects"
+                :current="desk.current"
+                :photos="photos"
+                @create="switchProject()"
+                @import="projectInput?.click()"
+                @select="switchProject"
+                @remove="askDeleteProject"
+              />
               <section
-                v-if="panel === 'projects'"
+                v-else-if="panel === 'projects'"
                 class="co-stack co-centerform"
               >
                 <div class="co-row co-gap">
@@ -1907,6 +2075,15 @@ const clock = (time: number) =>
                     {{ item.shots.length }} 镜</span
                   >
                 </button>
+                <div class="co-foot">
+                  <button
+                    class="co-btn co-quiet co-project-delete"
+                    aria-haspopup="dialog"
+                    @click="askDeleteProject(p.id)"
+                  >
+                    <PhTrash />删除工程
+                  </button>
+                </div>
               </section>
               <section
                 v-else-if="panel === 'settings'"
@@ -1989,12 +2166,23 @@ const clock = (time: number) =>
                 v-else-if="panel === 'costumes' && pendingCostumes"
                 class="co-stack co-centerform"
               >
-                <p v-if="pendingCostumes.fromLibrary">
+                <p v-if="pendingCostumes.libraryOnly">
+                  只更新本机角色库，已选用该角色的工程保留原定妆。
+                </p>
+                <p v-else-if="pendingCostumes.fromLibrary">
                   选用角色库里的照片，只更新本剧的定妆。性格、分镜和台词保持原样。
                 </p>
-                <p v-else>
-                  本剧已有同名角色。选用新照片会同步更新角色库，保留性格、分镜和台词。其他剧集和已拍版本保持原样。
-                </p>
+                <template v-else>
+                  <p>
+                    本剧已有同名角色。更换定妆后，性格、分镜和台词保持原样。
+                  </p>
+                  <label class="co-row co-gap"
+                    ><input
+                      type="checkbox"
+                      v-model="pendingCostumes.updateLibrary"
+                    />同时更新本机角色库的定妆</label
+                  >
+                </template>
                 <article
                   v-for="item in pendingCostumes.changes"
                   :key="item.previous.id"
@@ -2058,7 +2246,7 @@ const clock = (time: number) =>
                   {{ pendingCostumes.additions.map((r) => r.name).join("、") }}
                 </p>
                 <div class="co-row co-end">
-                  <button class="co-btn" @click="open('')">取消导入</button>
+                  <button class="co-btn" @click="leavePanel">取消导入</button>
                   <button
                     class="co-btn co-primary"
                     :disabled="
@@ -2076,20 +2264,28 @@ const clock = (time: number) =>
                 </div>
               </section>
               <section v-else-if="panel === 'library'" class="co-stack">
-                <p>
-                  同一个角色可以加入不同剧集。修改当前剧集的人设，不会改动其他剧集。
-                </p>
-                <div
-                  v-if="!galleryRoles.length && !libraryItems.length"
-                  class="co-empty"
-                >
-                  <PhUsers :size="36" />
-                  <h3>还没有保存的角色</h3>
-                  <button class="co-btn co-primary" @click="editRole()">
-                    <PhPlus />创建第一个角色
-                  </button>
-                </div>
+                <ColabOneDramaLibrary
+                  v-if="!galleryId && !libraryDetails"
+                  :entries="libraryEntries"
+                  :photos="photos"
+                  :cast="home ? undefined : p.roles"
+                  :desktop="catalog.desktop"
+                  :linked="catalog.linked.value"
+                  :loading="catalog.loading.value"
+                  :warning="
+                    [catalog.warning.value, catalog.animeWarning.value]
+                      .filter(Boolean)
+                      .join(' ')
+                  "
+                  @refresh="catalog.refresh"
+                  @link="catalog.scan('pick')"
+                  @unlink="catalog.scan('unlink')"
+                  @folders="folderInput?.click()"
+                  @choose="useLibraryRole"
+                  @remove="removeRole($event, true)"
+                />
                 <ColabOneDramaGallery
+                  v-else
                   :roles="galleryRoles"
                   :photos="photos"
                   :initial="galleryId"
@@ -2097,49 +2293,60 @@ const clock = (time: number) =>
                 >
                   <p v-if="r.personality">{{ r.personality }}</p>
                   <div class="co-row co-gap">
-                    <template v-if="currentActor(r)">
+                    <button
+                      v-if="home"
+                      class="co-btn co-small co-primary"
+                      @click="useLibraryRole(r, 'create')"
+                    >
+                      <PhPlus />用此角色新建工程
+                    </button>
+                    <template v-else-if="currentActor(r)">
                       <button
                         v-if="
                           s &&
                           [1, 2, 4].includes(p.step) &&
                           s.kind === 'shot' &&
                           !s.excludeCast &&
-                          !s.locked
+                          !s.locked &&
+                          currentActor(r)!.photos.includes(picture || '')
                         "
                         class="co-btn co-small co-primary"
-                        @click="addToShot(r, picture)"
+                        @click="addToShot(currentActor(r)!, picture)"
                       >
-                        {{ castVisible.includes(r) ? "本镜选图" : "加入本镜" }}
+                        {{
+                          castVisible.includes(currentActor(r)!)
+                            ? "本镜选图"
+                            : "加入本镜"
+                        }}
                       </button>
                       <button
                         class="co-btn co-small"
                         @click="
-                          editRole(r);
-                          selectedPic = index;
+                          editRole(currentActor(r));
+                          selectedPic = Math.max(
+                            0,
+                            actor.photos.indexOf(picture || ''),
+                          );
                         "
                       >
-                        编辑角色
-                      </button>
-                      <button
-                        v-if="!savedCostume(r)"
-                        class="co-btn co-small"
-                        @click="storeRole(r)"
-                      >
-                        存入角色库
+                        编辑本剧角色
                       </button>
                       <button
                         v-if="
-                          savedCostume(r) &&
-                          libraryCostumes.has(savedCostume(r)!.id)
+                          libraryDetails &&
+                          r.photos.length &&
+                          r.photos.some(
+                            (k) => !currentActor(r)!.photos.includes(k),
+                          )
                         "
                         class="co-btn co-small"
-                        @click="addRole(savedCostume(r)!)"
+                        @click="addRole(r)"
                       >
                         更新本剧定妆
                       </button>
                       <button
                         class="co-btn co-small co-quiet"
-                        @click="removeRole(r.id)"
+                        @click="removeRole(currentActor(r)!.id)"
                       >
                         移出本剧
                       </button>
@@ -2152,6 +2359,7 @@ const clock = (time: number) =>
                       <PhPlus />加入本剧
                     </button>
                     <button
+                      v-if="!home"
                       class="co-btn co-small"
                       @click="
                         audition(r);
@@ -2161,35 +2369,11 @@ const clock = (time: number) =>
                       <PhPlay />用这张试镜
                     </button>
                   </div>
+                  <p v-if="r.intro" class="co-hint">{{ r.intro }}</p>
                 </ColabOneDramaGallery>
-                <template v-if="libraryItems.length"
-                  ><h3>从漫剧工坊导入</h3>
-                  <div class="co-library">
-                    <article
-                      class="co-libraryitem"
-                      v-for="r in libraryItems"
-                      :key="r.id"
-                    >
-                      <span class="co-img"
-                        ><img
-                          v-if="r.thumbnail_data_url"
-                          :src="r.thumbnail_data_url"
-                          alt=""
-                      /></span>
-                      <div class="co-stack">
-                        <strong>{{ r.name }}</strong><button
-                          class="co-btn co-small"
-                          @click="importRole(r)"
-                        >
-                          导入 {{ r.images.length }} 张照片
-                        </button>
-                      </div>
-                    </article>
-                  </div>
-                </template>
                 <div class="co-foot co-end">
                   <button class="co-btn co-primary" @click="open('')">
-                    完成选择
+                    {{ home ? "返回我的工程" : "完成选择" }}
                   </button>
                 </div>
               </section>
@@ -2358,22 +2542,25 @@ const clock = (time: number) =>
                   </div>
                 </div>
                 <div class="co-foot">
-                  <span class="co-hint">保存后可以在其他剧集复用。</span
-                  ><button class="co-btn co-primary" @click="saveActor">
-                    <PhCheck />保存并加入本剧
+                  <span class="co-hint">{{
+                    actorInLibrary
+                      ? "保存到本机角色库，已有工程保持原样。"
+                      : p.roles.some((r) => r.id === actor.id)
+                        ? "只修改本剧的人设和妆造。"
+                        : "保存后可以在其他工程复用。"
+                  }}</span>
+                  <button class="co-btn co-primary" @click="saveActor">
+                    <PhCheck />{{
+                      actorInLibrary
+                        ? "保存到角色库"
+                        : p.roles.some((r) => r.id === actor.id)
+                          ? "保存本剧角色"
+                          : "保存并加入本剧"
+                    }}
                   </button>
                 </div>
               </section>
               <section v-else-if="!panel && p.step === 0">
-                <input
-                  ref="folderInput"
-                  hidden
-                  type="file"
-                  webkitdirectory
-                  multiple
-                  aria-label="选择定妆文件夹"
-                  @change="importFolders(folderInput?.files)"
-                />
                 <div class="co-row co-between co-hero">
                   <div>
                     <h2>选角与定妆</h2>
@@ -3797,7 +3984,13 @@ const clock = (time: number) =>
                 </div>
               </section>
               <div
-                v-if="!panel && [1, 2].includes(p.step) && s && !singleReview"
+                v-if="
+                  !home &&
+                  !panel &&
+                  [1, 2].includes(p.step) &&
+                  s &&
+                  !singleReview
+                "
                 class="co-stack co-drama-timeline"
               >
                 <div class="co-row co-between">
@@ -3878,6 +4071,51 @@ const clock = (time: number) =>
             </div>
           </div>
         </div>
+        <dialog
+          ref="deleteDialog"
+          class="co-delete-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="co-project-delete-title"
+          aria-describedby="co-project-delete-scope"
+          @cancel.stop.prevent="cancelDeleteProject"
+          @click.self="cancelDeleteProject"
+        >
+          <div v-if="deleteTarget" class="co-stack">
+            <h3 id="co-project-delete-title">
+              删除工程《{{ deleteTarget.title.trim() || "未命名短剧" }}》？
+            </h3>
+            <p id="co-project-delete-scope">
+              本机的剧本、分镜和版本记录将一并删除，无法撤销。其他工程、角色库、作品库视频和已导出的文件都会保留。
+            </p>
+            <p
+              v-if="deleteTarget.versions.some(inProgress)"
+              class="co-delete-warning"
+            >
+              这个工程还有生成任务。删除后任务仍会继续，可在工作流队列中取消。
+            </p>
+            <p v-if="deleteError" role="alert" class="co-delete-warning">
+              {{ deleteError }}
+            </p>
+            <div class="co-row co-end">
+              <button
+                class="co-btn"
+                autofocus
+                :disabled="deleting"
+                @click="cancelDeleteProject"
+              >
+                取消
+              </button>
+              <button
+                class="co-btn co-confirm-delete"
+                :disabled="deleting"
+                @click="deleteProject"
+              >
+                {{ deleting ? "正在删除…" : "确认删除" }}
+              </button>
+            </div>
+          </div>
+        </dialog>
         <div role="status" v-if="notice" class="co-feedback">{{ notice }}</div>
         <footer class="co-tail">
           <span>{{ saveState }}</span><span>MiniMax H3-Base　/　Colab GPU</span>

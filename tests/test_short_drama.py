@@ -247,6 +247,67 @@ def test_real_assembly_cache_and_retake(tmp_path):
     assert not any("ref2va" in path for path in prepared[1])
 
 
+def test_render_order_batches_only_pending_shots_and_uses_first_requested_variant():
+    from server.short_drama import _render_order
+
+    # Slots 1 and 4 are a cache hit and a title card.
+    assert _render_order(7, {0: "fl2va", 2: "ref2va", 3: "fl2va", 5: "ref2va", 6: "fl2va"}) == [
+        0, 1, 3, 6, 4, 2, 5,
+    ]
+    assert _render_order(3, {}) == [0, 1, 2]
+    assert _render_order(3, {1: "ref2va", 2: "ref2va"}) == [0, 1, 2]
+    pending = {n: "fl2va" if n in (2, 5, 12) else "ref2va" for n in range(17)}
+    order = _render_order(17, pending)
+    assert sorted(order) == list(range(17))
+    assert [pending[i] for i in order] == ["ref2va"] * 14 + ["fl2va"] * 3
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="offline ffmpeg binary required")
+def test_checkpoint_batches_keep_original_edit_order_and_progress(tmp_path):
+    store = ColabOneComfyWorkflowStore(tmp_path)
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 32), color="white").save(buf, "PNG")
+    uid = store.save_input("face.png", base64.b64encode(buf.getvalue()).decode())["id"]
+    calls = []
+
+    def execute(task, wf, graph, *, output_dir, segment_label, progress_range, **kwargs):
+        seed = graph["6"]["inputs"]["noise_seed"]
+        calls.append((seed, segment_label, progress_range))
+        source = output_dir / "take-source.mp4"
+        color = {1: "black", 2: "white", 3: "gray"}[seed]
+        # Simulate the exact padded frame count returned by the H3 graph.
+        duration = graph["5"]["inputs"]["length"] / 24
+        subprocess.run([
+            "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", f"color={color}:s=96x64:r=24",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", str(duration),
+            "-c:v", "libx264", "-c:a", "aac", str(source),
+        ], check=True, stdin=subprocess.DEVNULL)
+        return [{"path": str(source)}]
+
+    runner = ColabOneShortDramaRunner(SimpleNamespace(
+        store=store, runtime=SimpleNamespace(root=tmp_path, gpu_info=lambda: {"total_mib": 81920}),
+        ensure_template_ready=lambda *args, **kwargs: None,
+        _upload_input_file=lambda name, path: name, _execute_single_prompt=execute,
+    ))
+    cast = dict(cast_images=["input:pipeline.face"], cast_image_names=["安"])
+    req = request([scene(1, duration_seconds=1, **cast), scene(2, duration_seconds=2),
+                   scene(3, duration_seconds=1, **cast)], refs={"pipeline.face": uid})
+    for _ in range(2):
+        out = runner.run(ColabOneTask("comfyui_run"), {"id": req.workflow_id, "name": "短剧片场"}, req)
+        film = store.outputs_dir / (out[0]["id"] + ".mp4")
+        frames = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", str(film), "-vf", "scale=1:1",
+            "-pix_fmt", "gray", "-f", "rawvideo", "-",
+        ], stdin=subprocess.DEVNULL)
+        assert len(frames) == 96
+        assert max(frames[:24]) < 10
+        assert min(frames[24:72]) > 245
+        assert all(120 <= level <= 136 for level in frames[72:])
+    assert [n for n, _, _ in calls] == [1, 3, 2]
+    assert "进度 2/3 · 第 3 镜" in calls[1][1]
+    assert calls[0][2][1] < calls[1][2][0] < calls[1][2][1] < calls[2][2][0]
+
+
 def test_builtin_drama_dispatches_through_queue_and_pins_direct_media(runtime, monkeypatch):
     from common.comfyui import ComfyCatalog
     from conftest import wait_task

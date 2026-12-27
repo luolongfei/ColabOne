@@ -99,6 +99,13 @@ export interface ColabOneDramaProject extends ColabOneDramaPlan {
   index: number;
   versions: ColabOneDramaVersion[];
 }
+export const colabOneDramaPhases = [
+  { id: 0, name: "选角定妆" },
+  { id: 3, name: "剧本对白" },
+  { id: 1, name: "分镜调度" },
+  { id: 4, name: "场记单" },
+  { id: 2, name: "审片交付" },
+];
 export interface ColabOneDramaDesk {
   current: string;
   projects: ColabOneDramaProject[];

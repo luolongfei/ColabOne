@@ -378,7 +378,7 @@
   & .co-arranged{margin:17px 0 12px;border-bottom:1px solid var(--co-line);padding-bottom:10px}
   & .co-arranged>.co-row{justify-content:space-between;flex:1 1 100%}
   & .co-arranged>.co-row+div{margin-top:5px}
-  & .co-arranged .co-primary{flex:1}
+  & .co-arranged .co-primary{flex:1 0 max-content;white-space:nowrap}
   & .co-arranged .co-meta{font-size:12px}
   & .co-arranged h3{font-size:15px}
   & .co-storybox .co-cast-tags{flex:1 1 100%}

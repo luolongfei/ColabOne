@@ -432,6 +432,16 @@ def _approved_draft(cache: Path, spec: ColabOneShortDramaSpec, shot: ColabOneSho
     return None
 
 
+def _render_order(count: int, pending: dict[int, str]) -> list[int]:
+    """Batch uncached GPU shots by checkpoint, keeping cards and cache hits in place."""
+    batches: dict[str, list[int]] = {}
+    for index in range(count):
+        if index in pending:
+            batches.setdefault(pending[index], []).append(index)
+    grouped = iter(index for batch in batches.values() for index in batch)
+    return [next(grouped) if index in pending else index for index in range(count)]
+
+
 def _trim_cache(cache: Path, limit: int = 2 * 1024**3) -> None:
     # Keep recently used takes on the VM. The output store owns the assembled films.
     try:
@@ -497,6 +507,7 @@ class ColabOneShortDramaRunner:
         uploaded: dict[str, str] = {}
         prepared = False
         needed: dict[str, dict] = {}
+        pending: dict[int, str] = {}
         takes = []
         for index, shot in enumerate(spec.shots, 1):
             media = [req.inputs[r[6:]] if r.startswith("input:") else r[9:] for r in shot.media()]
@@ -514,17 +525,22 @@ class ColabOneShortDramaRunner:
                 with draft.open("rb") as stream:
                     fingerprint.append({"draft_audio": hashlib.file_digest(stream, "sha256").hexdigest()})
             clip = _cached_clip(cache, fingerprint)
-            if not clip.is_file() or not clip.stat().st_size:
+            if models and (not clip.is_file() or not clip.stat().st_size):
+                pending[index - 1] = _variant(shot)
                 needed.update((m["path"], m) for m in models)
             takes.append((shot, media, models, clip, draft, size))
 
         with tempfile.TemporaryDirectory(dir=cache) as temp:
             work = Path(temp)
-            playlist = []
-            for idx, (shot, media, models, clip, draft, size) in enumerate(takes):
+            # Each H3 checkpoint can exceed 40 GB. Only the sampling order changes.
+            order = _render_order(count, pending)
+            grouped = order != list(range(count))
+            for position, idx in enumerate(order):
                 task.check()
-                label = f"第 {idx+1}/{count} 镜 · 第 {shot.take} 条"
-                begin, end = 0.14 + 0.8 * idx / count, 0.14 + 0.8 * (idx + 1) / count
+                shot, media, models, clip, draft, size = takes[idx]
+                number = f"进度 {position+1}/{count} · 第 {idx+1} 镜" if grouped else f"第 {idx+1}/{count} 镜"
+                label = f"{number} · 第 {shot.take} 条"
+                begin, end = 0.14 + 0.8 * position / count, 0.14 + 0.8 * (position + 1) / count
                 if clip.is_file() and clip.stat().st_size > 0:
                     task.update(message=f"{label} · 沿用已拍素材")
                     task.note(f"{label} · 沿用已拍素材")
@@ -572,7 +588,6 @@ class ColabOneShortDramaRunner:
                         src.unlink(missing_ok=True)
                 if not (work / clip.name).exists():
                     (work / clip.name).hardlink_to(clip)
-                playlist.append(f"file '{clip.name}'\nduration {shot.duration_seconds}\n")
                 task.update(progress=end, monotonic_progress=True)
 
             task.check()
@@ -580,7 +595,10 @@ class ColabOneShortDramaRunner:
             task.note("正在合成短剧与现场声音")
             # Only internally generated hex basenames enter the concat file.
             manifest = work / "timeline.txt"
-            manifest.write_text("".join(playlist), encoding="utf-8")
+            manifest.write_text("".join(
+                f"file '{clip.name}'\nduration {shot.duration_seconds}\n"
+                for shot, _, _, clip, _, _ in takes
+            ), encoding="utf-8")
             result = work / "episode.mp4"
             # AAC priming starts before zero. Rebasing to its first packet shifts
             # every video cut by ~21 ms, so seeking to a shot shows the previous

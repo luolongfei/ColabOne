@@ -15346,7 +15346,10 @@ test("community version picker add-to-mine works while GPU is starting and shows
   });
 });
 
-async function openShortDramaStudio(page: import("@playwright/test").Page) {
+async function openShortDramaStudio(
+  page: import("@playwright/test").Page,
+  create = true,
+) {
   const template = JSON.parse(
     fs.readFileSync(
       fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
@@ -15457,13 +15460,223 @@ async function openShortDramaStudio(page: import("@playwright/test").Page) {
     .first();
   await card.click();
   const studio = page.getByTestId("short-drama-studio");
+  await expect(studio.getByRole("heading", { name: "我的工程" })).toBeVisible();
+  if (!create) return { studio, card };
+  await studio.getByRole("button", { name: "新建工程" }).click();
   await expect(
     studio.getByRole("heading", { name: "选角与定妆" }),
   ).toBeVisible();
   return { studio, card };
 }
 
-test("Short Drama Studio opens on casting, arranges a pasted story, adds a line in one click and submits only approved shots", async ({
+test("Short Drama Studio shows all actors before opening a project and isolates each production", async ({
+  page,
+}) => {
+  const { studio, card } = await openShortDramaStudio(page, false);
+  const click = (name: string) =>
+    studio.getByRole("button", { name, exact: true }).click();
+  const recent = studio.locator(".co-project-card.is-recent");
+  const cards = studio.locator(".co-library-person");
+  const cast = (name: string) => cards.filter({ hasText: name });
+  await page.evaluate(() => {
+    const w = window as any,
+      prev = w.mygo.call;
+    w.__libraryNames = ["小南", "许冬"];
+    w.mygo.call = async (method: string, ...args: any[]) => {
+      if (method === "ColabOneDesktop.DramaLibrary") {
+        return {
+          linked: true,
+          skipped: 0,
+          roles: w.__libraryNames.map((name: string, i: number) => ({
+            id: "cast_" + i,
+            name,
+            age: 21,
+            notes: "造型",
+            heightCm: 170,
+            personality: "沉着冷静",
+            photos: [{ id: "ref_" + i, label: "01-头部环绕/01-正面.png" }],
+          })),
+        };
+      }
+      if (method === "ColabOneDesktop.DramaLibraryPhoto") {
+        if (w.__broken === args[0]) throw new Error("照片暂不可用");
+        return "data:image/jpeg;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+      }
+      return prev(method, ...args);
+    };
+  });
+  await expect(studio.locator(".co-project-card")).toHaveCount(0);
+  await click("角色库");
+  await expect(cards).toHaveCount(2);
+  await expect(studio.getByText("加入本剧")).toHaveCount(0);
+  await click("添加角色");
+  await studio.getByLabel("角色名", { exact: true }).fill("林春");
+  await click("保存到角色库");
+  await expect(cards).toHaveCount(3);
+  await click("返回我的工程");
+  await expect(studio.locator(".co-project-card")).toHaveCount(0);
+  await click("关闭短剧片场");
+  await card.click();
+  await click("新建工程");
+  await studio.locator(".co-project").click();
+  await studio.getByLabel("片名", { exact: true }).fill("雨后车票");
+  await click("完成");
+  await click("从角色库选");
+  await expect(cards).toHaveCount(3);
+  await cast("小南").getByText("加入本剧").click();
+  await expect(cast("小南").getByText("本剧已选")).toBeVisible();
+  await expect(cards).toHaveCount(3);
+  await click("完成选择");
+  await studio.locator(".co-cover").click();
+  await studio.getByLabel("性格和说话方式").fill("只用于雨后车票");
+  await click("保存本剧角色");
+  await click("关闭短剧片场");
+  await card.click();
+  await expect(recent).toContainText("雨后车票");
+  await expect(studio.locator(".co-project")).toHaveCount(0);
+  await click("新建工程");
+  await page.evaluate(() => {
+    (window as any).__libraryNames.push("晓寒");
+  });
+  await click("角色库");
+  await expect(cards).toHaveCount(4);
+  await expect(studio.getByText("本剧已选 0 人")).toBeVisible();
+  await cast("小南").getByText("加入本剧").click();
+  await click("完成选择");
+  await expect(studio.locator(".co-cover")).toContainText("沉着冷静");
+  await click("角色库");
+  await cast("小南").getByText("移出本剧").click();
+  await expect(cards).toHaveCount(4);
+  await click("返回工程列表");
+  await expect(studio.locator(".co-project-card")).toHaveCount(2);
+  await studio
+    .locator(".co-project-card")
+    .filter({ hasText: "雨后车票" })
+    .click();
+  await expect(studio.locator(".co-cover")).toContainText("只用于雨后车票");
+  await click("角色库");
+  await expect(cards).toHaveCount(4);
+  await expect(studio.getByText("本剧已选 1 人")).toBeVisible();
+  await page.evaluate(() => {
+    const w = window as any;
+    w.__libraryNames.push("晓雪");
+    w.__broken = "ref_3";
+  });
+  await click("刷新角色库");
+  await cast("晓雪").getByText("加入本剧").click();
+  await expect(studio.getByRole("alert")).toContainText("照片暂不可用");
+  await expect(studio.getByText("本剧已选 1 人")).toBeVisible();
+  await expect(cards).toHaveCount(5);
+});
+
+test("Short Drama Studio returns to the shelf, confirms each deletion and keeps shared actors", async ({
+  page,
+}) => {
+  const { studio, card } = await openShortDramaStudio(page);
+  const button = (name: string) =>
+    studio.getByRole("button", { name, exact: true });
+  const click = (name: string) => button(name).click();
+  const projects = studio.locator(".co-project-card");
+  const dialog = studio.getByRole("dialog");
+  const settings = studio.locator(".co-project");
+  const nameProject = async (title: string) => {
+    await settings.click();
+    await studio.getByLabel("片名", { exact: true }).fill(title);
+    await click("返回工程列表");
+  };
+  await click("添加角色");
+  await studio.getByLabel("角色名", { exact: true }).fill("顾岚");
+  await studio.getByText("保存并加入本剧").click();
+  await nameProject("片场试拍");
+  await expect(projects).toHaveCount(1);
+  await click("新建工程");
+  await nameProject("正片");
+  await projects.filter({ hasText: "正片" }).click();
+  await click("剧本对白");
+  await studio.getByLabel("整段剧情").fill("清晨，街口的灯刚刚熄灭。");
+  await click("返回工程列表");
+  await expect(projects).toHaveCount(2);
+  const remove = button("删除工程《片场试拍》");
+  await remove.click();
+  await expect(dialog).toHaveAccessibleName("删除工程《片场试拍》？");
+  await expect(button("取消")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(remove).toBeFocused();
+  await remove.click();
+  await click("取消");
+  await expect(projects).toHaveCount(2);
+  await remove.click();
+  await click("确认删除");
+  await expect(projects).toHaveCount(1);
+  await expect(projects).toContainText("正片");
+  await expect(projects).toContainText("上次打开");
+  await click("关闭短剧片场");
+  await card.click();
+  await expect(projects).toHaveCount(1);
+  await projects.click();
+  await expect(studio.getByLabel("整段剧情")).toHaveValue(
+    "清晨，街口的灯刚刚熄灭。",
+  );
+  await settings.click();
+  await click("删除工程");
+  await expect(dialog).toHaveAccessibleName("删除工程《正片》？");
+  await click("确认删除");
+  await expect(studio.getByText("开始第一部短剧")).toBeVisible();
+  await click("关闭短剧片场");
+  await card.click();
+  await expect(studio.getByText("开始第一部短剧")).toBeVisible();
+  await click("角色库");
+  await expect(studio.locator(".co-library-person")).toContainText("顾岚");
+});
+
+test("Short Drama Studio keeps the project on disk when a confirmed delete fails", async ({
+  page,
+}) => {
+  const { studio, card } = await openShortDramaStudio(page);
+  const click = (name: string) =>
+    studio.getByRole("button", { name, exact: true }).click();
+  await click("返回工程列表");
+  await expect(studio.getByText("已保存到本机")).toBeVisible();
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args) {
+      const request = put.apply(this, args);
+      if (this.name === "desk" && args[0]?.projects?.length === 0) {
+        IDBObjectStore.prototype.put = put;
+        this.transaction.abort();
+      }
+      return request;
+    };
+  });
+  await click("删除工程《未命名短剧》");
+  await click("确认删除");
+  await expect(studio.getByRole("dialog").getByRole("alert")).toContainText(
+    "工程已保留",
+  );
+  await click("取消");
+  await click("关闭短剧片场");
+  await card.click();
+  await expect(studio.locator(".co-project-card")).toHaveCount(1);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect
+    .poll(() =>
+      studio.locator(".co-project-item").evaluate((el) => {
+        const button = el.querySelector(".co-project-delete")!;
+        const cover = el.querySelector(".co-project-cover")!;
+        return (
+          button.getBoundingClientRect().top >=
+          cover.getBoundingClientRect().bottom
+        );
+      }),
+    )
+    .toBe(true);
+  await click("删除工程《未命名短剧》");
+  await click("确认删除");
+  await expect(studio.getByText("开始第一部短剧")).toBeVisible();
+});
+
+test("Short Drama Studio starts with a project, arranges a pasted story, adds a line in one click and submits only approved shots", async ({
   page,
 }) => {
   const { studio, card } = await openShortDramaStudio(page);
@@ -15512,7 +15725,7 @@ test("Short Drama Studio opens on casting, arranges a pasted story, adds a line 
   await expect(
     studio.locator(".co-drama-monitor .co-ensemble-member"),
   ).toHaveCount(3);
-  await studio.getByRole("button", { name: "返回", exact: true }).click();
+  await studio.getByRole("button", { name: "返回创作", exact: true }).click();
   await studio.getByRole("button", { name: "给周明加一句台词" }).click();
   await expect(studio.getByText("已添加")).toBeVisible();
   await expect(studio.getByLabel("输入台词").last()).toBeFocused();
@@ -15540,7 +15753,7 @@ test("Short Drama Studio opens on casting, arranges a pasted story, adds a line 
   await expect(studio.getByText(/3 镜 · 3 句对白/)).toBeVisible();
   await studio.getByText("连看前后").click();
   await expect(studio.getByText("参考图预演")).toBeVisible();
-  await studio.getByRole("button", { name: "返回", exact: true }).click();
+  await studio.getByRole("button", { name: "返回创作", exact: true }).click();
   await studio.getByRole("button", { name: "删除本镜" }).click();
   await expect(studio.getByLabel("输入台词")).toHaveCount(3);
   await studio.getByLabel("在第 1 镜第 1 句后插入").click();
@@ -15548,6 +15761,7 @@ test("Short Drama Studio opens on casting, arranges a pasted story, adds a line 
   await studio.getByLabel("时间字幕", { exact: true }).fill("一年后");
   await studio.getByRole("button", { name: "关闭短剧片场" }).click();
   await card.click();
+  await studio.locator(".co-project-card.is-recent").click();
   await expect(studio.getByLabel("时间字幕", { exact: true })).toHaveValue(
     "一年后",
   );
@@ -15555,6 +15769,13 @@ test("Short Drama Studio opens on casting, arranges a pasted story, adds a line 
   await expect
     .poll(() => studio.evaluate((el) => el.scrollWidth - el.clientWidth))
     .toBeLessThanOrEqual(1);
+  await expect
+    .poll(() =>
+      studio
+        .getByRole("button", { name: "生成初剪" })
+        .evaluate((el) => el.clientHeight),
+    )
+    .toBeLessThan(55);
   await page.setViewportSize({ width: 1280, height: 850 });
   await studio.getByRole("button", { name: "生成初剪" }).click();
   await studio.getByRole("button", { name: /第 1 镜 重逢/ }).click();
@@ -15565,6 +15786,13 @@ test("Short Drama Studio opens on casting, arranges a pasted story, adds a line 
   await expect(studio.getByRole("button", { name: "拍摄中" })).toBeDisabled();
   await studio.getByRole("button", { name: "关闭短剧片场" }).click();
   await card.click();
+  await studio.locator(".co-project-card.is-recent").click();
+  await expect(studio.getByText("已加入拍摄队列")).toBeVisible();
+  await studio.getByRole("button", { name: "返回工程列表" }).click();
+  await studio.getByRole("button", { name: /删除工程/ }).click();
+  await expect(studio.getByRole("dialog")).toContainText("任务仍会继续");
+  await studio.getByRole("button", { name: "取消", exact: true }).click();
+  await studio.locator(".co-project-card.is-recent").click();
   await expect(studio.getByText("已加入拍摄队列")).toBeVisible();
   const [audition, ...runs] = await page.evaluate(() =>
     (window as any).__calls
@@ -15651,6 +15879,7 @@ test("Short Drama Studio starts from frames alone and keeps both endpoints throu
   await studio.getByLabel("本镜画面").fill("街灯一盏盏亮起来。");
   await studio.getByLabel("关闭短剧片场").click();
   await card.click();
+  await studio.locator(".co-project-card.is-recent").click();
   await expect(last).toHaveAttribute("src", end!);
   await expect(studio.getByLabel("本镜画面")).toHaveValue("街灯一盏盏亮起来。");
   await page.setViewportSize({ width: 390, height: 844 });
@@ -15714,6 +15943,7 @@ test("Short Drama Studio uses costumes for identity only and keeps the approved 
   await expect(studio.getByLabel("输入台词").first()).toHaveValue("你迟到了！");
   await studio.getByLabel("关闭短剧片场").click();
   await card.click();
+  await studio.locator(".co-project-card.is-recent").click();
   await studio.getByRole("button", { name: "生成初剪" }).click();
   await expect(
     studio.getByRole("checkbox", { name: /沿用初剪原声/ }),
@@ -15774,6 +16004,11 @@ test("Short Drama Studio previews a new costume for an existing actor and can un
   await studio.getByRole("button", { name: "取消导入" }).click();
   await expect(studio.getByText("1 张参考图")).toBeVisible();
   await enter();
+  const syncLibrary = studio.getByRole("checkbox", {
+    name: "同时更新本机角色库的定妆",
+  });
+  await expect(syncLibrary).not.toBeChecked();
+  await syncLibrary.check();
   await studio.getByRole("checkbox", { name: /小传与妆造/ }).uncheck();
   await expect(studio.getByText("穿白衣")).toBeVisible();
   await studio.getByText("使用新定妆").click();
@@ -15781,8 +16016,9 @@ test("Short Drama Studio previews a new costume for an existing actor and can un
   await studio.getByLabel("撤销上次修改").click();
   await expect(studio.getByText("1 张参考图")).toBeVisible();
   await studio.getByRole("button", { name: "角色库", exact: true }).click();
+  await studio.getByLabel("查看小米的全部定妆照").click();
   await expect(studio.locator(".co-gallery-thumb")).toHaveCount(1);
-  await studio.getByText("返回", { exact: true }).click();
+  await studio.getByText("完成选择", { exact: true }).click();
   await enter();
   await studio.getByText("使用新定妆").click();
   await expect(studio.getByText("穿蓝衣")).toBeVisible();
@@ -15793,10 +16029,11 @@ test("Short Drama Studio previews a new costume for an existing actor and can un
   await studio.getByText("新建空白短剧").click();
   await studio.getByRole("button", { name: "角色库", exact: true }).click();
   await studio.getByText("加入本剧", { exact: true }).click();
-  await studio.getByText("返回", { exact: true }).click();
+  await studio.getByText("返回创作", { exact: true }).click();
   wardrobe("穿灰衣");
   fs.writeFileSync(root + "/背面.png", png);
   await enter();
+  await syncLibrary.check();
   await studio.getByText("使用新定妆").click();
   await studio.locator(".co-project").click();
   await studio.locator(".co-version").click();
@@ -15810,6 +16047,7 @@ test("Short Drama Studio previews a new costume for an existing actor and can un
   await expect(studio.getByText("穿蓝衣")).toBeVisible();
   await studio.getByLabel("关闭短剧片场").click();
   await card.click();
+  await studio.locator(".co-project-card.is-recent").click();
   await expect(studio.locator(".co-actor")).toHaveCount(1);
   await expect(studio.getByText("3 张参考图")).toBeVisible();
   await studio.getByText("返回分镜").click();
@@ -16055,6 +16293,7 @@ test("Short Drama Studio applies camera choices to the render, suggests a whole 
   await expect(studio.getByText(/远景 · 物件主观镜头/)).toBeVisible();
   await studio.getByLabel("关闭短剧片场").click();
   await card.click();
+  await studio.locator(".co-project-card.is-recent").click();
   await page.setViewportSize({ width: 390, height: 844 });
   await studio.getByText("摄影设计", { exact: true }).click();
   await expect(

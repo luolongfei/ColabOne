@@ -33,6 +33,28 @@ export interface ColabOneCommandRequest {
   payload: Record<string, unknown>;
 }
 
+export interface ColabOneDramaCatalog {
+  linked: boolean;
+  cancelled?: boolean;
+  roles: ColabOneDramaCatalogRole[];
+  skipped: number;
+}
+
+export interface ColabOneDramaCatalogPhoto {
+  id: string;
+  label: string;
+}
+
+export interface ColabOneDramaCatalogRole {
+  id: string;
+  name: string;
+  age: number;
+  heightCm: number;
+  notes: string;
+  personality: string;
+  photos: ColabOneDramaCatalogPhoto[];
+}
+
 /** ColabOneLogDrawerState reports the current native standalone log window state. */
 export interface ColabOneLogDrawerState {
   open: boolean;
@@ -637,6 +659,14 @@ export const ColabOneDesktop = {
   deleteOutputShare: bind<[string], ColabOneOutputShareListState>("ColabOneDesktop.DeleteOutputShare", (shareID: string) => [shareID]),
   /** DeleteWorkflowShare permanently removes a workflow share link record and invalidates its active guests. */
   deleteWorkflowShare: bind<[string], ColabOneWorkflowShareListState>("ColabOneDesktop.DeleteWorkflowShare", (shareID: string) => [shareID]),
+  /** DramaLibrary refreshes a read-only catalog without importing a project or changing any cast. */
+  dramaLibrary: bind<[string], ColabOneDramaCatalog>("ColabOneDesktop.DramaLibrary", (action: string) => [action]),
+  /**
+   * DramaLibraryPhoto returns the same 2048-pixel working size as a folder import.
+   * Resolve only a photo from the current catalog. Verify its contents before
+   * reusing the image key across immutable shot versions.
+   */
+  dramaLibraryPhoto: bind<[string], string>("ColabOneDesktop.DramaLibraryPhoto", (id: string) => [id]),
   /**
    * ExportMigrationFile validates selections and password, opens the native Save
    * dialog, encrypts the selected modules in-process with Argon2id + AES-256-GCM,
